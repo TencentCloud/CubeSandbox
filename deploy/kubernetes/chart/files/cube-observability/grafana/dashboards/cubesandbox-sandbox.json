@@ -109,10 +109,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values({__name__=~\"cubesandbox_node_sandbox_count|cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"}, node)",
+          "query": "label_values({__name__=~\"cubesandbox_node_sandbox_count|cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster}\"}, node)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values({__name__=~\"cubesandbox_node_sandbox_count|cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"}, node)",
+        "definition": "label_values({__name__=~\"cubesandbox_node_sandbox_count|cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster}\"}, node)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -131,10 +131,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values({__name__=~\"cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}, sandbox_id)",
+          "query": "label_values({__name__=~\"cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"}, sandbox_id)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values({__name__=~\"cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}, sandbox_id)",
+        "definition": "label_values({__name__=~\"cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"}, sandbox_id)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -153,10 +153,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values(cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\"}, container_id)",
+          "query": "label_values(cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\"}, container_id)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values(cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\"}, container_id)",
+        "definition": "label_values(cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\"}, container_id)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -205,7 +205,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(cubesandbox_host_sandbox_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\"}[$__rate_interval]))",
+          "expr": "sum(rate(cubesandbox_host_sandbox_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\"}[$__rate_interval]))",
           "legendFormat": "Host usage",
           "range": true,
           "instant": false,
@@ -213,7 +213,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(cubesandbox_host_sandbox_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\"})",
+          "expr": "sum(cubesandbox_host_sandbox_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\"})",
           "legendFormat": "Host limit",
           "range": true,
           "instant": false,
@@ -221,7 +221,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum by (container_id) ((rate(cubesandbox_guest_workload_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\",container_id=~\"${container_id:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\",container_id=~\"${container_id:regex}\"}[$__rate_interval]) > 0)))",
+          "expr": "sum by (container_id) ((rate(cubesandbox_guest_workload_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"}[$__rate_interval]) > 0)))",
           "legendFormat": "Guest {{container_id}}",
           "range": true,
           "instant": false,
@@ -229,7 +229,7 @@
         },
         {
           "refId": "D",
-          "expr": "sum by (container_id) (cubesandbox_guest_workload_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\",container_id=~\"${container_id:regex}\"})",
+          "expr": "sum by (container_id) (cubesandbox_guest_workload_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"})",
           "legendFormat": "Guest limit {{container_id}}",
           "range": true,
           "instant": false,
@@ -278,7 +278,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * sum(rate(cubesandbox_host_sandbox_cpu_throttled_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\"}[$__rate_interval])) / (sum(rate(cubesandbox_host_sandbox_cpu_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\"}[$__rate_interval])) > 0)",
+          "expr": "100 * sum(rate(cubesandbox_host_sandbox_cpu_throttled_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\"}[$__rate_interval])) / (sum(rate(cubesandbox_host_sandbox_cpu_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\"}[$__rate_interval])) > 0)",
           "legendFormat": "Host throttled %",
           "range": true,
           "instant": false,
@@ -286,7 +286,7 @@
         },
         {
           "refId": "B",
-          "expr": "100 * sum by (container_id) ((rate(cubesandbox_guest_workload_cpu_throttled_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\",container_id=~\"${container_id:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\",container_id=~\"${container_id:regex}\"}[$__rate_interval]) > 0))) / (sum by (container_id) ((rate(cubesandbox_guest_workload_cpu_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\",container_id=~\"${container_id:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\",container_id=~\"${container_id:regex}\"}[$__rate_interval]) > 0))) > 0)",
+          "expr": "100 * sum by (container_id) ((rate(cubesandbox_guest_workload_cpu_throttled_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"}[$__rate_interval]) > 0))) / (sum by (container_id) ((rate(cubesandbox_guest_workload_cpu_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"}[$__rate_interval]) > 0))) > 0)",
           "legendFormat": "Guest {{container_id}} %",
           "range": true,
           "instant": false,
@@ -335,7 +335,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\"})",
+          "expr": "sum(cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\"})",
           "legendFormat": "Host current",
           "range": true,
           "instant": false,
@@ -343,7 +343,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\"})",
+          "expr": "sum(cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\"})",
           "legendFormat": "Host limit",
           "range": true,
           "instant": false,
@@ -351,7 +351,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum by (container_id) (cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\",container_id=~\"${container_id:regex}\"})",
+          "expr": "sum by (container_id) (cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"})",
           "legendFormat": "Guest {{container_id}}",
           "range": true,
           "instant": false,
@@ -359,7 +359,7 @@
         },
         {
           "refId": "D",
-          "expr": "sum by (container_id) (cubesandbox_guest_workload_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\",container_id=~\"${container_id:regex}\"})",
+          "expr": "sum by (container_id) (cubesandbox_guest_workload_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"})",
           "legendFormat": "Guest limit {{container_id}}",
           "range": true,
           "instant": false,
@@ -408,7 +408,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(cubesandbox_host_sandbox_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\"}[$__rate_interval]))",
+          "expr": "sum(rate(cubesandbox_host_sandbox_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\"}[$__rate_interval]))",
           "legendFormat": "Host failures/s",
           "range": true,
           "instant": false,
@@ -416,7 +416,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum by (container_id) ((rate(cubesandbox_guest_workload_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\",container_id=~\"${container_id:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_id=~\"${sandbox_id:regex}\",container_id=~\"${container_id:regex}\"}[$__rate_interval]) > 0)))",
+          "expr": "sum by (container_id) ((rate(cubesandbox_guest_workload_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"}[$__rate_interval]) > 0)))",
           "legendFormat": "Guest {{container_id}} failures/s",
           "range": true,
           "instant": false,
@@ -426,6 +426,55 @@
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "title": "Observed guest epoch changes",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 17
+      },
+      "description": "Guest metrics epoch changes visible in the selected range. A change means that container's guest counters reset.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_id=~\"${sandbox_id}\",container_id=~\"${container_id}\"}[$__range]))",
+          "legendFormat": "{{container_id}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"

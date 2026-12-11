@@ -135,7 +135,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max(scheduler_active_nodes{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster:regex}\"})",
+          "expr": "max(scheduler_active_nodes{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster}\"})",
           "legendFormat": "Active nodes",
           "range": true,
           "instant": false,
@@ -143,7 +143,7 @@
         },
         {
           "refId": "B",
-          "expr": "max(scheduler_empty_nodes{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster:regex}\"})",
+          "expr": "max(scheduler_empty_nodes{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster}\"})",
           "legendFormat": "Empty nodes",
           "range": true,
           "instant": false,
@@ -192,7 +192,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(max by (cluster,node) (cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"}))",
+          "expr": "sum(max by (cluster,node) (cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\",cluster=~\"${cluster}\"}))",
           "legendFormat": "Inventory",
           "range": true,
           "instant": false,
@@ -200,7 +200,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(max by (cluster,node) (cubesandbox_node_sandbox_available_count{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"}))",
+          "expr": "sum(max by (cluster,node) (cubesandbox_node_sandbox_available_count{job=\"cubesandbox-resource\",cluster=~\"${cluster}\"}))",
           "legendFormat": "Available samples",
           "range": true,
           "instant": false,
@@ -249,7 +249,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (resource, type) (scheduler_cluster_quota{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster:regex}\"})",
+          "expr": "max by (resource, type) (scheduler_cluster_quota{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster}\"})",
           "legendFormat": "{{resource}} {{type}}",
           "range": true,
           "instant": false,
@@ -298,7 +298,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (result) (rate(sandbox_create_attempts_total{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster:regex}\"}[$__rate_interval]))",
+          "expr": "sum by (result) (rate(sandbox_create_attempts_total{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster}\"}[$__rate_interval]))",
           "legendFormat": "{{result}}",
           "range": true,
           "instant": false,
@@ -347,7 +347,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(sandbox_create_duration_seconds_bucket{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster:regex}\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(sandbox_create_duration_seconds_bucket{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster}\"}[$__rate_interval])))",
           "legendFormat": "p50",
           "range": true,
           "instant": false,
@@ -355,7 +355,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(sandbox_create_duration_seconds_bucket{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster:regex}\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(sandbox_create_duration_seconds_bucket{job=\"cubesandbox-components\",component=\"cube-master\",cluster=~\"${cluster}\"}[$__rate_interval])))",
           "legendFormat": "p95",
           "range": true,
           "instant": false,
@@ -404,7 +404,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(cubebox_gc_quarantined_sandboxes_total{job=\"cubesandbox-cubelet\",cluster=~\"${cluster:regex}\"})",
+          "expr": "sum(cubebox_gc_quarantined_sandboxes_total{job=\"cubesandbox-cubelet\",cluster=~\"${cluster}\"})",
           "legendFormat": "Quarantined",
           "range": true,
           "instant": false,
@@ -467,7 +467,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (cluster, node) (cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"})",
+          "expr": "sum by (cluster, node) (cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster}\"})",
           "legendFormat": "Host memory",
           "range": false,
           "instant": true,

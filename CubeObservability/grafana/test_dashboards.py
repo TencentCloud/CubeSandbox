@@ -41,6 +41,7 @@ class DashboardTests(unittest.TestCase):
                 "cubesandbox_host_sandbox_cpu_throttled_periods_total", "cubesandbox_guest_workload_cpu_throttled_periods_total",
                 "cubesandbox_host_sandbox_memory_current_bytes", "cubesandbox_guest_workload_memory_current_bytes",
                 "cubesandbox_host_sandbox_memory_failures_total", "cubesandbox_guest_workload_memory_failures_total",
+                "cubesandbox_guest_workload_metrics_epoch",
             ),
         }
         for level, metrics in expected_metrics.items():
@@ -67,13 +68,13 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(item["definition"], item["query"]["query"])
                 self.assertEqual(item["multi"], item["name"] == "container_id")
                 for parent in expected[1:expected.index(item["name"])]:
-                    self.assertIn("${" + parent + ":regex}", item["definition"])
+                    self.assertIn("${" + parent + "}", item["definition"])
             expressions = "\n".join(t["expr"] for p in iter_panels(doc["panels"]) for t in p.get("targets", []))
             if level == "cluster":
-                self.assertNotIn("${node:", expressions)
-                self.assertNotIn("${sandbox_id:", expressions)
+                self.assertNotIn("${node}", expressions)
+                self.assertNotIn("${sandbox_id}", expressions)
             if level == "node":
-                self.assertNotIn("${sandbox_id:", expressions)
+                self.assertNotIn("${sandbox_id}", expressions)
 
     def test_unique_ids_layout_and_mirrors(self):
         uids = set()
@@ -111,7 +112,7 @@ class DashboardTests(unittest.TestCase):
         expressions = [t["expr"] for p in iter_panels(doc["panels"]) for t in p.get("targets", [])]
         for expr in expressions:
             self.assertIn(COMPONENT_JOBS, expr)
-            self.assertIn('component=~"${component:regex}"', expr)
+            self.assertIn('component=~"${component}"', expr)
         joined = "\n".join(expressions)
         for metric in (
             "scheduler_attempts_total", "sandbox_create_attempts_total", "sandbox_create_duration_seconds_bucket",
@@ -119,7 +120,14 @@ class DashboardTests(unittest.TestCase):
             "cube_cubebox_scheduler_mvm_num", "cubebox_gc_quarantined_sandboxes_total",
             "cubebox_gc_cleanup_attempts_total", "cube_cubebox_image_host_pull_total",
             "cube_proxy_request_total", "cube_proxy_inflight_requests", "cube_proxy_upstream_response_seconds_bucket",
+            "cube_proxy_route_cache_total", "cube_proxy_redis_errors_total",
+            "cube_api_http_requests_total", "cube_api_auth_failures_total", "cube_api_upstream_errors_total",
+            "cube_ops_nodes_total", "cube_ops_heartbeat_errors_total", "cube_ops_warehouse_jobs_total",
+            "cube_tc_builds_inflight", "cube_tc_build_total", "cube_tc_build_duration_seconds_bucket",
+            "cube_egress_requests_total", "cube_egress_policy_denied_total", "cube_egress_tls_sign_errors_total",
+            "cubestor_nbd_requests_total", "cubestor_backend_errors_total",
             "otelcol_exporter_sent_metric_points", "otelcol_process_memory_rss",
+            "go_goroutines", "process_start_time_seconds",
         ):
             self.assertIn(metric, joined)
 
@@ -136,6 +144,7 @@ class DashboardTests(unittest.TestCase):
             "cubesandbox_network_sandbox_snat_alloc_failures_total",
         ):
             self.assertIn(metric, expressions)
+        self.assertIn("Egress throughput by sandbox", [p["title"] for p in doc["panels"]])
         for panel in doc["panels"]:
             panel_exprs = [t["expr"] for t in panel.get("targets", [])]
             for expr in panel_exprs:

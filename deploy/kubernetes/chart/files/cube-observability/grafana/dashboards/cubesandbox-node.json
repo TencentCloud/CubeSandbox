@@ -109,10 +109,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values({__name__=~\"cubesandbox_node_sandbox_count|cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"}, node)",
+          "query": "label_values({__name__=~\"cubesandbox_node_sandbox_count|cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster}\"}, node)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values({__name__=~\"cubesandbox_node_sandbox_count|cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"}, node)",
+        "definition": "label_values({__name__=~\"cubesandbox_node_sandbox_count|cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes\",job=\"cubesandbox-resource\",cluster=~\"${cluster}\"}, node)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -141,7 +141,7 @@
     },
     {
       "id": 2,
-      "title": "Host CPU usage & load",
+      "title": "Host CPU usage",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
@@ -149,7 +149,8 @@
         "x": 0,
         "y": 1
       },
-      "description": "",
+      "description": "Idle time over all CPU states, so the percentage stays in range whether the collector reports per-CPU or aggregated series.",
+      "interval": "2m",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -157,7 +158,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * (1 - avg by (node) (rate(system_cpu_time_seconds_total{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",state=\"idle\"}[$__rate_interval])))",
+          "expr": "100 * (1 - sum by (node) (rate(system_cpu_time_seconds_total{cluster=~\"${cluster}\",node=~\"${node}\",state=\"idle\"}[$__rate_interval])) / sum by (node) (rate(system_cpu_time_seconds_total{cluster=~\"${cluster}\",node=~\"${node}\"}[$__rate_interval])))",
           "legendFormat": "{{node}} CPU %",
           "range": true,
           "instant": false,
@@ -206,7 +207,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "avg by (node) (system_cpu_load_average_1m{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "avg by (node) (system_cpu_load_average_1m{cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "{{node}} 1m",
           "range": true,
           "instant": false,
@@ -214,7 +215,7 @@
         },
         {
           "refId": "B",
-          "expr": "avg by (node) (system_cpu_load_average_5m{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "avg by (node) (system_cpu_load_average_5m{cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "{{node}} 5m",
           "range": true,
           "instant": false,
@@ -222,7 +223,7 @@
         },
         {
           "refId": "C",
-          "expr": "avg by (node) (system_cpu_load_average_15m{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "avg by (node) (system_cpu_load_average_15m{cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "{{node}} 15m",
           "range": true,
           "instant": false,
@@ -271,7 +272,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * sum by (node) (system_memory_usage_bytes{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",state=\"used\"}) / sum by (node) (system_memory_usage_bytes{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "100 * sum by (node) (system_memory_usage_bytes{cluster=~\"${cluster}\",node=~\"${node}\",state=\"used\"}) / sum by (node) (system_memory_usage_bytes{cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "{{node}}",
           "range": true,
           "instant": false,
@@ -320,7 +321,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * sum by (node, mountpoint) (system_filesystem_usage_bytes{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",state=\"used\"}) / (sum by (node, mountpoint) (system_filesystem_usage_bytes{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",state=~\"used|free\"}) > 0)",
+          "expr": "100 * sum by (node, mountpoint) (system_filesystem_usage_bytes{cluster=~\"${cluster}\",node=~\"${node}\",state=\"used\"}) / (sum by (node, mountpoint) (system_filesystem_usage_bytes{cluster=~\"${cluster}\",node=~\"${node}\",state=~\"used|free\"}) > 0)",
           "legendFormat": "{{node}} {{mountpoint}}",
           "range": true,
           "instant": false,
@@ -383,7 +384,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (node) (cube_cubebox_scheduler_mvm_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "sum by (node) (cube_cubebox_scheduler_mvm_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "{{node}} MVMs",
           "range": true,
           "instant": false,
@@ -391,7 +392,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum by (node) (cube_cubebox_scheduler_mvm_running_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "sum by (node) (cube_cubebox_scheduler_mvm_running_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "{{node}} running",
           "range": true,
           "instant": false,
@@ -399,7 +400,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum by (node) (cube_cubebox_scheduler_realtime_create_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "sum by (node) (cube_cubebox_scheduler_realtime_create_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "{{node}} creating",
           "range": true,
           "instant": false,
@@ -407,7 +408,7 @@
         },
         {
           "refId": "D",
-          "expr": "sum by (node) (cube_cubebox_scheduler_realtime_destroy_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "sum by (node) (cube_cubebox_scheduler_realtime_destroy_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "{{node}} destroying",
           "range": true,
           "instant": false,
@@ -456,7 +457,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (node) (cubebox_gc_quarantined_sandboxes_total{job=\"cubesandbox-cubelet\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "sum by (node) (cubebox_gc_quarantined_sandboxes_total{job=\"cubesandbox-cubelet\",cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "{{node}} GC quarantined",
           "range": true,
           "instant": false,
@@ -464,7 +465,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(rate(cubesandbox_host_sandbox_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]))",
+          "expr": "sum(rate(cubesandbox_host_sandbox_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"}[$__rate_interval]))",
           "legendFormat": "Host mem failures/s",
           "range": true,
           "instant": false,
@@ -472,7 +473,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum((rate(cubesandbox_guest_workload_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)))",
+          "expr": "sum((rate(cubesandbox_guest_workload_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"}[$__rate_interval]) > 0)))",
           "legendFormat": "Guest mem failures/s",
           "range": true,
           "instant": false,
@@ -521,7 +522,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(cubesandbox_host_sandbox_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]))",
+          "expr": "sum(rate(cubesandbox_host_sandbox_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"}[$__rate_interval]))",
           "legendFormat": "Host CPU",
           "range": true,
           "instant": false,
@@ -529,7 +530,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum((rate(cubesandbox_guest_workload_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)))",
+          "expr": "sum((rate(cubesandbox_guest_workload_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"}[$__rate_interval]) > 0)))",
           "legendFormat": "Guest CPU",
           "range": true,
           "instant": false,
@@ -537,7 +538,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(cubesandbox_host_sandbox_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "sum(cubesandbox_host_sandbox_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "Host finite limit",
           "range": true,
           "instant": false,
@@ -586,7 +587,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "sum(cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "Host memory",
           "range": true,
           "instant": false,
@@ -594,7 +595,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "sum(cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "Guest memory",
           "range": true,
           "instant": false,
@@ -602,7 +603,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "sum(cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "Host finite limit",
           "range": true,
           "instant": false,
@@ -651,7 +652,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (cluster, node, sandbox_id) (cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "sum by (cluster, node, sandbox_id) (cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "Host memory",
           "range": false,
           "instant": true,

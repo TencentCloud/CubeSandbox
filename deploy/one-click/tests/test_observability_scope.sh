@@ -262,7 +262,22 @@ touch \
   "${full_units}/cube-sandbox-cube-proxy.service" \
   "${full_units}/cube-sandbox-cubelet.service" \
   "${full_units}/cube-sandbox-cube-api.service" \
-  "${full_units}/cube-sandbox-cubeops.service"
+  "${full_units}/cube-sandbox-cubeops.service" \
+  "${full_units}/cube-sandbox-cube-egress.service" \
+  "${full_units}/cube-sandbox-cubestor.service"
+control_full_out="${TMP_DIR}/components-control-full.yaml"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=control \
+  ONE_CLICK_ENABLE_CUBESTOR=1 \
+  CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+  CUBE_SYSTEMD_UNIT_DIR="${full_units}" \
+  CUBE_OTEL_CONFIG_OUTPUT="${control_full_out}" \
+  CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:9092/api/v1/otlp \
+  bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "control full component render failed"
+for target in '"127.0.0.1:8089"' '"127.0.0.1:8090"' '"127.0.0.1:13000"' '"127.0.0.1:3010"' '"127.0.0.1:18082"' '"127.0.0.1:9091"' '"127.0.0.1:19092"'; do
+  grep -Fq "${target}" "${control_full_out}" || fail "control full render missing ${target}"
+done
 compute_out="${TMP_DIR}/components-compute.yaml"
 env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
@@ -274,7 +289,10 @@ env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   CUBE_LOGS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:3100/otlp \
   CUBE_PROXY_METRICS_ENABLE=1 \
   bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "compute-node component render failed"
-if grep -Fq 'cubesandbox-components' "${compute_out}"; then
-  fail "compute node must not scrape control-plane component targets even when all unit files exist"
-fi
+for ctrl_port in ':8089' ':8090' ':13000' ':3010' ':18082' ':19092'; do
+  if grep -Fq "${ctrl_port}" "${compute_out}"; then
+    fail "compute node must not scrape ${ctrl_port} when control-only or cubestor disabled"
+  fi
+done
+grep -Fq '"127.0.0.1:9091"' "${compute_out}" || fail "compute node must scrape cube-egress loopback metrics"
 echo "OK component metrics follow deploy role and installed units, and component logs are opt-in"

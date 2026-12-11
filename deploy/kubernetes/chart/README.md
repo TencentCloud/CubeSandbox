@@ -48,8 +48,10 @@ and (when `observability.logs.enabled=true`) sandbox `stdout`/`stderr` logs. The
 `component-otelcol` DaemonSet runs on control-plane nodes
 (`placement.controlPlane`) and scrapes component `/metrics` from
 `observability.metrics.components.targets` (on by default: CubeMaster `:8089`,
-CubeTemplateCenter `:8090`, plus CubeProxy when `cubeProxy.metrics` is enabled
-on a non-loopback listen). Setting both `observability.logs.enabled=true` and
+CubeTemplateCenter `:8090`, CubeAPI `:13000`, CubeOps `:3010`, plus CubeProxy
+when `cubeProxy.metrics` is enabled on a non-loopback listen). `node-otelcol`
+also scrapes node-local CubeEgress (`127.0.0.1:9091`) and, when Cubestor is
+enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=true` and
 `observability.logs.components.enabled=true` adds component logs:
 `component-otelcol` tails allowlisted control-plane containers under
 `/var/log/pods` and the CubeProxy log files, and `node-otelcol` tails the

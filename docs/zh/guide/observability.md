@@ -48,7 +48,7 @@ flowchart LR
 | **沙箱资源指标** | 同节点 Cubelet Pod IP 的 `/v1/metrics/resource` | `prometheus` receiver 定时抓取 | 沙箱 CPU、内存与节点沙箱计数，附带 `cluster` / `node` 标签 |
 | **节点网络指标** | 同节点 Cubelet 的 `/v1/metrics/network` | 同一 `prometheus` receiver 中独立的 `cubesandbox-network` 抓取任务 | SNAT 端口压力、各沙箱流量与丢包，以及 `cubesandbox_network_exporter_up`；该端点基数更高且最多同时处理两个抓取请求，固定每 `30s` 抓取一次（超时 `10s`） |
 | **沙箱标准日志** | `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` | `filelog` receiver 实时 tail | 从路径自动解析 `sandbox_id` 和 `stdout`/`stderr`；沙箱销毁会删除本地目录，因此需在存活期间持续上报 |
-| **组件指标** | CubeMaster、CubeTemplateCenter、CubeProxy（默认开启：`cubeProxy.metrics.enabled=true` / `CUBE_PROXY_METRICS_ENABLE=1`）、Cubelet（`/v1/metrics`）、宿主机指标（`hostmetrics`）及 OTel Collector 自身指标（`:8888/metrics`） | one-click：节点 Collector；Helm：控制面由 `component-otelcol` DaemonSet 抓取，计算节点由 `node-otelcol` 抓取 Cubelet/宿主机/自身指标 | 默认开启；附带 `component`、`node`、`cluster` 标签写入 Prometheus |
+| **组件指标** | CubeMaster（`:8089`）、CubeTemplateCenter（`:8090`）、CubeAPI（`:13000`）、CubeOps（`:3010`）、CubeProxy（`:18082`）、CubeEgress（`:9091`）、Cubestor（`:19092`，启用时）、Cubelet（`:9998/v1/metrics`）、宿主机指标（`hostmetrics`）及 OTel Collector 自身指标（`:8888/metrics`） | one-click：节点 Collector；Helm：控制面由 `component-otelcol` DaemonSet 抓取，计算节点由 `node-otelcol` 抓取节点侧/宿主机/自身指标 | 默认开启；附带 `component`、`node`、`cluster` 标签写入 Prometheus |
 | **组件日志** | one-click：`/data/log/<组件>/*.log`（含 CubeShim、CubeVmm、CubeEgress、Cubestor、cubecow、rcow、template）；Helm：`/var/log/pods` 中允许列表内的容器及节点侧 `/data/log/*` 日志文件 | one-click：节点 Collector；Helm：`component-otelcol`（控制面节点）与 `node-otelcol`（计算节点） | 默认关闭（需同时开启日志与 `observability.logs.components.enabled=true` / `CUBE_LOGS_COMPONENTS_ENABLED=1`）；从文件末尾开始采集，不回放历史日志。开启前请确认组件日志不含明文密钥 |
 
 组件可观测不会修改组件自身的配置或 Pod 定义，开关只影响 Collector。
@@ -295,7 +295,7 @@ kubectl get secret -n cube-system \
 | `observability.logs.backend` | `loki` | 日志后端：`loki` 或 `elasticsearch` |
 | `observability.logs.otlpEndpoint` / `esEndpoint` | `""` | 外部日志 OTLP（Loki）或 Elasticsearch 地址（二选一） |
 | `observability.metrics.components.enabled` | `true` | 通过 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取组件 `/metrics` |
-| `observability.metrics.components.targets` | `master`、`templatecenter` | `component-otelcol` 抓取的控制面 `{component, portName}` Pod 目标列表（开启非回环 `cubeProxy.metrics` 时自动追加 CubeProxy） |
+| `observability.metrics.components.targets` | `master`、`templatecenter`、`api`、`ops` | `component-otelcol` 抓取的控制面 `{component, portName}` Pod 目标列表（开启非回环 `cubeProxy.metrics` 时自动追加 CubeProxy） |
 | `observability.logs.components.enabled` | `false` | 采集组件日志（控制面容器 stdout/文件由 `component-otelcol`、计算节点 `/data/log/*` 由 `node-otelcol` 采集） |
 | `observability.metrics.auth.existingSecret` / `observability.logs.auth.existingSecret` | `""` | 外部后端鉴权与租户 Header 所在 Secret |
 | `observability.backend.<component>.persistence.*` | `enabled: true` | 配置内置组件的 PVC（`storageClassName`、`existingClaim`、`size`） |
@@ -458,7 +458,7 @@ kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 | `cubesandbox-cluster.json` | 集群配额容量、沙箱创建 QPS/耗时、在线节点、隔离沙箱与沙箱 CPU/内存汇总 | `cluster` |
 | `cubesandbox-node.json` | 宿主机 CPU/负载/内存/磁盘、Cubelet 运行/隔离沙箱与节点沙箱 CPU/内存汇总 | `cluster` → `node` |
 | `cubesandbox-sandbox.json` | 单沙箱 Host Sandbox 与 Guest Workload 的 CPU、节流、内存与内存限制失败指标 | `cluster` → `node` → `sandbox_id` → `container_id` |
-| `cubesandbox-components.json` | 组件存活状态、CubeMaster 调度、Cubelet 运行时/GC/镜像拉取、CubeProxy 流量/耗时与 OTel Collector 自身指标 | `cluster` → `node` → `component` |
+| `cubesandbox-components.json` | 组件存活状态、CubeMaster 调度、Cubelet 运行时/GC/镜像拉取、CubeAPI 请求速率/延迟、CubeOps 节点与仓库任务、TemplateCenter 构建、CubeProxy 流量/延迟/路由缓存、CubeEgress 与 Cubestor 操作，以及 OTel Collector 自身指标 | `cluster` → `node` → `component` |
 | `cubesandbox-network.json` | CubeVS 流量、丢包、会话和 SNAT 端口占用 | `cluster` → `node` → `sandbox_ip` / `snat_ip` |
 | `cubesandbox-logs.json`（Loki）或 `cubesandbox-logs-elasticsearch.json`（ES） | 沙箱 stdout/stderr 日志趋势与检索，含 **Component logs** 分组（开启日志后自动预置） | 统一 UID `cubesandbox-logs` |
 

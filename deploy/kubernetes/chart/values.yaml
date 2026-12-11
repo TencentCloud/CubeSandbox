@@ -1757,6 +1757,10 @@ observability:
           portName: cubemaster
         - component: templatecenter
           portName: templatecenter
+        - component: api
+          portName: metrics
+        - component: ops
+          portName: http
   logs:
     # Opt-in log collection (disabled by default; no Loki/ES deployed when false).
     enabled: false

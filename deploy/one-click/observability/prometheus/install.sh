@@ -364,6 +364,9 @@ EOF
 
 emit_component_scrape_targets() {
   local node="$1"
+  local api_bind="${CUBE_API_METRICS_BIND:-127.0.0.1:13000}"
+  local ops_bind="${CUBE_OPS_BIND:-0.0.0.0:3010}"
+  local ops_port="${ops_bind##*:}"
   cat <<EOF
       - targets: ["${node}:8089"]
         labels:
@@ -375,7 +378,22 @@ emit_component_scrape_targets() {
           cluster: $(yaml_dquote "${cluster}")
           node: $(yaml_dquote "${node}")
           component: "cube-templatecenter"
+      - targets: ["${node}:${ops_port}"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-ops"
 EOF
+  if [[ -n "${api_bind}" && "${api_bind,,}" != "off" ]]; then
+    local api_port="${api_bind##*:}"
+    cat <<EOF
+      - targets: ["${node}:${api_port}"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-api"
+EOF
+  fi
   case "${CUBE_PROXY_METRICS_ENABLE:-1}" in
     1|true|on|yes)
       local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-0.0.0.0:18082}"

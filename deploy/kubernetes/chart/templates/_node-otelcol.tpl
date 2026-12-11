@@ -276,6 +276,25 @@
                     cluster: {{ $obs.clusterId | default "cubesandbox" | quote }}
                     node: "${env:CUBE_NODE_NAME}"
                     component: "otelcol"
+{{- $nodeCompMetrics := ($obs.metrics.components | default dict).enabled }}
+{{- if or (eq $nodeCompMetrics nil) $nodeCompMetrics }}
+            - job_name: cubesandbox-components
+              scrape_interval: {{ $obs.otelCollector.scrapeInterval | default "15s" | quote }}
+              scrape_timeout: "5s"
+              static_configs:
+                - targets: [{{ printf "127.0.0.1:%d" (int (.Values.cubeEgress.adminPort | default 9091)) | quote }}]
+                  labels:
+                    cluster: {{ $obs.clusterId | default "cubesandbox" | quote }}
+                    node: "${env:CUBE_NODE_NAME}"
+                    component: "cube-egress"
+{{- if .Values.cubeCubestor.enabled }}
+                - targets: ["127.0.0.1:19092"]
+                  labels:
+                    cluster: {{ $obs.clusterId | default "cubesandbox" | quote }}
+                    node: "${env:CUBE_NODE_NAME}"
+                    component: "cubestor"
+{{- end }}
+{{- end }}
 {{- if $logsEnabled }}
       filelog/sandbox_stdio:
         include:
