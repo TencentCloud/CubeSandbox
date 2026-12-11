@@ -443,6 +443,7 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			configureSnapshotRuntimeRefHooks()
 			configureSandboxSpecHooks()
 			sandbox.SetJFSTemplateVariantResolver(resolveReadyJFSTemplateVariant)
+			sandbox.SetRootfsArtifactFormatResolver(RootfsArtifactFormat)
 			sandbox.SetTemplateReplicaComponentResolver(resolveReadyTemplateReplicaComponents)
 		}
 		if includeSnapshotSide {
@@ -770,7 +771,6 @@ func CreateTemplate(ctx context.Context, req *sandboxtypes.CreateCubeSandboxReq)
 	if err != nil {
 		return nil, err
 	}
-
 	replicas, persistErr := createTemplateReplicasOnNodes(ctx, templateID, createReq, nodes, replicaRunOptions{})
 	if persistErr != nil {
 		return nil, persistErr
@@ -874,6 +874,16 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 		attribute.String(telemetry.AttrJobID, opts.JobID),
 		attribute.String(telemetry.AttrArtifactID, opts.ArtifactID),
 	))
+	// Every caller is covered here: a replica is built by a direct Cubelet
+	// RPC, not through the scheduler, so a node that cannot run the
+	// template's rootfs format must never become a target. This runs before
+	// templateBuildTargets so a shared-remote template picks its single
+	// builder among the capable nodes.
+	targets, err := filterTargetsForRootfsFormat(ctx, sandboxspec.RootfsFormat(req), targets)
+	if err != nil {
+		telemetry.End(span, err)
+		return nil, err
+	}
 	variantBuild := strings.EqualFold(
 		strings.TrimSpace(req.Annotations[constants.CubeAnnotationsAppSnapshotCreate]), "true",
 	)

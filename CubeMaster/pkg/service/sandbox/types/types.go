@@ -842,6 +842,13 @@ type CreateTemplateFromImageReq struct {
 	// created from this template may request specs within [boot, max].
 	MaxCPU    string `json:"max_cpu,omitempty"`
 	MaxMemory string `json:"max_memory,omitempty"`
+
+	// RootfsFormat is the rootfs format CubeMaster asks the build to produce:
+	// "erofs" for a layered EROFS artifact, empty for ext4. CubeMaster stamps
+	// it at submit from CUBE_ROOTFS_FORMAT and the artifact store, replacing
+	// whatever the caller sent; the builder may still fall back to ext4 and
+	// reports the format it actually built.
+	RootfsFormat string `json:"rootfs_format,omitempty"`
 }
 
 type RedoTemplateFromImageReq struct {

@@ -705,6 +705,14 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		}
 	}
 
+	// Only nodes that can run the artifact's rootfs format are targets.
+	// Narrow them before anything old is cleaned up, so a redo no node can
+	// serve fails without touching the existing replicas or artifact copies.
+	targets, err = filterTargetsForRootfsFormat(ctx, artifactRootfsFormat(artifact), targets)
+	if err != nil {
+		failRedoTemplateImageJob(ctx, jobID, resumePhase, err.Error())
+		return
+	}
 	readyTargets := targets
 	directURLStamped := false
 	if resumePhase == JobPhaseDistributing {
@@ -728,6 +736,13 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 			"error_message":       errorString(distErr),
 		}); err != nil {
 			logger.Errorf("update redo distribution status fail: %v", err)
+		}
+		// Distribution resolves its own scope. When the format filter
+		// leaves it empty, expected is 0: fail rather than carry on with
+		// no targets and finish having done nothing.
+		if errors.Is(distErr, ErrNoRootfsFormatNodes) {
+			failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, distErr.Error())
+			return
 		}
 		if expected > 0 && ready == 0 {
 			_ = updateTemplateImageJob(ctx, jobID, map[string]any{
