@@ -49,35 +49,67 @@ type keyedMutex struct {
 }
 
 type keyedMutexItem struct {
-	mu   *sync.Mutex
-	refs int
+	token chan struct{}
+	refs  int
 }
 
 func newKeyedMutex() *keyedMutex {
 	return &keyedMutex{items: make(map[string]*keyedMutexItem)}
 }
 
-// Lock acquires the mutex for key and returns the unlock function.
-func (k *keyedMutex) Lock(key string) func() {
+func (k *keyedMutex) acquireItem(key string) *keyedMutexItem {
 	k.mu.Lock()
+	defer k.mu.Unlock()
 	it, ok := k.items[key]
 	if !ok {
-		it = &keyedMutexItem{mu: &sync.Mutex{}}
+		it = &keyedMutexItem{token: make(chan struct{}, 1)}
 		k.items[key] = it
 	}
 	it.refs++
-	k.mu.Unlock()
+	return it
+}
 
-	it.mu.Lock()
+func (k *keyedMutex) releaseItem(key string, it *keyedMutexItem) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	it.refs--
+	if it.refs == 0 {
+		delete(k.items, key)
+	}
+}
 
-	return func() {
-		it.mu.Unlock()
-		k.mu.Lock()
-		it.refs--
-		if it.refs == 0 {
-			delete(k.items, key)
+// Lock acquires the mutex for key and returns the unlock function.
+func (k *keyedMutex) Lock(key string) func() {
+	unlock, _ := k.LockContext(context.Background(), key, 0, nil)
+	return unlock
+}
+
+// LockContext is Lock that gives up when ctx is done or when onWait, called
+// every interval while waiting, returns an error.
+func (k *keyedMutex) LockContext(ctx context.Context, key string, interval time.Duration, onWait func() error) (func(), error) {
+	it := k.acquireItem(key)
+	var tick <-chan time.Time
+	if interval > 0 && onWait != nil {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		tick = ticker.C
+	}
+	for {
+		select {
+		case it.token <- struct{}{}:
+			return func() {
+				<-it.token
+				k.releaseItem(key, it)
+			}, nil
+		case <-ctx.Done():
+			k.releaseItem(key, it)
+			return nil, ctx.Err()
+		case <-tick:
+			if err := onWait(); err != nil {
+				k.releaseItem(key, it)
+				return nil, err
+			}
 		}
-		k.mu.Unlock()
 	}
 }
 
@@ -118,24 +150,16 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	defer reporter.Close()
 
 	reportPhase := func(phase string, progress int) {
-		if err := reporter.Report(ctx, jobID, map[string]any{
-			"status":   templatecenter.JobStatusRunning,
-			"phase":    phase,
-			"progress": progress,
-		}); err != nil {
-			logger.Warnf("report %s phase fail: %v", phase, err)
-		}
+		reportBuildPhase(ctx, reporter, jobID, logger, phase, progress)
 	}
 	reportFailed := func(phase, errMsg string) {
-		if err := reporter.Report(ctx, jobID, map[string]any{
-			"status":        templatecenter.JobStatusFailed,
-			"phase":         phase,
-			"progress":      100,
-			"error_message": errMsg,
-		}); err != nil {
-			logger.Warnf("report FAILED status fail: %v", err)
-		}
+		reportBuildFailed(ctx, reporter, jobID, logger, phase, errMsg)
 	}
+	// Native and dockerless pulls download layers inside BuildExt4, so the
+	// pull is over when the last layer lands, not when PrepareSource returns.
+	markUnpacking := sync.OnceFunc(func() {
+		reportPhase(templatecenter.JobPhaseUnpacking, 20)
+	})
 
 	// Step 1: Preflight. Assert mkfs.ext4/truncate/cp (and losetup et al. when
 	// loop-mount is enabled) exist and that mkfs.ext4 supports -d BEFORE
@@ -148,6 +172,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		return err
 	}
 	reportPhase(templatecenter.JobPhasePulling, 5)
+	defer reporter.StartHeartbeat(ctx, jobID, buildHeartbeatInterval)()
 	if err := image.EnsureArtifactBuildPreflight(ctx); err != nil {
 		errMsg := fmt.Sprintf("build preflight fail: %v", err)
 		logger.Errorf(errMsg)
@@ -165,7 +190,12 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		RegistryUsername: req.RegistryUsername,
 		RegistryPassword: req.RegistryPassword,
 		DownloadBaseURL:  downloadBaseURL,
-		OnPullProgress:   pullProgress.onProgress,
+		OnPullProgress: func(p image.PullProgress) {
+			pullProgress.onProgress(p)
+			if p.TotalLayers > 0 && p.CompletedLayers >= p.TotalLayers {
+				markUnpacking()
+			}
+		},
 	})
 	if source != nil {
 		prepareSpan.SetAttributes(
@@ -197,10 +227,10 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	if source.ExportMode == image.ExportModeDocker {
 		pullProgress.flush(true)
 		pullProgressFlushed = true
+		markUnpacking()
 	}
 
 	// Step 3: Resolve envd payload (same validation as local mode)
-	reportPhase(templatecenter.JobPhaseUnpacking, 20)
 	var envdPayload *templatecenter.EnvdInjectionPayload
 	if len(envdData) > 0 {
 		envdPayload, err = templatecenter.NewEnvdInjectionPayloadFromBytes(envdData)
@@ -211,7 +241,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 			}
 			errMsg := fmt.Sprintf("validate envd payload fail: %v", err)
 			logger.Errorf(errMsg)
-			reportFailed(templatecenter.JobPhaseUnpacking, errMsg)
+			reportFailed("", errMsg)
 			return fmt.Errorf("validate envd payload: %w", err)
 		}
 		// Trust the locally computed digest over the caller-supplied one.
@@ -229,7 +259,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		}
 		errMsg := fmt.Sprintf("load cube egress CA fail: %v", err)
 		logger.Errorf(errMsg)
-		reportFailed(templatecenter.JobPhaseUnpacking, errMsg)
+		reportFailed("", errMsg)
 		return fmt.Errorf("load cube egress CA: %w", err)
 	}
 
@@ -255,7 +285,41 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 			attribute.String(telemetry.AttrJobID, jobID),
 			attribute.String(telemetry.AttrTemplateID, req.TemplateID),
 		))
-	unlockLocal := artifactBuildLocks.Lock(fingerprint)
+	// While waiting, keep the job's updated_at moving so the reconciler does
+	// not sweep a healthy waiter, and stop if the job has already ended.
+	waitStarted := time.Now()
+	lastBeat := waitStarted
+	onWait := func() error {
+		if time.Since(lastBeat) < lockWaitHeartbeatInterval {
+			return nil
+		}
+		lastBeat = time.Now()
+		active, status, err := buildJobActive(ctx, jobID)
+		if err != nil {
+			logger.Warnf("check build job status while waiting: %v", err)
+		} else if !active {
+			return fmt.Errorf("%w: status is %s", errBuildJobNotActive, status)
+		}
+		logger.Infof("waiting for a same-spec build to finish: fingerprint=%s waited=%s",
+			fingerprint[:min(16, len(fingerprint))], time.Since(waitStarted).Round(time.Second))
+		phase, progress := reporter.CurrentPhase()
+		reportPhase(phase, progress)
+		return nil
+	}
+	abortWait := func(err error) error {
+		telemetry.End(waitSpan, err)
+		if errors.Is(err, errBuildJobNotActive) {
+			logger.Warnf("stop waiting for a same-spec build: %v", err)
+			return err
+		}
+		reportFailed("", fmt.Sprintf("wait for a same-spec build: %v", err))
+		return err
+	}
+
+	unlockLocal, err := artifactBuildLocks.LockContext(ctx, fingerprint, buildLockPollInterval, onWait)
+	if err != nil {
+		return abortWait(err)
+	}
 	defer unlockLocal()
 
 	db := getDB()
@@ -265,7 +329,6 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	}
 
 	// Wait for the cross-instance lock, reusing any artifact published in the meantime.
-	const lockPollInterval = 5 * time.Second
 	for {
 		acquired := false
 		err := lock.WithBuildLock(ctx, db, fingerprint, func() error {
@@ -290,10 +353,74 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 
 		select {
 		case <-ctx.Done():
-			telemetry.End(waitSpan, ctx.Err())
-			return ctx.Err()
-		case <-time.After(lockPollInterval):
+			return abortWait(ctx.Err())
+		case <-time.After(buildLockPollInterval):
 		}
+		if err := onWait(); err != nil {
+			return abortWait(err)
+		}
+	}
+}
+
+// buildLockPollInterval is how often a job waiting on a same-spec build retries
+// the lock; lockWaitHeartbeatInterval is how often it refreshes its status.
+// Variables only so tests can shrink them.
+var (
+	buildLockPollInterval     = 5 * time.Second
+	lockWaitHeartbeatInterval = time.Minute
+	// buildHeartbeatInterval is how often the current phase is re-sent so a
+	// lost phase report is repaired (see Reporter.StartHeartbeat).
+	buildHeartbeatInterval = 15 * time.Second
+)
+
+var errBuildJobNotActive = errors.New("build job is no longer active")
+
+// buildJobActive reports whether jobID is still PENDING or RUNNING.
+func buildJobActive(ctx context.Context, jobID string) (bool, string, error) {
+	db := getDB()
+	if db == nil {
+		return true, "", nil
+	}
+	record := &models.TemplateImageJob{}
+	err := db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+		Select("status").
+		Where("job_id = ?", jobID).
+		First(record).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, "deleted", nil
+	}
+	if err != nil {
+		return true, "", err
+	}
+	return buildableJobStatus(record.Status), record.Status, nil
+}
+
+func reportBuildPhase(ctx context.Context, reporter *Reporter, jobID string, logger *cubelog.Entry, phase string, progress int) {
+	if err := reporter.Report(ctx, jobID, map[string]any{
+		"status":   templatecenter.JobStatusRunning,
+		"phase":    phase,
+		"progress": progress,
+	}); err != nil {
+		logger.Warnf("report %s phase fail: %v", phase, err)
+	}
+}
+
+// reportBuildFailed reports FAILED. An empty phase means "the phase the build
+// was last reported in", so a failure is attributed where it happened.
+func reportBuildFailed(ctx context.Context, reporter *Reporter, jobID string, logger *cubelog.Entry, phase, errMsg string) {
+	if phase == "" {
+		phase, _ = reporter.CurrentPhase()
+	}
+	if ctx.Err() != nil {
+		errMsg = "build aborted because TemplateCenter stopped it: " + errMsg
+	}
+	if err := reporter.Report(ctx, jobID, map[string]any{
+		"status":        templatecenter.JobStatusFailed,
+		"phase":         phase,
+		"progress":      100,
+		"error_message": errMsg,
+	}); err != nil {
+		logger.Warnf("report FAILED status fail: %v", err)
 	}
 }
 
@@ -318,23 +445,10 @@ func runBuildLocked(
 	logger *cubelog.Entry,
 ) error {
 	reportPhase := func(phase string, progress int) {
-		if err := reporter.Report(ctx, jobID, map[string]any{
-			"status":   templatecenter.JobStatusRunning,
-			"phase":    phase,
-			"progress": progress,
-		}); err != nil {
-			logger.Warnf("report %s phase fail: %v", phase, err)
-		}
+		reportBuildPhase(ctx, reporter, jobID, logger, phase, progress)
 	}
 	reportFailed := func(phase, errMsg string) {
-		if err := reporter.Report(ctx, jobID, map[string]any{
-			"status":        templatecenter.JobStatusFailed,
-			"phase":         phase,
-			"progress":      100,
-			"error_message": errMsg,
-		}); err != nil {
-			logger.Warnf("report FAILED status fail: %v", err)
-		}
+		reportBuildFailed(ctx, reporter, jobID, logger, phase, errMsg)
 	}
 
 	if db := getDB(); db != nil {
@@ -347,8 +461,9 @@ func runBuildLocked(
 		}
 	}
 
-	// Step 7: Build ext4 (export rootfs, bake envd + CA, mkfs)
-	reportPhase(templatecenter.JobPhaseBuildingExt4, 40)
+	// Step 7: Build ext4 (export rootfs, bake envd + CA, mkfs). The pull and
+	// unpack also run inside BuildExt4 for native/dockerless sources, so
+	// BUILDING_EXT4 is reported once the rootfs is exported, not here.
 	if pullProgress != nil {
 		ctx = buildstep.WithReporter(ctx, pullProgress.onBuildStep)
 		defer pullProgress.clearLive()
@@ -383,7 +498,11 @@ func runBuildLocked(
 			envdPayload.ReleaseData()
 		}
 		caBakeResult, err = ApplyCubeEgressCAToRootfs(ctx, rootfsDir, caPEM, caFingerprint)
-		return err
+		if err != nil {
+			return err
+		}
+		reportPhase(templatecenter.JobPhaseBuildingExt4, 40)
+		return nil
 	}
 	result, err := image.BuildExt4(ctx, source, opts)
 	if !pullProgressFlushed {
@@ -408,7 +527,7 @@ func runBuildLocked(
 		if cleanupErr != nil {
 			logger.Warnf("cleanup artifact residue after failed build: %v", cleanupErr)
 		}
-		reportFailed(templatecenter.JobPhaseBuildingExt4, errMsg)
+		reportFailed("", errMsg)
 		return fmt.Errorf("build ext4: %w", err)
 	}
 
