@@ -168,6 +168,11 @@ func TestCheckpointFinalBoundary(t *testing.T) {
 				eventType, body = readEvent()
 				require.Equal(t, webhook.TypeSnapshotCreated, eventType)
 				require.Equal(t, "snap-new", body["snapshot_id"])
+				// The template the sandbox was forked from, not the snapshot this
+				// job just created: buildSnapshotRequests rewrites the annotation
+				// on the derived request only, and the identity here comes from the
+				// origin request captured before that derivation.
+				require.Equal(t, "original-template", body["sandbox_template_id"])
 				_, e = executeSnapshotCreateJob(context.Background(), &sandboxtypes.TemplateImageJobInfo{Status: JobStatusReady}, nil, "sb", "node", "ip", "")
 				require.NoError(t, e)
 				require.Empty(t, p.Events())
