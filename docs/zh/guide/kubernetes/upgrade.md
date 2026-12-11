@@ -73,12 +73,12 @@ kubectl label nodes <worker-03> <worker-04> cube.tencent.com/upgrade-group=blue 
 ```yaml
 images:
   cubelet:
-    tag: v0.9.0-rc3
+    tag: v0.9.0
   # 需要一起升级控制面或工具链时再补上对应键，例如：
   # master:
-  #   tag: v0.9.0-rc3
+  #   tag: v0.9.0
   # cubeShim:
-  #   tag: v0.9.0-rc3
+  #   tag: v0.9.0
 ```
 
 基础 `runtime-values.yaml` 不保存批次筛选条件。把当次范围放到单独的文件，例如 `rollout-green.yaml`：
