@@ -47,3 +47,16 @@ type ArtifactUploadResponse struct {
 	Ext4SHA256    string `json:"ext4_sha256"`
 	Ext4SizeBytes int64  `json:"ext4_size_bytes"`
 }
+
+// RootfsBlobDeleteRequest is the payload sent by CubeMaster's blob GC to
+// delete one stored object of a layered EROFS rootfs blob.
+type RootfsBlobDeleteRequest struct {
+	ObjectKey string `json:"object_key" binding:"required"`
+}
+
+// RootfsBlobDeleteResponse is the response returned after deleting a rootfs
+// blob object.
+type RootfsBlobDeleteResponse struct {
+	Status    string `json:"status"`
+	ObjectKey string `json:"object_key"`
+}

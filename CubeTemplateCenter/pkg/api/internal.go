@@ -115,6 +115,35 @@ func handleArtifactDelete(c *gin.Context) {
 	c.JSON(http.StatusOK, ArtifactDeleteResponse{Status: "deleted", ArtifactID: req.ArtifactID})
 }
 
+// handleRootfsBlobDelete removes one stored object of a layered EROFS rootfs
+// blob. Called by CubeMaster's blob GC after it committed the blob row to
+// DELETING. Idempotent: an object that is already gone counts as deleted.
+func handleRootfsBlobDelete(c *gin.Context) {
+	var req RootfsBlobDeleteRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return
+	}
+	if artifactDeleter == nil {
+		log.G(c.Request.Context()).Errorf("rootfs blob delete rejected: no deleter installed, object_key=%s", req.ObjectKey)
+		c.JSON(http.StatusServiceUnavailable, ErrorResponse{Error: "artifact deleter not initialized"})
+		return
+	}
+	if err := artifactDeleter.DeleteRootfsBlobObject(c.Request.Context(), req.ObjectKey); err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, build.ErrInvalidRootfsBlobObjectKey):
+			status = http.StatusBadRequest
+		case errors.Is(err, build.ErrArtifactObjectStoreNotConfigured):
+			status = http.StatusServiceUnavailable
+		}
+		log.G(c.Request.Context()).Warnf("rootfs blob delete fail: object_key=%s err=%v", req.ObjectKey, err)
+		c.JSON(status, ErrorResponse{Error: err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, RootfsBlobDeleteResponse{Status: "deleted", ObjectKey: req.ObjectKey})
+}
+
 // handleArtifactUpload ingests a local ext4 uploaded by CubeMaster and stores
 // it into CubeTemplateCenter's own artifact store.
 //
@@ -334,10 +363,11 @@ func internalAuthMiddleware() gin.HandlerFunc {
 // RegisterInternalRoutes registers TC's internal API routes. All of them sit
 // behind the shared-token middleware: a forged build submit would burn image
 // pulls and register attacker-controlled rootfs content, and a forged
-// artifact delete destroys template data.
+// artifact or rootfs blob delete destroys template data.
 func RegisterInternalRoutes(g *gin.RouterGroup) {
 	internal := g.Group("/tc/api/v1", internalAuthMiddleware())
 	internal.POST("/build", handleBuildSubmit)
 	internal.POST("/artifact/delete", handleArtifactDelete)
 	internal.POST("/artifact/upload", handleArtifactUpload)
+	internal.POST("/rootfs-blob/delete", handleRootfsBlobDelete)
 }

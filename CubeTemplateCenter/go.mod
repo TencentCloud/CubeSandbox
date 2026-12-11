@@ -17,6 +17,7 @@ require (
 	github.com/tencentcloud/CubeSandbox/pkgs/blobstore v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/cubedb v0.0.0-00010101000000-000000000000
 	github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline v0.0.0
+	github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest v0.0.0
 	go.opentelemetry.io/otel v1.43.0
 	go.opentelemetry.io/otel/sdk v1.43.0
 	go.opentelemetry.io/otel/trace v1.43.0
@@ -186,6 +187,8 @@ replace github.com/tencentcloud/CubeSandbox/pkgs/blobstore => ../pkgs/blobstore
 replace github.com/tencentcloud/CubeSandbox/pkgs/proto => ../pkgs/proto
 
 replace github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart => ../pkgs/sandboxrestart
+
+replace github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest => ../pkgs/rootfsmanifest
 
 replace github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode => ../pkgs/snapshotmode
 
