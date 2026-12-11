@@ -197,6 +197,10 @@ fn build_template_routes(state: &AppState, auth_configured: bool) -> Router<AppS
             get(templates::get_template_by_alias),
         )
         .route("/templates/:templateID", get(templates::get_template))
+        .route(
+            "/templates/:templateID/replicas/storage",
+            get(templates::get_template_replica_storage),
+        )
         .route("/templates/:templateID", post(templates::rebuild_template))
         .route("/templates/:templateID", patch(templates::update_template))
         .route(
@@ -1728,5 +1732,91 @@ mod tests {
             .await;
         assert_eq!(omitted_resp.status_code(), StatusCode::ACCEPTED);
         assert_deprecation(&omitted_resp, false);
+    }
+}
+
+#[cfg(test)]
+mod replica_storage_tests {
+    use super::*;
+    use crate::{
+        config::ServerConfig,
+        logging::{arc, noop::NoopLogger},
+    };
+    use axum::{
+        extract::Query,
+        http::{HeaderName, HeaderValue, StatusCode},
+        Json,
+    };
+    use axum_test::TestServer;
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn replica_storage_route_auth_contract_and_not_found() {
+        async fn backend(Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+            if query["template_id"] == "missing" {
+                return Json(json!({"ret":{"ret_code":130404,"ret_msg":"template not found"}}));
+            }
+            assert_eq!(query["template_id"], "tpl with space");
+            Json(json!({
+                "ret":{"ret_code":200,"ret_msg":"success"},
+                "templateID":"tpl with space",
+                "replicas":[
+                    {"nodeID":"one","nodeIP":"10.0.0.1","status":"READY","backend":"xfs",
+                     "storage":{"rootfsLogicalSizeBytes":1073741824,"rootfsAllocatedSizeBytes":0,
+                       "memoryAllocatedSizeBytes":null,"metadataAllocatedSizeBytes":4096,"totalAllocatedSizeBytes":null},
+                     "allocationSemantics":"referenced","warnings":["shared extents"],"collectedAt":"2026-12-11T00:00:00Z"},
+                    {"nodeID":"two","nodeIP":"10.0.0.2","status":"READY","backend":"s3",
+                     "storage":null,"error":{"code":"CUBELET_UNAVAILABLE","message":"Failed to query Cubelet"}}
+                ]
+            }))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/cube/template/replicas/storage", get(backend)),
+            )
+            .await
+            .unwrap();
+        });
+        let mut config = ServerConfig::default();
+        config.cubemaster_url = format!("http://{address}");
+        config.cube_api_key = Some("storage-test-key".into());
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).unwrap();
+        let path = "/templates/tpl%20with%20space/replicas/storage";
+        assert_eq!(
+            server.get(path).await.status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = server
+            .get(path)
+            .add_header(
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_static("storage-test-key"),
+            )
+            .await;
+        assert_eq!(response.status_code(), StatusCode::OK);
+        let body: Value = response.json();
+        assert_eq!(body["templateID"], "tpl with space");
+        assert_eq!(
+            body["replicas"][0]["storage"]["rootfsAllocatedSizeBytes"],
+            0
+        );
+        assert!(body["replicas"][0]["storage"]["totalAllocatedSizeBytes"].is_null());
+        assert_eq!(body["replicas"][0]["allocationSemantics"], "referenced");
+        assert_eq!(body["replicas"][1]["error"]["code"], "CUBELET_UNAVAILABLE");
+        assert!(body.get("ret").is_none());
+        let missing = server
+            .get("/templates/missing/replicas/storage")
+            .add_header(
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_static("storage-test-key"),
+            )
+            .await;
+        assert_eq!(missing.status_code(), StatusCode::NOT_FOUND);
+        task.abort();
     }
 }

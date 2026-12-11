@@ -2875,3 +2875,57 @@ pub struct ExposedPortEndpoint {
     #[serde(rename = "sandboxIP", skip_serializing_if = "Option::is_none")]
     pub sandbox_ip: Option<String>,
 }
+
+/// Live per-replica snapshot storage inspection. Unknown sizes serialize as null.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct TemplateReplicaStorage {
+    #[serde(rename = "templateID")]
+    pub template_id: String,
+    pub replicas: Vec<ReplicaStorage>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplicaStorage {
+    #[serde(rename = "nodeID")]
+    pub node_id: String,
+    #[serde(rename = "nodeIP")]
+    pub node_ip: String,
+    pub status: String,
+    pub backend: String,
+    #[schema(required = true)]
+    pub storage: Option<ReplicaStorageSizes>,
+    /// referenced includes shared CoW extents; unsupported means no allocation metric.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allocation_semantics: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collected_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ReplicaStorageError>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplicaStorageSizes {
+    /// Provisioned rootfs bytes recorded in the local catalog, not disk usage.
+    #[schema(required = true)]
+    pub rootfs_logical_size_bytes: Option<u64>,
+    /// Referenced allocated bytes, including shared CoW extents. Not exclusive usage.
+    #[schema(required = true)]
+    pub rootfs_allocated_size_bytes: Option<u64>,
+    #[schema(required = true)]
+    pub memory_allocated_size_bytes: Option<u64>,
+    #[schema(required = true)]
+    pub metadata_allocated_size_bytes: Option<u64>,
+    /// Sum only when every component is known; not additive across replicas/templates.
+    #[schema(required = true)]
+    pub total_allocated_size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ReplicaStorageError {
+    pub code: String,
+    pub message: String,
+}

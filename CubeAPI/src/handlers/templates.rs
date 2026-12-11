@@ -419,3 +419,29 @@ pub async fn get_template_build_logs(
         .await?;
     Ok((StatusCode::OK, Json(logs)))
 }
+
+/// Inspect each replica independently. Allocation includes shared CoW extents,
+/// is not exclusive or reclaimable, and must not be summed across templates.
+#[utoipa::path(
+    get,
+    path = "/templates/{templateID}/replicas/storage",
+    security(("apiKeyAuth" = []), ("bearerAuth" = [])),
+    params(("templateID" = String, Path, description = "Template identifier or alias")),
+    responses(
+        (status = 200, description = "Per-replica storage, including partial node failures. Unsupported sizes are null.", body = crate::models::TemplateReplicaStorage),
+        (status = 401, description = "Authentication required", body = ApiError),
+        (status = 404, description = "Template not found", body = ApiError),
+        (status = 500, description = "Unexpected backend error", body = ApiError)
+    )
+)]
+pub async fn get_template_replica_storage(
+    State(state): State<AppState>,
+    Path(template_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    let result = state
+        .services
+        .templates
+        .get_template_replica_storage(&template_id)
+        .await?;
+    Ok((StatusCode::OK, Json(result)))
+}
