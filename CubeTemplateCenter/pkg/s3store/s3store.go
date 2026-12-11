@@ -158,6 +158,18 @@ func (c *Client) Delete(ctx context.Context, artifactID string) error {
 	return c.store.Delete(ctx, c.ObjectKey(artifactID))
 }
 
+// DeleteKey removes the object stored under a user key (the store adds its
+// prefix). Removing an object that does not exist succeeds.
+func (c *Client) DeleteKey(ctx context.Context, key string) error {
+	if err := blobstore.ValidateKey(key); err != nil {
+		return fmt.Errorf("delete object %q: %w", key, err)
+	}
+	if err := c.store.Delete(ctx, key); err != nil && !blobstore.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 // Stat checks whether the artifact object exists.
 func (c *Client) Stat(ctx context.Context, artifactID string) (bool, error) {
 	_, err := c.store.Stat(ctx, c.ObjectKey(artifactID))
