@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
@@ -212,6 +213,7 @@ func (e *Executor) SubmitContext(ctx context.Context, jobID string, req *types.C
 	e.mu.Lock()
 	if _, dup := e.inFlight[jobID]; dup {
 		e.mu.Unlock()
+		buildTotal.WithLabelValues("rejected_duplicate").Inc()
 		return ErrBuildJobDuplicate
 	}
 	e.inFlight[jobID] = struct{}{}
@@ -226,13 +228,16 @@ func (e *Executor) SubmitContext(ctx context.Context, jobID string, req *types.C
 			e.mu.Lock()
 			delete(e.inFlight, jobID)
 			e.mu.Unlock()
+			buildTotal.WithLabelValues("rejected_limit").Inc()
 			return ErrBuildConcurrencyLimit
 		}
 	}
 
+	buildsInflight.Inc()
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
+		defer buildsInflight.Dec()
 		if e.sema != nil {
 			defer func() { <-e.sema }()
 		}
@@ -241,9 +246,15 @@ func (e *Executor) SubmitContext(ctx context.Context, jobID string, req *types.C
 			delete(e.inFlight, jobID)
 			e.mu.Unlock()
 		}()
-		if err := e.build(jobCtx, jobID, req, downloadBaseURL, envdSHA, envdData); err != nil {
+		start := time.Now()
+		err := e.build(jobCtx, jobID, req, downloadBaseURL, envdSHA, envdData)
+		buildDurationSeconds.Observe(time.Since(start).Seconds())
+		if err != nil {
+			buildTotal.WithLabelValues("failure").Inc()
 			log.G(jobCtx).Errorf("build template fail: job_id=%s err=%v", jobID, err)
+			return
 		}
+		buildTotal.WithLabelValues("success").Inc()
 	}()
 	return nil
 }
