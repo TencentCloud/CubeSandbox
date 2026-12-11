@@ -123,10 +123,15 @@ func PublishTemplateBuildFailedForJob(ctx context.Context, jobID string) {
 }
 
 // PublishTemplateBuildStartedForJob publishes template.lifecycle.build.started
-// for a job that has just been accepted for forwarding to CubeTemplateCenter.
-// The build identity is rebuilt from the job row so started, completed and
-// failed describe the same build (same build_mode) without every caller having
-// to reconstruct the request.
+// for a job that has been accepted for a build, and records that the event
+// exists. The build identity is rebuilt from the job row so started, completed
+// and failed describe the same build (same build_mode) without every caller
+// having to reconstruct the request.
+//
+// The record comes first and the event second, so no failure can be published
+// for a job whose start was never announced: a subscriber that sees
+// build.failed always had the chance to see its build.started. Announcing is
+// single-shot — a resumed or replayed build returns here without a second event.
 func PublishTemplateBuildStartedForJob(ctx context.Context, jobID string) {
 	if !lifecyclePublisher.Enabled() {
 		return
@@ -134,6 +139,14 @@ func PublishTemplateBuildStartedForJob(ctx context.Context, jobID string) {
 	job, err := getTemplateImageJobRecordByID(ctx, jobID)
 	if err != nil {
 		log.G(ctx).Warnf("publish template build started: load job fail: job_id=%s err=%v", jobID, err)
+		return
+	}
+	claimed, err := claimBuildStartedAnnouncement(ctx, jobID)
+	if err != nil {
+		log.G(ctx).Warnf("publish template build started: claim announcement fail: job_id=%s err=%v", jobID, err)
+		return
+	}
+	if !claimed {
 		return
 	}
 	PublishTemplateBuildStarted(ctx, job.TemplateID, jobID, job.SourceImageRef, job.InstanceType, templateBuildMode(job))
@@ -258,15 +271,17 @@ func PublishSnapshotCreated(ctx context.Context, snapshotID, sandboxID, template
 }
 
 // PublishSnapshotDeleted publishes the template.lifecycle.snapshot.deleted event.
-func PublishSnapshotDeleted(ctx context.Context, snapshotID, instanceType, errorMsg string) {
+//
+// It fires only on the committed boundary — the snapshot files and the record
+// are gone — and a delete that fails leaves the snapshot in place and publishes
+// nothing. There is therefore no error to carry, and the signature says so: the
+// previous instance_type/error_message parameters were only ever called with
+// empty strings, so the payload table promised a field that could never exist.
+func PublishSnapshotDeleted(ctx context.Context, snapshotID string) {
 	if !lifecyclePublisher.Enabled() {
 		return
 	}
-	fields := webhook.PrepareTemplateLifecycle(webhook.TemplateLifecycleOpts{
-		InstanceType: instanceType,
-		ErrorMsg:     errorMsg,
-	})
-	lifecyclePublisher.PublishSnapshotContext(ctx, webhook.TypeSnapshotDeleted, "", "", snapshotID, fields)
+	lifecyclePublisher.PublishSnapshotContext(ctx, webhook.TypeSnapshotDeleted, "", "", snapshotID, webhook.LifecycleFields{})
 }
 
 // PublishSnapshotRollback publishes the template.lifecycle.snapshot.rollback.completed event.

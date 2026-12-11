@@ -272,6 +272,39 @@ func updateTemplateImageJobTx(tx *gorm.DB, jobID string, values map[string]any) 
 	return nil
 }
 
+// claimBuildStartedAnnouncement marks the job as having announced
+// template.lifecycle.build.started and reports whether this call is the one that
+// did it. The conditional update is what makes the announcement durable and
+// single-shot: a resumed or replayed build cannot announce the same start twice,
+// and the delete-time force-fail path can read the flag instead of inferring a
+// past decision from present artifact state.
+func claimBuildStartedAnnouncement(ctx context.Context, jobID string) (bool, error) {
+	result := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+		Where("job_id = ? AND announced_started = ?", jobID, false).
+		Updates(map[string]any{"announced_started": true, "updated_at": time.Now()})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected > 0, nil
+}
+
+// failTemplateImageJobIfActive moves a job to FAILED only while it is still
+// PENDING or RUNNING, and reports whether this call did it. A force delete that
+// reads the job list, then blocks on cleanup, must not overwrite a READY written
+// in the meantime: the row it saw was active, the row it is about to touch may
+// not be.
+func failTemplateImageJobIfActive(ctx context.Context, jobID string, values map[string]any) (bool, error) {
+	values["status"] = JobStatusFailed
+	values["updated_at"] = time.Now()
+	result := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+		Where("job_id = ? AND status IN ?", jobID, []string{JobStatusPending, JobStatusRunning}).
+		Updates(values)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected > 0, nil
+}
+
 // UpdateTemplateImageJob exports updateTemplateImageJob for the internal
 // status-callback handler used by the remote build mode (CubeTemplateCenter
 // reports job progress back to CubeMaster).
