@@ -52,6 +52,7 @@
     "conflict": "{{message}}",
     "admissionMetadata": "无法读取或校验沙箱资源元数据，请联系管理员检查节点日志并修复记录。",
     "resumeCapacity": "节点资源不足, 无法恢复该沙箱, 请先释放其他实例容量",
+    "resumeStillRunning": "恢复未在请求时间内完成，可能仍在进行中。请稍后刷新；如果沙箱仍是暂停状态，请再次恢复。",
     "resumeCapacityDetail": "节点内存不足, 无法恢复 (还需 {{need}}, 已用 {{used}}, 配额 {{quota}})",
     "resumeCapacityDetailCpu": "节点 CPU 不足, 无法恢复 (还需 {{need}}, 已用 {{used}}, 配额 {{quota}})"
   }

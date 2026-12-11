@@ -52,6 +52,7 @@
     "conflict": "{{message}}",
     "admissionMetadata": "無法讀取或驗證沙箱資源中繼資料，請聯絡管理員檢查節點日誌並修復記錄。",
     "resumeCapacity": "節點資源不足, 無法恢復該沙箱, 請先釋放其他執行個體容量",
+    "resumeStillRunning": "恢復未在請求時間內完成，可能仍在進行中。請稍後重新整理；如果沙箱仍是暫停狀態，請再次恢復。",
     "resumeCapacityDetail": "節點記憶體不足, 無法恢復 (還需 {{need}}, 已用 {{used}}, 配額 {{quota}})",
     "resumeCapacityDetailCpu": "節點 CPU 不足, 無法恢復 (還需 {{need}}, 已用 {{used}}, 配額 {{quota}})"
   }
