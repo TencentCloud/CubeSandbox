@@ -513,24 +513,14 @@ impl CubeMasterClient {
     ) -> Result<TemplateBuildStatusResponse, CubeMasterError> {
         validate_path_segment("build_id", build_id)?;
         let url = format!("{}/cube/template/build/{}/status", self.base_url, build_id);
-        let resp = self
-            .inner
-            .get(&url)
-            .send()
-            .await
-            .map_err(http_err)?;
+        let resp = self.inner.get(&url).send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 
     /// GET /cube/template/compat — template compatibility matrix.
     pub async fn get_template_compat(&self) -> Result<TemplateCompatResponse, CubeMasterError> {
         let url = format!("{}/cube/template/compat", self.base_url);
-        let resp = self
-            .inner
-            .get(&url)
-            .send()
-            .await
-            .map_err(http_err)?;
+        let resp = self.inner.get(&url).send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -588,12 +578,7 @@ impl CubeMasterClient {
     pub async fn get_volume(&self, volume_id: &str) -> Result<GetVolumeResponse, CubeMasterError> {
         validate_volume_id(volume_id)?;
         let url = format!("{}/cube/volume/{}", self.base_url, volume_id);
-        let resp = self
-            .inner
-            .get(&url)
-            .send()
-            .await
-            .map_err(http_err)?;
+        let resp = self.inner.get(&url).send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -619,12 +604,7 @@ impl CubeMasterClient {
     /// empty means filesystem-only is unsupported.
     pub async fn get_capabilities(&self) -> Result<CapabilitiesResponse, CubeMasterError> {
         let url = format!("{}/cube/capabilities", self.base_url);
-        let resp = self
-            .inner
-            .get(&url)
-            .send()
-            .await
-            .map_err(http_err)?;
+        let resp = self.inner.get(&url).send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -635,12 +615,7 @@ impl CubeMasterClient {
     ) -> Result<DeleteVolumeResponse, CubeMasterError> {
         validate_volume_id(volume_id)?;
         let url = format!("{}/cube/volume/{}", self.base_url, volume_id);
-        let resp = self
-            .inner
-            .delete(&url)
-            .send()
-            .await
-            .map_err(http_err)?;
+        let resp = self.inner.delete(&url).send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 }
@@ -2295,7 +2270,10 @@ async fn parse_response<T: for<'de> Deserialize<'de>>(
 
         if let Some(code) = ret_code {
             if code != 0 && code != 200 {
-                if status.is_server_error() || (500..600).contains(&code) || (130500..130600).contains(&code) {
+                if status.is_server_error()
+                    || (500..600).contains(&code)
+                    || (130500..130600).contains(&code)
+                {
                     crate::metrics::inc_upstream_error("api");
                 }
                 let msg = parsed
