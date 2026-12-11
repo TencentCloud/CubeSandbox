@@ -108,6 +108,9 @@ type PreparedSource struct {
 	// (skopeo copy on the dockerless path) can stream pull progress even
 	// though it runs after PrepareSource has returned.
 	OnPullProgress ProgressFunc
+	// OnPullComplete, when non-nil, is invoked on the dockerless path once
+	// skopeo copy finishes downloading and before umoci unpack begins.
+	OnPullComplete func()
 }
 
 // RegistryAuthConfig holds the authentication credentials used for pulling the image

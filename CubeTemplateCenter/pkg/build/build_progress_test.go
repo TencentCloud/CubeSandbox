@@ -218,6 +218,65 @@ func TestBuildWaiterHeartbeatsAndStopsWhenJobEnds(t *testing.T) {
 	}
 }
 
+func TestBuildDockerAndDockerlessDoNotPrematurelyUnpack(t *testing.T) {
+	t.Run("docker", func(t *testing.T) {
+		rec := stubProgressPreamble(t)
+		savedPrepare := prepareBuildSource
+		savedBuildExt4 := buildExt4Artifact
+		t.Cleanup(func() {
+			prepareBuildSource = savedPrepare
+			buildExt4Artifact = savedBuildExt4
+		})
+		prepareBuildSource = func(_ context.Context, spec image.SourceSpec) (*image.PreparedSource, error) {
+			// Docker parser discovers layers lazily: layer 1 "Already exists"
+			// yields TotalLayers=1, CompletedLayers=1 mid-pull.
+			spec.OnPullProgress(image.PullProgress{TotalLayers: 1, CompletedLayers: 1})
+			return nil, errors.New("docker pull failed on layer 2")
+		}
+		if err := Build(context.Background(), "job-docker-fail", buildLockTestRequest("tpl-docker-fail"), "", "", nil); err == nil {
+			t.Fatal("Build() = nil, want docker pull failure")
+		}
+		if got := rec.phases(); strings.Join(got, ",") != "RUNNING:PULLING,FAILED:PULLING" {
+			t.Fatalf("docker phase sequence = %v, want only PULLING", got)
+		}
+	})
+
+	t.Run("dockerless", func(t *testing.T) {
+		rec := stubProgressPreamble(t)
+		savedPrepare := prepareBuildSource
+		savedBuildExt4 := buildExt4Artifact
+		t.Cleanup(func() {
+			prepareBuildSource = savedPrepare
+			buildExt4Artifact = savedBuildExt4
+		})
+		prepareBuildSource = func(_ context.Context, spec image.SourceSpec) (*image.PreparedSource, error) {
+			return &image.PreparedSource{Digest: lockTestDigest, ExportMode: image.ExportModeDockerless, OnPullProgress: spec.OnPullProgress}, nil
+		}
+		buildExt4Artifact = func(ctx context.Context, source *image.PreparedSource, opts image.BuildOptions) (image.BuildResult, error) {
+			// skopeo parser reports TotalLayers=len(seen), so blob 1 done has 1/1
+			// while blob 2 is still downloading.
+			source.OnPullProgress(image.PullProgress{TotalLayers: 1, CompletedLayers: 1})
+			if got := rec.phases(); strings.Join(got, ",") != "RUNNING:PULLING" {
+				t.Errorf("dockerless flipped phase prematurely after blob 1: %v", got)
+			}
+			if source.OnPullComplete != nil {
+				source.OnPullComplete()
+			}
+			if err := opts.PostRootfsExport(ctx, t.TempDir()); err != nil {
+				return image.BuildResult{}, err
+			}
+			return image.BuildResult{}, errors.New("mkfs.ext4 failed")
+		}
+		if err := Build(context.Background(), "job-dockerless", buildLockTestRequest("tpl-dockerless"), "", "", nil); err == nil {
+			t.Fatal("Build() = nil, want injected mkfs failure")
+		}
+		want := []string{"RUNNING:PULLING", "RUNNING:UNPACKING", "RUNNING:BUILDING_EXT4", "FAILED:BUILDING_EXT4"}
+		if got := rec.phases(); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("dockerless phase sequence = %v, want %v", got, want)
+		}
+	})
+}
+
 func TestBuildWaiterReportsFailedWhenCanceled(t *testing.T) {
 	rec := stubProgressPreamble(t)
 	shrinkLockWait(t)
@@ -227,10 +286,26 @@ func TestBuildWaiterReportsFailedWhenCanceled(t *testing.T) {
 	unlock := artifactBuildLocks.Lock(fingerprint)
 	defer unlock()
 
+	waiting := make(chan struct{}, 1)
+	savedActive := checkBuildJobActive
+	t.Cleanup(func() { checkBuildJobActive = savedActive })
+	checkBuildJobActive = func(context.Context, string) (bool, string, error) {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+		return true, templatecenter.JobStatusRunning, nil
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- Build(ctx, "job-waiter-cancel", req, "", "", nil) }()
-	time.Sleep(30 * time.Millisecond)
+
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiter never entered the lock-wait loop")
+	}
 	cancel()
 
 	select {

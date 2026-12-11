@@ -76,6 +76,9 @@ func dockerlessExportImageRootfs(ctx context.Context, source *PreparedSource, de
 	if err := skopeoCopy(ctx, skopeoArgs, source.OnPullProgress, source.CompressedSizeBytes); err != nil {
 		return fmt.Errorf("skopeo copy %s failed: %w", source.LocalRef, err)
 	}
+	if source.OnPullComplete != nil {
+		source.OnPullComplete()
+	}
 
 	umociImageRef := ociLayoutImageRef(ociDir, source.LocalRef)
 	// Only pass --rootless when we are NOT running as root. --rootless makes

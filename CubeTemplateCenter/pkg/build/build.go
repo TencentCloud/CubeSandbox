@@ -93,6 +93,9 @@ func (k *keyedMutex) Lock(key string) func() {
 // LockContext is Lock that gives up when ctx is done or when onWait, called
 // every interval while waiting, returns an error.
 func (k *keyedMutex) LockContext(ctx context.Context, key string, interval time.Duration, onWait func() error) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	it := k.acquireItem(key)
 	var tick <-chan time.Time
 	if interval > 0 && onWait != nil {
@@ -196,12 +199,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		RegistryUsername: req.RegistryUsername,
 		RegistryPassword: req.RegistryPassword,
 		DownloadBaseURL:  downloadBaseURL,
-		OnPullProgress: func(p image.PullProgress) {
-			pullProgress.onProgress(p)
-			if p.TotalLayers > 0 && p.CompletedLayers >= p.TotalLayers {
-				markUnpacking()
-			}
-		},
+		OnPullProgress:   pullProgress.onProgress,
 	})
 	if source != nil {
 		prepareSpan.SetAttributes(
@@ -229,11 +227,27 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	}
 	// Docker/Podman engine pulls complete inside PrepareSource; dockerless and
 	// native modes keep streaming during BuildExt4, so their flush waits.
+	// Only native mode knows TotalLayers up front from the manifest; dockerless
+	// and docker parsers count layers lazily as stdout lines appear, so they
+	// must not infer pull completion from CompletedLayers >= TotalLayers.
 	pullProgressFlushed := false
-	if source.ExportMode == image.ExportModeDocker {
+	switch source.ExportMode {
+	case image.ExportModeDocker:
 		pullProgress.flush(true)
 		pullProgressFlushed = true
 		markUnpacking()
+	case image.ExportModeNative:
+		baseOnProgress := source.OnPullProgress
+		source.OnPullProgress = func(p image.PullProgress) {
+			if baseOnProgress != nil {
+				baseOnProgress(p)
+			}
+			if p.TotalLayers > 0 && p.CompletedLayers >= p.TotalLayers {
+				markUnpacking()
+			}
+		}
+	case image.ExportModeDockerless:
+		source.OnPullComplete = markUnpacking
 	}
 
 	// Step 3: Resolve envd payload (same validation as local mode)
@@ -346,8 +360,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 			return err
 		}
 		if !errors.Is(err, lock.ErrBuildInProgress) {
-			telemetry.End(waitSpan, err)
-			return err
+			return abortWait(err)
 		}
 		logger.Infof("another replica is building spec %s, waiting to reuse", fingerprint[:16])
 
@@ -361,6 +374,9 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		case <-ctx.Done():
 			return abortWait(ctx.Err())
 		case <-time.After(buildLockPollInterval):
+		}
+		if ctx.Err() != nil {
+			return abortWait(ctx.Err())
 		}
 		if err := onWait(); err != nil {
 			return abortWait(err)
@@ -417,7 +433,7 @@ func reportBuildFailed(ctx context.Context, reporter *Reporter, jobID string, lo
 	if phase == "" {
 		phase, _ = reporter.CurrentPhase()
 	}
-	if ctx.Err() != nil {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		errMsg = "build aborted because TemplateCenter stopped it: " + errMsg
 	}
 	if err := reporter.Report(ctx, jobID, map[string]any{

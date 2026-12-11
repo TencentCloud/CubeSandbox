@@ -471,15 +471,39 @@ func (s *statusLog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+func (s *statusLog) seenCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.seen)
+}
+
 func (s *statusLog) acceptedEntries() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string(nil), s.accepted...)
 }
 
+func TestHeartbeatSkipsAcknowledgedPhase(t *testing.T) {
+	master := &statusLog{}
+	srv := httptest.NewServer(master)
+	defer srv.Close()
+	r := newTestReporter(t, srv)
+
+	if err := r.Report(context.Background(), "job-hb", map[string]any{"status": "RUNNING", "phase": "PULLING", "progress": 5}); err != nil {
+		t.Fatal(err)
+	}
+	stop := r.StartHeartbeat(context.Background(), "job-hb", 2*time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
+	stop()
+
+	if got := master.seenCount(); got != 1 {
+		t.Fatalf("saw %d request(s) after an acknowledged phase report, want 1 (no redundant heartbeats)", got)
+	}
+}
+
 func TestHeartbeatRepairsLostPhaseReport(t *testing.T) {
 	// Every attempt of the UNPACKING report fails; only the heartbeat can
-	// get the phase to CubeMaster afterwards.
+	// get the phase to CubeMaster afterwards, and once delivered it stops.
 	master := &statusLog{failFirst: reportMaxAttempts}
 	srv := httptest.NewServer(master)
 	defer srv.Close()
@@ -492,74 +516,137 @@ func TestHeartbeatRepairsLostPhaseReport(t *testing.T) {
 	defer stop()
 
 	deadline := time.Now().Add(2 * time.Second)
+	repaired := false
 	for time.Now().Before(deadline) {
 		for _, e := range master.acceptedEntries() {
 			if e == "RUNNING:UNPACKING" {
-				return
+				repaired = true
+				break
 			}
+		}
+		if repaired {
+			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("heartbeat never delivered the lost phase; accepted=%v", master.acceptedEntries())
+	if !repaired {
+		t.Fatalf("heartbeat never delivered the lost phase; accepted=%v", master.acceptedEntries())
+	}
+	time.Sleep(25 * time.Millisecond)
+	stop()
+	if got := len(master.acceptedEntries()); got != 1 {
+		t.Fatalf("heartbeat kept sending after repairing the lost phase; accepted=%v", master.acceptedEntries())
+	}
 }
 
 func TestHeartbeatStopsAfterTerminalReport(t *testing.T) {
-	master := &statusLog{}
+	// Fail the initial phase report and several heartbeat attempts so heartbeats
+	// are actively retrying when BUILT is sent.
+	master := &statusLog{failFirst: reportMaxAttempts + 2}
 	srv := httptest.NewServer(master)
 	defer srv.Close()
 	r := newTestReporter(t, srv)
 
-	if err := r.Report(context.Background(), "job-hb", map[string]any{"status": "RUNNING", "phase": "BUILDING_EXT4", "progress": 40}); err != nil {
-		t.Fatal(err)
+	if err := r.Report(context.Background(), "job-hb", map[string]any{"status": "RUNNING", "phase": "BUILDING_EXT4", "progress": 40}); err == nil {
+		t.Fatal("expected initial phase report to fail so heartbeat stays active")
 	}
 	stop := r.StartHeartbeat(context.Background(), "job-hb", 2*time.Millisecond)
 	defer stop()
-	time.Sleep(20 * time.Millisecond)
+
+	// Wait until at least one heartbeat attempt has fired.
+	deadline := time.Now().Add(2 * time.Second)
+	for master.seenCount() <= reportMaxAttempts && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if master.seenCount() <= reportMaxAttempts {
+		t.Fatal("expected heartbeat attempt before terminal report")
+	}
+
+	// Allow BUILT through regardless of how many heartbeats ran.
+	master.mu.Lock()
+	master.failFirst = 0
+	master.mu.Unlock()
 	if err := r.Report(context.Background(), "job-hb", map[string]any{"status": "BUILT", "phase": "READY", "progress": 100}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(30 * time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
 	stop()
 
 	entries := master.acceptedEntries()
-	last := -1
-	for i, e := range entries {
-		if e == "BUILT:READY" {
-			last = i
-		}
-	}
-	if last < 0 {
-		t.Fatalf("terminal report missing: %v", entries)
-	}
-	if last != len(entries)-1 {
-		t.Fatalf("heartbeat reached CubeMaster after the terminal report: %v", entries[last:])
-	}
-	if len(entries) < 3 {
-		t.Fatalf("expected heartbeats before the terminal report, got %v", entries)
+	if len(entries) == 0 || entries[len(entries)-1] != "BUILT:READY" {
+		t.Fatalf("terminal report must be the last accepted entry, got %v", entries)
 	}
 }
 
 func TestHeartbeatStopsAfterRepairWindow(t *testing.T) {
-	master := &statusLog{}
+	// Keep failing every attempt so phaseDirty stays true; heartbeats must
+	// still stop once heartbeatRepairWindow elapses.
+	master := &statusLog{failFirst: 1000}
 	srv := httptest.NewServer(master)
 	defer srv.Close()
 	r := newTestReporter(t, srv)
 	origWindow := heartbeatRepairWindow
-	heartbeatRepairWindow = 30 * time.Millisecond
+	heartbeatRepairWindow = 40 * time.Millisecond
 	t.Cleanup(func() { heartbeatRepairWindow = origWindow })
 
-	if err := r.Report(context.Background(), "job-hb", map[string]any{"status": "RUNNING", "phase": "BUILDING_EXT4", "progress": 40}); err != nil {
-		t.Fatal(err)
+	if err := r.Report(context.Background(), "job-hb", map[string]any{"status": "RUNNING", "phase": "BUILDING_EXT4", "progress": 40}); err == nil {
+		t.Fatal("expected initial phase report to fail")
 	}
 	stop := r.StartHeartbeat(context.Background(), "job-hb", 2*time.Millisecond)
 	defer stop()
-	time.Sleep(100 * time.Millisecond)
-	settled := len(master.acceptedEntries())
-	time.Sleep(50 * time.Millisecond)
-	if got := len(master.acceptedEntries()); got != settled {
-		t.Fatalf("heartbeat kept re-sending a phase older than the repair window (%d -> %d reports); a stuck step would never go stale", settled, got)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for master.seenCount() <= reportMaxAttempts && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
 	}
-	if settled < 3 {
-		t.Fatalf("expected heartbeats inside the repair window, got %d reports", settled)
+	if master.seenCount() <= reportMaxAttempts {
+		t.Fatal("expected heartbeat attempts inside the repair window")
+	}
+	time.Sleep(80 * time.Millisecond)
+	settled := master.seenCount()
+	time.Sleep(40 * time.Millisecond)
+	if got := master.seenCount(); got != settled {
+		t.Fatalf("heartbeat kept re-sending a phase older than the repair window (%d -> %d requests); a stuck step would never go stale", settled, got)
+	}
+}
+
+func TestTerminalReportCanceledMidRetry(t *testing.T) {
+	var calls int32
+	firstAttempt := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			select {
+			case firstAttempt <- struct{}{}:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	origGrace, origMax := terminalReportCancelGrace, reportMaxBackoff
+	terminalReportCancelGrace = 40 * time.Millisecond
+	t.Cleanup(func() { terminalReportCancelGrace, reportMaxBackoff = origGrace, origMax })
+
+	r := newTestReporter(t, srv)
+	reportMaxBackoff = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		<-firstAttempt
+		cancel()
+	}()
+
+	start := time.Now()
+	err := r.Report(ctx, "job-mid-cancel", map[string]any{"status": "FAILED", "error_message": "boom"})
+	if err == nil {
+		t.Fatal("Report() returned nil against a 503 server")
+	}
+	if atomic.LoadInt32(&calls) < 2 {
+		t.Fatalf("server saw %d call(s), want retries during grace after mid-retry cancel", calls)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Report() took %s after mid-retry cancel, want it bounded by grace %s", elapsed, terminalReportCancelGrace)
 	}
 }
