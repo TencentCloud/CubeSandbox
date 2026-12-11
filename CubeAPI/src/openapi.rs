@@ -16,13 +16,13 @@ use crate::{
         CreateSnapshotRequest, CreateTemplateRequest, ForkError, ForkRequest, ForkResult,
         NetworkQosConfig, NewSandbox, NewSandboxV2, NewVolume, NewVolumeV2, QosConfig,
         RebuildTemplateRequest, RefreshRequest, ResumedSandbox, RollbackRequest, RollbackResponse,
-        Sandbox, SandboxDetail, SandboxLogEntry, SandboxLogs, SandboxLogsV2Response, SandboxState,
-        SandboxVolumeMount, SetTemplateAliasRequest, SetTimeoutRequest, SnapshotInfo,
-        SnapshotListItem, TemplateAliasLookupResponse, TemplateBuildJob, TemplateBuildStatus,
-        TemplateCompatAdoptResponseView, TemplateCompatMatrixView, TemplateCompatRowView,
-        TemplateCompatSummaryView, TemplateDetail, TemplateLifecycle, TemplateLifecycleExec,
-        TemplateLifecycleHook, TemplateNodeCompatView, TemplateSummary,
-        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeContentRequest,
+        Sandbox, SandboxDetail, SandboxLogEntry, SandboxLogs, SandboxLogsV2Response,
+        SandboxResumeAccepted, SandboxState, SandboxVolumeMount, SetTemplateAliasRequest,
+        SetTimeoutRequest, SnapshotInfo, SnapshotListItem, TemplateAliasLookupResponse,
+        TemplateBuildJob, TemplateBuildStatus, TemplateCompatAdoptResponseView,
+        TemplateCompatMatrixView, TemplateCompatRowView, TemplateCompatSummaryView, TemplateDetail,
+        TemplateLifecycle, TemplateLifecycleExec, TemplateLifecycleHook, TemplateNodeCompatView,
+        TemplateSummary, UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeContentRequest,
         VolumeContentUrls, VolumeDetails,
     },
 };
@@ -139,6 +139,7 @@ impl Modify for SecurityAddon {
         ConnectSandbox,
         ConnectSandboxV2,
         ResumedSandbox,
+        SandboxResumeAccepted,
         AttachVolumeRequest,
         SetTimeoutRequest,
         UpdateSandboxNetworkRequest,
@@ -247,6 +248,61 @@ mod tests {
                 names.contains(&expected),
                 "missing `{expected}` in {names:?}"
             );
+        }
+    }
+
+    #[test]
+    fn resume_202_contract_matches_checked_in_spec() {
+        let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
+        let checked_in: serde_json::Value =
+            serde_norway::from_str(include_str!("../../openapi.yml"))
+                .expect("parse checked-in spec");
+
+        let pointer = "/paths/~1sandboxes~1{sandboxID}~1resume/post/responses/202";
+        let response = generated
+            .pointer(pointer)
+            .expect("resume 202 response schema");
+        assert_eq!(
+            response["content"]["application/json"]["schema"]["$ref"],
+            serde_json::json!("#/components/schemas/SandboxResumeAccepted")
+        );
+        assert!(
+            response["headers"]["Retry-After"].is_object(),
+            "resume 202 must document a Retry-After header"
+        );
+        assert_eq!(checked_in.pointer(pointer), Some(response));
+
+        let schema_pointer = "/components/schemas/SandboxResumeAccepted";
+        assert!(generated.pointer(schema_pointer).is_some());
+        assert_eq!(
+            checked_in.pointer(schema_pointer),
+            generated.pointer(schema_pointer)
+        );
+    }
+
+    #[test]
+    fn connect_503_contract_mentions_background_resume() {
+        let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
+        let checked_in: serde_json::Value =
+            serde_norway::from_str(include_str!("../../openapi.yml"))
+                .expect("parse checked-in spec");
+
+        for pointer in [
+            "/paths/~1sandboxes~1{sandboxID}~1connect/post/responses/503/description",
+            "/paths/~1v2~1sandboxes~1{sandboxID}~1connect/post/responses/503/description",
+        ] {
+            let description = generated
+                .pointer(pointer)
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("missing description at {pointer}"));
+            // The description must stay neutral about *why* the request did
+            // not finish: a connect can also be waiting on the sandbox lock,
+            // before any resume has even started, not only "resuming".
+            assert!(
+                description.contains("did not finish within the request budget"),
+                "pointer={pointer} description={description}"
+            );
+            assert_eq!(checked_in.pointer(pointer), generated.pointer(pointer));
         }
     }
 }

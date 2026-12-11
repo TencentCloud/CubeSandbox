@@ -1050,6 +1050,20 @@ pub struct ResumedSandbox {
     pub auto_pause: bool,
 }
 
+/// Body of `202 Accepted` from POST /sandboxes/{id}/resume: the resume did
+/// not finish within the request budget. It may still be running on the
+/// server or may not have started yet, so call resume or connect again; a
+/// resume still running is waited for, not repeated. Success is 201, or 409
+/// while GET /sandboxes/{id} shows the sandbox running.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct SandboxResumeAccepted {
+    #[serde(rename = "sandboxID")]
+    pub sandbox_id: String,
+    /// Always `resuming`.
+    pub state: String,
+    pub message: String,
+}
+
 /// Request body for POST /sandboxes/{id}/connect.
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct ConnectSandbox {
