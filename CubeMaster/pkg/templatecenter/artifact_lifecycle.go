@@ -17,6 +17,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/tcclient"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -46,9 +47,9 @@ var requestTemplateCenterArtifactDelete = func(ctx context.Context, artifactID s
 }
 
 // countArtifactReferencesTx counts live references to artifactID: replicas,
-// in-flight jobs (PENDING/RUNNING/BUILT), definitions, and snapshots. Rows of
-// excludeTemplateID are ignored. BUILT counts because registration and
-// distribution are still pending.
+// in-flight jobs (PENDING/RUNNING/BUILT), definitions, snapshots, and pause
+// bindings. Rows of excludeTemplateID are ignored. BUILT counts because
+// registration and distribution are still pending.
 func countArtifactReferencesTx(ctx context.Context, tx *gorm.DB, artifactID, excludeTemplateID string) (int64, error) {
 	_ = ctx
 	artifactID = strings.TrimSpace(artifactID)
@@ -107,7 +108,21 @@ func countArtifactReferencesTx(ctx context.Context, tx *gorm.DB, artifactID, exc
 	if err := sq.Find(&snapshots).Error; err != nil {
 		return 0, err
 	}
-	return replicaCount + jobCount + defCount + int64(len(snapshots)), nil
+
+	// A paused sandbox only resumes on the exact rootfs its memory snapshot
+	// was taken on, so its binding keeps the artifact until Resume or Delete
+	// removes it. DELETE_FAILED bindings belong to deleted sandboxes. A NULL
+	// binding (not backfilled yet, or no readable sandbox spec) is not counted
+	// here: cleanupArtifactFully and redo treat every artifact as referenced
+	// until this process has completed a backfill, and every GC pass
+	// backfills before choosing candidates (see ensurePauseRootfsBackfill).
+	var pauseCount int64
+	if err := tx.Table(constants.PauseSnapshotTableName).
+		Where("rootfs_artifact_id = ? AND status <> ?", artifactID, pausesnap.StatusDeleteFailed).
+		Count(&pauseCount).Error; err != nil {
+		return 0, err
+	}
+	return replicaCount + jobCount + defCount + int64(len(snapshots)) + pauseCount, nil
 }
 
 // cleanupArtifactFully implements the three-phase last-owner-cleanup for one
@@ -116,16 +131,17 @@ func countArtifactReferencesTx(ctx context.Context, tx *gorm.DB, artifactID, exc
 //
 //	Phase 1 (short TX, artifact row FOR UPDATE): drop excludeTemplateID's
 //	  replica bindings for this artifact, count remaining references; if any
-//	  remain, keep the artifact. Otherwise snapshot the placement nodes and
-//	  mark the row CLEANUP_PENDING.
+//	  remain, or this process has not completed a pause-pin backfill yet,
+//	  keep the artifact. Otherwise snapshot the placement nodes and mark the
+//	  row CLEANUP_PENDING.
 //	Phase 2 (no lock, no TX, idempotent): destroy the ext4 files on every
 //	  placement node.
 //	Phase 3 (short TX, FOR UPDATE): only if node-side physical deletes
-//	  succeeded, re-check that references are still zero and status is still
-//	  CLEANUP_PENDING, then remove the master-local ext4 under the row lock
-//	  before deleting placement rows and the artifact row; if it was
-//	  re-referenced meanwhile, leave status as-is and return so Phase 1 /
-//	  claimRootfsArtifactForBuild can converge it.
+//	  succeeded, re-check that references are still zero, the backfill has
+//	  completed, and status is still CLEANUP_PENDING, then remove the
+//	  master-local ext4 under the row lock before deleting placement rows and
+//	  the artifact row; if it was re-referenced meanwhile, leave status as-is
+//	  and return so Phase 1 / claimRootfsArtifactForBuild can converge it.
 //
 // Partial physical failures (a node still running a sandbox, transient RPC
 // errors) leave the row in CLEANUP_PENDING and return nil so template deletion
@@ -166,9 +182,10 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 		if err != nil {
 			return err
 		}
-		if remaining > 0 {
-			// Still referenced by another template/job: keep it, renew the GC
-			// TTL, and revert a stale CLEANUP_PENDING back to READY so a
+		if remaining > 0 || !pauseRootfsBackfillComplete() {
+			// Still referenced by another template/job, or a pause binding
+			// not backfilled yet may pin it: keep it, renew the GC TTL, and
+			// revert a stale CLEANUP_PENDING back to READY so a
 			// re-referenced artifact becomes reusable again.
 			updates := map[string]any{"gc_deadline": time.Now().Add(defaultTemplateArtifactTTL).Unix()}
 			if artifact.Status == ArtifactStatusCleanupPending {
@@ -280,8 +297,9 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 		// rebuilds the physical files; in that case we must NOT delete and must
 		// NOT clobber that build's status (reverting to READY would expose a row
 		// pointing at the files we just deleted). Back off and let the build /
-		// GC converge.
-		if remaining > 0 || artifact.Status != ArtifactStatusCleanupPending {
+		// GC converge. The same holds while a pause binding not backfilled yet
+		// may pin the artifact: the row stays CLEANUP_PENDING for a later GC.
+		if remaining > 0 || !pauseRootfsBackfillComplete() || artifact.Status != ArtifactStatusCleanupPending {
 			return nil
 		}
 		if err := markArtifactNodePlacementsDeferredTx(tx, artifactID, deferredNodeIDs, time.Now().Unix()); err != nil {

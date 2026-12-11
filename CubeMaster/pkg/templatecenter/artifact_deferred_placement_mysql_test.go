@@ -43,6 +43,7 @@ func newPlacementCleanupHarness(t *testing.T) *placementCleanupHarness {
 		&models.TemplateImageJob{},
 		&models.TemplateDefinition{},
 		&models.SnapshotRecord{},
+		&models.PauseSnapshotRecord{},
 	); err != nil {
 		t.Fatalf("AutoMigrate: %v", err)
 	}
