@@ -140,8 +140,9 @@ func countArtifactReferencesTx(ctx context.Context, tx *gorm.DB, artifactID, exc
 //	  succeeded, re-check that references are still zero, the backfill has
 //	  completed, and status is still CLEANUP_PENDING, then remove the
 //	  master-local ext4 under the row lock before deleting placement rows and
-//	  the artifact row; if it was re-referenced meanwhile, leave status as-is
-//	  and return so Phase 1 / claimRootfsArtifactForBuild can converge it.
+//	  the artifact row, and release the artifact's rootfs blob links; if it was
+//	  re-referenced meanwhile, leave status as-is and return so Phase 1 /
+//	  claimRootfsArtifactForBuild can converge it.
 //
 // Partial physical failures (a node still running a sandbox, transient RPC
 // errors) leave the row in CLEANUP_PENDING and return nil so template deletion
@@ -297,8 +298,12 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 		// rebuilds the physical files; in that case we must NOT delete and must
 		// NOT clobber that build's status (reverting to READY would expose a row
 		// pointing at the files we just deleted). Back off and let the build /
-		// GC converge. The same holds while a pause binding not backfilled yet
-		// may pin the artifact: the row stays CLEANUP_PENDING for a later GC.
+		// GC converge.
+		//
+		// The backfill check is defensive: pauseRootfsBackfillDone never
+		// reverts, and phase 1 already kept the artifact while it was unset,
+		// so phase 3 cannot see it unset today. It stays so that phase 3 never
+		// finalizes on weaker conditions than phase 1.
 		if remaining > 0 || !pauseRootfsBackfillComplete() || artifact.Status != ArtifactStatusCleanupPending {
 			return nil
 		}
@@ -306,6 +311,13 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 			return err
 		}
 		if err := deleteArtifactNodePlacementsTx(tx, artifactID, deferredNodeIDs); err != nil {
+			return err
+		}
+		// An EROFS artifact's blobs outlive it by the blob GC grace period:
+		// release its links and let blobs no other artifact links wait for
+		// deletion. An artifact a pause binding pins never gets here, so its
+		// blobs stay available.
+		if err := releaseRootfsArtifactBlobsTx(tx, artifactID, time.Now()); err != nil {
 			return err
 		}
 		finalized = true

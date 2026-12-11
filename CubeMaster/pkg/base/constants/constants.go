@@ -280,6 +280,12 @@ const (
 	// last-owner-cleanup / GC paths can enumerate every node that ever held an
 	// artifact even after the referencing replica rows are gone.
 	ArtifactNodePlacementTableName = "t_cube_artifact_node_placement"
+	// RootfsBlobTableName holds every stored object of a layered EROFS rootfs
+	// artifact (meta, layers, inject), with its deletion state machine.
+	RootfsBlobTableName = "t_cube_rootfs_blob"
+	// RootfsArtifactBlobTableName links an EROFS artifact to its blobs in
+	// composite order.
+	RootfsArtifactBlobTableName = "t_cube_rootfs_artifact_blob"
 )
 
 const (
