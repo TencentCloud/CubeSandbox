@@ -55,6 +55,25 @@ Cube Sandbox is a high-performance, out-of-the-box secure sandbox service built 
 <table>
   <tr>
     <td align="right" valign="top" width="100">
+      <a href="./docs/changelog/v0.9.0.md">
+        <img src="https://img.shields.io/badge/v0.9.0-2026.12.11-0ea5e9?style=flat-square" alt="v0.9.0" />
+      </a>
+    </td>
+    <td valign="top">
+      <strong>v0.9: Cubestor storage engine, cross-node fault recovery, dynamic resource scale-up, K8s canary upgrades</strong><br/>
+      <b>Cubestor storage engine</b> — combines local disk I/O speed with cross-node pause/resume and pluggable shared backends<br/>
+      <b>Cross-node fault recovery</b> — one-click evacuation &amp; rebuild on node failure and automatic recovery after host reboots<br/>
+      <b>Dynamic resource scale-up</b> — expand CPU, memory, and disk capacity at sandbox creation without rebuilding templates<br/>
+      <b>K8s canary upgrades</b> — batched blue-green compute upgrades &amp; rollback with automatic sandbox protection; plus DAMON memory reclaim, live Volume mount, OTel tracing, and more<br/>
+      <a href="./docs/changelog/v0.9.0.md">Changelog →</a> ·
+      <a href="./docs/guide/cross-node-snapshot/cubestor.md">Cubestor →</a> ·
+      <a href="./docs/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark.md">Benchmark →</a> ·
+      <a href="./docs/guide/dynamic-cpu-memory-resize.md">Dynamic scale-up →</a> ·
+      <a href="./docs/guide/kubernetes/upgrade.md">K8s upgrade →</a>
+    </td>
+  </tr>
+  <tr>
+    <td align="right" valign="top" width="100">
       <a href="./docs/changelog/v0.8.0.md">
         <img src="https://img.shields.io/badge/v0.8.0-2026.11.12-d63384?style=flat-square" alt="v0.8.0" />
       </a>
@@ -174,32 +193,51 @@ Cube Sandbox is a high-performance, out-of-the-box secure sandbox service built 
   </tr>
   <tr align="center" valign="top">
     <td width="33%">
-      <strong>📦 High-density Deployment</strong><br/><br/>
-      &lt;5MB overhead per sandbox enables thousands of instances per server via kernel sharing and Copy-on-Write (CoW). Supports automatic sandbox pause and resume, further improving deployment density and cost optimization.<br/><br/>
-      <a href="./docs/guide/quickstart.md">Quick start →</a>
+      <strong>📦 High-density &amp; DAMON Reclaim</strong><br/><br/>
+      &lt;5MB overhead per sandbox enables thousands of instances per server via CoW and Linux DAMON proactive memory reclaim, plus automatic pause/resume.<br/><br/>
+      <a href="./docs/guide/memory-reclaim.md">Memory reclaim →</a>
     </td>
     <td width="33%">
       <strong>🛡️ Network Security</strong><br/><br/>
-      eBPF-based inter-sandbox isolation and egress filtering at kernel level; built-in L7 security proxy enables per-domain/path/method policies with automatic credential injection — secrets never visible to sandbox code.<br/><br/>
+      eBPF-based inter-sandbox isolation and egress filtering at kernel level; built-in L7 security proxy supports domain/port policies and automatic credential injection.<br/><br/>
       <a href="./docs/guide/security-proxy.md">Security proxy guide →</a>
     </td>
     <td width="33%">
       <strong>📸 Flexible State Management</strong><br/><br/>
-      High-frequency snapshot and rollback at hundred-millisecond granularity. Create checkpoints on running sandboxes, roll back to any saved state at any time, or fork from a specific state to explore in parallel.<br/><br/>
-      <a href="./docs/changelog/v0.3.0.md">v0.3 changelog →</a>
+      Hundred-millisecond snapshots (full memory or FS-only), rollback to any checkpoint, and parallel state forking for agent exploration and RL.<br/><br/>
+      <a href="./docs/guide/snapshot-rollback-clone.md">Snapshot &amp; clone →</a>
     </td>
   </tr>
   <tr align="center" valign="top">
     <td width="33%">
-      <strong>💾 Volume Framework</strong><br/><br/>
-      E2B-compatible Volume framework that lets users plug in custom backend storage solutions. Volumes have an independent lifecycle and can be shared across sandboxes.<br/><br/>
-      <a href="./docs/guide/volume-plugin.md">Volume plugin →</a>
+      <strong>🧱 Cubestor Storage Engine</strong><br/><br/>
+      Combines node-local XFS hot I/O (189ms template start, 175ms local resume) with on-demand shared fetching and incremental sync for fast cross-node pause/resume.<br/><br/>
+      <a href="./docs/architecture/cubestor-storage.md">Cubestor architecture →</a> ·
+      <a href="./docs/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark.md">Benchmark →</a>
     </td>
     <td width="33%">
-      <strong>🚀 Production Deployment</strong><br/><br/>
-      Deploy production clusters with a hybrid architecture (Kubernetes Helm control plane + bare-metal/VM compute nodes, recommended) or on standard Kubernetes clusters via Helm (preview).<br/><br/>
-      <a href="./docs/guide/hybrid-deploy.md">Hybrid deploy →</a> ·
-      <a href="./docs/guide/kubernetes/">K8s deploy →</a>
+      <strong>🩺 Cross-Node Fault Recovery</strong><br/><br/>
+      Evacuate and rebuild sandboxes onto healthy nodes on host failure, auto-recover local sandboxes after reboots, and keep traffic intact via <code>NodeID</code> dynamic routing.<br/><br/>
+      <a href="./docs/guide/node-operations.md#handle-a-down-node">Fault recovery →</a>
+    </td>
+    <td width="33%">
+      <strong>📐 Dynamic Resource Scale-Up</strong><br/><br/>
+      Scale up CPU and memory via hotplug and expand RootFS online at sandbox creation without rebuilding templates — serve higher tiers from one base template.<br/><br/>
+      <a href="./docs/guide/dynamic-cpu-memory-resize.md">Dynamic scale-up →</a>
+    </td>
+  </tr>
+  <tr align="center" valign="top">
+    <td width="33%">
+      <strong>🚀 K8s Canary &amp; Hybrid Deploy</strong><br/><br/>
+      Batched blue-green K8s compute upgrades via Helm (<code>nodeRollout</code>) with automatic <code>pause-resume</code> protection &amp; Pod Network isolation, plus Hybrid deployment.<br/><br/>
+      <a href="./docs/guide/kubernetes/upgrade.md">K8s canary upgrade →</a> ·
+      <a href="./docs/guide/hybrid-deploy.md">Hybrid deploy →</a>
+    </td>
+    <td width="33%">
+      <strong>💾 Live-Mount Volume Framework</strong><br/><br/>
+      E2B-compatible decoupled Volume framework with live hot-attach, S3 presigned direct reads bypassing the control plane, and S3 / JuiceFS / NFS / COS plugins.<br/><br/>
+      <a href="./docs/guide/volume.md">Using volumes →</a> ·
+      <a href="./docs/guide/volume-plugin.md">Volume plugin →</a>
     </td>
     <td width="33%">
       <strong>💪 ARM Architecture Support</strong><br/><br/>
@@ -258,7 +296,7 @@ In the context of AI Agent code execution, CubeSandbox achieves the perfect bala
 *   *Cold start benchmarked on bare-metal. 60ms at single concurrency; under 50 concurrent creations, avg 67ms, P95 90ms, P99 137ms — consistently sub-150ms.*
 *   *Memory overhead measured with sandbox specs ≤ 32GB. Larger configurations may see a marginal increase.*
 
-For detailed metrics on startup latency and resource overhead, see the [Core Operations Performance Benchmark Report](./docs/blog/posts/2026-06-01-cubesandbox-perf-benchmark.md) (bare metal) and the [PVM Cloud Server Benchmark Report](./docs/blog/posts/2026-06-03-cubesandbox-perf-benchmark-pvm.md).
+For detailed metrics on startup latency, resource overhead, and multi-node cross-host performance, see the [Core Operations Performance Benchmark Report](./docs/blog/posts/2026-06-01-cubesandbox-perf-benchmark.md) (bare metal), the [PVM Cloud Server Benchmark Report](./docs/blog/posts/2026-06-03-cubesandbox-perf-benchmark-pvm.md), and the [Cubestor Multi-Node Performance Benchmark Report](./docs/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark.md).
 
 <table align="center">
   <tr align="center" valign="middle">
@@ -389,11 +427,16 @@ See the full [WebUI console guide](./docs/guide/webui.md).
 
 - [Documentation Home](./docs/index.md) — complete guide navigation
 - ☁️ [PVM Deployment](./docs/guide/pvm-deploy.md) — deploy on ordinary cloud VMs without bare metal or nested virtualization
+- 🧱 [Cubestor Cross-Node Storage](./docs/guide/cross-node-snapshot/cubestor.md) — node-local XFS hot I/O paired with shared baseline sync ([Architecture](./docs/architecture/cubestor-storage.md))
+- 📐 [Dynamic CPU, Memory & Rootfs Scale-Up](./docs/guide/dynamic-cpu-memory-resize.md) — scale up compute and disk specs at sandbox creation without rebuilding templates
+- 🚀 [Kubernetes Canary Upgrades](./docs/guide/kubernetes/upgrade.md) — batched blue-green compute rollouts via Helm (`nodeRollout`) & Pod Network
+- 🩺 [Node Operations & Fault Recovery](./docs/guide/node-operations.md) — node isolation, failed-node evacuation, and machine-type grouping
 - [Template Concepts](./docs/guide/templates.md) — image-to-template concepts and workflows
 - [Example Projects](./docs/guide/tutorials/examples.md) — hands-on examples (code execution, browser automation, OpenClaw integration, RL training, and more)
 - 🖥️ [WebUI Console](./docs/guide/webui.md) — visual management right after install (`:12088`)
 - 🔐 [Security Proxy & Credential Vault](./docs/guide/security-proxy.md) — CubeEgress domain filtering, injection, and auditing
 - 🧩 [Scheduler Plugins](./docs/guide/scheduler-plugin.md) — customize sandbox scheduling with built-in plugins, CEL expressions, or external gRPC plugins
+- 📊 [Observability & Distributed Tracing](./docs/guide/observability.md) — OpenTelemetry lifecycle tracing, component metrics, and Grafana dashboards
 - 🤖 [Digital Assistant AgentHub](./docs/guide/digital-assistant.md) — create and manage OpenClaw assistants (Preview)
 - 💻 [Development Environment (QEMU VM)](./docs/guide/dev-environment.md) — no KVM access? Try Cube Sandbox inside a disposable OpenCloudOS 9 VM
 
@@ -409,9 +452,10 @@ See the full [WebUI console guide](./docs/guide/webui.md).
 | **CubeMaster** | Cluster orchestrator. Receives API requests and dispatches them to corresponding Cubelets. Manages resource scheduling and cluster state. |
 | **CubeProxy** | Reverse proxy, compatible with the E2B protocol, routing requests to the appropriate sandbox instances. |
 | **Cubelet** | Compute node local scheduling component. Manages the complete lifecycle of all sandbox instances on the node. |
+| **[Cubestor (`cubestord`)](./docs/architecture/cubestor-storage.md)** | Layered cross-node storage engine combining local XFS hot I/O with shared baseline fetching and incremental block sync over NVMe/NBD. |
 | **CubeVS** | eBPF-based virtual switch, providing kernel-level network isolation and security policy enforcement. |
 | **CubeEgress** | OpenResty-based egress security gateway: L7 domain filtering, credential injection, and access auditing; works with CubeVS kernel policies so sandbox traffic cannot bypass inspection. |
-| **[CubeObservability](./docs/guide/observability.md)** | Sandbox observability component for Cubelet CPU/memory/count metrics and `stdout`/`stderr` logs, with Prometheus, Loki/Elasticsearch, and Grafana support. |
+| **[CubeObservability](./docs/guide/observability.md)** | End-to-end observability stack with OpenTelemetry distributed tracing, Cubelet/CubeProxy metrics, and `stdout`/`stderr` log pipelines for Prometheus, Loki/Elasticsearch, and Grafana. |
 | **CubeHypervisor & CubeShim** | Virtualization layer — CubeHypervisor manages KVM MicroVMs, CubeShim implements the containerd Shim v2 API to integrate sandboxes into the container runtime. |
 
 👉 For more details, please read the [Architecture Design Document](./docs/architecture/overview.md) and [CubeVS Network Model](./docs/architecture/network.md).
@@ -432,13 +476,10 @@ We welcome contributions of all kinds—whether it's a bug report, feature sugge
 
 | Feature | Description |
 |---|---|
-| **Cross-Node Pause/Resume Performance** | Cut pause/resume latency and speed up snapshot transfer so cross-node resume approaches same-node speed |
+| **Cross-Node Pause/Resume Performance** | Building on v0.9.0 Cubestor to cut pause/resume latency and snapshot transfer further so cross-node restore approaches same-node speed ([Cubestor Benchmark](./docs/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark.md)) |
 | **E2B API Compatibility** | Close remaining gaps with the E2B specification for full drop-in compatibility |
-| **Sandbox Fault Recovery** | Automatic detection and recovery of crashed VMs, stuck shim processes, and network partitions with configurable recovery policies |
-| **Scheduling & Operations Enhancements** | Resource-aware placement, affinity rules, live rebalancing, and node drain with sandbox migration |
-| **Storage & Cost Optimization** | Better caching, throughput, and storage tiering for JuiceFS shared snapshots, S3 Volumes, and artifact storage |
-| **Filesystem-Only Snapshots** | Snapshot the writable filesystem without a memory dump for cheaper, faster clone/restore when a cold start from disk is enough |
 | **GPU Sandboxes** | Attach host GPUs to sandboxes so Agent and inference workloads can run CUDA inside the isolated VM, with GPU-aware scheduling |
+| **Automated Failover & Live Rebalancing** | Build on operator-initiated node evacuation to support automatic fault detection, affinity/anti-affinity policies, and live cluster rebalancing |
 
 ## Contributors
 
