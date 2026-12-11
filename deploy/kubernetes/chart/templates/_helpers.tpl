@@ -307,10 +307,55 @@ the built-in control plane, or an external one (compute-only mode).
 {{/*
 WebUI OpenResty config: static SPA + /opsapi|/cubeapi/v1/SDK → CubeOps, optional /sandbox/ → CubeProxy.
 Rendered into cube-webui-config and checksum'd so edits roll the Deployment.
+── Deferred DNS resolution ─────────────────────────────────────────────────────
+Without an explicit `resolver` directive, nginx resolves upstream hostnames at
+config-load time using the system resolver (glibc getaddrinfo). If CoreDNS is
+slow to respond during pod startup (common in cluster bootstrapping races), the
+resolution times out and nginx exits with [emerg] host not found, triggering
+CrashLoopBackOff. Adding a `resolver` directive plus variable-based proxy_pass
+(e.g. `set $upstream "http://svc"; proxy_pass $upstream;`) defers resolution to
+request time, where nginx has built-in retry logic and tolerates transient DNS
+failures with a 502 instead of a full process crash.
+
+── How the resolver IP is obtained ─────────────────────────────────────────────
+The `resolver` directive requires a literal IP address. An init container in
+the WebUI Deployment reads the nameserver from /etc/resolv.conf at pod startup
+(Kubernetes injects the cluster DNS IP there) and substitutes the __RESOLVER__
+placeholder via sed before openresty starts.
+
+An earlier revision used Helm `lookup` to fetch the kube-dns ClusterIP at
+install/upgrade time with a 10.96.0.10 fallback. That approach was replaced
+because: (a) `lookup` returns empty under `helm template`, so offline
+renderers (CI, GitOps dry-run) always shipped the kubeadm-specific fallback,
+which is wrong on k3s (10.43.0.10), EKS (172.20.0.10), GKE/AKS, etc.;
+(b) even during `helm install/upgrade`, lookup depends on the rendering
+identity having cross-namespace Service read access, which is not guaranteed.
+Reading /etc/resolv.conf at runtime is distribution-agnostic, needs no
+extra RBAC, and is consistent with how CubeProxy discovers its resolver
+(see files/cube-proxy/cube-proxy-entrypoint.sh).
+
+── Why ipv6=off ────────────────────────────────────────────────────────────────
+This flag is a defensive measure for the resolver directive added above, not a
+fix for the original crash. The original config used glibc (system resolver),
+which respects OS IPv6 settings and does not query AAAA when IPv6 is disabled.
+However, once an explicit `resolver` directive is added, nginx switches from
+glibc to its own built-in DNS client, which queries both A and AAAA records
+regardless of OS IPv6 settings. In Kubernetes, Services typically have only
+IPv4 addresses. If CoreDNS returns an error (as opposed to an empty answer)
+for AAAA queries, the entire resolution fails even though the A record is
+valid. The `ipv6=off` flag suppresses AAAA queries entirely, preventing this
+failure mode introduced by the resolver switch.
+
+── Why this is always enabled (no feature toggle) ──────────────────────────────
+Deferred resolution is strictly better than startup-time resolution: it adds no
+overhead when DNS is healthy, and prevents crashes when DNS is slow. There is
+no scenario where startup-time resolution is preferable. This is a robustness
+improvement, not an optional feature.
 */}}
 {{- define "cube.webuiNginxConf" -}}
 {{- $opsUpstream := include "cube.opsUpstream" . -}}
-{{- $proxyUpstream := include "cube.webuiProxyUpstream" . -}}
+{{- $proxyUpstream := include "cube.webuiProxyUpstream" . }}
+
 worker_processes auto;
 
 events {
@@ -334,6 +379,9 @@ http {
         ''      '';
     }
 
+    resolver __RESOLVER__ ipv6=off valid=5s;
+
+
     server {
         listen 80;
         server_name _;
@@ -356,8 +404,8 @@ http {
             proxy_set_header Connection $connection_upgrade;
             proxy_read_timeout 7206s;
             proxy_send_timeout 7206s;
-
-            proxy_pass {{ $proxyUpstream }};
+            set $sandbox_upstream "{{ $proxyUpstream }}";
+            proxy_pass $sandbox_upstream;
         }
         {{- end }}
 
@@ -371,8 +419,9 @@ http {
             proxy_request_buffering off;
             proxy_read_timeout 1800s;
             proxy_send_timeout 1800s;
-
-            proxy_pass {{ $opsUpstream }}/api/;
+ 
+            set $ops_upstream "{{ $opsUpstream }}";
+            proxy_pass $ops_upstream/api/;
         }
 
         location /cubeapi/v1/ {
@@ -385,12 +434,14 @@ http {
             proxy_read_timeout 1800s;
             proxy_send_timeout 1800s;
 
+            set $ops_upstream_v1 "{{ $opsUpstream }}";
             rewrite ^/cubeapi/v1/(.*)$ /api/v1/sdk/$1 break;
-            proxy_pass {{ $opsUpstream }};
+            proxy_pass $ops_upstream_v1;
         }
 
         location = /health {
-            proxy_pass {{ $opsUpstream }}/health;
+            set $ops_health "{{ $opsUpstream }}";
+            proxy_pass $ops_health/health;
         }
 
         location ~ ^/(sandboxes|v2/sandboxes|templates|snapshots) {
@@ -409,7 +460,8 @@ http {
             proxy_send_timeout 1800s;
 
             rewrite ^/(.*)$ /api/v1/sdk/$1 break;
-            proxy_pass {{ $opsUpstream }};
+            set $ops_upstream_sdk "{{ $opsUpstream }}";
+            proxy_pass $ops_upstream_sdk;
         }
 
         error_page 418 = @spa_fallback;
