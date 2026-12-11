@@ -74,6 +74,52 @@ OCI 镜像是制作模板的一种输入，而不是可直接启动的 CubeSandb
 
 因此，同一个 OCI 镜像可以根据 CPU、内存、网络、启动命令等配置制作出不同的模板；从运行中沙箱提交的模板，则会保留该沙箱提交时的文件系统和内存状态。
 
+## 查询模板副本存储占用
+
+通过独立接口查询快照存储信息：
+
+```bash
+curl -H "X-API-Key: $CUBE_API_KEY" \
+  "$CUBE_API_URL/templates/$TEMPLATE_ID/replicas/storage"
+```
+
+该接口沿用模板接口的鉴权，接受模板 ID 或别名，返回解析后的 `templateID`，
+以及每个已记录副本的 `nodeID`、`nodeIP`、`status`、`backend` 和存储信息。
+每次请求实时采集，不缓存存储结果，也不增加原有模板详情接口的采集开销。
+Master 最多并发查询 8 个 Cubelet，单节点超时 3 秒，整体采集预算 10 秒。
+JFS 使用副本的主机兼容模板变体查询本地目录。
+
+所有大小均以字节表示。`rootfsLogicalSizeBytes` 是本地目录记录的 rootfs
+逻辑容量；allocated 字段分别表示 rootfs、内存快照和元数据的分配空间。
+未知值返回 JSON `null`，包括未记录逻辑容量的旧目录；实际测得的零值仍为 `0`。
+仅当三个 allocated 分量都已知时，才返回 `totalAllocatedSizeBytes`，不会返回
+容易被误认为完整占用的部分合计。
+
+| 后端 | allocated 字段的含义 |
+| --- | --- |
+| XFS / CubeCoW | 普通后端文件及元数据目录的分配块数（`st_blocks × 512`），包含共享 CoW 块；`allocationSemantics` 为 `referenced`。 |
+| S3、JFS、Cubestor | 返回 `null`、限制说明和 `allocationSemantics: "unsupported"`；逻辑卷容量、远端对象大小和共享存储无法证明节点本地实际占用。 |
+| 旧版 Cubelet | 返回已记录的逻辑容量；allocated 字段为 `null`，并提示升级 Cubelet。 |
+
+**引用占用不是独占空间，也不是删除后可回收空间。不能跨模板或副本相加，
+据此推算集群实际物理占用。** 计量不包含构建产物、缓存及文件系统额外开销。
+元数据遍历对硬链接去重，不跟随符号链接、不跨越文件系统，最多访问 10,000
+个条目。无法读取或不支持的路径返回 `null` 和说明。采集不会激活、挂载或导出卷。
+
+成功读取包含 RFC3339 格式的 `collectedAt` 和限制说明 `warnings`。
+单节点失败仍返回 HTTP 200，该副本的 `storage` 为 `null`，并包含具有
+`code`、`message` 的 `error`：
+
+- `REPLICA_NOT_READY`：副本尚未 READY，不查询 Cubelet。
+- `CUBELET_UNAVAILABLE`：缺少节点地址或 RPC 失败。
+- `SNAPSHOT_NOT_FOUND`：节点本地快照目录缺失。
+- `COLLECTION_TIMEOUT`：超时或请求取消；尚在排队的副本不再发起查询。
+- `COLLECTION_FAILED`：节点响应无效或本地检查失败。
+- `UNSUPPORTED_BACKEND`：持久化的后端类型无法识别。
+
+模板不存在时返回 HTTP 404。后端不支持某项计量时返回 warning，保留其他已知
+分量。当前未实现可选的 `refresh` 和 `nodeID` 参数。
+
 ## 下一步
 
 - [从 OCI 镜像制作模板](./tutorials/template-from-image.md) — 完整的 CLI 指南，包括探针配置、进度监控和故障排查。
