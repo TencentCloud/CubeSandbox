@@ -20,6 +20,7 @@ on:
       - 'pkgs/sandboxrestart/**'
       - 'pkgs/kernelcmdline/**'
       - 'pkgs/snapshotmode/**'
+      - 'pkgs/rootfsmanifest/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -56,6 +57,7 @@ on:
       - 'pkgs/sandboxrestart/**'
       - 'pkgs/kernelcmdline/**'
       - 'pkgs/snapshotmode/**'
+      - 'pkgs/rootfsmanifest/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -108,6 +110,7 @@ on:
           - cubeegress
           - sandboxrestart
           - snapshotmode
+          - rootfsmanifest
 
 concurrency:
   group: unit-test-${{ github.event.pull_request.number || github.ref }}
@@ -194,6 +197,7 @@ jobs:
               cubeegress) components=("cubeegress") ;;
               sandboxrestart) components=("sandboxrestart") ;;
               snapshotmode) components=("snapshotmode") ;;
+              rootfsmanifest) components=("rootfsmanifest") ;;
               *)
                 echo "::error::unsupported component input: ${selected_component}"
                 exit 1

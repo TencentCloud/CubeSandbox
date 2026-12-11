@@ -180,6 +180,7 @@ help:
 	@printf "  cubedb-test   Run CubeDB unit tests on the host\n"
 	@printf "  blobstore-test Run pkgs/blobstore unit tests on the host\n"
 	@printf "  sandboxrestart-test Run pkgs/sandboxrestart unit tests on the host\n"
+	@printf "  rootfsmanifest-test Run pkgs/rootfsmanifest unit tests on the host\n"
 	@printf "  snapshotmode-test Run pkgs/snapshotmode unit tests on the host\n"
 	@printf "  kernelcmdline-test Run pkgs/kernelcmdline unit tests on the host\n"
 	@printf "  redisx-test   Run Redis Cluster unit tests on the host\n"
@@ -584,6 +585,11 @@ blobstore-test:
 sandboxrestart-test:
 	cd pkgs/sandboxrestart && go test ./...
 
+# pkgs/rootfsmanifest is stdlib-only, so no module download is needed.
+.PHONY: rootfsmanifest-test
+rootfsmanifest-test:
+	cd pkgs/rootfsmanifest && go test ./...
+
 # pkgs/snapshotmode is stdlib-only, so no module download is needed.
 .PHONY: snapshotmode-test
 snapshotmode-test:
@@ -732,6 +738,8 @@ ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
 	@$(MAKE) -C pkgs/blobstore fmt
 	@printf '  %-8s %s\n' "FMT" "sandboxrestart"
 	@$(MAKE) -C pkgs/sandboxrestart fmt
+	@printf '  %-8s %s\n' "FMT" "rootfsmanifest"
+	@$(MAKE) -C pkgs/rootfsmanifest fmt
 	@printf '  %-8s %s\n' "FMT" "kernelcmdline"
 	@$(MAKE) -C pkgs/kernelcmdline fmt
 	@printf '  %-8s %s\n' "FMT" "CubeMaster"

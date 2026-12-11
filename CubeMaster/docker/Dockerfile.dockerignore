@@ -12,6 +12,8 @@
 !pkgs/CubeLog/**
 !pkgs/blobstore
 !pkgs/blobstore/**
+!pkgs/rootfsmanifest
+!pkgs/rootfsmanifest/**
 !pkgs/cubedb
 !pkgs/cubedb/**
 !pkgs/proto

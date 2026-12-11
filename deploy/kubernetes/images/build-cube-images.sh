@@ -516,6 +516,10 @@ ensure_source_tree() {
   if should_build cube-master || should_build cubemastercli \
      || should_build cube-templatecenter; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${CUBELOG_SRC} ${CUBEDB_SRC} Cubelet ${PROTO_SRC}"
+    # rootfsmanifest did not exist on older SOURCE_REF trees.
+    if git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:pkgs/rootfsmanifest/go.mod" 2>/dev/null; then
+      SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} pkgs/rootfsmanifest"
+    fi
   fi
   if should_build cube-templatecenter; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeTemplateCenter"
