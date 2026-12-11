@@ -105,7 +105,9 @@ func stubCommitJob(t *testing.T, stubs commitJobStubs) *jobWriteLog {
 	patches.ApplyFunc(cubelet.CleanupTemplate, func(ctx context.Context, ep string, req *cubeboxv1.CleanupTemplateRequest) (*cubeboxv1.CleanupTemplateResponse, error) {
 		return stubs.cleanup(ctx, ep, req)
 	})
-	patches.ApplyFunc(createDefinition, stubs.create)
+	patches.ApplyFunc(createDefinitionWithOptions, func(ctx context.Context, tplID string, req *sandboxtypes.CreateCubeSandboxReq, status, msg string, _ definitionCreateOptions) error {
+		return stubs.create(ctx, tplID, req, status, msg)
+	})
 	patches.ApplyFunc(setTemplateRequestCache, func(string, *sandboxtypes.CreateCubeSandboxReq) error { return nil })
 	patches.ApplyFunc(setTemplateLocalityCache, func(string, []ReplicaStatus) {})
 	patches.ApplyFunc(UpsertReplica, func(context.Context, string, string, ReplicaStatus) error { return nil })

@@ -278,6 +278,28 @@ func CommitPauseRootfsFor(ctx context.Context, backend string, source *CowSnapsh
 	return commitRootfsFor(ctx, backend, source, id, true)
 }
 
+type importedRootfsCreator interface {
+	CreateImportedTemplateRootfs(ctx context.Context, templateID string, sizeBytes uint64) (*cowVolume, error)
+}
+
+// CreateImportedTemplateRootfsFor allocates an empty sparse template rootfs
+// object on backend so cross-node snapshot replication can populate it.
+func CreateImportedTemplateRootfsFor(ctx context.Context, backend, templateID string, sizeBytes uint64) (*CowSnapshotObject, error) {
+	store, err := requireCowStoreFor(backend)
+	if err != nil {
+		return nil, err
+	}
+	creator, ok := store.(importedRootfsCreator)
+	if !ok || creator == nil {
+		return nil, fmt.Errorf("backend %s does not support imported template rootfs", backend)
+	}
+	volume, err := creator.CreateImportedTemplateRootfs(ctx, templateID, sizeBytes)
+	if err != nil {
+		return nil, err
+	}
+	return cubecowVolumeToSnapshotObject(ctx, store, volume)
+}
+
 func commitRootfsFor(ctx context.Context, backend string, source *CowSnapshotObject, id string, follow bool) (*CowSnapshotObject, error) {
 	store, err := requireCowStoreFor(backend)
 	if err != nil {

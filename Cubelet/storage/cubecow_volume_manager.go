@@ -296,24 +296,41 @@ func (m *XfsCow) CommitTemplateRootfs(ctx context.Context, sourceName, templateI
 	return newCowVolume(snapshotName, cowKindSnapshot, 0, devPath), nil
 }
 
+// CreateImportedTemplateRootfs allocates an empty sparse XFS volume named
+// tpl-<templateID>-rootfs so ImportSnapshotPackage can stream sparse rootfs
+// extents directly into it. ReflinkEngine allows cloning both sandbox
+// snapshots and resized writable volumes from a Volume source.
+func (m *XfsCow) CreateImportedTemplateRootfs(ctx context.Context, templateID string, sizeBytes uint64) (*cowVolume, error) {
+	return m.createSizedTemplateVolume(ctx, cowTemplateRootfsName(templateID), sizeBytes, true)
+}
+
 func (m *XfsCow) CreateMemoryVolume(ctx context.Context, templateID string, sizeBytes uint64) (*cowVolume, error) {
-	name := cowTemplateMemoryName(templateID)
+	return m.createSizedTemplateVolume(ctx, cowTemplateMemoryName(templateID), sizeBytes, false)
+}
+
+func (m *XfsCow) createSizedTemplateVolume(ctx context.Context, name string, sizeBytes uint64, recordSize bool) (*cowVolume, error) {
 	devPath, err := m.createTemplateVolumePath(name, sizeBytes)
 	if err != nil {
 		return nil, err
 	}
-	if err := m.ensureVolumeSizeAtLeast(ctx, name, sizeBytes); err != nil {
+	cleanupOnErr := func(cause error) (*cowVolume, error) {
 		if cleanupErr := m.DeleteByKind(ctx, name, cowKindVolume); cleanupErr != nil {
-			return nil, fmt.Errorf("%w (cleanup failed: %v)", err, cleanupErr)
+			return nil, fmt.Errorf("%w (cleanup failed: %v)", cause, cleanupErr)
 		}
-		return nil, err
+		return nil, cause
+	}
+	if err := m.ensureVolumeSizeAtLeast(ctx, name, sizeBytes); err != nil {
+		return cleanupOnErr(err)
 	}
 	resolvedPath, err := m.ResolveDevPath(ctx, name, cowKindVolume)
 	if err != nil {
-		return nil, err
+		return cleanupOnErr(err)
 	}
 	if resolvedPath != "" {
 		devPath = resolvedPath
+	}
+	if recordSize {
+		return newCowVolumeWithSize(name, cowKindVolume, 0, devPath, sizeBytes), nil
 	}
 	return newCowVolume(name, cowKindVolume, 0, devPath), nil
 }
