@@ -654,6 +654,26 @@ describe("Sandbox instance operations", () => {
     sb.close();
   });
 
+  it("connect forwards distributionScope and timeout when specified", async () => {
+    setHandler((req) => {
+      expect(req.method).toBe("POST");
+      expect(req.pathname).toBe(`/sandboxes/${SANDBOX_ID}/connect`);
+      expect(JSON.parse(req.body.toString())).toEqual({
+        timeout: 120,
+        distributionScope: ["node-b", "10.0.0.13"],
+      });
+      return { status: 200, json: SANDBOX_DATA };
+    });
+
+    const sb = await Sandbox.connect(SANDBOX_ID, {
+      timeout: 120,
+      distributionScope: ["node-b", "10.0.0.13"],
+      config: makeConfig(),
+    });
+    expect(sb.sandboxId).toBe(SANDBOX_ID);
+    sb.close();
+  });
+
   it("resume omits timeout by default but preserves explicit values", async () => {
     const sb = await createSandbox();
     setHandler((req) => {

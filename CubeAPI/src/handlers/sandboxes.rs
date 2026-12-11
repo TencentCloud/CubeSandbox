@@ -510,9 +510,9 @@ pub async fn resume_sandbox(
     request_body = ConnectSandbox,
     responses(
         (status = 200, description = "Sandbox connection info", body = Sandbox),
-        (status = 400, description = "Invalid timeout value", body = ApiError),
+        (status = 400, description = "Invalid timeout or distributionScope value", body = ApiError),
         (status = 404, description = "Sandbox not found", body = ApiError),
-        (status = 409, description = "Sandbox is not connectable in its current state, or a lifecycle transition conflicts with the request", body = ApiError),
+        (status = 409, description = "Sandbox is not connectable in its current state, a lifecycle transition conflicts with the request, or requested distributionScope cannot be satisfied", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError),
         (status = 503, description = "The sandbox state or requested minimum idle window could not be confirmed; retry", body = ApiError,
             headers(
@@ -535,14 +535,15 @@ pub async fn connect_sandbox(
             LogEvent::new(LogLevel::Debug, "api.request")
                 .field("handler", "connect_sandbox")
                 .field("sandbox_id", &sandbox_id)
-                .field_value("timeout", body.timeout),
+                .field_value("timeout", body.timeout)
+                .field_value("distribution_scope", &body.distribution_scope),
         )
         .await;
     tracing::info!("connect request");
     let sandbox = state
         .services
         .sandboxes
-        .connect_sandbox(&sandbox_id, body.timeout)
+        .connect_sandbox(&sandbox_id, body.timeout, body.distribution_scope)
         .await?;
     Ok((StatusCode::OK, Json(sandbox)))
 }
@@ -558,9 +559,9 @@ pub async fn connect_sandbox(
     request_body = ConnectSandboxV2,
     responses(
         (status = 200, description = "Sandbox connection info", body = Sandbox),
-        (status = 400, description = "Invalid timeout value", body = ApiError),
+        (status = 400, description = "Invalid timeout, memory, or distributionScope value", body = ApiError),
         (status = 404, description = "Sandbox not found", body = ApiError),
-        (status = 409, description = "Paused sandbox cannot be resumed during a conflicting lifecycle transition", body = ApiError),
+        (status = 409, description = "Paused sandbox cannot be resumed during a conflicting lifecycle transition or requested distributionScope cannot be satisfied", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError),
         (status = 503, description = "The sandbox state or requested minimum idle window could not be confirmed; retry", body = ApiError,
             headers(

@@ -114,10 +114,22 @@ func (c *Client) Create(ctx context.Context, opts CreateOptions) (*Sandbox, erro
 	return &sandbox, nil
 }
 
-func (c *Client) Connect(ctx context.Context, sandboxID string) (*Sandbox, error) {
+func (c *Client) Connect(ctx context.Context, sandboxID string, opts ...ConnectOptions) (*Sandbox, error) {
+	if len(opts) > 1 {
+		return nil, errors.New("at most one ConnectOptions value is allowed")
+	}
 	// Do not fabricate a timeout on connect: with no caller-provided value we
 	// omit the field entirely and let the server keep its own timeout policy.
 	payload := map[string]any{}
+	if len(opts) == 1 {
+		opt := opts[0]
+		if opt.Timeout != nil {
+			payload["timeout"] = timeoutPayloadSeconds(*opt.Timeout)
+		}
+		if len(opt.DistributionScope) > 0 {
+			payload["distributionScope"] = opt.DistributionScope
+		}
+	}
 	var sandbox Sandbox
 	if err := c.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(sandboxID)+"/connect", payload, &sandbox, http.StatusOK); err != nil {
 		return nil, err

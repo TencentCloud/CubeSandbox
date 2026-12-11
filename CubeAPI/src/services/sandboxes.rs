@@ -470,6 +470,7 @@ impl SandboxService {
             ..
         } = body;
         let rootfs_size = normalize_optional_rootfs_size(rootfs_size)?;
+        let distribution_scope = normalize_optional_distribution_scope(distribution_scope)?;
         if let Some(env_vars) = env_vars.as_ref() {
             validate_env_vars(env_vars)?;
         }
@@ -716,7 +717,9 @@ impl SandboxService {
         &self,
         sandbox_id: &str,
         timeout: Option<i32>,
+        distribution_scope: Option<Vec<String>>,
     ) -> AppResult<Sandbox> {
+        let distribution_scope = normalize_optional_distribution_scope(distribution_scope)?;
         let (detail_opt, needs_resume) = match self.fetch_sandbox_detail(sandbox_id).await {
             Ok(detail) => {
                 let paused = detail.status == SandboxStatus::Paused;
@@ -734,6 +737,7 @@ impl SandboxService {
         let d = if needs_resume {
             let mut req = self.build_update_request(sandbox_id, "resume", timeout);
             req.minimum_remaining = timeout.is_some();
+            req.distribution_scope = distribution_scope;
             match self.cubemaster.update_sandbox(&req).await {
                 Ok(resp) => ensure_update_result(
                     resp.ret.ret_code,
@@ -1130,6 +1134,7 @@ impl SandboxService {
             action: action.to_string(),
             timeout,
             minimum_remaining: false,
+            distribution_scope: None,
         }
     }
 
@@ -1781,6 +1786,28 @@ fn normalize_optional_rootfs_size(raw: Option<String>) -> AppResult<Option<Strin
                 ));
             }
             Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+fn normalize_optional_distribution_scope(
+    raw: Option<Vec<String>>,
+) -> AppResult<Option<Vec<String>>> {
+    match raw {
+        None => Ok(None),
+        Some(items) if items.is_empty() => Ok(None),
+        Some(items) => {
+            let mut normalized = Vec::with_capacity(items.len());
+            for item in items {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::BadRequest(
+                        "distributionScope entries must not be empty".to_string(),
+                    ));
+                }
+                normalized.push(trimmed.to_string());
+            }
+            Ok(Some(normalized))
         }
     }
 }
@@ -2861,7 +2888,7 @@ mod tests {
         .await;
 
         let err = service
-            .connect_sandbox("sbx-1", None)
+            .connect_sandbox("sbx-1", None, None)
             .await
             .expect_err("a stopped sandbox must not report a successful connect");
         assert!(
@@ -2894,7 +2921,7 @@ mod tests {
             )
             .await;
 
-            let result = service.connect_sandbox("sbx-1", None).await;
+            let result = service.connect_sandbox("sbx-1", None, None).await;
             if should_reject {
                 let err = result.expect_err("a sandbox that exited after resume must not connect");
                 assert!(matches!(err, AppError::Conflict(ref m) if m.contains("stopped")));
@@ -2908,6 +2935,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn connect_forwards_distribution_scope_on_resume() {
+        #[derive(Clone)]
+        struct Fake {
+            status: Arc<Mutex<i32>>,
+            updates: Arc<Mutex<Vec<Value>>>,
+        }
+        let fake = Fake {
+            status: Arc::new(Mutex::new(5)),
+            updates: Arc::new(Mutex::new(Vec::new())),
+        };
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|State(fake): State<Fake>| async move {
+                        sandbox_detail_envelope(*fake.status.lock().await)
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/update",
+                    post(
+                        |State(fake): State<Fake>, Json(body): Json<Value>| async move {
+                            fake.updates.lock().await.push(body);
+                            *fake.status.lock().await = 1;
+                            ret_envelope(0, "ok")
+                        },
+                    ),
+                )
+                .with_state(fake.clone()),
+        )
+        .await;
+
+        let sb = service
+            .connect_sandbox(
+                "sbx-1",
+                None,
+                Some(vec![" node-b ".to_string(), "10.0.0.3".to_string()]),
+            )
+            .await
+            .expect("connect with distributionScope should succeed");
+        assert_eq!(sb.sandbox_id, "sbx-1");
+
+        let updates = fake.updates.lock().await;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["action"], "resume");
+        assert_eq!(
+            updates[0]["distribution_scope"],
+            serde_json::json!(["node-b", "10.0.0.3"])
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_blank_distribution_scope_entry() {
+        let service = spawn_fake_cubemaster(Router::new()).await;
+        let err = service
+            .connect_sandbox("sbx-1", None, Some(vec!["   ".to_string()]))
+            .await
+            .expect_err("blank distributionScope entry must be rejected");
+        assert!(matches!(err, AppError::BadRequest(ref m) if m.contains("distributionScope")));
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn create_rejects_blank_distribution_scope_entry() {
+        let service = spawn_fake_cubemaster(Router::new()).await;
+        let body: crate::models::NewSandbox = serde_json::from_value(serde_json::json!({
+            "templateID": "tpl-1",
+            "distributionScope": ["node-a", "   "]
+        }))
+        .expect("deserialize NewSandbox");
+        let err = service
+            .create_sandbox(body)
+            .await
+            .expect_err("blank distributionScope entry on create must be rejected");
+        assert!(matches!(err, AppError::BadRequest(ref m) if m.contains("distributionScope")));
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
     }
 
     // A concurrent resume on dataplane traffic won the race, so
@@ -2960,7 +3066,7 @@ mod tests {
         .await;
 
         let sandbox = service
-            .connect_sandbox("sbx-1", Some(120))
+            .connect_sandbox("sbx-1", Some(120), None)
             .await
             .expect("connect should succeed when a concurrent resume already won");
         assert_eq!(sandbox.sandbox_id, "sbx-1");
@@ -3036,7 +3142,7 @@ mod tests {
         .await;
 
         service
-            .connect_sandbox("sbx-1", Some(60))
+            .connect_sandbox("sbx-1", Some(60), None)
             .await
             .expect("connect should succeed when a concurrent resume already won");
         let timeouts = fake.timeouts.lock().await;
@@ -3081,7 +3187,7 @@ mod tests {
         .await;
 
         let err = service
-            .connect_sandbox("sbx-1", Some(120))
+            .connect_sandbox("sbx-1", Some(120), None)
             .await
             .expect_err("connect must not succeed while the sandbox is still paused");
         let response = err.into_response();
@@ -3108,7 +3214,7 @@ mod tests {
         .await;
 
         let sandbox = service
-            .connect_sandbox("sbx-1", None)
+            .connect_sandbox("sbx-1", None, None)
             .await
             .expect("a running sandbox should connect");
         assert_eq!(sandbox.sandbox_id, "sbx-1");
@@ -3522,7 +3628,7 @@ mod tests {
         assert_eq!(detail_err.into_response().status(), StatusCode::NOT_FOUND);
 
         let connect_err = service
-            .connect_sandbox("sb-stale-route", None)
+            .connect_sandbox("sb-stale-route", None, None)
             .await
             .expect_err("connect to an absent runtime should fail");
         assert_eq!(connect_err.into_response().status(), StatusCode::NOT_FOUND);
@@ -3544,7 +3650,7 @@ mod tests {
         .await;
         let detail = service.get_sandbox("sb-resuming").await.unwrap_err();
         let connect = service
-            .connect_sandbox("sb-resuming", None)
+            .connect_sandbox("sb-resuming", None, None)
             .await
             .unwrap_err();
         for err in [detail, connect] {
@@ -3612,7 +3718,7 @@ mod tests {
         .await;
 
         let sb = service
-            .connect_sandbox("sb-reconcile", Some(60))
+            .connect_sandbox("sb-reconcile", Some(60), None)
             .await
             .expect("connect should reconcile interrupted RESUMING via Update(resume)");
         assert_eq!(sb.sandbox_id, "sb-reconcile");
@@ -4199,7 +4305,7 @@ mod tests {
         );
 
         service
-            .connect_sandbox("sb-running", Some(120))
+            .connect_sandbox("sb-running", Some(120), None)
             .await
             .expect("connect should succeed");
 
@@ -4232,9 +4338,9 @@ mod tests {
                 ),
         )
         .await;
-        service.connect_sandbox("sbx-1", None).await.unwrap();
+        service.connect_sandbox("sbx-1", None, None).await.unwrap();
         let err = service
-            .connect_sandbox("sbx-1", Some(-1))
+            .connect_sandbox("sbx-1", Some(-1), None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -4262,7 +4368,7 @@ mod tests {
         )
         .await;
         let response = service
-            .connect_sandbox("sbx-1", Some(120))
+            .connect_sandbox("sbx-1", Some(120), None)
             .await
             .unwrap_err()
             .into_response();
@@ -4312,7 +4418,7 @@ mod tests {
         .await;
 
         service
-            .connect_sandbox("sb-running-long", Some(120))
+            .connect_sandbox("sb-running-long", Some(120), None)
             .await
             .expect("connect should delegate the minimum even with a distant projected deadline");
 
@@ -4383,7 +4489,7 @@ mod tests {
         );
 
         service
-            .connect_sandbox("sb-paused", Some(120))
+            .connect_sandbox("sb-paused", Some(120), None)
             .await
             .expect("connect should succeed");
 
@@ -4454,7 +4560,7 @@ mod tests {
         );
 
         service
-            .connect_sandbox("sb-paused-long", Some(120))
+            .connect_sandbox("sb-paused-long", Some(120), None)
             .await
             .expect("connect should preserve the existing timeout");
 
@@ -4511,7 +4617,7 @@ mod tests {
             )
             .await;
             service
-                .connect_sandbox(sandbox_id, Some(120))
+                .connect_sandbox(sandbox_id, Some(120), None)
                 .await
                 .expect("explicit timeout should apply before the sandbox reaches running");
 
@@ -4568,7 +4674,7 @@ mod tests {
         .await;
 
         service
-            .connect_sandbox("sb-creating", Some(120))
+            .connect_sandbox("sb-creating", Some(120), None)
             .await
             .expect("connect should delegate the minimum even with a distant projected deadline");
         assert_eq!(*capture.timeout_calls.lock().await, 1);
@@ -4615,7 +4721,7 @@ mod tests {
         .await;
 
         service
-            .connect_sandbox("sb-creating-no-meta", Some(120))
+            .connect_sandbox("sb-creating-no-meta", Some(120), None)
             .await
             .expect("connect should confirm the minimum without projected timeout metadata");
         assert_eq!(*capture.timeout_calls.lock().await, 1);
@@ -5727,9 +5833,11 @@ mod tests {
             action: "resume".to_string(),
             timeout: None,
             minimum_remaining: false,
+            distribution_scope: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert!(json.get("minimum_remaining").is_none());
+        assert!(json.get("distribution_scope").is_none());
         assert!(
             json.get("timeout").is_none(),
             "resume/connect with timeout=None should omit field, got: {json}"
@@ -5743,6 +5851,7 @@ mod tests {
                 action: "resume".to_string(),
                 timeout: Some(value),
                 minimum_remaining: false,
+                distribution_scope: None,
             };
             let json = serde_json::to_value(&req).unwrap();
             assert_eq!(
