@@ -34,10 +34,11 @@
 {{- $componentLogs := $obs.logs.components | default dict -}}
 {{- $componentLogsEnabled := $componentLogs.enabled | default false -}}
 {{- $componentLogPath := clean ($componentLogs.hostPath | default "/var/log/pods") -}}
-{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy") -}}
+{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy" "cube-egress" "cubestord") -}}
+{{- $nodeSideContainers := list "cubelet" "cube-egress" "cubestord" -}}
 {{- $controlComponentContainers := list -}}
 {{- range $container := $componentLogContainers -}}
-{{- if ne $container "cubelet" -}}
+{{- if not (has $container $nodeSideContainers) -}}
 {{- $controlComponentContainers = append $controlComponentContainers $container -}}
 {{- end -}}
 {{- end -}}
@@ -281,6 +282,15 @@ data:
                   target_label: node
                 - target_label: cluster
                   replacement: {{ $obs.clusterId | default "cubesandbox" | quote }}
+            - job_name: cubesandbox-otelcol
+              scrape_interval: "30s"
+              scrape_timeout: "5s"
+              static_configs:
+                - targets: ["127.0.0.1:8888"]
+                  labels:
+                    cluster: {{ $obs.clusterId | default "cubesandbox" | quote }}
+                    node: "${env:CUBE_NODE_NAME}"
+                    component: "otelcol"
 {{- end }}
 {{- if $controlComponentLogsEnabled }}
 {{- if $proxyLogFilesEnabled }}
@@ -367,6 +377,14 @@ data:
         create_directory: true
     service:
       extensions: [health_check, file_storage]
+      telemetry:
+        metrics:
+          readers:
+            - pull:
+                exporter:
+                  prometheus:
+                    host: 127.0.0.1
+                    port: 8888
       pipelines:
 {{- if $componentMetricsEnabled }}
         metrics/components:
@@ -641,7 +659,6 @@ spec:
             - "--storage.tsdb.path=/prometheus"
             - {{ printf "--storage.tsdb.retention.time=%s" ($obs.backend.prometheus.retention | default "15d") | quote }}
             - {{ printf "--web.listen-address=0.0.0.0:%d" $promPort | quote }}
-            - "--web.enable-lifecycle"
             - "--web.enable-remote-write-receiver"
             - "--web.enable-otlp-receiver"
           ports:

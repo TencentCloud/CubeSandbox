@@ -194,14 +194,43 @@
 {{- $logsEnabled := and $obs.logs.enabled (or (ne $logsEs "") (ne $logsOtlp "")) -}}
 {{- $componentLogs := $obs.logs.components | default dict -}}
 {{- $componentLogPath := clean ($componentLogs.hostPath | default "/var/log/pods") -}}
-{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy") -}}
-{{- $nodeComponentLogsEnabled := and $logsEnabled ($componentLogs.enabled | default false) (has "cubelet" $componentLogContainers) -}}
-{{- $cubeletLogDir := printf "%s/Cubelet" (trimSuffix "/" .Values.hostPaths.dataLog) }}
+{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy" "cube-egress" "cubestord") -}}
+{{- $nodeContainers := list -}}
+{{- range $c := list "cubelet" "cube-egress" "cubestord" -}}
+{{- if has $c $componentLogContainers -}}
+{{- $nodeContainers = append $nodeContainers $c -}}
+{{- end -}}
+{{- end -}}
+{{- $nodeComponentLogsEnabled := and $logsEnabled ($componentLogs.enabled | default false) (gt (len $nodeContainers) 0) -}}
+{{- $dataLogDir := trimSuffix "/" .Values.hostPaths.dataLog -}}
+{{- $nodeFileLogs := list
+  (dict "id" "cubelet" "component" "cubelet" "paths" (list (printf "%s/Cubelet/*.log" $dataLogDir)))
+  (dict "id" "cube_shim" "component" "cube-shim" "paths" (list (printf "%s/CubeShim/*.log" $dataLogDir)))
+  (dict "id" "cube_vmm" "component" "cube-vmm" "paths" (list (printf "%s/CubeVmm/*.log" $dataLogDir)))
+  (dict "id" "cube_egress" "component" "cube-egress" "paths" (list (printf "%s/cube-egress/access.jsonl" $dataLogDir)))
+  (dict "id" "cubestor" "component" "cubestor" "paths" (list (printf "%s/cubestor/*.log" $dataLogDir)))
+  (dict "id" "cubecow" "component" "cubecow" "paths" (list (printf "%s/cubecow/*.log" $dataLogDir)))
+  (dict "id" "rcow" "component" "rcow" "paths" (list (printf "%s/rcow/*.log" $dataLogDir)))
+  (dict "id" "template" "component" "template" "paths" (list (printf "%s/template/*/stdout" $dataLogDir) (printf "%s/template/*/stderr" $dataLogDir)))
+}}
     receivers:
+      hostmetrics:
+        collection_interval: 30s
+        root_path: "${env:CUBE_HOSTFS_ROOT}"
+        scrapers:
+          cpu: {}
+          memory: {}
+          load: {}
+          filesystem:
+            exclude_fs_types:
+              fs_types: [autofs, binfmt_misc, bpf, cgroup, cgroup2, configfs, debugfs, devpts, devtmpfs, fusectl, hugetlbfs, iso9660, mqueue, nsfs, overlay, proc, procfs, pstore, rpc_pipefs, securityfs, selinuxfs, squashfs, sysfs, tracefs, tmpfs]
+              match_type: strict
+          disk: {}
+          network: {}
       prometheus/cubelet_resource_metrics:
         config:
           scrape_configs:
-{{- range $job := list (dict "name" "cubesandbox-resource" "path" "/v1/metrics/resource" "interval" ($obs.otelCollector.scrapeInterval | default "15s")) (dict "name" "cubesandbox-network" "path" "/v1/metrics/network" "interval" "30s") }}
+{{- range $job := list (dict "name" "cubesandbox-resource" "path" "/v1/metrics/resource" "interval" ($obs.otelCollector.scrapeInterval | default "15s") "component" "") (dict "name" "cubesandbox-network" "path" "/v1/metrics/network" "interval" "30s" "component" "") (dict "name" "cubesandbox-cubelet" "path" "/v1/metrics" "interval" ($obs.otelCollector.scrapeInterval | default "15s") "component" "cubelet") }}
             - job_name: {{ $job.name }}
               scrape_interval: {{ $job.interval | quote }}
               scrape_timeout: "10s"
@@ -223,14 +252,30 @@
                   replacement: {{ $obs.clusterId | default "cubesandbox" | quote }}
                 - source_labels: [__meta_kubernetes_pod_node_name]
                   target_label: node
+{{- if ne $job.component "" }}
+                - target_label: component
+                  replacement: {{ $job.component | quote }}
+{{- end }}
 {{- else }}
               static_configs:
                 - targets: [{{ $cubeletMetricsTarget | quote }}]
                   labels:
                     cluster: {{ $obs.clusterId | default "cubesandbox" | quote }}
                     node: "${env:CUBE_NODE_NAME}"
+{{- if ne $job.component "" }}
+                    component: {{ $job.component | quote }}
 {{- end }}
 {{- end }}
+{{- end }}
+            - job_name: cubesandbox-otelcol
+              scrape_interval: "30s"
+              scrape_timeout: "5s"
+              static_configs:
+                - targets: ["127.0.0.1:8888"]
+                  labels:
+                    cluster: {{ $obs.clusterId | default "cubesandbox" | quote }}
+                    node: "${env:CUBE_NODE_NAME}"
+                    component: "otelcol"
 {{- if $logsEnabled }}
       filelog/sandbox_stdio:
         include:
@@ -263,9 +308,11 @@
             to: attributes["log.iostream"]
 {{- end }}
 {{- if $nodeComponentLogsEnabled }}
-      filelog/component_cubelet:
+{{- range $container := $nodeContainers }}
+{{- $compName := ternary "cubestor" $container (eq $container "cubestord") }}
+      filelog/component_{{ replace "-" "_" $container }}:
         include:
-          - {{ printf "%s/%s_*_*/cubelet/*.log" (trimSuffix "/" $componentLogPath) .Release.Namespace | quote }}
+          - {{ printf "%s/%s_*_*/%s/*.log" (trimSuffix "/" $componentLogPath) $.Release.Namespace $container | quote }}
         start_at: end
         storage: file_storage
         include_file_path: true
@@ -274,7 +321,7 @@
             format: containerd
           - type: add
             field: resource["service.name"]
-            value: "cubesandbox-cubelet"
+            value: {{ printf "cubesandbox-%s" $compName | quote }}
           - type: add
             field: resource["cubesandbox.cluster.id"]
             value: {{ $obs.clusterId | default "cubesandbox" | quote }}
@@ -283,18 +330,23 @@
             value: "component"
           - type: add
             field: resource["cubesandbox.component.name"]
-            value: "cubelet"
-      filelog/component_file_cubelet:
+            value: {{ $compName | quote }}
+{{- end }}
+{{- range $fl := $nodeFileLogs }}
+      filelog/component_file_{{ $fl.id }}:
         include:
-          - {{ printf "%s/*.log" $cubeletLogDir | quote }}
+{{- range $p := $fl.paths }}
+          - {{ $p | quote }}
+{{- end }}
         start_at: end
         storage: file_storage
         include_file_path: true
         resource:
-          service.name: "cubesandbox-cubelet"
+          service.name: {{ printf "cubesandbox-%s" $fl.component | quote }}
           cubesandbox.cluster.id: {{ $obs.clusterId | default "cubesandbox" | quote }}
           cubesandbox.log.source: "component"
-          cubesandbox.component.name: "cubelet"
+          cubesandbox.component.name: {{ $fl.component | quote }}
+{{- end }}
 {{- end }}
 
     processors:
@@ -348,9 +400,17 @@
 
     service:
       extensions: [health_check, file_storage]
+      telemetry:
+        metrics:
+          readers:
+            - pull:
+                exporter:
+                  prometheus:
+                    host: 127.0.0.1
+                    port: 8888
       pipelines:
         metrics:
-          receivers: [prometheus/cubelet_resource_metrics]
+          receivers: [hostmetrics, prometheus/cubelet_resource_metrics]
           processors: [memory_limiter, resource/common, batch]
           exporters: [{{ if ne $metricsRw "" }}prometheus_remote_write{{ else }}otlp_http/metrics{{ end }}]
 {{- if $logsEnabled }}
@@ -360,8 +420,15 @@
           exporters: [{{ if ne $logsEs "" }}elasticsearch/logs{{ else }}otlp_http/logs{{ end }}]
 {{- end }}
 {{- if $nodeComponentLogsEnabled }}
-        logs/component_cubelet:
-          receivers: [filelog/component_cubelet, filelog/component_file_cubelet]
+{{- $nodeLogReceivers := list }}
+{{- range $container := $nodeContainers }}
+{{- $nodeLogReceivers = append $nodeLogReceivers (printf "filelog/component_%s" (replace "-" "_" $container)) }}
+{{- end }}
+{{- range $fl := $nodeFileLogs }}
+{{- $nodeLogReceivers = append $nodeLogReceivers (printf "filelog/component_file_%s" $fl.id) }}
+{{- end }}
+        logs/component_node:
+          receivers: [{{ join ", " $nodeLogReceivers }}]
           processors: [memory_limiter, resource/common{{ if ne $logsEs "" }}, transform/es_flat{{ end }}, batch]
           exporters: [{{ if ne $logsEs "" }}elasticsearch/logs{{ else }}otlp_http/logs{{ end }}]
 {{- end }}
@@ -377,9 +444,9 @@
 {{- $logsEnabled := and $obs.logs.enabled (or (ne $logsEs "") (ne $logsOtlp "")) -}}
 {{- $componentLogs := $obs.logs.components | default dict -}}
 {{- $componentLogPath := clean ($componentLogs.hostPath | default "/var/log/pods") -}}
-{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy") -}}
-{{- $nodeComponentLogsEnabled := and $logsEnabled ($componentLogs.enabled | default false) (has "cubelet" $componentLogContainers) -}}
-{{- $cubeletLogDir := printf "%s/Cubelet" (trimSuffix "/" .Values.hostPaths.dataLog) -}}
+{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy" "cube-egress" "cubestord") -}}
+{{- $nodeComponentLogsEnabled := and $logsEnabled ($componentLogs.enabled | default false) (or (has "cubelet" $componentLogContainers) (has "cube-egress" $componentLogContainers) (has "cubestord" $componentLogContainers)) -}}
+{{- $dataLogDir := trimSuffix "/" .Values.hostPaths.dataLog -}}
 {{- $logsAuthSecret := $outputs.logsAuthSecret -}}
 {{- $metricsAuthSecretData := dict -}}
 {{- $logsAuthSecretData := dict -}}
@@ -440,6 +507,8 @@
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: CUBE_HOSTFS_ROOT
+              value: "/hostfs"
 {{- with (include "cube.observability.authEnv" (dict "root" . "metrics" true "logs" $logsEnabled)) }}
 {{- . | nindent 12 }}
 {{- end }}
@@ -453,6 +522,15 @@
               readOnly: true
             - name: state
               mountPath: /var/lib/otelcol
+            - name: hostfs-proc
+              mountPath: /hostfs/proc
+              readOnly: true
+            - name: hostfs-sys
+              mountPath: /hostfs/sys
+              readOnly: true
+            - name: hostfs-data
+              mountPath: /hostfs/data
+              readOnly: true
             {{- if $logsEnabled }}
             - name: cubelet-logs
               mountPath: {{ .Values.hostPaths.dataCubelet }}/log
@@ -462,8 +540,8 @@
             - name: component-logs
               mountPath: {{ $componentLogPath | quote }}
               readOnly: true
-            - name: cubelet-log-files
-              mountPath: {{ $cubeletLogDir | quote }}
+            - name: node-log-files
+              mountPath: {{ $dataLogDir | quote }}
               readOnly: true
             {{- end }}
       volumes:
@@ -473,6 +551,18 @@
         - name: state
           hostPath:
             path: {{ $otelStateHostPath | quote }}
+            type: DirectoryOrCreate
+        - name: hostfs-proc
+          hostPath:
+            path: /proc
+            type: Directory
+        - name: hostfs-sys
+          hostPath:
+            path: /sys
+            type: Directory
+        - name: hostfs-data
+          hostPath:
+            path: /data
             type: DirectoryOrCreate
         {{- if $logsEnabled }}
         - name: cubelet-logs
@@ -485,9 +575,9 @@
           hostPath:
             path: {{ $componentLogPath | quote }}
             type: Directory
-        - name: cubelet-log-files
+        - name: node-log-files
           hostPath:
-            path: {{ $cubeletLogDir | quote }}
+            path: {{ $dataLogDir | quote }}
             type: DirectoryOrCreate
         {{- end }}
 {{- end -}}

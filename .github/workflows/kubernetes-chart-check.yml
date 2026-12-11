@@ -80,29 +80,33 @@ jobs:
           )
           for backend in loki elasticsearch; do
             helm lint "${chart}" "${common[@]}" \
+              --set observability.logs.enabled=true \
               --set "observability.logs.backend=${backend}"
             helm template "observability-${backend}" "${chart}" "${common[@]}" \
+              --set observability.logs.enabled=true \
               --set "observability.logs.backend=${backend}" \
               -s templates/observability.yaml >/dev/null
           done
           helm template observability-external-loki "${chart}" "${common[@]}" \
             --set observability.backend.enabled=false \
             --set observability.metrics.otlpEndpoint=http://prometheus.example/api/v1/otlp \
+            --set observability.logs.enabled=true \
             --set observability.logs.backend=loki \
             --set observability.logs.otlpEndpoint=http://loki.example/otlp \
             -s templates/observability.yaml >/dev/null
           helm template observability-external-es "${chart}" "${common[@]}" \
             --set observability.backend.enabled=false \
             --set observability.metrics.remoteWriteUrl=http://prometheus.example/api/v1/write \
+            --set observability.logs.enabled=true \
             --set observability.logs.backend=elasticsearch \
             --set observability.logs.esEndpoint=http://elasticsearch.example:9200 \
             -s templates/observability.yaml >/dev/null
           helm template observability-metrics-only "${chart}" "${common[@]}" \
-            --set observability.logs.enabled=false \
             -s templates/observability.yaml >/dev/null
           auth_render="$(mktemp)"
           trap 'rm -f "${auth_render}"' EXIT
           helm template observability-auth "${chart}" "${common[@]}" \
+            --set observability.logs.enabled=true \
             --set observability.logs.backend=loki \
             --set observability.metrics.auth.existingSecret=observability-auth \
             --set observability.metrics.auth.tenantIdKey=metrics-tenant \
@@ -114,16 +118,19 @@ jobs:
           grep -q 'CUBE_LOGS_AUTHORIZATION' "${auth_render}"
           grep -q 'checksum/grafana-admin-secret' "${auth_render}"
           helm template observability-ephemeral "${chart}" "${common[@]}" \
+            --set observability.logs.enabled=true \
             --set observability.backend.prometheus.persistence.enabled=false \
             --set observability.backend.loki.persistence.enabled=false \
             --set observability.backend.grafana.persistence.enabled=false \
             -s templates/observability.yaml >/dev/null
           helm template observability-existing-claims "${chart}" "${common[@]}" \
+            --set observability.logs.enabled=true \
             --set observability.backend.prometheus.persistence.existingClaim=prometheus-data \
             --set observability.backend.loki.persistence.existingClaim=loki-data \
             --set observability.backend.grafana.persistence.existingClaim=grafana-data \
             -s templates/observability.yaml >/dev/null
           if helm template observability-invalid "${chart}" "${common[@]}" \
+            --set observability.logs.enabled=true \
             --set observability.logs.backend=loki \
             --set observability.logs.esEndpoint=http://elasticsearch.example:9200 \
             -s templates/observability.yaml >/dev/null 2>&1; then
@@ -152,6 +159,7 @@ jobs:
           trap 'rm -rf "${tmp}"' EXIT
           common=(
             --set observability.enabled=true
+            --set observability.logs.enabled=true
             --set observability.logs.components.enabled=true
             --set-string mysql.password=test
             --set-string mysql.rootPassword=test

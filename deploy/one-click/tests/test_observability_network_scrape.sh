@@ -66,32 +66,37 @@ run_installer CUBE_METRICS_NODE_LIST="${node_list}" \
   bash "${PROM_INSTALLER}" scrape-job >"${TMP_DIR}/scrape-nodes.out" 2>&1 || {
   cat "${TMP_DIR}/scrape-nodes.out" >&2; fail "node-list scrape-job failed"; }
 
-for job in cubesandbox-resource cubesandbox-network; do
+for job in cubesandbox-resource cubesandbox-network cubesandbox-cubelet; do
   grep -Fq "job_name: ${job}" "${TMP_DIR}/scrape-nodes.yml" || fail "node-list scrape job file missing ${job}"
 done
 grep -Fq 'metrics_path: /v1/metrics/network' "${TMP_DIR}/scrape-nodes.yml" || fail "node-list scrape job file missing the network metrics path"
 for node in 192.0.2.10 192.0.2.12; do
-  [[ "$(grep -Fc "targets: [\"${node}:9998\"]" "${TMP_DIR}/scrape-nodes.yml")" -eq 2 ]] || fail "node ${node} must be scraped by both jobs"
+  [[ "$(grep -Fc "targets: [\"${node}:9998\"]" "${TMP_DIR}/scrape-nodes.yml")" -eq 3 ]] || fail "node ${node} must be scraped by resource, network, and cubelet jobs"
 done
 if grep -Fq 'a comment' "${TMP_DIR}/scrape-nodes.yml"; then
   fail "node-list comments leaked into the scrape config"
 fi
-expect_cadence "${TMP_DIR}/scrape-nodes.yml" cubesandbox-resource 5s 3s
+expect_cadence "${TMP_DIR}/scrape-nodes.yml" cubesandbox-resource 15s 10s
 expect_cadence "${TMP_DIR}/scrape-nodes.yml" cubesandbox-network 30s 10s
+expect_cadence "${TMP_DIR}/scrape-nodes.yml" cubesandbox-cubelet 15s 5s
 expect_valid_yaml "${TMP_DIR}/scrape-nodes.yml"
-echo "OK bring-your-own-Prometheus node list scrapes both endpoints; network at 30s/10s"
+echo "OK bring-your-own-Prometheus node list scrapes resource, network, and cubelet endpoints"
 
-# Single-node path (one-click env flow): same job pair and cadence.
+# Single-node path (one-click env flow): Cubelet jobs plus control-plane components.
 run_installer CUBE_SANDBOX_NODE_IP="192.0.2.11" \
   CUBE_METRICS_PROM_CONFIG="${TMP_DIR}/scrape-node.yml" \
   bash "${PROM_INSTALLER}" scrape-job >"${TMP_DIR}/scrape-node.out" 2>&1 || {
   cat "${TMP_DIR}/scrape-node.out" >&2; fail "single-node scrape-job failed"; }
 grep -Fq 'metrics_path: /v1/metrics/network' "${TMP_DIR}/scrape-node.yml" || fail "single-node scrape job file missing the network metrics path"
-[[ "$(grep -c 'job_name:' "${TMP_DIR}/scrape-node.yml")" -eq 2 ]] || fail "single-node scrape job file must contain exactly the two Cubelet jobs"
-expect_cadence "${TMP_DIR}/scrape-node.yml" cubesandbox-resource 5s 3s
+grep -Fq 'job_name: cubesandbox-cubelet' "${TMP_DIR}/scrape-node.yml" || fail "single-node scrape job file missing cubesandbox-cubelet"
+grep -Fq 'job_name: cubesandbox-components' "${TMP_DIR}/scrape-node.yml" || fail "single-node scrape job file missing cubesandbox-components"
+[[ "$(grep -c 'job_name:' "${TMP_DIR}/scrape-node.yml")" -eq 4 ]] || fail "single-node scrape job file must contain resource, network, cubelet, and components jobs"
+expect_cadence "${TMP_DIR}/scrape-node.yml" cubesandbox-resource 15s 10s
 expect_cadence "${TMP_DIR}/scrape-node.yml" cubesandbox-network 30s 10s
+expect_cadence "${TMP_DIR}/scrape-node.yml" cubesandbox-cubelet 15s 5s
+expect_cadence "${TMP_DIR}/scrape-node.yml" cubesandbox-components 15s 5s
 expect_valid_yaml "${TMP_DIR}/scrape-node.yml"
-echo "OK bring-your-own-Prometheus single-node scrape covers both endpoints"
+echo "OK bring-your-own-Prometheus single-node scrape covers Cubelet and control-plane components"
 
 # The output file is installer-owned: a re-run regenerates the two built-in jobs
 # and drops hand-added jobs (custom jobs belong in a separate file).
@@ -118,10 +123,15 @@ run_installer CUBE_SANDBOX_NODE_IP=127.0.0.1 \
   cat "${TMP_DIR}/otelcol.out" >&2; fail "Collector render failed"; }
 grep -Fq 'metrics_path: /v1/metrics/resource' "${TMP_DIR}/otelcol.yaml" || fail "Collector config missing the resource metrics path"
 grep -Fq 'metrics_path: /v1/metrics/network' "${TMP_DIR}/otelcol.yaml" || fail "Collector config missing the network metrics path"
-expect_cadence "${TMP_DIR}/otelcol.yaml" cubesandbox-resource 5s 3s
+grep -Fq 'job_name: cubesandbox-cubelet' "${TMP_DIR}/otelcol.yaml" || fail "Collector config missing cubesandbox-cubelet"
+grep -Fq 'job_name: cubesandbox-otelcol' "${TMP_DIR}/otelcol.yaml" || fail "Collector config missing cubesandbox-otelcol"
+grep -Fq 'hostmetrics:' "${TMP_DIR}/otelcol.yaml" || fail "Collector config missing hostmetrics receiver"
+expect_cadence "${TMP_DIR}/otelcol.yaml" cubesandbox-resource 15s 10s
 expect_cadence "${TMP_DIR}/otelcol.yaml" cubesandbox-network 30s 10s
+expect_cadence "${TMP_DIR}/otelcol.yaml" cubesandbox-cubelet 15s 5s
+expect_cadence "${TMP_DIR}/otelcol.yaml" cubesandbox-otelcol 30s 5s
 expect_valid_yaml "${TMP_DIR}/otelcol.yaml"
-echo "OK node Collector scrapes both endpoints; network at 30s/10s"
+echo "OK node Collector scrapes resource, network, cubelet, otelcol, and hostmetrics"
 
 # Network probes warn and continue. A fake curl keeps the host Cubelet out of the test.
 probe_bin="${TMP_DIR}/bin"
