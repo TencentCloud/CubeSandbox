@@ -8,6 +8,7 @@ mod cubemaster;
 mod error;
 mod handlers;
 mod logging;
+mod metrics;
 mod middleware;
 mod models;
 mod openapi;
@@ -249,6 +250,20 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
     let app = routes::build_router(state);
 
     // ── Bind ──────────────────────────────────────────────────────────────
+    let metrics_handle = if !cfg.metrics_bind.trim().is_empty()
+        && !cfg.metrics_bind.trim().eq_ignore_ascii_case("off")
+    {
+        let metrics_listener = tokio::net::TcpListener::bind(cfg.metrics_bind.trim()).await?;
+        tracing::info!("cube-api metrics listening on {}", cfg.metrics_bind.trim());
+        Some(tokio::spawn(async move {
+            if let Err(err) = axum::serve(metrics_listener, metrics::metrics_router()).await {
+                tracing::error!(error = %err, "cube-api metrics server failed");
+            }
+        }))
+    } else {
+        None
+    };
+
     let listener = tokio::net::TcpListener::bind(&cfg.bind).await?;
     tracing::info!("cube-api listening on {}", cfg.bind);
 
@@ -256,6 +271,10 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    if let Some(handle) = metrics_handle {
+        handle.abort();
+    }
 
     telemetry_guard.shutdown();
 
