@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Tencent. All rights reserved.
 
-import { api, apiWithHeaders, ops, setTokens, clearTokens } from '@/lib/api';
+import { api, apiWithHeaders, ApiError, ops, setTokens, clearTokens } from '@/lib/api';
 import type { components } from './generated/schema';
 import type {
   ClusterOverview as ClusterOverviewSchema,
@@ -267,11 +267,20 @@ export const sandboxApi = {
   get: (id: string) => api<SandboxDetailDto>(`/sandboxes/${id}`).then(mapSandboxDetail),
   kill: (id: string) => api<void>(`/sandboxes/${id}`, { method: 'DELETE' }),
   pause: (id: string) => api<void>(`/sandboxes/${id}/pause`, { method: 'POST' }),
-  resume: (id: string, body: SandboxResumeRequest = DEFAULT_RESUME_BODY) =>
-    api<SandboxSessionDto>(`/sandboxes/${id}/resume`, {
+  // A resume that outlasts the request budget answers 202: it may still be
+  // running on the server, so report that instead of a finished resume.
+  resume: async (id: string, body: SandboxResumeRequest = DEFAULT_RESUME_BODY) => {
+    const { data, status } = await apiWithHeaders<SandboxSessionDto>(`/sandboxes/${id}/resume`, {
       method: 'POST',
       body: JSON.stringify(body),
-    }).then(() => undefined),
+    });
+    if (status === 202) {
+      const message =
+        (data && typeof data === 'object' && 'message' in data && String(data.message)) ||
+        'The resume is still in progress';
+      throw new ApiError(202, message, data);
+    }
+  },
   setTimeout: (id: string, seconds: number) =>
     api<void>(`/sandboxes/${id}/timeout`, {
       method: 'POST',
