@@ -56,6 +56,7 @@ func TestCubeRoutesTemplateWritesStayOnCubeMaster(t *testing.T) {
 	r := newRouteInspectEngine(t, RegisterCubeRoutes)
 
 	localRoutes := map[string]string{
+		"GET /cube/template/replicas/storage":       "getTemplateReplicaStorageGinHandler",
 		"POST /cube/template":                       "createTemplateGinHandler",
 		"DELETE /cube/template":                     "deleteTemplateGinHandler",
 		"GET /cube/template":                        "getTemplateGinHandler",
@@ -118,6 +119,7 @@ func TestTemplateCenterRoutesExcludeWritesAndCachedReads(t *testing.T) {
 	r := newRouteInspectEngine(t, RegisterTemplateRoutes)
 
 	absent := []string{
+		"GET /cube/template/replicas/storage",
 		"POST /cube/template",
 		"DELETE /cube/template",
 		"GET /cube/template",
