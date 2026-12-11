@@ -90,6 +90,7 @@ export class TemplateInfo {
   name: string;
   instanceType: string;
   version: string;
+  envdVersion: string | null;
   status: string;
   lastError: string;
   createdAt: string;
@@ -109,6 +110,7 @@ export class TemplateInfo {
     this.name = fields.name ?? "";
     this.instanceType = fields.instanceType ?? "";
     this.version = fields.version ?? "";
+    this.envdVersion = fields.envdVersion ?? null;
     this.status = fields.status ?? "";
     this.lastError = fields.lastError ?? "";
     this.createdAt = fields.createdAt ?? "";
@@ -131,6 +133,7 @@ export class TemplateInfo {
       name: aliases.length ? aliases[0] : "",
       instanceType: data.instanceType ?? data.instance_type ?? "",
       version: data.version ?? "",
+      envdVersion: data.envdVersion ?? null,
       status: data.status ?? "",
       lastError: data.lastError ?? data.last_error ?? "",
       createdAt: data.createdAt ?? data.created_at ?? "",

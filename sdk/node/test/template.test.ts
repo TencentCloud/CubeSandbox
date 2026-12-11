@@ -91,6 +91,15 @@ describe("Template.list", () => {
 });
 
 describe("Template.get", () => {
+  it.each([
+    [{ envdVersion: "0.5.11" }, "0.5.11"],
+    [{}, null],
+  ])("preserves the optional envd version from %j", async (fields, expected) => {
+    handler = () => ({ json: { templateID: "tpl-envd", status: "READY", ...fields } });
+    const info = await Template.get("tpl-envd", { config: makeConfig() });
+    expect(info.envdVersion).toBe(expected);
+  });
+
   it("fetches a single template and parses network fields", async () => {
     handler = (req) => {
       expect(req.pathname).toBe("/templates/tpl-network");
