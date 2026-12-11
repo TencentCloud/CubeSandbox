@@ -2098,6 +2098,19 @@ impl Vmm {
 
                                     res_sender.send(response).map_err(Error::ApiResponseSend)?;
                                 }
+                                ApiRequest::TrainingPagemap => {
+                                    let response = self
+                                        .vm
+                                        .as_ref()
+                                        .ok_or(VmError::VmNotCreated)
+                                        .and_then(|vm| {
+                                            vm.sample_training_pagemap()
+                                                .map_err(VmError::TrainingPagemap)
+                                        })
+                                        .map(ApiResponsePayload::TrainingPagemap)
+                                        .map_err(ApiError::VmInfo);
+                                    res_sender.send(response).map_err(Error::ApiResponseSend)?;
+                                }
                                 ApiRequest::VmInfo => {
                                     let response = self
                                         .vm_info()

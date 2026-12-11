@@ -12,17 +12,15 @@ cubemastercli cubebox train --source-id "$TEMPLATE_ID" --json
 
 Alternatively, pass `--train` to `cubemastercli cubebox template create` or `template create-from-image`. The CLI waits for readiness before starting training. The response includes the source ID or build job ID and the training status.
 
-The worker runs 20 restores at concurrency one. The sample sandboxes run on the same node as the collector. The worker selects pages written by at least 16 of the 20 sandboxes, up to 4096 host pages. It checks the source memory file, runtime identity, captured samples and cleanup before enabling the profile. Training requires root access to perf and the supported kernel probes. Do not run a performance measurement during capture.
+The worker runs 20 serial restores. In-VMM Pagemap is the default collector.
+Cubelet requests the sample before each successful Create returns, and the VMM scans
+its own memory mapping. The worker selects pages present in at least 16 samples, up to
+4096 host pages, and verifies the source, runtime identity, samples and cleanup
+before enabling the profile. Sampling runs during training only.
 
-`TRAINED` means the new profile was enabled. `REUSED` means a matching validated profile was enabled again. For `BUSY`, wait until the node is idle. For `FAILED`, inspect the warning and use `--retry` after resolving the cause. The result identifies the training directory and manifest for successful runs.
-
-For new captures, use the worker and Linux `cube-bench` from the same build.
-Each sandbox contributes faults through the instant its own Create response
-headers return to the client. The training report records that instant on the
-same monotonic clock as perf. The collector keeps recording through cleanup
-to verify all events, including faults after Create. Existing profiles and
-older capture archives retain their original whole-benchmark selection window.
-An explicit training request for such a source collects a fresh profile.
+`TRAINED` means the new profile was enabled. `REUSED` means a matching validated
+profile was enabled again. For `BUSY`, wait until the node is idle. For `FAILED`,
+inspect the warning and use `--retry` after resolving the cause.
 
 ## Inspect and verify
 
@@ -34,4 +32,31 @@ python3 scripts/source-training/train.py
 make cubebench-test
 ```
 
-The manifest binds the selected pages to the source and runtime. Profile addresses use 4096-byte units; training and restore must agree on the host page size. The collector supports 4, 16 and 64 KiB host pages and requires kernel-specific probe verification. On x86 it also requires `bpftool` and kernel BTF. The low-level capture command writes its output to the directory selected by `--out`. The worker publishes validated output for subsequent restores.
+The manifest binds the selected pages to the source and runtime. Profile addresses use 4096-byte units; training and restore must agree on the host page size. The collector supports 4, 16 and 64 KiB host pages with matching VMM and worker builds. The optional `--collector perf` diagnostic requires kernel-specific probe verification and uses BTF on x86. The low-level capture command writes its output to the directory selected by `--out`. The worker publishes validated output for subsequent restores.
+
+### Compare in-VMM pagemap with the perf collector
+
+For a dedicated training deployment, set `CUBE_COW_TRAINING_PAGEMAP=1` in the
+Cubelet service and in the environment inherited by the CubeShim processes
+(typically the containerd service). Use a fresh private file-backed template
+restore, disable its write-prefault profile, and keep KSM off. Run a
+20-Create capture with `train.py --collector perf` and retain the CubeShim and Cubelet logs for that run.
+Then run:
+
+```sh
+python3 scripts/source-training/compare_pagemap.py OUT/summary.json shim.log cubelet.log
+```
+
+Cubelet requests the sample immediately before returning a successful Create.
+The VMM reads its own pagemap for the restored guest RAM. The comparer pairs
+samples by sandbox ID, uses the same host-page-to-4-KiB-GFN conversion as the
+perf collector, and reports per-Create overlap and overlap between the two
+16/20 profiles. Incomplete logs and samples with swap are rejected. The VMM
+scan and Cubelet RPC timings are reported separately. The comparison is
+read-only and publishes no profile.
+
+The perf cutoff is the Create client return. The VMM samples earlier, across a
+scan interval while vCPUs are still running. Consequently, overlap measures
+agreement between two observables with slightly different boundaries. For
+end-to-end latency, use separate matched runs with neither collector, pagemap
+only, and perf only. The paired capture is for page overlap.

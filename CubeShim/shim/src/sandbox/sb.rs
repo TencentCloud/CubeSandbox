@@ -1868,6 +1868,37 @@ impl SandBox {
         Ok(())
     }
 
+    pub async fn sample_training_pagemap(&self) -> CResult<()> {
+        let ch = self
+            .ch
+            .as_ref()
+            .ok_or("hypervisor unavailable")?
+            .lock()
+            .await;
+        let sample = ch.sample_training_pagemap().await?;
+        let ranges = sample.ranges.regions();
+        for (index, chunk) in ranges.chunks(32).enumerate() {
+            infof!(
+                &self.log,
+                "COW_TRAINING_PAGEMAP_RANGE {} {} {}",
+                self.id,
+                index,
+                serde_json::to_string(chunk).map_err(|err| err.to_string())?
+            );
+        }
+        infof!(
+            &self.log,
+            "COW_TRAINING_PAGEMAP_DONE {} {} {} {} {} {}",
+            self.id,
+            sample.host_page_size,
+            sample.scan_us,
+            sample.scanned_pages,
+            sample.swapped_pages,
+            ranges.len()
+        );
+        Ok(())
+    }
+
     pub async fn create_snapshot(
         &self,
         snapshot_path: &str,

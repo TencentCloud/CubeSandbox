@@ -860,7 +860,7 @@ copy_file "${ROOT_DIR}/configs/single-node/templatecenter.yaml" "${PACKAGE_ROOT}
 copy_file "${CORE_BIN_DIR}/cubelet" "${PACKAGE_ROOT}/Cubelet/bin/cubelet"
 copy_file "${CORE_BIN_DIR}/cubecli" "${PACKAGE_ROOT}/Cubelet/bin/cubecli"
 # Keep the optional trainer self-contained; no SDK install or training runs here.
-for source in source_training.py train.py training_decode.py training_profile.py training_probes.py; do
+for source in source_training.py train.py training_decode.py training_profile.py training_probes.py compare_pagemap.py; do
   copy_file "${ROOT_DIR}/scripts/source-training/${source}" \
     "${PACKAGE_ROOT}/source-training/scripts/source-training/${source}"
 done

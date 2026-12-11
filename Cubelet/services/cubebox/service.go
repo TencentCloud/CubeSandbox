@@ -662,6 +662,10 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			s.idle.ArmFromAnnotations(sb, req.GetAnnotations())
 		}
 	}
+	if constants.IsCubeRuntime(ctx) && ret.IsSuccessCode(rsp.Ret.RetCode) {
+		sourceID, _ := createInfo.GetSnapshotTemplateID()
+		s.sampleCreateTrainingPagemap(ctx, createInfo.SandboxID, sourceID)
+	}
 	return rsp, nil
 }
 

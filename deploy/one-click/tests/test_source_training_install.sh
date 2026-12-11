@@ -110,7 +110,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert 'CUBE_SOURCE_TRAINING_TOKEN' not in values
     assert 'control node token' in result.stderr
     bundle = (oneclick / 'build-release-bundle.sh').read_text()
-    assert 'source_training.py train.py training_decode.py training_profile.py training_probes.py' in bundle
+    assert 'source_training.py train.py training_decode.py training_profile.py training_probes.py compare_pagemap.py' in bundle
     assert '${ROOT_DIR}/scripts/source-training/${source}' in bundle
     assert '${PACKAGE_ROOT}/source-training/scripts/source-training/${source}' in bundle
     assert 'source-training/bin/cube-bench' in bundle
@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory() as temporary:
     worker = installed / 'scripts/source-training'
     worker.mkdir(parents=True)
     repository = oneclick.parents[1]
-    for name in ('source_training.py', 'train.py', 'training_decode.py', 'training_profile.py', 'training_probes.py'):
+    for name in ('source_training.py', 'train.py', 'training_decode.py', 'training_profile.py', 'training_probes.py', 'compare_pagemap.py'):
         shutil.copy2(repository / 'scripts/source-training' / name, worker / name)
     shutil.copy2(repository / 'scripts/cow_pages.py', installed / 'scripts/cow_pages.py')
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONPATH='')

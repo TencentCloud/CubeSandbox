@@ -86,6 +86,7 @@ class SourceTrainingTests(unittest.TestCase):
         task.save(
             out / "training-manifest.json",
             dict(
+                collector=getattr(args, "collector", "pagemap"),
                 schema_version=1,
                 status="VALIDATED_TRAINING",
                 section="3.2",
@@ -311,7 +312,8 @@ class SourceTrainingTests(unittest.TestCase):
         self.assertEqual(task.train_source(self.args, self.capture)["status"], "REUSED")
         self.assertEqual(self.calls, 2)
 
-    def test_running_guest_or_probes_refuses_training(self):
+    def test_running_guest_or_probes_refuses_perf_training(self):
+        self.args.collector = "perf"
         for patcher in [
             patch.object(task.train, "vms", return_value=[123]),
             patch.object(task.train, "K", self.probes),
@@ -321,6 +323,11 @@ class SourceTrainingTests(unittest.TestCase):
                 result = task.train_source(self.args, self.capture)
                 self.assertEqual(result["status"], "BUSY")
         self.assertEqual(self.calls, 0)
+
+    def test_default_pagemap_does_not_require_tracefs(self):
+        with patch.object(task.train, "K", self.root / "missing-tracefs"):
+            result = task.train_source(self.args, self.capture)
+        self.assertEqual(result["status"], "TRAINED")
 
     def test_entire_campaign_lock_prevents_between_point_training(self):
         with open(self.args.controller_lock, "a") as lock:
