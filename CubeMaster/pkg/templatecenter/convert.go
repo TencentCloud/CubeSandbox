@@ -317,7 +317,9 @@ func pickConvertNode(src, dst, originID string, replicas []convertReplica) (conv
 }
 
 func listConvertNodes() []convertNode {
-	raw := localcache.GetHealthyNodes(0)
+	// 0 means "return no nodes" in collectCacheNodes. -1 is the unlimited
+	// query every other caller uses.
+	raw := localcache.GetHealthyNodes(-1)
 	out := make([]convertNode, 0, len(raw))
 	for _, n := range raw {
 		if n == nil || !n.Healthy {
