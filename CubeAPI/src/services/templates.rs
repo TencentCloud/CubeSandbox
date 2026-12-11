@@ -4,8 +4,9 @@
 
 use uuid::Uuid;
 
-use super::validate_network_targets;
+use super::{envd_version_from_annotation, validate_network_targets};
 use crate::{
+    constants::ENVD_VERSION_ANNOTATION,
     cubemaster::{
         CreateTemplateContainerOverrides, CreateTemplateCubeNetworkConfig, CreateTemplateEnv,
         CreateTemplateFromImageReq, CreateTemplateResources, CubeMasterClient, CubeMasterError,
@@ -358,7 +359,16 @@ fn template_detail_from_cubemaster(
         .and_then(|v| v.get("allowInternetAccess"))
         .and_then(|v| v.as_bool());
 
+    let envd_version = envd_version_from_annotation(
+        resp.create_request
+            .as_ref()
+            .and_then(|v| v.get("annotations"))
+            .and_then(|v| v.get(ENVD_VERSION_ANNOTATION))
+            .and_then(|v| v.as_str()),
+    );
+
     TemplateDetail {
+        envd_version,
         template_id: string_or(resp.template_id, fallback_id),
         public: TEMPLATE_PUBLIC,
         instance_type: non_empty(resp.instance_type),
@@ -848,6 +858,80 @@ fn sanitize_template_create_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_detail_serializes_only_collected_envd_version() {
+        use serde_json::json;
+
+        let cases = [
+            (None, None),
+            (Some(json!({})), None),
+            (Some(json!({"annotations": {}})), None),
+            (Some(json!({"annotations": null})), None),
+            (Some(json!({"annotations": []})), None),
+            (Some(json!({"annotations": "invalid"})), None),
+            (
+                Some(json!({"annotations": {ENVD_VERSION_ANNOTATION: null}})),
+                None,
+            ),
+            (
+                Some(json!({"annotations": {ENVD_VERSION_ANNOTATION: 52}})),
+                None,
+            ),
+            (
+                Some(json!({"annotations": {ENVD_VERSION_ANNOTATION: true}})),
+                None,
+            ),
+            (
+                Some(json!({"annotations": {ENVD_VERSION_ANNOTATION: []}})),
+                None,
+            ),
+            (
+                Some(json!({"annotations": {ENVD_VERSION_ANNOTATION: {}}})),
+                None,
+            ),
+            (
+                Some(json!({"annotations": {ENVD_VERSION_ANNOTATION: ""}})),
+                None,
+            ),
+            (
+                Some(json!({"annotations": {ENVD_VERSION_ANNOTATION: " \t\n"}})),
+                None,
+            ),
+            (
+                Some(json!({"annotations": {ENVD_VERSION_ANNOTATION: "0.5.11"}})),
+                Some("0.5.11"),
+            ),
+            (
+                Some(json!({"annotations": {ENVD_VERSION_ANNOTATION: " \t0.2.11\n"}})),
+                Some("0.2.11"),
+            ),
+            (
+                Some(json!({"annotations": {ENVD_VERSION_ANNOTATION: "0.5.2-custom"}})),
+                Some("0.5.2-custom"),
+            ),
+        ];
+        for (create_request, expected) in cases {
+            for status in ["READY", "BUILDING"] {
+                let response = serde_json::from_value(json!({
+                    "ret": {"ret_code": 0, "ret_msg": "success"},
+                    "template_id": "tpl-envd",
+                    "status": status,
+                    "create_request": create_request,
+                }))
+                .unwrap();
+                let detail = template_detail_from_cubemaster(response, "tpl-envd");
+                assert_eq!(
+                    detail.envd_version.as_deref(),
+                    expected,
+                    "{create_request:?}"
+                );
+                let wire = serde_json::to_value(detail).unwrap();
+                assert_eq!(wire.get("envdVersion"), expected.map(|v| json!(v)).as_ref());
+                assert!(wire.get("envd_version").is_none());
+            }
+        }
+    }
 
     async fn spawn_server(app: axum::Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
