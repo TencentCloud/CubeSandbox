@@ -246,8 +246,10 @@ Behavior:
   schemes.
 - Inject only fires when `action.allow=true`. A deny rule with
   `inject=[…]` is a configuration error — the inject is dropped.
-- `host="*"` and `sni="*"` can carry `inject`. The secret is attached to
-  every destination the rule matches, under the same gates as a named host.
+- `host="*"` and `sni="*"` cannot carry `inject`. Credential injection
+  requires an explicit destination so an agent cannot cause a secret to be
+  attached to arbitrary outbound requests. Use separate named rules for each
+  authorized host.
 
 The point of the inject path is that the secret stays on the
 operator side: it lives in the rule list, gets pushed to
