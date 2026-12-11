@@ -22,9 +22,9 @@ import (
 // the backend it already uses.
 var ErrConvertSameBackend = errors.New("source and target storage backend are the same")
 
-// ErrConvertUnsupportedBackend is returned for backends outside xfs, juicefs
-// and cubestor. S3 is not part of this conversion.
-var ErrConvertUnsupportedBackend = errors.New("only xfs, juicefs and cubestor can be converted")
+// ErrConvertUnsupportedBackend rejects every direction except xfs → cubestor
+// and juicefs → cubestor.
+var ErrConvertUnsupportedBackend = errors.New("only xfs and juicefs can be converted to cubestor")
 
 // convertOps is the volume I/O used by ConvertPackage. Tests replace it.
 type convertOps interface {
@@ -127,16 +127,9 @@ func (realConvertOps) deleteObject(ctx context.Context, backend, name, kind stri
 // CoW backend and writes a new catalog under targetID. The source catalog
 // and its volumes are left in place. Pause packages are rejected.
 func ConvertPackage(ctx context.Context, sourceBackend, sourceID, targetBackend, targetID string) (*SnapshotCatalogEntry, error) {
-	srcBackend, err := convertibleBackend(sourceBackend)
+	srcBackend, dstBackend, err := convertiblePair(sourceBackend, targetBackend)
 	if err != nil {
 		return nil, err
-	}
-	dstBackend, err := convertibleBackend(targetBackend)
-	if err != nil {
-		return nil, err
-	}
-	if srcBackend == dstBackend {
-		return nil, ErrConvertSameBackend
 	}
 	sourceID = strings.TrimSpace(sourceID)
 	targetID = strings.TrimSpace(targetID)
@@ -209,27 +202,55 @@ func ConvertPackage(ctx context.Context, sourceBackend, sourceID, targetBackend,
 		}
 	}
 	if err := WriteSnapshotCatalogFor(dstBackend, entry); err != nil {
-		_ = packageConvertOps.deleteObject(ctx, dstBackend, entry.RootfsVol, entry.RootfsKind)
-		if entry.MemoryVol != "" {
-			_ = packageConvertOps.deleteObject(ctx, dstBackend, entry.MemoryVol, entry.MemoryKind)
-		}
-		_ = os.RemoveAll(home)
+		discardConvertedPackage(ctx, dstBackend, entry, home)
 		return nil, err
+	}
+	if err := EnsureShimSpecDirLink(home, entry.SpecDir); err != nil {
+		discardConvertedPackage(ctx, dstBackend, entry, home)
+		return nil, err
+	}
+	// Template packages are written straight onto the shared root. Snapshot
+	// packages are captured locally and become visible to other nodes only
+	// after this publish.
+	if isCubestorBackend(dstBackend) {
+		if err := publishCubestorMetadata(ctx, targetID); err != nil {
+			discardConvertedPackage(ctx, dstBackend, entry, home)
+			return nil, err
+		}
 	}
 	return entry, nil
 }
 
-func convertibleBackend(raw string) (string, error) {
-	normalized, err := cow.NormalizeBackend(raw)
+func discardConvertedPackage(ctx context.Context, backend string, entry *SnapshotCatalogEntry, home string) {
+	if entry != nil {
+		if entry.RootfsVol != "" {
+			_ = packageConvertOps.deleteObject(ctx, backend, entry.RootfsVol, catalogKindOrSnapshot(entry.RootfsKind))
+		}
+		if entry.MemoryVol != "" {
+			_ = packageConvertOps.deleteObject(ctx, backend, entry.MemoryVol, catalogKindOrSnapshot(entry.MemoryKind))
+		}
+	}
+	if strings.TrimSpace(home) != "" {
+		_ = os.RemoveAll(home)
+	}
+}
+
+func convertiblePair(sourceBackend, targetBackend string) (string, string, error) {
+	src, err := cow.NormalizeBackend(sourceBackend)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	switch normalized {
-	case cow.BackendXFS, cow.BackendJFS, cow.BackendCubestor:
-		return normalized, nil
-	default:
-		return "", fmt.Errorf("%w: %s", ErrConvertUnsupportedBackend, normalized)
+	dst, err := cow.NormalizeBackend(targetBackend)
+	if err != nil {
+		return "", "", err
 	}
+	if src == dst {
+		return "", "", ErrConvertSameBackend
+	}
+	if dst == cow.BackendCubestor && (src == cow.BackendXFS || src == cow.BackendJFS) {
+		return src, dst, nil
+	}
+	return "", "", fmt.Errorf("%w: %s -> %s", ErrConvertUnsupportedBackend, src, dst)
 }
 
 func catalogKindOrSnapshot(kind string) string {

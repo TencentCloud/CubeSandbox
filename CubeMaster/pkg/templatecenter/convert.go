@@ -72,6 +72,9 @@ func ConvertTemplate(ctx context.Context, sourceID, targetBackend string) (*Conv
 	if def.Status != StatusReady {
 		return nil, ErrConvertSourceNotReady
 	}
+	if kind := strings.TrimSpace(def.Kind); kind != "" && kind != TemplateKindTemplate {
+		return nil, fmt.Errorf("%w: kind %s is not a template", ErrConvertUnsupportedBackend, kind)
+	}
 	dst, err := normalizeConvertBackend(targetBackend)
 	if err != nil {
 		return nil, err
@@ -133,13 +136,7 @@ func ConvertTemplate(ctx context.Context, sourceID, targetBackend string) (*Conv
 	if err := UpdateDefinitionStatus(ctx, newID, StatusReady, ""); err != nil {
 		return result, err
 	}
-	replica := ReplicaStatus{
-		NodeID:       node.NodeID,
-		NodeIP:       node.NodeIP,
-		InstanceType: def.InstanceType,
-		Status:       ReplicaStatusReady,
-		ArtifactID:   def.RootfsArtifactID,
-	}
+	replica := replicaForConverted(node, def.InstanceType, def.RootfsArtifactID, replicas)
 	if err := UpsertReplica(ctx, newID, def.InstanceType, replica); err != nil {
 		return result, err
 	}
@@ -200,7 +197,15 @@ func ConvertSnapshot(ctx context.Context, sourceID, targetBackend string) (*Conv
 	displayName := strings.TrimSpace(rec.DisplayName)
 	stored := rewriteConvertRequestJSON(rec.RequestJSON, newID, dst, "")
 	var createReq sandboxtypes.CreateCubeSandboxReq
-	_ = json.Unmarshal([]byte(stored), &createReq)
+	if err := json.Unmarshal([]byte(stored), &createReq); err != nil {
+		return nil, fmt.Errorf("snapshot request: %w", err)
+	}
+	if strings.TrimSpace(createReq.Annotations[constants.CubeAnnotationRootfsArtifactID]) == "" && strings.TrimSpace(rec.RootfsArtifactID) != "" {
+		if createReq.Annotations == nil {
+			createReq.Annotations = map[string]string{}
+		}
+		createReq.Annotations[constants.CubeAnnotationRootfsArtifactID] = rec.RootfsArtifactID
+	}
 	row := &models.SnapshotRecord{
 		OriginSandboxID:           rec.OriginSandboxID,
 		OriginNodeID:              node.NodeID,
@@ -252,13 +257,7 @@ func ConvertSnapshot(ctx context.Context, sourceID, targetBackend string) (*Conv
 	if err := updateSnapshotFields(ctx, newID, values); err != nil {
 		return result, err
 	}
-	replica := ReplicaStatus{
-		NodeID:       node.NodeID,
-		NodeIP:       node.NodeIP,
-		InstanceType: rec.InstanceType,
-		Status:       ReplicaStatusReady,
-		ArtifactID:   rec.RootfsArtifactID,
-	}
+	replica := replicaForConverted(node, rec.InstanceType, rec.RootfsArtifactID, replicas)
 	if err := UpsertReplica(ctx, newID, rec.InstanceType, replica); err != nil {
 		return result, err
 	}
@@ -279,6 +278,36 @@ func normalizeConvertBackend(raw string) (string, error) {
 		return "", fmt.Errorf("%w: %s", ErrConvertUnsupportedBackend, normalized)
 	}
 	return normalized, nil
+}
+
+func replicaForConverted(node convertNode, instanceType, artifactID string, rows []models.TemplateReplica) ReplicaStatus {
+	out := ReplicaStatus{
+		NodeID:       node.NodeID,
+		NodeIP:       node.NodeIP,
+		InstanceType: instanceType,
+		Status:       ReplicaStatusReady,
+		Phase:        ReplicaPhaseReady,
+		ArtifactID:   artifactID,
+	}
+	for _, row := range rows {
+		if row.NodeID != node.NodeID || row.Status != ReplicaStatusReady {
+			continue
+		}
+		src := replicaModelToStatus(row)
+		out.Spec = src.Spec
+		out.GuestImageVersion = src.GuestImageVersion
+		out.AgentVersion = src.AgentVersion
+		out.KernelVersion = src.KernelVersion
+		out.ShimVersion = src.ShimVersion
+		out.CompatStatus = src.CompatStatus
+		out.CompatPolicy = src.CompatPolicy
+		out.CompatCheckedUnix = src.CompatCheckedUnix
+		if strings.TrimSpace(out.ArtifactID) == "" {
+			out.ArtifactID = src.ArtifactID
+		}
+		break
+	}
+	return out
 }
 
 func pickConvertNode(src, dst, originID string, replicas []convertReplica) (convertNode, error) {

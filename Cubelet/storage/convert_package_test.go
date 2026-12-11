@@ -73,13 +73,11 @@ func (b neverEnding) Read(p []byte) (int, error) {
 func TestConvertPackageCopiesCatalogAndKeepsNewID(t *testing.T) {
 	root := t.TempDir()
 	cfg := &Config{StorageBackend: "cubecow", RootPath: root, DataPath: root}
-	cfg.Cow.JFS.Enable = true
-	cfg.Cow.JFS.MountPath = root
-	cfg.Cow.JFS.Root = "jfs"
+	cfg.Cow.Cubestor.SharedDir = filepath.Join(root, "shared")
 	prevStore := localStorage
 	prevOps := packageConvertOps
 	prevX := snapshotCatalogRootsSnapshot(cow.BackendXFS)
-	prevJ := snapshotCatalogRootsSnapshot(cow.BackendJFS)
+	prevC := snapshotCatalogRootsSnapshot(cow.BackendCubestor)
 	localStorage = &local{config: cfg}
 	ops := &fakeConvertOps{dir: t.TempDir()}
 	packageConvertOps = ops
@@ -87,11 +85,11 @@ func TestConvertPackageCopiesCatalogAndKeepsNewID(t *testing.T) {
 		localStorage = prevStore
 		packageConvertOps = prevOps
 		SetSnapshotCatalogRootsFor(cow.BackendXFS, prevX...)
-		SetSnapshotCatalogRootsFor(cow.BackendJFS, prevJ...)
+		SetSnapshotCatalogRootsFor(cow.BackendCubestor, prevC...)
 	})
 
 	SetSnapshotCatalogRootsFor(cow.BackendXFS, SnapshotKindRoot(cow.BackendXFS, SnapshotKindNormal))
-	SetSnapshotCatalogRootsFor(cow.BackendJFS, SnapshotKindRoot(cow.BackendJFS, SnapshotKindNormal))
+	SetSnapshotCatalogRootsFor(cow.BackendCubestor, filepath.Join(CubestorSharedRoot(), SnapshotKindNormal))
 
 	sourceID := "tpl-source000000000000001"
 	home := SnapshotHome(cow.BackendXFS, SnapshotKindNormal, sourceID)
@@ -114,10 +112,10 @@ func TestConvertPackageCopiesCatalogAndKeepsNewID(t *testing.T) {
 	}))
 
 	targetID := "tpl-target000000000000001"
-	got, err := ConvertPackage(context.Background(), "xfs", sourceID, "juicefs", targetID)
+	got, err := ConvertPackage(context.Background(), "xfs", sourceID, "cubestor", targetID)
 	require.NoError(t, err)
 	require.Equal(t, targetID, got.SnapshotID)
-	require.Equal(t, cow.BackendJFS, got.Backend)
+	require.Equal(t, cow.BackendCubestor, got.Backend)
 	require.Equal(t, cowTemplateRootfsName(targetID), got.RootfsVol)
 	require.Equal(t, cowKindSnapshot, got.RootfsKind)
 	require.Equal(t, "2C2048M", got.SpecDir)
@@ -129,16 +127,40 @@ func TestConvertPackageCopiesCatalogAndKeepsNewID(t *testing.T) {
 	_, err = os.Stat(filepath.Join(got.MetaDir, snapshotCatalogFileName))
 	require.NoError(t, err)
 
-	loaded, err := GetLocalSnapshotFor(context.Background(), cow.BackendJFS, targetID)
+	loaded, err := GetLocalSnapshotFor(context.Background(), cow.BackendCubestor, targetID)
 	require.NoError(t, err)
 	require.Equal(t, targetID, loaded.SnapshotID)
+	link, err := os.Readlink(filepath.Join(got.SnapshotPath, "2C2048M"))
+	require.NoError(t, err)
+	require.Equal(t, SnapshotMetadataDir, link)
 	require.NotContains(t, ops.reads, targetID)
 	require.Equal(t, []string{"src-rootfs", "src-memory"}, ops.reads)
+	require.Equal(t, []string{cowTemplateRootfsName(targetID), cowTemplateMemoryName(targetID)}, ops.published)
+
+	pauseID := "snap-pause0000000000000001"
+	pauseHome := SnapshotHome(cow.BackendXFS, SnapshotKindNormal, pauseID)
+	require.NoError(t, EnsureSnapshotPackage(cow.BackendXFS, pauseHome))
+	require.NoError(t, WriteSnapshotCatalogFor(cow.BackendXFS, &SnapshotCatalogEntry{
+		SnapshotID:   pauseID,
+		SnapshotPath: pauseHome,
+		MetaDir:      SnapshotMetaDir(cow.BackendXFS, SnapshotKindNormal, pauseID),
+		RootfsVol:    "pause-rootfs",
+		RootfsKind:   cowKindSnapshot,
+		Kind:         CatalogKindPauseSnapshot,
+		Backend:      cow.BackendXFS,
+	}))
+	_, err = ConvertPackage(context.Background(), "xfs", pauseID, "cubestor", "snap-target00000000000001")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "pause")
 }
 
 func TestConvertPackageRejectsSameBackendAndPause(t *testing.T) {
 	_, err := ConvertPackage(context.Background(), "xfs", "tpl-a", "cow", "tpl-b")
 	require.ErrorIs(t, err, ErrConvertSameBackend)
-	_, err = ConvertPackage(context.Background(), "s3", "tpl-a", "xfs", "tpl-b")
+	_, err = ConvertPackage(context.Background(), "xfs", "tpl-a", "jfs", "tpl-b")
+	require.ErrorIs(t, err, ErrConvertUnsupportedBackend)
+	_, err = ConvertPackage(context.Background(), "cubestor", "tpl-a", "xfs", "tpl-b")
+	require.ErrorIs(t, err, ErrConvertUnsupportedBackend)
+	_, err = ConvertPackage(context.Background(), "s3", "tpl-a", "cubestor", "tpl-b")
 	require.ErrorIs(t, err, ErrConvertUnsupportedBackend)
 }
