@@ -110,6 +110,25 @@ resolve_one_click_control_ip() {
 
 load_one_click_env_defaults
 
+local_prometheus_url() {
+  local addr="${CUBE_PROMETHEUS_LISTEN_ADDRESS:-${CUBE_PROMETHEUS_LISTEN_ADDR:-127.0.0.1:9092}}"
+  local host="${addr%:*}"
+  local port="${addr##*:}"
+  [[ "${host}" == "0.0.0.0" || -z "${host}" ]] && host="127.0.0.1"
+  printf 'http://%s:%s' "${host}" "${port}"
+}
+
+logs_enabled() {
+  case "${CUBE_LOGS_ENABLED:-}" in
+    1|true) return 0 ;;
+    0|false) return 1 ;;
+    "")
+      [[ -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${CUBE_LOGS_ES_ENDPOINT:-}" || -n "${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}" ]]
+      ;;
+    *) die "CUBE_LOGS_ENABLED must be 0 or 1 (got: '${CUBE_LOGS_ENABLED}')" ;;
+  esac
+}
+
 logs_backend() {
   local backend="${CUBE_LOGS_BACKEND:-}"
   if [[ -z "${backend}" ]]; then
@@ -197,55 +216,65 @@ EOF
 }
 
 install_backend() {
-  local backend
-  backend="$(logs_backend)"
-  log "=== [1/3] Installing Prometheus ${PROMETHEUS_VERSION} (:9092) ==="
+  local backend=""
+  log "=== Installing Prometheus ${PROMETHEUS_VERSION} (:9092) ==="
   "${SCRIPT_DIR}/prometheus/install.sh" install
 
-  case "${backend}" in
-    loki)
-      log "=== [2/3] Installing Loki ${LOKI_VERSION} (:3100, native OTLP/HTTP) ==="
-      "${SCRIPT_DIR}/loki/install.sh" install
-      ;;
-    elasticsearch)
-      log "=== [2/3] Installing Elasticsearch ${ELASTICSEARCH_VERSION} (:9200) ==="
-      "${SCRIPT_DIR}/elasticsearch/install.sh" install
-      ;;
-  esac
+  if logs_enabled; then
+    backend="$(logs_backend)"
+    case "${backend}" in
+      loki)
+        log "=== Installing Loki ${LOKI_VERSION} (:3100, native OTLP/HTTP) ==="
+        "${SCRIPT_DIR}/loki/install.sh" install
+        ;;
+      elasticsearch)
+        log "=== Installing Elasticsearch ${ELASTICSEARCH_VERSION} (:9200) ==="
+        "${SCRIPT_DIR}/elasticsearch/install.sh" install
+        ;;
+    esac
+  fi
 
-  log "=== [3/3] Installing Grafana ${GRAFANA_VERSION} (:3001) & Provisioning Dashboards ==="
-  export CUBE_GRAFANA_PROMETHEUS_URL="${CUBE_GRAFANA_PROMETHEUS_URL:-http://127.0.0.1:9092}"
-  export CUBE_LOGS_BACKEND="${backend}"
-  if [[ "${backend}" == "loki" ]]; then
-    export CUBE_GRAFANA_LOKI_URL="${CUBE_GRAFANA_LOKI_URL:-http://127.0.0.1:3100}"
+  log "=== Installing Grafana ${GRAFANA_VERSION} (:3001) & Provisioning Dashboards ==="
+  export CUBE_GRAFANA_PROMETHEUS_URL="${CUBE_GRAFANA_PROMETHEUS_URL:-$(local_prometheus_url)}"
+  if logs_enabled; then
+    export CUBE_LOGS_ENABLED=1
+    export CUBE_LOGS_BACKEND="${backend}"
+    if [[ "${backend}" == "loki" ]]; then
+      export CUBE_GRAFANA_LOKI_URL="${CUBE_GRAFANA_LOKI_URL:-http://127.0.0.1:3100}"
+    else
+      export CUBE_GRAFANA_ES_URL="${CUBE_GRAFANA_ES_URL:-http://127.0.0.1:9200}"
+    fi
   else
-    export CUBE_GRAFANA_ES_URL="${CUBE_GRAFANA_ES_URL:-http://127.0.0.1:9200}"
+    export CUBE_LOGS_ENABLED=0
   fi
   "${SCRIPT_DIR}/grafana/install.sh" install
 
-  # Install and verify the selected backend before stopping the previous one so
-  # a backend switch keeps the interruption window short. Historical data and
-  # binaries are retained by both uninstall helpers.
-  if [[ "${backend}" == "loki" ]]; then
-    "${SCRIPT_DIR}/elasticsearch/install.sh" uninstall >/dev/null 2>&1 || true
-  else
-    "${SCRIPT_DIR}/loki/install.sh" uninstall >/dev/null 2>&1 || true
+  if logs_enabled; then
+    if [[ "${backend}" == "loki" ]]; then
+      "${SCRIPT_DIR}/elasticsearch/install.sh" uninstall >/dev/null 2>&1 || true
+    else
+      "${SCRIPT_DIR}/loki/install.sh" uninstall >/dev/null 2>&1 || true
+    fi
   fi
 }
 
 install_all() {
-  local backend
-  backend="$(logs_backend)"
+  local backend=""
   install_backend
 
-  log "=== [4/4] Installing CVM OTel Collector ${OTELCOL_VERSION} ==="
+  log "=== Installing CVM OTel Collector ${OTELCOL_VERSION} ==="
   if [[ -z "${CUBE_METRICS_REMOTE_WRITE_URL:-}" ]]; then
-    export CUBE_METRICS_OTLP_HTTP_ENDPOINT="${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-http://127.0.0.1:9092/api/v1/otlp}"
+    export CUBE_METRICS_OTLP_HTTP_ENDPOINT="${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-$(local_prometheus_url)/api/v1/otlp}"
   fi
-  if [[ "${backend}" == "loki" ]]; then
-    export CUBE_LOGS_OTLP_HTTP_ENDPOINT="${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-http://127.0.0.1:3100/otlp}"
+  if logs_enabled; then
+    backend="$(logs_backend)"
+    if [[ "${backend}" == "loki" ]]; then
+      export CUBE_LOGS_OTLP_HTTP_ENDPOINT="${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-http://127.0.0.1:3100/otlp}"
+    else
+      export CUBE_LOGS_ES_ENDPOINT="${CUBE_LOGS_ES_ENDPOINT:-http://127.0.0.1:9200}"
+    fi
   else
-    export CUBE_LOGS_ES_ENDPOINT="${CUBE_LOGS_ES_ENDPOINT:-http://127.0.0.1:9200}"
+    unset CUBE_LOGS_OTLP_HTTP_ENDPOINT CUBE_LOGS_ES_ENDPOINT CUBE_LOGS_ELASTICSEARCH_ENDPOINT
   fi
   "${SCRIPT_DIR}/otelcol/install.sh" install
 
@@ -257,24 +286,24 @@ install_cvm() {
   local sub_action="${1:-install}"
   local control_ip backend
   control_ip="$(resolve_one_click_control_ip)"
-  backend="$(logs_backend)"
 
-  # When running on a one-click compute node (or when ONE_CLICK_CONTROL_PLANE_IP
-  # is present in .one-click.env) and endpoints are not explicitly provided,
-  # automatically point OTel Collector at the control-plane Prometheus (:9092)
-  # and the selected logs backend (Loki :3100 or Elasticsearch :9200).
   if [[ -z "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" && -z "${CUBE_METRICS_REMOTE_WRITE_URL:-}" && -n "${control_ip}" ]]; then
     export CUBE_METRICS_OTLP_HTTP_ENDPOINT="http://${control_ip}:9092/api/v1/otlp"
     log "auto-derived CUBE_METRICS_OTLP_HTTP_ENDPOINT=${CUBE_METRICS_OTLP_HTTP_ENDPOINT} from one-click control plane IP"
   fi
-  if [[ -z "${CUBE_LOGS_ES_ENDPOINT:-}" && -z "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" && -n "${control_ip}" ]]; then
-    if [[ "${backend}" == "loki" ]]; then
-      export CUBE_LOGS_OTLP_HTTP_ENDPOINT="http://${control_ip}:3100/otlp"
-      log "auto-derived CUBE_LOGS_OTLP_HTTP_ENDPOINT=${CUBE_LOGS_OTLP_HTTP_ENDPOINT} from one-click control plane IP"
-    else
-      export CUBE_LOGS_ES_ENDPOINT="http://${control_ip}:9200"
-      log "auto-derived CUBE_LOGS_ES_ENDPOINT=${CUBE_LOGS_ES_ENDPOINT} from one-click control plane IP"
+  if logs_enabled; then
+    backend="$(logs_backend)"
+    if [[ -z "${CUBE_LOGS_ES_ENDPOINT:-}" && -z "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" && -n "${control_ip}" ]]; then
+      if [[ "${backend}" == "loki" ]]; then
+        export CUBE_LOGS_OTLP_HTTP_ENDPOINT="http://${control_ip}:3100/otlp"
+        log "auto-derived CUBE_LOGS_OTLP_HTTP_ENDPOINT=${CUBE_LOGS_OTLP_HTTP_ENDPOINT} from one-click control plane IP"
+      else
+        export CUBE_LOGS_ES_ENDPOINT="http://${control_ip}:9200"
+        log "auto-derived CUBE_LOGS_ES_ENDPOINT=${CUBE_LOGS_ES_ENDPOINT} from one-click control plane IP"
+      fi
     fi
+  else
+    unset CUBE_LOGS_OTLP_HTTP_ENDPOINT CUBE_LOGS_ES_ENDPOINT CUBE_LOGS_ELASTICSEARCH_ENDPOINT
   fi
 
   "${SCRIPT_DIR}/otelcol/install.sh" "${sub_action}"
@@ -313,7 +342,11 @@ install_auto() {
         log "one-click auto-detected external observability endpoints on control node -> installing OTel Collector"
         install_cvm install
       else
-        log "one-click auto-detected control/all-in-one node -> installing Prometheus + $(logs_backend) + Grafana + OTel Collector"
+        if logs_enabled; then
+          log "one-click auto-detected control/all-in-one node -> installing Prometheus + $(logs_backend) + Grafana + OTel Collector"
+        else
+          log "one-click auto-detected control/all-in-one node -> installing Prometheus + Grafana + OTel Collector (logs disabled)"
+        fi
         install_all
       fi
       ;;
@@ -324,9 +357,8 @@ install_auto() {
 }
 
 check_status() {
-  local backend
-  backend="$(logs_backend)"
-  local prom_url="${CUBE_PROMETHEUS_URL:-http://127.0.0.1:9092}"
+  local backend=""
+  local prom_url="${CUBE_PROMETHEUS_URL:-$(local_prometheus_url)}"
   local loki_url="${CUBE_LOKI_URL:-${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-http://127.0.0.1:3100/otlp}}"
   loki_url="${loki_url%/}"
   loki_url="${loki_url%/otlp}"
@@ -407,19 +439,24 @@ check_status() {
     echo " [DOWN] Prometheus Server        (${prom_url%/}/-/ready)"
   fi
 
-  if [[ "${backend}" == "loki" ]]; then
-    if curl -fsS --max-time 2 "${loki_url%/}/ready" >/dev/null 2>&1; then
-      echo " [OK]   Loki Server              (${loki_url%/}/ready)"
+  if logs_enabled; then
+    backend="$(logs_backend)"
+    if [[ "${backend}" == "loki" ]]; then
+      if curl -fsS --max-time 2 "${loki_url%/}/ready" >/dev/null 2>&1; then
+        echo " [OK]   Loki Server              (${loki_url%/}/ready)"
+      else
+        echo " [DOWN] Loki Server              (${loki_url%/}/ready)"
+      fi
     else
-      echo " [DOWN] Loki Server              (${loki_url%/}/ready)"
+      local es_url="${CUBE_LOGS_ES_ENDPOINT:-http://127.0.0.1:9200}"
+      if curl -fsS --max-time 2 "${es_url%/}/_cluster/health" >/dev/null 2>&1; then
+        echo " [OK]   Elasticsearch Server     (${es_url%/})"
+      else
+        echo " [DOWN] Elasticsearch Server     (${es_url%/})"
+      fi
     fi
   else
-    local es_url="${CUBE_LOGS_ES_ENDPOINT:-http://127.0.0.1:9200}"
-    if curl -fsS --max-time 2 "${es_url%/}/_cluster/health" >/dev/null 2>&1; then
-      echo " [OK]   Elasticsearch Server     (${es_url%/})"
-    else
-      echo " [DOWN] Elasticsearch Server     (${es_url%/})"
-    fi
+    echo " [SKIP] Logs Backend             (disabled; set CUBE_LOGS_ENABLED=1 to enable)"
   fi
 
   if curl -fsS --max-time 2 "${graf_url%/}/api/health" >/dev/null 2>&1; then
@@ -429,7 +466,9 @@ check_status() {
     echo "        -> Sandbox Metrics   : ${graf_url%/}/d/cubesandbox-sandbox"
     echo "        -> Component Metrics : ${graf_url%/}/d/cubesandbox-components"
     echo "        -> Network Metrics   : ${graf_url%/}/d/cubesandbox-network"
-    echo "        -> Logs Dashboard    : ${graf_url%/}/d/cubesandbox-logs/cubesandbox-logs"
+    if logs_enabled; then
+      echo "        -> Logs Dashboard    : ${graf_url%/}/d/cubesandbox-logs/cubesandbox-logs"
+    fi
   else
     echo " [DOWN] Grafana Server           (${graf_url%/})"
   fi
@@ -438,28 +477,37 @@ check_status() {
 
 render_configs() {
   local target="${1:-all}"
-  local backend
-  backend="$(logs_backend)"
+  local backend=""
   case "${target}" in
     all)
-      if [[ "${backend}" == "loki" ]]; then
-        export CUBE_LOGS_OTLP_HTTP_ENDPOINT="${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-http://127.0.0.1:3100/otlp}"
-      else
-        export CUBE_LOGS_ES_ENDPOINT="${CUBE_LOGS_ES_ENDPOINT:-http://127.0.0.1:9200}"
-      fi
       local metrics_otlp="${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}"
       if [[ -z "${metrics_otlp}" && -z "${CUBE_METRICS_REMOTE_WRITE_URL:-}" ]]; then
-        metrics_otlp="http://127.0.0.1:9092/api/v1/otlp"
+        metrics_otlp="$(local_prometheus_url)/api/v1/otlp"
+      fi
+      if logs_enabled; then
+        backend="$(logs_backend)"
+        if [[ "${backend}" == "loki" ]]; then
+          export CUBE_LOGS_OTLP_HTTP_ENDPOINT="${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-http://127.0.0.1:3100/otlp}"
+        else
+          export CUBE_LOGS_ES_ENDPOINT="${CUBE_LOGS_ES_ENDPOINT:-http://127.0.0.1:9200}"
+        fi
+      else
+        unset CUBE_LOGS_OTLP_HTTP_ENDPOINT CUBE_LOGS_ES_ENDPOINT CUBE_LOGS_ELASTICSEARCH_ENDPOINT
       fi
       CUBE_METRICS_OTLP_HTTP_ENDPOINT="${metrics_otlp}" \
         "${SCRIPT_DIR}/otelcol/install.sh" render
       "${SCRIPT_DIR}/prometheus/install.sh" render
-      if [[ "${backend}" == "loki" ]]; then
-        "${SCRIPT_DIR}/loki/install.sh" render
+      if logs_enabled; then
+        if [[ "${backend}" == "loki" ]]; then
+          "${SCRIPT_DIR}/loki/install.sh" render
+        else
+          "${SCRIPT_DIR}/elasticsearch/install.sh" render
+        fi
+        export CUBE_LOGS_ENABLED=1
+        export CUBE_LOGS_BACKEND="${backend}"
       else
-        "${SCRIPT_DIR}/elasticsearch/install.sh" render
+        export CUBE_LOGS_ENABLED=0
       fi
-      export CUBE_LOGS_BACKEND="${backend}"
       "${SCRIPT_DIR}/grafana/install.sh" render
       ;;
     cvm|otelcol)
