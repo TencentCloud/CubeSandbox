@@ -130,6 +130,10 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	g.POST(TemplateCompatAction, proxyToTemplateCenter)
 	g.GET(TemplateArtifactDownloadAction, proxyToTemplateCenter)
 	g.HEAD(TemplateArtifactDownloadAction, proxyToTemplateCenter)
+	g.GET(TemplateArtifactManifestAction, proxyToTemplateCenter)
+	g.HEAD(TemplateArtifactManifestAction, proxyToTemplateCenter)
+	g.GET(TemplateArtifactObjectAction, proxyToTemplateCenter)
+	g.HEAD(TemplateArtifactObjectAction, proxyToTemplateCenter)
 
 	// Artifact / CA download: served locally from the shared artifact disk so
 	// Cubelet does not pay a second network hop through TC.
