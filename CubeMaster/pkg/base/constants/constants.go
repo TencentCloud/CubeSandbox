@@ -134,6 +134,18 @@ const (
 	CubeAnnotationRootfsArtifactSizeBytes   = "cube.master.rootfs.artifact.size_bytes"
 	CubeAnnotationWritableLayerSize         = "cube.master.rootfs.writable_layer_size"
 	CubeAnnotationTemplateSpecFingerprint   = "cube.master.template.spec_fingerprint"
+
+	// CubeAnnotationRootfsFormat is the rootfs format of the artifact: "erofs"
+	// for a layered EROFS artifact, absent (or "ext4") for an ext4 image.
+	CubeAnnotationRootfsFormat = "cube.master.rootfs.format"
+	// CubeAnnotationRootfsManifestURL is where a node fetches the rootfs
+	// manifest of an EROFS artifact; object URLs derive from it
+	// (rootfsmanifest.ObjectURL).
+	CubeAnnotationRootfsManifestURL = "cube.master.rootfs.manifest.url"
+	// CubeAnnotationRootfsManifestDigest is the digest of the canonical rootfs
+	// manifest the node must find at the manifest URL.
+	CubeAnnotationRootfsManifestDigest = "cube.master.rootfs.manifest.digest"
+
 	// CubeAnnotationCreateTimeEnvVars stores the serialized create-time env map
 	// that CubeMaster passes to cubelet for envd initialization.
 	CubeAnnotationCreateTimeEnvVars = "cube.master.internal.create_time_env_vars"

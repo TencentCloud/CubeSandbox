@@ -288,3 +288,34 @@ func filterHostFactCandidates(nodes node.NodeList, requiredCPUIDHash, requiredKe
 	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
 	return out
 }
+
+// ComponentCubeletRootfsFormats is the pseudo-component a Cubelet reports to
+// list the rootfs formats it can prepare and boot, as a comma-separated
+// version string ("ext4,erofs"). The Cubelet re-probes on every version
+// collection, so a node can gain or lose a format over time.
+const ComponentCubeletRootfsFormats = "cubelet-rootfs-formats"
+
+// NodeSupportsRootfsFormat reports whether n can run a rootfs of format.
+// Every node runs ext4 (an empty format is ext4). For any other format the
+// node must currently report it in ComponentCubeletRootfsFormats; a node that
+// reports nothing, such as one running an older Cubelet, only runs ext4.
+func NodeSupportsRootfsFormat(n *node.Node, format string) bool {
+	format = strings.ToLower(strings.TrimSpace(format))
+	if format == "" || format == "ext4" {
+		return true
+	}
+	if n == nil {
+		return false
+	}
+	for _, v := range n.Versions {
+		if v.Component != ComponentCubeletRootfsFormats {
+			continue
+		}
+		for _, f := range strings.Split(v.Version, ",") {
+			if strings.EqualFold(strings.TrimSpace(f), format) {
+				return true
+			}
+		}
+	}
+	return false
+}

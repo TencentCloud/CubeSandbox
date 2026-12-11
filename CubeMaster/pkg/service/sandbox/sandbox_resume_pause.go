@@ -776,7 +776,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		instanceType = cubebox.InstanceType_cubebox.String()
 	}
 
-	placeIn := pauseResumePlacementInput(rec, instanceType, createReq, req.DistributionScope)
+	placeIn := resumePlacementInput(ctx, rec, instanceType, createReq, req.DistributionScope)
 	canMove := !placeIn.PinToOrigin && restoreplace.CanCrossNode(placeIn.Backend, placeIn.RemoteStatus)
 	var (
 		placement      *restoreplace.Placement
@@ -807,9 +807,13 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		if attempt == 0 {
 			placement, perr = resumePlacement(ctx, placeIn)
 			if perr != nil {
-				if errors.Is(perr, restoreplace.ErrScopeUnsatisfiable) {
+				switch {
+				case errors.Is(perr, restoreplace.ErrScopeUnsatisfiable):
 					rsp.Ret.RetCode = int(errorcode.ErrorCode_Conflict)
-				} else {
+				case errors.Is(perr, restoreplace.ErrRootfsFormatUnknown):
+					// Held on an origin that cannot take it right now.
+					rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterUnavailable)
+				default:
 					rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
 				}
 				rsp.Ret.RetMsg = perr.Error()
@@ -1404,7 +1408,8 @@ func originMatchesScope(nodeID, nodeIP string, scope []string) bool {
 	return restoreplace.ScopeAllows(resolvedID, resolvedIP, scope)
 }
 
-// resumePlacement returns where Resume should Create. Same-node cases
+// resumePlacement returns where Resume should Create, from the placement
+// input resumePlacementInput built. Same-node cases
 // (XFS, remote backend not remote-ready, host-mount) use the pause row's node
 // and never require the in-memory heartbeat cache to be populated, unless
 // in.RequestedScope explicitly excludes the origin node. Only remote-ready
