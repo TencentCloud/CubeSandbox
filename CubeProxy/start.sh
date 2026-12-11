@@ -10,6 +10,9 @@ set -u
 GLOBAL_CONF_PATH="${CUBE_PROXY_GLOBAL_CONF_PATH:-/usr/local/openresty/nginx/conf/global/global.conf}"
 RESOLVER_INCLUDE_PATH="${CUBE_PROXY_RESOLVER_INCLUDE_PATH:-/usr/local/openresty/nginx/conf/includes/resolver.inc}"
 METRICS_INCLUDE_PATH="${CUBE_PROXY_METRICS_INCLUDE_PATH:-/usr/local/openresty/nginx/conf/includes/metrics_server.inc}"
+LOG_MAIN_INCLUDE_PATH="${CUBE_PROXY_LOG_MAIN_INCLUDE_PATH:-/usr/local/openresty/nginx/conf/includes/log_main.inc}"
+LOG_HTTP_INCLUDE_PATH="${CUBE_PROXY_LOG_HTTP_INCLUDE_PATH:-/usr/local/openresty/nginx/conf/includes/log_http.inc}"
+NGINX_CONF_PATH="${CUBE_PROXY_NGINX_CONF_PATH:-/usr/local/openresty/nginx/conf/nginx.conf}"
 
 die() {
   echo "$(date -Iseconds) FATAL: $*" >&2
@@ -75,6 +78,37 @@ metrics_enabled() {
     1|on|true|yes) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+console_logs_enabled() {
+  # Opt-in console mode (truthy: 1/on/true/yes). Kept in sync with the Helm
+  # value controlPlane.logs.console.enabled.
+  local raw="${CUBE_PROXY_LOG_CONSOLE:-}"
+  case "$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]')" in
+    1|on|true|yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+write_log_include() {
+  local path="$1"
+  local content="$2"
+  local tmp="${path}.tmp.$$"
+  mkdir -p "$(dirname "${path}")" || return 1
+  printf '%s\n' "${content}" > "${tmp}" || return 1
+  mv -f "${tmp}" "${path}"
+}
+
+render_log_includes() {
+  local error_target="/data/log/cube-proxy/error.log"
+  local access_target="/data/log/cube-proxy/access.log"
+  if console_logs_enabled; then
+    error_target="/dev/stderr"
+    access_target="/dev/stdout"
+  fi
+
+  write_log_include "${LOG_MAIN_INCLUDE_PATH}" "error_log ${error_target} notice;" || return 1
+  write_log_include "${LOG_HTTP_INCLUDE_PATH}" "access_log ${access_target} access;" || return 1
 }
 
 build_cube_proxy_metrics_include() {
@@ -333,8 +367,11 @@ main() {
   validate_master_wake_env || exit 1
   prepare_resolver_include || exit 1
   render_metrics_include || exit 1
+  render_log_includes || exit 1
 
-  /usr/sbin/crond
+  if ! console_logs_enabled; then
+    /usr/sbin/crond
+  fi
   exec /usr/local/openresty/nginx/sbin/nginx
 }
 

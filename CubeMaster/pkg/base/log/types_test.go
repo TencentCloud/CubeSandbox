@@ -58,6 +58,16 @@ func TestConfUnmarshalSnakeCaseTakesPrecedence(t *testing.T) {
 	}
 }
 
+func TestConfUnmarshalConsole(t *testing.T) {
+	var conf Conf
+	if err := yaml.Unmarshal([]byte("console: true\n"), &conf); err != nil {
+		t.Fatalf("unmarshal console config: %v", err)
+	}
+	if !conf.Console {
+		t.Fatal("Console = false, want true")
+	}
+}
+
 func TestConfUnmarshalLegacyLogMetricSetting(t *testing.T) {
 	var conf Conf
 	err := yaml.Unmarshal([]byte("enableLogMetric: true\n"), &conf)

@@ -685,6 +685,27 @@ true
 {{- end -}}
 
 {{/*
+Control-plane console log switch. Defaults to true when controlPlane.logs (or
+its console mapping) is omitted or null, and normalizes non-bool values so
+`--set controlPlane.logs=null` and string values never dereference nil or leak
+raw values into the rendered Secret.
+*/}}
+{{- define "cube.consoleLogsEnabled" -}}
+{{- $controlPlane := .Values.controlPlane | default dict -}}
+{{- $logs := $controlPlane.logs | default dict -}}
+{{- $console := $logs.console | default dict -}}
+{{- $enabled := true -}}
+{{- if hasKey $console "enabled" -}}
+{{- $enabled = $console.enabled -}}
+{{- end -}}
+{{- if kindIs "bool" $enabled -}}
+{{- ternary "true" "false" $enabled -}}
+{{- else -}}
+{{- ternary "true" "false" (eq (lower (toString $enabled)) "true") -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 cubeOps.s3.endpoint > volumeS3.endpoint > chart MinIO.
 */}}
 {{- define "cube.opsS3Endpoint" -}}

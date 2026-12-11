@@ -19,6 +19,10 @@ type Conf struct {
 	// AsyncFlush is "true" to enqueue log lines instead of writing them under
 	// the logger lock. A full queue drops lines.
 	AsyncFlush string `yaml:"async_flush"`
+	// Console writes log records to stdout instead of a rolling file. The Helm
+	// chart enables it so CRI logs under /var/log/pods carry business logs.
+	// Startup-only: changing it requires a restart.
+	Console bool `yaml:"console"`
 }
 
 // UnmarshalYAML accepts the snake_case keys used by the shipped configuration

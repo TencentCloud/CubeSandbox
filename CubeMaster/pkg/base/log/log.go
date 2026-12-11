@@ -32,6 +32,14 @@ func Init(conf *Conf) {
 	}
 	CubeLog.SetVersion(version.ShowVersion())
 
+	if conf.Console {
+		console := &CubeLog.ConsoleWriter{}
+		CubeLog.SetOutput(console)
+		CubeLog.SetTraceOutput(console)
+		CubeLog.GetLogger("onion").SetOutput(console)
+		return
+	}
+
 	logPath := conf.Path
 	if logPath == "" {
 		logPath = "/data/log/" + conf.Module
@@ -68,6 +76,9 @@ func OnChangeConf(c *Conf) {
 		CubeLog.SetReportCaller(true)
 	} else {
 		CubeLog.SetReportCaller(false)
+	}
+	if c.Console != CubeLog.GetDefaultLogger().IsConsoleWriter() {
+		CubeLog.Warnf("config reload: log.console=%v is startup-only and does not match the active writer; restart required", c.Console)
 	}
 	fmt.Printf("setLogLevel:%+v\n", c.Level)
 }

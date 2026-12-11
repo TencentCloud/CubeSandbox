@@ -42,6 +42,7 @@ func main() {
 		Module:     "cubeops",
 		FileNum:    cfg.LogFileNum,
 		FileSizeMB: cfg.LogFileSize,
+		Console:    cfg.LogConsole,
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())

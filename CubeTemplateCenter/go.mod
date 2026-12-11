@@ -12,11 +12,9 @@ require (
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.23.2
 	github.com/tencentcloud/CubeSandbox/CubeMaster v0.0.0-00010101000000-000000000000
-	github.com/tencentcloud/CubeSandbox/cubelog v0.0.0-20260828105459-09274501dd12
 	github.com/tencentcloud/CubeSandbox/pkgs/CubeLog v0.1.1-0.20260113105508-a996703fa42f
 	github.com/tencentcloud/CubeSandbox/pkgs/blobstore v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/cubedb v0.0.0-00010101000000-000000000000
-	github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline v0.0.0
 	go.opentelemetry.io/otel v1.43.0
 	go.opentelemetry.io/otel/sdk v1.43.0
 	go.opentelemetry.io/otel/trace v1.43.0
@@ -122,6 +120,7 @@ require (
 	github.com/sethvargo/go-retry v0.3.0 // indirect
 	github.com/sirupsen/logrus v1.9.4 // indirect
 	github.com/smallnest/weighted v0.0.0-20230419055410-36b780e40a7a // indirect
+	github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline v0.0.0 // indirect
 	github.com/tencentcloud/CubeSandbox/pkgs/proto v0.0.0 // indirect
 	github.com/tencentcloud/CubeSandbox/pkgs/redisx v0.0.0 // indirect
 	github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart v0.0.0-00010101000000-000000000000 // indirect

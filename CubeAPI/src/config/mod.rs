@@ -60,6 +60,14 @@ pub struct ServerConfig {
     #[serde(default = "default_log_prefix")]
     pub log_prefix: String,
 
+    /// Write structured business events to stdout instead of rolling files.
+    /// Env var: CUBE_API_LOG_CONSOLE. Helm sets it to "true" so CRI captures the stream.
+    ///
+    /// Parsed separately in `from_env` with `parse_log_console` so a malformed
+    /// value cannot fail the whole config load.
+    #[serde(skip)]
+    pub log_console: bool,
+
     /// Auth callback URL for HTTP authentication.
     ///
     /// When set, every request (except /health) must carry either:
@@ -169,13 +177,30 @@ fn is_unrecognized_bool_flag(value: &str) -> bool {
         )
 }
 
+fn parse_log_console(raw: Option<&str>) -> bool {
+    raw.map(parse_bool_flag).unwrap_or(false)
+}
+
+fn log_console_from_env() -> bool {
+    let raw = std::env::var("CUBE_API_LOG_CONSOLE").ok();
+    if let Some(value) = raw.as_deref() {
+        if is_unrecognized_bool_flag(value) {
+            eprintln!(
+                "cube-api: CUBE_API_LOG_CONSOLE={value:?} is not a recognized boolean; treating it as false"
+            );
+        }
+    }
+    parse_log_console(raw.as_deref())
+}
+
 impl ServerConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let _ = dotenvy::dotenv();
-        let cfg = config::Config::builder()
+        let mut cfg: Self = config::Config::builder()
             .add_source(config::Environment::default().separator("__"))
             .build()?
             .try_deserialize()?;
+        cfg.log_console = log_console_from_env();
         Ok(cfg)
     }
 }
@@ -194,6 +219,7 @@ impl Default for ServerConfig {
             sandbox_domain: default_sandbox_domain(),
             log_dir: default_log_dir(),
             log_prefix: default_log_prefix(),
+            log_console: false,
             auth_callback_url: None,
             cube_api_key: std::env::var("CUBE_API_KEY").ok().filter(|s| !s.is_empty()),
             allow_get_host_port: default_allow_get_host_port(),
@@ -203,7 +229,27 @@ impl Default for ServerConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_unrecognized_bool_flag, parse_bool_flag};
+    use super::{is_unrecognized_bool_flag, parse_bool_flag, parse_log_console, ServerConfig};
+
+    fn with_log_console_env<T>(value: &str, f: impl FnOnce() -> T) -> T {
+        let previous = std::env::var_os("CUBE_API_LOG_CONSOLE");
+        std::env::set_var("CUBE_API_LOG_CONSOLE", value);
+        let result = f();
+        match previous {
+            Some(previous) => std::env::set_var("CUBE_API_LOG_CONSOLE", previous),
+            None => std::env::remove_var("CUBE_API_LOG_CONSOLE"),
+        }
+        result
+    }
+
+    #[test]
+    fn from_env_reads_log_console_leniently() {
+        let enabled = with_log_console_env("true", || ServerConfig::from_env().expect("from_env"));
+        assert!(enabled.log_console);
+
+        let typo = with_log_console_env("enabled", || ServerConfig::from_env().expect("from_env"));
+        assert!(!typo.log_console);
+    }
 
     #[test]
     fn parse_bool_flag_accepts_only_explicit_yes() {
@@ -213,6 +259,17 @@ mod tests {
         for no in ["", "0", "false", "no", "off", "ture", "enabled"] {
             assert!(!parse_bool_flag(no), "{no:?} should keep it disabled");
         }
+    }
+
+    #[test]
+    fn parse_log_console_is_lenient() {
+        assert!(parse_log_console(Some("true")));
+        assert!(parse_log_console(Some(" TRUE ")));
+        assert!(parse_log_console(Some("1")));
+        assert!(parse_log_console(Some("on")));
+        assert!(!parse_log_console(Some("enabled")));
+        assert!(!parse_log_console(Some("")));
+        assert!(!parse_log_console(None));
     }
 
     #[test]

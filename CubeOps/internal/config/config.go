@@ -45,6 +45,7 @@ type Config struct {
 	LogDir      string `yaml:"log_dir"`
 	LogFileNum  int    `yaml:"log_file_num"`
 	LogFileSize int    `yaml:"log_file_size"`
+	LogConsole  bool   `yaml:"log_console"`
 	JWTSecret   string `yaml:"jwt_secret"`
 
 	// Database — either a single URL or the individual fields below.
@@ -500,6 +501,11 @@ func overrideFromEnv(cfg *Config) error {
 	if v := os.Getenv("CUBE_OPS_LOG_FILE_SIZE"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.LogFileSize = n
+		}
+	}
+	if v := os.Getenv("CUBE_OPS_LOG_CONSOLE"); v != "" {
+		if p := parseEnvBool(v); p != nil {
+			cfg.LogConsole = *p
 		}
 	}
 	if v := os.Getenv("JWT_SECRET"); v != "" {

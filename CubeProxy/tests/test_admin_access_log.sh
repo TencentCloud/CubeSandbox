@@ -17,7 +17,8 @@ assert_contains() {
 }
 
 assert_contains "${NGINX_CONF}" 'env CUBE_PROXY_ADMIN_TOKEN;'
-assert_contains "${NGINX_CONF}" 'access_log /data/log/cube-proxy/access.log access;'
+assert_contains "${NGINX_CONF}" 'include /usr/local/openresty/nginx/conf/includes/log_http.inc;'
+assert_contains "${NGINX_CONF}" 'include /usr/local/openresty/nginx/conf/includes/log_main.inc;'
 assert_contains "${NGINX_CONF}" "log_format access '\$access_time||\$host||"
 assert_contains "${NGINX_CONF}" "\$http_x_cube_request_id||\$http_x_cube_instance_id||\$backend_ip';"
 assert_contains "${CUBE_PROXY_DIR}/lua/log_phase.lua" 'ngx.var.access_time = get_currtime()'

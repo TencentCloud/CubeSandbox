@@ -206,6 +206,36 @@ kubectl rollout status deploy/cube-master -n cube-system
 
 ---
 
+## 控制台日志升级说明
+
+本 Chart 将 `controlPlane.logs.console.enabled` 默认为 `true`（见
+`values.yaml` 中的 `controlPlane.logs` 说明）。从尚未包含该开关的版本升级时，
+会滚动全部 5 个控制面 Deployment（CubeMaster、CubeAPI、CubeOps、
+CubeTemplateCenter 和 CubeProxy）。请据此安排升级，避免中断正在进行的
+TemplateCenter 构建与 CubeProxy 连接，并预留 RWO `fs` CubeOps 的短暂重建
+时间；也可以在升级前显式设置该开关。
+
+组件镜像必须支持控制台开关（CubeAPI/CubeOps/CubeProxy 的
+`CUBE_*_LOG_CONSOLE`，以及 Master/TemplateCenter 配置中的 `log.console`）。
+请先升级镜像；混合版本滚动期间可设置
+`controlPlane.logs.console.enabled=false`，让旧镜像继续写文件，而不会收到
+不支持的值。
+
+控制台模式会替换原有的本地日志落盘：各组件 10 × 100 MiB 的滚动文件
+（以及 CubeProxy 的 hostPath 文件）改由 kubelet 在 `/var/log/pods` 下按
+CRI 大小轮转。如需持久化采集，请开启 `observability.logs.components.enabled=true`
+并配置日志后端（`observability.enabled=true`）。控制台模式开启时，Collector
+仅采集 CRI 日志流；只有在控制台模式关闭时才会采集 CubeProxy 的 hostPath 文件。
+
+CubeProxy 访问日志现在输出到 stdout，且包含 `$request_uri` / `$args`，
+URL（及其携带的 token 或签名）会通过 `kubectl logs` 可见。在共享集群中启用前，
+请检查命名空间与 Pod 日志的 RBAC 权限。
+
+如需恢复原有的文件日志行为，设置
+`controlPlane.logs.console.enabled=false` 后再次升级即可。
+
+---
+
 ## 工作负载分工与重建边界
 
 下表列出 Operator 按节点管理的工作负载。**日常升级只需修改对应组件的镜像 tag**，避免意外重建 Big Pod。`component-otelcol` 是独立的 DaemonSet，不参与计算面滚动。

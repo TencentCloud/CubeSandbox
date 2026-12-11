@@ -137,7 +137,13 @@ fn main() -> anyhow::Result<()> {
     }
 
     // ── Config ─────────────────────────────────────────────────────────────
-    let mut cfg = config::ServerConfig::from_env().unwrap_or_default();
+    let mut cfg = match config::ServerConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("cube-api: failed to load environment config, using defaults: {err:#}");
+            config::ServerConfig::default()
+        }
+    };
 
     // CLI flags override env vars / config file (highest priority)
     if cli.debug {
@@ -212,7 +218,10 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()> {
-    use logging::{arc, file::FileLogger, filtered::FilteredLogger, multi::MultiLogger, LogLevel};
+    use logging::{
+        arc, file::FileLogger, filtered::FilteredLogger, multi::MultiLogger, stdout::StdoutLogger,
+        LogLevel,
+    };
 
     // ── Logger ────────────────────────────────────────────────────────────
     let min_level = if debug {
@@ -221,19 +230,21 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
         LogLevel::Info
     };
 
-    let file_logger = FileLogger::new(cfg.log_dir.clone(), cfg.log_prefix.clone()).await?;
-
-    // FilteredLogger gates by level → MultiLogger fans out to file (+ future backends)
-    let logger: logging::ArcLogger = arc(FilteredLogger::new(
-        arc(
-            MultiLogger::new().add(arc(file_logger)), // Uncomment to add more backends:
-                                                      // .add(arc(logging::http::HttpLogger::new(Default::default())))
-                                                      // .add(arc(logging::otlp::OtlpLogger::new()))
-        ),
-        min_level,
-    ));
+    let logger: logging::ArcLogger = if cfg.log_console {
+        arc(FilteredLogger::new(
+            arc(MultiLogger::new().add(arc(StdoutLogger::new()))),
+            min_level,
+        ))
+    } else {
+        let file_logger = FileLogger::new(cfg.log_dir.clone(), cfg.log_prefix.clone()).await?;
+        arc(FilteredLogger::new(
+            arc(MultiLogger::new().add(arc(file_logger))),
+            min_level,
+        ))
+    };
 
     tracing::info!(
+        log_console = cfg.log_console,
         log_dir = %cfg.log_dir,
         log_prefix = %cfg.log_prefix,
         min_level = %min_level,
