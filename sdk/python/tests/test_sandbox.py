@@ -3581,6 +3581,16 @@ class TestTemplateAPI:
         assert sent["allowOut"] == ["api.example.com"]
         assert sent["denyOut"] == ["0.0.0.0/0"]
 
+    @pytest.mark.parametrize("fields, expected", [
+        ({"envdVersion": "0.5.11"}, "0.5.11"),
+        ({}, None),
+    ])
+    def test_get_template_preserves_optional_envd_version(self, fields, expected):
+        body = {"templateID": "tpl-envd", "status": "READY", **fields}
+        with patch("requests.Session.get", return_value=mock_response(body)):
+            info = Template.get("tpl-envd", config=make_config())
+        assert info.envd_version == expected
+
     def test_template_info_from_dict_handles_empty_aliases(self):
         info = TemplateInfo.from_dict({
             "templateID": "tpl-test",
