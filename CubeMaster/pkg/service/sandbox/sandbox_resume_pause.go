@@ -56,6 +56,28 @@ func resumeCapacityRejected(rsp *cubebox.RunCubeSandboxResponse) bool {
 	return string(rsp.GetExtInfo()[cubebox.ExtResumeCapacityRejected]) == "true"
 }
 
+func resumeRootfsUnavailable(rsp *cubebox.RunCubeSandboxResponse) bool {
+	return string(rsp.GetExtInfo()[cubebox.ExtResumeRootfsUnavailable]) == "true"
+}
+
+// resumeRetryReason names why a failed resume Create may move to another
+// node, or returns "" when it must not. The attempt must have created nothing
+// and, when it reserved plugin volumes, Cubelet must have proved them
+// released: otherwise the next node would get ErrBusy.
+func resumeRetryReason(result volumeCreateResult) string {
+	if result.rsp.GetRet() == nil || result.createdSandboxID != "" || (result.guarded && !result.failureSettled) {
+		return ""
+	}
+	switch {
+	case resumeCapacityRejected(result.rsp):
+		return "capacity"
+	case resumeRootfsUnavailable(result.rsp):
+		return "rootfs unavailable"
+	default:
+		return ""
+	}
+}
+
 func resumeCreateRequest(req *types.UpdateRequest, rec *pausesnap.Record, instanceType, snapID string, crossNode bool) *cubebox.RunCubeSandboxRequest {
 	// The dispatch reservation and receipt use an internal ID, never a caller-provided value.
 	cubeletReq := &cubebox.RunCubeSandboxRequest{
@@ -840,18 +862,31 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			marker, markErr = pausesnap.BeginResume(ctx, req.SandboxID, snapID, targetNodeID, targetIP, cubeletReq.RequestID)
 			return markErr
 		})
-		if err != nil || result.rsp.GetRet() == nil || result.createdSandboxID != "" || !resumeCapacityRejected(result.rsp) || !canMove || attempt+1 == maxResumePlacementAttempts {
+		if err != nil || !canMove || attempt+1 == maxResumePlacementAttempts {
+			break
+		}
+		retryReason := resumeRetryReason(result)
+		if retryReason == "" {
 			break
 		}
 		if marker != "" {
-			if revErr := pausesnap.RevertResume(ctx, req.SandboxID, snapID, marker); revErr != nil {
-				log.G(ctx).Warnf("resume %s: revert RESUMING before capacity retry failed: %v", req.SandboxID, revErr)
+			// Revert even if the caller has gone, so the record is left READY.
+			revCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			revErr := pausesnap.RevertResume(revCtx, req.SandboxID, snapID, marker)
+			cancel()
+			if revErr != nil {
+				log.G(ctx).Warnf("resume %s: revert RESUMING before %s retry failed: %v", req.SandboxID, retryReason, revErr)
 				break
 			}
 			marker = ""
 		}
-		log.G(ctx).Infof("resume-from-pause: sandbox=%s node=%s/%s rejected for capacity; trying another node",
-			req.SandboxID, targetNodeID, targetIP)
+		if ctx.Err() != nil {
+			log.G(ctx).Infof("resume-from-pause: sandbox=%s node=%s/%s rejected (%s); caller gone, not trying another node",
+				req.SandboxID, targetNodeID, targetIP, retryReason)
+			break
+		}
+		log.G(ctx).Infof("resume-from-pause: sandbox=%s node=%s/%s rejected (%s); trying another node",
+			req.SandboxID, targetNodeID, targetIP, retryReason)
 		excluded = append(excluded, targetNodeID, targetIP)
 	}
 	cubeRsp, guarded := result.rsp, result.guarded
