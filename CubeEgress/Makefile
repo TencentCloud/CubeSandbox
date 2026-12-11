@@ -32,7 +32,11 @@ test-lua:
 	$(Q)LUA_BIN=$$(command -v luajit || command -v lua); \
 		test -n "$$LUA_BIN" || { echo "error: lua or luajit not installed"; exit 1; }; \
 		$$LUA_BIN tests/port_scheme_test.lua && \
-		$$LUA_BIN tests/port_scheme_extra_test.lua
+		$$LUA_BIN tests/port_scheme_extra_test.lua && \
+		env -u CUBE_EGRESS_INJECTION_MODE $$LUA_BIN tests/injection_mode_test.lua && \
+		CUBE_EGRESS_INJECTION_MODE=legacy $$LUA_BIN tests/injection_mode_test.lua && \
+		CUBE_EGRESS_INJECTION_MODE=exact-https $$LUA_BIN tests/injection_mode_test.lua && \
+		CUBE_EGRESS_INJECTION_MODE=invalid $$LUA_BIN tests/injection_mode_test.lua
 
 .PHONY: test-websocket
 test-websocket: build

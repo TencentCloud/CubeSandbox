@@ -246,10 +246,8 @@ Behavior:
   schemes.
 - Inject only fires when `action.allow=true`. A deny rule with
   `inject=[…]` is a configuration error — the inject is dropped.
-- `host="*"` and `sni="*"` cannot carry `inject`. Credential injection
-  requires an explicit destination so an agent cannot cause a secret to be
-  attached to arbitrary outbound requests. Use separate named rules for each
-  authorized host.
+- `host="*"` and `sni="*"` can carry `inject`. The secret is attached to
+  every destination the rule matches, under the same gates as a named host.
 
 The point of the inject path is that the secret stays on the
 operator side: it lives in the rule list, gets pushed to
@@ -257,6 +255,17 @@ CubeEgress at sandbox creation, and is never exposed to the
 sandbox's environment, filesystem, or process space.
 
 ### Security notes
+
+Operators can set `CUBE_EGRESS_INJECTION_MODE=exact-https` on the CubeEgress
+container (Helm: `cubeEgress.injectionMode: exact-https`). Apply the setting to
+each egress instance and restart the workers. It also applies to stored policies.
+Credentials are released only for HTTPS requests where the matching rule pins
+an exact Host or SNI. The existing Host/SNI equality and upstream certificate
+checks still apply. For example, a rule scoped to `api.example.com` can inject
+on HTTPS, while a broad network allow rule can still carry ordinary traffic.
+When injection is suppressed, the proxy clears the headers named by the inject
+directives, records the reason, and forwards the allowed request. The default
+mode is `legacy`. An unrecognized mode suppresses all credential injection.
 
 HTTP credential injection is risky. Use it only on a controlled
 private network. Unless you have no other option, use HTTPS.

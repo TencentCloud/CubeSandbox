@@ -1171,6 +1171,8 @@ cubeEgress:
   adminPort: 9091
   bootstrapURL: http://127.0.0.1:9998/v1/policies/dump
   debugDump: false
+  # Credential release policy for cube-egress workers: legacy or exact-https.
+  injectionMode: legacy
   ca:
     # Supported modes:
     #   selfSigned     - chart creates/reuses a release-scoped CA Secret.

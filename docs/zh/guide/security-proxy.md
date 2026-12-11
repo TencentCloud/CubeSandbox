@@ -223,13 +223,21 @@ rules = [
   `${SECRET}` 占位符的模板。
 - inject 仅在 `action.allow=true` 时生效；deny 规则带
   `inject=[…]` 是配置错误，会被忽略。
-- `host="*"` 和 `sni="*"` 不能带 `inject`。凭证注入必须绑定明确的目标域名，避免 Agent 通过任意出网请求携带密钥。多个授权目标应分别配置具名规则。
+- `host="*"` 和 `sni="*"` 可以带 `inject`。密钥会加到这条规则命中的每个目的地上，校验和具名主机相同。
 
 inject 路径的核心价值在于"密钥留在运维侧"：它存在于规则列表里、
 沙箱创建时被推到 CubeEgress、永远不会暴露给沙箱的环境变量、文件
 系统或进程空间。
 
 ### 安全提醒
+
+运维人员可在每个 CubeEgress 容器上设置 `CUBE_EGRESS_INJECTION_MODE=exact-https`
+（Helm 参数为 `cubeEgress.injectionMode: exact-https`），并重启代理工作进程。
+该模式同时作用于已存储的策略。请求使用 HTTPS，且命中的规则用精确 Host 或 SNI
+指定目的地时才注入凭证。原有 Host/SNI 一致性和上游证书校验继续生效。
+例如，可向精确匹配的 `api.example.com` 注入凭证，同时让宽泛的网络规则
+放行普通流量。抑制注入时，代理清除注入指令指定的请求头，记录原因，
+然后转发已放行的请求。默认模式为 `legacy`，未知模式会抑制所有凭证注入。
 
 HTTP 凭证注入是有风险的，应该只在受控的内网环境使用。除非必要，
 都应该使用 HTTPS。

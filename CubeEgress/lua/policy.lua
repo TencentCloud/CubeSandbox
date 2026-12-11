@@ -30,14 +30,6 @@ local INDEX_LOCK_TIMEOUT_MS = 1000
 
 local MAX_L7_PORTS_PER_HOST = 8
 
--- A credential injection rule must identify a bounded destination. A
--- catch-all host or SNI would attach the secret to every matching outbound
--- request, which is unsafe for an agent sandbox and cannot express CMA's
--- credential allowlist semantics.
-local function has_catch_all_inject_target(match)
-    return type(match) == "table" and (match.host == "*" or match.sni == "*")
-end
-
 -- ---------- validation ----------
 
 -- IPv4 dotted-quad. No IPv6 for now.
@@ -207,11 +199,6 @@ local function validate_policy(p)
         if r.action.inject ~= nil then
             if type(r.action.inject) ~= "table" then
                 return false, "rules[" .. i .. "].action.inject must be array"
-            end
-            if #r.action.inject > 0 and has_catch_all_inject_target(r.match) then
-                return false, string.format(
-                    "rules[%d].action.inject cannot target catch-all host or sni; use an explicit destination",
-                    i)
             end
             for j, inj in ipairs(r.action.inject) do
                 if type(inj) ~= "table" then

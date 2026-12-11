@@ -70,6 +70,9 @@
 local policy = require "policy"
 local port_scheme = require "port_scheme"
 
+-- A host operator can limit credential release even for an existing policy.
+local injection_mode = os.getenv("CUBE_EGRESS_INJECTION_MODE") or "legacy"
+
 local _M = {}
 
 -- ---------- helpers ----------
@@ -196,11 +199,16 @@ local function render_inject(format, secret_value)
     return rendered
 end
 
--- Run G1-G4 gates that protect the inject path. Returns
+local function exact_target(pattern, host)
+    return type(pattern) == "string" and host ~= nil and host ~= ""
+        and not pattern:find("*", 1, true) and lower(pattern) == lower(host)
+end
+
+-- Check the transport and destination before releasing credentials. Returns
 --   true                      → all gates passed; safe to inject
 --   false, "reason"           → drop ALL injects for this request
 --   false, "reason", true     → drop ALL injects AND mark security_event
-local function inject_gates(ctx)
+local function inject_gates(ctx, match)
     -- G1: scheme must be either "http" or "https". We now allow inject
     -- on plain HTTP as well as HTTPS — operators may legitimately need
     -- to inject credentials into plaintext traffic on trusted networks
@@ -234,6 +242,17 @@ local function inject_gates(ctx)
     else  -- ctx.scheme == "http"
         if not ctx.host or ctx.host == "" then
             return false, "g4_missing_host", true
+        end
+    end
+    if injection_mode ~= "legacy" then
+        if injection_mode ~= "exact-https" then
+            return false, "invalid_injection_mode", true
+        end
+        if ctx.scheme ~= "https" then
+            return false, "injection_requires_https", true
+        end
+        if not (exact_target(match.host, ctx.host) or exact_target(match.sni, ctx.sni)) then
+            return false, "injection_requires_exact_host", true
         end
     end
     return true
@@ -351,7 +370,7 @@ local function deny(reason, decision)
     return ngx.exit(403)
 end
 
-local function allow(decision)
+local function allow(decision, match)
     decision.allow = true
     -- If the matched rule wants credential injection, run G1/G4
     -- gates and then apply each inject directive. Failed gates drop
@@ -379,11 +398,7 @@ local function allow(decision)
                 pcall(ngx.req.clear_header, inj.header)
             end
         end
-        local ok, reason, sec = inject_gates({
-            scheme = decision.scheme,
-            sni    = decision.sni,
-            host   = decision.host,
-        })
+        local ok, reason, sec = inject_gates(decision, match)
         if not ok then
             decision.inject_dropped = reason
             if sec then decision.security_event = true end
@@ -499,7 +514,7 @@ function _M.decide()
             decision.audit_level = (r.action and r.action.audit) or "metadata"
             decision.inject      = r.action and r.action.inject  -- consumed in Pγ
             if r.action and r.action.allow == true then
-                return allow(decision)
+                return allow(decision, r.match)
             else
                 return deny("rule_deny", decision)
             end

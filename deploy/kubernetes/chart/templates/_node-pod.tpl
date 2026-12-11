@@ -236,6 +236,10 @@
             {{- include "cube.timezoneEnv" . | nindent 12 }}
             - name: CUBE_EGRESS_BOOTSTRAP_URL
               value: {{ .Values.cubeEgress.bootstrapURL | quote }}
+            {{- if hasKey .Values.cubeEgress "injectionMode" }}
+            - name: CUBE_EGRESS_INJECTION_MODE
+              value: {{ .Values.cubeEgress.injectionMode | quote }}
+            {{- end }}
             - name: CUBE_EGRESS_DEBUG_DUMP
               value: {{ ternary "1" "0" .Values.cubeEgress.debugDump | quote }}
             - name: CUBE_EGRESS_ADMIN_PORT

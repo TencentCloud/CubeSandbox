@@ -171,27 +171,7 @@ ok, err = policy.validate_policy({
         action = {allow = true, inject = {{header = "Authorization", secret = "sek"}}},
     }},
 })
-assert_false(ok, "catch-all inject must be rejected")
-assert_true(string.find(err or "", "catch%-all") ~= nil,
-    "catch-all inject rejection should explain the destination bound")
-ok, err = policy.validate_policy({
-    policy_id = "sandbox-1",
-    rules = {{
-        id = "named-inject",
-        match = {host = "api.example.com", scheme = "https"},
-        action = {allow = true, inject = {{header = "Authorization", secret = "sek"}}},
-    }},
-})
-assert_true(ok, "explicit-host inject should remain valid: " .. tostring(err))
-ok, err = policy.validate_policy({
-    policy_id = "sandbox-1",
-    rules = {{
-        id = "sni-star-inject",
-        match = {sni = "*"},
-        action = {allow = true, inject = {{header = "Authorization", secret = "sek"}}},
-    }},
-})
-assert_false(ok, "catch-all sni inject must be rejected")
+assert_true(ok, "catch-all inject should be valid: " .. tostring(err))
 ok = policy.validate_policy({
     policy_id = "sandbox-1",
     rules = {{
