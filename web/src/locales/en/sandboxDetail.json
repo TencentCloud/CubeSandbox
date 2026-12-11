@@ -52,6 +52,7 @@
     "conflict": "{{message}}",
     "admissionMetadata": "Sandbox resource metadata could not be read or validated. Ask an administrator to check the node logs and repair the record.",
     "resumeCapacity": "Insufficient node capacity to resume this sandbox. Free capacity and retry.",
+    "resumeStillRunning": "The resume did not finish in time and may still be in progress. Refresh shortly; if the sandbox is still paused, resume it again.",
     "resumeCapacityDetail": "Insufficient memory to resume (need {{need}}, used {{used}}, quota {{quota}})",
     "resumeCapacityDetailCpu": "Insufficient CPU to resume (need {{need}}, used {{used}}, quota {{quota}})"
   }
