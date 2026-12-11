@@ -801,7 +801,7 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 	var persistErr error
 	// Node failures affect span status; only persistence failures abort finalization.
 	var spanErr error
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, distributionWorkerCount())
 	var wg sync.WaitGroup
 	defer func() { telemetry.End(span, spanErr) }()
 
