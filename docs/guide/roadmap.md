@@ -10,7 +10,7 @@ This page summarizes the longer-term direction; use the GitHub project for the l
 
 ### Cross-Node Pause/Resume Performance
 
-Cross-node pause/resume landed in v0.7.0 and improved significantly with Cubestor in v0.9.0 (see the [Cubestor Benchmark Report](/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark)). Next is cutting pause/resume latency and snapshot transfer further so cross-node restore approaches same-node speed.
+Cross-node pause/resume landed in v0.7.0 and improved significantly with Cubestor in v0.9.0 (see the [Cubestor Benchmark Report](https://cubesandbox.com/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark)). Next is cutting pause/resume latency and snapshot transfer further so cross-node restore approaches same-node speed.
 
 ### E2B API Compatibility
 

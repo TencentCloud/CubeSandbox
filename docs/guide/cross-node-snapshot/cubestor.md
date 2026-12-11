@@ -12,8 +12,8 @@ The Cubestor cross-node storage solution is in preview. Configuration options, d
 
 **Note** that if you plan to use Cubestor, read the [configuration](#configuration) section carefully after installation so you can tune the storage settings for your hardware.
 
-> - For performance benchmarks, see [Cubestor Multi-Node Performance Benchmark](/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark).
-> - For the design, see [Cubestor cross-node storage architecture](/architecture/cubestor-storage).
+> - For performance benchmarks, see [Cubestor Multi-Node Performance Benchmark](https://cubesandbox.com/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark).
+> - For the design, see [Cubestor cross-node storage architecture](../../architecture/cubestor-storage.md).
 
 ## Prerequisites
 
@@ -173,7 +173,7 @@ Then run `init.sh` (control node only) and `mount.sh` (all nodes) following [Ini
 
 ## Kubernetes deployment
 
-Follow [Kubernetes Helm install](/guide/kubernetes/install) to prepare your cluster and `runtime-values.yaml`.
+Follow [Kubernetes Helm install](../kubernetes/install.md) to prepare your cluster and `runtime-values.yaml`.
 
 ### Default setup and toggle
 
@@ -184,7 +184,7 @@ cubeCubestor:
   enabled: false
 ```
 
-> When upgrading a cluster that had Cubestor off, keep `cubeCubestor.enabled: false` in `runtime-values.yaml`; to enable it on an existing cluster, see [Kubernetes upgrade · Changing independent storage enablement or configuration](/guide/kubernetes/upgrade#changing-independent-storage-enablement-or-configuration).
+> When upgrading a cluster that had Cubestor off, keep `cubeCubestor.enabled: false` in `runtime-values.yaml`; to enable it on an existing cluster, see [Kubernetes upgrade · Changing independent storage enablement or configuration](../kubernetes/upgrade.md#changing-independent-storage-enablement-or-configuration).
 
 ### Verifying the deployment
 
@@ -362,11 +362,11 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 Running `./install.sh --mode=upgrade` (or `./install-compute.sh --mode=upgrade`) upgrades `cubestorcli`, regenerates `cubestor.conf`, and restarts `cube-sandbox-cubestor.service` with the updated `cubestord` container image when Cubestor is enabled.
 
 - **NVMe frontend (`nvme`, default)**: safe for online upgrades. The Linux `nvme-tcp` driver automatically reconnects active block devices after `cubestord` restarts, so running sandboxes do not need to be evacuated.
-- **NBD frontend (`nbd`)**: restarting `cubestord` drops active NBD connections and disrupts live sandboxes. Always [isolate the node](/guide/node-operations) and drain/evacuate all running sandboxes before upgrading.
+- **NBD frontend (`nbd`)**: restarting `cubestord` drops active NBD connections and disrupts live sandboxes. Always [isolate the node](../node-operations.md) and drain/evacuate all running sandboxes before upgrading.
 
 ### Disabling / removing a node
 
-First [isolate the node](/guide/node-operations) and drain all Cubestor sandboxes on it, then run on the node being decommissioned:
+First [isolate the node](../node-operations.md) and drain all Cubestor sandboxes on it, then run on the node being decommissioned:
 
 ```bash
 sudo /usr/local/services/cubetoolbox/scripts/cubestor/mount.sh unmount
@@ -376,7 +376,7 @@ This turns off Cubelet's Cubestor switch, restarts Cubelet, and stops `cube-sand
 
 ### Node failure & evacuation
 
-When a compute node goes down, restartable Cubestor sandboxes can be evacuated and cold-booted onto healthy peers through the control plane. See [Handle a down node](/guide/node-operations#handle-a-down-node).
+When a compute node goes down, restartable Cubestor sandboxes can be evacuated and cold-booted onto healthy peers through the control plane. See [Handle a down node](../node-operations.md#handle-a-down-node).
 
 ## Troubleshooting
 
