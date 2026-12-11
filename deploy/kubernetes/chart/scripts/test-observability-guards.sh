@@ -63,6 +63,15 @@ grep -Fq 'job_name: cubesandbox-resource' "$TMP_DIR/default.yaml"
 grep -Fq 'job_name: cubesandbox-network' "$TMP_DIR/default.yaml"
 grep -Fq 'job_name: cubesandbox-cubelet' "$TMP_DIR/default.yaml"
 grep -Fq 'job_name: cubesandbox-otelcol' "$TMP_DIR/default.yaml"
+grep -Fq 'component: "cube-egress"' "$TMP_DIR/default.yaml"
+grep -Fq '127.0.0.1:9091' "$TMP_DIR/default.yaml"
+if grep -Fq 'component: "cubestor"' "$TMP_DIR/default.yaml"; then
+  echo "cubestor scrape target must stay off when cubeCubestor.enabled=false" >&2
+  exit 1
+fi
+render --set cubeCubestor.enabled=true --set cubeCubestor.lifecycleChangeAck=true > "$TMP_DIR/cubestor-on.yaml"
+grep -Fq 'component: "cubestor"' "$TMP_DIR/cubestor-on.yaml"
+grep -Fq '127.0.0.1:19092' "$TMP_DIR/cubestor-on.yaml"
 grep -Fq 'hostmetrics:' "$TMP_DIR/default.yaml"
 grep -Fq 'metrics_path: /v1/metrics/network' "$TMP_DIR/default.yaml"
 grep -Fq 'metrics_path: /v1/metrics' "$TMP_DIR/default.yaml"
@@ -235,13 +244,13 @@ if grep -Fq 'cube-proxy;admin' "$TMP_DIR/proxy-loopback.yaml"; then
 fi
 render > "$TMP_DIR/proxy-reachable.yaml"
 yaml_doc "$TMP_DIR/proxy-reachable.yaml" '  otelcol[.]yaml: [|]' > "$TMP_DIR/proxy-cm.yaml"
-grep -Fq 'app.kubernetes.io/component in (master,templatecenter,cube-proxy)' "$TMP_DIR/proxy-cm.yaml"
+grep -Fq 'app.kubernetes.io/component in (master,templatecenter,api,ops,cube-proxy)' "$TMP_DIR/proxy-cm.yaml"
 grep -Fq 'cube-proxy;admin' "$TMP_DIR/proxy-cm.yaml"
 grep -Fq 'replacement: "$$1:18082"' "$TMP_DIR/proxy-cm.yaml"
 grep -Fq 'regex: "(?:cube-)?(.+)"' "$TMP_DIR/proxy-cm.yaml"
 render --set-string cubeProxy.metrics.listen=:18082 > "$TMP_DIR/proxy-bare-port.yaml"
 yaml_doc "$TMP_DIR/proxy-bare-port.yaml" '  otelcol[.]yaml: [|]' > "$TMP_DIR/proxy-bare-cm.yaml"
-grep -Fq 'app.kubernetes.io/component in (master,templatecenter,cube-proxy)' "$TMP_DIR/proxy-bare-cm.yaml"
+grep -Fq 'app.kubernetes.io/component in (master,templatecenter,api,ops,cube-proxy)' "$TMP_DIR/proxy-bare-cm.yaml"
 grep -Fq 'replacement: "$$1:18082"' "$TMP_DIR/proxy-bare-cm.yaml"
 if command -v otelcol-contrib >/dev/null 2>&1; then
   awk '/^  otelcol\.yaml: \|/{flag=1;next} flag{sub(/^    /,""); print}' "$TMP_DIR/proxy-cm.yaml" > "$TMP_DIR/proxy-otel.yaml"

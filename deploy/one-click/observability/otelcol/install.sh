@@ -128,6 +128,10 @@ load_one_click_env() {
       caller_keys+=("ONE_CLICK_DEPLOY_ROLE")
       caller_values+=("${ONE_CLICK_DEPLOY_ROLE}")
     fi
+    if [[ -n "${ONE_CLICK_ENABLE_CUBESTOR+x}" ]]; then
+      caller_keys+=("ONE_CLICK_ENABLE_CUBESTOR")
+      caller_values+=("${ONE_CLICK_ENABLE_CUBESTOR}")
+    fi
 
     # shellcheck disable=SC1090
     [[ $- == *u* ]] && had_nounset=1
@@ -344,31 +348,41 @@ install_binary() {
 # "<component> <host:port>" for each component running on this node.
 # install-units.sh installs every cube-sandbox-*.service unit file on all roles,
 # so skip control-plane targets on compute nodes (ONE_CLICK_DEPLOY_ROLE=compute).
+normalize_local_target() {
+  local addr="$1"
+  local port="${addr##*:}"
+  local host="${addr%:"${port}"}"
+  case "${host,,}" in
+    ""|"0.0.0.0"|"[::]"|"::"|"localhost"|"127.0.0.1") printf '127.0.0.1:%s\n' "${port}" ;;
+    *) printf '%s\n' "${addr}" ;;
+  esac
+}
+
 component_metrics_targets() {
   local role="${ONE_CLICK_DEPLOY_ROLE:-control}"
-  if [[ "${role,,}" == "compute" ]]; then
-    return 0
+  if [[ "${role,,}" != "compute" ]]; then
+    [[ -f "${UNIT_DIR}/cube-sandbox-cubemaster.service" ]] && echo "cube-master 127.0.0.1:8089"
+    [[ -f "${UNIT_DIR}/cube-sandbox-cube-templatecenter.service" ]] && echo "cube-templatecenter 127.0.0.1:8090"
+    local api_metrics="${CUBE_API_METRICS_BIND:-127.0.0.1:13000}"
+    if [[ -f "${UNIT_DIR}/cube-sandbox-cube-api.service" && -n "${api_metrics}" && "${api_metrics,,}" != "off" ]]; then
+      echo "cube-api $(normalize_local_target "${api_metrics}")"
+    fi
+    if [[ -f "${UNIT_DIR}/cube-sandbox-cubeops.service" ]]; then
+      echo "cube-ops $(normalize_local_target "${CUBE_OPS_BIND:-0.0.0.0:3010}")"
+    fi
+    local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
+    local proxy_enable="${CUBE_PROXY_METRICS_ENABLE:-1}"
+    if [[ -f "${UNIT_DIR}/cube-sandbox-cube-proxy.service" ]]; then
+      case "${proxy_enable,,}" in
+        1|true|on|yes) echo "cube-proxy $(normalize_local_target "${proxy_listen}")" ;;
+      esac
+    fi
   fi
-  [[ -f "${UNIT_DIR}/cube-sandbox-cubemaster.service" ]] && echo "cube-master 127.0.0.1:8089"
-  [[ -f "${UNIT_DIR}/cube-sandbox-cube-templatecenter.service" ]] && echo "cube-templatecenter 127.0.0.1:8090"
-  local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
-  local proxy_enable="${CUBE_PROXY_METRICS_ENABLE:-1}"
-  local proxy_host proxy_port
-  if [[ -f "${UNIT_DIR}/cube-sandbox-cube-proxy.service" ]]; then
-    case "${proxy_enable,,}" in
-      1|true|on|yes)
-        proxy_port="${proxy_listen##*:}"
-        proxy_host="${proxy_listen%:"${proxy_port}"}"
-        case "${proxy_host,,}" in
-          ""|"0.0.0.0"|"[::]"|"::"|"localhost"|"127.0.0.1")
-            echo "cube-proxy 127.0.0.1:${proxy_port}"
-            ;;
-          *)
-            echo "cube-proxy ${proxy_listen}"
-            ;;
-        esac
-        ;;
-    esac
+  if [[ -f "${UNIT_DIR}/cube-sandbox-cube-egress.service" ]]; then
+    echo "cube-egress 127.0.0.1:${CUBE_EGRESS_ADMIN_PORT:-9091}"
+  fi
+  if [[ -f "${UNIT_DIR}/cube-sandbox-cubestor.service" ]] && is_toggle_enabled "${ONE_CLICK_ENABLE_CUBESTOR:-0}"; then
+    echo "cubestor 127.0.0.1:19092"
   fi
   return 0
 }
