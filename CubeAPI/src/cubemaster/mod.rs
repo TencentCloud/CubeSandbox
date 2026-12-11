@@ -1808,6 +1808,9 @@ pub struct SandboxUpdateRequest {
     /// Connect requests a minimum window; a direct resume may shorten it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub minimum_remaining: bool,
+    /// Optional compute node IDs or host IPs eligible to host the sandbox when resuming.
+    #[serde(rename = "distribution_scope", skip_serializing_if = "Option::is_none")]
+    pub distribution_scope: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3330,6 +3333,7 @@ mod tests {
             action: "pause".to_string(),
             timeout: None,
             minimum_remaining: false,
+            distribution_scope: None,
         };
         let call = client.update_sandbox(&update_request);
         let _ = tokio::time::timeout(
@@ -3386,6 +3390,7 @@ mod tests {
             action: "resume".to_string(),
             timeout: None,
             minimum_remaining: false,
+            distribution_scope: None,
         };
         let _ = tokio::time::timeout(
             Duration::from_secs(5),

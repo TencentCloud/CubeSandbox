@@ -742,7 +742,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		instanceType = cubebox.InstanceType_cubebox.String()
 	}
 
-	placeIn := pauseResumePlacementInput(rec, instanceType, createReq)
+	placeIn := pauseResumePlacementInput(rec, instanceType, createReq, req.DistributionScope)
 	canMove := !placeIn.PinToOrigin && restoreplace.CanCrossNode(placeIn.Backend, placeIn.RemoteStatus)
 	var (
 		placement      *restoreplace.Placement
@@ -765,9 +765,13 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	for attempt := 0; attempt < maxResumePlacementAttempts; attempt++ {
 		var perr error
 		if attempt == 0 {
-			placement, perr = resumePlacement(ctx, rec, instanceType, createReq)
+			placement, perr = resumePlacement(ctx, placeIn)
 			if perr != nil {
-				rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
+				if errors.Is(perr, restoreplace.ErrScopeUnsatisfiable) {
+					rsp.Ret.RetCode = int(errorcode.ErrorCode_Conflict)
+				} else {
+					rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
+				}
 				rsp.Ret.RetMsg = perr.Error()
 				return rsp
 			}
@@ -1329,33 +1333,60 @@ func pauseBindingHost(ctx context.Context, sandboxID string) (string, string, bo
 	return "", "", false
 }
 
+// validateDistributionScope rejects blank entries so callers get an explicit
+// parameter error rather than silently failing open to unrestricted placement.
+func validateDistributionScope(scope []string) error {
+	for _, item := range scope {
+		if strings.TrimSpace(item) == "" {
+			return errors.New("distribution_scope entries must not be empty")
+		}
+	}
+	return nil
+}
+
+// originMatchesScope checks whether the origin node satisfies scope using the
+// live identity from localcache (falling back to the persisted pause record
+// identifiers when the node is absent from cache). Checking only the resolved
+// identity avoids falsely matching a stale IP that may have been reassigned.
+func originMatchesScope(nodeID, nodeIP string, scope []string) bool {
+	resolvedID, resolvedIP := localcache.ResolveNodeIdentity(nodeID, nodeIP)
+	return restoreplace.ScopeAllows(resolvedID, resolvedIP, scope)
+}
+
 // resumePlacement returns where Resume should Create. Same-node cases
-// (XFS, S3 not remote-ready, host-mount) use the pause row's node and
-// never consult the in-memory heartbeat cache. Only S3 remote=ready may
-// leave the origin via restoreplace.Decide.
-func resumePlacement(ctx context.Context, rec *pausesnap.Record, instanceType string, createReq *types.CreateCubeSandboxReq) (*restoreplace.Placement, error) {
-	in := pauseResumePlacementInput(rec, instanceType, createReq)
-	if in.PinToOrigin || !restoreplace.CanCrossNode(in.Backend, in.RemoteStatus) {
-		return homeResumePlacement(rec), nil
+// (XFS, remote backend not remote-ready, host-mount) use the pause row's node
+// and never require the in-memory heartbeat cache to be populated, unless
+// in.RequestedScope explicitly excludes the origin node. Only remote-ready
+// shared backends may leave the origin via restoreplace.Decide.
+func resumePlacement(ctx context.Context, in restoreplace.Input) (*restoreplace.Placement, error) {
+	if reason := restoreplace.CrossNodeBlockedReason(in); reason != "" {
+		if len(in.RequestedScope) > 0 && !originMatchesScope(in.OriginNodeID, in.OriginNodeIP, in.RequestedScope) {
+			originDesc := strings.TrimSpace(in.OriginNodeID)
+			if originDesc == "" {
+				originDesc = strings.TrimSpace(in.OriginNodeIP)
+			}
+			if originDesc == "" {
+				originDesc = "unknown"
+			}
+			return nil, fmt.Errorf("%w: sandbox is pinned to origin node %s (%s) and cannot resume in requested distribution_scope %v",
+				restoreplace.ErrScopeUnsatisfiable, originDesc, reason, in.RequestedScope)
+		}
+		return &restoreplace.Placement{
+			NodeID:    strings.TrimSpace(in.OriginNodeID),
+			NodeIP:    strings.TrimSpace(in.OriginNodeIP),
+			CrossNode: false,
+		}, nil
 	}
 	return decidePauseResumePlacementFn(ctx, in)
 }
 
-func homeResumePlacement(rec *pausesnap.Record) *restoreplace.Placement {
-	if rec == nil {
-		return &restoreplace.Placement{}
-	}
-	return &restoreplace.Placement{
-		NodeID:    strings.TrimSpace(rec.NodeID),
-		NodeIP:    strings.TrimSpace(rec.NodeIP),
-		CrossNode: false,
-	}
-}
-
-func pauseResumePlacementInput(rec *pausesnap.Record, instanceType string, createReq *types.CreateCubeSandboxReq) restoreplace.Input {
+func pauseResumePlacementInput(rec *pausesnap.Record, instanceType string, createReq *types.CreateCubeSandboxReq, requestedScope []string) restoreplace.Input {
 	in := restoreplace.Input{
 		InstanceType: instanceType,
 		PinToOrigin:  createRequestHasHostMount(createReq),
+	}
+	if len(requestedScope) > 0 {
+		in.RequestedScope = append([]string(nil), requestedScope...)
 	}
 	if rec != nil {
 		in.SnapshotID = rec.SnapshotID

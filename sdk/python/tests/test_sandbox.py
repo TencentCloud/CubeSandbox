@@ -954,6 +954,17 @@ class TestConnect:
             Sandbox.connect(SANDBOX_ID, timeout, config=make_config())
         assert m.call_args.kwargs["json"]["timeout"] == timeout
 
+    def test_connect_sends_distribution_scope(self):
+        scope = ["node-b", "10.0.0.13"]
+        with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA)) as m:
+            Sandbox.connect(SANDBOX_ID, distribution_scope=scope, config=make_config())
+        assert m.call_args.kwargs["json"]["distributionScope"] == scope
+
+    def test_connect_default_distribution_scope_omitted(self):
+        with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA)) as m:
+            Sandbox.connect(SANDBOX_ID, config=make_config())
+        assert "distributionScope" not in m.call_args.kwargs["json"]
+
 
 # ── GET /sandboxes ────────────────────────────────────────────────────────────
 

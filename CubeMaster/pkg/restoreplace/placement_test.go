@@ -6,6 +6,7 @@ package restoreplace
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -481,6 +482,16 @@ func TestDecideCrossNodeFailsWhenQueryHasNoMatchingPeer(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "no compatible node") {
 		t.Fatalf("want no-compatible-node, got %v", err)
 	}
+	if errors.Is(err, ErrScopeUnsatisfiable) {
+		t.Fatalf("empty RequestedScope must not be classified as ErrScopeUnsatisfiable: %v", err)
+	}
+
+	scoped := s3ReadyInput("node-a")
+	scoped.RequestedScope = []string{"node-z"}
+	_, err = Decide(context.Background(), scoped)
+	if !errors.Is(err, ErrScopeUnsatisfiable) {
+		t.Fatalf("want ErrScopeUnsatisfiable when RequestedScope has no compatible peer, got %v", err)
+	}
 }
 
 func TestDecideSkipsOriginOutsideRequestedScope(t *testing.T) {
@@ -502,6 +513,9 @@ func TestDecideSkipsOriginOutsideRequestedScope(t *testing.T) {
 	_, err := Decide(context.Background(), in)
 	if err == nil || !strings.Contains(err.Error(), "cannot restore cross-node") {
 		t.Fatalf("want origin-only failure, got %v", err)
+	}
+	if !errors.Is(err, ErrScopeUnsatisfiable) {
+		t.Fatalf("want ErrScopeUnsatisfiable when RequestedScope excludes pinned origin, got %v", err)
 	}
 }
 

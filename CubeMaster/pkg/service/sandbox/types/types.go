@@ -978,6 +978,9 @@ type UpdateRequest struct {
 	// Backend is the CoW store (xfs｜s3) forwarded to Cubelet as
 	// cube.master.storage.backend. Empty means xfs.
 	Backend string `json:"backend,omitempty"`
+	// DistributionScope optionally constrains which compute node IDs or host IPs
+	// may host the sandbox when resuming from a pause snapshot.
+	DistributionScope []string `json:"distribution_scope,omitempty"`
 }
 
 // UpdateNetworkRequest is the wire shape for POST /cube/sandbox/network. The

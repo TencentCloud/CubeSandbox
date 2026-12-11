@@ -1061,6 +1061,15 @@ pub struct ConnectSandbox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(custom(function = "validate_connect_timeout_value"))]
     pub timeout: Option<i32>,
+    /// Compute node IDs or host IPs eligible to host the sandbox when resuming
+    /// a paused sandbox (ignored if the sandbox is already running).
+    #[serde(
+        rename = "distributionScope",
+        alias = "distribution_scope",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub distribution_scope: Option<Vec<String>>,
 }
 
 /// Request body for POST /sandboxes/{id}/snapshots.
@@ -1777,9 +1786,12 @@ mod tests {
     #[test]
     fn resume_and_connect_accept_omitted_never_and_positive_timeouts() {
         for timeout in [None, Some(-1), Some(60)] {
-            ConnectSandbox { timeout }
-                .validate()
-                .unwrap_or_else(|e| panic!("connect timeout={timeout:?} should be valid: {e}"));
+            ConnectSandbox {
+                timeout,
+                distribution_scope: None,
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("connect timeout={timeout:?} should be valid: {e}"));
             ResumedSandbox {
                 timeout,
                 auto_pause: false,
@@ -1797,7 +1809,8 @@ mod tests {
 
         for timeout in [0, -2] {
             assert!(ConnectSandbox {
-                timeout: Some(timeout)
+                timeout: Some(timeout),
+                distribution_scope: None,
             }
             .validate()
             .is_err());
@@ -2017,12 +2030,27 @@ mod tests {
     fn connect_sandbox_v2_flatten_preserves_timeout_and_memory() {
         let req: ConnectSandboxV2 = serde_json::from_value(serde_json::json!({
             "timeout": 300,
-            "memory": true
+            "memory": true,
+            "distributionScope": ["node-a", "10.0.0.2"]
         }))
         .expect("v2 connect request should deserialize through flatten");
 
         assert_eq!(req.memory, Some(true));
         assert_eq!(req.base.timeout, Some(300));
+        assert_eq!(
+            req.base.distribution_scope,
+            Some(vec!["node-a".to_string(), "10.0.0.2".to_string()])
+        );
+    }
+
+    #[test]
+    fn connect_sandbox_accepts_snake_case_distribution_scope() {
+        let req: ConnectSandbox = serde_json::from_value(serde_json::json!({
+            "distribution_scope": ["node-b"]
+        }))
+        .expect("connect request should accept snake_case distribution_scope");
+
+        assert_eq!(req.distribution_scope, Some(vec!["node-b".to_string()]));
     }
 
     #[test]
