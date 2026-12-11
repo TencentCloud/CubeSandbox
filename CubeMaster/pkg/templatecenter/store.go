@@ -325,7 +325,9 @@ func listTemplatesFromDB(ctx context.Context) ([]TemplateInfo, error) {
 		}
 		imageInfo := extractImageInfoFromRequestJSON(def.RequestJSON)
 		if latestJob := latestJobByTemplateID[def.TemplateID]; latestJob != nil {
-			imageInfo = composeImageInfo(latestJob.SourceImageRef, latestJob.SourceImageDigest)
+			if jobImageInfo := composeImageInfo(latestJob.SourceImageRef, latestJob.SourceImageDigest); jobImageInfo != "" {
+				imageInfo = jobImageInfo
+			}
 		}
 		info := templateInfoFromDefinition(def)
 		info.CreatedAt = formatUTCRFC3339(def.CreatedAt)
@@ -1365,9 +1367,12 @@ func getTemplateInfoFromDB(ctx context.Context, templateID string) (*TemplateInf
 	out.ImageInfo = extractImageInfoFromRequestJSON(def.RequestJSON)
 	// Display fields come from the latest CREATE/REDO job only: a MIGRATE job
 	// carries no source image ref, and letting it win the attempt_no ordering
-	// would blank image_info right after `tpl merge`.
+	// would blank image_info right after `tpl merge`. Committed-template REDO
+	// jobs also carry no source_image_ref, so only override when non-empty.
 	if latestJob, jobErr := getLatestCreateRedoImageJobByTemplateIDTx(store.db.WithContext(ctx), templateID); jobErr == nil && latestJob != nil {
-		out.ImageInfo = composeImageInfo(latestJob.SourceImageRef, latestJob.SourceImageDigest)
+		if jobImageInfo := composeImageInfo(latestJob.SourceImageRef, latestJob.SourceImageDigest); jobImageInfo != "" {
+			out.ImageInfo = jobImageInfo
+		}
 		out.JobID = latestJobIDFromJob(latestJob)
 	}
 	out.Replicas = make([]ReplicaStatus, 0, len(replicas))

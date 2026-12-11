@@ -26,6 +26,13 @@ type templateLocalitySnapshot struct {
 	ReadyReplicas []ReplicaStatus
 }
 
+type templateCommitCompatMeta struct {
+	committed           bool
+	originNodeID        string
+	originHostFactsJSON string
+	instanceType        string
+}
+
 type templateFetchCall struct {
 	done chan struct{}
 	val  interface{}
@@ -49,6 +56,10 @@ var (
 	// t_cube_template_definition, so its only mutation source is the same
 	// definition write paths that already call invalidateTemplateCaches.
 	templateKindCache = cache.New(templateCacheTTL(), templateCacheTTL())
+	// templateCommitCompatCache caches immutable commit-compatibility metadata
+	// keyed by templateID so shared-backend sandbox creation does not hit the
+	// database on every create request (including image-based templates).
+	templateCommitCompatCache = cache.New(templateCacheTTL(), templateCacheTTL())
 	// templateListCache caches the full ListTemplates result under a single
 	// key. Template metadata changes infrequently (minutes to hours between
 	// writes), but ListTemplates is polled aggressively by the console/UI, so
@@ -227,6 +238,7 @@ func invalidateTemplateCaches(templateID string) {
 	templateDefinitionCache.Delete(templateID)
 	templateLocalityReadyCache.Delete(templateID)
 	templateKindCache.Delete(templateID)
+	templateCommitCompatCache.Delete(templateID)
 	templateInfoCache.Delete(templateID)
 	// Any single-template write can change the aggregate list (status, replica
 	// counts), so the list cache is dropped alongside the per-template one.

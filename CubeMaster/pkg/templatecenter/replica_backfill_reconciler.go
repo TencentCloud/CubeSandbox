@@ -56,7 +56,7 @@ var (
 		err := store.db.WithContext(ctx).
 			Table(constants.TemplateDefinitionTableName).
 			Select("template_id, instance_type, rootfs_artifact_id, request_json").
-			Where("status = ?", StatusReady).
+			Where("status = ? AND (origin_sandbox_id = '' OR origin_sandbox_id IS NULL)", StatusReady).
 			Limit(limit).
 			Find(&defs).Error
 		return defs, err
