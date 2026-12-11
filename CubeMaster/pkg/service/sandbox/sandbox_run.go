@@ -830,6 +830,18 @@ func (c *createSandboxContext) errorCodeRetry() (retry bool) {
 		return false
 	}
 
+	// The node could not prepare the rootfs (download, verification or disk).
+	// Another node may reach the artifact store or have room for it.
+	if c.cubeletRsp.GetRet().GetRetCode() == cubeleterrorcode.ErrorCode_RootfsUnavailable {
+		c.loopRetry = false
+		c.reschedule = !c.directHost
+		if c.reschedule && c.retryTimes < l.CreateRetryConf.MaxRetry() {
+			c.selctx.AddLastBadNode(c.selectHost)
+			return true
+		}
+		return false
+	}
+
 	if errorcode.IsExcludesRetryCode(errorcode.MasterCode(c.cubeletRsp.GetRet().GetRetCode())) {
 		c.loopRetry = false
 		c.reschedule = false
