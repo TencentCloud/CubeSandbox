@@ -39,6 +39,14 @@ pub struct AppState {
 
     /// Server config snapshot.
     pub config: Arc<crate::config::ServerConfig>,
+
+    /// How long resume and connect wait for CubeMaster before answering that
+    /// the resume continues in the background. Tests shorten it.
+    pub resume_response_budget: Duration,
+
+    /// Bound on the auth callback for resume and connect only. Tests shorten
+    /// it; other routes do not bound the callback.
+    pub resume_auth_callback_timeout: Duration,
 }
 
 impl AppState {
@@ -73,6 +81,8 @@ impl AppState {
             services,
             logger,
             config: Arc::new(config),
+            resume_response_budget: crate::routes::RESUME_RESPONSE_BUDGET,
+            resume_auth_callback_timeout: crate::middleware::auth::RESUME_AUTH_CALLBACK_TIMEOUT,
         }
     }
 }
