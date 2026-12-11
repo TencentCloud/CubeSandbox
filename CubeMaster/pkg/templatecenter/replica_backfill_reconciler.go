@@ -146,6 +146,11 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 		if err != nil {
 			return err
 		}
+		// A node that cannot run the artifact's format is no gap to fill.
+		targets, err = filterTargetsForRootfsFormat(ctx, artifactRootfsFormat(artifact), targets)
+		if err != nil {
+			return err
+		}
 		placements, err := backfillPlacements(ctx, artifact.ArtifactID)
 		if err != nil {
 			return fmt.Errorf("list artifact placements: %w", err)
@@ -204,6 +209,12 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 		instanceType = req.InstanceType
 	}
 	targets, err := backfillResolveNodes(instanceType, req.DistributionScope)
+	if err != nil {
+		return err
+	}
+	// A node that cannot run the artifact's format is no gap to fill; once it
+	// reports the format it is a target again.
+	targets, err = filterTargetsForRootfsFormat(ctx, artifactRootfsFormat(artifact), targets)
 	if err != nil {
 		return err
 	}

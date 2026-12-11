@@ -234,10 +234,17 @@ func handleTemplateJobStatusCallback(c *gin.Context) {
 		resumeCtx := templatecenter.DetachRemoteBuildResumeContext(ctx, jobID, result.ArtifactID)
 		continuation, err := prepareTemplateImageJobAfterRemoteBuildCallback(ctx, jobID, result)
 		if err != nil {
+			callbackErr = err
+			if errors.Is(err, templatecenter.ErrRemoteBuildResultRejected) {
+				// The job is FAILED and no replay of this report can register
+				// it; a 4xx stops TC's terminal-report retry loop.
+				log.G(ctx).Warnf("template job BUILT callback: report rejected: job_id=%s err=%v", jobID, err)
+				c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+				return
+			}
 			// Return 5xx while the job remains BUILT. TC's terminal-report retry
 			// loop will call us again while it still owns the build lock; if it
 			// eventually gives up, the BUILT reconciler can replay registration.
-			callbackErr = err
 			log.G(ctx).Errorf("template job BUILT callback: register artifact fail: job_id=%s err=%v", jobID, err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -281,6 +288,9 @@ func remoteBuildResultFromPayload(payload map[string]any) *templatecenter.Remote
 		CubeEgressCAFingerprint: payloadString(payload, "cube_egress_ca_fingerprint"),
 		CubeEgressCATargets:     int(payloadInt64(payload, "cube_egress_ca_targets_written")),
 		ResolvedUser:            templatecenter.DecodeResolvedTemplateUser(payload["resolved_user"]),
+		RootfsFormat:            payloadString(payload, "rootfs_format"),
+		RootfsManifest:          templatecenter.RootfsManifestText(payload["rootfs_manifest"]),
+		ReusedDiffIDs:           templatecenter.StringList(payload["reused_diff_ids"]),
 	}
 }
 

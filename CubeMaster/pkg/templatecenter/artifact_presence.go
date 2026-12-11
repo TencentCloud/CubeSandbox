@@ -297,7 +297,9 @@ const (
 // rebuild whose fresh sha256 then mismatches every already-distributed replica,
 // which is issue #1005 made worse rather than better).
 func resolveMissingArtifact(ctx context.Context, record *models.RootfsArtifact) artifactMissingVerdict {
-	if record == nil {
+	if record == nil || isEROFSArtifact(record) {
+		// An EROFS artifact has no ext4 file to be missing; its objects are
+		// checked by verifyEROFSArtifactServability.
 		return artifactMissingVerdictNone
 	}
 	if artifactOwnershipOf(record) == artifactOwnershipObjectStore {
@@ -376,6 +378,11 @@ func readyArtifactUsableForReuse(ctx context.Context, record *models.RootfsArtif
 func rootfsArtifactReuseVerdict(ctx context.Context, record *models.RootfsArtifact) error {
 	if record == nil {
 		return errors.New("no artifact record")
+	}
+	if isEROFSArtifact(record) {
+		// No ext4 file anywhere: the blobs in the object store are the
+		// artifact. Distribution probes them again before any node fetches.
+		return verifyEROFSArtifactServability(ctx, record)
 	}
 	if strings.TrimSpace(record.ArtifactURL) != "" {
 		// S3/MinIO-backed: the object behind artifact_url is the durable copy,

@@ -123,6 +123,10 @@ func submitTemplateFromImage(ctx context.Context, req *types.CreateTemplateFromI
 	if err != nil {
 		return nil, nil, err
 	}
+	// Stamped here, on submit only: redecoding a persisted job request must
+	// keep the format it was submitted with, and CubeTemplateCenter compares
+	// the submitted payload with the persisted snapshot byte for byte.
+	applyRootfsFormat(ctx, normalized)
 	log.G(ctx).Infof(
 		"SubmitTemplateFromImage: template_id=%s image=%s network_type=%s cube_network_config=%s",
 		normalized.TemplateID,
@@ -188,7 +192,14 @@ func submitTemplateFromImage(ctx context.Context, req *types.CreateTemplateFromI
 		// minutes of image pulling and ext4 creation for an unreachable scope.
 		// Kept after active-job lookup so idempotent retries reuse an in-flight job
 		// even during transient node cache blips.
-		if _, err := resolveTemplateNodes(normalized.InstanceType, normalized.DistributionScope); err != nil {
+		scopeNodes, err := resolveTemplateNodes(normalized.InstanceType, normalized.DistributionScope)
+		if err != nil {
+			return err
+		}
+		// An EROFS build no node in scope can run would only fail at
+		// distribution. The format was turned on explicitly, so fail here
+		// rather than build it, or quietly build ext4 instead.
+		if _, err := filterTargetsForRootfsFormat(ctx, requestRootfsFormat(normalized), scopeNodes); err != nil {
 			return err
 		}
 
@@ -482,6 +493,9 @@ func GetRootfsArtifactForRedirect(ctx context.Context, artifactID, token string)
 	if record.DownloadToken != "" && token != record.DownloadToken {
 		return nil, fmt.Errorf("invalid artifact token")
 	}
+	if isEROFSArtifact(record) {
+		return nil, fmt.Errorf("%w: %s", errRootfsArtifactNotExt4, artifactID)
+	}
 	return record, nil
 }
 
@@ -492,6 +506,9 @@ func OpenRootfsArtifact(ctx context.Context, artifactID, token string) (*models.
 	}
 	if record.DownloadToken != "" && token != record.DownloadToken {
 		return nil, nil, fmt.Errorf("invalid artifact token")
+	}
+	if isEROFSArtifact(record) {
+		return nil, nil, fmt.Errorf("%w: %s", errRootfsArtifactNotExt4, artifactID)
 	}
 	f, err := os.Open(record.Ext4Path)
 	if err != nil {

@@ -88,6 +88,10 @@ var uploadArtifactFileToTC = func(ctx context.Context, artifactID, filePath stri
 	}, nil
 }
 
+// ErrTemplateArtifactMigrationUnsupported rejects migrating an artifact whose
+// format the migration does not handle (layered EROFS).
+var ErrTemplateArtifactMigrationUnsupported = errors.New("the rootfs format of this template's artifact does not support migration")
+
 // MigrateTemplateArtifactToTC migrates one template's rootfs artifact to
 // TC-backed storage and removes the local ext4 file on CubeMaster.
 //
@@ -128,6 +132,11 @@ func MigrateTemplateArtifactToTC(ctx context.Context, templateID string) (*Templ
 		artifact, err := getRootfsArtifactByID(ctx, artifactID)
 		if err != nil {
 			return err
+		}
+		if isEROFSArtifact(artifact) {
+			// Its blobs already live in the artifact object store; there is no
+			// ext4 image for this migration to upload.
+			return fmt.Errorf("%w: template %s uses erofs artifact %s", ErrTemplateArtifactMigrationUnsupported, templateID, artifactID)
 		}
 		snapshot = artifactSnapshot{
 			artifactID:  artifactID,

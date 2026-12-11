@@ -18,6 +18,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
+	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore"
+	"github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest"
 )
 
 // This file decides "will the download URL distribution is about to hand to
@@ -306,6 +308,9 @@ func verifyArtifactServability(ctx context.Context, artifact *models.RootfsArtif
 	if artifact == nil {
 		return fmt.Errorf("verifyArtifactServability: artifact is nil")
 	}
+	if isEROFSArtifact(artifact) {
+		return verifyEROFSArtifactServability(ctx, artifact)
+	}
 	if artifactServedByRemoteTier() && strings.TrimSpace(effectiveArtifactDownloadBaseURL("", artifact)) != "" {
 		switch verdict, reason := probeServabilityOnce(ctx, artifact); verdict {
 		case artifactServabilityServable:
@@ -321,4 +326,66 @@ func verifyArtifactServability(ctx context.Context, artifact *models.RootfsArtif
 		return missingArtifactError(artifact, verdict)
 	}
 	return nil
+}
+
+// statRootfsObject reports whether one blob object exists in the artifact
+// store. It is a seam so tests can stub the store.
+var statRootfsObject = func(ctx context.Context, objectKey string) (bool, error) {
+	st := sharedArtifactStore()
+	if st == nil {
+		return false, errS3PresignNotConfigured
+	}
+	if _, err := st.store.Stat(ctx, objectKey); err != nil {
+		if blobstore.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// probeEROFSServability checks that an EROFS artifact's meta object and first
+// layer object exist (Stat, no download). A row whose manifest does not parse
+// is as unusable as one whose objects are gone.
+func probeEROFSServability(ctx context.Context, artifact *models.RootfsArtifact) (artifactServability, string) {
+	m, err := rootfsmanifest.Parse([]byte(artifact.RootfsManifest))
+	if err != nil {
+		return artifactServabilityMissing, fmt.Sprintf("rootfs manifest is invalid: %v", err)
+	}
+	for _, b := range []rootfsmanifest.Blob{m.Meta, m.Layers[0]} {
+		exists, err := statRootfsObject(ctx, b.ObjectKey)
+		if err != nil {
+			return artifactServabilityUnknown, fmt.Sprintf("stat object %s: %v", b.ObjectKey, err)
+		}
+		if !exists {
+			return artifactServabilityMissing, fmt.Sprintf("object %s is missing from the artifact store", b.ObjectKey)
+		}
+	}
+	return artifactServabilityServable, ""
+}
+
+var erofsServabilityWarnOnce sync.Once
+
+// verifyEROFSArtifactServability is verifyArtifactServability for a layered
+// EROFS artifact. A missing object demotes the row so the next create
+// rebuilds it; an unanswered Stat leaves the row alone and fails the caller.
+// Without an artifact store on this CubeMaster the probe is skipped: the
+// node fetches through CubeTemplateCenter, and a failed fetch reschedules.
+func verifyEROFSArtifactServability(ctx context.Context, artifact *models.RootfsArtifact) error {
+	if sharedArtifactStore() == nil {
+		erofsServabilityWarnOnce.Do(func() {
+			log.G(ctx).Warnf("rootfs artifact store is not configured on CubeMaster; erofs artifact objects are not checked before distribution")
+		})
+		return nil
+	}
+	switch verdict, reason := probeEROFSServability(ctx, artifact); verdict {
+	case artifactServabilityServable:
+		return nil
+	case artifactServabilityMissing:
+		demoteUnservableRootfsArtifact(ctx, artifact.ArtifactID, reason)
+		return fmt.Errorf("erofs rootfs artifact %s is READY in the database but %s; the row has been demoted so the next create rebuilds it",
+			artifact.ArtifactID, reason)
+	default:
+		return fmt.Errorf("cannot verify erofs rootfs artifact %s: %s; leaving the row untouched; retry or redo", artifact.ArtifactID, reason)
+	}
 }
