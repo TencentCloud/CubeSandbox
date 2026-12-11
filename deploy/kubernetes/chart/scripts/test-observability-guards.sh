@@ -65,7 +65,10 @@ grep -Fq 'job_name: cubesandbox-cubelet' "$TMP_DIR/default.yaml"
 grep -Fq 'job_name: cubesandbox-otelcol' "$TMP_DIR/default.yaml"
 grep -Fq 'component: "cube-egress"' "$TMP_DIR/default.yaml"
 grep -Fq '127.0.0.1:9091' "$TMP_DIR/default.yaml"
-if grep -Fq 'component: "cubestor"' "$TMP_DIR/default.yaml"; then
+# Do not use the chart default. Current master defaults cubeCubestor.enabled
+# to true, so the off case has to be set explicitly.
+render --set cubeCubestor.enabled=false > "$TMP_DIR/cubestor-off.yaml"
+if grep -Fq 'component: "cubestor"' "$TMP_DIR/cubestor-off.yaml"; then
   echo "cubestor scrape target must stay off when cubeCubestor.enabled=false" >&2
   exit 1
 fi
@@ -180,7 +183,7 @@ grep -Fq 'regex: "cubelet;cubelet-http;true"' "$TMP_DIR/node-cm.yaml"
 grep -Fq 'name: obs-cube-node-otelcol-pods' "$TMP_DIR/components.yaml"
 helm template obs "$CHART_DIR" -n cube-system \
   --set-string mysql.password=render-only --set-string mysql.rootPassword=render-only --set-string redis.password=render-only \
-  --set cubeNode.enabled=false --set observability.enabled=true --set observability.logs.enabled=true --set observability.logs.components.enabled=true \
+  --set cubeNode.enabled=false --set cubeCubestor.enabled=false --set observability.enabled=true --set observability.logs.enabled=true --set observability.logs.components.enabled=true \
   -s templates/observability.yaml > "$TMP_DIR/hybrid.yaml"
 grep -Fq 'app.kubernetes.io/component: component-otelcol' "$TMP_DIR/hybrid.yaml"
 if grep -Fq 'name: obs-cube-node-otelcol-pods' "$TMP_DIR/hybrid.yaml"; then

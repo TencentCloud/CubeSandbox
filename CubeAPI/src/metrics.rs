@@ -147,7 +147,9 @@ async fn metrics_handler() -> impl IntoResponse {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 pub fn render() -> String {
@@ -173,7 +175,9 @@ pub fn render() -> String {
         );
     }
 
-    out.push_str("# HELP cube_api_http_request_duration_seconds HTTP request duration in seconds.\n");
+    out.push_str(
+        "# HELP cube_api_http_request_duration_seconds HTTP request duration in seconds.\n",
+    );
     out.push_str("# TYPE cube_api_http_request_duration_seconds histogram\n");
     let mut durs: Vec<_> = reg.durations.iter().map(|e| e.key().clone()).collect();
     durs.sort();
@@ -318,9 +322,15 @@ mod tests {
         let resp = server.get("/metrics").await;
         resp.assert_status_ok();
         let body = resp.text();
-        assert!(body.contains("cube_api_http_requests_total{method=\"GET\",route=\"/health\",status=\"200\"}"));
-        assert!(body.contains("cube_api_http_requests_total{method=\"GET\",route=\"/sandboxes/:sandboxID\",status=\""));
-        assert!(body.contains("cube_api_http_request_duration_seconds_bucket{method=\"GET\",route=\"/health\","));
+        assert!(body.contains(
+            "cube_api_http_requests_total{method=\"GET\",route=\"/health\",status=\"200\"}"
+        ));
+        assert!(body.contains(
+            "cube_api_http_requests_total{method=\"GET\",route=\"/sandboxes/:sandboxID\",status=\""
+        ));
+        assert!(body.contains(
+            "cube_api_http_request_duration_seconds_bucket{method=\"GET\",route=\"/health\","
+        ));
         assert!(body.contains("cube_api_auth_failures_total{reason=\"invalid\"}"));
         assert!(body.contains("cube_api_upstream_errors_total{kind=\"http\"}"));
         assert!(body.contains("process_start_time_seconds "));
