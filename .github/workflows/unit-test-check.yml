@@ -20,7 +20,6 @@ on:
       - 'pkgs/sandboxrestart/**'
       - 'pkgs/kernelcmdline/**'
       - 'pkgs/snapshotmode/**'
-      - 'cube-lifecycle-manager/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -65,7 +64,6 @@ on:
       - 'pkgs/sandboxrestart/**'
       - 'pkgs/kernelcmdline/**'
       - 'pkgs/snapshotmode/**'
-      - 'cube-lifecycle-manager/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -114,7 +112,6 @@ on:
           - blobstore
           - redisx
           - kernelcmdline
-          - cube-lifecycle-manager
           - cubelet
           - cubevs
           - agent
@@ -201,7 +198,6 @@ jobs:
               blobstore) components=("blobstore") ;;
               redisx) components=("redisx") ;;
               kernelcmdline) components=("kernelcmdline") ;;
-              cube-lifecycle-manager) components=("cube-lifecycle-manager") ;;
               cubelet) components=("cubelet") ;;
               cubevs) components=("cubevs") ;;
               agent) components=("agent") ;;
@@ -291,6 +287,27 @@ jobs:
         with:
           go-version-file: CubeTemplateCenter/go.mod
           cache-dependency-path: CubeTemplateCenter/go.sum
+
+      - name: Set up Go (CubeOps)
+        if: matrix.component == 'CubeOps'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: CubeOps/go.mod
+          cache-dependency-path: CubeOps/go.sum
+
+      - name: Test CubeOps warehouse claims on MySQL and PostgreSQL
+        if: matrix.component == 'CubeOps'
+        working-directory: CubeOps
+        env:
+          CUBEOPS_REQUIRE_DOCKER_TESTS: "1"
+        run: >-
+          go test -mod=readonly -race -count=1 -v -timeout=10m
+          ./internal/store -run '^(TestClaimImportJob|TestTouchImportJob|TestInsertClaimedWarehouseItem)$'
+
+      - name: Test CubeOps warehouse importer
+        if: matrix.component == 'CubeOps'
+        working-directory: CubeOps
+        run: go test -mod=readonly -race -count=1 ./internal/warehouse/...
 
       - name: Detect builder changes
         id: builder_changes

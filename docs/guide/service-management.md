@@ -11,7 +11,7 @@ After reading this page you will know:
 - How to stop / restart the whole stack cleanly
 
 ::: tip Scope
-This page targets the **systemd-managed** one-click installer. If your machine still uses the legacy `up-with-deps.sh` / `down-with-deps.sh` scripts as the daily entry point, that is the pre-systemd version — re-running the latest one-click installer will migrate it to systemd automatically (the installer detects and takes over the old layout).
+This page targets the **systemd-managed** one-click installer. Before upgrading a cluster that runs the retired lifecycle service, follow the [lifecycle handoff procedure](./lifecycle.md): drain accepted work, prevent the old service from restarting, and provision the new role credentials. Re-running the installer alone is not a safe handoff.
 :::
 
 ## TL;DR cheat-sheet
@@ -71,7 +71,6 @@ The target lists its child services via `Wants=`; each service declares membersh
 | `cube-sandbox-cube-templatecenter.service` | Host process | `8090` | control | mysql, redis, minio, cubemaster |
 | `cube-sandbox-cubelet.service` | Host process | `9999` (gRPC), HTTP diagnostics | control / compute | embedded network runtime + `/data/cubelet` (XFS) |
 | `cube-sandbox-ops-agent.service` | Host process | `8890` (0.0.0.0) | control / compute | cubelet (`After`) |
-| `cube-sandbox-cube-lifecycle-manager.service` | Docker container | — (worker, Redis-discovered) | control | docker, redis |
 | `cube-sandbox-cube-proxy.service` | Docker container | `443` (TLS) / `80` / `9090` (gRPC) | control | docker, redis |
 | `cube-sandbox-coredns.service` | Docker container | `127.0.0.54:53` or `169.254.254.53:53` | control | docker |
 | `cube-sandbox-dns.service` | oneshot (no daemon) | — | control | coredns (`BindsTo`) |
@@ -88,7 +87,6 @@ docker.service
    ├─ mysql.service ──┐
    ├─ redis.service ──┼─ cubemaster.service ─ cube-api.service ─ webui.service
    │                  ├─ cube-proxy.service
-   │                  ├─ cube-lifecycle-manager.service
    ├─ minio.service ──┼─ cubeops.service
    │                  └─ cube-templatecenter.service
    └─ coredns.service ─ dns.service (oneshot, BindsTo coredns)
@@ -290,6 +288,7 @@ CubeSandbox has multiple log sources, including component-specific in-container 
 | CubeAPI | `/data/log/CubeAPI/` | `cube-api-YYYY-MM-DD.log` (daily-rotated) |
 | CubeShim | `/data/log/CubeShim/` | `cube-shim-req.log`, `cube-shim-stat.log` |
 | Hypervisor (VMM) | `/data/log/CubeVmm/` | `vmm.log` (one entry per sandbox creation) |
+| cubestord | `/data/log/cubestor/` | `cubestord.log` (Cubestor storage data plane; hourly rotation, see below) |
 | cube-proxy | `/data/log/cube-proxy/` | `error.log`, `access.log` (see below) |
 
 Common commands:
@@ -360,6 +359,18 @@ user/group and the `create` owner/group to that account; otherwise logrotate
 cannot switch identity and a newly-created file may not be reopenable.
 The `0640` mode in this example applies to files created by `logrotate`; the
 CubeShim and VMM writers themselves continue to use the process umask.
+
+`cubestord`'s log (`/data/log/cubestor/cubestord.log`) shares the **same**
+policy file and timer (appended to the path list above), so its rotation
+cadence, retention count, and `rename` + `create` strategy match CubeShim and
+VMM. Although `cubestord` also holds an append descriptor open, it checks the
+path's inode once per second: after the host completes `rename` + `create`, the
+next write lands in the new file without any signal, and `copytruncate` is
+likewise **unsupported** (otherwise writes would continue from the pre-truncate
+offset and leave leading holes). The path is configured via `log-file` in
+`cubestor.conf`; one-click creates the directory alongside other components
+when `ONE_CLICK_ENABLE_CUBESTOR=1`, and any manual change to `log-file` must be
+mirrored in the logrotate policy.
 
 ### Rotating S3lvol logs
 
@@ -613,7 +624,7 @@ sudo ss -lntp 'sport = :3000'
 | `mysql` / `redis` / `minio` | ✅ | — |
 | `cubemaster` | ✅ | — |
 | `cube-api` | ✅ | — |
-| `cubeops` / `cube-templatecenter` / `cube-lifecycle-manager` | ✅ | — |
+| `cubeops` / `cube-templatecenter` | ✅ | — |
 | `webui` | ✅ | — |
 | `cube-proxy` / `coredns` / `dns` | ✅ | — |
 | `cubelet` | ✅ | ✅ |

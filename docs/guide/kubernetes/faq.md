@@ -108,7 +108,7 @@ When co-locating:
 
 1. Apply two independent labels on the same node: `cube-control=true` and `cube-node=true` (do not overwrite with a single key)
 2. Layer `values-single-node.yaml` so both control and compute tolerate both role taints
-3. Add `allow-pvm-bootstrap=true` when PVM is needed
+3. When PVM is needed, apply `allow-pvm-bootstrap=true` together with `cube-node=true`
 
 When scaling pure compute nodes, only apply `cube-node` + the `compute` taint — **do not** apply `cube-control`. Steps: [Helm Install · Single-node](./install.md#42-single-node-trial-one-machine-is-both-control-and-compute).
 
@@ -145,9 +145,9 @@ kubectl uncordon <node>
 
 ## Control plane / database
 
-### After CLM failover a sandbox pauses or resumes once more
+### Why did a sandbox stay running past its idle deadline?
 
-This is expected, and it happens once — not in a loop. When a new leader takes over (a replica failure, or the leader switch during a rolling upgrade), it re-checks each sandbox's state; where the records disagree it records the safe answer, `paused`. This is bookkeeping only — no pause is sent to the VM — and the next request auto-resumes the sandbox as usual. The cost is one extra auto-resume; the alternative, recording `running` for a sandbox that is actually stopped, would route traffic to a stopped VM.
+`endAt` is a projection, not a hard deadline. Inbound TCP traffic to mapped sandbox ports continuously renews the idle timer, so active sandboxes stay running past `endAt`. If `timeout` was omitted and `default_timeout_insec <= 0`, or `timeout=-1` (`NEVER_TIMEOUT`) was set, the sandbox never times out. See [Sandbox lifecycle](../lifecycle.md).
 
 ### cube-master cannot connect to MySQL
 
@@ -310,6 +310,20 @@ Default `bootstrap.nodeInit.dataCubelet.loopback.size` is `25G`; on first run bo
 
 Config examples: [Helm Install · Compute node data disk](./install.md#_8-2-compute-node-data-disk-configuration).
 
+### Why did adding `allow-pvm-bootstrap=true` to a running compute node not install PVM?
+
+This prevents a misapplied label from rebooting an active compute node. On an already-running compute node, adding the label alone does not trigger kernel installation or a reboot:
+
+- **If added by mistake**, simply remove the label — the node and running sandboxes are unaffected (and `helm upgrade` / `helm test` will resume normally):
+
+  ```bash
+  kubectl label node <node> cube.tencent.com/allow-pvm-bootstrap-
+  ```
+
+- **If a brand-new node was labeled in two steps**: if you labeled a newly added node with `cube-node=true` first and `allow-pvm-bootstrap=true` afterwards (before running sandboxes), remove `cube-node`, wait for compute workloads on that node to retire, and then apply both labels together in one command.
+
+- **If you need to convert the node to PVM**: In-place conversion is not supported because sandbox templates use different guest kernels. Migrate sandboxes off the node, follow [Upgrade · Retiring a compute node](./upgrade.md#retiring-a-compute-node), reinstall the OS, and rejoin the cluster with both `cube-node=true` and `allow-pvm-bootstrap=true` to run PVM bootstrap.
+
 ### How do I disable PVM on a node?
 
 **Remove that node’s label**:
@@ -448,7 +462,7 @@ Whether PVC/PV are deleted depends on the StorageClass `reclaimPolicy` (TKE’s 
 
 ```bash
 ONE_CLICK_ARCH=arm64 \
-PUSH=1 REGISTRY=<your-registry> IMAGE_TAG=v0.8.0 \
+PUSH=1 REGISTRY=<your-registry> IMAGE_TAG=v0.9.0 \
 ./deploy/kubernetes/images/build-cube-images.sh
 ```
 

@@ -4,6 +4,7 @@
 package cubebox
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -16,7 +17,12 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/capability"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 
 	cubeconfig "github.com/tencentcloud/CubeSandbox/Cubelet/internal/cube/config"
@@ -511,6 +517,130 @@ func TestSandboxShimSelectedPathUsesOnlyRecordedAbsolutePaths(t *testing.T) {
 		cb.LocalRunTemplate = nil
 		require.Equal(t, "/ociruntime/v0.8.0/bin/containerd-shim-cube-rs", sandboxShimSelectedPath(cb),
 			"OciRuntime.Path is the base the other two override, not something to skip")
+	})
+}
+
+func TestRootfsResizeRefusalRequiresBothShimAndAgentCapabilities(t *testing.T) {
+	capableShim := capability.Resolved{
+		Source:  capability.SourceArtifact,
+		Version: "v0.9.0",
+		Capabilities: capability.Set{
+			capability.CapRootfsResize: capability.LevelInitial,
+		},
+	}
+	capableAgent := capability.Resolved{
+		Source:  capability.SourceArtifact,
+		Version: "v0.9.0",
+		Capabilities: capability.Set{
+			capability.CapGuestFSResize: capability.LevelInitial,
+		},
+	}
+	oldShim := capability.FromLegacyVersion("v0.8.0")
+	oldAgent := capability.FromLegacyAgentVersion("v0.8.0")
+	unknown := capability.Resolved{Source: capability.SourceNone}
+
+	t.Run("both_capable_allowed", func(t *testing.T) {
+		require.Empty(t, rootfsResizeRefusal(capableShim, capableAgent))
+	})
+
+	t.Run("legacy_shim_rejected_with_rebuild_guidance", func(t *testing.T) {
+		msg := rootfsResizeRefusal(oldShim, capableAgent)
+		require.Contains(t, msg, "cube-shim")
+		require.Contains(t, msg, capability.CapRootfsResize)
+		require.Contains(t, msg, "rebuild")
+	})
+
+	t.Run("legacy_agent_rejected_with_rebuild_guidance", func(t *testing.T) {
+		msg := rootfsResizeRefusal(capableShim, oldAgent)
+		require.Contains(t, msg, "cube-agent")
+		require.Contains(t, msg, capability.CapGuestFSResize)
+		require.Contains(t, msg, "rebuild")
+	})
+
+	t.Run("unknown_components_fail_closed", func(t *testing.T) {
+		require.Contains(t, rootfsResizeRefusal(unknown, capableAgent), "cube-shim")
+		require.Contains(t, rootfsResizeRefusal(capableShim, unknown), "cube-agent")
+	})
+}
+
+func TestStorageInfoNeedsRootfsResize(t *testing.T) {
+	require.False(t, storageInfoNeedsRootfsResize(nil))
+	require.False(t, storageInfoNeedsRootfsResize(&storage.StorageInfo{}))
+	require.False(t, storageInfoNeedsRootfsResize(&storage.StorageInfo{
+		Volumes: map[string]*storage.BackendFileInfo{
+			"cube_rootfs_rw": {Name: "cube_rootfs_rw", NeedResize: false},
+		},
+	}))
+	require.True(t, storageInfoNeedsRootfsResize(&storage.StorageInfo{
+		Volumes: map[string]*storage.BackendFileInfo{
+			"data":           {Name: "data", NeedResize: false},
+			"cube_rootfs_rw": {Name: "cube_rootfs_rw", NeedResize: true},
+		},
+	}))
+}
+
+func TestPreflightRootfsResizeCapabilities(t *testing.T) {
+	capableShimRoot := installShimArtifactForTest(t, "v0.9.0", map[string]uint32{
+		capability.CapRootfsResize: capability.LevelInitial,
+	})
+	capableShimBin := filepath.Join(capableShimRoot, "bin", "containerd-shim-cube-rs")
+
+	capableAgentRoot := t.TempDir()
+	agentCaps := fmt.Sprintf(`{"schema":1,"component":"cube-agent","version":"v0.9.0","capabilities":{%q:%d}}`,
+		capability.CapGuestFSResize, capability.LevelInitial)
+	require.NoError(t, os.WriteFile(filepath.Join(capableAgentRoot, capability.ArtifactFileName), []byte(agentCaps), 0o644))
+	capableAgentPath := filepath.Join(capableAgentRoot, "cube-agent.ext4")
+
+	oldShimRoot := installShimArtifactForTest(t, "v0.8.0", map[string]uint32{})
+	oldShimBin := filepath.Join(oldShimRoot, "bin", "containerd-shim-cube-rs")
+
+	l := &local{
+		config: &CubeConfig{
+			DefaultRuntimeName: "cube",
+			Runtimes: map[string]cubeconfig.Runtime{
+				"cube": {Type: "io.containerd.cube.v1", Path: capableShimBin},
+			},
+		},
+	}
+
+	t.Run("capable_components_skip_source_size_probe", func(t *testing.T) {
+		probed := false
+		opts := &workflow.CreateContext{
+			BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "sb-capable"},
+			ReqInfo:          &cubebox.RunCubeSandboxRequest{},
+			LocalRunTemplate: &templatetypes.LocalRunTemplate{
+				Componts: map[string]templatetypes.LocalComponent{
+					templatetypes.CubeComponentCubeShim:  {Component: templatetypes.MachineComponent{Path: capableShimBin}},
+					templatetypes.CubeComponentCubeAgent: {Component: templatetypes.MachineComponent{Path: capableAgentPath}},
+				},
+			},
+		}
+		err := l.preflightRootfsResizeCapabilities(context.Background(), opts, func() bool {
+			probed = true
+			return true
+		})
+		require.NoError(t, err)
+		require.False(t, probed)
+	})
+
+	t.Run("legacy_component_refuses_when_resize_needed_and_allows_when_not", func(t *testing.T) {
+		opts := &workflow.CreateContext{
+			BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "sb-legacy"},
+			ReqInfo:          &cubebox.RunCubeSandboxRequest{},
+			LocalRunTemplate: &templatetypes.LocalRunTemplate{
+				Componts: map[string]templatetypes.LocalComponent{
+					templatetypes.CubeComponentCubeShim:  {Component: templatetypes.MachineComponent{Path: oldShimBin}},
+					templatetypes.CubeComponentCubeAgent: {Component: templatetypes.MachineComponent{Path: capableAgentPath}},
+				},
+			},
+		}
+		err := l.preflightRootfsResizeCapabilities(context.Background(), opts, func() bool { return true })
+		require.Error(t, err)
+		require.True(t, ret.IsErrorCode(err, errorcode.ErrorCode_PreConditionFailed))
+		require.Contains(t, err.Error(), capability.CapRootfsResize)
+
+		err = l.preflightRootfsResizeCapabilities(context.Background(), opts, func() bool { return false })
+		require.NoError(t, err)
 	})
 }
 

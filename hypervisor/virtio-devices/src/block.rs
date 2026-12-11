@@ -638,6 +638,10 @@ pub struct Block {
     /// within `PAUSE_DRAIN_TIMEOUT`; checked by `pause()` after the
     /// pause barrier so the upper layer can abort the snapshot.
     drain_failed: Arc<AtomicBool>,
+    /// Set when a restored virtio-block backing file/volume is larger than the
+    /// capacity recorded in the snapshot. Cleared when `resume()` injects the
+    /// virtio config-change interrupt so the guest re-reads `config.capacity`.
+    pending_config_change: AtomicBool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -665,82 +669,116 @@ impl Block {
         exit_evt: EventFd,
         state: Option<BlockState>,
     ) -> io::Result<Self> {
-        let (disk_nsectors, avail_features, acked_features, config) = if let Some(state) = state {
-            debug!("Restoring virtio-block {}", id);
-            (
-                state.disk_nsectors,
-                state.avail_features,
-                state.acked_features,
-                state.config,
-            )
-        } else {
-            let disk_size = disk_image.size().map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("Failed getting disk size: {}", e),
+        let (disk_nsectors, avail_features, acked_features, config, pending_config_change) =
+            if let Some(state) = state {
+                debug!("Restoring virtio-block {}", id);
+                let disk_size = disk_image.size().map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("Failed getting restored disk size for {}: {}", id, e),
+                    )
+                })?;
+                if disk_size % SECTOR_SIZE != 0 {
+                    warn!(
+                        "Restored disk {} size {} is not a multiple of sector size {}; \
+                     the remainder will not be visible to the guest.",
+                        id, disk_size, SECTOR_SIZE
+                    );
+                }
+                let actual_nsectors = disk_size / SECTOR_SIZE;
+                if actual_nsectors < state.disk_nsectors {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "Restored disk {} size ({} sectors) is smaller than snapshot capacity ({} sectors)",
+                            id, actual_nsectors, state.disk_nsectors
+                        ),
+                    ));
+                }
+                let mut config = state.config;
+                let capacity_grown = actual_nsectors > state.disk_nsectors;
+                if capacity_grown {
+                    info!(
+                        "Restoring virtio-block {}: expanding capacity from {} to {} sectors",
+                        id, state.disk_nsectors, actual_nsectors
+                    );
+                    config.capacity = actual_nsectors;
+                }
+                (
+                    actual_nsectors,
+                    state.avail_features,
+                    state.acked_features,
+                    config,
+                    capacity_grown,
                 )
-            })?;
-            if disk_size % SECTOR_SIZE != 0 {
-                warn!(
-                    "Disk size {} is not a multiple of sector size {}; \
-                 the remainder will not be visible to the guest.",
-                    disk_size, SECTOR_SIZE
-                );
-            }
-
-            let mut avail_features = (1u64 << VIRTIO_F_VERSION_1)
-                | (1u64 << VIRTIO_BLK_F_FLUSH)
-                | (1u64 << VIRTIO_BLK_F_CONFIG_WCE)
-                | (1u64 << VIRTIO_BLK_F_BLK_SIZE)
-                | (1u64 << VIRTIO_BLK_F_TOPOLOGY)
-                | (1u64 << VIRTIO_BLK_F_SEG_MAX)
-                | (1u64 << VIRTIO_RING_F_EVENT_IDX)
-                | (1u64 << VIRTIO_RING_F_INDIRECT_DESC);
-
-            if iommu {
-                avail_features |= 1u64 << VIRTIO_F_IOMMU_PLATFORM;
-            }
-
-            if read_only {
-                avail_features |= 1u64 << VIRTIO_BLK_F_RO;
-            }
-
-            let topology = disk_image.topology();
-            info!("Disk topology: {:?}", topology);
-
-            let logical_block_size = if topology.logical_block_size > 512 {
-                topology.logical_block_size
             } else {
-                512
+                let disk_size = disk_image.size().map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("Failed getting disk size: {}", e),
+                    )
+                })?;
+                if disk_size % SECTOR_SIZE != 0 {
+                    warn!(
+                        "Disk size {} is not a multiple of sector size {}; \
+                 the remainder will not be visible to the guest.",
+                        disk_size, SECTOR_SIZE
+                    );
+                }
+
+                let mut avail_features = (1u64 << VIRTIO_F_VERSION_1)
+                    | (1u64 << VIRTIO_BLK_F_FLUSH)
+                    | (1u64 << VIRTIO_BLK_F_CONFIG_WCE)
+                    | (1u64 << VIRTIO_BLK_F_BLK_SIZE)
+                    | (1u64 << VIRTIO_BLK_F_TOPOLOGY)
+                    | (1u64 << VIRTIO_BLK_F_SEG_MAX)
+                    | (1u64 << VIRTIO_RING_F_EVENT_IDX)
+                    | (1u64 << VIRTIO_RING_F_INDIRECT_DESC);
+
+                if iommu {
+                    avail_features |= 1u64 << VIRTIO_F_IOMMU_PLATFORM;
+                }
+
+                if read_only {
+                    avail_features |= 1u64 << VIRTIO_BLK_F_RO;
+                }
+
+                let topology = disk_image.topology();
+                info!("Disk topology: {:?}", topology);
+
+                let logical_block_size = if topology.logical_block_size > 512 {
+                    topology.logical_block_size
+                } else {
+                    512
+                };
+
+                // Calculate the exponent that maps physical block to logical block
+                let mut physical_block_exp = 0;
+                let mut size = logical_block_size;
+                while size < topology.physical_block_size {
+                    physical_block_exp += 1;
+                    size <<= 1;
+                }
+
+                let disk_nsectors = disk_size / SECTOR_SIZE;
+                let mut config = VirtioBlockConfig {
+                    capacity: disk_nsectors,
+                    writeback: 1,
+                    blk_size: topology.logical_block_size as u32,
+                    physical_block_exp,
+                    min_io_size: (topology.minimum_io_size / logical_block_size) as u16,
+                    opt_io_size: (topology.optimal_io_size / logical_block_size) as u32,
+                    seg_max: (queue_size - MINIMUM_BLOCK_QUEUE_SIZE) as u32,
+                    ..Default::default()
+                };
+
+                if num_queues > 1 {
+                    avail_features |= 1u64 << VIRTIO_BLK_F_MQ;
+                    config.num_queues = num_queues as u16;
+                }
+
+                (disk_nsectors, avail_features, 0, config, false)
             };
-
-            // Calculate the exponent that maps physical block to logical block
-            let mut physical_block_exp = 0;
-            let mut size = logical_block_size;
-            while size < topology.physical_block_size {
-                physical_block_exp += 1;
-                size <<= 1;
-            }
-
-            let disk_nsectors = disk_size / SECTOR_SIZE;
-            let mut config = VirtioBlockConfig {
-                capacity: disk_nsectors,
-                writeback: 1,
-                blk_size: topology.logical_block_size as u32,
-                physical_block_exp,
-                min_io_size: (topology.minimum_io_size / logical_block_size) as u16,
-                opt_io_size: (topology.optimal_io_size / logical_block_size) as u32,
-                seg_max: (queue_size - MINIMUM_BLOCK_QUEUE_SIZE) as u32,
-                ..Default::default()
-            };
-
-            if num_queues > 1 {
-                avail_features |= 1u64 << VIRTIO_BLK_F_MQ;
-                config.num_queues = num_queues as u16;
-            }
-
-            (disk_nsectors, avail_features, 0, config)
-        };
 
         Ok(Block {
             common: VirtioCommon {
@@ -764,6 +802,7 @@ impl Block {
             exit_evt,
             read_only,
             drain_failed: Arc::new(AtomicBool::new(false)),
+            pending_config_change: AtomicBool::new(pending_config_change),
         })
     }
 
@@ -988,7 +1027,31 @@ impl Pausable for Block {
     }
 
     fn resume(&mut self) -> result::Result<(), MigratableError> {
-        self.common.resume()
+        self.common.resume()?;
+        if self.pending_config_change.load(Ordering::Acquire) {
+            if let Some(interrupt_cb) = self.common.interrupt_cb.as_ref() {
+                info!(
+                    "Notifying guest of virtio-block {} capacity change ({} sectors)",
+                    self.id, self.disk_nsectors
+                );
+                interrupt_cb
+                    .trigger(VirtioInterruptType::Config)
+                    .map_err(|e| {
+                        MigratableError::Resume(anyhow!(
+                            "Failed triggering config change interrupt for virtio-block {}: {}",
+                            self.id,
+                            e
+                        ))
+                    })?;
+                self.pending_config_change.store(false, Ordering::Release);
+            } else {
+                warn!(
+                    "Deferring virtio-block {} capacity change notification: interrupt callback not ready",
+                    self.id
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1055,5 +1118,160 @@ mod tests {
             async_completion_status_and_used_len(RequestType::Out, 256, 512),
             (VIRTIO_BLK_S_IOERR, 1)
         );
+    }
+
+    struct MockDiskFile {
+        size_bytes: u64,
+    }
+
+    impl DiskFile for MockDiskFile {
+        fn size(&mut self) -> block_util::async_io::DiskFileResult<u64> {
+            Ok(self.size_bytes)
+        }
+
+        fn new_async_io(
+            &self,
+            _ring_depth: u32,
+        ) -> block_util::async_io::DiskFileResult<Box<dyn AsyncIo>> {
+            unreachable!("new_async_io is not called in Block::new/resume unit tests")
+        }
+    }
+
+    struct RecordingInterrupt {
+        config_triggers: AtomicU64,
+    }
+
+    impl VirtioInterrupt for RecordingInterrupt {
+        fn trigger(
+            &self,
+            int_type: VirtioInterruptType,
+        ) -> std::result::Result<(), std::io::Error> {
+            if matches!(int_type, VirtioInterruptType::Config) {
+                self.config_triggers.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    fn restored_block(saved_sectors: u64, actual_bytes: u64) -> io::Result<Block> {
+        let state = BlockState {
+            disk_path: "/tmp/test-disk.img".to_string(),
+            disk_nsectors: saved_sectors,
+            avail_features: 1u64 << VIRTIO_F_VERSION_1,
+            acked_features: 1u64 << VIRTIO_F_VERSION_1,
+            config: VirtioBlockConfig {
+                capacity: saved_sectors,
+                ..Default::default()
+            },
+        };
+        Block::new(
+            "disk0".to_string(),
+            Box::new(MockDiskFile {
+                size_bytes: actual_bytes,
+            }),
+            PathBuf::from("/tmp/test-disk.img"),
+            false,
+            false,
+            1,
+            128,
+            SeccompAction::Allow,
+            None,
+            EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            Some(state),
+        )
+    }
+
+    #[test]
+    fn test_restore_expanded_disk_updates_capacity_and_notifies_on_resume() {
+        let saved_sectors = 4096;
+        let expanded_sectors = 8192;
+        let mut block = restored_block(saved_sectors, expanded_sectors * SECTOR_SIZE).unwrap();
+        let cap = block.config.capacity;
+        assert_eq!(block.disk_nsectors, expanded_sectors);
+        assert_eq!(cap, expanded_sectors);
+        assert!(block.pending_config_change.load(Ordering::Acquire));
+
+        let intr = Arc::new(RecordingInterrupt {
+            config_triggers: AtomicU64::new(0),
+        });
+        block.common.interrupt_cb = Some(intr.clone());
+        block.resume().unwrap();
+        assert_eq!(intr.config_triggers.load(Ordering::SeqCst), 1);
+        assert!(!block.pending_config_change.load(Ordering::Acquire));
+
+        // Subsequent resume must not re-fire config change interrupt.
+        block.resume().unwrap();
+        assert_eq!(intr.config_triggers.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_restore_same_size_disk_does_not_notify_config_change() {
+        let saved_sectors = 4096;
+        let mut block = restored_block(saved_sectors, saved_sectors * SECTOR_SIZE).unwrap();
+        let cap = block.config.capacity;
+        assert_eq!(block.disk_nsectors, saved_sectors);
+        assert_eq!(cap, saved_sectors);
+        assert!(!block.pending_config_change.load(Ordering::Acquire));
+
+        let intr = Arc::new(RecordingInterrupt {
+            config_triggers: AtomicU64::new(0),
+        });
+        block.common.interrupt_cb = Some(intr.clone());
+        block.resume().unwrap();
+        assert_eq!(intr.config_triggers.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_restore_shrunk_disk_is_rejected() {
+        let err = match restored_block(4096, 2048 * SECTOR_SIZE) {
+            Ok(_) => panic!("shrunk restored disk must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("smaller than snapshot capacity"));
+    }
+
+    struct FailingInterrupt {
+        fail: AtomicBool,
+        config_triggers: AtomicU64,
+    }
+
+    impl VirtioInterrupt for FailingInterrupt {
+        fn trigger(
+            &self,
+            int_type: VirtioInterruptType,
+        ) -> std::result::Result<(), std::io::Error> {
+            if matches!(int_type, VirtioInterruptType::Config) {
+                if self.fail.load(Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::Other, "injected irq error"));
+                }
+                self.config_triggers.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_restore_expanded_disk_preserves_pending_flag_until_irq_succeeds() {
+        let mut block = restored_block(4096, 8192 * SECTOR_SIZE).unwrap();
+        assert!(block.pending_config_change.load(Ordering::Acquire));
+
+        // Missing interrupt_cb must not drop pending_config_change.
+        block.resume().unwrap();
+        assert!(block.pending_config_change.load(Ordering::Acquire));
+
+        // Failed trigger must not drop pending_config_change, so retry succeeds.
+        let intr = Arc::new(FailingInterrupt {
+            fail: AtomicBool::new(true),
+            config_triggers: AtomicU64::new(0),
+        });
+        block.common.interrupt_cb = Some(intr.clone());
+        assert!(block.resume().is_err());
+        assert!(block.pending_config_change.load(Ordering::Acquire));
+
+        intr.fail.store(false, Ordering::Release);
+        block.resume().unwrap();
+        assert_eq!(intr.config_triggers.load(Ordering::SeqCst), 1);
+        assert!(!block.pending_config_change.load(Ordering::Acquire));
     }
 }

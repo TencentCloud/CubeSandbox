@@ -97,10 +97,7 @@ type CreateCubeSandboxReq struct {
 	RuntimeHandler string `json:"runtime_handler,omitempty"`
 	Namespace      string `json:"namespace,omitempty"`
 
-	// AutoPause asks CubeMaster (via the lifecycle subsystem) to publish this
-	// sandbox to the auto-pause registry: once the proxy reports it has been
-	// idle for `Timeout` seconds the sidecar will pause it. Default false
-	// preserves the historical "never pause" behavior.
+	// AutoPause selects pause instead of kill when the node confirms idle expiry.
 	AutoPause bool `json:"auto_pause,omitempty"`
 
 	// AutoResume signals that an incoming request hitting a paused sandbox
@@ -111,6 +108,11 @@ type CreateCubeSandboxReq struct {
 	// Resources optionally overrides the template's CPU and/or memory within
 	// the template's [boot, max] hotplug bounds.
 	Resources *Resource `json:"resources,omitempty"`
+
+	// RootfsSize optionally expands the sandbox's private writable rootfs
+	// (Kubernetes quantity syntax in 512Mi steps, up to 1Pi, e.g. "2560Mi", "4Gi")
+	// above the template/snapshot baseline.
+	RootfsSize string `json:"rootfs_size,omitempty"`
 }
 
 func (r *CreateCubeSandboxReq) UnmarshalJSON(data []byte) error {
@@ -620,6 +622,7 @@ type SandboxBriefData struct {
 	MemoryMB        int32              `json:"memory_mb,omitempty"`
 	CPUMilli        int32              `json:"cpu_milli,omitempty"`
 	MemoryMiB       int32              `json:"memory_mib,omitempty"`
+	DiskSizeMB      int32              `json:"disk_size_mb,omitempty"`
 	Annotations     map[string]string  `json:"annotations,omitempty"`
 	Labels          map[string]string  `json:"labels,omitempty"`
 	NameSpace       string             `json:"namespace,omitempty"`
@@ -672,6 +675,10 @@ type SandboxData struct {
 	HostIP                 string            `json:"host_ip,omitempty"`
 	SandboxIP              string            `json:"sandbox_ip,omitempty"`
 	TemplateID             string            `json:"template_id,omitempty"`
+	Backend                string            `json:"backend,omitempty"`
+	PauseSnapshotID        string            `json:"pause_snapshot_id,omitempty"`
+	RemoteStatus           string            `json:"remote_status,omitempty"`
+	DiskSizeMB             int32             `json:"disk_size_mb,omitempty"`
 	Annotations            map[string]string `json:"annotations,omitempty"`
 	Labels                 map[string]string `json:"labels,omitempty"`
 	Containers             []*ContainerInfo  `json:"containers,omitempty"`
@@ -811,6 +818,10 @@ type CreateTemplateFromImageReq struct {
 	// See design/cube-egress-ca-bake.md.
 	WithCubeCA *bool `json:"with_cube_ca,omitempty"`
 
+	// WithCubeCAEnv defaults to true when CA baking is enabled. False keeps
+	// the baked CA but disables automatic application runtime trust variables.
+	WithCubeCAEnv *bool `json:"with_cube_ca_env,omitempty"`
+
 	// EnableIvshmem controls whether the template build sandbox should boot
 	// with ivshmem enabled so the captured snapshot already contains the
 	// device topology.
@@ -886,6 +897,10 @@ type TemplateImageJobInfo struct {
 	PullTotalLayers         int32               `json:"pull_total_layers,omitempty"`
 	PullCompletedLayers     int32               `json:"pull_completed_layers,omitempty"`
 	PullSpeedBPS            int64               `json:"pull_speed_bps,omitempty"`
+	BuildStep               string              `json:"build_step,omitempty"`
+	BuildStepUnit           string              `json:"build_step_unit,omitempty"`
+	BuildStepDone           int64               `json:"build_step_done,omitempty"`
+	BuildStepTotal          int64               `json:"build_step_total,omitempty"`
 	Artifact                *RootfsArtifactInfo `json:"artifact,omitempty"`
 	Template                *Res                `json:"template,omitempty"`
 }
@@ -958,9 +973,14 @@ type UpdateRequest struct {
 	// window from now. Values below -1 are rejected. Immediate expiry is
 	// set_timeout(0) only. See docs/guide/lifecycle.md — Timeout semantics (canonical).
 	Timeout *int `json:"timeout,omitempty"`
+	// Only Connect requests a minimum window; a direct Resume can replace it.
+	MinimumRemaining bool `json:"minimum_remaining,omitempty"`
 	// Backend is the CoW store (xfs｜s3) forwarded to Cubelet as
 	// cube.master.storage.backend. Empty means xfs.
 	Backend string `json:"backend,omitempty"`
+	// DistributionScope optionally constrains which compute node IDs or host IPs
+	// may host the sandbox when resuming from a pause snapshot.
+	DistributionScope []string `json:"distribution_scope,omitempty"`
 }
 
 // UpdateNetworkRequest is the wire shape for POST /cube/sandbox/network. The
@@ -980,6 +1000,25 @@ type UpdateNetworkRes struct {
 	Ret       *Ret   `json:"ret,omitempty"`
 }
 
+// AttachVolumeRequest is the wire shape for POST /cube/sandbox/volume/attach.
+// VolumeID is an existing plugin volume. The mount is recorded into the
+// sandbox's cold-start spec after the node accepts it.
+type AttachVolumeRequest struct {
+	RequestID     string `json:"requestID"`
+	SandboxID     string `json:"sandboxID"`
+	InstanceType  string `json:"instanceType"`
+	VolumeID      string `json:"volumeID"`
+	ContainerPath string `json:"containerPath"`
+	ReadOnly      bool   `json:"readonly"`
+}
+
+// AttachVolumeRes is the master-side response for /cube/sandbox/volume/attach.
+type AttachVolumeRes struct {
+	RequestID string `json:"requestID,omitempty"`
+	SandboxID string `json:"sandboxID,omitempty"`
+	Ret       *Ret   `json:"ret,omitempty"`
+}
+
 // SetTimeoutRequest is the wire shape for POST /cube/sandbox/timeout.
 // Mirrors CubeAPI's SandboxTimeoutRequest field-for-field. `timeout` is the
 // new idle TTL in seconds counted from "now": the master refreshes the
@@ -994,6 +1033,8 @@ type SetTimeoutRequest struct {
 	SandboxID    string `json:"sandboxID"`
 	InstanceType string `json:"instanceType"`
 	Timeout      int32  `json:"timeout"`
+	// MinimumRemaining is the internal Connect contract, not set_timeout.
+	MinimumRemaining bool `json:"minimum_remaining,omitempty"`
 }
 
 // SetTimeoutRes is the master-side response for /cube/sandbox/timeout.

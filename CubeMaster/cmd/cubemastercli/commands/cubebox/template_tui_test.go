@@ -10,6 +10,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/urfave/cli"
 )
@@ -22,8 +23,8 @@ func TestHumanBytes(t *testing.T) {
 		3 * 1024 * 1024 * 1024: "3.0GiB",
 	}
 	for in, want := range cases {
-		if got := humanBytes(in); got != want {
-			t.Fatalf("humanBytes(%d)=%q want %q", in, got, want)
+		if got := utils.HumanBytes(in); got != want {
+			t.Fatalf("HumanBytes(%d)=%q want %q", in, got, want)
 		}
 	}
 }

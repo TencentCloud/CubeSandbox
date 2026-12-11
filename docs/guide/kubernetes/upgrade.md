@@ -14,7 +14,12 @@ CubeSandbox control-plane services run as stateless Deployments and roll with st
 - **Upgrading from `v0.8.0` or earlier to `v0.9.0`**: Compute workloads moved from legacy DaemonSets to per-node StatefulSets, so existing sandboxes on old nodes cannot be preserved across the upgrade. See [Migrating from legacy DaemonSets (`v0.8.0` to `v0.9.0`)](#migrating-from-legacy-daemonsets) first.
 - If your upgrade includes database schema changes (especially upgrading PostgreSQL from `v0.8.0` or earlier), review [Database and version migration notes](#database-and-version-migration-notes) first.
 - Change only the image `tag` keys you intend to bump in `runtime-values.yaml`. See [Workload boundaries and recreate rules](#workload-boundaries-and-recreate-rules) to check which workload each image targets.
+- This release enables Cubestor by default. A cluster that had it off must set `cubeCubestor.enabled: false` to upgrade without turning it on.
 :::
+
+**Crossing the lifecycle coordinator change is not a rolling upgrade.** Fence lifecycle writes and ingress wake requests. Drain work accepted by the old coordinator and suspend any automation that could recreate it. Then delete its Deployment using foreground propagation and wait for all of its ReplicaSets and Pods to disappear. Scaling the Deployment to zero is not enough.
+
+The chart checks for these resources by release instance and component labels in the target namespace. It does not delete them or check other releases or namespaces. Use `helm upgrade --dry-run=server` with your release, chart and namespace to run the live check; `helm template` cannot do this. Upgrade `cube-master` before `cube-api`; when upgrading directly from `v0.8.0` (before route dial-field stripping on pause), manually `resume` or `connect` pre-existing paused sandboxes if you rely on traffic wake. Rollback requires the reverse handoff and matching control-plane, node, proxy, chart and configuration versions; `helm rollback` alone is not enough. Follow [Sandbox lifecycle](../lifecycle.md) before the steps below.
 
 ---
 
@@ -68,12 +73,12 @@ Update the target image `tag` values in your local `runtime-values.yaml` (the sa
 ```yaml
 images:
   cubelet:
-    tag: v0.8.0
+    tag: v0.9.0
   # Add control-plane or toolchain tags only if upgrading them together, e.g.:
   # master:
-  #   tag: v0.8.0
+  #   tag: v0.9.0
   # cubeShim:
-  #   tag: v0.8.0
+  #   tag: v0.9.0
 ```
 
 Keep batch filters out of `runtime-values.yaml`. Put this release's scope in a separate file, for example `rollout-green.yaml`:
@@ -151,14 +156,14 @@ If you detect an issue during green-batch verification, the blue batch remains c
 
 ### Pause snapshot upload policy
 
-The default (`uploadPolicy: local`) fits most clusters: Big Pod upgrades resume locally without restarting storage Pods, while upgrading an independent storage workload (such as JuiceFS) waits for its pause snapshots to finish uploading first.
+The default (`uploadPolicy: local`) fits most clusters: Big Pod upgrades resume locally without restarting storage Pods, while upgrading an independent storage workload (JuiceFS or Cubestor) waits for its pause snapshots to finish uploading first.
 
 Set `uploadPolicy: upload` if you also want Big Pod upgrades to wait for remote pause snapshots (for example, to preserve cross-node recovery):
 
 | What is being upgraded? | `local` (default) | `upload` |
 | --- | --- | --- |
 | Big Pod only | Resume locally without waiting for remote uploads (independent storage Pods stay running) | Wait for remote pause snapshots to upload before replacing the Big Pod |
-| Independent storage (e.g., JuiceFS) | Wait for pause snapshots on the storage being replaced to upload | Wait for all remote pause snapshots to upload before replacing storage |
+| Independent storage (JuiceFS / Cubestor) | Wait for pause snapshots on the storage being replaced to upload | Wait for all remote pause snapshots to upload before replacing storage |
 
 ```yaml
 nodeRollout:
@@ -175,7 +180,7 @@ nodeRollout:
 ::: tip Alternative: scaling in fresh nodes to replace old ones
 Use this approach only after [the first migration to unified compute workloads](#migrating-from-legacy-daemonsets) is complete.
 
-If your cluster has spare capacity and you prefer not to wait for existing nodes to drain before shifting traffic, you can also use `nodeRollout.enabled=false`: run `helm upgrade` with `nodeRollout.enabled=false` to freeze existing nodes and update the template → provision and label new compute nodes with `cube.tencent.com/cube-node=true` (they automatically join on the new template) → verify the new nodes, isolate the old ones, and unlabel/retire the old nodes once drained → re-enable `nodeRollout.enabled=true`.
+If your cluster has spare capacity and you prefer not to wait for existing nodes to drain before shifting traffic, you can also use `nodeRollout.enabled=false`: run `helm upgrade` with `nodeRollout.enabled=false` to freeze existing nodes and update the template → provision and label new compute nodes with `cube.tencent.com/cube-node=true` (include `allow-pvm-bootstrap=true` in the same command if the node needs PVM) → verify the new nodes, isolate the old ones, and unlabel/retire the old nodes once drained → re-enable `nodeRollout.enabled=true`.
 :::
 
 ---
@@ -210,11 +215,12 @@ The Operator manages the following per-node workloads. For routine releases, **c
 | Component to upgrade | Workload | Values image key | Recreates Big Pod? |
 | --- | --- | --- | --- |
 | `cubelet` (includes embedded network runtime) | **Big Pod** (`cube-node` StatefulSet) | `images.cubelet` | **Yes** |
-| `wait-node-prep` init / Bootstrap ready marker | **Big Pod** / **Bootstrap** / **JuiceFS** | `images.waitNodePrep` | **Yes** |
+| `wait-node-prep` init / Bootstrap ready marker | **Big Pod** / **Bootstrap** / **JuiceFS** / **Cubestor** | `images.waitNodePrep` | **Yes** |
 | shim / kernel / guest artifacts / sandbox agent disk | **Installer** (`cube-node-installer`) | `images.cubeShim`, `images.cubeKernel`, `images.cubeGuest`, `images.cubeAgent` | No |
 | node-init / node preflight logic | **Bootstrap** (`cube-node-bootstrap`) | `images.nodeInit` | No |
 | PVM host kernel-swap scripts | **PVM** (`cube-node-pvm`) | `images.pvmHostBootstrap` | No (node may reboot on policy changes) |
 | Node-local JuiceFS mount | **JuiceFS** (`cube-juicefs`) | `images.juicefs` | Only if the Big Pod template also changes; both share one pause/resume cycle |
+| Node-local Cubestor mount & daemon | **Cubestor** (`cube-cubestor`) | `images.cubestord`, `images.juicefs` | Only if the Big Pod template also changes; both share one pause/resume cycle |
 | Node telemetry | **Node Collector** (`node-otelcol`) | `observability.otelCollector.image` | No |
 
 ### Other changes that recreate the Big Pod
@@ -234,7 +240,7 @@ The sections below cover infrequent infrastructure changes, recovery procedures,
 
 ### Restarting a compute workload
 
-To restart a node's Big Pod or JuiceFS without rolling out template changes, delete its Pod normally (one node at a time, waiting for the replacement to become Ready and sandboxes to recover before proceeding):
+To restart a node's Big Pod, JuiceFS, or Cubestor workload without rolling out template changes, delete its Pod normally (one node at a time, waiting for the replacement to become Ready and sandboxes to recover before proceeding):
 
 ```bash
 kubectl -n cube-system delete pod <pod-name>
@@ -247,11 +253,11 @@ The Operator pauses running sandboxes and resumes them once the replacement Pod 
 
 ### Upgrading the PVM host kernel on existing nodes
 
-Routine `helm upgrade` does **not** upgrade the host kernel or reboot nodes that already run a PVM kernel (only newly added non-PVM nodes install the kernel and reboot automatically).
+Routine `helm upgrade` does **not** upgrade the host kernel or reboot nodes that already run a PVM kernel (only newly added PVM nodes install the kernel and reboot automatically).
 
 To upgrade existing PVM nodes during a maintenance window, roll them out one node or batch at a time:
 
-1. Isolate the target node and drain running sandboxes: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`.
+1. Isolate the target node so it stops accepting new sandboxes: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`. The upgrade pauses existing sandboxes and waits for JuiceFS / Cubestor pause snapshots to finish uploading before reboot. Migrate or remove sandboxes first if you want a shorter window.
 2. Mark the node for maintenance so the upgrade is authorized to reboot it:
 
 ```bash
@@ -273,9 +279,13 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yam
 ### Retiring a compute node
 
 1. Isolate the node and stop new sandbox placement: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`.
-2. Drain existing sandboxes on the node. If JuiceFS is enabled, confirm there are no pending uploads in the node's local cache.
+2. Drain existing sandboxes on the node. If JuiceFS or Cubestor is enabled, confirm there are no pending uploads in the node's local cache.
 3. Remove the compute label: `kubectl label nodes <node> cube.tencent.com/cube-node-`.
 4. Confirm the Big Pod disappears (and on TKE, that its `VpcIPClaim` is removed), then run `cubeopscli node rm <node>`.
+
+::: tip Switching a non-PVM compute node to PVM
+In-place conversion of a running non-PVM compute node is not supported because sandbox templates use different guest kernels. Migrate sandboxes off the node and follow the retirement steps above, reinstall the OS, and rejoin the cluster with both `cube.tencent.com/cube-node=true` and `cube.tencent.com/allow-pvm-bootstrap=true` to run PVM bootstrap.
+:::
 
 ::: tip Permanently lost TKE nodes
 On TKE, if a Node is missing or stays `NotReady`, the Operator retains its `VpcIPClaim` and zero-replica StatefulSet. Confirm the old instance is stopped and its CNI attachment is gone before manually deleting the claim and StatefulSet.
@@ -303,19 +313,20 @@ Switching network modes is **not** a rolling upgrade, and **switching `hostNetwo
 
 Do not use the legacy host cleanup script for a mode switch (it deletes runtime data), and do not use cross-mode `helm rollback` or `--atomic`.
 
-### Changing JuiceFS enablement or storage configuration
+### Changing independent storage enablement or configuration
 
-Once enabled, image and mount-option changes follow `nodeRollout`. If the Big Pod also changes, the Operator updates it after the new mount is ready.
+Applies to `cubeJuiceFS` and `cubeCubestor`:
 
-To enable or disable JuiceFS on an existing release, drain compute nodes, use an unfiltered `nodeRollout`, and temporarily set `cubeJuiceFS.lifecycleChangeAck: true`. Before disabling it, remove all JuiceFS-backed sandboxes (including paused ones) and confirm there are no pending uploads in the node caches. Remove the acknowledgement after the upgrade.
+- **Routine rollouts**: Once enabled, changes to images, mount options, or Cubestor daemon settings follow `nodeRollout`; the Operator waits for pause snapshots on that storage backend to finish uploading before replacing the storage Pod. The Big Pod is recreated alongside storage only when its own template also changes (for example, changing `cubeCubestor.frontend.type` or `port`), sharing one pause/resume cycle.
+- **Enabling or disabling**: To enable or disable JuiceFS or Cubestor on an existing release, drain compute nodes first, use an unfiltered `nodeRollout`, and temporarily set `lifecycleChangeAck: true` (`cubeJuiceFS.lifecycleChangeAck` or `cubeCubestor.lifecycleChangeAck`). Before disabling, remove all sandboxes backed by that storage (including paused ones) and confirm there are no pending uploads. Remove the acknowledgement and run `helm upgrade` once more afterward to clear it without restarting workloads.
 
-**Do not switch the JuiceFS storage backend during a routine rolling upgrade.** Helm does not migrate data when you change the object storage, metadata backend, or volume name (`volumeName`), so switching directly can make existing sandboxes, snapshots, and templates inaccessible. Drain compute nodes and complete data migration separately before switching.
+**Do not switch the underlying storage backend during a routine rolling upgrade.** Helm does not migrate data when you change the object storage, metadata backend, or volume name (`volumeName`), so switching directly can make existing sandboxes, snapshots, and templates inaccessible. Drain compute nodes and complete data migration separately before switching.
 
 ### Changing PVM kernel pattern / boot args (will reboot)
 
 Routine bumps of only `images.pvmHostBootstrap` with a matching fingerprint generally do **not** reapply the `pvm-not-ready` gate or reboot nodes.
 
-When changing `bootstrap.pvmHostKernel.bootArgs` or the kernel pattern, select the PVM nodes with `nodeRollout`, drain their sandboxes, and apply a maintenance gate (`value=maintenance`) before `helm upgrade`. The PVM phase can reboot nodes and does not preserve their running sandboxes:
+When changing `bootstrap.pvmHostKernel.bootArgs` or the kernel pattern, select the PVM nodes with `nodeRollout`, drain their sandboxes, and apply a maintenance gate (`value=maintenance`) before `helm upgrade`. The PVM phase can reboot nodes and does not preserve their running sandboxes. If the old and new PVM kernels use different naming series, first widen `desiredKernelPattern` so it matches both the current and target kernels (for example `cubesandbox\.\(oc9\|oc10\|pvm\.host\)`), and narrow it only after every PVM node has finished the batched upgrade:
 
 ```bash
 # 1. Confirm CNI and kube-proxy tolerate this NoSchedule taint

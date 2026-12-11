@@ -11,7 +11,7 @@
 - 完整下线 / 重启整机栈的姿势
 
 ::: tip 适用范围
-本页对应**新版（systemd 托管）的一键安装包**。如果你的机器上还能看到 `up-with-deps.sh` / `down-with-deps.sh` 这类脚本作为日常入口，那是 pre-systemd 老版本，重新执行最新一键安装包即可平滑升级（安装器内置了对老部署的接管逻辑）。
+本页对应 **systemd 托管的一键安装包**。从含旧生命周期服务的集群升级前，请按[生命周期交接要求](./lifecycle.md)排空已受理操作、阻止旧服务自动拉起，并准备各角色的独立凭据。只重新执行安装器并不能安全完成交接。
 :::
 
 ## TL;DR 一分钟备忘
@@ -71,7 +71,6 @@ Target 通过 `Wants=` 列出自己要拉起的 service；service 通过 `PartOf
 | `cube-sandbox-cube-templatecenter.service` | 宿主机进程 | `8090` | control | mysql, redis, minio, cubemaster |
 | `cube-sandbox-cubelet.service` | 宿主机进程 | `9999`（gRPC）、HTTP 诊断接口 | control / compute | 内置 network runtime + `/data/cubelet`（XFS） |
 | `cube-sandbox-ops-agent.service` | 宿主机进程 | `8890`（0.0.0.0） | control / compute | cubelet（`After`） |
-| `cube-sandbox-cube-lifecycle-manager.service` | Docker 容器 | —（worker，经 Redis 发现） | control | docker, redis |
 | `cube-sandbox-cube-proxy.service` | Docker 容器 | `443`（TLS）/ `80` / `9090`（gRPC） | control | docker, redis |
 | `cube-sandbox-coredns.service` | Docker 容器 | `127.0.0.54:53` 或 `169.254.254.53:53` | control | docker |
 | `cube-sandbox-dns.service` | oneshot（无常驻进程） | — | control | coredns（`BindsTo`）|
@@ -88,7 +87,6 @@ docker.service
    ├─ mysql.service ──┐
    ├─ redis.service ──┼─ cubemaster.service ─ cube-api.service ─ webui.service
    │                  ├─ cube-proxy.service
-   │                  ├─ cube-lifecycle-manager.service
    ├─ minio.service ──┼─ cubeops.service
    │                  └─ cube-templatecenter.service
    └─ coredns.service ─ dns.service（oneshot，BindsTo coredns）
@@ -290,6 +288,7 @@ CubeSandbox 有多种日志来源，其中也包括各组件自己的容器内�
 | CubeAPI | `/data/log/CubeAPI/` | `cube-api-YYYY-MM-DD.log`（按天滚动） |
 | CubeShim | `/data/log/CubeShim/` | `cube-shim-req.log`、`cube-shim-stat.log` |
 | Hypervisor (VMM) | `/data/log/CubeVmm/` | `vmm.log`（每次创建沙箱都会写 VMM 日志）|
+| cubestord | `/data/log/cubestor/` | `cubestord.log`（Cubestor 存储数据面；小时轮转，见下文）|
 | cube-proxy | `/data/log/cube-proxy/` | `error.log`、`access.log`（见下文）|
 
 常用命令：
@@ -330,6 +329,8 @@ Kubernetes / Helm 仍需手工安装：把下面的示例保存为 `/etc/logrota
 
 示例使用 `root root`，因为随附的一键部署 systemd 服务以 root 运行。如果 CubeShim 或 VMM 使用其他账号运行，请把 `su` 的 user/group 和 `create` 的 owner/group 都改成对应账号；否则 logrotate 无法切换身份，新建文件也可能无法被 reopen。
 示例中的 `0640` 只适用于 `logrotate` 创建的文件；CubeShim 和 VMM writer 本身仍遵循进程的 umask。
+
+`cubestord` 的日志 `/data/log/cubestor/cubestord.log` 使用**同一个**策略文件和定时器（追加在上面的路径列表里），因此轮转周期、保留份数、`rename` + `create` 方式都与 CubeShim/VMM 一致。它虽然也长期持有 append 描述符，但和 VMM 不同，会每秒检查一次路径的 inode：宿主机完成 `rename` + `create` 后，下一次写入即落到新文件，因此不需要信号触发 reopen，同样**不能使用 `copytruncate`**（否则会从截断前的偏移继续写，留下前段空洞）。该路径由 `cubestor.conf` 的 `log-file` 决定；一键部署在 `ONE_CLICK_ENABLE_CUBESTOR=1` 时随其它组件一起创建目录，若手工改动 `log-file`，需要同步修改策略文件里的对应路径。
 
 ### S3lvol 日志轮转
 
@@ -538,7 +539,7 @@ sudo ss -lntp 'sport = :3000'
 | `mysql` / `redis` / `minio` | ✅ | — |
 | `cubemaster` | ✅ | — |
 | `cube-api` | ✅ | — |
-| `cubeops` / `cube-templatecenter` / `cube-lifecycle-manager` | ✅ | — |
+| `cubeops` / `cube-templatecenter` | ✅ | — |
 | `webui` | ✅ | — |
 | `cube-proxy` / `coredns` / `dns` | ✅ | — |
 | `cubelet` | ✅ | ✅ |

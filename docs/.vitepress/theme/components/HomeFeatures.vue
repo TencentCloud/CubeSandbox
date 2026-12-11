@@ -61,10 +61,10 @@ const benchmarkMetrics = computed(() => isZh.value ? [
 
 const headerData = computed(() => isZh.value ? {
   title: '专为 AI Agent 构建的下一代虚拟化沙箱底座',
-  description: '从内核级 MicroVM 硬件隔离到百毫秒级内存写时复制分叉，以确定性安全与极低资源开销支撑海量自主智能体并发执行。'
+  description: '从内核级 MicroVM 硬件隔离、百毫秒级内存写时复制分叉，到 Cubestor 跨机存储、资源动态扩容与 K8s 灰度运维，支撑大规模自主智能体稳定并发执行。'
 } : {
   title: 'Next-Gen Virtualized Sandbox Infrastructure for AI Agents',
-  description: 'From hardware-isolated MicroVM kernels to sub-100ms Copy-on-Write memory forks, engineered for deterministic, multi-tenant agent execution.'
+  description: 'From hardware-isolated MicroVM kernels and sub-100ms CoW memory forks to Cubestor cross-node storage, dynamic resource scale-up, and canary Kubernetes rollouts for production agent execution.'
 })
 
 const features = computed(() => isZh.value ? [
@@ -107,7 +107,7 @@ const features = computed(() => isZh.value ? [
     category: 'SYS_NET // EBPF_L7_GATEWAY',
     metric: 'FILTER: TC_EGRESS // SECRET_SHIELD',
     title: 'eBPF 内核网络与安全凭据代理',
-    summary: '内核层挂载 eBPF 探针执行沙箱间无损硬隔离；内置 L7 安全反向代理支持精细化域名/路径鉴权与凭据动态注入，API 密钥全程对沙箱内执行代码物理不可见。',
+    summary: '内核层挂载 eBPF 探针执行沙箱间无损硬隔离；内置 L7 安全反向代理支持精细化域名/路径/端口鉴权与凭据动态注入，API 密钥全程对沙箱内执行代码物理不可见。',
     link: '/zh/guide/network-policy',
     action: '查看网络安全策略',
     spanClass: 'grid-span-4'
@@ -115,50 +115,83 @@ const features = computed(() => isZh.value ? [
   {
     id: 'density',
     index: '05',
-    category: 'SYS_DENSITY // MEMORY_COW',
-    metric: 'DENSITY: 1000+',
-    title: 'MB 级超低开销与高密度驻留',
-    summary: '通过内核空间共享与写时复制技术将单个沙箱内存开销压缩至 MB 级。单台物理机可高密度稳定运行数千个沙箱实例，搭配自动挂起唤醒实现极致资源利用。',
-    link: '/zh/blog/posts/2026-10-28-cubebench-073',
-    action: '查看性能基准测试报告',
+    category: 'SYS_DENSITY // DAMON_COW',
+    metric: 'DENSITY: 1000+ // RECLAIM',
+    title: 'MB 级超低开销与主动内存回收',
+    summary: '通过内核写时复制与 Linux DAMON 主动闲置内存回收，将单沙箱常驻内存开销压至 MB 级并及时归还峰值后闲置页，单台物理机可高密度运行数千沙箱实例。',
+    link: '/zh/guide/memory-reclaim',
+    action: '查看内存回收与密度优化',
+    spanClass: 'grid-span-4'
+  },
+  {
+    id: 'cubestor',
+    index: '06',
+    category: 'SYS_STORAGE // CUBESTOR_HYBRID',
+    metric: 'LOCAL_IO: 175ms // CROSS_NODE',
+    title: '全新分层存储引擎 Cubestor',
+    summary: '本地 XFS 承接运行时热读写（模板启动 189ms、本机恢复 175ms），共享层按需拉取与块级增量同步实现跨机恢复与冷启动；紧凑块映射大幅节省空间并支持插件扩展。',
+    link: '/zh/architecture/cubestor-storage',
+    action: '查看 Cubestor 架构与基准',
     spanClass: 'grid-span-4'
   },
   {
     id: 'state',
-    index: '06',
+    index: '07',
     category: 'SYS_STATE // DELTA_TREE',
     metric: 'CHECKPOINT: DELTA_TREE',
     title: '多维状态时光机与分支回退',
-    summary: '毫秒级捕获沙箱运行时增量快照。支持任意检查点双向无损回退或分叉出多条平行探索分支，专为复杂智能体决策树验证与强化学习训练设计。',
+    summary: '毫秒级捕获沙箱运行时增量快照（支持全量与纯文件系统快照）。支持任意检查点无损回退或分叉出多条平行探索分支，专为决策树验证与强化学习训练设计。',
     link: '/zh/guide/snapshot-rollback-clone',
     action: '查看状态分叉原理',
+    spanClass: 'grid-span-4'
+  },
+  {
+    id: 'resize',
+    index: '08',
+    category: 'SYS_ELASTIC // SCALE_UP',
+    metric: 'SCALE_UP: CPU / RAM / ROOTFS',
+    title: '免重建模板的动态规格扩容',
+    summary: '无需为不同资源规格维护多份模板，创建沙箱时直接按需热插拔扩展 CPU 与内存并在线扩大 Rootfs，基于同一份预热快照弹性交付多档算力规格。',
+    link: '/zh/guide/dynamic-cpu-memory-resize',
+    action: '查看动态扩容指南',
+    spanClass: 'grid-span-4'
+  },
+  {
+    id: 'recovery',
+    index: '09',
+    category: 'SYS_HA // RECOVERY',
+    metric: 'HA: EVACUATE + AUTO',
+    title: '跨机器故障恢复与本地自愈',
+    summary: '计算节点故障或下线时可一键跨节点驱逐重建沙箱，宿主机重启后本地自动拉起，配合 NodeID 动态路由跟随与业务 Webhook 通知保障业务连续性。',
+    link: '/zh/guide/node-operations',
+    action: '查看节点故障处置',
+    spanClass: 'grid-span-3'
+  },
+  {
+    id: 'deploy',
+    index: '10',
+    category: 'SYS_INFRA // K8S_CANARY',
+    metric: 'ROLLOUT: BLUE_GREEN',
+    title: 'K8s 灰度升级与弹性集群编排',
+    summary: '支持通过标准 Helm 流程对计算节点执行分批蓝绿灰度升级与回滚，升级期间自动暂停恢复保护存量沙箱，Pod Network 部署避免与宿主机端口或 CNI 冲突。',
+    link: '/zh/guide/kubernetes/upgrade',
+    action: '查看 K8s 灰度升级指南',
     spanClass: 'grid-span-3'
   },
   {
     id: 'volume',
-    index: '07',
+    index: '11',
     category: 'SYS_STORAGE // VOLUME_BUS',
-    metric: 'STORAGE: DECOUPLED_MOUNT',
-    title: '解耦式 Volume 存储插件框架',
-    summary: '存储生命周期与沙箱运行时彻底解耦，内置 S3、JuiceFS、NFS、COS 等可插拔驱动插件，支持独立生命周期管理、按沙箱只读挂载与多沙箱协同读写。',
+    metric: 'STORAGE: HOTPLUG_MOUNT',
+    title: '解耦式 Volume 与运行中热挂载',
+    summary: '存储生命周期与沙箱解耦，支持向运行中沙箱动态挂载卷、SDK 经 S3 预签名直读绕开控制面，并内置 S3、JuiceFS、NFS、COS 等插件。',
     link: '/zh/guide/volume',
     action: '查看 Volume 使用',
     spanClass: 'grid-span-3'
   },
   {
-    id: 'deploy',
-    index: '08',
-    category: 'SYS_INFRA // MULTI_NODE',
-    metric: 'TOPOLOGY: MULTI_NODE',
-    title: '多机集群部署与弹性编排',
-    summary: '支持将单机沙箱平滑扩展为多机集群，通过控制节点（CubeMaster）集中调度与纳管分布式计算节点，兼顾高可用性与轻量运维。',
-    link: '/zh/guide/multi-node-deploy',
-    action: '查看多机集群部署',
-    spanClass: 'grid-span-3'
-  },
-  {
     id: 'arm',
-    index: '09',
+    index: '12',
     category: 'SYS_ARCH // AARCH64_NATIVE',
     metric: 'ISA: ARM64_FULL_STACK',
     title: 'ARM64 全栈原生指令支持',
@@ -207,7 +240,7 @@ const features = computed(() => isZh.value ? [
     category: 'SYS_NET // EBPF_L7_GATEWAY',
     metric: 'FILTER: TC_EGRESS // SECRET_SHIELD',
     title: 'eBPF Kernel Egress & L7 Credential Proxy',
-    summary: 'Kernel-level eBPF TC hooks enforce strict inter-sandbox isolation. Built-in L7 security reverse proxy manages route authorization and automatic credential injection without code exposure.',
+    summary: 'Kernel-level eBPF TC hooks enforce strict inter-sandbox isolation. Built-in L7 security reverse proxy manages domain/port/route authorization and automatic credential injection without code exposure.',
     link: '/guide/network-policy',
     action: 'Explore Network Security',
     spanClass: 'grid-span-4'
@@ -215,50 +248,83 @@ const features = computed(() => isZh.value ? [
   {
     id: 'density',
     index: '05',
-    category: 'SYS_DENSITY // MEMORY_COW',
-    metric: 'DENSITY: 1000+',
-    title: 'MB-level Footprint & Extreme Host Density',
-    summary: 'Through shared read-only kernel structures and memory pages, per-sandbox overhead drops to single-digit MBs, supporting thousands of resident instances with auto-sleep/resume.',
-    link: '/blog/posts/2026-10-28-cubebench-073',
-    action: 'Explore Performance Benchmarks',
+    category: 'SYS_DENSITY // DAMON_COW',
+    metric: 'DENSITY: 1000+ // RECLAIM',
+    title: 'MB-level Footprint & DAMON Reclaim',
+    summary: 'Shared CoW memory pages and Linux DAMON proactive cold-page reclaim compress per-sandbox memory overhead to single-digit MBs and reclaim idle post-peak RAM for thousands of instances per host.',
+    link: '/guide/memory-reclaim',
+    action: 'Explore Memory Reclaim',
+    spanClass: 'grid-span-4'
+  },
+  {
+    id: 'cubestor',
+    index: '06',
+    category: 'SYS_STORAGE // CUBESTOR_HYBRID',
+    metric: 'LOCAL_IO: 175ms // CROSS_NODE',
+    title: 'Cubestor Hybrid Storage Engine',
+    summary: 'Node-local XFS handles hot runtime I/O (189ms template start, 175ms local resume), while on-demand shared fetching and incremental block sync deliver fast cross-node restore with compact storage.',
+    link: '/architecture/cubestor-storage',
+    action: 'Explore Cubestor Architecture',
     spanClass: 'grid-span-4'
   },
   {
     id: 'state',
-    index: '06',
+    index: '07',
     category: 'SYS_STATE // DELTA_TREE',
     metric: 'CHECKPOINT: DELTA_TREE',
     title: 'State Time Machine & Tree Forking',
-    summary: 'Millisecond checkpoints capture point-in-time runtime deltas. Roll back seamlessly or fork divergent exploration paths for complex agent decision-tree validation.',
+    summary: 'Millisecond checkpoints capture full or filesystem-only runtime deltas. Roll back seamlessly or fork divergent exploration paths for complex agent decision-tree validation and RL.',
     link: '/guide/snapshot-rollback-clone',
     action: 'Explore State Branching',
+    spanClass: 'grid-span-4'
+  },
+  {
+    id: 'resize',
+    index: '08',
+    category: 'SYS_ELASTIC // SCALE_UP',
+    metric: 'SCALE_UP: CPU / RAM / ROOTFS',
+    title: 'Dynamic CPU, RAM & Rootfs Scale-Up',
+    summary: 'Scale up CPU and memory via hotplug and expand Rootfs online at sandbox creation without rebuilding templates — deliver higher compute tiers from a single warm snapshot.',
+    link: '/guide/dynamic-cpu-memory-resize',
+    action: 'Explore Dynamic Scale-Up',
+    spanClass: 'grid-span-4'
+  },
+  {
+    id: 'recovery',
+    index: '09',
+    category: 'SYS_HA // RECOVERY',
+    metric: 'HA: EVACUATE + AUTO',
+    title: 'Cross-Node Failover & Auto-Recovery',
+    summary: 'Evacuate and rebuild sandboxes onto healthy nodes on host failure, auto-recover local sandboxes after reboots, and keep traffic intact with NodeID dynamic routing and Webhooks.',
+    link: '/guide/node-operations',
+    action: 'Explore Fault Recovery',
+    spanClass: 'grid-span-3'
+  },
+  {
+    id: 'deploy',
+    index: '10',
+    category: 'SYS_INFRA // K8S_CANARY',
+    metric: 'ROLLOUT: BLUE_GREEN',
+    title: 'K8s Canary Upgrades & Cluster Ops',
+    summary: 'Roll out Kubernetes compute nodes in controlled blue-green canary batches via Helm with automatic pause-resume protection and Pod Network isolation to prevent host conflicts.',
+    link: '/guide/kubernetes/upgrade',
+    action: 'Explore K8s Canary Upgrade',
     spanClass: 'grid-span-3'
   },
   {
     id: 'volume',
-    index: '07',
+    index: '11',
     category: 'SYS_STORAGE // VOLUME_BUS',
-    metric: 'STORAGE: DECOUPLED_MOUNT',
-    title: 'Decoupled Volume Storage Framework',
-    summary: 'Storage lifecycles operate independently from sandbox instances. Pluggable drivers support S3, JuiceFS, NFS, and COS with per-sandbox read-only mounts and multi-sandbox sharing.',
+    metric: 'STORAGE: HOTPLUG_MOUNT',
+    title: 'Decoupled Volume & Live Hot-Attach',
+    summary: 'Attach volumes to running sandboxes dynamically, read directly via S3 presigned URLs bypassing the control plane, and plug in S3, JuiceFS, NFS, or COS drivers.',
     link: '/guide/volume',
     action: 'Explore Volumes',
     spanClass: 'grid-span-3'
   },
   {
-    id: 'deploy',
-    index: '08',
-    category: 'SYS_INFRA // MULTI_NODE',
-    metric: 'TOPOLOGY: MULTI_NODE',
-    title: 'Multi-Node Cluster Deployment',
-    summary: 'Seamlessly scale single-node sandboxes to a multi-node cluster. Centralized CubeMaster orchestrates compute nodes with high availability and minimal operational overhead.',
-    link: '/guide/multi-node-deploy',
-    action: 'Explore Multi-Node Deployment',
-    spanClass: 'grid-span-3'
-  },
-  {
     id: 'arm',
-    index: '09',
+    index: '12',
     category: 'SYS_ARCH // AARCH64_NATIVE',
     metric: 'ISA: ARM64_FULL_STACK',
     title: 'Native ARM64 Architecture Pipeline',
@@ -451,7 +517,7 @@ const features = computed(() => isZh.value ? [
                 <text x="172" y="62" fill="currentColor" fill-opacity="0.75" font-size="6.5" font-family="monospace">LEAK_RISK: ZERO</text>
               </svg>
 
-              <!-- Schematic 05: Silicon Matrix Lattice Density -->
+              <!-- Schematic 05: Silicon Matrix Lattice Density & DAMON Reclaim -->
               <svg v-if="item.id === 'density'" viewBox="0 0 280 88" fill="none" class="schematic-svg">
                 <!-- Lattice 4x3 MicroVM Density Matrix -->
                 <g transform="translate(18, 14)">
@@ -475,47 +541,141 @@ const features = computed(() => isZh.value ? [
                 <!-- Bus Coordinator Block -->
                 <rect x="145" y="14" width="120" height="59" stroke="currentColor" stroke-width="1" stroke-opacity="0.65" fill="currentColor" fill-opacity="0.04" />
                 <text x="153" y="28" fill="currentColor" font-size="7.5" font-family="monospace" font-weight="bold">HOST_MEMORY_BUS</text>
-                <text x="153" y="40" fill="currentColor" fill-opacity="0.55" font-size="7" font-family="monospace">OVERHEAD: 3.2MB/VM</text>
-                <text x="153" y="50" fill="currentColor" fill-opacity="0.55" font-size="7" font-family="monospace">AUTO_SUSPEND: 500MS</text>
-                <text x="153" y="62" fill="currentColor" fill-opacity="0.85" font-size="7.5" font-family="monospace">CAP: 2,048 INST/NODE</text>
+                <text x="153" y="40" fill="currentColor" fill-opacity="0.55" font-size="7" font-family="monospace">OVERHEAD: &lt;5MB/VM</text>
+                <text x="153" y="50" fill="currentColor" fill-opacity="0.55" font-size="7" font-family="monospace">DAMON: IDLE_RECLAIM</text>
+                <text x="153" y="62" fill="currentColor" fill-opacity="0.85" font-size="7.5" font-family="monospace">CAP: 1000+ INST/NODE</text>
               </svg>
 
-              <!-- Schematic 06: State Delta Checkpoint Tree -->
-              <svg v-if="item.id === 'state'" viewBox="0 0 220 80" fill="none" class="schematic-svg">
+              <!-- Schematic 06: Cubestor Layered Overlay Storage -->
+              <svg v-if="item.id === 'cubestor'" viewBox="0 0 280 88" fill="none" class="schematic-svg">
+                <!-- Left: Sandbox Block Device Overlay -->
+                <rect x="14" y="14" width="94" height="60" stroke="currentColor" stroke-width="1" stroke-opacity="0.7" fill="currentColor" fill-opacity="0.05" />
+                <text x="21" y="28" fill="currentColor" font-size="7.5" font-family="monospace" font-weight="bold">CUBESTORD_DEV</text>
+                <text x="21" y="40" fill="currentColor" fill-opacity="0.65" font-size="6.8" font-family="monospace">NVMe / NBD BLK</text>
+                <text x="21" y="51" fill="currentColor" fill-opacity="0.5" font-size="6.5" font-family="monospace">FOLLOW: PAGE_CACHE</text>
+                <text x="21" y="63" fill="currentColor" fill-opacity="0.85" font-size="6.8" font-family="monospace">RESUME: 175.4ms</text>
+
+                <!-- Split Paths to Local & Share -->
+                <path d="M108 32 H152" stroke="currentColor" stroke-width="1.1" stroke-opacity="0.85" />
+                <polygon points="152,29 158,32 152,35" fill="currentColor" />
+                <text x="115" y="27" fill="currentColor" fill-opacity="0.7" font-size="6.5" font-family="monospace">HOT_IO</text>
+
+                <path d="M108 56 H152" stroke="currentColor" stroke-width="1" stroke-dasharray="2 2" stroke-opacity="0.65" />
+                <polygon points="152,53 158,56 152,59" fill="currentColor" fill-opacity="0.7" />
+                <text x="112" y="67" fill="currentColor" fill-opacity="0.55" font-size="6.2" font-family="monospace">MISS/SYNC</text>
+
+                <!-- Top Right: Local XFS Tier -->
+                <rect x="160" y="14" width="106" height="27" stroke="currentColor" stroke-width="1" stroke-opacity="0.75" fill="currentColor" fill-opacity="0.06" />
+                <text x="167" y="26" fill="currentColor" font-size="7" font-family="monospace" font-weight="bold">LOCAL (XFS)</text>
+                <text x="167" y="36" fill="currentColor" fill-opacity="0.55" font-size="6.5" font-family="monospace">DELTA_WRITES + CACHE</text>
+
+                <!-- Bottom Right: Share Tier -->
+                <rect x="160" y="47" width="106" height="27" stroke="currentColor" stroke-width="1" stroke-opacity="0.5" fill="currentColor" fill-opacity="0.03" />
+                <text x="167" y="59" fill="currentColor" fill-opacity="0.85" font-size="7" font-family="monospace" font-weight="bold">SHARE (JFS/S3)</text>
+                <text x="167" y="69" fill="currentColor" fill-opacity="0.5" font-size="6.5" font-family="monospace">BASELINE + CROSS_NODE</text>
+              </svg>
+
+              <!-- Schematic 07: State Delta Checkpoint Tree -->
+              <svg v-if="item.id === 'state'" viewBox="0 0 280 88" fill="none" class="schematic-svg">
                 <!-- Checkpoint Timeline Axis -->
-                <line x1="20" y1="40" x2="190" y2="40" stroke="currentColor" stroke-width="0.8" stroke-opacity="0.35" />
+                <line x1="25" y1="44" x2="255" y2="44" stroke="currentColor" stroke-width="0.8" stroke-opacity="0.35" />
                 
                 <!-- Node S0 -->
-                <circle cx="35" cy="40" r="4.5" stroke="currentColor" stroke-width="1" fill="currentColor" fill-opacity="0.15" />
-                <text x="30" y="55" fill="currentColor" fill-opacity="0.75" font-size="7.5" font-family="monospace">S0</text>
+                <circle cx="45" cy="44" r="5" stroke="currentColor" stroke-width="1" fill="currentColor" fill-opacity="0.15" />
+                <text x="39" y="61" fill="currentColor" fill-opacity="0.75" font-size="7.5" font-family="monospace">S0</text>
 
                 <!-- Node S1 (Branching Point) -->
-                <circle cx="85" cy="40" r="4.5" stroke="currentColor" stroke-width="1" fill="currentColor" fill-opacity="0.3" />
-                <text x="80" y="55" fill="currentColor" fill-opacity="0.75" font-size="7.5" font-family="monospace">S1</text>
+                <circle cx="110" cy="44" r="5" stroke="currentColor" stroke-width="1" fill="currentColor" fill-opacity="0.3" />
+                <text x="104" y="61" fill="currentColor" fill-opacity="0.75" font-size="7.5" font-family="monospace">S1</text>
 
                 <!-- Fork Upper Branch -->
-                <path d="M85 40 Q 115 15, 145 18" stroke="currentColor" stroke-width="1" stroke-opacity="0.75" />
-                <circle cx="145" cy="18" r="3.5" fill="currentColor" fill-opacity="0.8" />
-                <text x="154" y="21" fill="currentColor" fill-opacity="0.85" font-size="7" font-family="monospace">FORK_A</text>
+                <path d="M110 44 Q 150 18, 190 21" stroke="currentColor" stroke-width="1" stroke-opacity="0.75" />
+                <circle cx="190" cy="21" r="4" fill="currentColor" fill-opacity="0.8" />
+                <text x="200" y="24" fill="currentColor" fill-opacity="0.85" font-size="7.5" font-family="monospace">FORK_A [MEM]</text>
 
                 <!-- Fork Lower Branch -->
-                <path d="M85 40 Q 115 65, 145 62" stroke="currentColor" stroke-width="1" stroke-opacity="0.75" />
-                <circle cx="145" cy="62" r="3.5" fill="currentColor" fill-opacity="0.8" />
-                <text x="154" y="65" fill="currentColor" fill-opacity="0.85" font-size="7" font-family="monospace">FORK_B</text>
+                <path d="M110 44 Q 150 70, 190 67" stroke="currentColor" stroke-width="1" stroke-opacity="0.75" />
+                <circle cx="190" cy="67" r="4" fill="currentColor" fill-opacity="0.8" />
+                <text x="200" y="70" fill="currentColor" fill-opacity="0.85" font-size="7.5" font-family="monospace">FORK_B [FS]</text>
 
                 <!-- Reversible Arc Arrow -->
-                <path d="M140 32 Q 110 30, 88 35" stroke="currentColor" stroke-width="0.8" stroke-dasharray="2 1" stroke-opacity="0.6" />
-                <polygon points="88,35 94,32 93,37" fill="currentColor" />
-                <text x="100" y="28" fill="currentColor" fill-opacity="0.5" font-size="6" font-family="monospace">REVERT</text>
+                <path d="M184 34 Q 145 32, 114 38" stroke="currentColor" stroke-width="0.8" stroke-dasharray="2 1" stroke-opacity="0.6" />
+                <polygon points="114,38 121,35 120,40" fill="currentColor" />
+                <text x="132" y="30" fill="currentColor" fill-opacity="0.55" font-size="6.5" font-family="monospace">ROLLBACK</text>
               </svg>
 
-              <!-- Schematic 07: Decoupled Volume Mount Driver -->
+              <!-- Schematic 08: Dynamic CPU, RAM & Rootfs Resize -->
+              <svg v-if="item.id === 'resize'" viewBox="0 0 280 88" fill="none" class="schematic-svg">
+                <!-- Baseline Template -->
+                <rect x="14" y="20" width="84" height="48" stroke="currentColor" stroke-width="1" stroke-opacity="0.5" fill="currentColor" fill-opacity="0.03" />
+                <text x="21" y="33" fill="currentColor" fill-opacity="0.85" font-size="7.5" font-family="monospace" font-weight="bold">BASE_TPL</text>
+                <text x="21" y="45" fill="currentColor" fill-opacity="0.5" font-size="6.8" font-family="monospace">2 vCPU / 1GiB</text>
+                <text x="21" y="56" fill="currentColor" fill-opacity="0.5" font-size="6.8" font-family="monospace">ROOTFS: 2GiB</text>
+
+                <!-- Expansion Arrow -->
+                <path d="M98 44 H146" stroke="currentColor" stroke-width="1.2" />
+                <polygon points="146,41 152,44 146,47" fill="currentColor" />
+                <text x="103" y="37" fill="currentColor" fill-opacity="0.7" font-size="6.5" font-family="monospace">HOTPLUG</text>
+                <text x="103" y="55" fill="currentColor" fill-opacity="0.55" font-size="6.2" font-family="monospace">+EXT4</text>
+
+                <!-- Scaled Sandbox Instance -->
+                <rect x="154" y="13" width="112" height="62" stroke="currentColor" stroke-width="1" stroke-opacity="0.8" fill="currentColor" fill-opacity="0.06" />
+                <rect x="158" y="17" width="104" height="54" stroke="currentColor" stroke-width="0.6" stroke-dasharray="2 2" stroke-opacity="0.35" />
+                <text x="164" y="29" fill="currentColor" font-size="7.5" font-family="monospace" font-weight="bold">ELASTIC_VM</text>
+                <text x="164" y="42" fill="currentColor" fill-opacity="0.75" font-size="7" font-family="monospace">CPU: 2C -&gt; 8C</text>
+                <text x="164" y="53" fill="currentColor" fill-opacity="0.75" font-size="7" font-family="monospace">RAM: 1G -&gt; 4G</text>
+                <text x="164" y="64" fill="currentColor" fill-opacity="0.85" font-size="7" font-family="monospace">DISK: 2G -&gt; 20G</text>
+              </svg>
+
+              <!-- Schematic 09: Cross-Node Fault Recovery & Auto-Heal -->
+              <svg v-if="item.id === 'recovery'" viewBox="0 0 220 80" fill="none" class="schematic-svg">
+                <!-- Failed Node A -->
+                <rect x="12" y="16" width="66" height="48" stroke="currentColor" stroke-width="1" stroke-dasharray="3 2" stroke-opacity="0.5" fill="currentColor" fill-opacity="0.02" />
+                <text x="18" y="30" fill="currentColor" fill-opacity="0.65" font-size="7" font-family="monospace" font-weight="bold">NODE_A</text>
+                <text x="18" y="42" fill="currentColor" fill-opacity="0.5" font-size="6.5" font-family="monospace">STATE: DOWN</text>
+                <text x="18" y="53" fill="currentColor" fill-opacity="0.45" font-size="6.2" font-family="monospace">MARK_DOWN</text>
+
+                <!-- Evacuate Path -->
+                <path d="M78 40 H134" stroke="currentColor" stroke-width="1.1" />
+                <polygon points="134,37 140,40 134,43" fill="currentColor" />
+                <text x="84" y="33" fill="currentColor" fill-opacity="0.75" font-size="6.5" font-family="monospace">EVACUATE</text>
+                <text x="83" y="51" fill="currentColor" fill-opacity="0.5" font-size="6" font-family="monospace">NODE_ID_IP</text>
+
+                <!-- Healthy Target Node B -->
+                <rect x="142" y="16" width="66" height="48" stroke="currentColor" stroke-width="1" stroke-opacity="0.8" fill="currentColor" fill-opacity="0.06" />
+                <text x="148" y="30" fill="currentColor" font-size="7" font-family="monospace" font-weight="bold">NODE_B</text>
+                <text x="148" y="42" fill="currentColor" fill-opacity="0.75" font-size="6.5" font-family="monospace">REBUILD: OK</text>
+                <text x="148" y="53" fill="currentColor" fill-opacity="0.6" font-size="6.2" font-family="monospace">ROUTE_SYNC</text>
+              </svg>
+
+              <!-- Schematic 10: K8s Blue-Green Canary Rollout -->
+              <svg v-if="item.id === 'deploy'" viewBox="0 0 220 80" fill="none" class="schematic-svg">
+                <!-- Helm Control Plane -->
+                <rect x="64" y="8" width="92" height="20" stroke="currentColor" stroke-width="1" stroke-opacity="0.8" fill="currentColor" fill-opacity="0.07" />
+                <text x="72" y="21" fill="currentColor" font-size="6.8" font-family="monospace" font-weight="bold">HELM_NODEROLLOUT</text>
+
+                <!-- Rollout Edges -->
+                <line x1="92" y1="28" x2="50" y2="44" stroke="currentColor" stroke-width="0.9" stroke-opacity="0.7" />
+                <line x1="128" y1="28" x2="170" y2="44" stroke="currentColor" stroke-width="0.9" stroke-dasharray="2 2" stroke-opacity="0.5" />
+
+                <!-- Batch 1 Green (Canary) -->
+                <rect x="12" y="44" width="84" height="28" stroke="currentColor" stroke-width="1" stroke-opacity="0.8" fill="currentColor" fill-opacity="0.06" />
+                <text x="18" y="56" fill="currentColor" font-size="6.6" font-family="monospace" font-weight="bold">GREEN [v0.9.0]</text>
+                <text x="18" y="66" fill="currentColor" fill-opacity="0.65" font-size="6" font-family="monospace">PAUSE_RESUME_OK</text>
+
+                <!-- Batch 2 Blue (Hold) -->
+                <rect x="124" y="44" width="84" height="28" stroke="currentColor" stroke-width="1" stroke-opacity="0.5" fill="currentColor" fill-opacity="0.03" />
+                <text x="130" y="56" fill="currentColor" fill-opacity="0.8" font-size="6.6" font-family="monospace" font-weight="bold">BLUE [HOLD]</text>
+                <text x="130" y="66" fill="currentColor" fill-opacity="0.5" font-size="6" font-family="monospace">ZERO_DISRUPT</text>
+              </svg>
+
+              <!-- Schematic 11: Decoupled Volume Mount Driver -->
               <svg v-if="item.id === 'volume'" viewBox="0 0 220 80" fill="none" class="schematic-svg">
                 <!-- Sandbox VM Node -->
                 <rect x="15" y="15" width="70" height="50" stroke="currentColor" stroke-width="1" stroke-opacity="0.5" fill="currentColor" fill-opacity="0.03" />
                 <text x="22" y="32" fill="currentColor" fill-opacity="0.85" font-size="7.5" font-family="monospace">VM_CONTAINER</text>
                 <text x="22" y="44" fill="currentColor" fill-opacity="0.45" font-size="6.5" font-family="monospace">MOUNT: /mnt/vol0</text>
-                <text x="22" y="54" fill="currentColor" fill-opacity="0.45" font-size="6.5" font-family="monospace">HOTPLUG: YES</text>
+                <text x="22" y="54" fill="currentColor" fill-opacity="0.45" font-size="6.5" font-family="monospace">HOTPLUG: LIVE</text>
 
                 <!-- Detachable Storage Channel Interlock -->
                 <line x1="85" y1="40" x2="130" y2="40" stroke="currentColor" stroke-width="1" stroke-opacity="0.7" />
@@ -524,31 +684,11 @@ const features = computed(() => isZh.value ? [
                 <!-- Pluggable Volume Entity -->
                 <rect x="130" y="15" width="75" height="50" stroke="currentColor" stroke-width="1" stroke-opacity="0.75" fill="currentColor" fill-opacity="0.06" />
                 <text x="138" y="30" fill="currentColor" font-size="7.5" font-family="monospace" font-weight="bold">PERSIST_VOL</text>
-                <text x="138" y="42" fill="currentColor" fill-opacity="0.5" font-size="6.5" font-family="monospace">BACKEND: S3/JFS/NFS</text>
-                <text x="138" y="52" fill="currentColor" fill-opacity="0.5" font-size="6.5" font-family="monospace">LIFECYCLE: INDEP</text>
+                <text x="138" y="42" fill="currentColor" fill-opacity="0.5" font-size="6.5" font-family="monospace">S3/JFS/NFS/COS</text>
+                <text x="138" y="52" fill="currentColor" fill-opacity="0.5" font-size="6.5" font-family="monospace">S3_DIRECT: YES</text>
               </svg>
 
-              <!-- Schematic 08: Distributed High-Availability Topology -->
-              <svg v-if="item.id === 'deploy'" viewBox="0 0 220 80" fill="none" class="schematic-svg">
-                <!-- Top Controller Node -->
-                <rect x="85" y="10" width="50" height="22" stroke="currentColor" stroke-width="1" stroke-opacity="0.8" fill="currentColor" fill-opacity="0.08" />
-                <text x="91" y="24" fill="currentColor" font-size="7" font-family="monospace" font-weight="bold">CUBE_MASTER</text>
-
-                <!-- Constellation Network Edges -->
-                <line x1="95" y1="32" x2="45" y2="48" stroke="currentColor" stroke-width="0.8" stroke-opacity="0.5" />
-                <line x1="125" y1="32" x2="175" y2="48" stroke="currentColor" stroke-width="0.8" stroke-opacity="0.5" />
-                <line x1="60" y1="58" x2="160" y2="58" stroke="currentColor" stroke-width="0.8" stroke-dasharray="2 2" stroke-opacity="0.3" />
-
-                <!-- Worker Node 01 -->
-                <rect x="18" y="48" width="56" height="22" stroke="currentColor" stroke-width="1" stroke-opacity="0.5" fill="currentColor" fill-opacity="0.03" />
-                <text x="21" y="62" fill="currentColor" fill-opacity="0.75" font-size="6.5" font-family="monospace">COMPUTE_01</text>
-
-                <!-- Worker Node 02 -->
-                <rect x="146" y="48" width="56" height="22" stroke="currentColor" stroke-width="1" stroke-opacity="0.5" fill="currentColor" fill-opacity="0.03" />
-                <text x="149" y="62" fill="currentColor" fill-opacity="0.75" font-size="6.5" font-family="monospace">COMPUTE_02</text>
-              </svg>
-
-              <!-- Schematic 09: Native AArch64 Die & Pinout -->
+              <!-- Schematic 12: Native AArch64 Die & Pinout -->
               <svg v-if="item.id === 'arm'" viewBox="0 0 220 80" fill="none" class="schematic-svg">
                 <!-- External Die Outline with Pins -->
                 <g transform="translate(65, 10)">

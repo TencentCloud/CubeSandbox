@@ -87,6 +87,8 @@ func TestDeactivateRollbackPackageObjectsKeepsMemoryAfterRestore(t *testing.T) {
 	}{
 		{name: "s3 restore succeeded keeps memory attached", backend: "s3", restored: true, want: []string{"tpl-snap-1-rootfs"}},
 		{name: "s3 restore failed releases both", backend: "s3", restored: false, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
+		{name: "cubestor restore succeeded keeps memory attached", backend: "cubestor", restored: true, want: []string{"tpl-snap-1-rootfs"}},
+		{name: "cubestor restore failed releases both", backend: "cubestor", restored: false, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
 		{name: "xfs releases both as before", backend: "xfs", restored: true, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -426,4 +428,35 @@ func TestValidateRollbackSandboxRequestRejectsUnsafeSandboxID(t *testing.T) {
 		SnapshotID: "snap-1",
 		NewGen:     1,
 	}))
+}
+
+func TestValidateRollbackRootfsSize(t *testing.T) {
+	t.Parallel()
+
+	snap2Gi := &storage.CowSnapshotObject{Name: "tpl-snap-rootfs", SizeBytes: 2 << 30}
+	cur2Gi := &storage.CowSnapshotObject{Name: "sb-1-rootfs-gen0", SizeBytes: 2 << 30}
+	cur4Gi := &storage.CowSnapshotObject{Name: "sb-1-rootfs-gen0", SizeBytes: 4 << 30}
+
+	require.NoError(t, validateRollbackRootfsSize(0, cur2Gi, snap2Gi))
+	require.NoError(t, validateRollbackRootfsSize(2<<30, cur2Gi, snap2Gi))
+
+	// Desired size larger than snapshot must be rejected (no guest ext4 resize on rollback).
+	err := validateRollbackRootfsSize(4<<30, cur4Gi, snap2Gi)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rollback does not support resizing rootfs")
+
+	// Desired size smaller than snapshot must be rejected.
+	err = validateRollbackRootfsSize(1<<30, cur2Gi, snap2Gi)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rollback does not support resizing rootfs")
+
+	// Desired size with unknown snapshot size must fail closed.
+	err = validateRollbackRootfsSize(4<<30, cur4Gi, &storage.CowSnapshotObject{Name: "tpl-snap-rootfs"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "snapshot rootfs size is unknown")
+
+	// Rolling a resized sandbox back to a snapshot of a different size must be rejected.
+	err = validateRollbackRootfsSize(0, cur4Gi, snap2Gi)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rollback does not support changing rootfs size")
 }

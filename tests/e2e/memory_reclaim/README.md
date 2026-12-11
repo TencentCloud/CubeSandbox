@@ -21,7 +21,7 @@ Use `--runtime-state-root` when the Cubelet containerd task-state directory diff
 
 ## Guest Kernel Cmdline Append E2E
 
-`cmdline_append.sh` verifies `cube.vm.kernel.cmdline.append` end-to-end: it builds a temporary template with DAMON/page_reporting parameters and an explicit `damon_reclaim.monitor_region_start/end` pair via CubeMaster's API (since CubeAPI `/templates` does not expose container annotations), creates a sandbox from that template via the SDK, and asserts that `/proc/cmdline` in the guest contains the injected parameters.
+`cmdline_append.sh` verifies `cube.vm.kernel.cmdline.append` end-to-end: it builds a temporary template with DAMON/page_reporting parameters via CubeMaster's API (since CubeAPI `/templates` does not expose container annotations), creates a sandbox from that template via the SDK, and asserts that `/proc/cmdline` in the guest contains the injected parameters plus the auto-filled `damon_reclaim.monitor_region_start/end` pair. The annotation omits the region, so CubeShim derives it from the template RAM at build time.
 
 ```bash
 CUBE_MASTER_URL=http://127.0.0.1:8089 \
@@ -31,5 +31,5 @@ CUBE_E2E_NODE=node-name \
 tests/e2e/memory_reclaim/cmdline_append.sh
 ```
 
-- `--expected-memory-mib` (default `2048`, max `3072`): guest RAM in MiB for the temporary template and the sandbox restored from it. This script targets `amd64` only and rejects values above `3072` MiB so `damon_reclaim.monitor_region_end` matches the RAM size directly without crossing the 3 GiB PCI hole.
+- `--expected-memory-mib` (default `2048`): guest RAM in MiB for the temporary template and the sandbox restored from it. This script targets `amd64` and accounts for the 3–4 GiB PCI hole when computing the expected `damon_reclaim.monitor_region_end` (for example, `2048` MiB expects `2147483648` and `4096` MiB expects `5368709120`).
 - `--expect-kernel {none,default,damon}`: optionally checks the guest kernel build — `damon` requires `/sys/module/damon_reclaim/parameters/enabled` to be `Y` (requires a DAMON-enabled guest kernel), while `default` expects it to be absent (for the stock quickstart guest kernel).

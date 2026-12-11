@@ -69,7 +69,7 @@ fi
 echo "ok: default render has no cube-s3lvol sidecar"
 
 helm template s3lvol-on "$CHART_DIR" $COMMON_SETS \
-  --set cubeS3lvol.enabled=true \
+  --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false \
   --set nodeRollout.upgradeStrategy.pauseResume.drainTimeoutSeconds=1 \
   > "$TMP_DIR/on.yaml"
 extract_big_pod "$TMP_DIR/on.yaml" "$TMP_DIR/on-node.yaml"
@@ -125,15 +125,15 @@ PY
 echo "ok: cubeS3lvol.enabled=true injects sidecar + socket + s3.cfg"
 
 expect_fail s3lvol-no-s3 "$TMP_DIR/no-s3.err" "S3" \
-  --set cubeS3lvol.enabled=true \
+  --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false \
   --set minio.enabled=false
 
 expect_fail s3lvol-shared-bucket "$TMP_DIR/shared-bucket.err" "cube-volumes" \
-  --set cubeS3lvol.enabled=true \
+  --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false \
   --set-string cubeS3lvol.s3.bucket=cube-volumes
 
 expect_fail s3lvol-same-vol-bucket "$TMP_DIR/same-vol-bucket.err" "volumeS3.bucket" \
-  --set cubeS3lvol.enabled=true \
+  --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false \
   --set minio.enabled=false \
   --set-string volumeS3.endpoint=https://s3.example.com \
   --set-string volumeS3.accessKeyId=ak \
@@ -142,7 +142,7 @@ expect_fail s3lvol-same-vol-bucket "$TMP_DIR/same-vol-bucket.err" "volumeS3.buck
   --set-string cubeS3lvol.s3.bucket=shared-bucket
 
 helm template s3lvol-external "$CHART_DIR" $COMMON_SETS \
-  --set cubeS3lvol.enabled=true \
+  --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false \
   --set minio.enabled=false \
   --set-string volumeS3.endpoint=https://s3.example.com \
   --set-string volumeS3.accessKeyId=ak \
@@ -160,7 +160,7 @@ fi
 echo "ok: external S3 fill keeps cube-s3lvol bucket and strips scheme"
 
 helm template s3lvol-lvs "$CHART_DIR" $COMMON_SETS \
-  --set cubeS3lvol.enabled=true \
+  --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false \
   --set-string cubeS3lvol.lvsName=rcow-explicit \
   > "$TMP_DIR/lvs.yaml"
 grep -q 'name: RCOW_LVS_NAME' "$TMP_DIR/lvs.yaml" \
@@ -194,7 +194,7 @@ if grep -q 'cubeS3lvol (backend=s3) is deprecated' "$TMP_DIR/notes-off.yaml"; th
 fi
 
 helm template s3lvol-notes-on "$NOTES_CHART" $COMMON_SETS \
-  --set cubeS3lvol.enabled=true \
+  --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false \
   --show-only templates/zz-notes-check.yaml \
   > "$TMP_DIR/notes-on.yaml"
 grep -q 'cubeS3lvol (backend=s3) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0' "$TMP_DIR/notes-on.yaml" \

@@ -251,6 +251,9 @@ const (
 	// on Master).
 	AnnotationPauseDeleteTombstone = "cube.pause.delete_tombstone"
 
+	// AppSnapshotVersionV2 selects the catalog-aware CoW snapshot format.
+	AppSnapshotVersionV2 = "v2"
+
 	MasterAnnotationAppSnapshotVersion      = "cube.master.appsnapshot.version"
 	MasterAnnotationRootfsArtifactID        = "cube.master.rootfs.artifact.id"
 	MasterAnnotationRootfsArtifactJobID     = "cube.master.rootfs.artifact.job_id"
@@ -261,6 +264,7 @@ const (
 	MasterAnnotationRootfsArtifactSizeBytes = "cube.master.rootfs.artifact.size_bytes"
 	MasterAnnotationWritableLayerSize       = "cube.master.rootfs.writable_layer_size"
 	MasterAnnotationTemplateSpecFingerprint = "cube.master.template.spec_fingerprint"
+	MasterAnnotationInjectEnvd              = "cube.master.inject_envd"
 	MasterAnnotationComponentEnvdVersion    = "cube.master.components.envd.version"
 	MasterAnnotationCreateTimeEnvVars       = "cube.master.internal.create_time_env_vars"
 	MasterAnnotationInstanceType            = "cube.master.instance.type"
@@ -391,13 +395,15 @@ const (
 )
 
 const (
-	UpdateActionAddDevice    = "addDevice"
-	UpdateActionRemoveDevice = "removeDevice"
-	UpdateActionPause        = "pause"
-	UpdateActionResume       = "resume"
-	UpdateActionNetwork      = "network"
-	PreStopTypePause         = "pause"
-	PreStopTypeDestroy       = "destroy"
+	UpdateActionAddDevice          = "addDevice"
+	UpdateActionRemoveDevice       = "removeDevice"
+	UpdateActionPause              = "pause"
+	UpdateActionResume             = "resume"
+	UpdateActionNetwork            = "network"
+	UpdateActionAttachVolume       = "attach-volume"
+	UpdateActionAttachVolumeStatus = "attach-volume-status"
+	PreStopTypePause               = "pause"
+	PreStopTypeDestroy             = "destroy"
 )
 
 type contextKey string

@@ -45,7 +45,6 @@ CUBE_COREDNS_TEMPLATE_DIR="${SCRIPT_DIR}/coredns"
 CUBE_SUPPORT_TEMPLATE_DIR="${SCRIPT_DIR}/support"
 CUBE_WEBUI_TEMPLATE_DIR="${SCRIPT_DIR}/webui"
 CUBE_SYSTEMD_TEMPLATE_DIR="${SCRIPT_DIR}/systemd"
-CUBE_LCM_TEMPLATE_DIR="${SCRIPT_DIR}/cube-lifecycle-manager"
 CUBE_PROXY_SOURCE_DIR="${ONE_CLICK_CUBE_PROXY_SOURCE_DIR:-${ROOT_DIR}/CubeProxy}"
 CUBE_EGRESS_SOURCE_DIR="${ONE_CLICK_CUBE_EGRESS_SOURCE_DIR:-${ROOT_DIR}/CubeEgress}"
 WEB_SOURCE_DIR="${ONE_CLICK_WEB_SOURCE_DIR:-${ROOT_DIR}/web}"
@@ -94,6 +93,7 @@ OPS_AGENT_BIN_OVERRIDE="${ONE_CLICK_OPS_AGENT_BIN:-}"
 CUBEVSMAPDUMP_BIN_OVERRIDE="${ONE_CLICK_CUBEVSMAPDUMP_BIN:-}"
 VOLUME_S3_BIN_OVERRIDE="${ONE_CLICK_VOLUME_S3_BIN:-}"
 S3LVOL_DIR="${ONE_CLICK_S3LVOL_DIR:-}"
+CUBESTORCLI_BIN_OVERRIDE="${ONE_CLICK_CUBESTORCLI_BIN:-}"
 
 go_version_ldflags() {
   local version_pkg="$1"
@@ -418,11 +418,6 @@ components["cube-runtime"] = {
 
 # ── Docker-based components (no single-binary digest) ──
 components["cube-egress"] = {
-    "version": cube_version,
-    "commit": cube_commit,
-    "build_time": cube_build_time,
-}
-components["cube-lifecycle-manager"] = {
     "version": cube_version,
     "commit": cube_commit,
     "build_time": cube_build_time,
@@ -782,7 +777,6 @@ mkdir -p \
   "${PACKAGE_ROOT}/ops-agent/bin" \
   "${PACKAGE_ROOT}/ops-agent/conf" \
   "${PACKAGE_ROOT}/cubeproxy" \
-  "${PACKAGE_ROOT}/cube-lifecycle-manager" \
   "${PACKAGE_ROOT}/coredns" \
   "${PACKAGE_ROOT}/webui" \
   "${PACKAGE_ROOT}/webui/dist" \
@@ -792,15 +786,30 @@ mkdir -p \
   "${PACKAGE_ROOT}/cube-vs/network/bin" \
   "${PACKAGE_ROOT}/cube-snapshot" \
   "${PACKAGE_ROOT}/CubeS3lvol" \
+  "${PACKAGE_ROOT}/cubestor/bin" \
+  "${PACKAGE_ROOT}/cubestor/lib" \
   "${PACKAGE_ROOT}/scripts/one-click" \
   "${PACKAGE_ROOT}/scripts/systemd" \
   "${PACKAGE_ROOT}/scripts/cube-jfs" \
+  "${PACKAGE_ROOT}/scripts/cubestor" \
   "${PACKAGE_ROOT}/scripts/logrotate" \
   "${PACKAGE_ROOT}/scripts/cube-egress" \
   "${PACKAGE_ROOT}/cube-egress" \
   "${PACKAGE_ROOT}/terraform/tencentcloud"
 
 copy_file "${CORE_BIN_DIR}/cubevsmapdump" "${PACKAGE_ROOT}/cube-vs/network/bin/cubevsmapdump"
+
+# Cubestor host CLI payload from the in-repo Cubestor crate (cubestord itself
+# runs as a Docker container image). The builder wrapper always supplies this
+# override; direct invocations may omit Cubestor and keep producing an
+# otherwise valid one-click bundle.
+if [[ -n "${CUBESTORCLI_BIN_OVERRIDE}" ]]; then
+  ensure_file "${CUBESTORCLI_BIN_OVERRIDE}"
+  copy_file "${CUBESTORCLI_BIN_OVERRIDE}" "${PACKAGE_ROOT}/cubestor/bin/cubestorcli"
+  chmod 0755 "${PACKAGE_ROOT}/cubestor/bin/cubestorcli"
+else
+  log "WARN: cubestorcli override not set; Cubestor CLI payload omitted"
+fi
 
 # Lay down the one-click CubeAPI assets (Dockerfile, etc.) first, then copy the
 # binary on top: copy_dir_contents rm -rf's the destination, so copying the
@@ -926,12 +935,6 @@ generate_cube_proxy_nginx_template \
   "${CUBE_PROXY_SOURCE_DIR}/nginx.conf" \
   "${PACKAGE_ROOT}/cubeproxy/nginx.conf.template"
 
-# cube-lifecycle-manager: docker-compose template only. Like cube-egress,
-# the runtime image is pre-published to cube-sandbox-{int,cn}.tencentcloudcr.com
-# by `make push` from the cube-lifecycle-manager/ source tree; up-cube-
-# lifecycle-manager.sh `docker pull`s it at deploy time. No source ships
-# inside the bundle.
-copy_dir_contents "${CUBE_LCM_TEMPLATE_DIR}" "${PACKAGE_ROOT}/cube-lifecycle-manager"
 build_web_dist "${PACKAGE_ROOT}/webui/dist"
 copy_dir_contents "${CUBE_SUPPORT_TEMPLATE_DIR}" "${PACKAGE_ROOT}/support"
 copy_file "${MKCERT_BIN_ASSET}" "${PACKAGE_ROOT}/support/bin/mkcert"
@@ -950,6 +953,7 @@ fi
 copy_dir_contents "${SCRIPT_DIR}/scripts/one-click" "${PACKAGE_ROOT}/scripts/one-click"
 copy_dir_contents "${SCRIPT_DIR}/scripts/systemd" "${PACKAGE_ROOT}/scripts/systemd"
 copy_dir_contents "${SCRIPT_DIR}/scripts/cube-jfs" "${PACKAGE_ROOT}/scripts/cube-jfs"
+copy_dir_contents "${SCRIPT_DIR}/scripts/cubestor" "${PACKAGE_ROOT}/scripts/cubestor"
 copy_dir_contents "${SCRIPT_DIR}/scripts/logrotate" "${PACKAGE_ROOT}/scripts/logrotate"
 # scripts/{one-click,systemd}/common.sh both `source ../common/validation.sh`,
 # so the shared scripts/common helpers must ship alongside them in the package.
@@ -1053,6 +1057,8 @@ for _asset in \
   grafana/dashboards/cubesandbox-cluster.json \
   grafana/dashboards/cubesandbox-node.json \
   grafana/dashboards/cubesandbox-sandbox.json \
+  grafana/dashboards/cubesandbox-components.json \
+  grafana/dashboards/cubesandbox-network.json \
   grafana/dashboards/cubesandbox-logs.json \
   grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
   ensure_file "${PACKAGE_ROOT}/CubeObservability/${_asset}"
@@ -1062,6 +1068,7 @@ find "${PACKAGE_ROOT}" -type f -path "*/bin/*" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/one-click" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/systemd" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/cube-jfs" -type f -name "*.sh" -exec chmod +x {} \;
+find "${PACKAGE_ROOT}/scripts/cubestor" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/logrotate" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/common" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/cube-diag" -type f -name "*.sh" -exec chmod +x {} \;
@@ -1144,6 +1151,8 @@ for _asset in \
   grafana/dashboards/cubesandbox-cluster.json \
   grafana/dashboards/cubesandbox-node.json \
   grafana/dashboards/cubesandbox-sandbox.json \
+  grafana/dashboards/cubesandbox-components.json \
+  grafana/dashboards/cubesandbox-network.json \
   grafana/dashboards/cubesandbox-logs.json \
   grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
   ensure_file "${DIST_ROOT}/CubeObservability/${_asset}"

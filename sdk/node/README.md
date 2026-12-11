@@ -6,7 +6,7 @@
   <a href="https://github.com/TencentCloud/CubeSandbox"><img src="https://img.shields.io/badge/CubeSandbox-GitHub-blue" alt="CubeSandbox" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green" alt="Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/Node.js-18%2B-blue" alt="Node.js 18+" />
-  <img src="https://img.shields.io/badge/version-0.8.0-orange" alt="v0.8.0" />
+  <img src="https://img.shields.io/badge/version-0.9.0-orange" alt="v0.9.0" />
   <a href="https://www.npmjs.com/package/@cubesandbox/sdk"><img src="https://img.shields.io/npm/v/%40cubesandbox/sdk" alt="npm version" /></a>
 </p>
 
@@ -481,7 +481,7 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 
 | Method | Description |
 |---|---|
-| `Sandbox.create(options?)` | `POST /sandboxes` — create a new sandbox (optional `cpuCount` in **millicores** — e.g. `4000` = 4 vCPUs — and `memoryMb` in MiB to scale up within template `[cpu, maxCpu]` / `[memory, maxMemory]`) |
+| `Sandbox.create(options?)` | `POST /sandboxes` — create a new sandbox (optional `cpuCount` in **millicores** — e.g. `4000` = 4 vCPUs — and `memoryMb` in MiB to scale up within template `[cpu, maxCpu]` / `[memory, maxMemory]`; optional `rootfsSize` Kubernetes quantity in 512 MiB steps up to 1 PiB, e.g. `"20Gi"`, to expand writable rootfs on create) |
 | `Sandbox.connect(sandboxId, options?)` | `POST /sandboxes/:id/connect` — connect (auto-resumes if paused) |
 | `Sandbox.list(config?)` | `GET /sandboxes` — list running sandboxes (v1) |
 | `Sandbox.listV2(config?)` | `GET /v2/sandboxes` — list running and paused sandboxes (v2 E2B view) |
@@ -489,7 +489,7 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 | `Sandbox.listSnapshots(options?)` | `GET /snapshots` — list snapshots (paginated) |
 | `Sandbox.deleteSnapshot(idOrName, options?)` | `DELETE /templates/:id?snapshot_only=true` — delete a snapshot by ID or name, returns `boolean` |
 
-### `Volume` — static methods
+### `Volume` — static & instance methods
 
 | Method | Description |
 |---|---|
@@ -499,6 +499,17 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 | `Volume.getInfo(volumeId, options?)` | `GET /volumes/:id` — get one volume, includes `token` |
 | `Volume.connect(volumeId, options?)` | e2b-compatible connect (wraps `getInfo`) |
 | `Volume.destroy(volumeId, options?)` | `DELETE /volumes/:id` — `true`, or `false` when already gone |
+| `vol.readFile(path, options?)` | Read a file directly from the object store (`format`: `text` / `bytes` / `stream`) |
+| `vol.list(path, options?)` | List directory entries (`depth` 1–3, default 1) |
+| `vol.getInfo(path, options?)` | Get file or directory metadata (`VolumeEntryStat`, with `defaulted` field set) |
+| `vol.exists(path, options?)` | `true` if path exists (`false` on 404) |
+
+Direct volume content reads use `POST /volumes/:id/content-url` and send presigned URLs straight to the object store (read-only; `writeFile`, `makeDir`, `updateMetadata`, and `remove` throw an error):
+
+- **Errors**: missing paths throw `VolumePathNotFoundException`; a missing volume during content calls throws an error matching both `VolumePathNotFoundException` and `VolumeNotFoundError` (`VolumeNotFoundException`); HTTP 401/403 from CubeAPI or the object store throws `AuthenticationException`; unsupported drivers (HTTP 501/500), rate limits (HTTP 429), store/network failures, and invalid listing parameters throw `VolumeException`.
+- **`exists(path)`**: returns `false` on any 404 (both a missing path and a missing volume, matching e2b).
+- **Metadata (`defaulted`)**: `VolumeEntryStat.defaulted` lists every field filled with a default when the store has no `x-amz-meta-*` metadata (`mode` `0o640` for files / `0o750` for directories, `uid`/`gid` `0`, `atime`/`ctime` copied from `mtime`, and Unix epoch `mtime` for implicit prefix-only directories).
+- **Listing limits**: `depth` must be between `1` and `3`, and a single `list()` scans at most `10,000` keys across at most `20` pages.
 
 ### `Sandbox` — instance methods
 

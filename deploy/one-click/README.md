@@ -23,6 +23,27 @@ This directory is used to build and deliver the single-machine one-click release
 - `scripts/one-click/`: Validation and maintenance helpers used by the systemd-managed deployment after installation.
 - `terraform/tencentcloud/`: Terraform deployer for a **clustered** CubeSandbox on Tencent Cloud (TKE control plane + CVM compute nodes). `create.sh` is the entry point; `destroy.sh` tears everything down. These files are shipped both at the release-bundle top level and inside `sandbox-package` (see "Tencent Cloud Cluster Deployment").
 
+## Lifecycle prerequisites (control and compute hosts)
+
+CubeMaster handles lifecycle transitions, Cubelet observes node traffic, and Proxy sends wake requests directly to Master. There is no mode switch. Before installing or upgrading, select a Proxy image built for the same release using `CUBE_SANDBOX_CUBE_PROXY_IMAGE` (prefer a digest) on control hosts and provision the files below. Both systemd and pidfile starts require them; the installer does not generate shared fallback tokens. For a TKE control plane with CVM compute hosts, follow the separate Secret and per-node provisioning instructions in [`terraform/tencentcloud/env.example`](terraform/tencentcloud/env.example).
+
+Keep Proxy registration and a reachable `CUBE_PROXY_ADMIN_URL`: Master calls `/admin/backend_cache/delete` after resume. Provision **the same `CUBE_PROXY_ADMIN_TOKEN`** in `cubemaster.env` and `cube-proxy.env`. For upgrades, migrate the previous `CUBE_ADMIN_TOKEN` there (or rotate both ends while drained) and remove it from shared environments. Restrict the admin listener to the trusted control plane.
+
+Provision `/etc/cubesandbox/lifecycle` on control hosts as root, mode `0700`. Role files must be regular root-owned files, mode `0400` or `0600`, containing one literal `KEY=VALUE` per line. Do not shell-quote values or use variable expansion. Generate a high-entropy token (32–256 URL-safe alphanumeric, `_` or `-` characters; 32 random bytes encoded as hex works). Never copy these files into bundles, shared `.env` files or logs. Do not print resolved Compose configuration or container environments. Compute-only hosts do not need lifecycle credential files.
+
+| File | Required settings |
+|---|---|
+| `cubemaster.env` (control only) | `CUBE_PROXY_ADMIN_TOKEN=<route-cache purge token>`. |
+| `cube-proxy.env` (control only) | `CUBE_PROXY_ADMIN_TOKEN=<same purge token>` and `CUBE_IDLE_MASTER_ADDR=<fixed reachable Master host:port>` with a host reachable through `common.http_bind` and the actual `common.http_port` from the installed `CubeMaster/conf.yaml` (e.g. `127.0.0.1:8089` on the same host with the default port; no scheme/path). |
+
+**Cutover requires one executor and a drained cluster.** Back up state and policies; fence new lifecycle writes and ingress wake requests. Stop accepting new work on every legacy CLM, drain accepted pauses, deletes and resumes and verify none can restart. Do not proceed if anything is uncertain. Reconcile imported policies, snapshots and node bindings; keep unknown sandboxes ineligible for automatic reclamation. After draining, stop and disable all old units and remove their containers, including stopped replicas. When replacing an old installation, pass `ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED=1` to the installer for this invocation only, after verifying all replicas are drained. Its checks cover local processes, containers and systemd units only; verify other hosts and orchestrators separately. Verify explicit actions and authorized wake work, unauthorized wake is denied and state agrees before restoring traffic. Isolate Master HTTP from sandbox/public networks and protect bearer credentials in transit.
+
+**Verify mapped ingress before enabling idle reclamation.** On a quiet canary, confirm that same-node and cross-node requests to mapped TCP ports advance the activity timestamp and that unmapped traffic and known egress replies do not. A host probe that hits a mapped TCP port also renews the timer; use a different probe path if it should not keep the sandbox alive. No extra packet mark or firewall rule is required.
+
+Same-node Proxy may still forward to unmapped ports, but only mapped TCP ingress renews the idle timer.
+
+**Rollback:** fence writes and traffic again, disable node candidates, new wake and the paused scan, drain in-flight actions and reconcile snapshots, policies, bindings and routes. Preserve a conservative idle window when last activity is unknown. Rolling back requires restoring a compatible previous release and its configuration on every host, not changing an environment setting. Restore the previous executor only after the new executors are stopped and the state is reconciled.
+
 ## Root Makefile Targets (agent-independent pmem)
 
 From the repository root, these targets build via the unified builder image (`make builder-image` first if needed):
@@ -177,7 +198,7 @@ One-click does not create an extra global `configs/` layer on the target machine
 - `cubeproxy/` → `/usr/local/services/cubetoolbox/cubeproxy/`
 - `webui/` → `/usr/local/services/cubetoolbox/webui/`
 
-`Cubelet` uses the existing `dynamicconf/conf.yaml` from the repository as-is, and its embedded network runtime reads the network plugin configuration from `Cubelet/config/config.toml` directly. `cube-api` and `cubeops` read environment variables from `.one-click.env` on startup. CubeOps warehouse knobs are `CUBE_OPS_WAREHOUSE_*` (timeouts, GitHub/CNB allow-lists and tokens) plus `CUBE_OPS_S3_*`; by default the warehouse reuses the volume MinIO/S3 connection with a dedicated `cube-ops` bucket, so no extra S3 setup is needed. There is no CubeOps YAML file in the one-click layout. `cube-api` listens on `0.0.0.0:3000` by default and forwards to the local `cubemaster`. MySQL/Redis are always deployed to `/usr/local/services/cubetoolbox/support` and run in Docker containers managed by dedicated systemd services on the target machine. `cube proxy` is always deployed to `/usr/local/services/cubetoolbox/cubeproxy`, built locally from the bundled build context, and managed by systemd. WebUI is deployed to `/usr/local/services/cubetoolbox/webui`, listens on `12088` by default, serves the packaged `webui/dist` directory through a standard nginx container, and proxies `/cubeapi` to CubeAPI through Docker `host-gateway` under systemd management.
+`Cubelet` uses the existing `dynamicconf/conf.yaml` from the repository as-is, and its embedded network runtime reads the network plugin configuration from `Cubelet/config/config.toml` directly. `cube-api` and `cubeops` read environment variables from `.one-click.env` on startup. CubeOps warehouse knobs are `CUBE_OPS_WAREHOUSE_*` (timeouts, GitHub/CNB allow-lists and tokens) plus `CUBE_OPS_S3_*`; by default the warehouse reuses the volume MinIO/S3 connection with a dedicated `cube-ops` bucket, so no extra S3 setup is needed. `CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` controls the cluster default `paused_resource_release_ratio` seeded on fresh installs (empty = auto: `1` when `ONE_CLICK_ENABLE_CUBESTOR=1` or `ONE_CLICK_ENABLE_JFS=1`, `0` otherwise; upgrades from older releases preserve `0` unless explicitly overridden in `.env` or process environment). There is no CubeOps YAML file in the one-click layout. `cube-api` listens on `0.0.0.0:3000` by default and forwards to the local `cubemaster`. MySQL/Redis are always deployed to `/usr/local/services/cubetoolbox/support` and run in Docker containers managed by dedicated systemd services on the target machine. `cube proxy` is always deployed to `/usr/local/services/cubetoolbox/cubeproxy`, built locally from the bundled build context, and managed by systemd. WebUI is deployed to `/usr/local/services/cubetoolbox/webui`, listens on `12088` by default, serves the packaged `webui/dist` directory through a standard nginx container, and proxies `/cubeapi` to CubeAPI through Docker `host-gateway` under systemd management.
 
 For COS/OBS endpoints that require virtual-hosted addressing, set
 `CUBE_S3_ADDRESSING_STYLE=virtual` in `.env`. CubeMaster and CubeTemplateCenter use
@@ -291,7 +312,8 @@ Elasticsearch endpoint variables configure destinations but do not enable
 monitoring on their own. For
 extracted local installs, edit the switch directly in `.env`; for piped online
 installs, pass it through `sudo env` as shown above. The node Collector only
-collects Cubelet sandbox resource metrics and `stdout`/`stderr` logs from
+collects Cubelet sandbox resource metrics, network metrics, and
+`stdout`/`stderr` logs from
 `/data/cubelet/log/<sandbox-id>/{stdout,stderr}`.
 
 Select the log backend with `CUBE_LOGS_BACKEND=loki|elasticsearch`. Loki is the
@@ -330,6 +352,16 @@ Before installation, you can explicitly set the current node's internal IP in `.
 ```
 
 If `CUBE_SANDBOX_NODE_IP` is explicitly set, the installation script will use that value directly; otherwise, the auto-detected node IP is persisted in the runtime environment and used to render `cube proxy` / DNS addresses.
+
+### Cubestor
+
+Fresh installs enable Cubestor by default: the installer initializes the shared volume and starts `cube-sandbox-cubestor.service` (set `ONE_CLICK_ENABLE_CUBESTOR=0` in `.env` to disable it).
+
+Upgrades from v0.8 keep Cubestor disabled. To enable it afterward, run on the control node first, then on each compute node:
+
+```bash
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
+```
 
 ### CubeS3lvol stop/upgrade semantics
 
@@ -658,7 +690,18 @@ WEB_UI_UPSTREAM=http://host.docker.internal:3010
 CUBE_API_BIND=0.0.0.0:3000
 CUBE_API_HEALTH_ADDR=127.0.0.1:3000
 CUBE_API_SANDBOX_DOMAIN=cube.app
+# CUBE_API_ALLOW_GET_HOST_PORT=false
 ```
+
+`CUBE_API_ALLOW_GET_HOST_PORT` controls whether CubeAPI returns a sandbox's
+`nodeIP:hostPort` (`GET /sandboxes/{id}/exposed-ports/{port}`, SDK
+`get_exposed_port_endpoint`), which sandbox-to-sandbox access over host-port
+mapping needs. It is off by default, so the lookup answers 403. It only hides the
+address and is not a security boundary: the host port stays reachable for
+anyone who can reach the node IP. See
+[Sandbox-to-Sandbox Access](../../docs/guide/sandbox-to-sandbox.md). The
+template line is commented, so copying `env.example` on upgrade keeps an
+enabled deployment enabled; an uncommented `=false` in `.env` turns it off.
 
 During installation, the following steps are performed:
 
@@ -850,10 +893,9 @@ for the otherwise-private VPC.
 The default deployment mode (matching `env.example` / `variables.tf`) uses **public pre-built images** (`TENCENTCLOUD_USE_TCR=false`) with no image build on the jumpserver; cubemaster defaults to **single replica** with **no CFS** (`TENCENTCLOUD_USE_CFS=false`, Pod-local storage). Set `TENCENTCLOUD_USE_CFS=true` and raise `TENCENTCLOUD_CUBEMASTER_REPLICAS` to create a CFS share for multi-replica cubemaster at `/data/CubeMaster/storage`.
 
 `cube-proxy` runs a **single replica** by default
-(`TENCENTCLOUD_CUBE_PROXY_REPLICAS=1`). Auto-pause/auto-resume only works
-correctly with one replica, because each sidecar sweeper only sees traffic
-hitting its own pod. To scale beyond 1 replica the front-end LB must hash on
-SandboxID (session affinity); otherwise auto-pause/auto-resume will misfire.
+(`TENCENTCLOUD_CUBE_PROXY_REPLICAS=1`) and can be scaled horizontally without
+session affinity — idle detection runs on compute nodes and cold-route wakes
+are coordinated by CubeMaster.
 
 ### Pre-deployment setup (summary)
 
@@ -922,7 +964,7 @@ export TENCENTCLOUD_TKE_NODE_COUNT=2              # TKE worker nodes (default 2)
 export TENCENTCLOUD_COMPUTE_INSTANCE_TYPE=SA9.MEDIUM8
 export TENCENTCLOUD_USE_TCR=false                 # default: public pre-built images
 export TENCENTCLOUD_USE_CFS=false                 # default: no CFS, cubemaster single replica
-export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.8.0
+export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.9.0
 ```
 
 For non-interactive / CI runs, also set these (without a TTY the interactive

@@ -71,7 +71,6 @@ GO_BUILD_ARTIFACT_DIRS := \
 	$(ROOT_DIR)/Cubelet/coverage \
 	$(ROOT_DIR)/CubeOps/bin \
 	$(ROOT_DIR)/CubeProxy/bin \
-	$(ROOT_DIR)/cube-lifecycle-manager/bin \
 	$(ROOT_DIR)/examples/cube-bench/bin \
 	$(ROOT_DIR)/examples/volume/s3/bin \
 	$(CUBELET_COW_THIRD_PARTY_DIR) \
@@ -148,7 +147,6 @@ help:
 	@printf "  cube-s3lvol-test Run CubeS3lvol offline integration tests in Docker\n"
 	@printf "  cubecow-smoke Build cubecow smoke test CLI in Docker\n"
 	@printf "  cubecow-test-native Build SDK artifacts and run native tests in Docker\n"
-	@printf "  cube-proxy-sidecar Build cube-proxy-sidecar (developer-only; not in 'all')\n"
 	@printf "  cube-volume-s3 Build the S3-compatible Volume plugin in Docker\n"
 	@printf "  cube-volume-s3-test Run S3 Volume plugin unit tests in Docker\n"
 	@printf "  cube-volume-nfs Build the NFS Volume plugin in Docker\n"
@@ -188,7 +186,6 @@ help:
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
 	@printf "  cubebench-test Run CubeBench tests\n"
 	@printf "  cubeegress-test Run CubeEgress iptables-init tests\n"
-	@printf "  cube-lifecycle-manager-test Run cube-lifecycle-manager unit tests in Docker\n"
 	@printf "  agent-test    Run cube-agent unit tests in Docker\n"
 	@printf "  hypervisor-test Run hypervisor --lib --bins unit tests in Docker\n"
 	@printf "  guest-kernel  Build guest kernel vmlinux/Image (KERNEL_SRC=...; native or cross x86_64<->aarch64)\n"
@@ -436,11 +433,6 @@ cube-volume-nfs: builder-image
 	@mkdir -p "$(OUTPUT_DIR)"
 	$(MAKE) builder-run BUILDER_CMD="mkdir -p /workspace/_output/bin && cd /workspace/examples/volume/nfs && CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -trimpath -ldflags '-s -w' -o /workspace/_output/bin/cube-volume-nfs ./cmd/cube-volume-nfs"
 
-.PHONY: cube-proxy-sidecar
-cube-proxy-sidecar: builder-image
-	@mkdir -p "$(OUTPUT_DIR)"
-	$(MAKE) builder-run BUILDER_CMD="mkdir -p /workspace/_output/bin && cd /workspace/CubeProxy/sidecar && go mod download && CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -trimpath -tags 'netgo osusergo' -ldflags '-s -w' -o /workspace/_output/bin/cube-proxy-sidecar ./cmd/sidecar"
-
 .PHONY: agent
 agent: builder-image
 	@mkdir -p "$(OUTPUT_DIR)"
@@ -624,10 +616,6 @@ cubebench-test:
 cubeegress-test:
 	bash CubeEgress/tests/cube-egress-iptables-init_test.sh
 
-.PHONY: cube-lifecycle-manager-test
-cube-lifecycle-manager-test: builder-image
-	$(MAKE) builder-run BUILDER_CMD='cd /workspace/cube-lifecycle-manager && go mod download && go test ./...'
-
 # cubevs-test runs the CubeNet/cubevs module's own unit tests (dataplane policy,
 # DNS learning, migration, dump, classify), which the cubelet targets never
 # compile. It regenerates the BPF objects first (make gen) since the test files
@@ -759,8 +747,6 @@ ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
 	@$(MAKE) -C OpsAgent fmt
 	@printf '  %-8s %s\n' "FMT" "CubeShim"
 	@$(MAKE) -C CubeShim fmt
-	@printf '  %-8s %s\n' "FMT" "cube-lifecycle-manager"
-	@$(MAKE) -C cube-lifecycle-manager fmt
 	@printf '  %-8s %s\n' "FMT" "hypervisor"
 	@$(MAKE) -C hypervisor fmt
 	@printf '  %-8s %s\n' "FMT" "sdk/go"

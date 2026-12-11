@@ -26,7 +26,7 @@ lang: zh-CN
 ## 基于 CubeSandbox 的方案
 
 - **MicroVM 硬件级隔离**：每个沙箱是独立 KVM MicroVM，拥有自己的内核，满足不可信代码执行场景。
-- **控制面/计算面分离**：1 个控制节点（cube-api / CubeMaster / cube-lifecycle-manager / cube-proxy / coredns / webui / MySQL / Redis）+ N 个轻量计算节点（仅 network-agent + cubelet），计算节点通过 `ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR` 注册。
+- **控制面/计算面分离**：1 个控制节点（cube-api / CubeMaster / cube-proxy / coredns / webui / MySQL / Redis）+ N 个轻量计算节点（仅 network-agent + cubelet），计算节点通过 `ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR` 注册。
 - **模板主动分发**：CubeMaster 把 OCI 镜像烤成 ext4 rootfs 后推送 replica 到各计算节点，本地取内存快照，起沙箱走纯本地 FICLONE 克隆、零网络 IO；`/data/cubelet` 必须 XFS + reflink。
 - **密度推导三步法**：按沙箱规格（1 核 / 4096 MiB / 10 GiB 可写层）与调度参数（内存预留 10 GiB、内存超卖 2 倍、CPU 超卖 3 倍封顶 80%）推算理论上限 117；区分安全边界（58，不超卖）与账面天花板（117）的含义；实测稳态 80-100。
 - **E2B SDK 直接接入**：训练侧调度代码无需特殊适配；两阶段任务之间显式重设环境变量，绕开 login shell 状态不延续的问题。

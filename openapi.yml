@@ -135,6 +135,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Sandbox state cannot be confirmed yet; retry
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Seconds to wait before retrying
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
     delete:
       tags:
       - handlers::sandboxes
@@ -232,7 +245,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry
+          description: The sandbox state or requested minimum idle window could not be confirmed; retry
           headers:
             Retry-After:
               schema:
@@ -272,6 +285,12 @@ paths:
                 $ref: '#/components/schemas/ExposedPortEndpoint'
         '400':
           description: Invalid container port
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Host-port endpoint lookup is disabled (CUBE_API_ALLOW_GET_HOST_PORT is not enabled)
           content:
             application/json:
               schema:
@@ -493,6 +512,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Another lifecycle operation prevents changing the timeout
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '500':
           description: Unexpected backend error
           content:
@@ -653,6 +678,57 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+  /sandboxes/{sandboxID}/volumes:
+    post:
+      tags:
+      - handlers::sandboxes
+      operationId: attach_sandbox_volume
+      summary: Attach a plugin volume to a running sandbox
+      description: |-
+        Mounts one existing plugin volume into a running sandbox. The same
+        volume, path, and readOnly flag can be sent again and succeeds. A
+        different path or flag is rejected. Pause, resume, and snapshot keep
+        the mount. There is no detach API.
+      parameters:
+      - name: sandboxID
+        in: path
+        description: Sandbox identifier
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AttachVolumeRequest'
+        required: true
+      responses:
+        '204':
+          description: Volume attached
+        '400':
+          description: Invalid volume id or path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Sandbox or volume not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Sandbox cannot accept the volume
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Unexpected backend error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /sandboxes/{sandboxID}/timeout:
     post:
       tags:
@@ -682,6 +758,12 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '404':
           description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Another lifecycle operation prevents changing the timeout
           content:
             application/json:
               schema:
@@ -1326,7 +1408,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry
+          description: The sandbox state or requested minimum idle window could not be confirmed; retry
           headers:
             Retry-After:
               schema:
@@ -1788,9 +1870,9 @@ components:
           format: int32
           description: |-
             Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
-            and a positive value ensures at least that much remaining lifetime. For an
-            already-running sandbox, a shorter positive window is ignored; use
-            POST /sandboxes/{id}/timeout to shorten it.
+            and a positive value ensures at least that much remaining idle time without
+            shortening a longer or unlimited window. Use POST /sandboxes/{id}/timeout
+            to shorten it.
             Zero and values below -1 are invalid.
     ConnectSandboxV2:
       allOf:
@@ -2049,6 +2131,13 @@ components:
           description: |-
             Whether CubeMaster bakes the CubeEgress root CA into the template rootfs.
             Omitted or null defaults to true on CubeMaster.
+        with_cube_ca_env:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            Configure application CA environment defaults when CA baking is enabled.
+            False keeps CA baking without automatic runtime environment variables.
         writableLayerSize:
           type:
           - string
@@ -2358,7 +2447,7 @@ components:
         endAt:
           type: string
           format: date-time
-          description: Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+          description: Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
         envdVersion:
           type: string
         memoryMB:
@@ -2591,6 +2680,14 @@ components:
           - string
           - 'null'
           description: Never, OnFailure or Always. Omitted means Never.
+        rootfsSize:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Optional target rootfs size as a Kubernetes quantity string in 512Mi
+            steps, up to 1Pi (e.g. `"2560Mi"`, `"20Gi"`). Scale-up only against
+            the template or snapshot baseline; shrinking is rejected.
         secure:
           type:
           - boolean
@@ -3049,7 +3146,7 @@ components:
         endAt:
           type: string
           format: date-time
-          description: Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+          description: Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
         envdAccessToken:
           type:
           - string
@@ -3114,11 +3211,9 @@ components:
         Sandbox lifecycle configuration. Mirrors the e2b SDK's `lifecycle` object —
         see https://e2b.dev/docs/sandbox/auto-resume for the canonical reference.
 
-        `on_timeout` decides what happens when the sandbox idle timer fires; the
-        historical default is "kill" (delete the sandbox) which matches today's
-        behaviour. `auto_resume` only takes effect when `on_timeout = "pause"` —
-        it tells the proxy/sidecar to wake a paused sandbox up automatically when
-        activity arrives, instead of returning an error.
+        `on_timeout` selects the action when the sandbox is idle: "kill" (delete,
+        the default) or "pause". With "pause", enabling `auto_resume` allows an
+        authorized incoming request to wake the sandbox.
       properties:
         autoResume:
           type: boolean
@@ -3339,6 +3434,25 @@ components:
           type:
           - string
           - 'null'
+    AttachVolumeRequest:
+      type: object
+      description: |-
+        Request body for POST /sandboxes/{sandboxID}/volumes.
+
+        `path` is an absolute container path below `/`. `readOnly` defaults to false.
+      required:
+      - volumeID
+      - path
+      properties:
+        volumeID:
+          type: string
+          description: Existing plugin volume id.
+        path:
+          type: string
+          description: Absolute mount path inside the sandbox, below `/`.
+        readOnly:
+          type: boolean
+          description: Mount the volume read-only. Defaults to false.
     SetTimeoutRequest:
       type: object
       description: Request body for POST /sandboxes/{id}/timeout

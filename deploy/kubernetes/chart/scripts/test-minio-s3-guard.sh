@@ -64,7 +64,7 @@ grep -q "S3FS_EXTRA_OPTS='-ouse_path_request_style'" "$TMP_DIR/default.yaml" || 
 
 # External S3 requires minio.enabled=false; the two config families do not overlap.
 helm template minio-external "$CHART_DIR" $COMMON_SETS \
-  --set minio.enabled=false \
+  --set minio.enabled=false --set cubeCubestor.enabled=false \
   --set-string volumeS3.endpoint=https://s3.example.com \
   --set-string volumeS3.accessKeyId=ak \
   --set-string volumeS3.secretAccessKey=sk \
@@ -90,7 +90,8 @@ grep -q "S3FS_EXTRA_OPTS='-ouse_path_request_style -oallow_other'" "$TMP_DIR/ext
 
 # existingSecret also requires minio.enabled=false and does not create the chart Secret.
 helm template minio-existing "$CHART_DIR" $COMMON_SETS \
-  --set minio.enabled=false \
+  --set minio.enabled=false --set cubeCubestor.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=false \
   --set-string volumeS3.existingSecret=my-s3-secret \
   > "$TMP_DIR/existing.yaml"
 if grep -q 'app.kubernetes.io/component: minio' "$TMP_DIR/existing.yaml"; then
@@ -108,7 +109,8 @@ grep -q 'secretName: my-s3-secret' "$TMP_DIR/existing.yaml" || {
 
 # minio.enabled=false without an external S3 backend deploys neither.
 helm template minio-off "$CHART_DIR" $COMMON_SETS \
-  --set minio.enabled=false \
+  --set minio.enabled=false --set cubeCubestor.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=false \
   > "$TMP_DIR/off.yaml"
 if grep -q 'app.kubernetes.io/component: minio' "$TMP_DIR/off.yaml"; then
   echo "minio.enabled=false must skip chart-managed MinIO" >&2
@@ -143,7 +145,8 @@ expect_fail minio-and-s3 "$TMP_DIR/both.err" \
 # does not hide the missing-keys error).
 expect_fail minio-s3-incomplete "$TMP_DIR/incomplete.err" \
   'volumeS3.endpoint requires' \
-  --set minio.enabled=false \
+  --set minio.enabled=false --set cubeCubestor.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=false \
   --set-string volumeS3.endpoint=https://s3.example.com
 
 echo "MinIO / volumeS3 skip guard passed"

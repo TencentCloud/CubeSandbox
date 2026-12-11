@@ -189,17 +189,19 @@ with Sandbox.create(template=template_id) as sandbox:
 
 与 `pause.py` 类似，但暂停/恢复完全交给平台自动管理。`lifecycle` 参数与 e2b SDK 对齐
 （参考 [e2b 文档](https://e2b.dev/docs/sandbox/auto-resume)）：`on_timeout="pause"`
-表示空闲超时后由 sidecar 触发暂停；`auto_resume=True` 让下一次请求命中
+表示业务入站流量空闲超时后自动暂停；`auto_resume=True` 让下一次已授权请求命中
 暂停沙箱时自动恢复：
 
 ```python
 sandbox = Sandbox.create(
     template=template_id,
-    timeout=30,             # auto-pause sidecar 用作空闲阈值
+    timeout=30,             # 业务入站流量的空闲阈值（秒）
     lifecycle={"on_timeout": "pause", "auto_resume": True},
 )
 sandbox.run_code("print('first call')")
-time.sleep(45)              # 超过空闲阈值，sidecar 暂停沙箱
+# 只查询控制面，不触发恢复。完整示例包含超时处理。
+while sandbox.get_info().get("state") != "paused":
+    time.sleep(1)
 sandbox.run_code("print('back from a transparent resume')")
 sandbox.kill()
 ```
@@ -213,11 +215,12 @@ sandbox.kill()
 ```python
 sandbox = Sandbox.create(
     template=template_id,
-    timeout=30,             # 扫描器使用的空闲阈值
+    timeout=30,             # 业务入站流量的空闲阈值（秒）
     lifecycle={"on_timeout": "kill"},
 )
 sandbox.run_code("print('first call')")
-time.sleep(50)              # 超过空闲阈值，扫描器销毁沙箱
+while any(s.get("sandboxID") == sandbox.sandbox_id for s in Sandbox.list()):
+    time.sleep(1)
 try:
     sandbox.run_code("print('should never run')")
 except Exception as exc:
@@ -303,6 +306,9 @@ sandbox-curl-sandbox.py（数据面 / HTTP）
 - `CUBE_SERVICE_PORT`：`sandbox-port-mapping.py` 的服务端口（默认 8080）。
   两个 curl 类脚本的服务端口都需在模板的 `--expose-port` 中声明
   （`sandbox-curl-sandbox.py` 固定用 8080）。
+- `sandbox-port-mapping.py` 需要部署时设置 `CUBE_API_ALLOW_GET_HOST_PORT=true`
+  （Helm：`controlPlane.api.allowGetHostPort`）；该开关默认关闭，关闭时查询端点
+  会返回 403。
 - B 以 `allow_public_traffic=False` 创建也可以 —— curl 示例会自动携带 B 的
   `traffic_access_token`。
 

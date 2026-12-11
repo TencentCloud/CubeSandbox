@@ -3,9 +3,9 @@
 ::: warning 即将废弃（自 v0.9.0 起）
 CubeS3lvol（`backend=s3`）已自 **v0.9.0** 起标记为**即将废弃（Deprecated）**，计划在 **v1.0.0** 中移除。
 
-- **替代方案**：跨节点模板共享、暂停/恢复与快照请改用 [JuiceFS（`backend=jfs`，预览版）](./juicefs.md)；单机场景继续使用默认的 `xfs` 后端。
+- **替代方案**：跨节点模板共享、暂停/恢复与快照请改用 [Cubestor（`backend=cubestor`）](./cubestor.md)；单机场景继续使用默认的 `xfs` 后端。
 - **不受影响的功能**：仅 `CubeS3lvol`（`backend=s3`）即将废弃，**S3 Volume 插件、S3 模板制品存储（`s3Backed`）以及 JuiceFS 对接 S3/COS/MinIO 均不受影响**。
-- **存量资源说明**：已有的 `s3` 模板与快照不支持原地转换为 `jfs`，请使用 `--backend jfs` 重新创建模板。
+- **存量资源说明**：已有的 `s3` 模板与快照不支持原地转换为 `cubestor`，请使用 `--backend cubestor` 重新创建模板。
 :::
 
 ### v1.0.0 移除前的 `s3` 资源清理清单

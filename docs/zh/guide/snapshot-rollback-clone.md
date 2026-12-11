@@ -225,7 +225,7 @@ for sb in forks:
 
 ## 回滚（Rollback）
 
-`sb.rollback(snapshot_id)` 把当前沙箱**原地**恢复到指定快照的状态：文件系统完全还原，**沙箱 ID 不变**，`sb` 对象可以继续使用。回滚只支持 **full** 快照——对 fs-only 快照回滚会被拒绝（`snapshot_filesystem_only_rollback_unsupported`，见上文对比表）。
+`sb.rollback(snapshot_id)` 把当前沙箱**原地**恢复到指定快照的状态：文件系统完全还原，**沙箱 ID 不变**，`sb` 对象可以继续使用。回滚只支持 **full** 快照——对 fs-only 快照回滚会被拒绝（`snapshot_filesystem_only_rollback_unsupported`，见上文对比表）。同时，回滚要求沙箱当前的卷挂载与快照时一致；如果快照之后新挂载了卷，回滚会返回 `409 snapshot_rollback_volume_mounts_changed`。
 
 ```python
 sb = Sandbox.create(template=TEMPLATE_ID)

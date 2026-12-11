@@ -16,12 +16,15 @@ import (
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	errorcodev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
 	"gorm.io/gorm"
 )
 
@@ -552,6 +555,7 @@ func TestRunSnapshotCreateJobWritesThinReplica(t *testing.T) {
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string {
 		return hostIP
 	})
+	patchSnapshotCompletionForTest(patches)
 	patches.ApplyFunc(UpsertReplica, func(ctx context.Context, templateID, instanceType string, replica ReplicaStatus) error {
 		upsertCalled = true
 		upserted = replica
@@ -633,6 +637,7 @@ func TestRunSnapshotCreateJobPersistsS3RemoteUUIDs(t *testing.T) {
 	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
 		return nil, gorm.ErrRecordNotFound
 	})
+	patchSnapshotCompletionForTest(patches)
 	patches.ApplyFunc(UpsertReplica, func(ctx context.Context, templateID, instanceType string, replica ReplicaStatus) error {
 		return nil
 	})
@@ -684,6 +689,7 @@ func TestRunSnapshotCreateJobEmptyRemoteUUIDsMarksFailedNotJobError(t *testing.T
 	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
 		return nil, gorm.ErrRecordNotFound
 	})
+	patchSnapshotCompletionForTest(patches)
 	patches.ApplyFunc(UpsertReplica, func(ctx context.Context, templateID, instanceType string, replica ReplicaStatus) error {
 		return nil
 	})
@@ -754,6 +760,7 @@ func TestRunSnapshotCreateJobAnchorsTTLExpiryAtReady(t *testing.T) {
 	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
 		return &models.TemplateImageJob{JobID: jobID, RequestJSON: requestJSON}, nil
 	})
+	patchSnapshotCompletionForTest(patches)
 	patches.ApplyFunc(UpsertReplica, func(ctx context.Context, templateID, instanceType string, replica ReplicaStatus) error {
 		return nil
 	})
@@ -923,6 +930,59 @@ func TestSnapshotDeleteLocatorsFallsBackToCallerProvidedLocators(t *testing.T) {
 	}
 	// v5: locators carry only (NodeID, NodeIP); cubelet derives Objects /
 	// SnapshotPath from its local catalog.
+}
+
+func TestSnapshotDeleteLocatorsCubestorIncludesEveryHealthyNode(t *testing.T) {
+	origNodes := cubestorCleanupNodes
+	t.Cleanup(func() { cubestorCleanupNodes = origNodes })
+	cubestorCleanupNodes = func(string) []*node.Node {
+		return []*node.Node{
+			testNode("node-a", "10.0.0.1"),
+			testNode("node-b", "10.0.0.2"),
+			testNode("node-c", "10.0.0.3"),
+		}
+	}
+
+	locators, err := snapshotDeleteLocators(&templateCleanupTargets{
+		InstanceType: cubeboxv1.InstanceType_cubebox.String(),
+		Snapshot: &models.SnapshotRecord{
+			SnapshotID:   "snap-cubestor",
+			Backend:      constants.SnapshotBackendCubestor,
+			OriginNodeID: "node-a",
+			OriginNodeIP: "10.0.0.1",
+		},
+		Replicas: []models.TemplateReplica{{
+			TemplateID: "snap-cubestor",
+			NodeID:     "node-a",
+			NodeIP:     "10.0.0.1",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("snapshotDeleteLocators returned error: %v", err)
+	}
+	if len(locators) != 3 || locators[0].NodeID != "node-a" || locators[1].NodeID != "node-b" || locators[2].NodeID != "node-c" {
+		t.Fatalf("cubestor snapshot locators = %+v, want node-a, node-b, node-c", locators)
+	}
+
+	// Non-cubestor backends still clean up only replica nodes.
+	xfsLocators, err := snapshotDeleteLocators(&templateCleanupTargets{
+		InstanceType: cubeboxv1.InstanceType_cubebox.String(),
+		Snapshot: &models.SnapshotRecord{
+			SnapshotID: "snap-xfs",
+			Backend:    constants.SnapshotBackendXFS,
+		},
+		Replicas: []models.TemplateReplica{{
+			TemplateID: "snap-xfs",
+			NodeID:     "node-a",
+			NodeIP:     "10.0.0.1",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("snapshotDeleteLocators(xfs) returned error: %v", err)
+	}
+	if len(xfsLocators) != 1 || xfsLocators[0].NodeID != "node-a" {
+		t.Fatalf("xfs snapshot locators = %+v, want only node-a", xfsLocators)
+	}
 }
 
 func TestValidateSnapshotMetricsRejectsMissingKeys(t *testing.T) {
@@ -1246,5 +1306,208 @@ func TestExecuteSnapshotDeleteJobReturnsReadyWithoutJobLookup(t *testing.T) {
 	}
 	if getJobInfoCallCount != 0 {
 		t.Fatalf("GetTemplateImageJobInfo called %d time(s), want 0", getJobInfoCallCount)
+	}
+}
+
+func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
+	successCommitRsp := &cubeboxv1.CommitSandboxResponse{
+		Ret:          &errorcodev1.Ret{RetCode: errorcodev1.ErrorCode_Success},
+		SnapshotPath: "/data/snapshots/snap-1",
+		SnapshotMode: string(snapshotmode.FsOnly),
+	}
+	failedCommitRsp := &cubeboxv1.CommitSandboxResponse{
+		Ret: &errorcodev1.Ret{RetCode: errorcodev1.ErrorCode_GrpcError, RetMsg: "commit failed"},
+	}
+
+	cases := []struct {
+		name             string
+		backend          string
+		commitRsp        *cubeboxv1.CommitSandboxResponse
+		cleanupErr       error
+		cleanupRetCode   errorcodev1.ErrorCode
+		statusRsp        *snapshotv1.StatusResponse
+		statusErr        error
+		wantStatusQuery  bool
+		wantRemoteStatus string
+		wantHasRemote    bool
+		wantWatch        bool
+		wantWatchMode    snapshotmode.Mode
+	}{
+		{
+			name:             "cubestor pre-commit failure with cleanup success settles failed",
+			backend:          constants.SnapshotBackendCubestor,
+			wantRemoteStatus: constants.RemoteStatusFailed,
+			wantHasRemote:    true,
+		},
+		{
+			name:             "jfs commit error response with cleanup failure still settles failed",
+			backend:          constants.SnapshotBackendJFS,
+			commitRsp:        failedCommitRsp,
+			cleanupErr:       errors.New("cleanup timeout"),
+			wantRemoteStatus: constants.RemoteStatusFailed,
+			wantHasRemote:    true,
+		},
+		{
+			name:             "jfs lost commit response with cleanup failure and running writeback hands off to remotestatus",
+			backend:          constants.SnapshotBackendJFS,
+			cleanupErr:       errors.New("cleanup timeout"),
+			statusRsp:        &snapshotv1.StatusResponse{State: constants.RemoteStatusRunning},
+			wantStatusQuery:  true,
+			wantRemoteStatus: constants.RemoteStatusInProgress,
+			wantHasRemote:    true,
+			wantWatch:        true,
+			wantWatchMode:    snapshotmode.Full,
+		},
+		{
+			name:             "jfs lost commit response with cleanup failure and status query error hands off to remotestatus",
+			backend:          constants.SnapshotBackendJFS,
+			cleanupErr:       errors.New("cleanup timeout"),
+			statusErr:        errors.New("node unreachable"),
+			wantStatusQuery:  true,
+			wantRemoteStatus: constants.RemoteStatusInProgress,
+			wantHasRemote:    true,
+			wantWatch:        true,
+			wantWatchMode:    snapshotmode.Full,
+		},
+		{
+			name:             "jfs lost commit response with cleanup failure and ready writeback settles ready",
+			backend:          constants.SnapshotBackendJFS,
+			cleanupErr:       errors.New("cleanup timeout"),
+			statusRsp:        &snapshotv1.StatusResponse{State: constants.RemoteStatusReady, RemoteReady: true},
+			wantStatusQuery:  true,
+			wantRemoteStatus: constants.RemoteStatusReady,
+			wantHasRemote:    true,
+		},
+		{
+			name:             "cubestor lost commit response with cleanup failure and missing catalog settles failed",
+			backend:          constants.SnapshotBackendCubestor,
+			cleanupErr:       errors.New("cleanup timeout"),
+			statusRsp:        &snapshotv1.StatusResponse{State: constants.RemoteStatusFailed},
+			wantStatusQuery:  true,
+			wantRemoteStatus: constants.RemoteStatusFailed,
+			wantHasRemote:    true,
+		},
+		{
+			name:             "s3 pre-commit failure settles failed",
+			backend:          constants.SnapshotBackendS3,
+			wantRemoteStatus: constants.RemoteStatusFailed,
+			wantHasRemote:    true,
+		},
+		{
+			name:          "xfs failure leaves remote_status unset",
+			backend:       constants.SnapshotBackendXFS,
+			wantHasRemote: false,
+		},
+		{
+			name:             "cubestor post-commit failure with successful cleanup settles failed",
+			backend:          constants.SnapshotBackendCubestor,
+			commitRsp:        successCommitRsp,
+			wantRemoteStatus: constants.RemoteStatusFailed,
+			wantHasRemote:    true,
+		},
+		{
+			name:             "cubestor post-commit failure with busy cleanup queries cubelet and hands off to remotestatus",
+			backend:          constants.SnapshotBackendCubestor,
+			commitRsp:        successCommitRsp,
+			cleanupErr:       errors.New("volume is in use"),
+			statusRsp:        &snapshotv1.StatusResponse{State: constants.RemoteStatusRunning},
+			wantStatusQuery:  true,
+			wantRemoteStatus: constants.RemoteStatusInProgress,
+			wantHasRemote:    true,
+			wantWatch:        true,
+			wantWatchMode:    snapshotmode.FsOnly,
+		},
+		{
+			name:             "jfs post-commit failure with non-success cleanup queries cubelet and hands off to remotestatus",
+			backend:          constants.SnapshotBackendJFS,
+			commitRsp:        successCommitRsp,
+			cleanupRetCode:   errorcodev1.ErrorCode_GrpcError,
+			statusRsp:        &snapshotv1.StatusResponse{State: constants.RemoteStatusRunning},
+			wantStatusQuery:  true,
+			wantRemoteStatus: constants.RemoteStatusInProgress,
+			wantHasRemote:    true,
+			wantWatch:        true,
+			wantWatchMode:    snapshotmode.FsOnly,
+		},
+		{
+			name:             "s3 post-commit failure with failed cleanup still settles failed",
+			backend:          constants.SnapshotBackendS3,
+			commitRsp:        successCommitRsp,
+			cleanupErr:       errors.New("cleanup timeout"),
+			wantRemoteStatus: constants.RemoteStatusFailed,
+			wantHasRemote:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+
+			var snapFields map[string]any
+			statusQueried := false
+			watchCalled := false
+			var watchedBackend string
+			var watchedMode snapshotmode.Mode
+
+			patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+			patches.ApplyFunc(cubelet.CleanupTemplate, func(ctx context.Context, calleeEp string, req *cubeboxv1.CleanupTemplateRequest) (*cubeboxv1.CleanupTemplateResponse, error) {
+				if tc.cleanupErr != nil {
+					return nil, tc.cleanupErr
+				}
+				code := tc.cleanupRetCode
+				if code == 0 {
+					code = errorcodev1.ErrorCode_Success
+				}
+				return &cubeboxv1.CleanupTemplateResponse{
+					Ret: &errorcodev1.Ret{RetCode: code},
+				}, nil
+			})
+			patches.ApplyFunc(cubelet.SnapshotStatus, func(ctx context.Context, calleeEp string, req *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error) {
+				statusQueried = true
+				return tc.statusRsp, tc.statusErr
+			})
+			patches.ApplyFunc(deleteReplicasByTemplateID, func(ctx context.Context, templateID string) error { return nil })
+			patches.ApplyFunc(updateSnapshotFields, func(ctx context.Context, templateID string, fields map[string]any) error {
+				snapFields = fields
+				return nil
+			})
+			patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, fields map[string]any) error { return nil })
+			patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {})
+			patches.ApplyFunc(remotestatus.WatchSnapshot, func(ctx context.Context, snapshotID, nodeID, nodeIP, backend, exportUUIDs string, mode snapshotmode.Mode) {
+				watchCalled = true
+				watchedBackend = backend
+				watchedMode = mode
+			})
+
+			err := failSnapshotCreateJob(context.Background(), "job-1", "snap-1", "10.0.0.1", "/data/snapshots/snap-1", tc.commitRsp, errors.New("boom"), tc.backend)
+			if err != nil {
+				t.Fatalf("failSnapshotCreateJob returned error: %v", err)
+			}
+			if statusQueried != tc.wantStatusQuery {
+				t.Fatalf("SnapshotStatus queried=%v, want %v", statusQueried, tc.wantStatusQuery)
+			}
+			if snapFields["status"] != StatusFailed {
+				t.Fatalf("status=%v, want %s", snapFields["status"], StatusFailed)
+			}
+			gotRemote, ok := snapFields["remote_status"]
+			if ok != tc.wantHasRemote {
+				t.Fatalf("has remote_status=%v (val=%v), want %v", ok, gotRemote, tc.wantHasRemote)
+			}
+			if tc.wantHasRemote && gotRemote != tc.wantRemoteStatus {
+				t.Fatalf("remote_status=%v, want %s", gotRemote, tc.wantRemoteStatus)
+			}
+			if watchCalled != tc.wantWatch {
+				t.Fatalf("WatchSnapshot called=%v, want %v", watchCalled, tc.wantWatch)
+			}
+			if tc.wantWatch {
+				if watchedBackend != tc.backend {
+					t.Fatalf("watchedBackend=%q, want %q", watchedBackend, tc.backend)
+				}
+				if watchedMode != tc.wantWatchMode {
+					t.Fatalf("watchedMode=%q, want %q", watchedMode, tc.wantWatchMode)
+				}
+			}
+		})
 	}
 }

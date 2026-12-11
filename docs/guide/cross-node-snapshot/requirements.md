@@ -1,10 +1,13 @@
-# Cross-node migration requirements
+# Cross-node migration overview
 
 **Cross-node migration** here means restoring a Pause package or starting from a Snapshot on another node with Resume / FromSnap. It is not live migration of a running VM.
 
-The default `xfs` backend keeps rootfs, memory, and metadata on the origin. Cross-node migration uses the shared **JuiceFS (`jfs`, Preview)** backend, mounted by every eligible node.
+The default `xfs` backend keeps rootfs, memory, and metadata on the origin. Cross-node migration uses a shared backend mounted by every eligible node:
 
-See [JuiceFS service configuration](./juicefs.md) and [Snapshot, Rollback & Clone](../snapshot-rollback-clone.md).
+- **Cubestor (`cubestor`, Preview)**: keeps runtime I/O on a node-local XFS working volume and uploads only dirty blocks to a shared JuiceFS baseline, keeping the hot path local while templates, snapshots, and pause packages remain visible to every node. See [Cubestor service configuration](./cubestor.md).
+- **JuiceFS (`jfs`, Preview)**: stores files on one JuiceFS mounted by every eligible node. See [JuiceFS service configuration](./juicefs.md).
+
+See also [Snapshot, Rollback & Clone](../snapshot-rollback-clone.md).
 
 ## Requirements
 
@@ -12,7 +15,7 @@ Cross-node Resume / FromSnap requires all conditions below.
 
 ### Use a shared backend
 
-Pass `--backend jfs` when building the template. Templates, sandboxes, pause packages, and snapshots inherit that choice; a derived chain cannot change backend. Omitting the flag selects `xfs`.
+Pass `--backend cubestor|jfs` when building the template. Templates, sandboxes, pause packages, and snapshots inherit that choice; a derived chain cannot change backend. Omitting the flag selects `xfs`.
 
 ```bash
 cubemastercli tpl create-from-image \
@@ -24,7 +27,7 @@ cubemastercli tpl create-from-image \
   --probe-path /health
 ```
 
-Check `BACKEND` with `cubemastercli cubebox template list`. Existing templates cannot be converted between `xfs` and `jfs` in place.
+Check `BACKEND` with `cubemastercli cubebox template list`. Existing templates cannot be converted between `xfs`, `cubestor`, and `jfs` in place.
 
 ### The origin cannot schedule
 
@@ -44,7 +47,7 @@ External storage adds placement constraints:
 
 Master evaluates persisted database state:
 
-> Cross-node placement is allowed when the template uses the shared `jfs` backend and `remote_status == ready`.
+> Cross-node placement is allowed when the template uses a shared backend (`cubestor` or `jfs`) and `remote_status == ready`.
 
 The state machine is `pending → inprogress → ready / failed`. `ready` means rootfs, memory, and metadata are complete on the shared backend. Data that is not ready remains usable on the origin but cannot migrate. `xfs` leaves the status empty and therefore restores only on the origin.
 
@@ -71,37 +74,129 @@ Per-node `HostFacts` are also available with `cubeopscli node list --json`.
 
 By default, both equality gates apply. Machines that share a CPU and differ only by a host-kernel patch level can be exempted from the kernel gate by binding them to a [machine type](../node-operations.md#machine-types).
 
-## Inspection commands
+## Shared data readiness check
 
-```bash
-# Backend and pause-package status
-cubemastercli cubebox list --all
+Creating a snapshot or pausing a sandbox runs in two stages:
 
-# Snapshot backend, remote_status, origin, and replicas
-cubemastercli cubebox snapshot list
-cubemastercli cubebox snapshot info --snapshot-id <snapshot-id>
+- The artifact is already ready on the origin when the API returns, so you can **immediately restore or start from it on the origin node**.
+- Remote upload continues asynchronously in the background; while uploading, **starting from the snapshot or resuming on a non-origin node fails immediately**.
+- Once the upload finishes (`remote_status == ready`), every compatible node can restore or start from it.
 
-# Template backend
-cubemastercli cubebox template list
-cubemastercli cubebox template info <template-id>
+::: code-group
 
-# Node health, isolation, and HostFacts
-cubeopscli --address 127.0.0.1 --port 3010 node list
-cubeopscli --address 127.0.0.1 --port 3010 node list --json
+```python [Python]
+from cubesandbox import Sandbox
 
-# Restore-compatibility classes: groups of nodes sharing cpuid_hash and host_kernel_release
-cubeopscli --address 127.0.0.1 --port 3010 node groups
-cubeopscli --address 127.0.0.1 --port 3010 node groups --detail
+# Snapshot: ready on the origin as soon as the API returns
+sbx = Sandbox.create(template="<shared-backend-template>")
+snap = sbx.create_snapshot("v1")
+
+# Query snapshot status once
+snap = Sandbox.get_snapshot(snap.snapshot_id)
+print(snap.remote_status)
+
+# Wait for remote upload to finish
+snap = Sandbox.wait_snapshot_remote_ready(snap.snapshot_id, timeout=300)
+assert snap.is_remote_ready  # snap.remote_status == "ready"
+
+# Pause: ready on the origin as soon as the API returns
+sbx.pause()
+
+# Query pause status once
+info = sbx.get_info()
+print(info.backend, info.pause_snapshot_id, info.pause_remote_status)
+
+# Poll until pause remote upload finishes
+info = sbx.wait_pause_remote_ready(timeout=300)
+assert info.is_pause_remote_ready
 ```
 
-| Object | Field | Purpose |
-|---|---|---|
-| Sandbox | `backend`, `remote` | CoW backend and pause-package sync state |
-| Snapshot | `backend`, `remote_status` | Whether cross-node placement is allowed |
-| Snapshot | `origin_node_id`, `origin_node_ip` | Origin identity |
-| Snapshot | `replicas` | Per-node status, phase, and error |
-| Template | `BACKEND` | Backend inherited by derived resources |
-| Node | `HostFacts` | CPU and kernel comparison |
-| Node group | shared `cpuid_hash` + `host_kernel_release` | Restore-compatibility class and members |
+```go [Go]
+client := cubesandbox.NewClient(cubesandbox.Config{})
 
-See [Node Operations](../node-operations.md) for isolation and [CLI Tools](../cli-tools.md) for full command documentation.
+// Snapshot: ready on the origin as soon as the API returns
+sbx, err := client.Create(ctx, cubesandbox.CreateOptions{TemplateID: "<shared-backend-template>"})
+snap, err := sbx.CreateSnapshot(ctx, "v1")
+
+// Query snapshot status once
+snap, err = client.GetSnapshot(ctx, snap.SnapshotID)
+fmt.Println(snap.RemoteStatus)
+
+// Wait for remote upload to finish
+snap, err = client.WaitSnapshotRemoteReady(ctx, snap.SnapshotID, 5*time.Minute, time.Second)
+// snap.IsRemoteReady() == true  // snap.RemoteStatus == "ready"
+
+// Pause: ready on the origin as soon as the API returns
+err = sbx.Pause(ctx, cubesandbox.PauseOptions{})
+
+// Query pause status once
+info, err := sbx.GetInfo(ctx)
+fmt.Println(info.Backend, info.PauseSnapshotID, info.PauseRemoteStatus)
+
+// Poll until pause remote upload finishes
+info, err = sbx.WaitPauseRemoteReady(ctx, 5*time.Minute, time.Second)
+// info.IsPauseRemoteReady() == true
+```
+
+```ts [Node.js]
+import { Sandbox } from "@cubesandbox/sdk";
+
+// Snapshot: ready on the origin as soon as the API returns
+const sbx = await Sandbox.create({ template: "<shared-backend-template>" });
+let snap = await sbx.createSnapshot("v1");
+
+// Query snapshot status once
+snap = (await Sandbox.getSnapshot(snap.snapshotId))!;
+console.log(snap.remoteStatus);
+
+// Wait for remote upload to finish
+snap = await Sandbox.waitSnapshotRemoteReady(snap.snapshotId, { timeoutMs: 300_000 });
+// snap.isRemoteReady === true  // snap.remoteStatus === "ready"
+
+// Pause: ready on the origin as soon as the API returns
+await sbx.pause();
+
+// Query pause status once
+let info = await sbx.getInfo();
+console.log(info.backend, info.pauseSnapshotID, info.pauseRemoteStatus);
+
+// Poll until pause remote upload finishes
+info = await sbx.waitPauseRemoteReady({ timeoutMs: 300_000 });
+// info.pauseRemoteStatus === "ready"
+```
+
+:::
+
+You can also query the status directly via CubeAPI HTTP endpoints:
+
+```bash
+# Query snapshot remoteStatus (filtered by snapshotID)
+curl -H "X-API-Key: <api-key>" \
+  "http://<cubeapi-host>:3000/snapshots?name=<snapshot-id>"
+
+# Query paused sandbox pauseRemoteStatus
+curl -H "X-API-Key: <api-key>" \
+  "http://<cubeapi-host>:3000/sandboxes/<sandbox-id>"
+```
+
+Key response fields:
+
+```json
+// GET /snapshots?name=<snapshot-id>
+[
+  {
+    "snapshotID": "snap-01abc",
+    "backend": "cubestor",
+    "remoteStatus": "ready"
+  }
+]
+
+// GET /sandboxes/<sandbox-id>
+{
+  "sandboxID": "sb-01abc",
+  "state": "paused",
+  "backend": "cubestor",
+  "pauseSnapshotID": "snap-pause-01abc",
+  "pauseRemoteStatus": "ready"
+}
+```

@@ -66,6 +66,16 @@ struct ControlV1 {
 
 type ControlExportFn = unsafe extern "C" fn(*mut *const ControlV1) -> c_int;
 
+#[repr(C)]
+struct CloneV1 {
+    abi_version: u32,
+    clone_volume: Option<
+        unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int,
+    >,
+}
+
+type CloneExportFn = unsafe extern "C" fn(*mut *const CloneV1) -> c_int;
+
 static LOADED: Mutex<Option<String>> = Mutex::new(None);
 
 struct PluginStore {
@@ -77,6 +87,7 @@ struct PluginLifetime {
     library: *mut c_void,
     vtable: *const PluginV1,
     control: *const ControlV1,
+    clone: *const CloneV1,
 }
 
 struct PluginVolume {
@@ -201,11 +212,19 @@ unsafe fn load_vtable(library: *mut c_void, config: &str) -> Result<PluginStore>
             return Err(err);
         }
     };
+    let clone = match load_clone(library) {
+        Ok(clone) => clone,
+        Err(err) => {
+            (*vtable).shutdown.unwrap()();
+            return Err(err);
+        }
+    };
     Ok(PluginStore {
         lifetime: Arc::new(PluginLifetime {
             library,
             vtable,
             control,
+            clone,
         }),
         caps,
     })
@@ -247,6 +266,36 @@ unsafe fn load_control(library: *mut c_void) -> Result<*const ControlV1> {
         if missing {
             return Err(Error::einval("shared plugin control vtable is incomplete"));
         }
+    }
+    Ok(vtable)
+}
+
+/// # Safety
+/// `library` must be a valid non-null handle returned by `libc::dlopen`.
+unsafe fn load_clone(library: *mut c_void) -> Result<*const CloneV1> {
+    let symbol = CString::new("cubestor_shared_plugin_clone_v1").unwrap();
+    libc::dlerror();
+    let export = libc::dlsym(library, symbol.as_ptr());
+    if export.is_null() || !dl_error_clear() {
+        return Ok(std::ptr::null());
+    }
+    let export: CloneExportFn = std::mem::transmute(export);
+    let mut vtable: *const CloneV1 = std::ptr::null();
+    let rc = export(&mut vtable);
+    if rc != 0 || vtable.is_null() {
+        return Err(Error::new(
+            if rc == 0 { libc::EINVAL } else { rc },
+            "shared plugin did not return a clone vtable",
+        ));
+    }
+    if (*vtable).abi_version != 1 {
+        return Err(Error::einval(format!(
+            "shared plugin clone abi {} is not supported",
+            (*vtable).abi_version
+        )));
+    }
+    if (*vtable).clone_volume.is_none() {
+        return Err(Error::einval("shared plugin clone vtable is incomplete"));
     }
     Ok(vtable)
 }
@@ -399,6 +448,37 @@ impl SharedStore for PluginStore {
             ));
         }
         Ok(removed != 0)
+    }
+
+    fn clone_volume(&self, src: &str, dst: &str) -> Result<()> {
+        if self.lifetime.clone.is_null() {
+            return Err(Error::enotsup("shared plugin cannot clone volumes"));
+        }
+        // SAFETY: `clone` was validated at load time and stays alive via `self.lifetime`.
+        let clone_fn = unsafe { (*self.lifetime.clone).clone_volume }
+            .ok_or_else(|| Error::enotsup("shared plugin cannot clone volumes"))?;
+        let c_src = CString::new(src.as_bytes())
+            .map_err(|_| Error::einval(format!("invalid shared volume name {src}")))?;
+        let c_dst = CString::new(dst.as_bytes())
+            .map_err(|_| Error::einval(format!("invalid shared volume name {dst}")))?;
+        let mut err = [0u8; 256];
+        // SAFETY: `clone_fn` came from the validated clone vtable backed by
+        // `self.lifetime`; pointer arguments remain valid for the call.
+        let rc = unsafe {
+            clone_fn(
+                c_src.as_ptr(),
+                c_dst.as_ptr(),
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(Error::new(
+                rc,
+                plugin_message(&err, &format!("clone shared {src} -> {dst}")),
+            ));
+        }
+        Ok(())
     }
 
     fn sync_namespace(&self) -> Result<()> {

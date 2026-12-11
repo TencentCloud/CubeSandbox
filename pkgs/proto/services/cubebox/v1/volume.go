@@ -7,17 +7,32 @@ package cubebox
 // from volume records.
 const AnnotationPluginVolumeSources = "plugin-volume-sources"
 
+// AnnotationRuntimeVolumeHotplug is the Update annotation that carries one
+// plugin volume to attach to a running sandbox. CubeMaster writes it and
+// Cubelet reads it. It is not stored on the sandbox spec.
+const AnnotationRuntimeVolumeHotplug = "cube.runtime.volume.hotplug"
+
 // ExtPausePluginVolumeIDs is the complete JSON list of plugin volumes in a
 // pause package, including volumes still referenced by the node after Pause.
 const ExtPausePluginVolumeIDs = "cube-pause-plugin-volume-ids"
 
-// ExtVolumeAttachNotStarted is set to "true" by Cubelet only for failed
-// Create responses that never attempted to attach a plugin volume.
+// ExtVolumeAttachNotStarted is set to "true" by Cubelet for a failed Create
+// or Update(attach-volume) that never attempted to attach a plugin volume.
 const ExtVolumeAttachNotStarted = "cube-volume-attach-not-started"
 
-// ExtVolumeCreateRolledBack confirms that failed Create released all of its
-// plugin volume holds. The same response can carry node last-detach events.
+// ExtVolumeCreateRolledBack confirms that a failed Create or
+// Update(attach-volume) released all of its plugin volume holds. The same
+// response can carry node last-detach events.
 const ExtVolumeCreateRolledBack = "cube-volume-create-rolled-back"
+
+// ExtVolumeAttachStatus carries VolumeAttachStatusAttached or
+// VolumeAttachStatusAbsent on Update(attach-volume-status) responses.
+const ExtVolumeAttachStatus = "cube-volume-attach-status"
+
+const (
+	VolumeAttachStatusAttached = "attached"
+	VolumeAttachStatusAbsent   = "absent"
+)
 
 // ExtVolumeCreateReportFailed confirms Create completed before Cubelet
 // failed to collect the volume reference report.

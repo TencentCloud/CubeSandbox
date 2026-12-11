@@ -61,11 +61,15 @@ func stubResumeReplay(t *testing.T, db *gorm.DB, sandboxID, recordNodeID string,
 	p.ApplyFunc(cubeproxy.InvalidateBackendCache, func(context.Context, string, string) error { return nil })
 	p.ApplyFunc(pausesnap.DropPausedTombstone, func(context.Context, string, string, string) error { return nil })
 	deleteCalls = new(int)
-	p.ApplyFunc(pausesnap.Delete, func(context.Context, string) error {
+	p.ApplyFuncReturn(localcache.ReadPublishedRoute, map[string]string{"HostID": "node-b", "SandboxIP": "192.0.2.1"}, nil)
+	p.ApplyFuncReturn(pausesnap.BeginResume, "reserved", nil)
+	p.ApplyFunc(pausesnap.FinishResume, func(_ context.Context, id, snap, marker string) error {
+		require.Equal(t, sandboxID, id)
+		require.Equal(t, "snap-x", snap)
+		require.Equal(t, "reserved", marker)
 		*deleteCalls++
 		return nil
 	})
-	p.ApplyFunc(runAfterUpdateSandboxSuccessHook, func(context.Context, string, string, string, string) {})
 
 	origSetProxy := setSandboxProxyMapFn
 	t.Cleanup(func() { setSandboxProxyMapFn = origSetProxy })
@@ -111,7 +115,8 @@ func TestResumeCapacityRejectionMovesToPeer(t *testing.T) {
 		return &cubebox.ListCubeSandboxResponse{}, nil
 	})
 	var created []string
-	p.ApplyFunc(cubelet.CreatePrepared, func(_ context.Context, endpoint string, req *cubebox.RunCubeSandboxRequest, _ func() error) (*cubebox.RunCubeSandboxResponse, error) {
+	p.ApplyFunc(cubelet.CreatePrepared, func(_ context.Context, endpoint string, req *cubebox.RunCubeSandboxRequest, before func() error) (*cubebox.RunCubeSandboxResponse, error) {
+		require.NoError(t, before())
 		created = append(created, endpoint)
 		if endpoint == "origin-ip" {
 			return &cubebox.RunCubeSandboxResponse{
@@ -131,11 +136,19 @@ func TestResumeCapacityRejectionMovesToPeer(t *testing.T) {
 		dropped = append(dropped, node)
 		return nil
 	})
-	p.ApplyFunc(pausesnap.Delete, func(context.Context, string) error { return nil })
-	p.ApplyFunc(runAfterUpdateSandboxSuccessHook, func(context.Context, string, string, string, string) {})
-	origRewrite := rewriteSandboxProxyMapFn
-	t.Cleanup(func() { rewriteSandboxProxyMapFn = origRewrite })
-	rewriteSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error { return nil }
+	reverted := 0
+	p.ApplyFunc(pausesnap.BeginResume, func(_ context.Context, _, _, nodeID, _, reqID string) (string, error) {
+		return nodeID + ":" + reqID, nil
+	})
+	p.ApplyFunc(pausesnap.RevertResume, func(context.Context, string, string, string) error {
+		reverted++
+		return nil
+	})
+	p.ApplyFunc(pausesnap.FinishResume, func(context.Context, string, string, string) error { return nil })
+	p.ApplyFunc(rebaseResumePolicy, func(context.Context, *types.UpdateRequest) error { return nil })
+	p.ApplyFunc(refreshProxyMapAfterResume, func(context.Context, string, string, string, *cubebox.RunCubeSandboxResponse) error { return nil })
+	p.ApplyFuncReturn(localcache.ReadPublishedRoute, map[string]string{}, nil)
+	p.ApplyFuncReturn(localcache.RouteReadHealthy, true)
 	origGetProxy := getSandboxProxyMapFn
 	t.Cleanup(func() { getSandboxProxyMapFn = origGetProxy })
 	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }
@@ -156,6 +169,7 @@ func TestResumeCapacityRejectionMovesToPeer(t *testing.T) {
 	require.Equal(t, int(errorcode.ErrorCode_Success), res.Ret.RetCode)
 	require.Equal(t, []string{"origin-ip", "node-b-ip"}, created)
 	require.Equal(t, []string{"origin-ip"}, dropped)
+	require.Equal(t, 1, reverted)
 	place, err := sandboxspec.GetPlacement(ctx, sandboxID)
 	require.NoError(t, err)
 	require.Equal(t, "node-b", place.HostID)
@@ -198,9 +212,16 @@ func TestResumeCapacityRejectionStaysWhenPinned(t *testing.T) {
 
 func TestResumeMetadataRejectionDoesNotMove(t *testing.T) {
 	ctx := context.Background()
+	// The previous test can leave a host cached for "sb". Resume then confirms
+	// that route with Redis EXISTS. The unit-test runners have no Redis, so
+	// the dial opens the route breaker and resume stops before Cubelet reports
+	// the metadata error.
 	t.Cleanup(localcache.ResetRouteBreakerForTest())
+	localcache.DeleteSandboxCache("sb")
+	t.Cleanup(func() { localcache.DeleteSandboxCache("sb") })
 	p := gomonkey.NewPatches()
 	t.Cleanup(p.Reset)
+	p.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool { return true })
 	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 		return &pausesnap.Record{
 			SandboxID: "sb", SnapshotID: "snap-x", NodeID: "node-a", NodeIP: "origin-ip",
@@ -211,6 +232,8 @@ func TestResumeMetadataRejectionDoesNotMove(t *testing.T) {
 	p.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
 		return &cubebox.ListCubeSandboxResponse{}, nil
 	})
+	p.ApplyFuncReturn(localcache.ReadPublishedRoute, map[string]string{}, nil)
+	p.ApplyFuncReturn(localcache.RouteReadHealthy, true)
 	origGetProxy := getSandboxProxyMapFn
 	t.Cleanup(func() { getSandboxProxyMapFn = origGetProxy })
 	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }

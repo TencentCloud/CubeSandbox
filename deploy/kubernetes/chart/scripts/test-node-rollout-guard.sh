@@ -31,7 +31,9 @@ render | grep -F -A 1 'resourceNames: ["cube-node-template"]' | grep -Fx '    ve
 features=(--set cubeJuiceFS.enabled=true,observability.enabled=true)
 cmp <(render "${features[@]}" | sed -n '/^  template-/,$p') <(render "${features[@]}" --set "$scope.nodes={worker}" | sed -n '/^  template-/,$p')
 pause="$scope.upgradeStrategy.pauseResume"
-cmp <(render "${features[@]}" | sed -n '/^  template-/,$p') <(render "${features[@]}" --set "$pause.uploadPolicy=upload,$pause.uploadTimeoutSeconds=1800" | sed -n '/^  template-/,$p')
+upload_templates=$(render "${features[@]}" --set "$pause.uploadPolicy=upload,$pause.uploadTimeoutSeconds=1800" | sed -n '/^  template-/,$p')
+grep -q 'timeout 2405' <<<"$upload_templates"
+grep -q 'timeout 605' <<<"$(render "${features[@]}" | sed -n '/^  template-/,$p')"
 render | sed -n '/^  settings.json: |/{n;p;}' | jq -e '.upgradeStrategy.pauseResume | .uploadPolicy == "local" and .uploadTimeoutSeconds == 600' >/dev/null
 render "${features[@]}" --set "$pause.uploadPolicy=upload,$pause.uploadTimeoutSeconds=1800" | sed -n '/^  settings.json: |/{n;p;}' | jq -e '
   (.upgradeStrategy.pauseResume | .uploadPolicy == "upload" and .uploadTimeoutSeconds == 1800) and
@@ -44,13 +46,17 @@ reject 'uploadTimeoutSeconds must be a positive integer' --set-json "$pause.uplo
 reject 'must be under nodeRollout.upgradeStrategy.pauseResume' --set "$scope.upgradeStrategy.uploadPolicy=upload"
 reject 'must be under nodeRollout.upgradeStrategy.pauseResume' --set "$scope.upgradeStrategy.uploadTimeoutSeconds=900"
 render "${features[@]}" | sed -n '/^  settings.json: |/{n;p;}' | jq -e '
-  [.workloads[].name] == ["cube-node-pvm", "cube-node-bootstrap", "cube-node-installer", "cube-juicefs", "cube-node", "node-otelcol"]
+  [.workloads[].name] == ["cube-node-pvm", "cube-node-bootstrap", "cube-node-installer", "cube-juicefs", "cube-cubestor", "cube-node", "node-otelcol"]
+' >/dev/null
+render "${features[@]}" --set cubeCubestor.enabled=true | sed -n '/^  settings.json: |/{n;p;}' | jq -e '
+  [.workloads[].name] == ["cube-node-pvm", "cube-node-bootstrap", "cube-node-installer", "cube-juicefs", "cube-cubestor", "cube-node", "node-otelcol"] and
+  (.workloads[] | select(.name == "cube-cubestor") | .storageBackend == "cubestor")
 ' >/dev/null
 priority=$(helm template cube "$chart_dir" --show-only templates/priorityclass.yaml \
   --set-string mysql.password=test,mysql.rootPassword=test,redis.password=test)
 compute_class=$(awk '/^  name: cube-compute-/ {print $2}' <<<"$priority")
 grep -Fxq 'value: 500000' <<<"$priority"
-[[ $(render "${features[@]}" --set "$scope.enabled=false" | grep -Fc "priorityClassName: $compute_class") == 4 ]]
+[[ $(render "${features[@]}" --set "$scope.enabled=false" | grep -Fc "priorityClassName: $compute_class") == 5 ]]
 
 for filter in 'nodes={worker}' 'excludeNodes={worker}' 'nodeSelector.ring=canary'; do
   reject 'enabled=false cannot be combined' --set "$scope.enabled=false,$scope.$filter"

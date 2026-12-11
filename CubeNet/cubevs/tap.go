@@ -66,9 +66,10 @@ func ListTAPDevices() ([]TAPDevice, error) {
 	iter := m.Iterate()
 	for iter.Next(&key, &value) {
 		taps = append(taps, TAPDevice{
-			IP:      uint32ToIP(value.IP),
-			ID:      bytesToString(value.UUID[:]),
-			Ifindex: int(key),
+			IP:           uint32ToIP(value.IP),
+			ID:           bytesToString(value.UUID[:]),
+			Ifindex:      int(key),
+			LastActiveNS: value.LastActiveNS,
 		})
 	}
 	err = iter.Err()
@@ -182,9 +183,11 @@ func UpsertTAPDeviceMetadata(ifindex uint32, ip net.IP, id string, version uint3
 		return fmt.Errorf("map.Lookup failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
 	}
 
-	err = m.Update(&ifindex, &mvmID, ebpf.UpdateAny)
-	if err != nil {
-		return fmt.Errorf("map.Update failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
+	if now, err := monotonicNowNS(); err == nil {
+		mvmID.LastActiveNS = now
+	}
+	if err := m.Update(&ifindex, &mvmID, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("publish TAP metadata: %w", err)
 	}
 
 	// MVM IP <-> ifindex
@@ -256,17 +259,17 @@ type mvmVersionMapOps interface {
 }
 
 // bumpMvmVersion does the read-modify-write on the metadata map value. It
-// preserves IP/UUID/DNSPolicyFlags/Reserved and only increments Version.
+// preserves the sandbox identity and policy, and resets the idle window.
 func bumpMvmVersion(m mvmVersionMapOps, ifindex uint32) error {
 	var meta mvmMetadata
 	if err := m.Lookup(&ifindex, &meta); err != nil {
 		return fmt.Errorf("map.Lookup failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
 	}
 	meta.Version++
-	if err := m.Update(&ifindex, &meta, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("map.Update failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
+	if now, err := monotonicNowNS(); err == nil {
+		meta.LastActiveNS = now
 	}
-	return nil
+	return m.Update(&ifindex, &meta, ebpf.UpdateAny)
 }
 
 // UpsertTAPDevice registers a TAP device and replaces its desired policy state.
@@ -311,6 +314,14 @@ func DeleteTAPDeviceMetadata(ifindex uint32, ip net.IP) error {
 	}
 	defer ipMap.Close()
 
+	var meta mvmMetadata
+	err = ifindexMap.Lookup(&ifindex, &meta)
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("lookup TAP %d before removal: %w", ifindex, err)
+	}
+	if err == nil && meta.IP != mvmIP {
+		return nil // The ifindex has already been assigned to a different TAP binding.
+	}
 	canDeleteIPState, err := deleteTAPDeviceMetadataEntries(ifindexMap, ipMap, ifindex, mvmIP)
 	if err != nil {
 		return err
@@ -364,8 +375,9 @@ func GetTAPDevice(ifindex uint32) (*TAPDevice, error) {
 	}
 
 	return &TAPDevice{
-		IP:      uint32ToIP(mvmMeta.IP),
-		ID:      bytesToString(mvmMeta.UUID[:]),
-		Ifindex: int(ifindex),
+		IP:           uint32ToIP(mvmMeta.IP),
+		ID:           bytesToString(mvmMeta.UUID[:]),
+		Ifindex:      int(ifindex),
+		LastActiveNS: mvmMeta.LastActiveNS,
 	}, nil
 }

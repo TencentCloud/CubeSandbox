@@ -36,6 +36,7 @@ paths. No public internet is needed.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import shlex
@@ -332,6 +333,36 @@ def _curl_until_ready(
         time.sleep(1)
 
 
+def _host_port_gate_closed(status_code, text: str) -> bool:
+    """Recognize only CubeAPI's feature-gate 403, not an unrelated auth/gateway one."""
+    return status_code == 403 and "CUBE_API_ALLOW_GET_HOST_PORT" in text
+
+
+def _host_port_lookup_disabled(exc: Exception) -> bool:
+    return _host_port_gate_closed(getattr(exc, "status_code", None), str(exc))
+
+
+@pytest.fixture(scope="module")
+def host_port_lookup_enabled(sdk_e2e_config: SdkE2EConfig) -> None:
+    """Skip the cases that need the exposed-port lookup, once per module and
+    before they build a template or create sandboxes.
+
+    The gate answers before any sandbox lookup, so a made-up ID is enough to
+    probe it. List this fixture first so it runs before s2s_expose_template_id.
+    """
+    if not sdk_e2e_config.cube_api_url:
+        return
+    try:
+        resp = _exposed_port_raw(sdk_e2e_config, "sdk-e2e-host-port-gate-probe", SERVICE_PORT)
+    except requests.RequestException:
+        return  # let the case itself report the connectivity problem
+    if _host_port_gate_closed(resp.status_code, resp.text):
+        pytest.skip(
+            "host-port endpoint lookup is disabled on this deployment; "
+            "set CUBE_API_ALLOW_GET_HOST_PORT=true to run this case"
+        )
+
+
 def _wait_host_port_endpoint(sandbox_b, config: SdkE2EConfig) -> str:
     """Poll the SDK's exposed-port query until the endpoint appears.
 
@@ -347,6 +378,13 @@ def _wait_host_port_endpoint(sandbox_b, config: SdkE2EConfig) -> str:
                 return endpoint
             last = "empty endpoint"
         except Exception as exc:  # mapping not programmed yet (404), etc.
+            if _host_port_lookup_disabled(exc):
+                # A deployment setting, not a failure: the lookup is off by
+                # default and does not change while we poll.
+                pytest.skip(
+                    "host-port endpoint lookup is disabled on this deployment; "
+                    f"set CUBE_API_ALLOW_GET_HOST_PORT=true to run this case ({exc})"
+                )
             last = f"{type(exc).__name__}: {exc}"
         time.sleep(1)
     raise AssertionError(
@@ -471,7 +509,7 @@ def test_cubeproxy_host_routing_requires_token_when_public_access_restricted(
 
 
 def test_host_port_mapping_between_sandboxes(
-    sdk_backend, sdk_e2e_config, s2s_expose_template_id, request
+    host_port_lookup_enabled, sdk_backend, sdk_e2e_config, s2s_expose_template_id, request
 ):
     """A reaches B's service via the node-level hostIP:hostPort DNAT."""
     if not s2s_expose_template_id:
@@ -507,7 +545,7 @@ def test_host_port_mapping_between_sandboxes(
 
 
 def test_host_port_mapping_same_node_hairpin(
-    sdk_backend, sdk_e2e_config, s2s_expose_template_id, request
+    host_port_lookup_enabled, sdk_backend, sdk_e2e_config, s2s_expose_template_id, request
 ):
     """Co-located A/B must reach B through the same-node hairpin path.
 
@@ -554,7 +592,7 @@ def test_host_port_mapping_same_node_hairpin(
 
 
 def test_host_port_mapping_respects_egress_policy(
-    sdk_backend, sdk_e2e_config, s2s_expose_template_id, request
+    host_port_lookup_enabled, sdk_backend, sdk_e2e_config, s2s_expose_template_id, request
 ):
     """Hairpin traffic is not exempt from egress policy: deny-all A is rejected."""
     if not s2s_expose_template_id:
@@ -623,7 +661,7 @@ def _pause_and_resume(sandbox, config: SdkE2EConfig, *, while_paused=None):
 
 
 def test_host_port_endpoint_unavailable_while_paused_and_renewed_on_resume(
-    sdk_backend, sdk_e2e_config, s2s_expose_template_id, request
+    host_port_lookup_enabled, sdk_backend, sdk_e2e_config, s2s_expose_template_id, request
 ):
     """A paused sandbox has no host-port endpoint; resume publishes a new one.
 
@@ -777,7 +815,7 @@ def _route_addresses(config: SdkE2EConfig, sandbox_id: str) -> tuple[str, str, i
 
 
 def test_paused_sandbox_route_never_reaches_sandbox_reusing_its_address(
-    sdk_backend, sdk_e2e_config, s2s_expose_template_id, request
+    host_port_lookup_enabled, sdk_backend, sdk_e2e_config, s2s_expose_template_id, request
 ):
     """A paused sandbox's addresses go to B; requests for A must be refused, not reach B.
 
@@ -859,21 +897,16 @@ def test_paused_sandbox_route_never_reaches_sandbox_reusing_its_address(
             f"request for paused A reached B, which now owns A's former address "
             f"(sandboxIP={ip_a} hostPort={hostport_a}); code={code!r}"
         )
-        # CubeProxy's pause gate answers first when CLM tracks A (503: CLM
-        # refuses to resume a sandbox without auto_resume); without a state
-        # entry the request reaches routing, which has no dial address and
-        # answers the E2B-style 502 "The sandbox was not found".
-        assert code in ("502", "503"), (
-            f"request for paused A should be rejected while its addresses belong "
-            f"to B; rc={rc} code={code!r} body={body[:120]!r}"
+        # Without auto-resume, the cold route must reject A instead of
+        # dialing the address that now belongs to B.
+        assert (rc, code) == (0, "502"), (
+            f"paused A should return sandbox-not-found rather than an upstream error; "
+            f"rc={rc} code={code!r} body={body[:120]!r}"
         )
-        if code == "502":
-            assert "was not found" in body, (
-                f"a stripped route must answer 'The sandbox was not found', not "
-                f"nginx's own 502 from dialing a dead address; body={body[:120]!r}"
-            )
-        # The route itself no longer names any address, so the 502 fallback
-        # holds even if the pause gate lets the request through.
+        error = json.loads(body)
+        assert error["sandboxId"] == sandbox_a.sandbox_id
+        assert error["message"] == "The sandbox was not found"
+        assert error["code"] == 502
         resp = _exposed_port_raw(sdk_e2e_config, sandbox_a.sandbox_id, SERVICE_PORT)
         assert resp.status_code == 404, (
             f"paused A must not publish an address now owned by B; "

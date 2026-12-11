@@ -179,6 +179,25 @@ impl CubeMasterClient {
         parse_response(resp).await
     }
 
+    /// POST /cube/sandbox/volume/attach — mount one plugin volume into a running sandbox.
+    pub async fn attach_sandbox_volume(
+        &self,
+        req: &SandboxAttachVolumeRequest,
+    ) -> Result<SandboxAttachVolumeResponse, CubeMasterError> {
+        let url = format!("{}/cube/sandbox/volume/attach", self.base_url);
+        let mut headers = reqwest::header::HeaderMap::new();
+        crate::telemetry::inject(&mut headers);
+        let resp = self
+            .inner
+            .post(&url)
+            .headers(headers)
+            .json(req)
+            .send()
+            .await
+            .map_err(CubeMasterError::Http)?;
+        parse_response(resp).await
+    }
+
     /// POST /cube/sandbox/timeout — set absolute TTL for a sandbox.
     pub async fn set_sandbox_timeout(
         &self,
@@ -835,10 +854,9 @@ pub struct CreateSandboxRequest {
     )]
     pub cube_network_config: Option<CubeNetworkConfig>,
 
-    /// Auto-pause: when true, CubeMaster publishes this sandbox to the
-    /// auto-pause registry consumed by CubeProxy-sidecar; once the proxy
-    /// reports it idle for `timeout` seconds the sidecar pauses it.
-    /// Field name matches CubeMaster's `auto_pause` JSON tag.
+    /// When the node observes that the idle timeout has elapsed, it reports
+    /// a candidate to CubeMaster. If the current policy enables auto-pause,
+    /// CubeMaster authorizes a pause rather than deletion.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub auto_pause: bool,
 
@@ -863,6 +881,9 @@ pub struct CreateSandboxRequest {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<CreateTemplateResources>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rootfs_size: Option<String>,
 }
 
 /// Wire shape of cubebox.RestartBackoffConfig (proto JSON names).
@@ -1324,7 +1345,15 @@ pub struct SandboxInfo {
     #[serde(default)]
     pub memory_mib: i32,
     #[serde(default)]
+    pub disk_size_mb: i32,
+    #[serde(default)]
     pub template_id: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub pause_snapshot_id: String,
+    #[serde(default)]
+    pub remote_status: String,
     #[serde(default)]
     pub annotations: HashMap<String, String>,
     #[serde(default)]
@@ -1369,6 +1398,14 @@ pub struct GetSandboxDataItem {
     pub error_reason: Option<String>,
     #[serde(default)]
     pub template_id: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub pause_snapshot_id: String,
+    #[serde(default)]
+    pub remote_status: String,
+    #[serde(default)]
+    pub disk_size_mb: i32,
     #[serde(default)]
     pub annotations: HashMap<String, String>,
     #[serde(default)]
@@ -1446,6 +1483,9 @@ pub struct SandboxDetail {
     pub instance_type: String,
     pub status: SandboxStatus,
     pub template_id: String,
+    pub backend: Option<String>,
+    pub pause_snapshot_id: Option<String>,
+    pub pause_remote_status: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
     pub end_at: Option<DateTime<Utc>>,
     pub cpu_count: i32,
@@ -1517,6 +1557,23 @@ fn parse_mem_mib(s: &str) -> i32 {
         return 0;
     }
     (bytes / (1024.0 * 1024.0)).ceil().min(i32::MAX as f64) as i32
+}
+
+pub(crate) fn disk_size_mb_from_annotations(annotations: &HashMap<String, String>) -> i32 {
+    if let Some(raw) = annotations.get("cube.master.rootfs.writable_layer_size") {
+        let mib = parse_mem_mib(raw);
+        if mib > 0 {
+            return mib;
+        }
+    }
+    if let Some(raw) = annotations.get("cube.master.system_disk_size") {
+        if let Ok(gib) = raw.trim().parse::<i64>() {
+            if gib > 0 {
+                return (gib.saturating_mul(1024)).min(i32::MAX as i64) as i32;
+            }
+        }
+    }
+    0
 }
 
 pub(crate) fn datetime_from_unix_nanos(value: i64) -> Option<DateTime<Utc>> {
@@ -1681,6 +1738,19 @@ impl GetSandboxResponse {
         };
         let template_id = extract_template_id(&item.template_id, &item.annotations, &item.labels);
         let sid = item.sandbox_id;
+        let disk_size_mb = if item.disk_size_mb > 0 {
+            item.disk_size_mb
+        } else {
+            disk_size_mb_from_annotations(&item.annotations)
+        };
+        let non_empty = |v: String| {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
         Some(SandboxDetail {
             sandbox_id: sid.clone(),
             host_id: item.host_id,
@@ -1688,13 +1758,16 @@ impl GetSandboxResponse {
             instance_type: instance_type.to_string(),
             status,
             template_id,
+            backend: non_empty(item.backend),
+            pause_snapshot_id: non_empty(item.pause_snapshot_id),
+            pause_remote_status: non_empty(item.remote_status),
             started_at: datetime_from_unix_nanos(item.create_at)
                 .or_else(|| primary_container.and_then(|c| datetime_from_unix_nanos(c.create_at))),
             end_at: item.end_at,
             cpu_count: cpu_milli / 1000,
             cpu_milli,
             memory_mb,
-            disk_size_mb: 0,
+            disk_size_mb,
             annotations: item.annotations,
             labels: item.labels,
             volume_mounts: item.volume_mounts,
@@ -1732,6 +1805,12 @@ pub struct SandboxUpdateRequest {
     /// timeout; -1 disables expiry; positive values start a new window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<i32>,
+    /// Connect requests a minimum window; a direct resume may shorten it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub minimum_remaining: bool,
+    /// Optional compute node IDs or host IPs eligible to host the sandbox when resuming.
+    #[serde(rename = "distribution_scope", skip_serializing_if = "Option::is_none")]
+    pub distribution_scope: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1765,6 +1844,36 @@ pub struct SandboxNetworkResponse {
     pub ret: RetCode,
 }
 
+// ─── Attach a plugin volume to a running sandbox ──────────────────────────
+// POST /cube/sandbox/volume/attach
+
+#[derive(Debug, Serialize)]
+pub struct SandboxAttachVolumeRequest {
+    #[serde(rename = "requestID")]
+    pub request_id: String,
+    #[serde(rename = "sandboxID")]
+    pub sandbox_id: String,
+    #[serde(rename = "instanceType")]
+    pub instance_type: String,
+    #[serde(rename = "volumeID")]
+    pub volume_id: String,
+    #[serde(rename = "containerPath")]
+    pub container_path: String,
+    /// CubeMaster's wire field is `readonly`, not `readOnly`.
+    #[serde(rename = "readonly")]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct SandboxAttachVolumeResponse {
+    #[serde(rename = "requestID", alias = "RequestID", default)]
+    pub request_id: String,
+    #[serde(rename = "sandboxID", default)]
+    pub sandbox_id: String,
+    pub ret: RetCode,
+}
+
 // ─── Set sandbox timeout (absolute) ───────────────────────────────────────
 // ✅ Implemented: POST /cube/sandbox/timeout
 
@@ -1778,6 +1887,8 @@ pub struct SandboxTimeoutRequest {
     pub instance_type: String,
     /// New TTL in seconds from now.
     pub timeout: i32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub minimum_remaining: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2455,6 +2566,9 @@ pub struct CreateTemplateFromImageReq {
     /// Whether CubeMaster bakes the CubeEgress root CA into the template rootfs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_cube_ca: Option<bool>,
+    /// Configure application CA environment defaults (server default: true).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with_cube_ca_env: Option<bool>,
     /// CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs"); empty means historical xfs path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -3218,6 +3332,8 @@ mod tests {
             instance_type: "cubebox".to_string(),
             action: "pause".to_string(),
             timeout: None,
+            minimum_remaining: false,
+            distribution_scope: None,
         };
         let call = client.update_sandbox(&update_request);
         let _ = tokio::time::timeout(
@@ -3273,6 +3389,8 @@ mod tests {
             instance_type: "cubebox".to_string(),
             action: "resume".to_string(),
             timeout: None,
+            minimum_remaining: false,
+            distribution_scope: None,
         };
         let _ = tokio::time::timeout(
             Duration::from_secs(5),

@@ -580,3 +580,82 @@ func TestPortMappingTCPStateProgression(t *testing.T) {
 		}
 	})
 }
+
+// Invalid stored states must remain untouched without indexing the TCP table.
+func TestTCPUpdateSessionInvalidState(t *testing.T) {
+	prog := loadTCPStateTestProgram(t)
+	for _, state := range []uint8{10, 11, 255} {
+		for _, dir := range []uint8{tcpDirOriginal, tcpDirReply} {
+			got := runTCPUpdateCase(t, prog, tcpUpdateCase{
+				accessTime:  1,
+				nowNS:       uint64(2 * time.Second),
+				state:       state,
+				activeClose: 1,
+				steps:       []tcpUpdateStep{{dir: dir, syn: 1}},
+			})
+			if got.state != state || got.activeClose != 1 {
+				t.Fatalf("state=%d dir=%d: got state=%d activeClose=%d", state, dir, got.state, got.activeClose)
+			}
+			if got.accessTime != uint64(2*time.Second) {
+				t.Fatalf("state=%d dir=%d: accessTime=%d, want refreshed timestamp", state, dir, got.accessTime)
+			}
+		}
+	}
+}
+
+// Cover the zero-row sentinel, the highest packed nibble, and flag precedence.
+func TestTCPUpdateSessionPackedRows(t *testing.T) {
+	prog := loadTCPStateTestProgram(t)
+	tests := []struct {
+		name            string
+		state           tcpConntrackState
+		step            tcpUpdateStep
+		wantState       tcpConntrackState
+		wantActiveClose uint8
+	}{
+		{"no flags preserve established", tcpCTEstablished, tcpUpdateStep{}, tcpCTEstablished, 0},
+		{"no flags preserve simultaneous open", tcpCTSynSent2, tcpUpdateStep{dir: tcpDirReply}, tcpCTSynSent2, 0},
+		{"original SYN lowest nibble", tcpCTNone, tcpUpdateStep{syn: 1}, tcpCTSynSent, 0},
+		{"reply SYN highest nibble", tcpCTSynSent2, tcpUpdateStep{dir: tcpDirReply, syn: 1}, tcpCTSynSent2, 0},
+		{"original SYN ACK highest nibble", tcpCTSynSent2, tcpUpdateStep{syn: 1, ack: 1}, tcpCTSynRecv, 0},
+		{"reply SYN ACK highest nibble", tcpCTSynSent2, tcpUpdateStep{dir: tcpDirReply, syn: 1, ack: 1}, tcpCTSynRecv, 0},
+		{"RST precedes SYN FIN ACK", tcpCTEstablished, tcpUpdateStep{rst: 1, syn: 1, fin: 1, ack: 1}, tcpCTClose, 0},
+		{"SYN precedes FIN", tcpCTNone, tcpUpdateStep{syn: 1, fin: 1}, tcpCTSynSent, 0},
+		{"FIN precedes ACK", tcpCTEstablished, tcpUpdateStep{fin: 1, ack: 1}, tcpCTFinWait, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := runTCPUpdateCase(t, prog, tcpUpdateCase{
+				accessTime: 1,
+				nowNS:      uint64(2 * time.Second),
+				state:      uint8(tt.state),
+				steps:      []tcpUpdateStep{tt.step},
+			})
+			if got.state != uint8(tt.wantState) || got.activeClose != tt.wantActiveClose {
+				t.Fatalf("got state=%d activeClose=%d, want state=%d activeClose=%d",
+					got.state, got.activeClose, tt.wantState, tt.wantActiveClose)
+			}
+			if got.accessTime != uint64(2*time.Second) {
+				t.Fatalf("accessTime=%d, want refreshed timestamp", got.accessTime)
+			}
+		})
+	}
+}
+
+// Check the compiled program without loading it into the kernel. This catches
+// compiler optimizations that reintroduce a map-backed transition lookup.
+func TestTCPStateUsesImmediateRows(t *testing.T) {
+	spec, err := loadTcpstate()
+	if err != nil {
+		t.Fatalf("load tcp state test spec: %v", err)
+	}
+	prog := spec.Programs["test_update_session"]
+	if prog == nil {
+		t.Fatal("test_update_session program missing")
+	}
+	for i, ins := range prog.Instructions {
+		if ins.IsLoadFromMap() {
+			t.Fatalf("TCP state update uses map %q at instruction %d; want immediate rows", ins.Reference(), i)
+		}
+	}
+}

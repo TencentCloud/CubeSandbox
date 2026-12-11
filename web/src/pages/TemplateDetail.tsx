@@ -698,6 +698,7 @@ export default function TemplateDetailPage() {
   const replicas = (data.replicas ?? []) as Replica[];
   const isBuilding = !!activeBuildID || data.status?.toUpperCase() === 'BUILDING';
   const buildProgress = (buildStatus as { progress?: number } | undefined)?.progress ?? 0;
+  const buildMessage = (buildStatus as { message?: string } | undefined)?.message ?? '';
   const cfg = extractTemplateRuntimeConfig(data.createRequest);
   const imgShort = shortImage(
     cachedSummary?.imageInfo ?? (data as { imageInfo?: string }).imageInfo,
@@ -823,13 +824,18 @@ export default function TemplateDetailPage() {
       {/* ── build progress ── */}
       {isBuilding && (
         <div className="py-4 border-b border-border/50 space-y-2">
-          <div className="flex justify-between text-xs text-muted-foreground">
-            <span className="flex items-center gap-1.5">
-              <span className="h-1.5 w-1.5 rounded-full bg-cube-warn animate-pulse" />
-              {t('rebuild.progress', { progress: buildProgress })}
+          <div className="flex justify-between gap-2 text-xs text-muted-foreground">
+            <span className="flex items-center gap-1.5 min-w-0">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-cube-warn animate-pulse" />
+              <span className="shrink-0">{t('rebuild.progress', { progress: buildProgress })}</span>
+              {buildMessage && (
+                <span className="font-mono text-muted-foreground/80 truncate" title={buildMessage}>
+                  · {buildMessage}
+                </span>
+              )}
             </span>
             <button
-              className="flex items-center gap-1 hover:text-foreground transition-colors"
+              className="flex items-center gap-1 shrink-0 hover:text-foreground transition-colors"
               onClick={() => setShowLogs((v) => !v)}
             >
               {showLogs ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}

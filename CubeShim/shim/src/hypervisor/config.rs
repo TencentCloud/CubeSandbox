@@ -621,6 +621,7 @@ mod tests {
             size: 88,
             fs_quota: 88,
             rate_limiter_config: None,
+            need_resize: false,
         };
 
         config.add_disks(&[disk]);

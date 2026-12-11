@@ -845,6 +845,153 @@ patch_cow_jfs_opt_in() {
   log "cow.jfs enable=true mount_path=${mount_path} root=${root} cache_dir=${cache_dir}"
 }
 
+install_cubestorcli_wrapper() {
+  local real_bin="$1"
+  local wrapper_path="$2"
+  local host_netns="${3:-0}"
+  local tmp
+
+  [[ -x "${real_bin}" ]] || fail "missing staged cubestorcli binary: ${real_bin}"
+  mkdir -p "$(dirname "${wrapper_path}")"
+  tmp="$(mktemp "${wrapper_path}.XXXXXX")"
+  if [[ "${host_netns}" == "1" ]]; then
+    cat > "${tmp}" <<EOF
+#!/bin/sh
+exec nsenter --target 1 --net -- "${real_bin}" "\$@"
+EOF
+  else
+    cat > "${tmp}" <<EOF
+#!/bin/sh
+exec "${real_bin}" "\$@"
+EOF
+  fi
+  chmod 0755 "${tmp}"
+  mv -f "${tmp}" "${wrapper_path}"
+}
+
+patch_cow_cubestor_opt_in() {
+  local cfg="$1"
+  local config_path="$2"
+  local cli_path="$3"
+  local socket_path="$4"
+  local local_dir="$5"
+  local shared_dir="$6"
+  local cmd_timeout_ms="${7:-}"
+  local sync_timeout_ms="${8:-}"
+  local verify_crc="${9:-}"
+  local header='[plugins."io.cubelet.internal.v1.storage".cow.cubestor]'
+  local tmp
+
+  [[ -n "${config_path}" ]] || fail "CUBE_CUBESTOR_CONFIG_PATH is empty"
+  [[ -n "${cli_path}" ]] || fail "cubestorcli_path is empty"
+  [[ -n "${socket_path}" ]] || fail "CUBE_CUBESTOR_CONTROL_SOCKET is empty"
+  [[ -n "${local_dir}" ]] || fail "CUBE_CUBESTOR_LOCAL_DIR is empty"
+  [[ -n "${shared_dir}" ]] || fail "CUBE_CUBESTOR_SHARE_DIR is empty"
+  if [[ -n "${cmd_timeout_ms}" && ! "${cmd_timeout_ms}" =~ ^[0-9]+$ ]]; then
+    fail "CUBE_CUBESTOR_COMMAND_TIMEOUT_MS must be an integer (got '${cmd_timeout_ms}')"
+  fi
+  if [[ -n "${sync_timeout_ms}" && ! "${sync_timeout_ms}" =~ ^[0-9]+$ ]]; then
+    fail "CUBE_CUBESTOR_SYNC_TIMEOUT_MS must be an integer (got '${sync_timeout_ms}')"
+  fi
+  if [[ -n "${verify_crc}" && "${verify_crc}" != "true" && "${verify_crc}" != "false" ]]; then
+    fail "CUBE_CUBESTOR_VERIFY_CRC must be true or false (got '${verify_crc}')"
+  fi
+
+  tmp="$(mktemp "${cfg}.XXXXXX")"
+  awk \
+    -v header="${header}" \
+    -v config_path="${config_path}" \
+    -v cli_path="${cli_path}" \
+    -v socket_path="${socket_path}" \
+    -v local_dir="${local_dir}" \
+    -v shared_dir="${shared_dir}" \
+    -v cmd_timeout_ms="${cmd_timeout_ms}" \
+    -v sync_timeout_ms="${sync_timeout_ms}" \
+    -v verify_crc="${verify_crc}" '
+    function is_table(line, name,    t) {
+      t = line
+      sub(/^[[:space:]]+/, "", t)
+      return index(t, name) == 1
+    }
+    function flush_cubestor() {
+      if (!in_cs) return
+      if (!found_enable) print "    enable = true"
+      if (!found_config) print "    config_path = \"" config_path "\""
+      if (!found_cli) print "    cubestorcli_path = \"" cli_path "\""
+      if (!found_socket) print "    socket_path = \"" socket_path "\""
+      if (!found_local) print "    local_dir = \"" local_dir "\""
+      if (!found_shared) print "    shared_dir = \"" shared_dir "\""
+      if (cmd_timeout_ms != "" && !found_cmd_timeout) print "    command_timeout_ms = " cmd_timeout_ms
+      if (sync_timeout_ms != "" && !found_sync_timeout) print "    sync_timeout_ms = " sync_timeout_ms
+      if (verify_crc != "" && !found_verify_crc) print "    verify_crc = " verify_crc
+      in_cs = 0
+    }
+    is_table($0, header) {
+      flush_cubestor()
+      in_cs = 1
+      seen_header++
+      found_enable = found_config = found_cli = found_socket = found_local = found_shared = 0
+      found_cmd_timeout = found_sync_timeout = found_verify_crc = 0
+      print
+      next
+    }
+    in_cs && /^[[:space:]]*\[/ {
+      flush_cubestor()
+    }
+    in_cs && /^[[:space:]]*enable[[:space:]]*=/ {
+      print "    enable = true"; found_enable = 1; next
+    }
+    in_cs && /^[[:space:]]*config_path[[:space:]]*=/ {
+      print "    config_path = \"" config_path "\""; found_config = 1; next
+    }
+    in_cs && /^[[:space:]]*cubestorcli_path[[:space:]]*=/ {
+      print "    cubestorcli_path = \"" cli_path "\""; found_cli = 1; next
+    }
+    in_cs && /^[[:space:]]*socket_path[[:space:]]*=/ {
+      print "    socket_path = \"" socket_path "\""; found_socket = 1; next
+    }
+    in_cs && /^[[:space:]]*local_dir[[:space:]]*=/ {
+      print "    local_dir = \"" local_dir "\""; found_local = 1; next
+    }
+    in_cs && /^[[:space:]]*shared_dir[[:space:]]*=/ {
+      print "    shared_dir = \"" shared_dir "\""; found_shared = 1; next
+    }
+    in_cs && cmd_timeout_ms != "" && /^[[:space:]]*command_timeout_ms[[:space:]]*=/ {
+      print "    command_timeout_ms = " cmd_timeout_ms; found_cmd_timeout = 1; next
+    }
+    in_cs && sync_timeout_ms != "" && /^[[:space:]]*sync_timeout_ms[[:space:]]*=/ {
+      print "    sync_timeout_ms = " sync_timeout_ms; found_sync_timeout = 1; next
+    }
+    in_cs && verify_crc != "" && /^[[:space:]]*verify_crc[[:space:]]*=/ {
+      print "    verify_crc = " verify_crc; found_verify_crc = 1; next
+    }
+    { print }
+    END {
+      flush_cubestor()
+      if (seen_header == 0) {
+        print ""
+        print "    " header
+        print "    enable = true"
+        print "    config_path = \"" config_path "\""
+        print "    cubestorcli_path = \"" cli_path "\""
+        print "    socket_path = \"" socket_path "\""
+        print "    local_dir = \"" local_dir "\""
+        print "    shared_dir = \"" shared_dir "\""
+        if (cmd_timeout_ms != "") print "    command_timeout_ms = " cmd_timeout_ms
+        if (sync_timeout_ms != "") print "    sync_timeout_ms = " sync_timeout_ms
+        if (verify_crc != "") print "    verify_crc = " verify_crc
+      }
+    }
+  ' "${cfg}" > "${tmp}"
+
+  if [[ "$(grep -Ec '^[[:space:]]*\[plugins\."io\.cubelet\.internal\.v1\.storage"\.cow\.cubestor\]' "${tmp}" || true)" -ne 1 ]]; then
+    rm -f "${tmp}"
+    fail "expected exactly one live ${header}"
+  fi
+  mv -f "${tmp}" "${cfg}"
+  log "cow.cubestor enable=true config_path=${config_path} cubestorcli_path=${cli_path} socket_path=${socket_path} local_dir=${local_dir} shared_dir=${shared_dir}"
+}
+
 detect_primary_interface() {
   ip route get 1.1.1.1 2>/dev/null | awk '
     {
@@ -1257,6 +1404,24 @@ run_cubelet() {
       "${CUBE_JFS_MOUNT_PATH:-/data/cubelet/storage/jfs}" \
       "${CUBE_JFS_ROOT:-.}" \
       "${CUBE_JFS_CACHE_DIR:-/data/cubelet/jfs-cache}"
+  fi
+  if [[ "${CUBE_CUBESTOR_ENABLED:-0}" == "1" ]]; then
+    local cubestor_real_bin="${CUBE_CUBESTOR_STAGED_CLI:-${TOOLBOX_ROOT}/cubestor/bin/cubestorcli}"
+    local cubestor_cli_wrapper="${CUBE_CUBESTOR_CLI_WRAPPER:-/usr/local/bin/cubestorcli}"
+    install_cubestorcli_wrapper \
+      "${cubestor_real_bin}" \
+      "${cubestor_cli_wrapper}" \
+      "${CUBE_CUBESTOR_CLI_HOST_NETNS:-0}"
+    patch_cow_cubestor_opt_in \
+      "${cfg}" \
+      "${CUBE_CUBESTOR_CONFIG_PATH:-/etc/cubestor/cubestor.conf}" \
+      "${cubestor_cli_wrapper}" \
+      "${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}" \
+      "${CUBE_CUBESTOR_LOCAL_DIR:-/data/cubelet/storage/cubestor/local}" \
+      "${CUBE_CUBESTOR_SHARE_DIR:-/data/cubelet/storage/cubestor/share}" \
+      "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS:-}" \
+      "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-}" \
+      "${CUBE_CUBESTOR_VERIFY_CRC:-}"
   fi
   if [[ -n "${CUBE_TAP_INIT_NUM:-}" ]]; then
     [[ "${CUBE_TAP_INIT_NUM}" =~ ^[0-9]+$ ]] || fail "CUBE_TAP_INIT_NUM must be a non-negative integer"

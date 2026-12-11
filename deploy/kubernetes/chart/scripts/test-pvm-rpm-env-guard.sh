@@ -12,7 +12,7 @@ rendered="$(helm template cube "$chart_dir" --show-only templates/node-operator.
 extract() {
   awk -v key="  ${1}: |" '
     $0 == key {on=1; next}
-    on && /^  [^ ]/ {exit}
+    on && /^  [^ ]/ {on=0}
     on {print}
   '
 }
@@ -44,7 +44,7 @@ done
 grep -Fq 'value: "IfAbsent"' <<<"$pvm"
 grep -Fq 'value: "cubesandbox\\.\\(oc9\\|pvm\\.host\\)"' <<<"$pvm"
 printf '%s\n' "$rendered" | sed -n '/^  settings.json: |/{n;p;}' | jq -e '
-  [.workloads[].name] == ["cube-node-pvm", "cube-node-bootstrap", "cube-node-installer", "cube-juicefs", "cube-node", "node-otelcol"]
+  [.workloads[].name] == ["cube-node-pvm", "cube-node-bootstrap", "cube-node-installer", "cube-juicefs", "cube-cubestor", "cube-node", "node-otelcol"]
 ' >/dev/null
 
 reject() {

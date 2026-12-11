@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	apps "k8s.io/api/apps/v1"
@@ -14,7 +15,22 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-const restartOperationKey = "cube.tencent.com/restart-operation"
+const (
+	restartOperationKey = "cube.tencent.com/restart-operation"
+	pvmNotReadyTaintKey = "cube.tencent.com/pvm-not-ready"
+)
+
+func hasPVMGateTaint(node *core.Node) bool {
+	if node == nil {
+		return false
+	}
+	for _, taint := range node.Spec.Taints {
+		if taint.Key == pvmNotReadyTaintKey {
+			return true
+		}
+	}
+	return false
+}
 
 type nodeRestart struct {
 	Target  string    `json:"target"`
@@ -48,12 +64,17 @@ func (c *controller) reconcileRestart(ctx context.Context, options settings, nod
 	}
 	target := anchor
 	var stopping []string
+	addStopping := func(backend string) {
+		if backend != "" && !slices.Contains(stopping, backend) {
+			stopping = append(stopping, backend)
+		}
+	}
 	if operation.Target != anchor.Name+"-0" {
 		target = nil
 		for _, set := range live {
 			if backend := storageBackend(set); backend != "" && operation.Target == set.Name+"-0" {
 				target = set
-				stopping = []string{backend}
+				addStopping(backend)
 				break
 			}
 		}
@@ -61,6 +82,28 @@ func (c *controller) reconcileRestart(ctx context.Context, options settings, nod
 			return fmt.Errorf("restart target %s is not managed on node %s", operation.Target, node.Name)
 		}
 	}
+	for _, set := range live {
+		backend := storageBackend(set)
+		if backend == "" || scaledDown(set) || set.Name == target.Name {
+			continue
+		}
+		storagePod, err := pods.Get(ctx, set.Name+"-0", metav1.GetOptions{})
+		if apierrors.IsNotFound(err) || (err == nil && storagePod.DeletionTimestamp != nil) {
+			addStopping(backend)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if hasPVMGateTaint(node) {
+		for _, set := range live {
+			if backend := storageBackend(set); backend != "" && !scaledDown(set) {
+				addStopping(backend)
+			}
+		}
+	}
+	slices.Sort(stopping)
 	pod, err := pods.Get(ctx, operation.Target, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		pod = nil
@@ -68,7 +111,16 @@ func (c *controller) reconcileRestart(ctx context.Context, options settings, nod
 		return err
 	}
 	if isPreparingPhase(anchor.Annotations[upgradePhaseKey]) {
-		deadline := operation.Started.Add(options.UpgradeStrategy.PauseResume.drainTimeout())
+		pause := options.UpgradeStrategy.PauseResume
+		budget := pause.drainTimeout()
+		if len(stopping) > 0 || pause.UploadPolicy == uploadPolicyUpload {
+			uploadSeconds := pause.UploadTimeoutSeconds
+			if uploadSeconds == 0 {
+				uploadSeconds = 600
+			}
+			budget += time.Duration(uploadSeconds) * time.Second
+		}
+		deadline := operation.Started.Add(budget)
 		if pod == nil || pod.UID != operation.UID || !time.Now().Before(deadline) {
 			return c.updateUpgradePhase(ctx, anchor, finalizingPhase)
 		}
@@ -86,18 +138,20 @@ func (c *controller) reconcileRestart(ctx context.Context, options settings, nod
 	if !replacementReady(pod, operation.UID) || !metav1.IsControlledBy(pod, target) {
 		return nil
 	}
-	if target == anchor {
-		for _, set := range live {
-			if storageBackend(set) == "" || scaledDown(set) {
-				continue
-			}
-			storagePod, err := pods.Get(ctx, set.Name+"-0", metav1.GetOptions{})
-			if err != nil && !apierrors.IsNotFound(err) {
-				return err
-			}
-			if err != nil || !replacementReady(storagePod, "") || !metav1.IsControlledBy(storagePod, set) {
-				return nil
-			}
+	for _, set := range live {
+		backend := storageBackend(set)
+		if backend == "" || scaledDown(set) || set.Name == target.Name {
+			continue
+		}
+		if target != anchor && !slices.Contains(stopping, backend) {
+			continue
+		}
+		storagePod, err := pods.Get(ctx, set.Name+"-0", metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if err != nil || !replacementReady(storagePod, "") || !metav1.IsControlledBy(storagePod, set) {
+			return nil
 		}
 	}
 	done, _, err := options.strategy.Finalize(ctx, node, anchor)

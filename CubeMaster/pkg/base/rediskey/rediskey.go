@@ -37,6 +37,9 @@ func join(segs ...string) string { return strings.Join(segs, ":") }
 
 // ---- standard key builders ----
 
+// NodeEndpoint maps stable node identity to its current IP.
+func NodeEndpoint() string { return join(Prefix, Version, ScopeShared, "node", "endpoint") }
+
 // NodeMetric is the per-node resource metric Hash key.
 func NodeMetric(nodeID string) string {
 	return join(Prefix, Version, ScopeMaster, "node", "metric", nodeID)
@@ -67,18 +70,8 @@ func SandboxLifecycleMeta() string {
 	return join(Prefix, Version, ScopeShared, "sandbox", "lifecycle", "meta")
 }
 
-// SandboxLifecycleEvents is the append-only create/delete event stream.
-func SandboxLifecycleEvents() string {
-	return join(Prefix, Version, ScopeShared, "sandbox", "lifecycle", "events")
-}
-
-// SandboxLifecycleState is the per-sandbox pause/resume coordination key.
-func SandboxLifecycleState(sandboxID string) string {
-	return join(Prefix, Version, ScopeShared, "sandbox", "lifecycle", "state", sandboxID)
-}
-
 // CubeProxyRegistry is the Hash of live CubeProxy replica endpoints
-// (proxy_id → JSON {admin_url,...}). Written by CubeProxy; read by CLM/Master.
+// (proxy_id → JSON {admin_url,...}). Written by CubeProxy; read by CubeMaster.
 func CubeProxyRegistry() string {
 	return join(Prefix, Version, ScopeShared, "cube_proxy", "registry")
 }

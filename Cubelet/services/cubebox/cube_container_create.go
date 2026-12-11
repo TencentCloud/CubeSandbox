@@ -80,8 +80,7 @@ import (
 const (
 	cubeSharedBindRootPath = "/run/cube-bind-share"
 
-	K8sEmptyDirPath        = "kubernetes.io~empty-dir"
-	envdInitCleanupTimeout = 10 * time.Second
+	K8sEmptyDirPath = "kubernetes.io~empty-dir"
 )
 
 func init() {
@@ -132,7 +131,7 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) error 
 	defer func() {
 		if CubeLog.GetLevel() == CubeLog.DEBUG {
 			log.G(ctx).WithFields(CubeLog.Fields{
-				"req":      log.WithJsonValue(realReq),
+				"req":      log.WithJsonValue(redactRunReqForDebug(realReq)),
 				"duration": time.Since(startTime).String(),
 			}).Debugf("create sandbox %s", opts.SandboxID)
 		}
@@ -323,6 +322,13 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	if err := EnsureCubeBoxComponents(ctx, sandBox); err != nil {
 		return err
 	}
+	if storageInfoNeedsRootfsResize(flowOpts.StorageInfo) {
+		shimCap := l.resolveSandboxShimCapabilities(ctx, sandBox)
+		guestCap := l.resolveSandboxGuestCapabilities(ctx, sandBox)
+		if refusal := rootfsResizeRefusal(shimCap, guestCap); refusal != "" {
+			return ret.Err(errorcode.ErrorCode_PreConditionFailed, refusal)
+		}
+	}
 
 	if flowOpts.UserData != nil && flowOpts.UserData.K8sPod != nil {
 		sandBox.GetOrCreatePodConfig().SetK8sPod(ctx, flowOpts.UserData.K8sPod)
@@ -341,6 +347,9 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 				sandBox.Labels = map[string]string{}
 			}
 			sandBox.Labels[constants.MasterAnnotationPauseSnapshotID] = pauseID
+			if reqID := strings.TrimSpace(realReq.GetRequestID()); reqID != "" {
+				sandBox.Labels["cube.master.resume.request_id"] = reqID
+			}
 		}
 	}
 
@@ -385,7 +394,7 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 		ctxTmp = constants.WithImageSpec(ctxTmp, cntrReq.GetImage())
 		ctxTmp = constants.WithFuncType(ctxTmp, ci.InstanceType)
 
-		cntrReq.Envs = append(cntrReq.Envs, containerNameArray...)
+		cntrReq.Envs = upsertRuntimeEnvs(cntrReq.Envs, containerNameArray...)
 
 		start := time.Now()
 
@@ -503,15 +512,10 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	l.resolveSandboxShimCapabilities(ctx, sandBox)
 	l.resolveSandboxGuestCapabilities(ctx, sandBox)
 
-	if err := l.doCreateTimeEnvdInit(ctx, realReq, sandBox); err != nil {
-		cleanupErr := l.cleanupAfterEnvdInitFailure(flowOpts, realReq, sandBox)
-		if cleanupErr == nil {
-			// The sandbox has already been torn down synchronously, so the outer
-			// workflow failover does not need to repeat the same destroy path.
-			flowOpts.Failover = false
-		} else {
-			sanboxlog.Errorf("cleanup sandbox after envd init failure failed: %v", cleanupErr)
-		}
+	if err := l.initEnvdForCreate(ctx, flowOpts, realReq, sandBox); err != nil {
+		// The workflow owns rollback of runtime, network, storage and plugin
+		// volumes, including the PAUSED tombstone / restart retention rules.
+		// A local-only Destroy cannot replace that transaction.
 		return err
 	}
 
@@ -564,36 +568,6 @@ func applyCgroupInfoToCubeBox(sandBox *cubeboxstore.CubeBox, info *cgroupp.Info)
 	sandBox.CGroupPath = info.CgroupID
 	sandBox.RestoreHostMetricsBaseline(info.HostMetricsBaseline)
 	sandBox.HostMetricsBaselineMissingAtAssignment = info.HostMetricsBaselineMissingAtAssignment
-}
-
-func (l *local) cleanupAfterEnvdInitFailure(flowOpts *workflow.CreateContext,
-	realReq *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox) error {
-	// Local teardown after envd init fails.
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), envdInitCleanupTimeout)
-	defer cancel()
-	if sandBox.Namespace != "" {
-		cleanupCtx = namespaces.WithNamespace(cleanupCtx, sandBox.Namespace)
-	}
-	cleanupCtx = constants.WithFailoverOperation(cleanupCtx)
-	if flowOpts.CubeBoxCreated {
-		cleanupCtx = constants.WithCubeboxCreated(cleanupCtx)
-	}
-	return l.destroySandboxAfterEnvdInitFailure(cleanupCtx, &workflow.DestroyContext{
-		BaseWorkflowInfo: workflow.BaseWorkflowInfo{
-			SandboxID: sandBox.ID,
-		},
-		DestroyInfo: &cubebox.DestroyCubeSandboxRequest{
-			RequestID: realReq.RequestID,
-			SandboxID: sandBox.ID,
-		},
-	})
-}
-
-func (l *local) destroySandboxAfterEnvdInitFailure(ctx context.Context, opts *workflow.DestroyContext) error {
-	if l != nil && l.destroyFn != nil {
-		return l.destroyFn(ctx, opts)
-	}
-	return l.Destroy(ctx, opts)
 }
 
 func (l *local) genSandboxOptions(ctx context.Context, realReq *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox, flowOpts *workflow.CreateContext) ([]oci.SpecOpts, error) {
@@ -666,7 +640,7 @@ func (l *local) createCubeboxContainer(ctx context.Context, flowOpts *workflow.C
 		}
 
 		if flowOpts.NetFile != nil {
-			cntrReq.Envs = append(cntrReq.Envs, &cubebox.KeyValue{
+			cntrReq.Envs = upsertRuntimeEnvs(cntrReq.Envs, &cubebox.KeyValue{
 				Key:   "HOSTNAME",
 				Value: flowOpts.NetFile.Hostname,
 			})

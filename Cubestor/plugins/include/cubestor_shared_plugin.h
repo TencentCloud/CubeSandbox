@@ -77,4 +77,15 @@ struct cubestor_shared_plugin_control_v1 {
 
 int cubestor_shared_plugin_control_v1(const struct cubestor_shared_plugin_control_v1 **out);
 
+#define CUBESTOR_SHARED_PLUGIN_CLONE_ABI 1
+
+struct cubestor_shared_plugin_clone_v1 {
+    uint32_t abi_version;
+    /* Clone an existing volume to a new name (e.g., via FICLONE or copy_file_range).
+     * Return 0 on success, ENOTSUP if fast clone is unsupported, or another errno. */
+    int (*clone_volume)(const char *src, const char *dst, char *err, size_t err_len);
+};
+
+int cubestor_shared_plugin_clone_v1(const struct cubestor_shared_plugin_clone_v1 **out);
+
 #endif

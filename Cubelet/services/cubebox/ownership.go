@@ -182,6 +182,9 @@ func (s *service) reclaimOwnedByAnother(ctx context.Context, sandboxID string) e
 	if s.restarts != nil {
 		s.restarts.Stop(sandboxID)
 	}
+	if s.idle != nil {
+		s.idle.Disarm(cb)
+	}
 
 	// The store delete accepts only a row already marked deleted. A
 	// control-plane reclaim must stamp the mark before destroying.

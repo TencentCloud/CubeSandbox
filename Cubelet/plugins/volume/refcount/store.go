@@ -81,6 +81,10 @@ type RefCountRecord struct {
 	// claims the +1. Nil identifies a legacy mount.
 	ReportPending *bool `json:"report_pending,omitempty"`
 
+	// ReportRequestID records the request that claimed the +1 so a status
+	// probe for the same request can replay the event if its reply was lost.
+	ReportRequestID string `json:"report_request_id,omitempty"`
+
 	// BootID is the host boot of the last successful plugin Attach. Host
 	// mounts do not survive a reboot, so a record from an earlier boot must
 	// not tell the plugin the volume is already mounted. Records written
@@ -249,8 +253,14 @@ func (s *Store) MarkMounted(namespace, volumeID string) error {
 }
 
 // TakeCreateReports claims the pending transitions for a successful holder.
-// Claim all volumes atomically so a failed write cannot lose part of a reply.
 func (s *Store) TakeCreateReports(namespace, sandboxID string, volumeIDs []string) ([]string, error) {
+	return s.TakeCreateReportsForRequest(namespace, sandboxID, "", volumeIDs)
+}
+
+// TakeCreateReportsForRequest claims pending +1 transitions and replays the
+// claim when the same requestID retries after a lost reply.
+func (s *Store) TakeCreateReportsForRequest(namespace, sandboxID, requestID string, volumeIDs []string) ([]string, error) {
+	requestID = strings.TrimSpace(requestID)
 	var reports []string
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(BucketName))
@@ -265,9 +275,14 @@ func (s *Store) TakeCreateReports(namespace, sandboxID string, volumeIDs []strin
 			}
 			if rec.ReportPending != nil && *rec.ReportPending {
 				*rec.ReportPending = false
+				if requestID != "" {
+					rec.ReportRequestID = requestID
+				}
 				if err := putRecord(b, k, rec); err != nil {
 					return err
 				}
+				reports = append(reports, id)
+			} else if requestID != "" && rec.ReportRequestID == requestID {
 				reports = append(reports, id)
 			}
 		}

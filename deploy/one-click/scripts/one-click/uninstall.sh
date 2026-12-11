@@ -126,7 +126,7 @@ stop_and_remove_units() {
 
 stop_remaining_processes() {
   local pattern
-  pattern='(^|/)(cubelet|cubemaster|cubeops|cube-api|cube-templatecenter|cube-runtime|containerd-shim-cube-rs|cube-egress)([[:space:]]|$)'
+  pattern='(^|/)(cubelet|cubemaster|cubeops|cube-api|cube-templatecenter|cube-runtime|containerd-shim-cube-rs|cube-egress|cubestord)([[:space:]]|$)'
   command -v pkill >/dev/null 2>&1 || return 0
   pkill -TERM -f "${pattern}" 2>/dev/null || true
   sleep 1
@@ -328,7 +328,7 @@ remove_data() {
     /data/cubelet /data/cube-shim /data/cube-shared /data/cubeops /data/CubeMaster \
     /data/log/Cubelet /data/log/CubeShim /data/log/CubeVmm /data/log/CubeAPI \
     /data/log/CubeOps /data/log/CubeMaster /data/log/CubeTemplateCenter \
-    /data/log/cube-egress /data/log/cube-proxy; do
+    /data/log/cube-egress /data/log/cube-proxy /data/log/cubestor; do
     clear_path_preserving_mountpoint "${path}"
   done
 
@@ -337,7 +337,7 @@ remove_data() {
     /var/lib/cube-sandbox-logrotate /var/lib/cube-node-bootstrap /var/lib/cubeops \
     "${RUNTIME_DIR}" "${LOG_DIR}" \
     /run/cube-sandbox-one-click /run/cube-sandbox-systemd /run/cube-containers \
-    /run/cube-pause-timings /run/cubelock.db /run/cube-let.pid \
+    /run/cube-pause-timings /run/cubelock.db /run/cube-let.pid /run/cubestor \
     /var/log/cube-* /run/cube-* /var/run/cube-*
 
   rm -f /run/vc/vm/*/cube.sock /run/vc/vm/*/shim-ext.sock
@@ -347,7 +347,10 @@ remove_data() {
     /usr/local/bin/cubecli /usr/local/bin/cubevsmapdump \
     /usr/local/bin/cubemastercli /usr/local/bin/cubeopscli \
     /usr/local/bin/cube-jfs-setup.sh /usr/local/bin/cube-jfs-init.sh \
-    /usr/local/bin/cube-jfs-mount.sh /usr/local/bin/cube-jfs-check.sh
+    /usr/local/bin/cube-jfs-mount.sh /usr/local/bin/cube-jfs-check.sh \
+    /usr/local/bin/cubestorcli /usr/local/bin/cubestord /usr/local/bin/cubestor \
+    /usr/local/bin/nbdkit /usr/local/lib/cube-sandbox/nbdkit-cubestor-plugin.so \
+    /usr/local/lib/cube-sandbox/nbdkit-overlay-plugin.so
 }
 
 check_failed=0
@@ -385,7 +388,7 @@ check_installation() {
 
   if command -v pgrep >/dev/null 2>&1; then
     while IFS= read -r line; do report_leftover process "${line}"; done \
-      < <(pgrep -af '(^|/)(cubelet|cubemaster|cubeops|cube-api|cube-templatecenter|cube-runtime|containerd-shim-cube-rs|cube-egress)([[:space:]]|$)' 2>/dev/null || true)
+      < <(pgrep -af '(^|/)(cubelet|cubemaster|cubeops|cube-api|cube-templatecenter|cube-runtime|containerd-shim-cube-rs|cube-egress|cubestord)([[:space:]]|$)' 2>/dev/null || true)
   fi
   if command -v docker >/dev/null 2>&1; then
     while IFS= read -r line; do report_leftover container "${line}"; done \
@@ -428,7 +431,7 @@ check_installation() {
     /etc/NetworkManager/dnsmasq.d/90-cubeproxy-cube-app.conf
   check_path_glob runtime "${RUNTIME_DIR}" /run/cube-sandbox-one-click \
     /run/cube-sandbox-systemd /run/cube-containers /run/cube-pause-timings \
-    /run/cubelock.db /run/cube-let.pid
+    /run/cubelock.db /run/cube-let.pid /run/cubestor
   check_path_glob runtime '/run/vc/vm/*/cube.sock' '/run/vc/vm/*/shim-ext.sock'
   if [[ -e /data/cubelet ]]; then
     if ! mountpoint -q /data/cubelet 2>/dev/null; then
@@ -442,12 +445,16 @@ check_installation() {
     /var/lib/cube-node-bootstrap /var/lib/cubeops
   check_path_glob logs "${LOG_DIR}" /data/log/Cubelet /data/log/CubeShim \
     /data/log/CubeVmm /data/log/CubeAPI /data/log/CubeOps /data/log/CubeMaster \
-    /data/log/CubeTemplateCenter /data/log/cube-egress /data/log/cube-proxy
+    /data/log/CubeTemplateCenter /data/log/cube-egress /data/log/cube-proxy \
+    /data/log/cubestor
   check_path_glob binary /usr/local/bin/containerd-shim-cube-rs \
     /usr/local/bin/cube-runtime /usr/local/bin/cubecli /usr/local/bin/cubevsmapdump \
     /usr/local/bin/cubemastercli /usr/local/bin/cubeopscli \
     /usr/local/bin/cube-jfs-setup.sh /usr/local/bin/cube-jfs-init.sh \
-    /usr/local/bin/cube-jfs-mount.sh /usr/local/bin/cube-jfs-check.sh
+    /usr/local/bin/cube-jfs-mount.sh /usr/local/bin/cube-jfs-check.sh \
+    /usr/local/bin/cubestorcli /usr/local/bin/cubestord /usr/local/bin/cubestor \
+    /usr/local/bin/nbdkit /usr/local/lib/cube-sandbox/nbdkit-cubestor-plugin.so \
+    /usr/local/lib/cube-sandbox/nbdkit-overlay-plugin.so
 
   if [[ "${check_failed}" -ne 0 ]]; then
     log "check failed: CubeSandbox leftovers were found"

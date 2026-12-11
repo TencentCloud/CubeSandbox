@@ -11,8 +11,12 @@ import (
 	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
@@ -56,17 +60,43 @@ func TryDeletePaused(ctx context.Context, requestID, sandboxID, hostIP string) (
 func TryDeletePausedWithRecord(ctx context.Context, requestID, sandboxID, hostIP string, rec *Record) (handled bool, err error) {
 	sandboxID = strings.TrimSpace(sandboxID)
 	hostIP = strings.TrimSpace(hostIP)
-	if sandboxID == "" {
+	if sandboxID == "" || rec == nil {
 		return false, nil
 	}
-	if rec == nil || strings.TrimSpace(rec.SnapshotID) == "" {
-		return false, nil
+	if strings.TrimSpace(rec.SnapshotID) == "" {
+		return true, errors.New("cannot verify pause binding for delete")
+	}
+	// Allow known states including an interrupted RESUMING binding (caller holds
+	// the per-sandbox delete lock, so no active resume holds it). Reject unknown
+	// future states.
+	statusUpper := strings.ToUpper(strings.TrimSpace(rec.Status))
+	switch statusUpper {
+	case StatusReady, StatusDeleteFailed, StatusCreating, StatusFailed, StatusResuming:
+	default:
+		return true, ret.Errorf(errorcode.ErrorCode_Conflict, "cannot delete sandbox with pause binding status %q", rec.Status)
 	}
 	if ip := strings.TrimSpace(rec.NodeIP); ip != "" {
 		hostIP = ip
 	}
+	hostIP = strings.TrimSpace(localcache.ResolveNodeIP(rec.NodeID, hostIP))
 	if hostIP == "" {
 		return true, fmt.Errorf("pause snapshot %s has no source node for sandbox %s", rec.SnapshotID, sandboxID)
+	}
+
+	// If an interrupted cross-node resume dispatched Create to a peer node,
+	// destroy any started instance there before tearing down origin state.
+	if statusUpper == StatusResuming {
+		if dispatch, ok := ParseResumeMarker(rec.LastError); ok && dispatch.NodeIP != "" {
+			targetIP := strings.TrimSpace(localcache.ResolveNodeIP(dispatch.NodeID, dispatch.NodeIP))
+			recID := strings.TrimSpace(rec.NodeID)
+			dispatchID := strings.TrimSpace(dispatch.NodeID)
+			sameHost := (recID != "" && dispatchID != "" && recID == dispatchID) || targetIP == hostIP
+			if targetIP != "" && !sameHost {
+				if err := destroyFailedPauseSandbox(ctx, cubeletAddr(targetIP), requestID, sandboxID, targetIP); err != nil {
+					return true, err
+				}
+			}
+		}
 	}
 
 	addr := cubeletAddr(hostIP)
@@ -85,10 +115,41 @@ func TryDeletePausedWithRecord(ctx context.Context, requestID, sandboxID, hostIP
 		MarkDeleteFailed(ctx, sandboxID, rec.SnapshotID, err.Error())
 		return true, err
 	}
-	if err := Delete(ctx, rec.SnapshotID); err != nil {
+	if err := DeleteObservedBinding(ctx, rec); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return true, ret.Err(errorcode.ErrorCode_Conflict, "pause binding changed before delete completed")
+		}
 		log.G(ctx).Warnf("delete pause snap meta %s after cleanup: %v", rec.SnapshotID, err)
 	}
 	return true, nil
+}
+
+// DeleteObservedBinding rechecks the binding status after a potentially slow
+// node operation so a stale observation cannot remove a newer generation.
+// Callers holding the delete lock may remove an interrupted RESUMING row once
+// target and origin cleanup succeed.
+func DeleteObservedBinding(ctx context.Context, r *Record) error {
+	if r == nil || r.SnapshotID == "" || r.SandboxID == "" {
+		return ErrNotFound
+	}
+	switch strings.ToUpper(strings.TrimSpace(r.Status)) {
+	case StatusReady, StatusCreating, StatusFailed, StatusDeleteFailed, StatusResuming:
+	default:
+		return ErrNotFound
+	}
+	db := getDB()
+	if db == nil {
+		return ErrNotReady
+	}
+	res := db.WithContext(ctx).Where("snapshot_id = ? AND sandbox_id = ? AND status = ?", r.SnapshotID, r.SandboxID, r.Status).
+		Delete(&models.PauseSnapshotRecord{})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // isShimGonePauseSnapshot reports whether the sandbox process is already
@@ -104,9 +165,8 @@ func isShimGonePauseSnapshot(status string) bool {
 // a cross-node Resume. Same-node Resume must not call this — Create already
 // replaced the tombstone. The pause package is CleanupPauseSnapshot's job.
 //
-// This talks to Cubelet directly rather than going through Master's
-// DestroySandbox, which would publish a lifecycle delete event and make the
-// CLM stop managing a sandbox that is very much alive on the target node.
+// Contact only the origin Cubelet: the sandbox on the target still owns its
+// route and idle policy.
 func DropPausedTombstone(ctx context.Context, requestID, sandboxID, originIP string) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	originIP = strings.TrimSpace(originIP)

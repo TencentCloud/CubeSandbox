@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm/logger"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
@@ -93,4 +94,39 @@ func TestReleaseUnreferencedNodeVolumesIgnoresPausedSpec(t *testing.T) {
 	require.NoError(t, sandboxspec.UpdatePlacement(ctx, "sb-running", "node-b", ""))
 	ReleaseUnreferencedNodeVolumes(ctx, "node-a", []string{"vol-b"}, []string{"sb-paused"}, nil)
 	require.Equal(t, int64(1), volumeRefCount(t, db, "vol-b"))
+}
+
+func TestReleaseNodeLostPauseBindingRespectsLiveResumeTarget(t *testing.T) {
+	db := newNodeLostTestDB(t)
+	require.NoError(t, db.AutoMigrate(&models.PauseSnapshotRecord{}))
+	pausesnap.Init(db)
+	t.Cleanup(func() { pausesnap.Init(nil) })
+	ctx := context.Background()
+
+	// 1. Cross-node RESUMING dispatched to a still-live target must NOT be deleted when origin is lost.
+	require.NoError(t, db.Create(&models.PauseSnapshotRecord{
+		SandboxID: "sb-live-target", SnapshotID: "snap-live", Status: pausesnap.StatusReady, NodeID: "node-a", NodeIP: "10.0.0.1",
+	}).Error)
+	_, err := pausesnap.BeginResume(ctx, "sb-live-target", "snap-live", "node-b", "10.0.0.2", "req-1")
+	require.NoError(t, err)
+
+	// 2. Same-node RESUMING on the lost node itself MUST be deleted.
+	require.NoError(t, db.Create(&models.PauseSnapshotRecord{
+		SandboxID: "sb-same-lost", SnapshotID: "snap-lost", Status: pausesnap.StatusReady, NodeID: "node-a", NodeIP: "10.0.0.1",
+	}).Error)
+	_, err = pausesnap.BeginResume(ctx, "sb-same-lost", "snap-lost", "node-a", "10.0.0.1", "req-2")
+	require.NoError(t, err)
+
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFunc(taskNodeMarkedDown, func(nodeID, _ string) bool { return nodeID == "node-a" })
+
+	require.True(t, releaseNodeLostPauseBinding(ctx, "sb-live-target", "node-a", "10.0.0.1"))
+	rec, err := pausesnap.GetBySandbox(ctx, "sb-live-target")
+	require.NoError(t, err)
+	require.Equal(t, pausesnap.StatusResuming, rec.Status)
+
+	require.False(t, releaseNodeLostPauseBinding(ctx, "sb-same-lost", "node-a", "10.0.0.1"))
+	_, err = pausesnap.GetBySandbox(ctx, "sb-same-lost")
+	require.ErrorIs(t, err, pausesnap.ErrNotFound)
 }

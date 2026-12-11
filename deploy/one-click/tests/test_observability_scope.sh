@@ -87,11 +87,11 @@ else
 fi
 [[ "${mode}" == "600" ]] || fail "rendered Grafana config mode is ${mode}, expected 600"
 echo "OK Grafana requires a long password and renders secret config privately"
-for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox; do
+for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network; do
   [[ -s "${grafana_output}/dashboards/${dashboard}.json" ]] || fail "missing provisioned ${dashboard}"
 done
 [[ ! -e "${grafana_output}/dashboards/cubesandbox-host-sandbox.json" ]] || fail "legacy metrics dashboard was retained"
-echo "OK cluster, node, and sandbox metrics dashboards are provisioned"
+echo "OK cluster, node, sandbox, component, and network metrics dashboards are provisioned"
 
 # INI treats unquoted '#'/';' as inline comments; an emptied admin_password
 # silently falls back to Grafana's default "admin". The password must reach
@@ -178,3 +178,75 @@ fi
 [[ "${mode}" == "600" ]] || fail "rendered Collector config mode is ${mode}, expected 600"
 grep -Fq 'Bearer test-secret' "${output}" || fail "rendered config omitted test auth header"
 echo "OK rendered Collector credentials are written with mode 0600"
+
+render_components() {
+  env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+    ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+    CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+    CUBE_SYSTEMD_UNIT_DIR="${units}" \
+    CUBE_OTEL_CONFIG_OUTPUT="$1" \
+    CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:9092/api/v1/otlp \
+    CUBE_LOGS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:3100/otlp \
+    "${@:2}" bash "${OTEL_INSTALLER}" render >/dev/null 2>&1
+}
+units="${TMP_DIR}/units"
+mkdir -p "${units}"
+touch "${units}/cube-sandbox-cubemaster.service" "${units}/cube-sandbox-cube-proxy.service"
+default_out="${TMP_DIR}/components-default.yaml"
+render_components "${default_out}" || fail "default component render failed"
+grep -Fq 'job_name: cubesandbox-components' "${default_out}" || fail "component metrics must be on by default"
+grep -Fq '"127.0.0.1:8089"' "${default_out}" || fail "installed CubeMaster is not scraped"
+if grep -Fq '"127.0.0.1:8090"' "${default_out}"; then
+  fail "CubeTemplateCenter without a unit on this node must not be scraped"
+fi
+if grep -Fq '18082' "${default_out}"; then
+  fail "CubeProxy must not be scraped unless CUBE_PROXY_METRICS_ENABLE is set"
+fi
+if grep -Fq 'filelog/component_' "${default_out}"; then
+  fail "component logs must be opt-in"
+fi
+render_components "${TMP_DIR}/components-on.yaml" \
+  CUBE_LOGS_COMPONENTS_ENABLED=1 CUBE_PROXY_METRICS_ENABLE=1 || fail "component logs render failed"
+grep -Fq '"127.0.0.1:18082"' "${TMP_DIR}/components-on.yaml" || fail "enabled CubeProxy metrics are not scraped"
+for dir in CubeMaster CubeTemplateCenter Cubelet CubeAPI CubeOps cube-proxy; do
+  grep -Fq "/data/log/${dir}/*.log" "${TMP_DIR}/components-on.yaml" || fail "component logs do not read /data/log/${dir}"
+done
+grep -Fq 'logs/components:' "${TMP_DIR}/components-on.yaml" || fail "component logs pipeline missing"
+render_components "${TMP_DIR}/components-on-compat.yaml" \
+  CUBE_LOGS_COMPONENTS_ENABLED=true || fail "legacy true value for component logs failed"
+grep -Fq 'logs/components:' "${TMP_DIR}/components-on-compat.yaml" || fail "legacy true value did not enable component logs"
+render_components "${TMP_DIR}/components-off.yaml" CUBE_METRICS_COMPONENTS_ENABLED=0 || fail "metrics-off render failed"
+if grep -Fq 'cubesandbox-components' "${TMP_DIR}/components-off.yaml"; then
+  fail "CUBE_METRICS_COMPONENTS_ENABLED=0 still scrapes components"
+fi
+render_components "${TMP_DIR}/components-off-compat.yaml" CUBE_METRICS_COMPONENTS_ENABLED=false || fail "legacy false value failed"
+if grep -Fq 'cubesandbox-components' "${TMP_DIR}/components-off-compat.yaml"; then
+  fail "CUBE_METRICS_COMPONENTS_ENABLED=false still scrapes components"
+fi
+if render_components "${TMP_DIR}/bad.yaml" CUBE_LOGS_COMPONENTS_ENABLED=yes; then
+  fail "non-boolean component switches must be rejected"
+fi
+full_units="${TMP_DIR}/full-units"
+mkdir -p "${full_units}"
+touch \
+  "${full_units}/cube-sandbox-cubemaster.service" \
+  "${full_units}/cube-sandbox-cube-templatecenter.service" \
+  "${full_units}/cube-sandbox-cube-proxy.service" \
+  "${full_units}/cube-sandbox-cubelet.service" \
+  "${full_units}/cube-sandbox-cube-api.service" \
+  "${full_units}/cube-sandbox-cubeops.service"
+compute_out="${TMP_DIR}/components-compute.yaml"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=compute \
+  CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+  CUBE_SYSTEMD_UNIT_DIR="${full_units}" \
+  CUBE_OTEL_CONFIG_OUTPUT="${compute_out}" \
+  CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:9092/api/v1/otlp \
+  CUBE_LOGS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:3100/otlp \
+  CUBE_PROXY_METRICS_ENABLE=1 \
+  bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "compute-node component render failed"
+if grep -Fq 'cubesandbox-components' "${compute_out}"; then
+  fail "compute node must not scrape control-plane component targets even when all unit files exist"
+fi
+echo "OK component metrics follow deploy role and installed units, and component logs are opt-in"

@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"log"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
@@ -16,17 +19,23 @@ import (
 )
 
 const (
-	componentLabel    = "app.kubernetes.io/component"
-	cubeNodeComponent = "cube-node"
-	juiceComponent    = "cube-juicefs"
-	otelComponent     = "node-otelcol"
-	pvmComponent      = "cube-node-pvm"
-	applyingPhase     = "applying"
-	provisioningKey   = "cube.tencent.com/provisioning"
-	collectorLabel    = "cube.tencent.com/node-otelcol-config"
-	collectorConfig   = "config-node-otelcol.yaml"
-	storageBackendKey = "cube.tencent.com/storage-backend"
+	componentLabel         = "app.kubernetes.io/component"
+	cubeNodeComponent      = "cube-node"
+	cubestorComponent      = "cube-cubestor"
+	cubestorConfigLabel    = "cube.tencent.com/cubestor-config"
+	instanceLabel          = "app.kubernetes.io/instance"
+	juiceComponent         = "cube-juicefs"
+	otelComponent          = "node-otelcol"
+	pvmComponent           = "cube-node-pvm"
+	applyingPhase          = "applying"
+	provisioningKey        = "cube.tencent.com/provisioning"
+	collectorLabel         = "cube.tencent.com/node-otelcol-config"
+	collectorConfig        = "config-node-otelcol.yaml"
+	storageBackendKey      = "cube.tencent.com/storage-backend"
+	cubestorConfigGCMinAge = 5 * time.Minute
 )
+
+var cubestorConfigGCNow = time.Now
 
 type nodeWorkload struct {
 	Name           string               `json:"name"`
@@ -79,6 +88,104 @@ const (
 
 func (w nodeWorkload) matches(node *core.Node) bool {
 	return labels.SelectorFromSet(w.NodeSelector).Matches(labels.Set(node.Labels))
+}
+
+// breToRE2 converts a GNU grep BRE pattern (as used by DESIRED_KERNEL_PATTERN
+// in shell scripts) into an RE2 pattern for Go's regexp package.
+func breToRE2(pattern string) string {
+	var b strings.Builder
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		if inClass {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < len(pattern) {
+				i++
+				b.WriteByte(pattern[i])
+			} else if ch == ']' {
+				inClass = false
+			}
+			continue
+		}
+		if ch == '[' {
+			inClass = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '\\' && i+1 < len(pattern) {
+			next := pattern[i+1]
+			switch next {
+			case '(', ')', '|', '+', '?', '{', '}':
+				b.WriteByte(next)
+			default:
+				b.WriteByte('\\')
+				b.WriteByte(next)
+			}
+			i++
+			continue
+		}
+		switch ch {
+		case '(', ')', '|', '+', '?', '{', '}':
+			b.WriteByte('\\')
+			b.WriteByte(ch)
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
+}
+
+// nodeRunsPVMKernel reports whether the node is already running a host kernel
+// matching desiredKernelPattern. Empty kernel versions or patterns fail closed.
+func nodeRunsPVMKernel(node *core.Node, pattern string) bool {
+	if node == nil || pattern == "" {
+		return false
+	}
+	kernel := strings.TrimSpace(node.Status.NodeInfo.KernelVersion)
+	if kernel == "" {
+		return false
+	}
+	re, err := regexp.Compile(breToRE2(pattern))
+	if err != nil {
+		return false
+	}
+	return re.MatchString(kernel)
+}
+
+// Existing non-PVM compute nodes already run cube-node on a non-PVM host kernel.
+// In-place conversion to PVM is unsupported because sandbox templates use
+// different guest kernels and PVM bootstrap would reboot the active node.
+// New nodes (no cube-node yet) keep the automatic PVM-first path, and nodes
+// already running a PVM host kernel may recover/manage cube-node-pvm normally.
+func blocksInPlacePVM(workloadName string, cubeNode *apps.StatefulSet, node *core.Node, pattern string) bool {
+	return workloadName == pvmComponent && cubeNode != nil && !nodeRunsPVMKernel(node, pattern)
+}
+
+func (c *controller) beginPVMGatePass() {
+	c.pvmGateSeen = map[string]bool{}
+}
+
+func (c *controller) noteInPlacePVMBlock(node string) {
+	if c.pvmGateSeen == nil {
+		c.pvmGateSeen = map[string]bool{}
+	}
+	c.pvmGateSeen[node] = true
+	if c.pvmGateWarnings == nil {
+		c.pvmGateWarnings = map[string]bool{}
+	}
+	if c.pvmGateWarnings[node] {
+		return
+	}
+	c.pvmGateWarnings[node] = true
+	log.Printf("WARNING: refusing to enable cube-node-pvm on existing non-PVM compute node %s: in-place conversion is unsupported; remove cube.tencent.com/allow-pvm-bootstrap if applied by mistake, or migrate sandboxes, retire the node, reinstall the OS, and rejoin with both cube-node=true and allow-pvm-bootstrap=true", node)
+}
+
+func (c *controller) finishPVMGatePass() {
+	for name := range c.pvmGateWarnings {
+		if !c.pvmGateSeen[name] {
+			delete(c.pvmGateWarnings, name)
+		}
+	}
 }
 
 func (s settings) workload(name string, node *core.Node) (nodeWorkload, bool) {
@@ -135,6 +242,12 @@ func (c *controller) reconcileAuxiliaries(ctx context.Context, config *core.Conf
 		}
 		current := live[workload.Name]
 		allowChange := provisioning || inScope
+		if blocksInPlacePVM(workload.Name, live[cubeNodeComponent], node, options.PVMKernelPattern) {
+			if allowChange {
+				c.noteInPlacePVMBlock(node.Name)
+			}
+			continue
+		}
 		if workload.StorageBackend != "" && !provisioning {
 			switch {
 			case !stable(live[cubeNodeComponent]) && (current == nil || !stable(current)):
@@ -288,6 +401,67 @@ func (c *controller) gcCollectorConfigs(ctx context.Context, config *core.Config
 			if err := configs.Delete(ctx, candidate.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &candidate.UID}}); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func (c *controller) gcCubestorConfigs(ctx context.Context, config *core.ConfigMap, options settings, sets []apps.StatefulSet) error {
+	release := config.Labels[instanceLabel]
+	if release == "" {
+		return nil
+	}
+	configs := c.client.CoreV1().ConfigMaps(c.namespace)
+	selector := labels.SelectorFromSet(labels.Set{cubestorConfigLabel: "true", instanceLabel: release})
+	listed, err := configs.List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil || len(listed.Items) == 0 {
+		return err
+	}
+	used := make(map[string]bool)
+	markUsed := func(spec core.PodSpec) {
+		for _, volume := range spec.Volumes {
+			if volume.ConfigMap != nil {
+				used[volume.ConfigMap.Name] = true
+			}
+		}
+	}
+	for _, workload := range options.Workloads {
+		if workload.Name == cubestorComponent || workload.Name == cubeNodeComponent {
+			markUsed(workload.Template.Spec)
+		}
+	}
+	for _, set := range sets {
+		component := set.Labels[componentLabel]
+		if metav1.IsControlledBy(&set, config) && (component == cubestorComponent || component == cubeNodeComponent) {
+			markUsed(set.Spec.Template.Spec)
+		}
+	}
+	now := cubestorConfigGCNow()
+	var stale []core.ConfigMap
+	for _, candidate := range listed.Items {
+		if used[candidate.Name] || now.Sub(candidate.CreationTimestamp.Time) < cubestorConfigGCMinAge {
+			continue
+		}
+		stale = append(stale, candidate)
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	for _, component := range []string{cubestorComponent, cubeNodeComponent} {
+		pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: componentLabel + "=" + component})
+		if err != nil {
+			return err
+		}
+		for _, pod := range pods.Items {
+			markUsed(pod.Spec)
+		}
+	}
+	for _, candidate := range stale {
+		if used[candidate.Name] {
+			continue
+		}
+		if err := configs.Delete(ctx, candidate.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &candidate.UID}}); err != nil && !apierrors.IsNotFound(err) {
+			return err
 		}
 	}
 	return nil

@@ -16,6 +16,7 @@ assert_contains() {
   grep -Fq -- "$2" "$1" || fail "expected $1 to contain: $2"
 }
 
+assert_contains "${NGINX_CONF}" 'env CUBE_PROXY_ADMIN_TOKEN;'
 assert_contains "${NGINX_CONF}" 'access_log /data/log/cube-proxy/access.log access;'
 assert_contains "${NGINX_CONF}" "log_format access '\$access_time||\$host||"
 assert_contains "${NGINX_CONF}" "\$http_x_cube_request_id||\$http_x_cube_instance_id||\$backend_ip';"
@@ -32,10 +33,11 @@ grep -Fq 'set $access_time "";' <<<"${admin_server}" \
   || fail "8082 admin server must initialize access_time for the inherited access log"
 grep -Fq 'set $backend_ip "";' <<<"${admin_server}" \
   || fail "8082 admin server must initialize backend_ip for the inherited access log"
-grep -Fq 'set $ins_id "";' <<<"${admin_server}" \
-  || fail "8082 admin server must initialize ins_id before reusing log_phase.lua"
 grep -Fq 'log_by_lua_file lua/log_phase.lua;' <<<"${admin_server_prelocation}" \
   || fail "8082 server must populate access_time for every response through log_phase.lua"
+
+grep -Fq 'include /usr/local/openresty/nginx/conf/global/global.conf;' <<<"${admin_server}" \
+  || fail "admin listener must use the deployed admin credential"
 
 if grep -Fq 'admin-access.log' "${NGINX_CONF}"; then
   fail "admin requests must keep using the shared access.log schema"

@@ -177,6 +177,8 @@ export async function parseNdjsonStream(
       }
     }
   } finally {
+    // Cancel whatever was not consumed so the HTTP connection is released.
+    await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 

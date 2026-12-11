@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import os
 import time
+from urllib.parse import urlsplit
 
 import requests
 
 from framework.assertions import assert_command_ok
+from framework.config import SdkE2EConfig
 
 TCP_TARGET_IP = os.environ.get("SDK_E2E_TCP_TARGET_IP", "8.8.8.8")
 TCP_TARGET_PORT = int(os.environ.get("SDK_E2E_TCP_TARGET_PORT", "53"))
@@ -258,8 +260,21 @@ def public_url(sdk_sandbox) -> str:
     return f"{base_url}{path}"
 
 
-def get_public_url(url: str, *, headers: dict[str, str] | None = None) -> requests.Response:
-    return requests.get(url, headers=headers, timeout=PUBLIC_HTTP_TIMEOUT)
+def public_route(url: str, config: SdkE2EConfig) -> tuple[str, dict[str, str]]:
+    """Honor the SDK's fixed proxy address while retaining the sandbox Host."""
+    if not config.cube_proxy_node_ip:
+        return url, {}
+    parts = urlsplit(url)
+    target = f"http://{config.cube_proxy_node_ip}:{config.cube_proxy_port_http}{parts.path or '/'}"
+    if parts.query:
+        target += "?" + parts.query
+    return target, {"Host": parts.netloc}
+
+
+def get_public_url(
+    url: str, *, headers: dict[str, str] | None = None, timeout: float = PUBLIC_HTTP_TIMEOUT,
+) -> requests.Response:
+    return requests.get(url, headers=headers, timeout=timeout, allow_redirects=False)
 
 
 def public_response_matches(response: requests.Response) -> bool:

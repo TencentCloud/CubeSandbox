@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"os"
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
@@ -459,25 +461,127 @@ func TestAuxiliaryCanAdvanceBeforePreviousRolloutConverges(t *testing.T) {
 	}
 }
 
+func TestNodeRunsPVMKernel(t *testing.T) {
+	const defaultPattern = `cubesandbox\.\(oc9\|pvm\.host\)`
+	const widenedPattern = `cubesandbox\.\(oc9\|oc10\|pvm\.host\)`
+	cases := []struct {
+		name    string
+		kernel  string
+		pattern string
+		want    bool
+	}{
+		{name: "oc9 matches default", kernel: "6.6.117-45.16.cubesandbox.oc9.x86_64", pattern: defaultPattern, want: true},
+		{name: "pvm.host matches default", kernel: "6.6.117-opencloudos9.cubesandbox.pvm.host-gold", pattern: defaultPattern, want: true},
+		{name: "stock kernel does not match default", kernel: "6.6.119-49.oc9.x86_64", pattern: defaultPattern, want: false},
+		{name: "oc9 still matches widened pattern", kernel: "6.6.117-45.16.cubesandbox.oc9.x86_64", pattern: widenedPattern, want: true},
+		{name: "oc10 matches widened pattern", kernel: "6.6.120-1.cubesandbox.oc10.x86_64", pattern: widenedPattern, want: true},
+		{name: "stock kernel does not match widened pattern", kernel: "6.6.119-49.oc9.x86_64", pattern: widenedPattern, want: false},
+		{name: "empty pattern", kernel: "6.6.117-45.16.cubesandbox.oc9.x86_64", pattern: "", want: false},
+		{name: "empty kernel", kernel: "", pattern: defaultPattern, want: false},
+		{name: "invalid pattern fails closed", kernel: "6.6.117-45.16.cubesandbox.oc9.x86_64", pattern: `cubesandbox\(`, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &core.Node{}
+			node.Status.NodeInfo.KernelVersion = tc.kernel
+			if got := nodeRunsPVMKernel(node, tc.pattern); got != tc.want {
+				t.Fatalf("nodeRunsPVMKernel(%q, %q)=%t, want %t", tc.kernel, tc.pattern, got, tc.want)
+			}
+		})
+	}
+	if nodeRunsPVMKernel(nil, defaultPattern) {
+		t.Fatal("nil node matched a PVM kernel")
+	}
+}
+
 func TestPVMPreflightTargets(t *testing.T) {
+	const pattern = `cubesandbox\.\(oc9\|pvm\.host\)`
 	_, green := rolloutFixture()
 	green.Name = "green"
 	green.Labels["pvm"] = "true"
 	green.Labels["ring"] = "green"
 	green.Status.Addresses = []core.NodeAddress{{Type: core.NodeInternalIP, Address: "192.0.2.1"}}
+	green.Status.NodeInfo.KernelVersion = "6.6.117-45.16.cubesandbox.oc9.x86_64"
 	blue := green.DeepCopy()
 	blue.Name = "blue"
 	blue.Labels["ring"] = "blue"
 	blue.Status.Addresses = nil
+	blue.Status.NodeInfo.KernelVersion = "6.6.119-49.oc9.x86_64"
 	newNode := blue.DeepCopy()
 	newNode.Name = "new"
 	plain := newNode.DeepCopy()
 	plain.Name = "plain"
 	delete(plain.Labels, "pvm")
-	selection := preflightSelection{PVM: map[string]string{"pvm": "true"}, Rollout: rolloutOptions{Nodes: []string{"192.0.2.1"}, NodeSelector: map[string]string{"ring": "green"}}}
-	got, err := selectPVMTargets([]core.Node{*blue, *green, *newNode, *plain}, selection, map[string]bool{"green": true, "blue": true})
-	if err != nil || !slices.Equal(got, []string{"node/green", "node/new"}) {
-		t.Fatalf("unexpected PVM targets: %v, %v", got, err)
+	selection := preflightSelection{
+		PVM:              map[string]string{"pvm": "true"},
+		Rollout:          rolloutOptions{Nodes: []string{"192.0.2.1"}, NodeSelector: map[string]string{"ring": "green"}},
+		PVMKernelPattern: pattern,
+	}
+	existing := map[string]bool{"green": true, "blue": true}
+	got, nonPVM, err := selectPVMTargets([]core.Node{*blue, *green, *newNode, *plain}, selection, existing)
+	if err != nil || !slices.Equal(got, []string{"node/green", "node/new"}) || len(nonPVM) != 0 {
+		t.Fatalf("unexpected PVM targets: %v non-pvm=%v err=%v", got, nonPVM, err)
+	}
+	green.Status.NodeInfo.KernelVersion = "6.6.119-49.oc9.x86_64"
+	_, nonPVM, err = selectPVMTargets([]core.Node{*blue, *green, *newNode, *plain}, selection, existing)
+	if err != nil || !slices.Equal(nonPVM, []string{"node/green"}) {
+		t.Fatalf("unexpected existing non-PVM targets: %v, %v", nonPVM, err)
+	}
+}
+
+func TestWritePVMTargetsWritesExistingNonPVMFile(t *testing.T) {
+	ctx := context.Background()
+	config, stock := rolloutFixture()
+	stock.Name = "node-stock"
+	stock.Labels["pvm"] = "true"
+	stock.Status.NodeInfo.KernelVersion = "6.6.119-49.oc9.x86_64"
+	pvmReady := stock.DeepCopy()
+	pvmReady.Name = "node-pvm"
+	pvmReady.Status.NodeInfo.KernelVersion = "6.6.117-opencloudos9.cubesandbox.pvm.host-gold"
+	fresh := stock.DeepCopy()
+	fresh.Name = "node-fresh"
+
+	ownerRef := *metav1.NewControllerRef(config, core.SchemeGroupVersion.WithKind("ConfigMap"))
+	makeSet := func(name, component, nodeName string, replicas int32) *apps.StatefulSet {
+		return &apps.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            name,
+				Namespace:       config.Namespace,
+				Labels:          map[string]string{managedLabel: managedValue, componentLabel: component},
+				Annotations:     map[string]string{targetNode: nodeName},
+				OwnerReferences: []metav1.OwnerReference{ownerRef},
+			},
+			Spec: apps.StatefulSetSpec{Replicas: ptr.To(replicas)},
+		}
+	}
+	// Even if a scaled-down cube-node-pvm StatefulSet exists on node-stock,
+	// writePVMTargets must still classify it as existing-non-pvm by kernel version.
+	client := fake.NewSimpleClientset(
+		config, stock, pvmReady, fresh,
+		makeSet("cube-stock", cubeNodeComponent, stock.Name, 1),
+		makeSet("pvm-stock", pvmComponent, stock.Name, 0),
+		makeSet("cube-pvm", cubeNodeComponent, pvmReady.Name, 1),
+	)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	dir := t.TempDir()
+	targetPath := dir + "/target-nodes.txt"
+	payload := `{"compute":{"compute":"true"},"pvm":{"compute":"true","pvm":"true"},"rollout":{"enabled":true},"pvmKernelPattern":"cubesandbox\\.\\(oc9\\|pvm\\.host\\)"}`
+	if err := ctrl.writePVMTargets(ctx, payload, targetPath); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(targets) != "node/node-fresh\nnode/node-pvm\nnode/node-stock" {
+		t.Fatalf("unexpected target-nodes.txt: %q", string(targets))
+	}
+	nonPVM, err := os.ReadFile(dir + "/existing-non-pvm-nodes.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(nonPVM) != "node/node-stock" {
+		t.Fatalf("unexpected existing-non-pvm-nodes.txt: %q", string(nonPVM))
 	}
 }
 
@@ -530,6 +634,71 @@ func TestUnifiedBudgetCountsUnavailableNodes(t *testing.T) {
 	}
 }
 
+func TestCubestorConfigGC(t *testing.T) {
+	ctx := context.Background()
+	config, _ := rolloutFixture()
+	config.Labels = map[string]string{instanceLabel: "cube"}
+	owner := *metav1.NewControllerRef(config, core.SchemeGroupVersion.WithKind("ConfigMap"))
+	volume := func(name string) core.PodSpec {
+		return core.PodSpec{Volumes: []core.Volume{{Name: "conf", VolumeSource: core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{LocalObjectReference: core.LocalObjectReference{Name: name}}}}}}
+	}
+	now := time.Now()
+	previousNow := cubestorConfigGCNow
+	cubestorConfigGCNow = func() time.Time { return now }
+	t.Cleanup(func() { cubestorConfigGCNow = previousNow })
+	aged := metav1.NewTime(now.Add(-cubestorConfigGCMinAge - time.Minute))
+	young := metav1.NewTime(now.Add(-time.Minute))
+	labeled := func(name, instance string, created metav1.Time) *core.ConfigMap {
+		return &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: config.Namespace, Labels: map[string]string{cubestorConfigLabel: "true", instanceLabel: instance}, CreationTimestamp: created}}
+	}
+	set := &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "cube-node-a", Namespace: config.Namespace, Labels: map[string]string{componentLabel: cubeNodeComponent}, OwnerReferences: []metav1.OwnerReference{owner}}, Spec: apps.StatefulSetSpec{Template: core.PodTemplateSpec{Spec: volume("sts-conf")}}}
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cube-cubestor-a-0", Namespace: config.Namespace, Labels: map[string]string{componentLabel: cubestorComponent}}, Spec: volume("pod-conf")}
+	client := fake.NewSimpleClientset(config, labeled("current-conf", "cube", aged), labeled("sts-conf", "cube", aged), labeled("pod-conf", "cube", aged), labeled("stale-conf", "cube", aged), labeled("fresh-conf", "cube", young), labeled("other-conf", "other", aged), set, pod)
+	ctrl := &controller{client: client, namespace: config.Namespace}
+	options := settings{Workloads: []nodeWorkload{{Name: cubeNodeComponent, Template: core.PodTemplateSpec{Spec: volume("current-conf")}}}}
+	configs := client.CoreV1().ConfigMaps(config.Namespace)
+	if err := ctrl.gcCubestorConfigs(ctx, config, options, []apps.StatefulSet{*set}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"current-conf", "sts-conf", "pod-conf", "fresh-conf", "other-conf"} {
+		if _, err := configs.Get(ctx, name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("%s was collected: %v", name, err)
+		}
+	}
+	if _, err := configs.Get(ctx, "stale-conf", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("stale config was not collected: %v", err)
+	}
+	blank := config.DeepCopy()
+	blank.Labels = nil
+	if _, err := configs.Create(ctx, labeled("unscoped-conf", "cube", aged), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.gcCubestorConfigs(ctx, blank, options, []apps.StatefulSet{*set}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configs.Get(ctx, "unscoped-conf", metav1.GetOptions{}); err != nil {
+		t.Fatalf("missing release label collected a config: %v", err)
+	}
+	if _, err := configs.Create(ctx, &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: config.Namespace}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.gcCubestorConfigs(ctx, config, options, []apps.StatefulSet{*set}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configs.Get(ctx, "plain", metav1.GetOptions{}); err != nil {
+		t.Fatalf("unlabeled config was collected: %v", err)
+	}
+	if err := client.CoreV1().Pods(config.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.gcCubestorConfigs(ctx, config, options, []apps.StatefulSet{*set}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configs.Get(ctx, "pod-conf", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("unreferenced pod config was not collected: %v", err)
+	}
+}
+
 func TestCollectorConfigRetainsLivePodVersion(t *testing.T) {
 	ctx := context.Background()
 	config, _ := rolloutFixture()
@@ -562,5 +731,234 @@ func TestCollectorConfigRetainsLivePodVersion(t *testing.T) {
 	}
 	if _, err := configs.Get(ctx, old, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("unreferenced config was not collected: %v", err)
+	}
+}
+
+func TestPVMInPlaceBlock(t *testing.T) {
+	ctx := context.Background()
+	config, node := rolloutFixture()
+	node.Labels["pvm"] = "true"
+	node.Status.NodeInfo.KernelVersion = "6.6.119-49.oc9.x86_64"
+	client := fake.NewSimpleClientset(config, node)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	_, options, template, err := ctrl.loadConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options.PVMKernelPattern = `cubesandbox\.\(oc9\|pvm\.host\)`
+	options.strategy = &fakeStrategy{prepareReady: true, finalizeDone: true}
+	makeWorkload := func(component string, selector map[string]string) nodeWorkload {
+		pod := template.DeepCopy()
+		pod.Labels[componentLabel] = component
+		return nodeWorkload{Name: component, NamePrefix: component, NodeSelector: selector, Template: *pod}
+	}
+	cube := options.Workloads[0]
+	options.Workloads = []nodeWorkload{
+		makeWorkload(pvmComponent, map[string]string{"compute": "true", "pvm": "true"}),
+		makeWorkload("cube-node-bootstrap", options.NodeSelector),
+		cube,
+	}
+	sets := client.AppsV1().StatefulSets(config.Namespace)
+	nodes := client.CoreV1().Nodes()
+	lookup := func(component string) *apps.StatefulSet {
+		t.Helper()
+		result, err := sets.List(ctx, metav1.ListOptions{LabelSelector: componentLabel + "=" + component})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for index := range result.Items {
+			if result.Items[index].Annotations[targetNode] == node.Name {
+				return &result.Items[index]
+			}
+		}
+		return nil
+	}
+	reconcile := func() {
+		t.Helper()
+		if err := ctrl.reconcileNodes(ctx, config, options, template); err != nil {
+			t.Fatal(err)
+		}
+	}
+	markReady := func(component string) {
+		t.Helper()
+		set := lookup(component)
+		if set == nil {
+			t.Fatalf("missing %s", component)
+		}
+		set.Status = apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "ready", UpdateRevision: "ready", ObservedGeneration: set.Generation}
+		if _, err := sets.UpdateStatus(ctx, set, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updateNode := func(pvm bool, kernel string, taint *core.Taint) {
+		t.Helper()
+		current, err := nodes.Get(ctx, node.Name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pvm {
+			current.Labels["pvm"] = "true"
+		} else {
+			delete(current.Labels, "pvm")
+		}
+		current.Status.NodeInfo.KernelVersion = kernel
+		current.Spec.Taints = nil
+		if taint != nil {
+			current.Spec.Taints = []core.Taint{*taint}
+		}
+		if _, err := nodes.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// New node with both labels keeps automatic PVM-first path.
+	reconcile()
+	if lookup(pvmComponent) == nil || lookup(cubeNodeComponent) != nil || lookup("cube-node-bootstrap") != nil {
+		t.Fatal("a new PVM node must create cube-node-pvm before bootstrap and cube-node")
+	}
+
+	// Convert to an existing non-PVM compute node.
+	pvm := lookup(pvmComponent)
+	if err := sets.Delete(ctx, pvm.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	updateNode(false, "6.6.119-49.oc9.x86_64", nil)
+	reconcile()
+	markReady("cube-node-bootstrap")
+	reconcile()
+	if lookup(cubeNodeComponent) == nil {
+		t.Fatal("non-PVM node did not create cube-node")
+	}
+	markReady(cubeNodeComponent)
+	cubeHash := lookup(cubeNodeComponent).Annotations[hashKey]
+
+	// Labeling an existing non-PVM node is blocked, even with maintenance taint.
+	updateNode(true, "6.6.119-49.oc9.x86_64", nil)
+	reconcile()
+	reconcile()
+	if lookup(pvmComponent) != nil || lookup(cubeNodeComponent).Annotations[hashKey] != cubeHash {
+		t.Fatal("labeling an existing non-PVM compute node created PVM or changed cube-node")
+	}
+	if len(ctrl.pvmGateWarnings) != 1 {
+		t.Fatalf("expected one deduped warning, got %d", len(ctrl.pvmGateWarnings))
+	}
+	maintenance := core.Taint{Key: "cube.tencent.com/pvm-not-ready", Value: "maintenance", Effect: core.TaintEffectNoSchedule}
+	updateNode(true, "6.6.119-49.oc9.x86_64", &maintenance)
+	reconcile()
+	if lookup(pvmComponent) != nil {
+		t.Fatal("maintenance taint must not authorize in-place PVM on a non-PVM compute node")
+	}
+
+	// Out-of-scope frozen rollout must not emit a misleading warning.
+	options.Rollout.Enabled = ptr.To(false)
+	reconcile()
+	if len(ctrl.pvmGateWarnings) != 0 {
+		t.Fatalf("frozen rollout should clear out-of-scope warnings, got %v", ctrl.pvmGateWarnings)
+	}
+	options.Rollout.Enabled = ptr.To(true)
+
+	// A scaled-down cube-node-pvm StatefulSet on a non-PVM node must not scale up.
+	stalePVM := options.Workloads[0].desired(config, options, node.Name)
+	stalePVM.Spec.Replicas = ptr.To(int32(0))
+	if _, err := sets.Create(ctx, stalePVM, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	gotPVM := lookup(pvmComponent)
+	if gotPVM == nil || gotPVM.Spec.Replicas == nil || *gotPVM.Spec.Replicas != 0 {
+		t.Fatalf("scaled-down PVM set on non-PVM node unexpectedly scaled up: %+v", gotPVM)
+	}
+
+	// An existing node already running a PVM kernel self-heals normally (both scale-up and recreation).
+	updateNode(true, "6.6.117-45.16.cubesandbox.oc9.x86_64", nil)
+	reconcile()
+	gotPVM = lookup(pvmComponent)
+	if gotPVM == nil || gotPVM.Spec.Replicas == nil || *gotPVM.Spec.Replicas != 1 {
+		t.Fatalf("already-PVM node did not scale up cube-node-pvm: %+v", gotPVM)
+	}
+	if len(ctrl.pvmGateWarnings) != 0 {
+		t.Fatalf("already-PVM node left a gate warning: %v", ctrl.pvmGateWarnings)
+	}
+	if err := sets.Delete(ctx, gotPVM.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if lookup(pvmComponent) == nil {
+		t.Fatal("already-PVM node did not recreate deleted cube-node-pvm")
+	}
+}
+
+func TestCubestorRollLeavesJuiceFS(t *testing.T) {
+	ctx := context.Background()
+	config, node := rolloutFixture()
+	config.Data["settings.json"] = `{"workloads":[{"name":"cube-juicefs","namePrefix":"cube-juicefs","nodeSelector":{"compute":"true"},"storageBackend":"jfs"},{"name":"cube-cubestor","namePrefix":"cube-cubestor","nodeSelector":{"compute":"true"},"storageBackend":"cubestor"},{"name":"cube-node","namePrefix":"cube-node","nodeSelector":{"compute":"true"}}],"serviceName":"headless","computeNodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}}`
+	config.Data["template-cube-juicefs.yaml"] = `{"metadata":{"annotations":{"generation":"1"}},"spec":{"containers":[{"name":"juicefs","image":"juicefs:old","imagePullPolicy":"Never"}]}}`
+	config.Data["template-cube-cubestor.yaml"] = `{"metadata":{"annotations":{"generation":"1"}},"spec":{"containers":[{"name":"cubestord","image":"cubestord:old","imagePullPolicy":"Never"}]}}`
+	config.Data["template-cube-node.yaml"] = `{"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"cubelet:old","imagePullPolicy":"Never"}]}}`
+	client := fake.NewSimpleClientset(config, node)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	sets := client.AppsV1().StatefulSets(config.Namespace)
+	strategy := &fakeStrategy{prepareReady: true, finalizeDone: true, prepareDetail: "resuming"}
+	reconcile := func() {
+		t.Helper()
+		currentConfig, options, template, err := ctrl.loadConfig(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options.strategy = strategy
+		options.UpgradeStrategy.Type = strategy.Name()
+		if err := ctrl.reconcileNodes(ctx, currentConfig, options, template); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodeKey, _ := nodeIdentity(node.Name)
+	names := map[string]string{"cube-juicefs": "cube-juicefs-" + nodeKey, "cube-cubestor": "cube-cubestor-" + nodeKey, "cube-node": "cube-node-" + nodeKey}
+	markReady := func(component string) {
+		t.Helper()
+		set, err := sets.Get(ctx, names[component], metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		set.Status = apps.StatefulSetStatus{ObservedGeneration: set.Generation, CurrentRevision: "ready", UpdateRevision: "ready", ReadyReplicas: 1, UpdatedReplicas: 1}
+		if _, err := sets.UpdateStatus(ctx, set, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lookup := func(component string) *apps.StatefulSet {
+		t.Helper()
+		set, err := sets.Get(ctx, names[component], metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return set
+	}
+	for _, component := range []string{"cube-juicefs", "cube-cubestor", "cube-node"} {
+		reconcile()
+		markReady(component)
+	}
+	for range 3 {
+		reconcile()
+	}
+	juiceHash := lookup("cube-juicefs").Annotations[hashKey]
+	cubeHash := lookup("cube-node").Annotations[hashKey]
+	config.Data["template-cube-cubestor.yaml"] = `{"metadata":{"annotations":{"generation":"2"}},"spec":{"containers":[{"name":"cubestord","image":"cubestord:old","imagePullPolicy":"Never"}]}}`
+	if _, err := client.CoreV1().ConfigMaps(config.Namespace).Update(ctx, config, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if len(strategy.stopping) != 1 || !slices.Equal(strategy.stopping[0], []string{"cubestor"}) {
+		t.Fatalf("pause must wait only for the cubestor backend, got %#v", strategy.stopping)
+	}
+	if lookup("cube-node").Annotations[upgradePhaseKey] != applyingPhase || lookup("cube-juicefs").Annotations[hashKey] != juiceHash || lookup("cube-node").Annotations[hashKey] != cubeHash {
+		t.Fatal("a cubestor-only change must pause once and leave juicefs and cube-node templates in place")
+	}
+	reconcile()
+	markReady("cube-cubestor")
+	reconcile()
+	if lookup("cube-juicefs").Annotations[hashKey] != juiceHash || lookup("cube-node").Annotations[hashKey] != cubeHash {
+		t.Fatal("applying the cubestor template must not roll juicefs or cube-node")
+	}
+	if lookup("cube-cubestor").Annotations[hashKey] == "" || lookup("cube-node").Annotations[upgradePhaseKey] != finalizingPhase {
+		t.Fatal("cube-node must wait to resume until the new cubestor pod is ready")
 	}
 }

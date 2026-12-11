@@ -7,6 +7,7 @@ package templatecenter
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,8 +20,11 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	errorcodev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	gormmysql "gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
@@ -574,4 +578,178 @@ func TestReclaimTimedOutSnapshotRecordNoJob(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, StatusDeleted, snapFields["status"])
+}
+
+func TestReclaimTimedOutSnapshotRecordSettlesPendingRemoteStatus(t *testing.T) {
+	cases := []struct {
+		name             string
+		rec              models.SnapshotRecord
+		statusRsp        *snapshotv1.StatusResponse
+		statusErr        error
+		wantStatusQuery  bool
+		wantStatus       string
+		wantHasRemote    bool
+		wantRemoteStatus string
+		wantWatch        bool
+	}{
+		{
+			name: "creating cubestor pending with cubelet failed settles failed",
+			rec: models.SnapshotRecord{
+				SnapshotID:   "snap-cubestor-pending",
+				OriginNodeIP: "10.0.0.1",
+				Status:       StatusCreating,
+				Backend:      constants.SnapshotBackendCubestor,
+				RemoteStatus: constants.RemoteStatusPending,
+			},
+			statusRsp:        &snapshotv1.StatusResponse{State: constants.RemoteStatusFailed},
+			wantStatusQuery:  true,
+			wantStatus:       StatusFailed,
+			wantHasRemote:    true,
+			wantRemoteStatus: constants.RemoteStatusFailed,
+		},
+		{
+			name: "creating jfs pending with cubelet ready settles ready",
+			rec: models.SnapshotRecord{
+				SnapshotID:   "snap-jfs-ready",
+				OriginNodeIP: "10.0.0.1",
+				Status:       StatusCreating,
+				Backend:      constants.SnapshotBackendJFS,
+				RemoteStatus: constants.RemoteStatusPending,
+			},
+			statusRsp:        &snapshotv1.StatusResponse{State: constants.RemoteStatusReady, RemoteReady: true},
+			wantStatusQuery:  true,
+			wantStatus:       StatusFailed,
+			wantHasRemote:    true,
+			wantRemoteStatus: constants.RemoteStatusReady,
+		},
+		{
+			name: "creating jfs pending with running writeback hands off to remotestatus",
+			rec: models.SnapshotRecord{
+				SnapshotID:   "snap-jfs-running",
+				OriginNodeIP: "10.0.0.1",
+				Status:       StatusCreating,
+				Backend:      constants.SnapshotBackendJFS,
+				Mode:         string(snapshotmode.FsOnly),
+				RemoteStatus: constants.RemoteStatusPending,
+			},
+			statusRsp:        &snapshotv1.StatusResponse{State: constants.RemoteStatusRunning},
+			wantStatusQuery:  true,
+			wantStatus:       StatusFailed,
+			wantHasRemote:    true,
+			wantRemoteStatus: constants.RemoteStatusInProgress,
+			wantWatch:        true,
+		},
+		{
+			name: "creating cubestor pending with status query error hands off to remotestatus",
+			rec: models.SnapshotRecord{
+				SnapshotID:   "snap-cubestor-err",
+				OriginNodeIP: "10.0.0.1",
+				Status:       StatusCreating,
+				Backend:      constants.SnapshotBackendCubestor,
+				RemoteStatus: constants.RemoteStatusPending,
+			},
+			statusErr:        errors.New("node unreachable"),
+			wantStatusQuery:  true,
+			wantStatus:       StatusFailed,
+			wantHasRemote:    true,
+			wantRemoteStatus: constants.RemoteStatusInProgress,
+			wantWatch:        true,
+		},
+		{
+			name: "creating jfs pending with missing host IP falls back to failed without stranding",
+			rec: models.SnapshotRecord{
+				SnapshotID:   "snap-jfs-no-host",
+				Status:       StatusCreating,
+				Backend:      constants.SnapshotBackendJFS,
+				RemoteStatus: constants.RemoteStatusPending,
+			},
+			wantStatus:       StatusFailed,
+			wantHasRemote:    true,
+			wantRemoteStatus: constants.RemoteStatusFailed,
+		},
+		{
+			name: "creating s3 pending settles failed directly",
+			rec: models.SnapshotRecord{
+				SnapshotID:   "snap-s3-pending",
+				OriginNodeIP: "10.0.0.1",
+				Status:       StatusCreating,
+				Backend:      constants.SnapshotBackendS3,
+				RemoteStatus: constants.RemoteStatusPending,
+			},
+			wantStatus:       StatusFailed,
+			wantHasRemote:    true,
+			wantRemoteStatus: constants.RemoteStatusFailed,
+		},
+		{
+			name: "creating xfs leaves remote_status unset",
+			rec: models.SnapshotRecord{
+				SnapshotID: "snap-xfs",
+				Status:     StatusCreating,
+				Backend:    constants.SnapshotBackendXFS,
+			},
+			wantStatus:    StatusFailed,
+			wantHasRemote: false,
+		},
+		{
+			name: "creating cubestor already inprogress is preserved",
+			rec: models.SnapshotRecord{
+				SnapshotID:   "snap-cubestor-inprogress",
+				OriginNodeIP: "10.0.0.1",
+				Status:       StatusCreating,
+				Backend:      constants.SnapshotBackendCubestor,
+				RemoteStatus: constants.RemoteStatusInProgress,
+			},
+			wantStatus:    StatusFailed,
+			wantHasRemote: false,
+		},
+		{
+			name: "deleting cubestor does not overwrite remote_status",
+			rec: models.SnapshotRecord{
+				SnapshotID:   "snap-cubestor-deleting",
+				OriginNodeIP: "10.0.0.1",
+				Status:       StatusDeleting,
+				Backend:      constants.SnapshotBackendCubestor,
+				RemoteStatus: constants.RemoteStatusPending,
+			},
+			wantStatus:    StatusDeleted,
+			wantHasRemote: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+
+			var snapFields map[string]any
+			statusQueried := false
+			watchCalled := false
+			patches.ApplyFunc(getActiveSnapshotJobByResourceID, func(ctx context.Context, resourceID string) (*models.TemplateImageJob, error) {
+				return nil, gorm.ErrRecordNotFound
+			})
+			patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+			patches.ApplyFunc(cubelet.SnapshotStatus, func(ctx context.Context, calleeEp string, req *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error) {
+				statusQueried = true
+				return tc.statusRsp, tc.statusErr
+			})
+			patches.ApplyFunc(updateSnapshotFields, func(ctx context.Context, snapshotID string, values map[string]any) error {
+				snapFields = values
+				return nil
+			})
+			patches.ApplyFunc(remotestatus.WatchSnapshot, func(ctx context.Context, snapshotID, nodeID, nodeIP, backend, exportUUIDs string, mode snapshotmode.Mode) {
+				watchCalled = true
+			})
+
+			err := reclaimTimedOutSnapshotRecord(context.Background(), tc.rec)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatusQuery, statusQueried)
+			require.Equal(t, tc.wantStatus, snapFields["status"])
+			gotRemote, ok := snapFields["remote_status"]
+			require.Equal(t, tc.wantHasRemote, ok)
+			if tc.wantHasRemote {
+				require.Equal(t, tc.wantRemoteStatus, gotRemote)
+			}
+			require.Equal(t, tc.wantWatch, watchCalled)
+		})
+	}
 }

@@ -443,6 +443,7 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			configureSnapshotRuntimeRefHooks()
 			configureSandboxSpecHooks()
 			sandbox.SetJFSTemplateVariantResolver(resolveReadyJFSTemplateVariant)
+			sandbox.SetTemplateReplicaComponentResolver(resolveReadyTemplateReplicaComponents)
 		}
 		if includeSnapshotSide {
 			pausesnap.Init(store.db)
@@ -493,6 +494,52 @@ func resolveReadyJFSTemplateVariant(ctx context.Context, templateID, variantID s
 		return "", err
 	}
 	return strings.TrimSpace(replica.TemplateVariantID), nil
+}
+
+func resolveReadyTemplateReplicaComponents(
+	ctx context.Context, templateID, nodeID, variantID string, allowAnyReady bool,
+) (sandbox.ReplicaComponentVersions, bool, error) {
+	if !isReady() {
+		return sandbox.ReplicaComponentVersions{}, false, nil
+	}
+	templateID = strings.TrimSpace(templateID)
+	nodeID = strings.TrimSpace(nodeID)
+	variantID = strings.TrimSpace(variantID)
+	query := func(extra string, args ...any) (sandbox.ReplicaComponentVersions, bool, error) {
+		var r models.TemplateReplica
+		q := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+			Select("guest_image_version, agent_version, kernel_version, shim_version").
+			Where("template_id = ? AND status = ? AND cleanup_required = ?",
+				templateID, ReplicaStatusReady, false)
+		if extra != "" {
+			q = q.Where(extra, args...)
+		}
+		err := q.Order("node_id asc").First(&r).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return sandbox.ReplicaComponentVersions{}, false, nil
+		}
+		if err != nil {
+			return sandbox.ReplicaComponentVersions{}, false, err
+		}
+		return sandbox.ReplicaComponentVersions{
+			GuestImage: r.GuestImageVersion,
+			Agent:      r.AgentVersion,
+			Kernel:     r.KernelVersion,
+			Shim:       r.ShimVersion,
+		}, true, nil
+	}
+	if variantID != "" {
+		return query("template_variant_id = ?", variantID)
+	}
+	if nodeID != "" {
+		if v, ok, err := query("node_id = ?", nodeID); err != nil || ok {
+			return v, ok, err
+		}
+	}
+	if allowAnyReady {
+		return query("")
+	}
+	return sandbox.ReplicaComponentVersions{}, false, nil
 }
 
 func configureSnapshotRuntimeRefHooks() {
@@ -643,7 +690,7 @@ func normalizeStoredTemplateRequest(req *sandboxtypes.CreateCubeSandboxReq, enab
 	if err != nil {
 		return nil, err
 	}
-	jfsVariantTemplate := enableJFSVariants && constants.IsJFSBackend(storageBackendFromCreate(cloned))
+	jfsVariantTemplate := enableJFSVariants && constants.IsSharedRemoteBackend(storageBackendFromCreate(cloned))
 	delete(cloned.Annotations, constants.CubeAnnotationsAppSnapshotCreate)
 	delete(cloned.Annotations, constants.CubeAnnotationJFSTemplateVariantID)
 	// Runtime plugin metadata may contain opaque provider state. Persist only
@@ -949,12 +996,13 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		replica.ErrorMessage = err.Error()
 		return replica, ""
 	}
-	if constants.IsJFSBackend(storageBackendFromCreate(nodeReq)) &&
+	backend := storageBackendFromCreate(nodeReq)
+	if constants.IsSharedRemoteBackend(backend) &&
 		strings.EqualFold(strings.TrimSpace(nodeReq.Annotations[constants.CubeAnnotationsAppSnapshotCreate]), "true") {
 		logicalID := strings.TrimSpace(nodeReq.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 		if target.HostFacts == nil {
 			replica.Phase = ReplicaPhaseFailed
-			replica.ErrorMessage = "jfs template variant requires node host facts"
+			replica.ErrorMessage = fmt.Sprintf("%s template variant requires node host facts", backend)
 			telemetry.End(rpcSpan, errors.New(replica.ErrorMessage))
 			return replica, ""
 		}
@@ -963,7 +1011,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		)
 		if !ok {
 			replica.Phase = ReplicaPhaseFailed
-			replica.ErrorMessage = "jfs template variant requires cpuid_hash and host_kernel_release"
+			replica.ErrorMessage = fmt.Sprintf("%s template variant requires cpuid_hash and host_kernel_release", backend)
 			telemetry.End(rpcSpan, errors.New(replica.ErrorMessage))
 			return replica, ""
 		}
@@ -978,6 +1026,13 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		replica.Phase = ReplicaPhaseFailed
 		replica.ErrorMessage = err.Error()
 		return replica, ""
+	}
+	// This is a trusted template definition, not a public create annotation.
+	if raw := nodeReq.Annotations[constants.CubeAnnotationRuntimeCAEnv]; raw != "" {
+		if cubeletReq.Annotations == nil {
+			cubeletReq.Annotations = make(map[string]string)
+		}
+		cubeletReq.Annotations[constants.CubeAnnotationRuntimeCAEnv] = raw
 	}
 	rsp, err := cubelet.AppSnapshot(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &cubeboxv1.AppSnapshotRequest{
 		CreateRequest: cubeletReq,
@@ -2327,20 +2382,24 @@ func UpsertReplica(ctx context.Context, templateID, instanceType string, replica
 	if !isReady() {
 		return ErrTemplateStoreNotInitialized
 	}
+	return upsertReplicaTx(store.db.WithContext(ctx), templateID, instanceType, replica)
+}
+
+func upsertReplicaTx(tx *gorm.DB, templateID, instanceType string, replica ReplicaStatus) error {
 	record := &models.TemplateReplica{}
 	// Do not reuse the *gorm.DB chain after First on PostgreSQL: GORM may emit
 	// UPDATE ... FROM t_cube_template_replica (SQLSTATE 42712).
-	err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+	err := tx.Table(constants.TemplateReplicaTableName).
 		Where("template_id = ? AND node_id = ?", templateID, replica.NodeID).
 		First(record).Error
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		return store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+		return tx.Table(constants.TemplateReplicaTableName).
 			Create(replicaStatusToModel(templateID, instanceType, replica)).Error
 	}
-	return store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+	return tx.Table(constants.TemplateReplicaTableName).
 		Where("template_id = ? AND node_id = ?", templateID, replica.NodeID).
 		Updates(replicaStatusUpdateFields(instanceType, replica)).Error
 }

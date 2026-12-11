@@ -200,10 +200,14 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			if err != nil {
 				return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
 			}
-			if err := storage.EnsureShimSpecDirLink(paths.Base, paths.ResDir); err != nil {
+			backend := pauseResumeCatalogBackend(flowOpts)
+			if backend == cow.BackendCubestor || storage.IsSharedSnapshotPath(paths.Base) {
+				if err := storage.VerifyShimSpecDirLink(paths.Base, paths.ResDir); err != nil {
+					return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
+				}
+			} else if err := storage.EnsureShimSpecDirLink(paths.Base, paths.ResDir); err != nil {
 				return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
 			}
-			backend := pauseResumeCatalogBackend(flowOpts)
 			if flowOpts.IsPauseResume() {
 				// Same-node S3: clone package metadata onto s3-meta-<sandbox>
 				// under the sandbox home so CleanupTemplate can drop the pause
@@ -748,7 +752,7 @@ func mountRestoreMetadata(ctx context.Context, flowOpts *workflow.CreateContext,
 
 func pauseCatalogMetaDir(ctx context.Context, snapID, preferred string) string {
 	seen := map[string]struct{}{}
-	for _, backend := range []string{preferred, cow.BackendXFS, cow.BackendS3, cow.BackendJFS} {
+	for _, backend := range []string{preferred, cow.BackendXFS, cow.BackendS3, cow.BackendJFS, cow.BackendCubestor} {
 		backend = strings.TrimSpace(backend)
 		if backend == "" {
 			continue

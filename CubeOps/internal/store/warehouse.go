@@ -77,11 +77,43 @@ type NodeInstall struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
+// ErrImportClaimLost indicates that a warehouse import no longer owns its job.
+var ErrImportClaimLost = errors.New("warehouse import claim lost")
+
+// InsertWarehouseItem does not check an import claim. An import must use
+// InsertClaimedWarehouseItem.
 func (s *Store) InsertWarehouseItem(ctx context.Context, item WarehouseItem) (inserted bool, err error) {
+	return insertWarehouseItem(s.db.WithContext(ctx), item)
+}
+
+// InsertClaimedWarehouseItem records an artifact while the import still owns
+// its running job. The job row stays locked until the catalog write commits.
+func (s *Store) InsertClaimedWarehouseItem(ctx context.Context, id, token string, item WarehouseItem) (bool, error) {
+	var inserted bool
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var ownedID string
+		err := tx.Raw(
+			`SELECT id FROM t_component_import_job
+			 WHERE id = ? AND status = ? AND claim_token = ? FOR UPDATE`,
+			id, ImportRunning, token,
+		).Row().Scan(&ownedID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrImportClaimLost
+		}
+		if err != nil {
+			return fmt.Errorf("lock import job for warehouse insert: %w", err)
+		}
+		inserted, err = insertWarehouseItem(tx, item)
+		return err
+	})
+	return inserted && err == nil, err
+}
+
+func insertWarehouseItem(db *gorm.DB, item WarehouseItem) (bool, error) {
 	q := insertIgnorePrefix() +
 		` INTO t_component_warehouse (arch, component, version, source, source_ref, object_key, size_bytes, checksum)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)` + onConflictDoNothing()
-	res := s.db.WithContext(ctx).Exec(q,
+	res := db.Exec(q,
 		item.Arch, item.Component, item.Version, item.Source, item.SourceRef,
 		item.ObjectKey, item.SizeBytes, item.Checksum,
 	)
@@ -222,16 +254,16 @@ func (s *Store) ListImportWork(ctx context.Context, staleAfter time.Duration) ([
 }
 
 // ClaimImportJob atomically takes a pending job, or a running job that has
-// been stale longer than staleAfter. Returns true when this caller owns it.
-func (s *Store) ClaimImportJob(ctx context.Context, id string, staleAfter time.Duration) (bool, error) {
+// been stale longer than staleAfter. The caller supplies a fresh token for each claim.
+func (s *Store) ClaimImportJob(ctx context.Context, id, token string, staleAfter time.Duration) (bool, error) {
 	res := s.db.WithContext(ctx).Exec(
 		`UPDATE t_component_import_job
-		 SET status = ?, updated_at = CURRENT_TIMESTAMP
+		 SET status = ?, claim_token = ?, updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ? AND (
 		   status = ?
 		   OR (status = ? AND `+olderThanDurationSQL("updated_at")+`)
 		 )`,
-		ImportRunning, id, ImportPending, ImportRunning, staleAfterSeconds(staleAfter),
+		ImportRunning, token, id, ImportPending, ImportRunning, staleAfterSeconds(staleAfter),
 	)
 	if res.Error != nil {
 		return false, fmt.Errorf("claim import job: %w", res.Error)
@@ -276,36 +308,54 @@ func (s *Store) ListImportJobs(ctx context.Context, limit, offset int) ([]Import
 	return jobs, int(total), nil
 }
 
-func (s *Store) UpdateImportJob(ctx context.Context, id, status, errMsg string, bytesTotal int64) error {
+// UpdateImportJob completes a running claim and reports whether it was applied.
+func (s *Store) UpdateImportJob(ctx context.Context, id, token, status, errMsg string, bytesTotal int64) (bool, error) {
 	res := s.db.WithContext(ctx).Exec(
-		`UPDATE t_component_import_job SET status = ?, error = ?, bytes_total = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-		status, nullIfEmpty(errMsg), bytesTotal, id,
+		`UPDATE t_component_import_job SET status = ?, error = ?, bytes_total = ?, claim_token = NULL, updated_at = CURRENT_TIMESTAMP
+		 WHERE id = ? AND status = ? AND claim_token = ?`,
+		status, nullIfEmpty(errMsg), bytesTotal, id, ImportRunning, token,
 	)
 	if res.Error != nil {
-		return fmt.Errorf("update import job: %w", res.Error)
-	}
-	return nil
-}
-
-// TouchImportJob refreshes updated_at for a still-running import. Returns
-// false when this replica no longer owns the job (status is not running).
-func (s *Store) TouchImportJob(ctx context.Context, id string) (bool, error) {
-	res := s.db.WithContext(ctx).Exec(
-		`UPDATE t_component_import_job SET updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = ?`,
-		id, ImportRunning,
-	)
-	if res.Error != nil {
-		return false, fmt.Errorf("touch import job: %w", res.Error)
+		return false, fmt.Errorf("update import job: %w", res.Error)
 	}
 	return res.RowsAffected == 1, nil
 }
 
+// TouchImportJob refreshes updated_at for a still-running import. Returns
+// false when this claim no longer owns the job.
+func (s *Store) TouchImportJob(ctx context.Context, id, token string) (bool, error) {
+	res := s.db.WithContext(ctx).Exec(
+		`UPDATE t_component_import_job SET updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = ? AND claim_token = ?`,
+		id, ImportRunning, token,
+	)
+	if res.Error != nil {
+		return false, fmt.Errorf("touch import job: %w", res.Error)
+	}
+	if res.RowsAffected == 1 {
+		return true, nil
+	}
+	// Zero changed rows can still mean this claim owns the job.
+	var one int
+	err := s.db.WithContext(ctx).Raw(
+		`SELECT 1 FROM t_component_import_job WHERE id = ? AND status = ? AND claim_token = ? LIMIT 1`,
+		id, ImportRunning, token,
+	).Row().Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("confirm import job claim: %w", err)
+	}
+	return true, nil
+}
+
 // RequeueImportJob returns a running job to pending so another replica can
 // pick it up immediately (used on graceful shutdown).
-func (s *Store) RequeueImportJob(ctx context.Context, id string) error {
+func (s *Store) RequeueImportJob(ctx context.Context, id, token string) error {
 	res := s.db.WithContext(ctx).Exec(
-		`UPDATE t_component_import_job SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = ?`,
-		ImportPending, id, ImportRunning,
+		`UPDATE t_component_import_job SET status = ?, claim_token = NULL, updated_at = CURRENT_TIMESTAMP
+		 WHERE id = ? AND status = ? AND claim_token = ?`,
+		ImportPending, id, ImportRunning, token,
 	)
 	if res.Error != nil {
 		return fmt.Errorf("requeue import job: %w", res.Error)

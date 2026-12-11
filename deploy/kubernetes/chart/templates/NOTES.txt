@@ -85,9 +85,7 @@ Cube Proxy Deployment:
 {{- if .Values.cubeProxy.ingress.enabled }}
   Ingress: {{ include "cube.proxyName" . }} (TLS passthrough → CubeProxy; point external DNS at the Ingress)
 {{- end }}
-{{- if eq (include "cube.lifecycleManagerEnabled" .) "true" }}
-  Lifecycle Manager: {{ include "cube.lifecycleManagerName" . }}:{{ .Values.lifecycleManager.service.port }}
-{{- end }}
+  Cold-route wake endpoint: {{ include "cube.cubemastercliMasterEndpoint" . }}
 {{- end }}
 
 {{- /* Status facts: past-tense / current config — not failure messages. */}}
@@ -104,11 +102,21 @@ Status:
 {{- if eq (include "cube.startupGateEnabled" .) "true" }}
   PVM startup gate: on
 {{- end }}
+{{- if eq (include "cube.cubestorEnabled" .) "true" }}
+  Cubestor: on (per-node StatefulSet cube-cubestor, frontend={{ (.Values.cubeCubestor.frontend.type) | default "nvme" }}:{{ include "cube.cubestorFrontendPort" . }})
+{{- else if eq (include "cube.cubestorControlEnabled" .) "true" }}
+{{- $csRedisSvcType := (((((.Values.cubeCubestor).metadata).redis).service).type) | default "" }}
+{{- if ne $csRedisSvcType "" }}
+  Cubestor: control-plane metadata Redis and volume format enabled (Service {{ include "cube.cubestorRedisName" . }}-external, type={{ $csRedisSvcType }}; no per-node cubestord because cubeNode is off).
+{{- else }}
+  Cubestor: control-plane metadata Redis and volume format enabled (no per-node cubestord because cubeNode is off). For compute nodes outside this cluster, expose Redis via cubeCubestor.metadata.redis.service.type or configure external metadata.url and a reachable storage.bucket.
+{{- end }}
+{{- end }}
 {{- if .Values.cubeS3lvol.enabled }}
 
 WARNING (DEPRECATED):
   cubeS3lvol (backend=s3) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0.
-  For cross-node snapshots and pause/resume, migrate to the JuiceFS backend (cubeJuiceFS.enabled=true, backend=jfs).
+  For cross-node snapshots and pause/resume, migrate to JuiceFS (cubeJuiceFS.enabled=true, backend=jfs) or Cubestor (cubeCubestor.enabled=true, backend=cubestor).
   (S3 Volume plugins, S3-backed template artifacts, and CubeOps S3 warehouse are unaffected.)
 {{- end }}
 {{- if .Values.bootstrap.pvmHostKernel.enabled }}

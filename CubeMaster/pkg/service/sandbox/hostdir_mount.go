@@ -231,6 +231,59 @@ type pluginVolumeMountEntry struct {
 	Readonly      bool   `json:"readonly,omitempty"`
 }
 
+// PluginVolumeMountsEqual reports whether two specs declare the same plugin
+// volume mounts. Name, container path, and read-only all count. A snapshot
+// whose mounts differ from the live sandbox must not be rolled back: the
+// restored guest would not have the devices the control plane still records.
+func PluginVolumeMountsEqual(a, b *types.CreateCubeSandboxReq) (bool, error) {
+	left, err := pluginVolumeMountMap(a)
+	if err != nil {
+		return false, err
+	}
+	right, err := pluginVolumeMountMap(b)
+	if err != nil {
+		return false, err
+	}
+	if len(left) != len(right) {
+		return false, nil
+	}
+	for name, entry := range left {
+		other, ok := right[name]
+		if !ok || filepath.Clean(other.ContainerPath) != filepath.Clean(entry.ContainerPath) || other.Readonly != entry.Readonly {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func pluginVolumeMountMap(req *types.CreateCubeSandboxReq) (map[string]pluginVolumeMountEntry, error) {
+	out := map[string]pluginVolumeMountEntry{}
+	if req == nil || req.Annotations == nil {
+		return out, nil
+	}
+	raw := strings.TrimSpace(req.Annotations[AnnotationPluginVolumeMounts])
+	if raw == "" {
+		return out, nil
+	}
+	var entries []pluginVolumeMountEntry
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", AnnotationPluginVolumeMounts, err)
+	}
+	for _, entry := range entries {
+		name := strings.TrimSpace(entry.Name)
+		if name == "" {
+			continue
+		}
+		entry.Name = name
+		entry.ContainerPath = filepath.Clean(entry.ContainerPath)
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("plugin volume %s is mounted more than once", name)
+		}
+		out[name] = entry
+	}
+	return out, nil
+}
+
 // WritablePluginVolumeMounts returns the plugin volume names a create request
 // mounts read-write. A filesystem-only snapshot captures only the rootfs, so
 // forking or snapshotting such a sandbox would silently share or drop data the

@@ -63,6 +63,7 @@ interface CreateFormState {
   registryUsername: string;
   registryPassword: string;
   withCubeCa: boolean;
+  withCubeCaEnv: boolean;
 }
 
 const INITIAL_FORM: CreateFormState = {
@@ -88,6 +89,7 @@ const INITIAL_FORM: CreateFormState = {
   registryUsername: '',
   registryPassword: '',
   withCubeCa: true,
+  withCubeCaEnv: true,
 };
 
 /** Split a comma- or newline-separated list into a clean string array. */
@@ -159,6 +161,7 @@ function buildCreateBody(state: CreateFormState): Record<string, unknown> {
   setStr('registryUsername', state.registryUsername);
   setStr('registryPassword', state.registryPassword);
   body.with_cube_ca = state.withCubeCa;
+  body.with_cube_ca_env = state.withCubeCa ? state.withCubeCaEnv : false;
 
   return body;
 }
@@ -534,6 +537,18 @@ function CreateTemplateModal({ onClose }: CreateModalProps) {
                     onChange={(e) => update('withCubeCa', e.target.checked)}
                   />
                   <span className="text-sm">{t('create.withCubeCa')}</span>
+                </label>
+                <label
+                  className={`flex items-center gap-2 select-none ${form.withCubeCa ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}
+                >
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 rounded border"
+                    checked={form.withCubeCaEnv}
+                    disabled={!form.withCubeCa}
+                    onChange={(e) => update('withCubeCaEnv', e.target.checked)}
+                  />
+                  <span className="text-sm">{t('create.withCubeCaEnv')}</span>
                 </label>
               </div>
             )}
@@ -1000,15 +1015,16 @@ export default function TemplatesPage() {
       {tab === 'list' && (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {data?.map((tpl) => (
-            <div key={tpl.templateID} className="relative group">
+            <div key={tpl.templateID} className="relative group min-w-0">
               <Link to={`/templates/${tpl.templateID}`} className="block">
                 <Card className="panel-hover h-full">
-                  <CardHeader>
-                    <div className="flex items-center gap-3">
-                      <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-gradient-to-br from-primary/20 to-cube-accent/20 text-primary ring-1 ring-primary/20">
+                  {/* Clear the absolute delete button (right-2.5 + w-7 = 38px): Card border (1px) + p-5 (20px) + pr-5 (20px) = 41px. */}
+                  <CardHeader className="flex-wrap justify-end pr-5">
+                    <div className="flex min-w-0 flex-[1_1_10rem] items-center gap-3">
+                      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-primary/20 to-cube-accent/20 text-primary ring-1 ring-primary/20">
                         <Package size={18} />
                       </span>
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <CardTitle
                           className="text-base truncate"
                           title={tpl.displayName || tpl.templateID}
@@ -1024,9 +1040,12 @@ export default function TemplatesPage() {
                       </div>
                     </div>
                     {compatByTemplate.get(tpl.templateID)?.overall === 'UNKNOWN' ? (
-                      <Badge tone="err">{t('compat.status.UNKNOWN')}</Badge>
+                      <Badge tone="err" className="shrink-0">
+                        {t('compat.status.UNKNOWN')}
+                      </Badge>
                     ) : (
                       <Badge
+                        className="shrink-0"
                         tone={
                           tpl.status.toLowerCase() === 'ready'
                             ? 'ok'
@@ -1079,8 +1098,9 @@ export default function TemplatesPage() {
                   'transition-opacity duration-150',
                   tpl.status.toLowerCase() === 'failed'
                     ? 'opacity-100'
-                    : 'opacity-0 group-hover:opacity-100',
+                    : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
                 ].join(' ')}
+                aria-label={t('delete.button')}
                 title={t('delete.button')}
                 onClick={(e) => {
                   e.preventDefault();

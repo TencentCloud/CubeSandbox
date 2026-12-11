@@ -6,8 +6,11 @@ package cubebox
 
 import (
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -260,6 +263,45 @@ func TestNilDeepCopy(t *testing.T) {
 	copiedStatus := nilStatus.DeepCopy()
 	if copiedStatus != nil {
 		t.Errorf("DeepCopy of nil StatusStorage should return nil")
+	}
+}
+
+func TestCubeBoxCopiesWhileWriteLocked(t *testing.T) {
+	box := &CubeBox{Metadata: Metadata{ID: "locked-copy"}}
+	require.NoError(t, box.SetOriginalRequest(&cubebox.RunCubeSandboxRequest{RequestID: "create"}))
+	done := make(chan [2]*CubeBox, 1)
+	go func() {
+		box.Lock()
+		defer box.Unlock()
+		done <- [2]*CubeBox{box.DeepCopy(), box.RedactForLog()}
+	}()
+	select {
+	case copies := <-done:
+		require.Equal(t, box.OriginalRequest, copies[0].OriginalRequest)
+		require.Empty(t, copies[1].OriginalRequest)
+	case <-time.After(5 * time.Second):
+		t.Fatal("copying while holding the CubeBox write lock deadlocked")
+	}
+}
+
+func TestCubeBoxDeepCopyConcurrentMetadataUpdates(t *testing.T) {
+	box := &CubeBox{}
+	box.AddAnnotations(map[string]string{"annotation": "value"})
+	box.AddLabels(map[string]string{"label": "value"})
+	var writers sync.WaitGroup
+	writers.Add(1)
+	go func() {
+		defer writers.Done()
+		for i := 0; i < 1000; i++ {
+			box.AddAnnotations(map[string]string{"annotation": "value"})
+			box.AddLabels(map[string]string{"label": "value"})
+		}
+	}()
+	defer writers.Wait()
+	for i := 0; i < 1000; i++ {
+		copied := box.DeepCopy()
+		require.Equal(t, "value", copied.Annotations["annotation"])
+		require.Equal(t, "value", copied.Labels["label"])
 	}
 }
 

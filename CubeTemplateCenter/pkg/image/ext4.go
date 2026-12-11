@@ -17,6 +17,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -58,9 +59,13 @@ func createExt4Image(ctx context.Context, rootfsDir, ext4Path string) error {
 	}
 	// The published rootfs is a read-only overlay lower layer; a journal would
 	// consume space that resize2fs -M cannot reclaim.
-	if err := runCommand(ctx, "", "mkfs.ext4", "-F", "-b", "4096", "-O", "^has_journal", "-d", rootfsDir, ext4Path); err != nil {
+	stopWatch := watchAllocated(ctx, StepMkfs, ext4Path, sizeBytes)
+	err = runCommand(ctx, "", "mkfs.ext4", "-F", "-b", "4096", "-O", "^has_journal", "-d", rootfsDir, ext4Path)
+	stopWatch()
+	if err != nil {
 		return fmt.Errorf("mkfs.ext4 failed: %w", err)
 	}
+	buildstep.Report(ctx, StepMkfs, buildstep.UnitBytes, sizeBytes, sizeBytes)
 
 	return shrinkAndAlign(ctx, ext4Path)
 }
@@ -71,6 +76,7 @@ func shrinkAndAlign(ctx context.Context, ext4Path string) error {
 	if err := runE2fsck(ctx, ext4Path); err != nil {
 		return fmt.Errorf("pre-shrink e2fsck failed: %w", err)
 	}
+	buildstep.Report(ctx, StepResize, "", 0, 0)
 	if err := runCommand(ctx, "", "resize2fs", "-M", ext4Path); err != nil {
 		return fmt.Errorf("resize2fs shrink failed: %w", err)
 	}
@@ -98,12 +104,15 @@ func shrinkAndAlign(ctx context.Context, ext4Path string) error {
 
 func verifyExt4Image(ctx context.Context, ext4Path string) error {
 	// Reject any inconsistency after shrink without modifying the artifact.
-	return runCommand(ctx, "", "e2fsck", "-fn", ext4Path)
+	output, err := runE2fsckWithProgress(ctx, StepVerify, "-fn", ext4Path)
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
 }
 
 func runE2fsck(ctx context.Context, ext4Path string) error {
-	cmd := exec.CommandContext(ctx, "e2fsck", "-fy", ext4Path)
-	output, err := cmd.CombinedOutput()
+	output, err := runE2fsckWithProgress(ctx, StepE2fsck, "-fy", ext4Path)
 	if err == nil {
 		return nil
 	}
@@ -245,7 +254,7 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 					_ = os.Remove(tmpExt4Path)
 					return BuildResult{}, fmt.Errorf("publish ext4 artifact failed: %w", err)
 				}
-				shaValue, sizeBytes, err := computeFileSHA256(ext4Path)
+				result, err := newBuildResult(ctx, ext4Path, opts.SkipSHA256)
 				if err != nil {
 					telemetry.End(streamSpan, err)
 					return BuildResult{}, err
@@ -253,7 +262,7 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 				telemetry.End(streamSpan, nil)
 				_ = os.RemoveAll(workDir)
 				keepStoreDir = true
-				return BuildResult{Ext4Path: ext4Path, SHA256: shaValue, SizeBytes: sizeBytes}, nil
+				return result, nil
 			}
 		}
 	}
@@ -343,12 +352,27 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 		_ = os.Remove(tmpExt4Path)
 		return BuildResult{}, fmt.Errorf("publish ext4 artifact failed: %w", err)
 	}
-	shaValue, sizeBytes, err := computeFileSHA256(ext4Path)
+	result, err := newBuildResult(ctx, ext4Path, opts.SkipSHA256)
 	if err != nil {
 		telemetry.End(ext4Span, err)
 		return BuildResult{}, err
 	}
 	telemetry.End(ext4Span, nil)
 	keepStoreDir = true
+	return result, nil
+}
+
+func newBuildResult(ctx context.Context, ext4Path string, skipSHA256 bool) (BuildResult, error) {
+	if skipSHA256 {
+		fi, err := os.Stat(ext4Path)
+		if err != nil {
+			return BuildResult{}, err
+		}
+		return BuildResult{Ext4Path: ext4Path, SizeBytes: fi.Size()}, nil
+	}
+	shaValue, sizeBytes, err := computeFileSHA256(ctx, ext4Path)
+	if err != nil {
+		return BuildResult{}, err
+	}
 	return BuildResult{Ext4Path: ext4Path, SHA256: shaValue, SizeBytes: sizeBytes}, nil
 }

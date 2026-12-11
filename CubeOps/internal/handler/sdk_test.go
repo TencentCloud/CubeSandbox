@@ -119,8 +119,11 @@ func TestSDK_ListSandboxes_CMError(t *testing.T) {
 	if code != http.StatusBadGateway {
 		t.Errorf("status = %d, want 502", code)
 	}
-	if body["error"] == nil || !contains(body["error"].(string), "unreachable") {
-		t.Errorf("error = %v, want contains 'unreachable'", body["error"])
+	if body["error"] == nil || !contains(body["error"].(string), "cubemaster unavailable") {
+		t.Errorf("error = %v, want a generic upstream message", body["error"])
+	}
+	if body["error"] != nil && contains(body["error"].(string), "unreachable") {
+		t.Errorf("error leaks the transport detail: %v", body["error"])
 	}
 }
 

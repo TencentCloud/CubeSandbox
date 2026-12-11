@@ -391,4 +391,53 @@ grep -q 'imagePullSecrets:' "$TEST_STATE/last-pod.yaml"
 grep -q 'name: regcred' "$TEST_STATE/last-pod.yaml"
 grep -q 'name: othercred' "$TEST_STATE/last-pod.yaml"
 
+# Existing non-PVM compute nodes fail fast without tainting, even with maintenance taint.
+export PREFLIGHT_EXISTING_NON_PVM_FILE="$TMP_DIR/preflight/existing-non-pvm-nodes.txt"
+printf '%s\n' node/node-a > "$PREFLIGHT_EXISTING_NON_PVM_FILE"
+: > "$TEST_LOG"
+rm -f "$TEST_STATE"/*
+if sh "$PREFLIGHT_SCRIPT" >/dev/null 2>"$TEST_STATE/refuse.log"; then
+  echo "existing non-PVM node unexpectedly passed preflight" >&2
+  exit 1
+fi
+grep -q 'in-place conversion is unsupported' "$TEST_STATE/refuse.log"
+if grep -q 'taint node ' "$TEST_LOG"; then
+  echo "existing non-PVM node was auto-tainted" >&2
+  exit 1
+fi
+
+: > "$TEST_LOG"
+rm -f "$TEST_STATE"/*
+printf 'NoSchedule ' > "$TEST_STATE/effects"
+printf 'NoSchedule ' > "$TEST_STATE/effects-node-a"
+printf 'maintenance ' > "$TEST_STATE/values"
+printf 'maintenance ' > "$TEST_STATE/values-node-a"
+if sh "$PREFLIGHT_SCRIPT" >/dev/null 2>"$TEST_STATE/refuse-maint.log"; then
+  echo "existing non-PVM node with maintenance taint unexpectedly passed preflight" >&2
+  exit 1
+fi
+grep -q 'in-place conversion is unsupported' "$TEST_STATE/refuse-maint.log"
+
+# A dotted node name must not match a different node via regex (node.a vs nodeXa).
+printf '%s\n' node/node.a > "$PREFLIGHT_TARGET_FILE"
+printf '%s\n' node/nodeXa > "$PREFLIGHT_EXISTING_NON_PVM_FILE"
+: > "$TEST_LOG"
+rm -f "$TEST_STATE"/*
+if ! sh "$PREFLIGHT_SCRIPT" >/dev/null 2>"$TEST_STATE/dotted.log"; then
+  echo "dotted node name was treated as an existing non-PVM regex match" >&2
+  exit 1
+fi
+if grep -q 'in-place conversion is unsupported' "$TEST_STATE/dotted.log"; then
+  echo "dotted node name matched nodeXa via regex" >&2
+  exit 1
+fi
+printf '%s\n' node/node-a > "$PREFLIGHT_TARGET_FILE"
+rm -f "$PREFLIGHT_EXISTING_NON_PVM_FILE"
+
+# Missing existing-non-pvm file during upgrade logs a release-alignment warning.
+: > "$TEST_LOG"
+rm -f "$TEST_STATE"/*
+IS_UPGRADE=true sh "$PREFLIGHT_SCRIPT" >/dev/null 2>"$TEST_STATE/missing-file.log"
+grep -q 'WARNING:.*not found' "$TEST_STATE/missing-file.log"
+
 echo "PVM startup-gate tests passed"

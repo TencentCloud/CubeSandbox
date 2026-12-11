@@ -49,6 +49,7 @@ import (
 
 var setSandboxProxyMapFn = publishSandboxProxyMap
 var getSandboxProxyMapFn = localcache.GetSandboxProxyMap
+var readEvacuationProxyRouteFn = localcache.ReadProxyRoute
 
 // publishSandboxRouteInvalidateFn broadcasts a cross-replica route expiry.
 var publishSandboxRouteInvalidateFn = localcache.PublishSandboxRouteInvalidate
@@ -62,6 +63,33 @@ var jfsTemplateVariantResolver JFSTemplateVariantResolver
 
 func SetJFSTemplateVariantResolver(resolver JFSTemplateVariantResolver) {
 	jfsTemplateVariantResolver = resolver
+}
+
+// ReplicaComponentVersions holds component versions recorded on a ready replica.
+type ReplicaComponentVersions struct {
+	GuestImage string
+	Agent      string
+	Kernel     string
+	Shim       string
+}
+
+// TemplateReplicaComponentResolver looks up component versions for the
+// scheduled node's ready replica (or matched shared-remote variant replica).
+type TemplateReplicaComponentResolver func(
+	ctx context.Context, templateID, nodeID, variantID string, allowAnyReady bool,
+) (ReplicaComponentVersions, bool, error)
+
+var templateReplicaComponentResolver TemplateReplicaComponentResolver
+
+func SetTemplateReplicaComponentResolver(resolver TemplateReplicaComponentResolver) {
+	templateReplicaComponentResolver = resolver
+}
+
+var replicaComponentVersionKeys = [4]string{
+	constants.CubeAnnotationComponentCubeImageVersion,
+	constants.CubeAnnotationComponentCubeAgentVersion,
+	constants.CubeAnnotationComponentCubeKernelVersion,
+	constants.CubeAnnotationComponentCubeShimVersion,
 }
 
 const (
@@ -95,6 +123,8 @@ type createSandboxContext struct {
 	cubeletReq       *cubebox.RunCubeSandboxRequest
 	cubeletRsp       *cubebox.RunCubeSandboxResponse
 
+	baseComponentVersions map[string]string
+
 	cubeletRspPorts map[string]string
 
 	retryTimes int64
@@ -110,6 +140,11 @@ type createSandboxContext struct {
 	// paths and we only emit a trace when the corresponding op ran.
 	redisCost time.Duration
 	specCost  time.Duration
+
+	// Set when an evacuation route write fails after Create; the failover
+	// task republishes it instead of destroying the target.
+	pendingEvacuationProxy *proxytypes.SandboxProxyMap
+	evacuationSourceNodeID string
 
 	queueSpan    trace.Span
 	queueSpanEnd sync.Once
@@ -146,6 +181,34 @@ type evacuationReplayKey struct{}
 
 func withEvacuationReplay(ctx context.Context) context.Context {
 	return context.WithValue(ctx, evacuationReplayKey{}, true)
+}
+
+type evacuationPriorRouteKey struct{}
+
+type evacuationPriorRoute struct {
+	state        localcache.RouteReadState
+	route        *proxytypes.SandboxProxyMap
+	sourceNodeID string
+}
+
+// withEvacuationPriorRoute carries the pre-create route for replay and failover.
+func withEvacuationPriorRoute(ctx context.Context, sourceNodeID string, route *proxytypes.SandboxProxyMap, state localcache.RouteReadState) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, evacuationPriorRouteKey{}, evacuationPriorRoute{
+		state:        state,
+		route:        route,
+		sourceNodeID: sourceNodeID,
+	})
+}
+
+func evacuationPriorRouteFromContext(ctx context.Context) (evacuationPriorRoute, bool) {
+	if ctx == nil {
+		return evacuationPriorRoute{}, false
+	}
+	v, ok := ctx.Value(evacuationPriorRouteKey{}).(evacuationPriorRoute)
+	return v, ok
 }
 
 // IsEvacuationReplay reports an evacuation rebuild, which must not rewrite
@@ -189,7 +252,7 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 			rsp.Ret.RetCode == int(errorcode.ErrorCode_Success), startTime, createCtx.endTime)
 	}()
 	if log.IsDebug() {
-		log.G(ctx).Debugf("CreateSandbox:%s", safePrintCreateCubeSandboxReq(req))
+		log.G(ctx).Debugf("CreateSandbox:%s", SafePrintCreateCubeSandboxReq(req))
 	} else {
 		log.G(ctx).Infof("CreateSandbox:%s", simplePrintCreateCubeSandboxReq(req))
 	}
@@ -317,6 +380,7 @@ func (c *createSandboxContext) handleCubelet() {
 				c.selectHost.ID(), err)
 			continue
 		}
+		c.bindTemplateReplicaComponentVersions()
 
 		retry := c.callCubelet()
 		if c.volumeAdmissionFailed {
@@ -340,9 +404,9 @@ func (c *createSandboxContext) handleCubelet() {
 	}
 }
 
-// bindJFSTemplateVariant resolves a template ID to the JFS package built for
-// the selected node's restore-compatibility class. Legacy
-// JFS templates carry no variant policy and keep their original ID.
+// bindJFSTemplateVariant resolves a template ID to the shared-remote (JFS or
+// Cubestor) package built for the selected node's restore-compatibility class.
+// Legacy templates carry no variant policy and keep their original ID.
 func (c *createSandboxContext) bindJFSTemplateVariant() error {
 	if c == nil || c.cubeletReq == nil || c.selectHost == nil {
 		return nil
@@ -352,7 +416,7 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 		return nil
 	}
 	delete(annotations, constants.CubeAnnotationJFSTemplateVariantID)
-	if !constants.IsJFSBackend(annotations[constants.CubeAnnotationStorageBackend]) ||
+	if !constants.IsSharedRemoteBackend(annotations[constants.CubeAnnotationStorageBackend]) ||
 		annotations[constants.CubeAnnotationJFSTemplateVariantPolicy] != hostcompat.VariantPolicyV1 {
 		return nil
 	}
@@ -415,6 +479,65 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 	}
 	annotations[constants.CubeAnnotationJFSTemplateVariantID] = variantID
 	return nil
+}
+
+// bindTemplateReplicaComponentVersions injects component versions from the
+// scheduled node's ready replica (or resolved JFS/Cubestor variant), keeping
+// operator pins intact and resetting prior-node values across reschedules.
+func (c *createSandboxContext) bindTemplateReplicaComponentVersions() {
+	if c == nil || c.cubeletReq == nil || c.selectHost == nil || templateReplicaComponentResolver == nil {
+		return
+	}
+	annotations := c.cubeletReq.GetAnnotations()
+	templateID := strings.TrimSpace(annotations[constants.CubeAnnotationAppSnapshotTemplateID])
+	if templateID == "" || strings.TrimSpace(annotations[constants.CubeAnnotationRuntimeSnapshotID]) != "" {
+		return
+	}
+	c.resetComponentVersionAnnotations(annotations)
+
+	variantID := strings.TrimSpace(annotations[constants.CubeAnnotationJFSTemplateVariantID])
+	allowAnyReady := variantID == "" && constants.IsSharedRemoteBackend(annotations[constants.CubeAnnotationStorageBackend])
+	versions, ok, err := templateReplicaComponentResolver(c.ctx, templateID, c.selectHost.ID(), variantID, allowAnyReady)
+	if err != nil {
+		log.G(c.ctx).Warnf("resolve template replica component versions failed template=%s host=%s variant=%s: %v",
+			templateID, c.selectHost.ID(), variantID, err)
+		return
+	}
+	if ok {
+		applyReplicaComponentVersions(annotations, versions)
+	}
+}
+
+func (c *createSandboxContext) resetComponentVersionAnnotations(annotations map[string]string) {
+	if c.baseComponentVersions == nil {
+		c.baseComponentVersions = make(map[string]string, len(replicaComponentVersionKeys))
+		for _, k := range replicaComponentVersionKeys {
+			if v := strings.TrimSpace(annotations[k]); v != "" {
+				c.baseComponentVersions[k] = v
+			}
+		}
+		return
+	}
+	for _, k := range replicaComponentVersionKeys {
+		if v, pinned := c.baseComponentVersions[k]; pinned {
+			annotations[k] = v
+		} else {
+			delete(annotations, k)
+		}
+	}
+}
+
+func applyReplicaComponentVersions(annotations map[string]string, versions ReplicaComponentVersions) {
+	for _, kv := range [4]struct{ key, val string }{
+		{constants.CubeAnnotationComponentCubeImageVersion, versions.GuestImage},
+		{constants.CubeAnnotationComponentCubeAgentVersion, versions.Agent},
+		{constants.CubeAnnotationComponentCubeKernelVersion, versions.Kernel},
+		{constants.CubeAnnotationComponentCubeShimVersion, versions.Shim},
+	} {
+		if v := strings.TrimSpace(kv.val); v != "" && strings.TrimSpace(annotations[kv.key]) == "" {
+			annotations[kv.key] = v
+		}
+	}
 }
 
 func (c *createSandboxContext) refreshAndAdmitHost() error {
@@ -555,24 +678,13 @@ func (c *createSandboxContext) dealSuccResult() {
 				log.G(c.ctx).Warnf("no port mapping in response")
 			}
 		}
-		// Run the post-create writes (proxy redis HSET + sandbox_spec
-		// MySQL UPSERT) in parallel since they have no data dependency.
-		// The wall-clock cost collapses to max(redis, spec) instead of
-		// sum, while preserving the original fail-fast semantics:
-		//   - Redis failure still flips the master response to DBError
-		//     so the caller observes a failed create.
-		//   - Spec failure is still warn-only (persistSandboxSpec logs
-		//     the error internally and returns nothing); it never
-		//     short-circuits the create reply.
+		// A successful create requires both the route and the idle policy.
 		g := new(errgroup.Group)
-		var redisErr error
 		g.Go(func() error {
 			redisStart := time.Now()
 			_, span := telemetry.Start(c.ctx, telemetry.SpanCreateRedis)
-			defer func() {
-				telemetry.End(span, redisErr)
-			}()
-			redisErr = c.setProxyToRedis()
+			redisErr := c.setProxyToRedis()
+			telemetry.End(span, redisErr)
 			c.redisCost = time.Since(redisStart)
 			return redisErr
 		})
@@ -580,35 +692,44 @@ func (c *createSandboxContext) dealSuccResult() {
 			specStart := time.Now()
 			_, span := telemetry.Start(c.ctx, telemetry.SpanCreateSpec)
 			defer span.End()
-			c.persistSandboxSpec()
+			err := c.persistSandboxSpec()
 			c.specCost = time.Since(specStart)
-			return nil
+			return err
 		})
-		_ = g.Wait()
-		if redisErr != nil {
-			c.setMasterRsp(int(errorcode.ErrorCode_DBError), fmt.Sprintf("setProxyToRedis fail:%s", redisErr))
+		if err := g.Wait(); err != nil {
+			c.setMasterRsp(int(errorcode.ErrorCode_DBError), fmt.Sprintf("persist sandbox metadata: %v", err))
+			return
+		}
+		if IsEvacuationReplay(c.ctx) && c.masterRsp != nil && c.selectHost != nil {
+			syncNodeIdleTimerFromStore(c.ctx, c.masterRsp.SandboxID, c.selectHost.ID(), c.selectHost.IP, c.cubeletReq.GetInstanceType())
 		}
 
 		c.setMasterRsp(int(c.cubeletRsp.GetRet().GetRetCode()), c.cubeletRsp.GetRet().GetRetMsg())
 	}
 }
 
-// persistSandboxSpec hands the original create request to the registered
-// post-create hook (wired by templatecenter to sandboxspec.Put). Hook
-// failures are logged but never bubble up: spec persistence is best-effort
-// and any later flow that needs the spec falls back to base template lookup.
-func (c *createSandboxContext) persistSandboxSpec() {
+// persistSandboxSpec keeps spec hooks best-effort. Only an uncommitted node
+// policy fails creation: other recovery paths tolerate a missing stored spec.
+func (c *createSandboxContext) persistSandboxSpec() error {
 	originReq := createOriginRequestFromContext(c.ctx)
-	if originReq == nil || c.masterRsp == nil {
-		return
+	if originReq == nil || c.masterRsp == nil || c.masterRsp.SandboxID == "" || c.selectHost == nil {
+		return fmt.Errorf("missing sandbox create identity or spec")
 	}
 	sandboxID := c.masterRsp.SandboxID
-	if sandboxID == "" || c.selectHost == nil {
-		return
+	if getTimeoutProvider() == nil {
+		return fmt.Errorf("idle policy store unavailable")
 	}
-	if err := runAfterCreateSandboxSuccessHook(c.ctx, sandboxID, c.selectHost.ID(), c.selectHost.HostIP(), originReq); err != nil {
-		log.G(c.ctx).Warnf("persist sandbox spec failed sandbox=%s: %v", sandboxID, err)
+	hookCtx := c.ctx
+	if c.cubeletReq != nil {
+		hookCtx = withPresetPolicyID(hookCtx, c.cubeletReq.GetAnnotations()[idleAnnoPolicyID])
 	}
+	if err := runAfterCreateSandboxSuccessHook(hookCtx, sandboxID, c.selectHost.ID(), c.selectHost.HostIP(), originReq); err != nil {
+		log.G(c.ctx).Warnf("post-create hook failed sandbox=%s: %v", sandboxID, err)
+		if errors.Is(err, ErrIdlePolicyWrite) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *createSandboxContext) newCreateFailoverTask(endpoint, sandboxID string) *task.Task {
@@ -625,10 +746,13 @@ func (c *createSandboxContext) newCreateFailoverTask(endpoint, sandboxID string)
 				InstanceType: c.cubeletReq.GetInstanceType(),
 			},
 		},
-		TaskType:       task.DestroySandbox,
-		CallEp:         endpoint,
-		NodeID:         c.selectHost.ID(),
-		CreateFailover: true,
+		TaskType:               task.DestroySandbox,
+		CallEp:                 endpoint,
+		NodeID:                 c.selectHost.ID(),
+		CreateFailover:         true,
+		EvacuationFailover:     IsEvacuationReplay(c.ctx),
+		EvacuationSourceNodeID: c.evacuationSourceNodeID,
+		EvacuationPendingProxy: c.pendingEvacuationProxy,
 	}
 }
 
@@ -845,6 +969,15 @@ func (c *createSandboxContext) setMasterRsp(code int, msg string) {
 	})
 }
 
+// priorEvacuationRoute returns the pre-create route when evacuate supplied one.
+func (c *createSandboxContext) priorEvacuationRoute(sandboxID string) (*proxytypes.SandboxProxyMap, localcache.RouteReadState, string, error) {
+	if prep, ok := evacuationPriorRouteFromContext(c.ctx); ok {
+		return prep.route, prep.state, prep.sourceNodeID, nil
+	}
+	prev, state := readEvacuationProxyRouteFn(c.ctx, sandboxID)
+	return prev, state, "", nil
+}
+
 func (c *createSandboxContext) setProxyToRedis() error {
 	if c.hasSetRet &&
 		c.masterRsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
@@ -856,25 +989,11 @@ func (c *createSandboxContext) setProxyToRedis() error {
 		// allow_public_traffic defaults to true (publicly reachable) to keep
 		// pre-feature behavior intact. Only an explicit false unlocks the
 		// per-sandbox token flow.
-		allowPublic := true
+		var network *types.CubeNetworkConfig
 		origReq := createOriginRequestFromContext(c.ctx)
-		if origReq != nil &&
-			origReq.CubeNetworkConfig != nil &&
-			origReq.CubeNetworkConfig.AllowPublicTraffic != nil {
-			allowPublic = *origReq.CubeNetworkConfig.AllowPublicTraffic
+		if origReq != nil {
+			network = origReq.CubeNetworkConfig
 		}
-		maskRequestHost := ""
-		if origReq != nil &&
-			origReq.CubeNetworkConfig != nil &&
-			origReq.CubeNetworkConfig.MaskRequestHost != nil {
-			maskRequestHost = *origReq.CubeNetworkConfig.MaskRequestHost
-		}
-		var token string
-		if !allowPublic {
-			sum := sha256.Sum256([]byte(uuid.NewString()))
-			token = hex.EncodeToString(sum[:])
-		}
-
 		proxy := &proxytypes.SandboxProxyMap{
 			HostID:             c.selectHost.ID(),
 			HostIP:             c.selectHost.HostIP(),
@@ -882,27 +1001,74 @@ func (c *createSandboxContext) setProxyToRedis() error {
 			SandboxIP:          c.masterRsp.SandboxIP,
 			SandboxPort:        "8080",
 			CreatedAt:          strconv.FormatInt(time.Now().UnixNano(), 10),
-			AllowPublicTraffic: allowPublic,
-			TrafficAccessToken: token,
-			MaskRequestHost:    maskRequestHost,
+			AllowPublicTraffic: true,
+		}
+		if network != nil && network.AllowPublicTraffic != nil {
+			proxy.AllowPublicTraffic = *network.AllowPublicTraffic
+		}
+		if network != nil && network.MaskRequestHost != nil {
+			proxy.MaskRequestHost = *network.MaskRequestHost
+		}
+		evacuation := IsEvacuationReplay(c.ctx)
+		if evacuation {
+			prev, state, sourceNodeID, err := c.priorEvacuationRoute(proxy.SandboxID)
+			if err != nil {
+				return err
+			}
+			c.evacuationSourceNodeID = sourceNodeID
+			switch state {
+			case localcache.RouteReadFound:
+				if prev == nil {
+					return fmt.Errorf("read prior proxy route for sandbox %s: empty", proxy.SandboxID)
+				}
+				// Older specs can lack policy fields. Keep the live policy for
+				// fields the stored request does not explicitly configure.
+				if network == nil || network.AllowPublicTraffic == nil {
+					proxy.AllowPublicTraffic = prev.AllowPublicTraffic
+				}
+				if network == nil || network.MaskRequestHost == nil {
+					proxy.MaskRequestHost = prev.MaskRequestHost
+				}
+				if !proxy.AllowPublicTraffic {
+					proxy.TrafficAccessToken = prev.TrafficAccessToken
+				}
+				if prev.CreatedAt != "" {
+					proxy.CreatedAt = prev.CreatedAt
+				}
+			case localcache.RouteReadGone:
+				// Confirmed absent. Use the defaults for a new route.
+			default:
+				// Both public and private routes have metadata to preserve.
+				return fmt.Errorf("read prior proxy route for sandbox %s: inconclusive", proxy.SandboxID)
+			}
+		}
+		if !proxy.AllowPublicTraffic && proxy.TrafficAccessToken == "" {
+			sum := sha256.Sum256([]byte(uuid.NewString()))
+			proxy.TrafficAccessToken = hex.EncodeToString(sum[:])
 		}
 
 		if config.GetConfig().CubeletConf.EnableExposedPort {
 			proxy.ContainerToHostPorts = c.cubeletRspPorts
 		}
 
-		if err := setSandboxProxyMapFn(c.ctx, proxy); err != nil {
-			return err
-		}
-		// A fresh ID is cached nowhere; a rebuild may reuse an ID peers still route.
+		err := setSandboxProxyMapFn(c.ctx, proxy)
+		// A rebuild reuses an ID peers may still route. Invalidate even on
+		// error, since Redis may have applied the write before losing the reply.
 		desiredID := strings.TrimSpace(c.cubeletReq.GetAnnotations()[constants.CubeAnnotationDesiredSandboxID])
-		if IsEvacuationReplay(c.ctx) || desiredID != "" {
+		if evacuation || desiredID != "" {
 			publishSandboxRouteInvalidateFn(c.ctx, proxy.SandboxID)
+		}
+		if err != nil {
+			if evacuation {
+				copied := *proxy
+				c.pendingEvacuationProxy = &copied
+			}
+			return err
 		}
 		// Surface the token to the master response only after the proxy
 		// metadata is durably in Redis — avoids the window where API
 		// callers receive a token CubeProxy cannot yet validate.
-		c.masterRsp.TrafficAccessToken = token
+		c.masterRsp.TrafficAccessToken = proxy.TrafficAccessToken
 		return nil
 	}
 	return nil

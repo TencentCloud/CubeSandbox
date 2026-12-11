@@ -97,7 +97,7 @@ func dealCubeboxReqTemplateByLocalConfig(ctx context.Context, reqInOut *types.Cr
 	}
 
 	sandbox.CopyTemplateRestartFields(templateReq, reqInOut)
-	log.G(ctx).Infof("Successfully dealCubeboxReqTemplateByLocalConfig: %s", utils.InterfaceToString(reqInOut))
+	log.G(ctx).Infof("Successfully dealCubeboxReqTemplateByLocalConfig: %s", sandbox.SafePrintCreateCubeSandboxReq(reqInOut))
 	return nil
 }
 
@@ -273,6 +273,14 @@ func applySnapshotTemplateAnnotationsAndLabels(reqIn, reqOut *types.CreateCubeSa
 	selected, bound := reqOut.Annotations[key]
 	requested := maps.Clone(reqOut.Labels)
 	maps.DeleteFunc(requested, func(k, _ string) bool { return !webhook.IsUserMetadataKey(k) })
+	// Snapshot memory contains the source environment. Preserve those values
+	// for matching memory restores and later cold starts, while explicit new
+	// values (including empty strings) take precedence. Never mutate the source.
+	if len(reqIn.CreateTimeEnvVars) > 0 {
+		envs := maps.Clone(reqIn.CreateTimeEnvVars)
+		maps.Copy(envs, reqOut.CreateTimeEnvVars)
+		reqOut.CreateTimeEnvVars = envs
+	}
 	applyTemplateAnnotationsAndLabels(reqIn, reqOut)
 	delete(reqOut.Annotations, key)
 	if bound {
@@ -286,6 +294,7 @@ func applySnapshotTemplateAnnotationsAndLabels(reqIn, reqOut *types.CreateCubeSa
 
 //go:noinline
 func applyTemplateAnnotationsAndLabels(reqIn *types.CreateCubeSandboxReq, reqOut *types.CreateCubeSandboxReq) {
+	sandbox.StripUntrustedRuntimeCAAnnotations(reqOut)
 	if reqIn.Annotations != nil {
 		if reqOut.Annotations == nil {
 			reqOut.Annotations = make(map[string]string)
@@ -434,12 +443,18 @@ func isContainerReqWhiteTag(tag string) bool {
 
 //go:noinline
 func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.CreateCubeSandboxReq) (err error) {
+	// Also cover the cold-start compatibility path that does not merge a template.
+	sandbox.StripUntrustedRuntimeCAAnnotations(reqInOut)
 	ctx, span := telemetry.Start(ctx, telemetry.SpanCreateTemplate)
 	defer func() {
 		telemetry.End(span, err)
 	}()
 
+	hasRootfsSize := strings.TrimSpace(reqInOut.RootfsSize) != ""
 	if reqInOut.InstanceType != cubebox.InstanceType_cubebox.String() {
+		if hasRootfsSize {
+			return errors.New("rootfsSize is only supported for cubebox sandboxes created from TemplateCenter templates or snapshots")
+		}
 		return nil
 	}
 	constants.NormalizeAppSnapshotAnnotations(reqInOut.Annotations)
@@ -447,6 +462,9 @@ func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.Creat
 	templateID, hasTemplateID := reqInOut.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]
 
 	if !hasTemplateID && config.GetConfig().Common.EnableAGSColdStartSwitch {
+		if hasRootfsSize {
+			return errors.New("rootfsSize is only supported for cubebox sandboxes created from TemplateCenter templates or snapshots")
+		}
 		if err := handleColdStartCompatibility(reqInOut); err != nil {
 			return err
 		}
@@ -455,6 +473,12 @@ func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.Creat
 
 	var mergeErr error
 	if constants.GetAppSnapshotVersion(reqInOut.Annotations) == templatecenter.DefaultTemplateVersion {
+		// Fail-fast syntax/bounds check before any template/DB/Redis lookup.
+		if hasRootfsSize {
+			if _, err := sandbox.ParseRootfsSize(reqInOut.RootfsSize); err != nil {
+				return err
+			}
+		}
 		// Alias resolution: only on the template-center / v2 path. Resolving
 		// before the version split would break non-v2 requests that carry a
 		// non-prefixed legacy identifier — they'd hit the DB for alias lookup,
@@ -469,6 +493,9 @@ func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.Creat
 		}
 		mergeErr = dealCubeboxCreateReqWithTemplateCenter(ctx, templateID, reqInOut)
 	} else {
+		if hasRootfsSize {
+			return errors.New("rootfsSize is only supported for cubebox sandboxes created from TemplateCenter templates or snapshots")
+		}
 		mergeErr = dealCubeboxReqTemplateByLocalConfig(ctx, reqInOut)
 	}
 	if mergeErr != nil {
@@ -527,6 +554,22 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	if err != nil {
 		return fmt.Errorf("failed to resolve template kind: %w", err)
 	}
+	isSnapshot := strings.EqualFold(templateKind, templatecenter.TemplateKindSnapshot)
+	isPauseSnapshot := strings.EqualFold(strings.TrimSpace(templateKind), pausesnap.KindPauseSnapshot)
+	// For non-snapshot templates we already have the full baseline and backend,
+	// so validate rootfsSize before paying for locality checks or replica binding.
+	var resizePlan sandbox.RootfsResizePlan
+	if !isSnapshot && !isPauseSnapshot {
+		resizePlan, err = sandbox.ResolveRootfsResizePlan(
+			templateReq,
+			reqInOut.RootfsSize,
+			0,
+			effectiveCreateStorageBackend(templateReq),
+		)
+		if err != nil {
+			return err
+		}
+	}
 	shared := sharedJFSTemplate(templateReq, templateKind)
 	stageStart = time.Now()
 	if shared || skipTemplateLocalityReady(ctx, templateID) {
@@ -545,7 +588,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	}
 	// Pause-produced snaps (Kind=pause_snapshot) are internal Resume artifacts:
 	// invisible on Snapshot List/Info and not usable to create a new sandbox.
-	if strings.EqualFold(strings.TrimSpace(templateKind), pausesnap.KindPauseSnapshot) {
+	if isPauseSnapshot {
 		return fmt.Errorf("%w: %s", templatecenter.ErrSnapshotNotFound, templateID)
 	}
 	if resolved := templateResolveResultFromContext(ctx); resolved != nil {
@@ -559,9 +602,10 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveBind, time.Since(bindStart))
 		telemetry.End(bindSpan, err)
 	}()
-	if strings.EqualFold(templateKind, templatecenter.TemplateKindSnapshot) {
+	if isSnapshot {
 		pinToOrigin := snapshotRestoreHasRawHostMount(reqInOut, templateReq)
-		src, err := bindSnapshotCreateReplicaForCreate(ctx, templateID, reqInOut, templateReq, pinToOrigin)
+		var src *templatecenter.RestoreSource
+		src, resizePlan, err = bindSnapshotCreateReplicaWithPlan(ctx, templateID, reqInOut, templateReq, pinToOrigin)
 		if err != nil {
 			return err
 		}
@@ -575,7 +619,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		}
 	}
 	if log.IsDebug() {
-		log.G(ctx).Debugf("getTemplateParam success:%s", utils.InterfaceToString(templateReq))
+		log.G(ctx).Debugf("getTemplateParam success:%s", sandbox.SafePrintCreateCubeSandboxReq(templateReq))
 	} else {
 		log.G(ctx).Infof("getTemplateParam success:template=%s %s", templateID, summarizeTemplateRequest(templateReq))
 	}
@@ -619,6 +663,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	if err := applySandboxResourceOverride(templateReq, reqInOut, requestedRes); err != nil {
 		return err
 	}
+	resizePlan.ApplyTo(reqInOut)
 	if templateReq.NetworkType != "" {
 		reqInOut.NetworkType = templateReq.NetworkType
 	}
@@ -636,7 +681,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	}
 	sandbox.CopyTemplateRestartFields(templateReq, reqInOut)
 	if log.IsDebug() {
-		log.G(ctx).Debugf("dealCubeboxCreateReqWithTemplateCenter success:%s", utils.InterfaceToString(reqInOut))
+		log.G(ctx).Debugf("dealCubeboxCreateReqWithTemplateCenter success:%s", sandbox.SafePrintCreateCubeSandboxReq(reqInOut))
 	} else {
 		log.G(ctx).Infof("dealCubeboxCreateReqWithTemplateCenter success:template=%s %s", templateID, summarizeTemplateRequest(reqInOut))
 	}
@@ -897,9 +942,17 @@ func bindSnapshotCreateReplicaWithHostMount(ctx context.Context, snapshotID stri
 // restore source it used; nil on the legacy local fallback. A filesystem-only
 // source is never pinned to its origin.
 func bindSnapshotCreateReplicaForCreate(ctx context.Context, snapshotID string, reqInOut, templateReq *types.CreateCubeSandboxReq, pinToOrigin bool) (*templatecenter.RestoreSource, error) {
+	src, _, err := bindSnapshotCreateReplicaWithPlan(ctx, snapshotID, reqInOut, templateReq, pinToOrigin)
+	return src, err
+}
+
+// bindSnapshotCreateReplicaWithPlan validates rootfsSize once against the
+// snapshot restore source (before placement), places the sandbox, and returns
+// both the restore source and the resolved resize plan for final application.
+func bindSnapshotCreateReplicaWithPlan(ctx context.Context, snapshotID string, reqInOut, templateReq *types.CreateCubeSandboxReq, pinToOrigin bool) (*templatecenter.RestoreSource, sandbox.RootfsResizePlan, error) {
 	delete(reqInOut.Annotations, constants.CubeAnnotationComponentCubeShimVersion)
 	if err := ensureSnapshotReadyForNewUseFn(ctx, snapshotID); err != nil {
-		return nil, err
+		return nil, sandbox.RootfsResizePlan{}, err
 	}
 	if src, err := getSnapshotRestoreSourceFn(ctx, snapshotID); err == nil && src != nil {
 		// The package carries no memory or mounts; the caller re-declares them,
@@ -907,15 +960,40 @@ func bindSnapshotCreateReplicaForCreate(ctx context.Context, snapshotID string, 
 		if src.Mode.IsFsOnly() {
 			pinToOrigin = false
 		}
-		return src, bindSnapshotCreateReplicaWithPlacement(ctx, snapshotID, reqInOut, templateReq, src, pinToOrigin)
+		backend := strings.TrimSpace(src.Backend)
+		if backend == "" {
+			backend = effectiveCreateStorageBackend(templateReq)
+		}
+		resizePlan, err := sandbox.ResolveRootfsResizePlan(
+			templateReq,
+			reqInOut.RootfsSize,
+			src.RootfsSizeBytesAtSnapshot,
+			backend,
+		)
+		if err != nil {
+			return nil, sandbox.RootfsResizePlan{}, err
+		}
+		if src.Mode.IsFsOnly() && resizePlan.NeedsResize() {
+			return nil, sandbox.RootfsResizePlan{}, errors.New("rootfsSize resize is not supported when creating from a filesystem-only snapshot")
+		}
+		return src, resizePlan, bindSnapshotCreateReplicaWithPlacement(ctx, snapshotID, reqInOut, templateReq, src, resizePlan, pinToOrigin)
 	} else if err != nil && !errors.Is(err, templatecenter.ErrSnapshotNotFound) &&
 		!errors.Is(err, templatecenter.ErrTemplateStoreNotInitialized) {
-		return nil, err
+		return nil, sandbox.RootfsResizePlan{}, err
 	}
 	if pinToOrigin {
-		return nil, fmt.Errorf("snapshot %s with host mount requires origin restore metadata", snapshotID)
+		return nil, sandbox.RootfsResizePlan{}, fmt.Errorf("snapshot %s with host mount requires origin restore metadata", snapshotID)
 	}
-	return nil, bindSnapshotCreateReplicaLocal(ctx, snapshotID, reqInOut)
+	resizePlan, err := sandbox.ResolveRootfsResizePlan(
+		templateReq,
+		reqInOut.RootfsSize,
+		0,
+		effectiveCreateStorageBackend(templateReq),
+	)
+	if err != nil {
+		return nil, sandbox.RootfsResizePlan{}, err
+	}
+	return nil, resizePlan, bindSnapshotCreateReplicaLocal(ctx, snapshotID, reqInOut)
 }
 
 // fromSnapshotPlacement pins FromSnap to the snapshot origin unless the
@@ -961,8 +1039,8 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 	})
 }
 
-func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID string, reqInOut, templateReq *types.CreateCubeSandboxReq, src *templatecenter.RestoreSource, pinToOrigin bool) error {
-	effectiveReq, err := effectiveRequestForSnapshotPlacement(templateReq, reqInOut)
+func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID string, reqInOut, templateReq *types.CreateCubeSandboxReq, src *templatecenter.RestoreSource, resizePlan sandbox.RootfsResizePlan, pinToOrigin bool) error {
+	effectiveReq, err := effectiveRequestForSnapshotPlacement(templateReq, reqInOut, resizePlan)
 	if err != nil {
 		return err
 	}
@@ -1072,23 +1150,15 @@ func bindSnapshotCreateReplicaLocal(ctx context.Context, snapshotID string, reqI
 	return nil
 }
 
-// bindAppSnapshotTemplateReplica selects a node to host a new sandbox
-// restored from an AppSnapshot template. Only the logical id annotation is
-// carried on the request (set upstream by applyTemplateAnnotationsAndLabels);
-// cubelet resolves memory_vol/memory_kind/rootfs_vol from its local catalog
-// keyed by CubeAnnotationAppSnapshotTemplateID. v5: the legacy physical
-// memory_vol/memory_kind annotation keys no longer exist as constants.
-//
-// A shared jfs template has one replica, the node that built it. Any node
-// can create from it, so the replica only supplies component versions and
-// the scheduler may place the sandbox on a node without a local copy.
+// bindAppSnapshotTemplateReplica verifies a template has a ready replica and
+// marks shared-remote templates as non-local. Per-node / per-variant component
+// versions are injected after scheduling selects the target host.
 func bindAppSnapshotTemplateReplica(ctx context.Context, templateID string, reqInOut *types.CreateCubeSandboxReq, shared bool) error {
 	preferredNodeID := preferredDistributionNodeID(reqInOut)
 	if shared {
 		preferredNodeID = ""
 	}
-	replica, err := resolveTemplateReadyReplicaFn(ctx, templateID, preferredNodeID)
-	if err != nil {
+	if _, err := resolveTemplateReadyReplicaFn(ctx, templateID, preferredNodeID); err != nil {
 		return fmt.Errorf("template %s has no bindable ready replica: %w", templateID, err)
 	}
 	if reqInOut.Annotations == nil {
@@ -1097,13 +1167,13 @@ func bindAppSnapshotTemplateReplica(ctx context.Context, templateID string, reqI
 	if shared {
 		reqInOut.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal] = "true"
 	}
-	injectReplicaComponentVersionAnnotations(reqInOut.Annotations, replica)
 	return nil
 }
 
 // sharedJFSTemplate reports whether templateReq is an AppSnapshot template
-// stored on jfs: built once on the volume every node mounts. User snapshots
-// keep their own cross-node rules.
+// stored on a backend whose template objects live in the remote tree every
+// node mounts (jfs, cubestor): built once, then readable from any node. User
+// snapshots keep their own cross-node rules.
 func sharedJFSTemplate(templateReq *types.CreateCubeSandboxReq, kind string) bool {
 	if templateReq == nil || strings.EqualFold(kind, templatecenter.TemplateKindSnapshot) {
 		return false
@@ -1112,7 +1182,7 @@ func sharedJFSTemplate(templateReq *types.CreateCubeSandboxReq, kind string) boo
 	if strings.TrimSpace(backend) == "" && templateReq.Annotations != nil {
 		backend = templateReq.Annotations[constants.CubeAnnotationStorageBackend]
 	}
-	return constants.IsJFSBackend(backend)
+	return constants.IsSharedRemoteBackend(backend)
 }
 
 func injectReplicaComponentVersionAnnotations(annotations map[string]string, replica templatecenter.ReplicaStatus) {

@@ -95,6 +95,7 @@ const (
 	ErrSnapshotRootfsUnusable          = "snapshot_rootfs_unusable"
 	ErrSnapshotModeInvalid             = "snapshot_mode_invalid"
 	ErrSnapshotModeConflict            = "snapshot_mode_conflict"
+	ErrSnapshotRollbackMountsChanged   = "snapshot_rollback_volume_mounts_changed"
 )
 
 // Kind classifies a failure that carries one of the stable identifiers above.
@@ -142,6 +143,7 @@ var identifierKinds = []struct {
 	{ErrSnapshotMemoryMissing, KindPrecondition},
 	{ErrSnapshotRootfsCaptureUnsafe, KindPrecondition},
 	{ErrSnapshotRootfsUnusable, KindPrecondition},
+	{ErrSnapshotRollbackMountsChanged, KindPrecondition},
 	{ErrFilesystemOnlyNodeUnknown, KindUnavailable},
 }
 

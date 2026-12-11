@@ -93,6 +93,41 @@ func TestEnsureShimSpecDirLink(t *testing.T) {
 	}
 }
 
+func TestVerifyShimSpecDirLinkDoesNotMutateDirectory(t *testing.T) {
+	t.Parallel()
+	home := filepath.Join(t.TempDir(), "snap-shared")
+	if err := EnsureSnapshotPackage("xfs", home); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, SnapshotMetadataDir, "metadata.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyShimSpecDirLink(home, "2C2000M"); err == nil {
+		t.Fatal("expected error when spec link is missing")
+	}
+	if _, err := os.Lstat(filepath.Join(home, "2C2000M")); !os.IsNotExist(err) {
+		t.Fatalf("VerifyShimSpecDirLink must not create symlink, lstat err=%v", err)
+	}
+	if err := EnsureShimSpecDirLink(home, "2C2000M"); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyShimSpecDirLink(home, "2C2000M"); err != nil {
+		t.Fatalf("VerifyShimSpecDirLink failed on valid symlink: %v", err)
+	}
+}
+
+func TestIsSharedSnapshotPath(t *testing.T) {
+	t.Parallel()
+	cubestorShared := filepath.Join(CubestorSharedRoot(), SnapshotKindPause, "snap-1")
+	if !IsSharedSnapshotPath(cubestorShared) {
+		t.Fatalf("expected %q to be detected as shared", cubestorShared)
+	}
+	localPath := filepath.Join(t.TempDir(), "snapshots", "snap-1")
+	if IsSharedSnapshotPath(localPath) {
+		t.Fatalf("expected %q not to be detected as shared", localPath)
+	}
+}
+
 func TestEnsureS3SnapshotLayout(t *testing.T) {
 	t.Parallel()
 	home := filepath.Join(t.TempDir(), "snap-1")

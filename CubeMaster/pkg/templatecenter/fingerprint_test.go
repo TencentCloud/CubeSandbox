@@ -61,8 +61,17 @@ func TestBuildTemplateSpecFingerprintIgnoresRuntimeOverrides(t *testing.T) {
 	}{
 		{name: "empty", overrides: &types.ContainerOverrides{}},
 		{name: "empty-annotations", overrides: &types.ContainerOverrides{Annotations: map[string]string{}}},
+		{name: "annotations", overrides: &types.ContainerOverrides{Annotations: map[string]string{"k": "v"}}},
+		{name: "dns", overrides: &types.ContainerOverrides{DnsConfig: &types.DNSConfig{Servers: []string{"8.8.8.8"}}}},
 		{name: "resources-1c1g", overrides: &types.ContainerOverrides{Resources: &types.Resource{Cpu: "1000m", Mem: "1024Mi"}}},
 		{name: "resources-4c8g", overrides: &types.ContainerOverrides{Resources: &types.Resource{Cpu: "4000m", Mem: "8192Mi"}}},
+		{name: "sc-empty", overrides: &types.ContainerOverrides{SecurityContext: &types.ContainerSecurityContext{}}},
+		{name: "sc-privileged", overrides: &types.ContainerOverrides{SecurityContext: &types.ContainerSecurityContext{Privileged: true}}},
+		{name: "sc-no-new-privs", overrides: &types.ContainerOverrides{SecurityContext: &types.ContainerSecurityContext{NoNewPrivs: true}}},
+		{name: "sc-readonly-rootfs", overrides: &types.ContainerOverrides{SecurityContext: &types.ContainerSecurityContext{ReadonlyRootfs: true}}},
+		{name: "sc-capabilities", overrides: &types.ContainerOverrides{SecurityContext: &types.ContainerSecurityContext{
+			Capabilities: &types.Capability{AddCapabilities: []string{"CAP_NET_ADMIN"}},
+		}}},
 		{
 			name: "all-runtime-overrides",
 			overrides: &types.ContainerOverrides{
@@ -74,6 +83,12 @@ func TestBuildTemplateSpecFingerprintIgnoresRuntimeOverrides(t *testing.T) {
 				Probe:        &types.Probe{TimeoutMs: 30000},
 				VolumeMounts: []*cubeboxv1.VolumeMounts{{Name: "data", ContainerPath: "/data"}},
 				RLimit:       &types.RLimit{NoFile: 1024},
+				SecurityContext: &types.ContainerSecurityContext{
+					Privileged:     true,
+					NoNewPrivs:     true,
+					ReadonlyRootfs: true,
+					Capabilities:   &types.Capability{AddCapabilities: []string{"CAP_NET_ADMIN"}},
+				},
 			},
 		},
 	}
@@ -83,90 +98,135 @@ func TestBuildTemplateSpecFingerprintIgnoresRuntimeOverrides(t *testing.T) {
 		}
 	}
 
-	// Build-time/retained overrides must still affect the fingerprint and remain
-	// insensitive to accompanying runtime-only overrides.
-	uid := &types.Int64Value{Value: 1000}
-	retained := []struct {
-		name      string
-		only      *types.ContainerOverrides
-		withExtra *types.ContainerOverrides
+	// Other per-template request fields do not change the rootfs.
+	perTemplate := []struct {
+		name string
+		mut  func(*types.CreateTemplateFromImageReq)
 	}{
-		{
-			name: "dns",
-			only: &types.ContainerOverrides{DnsConfig: &types.DNSConfig{Servers: []string{"8.8.8.8"}}},
-			withExtra: &types.ContainerOverrides{
-				DnsConfig: &types.DNSConfig{Servers: []string{"8.8.8.8"}},
-				Resources: &types.Resource{Cpu: "2000m", Mem: "2048Mi"},
-				Command:   []string{"/bin/sh"},
-			},
-		},
-		{
-			name: "security-context",
-			only: &types.ContainerOverrides{SecurityContext: &types.ContainerSecurityContext{RunAsUser: uid}},
-			withExtra: &types.ContainerOverrides{
-				SecurityContext: &types.ContainerSecurityContext{RunAsUser: uid},
-				Envs:            []*types.KeyValue{{Key: "A", Value: "1"}},
-			},
-		},
-		{
-			name: "annotations",
-			only: &types.ContainerOverrides{Annotations: map[string]string{"k": "v"}},
-			withExtra: &types.ContainerOverrides{
-				Annotations: map[string]string{"k": "v"},
-				WorkingDir:  "/app",
-			},
-		},
+		{"writable-layer-size", func(r *types.CreateTemplateFromImageReq) { r.WritableLayerSize = "50Gi" }},
+		{"exposed-ports", func(r *types.CreateTemplateFromImageReq) { r.ExposedPorts = []int32{8080, 9000} }},
+		{"instance-type", func(r *types.CreateTemplateFromImageReq) { r.InstanceType = "other" }},
+		{"network-type", func(r *types.CreateTemplateFromImageReq) { r.NetworkType = "other" }},
+		{"lifecycle", func(r *types.CreateTemplateFromImageReq) {
+			r.Lifecycle = &cubeboxv1.TemplateLifecycleCommands{PostStart: []string{"/bin/init"}}
+		}},
 	}
-	for _, tc := range retained {
-		fpOnly := buildTemplateSpecFingerprint(base(tc.only), digest)
-		fpExtra := buildTemplateSpecFingerprint(base(tc.withExtra), digest)
+	for _, tc := range perTemplate {
+		req := base(nil)
+		tc.mut(req)
+		if got := buildTemplateSpecFingerprint(req, digest); got != fpNil {
+			t.Fatalf("%s should not affect fingerprint: got=%q want=%q", tc.name, got, fpNil)
+		}
+	}
+
+	// The resolved template user is stored with the artifact, so every user
+	// field must split artifacts but runtime-only fields must not.
+	uid1000 := &types.Int64Value{Value: 1000}
+	uid0 := &types.Int64Value{Value: 0}
+	gid1001 := &types.Int64Value{Value: 1001}
+	gid0 := &types.Int64Value{Value: 0}
+	userCases := []struct {
+		name string
+		sc   types.ContainerSecurityContext
+	}{
+		{name: "run-as-user-1000", sc: types.ContainerSecurityContext{RunAsUser: uid1000}},
+		{name: "run-as-user-0", sc: types.ContainerSecurityContext{RunAsUser: uid0}},
+		{name: "run-as-username", sc: types.ContainerSecurityContext{RunAsUsername: "sandbox"}},
+		{name: "run-as-user-and-group-1001", sc: types.ContainerSecurityContext{RunAsUser: uid1000, RunAsGroup: gid1001}},
+		{name: "run-as-user-and-group-0", sc: types.ContainerSecurityContext{RunAsUser: uid1000, RunAsGroup: gid0}},
+		{name: "run-as-username-and-group", sc: types.ContainerSecurityContext{RunAsUsername: "sandbox", RunAsGroup: gid1001}},
+	}
+	seenUserFPs := make(map[string]string, len(userCases))
+	for _, tc := range userCases {
+		scOnly := tc.sc
+		scWithRuntime := tc.sc
+		scWithRuntime.Privileged = true
+		scWithRuntime.NoNewPrivs = true
+		scWithRuntime.ReadonlyRootfs = true
+		scWithRuntime.Capabilities = &types.Capability{AddCapabilities: []string{"CAP_NET_BIND_SERVICE"}}
+
+		fpOnly := buildTemplateSpecFingerprint(base(&types.ContainerOverrides{
+			SecurityContext: &scOnly,
+		}), digest)
+		fpExtra := buildTemplateSpecFingerprint(base(&types.ContainerOverrides{
+			SecurityContext: &scWithRuntime,
+			Envs:            []*types.KeyValue{{Key: "A", Value: "1"}},
+			DnsConfig:       &types.DNSConfig{Servers: []string{"8.8.8.8"}},
+		}), digest)
 		if fpOnly != fpExtra {
-			t.Fatalf("%s: runtime overrides should not alter fingerprint: %q vs %q", tc.name, fpOnly, fpExtra)
+			t.Fatalf("%s: runtime overrides and runtime-only SC fields should not alter fingerprint: %q vs %q", tc.name, fpOnly, fpExtra)
 		}
 		if fpOnly == fpNil {
 			t.Fatalf("%s must still affect fingerprint: %q", tc.name, fpOnly)
 		}
+		if prev, dup := seenUserFPs[fpOnly]; dup {
+			t.Fatalf("%s collided with %s on fingerprint %q", tc.name, prev, fpOnly)
+		}
+		seenUserFPs[fpOnly] = tc.name
 	}
 }
 
-// TestFingerprintContainerOverridesClassifiesAllFields guards the allowlist in
-// fingerprintContainerOverrides: adding a new field to types.ContainerOverrides
-// fails this test until the author explicitly decides whether it affects the
-// rootfs artifact (retained) or is runtime-only (excluded).
-func TestFingerprintContainerOverridesClassifiesAllFields(t *testing.T) {
-	retained := map[string]bool{
-		"DnsConfig":       true,
-		"SecurityContext": true,
-		"Annotations":     true,
-	}
-	excluded := map[string]bool{
-		"Command":      true,
-		"Args":         true,
-		"WorkingDir":   true,
-		"Envs":         true,
-		"Resources":    true,
-		"Probe":        true,
-		"VolumeMounts": true,
-		"RLimit":       true,
-	}
-
-	typ := reflect.TypeOf(types.ContainerOverrides{})
+func assertStructFieldsClassified(t *testing.T, typ reflect.Type, retained, excluded map[string]bool) {
+	t.Helper()
 	seen := make(map[string]bool, typ.NumField())
 	for i := 0; i < typ.NumField(); i++ {
 		name := typ.Field(i).Name
 		seen[name] = true
 		if retained[name] == excluded[name] {
-			t.Fatalf("types.ContainerOverrides.%s must be classified in exactly one of retained or excluded (update fingerprintContainerOverrides if it affects rootfs)", name)
+			t.Fatalf("%s.%s must be classified in exactly one of retained or excluded", typ, name)
 		}
 	}
 	for name := range retained {
 		if !seen[name] {
-			t.Fatalf("stale retained field %q no longer exists on types.ContainerOverrides", name)
+			t.Fatalf("stale retained field %q no longer exists on %s", name, typ)
 		}
 	}
 	for name := range excluded {
 		if !seen[name] {
-			t.Fatalf("stale excluded field %q no longer exists on types.ContainerOverrides", name)
+			t.Fatalf("stale excluded field %q no longer exists on %s", name, typ)
 		}
 	}
+}
+
+// TestFingerprintContainerOverridesClassifiesAllFields forces an explicit
+// fingerprint decision when ContainerOverrides gains a field.
+func TestFingerprintContainerOverridesClassifiesAllFields(t *testing.T) {
+	assertStructFieldsClassified(t, reflect.TypeOf(types.ContainerOverrides{}),
+		map[string]bool{"SecurityContext": true},
+		map[string]bool{
+			"DnsConfig": true, "Annotations": true, "Command": true, "Args": true,
+			"WorkingDir": true, "Envs": true, "Resources": true, "Probe": true,
+			"VolumeMounts": true, "RLimit": true,
+		},
+	)
+}
+
+// TestFingerprintSecurityContextClassifiesAllFields forces an explicit
+// fingerprint decision when ContainerSecurityContext gains a field.
+func TestFingerprintSecurityContextClassifiesAllFields(t *testing.T) {
+	assertStructFieldsClassified(t, reflect.TypeOf(types.ContainerSecurityContext{}),
+		map[string]bool{"RunAsUser": true, "RunAsGroup": true, "RunAsUsername": true},
+		map[string]bool{"Privileged": true, "Capabilities": true, "NoNewPrivs": true, "ReadonlyRootfs": true},
+	)
+}
+
+// TestFingerprintCreateTemplateRequestClassifiesAllFields forces an explicit
+// fingerprint decision when a top-level request field is added; influencing
+// means it is read by the builder or shapes a hash input.
+func TestFingerprintCreateTemplateRequestClassifiesAllFields(t *testing.T) {
+	influencing := map[string]bool{
+		"SourceImageRef":     true,
+		"ContainerOverrides": true,
+		"WithCubeCA":         true,
+	}
+	notInFingerprint := map[string]bool{
+		"Request": true, "RegistryUsername": true, "RegistryPassword": true,
+		"TemplateID": true, "Alias": true, "InstanceType": true,
+		"NetworkType": true, "CubeNetworkConfig": true,
+		"WritableLayerSize": true, "ExposedPorts": true,
+		"DistributionScope": true, "Qos": true, "Wait": true,
+		"Lifecycle": true, "WithCubeCAEnv": true, "EnableIvshmem": true,
+		"CgroupMode": true, "Backend": true, "MaxCPU": true, "MaxMemory": true,
+	}
+	assertStructFieldsClassified(t, reflect.TypeOf(types.CreateTemplateFromImageReq{}), influencing, notInFingerprint)
 }

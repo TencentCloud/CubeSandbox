@@ -45,24 +45,28 @@ func TestCreatePauseResumeKeepsJFSVariantTemplateID(t *testing.T) {
 		variantID = "tpl-a-hf1-abc"
 		pauseID   = "snap-pause"
 	)
-	manager := &recordingRunTemplateManager{}
-	completer := &appsnapshotCompleter{runtemplateManager: manager}
-	opts := &workflow.CreateContext{
-		ReqInfo: &cubebox.RunCubeSandboxRequest{
-			InstanceType: cubebox.InstanceType_cubebox.String(),
-			Annotations: map[string]string{
-				constants.MasterAnnotationAppSnapshotVersion:       "v2",
-				constants.MasterAnnotationStorageBackend:           "jfs",
-				constants.MasterAnnotationAppSnapshotTemplateID:    logicalID,
-				constants.MasterAnnotationJFSTemplateVariantPolicy: constants.MasterJFSTemplateVariantPolicyV1,
-				constants.MasterAnnotationJFSTemplateVariantID:     variantID,
-				constants.MasterAnnotationPauseSnapshotID:          pauseID,
-				constants.MasterAnnotationRuntimeSnapshotID:        pauseID,
-			},
-		},
-	}
+	for _, backend := range []string{"jfs", "cubestor"} {
+		t.Run(backend, func(t *testing.T) {
+			manager := &recordingRunTemplateManager{}
+			completer := &appsnapshotCompleter{runtemplateManager: manager}
+			opts := &workflow.CreateContext{
+				ReqInfo: &cubebox.RunCubeSandboxRequest{
+					InstanceType: cubebox.InstanceType_cubebox.String(),
+					Annotations: map[string]string{
+						constants.MasterAnnotationAppSnapshotVersion:       "v2",
+						constants.MasterAnnotationStorageBackend:           backend,
+						constants.MasterAnnotationAppSnapshotTemplateID:    logicalID,
+						constants.MasterAnnotationJFSTemplateVariantPolicy: constants.MasterJFSTemplateVariantPolicyV1,
+						constants.MasterAnnotationJFSTemplateVariantID:     variantID,
+						constants.MasterAnnotationPauseSnapshotID:          pauseID,
+						constants.MasterAnnotationRuntimeSnapshotID:        pauseID,
+					},
+				},
+			}
 
-	err := completer.Create(context.Background(), opts)
-	require.NoError(t, err)
-	require.Equal(t, []string{variantID}, manager.templateIDs)
+			err := completer.Create(context.Background(), opts)
+			require.NoError(t, err)
+			require.Equal(t, []string{variantID}, manager.templateIDs)
+		})
+	}
 }

@@ -57,13 +57,13 @@ func DisplayPolicy(raw string) string {
 // Upsert applies a newer status report. Reports from another host, a
 // tombstone, or an older seq are ignored. It returns true when a row was
 // created or updated.
-func Upsert(ctx context.Context, rec *models.SandboxStatus) (bool, string, error) {
+func Upsert(ctx context.Context, rec *models.SandboxStatus) (bool, error) {
 	client := getDB()
 	if client == nil {
-		return false, "", ErrNotReady
+		return false, ErrNotReady
 	}
 	if rec == nil || strings.TrimSpace(rec.SandboxID) == "" {
-		return false, "", errors.New("sandboxstatus.Upsert: sandbox_id is required")
+		return false, errors.New("sandboxstatus.Upsert: sandbox_id is required")
 	}
 	rec.SandboxID = strings.TrimSpace(rec.SandboxID)
 	if rec.ReportedAt.IsZero() {
@@ -78,28 +78,28 @@ func Upsert(ctx context.Context, rec *models.SandboxStatus) (bool, string, error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		err = client.WithContext(ctx).Create(rec).Error
 		if err == nil {
-			return true, "", nil
+			return true, nil
 		}
 		if !isDuplicateKey(err) {
-			return false, "", err
+			return false, err
 		}
 		err = client.WithContext(ctx).Unscoped().
 			Where("sandbox_id = ?", rec.SandboxID).
 			First(&existing).Error
 	}
 	if err != nil {
-		return false, "", err
+		return false, err
 	}
 	if existing.DeletedAt.Valid {
-		return false, existing.RestartState, nil
+		return false, nil
 	}
 	// A stale owner cannot take the row back.
-	if strings.TrimSpace(existing.HostID) != "" && strings.TrimSpace(rec.HostID) != "" &&
+	if strings.TrimSpace(existing.HostID) != "" &&
 		strings.TrimSpace(existing.HostID) != strings.TrimSpace(rec.HostID) {
-		return false, existing.RestartState, nil
+		return false, nil
 	}
 	if existing.StatusSeq >= rec.StatusSeq {
-		return false, existing.RestartState, nil
+		return false, nil
 	}
 	// A move resets status_seq to -1: only the new owner's first report keeps
 	// the pre-move count.
@@ -109,14 +109,12 @@ func Upsert(ctx context.Context, rec *models.SandboxStatus) (bool, string, error
 	// Pin a same-host report and do not overwrite a concurrent destroy.
 	q := client.WithContext(ctx).Model(&models.SandboxStatus{}).
 		Where("id = ? AND deleted_at IS NULL AND status_seq < ?", existing.ID, rec.StatusSeq)
-	if strings.TrimSpace(existing.HostID) != "" {
-		q = q.Where("host_id = ?", existing.HostID)
-	}
+	q = q.Where("host_id = ?", existing.HostID)
 	tx := q.Updates(statusUpdates(rec))
 	if tx.Error != nil {
-		return false, existing.RestartState, tx.Error
+		return false, tx.Error
 	}
-	return tx.RowsAffected > 0, existing.RestartState, nil
+	return tx.RowsAffected > 0, nil
 }
 
 // UpdateHost moves the status row to a new owner and resets status_seq so the

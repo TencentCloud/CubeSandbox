@@ -17,13 +17,12 @@
 | 运维后端 | CubeOps | Deployment + Service | JWT 运维 API + WebUI SDK；监听 `0.0.0.0:3010`；读写 MySQL；访问 CubeMaster |
 | 管理入口 | WebUI | Deployment + Service + ConfigMap | 静态控制台；`/opsapi/`、`/cubeapi/v1/` 反代到 CubeOps（依赖 `cubeOps.enabled`） |
 | 运维入口 | cubemastercli | Deployment | `kubectl exec` 用 CLI；注入本 Release 的 CubeMaster endpoint |
-| 依赖存储 | MySQL / Redis / MinIO | 内置 StatefulSet 或第三方 | 业务数据 / Proxy 与 lifecycle 状态 / S3 Volume 后端 |
+| 依赖存储 | MySQL / Redis / MinIO | 内置 StatefulSet 或第三方 | 业务数据 / Proxy 路由与超时策略 / S3 Volume 后端 |
 | 计算面 · 运行时 | `cube-node`（Big Pod） | Operator 管理的 StatefulSet，每节点一个 | Cubelet、egress 与可选 sidecar |
 | 计算面 · 产物 | `cube-node-installer` | 每节点由 Operator 管理的 StatefulSet | 将 shim / kernel / guest 安装到宿主机 toolbox |
 | 计算面 · 节点引导 | `cube-node-bootstrap` | 每节点由 Operator 管理的 StatefulSet | `wait-pvm-host`、`cube-node-init`、写 `node-prep-ready` |
 | 计算面 · PVM 宿主机 | `cube-node-pvm` | 每节点由 Operator 管理的 StatefulSet（仅 `placement.pvm`） | PVM host kernel 安装（可 reboot）；管理 L0 污点并写指纹 |
 | 数据面入口 | CubeProxy + 集群 DNS | Deployment；可选改写 CoreDNS | HTTP/HTTPS sandbox 入口；`*.domain` 泛解析 |
-| 生命周期 | cube-lifecycle-manager | Deployment + ClusterIP | sandbox pause/resume；经 Redis 发现 Proxy 副本 |
 
 默认完整部署：
 
@@ -175,10 +174,10 @@ CubeTemplateCenter 均设置 `CUBE_S3_ADDRESSING_STYLE`。旧环境变量
 
 `cube-node` / `cube-node-installer` / `cube-node-bootstrap` 用 `placement.compute`（**不含** `allow-pvm-bootstrap`）。`cube-node-pvm` 用 `placement.pvm`（含 `allow-pvm-bootstrap`），因此非 PVM 节点不会拉取 `cube-pvm-host-bootstrap` 大镜像。
 
-Operator 按节点托管所有启用的计算组件。`nodeRollout` 统一控制 PVM、bootstrap、installer、JuiceFS、Big Pod 和 node Collector 的更新顺序。JuiceFS 独立于 Big Pod，但两者共用一次暂停恢复；替换存储前，Operator 会等待对应暂停快照上传完成。详见[上传策略](./upgrade.md#暂停快照上传策略)。node Collector 使用版本化配置，`component-otelcol` 仍是 DaemonSet。JuiceFS 由格式化 Job 初始化共享卷，挂载通过
-`/data/cubelet` 传播。默认由独立 Redis StatefulSet 保存 JuiceFS 元数据
-（不复用 Cube 业务 Redis）；设置外部 `cubeJuiceFS.metadata.url` 时不创建它。
-无状态控制面（master/api/ops/webui/proxy/lifecycle/cubemastercli）
+Operator 按节点托管所有启用的计算组件。`nodeRollout` 统一控制 PVM、bootstrap、installer、JuiceFS、Cubestor、Big Pod 和 node Collector 的更新顺序。JuiceFS 与 Cubestor 均独立于 Big Pod，各自声明 `storageBackend`（`jfs` / `cubestor`）并与 Big Pod 共用一次暂停恢复；替换存储前，Operator 会等待对应存储上的暂停快照上传完成。详见[上传策略](./upgrade.md#暂停快照上传策略)。node Collector 使用版本化配置，`component-otelcol` 仍是 DaemonSet。JuiceFS 与 Cubestor 分别由各自的格式化 Job 初始化共享卷，挂载通过
+`/data/cubelet` 传播。默认各自部署独立 Redis StatefulSet 保存元数据
+（不复用 Cube 业务 Redis）；设置外部 `metadata.url` 时不创建对应内置 Redis。
+无状态控制面（master/api/ops/webui/proxy/cubemastercli）
 为原生 Deployment；MySQL/Redis/MinIO 继续使用原生 StatefulSet。
 
 #### Big Pod：`cube-node`
@@ -241,18 +240,15 @@ Guest 选核：先看 `effective-pvm`；没有则尽量保持节点上一次已�
 | 资源 | Chart 模板 | 职责 |
 | --- | --- | --- |
 | `cube-proxy` | `templates/proxy.yaml` | sandbox HTTP/HTTPS；`placement.controlPlane`；Pod 网络 |
-| `cube-lifecycle-manager` | `templates/lifecycle-manager.yaml` | pause/resume；Proxy 经 Redis 发现副本 |
 | `cube-proxy-certs` | `proxy.yaml` | TLS：selfSigned / inline / existingSecret / certManager |
 | Service / Ingress | `proxy-service.yaml` / `proxy-ingress.yaml` | ClusterIP；Ingress SSL passthrough，TLS 在 Proxy 终结 |
 | cluster DNS | `templates/cluster-dns.yaml` | 启用时把 `*.cubeProxy.domain` rewrite 到 Proxy Service |
 
 CubeProxy 经 Redis 中的 owner 元数据转发到目标 compute 节点 sandbox。
 
-### 2.5 cube-lifecycle-manager 高可用
+### 2.5 生命周期决策
 
-chart 默认 `lifecycleManager.replicas=2` 且 `leaderElection.enabled=true`，以主备方式运行：每个副本都消费生命周期事件、处理恢复回调，由 Redis 租约选出的 leader 执行空闲扫描/销毁和过期注册清理；共享的沙箱状态只有 leader 会写。`replicas` 大于 1 却关闭选主会在 Helm 校验阶段失败。Terraform 一键部署默认同样是双副本主备。
-
-leader 故障切换后，新 leader 按保守策略恢复共享状态：状态记录不一致的沙箱按安全的一侧记为 `paused`，下次请求照常 auto-resume。用户可见的影响见 [FAQ](faq.md)。
+Cubelet 观测映射端口入站 TCP 流量并上报空闲候选；CubeMaster 决定暂停或删除，并在副本间串行化同一沙箱的操作。已鉴权的请求没有可拨路由时，CubeProxy 向 CubeMaster 请求唤醒。默认 `default_timeout_insec` 为 `-1`（未显式设置正数 `timeout` 时不自动回收）。升级与回退要求见[沙箱生命周期](../lifecycle.md)。
 
 ## 3. DNS
 
@@ -455,8 +451,8 @@ externalControlPlane:
 | --- | --- | --- |
 | `global.timezone` | `Asia/Shanghai` | 注入 Chart 管理容器的 `TZ` |
 | `storageClass.create` / `name` / `provisioner` | `create=false` | 是否由 chart 创建 StorageClass；默认不创建（PVC 走集群 default SC；TKE 用 `values-tke.yaml`） |
-| `persistence.storageClassName` | `""` | 有状态 PVC（含可选 JuiceFS Redis）共用此 SC；`""` → 集群 default |
-| 组件级 `persistence.storageClassName`（master/mysql/redis/minio/JuiceFS Redis） | `""` | 组件级覆盖；非空优先于顶层 |
+| `persistence.storageClassName` | `""` | 有状态 PVC（含可选 JuiceFS / Cubestor Redis）共用此 SC；`""` → 集群 default |
+| 组件级 `persistence.storageClassName`（master/mysql/redis/minio/JuiceFS & Cubestor Redis） | `""` | 组件级覆盖；非空优先于顶层 |
 | `controlPlane.enabled` | `true` | 内置控制面 |
 | `externalControlPlane.enabled` | `false` | 外部 CubeMaster |
 | `placement.controlPlane.nodeSelector` | `cube-control=true` | 控制面调度 |
@@ -475,10 +471,11 @@ externalControlPlane:
 | `mysql.host` / `redis.host` | `""` | 非空则用第三方 |
 | `volumeS3.endpoint` / `existingSecret` | `""` | S3 配置来源：都为空且 `minio.enabled=true` 时由内置 MinIO 自动填充；显式设置任一值需 `minio.enabled=false`（二选一，互斥） |
 | `cubeProxy.enabled` / `ingress.enabled` | `true` | Proxy / Ingress |
-| `lifecycleManager.enabled` | `true` | Proxy 启用时必开 |
 | `cubeS3lvol.enabled` | `false` | （即将废弃）Big Pod s3lvol sidecar（会重建 Pod；约 2 核 / 23 GiB / 512 GiB 稀疏 WAL，含默认 1 GiB RAM cache 和 4 GiB 宿主机 tmpfs 写回环） |
 | `cubeJuiceFS.enabled` | `false` | 共享 JuiceFS CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 FUSE 挂载 StatefulSet |
 | `cubeJuiceFS.lifecycleChangeAck` | `false` | 启用或关闭 JuiceFS 前先排空计算节点，再为该次升级临时设置 |
+| `cubeCubestor.enabled` | `true` | Cubestor 分层跨机 CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 `cube-cubestor` StatefulSet |
+| `cubeCubestor.lifecycleChangeAck` | `false` | 启用或关闭 Cubestor 前先排空计算节点，再为该次升级临时设置 |
 | `cubeOps.enabled` | `true` | CubeOps（JWT 运维 API；WebUI 上游） |
 | `webui.enabled` | `true` | WebUI（要求 `cubeOps.enabled=true`） |
 

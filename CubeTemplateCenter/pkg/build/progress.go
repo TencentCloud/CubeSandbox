@@ -12,6 +12,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/image"
 )
 
@@ -19,9 +20,9 @@ import (
 // the image package into Redis live snapshots, and pushes the durable terminal
 // snapshot to CubeMaster through the status callback.
 //
-// Mirrors CubeMaster/pkg/templatecenter/job_pull_progress.go. The Redis key is
-// the same (localcache.SetTemplateImageJobPullProgress), so a progress query
-// served by ANY CubeMaster replica sees TC's live snapshot — this is what makes
+// Writes to the shared Redis live-progress key
+// (localcache.SetTemplateImageJobPullProgress), so a progress query served by
+// ANY CubeMaster replica sees TC's live snapshot — this is what makes
 // remote-mode progress reporting work without request affinity (design §9.4).
 type pullProgressSink struct {
 	ctx      context.Context
@@ -32,11 +33,30 @@ type pullProgressSink struct {
 	lastBytes     int64
 	lastSpeedAt   time.Time
 	lastSnap      image.PullProgress
-	cacheTTLSet   bool
+	lastStep      buildstep.Progress
+	lastStepAt    time.Time
+	lastTTLAt     time.Time
+	liveCleared   bool
 	lastHeartbeat time.Time
 }
 
+var (
+	cachePullProgress       = localcache.SetTemplateImageJobPullProgress
+	updatePullProgressCache = localcache.SetTemplateImageJobPullProgressNoTTL
+	deletePullProgressCache = localcache.DeleteTemplateImageJobPullProgress
+	progressNow             = time.Now
+)
+
 const pullProgressFlushTimeout = 5 * time.Second
+
+// pullProgressTTLRefreshInterval refreshes the Redis key's 1h TTL during
+// multi-hour pulls or ext4 builds so a later HSET cannot recreate an expired
+// key without a TTL.
+const pullProgressTTLRefreshInterval = 30 * time.Minute
+
+// buildStepCacheInterval throttles Redis writes for a running build step;
+// step changes and completions are always written.
+const buildStepCacheInterval = time.Second
 
 // pullProgressHeartbeatInterval is how often a long pull also refreshes the
 // job row's updated_at in the DB, not just the Redis live snapshot. Without
@@ -60,36 +80,16 @@ func (s *pullProgressSink) withReporter(r *Reporter) *pullProgressSink {
 // onProgress is the image.ProgressFunc handed to PrepareSource. It is invoked
 // from the streaming goroutines, so it must stay goroutine-safe.
 func (s *pullProgressSink) onProgress(p image.PullProgress) {
-	now := time.Now()
+	now := progressNow()
 
 	s.mu.Lock()
 	p.SpeedBPS = s.computeSpeedLocked(p.DownloadedBytes, now)
 	s.lastSnap = p
-	cacheWithTTL := !s.cacheTTLSet
+	step := s.lastStep
 	s.mu.Unlock()
 
-	progress := &basetypes.TemplateImageJobPullProgressMap{
-		JobID:               s.jobID,
-		PullTotalBytes:      p.TotalBytes,
-		PullDownloadedBytes: p.DownloadedBytes,
-		PullTotalLayers:     int32(p.TotalLayers),
-		PullCompletedLayers: int32(p.CompletedLayers),
-		PullSpeedBPS:        p.SpeedBPS,
-		UpdatedAtMs:         now.UnixMilli(),
-	}
-
-	cacheFn := localcache.SetTemplateImageJobPullProgressNoTTL
-	if cacheWithTTL {
-		cacheFn = localcache.SetTemplateImageJobPullProgress
-	}
-	if err := cacheFn(s.ctx, progress); err != nil {
-		log.G(s.ctx).Debugf("cache pull progress for job %s failed: %v", s.jobID, err)
+	if !s.writeLive(p, step, now) {
 		return
-	}
-	if cacheWithTTL {
-		s.mu.Lock()
-		s.cacheTTLSet = true
-		s.mu.Unlock()
 	}
 
 	// Heartbeat: periodically persist an intermediate progress update to the
@@ -104,6 +104,86 @@ func (s *pullProgressSink) onProgress(p image.PullProgress) {
 	s.mu.Unlock()
 	if dueHeartbeat {
 		s.flushProgress(p)
+	}
+}
+
+// onBuildStep is the buildstep.Func installed on the build context. Steps only
+// live in the Redis snapshot; MySQL keeps the phase.
+func (s *pullProgressSink) onBuildStep(p buildstep.Progress) {
+	now := progressNow()
+	s.mu.Lock()
+	due := p.Step != s.lastStep.Step || p.Unit != s.lastStep.Unit ||
+		(p.Total > 0 && p.Done >= p.Total) || now.Sub(s.lastStepAt) >= buildStepCacheInterval
+	s.lastStep = p
+	if due {
+		s.lastStepAt = now
+	}
+	pull := s.lastSnap
+	s.mu.Unlock()
+	if due {
+		s.writeLive(pull, p, now)
+	}
+}
+
+// writeLive stores the whole live snapshot: every write sets all tagged fields
+// of the Redis hash via AddFlat, so pull and step state always travel together.
+func (s *pullProgressSink) writeLive(p image.PullProgress, step buildstep.Progress, now time.Time) bool {
+	s.mu.Lock()
+	cacheWithTTL := s.lastTTLAt.IsZero() || now.Sub(s.lastTTLAt) >= pullProgressTTLRefreshInterval
+	s.liveCleared = false
+	s.mu.Unlock()
+
+	progress := &basetypes.TemplateImageJobPullProgressMap{
+		JobID:               s.jobID,
+		PullTotalBytes:      p.TotalBytes,
+		PullDownloadedBytes: p.DownloadedBytes,
+		PullTotalLayers:     int32(p.TotalLayers),
+		PullCompletedLayers: int32(p.CompletedLayers),
+		PullSpeedBPS:        p.SpeedBPS,
+		UpdatedAtMs:         now.UnixMilli(),
+		BuildStep:           step.Step,
+		BuildStepUnit:       step.Unit,
+		BuildStepDone:       step.Done,
+		BuildStepTotal:      step.Total,
+	}
+
+	cacheFn := updatePullProgressCache
+	if cacheWithTTL {
+		cacheFn = cachePullProgress
+	}
+	if err := cacheFn(s.ctx, progress); err != nil {
+		log.G(s.ctx).Debugf("cache pull progress for job %s failed: %v", s.jobID, err)
+		return false
+	}
+	if cacheWithTTL {
+		s.mu.Lock()
+		s.lastTTLAt = now
+		s.mu.Unlock()
+	}
+	return true
+}
+
+// clearLive drops the Redis live snapshot once the build steps are over, so a
+// finished step is not shown in the phases CubeMaster runs after BUILT. It is
+// idempotent until the next writeLive so explicit clear + defer clear only
+// issue one DEL.
+func (s *pullProgressSink) clearLive() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	alreadyCleared := s.liveCleared
+	s.liveCleared = true
+	s.lastStep = buildstep.Progress{}
+	s.lastTTLAt = time.Time{}
+	s.mu.Unlock()
+	if alreadyCleared {
+		return
+	}
+	ctx, cancel := s.flushContext()
+	defer cancel()
+	if err := deletePullProgressCache(ctx, s.jobID); err != nil {
+		log.G(s.ctx).Warnf("delete pull progress cache for job %s failed: %v", s.jobID, err)
 	}
 }
 
@@ -143,6 +223,14 @@ func (s *pullProgressSink) flush(completed bool) {
 	if completed && p.TotalLayers > 0 {
 		p.CompletedLayers = p.TotalLayers
 	}
+	p.SpeedBPS = 0
+	// Later build steps recreate the live snapshot, so they must carry the
+	// final pull numbers and set a fresh TTL.
+	s.mu.Lock()
+	s.lastSnap = p
+	s.lastTTLAt = time.Time{}
+	s.liveCleared = true
+	s.mu.Unlock()
 
 	flushCtx, cancel := s.flushContext()
 	defer cancel()
@@ -158,7 +246,7 @@ func (s *pullProgressSink) flush(completed bool) {
 			log.G(s.ctx).Warnf("flush pull progress for job %s failed: %v", s.jobID, err)
 		}
 	}
-	if err := localcache.DeleteTemplateImageJobPullProgress(flushCtx, s.jobID); err != nil {
+	if err := deletePullProgressCache(flushCtx, s.jobID); err != nil {
 		log.G(s.ctx).Warnf("delete pull progress cache for job %s failed: %v", s.jobID, err)
 	}
 }

@@ -3,6 +3,15 @@
 {{- $serviceEnv := .Values.controlPlane.templateCenter.env | default list }}
 {{- $globalEnv := .Values.global.env | default list }}
 {{- $s3Backed := ((.Values.controlPlane.artifactStore).s3Backed) | default false -}}
+{{- $scratch := .Values.controlPlane.templateCenter.scratch | default dict -}}
+{{- $scratchEnabled := $scratch.enabled | default false -}}
+{{- $scratchCoversStore := and $scratchEnabled (not .Values.controlPlane.master.persistence.enabled) -}}
+{{- $hasCustomWorkDir := false -}}
+{{- range (concat $globalEnv $serviceEnv) -}}
+{{- if or (eq (.name | default "") "CUBE_TEMPLATE_CENTER_ARTIFACT_WORK_DIR") (eq (.name | default "") "CUBEMASTER_ROOTFS_ARTIFACT_DIR") -}}
+{{- $hasCustomWorkDir = true -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -146,6 +155,10 @@ spec:
             # wins.
             {{- include "cube.artifactStoreEnv" . | nindent 12 }}
             {{- include "cube.artifactS3Env" . | nindent 12 }}
+            {{- if and $scratchEnabled (not $hasCustomWorkDir) }}
+            - name: CUBE_TEMPLATE_CENTER_ARTIFACT_WORK_DIR
+              value: {{ ternary "/data/CubeMaster/storage/.work" "/var/tmp/cube-templatecenter-scratch" $scratchCoversStore | quote }}
+            {{- end }}
             {{- if (.Values.controlPlane.artifactStore).s3Backed }}
             {{- with include "cube.s3AddressingStyleEnv" (dict "name" $styleName "default" (.Values.controlPlane.artifactStore).s3AddressingStyle) }}
             {{- . | nindent 12 }}
@@ -216,8 +229,17 @@ spec:
               readOnly: true
             - name: cube-templatecenter-log
               mountPath: /data/log/CubeTemplateCenter
+            {{- if $scratchCoversStore }}
+            - name: cube-templatecenter-scratch
+              mountPath: /data/CubeMaster/storage
+            {{- else }}
             - name: cube-master-storage
               mountPath: /data/CubeMaster/storage
+            {{- if $scratchEnabled }}
+            - name: cube-templatecenter-scratch
+              mountPath: /var/tmp/cube-templatecenter-scratch
+            {{- end }}
+            {{- end }}
           {{- with .Values.controlPlane.templateCenter.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -236,12 +258,12 @@ spec:
             secretName: {{ include "cube.egressCASecretName" . }}
         - name: cube-templatecenter-log
           emptyDir: {}
+        {{- if not $scratchCoversStore }}
         # The SAME volume CubeMaster mounts. hostPath and PVC are both honoured so
         # this follows whatever the master is configured with; an emptyDir here
         # would be pod-local and CubeMaster could never serve the result.
         # With artifactStore.s3Backed=true and master.persistence.enabled=false
-        # that emptyDir is exactly right: the durable copy is the S3 object and
-        # this directory is build scratch only.
+        # (and scratch.enabled=false) this emptyDir is build scratch only.
         - name: cube-master-storage
           {{- if and .Values.controlPlane.master.persistence.enabled .Values.controlPlane.master.persistence.hostPath }}
           hostPath:
@@ -253,6 +275,29 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        {{- end }}
+        {{- if $scratchEnabled }}
+        # Per-Pod generic ephemeral volume (created with the Pod, deleted when
+        # the Pod terminates). Holds build scratch off the node root disk while
+        # allowing multi-replica TC and RollingUpdate without RWO conflicts.
+        - name: cube-templatecenter-scratch
+          ephemeral:
+            volumeClaimTemplate:
+              metadata:
+                labels:
+                  {{- include "cube.selectorLabels" . | nindent 18 }}
+                  app.kubernetes.io/component: templatecenter
+              spec:
+                accessModes:
+                  {{- toYaml ($scratch.accessModes | default (list "ReadWriteOnce")) | nindent 18 }}
+                {{- $scratchSC := include "cube.persistenceStorageClassName" (dict "root" . "component" $scratch) -}}
+                {{- if $scratchSC }}
+                storageClassName: {{ $scratchSC | quote }}
+                {{- end }}
+                resources:
+                  requests:
+                    storage: {{ $scratch.size | quote }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

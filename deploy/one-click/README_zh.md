@@ -23,6 +23,29 @@
 - `scripts/one-click/`：systemd 托管部署安装后使用的校验与维护辅助脚本。
 - `terraform/tencentcloud/`：在腾讯云上部署**集群版** CubeSandbox 的 Terraform 部署器（TKE 控制面 + CVM 计算节点）。`create.sh` 为入口，`destroy.sh` 负责整体销毁。这些文件同时位于发布包顶层和 `sandbox-package` 内（见“腾讯云集群部署”）。
 
+## 生命周期安装前提（控制和计算节点）
+
+CubeMaster 管理生命周期变更，Cubelet 观察节点流量，Proxy 直接向 Master 申请唤醒；没有模式开关。首次安装或升级前，在控制主机的 `.env` 中用 `CUBE_SANDBOX_CUBE_PROXY_IMAGE` 指定与当前版本匹配的 Proxy 镜像（建议用镜像摘要），并按下表配置凭据。systemd 与 pidfile 启动均使用这些文件，安装器不会生成用于兜底的共享令牌。若使用 TKE 控制面和 CVM 计算节点，请按 [`terraform/tencentcloud/env.example`](terraform/tencentcloud/env.example) 分别配置 TKE Secret 与每台 CVM 的节点凭据。
+
+保留 Proxy 的服务注册和可达的 `CUBE_PROXY_ADMIN_URL`：Master 恢复后仍调用 `/admin/backend_cache/delete` 清理路由。在 `cubemaster.env` 和 `cube-proxy.env` 中配置**同一 `CUBE_PROXY_ADMIN_TOKEN`**。升级时把原有 `CUBE_ADMIN_TOKEN` 迁入这两个角色文件（或在排空期间同时轮换），从共享环境中删除。仅向可信控制面开放管理监听。
+
+先用密钥管理工具在控制主机预置 `/etc/cubesandbox/lifecycle`（root 所有，`0700`），下表中的文件为 root 所有、`0400` 或 `0600` 的普通文件。每行一条字面 `KEY=VALUE`，值外不加引号、无变量展开。令牌用高熵随机值（32–256 位 `[A-Za-z0-9_-]`；建议 32 字节随机数的十六进制表示）。不要将这些文件加入发布包、日志或共享 `.env`，不要输出 `docker compose config` 或容器环境。纯计算节点无需配置生命周期凭据文件。
+
+| 文件 | 放置位置及内容 |
+|---|---|
+| `cubemaster.env` | 仅控制节点：`CUBE_PROXY_ADMIN_TOKEN=<清缓存令牌>`。 |
+| `cube-proxy.env` | 仅控制节点：`CUBE_PROXY_ADMIN_TOKEN=<同一清缓存令牌>`；`CUBE_IDLE_MASTER_ADDR=<固定且可达的 Master 内网 host:port>`，按实际安装的 `CubeMaster/conf.yaml` 中的 `common.http_bind`、`common.http_port` 选择可达地址；同机默认端口示例为 `127.0.0.1:8089`，不带 `http://` 或路径。 |
+
+**切换须停写并排空，不能让两套执行方重叠。** 升级前备份当前配置、沙箱状态和超时策略；阻止新建及对生命周期的写入和数据面唤醒，暂停所有旧 CLM 的新动作，等待已受理的暂停、恢复和删除收尾。核实所有副本、重启策略和进行中操作；未能证明排空就中止。保留原有数据，核对策略已导入、暂停快照和节点绑定一致；未知状态不得启用自动回收。排空后停止并禁用旧单元，移除所有旧容器（含已停止的副本），确认所有副本排空后，升级旧版时仅对本次安装进程传入 `ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED=1`。安装器仅检查本机进程、容器及 systemd；其他主机和编排器需人工核实。确认没有旧执行方重启，验证显式暂停/恢复、已授权的 Proxy 冷唤醒、未授权拒绝及不会误删后，再恢复写流量。
+
+**验证映射端口的入站流量后再开启回收。** 在安静的测试节点上，确认同节点及跨节点访问映射 TCP 端口会推进活动时间，未映射流量和已识别的出站回包不会。宿主机探针若访问映射 TCP 端口也会续期；不需要保活的探针应走其他路径。无需额外打标或安装防火墙规则。
+
+同节点 Proxy 仍可转发到未映射的端口，但只有映射到沙箱端口的 TCP 入站流量会续期。
+
+内部 HTTP 只应允许可信控制/节点网络访问，禁止从沙箱及公网直连；跨不可信网络需加密保护 bearer 凭据。
+
+**回滚：** 再次冻结写入及 Proxy 流量，先禁节点候选、停止新 Wake 和 Master 暂停态扫描，排空此前已受理的操作。核对暂停快照、绑定、超时策略及路由，对切换时最后活动不明的对象保留保守窗口。回退需要在所有节点恢复兼容的上一版程序和配置。仅在新执行方全停且核对成功后，方可恢复旧执行方并放开流量，不支持用环境变量或部分节点重启来回滚。
+
 ## 根目录 Makefile Target（Agent 独立 pmem）
 
 在仓库根目录通过统一 builder 镜像构建（如缺少镜像先执行 `make builder-image`）：
@@ -166,7 +189,7 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 - `cubeproxy/` -> `/usr/local/services/cubetoolbox/cubeproxy/`
 - `webui/` -> `/usr/local/services/cubetoolbox/webui/`
 
-其中 `Cubelet` 直接使用仓库内现成的 `dynamicconf/conf.yaml`，其内置 network runtime 直接读取 `Cubelet/config/config.toml` 中的网络插件配置；`cube-api` 和 `cubeops` 都从 `.one-click.env` 读环境变量。CubeOps 仓库相关项是 `CUBE_OPS_WAREHOUSE_*`（超时、GitHub/CNB 白名单和 token）以及 `CUBE_OPS_S3_*`；默认复用 Volume 的 MinIO/S3 连接、用独立的 `cube-ops` 桶，不需要额外配置。一键安装不写 CubeOps YAML。`cube-api` 默认监听 `0.0.0.0:3000` 并转发到本机 `cubemaster`。MySQL/Redis 固定部署到 `/usr/local/services/cubetoolbox/support`，以 Docker 容器运行并由专用 systemd service 管理；`cube proxy` 固定部署到 `/usr/local/services/cubetoolbox/cubeproxy`，从发布包内 build context 本地构建镜像，并由 systemd 管理。WebUI 固定部署到 `/usr/local/services/cubetoolbox/webui`，默认监听 `12088`，通过标准 nginx 容器托管发布包里的 `webui/dist`，并通过 Docker `host-gateway` 把 `/cubeapi` 反代到宿主机 CubeAPI；其生命周期同样由 systemd 托管。
+其中 `Cubelet` 直接使用仓库内现成的 `dynamicconf/conf.yaml`，其内置 network runtime 直接读取 `Cubelet/config/config.toml` 中的网络插件配置；`cube-api` 和 `cubeops` 都从 `.one-click.env` 读环境变量。CubeOps 仓库相关项是 `CUBE_OPS_WAREHOUSE_*`（超时、GitHub/CNB 白名单和 token）以及 `CUBE_OPS_S3_*`；默认复用 Volume 的 MinIO/S3 连接、用独立的 `cube-ops` 桶，不需要额外配置。`CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` 用于控制全新安装时初始化的集群默认 `paused_resource_release_ratio`（留空为自动模式：开启 `ONE_CLICK_ENABLE_CUBESTOR=1` 或 `ONE_CLICK_ENABLE_JFS=1` 时为 `1`，否则为 `0`；旧版升级默认保持 `0`，可通过 `.env` 或进程环境变量显式覆盖）。一键安装不写 CubeOps YAML。`cube-api` 默认监听 `0.0.0.0:3000` 并转发到本机 `cubemaster`。MySQL/Redis 固定部署到 `/usr/local/services/cubetoolbox/support`，以 Docker 容器运行并由专用 systemd service 管理；`cube proxy` 固定部署到 `/usr/local/services/cubetoolbox/cubeproxy`，从发布包内 build context 本地构建镜像，并由 systemd 管理。WebUI 固定部署到 `/usr/local/services/cubetoolbox/webui`，默认监听 `12088`，通过标准 nginx 容器托管发布包里的 `webui/dist`，并通过 Docker `host-gateway` 把 `/cubeapi` 反代到宿主机 CubeAPI；其生命周期同样由 systemd 托管。
 
 若 COS/OBS 端点要求虚拟主机寻址，在 `.env` 中设置
 `CUBE_S3_ADDRESSING_STYLE=virtual`。CubeMaster 和 CubeTemplateCenter 使用此共享配置。
@@ -249,7 +272,7 @@ curl -fsSL https://raw.githubusercontent.com/tencentcloud/CubeSandbox/master/dep
 `CUBE_METRICS_OTLP_HTTP_ENDPOINT` / `CUBE_LOGS_OTLP_HTTP_ENDPOINT` /
 `CUBE_LOGS_ES_ENDPOINT` 只配置数据去向，不会独立
 开启监控。本地解压安装请直接修改 `.env` 中的开关；在线管道安装则按上例通过
-`sudo env` 传入。节点 Collector 仅采集 Cubelet 沙箱资源指标和
+`sudo env` 传入。节点 Collector 仅采集 Cubelet 沙箱资源指标、网络指标和
 `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` 中的沙箱标准输出/标准错误日志。
 
 日志后端支持 `CUBE_LOGS_BACKEND=loki|elasticsearch`，默认和后续建议均为 Loki；
@@ -272,6 +295,16 @@ one-click 固定安装到 `/usr/local/services/cubetoolbox`。
 ```bash
 sudo ./smoke.sh
 sudo ./down.sh
+```
+
+### Cubestor
+
+全新安装默认开启 Cubestor，安装器会自动初始化共享卷并启动 `cube-sandbox-cubestor.service`（如需关闭可在 `.env` 中设置 `ONE_CLICK_ENABLE_CUBESTOR=0`）。
+
+从 v0.8 升级不会自动开启；如需启用，先在控制节点、再在每台计算节点执行：
+
+```bash
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
 
 ### CubeS3lvol 的停止与升级语义
@@ -512,7 +545,16 @@ WEB_UI_UPSTREAM=http://host.docker.internal:3010
 CUBE_API_BIND=0.0.0.0:3000
 CUBE_API_HEALTH_ADDR=127.0.0.1:3000
 CUBE_API_SANDBOX_DOMAIN=cube.app
+# CUBE_API_ALLOW_GET_HOST_PORT=false
 ```
+
+`CUBE_API_ALLOW_GET_HOST_PORT` 控制 CubeAPI 是否返回沙箱的 `nodeIP:hostPort`
+（`GET /sandboxes/{id}/exposed-ports/{port}`，SDK `get_exposed_port_endpoint`），
+通过母机端口映射做沙箱互访时需要它。默认关闭，此时查询返回 403。它只隐藏地址，
+不是安全边界：能访问节点 IP 的任何人仍可访问 hostPort。详见
+[沙箱间互访](../../docs/zh/guide/sandbox-to-sandbox.md)。模板中该行是注释状态，
+升级时直接复制 `env.example` 不会关闭已开启的部署；在 `.env` 中取消注释写
+`=false` 才会关闭。
 
 安装过程中会做这些事：
 
@@ -692,7 +734,7 @@ sudo yum install -y python3 libaio libnuma libuuid
 
 默认部署模式（与 `env.example` / `variables.tf` 一致）使用**公网预置镜像**（`TENCENTCLOUD_USE_TCR=false`），不在跳板机构建镜像；`cubemaster` 默认**单副本**且**不创建 CFS**（`TENCENTCLOUD_USE_CFS=false`，使用 Pod 本地存储）。启用 `TENCENTCLOUD_USE_CFS=true` 且提高 `TENCENTCLOUD_CUBEMASTER_REPLICAS` 时，才会创建 CFS 共享盘供多副本共用 `/data/CubeMaster/storage`。
 
-`cube-proxy` 默认运行**单副本**（`TENCENTCLOUD_CUBE_PROXY_REPLICAS=1`）。自动暂停 / 自动恢复只有在单副本下才正确，因为每个 sidecar sweeper 只能看到打到自身 Pod 的流量。若要扩展到多副本，前端 LB 必须按 SandboxID 做 hash（会话保持），否则自动暂停 / 自动恢复会误判。
+`cube-proxy` 默认运行**单副本**（`TENCENTCLOUD_CUBE_PROXY_REPLICAS=1`），需要时可直接横向扩展，无需会话保持——空闲观测在计算节点完成，冷唤醒由 CubeMaster 统一协调。
 
 ### 部署前准备（摘要）
 
@@ -740,7 +782,7 @@ export TENCENTCLOUD_TKE_NODE_COUNT=2              # TKE worker 节点数（默�
 export TENCENTCLOUD_COMPUTE_INSTANCE_TYPE=SA9.MEDIUM8
 export TENCENTCLOUD_USE_TCR=false                 # 默认使用公网预置镜像
 export TENCENTCLOUD_USE_CFS=false                 # 默认无 CFS，cubemaster 单副本
-export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.8.0
+export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.9.0
 ```
 
 非交互 / CI 运行时建议显式设置以下变量（没有 TTY 时交互菜单会回退到默认值，显式设置可避免意外）。密码变量是例外：非交互运行会拒绝使用仓库中公开可见的内置演示密码并要求显式设置；如需在临时沙箱中使用不安全的默认密码，可设置 `TENCENTCLOUD_ALLOW_INSECURE_DEFAULTS=1`。

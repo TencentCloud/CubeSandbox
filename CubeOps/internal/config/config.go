@@ -23,6 +23,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -90,6 +91,12 @@ type Config struct {
 	Warehouse WarehouseConfig `yaml:"warehouse"`
 	Store     StoreConfig     `yaml:"store"`
 	OpsAgent  OpsAgentConfig  `yaml:"ops_agent"`
+
+	// DefaultPausedReleaseRatio optionally seeds the cluster default
+	// paused_resource_release_ratio on fresh installs (nil or 0 skips
+	// bootstrap and leaves nodes unmanaged at 0; use cubeopscli cluster
+	// quota-defaults set 0 to persist an explicit 0 sentinel in DB).
+	DefaultPausedReleaseRatio *float64 `yaml:"default_paused_release_ratio"`
 }
 
 // OpsAgentConfig configures the CubeOps → ops-agent push channel;
@@ -187,7 +194,15 @@ func Load() (*Config, error) {
 	}
 
 	// Environment variable overrides take precedence.
-	overrideFromEnv(cfg)
+	if err := overrideFromEnv(cfg); err != nil {
+		return nil, err
+	}
+	if cfg.DefaultPausedReleaseRatio != nil {
+		r := *cfg.DefaultPausedReleaseRatio
+		if math.IsNaN(r) || math.IsInf(r, 0) || r < 0 || r > 1 {
+			return nil, fmt.Errorf("default_paused_release_ratio (CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO): must be finite and in [0, 1], got %v", r)
+		}
+	}
 
 	// Default durations.
 	if cfg.AccessTTL == 0 {
@@ -467,7 +482,7 @@ func loadFromYAML() (*Config, error) {
 
 // overrideFromEnv fills in any zero-valued fields from environment
 // variables. Env vars are higher priority than the YAML file.
-func overrideFromEnv(cfg *Config) {
+func overrideFromEnv(cfg *Config) error {
 	if v := os.Getenv("CUBE_OPS_BIND"); v != "" {
 		cfg.Bind = v
 	}
@@ -637,7 +652,17 @@ func overrideFromEnv(cfg *Config) {
 			cfg.Warehouse.UploadMaxBytes = n
 		}
 	}
+	if raw, ok := os.LookupEnv("CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO"); ok {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			v, err := strconv.ParseFloat(trimmed, 64)
+			if err != nil {
+				return fmt.Errorf("default_paused_release_ratio (CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO): invalid float %q: %w", trimmed, err)
+			}
+			cfg.DefaultPausedReleaseRatio = &v
+		}
+	}
 	overrideStoreFromEnv(&cfg.Store)
+	return nil
 }
 
 // CUBE_OPS_STORE_FS_* overlays the nested fs_backend fields.

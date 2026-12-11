@@ -98,13 +98,55 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 
 func TestRedactPreviewPluginVolumeSources(t *testing.T) {
 	req := &cubeboxv1.RunCubeSandboxRequest{Annotations: map[string]string{
-		"plugin-volume-sources": `[{"name":"data","driver":"s3","private_data":"secret"}]`,
+		cubeboxv1.AnnotationPluginVolumeSources:  `[{"name":"data","driver":"s3","private_data":"secret-pd"}]`,
+		cubeboxv1.AnnotationRuntimeVolumeHotplug: `{"volumeID":"data","driver":"s3","privateData":"secret-hp"}`,
 	}}
 	redacted := redactPreviewPluginVolumeSources(req)
 	require.NotNil(t, redacted)
-	assert.NotContains(t, redacted.Annotations["plugin-volume-sources"], "private_data")
-	assert.Contains(t, redacted.Annotations["plugin-volume-sources"], `"driver":"s3"`)
-	assert.Contains(t, req.Annotations["plugin-volume-sources"], "secret", "input must not be mutated")
+	assert.NotContains(t, redacted.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "private_data")
+	assert.NotContains(t, redacted.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
+	assert.Contains(t, redacted.Annotations[cubeboxv1.AnnotationPluginVolumeSources], `"driver":"s3"`)
+	assert.NotContains(t, redacted.Annotations[cubeboxv1.AnnotationRuntimeVolumeHotplug], "privateData")
+	assert.NotContains(t, redacted.Annotations[cubeboxv1.AnnotationRuntimeVolumeHotplug], "secret-hp")
+	assert.Contains(t, redacted.Annotations[cubeboxv1.AnnotationRuntimeVolumeHotplug], `"driver":"s3"`)
+	assert.Contains(t, req.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd", "input must not be mutated")
+	assert.Contains(t, req.Annotations[cubeboxv1.AnnotationRuntimeVolumeHotplug], "secret-hp", "input must not be mutated")
+}
+
+func TestRedactPreviewRequestsDropMalformedAndNullAnnotations(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{name: "malformed", value: "{bad-json"},
+		{name: "null", value: "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			merged := redactPreviewMergedRequest(&types.CreateCubeSandboxReq{
+				Annotations: map[string]string{
+					cubeboxv1.AnnotationPluginVolumeSources:  tc.value,
+					cubeboxv1.AnnotationRuntimeVolumeHotplug: tc.value,
+					"keep":                                   "ok",
+				},
+			})
+			require.NotNil(t, merged)
+			assert.NotContains(t, merged.Annotations, cubeboxv1.AnnotationPluginVolumeSources)
+			assert.NotContains(t, merged.Annotations, cubeboxv1.AnnotationRuntimeVolumeHotplug)
+			assert.Equal(t, "ok", merged.Annotations["keep"])
+
+			cubelet := redactPreviewPluginVolumeSources(&cubeboxv1.RunCubeSandboxRequest{
+				Annotations: map[string]string{
+					cubeboxv1.AnnotationPluginVolumeSources:  tc.value,
+					cubeboxv1.AnnotationRuntimeVolumeHotplug: tc.value,
+					"keep":                                   "ok",
+				},
+			})
+			require.NotNil(t, cubelet)
+			assert.NotContains(t, cubelet.Annotations, cubeboxv1.AnnotationPluginVolumeSources)
+			assert.NotContains(t, cubelet.Annotations, cubeboxv1.AnnotationRuntimeVolumeHotplug)
+			assert.Equal(t, "ok", cubelet.Annotations["keep"])
+		})
+	}
 }
 
 func TestPreviewSandboxRejectsCallerSuppliedNetworkQos(t *testing.T) {

@@ -20,7 +20,7 @@ from ._config import (
     Config,
     _auth_headers,
 )
-from ._exceptions import ApiError, AuthenticationError, CubeSandboxError, SandboxNotFoundError, TemplateNotFoundError
+from ._exceptions import ApiError, AuthenticationError, CubeSandboxError, SandboxNotFoundError, TemplateNotFoundError, VolumeNotFoundError
 from ._filesystem import Filesystem
 from ._models import (
     Execution,
@@ -28,6 +28,7 @@ from ._models import (
     OutputMessage,
     Result,
     SandboxInfo,
+    SandboxState,
     SnapshotInfo,
 )
 from ._policy import (
@@ -38,7 +39,7 @@ from ._policy import (
 from ._pty import Pty
 from ._stream import _parse_line
 from ._transport import build_client
-from ._volume import VolumeMountsArg, _serialize_volume_mounts
+from ._volume import VolumeMountsArg, _resolve_volume_id, _serialize_volume_mounts, _validate_mount_path
 
 JUPYTER_PORT = 49999
 
@@ -101,7 +102,12 @@ def _check_response(resp: requests.Response) -> None:
     if code in (401, 403):
         raise AuthenticationError(msg, code)
     if code == 404:
-        raise (TemplateNotFoundError if "template" in msg.lower() else SandboxNotFoundError)(msg, code)
+        lower = msg.lower()
+        if "template" in lower:
+            raise TemplateNotFoundError(msg, code)
+        if "volume not found" in lower:
+            raise VolumeNotFoundError(msg, code)
+        raise SandboxNotFoundError(msg, code)
     raise ApiError(msg, code)
 
 
@@ -137,6 +143,18 @@ def _serialize_lifecycle(lifecycle: Dict[str, Any]) -> Dict[str, Any]:
     if "auto_resume" in lifecycle:
         out["autoResume"] = bool(lifecycle["auto_resume"])
     return out
+
+
+def _normalize_rootfs_size(rootfs_size: str | None) -> str | None:
+    """Validate and trim an optional rootfs size Kubernetes quantity string."""
+    if rootfs_size is None:
+        return None
+    if not isinstance(rootfs_size, str):
+        raise ValueError(f"rootfs_size must be a string, got {type(rootfs_size).__name__}")
+    trimmed = rootfs_size.strip()
+    if not trimmed:
+        raise ValueError("rootfs_size must not be empty")
+    return trimmed
 
 
 class Sandbox:
@@ -208,12 +226,17 @@ class Sandbox:
         in-sandbox callers (same-node sandbox callers are served by CubeVS
         hairpin; requires nodes running the hairpin-capable CubeVS).
 
+        The deployment must enable host-port endpoint lookup
+        (``CUBE_API_ALLOW_GET_HOST_PORT=true``); it is off by default.
+
         The endpoint changes on every pause/resume and after a node restart,
         so query it right before use and do not cache it. Dialing it directly
         bypasses CubeProxy's routing and traffic-token checks; authenticate at
         the application layer.
 
         Raises:
+            AuthenticationError: HTTP 403 when the deployment has host-port
+                endpoint lookup disabled (or 401/403 from authentication).
             SandboxNotFoundError: If the sandbox does not exist, the port is
                 not exposed, or the sandbox has no endpoint right now (it is
                 paused, or its address was reassigned).
@@ -290,6 +313,7 @@ class Sandbox:
         mcp: Dict[str, Any] | None = None,
         cpu_count: int | None = None,
         memory_mb: int | None = None,
+        rootfs_size: str | None = None,
         config: Config | None = None,
         **kwargs: Any,
     ) -> "Sandbox":
@@ -371,6 +395,10 @@ class Sandbox:
             memory_mb: Optional requested memory in MiB (within template
                 ``[memory, maxMemory]`` in 128 MiB steps, x86_64 only). Sent as
                 CubeAPI ``memory``.
+            rootfs_size: Optional target rootfs size as a Kubernetes quantity
+                string in 512 MiB steps, up to 1 PiB (e.g. ``"2560Mi"``,
+                ``"20Gi"``). Scale-up only against the template or snapshot
+                baseline; shrinking is rejected. Sent as CubeAPI ``rootfsSize``.
             config: SDK config. Uses default (env-based) config if omitted.
 
         Returns:
@@ -432,6 +460,9 @@ class Sandbox:
             payload["cpu"] = cpu_count
         if memory_mb is not None:
             payload["memory"] = memory_mb
+        normalized_rootfs_size = _normalize_rootfs_size(rootfs_size)
+        if normalized_rootfs_size is not None:
+            payload["rootfsSize"] = normalized_rootfs_size
         s = requests.Session()
         for tpl in templates:
             resp = s.post(
@@ -468,6 +499,7 @@ class Sandbox:
         sandbox_id: str,
         timeout: int | None = None,
         *,
+        distribution_scope: list[str] | None = None,
         config: Config | None = None,
     ) -> "Sandbox":
         """POST /sandboxes/:sandboxID/connect - Connect to an existing sandbox.
@@ -481,6 +513,9 @@ class Sandbox:
                 positive value ensures at least that much remaining lifetime
                 (running and paused sandboxes are never shortened). ``0`` and
                 values below ``-1`` are rejected.
+            distribution_scope: Compute node IDs or host IPs eligible to host
+                the sandbox when resuming a paused sandbox (ignored if the
+                sandbox is already running).
             config: SDK config. Uses default (env-based) config if omitted.
 
         Returns:
@@ -496,9 +531,11 @@ class Sandbox:
         """
         cfg = config or Config()
         s = requests.Session()
-        body: dict[str, int] = {}
+        body: dict[str, object] = {}
         if timeout is not None:
             body["timeout"] = timeout
+        if distribution_scope:
+            body["distributionScope"] = distribution_scope
         resp = s.post(
             f"{cfg.api_url}/sandboxes/{sandbox_id}/connect",
             json=body,
@@ -696,6 +733,73 @@ class Sandbox:
                 f"Sandbox {self.sandbox_id!r} did not reach 'paused' state within {timeout}s"
             )
 
+    def wait_pause_remote_ready(
+        self,
+        *,
+        timeout: float = 300.0,
+        interval: float = 1.0,
+    ) -> SandboxInfo:
+        """Poll :meth:`get_info` until the paused sandbox's ``pause_remote_status`` is ``"ready"``.
+
+        Args:
+            timeout: Maximum seconds to wait (default: 300.0).
+            interval: Polling interval in seconds (default: 1.0).
+
+        Returns:
+            The latest :class:`SandboxInfo` once ``pause_remote_status == "ready"``.
+
+        Raises:
+            RuntimeError: If the sandbox is not paused/pausing, has no
+                ``pause_remote_status`` (e.g. local-only backend), or reports
+                ``pause_remote_status == "failed"``.
+            TimeoutError: If ``pause_remote_status`` does not reach ``"ready"``
+                within ``timeout`` seconds.
+        """
+        import time
+
+        if timeout <= 0:
+            timeout = 300.0
+        if interval <= 0:
+            interval = 1.0
+        deadline = time.monotonic() + timeout
+        last_status: str | None = None
+        while True:
+            info = self.get_info()
+            raw_state = info.state
+            state = (
+                raw_state.value
+                if isinstance(raw_state, SandboxState)
+                else str(raw_state or "").strip().lower()
+            )
+            if state == "paused":
+                status = (info.pause_remote_status or "").strip().lower()
+                if not status:
+                    raise RuntimeError(
+                        f"Sandbox {self.sandbox_id!r} is paused without pauseRemoteStatus "
+                        f"(backend={info.backend!r}); remote pause replication may be unavailable"
+                    )
+                if status == "ready":
+                    return info
+                if status == "failed":
+                    raise RuntimeError(
+                        f"Sandbox {self.sandbox_id!r} pause remote upload failed "
+                        f"(pauseSnapshotID={info.pause_snapshot_id!r})"
+                    )
+                last_status = status
+            elif state == "pausing":
+                last_status = "pausing"
+            else:
+                raise RuntimeError(
+                    f"Sandbox {self.sandbox_id!r} is in state {state!r}, expected 'paused' or 'pausing'"
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Sandbox {self.sandbox_id!r} pauseRemoteStatus did not reach 'ready' "
+                    f"within {timeout}s (last status: {last_status!r})"
+                )
+            time.sleep(min(interval, remaining))
+
     def resume(self, timeout: int | None = None) -> None:
         """POST /sandboxes/:sandboxID/resume - Resume a paused sandbox.
 
@@ -718,6 +822,37 @@ class Sandbox:
         resp = self._session.post(
             f"{self._config.api_url}/sandboxes/{self.sandbox_id}/resume",
             json=body,
+            timeout=max(self._config.request_timeout, PAUSE_RESUME_REQUEST_TIMEOUT_S),
+        )
+        _check_response(resp)
+
+    def attach_volume(self, volume, path: str, *, read_only: bool = False) -> None:
+        """POST /sandboxes/:sandboxID/volumes - Mount a volume into this sandbox.
+
+        The volume must already exist. The same volume, path, and read-only
+        flag can be sent again and succeeds. A different path or flag for a
+        volume that is already mounted is rejected.
+
+        Args:
+            volume: A :class:`~cubesandbox.Volume`, :class:`~cubesandbox.VolumeInfo`,
+                or volume id string.
+            path: Absolute path inside the sandbox, below ``/``.
+            read_only: Mount the volume read-only. Defaults to ``False``.
+
+        Raises:
+            ValueError: If ``volume`` or ``path`` is not usable.
+            SandboxNotFoundError: If the sandbox does not exist (HTTP 404).
+            VolumeNotFoundError: If the volume does not exist (HTTP 404).
+            ApiError: If the sandbox is paused, not running, the shim cannot
+                hot-plug, or the volume is already mounted differently (HTTP 409).
+        """
+        volume_id = _resolve_volume_id(volume)
+        mount_path = _validate_mount_path(path)
+        if mount_path == "/":
+            raise ValueError("volume mount path must be below '/'")
+        resp = self._session.post(
+            f"{self._config.api_url}/sandboxes/{self.sandbox_id}/volumes",
+            json={"volumeID": volume_id, "path": mount_path, "readOnly": read_only},
             timeout=max(self._config.request_timeout, PAUSE_RESUME_REQUEST_TIMEOUT_S),
         )
         _check_response(resp)
@@ -820,7 +955,7 @@ class Sandbox:
         """Report whether the sandbox is currently running (matches E2B's API).
 
         Checks the control-plane state first so a paused sandbox is answered
-        without a data-plane probe (which would trigger CLM auto-resume). The
+        without a data-plane probe (which could wake it). The
         envd /health probe runs only for running/unknown states.
         """
         try:
@@ -907,8 +1042,8 @@ class Sandbox:
                 specific ``snapshot_filesystem_only_*`` code.
 
         Returns:
-            :class:`SnapshotInfo` with ``snapshot_id``, ``names`` and the
-            ``mode`` the control plane actually recorded.
+            :class:`SnapshotInfo` with ``snapshot_id``, ``names``, ``mode``,
+            ``backend``, and ``remote_status``.
 
         Raises:
             SandboxNotFoundError: If the sandbox does not exist (HTTP 404).
@@ -931,6 +1066,80 @@ class Sandbox:
         )
         _check_response(resp)
         return SnapshotInfo.from_dict(resp.json())
+
+    @classmethod
+    def get_snapshot(
+        cls,
+        snapshot_id: str,
+        *,
+        config: Config | None = None,
+    ) -> SnapshotInfo | None:
+        """Look up a single snapshot by its snapshot ID via ``GET /snapshots``."""
+        sid = (snapshot_id or "").strip()
+        if not sid:
+            return None
+        items, _ = cls.list_snapshots(name=sid, limit=100, config=config)
+        for item in items:
+            if item.snapshot_id == sid:
+                return item
+        return None
+
+    @classmethod
+    def wait_snapshot_remote_ready(
+        cls,
+        snapshot_id: str,
+        *,
+        timeout: float = 300.0,
+        poll_interval: float = 1.0,
+        config: Config | None = None,
+    ) -> SnapshotInfo:
+        """Poll :meth:`get_snapshot` until ``remote_status`` reaches ``"ready"``.
+
+        Args:
+            snapshot_id: Snapshot ID returned by :meth:`create_snapshot`.
+            timeout: Maximum seconds to wait (default: 300.0).
+            poll_interval: Polling interval in seconds (default: 1.0).
+            config: SDK config. Uses default (env-based) config if omitted.
+
+        Returns:
+            The latest :class:`SnapshotInfo` once ``remote_status == "ready"``.
+
+        Raises:
+            RuntimeError: If the snapshot is not found, has no ``remote_status``
+                (e.g. local-only backend), or reports ``remote_status == "failed"``.
+            TimeoutError: If ``remote_status`` does not reach ``"ready"`` within
+                ``timeout`` seconds.
+        """
+        import time
+
+        if timeout <= 0:
+            timeout = 300.0
+        if poll_interval <= 0:
+            poll_interval = 1.0
+        deadline = time.monotonic() + timeout
+        last_status: str | None = None
+        while True:
+            info = cls.get_snapshot(snapshot_id, config=config)
+            if info is None:
+                raise RuntimeError(f"Snapshot {snapshot_id!r} not found")
+            status = (info.remote_status or "").strip().lower()
+            if not status:
+                raise RuntimeError(
+                    f"Snapshot {snapshot_id!r} has no remoteStatus "
+                    f"(backend={info.backend!r}); remote snapshot replication may be unavailable"
+                )
+            if status == "ready":
+                return info
+            if status == "failed":
+                raise RuntimeError(f"Snapshot {snapshot_id!r} remote upload failed")
+            last_status = status
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Snapshot {snapshot_id!r} remoteStatus did not reach 'ready' "
+                    f"within {timeout}s (last status: {last_status!r})"
+                )
+            time.sleep(min(poll_interval, remaining))
 
     @classmethod
     def list_snapshots(
@@ -965,13 +1174,13 @@ class Sandbox:
             params["nextToken"] = next_token
         if name is not None:
             params["name"] = name
-        s = requests.Session()
-        resp = s.get(
-            f"{cfg.api_url}/snapshots",
-            params=params,
-            headers=_auth_headers(cfg),
-            timeout=cfg.request_timeout,
-        )
+        with requests.Session() as s:
+            resp = s.get(
+                f"{cfg.api_url}/snapshots",
+                params=params,
+                headers=_auth_headers(cfg),
+                timeout=cfg.request_timeout,
+            )
         _check_response(resp)
         items = [SnapshotInfo.from_dict(d) for d in (resp.json() or [])]
         nt = resp.headers.get("x-next-token") or None

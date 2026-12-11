@@ -20,6 +20,8 @@ Complete a Helm install of CubeSandbox on an existing Kubernetes cluster.
 
 ## 1. Prerequisites
 
+See [Sandbox lifecycle](../lifecycle.md) for node-local idle detection, upgrades and rollback.
+
 | Item | Requirement |
 | --- | --- |
 | Kubernetes | **≥ v1.24+** |
@@ -72,12 +74,17 @@ Run the following commands to label the relevant nodes:
 # Control-plane nodes
 kubectl label nodes <control-node> cube.tencent.com/cube-control=true --overwrite
 
-# Compute nodes (run sandboxes)
+# Bare-metal compute nodes (stock host kernel)
 kubectl label nodes <compute-node> cube.tencent.com/cube-node=true --overwrite
 
-# If the compute node is not a bare-metal server, you also need to apply this label, and PVM will be installed automatically
-kubectl label nodes <pvm-compute-node> cube.tencent.com/allow-pvm-bootstrap=true --overwrite
+# PVM compute nodes (apply both labels together to install PVM automatically)
+kubectl label nodes <pvm-compute-node> \
+  cube.tencent.com/cube-node=true \
+  cube.tencent.com/allow-pvm-bootstrap=true \
+  --overwrite
 ```
+
+Apply both labels together when adding a new PVM node. Running non-PVM compute nodes cannot be switched to PVM in place because sandbox templates use different kernels—migrate sandboxes off the node, follow [Upgrade · Retiring a compute node](./upgrade.md#retiring-a-compute-node), reinstall the OS, and rejoin the cluster with both labels.
 
 Set role taints (to keep unrelated workloads off these nodes):
 
@@ -165,6 +172,10 @@ The operator deploys one `cube-node` StatefulSet per compute node. **Pod network
 **Tracing (optional)**
 
 To export sandbox-lifecycle spans to an external OTLP/gRPC receiver, add `OTEL_EXPORTER_OTLP_ENDPOINT` to the per-component `env` arrays — see [8.4 Tracing configuration](#_8-4-tracing-configuration).
+
+**Cross-node storage**
+
+Cubestor is enabled by default (create templates with `--backend cubestor` for cross-node snapshots and pause/resume). To turn it off, switch to JuiceFS, or use external object storage, see [8.5 Cross-node storage configuration](#_8-5-cross-node-storage-configuration).
 
 
 ## 5. Helm install
@@ -371,8 +382,7 @@ depend on a new shim process being created.
 
 Each service exports under its own name
 (`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do
-**not** set a shared `OTEL_SERVICE_NAME`. CubeOps and the lifecycle manager do not
-emit spans.
+**not** set a shared `OTEL_SERVICE_NAME`. CubeOps does not emit spans.
 
 To inspect a trace, look it up in your backend by trace ID or with
 TraceQL, e.g.
@@ -383,6 +393,25 @@ TraceQL, e.g.
 
 For the traced workflows, the span attributes to search on, and how to read stage
 durations, see [Distributed Tracing](../tracing.md).
+
+### 8.5 Cross-node storage configuration
+
+**Cubestor** is enabled by default (local XFS writable layer plus a shared tier), deploying a dedicated metadata Redis, a one-time format Job, and per-node storage workloads backed by the built-in MinIO (suitable for evaluation; if you disable built-in MinIO, configure an external bucket and credentials for Cubestor).
+
+If you only need node-local XFS, disable Cubestor, or switch to JuiceFS instead:
+
+```yaml
+# Disable Cubestor (node-local XFS only)
+cubeCubestor:
+  enabled: false
+
+# Or use JuiceFS (shared FUSE filesystem) instead
+# cubeJuiceFS:
+#   enabled: true
+```
+
+- **External metadata / object store, verification, and production notes**: see [Cubestor Service](../cross-node-snapshot/cubestor.md#kubernetes-deployment) or [JuiceFS Service](../cross-node-snapshot/juicefs.md#kubernetes-helm-deployment) (see [Migration Overview](../cross-node-snapshot/requirements.md) for backend selection).
+- **Enabling or disabling on an existing release**: requires draining compute nodes and setting `lifecycleChangeAck: true` — see [Upgrade · Changing independent storage enablement or configuration](./upgrade.md#changing-independent-storage-enablement-or-configuration).
 
 
 ---

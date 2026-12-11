@@ -982,7 +982,7 @@ func TestBuildExt4StreamingSuccessSkipsPhase1(t *testing.T) {
 		}
 		return os.WriteFile(ext4Path, []byte("streaming"), 0o644)
 	})
-	patches.ApplyFunc(computeFileSHA256, func(path string) (string, int64, error) {
+	patches.ApplyFunc(computeFileSHA256, func(ctx context.Context, path string) (string, int64, error) {
 		return "sha-streaming", 9, nil
 	})
 	patches.ApplyFunc(exportImageRootfs, func(ctx context.Context, source *PreparedSource, destRootfsDir string) error {
@@ -1036,7 +1036,7 @@ func TestBuildExt4StreamingWithPostExport(t *testing.T) {
 		}
 		return os.WriteFile(ext4Path, []byte("streaming-post"), 0o644)
 	})
-	patches.ApplyFunc(computeFileSHA256, func(path string) (string, int64, error) {
+	patches.ApplyFunc(computeFileSHA256, func(ctx context.Context, path string) (string, int64, error) {
 		return "sha-streaming-post", 14, nil
 	})
 	patches.ApplyFunc(exportImageRootfs, func(ctx context.Context, source *PreparedSource, destRootfsDir string) error {
@@ -1106,7 +1106,7 @@ func TestBuildExt4StreamingFailureFallsBackToPhase1(t *testing.T) {
 		}
 		return os.WriteFile(ext4Path, []byte("phase-1"), 0o644)
 	})
-	patches.ApplyFunc(computeFileSHA256, func(path string) (string, int64, error) {
+	patches.ApplyFunc(computeFileSHA256, func(ctx context.Context, path string) (string, int64, error) {
 		return "sha-phase-1", 7, nil
 	})
 

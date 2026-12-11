@@ -42,4 +42,26 @@ static __always_inline void update_metrics(__u32 sandbox_ip, __u64 bytes,
 	}
 }
 
+#ifndef READ_ONCE
+#define READ_ONCE(x) (*(volatile typeof(x) *)&(x))
+#endif
+#ifndef WRITE_ONCE
+#define WRITE_ONCE(x, val) (*(volatile typeof(x) *)&(x) = (val))
+#endif
+
+static __always_inline int redirect_inbound(struct __sk_buff *skb, __u32 ifindex,
+					   struct mvm_meta *meta)
+{
+	__u64 now, last;
+	int ret = bpf_redirect(ifindex, 0);
+
+	if (ret != TC_ACT_REDIRECT || !meta)
+		return ret;
+	now = bpf_ktime_get_ns();
+	last = READ_ONCE(meta->last_active_ns);
+	if (now > last && now - last >= NSEC_PER_SEC)
+		WRITE_ONCE(meta->last_active_ns, now);
+	return ret;
+}
+
 #endif /* __METRICS_H */

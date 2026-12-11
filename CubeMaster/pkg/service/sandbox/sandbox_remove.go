@@ -114,7 +114,7 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 		TaskType:  task.DestroySandbox,
 		Request:   destroyReq,
 	}
-	log.G(ctx).Warnf("async DestroySandbox:%+v", utils.InterfaceToString(req))
+	log.G(ctx).Warnf("async DestroySandbox:%+v", SafePrintDeleteCubeSandboxReq(req))
 	defer func() {
 		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
 			log.G(t.Ctx).WithFields(map[string]interface{}{
@@ -241,40 +241,43 @@ func callCubelet(ctx context.Context, nodeID, callEp string, req *cubebox.Destro
 			return err
 		}
 		if !handled && nodeOK {
-			rsp, err := cubelet.Destroy(ctx, callEp, req)
-			defer func() {
-				if log.IsDebug() {
-					log.G(ctx).Debugf("Destroy_rsp:%+v", utils.InterfaceToString(rsp))
-				}
-			}()
-
-			if err != nil {
-				log.G(ctx).Errorf("Destroy fail:%+v", err)
+			if err := destroyRunningLocked(ctx, callEp, req); err != nil {
 				return err
 			}
-			if rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_Success &&
-				rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_OK {
-				log.G(ctx).Errorf("Destroy error:%+v", rsp)
-				return ret.Err(errorcode.MasterCode(rsp.GetRet().GetRetCode()), rsp.GetRet().GetRetMsg())
-			}
-			// Apply any node-level volume ref-count transitions (1→0) reported by
-			// Cubelet so the volume DB releases the reference held by this node.
-			volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
 		}
-
-		err = localcache.DeleteSandboxProxyMap(ctx, sandboxID)
-		if err != nil {
-			log.G(ctx).Errorf("DeleteSandboxProxyMap:%+v", err)
-			return ret.Errorf(errorcode.ErrorCode_MasterInternalError, "DeleteSandboxProxyMap failed: %s", err.Error())
-		}
-		purgeDeletedSandboxRoute(ctx, sandboxID, authHostIP)
-		localcache.TombstoneSandboxCache(sandboxID)
-		if err := runAfterDestroySandboxSuccessHook(ctx, sandboxID); err != nil {
-			log.G(ctx).Warnf("afterDestroySandboxSuccess hook failed: %v", err)
-		}
-
-		return nil
+		return finishDestroyLocked(ctx, sandboxID, authHostIP)
 	})
+}
+
+func destroyRunningLocked(ctx context.Context, endpoint string, req *cubebox.DestroyCubeSandboxRequest) error {
+	rsp, err := cubelet.Destroy(ctx, endpoint, req)
+	if err != nil {
+		return err
+	}
+	if code := rsp.GetRet().GetRetCode(); code != cubeleterrorcode.ErrorCode_Success && code != cubeleterrorcode.ErrorCode_OK {
+		return ret.Err(errorcode.MasterCode(code), rsp.GetRet().GetRetMsg())
+	}
+	volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
+	return nil
+}
+
+func finishDestroyLocked(ctx context.Context, sandboxID, hostIP string) error {
+	return finishDestroy(ctx, sandboxID, hostIP, false)
+}
+
+func finishDestroy(ctx context.Context, sandboxID, hostIP string, requireHooks bool) error {
+	if err := localcache.DeleteSandboxProxyMap(ctx, sandboxID); err != nil {
+		return ret.Errorf(errorcode.ErrorCode_MasterInternalError, "DeleteSandboxProxyMap failed: %s", err.Error())
+	}
+	purgeDeletedSandboxRoute(ctx, sandboxID, hostIP)
+	localcache.TombstoneSandboxCache(sandboxID)
+	if err := runAfterDestroySandboxSuccessHook(ctx, sandboxID); err != nil {
+		if requireHooks {
+			return err
+		}
+		log.G(ctx).Warnf("afterDestroySandboxSuccess hook failed: %v", err)
+	}
+	return nil
 }
 
 // authoritativeDestroyHost returns the node a delete must contact now.

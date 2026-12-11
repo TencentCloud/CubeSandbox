@@ -47,14 +47,15 @@ func ensureTestMiniredis(t *testing.T) *miniredis.Miniredis {
 	return testMiniredis
 }
 
-func TestSandboxProxyMapMaskRequestHostRoundTrip(t *testing.T) {
-	ensureTestMiniredis(t)
+func TestSandboxProxyMapMetadataRoundTrip(t *testing.T) {
+	mr := ensureTestMiniredis(t)
 
 	cache := &local{}
 	key := "test:sandbox:proxy:sandbox-1"
 	want := &proxytypes.SandboxProxyMap{
 		HostIP:             "10.0.0.1",
 		SandboxIP:          "192.168.0.2",
+		SandboxPort:        "9090",
 		CreatedAt:          "123",
 		AllowPublicTraffic: true,
 		MaskRequestHost:    "localhost:${PORT}",
@@ -66,12 +67,23 @@ func TestSandboxProxyMapMaskRequestHostRoundTrip(t *testing.T) {
 	if err := cache.setByPassProsyToRedis(context.Background(), key, want); err != nil {
 		t.Fatalf("setByPassProsyToRedis failed: %v", err)
 	}
+	if got := mr.HGet(key, "SandboxPort"); got != "" {
+		t.Fatalf("writers must not introduce SandboxPort to older masters: %q", got)
+	}
+	// Keep a pre-existing value readable and intact across route rewrites.
+	mr.HSet(key, "SandboxPort", want.SandboxPort)
+	if err := cache.setByPassProsyToRedis(context.Background(), key, want); err != nil {
+		t.Fatalf("rewrite route: %v", err)
+	}
 	got, err := cache.getByPassProsyFromRedis(context.Background(), key)
 	if err != nil {
 		t.Fatalf("getByPassProsyFromRedis failed: %v", err)
 	}
 	if got.MaskRequestHost != want.MaskRequestHost {
 		t.Fatalf("MaskRequestHost=%q, want %q", got.MaskRequestHost, want.MaskRequestHost)
+	}
+	if got.SandboxPort != want.SandboxPort {
+		t.Fatalf("SandboxPort=%q, want %q", got.SandboxPort, want.SandboxPort)
 	}
 	if len(got.ContainerToHostPorts) != 1 || got.ContainerToHostPorts["3000"] != "23000" {
 		t.Fatalf("unexpected ContainerToHostPorts: %#v", got.ContainerToHostPorts)

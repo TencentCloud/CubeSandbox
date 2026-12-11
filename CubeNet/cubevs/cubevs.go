@@ -49,9 +49,10 @@ type Params struct {
 
 // TAPDevice contains info about a TAP device.
 type TAPDevice struct {
-	IP      net.IP
-	ID      string
-	Ifindex int
+	IP           net.IP
+	ID           string
+	Ifindex      int
+	LastActiveNS uint64
 }
 
 // mvmMetadata is used to retrieve BPF map values.
@@ -68,7 +69,8 @@ type mvmMetadata struct {
 	DNSPolicyFlags uint8
 	Reserved0      [3]uint8
 	PolicyVersion  uint32
-	Reserved       [48]uint8
+	LastActiveNS   uint64
+	Reserved       [40]uint8
 }
 
 // TCDirection is used to specified attach point of a TC filter.

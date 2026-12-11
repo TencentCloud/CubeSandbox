@@ -14,11 +14,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/service"
 )
 
-// Handler holds dependencies for auth HTTP handlers.
-//
-// It is a thin adapter over service.AuthService — it decodes the request,
-// delegates to the service, and serialises the result. Business logic lives
-// in the service layer where it is easy to unit-test.
+// Handler handles auth HTTP requests.
 type Handler struct {
 	svc *service.AuthService
 }
@@ -28,16 +24,14 @@ func NewHandler(svc *service.AuthService) *Handler {
 	return &Handler{svc: svc}
 }
 
-// RegisterPublic installs the auth routes that don't require a valid JWT
-// (login + refresh) on the given router group.
+// RegisterPublic registers login and refresh.
 func (h *Handler) RegisterPublic(r *gin.RouterGroup) {
 	//rate-limit login to protect weak default credentials.
 	r.POST("/auth/login", LoginRateLimit(), h.Login)
 	r.POST("/auth/refresh", h.Refresh)
 }
 
-// RegisterAuthed installs the auth routes that require a valid JWT
-// (session / logout / change-password) on the given router group.
+// RegisterAuthed registers session, logout, and change-password.
 func (h *Handler) RegisterAuthed(r *gin.RouterGroup) {
 	r.GET("/auth/session", h.Session)
 	r.POST("/auth/logout", h.Logout)
@@ -63,8 +57,11 @@ func (h *Handler) Login(c *gin.Context) {
 			httputil.WriteError(c, http.StatusUnauthorized, "invalid credentials")
 			return
 		}
+		if writeClientError(c, err) {
+			return
+		}
 		logging.G(c.Request.Context()).Errorf("login failed: internal error: username=%q client_ip=%s error=%q", req.Username, c.ClientIP(), err.Error())
-		httputil.WriteError(c, http.StatusInternalServerError, err.Error())
+		httputil.WriteInternalError(c)
 		return
 	}
 	httputil.WriteJSON(c, http.StatusOK, model.LoginResponse{
@@ -86,17 +83,13 @@ func (h *Handler) Session(c *gin.Context) {
 }
 
 // Logout handles POST /auth/logout.
-//
-// JWT is stateless; the client discards the token. If we add a Redis
-// blacklist later we'd invalidate the token here.
+// JWT is stateless; the client discards the token.
 func (h *Handler) Logout(c *gin.Context) {
 	httputil.WriteNoContent(c)
 }
 
-// ChangePassword handles POST /auth/change-password.
-//
-// The target username is taken exclusively from the JWT-authenticated request
-// context, never from the request body — to prevent IDOR.
+// ChangePassword changes the authenticated user's password.
+// The username comes from the JWT, not the request body.
 func (h *Handler) ChangePassword(c *gin.Context) {
 	var req model.ChangePasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -110,18 +103,21 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 	case err == nil:
 		logging.G(c.Request.Context()).Infof("password changed: operator=%q result=success", username)
 		httputil.WriteNoContent(c)
+		return
 	case errors.Is(err, service.ErrUnauthenticated):
 		logging.G(c.Request.Context()).Errorf("password change failed: operator=%q result=unauthenticated", username)
 		httputil.WriteError(c, http.StatusUnauthorized, "authentication required")
+		return
 	case errors.Is(err, service.ErrInvalidOldPassword):
 		logging.G(c.Request.Context()).Errorf("password change failed: operator=%q result=invalid_old_password", username)
 		httputil.WriteError(c, http.StatusUnauthorized, "current password is incorrect or user not found")
-	default:
-		logging.G(c.Request.Context()).Errorf("password change failed: operator=%q result=error error=%q", username, err.Error())
-		// Validation errors and DB errors share the 500 path here; finer
-		// mapping can be added by wrapping with sentinel errors if needed.
-		httputil.WriteError(c, http.StatusInternalServerError, err.Error())
+		return
 	}
+	if writeClientError(c, err) {
+		return
+	}
+	logging.G(c.Request.Context()).Errorf("password change failed: operator=%q result=error error=%q", username, err.Error())
+	httputil.WriteInternalError(c)
 }
 
 // Refresh handles POST /auth/refresh.
@@ -137,11 +133,25 @@ func (h *Handler) Refresh(c *gin.Context) {
 			httputil.WriteError(c, http.StatusUnauthorized, "invalid or expired refresh token")
 			return
 		}
-		httputil.WriteError(c, http.StatusInternalServerError, err.Error())
+		if writeClientError(c, err) {
+			return
+		}
+		logging.G(c.Request.Context()).Errorf("token refresh failed: internal error: client_ip=%s error=%q", c.ClientIP(), err.Error())
+		httputil.WriteInternalError(c)
 		return
 	}
 	httputil.WriteJSON(c, http.StatusOK, model.RefreshResponse{
 		AccessToken:  accessToken,
 		RefreshToken: newRefreshToken,
 	})
+}
+
+// writeClientError writes a 4xx service error and reports whether it did.
+func writeClientError(c *gin.Context, err error) bool {
+	var svcErr *service.Error
+	if !errors.As(err, &svcErr) || svcErr.Status < 400 || svcErr.Status >= 500 {
+		return false
+	}
+	httputil.WriteError(c, svcErr.Status, svcErr.Message)
+	return true
 }
