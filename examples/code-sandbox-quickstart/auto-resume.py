@@ -5,7 +5,7 @@
 # Auto-pause / auto-resume TUI demo.
 #
 # Sister demo to pause.py — same five-step storyline, but the pause/resume
-# transitions are driven by the *platform* (cube-proxy + lifecycle manager)
+# transitions are driven by idle timeout and the next authorized request
 # rather than explicit pause()/connect() calls from the SDK.
 #
 # Lifecycle config mirrors the e2b SDK
@@ -139,7 +139,7 @@ def lifecycle_panel():
         f"[{PAL['muted']}]# next request transparently wakes it up[/]\n"
         f"  [{PAL['key']}]timeout[/]     : "
         f"[{PAL['val']}]{IDLE_TIMEOUT_SECONDS}s[/]       "
-        f"[{PAL['muted']}]# idle threshold the sidecar uses[/]"
+        f"[{PAL['muted']}]# seconds without inbound sandbox traffic[/]"
     )
     return Panel(
         body,
@@ -236,10 +236,10 @@ try:
     )
     console.print(
         f"  Sandbox timeout is [{PAL['warn']}]{IDLE_TIMEOUT_SECONDS}s[/]. "
-        f"We will idle past it and let the lifecycle manager step in.\n"
+        "Waiting for the control plane to report paused without sending guest traffic.\n"
     )
 
-    wait_for = IDLE_TIMEOUT_SECONDS + 15
+    wait_for = IDLE_TIMEOUT_SECONDS + 90
     with Progress(
         TextColumn("{task.description}"),
         BarColumn(),
@@ -247,26 +247,16 @@ try:
         transient=False,
     ) as progress:
         task = progress.add_task(
-            f"[{PAL['warn']}]Idle (no SDK calls — platform is in charge)[/]",
-            total=wait_for,
+            f"[{PAL['warn']}]Idle (no guest traffic)[/]", total=wait_for,
         )
-        for _ in range(wait_for):
+        deadline = time.monotonic() + wait_for
+        while fetch_state(sandbox) != "paused":
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Sandbox {sid} did not pause within {wait_for}s")
             time.sleep(1)
             progress.advance(task)
 
-    state_after_idle = fetch_state(sandbox)
-    console.print()
-    console.print(
-        status_panel(
-            state_after_idle,
-            sid,
-            (
-                f"Platform paused the VM after {IDLE_TIMEOUT_SECONDS}s of inactivity"
-                if state_after_idle == "paused"
-                else "Platform did not pause within window — feature may be misconfigured"
-            ),
-        )
-    )
+    console.print(status_panel("paused", sid, "No inbound traffic during the idle window"))
 
     # ── Step 3: Issue a Request — Watch the Platform Resume It ───────────────
 
@@ -336,7 +326,7 @@ try:
     else:
         verdict = (
             f"[{PAL['warn']}]One or more layers diverged after auto-resume — "
-            f"check sidecar / lifecycle config.[/]"
+            f"check the snapshot and resume operation.[/]"
         )
         verdict_border = PAL["border_pause"]
 

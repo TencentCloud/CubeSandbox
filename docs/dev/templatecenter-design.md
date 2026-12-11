@@ -62,9 +62,10 @@ clears it.
 ### 3.2 Build job states
 
 `t_cube_template_image_job.status`: PENDING → RUNNING → BUILT | FAILED.
-Phase (`phase`) tracks the pipeline step (PULLING / BUILDING / UPLOADING /
-DISTRIBUTING). BUILT is terminal for the build itself; the resume pipeline
-(§3.5) then registers the artifact and distributes it.
+Phase (`phase`) tracks the pipeline step (`PULLING` / `UNPACKING` /
+`BUILDING_EXT4` / `DISTRIBUTING` / `CREATING_TEMPLATE` / `READY`). BUILT is
+terminal for the build itself; the resume pipeline (§3.5) then registers the
+artifact and distributes it.
 
 ### 3.3 Error mapping
 
@@ -186,8 +187,11 @@ loopback by default).
 
 ### 7.1 Progress snapshots
 
-Live pull progress goes to Redis; the durable terminal snapshot is flushed
-through the status callback.
+Live pull progress and `BUILDING_EXT4` build-step progress share the Redis live
+snapshot (overlayed onto job queries while `RUNNING`, TTL-refreshed during long
+builds, and cleared before `BUILT` so post-build phases do not show stale step
+data). Durable phase and terminal snapshots are persisted through the status
+callback.
 
 ### 7.2 Stale build detection
 

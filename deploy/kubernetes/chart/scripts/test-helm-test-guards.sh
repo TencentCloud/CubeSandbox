@@ -332,6 +332,7 @@ python_check "$TMP_DIR/control-only.yaml"
 
 render "$TMP_DIR/compute-only.yaml" \
   --set controlPlane.enabled=false \
+  --set cubeCubestor.enabled=false \
   --set externalControlPlane.enabled=true \
   --set-string externalControlPlane.masterEndpoint=http://10.0.0.1:8080 \
   --set-string externalControlPlane.opsEndpoint=http://10.0.0.1:3010 \
@@ -351,20 +352,18 @@ render "$TMP_DIR/disabled.yaml" --set helmTest.enabled=false
 python_check "$TMP_DIR/disabled.yaml"
 
 # The admin token reaches every consumer as an env secretKeyRef, which a running
-# container resolves only at start. Rotating it must therefore move all three
-# pod templates: otherwise the new value is silently unused, or the one pod that
-# restarts first validates a token its peers no longer accept.
-render "$TMP_DIR/admin-token-a.yaml" --set-string lifecycleManager.adminToken=guard-rotation-token-aaa
-render "$TMP_DIR/admin-token-b.yaml" --set-string lifecycleManager.adminToken=guard-rotation-token-bbb
+# container resolves only at start. Rotating it must update both pod templates.
+render "$TMP_DIR/admin-token-a.yaml" --set-string cubeProxy.adminToken=guard-rotation-token-aaa
+render "$TMP_DIR/admin-token-b.yaml" --set-string cubeProxy.adminToken=guard-rotation-token-bbb
 for f in "$TMP_DIR/admin-token-a.yaml" "$TMP_DIR/admin-token-b.yaml"; do
   count="$(grep -c 'checksum/admin-token:' "$f" || true)"
-  if [ "$count" -ne 3 ]; then
-    echo "checksum/admin-token must be on master, proxy and lifecycle-manager (got $count)" >&2
+  if [ "$count" -ne 2 ]; then
+    echo "expected two checksum/admin-token annotations (got $count)" >&2
     exit 1
   fi
   distinct="$(grep 'checksum/admin-token:' "$f" | awk '{print $2}' | sort -u | wc -l | tr -d ' ')"
   if [ "$distinct" -ne 1 ]; then
-    echo "checksum/admin-token differs across the three workloads" >&2
+    echo "checksum/admin-token differs across Master and Proxy" >&2
     exit 1
   fi
 done
@@ -385,16 +384,16 @@ for doc in text.split("\n---\n"):
         sys.exit(f"checksum/admin-token sits outside a Deployment: {sys.argv[1]}")
     if doc.count("checksum/admin-token:") != 1:
         sys.exit(f"checksum/admin-token appears more than once on one workload: {sys.argv[1]}")
-    name = re.search(r"^  name: (.+)$", doc, re.M)
-    carriers.append(name.group(1).strip() if name else "<unnamed>")
-if len(carriers) != 3 or len(set(carriers)) != 3:
-    sys.exit(f"checksum/admin-token must be on master, proxy and lifecycle-manager, got {carriers}")
+    component = re.search(r"^    app.kubernetes.io/component: (.+)$", doc, re.M)
+    carriers.append(component.group(1) if component else "<unlabelled>")
+if sorted(carriers) != ["cube-proxy", "master"]:
+    sys.exit(f"checksum/admin-token must be on Master and Proxy, got {carriers}")
 PY
 done
 sum_a="$(grep -m1 'checksum/admin-token:' "$TMP_DIR/admin-token-a.yaml" | awk '{print $2}')"
 sum_b="$(grep -m1 'checksum/admin-token:' "$TMP_DIR/admin-token-b.yaml" | awk '{print $2}')"
 if [ "$sum_a" = "$sum_b" ]; then
-  echo "checksum/admin-token did not change with lifecycleManager.adminToken" >&2
+  echo "checksum/admin-token did not change with cubeProxy.adminToken" >&2
   exit 1
 fi
-echo "admin token rotation rolls master, proxy and lifecycle-manager"
+echo "admin token rotation rolls Master and Proxy"

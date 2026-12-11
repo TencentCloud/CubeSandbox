@@ -17,6 +17,50 @@ func metaJSON(t *testing.T, meta *SandboxLifecycleMeta) string {
 	return string(b)
 }
 
+func TestNodePolicyBatchOmitsUnmigratedAndWrongRows(t *testing.T) {
+	timeout := 0
+	r := &fakeRedis{hmgetReply: []interface{}{
+		metaJSON(t, &SandboxLifecycleMeta{SandboxID: "s", PolicyID: "p", TimeoutSeconds: &timeout, AutoPause: true}),
+		metaJSON(t, &SandboxLifecycleMeta{SandboxID: "legacy", TimeoutSeconds: &timeout}),
+		metaJSON(t, &SandboxLifecycleMeta{SandboxID: "unrelated", PolicyID: "p2", TimeoutSeconds: &timeout}),
+	}}
+	p := &storeTimeoutProvider{store: NewStore(r)}
+	rows, err := p.LookupIdlePolicies(context.Background(), []string{"s", "legacy", "other"})
+	if err != nil || len(rows) != 1 || rows["s"].OnTimeout != "pause" || rows["s"].PolicyID != "p" || rows["s"].TimeoutSeconds != 0 {
+		t.Fatalf("unexpected node policy result: %+v, %v", rows, err)
+	}
+}
+
+func TestNodePolicyUpgradePreservesDeadline(t *testing.T) {
+	seconds := 30
+	m := &SandboxLifecycleMeta{SandboxID: "s", HostID: "n", InstanceType: "cubebox", TimeoutSeconds: &seconds, CreatedAt: 1000, EndAt: 31000}
+	r := &fakeRedis{hgetReply: metaJSON(t, m)}
+	p := &storeTimeoutProvider{store: NewStore(r)}
+	pol, err := p.UpgradeIdlePolicy(context.Background(), "s")
+	if err != nil || pol.PolicyID == "" || pol.TimeoutSeconds != 30 || pol.OnTimeout != "kill" {
+		t.Fatalf("unexpected migration: %+v %v", pol, err)
+	}
+	calls := r.snapshot()
+	if len(calls) != 2 || calls[0].cmd != "HGET" || calls[1].cmd != "HSET" {
+		t.Fatalf("unexpected migration writes: %+v", calls)
+	}
+	var written SandboxLifecycleMeta
+	if err := json.Unmarshal(calls[1].args[2].([]byte), &written); err != nil || written.CreatedAt != m.CreatedAt || written.EndAt != m.EndAt {
+		t.Fatalf("migration rebased the deadline: %+v %v", written, err)
+	}
+	for _, raw := range []any{nil, "not-json", `{}`, `{"sandbox_id":"s","created_at":1000,"timeout_seconds":0}`} {
+		r := &fakeRedis{hgetReply: raw}
+		_, _ = (&storeTimeoutProvider{store: NewStore(r)}).UpgradeIdlePolicy(context.Background(), "s")
+		if len(r.snapshot()) != 1 {
+			t.Fatal("a missing or malformed row was migrated")
+		}
+		p := &storeTimeoutProvider{store: NewStore(r)}
+		if end, err := p.RefreshTimeout(context.Background(), "s", 10); err == nil || end != 0 || len(r.snapshot()) != 2 {
+			t.Fatalf("timeout refresh must not promote a missing or malformed row: %d %v", end, err)
+		}
+	}
+}
+
 func TestLookupDeadlinesMapsTheThreeStates(t *testing.T) {
 	never := -1
 	finite := 600

@@ -25,6 +25,7 @@ import (
 	jsoniter "github.com/json-iterator/go"
 	commands "github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
@@ -190,6 +191,14 @@ func mergeCreateFromImageCubeNetworkConfigFlags(c *cli.Context, existing *types.
 	allowOut := appendUniqueCIDRs(dedupeCIDRs(c.StringSlice("allow-out-cidr")), extra.allowOut)
 	denyOut := appendUniqueCIDRs(dedupeCIDRs(c.StringSlice("deny-out-cidr")), extra.denyOut)
 	return mergeCubeNetworkConfigValues(existing, hasAllowInternetAccess, allowInternetAccess, allowOut, denyOut), nil
+}
+
+func applyCreateFromImageRuntimeCAFlags(c *cli.Context, req *types.CreateTemplateFromImageReq) {
+	// The CLI always sends explicit values.
+	withCubeCA := c.BoolT("with-cube-ca")
+	req.WithCubeCA = &withCubeCA
+	withCubeCAEnv := c.BoolT("with-cube-ca-env")
+	req.WithCubeCAEnv = &withCubeCAEnv
 }
 
 func applyCreateFromImageIvshmemFlag(c *cli.Context, req *types.CreateTemplateFromImageReq) {
@@ -919,7 +928,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.StringFlag{Name: "writable-layer-size", Usage: "immutable writable layer size, e.g. 20Gi"},
 		cli.StringSliceFlag{Name: "expose-port", Usage: "container port to expose for the template; repeat the flag to specify multiple ports"},
 		cli.StringFlag{Name: "instance-type", Value: "cubebox", Usage: "instance type"},
-		cli.StringFlag{Name: "backend", Usage: "CoW backend for this template and its sandboxes/snapshots (xfs|jfs|s3; jfs keeps volumes and snapshots on the JuiceFS mount; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0); omit to keep the historical xfs path"},
+		cli.StringFlag{Name: "backend", Usage: "CoW backend for this template and its sandboxes/snapshots (xfs|jfs|cubestor|s3; jfs keeps volumes and snapshots on the JuiceFS mount; cubestor uses cubestord local overlays over a shared baseline; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0); omit to keep the historical xfs path"},
 		cli.StringFlag{Name: "network-type", Value: "tap", Usage: "network type"},
 		cli.StringSliceFlag{Name: "node", Usage: "create template only on the specified node id or host ip; repeat to specify multiple nodes"},
 		cli.BoolFlag{Name: "allow-internet-access", Usage: "set allowInternetAccess on the network config for the generated template request"},
@@ -944,6 +953,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.IntFlag{Name: "max-cpu", Usage: "Maximum hotplug vCPU ceiling in millicores (whole vCPUs >= --cpu, e.g. 8000 for 8 cores)"},
 		cli.IntFlag{Name: "max-memory", Usage: "Maximum hotplug memory ceiling in MiB (>= --memory, delta must be a multiple of 128 MiB)"},
 		cli.BoolTFlag{Name: "with-cube-ca", Usage: "bake the CubeEgress root CA at /etc/cube/ca/cube-root-ca.crt into the template rootfs so sandboxes trust CubeEgress's MITM. Pass --with-cube-ca=false to skip (default: true)"},
+		cli.BoolTFlag{Name: "with-cube-ca-env", Usage: "configure application runtime CA defaults when baking the CA; false keeps CA baking without injecting environment variables (default: true)"},
 		cli.BoolFlag{Name: "enable-inject-envd", Usage: "enable cubesandbox-envd injection for this template build"},
 		cli.StringFlag{Name: "envd-path", Usage: "local envd binary path to upload when --enable-inject-envd is set; defaults to the CLI-embedded envd if available"},
 		cli.StringSliceFlag{Name: "kernel-cmdline-append", Usage: "append guest kernel cmdline params; repeat for multiple params; only page_reporting.* and damon_reclaim.* are allowed, e.g. --kernel-cmdline-append page_reporting.page_reporting_order=6 --kernel-cmdline-append damon_reclaim.enabled=Y"},
@@ -997,11 +1007,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 			Qos:                qosConfig,
 			ContainerOverrides: containerOverrides,
 		}
-		// --with-cube-ca defaults true (BoolTFlag). We always materialise
-		// the *bool on the wire so non-CLI callers (HTTP clients, future
-		// SDKs) can still rely on `nil = server-side default`.
-		withCubeCA := c.BoolT("with-cube-ca")
-		req.WithCubeCA = &withCubeCA
+		applyCreateFromImageRuntimeCAFlags(c, req)
 		applyCreateFromImageIvshmemFlag(c, req)
 		applyCreateFromImageCgroupModeFlag(c, req)
 		applyCreateFromImageMaxResourceFlags(c, req)
@@ -1557,14 +1563,17 @@ func printTemplateImageJob(job *types.TemplateImageJobInfo) {
 	log.Printf("phase: %s\n", job.Phase)
 	log.Printf("progress: %d%%\n", job.Progress)
 	if job.PullTotalBytes > 0 {
-		pullLine := fmt.Sprintf("pull: %s/%s", humanBytes(job.PullDownloadedBytes), humanBytes(job.PullTotalBytes))
+		pullLine := fmt.Sprintf("pull: %s/%s", utils.HumanBytes(job.PullDownloadedBytes), utils.HumanBytes(job.PullTotalBytes))
 		if job.PullSpeedBPS > 0 {
-			pullLine += fmt.Sprintf(" %s/s", humanBytes(job.PullSpeedBPS))
+			pullLine += fmt.Sprintf(" %s/s", utils.HumanBytes(job.PullSpeedBPS))
 		}
 		log.Printf("%s\n", pullLine)
 	}
 	if job.PullTotalLayers > 0 {
 		log.Printf("pull_layers: %d/%d\n", job.PullCompletedLayers, job.PullTotalLayers)
+	}
+	if step := job.BuildStepText(); step != "" {
+		log.Printf("build_step: %s\n", step)
 	}
 	log.Printf("distribution: %d/%d ready, %d failed\n", job.ReadyNodeCount, job.ExpectedNodeCount, job.FailedNodeCount)
 	if job.TemplateSpecFingerprint != "" {
@@ -1622,6 +1631,9 @@ func formatTemplateImageJobWatchLine(job *types.TemplateImageJobInfo) string {
 	}
 	parts := []string{formatTemplateImageJobWatchPhase(job)}
 	parts = append(parts, fmt.Sprintf("progress=%d%%", job.Progress))
+	if step := job.BuildStepText(); step != "" {
+		parts = append(parts, "step="+step)
+	}
 	if job.ExpectedNodeCount > 0 || job.ReadyNodeCount > 0 || job.FailedNodeCount > 0 {
 		parts = append(parts, fmt.Sprintf("distribution=%d/%d ready, %d failed", job.ReadyNodeCount, job.ExpectedNodeCount, job.FailedNodeCount))
 	}

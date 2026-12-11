@@ -14,7 +14,7 @@
 # Environment (from .one-click.env):
 #   CUBE_JFS_IMAGE          JuiceFS mount image. Empty selects by MIRROR=cn|int
 #                           (default cube-sandbox-int.tencentcloudcr.com/
-#                           cube-sandbox/juicefs:ce-v1.4.1)
+#                           cube-sandbox/juicefs:ce-v1.4.2)
 #   CUBE_JFS_CONTAINER_NAME container name (default cube-sandbox-jfs)
 #   CUBE_JFS_META_URL       optional metadata engine override. When empty, use
 #                           ONE_CLICK_CONTROL_PLANE_IP on compute nodes or
@@ -47,8 +47,8 @@
 
 set -euo pipefail
 
-JFS_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1"
-JFS_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1"
+JFS_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2"
+JFS_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2"
 if [[ -n "${CUBE_JFS_IMAGE:-}" ]]; then
   JFS_IMAGE="${CUBE_JFS_IMAGE}"
 elif [[ "${MIRROR:-}" == "cn" ]]; then

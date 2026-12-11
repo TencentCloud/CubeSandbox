@@ -740,6 +740,24 @@ func TestParseContainerOverridesProbeTimeoutRejectsInvalid(t *testing.T) {
 	}
 }
 
+func TestCreateFromImageRuntimeCAFlags(t *testing.T) {
+	req := &types.CreateTemplateFromImageReq{}
+	applyCreateFromImageRuntimeCAFlags(newCreateFromImageContext(t, nil), req)
+	if req.WithCubeCA == nil || !*req.WithCubeCA || req.WithCubeCAEnv == nil || !*req.WithCubeCAEnv {
+		t.Fatalf("defaults: ca=%v env=%v", req.WithCubeCA, req.WithCubeCAEnv)
+	}
+	req = &types.CreateTemplateFromImageReq{}
+	applyCreateFromImageRuntimeCAFlags(newCreateFromImageContext(t, []string{"--with-cube-ca-env=false"}), req)
+	if req.WithCubeCA == nil || !*req.WithCubeCA || req.WithCubeCAEnv == nil || *req.WithCubeCAEnv {
+		t.Fatalf("opt-out: ca=%v env=%v", req.WithCubeCA, req.WithCubeCAEnv)
+	}
+	req = &types.CreateTemplateFromImageReq{}
+	applyCreateFromImageRuntimeCAFlags(newCreateFromImageContext(t, []string{"--with-cube-ca=false", "--with-cube-ca-env=false"}), req)
+	if req.WithCubeCA == nil || *req.WithCubeCA || req.WithCubeCAEnv == nil || *req.WithCubeCAEnv {
+		t.Fatalf("both off: ca=%v env=%v", req.WithCubeCA, req.WithCubeCAEnv)
+	}
+}
+
 func TestParseContainerOverridesEnableInjectEnvd(t *testing.T) {
 	ctx := newCreateFromImageContext(t, []string{"--enable-inject-envd"})
 	overrides, err := parseContainerOverrides(ctx)
@@ -906,6 +924,28 @@ func TestFormatTemplateImageJobWatchLineIncludesError(t *testing.T) {
 
 	got := formatTemplateImageJobWatchLine(job)
 	for _, want := range []string{"[3/7] BUILDING_EXT4", "progress=55%", "error=build ext4 failed"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("watch line=%q, want substring %q", got, want)
+		}
+	}
+	if strings.Contains(got, "step=") {
+		t.Fatalf("watch line=%q, unexpected step= when BuildStep is empty", got)
+	}
+}
+
+func TestFormatTemplateImageJobWatchLineIncludesBuildStep(t *testing.T) {
+	job := &types.TemplateImageJobInfo{
+		Status:         "RUNNING",
+		Phase:          "BUILDING_EXT4",
+		Progress:       40,
+		BuildStep:      "apply",
+		BuildStepUnit:  "layers",
+		BuildStepDone:  12,
+		BuildStepTotal: 40,
+	}
+
+	got := formatTemplateImageJobWatchLine(job)
+	for _, want := range []string{"[3/7] BUILDING_EXT4", "progress=40%", "step=apply 12/40 layers (30%)"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("watch line=%q, want substring %q", got, want)
 		}

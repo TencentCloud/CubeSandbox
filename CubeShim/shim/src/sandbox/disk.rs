@@ -20,6 +20,8 @@ pub struct Disk {
     pub size: u64,
     #[serde(default)]
     pub fs_quota: u64,
+    #[serde(default)]
+    pub need_resize: bool,
     pub rate_limiter_config: Option<RateLimiterConfig>,
 }
 
@@ -90,5 +92,22 @@ impl Disk {
             return vec!["barrier=0".to_string()];
         }
         vec![]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_json_deserializes_need_resize_flag() {
+        let raw = r#"[
+            {"path":"/dev/vda","source_dir":"disk","fs_type":"ext4","size":4294967296,"fs_quota":4299161600,"need_resize":true},
+            {"path":"/dev/vdb","source_dir":"data","fs_type":"ext4","size":1073741824}
+        ]"#;
+        let disks: Vec<Disk> = serde_json::from_str(raw).expect("deserialize cube.disk JSON");
+        assert_eq!(disks.len(), 2);
+        assert!(disks[0].need_resize);
+        assert!(!disks[1].need_resize);
     }
 }

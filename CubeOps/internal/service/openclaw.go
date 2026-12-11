@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -679,30 +680,52 @@ type SettingStore interface {
 	GetSetting(ctx context.Context, key string) (string, error)
 }
 
+// ErrLLMAPIKeyNotConfigured means no API key is set.
+// A read failure is a different error.
+var ErrLLMAPIKeyNotConfigured = errors.New("LLM API key is not configured. Configure it on the AgentHub settings page first")
+
 // ResolveLLMConfig reads LLM settings from the store
 // (matching old Rust resolve_llm_config).
 func ResolveLLMConfig(ctx context.Context, s SettingStore) (*LLMConfig, error) {
-	provider, _ := s.GetSetting(ctx, "llm_provider")
+	provider, err := s.GetSetting(ctx, "llm_provider")
+	if err != nil {
+		return nil, fmt.Errorf("read llm_provider: %w", err)
+	}
 	provider = normalizeLLMProvider(provider)
 
-	baseURL, _ := s.GetSetting(ctx, "llm_base_url")
+	baseURL, err := s.GetSetting(ctx, "llm_base_url")
+	if err != nil {
+		return nil, fmt.Errorf("read llm_base_url: %w", err)
+	}
 	baseURL = normalizeLLMBaseURL(baseURL)
 
-	model, _ := s.GetSetting(ctx, "llm_model")
+	model, err := s.GetSetting(ctx, "llm_model")
+	if err != nil {
+		return nil, fmt.Errorf("read llm_model: %w", err)
+	}
 	model = normalizeLLMModel(model)
 
-	credentialMode, _ := s.GetSetting(ctx, "llm_credential_mode")
+	credentialMode, err := s.GetSetting(ctx, "llm_credential_mode")
+	if err != nil {
+		return nil, fmt.Errorf("read llm_credential_mode: %w", err)
+	}
 	credentialMode = normalizeLLMCredentialMode(credentialMode)
 
 	// Read API key (try llm_api_key first, then deepseek_api_key).
 	// Matches old CubeAPI resolve_llm_config.
-	apiKey, _ := s.GetSetting(ctx, "llm_api_key")
+	apiKey, err := s.GetSetting(ctx, "llm_api_key")
+	if err != nil {
+		return nil, fmt.Errorf("read llm_api_key: %w", err)
+	}
 	if apiKey == "" {
-		apiKey, _ = s.GetSetting(ctx, "deepseek_api_key")
+		apiKey, err = s.GetSetting(ctx, "deepseek_api_key")
+		if err != nil {
+			return nil, fmt.Errorf("read deepseek_api_key: %w", err)
+		}
 	}
 	apiKey = DecryptSetting(apiKey)
 	if apiKey == "" {
-		return nil, fmt.Errorf("LLM API key is not configured. Configure it on the AgentHub settings page first")
+		return nil, ErrLLMAPIKeyNotConfigured
 	}
 
 	return &LLMConfig{

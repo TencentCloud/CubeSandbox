@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/utils/clock"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
@@ -231,6 +232,7 @@ func init() {
 			restarts.Recover()
 			restarts.startStatusReporter()
 			restarts.startStabilizer()
+			s.startIdleObserver(ic.Context)
 
 			go func() {
 				CubeLog.Info("Start subscribing containerd event")
@@ -265,6 +267,7 @@ type service struct {
 	numaNodeIndex         uint32
 	sandboxLifecycleLocks *utils.ResourceLocks
 	restarts              *restartMgr
+	idle                  *idleObserver
 
 	otherRuntime *ociRuntime
 
@@ -283,10 +286,40 @@ func (s *service) Register(server *grpc.Server) error {
 	return nil
 }
 
+func cloneRunReqForLog(req *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSandboxRequest {
+	if req == nil {
+		return nil
+	}
+	cloned, _ := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
+	return cloned
+}
+
+func redactRunReqForDebug(req *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSandboxRequest {
+	tmpReq := cloneRunReqForLog(req)
+	if tmpReq == nil {
+		return nil
+	}
+	cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
+	return tmpReq
+}
+
+func redactDestroyRequest(req *cubebox.DestroyCubeSandboxRequest) *cubebox.DestroyCubeSandboxRequest {
+	if req == nil {
+		return nil
+	}
+	cloned, _ := proto.Clone(req).(*cubebox.DestroyCubeSandboxRequest)
+	if cloned == nil {
+		return nil
+	}
+	cubebox.RedactPluginVolumeAnnotations(cloned.Annotations)
+	return cloned
+}
+
 func safePrint(req *cubebox.RunCubeSandboxRequest) string {
-	tmpReq := &cubebox.RunCubeSandboxRequest{}
-	body, _ := jsoniter.Marshal(req)
-	jsoniter.Unmarshal(body, tmpReq)
+	tmpReq := cloneRunReqForLog(req)
+	if tmpReq == nil {
+		return utils.InterfaceToString(req)
+	}
 	for _, c := range tmpReq.GetContainers() {
 		c.Envs = []*cubebox.KeyValue{
 			{
@@ -300,8 +333,17 @@ func safePrint(req *cubebox.RunCubeSandboxRequest) string {
 		tmpReq.Annotations[constants.MasterAnnotationsNetWork] = "*"
 		tmpReq.Annotations[constants.MasterAnnotationsFSQos] = "*"
 		tmpReq.Annotations[constants.MasterAnnotationsUserData] = "*"
+		cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
 	}
 
+	return utils.InterfaceToString(tmpReq)
+}
+
+func safePrintDebug(req *cubebox.RunCubeSandboxRequest) string {
+	tmpReq := redactRunReqForDebug(req)
+	if tmpReq == nil {
+		return utils.InterfaceToString(req)
+	}
 	return utils.InterfaceToString(tmpReq)
 }
 
@@ -409,6 +451,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
 	}
+	pauseEnvdHash := takePauseEnvdInitHash(req)
 	// Serialize Create-from-pause with Pause/Destroy (same per-sandbox lock).
 	if sid := resumeFromPauseSandboxID(req); sid != "" {
 		lockCtx, lockSpan := telemetry.Start(ctx, telemetry.SpanCreateLock,
@@ -445,9 +488,10 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 
 	start := time.Now()
 	createInfo = &workflow.CreateContext{
-		ReqInfo:      req,
-		Failover:     true,
-		SnapshotMode: mode,
+		ReqInfo:           req,
+		Failover:          true,
+		SnapshotMode:      mode,
+		PauseEnvdInitHash: pauseEnvdHash,
 	}
 	ctx = setDefaultContext(ctx, req, createInfo)
 
@@ -466,7 +510,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
 	if log.IsDebug() {
-		log.G(ctx).Debugf("RunCubeSandboxRequest:%s", utils.InterfaceToString(req))
+		log.G(ctx).Debugf("RunCubeSandboxRequest:%s", safePrintDebug(req))
 	} else {
 		log.G(ctx).Errorf("RunCubeSandboxRequest:%s", safePrint(req))
 	}
@@ -612,6 +656,15 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		} else if ret.IsSuccessCode(rsp.Ret.RetCode) {
 			s.restarts.Start(createInfo.SandboxID, req)
 		}
+	}
+	if s.idle != nil && ret.IsSuccessCode(rsp.Ret.RetCode) && createInfo.SandboxID != "" {
+		if sb, err := s.cubeboxMgr.cubeboxManger.Get(ctx, createInfo.SandboxID); err == nil && sb != nil {
+			s.idle.ArmFromAnnotations(sb, req.GetAnnotations())
+		}
+	}
+	if constants.IsCubeRuntime(ctx) && ret.IsSuccessCode(rsp.Ret.RetCode) {
+		sourceID, _ := createInfo.GetSnapshotTemplateID()
+		s.sampleCreateTrainingPagemap(ctx, createInfo.SandboxID, sourceID)
 	}
 	return rsp, nil
 }
@@ -823,7 +876,7 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 		"cubeboxID": req.SandboxID,
 		"step":      "cubeboxDestroy",
 	})
-	log.G(ctx).Errorf("DestroyCubeSandboxRequest:%+v", req)
+	log.G(ctx).Errorf("DestroyCubeSandboxRequest:%+v", redactDestroyRequest(req))
 
 	defer func() {
 		if !ret.IsSuccessCode(rsp.Ret.RetCode) {
@@ -950,6 +1003,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 				rsp.Ret.RetMsg = destroyErr.Error()
 				rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 			} else {
+				if s.idle != nil {
+					s.idle.Disarm(sb)
+				}
 				rsp.Ret.RetMsg = "success"
 				rsp.Ret.RetCode = errorcode.ErrorCode_Success
 			}
@@ -961,10 +1017,12 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	// Pause keep-tombstone / tombstone delete still owns the pause snap.
 	pauseSnapToGC := ""
 	abortedPauseSnapToGC := ""
+	restoreBaseToDetach := ""
 	if getErr == nil {
 		pauseSnapToGC = pauseSnapIDToGCOnDestroy(req, sb)
 		if sb != nil && !isPauseKeepTombstone(req) && !isPauseDeleteTombstone(req) {
 			abortedPauseSnapToGC = abortedPauseSnapshotID(sb)
+			restoreBaseToDetach = sb.RestoreBaseID()
 		}
 	}
 
@@ -982,13 +1040,27 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 			rsp.Ret.RetMsg = getErr.Error()
 			return rsp, nil
 		}
+		var tombstoneSnapID, tombstoneBackend string
+		if sb != nil {
+			tombstoneSnapID = stampedPauseSnapshotID(sb)
+			tombstoneBackend, _ = storageBackendFromAnnotations(req.GetAnnotations())
+			if b := pauseCatalogBackend(sb); b != "" {
+				tombstoneBackend = b
+			}
+		}
 		_ = runc.Clean(ctx, req.SandboxID)
 		if delErr := s.cubeboxMgr.cubeboxManger.Delete(ctx, &cubes.DeleteOption{CubeboxID: req.SandboxID}); delErr != nil {
 			rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 			rsp.Ret.RetMsg = delErr.Error()
 			return rsp, nil
 		}
+		if s.idle != nil && sb != nil {
+			s.idle.Disarm(sb)
+		}
 		s.cubeboxMgr.advancePausedTombstoneEpochIfTracked(req.SandboxID)
+		if tombstoneSnapID != "" {
+			s.detachPausedTombstoneMemoryAsync(ctx, tombstoneBackend, tombstoneSnapID, req.SandboxID)
+		}
 		rsp.Ret.RetCode = errorcode.ErrorCode_Success
 		rsp.Ret.RetMsg = "success"
 		return rsp, nil
@@ -997,6 +1069,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	err, _ := ret.FromError(s.engine.Destroy(ctx, destroyInfo))
 	rsp.Ret.RetMsg = err.Message()
 	rsp.Ret.RetCode = err.Code()
+	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && s.idle != nil && sb != nil {
+		s.idle.Disarm(sb)
+	}
 	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && isPauseKeepTombstone(req) {
 		// Storage CDP required UserMarkDeletedTime during Destroy; clear it now so
 		// the PAUSED CubeBox tombstone is not treated as user-deleted by GC/List.
@@ -1008,7 +1083,7 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 			_ = s.cubeboxMgr.cubeboxManger.SyncByID(ctx, req.SandboxID)
 		}
 	}
-	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && (pauseSnapToGC != "" || abortedPauseSnapToGC != "") {
+	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && (pauseSnapToGC != "" || abortedPauseSnapToGC != "" || restoreBaseToDetach != "") {
 		backend, _ := storageBackendFromAnnotations(req.GetAnnotations())
 		if sb != nil {
 			if b := pauseCatalogBackend(sb); b != "" {
@@ -1023,6 +1098,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 				clearAbortedPauseSnapshotStamp(sb)
 				_ = s.cubeboxMgr.cubeboxManger.SyncByID(ctx, req.SandboxID)
 			}
+		}
+		if restoreBaseToDetach != "" && restoreBaseToDetach != pauseSnapToGC {
+			s.bestEffortDetachSnapshotMemory(ctx, backend, restoreBaseToDetach, req.SandboxID)
 		}
 	}
 	return rsp, nil
@@ -1257,6 +1335,9 @@ func toGRPCCubeBox(box *cubeboxstore.CubeBox, opt *cubebox.ListCubeSandboxOption
 		CreatedAt:    box.CreatedAt,
 		Labels:       maps.Clone(box.Labels),
 		NumaNode:     box.NumaNode,
+	}
+	if box.IP != "" && cb.Labels != nil && cb.Labels["cube.master.resume.request_id"] != "" {
+		cb.Labels["cube.cubelet.sandbox_ip"] = box.IP
 	}
 
 	if status := box.MainStatus(); status != nil {

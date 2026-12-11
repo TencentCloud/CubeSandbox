@@ -20,6 +20,7 @@
 - **Linux 内核版本 ≥ 5.4**（`uname -r`）
 - 有 **root 权限**
 - 可访问互联网（用于下载发布包、拉取 Docker 镜像）
+- **一键安装的生命周期配置：** 选择与发布包匹配的 CubeProxy 镜像，在控制主机的 `/etc/cubesandbox/lifecycle` 下准备仅 root 可读的 `cubemaster.env` 和 `cube-proxy.env`（全新单机安装未预置时安装器会自动生成）。路由缓存管理凭据仅由 Proxy 和 Master 持有。格式与权限见相应版本的[一键部署说明](https://github.com/tencentcloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md)。
 
 ::: warning ARM64（aarch64）主机
 本快速开始通过 **PVM** 在普通云服务器上启用 KVM，而 PVM 宿主机内核**仅支持 x86_64**（发布附件为 `*.x86_64.rpm` / `*_amd64.deb`）。PVM **不支持** ARM64。

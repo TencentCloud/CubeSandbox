@@ -22,6 +22,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
@@ -38,6 +39,14 @@ const commitSandboxRPCTimeout = 5 * time.Minute
 // cleanupTemplateRPCTimeout bounds the best-effort cleanup RPC used when the
 // commit job rolls back after a partial success.
 const cleanupTemplateRPCTimeout = 1 * time.Minute
+
+// Bounds for waiting on cubestor's asynchronous publish before marking a
+// committed template READY. Vars so tests can shorten them.
+var (
+	cubestorCommitPublishTimeout      = 5 * time.Minute
+	cubestorCommitPublishWaitStep     = 30 * time.Second
+	cubestorCommitPublishPollInterval = 1 * time.Second
+)
 
 // JobPhaseSnapshotting / JobPhaseRegistering are declared with the rest of
 // the JobPhase* set in template_image.go; they are referenced here without
@@ -146,6 +155,7 @@ func SubmitTemplateCommit(ctx context.Context, requestID, sandboxID, nodeID, nod
 			retryOfJobID = latestJob.JobID
 		}
 		record := newCommitTemplateImageJobRecord(jobID, requestID, templateID, nodeID, nodeIP, createReq, requestSnapshot, attemptNo, retryOfJobID)
+		record.SandboxID = sandboxID
 		if createErr := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).Create(record).Error; createErr != nil {
 			// Concurrent writer may have inserted the same (request_id, COMMIT)
 			// tuple between our lookup and create. Fall back to idempotent reuse.
@@ -319,6 +329,7 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		"progress": 10,
 	})
 
+	commitBackend := storageBackendFromCreate(createReq)
 	commitCtx, commitCancel := context.WithTimeout(snapshotCtx, commitSandboxRPCTimeout)
 	defer commitCancel()
 	commitRsp, err := cubelet.CommitSandbox(commitCtx, cubelet.GetCubeletAddr(nodeIP), &cubeboxv1.CommitSandboxRequest{
@@ -326,7 +337,7 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		SandboxID:   sandboxID,
 		TemplateID:  templateID,
 		SnapshotDir: createReq.SnapshotDir,
-		Backend:     storageBackendFromCreate(createReq),
+		Backend:     commitBackend,
 	})
 	commitCancel()
 	if err != nil {
@@ -406,7 +417,7 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		cleanupRsp, cleanupErr := cubelet.CleanupTemplate(rpcCtx, cubelet.GetCubeletAddr(nodeIP), &cubeboxv1.CleanupTemplateRequest{
 			RequestID:  uuid.NewString(),
 			TemplateID: templateID,
-			Backend:    pinnedCleanupBackend(storageBackendFromCreate(createReq)),
+			Backend:    pinnedCleanupBackend(commitBackend),
 		})
 		rpcCancel()
 		// A business Ret failure flags the span but is not folded into cause.
@@ -435,6 +446,13 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		}
 		invalidateTemplateCaches(templateID)
 		jobErr = cause
+	}
+
+	if constants.IsCubestorBackend(commitBackend) {
+		if err := waitForCubestorTemplatePublish(registerCtx, nodeIP, templateID); err != nil {
+			cleanupOnFailure(err)
+			return
+		}
 	}
 
 	if err := createDefinition(registerCtx, templateID, storedReq, createReq.InstanceType, constants.GetAppSnapshotVersion(createReq.Annotations)); err != nil {
@@ -491,6 +509,84 @@ func max(a, b int32) int32 {
 		return a
 	}
 	return b
+}
+
+// waitForCubestorTemplatePublish blocks until the origin node finishes
+// publishing a committed cubestor template into the shared tier. Because
+// sharedJFSTemplate skips per-node locality checks for cubestor, announcing
+// READY before sync completes would allow peers to read an unpublished or
+// stale template image.
+func waitForCubestorTemplatePublish(ctx context.Context, nodeIP, templateID string) error {
+	deadline := time.Now().Add(cubestorCommitPublishTimeout)
+	var lastState, lastMsg string
+	var lastErr error
+
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			if lastErr != nil {
+				return fmt.Errorf("timed out waiting for cubestor template %s publish (last_error=%v)", templateID, lastErr)
+			}
+			return fmt.Errorf("timed out waiting for cubestor template %s publish (last_state=%q msg=%q)", templateID, lastState, lastMsg)
+		}
+
+		waitStep := cubestorCommitPublishWaitStep
+		if waitStep <= 0 || waitStep > remaining {
+			waitStep = remaining
+		}
+		rpcTimeout := waitStep + 10*time.Second
+		if rpcTimeout > remaining+time.Second {
+			rpcTimeout = remaining + time.Second
+		}
+
+		rpcCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+		st, err := cubelet.SnapshotStatus(rpcCtx, cubelet.GetCubeletAddr(nodeIP), &snapshotv1.StatusRequest{
+			RequestId:   uuid.NewString(),
+			SnapshotId:  templateID,
+			Backend:     constants.SnapshotBackendCubestor,
+			WaitReadyMs: int32(waitStep.Milliseconds()),
+		})
+		cancel()
+
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			lastErr = err
+		} else if st != nil {
+			lastErr = nil
+			lastState = strings.ToLower(strings.TrimSpace(st.GetState()))
+			lastMsg = strings.TrimSpace(st.GetMessage())
+			if st.GetRemoteReady() || lastState == constants.RemoteStatusReady {
+				return nil
+			}
+			if lastState == constants.RemoteStatusFailed {
+				if lastMsg == "" {
+					lastMsg = "unknown publish error"
+				}
+				return fmt.Errorf("cubestor publish failed for template %s: %s", templateID, lastMsg)
+			}
+		}
+
+		remaining = time.Until(deadline)
+		if remaining <= 0 {
+			continue
+		}
+		sleepDur := cubestorCommitPublishPollInterval
+		if sleepDur <= 0 {
+			sleepDur = 100 * time.Millisecond
+		}
+		if sleepDur > remaining {
+			sleepDur = remaining
+		}
+		timer := time.NewTimer(sleepDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // buildCommitFailureMessage produces a never-empty error message for the failure

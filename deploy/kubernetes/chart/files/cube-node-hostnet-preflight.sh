@@ -47,6 +47,23 @@ check_juicefs_existing_release() {
   [[ "${CUBE_JUICEFS_LIFECYCLE_CHANGE_ACK:-false}" == true ]] || fail 'enabling or disabling JuiceFS requires draining every compute node and setting cubeJuiceFS.lifecycleChangeAck: true'
 }
 
+check_cubestor_existing_release() {
+  local ns="$1" desired raw live
+  desired="$(normalize_bool "${CUBE_CUBESTOR_DESIRED_ENABLED:-false}")"
+  raw="$(kubectl "${kubectl_opts[@]}" -n "${ns}" get configmap "${CUBE_NODE_TEMPLATE_NAME}" \
+    --ignore-not-found -o 'go-template={{.metadata.name}}:{{if index .data "cubestor-enabled"}}{{index .data "cubestor-enabled"}}{{else}}false{{end}}')" \
+    || fail 'cannot check the current Cubestor lifecycle'
+  if [[ "${CUBE_RELEASE_IS_INSTALL:-false}" == true || -z "${raw}" ]]; then
+    return 0
+  fi
+  live="$(normalize_bool "${raw##*:}")"
+  if [[ "${live}" == "${desired}" ]]; then
+    return 0
+  fi
+  [[ "${CUBE_ROLLOUT_ALL_NODES:-false}" == true ]] || fail 'enabling or disabling Cubestor requires a full nodeRollout (nodeRollout.enabled=true and no node filters)'
+  [[ "${CUBE_CUBESTOR_LIFECYCLE_CHANGE_ACK:-false}" == true ]] || fail 'enabling or disabling Cubestor requires draining every compute node. To turn Cubestor on, set cubeCubestor.lifecycleChangeAck: true; to keep it off, set cubeCubestor.enabled: false.'
+}
+
 check_legacy_workloads() {
   local ns="$1" ack="$2" live daemonsets pods
   local instance="app.kubernetes.io/instance=${CUBE_RELEASE_INSTANCE}"
@@ -95,6 +112,7 @@ main() {
   check_legacy_workloads "${ns}" "${ack}"
   check_network_mode "${ns}" "$(normalize_bool "${CUBE_NODE_HOST_NETWORK:-false}")"
   check_juicefs_existing_release "${ns}"
+  check_cubestor_existing_release "${ns}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

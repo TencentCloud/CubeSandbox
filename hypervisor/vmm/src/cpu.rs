@@ -686,16 +686,19 @@ impl VcpuState {
     fn signal_thread(&self) {
         if let Some(handle) = self.handle.as_ref() {
             loop {
-                unsafe {
-                    libc::pthread_kill(handle.as_pthread_t() as _, SIGRTMIN());
-                }
-                if self.vcpu_run_interrupted.load(Ordering::SeqCst) {
+                if self.vcpu_run_interrupted.load(Ordering::SeqCst) || handle.is_finished() {
                     break;
-                } else {
-                    // This is more effective than thread::yield_now() at
-                    // avoiding a priority inversion with the vCPU thread
-                    thread::sleep(std::time::Duration::from_millis(1));
                 }
+                let ret = unsafe { libc::pthread_kill(handle.as_pthread_t() as _, SIGRTMIN()) };
+                if ret == libc::ESRCH
+                    || self.vcpu_run_interrupted.load(Ordering::SeqCst)
+                    || handle.is_finished()
+                {
+                    break;
+                }
+                // This is more effective than thread::yield_now() at
+                // avoiding a priority inversion with the vCPU thread
+                thread::sleep(std::time::Duration::from_millis(1));
             }
         }
     }
@@ -984,6 +987,7 @@ impl CpuManager {
         let vcpu_run_interrupted = self.vcpu_states[usize::from(vcpu_id)]
             .vcpu_run_interrupted
             .clone();
+        vcpu_run_interrupted.store(false, Ordering::SeqCst);
         let panic_vcpu_run_interrupted = vcpu_run_interrupted.clone();
 
         // Prepare the CPU set the current vCPU is expected to run onto.
@@ -1179,6 +1183,7 @@ impl CpuManager {
                                 break;
                             }
                         }
+                        vcpu_run_interrupted.store(true, Ordering::SeqCst);
                     })
                     .or_else(|_| {
                         panic_vcpu_run_interrupted.store(true, Ordering::SeqCst);
@@ -1258,8 +1263,10 @@ impl CpuManager {
         state.join_thread()?;
         state.handle = None;
 
-        // Once the thread has exited, clear the "kill" so that it can reused
+        // Once the thread has exited, clear the "kill" and
+        // "vcpu_run_interrupted" flags so that the slot can be reused.
         state.kill.store(false, Ordering::SeqCst);
+        state.vcpu_run_interrupted.store(false, Ordering::SeqCst);
 
         Ok(())
     }
@@ -3023,5 +3030,38 @@ mod tests {
         // all, so it must never retry.
         let other = hypervisor::HypervisorCpuError::RunVcpu(anyhow::anyhow!("unrelated"));
         assert!(!should_retry_without_pmu(&other));
+    }
+}
+
+#[cfg(test)]
+mod vcpu_state_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn test_signal_thread_returns_when_thread_exited_without_flag() {
+        let handle = thread::spawn(|| {});
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(handle.is_finished());
+
+        let mut state = VcpuState {
+            handle: Some(handle),
+            ..Default::default()
+        };
+        assert!(!state.vcpu_run_interrupted.load(Ordering::SeqCst));
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            state.signal_thread();
+            state.join_thread().unwrap();
+            tx.send(()).unwrap();
+        });
+
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("signal_thread() hung on an already-exited thread");
     }
 }

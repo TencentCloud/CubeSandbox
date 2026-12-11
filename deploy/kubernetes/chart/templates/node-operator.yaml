@@ -47,11 +47,12 @@ data:
     {{- if not (or (hasPrefix "http://" $master) (hasPrefix "https://" $master)) }}
     {{- $master = printf "http://%s" $master }}
     {{- end }}
-    {{ dict "workloads" $workloads "serviceName" $headless "computeNodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "releaseRevision" .Release.Revision "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tkePodNetwork) "upgradeStrategy" $sts.upgradeStrategy "rollout" (include "cube.nodeRollout" . | fromJson) "opsEndpoint" (include "cube.opsEndpointHTTP" .) "masterEndpoint" $master | toJson }}
+    {{ dict "workloads" $workloads "serviceName" $headless "computeNodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "releaseRevision" .Release.Revision "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tkePodNetwork) "upgradeStrategy" $sts.upgradeStrategy "rollout" (include "cube.nodeRollout" . | fromJson) "opsEndpoint" (include "cube.opsEndpointHTTP" .) "masterEndpoint" $master "pvmKernelPattern" .Values.bootstrap.pvmHostKernel.desiredKernelPattern | toJson }}
   juicefs-enabled: {{ include "cube.juicefsEnabled" . | quote }}
+  cubestor-enabled: {{ include "cube.cubestorEnabled" . | quote }}
   {{- range $workload := $workloads }}
   template-{{ $workload.name }}.yaml: |
-{{ include (index (dict "cube-node" "cube.nodePodTemplate" "cube-node-pvm" "cube.workload.pvm" "cube-node-bootstrap" "cube.workload.bootstrap" "cube-node-installer" "cube.workload.installer" "cube-juicefs" "cube.workload.juicefs" "node-otelcol" "cube.nodeOtelcol.pod") $workload.name) $ }}
+{{ include (index (dict "cube-node" "cube.nodePodTemplate" "cube-node-pvm" "cube.workload.pvm" "cube-node-bootstrap" "cube.workload.bootstrap" "cube-node-installer" "cube.workload.installer" "cube-juicefs" "cube.workload.juicefs" "cube-cubestor" "cube.workload.cubestor" "node-otelcol" "cube.nodeOtelcol.pod") $workload.name) $ }}
   {{- end }}
   {{- if .Values.observability.enabled }}
   config-node-otelcol.yaml: |

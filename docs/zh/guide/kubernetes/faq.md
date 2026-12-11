@@ -108,7 +108,7 @@ kubectl -n cube-system logs <test-pod-name>
 
 1. 同一节点打两枚独立 label：`cube-control=true` 与 `cube-node=true`（不要用同一个 key 覆盖写）
 2. 叠加 `values-single-node.yaml`，让控制面 / 计算面都容忍两把角色污点
-3. 需要 PVM 时再加 `allow-pvm-bootstrap=true`
+3. 需要 PVM 时，与 `cube-node=true` 一起打上 `allow-pvm-bootstrap=true`
 
 扩容纯计算节点时只打 `cube-node` + `compute` 污点，**不要**打 `cube-control`。步骤见 [Helm 安装 · 单节点](./install.md#42-单节点试用一台机器既做控制面又做计算面)。
 
@@ -145,9 +145,9 @@ kubectl uncordon <node>
 
 ## 控制面 / 数据库
 
-### CLM 故障切换后沙箱为什么会多一次 pause/resume
+### 为什么沙箱超过预计空闲期限仍在运行？
 
-这是预期行为，且只发生一次，不是循环。新 leader 接管时（副本故障，或滚动升级中的 leader 切换）会重新核对每个沙箱的状态，记录不一致时按安全的一侧记为 `paused`。这只是记录层面的修正，不会向 VM 发 pause，下次请求会照常 auto-resume。代价是最多一次额外的 auto-resume；反过来，把实际已停止的沙箱记成 `running`，会让流量打到已停机的 VM。
+`endAt` 只是预计时刻，不是硬性截止时间。转发到沙箱映射端口的入站 TCP 流量会持续续期空闲计时，活跃沙箱可以一直运行到 `endAt` 之后。若未传 `timeout` 且集群 `default_timeout_insec <= 0`，或设置了 `timeout=-1`（`NEVER_TIMEOUT`），沙箱永不超时。详见[沙箱生命周期](../lifecycle.md)。
 
 ### cube-master 报连不上 MySQL
 
@@ -310,6 +310,20 @@ kubectl exec -n cube-system <cube-node-pod> -- cubecli ls
 
 配置示例见 [Helm 安装 · 计算节点数据盘](./install.md#_8-2-计算节点数据盘配置)。
 
+### 为什么给运行中的计算节点补打 `allow-pvm-bootstrap=true` 后没有安装 PVM？
+
+这是为了防止误打标签导致运行中的业务节点意外重启。对于已在运行的计算节点，直接补打该标签不会触发装核或重启：
+
+- **误打标签**：直接移除即可，运行中的节点和沙箱不受影响（后续 `helm upgrade` / `helm test` 也会恢复正常）：
+
+  ```bash
+  kubectl label node <node> cube.tencent.com/allow-pvm-bootstrap-
+  ```
+
+- **新节点分两步打了标签**：如果是刚加入集群、尚未跑沙箱的新节点先打了 `cube-node=true` 再补 `allow-pvm-bootstrap=true`，先移除 `cube-node` 标签等计算组件下线后，再用一条命令同时打上两个标签即可。
+
+- **确需将该节点改为 PVM**：不同模式的模板所用内核不同，不支持原地切换。请先将节点上的沙箱迁移走并按[升级 · 下线计算节点](./upgrade.md#下线计算节点)流程下线，重装系统后同时打上 `cube-node=true` 与 `allow-pvm-bootstrap=true` 重新加入集群，走 PVM bootstrap 初始化。
+
 ### 怎么关掉某台节点的 PVM？
 
 **去掉该节点的 label**：
@@ -448,7 +462,7 @@ PVC/PV 是否删除取决于实际 StorageClass 的 `reclaimPolicy`（TKE 的 `c
 
 ```bash
 ONE_CLICK_ARCH=arm64 \
-PUSH=1 REGISTRY=<your-registry> IMAGE_TAG=v0.8.0 \
+PUSH=1 REGISTRY=<your-registry> IMAGE_TAG=v0.9.0 \
 ./deploy/kubernetes/images/build-cube-images.sh
 ```
 

@@ -962,3 +962,46 @@ func TestRollbackSandboxToSnapshotAcceptsLegacyEmptyMode(t *testing.T) {
 		t.Fatalf("legacy empty mode must be treated as full, got %v", err)
 	}
 }
+
+func TestAttachSnapshotRuntimeBindingFinalizesReplacedTombstone(t *testing.T) {
+	db := snapshotReservationTestDB(t)
+	ctx := context.Background()
+
+	if err := db.Create(&models.SnapshotRecord{SnapshotID: "snap-old", Status: StatusDeleted}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&models.SnapshotRecord{SnapshotID: "snap-new", Status: StatusReady}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	var finalized []string
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(maybeFinalizeTombstone, func(_ context.Context, snapshotID string) {
+		finalized = append(finalized, snapshotID)
+	})
+
+	if err := AttachSnapshotRuntimeBinding(ctx, SnapshotRuntimeRefInfo{
+		SnapshotID: "snap-old",
+		SandboxID:  "sb-rb-1",
+		NodeID:     "node-a",
+		NodeIP:     "10.0.0.1",
+	}, "created"); err != nil {
+		t.Fatalf("initial attach failed: %v", err)
+	}
+	if len(finalized) != 0 {
+		t.Fatalf("initial attach must not finalize anything, got %v", finalized)
+	}
+
+	if err := AttachSnapshotRuntimeBinding(ctx, SnapshotRuntimeRefInfo{
+		SnapshotID: "snap-new",
+		SandboxID:  "sb-rb-1",
+		NodeID:     "node-a",
+		NodeIP:     "10.0.0.1",
+	}, "rollback"); err != nil {
+		t.Fatalf("rollback attach failed: %v", err)
+	}
+	if len(finalized) != 1 || finalized[0] != "snap-old" {
+		t.Fatalf("finalized = %v, want [snap-old]", finalized)
+	}
+}

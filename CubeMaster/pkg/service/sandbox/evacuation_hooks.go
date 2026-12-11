@@ -22,3 +22,15 @@ var evacuationSnapshotHooks EvacuationSnapshotHooks
 func SetEvacuationSnapshotHooks(h EvacuationSnapshotHooks) {
 	evacuationSnapshotHooks = h
 }
+
+// sandboxOpInProgress reports a pending or running job that still mutates
+// this sandbox, including snapshot, rollback, and commit. templatecenter
+// installs it. Nil means the check is unavailable, which unit tests rely on.
+// Pause, resume, and delete are not jobs; they hold the sandbox lock, and
+// attach takes that lock with FailFast.
+var sandboxOpInProgress func(ctx context.Context, sandboxID string) (bool, error)
+
+// SetSandboxOpInProgress installs the active sandbox-job lookup.
+func SetSandboxOpInProgress(fn func(ctx context.Context, sandboxID string) (bool, error)) {
+	sandboxOpInProgress = fn
+}

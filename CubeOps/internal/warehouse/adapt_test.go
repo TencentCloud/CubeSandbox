@@ -16,6 +16,39 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore/memory"
 )
 
+func TestAdapterPutOptionsByObjectPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		key         string
+		ifNotExists bool
+		cancellable bool
+	}{
+		{"component blob", ObjectKey(ArchAMD64, ComponentShim, "v1"), true, true},
+		{"temporary upload", UploadObjectKey("11111111-1111-1111-1111-111111111111"), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &putOptionsRecorder{Store: memory.New(blobstore.Config{})}
+			if _, err := Adapt(recorder).Put(t.Context(), tc.key, bytes.NewReader([]byte("archive")), "application/gzip"); err != nil {
+				t.Fatal(err)
+			}
+			if got := recorder.options; got.IfNotExists != tc.ifNotExists || got.CancelWithContext != tc.cancellable {
+				t.Fatalf("Put options: IfNotExists=%v CancelWithContext=%v, want %v and %v",
+					got.IfNotExists, got.CancelWithContext, tc.ifNotExists, tc.cancellable)
+			}
+		})
+	}
+}
+
+type putOptionsRecorder struct {
+	blobstore.Store
+	options blobstore.PutOptions
+}
+
+func (s *putOptionsRecorder) Put(ctx context.Context, key string, r io.Reader, opts blobstore.PutOptions) (blobstore.ObjectInfo, error) {
+	s.options = opts
+	return s.Store.Put(ctx, key, r, opts)
+}
+
 func TestAdapterPutAlreadyExistsHashesEmptyDigest(t *testing.T) {
 	ctx := context.Background()
 	inner := memory.New(blobstore.Config{})

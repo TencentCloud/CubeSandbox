@@ -1,4 +1,4 @@
-IMAGE_TAG           ?= v0.8.0
+IMAGE_TAG           ?= v0.9.0
 IMAGE_LOCAL         := cube-proxy
 
 # Base OpenResty image; overridable for private mirrors / pinned digests.
@@ -41,38 +41,8 @@ test:
 	bash tests/test_start.sh
 	bash tests/test_admin_access_log.sh
 	bash tests/test_lua_syntax.sh
-	@set -e; if command -v lua >/dev/null 2>&1; then \
-		lua tests/redis_iresty_session_test.lua; \
-		lua tests/redis_iresty_sentinel_test.lua; \
-		lua tests/redis_cluster_test.lua; \
-		lua tests/backend_cache_test.lua; \
-		lua tests/sandbox_backend_cache_test.lua; \
-		lua tests/sandbox_route_lookup_test.lua; \
-		lua tests/sandbox_backend_route_cache_test.lua; \
-		lua tests/sandbox_state_test.lua; \
-		lua tests/request_host_test.lua; \
-		lua tests/rewrite_phase_route_test.lua; \
-		lua tests/path_rewrite_phase_route_test.lua; \
-		lua tests/activity_test.lua; \
-		lua tests/metrics_test.lua; \
-	elif command -v luajit >/dev/null 2>&1; then \
-		luajit tests/redis_iresty_session_test.lua; \
-		luajit tests/redis_iresty_sentinel_test.lua; \
-		luajit tests/redis_cluster_test.lua; \
-		luajit tests/backend_cache_test.lua; \
-		luajit tests/sandbox_backend_cache_test.lua; \
-		luajit tests/sandbox_route_lookup_test.lua; \
-		luajit tests/sandbox_backend_route_cache_test.lua; \
-		luajit tests/sandbox_state_test.lua; \
-		luajit tests/request_host_test.lua; \
-		luajit tests/rewrite_phase_route_test.lua; \
-		luajit tests/path_rewrite_phase_route_test.lua; \
-		luajit tests/activity_test.lua; \
-		luajit tests/metrics_test.lua; \
-	else \
-		echo "lua or luajit is required: redis_iresty_session_test.lua redis_iresty_sentinel_test.lua redis_cluster_test.lua backend_cache_test.lua sandbox_backend_cache_test.lua sandbox_route_lookup_test.lua sandbox_backend_route_cache_test.lua sandbox_state_test.lua request_host_test.lua rewrite_phase_route_test.lua path_rewrite_phase_route_test.lua activity_test.lua metrics_test.lua" >&2; \
-		exit 1; \
-	fi
+	@set -e; runner=$$(command -v lua || command -v luajit) || { echo 'lua or luajit is required' >&2; exit 1; }; \
+	for test in tests/*_test.lua; do "$$runner" "$$test"; done
 
 # Push the architecture-specific image to all registries.
 # Run `make push` on an amd64 host, then again on an arm64 host, then

@@ -7,7 +7,7 @@
 - **存量集群拆除**：请勿用该部署器新建集群。通过 `./terraform/tencentcloud/destroy.sh` 拆除存量集群的能力**在 v1.0.0 之后仍可使用**——请保留最后一个包含 `deploy/one-click/terraform/tencentcloud/` 的发布包（如 v0.9.x），并妥善保存本地 `terraform.tfstate`、`.env` 及腾讯云凭证，直至所有云资源销毁完成。
 :::
 
-本指南介绍如何使用发布包中自带的 Terraform 部署器，在腾讯云上一键拉起一个**集群版** Cube Sandbox：托管的 TKE 控制面运行 `cube-master` / `cube-api` / `cube-ops` / `cube-proxy` / `cube-lifecycle-manager` / `cube-webui`，后端使用云数据库 MySQL + Redis，并配备一个或多个 CVM PVM 计算节点。一台跳板机（SSH 端口为 `443`）作为构建主机和私有 VPC 的堡垒机。
+本指南介绍如何使用发布包中自带的 Terraform 部署器，在腾讯云上一键拉起一个**集群版** Cube Sandbox：托管的 TKE 控制面运行 `cube-master` / `cube-api` / `cube-ops` / `cube-proxy` / `cube-webui`，后端使用云数据库 MySQL + Redis，并配备一个或多个 CVM PVM 计算节点。一台跳板机（SSH 端口为 `443`）作为构建主机和私有 VPC 的堡垒机。
 
 ::: tip 网络加固
 集群版的网络加固由**腾讯云安全组**完成：部署器按角色创建 **4 个独立安全组**（跳板机 / 计算节点 / TKE Pod / CLB），各自按最小权限放行（如对公网仅放行必要的入口，计算节点与 TKE 节点无任何公网入站），计算节点不分配公网 IP。**默认采用内网模式**（`TENCENTCLOUD_ENABLE_PUBLIC_NETWORK='false'`）：WebUI / cube-api / cube-proxy 三个用户侧服务关联**内网 CLB**，仅 VPC 内部（经跳板机 / VPN）可访问，不对公网暴露；如需公网访问，须显式设置 `TENCENTCLOUD_ENABLE_PUBLIC_NETWORK='true'` 切换为公网 CLB。如需进一步收紧，可在[腾讯云安全组控制台](https://console.cloud.tencent.com/vpc/securitygroup)按需对上述各个安全组（`cubesandbox-sg-jumpserver` / `cubesandbox-sg-compute` / `cubesandbox-sg-tke-pod` / `cubesandbox-sg-clb`）分别调整入站 / 出站规则。**当开启公网模式时**，请额外参阅[公网服务加固建议](#公网服务加固建议)。
@@ -41,7 +41,6 @@
   │  │  network runtime │       │  cube-api (×1)          │
   │  │  CubeEgress      │       │  cube-ops (×1)          │
   │  └──────────────────┘       │  cube-proxy (×1)        │
-  │                             │  cube-lifecycle-manager │
   │                             │  cube-webui (×1)        │
   │                             └───┬─────────────┬────────┘
   │                                 │             │         │
@@ -64,7 +63,7 @@
 |------|------|------|
 | 跳板机 | CVM（公网 IP，SSH 443） | 构建镜像（TCR 模式）、作为私有 VPC 的堡垒机 |
 | 负载均衡 | CLB（内网/公网） | 前置 `cube-api` / `cube-proxy` / `cube-webui`，默认内网模式，用户流量入口 |
-| 控制面 | TKE 托管集群 | 运行 `cube-master` / `cube-api` / `cube-ops` / `cube-proxy` / `cube-lifecycle-manager` / `cube-webui` |
+| 控制面 | TKE 托管集群 | 运行 `cube-master` / `cube-api` / `cube-ops` / `cube-proxy` / `cube-webui` |
 | 计算节点 | CVM PVM | 运行带内嵌 network runtime 的 `Cubelet` 与 `CubeEgress`，**实际承载沙箱** |
 | 数据库 | 云数据库 MySQL 8.0 + Redis 7.0 | 仅 VPC 内网访问，不开公网 |
 | 共享存储 | CFS（通用标准型 NFS，**可选**） | `USE_CFS=true` 且 cubemaster 多副本时，ReadWriteMany 共享 `/data/CubeMaster/storage` |
@@ -81,24 +80,30 @@
 
 ## 默认部署模式
 
-与 `env.example` / `variables.tf` 一致，**默认是公网镜像 + 以单副本为主的控制面 + 无 CFS 的 POC 配置**：
+默认 POC 配置使用已有镜像仓库，控制面以单副本为主且不创建 CFS。请将 `TENCENTCLOUD_CUBEMASTER_IMAGE`、`TENCENTCLOUD_CUBEPROXY_IMAGE` 设为与计算节点发布包配套的镜像（建议固定 digest）。部署器不会假定旧公网镜像支持新的生命周期鉴权接口。
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `TENCENTCLOUD_USE_TCR` | `false` | 不创建 TCR；使用公网预置镜像，不在跳板机构建 |
 | `TENCENTCLOUD_USE_CFS` | `false` | 不创建 CFS；cubemaster 使用 Pod 本地存储 |
-| `TENCENTCLOUD_CUBEMASTER_REPLICAS` 等 | `1` | 控制面组件默认单副本；cube-ops 与 cube-lifecycle-manager 为两个副本 |
+| `TENCENTCLOUD_CUBEMASTER_REPLICAS` 等 | `1` | 控制面组件默认单副本；cube-ops 为两个副本 |
 | `TENCENTCLOUD_COMPUTE_NODE_COUNT` | `2` | PVM 计算节点 |
 | `TENCENTCLOUD_TKE_NODE_COUNT` | `2` | TKE worker（`worker_config.count`） |
 | `TENCENTCLOUD_ENABLE_PUBLIC_NETWORK` | `false` | cube-api / cube-proxy / cube-webui 使用 VPC 内网 CLB |
 
 **高级模式：**
 
-- `TENCENTCLOUD_USE_TCR=true`：创建 TCR，在跳板机构建并推送六个组件镜像。
+- `TENCENTCLOUD_USE_TCR=true`：创建 TCR，在跳板机构建并推送组件镜像。
 - `TENCENTCLOUD_USE_CFS=true` 且 `TENCENTCLOUD_CUBEMASTER_REPLICAS>1`：创建 CFS，cubemaster 多副本共享存储。
 - `TENCENTCLOUD_CUBE_PROXY_REPLICAS>1`：让 cube-proxy 以多副本方式运行，并复用同一个 CLB 对外服务。
 
-`cube-proxy` 支持**多副本**。默认仍为单副本（`TENCENTCLOUD_CUBE_PROXY_REPLICAS=1`），适合小规模部署；当代理流量增长时，可以按需调高。每个 cube-proxy 副本都会把自己的 admin endpoint 注册到 Redis，独立的 `cube-lifecycle-manager` 从 Redis 注册表发现副本并协调自动暂停 / 自动恢复，因此无需静态配置副本列表。
+CubeMaster 通过 Redis 注册表发现 CubeProxy 副本以清理路由缓存，副本注册不代表沙箱活动。
+
+**启动工作负载前必须准备生命周期凭据。** 在 `cubesandbox` 命名空间准备 `cubemaster-idle` 与 `cube-proxy-idle` Secret，两端配置相同的 `CUBE_PROXY_ADMIN_TOKEN`（清理路由缓存）。不得将这些凭据写入 Terraform state、共享 `.env` 或 cloud-init。`create.sh` 如因缺少凭据停止，按发布包 `env.example` 的说明准备完毕后再运行。
+
+升级现有集群需安排维护窗口，先停止旧服务受理新操作并排空在途操作。定向 apply 不会移除已退役的资源，请针对原 Terraform state 审查完整 plan。`create.sh` 继续前会确认原 state 不再跟踪旧 Deployment、Service 和 Secret，且 `cubesandbox` 命名空间中不再有旧 Deployment、ReplicaSet 或 Pod。这是只读检查，不会代删资源；读不到 API 时会停止升级。仅缩容到零或手工确认不能替代排空后移除旧资源。回退要求见[沙箱生命周期](./lifecycle.md)。
+
+**已有安装目录的计算 CVM：** 重跑 Terraform 前，请先在该节点手动完成迁移。只有暂停写入与入口唤醒、核实全群旧执行方已排空后，才能仅为该 CVM 上本次安装器调用设置 `ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED=1`。Terraform 不传递这项确认；不要写入共享 `.env`，也不要设成自动化流程的默认值。新建 CVM 无需此步骤。
 
 ## 默认配置创建的资源明细
 
@@ -282,7 +287,7 @@ export TENCENTCLOUD_SECRET_KEY="your-secret-key"
 2. 如不存在则在 `terraform/tencentcloud/.ssh/` 下生成 SSH 密钥对。
 3. 在跳板机上用内置 `mkcert` 生成 cube-proxy 的 TLS 证书（`cube.app` / `*.cube.app`），下载到 `terraform/tencentcloud/cubeproxy-certs/` 供 Secret 挂载。
 4. **默认模式**（`USE_TCR=false`）：拉取公网预置镜像，部署 TKE 插件与 CVM 计算节点（默认 2 台）。
-5. **TCR 模式**（`USE_TCR=true`）：创建 TCR，在跳板机构建并推送六个组件镜像，再部署 TKE 与计算节点。
+5. **TCR 模式**（`USE_TCR=true`）：创建 TCR，在跳板机构建并推送组件镜像，再部署 TKE 与计算节点。
 
 ## 配置
 
@@ -296,10 +301,10 @@ export TENCENTCLOUD_COMPUTE_DATA_DISK_SIZE=200        # 每个计算节点的 CB
 export TENCENTCLOUD_CUBELET_NODE_STATUS_UPDATE_FREQUENCY=1s
 export TENCENTCLOUD_TKE_NODE_COUNT=2                 # TKE worker 节点数（运行控制面 Pod）
 export TENCENTCLOUD_COMPUTE_INSTANCE_TYPE=SA9.MEDIUM8
-export TENCENTCLOUD_USE_TCR=false                    # 默认：公网预置镜像
+export TENCENTCLOUD_USE_TCR=false                    # 使用已构建镜像
 export TENCENTCLOUD_USE_CFS=false                    # 默认：无 CFS
-export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.8.0
-export TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS=2
+export TENCENTCLOUD_CUBEMASTER_IMAGE='<仓库>/cube-master@<已核验的digest>'
+export TENCENTCLOUD_CUBEPROXY_IMAGE='<仓库>/cube-proxy@<已核验的digest>'
 ```
 
 ### 常用变量
@@ -327,18 +332,10 @@ export TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS=2
 | `TENCENTCLOUD_CUBEMASTER_REPLICAS` | `1` | cube-master 副本数 |
 | `TENCENTCLOUD_CUBE_API_REPLICAS` | `1` | cube-api 副本数 |
 | `TENCENTCLOUD_CUBE_OPS_REPLICAS` | `2` | cube-ops 副本数。默认栈不带对象存储，组件仓库保持禁用，给 cube-ops 接上 COS（或其他 S3）后才可用（见[组件多版本](/zh/guide/component-multiversion)）。cube-webui 的 `/opsapi/` 与 `/cubeapi/v1/` 会转发到该集群内服务 |
-| `TENCENTCLOUD_CUBE_PROXY_REPLICAS` | `1` | cube-proxy 副本数。支持设置为大于 `1`；每个副本都会注册到 Redis，供 cube-lifecycle-manager 发现 |
-| `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS` | `2` | cube-lifecycle-manager 副本数。默认双副本主备（需开启选主）。降到 `1` 时必须同时把 `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_ELECTION_ENABLED` 设为 `false` |
+| `TENCENTCLOUD_CUBE_PROXY_REPLICAS` | `1` | cube-proxy 副本数 |
+| `TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT` | `8082` | 每个 Proxy Pod 上供 CubeMaster 清除路由缓存的端口，不要经公网 CLB 暴露。唤醒请求方向相反，目标是 Master Service 的 `8089` 端口。 |
 | `TENCENTCLOUD_CUBE_WEBUI_REPLICAS` | `1` | cube-webui 副本数 |
-| `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DEFAULT_IDLE_TIMEOUT` | `5m` | lifecycle metadata 未指定 `TimeoutSeconds` 时使用的默认空闲超时 |
-| `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_HEARTBEAT_TTL` | `15s` | cube-proxy Redis 注册心跳的过期时间 |
-| `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DISCOVERY_REFRESH` | `3s` | cube-lifecycle-manager 扫描 Redis 注册表的间隔 |
-| `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_ELECTION_ENABLED` | `true` | 用 Redis 租约以主备方式运行 cube-lifecycle-manager。要求 `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS` >= 2 |
-| `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_LEASE_TTL` | `10s` | cube-lifecycle-manager 选主租约 TTL |
-| `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RENEW_INTERVAL` | `3s` | leader 续约间隔。必须小于租约 TTL 的一半 |
-| `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL` | `1s` | 备副本重试抢租约的间隔。必须大于 0 且小于租约 TTL |
-| `TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS` | `5000` | cube-proxy 注册心跳间隔（毫秒） |
-| `TENCENTCLOUD_CUBE_ADMIN_TOKEN` | 空 | cube-lifecycle-manager 调用 cube-proxy `/admin/*` 接口时使用的共享 token。留空则自动生成；自定义值至少 16 个字符 |
+| `TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT` | `false` | 允许 cube-api 在 `GET /sandboxes/{id}/exposed-ports/{port}`（SDK `get_exposed_port_endpoint`）中返回沙箱的 `nodeIP:hostPort`，基于母机端口映射的[沙箱间互访](/zh/guide/sandbox-to-sandbox)需要它。为 `false` 时该查询返回 403。只隐藏地址，不是安全边界（见[网络加固](/zh/guide/network-hardening)） |
 | `TENCENTCLOUD_ENABLE_PUBLIC_NETWORK` | `false` | cube-api / cube-proxy / cube-webui 的网络暴露模式。**默认 `false`**：关联内网 CLB，仅 VPC 内网（经跳板机 / VPN）可访问；设为 `true` 则关联公网 CLB，对公网开放，安全组同步放行 `0.0.0.0/0`。cube-master 始终为内网 CLB，不受此开关影响。开启公网前请阅读[公网服务加固建议](#公网服务加固建议) |
 
 ### 非交互 / CI 运行
@@ -369,7 +366,7 @@ export TENCENTCLOUD_BUILD_IMAGES=0        # TCR 模式下复用已推送的镜�
 | 计算节点（PVM） | `SA9.MEDIUM8` | 4C8G + 200GB 数据盘 | 2 台 |
 | TKE Worker | `SA9.LARGE8` | 4C8G | 2 台（`worker_config.count`） |
 | 跳板机 | `SA9.MEDIUM4` | 2C4G | 1 台 |
-| 控制面 Pod | — | cubemaster / cube-api / cube-ops / cube-proxy / cube-lifecycle-manager / cube-webui 各 1 副本 | 运行在 TKE worker 上 |
+| 控制面 Pod | — | cubemaster / cube-api / cube-proxy / cube-webui 各 1 副本，cube-ops 为 2 副本 | 运行在 TKE worker 上 |
 
 ::: warning
 默认配置仅适合功能验证和小规模评估。大规模生产环境使用时，**必须调整计算节点和 TKE 节点的规格与数量**，否则会遇到 CPU/内存不足、Pod 调度失败、沙箱创建超时等问题。
@@ -416,7 +413,7 @@ export TF_VAR_compute_data_disk_size=1000
 
 ### 调整 TKE Worker 节点
 
-TKE Worker 运行 cube-master、cube-api、cube-ops、cube-proxy、cube-lifecycle-manager、cube-webui 等控制面 Pod。大规模场景下控制面的请求量和调度压力会增大，需要更多资源。
+TKE Worker 运行 cube-master、cube-api、cube-ops、cube-proxy、cube-webui 等控制面 Pod。大规模场景下控制面的请求量和调度压力会增大，需要更多资源。
 
 | 环境变量 | 说明 |
 |---------|------|

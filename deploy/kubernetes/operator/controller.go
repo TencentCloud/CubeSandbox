@@ -46,6 +46,8 @@ type controller struct {
 	templateName    string
 	upgradeActive   bool
 	rolloutWarning  string
+	pvmGateSeen     map[string]bool
+	pvmGateWarnings map[string]bool
 	restartRequests chan restartRequest
 }
 
@@ -63,6 +65,7 @@ type settings struct {
 	UpgradeStrategy       upgradeStrategyConfig `json:"upgradeStrategy"`
 	OpsEndpoint           string                `json:"opsEndpoint"`
 	MasterEndpoint        string                `json:"masterEndpoint"`
+	PVMKernelPattern      string                `json:"pvmKernelPattern"`
 	strategy              upgradeStrategy
 }
 
@@ -264,6 +267,8 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		}
 	}
 	sort.Slice(nodes.Items, func(left, right int) bool { return nodes.Items[left].Name < nodes.Items[right].Name })
+	c.beginPVMGatePass()
+	defer c.finishPVMGatePass()
 	warming := 0
 	for index := range nodes.Items {
 		node := &nodes.Items[index]
@@ -386,7 +391,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		if (needsSlot && !canStart) || (!wasStable && !firstBoot && lastReady != desiredHash) {
 			continue
 		}
-		prepared, err := c.prepull(ctx, current, desired, pull, options.PrepullTimeoutSeconds, options.ReleaseRevision)
+		prepared, err := c.prepull(ctx, current, desired, pull, options.PrepullTimeoutSeconds, options.ReleaseRevision, storagePullTargets(live, desiredStorage))
 		if err != nil {
 			log.Printf("pre-pull for %s: %v", node.Name, err)
 		}
@@ -455,7 +460,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			return err
 		}
 	}
-	return errors.Join(reconcileErr, c.gcCollectorConfigs(ctx, config, existing.Items))
+	return errors.Join(reconcileErr, c.gcCollectorConfigs(ctx, config, existing.Items), c.gcCubestorConfigs(ctx, config, options, existing.Items))
 }
 
 func (c *controller) applyNodeUpgrade(ctx context.Context, current, desired *apps.StatefulSet, live nodeSets, storage []*apps.StatefulSet) error {

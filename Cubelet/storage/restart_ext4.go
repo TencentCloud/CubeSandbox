@@ -56,6 +56,9 @@ func (l *local) repairRetainedRootfs(ctx context.Context, sandboxID string) erro
 	if info == nil {
 		return nil
 	}
+	if err := l.resolveDynamicVolumePaths(ctx, info); err != nil {
+		return fmt.Errorf("restart repair rootfs %s: %w", sandboxID, err)
+	}
 	targets, err := retainedRootfsTargets(sandboxID, info.Volumes)
 	if err != nil {
 		return err

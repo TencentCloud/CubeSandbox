@@ -5,10 +5,16 @@
 package cube
 
 import (
+	"context"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 )
 
 func TestMergeEgressRulesPrependsRequestRulesAndKeepsSameNamedTemplateRules(t *testing.T) {
@@ -288,5 +294,105 @@ func TestApplyTemplateToContainerSecurityContext(t *testing.T) {
 				t.Fatalf("security context = %+v, want %+v", ctr.SecurityContext, tt.want)
 			}
 		})
+	}
+}
+
+func TestDealCubeboxCreateReqWithTemplateRejectsUnsupportedRootfsSize(t *testing.T) {
+	t.Run("non-cubebox instance type", func(t *testing.T) {
+		req := &types.CreateCubeSandboxReq{
+			InstanceType: "other",
+			RootfsSize:   "20Gi",
+		}
+		err := dealCubeboxCreateReqWithTemplate(context.Background(), req)
+		if err == nil || !strings.Contains(err.Error(), "TemplateCenter") {
+			t.Fatalf("expected TemplateCenter rejection error, got %v", err)
+		}
+	})
+
+	t.Run("EnableAGSColdStartSwitch without templateID", func(t *testing.T) {
+		cfg := config.GetConfig()
+		orig := cfg.Common.EnableAGSColdStartSwitch
+		cfg.Common.EnableAGSColdStartSwitch = true
+		defer func() { cfg.Common.EnableAGSColdStartSwitch = orig }()
+
+		req := &types.CreateCubeSandboxReq{
+			InstanceType: "cubebox",
+			RootfsSize:   "20Gi",
+		}
+		err := dealCubeboxCreateReqWithTemplate(context.Background(), req)
+		if err == nil || !strings.Contains(err.Error(), "TemplateCenter") {
+			t.Fatalf("expected TemplateCenter rejection error, got %v", err)
+		}
+	})
+
+	t.Run("local config non-v2 path", func(t *testing.T) {
+		req := &types.CreateCubeSandboxReq{
+			InstanceType: "cubebox",
+			Annotations: map[string]string{
+				constants.CubeAnnotationAppSnapshotTemplateID: "legacy-tpl",
+				constants.CubeAnnotationAppSnapshotVersion:    "v1",
+			},
+			RootfsSize: "20Gi",
+		}
+		err := dealCubeboxCreateReqWithTemplate(context.Background(), req)
+		if err == nil || !strings.Contains(err.Error(), "TemplateCenter") {
+			t.Fatalf("expected TemplateCenter rejection error, got %v", err)
+		}
+	})
+
+	t.Run("v2 path fails fast on invalid rootfsSize before template lookup", func(t *testing.T) {
+		req := &types.CreateCubeSandboxReq{
+			InstanceType: "cubebox",
+			Annotations: map[string]string{
+				constants.CubeAnnotationAppSnapshotTemplateID: "tpl-never-queried",
+				constants.CubeAnnotationAppSnapshotVersion:    templatecenter.DefaultTemplateVersion,
+			},
+			RootfsSize: "2Pi",
+		}
+		err := dealCubeboxCreateReqWithTemplate(context.Background(), req)
+		if err == nil || !strings.Contains(err.Error(), "1Pi") {
+			t.Fatalf("expected fail-fast ParseRootfsSize error (>1Pi), got %v", err)
+		}
+	})
+}
+
+func TestEffectiveCreateStorageBackendIgnoresClientOverrideForS3Guard(t *testing.T) {
+	s3Template := &types.CreateCubeSandboxReq{
+		Backend: constants.SnapshotBackendS3,
+		Volumes: []*types.Volume{{
+			Name: "cube_rootfs_rw",
+			VolumeSource: &types.VolumeSource{
+				EmptyDir: &types.EmptyDirVolumeSource{Medium: 0, SizeLimit: "2Gi"},
+			},
+		}},
+	}
+	// Even if a client supplies backend="xfs", the template's persisted s3 backend
+	// must win so S3 rootfs resize cannot be bypassed.
+	if got := effectiveCreateStorageBackend(s3Template); got != constants.SnapshotBackendS3 {
+		t.Fatalf("effectiveCreateStorageBackend(s3Template) = %q, want s3", got)
+	}
+	if _, err := sandbox.ResolveRootfsResizePlan(s3Template, "4Gi", 0, effectiveCreateStorageBackend(s3Template)); err == nil || !strings.Contains(err.Error(), "s3") {
+		t.Fatalf("expected s3 resize rejection, got %v", err)
+	}
+
+	s3AnnotatedTemplate := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			constants.CubeAnnotationStorageBackend: constants.SnapshotBackendS3,
+		},
+	}
+	if got := effectiveCreateStorageBackend(s3AnnotatedTemplate); got != constants.SnapshotBackendS3 {
+		t.Fatalf("effectiveCreateStorageBackend(s3AnnotatedTemplate) = %q, want s3", got)
+	}
+
+	xfsTemplate := &types.CreateCubeSandboxReq{
+		Backend: constants.SnapshotBackendXFS,
+		Volumes: s3Template.Volumes,
+	}
+	if got := effectiveCreateStorageBackend(xfsTemplate); got != constants.SnapshotBackendXFS {
+		t.Fatalf("effectiveCreateStorageBackend(xfsTemplate) = %q, want xfs", got)
+	}
+	plan, err := sandbox.ResolveRootfsResizePlan(xfsTemplate, "4Gi", 0, effectiveCreateStorageBackend(xfsTemplate))
+	if err != nil || !plan.NeedsResize() {
+		t.Fatalf("expected xfs template resize plan, got plan=%+v err=%v", plan, err)
 	}
 }

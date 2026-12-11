@@ -6,14 +6,28 @@ package templatecenter
 
 import (
 	"context"
+	"errors"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
+	"gorm.io/gorm"
 )
 
 type evacuationSnapshotHooks struct{}
 
 func init() {
 	sandbox.SetEvacuationSnapshotHooks(evacuationSnapshotHooks{})
+	sandbox.SetSandboxOpInProgress(sandboxOpInProgress)
+}
+
+func sandboxOpInProgress(ctx context.Context, sandboxID string) (bool, error) {
+	_, err := getActiveSandboxJobBySandboxID(ctx, sandboxID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (evacuationSnapshotHooks) Reserve(ctx context.Context, snapshotID, sandboxID, nodeID, nodeIP string) error {

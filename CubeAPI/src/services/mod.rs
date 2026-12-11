@@ -353,7 +353,8 @@ impl AppServices {
                 cubemaster.clone(),
                 config.instance_type.clone(),
                 config.sandbox_domain.clone(),
-            ),
+            )
+            .with_allow_get_host_port(config.allow_get_host_port),
             snapshots: snapshots::SnapshotService::new(
                 cubemaster.clone(),
                 config.instance_type.clone(),

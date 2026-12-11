@@ -179,7 +179,8 @@ def _train_source_locked(args, execute, node_lock):
     registry = registry_path(args.registry_root)
     result = dict(source_id=args.source_id, status='FAILED', training_dir=None, manifest_path=None)
     try:
-        if train.K.read_text().strip():
+        collector = getattr(args, 'collector', 'pagemap')
+        if collector == 'perf' and train.K.read_text().strip():
             return dict(result, status='BUSY', warning='node has existing kprobes')
         live_pids = train.vms()
         origin = train.active_snapshot_origin(args, live_pids)
@@ -191,11 +192,11 @@ def _train_source_locked(args, execute, node_lock):
         if not args.runtime_binary or any(train.sha(p) != args.runtime_sha256 for p in args.runtime_binary):
             raise ValueError('runtime identity mismatch')
         if platform.release() != args.expected_kernel:
-            raise ValueError('kernel differs from configured probe ABI')
+            raise ValueError('kernel differs from the configured training kernel')
         binding = dict(source_id=args.source_id, source_fingerprint=source, source_sha256=source_sha,
             kernel=args.expected_kernel, host_page_size=os.sysconf('SC_PAGE_SIZE'),
             runtime_sha256=args.runtime_sha256, template_id=args.template_id,
-            training=dict(samples=20, concurrency=1, warmup=0, threshold=16, version=TRAINING_PROTOCOL_VERSION))
+            training=dict(collector=collector, samples=20, concurrency=1, warmup=0, threshold=16, version=TRAINING_PROTOCOL_VERSION))
         key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
         task = registry / 'tasks' / key
         task.mkdir(parents=True, exist_ok=True)
@@ -223,6 +224,8 @@ def _train_source_locked(args, execute, node_lock):
         manifest = read(directory / 'training-manifest.json')
         if manifest.get('status') != 'VALIDATED_TRAINING' or manifest.get('source_sha256') != source_sha:
             raise ValueError('training manifest is not validated for the fixed source')
+        if manifest.get('collector', 'perf') != collector:
+            raise ValueError('training manifest collector differs from the requested collector')
         pages = tool.read_pages(directory / manifest['pages_file'])
         if pages is None or tool.fingerprint(memory.stat()) != source:
             raise ValueError('source changed during training')
@@ -251,6 +254,7 @@ def _train_source_locked(args, execute, node_lock):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['train', 'discover'])
+    parser.add_argument('--collector', choices=['pagemap', 'perf'], default='pagemap')
     parser.add_argument('--kind', choices=['template', 'snapshot'])
     parser.add_argument('--section', choices=['3.2', '4.3'])
     parser.add_argument('--source-id', required=True)

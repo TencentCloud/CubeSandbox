@@ -23,6 +23,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/cube_egress_ca"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/image"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/lock"
@@ -348,9 +349,14 @@ func runBuildLocked(
 
 	// Step 7: Build ext4 (export rootfs, bake envd + CA, mkfs)
 	reportPhase(templatecenter.JobPhaseBuildingExt4, 40)
+	if pullProgress != nil {
+		ctx = buildstep.WithReporter(ctx, pullProgress.onBuildStep)
+		defer pullProgress.clearLive()
+	}
 	var caBakeResult cube_egress_ca.Result
 	var resolvedUser *templatecenter.ResolvedTemplateUser
-	opts := image.BuildOptions{ArtifactID: artifactID}
+	willUpload := s3CfgEnabled && s3Client != nil
+	opts := image.BuildOptions{ArtifactID: artifactID, SkipSHA256: willUpload}
 	opts.PostRootfsExport = func(ctx context.Context, rootfsDir string) error {
 		// Resolve --user against the image's own /etc/passwd before anything
 		// is baked in. Requests without a user skip this entirely.
@@ -416,7 +422,7 @@ func runBuildLocked(
 	// and stops the ext4 leaking on every failed upload.
 	artifactURL := ""
 	uploaded := false
-	if s3CfgEnabled && s3Client != nil {
+	if willUpload {
 		publishCtx, publishSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateArtifactPublish,
 			trace.WithAttributes(
 				attribute.String(telemetry.AttrJobID, jobID),
@@ -441,6 +447,7 @@ func runBuildLocked(
 	// Step 9: Report BUILT. CubeMaster persists the payload into result_json
 	// and resumes the job: finalize rootfs_artifacts, distribute to Cubelet
 	// nodes, register template_definitions.
+	pullProgress.clearLive()
 	if err := reportArtifactBuilt(ctx, jobID, &result, artifactID, fingerprint, source, reporter, caBakeResult, artifactURL, uploaded, s3Client, "", resolvedUser, logger); err != nil {
 		return err
 	}
@@ -483,11 +490,17 @@ func reportExistingArtifact(
 		}
 	}
 	artifactURL := artifactPresignedURL(ctx, s3CfgEnabled, s3Client, existing.ArtifactID, logger)
+	// Reuse the build-time metadata (including the verified CA bundle path),
+	// not a fresh registry config which knows nothing about the baked rootfs.
+	reusedSource := *source
+	if existing.ImageConfigJSON != "" {
+		reusedSource.ConfigJSON = existing.ImageConfigJSON
+	}
 	return reportArtifactBuilt(ctx, jobID, &image.BuildResult{
 		Ext4Path:  existing.Ext4Path,
 		SHA256:    existing.Ext4SHA256,
 		SizeBytes: existing.Ext4SizeBytes,
-	}, existing.ArtifactID, fingerprint, source, reporter, cube_egress_ca.Result{
+	}, existing.ArtifactID, fingerprint, &reusedSource, reporter, cube_egress_ca.Result{
 		Baked:       len(caPEM) > 0,
 		Fingerprint: caFingerprint,
 	}, artifactURL, inStore, s3Client, objectKey, nil, logger)
@@ -523,6 +536,10 @@ func reportArtifactBuilt(
 	// keeps the data plane identical to local mode: Cubelet pulls the ext4
 	// from CubeMaster, not from TC. distributeRootfsArtifact rejects an
 	// empty value, so it must be reported.
+	configJSON, err := imageConfigWithCABundle(source.ConfigJSON, caResult.BundlePath)
+	if err != nil {
+		return err
+	}
 	payload := map[string]any{
 		"status":                         templatecenter.JobStatusBuilt,
 		"phase":                          templatecenter.JobPhaseReady,
@@ -534,9 +551,9 @@ func reportArtifactBuilt(
 		"ext4_path":                      result.Ext4Path,
 		"ext4_sha256":                    result.SHA256,
 		"ext4_size_bytes":                result.SizeBytes,
-		"image_config_json":              source.ConfigJSON,
+		"image_config_json":              configJSON,
 		"master_node_ip":                 source.MasterNodeIP,
-		"cube_egress_ca_baked":           caResult.Baked,
+		"cube_egress_ca_baked":           caResult.Baked || caResult.BundlePath != "",
 		"cube_egress_ca_fingerprint":     caResult.Fingerprint,
 		"cube_egress_ca_targets_written": caResult.TargetsWritten,
 	}
@@ -564,7 +581,7 @@ func reportArtifactBuilt(
 			attribute.String(telemetry.AttrJobID, jobID),
 			attribute.String(telemetry.AttrArtifactID, artifactID),
 		))
-	err := reporter.Report(callbackCtx, jobID, payload)
+	err = reporter.Report(callbackCtx, jobID, payload)
 	telemetry.End(callbackSpan, err)
 	if err != nil {
 		logger.Errorf("report BUILT status fail: %v", err)
@@ -672,7 +689,7 @@ func isBuildInProgress(storeDir string) bool {
 // An interface so the upload-failure and reclaim matrix is exercised by tests
 // without a live bucket.
 type artifactUploader interface {
-	Upload(ctx context.Context, artifactID, localPath, sha256 string) (string, error)
+	Upload(ctx context.Context, artifactID, localPath, sha256 string) (string, string, error)
 	BackendName() string
 	Stat(ctx context.Context, artifactID string) (bool, error)
 	PresignedGetURL(ctx context.Context, artifactID string) (string, error)
@@ -697,11 +714,24 @@ func uploadBuiltArtifact(
 	if store == nil {
 		return "", nil
 	}
-	if _, err := store.Upload(ctx, artifactID, result.Ext4Path, result.SHA256); err != nil {
+	_, sum, err := store.Upload(ctx, artifactID, result.Ext4Path, result.SHA256)
+	if err != nil {
 		logger.Warnf("upload artifact %s to %s store failed, discarding the local copy: %v",
 			artifactID, store.BackendName(), err)
 		purgeLocalArtifactCopy(result.Ext4Path, logger)
 		return "", fmt.Errorf("upload artifact to %s store: %w", store.BackendName(), err)
+	}
+	if result.SHA256 == "" {
+		result.SHA256 = strings.TrimSpace(sum)
+	}
+	if result.SHA256 == "" {
+		logger.Warnf("artifact %s upload to %s store returned no sha256; hashing local copy",
+			artifactID, store.BackendName())
+		localSum, _, hashErr := image.ComputeFileSHA256(ctx, result.Ext4Path)
+		if hashErr != nil {
+			return "", fmt.Errorf("compute fallback sha256 for artifact %s: %w", artifactID, hashErr)
+		}
+		result.SHA256 = localSum
 	}
 	url, missing := artifactDownloadURL(ctx, true, store, artifactID, logger)
 	if missing {

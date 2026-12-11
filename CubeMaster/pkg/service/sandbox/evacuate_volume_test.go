@@ -14,6 +14,8 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
@@ -26,10 +28,31 @@ import (
 func evacuationVolumeDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := newEvacuationSpecStore(t)
-	require.NoError(t, db.AutoMigrate(&models.VolumeRecord{}, &models.SandboxStatus{}))
+	require.NoError(t, db.AutoMigrate(&models.VolumeRecord{}, &models.SandboxStatus{}, &models.PauseSnapshotRecord{}))
 	require.NoError(t, sandboxstatus.Init(db))
-	t.Cleanup(func() { _ = sandboxstatus.Init(nil) })
+	pausesnap.Init(db)
+	t.Cleanup(func() {
+		_ = sandboxstatus.Init(nil)
+		pausesnap.Init(nil)
+	})
 	return db
+}
+
+func TestEvacuateToTargetSkipsUnconfirmedResume(t *testing.T) {
+	db := evacuationVolumeDB(t)
+	ctx := t.Context()
+	require.NoError(t, db.Create(&models.PauseSnapshotRecord{
+		SandboxID: "sb", SnapshotID: "snap", Status: pausesnap.StatusResuming, NodeID: "node-a",
+	}).Error)
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	calls := stubMoveEnv(t, db, p)
+	item, err := evacuateToTarget(ctx, "node-a", sandboxspec.SpecRow{SandboxID: "sb", HostID: "node-a"},
+		restoreSourceTemplate, nil, false, nil, nil, nil, "")
+	require.NoError(t, err)
+	require.Equal(t, EvacuateSkipped, item.State)
+	require.Equal(t, "pause_binding_active", item.Reason)
+	require.Zero(t, *calls)
 }
 
 func putEvacuationVolumeSpec(t *testing.T, sandboxID, hostID, volumeID string) {
@@ -66,6 +89,8 @@ func TestEvacuateToTargetCommitsExistingInstance(t *testing.T) {
 	db := evacuationVolumeDB(t)
 	ctx := context.Background()
 	require.NoError(t, sandboxstatus.UpdateHost(ctx, "sb", "node-a", "OnFailure"))
+	t.Cleanup(func() { localcache.DeleteSandboxCache("sb") })
+	stubEvacuationTargetRoute(t)
 
 	origCreate := evacuateCreateFn
 	t.Cleanup(func() { evacuateCreateFn = origCreate })

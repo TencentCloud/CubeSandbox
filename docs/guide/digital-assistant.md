@@ -80,7 +80,7 @@ Any one of the following fixes it:
 - **Template Store (WebUI).** Click **Enable Assistant** on an installed OpenClaw template, or **Install and Enable Assistant** to build and register it in one step. The install dialog registers the template only after the build finishes: if you close it while the image is still downloading, the template ends up ready in CubeSandbox but not registered with AgentHub. Open the Template Store again and click **Enable Assistant** on it.
 - **API.** Register an existing template with `POST /api/v1/agenthub/templates/market`. Only `templateId` is required, for example `{"templateId": "<tpl-id>", "name": "OpenClaw"}`. The endpoint does not check that the template exists in CubeSandbox, so a mistyped ID is accepted and, as the newest registration, becomes the default.
 
-  A template ID whose registration was removed earlier cannot currently be registered again, whether through this endpoint or **Enable Assistant**. The removed registration still holds the ID, so the request fails with HTTP `500` and a duplicate-key error. Register a different template, or publish one from an assistant.
+  A template ID that was registered and then removed cannot be registered again, through this endpoint or **Enable Assistant**. The request is rejected with HTTP 409. Use a different template, or publish one from an assistant.
 - **Publish from an assistant.** On an existing assistant, **Publish assistant template** publishes one of its snapshots as a template (`POST /api/v1/agenthub/instances/{agentID}/publish-template`).
 - **Per request.** Pass `templateId` explicitly; the registry is then not consulted.
 

@@ -213,6 +213,11 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		return rsp, restartCreateFailed, nil
 	}
 	s.noteRestartSuccess(sandboxID)
+	if s.idle != nil {
+		if restarted, getErr := s.cubeboxMgr.cubeboxManger.Get(createCtx, sandboxID); getErr == nil && restarted != nil {
+			s.idle.TransferToRestarted(old, restarted)
+		}
+	}
 	log.G(ctx).Infof("restarted sandbox %s", sandboxID)
 	return rsp, restartOK, nil
 }

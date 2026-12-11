@@ -24,6 +24,7 @@ compose_run() {
   fi
 
   docker run --rm \
+    -e CUBE_IDLE_MASTER_ADDR -e CUBE_PROXY_ADMIN_TOKEN \
     -v /var/run/docker.sock:/var/run/docker.sock \
     -v "${TOOLBOX_ROOT}:${TOOLBOX_ROOT}" \
     -w "${PROXY_DIR}" \

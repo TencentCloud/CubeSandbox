@@ -204,25 +204,6 @@ export default withMermaid(defineConfig({
               ]
             },
             {
-              text: 'Core Concepts',
-              items: [
-                { text: 'Sandbox Lifecycle', link: '/guide/lifecycle' },
-                { text: 'Lifecycle Webhooks', link: '/guide/webhooks' },
-                { text: 'Sandbox QoS', link: '/guide/qos' },
-                { text: 'Templates Overview', link: '/guide/templates' },
-                { text: 'Snapshot, Rollback & Clone', link: '/guide/snapshot-rollback-clone' },
-                {
-                  text: 'Cross-Node Migration',
-                  collapsed: true,
-                  items: [
-                    { text: 'Requirements', link: '/guide/cross-node-snapshot/requirements' },
-                    { text: 'JuiceFS Service', link: '/guide/cross-node-snapshot/juicefs' },
-                    { text: 'CubeS3lvol Service (Deprecated)', link: '/guide/cross-node-snapshot/cubes3lvol' }
-                  ]
-                }
-              ]
-            },
-            {
               text: 'Tutorials',
               items: [
                 { text: 'Example Projects', link: '/guide/tutorials/examples' },
@@ -238,8 +219,30 @@ export default withMermaid(defineConfig({
               ]
             },
             {
+              text: 'Sandbox',
+              items: [
+                { text: 'Sandbox Lifecycle', link: '/guide/lifecycle' },
+                { text: 'Lifecycle Webhooks', link: '/guide/webhooks' },
+                { text: 'Sandbox QoS', link: '/guide/qos' },
+                { text: 'Sandbox Memory Optimization & Reclaim', link: '/guide/memory-reclaim' },
+                { text: 'Snapshot, Rollback & Clone', link: '/guide/snapshot-rollback-clone' },
+                {
+                  text: 'Cross-Node Migration',
+                  collapsed: true,
+                  items: [
+                    { text: 'Migration Overview', link: '/guide/cross-node-snapshot/requirements' },
+                    { text: 'Cubestor Service', link: '/guide/cross-node-snapshot/cubestor' },
+                    { text: 'Cubestor Shared Backend Plugins', link: '/guide/cross-node-snapshot/cubestor-plugins' },
+                    { text: 'JuiceFS Service', link: '/guide/cross-node-snapshot/juicefs' },
+                    { text: 'CubeS3lvol Service (Deprecated)', link: '/guide/cross-node-snapshot/cubes3lvol' }
+                  ]
+                }
+              ]
+            },
+            {
               text: 'Templates & Images',
               items: [
+                { text: 'Templates Overview', link: '/guide/templates' },
                 { text: 'Create Templates from OCI Image', link: '/guide/tutorials/template-from-image' },
                 { text: 'Custom Template Images', link: '/guide/tutorials/bring-your-own-image' },
                 { text: 'Commit a Running Sandbox', link: '/guide/tutorials/template-from-sandbox' },
@@ -247,7 +250,7 @@ export default withMermaid(defineConfig({
                 { text: 'Local & Remote Image Practice', link: '/guide/tutorials/template-build-practice' },
                 { text: 'Environment Variables', link: '/guide/environment-variables' },
                 { text: 'Template Aliases', link: '/guide/template-aliases' },
-                { text: 'Dynamic CPU & Memory Resize', link: '/guide/dynamic-cpu-memory-resize' },
+                { text: 'Dynamic CPU, Memory & Rootfs Resize', link: '/guide/dynamic-cpu-memory-resize' },
                 { text: 'MCP in Sandboxes', link: '/guide/mcp-gateway' }
               ]
             },
@@ -293,6 +296,13 @@ export default withMermaid(defineConfig({
                 { text: 'Soft-delete Purge', link: '/guide/soft-delete-purge' },
                 { text: 'Component multi-version', link: '/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/guide/redis-cluster' }
+              ]
+            },
+            {
+              text: 'High Availability',
+              items: [
+                { text: 'Control Plane High Availability', link: '/guide/high-availability/control-plane' },
+                { text: 'Data Plane High Availability', link: '/guide/high-availability/data-plane' }
               ]
             },
             {
@@ -375,6 +385,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: 'Architecture Overview', link: '/architecture/overview' },
                 { text: 'JuiceFS Storage Architecture', link: '/architecture/juicefs-storage' },
+                { text: 'Cubestor Storage Architecture', link: '/architecture/cubestor-storage' },
                 { text: 'CubeVS Network Model', link: '/architecture/network' }
               ]
             }
@@ -455,25 +466,6 @@ export default withMermaid(defineConfig({
               ]
             },
             {
-              text: '核心概念',
-              items: [
-                { text: '沙箱生命周期', link: '/zh/guide/lifecycle' },
-                { text: '生命周期 Webhook', link: '/zh/guide/webhooks' },
-                { text: '沙箱 QoS', link: '/zh/guide/qos' },
-                { text: '模板概览', link: '/zh/guide/templates' },
-                { text: '快照、回滚与克隆', link: '/zh/guide/snapshot-rollback-clone' },
-                {
-                  text: '跨机迁移',
-                  collapsed: true,
-                  items: [
-                    { text: '跨机条件', link: '/zh/guide/cross-node-snapshot/requirements' },
-                    { text: 'JuiceFS 服务配置', link: '/zh/guide/cross-node-snapshot/juicefs' },
-                    { text: 'CubeS3lvol 服务配置（即将废弃）', link: '/zh/guide/cross-node-snapshot/cubes3lvol' }
-                  ]
-                }
-              ]
-            },
-            {
               text: '教程',
               items: [
                 { text: '示例项目', link: '/zh/guide/tutorials/examples' },
@@ -489,8 +481,30 @@ export default withMermaid(defineConfig({
               ]
             },
             {
+              text: '沙箱',
+              items: [
+                { text: '沙箱生命周期', link: '/zh/guide/lifecycle' },
+                { text: '生命周期 Webhook', link: '/zh/guide/webhooks' },
+                { text: '沙箱 QoS', link: '/zh/guide/qos' },
+                { text: '沙箱内存节省与回收', link: '/zh/guide/memory-reclaim' },
+                { text: '快照、回滚与克隆', link: '/zh/guide/snapshot-rollback-clone' },
+                {
+                  text: '跨机迁移',
+                  collapsed: true,
+                  items: [
+                    { text: '跨机迁移说明', link: '/zh/guide/cross-node-snapshot/requirements' },
+                    { text: 'Cubestor 服务配置', link: '/zh/guide/cross-node-snapshot/cubestor' },
+                    { text: 'Cubestor 共享后端插件', link: '/zh/guide/cross-node-snapshot/cubestor-plugins' },
+                    { text: 'JuiceFS 服务配置', link: '/zh/guide/cross-node-snapshot/juicefs' },
+                    { text: 'CubeS3lvol 服务配置（即将废弃）', link: '/zh/guide/cross-node-snapshot/cubes3lvol' }
+                  ]
+                }
+              ]
+            },
+            {
               text: '模板与镜像',
               items: [
+                { text: '模板概览', link: '/zh/guide/templates' },
                 { text: '从 OCI 镜像制作模板', link: '/zh/guide/tutorials/template-from-image' },
                 { text: '自定义模板镜像', link: '/zh/guide/tutorials/bring-your-own-image' },
                 { text: '将运行中的沙箱提交为模板', link: '/zh/guide/tutorials/template-from-sandbox' },
@@ -498,7 +512,7 @@ export default withMermaid(defineConfig({
                 { text: '本地与远程镜像实战', link: '/zh/guide/tutorials/template-build-practice' },
                 { text: '环境变量', link: '/zh/guide/environment-variables' },
                 { text: '模板别名', link: '/zh/guide/template-aliases' },
-                { text: '动态调整 CPU 与内存', link: '/zh/guide/dynamic-cpu-memory-resize' },
+                { text: '动态调整 CPU、内存与 Rootfs', link: '/zh/guide/dynamic-cpu-memory-resize' },
                 { text: '在沙箱中使用 MCP', link: '/zh/guide/mcp-gateway' }
               ]
             },
@@ -544,6 +558,13 @@ export default withMermaid(defineConfig({
                 { text: '软删除数据清理', link: '/zh/guide/soft-delete-purge' },
                 { text: '组件多版本', link: '/zh/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/zh/guide/redis-cluster' }
+              ]
+            },
+            {
+              text: '高可用',
+              items: [
+                { text: '控制面高可用', link: '/zh/guide/high-availability/control-plane' },
+                { text: '数据面高可用', link: '/zh/guide/high-availability/data-plane' }
               ]
             },
             {
@@ -626,6 +647,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: '架构概览 (Overview)', link: '/zh/architecture/overview' },
                 { text: 'JuiceFS 跨机存储架构', link: '/zh/architecture/juicefs-storage' },
+                { text: 'Cubestor 跨机存储架构', link: '/zh/architecture/cubestor-storage' },
                 { text: 'CubeVS 网络模型', link: '/zh/architecture/network' }
               ]
             }

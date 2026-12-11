@@ -41,8 +41,8 @@ use protobuf::MessageField;
 use protocols::agent::{
     self, AddSwapRequest, AgentDetails, CopyFileRequest, FreezeRootfsResponse, GetIPTablesRequest,
     GetIPTablesResponse, GuestDetailsResponse, Interfaces, Metrics, OOMEvent, ReadStreamResponse,
-    Routes, SetIPTablesRequest, SetIPTablesResponse, StatsContainerResponse, VolumeStatsRequest,
-    WaitProcessResponse, WriteStreamResponse,
+    ResizeRootfsResponse, Routes, SetIPTablesRequest, SetIPTablesResponse, StatsContainerResponse,
+    VolumeStatsRequest, WaitProcessResponse, WriteStreamResponse,
 };
 use protocols::csi::{volume_usage, VolumeCondition, VolumeStatsResponse, VolumeUsage};
 use protocols::empty::Empty;
@@ -70,6 +70,7 @@ use crate::device::{
     wait_for_pci_net,
 };
 use crate::fsfreeze;
+use crate::fsresize;
 use crate::linux_abi::*;
 use crate::metrics::get_metrics;
 use crate::mount::{
@@ -109,6 +110,7 @@ const IPTABLES_RESTORE_WAIT_SEC: u64 = 5;
 /// and can legitimately take seconds on a large dirty filesystem; beyond this
 /// the result is unknown and the caller must treat the sandbox as failed.
 const FSFREEZE_TIMEOUT: Duration = Duration::from_secs(30);
+const FSRESIZE_TIMEOUT: Duration = Duration::from_secs(60);
 
 const ANNOTATION_K_ROOTFS_WL_PATH: &str = "cube.rootfs.wlayer.path";
 const PROC_PATH_NFS_CLIENT_IDENT: &str = "/sys/fs/nfs/net/nfs_client/identifier";
@@ -1718,6 +1720,7 @@ impl protocols::agent_ttrpc::AgentService for AgentService {
             let cfg = AGENT_CONFIG.read().await;
             resp.support_filesystem_freeze = cfg.is_allowed_endpoint("FreezeRootfsRequest")
                 && cfg.is_allowed_endpoint("ThawRootfsRequest");
+            resp.support_rootfs_resize = cfg.is_allowed_endpoint("ResizeRootfsRequest");
         }
 
         Ok(resp)
@@ -1763,6 +1766,32 @@ impl protocols::agent_ttrpc::AgentService for AgentService {
         .map_err(|e| ttrpc_error!(ttrpc::Code::INTERNAL, format!("{e:#}")))?;
 
         Ok(Empty::new())
+    }
+
+    async fn resize_rootfs(
+        &self,
+        _ctx: &TtrpcContext,
+        req: protocols::agent::ResizeRootfsRequest,
+    ) -> ttrpc::Result<ResizeRootfsResponse> {
+        is_allowed!(req);
+
+        let mount_point = PathBuf::from(&req.mount_point);
+        let expected_bytes = req.expected_device_size_bytes;
+        let logger = sl!().clone();
+        let res = tokio::time::timeout(
+            FSRESIZE_TIMEOUT,
+            fsresize::resize_mounted_rootfs(&logger, &mount_point, expected_bytes),
+        )
+        .await
+        .map_err(|_| ttrpc_error!(ttrpc::Code::DEADLINE_EXCEEDED, "resize rootfs timed out"))?
+        .map_err(|e| ttrpc_error!(ttrpc::Code::INTERNAL, format!("{e:#}")))?;
+
+        let mut resp = ResizeRootfsResponse::new();
+        resp.device_size_bytes = res.device_size_bytes;
+        resp.filesystem_size_bytes = res.filesystem_size_bytes;
+        resp.block_size_bytes = res.block_size_bytes;
+        resp.block_count = res.block_count;
+        Ok(resp)
     }
 
     async fn mem_hotplug_by_probe(

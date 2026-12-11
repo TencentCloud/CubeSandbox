@@ -23,7 +23,7 @@ type fakeUserStore struct {
 func (f *fakeUserStore) GetUserPassword(_ context.Context, username string) (string, error) {
 	pw, ok := f.passwords[username]
 	if !ok {
-		return "", errors.New("user not found")
+		return "", nil
 	}
 	return pw, nil
 }
@@ -246,8 +246,7 @@ func TestM2_Refresh_RotatesAndRevokesOldToken(t *testing.T) {
 	_ = store
 }
 
-// TestM2_ChangePassword_RevokesAllRefreshTokens verifies that after a
-// password change, all existing refresh tokens are revoked.
+// TestM2_ChangePassword_RevokesAllRefreshTokens checks that a password change revokes refresh tokens.
 func TestM2_ChangePassword_RevokesAllRefreshTokens(t *testing.T) {
 	svc, _ := newTestAuthService(t)
 	// Login to get a real refresh token.
@@ -286,9 +285,7 @@ func TestAuthService_ChangePassword_Success(t *testing.T) {
 }
 
 func TestAuthService_ChangePassword_RejectsIDOR(t *testing.T) {
-	// Caller authenticates as "alice" but the service must ignore any
-	// "username" field in the request body and only act on the username
-	// derived from the (already-validated) auth context.
+	// ChangePassword uses only the authenticated username.
 	svc, _ := newTestAuthService(t)
 	err := svc.ChangePassword(context.Background(), "", "correct-horse", "new-pw")
 	if !errors.Is(err, ErrUnauthenticated) {

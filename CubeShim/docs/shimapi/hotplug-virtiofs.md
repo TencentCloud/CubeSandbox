@@ -41,10 +41,9 @@ There is no detach RPC in v1; the mount is removed with the sandbox.
 The shim records the share only in the running process. A pause or
 snapshot taken before that process exits still sees the device. A shim
 restart, pause/resume, and create-from-snapshot rebuild the virtiofs list
-from `cube.virtiofs.volumes`, which does not contain this share. The caller
-must include the volume in that annotation on every later Create, or the
-volume is not restored. CubeMaster admission, reference counting and the
-public API are tracked separately in #2177.
+from `cube.virtiofs.volumes`, which does not contain this share. A direct
+shim caller must include the volume in that annotation on every later
+Create; CubeMaster's attach API persists the mount automatically.
 
 ## Request fields
 
@@ -58,10 +57,16 @@ public API are tracked separately in #2177.
 
 ## Errors
 
-- Invalid tag, shared_dir or mount_path.
-- Sandbox not running, or the VMM hot-add fails.
-- Tag already shares a different directory.
-- Target container unknown, ambiguous (empty id with several containers),
-  or not running.
-- cube-agent cannot mount the share in the guest or bind it into the
-  container.
+A failure is a ttrpc error, not a field on `HotplugVirtioFsResponse`.
+Application errors use the format `code: reason` (transport or timeout
+failures have no code).
+
+| Code | When |
+|---|---|
+| `shim_error_hotplug_invalid_argument` | Tag, shared_dir, or mount_path is not usable. |
+| `shim_error_hotplug_not_running` | The sandbox is not running. |
+| `shim_error_hotplug_frozen` | A snapshot freeze is in progress. |
+| `shim_error_hotplug_conflict` | The tag already shares another directory, or a read-only host share is asked to mount read-write. |
+| `shim_error_hotplug_unavailable` | The VMM or the guest agent is not connected. |
+| `shim_error_hotplug_device_failed` | The VMM rejected the hot-added device. |
+| `shim_error_hotplug_mount_failed` | The guest agent could not mount the share. The agent reason follows the code. |

@@ -48,6 +48,8 @@ func TestEvacuationEligibility(t *testing.T) {
 	require.False(t, restartPolicyKeeps("Never"))
 	require.False(t, restartPolicyKeeps(""))
 	require.True(t, crossNodeBackend("jfs"))
+	require.True(t, crossNodeBackend("cubestor"))
+	require.True(t, crossNodeBackend("CUBESTOR"))
 	require.True(t, crossNodeBackend("S3"))
 	require.False(t, crossNodeBackend("xfs"))
 	require.False(t, crossNodeBackend(""))

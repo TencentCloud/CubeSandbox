@@ -65,7 +65,7 @@ cubemastercli tpl create-from-image \
 
 ::: details 高级选项：自定义 Guest 内核参数（`--kernel-cmdline-append`）
 
-如果需要在模板中自定义 guest 内核参数或调整内核行为，可通过 `--kernel-cmdline-append` 追加（可重复传入，格式为 `module.param` 或 `module.param=value`）。目前仅支持 `page_reporting.*` 与 `damon_reclaim.*` 参数；参数会在构建模板时固化到快照中，基于该模板创建的沙箱会自动继承。
+如果需要在模板中调优 guest 内存回收行为，可通过 `--kernel-cmdline-append` 追加内核参数（可重复传入，格式为 `module.param` 或 `module.param=value`）。目前仅支持 `page_reporting.*` 与 `damon_reclaim.*` 参数；参数会在构建模板时固化到快照中，基于该模板创建的沙箱会自动继承。
 
 ```bash
 cubemastercli tpl create-from-image \
@@ -73,6 +73,8 @@ cubemastercli tpl create-from-image \
   --writable-layer-size 1G \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
+
+关于完整配置示例、DAMON 监控区间行为以及与动态内存扩容配合时的注意事项，请参阅 [沙箱内存节省与回收](../memory-reclaim.md)。
 
 :::
 
@@ -148,12 +150,15 @@ template_status:           READY
 | 字段 | 说明 |
 |------|------|
 | `status` / `template_status` | 任务和模板的整体状态。`READY` 表示模板可用。 |
-| `phase` | 当前流水线阶段：`PULLING`（拉取镜像）→ `BUILDING`（构建 rootfs）→ `DISTRIBUTING`（分发到节点）→ `READY`。 |
-| `progress` | 当前阶段完成百分比。 |
+| `phase` | 当前流水线阶段，依次推进：`PULLING`（拉取镜像）→ `UNPACKING`（解包）→ `BUILDING_EXT4`（构建 rootfs）→ `DISTRIBUTING`（分发到节点）→ `CREATING_TEMPLATE`（生成模板快照）→ `READY`。 |
+| `progress` | 任务整体进度百分比（例如在 `BUILDING_EXT4` 阶段期间会保持在 `40%`）。 |
+| `build_step` | 在 `BUILDING_EXT4` 阶段当前正在执行的子步骤及该步骤内的进度（例如应用镜像层、创建或校验 ext4 文件系统、上传产物）。仅在步骤进行中显示，构建完成后自动清除。 |
 | `distribution` | `N/M ready` — 已收到 artifact 的集群节点数。 |
 | `artifact_id` | 构建出的 rootfs artifact 的稳定 ID。 |
 | `artifact_sha256` | rootfs artifact 的 SHA-256 摘要，用于完整性校验。 |
-| `template_spec_fingerprint` | 判断能否复用 artifact 的确定性指纹。不包含 `--cpu`/`--memory`、`--cmd`/`--arg`、`--env`、`--probe`、工作目录、volume 挂载、rlimit，仅这些字段不同的模板共享同一 artifact（相同 `artifact_id`）。`--expose-port`、`--network-type`、`--dns`、`--writable-layer-size`、`--instance-type`、`--user` 仍会改变指纹。 |
+| `template_spec_fingerprint` | 用于复用已构建 rootfs（`artifact_id`）的指纹键。仅由源镜像 digest、`--user`、CubeEgress CA 和注入的 `envd` 决定；仅修改其他配置（`--cpu`/`--memory`、`--cmd`/`--arg`、`--env`、`--probe`、`--expose-port`、`--network-type`、`--dns`、`--writable-layer-size`、生命周期钩子等）的模板会共享同一 `artifact_id`。 |
+
+> 在 `BUILDING_EXT4` 阶段，构建和上传 rootfs 可能需要数分钟，期间整体 `progress` 会停留在 `40%`。此时 `tpl watch` 会在 `BUILDING_EXT4` 旁（非交互式日志中为 `step=...`）、`tpl status` 会通过 `build_step:` 实时显示当前子步骤进度，便于确认构建仍在推进。
 
 ### Status（单次查询）
 
@@ -318,6 +323,6 @@ CubeMaster 设置了 `CUBE_MASTER_IMAGE_JOB_RECONCILE_DISABLED` 时，恢复节�
 |------|----------|----------|
 | `phase: PULLING` 长时间卡住 | 镜像拉取慢或集群节点无法访问镜像仓库 | 检查网络/防火墙；私有仓库需添加 `--registry-username` / `--registry-password` |
 | 明文 HTTP 仓库拉取失败（`server gave HTTP response to HTTPS client`） | 镜像引用未加 `http://` 前缀 | 写成 `http://harbor.internal:5000/ns/app:tag` |
-| `status: FAILED`（BUILDING 阶段） | 构建错误（磁盘满、Dockerfile 问题等） | 执行 `tpl status --job-id <id> --json` 查看 `last_error` 字段 |
+| `status: FAILED`（`BUILDING_EXT4` 阶段） | 构建错误（磁盘满、Dockerfile 问题等） | 执行 `tpl status --job-id <id> --json` 查看 `last_error` 字段 |
 | `distribution: 0/N ready`（状态已 READY） | artifact 分发仍在进行（短暂正常） | 等待后重新执行 `tpl info`；若长时间未恢复检查目标节点的 Cubelet 日志 |
 | 沙箱启动后就绪探针一直失败 | 容器内服务未在预期端口/路径监听，或服务尚未完全就绪时 HTTP server 已提前启动 | 确认 HTTP server 在应用完全就绪后再启动；检查 `--probe-path` 是否正确 |

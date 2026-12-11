@@ -60,6 +60,13 @@ func createResultFromRPC(req *cubebox.RunCubeSandboxRequest, rsp *cubebox.RunCub
 // createWithVolumeAdmission covers both normal create and thin Pause Resume
 // (whose volume IDs are saved in the pause binding rather than the request).
 func createWithVolumeAdmission(ctx context.Context, endpoint string, req *cubebox.RunCubeSandboxRequest, savedIDs []string) (volumeCreateResult, error) {
+	return createWithDispatchGuard(ctx, endpoint, req, savedIDs, nil)
+}
+
+// beforeDispatch runs only after connection acquisition and successful local
+// admission, immediately before Create may be sent. Failures up to this point
+// do not consume a resume attempt.
+func createWithDispatchGuard(ctx context.Context, endpoint string, req *cubebox.RunCubeSandboxRequest, savedIDs []string, beforeDispatch func() error) (volumeCreateResult, error) {
 	var sources []volumeSource
 	if raw := req.GetAnnotations()[AnnotationPluginVolumeSources]; raw != "" {
 		if err := json.Unmarshal([]byte(raw), &sources); err != nil {
@@ -76,6 +83,10 @@ func createWithVolumeAdmission(ctx context.Context, endpoint string, req *cubebo
 		}
 	}
 	if len(ids) == 0 {
+		if beforeDispatch != nil {
+			rsp, err := cubelet.CreatePrepared(ctx, endpoint, req, beforeDispatch)
+			return createResultFromRPC(req, rsp, err), err
+		}
 		rsp, err := cubelet.Create(ctx, endpoint, req)
 		return createResultFromRPC(req, rsp, err), err
 	}
@@ -104,6 +115,15 @@ func createWithVolumeAdmission(ctx context.Context, endpoint string, req *cubebo
 			req.Annotations = make(map[string]string)
 		}
 		req.Annotations[AnnotationPluginVolumeSources] = string(data)
+		if beforeDispatch != nil {
+			if err := beforeDispatch(); err != nil {
+				// The callback is rejecting the RPC before dispatch, so this
+				// admission is provably unstarted regardless of CAS outcome.
+				settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				defer cancel()
+				return errors.Join(err, guard.Finish(settleCtx, nil, false))
+			}
+		}
 		return nil
 	})
 	result := createResultFromRPC(req, rsp, err)

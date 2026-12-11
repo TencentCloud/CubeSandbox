@@ -105,6 +105,28 @@ assert_juicefs false true true false 'requires a full nodeRollout'
 assert_juicefs false true false true 'requires draining every compute node'
 assert_juicefs true false true true pass
 
+assert_cubestor() (
+  local fixture_enabled="$1" desired="$2" ack="$3" full="$4" expected="$5" output
+  CUBE_NODE_TEMPLATE_NAME=template
+  CUBE_CUBESTOR_DESIRED_ENABLED="$desired"
+  CUBE_CUBESTOR_LIFECYCLE_CHANGE_ACK="$ack"
+  CUBE_ROLLOUT_ALL_NODES="$full"
+  kubectl() { printf '%s' "$fixture_enabled"; }
+  if output="$(check_cubestor_existing_release cube-system 2>&1)"; then
+    [[ "$expected" == pass ]] || exit 1
+  else
+    [[ "$expected" != pass && "$output" == *"$expected"* ]] || { echo "$output" >&2; exit 1; }
+  fi
+)
+
+assert_cubestor '' true false false pass
+assert_cubestor 'template:false' false false false pass
+assert_cubestor 'template:true' true false false pass
+assert_cubestor 'template:false' true true false 'requires a full nodeRollout'
+assert_cubestor 'template:false' true false true 'cubeCubestor.lifecycleChangeAck: true'
+assert_cubestor 'template:false' true true true pass
+assert_cubestor 'template:true' false true true pass
+
 TEMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEMP_DIR"' EXIT
 render() {

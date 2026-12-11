@@ -19,10 +19,12 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	"gorm.io/gorm"
 )
 
@@ -313,10 +315,37 @@ func reclaimTimedOutSnapshotRecord(ctx context.Context, rec models.SnapshotRecor
 	if strings.EqualFold(rec.Status, StatusDeleting) {
 		status = StatusDeleted
 	}
-	return updateSnapshotFields(ctx, rec.SnapshotID, map[string]any{
+	fields := map[string]any{
 		"status":     status,
 		"last_error": lastError,
-	})
+	}
+	watchInProgress := false
+	watchHostIP := ""
+	if status == StatusFailed &&
+		constants.IsRemoteTrackedBackend(rec.Backend) &&
+		strings.EqualFold(strings.TrimSpace(rec.RemoteStatus), constants.RemoteStatusPending) {
+		if constants.IsJFSBackend(rec.Backend) || constants.IsCubestorBackend(rec.Backend) {
+			// Master may have exited after CommitSandbox succeeded on Cubelet
+			// but before persisting remote_status=inprogress. Query Cubelet
+			// instead of blindly marking failed, which would let DeleteSnapshot
+			// race an in-flight publish/writeback.
+			watchHostIP = resolveNodeIP(rec.OriginNodeID, rec.OriginNodeIP)
+			var remoteStatus string
+			remoteStatus, watchInProgress = resolveUncertainRemoteStatus(ctx, rec.SnapshotID, watchHostIP, rec.Backend)
+			fields["remote_status"] = remoteStatus
+		} else {
+			// S3 delete is not gated on remote_status and has no export_uuids
+			// before completion; settle out of pending directly.
+			fields["remote_status"] = constants.RemoteStatusFailed
+		}
+	}
+	if err := updateSnapshotFields(ctx, rec.SnapshotID, fields); err != nil {
+		return err
+	}
+	if watchInProgress {
+		remotestatus.WatchSnapshot(ctx, rec.SnapshotID, rec.OriginNodeID, watchHostIP, rec.Backend, "", snapshotmode.Normalize(rec.Mode))
+	}
+	return nil
 }
 
 func reconcileSnapshotReplicaPresence(ctx context.Context) error {

@@ -181,6 +181,12 @@ func (m *Manager) Attach(ctx context.Context, req *AttachRequest) (*AttachResult
 // TakeCreateReports transfers the first-attach report to a successful Create,
 // even if another Create originally established the shared mount.
 func (m *Manager) TakeCreateReports(namespace, sandboxID string, volumeIDs []string) ([]string, error) {
+	return m.TakeCreateReportsForRequest(namespace, sandboxID, "", volumeIDs)
+}
+
+// TakeCreateReportsForRequest claims pending +1 transitions and replays the
+// claim for the same requestID.
+func (m *Manager) TakeCreateReportsForRequest(namespace, sandboxID, requestID string, volumeIDs []string) ([]string, error) {
 	if len(volumeIDs) == 0 {
 		return nil, nil
 	}
@@ -193,7 +199,7 @@ func (m *Manager) TakeCreateReports(namespace, sandboxID string, volumeIDs []str
 	for _, id := range ids {
 		defer m.lockVolume(id)()
 	}
-	return m.rcStore.TakeCreateReports(namespace, sandboxID, ids)
+	return m.rcStore.TakeCreateReportsForRequest(namespace, sandboxID, requestID, ids)
 }
 
 // Detach decrements the ref-count for (namespace, volumeName), fills in

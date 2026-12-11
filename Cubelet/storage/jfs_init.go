@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubecow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -277,4 +278,44 @@ func (l *local) closeJFSCow() {
 func isJFSBackend(backend string) bool {
 	normalized, err := cow.NormalizeBackend(backend)
 	return err == nil && normalized == cow.BackendJFS
+}
+
+func isCubestorBackend(backend string) bool {
+	normalized, err := cow.NormalizeBackend(backend)
+	return err == nil && normalized == cow.BackendCubestor
+}
+
+// CubestorSharedRoot is the shared root for cubestor package metadata. It is
+// the shared directory itself: snapshots and pause-snapshots live
+// directly under the mount point. It must live on the shared directory,
+// not on the local XFS, so every node resolves the same template catalog.
+func CubestorSharedRoot() string {
+	var cfg *Config
+	if localStorage != nil {
+		cfg = localStorage.config
+	}
+	return cfg.cubestorSharedRoot()
+}
+
+func (c *Config) cubestorSharedRoot() string {
+	root := c.cubestorSharedDir()
+	return filepath.Clean(root)
+}
+
+// cubestorSharedDir mirrors newCubestorStore's default so metadata paths and the
+// cubestor shared image directory always agree.
+func (c *Config) cubestorSharedDir() string {
+	if c != nil {
+		if p := strings.TrimSpace(c.Cow.Cubestor.SharedDir); p != "" {
+			return filepath.Clean(p)
+		}
+	}
+	dataPath := ""
+	if c != nil {
+		dataPath = stripStoragePluginDataDir(c.DataPath)
+	}
+	if strings.TrimSpace(dataPath) == "" {
+		dataPath = filepath.Join(constants.CubeConfigBasePath, "storage")
+	}
+	return filepath.Join(filepath.Clean(dataPath), cow.BackendCubestor, "share")
 }

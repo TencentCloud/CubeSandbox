@@ -13,6 +13,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { encodeConnectEnvelope } from "../src/commands.js";
 import { Config } from "../src/config.js";
 import { Sandbox } from "../src/index.js";
+import type { RunCodeCallbacks } from "../src/stream.js";
 
 const SANDBOX_ID = "sb-timeout";
 const DOMAIN = "cube.app";
@@ -47,6 +48,7 @@ function connectEndFrame(exitCode: number): string {
 
 async function streamPlan(res: ServerResponse): Promise<void> {
   openResponses.add(res);
+  res.on("close", () => openResponses.delete(res));
   res.writeHead(200);
   for (const c of plan.chunks) {
     if (res.writableEnded || res.destroyed) return;
@@ -133,6 +135,64 @@ describe("runCode idle timeout", () => {
       stall: true, // never ends → idle timer fires
     };
     await expect(sb.runCode("hang()", { timeoutMs: 60 })).rejects.toThrow(/inactivity/);
+    sb.close();
+  });
+});
+
+describe("runCode callback failure releases the response", () => {
+  async function waitForOpenResponses(expected: number): Promise<void> {
+    const deadline = Date.now() + 2_000;
+    while (openResponses.size !== expected && Date.now() < deadline) {
+      await sleep(20);
+    }
+    expect(openResponses.size).toBe(expected);
+  }
+
+  it.each(["onStdout", "onStderr", "onResult", "onError"] as const)(
+    "cancels the stalled response when %s throws",
+    async (name) => {
+      const sb = await makeSandbox();
+      // Every event type is emitted so each callback under test is reached.
+      plan = {
+        chunks: [
+          '{"type":"stdout","text":"hi\\n"}\n',
+          '{"type":"stderr","text":"warn\\n"}\n',
+          '{"type":"result","text":"1","is_main_result":true}\n',
+          '{"type":"error","name":"E","value":"v","traceback":[]}\n',
+        ],
+        gapMs: 0,
+        stall: true,
+      };
+      const error = new Error("callback failed");
+      const callbacks: RunCodeCallbacks = {
+        [name]: () => {
+          throw error;
+        },
+      };
+
+      await expect(sb.runCode("x", { timeoutMs: 150, ...callbacks })).rejects.toBe(error);
+      await waitForOpenResponses(0);
+      sb.close();
+    },
+  );
+
+  it("keeps a later runCode working after a cancelled one", async () => {
+    const sb = await makeSandbox();
+    plan = { chunks: ['{"type":"stdout","text":"hi\\n"}\n'], gapMs: 0, stall: true };
+    const error = new Error("callback failed");
+    const onStdout = () => {
+      throw error;
+    };
+    await expect(sb.runCode("x", { timeoutMs: 150, onStdout })).rejects.toBe(error);
+    await waitForOpenResponses(0);
+
+    plan = {
+      chunks: ['{"type":"result","text":"ok","is_main_result":true}\n'],
+      gapMs: 0,
+      stall: false,
+    };
+    const execution = await sb.runCode("y", { timeoutMs: 1_000 });
+    expect(execution.text).toBe("ok");
     sb.close();
   });
 });

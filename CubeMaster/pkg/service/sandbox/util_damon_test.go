@@ -23,7 +23,8 @@ func TestCheckAndGetContainerAnnotationFirstOnly(t *testing.T) {
 			Resources:   &types.Resource{Mem: "4096Mi"},
 			Annotations: map[string]string{constants.CubeAnnotationVMKernelCmdlineAppend: raw},
 		}
-		// CubeMaster validates/normalizes; the shim appends the params verbatim.
+		// CubeMaster validates/normalizes; CubeShim appends the params and
+		// derives the DAMON monitor region when no explicit bounds are supplied.
 		require.NoError(t, checkAndGetContainerAnnotation(c, cnt, true))
 		assert.JSONEq(t, raw, c.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend])
 	})

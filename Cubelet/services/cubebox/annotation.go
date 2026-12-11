@@ -144,6 +144,7 @@ func (l *local) genStorageMediumDefaultAnnotationOpt(ctx context.Context,
 					FSQuota:          v.FSQuota,
 					RateLimiter:      limit,
 					VolumeSourceName: v.Name,
+					NeedResize:       v.NeedResize,
 				})
 			}
 		}

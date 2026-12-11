@@ -2,8 +2,10 @@
 
 本指南介绍如何采用**混合部署**架构运行 CubeSandbox：**控制面**通过 Helm Chart 部署在 Kubernetes 集群中，**数据面**（计算节点）以独立宿主机模式部署在物理机、裸金属服务器或普通虚拟机（支持原生 KVM 或 PVM）上，并接入 K8s 控制面接受统一编排与代理。
 
+**生命周期升级：** 从含独立生命周期服务的版本升级时，请遵守[生命周期交接与回退要求](./lifecycle.md)，不能直接套用下文的常规滚动更新步骤。
+
 ::: tip 为什么选择混合部署？
-- **控制面云原生运维**：`cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-lifecycle-manager`、`cube-webui` 等控制面与入口组件运行在 Kubernetes 中，天然获得多副本、滚动升级、自愈、监控与标准 Ingress/LB 接入能力。
+- **控制面云原生运维**：`cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-webui` 等控制面与入口组件运行在 Kubernetes 中，天然获得多副本、滚动升级、自愈、监控与标准 Ingress/LB 接入能力。
 - **数据面零 K8s 耦合**：计算节点直接运行在物理机或虚拟机上，无需向 K8s 引入特权 `cube-node` StatefulSet，避免宿主机网络与 CNI（如 Cilium eBPF）或 Pod Security Admission 的冲突，也不受 kubelet 驱逐或 Pod 重建影响存量沙箱。
 :::
 
@@ -19,8 +21,8 @@
 
 | 层级 | 部署载体 | 包含组件 | 职责说明 |
 | --- | --- | --- | --- |
-| **控制面与入口** | Kubernetes（Helm Chart，`cubeNode.enabled=false`） | `cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-lifecycle-manager`、`cube-webui`、`cubemastercli`；可选内置可观测性（`prometheus`、`loki`/`elasticsearch`、`grafana`、`component-otelcol`） | 集群调度、模板构建与分发、E2B API、节点管理、沙箱流量反代、自动暂停/恢复、控制台、可选集中监控与看板 |
-| **依赖存储** | K8s 内置 StatefulSet 或外部托管服务 | MySQL / PostgreSQL、Redis、S3 / COS / MinIO | 元数据存储、路由与生命周期状态、Volume / 模板制品 / 组件仓库存储 |
+| **控制面与入口** | Kubernetes（Helm Chart，`cubeNode.enabled=false`） | `cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-webui`、`cubemastercli`；可选内置可观测性（`prometheus`、`loki`/`elasticsearch`、`grafana`、`component-otelcol`） | 集群调度、模板构建与分发、E2B API、节点管理、沙箱流量反代、自动暂停/恢复、控制台、可选集中监控与看板 |
+| **依赖存储** | K8s 内置 StatefulSet 或外部托管服务 | MySQL / PostgreSQL、Redis、S3 / COS / MinIO | 元数据存储、路由与超时策略、Volume / 模板制品 / 组件仓库存储 |
 | **数据面（计算节点）** | 物理机 / 裸金属 / 虚拟机（`install-compute.sh` + systemd） | `Cubelet`（内置 network runtime / CubeVS）、`CubeShim`、`CubeEgress`、`ops-agent`；可选 `cube-sandbox-otelcol` | 启动与管理 MicroVM 沙箱、节点状态上报、出站透明代理与策略执行、动态配额同步、可选沙箱指标与日志采集 |
 
 ## 2. 部署前置要求
@@ -96,7 +98,7 @@ Kubernetes 控制面所在的所有节点，以及全部物理机 / 虚拟机计
     - 此模式下模板构建、分发和组件仓库均可经 HTTP 正常工作，但 S3 Volume 插件不可用（计算节点安装时仅会打印黄色告警并继续）。
 - **可观测性规划（可选：指标、日志与看板）**：混合部署不会创建 `node-otelcol` StatefulSet。沙箱资源指标与 `stdout`/`stderr` 日志由每台计算节点本地的 systemd 服务 `cube-sandbox-otelcol.service` 采集并上报。如需启用可观测性，可在以下两种后端方案中二选一（完整指标口径与查询模板详见[沙箱可观测性部署](./observability.md)，链路追踪详见[分布式链路追踪](./tracing.md)）：
   - **外部可观测性平台（生产推荐）**：复用团队已有的 Prometheus（或 VictoriaMetrics）+ Loki / Elasticsearch + Grafana。计算节点直接推送至外部端点，K8s 侧无需部署内置监控组件（如还需采集 K8s 控制面容器日志，可按需开启 `observability.logs.components.enabled: true`）。
-  - **K8s 内置可观测性栈（开箱即用）**：在控制面 Helm 中开启 `observability.enabled: true`，自动部署 Prometheus（`9092`）+ Loki（`3100`）或 Elasticsearch（`9200`）+ Grafana（`3001`，内置 4 张看板，依赖集群 `StorageClass`）。由于 Chart 默认创建的是 `ClusterIP` Service，需额外创建内网 `LoadBalancer` / `NodePort` 伴生 Service，让集群外计算节点能够推送指标与日志。
+  - **K8s 内置可观测性栈（开箱即用）**：在控制面 Helm 中开启 `observability.enabled: true`，自动部署 Prometheus（`9092`）+ Loki（`3100`）或 Elasticsearch（`9200`）+ Grafana（`3001`，内置 5 张看板，依赖集群 `StorageClass`）。由于 Chart 默认创建的是 `ClusterIP` Service，需额外创建内网 `LoadBalancer` / `NodePort` 伴生 Service，让集群外计算节点能够推送指标与日志。
 
 ## 3. 部署步骤
 
@@ -408,7 +410,7 @@ spec:
 ::: details 可选：对接外部可观测性平台时同时采集 K8s 控制面组件容器日志
 如果团队已有外部 Prometheus + Loki / Elasticsearch + Grafana，且仅采集计算节点沙箱数据，**K8s 侧无需开启 `observability.enabled`**（直接跳到步骤 3.2 配置计算节点即可；如需将预置 Grafana 看板导入已有 Grafana，可参考[沙箱可观测性部署](./observability.md)执行 `./observability/install.sh dashboards`）。
 
-若希望一并采集 K8s 控制面组件（`cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cube-proxy`、`cube-lifecycle-manager`）的容器日志并推送至外部后端，可追加以下配置（注意：关闭内置后端 `backend.enabled: false` 时，Chart 校验要求同时提供 `observability.metrics.otlpEndpoint` 或 `remoteWriteUrl`）：
+若希望一并采集 K8s 控制面组件（`cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cube-proxy`）的容器日志并推送至外部后端，可追加以下配置（注意：关闭内置后端 `backend.enabled: false` 时，Chart 校验要求同时提供 `observability.metrics.otlpEndpoint` 或 `remoteWriteUrl`）：
 
 ```yaml
 observability:
@@ -686,7 +688,7 @@ kubectl -n cube-system get statefulsets -l app.kubernetes.io/instance=cube,cube.
 ```
 
 期望结果：
-- `cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-lifecycle-manager`、`cube-webui`、`cube-cubemastercli`（以及启用的内置 MySQL / Redis / Prometheus / Loki 或 ES / Grafana / `component-otelcol`）均为 `Running` 且 `READY`。
+- `cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-webui`、`cube-cubemastercli`（以及启用的内置 MySQL / Redis / Prometheus / Loki 或 ES / Grafana / `component-otelcol`）均为 `Running` 且 `READY`。
 - 计算面 StatefulSet 查询应返回空结果。
 
 2. **确认各 Service 暴露正常**：
@@ -851,7 +853,7 @@ curl -fsS -X DELETE "http://<API_ADDR>/sandboxes/${SANDBOX_ID}"
 kubectl -n cube-system port-forward svc/cube-grafana 3001:3001
 ```
 
-浏览器打开 `http://127.0.0.1:3001`（用户名 `admin`，密码见步骤 1.4），依次确认预置看板中出现集群（`cluster`）、各物理机 / 虚拟机节点（`node`）与沙箱数据：`cubesandbox-cluster`（集群汇总）、`cubesandbox-node`（节点汇总）、`cubesandbox-sandbox`（单沙箱明细）以及 `cubesandbox-logs`（沙箱 `stdout`/`stderr` 日志；开启控制面组件日志时同时包含折叠的 **Component logs** 分组）。
+浏览器打开 `http://127.0.0.1:3001`（用户名 `admin`，密码见步骤 1.4），依次确认预置看板中出现集群（`cluster`）、各物理机 / 虚拟机节点（`node`）与沙箱数据：`cubesandbox-cluster`（集群汇总）、`cubesandbox-node`（节点汇总）、`cubesandbox-sandbox`（单沙箱明细）、`cubesandbox-components`（组件进程指标）、`cubesandbox-network`（CubeVS 流量与 SNAT）以及 `cubesandbox-logs`（沙箱 `stdout`/`stderr` 日志及 **Component logs** 分组）。
 
 上述步骤全部成功，即表明 Kubernetes 控制面与物理机 / 虚拟机数据面的全链路已完全打通。
 
@@ -881,8 +883,8 @@ kubectl -n cube-system port-forward svc/cube-grafana 3001:3001
 
 | 镜像 / 配置类别 | 需要改写的 Helm 字段 | 说明 |
 | --- | --- | --- |
-| **Cube 自研控制面镜像**（保留 `/cube-sandbox/<镜像名>` 路径） | `global.imageRegistry` | **仅填写仓库主机名（含可选端口）**，如 `registry.internal.example.com`（不要加路径或末尾 `/`）。Chart 会自动把 `cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-lifecycle-manager`、`cube-webui`、`cubemastercli` 的官方域名替换为该主机 |
-| **Cube 自研控制面镜像**（自定义项目路径） | `images.<组件>.repository`（及 `tag`） | 若私有仓库路径不是 `/cube-sandbox/`，需逐项覆盖：`images.master`、`images.templateCenter`、`images.api`、`images.ops`、`images.proxy`、`images.lifecycleManager`、`images.webui`、`images.cubemastercli` |
+| **Cube 自研控制面镜像**（保留 `/cube-sandbox/<镜像名>` 路径） | `global.imageRegistry` | **仅填写仓库主机名（含可选端口）**，如 `registry.internal.example.com`（不要加路径或末尾 `/`）。Chart 会自动把 `cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-webui`、`cubemastercli` 的官方域名替换为该主机 |
+| **Cube 自研控制面镜像**（自定义项目路径） | `images.<组件>.repository`（及 `tag`） | 若私有仓库路径不是 `/cube-sandbox/`，需逐项覆盖：`images.master`、`images.templateCenter`、`images.api`、`images.ops`、`images.proxy`、`images.webui`、`images.cubemastercli` |
 | **非自研辅助镜像**（**不受 `global.imageRegistry` 改写**，须单独指定） | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` 用于 `cubeProxy.configureClusterDNS: true` 时的 CoreDNS 配置 Job；`helmTest.*` 用于 `helm test` 验收。若测试环境启用内置数据库 / Redis StatefulSet，还需改写 `mysql.image.repository`、`redis.image.repository`；只要开启 `observability.enabled: true`（无论是否启用内置后端）就必须改写 `observability.otelCollector.image`，仅在 `observability.backend.enabled: true` 时还需额外改写 `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
 | **私有仓库拉取凭据** | `imagePullSecrets` | 顶层字段（非 `global` 下），引用已创建的 `docker-registry` Secret，如 `imagePullSecrets: [{ name: regcred }]` |
 | **私有仓库自签 / 内部 CA**（可选） | `trustedCACerts.enabled`<br/>`trustedCACerts.certs` 或 `existingConfigMap` | 当 `cube-templatecenter` 从自签证书的私有仓库拉取业务 OCI 镜像构建模板时启用 |
@@ -904,7 +906,7 @@ images:
     repository: "registry.internal.example.com/cube-sandbox/alpine-k8s"
     tag: "1.28.15"
   # 若私有仓库项目路径不是 /cube-sandbox/，还需逐项覆盖：
-  # master / templateCenter / api / ops / proxy / lifecycleManager / webui / cubemastercli 的 repository
+  # master / templateCenter / api / ops / proxy / webui / cubemastercli 的 repository
 
 helmTest:
   image:
@@ -963,7 +965,7 @@ helmTest:
 | 镜像 | 默认引用 | `.env` 覆盖变量 | 说明 |
 | --- | --- | --- | --- |
 | `cube-egress` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **必需**（每台计算节点运行透明出站代理）；可在解压后的发布包根目录执行 `jq -r '.components["cube-egress"].version' release-manifest.json`（或 `grep -A2 '"cube-egress"' release-manifest.json`）查看精确 `<tag>` |
-| `juicefs` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1` | 仅在开启 `ONE_CLICK_ENABLE_JFS=1` 时需要 | 启用 JuiceFS 跨机快照时才需准备 |
+| `juicefs` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | 仅在开启 `ONE_CLICK_ENABLE_JFS=1` 时需要 | 启用 JuiceFS 跨机快照时才需准备 |
 
 提供计算节点镜像有两种方式，任选其一：
 

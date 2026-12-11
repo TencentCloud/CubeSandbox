@@ -166,14 +166,34 @@ export class SnapshotInfo {
   snapshotId: string;
   names: string[];
   expiresAt?: string;
+  mode?: string;
+  backend?: string;
+  remoteStatus?: string;
 
-  constructor(snapshotId: string, names: string[] = [], expiresAt?: string) {
+  constructor(
+    snapshotId: string,
+    names: string[] = [],
+    expiresAt?: string,
+    options: { mode?: string; backend?: string; remoteStatus?: string } = {},
+  ) {
     this.snapshotId = snapshotId;
     this.names = names;
     this.expiresAt = expiresAt;
+    this.mode = options.mode;
+    this.backend = options.backend;
+    this.remoteStatus = options.remoteStatus;
+  }
+
+  /** Whether the remote snapshot artifact has finished replicating. */
+  get isRemoteReady(): boolean {
+    return (this.remoteStatus ?? "").trim().toLowerCase() === "ready";
   }
 
   static fromDict(data: Record<string, any>): SnapshotInfo {
-    return new SnapshotInfo(data.snapshotID ?? "", data.names ?? [], data.expiresAt);
+    return new SnapshotInfo(data.snapshotID ?? "", data.names ?? [], data.expiresAt, {
+      mode: data.mode || undefined,
+      backend: data.backend || undefined,
+      remoteStatus: data.remoteStatus || undefined,
+    });
   }
 }

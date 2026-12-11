@@ -3,7 +3,11 @@
 
 package cubesandbox
 
-import "time"
+import (
+	"encoding/json"
+	"strings"
+	"time"
+)
 
 // Sandbox is a connected CubeSandbox instance returned by create/connect.
 type Sandbox struct {
@@ -37,11 +41,20 @@ type SandboxInfo struct {
 	// values to 0, so prefer CPUMilli for fractional CPU.
 	CPUMilli *int `json:"cpuMilli,omitempty"`
 	// MemoryMB is memory in MiB; the historical field name is retained.
-	MemoryMB     int               `json:"memoryMB"`
-	DiskSizeMB   *int              `json:"diskSizeMB,omitempty"`
-	Metadata     map[string]string `json:"metadata,omitempty"`
-	State        string            `json:"state"`
-	VolumeMounts []VolumeMount     `json:"volumeMounts,omitempty"`
+	MemoryMB          int               `json:"memoryMB"`
+	DiskSizeMB        *int              `json:"diskSizeMB,omitempty"`
+	Metadata          map[string]string `json:"metadata,omitempty"`
+	State             string            `json:"state"`
+	VolumeMounts      []VolumeMount     `json:"volumeMounts,omitempty"`
+	Backend           string            `json:"backend,omitempty"`
+	PauseSnapshotID   string            `json:"pauseSnapshotID,omitempty"`
+	PauseRemoteStatus string            `json:"pauseRemoteStatus,omitempty"`
+}
+
+// IsPauseRemoteReady reports whether the paused sandbox's remote snapshot
+// artifact has finished replicating and is ready for cross-node resume.
+func (s SandboxInfo) IsPauseRemoteReady() bool {
+	return strings.EqualFold(strings.TrimSpace(s.PauseRemoteStatus), "ready")
 }
 
 type VolumeMount struct {
@@ -91,7 +104,21 @@ type CreateOptions struct {
 	// Memory is the optional requested memory in MiB (within template
 	// [memory, maxMemory] in 128 MiB steps, x86_64 only).
 	Memory *uint32
-	Extra  map[string]any
+	// RootfsSize is the optional target writable rootfs size as a Kubernetes
+	// quantity string in 512Mi steps, up to 1Pi (e.g. "2560Mi", "20Gi").
+	// Scale-up only against the template or snapshot baseline; shrinking is
+	// rejected. Sent as CubeAPI rootfsSize.
+	RootfsSize string
+	Extra      map[string]any
+}
+
+// ConnectOptions configures Client.Connect.
+type ConnectOptions struct {
+	// Optional minimum remaining idle TTL; nil omits the field.
+	Timeout *time.Duration
+	// DistributionScope restricts resume placement to specific compute node IDs
+	// or host IPs when resuming a paused sandbox (ignored if already running).
+	DistributionScope []string
 }
 
 // UpdateNetworkOptions is the desired egress policy for Sandbox.UpdateNetwork.
@@ -197,6 +224,27 @@ type Result struct {
 	JavaScript   string         `json:"javascript,omitempty"`
 	IsMainResult bool           `json:"is_main_result,omitempty"`
 	Extra        map[string]any `json:"extra,omitempty"`
+}
+
+// UnmarshalJSON reads application/json output from "json", the key the code
+// interpreter sends, and falls back to "json_data". A "json" value that is not
+// an object, such as display(JSON([1, 2])), is ignored rather than dropping the
+// whole result.
+func (r *Result) UnmarshalJSON(data []byte) error {
+	type alias Result
+	var tmp struct {
+		alias
+		JSON json.RawMessage `json:"json"`
+	}
+	if err := json.Unmarshal(data, &tmp); err != nil {
+		return err
+	}
+	var obj map[string]any
+	if json.Unmarshal(tmp.JSON, &obj) == nil && obj != nil {
+		tmp.JSONData = obj
+	}
+	*r = Result(tmp.alias)
+	return nil
 }
 
 type Execution struct {

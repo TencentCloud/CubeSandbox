@@ -102,6 +102,13 @@ func (h *localCubeRunTemplateManager) ListLocalTemplates(ctx context.Context) (m
 			"err": err.Error(),
 		}).Warn("failed to recover local templates from jfs snapshot root")
 	}
+	// Hybrid keeps its catalog under <work>/cubestor/snapshots, same layout as
+	// xfs/s3, so the generic metadata-home recovery applies.
+	if err := h.recoverBackendMetadataHomes(ctx, cow.BackendCubestor, "cubebox", ""); err != nil {
+		log.G(ctx).WithFields(CubeLog.Fields{
+			"err": err.Error(),
+		}).Warn("failed to recover local templates from cubestor snapshot root")
+	}
 	if err := h.recoverS3LocalTemplates(ctx, ""); err != nil {
 		log.G(ctx).WithFields(CubeLog.Fields{
 			"err": err.Error(),
@@ -208,6 +215,13 @@ func (h *localCubeRunTemplateManager) EnsureCubeRunTemplate(ctx context.Context,
 		return nil, err
 	}
 	if cloned != nil {
+		if normalized, _ := cow.NormalizeBackend(backend); normalized == cow.BackendCubestor {
+			entry, err := storage.GetLocalSnapshotFor(ctx, normalized, templateID)
+			if err != nil {
+				return nil, err
+			}
+			cloned.Snapshot.Snapshot.Path = entry.MetaDir
+		}
 		return cloned, nil
 	}
 	backend, err = cow.NormalizeBackend(backend)
@@ -235,6 +249,15 @@ func (h *localCubeRunTemplateManager) EnsureCubeRunTemplate(ctx context.Context,
 	case cow.BackendS3:
 		reportRecoveryError(h.recoverS3LocalTemplates(ctx, templateID))
 	case cow.BackendJFS:
+		reportRecoveryError(h.recoverBackendMetadataHomes(ctx, backend, "cubebox", templateID))
+		if cloned, err := h.cloneAndHydrate(templateID); err != nil || cloned != nil {
+			return cloned, err
+		}
+	case cow.BackendCubestor:
+		// Hybrid publishes the same metadata home + catalog layout under
+		// <work>/cubestor, and the rootfs/memory objects are resolved through the
+		// cubestor Store by name, so metadata recovery alone makes the template
+		// runnable on any node that can reach the shared remote directory.
 		reportRecoveryError(h.recoverBackendMetadataHomes(ctx, backend, "cubebox", templateID))
 		if cloned, err := h.cloneAndHydrate(templateID); err != nil || cloned != nil {
 			return cloned, err
@@ -372,16 +395,32 @@ func metadataHomeConfigPath(home string) string {
 }
 
 func (h *localCubeRunTemplateManager) recoverBackendMetadataHomes(ctx context.Context, backend, media, templateID string) error {
+	// Shared backends (Hybrid, JFS) publish complete packages whose spec links
+	// are created before publication. Discovery/recovery must stay read-only so
+	// periodic scans never mutate shared directories or race remote cleanup.
+	allowSpecLinkRepair := backend != cow.BackendCubestor && backend != cow.BackendJFS
+	if backend == cow.BackendCubestor && templateID != "" {
+		// On-demand lookup checks local first and falls back to the shared
+		// remote catalog for this specific snapshot ID. Periodic heartbeat
+		// scans (templateID == "") intentionally skip the remote JuiceFS tree
+		// and fall through to the local-only cubestor root below so idle nodes
+		// do not walk remote JuiceFS directories every heartbeat.
+		entry, err := storage.GetLocalSnapshotFor(ctx, backend, templateID)
+		if err != nil {
+			return err
+		}
+		return h.recoverMetadataHomes(ctx, filepath.Dir(entry.SnapshotPath), media, entry.SnapshotID, allowSpecLinkRepair)
+	}
 	var first error
 	for _, kind := range []string{storage.SnapshotKindNormal, storage.SnapshotKindPause} {
-		if err := h.recoverMetadataHomes(ctx, recoverySnapshotKindRoot(backend, kind), media, templateID); err != nil && first == nil {
+		if err := h.recoverMetadataHomes(ctx, recoverySnapshotKindRoot(backend, kind), media, templateID, allowSpecLinkRepair); err != nil && first == nil {
 			first = err
 		}
 	}
 	return first
 }
 
-func (h *localCubeRunTemplateManager) recoverMetadataHomes(ctx context.Context, kindRoot, media, templateID string) error {
+func (h *localCubeRunTemplateManager) recoverMetadataHomes(ctx context.Context, kindRoot, media, templateID string, allowSpecLinkRepair bool) error {
 	if kindRoot == "" {
 		return nil
 	}
@@ -403,8 +442,10 @@ func (h *localCubeRunTemplateManager) recoverMetadataHomes(ctx context.Context, 
 		if template == nil {
 			continue
 		}
-		if entry, err := storage.ReadSnapshotCatalogAt(home); err == nil && entry != nil {
-			_ = storage.EnsureShimSpecDirLink(home, entry.SpecDir)
+		if allowSpecLinkRepair && !storage.IsSharedSnapshotPath(home) {
+			if entry, err := storage.ReadSnapshotCatalogAt(home); err == nil && entry != nil {
+				_ = storage.EnsureShimSpecDirLink(home, entry.SpecDir)
+			}
 		}
 		if media != "" {
 			template.Snapshot.Snapshot.Media = media

@@ -16,6 +16,134 @@ if ! type die >/dev/null 2>&1; then
   }
 fi
 
+reject_shared_idle_settings() {
+  local file="$1"
+  if [[ -f "${file}" ]] && grep -Eq '^[[:blank:]]*(export[[:blank:]]+)?(CUBE_IDLE_[A-Za-z0-9_]+|CUBE_PROXY_ADMIN_TOKEN)=' "${file}"; then
+    die "use per-role /etc/cubesandbox/lifecycle files, not the shared environment file ${file}"
+  fi
+}
+
+# Root-provisioned role files contain literal KEY=VALUE records, not shell.
+# Never source them, interpolate secrets into a command, or load another role's
+# file into a long-lived process. Export only the allowlisted variables.
+load_idle_role_env() {
+  local role="$1" dir="${2:-/etc/cubesandbox/lifecycle}" line key value file
+  # Provision these files before installation; never fall back to unauthenticated access.
+  # An operator's bash -x must not expose file records in journald or CI.
+  set +x
+  file="${dir}/${role}.env"
+  [[ ! -L "${dir}" && -d "${dir}" && $(stat -c '%u:%a' "${dir}") == 0:700 ]] || die "${dir} must be a root-owned 0700 directory"
+  [[ ! -L "${file}" && -f "${file}" && $(stat -c '%u:%a' "${file}") =~ ^0:(400|600)$ ]] || die "${file} must be a root-owned 0400 or 0600 file"
+  unset CUBE_IDLE_MASTER_ADDR CUBE_PROXY_ADMIN_TOKEN CUBE_ADMIN_TOKEN
+  local -A seen=()
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    case "${line}" in ''|'#'*) continue ;; esac
+    [[ "${line}" == *=* ]] || die "invalid record in ${file}"
+    key="${line%%=*}"; value="${line#*=}"
+    case "${role}:${key}" in
+      cubemaster:CUBE_PROXY_ADMIN_TOKEN|cube-proxy:CUBE_IDLE_MASTER_ADDR|cube-proxy:CUBE_PROXY_ADMIN_TOKEN) ;;
+      *) die "unexpected setting in ${file}" ;;
+    esac
+    [[ ! ${seen[${key}]+x} ]] || die "duplicate setting in ${file}"
+    seen[${key}]=1
+    export "${key}=${value}"
+  done < "${file}"
+  case "${role}" in
+    cubemaster)
+      [[ ${CUBE_PROXY_ADMIN_TOKEN:-} =~ ^[A-Za-z0-9_-]{32,256}$ ]] || die "invalid token in ${file}"
+      ;;
+    cube-proxy)
+      [[ ${CUBE_PROXY_ADMIN_TOKEN:-} =~ ^[A-Za-z0-9_-]{32,256}$ ]] || die "invalid token in ${file}"
+      validate_host_port "${CUBE_IDLE_MASTER_ADDR:-}" CUBE_IDLE_MASTER_ADDR
+      ;;
+    *) die "unsupported lifecycle role" ;;
+  esac
+}
+
+_generate_idle_token() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+  else
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+  fi
+}
+
+# Auto-generate isolated per-role credentials for a fresh single-host control
+# install when none have been pre-provisioned, matching MySQL/Redis/CubeAPI UX.
+ensure_local_idle_credentials() {
+  local role="$1" dir="${2:-/etc/cubesandbox/lifecycle}"
+  [[ "${role}" == control ]] || return 0
+  if [[ -e "${dir}/cubemaster.env" || -e "${dir}/cube-proxy.env" ]]; then
+    return 0
+  fi
+  set +x
+  local master_port="${CUBE_MASTER_HTTP_PORT:-8089}"
+  local admin_tok
+  admin_tok="$(_generate_idle_token)"
+  if (( EUID == 0 )); then
+    install -d -m 0700 -o 0 -g 0 "${dir}"
+  else
+    install -d -m 0700 "${dir}"
+  fi
+  (
+    umask 0177
+    printf 'CUBE_PROXY_ADMIN_TOKEN=%s\n' \
+      "${admin_tok}" > "${dir}/cubemaster.env"
+    printf 'CUBE_IDLE_MASTER_ADDR=127.0.0.1:%s\nCUBE_PROXY_ADMIN_TOKEN=%s\n' \
+      "${master_port}" "${admin_tok}" > "${dir}/cube-proxy.env"
+  )
+  chmod 0600 "${dir}/cubemaster.env" "${dir}/cube-proxy.env"
+}
+
+# Run in a subshell so no role secret reaches another service.
+validate_idle_host_credentials() (
+  set +x
+  local role="$1" dir="${2:-/etc/cubesandbox/lifecycle}" admin
+  [[ "${role}" == control ]] || return 0
+  load_idle_role_env cube-proxy "${dir}"
+  admin="${CUBE_PROXY_ADMIN_TOKEN}"
+  load_idle_role_env cubemaster "${dir}"
+  [[ "${CUBE_PROXY_ADMIN_TOKEN}" == "${admin}" ]] || die "Proxy admin credential must match Master"
+)
+
+# A stopped local service cannot prove that work accepted elsewhere has drained.
+require_executor_drain_ack() {
+  local prefix="$1" ack="$2"
+  if [[ -d "${prefix}/cube-lifecycle-manager" || -f "${prefix}/systemd/cube-sandbox-cube-lifecycle-manager.service" ]]; then
+    [[ "${ack}" == 1 ]] || die "fence ingress/writes, drain all old executors cluster-wide, stop/disable them and remove their containers; then rerun with ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED=1 (see README)"
+  fi
+}
+
+# Do not kill an executor: it may still own an in-flight pause or resume.
+# Reject stopped containers too (including renamed Compose services), since
+# a restart policy or a unit could bring them back after the upgrade.
+check_retired_executor_absent() {
+  local service=cube-lifecycle-manager old_unit=cube-sandbox-cube-lifecycle-manager.service containers active_units unit_files unit_state
+  containers=$(docker ps -a --format '{{.Names}} {{.Image}} {{.Label "com.docker.compose.service"}}') || die "cannot verify retired executor containers are absent"
+  if awk -v name="${CUBE_LCM_CONTAINER_NAME:-${service}}" -v svc="${service}" '$1==name || $1==svc || $3==svc || $2 ~ /(^|\/)cube-lifecycle-manager([:@]|$)/ {found=1} END {exit !found}' <<<"${containers}"; then
+    die "drain all legacy lifecycle executors and remove their containers before starting Master"
+  fi
+  # Do not pass a unit pattern or --state filter to list-units / list-unit-files:
+  # systemd 247+ (including 255) exits 1 when a filtered list-unit-files query
+  # matches zero units, which breaks both fresh installs and already-disabled upgrades.
+  active_units=$(systemctl list-units --no-legend --plain) || die "cannot verify retired executor unit is stopped"
+  if awk -v unit="${old_unit}" '$1 == unit && ($3 == "active" || $3 == "activating" || $3 == "deactivating" || $3 == "reloading") { found=1; exit } END { exit !found }' <<<"${active_units}"; then
+    die "drain and disable ${old_unit} before starting Master"
+  fi
+  unit_files=$(systemctl list-unit-files --no-legend) || die "cannot verify retired executor unit is disabled"
+  unit_state=$(awk -v unit="${old_unit}" '$1 == unit { print $2; exit }' <<<"${unit_files}")
+  case "${unit_state}" in
+    enabled|enabled-runtime)
+      die "disable ${old_unit} before starting Master"
+      ;;
+  esac
+  if pgrep -f '^([^[:space:]]*/)?cube-lifecycle-manager([[:space:]]|$)' >/dev/null; then
+    die "a legacy lifecycle process is still running; drain and stop it before starting Master"
+  else
+    [[ $? == 1 ]] || die "cannot verify retired executor processes are absent"
+  fi
+}
+
 normalize_s3_addressing_style() {
   local value="$1"
   local LC_ALL=C

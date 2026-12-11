@@ -51,7 +51,7 @@ render "$TMP_DIR/base.yaml"
 render "$TMP_DIR/pause.yaml" --set nodeRollout.upgradeStrategy.pauseResume.pauseConcurrency=12
 render "$TMP_DIR/host.yaml" --set cubeNode.hostNetwork=true --set global.platform=tke
 render "$TMP_DIR/tke.yaml" --set global.platform=tke
-render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true
+render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false
 render "$TMP_DIR/podnet.yaml" \
   --set cubeNode.hostNetwork=false \
   --set bootstrap.nodeInit.checkHostPorts=false
@@ -78,8 +78,35 @@ host_init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$T
 [[ "$host_init_order" == wait-node-prep ]] || fail "unexpected host networking init containers: $host_init_order"
 grep -A1 'name: CUBE_EGRESS_NET_SKIP_TEARDOWN$' "$TMP_DIR/host-node.yaml" | grep -q 'value: "false"$' \
   || fail "CubeEgress must tear down its rules on the host network"
-[[ "$(grep -A1 'name: CUBE_NODE_HOST_NETWORK$' "$TMP_DIR/host.yaml" | grep -c 'value: "true"$')" == 5 ]] \
-  || fail "host mode must reach preflight and node preparation"
+[[ "$(grep -A1 'name: CUBE_NODE_HOST_NETWORK$' "$TMP_DIR/host.yaml" | grep -c 'value: "true"$')" == 6 ]] \
+  || fail "host mode must reach preflight, node preparation and storage waiters"
+# Storage waiters must validate the CubeNode mode, not their own Pod network.
+for mode in false true; do
+  render "$TMP_DIR/storage-$mode.yaml" \
+    --set "cubeNode.hostNetwork=$mode" \
+    --set cubeJuiceFS.enabled=true --set cubeCubestor.enabled=true
+  python3 - "$TMP_DIR/storage-$mode.yaml" "$mode" <<'PY_STORAGE'
+import pathlib
+import re
+import sys
+
+rendered = pathlib.Path(sys.argv[1]).read_text()
+expected = sys.argv[2]
+for component, container in (
+    ("cube-node-bootstrap", "write-node-prep-ready"),
+    ("cube-juicefs", "wait-node-prep"),
+    ("cube-cubestor", "wait-node-prep"),
+):
+    template = rendered.split(f"  template-{component}.yaml: |", 1)[1]
+    template = re.split(r"\n  [^ ]", template, maxsplit=1)[0]
+    block = template.split(f"        - name: {container}\n", 1)[1]
+    block = re.split(r"\n        - name: |\n      (?:containers|volumes):", block, maxsplit=1)[0]
+    values = re.findall(r'- name: CUBE_NODE_HOST_NETWORK\n\s+value: "(true|false)"', block)
+    if values != [expected]:
+        raise SystemExit(f"{component}/{container}: expected network mode {expected}, got {values}")
+PY_STORAGE
+done
+
 grep -q 'tke.cloud.tencent.com/vpc-ip-claim-delete-policy: Never' "$TMP_DIR/tke-node.yaml" \
   || fail "TKE Pod mode must retain the fixed-IP annotation"
 [[ "$(grep -c 'tke.cloud.tencent.com/eni-ip:' "$TMP_DIR/tke-node.yaml")" == 2 ]] \
@@ -184,7 +211,7 @@ if base.get("CHECK_HOST_PORTS") != "true":
     raise SystemExit(f"CHECK_HOST_PORTS must default to true, got {base.get('CHECK_HOST_PORTS')!r}")
 if base.get("CUBE_NODE_HOST_NETWORK") != "false":
     raise SystemExit("the default render must tell node-init it is on the Pod network")
-if base.get("HOST_PORT_RESERVED_PORTS") != "9998 9999 9966":
+if base.get("HOST_PORT_RESERVED_PORTS") != "9998 9999 9966 4420":
     raise SystemExit(f"unexpected default port set: {base.get('HOST_PORT_RESERVED_PORTS')!r}")
 if base.get("PREP_GENERATION") != "2":
     raise SystemExit(f"prepGeneration must be pinned at 2 so already-ready nodes re-run node-init, got {base.get('PREP_GENERATION')!r}")
@@ -194,7 +221,7 @@ if podnet.get("CHECK_HOST_PORTS") != "false":
     raise SystemExit("bootstrap.nodeInit.checkHostPorts=false must reach node-init")
 PY
 
-render "$TMP_DIR/s3lvol-pods.yaml" --set cubeS3lvol.enabled=true --set-string cubeS3lvol.listenPort=5520
+render "$TMP_DIR/s3lvol-pods.yaml" --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false --set-string cubeS3lvol.listenPort=5520
 extract_bootstrap "$TMP_DIR/s3lvol-pods.yaml" > "$TMP_DIR/s3lvol-bootstrap.yaml"
 grep -q 'HOST_PORT_RESERVED_PORTS' "$TMP_DIR/s3lvol-bootstrap.yaml" || fail "expected the port env"
 if ! grep -A1 'name: HOST_PORT_RESERVED_PORTS' "$TMP_DIR/s3lvol-bootstrap.yaml" | grep -q '"9998 9999 9966 5520"'; then
@@ -334,6 +361,7 @@ run_check() {
     CHECK_HOST_PORTS="$1"
     CUBE_NODE_HOST_NETWORK="$2"
     CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK="$3"
+    ALWAYS_HOST_PORT_RESERVED_PORTS="${4:-}"
     check_host_ports
   )
 }
@@ -358,6 +386,7 @@ assert_check_runs true true 0
 assert_check_runs true true 1
 assert_check_skipped false true 0
 assert_check_skipped true false 0
+assert_check_runs true false 0 4420
 
 # Query host CIDRs in the host network namespace.
 cidr_fn="$(sed -n '/^cidr_ip()/,/^}/p' "$REPO_ROOT/deploy/kubernetes/images/scripts/cube-node-init.sh")"

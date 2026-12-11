@@ -48,6 +48,9 @@ controlPlane:
   master:
     persistence:
       storageClassName: cube-cbs-wffc
+  templateCenter:
+    scratch:
+      storageClassName: cube-cbs-wffc
 
 mysql:
   persistence:
@@ -58,6 +61,12 @@ redis:
     storageClassName: cube-cbs-wffc
 
 cubeJuiceFS:
+  metadata:
+    redis:
+      persistence:
+        storageClassName: cube-cbs-wffc
+
+cubeCubestor:
   metadata:
     redis:
       persistence:

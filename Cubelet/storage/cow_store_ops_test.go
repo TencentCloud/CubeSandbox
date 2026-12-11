@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -424,5 +425,68 @@ func TestReleaseRollbackReplacedVolumesSkipsNilRootfs(t *testing.T) {
 
 	require.NoError(t, ReleaseRollbackReplacedVolumes(context.Background(), cow.BackendS3, "sb-1", nil))
 	require.Empty(t, engine.deletedVolumes)
+	require.Empty(t, engine.deactivatedVolumes)
+}
+
+func TestCommitRootfsForVsCommitPauseRootfsForCubestorFollow(t *testing.T) {
+	cubestorStore, calls := newFakeCubestorStore(t)
+	cubestorTestImages(t, "sb-1-rootfs-gen0", 8192, cubestorStore.localDir, cubestorStore.sharedDir)
+
+	prev := localStorage
+	t.Cleanup(func() { localStorage = prev })
+	localStorage = &local{
+		config: &Config{
+			StorageBackend: StorageBackendCow,
+			Cow:            CowInlineConfig{Cubestor: CowCubestorUserConfig{Enable: true}},
+		},
+		cubestorManager: cubestorStore,
+	}
+
+	src := &CowSnapshotObject{Name: "sb-1-rootfs-gen0", Kind: cow.KindSnapshot}
+	_, err := CommitRootfsFor(context.Background(), cow.BackendCubestor, src, "snap-live")
+	require.NoError(t, err)
+
+	_, err = CommitPauseRootfsFor(context.Background(), cow.BackendCubestor, src, "snap-pause")
+	require.NoError(t, err)
+
+	joined := strings.Join(*calls, "\n")
+	require.Contains(t, joined, "clone sb-1-rootfs-gen0 tpl-snap-live-rootfs")
+	require.NotContains(t, joined, "clone --follow true sb-1-rootfs-gen0 tpl-snap-live-rootfs")
+	require.Contains(t, joined, "clone --follow true sb-1-rootfs-gen0 tpl-snap-pause-rootfs")
+}
+
+func TestFlushObjectCacheForDispatchesToCubestorAndNoOpsElsewhere(t *testing.T) {
+	cubestorStore, calls := newFakeCubestorStore(t)
+	mem := "tpl-snap-cache-flush-memory"
+	cubestorTestImages(t, mem, 8192, cubestorStore.localDir, cubestorStore.sharedDir)
+	cubestorStore.readDevice = func(device string) (cubestorDeviceIdentity, error) {
+		return cubestorDeviceIdentity{
+			Name:      mem,
+			Socket:    cubestorStore.socketPath,
+			SizeBytes: 8192,
+		}, nil
+	}
+	dev, err := cubestorStore.ResolveDevPath(context.Background(), mem, cowKindSnapshot)
+	require.NoError(t, err)
+
+	engine := &fakeCowEngine{}
+	prev := localStorage
+	t.Cleanup(func() { localStorage = prev })
+	localStorage = &local{
+		config: &Config{
+			StorageBackend: StorageBackendCow,
+			Cow:            CowInlineConfig{Cubestor: CowCubestorUserConfig{Enable: true}},
+		},
+		cowManager:      &XfsCow{engine: engine},
+		cubestorManager: cubestorStore,
+	}
+
+	*calls = nil
+	require.NoError(t, FlushObjectCacheFor(context.Background(), cow.BackendCubestor, mem, cowKindSnapshot))
+	require.Equal(t, []string{"flush --light --device " + dev}, *calls)
+	require.True(t, cubestorStore.ownsDevice(mem))
+
+	// Non-cubestor stores without cacheFlusher are a no-op.
+	require.NoError(t, FlushObjectCacheFor(context.Background(), cow.BackendXFS, mem, cowKindSnapshot))
 	require.Empty(t, engine.deactivatedVolumes)
 }

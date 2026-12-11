@@ -31,6 +31,10 @@ type BuildOptions struct {
 	// callback receives the rootfs directory path that mkfs.ext4 will consume.
 	// A non-nil error aborts the build.
 	PostRootfsExport func(ctx context.Context, rootfsDir string) error
+	// SkipSHA256 leaves BuildResult.SHA256 empty. Set it when the caller
+	// uploads the ext4 right away: the store hashes the bytes while uploading,
+	// so hashing here would read the whole image a second time.
+	SkipSHA256 bool
 }
 
 // ErrPostExportPermanent marks a PostRootfsExport failure that depends only

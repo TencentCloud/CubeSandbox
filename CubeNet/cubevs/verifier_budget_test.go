@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 )
 
 // verifierInsnBudget leaves generous headroom under the kernel's 1M complexity
@@ -56,6 +57,34 @@ func TestVerifierInstructionBudget(t *testing.T) {
 				if insns > verifierInsnBudget {
 					t.Errorf("%s verified %d instructions, budget is %d",
 						progName, insns, verifierInsnBudget)
+				}
+			}
+		})
+	}
+}
+
+// Linux 5.4 rejects programs that mix tail calls and BPF subprogram calls.
+// Inspect the compiled objects even when kernel BPF loading is unavailable.
+func TestTailCallProgramsHaveNoBPFSubcalls(t *testing.T) {
+	objects := map[string]func() (*ebpf.CollectionSpec, error){
+		"localgw": loadLocalgw,
+		"mvmtap":  loadMvmtap,
+		"nodenic": loadNodenic,
+	}
+	for name, load := range objects {
+		t.Run(name, func(t *testing.T) {
+			spec, err := load()
+			if err != nil {
+				t.Fatalf("load spec: %v", err)
+			}
+			for progName, prog := range spec.Programs {
+				hasTailCall, hasSubcall := false, false
+				for _, ins := range prog.Instructions {
+					hasTailCall = hasTailCall || (ins.IsBuiltinCall() && ins.Constant == int64(asm.FnTailCall))
+					hasSubcall = hasSubcall || ins.IsFunctionCall()
+				}
+				if hasTailCall && hasSubcall {
+					t.Errorf("%s mixes tail calls and BPF subcalls; incompatible with Linux 5.4", progName)
 				}
 			}
 		})

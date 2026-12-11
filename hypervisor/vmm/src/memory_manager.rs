@@ -312,6 +312,7 @@ pub struct MemoryManager {
     sgx_epc_region: Option<SgxEpcRegion>,
     user_provided_zones: bool,
     snapshot_memory_ranges: MemoryRangeTable,
+    training_restore_ranges: Option<MemoryRangeTable>,
     /// Whether the soft-dirty tracker is currently armed (i.e. the previous
     /// snapshot cycle ended with a successful `clear_soft_dirty()`, so the
     /// pagemap bit-55 set this cycle reflects only writes that happened
@@ -1339,6 +1340,7 @@ impl MemoryManager {
             sgx_epc_region: None,
             user_provided_zones,
             snapshot_memory_ranges: MemoryRangeTable::default(),
+            training_restore_ranges: None,
             soft_dirty_armed: AtomicBool::new(false),
             memory_zones,
             guest_ram_mappings: Vec::new(),
@@ -1412,7 +1414,9 @@ impl MemoryManager {
                 None,
             )?;
 
-            if !fast_restore {
+            if fast_restore {
+                mm.lock().unwrap().training_restore_ranges = Some(mem_snapshot.memory_ranges);
+            } else {
                 info!("restore shared map, fall back to slow restore");
                 mm.lock()
                     .unwrap()
@@ -1423,6 +1427,26 @@ impl MemoryManager {
         } else {
             Err(Error::RestoreMissingSourceUrl)
         }
+    }
+
+    pub(crate) fn sample_training_pagemap(
+        &self,
+    ) -> anyhow::Result<crate::api::TrainingPagemapSample> {
+        let ranges = self
+            .training_restore_ranges
+            .as_ref()
+            .filter(|ranges| !ranges.is_empty())
+            .ok_or_else(|| anyhow!("pagemap training requires an enabled private file restore"))?;
+        let start = std::time::Instant::now();
+        let (ranges, stats) =
+            filter_memory_ranges_by_pagemap_anon(&self.guest_memory.memory(), ranges)?;
+        Ok(crate::api::TrainingPagemapSample {
+            host_page_size: host_page_size(),
+            scan_us: start.elapsed().as_micros() as u64,
+            scanned_pages: stats.total_pages,
+            swapped_pages: stats.swapped_pages,
+            ranges,
+        })
     }
 
     fn support_fast_restore_check(config: &MemoryConfig) -> bool {

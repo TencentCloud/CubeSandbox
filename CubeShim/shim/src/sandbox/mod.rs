@@ -5,6 +5,7 @@
 pub mod config;
 pub mod device;
 pub mod disk;
+pub mod kernel_cmdline;
 pub mod net;
 pub mod pmem;
 pub mod sb;

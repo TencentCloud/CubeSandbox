@@ -215,7 +215,8 @@ struct mvm_meta {
 	__u8 dns_policy_flags;
 	__u8 reserved0[3];	/* aligns policy_version; reserved starts at an odd offset */
 	__u32 policy_version;
-	__u8 reserved[48];
+	__u64 last_active_ns;	/* approximate monotonic ns of last mapped inbound packet (unlocked; may step back) */
+	__u8 reserved[40];
 };
 
 /* https://elixir.bootlin.com/linux/v5.4.217/source/include/uapi/linux/if_arp.h#L144 */

@@ -67,6 +67,7 @@ func TestClassify(t *testing.T) {
 		want    Kind
 	}{
 		{ErrSnapshotModeInvalid + ": bad", KindClientError},
+		{ErrSnapshotRollbackMountsChanged + ": data", KindPrecondition},
 		{ErrFilesystemOnlyRollback + ": snap-1", KindClientError},
 		{ErrFilesystemOnlyFreezeUnsupported + ": no agent", KindPrecondition},
 		{ErrFilesystemOnlyRootfsUnsupported + ": no disk", KindPrecondition},

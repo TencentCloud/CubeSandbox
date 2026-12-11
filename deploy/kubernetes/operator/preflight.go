@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -13,9 +14,10 @@ import (
 )
 
 type preflightSelection struct {
-	Compute map[string]string `json:"compute"`
-	PVM     map[string]string `json:"pvm"`
-	Rollout rolloutOptions    `json:"rollout"`
+	Compute          map[string]string `json:"compute"`
+	PVM              map[string]string `json:"pvm"`
+	Rollout          rolloutOptions    `json:"rollout"`
+	PVMKernelPattern string            `json:"pvmKernelPattern"`
 }
 
 func (c *controller) writePVMTargets(ctx context.Context, payload, path string) error {
@@ -35,29 +37,43 @@ func (c *controller) writePVMTargets(ctx context.Context, payload, path string) 
 	for index := range sets.Items {
 		set := &sets.Items[index]
 		owner := metav1.GetControllerOf(set)
-		if owner != nil && owner.Kind == "ConfigMap" && owner.Name == c.templateName && set.Labels[componentLabel] == cubeNodeComponent {
+		if owner == nil || owner.Kind != "ConfigMap" || owner.Name != c.templateName {
+			continue
+		}
+		if set.Labels[componentLabel] == cubeNodeComponent {
 			existing[set.Annotations[targetNode]] = true
 		}
 	}
-	targets, err := selectPVMTargets(nodes.Items, selection, existing)
+	targets, existingNonPVM, err := selectPVMTargets(nodes.Items, selection, existing)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(strings.Join(targets, "\n")), 0644)
+	if err := os.WriteFile(path, []byte(strings.Join(targets, "\n")), 0644); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(filepath.Dir(path), "existing-non-pvm-nodes.txt"), []byte(strings.Join(existingNonPVM, "\n")), 0644)
 }
 
-func selectPVMTargets(nodes []core.Node, selection preflightSelection, existing map[string]bool) ([]string, error) {
+func selectPVMTargets(nodes []core.Node, selection preflightSelection, existing map[string]bool) ([]string, []string, error) {
 	scope := evaluateRolloutScope(nodes, selection.Rollout)
 	if err := scope.validate(nodes, selection.Rollout); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	selector := labels.SelectorFromSet(selection.PVM)
-	var targets []string
-	for _, node := range nodes {
-		if selector.Matches(labels.Set(node.Labels)) && (!existing[node.Name] || scope.TargetNodes[node.Name]) {
+	var targets, existingNonPVM []string
+	for index := range nodes {
+		node := &nodes[index]
+		if !selector.Matches(labels.Set(node.Labels)) {
+			continue
+		}
+		if !existing[node.Name] || scope.TargetNodes[node.Name] {
 			targets = append(targets, "node/"+node.Name)
+		}
+		if existing[node.Name] && !nodeRunsPVMKernel(node, selection.PVMKernelPattern) && scope.TargetNodes[node.Name] {
+			existingNonPVM = append(existingNonPVM, "node/"+node.Name)
 		}
 	}
 	sort.Strings(targets)
-	return targets, nil
+	sort.Strings(existingNonPVM)
+	return targets, existingNonPVM, nil
 }

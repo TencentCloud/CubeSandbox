@@ -17,6 +17,7 @@ import (
 
 type fakeCowEngine struct {
 	createVolumePath            string
+	createdVolumeSize           uint64
 	createVolumeErr             error
 	createVolumes               []string
 	createVolumeSizes           map[string]uint64
@@ -33,6 +34,7 @@ type fakeCowEngine struct {
 	deactivateErr               error
 	volumeInfos                 map[string]*cubecow.Volume
 	volumeInfoErrs              map[string]error
+	volumeInfoCalls             []string
 	objectInfoCalls             []string
 	listSnapshots               map[string][]cubecow.Snapshot
 	listSnapshotsErr            error
@@ -76,12 +78,17 @@ func (f *fakeCowEngine) CreateVolume(name string, sizeBytes uint64) (string, err
 	if f.volumeInfos == nil {
 		f.volumeInfos = map[string]*cubecow.Volume{}
 	}
-	if f.createVolumeErr == nil {
-		if _, ok := f.volumeInfos[name]; !ok {
-			f.volumeInfos[name] = &cubecow.Volume{DevicePath: f.createVolumePath, SizeBytes: sizeBytes}
-		}
+	if f.createVolumeErr != nil {
+		return f.createVolumePath, f.createVolumeErr
 	}
-	return f.createVolumePath, f.createVolumeErr
+	if _, exists := f.volumeInfos[name]; exists {
+		return "", &cubecow.CowError{Code: cubecow.SemAlreadyExists, RawRC: int32(cubecow.SemAlreadyExists)}
+	}
+	if f.createdVolumeSize != 0 {
+		sizeBytes = f.createdVolumeSize
+	}
+	f.volumeInfos[name] = &cubecow.Volume{DevicePath: f.createVolumePath, SizeBytes: sizeBytes}
+	return f.createVolumePath, nil
 }
 
 func (f *fakeCowEngine) CreateSnapshotFromVolume(sourceName, snapshotName string, activate bool) (string, error) {
@@ -176,7 +183,11 @@ func (f *fakeCowEngine) DeleteVolume(name string) error {
 	if err, ok := f.deleteErrByName[name]; ok {
 		return err
 	}
-	return f.deleteVolumeErr
+	if f.deleteVolumeErr != nil {
+		return f.deleteVolumeErr
+	}
+	delete(f.volumeInfos, name)
+	return nil
 }
 
 func (f *fakeCowEngine) DeleteSnapshot(name string) error {
@@ -209,6 +220,7 @@ func (f *fakeCowEngine) ResizeVolume(name string, newSizeBytes uint64) (uint64, 
 }
 
 func (f *fakeCowEngine) GetVolumeInfo(name string) (*cubecow.Volume, error) {
+	f.volumeInfoCalls = append(f.volumeInfoCalls, name)
 	if err := f.volumeInfoErrs[name]; err != nil {
 		return nil, err
 	}
@@ -220,7 +232,13 @@ func (f *fakeCowEngine) GetVolumeInfo(name string) (*cubecow.Volume, error) {
 
 func (f *fakeCowEngine) GetObjectInfo(name string) (*cubecow.Volume, error) {
 	f.objectInfoCalls = append(f.objectInfoCalls, name)
-	return f.GetVolumeInfo(name)
+	if err := f.volumeInfoErrs[name]; err != nil {
+		return nil, err
+	}
+	if f.volumeInfos == nil {
+		return nil, nil
+	}
+	return f.volumeInfos[name], nil
 }
 
 func (f *fakeCowEngine) ListSnapshots(volumeName string, pageSize uint64, pageToken string) (*cubecow.ListSnapshotsResult, error) {
@@ -273,7 +291,7 @@ func TestCreateDefaultMediumVolumeFormatsNewVolume(t *testing.T) {
 		return nil
 	})
 
-	volume, err := manager.CreateDefaultMediumVolume(context.Background(), "sb1", "data", 1024)
+	volume, err := manager.CreateDefaultMediumVolume(context.Background(), "sb1", "data", 0, 1024)
 	require.NoError(t, err)
 	require.NotNil(t, volume)
 	assert.Equal(t, []string{"/dev/mapper/sb-sb1-data"}, formatted)
@@ -283,42 +301,68 @@ func TestCreateDefaultMediumVolumeFormatsNewVolume(t *testing.T) {
 }
 
 func TestCreateDefaultMediumVolumeSkipsFormatForExistingVolume(t *testing.T) {
-	engine := &fakeCowEngine{
-		createVolumeErr: &cubecow.CowError{Code: cubecow.SemAlreadyExists, RawRC: int32(cubecow.SemAlreadyExists)},
-		volumeInfos: map[string]*cubecow.Volume{
-			"sb-sb1-data": {DevicePath: "/dev/mapper/existing"},
-		},
+	for _, tc := range []struct {
+		name   string
+		gen    uint32
+		volume string
+		s3     bool
+	}{
+		{name: "legacy", volume: "sb-sb1-data"},
+		{name: "same generation XFS", gen: 23, volume: "sb-sb1-data-gen23"},
+		{name: "same generation S3", gen: 23, volume: "sb-sb1-data-gen23", s3: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const path = "/dev/mapper/existing"
+			engine := &fakeCowEngine{
+				volumeInfos:   map[string]*cubecow.Volume{tc.volume: {DevicePath: path}},
+				activatePaths: map[string]string{tc.volume: path},
+			}
+			var store cow.Store = &XfsCow{engine: engine}
+			if tc.s3 {
+				store = &S3Cow{engine: engine}
+			}
+			stubInitDefaultMediumDevice(t, func(string) error {
+				t.Error("retry must not format an existing volume")
+				return nil
+			})
+
+			volume, err := store.CreateDefaultMediumVolume(t.Context(), "sb1", "data", tc.gen, 1024)
+			require.NoError(t, err)
+			require.NotNil(t, volume)
+			assert.Empty(t, engine.deletedVolumes)
+			assert.Equal(t, []string{tc.volume}, engine.createVolumes)
+			assert.Equal(t, tc.volume, volume.VolumeName)
+			assert.Equal(t, uint32(0), volume.Gen)
+			assert.Equal(t, path, volume.FilePath)
+		})
 	}
-	manager := &CowVolumeManager{engine: engine}
-
-	var formatted []string
-	stubInitDefaultMediumDevice(t, func(devicePath string) error {
-		formatted = append(formatted, devicePath)
-		return nil
-	})
-
-	volume, err := manager.CreateDefaultMediumVolume(context.Background(), "sb1", "data", 1024)
-	require.NoError(t, err)
-	require.NotNil(t, volume)
-	assert.Empty(t, formatted)
-	assert.Empty(t, engine.deletedVolumes)
-	assert.Equal(t, "/dev/mapper/existing", volume.FilePath)
 }
 
 func TestCreateDefaultMediumVolumeCleansUpWhenFormatFails(t *testing.T) {
-	engine := &fakeCowEngine{createVolumePath: "/dev/mapper/sb-sb1-data"}
-	manager := &CowVolumeManager{engine: engine}
-
-	stubInitDefaultMediumDevice(t, func(devicePath string) error {
-		_ = devicePath
-		return errors.New("format failed")
-	})
-
-	volume, err := manager.CreateDefaultMediumVolume(context.Background(), "sb1", "data", 1024)
-	require.Nil(t, volume)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "initialize cubecow default medium")
-	assert.Equal(t, []string{"sb-sb1-data"}, engine.deletedVolumes)
+	for _, tc := range []struct {
+		name   string
+		gen    uint32
+		volume string
+		s3     bool
+	}{
+		{name: "legacy", volume: "sb-sb1-data"},
+		{name: "generation XFS", gen: 23, volume: "sb-sb1-data-gen23"},
+		{name: "generation S3", gen: 23, volume: "sb-sb1-data-gen23", s3: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &fakeCowEngine{createVolumePath: "/dev/mapper/" + tc.volume}
+			var store cow.Store = &XfsCow{engine: engine}
+			if tc.s3 {
+				store = &S3Cow{engine: engine}
+			}
+			stubInitDefaultMediumDevice(t, func(string) error { return errors.New("format failed") })
+			volume, err := store.CreateDefaultMediumVolume(t.Context(), "sb1", "data", tc.gen, 1024)
+			require.Nil(t, volume)
+			require.ErrorContains(t, err, "initialize cubecow default medium")
+			assert.Equal(t, []string{tc.volume}, engine.deletedVolumes)
+			assert.Empty(t, engine.volumeInfos)
+		})
+	}
 }
 
 func TestCreateTemplateBuildRootfsFormatsNewVolume(t *testing.T) {
@@ -532,10 +576,8 @@ func TestTemplateArtifactsRejectAlreadyExists(t *testing.T) {
 
 func TestCreateMemoryVolumeResizesSmallNewVolume(t *testing.T) {
 	engine := &fakeCowEngine{
-		createVolumePath: "/dev/mapper/tpl-snap-memory",
-		volumeInfos: map[string]*cubecow.Volume{
-			"tpl-snap-memory": {DevicePath: "/dev/mapper/tpl-snap-memory", SizeBytes: 512},
-		},
+		createVolumePath:  "/dev/mapper/tpl-snap-memory",
+		createdVolumeSize: 512,
 	}
 	manager := &CowVolumeManager{engine: engine}
 
@@ -548,11 +590,9 @@ func TestCreateMemoryVolumeResizesSmallNewVolume(t *testing.T) {
 
 func TestCreateMemoryVolumeCleansUpWhenResizeFails(t *testing.T) {
 	engine := &fakeCowEngine{
-		createVolumePath: "/dev/mapper/tpl-snap-memory",
-		resizeErr:        errors.New("resize failed"),
-		volumeInfos: map[string]*cubecow.Volume{
-			"tpl-snap-memory": {DevicePath: "/dev/mapper/tpl-snap-memory", SizeBytes: 512},
-		},
+		createVolumePath:  "/dev/mapper/tpl-snap-memory",
+		createdVolumeSize: 512,
+		resizeErr:         errors.New("resize failed"),
 	}
 	manager := &CowVolumeManager{engine: engine}
 
@@ -582,6 +622,105 @@ func TestRollbackDeriveNewGenResizesSmallSnapshot(t *testing.T) {
 	assert.Equal(t, "sb-sandbox-rootfs-gen2", volume.VolumeName)
 	assert.Equal(t, cowKindSnapshot, volume.Kind)
 	assert.Equal(t, uint32(2), volume.Gen)
+}
+
+func TestRollbackDeriveNewGenDerivesVolumeWhenSourceSmallerThanDesired(t *testing.T) {
+	engine := &fakeCowEngine{
+		volumeInfos: map[string]*cubecow.Volume{
+			"tpl-snap-rootfs":        {DevicePath: "/mnt/cow/tpl-snap-rootfs", SizeBytes: 1024},
+			"sb-sandbox-rootfs-gen0": {DevicePath: "/mnt/cow/sb-sandbox-rootfs-gen0", SizeBytes: 1024},
+		},
+	}
+	manager := &CowVolumeManager{engine: engine}
+
+	volume, err := manager.RollbackDeriveNewGen(context.Background(), "sandbox", "tpl-snap-rootfs", 0, 4096)
+	require.NoError(t, err)
+	require.NotNil(t, volume)
+
+	assert.Empty(t, engine.createSnapshots)
+	assert.Equal(t, [][2]string{{"tpl-snap-rootfs", "sb-sandbox-rootfs-gen0"}}, engine.createVolumeFromSnapshots)
+	assert.Equal(t, uint64(4096), engine.resizedVolumes["sb-sandbox-rootfs-gen0"])
+	assert.Equal(t, "sb-sandbox-rootfs-gen0", volume.VolumeName)
+	assert.Equal(t, cowKindVolume, volume.Kind)
+	assert.Equal(t, uint32(0), volume.Gen)
+	assert.True(t, volume.Resized)
+}
+
+func TestRollbackDeriveNewGenResizeIsRetryIdempotent(t *testing.T) {
+	t.Run("first_attempt_succeeds_second_attempt_reuses_resized_volume", func(t *testing.T) {
+		engine := &fakeCowEngine{
+			volumeInfos: map[string]*cubecow.Volume{
+				"tpl-snap-rootfs": {DevicePath: "/mnt/cow/tpl-snap-rootfs", SizeBytes: 2048},
+			},
+		}
+		manager := &CowVolumeManager{engine: engine}
+
+		first, err := manager.RollbackDeriveNewGen(context.Background(), "sandbox", "tpl-snap-rootfs", 0, 4096)
+		require.NoError(t, err)
+		require.Equal(t, cowKindVolume, first.Kind)
+		require.True(t, first.Resized)
+
+		// Second attempt hits AlreadyExists from the engine; it must reuse the
+		// already-resized volume without deleting or failing.
+		engine.createVolumeFromSnapshotErr = &cubecow.CowError{
+			Code:  cubecow.SemAlreadyExists,
+			RawRC: int32(cubecow.SemAlreadyExists),
+		}
+		engine.resizedVolumes = nil
+
+		second, err := manager.RollbackDeriveNewGen(context.Background(), "sandbox", "tpl-snap-rootfs", 0, 4096)
+		require.NoError(t, err)
+		require.NotNil(t, second)
+		assert.Equal(t, first.VolumeName, second.VolumeName)
+		assert.Equal(t, first.FilePath, second.FilePath)
+		assert.Equal(t, cowKindVolume, second.Kind)
+		assert.True(t, second.Resized)
+		assert.Empty(t, engine.resizedVolumes, "already-large-enough volume should not be resized again")
+		assert.Empty(t, engine.deletedVolumes)
+	})
+
+	t.Run("retry_resizes_existing_unresized_volume_to_desired_size", func(t *testing.T) {
+		engine := &fakeCowEngine{
+			createVolumeFromSnapshotErr: &cubecow.CowError{
+				Code:  cubecow.SemAlreadyExists,
+				RawRC: int32(cubecow.SemAlreadyExists),
+			},
+			volumeInfos: map[string]*cubecow.Volume{
+				"tpl-snap-rootfs":        {DevicePath: "/mnt/cow/tpl-snap-rootfs", SizeBytes: 2048},
+				"sb-sandbox-rootfs-gen0": {DevicePath: "/mnt/cow/sb-sandbox-rootfs-gen0", SizeBytes: 2048},
+			},
+		}
+		manager := &CowVolumeManager{engine: engine}
+
+		vol, err := manager.RollbackDeriveNewGen(context.Background(), "sandbox", "tpl-snap-rootfs", 0, 4096)
+		require.NoError(t, err)
+		require.NotNil(t, vol)
+		assert.Equal(t, uint64(4096), engine.resizedVolumes["sb-sandbox-rootfs-gen0"])
+		assert.Equal(t, "/mnt/cow/sb-sandbox-rootfs-gen0", vol.FilePath)
+		assert.Equal(t, cowKindVolume, vol.Kind)
+		assert.True(t, vol.Resized)
+		assert.Empty(t, engine.deletedVolumes)
+	})
+}
+
+func TestRollbackDeriveNewGenSkipsRedundantVolumeInfoWhenSourceAlreadyLargeEnough(t *testing.T) {
+	engine := &fakeCowEngine{
+		createSnapshotPath: "/mnt/cow/sb-sandbox-rootfs-gen0",
+		volumeInfos: map[string]*cubecow.Volume{
+			"tpl-snap-rootfs": {DevicePath: "/mnt/cow/tpl-snap-rootfs", SizeBytes: 4096},
+		},
+	}
+	manager := &CowVolumeManager{engine: engine}
+
+	volume, err := manager.RollbackDeriveNewGen(context.Background(), "sandbox", "tpl-snap-rootfs", 0, 4096)
+	require.NoError(t, err)
+	require.NotNil(t, volume)
+
+	assert.Equal(t, []string{"tpl-snap-rootfs"}, engine.objectInfoCalls)
+	assert.Empty(t, engine.volumeInfoCalls, "same-size hot path must not stat derived snapshot again")
+	assert.Equal(t, [][2]string{{"tpl-snap-rootfs", "sb-sandbox-rootfs-gen0"}}, engine.createSnapshots)
+	assert.Equal(t, cowKindSnapshot, volume.Kind)
+	assert.False(t, volume.Resized)
 }
 
 func TestResolveDevPathActivatesInactiveObject(t *testing.T) {
@@ -678,20 +817,40 @@ func TestRollbackDeriveNewGenRejectsExistingDifferentOrigin(t *testing.T) {
 	assert.Nil(t, volume)
 }
 
-func TestResolveS3VolumePathsFillsEmptyDevicePath(t *testing.T) {
-	engine := &fakeCowEngine{activatePaths: map[string]string{
-		"sb-1-rootfs-gen0": "/dev/nvme1n1",
-	}}
-	s := &local{s3CowManager: &S3Cow{engine: engine}}
-	info := &StorageInfo{
-		Backend: cow.BackendS3,
-		Volumes: map[string]*BackendFileInfo{
-			"root": {VolumeName: "sb-1-rootfs-gen0", Kind: cowKindVolume},
-			"keep": {VolumeName: "already", Kind: cowKindVolume, FilePath: "/dev/nvme0n1"},
-		},
-	}
-	require.NoError(t, s.resolveS3VolumePaths(context.Background(), info))
-	require.Equal(t, "/dev/nvme1n1", info.Volumes["root"].FilePath)
-	require.Equal(t, "/dev/nvme0n1", info.Volumes["keep"].FilePath)
-	require.Equal(t, []string{"sb-1-rootfs-gen0"}, engine.activatedVolumes)
+func TestResolveDynamicVolumePathsFillsEmptyDevicePath(t *testing.T) {
+	t.Run("s3", func(t *testing.T) {
+		engine := &fakeCowEngine{activatePaths: map[string]string{
+			"sb-1-rootfs-gen0": "/dev/nvme1n1",
+		}}
+		s := &local{s3CowManager: &S3Cow{engine: engine}}
+		info := &StorageInfo{
+			Backend: cow.BackendS3,
+			Volumes: map[string]*BackendFileInfo{
+				"root": {VolumeName: "sb-1-rootfs-gen0", Kind: cowKindVolume},
+				"keep": {VolumeName: "already", Kind: cowKindVolume, FilePath: "/dev/nvme0n1"},
+			},
+		}
+		require.NoError(t, s.resolveDynamicVolumePaths(context.Background(), info))
+		require.Equal(t, "/dev/nvme1n1", info.Volumes["root"].FilePath)
+		require.Equal(t, "/dev/nvme0n1", info.Volumes["keep"].FilePath)
+		require.Equal(t, []string{"sb-1-rootfs-gen0"}, engine.activatedVolumes)
+	})
+
+	t.Run("cubestor", func(t *testing.T) {
+		cubestor := &fakeCowVolumeManager{resolvePaths: map[string]string{
+			"sb-2-rootfs-gen0": "/dev/nvme2n1",
+		}}
+		s := &local{cubestorManager: cubestor}
+		info := &StorageInfo{
+			Backend: cow.BackendCubestor,
+			Volumes: map[string]*BackendFileInfo{
+				"root": {VolumeName: "sb-2-rootfs-gen0", Kind: cowKindSnapshot},
+				"keep": {VolumeName: "already", Kind: cowKindVolume, FilePath: "/dev/nvme0n1"},
+			},
+		}
+		require.NoError(t, s.resolveDynamicVolumePaths(context.Background(), info))
+		require.Equal(t, "/dev/nvme2n1", info.Volumes["root"].FilePath)
+		require.Equal(t, "/dev/nvme0n1", info.Volumes["keep"].FilePath)
+		require.Equal(t, []fakeCowResolveCall{{name: "sb-2-rootfs-gen0", kind: cowKindSnapshot}}, cubestor.resolveCalls)
+	})
 }

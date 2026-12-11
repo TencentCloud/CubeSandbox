@@ -151,6 +151,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		rsp.Ret.RetMsg = "sandbox is not running"
 		return rsp, nil
 	}
+	prevRestoreBaseID := cb.RestoreBaseID()
 
 	rootVolumeName, err := validateCommitSandboxTarget(cb)
 	if err != nil {
@@ -217,7 +218,15 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	restored := false
 	defer func() { deactivateRollbackPackageObjects(ctx, backend, refs, restored) }()
 
-	newRootfs, err := storage.DeriveRollbackRootfsFor(prepareCtx, backend, req.GetSandboxID(), refs.Rootfs.Name, req.GetNewGen(), req.GetDesiredSize())
+	if err := validateRollbackRootfsSize(req.GetDesiredSize(), currentRootfs, refs.Rootfs); err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+		rsp.Ret.RetMsg = err.Error()
+		return rsp, nil
+	}
+
+	// Rollback restores the snapshot's committed filesystem without online ext4
+	// resize, so always derive the new generation at the snapshot's native size.
+	newRootfs, err := storage.DeriveRollbackRootfsFor(prepareCtx, backend, req.GetSandboxID(), refs.Rootfs.Name, req.GetNewGen(), 0)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to derive rollback rootfs: %v", err)
@@ -332,6 +341,9 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	} else {
 		rsp.OldRootfsDeleted = true
 	}
+	if prevRestoreBaseID != "" && prevRestoreBaseID != req.GetSnapshotID() {
+		s.bestEffortDetachSnapshotMemory(finalizeCtx, backend, prevRestoreBaseID, req.GetSandboxID())
+	}
 
 	stepLog.Infof("RollbackSandbox completed successfully: newRootfs=%s oldRootfs=%s oldDeleted=%t", rsp.RootfsVol, rsp.OldRootfsVol, rsp.OldRootfsDeleted)
 	return rsp, nil
@@ -382,6 +394,28 @@ func validateRollbackSandboxRequest(req *cubebox.RollbackSandboxRequest) error {
 	}
 	if req.GetNewGen() == 0 {
 		return fmt.Errorf("new_gen is required")
+	}
+	return nil
+}
+
+// validateRollbackRootfsSize rejects any rollback that would change rootfs size
+// relative to the snapshot's committed filesystem, because rollback restores VM
+// state directly without running guest ext4 resize (and ext4 cannot shrink).
+func validateRollbackRootfsSize(desiredSize uint64, currentRootfs, snapshotRootfs *storage.CowSnapshotObject) error {
+	var snapshotSize uint64
+	if snapshotRootfs != nil {
+		snapshotSize = snapshotRootfs.SizeBytes
+	}
+	if desiredSize > 0 {
+		if snapshotSize == 0 {
+			return fmt.Errorf("rollback does not support resizing rootfs (desired_size=%d): snapshot rootfs size is unknown", desiredSize)
+		}
+		if desiredSize != snapshotSize {
+			return fmt.Errorf("rollback does not support resizing rootfs (desired_size=%d, snapshot_size=%d)", desiredSize, snapshotSize)
+		}
+	}
+	if currentRootfs != nil && currentRootfs.SizeBytes > 0 && snapshotSize > 0 && currentRootfs.SizeBytes != snapshotSize {
+		return fmt.Errorf("rollback does not support changing rootfs size (current_size=%d, snapshot_size=%d)", currentRootfs.SizeBytes, snapshotSize)
 	}
 	return nil
 }
@@ -511,17 +545,16 @@ func snapshotStateDir(metaDir string) string {
 // rootfs/memory snaps rollback opened for restore. Both are read-only
 // snapshots owned by the package, so nothing here deletes them.
 //
-// On S3 a successful restore must leave the memory snap attached: the VM reads
-// its pages from that NVMe device for the rest of its life, and detaching it
-// makes the guest fail I/O and die within a second. Its attachment goes away
-// with the package, which master refuses to delete while the sandbox holds a
-// runtime reference on the snapshot. The rootfs snap is only needed while
-// deriving the new generation from it, so it is released either way.
+// On S3 and Hybrid a successful restore must leave the memory snap attached:
+// the VM reads its pages from that block device for the rest of its life, and
+// detaching it makes the guest fail I/O and die within a second. The rootfs
+// snap is only needed while deriving the new generation from it, so it is
+// released either way.
 func deactivateRollbackPackageObjects(ctx context.Context, backend string, refs *storage.CowRollbackSnapshotRefs, restored bool) {
 	if refs == nil {
 		return
 	}
-	keepMemoryAttached := restored && storage.IsS3Backend(backend)
+	keepMemoryAttached := restored && (storage.IsS3Backend(backend) || storage.IsCubestorBackend(backend))
 	if !keepMemoryAttached && refs.Memory != nil && refs.Memory.Name != "" {
 		_ = deactivateRollbackObject(ctx, backend, refs.Memory.Name, refs.Memory.Kind)
 	}

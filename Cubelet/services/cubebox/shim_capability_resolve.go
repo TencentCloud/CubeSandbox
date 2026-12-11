@@ -14,7 +14,11 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
@@ -49,9 +53,10 @@ func init() {
 // Decision labels. Kept as constants so the metric vocabulary is reviewable in
 // one place instead of being scattered as string literals at the call sites.
 const (
-	decisionCoordinatedCapture = "coordinated_capture"
-	decisionLegacyCapture      = "legacy_capture"
-	decisionFsOnlyRefused      = "fs_only_refused"
+	decisionCoordinatedCapture  = "coordinated_capture"
+	decisionLegacyCapture       = "legacy_capture"
+	decisionFsOnlyRefused       = "fs_only_refused"
+	decisionRootfsResizeRefused = "rootfs_resize_refused"
 )
 
 // Component labels for the resolution counter.
@@ -267,6 +272,127 @@ func fsOnlyRefusalMessage(refusal string, shim, guest capability.Resolved) strin
 		return fmt.Sprintf("%s: guest agent %q cannot freeze a filesystem", refusal, guest.Version)
 	}
 	return fmt.Sprintf("%s: shim %q does not support filesystem-only snapshots", refusal, shim.Version)
+}
+
+func storageInfoNeedsRootfsResize(storageInfo interface{}) bool {
+	info, ok := storageInfo.(*storage.StorageInfo)
+	if !ok || info == nil {
+		return false
+	}
+	for _, vol := range info.Volumes {
+		if vol != nil && vol.NeedResize {
+			return true
+		}
+	}
+	return false
+}
+
+func rootfsResizeCapabilitiesLacking(shim, guest capability.Resolved) bool {
+	return !shim.Capabilities.Has(capability.CapRootfsResize, capability.LevelInitial) ||
+		!guest.Capabilities.Has(capability.CapGuestFSResize, capability.LevelInitial)
+}
+
+// rootfsResizeRefusal gates create-time online rootfs expansion fail-closed on
+// both the pinned cube-shim and cube-agent declarations. Templates/snapshots
+// built before rootfs resize support pin older components whose capabilities
+// omit `rootfs.resize` / `guest.fs_resize`; refusing up front avoids opaque
+// snapshot-metadata failures on restore and silent unresized ext4 on cold boot.
+func rootfsResizeRefusal(shim, guest capability.Resolved) string {
+	if !shim.Capabilities.Has(capability.CapRootfsResize, capability.LevelInitial) {
+		recordShimCapabilityDecision(decisionRootfsResizeRefused, shim)
+		return fmt.Sprintf(
+			"rootfs resize requires a resize-capable cube-shim (pinned version %q lacks capability %s); upgrade node components and rebuild the template or snapshot",
+			shim.Version, capability.CapRootfsResize,
+		)
+	}
+	if !guest.Capabilities.Has(capability.CapGuestFSResize, capability.LevelInitial) {
+		recordShimCapabilityDecision(decisionRootfsResizeRefused, guest)
+		return fmt.Sprintf(
+			"rootfs resize requires a resize-capable cube-agent (pinned version %q lacks capability %s); upgrade node components and rebuild the template or snapshot",
+			guest.Version, capability.CapGuestFSResize,
+		)
+	}
+	return ""
+}
+
+// preflightRootfsResizeCapabilities runs before storage allocates or resizes
+// the rootfs volume so unsupported templates/snapshots fail fast without
+// cloning and rolling back a CoW volume.
+func (l *local) preflightRootfsResizeCapabilities(
+	ctx context.Context,
+	flowOpts *workflow.CreateContext,
+	needsResize func() bool,
+) error {
+	if flowOpts == nil || flowOpts.ReqInfo == nil || needsResize == nil {
+		return nil
+	}
+	ociRuntime, err := l.getSandboxRuntime(flowOpts.ReqInfo)
+	if err != nil {
+		return nil
+	}
+	probe := &cubeboxstore.CubeBox{
+		Metadata: cubeboxstore.Metadata{
+			ID:          flowOpts.SandboxID,
+			SandboxID:   flowOpts.SandboxID,
+			Annotations: flowOpts.ReqInfo.GetAnnotations(),
+		},
+		OciRuntime:       &ociRuntime,
+		LocalRunTemplate: flowOpts.LocalRunTemplate.Clone(),
+	}
+	if err := seedCubeBoxComponentVersionsFromRequest(probe, flowOpts); err != nil {
+		return nil
+	}
+	if needsComponentEnsureForRootfsPreflight(probe) {
+		if err := EnsureCubeBoxComponents(ctx, probe); err != nil {
+			return nil
+		}
+	}
+	shimCap := l.resolveSandboxShimCapabilities(ctx, probe)
+	guestCap := l.resolveSandboxGuestCapabilities(ctx, probe)
+	if !rootfsResizeCapabilitiesLacking(shimCap, guestCap) {
+		return nil
+	}
+	if !needsResize() {
+		return nil
+	}
+	if refusal := rootfsResizeRefusal(shimCap, guestCap); refusal != "" {
+		return ret.Err(errorcode.ErrorCode_PreConditionFailed, refusal)
+	}
+	return nil
+}
+
+// needsComponentEnsureForRootfsPreflight reports whether cube-shim or
+// cube-agent still needs ComponentManager.Ensure to materialize its inventory
+// path (e.g. an explicit shim migration override). On the common create path,
+// appsnapshot already populated absolute paths for the pinned versions, so
+// skipping Ensure avoids redundant stat syscalls on every sandbox create.
+func needsComponentEnsureForRootfsPreflight(cb *cubeboxstore.CubeBox) bool {
+	if cb == nil || len(cb.ComponentVersions) == 0 {
+		return false
+	}
+	for _, name := range []string{
+		templatetypes.CubeComponentCubeShim,
+		templatetypes.CubeComponentCubeAgent,
+	} {
+		wantVer := templatetypes.InventoryVersionKey(cb.ComponentVersions[name])
+		if wantVer == "" {
+			continue
+		}
+		if cb.LocalRunTemplate == nil {
+			return true
+		}
+		comp, ok := cb.LocalRunTemplate.Componts[name]
+		if !ok {
+			return true
+		}
+		if !strings.HasPrefix(strings.TrimSpace(comp.Component.Path), "/") {
+			return true
+		}
+		if templatetypes.InventoryVersionKey(comp.Component.Version) != wantVer {
+			return true
+		}
+	}
+	return false
 }
 
 // shimSupportsCheckPauseAllowed reports whether the pause preflight may be called.

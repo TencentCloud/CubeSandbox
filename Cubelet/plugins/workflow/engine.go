@@ -141,6 +141,13 @@ type CreateContext struct {
 
 	Failover bool
 
+	// Fatal bootstrap failures must finish rollback before replying, including
+	// debug-disabled failover and restarts (which retain their disk/network).
+	ForceSynchronousRollback bool
+
+	// Local-only evidence consumed from a pause package before persisting req.
+	PauseEnvdInitHash string
+
 	// ReserveResources refines the early admission with the resolved host
 	// demand before cgroup allocation. A non-nil callback also keeps failed
 	// Create rollback synchronous so its reservation outlives partial resources.
@@ -347,7 +354,7 @@ func (b *CreateContext) IsCubeboxV2() bool {
 	if b.ReqInfo == nil {
 		return false
 	}
-	return b.ReqInfo.GetAnnotations()[constants.MasterAnnotationAppSnapshotVersion] == "v2"
+	return b.ReqInfo.GetAnnotations()[constants.MasterAnnotationAppSnapshotVersion] == constants.AppSnapshotVersionV2
 }
 
 func (b *CreateContext) GetRegion() string {
@@ -760,15 +767,17 @@ func (e *Engine) parallelRunSteps(do string, ctx context.Context, opts ReqContex
 }
 
 func (e *Engine) failCreate(ctx context.Context, opts *CreateContext) {
-	if !opts.Failover {
+	if !opts.Failover && !opts.ForceSynchronousRollback {
 		return
 	}
 	if len(opts.PluginVolumeIDs) != 0 && !opts.PluginVolumeAttachUncertain && opts.PluginVolumeRollback == nil {
 		e.failover(ctx, opts, true)
 		return
 	}
-	if opts.PausedTombstone != nil || opts.ReserveResources != nil {
+	if opts.ForceSynchronousRollback || opts.IsPauseResume() || opts.PausedTombstone != nil || opts.ReserveResources != nil {
 		// Admitted creates retain their reservation until rollback completes.
+		// Every pause resume, including a cross-node restore without a local
+		// tombstone, must finish before Master can start its failure cleanup.
 		// Same-node resume reuses the paused sandbox's ID. Finish rolling back
 		// its partial allocations and restoring the PAUSED tombstone before
 		// service.Create releases the per-sandbox lifecycle lock and resume

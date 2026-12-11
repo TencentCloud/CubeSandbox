@@ -224,6 +224,9 @@ class CubeSandboxAdapter(SandboxAdapter):
             error=execution.error,
         )
 
+    def attach_volume(self, volume_id: str, path: str, *, read_only: bool = False) -> None:
+        self._sandbox.attach_volume(volume_id, path, read_only=read_only)
+
     def pause(self, *, timeout: int = 60) -> None:
         self._sandbox.pause(timeout=timeout)
 

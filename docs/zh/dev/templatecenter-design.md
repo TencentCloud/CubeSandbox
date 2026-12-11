@@ -52,7 +52,7 @@ TC 不初始化 worker（cubelet）grpc 连接池，因此任何可能发起 cub
 
 ### 3.2 `from-image` 构建 job
 
-`from-image` job 由 CubeMaster 创建 / 复用并持久化，TC 负责真正执行构建。job 会携带进度字段（`phase`、`progress`、pull bytes / layers、distribution counters），便于 CLI 和 UI 轮询展示。
+`from-image` job 由 CubeMaster 创建 / 复用并持久化，TC 负责真正执行构建。job 会携带进度字段（`phase`、`progress`、pull bytes / layers、`build_step`、distribution counters），便于 CLI 和 UI 轮询展示。
 
 构建链路大致分为：
 
@@ -188,7 +188,7 @@ TC 的 `/tc/api/v1/*` 端点不带认证，必须保持在集群内部 / VPC 内
 
 ### 7.1 进度快照
 
-实时进度会写 Redis；持久化终态快照通过状态回调落库。
+实时 pull 进度与 `BUILDING_EXT4` 期间的 build-step 进度共用共享 Redis 实时快照（任务处于 `RUNNING` 时叠加返回，长构建期间周期续期 TTL，并在上报 `BUILT` 前清除以避免后续阶段残留）；持久化的阶段与终态快照通过状态回调落库。
 
 ### 7.2 停滞构建检测
 

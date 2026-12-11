@@ -24,6 +24,15 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
+{{- define "cube.requireLifecycleDrain" -}}
+{{- range .items -}}
+{{- $labels := .metadata.labels | default dict -}}
+{{- if and (eq (index $labels "app.kubernetes.io/instance") $.release.Name) (eq (index $labels "app.kubernetes.io/component") "lifecycle-manager") -}}
+{{- fail (printf "upgrade blocked: %s/%s still exists in namespace %s. Stop and drain the previous lifecycle executor, remove its Deployment with foreground propagation, and wait for its ReplicaSets and Pods to disappear before upgrading" $.kind .metadata.name $.release.Namespace) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "cube.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "cube.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
@@ -236,6 +245,41 @@ the built-in control plane, or an external one (compute-only mode).
 {{- if and .Values.controlPlane.enabled (dig "enabled" true $ops) -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 
+{{- define "cube.opsDefaultPausedReleaseRatio" -}}
+{{- $ops := default dict .Values.cubeOps -}}
+{{- $raw := index $ops "defaultPausedReleaseRatio" -}}
+{{- $str := "" -}}
+{{- if not (kindIs "invalid" $raw) -}}
+{{- $str = trim (toString $raw) -}}
+{{- end -}}
+{{- if ne $str "" -}}
+{{- $str -}}
+{{- else -}}
+{{- $liveOps := lookup "apps/v1" "Deployment" .Release.Namespace (include "cube.opsName" .) -}}
+{{- if $liveOps -}}
+{{- $liveRatio := "" -}}
+{{- range (dig "spec" "template" "spec" "containers" (list) $liveOps) -}}
+{{- if eq (.name | default "") "cube-ops" -}}
+{{- range (.env | default list) -}}
+{{- if eq (.name | default "") "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO" -}}
+{{- $liveRatio = trim (toString (.value | default "")) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $liveRatio "" -}}
+{{- $liveRatio -}}
+{{- else -}}
+0
+{{- end -}}
+{{- else if or ((.Values.cubeCubestor).enabled) ((.Values.cubeJuiceFS).enabled) -}}
+1
+{{- else -}}
+0
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "cube.opsFQDN" -}}
 {{- printf "%s.%s.svc.%s" (include "cube.opsName" .) .Release.Namespace (include "cube.clusterDomain" .) -}}
 {{- end -}}
@@ -417,23 +461,6 @@ http {
 {{- printf "%s.%s.svc.%s" (include "cube.proxyName" .) .Release.Namespace (include "cube.clusterDomain" .) -}}
 {{- end -}}
 
-{{- define "cube.lifecycleManagerName" -}}
-{{- printf "%s-lifecycle-manager" (include "cube.fullname" .) -}}
-{{- end -}}
-
-{{- define "cube.lifecycleManagerEnabled" -}}
-{{- $lcm := default dict .Values.lifecycleManager -}}
-{{- if and (dig "enabled" true $lcm) (eq (include "cube.proxyEnabled" .) "true") -}}true{{- else -}}false{{- end -}}
-{{- end -}}
-
-{{- define "cube.lifecycleManagerFQDN" -}}
-{{- printf "%s.%s.svc.%s" (include "cube.lifecycleManagerName" .) .Release.Namespace (include "cube.clusterDomain" .) -}}
-{{- end -}}
-
-{{- define "cube.lifecycleManagerAddr" -}}
-{{- printf "%s:%v" (include "cube.lifecycleManagerFQDN" .) .Values.lifecycleManager.service.port -}}
-{{- end -}}
-
 {{- define "cube.configureClusterDNS" -}}
 {{- if and .Values.cubeProxy.configureClusterDNS (eq (include "cube.proxyEnabled" .) "true") -}}true{{- else -}}false{{- end -}}
 {{- end -}}
@@ -476,23 +503,12 @@ Rendered CubeMaster conf. The master Deployment checksums it so config edits rol
 {{- end -}}
 
 {{/*
-cube.adminToken resolves the shared CubeProxy admin token stored in the release
-Secret as cube-admin-token. CubeProxy reads it at runtime as
-CUBE_PROXY_ADMIN_TOKEN, the lifecycle manager as CUBE_LCM_ADMIN_TOKEN, and
-CubeMaster as CUBE_PROXY_ADMIN_TOKEN (injected by master.yaml), so all three
-consume one value. Do not render it into conf.yaml: Helm evaluates randAlphaNum
-independently per template, so a second render would diverge from the Secret on
-a fresh install. The same per-caller behaviour applies to the checksum/admin-token
-call sites: on a fresh install each caller draws its own random value, so the
-three annotations disagree with the Secret until the first upgrade resolves the
-persisted key through lookup, and that upgrade rolls all three Pods once even
-when nothing else changed.
-Priority: explicit lifecycleManager.adminToken → persisted cube-admin-token key
-in the release Secret → freshly generated random.
+Master and Proxy load the same admin token from the release Secret. Reuse the
+persisted key on upgrade unless an explicit rotation was requested.
 */}}
 {{- define "cube.adminToken" -}}
-{{- if .Values.lifecycleManager.adminToken -}}
-{{- .Values.lifecycleManager.adminToken -}}
+{{- if .Values.cubeProxy.adminToken -}}
+{{- .Values.cubeProxy.adminToken -}}
 {{- else -}}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace (include "cube.secretName" .) -}}
 {{- if and $existing $existing.data (index $existing.data "cube-admin-token") -}}
@@ -1148,7 +1164,7 @@ CUBE_SANDBOX_MYSQL_* alone is always assembled as mysql://.
 {{- if or .Values.redis.clusterNodes (eq (include "cube.redisSentinelEnabled" .) "true") -}}{{- else -}}{{ printf "%s:%v" (include "cube.redisHost" .) .Values.redis.port }}{{- end -}}
 {{- end -}}
 
-{{- /* Logical Redis DB for Master / Proxy / LCM / Ops (same instance isolation). */ -}}
+{{- /* Logical Redis DB for Master / Proxy / Ops (same instance isolation). */ -}}
 {{- define "cube.redisDB" -}}
 {{- .Values.redis.db | default 0 | int -}}
 {{- end -}}
@@ -1232,6 +1248,11 @@ strategy:
 {{- define "cube.computePriorityClassName" -}}
 {{- $base := include "cube.fullname" . | trunc 39 | trimSuffix "-" -}}
 {{- printf "cube-compute-%s-%s" $base (include "cube.releaseIdentityHash" .) -}}
+{{- end -}}
+
+{{/* Shared dataplane paths used by bootstrap and cubelet. */}}
+{{- define "cube.sharedMntPaths" -}}
+{{- printf "%s:%s:%s:%s:%s" .Values.hostPaths.dataCubelet .Values.hostPaths.dataCubeShared .Values.hostPaths.dataShared .Values.hostPaths.dataCubeShim .Values.hostPaths.tmpCube -}}
 {{- end -}}
 
 {{/*
@@ -1586,6 +1607,246 @@ generated-secret
 {{- toJson $spec | sha256sum -}}
 {{- end -}}
 
+{{- define "cube.cubestorControlEnabled" -}}
+{{- $cs := .Values.cubeCubestor | default dict -}}
+{{- $storage := $cs.storage | default dict -}}
+{{- $hasStore := or (eq (include "cube.minioBuiltinEnabled" .) "true") (ne ($storage.bucket | default "") "") -}}
+{{- if and .Values.controlPlane.enabled $cs.enabled (or .Values.cubeNode.enabled $hasStore) -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorEnabled" -}}
+{{- $cs := .Values.cubeCubestor | default dict -}}
+{{- $storage := $cs.storage | default dict -}}
+{{- if and .Values.cubeNode.enabled $cs.enabled (or .Values.controlPlane.enabled (ne ($storage.bucket | default "") "")) -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorLocalDir" -}}
+{{- $val := ((.Values.cubeCubestor).localDir) | default "" -}}
+{{- if ne $val "" -}}{{- $val -}}{{- else -}}{{- printf "%s/storage/cubestor/local" (trimSuffix "/" .Values.hostPaths.dataCubelet) -}}{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorShareDir" -}}
+{{- $val := ((.Values.cubeCubestor).shareDir) | default "" -}}
+{{- if ne $val "" -}}{{- $val -}}{{- else -}}{{- printf "%s/storage/cubestor/share" (trimSuffix "/" .Values.hostPaths.dataCubelet) -}}{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorCacheDir" -}}
+{{- $val := ((.Values.cubeCubestor).cacheDir) | default "" -}}
+{{- if ne $val "" -}}{{- $val -}}{{- else -}}{{- printf "%s/cubestor-jfs-cache" (trimSuffix "/" .Values.hostPaths.dataCubelet) -}}{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorName" -}}
+{{- printf "%s-cubestor" (include "cube.fullname" .) | trunc 42 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "cube.cubestorRedisName" -}}
+{{- printf "%s-redis" (include "cube.cubestorName" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "cube.cubestorRedisPVCName" -}}
+{{- $redis := default dict (((.Values.cubeCubestor).metadata).redis) -}}
+{{- $persistence := default dict $redis.persistence -}}
+{{- if (($persistence.existingClaim) | default "") -}}
+{{- $persistence.existingClaim -}}
+{{- else -}}
+{{- printf "%s-data" (include "cube.cubestorRedisName" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorRedisPersistenceHash" -}}
+{{- $redis := default dict (((.Values.cubeCubestor).metadata).redis) -}}
+{{- $persistence := default dict $redis.persistence -}}
+{{- $spec := dict
+  "enabled" ($persistence.enabled)
+  "existingClaim" (($persistence.existingClaim) | default "")
+  "hostPath" (($persistence.hostPath) | default "")
+  "size" (($persistence.size) | default "")
+  "storageClassName" (include "cube.persistenceStorageClassName" (dict "root" . "component" $persistence))
+  "accessModes" ($persistence.accessModes | default list)
+}}
+{{- toJson $spec | sha256sum -}}
+{{- end -}}
+
+{{- define "cube.cubestorMetadataCredentialHash" -}}
+{{- $meta := default dict ((.Values.cubeCubestor).metadata) -}}
+{{- if ne (($meta.password) | default "") "" -}}
+{{- $meta.password | sha256sum -}}
+{{- else if ne (($meta.existingSecret) | default "") "" -}}
+external-secret
+{{- else -}}
+generated-secret
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorMetadataURL" -}}
+{{- $meta := default dict ((.Values.cubeCubestor).metadata) -}}
+{{- if ne (($meta.url) | default "") "" -}}
+{{- $meta.url -}}
+{{- else -}}
+{{- $db := 0 -}}
+{{- if hasKey $meta "database" -}}{{- $db = $meta.database | int -}}{{- end -}}
+{{- $redis := default dict $meta.redis -}}
+{{- printf "redis://%s.%s.svc.%s:%v/%v" (include "cube.cubestorRedisName" .) .Release.Namespace (include "cube.clusterDomain" .) ($redis.port | default 6379) $db -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorBucket" -}}
+{{- $storage := default dict ((.Values.cubeCubestor).storage) -}}
+{{- if ne (($storage.bucket) | default "") "" -}}
+{{- $storage.bucket -}}
+{{- else -}}
+{{- printf "%s/cubestor" (trimSuffix "/" (include "cube.minioEndpoint" .)) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorMetadataSecretName" -}}
+{{- $meta := default dict ((.Values.cubeCubestor).metadata) -}}
+{{- if ne (($meta.existingSecret) | default "") "" -}}
+{{- $meta.existingSecret -}}
+{{- else if ne (($meta.secretName) | default "") "" -}}
+{{- $meta.secretName -}}
+{{- else -}}
+{{- printf "%s-meta" (include "cube.cubestorName" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorStorageSecretName" -}}
+{{- $storage := default dict ((.Values.cubeCubestor).storage) -}}
+{{- if ne (($storage.existingSecret) | default "") "" -}}
+{{- $storage.existingSecret -}}
+{{- else if ne (($storage.secretName) | default "") "" -}}
+{{- $storage.secretName -}}
+{{- else -}}
+{{- printf "%s-storage" (include "cube.cubestorName" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorConfigMapName" -}}
+{{- /* Hash the rendered config into the name. A stable name would be updated
+in place by Helm before cube-node-operator finishes pause-resume, so cubestorcli
+would dial the new frontend while cubestord was still listening on the old one. */ -}}
+{{- $base := include "cube.cubestorName" . | trunc 52 | trimSuffix "-" -}}
+{{- printf "%s-%s" $base (include "cube.cubestorConfBody" . | sha256sum | trunc 8) -}}
+{{- end -}}
+
+{{- define "cube.cubestorFrontendPort" -}}
+{{- $fe := default dict ((.Values.cubeCubestor).frontend) -}}
+{{- $port := toString ($fe.port | default "") -}}
+{{- if ne $port "" -}}
+{{- $port -}}
+{{- else if eq (($fe.type) | default "nvme") "nbd" -}}
+10809
+{{- else -}}
+4420
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorControlSocket" -}}
+/run/cubestor/cubestord.ctl
+{{- end -}}
+
+{{- define "cube.cubestorConfBody" -}}
+{{- $cs := .Values.cubeCubestor -}}
+{{- $fe := default dict $cs.frontend -}}
+{{- $dm := default dict $cs.daemon -}}
+{{- $logDir := trimSuffix "/" ($cs.logDir | default "") -}}
+{{- $feType := ($fe.type) | default "nvme" -}}
+{{- $fePort := include "cube.cubestorFrontendPort" . -}}
+# Generated by CubeSandbox Helm chart. Shared by cubestord and cubestorcli.
+[common]
+threads = {{ $dm.threads | default 16 }}
+pidfile = /run/cubestor/cubestord.pid
+log-level = {{ $dm.logLevel | default "info" }}
+{{- if ne $logDir "" }}
+log-file = {{ $logDir }}/cubestord.log
+{{- end }}
+stats-file = /run/cubestor/cubestord.stats
+control-socket = /run/cubestor/cubestord.ctl
+{{- if $dm.verifyCrc }}
+verify-policy = {{ $dm.verifyPolicy | default "abort" }}
+{{- end }}
+
+[frontend]
+type = {{ $feType }}
+listen = 127.0.0.1:{{ $fePort }}
+{{- if eq $feType "nvme" }}
+io-queues = {{ $fe.ioQueues | default 4 }}
+{{- end }}
+
+[backend]
+type = overlay
+local-dir = {{ include "cube.cubestorLocalDir" . }}
+shared-dir = {{ include "cube.cubestorShareDir" . }}
+follow = true
+{{- if and (hasKey $dm "reclaim") (not (kindIs "invalid" $dm.reclaim)) (ne (toString $dm.reclaim) "") }}
+reclaim = {{ $dm.reclaim }}
+{{- end }}
+{{- if and (hasKey $dm "reclaimLowMB") (not (kindIs "invalid" $dm.reclaimLowMB)) (ne (toString $dm.reclaimLowMB) "") }}
+reclaim-low = {{ $dm.reclaimLowMB }}
+{{- end }}
+{{- if and (hasKey $dm "reclaimHighMB") (not (kindIs "invalid" $dm.reclaimHighMB)) (ne (toString $dm.reclaimHighMB) "") }}
+reclaim-high = {{ $dm.reclaimHighMB }}
+{{- end }}
+{{- if and (hasKey $dm "reclaimInterval") (not (kindIs "invalid" $dm.reclaimInterval)) (ne (toString $dm.reclaimInterval) "") }}
+reclaim-interval = {{ $dm.reclaimInterval }}
+{{- end }}
+{{- if and (hasKey $dm "sharedFallbackLow") (not (kindIs "invalid" $dm.sharedFallbackLow)) (ne (toString $dm.sharedFallbackLow) "") }}
+shared-fallback-low = {{ $dm.sharedFallbackLow }}
+{{- end }}
+{{- if and (hasKey $dm "sharedFallbackHigh") (not (kindIs "invalid" $dm.sharedFallbackHigh)) (ne (toString $dm.sharedFallbackHigh) "") }}
+shared-fallback-high = {{ $dm.sharedFallbackHigh }}
+{{- end }}
+{{- if ne (toString ($dm.sharedCache | default "")) "" }}
+shared-cache = {{ $dm.sharedCache }}
+{{- end }}
+{{- if ne (toString ($dm.sharedCacheMaxIo | default "")) "" }}
+shared-cache-max-io = {{ $dm.sharedCacheMaxIo }}
+{{- end }}
+{{- if or (ne (toString ($dm.syncIops | default "")) "") (ne (toString ($dm.syncBandwidth | default "")) "") }}
+
+[cli]
+{{- if ne (toString ($dm.syncIops | default "")) "" }}
+sync-iops = {{ $dm.syncIops }}
+{{- end }}
+{{- if ne (toString ($dm.syncBandwidth | default "")) "" }}
+sync-bandwidth = {{ $dm.syncBandwidth }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{- define "cube.cubestorConfigHash" -}}
+{{- $meta := default dict ((.Values.cubeCubestor).metadata) -}}
+{{- $storage := default dict ((.Values.cubeCubestor).storage) -}}
+{{- $spec := dict
+  "enabled" (eq (include "cube.cubestorEnabled" .) "true")
+  "cubestordImage" .Values.images.cubestord
+  "juicefsImage" .Values.images.juicefs
+  "volumeName" .Values.cubeCubestor.volumeName
+  "localDir" (include "cube.cubestorLocalDir" .)
+  "shareDir" (include "cube.cubestorShareDir" .)
+  "cacheDir" (include "cube.cubestorCacheDir" .)
+  "cacheSizeMB" .Values.cubeCubestor.cacheSizeMB
+  "runDir" .Values.cubeCubestor.runDir
+  "logDir" .Values.cubeCubestor.logDir
+  "localQuota" .Values.cubeCubestor.localQuota
+  "localQuotaProjectID" .Values.cubeCubestor.localQuotaProjectID
+  "mountOptions" .Values.cubeCubestor.mountOptions
+  "frontend" .Values.cubeCubestor.frontend
+  "cubestorConf" (include "cube.cubestorConfBody" .)
+  "metadataURL" (include "cube.cubestorMetadataURL" .)
+  "metadataSecret" (include "cube.cubestorMetadataSecretName" .)
+  "metadataPasswordKey" (($meta.passwordKey) | default "meta-password")
+  "metadataCredentialHash" (include "cube.cubestorMetadataCredentialHash" .)
+  "metadataSecretRevision" (($meta.secretRevision) | default "")
+  "storageType" (($storage.type) | default "s3")
+  "bucket" (include "cube.cubestorBucket" .)
+  "storageSecret" (include "cube.cubestorStorageSecretName" .)
+  "storageAccessKeyKey" (($storage.accessKeyKey) | default "access-key")
+  "storageSecretKeyKey" (($storage.secretKeyKey) | default "secret-key")
+}}
+{{- toJson $spec | sha256sum -}}
+{{- end -}}
+
 {{/* Ports cube-node binds on the host under cubeNode.hostNetwork, for the
 node-init conflict check. Only ports whose holder we can name are listed; see
 deploy/kubernetes/images/scripts/node-prep-lib.sh. */}}
@@ -1594,7 +1855,27 @@ deploy/kubernetes/images/scripts/node-prep-lib.sh. */}}
 {{- if eq (include "cube.s3lvolEnabled" .) "true" -}}
 {{- $ports = append $ports (((.Values.cubeS3lvol).listenPort) | default 4420 | toString) -}}
 {{- end -}}
+{{- if eq (include "cube.cubestorEnabled" .) "true" -}}
+{{- $ports = append $ports (include "cube.cubestorFrontendPort" .) -}}
+{{- end -}}
 {{- join " " $ports -}}
+{{- end -}}
+
+{{/* Ports that bind the host network even when cube-node itself uses the Pod
+network. cube-cubestor is hostNetwork, so its frontend port must be checked on
+every compute node, not only when cubeNode.hostNetwork=true. */}}
+{{- define "cube.alwaysHostPortReserved" -}}
+{{- if eq (include "cube.cubestorEnabled" .) "true" -}}
+{{- include "cube.cubestorFrontendPort" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.alwaysHostPortEnv" -}}
+{{- $ports := include "cube.alwaysHostPortReserved" . -}}
+{{- if $ports }}
+- name: ALWAYS_HOST_PORT_RESERVED_PORTS
+  value: {{ $ports | quote }}
+{{- end }}
 {{- end -}}
 
 {{- define "cube.s3lvolSocketPath" -}}

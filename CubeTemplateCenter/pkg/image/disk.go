@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"golang.org/x/sys/unix"
 	"os"
 	"os/exec"
@@ -58,6 +59,7 @@ func createExt4ImageStreaming(ctx context.Context, source *PreparedSource, workD
 		return fmt.Errorf("truncate ext4 image for streaming: %w", err)
 	}
 	// Journaling is unnecessary for the published read-only overlay lower layer.
+	buildstep.Report(ctx, StepMkfs, "", 0, 0)
 	if err := runCommand(ctx, "", "mkfs.ext4", "-F", "-b", "4096", "-O", "^has_journal", ext4Path); err != nil {
 		return fmt.Errorf("mkfs.ext4 for streaming: %w", err)
 	}
@@ -68,8 +70,13 @@ func createExt4ImageStreaming(ctx context.Context, source *PreparedSource, workD
 		return fmt.Errorf("create mount point: %w", err)
 	}
 
-	// Use context.Background() for cleanup so it runs even after request cancellation.
+	// Detach cancellation for cleanup and post-export shrink so cleanup still
+	// runs after request cancellation while preserving context values (including
+	// the buildstep reporter).
 	cleanupCtx := context.Background()
+	if ctx != nil {
+		cleanupCtx = context.WithoutCancel(ctx)
+	}
 	var loopDevice string
 	var mounted bool
 	var mountStuck bool

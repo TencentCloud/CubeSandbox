@@ -65,7 +65,7 @@ The same field on `POST /templates` is `user`. The template build stays privileg
 
 ::: details Advanced: Custom Guest Kernel Parameters (`--kernel-cmdline-append`)
 
-If you need to customize guest kernel parameters or behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
+If you need to tune guest memory reclaim behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
 
 ```bash
 cubemastercli tpl create-from-image \
@@ -73,6 +73,8 @@ cubemastercli tpl create-from-image \
   --writable-layer-size 1G \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
+
+For full configuration examples, DAMON monitor region behavior, and caveats with dynamic memory resize, see [Sandbox Memory Optimization & Reclaim](../memory-reclaim.md).
 
 :::
 
@@ -149,12 +151,15 @@ Key output fields:
 | Field | Description |
 |-------|-------------|
 | `status` / `template_status` | Overall job and template state. `READY` means the template is usable. |
-| `phase` | Current pipeline phase: `PULLING` → `BUILDING` → `DISTRIBUTING` → `READY`. |
-| `progress` | Percentage completion of the current phase. |
+| `phase` | Current pipeline phase, advancing from `PULLING` and `UNPACKING` through `BUILDING_EXT4`, `DISTRIBUTING`, and `CREATING_TEMPLATE` to `READY`. |
+| `progress` | Overall job progress across pipeline phases (for example, it stays at `40%` throughout `BUILDING_EXT4`). |
+| `build_step` | Active sub-step and intra-step progress during `BUILDING_EXT4` (such as applying layers, creating or checking the ext4 image, or uploading the artifact). Shown only while a step is running and cleared once the build completes. |
 | `distribution` | `N/M ready` — how many cluster nodes have received the artifact. |
 | `artifact_id` | Stable ID of the built rootfs artifact. |
 | `artifact_sha256` | SHA-256 digest of the rootfs artifact for integrity verification. |
-| `template_spec_fingerprint` | Deterministic key for artifact reuse. Excludes runtime-only overrides (`--cpu`/`--memory`, `--cmd`/`--arg`, `--env`, `--probe`, working dir, volume mounts, rlimit); templates differing only in these fields share one artifact (`artifact_id`). `--expose-port`, `--network-type`, `--dns`, `--writable-layer-size`, `--instance-type` and `--user` still change the key. |
+| `template_spec_fingerprint` | Key for reusing a built rootfs (`artifact_id`). Determined by the source image digest, `--user`, CubeEgress CA, and injected `envd`; templates differing only in other settings (`--cpu`/`--memory`, `--cmd`/`--arg`, `--env`, `--probe`, `--expose-port`, `--network-type`, `--dns`, `--writable-layer-size`, lifecycle hooks, etc.) share the same `artifact_id`. |
+
+> During `BUILDING_EXT4`, building and uploading the rootfs image can take several minutes while overall `progress` remains at `40%`. `tpl watch` displays the active sub-step inline next to `BUILDING_EXT4` (or as `step=...` in non-interactive logs), and `tpl status` prints it as `build_step:` so you can see the build is still making progress.
 
 ### Status (single snapshot)
 
@@ -307,6 +312,6 @@ are.
 |---------|-------------|-----|
 | `phase: PULLING` stuck for a long time | Image pull slow or registry unreachable from cluster nodes | Check network/firewall; for private registries add `--registry-username` / `--registry-password` |
 | Plain HTTP registry pull fails (`server gave HTTP response to HTTPS client`) | Image ref is missing the `http://` prefix | Use `http://harbor.internal:5000/ns/app:tag` |
-| `status: FAILED` after BUILDING | Build error (disk full, Dockerfile issue, etc.) | Re-run `tpl status --job-id <id> --json` and inspect `last_error` |
+| `status: FAILED` in `BUILDING_EXT4` | Build error (disk full, Dockerfile issue, etc.) | Re-run `tpl status --job-id <id> --json` and inspect `last_error` |
 | `distribution: 0/N ready` after READY | Artifact distribution still in progress (normal briefly) | Wait and re-run `tpl info`; if stuck check Cubelet logs on target nodes |
 | Sandbox readiness probe keeps failing after startup | The service is not listening on the expected port/path, or the HTTP server started before the service was fully ready | Ensure the HTTP server starts only after the application is fully ready, and verify that `--probe-path` is correct |

@@ -40,6 +40,12 @@ const (
 	CapUpdatePauseToSnapshot = "update.pause_to_snapshot"
 	// CapErrorsCoded means failures carry a stable `code: message` prefix.
 	CapErrorsCoded = "errors.coded"
+	// CapExtHotplugVirtioFS is the shim extension socket HotplugVirtioFs.
+	// A sandbox whose shim does not declare it cannot attach a volume at runtime.
+	CapExtHotplugVirtioFS = "ext.hotplug_virtiofs"
+	// CapRootfsResize means the shim supports explicit per-disk create-time online
+	// rootfs resize (`need_resize`) on both snapshot restore and cold boot.
+	CapRootfsResize = "rootfs.resize"
 )
 
 // ── guest-agent capabilities (`guest.*`) ────────────────────────────────────
@@ -51,6 +57,9 @@ const (
 	// in the agent artifact's declaration, so it never has to be probed per
 	// sandbox.
 	CapGuestFSFreeze = "guest.fs_freeze"
+	// CapGuestFSResize means the guest agent serves the online ext4 ResizeRootfs
+	// ttrpc endpoint needed to expand a grown writable rootfs block device.
+	CapGuestFSResize = "guest.fs_resize"
 )
 
 // ── coded error prefixes ─────────────────────────────────────────────────────
@@ -60,6 +69,14 @@ const (
 	ErrCodeUnknownAction = "shim_error_unknown_action"
 	// ErrCodePauseBusy prefixes a Pause (or rollback) refusal caused by open exec sessions.
 	ErrCodePauseBusy = "shim_error_pause_busy"
+	// HotplugVirtioFs failures use these prefixes, then ": " and the reason.
+	ErrCodeHotplugInvalidArgument = "shim_error_hotplug_invalid_argument"
+	ErrCodeHotplugNotRunning      = "shim_error_hotplug_not_running"
+	ErrCodeHotplugFrozen          = "shim_error_hotplug_frozen"
+	ErrCodeHotplugConflict        = "shim_error_hotplug_conflict"
+	ErrCodeHotplugUnavailable     = "shim_error_hotplug_unavailable"
+	ErrCodeHotplugDeviceFailed    = "shim_error_hotplug_device_failed"
+	ErrCodeHotplugMountFailed     = "shim_error_hotplug_mount_failed"
 )
 
 // LegacyPauseBusyFragments are the pre-capability wording for a pause refusal.

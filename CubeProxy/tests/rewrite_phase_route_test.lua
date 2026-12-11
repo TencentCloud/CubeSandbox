@@ -4,24 +4,12 @@ package.path = "./lua/?.lua;" .. package.path
 -- via dofile against a freshly mocked ngx.
 
 local resolved = {} -- recorded resolve_backend(ins_id, container_port) calls
-local gated = {}    -- recorded state.gate(ins_id) calls
-local touched = {}  -- recorded activity.touch(ins_id) calls
 local response_body
 
 package.loaded["sandbox_backend"] = {
     resolve_backend = function(ins_id, container_port)
         resolved[#resolved + 1] = { ins_id = ins_id, container_port = container_port }
         return "192.168.0.10", "30000", nil
-    end,
-}
-package.loaded["sandbox_state"] = {
-    gate = function(ins_id)
-        gated[#gated + 1] = ins_id
-    end,
-}
-package.loaded["activity"] = {
-    touch = function(ins_id)
-        touched[#touched + 1] = ins_id
     end,
 }
 package.loaded["request_host"] = {
@@ -45,8 +33,6 @@ ngx = {
 
 local function run(case)
     resolved = {}
-    gated = {}
-    touched = {}
     response_body = nil
     ngx.var = {
         http_x_cube_request_id = "test-request",
@@ -67,12 +53,8 @@ local function expect_route(case, want_id, want_port, message)
     assert(resolved[1].container_port == want_port,
         string.format("%s: container_port mismatch: got=%s want=%s",
             message, tostring(resolved[1].container_port), tostring(want_port)))
-    assert(#gated == 1 and gated[1] == want_id,
-        string.format("%s: gate must see the routed ins_id: got=%s want=%s",
-            message, tostring(gated[1]), tostring(want_id)))
-    assert(#touched == 1 and touched[1] == want_id,
-        string.format("%s: activity must be stamped at request start: got=%s want=%s",
-            message, tostring(touched[1]), tostring(want_id)))
+    assert(ngx.var.backend_ip == "192.168.0.10" and ngx.var.backend_port == "30000",
+        message .. ": resolved address must be used by the balancer")
 end
 
 local function expect_bad_request(case, message)
@@ -83,8 +65,6 @@ local function expect_bad_request(case, message)
     assert(response_body == '{"error":"bad request"}',
         message .. ": unexpected response body")
     assert(#resolved == 0, message .. ": backend must not be resolved")
-    assert(#gated == 0, message .. ": gate must not run for unroutable requests")
-    assert(#touched == 0, message .. ": unroutable requests must not stamp activity")
 end
 
 -- Host-based routing keeps working exactly as before.

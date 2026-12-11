@@ -231,7 +231,8 @@ type CubeBox struct {
 
 	VirtiofsMap map[string]*virtiofs.VirtiofsConfig `json:"virtiofs_config_map,omitempty"`
 
-	Volumes []*cubebox.Volume `json:"volumes,omitempty"`
+	Volumes     []*cubebox.Volume `json:"volumes,omitempty"`
+	hotplugLock sync.RWMutex      `json:"-"`
 
 	// Recreate-needed Create fields for Pause→Resume (packed into sandbox_spec.json).
 	// Mirror Master sandboxspec's create-time CubeNetworkConfig / network_type /
@@ -287,7 +288,21 @@ type CubeBox struct {
 	MemoryLineage     *MemoryLineage `json:"memory_lineage,omitempty"`
 	memoryLineageLock sync.RWMutex   `json:"-"`
 
+	// IdleTimer holds runtime-only idle timeout state managed by services/cubebox.
+	// Never persisted to BoltDB and never copied by DeepCopy.
+	IdleTimer any `json:"-"`
+
 	sync.RWMutex `json:"-"`
+}
+
+// LockHotplug protects binding publication against DeepCopy. Acquire the
+// CubeBox lock first, and release both locks before Save or Sync.
+func (cb *CubeBox) LockHotplug() {
+	cb.hotplugLock.Lock()
+}
+
+func (cb *CubeBox) UnlockHotplug() {
+	cb.hotplugLock.Unlock()
 }
 
 type UserDeleteMark struct {

@@ -21,10 +21,11 @@ import (
 )
 
 // Backend names. Config still uses storage_backend=cubecow for the XFS path;
-// Store.Name() reports the logical subclass name (xfscow / s3).
+// Store.Name() reports the logical subclass name (xfscow / s3 / cubestor).
 const (
-	NameXfsCow = "xfscow"
-	NameS3     = "s3"
+	NameXfsCow   = "xfscow"
+	NameS3       = "s3"
+	NameCubestor = "cubestor"
 )
 
 // Object kinds match cubecow volume vs snapshot objects.
@@ -40,6 +41,9 @@ type Object struct {
 	Gen        uint32
 	FilePath   string
 	SizeBytes  uint64
+	// Resized reports that the derived object's backing volume was expanded
+	// beyond its source size and needs guest-side filesystem expansion on boot.
+	Resized bool
 }
 
 // Store is the CoW object storage abstraction (base class).
@@ -49,7 +53,11 @@ type Store interface {
 	// Name returns the backend subclass id (NameXfsCow / NameS3).
 	Name() string
 
-	CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, sizeBytes uint64) (*Object, error)
+	// CreateDefaultMediumVolume creates a default-medium volume.
+	// gen != 0 suffixes the name to isolate an evacuated sandbox from its source
+	// on a shared backend. The returned Object.Gen stays 0: gen names the
+	// volume, it is not rollback lineage.
+	CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*Object, error)
 	CreateSandboxRootfsFromTemplate(ctx context.Context, sandboxID, templateID string, gen uint32, desiredSizeBytes uint64) (*Object, error)
 	RollbackDeriveNewGen(ctx context.Context, sandboxID, snapshotRootfsVol string, gen uint32, desiredSizeBytes uint64) (*Object, error)
 	CreateTemplateBuildRootfs(ctx context.Context, templateID string, sizeBytes uint64) (*Object, error)

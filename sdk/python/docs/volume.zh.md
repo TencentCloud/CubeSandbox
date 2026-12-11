@@ -186,7 +186,7 @@ vol.exists("/missing")                             # False
 > 与 e2b 一致。原先在实例上调用 `vol.list()` 或 `vol.get_info(volume_id)` 管理卷的代码，
 > 请改为在类上调用 `Volume.list()` / `Volume.get_info(volume_id)`。
 >
-> 只有本 SDK 能读取卷内容：官方 e2b SDK 调用的是 `/volumecontent`，Cube 不提供该接口。
+> 只有 CubeSandbox SDK（Python、Go 和 Node.js）能读取卷内容：官方 e2b SDK 调用的是 `/volumecontent`，Cube 不提供该接口。
 
 每次调用先向 CubeAPI 申请对象存储的预签名 URL（`POST /volumes/{id}/content-url`，
 走常规 API 鉴权），再由 SDK 直接请求对象存储。文件内容不经过 CubeAPI 和
@@ -227,8 +227,33 @@ CubeMaster，因此：
 | API key 被拒绝，或存储拒绝该 URL（过期、时钟偏差） | `AuthenticationException` |
 | 存储不可达或其他存储错误 | `VolumeException` |
 
-授权：能调用本部署卷 API 的人可以读取任意卷的内容，与把卷挂进沙箱的权限相同。
-在卷带有归属之前，请把不同租户的数据放在不同的部署中。
+**鉴权与多租户边界。** Cube Volume 目前还没有内置的 owner（归属者）概念：
+
+- **未开启鉴权或单共享密钥（`CUBE_API_KEY`）：** 能调用本部署卷 API 的人可以读取任意卷的内容，
+  与把卷挂进沙箱的权限相同。
+- **回调鉴权（`AUTH_CALLBACK_URL`）：** 在请求到达 CubeMaster 签名之前，CubeAPI 会把调用方凭证
+  （`Authorization: Bearer` 或 `X-API-Key`）、`X-Request-Method: POST` 以及
+  `X-Request-Path: /volumes/{volumeID}/content-url` 转发给你的鉴权回调服务；且 CubeAPI 会拒绝带百分号编码的
+  `volumeID`（返回 HTTP 400），保证回调看到的路径与 CubeMaster 实际签名的 `volumeID` 完全一致。
+  因此，回调服务可以对 `POST /volumes/{id}/content-url`（以及 `GET`/`DELETE /volumes/{id}`）
+  实施**按调用方 × 卷 ID** 的访问控制（详见[鉴权配置](../../../docs/zh/guide/authentication.md#按资源-id-鉴权以-volume-为例)）。
+
+基于回调做鉴权时需要注意以下边界：
+
+- **URL 权限范围与有效期：** 预签名 URL 仅授予该卷内单个对象 key 或单个列举前缀的只读权限
+  （`GET`/`HEAD`，并非整个桶的权限），有效期 15 分钟（响应带 `Cache-Control: no-store`）。
+  但 URL 一旦签出，过期前无法通过回调提前吊销。
+- **仅到卷级别：** CubeAPI 只转发请求头，不转发 JSON 请求体（`op`、`path`），
+  因此回调无法做到卷内子路径级别的鉴权。
+- **使用 `POST` 方法：** 虽然直读内容是只读操作，但该接口方法为 `POST`。若回调对只读凭证仅放行
+  `GET`/`HEAD`，需要显式为授权卷放行 `POST /volumes/{volumeID}/content-url`；
+  开启读写分离限流时该接口计入 `RATE_LIMIT_WRITE_PER_SEC`。
+- **共享集群中的其他接口：** 由于回调不检查请求体也无法按租户过滤响应，回调无法看到
+  `POST /sandboxes` / `POST /v2/sandboxes` 请求体里的 `volumeMounts`，看不到
+  `POST /volumes` / `POST /v2/volumes` 里的 `name` / `private_data`，也无法按租户过滤 `GET /volumes`。
+  如需在同一部署内实现端到端的多租户卷隔离，这些管理接口应由业务侧网关/控制面代理校验归属
+  （或禁止终端凭证直接调用），否则仍建议按租户分部署隔离。
+- **网络隔离：** CubeMaster（`POST /cube/volume/{id}/content-url`）本身无鉴权，必须仅对 CubeAPI 内网可达。
 
 ### 5. 跨沙箱数据共享
 

@@ -6,6 +6,7 @@ package node
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -39,8 +40,18 @@ func getServerAddrs(c *cli.Context) []string {
 	return out
 }
 
-func doHttpReq(c *cli.Context, url, method, requestID string, body io.Reader, rsp interface{}) error {
+// initNodeHTTP wires the package-level server list and port from the global
+// flags. Call it before buildURL: buildURL reads port.
+func initNodeHTTP(c *cli.Context) error {
+	serverList = getServerAddrs(c)
+	if len(serverList) == 0 {
+		return errors.New("no server addr")
+	}
 	port = c.GlobalString("port")
+	return nil
+}
+
+func doHttpReq(c *cli.Context, url, method, requestID string, body io.Reader, rsp interface{}) error {
 	timeout = c.GlobalDuration("timeout")
 	if timeout <= 0 {
 		timeout = 35 * time.Second

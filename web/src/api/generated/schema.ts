@@ -214,6 +214,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/sandboxes/{sandboxID}/volumes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["attach_sandbox_volume"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/sandboxes/{sandboxID}/timeout": {
         parameters: {
             query?: never;
@@ -725,6 +741,11 @@ export interface components {
              *     Omitted or null defaults to true on CubeMaster.
              */
             with_cube_ca?: boolean | null;
+            /**
+             * @description Configure application CA environment defaults when CA baking is enabled.
+             *     False keeps CA baking without automatic runtime environment variables.
+             */
+            with_cube_ca_env?: boolean | null;
             /** @description Writable layer size for the rootfs, e.g. "1G". */
             writableLayerSize?: string | null;
         };
@@ -1406,6 +1427,19 @@ export interface components {
         SetTemplateAliasRequest: {
             alias?: string | null;
         };
+        /**
+         * @description Request body for POST /sandboxes/{sandboxID}/volumes.
+         *
+         *     `path` is an absolute container path below `/`. `readOnly` defaults to false.
+         */
+        AttachVolumeRequest: {
+            /** @description Existing plugin volume id. */
+            volumeID: string;
+            /** @description Absolute mount path inside the sandbox, below `/`. */
+            path: string;
+            /** @description Mount the volume read-only. Defaults to false. */
+            readOnly?: boolean;
+        };
         /** @description Request body for POST /sandboxes/{id}/timeout */
         SetTimeoutRequest: {
             /** Format: int32 */
@@ -2010,6 +2044,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
+            /** @description Host-port endpoint lookup is disabled (CUBE_API_ALLOW_GET_HOST_PORT is not enabled) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Sandbox not found or port not exposed */
             404: {
                 headers: {
@@ -2480,6 +2523,67 @@ export interface operations {
             };
             /** @description Filesystem-only support could not be verified; retry */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    attach_sandbox_volume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Sandbox identifier */
+                sandboxID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AttachVolumeRequest"];
+            };
+        };
+        responses: {
+            /** @description Volume attached */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid volume id or path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Sandbox or volume not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Sandbox cannot accept the volume */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unexpected backend error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

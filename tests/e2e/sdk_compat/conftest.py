@@ -173,6 +173,7 @@ def pytest_configure(config: pytest.Config):
         "requires_run_code_env_inheritance: test requires an opt-in template whose run_code inherits create-time envs",
         "requires_internet: test requires public internet access from the sandbox",
         "requires_cubeproxy: test requires CubeProxy routing to the sandbox",
+        "platform_lifecycle: opt-in node idle timeout and traffic wake scenarios",
         "auth: CUBE_API_KEY simple-key authentication control-plane tests",
     ):
         config.addinivalue_line("markers", marker)
@@ -480,11 +481,8 @@ def sdk_sandbox(
             "SDK_E2E_RUN_CODE_ENV_INHERITANCE=true and a compatible template"
         )
 
-    if request.node.get_closest_marker("requires_cubeproxy") and not sdk_e2e_config.platform_lifecycle_enabled:
-        pytest.skip(
-            "platform lifecycle tests require SDK_E2E_PLATFORM_LIFECYCLE=true "
-            "(cube-proxy + lifecycle manager coordination)"
-        )
+    if request.node.get_closest_marker("platform_lifecycle") and not sdk_e2e_config.platform_lifecycle_enabled:
+        pytest.skip("platform lifecycle tests require SDK_E2E_PLATFORM_LIFECYCLE=true")
 
     template_id = _template_id_for_node(request.node) or sdk_e2e_config.cube_template_id
     if not template_id:
@@ -499,7 +497,7 @@ def sdk_sandbox(
         "test_nodeid": request.node.nodeid,
         "test_run_id": uuid.uuid4().hex,
     }
-    if request.node.get_closest_marker("requires_cubeproxy"):
+    if request.node.get_closest_marker("platform_lifecycle"):
         create_options.setdefault("timeout", node_config.platform_lifecycle_idle_timeout)
     request.node._sdk_e2e_backend = sdk_backend
     trace_token = set_current_trace(sdk_e2e_trace)

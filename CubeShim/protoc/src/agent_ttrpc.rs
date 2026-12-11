@@ -229,6 +229,11 @@ impl AgentServiceClient {
         ::ttrpc::async_client_request!(self, ctx, req, "grpc.AgentService", "ThawRootfs", cres);
     }
 
+    pub async fn resize_rootfs(&self, ctx: ttrpc::context::Context, req: &super::agent::ResizeRootfsRequest) -> ::ttrpc::Result<super::agent::ResizeRootfsResponse> {
+        let mut cres = super::agent::ResizeRootfsResponse::new();
+        ::ttrpc::async_client_request!(self, ctx, req, "grpc.AgentService", "ResizeRootfs", cres);
+    }
+
     pub async fn resize_volume(&self, ctx: ttrpc::context::Context, req: &super::agent::ResizeVolumeRequest) -> ::ttrpc::Result<super::empty::Empty> {
         let mut cres = super::empty::Empty::new();
         ::ttrpc::async_client_request!(self, ctx, req, "grpc.AgentService", "ResizeVolume", cres);
@@ -664,6 +669,17 @@ impl ::ttrpc::r#async::MethodHandler for ThawRootfsMethod {
     }
 }
 
+struct ResizeRootfsMethod {
+    service: Arc<std::boxed::Box<dyn AgentService + Send + Sync>>,
+}
+
+#[async_trait]
+impl ::ttrpc::r#async::MethodHandler for ResizeRootfsMethod {
+    async fn handler(&self, ctx: ::ttrpc::r#async::TtrpcContext, req: ::ttrpc::Request) -> ::ttrpc::Result<(u32, Vec<u8>)> {
+        ::ttrpc::async_request_handler!(self, ctx, req, agent, ResizeRootfsRequest, resize_rootfs);
+    }
+}
+
 struct ResizeVolumeMethod {
     service: Arc<std::boxed::Box<dyn AgentService + Send + Sync>>,
 }
@@ -794,6 +810,9 @@ pub trait AgentService: Sync {
     async fn thaw_rootfs(&self, _ctx: &::ttrpc::r#async::TtrpcContext, _req: super::agent::ThawRootfsRequest) -> ::ttrpc::Result<super::empty::Empty> {
         Err(::ttrpc::Error::RpcStatus(::ttrpc::get_status(::ttrpc::Code::NOT_FOUND, "/grpc.AgentService/ThawRootfs is not supported".to_string())))
     }
+    async fn resize_rootfs(&self, _ctx: &::ttrpc::r#async::TtrpcContext, _req: super::agent::ResizeRootfsRequest) -> ::ttrpc::Result<super::agent::ResizeRootfsResponse> {
+        Err(::ttrpc::Error::RpcStatus(::ttrpc::get_status(::ttrpc::Code::NOT_FOUND, "/grpc.AgentService/ResizeRootfs is not supported".to_string())))
+    }
     async fn resize_volume(&self, _ctx: &::ttrpc::r#async::TtrpcContext, _req: super::agent::ResizeVolumeRequest) -> ::ttrpc::Result<super::empty::Empty> {
         Err(::ttrpc::Error::RpcStatus(::ttrpc::get_status(::ttrpc::Code::NOT_FOUND, "/grpc.AgentService/ResizeVolume is not supported".to_string())))
     }
@@ -918,6 +937,9 @@ pub fn create_agent_service(service: Arc<std::boxed::Box<dyn AgentService + Send
 
     methods.insert("/grpc.AgentService/ThawRootfs".to_string(),
                     std::boxed::Box::new(ThawRootfsMethod{service: service.clone()}) as std::boxed::Box<dyn ::ttrpc::r#async::MethodHandler + Send + Sync>);
+
+    methods.insert("/grpc.AgentService/ResizeRootfs".to_string(),
+                    std::boxed::Box::new(ResizeRootfsMethod{service: service.clone()}) as std::boxed::Box<dyn ::ttrpc::r#async::MethodHandler + Send + Sync>);
 
     methods.insert("/grpc.AgentService/ResizeVolume".to_string(),
                     std::boxed::Box::new(ResizeVolumeMethod{service: service.clone()}) as std::boxed::Box<dyn ::ttrpc::r#async::MethodHandler + Send + Sync>);

@@ -71,32 +71,34 @@ func TestNormalizeStoredTemplateRequestStripsPhysicalAnnotations(t *testing.T) {
 }
 
 func TestNormalizeStoredTemplateRequestOptsInOnlyJFSAppSnapshotBuilds(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		enable bool
-		want   bool
-	}{
-		{name: "appsnapshot build", enable: true, want: true},
-		{name: "commit", enable: false, want: false},
-		{name: "snapshot", enable: false, want: false},
-		{name: "runtime snapshot", enable: false, want: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := &sandboxtypes.CreateCubeSandboxReq{Annotations: map[string]string{
-				constants.CubeAnnotationAppSnapshotTemplateID:    "tpl-a",
-				constants.CubeAnnotationStorageBackend:           "jfs",
-				constants.CubeAnnotationJFSTemplateVariantPolicy: "caller-value",
-				constants.CubeAnnotationJFSTemplateVariantID:     "caller-physical",
-			}}
-			out, err := normalizeStoredTemplateRequest(req, tc.enable)
-			require.NoError(t, err)
-			assert.NotContains(t, out.Annotations, constants.CubeAnnotationJFSTemplateVariantID)
-			if tc.want {
-				assert.Equal(t, "hf1", out.Annotations[constants.CubeAnnotationJFSTemplateVariantPolicy])
-			} else {
-				assert.NotContains(t, out.Annotations, constants.CubeAnnotationJFSTemplateVariantPolicy)
-			}
-		})
+	for _, backend := range []string{"jfs", "cubestor"} {
+		for _, tc := range []struct {
+			name   string
+			enable bool
+			want   bool
+		}{
+			{name: "appsnapshot build", enable: true, want: true},
+			{name: "commit", enable: false, want: false},
+			{name: "snapshot", enable: false, want: false},
+			{name: "runtime snapshot", enable: false, want: false},
+		} {
+			t.Run(backend+"/"+tc.name, func(t *testing.T) {
+				req := &sandboxtypes.CreateCubeSandboxReq{Annotations: map[string]string{
+					constants.CubeAnnotationAppSnapshotTemplateID:    "tpl-a",
+					constants.CubeAnnotationStorageBackend:           backend,
+					constants.CubeAnnotationJFSTemplateVariantPolicy: "caller-value",
+					constants.CubeAnnotationJFSTemplateVariantID:     "caller-physical",
+				}}
+				out, err := normalizeStoredTemplateRequest(req, tc.enable)
+				require.NoError(t, err)
+				assert.NotContains(t, out.Annotations, constants.CubeAnnotationJFSTemplateVariantID)
+				if tc.want {
+					assert.Equal(t, "hf1", out.Annotations[constants.CubeAnnotationJFSTemplateVariantPolicy])
+				} else {
+					assert.NotContains(t, out.Annotations, constants.CubeAnnotationJFSTemplateVariantPolicy)
+				}
+			})
+		}
 	}
 }
 

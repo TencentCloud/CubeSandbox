@@ -237,6 +237,20 @@ class TracingSandboxAdapter(SandboxAdapter):
             ),
         )
 
+    def attach_volume(self, volume_id: str, path: str, *, read_only: bool = False) -> None:
+        return self._trace.capture(
+            "attach_volume",
+            {
+                "backend": self.backend,
+                "sandbox_id": self.sandbox_id,
+                "volume_id": volume_id,
+                "path": path,
+                "read_only": read_only,
+            },
+            lambda: self._wrapped.attach_volume(volume_id, path, read_only=read_only),
+            output=lambda _: {"attached": True},
+        )
+
     def pause(self, *, timeout: int = 60) -> None:
         return self._trace.capture(
             "pause",

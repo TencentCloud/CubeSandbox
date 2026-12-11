@@ -600,18 +600,25 @@ load_env_file() {
 # process environment counts as explicit operator intent and is re-applied
 # after the merge (snapshot_one_click_toggles / apply_one_click_toggles).
 #
-# MinIO, the logs backend, and observability retain the merge's
+# MinIO, the logs backend, observability, and Cubestor retain the merge's
 # template-default safeguard. Their defaults copied from env.example are not
 # intent; use the process environment to explicitly switch back to them.
 ONE_CLICK_TOGGLE_KEYS=(
+  CUBE_SANDBOX_CUBE_PROXY_IMAGE
   ONE_CLICK_ENABLE_S3LVOL
   ONE_CLICK_ENABLE_JFS
+  ONE_CLICK_ENABLE_CUBESTOR
   ONE_CLICK_ENABLE_OBSERVABILITY
   CUBE_LOGS_BACKEND
   CUBE_SANDBOX_MINIO_ENABLED
   CUBE_PVM_ENABLE
   OTEL_EXPORTER_OTLP_ENDPOINT
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+  CUBE_API_ALLOW_GET_HOST_PORT
+  CUBE_PROXY_OTEL_ENDPOINT
+  CUBE_PROXY_OTEL_SERVICE_NAME
+  CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS
+  CUBE_PROXY_OTEL_TIMEOUT_MS
   "${ONE_CLICK_S3_ADDRESSING_KEYS[@]}"
 )
 
@@ -622,7 +629,7 @@ ONE_CLICK_TOGGLE_KEYS=(
 #   ONE_CLICK_TOGGLE_ENV_SNAPSHOT     key -> value from the process environment
 #   ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT  key -> value from the bundle .env
 # Most toggles accept presence as intent, including their default value.
-# MinIO, the logs backend, and observability only accept non-default dotenv values as intent.
+# MinIO, the logs backend, observability, and Cubestor only accept non-default dotenv values as intent.
 snapshot_one_click_toggles() {
   local env_file="$1"
   local key value default_value
@@ -651,7 +658,7 @@ snapshot_one_click_toggles() {
     if [[ -f "${env_file}" ]] && grep -q "^${key}=" "${env_file}"; then
       value="$(read_env_key "${env_file}" "${key}")"
       case "${key}" in
-        CUBE_SANDBOX_MINIO_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_ENABLE_OBSERVABILITY)
+        CUBE_SANDBOX_MINIO_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_ENABLE_OBSERVABILITY|ONE_CLICK_ENABLE_CUBESTOR)
           default_value="$(read_env_key "${template}" "${key}")"
           [[ "${value}" == "${default_value}" ]] && continue
           ;;
@@ -742,6 +749,8 @@ ONE_CLICK_OBSERVABILITY_INTENT_KEYS=(
   CUBE_LOGS_TENANT_ID
   CUBE_LOGS_SANDBOX_ID
   CUBE_LOGS_FILE_START_AT
+  CUBE_LOGS_COMPONENTS_ENABLED
+  CUBE_METRICS_COMPONENTS_ENABLED
   CUBE_PROMETHEUS_LISTEN_ADDRESS
   CUBE_PROMETHEUS_RETENTION_TIME
   CUBE_PROMETHEUS_RETENTION_SIZE
@@ -875,6 +884,41 @@ apply_one_click_rcow_log_intent() {
     # install-logrotate.sh reads these from its environment.
     export "${key?}"
   done
+  return 0
+}
+
+# Must run before any env file is sourced so upgrade merge's UPGRADE_KEEP_OFF_UNLESS_SET
+# (which pins missing keys to 0) does not swallow `CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=... ./install.sh`.
+snapshot_one_click_ops_ratio_intent() {
+  local env_file="$1"
+  ONE_CLICK_OPS_RATIO_ENV_SNAPSHOT=""
+  ONE_CLICK_OPS_RATIO_DOTENV_SNAPSHOT=""
+  ONE_CLICK_OPS_RATIO_DOTENV_PRESENT=0
+  if [[ -n "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO:-}" ]]; then
+    ONE_CLICK_OPS_RATIO_ENV_SNAPSHOT="${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"
+  fi
+  if [[ -f "${env_file}" ]] && grep -q "^CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=" "${env_file}"; then
+    ONE_CLICK_OPS_RATIO_DOTENV_PRESENT=1
+  fi
+  return 0
+}
+
+# Run right after load_env_file of the bundle .env so quoted values are
+# shell-interpreted; empty matches the env.example auto default (not intent).
+capture_one_click_ops_ratio_dotenv_value() {
+  if [[ "${ONE_CLICK_OPS_RATIO_DOTENV_PRESENT:-0}" == "1" && -n "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO:-}" ]]; then
+    ONE_CLICK_OPS_RATIO_DOTENV_SNAPSHOT="${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"
+  fi
+  return 0
+}
+
+# Re-apply explicit .env or process-env intent after upgrade merge.
+apply_one_click_ops_ratio_intent() {
+  if [[ -n "${ONE_CLICK_OPS_RATIO_DOTENV_SNAPSHOT:-}" ]]; then
+    CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO="${ONE_CLICK_OPS_RATIO_DOTENV_SNAPSHOT}"
+  elif [[ -n "${ONE_CLICK_OPS_RATIO_ENV_SNAPSHOT:-}" ]]; then
+    CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO="${ONE_CLICK_OPS_RATIO_ENV_SNAPSHOT}"
+  fi
   return 0
 }
 
@@ -1755,7 +1799,7 @@ derive_one_click_redis_db_from_legacy() {
   fi
 
   local selected="" key value
-  local legacy_keys=(REDIS_DB CUBE_PROXY_REGISTRY_REDIS_DB CUBE_LCM_REDIS_DB)
+  local legacy_keys=(REDIS_DB CUBE_PROXY_REGISTRY_REDIS_DB)
   for key in "${legacy_keys[@]}"; do
     [[ -f "${env_file}" ]] || continue
     grep -q "^${key}=" "${env_file}" || continue
@@ -1950,7 +1994,7 @@ one_click_patch_conf_redis_endpoint() {
 }
 
 # persist_one_click_redis_runtime_env writes Redis keys for systemd
-# EnvironmentFile consumers (cubeops, cubemaster, cube-proxy, LCM).
+# EnvironmentFile consumers (cubeops, cubemaster, cube-proxy).
 # --mode=install often starts from an empty .one-click.env; without
 # CUBE_SANDBOX_REDIS_PASSWORD, local Redis still requirepass-es
 # (up-support.sh defaults to ceuhvu123) while cubeops AUTH-skips and
@@ -1962,13 +2006,17 @@ one_click_patch_conf_redis_endpoint() {
 # sandbox password.
 #
 # Logical DB: operators set only CUBE_EXTERNAL_REDIS_DB. Install/start
-# scripts derive Master/TC db_no, Ops REDIS_DB, Proxy registry DB, and LCM
-# DB from it. Stale per-component DB keys are stripped so old packages
+# scripts derive Master/TC db_no, Ops REDIS_DB and the Proxy registry DB
+# from it. Stale per-component DB keys are stripped so old packages
 # cannot leave Master/Ops/TC on different databases.
 persist_one_click_redis_runtime_env() {
   local env_file="$1"
   [[ -n "${env_file}" ]] || die "persist_one_click_redis_runtime_env: env file path required"
 
+  # Strip retired settings even when the upgrade merger preserved unknown
+  # keys; .one-click.env is shared by all services. Keep old backups intact.
+  sed -i -E '/^[[:blank:]]*(export[[:blank:]]+)?(CUBE_LCM_[A-Za-z0-9_]+|CUBE_SANDBOX_CUBE_LCM_IMAGE|CUBE_LIFECYCLE_MODE|CUBE_ADMIN_TOKEN|CUBE_PROXY_ADMIN_TOKEN|CUBE_SIDECAR_NGX_ADDR|CUBE_PROXY_RESUME_URL|ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED)=/d' "${env_file}"
+  unset "${!CUBE_LCM_@}" CUBE_ADMIN_TOKEN CUBE_PROXY_ADMIN_TOKEN CUBE_SANDBOX_CUBE_LCM_IMAGE CUBE_LIFECYCLE_MODE CUBE_SIDECAR_NGX_ADDR CUBE_PROXY_RESUME_URL ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED
   local redis_db
   redis_db="$(one_click_redis_db)"
   upsert_env_kv "${env_file}" "CUBE_EXTERNAL_REDIS_DB" "${redis_db}"
@@ -1980,8 +2028,7 @@ persist_one_click_redis_runtime_env() {
   _remove_env_keys "${env_file}" \
     REDIS_URL \
     REDIS_DB \
-    CUBE_PROXY_REGISTRY_REDIS_DB \
-    CUBE_LCM_REDIS_DB
+    CUBE_PROXY_REGISTRY_REDIS_DB
 
   if [[ -n "${CUBE_EXTERNAL_REDIS_CLUSTER_NODES:-}" ]]; then
     [[ -z "${CUBE_EXTERNAL_REDIS_HOST:-}" && -z "${CUBE_EXTERNAL_REDIS_MASTER_NAME:-}" && -z "${CUBE_EXTERNAL_REDIS_SENTINEL_NODES:-}" ]] || die "Redis Cluster cannot use a standalone host or Sentinel"
@@ -1996,9 +2043,7 @@ persist_one_click_redis_runtime_env() {
       CUBE_PROXY_REDIS_MASTER_NAME CUBE_PROXY_REDIS_SENTINEL_NODES CUBE_PROXY_REDIS_SENTINEL_PASSWORD \
       CUBE_PROXY_REGISTRY_REDIS_HOST CUBE_PROXY_REGISTRY_REDIS_PORT CUBE_PROXY_REGISTRY_REDIS_PASSWORD \
       CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_MASTER_NAME \
-      CUBE_PROXY_REGISTRY_REDIS_SENTINEL_NODES CUBE_PROXY_REGISTRY_REDIS_SENTINEL_PASSWORD \
-      CUBE_LCM_REDIS_ADDR CUBE_LCM_REDIS_HOST CUBE_LCM_REDIS_PORT CUBE_LCM_REDIS_PASSWORD \
-      CUBE_LCM_REDIS_CLUSTER_NODES CUBE_LCM_REDIS_MASTER_NAME CUBE_LCM_REDIS_SENTINEL_NODES CUBE_LCM_REDIS_SENTINEL_PASSWORD; do
+      CUBE_PROXY_REGISTRY_REDIS_SENTINEL_NODES CUBE_PROXY_REGISTRY_REDIS_SENTINEL_PASSWORD; do
       _remove_env_keys "${env_file}" "${stale_key}"
       unset "${stale_key}"
     done
@@ -2007,8 +2052,8 @@ persist_one_click_redis_runtime_env() {
       CUBE_PROXY_REDIS_MASTER_NAME CUBE_PROXY_REDIS_SENTINEL_NODES CUBE_PROXY_REDIS_SENTINEL_PASSWORD
     return
   fi
-  _remove_env_keys "${env_file}" CUBE_EXTERNAL_REDIS_CLUSTER_NODES CUBE_PROXY_REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES CUBE_LCM_REDIS_CLUSTER_NODES
-  unset CUBE_PROXY_REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES CUBE_LCM_REDIS_CLUSTER_NODES
+  _remove_env_keys "${env_file}" CUBE_EXTERNAL_REDIS_CLUSTER_NODES CUBE_PROXY_REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES
+  unset CUBE_PROXY_REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES
   if [[ -n "${CUBE_EXTERNAL_REDIS_MASTER_NAME:-}" ]]; then
     upsert_env_kv "${env_file}" "CUBE_EXTERNAL_REDIS_MASTER_NAME" "${CUBE_EXTERNAL_REDIS_MASTER_NAME}"
     upsert_env_kv "${env_file}" "CUBE_EXTERNAL_REDIS_SENTINEL_NODES" "${CUBE_EXTERNAL_REDIS_SENTINEL_NODES:-}"
@@ -2039,7 +2084,7 @@ persist_one_click_redis_runtime_env() {
       CUBE_PROXY_REDIS_SENTINEL_PASSWORD
   else
     # Back to bundled local Redis: drop every external Redis marker so
-    # up-support / proxy / LCM do not keep skipping the local container or
+    # up-support / proxy do not keep skipping the local container or
     # wiring Sentinel from a previous install. Persist the password the
     # local container actually uses (operator override or ceuhvu123).
     # Keep CUBE_EXTERNAL_REDIS_DB — it is the shared logical-DB knob even
@@ -2483,6 +2528,9 @@ DEPRECATED_KEYS = {
     # the old local-build knobs must not linger as kept-extra after upgrade.
     "CUBE_PROXY_IMAGE_TAG",
     "CUBE_PROXY_BASE_IMAGE",
+    # cubestord now runs as a Docker container image (CUBE_CUBESTOR_CUBESTORD_IMAGE);
+    # the old host binary path knob is obsolete.
+    "CUBE_CUBESTOR_CUBESTORD_PATH",
     # Build-machine knobs used to live in env.example and could leak into
     # .one-click.env. They now live in build.env.example and are unused at
     # install/runtime, so drop them on upgrade instead of keeping them extra.
@@ -2537,9 +2585,28 @@ LEGACY_CUBE_PROXY_CERT_DIR_DEFAULTS = {
 LEGACY_CUBE_PROXY_IMAGE_TAG_DEFAULT = "cube-proxy:one-click"
 
 
+LEGACY_CUBESTORD_TCR_IMAGE_RE = re.compile(
+    r"^cube-sandbox-(?:int|cn)\.tencentcloudcr\.com/cube-sandbox/cubestord:v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?$"
+)
+
+# Missing or stored-off values stay off across upgrade.
+UPGRADE_KEEP_OFF_UNLESS_SET = {
+    "ONE_CLICK_ENABLE_CUBESTOR": "0",
+    "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO": "0",
+}
+
+
 def normalize_legacy_value(key, val, tmpl_val):
     if key == "CUBE_PROXY_CERT_DIR" and val in LEGACY_CUBE_PROXY_CERT_DIR_DEFAULTS:
         return tmpl_val, True
+    if key == "CUBE_CUBESTOR_CONTROL_SOCKET" and val == "/run/cubestord.ctl":
+        return tmpl_val, True
+    if key == "CUBE_CUBESTOR_CUBESTORD_IMAGE":
+        stripped = val.strip().strip('"').strip("'")
+        if not stripped or (
+            LEGACY_CUBESTORD_TCR_IMAGE_RE.match(stripped) and stripped != tmpl_val
+        ):
+            return tmpl_val, True
     return val, False
 
 
@@ -2579,14 +2646,22 @@ for line in template:
     # cased here: their this-run intent is captured and re-applied around this
     # merge by snapshot_one_click_toggles / apply_one_click_toggles in
     # install.sh, and persisted via upsert_env_kv afterwards.)
-    if key in new_overrides and new_overrides[key] != new_defaults.get(key):
+    keep_off = UPGRADE_KEEP_OFF_UNLESS_SET.get(key)
+    explicit_override = key in new_overrides and new_overrides[key] != new_defaults.get(key)
+    if explicit_override:
         chosen = new_overrides[key]
         explicit.append(key)
     elif key in old_values:
         ov, migrated = normalize_legacy_value(key, old_values[key], tmpl_val)
         if migrated:
             migrated_legacy.append((key, old_values[key], ov))
-        if (has_baseline and key in old_baseline_vals
+        bare = ov.strip().strip('"').strip("'")
+        # A stored off value stays off.
+        if keep_off is not None and bare == keep_off:
+            chosen = keep_off
+            if keep_off != tmpl_val:
+                preserved.append((key, keep_off))
+        elif (has_baseline and key in old_baseline_vals
                 and ov == old_baseline_vals[key] and ov != tmpl_val):
             chosen = tmpl_val
             updated_default.append((key, ov, tmpl_val))
@@ -2594,6 +2669,10 @@ for line in template:
             chosen = ov
             if ov != tmpl_val:
                 preserved.append((key, ov))
+    elif keep_off is not None:
+        # A key the old runtime never had stays off.
+        chosen = keep_off
+        added.append((key, keep_off))
     else:
         added.append((key, tmpl_val))
     out_lines.append("%s=%s" % (key, chosen))

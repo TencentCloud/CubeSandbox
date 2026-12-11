@@ -2,8 +2,8 @@
 
 Cubelet passes sandbox configuration to CubeShim as OCI annotations on the
 sandbox spec. `Config::new` in `shim/src/sandbox/config.rs` is the reader.
-This page defines the virtiofs annotations. Other keys live next to
-`ANNO_*` in that file.
+This page defines the virtiofs and guest kernel command-line annotations. Other
+keys live next to `ANNO_*` in that file.
 
 Hot-plug of a virtiofs share is not an annotation. It is the
 `HotplugVirtioFs` RPC. See [hotplug-virtiofs.md](./shimapi/hotplug-virtiofs.md).
@@ -79,3 +79,37 @@ QoS:
 A hot-plugged share is not written into this annotation. The running shim
 remembers it in memory, with `mounts` empty, because the `HotplugVirtioFs`
 call already mounted it. That memory is gone when the shim process exits.
+
+## `cube.vm.kernel.cmdline.append`
+
+JSON array of guest kernel command-line parameters validated at ingress by the
+shared `pkgs/kernelcmdline` package (allowlisted to `page_reporting.*` and
+`damon_reclaim.*` for user-supplied entries) and trimmed/filtered by
+`Config::new` into `extra_kernel_params`.
+
+`SandBox::prepare_resource` consumes `extra_kernel_params` on every cold boot
+(including template builds). Snapshot restores (sandboxes created from a
+template, pause/resume) keep the command line captured in the memory snapshot
+and do not run `prepare_resource` again; existing templates must be rebuilt
+after upgrading CubeShim to pick up new derivation behavior.
+
+When `extra_kernel_params` contains any `damon_reclaim.*` entry:
+
+- **Neither bound present**: `fill_damon_monitor_region` derives
+  `damon_reclaim.monitor_region_start` and `damon_reclaim.monitor_region_end`
+  from `hypervisor/arch::arch_memory_regions(vm_res.memory << 20)` so the range
+  matches the VMM's guest physical memory map (spanning the first to the last
+  RAM region, including any MMIO hole between them). Derivation fails closed if
+  no usable RAM range exists.
+- **Both bounds present**: the ingress-validated pair is preserved verbatim.
+  Bounds are positive **guest physical byte addresses** (`start < end`).
+- **Only one bound present**: CubeShim rejects the configuration (fail-closed)
+  as defense-in-depth in case ingress validation is ever bypassed.
+- **Memory hotplug / post-restore resize**: derived bounds cover boot RAM only.
+  Memory added later via template `max_memory > memory` or sandbox post-restore
+  resize (`apply_post_restore_resize`) falls outside the derived range. On
+  `x86_64`, `MemoryManager::start_addr` places hotplug RAM at `RAM_64BIT_START`
+  (`4 GiB`) when boot RAM is `<= 3 GiB`, or aligned up to a `128 MiB` boundary
+  above `boot_ram_end` when boot RAM is `> 3 GiB` (e.g., `4 GiB` boot + `4 GiB`
+  hotplug spans `[4096, 9 GiB)` = `4096` to `9663676416`).
+

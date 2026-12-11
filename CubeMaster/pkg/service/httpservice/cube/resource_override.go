@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 )
@@ -180,14 +181,15 @@ func applySandboxResourceOverride(templateReq, reqInOut *types.CreateCubeSandbox
 
 // effectiveRequestForSnapshotPlacement builds a shallow preview of reqInOut
 // with template container resources and annotations merged plus any top-level
-// resource override applied, so cross-node snapshot placement sees the final
-// CPU/memory request rather than pre-merge empty containers.
-func effectiveRequestForSnapshotPlacement(templateReq, reqInOut *types.CreateCubeSandboxReq) (*types.CreateCubeSandboxReq, error) {
+// resource and rootfs overrides applied, so cross-node snapshot placement sees
+// the final CPU/memory/disk request rather than pre-merge empty fields.
+func effectiveRequestForSnapshotPlacement(templateReq, reqInOut *types.CreateCubeSandboxReq, resizePlan sandbox.RootfsResizePlan) (*types.CreateCubeSandboxReq, error) {
 	if templateReq == nil {
 		return reqInOut, nil
 	}
 	preview := *reqInOut
 	preview.Containers = templateReq.Containers
+	preview.Volumes = templateReq.Volumes
 	if len(templateReq.Annotations) > 0 || len(reqInOut.Annotations) > 0 {
 		preview.Annotations = make(map[string]string, len(templateReq.Annotations)+len(reqInOut.Annotations))
 		maps.Copy(preview.Annotations, templateReq.Annotations)
@@ -196,5 +198,24 @@ func effectiveRequestForSnapshotPlacement(templateReq, reqInOut *types.CreateCub
 	if err := applySandboxResourceOverride(templateReq, &preview, requestedSandboxResources(reqInOut)); err != nil {
 		return nil, err
 	}
+	resizePlan.ApplyTo(&preview)
 	return &preview, nil
+}
+
+// effectiveCreateStorageBackend returns the authoritative backend persisted on
+// templateReq, ignoring any client-supplied backend (which
+// InheritCreateBackendFromTemplate discards later in the create flow).
+func effectiveCreateStorageBackend(templateReq *types.CreateCubeSandboxReq) string {
+	if templateReq == nil {
+		return ""
+	}
+	if b := strings.TrimSpace(templateReq.Backend); b != "" {
+		return b
+	}
+	if templateReq.Annotations != nil {
+		if b := strings.TrimSpace(templateReq.Annotations[constants.CubeAnnotationStorageBackend]); b != "" {
+			return b
+		}
+	}
+	return ""
 }

@@ -137,7 +137,7 @@ jobs:
           for dashboard in deploy/kubernetes/chart/files/cube-observability/grafana/dashboards/*.json; do
             python3 -m json.tool "${dashboard}" >/dev/null
           done
-          for dashboard in cubesandbox-cluster.json cubesandbox-node.json cubesandbox-sandbox.json cubesandbox-logs.json cubesandbox-logs-elasticsearch.json; do
+          for dashboard in cubesandbox-cluster.json cubesandbox-node.json cubesandbox-sandbox.json cubesandbox-components.json cubesandbox-network.json cubesandbox-logs.json cubesandbox-logs-elasticsearch.json; do
             cmp \
               "CubeObservability/grafana/dashboards/${dashboard}" \
               "deploy/kubernetes/chart/files/cube-observability/grafana/dashboards/${dashboard}"
@@ -211,6 +211,7 @@ jobs:
           sh -n deploy/kubernetes/chart/files/cube-proxy/cube-proxy-entrypoint.sh
           bash -n deploy/kubernetes/images/scripts/cube-s3lvol-entrypoint.sh
           bash -n deploy/kubernetes/chart/files/cube-node-hostnet-preflight.sh
+          bash -n deploy/kubernetes/chart/files/artifact-store-preflight.sh
           bash -n deploy/kubernetes/chart/files/cubevs-cidr-preflight.sh
       # Cloud-free chart/image guard suite (deploy/kubernetes/*/scripts/
       # test-*.sh). Helm is installed above; every script is self-contained.

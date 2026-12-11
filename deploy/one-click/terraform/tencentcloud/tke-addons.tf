@@ -12,14 +12,13 @@ locals {
   image_namespace = var.use_tcr ? (
     var.image_namespace != "" ? var.image_namespace : tencentcloud_tcr_namespace.cluster[0].name
   ) : var.image_namespace
-  cube_master_image    = var.cubemaster_image != "" ? var.cubemaster_image : "${local.image_registry}/${local.image_namespace}/cube-master:${var.image_tag}"
+  private_image_prefix = var.use_tcr ? "${tencentcloud_tcr_instance.cluster[0].name}.tencentcloudcr.com/${tencentcloud_tcr_namespace.cluster[0].name}" : ""
+  cube_master_image    = var.cubemaster_image != "" ? var.cubemaster_image : "${local.private_image_prefix}/cube-master:${var.image_tag}"
   cube_api_image       = var.cubeapi_image != "" ? var.cubeapi_image : "${local.image_registry}/${local.image_namespace}/cube-api:${var.image_tag}"
   cube_ops_image       = var.cubeops_image != "" ? var.cubeops_image : "${local.image_registry}/${local.image_namespace}/cube-ops:${var.image_tag}"
-  cube_proxy_image     = var.cubeproxy_image != "" ? var.cubeproxy_image : "${local.image_registry}/${local.image_namespace}/cube-proxy:${var.image_tag}"
+  cube_proxy_image     = var.cubeproxy_image != "" ? var.cubeproxy_image : "${local.private_image_prefix}/cube-proxy:${var.image_tag}"
   cube_webui_image     = var.webui_image != "" ? var.webui_image : "${local.image_registry}/${local.image_namespace}/cube-webui:${var.image_tag}"
-  cube_lcm_image       = var.cube_lifecycle_manager_image != "" ? var.cube_lifecycle_manager_image : "${local.image_registry}/${local.image_namespace}/cube-lifecycle-manager:${var.image_tag}"
   templatecenter_image = var.templatecenter_image != "" ? var.templatecenter_image : "${local.image_registry}/${local.image_namespace}/cube-templatecenter:${var.image_tag}"
-  cube_admin_token     = var.cube_admin_token != "" ? var.cube_admin_token : random_password.cube_admin_token[0].result
 
   # cube_db / cube_user are wired through Terraform (var.cube_db / var.cube_user)
   # so the MySQL account/database created in main.tf, the cube-master conf Secret
@@ -86,36 +85,7 @@ locals {
           replace(
             replace(
               replace(
-                fileexists("${path.module}/cubeproxy-nginx.conf") ? file("${path.module}/cubeproxy-nginx.conf") : (
-                  fileexists("${path.module}/../../cubeproxy/nginx.conf.template") ? file("${path.module}/../../cubeproxy/nginx.conf.template") : <<-EOF
-                    user root;
-                    worker_processes auto;
-                    error_log /data/log/cube-proxy/error.log notice;
-                    daemon off;
-                    events { worker_connections 100000; }
-                    http {
-                      include mime.types;
-                      default_type application/octet-stream;
-                      server {
-                        listen __CUBE_PROXY_HTTP_PORT__;
-                        server_name _;
-                        location / { return 404; }
-                      }
-                      server {
-                        listen __CUBE_PROXY_HTTPS_PORT__ ssl;
-                        server_name _;
-                        ssl_certificate /usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_CERT__;
-                        ssl_certificate_key /usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_KEY__;
-                        location / { return 404; }
-                      }
-                      server {
-                        listen __CUBE_PROXY_ADMIN_LISTEN__:__CUBE_PROXY_ADMIN_PORT__;
-                        server_name _;
-                        location / { return 404; }
-                      }
-                    }
-                  EOF
-                ),
+                try(file("${path.module}/cubeproxy-nginx.conf"), file("${path.module}/../../cubeproxy/nginx.conf.template"), ""),
                 "__CUBE_PROXY_HTTP_PORT__",
                 "8081"
               ),
@@ -152,12 +122,6 @@ locals {
   )
 }
 
-resource "random_password" "cube_admin_token" {
-  count   = var.cube_admin_token == "" ? 1 : 0
-  length  = 32
-  special = false
-}
-
 # Shared secret gating CubeTemplateCenter -> CubeMaster build-status callbacks
 # (POST /internal/template/jobs/:job_id/status; both sides read it as
 # CUBE_TEMPLATE_CALLBACK_TOKEN).
@@ -172,9 +136,11 @@ resource "random_password" "template_callback_token" {
 # The apiserver is intranet-only, so use the intranet kubeconfig. create.sh then
 # rewrites this local file to reach the endpoint through the jumpserver tunnel.
 resource "local_file" "tke_kubeconfig" {
-  count    = var.create_tke ? 1 : 0
-  content  = tencentcloud_kubernetes_cluster.tke[0].kube_config_intranet
-  filename = "${path.module}/.kube/config"
+  count                = var.create_tke ? 1 : 0
+  sensitive_content    = tencentcloud_kubernetes_cluster.tke[0].kube_config_intranet
+  filename             = "${path.module}/.kube/config"
+  file_permission      = "0600"
+  directory_permission = "0700"
 
   # On CREATE this makes the kubeconfig file be (re)written LAST — after every
   # kubernetes_* addon — so it never clobbers the jumpserver-tunnel kubeconfig
@@ -191,8 +157,6 @@ resource "local_file" "tke_kubeconfig" {
     kubernetes_service.cube_webui,
     kubernetes_deployment.cube_ops,
     kubernetes_service.cube_ops,
-    kubernetes_deployment.cube_lifecycle_manager,
-    kubernetes_service.cube_lifecycle_manager,
     kubernetes_deployment.cube_proxy,
     kubernetes_service.cube_proxy,
     kubernetes_deployment.cube_api,
@@ -437,6 +401,18 @@ resource "kubernetes_deployment" "cubemaster" {
         container {
           name  = "cubemaster"
           image = local.cube_master_image
+          dynamic "env" {
+            for_each = toset(["CUBE_PROXY_ADMIN_TOKEN"])
+            content {
+              name = env.value
+              value_from {
+                secret_key_ref {
+                  name = "cubemaster-idle"
+                  key  = env.value
+                }
+              }
+            }
+          }
           env {
             name  = "CUBE_MASTER_CONFIG_PATH"
             value = "/usr/local/services/cubetoolbox/CubeMaster/conf.yaml"
@@ -970,6 +946,10 @@ resource "kubernetes_deployment" "cube_api" {
             name  = "CUBE_MASTER_ADDR"
             value = local.cubemaster_url
           }
+          env {
+            name  = "CUBE_API_ALLOW_GET_HOST_PORT"
+            value = var.cube_api_allow_get_host_port ? "true" : "false"
+          }
           port {
             container_port = 3000
           }
@@ -1191,217 +1171,6 @@ resource "kubernetes_service" "cube_ops" {
 }
 
 # ---------------------------------------------------------------
-# cube-lifecycle-manager: Secret → Deployment → ClusterIP Service
-# ---------------------------------------------------------------
-
-resource "kubernetes_secret" "cube_lifecycle_manager_conf" {
-  count = local.deploy_addons ? 1 : 0
-  type  = "Opaque"
-
-  metadata {
-    name      = "cube-lifecycle-manager-conf"
-    namespace = kubernetes_namespace.cubesandbox[0].metadata[0].name
-  }
-
-  data = {
-    "redis-password"   = var.redis_password
-    "cube-admin-token" = local.cube_admin_token
-  }
-}
-
-resource "kubernetes_deployment" "cube_lifecycle_manager" {
-  count = local.deploy_addons ? 1 : 0
-
-  metadata {
-    name      = "cube-lifecycle-manager"
-    namespace = kubernetes_namespace.cubesandbox[0].metadata[0].name
-    labels    = { app = "cube-lifecycle-manager" }
-  }
-
-  spec {
-    replicas = var.cube_lifecycle_manager_replicas
-
-    selector {
-      match_labels = { app = "cube-lifecycle-manager" }
-    }
-
-    template {
-      metadata {
-        labels = { app = "cube-lifecycle-manager" }
-      }
-
-      spec {
-        # Prefer spreading the replicas across nodes so a node failure cannot
-        # take both down. Preferred rather than required: a single-node TKE
-        # cluster must still be able to schedule both.
-        affinity {
-          pod_anti_affinity {
-            preferred_during_scheduling_ignored_during_execution {
-              weight = 100
-              pod_affinity_term {
-                label_selector {
-                  match_labels = { app = "cube-lifecycle-manager" }
-                }
-                topology_key = "kubernetes.io/hostname"
-              }
-            }
-          }
-        }
-
-        container {
-          name  = "cube-lifecycle-manager"
-          image = local.cube_lcm_image
-
-          port {
-            name           = "http"
-            container_port = 8083
-            protocol       = "TCP"
-          }
-
-          env {
-            name  = "CUBE_LCM_REDIS_ADDR"
-            value = "${tencentcloud_redis_instance.redis.ip}:6379"
-          }
-          env {
-            name = "CUBE_LCM_REDIS_PASSWORD"
-            value_from {
-              secret_key_ref {
-                name = kubernetes_secret.cube_lifecycle_manager_conf[0].metadata[0].name
-                key  = "redis-password"
-              }
-            }
-          }
-          env {
-            name  = "CUBE_LCM_REDIS_DB"
-            value = "0"
-          }
-          env {
-            name  = "CUBE_LCM_CUBEMASTER_URL"
-            value = local.cubemaster_url
-          }
-          env {
-            name  = "CUBE_LCM_LISTEN_ADDR"
-            value = "0.0.0.0:8083"
-          }
-          env {
-            name  = "CUBE_LCM_DEFAULT_IDLE_TIMEOUT"
-            value = var.cube_lifecycle_manager_default_idle_timeout
-          }
-          env {
-            name  = "CUBE_LCM_HEARTBEAT_TTL"
-            value = var.cube_lifecycle_manager_heartbeat_ttl
-          }
-          env {
-            name  = "CUBE_LCM_DISCOVERY_REFRESH"
-            value = var.cube_lifecycle_manager_discovery_refresh
-          }
-          # Active-standby. Both replicas consume lifecycle events and serve
-          # /internal/resume; the Redis lease only gates idle sweep/kill and
-          # stale cube-proxy pruning. Without these the replicas would all
-          # report themselves leader and run singleton work uncoordinated.
-          env {
-            name  = "CUBE_LCM_LEADER_ELECTION_ENABLED"
-            value = var.cube_lifecycle_manager_leader_election_enabled ? "true" : "false"
-          }
-          env {
-            name  = "CUBE_LCM_LEADER_LEASE_TTL"
-            value = var.cube_lifecycle_manager_leader_lease_ttl
-          }
-          env {
-            name  = "CUBE_LCM_LEADER_RENEW_INTERVAL"
-            value = var.cube_lifecycle_manager_leader_renew_interval
-          }
-          env {
-            name  = "CUBE_LCM_LEADER_RETRY_INTERVAL"
-            value = var.cube_lifecycle_manager_leader_retry_interval
-          }
-          env {
-            name = "CUBE_LCM_ADMIN_TOKEN"
-            value_from {
-              secret_key_ref {
-                name = kubernetes_secret.cube_lifecycle_manager_conf[0].metadata[0].name
-                key  = "cube-admin-token"
-              }
-            }
-          }
-
-          liveness_probe {
-            http_get {
-              path = "/healthz"
-              port = 8083
-            }
-            initial_delay_seconds = 10
-            period_seconds        = 10
-            timeout_seconds       = 3
-            failure_threshold     = 6
-          }
-
-          readiness_probe {
-            http_get {
-              path = "/readyz"
-              port = 8083
-            }
-            initial_delay_seconds = 5
-            period_seconds        = 5
-            timeout_seconds       = 3
-            failure_threshold     = 3
-          }
-        }
-      }
-    }
-  }
-
-  lifecycle {
-    # Both directions matter, and they fail differently.
-    precondition {
-      condition = !var.cube_lifecycle_manager_leader_election_enabled || var.cube_lifecycle_manager_replicas >= 2
-      error_message = join("", [
-        "cube_lifecycle_manager_leader_election_enabled=true requires ",
-        "cube_lifecycle_manager_replicas >= 2; a single replica has nothing to fail over to.",
-      ])
-    }
-    # The dangerous direction: several replicas with election off all report
-    # themselves leader, so each one independently runs the idle sweep and
-    # pushes to every cube-proxy. Redis state locks keep that from corrupting
-    # anything, but it is duplicated work, not high availability.
-    precondition {
-      condition = var.cube_lifecycle_manager_leader_election_enabled || var.cube_lifecycle_manager_replicas == 1
-      error_message = join("", [
-        "cube_lifecycle_manager_replicas > 1 requires ",
-        "cube_lifecycle_manager_leader_election_enabled=true; otherwise every replica runs singleton work.",
-      ])
-    }
-  }
-
-  depends_on = [
-    kubernetes_service.cubemaster,
-    tencentcloud_redis_instance.redis,
-  ]
-}
-
-resource "kubernetes_service" "cube_lifecycle_manager" {
-  count = local.deploy_addons ? 1 : 0
-
-  metadata {
-    name      = "cube-lifecycle-manager"
-    namespace = kubernetes_namespace.cubesandbox[0].metadata[0].name
-    labels    = { app = "cube-lifecycle-manager" }
-  }
-
-  spec {
-    type     = "ClusterIP"
-    selector = { app = "cube-lifecycle-manager" }
-
-    port {
-      name        = "http"
-      port        = 8083
-      target_port = 8083
-      protocol    = "TCP"
-    }
-  }
-}
-
-# ---------------------------------------------------------------
 # cube-proxy: Secrets → Deployment → CLB Service (public network)
 # ---------------------------------------------------------------
 
@@ -1423,8 +1192,6 @@ resource "kubernetes_secret" "cubeproxy_global" {
       set $timeout_min 55;
       set $timeout_max 65;
       set $cube_proxy_host_ip "127.0.0.1";
-      set $cube_sidecar_addr "cube-lifecycle-manager.cubesandbox.svc.cluster.local:8083";
-      set $cube_admin_token "${local.cube_admin_token}";
     EOT
     # Same Redis password exposed as a discrete key so the cube-proxy container
     # can read it via secret_key_ref instead of a plaintext Deployment env value
@@ -1445,6 +1212,19 @@ resource "kubernetes_config_map" "cubeproxy_nginx_conf" {
 
   data = {
     "nginx.conf" = local.cubeproxy_nginx_conf
+  }
+  lifecycle {
+    precondition {
+      condition = alltrue([
+        for marker in ["env CUBE_IDLE_MASTER_ADDR;", "env CUBE_PROXY_ADMIN_TOKEN;", "/includes/master_wake.inc;"] :
+        length(split(marker, local.cubeproxy_nginx_conf)) > 1
+      ])
+      error_message = "Missing or incompatible CubeProxy nginx template. Prepare it from the matching release bundle before deploying addons."
+    }
+    precondition {
+      condition     = var.use_tcr || (trimspace(var.cubemaster_image) != "" && trimspace(var.cubeproxy_image) != "")
+      error_message = "Provide matching cubemaster_image and cubeproxy_image references, or use the matching build in TCR."
+    }
   }
 }
 
@@ -1468,10 +1248,7 @@ resource "kubernetes_secret" "cubeproxy_certs" {
 resource "kubernetes_deployment" "cube_proxy" {
   count = local.deploy_addons ? 1 : 0
 
-  depends_on = [
-    kubernetes_service.cube_lifecycle_manager,
-    tencentcloud_redis_instance.redis,
-  ]
+  depends_on = [tencentcloud_redis_instance.redis]
 
   metadata {
     name      = "cube-proxy"
@@ -1479,9 +1256,6 @@ resource "kubernetes_deployment" "cube_proxy" {
     labels    = { app = "cube-proxy" }
   }
   spec {
-    # PR #705 moves lifecycle coordination into cube-lifecycle-manager. Each
-    # cube-proxy replica publishes its admin endpoint to Redis so CLM can
-    # discover and push lifecycle state without static per-replica wiring.
     replicas = var.cube_proxy_replicas
     selector {
       match_labels = { app = "cube-proxy" }
@@ -1524,27 +1298,7 @@ resource "kubernetes_deployment" "cube_proxy" {
             container_port = var.cube_proxy_admin_port
             protocol       = "TCP"
           }
-          env {
-            name  = "CUBE_PROXY_REDIS_IP"
-            value = tencentcloud_redis_instance.redis.ip
-          }
-          env {
-            name  = "CUBE_PROXY_REDIS_PORT"
-            value = "6379"
-          }
-          env {
-            name = "CUBE_PROXY_REDIS_PASSWORD"
-            value_from {
-              secret_key_ref {
-                name = kubernetes_secret.cubeproxy_global[0].metadata[0].name
-                key  = "redis-password"
-              }
-            }
-          }
-          env {
-            name  = "CUBE_PROXY_REGISTRY_ENABLE"
-            value = "1"
-          }
+          # Master needs each live replica's private admin URL for route-cache purge.
           env {
             name = "POD_NAME"
             value_from {
@@ -1562,6 +1316,10 @@ resource "kubernetes_deployment" "cube_proxy" {
             }
           }
           env {
+            name  = "CUBE_PROXY_REGISTRY_ENABLE"
+            value = "1"
+          }
+          env {
             name  = "CUBE_PROXY_ID"
             value = "$(POD_NAME)"
           }
@@ -1570,16 +1328,33 @@ resource "kubernetes_deployment" "cube_proxy" {
             value = "http://$(POD_IP):${var.cube_proxy_admin_port}"
           }
           env {
-            name  = "CUBE_PROXY_RESUME_URL"
-            value = "http://$(POD_IP):${var.cube_proxy_admin_port}"
+            name  = "CUBE_PROXY_REGISTRY_REDIS_HOST"
+            value = tencentcloud_redis_instance.redis.ip
           }
           env {
-            name  = "CUBE_PROXY_NODE_IP"
-            value = "$(POD_IP)"
+            name = "CUBE_PROXY_REGISTRY_REDIS_PASSWORD"
+            value_from {
+              secret_key_ref {
+                name = kubernetes_secret.cubeproxy_global[0].metadata[0].name
+                key  = "redis-password"
+              }
+            }
           }
           env {
-            name  = "CUBE_PROXY_VERSION"
-            value = var.image_tag
+            name  = "CUBE_IDLE_MASTER_ADDR"
+            value = "${kubernetes_service.cubemaster[0].spec[0].cluster_ip}:8089"
+          }
+          dynamic "env" {
+            for_each = toset(["CUBE_PROXY_ADMIN_TOKEN"])
+            content {
+              name = env.value
+              value_from {
+                secret_key_ref {
+                  name = "cube-proxy-idle"
+                  key  = env.value
+                }
+              }
+            }
           }
           # Prometheus request metrics (opt-in). LISTEN injected only when enabled.
           env {
@@ -1592,31 +1367,6 @@ resource "kubernetes_deployment" "cube_proxy" {
               name  = "CUBE_PROXY_METRICS_LISTEN"
               value = var.cube_proxy_metrics_listen
             }
-          }
-          env {
-            name  = "CUBE_PROXY_HEARTBEAT_INTERVAL_MS"
-            value = tostring(var.cube_proxy_heartbeat_interval_ms)
-          }
-          env {
-            name  = "CUBE_PROXY_REGISTRY_REDIS_HOST"
-            value = tencentcloud_redis_instance.redis.ip
-          }
-          env {
-            name  = "CUBE_PROXY_REGISTRY_REDIS_PORT"
-            value = "6379"
-          }
-          env {
-            name = "CUBE_PROXY_REGISTRY_REDIS_PASSWORD"
-            value_from {
-              secret_key_ref {
-                name = kubernetes_secret.cubeproxy_global[0].metadata[0].name
-                key  = "redis-password"
-              }
-            }
-          }
-          env {
-            name  = "CUBE_PROXY_REGISTRY_REDIS_DB"
-            value = "0"
           }
 
           # global.conf mount

@@ -91,6 +91,6 @@ func TestAdmittedCreateRequiresRollbackBeforeAllocation(t *testing.T) {
 	e := &workflow.Engine{}
 	opts := &workflow.CreateContext{ReserveResources: func(*cubeboxstore.ResourceWithOverHead) error { return nil }}
 	err := e.Create(context.Background(), opts)
-	require.True(t, ret.IsErrorCode(err, errorcode.ErrorCode_InvalidParamFormat))
+	require.True(t, ret.IsErrorCode(err, errorcode.ErrorCode_Unknown))
 	require.Nil(t, opts.CgroupInfo)
 }

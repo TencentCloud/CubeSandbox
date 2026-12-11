@@ -1,41 +1,67 @@
-# 动态调整 CPU 与内存
+# 动态调整 CPU、内存与 Rootfs
 
-默认情况下，基于某个 CubeSandbox 模板创建的沙箱都会继承该模板 MicroVM 快照固化下来的 CPU 和内存规格。如果业务同时需要 `2C/1G`、`4C/2G`、`8C/4G` 等多档规格，传统做法不得不为每一档分别构建、分发和维护独立模板。
+默认情况下，基于某个 CubeSandbox 模板创建的沙箱都会继承该模板快照固化下来的 CPU、内存和可写 rootfs 大小。如果业务同时需要 `2C/1G`、`4C/2G`、`8C/4G` 或更大的可写系统盘（如 `4Gi`、`20Gi`），传统做法不得不为每一档分别构建、分发和维护独立模板。
 
-通过**动态 CPU 与内存扩容**能力，你可以在制作模板时声明可选的热插拔上限（`maxCpu` 与 `maxMemory`），随后在基于该模板创建沙箱时按需指定更大的 `cpu` 和/或 `memory`。沙箱仍从同一份预热快照快速恢复，并在 `postStart` 钩子、就绪探针及 SDK 命令执行之前完成额外 vCPU 和内存的热插拔。
+通过**动态 CPU、内存与 Rootfs 扩容**能力：
+
+- **CPU 与内存**：在制作模板时声明可选的热插拔上限（`maxCpu` 与 `maxMemory`），随后在基于该模板创建沙箱时按需指定更大的 `cpu` 和/或 `memory`。
+- **可写 Rootfs**：在基于任意模板或完整快照创建沙箱时直接传入 `rootfsSize` 即可扩容——**制作模板时不需要声明 `maxRootfsSize` 上限，也无需重建模板**。
+
+沙箱仍从同一份预热快照快速恢复，并在 `postStart` 钩子、就绪探针及 SDK 命令执行之前完成额外 vCPU、内存热插拔与 rootfs 在线扩容。
 
 ## 工作原理
 
-1. **制作模板（`POST /templates`）**：模板仍以基础规格 `cpu`、`memory` 启动并生成快照，同时在 MicroVM 配置中预留 `maxCpu` 与 `maxMemory` 热插拔上限。
-2. **按基础规格创建沙箱**：调用 `POST /sandboxes` 时不传 `cpu` 和 `memory`，沙箱直接以模板基础规格恢复运行。
-3. **按扩容规格创建沙箱**：调用 `POST /sandboxes` 时传入位于 `[cpu, maxCpu]` 与 `[memory, maxMemory]` 区间内的更大规格后，CubeMaster 会按**扩容后的资源需求**进行调度和跨节点放置，Cubelet/CubeShim 会在恢复快照后立即完成 VM CPU/内存热插拔与宿主机/容器 cgroup 更新，确保 `postStart` 钩子和业务进程从启动起即可使用完整扩容资源。
+1. **制作模板（`POST /templates`）**：模板仍以基础规格 `cpu`、`memory`、`writableLayerSize` 启动并生成快照；如需动态扩容 CPU/内存，在模板配置中声明 `maxCpu` 与 `maxMemory` 热插拔上限（rootfs 扩容无需在模板上预先声明任何上限字段）。
+2. **按基础规格创建沙箱**：调用 `POST /sandboxes` 时不传 `cpu`、`memory` 和 `rootfsSize`，沙箱直接以模板基础规格恢复运行。
+3. **按扩容规格创建沙箱**：
+   - **CPU / 内存**：传入位于 `[cpu, maxCpu]` 与 `[memory, maxMemory]` 区间内的更大规格后，CubeMaster 按**扩容后的资源需求**进行调度和跨节点放置，Cubelet/CubeShim 在恢复快照后立即完成 VM CPU/内存热插拔与宿主机/容器 cgroup 更新。
+   - **Rootfs**：传入更大的 `rootfsSize` 后，CubeMaster 结合模板/快照基线完成校验并更新调度与磁盘配额；Cubelet 仅扩容该新沙箱的私有 CoW/克隆根卷（共享模板与快照保持不变）；hypervisor 更新 `virtio-blk` 容量并通知 guest；`cube-agent` 在线执行 `ext4` 扩容并校验后，才对外交付沙箱。
 
 ## 参数单位与约束规则
 
-> **单位注意**：REST API、CLI、Go SDK 中的 `cpu` / `maxCpu`，Python SDK 中的 `cpu_count` / `max_cpu_count`，以及 Node.js SDK 中的 `cpuCount` / `maxCpuCount`，单位均为**毫核（millicores）**而非 vCPU 核数——例如 **2 核传 `2000`**、**4 核传 `4000`**、**8 核传 `8000`**。所有内存参数单位均为 **MiB**。
+> **单位注意**：REST API、CLI、Go SDK 中的 `cpu` / `maxCpu`，Python SDK 中的 `cpu_count` / `max_cpu_count`，以及 Node.js SDK 中的 `cpuCount` / `maxCpuCount`，单位均为**毫核（millicores）**而非 vCPU 核数——例如 **2 核传 `2000`**、**4 核传 `4000`**、**8 核传 `8000`**。内存参数单位为 **MiB**。`rootfsSize` 使用与 `writableLayerSize` 相同的 **Kubernetes 容量字符串**（例如 `"2560Mi"`、`"4Gi"`、`"20Gi"`）。
+
+### CPU 与内存
 
 - **仅支持向上扩容**：创建沙箱时请求的 `cpu` 和 `memory` 必须满足 `template.cpu <= cpu <= template.maxCpu` 以及 `template.memory <= memory <= template.maxMemory`，不支持缩容到模板基础规格以下。
 - **步长与对齐**：
   - `maxCpu` 与覆盖指定的沙箱 `cpu` 必须为整核（`1000` 毫核的整数倍，如 `2000`、`4000`、`8000`）。
   - 内存增量（`maxMemory - template.memory` 与 `memory - template.memory`）必须为 `128` MiB 的整数倍。
-- **支持单维扩容**：可以只扩 CPU、只扩内存，或同时扩容两项；未传入的维度保持模板基础规格。
+- **支持单维或组合扩容**：可以在同一次 `POST /sandboxes` 请求中只扩 CPU、只扩内存、只扩 rootfs，或任意组合同时扩容；未传入的维度保持模板基础规格。
 - **架构限制**：VM CPU / 内存热插拔目前**仅支持 `x86_64` 宿主机**，ARM64 宿主机将拒绝 VM 热插拔扩容请求。
 - **ACPI 内存热插槽上限**：Cloud Hypervisor 单台 VM 最多暴露 **8 个 ACPI 内存热插槽**。每次基于 VM 快照扩容内存都会占用 1 个插槽，并会随 `pause`/`resume` 及 `commit` 生成的派生 VM 快照保留。同一条快照链路上最多支持 **8 次**连续内存扩容，第 9 次内存增长会在恢复扩容阶段显式报错（`NoSlotAvailable`）；如需继续扩容，可基于新基础模板重建或使用 `fs-only` 快照重置插槽。
-- **生命周期行为**：
-  - `pause` / `resume` 会保留扩容后的 CPU 与内存规格。
-  - 故障冷重启（`restart`）会直接按扩容后的规格拉起。
-  - `commit`（将扩容后的沙箱提交为新模板或快照）会以扩容后的规格作为新基线，并保留原有的 `maxCpu` / `maxMemory` 上限，支持在上限内继续二次扩容。
+
+### 可写 Rootfs（`rootfsSize`）
+
+- **无需模板上限**：制作模板时不需要声明 `maxRootfsSize`，可直接对已有模板或完整快照传入 `rootfsSize` 扩容，无需重建模板。
+- **仅支持向上扩容与幂等性**：`rootfsSize` 必须大于等于模板/快照的基线 rootfs 大小。传入等于基线的值为幂等无操作；小于基线的缩容请求会在调度/恢复前被拒绝。
+- **步长与上限**：必须为合法的 Kubernetes 容量字符串，为 **`512Mi`** 的正整数倍，上限 **`1Pi`**（例如 `"2560Mi"`、`"4Gi"`、`"20Gi"`）。表达可写根文件系统的目标用户配额。
+- **存储后端与快照模式支持**：
+  - 支持 **XFS / JFS（`XfsCow`）** 与 **Cubestor（`HybridStore`）** 后端的 `ext4` rootfs。
+  - **S3** 后端暂不支持 rootfs 扩容，创建入口会直接拒绝。
+  - **`fs-only` 快照**：基于 `fs-only` 快照创建时拒绝 rootfs 扩容（传入与基线相等的大小仍允许作为幂等无操作）。
+- **仅影响当前新沙箱**：仅扩容该沙箱私有的根卷，共享模板、源快照以及其他沙箱不受影响。
+- **可观测性**：扩容后的容量在客体内通过 `df -h /` 立即可见，并在沙箱详情/列表接口中作为 `diskSizeMB`（Python `disk_size_mb`、Go `DiskSizeMB`）返回。
+- **节点升级顺序**：计算节点需先升级支持在线 rootfs 扩容的 `cube-agent`、hypervisor、`CubeShim` 与 `Cubelet`，再放开控制面 `rootfsSize` 扩容请求（旧版 agent 会在能力探测阶段 fail-closed）。
+
+### 生命周期行为
+
+- `pause` / `resume` 会保留扩容后的 CPU、内存与 rootfs 规格。
+- 故障冷重启（`restart`）会直接按扩容后的 CPU、内存与 rootfs 规格拉起。
+- `commit` / `create_snapshot` 会将扩容后的 CPU、内存与 rootfs 规格提升为新基线（CPU/内存同时保留原有的 `maxCpu` / `maxMemory` 上限）。
 
 ## 各接入方式参数对照表
 
-| 含义 | REST API（`CubeAPI`） | CLI（`cubemastercli`） | Python SDK | Node.js SDK | Go SDK | 单位 |
+| 含义 | REST API（`CubeAPI`） | CLI（`cubemastercli`） | Python SDK | Node.js SDK | Go SDK | 单位 / 格式 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 模板基础 CPU | `cpu` | `--cpu` | `cpu_count` | `cpuCount` | `CPU` | 毫核（`2000` = 2 核） |
 | 模板基础内存 | `memory` | `--memory` | `memory_mb` | `memoryMb` | `Memory` | MiB |
 | 模板最大 CPU | `maxCpu` | `--max-cpu` | `max_cpu_count` | `maxCpuCount` | `MaxCPU` | 毫核（`1000` 整数倍） |
 | 模板最大内存 | `maxMemory` | `--max-memory` | `max_memory_mb` | `maxMemoryMb` | `MaxMemory` | MiB（相对基础增量需为 `128` 整数倍） |
+| 模板基础 rootfs | `writableLayerSize` | `--writable-layer-size` | `writable_layer_size` | `writableLayerSize` | `WritableLayerSize` | Kubernetes 容量字符串（如 `"2Gi"`） |
 | 沙箱扩容 CPU | `cpu` | — | `cpu_count` | `cpuCount` | `CPU` | 毫核（`1000` 整数倍） |
 | 沙箱扩容内存 | `memory` | — | `memory_mb` | `memoryMb` | `Memory` | MiB（相对基础增量需为 `128` 整数倍） |
+| 沙箱扩容 rootfs | `rootfsSize` | — | `rootfs_size` | `rootfsSize` | `RootfsSize` | Kubernetes 容量字符串（`512Mi` 步进，最大 `1Pi`） |
 
 ## 第一步：制作声明最大 CPU 与内存的模板
 
@@ -190,13 +216,13 @@ func main() {
 
 :::
 
-## 第二步：基于模板创建指定 CPU 与内存的沙箱
+## 第二步：基于模板创建指定 CPU、内存与 Rootfs 的沙箱
 
-模板就绪后，创建沙箱时既可以不传资源字段以基础规格启动，也可以在 `[cpu, maxCpu]` 与 `[memory, maxMemory]` 范围内按需扩容。
+模板就绪后，创建沙箱时既可以不传资源字段以基础规格启动，也可以在 `[cpu, maxCpu]`、`[memory, maxMemory]` 范围内扩容 CPU/内存，或传入任意大于等于基线的 `rootfsSize`（`512Mi` 步进，最大 `1Pi`）扩容可写根文件系统。
 
 ### REST API（`POST /sandboxes`）
 
-同时扩容 CPU 和内存至 **4 核 / 2048 MiB**：
+同时扩容 CPU、内存和可写 rootfs 至 **4 核 / 2048 MiB / 20Gi**：
 
 ```bash
 curl -X POST "http://<cubeapi-host>:3000/sandboxes" \
@@ -206,11 +232,12 @@ curl -X POST "http://<cubeapi-host>:3000/sandboxes" \
     "templateID": "python-resizable",
     "timeout": 300,
     "cpu": 4000,
-    "memory": 2048
+    "memory": 2048,
+    "rootfsSize": "20Gi"
   }'
 ```
 
-如果只需要单维扩容，可只传 `"memory": 2048`（保持 2 核）或只传 `"cpu": 4000`（保持 1024 MiB）；两者都不传时则按模板基础规格 `2C/1024Mi` 启动。
+每个维度均可独立扩容（例如对任意已有模板或完整快照只传 `"rootfsSize": "20Gi"`，或只传 `"memory": 2048` / `"cpu": 4000`）；均不传时按模板基础规格启动。
 
 ### 各语言 SDK
 
@@ -219,17 +246,22 @@ curl -X POST "http://<cubeapi-host>:3000/sandboxes" \
 ```python [Python]
 from cubesandbox import Sandbox
 
-# 扩容创建：4 核 / 2048 MiB
+# 扩容创建：4 核 / 2048 MiB / 20Gi rootfs
 with Sandbox.create(
     template="python-resizable",
     timeout=300,
-    cpu_count=4000,   # 4 核（毫核）
-    memory_mb=2048,   # 2048 MiB
+    cpu_count=4000,      # 4 核（毫核）
+    memory_mb=2048,      # 2048 MiB
+    rootfs_size="20Gi",  # 20Gi 可写 rootfs（512Mi 步进，上限 1Pi）
 ) as sb:
-    res = sb.commands.run("nproc && grep MemTotal /proc/meminfo")
+    res = sb.commands.run("nproc && grep MemTotal /proc/meminfo && df -h /")
     print(res.stdout)
 
-# 基础规格创建：继承模板的 2 核 / 1024 MiB
+# 仅扩容 rootfs（适用于任意模板或完整快照，无需配置 maxCpu/maxMemory）
+with Sandbox.create(template="python-resizable", rootfs_size="20Gi") as sb:
+    print(sb.get_info().disk_size_mb)
+
+# 基础规格创建：继承模板的 2 核 / 1024 MiB / 2G rootfs
 with Sandbox.create(template="python-resizable", timeout=300) as sb:
     print(sb.commands.run("nproc").stdout)
 ```
@@ -237,16 +269,17 @@ with Sandbox.create(template="python-resizable", timeout=300) as sb:
 ```ts [Node.js]
 import { Sandbox } from "@cubesandbox/sdk";
 
-// 扩容创建：4 核 / 2048 MiB
+// 扩容创建：4 核 / 2048 MiB / 20Gi rootfs
 const sb = await Sandbox.create({
   template: "python-resizable",
   timeout: 300,
-  cpuCount: 4000, // 4 核（毫核）
-  memoryMb: 2048, // 2048 MiB
+  cpuCount: 4000,     // 4 核（毫核）
+  memoryMb: 2048,     // 2048 MiB
+  rootfsSize: "20Gi", // 20Gi 可写 rootfs（512Mi 步进，上限 1Pi）
 });
 
 try {
-  const res = await sb.commands.run("nproc && grep MemTotal /proc/meminfo");
+  const res = await sb.commands.run("nproc && grep MemTotal /proc/meminfo && df -h /");
   console.log(res.stdout);
 } finally {
   await sb.kill();
@@ -266,25 +299,23 @@ import (
 
 func main() {
 	ctx := context.Background()
-	client, err := cubesandbox.NewClient()
-	if err != nil {
-		panic(err)
-	}
+	client := cubesandbox.NewClient(cubesandbox.NewConfigFromEnv())
 	defer client.Close()
 
-	// 扩容创建：4 核 / 2048 MiB
+	// 扩容创建：4 核 / 2048 MiB / 20Gi rootfs
 	sb, err := client.Create(ctx, cubesandbox.CreateOptions{
 		TemplateID: "python-resizable",
-		Timeout:    5 * time.Minute,
+		Timeout:    cubesandbox.DurationPtr(5 * time.Minute),
 		CPU:        cubesandbox.Uint32Ptr(4000), // 4 核（毫核）
 		Memory:     cubesandbox.Uint32Ptr(2048), // 2048 MiB
+		RootfsSize: "20Gi",                      // 20Gi 可写 rootfs（512Mi 步进，上限 1Pi）
 	})
 	if err != nil {
 		panic(err)
 	}
 	defer sb.Kill(ctx)
 
-	res, err := sb.Commands().Run(ctx, "nproc && grep MemTotal /proc/meminfo", cubesandbox.CommandOptions{})
+	res, err := sb.Commands().Run(ctx, "nproc && grep MemTotal /proc/meminfo && df -h /", cubesandbox.CommandOptions{})
 	if err != nil {
 		panic(err)
 	}

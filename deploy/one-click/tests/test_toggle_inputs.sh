@@ -42,14 +42,21 @@ assert_toggle_keys() {
 # leak into the next snapshot as process-env intent.
 reset_toggle_vars() {
   unset \
+    CUBE_SANDBOX_CUBE_PROXY_IMAGE \
     ONE_CLICK_ENABLE_S3LVOL \
     ONE_CLICK_ENABLE_JFS \
+    ONE_CLICK_ENABLE_CUBESTOR \
     ONE_CLICK_ENABLE_OBSERVABILITY \
     CUBE_LOGS_BACKEND \
     CUBE_SANDBOX_MINIO_ENABLED \
     CUBE_PVM_ENABLE \
     OTEL_EXPORTER_OTLP_ENDPOINT \
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
+    CUBE_API_ALLOW_GET_HOST_PORT \
+    CUBE_PROXY_OTEL_ENDPOINT \
+    CUBE_PROXY_OTEL_SERVICE_NAME \
+    CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS \
+    CUBE_PROXY_OTEL_TIMEOUT_MS \
     CUBE_S3_ADDRESSING_STYLE \
     CUBE_OPS_S3_ADDRESSING_STYLE
 }
@@ -65,26 +72,37 @@ run_toggle_roundtrip() {
     load_env_file "${dotenv}"
     capture_one_click_toggle_dotenv_values
   fi
+  CUBE_SANDBOX_CUBE_PROXY_IMAGE="${MERGED_PROXY_IMAGE:-}"
   ONE_CLICK_ENABLE_S3LVOL="${MERGED_S3LVOL:-}"
+  ONE_CLICK_ENABLE_CUBESTOR="${MERGED_STOR:-}"
   ONE_CLICK_ENABLE_OBSERVABILITY="${MERGED_OBSERVABILITY:-}"
   CUBE_LOGS_BACKEND="${MERGED_LOGS_BACKEND:-}"
   CUBE_SANDBOX_MINIO_ENABLED="${MERGED_MINIO:-}"
   CUBE_PVM_ENABLE="${MERGED_PVM:-}"
   OTEL_EXPORTER_OTLP_ENDPOINT="${MERGED_OTEL:-}"
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${MERGED_TRACES_OTEL:-}"
+  CUBE_API_ALLOW_GET_HOST_PORT="${MERGED_ALLOW_GET_HOST_PORT:-}"
+  CUBE_PROXY_OTEL_ENDPOINT="${MERGED_PROXY_OTEL:-}"
   apply_one_click_toggles 2>/dev/null
 }
 
 test_toggle_keys_registry() {
   assert_toggle_keys \
+    CUBE_SANDBOX_CUBE_PROXY_IMAGE \
     ONE_CLICK_ENABLE_S3LVOL \
     ONE_CLICK_ENABLE_JFS \
+    ONE_CLICK_ENABLE_CUBESTOR \
     ONE_CLICK_ENABLE_OBSERVABILITY \
     CUBE_LOGS_BACKEND \
     CUBE_SANDBOX_MINIO_ENABLED \
     CUBE_PVM_ENABLE \
     OTEL_EXPORTER_OTLP_ENDPOINT \
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
+    CUBE_API_ALLOW_GET_HOST_PORT \
+    CUBE_PROXY_OTEL_ENDPOINT \
+    CUBE_PROXY_OTEL_SERVICE_NAME \
+    CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS \
+    CUBE_PROXY_OTEL_TIMEOUT_MS \
     CUBE_S3_ADDRESSING_STYLE \
     CUBE_OPS_S3_ADDRESSING_STYLE
 }
@@ -295,6 +313,8 @@ EOF
   [[ "${CUBE_LOGS_ES_ENDPOINT}" == "https://external-es.example:9200" ]] || fail "ES endpoint changed"
   [[ "${CUBE_LOGS_ES_INDEX}" == "existing-logs" && "${CUBE_LOGS_ES_USER}" == "existing-user" && "${CUBE_LOGS_ES_PASSWORD}" == "existing-password" ]] || fail "ES index or credentials changed"
   [[ -z "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[CUBE_LOGS_BACKEND]+x}" ]] || fail "copied Loki default counted as explicit"
+  [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "0" ]] || fail "v0.8 runtime without ONE_CLICK_ENABLE_CUBESTOR must stay off (got '${ONE_CLICK_ENABLE_CUBESTOR}')"
+  [[ -z "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]+x}" ]] || fail "copied Cubestor default counted as explicit"
 
   reset_toggle_vars
   CUBE_SANDBOX_MINIO_ENABLED=1
@@ -489,7 +509,111 @@ test_rcow_log_non_default_dotenv_beats_process_env() {
   reset_rcow_log_vars
 }
 
+# Host-port endpoint lookup is a security-motivated switch: writing the
+# template default (false) back into .env must turn an enabled runtime off,
+# and a run without intent must keep whatever the runtime had.
+test_allow_get_host_port_can_be_turned_off_on_upgrade() {
+  local dotenv="${TMP_DIR}/allow-host-port-off.env"
+  echo "CUBE_API_ALLOW_GET_HOST_PORT=false" > "${dotenv}"
+  reset_toggle_vars
+  MERGED_ALLOW_GET_HOST_PORT=true
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${CUBE_API_ALLOW_GET_HOST_PORT}" == "false" ]] \
+    || fail "expected .env CUBE_API_ALLOW_GET_HOST_PORT=false to disable the runtime true (got '${CUBE_API_ALLOW_GET_HOST_PORT}')"
+
+  dotenv="${TMP_DIR}/allow-host-port-absent.env"
+  echo "CUBE_SANDBOX_MYSQL_PORT=3307" > "${dotenv}"
+  reset_toggle_vars
+  MERGED_ALLOW_GET_HOST_PORT=true
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${CUBE_API_ALLOW_GET_HOST_PORT}" == "true" ]] \
+    || fail "expected no-intent run to keep the merged CUBE_API_ALLOW_GET_HOST_PORT=true"
+
+  reset_toggle_vars
+  CUBE_API_ALLOW_GET_HOST_PORT=false
+  MERGED_ALLOW_GET_HOST_PORT=true
+  run_toggle_roundtrip "${TMP_DIR}/absent.env"
+  [[ "${CUBE_API_ALLOW_GET_HOST_PORT}" == "false" ]] \
+    || fail "expected process-env CUBE_API_ALLOW_GET_HOST_PORT=false to disable the runtime true"
+  unset MERGED_ALLOW_GET_HOST_PORT
+  reset_toggle_vars
+}
+
+# `cp env.example .env` on upgrade carries only a commented default, so it is
+# not intent and must keep an enabled runtime enabled.
+test_copied_template_keeps_allow_get_host_port() {
+  local dotenv="${TMP_DIR}/allow-host-port-template.env"
+  cp "${ONE_CLICK_DIR}/env.example" "${dotenv}"
+  reset_toggle_vars
+  MERGED_ALLOW_GET_HOST_PORT=true
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${CUBE_API_ALLOW_GET_HOST_PORT}" == "true" ]] \
+    || fail "copied template disabled CUBE_API_ALLOW_GET_HOST_PORT (got '${CUBE_API_ALLOW_GET_HOST_PORT}')"
+  unset MERGED_ALLOW_GET_HOST_PORT
+  reset_toggle_vars
+}
+
+test_proxy_trace_endpoint_upgrade() {
+  local dotenv="${TMP_DIR}/proxy-trace.env"
+  local configured
+  for configured in 'http://first.example:4318/v1/traces' 'http://second.example:4318/v1/traces' ''; do
+    reset_toggle_vars
+    printf 'CUBE_PROXY_OTEL_ENDPOINT=%s\n' "${configured}" > "${dotenv}"
+    run_toggle_roundtrip "${dotenv}"
+    [[ "${CUBE_PROXY_OTEL_ENDPOINT}" == "${configured}" ]] \
+      || fail "explicit CubeProxy endpoint must win after upgrade"
+    MERGED_PROXY_OTEL="${configured}"
+  done
+
+  reset_toggle_vars
+  MERGED_PROXY_OTEL='http://retained.example:4318/v1/traces'
+  printf '# no trace settings supplied\n' > "${dotenv}"
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${CUBE_PROXY_OTEL_ENDPOINT}" == "${MERGED_PROXY_OTEL}" ]] \
+    || fail "omitting the CubeProxy endpoint must preserve the installed value"
+  reset_toggle_vars
+}
+
+test_cubestor_process_env_turns_legacy_off_on() {
+  local dotenv="${TMP_DIR}/cubestor-process.env"
+  echo "CUBE_SANDBOX_MYSQL_PORT=3307" > "${dotenv}"
+  reset_toggle_vars
+  ONE_CLICK_ENABLE_CUBESTOR=1
+  MERGED_STOR=0
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" ]] \
+    || fail "process-env ONE_CLICK_ENABLE_CUBESTOR=1 must beat a merged 0"
+  unset MERGED_STOR
+  reset_toggle_vars
+}
+
+test_cubestor_dotenv_off_beats_merged_on() {
+  local dotenv="${TMP_DIR}/cubestor-off.env"
+  echo "ONE_CLICK_ENABLE_CUBESTOR=0" > "${dotenv}"
+  reset_toggle_vars
+  MERGED_STOR=1
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "0" ]] \
+    || fail "non-default .env ONE_CLICK_ENABLE_CUBESTOR=0 must turn a merged 1 off"
+  unset MERGED_STOR
+  reset_toggle_vars
+}
+
+test_proxy_image_override() (
+  local dotenv="${TMP_DIR}/proxy.env"
+  reset_toggle_vars
+  printf 'CUBE_SANDBOX_CUBE_PROXY_IMAGE=proxy:new\n' > "${dotenv}"
+  MERGED_PROXY_IMAGE=proxy:old run_toggle_roundtrip "${dotenv}"
+  [[ "${CUBE_SANDBOX_CUBE_PROXY_IMAGE}" == proxy:new ]] || fail 'lost explicit proxy image'
+)
+
+test_proxy_image_override
+test_cubestor_process_env_turns_legacy_off_on
+test_cubestor_dotenv_off_beats_merged_on
 test_toggle_keys_registry
+test_allow_get_host_port_can_be_turned_off_on_upgrade
+test_copied_template_keeps_allow_get_host_port
+test_proxy_trace_endpoint_upgrade
 test_dotenv_default_value_is_explicit
 test_process_env_is_explicit
 test_dotenv_beats_process_env
@@ -511,5 +635,52 @@ test_rcow_log_keys_registry
 test_rcow_log_copied_template_keeps_process_env
 test_rcow_log_upgrade_keeps_runtime_and_process_env
 test_rcow_log_non_default_dotenv_beats_process_env
+
+test_ops_ratio_process_env_beats_merged_zero() {
+  local dotenv="${TMP_DIR}/ops-ratio-empty.env"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\n' > "${dotenv}"
+  CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=1
+  snapshot_one_click_ops_ratio_intent "${dotenv}"
+  load_env_file "${dotenv}"
+  capture_one_click_ops_ratio_dotenv_value
+  # Simulate upgrade merge pinning legacy missing key to 0.
+  CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0
+  apply_one_click_ops_ratio_intent
+  [[ "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}" == "1" ]] \
+    || fail "process-env CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=1 must beat merged 0 (got '${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}')"
+  unset CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
+}
+
+test_ops_ratio_dotenv_beats_process_env() {
+  local dotenv="${TMP_DIR}/ops-ratio-explicit.env"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0.8\n' > "${dotenv}"
+  CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=1
+  snapshot_one_click_ops_ratio_intent "${dotenv}"
+  load_env_file "${dotenv}"
+  capture_one_click_ops_ratio_dotenv_value
+  CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0
+  apply_one_click_ops_ratio_intent
+  [[ "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}" == "0.8" ]] \
+    || fail "explicit .env CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0.8 must beat process env (got '${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}')"
+  unset CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
+}
+
+test_ops_ratio_no_intent_keeps_merged_zero() {
+  local dotenv="${TMP_DIR}/ops-ratio-default.env"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\n' > "${dotenv}"
+  unset CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO || true
+  snapshot_one_click_ops_ratio_intent "${dotenv}"
+  load_env_file "${dotenv}"
+  capture_one_click_ops_ratio_dotenv_value
+  CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0
+  apply_one_click_ops_ratio_intent
+  [[ "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}" == "0" ]] \
+    || fail "copied template default must keep merged 0 (got '${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}')"
+  unset CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
+}
+
+test_ops_ratio_process_env_beats_merged_zero
+test_ops_ratio_dotenv_beats_process_env
+test_ops_ratio_no_intent_keeps_merged_zero
 
 echo "test_toggle_inputs: all tests passed"

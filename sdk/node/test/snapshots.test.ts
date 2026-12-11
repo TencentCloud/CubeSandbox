@@ -594,3 +594,155 @@ describe("Sandbox.fork", () => {
   });
 
 });
+
+describe("remoteStatus support", () => {
+  it("waitSnapshotRemoteReady polls until ready and parses backend/remoteStatus", async () => {
+    let polls = 0;
+    setHandler((req) => {
+      if (req.method === "GET" && req.pathname === "/snapshots") {
+        expect(req.url.searchParams.get("name")).toBe("snap-remote-1");
+        polls += 1;
+        return {
+          status: 200,
+          json: [
+            {
+              snapshotID: "snap-remote-1",
+              backend: "cubestor",
+              remoteStatus: polls >= 2 ? "ready" : "uploading",
+            },
+          ],
+        };
+      }
+      return { status: 500, json: { message: "unexpected" } };
+    });
+
+    const snap = await Sandbox.waitSnapshotRemoteReady("snap-remote-1", {
+      timeoutMs: 5000,
+      pollIntervalMs: 10,
+      config: makeConfig(),
+    });
+    expect(snap.snapshotId).toBe("snap-remote-1");
+    expect(snap.backend).toBe("cubestor");
+    expect(snap.remoteStatus).toBe("ready");
+    expect(snap.isRemoteReady).toBe(true);
+    expect(polls).toBe(2);
+  });
+
+  it("getSnapshot returns metadata and waitSnapshotRemoteReady throws when remoteStatus is absent", async () => {
+    setHandler((req) => {
+      if (req.method === "GET" && req.pathname === "/snapshots") {
+        return { status: 200, json: [{ snapshotID: "snap-local", backend: "xfs" }] };
+      }
+      return { status: 500, json: { message: "unexpected" } };
+    });
+    const snap = await Sandbox.getSnapshot("snap-local", { config: makeConfig() });
+    expect(snap?.backend).toBe("xfs");
+    expect(snap?.isRemoteReady).toBe(false);
+    await expect(
+      Sandbox.waitSnapshotRemoteReady("snap-local", {
+        timeoutMs: 1000,
+        pollIntervalMs: 10,
+        config: makeConfig(),
+      }),
+    ).rejects.toThrow(/no remoteStatus/);
+  });
+
+  it("waitSnapshotRemoteReady throws on failed status", async () => {
+    setHandler((req) => {
+      if (req.method === "GET" && req.pathname === "/snapshots") {
+        return {
+          status: 200,
+          json: [{ snapshotID: "snap-fail", backend: "cubestor", remoteStatus: "failed" }],
+        };
+      }
+      return { status: 500, json: { message: "unexpected" } };
+    });
+    await expect(
+      Sandbox.waitSnapshotRemoteReady("snap-fail", {
+        timeoutMs: 2000,
+        pollIntervalMs: 10,
+        config: makeConfig(),
+      }),
+    ).rejects.toThrow(/remote upload failed/);
+  });
+
+  it("waitPauseRemoteReady polls pausing -> paused(uploading) -> paused(ready)", async () => {
+    const sb = await createSandbox();
+    let polls = 0;
+    setHandler((req) => {
+      if (req.method === "GET" && req.pathname === `/sandboxes/${SANDBOX_ID}`) {
+        polls += 1;
+        if (polls === 1) {
+          return { status: 200, json: { ...SANDBOX_DATA, state: "pausing" } };
+        }
+        if (polls === 2) {
+          return {
+            status: 200,
+            json: {
+              ...SANDBOX_DATA,
+              state: "paused",
+              backend: "cubestor",
+              pauseSnapshotID: "snap-p1",
+              pauseRemoteStatus: "uploading",
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            ...SANDBOX_DATA,
+            state: "paused",
+            backend: "cubestor",
+            pauseSnapshotID: "snap-p1",
+            pauseRemoteStatus: "ready",
+          },
+        };
+      }
+      return { status: 500, json: { message: "unexpected" } };
+    });
+
+    const info = await sb.waitPauseRemoteReady({ timeoutMs: 5000, intervalMs: 10 });
+    expect(polls).toBe(3);
+    expect(info.pauseRemoteStatus).toBe("ready");
+    expect(info.pauseSnapshotID).toBe("snap-p1");
+    sb.close();
+  });
+
+  it("waitPauseRemoteReady throws when pauseRemoteStatus is absent or failed", async () => {
+    const sb = await createSandbox();
+    setHandler(() => ({
+      status: 200,
+      json: { ...SANDBOX_DATA, state: "paused", backend: "xfs" },
+    }));
+    await expect(sb.waitPauseRemoteReady({ timeoutMs: 1000, intervalMs: 10 })).rejects.toThrow(
+      /without pauseRemoteStatus/,
+    );
+
+    setHandler(() => ({
+      status: 200,
+      json: {
+        ...SANDBOX_DATA,
+        state: "paused",
+        backend: "cubestor",
+        pauseSnapshotID: "snap-p-fail",
+        pauseRemoteStatus: "failed",
+      },
+    }));
+    await expect(sb.waitPauseRemoteReady({ timeoutMs: 1000, intervalMs: 10 })).rejects.toThrow(
+      /pause remote upload failed \(pauseSnapshotID=snap-p-fail\)/,
+    );
+
+    setHandler(() => ({
+      status: 200,
+      json: { ...SANDBOX_DATA, state: "pausing" },
+    }));
+    await expect(sb.waitPauseRemoteReady({ timeoutMs: 25, intervalMs: 10 })).rejects.toThrow(
+      /last status: pausing/,
+    );
+
+    requests = [];
+    expect(await Sandbox.getSnapshot("   ", { config: makeConfig() })).toBeNull();
+    expect(requests).toHaveLength(0);
+    sb.close();
+  });
+});

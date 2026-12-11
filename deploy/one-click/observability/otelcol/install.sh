@@ -21,8 +21,20 @@ PROM_WAL_DIR="${STATE_DIR}/prom_rw"
 OTEL_STORAGE_DIR="${STATE_DIR}/storage"
 BIN_PATH="/usr/local/bin/otelcol-contrib"
 UNIT_NAME="cube-sandbox-otelcol.service"
-UNIT_PATH="/etc/systemd/system/${UNIT_NAME}"
+UNIT_DIR="${CUBE_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+UNIT_PATH="${UNIT_DIR}/${UNIT_NAME}"
 CUBELET_METRICS_URL="http://127.0.0.1:9998/v1/metrics/resource"
+CUBELET_NETWORK_METRICS_URL="http://127.0.0.1:9998/v1/metrics/network"
+# "<component> <directory under /data/log>"; a component missing on this node
+# just has no files to read.
+COMPONENT_LOG_DIRS=(
+  "cube-master CubeMaster"
+  "cube-templatecenter CubeTemplateCenter"
+  "cubelet Cubelet"
+  "cube-api CubeAPI"
+  "cube-ops CubeOps"
+  "cube-proxy cube-proxy"
+)
 
 log() { echo "[cube-otelcol] $*" >&2; }
 die() { echo "[cube-otelcol] ERROR: $*" >&2; exit 1; }
@@ -62,6 +74,22 @@ require_bool() {
   esac
 }
 
+require_toggle() {
+  local name="$1"
+  local value="$2"
+  case "${value}" in
+    0|1|true|false) ;;
+    *) die "${name} must be 0 or 1 (also accepts true or false)" ;;
+  esac
+}
+
+is_toggle_enabled() {
+  case "${1:-0}" in
+    1|true) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 require_start_at() {
   local name="$1"
   local value="$2"
@@ -90,6 +118,10 @@ load_one_click_env() {
       caller_keys+=("${key}")
       caller_values+=("${!key}")
     done < <(compgen -A variable CUBE_)
+    if [[ -n "${ONE_CLICK_DEPLOY_ROLE+x}" ]]; then
+      caller_keys+=("ONE_CLICK_DEPLOY_ROLE")
+      caller_values+=("${ONE_CLICK_DEPLOY_ROLE}")
+    fi
 
     # shellcheck disable=SC1090
     [[ $- == *u* ]] && had_nounset=1
@@ -134,6 +166,8 @@ require_http_url() {
 
 require_install_config() {
   local es_endpoint="${CUBE_LOGS_ES_ENDPOINT:-${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}}"
+  require_toggle "CUBE_METRICS_COMPONENTS_ENABLED" "${CUBE_METRICS_COMPONENTS_ENABLED:-1}"
+  require_toggle "CUBE_LOGS_COMPONENTS_ENABLED" "${CUBE_LOGS_COMPONENTS_ENABLED:-0}"
   [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" || -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" || -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]] || \
     die "set CUBE_METRICS_OTLP_HTTP_ENDPOINT, CUBE_METRICS_REMOTE_WRITE_URL, CUBE_LOGS_ES_ENDPOINT, CUBE_LOGS_OTLP_HTTP_ENDPOINT, or combine metrics + logs"
   if [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" && -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" ]]; then
@@ -228,6 +262,36 @@ check_cubelet_metrics() {
   fi
   rm -f "${body}"
   log "cubelet metrics endpoint returned 200"
+  check_cubelet_network_metrics
+}
+
+# Warn rather than fail so an older Cubelet without /v1/metrics/network still
+# collects resource metrics.
+check_cubelet_network_metrics() {
+  local body http_code
+  body="$(mktemp)"
+  http_code="$(curl -sS --max-time 5 -o "${body}" -w '%{http_code}' "${CUBELET_NETWORK_METRICS_URL}" || true)"
+  case "${http_code}" in
+    200)
+      if grep -Eq '^cubesandbox_network_exporter_up\{[^}]*\}[[:space:]]+0([[:space:]]|$)' "${body}"; then
+        log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned 200 with cubesandbox_network_exporter_up 0; check Cubelet logs"
+      elif grep -q '^cubesandbox_network_exporter_up' "${body}"; then
+        log "cubelet network metrics endpoint returned 200"
+      else
+        log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned 200 without cubesandbox_network_exporter_up; the cubesandbox-network job will export no network series"
+      fi
+      ;;
+    404)
+      log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned 404; this Cubelet predates network metrics, so cubesandbox-network scrapes nothing until Cubelet is upgraded"
+      ;;
+    503)
+      log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned 503 (two network scrapes already running); check for duplicate Prometheus jobs scraping this node"
+      ;;
+    *)
+      log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned ${http_code:-curl-failed}; network metrics will be missing until it serves 200"
+      ;;
+  esac
+  rm -f "${body}"
 }
 
 arch_name() {
@@ -267,13 +331,45 @@ install_binary() {
   log "installed ${BIN_PATH}"
 }
 
+# "<component> <host:port>" for each component running on this node.
+# install-units.sh installs every cube-sandbox-*.service unit file on all roles,
+# so skip control-plane targets on compute nodes (ONE_CLICK_DEPLOY_ROLE=compute).
+component_metrics_targets() {
+  local role="${ONE_CLICK_DEPLOY_ROLE:-control}"
+  if [[ "${role,,}" == "compute" ]]; then
+    return 0
+  fi
+  [[ -f "${UNIT_DIR}/cube-sandbox-cubemaster.service" ]] && echo "cube-master 127.0.0.1:8089"
+  [[ -f "${UNIT_DIR}/cube-sandbox-cube-templatecenter.service" ]] && echo "cube-templatecenter 127.0.0.1:8090"
+  local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
+  local proxy_enable="${CUBE_PROXY_METRICS_ENABLE:-0}"
+  local proxy_host proxy_port
+  if [[ -f "${UNIT_DIR}/cube-sandbox-cube-proxy.service" ]]; then
+    case "${proxy_enable,,}" in
+      1|true|on|yes)
+        proxy_port="${proxy_listen##*:}"
+        proxy_host="${proxy_listen%:"${proxy_port}"}"
+        case "${proxy_host,,}" in
+          ""|"0.0.0.0"|"[::]"|"::"|"localhost"|"127.0.0.1")
+            echo "cube-proxy 127.0.0.1:${proxy_port}"
+            ;;
+          *)
+            echo "cube-proxy ${proxy_listen}"
+            ;;
+        esac
+        ;;
+    esac
+  fi
+  return 0
+}
+
 write_otel_config() {
   local destination="$1"
   local node_value="$2"
   local cluster metrics_url metrics_otlp_endpoint metrics_auth metrics_tenant
   local logs_endpoint es_endpoint es_index es_user es_password es_api_key es_tls_skip
   local logs_enabled logs_exporter_name logs_auth logs_tenant sandbox_glob
-  local file_start_at need_file_storage
+  local file_start_at need_file_storage components_logs component_targets entry component directory target receivers
   cluster="$(cluster_id)"
   metrics_url="${CUBE_METRICS_REMOTE_WRITE_URL:-}"
   metrics_otlp_endpoint="${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}"
@@ -302,6 +398,14 @@ write_otel_config() {
   logs_tenant="${CUBE_LOGS_TENANT_ID:-}"
   sandbox_glob="${CUBE_LOGS_SANDBOX_ID:-*}"
   file_start_at="${CUBE_LOGS_FILE_START_AT:-beginning}"
+  components_logs="false"
+  if [[ "${logs_enabled}" == "true" ]] && is_toggle_enabled "${CUBE_LOGS_COMPONENTS_ENABLED:-0}"; then
+    components_logs="true"
+  fi
+  component_targets=""
+  if is_toggle_enabled "${CUBE_METRICS_COMPONENTS_ENABLED:-1}"; then
+    component_targets="$(component_metrics_targets)"
+  fi
   need_file_storage="false"
   if [[ "${logs_enabled}" == "true" || -n "${metrics_otlp_endpoint}" ]]; then
     need_file_storage="true"
@@ -321,7 +425,28 @@ write_otel_config() {
           metrics_path: /v1/metrics/resource
           static_configs:
             - targets: ["127.0.0.1:9998"]
+        - job_name: cubesandbox-network
+          scrape_interval: 30s
+          scrape_timeout: 10s
+          metrics_path: /v1/metrics/network
+          static_configs:
+            - targets: ["127.0.0.1:9998"]
 EOF
+      if [[ -n "${component_targets}" ]]; then
+        cat <<EOF
+        - job_name: cubesandbox-components
+          scrape_interval: 15s
+          scrape_timeout: 5s
+          static_configs:
+EOF
+        while read -r component target; do
+          cat <<EOF
+            - targets: [$(yaml_dquote "${target}")]
+              labels:
+                component: $(yaml_dquote "${component}")
+EOF
+        done <<<"${component_targets}"
+      fi
     fi
     if [[ "${logs_enabled}" == "true" ]]; then
       cat <<EOF
@@ -354,6 +479,33 @@ EOF
         from: attributes.stream
         to: attributes["log.iostream"]
 EOF
+    fi
+    if [[ "${components_logs}" == "true" ]]; then
+      for entry in "${COMPONENT_LOG_DIRS[@]}"; do
+        read -r component directory <<<"${entry}"
+        cat <<EOF
+  filelog/component_${component//-/_}:
+    include:
+      - /data/log/${directory}/*.log
+    start_at: end
+    storage: file_storage
+    include_file_path: true
+    include_file_name: false
+    max_log_size: 1MiB
+    resource:
+      service.name: cubesandbox-${component}
+      cubesandbox.log.source: component
+      cubesandbox.component.name: ${component}
+    attributes:
+      service_name: cubesandbox-${component}
+      cubesandbox_log_source: component
+      cubesandbox_component_name: ${component}
+    operators:
+      - type: copy
+        from: attributes["log.file.path"]
+        to: attributes.log_file_path
+EOF
+      done
     fi
     cat <<EOF
 processors:
@@ -400,12 +552,6 @@ EOF
       - key: cubesandbox_cluster_id
         value: $(yaml_dquote "${cluster}")
         action: upsert
-      - key: cubesandbox_sandbox_id
-        value: "none"
-        action: insert
-      - key: log_iostream
-        value: "none"
-        action: insert
   resource/sandbox:
     attributes:
       - key: service.name
@@ -422,6 +568,12 @@ EOF
       - key: cubesandbox_log_source
         value: sandbox-init
         action: upsert
+      - key: cubesandbox_sandbox_id
+        value: "none"
+        action: insert
+      - key: log_iostream
+        value: "none"
+        action: insert
 EOF
     fi
     printf 'exporters:\n'
@@ -607,6 +759,19 @@ EOF
       exporters: [${logs_exporter_name}]
 EOF
     fi
+    if [[ "${components_logs}" == "true" ]]; then
+      receivers=""
+      for entry in "${COMPONENT_LOG_DIRS[@]}"; do
+        component="${entry%% *}"
+        receivers+="${receivers:+, }filelog/component_${component//-/_}"
+      done
+      cat <<EOF
+    logs/components:
+      receivers: [${receivers}]
+      processors: [memory_limiter, resource/logs_common, attributes/logs_common, batch]
+      exporters: [${logs_exporter_name}]
+EOF
+    fi
   } > "${destination}.tmp"
   mv "${destination}.tmp" "${destination}"
 }
@@ -654,10 +819,10 @@ EOF
   systemctl is-active --quiet "${UNIT_NAME}" || die "collector failed to start; journalctl -u ${UNIT_NAME}"
   curl -fsS --max-time 5 http://127.0.0.1:13133/ >/dev/null
   if [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" ]]; then
-    log "metrics: scraping Cubelet sandbox resources from ${CUBELET_METRICS_URL} and remote-writing as node=${node}"
+    log "metrics: scraping Cubelet resource and network metrics from ${CUBELET_METRICS_URL} and ${CUBELET_NETWORK_METRICS_URL} and remote-writing as node=${node}"
   fi
   if [[ -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" ]]; then
-    log "metrics: scraping Cubelet sandbox resources from ${CUBELET_METRICS_URL} and exporting via OTLP/HTTP (${CUBE_METRICS_OTLP_HTTP_ENDPOINT%/}/v1/metrics) as node=${node}"
+    log "metrics: scraping Cubelet resource and network metrics from ${CUBELET_METRICS_URL} and ${CUBELET_NETWORK_METRICS_URL} and exporting via OTLP/HTTP (${CUBE_METRICS_OTLP_HTTP_ENDPOINT%/}/v1/metrics) as node=${node}"
   fi
   local es_endpoint="${CUBE_LOGS_ES_ENDPOINT:-${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}}"
   if [[ -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]]; then

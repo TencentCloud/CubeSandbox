@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"strconv"
 	"strings"
 	"unicode"
 
+	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	dbmodels "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
@@ -292,6 +294,12 @@ func ConstructCubeletReq(ctx context.Context, req *types.CreateCubeSandboxReq) (
 		RuntimeHandler:    req.RuntimeHandler,
 		Namespace:         req.Namespace,
 		CubeNetworkConfig: mapCubeNetworkConfig(req.CubeNetworkConfig),
+	}
+	if !IsEvacuationReplay(ctx) {
+		// Pre-generate the idle policy ID so Cubelet arms its per-sandbox timer
+		// immediately on Create and Master persists the exact same ID in Redis.
+		out.Annotations[idleAnnoPolicyID] = uuid.NewString()
+		out.Annotations[idleAnnoTimeoutSeconds] = strconv.Itoa(timeoutSeconds)
 	}
 	if b, ok, err := constants.OptionalSnapshotBackend(req.Backend); err == nil && ok {
 		out.Backend = b
@@ -1088,7 +1096,11 @@ func checkAndGetAnnotation(req *types.CreateCubeSandboxReq, out *cubebox.RunCube
 	if v, ok := req.Annotations[constants.CubeAnnotationsInsRegion]; !ok || v == "" {
 		out.Annotations[constants.CubeAnnotationsInsRegion] = config.GetConfig().Log.Region
 	}
-	if err := setCreateTimeEnvVarsAnnotation(out.Annotations, req.CreateTimeEnvVars); err != nil {
+	envdEnvs, err := envdInitEnvVars(req)
+	if err != nil {
+		return err
+	}
+	if err := setCreateTimeEnvVarsAnnotation(out.Annotations, envdEnvs); err != nil {
 		return err
 	}
 	return nil
@@ -1123,12 +1135,19 @@ func setCreateTimeEnvVarsAnnotation(out map[string]string, envVars map[string]st
 // lets a client pin cube.master.pause.snapshot.id on a running sandbox
 // and make CleanupTemplate no-op for another tenant's pause catalog.
 func rejectUserCubeMasterAnnotation(key string) bool {
-	switch strings.TrimSpace(key) {
+	trimmed := strings.TrimSpace(key)
+	if strings.HasPrefix(trimmed, idleAnnoPrefix) {
+		return true
+	}
+	switch trimmed {
 	case constants.CubeAnnotationPauseSnapshotID,
 		constants.CubeAnnotationPauseAbortedSnapshotID,
 		constants.CubeAnnotationLaunchMemorySnapshotID,
 		constants.CubeAnnotationRuntimeRestoreSnapshotID,
-		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt:
+		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt,
+		constants.CubeAnnotationRuntimeCAEnv,
+		constants.CubeAnnotationCreateTimeEnvVars,
+		resumeRequestIDLabel:
 		return true
 	default:
 		return false
@@ -1188,7 +1207,13 @@ func collectMemoryOption(req *types.DeleteCubeSandboxReq, out *cubebox.DestroyCu
 		out.Annotations[constants.CubeAnnotationCollectMemOnExit] = v
 	}
 }
-func safePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
+
+// SafePrintCreateCubeSandboxReq clones req, redacts sensitive credentials and
+// plugin private_data annotations, and formats it for logging.
+func SafePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
+	if req == nil {
+		return utils.InterfaceToString(req)
+	}
 	tmpReq := &types.CreateCubeSandboxReq{}
 	tmpData, _ := types.FastestJsoniter.Marshal(req)
 	types.FastestJsoniter.Unmarshal(tmpData, tmpReq)
@@ -1202,6 +1227,7 @@ func safePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 	if _, ok := tmpReq.Annotations[constants.CubeAnnotationsInsUserData]; ok {
 		tmpReq.Annotations[constants.CubeAnnotationsInsUserData] = "*"
 	}
+	cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
 
 	for _, v := range tmpReq.Containers {
 		if v.Image.Token != "" {
@@ -1225,6 +1251,23 @@ func safePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 		}
 	}
 	return utils.InterfaceToString(tmpReq)
+}
+
+// SafePrintDeleteCubeSandboxReq clones req, redacts any plugin private_data
+// annotations carried on the destroy request, and formats it for logging.
+func SafePrintDeleteCubeSandboxReq(req *types.DeleteCubeSandboxReq) string {
+	if req == nil {
+		return utils.InterfaceToString(req)
+	}
+	tmpReq := *req
+	if req.Annotations != nil {
+		tmpReq.Annotations = maps.Clone(req.Annotations)
+		if _, ok := tmpReq.Annotations[constants.CubeAnnotationsInsUserData]; ok {
+			tmpReq.Annotations[constants.CubeAnnotationsInsUserData] = "*"
+		}
+		cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
+	}
+	return utils.InterfaceToString(&tmpReq)
 }
 
 func safePrintCreateCubeSandboxRes(rsp *types.CreateCubeSandboxRes) string {

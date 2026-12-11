@@ -402,11 +402,9 @@ impl EgressRulesInput {
 /// Sandbox lifecycle configuration. Mirrors the e2b SDK's `lifecycle` object —
 /// see https://e2b.dev/docs/sandbox/auto-resume for the canonical reference.
 ///
-/// `on_timeout` decides what happens when the sandbox idle timer fires; the
-/// historical default is "kill" (delete the sandbox) which matches today's
-/// behaviour. `auto_resume` only takes effect when `on_timeout = "pause"` —
-/// it tells the proxy/sidecar to wake a paused sandbox up automatically when
-/// activity arrives, instead of returning an error.
+/// `on_timeout` selects the action when the sandbox is idle: "kill" (delete,
+/// the default) or "pause". With "pause", enabling `auto_resume` allows an
+/// authorized incoming request to wake the sandbox.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct SandboxLifecycleConfig {
     /// "kill" (default) | "pause".
@@ -581,6 +579,17 @@ pub struct NewSandbox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(minimum = 1)]
     pub memory: Option<u32>,
+
+    /// Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").
+    /// Must be >= the template/snapshot baseline rootfs size (scale-up only), a multiple of 512Mi,
+    /// and at most 1Pi.
+    #[serde(
+        rename = "rootfsSize",
+        alias = "rootfs_size",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rootfs_size: Option<String>,
 }
 
 /// Backoff between sandbox restarts. Zero fields use the node default.
@@ -892,7 +901,7 @@ pub struct ListedSandbox {
     pub client_id: String,
     #[serde(rename = "startedAt")]
     pub started_at: DateTime<Utc>,
-    /// Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+    /// Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
     #[serde(
         rename = "endAt",
         default,
@@ -936,6 +945,15 @@ pub struct ListedSandbox {
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
     #[serde(rename = "restartStatus", skip_serializing_if = "Option::is_none")]
     pub restart_status: Option<RestartStatus>,
+    /// CoW storage backend (xfs | cubestor | jfs | s3). Omitted when unreported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Active pause snapshot ID when the sandbox is paused.
+    #[serde(rename = "pauseSnapshotID", skip_serializing_if = "Option::is_none")]
+    pub pause_snapshot_id: Option<String>,
+    /// Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
+    #[serde(rename = "pauseRemoteStatus", skip_serializing_if = "Option::is_none")]
+    pub pause_remote_status: Option<String>,
 }
 
 /// Detailed sandbox info returned by GET /sandboxes/{sandboxID}.
@@ -951,7 +969,7 @@ pub struct SandboxDetail {
     pub client_id: String,
     #[serde(rename = "startedAt")]
     pub started_at: DateTime<Utc>,
-    /// Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+    /// Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
     #[serde(
         rename = "endAt",
         default,
@@ -1005,6 +1023,15 @@ pub struct SandboxDetail {
     pub restart_status: Option<RestartStatus>,
     #[serde(rename = "configuredQos", skip_serializing_if = "Option::is_none")]
     pub configured_qos: Option<QosConfig>,
+    /// CoW storage backend (xfs | cubestor | jfs | s3). Omitted when unreported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Active pause snapshot ID when the sandbox is paused.
+    #[serde(rename = "pauseSnapshotID", skip_serializing_if = "Option::is_none")]
+    pub pause_snapshot_id: Option<String>,
+    /// Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
+    #[serde(rename = "pauseRemoteStatus", skip_serializing_if = "Option::is_none")]
+    pub pause_remote_status: Option<String>,
 }
 
 // ─── Sandbox — pause/resume/connect/snapshot ──────────────────────────────
@@ -1027,13 +1054,22 @@ pub struct ResumedSandbox {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct ConnectSandbox {
     /// Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
-    /// and a positive value ensures at least that much remaining lifetime. For an
-    /// already-running sandbox, a shorter positive window is ignored; use
-    /// POST /sandboxes/{id}/timeout to shorten it.
+    /// and a positive value ensures at least that much remaining idle time without
+    /// shortening a longer or unlimited window. Use POST /sandboxes/{id}/timeout
+    /// to shorten it.
     /// Zero and values below -1 are invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(custom(function = "validate_connect_timeout_value"))]
     pub timeout: Option<i32>,
+    /// Compute node IDs or host IPs eligible to host the sandbox when resuming
+    /// a paused sandbox (ignored if the sandbox is already running).
+    #[serde(
+        rename = "distributionScope",
+        alias = "distribution_scope",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub distribution_scope: Option<Vec<String>>,
 }
 
 /// Request body for POST /sandboxes/{id}/snapshots.
@@ -1320,6 +1356,46 @@ pub struct SetTimeoutRequest {
     pub timeout: i32,
 }
 
+/// Request body for POST /sandboxes/{id}/volumes.
+///
+/// Mounts one existing plugin volume into a running sandbox. The same volume
+/// at the same path and read-only flag is success; a different path or flag
+/// is rejected by CubeMaster.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AttachVolumeRequest {
+    #[serde(rename = "volumeID")]
+    pub volume_id: String,
+    /// Absolute container path below `/`.
+    pub path: String,
+    #[serde(rename = "readOnly", default)]
+    pub read_only: bool,
+}
+
+/// Rejects a volume id or mount path CubeMaster would refuse, so the public
+/// API returns 400 before the node call.
+pub fn validate_attach_volume(req: &AttachVolumeRequest) -> Result<(), String> {
+    let volume_id = req.volume_id.trim();
+    if volume_id.is_empty()
+        || volume_id.len() > 128
+        || volume_id == "."
+        || volume_id == ".."
+        || volume_id.contains('/')
+        || volume_id.contains('\0')
+        || volume_id.chars().any(char::is_whitespace)
+    {
+        return Err("invalid volume id".to_string());
+    }
+    let path = req.path.trim();
+    if !path.starts_with('/')
+        || path == "/"
+        || path.contains('\0')
+        || path.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err("container path must be an absolute path below /".to_string());
+    }
+    Ok(())
+}
+
 /// Validates the timeout value for SetTimeoutRequest.
 ///
 /// Accepts:
@@ -1438,6 +1514,9 @@ mod tests {
             allow_internet_access: None,
             network: None,
             end_at_status: None,
+            backend: None,
+            pause_snapshot_id: None,
+            pause_remote_status: None,
         }
     }
 
@@ -1466,6 +1545,9 @@ mod tests {
             allow_internet_access: None,
             network: None,
             end_at_status: None,
+            backend: None,
+            pause_snapshot_id: None,
+            pause_remote_status: None,
         }
     }
 
@@ -1704,9 +1786,12 @@ mod tests {
     #[test]
     fn resume_and_connect_accept_omitted_never_and_positive_timeouts() {
         for timeout in [None, Some(-1), Some(60)] {
-            ConnectSandbox { timeout }
-                .validate()
-                .unwrap_or_else(|e| panic!("connect timeout={timeout:?} should be valid: {e}"));
+            ConnectSandbox {
+                timeout,
+                distribution_scope: None,
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("connect timeout={timeout:?} should be valid: {e}"));
             ResumedSandbox {
                 timeout,
                 auto_pause: false,
@@ -1724,7 +1809,8 @@ mod tests {
 
         for timeout in [0, -2] {
             assert!(ConnectSandbox {
-                timeout: Some(timeout)
+                timeout: Some(timeout),
+                distribution_scope: None,
             }
             .validate()
             .is_err());
@@ -1944,12 +2030,27 @@ mod tests {
     fn connect_sandbox_v2_flatten_preserves_timeout_and_memory() {
         let req: ConnectSandboxV2 = serde_json::from_value(serde_json::json!({
             "timeout": 300,
-            "memory": true
+            "memory": true,
+            "distributionScope": ["node-a", "10.0.0.2"]
         }))
         .expect("v2 connect request should deserialize through flatten");
 
         assert_eq!(req.memory, Some(true));
         assert_eq!(req.base.timeout, Some(300));
+        assert_eq!(
+            req.base.distribution_scope,
+            Some(vec!["node-a".to_string(), "10.0.0.2".to_string()])
+        );
+    }
+
+    #[test]
+    fn connect_sandbox_accepts_snake_case_distribution_scope() {
+        let req: ConnectSandbox = serde_json::from_value(serde_json::json!({
+            "distribution_scope": ["node-b"]
+        }))
+        .expect("connect request should accept snake_case distribution_scope");
+
+        assert_eq!(req.distribution_scope, Some(vec!["node-b".to_string()]));
     }
 
     #[test]
@@ -2278,6 +2379,10 @@ pub struct CreateTemplateRequest {
     /// Omitted or null defaults to true on CubeMaster.
     #[serde(rename = "with_cube_ca", default)]
     pub with_cube_ca: Option<bool>,
+    /// Configure application CA environment defaults when CA baking is enabled.
+    /// False keeps CA baking without automatic runtime environment variables.
+    #[serde(rename = "with_cube_ca_env", default)]
+    pub with_cube_ca_env: Option<bool>,
     /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
     /// Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
     #[serde(rename = "backend", default)]

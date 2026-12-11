@@ -45,10 +45,13 @@ func buildPauseSandboxSpec(sb *cubeboxstore.CubeBox, requestID string) *cubebox.
 	if runReq.Annotations == nil {
 		runReq.Annotations = map[string]string{}
 	}
-	// Pause snapshot captures the sandbox at its current resized spec, so clear
-	// any prior template snapshot boot-spec override before packing.
+	runReq.Annotations[constants.MasterAnnotationAppSnapshotVersion] = constants.AppSnapshotVersionV2
+	// Clear transient boot-spec and idle annotations before packing.
 	delete(runReq.Annotations, constants.MasterAnnotationVMSnapshotCPU)
 	delete(runReq.Annotations, constants.MasterAnnotationVMSnapshotMemoryMB)
+	delete(runReq.Annotations, idlePolicyKey)
+	delete(runReq.Annotations, idleTimeoutSecondsKey)
+	delete(runReq.Annotations, idleNodeKey)
 	if runReq.InstanceType == "" {
 		runReq.InstanceType = cubebox.InstanceType_cubebox.String()
 	}
@@ -187,25 +190,29 @@ func loadPauseSandboxSpec(snapshotPath string) (*cubebox.RunCubeSandboxRequest, 
 // that package's bytes come from — and expanding the request overwrites
 // everything the thin Create carried.
 type pauseRestoreBinding struct {
-	snapshotID       string
-	backend          string
-	requestID        string
-	desiredSandboxID string
-	attachedAt       string
-	remoteUUIDs      string
-	crossNode        bool
+	snapshotID         string
+	backend            string
+	requestID          string
+	desiredSandboxID   string
+	attachedAt         string
+	remoteUUIDs        string
+	idlePolicyID       string
+	idleTimeoutSeconds string
+	crossNode          bool
 }
 
 func pauseRestoreBindingFrom(req *cubebox.RunCubeSandboxRequest, snapshotID, backend string) pauseRestoreBinding {
 	ann := req.GetAnnotations()
 	return pauseRestoreBinding{
-		snapshotID:       snapshotID,
-		backend:          backend,
-		requestID:        req.GetRequestID(),
-		desiredSandboxID: strings.TrimSpace(ann[constants.MasterAnnotationDesiredSandboxID]),
-		attachedAt:       strings.TrimSpace(ann[constants.MasterAnnotationRuntimeSnapshotAttachedAt]),
-		remoteUUIDs:      strings.TrimSpace(ann[constants.MasterAnnotationSnapshotRemoteUUIDs]),
-		crossNode:        isCrossNodeRestore(ann),
+		snapshotID:         snapshotID,
+		backend:            backend,
+		requestID:          req.GetRequestID(),
+		desiredSandboxID:   strings.TrimSpace(ann[constants.MasterAnnotationDesiredSandboxID]),
+		attachedAt:         strings.TrimSpace(ann[constants.MasterAnnotationRuntimeSnapshotAttachedAt]),
+		remoteUUIDs:        strings.TrimSpace(ann[constants.MasterAnnotationSnapshotRemoteUUIDs]),
+		idlePolicyID:       strings.TrimSpace(ann[idlePolicyKey]),
+		idleTimeoutSeconds: strings.TrimSpace(ann[idleTimeoutSecondsKey]),
+		crossNode:          isCrossNodeRestore(ann),
 	}
 }
 
@@ -231,6 +238,8 @@ func (b pauseRestoreBinding) applyTo(req *cubebox.RunCubeSandboxRequest) {
 	}
 	req.Annotations[constants.MasterAnnotationRuntimeSnapshotAttachedAt] = attachedAt
 	req.Annotations[constants.MasterAnnotationStorageBackend] = b.backend
+	// Older pause packages may still carry the original Create request's version.
+	req.Annotations[constants.MasterAnnotationAppSnapshotVersion] = constants.AppSnapshotVersionV2
 	if strings.TrimSpace(req.GetBackend()) == "" {
 		req.Backend = b.backend
 	}
@@ -239,6 +248,15 @@ func (b pauseRestoreBinding) applyTo(req *cubebox.RunCubeSandboxRequest) {
 	}
 	if b.crossNode {
 		req.Annotations[constants.MasterAnnotationSnapshotCrossNode] = "true"
+	}
+	// Never inherit stale pre-pause idle policy annotations from the packed
+	// Create spec; apply only the values carried by this Resume request.
+	delete(req.Annotations, idlePolicyKey)
+	delete(req.Annotations, idleTimeoutSecondsKey)
+	delete(req.Annotations, idleNodeKey)
+	if b.idlePolicyID != "" && b.idleTimeoutSeconds != "" {
+		req.Annotations[idlePolicyKey] = b.idlePolicyID
+		req.Annotations[idleTimeoutSecondsKey] = b.idleTimeoutSeconds
 	}
 	delete(req.Annotations, constants.MasterAnnotationsAppSnapshotCreate)
 	// Keep appsnapshot.template.id=tpl-* so Resume can EnsureCubeRunTemplate
@@ -293,6 +311,7 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 		return fmt.Errorf("nil create request")
 	}
 	ann := req.GetAnnotations()
+	delete(ann, pauseEnvdInitHashKey)
 	if ann == nil {
 		return nil
 	}
@@ -328,8 +347,16 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 	thinRuntimeHandler := req.GetRuntimeHandler()
 	thinExposedPorts := append([]int64(nil), req.GetExposedPorts()...)
 
+	// The packed environment already lives in the restored envd process.
+	// Keep the original annotation for future cold restarts, but distinguish
+	// an explicit override on the thin request from the inherited values.
+	inheritedHash := envdEnvironmentHash(packed.GetAnnotations()[constants.MasterAnnotationCreateTimeEnvVars])
 	*req = *packed
 	binding.applyTo(req)
+	req.Annotations[pauseEnvdInitHashKey] = inheritedHash
+	if raw, present := ann[constants.MasterAnnotationCreateTimeEnvVars]; present {
+		req.Annotations[constants.MasterAnnotationCreateTimeEnvVars] = raw
+	}
 
 	// Prefer packed values; fall back to thin Create for older pause snaps.
 	if req.GetCubeNetworkConfig() == nil {

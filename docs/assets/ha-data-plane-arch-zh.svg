@@ -1,0 +1,254 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="800" viewBox="0 0 1160 800">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 18px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 12.5px; fill: #64748b; }
+      .legend { font-size: 11.5px; font-weight: 500; fill: #475569; }
+      .badge-text { font-size: 11px; font-weight: 700; fill: #ffffff; }
+      .sec-label { font-size: 10.5px; font-weight: 700; fill: #64748b; letter-spacing: 0.3px; }
+      .card-title { font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .card-sub { font-size: 10.8px; fill: #475569; }
+      .port-text { font-size: 10.2px; font-weight: 600; }
+      .edge-title { font-size: 10.5px; font-weight: 700; }
+      .vm-title { font-size: 11.5px; font-weight: 700; fill: #f8fafc; }
+      .vm-sub { font-size: 9.8px; fill: #94a3b8; }
+      .note-sm { font-size: 10.5px; fill: #78350f; }
+    </style>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#059669"/>
+    </marker>
+    <marker id="arr-green-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M10 1.2 L0.5 5 L10 8.8 Z" fill="#059669"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-amber-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M10 1.2 L0.5 5 L10 8.8 Z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1158.5" height="798.5" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="28" y="18" width="110" height="24" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="83" y="34" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#1d4ed8">CUBESANDBOX</text>
+  <text x="150" y="36" class="f title">数据面高可用架构</text>
+  <text x="308" y="36" class="f subtitle">多副本代理 · 同机型节点池 · Cubestor 跨机存储</text>
+
+  <!-- Legend -->
+  <circle cx="748" cy="31" r="4.5" fill="#2563eb"/>
+  <text x="758" y="35" class="f legend">数据面转发</text>
+  <circle cx="842" cy="31" r="4.5" fill="#059669"/>
+  <text x="852" y="35" class="f legend">控制与容灾编排</text>
+  <circle cx="956" cy="31" r="4.5" fill="#d97706"/>
+  <text x="966" y="35" class="f legend">共享存储同步</text>
+  <line x1="28" y1="54" x2="1132" y2="54" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Band 1 Left: Data-Plane Ingress Proxy Layer -->
+  <rect x="28" y="66" width="772" height="120" rx="12" fill="#f4f8ff" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <rect x="44" y="76" width="270" height="24" rx="12" fill="#2563eb"/>
+  <text x="179" y="92" text-anchor="middle" class="f badge-text">数据面入口层（多副本无状态反代）</text>
+  <text x="786" y="92" text-anchor="end" class="f sec-label">TLS 终结 · Registry 5s 心跳 · 兜底 TTL 55~65s</text>
+
+  <!-- Client + LB -->
+  <rect x="44" y="108" width="174" height="66" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
+  <text x="58" y="129" class="f card-title" fill="#1e3a8a">外部 LB / Ingress</text>
+  <text x="58" y="147" class="mono port-text" fill="#2563eb">SSL Passthrough</text>
+  <text x="58" y="164" class="f card-sub">HTTP / WS / gRPC</text>
+
+  <line x1="218" y1="141" x2="246" y2="141" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+
+  <!-- cube-proxy #1 -->
+  <rect x="252" y="108" width="256" height="66" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="266" y="129" class="f card-title" fill="#1e3a8a">cube-proxy #1</text>
+  <rect x="404" y="116" width="92" height="18" rx="5" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
+  <text x="450" y="128.5" text-anchor="middle" class="mono port-text" fill="#1d4ed8">:80/443/9090</text>
+  <text x="266" y="148" class="f card-sub">• HostID→IP 本地缓存 10s 单飞刷新</text>
+  <text x="266" y="165" class="f card-sub">• Redis 异常回退上次有效 IP (1s 退避)</text>
+
+  <!-- cube-proxy #2 -->
+  <rect x="522" y="108" width="262" height="66" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="536" y="129" class="f card-title" fill="#1e3a8a">cube-proxy #2</text>
+  <rect x="698" y="116" width="74" height="18" rx="5" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
+  <text x="735" y="128.5" text-anchor="middle" class="f port-text" fill="#1d4ed8">&gt;= 2 副本</text>
+  <text x="536" y="148" class="f card-sub">• 接收 Master /admin 缓存失效广播</text>
+  <text x="536" y="165" class="f card-sub">• 单副本宕机仅断该副本长连接，重连切活</text>
+
+  <!-- Band 1 Right: Control Plane Routing & Orchestration -->
+  <rect x="820" y="66" width="312" height="120" rx="12" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <rect x="836" y="76" width="196" height="24" rx="12" fill="#059669"/>
+  <text x="934" y="92" text-anchor="middle" class="f badge-text">控制面路由与容灾编排</text>
+
+  <rect x="836" y="108" width="280" height="66" rx="8" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.3"/>
+  <text x="850" y="128" class="f card-title" fill="#065f46">CubeMaster · CubeOps · 业务 Redis</text>
+  <text x="850" y="147" class="f card-sub">• node:endpoint 实时跟随节点 / Pod IP 变更</text>
+  <text x="850" y="164" class="f card-sub">• node-operator：PDB + 分批 pause-resume</text>
+
+  <!-- Horizontal sync arrow between Proxy & Control Plane -->
+  <line x1="802" y1="141" x2="818" y2="141" stroke="#059669" stroke-width="1.8" marker-start="url(#arr-green-start)" marker-end="url(#arr-green)"/>
+
+  <!-- Cross-Band Arrows (Band 1 -> Band 2) -->
+  <line x1="264" y1="186" x2="264" y2="230" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <rect x="148" y="198" width="232" height="22" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1"/>
+  <text x="264" y="212.5" text-anchor="middle" class="mono port-text" fill="#1d4ed8">HostID → HostIP :20000-29999</text>
+
+  <line x1="654" y1="186" x2="654" y2="230" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <rect x="556" y="198" width="196" height="22" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1"/>
+  <text x="654" y="212.5" text-anchor="middle" class="f edge-title" fill="#1d4ed8">动态切流至存活 / 恢复节点</text>
+
+  <line x1="976" y1="186" x2="976" y2="230" stroke="#059669" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-green)"/>
+  <rect x="852" y="198" width="248" height="22" rx="6" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="976" y="212.5" text-anchor="middle" class="f edge-title" fill="#065f46">隔离 · 蓝绿升级 · mark-down / evacuate</text>
+
+  <!-- Band 2: Compute Node Pool -->
+  <rect x="28" y="236" width="1104" height="352" rx="12" fill="#f8fafc" stroke="#0f766e" stroke-width="1.6"/>
+  <rect x="44" y="246" width="464" height="24" rx="12" fill="#0f766e"/>
+  <text x="276" y="262" text-anchor="middle" class="f badge-text">数据面计算节点池（同 CPU / 绑定同一 machine-type · 建议 &gt;= 3 节点 N+1）</text>
+  <rect x="786" y="247" width="330" height="22" rx="11" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1"/>
+  <text x="951" y="261.5" text-anchor="middle" class="f" font-size="10.5" font-weight="700" fill="#047857">K8s 逐节点 StatefulSet (PDB minAvailable=1) · 或 物理机</text>
+
+  <!-- Compute Node A -->
+  <rect x="44" y="280" width="440" height="294" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="60" y="303" class="f card-title" font-size="13.5">计算节点 A（源节点）</text>
+  <rect x="214" y="289" width="84" height="19" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="256" y="302" text-anchor="middle" class="f port-text" fill="#0f766e">稳定 NodeID</text>
+  <rect x="306" y="289" width="162" height="19" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="387" y="302" text-anchor="middle" class="mono port-text" fill="#1d4ed8">machine-type: prod</text>
+
+  <!-- Node A Row 1: Sandboxes + CubeEgress -->
+  <rect x="60" y="318" width="132" height="54" rx="7" fill="#0f172a"/>
+  <text x="126" y="339" text-anchor="middle" class="f vm-title">Sandbox #1</text>
+  <text x="126" y="357" text-anchor="middle" class="mono vm-sub">restart: OnFailure</text>
+
+  <rect x="200" y="318" width="132" height="54" rx="7" fill="#0f172a"/>
+  <text x="266" y="339" text-anchor="middle" class="f vm-title">Sandbox #2</text>
+  <text x="266" y="357" text-anchor="middle" class="mono vm-sub">auto_resume + probe</text>
+
+  <rect x="340" y="318" width="128" height="54" rx="7" fill="#eff6ff" stroke="#60a5fa" stroke-width="1.2"/>
+  <text x="404" y="340" text-anchor="middle" class="f card-title" font-size="12" fill="#1e3a8a">CubeEgress</text>
+  <text x="404" y="358" text-anchor="middle" class="f card-sub">TPROXY 出站代理</text>
+
+  <!-- Node A Row 2: Cubelet Runtime -->
+  <rect x="60" y="382" width="408" height="72" rx="8" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.3"/>
+  <text x="74" y="403" class="f card-title" fill="#115e59">Cubelet + CubeShim</text>
+  <rect x="284" y="390" width="172" height="18" rx="5" fill="#ffffff" stroke="#99f6e4" stroke-width="1"/>
+  <text x="370" y="402.5" text-anchor="middle" class="f port-text" fill="#0f766e">状态落盘持久化（非 tmpfs）</text>
+  <text x="74" y="424" class="f card-sub">• 仅 Cubelet 重启：存量 MicroVM 不中断，自动重接 shim &amp; 块设备</text>
+  <text x="74" y="442" class="f card-sub">• 宿主机断电重启：自动按退避原地冷重启并刷新 Proxy 路由</text>
+
+  <!-- Node A Row 3: Cubestor -->
+  <rect x="60" y="464" width="408" height="98" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="74" y="484" class="f card-title" fill="#92400e">Cubestor 存储引擎（cubestord）</text>
+  <rect x="328" y="471" width="128" height="18" rx="5" fill="#fef3c7" stroke="#fbbf24" stroke-width="1"/>
+  <text x="392" y="483.5" text-anchor="middle" class="mono port-text" fill="#b45309">NVMe/TCP 自动重连</text>
+
+  <rect x="74" y="496" width="184" height="54" rx="6" fill="#ffffff" stroke="#fde68a" stroke-width="1.1"/>
+  <text x="84" y="515" class="f card-title" font-size="11.5" fill="#0f172a">本地读写层 (local)</text>
+  <text x="84" y="534" class="f card-sub">XFS + prjquota · 接近本地盘</text>
+
+  <rect x="270" y="496" width="184" height="54" rx="6" fill="#ffffff" stroke="#fde68a" stroke-width="1.1"/>
+  <text x="280" y="515" class="f card-title" font-size="11.5" fill="#0f172a">共享基线层 (share)</text>
+  <text x="280" y="534" class="f card-sub">JuiceFS 同步 · writeback=false</text>
+
+  <!-- Center Failover / Cross-Node Recovery Lane -->
+  <line x1="486" y1="364" x2="668" y2="364" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <rect x="498" y="324" width="164" height="74" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="580" y="344" text-anchor="middle" class="f edge-title" font-size="11.5" fill="#1e3a8a">跨机热恢复 (Resume)</text>
+  <text x="580" y="362" text-anchor="middle" class="f card-sub">暂停且 remote=ready</text>
+  <text x="580" y="378" text-anchor="middle" class="f card-sub">保留内存与磁盘 · 同机型</text>
+
+  <line x1="486" y1="472" x2="668" y2="472" stroke="#d97706" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-amber)"/>
+  <rect x="498" y="426" width="164" height="86" rx="8" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="580" y="446" text-anchor="middle" class="f edge-title" font-size="11.5" fill="#92400e">宕机冷重建 (Evacuate)</text>
+  <text x="580" y="464" text-anchor="middle" class="f card-sub">mark-down + 确认断电</text>
+  <text x="580" y="480" text-anchor="middle" class="f card-sub">保留 ID · 恢复已同步基线</text>
+  <text x="580" y="496" text-anchor="middle" class="f card-sub">不要求 CPU / 内核一致</text>
+
+  <!-- Compute Node B -->
+  <rect x="676" y="280" width="440" height="294" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.5"/>
+  <text x="692" y="303" class="f card-title" font-size="13.5" fill="#065f46">计算节点 B（健康接管节点）</text>
+  <rect x="886" y="289" width="84" height="19" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="928" y="302" text-anchor="middle" class="f port-text" fill="#047857">稳定 NodeID</text>
+  <rect x="978" y="289" width="122" height="19" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="1039" y="302" text-anchor="middle" class="f port-text" fill="#1d4ed8">同 machine-type</text>
+
+  <!-- Node B Row 1: Sandboxes + CubeEgress -->
+  <rect x="692" y="318" width="132" height="54" rx="7" fill="#0f172a"/>
+  <text x="758" y="339" text-anchor="middle" class="f vm-title">Sandbox #3</text>
+  <text x="758" y="357" text-anchor="middle" class="f vm-sub">正常运行中</text>
+
+  <rect x="832" y="318" width="132" height="54" rx="7" fill="#064e3b" stroke="#34d399" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <text x="898" y="339" text-anchor="middle" class="f vm-title">Sandbox #1&apos;</text>
+  <text x="898" y="357" text-anchor="middle" class="f" font-size="9.8" fill="#a7f3d0">跨机 Resume / 重建</text>
+
+  <rect x="972" y="318" width="128" height="54" rx="7" fill="#eff6ff" stroke="#60a5fa" stroke-width="1.2"/>
+  <text x="1036" y="340" text-anchor="middle" class="f card-title" font-size="12" fill="#1e3a8a">CubeEgress</text>
+  <text x="1036" y="358" text-anchor="middle" class="f card-sub">TPROXY 出站代理</text>
+
+  <!-- Node B Row 2: Cubelet Runtime -->
+  <rect x="692" y="382" width="408" height="72" rx="8" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.3"/>
+  <text x="706" y="403" class="f card-title" fill="#115e59">Cubelet + CubeShim</text>
+  <rect x="936" y="390" width="152" height="18" rx="5" fill="#ffffff" stroke="#99f6e4" stroke-width="1"/>
+  <text x="1012" y="402.5" text-anchor="middle" class="f port-text" fill="#0f766e">已预热模板 (tpl redo)</text>
+  <text x="706" y="424" class="f card-sub">• 承接新建调度与跨机恢复（paused_release_ratio=1.0）</text>
+  <text x="706" y="442" class="f card-sub">• 蓝绿升级按 maxUnavailable=1 分批推进，其余节点无感</text>
+
+  <!-- Node B Row 3: Cubestor -->
+  <rect x="692" y="464" width="408" height="98" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="706" y="484" class="f card-title" fill="#92400e">Cubestor 存储引擎（cubestord）</text>
+  <rect x="960" y="471" width="128" height="18" rx="5" fill="#fef3c7" stroke="#fbbf24" stroke-width="1"/>
+  <text x="1024" y="483.5" text-anchor="middle" class="mono port-text" fill="#b45309">NVMe/TCP 自动重连</text>
+
+  <rect x="706" y="496" width="184" height="54" rx="6" fill="#ffffff" stroke="#fde68a" stroke-width="1.1"/>
+  <text x="716" y="515" class="f card-title" font-size="11.5" fill="#0f172a">本地读写层 (local)</text>
+  <text x="716" y="534" class="f card-sub">按需拉取基线 + 本地热缓存</text>
+
+  <rect x="902" y="496" width="184" height="54" rx="6" fill="#ffffff" stroke="#fde68a" stroke-width="1.1"/>
+  <text x="912" y="515" class="f card-title" font-size="11.5" fill="#0f172a">共享基线层 (share)</text>
+  <text x="912" y="534" class="f card-sub">挂载同一 JuiceFS 共享命名空间</text>
+
+  <!-- Cross-Band Storage Arrows (Band 2 <-> Band 3) -->
+  <line x1="264" y1="594" x2="264" y2="628" stroke="#d97706" stroke-width="2" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber)"/>
+  <line x1="896" y1="594" x2="896" y2="628" stroke="#d97706" stroke-width="2" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber)"/>
+  <rect x="350" y="598" width="460" height="22" rx="6" fill="#fffbeb" stroke="#fbbf24" stroke-width="1"/>
+  <text x="580" y="612.5" text-anchor="middle" class="f edge-title" fill="#92400e">共享元数据访问 · 块级增量同步 · fsync 落对象存储后标记 remote_status=ready</text>
+
+  <!-- Band 3: External HA Shared Storage Tier -->
+  <rect x="28" y="634" width="1104" height="148" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <rect x="44" y="644" width="388" height="24" rx="12" fill="#d97706"/>
+  <text x="238" y="660" text-anchor="middle" class="f badge-text">外部高可用共享存储基础设施（替换内置单副本 Redis / MinIO）</text>
+
+  <!-- Storage Card 1 -->
+  <rect x="44" y="678" width="348" height="90" rx="8" fill="#ffffff" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="58" y="699" class="f card-title" fill="#92400e">Cubestor 专用高可用元数据引擎</text>
+  <rect x="304" y="686" width="76" height="18" rx="5" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="342" y="698.5" text-anchor="middle" class="f port-text" fill="#b45309">独立部署</text>
+  <text x="58" y="722" class="f card-sub">• 外部 HA Redis / MySQL / TiKV（严禁复用业务 Redis）</text>
+  <text x="58" y="741" class="f card-sub">• 管理共享层目录树与块索引；支持与 JuiceFS 隔离共存</text>
+  <text x="58" y="759" class="f card-sub">• 配置 metadata.url 自动跳过内置单副本元数据 Redis</text>
+
+  <!-- Storage Card 2 -->
+  <rect x="406" y="678" width="348" height="90" rx="8" fill="#ffffff" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="420" y="699" class="f card-title" fill="#92400e">高可用对象存储（S3 / COS）</text>
+  <rect x="660" y="686" width="82" height="18" rx="5" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="701" y="698.5" text-anchor="middle" class="f port-text" fill="#b45309">跨机持久化</text>
+  <text x="420" y="722" class="f card-sub">• 持久化模板基线、内存快照与块级增量数据</text>
+  <text x="420" y="741" class="f card-sub">• 强制 --writeback=false 保障已就绪快照不丢数据</text>
+  <text x="420" y="759" class="f card-sub">• 支持 C ABI / gRPC 扩展其他共享后端插件</text>
+
+  <!-- Storage Card 3 -->
+  <rect x="768" y="678" width="348" height="90" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="782" y="699" class="f card-title">持久化卷插件（Plugin Volumes）</text>
+  <rect x="1014" y="686" width="90" height="18" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="1059" y="698.5" text-anchor="middle" class="mono port-text" fill="#334155">S3 / COS / NFS</text>
+  <text x="782" y="722" class="f card-sub">• 支持随沙箱跨机 Resume 与宕机 Evacuate 重建</text>
+  <text x="782" y="741" class="f card-sub">• 需保证计算节点池安装一致的卷驱动与存储权限</text>
+  <text x="782" y="759" class="f note-sm" font-weight="600">• 注意：host-mount 绑定单机目录，不支持跨机迁移</text>
+</svg>

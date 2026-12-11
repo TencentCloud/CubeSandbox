@@ -20,6 +20,8 @@
 
 ## 1. 前置条件
 
+节点侧空闲检测、升级和回退要求见[沙箱生命周期](../lifecycle.md)。
+
 | 项目 | 要求 |
 | --- | --- |
 | Kubernetes | **≥ v1.24+** |
@@ -70,12 +72,17 @@ helm version --short # ≥ v3.10
 # 控制面节点
 kubectl label nodes <control-node> cube.tencent.com/cube-control=true --overwrite
 
-# 计算节点（跑沙箱）
+# 裸金属计算节点（保持宿主机内核）
 kubectl label nodes <compute-node> cube.tencent.com/cube-node=true --overwrite
 
-# 若计算节点不是裸金属服务器，则还需要打这个 label ，即可自动安装 PVM
-kubectl label nodes <pvm-compute-node> cube.tencent.com/allow-pvm-bootstrap=true --overwrite
+# PVM 计算节点（同时打全两个标签，自动安装 PVM）
+kubectl label nodes <pvm-compute-node> \
+  cube.tencent.com/cube-node=true \
+  cube.tencent.com/allow-pvm-bootstrap=true \
+  --overwrite
 ```
+
+请在加入新 PVM 节点时同时打上这两个标签。已运行的普通计算节点不支持直接补打标签切为 PVM（模板所用内核不同），如需切换请先迁移走节点上的沙箱并按[升级指南 · 下线计算节点](./upgrade.md#下线计算节点)流程下线，重装系统后再以这两个标签重新加入集群。
 
 打角色污点（避免无关负载落到这些节点上）：
 
@@ -163,6 +170,10 @@ Operator 为每个计算节点创建一个 `cube-node` StatefulSet，**默认并
 **链路追踪（可选）**
 
 如需将沙箱生命周期 span 导出到外部 OTLP/gRPC 接收端，请在各组件的 `env` 数组中添加 `OTEL_EXPORTER_OTLP_ENDPOINT`——见 [8.4 链路追踪配置](#_8-4-链路追踪配置)。
+
+**跨机存储**
+
+默认已开启 Cubestor（创建模板时指定 `--backend cubestor` 即可支持跨节点快照与迁移）。如需关闭、改用 JuiceFS 或接入外部对象存储，见 [8.5 跨机存储配置](#_8-5-跨机存储配置)。
 
 
 ## 5. Helm 安装
@@ -353,7 +364,7 @@ cubeNode:
 
 CubeShim 是由 Cubelet 内嵌的 containerd shim manager 单独新起的进程：已在运行的 shim 会保留原有设置，只有新起的 shim 才继承更新后的 env，因此仅 CubeShim 的 span 取决于是否新建了 shim 进程。
 
-各服务以各自的名字上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置全局共享的 `OTEL_SERVICE_NAME`。CubeOps 与 lifecycle manager 目前不上报 span。
+各服务以各自的名字上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置全局共享的 `OTEL_SERVICE_NAME`。CubeOps 目前不上报 span。
 
 可按 trace ID 在后端查询，或用 TraceQL，例如：
 
@@ -362,6 +373,25 @@ CubeShim 是由 Cubelet 内嵌的 containerd shim manager 单独新起的进程�
 ```
 
 被追踪的工作流、可供检索的 span 属性以及如何解读各阶段耗时，见 [分布式链路追踪](../tracing.md)。
+
+### 8.5 跨机存储配置
+
+默认已开启 **Cubestor**（本地 XFS 读写层 + 共享层），会自动部署专用元数据 Redis、初始化 Job 与逐节点存储工作负载，默认使用内置 MinIO（仅适合快速体验；关闭内置 MinIO 时需配置外部对象存储桶与凭据）。
+
+如果只需单机本地存储可关闭 Cubestor，或改用 JuiceFS：
+
+```yaml
+# 关闭 Cubestor（回退为仅使用本地 XFS）
+cubeCubestor:
+  enabled: false
+
+# 或改用 JuiceFS（直接挂载共享文件系统）
+# cubeJuiceFS:
+#   enabled: true
+```
+
+- **替换外部元数据 / 对象存储、验证与生产调优**：见 [Cubestor 服务配置](../cross-node-snapshot/cubestor.md#k8s-安装部署) 或 [JuiceFS 服务配置](../cross-node-snapshot/juicefs.md#kubernetes-helm-部署)（选型对比见[跨机迁移说明](../cross-node-snapshot/requirements.md)）。
+- **已有集群开启或关闭**：需要排空计算节点并临时设置 `lifecycleChangeAck: true`，见[升级 · 修改独立存储开关或配置](./upgrade.md#修改独立存储开关或配置)。
 
 
 ---

@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -450,6 +451,8 @@ func CanonicalizeRequest(req *sandboxtypes.CreateCubeSandboxReq) (*sandboxtypes.
 	out.InsIp = ""
 	out.Request = nil
 	stripTransientSnapshotAnnotations(out.Annotations)
+	// Never persist plugin private_data in the canonical spec; create/resume resolves it from the volume record.
+	delete(out.Annotations, cubeboxv1.AnnotationPluginVolumeSources)
 	return out, nil
 }
 

@@ -17,8 +17,9 @@ use crate::{
         CubeEgressRuleMatch, CubeHTTPGet, CubeLivenessProbe, CubeMasterClient, CubeMasterError,
         CubeNetworkConfig, CubeProbeHandler, CubeRestartStatus, CubeTCPSocket,
         DeleteSandboxRequest, ForkSandboxRequest, ListSandboxRequest, RestartBackoffConfig,
-        SandboxInfo, SandboxLogsRequest, SandboxNetworkRequest, SandboxRefreshRequest,
-        SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest, VolumeSpec,
+        SandboxAttachVolumeRequest, SandboxInfo, SandboxLogsRequest, SandboxNetworkRequest,
+        SandboxRefreshRequest, SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest,
+        VolumeSpec,
     },
     error::{AppError, AppResult},
     models::{
@@ -39,6 +40,9 @@ const RET_CODE_CONFLICT: i32 = 130409;
 /// state (e.g. a cold boot whose guest artifacts are missing on this node).
 /// It is a 409, not a server fault: retrying the same node cannot succeed.
 const RET_CODE_PRECONDITION: i32 = 130568;
+const RET_CODE_INVALID_PARAM: i32 = 130483;
+/// `errorcode.MasterUnavailable`: Redis lock or another dependency is down.
+const RET_CODE_UNAVAILABLE: i32 = 130503;
 const RET_CODE_TASK_STATE_INVALID: i32 = 130490;
 const RET_CODE_TASK_RESUME_FAILED: i32 = 130589;
 /// Sentinel for a fork result with neither sandbox nor ret (130502 is
@@ -86,6 +90,8 @@ pub struct SandboxService {
     cubemaster: CubeMasterClient,
     instance_type: String,
     sandbox_domain: String,
+    /// See `ServerConfig::allow_get_host_port`; false unless enabled.
+    allow_get_host_port: bool,
 }
 
 impl SandboxService {
@@ -98,7 +104,13 @@ impl SandboxService {
             cubemaster,
             instance_type,
             sandbox_domain,
+            allow_get_host_port: false,
         }
+    }
+
+    pub fn with_allow_get_host_port(mut self, allow: bool) -> Self {
+        self.allow_get_host_port = allow;
+        self
     }
 
     pub async fn list(
@@ -370,6 +382,9 @@ impl SandboxService {
             allow_internet_access,
             network,
             end_at_status: d.end_at_status,
+            backend: d.backend,
+            pause_snapshot_id: d.pause_snapshot_id,
+            pause_remote_status: d.pause_remote_status,
         })
     }
 
@@ -383,11 +398,21 @@ impl SandboxService {
         sandbox_id: &str,
         container_port: i32,
     ) -> AppResult<crate::models::ExposedPortEndpoint> {
+        // Port validation is independent of the deployment's feature gate.
         if container_port <= 0 {
             return Err(AppError::BadRequest(format!(
                 "containerPort {} is invalid",
                 container_port
             )));
+        }
+        // A disabled deployment answers every valid lookup the same way and
+        // never asks CubeMaster.
+        if !self.allow_get_host_port {
+            return Err(AppError::Forbidden(
+                "host-port endpoint lookup is disabled on this deployment \
+                 (CUBE_API_ALLOW_GET_HOST_PORT=false)"
+                    .to_string(),
+            ));
         }
         let resp = self
             .cubemaster
@@ -441,8 +466,11 @@ impl SandboxService {
             liveness_probe,
             cpu,
             memory,
+            rootfs_size,
             ..
         } = body;
+        let rootfs_size = normalize_optional_rootfs_size(rootfs_size)?;
+        let distribution_scope = normalize_optional_distribution_scope(distribution_scope)?;
         if let Some(env_vars) = env_vars.as_ref() {
             validate_env_vars(env_vars)?;
         }
@@ -558,6 +586,7 @@ impl SandboxService {
             restart_backoff: restart_backoff.map(to_restart_backoff),
             liveness_probe: liveness_probe.as_ref().map(to_liveness_probe),
             resources,
+            rootfs_size,
         };
 
         let resp = self
@@ -688,31 +717,28 @@ impl SandboxService {
         &self,
         sandbox_id: &str,
         timeout: Option<i32>,
+        distribution_scope: Option<Vec<String>>,
     ) -> AppResult<Sandbox> {
-        let mut d = self.fetch_sandbox_detail(sandbox_id).await?;
-
-        // A sandbox whose guest/container has exited (or failed) cannot serve
-        // envd traffic. Returning connection info for it told clients the
-        // sandbox was usable while CubeProxy was already timing out against the
-        // dead backend, leaving callers stuck retrying a zombie.
-        //
-        // A sandbox mid-pause cannot land here: Cubelet stamps PausingAt before
-        // its pause flow can exit the shim and State() prefers PausingAt over
-        // FinishedAt (Cubelet/services/cubebox/pause_cow.go), so pause and
-        // failed-pause windows surface as `Pausing`/`Paused`/`Unknown`, which
-        // still take the connect paths below.
-        if d.status == SandboxStatus::Paused {
-            let resume_timeout = timeout.filter(|timeout| {
-                should_extend_connect_timeout(d.end_at.clone(), *timeout, chrono::Utc::now())
-            });
-            // A concurrent resume (CLM auto-resume on dataplane traffic, or
-            // another connect) may win the race; CubeMaster then reports the
-            // sandbox as already running, which is exactly what connect wants.
-            match self
-                .cubemaster
-                .update_sandbox(&self.build_update_request(sandbox_id, "resume", resume_timeout))
-                .await
+        let distribution_scope = normalize_optional_distribution_scope(distribution_scope)?;
+        let (detail_opt, needs_resume) = match self.fetch_sandbox_detail(sandbox_id).await {
+            Ok(detail) => {
+                let paused = detail.status == SandboxStatus::Paused;
+                (Some(detail), paused)
+            }
+            // Interrupted RESUMING returns 503 on detail; route through Update(resume) to reconcile.
+            Err(AppError::ServiceUnavailable { message, .. })
+                if message.to_ascii_lowercase().contains("resume") =>
             {
+                (None, true)
+            }
+            Err(e) => return Err(e),
+        };
+
+        let d = if needs_resume {
+            let mut req = self.build_update_request(sandbox_id, "resume", timeout);
+            req.minimum_remaining = timeout.is_some();
+            req.distribution_scope = distribution_scope;
+            match self.cubemaster.update_sandbox(&req).await {
                 Ok(resp) => ensure_update_result(
                     resp.ret.ret_code,
                     resp.ret.ret_msg,
@@ -722,56 +748,38 @@ impl SandboxService {
                 Err(CubeMasterError::Api { ret_code, ret_msg })
                     if ret_code == RET_CODE_TASK_STATE_INVALID =>
                 {
-                    // 130490 also covers a transient lifecycle-lock conflict
-                    // on Cubelet, where the sandbox is still paused. Only the
-                    // live state tells the two apart.
-                    d = self.fetch_sandbox_detail(sandbox_id).await?;
-                    if d.status != SandboxStatus::Running {
+                    let live = self.fetch_sandbox_detail(sandbox_id).await?;
+                    if live.status != SandboxStatus::Running {
                         return Err(AppError::ServiceUnavailable {
                             message: format!(
                                 "sandbox {} is still {} after a concurrent lifecycle operation; retry connect after 2 seconds ({})",
                                 sandbox_id,
-                                sandbox_status_label(&d.status),
+                                sandbox_status_label(&live.status),
                                 ret_msg
                             ),
                             retry_after: 2,
                         });
                     }
-                    // The winning resume did not carry our timeout, but it may
-                    // have set a longer deadline of its own; never shorten it.
-                    if let Some(timeout) = timeout {
-                        if should_extend_connect_timeout(
-                            d.end_at.clone(),
-                            timeout,
-                            chrono::Utc::now(),
-                        ) {
-                            self.set_timeout(sandbox_id, timeout).await?;
-                        }
+                    if let Some(seconds) = timeout {
+                        self.apply_timeout(sandbox_id, seconds, true).await?;
                     }
                 }
                 Err(e) => return Err(map_update_cubemaster_err(e, sandbox_id)),
             }
 
-            d = self.fetch_sandbox_detail(sandbox_id).await?;
-        } else if d.status == SandboxStatus::Running {
-            if let Some(timeout) = timeout {
-                // Connect is a keep-alive style operation: never shorten a
-                // running sandbox's existing deadline. Callers that need to
-                // shorten it must use the explicit set-timeout endpoint.
-                if should_extend_connect_timeout(d.end_at.clone(), timeout, chrono::Utc::now()) {
-                    self.set_timeout(sandbox_id, timeout).await?;
+            self.fetch_sandbox_detail(sandbox_id).await?
+        } else {
+            let detail = detail_opt.expect("non-resume branch always has detail");
+            if matches!(
+                detail.status,
+                SandboxStatus::Running | SandboxStatus::Unknown | SandboxStatus::Pausing
+            ) {
+                if let Some(seconds) = timeout {
+                    self.apply_timeout(sandbox_id, seconds, true).await?;
                 }
             }
-        } else if matches!(d.status, SandboxStatus::Unknown | SandboxStatus::Pausing) {
-            if let Some(timeout) = timeout {
-                // Preserve a known longer deadline during the short
-                // CREATED/PAUSING transition. Missing metadata is left alone
-                // because it also represents never-timeout sandboxes.
-                if should_extend_connect_timeout(d.end_at.clone(), timeout, chrono::Utc::now()) {
-                    self.set_timeout(sandbox_id, timeout).await?;
-                }
-            }
-        }
+            detail
+        };
 
         if matches!(&d.status, SandboxStatus::Stopped | SandboxStatus::Error) {
             return Err(AppError::Conflict(format!(
@@ -948,23 +956,69 @@ impl SandboxService {
         }
     }
 
+    /// Mount one existing plugin volume into a running sandbox.
+    pub async fn attach_volume(
+        &self,
+        sandbox_id: &str,
+        volume_id: &str,
+        container_path: &str,
+        read_only: bool,
+    ) -> AppResult<()> {
+        let req = SandboxAttachVolumeRequest {
+            request_id: new_request_id(),
+            sandbox_id: sandbox_id.to_string(),
+            instance_type: self.instance_type.clone(),
+            volume_id: volume_id.to_string(),
+            container_path: container_path.to_string(),
+            read_only,
+        };
+        let resp = self
+            .cubemaster
+            .attach_sandbox_volume(&req)
+            .await
+            .map_err(|e| map_attach_volume_err(e, sandbox_id))?;
+        resp.ret
+            .into_result()
+            .map_err(|e| map_attach_volume_err(e, sandbox_id))?;
+        Ok(())
+    }
+
     pub async fn set_timeout(&self, sandbox_id: &str, timeout: i32) -> AppResult<()> {
+        self.apply_timeout(sandbox_id, timeout, false).await
+    }
+
+    async fn apply_timeout(
+        &self,
+        sandbox_id: &str,
+        timeout: i32,
+        minimum_remaining: bool,
+    ) -> AppResult<()> {
         let req = SandboxTimeoutRequest {
             request_id: new_request_id(),
             sandbox_id: sandbox_id.to_string(),
             instance_type: self.instance_type.clone(),
             timeout,
+            minimum_remaining,
         };
 
+        let map_error = |e| match e {
+            CubeMasterError::Api {
+                ret_code: RET_CODE_CONFLICT | 130593,
+                ..
+            } if minimum_remaining => AppError::ServiceUnavailable {
+                message: format!(
+                    "could not confirm the idle window for sandbox {sandbox_id}; retry connect"
+                ),
+                retry_after: 2,
+            },
+            other => map_update_cubemaster_err(other, sandbox_id),
+        };
         let resp = self
             .cubemaster
             .set_sandbox_timeout(&req)
             .await
-            .map_err(|e| sandbox_not_found_or_internal(e, sandbox_id))?;
-
-        resp.ret
-            .into_result()
-            .map_err(|e| sandbox_not_found_or_internal(e, sandbox_id))?;
+            .map_err(map_error)?;
+        resp.ret.into_result().map_err(map_error)?;
 
         Ok(())
     }
@@ -1017,11 +1071,11 @@ impl SandboxService {
             .cubemaster
             .refresh_sandbox(&req)
             .await
-            .map_err(|e| sandbox_not_found_or_internal(e, sandbox_id))?;
+            .map_err(|e| map_update_cubemaster_err(e, sandbox_id))?;
 
         resp.ret
             .into_result()
-            .map_err(|e| sandbox_not_found_or_internal(e, sandbox_id))?;
+            .map_err(|e| map_update_cubemaster_err(e, sandbox_id))?;
 
         Ok(())
     }
@@ -1036,18 +1090,9 @@ impl SandboxService {
             .await
             .map_err(|e| map_sandbox_detail_err(e, sandbox_id))?;
 
-        if !is_success_ret_code(resp.ret.ret_code) {
-            if matches!(
-                resp.ret.ret_code,
-                RET_CODE_NOT_FOUND | RET_CODE_NOT_FOUND_AT_CUBELET
-            ) {
-                return Err(AppError::NotFound(format!(
-                    "sandbox {} not found",
-                    sandbox_id
-                )));
-            }
-            return Err(AppError::Internal(anyhow::anyhow!("{}", resp.ret.ret_msg)));
-        }
+        resp.ret
+            .as_result()
+            .map_err(|e| map_sandbox_detail_err(e, sandbox_id))?;
 
         resp.into_first_sandbox(&self.instance_type)
             .ok_or_else(|| AppError::NotFound(format!("sandbox {} not found", sandbox_id)))
@@ -1088,6 +1133,8 @@ impl SandboxService {
             instance_type: self.instance_type.clone(),
             action: action.to_string(),
             timeout,
+            minimum_remaining: false,
+            distribution_scope: None,
         }
     }
 
@@ -1130,21 +1177,6 @@ fn validate_log_cursor(
         ));
     }
     Ok(())
-}
-
-fn should_extend_connect_timeout(
-    current_end_at: Option<chrono::DateTime<chrono::Utc>>,
-    timeout: i32,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    match timeout {
-        -1 => current_end_at.is_some(),
-        timeout if timeout > 0 => current_end_at.is_some_and(|end_at| {
-            now.checked_add_signed(chrono::Duration::seconds(i64::from(timeout)))
-                .is_some_and(|requested_end_at| requested_end_at > end_at)
-        }),
-        _ => false,
-    }
 }
 
 /// Validate environment variable names against the POSIX name convention
@@ -1344,6 +1376,41 @@ fn internal_error(error: impl std::fmt::Display) -> AppError {
 // parse_response converts every non-success ret_code into CubeMasterError::Api before
 // the envelope reaches the caller, so a rejection of the client's own input has to be
 // classified here — the ret.into_result()/ensure_* checks never observe it.
+fn map_attach_volume_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
+    match e {
+        CubeMasterError::Api { ret_code, ret_msg }
+            if ret_code == RET_CODE_NOT_FOUND || ret_code == RET_CODE_NOT_FOUND_AT_CUBELET =>
+        {
+            let detail = if ret_msg.trim().is_empty() {
+                format!("sandbox {sandbox_id} not found")
+            } else {
+                ret_msg
+            };
+            AppError::NotFound(detail)
+        }
+        CubeMasterError::Api { ret_code, ret_msg }
+            if ret_code == RET_CODE_CONFLICT || ret_code == RET_CODE_PRECONDITION =>
+        {
+            let detail = if ret_msg.trim().is_empty() {
+                format!("sandbox {sandbox_id} cannot attach the volume")
+            } else {
+                ret_msg
+            };
+            AppError::Conflict(detail)
+        }
+        CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_INVALID_PARAM => {
+            AppError::BadRequest(ret_msg)
+        }
+        CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_UNAVAILABLE => {
+            AppError::ServiceUnavailable {
+                message: ret_msg,
+                retry_after: 1,
+            }
+        }
+        other => params_error_or_internal(other),
+    }
+}
+
 fn params_error_or_internal(e: CubeMasterError) -> AppError {
     if let CubeMasterError::Api { ret_code, ret_msg } = &e {
         if *ret_code == RET_CODE_PRECONDITION {
@@ -1427,6 +1494,13 @@ fn ensure_create_result(ret_code: i32, ret_msg: String) -> AppResult<()> {
 // resources use different not-found contracts, and transport failures are 5xx.
 fn map_sandbox_detail_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
     match e {
+        CubeMasterError::Api {
+            ret_code: 130503,
+            ret_msg,
+        } => AppError::ServiceUnavailable {
+            message: ret_msg,
+            retry_after: 2,
+        },
         CubeMasterError::Api { ret_code, .. }
             if matches!(ret_code, RET_CODE_NOT_FOUND | RET_CODE_NOT_FOUND_AT_CUBELET) =>
         {
@@ -1496,6 +1570,19 @@ fn map_update_cubemaster_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
     match e {
         CubeMasterError::Api { ret_code, .. } if ret_code == RET_CODE_NOT_FOUND => {
             AppError::NotFound(format!("sandbox {} not found", sandbox_id))
+        }
+        CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_UNAVAILABLE => {
+            AppError::ServiceUnavailable {
+                message: if ret_msg.trim().is_empty() {
+                    format!(
+                        "sandbox {} is temporarily unavailable; retry later",
+                        sandbox_id
+                    )
+                } else {
+                    ret_msg
+                },
+                retry_after: 2,
+            }
         }
         CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_CONFLICT => {
             let detail = if ret_msg.trim().is_empty() {
@@ -1632,6 +1719,16 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
         .or_else(|| datetime_from_unix_nanos(s.create_at))
         .unwrap_or(now);
 
+    let non_empty = |v: String| {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    let state = sandbox_state_from_str(&s.status);
+    let include_pause_meta = matches!(state, SandboxState::Paused | SandboxState::Pausing);
     ListedSandbox {
         template_id,
         alias,
@@ -1650,9 +1747,13 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
         } else {
             s.memory_mb
         },
-        disk_size_mb: Some(0),
+        disk_size_mb: Some(if s.disk_size_mb > 0 {
+            s.disk_size_mb
+        } else {
+            crate::cubemaster::disk_size_mb_from_annotations(&s.annotations)
+        }),
         metadata: optional_metadata(s.labels),
-        state: sandbox_state_from_str(&s.status),
+        state,
         envd_version,
         volume_mounts: map_volume_mounts(&s.volume_mounts),
         restart_status: map_restart_status(s.restart_status),
@@ -1660,6 +1761,54 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
         allow_internet_access,
         network,
         end_at_status: s.end_at_status,
+        backend: non_empty(s.backend),
+        pause_snapshot_id: if include_pause_meta {
+            non_empty(s.pause_snapshot_id)
+        } else {
+            None
+        },
+        pause_remote_status: if include_pause_meta {
+            non_empty(s.remote_status)
+        } else {
+            None
+        },
+    }
+}
+
+fn normalize_optional_rootfs_size(raw: Option<String>) -> AppResult<Option<String>> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::BadRequest(
+                    "rootfsSize must not be empty".to_string(),
+                ));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+fn normalize_optional_distribution_scope(
+    raw: Option<Vec<String>>,
+) -> AppResult<Option<Vec<String>>> {
+    match raw {
+        None => Ok(None),
+        Some(items) if items.is_empty() => Ok(None),
+        Some(items) => {
+            let mut normalized = Vec::with_capacity(items.len());
+            for item in items {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::BadRequest(
+                        "distributionScope entries must not be empty".to_string(),
+                    ));
+                }
+                normalized.push(trimmed.to_string());
+            }
+            Ok(Some(normalized))
+        }
     }
 }
 
@@ -2344,6 +2493,22 @@ mod tests {
         )
     }
 
+    // Build through the production config -> AppServices path so these tests
+    // also cover forwarding ServerConfig::allow_get_host_port to the service.
+    async fn spawn_app_services(app: Router, allow: bool) -> crate::services::AppServices {
+        let config = crate::config::ServerConfig {
+            allow_get_host_port: allow,
+            ..Default::default()
+        };
+        crate::services::AppServices::new(
+            &config,
+            CubeMasterClient::new(
+                crate::services::test_support::serve(app).await,
+                reqwest::Client::new(),
+            ),
+        )
+    }
+
     fn ret_envelope(ret_code: i32, ret_msg: &str) -> Json<Value> {
         Json(serde_json::json!({
             "requestID": "req-1",
@@ -2389,6 +2554,94 @@ mod tests {
 
     fn params_error_reason() -> &'static str {
         r#""host-mount" entry[0]: hostPath "/tmp" is not within an allowed mount prefix"#
+    }
+
+    /// Fake CubeMaster answering exposed-port lookups with a host_port
+    /// endpoint; counts how often it was asked.
+    fn exposed_port_cubemaster(calls: Arc<std::sync::atomic::AtomicUsize>) -> Router {
+        Router::new().route(
+            "/cube/sandbox/info",
+            get(move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "RequestID": "req-1",
+                        "ret": { "ret_code": 0, "ret_msg": "" },
+                        "data": [{
+                            "sandbox_id": "sbx-1",
+                            "status": 1,
+                            "host_id": "host-1",
+                            "template_id": "tpl-1",
+                            "host_ip": "10.0.0.1",
+                            "sandbox_ip": "192.168.0.5",
+                            "exposed_port_endpoint": "10.0.0.1:20001",
+                            "exposed_port_mode": "host_port",
+                            "exposed_port_host_port": 20001
+                        }]
+                    }))
+                }
+            }),
+        )
+    }
+
+    // The host-port endpoint is off unless the deployment opts in: a valid
+    // lookup answers 403 without asking CubeMaster.
+    #[tokio::test]
+    async fn exposed_port_endpoint_is_forbidden_when_disabled() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = spawn_app_services(exposed_port_cubemaster(calls.clone()), false)
+            .await
+            .sandboxes;
+
+        let err = service
+            .get_exposed_port_endpoint("sbx-1", 8080)
+            .await
+            .expect_err("lookup must be refused while disabled");
+        assert!(
+            matches!(err, AppError::Forbidden(ref m) if m.contains("CUBE_API_ALLOW_GET_HOST_PORT")),
+            "expected Forbidden naming the switch, got {err:?}"
+        );
+        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn exposed_port_endpoint_validates_port_regardless_of_gate() {
+        for allowed in [false, true] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let service = spawn_app_services(exposed_port_cubemaster(calls.clone()), allowed)
+                .await
+                .sandboxes;
+            for port in [0, -1] {
+                let err = service
+                    .get_exposed_port_endpoint("sbx-1", port)
+                    .await
+                    .expect_err("an invalid port is always a bad request");
+                assert!(
+                    matches!(err, AppError::BadRequest(ref m) if m.contains("containerPort")),
+                    "allowed={allowed} port={port}: got {err:?}"
+                );
+                assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn exposed_port_endpoint_is_returned_when_allowed() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = spawn_app_services(exposed_port_cubemaster(calls.clone()), true)
+            .await
+            .sandboxes;
+
+        let endpoint = service
+            .get_exposed_port_endpoint("sbx-1", 8080)
+            .await
+            .expect("endpoint");
+        assert_eq!(endpoint.endpoint, "10.0.0.1:20001");
+        assert_eq!(endpoint.host_port, Some(20001));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2479,6 +2732,7 @@ mod tests {
             liveness_probe: None,
             cpu: None,
             memory: None,
+            rootfs_size: None,
         }
     }
 
@@ -2634,7 +2888,7 @@ mod tests {
         .await;
 
         let err = service
-            .connect_sandbox("sbx-1", None)
+            .connect_sandbox("sbx-1", None, None)
             .await
             .expect_err("a stopped sandbox must not report a successful connect");
         assert!(
@@ -2667,7 +2921,7 @@ mod tests {
             )
             .await;
 
-            let result = service.connect_sandbox("sbx-1", None).await;
+            let result = service.connect_sandbox("sbx-1", None, None).await;
             if should_reject {
                 let err = result.expect_err("a sandbox that exited after resume must not connect");
                 assert!(matches!(err, AppError::Conflict(ref m) if m.contains("stopped")));
@@ -2683,7 +2937,86 @@ mod tests {
         }
     }
 
-    // Another resume (CLM auto-resume on dataplane traffic) won the race, so
+    #[tokio::test]
+    async fn connect_forwards_distribution_scope_on_resume() {
+        #[derive(Clone)]
+        struct Fake {
+            status: Arc<Mutex<i32>>,
+            updates: Arc<Mutex<Vec<Value>>>,
+        }
+        let fake = Fake {
+            status: Arc::new(Mutex::new(5)),
+            updates: Arc::new(Mutex::new(Vec::new())),
+        };
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|State(fake): State<Fake>| async move {
+                        sandbox_detail_envelope(*fake.status.lock().await)
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/update",
+                    post(
+                        |State(fake): State<Fake>, Json(body): Json<Value>| async move {
+                            fake.updates.lock().await.push(body);
+                            *fake.status.lock().await = 1;
+                            ret_envelope(0, "ok")
+                        },
+                    ),
+                )
+                .with_state(fake.clone()),
+        )
+        .await;
+
+        let sb = service
+            .connect_sandbox(
+                "sbx-1",
+                None,
+                Some(vec![" node-b ".to_string(), "10.0.0.3".to_string()]),
+            )
+            .await
+            .expect("connect with distributionScope should succeed");
+        assert_eq!(sb.sandbox_id, "sbx-1");
+
+        let updates = fake.updates.lock().await;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["action"], "resume");
+        assert_eq!(
+            updates[0]["distribution_scope"],
+            serde_json::json!(["node-b", "10.0.0.3"])
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_blank_distribution_scope_entry() {
+        let service = spawn_fake_cubemaster(Router::new()).await;
+        let err = service
+            .connect_sandbox("sbx-1", None, Some(vec!["   ".to_string()]))
+            .await
+            .expect_err("blank distributionScope entry must be rejected");
+        assert!(matches!(err, AppError::BadRequest(ref m) if m.contains("distributionScope")));
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn create_rejects_blank_distribution_scope_entry() {
+        let service = spawn_fake_cubemaster(Router::new()).await;
+        let body: crate::models::NewSandbox = serde_json::from_value(serde_json::json!({
+            "templateID": "tpl-1",
+            "distributionScope": ["node-a", "   "]
+        }))
+        .expect("deserialize NewSandbox");
+        let err = service
+            .create_sandbox(body)
+            .await
+            .expect_err("blank distributionScope entry on create must be rejected");
+        assert!(matches!(err, AppError::BadRequest(ref m) if m.contains("distributionScope")));
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    // A concurrent resume on dataplane traffic won the race, so
     // CubeMaster answers ours with TaskStateInvalid "already running". Connect
     // must succeed and still apply its timeout; plain resume keeps its 409.
     #[tokio::test]
@@ -2733,7 +3066,7 @@ mod tests {
         .await;
 
         let sandbox = service
-            .connect_sandbox("sbx-1", Some(120))
+            .connect_sandbox("sbx-1", Some(120), None)
             .await
             .expect("connect should succeed when a concurrent resume already won");
         assert_eq!(sandbox.sandbox_id, "sbx-1");
@@ -2809,10 +3142,13 @@ mod tests {
         .await;
 
         service
-            .connect_sandbox("sbx-1", Some(60))
+            .connect_sandbox("sbx-1", Some(60), None)
             .await
             .expect("connect should succeed when a concurrent resume already won");
-        assert!(fake.timeouts.lock().await.is_empty());
+        let timeouts = fake.timeouts.lock().await;
+        assert_eq!(timeouts.len(), 1);
+        assert_eq!(timeouts[0]["timeout"], 60);
+        assert_eq!(timeouts[0]["minimum_remaining"], true);
     }
 
     // Cubelet also answers 130490 when its per-sandbox lifecycle lock is
@@ -2851,7 +3187,7 @@ mod tests {
         .await;
 
         let err = service
-            .connect_sandbox("sbx-1", Some(120))
+            .connect_sandbox("sbx-1", Some(120), None)
             .await
             .expect_err("connect must not succeed while the sandbox is still paused");
         let response = err.into_response();
@@ -2878,7 +3214,7 @@ mod tests {
         .await;
 
         let sandbox = service
-            .connect_sandbox("sbx-1", None)
+            .connect_sandbox("sbx-1", None, None)
             .await
             .expect("a running sandbox should connect");
         assert_eq!(sandbox.sandbox_id, "sbx-1");
@@ -3041,6 +3377,28 @@ mod tests {
             .await
             .expect_err("rejected timeout update should not succeed");
         assert_bad_request(err, reason);
+    }
+
+    #[tokio::test]
+    async fn timeout_writes_do_not_mask_pending_delete_conflict() {
+        async fn conflict() -> Json<Value> {
+            ret_envelope(130409, "paused sandbox deletion is being finalized")
+        }
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route("/cube/sandbox/timeout", post(conflict))
+                .route("/cube/sandbox/refresh", post(conflict)),
+        )
+        .await;
+        for result in [
+            service.set_timeout("sbx-1", -1).await,
+            service.refresh("sbx-1", 60).await,
+        ] {
+            assert_eq!(
+                result.unwrap_err().into_response().status(),
+                StatusCode::CONFLICT
+            );
+        }
     }
 
     #[tokio::test]
@@ -3270,10 +3628,102 @@ mod tests {
         assert_eq!(detail_err.into_response().status(), StatusCode::NOT_FOUND);
 
         let connect_err = service
-            .connect_sandbox("sb-stale-route", None)
+            .connect_sandbox("sb-stale-route", None, None)
             .await
             .expect_err("connect to an absent runtime should fail");
         assert_eq!(connect_err.into_response().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn pending_resume_blocks_detail_and_connect_without_timeout() {
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|| async { ret_envelope(130503, "sandbox resume is pending") }),
+                )
+                .route(
+                    "/cube/sandbox/update",
+                    post(|| async { ret_envelope(130503, "sandbox lifecycle lock busy") }),
+                ),
+        )
+        .await;
+        let detail = service.get_sandbox("sb-resuming").await.unwrap_err();
+        let connect = service
+            .connect_sandbox("sb-resuming", None, None)
+            .await
+            .unwrap_err();
+        for err in [detail, connect] {
+            let response = err.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "2");
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_reconciles_interrupted_resuming_sandbox() {
+        use axum::routing::post;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let info_calls = Arc::new(AtomicUsize::new(0));
+        let update_calls = Arc::new(AtomicUsize::new(0));
+        let info_counter = info_calls.clone();
+        let update_counter = update_calls.clone();
+
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(move || {
+                        let info_counter = info_counter.clone();
+                        async move {
+                            if info_counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                                return ret_envelope(
+                                    130503,
+                                    "sandbox resume has not been confirmed; retry later",
+                                );
+                            }
+                            Json(json!({
+                                "RequestID": "req-info-2",
+                                "ret": { "ret_code": 200, "ret_msg": "Success" },
+                                "data": [{
+                                    "sandbox_id": "sb-reconcile",
+                                    "template_id": "tpl-1",
+                                    "host_id": "node-1",
+                                    "status": 1,
+                                    "containers": [{
+                                        "container_id": "sb-reconcile",
+                                        "status": 1
+                                    }],
+                                    "annotations": {}
+                                }]
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/update",
+                    post(move |Json(body): Json<Value>| {
+                        let update_counter = update_counter.clone();
+                        async move {
+                            assert_eq!(body["action"], "resume");
+                            assert_eq!(body["sandbox_id"], "sb-reconcile");
+                            update_counter.fetch_add(1, Ordering::SeqCst);
+                            ret_envelope(200, "Success")
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let sb = service
+            .connect_sandbox("sb-reconcile", Some(60), None)
+            .await
+            .expect("connect should reconcile interrupted RESUMING via Update(resume)");
+        assert_eq!(sb.sandbox_id, "sb-reconcile");
+        assert_eq!(update_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(info_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -3855,7 +4305,7 @@ mod tests {
         );
 
         service
-            .connect_sandbox("sb-running", Some(120))
+            .connect_sandbox("sb-running", Some(120), None)
             .await
             .expect("connect should succeed");
 
@@ -3867,6 +4317,63 @@ mod tests {
             .expect("running connect should reset the explicit timeout");
         assert_eq!(body["sandboxID"], "sb-running");
         assert_eq!(body["timeout"], 120);
+        assert_eq!(body["minimum_remaining"], true);
+    }
+
+    #[tokio::test]
+    async fn omitted_connect_timeout_does_not_write_and_minus_one_is_explicit() {
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|| async { sandbox_detail_envelope(1) }),
+                )
+                .route(
+                    "/cube/sandbox/timeout",
+                    post(|Json(body): Json<Value>| async move {
+                        assert_eq!(body["timeout"], -1);
+                        assert_eq!(body["minimum_remaining"], true);
+                        ret_envelope(130593, "policy store unavailable")
+                    }),
+                ),
+        )
+        .await;
+        service.connect_sandbox("sbx-1", None, None).await.unwrap();
+        let err = service
+            .connect_sandbox("sbx-1", Some(-1), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_with_unknown_deadline_requires_confirmed_window() {
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|| async { sandbox_detail_envelope(1) }),
+                )
+                .route(
+                    "/cube/sandbox/timeout",
+                    post(|Json(body): Json<Value>| async move {
+                        assert_eq!(body["timeout"], 120);
+                        assert_eq!(body["minimum_remaining"], true);
+                        ret_envelope(130593, "node did not confirm current idle policy")
+                    }),
+                ),
+        )
+        .await;
+        let response = service
+            .connect_sandbox("sbx-1", Some(120), None)
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "2");
     }
 
     #[tokio::test]
@@ -3891,7 +4398,12 @@ mod tests {
             }))
         }
 
-        async fn timeout_handler(State(capture): State<Capture>) -> Json<Value> {
+        async fn timeout_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            assert_eq!(body["timeout"], 120);
+            assert_eq!(body["minimum_remaining"], true);
             *capture.timeout_calls.lock().await += 1;
             ret_envelope(0, "ok")
         }
@@ -3906,11 +4418,11 @@ mod tests {
         .await;
 
         service
-            .connect_sandbox("sb-running-long", Some(120))
+            .connect_sandbox("sb-running-long", Some(120), None)
             .await
-            .expect("connect should succeed without shortening the deadline");
+            .expect("connect should delegate the minimum even with a distant projected deadline");
 
-        assert_eq!(*capture.timeout_calls.lock().await, 0);
+        assert_eq!(*capture.timeout_calls.lock().await, 1);
     }
 
     #[tokio::test]
@@ -3977,7 +4489,7 @@ mod tests {
         );
 
         service
-            .connect_sandbox("sb-paused", Some(120))
+            .connect_sandbox("sb-paused", Some(120), None)
             .await
             .expect("connect should succeed");
 
@@ -3985,6 +4497,7 @@ mod tests {
         assert_eq!(update_bodies.len(), 1);
         assert_eq!(update_bodies[0]["action"], "resume");
         assert_eq!(update_bodies[0]["timeout"], 120);
+        assert_eq!(update_bodies[0]["minimum_remaining"], true);
         assert_eq!(*capture.timeout_calls.lock().await, 0);
     }
 
@@ -4047,14 +4560,15 @@ mod tests {
         );
 
         service
-            .connect_sandbox("sb-paused-long", Some(120))
+            .connect_sandbox("sb-paused-long", Some(120), None)
             .await
             .expect("connect should preserve the existing timeout");
 
         let update_bodies = capture.update_bodies.lock().await;
         assert_eq!(update_bodies.len(), 1);
         assert_eq!(update_bodies[0]["action"], "resume");
-        assert!(update_bodies[0].get("timeout").is_none());
+        assert_eq!(update_bodies[0]["timeout"], 120);
+        assert_eq!(update_bodies[0]["minimum_remaining"], true);
         assert_eq!(*capture.timeout_calls.lock().await, 0);
     }
 
@@ -4103,7 +4617,7 @@ mod tests {
             )
             .await;
             service
-                .connect_sandbox(sandbox_id, Some(120))
+                .connect_sandbox(sandbox_id, Some(120), None)
                 .await
                 .expect("explicit timeout should apply before the sandbox reaches running");
 
@@ -4140,7 +4654,12 @@ mod tests {
             }))
         }
 
-        async fn timeout_handler(State(capture): State<Capture>) -> Json<Value> {
+        async fn timeout_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            assert_eq!(body["timeout"], 120);
+            assert_eq!(body["minimum_remaining"], true);
             *capture.timeout_calls.lock().await += 1;
             ret_envelope(0, "ok")
         }
@@ -4155,14 +4674,14 @@ mod tests {
         .await;
 
         service
-            .connect_sandbox("sb-creating", Some(120))
+            .connect_sandbox("sb-creating", Some(120), None)
             .await
-            .expect("connect should preserve the existing timeout");
-        assert_eq!(*capture.timeout_calls.lock().await, 0);
+            .expect("connect should delegate the minimum even with a distant projected deadline");
+        assert_eq!(*capture.timeout_calls.lock().await, 1);
     }
 
     #[tokio::test]
-    async fn connect_transient_state_without_timeout_metadata_does_not_apply_timeout() {
+    async fn connect_transient_state_without_timeout_metadata_requests_minimum() {
         #[derive(Clone, Default)]
         struct Capture {
             timeout_calls: Arc<Mutex<usize>>,
@@ -4182,7 +4701,12 @@ mod tests {
             }))
         }
 
-        async fn timeout_handler(State(capture): State<Capture>) -> Json<Value> {
+        async fn timeout_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            assert_eq!(body["timeout"], 120);
+            assert_eq!(body["minimum_remaining"], true);
             *capture.timeout_calls.lock().await += 1;
             ret_envelope(0, "ok")
         }
@@ -4197,10 +4721,10 @@ mod tests {
         .await;
 
         service
-            .connect_sandbox("sb-creating-no-meta", Some(120))
+            .connect_sandbox("sb-creating-no-meta", Some(120), None)
             .await
-            .expect("connect should preserve missing timeout metadata");
-        assert_eq!(*capture.timeout_calls.lock().await, 0);
+            .expect("connect should confirm the minimum without projected timeout metadata");
+        assert_eq!(*capture.timeout_calls.lock().await, 1);
     }
 
     #[test]
@@ -4920,7 +5444,11 @@ mod tests {
             memory_mb: 2048,
             cpu_milli: 0,
             memory_mib: 0,
+            disk_size_mb: 0,
             template_id: "tpl-1".to_string(),
+            backend: String::new(),
+            pause_snapshot_id: String::new(),
+            remote_status: String::new(),
             annotations: HashMap::new(),
             labels: HashMap::new(),
             volume_mounts: vec![],
@@ -4976,7 +5504,11 @@ mod tests {
             memory_mb: 1024,
             cpu_milli: 0,
             memory_mib: 0,
+            disk_size_mb: 0,
             template_id: "tpl-1".to_string(),
+            backend: String::new(),
+            pause_snapshot_id: String::new(),
+            remote_status: String::new(),
             annotations,
             labels: HashMap::new(),
             volume_mounts: vec![],
@@ -5003,7 +5535,11 @@ mod tests {
             memory_mb: 537,
             cpu_milli: 500,
             memory_mib: 512,
+            disk_size_mb: 0,
             template_id: "tpl-1".to_string(),
+            backend: String::new(),
+            pause_snapshot_id: String::new(),
+            remote_status: String::new(),
             annotations: HashMap::new(),
             labels: HashMap::new(),
             volume_mounts: vec![],
@@ -5102,10 +5638,8 @@ mod tests {
         assert_eq!(states.get("sb-running"), Some(&SandboxState::Running));
     }
 
-    /// CubeMaster keys lifecycle metadata off these exact JSON field names —
-    /// `auto_pause` / `auto_resume`. If they ever rename or get dropped during
-    /// serialization the auto-pause sidecar silently treats every new sandbox
-    /// as opted-out. Lock the wire shape down with a serialization snapshot.
+    /// CubeMaster reads `auto_pause` and `auto_resume` from the create request.
+    /// Missing or renamed flags would silently select the default policy.
     #[test]
     fn create_sandbox_request_serializes_lifecycle_flags() {
         let mut req = CreateSandboxRequest {
@@ -5128,6 +5662,7 @@ mod tests {
             restart_backoff: None,
             liveness_probe: None,
             resources: None,
+            rootfs_size: None,
         };
 
         // Both false → both fields are omitted (skip_serializing_if = Not::not).
@@ -5254,6 +5789,7 @@ mod tests {
             restart_backoff: None,
             liveness_probe: None,
             resources: None,
+            rootfs_size: None,
         }
     }
 
@@ -5296,8 +5832,12 @@ mod tests {
             instance_type: "cubebox".to_string(),
             action: "resume".to_string(),
             timeout: None,
+            minimum_remaining: false,
+            distribution_scope: None,
         };
         let json = serde_json::to_value(&req).unwrap();
+        assert!(json.get("minimum_remaining").is_none());
+        assert!(json.get("distribution_scope").is_none());
         assert!(
             json.get("timeout").is_none(),
             "resume/connect with timeout=None should omit field, got: {json}"
@@ -5310,6 +5850,8 @@ mod tests {
                 instance_type: "cubebox".to_string(),
                 action: "resume".to_string(),
                 timeout: Some(value),
+                minimum_remaining: false,
+                distribution_scope: None,
             };
             let json = serde_json::to_value(&req).unwrap();
             assert_eq!(
@@ -5469,6 +6011,7 @@ mod tests {
                 liveness_probe: None,
                 cpu: None,
                 memory: None,
+                rootfs_size: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -5561,6 +6104,7 @@ mod tests {
                 liveness_probe: None,
                 cpu: None,
                 memory: None,
+                rootfs_size: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -5644,6 +6188,7 @@ mod tests {
                 liveness_probe: None,
                 cpu: None,
                 memory: None,
+                rootfs_size: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -5730,6 +6275,7 @@ mod tests {
                 liveness_probe: None,
                 cpu: None,
                 memory: None,
+                rootfs_size: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -7042,5 +7588,157 @@ mod tests {
         let cpu_only = super::build_sandbox_resources(Some(2000), None).unwrap();
         assert_eq!(cpu_only.cpu.as_deref(), Some("2000m"));
         assert_eq!(cpu_only.mem, None);
+    }
+
+    #[tokio::test]
+    async fn rootfs_size_forwarded_on_create_and_disk_size_mb_mapped() {
+        let create_body = Arc::new(std::sync::Mutex::new(None::<Value>));
+        let cb = create_body.clone();
+
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox",
+                    post(move |Json(payload): Json<Value>| {
+                        let cb = cb.clone();
+                        async move {
+                            *cb.lock().unwrap() = Some(payload);
+                            Json(serde_json::json!({
+                                "requestID": "req-create",
+                                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                                "sandbox_id": "sb-resized",
+                                "host_id": "host-1",
+                                "host_ip": "10.0.0.1",
+                                "sandbox_ip": "10.0.0.2",
+                                "traffic_access_token": "tok-1",
+                                "ext_info": {}
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/info",
+                    get(|| async {
+                        Json(serde_json::json!({
+                            "requestID": "req-info",
+                            "ret": { "ret_code": 0, "ret_msg": "ok" },
+                            "data": [{
+                                "sandbox_id": "sb-resized",
+                                "host_id": "host-1",
+                                "status": 1,
+                                "template_id": "tpl-1",
+                                "disk_size_mb": 20480,
+                                "containers": [{ "container_id": "sb-resized", "type": "sandbox" }]
+                            }]
+                        }))
+                    }),
+                ),
+        )
+        .await;
+
+        let mut create_req = probe_sandbox();
+        create_req.rootfs_size = Some("20Gi".to_string());
+        service
+            .create_sandbox(create_req)
+            .await
+            .expect("create with rootfs_size should succeed");
+        assert_eq!(
+            create_body
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|v| v.get("rootfs_size"))
+                .and_then(|v| v.as_str()),
+            Some("20Gi")
+        );
+
+        let detail = service
+            .get_sandbox("sb-resized")
+            .await
+            .expect("get_sandbox should succeed");
+        assert_eq!(detail.disk_size_mb, Some(20480));
+    }
+
+    #[tokio::test]
+    async fn pause_remote_status_forwarded_on_get_sandbox() {
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/info",
+            get(|| async {
+                Json(serde_json::json!({
+                    "requestID": "req-info-paused",
+                    "ret": { "ret_code": 0, "ret_msg": "ok" },
+                    "data": [{
+                        "sandbox_id": "sb-paused",
+                        "host_id": "host-1",
+                        "status": 5,
+                        "template_id": "tpl-1",
+                        "backend": "cubestor",
+                        "pause_snapshot_id": "snap-pause-1",
+                        "remote_status": "ready",
+                        "containers": [{ "container_id": "sb-paused", "type": "sandbox" }]
+                    }]
+                }))
+            }),
+        ))
+        .await;
+
+        let detail = service
+            .get_sandbox("sb-paused")
+            .await
+            .expect("get_sandbox should succeed");
+        assert_eq!(detail.state, SandboxState::Paused);
+        assert_eq!(detail.backend.as_deref(), Some("cubestor"));
+        assert_eq!(detail.pause_snapshot_id.as_deref(), Some("snap-pause-1"));
+        assert_eq!(detail.pause_remote_status.as_deref(), Some("ready"));
+        let serialized = serde_json::to_value(&detail).unwrap();
+        assert_eq!(serialized["backend"], "cubestor");
+        assert_eq!(serialized["pauseSnapshotID"], "snap-pause-1");
+        assert_eq!(serialized["pauseRemoteStatus"], "ready");
+    }
+
+    #[test]
+    fn from_cubemaster_info_filters_pause_metadata_by_state() {
+        let base = |status: &str| crate::cubemaster::SandboxInfo {
+            sandbox_id: "sb-list".to_string(),
+            host_id: "node-1".to_string(),
+            status: status.to_string(),
+            started_at: None,
+            create_at: 0,
+            labels: HashMap::new(),
+            cpu_count: 2,
+            cpu_milli: 2000,
+            memory_mb: 1024,
+            memory_mib: 1024,
+            disk_size_mb: 0,
+            template_id: "tpl-1".to_string(),
+            backend: "cubestor".to_string(),
+            pause_snapshot_id: "snap-stale".to_string(),
+            remote_status: "ready".to_string(),
+            annotations: HashMap::new(),
+            volume_mounts: Vec::new(),
+            restart_status: None,
+            end_at: None,
+            auto_pause: None,
+            auto_resume: None,
+            cube_network_config: None,
+            end_at_status: None,
+        };
+
+        let running = from_cubemaster_info(base("running"));
+        assert_eq!(running.state, SandboxState::Running);
+        assert_eq!(running.backend.as_deref(), Some("cubestor"));
+        assert_eq!(running.pause_snapshot_id, None);
+        assert_eq!(running.pause_remote_status, None);
+
+        let paused = from_cubemaster_info(base("paused"));
+        assert_eq!(paused.state, SandboxState::Paused);
+        assert_eq!(paused.backend.as_deref(), Some("cubestor"));
+        assert_eq!(paused.pause_snapshot_id.as_deref(), Some("snap-stale"));
+        assert_eq!(paused.pause_remote_status.as_deref(), Some("ready"));
+
+        let pausing = from_cubemaster_info(base("pausing"));
+        assert_eq!(pausing.state, SandboxState::Pausing);
+        assert_eq!(pausing.pause_snapshot_id.as_deref(), Some("snap-stale"));
+        assert_eq!(pausing.pause_remote_status.as_deref(), Some("ready"));
     }
 }

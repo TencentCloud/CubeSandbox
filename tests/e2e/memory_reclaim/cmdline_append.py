@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Node-local guest kernel cmdline append E2E for Cube sandboxes.
 
-Builds an annotated template through CubeMaster's internal API, then asserts that
-a sandbox restored from it reports the injected params in /proc/cmdline.
-Templates are memory snapshots, so the cmdline is fixed at build time.
+Builds an annotated template through CubeMaster's internal API without an
+explicit DAMON monitor region, then asserts a restored sandbox reports the
+injected params and derived region bounds in /proc/cmdline.
 """
 
 from __future__ import annotations
@@ -36,20 +36,30 @@ def log(message: str) -> None:
 
 DEFAULT_MASTER_URL = "http://127.0.0.1:8089"
 CMDLINE_ANNOTATION = "cube.vm.kernel.cmdline.append"
+AMD64_PCI_HOLE_START = 3 << 30
+AMD64_PCI_HOLE_SIZE = 1 << 30
 DAMON_PARAMS = (
     "damon_reclaim.enabled=Y",
     "damon_reclaim.min_age=1000000",
     "page_reporting.page_reporting_order=6",
 )
-# monitor_region_start is a physical byte address, not a page number. The E2E is
-# amd64-only and keeps RAM below the 3 GiB PCI hole, so end == RAM size.
-MONITOR_REGION_START = 4096
 KERNEL_PROBES = {
     "none": None,
     # Probe the DAMON module parameter; the SYSFS admin interface may not be enabled.
     "damon": "test \"$(cat /sys/module/damon_reclaim/parameters/enabled 2>/dev/null)\" = Y",
     "default": "test ! -e /sys/module/damon_reclaim/parameters/enabled",
 }
+
+
+def expected_amd64_monitor_region(memory_mib: int) -> tuple[int, int]:
+    """Returns the (start, end) guest physical bytes CubeShim derives on amd64."""
+    mem_bytes = memory_mib << 20
+    end = (
+        mem_bytes
+        if mem_bytes <= AMD64_PCI_HOLE_START
+        else mem_bytes + AMD64_PCI_HOLE_SIZE
+    )
+    return 4096, end
 
 
 def parse_args() -> argparse.Namespace:
@@ -97,16 +107,10 @@ def parse_args() -> argparse.Namespace:
     machine = platform.machine().lower()
     if machine not in ("x86_64", "amd64"):
         parser.error(
-            f"cmdline_append E2E requires amd64 (got {machine}): "
-            "the monitor region end is the RAM size only below the 3 GiB PCI hole"
+            f"cmdline_append E2E currently computes the amd64 guest memory map (got {machine})"
         )
     if args.expected_memory_mib <= 0:
         parser.error("--expected-memory-mib must be positive")
-    if args.expected_memory_mib > 3072:
-        parser.error(
-            "--expected-memory-mib must be <= 3072 on amd64: above the 3 GiB "
-            "PCI hole the monitor region end is RAM + 1 GiB, not RAM"
-        )
     return args
 
 
@@ -235,23 +239,15 @@ def main() -> int:
         "status": "FAIL",
     }
     try:
-        # A full memory snapshot restores the build-time cmdline; the sandbox
-        # inherits the template RAM.
-        want_start = MONITOR_REGION_START
-        want_end = args.expected_memory_mib << 20
+        want_start, want_end = expected_amd64_monitor_region(args.expected_memory_mib)
         result["monitor_region_start"] = want_start
         result["monitor_region_end"] = want_end
 
-        annotation = [
-            *DAMON_PARAMS,
-            f"damon_reclaim.monitor_region_start={want_start}",
-            f"damon_reclaim.monitor_region_end={want_end}",
-        ]
         alias = f"cmdline-append-e2e-{int(time.time())}"
         payload = build_template_payload(
             image=args.image,
             alias=alias,
-            annotation=annotation,
+            annotation=list(DAMON_PARAMS),
             memory_mib=args.expected_memory_mib,
             node=args.node,
             request_id=f"cmdline-e2e-{int(time.time() * 1000)}",

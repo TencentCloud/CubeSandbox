@@ -23,6 +23,16 @@ import (
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
+func TestListRetainsUnconfirmedResumeWithoutInventingHost(t *testing.T) {
+	rec := &pausesnap.Record{SandboxID: "sb", SnapshotID: "snap", NodeID: "origin", NodeIP: "127.0.0.1", Status: pausesnap.StatusResuming}
+	rows := applyPauseBindings(t.Context(), nil, []*pausesnap.Record{rec}, pauseBindingMerge{appendMissing: true})
+	require.Len(t, rows, 1)
+	require.Equal(t, int32(cubebox.ContainerState_CONTAINER_UNKNOWN), rows[0].Status)
+	require.Equal(t, pausesnap.StatusResuming, rows[0].PauseStatus)
+	require.Empty(t, rows[0].HostIP)
+	require.Empty(t, rows[0].HostID)
+}
+
 func TestApplyPauseBindingsEnrichesScannedRow(t *testing.T) {
 	pausedAt := time.Now().Add(-time.Minute)
 	items := []*types.SandboxBriefData{

@@ -1,0 +1,266 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="780" viewBox="0 0 1160 780">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 18px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 12.5px; fill: #64748b; }
+      .legend { font-size: 11.5px; font-weight: 500; fill: #475569; }
+      .badge-text { font-size: 11px; font-weight: 700; fill: #ffffff; }
+      .sec-label { font-size: 10.5px; font-weight: 700; fill: #64748b; letter-spacing: 0.3px; }
+      .card-title { font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .card-sub { font-size: 11px; fill: #475569; }
+      .port-text { font-size: 10.5px; font-weight: 600; }
+      .edge-title { font-size: 10.5px; font-weight: 700; }
+      .edge-port { font-size: 10px; font-weight: 600; }
+      .note-sm { font-size: 10.5px; fill: #78350f; }
+    </style>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#059669"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-blue-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M10 1.2 L0.5 5 L10 8.8 Z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#0d9488"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#64748b"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-amber-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M10 1.2 L0.5 5 L10 8.8 Z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1158.5" height="778.5" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="28" y="18" width="110" height="24" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="83" y="34" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#1d4ed8">CUBESANDBOX</text>
+  <text x="150" y="36" class="f title">控制面高可用架构</text>
+  <text x="308" y="36" class="f subtitle">无状态多副本控制面 · 外部高可用存储依赖</text>
+
+  <!-- Legend -->
+  <circle cx="718" cy="31" r="4.5" fill="#059669"/>
+  <text x="728" y="35" class="f legend">控制请求</text>
+  <circle cx="800" cy="31" r="4.5" fill="#2563eb"/>
+  <text x="810" y="35" class="f legend">缓存与事件协同</text>
+  <circle cx="916" cy="31" r="4.5" fill="#d97706"/>
+  <text x="926" y="35" class="f legend">持久化 / S3</text>
+  <circle cx="1014" cy="31" r="4.5" fill="#7c3aed"/>
+  <text x="1024" y="35" class="f legend">Leader 选主</text>
+  <line x1="28" y1="54" x2="1132" y2="54" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Band 1: HA Ingress / Load Balancing -->
+  <rect x="28" y="64" width="1104" height="54" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+
+  <rect x="44" y="73" width="346" height="36" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.3"/>
+  <text x="58" y="95.5" class="f card-title" font-size="12.5" fill="#065f46">外部高可用 LB / Ingress</text>
+  <rect x="234" y="81.5" width="144" height="19" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="306" y="94.5" text-anchor="middle" class="mono port-text" fill="#047857">E2B / SDK → :3000</text>
+
+  <rect x="407" y="73" width="346" height="36" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="421" y="95.5" class="f card-title" font-size="12.5">内网高可用入口</text>
+  <rect x="597" y="81.5" width="144" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="669" y="94.5" text-anchor="middle" class="mono port-text" fill="#334155">管理员 → :12088</text>
+
+  <rect x="770" y="73" width="346" height="36" rx="8" fill="#ffffff" stroke="#14b8a6" stroke-width="1.3"/>
+  <text x="784" y="95.5" class="f card-title" font-size="12.5" fill="#115e59">内网高可用 LB（混合部署）</text>
+  <rect x="978" y="81.5" width="126" height="19" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="1041" y="94.5" text-anchor="middle" class="mono port-text" fill="#0f766e">:3010 · :8089</text>
+
+  <!-- Band 1 -> Band 2 Arrows -->
+  <line x1="217" y1="118" x2="217" y2="152" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-green)"/>
+  <rect x="147" y="125" width="140" height="18" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="217" y="137.5" text-anchor="middle" class="f port-text" fill="#047857">负载均衡至多副本</text>
+
+  <line x1="580" y1="118" x2="580" y2="152" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+  <rect x="518" y="125" width="124" height="18" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="580" y="137.5" text-anchor="middle" class="f port-text" fill="#475569">运维控制台访问</text>
+
+  <line x1="943" y1="118" x2="943" y2="152" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+  <rect x="859" y="125" width="168" height="18" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="943" y="137.5" text-anchor="middle" class="f port-text" fill="#0f766e">计算节点心跳 · 拉取制品/CA</text>
+
+  <!-- Band 2: Kubernetes Stateless Multi-Replica Control Plane -->
+  <rect x="28" y="158" width="1104" height="314" rx="12" fill="#f4f8ff" stroke="#3b82f6" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <rect x="44" y="168" width="406" height="24" rx="12" fill="#2563eb"/>
+  <text x="247" y="184" text-anchor="middle" class="f badge-text">Kubernetes 控制面（>= 3 独立控制节点 · placement.controlPlane）</text>
+  <text x="1116" y="184" text-anchor="end" class="f sec-label">RollingUpdate (maxUnavailable=0, maxSurge=1) · s3Backed=true</text>
+
+  <!-- Tier 1: Stateless Gateways & Ops -->
+  <text x="44" y="207" class="f sec-label">接入与运维服务层 · Stateless Deployments</text>
+
+  <rect x="44" y="213" width="346" height="58" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="58" y="234" class="f card-title" fill="#065f46">cube-api</text>
+  <rect x="246" y="220" width="76" height="19" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="284" y="233" text-anchor="middle" class="f port-text" fill="#047857">&gt;= 2 副本</text>
+  <rect x="328" y="220" width="50" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="353" y="233" text-anchor="middle" class="mono port-text" fill="#334155">:3000</text>
+  <text x="58" y="256" class="f card-sub">完全无状态 · 独立读写限流 · 直连 DB 与 CubeMaster</text>
+
+  <rect x="407" y="213" width="346" height="58" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="421" y="234" class="f card-title">cube-webui</text>
+  <rect x="605" y="220" width="76" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="643" y="233" text-anchor="middle" class="f port-text" fill="#475569">&gt;= 2 副本</text>
+  <rect x="687" y="220" width="54" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="714" y="233" text-anchor="middle" class="mono port-text" fill="#334155">:12088</text>
+  <text x="421" y="256" class="f card-sub">静态 Nginx · /opsapi 与 /cubeapi/v1 反代至 cube-ops</text>
+
+  <rect x="770" y="213" width="346" height="58" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="1.5"/>
+  <text x="784" y="234" class="f card-title" fill="#115e59">cube-ops</text>
+  <rect x="972" y="220" width="76" height="19" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="1010" y="233" text-anchor="middle" class="f port-text" fill="#0f766e">&gt;= 2 副本</text>
+  <rect x="1054" y="220" width="50" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="1079" y="233" text-anchor="middle" class="mono port-text" fill="#334155">:3010</text>
+  <text x="784" y="256" class="f card-sub">节点心跳 · 写 node:endpoint · S3 组件仓库 / DB 租约</text>
+
+  <!-- Tier 2: Core Orchestration, Template Build, Operator -->
+  <text x="44" y="287" class="f sec-label">核心编排、模板构建与计算面 Operator</text>
+
+  <!-- cube-master -->
+  <rect x="44" y="293" width="368" height="104" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.6"/>
+  <text x="58" y="314" class="f card-title" fill="#065f46">cube-master</text>
+  <rect x="268" y="300" width="76" height="19" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="306" y="313" text-anchor="middle" class="f port-text" fill="#047857">&gt;= 2 副本</text>
+  <rect x="350" y="300" width="50" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="375" y="313" text-anchor="middle" class="mono port-text" fill="#334155">:8089</text>
+  <text x="58" y="335" class="f card-sub">• 无 RWO PVC（persistence=false），支持跨节点调度</text>
+  <text x="58" y="353" class="f card-sub">• Redis sandboxlock 分布式锁串行化同沙箱操作</text>
+  <text x="58" y="371" class="f card-sub">• sandbox:route:events 流广播多副本本地缓存失效</text>
+  <text x="58" y="389" class="f card-sub">• 经 Redis 注册表向全部 CubeProxy 广播清理缓存</text>
+
+  <!-- cube-templatecenter -->
+  <rect x="428" y="293" width="356" height="104" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="442" y="314" class="f card-title" fill="#1e3a8a">cube-templatecenter</text>
+  <rect x="640" y="300" width="76" height="19" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="678" y="313" text-anchor="middle" class="f port-text" fill="#1d4ed8">&gt;= 2 副本</text>
+  <rect x="722" y="300" width="50" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="747" y="313" text-anchor="middle" class="mono port-text" fill="#334155">:8090</text>
+  <text x="442" y="335" class="f card-sub">• 每 Pod 独立 50Gi 通用临时卷（ephemeral scratch）</text>
+  <text x="442" y="353" class="f card-sub">• s3Backed=true 脱离同节点约束，自由跨机分布</text>
+  <text x="442" y="371" class="f card-sub">• 数据库会话锁对并发构建自动去重</text>
+  <text x="442" y="389" class="f card-sub">• Reconciler (10m 周期) 自动回收中断/僵死构建任务</text>
+
+  <!-- cube-node-operator -->
+  <rect x="800" y="293" width="316" height="104" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.6"/>
+  <text x="814" y="314" class="f card-title" fill="#5b21b6">cube-node-operator</text>
+  <rect x="1020" y="300" width="84" height="19" rx="5" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1"/>
+  <text x="1062" y="313" text-anchor="middle" class="f port-text" fill="#6d28d9">2 副本主备</text>
+  <!-- Active / Standby mini pills -->
+  <rect x="814" y="324" width="142" height="22" rx="5" fill="#7c3aed"/>
+  <text x="885" y="338.5" text-anchor="middle" class="f" font-size="10.5" font-weight="700" fill="#ffffff">Leader · K8s Lease 15s</text>
+  <rect x="964" y="324" width="140" height="22" rx="5" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1"/>
+  <text x="1034" y="338.5" text-anchor="middle" class="f" font-size="10.5" font-weight="600" fill="#6d28d9">Standby · 自动接管</text>
+  <text x="814" y="366" class="f card-sub">• 自动打 operator-leader=true 路由 pre-stop</text>
+  <text x="814" y="385" class="f card-sub">• 仅 K8s 计算面启用 · 维护 StatefulSet 与 PDB</text>
+
+  <!-- Tier 3: Cross-Replica Coordination Bar -->
+  <rect x="44" y="410" width="1072" height="48" rx="8" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.3"/>
+  <text x="60" y="429" class="f sec-label" fill="#1d4ed8">多副本无状态协同机制</text>
+
+  <rect x="200" y="420" width="212" height="28" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="306" y="438" text-anchor="middle" class="mono port-text" fill="#1e40af">sandboxlock 分布式锁</text>
+
+  <rect x="424" y="420" width="222" height="28" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="535" y="438" text-anchor="middle" class="mono port-text" fill="#1e40af">sandbox:route:events 流</text>
+
+  <rect x="658" y="420" width="210" height="28" rx="6" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="763" y="438" text-anchor="middle" class="mono port-text" fill="#0f766e">node:endpoint 动态映射</text>
+
+  <rect x="880" y="420" width="222" height="28" rx="6" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="991" y="438" text-anchor="middle" class="mono port-text" fill="#047857">Proxy 缓存广播清理</text>
+
+  <!-- Cross-Band Arrows (Band 2 <-> Band 3) -->
+  <!-- 1: DB -->
+  <line x1="180" y1="478" x2="180" y2="520" stroke="#d97706" stroke-width="1.8" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber)"/>
+  <rect x="94" y="489" width="172" height="20" rx="5" fill="#fffbeb" stroke="#fde68a" stroke-width="1"/>
+  <text x="180" y="502.5" text-anchor="middle" class="f edge-title" fill="#92400e">元数据 · 锁 · 租约读写</text>
+
+  <!-- 2: Redis -->
+  <line x1="464" y1="478" x2="464" y2="520" stroke="#2563eb" stroke-width="1.8" marker-start="url(#arr-blue-start)" marker-end="url(#arr-blue)"/>
+  <rect x="374" y="489" width="180" height="20" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="464" y="502.5" text-anchor="middle" class="f edge-title" fill="#1e40af">路由 · 分布式锁 · 事件流</text>
+
+  <!-- 3: S3 -->
+  <line x1="747" y1="478" x2="747" y2="520" stroke="#d97706" stroke-width="1.8" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber)"/>
+  <rect x="657" y="489" width="180" height="20" rx="5" fill="#fffbeb" stroke="#fde68a" stroke-width="1"/>
+  <text x="747" y="502.5" text-anchor="middle" class="f edge-title" fill="#92400e">模板制品 · 组件仓库读写</text>
+
+  <!-- 4: Data Plane Control -->
+  <line x1="1022" y1="472" x2="1022" y2="520" stroke="#059669" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-green)"/>
+  <rect x="932" y="489" width="180" height="20" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="1022" y="502.5" text-anchor="middle" class="f edge-title" fill="#065f46">缓存失效广播 / 节点调度</text>
+
+  <!-- Band 3 Left: External HA Stateful Infrastructure -->
+  <rect x="28" y="526" width="870" height="236" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <rect x="44" y="536" width="334" height="24" rx="12" fill="#d97706"/>
+  <text x="211" y="552" text-anchor="middle" class="f badge-text">外部高可用有状态基础设施（替换 Chart 内置单副本）</text>
+  <rect x="708" y="537" width="174" height="22" rx="11" fill="#fef3c7" stroke="#fbbf24" stroke-width="1"/>
+  <text x="795" y="551.5" text-anchor="middle" class="f" font-size="10.5" font-weight="700" fill="#92400e">全集群时钟偏差须 &lt; 15s</text>
+
+  <!-- Card 1: HA DB -->
+  <rect x="44" y="572" width="272" height="176" rx="8" fill="#ffffff" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="58" y="594" class="f card-title" fill="#92400e">MySQL / PostgreSQL</text>
+  <rect x="224" y="580" width="80" height="19" rx="5" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="264" y="593" text-anchor="middle" class="f port-text" fill="#b45309">主从 / 集群</text>
+  <text x="58" y="618" class="f card-sub">• 沙箱规格、模板与构建任务</text>
+  <text x="58" y="636" class="f card-sub">• 节点注册、配额与暂停绑定</text>
+  <text x="58" y="654" class="f card-sub">• 模板去重与仓库导入会话锁</text>
+  <text x="58" y="672" class="f card-sub">• 填 host 自动跳过内置 MySQL</text>
+  <rect x="56" y="688" width="248" height="48" rx="6" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="66" y="707" class="f note-sm" font-weight="700">升级提示</text>
+  <text x="66" y="725" class="f note-sm">PG 涉及 ADD COLUMN 须先停旧副本</text>
+
+  <!-- Card 2: HA Redis -->
+  <rect x="328" y="572" width="272" height="176" rx="8" fill="#ffffff" stroke="#60a5fa" stroke-width="1.4"/>
+  <text x="342" y="594" class="f card-title" fill="#1e3a8a">高可用 Redis</text>
+  <rect x="440" y="580" width="148" height="19" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="514" y="593" text-anchor="middle" class="f port-text" fill="#1d4ed8">托管 HA / Sentinel / Cluster</text>
+  <text x="342" y="618" class="f card-sub">• sandbox:proxy:* 路由与超时</text>
+  <text x="342" y="636" class="f card-sub">• sandboxlock 与 route:events</text>
+  <text x="342" y="654" class="f card-sub">• node:endpoint 与 Proxy 注册表</text>
+  <text x="342" y="672" class="f card-sub">• 切主自动刷新并重试重定向</text>
+  <rect x="340" y="688" width="248" height="48" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="350" y="707" class="f" font-size="10.5" font-weight="700" fill="#1e40af">Cluster 约束</text>
+  <text x="350" y="725" class="f" font-size="10.5" fill="#1e40af">强制 db=0 · 需直连每个分片地址</text>
+
+  <!-- Card 3: HA Object Storage -->
+  <rect x="612" y="572" width="270" height="176" rx="8" fill="#ffffff" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="626" y="594" class="f card-title" fill="#92400e">对象存储 S3 / COS</text>
+  <rect x="768" y="580" width="102" height="19" rx="5" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="819" y="593" text-anchor="middle" class="mono port-text" fill="#b45309">minio: false</text>
+  <text x="626" y="618" class="f card-sub">• 模板 rootfs 制品（s3Backed）</text>
+  <text x="626" y="636" class="f card-sub">• CubeOps 多版本组件仓库</text>
+  <text x="626" y="654" class="f card-sub">• S3 Volume 持久化卷数据</text>
+  <text x="626" y="672" class="f card-sub">• 预签名直连，失败回退 Master</text>
+  <rect x="624" y="688" width="246" height="48" rx="6" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="634" y="707" class="f note-sm" font-weight="700">寻址与多副本</text>
+  <text x="634" y="725" class="f note-sm">COS/OBS 显式设 virtual 寻址风格</text>
+
+  <!-- Band 3 Right: Data Plane Interaction -->
+  <rect x="912" y="526" width="220" height="236" rx="12" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.6"/>
+  <rect x="926" y="536" width="112" height="24" rx="12" fill="#0f766e"/>
+  <text x="982" y="552" text-anchor="middle" class="f badge-text">数据面联动</text>
+
+  <rect x="926" y="572" width="192" height="80" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="938" y="593" class="f card-title" fill="#1e3a8a">cube-proxy</text>
+  <rect x="1038" y="580" width="70" height="18" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="1073" y="592.5" text-anchor="middle" class="f port-text" fill="#1d4ed8">&gt;= 2 副本</text>
+  <text x="938" y="616" class="f card-sub">• 接收 /admin 缓存失效</text>
+  <text x="938" y="635" class="f card-sub">• 兜底自然过期 55~65s</text>
+
+  <rect x="926" y="664" width="192" height="84" rx="8" fill="#ffffff" stroke="#14b8a6" stroke-width="1.4"/>
+  <text x="938" y="685" class="f card-title" fill="#115e59">计算节点池</text>
+  <rect x="1038" y="672" width="70" height="18" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="1073" y="684.5" text-anchor="middle" class="mono port-text" fill="#0f766e">Cubelet</text>
+  <text x="938" y="708" class="f card-sub">• gRPC :9999 接收调度</text>
+  <text x="938" y="727" class="f card-sub">• masterclient 多端点容错</text>
+</svg>

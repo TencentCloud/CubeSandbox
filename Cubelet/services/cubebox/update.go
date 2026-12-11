@@ -6,8 +6,10 @@ package cubebox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
+	"strconv"
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
@@ -59,7 +61,7 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		InstanceID:   req.SandboxID,
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
-	log.G(ctx).Errorf("Update:%s", utils.InterfaceToString(req))
+	log.G(ctx).Infof("Update:%s", redactUpdateRequest(req))
 	start := time.Now()
 	defer func() {
 		if !ret.IsSuccessCode(rsp.Ret.RetCode) {
@@ -114,12 +116,43 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 			rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 			return rsp, nil
 		}
+		if errors.Is(err, utils.ErrorKeyNotFound) || errors.Is(err, utils.ErrorBucketNotFound) {
+			switch action {
+			case constants.UpdateActionAttachVolumeStatus:
+				return s.attachVolumeStatus(ctx, req, nil, rsp)
+			case constants.UpdateActionAttachVolume:
+				markHotplugAdmission(rsp, storage.HotplugPrepare{NotStarted: true})
+			}
+		}
 		rsp.Ret.RetMsg = err.Error()
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
 	}
 	rt.CalleeAction = action
 	switch action {
+	case "idle_sync":
+		if s.idle == nil || req.Annotations[idleNodeKey] != s.idle.node {
+			reason := "idle_control_disabled"
+			if s.idle != nil {
+				reason = "node_mismatch"
+			}
+			log.G(ctx).Infof("idle_sync rejected sandbox=%s: %s", req.SandboxID, reason)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = reason
+			return rsp, nil
+		}
+		secs, parseErr := strconv.ParseInt(req.Annotations[idleTimeoutSecondsKey], 10, 64)
+		if parseErr != nil {
+			rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
+			rsp.Ret.RetMsg = "invalid timeout_seconds"
+			return rsp, nil
+		}
+		if err := s.idle.ArmFromSync(sb, req.Annotations[idlePolicyKey], secs); err != nil {
+			log.G(ctx).Infof("idle_sync rejected sandbox=%s: %v", req.SandboxID, err)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = err.Error()
+		}
+		return rsp, nil
 	case constants.UpdateActionAddDevice, constants.UpdateActionRemoveDevice:
 		rsp.Ret.RetMsg = "cloud disk hotplug is not supported in the open source build"
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
@@ -137,6 +170,10 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		return res, err
 	case constants.UpdateActionNetwork:
 		return s.updateNetworkPolicy(ctx, req, sb, rsp)
+	case constants.UpdateActionAttachVolume:
+		return s.attachVolume(ctx, req, sb, rsp)
+	case constants.UpdateActionAttachVolumeStatus:
+		return s.attachVolumeStatus(ctx, req, sb, rsp)
 	case constants.UpdateActionResume:
 		// Resume is Master Create(same sandboxID from pause snap), not Update(resume).
 		rsp.Ret.RetMsg = "pause resume is owned by CubeMaster Create; Update(resume) is not supported"

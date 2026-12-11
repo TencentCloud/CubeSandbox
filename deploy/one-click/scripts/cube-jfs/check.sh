@@ -27,8 +27,8 @@ if [[ -n "${CUBE_JFS_META_PASSWORD:-}" \
   die "do not set both CUBE_JFS_META_PASSWORD and a password in CUBE_JFS_META_URL"
 fi
 
-jfs_image_int_default="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1"
-jfs_image_cn_default="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1"
+jfs_image_int_default="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2"
+jfs_image_cn_default="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2"
 if [[ -n "${CUBE_JFS_IMAGE:-}" ]]; then
   image="${CUBE_JFS_IMAGE}"
 elif [[ "${MIRROR:-}" == "cn" ]]; then
