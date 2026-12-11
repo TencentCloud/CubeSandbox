@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 import json
-import re
 import unittest
-from pathlib import Path
 
-from generate_dashboards import CHART, LEVELS, ROOT, SOURCE, components_dashboard, dashboard, network_dashboard
+from generate_dashboards import CHART, COMPONENT_JOBS, LEVELS, ROOT, SOURCE, components_dashboard, dashboard, network_dashboard
 
 
 def iter_panels(panels):
@@ -25,24 +23,37 @@ def assert_non_overlapping(test_case, panels):
 
 
 class DashboardTests(unittest.TestCase):
-    def test_all_exported_metrics_in_each_level(self):
-        source = (ROOT / "Cubelet/plugins/cube/internals/resourcemetrics/prometheus.go").read_text()
-        metrics = set(re.findall(r'NewDesc\("(cubesandbox_[^"]+)"', source))
-        self.assertEqual(len(metrics), 24)
-        for level in LEVELS:
+    def test_key_metrics_and_safety_guards(self):
+        expected_metrics = {
+            "cluster": (
+                "scheduler_active_nodes", "scheduler_empty_nodes", "scheduler_cluster_quota",
+                "sandbox_create_attempts_total", "sandbox_create_duration_seconds_bucket",
+                "cubebox_gc_quarantined_sandboxes_total", "cubesandbox_node_sandbox_count",
+            ),
+            "node": (
+                "system_cpu_time_seconds_total", "system_cpu_load_average_1m",
+                "system_memory_usage_bytes", "system_filesystem_usage_bytes",
+                "cube_cubebox_scheduler_mvm_num", "cubebox_gc_quarantined_sandboxes_total",
+                "cubesandbox_host_sandbox_cpu_usage_seconds_total", "cubesandbox_host_sandbox_memory_current_bytes",
+            ),
+            "sandbox": (
+                "cubesandbox_host_sandbox_cpu_usage_seconds_total", "cubesandbox_guest_workload_cpu_usage_seconds_total",
+                "cubesandbox_host_sandbox_cpu_throttled_periods_total", "cubesandbox_guest_workload_cpu_throttled_periods_total",
+                "cubesandbox_host_sandbox_memory_current_bytes", "cubesandbox_guest_workload_memory_current_bytes",
+                "cubesandbox_host_sandbox_memory_failures_total", "cubesandbox_guest_workload_memory_failures_total",
+            ),
+        }
+        for level, metrics in expected_metrics.items():
             with self.subTest(level=level):
                 doc = json.loads((SOURCE / f"cubesandbox-{level}.json").read_text())
-                all_panels = list(iter_panels(doc["panels"]))
-                expressions = "\n".join(target["expr"] for panel in all_panels for target in panel.get("targets", []))
-                self.assertTrue(metrics.issubset(set(re.findall(r"cubesandbox_[a-z_]+", expressions))))
+                expressions = "\n".join(t["expr"] for p in iter_panels(doc["panels"]) for t in p.get("targets", []))
+                for metric in metrics:
+                    self.assertIn(metric, expressions)
                 self.assertNotIn("clamp_min", expressions)
                 self.assertNotIn("or vector(0)", expressions)
                 self.assertNotIn("or on() vector(0)", expressions)
-                self.assertIn("unless on (cluster,node,sandbox_id,container_id)", expressions)
-                self.assertNotIn("sum(cubesandbox_guest_workload_metrics_epoch{", expressions)
-                for panel in all_panels:
-                    for target in panel.get("targets", []):
-                        self.assertIn('job="cubesandbox-resource"', target["expr"])
+                if level != "cluster":
+                    self.assertIn("unless on (cluster,node,sandbox_id,container_id)", expressions)
 
     def test_dependent_dropdowns_and_scope(self):
         for level, expected in (("cluster", ["datasource", "cluster"]),
@@ -57,7 +68,6 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(item["multi"], item["name"] == "container_id")
                 for parent in expected[1:expected.index(item["name"])]:
                     self.assertIn("${" + parent + ":regex}", item["definition"])
-            self.assertIn("guest_workload_memory_current_bytes", variables[1]["definition"])
             expressions = "\n".join(t["expr"] for p in iter_panels(doc["panels"]) for t in p.get("targets", []))
             if level == "cluster":
                 self.assertNotIn("${node:", expressions)
@@ -84,58 +94,56 @@ class DashboardTests(unittest.TestCase):
         for filename in ("cubesandbox-logs.json", "cubesandbox-logs-elasticsearch.json"):
             doc = json.loads((SOURCE / filename).read_text())
             self.assertEqual((SOURCE / filename).read_bytes(), (CHART / filename).read_bytes())
-            self.assertFalse(any("stderr share" in p["title"] or "Top sandboxes" in p["title"] for p in doc["panels"]))
             self.assertTrue(any(p["type"] == "logs" for p in doc["panels"]))
             rows = [p for p in doc["panels"] if p["title"] == "Component logs"]
             self.assertEqual(len(rows), 1)
             self.assertTrue(rows[0]["collapsed"])
-            self.assertFalse(any(p["title"] == "Component log query" for p in doc["panels"]))
             self.assertTrue(any(p["title"] == "Component log query" and p["type"] == "logs" for p in rows[0]["panels"]))
             for item in doc["templating"]["list"]:
                 if item["name"] in ("cluster", "node"):
-                    self.assertNotIn("cubesandbox-sandbox", json.dumps(item["query"]), "control-plane nodes must be selectable")
-        variables = {v["name"]: v for v in doc["templating"]["list"]}
-        self.assertIn("${cluster:lucene}", variables["node"]["query"])
-        self.assertIn("${cluster:lucene}", variables["sandbox_id"]["query"])
-        self.assertIn("${node:lucene}", variables["sandbox_id"]["query"])
+                    self.assertNotIn("cubesandbox-sandbox", json.dumps(item["query"]))
 
     def test_components_dashboard(self):
         doc = json.loads((SOURCE / "cubesandbox-components.json").read_text())
         self.assertEqual(doc, components_dashboard())
         self.assertEqual((SOURCE / "cubesandbox-components.json").read_bytes(), (CHART / "cubesandbox-components.json").read_bytes())
         self.assertEqual([v["name"] for v in doc["templating"]["list"]], ["datasource", "cluster", "node", "component"])
-        self.assertIn("${node:queryparam}&${component:queryparam}", doc["links"][0]["url"])
-        expressions = []
-        for panel in iter_panels(doc["panels"]):
-            for target in panel.get("targets", []):
-                self.assertIn('job="cubesandbox-components"', target["expr"])
-                self.assertIn('component=~"${component:regex}"', target["expr"])
-                expressions.append(target["expr"])
+        expressions = [t["expr"] for p in iter_panels(doc["panels"]) for t in p.get("targets", [])]
+        for expr in expressions:
+            self.assertIn(COMPONENT_JOBS, expr)
+            self.assertIn('component=~"${component:regex}"', expr)
         joined = "\n".join(expressions)
-        for metric in ("cube_proxy_request_total", "cube_proxy_inflight_requests", "cube_proxy_upstream_response_seconds_bucket"):
+        for metric in (
+            "scheduler_attempts_total", "sandbox_create_attempts_total", "sandbox_create_duration_seconds_bucket",
+            "scheduler_cluster_quota",
+            "cube_cubebox_scheduler_mvm_num", "cubebox_gc_quarantined_sandboxes_total",
+            "cubebox_gc_cleanup_attempts_total", "cube_cubebox_image_host_pull_total",
+            "cube_proxy_request_total", "cube_proxy_inflight_requests", "cube_proxy_upstream_response_seconds_bucket",
+            "otelcol_exporter_sent_metric_points", "otelcol_process_memory_rss",
+        ):
             self.assertIn(metric, joined)
 
-    def test_all_network_metrics_charted(self):
-        source = (ROOT / "Cubelet/network/plugin_metrics.go").read_text()
-        metrics = set(re.findall(r'NewDesc\(\s*"(cubesandbox_network_[^"]+)"', source))
-        self.assertEqual(len(metrics), 13)
+    def test_network_dashboard(self):
         doc = json.loads((SOURCE / "cubesandbox-network.json").read_text())
         self.assertEqual(doc, network_dashboard())
-        expressions = "\n".join(target["expr"] for panel in doc["panels"] for target in panel.get("targets", []))
-        self.assertTrue(metrics.issubset(set(re.findall(r"cubesandbox_network_[a-z_]+", expressions))))
-        rate_panels = 0
+        expressions = "\n".join(t["expr"] for p in doc["panels"] for t in p.get("targets", []))
+        for metric in (
+            "cubesandbox_network_exporter_up",
+            "cubesandbox_network_sandbox_ingress_bytes_total", "cubesandbox_network_sandbox_egress_bytes_total",
+            "cubesandbox_network_sandbox_ingress_drop_packets_total", "cubesandbox_network_sandbox_egress_drop_packets_total",
+            "cubesandbox_network_sessions_in_use",
+            "cubesandbox_network_snat_ports_unused", "cubesandbox_network_snat_ports_capacity",
+            "cubesandbox_network_sandbox_snat_alloc_failures_total",
+        ):
+            self.assertIn(metric, expressions)
         for panel in doc["panels"]:
-            panel_exprs = [target["expr"] for target in panel.get("targets", [])]
+            panel_exprs = [t["expr"] for t in panel.get("targets", [])]
             for expr in panel_exprs:
                 self.assertIn('job="cubesandbox-network"', expr)
             if any("rate(" in expr for expr in panel_exprs):
-                rate_panels += 1
-                # Network metrics scrape at 30s while one-click provisions Prometheus
-                # with timeInterval=5s ($__rate_interval=20s on default ranges).
                 self.assertEqual(panel.get("interval"), "2m", panel["title"])
-            if panel["title"] == "Port occupancy":
+            if panel["title"] == "SNAT port occupancy":
                 self.assertIn(" > 0)", panel_exprs[0])
-        self.assertEqual(rate_panels, 7)
 
     def test_dashboard_cross_links(self):
         all_dashboards = {

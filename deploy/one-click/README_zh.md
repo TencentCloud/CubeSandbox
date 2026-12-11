@@ -272,10 +272,9 @@ curl -fsSL https://raw.githubusercontent.com/tencentcloud/CubeSandbox/master/dep
 `CUBE_METRICS_OTLP_HTTP_ENDPOINT` / `CUBE_LOGS_OTLP_HTTP_ENDPOINT` /
 `CUBE_LOGS_ES_ENDPOINT` 只配置数据去向，不会独立
 开启监控。本地解压安装请直接修改 `.env` 中的开关；在线管道安装则按上例通过
-`sudo env` 传入。节点 Collector 仅采集 Cubelet 沙箱资源指标、网络指标和
-`/data/cubelet/log/<sandbox-id>/{stdout,stderr}` 中的沙箱标准输出/标准错误日志。
+`sudo env` 传入。开启 `ONE_CLICK_ENABLE_OBSERVABILITY=1` 后默认仅启用指标栈（含沙箱资源与网络指标、Cubelet `/v1/metrics`、宿主机指标、组件 `/metrics`、Prometheus 与 Grafana）；多节点部署时请在控制节点设置 `CUBE_PROMETHEUS_LISTEN_ADDRESS=<控制面内网IP>:9092` 以便计算节点推送指标。
 
-日志后端支持 `CUBE_LOGS_BACKEND=loki|elasticsearch`，默认和后续建议均为 Loki；
+日志采集与内置日志后端默认关闭，按需通过 `CUBE_LOGS_ENABLED=1` 开启（额外加 `CUBE_LOGS_COMPONENTS_ENABLED=1` 开启组件日志）。日志后端支持 `CUBE_LOGS_BACKEND=loki|elasticsearch`，默认和后续建议均为 Loki；
 已有 ES 平台或需要复杂全文检索时可选择 Elasticsearch。安装器一次只启用一个日志
 后端，不默认双写。
 组件版本、Collector 配置、外部后端和运维命令见

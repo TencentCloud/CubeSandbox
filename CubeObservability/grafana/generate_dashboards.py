@@ -10,6 +10,7 @@ CHART = ROOT / "deploy/kubernetes/chart/files/cube-observability/grafana/dashboa
 DS = {"type": "prometheus", "uid": "$datasource"}
 SEEDS = "cubesandbox_node_sandbox_count|cubesandbox_host_sandbox_memory_current_bytes|cubesandbox_guest_workload_memory_current_bytes"
 LEVELS = {"cluster": "Cluster", "node": "Node", "sandbox": "Sandbox"}
+COMPONENT_JOBS = 'job=~"cubesandbox-(components|cubelet|otelcol)"'
 
 
 def variable(name, label, query, multi=False):
@@ -61,7 +62,7 @@ def panel_builder(table_links=None):
         nonlocal y, next_id
         next_id += 1
         width = 24 if full or kind in ("row", "text", "table") else 12
-        h = height if height is not None else (1 if kind == "row" else 5 if kind == "text" else 8)
+        h = height if height is not None else (1 if kind == "row" else 4 if kind == "text" else 8)
         last = panels[-1] if panels else None
         if width == 12 and last and last["gridPos"]["w"] == 12 and last["gridPos"]["x"] == 0:
             x, py = 12, last["gridPos"]["y"]
@@ -103,91 +104,146 @@ def dashboard_document(uid, title, tags, links, variable_list, panels):
             "timepicker": {}, "annotations": {"list": []}, "links": links, "templating": {"list": variable_list}, "panels": panels}
 
 
-def dashboard(level):
-    target_level = "node" if level == "cluster" else "sandbox"
-    url = f'/d/cubesandbox-{target_level}?var-cluster=${{__data.fields.cluster}}&var-node=${{__data.fields.node}}'
-    if target_level == "sandbox":
-        url += '&var-sandbox_id=${__data.fields.sandbox_id}'
-    panels, add = panel_builder([{"matcher": {"id": "byName", "options": "node" if level == "cluster" else "sandbox_id"}, "properties": [{"id": "links", "value": [{"title": "Open details", "url": url}]}]}])
+def standard_links(exclude):
+    links = [{"title": LEVELS[target] + " metrics", "type": "link", "url": f"/d/cubesandbox-{target}",
+              "includeVars": target in LEVELS and exclude in LEVELS, "keepTime": True, "targetBlank": False}
+             for target in LEVELS if target != exclude]
+    if exclude != "components":
+        links.append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components",
+                      "includeVars": False, "keepTime": True, "targetBlank": False})
+    if exclude != "network":
+        links.append({"title": "Network metrics", "type": "link", "url": "/d/cubesandbox-network",
+                      "includeVars": exclude in LEVELS, "keepTime": True, "targetBlank": False})
+    if exclude != "logs":
+        log_url = "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}"
+        if exclude in ("node", "sandbox", "network"):
+            log_url += "&var-node=${node:percentencode}"
+        elif exclude == "components":
+            log_url += "&${node:queryparam}&${component:queryparam}"
+        if exclude == "sandbox":
+            log_url += "&var-sandbox_id=${sandbox_id:percentencode}"
+        links.append({"title": "Logs", "type": "link", "url": log_url,
+                      "includeVars": False, "keepTime": True, "targetBlank": False})
+    return links
 
+
+def guest_rate(metric, level):
     identity = "cluster,node,sandbox_id,container_id"
+    sel = selector(metric, level, guest=True)
+    epoch = selector("cubesandbox_guest_workload_metrics_epoch", level, guest=True)
+    return f'(rate({sel}[$__rate_interval]) unless on ({identity}) (changes({epoch}[$__rate_interval]) > 0))'
 
-    def aggregate(expr, guest=False):
-        if level == "sandbox" and guest:
-            return f"sum by (container_id) ({expr})"
-        return f"sum({expr})"
 
-    def s(metric, guest=False):
-        return selector(metric, level, guest)
+def cluster_dashboard():
+    url = "/d/cubesandbox-node?var-cluster=${__data.fields.cluster}&var-node=${__data.fields.node}"
+    panels, add = panel_builder([{"matcher": {"id": "byName", "options": "node"},
+                                  "properties": [{"id": "links", "value": [{"title": "Open node", "url": url}]}]}])
+    c_scope = 'cluster=~"${cluster:regex}"'
+    m_scope = f'job="cubesandbox-components",component="cube-master",{c_scope}'
+    k_scope = f'job="cubesandbox-cubelet",{c_scope}'
 
-    def rate(metric, guest=False):
-        expr = f"rate({s(metric, guest)}[$__rate_interval])"
-        if guest:
-            expr = f'({expr} unless on ({identity}) (changes({s("cubesandbox_guest_workload_metrics_epoch", True)}[$__rate_interval]) > 0))'
-        return expr
+    add("Cluster overview", kind="row")
+    add("Nodes (active / empty)", [
+        (f"max(scheduler_active_nodes{{{m_scope}}})", "Active nodes"),
+        (f"max(scheduler_empty_nodes{{{m_scope}}})", "Empty nodes")])
+    add("Sandboxes (inventory / sampled)", [
+        (f"sum(max by (cluster,node) ({selector('cubesandbox_node_sandbox_count', 'cluster', node_only=True)}))", "Inventory"),
+        (f"sum(max by (cluster,node) ({selector('cubesandbox_node_sandbox_available_count', 'cluster', node_only=True)}))", "Available samples")])
+    add("Cluster quota (allocated vs capacity)", [
+        (f'max by (resource, type) (scheduler_cluster_quota{{{m_scope}}})', "{{resource}} {{type}}")],
+        description="Scheduler quota in CPU millicores and memory MiB.")
+    add("Sandbox create rate (success / fail)", [
+        (f"sum by (result) (rate(sandbox_create_attempts_total{{{m_scope}}}[$__rate_interval]))", "{{result}}")], "ops")
+    add("Sandbox create latency (p50 / p95)", [
+        (f"histogram_quantile(0.50, sum by (le) (rate(sandbox_create_duration_seconds_bucket{{{m_scope}}}[$__rate_interval])))", "p50"),
+        (f"histogram_quantile(0.95, sum by (le) (rate(sandbox_create_duration_seconds_bucket{{{m_scope}}}[$__rate_interval])))", "p95")], "s")
+    add("GC quarantined sandboxes", [
+        (f"sum(cubebox_gc_quarantined_sandboxes_total{{{k_scope}}})", "Quarantined")],
+        description="Sandboxes whose host resources could not be cleaned up by Cubelet GC.")
+    add("Node drill-down", kind="row")
+    add("Sandbox memory by node", [
+        (f"sum by (cluster, node) ({selector('cubesandbox_host_sandbox_memory_current_bytes', 'cluster')})", "Host memory")],
+        "bytes", "table", full=True)
+    return dashboard_document("cubesandbox-cluster", "CubeSandbox · Cluster Metrics",
+                              ["cubesandbox", "metrics", "cluster"], standard_links("cluster"), variables("cluster"), panels)
 
-    def legend(text, guest=False):
-        return text + (" {{container_id}}" if guest and level == "sandbox" else "")
 
-    about = (f"### {LEVELS[level]} resource metrics\n"
-             "Host Sandbox measures the host cgroup (including runtime); Guest Workload measures the workload inside the sandbox. "
-             "These are sandbox resource totals, **not physical node/cluster capacity**, and must not be added together. "
-             "CPU rates are cores; throttled time is seconds/second. Limits are sums of exported finite limits, not physical capacity. "
-             "No sample is not zero. Guest rates exclude observed epoch-change windows; they are not exact rollback accounting. "
-             "Dropdowns are scoped by cluster → node → sandbox → guest container, and refresh with the selected time range. "
-             "Node inventory counters are node context, not a sandbox running-state count.")
-    add("About", kind="text", description=about)
-    add("Inventory and sample coverage", kind="row")
-    node_count = selector("cubesandbox_node_sandbox_count", level, node_only=True)
-    node_available = selector("cubesandbox_node_sandbox_available_count", level, node_only=True)
-    add("Node context: sandbox inventory / available samples", [(f"sum(max by (cluster,node) ({node_count}))", "Inventory"), (f"sum(max by (cluster,node) ({node_available}))", "Available samples")])
-    add("Host / guest sampled workloads", [(f'count({s("cubesandbox_host_sandbox_memory_current_bytes")})', "Host samples"), (f'count({s("cubesandbox_guest_workload_memory_current_bytes", True)})', "Guest samples")])
-    for guest in (False, True):
-        prefix = "cubesandbox_guest_workload_" if guest else "cubesandbox_host_sandbox_"
-        scope_name = "Guest Workload" if guest else "Host Sandbox"
-        add(scope_name + " · CPU", kind="row")
-        usage = prefix + "cpu_usage_seconds_total"
-        limit = prefix + "cpu_limit_cores"
-        add("CPU usage / exported limit", [(aggregate(rate(usage, guest), guest), legend("Usage", guest)), (aggregate(s(limit, guest), guest), legend("Finite limit", guest))], "cores")
-        match = identity if guest else "cluster,node,sandbox_id"
-        utilization = f'100 * {aggregate(f"({rate(usage, guest)} and on ({match}) ({s(limit, guest)} > 0))", guest)} / {aggregate(f"(({s(limit, guest)} > 0) and on ({match}) {rate(usage, guest)})", guest)}'
-        add("CPU utilization · positive-limit samples only", [(utilization, legend("Utilization", guest))], "percent", description="Usage and denominator include only identities with an exported positive CPU limit.")
-        add("CPU user / system usage", [(aggregate(rate(prefix + "cpu_user_seconds_total", guest), guest), legend("User", guest)), (aggregate(rate(prefix + "cpu_system_seconds_total", guest), guest), legend("System", guest))], "cores")
-        add("CPU throttled time rate", [(aggregate(rate(prefix + "cpu_throttled_seconds_total", guest), guest), legend("Throttled s/s", guest))], "short")
-        periods = aggregate(rate(prefix + "cpu_periods_total", guest), guest)
-        throttled = aggregate(rate(prefix + "cpu_throttled_periods_total", guest), guest)
-        add("CPU scheduling / throttled periods per second", [(periods, legend("Periods/s", guest)), (throttled, legend("Throttled periods/s", guest))], "ops")
-        add("CPU throttled-period ratio", [(f"100 * {throttled} / ({periods} > 0)", legend("Throttled periods", guest))], "percent")
-        add(scope_name + " · Memory", kind="row")
-        current = prefix + "memory_current_bytes"
-        memory_limit = prefix + "memory_limit_bytes"
-        failures = prefix + "memory_failures_total"
-        add("Memory current / exported finite limit", [(aggregate(s(current, guest), guest), legend("Current", guest)), (aggregate(s(memory_limit, guest), guest), legend("Finite limit", guest))], "bytes")
-        memory_utilization = f'100 * {aggregate(f"({s(current, guest)} and on ({match}) ({s(memory_limit, guest)} > 0))", guest)} / {aggregate(f"({s(memory_limit, guest)} > 0)", guest)}'
-        add("Memory utilization · positive-limit samples only", [(memory_utilization, legend("Utilization", guest))], "percent")
-        add("Memory limit failures · observed rate", [(aggregate(rate(failures, guest), guest), legend("Failures/s", guest))], "ops", description="Cgroup memory limit failures are not a count of OOM kills.")
-        add("Exported CPU / memory limit coverage", [(f'count({s(limit, guest)})', "CPU limits"), (f'count({s(memory_limit, guest)})', "Memory limits")], "short")
-        if level != "sandbox":
-            group = "cluster,node" if level == "cluster" else "cluster,node,sandbox_id"
-            add("Workload memory · drill down", [(f'sum by ({group}) ({s(current, guest)})', "Memory")], "bytes", "table", full=True)
-    add("Guest lifecycle · current epoch", kind="row")
-    epoch = s("cubesandbox_guest_workload_metrics_epoch", True)
-    started = s("cubesandbox_guest_workload_metrics_epoch_start_time_seconds", True)
-    add("Current guest epoch generation", [(epoch, "{{node}} / {{sandbox_id}} / {{container_id}}")], "short", "table", description="Generation is an identity-local gauge, never sum generations across workloads.", full=True)
-    add("Guest epoch start time", [(f"1000 * {started}", "{{node}} / {{sandbox_id}} / {{container_id}}")], "dateTimeAsIso", "table", full=True)
-    add("Guest epoch age", [(f"time() - {started}", "{{sandbox_id}} / {{container_id}}")], "s")
-    add("Observed guest epoch changes in selected range", [(aggregate(f"changes({epoch}[$__range])", True), legend("Observed changes", True))], "short", description="Only changes visible in the sampled series; not a total of newly created sandboxes or exact rollback events.")
-    links = [{"title": LEVELS[target] + " metrics", "type": "link", "url": f"/d/cubesandbox-{target}", "includeVars": True, "keepTime": True, "targetBlank": False} for target in LEVELS if target != level]
-    links.append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components", "includeVars": False, "keepTime": True, "targetBlank": False})
-    links.append({"title": "Network metrics", "type": "link", "url": "/d/cubesandbox-network", "includeVars": True, "keepTime": True, "targetBlank": False})
-    log_url = '/d/cubesandbox-logs?var-cluster=${cluster:percentencode}'
-    if level != "cluster":
-        log_url += '&var-node=${node:percentencode}'
-    if level == "sandbox":
-        log_url += '&var-sandbox_id=${sandbox_id:percentencode}'
-    links.append({"title": "Logs", "type": "link", "url": log_url, "includeVars": False, "keepTime": True, "targetBlank": False})
-    return dashboard_document("cubesandbox-" + level, "CubeSandbox · " + LEVELS[level] + " Metrics",
-                              ["cubesandbox", "metrics", level], links, variables(level), panels)
+def node_dashboard():
+    url = "/d/cubesandbox-sandbox?var-cluster=${__data.fields.cluster}&var-node=${__data.fields.node}&var-sandbox_id=${__data.fields.sandbox_id}"
+    panels, add = panel_builder([{"matcher": {"id": "byName", "options": "sandbox_id"},
+                                  "properties": [{"id": "links", "value": [{"title": "Open sandbox", "url": url}]}]}])
+    n_scope = 'cluster=~"${cluster:regex}",node=~"${node:regex}"'
+    k_scope = f'job="cubesandbox-cubelet",{n_scope}'
+
+    add("Host capacity", kind="row")
+    add("Host CPU usage & load", [
+        (f'100 * (1 - avg by (node) (rate(system_cpu_time_seconds_total{{{n_scope},state="idle"}}[$__rate_interval])))', "{{node}} CPU %")],
+        "percent")
+    add("Host load average", [
+        (f"avg by (node) (system_cpu_load_average_1m{{{n_scope}}})", "{{node}} 1m"),
+        (f"avg by (node) (system_cpu_load_average_5m{{{n_scope}}})", "{{node}} 5m"),
+        (f"avg by (node) (system_cpu_load_average_15m{{{n_scope}}})", "{{node}} 15m")])
+    add("Host memory utilization", [
+        (f'100 * sum by (node) (system_memory_usage_bytes{{{n_scope},state="used"}}) / sum by (node) (system_memory_usage_bytes{{{n_scope}}})', "{{node}}")],
+        "percent")
+    add("Host filesystem usage", [
+        (f'100 * sum by (node, mountpoint) (system_filesystem_usage_bytes{{{n_scope},state="used"}}) / (sum by (node, mountpoint) (system_filesystem_usage_bytes{{{n_scope},state=~"used|free"}}) > 0)', "{{node}} {{mountpoint}}")],
+        "percent", description="Mounted host filesystems (e.g. /data in Helm; / and /data in one-click).")
+
+    add("Node sandboxes & health", kind="row")
+    add("MVMs & realtime create/destroy concurrency", [
+        (f"sum by (node) (cube_cubebox_scheduler_mvm_num{{{k_scope}}})", "{{node}} MVMs"),
+        (f"sum by (node) (cube_cubebox_scheduler_mvm_running_num{{{k_scope}}})", "{{node}} running"),
+        (f"sum by (node) (cube_cubebox_scheduler_realtime_create_num{{{k_scope}}})", "{{node}} creating"),
+        (f"sum by (node) (cube_cubebox_scheduler_realtime_destroy_num{{{k_scope}}})", "{{node}} destroying")])
+    add("GC quarantined & memory failures", [
+        (f"sum by (node) (cubebox_gc_quarantined_sandboxes_total{{{k_scope}}})", "{{node}} GC quarantined"),
+        (f"sum(rate({selector('cubesandbox_host_sandbox_memory_failures_total', 'node')}[$__rate_interval]))", "Host mem failures/s"),
+        (f"sum({guest_rate('cubesandbox_guest_workload_memory_failures_total', 'node')})", "Guest mem failures/s")])
+    add("Sandbox CPU usage vs finite limit", [
+        (f"sum(rate({selector('cubesandbox_host_sandbox_cpu_usage_seconds_total', 'node')}[$__rate_interval]))", "Host CPU"),
+        (f"sum({guest_rate('cubesandbox_guest_workload_cpu_usage_seconds_total', 'node')})", "Guest CPU"),
+        (f"sum({selector('cubesandbox_host_sandbox_cpu_limit_cores', 'node')})", "Host finite limit")], "cores")
+    add("Sandbox memory usage vs finite limit", [
+        (f"sum({selector('cubesandbox_host_sandbox_memory_current_bytes', 'node')})", "Host memory"),
+        (f"sum({selector('cubesandbox_guest_workload_memory_current_bytes', 'node', guest=True)})", "Guest memory"),
+        (f"sum({selector('cubesandbox_host_sandbox_memory_limit_bytes', 'node')})", "Host finite limit")], "bytes")
+    add("Sandboxes on node (drill-down)", [
+        (f"sum by (cluster, node, sandbox_id) ({selector('cubesandbox_host_sandbox_memory_current_bytes', 'node')})", "Host memory")],
+        "bytes", "table", full=True)
+    return dashboard_document("cubesandbox-node", "CubeSandbox · Node Metrics",
+                              ["cubesandbox", "metrics", "node"], standard_links("node"), variables("node"), panels)
+
+
+def sandbox_dashboard():
+    panels, add = panel_builder()
+    add("Sandbox resources", kind="row")
+    add("CPU usage vs limit", [
+        (f"sum(rate({selector('cubesandbox_host_sandbox_cpu_usage_seconds_total', 'sandbox')}[$__rate_interval]))", "Host usage"),
+        (f"sum({selector('cubesandbox_host_sandbox_cpu_limit_cores', 'sandbox')})", "Host limit"),
+        (f"sum by (container_id) ({guest_rate('cubesandbox_guest_workload_cpu_usage_seconds_total', 'sandbox')})", "Guest {{container_id}}"),
+        (f"sum by (container_id) ({selector('cubesandbox_guest_workload_cpu_limit_cores', 'sandbox', guest=True)})", "Guest limit {{container_id}}")], "cores")
+    host_periods = f"sum(rate({selector('cubesandbox_host_sandbox_cpu_periods_total', 'sandbox')}[$__rate_interval]))"
+    host_throttled = f"sum(rate({selector('cubesandbox_host_sandbox_cpu_throttled_periods_total', 'sandbox')}[$__rate_interval]))"
+    guest_periods = f"sum by (container_id) ({guest_rate('cubesandbox_guest_workload_cpu_periods_total', 'sandbox')})"
+    guest_throttled = f"sum by (container_id) ({guest_rate('cubesandbox_guest_workload_cpu_throttled_periods_total', 'sandbox')})"
+    add("CPU throttled-period ratio", [
+        (f"100 * {host_throttled} / ({host_periods} > 0)", "Host throttled %"),
+        (f"100 * {guest_throttled} / ({guest_periods} > 0)", "Guest {{container_id}} %")], "percent")
+    add("Memory usage vs limit", [
+        (f"sum({selector('cubesandbox_host_sandbox_memory_current_bytes', 'sandbox')})", "Host current"),
+        (f"sum({selector('cubesandbox_host_sandbox_memory_limit_bytes', 'sandbox')})", "Host limit"),
+        (f"sum by (container_id) ({selector('cubesandbox_guest_workload_memory_current_bytes', 'sandbox', guest=True)})", "Guest {{container_id}}"),
+        (f"sum by (container_id) ({selector('cubesandbox_guest_workload_memory_limit_bytes', 'sandbox', guest=True)})", "Guest limit {{container_id}}")], "bytes")
+    add("Memory limit failures", [
+        (f"sum(rate({selector('cubesandbox_host_sandbox_memory_failures_total', 'sandbox')}[$__rate_interval]))", "Host failures/s"),
+        (f"sum by (container_id) ({guest_rate('cubesandbox_guest_workload_memory_failures_total', 'sandbox')})", "Guest {{container_id}} failures/s")], "ops")
+    return dashboard_document("cubesandbox-sandbox", "CubeSandbox · Sandbox Metrics",
+                              ["cubesandbox", "metrics", "sandbox"], standard_links("sandbox"), variables("sandbox"), panels)
+
+
+def dashboard(level):
+    return {"cluster": cluster_dashboard, "node": node_dashboard, "sandbox": sandbox_dashboard}[level]()
 
 
 def network_dashboard():
@@ -204,55 +260,27 @@ def network_dashboard():
     def nrate(metric):
         return f"sum(rate({nsel(metric, sandbox=True)}[$__rate_interval]))"
 
-    add("About", kind="text", description=(
-        "### CubeSandbox network metrics\n"
-        "Collected from Cubelet `/v1/metrics/network` as `job=\"cubesandbox-network\"`. "
-        "Sandbox series are keyed by `sandbox_ip`, not `sandbox_id`. "
-        "Forwarded traffic and drops are separate counters; do not add SNAT allocation failures to the drop counters. "
-        "SNAT unused/capacity is node-IP-wide physical source-port occupancy, not destination-specific headroom. "
-        "`exporter_up` is one series per source (`sandbox`, `session`, `snat`): 0 means that source was unreadable. "
-        "No sample is not zero."))
-    add("Exporter health", kind="row")
-    add("Source readable", [(f"min by (source) ({nsel('cubesandbox_network_exporter_up')})", "{{source}}")],
-        description="1 means that source was read on the last scrape. A 0 does not zero the other families.")
-    add("Sandbox traffic", kind="row")
-    # Network metrics are scraped every 30s while one-click provisions Prometheus
-    # with timeInterval=5s ($__rate_interval=20s on default ranges). Floor the
-    # panel interval at 2m (4 * 30s) so rate() always spans multiple scrapes.
+    add("Network health & traffic", kind="row")
+    add("Exporter health", [(f"min by (source) ({nsel('cubesandbox_network_exporter_up')})", "{{source}}")],
+        description="1 means that network metric source was readable on the last scrape.")
     add("Forwarded throughput", [
         (f"8 * {nrate('cubesandbox_network_sandbox_ingress_bytes_total')}", "Ingress"),
         (f"8 * {nrate('cubesandbox_network_sandbox_egress_bytes_total')}", "Egress")], "bps", interval="2m")
-    add("Forwarded packets", [
-        (nrate("cubesandbox_network_sandbox_ingress_packets_total"), "Ingress"),
-        (nrate("cubesandbox_network_sandbox_egress_packets_total"), "Egress")], "pps", interval="2m")
     add("Dropped packets", [
         (nrate("cubesandbox_network_sandbox_ingress_drop_packets_total"), "Ingress drops"),
         (nrate("cubesandbox_network_sandbox_egress_drop_packets_total"), "Egress drops")], "pps", interval="2m")
-    add("Dropped bytes", [
-        (f"8 * {nrate('cubesandbox_network_sandbox_ingress_drop_bytes_total')}", "Ingress"),
-        (f"8 * {nrate('cubesandbox_network_sandbox_egress_drop_bytes_total')}", "Egress")], "bps", interval="2m")
     egress_fwd = nrate("cubesandbox_network_sandbox_egress_packets_total")
     egress_drop = nrate("cubesandbox_network_sandbox_egress_drop_packets_total")
     ingress_fwd = nrate("cubesandbox_network_sandbox_ingress_packets_total")
     ingress_drop = nrate("cubesandbox_network_sandbox_ingress_drop_packets_total")
     add("Drop ratio", [
         (f"100 * {ingress_drop} / (({ingress_fwd} + {ingress_drop}) > 0)", "Ingress"),
-        (f"100 * {egress_drop} / (({egress_fwd} + {egress_drop}) > 0)", "Egress")], "percent",
-        description="Drops divided by forwarded plus dropped packets.", interval="2m")
-    add("SNAT allocation failures", [(nrate("cubesandbox_network_sandbox_snat_alloc_failures_total"), "Failures/s")], "ops",
-        description="A reason-specific subset of egress drops. Do not add this rate to the drop rate.", interval="2m")
-    add("Egress throughput by sandbox", [(
-        f"sum by (cluster, node, sandbox_ip) (8 * rate({nsel('cubesandbox_network_sandbox_egress_bytes_total', sandbox=True)}[$__rate_interval]))",
-        "Egress")], "bps", "table", full=True, interval="2m")
-    add("Sessions", kind="row")
-    add("Sessions in use", [(f"sum by (packet_class) ({nsel('cubesandbox_network_sessions_in_use', sandbox=True)})", "{{packet_class}}")],
-        description="Surviving sessions. Classes are snat, l7_proxy, port_mapping, and hairpin.")
-    add("SNAT ports", kind="row")
+        (f"100 * {egress_drop} / (({egress_fwd} + {egress_drop}) > 0)", "Egress")], "percent", interval="2m")
+    add("Sessions in use", [(f"sum by (packet_class) ({nsel('cubesandbox_network_sessions_in_use', sandbox=True)})", "{{packet_class}}")])
     unused = nsel("cubesandbox_network_snat_ports_unused", snat=True)
     capacity = nsel("cubesandbox_network_snat_ports_capacity", snat=True)
-    add("Unused ports / capacity", [(unused, "{{node}} {{snat_ip}} unused"), (capacity, "{{node}} {{snat_ip}} capacity")])
-    add("Port occupancy", [(f"100 * (1 - {unused} / ({capacity} > 0))", "{{node}} {{snat_ip}}")], "percent",
-        description="Node-IP-wide physical source-port occupancy. One port number can be reused for different destinations. Alert on allocation failures.")
+    add("SNAT port occupancy", [(f"100 * (1 - {unused} / ({capacity} > 0))", "{{node}} {{snat_ip}}")], "percent")
+    add("SNAT allocation failures", [(nrate("cubesandbox_network_sandbox_snat_alloc_failures_total"), "Failures/s")], "ops", interval="2m")
     variable_list = [
         datasource_variable(),
         variable("cluster", "Cluster", 'label_values(cubesandbox_network_exporter_up{job="cubesandbox-network"}, cluster)'),
@@ -260,67 +288,76 @@ def network_dashboard():
         variable("sandbox_ip", "Sandbox IP", 'label_values(cubesandbox_network_sandbox_egress_bytes_total{job="cubesandbox-network",cluster=~"${cluster:regex}",node=~"${node:regex}"}, sandbox_ip)', True),
         variable("snat_ip", "SNAT IP", 'label_values(cubesandbox_network_snat_ports_capacity{job="cubesandbox-network",cluster=~"${cluster:regex}",node=~"${node:regex}"}, snat_ip)', True),
     ]
-    links = [{"title": LEVELS[level] + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}",
-              "includeVars": True, "keepTime": True, "targetBlank": False} for level in LEVELS]
-    links.append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components",
-                  "includeVars": False, "keepTime": True, "targetBlank": False})
-    links.append({"title": "Logs", "type": "link",
-                  "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&var-node=${node:percentencode}",
-                  "includeVars": False, "keepTime": True, "targetBlank": False})
     return dashboard_document("cubesandbox-network", "CubeSandbox · Network Metrics",
-                              ["cubesandbox", "metrics", "network"], links, variable_list, panels)
-
-
-COMPONENT_JOB = 'job="cubesandbox-components"'
+                              ["cubesandbox", "metrics", "network"], standard_links("network"), variable_list, panels)
 
 
 def components_dashboard():
-    scope = f'{COMPONENT_JOB},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}",component=~"${{component:regex}}"'
+    scope = f'{COMPONENT_JOBS},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}",component=~"${{component:regex}}"'
     templating = [datasource_variable(),
-                  variable("cluster", "Cluster", f"label_values(up{{{COMPONENT_JOB}}}, cluster)"),
-                  variable("node", "Node", f'label_values(up{{{COMPONENT_JOB},cluster=~"${{cluster:regex}}"}}, node)', True),
-                  variable("component", "Component", f'label_values(up{{{COMPONENT_JOB},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}"}}, component)', True)]
+                  variable("cluster", "Cluster", f"label_values(up{{{COMPONENT_JOBS}}}, cluster)"),
+                  variable("node", "Node", f'label_values(up{{{COMPONENT_JOBS},cluster=~"${{cluster:regex}}"}}, node)', True),
+                  variable("component", "Component", f'label_values(up{{{COMPONENT_JOBS},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}"}}, component)', True)]
     legend = "{{component}} {{node}} {{instance}}"
     panels, add = panel_builder()
-    add("About", kind="text", height=4,
-        description="### Component metrics\nMetrics of CubeSandbox components that serve `/metrics` "
-                    "(scrape job `cubesandbox-components`). Go process panels (`process_*`, `go_*`) apply to "
-                    "Go components such as CubeMaster and CubeTemplateCenter; CubeProxy (OpenResty/Lua) "
-                    "exposes request, in-flight, and upstream latency series (`cube_proxy_*`) shown in the "
-                    "CubeProxy row below when `cubeProxy.metrics` is enabled. Component logs are in the Logs "
-                    "dashboard under Component logs.")
-    add("Overview & Go process metrics", kind="row")
+
+    add("Component health & process resources", kind="row")
     status = add("Scrape status (1 = up)", [(f"up{{{scope}}}", legend)], "short", "table", height=6)
     status["transformations"] = [{"id": "organize", "options": {
         "excludeByName": {name: True for name in ("Time", "__name__", "job", "cubesandbox_cluster_id", "host_name", "service_instance_id", "service_name")},
         "renameByName": {"Value": "up"}}}]
-    add("Targets up", [(f"sum by (component) (up{{{scope}}})", "{{component}}")])
-    add("CPU usage (Go processes)", [(f"rate(process_cpu_seconds_total{{{scope}}}[$__rate_interval])", legend)], "cores")
-    add("Resident memory (Go processes)", [(f"process_resident_memory_bytes{{{scope}}}", legend)], "bytes")
-    add("Goroutines (Go processes)", [(f"go_goroutines{{{scope}}}", legend)])
-    add("Open file descriptors (Go processes)", [(f"process_open_fds{{{scope}}}", legend)])
-    add("Uptime (Go processes)", [(f"time() - process_start_time_seconds{{{scope}}}", legend)], "s")
-    add("CubeProxy request metrics", kind="row")
+    add("Process CPU usage", [(f"rate(process_cpu_seconds_total{{{scope}}}[$__rate_interval])", legend)], "cores")
+    add("Process resident memory", [(f"process_resident_memory_bytes{{{scope}}}", legend)], "bytes")
+    add("Open file descriptors", [(f"process_open_fds{{{scope}}}", legend)])
+
+    add("CubeMaster", kind="row")
+    add("Scheduler attempts", [
+        (f"sum by (result, reason) (rate(scheduler_attempts_total{{{scope}}}[$__rate_interval]))", "{{result}} {{reason}}")], "ops")
+    add("Sandbox create attempts", [
+        (f"sum by (result) (rate(sandbox_create_attempts_total{{{scope}}}[$__rate_interval]))", "{{result}}")], "ops")
+    add("Sandbox create latency (p50 / p95)", [
+        (f"histogram_quantile(0.50, sum by (le) (rate(sandbox_create_duration_seconds_bucket{{{scope}}}[$__rate_interval])))", "p50"),
+        (f"histogram_quantile(0.95, sum by (le) (rate(sandbox_create_duration_seconds_bucket{{{scope}}}[$__rate_interval])))", "p95")], "s")
+    add("Cluster quota (allocated vs capacity)", [
+        (f"max by (resource, type) (scheduler_cluster_quota{{{scope}}})", "{{resource}} {{type}}")])
+
+    add("Cubelet", kind="row")
+    add("MVMs & realtime create/destroy", [
+        (f"sum by (node) (cube_cubebox_scheduler_mvm_num{{{scope}}})", "{{node}} MVMs"),
+        (f"sum by (node) (cube_cubebox_scheduler_mvm_running_num{{{scope}}})", "{{node}} running"),
+        (f"sum by (node) (cube_cubebox_scheduler_realtime_create_num{{{scope}}})", "{{node}} creating"),
+        (f"sum by (node) (cube_cubebox_scheduler_realtime_destroy_num{{{scope}}})", "{{node}} destroying")])
+    add("GC quarantined sandboxes", [
+        (f"sum by (node) (cubebox_gc_quarantined_sandboxes_total{{{scope}}})", "{{node}}")])
+    add("GC cleanup attempts", [
+        (f"sum by (outcome) (rate(cubebox_gc_cleanup_attempts_total{{{scope}}}[$__rate_interval]))", "{{outcome}}")], "ops")
+    add("Image pulls (rate & in-progress)", [
+        (f"sum by (status) (rate(cube_cubebox_image_host_pull_total{{{scope}}}[$__rate_interval]))", "pull {{status}}/s"),
+        (f"sum(cube_cubebox_image_host_in_progress_pulls_total{{{scope}}})", "in-progress")])
+
+    add("CubeProxy", kind="row")
     add("CubeProxy request rate",
         [(f"sum by (route, method, result) (rate(cube_proxy_request_total{{{scope}}}[$__rate_interval]))", "{{route}} {{method}} {{result}}")],
-        "reqps",
-        description="Populated when CubeProxy metrics scraping is enabled (`CUBE_PROXY_METRICS_ENABLE=1` in one-click or `cubeProxy.metrics.enabled=true` with a non-loopback `cubeProxy.metrics.listen` in Helm).")
+        "reqps")
     add("CubeProxy error rate",
         [(f'sum by (route, method) (rate(cube_proxy_request_total{{{scope},result="fail"}}[$__rate_interval]))', "{{route}} {{method}}")],
         "reqps")
     add("CubeProxy in-flight requests",
-        [(f"sum by (route) (cube_proxy_inflight_requests{{{scope}}})", "{{route}}")],
-        "short")
+        [(f"sum by (route) (cube_proxy_inflight_requests{{{scope}}})", "{{route}}")])
     add("CubeProxy upstream response latency",
         [(f"histogram_quantile(0.50, sum by (le, route) (rate(cube_proxy_upstream_response_seconds_bucket{{{scope}}}[$__rate_interval])))", "p50 {{route}}"),
          (f"histogram_quantile(0.95, sum by (le, route) (rate(cube_proxy_upstream_response_seconds_bucket{{{scope}}}[$__rate_interval])))", "p95 {{route}}")],
         "s")
-    links = [{"title": "Component logs", "type": "link", "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&${node:queryparam}&${component:queryparam}",
-              "includeVars": False, "keepTime": True, "targetBlank": False}]
-    links += [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
-    links.append({"title": "Network metrics", "type": "link", "url": "/d/cubesandbox-network", "includeVars": False, "keepTime": True, "targetBlank": False})
+
+    add("OTel Collector", kind="row")
+    add("Exported & failed metric points", [
+        (f'sum by (exporter) (rate({{__name__=~"otelcol_exporter_sent_metric_points(_total)?",{scope}}}[$__rate_interval]))', "sent {{exporter}}"),
+        (f'sum by (exporter) (rate({{__name__=~"otelcol_exporter_send_failed_metric_points(_total)?",{scope}}}[$__rate_interval]))', "failed {{exporter}}")], "ops")
+    add("Collector RSS memory", [
+        (f'{{__name__=~"otelcol_process_memory_rss(_bytes)?",{scope}}}', "{{node}} {{instance}}")], "bytes")
+
     return dashboard_document("cubesandbox-components", "CubeSandbox · Component Metrics",
-                              ["cubesandbox", "metrics", "components"], links, templating, panels)
+                              ["cubesandbox", "metrics", "components"], standard_links("components"), templating, panels)
 
 
 COMPONENT_LOG_ROW = "Component logs"
@@ -378,11 +415,7 @@ def simplify_logs(document, elasticsearch):
                     child["gridPos"].update(x=12 * (i % 2), y=cy, w=12)
                     if i % 2 == 1:
                         cy += child["gridPos"]["h"]
-    document["links"] = [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
-    document["links"].append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components", "includeVars": False, "keepTime": True, "targetBlank": False})
-    document["links"].append({"title": "Network metrics", "type": "link", "url": "/d/cubesandbox-network", "includeVars": False, "keepTime": True, "targetBlank": False})
-    # Cluster and node come from every CubeSandbox stream, so nodes that run
-    # only control-plane components are selectable too.
+    document["links"] = standard_links("logs")
     for item in document["templating"]["list"]:
         if item["name"] not in ("cluster", "node", "sandbox_id"):
             continue

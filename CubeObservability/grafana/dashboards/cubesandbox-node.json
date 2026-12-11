@@ -127,43 +127,27 @@
   "panels": [
     {
       "id": 1,
-      "title": "About",
-      "type": "text",
-      "gridPos": {
-        "h": 5,
-        "w": 24,
-        "x": 0,
-        "y": 0
-      },
-      "description": "### Node resource metrics\nHost Sandbox measures the host cgroup (including runtime); Guest Workload measures the workload inside the sandbox. These are sandbox resource totals, **not physical node/cluster capacity**, and must not be added together. CPU rates are cores; throttled time is seconds/second. Limits are sums of exported finite limits, not physical capacity. No sample is not zero. Guest rates exclude observed epoch-change windows; they are not exact rollback accounting. Dropdowns are scoped by cluster → node → sandbox → guest container, and refresh with the selected time range. Node inventory counters are node context, not a sandbox running-state count.",
-      "options": {
-        "mode": "markdown",
-        "content": "### Node resource metrics\nHost Sandbox measures the host cgroup (including runtime); Guest Workload measures the workload inside the sandbox. These are sandbox resource totals, **not physical node/cluster capacity**, and must not be added together. CPU rates are cores; throttled time is seconds/second. Limits are sums of exported finite limits, not physical capacity. No sample is not zero. Guest rates exclude observed epoch-change windows; they are not exact rollback accounting. Dropdowns are scoped by cluster → node → sandbox → guest container, and refresh with the selected time range. Node inventory counters are node context, not a sandbox running-state count."
-      }
-    },
-    {
-      "id": 2,
-      "title": "Inventory and sample coverage",
+      "title": "Host capacity",
       "type": "row",
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 5
+        "y": 0
       },
       "description": "",
       "collapsed": false,
       "panels": []
     },
     {
-      "id": 3,
-      "title": "Node context: sandbox inventory / available samples",
+      "id": 2,
+      "title": "Host CPU usage & load",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 6
+        "y": 1
       },
       "description": "",
       "datasource": {
@@ -173,16 +157,73 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(max by (cluster,node) (cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}))",
-          "legendFormat": "Inventory",
+          "expr": "100 * (1 - avg by (node) (rate(system_cpu_time_seconds_total{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",state=\"idle\"}[$__rate_interval])))",
+          "legendFormat": "{{node}} CPU %",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Host load average",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 1
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "avg by (node) (system_cpu_load_average_1m{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "{{node}} 1m",
           "range": true,
           "instant": false,
           "format": "time_series"
         },
         {
           "refId": "B",
-          "expr": "sum(max by (cluster,node) (cubesandbox_node_sandbox_available_count{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}))",
-          "legendFormat": "Available samples",
+          "expr": "avg by (node) (system_cpu_load_average_5m{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "{{node}} 5m",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "avg by (node) (system_cpu_load_average_15m{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "{{node}} 15m",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -214,13 +255,13 @@
     },
     {
       "id": 4,
-      "title": "Host / guest sampled workloads",
+      "title": "Host memory utilization",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 6
+        "x": 0,
+        "y": 9
       },
       "description": "",
       "datasource": {
@@ -230,16 +271,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "count(cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Host samples",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "count(cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Guest samples",
+          "expr": "100 * sum by (node) (system_memory_usage_bytes{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",state=\"used\"}) / sum by (node) (system_memory_usage_bytes{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "{{node}}",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -247,7 +280,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "percent",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"
@@ -271,29 +304,15 @@
     },
     {
       "id": 5,
-      "title": "Host Sandbox · CPU",
-      "type": "row",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 14
-      },
-      "description": "",
-      "collapsed": false,
-      "panels": []
-    },
-    {
-      "id": 6,
-      "title": "CPU usage / exported limit",
+      "title": "Host filesystem usage",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
-        "y": 15
+        "x": 12,
+        "y": 9
       },
-      "description": "",
+      "description": "Mounted host filesystems (e.g. /data in Helm; / and /data in one-click).",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -301,16 +320,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(cubesandbox_host_sandbox_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]))",
-          "legendFormat": "Usage",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "sum(cubesandbox_host_sandbox_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Finite limit",
+          "expr": "100 * sum by (node, mountpoint) (system_filesystem_usage_bytes{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",state=\"used\"}) / (sum by (node, mountpoint) (system_filesystem_usage_bytes{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",state=~\"used|free\"}) > 0)",
+          "legendFormat": "{{node}} {{mountpoint}}",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -318,7 +329,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "cores",
+          "unit": "percent",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"
@@ -341,16 +352,30 @@
       }
     },
     {
+      "id": 6,
+      "title": "Node sandboxes & health",
+      "type": "row",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 17
+      },
+      "description": "",
+      "collapsed": false,
+      "panels": []
+    },
+    {
       "id": 7,
-      "title": "CPU utilization · positive-limit samples only",
+      "title": "MVMs & realtime create/destroy concurrency",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 15
+        "x": 0,
+        "y": 18
       },
-      "description": "Usage and denominator include only identities with an exported positive CPU limit.",
+      "description": "",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -358,8 +383,32 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * sum((rate(cubesandbox_host_sandbox_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) and on (cluster,node,sandbox_id) (cubesandbox_host_sandbox_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"} > 0))) / sum(((cubesandbox_host_sandbox_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"} > 0) and on (cluster,node,sandbox_id) rate(cubesandbox_host_sandbox_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval])))",
-          "legendFormat": "Utilization",
+          "expr": "sum by (node) (cube_cubebox_scheduler_mvm_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "{{node}} MVMs",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (node) (cube_cubebox_scheduler_mvm_running_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "{{node}} running",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (node) (cube_cubebox_scheduler_realtime_create_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "{{node}} creating",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "D",
+          "expr": "sum by (node) (cube_cubebox_scheduler_realtime_destroy_num{job=\"cubesandbox-cubelet\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "{{node}} destroying",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -367,7 +416,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percent",
+          "unit": "short",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"
@@ -391,13 +440,13 @@
     },
     {
       "id": 8,
-      "title": "CPU user / system usage",
+      "title": "GC quarantined & memory failures",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
-        "y": 23
+        "x": 12,
+        "y": 18
       },
       "description": "",
       "datasource": {
@@ -407,16 +456,24 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(cubesandbox_host_sandbox_cpu_user_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]))",
-          "legendFormat": "User",
+          "expr": "sum by (node) (cubebox_gc_quarantined_sandboxes_total{job=\"cubesandbox-cubelet\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "{{node}} GC quarantined",
           "range": true,
           "instant": false,
           "format": "time_series"
         },
         {
           "refId": "B",
-          "expr": "sum(rate(cubesandbox_host_sandbox_cpu_system_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]))",
-          "legendFormat": "System",
+          "expr": "sum(rate(cubesandbox_host_sandbox_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]))",
+          "legendFormat": "Host mem failures/s",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum((rate(cubesandbox_guest_workload_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)))",
+          "legendFormat": "Guest mem failures/s",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -424,7 +481,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "cores",
+          "unit": "short",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"
@@ -448,13 +505,13 @@
     },
     {
       "id": 9,
-      "title": "CPU throttled time rate",
+      "title": "Sandbox CPU usage vs finite limit",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 23
+        "x": 0,
+        "y": 26
       },
       "description": "",
       "datasource": {
@@ -464,8 +521,24 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(cubesandbox_host_sandbox_cpu_throttled_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]))",
-          "legendFormat": "Throttled s/s",
+          "expr": "sum(rate(cubesandbox_host_sandbox_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]))",
+          "legendFormat": "Host CPU",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum((rate(cubesandbox_guest_workload_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)))",
+          "legendFormat": "Guest CPU",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(cubesandbox_host_sandbox_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "Host finite limit",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -473,7 +546,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "cores",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"
@@ -497,13 +570,13 @@
     },
     {
       "id": 10,
-      "title": "CPU scheduling / throttled periods per second",
+      "title": "Sandbox memory usage vs finite limit",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
-        "y": 31
+        "x": 12,
+        "y": 26
       },
       "description": "",
       "datasource": {
@@ -513,16 +586,24 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(cubesandbox_host_sandbox_cpu_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]))",
-          "legendFormat": "Periods/s",
+          "expr": "sum(cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "Host memory",
           "range": true,
           "instant": false,
           "format": "time_series"
         },
         {
           "refId": "B",
-          "expr": "sum(rate(cubesandbox_host_sandbox_cpu_throttled_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]))",
-          "legendFormat": "Throttled periods/s",
+          "expr": "sum(cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "Guest memory",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "Host finite limit",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -530,7 +611,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "ops",
+          "unit": "bytes",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"
@@ -554,288 +635,13 @@
     },
     {
       "id": 11,
-      "title": "CPU throttled-period ratio",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 31
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "100 * sum(rate(cubesandbox_host_sandbox_cpu_throttled_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval])) / (sum(rate(cubesandbox_host_sandbox_cpu_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Throttled periods",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percent",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 12,
-      "title": "Host Sandbox · Memory",
-      "type": "row",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 39
-      },
-      "description": "",
-      "collapsed": false,
-      "panels": []
-    },
-    {
-      "id": 13,
-      "title": "Memory current / exported finite limit",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 40
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum(cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Current",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "sum(cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Finite limit",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 14,
-      "title": "Memory utilization · positive-limit samples only",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 40
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "100 * sum((cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"} and on (cluster,node,sandbox_id) (cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"} > 0))) / sum((cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"} > 0))",
-          "legendFormat": "Utilization",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percent",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 15,
-      "title": "Memory limit failures · observed rate",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 48
-      },
-      "description": "Cgroup memory limit failures are not a count of OOM kills.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum(rate(cubesandbox_host_sandbox_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]))",
-          "legendFormat": "Failures/s",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 16,
-      "title": "Exported CPU / memory limit coverage",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 48
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "count(cubesandbox_host_sandbox_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "CPU limits",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "count(cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Memory limits",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 17,
-      "title": "Workload memory · drill down",
+      "title": "Sandboxes on node (drill-down)",
       "type": "table",
       "gridPos": {
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 56
+        "y": 34
       },
       "description": "",
       "datasource": {
@@ -845,8 +651,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (cluster,node,sandbox_id) (cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Memory",
+          "expr": "sum by (cluster, node, sandbox_id) (cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "legendFormat": "Host memory",
           "range": false,
           "instant": true,
           "format": "table"
@@ -871,7 +677,7 @@
                 "id": "links",
                 "value": [
                   {
-                    "title": "Open details",
+                    "title": "Open sandbox",
                     "url": "/d/cubesandbox-sandbox?var-cluster=${__data.fields.cluster}&var-node=${__data.fields.node}&var-sandbox_id=${__data.fields.sandbox_id}"
                   }
                 ]
@@ -883,850 +689,6 @@
       "options": {
         "showHeader": true,
         "cellHeight": "sm"
-      }
-    },
-    {
-      "id": 18,
-      "title": "Guest Workload · CPU",
-      "type": "row",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 64
-      },
-      "description": "",
-      "collapsed": false,
-      "panels": []
-    },
-    {
-      "id": 19,
-      "title": "CPU usage / exported limit",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 65
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum((rate(cubesandbox_guest_workload_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)))",
-          "legendFormat": "Usage",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "sum(cubesandbox_guest_workload_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Finite limit",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "cores",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 20,
-      "title": "CPU utilization · positive-limit samples only",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 65
-      },
-      "description": "Usage and denominator include only identities with an exported positive CPU limit.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "100 * sum(((rate(cubesandbox_guest_workload_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)) and on (cluster,node,sandbox_id,container_id) (cubesandbox_guest_workload_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"} > 0))) / sum(((cubesandbox_guest_workload_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"} > 0) and on (cluster,node,sandbox_id,container_id) (rate(cubesandbox_guest_workload_cpu_usage_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0))))",
-          "legendFormat": "Utilization",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percent",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 21,
-      "title": "CPU user / system usage",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 73
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum((rate(cubesandbox_guest_workload_cpu_user_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)))",
-          "legendFormat": "User",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "sum((rate(cubesandbox_guest_workload_cpu_system_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)))",
-          "legendFormat": "System",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "cores",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 22,
-      "title": "CPU throttled time rate",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 73
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum((rate(cubesandbox_guest_workload_cpu_throttled_seconds_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)))",
-          "legendFormat": "Throttled s/s",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 23,
-      "title": "CPU scheduling / throttled periods per second",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 81
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum((rate(cubesandbox_guest_workload_cpu_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)))",
-          "legendFormat": "Periods/s",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "sum((rate(cubesandbox_guest_workload_cpu_throttled_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)))",
-          "legendFormat": "Throttled periods/s",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 24,
-      "title": "CPU throttled-period ratio",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 81
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "100 * sum((rate(cubesandbox_guest_workload_cpu_throttled_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0))) / (sum((rate(cubesandbox_guest_workload_cpu_periods_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0))) > 0)",
-          "legendFormat": "Throttled periods",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percent",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 25,
-      "title": "Guest Workload · Memory",
-      "type": "row",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 89
-      },
-      "description": "",
-      "collapsed": false,
-      "panels": []
-    },
-    {
-      "id": 26,
-      "title": "Memory current / exported finite limit",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 90
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum(cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Current",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "sum(cubesandbox_guest_workload_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Finite limit",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 27,
-      "title": "Memory utilization · positive-limit samples only",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 90
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "100 * sum((cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"} and on (cluster,node,sandbox_id,container_id) (cubesandbox_guest_workload_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"} > 0))) / sum((cubesandbox_guest_workload_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"} > 0))",
-          "legendFormat": "Utilization",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percent",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 28,
-      "title": "Memory limit failures · observed rate",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 98
-      },
-      "description": "Cgroup memory limit failures are not a count of OOM kills.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum((rate(cubesandbox_guest_workload_memory_failures_total{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) unless on (cluster,node,sandbox_id,container_id) (changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__rate_interval]) > 0)))",
-          "legendFormat": "Failures/s",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 29,
-      "title": "Exported CPU / memory limit coverage",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 98
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "count(cubesandbox_guest_workload_cpu_limit_cores{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "CPU limits",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "count(cubesandbox_guest_workload_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Memory limits",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 30,
-      "title": "Workload memory · drill down",
-      "type": "table",
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 106
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum by (cluster,node,sandbox_id) (cubesandbox_guest_workload_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
-          "legendFormat": "Memory",
-          "range": false,
-          "instant": true,
-          "format": "table"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "sandbox_id"
-            },
-            "properties": [
-              {
-                "id": "links",
-                "value": [
-                  {
-                    "title": "Open details",
-                    "url": "/d/cubesandbox-sandbox?var-cluster=${__data.fields.cluster}&var-node=${__data.fields.node}&var-sandbox_id=${__data.fields.sandbox_id}"
-                  }
-                ]
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "showHeader": true,
-        "cellHeight": "sm"
-      }
-    },
-    {
-      "id": 31,
-      "title": "Guest lifecycle · current epoch",
-      "type": "row",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 114
-      },
-      "description": "",
-      "collapsed": false,
-      "panels": []
-    },
-    {
-      "id": 32,
-      "title": "Current guest epoch generation",
-      "type": "table",
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 115
-      },
-      "description": "Generation is an identity-local gauge, never sum generations across workloads.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}",
-          "legendFormat": "{{node}} / {{sandbox_id}} / {{container_id}}",
-          "range": false,
-          "instant": true,
-          "format": "table"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "sandbox_id"
-            },
-            "properties": [
-              {
-                "id": "links",
-                "value": [
-                  {
-                    "title": "Open details",
-                    "url": "/d/cubesandbox-sandbox?var-cluster=${__data.fields.cluster}&var-node=${__data.fields.node}&var-sandbox_id=${__data.fields.sandbox_id}"
-                  }
-                ]
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "showHeader": true,
-        "cellHeight": "sm"
-      }
-    },
-    {
-      "id": 33,
-      "title": "Guest epoch start time",
-      "type": "table",
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 123
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "1000 * cubesandbox_guest_workload_metrics_epoch_start_time_seconds{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}",
-          "legendFormat": "{{node}} / {{sandbox_id}} / {{container_id}}",
-          "range": false,
-          "instant": true,
-          "format": "table"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "dateTimeAsIso",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "sandbox_id"
-            },
-            "properties": [
-              {
-                "id": "links",
-                "value": [
-                  {
-                    "title": "Open details",
-                    "url": "/d/cubesandbox-sandbox?var-cluster=${__data.fields.cluster}&var-node=${__data.fields.node}&var-sandbox_id=${__data.fields.sandbox_id}"
-                  }
-                ]
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "showHeader": true,
-        "cellHeight": "sm"
-      }
-    },
-    {
-      "id": 34,
-      "title": "Guest epoch age",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 131
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "time() - cubesandbox_guest_workload_metrics_epoch_start_time_seconds{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}",
-          "legendFormat": "{{sandbox_id}} / {{container_id}}",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 35,
-      "title": "Observed guest epoch changes in selected range",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 131
-      },
-      "description": "Only changes visible in the sampled series; not a total of newly created sandboxes or exact rollback events.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum(changes(cubesandbox_guest_workload_metrics_epoch{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}[$__range]))",
-          "legendFormat": "Observed changes",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
       }
     }
   ]

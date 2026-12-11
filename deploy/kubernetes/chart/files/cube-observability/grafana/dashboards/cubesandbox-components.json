@@ -23,14 +23,6 @@
   },
   "links": [
     {
-      "title": "Component logs",
-      "type": "link",
-      "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&${node:queryparam}&${component:queryparam}",
-      "includeVars": false,
-      "keepTime": true,
-      "targetBlank": false
-    },
-    {
       "title": "Cluster metrics",
       "type": "link",
       "url": "/d/cubesandbox-cluster",
@@ -61,6 +53,14 @@
       "includeVars": false,
       "keepTime": true,
       "targetBlank": false
+    },
+    {
+      "title": "Logs",
+      "type": "link",
+      "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&${node:queryparam}&${component:queryparam}",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
     }
   ],
   "templating": {
@@ -87,10 +87,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values(up{job=\"cubesandbox-components\"}, cluster)",
+          "query": "label_values(up{job=~\"cubesandbox-(components|cubelet|otelcol)\"}, cluster)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values(up{job=\"cubesandbox-components\"}, cluster)",
+        "definition": "label_values(up{job=~\"cubesandbox-(components|cubelet|otelcol)\"}, cluster)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -109,10 +109,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values(up{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\"}, node)",
+          "query": "label_values(up{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\"}, node)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values(up{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\"}, node)",
+        "definition": "label_values(up{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\"}, node)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -135,10 +135,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values(up{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}, component)",
+          "query": "label_values(up{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}, component)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values(up{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}, component)",
+        "definition": "label_values(up{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}, component)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -157,43 +157,27 @@
   "panels": [
     {
       "id": 1,
-      "title": "About",
-      "type": "text",
-      "gridPos": {
-        "h": 4,
-        "w": 24,
-        "x": 0,
-        "y": 0
-      },
-      "description": "### Component metrics\nMetrics of CubeSandbox components that serve `/metrics` (scrape job `cubesandbox-components`). Go process panels (`process_*`, `go_*`) apply to Go components such as CubeMaster and CubeTemplateCenter; CubeProxy (OpenResty/Lua) exposes request, in-flight, and upstream latency series (`cube_proxy_*`) shown in the CubeProxy row below when `cubeProxy.metrics` is enabled. Component logs are in the Logs dashboard under Component logs.",
-      "options": {
-        "mode": "markdown",
-        "content": "### Component metrics\nMetrics of CubeSandbox components that serve `/metrics` (scrape job `cubesandbox-components`). Go process panels (`process_*`, `go_*`) apply to Go components such as CubeMaster and CubeTemplateCenter; CubeProxy (OpenResty/Lua) exposes request, in-flight, and upstream latency series (`cube_proxy_*`) shown in the CubeProxy row below when `cubeProxy.metrics` is enabled. Component logs are in the Logs dashboard under Component logs."
-      }
-    },
-    {
-      "id": 2,
-      "title": "Overview & Go process metrics",
+      "title": "Component health & process resources",
       "type": "row",
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 4
+        "y": 0
       },
       "description": "",
       "collapsed": false,
       "panels": []
     },
     {
-      "id": 3,
+      "id": 2,
       "title": "Scrape status (1 = up)",
       "type": "table",
       "gridPos": {
         "h": 6,
         "w": 24,
         "x": 0,
-        "y": 5
+        "y": 1
       },
       "description": "",
       "datasource": {
@@ -203,7 +187,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "up{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}",
+          "expr": "up{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}",
           "legendFormat": "{{component}} {{node}} {{instance}}",
           "range": false,
           "instant": true,
@@ -245,14 +229,14 @@
       ]
     },
     {
-      "id": 4,
-      "title": "Targets up",
+      "id": 3,
+      "title": "Process CPU usage",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 11
+        "y": 7
       },
       "description": "",
       "datasource": {
@@ -262,56 +246,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (component) (up{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"})",
-          "legendFormat": "{{component}}",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 5,
-      "title": "CPU usage (Go processes)",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 11
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "rate(process_cpu_seconds_total{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval])",
+          "expr": "rate(process_cpu_seconds_total{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval])",
           "legendFormat": "{{component}} {{node}} {{instance}}",
           "range": true,
           "instant": false,
@@ -343,14 +278,14 @@
       }
     },
     {
-      "id": 6,
-      "title": "Resident memory (Go processes)",
+      "id": 4,
+      "title": "Process resident memory",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
-        "y": 19
+        "x": 12,
+        "y": 7
       },
       "description": "",
       "datasource": {
@@ -360,7 +295,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "process_resident_memory_bytes{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}",
+          "expr": "process_resident_memory_bytes{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}",
           "legendFormat": "{{component}} {{node}} {{instance}}",
           "range": true,
           "instant": false,
@@ -392,14 +327,14 @@
       }
     },
     {
-      "id": 7,
-      "title": "Goroutines (Go processes)",
+      "id": 5,
+      "title": "Open file descriptors",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 19
+        "x": 0,
+        "y": 15
       },
       "description": "",
       "datasource": {
@@ -409,7 +344,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "go_goroutines{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}",
+          "expr": "process_open_fds{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}",
           "legendFormat": "{{component}} {{node}} {{instance}}",
           "range": true,
           "instant": false,
@@ -419,6 +354,69 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "title": "CubeMaster",
+      "type": "row",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 23
+      },
+      "description": "",
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 7,
+      "title": "Scheduler attempts",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result, reason) (rate(scheduler_attempts_total{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval]))",
+          "legendFormat": "{{result}} {{reason}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"
@@ -442,13 +440,13 @@
     },
     {
       "id": 8,
-      "title": "Open file descriptors (Go processes)",
+      "title": "Sandbox create attempts",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
-        "y": 27
+        "x": 12,
+        "y": 24
       },
       "description": "",
       "datasource": {
@@ -458,8 +456,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "process_open_fds{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}",
-          "legendFormat": "{{component}} {{node}} {{instance}}",
+          "expr": "sum by (result) (rate(sandbox_create_attempts_total{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval]))",
+          "legendFormat": "{{result}}",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -467,7 +465,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "ops",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"
@@ -491,13 +489,13 @@
     },
     {
       "id": 9,
-      "title": "Uptime (Go processes)",
+      "title": "Sandbox create latency (p50 / p95)",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 27
+        "x": 0,
+        "y": 32
       },
       "description": "",
       "datasource": {
@@ -507,8 +505,16 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "time() - process_start_time_seconds{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}",
-          "legendFormat": "{{component}} {{node}} {{instance}}",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(sandbox_create_duration_seconds_bucket{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval])))",
+          "legendFormat": "p50",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(sandbox_create_duration_seconds_bucket{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval])))",
+          "legendFormat": "p95",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -540,29 +546,15 @@
     },
     {
       "id": 10,
-      "title": "CubeProxy request metrics",
-      "type": "row",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 35
-      },
-      "description": "",
-      "collapsed": false,
-      "panels": []
-    },
-    {
-      "id": 11,
-      "title": "CubeProxy request rate",
+      "title": "Cluster quota (allocated vs capacity)",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
-        "y": 36
+        "x": 12,
+        "y": 32
       },
-      "description": "Populated when CubeProxy metrics scraping is enabled (`CUBE_PROXY_METRICS_ENABLE=1` in one-click or `cubeProxy.metrics.enabled=true` with a non-loopback `cubeProxy.metrics.listen` in Helm).",
+      "description": "",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -570,8 +562,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (route, method, result) (rate(cube_proxy_request_total{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval]))",
-          "legendFormat": "{{route}} {{method}} {{result}}",
+          "expr": "max by (resource, type) (scheduler_cluster_quota{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"})",
+          "legendFormat": "{{resource}} {{type}}",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -579,7 +571,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "reqps",
+          "unit": "short",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"
@@ -602,14 +594,28 @@
       }
     },
     {
+      "id": 11,
+      "title": "Cubelet",
+      "type": "row",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 40
+      },
+      "description": "",
+      "collapsed": false,
+      "panels": []
+    },
+    {
       "id": 12,
-      "title": "CubeProxy error rate",
+      "title": "MVMs & realtime create/destroy",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 36
+        "x": 0,
+        "y": 41
       },
       "description": "",
       "datasource": {
@@ -619,8 +625,32 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (route, method) (rate(cube_proxy_request_total{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\",result=\"fail\"}[$__rate_interval]))",
-          "legendFormat": "{{route}} {{method}}",
+          "expr": "sum by (node) (cube_cubebox_scheduler_mvm_num{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"})",
+          "legendFormat": "{{node}} MVMs",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (node) (cube_cubebox_scheduler_mvm_running_num{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"})",
+          "legendFormat": "{{node}} running",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (node) (cube_cubebox_scheduler_realtime_create_num{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"})",
+          "legendFormat": "{{node}} creating",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "D",
+          "expr": "sum by (node) (cube_cubebox_scheduler_realtime_destroy_num{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"})",
+          "legendFormat": "{{node}} destroying",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -628,7 +658,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "reqps",
+          "unit": "short",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"
@@ -652,13 +682,13 @@
     },
     {
       "id": 13,
-      "title": "CubeProxy in-flight requests",
+      "title": "GC quarantined sandboxes",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
-        "y": 44
+        "x": 12,
+        "y": 41
       },
       "description": "",
       "datasource": {
@@ -668,8 +698,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (route) (cube_proxy_inflight_requests{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"})",
-          "legendFormat": "{{route}}",
+          "expr": "sum by (node) (cubebox_gc_quarantined_sandboxes_total{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"})",
+          "legendFormat": "{{node}}",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -701,13 +731,13 @@
     },
     {
       "id": 14,
-      "title": "CubeProxy upstream response latency",
+      "title": "GC cleanup attempts",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 44
+        "x": 0,
+        "y": 49
       },
       "description": "",
       "datasource": {
@@ -717,7 +747,274 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.50, sum by (le, route) (rate(cube_proxy_upstream_response_seconds_bucket{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval])))",
+          "expr": "sum by (outcome) (rate(cubebox_gc_cleanup_attempts_total{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval]))",
+          "legendFormat": "{{outcome}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 15,
+      "title": "Image pulls (rate & in-progress)",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 49
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (rate(cube_cubebox_image_host_pull_total{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval]))",
+          "legendFormat": "pull {{status}}/s",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(cube_cubebox_image_host_in_progress_pulls_total{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"})",
+          "legendFormat": "in-progress",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "title": "CubeProxy",
+      "type": "row",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 57
+      },
+      "description": "",
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 17,
+      "title": "CubeProxy request rate",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 58
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route, method, result) (rate(cube_proxy_request_total{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval]))",
+          "legendFormat": "{{route}} {{method}} {{result}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "title": "CubeProxy error rate",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 58
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route, method) (rate(cube_proxy_request_total{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\",result=\"fail\"}[$__rate_interval]))",
+          "legendFormat": "{{route}} {{method}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "title": "CubeProxy in-flight requests",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 66
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route) (cube_proxy_inflight_requests{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"})",
+          "legendFormat": "{{route}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "title": "CubeProxy upstream response latency",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 66
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le, route) (rate(cube_proxy_upstream_response_seconds_bucket{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval])))",
           "legendFormat": "p50 {{route}}",
           "range": true,
           "instant": false,
@@ -725,7 +1022,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le, route) (rate(cube_proxy_upstream_response_seconds_bucket{job=\"cubesandbox-components\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le, route) (rate(cube_proxy_upstream_response_seconds_bucket{job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval])))",
           "legendFormat": "p95 {{route}}",
           "range": true,
           "instant": false,
@@ -735,6 +1032,126 @@
       "fieldConfig": {
         "defaults": {
           "unit": "s",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 21,
+      "title": "OTel Collector",
+      "type": "row",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 74
+      },
+      "description": "",
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 22,
+      "title": "Exported & failed metric points",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 75
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (exporter) (rate({__name__=~\"otelcol_exporter_sent_metric_points(_total)?\",job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval]))",
+          "legendFormat": "sent {{exporter}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (exporter) (rate({__name__=~\"otelcol_exporter_send_failed_metric_points(_total)?\",job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}[$__rate_interval]))",
+          "legendFormat": "failed {{exporter}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 23,
+      "title": "Collector RSS memory",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 75
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{__name__=~\"otelcol_process_memory_rss(_bytes)?\",job=~\"cubesandbox-(components|cubelet|otelcol)\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",component=~\"${component:regex}\"}",
+          "legendFormat": "{{node}} {{instance}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
           "noValue": "No sample / not exported",
           "color": {
             "mode": "palette-classic"
