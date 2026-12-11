@@ -40,7 +40,13 @@ import (
 // here could otherwise both hold it.
 var artifactBuildLocks = newKeyedMutex()
 
-var getDB = templatecenter.GetDB
+var (
+	getDB                = templatecenter.GetDB
+	ensureBuildPreflight = image.EnsureArtifactBuildPreflight
+	prepareBuildSource   = image.PrepareSource
+	buildExt4Artifact    = image.BuildExt4
+	checkBuildJobActive  = buildJobActive
+)
 
 // keyedMutex is a per-key mutex set with automatic cleanup of idle entries.
 type keyedMutex struct {
@@ -173,7 +179,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	}
 	reportPhase(templatecenter.JobPhasePulling, 5)
 	defer reporter.StartHeartbeat(ctx, jobID, buildHeartbeatInterval)()
-	if err := image.EnsureArtifactBuildPreflight(ctx); err != nil {
+	if err := ensureBuildPreflight(ctx); err != nil {
 		errMsg := fmt.Sprintf("build preflight fail: %v", err)
 		logger.Errorf(errMsg)
 		reportFailed(templatecenter.JobPhasePulling, errMsg)
@@ -185,7 +191,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	pullProgress := newPullProgressSink(ctx, jobID).withReporter(reporter)
 	prepareCtx, prepareSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImagePrepareSource,
 		trace.WithAttributes(attribute.String(telemetry.AttrJobID, jobID)))
-	source, err := image.PrepareSource(prepareCtx, image.SourceSpec{
+	source, err := prepareBuildSource(prepareCtx, image.SourceSpec{
 		ImageRef:         req.SourceImageRef,
 		RegistryUsername: req.RegistryUsername,
 		RegistryPassword: req.RegistryPassword,
@@ -294,7 +300,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 			return nil
 		}
 		lastBeat = time.Now()
-		active, status, err := buildJobActive(ctx, jobID)
+		active, status, err := checkBuildJobActive(ctx, jobID)
 		if err != nil {
 			logger.Warnf("check build job status while waiting: %v", err)
 		} else if !active {
@@ -504,7 +510,7 @@ func runBuildLocked(
 		reportPhase(templatecenter.JobPhaseBuildingExt4, 40)
 		return nil
 	}
-	result, err := image.BuildExt4(ctx, source, opts)
+	result, err := buildExt4Artifact(ctx, source, opts)
 	if !pullProgressFlushed {
 		// Dockerless / native modes stream pull progress during BuildExt4, so
 		// flush only once all pull callbacks can no longer fire.

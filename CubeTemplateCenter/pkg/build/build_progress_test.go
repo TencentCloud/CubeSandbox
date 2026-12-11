@@ -16,9 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agiledragon/gomonkey/v2"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/image"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/tcconfig"
@@ -77,17 +75,30 @@ func (m *masterRecorder) failed() (map[string]any, bool) {
 // the caller's progress callback) and points the reporter at a recorder.
 func stubProgressPreamble(t *testing.T) *masterRecorder {
 	t.Helper()
-	patches := gomonkey.NewPatches()
-	t.Cleanup(patches.Reset)
-	patches.ApplyFunc(image.EnsureArtifactBuildPreflight, func(context.Context) error { return nil })
-	patches.ApplyFunc(image.PrepareSource, func(_ context.Context, spec image.SourceSpec) (*image.PreparedSource, error) {
+	savedPreflight := ensureBuildPreflight
+	savedPrepare := prepareBuildSource
+	ensureBuildPreflight = func(context.Context) error { return nil }
+	prepareBuildSource = func(_ context.Context, spec image.SourceSpec) (*image.PreparedSource, error) {
 		return &image.PreparedSource{Digest: lockTestDigest, ExportMode: image.ExportModeNative, OnPullProgress: spec.OnPullProgress}, nil
+	}
+	t.Cleanup(func() {
+		ensureBuildPreflight = savedPreflight
+		prepareBuildSource = savedPrepare
 	})
+
 	// The live pull snapshot goes to Redis, which unit tests do not have.
+	savedCache := cachePullProgress
+	savedUpdate := updatePullProgressCache
+	savedDelete := deletePullProgressCache
 	noRedis := func(context.Context, *basetypes.TemplateImageJobPullProgressMap) error { return nil }
-	patches.ApplyFunc(localcache.SetTemplateImageJobPullProgress, noRedis)
-	patches.ApplyFunc(localcache.SetTemplateImageJobPullProgressNoTTL, noRedis)
-	patches.ApplyFunc(localcache.DeleteTemplateImageJobPullProgress, func(context.Context, string) error { return nil })
+	cachePullProgress = noRedis
+	updatePullProgressCache = noRedis
+	deletePullProgressCache = func(context.Context, string) error { return nil }
+	t.Cleanup(func() {
+		cachePullProgress = savedCache
+		updatePullProgressCache = savedUpdate
+		deletePullProgressCache = savedDelete
+	})
 
 	rec := &masterRecorder{}
 	master := httptest.NewServer(rec)
@@ -115,9 +126,9 @@ func shrinkLockWait(t *testing.T) {
 
 func TestBuildReportsPhasesWhereTheWorkHappens(t *testing.T) {
 	rec := stubProgressPreamble(t)
-	patches := gomonkey.NewPatches()
-	t.Cleanup(patches.Reset)
-	patches.ApplyFunc(image.BuildExt4, func(ctx context.Context, source *image.PreparedSource, opts image.BuildOptions) (image.BuildResult, error) {
+	savedBuildExt4 := buildExt4Artifact
+	t.Cleanup(func() { buildExt4Artifact = savedBuildExt4 })
+	buildExt4Artifact = func(ctx context.Context, source *image.PreparedSource, opts image.BuildOptions) (image.BuildResult, error) {
 		// Native mode downloads and unpacks inside BuildExt4.
 		source.OnPullProgress(image.PullProgress{TotalLayers: 2, CompletedLayers: 1})
 		source.OnPullProgress(image.PullProgress{TotalLayers: 2, CompletedLayers: 2})
@@ -125,7 +136,7 @@ func TestBuildReportsPhasesWhereTheWorkHappens(t *testing.T) {
 			return image.BuildResult{}, err
 		}
 		return image.BuildResult{}, errors.New("mkfs.ext4 failed")
-	})
+	}
 
 	err := Build(context.Background(), "job-phases", buildLockTestRequest("tpl-phases"), "", "", nil)
 	if err == nil {
@@ -139,12 +150,12 @@ func TestBuildReportsPhasesWhereTheWorkHappens(t *testing.T) {
 
 func TestBuildAttributesDownloadFailureToPulling(t *testing.T) {
 	rec := stubProgressPreamble(t)
-	patches := gomonkey.NewPatches()
-	t.Cleanup(patches.Reset)
-	patches.ApplyFunc(image.BuildExt4, func(_ context.Context, source *image.PreparedSource, _ image.BuildOptions) (image.BuildResult, error) {
+	savedBuildExt4 := buildExt4Artifact
+	t.Cleanup(func() { buildExt4Artifact = savedBuildExt4 })
+	buildExt4Artifact = func(_ context.Context, source *image.PreparedSource, _ image.BuildOptions) (image.BuildResult, error) {
 		source.OnPullProgress(image.PullProgress{TotalLayers: 3, CompletedLayers: 1})
 		return image.BuildResult{}, errors.New("failed to download layer 1: no data received for 2m0s")
-	})
+	}
 
 	if err := Build(context.Background(), "job-pull-fail", buildLockTestRequest("tpl-pull-fail"), "", "", nil); err == nil {
 		t.Fatal("Build() = nil, want the injected download failure")
@@ -171,14 +182,14 @@ func TestBuildWaiterHeartbeatsAndStopsWhenJobEnds(t *testing.T) {
 	defer unlock()
 
 	var checks int32
-	patches := gomonkey.NewPatches()
-	t.Cleanup(patches.Reset)
-	patches.ApplyFunc(buildJobActive, func(context.Context, string) (bool, string, error) {
+	savedActive := checkBuildJobActive
+	t.Cleanup(func() { checkBuildJobActive = savedActive })
+	checkBuildJobActive = func(context.Context, string) (bool, string, error) {
 		if atomic.AddInt32(&checks, 1) < 3 {
 			return true, templatecenter.JobStatusRunning, nil
 		}
 		return false, templatecenter.JobStatusFailed, nil
-	})
+	}
 
 	done := make(chan error, 1)
 	go func() { done <- Build(context.Background(), "job-waiter", req, "", "", nil) }()
