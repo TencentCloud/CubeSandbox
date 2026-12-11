@@ -63,12 +63,20 @@ type rollbackRestoreConfig struct {
 	SourceURL    string               `json:"source_url"`
 	MemoryVolURL string               `json:"memory_vol_url,omitempty"`
 	Disks        []rollbackDiskConfig `json:"disks,omitempty"`
+	Pmem         []rollbackPmemConfig `json:"pmem,omitempty"`
 }
 
 type rollbackDiskConfig struct {
 	Path              string          `json:"path,omitempty"`
 	ID                string          `json:"id,omitempty"`
 	RateLimiterConfig json.RawMessage `json:"rate_limiter_config,omitempty"`
+}
+
+type rollbackPmemConfig struct {
+	File          string `json:"file"`
+	Size          uint64 `json:"size,omitempty"`
+	DiscardWrites bool   `json:"discard_writes,omitempty"`
+	ID            string `json:"id,omitempty"`
 }
 
 type snapshotDiskSpec struct {
@@ -483,16 +491,35 @@ func (s *service) buildRollbackRestoreConfig(ctx context.Context, sandboxID, met
 	if err != nil {
 		return "", err
 	}
+	pmems, err := rollbackPmemsFromSnapshotSpec(spec)
+	if err != nil {
+		return "", err
+	}
 	cfg := rollbackRestoreConfig{
 		SourceURL:    fileURL(snapshotStateDir(metaDir)),
 		MemoryVolURL: memory.DevPath,
 		Disks:        disks,
+		Pmem:         pmems,
 	}
 	body, err := json.Marshal(cfg)
 	if err != nil {
 		return "", err
 	}
 	return string(body), nil
+}
+
+func rollbackPmemsFromSnapshotSpec(spec *CubeboxSnapshotSpec) ([]rollbackPmemConfig, error) {
+	if spec == nil || len(spec.Pmem) == 0 {
+		return nil, nil
+	}
+	var src []rollbackPmemConfig
+	if err := json.Unmarshal(spec.Pmem, &src); err != nil {
+		return nil, fmt.Errorf("unmarshal snapshot pmem spec: %w", err)
+	}
+	if len(src) == 0 {
+		return nil, nil
+	}
+	return src, nil
 }
 
 func rollbackDisksFromSnapshotSpec(spec *CubeboxSnapshotSpec, rootfsMountName, oldRootfsDev, newRootfsDev string) ([]rollbackDiskConfig, error) {

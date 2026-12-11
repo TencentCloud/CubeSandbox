@@ -398,7 +398,8 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 
 		start := time.Now()
 
-		if isImageStorageMediaType(cntrReq, cubeimages.ImageStorageMediaType_ext4) {
+		if isImageStorageMediaType(cntrReq, cubeimages.ImageStorageMediaType_ext4) &&
+			sharedImageVolume(cntrReq.GetImage()) == "" {
 
 			ctxTmp = constants.WithAppImageID(ctxTmp, cntrReq.GetImage().GetImage())
 		}
@@ -737,8 +738,16 @@ func (l *local) prepareContainerFiles(ctx context.Context, sandBox *cubeboxstore
 	}
 
 	if isImageStorageMediaType(containerReq, cubeimages.ImageStorageMediaType_ext4) {
-
-		mountsConfig.PmemFile = pmem.GetRawImageFilePath(flowOpts.ReqInfo.GetInstanceType(), containerReq.GetImage().GetImage())
+		if volName := sharedImageVolume(containerReq.GetImage()); volName != "" {
+			devPath, sizeBytes, err := storage.AttachCubestorImageVolume(ctx, volName)
+			if err != nil {
+				return ret.Errorf(errorcode.ErrorCode_PullImageFailed, "attach cubestor image volume %s failed: %v", volName, err)
+			}
+			mountsConfig.PmemFile = devPath
+			mountsConfig.PmemSize = int64(sizeBytes)
+		} else {
+			mountsConfig.PmemFile = pmem.GetRawImageFilePath(flowOpts.ReqInfo.GetInstanceType(), containerReq.GetImage().GetImage())
+		}
 		appendExt4NetfileMounts(mountsConfig, flowOpts, containerReq.Name)
 	} else {
 		var ovlShare []virtiofs.ShareDirMapping
@@ -2069,6 +2078,10 @@ func isImageStorageMediaType(containerReq *cubebox.ContainerConfig, mediaType cu
 	}
 
 	return toCheck == mediaType.String()
+}
+
+func sharedImageVolume(spec *cubeimages.ImageSpec) string {
+	return strings.TrimSpace(spec.GetAnnotations()[constants.MasterAnnotationRootfsImageVolume])
 }
 
 func (l *local) storeNumaQueues(ctx context.Context, cubebox *cubeboxstore.CubeBox, opts *workflow.CreateContext) {

@@ -106,6 +106,24 @@ func cleanupArtifactOnNodes(ctx context.Context, artifactID, instanceType string
 // and the caller keeps the artifact for GC to retry. NotFound is treated as
 // success (idempotent). Any other failure is returned as an error.
 func destroyArtifactOnNode(ctx context.Context, artifactID, instanceType string, target *node.Node) (bool, error) {
+	return destroyArtifactOnNodeWithAnnotations(ctx, artifactID, instanceType, target, nil)
+}
+
+func destroyCubestorImageOnNode(ctx context.Context, artifactID, instanceType string, target *node.Node, deactivateOnly bool) (bool, error) {
+	volName := cubestorSharedImageVolumeName(artifactID)
+	if volName == "" {
+		return false, nil
+	}
+	ann := map[string]string{
+		constants.CubeAnnotationRootfsImageVolume: volName,
+	}
+	if deactivateOnly {
+		ann[constants.CubeAnnotationRootfsImageDeactivateOnly] = "true"
+	}
+	return destroyArtifactOnNodeWithAnnotations(ctx, artifactID, instanceType, target, ann)
+}
+
+func destroyArtifactOnNodeWithAnnotations(ctx context.Context, artifactID, instanceType string, target *node.Node, extraAnn map[string]string) (bool, error) {
 	if target == nil {
 		return false, nil
 	}
@@ -114,14 +132,18 @@ func destroyArtifactOnNode(ctx context.Context, artifactID, instanceType string,
 		log.G(ctx).Warnf("artifact cleanup: empty instanceType for artifact %s on node %s, defaulting to cubebox", artifactID, target.ID())
 		instanceType = cubeboxv1.InstanceType_cubebox.String()
 	}
+	annotations := map[string]string{
+		constants.CubeAnnotationsInsType: instanceType,
+	}
+	for k, v := range extraAnn {
+		annotations[k] = v
+	}
 	rsp, err := deleteImageOnCubelet(ctx, getCubeletAddrForDelete(target.HostIP()), &imagev1.DestroyImageRequest{
 		RequestID: uuid.NewString(),
 		Spec: &imagev1.ImageSpec{
 			Image:        artifactID,
 			StorageMedia: imagev1.ImageStorageMediaType_ext4.String(),
-			Annotations: map[string]string{
-				constants.CubeAnnotationsInsType: instanceType,
-			},
+			Annotations:  annotations,
 		},
 	})
 	if err != nil {
@@ -251,12 +273,40 @@ func distributeRootfsArtifact(ctx context.Context, req *types.CreateTemplateFrom
 	if strings.TrimSpace(backend) == "" {
 		backend = storageBackendFromCreate(generatedReq)
 	}
+	// Cubestor keeps the read-only ext4 image in its own shared baseline
+	// (img-<artifactID>): skip cluster-wide CreateImage distribution and let
+	// the selected AppSnapshot builder node pull and import it directly.
+	if constants.IsCubestorBackend(backend) && hasSharedImageVolume(generatedReq) {
+		markArtifactCubestorSharedImage(ctx, artifact)
+		stampCubestorDirectDownloadURL(ctx, generatedReq, artifact)
+		count := int32(len(targets))
+		return targets, count, count, 0, nil
+	}
 	// jfs replica rows mean "built the shared package". Non-builder nodes
 	// never build, so distribution must not leave them replica rows: redo
 	// scope, the locality caches, and the UI all read those rows. Artifact
 	// placement rows are still recorded for every node so cleanup reaches
 	// all ext4 copies and the backfill sweep can tell coverage from gaps.
 	return distributeRootfsArtifactToNodesCore(ctx, req, generatedReq, artifact, templateID, jobID, targets, jobReplicaWrite(backend))
+}
+
+func stampCubestorDirectDownloadURL(ctx context.Context, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact) {
+	if generatedReq == nil || artifact == nil {
+		return
+	}
+	directURL := artifactDirectDownloadURL(ctx, artifact)
+	if directURL == "" {
+		return
+	}
+	for _, c := range generatedReq.Containers {
+		if c == nil || c.Image == nil || c.Image.StorageMedia != imagev1.ImageStorageMediaType_ext4.String() {
+			continue
+		}
+		if c.Image.Annotations == nil {
+			c.Image.Annotations = make(map[string]string)
+		}
+		c.Image.Annotations[constants.CubeAnnotationRootfsArtifactDirectURL] = directURL
+	}
 }
 
 // jobReplicaWrite maps a backend to the job pipeline's replica write mode.

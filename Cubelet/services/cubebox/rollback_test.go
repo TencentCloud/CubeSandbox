@@ -36,6 +36,23 @@ func TestRollbackDisksFromSnapshotSpecReplacesCurrentRootfs(t *testing.T) {
 	assert.NotEmpty(t, disks[0].RateLimiterConfig)
 }
 
+func TestRollbackPmemsFromSnapshotSpecRemapsSharedImagePmem(t *testing.T) {
+	spec := &CubeboxSnapshotSpec{
+		Pmem: json.RawMessage(`[{"file":"/dev/nbd9","discard_writes":true,"source_dir":"/","fs_type":"ext4","size":2147483648,"id":"pmem-cubebox-image-0"}]`),
+	}
+	pmems, err := rollbackPmemsFromSnapshotSpec(spec)
+	require.NoError(t, err)
+	require.Len(t, pmems, 1)
+	assert.Equal(t, "/dev/nbd9", pmems[0].File)
+	assert.Equal(t, "pmem-cubebox-image-0", pmems[0].ID)
+	assert.Equal(t, uint64(2<<30), pmems[0].Size)
+	assert.True(t, pmems[0].DiscardWrites)
+
+	empty, err := rollbackPmemsFromSnapshotSpec(&CubeboxSnapshotSpec{})
+	require.NoError(t, err)
+	assert.Nil(t, empty)
+}
+
 func TestRollbackDisksFromSnapshotSpecRejectsMissingRootfs(t *testing.T) {
 	spec := &CubeboxSnapshotSpec{
 		Disk: json.RawMessage(`[{"path":"/dev/mapper/data"}]`),
