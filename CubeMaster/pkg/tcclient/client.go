@@ -163,6 +163,37 @@ func (c *Client) DeleteArtifact(ctx context.Context, artifactID string) error {
 	return nil
 }
 
+// DeleteRootfsBlobObject asks TC to delete one stored object of a layered
+// EROFS rootfs blob. CubeMaster's blob GC calls it after it has committed the
+// blob row to DELETING; only TC, which stored the object, removes it.
+//
+// Idempotent: deleting an object that is already gone returns nil.
+func (c *Client) DeleteRootfsBlobObject(ctx context.Context, objectKey string) error {
+	body, err := json.Marshal(map[string]any{"object_key": objectKey})
+	if err != nil {
+		return fmt.Errorf("marshal rootfs blob delete request: %w", err)
+	}
+	url := fmt.Sprintf("%s/tc/api/v1/rootfs-blob/delete", c.endpoint)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	setSharedTokenHeader(httpReq)
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("http post: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return &StatusError{StatusCode: resp.StatusCode, Body: string(respBody)}
+	}
+	log.G(ctx).Infof("rootfs blob object deleted by TC: object_key=%s", objectKey)
+	return nil
+}
+
 // UploadArtifact uploads one local ext4 file into CubeTemplateCenter's own
 // artifact store and returns the stored metadata.
 func (c *Client) UploadArtifact(ctx context.Context, artifactID, localFilePath string) (*UploadArtifactResponse, error) {

@@ -180,6 +180,9 @@ func runArtifactGCPass(ctx context.Context) {
 	// Deferred placements outlive their artifact row, so the candidates above
 	// cannot reach them; runs lock-free, and overlap is safe (idempotent destroy).
 	reconcileDeferredArtifactPlacements(ctx)
+	// Blobs released by artifacts deleted above, or earlier, are reclaimed
+	// once their grace period has passed.
+	runRootfsBlobGC(ctx)
 }
 
 func processArtifactGCCandidates(ctx context.Context, candidates []models.RootfsArtifact) {

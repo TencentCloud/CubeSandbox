@@ -191,4 +191,8 @@ func RegisterTemplateRoutes(g *gin.RouterGroup) {
 // NOT part of the public /cube API surface.
 func RegisterInternalTemplateRoutes(g *gin.RouterGroup) {
 	g.POST("/internal/template/jobs/:job_id/status", handleTemplateJobStatusCallback)
+	// Layered EROFS builds: hold reusable layer blobs, and hand the objects a
+	// failed build stored to the blob GC. Same shared-token gate.
+	g.POST("/internal/template/rootfs-blobs/lease", handleRootfsBlobLease)
+	g.POST("/internal/template/rootfs-blobs/abandon", handleRootfsBlobAbandon)
 }
