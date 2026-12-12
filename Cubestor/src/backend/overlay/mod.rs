@@ -51,6 +51,11 @@ impl OverlayBackend {
         self.state.set_verify_policy(policy);
     }
 
+    /// Open the local overlay file with `O_DIRECT`.
+    pub fn set_direct_io(&self, enabled: bool) {
+        self.state.set_direct_io(enabled);
+    }
+
     pub fn set_shared_meta_cache_bytes(&self, max_bytes: usize) {
         self.state.set_shared_meta_cache_bytes(max_bytes);
     }

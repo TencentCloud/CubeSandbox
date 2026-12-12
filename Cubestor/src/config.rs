@@ -37,6 +37,17 @@ use crate::ratelimit::RateSpec;
 const DEFAULT_SHARED_FALLBACK_LOW_MB: u64 = 2 * 1024;
 const DEFAULT_SHARED_FALLBACK_HIGH_MB: u64 = 4 * 1024;
 
+/// Default for `[backend] local_cache`.
+///
+/// Buffered preserves the historical behaviour. Operators opt in to `O_DIRECT`
+/// on nodes where checkpoint latency matters more than write throughput,
+/// because buffered writes leave the guest's data in the host page cache a
+/// second time: the clone that publishes a volume then has to write that
+/// backlog back, and a page fault on the node queues behind it. A filesystem
+/// that rejects `O_DIRECT` (FUSE, some NFS mounts) is detected at open time and
+/// falls back to buffered automatically.
+const DEFAULT_DIRECT_IO: bool = false;
+
 #[derive(Clone, Debug)]
 pub struct CommonConfig {
     pub threads: Option<usize>,
@@ -118,6 +129,8 @@ pub struct AppConfig {
     /// Per-volume read/write limits from `[frontend]`. Zero means unlimited.
     pub volume_ratelimit: RateSpec,
     pub backend: BackendConfig,
+    /// Request `O_DIRECT` for writable local images with blocks >= 4 KiB.
+    pub direct_io: bool,
     /// `cubestorcli sync` copy operations per second.
     /// Zero means unlimited. `cubestord` does not use this value.
     pub sync_iops: u64,
@@ -191,11 +204,13 @@ const OVERLAY_KEYS: &[&str] = &[
     "shared-read-bandwidth",
     "shared-write-iops",
     "shared-write-bandwidth",
+    "local-cache",
 ];
 const FILE_KEYS: &[&str] = &[
     "type",
     "dir",
     "follow",
+    "local-cache",
     "local-read-iops",
     "local-read-bandwidth",
     "local-write-iops",
@@ -328,6 +343,18 @@ fn insert(
     value: String,
     origin: &str,
 ) -> std::result::Result<(), String> {
+    // Canonicalize the legacy boolean before merging file and CLI settings.
+    // Both spellings then follow the usual last-setting-wins rule.
+    let (key, value) = if section == "backend" && key == "direct-io" {
+        let direct =
+            parse_bool(&value).map_err(|e| format!("{origin}: [backend] direct-io: {e}"))?;
+        (
+            "local-cache".to_string(),
+            if direct { "direct" } else { "buffered" }.to_string(),
+        )
+    } else {
+        (key, value)
+    };
     let allowed = match section {
         "common" => COMMON_KEYS,
         "frontend" => FRONTEND_KEYS,
@@ -556,7 +583,9 @@ fn apply_flag(
         | "shared-read-iops"
         | "shared-read-bandwidth"
         | "shared-write-iops"
-        | "shared-write-bandwidth" => {
+        | "shared-write-bandwidth"
+        | "local-cache"
+        | "direct-io" => {
             let v = take_val(args, i, inline, &format!("--{name}"))?;
             insert(sections, "backend", name, v, "command line")?;
         }
@@ -830,6 +859,16 @@ fn assemble(
     };
     let sync_iops = parse_iops(&sections.cli, "sync-iops")?;
     let sync_bandwidth = parse_bandwidth(&sections.cli, "sync-bandwidth")?;
+    let direct_io = match sections.backend.get("local-cache") {
+        None => DEFAULT_DIRECT_IO,
+        Some(v) if v.trim().eq_ignore_ascii_case("direct") => true,
+        Some(v) if v.trim().eq_ignore_ascii_case("buffered") || v.trim().is_empty() => false,
+        Some(v) => {
+            return Err(format!(
+                "[backend] local_cache: expected buffered or direct, got '{v}'"
+            ))
+        }
+    };
 
     Ok((
         AppConfig {
@@ -849,6 +888,7 @@ fn assemble(
             frontend,
             volume_ratelimit,
             backend,
+            direct_io,
             sync_iops,
             sync_bandwidth,
         },
@@ -1100,13 +1140,14 @@ pub fn build_backend(
     cfg: &BackendConfig,
     volume: &RateSpec,
 ) -> Result<std::sync::Arc<dyn Backend>> {
-    build_backend_with_verify(cfg, volume, VerifyPolicy::Off)
+    build_backend_with_verify(cfg, volume, VerifyPolicy::Off, DEFAULT_DIRECT_IO)
 }
 
 pub fn build_backend_with_verify(
     cfg: &BackendConfig,
     volume: &RateSpec,
     verify_policy: VerifyPolicy,
+    direct_io: bool,
 ) -> Result<std::sync::Arc<dyn Backend>> {
     match cfg {
         BackendConfig::Overlay {
@@ -1144,6 +1185,7 @@ pub fn build_backend_with_verify(
                 .enable_reclaim(reclaim.clone())?;
                 backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
                 backend.set_verify_policy(verify_policy);
+                backend.set_direct_io(direct_io);
                 return Ok(std::sync::Arc::new(backend));
             }
             if !shared_plugin_grpc.is_empty() {
@@ -1164,6 +1206,7 @@ pub fn build_backend_with_verify(
                 .enable_reclaim(reclaim.clone())?;
                 backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
                 backend.set_verify_policy(verify_policy);
+                backend.set_direct_io(direct_io);
                 return Ok(std::sync::Arc::new(backend));
             }
             let backend =
@@ -1182,6 +1225,7 @@ pub fn build_backend_with_verify(
                 )?;
             backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
             backend.set_verify_policy(verify_policy);
+            backend.set_direct_io(direct_io);
             Ok(std::sync::Arc::new(backend))
         }
         BackendConfig::Local {
@@ -1196,6 +1240,7 @@ pub fn build_backend_with_verify(
                 local_ratelimit.to_limit(),
             )?;
             backend.set_verify_policy(verify_policy);
+            backend.set_direct_io(direct_io);
             Ok(std::sync::Arc::new(backend))
         }
     }
@@ -1309,6 +1354,72 @@ mod tests {
             }
             other => panic!("expected overlay backend, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn local_cache_files_and_cli() {
+        let path = std::env::temp_dir().join(format!("cubestor-cache-{}.conf", std::process::id()));
+        let base = vec![
+            "cubestord".to_string(),
+            "-c".into(),
+            path.display().to_string(),
+        ];
+        for (key, value, expected) in [
+            ("local_cache", "direct", true),
+            ("local_cache", "buffered", false),
+            ("direct-io", "true", true),
+        ] {
+            std::fs::write(
+                &path,
+                format!("[backend]\ntype = local\ndir = /tmp/local\n{key} = \"{value}\"\n"),
+            )
+            .unwrap();
+            assert_eq!(super::load(&base).unwrap().0.direct_io, expected);
+            for (flag, direct) in [
+                ("--local-cache=direct", true),
+                ("--local-cache=buffered", false),
+                ("--direct-io=false", false),
+            ] {
+                let mut args = base.clone();
+                args.push(flag.into());
+                assert_eq!(super::load(&args).unwrap().0.direct_io, direct);
+            }
+        }
+        let mut bad = base;
+        bad.push("--local-cache=true".into());
+        assert!(super::load(&bad).err().unwrap().contains("local_cache"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn direct_io_defaults_to_false_and_honours_both_values() {
+        let base = vec![
+            "cubestord".to_string(),
+            "--backend".to_string(),
+            "overlay".to_string(),
+            "--local-dir".to_string(),
+            "/tmp/local".to_string(),
+            "--shared-dir".to_string(),
+            "/tmp/shared".to_string(),
+        ];
+        // Buffered is the default; direct is the opt-in.
+        let (cfg, _) = super::load(&base).unwrap();
+        assert!(!cfg.direct_io, "buffered I/O is the default");
+
+        let mut off = base.clone();
+        off.extend(["--direct-io".into(), "false".into()]);
+        let (cfg, _) = super::load(&off).unwrap();
+        assert!(!cfg.direct_io, "direct-io=false must keep host caching");
+
+        let mut on = base.clone();
+        on.extend(["--direct-io".into(), "true".into()]);
+        let (cfg, _) = super::load(&on).unwrap();
+        assert!(cfg.direct_io, "direct-io=true must opt in");
+
+        let mut bad = base;
+        bad.extend(["--direct-io".into(), "yes-please".into()]);
+        let err = super::load(&bad).unwrap_err();
+        assert!(err.contains("direct-io"), "{err}");
     }
 
     #[test]

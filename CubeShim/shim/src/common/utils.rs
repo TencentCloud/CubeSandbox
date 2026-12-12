@@ -453,6 +453,7 @@ impl Utils {
             let disk_config = DiskConfig {
                 id: Some(format!("{}-{}", DISK_DEVICE_ID_PRE, disk_configs.len())),
                 path: Some(PathBuf::from(d.path.clone())),
+                direct: d.direct,
                 rate_limiter_config: d.rate_limiter_config,
                 ..Default::default()
             };
@@ -914,12 +915,14 @@ mod tests {
             source_dir: "/".to_string(),
             fs_type: "ext4".to_string(),
             size: 1024,
+            direct: true,
             fs_quota: 1024,
             rate_limiter_config: None,
             need_resize: false,
         }];
         let disk_configs = Utils::restore_disks_config(&disks);
         assert_eq!(disk_configs.len(), disks.len());
+        assert!(disk_configs[0].direct);
 
         let exp_path = Some(PathBuf::from(disks[0].path.clone()));
         assert_eq!(disk_configs[0].path, exp_path);

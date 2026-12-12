@@ -36,6 +36,10 @@ io-queues = 4
 # vol-write-bandwidth = 0
 
 [backend]
+# Direct applies to writable local images with blocks >= 4 KiB. Smaller
+# blocks and read-only images stay buffered. The VMM block device has
+# its own writable_layer_cache policy in Cubelet's cow.cubestor section.
+local_cache = "buffered"  # buffered | direct
 type = overlay
 local-dir = /var/lib/cubestor/local
 shared-dir = /var/lib/cubestor/shared
