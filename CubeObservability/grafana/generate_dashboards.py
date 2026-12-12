@@ -162,9 +162,35 @@ def dashboard(level):
         current = prefix + "memory_current_bytes"
         memory_limit = prefix + "memory_limit_bytes"
         failures = prefix + "memory_failures_total"
-        add("Memory current / exported finite limit", [(aggregate(s(current, guest), guest), legend("Current", guest)), (aggregate(s(memory_limit, guest), guest), legend("Finite limit", guest))], "bytes")
-        memory_utilization = f'100 * {aggregate(f"({s(current, guest)} and on ({match}) ({s(memory_limit, guest)} > 0))", guest)} / {aggregate(f"({s(memory_limit, guest)} > 0)", guest)}'
-        add("Memory utilization · positive-limit samples only", [(memory_utilization, legend("Utilization", guest))], "percent")
+        if not guest:
+            anon = prefix + "memory_anon_bytes"
+            file_cache = prefix + "memory_file_bytes"
+            add(
+                "Memory current / anon / file / exported finite limit",
+                [
+                    (aggregate(s(current, guest), guest), legend("Current", guest)),
+                    (aggregate(s(anon, guest), guest), legend("Anon", guest)),
+                    (aggregate(s(file_cache, guest), guest), legend("File (page cache)", guest)),
+                    (aggregate(s(memory_limit, guest), guest), legend("Finite limit", guest)),
+                ],
+                "bytes",
+                description="Current includes reclaimable host page cache. Use Anon for non-reclaimable memory; File is page cache (including shmem).",
+            )
+            current_utilization = f'100 * {aggregate(f"({s(current, guest)} and on ({match}) ({s(memory_limit, guest)} > 0))", guest)} / {aggregate(f"({s(memory_limit, guest)} > 0)", guest)}'
+            anon_utilization = f'100 * {aggregate(f"({s(anon, guest)} and on ({match}) ({s(memory_limit, guest)} > 0))", guest)} / {aggregate(f"({s(memory_limit, guest)} > 0)", guest)}'
+            add(
+                "Memory utilization · positive-limit samples only",
+                [
+                    (anon_utilization, legend("Anon utilization", guest)),
+                    (current_utilization, legend("Current utilization", guest)),
+                ],
+                "percent",
+                description="Anon excludes reclaimable host page cache; current includes page cache.",
+            )
+        else:
+            add("Memory current / exported finite limit", [(aggregate(s(current, guest), guest), legend("Current", guest)), (aggregate(s(memory_limit, guest), guest), legend("Finite limit", guest))], "bytes")
+            memory_utilization = f'100 * {aggregate(f"({s(current, guest)} and on ({match}) ({s(memory_limit, guest)} > 0))", guest)} / {aggregate(f"({s(memory_limit, guest)} > 0)", guest)}'
+            add("Memory utilization · positive-limit samples only", [(memory_utilization, legend("Utilization", guest))], "percent")
         add("Memory limit failures · observed rate", [(aggregate(rate(failures, guest), guest), legend("Failures/s", guest))], "ops", description="Cgroup memory limit failures are not a count of OOM kills.")
         add("Exported CPU / memory limit coverage", [(f'count({s(limit, guest)})', "CPU limits"), (f'count({s(memory_limit, guest)})', "Memory limits")], "short")
         if level != "sandbox":
