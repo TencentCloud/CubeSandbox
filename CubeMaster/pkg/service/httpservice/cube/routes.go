@@ -49,6 +49,7 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 
 	// Snapshot (NOTE: DELETE /snapshot collection-level is NOT registered —
 	// the original mux only registered DELETE /snapshot/{snapshot_id})
+	g.POST(SnapshotConvertAction, convertSnapshotGinHandler)
 	g.POST(SnapshotAction, createSnapshotGinHandler)
 	g.GET(SnapshotAction, getSnapshotGinHandler)
 	g.GET(SnapshotStorageAction, handleSnapshotStorageAction)
@@ -123,6 +124,7 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	g.DELETE(TemplateAction, deleteTemplateGinHandler)
 	g.GET(TemplateAction, getTemplateGinHandler)
 	g.PUT(TemplateAction+"/:template_id/alias", setTemplateAliasGinHandler)
+	g.POST(TemplateConvertAction, convertTemplateGinHandler)
 	g.GET(TemplateBuildStatusAction+"/:build_id/status", handleTemplateBuildStatusAction)
 	g.GET(TemplateFromImageAction, getTemplateFromImageGinHandler)
 

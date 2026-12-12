@@ -154,3 +154,13 @@ curl http://<cubeapi-host>:3000/templates/aliases/python-runtime
 5. 根据回滚策略保留或删除旧模板。
 
 修改别名不会改变或重启已经存在的沙箱。
+
+## 转换到 CubeStor
+
+`xfs` 或 `jfs`（JuiceFS）模板可以复制到 `cubestor`。转换会新增一个模板。原来的模板，以及已经在用它的沙箱，仍留在原后端。其他方向不支持。
+
+新模板的 id 会变。别名转移到新模板，所以 `Sandbox.create(template="python-runtime")` 会用转换后的模板。仍然保存旧 id 的调用方继续使用旧模板。
+
+```bash
+cubemastercli tpl convert --template-id python-runtime --backend cubestor
+```

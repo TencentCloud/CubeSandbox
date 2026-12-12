@@ -25,6 +25,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	Snapshot_Status_FullMethodName      = "/cubelet.services.snapshot.v1.Snapshot/Status"
 	Snapshot_BatchStatus_FullMethodName = "/cubelet.services.snapshot.v1.Snapshot/BatchStatus"
+	Snapshot_Convert_FullMethodName     = "/cubelet.services.snapshot.v1.Snapshot/Convert"
 )
 
 // SnapshotClient is the client API for Snapshot service.
@@ -40,6 +41,9 @@ const (
 type SnapshotClient interface {
 	Status(ctx context.Context, in *StatusRequest, opts ...grpc.CallOption) (*StatusResponse, error)
 	BatchStatus(ctx context.Context, in *BatchStatusRequest, opts ...grpc.CallOption) (*BatchStatusResponse, error)
+	// Convert copies one template or user snapshot onto another CoW backend.
+	// The caller allocates target_id. Source objects are left in place.
+	Convert(ctx context.Context, in *ConvertRequest, opts ...grpc.CallOption) (*ConvertResponse, error)
 }
 
 type snapshotClient struct {
@@ -70,6 +74,16 @@ func (c *snapshotClient) BatchStatus(ctx context.Context, in *BatchStatusRequest
 	return out, nil
 }
 
+func (c *snapshotClient) Convert(ctx context.Context, in *ConvertRequest, opts ...grpc.CallOption) (*ConvertResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ConvertResponse)
+	err := c.cc.Invoke(ctx, Snapshot_Convert_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SnapshotServer is the server API for Snapshot service.
 // All implementations must embed UnimplementedSnapshotServer
 // for forward compatibility.
@@ -83,6 +97,9 @@ func (c *snapshotClient) BatchStatus(ctx context.Context, in *BatchStatusRequest
 type SnapshotServer interface {
 	Status(context.Context, *StatusRequest) (*StatusResponse, error)
 	BatchStatus(context.Context, *BatchStatusRequest) (*BatchStatusResponse, error)
+	// Convert copies one template or user snapshot onto another CoW backend.
+	// The caller allocates target_id. Source objects are left in place.
+	Convert(context.Context, *ConvertRequest) (*ConvertResponse, error)
 	mustEmbedUnimplementedSnapshotServer()
 }
 
@@ -98,6 +115,9 @@ func (UnimplementedSnapshotServer) Status(context.Context, *StatusRequest) (*Sta
 }
 func (UnimplementedSnapshotServer) BatchStatus(context.Context, *BatchStatusRequest) (*BatchStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method BatchStatus not implemented")
+}
+func (UnimplementedSnapshotServer) Convert(context.Context, *ConvertRequest) (*ConvertResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Convert not implemented")
 }
 func (UnimplementedSnapshotServer) mustEmbedUnimplementedSnapshotServer() {}
 func (UnimplementedSnapshotServer) testEmbeddedByValue()                  {}
@@ -156,6 +176,24 @@ func _Snapshot_BatchStatus_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Snapshot_Convert_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ConvertRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SnapshotServer).Convert(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Snapshot_Convert_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SnapshotServer).Convert(ctx, req.(*ConvertRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Snapshot_ServiceDesc is the grpc.ServiceDesc for Snapshot service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -170,6 +208,10 @@ var Snapshot_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "BatchStatus",
 			Handler:    _Snapshot_BatchStatus_Handler,
+		},
+		{
+			MethodName: "Convert",
+			Handler:    _Snapshot_Convert_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -34,6 +34,8 @@ const (
 	SnapshotCompatibleNodesByFactorsAction = "/snapshot/compatible-nodes-by-factors"
 	OperationAction                        = "/operation"
 	TemplateAction                         = "/template"
+	TemplateConvertAction                  = "/template/convert"
+	SnapshotConvertAction                  = "/snapshot/convert"
 	TemplateCompatAction                   = "/template/compat"
 	TemplateRedoAction                     = "/template/redo"
 	TemplateMigrateAction                  = "/template/migrate"

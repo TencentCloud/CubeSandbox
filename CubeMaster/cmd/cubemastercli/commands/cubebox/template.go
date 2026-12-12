@@ -368,6 +368,7 @@ var TemplateCommand = cli.Command{
 		TemplateRedoCommand,
 		TemplateDeleteCommand,
 		TemplateSetAliasCommand,
+		TemplateConvertCommand,
 		TemplateStatusCommand,
 		TemplateWatchCommand,
 		TemplateBuildStatusCommand,
@@ -796,6 +797,84 @@ var TemplateSetAliasCommand = cli.Command{
 			return nil
 		}
 		printTemplateSummary(rsp)
+		return nil
+	},
+}
+
+type convertBackendRequest struct {
+	TemplateID string `json:"template_id,omitempty"`
+	SnapshotID string `json:"snapshot_id,omitempty"`
+	Backend    string `json:"backend,omitempty"`
+}
+
+type convertBackendResponse struct {
+	Ret         *types.Ret `json:"ret,omitempty"`
+	SourceID    string     `json:"source_id,omitempty"`
+	ID          string     `json:"id,omitempty"`
+	Backend     string     `json:"backend,omitempty"`
+	Alias       string     `json:"alias,omitempty"`
+	DisplayName string     `json:"display_name,omitempty"`
+	NodeID      string     `json:"node_id,omitempty"`
+}
+
+func requireCubestorTarget(backend string) error {
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case "":
+		return errors.New("backend is required")
+	case "cubestor":
+		return nil
+	default:
+		return errors.New("backend must be cubestor; only xfs and juicefs can be converted to cubestor")
+	}
+}
+
+var TemplateConvertCommand = cli.Command{
+	Name:  "convert",
+	Usage: "copy an xfs or juicefs template onto cubestor; the new template id changes and the alias moves with it",
+	Flags: []cli.Flag{
+		cli.StringFlag{Name: "template-id", Usage: "template id or current alias"},
+		cli.StringFlag{Name: "backend", Usage: "target backend; must be cubestor"},
+		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
+	},
+	Action: func(c *cli.Context) error {
+		templateID := strings.TrimSpace(c.String("template-id"))
+		if templateID == "" {
+			templateID = resolveTemplateID(c)
+		}
+		if templateID == "" {
+			return errors.New("template-id is required")
+		}
+		backend := strings.TrimSpace(c.String("backend"))
+		if err := requireCubestorTarget(backend); err != nil {
+			return err
+		}
+		serverList = getServerAddrs(c)
+		if len(serverList) == 0 {
+			return errors.New("no server addr")
+		}
+		port = c.GlobalString("port")
+		host := serverList[rand.Int()%len(serverList)]
+		body, err := jsoniter.Marshal(&convertBackendRequest{TemplateID: templateID, Backend: backend})
+		if err != nil {
+			return err
+		}
+		url := fmt.Sprintf("http://%s/cube/template/convert", net.JoinHostPort(host, port))
+		requestID := uuid.New().String()
+		rsp := &convertBackendResponse{}
+		if err := doHttpReq(c, url, http.MethodPost, requestID, bytes.NewBuffer(body), rsp); err != nil {
+			return err
+		}
+		if rsp.Ret == nil {
+			return errors.New("empty response")
+		}
+		if rsp.Ret.RetCode != 200 {
+			return errors.New(rsp.Ret.RetMsg)
+		}
+		if c.Bool("json") {
+			commands.PrintAsJSON(rsp)
+			return nil
+		}
+		fmt.Printf("source_id=%s id=%s backend=%s alias=%s node_id=%s\n", rsp.SourceID, rsp.ID, rsp.Backend, rsp.Alias, rsp.NodeID)
 		return nil
 	},
 }

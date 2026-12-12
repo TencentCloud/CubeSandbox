@@ -174,6 +174,13 @@ func uniqueCleanRoots(roots []string) []string {
 	return cleaned
 }
 
+// mergeCatalogRoots appends extra roots that are not already listed. Cubestor
+// lookup uses this so a process whose registered roots were captured before
+// the shared mount existed still searches the live package directories.
+func mergeCatalogRoots(base []string, extra ...string) []string {
+	return uniqueCleanRoots(append(append([]string{}, base...), extra...))
+}
+
 // SetSnapshotCatalogRoots replaces XFS snapshot catalog roots.
 func SetSnapshotCatalogRoots(roots ...string) {
 	SetSnapshotCatalogRootsFor(cow.BackendXFS, roots...)
@@ -447,11 +454,20 @@ func catalogFilePatterns(backend, root, snapshotID string) []string {
 
 func findSnapshotCatalogOnDisk(backend, snapshotID string) (*SnapshotCatalogEntry, error) {
 	roots := snapshotCatalogRootsSnapshot(backend)
+	if isCubestorBackend(backend) {
+		// Registered roots are a snapshot from process start. The live layout
+		// is what Convert and publish just wrote.
+		roots = mergeCatalogRoots(roots, catalogKindRoots(backend)...)
+	}
+	var readErr error
 	for _, root := range roots {
 		for _, pattern := range catalogFilePatterns(backend, root, snapshotID) {
-			matches, err := filepath.Glob(pattern)
+			matches, err := matchCatalogPaths(pattern)
 			if err != nil {
-				return nil, err
+				if readErr == nil {
+					readErr = err
+				}
+				continue
 			}
 			for _, m := range matches {
 				entry, err := readSnapshotCatalogFile(m)
@@ -459,6 +475,9 @@ func findSnapshotCatalogOnDisk(backend, snapshotID string) (*SnapshotCatalogEntr
 					err = rebaseCubestorCatalog(entry, m)
 				}
 				if err != nil {
+					if readErr == nil && !errors.Is(err, ErrSnapshotCatalogNotFound) && !errors.Is(err, fs.ErrNotExist) {
+						readErr = err
+					}
 					continue
 				}
 				if entry.SnapshotID == snapshotID {
@@ -467,7 +486,27 @@ func findSnapshotCatalogOnDisk(backend, snapshotID string) (*SnapshotCatalogEntr
 			}
 		}
 	}
+	if readErr != nil {
+		return nil, readErr
+	}
 	return nil, ErrSnapshotCatalogNotFound
+}
+
+// matchCatalogPaths lists catalogs for one pattern. A concrete path is stat'd
+// so an I/O error stays an I/O error. filepath.Glob turns every stat failure,
+// including a wedged shared mount, into an empty result, and Master then
+// treats that as "snapshot deleted".
+func matchCatalogPaths(pattern string) ([]string, error) {
+	if strings.ContainsAny(pattern, "*?[") {
+		return filepath.Glob(pattern)
+	}
+	if _, err := os.Stat(pattern); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return []string{pattern}, nil
 }
 
 func scanSnapshotCatalogsUnderRoot(backend, root string) ([]*SnapshotCatalogEntry, error) {

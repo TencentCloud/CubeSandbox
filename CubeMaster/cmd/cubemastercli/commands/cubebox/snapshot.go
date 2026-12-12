@@ -125,6 +125,7 @@ var SnapshotCommand = cli.Command{
 	Usage: "manage runtime snapshots",
 	Subcommands: cli.Commands{
 		SnapshotCreateCommand,
+		SnapshotConvertCommand,
 		SnapshotListCommand,
 		SnapshotInfoCommand,
 		SnapshotDeleteCommand,
@@ -169,6 +170,47 @@ var SnapshotCreateCommand = cli.Command{
 			return nil
 		}
 		printSnapshotResponse(rsp)
+		return nil
+	},
+}
+
+var SnapshotConvertCommand = cli.Command{
+	Name:  "convert",
+	Usage: "copy an xfs or juicefs snapshot onto cubestor; the new snapshot id changes and the display name moves with it",
+	Flags: []cli.Flag{
+		cli.StringFlag{Name: "snapshot-id", Usage: "snapshot id or display name"},
+		cli.StringFlag{Name: "backend", Usage: "target backend; must be cubestor"},
+		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
+	},
+	Action: func(c *cli.Context) error {
+		snapshotID := strings.TrimSpace(c.String("snapshot-id"))
+		if snapshotID == "" {
+			return errors.New("snapshot-id is required")
+		}
+		backend := strings.TrimSpace(c.String("backend"))
+		if err := requireCubestorTarget(backend); err != nil {
+			return err
+		}
+		body, err := jsoniter.Marshal(&convertBackendRequest{SnapshotID: snapshotID, Backend: backend})
+		if err != nil {
+			return err
+		}
+		rsp := &convertBackendResponse{}
+		requestID := uuid.NewString()
+		if err := doSnapshotReq(c, http.MethodPost, "/cube/snapshot/convert", requestID, bytes.NewBuffer(body), rsp); err != nil {
+			return err
+		}
+		if rsp.Ret == nil {
+			return errors.New("empty response")
+		}
+		if rsp.Ret.RetCode != 200 {
+			return errors.New(rsp.Ret.RetMsg)
+		}
+		if c.Bool("json") {
+			commands.PrintAsJSON(rsp)
+			return nil
+		}
+		fmt.Printf("source_id=%s id=%s backend=%s display_name=%s node_id=%s\n", rsp.SourceID, rsp.ID, rsp.Backend, rsp.DisplayName, rsp.NodeID)
 		return nil
 	},
 }
