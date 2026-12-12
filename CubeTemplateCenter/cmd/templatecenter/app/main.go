@@ -79,6 +79,11 @@ func (a *App) Run() {
 	executor := build.NewExecutor(tcconfig.MaxConcurrentBuilds())
 	api.SetBuildExecutor(executor)
 
+	// Layered EROFS builds need the pinned mkfs.erofs. Probe it once at
+	// startup: without it this process still builds ext4, and a build that
+	// needs EROFS fails with the probe's error.
+	_, _ = build.ProbeEROFSConverter(ctx)
+
 	// Artifact deleter: owns S3/local file removal when a template is deleted.
 	// CubeMaster only marks the artifact row CLEANUP_PENDING and calls TC's
 	// delete endpoint; TC does the actual data removal. The reconciler sweeps

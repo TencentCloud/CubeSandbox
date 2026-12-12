@@ -9,6 +9,7 @@ package s3store
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -168,6 +169,41 @@ func (c *Client) DeleteKey(ctx context.Context, key string) error {
 		return err
 	}
 	return nil
+}
+
+// PutKeyIfNotExists stores size bytes from r under a user key (the store
+// adds its prefix) unless the key already holds an object, in which case it
+// fails with an error blobstore.IsAlreadyExists recognizes. sha256 (hex) is
+// optional; when set it is verified and recorded with the object.
+func (c *Client) PutKeyIfNotExists(ctx context.Context, key string, r io.Reader, size int64, sha256 string) (blobstore.ObjectInfo, error) {
+	if err := blobstore.ValidateKey(key); err != nil {
+		return blobstore.ObjectInfo{}, fmt.Errorf("put object %q: %w", key, err)
+	}
+	return c.store.Put(ctx, key, r, blobstore.PutOptions{
+		ContentType:       "application/octet-stream",
+		Size:              size,
+		SHA256:            sha256,
+		IfNotExists:       true,
+		CancelWithContext: true,
+	})
+}
+
+// GetKey opens the object stored under a user key. A missing object fails
+// with an error blobstore.IsNotExist recognizes.
+func (c *Client) GetKey(ctx context.Context, key string) (*blobstore.Object, error) {
+	if err := blobstore.ValidateKey(key); err != nil {
+		return nil, fmt.Errorf("get object %q: %w", key, err)
+	}
+	return c.store.Get(ctx, key, blobstore.GetOptions{})
+}
+
+// StatKey describes the object stored under a user key. A missing object
+// fails with an error blobstore.IsNotExist recognizes.
+func (c *Client) StatKey(ctx context.Context, key string) (blobstore.ObjectInfo, error) {
+	if err := blobstore.ValidateKey(key); err != nil {
+		return blobstore.ObjectInfo{}, fmt.Errorf("stat object %q: %w", key, err)
+	}
+	return c.store.Stat(ctx, key)
 }
 
 // Stat checks whether the artifact object exists.

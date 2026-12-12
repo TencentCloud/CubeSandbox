@@ -184,10 +184,10 @@ func TestBuildUploadCleanup(t *testing.T) {
 					ArtifactID: artifactID, Ext4Path: result.Ext4Path,
 					Ext4SHA256: result.SHA256, Ext4SizeBytes: result.SizeBytes,
 					StorageBackend: "s3", ObjectKey: "templates/" + artifactID + ".ext4",
-				}, "fingerprint", source, reporter, nil, "", true, client, log.G(ctx))
+				}, "fingerprint", "", source, reporter, nil, "", true, client, log.G(ctx))
 			} else {
 				err = runBuildLocked(ctx, "job", &types.CreateTemplateFromImageReq{}, artifactID,
-					"fingerprint", source, reporter, nil, "", nil, nil, true,
+					"fingerprint", "", source, reporter, nil, "", nil, nil, true,
 					client != nil, client, log.G(ctx))
 			}
 			wantError := tt.uploadFails || tt.reportFails || tt.headMissing

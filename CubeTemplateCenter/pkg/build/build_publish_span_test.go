@@ -57,7 +57,7 @@ func TestArtifactPublishFailureFailsBuildAndPublish(t *testing.T) {
 	})
 
 	ctx, buildSpan := telemetry.Start(context.Background(), telemetry.SpanTemplateImageBuild)
-	err = runBuildLocked(ctx, "job-fallback", buildLockTestRequest("tpl-fallback"), "artifact-fallback", "fp-fallback",
+	err = runBuildLocked(ctx, "job-fallback", buildLockTestRequest("tpl-fallback"), "artifact-fallback", "fp-fallback", "",
 		&image.PreparedSource{Digest: lockTestDigest, ExportMode: image.ExportModeDocker},
 		NewReporter(), nil, "", nil, nil, true, true, client, log.G(ctx))
 	telemetry.End(buildSpan, err)

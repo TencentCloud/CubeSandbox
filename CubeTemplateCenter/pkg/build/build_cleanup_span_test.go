@@ -51,7 +51,7 @@ func TestSourceCleanupSpanCoversOnlyCleanup(t *testing.T) {
 	t.Cleanup(func() { reportBaseBackoff, reportMaxBackoff = base, max })
 
 	lockedDone := make(chan time.Time, 1)
-	patches.ApplyFunc(runBuildLocked, func(context.Context, string, *types.CreateTemplateFromImageReq, string, string, *image.PreparedSource, *Reporter, []byte, string, *templatecenter.EnvdInjectionPayload, *pullProgressSink, bool, bool, *s3store.Client, *cubelog.Entry) error {
+	patches.ApplyFunc(runBuildLocked, func(context.Context, string, *types.CreateTemplateFromImageReq, string, string, string, *image.PreparedSource, *Reporter, []byte, string, *templatecenter.EnvdInjectionPayload, *pullProgressSink, bool, bool, *s3store.Client, *cubelog.Entry) error {
 		time.Sleep(30 * time.Millisecond)
 		lockedDone <- time.Now()
 		return nil

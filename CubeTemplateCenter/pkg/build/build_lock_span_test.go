@@ -59,8 +59,8 @@ func stubBuildPreamble(t *testing.T) {
 	t.Cleanup(func() { reportBaseBackoff, reportMaxBackoff = base, max })
 }
 
-func stubRunBuildLocked(entered chan<- time.Time) func(context.Context, string, *types.CreateTemplateFromImageReq, string, string, *image.PreparedSource, *Reporter, []byte, string, *templatecenter.EnvdInjectionPayload, *pullProgressSink, bool, bool, *s3store.Client, *cubelog.Entry) error {
-	return func(context.Context, string, *types.CreateTemplateFromImageReq, string, string, *image.PreparedSource, *Reporter, []byte, string, *templatecenter.EnvdInjectionPayload, *pullProgressSink, bool, bool, *s3store.Client, *cubelog.Entry) error {
+func stubRunBuildLocked(entered chan<- time.Time) func(context.Context, string, *types.CreateTemplateFromImageReq, string, string, string, *image.PreparedSource, *Reporter, []byte, string, *templatecenter.EnvdInjectionPayload, *pullProgressSink, bool, bool, *s3store.Client, *cubelog.Entry) error {
+	return func(context.Context, string, *types.CreateTemplateFromImageReq, string, string, string, *image.PreparedSource, *Reporter, []byte, string, *templatecenter.EnvdInjectionPayload, *pullProgressSink, bool, bool, *s3store.Client, *cubelog.Entry) error {
 		if entered != nil {
 			entered <- time.Now()
 		}
@@ -132,12 +132,12 @@ func TestBuildLockWaitSpanRecordsReuseInsteadOfRunningBuild(t *testing.T) {
 		return &models.RootfsArtifact{ArtifactID: "artifact-reused"}, true
 	})
 	var built int32
-	patches.ApplyFunc(runBuildLocked, func(context.Context, string, *types.CreateTemplateFromImageReq, string, string, *image.PreparedSource, *Reporter, []byte, string, *templatecenter.EnvdInjectionPayload, *pullProgressSink, bool, bool, *s3store.Client, *cubelog.Entry) error {
+	patches.ApplyFunc(runBuildLocked, func(context.Context, string, *types.CreateTemplateFromImageReq, string, string, string, *image.PreparedSource, *Reporter, []byte, string, *templatecenter.EnvdInjectionPayload, *pullProgressSink, bool, bool, *s3store.Client, *cubelog.Entry) error {
 		atomic.AddInt32(&built, 1)
 		return nil
 	})
 	reused := ""
-	patches.ApplyFunc(reportExistingArtifact, func(_ context.Context, _ string, existing *models.RootfsArtifact, _ string, _ *image.PreparedSource, _ *Reporter, _ []byte, _ string, _ bool, _ *s3store.Client, _ *cubelog.Entry) error {
+	patches.ApplyFunc(reportExistingArtifact, func(_ context.Context, _ string, existing *models.RootfsArtifact, _ string, _ string, _ *image.PreparedSource, _ *Reporter, _ []byte, _ string, _ bool, _ *s3store.Client, _ *cubelog.Entry) error {
 		reused = existing.ArtifactID
 		return nil
 	})
