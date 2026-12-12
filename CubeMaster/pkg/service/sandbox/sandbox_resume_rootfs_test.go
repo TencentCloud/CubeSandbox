@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -38,7 +39,7 @@ func TestResumeRootfsUnavailableMovesToPeer(t *testing.T) {
 	t.Cleanup(localcache.ResetRouteBreakerForTest())
 	const sandboxID = "sb-move-rootfs"
 	require.NoError(t, sandboxspec.Put(ctx, sandboxID, &types.CreateCubeSandboxReq{
-		InstanceType: "cubebox", RestartPolicy: "Never", Backend: "s3",
+		InstanceType: "cubebox", RestartPolicy: "Never", Backend: "jfs",
 	}, sandboxspec.PutOptions{HostID: "node-a"}))
 	require.NoError(t, sandboxstatus.UpdateHost(ctx, sandboxID, "node-a", "Never"))
 	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
@@ -49,7 +50,7 @@ func TestResumeRootfsUnavailableMovesToPeer(t *testing.T) {
 	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 		return &pausesnap.Record{
 			SandboxID: sandboxID, SnapshotID: "snap-x", NodeID: "node-a", NodeIP: "origin-ip",
-			InstanceType: "cubebox", Status: "READY", Backend: "s3", RemoteStatus: "ready",
+			InstanceType: "cubebox", Status: "READY", Backend: "jfs", RemoteStatus: "ready",
 		}, nil
 	})
 	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
@@ -127,7 +128,7 @@ func TestResumeRootfsUnavailableOnEveryNodeFails(t *testing.T) {
 	t.Cleanup(localcache.ResetRouteBreakerForTest())
 	const sandboxID = "sb-exhausted-rootfs"
 	require.NoError(t, sandboxspec.Put(ctx, sandboxID, &types.CreateCubeSandboxReq{
-		InstanceType: "cubebox", RestartPolicy: "Never", Backend: "s3",
+		InstanceType: "cubebox", RestartPolicy: "Never", Backend: "jfs",
 	}, sandboxspec.PutOptions{HostID: "node-a"}))
 	require.NoError(t, sandboxstatus.UpdateHost(ctx, sandboxID, "node-a", "Never"))
 	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
@@ -138,7 +139,7 @@ func TestResumeRootfsUnavailableOnEveryNodeFails(t *testing.T) {
 	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 		return &pausesnap.Record{
 			SandboxID: sandboxID, SnapshotID: "snap-x", NodeID: "node-a", NodeIP: "origin-ip",
-			InstanceType: "cubebox", Status: "READY", Backend: "s3", RemoteStatus: "ready",
+			InstanceType: "cubebox", Status: "READY", Backend: "jfs", RemoteStatus: "ready",
 		}, nil
 	})
 	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
@@ -269,7 +270,7 @@ func TestResumeRetryReasonGuardSettlementGatesPlacement(t *testing.T) {
 			p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 				return &pausesnap.Record{
 					SandboxID: id, SnapshotID: "snap-guard", NodeID: "node-a", NodeIP: "origin-ip",
-					InstanceType: "cubebox", Status: "READY", Backend: "s3", RemoteStatus: "ready",
+					InstanceType: "cubebox", Status: "READY", Backend: "jfs", RemoteStatus: "ready",
 				}, nil
 			})
 			p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
@@ -364,7 +365,7 @@ func TestResumeNoSpaceLeftWithRootfsFlagMovesToPeer(t *testing.T) {
 	t.Cleanup(localcache.ResetRouteBreakerForTest())
 	const sandboxID = "sb-move-nospace"
 	require.NoError(t, sandboxspec.Put(ctx, sandboxID, &types.CreateCubeSandboxReq{
-		InstanceType: "cubebox", RestartPolicy: "Never", Backend: "s3",
+		InstanceType: "cubebox", RestartPolicy: "Never", Backend: "jfs",
 	}, sandboxspec.PutOptions{HostID: "node-a"}))
 	require.NoError(t, sandboxstatus.UpdateHost(ctx, sandboxID, "node-a", "Never"))
 	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
@@ -375,7 +376,7 @@ func TestResumeNoSpaceLeftWithRootfsFlagMovesToPeer(t *testing.T) {
 	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 		return &pausesnap.Record{
 			SandboxID: sandboxID, SnapshotID: "snap-x", NodeID: "node-a", NodeIP: "origin-ip",
-			InstanceType: "cubebox", Status: "READY", Backend: "s3", RemoteStatus: "ready",
+			InstanceType: "cubebox", Status: "READY", Backend: "jfs", RemoteStatus: "ready",
 		}, nil
 	})
 	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
@@ -443,22 +444,27 @@ func TestResumeNoSpaceLeftWithRootfsFlagMovesToPeer(t *testing.T) {
 	require.Equal(t, "node-b", place.HostID)
 }
 
-// TestResumeRootfsUnavailableStopsWhenCallerGoneAfterRevert: the first
-// attempt reports RootfsUnavailable, and the caller's ctx is canceled while
-// Cubelet is "in flight" (from inside the CreatePrepared stub, matching a
-// real caller timing out mid-RPC). The loop still reverts RESUMING back to
-// READY (on a context detached from the caller, so the revert itself is not
-// aborted), but must not place or create again once it observes ctx.Err().
-// Uses real pausesnap.BeginResume/RevertResume/GetBySandbox against
+// TestResumeRootfsUnavailableStopsWhenCallerDeadlineSpent: the first attempt
+// reports RootfsUnavailable, and the ctx resumeFromPauseSnapshot was called
+// with is canceled while Cubelet is "in flight" (from inside the
+// CreatePrepared stub). On the real API path Update() always runs this on a
+// context.WithoutCancel derivative, so an HTTP client disconnect can no
+// longer reach here -- but resumeFromPauseSnapshot itself has no such
+// guarantee from its other callers (e.g. an idle-wake reconciliation with its
+// own deadline), so this exercises the same ctx.Err() check generically: the
+// loop still reverts RESUMING back to READY (on a context detached from
+// whatever ctx it was given, so the revert itself is not aborted), but must
+// not place or create again once it observes ctx.Err(). Uses real
+// pausesnap.BeginResume/RevertResume/GetBySandbox against
 // evacuationVolumeDB's PauseSnapshotRecord table so the final READY status
 // is asserted from the DB itself, not a stub.
-func TestResumeRootfsUnavailableStopsWhenCallerGoneAfterRevert(t *testing.T) {
+func TestResumeRootfsUnavailableStopsWhenCallerDeadlineSpent(t *testing.T) {
 	db := evacuationVolumeDB(t)
 	t.Cleanup(localcache.ResetRouteBreakerForTest())
 	const sandboxID, snapID = "sb-caller-gone", "snap-caller-gone"
 	require.NoError(t, db.Create(&models.PauseSnapshotRecord{
 		SandboxID: sandboxID, SnapshotID: snapID, Status: pausesnap.StatusReady,
-		NodeID: "node-a", NodeIP: "origin-ip", InstanceType: "cubebox", Backend: "s3", RemoteStatus: "ready",
+		NodeID: "node-a", NodeIP: "origin-ip", InstanceType: "cubebox", Backend: "jfs", RemoteStatus: "ready",
 	}).Error)
 
 	p := gomonkey.NewPatches()
@@ -508,5 +514,56 @@ func TestResumeRootfsUnavailableStopsWhenCallerGoneAfterRevert(t *testing.T) {
 	var row models.PauseSnapshotRecord
 	require.NoError(t, db.Where("sandbox_id = ? AND snapshot_id = ?", sandboxID, snapID).First(&row).Error)
 	require.Equal(t, pausesnap.StatusReady, row.Status, "the revert (on a context detached from the canceled caller) must still land")
+	require.Empty(t, row.LastError)
+}
+
+// TestResumeLockLostBeforeDispatchLeavesNoResumingBinding: when the resume
+// lock is already lost when the dispatch would start, the reservation must
+// not be written at all. CreatePrepared's connection dial ignores the
+// context, so without the pre-dispatch check BeginResume could flip the
+// binding to RESUMING for a Create that never leaves this process, leaving
+// reconcileResuming to clean it up on the next resume.
+func TestResumeLockLostBeforeDispatchLeavesNoResumingBinding(t *testing.T) {
+	db := evacuationVolumeDB(t)
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
+	const sandboxID, snapID = "sb-lock-lost-dispatch", "snap-lock-lost-dispatch"
+	require.NoError(t, db.Create(&models.PauseSnapshotRecord{
+		SandboxID: sandboxID, SnapshotID: snapID, Status: pausesnap.StatusReady,
+		NodeID: "node-a", NodeIP: "origin-ip", InstanceType: "cubebox", Backend: "jfs", RemoteStatus: "ready",
+	}).Error)
+
+	p := gomonkey.NewPatches()
+	t.Cleanup(p.Reset)
+	p.ApplyFunc(dao.Default, func() *gorm.DB { return db })
+	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	p.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		return &cubebox.ListCubeSandboxResponse{}, nil
+	})
+	p.ApplyFuncReturn(localcache.ReadPublishedRoute, map[string]string{}, nil)
+	p.ApplyFuncReturn(localcache.RouteReadHealthy, true)
+	origGetProxy := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGetProxy })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }
+	origPlacement := decidePauseResumePlacementFn
+	t.Cleanup(func() { decidePauseResumePlacementFn = origPlacement })
+	decidePauseResumePlacementFn = func(context.Context, restoreplace.Input) (*restoreplace.Placement, error) {
+		return &restoreplace.Placement{NodeID: "node-b", NodeIP: "node-b-ip", CrossNode: true}, nil
+	}
+
+	// The whole resume runs under an already-lost KeepAlive lock.
+	heldCtx := sandboxlock.HeldContextForTest(sandboxlock.ErrLockLost)
+	createCalls := 0
+	p.ApplyFunc(cubelet.CreatePrepared, func(context.Context, string, *cubebox.RunCubeSandboxRequest, func() error) (*cubebox.RunCubeSandboxResponse, error) {
+		createCalls++
+		return &cubebox.RunCubeSandboxResponse{Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success}}, nil
+	})
+
+	res := resumeFromPauseSnapshot(heldCtx, &types.UpdateRequest{RequestID: "r", SandboxID: sandboxID, InstanceType: "cubebox"}, "origin-ip")
+
+	require.Zero(t, createCalls, "no Create may be attempted once the lock is already lost")
+	require.NotEqual(t, int(errorcode.ErrorCode_Success), res.Ret.RetCode, "a resume that never dispatched must not report success")
+	var row models.PauseSnapshotRecord
+	require.NoError(t, db.Where("sandbox_id = ? AND snapshot_id = ?", sandboxID, snapID).First(&row).Error)
+	require.Equal(t, pausesnap.StatusReady, row.Status, "the binding must stay READY: BeginResume was never called")
 	require.Empty(t, row.LastError)
 }

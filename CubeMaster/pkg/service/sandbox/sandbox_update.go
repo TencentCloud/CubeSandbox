@@ -143,6 +143,9 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		lockOpts.TTL = sandboxlock.PauseTTL
 	case "resume":
 		lockOpts.TTL = sandboxlock.ResumeTTL
+		// A resume that must fetch the rootfs on a new node can outlive the
+		// TTL; the whole callback is bounded by resumeCallbackBudget instead.
+		lockOpts.KeepAlive = true
 	}
 	err := sandboxlock.WithLock(ctx, req.SandboxID, lockOpts, func(ctx context.Context) error {
 		// Client/HTTP cancel must not abort bookkeeping or release the lock
@@ -164,7 +167,15 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		case "pause":
 			*rsp = *pauseSandbox(ctx, req, hostID, hostIP)
 		case "resume":
-			*rsp = *resumeFromPauseSnapshot(ctx, req, hostIP)
+			// KeepAlive renews the lock for the whole callback, so bound the
+			// whole resume -- placement, dispatch, reverts and bookkeeping --
+			// not just the Create dispatch. The context still ignores the
+			// caller's cancellation; only a deadline is added. Reverts
+			// detach from it, so a spent budget cannot strand a RESUMING
+			// binding.
+			rctx, cancelResume := context.WithTimeout(ctx, resumeCallbackBudget())
+			defer cancelResume()
+			*rsp = *resumeFromPauseSnapshot(rctx, req, hostIP)
 		}
 		return nil
 	})
