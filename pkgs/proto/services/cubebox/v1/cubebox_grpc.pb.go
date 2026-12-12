@@ -39,6 +39,8 @@ const (
 	CubeboxMgr_InspectStorageVolumes_FullMethodName     = "/cubelet.services.cubebox.v1.CubeboxMgr/InspectStorageVolumes"
 	CubeboxMgr_CleanupOrphanStorageFiles_FullMethodName = "/cubelet.services.cubebox.v1.CubeboxMgr/CleanupOrphanStorageFiles"
 	CubeboxMgr_GetSandboxEvents_FullMethodName          = "/cubelet.services.cubebox.v1.CubeboxMgr/GetSandboxEvents"
+	CubeboxMgr_ExportSnapshotPackage_FullMethodName     = "/cubelet.services.cubebox.v1.CubeboxMgr/ExportSnapshotPackage"
+	CubeboxMgr_ImportSnapshotPackage_FullMethodName     = "/cubelet.services.cubebox.v1.CubeboxMgr/ImportSnapshotPackage"
 )
 
 // CubeboxMgrClient is the client API for CubeboxMgr service.
@@ -83,6 +85,13 @@ type CubeboxMgrClient interface {
 	CleanupOrphanStorageFiles(ctx context.Context, in *CleanupOrphanStorageFilesRequest, opts ...grpc.CallOption) (*CleanupOrphanStorageFilesResponse, error)
 	// GetSandboxEvents returns events from the Cubelet owning the sandbox.
 	GetSandboxEvents(ctx context.Context, in *GetSandboxEventsRequest, opts ...grpc.CallOption) (*GetSandboxEventsResponse, error)
+	// ExportSnapshotPackage streams a local committed template snapshot package
+	// (manifest, metadata files, sparse rootfs & memory extents) for cross-node
+	// replication.
+	ExportSnapshotPackage(ctx context.Context, in *ExportSnapshotPackageRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SnapshotPackageChunk], error)
+	// ImportSnapshotPackage materializes a streamed template snapshot package on
+	// a target node's local CoW storage and writes its local snapshot catalog.
+	ImportSnapshotPackage(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SnapshotPackageChunk, ImportSnapshotPackageResponse], error)
 }
 
 type cubeboxMgrClient struct {
@@ -253,6 +262,38 @@ func (c *cubeboxMgrClient) GetSandboxEvents(ctx context.Context, in *GetSandboxE
 	return out, nil
 }
 
+func (c *cubeboxMgrClient) ExportSnapshotPackage(ctx context.Context, in *ExportSnapshotPackageRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SnapshotPackageChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &CubeboxMgr_ServiceDesc.Streams[0], CubeboxMgr_ExportSnapshotPackage_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ExportSnapshotPackageRequest, SnapshotPackageChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type CubeboxMgr_ExportSnapshotPackageClient = grpc.ServerStreamingClient[SnapshotPackageChunk]
+
+func (c *cubeboxMgrClient) ImportSnapshotPackage(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SnapshotPackageChunk, ImportSnapshotPackageResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &CubeboxMgr_ServiceDesc.Streams[1], CubeboxMgr_ImportSnapshotPackage_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[SnapshotPackageChunk, ImportSnapshotPackageResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type CubeboxMgr_ImportSnapshotPackageClient = grpc.ClientStreamingClient[SnapshotPackageChunk, ImportSnapshotPackageResponse]
+
 // CubeboxMgrServer is the server API for CubeboxMgr service.
 // All implementations must embed UnimplementedCubeboxMgrServer
 // for forward compatibility.
@@ -295,6 +336,13 @@ type CubeboxMgrServer interface {
 	CleanupOrphanStorageFiles(context.Context, *CleanupOrphanStorageFilesRequest) (*CleanupOrphanStorageFilesResponse, error)
 	// GetSandboxEvents returns events from the Cubelet owning the sandbox.
 	GetSandboxEvents(context.Context, *GetSandboxEventsRequest) (*GetSandboxEventsResponse, error)
+	// ExportSnapshotPackage streams a local committed template snapshot package
+	// (manifest, metadata files, sparse rootfs & memory extents) for cross-node
+	// replication.
+	ExportSnapshotPackage(*ExportSnapshotPackageRequest, grpc.ServerStreamingServer[SnapshotPackageChunk]) error
+	// ImportSnapshotPackage materializes a streamed template snapshot package on
+	// a target node's local CoW storage and writes its local snapshot catalog.
+	ImportSnapshotPackage(grpc.ClientStreamingServer[SnapshotPackageChunk, ImportSnapshotPackageResponse]) error
 	mustEmbedUnimplementedCubeboxMgrServer()
 }
 
@@ -352,6 +400,12 @@ func (UnimplementedCubeboxMgrServer) CleanupOrphanStorageFiles(context.Context, 
 }
 func (UnimplementedCubeboxMgrServer) GetSandboxEvents(context.Context, *GetSandboxEventsRequest) (*GetSandboxEventsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetSandboxEvents not implemented")
+}
+func (UnimplementedCubeboxMgrServer) ExportSnapshotPackage(*ExportSnapshotPackageRequest, grpc.ServerStreamingServer[SnapshotPackageChunk]) error {
+	return status.Error(codes.Unimplemented, "method ExportSnapshotPackage not implemented")
+}
+func (UnimplementedCubeboxMgrServer) ImportSnapshotPackage(grpc.ClientStreamingServer[SnapshotPackageChunk, ImportSnapshotPackageResponse]) error {
+	return status.Error(codes.Unimplemented, "method ImportSnapshotPackage not implemented")
 }
 func (UnimplementedCubeboxMgrServer) mustEmbedUnimplementedCubeboxMgrServer() {}
 func (UnimplementedCubeboxMgrServer) testEmbeddedByValue()                    {}
@@ -662,6 +716,24 @@ func _CubeboxMgr_GetSandboxEvents_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _CubeboxMgr_ExportSnapshotPackage_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ExportSnapshotPackageRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(CubeboxMgrServer).ExportSnapshotPackage(m, &grpc.GenericServerStream[ExportSnapshotPackageRequest, SnapshotPackageChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type CubeboxMgr_ExportSnapshotPackageServer = grpc.ServerStreamingServer[SnapshotPackageChunk]
+
+func _CubeboxMgr_ImportSnapshotPackage_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(CubeboxMgrServer).ImportSnapshotPackage(&grpc.GenericServerStream[SnapshotPackageChunk, ImportSnapshotPackageResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type CubeboxMgr_ImportSnapshotPackageServer = grpc.ClientStreamingServer[SnapshotPackageChunk, ImportSnapshotPackageResponse]
+
 // CubeboxMgr_ServiceDesc is the grpc.ServiceDesc for CubeboxMgr service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -734,6 +806,17 @@ var CubeboxMgr_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _CubeboxMgr_GetSandboxEvents_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "ExportSnapshotPackage",
+			Handler:       _CubeboxMgr_ExportSnapshotPackage_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "ImportSnapshotPackage",
+			Handler:       _CubeboxMgr_ImportSnapshotPackage_Handler,
+			ClientStreams: true,
+		},
+	},
 	Metadata: "services/cubebox/v1/cubebox.proto",
 }

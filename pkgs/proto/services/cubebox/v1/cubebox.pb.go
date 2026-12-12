@@ -332,6 +332,62 @@ func (ContainerState) EnumDescriptor() ([]byte, []int) {
 	return file_services_cubebox_v1_cubebox_proto_rawDescGZIP(), []int{5}
 }
 
+// SnapshotPackageChunkKind identifies the payload carried by a stream chunk.
+type SnapshotPackageChunkKind int32
+
+const (
+	SnapshotPackageChunkKind_SNAPSHOT_PACKAGE_CHUNK_UNKNOWN   SnapshotPackageChunkKind = 0
+	SnapshotPackageChunkKind_SNAPSHOT_PACKAGE_CHUNK_MANIFEST  SnapshotPackageChunkKind = 1
+	SnapshotPackageChunkKind_SNAPSHOT_PACKAGE_CHUNK_META_FILE SnapshotPackageChunkKind = 2
+	SnapshotPackageChunkKind_SNAPSHOT_PACKAGE_CHUNK_ROOTFS    SnapshotPackageChunkKind = 3
+	SnapshotPackageChunkKind_SNAPSHOT_PACKAGE_CHUNK_MEMORY    SnapshotPackageChunkKind = 4
+)
+
+// Enum value maps for SnapshotPackageChunkKind.
+var (
+	SnapshotPackageChunkKind_name = map[int32]string{
+		0: "SNAPSHOT_PACKAGE_CHUNK_UNKNOWN",
+		1: "SNAPSHOT_PACKAGE_CHUNK_MANIFEST",
+		2: "SNAPSHOT_PACKAGE_CHUNK_META_FILE",
+		3: "SNAPSHOT_PACKAGE_CHUNK_ROOTFS",
+		4: "SNAPSHOT_PACKAGE_CHUNK_MEMORY",
+	}
+	SnapshotPackageChunkKind_value = map[string]int32{
+		"SNAPSHOT_PACKAGE_CHUNK_UNKNOWN":   0,
+		"SNAPSHOT_PACKAGE_CHUNK_MANIFEST":  1,
+		"SNAPSHOT_PACKAGE_CHUNK_META_FILE": 2,
+		"SNAPSHOT_PACKAGE_CHUNK_ROOTFS":    3,
+		"SNAPSHOT_PACKAGE_CHUNK_MEMORY":    4,
+	}
+)
+
+func (x SnapshotPackageChunkKind) Enum() *SnapshotPackageChunkKind {
+	p := new(SnapshotPackageChunkKind)
+	*p = x
+	return p
+}
+
+func (x SnapshotPackageChunkKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SnapshotPackageChunkKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_services_cubebox_v1_cubebox_proto_enumTypes[6].Descriptor()
+}
+
+func (SnapshotPackageChunkKind) Type() protoreflect.EnumType {
+	return &file_services_cubebox_v1_cubebox_proto_enumTypes[6]
+}
+
+func (x SnapshotPackageChunkKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SnapshotPackageChunkKind.Descriptor instead.
+func (SnapshotPackageChunkKind) EnumDescriptor() ([]byte, []int) {
+	return file_services_cubebox_v1_cubebox_proto_rawDescGZIP(), []int{6}
+}
+
 // SELinuxOption are the labels to be applied to the container.
 type SELinuxOption struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -7354,6 +7410,277 @@ func (x *GetSandboxEventsResponse) GetNextCursorSeq() int64 {
 	return 0
 }
 
+// ExportSnapshotPackageRequest selects a local snapshot package to stream.
+type ExportSnapshotPackageRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestID     string                 `protobuf:"bytes,1,opt,name=requestID,proto3" json:"requestID,omitempty"`
+	TemplateID    string                 `protobuf:"bytes,2,opt,name=templateID,proto3" json:"templateID,omitempty"`
+	Backend       string                 `protobuf:"bytes,3,opt,name=backend,proto3" json:"backend,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExportSnapshotPackageRequest) Reset() {
+	*x = ExportSnapshotPackageRequest{}
+	mi := &file_services_cubebox_v1_cubebox_proto_msgTypes[88]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExportSnapshotPackageRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExportSnapshotPackageRequest) ProtoMessage() {}
+
+func (x *ExportSnapshotPackageRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_services_cubebox_v1_cubebox_proto_msgTypes[88]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExportSnapshotPackageRequest.ProtoReflect.Descriptor instead.
+func (*ExportSnapshotPackageRequest) Descriptor() ([]byte, []int) {
+	return file_services_cubebox_v1_cubebox_proto_rawDescGZIP(), []int{88}
+}
+
+func (x *ExportSnapshotPackageRequest) GetRequestID() string {
+	if x != nil {
+		return x.RequestID
+	}
+	return ""
+}
+
+func (x *ExportSnapshotPackageRequest) GetTemplateID() string {
+	if x != nil {
+		return x.TemplateID
+	}
+	return ""
+}
+
+func (x *ExportSnapshotPackageRequest) GetBackend() string {
+	if x != nil {
+		return x.Backend
+	}
+	return ""
+}
+
+// SnapshotPackageChunk is one frame in the Export/Import snapshot stream.
+type SnapshotPackageChunk struct {
+	state         protoimpl.MessageState   `protogen:"open.v1"`
+	Kind          SnapshotPackageChunkKind `protobuf:"varint,1,opt,name=kind,proto3,enum=cubelet.services.cubebox.v1.SnapshotPackageChunkKind" json:"kind,omitempty"`
+	Path          string                   `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	Offset        uint64                   `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
+	Data          []byte                   `protobuf:"bytes,4,opt,name=data,proto3" json:"data,omitempty"`
+	Eof           bool                     `protobuf:"varint,5,opt,name=eof,proto3" json:"eof,omitempty"`
+	RequestID     string                   `protobuf:"bytes,6,opt,name=requestID,proto3" json:"requestID,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotPackageChunk) Reset() {
+	*x = SnapshotPackageChunk{}
+	mi := &file_services_cubebox_v1_cubebox_proto_msgTypes[89]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotPackageChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotPackageChunk) ProtoMessage() {}
+
+func (x *SnapshotPackageChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_services_cubebox_v1_cubebox_proto_msgTypes[89]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotPackageChunk.ProtoReflect.Descriptor instead.
+func (*SnapshotPackageChunk) Descriptor() ([]byte, []int) {
+	return file_services_cubebox_v1_cubebox_proto_rawDescGZIP(), []int{89}
+}
+
+func (x *SnapshotPackageChunk) GetKind() SnapshotPackageChunkKind {
+	if x != nil {
+		return x.Kind
+	}
+	return SnapshotPackageChunkKind_SNAPSHOT_PACKAGE_CHUNK_UNKNOWN
+}
+
+func (x *SnapshotPackageChunk) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *SnapshotPackageChunk) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *SnapshotPackageChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *SnapshotPackageChunk) GetEof() bool {
+	if x != nil {
+		return x.Eof
+	}
+	return false
+}
+
+func (x *SnapshotPackageChunk) GetRequestID() string {
+	if x != nil {
+		return x.RequestID
+	}
+	return ""
+}
+
+// ImportSnapshotPackageResponse reports the materialized local snapshot package.
+type ImportSnapshotPackageResponse struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	RequestID         string                 `protobuf:"bytes,1,opt,name=requestID,proto3" json:"requestID,omitempty"`
+	TemplateID        string                 `protobuf:"bytes,2,opt,name=templateID,proto3" json:"templateID,omitempty"`
+	Ret               *v12.Ret               `protobuf:"bytes,3,opt,name=ret,proto3" json:"ret,omitempty"`
+	SnapshotPath      string                 `protobuf:"bytes,4,opt,name=snapshotPath,proto3" json:"snapshotPath,omitempty"`
+	RootfsVol         string                 `protobuf:"bytes,5,opt,name=rootfsVol,proto3" json:"rootfsVol,omitempty"`
+	MemoryVol         string                 `protobuf:"bytes,6,opt,name=memoryVol,proto3" json:"memoryVol,omitempty"`
+	GuestImageVersion string                 `protobuf:"bytes,7,opt,name=guestImageVersion,proto3" json:"guestImageVersion,omitempty"`
+	AgentVersion      string                 `protobuf:"bytes,8,opt,name=agentVersion,proto3" json:"agentVersion,omitempty"`
+	KernelVersion     string                 `protobuf:"bytes,9,opt,name=kernelVersion,proto3" json:"kernelVersion,omitempty"`
+	ShimVersion       string                 `protobuf:"bytes,10,opt,name=shimVersion,proto3" json:"shimVersion,omitempty"`
+	RootfsSizeBytes   uint64                 `protobuf:"varint,11,opt,name=rootfsSizeBytes,proto3" json:"rootfsSizeBytes,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ImportSnapshotPackageResponse) Reset() {
+	*x = ImportSnapshotPackageResponse{}
+	mi := &file_services_cubebox_v1_cubebox_proto_msgTypes[90]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ImportSnapshotPackageResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ImportSnapshotPackageResponse) ProtoMessage() {}
+
+func (x *ImportSnapshotPackageResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_services_cubebox_v1_cubebox_proto_msgTypes[90]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ImportSnapshotPackageResponse.ProtoReflect.Descriptor instead.
+func (*ImportSnapshotPackageResponse) Descriptor() ([]byte, []int) {
+	return file_services_cubebox_v1_cubebox_proto_rawDescGZIP(), []int{90}
+}
+
+func (x *ImportSnapshotPackageResponse) GetRequestID() string {
+	if x != nil {
+		return x.RequestID
+	}
+	return ""
+}
+
+func (x *ImportSnapshotPackageResponse) GetTemplateID() string {
+	if x != nil {
+		return x.TemplateID
+	}
+	return ""
+}
+
+func (x *ImportSnapshotPackageResponse) GetRet() *v12.Ret {
+	if x != nil {
+		return x.Ret
+	}
+	return nil
+}
+
+func (x *ImportSnapshotPackageResponse) GetSnapshotPath() string {
+	if x != nil {
+		return x.SnapshotPath
+	}
+	return ""
+}
+
+func (x *ImportSnapshotPackageResponse) GetRootfsVol() string {
+	if x != nil {
+		return x.RootfsVol
+	}
+	return ""
+}
+
+func (x *ImportSnapshotPackageResponse) GetMemoryVol() string {
+	if x != nil {
+		return x.MemoryVol
+	}
+	return ""
+}
+
+func (x *ImportSnapshotPackageResponse) GetGuestImageVersion() string {
+	if x != nil {
+		return x.GuestImageVersion
+	}
+	return ""
+}
+
+func (x *ImportSnapshotPackageResponse) GetAgentVersion() string {
+	if x != nil {
+		return x.AgentVersion
+	}
+	return ""
+}
+
+func (x *ImportSnapshotPackageResponse) GetKernelVersion() string {
+	if x != nil {
+		return x.KernelVersion
+	}
+	return ""
+}
+
+func (x *ImportSnapshotPackageResponse) GetShimVersion() string {
+	if x != nil {
+		return x.ShimVersion
+	}
+	return ""
+}
+
+func (x *ImportSnapshotPackageResponse) GetRootfsSizeBytes() uint64 {
+	if x != nil {
+		return x.RootfsSizeBytes
+	}
+	return 0
+}
+
 var File_services_cubebox_v1_cubebox_proto protoreflect.FileDescriptor
 
 const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
@@ -8005,7 +8332,35 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"nextCursor\x18\x04 \x01(\x03R\n" +
 	"nextCursor\x12\x18\n" +
 	"\ahasMore\x18\x05 \x01(\bR\ahasMore\x12$\n" +
-	"\rnextCursorSeq\x18\x06 \x01(\x03R\rnextCursorSeq*m\n" +
+	"\rnextCursorSeq\x18\x06 \x01(\x03R\rnextCursorSeq\"v\n" +
+	"\x1cExportSnapshotPackageRequest\x12\x1c\n" +
+	"\trequestID\x18\x01 \x01(\tR\trequestID\x12\x1e\n" +
+	"\n" +
+	"templateID\x18\x02 \x01(\tR\n" +
+	"templateID\x12\x18\n" +
+	"\abackend\x18\x03 \x01(\tR\abackend\"\xd1\x01\n" +
+	"\x14SnapshotPackageChunk\x12I\n" +
+	"\x04kind\x18\x01 \x01(\x0e25.cubelet.services.cubebox.v1.SnapshotPackageChunkKindR\x04kind\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12\x16\n" +
+	"\x06offset\x18\x03 \x01(\x04R\x06offset\x12\x12\n" +
+	"\x04data\x18\x04 \x01(\fR\x04data\x12\x10\n" +
+	"\x03eof\x18\x05 \x01(\bR\x03eof\x12\x1c\n" +
+	"\trequestID\x18\x06 \x01(\tR\trequestID\"\xb7\x03\n" +
+	"\x1dImportSnapshotPackageResponse\x12\x1c\n" +
+	"\trequestID\x18\x01 \x01(\tR\trequestID\x12\x1e\n" +
+	"\n" +
+	"templateID\x18\x02 \x01(\tR\n" +
+	"templateID\x124\n" +
+	"\x03ret\x18\x03 \x01(\v2\".cubelet.services.errorcode.v1.RetR\x03ret\x12\"\n" +
+	"\fsnapshotPath\x18\x04 \x01(\tR\fsnapshotPath\x12\x1c\n" +
+	"\trootfsVol\x18\x05 \x01(\tR\trootfsVol\x12\x1c\n" +
+	"\tmemoryVol\x18\x06 \x01(\tR\tmemoryVol\x12,\n" +
+	"\x11guestImageVersion\x18\a \x01(\tR\x11guestImageVersion\x12\"\n" +
+	"\fagentVersion\x18\b \x01(\tR\fagentVersion\x12$\n" +
+	"\rkernelVersion\x18\t \x01(\tR\rkernelVersion\x12 \n" +
+	"\vshimVersion\x18\n" +
+	" \x01(\tR\vshimVersion\x12(\n" +
+	"\x0frootfsSizeBytes\x18\v \x01(\x04R\x0frootfsSizeBytes*m\n" +
 	"\x10MountPropagation\x12\x17\n" +
 	"\x13PROPAGATION_PRIVATE\x10\x00\x12!\n" +
 	"\x1dPROPAGATION_HOST_TO_CONTAINER\x10\x01\x12\x1d\n" +
@@ -8029,7 +8384,13 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"\x10CONTAINER_EXITED\x10\x02\x12\x15\n" +
 	"\x11CONTAINER_UNKNOWN\x10\x03\x12\x15\n" +
 	"\x11CONTAINER_PAUSING\x10\x04\x12\x14\n" +
-	"\x10CONTAINER_PAUSED\x10\x052\x8b\x10\n" +
+	"\x10CONTAINER_PAUSED\x10\x05*\xcf\x01\n" +
+	"\x18SnapshotPackageChunkKind\x12\"\n" +
+	"\x1eSNAPSHOT_PACKAGE_CHUNK_UNKNOWN\x10\x00\x12#\n" +
+	"\x1fSNAPSHOT_PACKAGE_CHUNK_MANIFEST\x10\x01\x12$\n" +
+	" SNAPSHOT_PACKAGE_CHUNK_META_FILE\x10\x02\x12!\n" +
+	"\x1dSNAPSHOT_PACKAGE_CHUNK_ROOTFS\x10\x03\x12!\n" +
+	"\x1dSNAPSHOT_PACKAGE_CHUNK_MEMORY\x10\x042\xa0\x12\n" +
 	"\n" +
 	"CubeboxMgr\x12q\n" +
 	"\x06Create\x122.cubelet.services.cubebox.v1.RunCubeSandboxRequest\x1a3.cubelet.services.cubebox.v1.RunCubeSandboxResponse\x12z\n" +
@@ -8047,7 +8408,9 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"\x11GetStorageMetrics\x125.cubelet.services.cubebox.v1.GetStorageMetricsRequest\x1a6.cubelet.services.cubebox.v1.GetStorageMetricsResponse\x12\x8e\x01\n" +
 	"\x15InspectStorageVolumes\x129.cubelet.services.cubebox.v1.InspectStorageVolumesRequest\x1a:.cubelet.services.cubebox.v1.InspectStorageVolumesResponse\x12\x9a\x01\n" +
 	"\x19CleanupOrphanStorageFiles\x12=.cubelet.services.cubebox.v1.CleanupOrphanStorageFilesRequest\x1a>.cubelet.services.cubebox.v1.CleanupOrphanStorageFilesResponse\x12\x7f\n" +
-	"\x10GetSandboxEvents\x124.cubelet.services.cubebox.v1.GetSandboxEventsRequest\x1a5.cubelet.services.cubebox.v1.GetSandboxEventsResponseBLZJgithub.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1;cubeboxb\x06proto3"
+	"\x10GetSandboxEvents\x124.cubelet.services.cubebox.v1.GetSandboxEventsRequest\x1a5.cubelet.services.cubebox.v1.GetSandboxEventsResponse\x12\x87\x01\n" +
+	"\x15ExportSnapshotPackage\x129.cubelet.services.cubebox.v1.ExportSnapshotPackageRequest\x1a1.cubelet.services.cubebox.v1.SnapshotPackageChunk0\x01\x12\x88\x01\n" +
+	"\x15ImportSnapshotPackage\x121.cubelet.services.cubebox.v1.SnapshotPackageChunk\x1a:.cubelet.services.cubebox.v1.ImportSnapshotPackageResponse(\x01BLZJgithub.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1;cubeboxb\x06proto3"
 
 var (
 	file_services_cubebox_v1_cubebox_proto_rawDescOnce sync.Once
@@ -8061,8 +8424,8 @@ func file_services_cubebox_v1_cubebox_proto_rawDescGZIP() []byte {
 	return file_services_cubebox_v1_cubebox_proto_rawDescData
 }
 
-var file_services_cubebox_v1_cubebox_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_services_cubebox_v1_cubebox_proto_msgTypes = make([]protoimpl.MessageInfo, 101)
+var file_services_cubebox_v1_cubebox_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_services_cubebox_v1_cubebox_proto_msgTypes = make([]protoimpl.MessageInfo, 104)
 var file_services_cubebox_v1_cubebox_proto_goTypes = []any{
 	(MountPropagation)(0),                     // 0: cubelet.services.cubebox.v1.MountPropagation
 	(StorageMedium)(0),                        // 1: cubelet.services.cubebox.v1.StorageMedium
@@ -8070,253 +8433,263 @@ var file_services_cubebox_v1_cubebox_proto_goTypes = []any{
 	(InstanceType)(0),                         // 3: cubelet.services.cubebox.v1.InstanceType
 	(NetworkType)(0),                          // 4: cubelet.services.cubebox.v1.NetworkType
 	(ContainerState)(0),                       // 5: cubelet.services.cubebox.v1.ContainerState
-	(*SELinuxOption)(nil),                     // 6: cubelet.services.cubebox.v1.SELinuxOption
-	(*Capability)(nil),                        // 7: cubelet.services.cubebox.v1.Capability
-	(*Int64Value)(nil),                        // 8: cubelet.services.cubebox.v1.Int64Value
-	(*ContainerSecurityContext)(nil),          // 9: cubelet.services.cubebox.v1.ContainerSecurityContext
-	(*DNSConfig)(nil),                         // 10: cubelet.services.cubebox.v1.DNSConfig
-	(*RLimit)(nil),                            // 11: cubelet.services.cubebox.v1.RLimit
-	(*VolumeMounts)(nil),                      // 12: cubelet.services.cubebox.v1.VolumeMounts
-	(*TCPSocketAction)(nil),                   // 13: cubelet.services.cubebox.v1.TCPSocketAction
-	(*PingAction)(nil),                        // 14: cubelet.services.cubebox.v1.PingAction
-	(*HTTPGetAction)(nil),                     // 15: cubelet.services.cubebox.v1.HTTPGetAction
-	(*HTTPHeader)(nil),                        // 16: cubelet.services.cubebox.v1.HTTPHeader
-	(*ProbeHandler)(nil),                      // 17: cubelet.services.cubebox.v1.ProbeHandler
-	(*Probe)(nil),                             // 18: cubelet.services.cubebox.v1.Probe
-	(*LivenessProbe)(nil),                     // 19: cubelet.services.cubebox.v1.LivenessProbe
-	(*RestartBackoffConfig)(nil),              // 20: cubelet.services.cubebox.v1.RestartBackoffConfig
-	(*RestartStats)(nil),                      // 21: cubelet.services.cubebox.v1.RestartStats
-	(*LifecycleHandler)(nil),                  // 22: cubelet.services.cubebox.v1.LifecycleHandler
-	(*PreStop)(nil),                           // 23: cubelet.services.cubebox.v1.PreStop
-	(*PostStop)(nil),                          // 24: cubelet.services.cubebox.v1.PostStop
-	(*Hook)(nil),                              // 25: cubelet.services.cubebox.v1.Hook
-	(*Hooks)(nil),                             // 26: cubelet.services.cubebox.v1.Hooks
-	(*KeyValue)(nil),                          // 27: cubelet.services.cubebox.v1.KeyValue
-	(*HostAlias)(nil),                         // 28: cubelet.services.cubebox.v1.HostAlias
-	(*TemplateLifecycleCommands)(nil),         // 29: cubelet.services.cubebox.v1.TemplateLifecycleCommands
-	(*ContainerConfig)(nil),                   // 30: cubelet.services.cubebox.v1.ContainerConfig
-	(*OCIConfig)(nil),                         // 31: cubelet.services.cubebox.v1.OCIConfig
-	(*Device)(nil),                            // 32: cubelet.services.cubebox.v1.Device
-	(*CDIDevice)(nil),                         // 33: cubelet.services.cubebox.v1.CDIDevice
-	(*LinuxSeccompArg)(nil),                   // 34: cubelet.services.cubebox.v1.LinuxSeccompArg
-	(*SysCall)(nil),                           // 35: cubelet.services.cubebox.v1.SysCall
-	(*Resource)(nil),                          // 36: cubelet.services.cubebox.v1.Resource
-	(*EmptyDirVolumeSource)(nil),              // 37: cubelet.services.cubebox.v1.EmptyDirVolumeSource
-	(*SandboxPathVolumeSource)(nil),           // 38: cubelet.services.cubebox.v1.SandboxPathVolumeSource
-	(*HostDirSource)(nil),                     // 39: cubelet.services.cubebox.v1.HostDirSource
-	(*HostDirVolumeSources)(nil),              // 40: cubelet.services.cubebox.v1.HostDirVolumeSources
-	(*VolumeSource)(nil),                      // 41: cubelet.services.cubebox.v1.VolumeSource
-	(*Volume)(nil),                            // 42: cubelet.services.cubebox.v1.Volume
-	(*RunCubeSandboxRequest)(nil),             // 43: cubelet.services.cubebox.v1.RunCubeSandboxRequest
-	(*RunCubeSandboxResponse)(nil),            // 44: cubelet.services.cubebox.v1.RunCubeSandboxResponse
-	(*PortMapping)(nil),                       // 45: cubelet.services.cubebox.v1.PortMapping
-	(*CubeNetworkConfig)(nil),                 // 46: cubelet.services.cubebox.v1.CubeNetworkConfig
-	(*EgressRule)(nil),                        // 47: cubelet.services.cubebox.v1.EgressRule
-	(*EgressRuleMatch)(nil),                   // 48: cubelet.services.cubebox.v1.EgressRuleMatch
-	(*EgressRuleAction)(nil),                  // 49: cubelet.services.cubebox.v1.EgressRuleAction
-	(*EgressRuleInject)(nil),                  // 50: cubelet.services.cubebox.v1.EgressRuleInject
-	(*DestroyCubeSandboxRequest)(nil),         // 51: cubelet.services.cubebox.v1.DestroyCubeSandboxRequest
-	(*DestroyCubeSandboxResponse)(nil),        // 52: cubelet.services.cubebox.v1.DestroyCubeSandboxResponse
-	(*CubeSandbox)(nil),                       // 53: cubelet.services.cubebox.v1.CubeSandbox
-	(*Container)(nil),                         // 54: cubelet.services.cubebox.v1.Container
-	(*ContainerStateValue)(nil),               // 55: cubelet.services.cubebox.v1.ContainerStateValue
-	(*CubeSandboxFilter)(nil),                 // 56: cubelet.services.cubebox.v1.CubeSandboxFilter
-	(*ListCubeSandboxRequest)(nil),            // 57: cubelet.services.cubebox.v1.ListCubeSandboxRequest
-	(*ListCubeSandboxResponse)(nil),           // 58: cubelet.services.cubebox.v1.ListCubeSandboxResponse
-	(*UpdateCubeSandboxRequest)(nil),          // 59: cubelet.services.cubebox.v1.UpdateCubeSandboxRequest
-	(*UpdateCubeSandboxResponse)(nil),         // 60: cubelet.services.cubebox.v1.UpdateCubeSandboxResponse
-	(*IDMapping)(nil),                         // 61: cubelet.services.cubebox.v1.IDMapping
-	(*ListCubeSandboxOption)(nil),             // 62: cubelet.services.cubebox.v1.ListCubeSandboxOption
-	(*ExecCubeSandboxRequest)(nil),            // 63: cubelet.services.cubebox.v1.ExecCubeSandboxRequest
-	(*ExecCubeSandboxResponse)(nil),           // 64: cubelet.services.cubebox.v1.ExecCubeSandboxResponse
-	(*AppSnapshotRequest)(nil),                // 65: cubelet.services.cubebox.v1.AppSnapshotRequest
-	(*AppSnapshotResponse)(nil),               // 66: cubelet.services.cubebox.v1.AppSnapshotResponse
-	(*CommitSandboxRequest)(nil),              // 67: cubelet.services.cubebox.v1.CommitSandboxRequest
-	(*CommitSandboxResponse)(nil),             // 68: cubelet.services.cubebox.v1.CommitSandboxResponse
-	(*RollbackSandboxRequest)(nil),            // 69: cubelet.services.cubebox.v1.RollbackSandboxRequest
-	(*RollbackSandboxResponse)(nil),           // 70: cubelet.services.cubebox.v1.RollbackSandboxResponse
-	(*CowObjectRef)(nil),                      // 71: cubelet.services.cubebox.v1.CowObjectRef
-	(*CleanupTemplateRequest)(nil),            // 72: cubelet.services.cubebox.v1.CleanupTemplateRequest
-	(*CleanupTemplateResponse)(nil),           // 73: cubelet.services.cubebox.v1.CleanupTemplateResponse
-	(*ListSandboxSnapshotsRequest)(nil),       // 74: cubelet.services.cubebox.v1.ListSandboxSnapshotsRequest
-	(*CowObjectStatus)(nil),                   // 75: cubelet.services.cubebox.v1.CowObjectStatus
-	(*ListSandboxSnapshotsResponse)(nil),      // 76: cubelet.services.cubebox.v1.ListSandboxSnapshotsResponse
-	(*ListLocalSnapshotsRequest)(nil),         // 77: cubelet.services.cubebox.v1.ListLocalSnapshotsRequest
-	(*LocalSnapshotInfo)(nil),                 // 78: cubelet.services.cubebox.v1.LocalSnapshotInfo
-	(*ListLocalSnapshotsResponse)(nil),        // 79: cubelet.services.cubebox.v1.ListLocalSnapshotsResponse
-	(*GetLocalSnapshotRequest)(nil),           // 80: cubelet.services.cubebox.v1.GetLocalSnapshotRequest
-	(*GetLocalSnapshotResponse)(nil),          // 81: cubelet.services.cubebox.v1.GetLocalSnapshotResponse
-	(*GetStorageMetricsRequest)(nil),          // 82: cubelet.services.cubebox.v1.GetStorageMetricsRequest
-	(*GetStorageMetricsResponse)(nil),         // 83: cubelet.services.cubebox.v1.GetStorageMetricsResponse
-	(*StorageVolumeInfo)(nil),                 // 84: cubelet.services.cubebox.v1.StorageVolumeInfo
-	(*SandboxStorageInfo)(nil),                // 85: cubelet.services.cubebox.v1.SandboxStorageInfo
-	(*InspectStorageVolumesRequest)(nil),      // 86: cubelet.services.cubebox.v1.InspectStorageVolumesRequest
-	(*InspectStorageVolumesResponse)(nil),     // 87: cubelet.services.cubebox.v1.InspectStorageVolumesResponse
-	(*CleanupOrphanStorageFilesRequest)(nil),  // 88: cubelet.services.cubebox.v1.CleanupOrphanStorageFilesRequest
-	(*StorageOrphanEntry)(nil),                // 89: cubelet.services.cubebox.v1.StorageOrphanEntry
-	(*CleanupOrphanStorageFilesResponse)(nil), // 90: cubelet.services.cubebox.v1.CleanupOrphanStorageFilesResponse
-	(*GetSandboxEventsRequest)(nil),           // 91: cubelet.services.cubebox.v1.GetSandboxEventsRequest
-	(*SandboxEvent)(nil),                      // 92: cubelet.services.cubebox.v1.SandboxEvent
-	(*GetSandboxEventsResponse)(nil),          // 93: cubelet.services.cubebox.v1.GetSandboxEventsResponse
-	nil,                                       // 94: cubelet.services.cubebox.v1.ContainerConfig.SysctlsEntry
-	nil,                                       // 95: cubelet.services.cubebox.v1.ContainerConfig.AnnotationsEntry
-	nil,                                       // 96: cubelet.services.cubebox.v1.RunCubeSandboxRequest.AnnotationsEntry
-	nil,                                       // 97: cubelet.services.cubebox.v1.RunCubeSandboxRequest.LabelsEntry
-	nil,                                       // 98: cubelet.services.cubebox.v1.RunCubeSandboxResponse.ExtInfoEntry
-	nil,                                       // 99: cubelet.services.cubebox.v1.DestroyCubeSandboxRequest.AnnotationsEntry
-	nil,                                       // 100: cubelet.services.cubebox.v1.DestroyCubeSandboxResponse.ExtInfoEntry
-	nil,                                       // 101: cubelet.services.cubebox.v1.CubeSandbox.LabelsEntry
-	nil,                                       // 102: cubelet.services.cubebox.v1.Container.LabelsEntry
-	nil,                                       // 103: cubelet.services.cubebox.v1.CubeSandboxFilter.LabelSelectorEntry
-	nil,                                       // 104: cubelet.services.cubebox.v1.UpdateCubeSandboxRequest.AnnotationsEntry
-	nil,                                       // 105: cubelet.services.cubebox.v1.UpdateCubeSandboxResponse.ExtInfoEntry
-	nil,                                       // 106: cubelet.services.cubebox.v1.GetStorageMetricsResponse.MetricsEntry
-	(*v1.ImageSpec)(nil),                      // 107: cubelet.services.images.v1.ImageSpec
-	(*v1.ImageVolumeSource)(nil),              // 108: cubelet.services.images.v1.ImageVolumeSource
-	(*v11.PluginVolumeSource)(nil),            // 109: cubelet.services.volumeplugin.v1.PluginVolumeSource
-	(*v12.Ret)(nil),                           // 110: cubelet.services.errorcode.v1.Ret
+	(SnapshotPackageChunkKind)(0),             // 6: cubelet.services.cubebox.v1.SnapshotPackageChunkKind
+	(*SELinuxOption)(nil),                     // 7: cubelet.services.cubebox.v1.SELinuxOption
+	(*Capability)(nil),                        // 8: cubelet.services.cubebox.v1.Capability
+	(*Int64Value)(nil),                        // 9: cubelet.services.cubebox.v1.Int64Value
+	(*ContainerSecurityContext)(nil),          // 10: cubelet.services.cubebox.v1.ContainerSecurityContext
+	(*DNSConfig)(nil),                         // 11: cubelet.services.cubebox.v1.DNSConfig
+	(*RLimit)(nil),                            // 12: cubelet.services.cubebox.v1.RLimit
+	(*VolumeMounts)(nil),                      // 13: cubelet.services.cubebox.v1.VolumeMounts
+	(*TCPSocketAction)(nil),                   // 14: cubelet.services.cubebox.v1.TCPSocketAction
+	(*PingAction)(nil),                        // 15: cubelet.services.cubebox.v1.PingAction
+	(*HTTPGetAction)(nil),                     // 16: cubelet.services.cubebox.v1.HTTPGetAction
+	(*HTTPHeader)(nil),                        // 17: cubelet.services.cubebox.v1.HTTPHeader
+	(*ProbeHandler)(nil),                      // 18: cubelet.services.cubebox.v1.ProbeHandler
+	(*Probe)(nil),                             // 19: cubelet.services.cubebox.v1.Probe
+	(*LivenessProbe)(nil),                     // 20: cubelet.services.cubebox.v1.LivenessProbe
+	(*RestartBackoffConfig)(nil),              // 21: cubelet.services.cubebox.v1.RestartBackoffConfig
+	(*RestartStats)(nil),                      // 22: cubelet.services.cubebox.v1.RestartStats
+	(*LifecycleHandler)(nil),                  // 23: cubelet.services.cubebox.v1.LifecycleHandler
+	(*PreStop)(nil),                           // 24: cubelet.services.cubebox.v1.PreStop
+	(*PostStop)(nil),                          // 25: cubelet.services.cubebox.v1.PostStop
+	(*Hook)(nil),                              // 26: cubelet.services.cubebox.v1.Hook
+	(*Hooks)(nil),                             // 27: cubelet.services.cubebox.v1.Hooks
+	(*KeyValue)(nil),                          // 28: cubelet.services.cubebox.v1.KeyValue
+	(*HostAlias)(nil),                         // 29: cubelet.services.cubebox.v1.HostAlias
+	(*TemplateLifecycleCommands)(nil),         // 30: cubelet.services.cubebox.v1.TemplateLifecycleCommands
+	(*ContainerConfig)(nil),                   // 31: cubelet.services.cubebox.v1.ContainerConfig
+	(*OCIConfig)(nil),                         // 32: cubelet.services.cubebox.v1.OCIConfig
+	(*Device)(nil),                            // 33: cubelet.services.cubebox.v1.Device
+	(*CDIDevice)(nil),                         // 34: cubelet.services.cubebox.v1.CDIDevice
+	(*LinuxSeccompArg)(nil),                   // 35: cubelet.services.cubebox.v1.LinuxSeccompArg
+	(*SysCall)(nil),                           // 36: cubelet.services.cubebox.v1.SysCall
+	(*Resource)(nil),                          // 37: cubelet.services.cubebox.v1.Resource
+	(*EmptyDirVolumeSource)(nil),              // 38: cubelet.services.cubebox.v1.EmptyDirVolumeSource
+	(*SandboxPathVolumeSource)(nil),           // 39: cubelet.services.cubebox.v1.SandboxPathVolumeSource
+	(*HostDirSource)(nil),                     // 40: cubelet.services.cubebox.v1.HostDirSource
+	(*HostDirVolumeSources)(nil),              // 41: cubelet.services.cubebox.v1.HostDirVolumeSources
+	(*VolumeSource)(nil),                      // 42: cubelet.services.cubebox.v1.VolumeSource
+	(*Volume)(nil),                            // 43: cubelet.services.cubebox.v1.Volume
+	(*RunCubeSandboxRequest)(nil),             // 44: cubelet.services.cubebox.v1.RunCubeSandboxRequest
+	(*RunCubeSandboxResponse)(nil),            // 45: cubelet.services.cubebox.v1.RunCubeSandboxResponse
+	(*PortMapping)(nil),                       // 46: cubelet.services.cubebox.v1.PortMapping
+	(*CubeNetworkConfig)(nil),                 // 47: cubelet.services.cubebox.v1.CubeNetworkConfig
+	(*EgressRule)(nil),                        // 48: cubelet.services.cubebox.v1.EgressRule
+	(*EgressRuleMatch)(nil),                   // 49: cubelet.services.cubebox.v1.EgressRuleMatch
+	(*EgressRuleAction)(nil),                  // 50: cubelet.services.cubebox.v1.EgressRuleAction
+	(*EgressRuleInject)(nil),                  // 51: cubelet.services.cubebox.v1.EgressRuleInject
+	(*DestroyCubeSandboxRequest)(nil),         // 52: cubelet.services.cubebox.v1.DestroyCubeSandboxRequest
+	(*DestroyCubeSandboxResponse)(nil),        // 53: cubelet.services.cubebox.v1.DestroyCubeSandboxResponse
+	(*CubeSandbox)(nil),                       // 54: cubelet.services.cubebox.v1.CubeSandbox
+	(*Container)(nil),                         // 55: cubelet.services.cubebox.v1.Container
+	(*ContainerStateValue)(nil),               // 56: cubelet.services.cubebox.v1.ContainerStateValue
+	(*CubeSandboxFilter)(nil),                 // 57: cubelet.services.cubebox.v1.CubeSandboxFilter
+	(*ListCubeSandboxRequest)(nil),            // 58: cubelet.services.cubebox.v1.ListCubeSandboxRequest
+	(*ListCubeSandboxResponse)(nil),           // 59: cubelet.services.cubebox.v1.ListCubeSandboxResponse
+	(*UpdateCubeSandboxRequest)(nil),          // 60: cubelet.services.cubebox.v1.UpdateCubeSandboxRequest
+	(*UpdateCubeSandboxResponse)(nil),         // 61: cubelet.services.cubebox.v1.UpdateCubeSandboxResponse
+	(*IDMapping)(nil),                         // 62: cubelet.services.cubebox.v1.IDMapping
+	(*ListCubeSandboxOption)(nil),             // 63: cubelet.services.cubebox.v1.ListCubeSandboxOption
+	(*ExecCubeSandboxRequest)(nil),            // 64: cubelet.services.cubebox.v1.ExecCubeSandboxRequest
+	(*ExecCubeSandboxResponse)(nil),           // 65: cubelet.services.cubebox.v1.ExecCubeSandboxResponse
+	(*AppSnapshotRequest)(nil),                // 66: cubelet.services.cubebox.v1.AppSnapshotRequest
+	(*AppSnapshotResponse)(nil),               // 67: cubelet.services.cubebox.v1.AppSnapshotResponse
+	(*CommitSandboxRequest)(nil),              // 68: cubelet.services.cubebox.v1.CommitSandboxRequest
+	(*CommitSandboxResponse)(nil),             // 69: cubelet.services.cubebox.v1.CommitSandboxResponse
+	(*RollbackSandboxRequest)(nil),            // 70: cubelet.services.cubebox.v1.RollbackSandboxRequest
+	(*RollbackSandboxResponse)(nil),           // 71: cubelet.services.cubebox.v1.RollbackSandboxResponse
+	(*CowObjectRef)(nil),                      // 72: cubelet.services.cubebox.v1.CowObjectRef
+	(*CleanupTemplateRequest)(nil),            // 73: cubelet.services.cubebox.v1.CleanupTemplateRequest
+	(*CleanupTemplateResponse)(nil),           // 74: cubelet.services.cubebox.v1.CleanupTemplateResponse
+	(*ListSandboxSnapshotsRequest)(nil),       // 75: cubelet.services.cubebox.v1.ListSandboxSnapshotsRequest
+	(*CowObjectStatus)(nil),                   // 76: cubelet.services.cubebox.v1.CowObjectStatus
+	(*ListSandboxSnapshotsResponse)(nil),      // 77: cubelet.services.cubebox.v1.ListSandboxSnapshotsResponse
+	(*ListLocalSnapshotsRequest)(nil),         // 78: cubelet.services.cubebox.v1.ListLocalSnapshotsRequest
+	(*LocalSnapshotInfo)(nil),                 // 79: cubelet.services.cubebox.v1.LocalSnapshotInfo
+	(*ListLocalSnapshotsResponse)(nil),        // 80: cubelet.services.cubebox.v1.ListLocalSnapshotsResponse
+	(*GetLocalSnapshotRequest)(nil),           // 81: cubelet.services.cubebox.v1.GetLocalSnapshotRequest
+	(*GetLocalSnapshotResponse)(nil),          // 82: cubelet.services.cubebox.v1.GetLocalSnapshotResponse
+	(*GetStorageMetricsRequest)(nil),          // 83: cubelet.services.cubebox.v1.GetStorageMetricsRequest
+	(*GetStorageMetricsResponse)(nil),         // 84: cubelet.services.cubebox.v1.GetStorageMetricsResponse
+	(*StorageVolumeInfo)(nil),                 // 85: cubelet.services.cubebox.v1.StorageVolumeInfo
+	(*SandboxStorageInfo)(nil),                // 86: cubelet.services.cubebox.v1.SandboxStorageInfo
+	(*InspectStorageVolumesRequest)(nil),      // 87: cubelet.services.cubebox.v1.InspectStorageVolumesRequest
+	(*InspectStorageVolumesResponse)(nil),     // 88: cubelet.services.cubebox.v1.InspectStorageVolumesResponse
+	(*CleanupOrphanStorageFilesRequest)(nil),  // 89: cubelet.services.cubebox.v1.CleanupOrphanStorageFilesRequest
+	(*StorageOrphanEntry)(nil),                // 90: cubelet.services.cubebox.v1.StorageOrphanEntry
+	(*CleanupOrphanStorageFilesResponse)(nil), // 91: cubelet.services.cubebox.v1.CleanupOrphanStorageFilesResponse
+	(*GetSandboxEventsRequest)(nil),           // 92: cubelet.services.cubebox.v1.GetSandboxEventsRequest
+	(*SandboxEvent)(nil),                      // 93: cubelet.services.cubebox.v1.SandboxEvent
+	(*GetSandboxEventsResponse)(nil),          // 94: cubelet.services.cubebox.v1.GetSandboxEventsResponse
+	(*ExportSnapshotPackageRequest)(nil),      // 95: cubelet.services.cubebox.v1.ExportSnapshotPackageRequest
+	(*SnapshotPackageChunk)(nil),              // 96: cubelet.services.cubebox.v1.SnapshotPackageChunk
+	(*ImportSnapshotPackageResponse)(nil),     // 97: cubelet.services.cubebox.v1.ImportSnapshotPackageResponse
+	nil,                                       // 98: cubelet.services.cubebox.v1.ContainerConfig.SysctlsEntry
+	nil,                                       // 99: cubelet.services.cubebox.v1.ContainerConfig.AnnotationsEntry
+	nil,                                       // 100: cubelet.services.cubebox.v1.RunCubeSandboxRequest.AnnotationsEntry
+	nil,                                       // 101: cubelet.services.cubebox.v1.RunCubeSandboxRequest.LabelsEntry
+	nil,                                       // 102: cubelet.services.cubebox.v1.RunCubeSandboxResponse.ExtInfoEntry
+	nil,                                       // 103: cubelet.services.cubebox.v1.DestroyCubeSandboxRequest.AnnotationsEntry
+	nil,                                       // 104: cubelet.services.cubebox.v1.DestroyCubeSandboxResponse.ExtInfoEntry
+	nil,                                       // 105: cubelet.services.cubebox.v1.CubeSandbox.LabelsEntry
+	nil,                                       // 106: cubelet.services.cubebox.v1.Container.LabelsEntry
+	nil,                                       // 107: cubelet.services.cubebox.v1.CubeSandboxFilter.LabelSelectorEntry
+	nil,                                       // 108: cubelet.services.cubebox.v1.UpdateCubeSandboxRequest.AnnotationsEntry
+	nil,                                       // 109: cubelet.services.cubebox.v1.UpdateCubeSandboxResponse.ExtInfoEntry
+	nil,                                       // 110: cubelet.services.cubebox.v1.GetStorageMetricsResponse.MetricsEntry
+	(*v1.ImageSpec)(nil),                      // 111: cubelet.services.images.v1.ImageSpec
+	(*v1.ImageVolumeSource)(nil),              // 112: cubelet.services.images.v1.ImageVolumeSource
+	(*v11.PluginVolumeSource)(nil),            // 113: cubelet.services.volumeplugin.v1.PluginVolumeSource
+	(*v12.Ret)(nil),                           // 114: cubelet.services.errorcode.v1.Ret
 }
 var file_services_cubebox_v1_cubebox_proto_depIdxs = []int32{
-	7,   // 0: cubelet.services.cubebox.v1.ContainerSecurityContext.capabilities:type_name -> cubelet.services.cubebox.v1.Capability
-	8,   // 1: cubelet.services.cubebox.v1.ContainerSecurityContext.run_as_user:type_name -> cubelet.services.cubebox.v1.Int64Value
-	8,   // 2: cubelet.services.cubebox.v1.ContainerSecurityContext.run_as_group:type_name -> cubelet.services.cubebox.v1.Int64Value
+	8,   // 0: cubelet.services.cubebox.v1.ContainerSecurityContext.capabilities:type_name -> cubelet.services.cubebox.v1.Capability
+	9,   // 1: cubelet.services.cubebox.v1.ContainerSecurityContext.run_as_user:type_name -> cubelet.services.cubebox.v1.Int64Value
+	9,   // 2: cubelet.services.cubebox.v1.ContainerSecurityContext.run_as_group:type_name -> cubelet.services.cubebox.v1.Int64Value
 	0,   // 3: cubelet.services.cubebox.v1.VolumeMounts.propagation:type_name -> cubelet.services.cubebox.v1.MountPropagation
-	61,  // 4: cubelet.services.cubebox.v1.VolumeMounts.uidMappings:type_name -> cubelet.services.cubebox.v1.IDMapping
-	61,  // 5: cubelet.services.cubebox.v1.VolumeMounts.gidMappings:type_name -> cubelet.services.cubebox.v1.IDMapping
-	16,  // 6: cubelet.services.cubebox.v1.HTTPGetAction.http_headers:type_name -> cubelet.services.cubebox.v1.HTTPHeader
-	13,  // 7: cubelet.services.cubebox.v1.ProbeHandler.tcp_socket:type_name -> cubelet.services.cubebox.v1.TCPSocketAction
-	14,  // 8: cubelet.services.cubebox.v1.ProbeHandler.ping:type_name -> cubelet.services.cubebox.v1.PingAction
-	15,  // 9: cubelet.services.cubebox.v1.ProbeHandler.http_get:type_name -> cubelet.services.cubebox.v1.HTTPGetAction
-	17,  // 10: cubelet.services.cubebox.v1.Probe.probe_handler:type_name -> cubelet.services.cubebox.v1.ProbeHandler
-	17,  // 11: cubelet.services.cubebox.v1.LivenessProbe.probe_handler:type_name -> cubelet.services.cubebox.v1.ProbeHandler
-	15,  // 12: cubelet.services.cubebox.v1.LifecycleHandler.http_get:type_name -> cubelet.services.cubebox.v1.HTTPGetAction
-	22,  // 13: cubelet.services.cubebox.v1.PreStop.lifecyle_handler:type_name -> cubelet.services.cubebox.v1.LifecycleHandler
-	22,  // 14: cubelet.services.cubebox.v1.PostStop.lifecyle_handler:type_name -> cubelet.services.cubebox.v1.LifecycleHandler
-	25,  // 15: cubelet.services.cubebox.v1.Hooks.Prestart:type_name -> cubelet.services.cubebox.v1.Hook
-	107, // 16: cubelet.services.cubebox.v1.ContainerConfig.image:type_name -> cubelet.services.images.v1.ImageSpec
-	27,  // 17: cubelet.services.cubebox.v1.ContainerConfig.envs:type_name -> cubelet.services.cubebox.v1.KeyValue
-	12,  // 18: cubelet.services.cubebox.v1.ContainerConfig.volume_mounts:type_name -> cubelet.services.cubebox.v1.VolumeMounts
-	11,  // 19: cubelet.services.cubebox.v1.ContainerConfig.r_limit:type_name -> cubelet.services.cubebox.v1.RLimit
-	36,  // 20: cubelet.services.cubebox.v1.ContainerConfig.resources:type_name -> cubelet.services.cubebox.v1.Resource
-	9,   // 21: cubelet.services.cubebox.v1.ContainerConfig.security_context:type_name -> cubelet.services.cubebox.v1.ContainerSecurityContext
-	18,  // 22: cubelet.services.cubebox.v1.ContainerConfig.probe:type_name -> cubelet.services.cubebox.v1.Probe
-	94,  // 23: cubelet.services.cubebox.v1.ContainerConfig.sysctls:type_name -> cubelet.services.cubebox.v1.ContainerConfig.SysctlsEntry
-	35,  // 24: cubelet.services.cubebox.v1.ContainerConfig.syscalls:type_name -> cubelet.services.cubebox.v1.SysCall
-	10,  // 25: cubelet.services.cubebox.v1.ContainerConfig.dns_config:type_name -> cubelet.services.cubebox.v1.DNSConfig
-	95,  // 26: cubelet.services.cubebox.v1.ContainerConfig.annotations:type_name -> cubelet.services.cubebox.v1.ContainerConfig.AnnotationsEntry
-	28,  // 27: cubelet.services.cubebox.v1.ContainerConfig.hostAliases:type_name -> cubelet.services.cubebox.v1.HostAlias
-	23,  // 28: cubelet.services.cubebox.v1.ContainerConfig.prestop:type_name -> cubelet.services.cubebox.v1.PreStop
-	24,  // 29: cubelet.services.cubebox.v1.ContainerConfig.poststop:type_name -> cubelet.services.cubebox.v1.PostStop
-	26,  // 30: cubelet.services.cubebox.v1.ContainerConfig.hooks:type_name -> cubelet.services.cubebox.v1.Hooks
-	31,  // 31: cubelet.services.cubebox.v1.ContainerConfig.oci_config:type_name -> cubelet.services.cubebox.v1.OCIConfig
-	19,  // 32: cubelet.services.cubebox.v1.ContainerConfig.liveness_probe:type_name -> cubelet.services.cubebox.v1.LivenessProbe
-	29,  // 33: cubelet.services.cubebox.v1.ContainerConfig.lifecycle:type_name -> cubelet.services.cubebox.v1.TemplateLifecycleCommands
-	32,  // 34: cubelet.services.cubebox.v1.OCIConfig.devices:type_name -> cubelet.services.cubebox.v1.Device
-	33,  // 35: cubelet.services.cubebox.v1.OCIConfig.cdi_devices:type_name -> cubelet.services.cubebox.v1.CDIDevice
-	34,  // 36: cubelet.services.cubebox.v1.SysCall.args:type_name -> cubelet.services.cubebox.v1.LinuxSeccompArg
+	62,  // 4: cubelet.services.cubebox.v1.VolumeMounts.uidMappings:type_name -> cubelet.services.cubebox.v1.IDMapping
+	62,  // 5: cubelet.services.cubebox.v1.VolumeMounts.gidMappings:type_name -> cubelet.services.cubebox.v1.IDMapping
+	17,  // 6: cubelet.services.cubebox.v1.HTTPGetAction.http_headers:type_name -> cubelet.services.cubebox.v1.HTTPHeader
+	14,  // 7: cubelet.services.cubebox.v1.ProbeHandler.tcp_socket:type_name -> cubelet.services.cubebox.v1.TCPSocketAction
+	15,  // 8: cubelet.services.cubebox.v1.ProbeHandler.ping:type_name -> cubelet.services.cubebox.v1.PingAction
+	16,  // 9: cubelet.services.cubebox.v1.ProbeHandler.http_get:type_name -> cubelet.services.cubebox.v1.HTTPGetAction
+	18,  // 10: cubelet.services.cubebox.v1.Probe.probe_handler:type_name -> cubelet.services.cubebox.v1.ProbeHandler
+	18,  // 11: cubelet.services.cubebox.v1.LivenessProbe.probe_handler:type_name -> cubelet.services.cubebox.v1.ProbeHandler
+	16,  // 12: cubelet.services.cubebox.v1.LifecycleHandler.http_get:type_name -> cubelet.services.cubebox.v1.HTTPGetAction
+	23,  // 13: cubelet.services.cubebox.v1.PreStop.lifecyle_handler:type_name -> cubelet.services.cubebox.v1.LifecycleHandler
+	23,  // 14: cubelet.services.cubebox.v1.PostStop.lifecyle_handler:type_name -> cubelet.services.cubebox.v1.LifecycleHandler
+	26,  // 15: cubelet.services.cubebox.v1.Hooks.Prestart:type_name -> cubelet.services.cubebox.v1.Hook
+	111, // 16: cubelet.services.cubebox.v1.ContainerConfig.image:type_name -> cubelet.services.images.v1.ImageSpec
+	28,  // 17: cubelet.services.cubebox.v1.ContainerConfig.envs:type_name -> cubelet.services.cubebox.v1.KeyValue
+	13,  // 18: cubelet.services.cubebox.v1.ContainerConfig.volume_mounts:type_name -> cubelet.services.cubebox.v1.VolumeMounts
+	12,  // 19: cubelet.services.cubebox.v1.ContainerConfig.r_limit:type_name -> cubelet.services.cubebox.v1.RLimit
+	37,  // 20: cubelet.services.cubebox.v1.ContainerConfig.resources:type_name -> cubelet.services.cubebox.v1.Resource
+	10,  // 21: cubelet.services.cubebox.v1.ContainerConfig.security_context:type_name -> cubelet.services.cubebox.v1.ContainerSecurityContext
+	19,  // 22: cubelet.services.cubebox.v1.ContainerConfig.probe:type_name -> cubelet.services.cubebox.v1.Probe
+	98,  // 23: cubelet.services.cubebox.v1.ContainerConfig.sysctls:type_name -> cubelet.services.cubebox.v1.ContainerConfig.SysctlsEntry
+	36,  // 24: cubelet.services.cubebox.v1.ContainerConfig.syscalls:type_name -> cubelet.services.cubebox.v1.SysCall
+	11,  // 25: cubelet.services.cubebox.v1.ContainerConfig.dns_config:type_name -> cubelet.services.cubebox.v1.DNSConfig
+	99,  // 26: cubelet.services.cubebox.v1.ContainerConfig.annotations:type_name -> cubelet.services.cubebox.v1.ContainerConfig.AnnotationsEntry
+	29,  // 27: cubelet.services.cubebox.v1.ContainerConfig.hostAliases:type_name -> cubelet.services.cubebox.v1.HostAlias
+	24,  // 28: cubelet.services.cubebox.v1.ContainerConfig.prestop:type_name -> cubelet.services.cubebox.v1.PreStop
+	25,  // 29: cubelet.services.cubebox.v1.ContainerConfig.poststop:type_name -> cubelet.services.cubebox.v1.PostStop
+	27,  // 30: cubelet.services.cubebox.v1.ContainerConfig.hooks:type_name -> cubelet.services.cubebox.v1.Hooks
+	32,  // 31: cubelet.services.cubebox.v1.ContainerConfig.oci_config:type_name -> cubelet.services.cubebox.v1.OCIConfig
+	20,  // 32: cubelet.services.cubebox.v1.ContainerConfig.liveness_probe:type_name -> cubelet.services.cubebox.v1.LivenessProbe
+	30,  // 33: cubelet.services.cubebox.v1.ContainerConfig.lifecycle:type_name -> cubelet.services.cubebox.v1.TemplateLifecycleCommands
+	33,  // 34: cubelet.services.cubebox.v1.OCIConfig.devices:type_name -> cubelet.services.cubebox.v1.Device
+	34,  // 35: cubelet.services.cubebox.v1.OCIConfig.cdi_devices:type_name -> cubelet.services.cubebox.v1.CDIDevice
+	35,  // 36: cubelet.services.cubebox.v1.SysCall.args:type_name -> cubelet.services.cubebox.v1.LinuxSeccompArg
 	1,   // 37: cubelet.services.cubebox.v1.EmptyDirVolumeSource.Medium:type_name -> cubelet.services.cubebox.v1.StorageMedium
-	39,  // 38: cubelet.services.cubebox.v1.HostDirVolumeSources.volume_sources:type_name -> cubelet.services.cubebox.v1.HostDirSource
-	37,  // 39: cubelet.services.cubebox.v1.VolumeSource.empty_dir:type_name -> cubelet.services.cubebox.v1.EmptyDirVolumeSource
-	38,  // 40: cubelet.services.cubebox.v1.VolumeSource.sandbox_path:type_name -> cubelet.services.cubebox.v1.SandboxPathVolumeSource
-	40,  // 41: cubelet.services.cubebox.v1.VolumeSource.host_dir_volumes:type_name -> cubelet.services.cubebox.v1.HostDirVolumeSources
-	108, // 42: cubelet.services.cubebox.v1.VolumeSource.image:type_name -> cubelet.services.images.v1.ImageVolumeSource
-	109, // 43: cubelet.services.cubebox.v1.VolumeSource.plugin_volume:type_name -> cubelet.services.volumeplugin.v1.PluginVolumeSource
-	41,  // 44: cubelet.services.cubebox.v1.Volume.volume_source:type_name -> cubelet.services.cubebox.v1.VolumeSource
-	42,  // 45: cubelet.services.cubebox.v1.RunCubeSandboxRequest.volumes:type_name -> cubelet.services.cubebox.v1.Volume
-	30,  // 46: cubelet.services.cubebox.v1.RunCubeSandboxRequest.containers:type_name -> cubelet.services.cubebox.v1.ContainerConfig
-	96,  // 47: cubelet.services.cubebox.v1.RunCubeSandboxRequest.annotations:type_name -> cubelet.services.cubebox.v1.RunCubeSandboxRequest.AnnotationsEntry
-	97,  // 48: cubelet.services.cubebox.v1.RunCubeSandboxRequest.labels:type_name -> cubelet.services.cubebox.v1.RunCubeSandboxRequest.LabelsEntry
-	46,  // 49: cubelet.services.cubebox.v1.RunCubeSandboxRequest.cube_network_config:type_name -> cubelet.services.cubebox.v1.CubeNetworkConfig
-	20,  // 50: cubelet.services.cubebox.v1.RunCubeSandboxRequest.restart_backoff:type_name -> cubelet.services.cubebox.v1.RestartBackoffConfig
-	110, // 51: cubelet.services.cubebox.v1.RunCubeSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	98,  // 52: cubelet.services.cubebox.v1.RunCubeSandboxResponse.ext_info:type_name -> cubelet.services.cubebox.v1.RunCubeSandboxResponse.ExtInfoEntry
-	45,  // 53: cubelet.services.cubebox.v1.RunCubeSandboxResponse.port_mappings:type_name -> cubelet.services.cubebox.v1.PortMapping
-	47,  // 54: cubelet.services.cubebox.v1.CubeNetworkConfig.rules:type_name -> cubelet.services.cubebox.v1.EgressRule
-	48,  // 55: cubelet.services.cubebox.v1.EgressRule.match:type_name -> cubelet.services.cubebox.v1.EgressRuleMatch
-	49,  // 56: cubelet.services.cubebox.v1.EgressRule.action:type_name -> cubelet.services.cubebox.v1.EgressRuleAction
-	50,  // 57: cubelet.services.cubebox.v1.EgressRuleAction.inject:type_name -> cubelet.services.cubebox.v1.EgressRuleInject
-	99,  // 58: cubelet.services.cubebox.v1.DestroyCubeSandboxRequest.annotations:type_name -> cubelet.services.cubebox.v1.DestroyCubeSandboxRequest.AnnotationsEntry
-	56,  // 59: cubelet.services.cubebox.v1.DestroyCubeSandboxRequest.filter:type_name -> cubelet.services.cubebox.v1.CubeSandboxFilter
-	110, // 60: cubelet.services.cubebox.v1.DestroyCubeSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	100, // 61: cubelet.services.cubebox.v1.DestroyCubeSandboxResponse.ext_info:type_name -> cubelet.services.cubebox.v1.DestroyCubeSandboxResponse.ExtInfoEntry
-	54,  // 62: cubelet.services.cubebox.v1.CubeSandbox.containers:type_name -> cubelet.services.cubebox.v1.Container
-	45,  // 63: cubelet.services.cubebox.v1.CubeSandbox.port_mappings:type_name -> cubelet.services.cubebox.v1.PortMapping
-	101, // 64: cubelet.services.cubebox.v1.CubeSandbox.labels:type_name -> cubelet.services.cubebox.v1.CubeSandbox.LabelsEntry
-	36,  // 65: cubelet.services.cubebox.v1.Container.resources:type_name -> cubelet.services.cubebox.v1.Resource
+	40,  // 38: cubelet.services.cubebox.v1.HostDirVolumeSources.volume_sources:type_name -> cubelet.services.cubebox.v1.HostDirSource
+	38,  // 39: cubelet.services.cubebox.v1.VolumeSource.empty_dir:type_name -> cubelet.services.cubebox.v1.EmptyDirVolumeSource
+	39,  // 40: cubelet.services.cubebox.v1.VolumeSource.sandbox_path:type_name -> cubelet.services.cubebox.v1.SandboxPathVolumeSource
+	41,  // 41: cubelet.services.cubebox.v1.VolumeSource.host_dir_volumes:type_name -> cubelet.services.cubebox.v1.HostDirVolumeSources
+	112, // 42: cubelet.services.cubebox.v1.VolumeSource.image:type_name -> cubelet.services.images.v1.ImageVolumeSource
+	113, // 43: cubelet.services.cubebox.v1.VolumeSource.plugin_volume:type_name -> cubelet.services.volumeplugin.v1.PluginVolumeSource
+	42,  // 44: cubelet.services.cubebox.v1.Volume.volume_source:type_name -> cubelet.services.cubebox.v1.VolumeSource
+	43,  // 45: cubelet.services.cubebox.v1.RunCubeSandboxRequest.volumes:type_name -> cubelet.services.cubebox.v1.Volume
+	31,  // 46: cubelet.services.cubebox.v1.RunCubeSandboxRequest.containers:type_name -> cubelet.services.cubebox.v1.ContainerConfig
+	100, // 47: cubelet.services.cubebox.v1.RunCubeSandboxRequest.annotations:type_name -> cubelet.services.cubebox.v1.RunCubeSandboxRequest.AnnotationsEntry
+	101, // 48: cubelet.services.cubebox.v1.RunCubeSandboxRequest.labels:type_name -> cubelet.services.cubebox.v1.RunCubeSandboxRequest.LabelsEntry
+	47,  // 49: cubelet.services.cubebox.v1.RunCubeSandboxRequest.cube_network_config:type_name -> cubelet.services.cubebox.v1.CubeNetworkConfig
+	21,  // 50: cubelet.services.cubebox.v1.RunCubeSandboxRequest.restart_backoff:type_name -> cubelet.services.cubebox.v1.RestartBackoffConfig
+	114, // 51: cubelet.services.cubebox.v1.RunCubeSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	102, // 52: cubelet.services.cubebox.v1.RunCubeSandboxResponse.ext_info:type_name -> cubelet.services.cubebox.v1.RunCubeSandboxResponse.ExtInfoEntry
+	46,  // 53: cubelet.services.cubebox.v1.RunCubeSandboxResponse.port_mappings:type_name -> cubelet.services.cubebox.v1.PortMapping
+	48,  // 54: cubelet.services.cubebox.v1.CubeNetworkConfig.rules:type_name -> cubelet.services.cubebox.v1.EgressRule
+	49,  // 55: cubelet.services.cubebox.v1.EgressRule.match:type_name -> cubelet.services.cubebox.v1.EgressRuleMatch
+	50,  // 56: cubelet.services.cubebox.v1.EgressRule.action:type_name -> cubelet.services.cubebox.v1.EgressRuleAction
+	51,  // 57: cubelet.services.cubebox.v1.EgressRuleAction.inject:type_name -> cubelet.services.cubebox.v1.EgressRuleInject
+	103, // 58: cubelet.services.cubebox.v1.DestroyCubeSandboxRequest.annotations:type_name -> cubelet.services.cubebox.v1.DestroyCubeSandboxRequest.AnnotationsEntry
+	57,  // 59: cubelet.services.cubebox.v1.DestroyCubeSandboxRequest.filter:type_name -> cubelet.services.cubebox.v1.CubeSandboxFilter
+	114, // 60: cubelet.services.cubebox.v1.DestroyCubeSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	104, // 61: cubelet.services.cubebox.v1.DestroyCubeSandboxResponse.ext_info:type_name -> cubelet.services.cubebox.v1.DestroyCubeSandboxResponse.ExtInfoEntry
+	55,  // 62: cubelet.services.cubebox.v1.CubeSandbox.containers:type_name -> cubelet.services.cubebox.v1.Container
+	46,  // 63: cubelet.services.cubebox.v1.CubeSandbox.port_mappings:type_name -> cubelet.services.cubebox.v1.PortMapping
+	105, // 64: cubelet.services.cubebox.v1.CubeSandbox.labels:type_name -> cubelet.services.cubebox.v1.CubeSandbox.LabelsEntry
+	37,  // 65: cubelet.services.cubebox.v1.Container.resources:type_name -> cubelet.services.cubebox.v1.Resource
 	5,   // 66: cubelet.services.cubebox.v1.Container.state:type_name -> cubelet.services.cubebox.v1.ContainerState
-	102, // 67: cubelet.services.cubebox.v1.Container.labels:type_name -> cubelet.services.cubebox.v1.Container.LabelsEntry
-	12,  // 68: cubelet.services.cubebox.v1.Container.volume_mounts:type_name -> cubelet.services.cubebox.v1.VolumeMounts
-	21,  // 69: cubelet.services.cubebox.v1.Container.restart_stats:type_name -> cubelet.services.cubebox.v1.RestartStats
+	106, // 67: cubelet.services.cubebox.v1.Container.labels:type_name -> cubelet.services.cubebox.v1.Container.LabelsEntry
+	13,  // 68: cubelet.services.cubebox.v1.Container.volume_mounts:type_name -> cubelet.services.cubebox.v1.VolumeMounts
+	22,  // 69: cubelet.services.cubebox.v1.Container.restart_stats:type_name -> cubelet.services.cubebox.v1.RestartStats
 	5,   // 70: cubelet.services.cubebox.v1.ContainerStateValue.state:type_name -> cubelet.services.cubebox.v1.ContainerState
-	55,  // 71: cubelet.services.cubebox.v1.CubeSandboxFilter.state:type_name -> cubelet.services.cubebox.v1.ContainerStateValue
-	103, // 72: cubelet.services.cubebox.v1.CubeSandboxFilter.label_selector:type_name -> cubelet.services.cubebox.v1.CubeSandboxFilter.LabelSelectorEntry
-	56,  // 73: cubelet.services.cubebox.v1.ListCubeSandboxRequest.filter:type_name -> cubelet.services.cubebox.v1.CubeSandboxFilter
-	62,  // 74: cubelet.services.cubebox.v1.ListCubeSandboxRequest.option:type_name -> cubelet.services.cubebox.v1.ListCubeSandboxOption
-	53,  // 75: cubelet.services.cubebox.v1.ListCubeSandboxResponse.items:type_name -> cubelet.services.cubebox.v1.CubeSandbox
-	104, // 76: cubelet.services.cubebox.v1.UpdateCubeSandboxRequest.annotations:type_name -> cubelet.services.cubebox.v1.UpdateCubeSandboxRequest.AnnotationsEntry
-	46,  // 77: cubelet.services.cubebox.v1.UpdateCubeSandboxRequest.cube_network_config:type_name -> cubelet.services.cubebox.v1.CubeNetworkConfig
-	110, // 78: cubelet.services.cubebox.v1.UpdateCubeSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	105, // 79: cubelet.services.cubebox.v1.UpdateCubeSandboxResponse.ext_info:type_name -> cubelet.services.cubebox.v1.UpdateCubeSandboxResponse.ExtInfoEntry
-	110, // 80: cubelet.services.cubebox.v1.ExecCubeSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	43,  // 81: cubelet.services.cubebox.v1.AppSnapshotRequest.create_request:type_name -> cubelet.services.cubebox.v1.RunCubeSandboxRequest
-	110, // 82: cubelet.services.cubebox.v1.AppSnapshotResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	110, // 83: cubelet.services.cubebox.v1.CommitSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	110, // 84: cubelet.services.cubebox.v1.RollbackSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	71,  // 85: cubelet.services.cubebox.v1.CleanupTemplateRequest.objects:type_name -> cubelet.services.cubebox.v1.CowObjectRef
-	110, // 86: cubelet.services.cubebox.v1.CleanupTemplateResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	71,  // 87: cubelet.services.cubebox.v1.ListSandboxSnapshotsRequest.objects:type_name -> cubelet.services.cubebox.v1.CowObjectRef
-	110, // 88: cubelet.services.cubebox.v1.ListSandboxSnapshotsResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	75,  // 89: cubelet.services.cubebox.v1.ListSandboxSnapshotsResponse.objects:type_name -> cubelet.services.cubebox.v1.CowObjectStatus
-	110, // 90: cubelet.services.cubebox.v1.ListLocalSnapshotsResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	78,  // 91: cubelet.services.cubebox.v1.ListLocalSnapshotsResponse.snapshots:type_name -> cubelet.services.cubebox.v1.LocalSnapshotInfo
-	110, // 92: cubelet.services.cubebox.v1.GetLocalSnapshotResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	78,  // 93: cubelet.services.cubebox.v1.GetLocalSnapshotResponse.snapshot:type_name -> cubelet.services.cubebox.v1.LocalSnapshotInfo
-	110, // 94: cubelet.services.cubebox.v1.GetStorageMetricsResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	106, // 95: cubelet.services.cubebox.v1.GetStorageMetricsResponse.metrics:type_name -> cubelet.services.cubebox.v1.GetStorageMetricsResponse.MetricsEntry
-	84,  // 96: cubelet.services.cubebox.v1.SandboxStorageInfo.volumes:type_name -> cubelet.services.cubebox.v1.StorageVolumeInfo
-	110, // 97: cubelet.services.cubebox.v1.InspectStorageVolumesResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	85,  // 98: cubelet.services.cubebox.v1.InspectStorageVolumesResponse.sandboxes:type_name -> cubelet.services.cubebox.v1.SandboxStorageInfo
-	110, // 99: cubelet.services.cubebox.v1.CleanupOrphanStorageFilesResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	89,  // 100: cubelet.services.cubebox.v1.CleanupOrphanStorageFilesResponse.orphans:type_name -> cubelet.services.cubebox.v1.StorageOrphanEntry
-	110, // 101: cubelet.services.cubebox.v1.GetSandboxEventsResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
-	92,  // 102: cubelet.services.cubebox.v1.GetSandboxEventsResponse.events:type_name -> cubelet.services.cubebox.v1.SandboxEvent
-	43,  // 103: cubelet.services.cubebox.v1.CubeboxMgr.Create:input_type -> cubelet.services.cubebox.v1.RunCubeSandboxRequest
-	51,  // 104: cubelet.services.cubebox.v1.CubeboxMgr.Destroy:input_type -> cubelet.services.cubebox.v1.DestroyCubeSandboxRequest
-	57,  // 105: cubelet.services.cubebox.v1.CubeboxMgr.List:input_type -> cubelet.services.cubebox.v1.ListCubeSandboxRequest
-	59,  // 106: cubelet.services.cubebox.v1.CubeboxMgr.Update:input_type -> cubelet.services.cubebox.v1.UpdateCubeSandboxRequest
-	63,  // 107: cubelet.services.cubebox.v1.CubeboxMgr.Exec:input_type -> cubelet.services.cubebox.v1.ExecCubeSandboxRequest
-	65,  // 108: cubelet.services.cubebox.v1.CubeboxMgr.AppSnapshot:input_type -> cubelet.services.cubebox.v1.AppSnapshotRequest
-	67,  // 109: cubelet.services.cubebox.v1.CubeboxMgr.CommitSandbox:input_type -> cubelet.services.cubebox.v1.CommitSandboxRequest
-	69,  // 110: cubelet.services.cubebox.v1.CubeboxMgr.RollbackSandbox:input_type -> cubelet.services.cubebox.v1.RollbackSandboxRequest
-	72,  // 111: cubelet.services.cubebox.v1.CubeboxMgr.CleanupTemplate:input_type -> cubelet.services.cubebox.v1.CleanupTemplateRequest
-	74,  // 112: cubelet.services.cubebox.v1.CubeboxMgr.ListSandboxSnapshots:input_type -> cubelet.services.cubebox.v1.ListSandboxSnapshotsRequest
-	77,  // 113: cubelet.services.cubebox.v1.CubeboxMgr.ListLocalSnapshots:input_type -> cubelet.services.cubebox.v1.ListLocalSnapshotsRequest
-	80,  // 114: cubelet.services.cubebox.v1.CubeboxMgr.GetLocalSnapshot:input_type -> cubelet.services.cubebox.v1.GetLocalSnapshotRequest
-	82,  // 115: cubelet.services.cubebox.v1.CubeboxMgr.GetStorageMetrics:input_type -> cubelet.services.cubebox.v1.GetStorageMetricsRequest
-	86,  // 116: cubelet.services.cubebox.v1.CubeboxMgr.InspectStorageVolumes:input_type -> cubelet.services.cubebox.v1.InspectStorageVolumesRequest
-	88,  // 117: cubelet.services.cubebox.v1.CubeboxMgr.CleanupOrphanStorageFiles:input_type -> cubelet.services.cubebox.v1.CleanupOrphanStorageFilesRequest
-	91,  // 118: cubelet.services.cubebox.v1.CubeboxMgr.GetSandboxEvents:input_type -> cubelet.services.cubebox.v1.GetSandboxEventsRequest
-	44,  // 119: cubelet.services.cubebox.v1.CubeboxMgr.Create:output_type -> cubelet.services.cubebox.v1.RunCubeSandboxResponse
-	52,  // 120: cubelet.services.cubebox.v1.CubeboxMgr.Destroy:output_type -> cubelet.services.cubebox.v1.DestroyCubeSandboxResponse
-	58,  // 121: cubelet.services.cubebox.v1.CubeboxMgr.List:output_type -> cubelet.services.cubebox.v1.ListCubeSandboxResponse
-	60,  // 122: cubelet.services.cubebox.v1.CubeboxMgr.Update:output_type -> cubelet.services.cubebox.v1.UpdateCubeSandboxResponse
-	64,  // 123: cubelet.services.cubebox.v1.CubeboxMgr.Exec:output_type -> cubelet.services.cubebox.v1.ExecCubeSandboxResponse
-	66,  // 124: cubelet.services.cubebox.v1.CubeboxMgr.AppSnapshot:output_type -> cubelet.services.cubebox.v1.AppSnapshotResponse
-	68,  // 125: cubelet.services.cubebox.v1.CubeboxMgr.CommitSandbox:output_type -> cubelet.services.cubebox.v1.CommitSandboxResponse
-	70,  // 126: cubelet.services.cubebox.v1.CubeboxMgr.RollbackSandbox:output_type -> cubelet.services.cubebox.v1.RollbackSandboxResponse
-	73,  // 127: cubelet.services.cubebox.v1.CubeboxMgr.CleanupTemplate:output_type -> cubelet.services.cubebox.v1.CleanupTemplateResponse
-	76,  // 128: cubelet.services.cubebox.v1.CubeboxMgr.ListSandboxSnapshots:output_type -> cubelet.services.cubebox.v1.ListSandboxSnapshotsResponse
-	79,  // 129: cubelet.services.cubebox.v1.CubeboxMgr.ListLocalSnapshots:output_type -> cubelet.services.cubebox.v1.ListLocalSnapshotsResponse
-	81,  // 130: cubelet.services.cubebox.v1.CubeboxMgr.GetLocalSnapshot:output_type -> cubelet.services.cubebox.v1.GetLocalSnapshotResponse
-	83,  // 131: cubelet.services.cubebox.v1.CubeboxMgr.GetStorageMetrics:output_type -> cubelet.services.cubebox.v1.GetStorageMetricsResponse
-	87,  // 132: cubelet.services.cubebox.v1.CubeboxMgr.InspectStorageVolumes:output_type -> cubelet.services.cubebox.v1.InspectStorageVolumesResponse
-	90,  // 133: cubelet.services.cubebox.v1.CubeboxMgr.CleanupOrphanStorageFiles:output_type -> cubelet.services.cubebox.v1.CleanupOrphanStorageFilesResponse
-	93,  // 134: cubelet.services.cubebox.v1.CubeboxMgr.GetSandboxEvents:output_type -> cubelet.services.cubebox.v1.GetSandboxEventsResponse
-	119, // [119:135] is the sub-list for method output_type
-	103, // [103:119] is the sub-list for method input_type
-	103, // [103:103] is the sub-list for extension type_name
-	103, // [103:103] is the sub-list for extension extendee
-	0,   // [0:103] is the sub-list for field type_name
+	56,  // 71: cubelet.services.cubebox.v1.CubeSandboxFilter.state:type_name -> cubelet.services.cubebox.v1.ContainerStateValue
+	107, // 72: cubelet.services.cubebox.v1.CubeSandboxFilter.label_selector:type_name -> cubelet.services.cubebox.v1.CubeSandboxFilter.LabelSelectorEntry
+	57,  // 73: cubelet.services.cubebox.v1.ListCubeSandboxRequest.filter:type_name -> cubelet.services.cubebox.v1.CubeSandboxFilter
+	63,  // 74: cubelet.services.cubebox.v1.ListCubeSandboxRequest.option:type_name -> cubelet.services.cubebox.v1.ListCubeSandboxOption
+	54,  // 75: cubelet.services.cubebox.v1.ListCubeSandboxResponse.items:type_name -> cubelet.services.cubebox.v1.CubeSandbox
+	108, // 76: cubelet.services.cubebox.v1.UpdateCubeSandboxRequest.annotations:type_name -> cubelet.services.cubebox.v1.UpdateCubeSandboxRequest.AnnotationsEntry
+	47,  // 77: cubelet.services.cubebox.v1.UpdateCubeSandboxRequest.cube_network_config:type_name -> cubelet.services.cubebox.v1.CubeNetworkConfig
+	114, // 78: cubelet.services.cubebox.v1.UpdateCubeSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	109, // 79: cubelet.services.cubebox.v1.UpdateCubeSandboxResponse.ext_info:type_name -> cubelet.services.cubebox.v1.UpdateCubeSandboxResponse.ExtInfoEntry
+	114, // 80: cubelet.services.cubebox.v1.ExecCubeSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	44,  // 81: cubelet.services.cubebox.v1.AppSnapshotRequest.create_request:type_name -> cubelet.services.cubebox.v1.RunCubeSandboxRequest
+	114, // 82: cubelet.services.cubebox.v1.AppSnapshotResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	114, // 83: cubelet.services.cubebox.v1.CommitSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	114, // 84: cubelet.services.cubebox.v1.RollbackSandboxResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	72,  // 85: cubelet.services.cubebox.v1.CleanupTemplateRequest.objects:type_name -> cubelet.services.cubebox.v1.CowObjectRef
+	114, // 86: cubelet.services.cubebox.v1.CleanupTemplateResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	72,  // 87: cubelet.services.cubebox.v1.ListSandboxSnapshotsRequest.objects:type_name -> cubelet.services.cubebox.v1.CowObjectRef
+	114, // 88: cubelet.services.cubebox.v1.ListSandboxSnapshotsResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	76,  // 89: cubelet.services.cubebox.v1.ListSandboxSnapshotsResponse.objects:type_name -> cubelet.services.cubebox.v1.CowObjectStatus
+	114, // 90: cubelet.services.cubebox.v1.ListLocalSnapshotsResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	79,  // 91: cubelet.services.cubebox.v1.ListLocalSnapshotsResponse.snapshots:type_name -> cubelet.services.cubebox.v1.LocalSnapshotInfo
+	114, // 92: cubelet.services.cubebox.v1.GetLocalSnapshotResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	79,  // 93: cubelet.services.cubebox.v1.GetLocalSnapshotResponse.snapshot:type_name -> cubelet.services.cubebox.v1.LocalSnapshotInfo
+	114, // 94: cubelet.services.cubebox.v1.GetStorageMetricsResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	110, // 95: cubelet.services.cubebox.v1.GetStorageMetricsResponse.metrics:type_name -> cubelet.services.cubebox.v1.GetStorageMetricsResponse.MetricsEntry
+	85,  // 96: cubelet.services.cubebox.v1.SandboxStorageInfo.volumes:type_name -> cubelet.services.cubebox.v1.StorageVolumeInfo
+	114, // 97: cubelet.services.cubebox.v1.InspectStorageVolumesResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	86,  // 98: cubelet.services.cubebox.v1.InspectStorageVolumesResponse.sandboxes:type_name -> cubelet.services.cubebox.v1.SandboxStorageInfo
+	114, // 99: cubelet.services.cubebox.v1.CleanupOrphanStorageFilesResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	90,  // 100: cubelet.services.cubebox.v1.CleanupOrphanStorageFilesResponse.orphans:type_name -> cubelet.services.cubebox.v1.StorageOrphanEntry
+	114, // 101: cubelet.services.cubebox.v1.GetSandboxEventsResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	93,  // 102: cubelet.services.cubebox.v1.GetSandboxEventsResponse.events:type_name -> cubelet.services.cubebox.v1.SandboxEvent
+	6,   // 103: cubelet.services.cubebox.v1.SnapshotPackageChunk.kind:type_name -> cubelet.services.cubebox.v1.SnapshotPackageChunkKind
+	114, // 104: cubelet.services.cubebox.v1.ImportSnapshotPackageResponse.ret:type_name -> cubelet.services.errorcode.v1.Ret
+	44,  // 105: cubelet.services.cubebox.v1.CubeboxMgr.Create:input_type -> cubelet.services.cubebox.v1.RunCubeSandboxRequest
+	52,  // 106: cubelet.services.cubebox.v1.CubeboxMgr.Destroy:input_type -> cubelet.services.cubebox.v1.DestroyCubeSandboxRequest
+	58,  // 107: cubelet.services.cubebox.v1.CubeboxMgr.List:input_type -> cubelet.services.cubebox.v1.ListCubeSandboxRequest
+	60,  // 108: cubelet.services.cubebox.v1.CubeboxMgr.Update:input_type -> cubelet.services.cubebox.v1.UpdateCubeSandboxRequest
+	64,  // 109: cubelet.services.cubebox.v1.CubeboxMgr.Exec:input_type -> cubelet.services.cubebox.v1.ExecCubeSandboxRequest
+	66,  // 110: cubelet.services.cubebox.v1.CubeboxMgr.AppSnapshot:input_type -> cubelet.services.cubebox.v1.AppSnapshotRequest
+	68,  // 111: cubelet.services.cubebox.v1.CubeboxMgr.CommitSandbox:input_type -> cubelet.services.cubebox.v1.CommitSandboxRequest
+	70,  // 112: cubelet.services.cubebox.v1.CubeboxMgr.RollbackSandbox:input_type -> cubelet.services.cubebox.v1.RollbackSandboxRequest
+	73,  // 113: cubelet.services.cubebox.v1.CubeboxMgr.CleanupTemplate:input_type -> cubelet.services.cubebox.v1.CleanupTemplateRequest
+	75,  // 114: cubelet.services.cubebox.v1.CubeboxMgr.ListSandboxSnapshots:input_type -> cubelet.services.cubebox.v1.ListSandboxSnapshotsRequest
+	78,  // 115: cubelet.services.cubebox.v1.CubeboxMgr.ListLocalSnapshots:input_type -> cubelet.services.cubebox.v1.ListLocalSnapshotsRequest
+	81,  // 116: cubelet.services.cubebox.v1.CubeboxMgr.GetLocalSnapshot:input_type -> cubelet.services.cubebox.v1.GetLocalSnapshotRequest
+	83,  // 117: cubelet.services.cubebox.v1.CubeboxMgr.GetStorageMetrics:input_type -> cubelet.services.cubebox.v1.GetStorageMetricsRequest
+	87,  // 118: cubelet.services.cubebox.v1.CubeboxMgr.InspectStorageVolumes:input_type -> cubelet.services.cubebox.v1.InspectStorageVolumesRequest
+	89,  // 119: cubelet.services.cubebox.v1.CubeboxMgr.CleanupOrphanStorageFiles:input_type -> cubelet.services.cubebox.v1.CleanupOrphanStorageFilesRequest
+	92,  // 120: cubelet.services.cubebox.v1.CubeboxMgr.GetSandboxEvents:input_type -> cubelet.services.cubebox.v1.GetSandboxEventsRequest
+	95,  // 121: cubelet.services.cubebox.v1.CubeboxMgr.ExportSnapshotPackage:input_type -> cubelet.services.cubebox.v1.ExportSnapshotPackageRequest
+	96,  // 122: cubelet.services.cubebox.v1.CubeboxMgr.ImportSnapshotPackage:input_type -> cubelet.services.cubebox.v1.SnapshotPackageChunk
+	45,  // 123: cubelet.services.cubebox.v1.CubeboxMgr.Create:output_type -> cubelet.services.cubebox.v1.RunCubeSandboxResponse
+	53,  // 124: cubelet.services.cubebox.v1.CubeboxMgr.Destroy:output_type -> cubelet.services.cubebox.v1.DestroyCubeSandboxResponse
+	59,  // 125: cubelet.services.cubebox.v1.CubeboxMgr.List:output_type -> cubelet.services.cubebox.v1.ListCubeSandboxResponse
+	61,  // 126: cubelet.services.cubebox.v1.CubeboxMgr.Update:output_type -> cubelet.services.cubebox.v1.UpdateCubeSandboxResponse
+	65,  // 127: cubelet.services.cubebox.v1.CubeboxMgr.Exec:output_type -> cubelet.services.cubebox.v1.ExecCubeSandboxResponse
+	67,  // 128: cubelet.services.cubebox.v1.CubeboxMgr.AppSnapshot:output_type -> cubelet.services.cubebox.v1.AppSnapshotResponse
+	69,  // 129: cubelet.services.cubebox.v1.CubeboxMgr.CommitSandbox:output_type -> cubelet.services.cubebox.v1.CommitSandboxResponse
+	71,  // 130: cubelet.services.cubebox.v1.CubeboxMgr.RollbackSandbox:output_type -> cubelet.services.cubebox.v1.RollbackSandboxResponse
+	74,  // 131: cubelet.services.cubebox.v1.CubeboxMgr.CleanupTemplate:output_type -> cubelet.services.cubebox.v1.CleanupTemplateResponse
+	77,  // 132: cubelet.services.cubebox.v1.CubeboxMgr.ListSandboxSnapshots:output_type -> cubelet.services.cubebox.v1.ListSandboxSnapshotsResponse
+	80,  // 133: cubelet.services.cubebox.v1.CubeboxMgr.ListLocalSnapshots:output_type -> cubelet.services.cubebox.v1.ListLocalSnapshotsResponse
+	82,  // 134: cubelet.services.cubebox.v1.CubeboxMgr.GetLocalSnapshot:output_type -> cubelet.services.cubebox.v1.GetLocalSnapshotResponse
+	84,  // 135: cubelet.services.cubebox.v1.CubeboxMgr.GetStorageMetrics:output_type -> cubelet.services.cubebox.v1.GetStorageMetricsResponse
+	88,  // 136: cubelet.services.cubebox.v1.CubeboxMgr.InspectStorageVolumes:output_type -> cubelet.services.cubebox.v1.InspectStorageVolumesResponse
+	91,  // 137: cubelet.services.cubebox.v1.CubeboxMgr.CleanupOrphanStorageFiles:output_type -> cubelet.services.cubebox.v1.CleanupOrphanStorageFilesResponse
+	94,  // 138: cubelet.services.cubebox.v1.CubeboxMgr.GetSandboxEvents:output_type -> cubelet.services.cubebox.v1.GetSandboxEventsResponse
+	96,  // 139: cubelet.services.cubebox.v1.CubeboxMgr.ExportSnapshotPackage:output_type -> cubelet.services.cubebox.v1.SnapshotPackageChunk
+	97,  // 140: cubelet.services.cubebox.v1.CubeboxMgr.ImportSnapshotPackage:output_type -> cubelet.services.cubebox.v1.ImportSnapshotPackageResponse
+	123, // [123:141] is the sub-list for method output_type
+	105, // [105:123] is the sub-list for method input_type
+	105, // [105:105] is the sub-list for extension type_name
+	105, // [105:105] is the sub-list for extension extendee
+	0,   // [0:105] is the sub-list for field type_name
 }
 
 func init() { file_services_cubebox_v1_cubebox_proto_init() }
@@ -8341,8 +8714,8 @@ func file_services_cubebox_v1_cubebox_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_services_cubebox_v1_cubebox_proto_rawDesc), len(file_services_cubebox_v1_cubebox_proto_rawDesc)),
-			NumEnums:      6,
-			NumMessages:   101,
+			NumEnums:      7,
+			NumMessages:   104,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

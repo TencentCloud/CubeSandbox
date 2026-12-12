@@ -241,6 +241,9 @@ func RedoNeedsFullRebuild(ctx context.Context, jobID string) bool {
 	if err != nil {
 		return true
 	}
+	if def, defErr := GetDefinition(ctx, job.TemplateID); defErr == nil && isCommittedTemplateDefinition(def) {
+		return false
+	}
 	return redoJobRecordNeedsFullRebuild(ctx, job)
 }
 
@@ -267,6 +270,7 @@ type redoSubmissionPlan struct {
 	backend          string
 	targetNodes      []*node.Node
 	needsFullRebuild bool
+	skipInUseCheck   bool
 }
 
 func buildRedoSubmissionPlan(ctx context.Context, db *gorm.DB, definition *models.TemplateDefinition, jobID string, normalized *types.RedoTemplateFromImageReq) (*redoSubmissionPlan, error) {
@@ -293,6 +297,9 @@ func buildRedoSubmissionPlan(ctx context.Context, db *gorm.DB, definition *model
 		} else if !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
 			return nil, lookupErr
 		}
+	}
+	if isCommittedTemplateDefinition(definition) {
+		return buildCommitRedoSubmissionPlan(ctx, definition, latestJob, jobID, normalized)
 	}
 	sourceReq, err := unmarshalTemplateImageJobRequest(sourceJob.RequestJSON)
 	if err != nil {
@@ -354,12 +361,15 @@ func SubmitRedoTemplateFromImage(ctx context.Context, req *types.RedoTemplateFro
 	if err != nil {
 		return nil, err
 	}
-	checkedScope, err := checkRedoTemplateInUse(
-		ctx, normalized.TemplateID, preflightPlan.instanceType, preflightPlan.backend,
-		preflightPlan.needsFullRebuild, preflightPlan.targetNodes,
-	)
-	if err != nil {
-		return nil, err
+	var checkedScope redoInUseScope
+	if !preflightPlan.skipInUseCheck {
+		checkedScope, err = checkRedoTemplateInUse(
+			ctx, normalized.TemplateID, preflightPlan.instanceType, preflightPlan.backend,
+			preflightPlan.needsFullRebuild, preflightPlan.targetNodes,
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var (
@@ -376,12 +386,14 @@ func SubmitRedoTemplateFromImage(ctx context.Context, req *types.RedoTemplateFro
 			if err != nil {
 				return err
 			}
-			_, curScope := newRedoInUseScope(
-				normalized.TemplateID, plan.instanceType, plan.backend,
-				plan.needsFullRebuild, plan.targetNodes,
-			)
-			if !checkedScope.covers(curScope) {
-				return ErrRedoTemplateScopeChanged
+			if !plan.skipInUseCheck {
+				_, curScope := newRedoInUseScope(
+					normalized.TemplateID, plan.instanceType, plan.backend,
+					plan.needsFullRebuild, plan.targetNodes,
+				)
+				if preflightPlan.skipInUseCheck || !checkedScope.covers(curScope) {
+					return ErrRedoTemplateScopeChanged
+				}
 			}
 			redoJob = plan.redoJob
 			needsFullRebuild = plan.needsFullRebuild

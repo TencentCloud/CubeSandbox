@@ -50,6 +50,13 @@ service CubeboxMgr {
   rpc CleanupOrphanStorageFiles(CleanupOrphanStorageFilesRequest) returns (CleanupOrphanStorageFilesResponse);
   // GetSandboxEvents returns events from the Cubelet owning the sandbox.
   rpc GetSandboxEvents(GetSandboxEventsRequest) returns (GetSandboxEventsResponse);
+  // ExportSnapshotPackage streams a local committed template snapshot package
+  // (manifest, metadata files, sparse rootfs & memory extents) for cross-node
+  // replication.
+  rpc ExportSnapshotPackage(ExportSnapshotPackageRequest) returns (stream SnapshotPackageChunk);
+  // ImportSnapshotPackage materializes a streamed template snapshot package on
+  // a target node's local CoW storage and writes its local snapshot catalog.
+  rpc ImportSnapshotPackage(stream SnapshotPackageChunk) returns (ImportSnapshotPackageResponse);
 }
 
 // SELinuxOption are the labels to be applied to the container.
@@ -1345,4 +1352,45 @@ message GetSandboxEventsResponse {
   bool hasMore = 5;
   // Last entry's index within its millisecond; pass back as cursorSeq.
   int64 nextCursorSeq = 6;
+}
+
+// ExportSnapshotPackageRequest selects a local snapshot package to stream.
+message ExportSnapshotPackageRequest {
+  string requestID = 1;
+  string templateID = 2;
+  string backend = 3;
+}
+
+// SnapshotPackageChunkKind identifies the payload carried by a stream chunk.
+enum SnapshotPackageChunkKind {
+  SNAPSHOT_PACKAGE_CHUNK_UNKNOWN = 0;
+  SNAPSHOT_PACKAGE_CHUNK_MANIFEST = 1;
+  SNAPSHOT_PACKAGE_CHUNK_META_FILE = 2;
+  SNAPSHOT_PACKAGE_CHUNK_ROOTFS = 3;
+  SNAPSHOT_PACKAGE_CHUNK_MEMORY = 4;
+}
+
+// SnapshotPackageChunk is one frame in the Export/Import snapshot stream.
+message SnapshotPackageChunk {
+  SnapshotPackageChunkKind kind = 1;
+  string path = 2;
+  uint64 offset = 3;
+  bytes data = 4;
+  bool eof = 5;
+  string requestID = 6;
+}
+
+// ImportSnapshotPackageResponse reports the materialized local snapshot package.
+message ImportSnapshotPackageResponse {
+  string requestID = 1;
+  string templateID = 2;
+  cubelet.services.errorcode.v1.Ret ret = 3;
+  string snapshotPath = 4;
+  string rootfsVol = 5;
+  string memoryVol = 6;
+  string guestImageVersion = 7;
+  string agentVersion = 8;
+  string kernelVersion = 9;
+  string shimVersion = 10;
+  uint64 rootfsSizeBytes = 11;
 }

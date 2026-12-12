@@ -525,6 +525,10 @@ func prepareRootfsArtifactForRedoBuild(ctx context.Context, artifactID string) (
 }
 
 func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoTemplateFromImageReq, downloadBaseURL string) {
+	if def, err := GetDefinition(ctx, req.TemplateID); err == nil && isCommittedTemplateDefinition(def) {
+		runRedoCommitTemplateJob(ctx, jobID, req, def)
+		return
+	}
 	logger := log.G(ctx).WithFields(map[string]any{
 		"job_id":      jobID,
 		"template_id": req.TemplateID,
