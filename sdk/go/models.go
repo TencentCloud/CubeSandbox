@@ -170,7 +170,12 @@ type PauseOptions struct {
 type RunCodeOptions struct {
 	Language string
 	Envs     map[string]string
-	Timeout  time.Duration
+	// Timeout limits the whole request, even while data keeps arriving.
+	Timeout time.Duration
+	// IdleTimeout limits the wait for response headers and each subsequent
+	// read of response bytes. Parsing and synchronous callbacks are excluded.
+	// Non-positive values disable it. See ErrRunCodeIdleTimeout.
+	IdleTimeout time.Duration
 
 	OnStdout func(OutputMessage)
 	OnStderr func(OutputMessage)
