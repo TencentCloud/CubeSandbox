@@ -14,12 +14,14 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/pmem"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate"
 	cubeletnodemeta "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/versioninfo"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/masterclient"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -35,6 +37,16 @@ const (
 
 	nodeStatusUpdateRetry = 5
 )
+
+// newNodeVersionCollector returns the collector behind register and
+// heartbeat. It also reports the template rootfs formats this node can run,
+// probing the cubebox template image directory.
+func newNodeVersionCollector() *versioninfo.Collector {
+	return versioninfo.NewCollector("").WithRootfsFormatProbe(
+		versioninfo.NewRootfsFormatProbe(func() string {
+			return pmem.GetPmemBasePath(cubebox.InstanceType_cubebox.String())
+		}))
+}
 
 type KubeletConfig struct {
 	Insecurity     bool          `toml:"insecurity"`
@@ -163,7 +175,7 @@ func NewCubelet(
 		NodeLabels: nodeLabels,
 
 		clock:            clock.RealClock{},
-		versionCollector: versioninfo.NewCollector(""),
+		versionCollector: newNodeVersionCollector(),
 		closeCh:          make(chan struct{}),
 	}
 

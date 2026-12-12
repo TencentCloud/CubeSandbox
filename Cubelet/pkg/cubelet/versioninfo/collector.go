@@ -150,6 +150,11 @@ type Collector struct {
 	kernelLinkMTime  int64
 	kernelLinkTarget string
 	kernelLinkRead   bool
+
+	// rootfsFormats, when set, adds ComponentRootfsFormats to every report.
+	// Only the collector behind register and heartbeat sets it: other
+	// collections (component capture) must not probe the template directory.
+	rootfsFormats *RootfsFormatProbe
 }
 
 // NewCollector builds a collector rooted at baseDir (default: live toolbox).
@@ -174,6 +179,15 @@ func NewCollectorWithDirs(baseDir, bootstrapDir string) *Collector {
 	if strings.TrimSpace(bootstrapDir) != "" {
 		c.bootstrapDir = bootstrapDir
 	}
+	return c
+}
+
+// WithRootfsFormatProbe makes every report carry ComponentRootfsFormats as
+// decided by probe. It returns c.
+func (c *Collector) WithRootfsFormatProbe(probe *RootfsFormatProbe) *Collector {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rootfsFormats = probe
 	return c
 }
 
@@ -288,7 +302,43 @@ func (c *Collector) CollectReport() CollectReport {
 		})
 	}
 
+	if c.rootfsFormats != nil {
+		variant, digest := c.activeKernelDigestLocked()
+		formats, _ := c.rootfsFormats.Formats(variant, digest)
+		add(ComponentVersion{Component: ComponentRootfsFormats, Version: formats, Source: SourceProbe})
+	}
+
 	return report
+}
+
+// activeKernelDigestLocked returns the active guest kernel variant (bm or
+// pvm) and the sha256 of its vmlinux, from the same sources the kernel
+// version is reported from: cube-kernel-scf/version.json, else the release
+// manifest. Either is empty when it cannot be told.
+func (c *Collector) activeKernelDigestLocked() (string, string) {
+	variant := c.activeKernelVariantLocked()
+	path := filepath.Join(c.baseDir, "cube-kernel-scf", componentVersionJSON)
+	parsed, _, missing, bad := loadVersionJSON(path)
+	if !missing {
+		if bad || variant == "" {
+			return variant, ""
+		}
+		return variant, strings.TrimSpace(parsed.Variants[variant].DigestSHA256)
+	}
+	man := c.loadManifestLocked()
+	if man == nil {
+		return variant, ""
+	}
+	switch variant {
+	case "pvm":
+		return variant, strings.TrimSpace(man.Kernel.VMLinuxPVMDigest)
+	case "bm":
+		return variant, strings.TrimSpace(man.Kernel.VMLinuxDigest)
+	default:
+		// Matches kernelVersionLocked: an unresolved variant is reported
+		// as bm from the manifest.
+		return "bm", strings.TrimSpace(man.Kernel.VMLinuxDigest)
+	}
 }
 
 func (c *Collector) detectStageGapsLocked(report *CollectReport) {
