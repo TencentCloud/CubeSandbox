@@ -35,6 +35,14 @@ type BuildOptions struct {
 	// uploads the ext4 right away: the store hashes the bytes while uploading,
 	// so hashing here would read the whole image a second time.
 	SkipSHA256 bool
+	// HeldPaths and HeldDirs declare the rootfs-relative file paths and
+	// directories that PostRootfsExport reads or mutates. The layer-stream
+	// build holds these entries out of the tar stream so PostRootfsExport can
+	// run against a scratch directory without unpacking the full rootfs.
+	// When PostRootfsExport is set and both slices are empty, BuildExt4 skips
+	// the layer-stream path.
+	HeldPaths []string
+	HeldDirs  []string
 }
 
 // ErrPostExportPermanent marks a PostRootfsExport failure that depends only

@@ -655,6 +655,7 @@ sudo yum install -y python3 libaio libnuma libuuid
 
 条件命令：
 
+- 只有当宿主机 `mke2fs` 为带 libarchive 的 `e2fsprogs >= 1.47.1`（例如 Ubuntu 26.04 的 `e2fsprogs` + `libarchive13t64`）时，CubeTemplateCenter 才会无特权地构建模板 ext4；更老的宿主机仍可通过较慢的 loop-mount 或 rootfs 目录构建完成。
 - 若启用 `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` 且 `/etc/docker/daemon.json` 已存在，需要 `python3`
 - 若打包内 `Cubelet/config/config.toml` 启用了 `storage_backend = "cubecow"`，还会额外检查：
   `mkfs.ext4`、`mount`、`umount`、`losetup`

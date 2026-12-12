@@ -87,6 +87,12 @@ split("\n")[:-1]
             make_target: "test-docker",
             requires_builder: false,
             run_mode: "cubetemplatecenter_host"
+          }),
+          ($component + {
+            display_name: "CubeTemplateCenter LayerStream",
+            make_target: "test-layerstream",
+            requires_builder: false,
+            run_mode: "cubetemplatecenter_host"
           })
       elif $component.component == "cubelet" then
         $component,

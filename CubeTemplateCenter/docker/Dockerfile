@@ -58,11 +58,12 @@ RUN set -eux; \
       ./cmd/templatecenter
 
 # ── Runtime stage ──────────────────────────────────────────────────────────────
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 # skopeo + umoci are MANDATORY here, not diagnostic conveniences: this process is
 # the one that actually pulls the source image and unpacks its layers before
-# mkfs. e2fsprogs provides mkfs.ext4, and mount/losetup (util-linux) back the
+# mkfs. e2fsprogs provides mkfs.ext4 (>= 1.47.1 with libarchive also reads
+# the layer tar stream for the unprivileged build), and mount/losetup (util-linux) back the
 # loop-device path. A missing tool surfaces late, as a failed build reported over
 # the status callback, so they are pinned in the image rather than assumed.
 RUN apt-get update \
@@ -74,6 +75,7 @@ RUN apt-get update \
         gawk \
         iproute2 \
         iputils-ping \
+        libarchive13t64 \
         netcat-openbsd \
         skopeo \
         tzdata \
@@ -83,7 +85,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone \
-    && update-ca-certificates
+    && update-ca-certificates \
+    && mke2fs -V && skopeo --version && umoci --version
 
 # Layout matches the one-click install prefix:
 #   /usr/local/services/cubetoolbox/CubeTemplateCenter/{bin,conf.yaml}

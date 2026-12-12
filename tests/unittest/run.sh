@@ -152,6 +152,9 @@ GATED_TESTS=(
 	# Same split for CubeTemplateCenter: its reconcile MySQL test runs on the
 	# host so dockertest can reach the daemon without nested-container plumbing.
 	"cubetemplatecenter-docker|Go+Docker|0|reconcile Docker-backed MySQL test needs a reachable Docker daemon|make cubetemplatecenter-docker-test"
+	# Layer-stream ext4 E2E tests need e2fsprogs >= 1.47.1 + libarchive (run in an
+	# unprivileged ubuntu:26.04 container), matching CI's LayerStream lane.
+	"cubetemplatecenter-layerstream|Go+Docker|0|mke2fs -d - tests run inside an unprivileged ubuntu:26.04 container|make cubetemplatecenter-layerstream-test"
 	# The ordinary cubelet entry stays unprivileged. Run this explicitly to cover
 	# tests that format and mount images with CAP_SYS_ADMIN, matching CI's lane.
 	"cubelet-mount|Go|0|mount tests need a privileged root builder|make cubelet-mount-test"
