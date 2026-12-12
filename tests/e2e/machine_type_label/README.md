@@ -68,6 +68,7 @@ separately because its own endpoint owns it.
 - A running cluster with CubeOps (`:3010`) and CubeAPI (`:3000`).
 - The default `admin/admin` account, or override `CUBEOPS_USERNAME` /
   `CUBEOPS_PASSWORD`.
+- For internal node queries in `enforce` mode, set `CUBE_CONTROL_PLANE_TOKEN` on the test runner.
 - A READY template: `CUBE_TEMPLATE_ID`.
 - `cubeopscli` on `PATH` for `test_cli.py`.
 - `test_node_lifecycle.py` additionally needs `--run-destructive` and a runner

@@ -23,6 +23,8 @@ Use `--runtime-state-root` when the Cubelet containerd task-state directory diff
 
 `cmdline_append.sh` verifies `cube.vm.kernel.cmdline.append` end-to-end: it builds a temporary template with DAMON/page_reporting parameters via CubeMaster's API (since CubeAPI `/templates` does not expose container annotations), creates a sandbox from that template via the SDK, and asserts that `/proc/cmdline` in the guest contains the injected parameters plus the auto-filled `damon_reclaim.monitor_region_start/end` pair. The annotation omits the region, so CubeShim derives it from the template RAM at build time.
 
+In `enforce` mode, run this test on an all-in-one test host with `CUBE_CONTROL_PLANE_TOKEN` set for the test process. Do not copy the control-plane token to a compute-only node.
+
 ```bash
 CUBE_MASTER_URL=http://127.0.0.1:8089 \
 CUBE_API_URL=http://127.0.0.1:3000 \

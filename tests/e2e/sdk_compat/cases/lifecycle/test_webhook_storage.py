@@ -8,7 +8,7 @@ import pytest
 import requests
 
 from adapters.cubesandbox_adapter import CubeSandboxAdapter
-from framework.webhook_resources import endpoint
+from framework.webhook_resources import endpoint, master_headers
 from framework.lifecycle import wait_until
 from framework.webhook import assert_payload, new_events, records
 
@@ -27,7 +27,8 @@ def test_local_checkpoint_and_user_snapshot_restore(request, sdk_backend, sdk_e2
     session.trust_env = False
     try:
         snapshot = sandbox.create_snapshot()
-        response = session.get(endpoint("MASTER_URL") + "/cube/snapshot/" + snapshot, timeout=10)
+        response = session.get(endpoint("MASTER_URL") + "/cube/snapshot/" + snapshot,
+                               headers=master_headers(), timeout=10)
         response.raise_for_status()
         result = response.json()
         assert result["ret"]["ret_code"] == 200, result
@@ -43,6 +44,7 @@ def test_local_checkpoint_and_user_snapshot_restore(request, sdk_backend, sdk_e2
             metadata={"test_suite": "webhook-snapshot-restore"},
             create_options={"distribution_scope": [state["origin_node_id"]], "timeout": 300})
         placement = session.get(endpoint("MASTER_URL") + "/cube/sandbox/info",
+                                headers=master_headers(),
                                 params={"sandbox_id": restored.sandbox_id}, timeout=10).json()
         assert placement["ret"]["ret_code"] == 200, placement
         assert placement["data"][0]["host_id"] == state["origin_node_id"], placement

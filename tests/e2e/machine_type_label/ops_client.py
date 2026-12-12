@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -31,14 +32,16 @@ class OpsClient:
         self._token: str | None = None
 
     # ---- transport -----------------------------------------------------
-    def _request(self, method: str, path: str, body: dict | None = None, *, auth: bool = True):
+    def _request(self, method: str, path: str, body: dict | None = None, *, token: str | None = None):
         url = f"{self.base_url}{path}"
         data = json.dumps(body).encode() if body is not None else None
         req = Request(url, data=data, method=method)
         if data is not None:
             req.add_header("Content-Type", "application/json")
-        if auth and self._token:
-            req.add_header("Authorization", f"Bearer {self._token}")
+        if token is None:
+            token = self._token
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
         try:
             with urlopen(req, timeout=self.timeout) as resp:
                 raw = resp.read().decode()
@@ -52,7 +55,7 @@ class OpsClient:
             "POST",
             "/api/v1/auth/login",
             {"username": self.username, "password": self.password},
-            auth=False,
+            token="",
         )
         if status != 200 or not payload or not payload.get("accessToken"):
             raise OpsError(status, json.dumps(payload))
@@ -144,7 +147,9 @@ class OpsClient:
     def unisolate(self, node_id: str) -> None:
         self._request("DELETE", f"/api/v1/nodes/{quote(node_id, safe='')}/isolation")
 
-    # ---- internal (no auth, cluster-local only) -------------------------
+    # ---- internal ------------------------------------------------------
     def internal_nodes(self) -> list[dict]:
-        _, payload = self._request("GET", "/internal/v1/nodes", auth=False)
+        tokens = os.getenv("CUBE_CONTROL_PLANE_TOKEN", "").split(",")
+        token = next((t.strip() for t in tokens if t.strip()), "")
+        _, payload = self._request("GET", "/internal/v1/nodes", token=token)
         return payload or []

@@ -16,7 +16,7 @@ import requests
 
 from cases.lifecycle.test_webhook_delivery import webhook_master, sandbox_with_receiver
 from framework.webhook_resources import (
-    setting, owned_path, container_info, resource_label
+    setting, owned_path, container_info, resource_label, master_headers
 )
 from framework.lifecycle import wait_until
 from framework.webhook import assert_payload, new_events
@@ -158,6 +158,7 @@ def test_async_destroy_waits_for_master_proxy_cleanup(request, sdk_backend, webh
     session.trust_env = False
     try:
         response = session.delete(master.env["master_url"] + "/cube/sandbox",
+                                  headers=master_headers(),
                                   json={"sandbox_id": sandbox.sandbox_id, "sync": False}, timeout=10)
         assert response.json()["ret"]["ret_code"] == 200
         wait_until(first.is_file, timeout=15, description="destroy reached Master cleanup after node success")
@@ -185,7 +186,7 @@ def test_paused_delete_binding_warn_only_still_publishes_killed(request, sdk_bac
     session = requests.Session()
     session.trust_env = False
     def destroy():
-        response = session.delete(master.env["master_url"] + "/cube/sandbox",
+        response = session.delete(master.env["master_url"] + "/cube/sandbox", headers=master_headers(),
             json={"sandbox_id": sandbox.sandbox_id, "sync": True}, timeout=20)
         master.save("delete-" + str(time.time_ns()), response.json())
         return response.json()

@@ -141,12 +141,8 @@ def build_template_payload(
     }
 
 
-def create_template_with_annotation(master_url: str, payload: dict) -> tuple[str, str]:
-    resp = requests.post(
-        f"{master_url.rstrip('/')}/cube/template/from-image",
-        json=payload,
-        timeout=60,
-    )
+def create_template_with_annotation(session: requests.Session, url: str, payload: dict) -> tuple[str, str]:
+    resp = session.post(url, json=payload, timeout=60)
     resp.raise_for_status()
     body = resp.json()
     ret = body.get("ret") or {}
@@ -160,15 +156,11 @@ def create_template_with_annotation(master_url: str, payload: dict) -> tuple[str
     return str(template_id), str(job_id)
 
 
-def wait_for_template_ready(master_url: str, job_id: str, timeout: float) -> None:
+def wait_for_template_ready(session: requests.Session, url: str, job_id: str, timeout: float) -> None:
     terminal_failure = {"ERROR", "FAILED", "CANCELED", "CANCELLED"}
 
     def probe() -> bool | None:
-        resp = requests.get(
-            f"{master_url.rstrip('/')}/cube/template/from-image",
-            params={"job_id": job_id},
-            timeout=30,
-        )
+        resp = session.get(url, params={"job_id": job_id}, timeout=30)
         resp.raise_for_status()
         body = resp.json()
         ret = body.get("ret") or {}
@@ -253,10 +245,17 @@ def main() -> int:
             request_id=f"cmdline-e2e-{int(time.time() * 1000)}",
         )
         log(f"building annotated template {alias} through CubeMaster")
-        built_template_id, job_id = create_template_with_annotation(args.master_url, payload)
-        result["template_id"] = built_template_id
-        result["job_id"] = job_id
-        wait_for_template_ready(args.master_url, job_id, args.template_build_timeout)
+        url = f"{args.master_url.rstrip('/')}/cube/template/from-image"
+        with requests.Session() as master:
+            master.trust_env = False
+            tokens = os.getenv("CUBE_CONTROL_PLANE_TOKEN", "").split(",")
+            token = next((t.strip() for t in tokens if t.strip()), "")
+            if token:
+                master.headers["Authorization"] = f"Bearer {token}"
+            built_template_id, job_id = create_template_with_annotation(master, url, payload)
+            result["template_id"] = built_template_id
+            result["job_id"] = job_id
+            wait_for_template_ready(master, url, job_id, args.template_build_timeout)
 
         log("creating a node-pinned sandbox from the annotated template")
         sandbox = Sandbox.create(

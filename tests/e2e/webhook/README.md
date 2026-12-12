@@ -144,6 +144,8 @@ No direct Capture or handcrafted HTTP event is platform evidence.
 
 ## Optional boundaries on an isolated deployment
 
+For tests calling CubeMaster's `/cube/*` endpoints in `enforce` mode, set `CUBE_CONTROL_PLANE_TOKEN` on the test runner.
+
 Run serially, without xdist. Set `WEBHOOK_TEST_CONTROL=1` only for a deployment
 inventoried for this run. `RUN_ROOT` must be an existing dedicated absolute
 subdirectory; paths must resolve strictly inside it, including symlinks. Container

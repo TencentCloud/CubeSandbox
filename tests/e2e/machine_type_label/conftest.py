@@ -5,8 +5,8 @@
 
 The suite talks to a running CubeOps and CubeAPI:
 
-- CubeOps (default :3010) for node labels: ``/api/v1/nodes`` is JWT-protected,
-  the ``/internal/v1`` routes are not.
+- CubeOps (default :3010) uses a login JWT for ``/api/v1/nodes`` and
+  ``CUBE_CONTROL_PLANE_TOKEN`` for ``/internal/v1/nodes``.
 - CubeAPI (default :3000) for sandbox lifecycle.
 
 Live tests are opt-in through ``--run-e2e`` so a plain ``pytest`` run stays
