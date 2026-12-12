@@ -665,6 +665,8 @@ message CubeNetworkConfig {
   repeated string deny_out = 3;
   // L7 egress rules, evaluated first-match-wins in list order.
   repeated EgressRule rules = 4;
+  // These bindings never add a network allow target. They are write-only.
+  repeated AgentCredential credentials = 5;
 }
 
 message EgressRule {
@@ -1345,4 +1347,13 @@ message GetSandboxEventsResponse {
   bool hasMore = 5;
   // Last entry's index within its millisecond; pass back as cursorSeq.
   int64 nextCursorSeq = 6;
+}
+
+message AgentCredential {
+  string placeholder = 1;
+  string secret = 2;
+  repeated string allowed_hosts = 3;
+  bool header = 4;
+  bool body = 5;
+  string name = 6;
 }
