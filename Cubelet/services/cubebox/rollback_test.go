@@ -22,7 +22,7 @@ import (
 func TestRollbackDisksFromSnapshotSpecReplacesCurrentRootfs(t *testing.T) {
 	spec := &CubeboxSnapshotSpec{
 		Disk: json.RawMessage(`[
-			{"path":"/dev/mapper/old-root","rate_limiter_config":{"bandwidth":{"size":1}}},
+			{"path":"/dev/mapper/old-root","direct":true,"rate_limiter_config":{"bandwidth":{"size":1}}},
 			{"path":"/dev/mapper/data"}
 		]`),
 	}
@@ -32,8 +32,25 @@ func TestRollbackDisksFromSnapshotSpecReplacesCurrentRootfs(t *testing.T) {
 	require.Len(t, disks, 2)
 	assert.Equal(t, "/dev/mapper/new-root", disks[0].Path)
 	assert.Equal(t, "disk-0", disks[0].ID)
+	assert.True(t, disks[0].Direct, "root writable layer must keep O_DIRECT")
 	assert.Equal(t, "/dev/mapper/data", disks[1].Path)
+	assert.False(t, disks[1].Direct, "a non-root volume must keep host caching")
 	assert.NotEmpty(t, disks[0].RateLimiterConfig)
+}
+
+func TestRollbackDisksFromSnapshotSpecPreservesDirect(t *testing.T) {
+	spec := &CubeboxSnapshotSpec{
+		Disk: json.RawMessage(`[
+			{"path":"/dev/mapper/old-root","volume_source":"root","direct":true},
+			{"path":"/dev/mapper/data","volume_source":"data","direct":false}
+		]`),
+	}
+
+	disks, err := rollbackDisksFromSnapshotSpec(spec, "root", "/dev/mapper/old-root", "/dev/mapper/new-root")
+	require.NoError(t, err)
+	require.Len(t, disks, 2)
+	assert.True(t, disks[0].Direct, "direct must survive the rootfs path replacement")
+	assert.False(t, disks[1].Direct)
 }
 
 func TestRollbackDisksFromSnapshotSpecRejectsMissingRootfs(t *testing.T) {

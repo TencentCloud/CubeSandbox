@@ -165,6 +165,19 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     enable = false
     socket_path = "/var/run/s3lvol.sock"
 
+    [plugins."io.cubelet.internal.v1.storage".cow.xfs]
+    # Host I/O for file-backed (reflink) private writable layers.
+    #
+    # "buffered" (default) keeps the host page cache in front of the device,
+    # which is the historical behaviour.
+    #
+    # "direct" bypasses the host page cache for the writable layer.
+    # This can reduce snapshot latency and memory reclaim stalls, at the
+    # cost of waiting for device I/O during writes.
+    # Applies only to the private writable layer; read-only image disks keep
+    # their page cache.
+    writable_layer_cache = "buffered"
+
     [plugins."io.cubelet.internal.v1.storage".cow.jfs]
     # backend=jfs: the reflink Store on a JuiceFS mount (cube-sandbox-jfs.service).
     # Every node shares <mount_path>/{objects,snapshots,pause-snapshots}.
