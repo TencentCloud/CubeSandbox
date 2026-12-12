@@ -6,8 +6,11 @@ package versioninfo
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -274,5 +277,251 @@ func TestActiveKernelDigestNothingAvailable(t *testing.T) {
 	variant, digest := c.activeKernelDigestLocked()
 	if variant != "" || digest != "" {
 		t.Fatalf("activeKernelDigestLocked = %q, %q; want both empty with nothing to read", variant, digest)
+	}
+}
+
+// --- ParseKernelDigests ---
+
+func TestParseKernelDigests(t *testing.T) {
+	d1 := "sha256:" + strings.Repeat("1", 64)
+	d2 := "sha256:" + strings.Repeat("2", 64)
+	for _, tc := range []struct {
+		name        string
+		raw         string
+		wantDigests []string
+		wantInvalid []string
+	}{
+		{name: "empty string", raw: "", wantDigests: nil, wantInvalid: nil},
+		{name: "one valid", raw: d1, wantDigests: []string{d1}, wantInvalid: nil},
+		{
+			name:        "several with spaces and empty entries",
+			raw:         " " + d1 + " , ,  " + d2 + ",",
+			wantDigests: []string{d1, d2},
+			wantInvalid: nil,
+		},
+		{
+			name:        "uppercase hex and SHA256 prefix normalized to lowercase",
+			raw:         strings.ToUpper(d1),
+			wantDigests: []string{d1},
+			wantInvalid: nil,
+		},
+		{
+			name:        "duplicates removed",
+			raw:         d1 + "," + d1,
+			wantDigests: []string{d1},
+			wantInvalid: nil,
+		},
+		{
+			name:        "duplicates removed after lowercasing",
+			raw:         d1 + "," + strings.ToUpper(d1),
+			wantDigests: []string{d1},
+			wantInvalid: nil,
+		},
+		{
+			name: "malformed entries kept verbatim, valid ones kept too",
+			raw: "no-prefix," + d1 + ",md5:" + strings.Repeat("a", 32) + "," +
+				"sha256:" + strings.Repeat("a", 63) + "," + "sha256:" + strings.Repeat("a", 65) + "," +
+				"sha256:" + strings.Repeat("g", 64),
+			wantDigests: []string{d1},
+			wantInvalid: []string{
+				"no-prefix", "md5:" + strings.Repeat("a", 32),
+				"sha256:" + strings.Repeat("a", 63), "sha256:" + strings.Repeat("a", 65),
+				"sha256:" + strings.Repeat("g", 64),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			digests, invalid := ParseKernelDigests(tc.raw)
+			if !equalStrings(digests, tc.wantDigests) {
+				t.Errorf("digests = %v, want %v", digests, tc.wantDigests)
+			}
+			if !equalStrings(invalid, tc.wantInvalid) {
+				t.Errorf("invalid = %v, want %v", invalid, tc.wantInvalid)
+			}
+		})
+	}
+}
+
+func equalStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	g := append([]string(nil), got...)
+	w := append([]string(nil), want...)
+	sort.Strings(g)
+	sort.Strings(w)
+	for i := range g {
+		if g[i] != w[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// --- ApplyEnv ---
+
+func fakeGetenv(values map[string]string) func(string) string {
+	return func(key string) string { return values[key] }
+}
+
+func TestApplyEnvSetsExtraKernels(t *testing.T) {
+	p := &RootfsFormatProbe{}
+	digest := "sha256:" + strings.Repeat("a", 64)
+	p.ApplyEnv(fakeGetenv(map[string]string{EnvExtraKernelDigests: digest}))
+	if _, ok := p.ExtraKernels[digest]; !ok || len(p.ExtraKernels) != 1 {
+		t.Fatalf("ExtraKernels = %v, want exactly {%s: ...}", p.ExtraKernels, digest)
+	}
+}
+
+func TestApplyEnvLogsAndIgnoresMalformedDigests(t *testing.T) {
+	p := &RootfsFormatProbe{}
+	var logs []string
+	p.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	p.ApplyEnv(fakeGetenv(map[string]string{EnvExtraKernelDigests: "not-a-digest"}))
+	if len(p.ExtraKernels) != 0 {
+		t.Fatalf("ExtraKernels = %v, want empty: the only entry was malformed", p.ExtraKernels)
+	}
+	found := false
+	for _, l := range logs {
+		if strings.Contains(l, EnvExtraKernelDigests) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("logs = %v, want one naming %s", logs, EnvExtraKernelDigests)
+	}
+}
+
+func TestApplyEnvCalledAgainWithEmptyValueClearsExtraKernels(t *testing.T) {
+	p := &RootfsFormatProbe{}
+	digest := "sha256:" + strings.Repeat("a", 64)
+	p.ApplyEnv(fakeGetenv(map[string]string{EnvExtraKernelDigests: digest}))
+	if len(p.ExtraKernels) != 1 {
+		t.Fatalf("ExtraKernels = %v, want one entry before clearing", p.ExtraKernels)
+	}
+	p.ApplyEnv(fakeGetenv(nil))
+	if p.ExtraKernels != nil {
+		t.Fatalf("ExtraKernels = %v, want nil after re-applying with no value", p.ExtraKernels)
+	}
+}
+
+func TestApplyEnvAllowARM64Parsing(t *testing.T) {
+	for _, tc := range []struct {
+		raw        string
+		wantAllow  bool
+		wantLogged bool
+	}{
+		{raw: "1", wantAllow: true},
+		{raw: "true", wantAllow: true},
+		{raw: "0", wantAllow: false},
+		{raw: "false", wantAllow: false},
+		{raw: "", wantAllow: false},
+		{raw: "yes-please", wantAllow: false, wantLogged: true},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			p := &RootfsFormatProbe{}
+			var logs []string
+			p.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+			p.ApplyEnv(fakeGetenv(map[string]string{EnvAllowARM64: tc.raw}))
+			if p.AllowARM64 != tc.wantAllow {
+				t.Fatalf("AllowARM64 = %v, want %v for raw %q", p.AllowARM64, tc.wantAllow, tc.raw)
+			}
+			logged := false
+			for _, l := range logs {
+				if strings.Contains(l, EnvAllowARM64) {
+					logged = true
+				}
+			}
+			if logged != tc.wantLogged {
+				t.Fatalf("logged a line naming %s = %v, want %v (raw %q)", EnvAllowARM64, logged, tc.wantLogged, tc.raw)
+			}
+		})
+	}
+}
+
+// --- Formats: ExtraKernels and AllowARM64 ---
+
+func TestFormatsExtraKernelOnlyPassesOnAmd64(t *testing.T) {
+	p := newTestProbe(t.TempDir())
+	p.Arch = "amd64"
+	extra := "sha256:" + strings.Repeat("e", 64)
+	p.ExtraKernels = map[string]string{extra: "test"}
+	if formats, reason := p.Formats("bm", extra); formats != RootfsFormatsExt4Erofs || reason != "" {
+		t.Fatalf("Formats = %q, %q; want ext4,erofs for a kernel only in ExtraKernels", formats, reason)
+	}
+}
+
+func TestFormatsBuiltinKernelStillPassesWithExtraKernelsSet(t *testing.T) {
+	p := newTestProbe(t.TempDir())
+	p.Arch = "amd64"
+	p.ExtraKernels = map[string]string{"sha256:" + strings.Repeat("e", 64): "test"}
+	if formats, reason := p.Formats("bm", testKernelDigest); formats != RootfsFormatsExt4Erofs || reason != "" {
+		t.Fatalf("Formats = %q, %q; want the built-in kernel to still pass (ExtraKernels appends, not replaces)", formats, reason)
+	}
+}
+
+func TestFormatsARM64BlockedWithoutAllowARM64(t *testing.T) {
+	p := newTestProbe(t.TempDir())
+	p.Arch = "arm64"
+	extra := "sha256:" + strings.Repeat("e", 64)
+	p.ExtraKernels = map[string]string{extra: "test"}
+	formats, reason := p.Formats("bm", extra)
+	if formats != RootfsFormatsExt4 || reason == "" {
+		t.Fatalf("Formats = %q, %q; want ext4 only, with a reason", formats, reason)
+	}
+	if !strings.Contains(reason, EnvAllowARM64) {
+		t.Fatalf("reason %q must name %s", reason, EnvAllowARM64)
+	}
+}
+
+func TestFormatsARM64WithAllowARM64AndListedKernel(t *testing.T) {
+	p := newTestProbe(t.TempDir())
+	p.Arch = "arm64"
+	p.AllowARM64 = true
+	extra := "sha256:" + strings.Repeat("e", 64)
+	p.ExtraKernels = map[string]string{extra: "test"}
+	if formats, reason := p.Formats("bm", extra); formats != RootfsFormatsExt4Erofs || reason != "" {
+		t.Fatalf("Formats = %q, %q; want ext4,erofs for arm64 with AllowARM64 and a listed kernel", formats, reason)
+	}
+}
+
+func TestFormatsARM64WithAllowARM64AndUnlistedKernelIsBlockedByKernelGate(t *testing.T) {
+	p := newTestProbe(t.TempDir())
+	p.Arch = "arm64"
+	p.AllowARM64 = true
+	formats, reason := p.Formats("bm", "sha256:"+strings.Repeat("f", 64))
+	if formats != RootfsFormatsExt4 || reason == "" {
+		t.Fatalf("Formats = %q, %q; want ext4 only, blocked by the kernel gate", formats, reason)
+	}
+	if strings.Contains(reason, EnvAllowARM64) {
+		t.Fatalf("reason %q names %s, but the architecture gate already passed; this must be the kernel gate", reason, EnvAllowARM64)
+	}
+}
+
+func TestFormatsOtherArchWithAllowARM64IsStillBlocked(t *testing.T) {
+	p := newTestProbe(t.TempDir())
+	p.Arch = "riscv64"
+	p.AllowARM64 = true
+	extra := "sha256:" + strings.Repeat("e", 64)
+	p.ExtraKernels = map[string]string{extra: "test"}
+	formats, reason := p.Formats("bm", extra)
+	if formats != RootfsFormatsExt4 || reason == "" {
+		t.Fatalf("Formats = %q, %q; want ext4 only: AllowARM64 must not open any other architecture", formats, reason)
+	}
+}
+
+// --- NewRootfsFormatProbe reads the real environment ---
+
+func TestNewRootfsFormatProbeReadsRealEnvironment(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("e", 64)
+	t.Setenv(EnvExtraKernelDigests, digest)
+	t.Setenv(EnvAllowARM64, "true")
+
+	p := NewRootfsFormatProbe(func() string { return "" })
+	if _, ok := p.ExtraKernels[digest]; !ok {
+		t.Fatalf("ExtraKernels = %v, want it to carry %s from the environment", p.ExtraKernels, digest)
+	}
+	if !p.AllowARM64 {
+		t.Fatal("AllowARM64 = false, want true from the environment")
 	}
 }
