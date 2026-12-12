@@ -2487,6 +2487,7 @@ rm -rf \
   "${INSTALL_PREFIX}/cube-agent" \
   "${INSTALL_PREFIX}/cube-egress" \
   "${INSTALL_PREFIX}/cube-lifecycle-manager" \
+  "${INSTALL_PREFIX}/source-training" \
   "${INSTALL_PREFIX}/cubestor" \
   "${INSTALL_PREFIX}/scripts" \
   "${INSTALL_PREFIX}/CubeObservability" \
@@ -2499,6 +2500,9 @@ mkdir -p "${INSTALL_PREFIX}"
 if [[ "${DEPLOY_ROLE}" == "compute" ]]; then
   copy_dir_contents "${PKG_ROOT}/Cubelet" "${INSTALL_PREFIX}/Cubelet"
   copy_dir_contents "${PKG_ROOT}/ops-agent" "${INSTALL_PREFIX}/ops-agent"
+  if [[ -d "${PKG_ROOT}/source-training" ]]; then
+    copy_dir_contents "${PKG_ROOT}/source-training" "${INSTALL_PREFIX}/source-training"
+  fi
   copy_dir_contents "${PKG_ROOT}/cube-vs" "${INSTALL_PREFIX}/cube-vs"
   copy_dir_contents "${PKG_ROOT}/cube-shim" "${INSTALL_PREFIX}/cube-shim"
   copy_dir_contents "${PKG_ROOT}/cube-kernel-scf" "${INSTALL_PREFIX}/cube-kernel-scf"
@@ -2998,6 +3002,16 @@ rm -f /usr/local/bin/cube-jfs-setup.sh \
   /usr/local/bin/cube-jfs-check.sh
 
 restore_selinux_contexts
+# Installs configuration only: training remains opt-in through --train.
+if [[ -f "${INSTALL_PREFIX}/scripts/one-click/configure-source-training.sh" ]]; then
+  ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR="${ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR:-}" \
+  ONE_CLICK_CONTROL_PLANE_IP="${ONE_CLICK_CONTROL_PLANE_IP:-}" \
+  CUBE_SOURCE_TRAINING_TOKEN="${CUBE_SOURCE_TRAINING_TOKEN:-}" \
+  CUBE_SOURCE_TRAINING_CONFIG="${CUBE_SOURCE_TRAINING_CONFIG:-/etc/cube/source-training.json}" \
+  CUBE_SOURCE_TRAINING_NODE_PORT="${CUBE_SOURCE_TRAINING_NODE_PORT:-9998}" \
+  bash "${INSTALL_PREFIX}/scripts/one-click/configure-source-training.sh" "${INSTALL_PREFIX}" "${DEPLOY_ROLE}" ||
+    log "WARNING: optional source training setup failed; ordinary creation remains available"
+fi
 # Persist the L7 skb->mark config before the units that consume it start.
 write_l7_marks_conf
 install_systemd_units

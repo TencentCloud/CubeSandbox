@@ -3,8 +3,33 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 )
+
+func TestExportJSONRetainsOwnedIDsForFailedResults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.json")
+	exportJSON([]IterResult{
+		{Seq: 1, SandboxID: "sb-owned", CreateMs: 10, Err: "delete failed"},
+		{Seq: 2, CreateMs: 20, Err: "create failed"},
+	}, &Config{Output: path, Total: 2, Mode: "create-delete", elapsed: 1})
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report struct {
+		Raw []map[string]interface{} `json:"raw"`
+	}
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Raw) != 2 || report.Raw[0]["sandbox_id"] != "sb-owned" || report.Raw[0]["error"] != "delete failed" {
+		t.Fatalf("raw ownership/error not retained: %#v", report.Raw)
+	}
+	if _, ok := report.Raw[1]["sandbox_id"]; ok {
+		t.Fatal("failed create must not invent an owned sandbox ID")
+	}
+}
 
 func TestPrepareHostMountCompactsValidArray(t *testing.T) {
 	got, err := prepareHostMount(`[
@@ -83,7 +108,7 @@ func TestParseNetworkPolicy(t *testing.T) {
 }
 
 func TestBuildCreateRequestBodyNoneOmitsNetwork(t *testing.T) {
-	raw, err := buildCreateRequestBody("tpl-1", "", networkPolicyNone)
+	raw, err := (&Config{NetworkPolicy: networkPolicyNone}).buildCreateRequestBody("tpl-1", nil)
 	if err != nil {
 		t.Fatalf("buildCreateRequestBody: %v", err)
 	}
@@ -101,7 +126,7 @@ func TestBuildCreateRequestBodyNoneOmitsNetwork(t *testing.T) {
 }
 
 func TestBuildCreateRequestBodyRulesShape(t *testing.T) {
-	raw, err := buildCreateRequestBody("tpl-1", "", networkPolicyRules)
+	raw, err := (&Config{NetworkPolicy: networkPolicyRules}).buildCreateRequestBody("tpl-1", nil)
 	if err != nil {
 		t.Fatalf("buildCreateRequestBody: %v", err)
 	}
@@ -161,7 +186,7 @@ func TestBuildCreateRequestBodyRulesShape(t *testing.T) {
 
 func TestBuildCreateRequestBodyRulesKeepsHostMount(t *testing.T) {
 	hostMount := `[{"hostPath":"/tmp/data","mountPath":"/mnt/data","readOnly":false}]`
-	raw, err := buildCreateRequestBody("tpl-1", hostMount, networkPolicyRules)
+	raw, err := (&Config{hostMountValue: hostMount, NetworkPolicy: networkPolicyRules}).buildCreateRequestBody("tpl-1", nil)
 	if err != nil {
 		t.Fatalf("buildCreateRequestBody: %v", err)
 	}
@@ -183,7 +208,7 @@ func TestBuildCreateRequestBodyRulesKeepsHostMount(t *testing.T) {
 
 func TestBuildCreateRequestBodyWithTimeout(t *testing.T) {
 	timeout := int64(70)
-	raw, err := buildCreateRequestBodyWithTimeout("tpl-ttl", "", networkPolicyNone, &timeout)
+	raw, err := (&Config{NetworkPolicy: networkPolicyNone}).buildCreateRequestBody("tpl-ttl", &timeout)
 	if err != nil {
 		t.Fatalf("buildCreateRequestBodyWithTimeout: %v", err)
 	}
@@ -199,7 +224,7 @@ func TestBuildCreateRequestBodyWithTimeout(t *testing.T) {
 	}
 
 	// nil timeout must omit the field entirely (legacy behavior).
-	raw, err = buildCreateRequestBody("tpl-legacy", "", networkPolicyNone)
+	raw, err = (&Config{NetworkPolicy: networkPolicyNone}).buildCreateRequestBody("tpl-legacy", nil)
 	if err != nil {
 		t.Fatalf("buildCreateRequestBody: %v", err)
 	}
@@ -344,5 +369,38 @@ func TestExportJSONLegacyOmitsScheduledKeys(t *testing.T) {
 		if _, ok := first[key]; ok {
 			t.Fatalf("legacy raw[0] must not contain %q", key)
 		}
+	}
+}
+
+func TestSourceTrainingCreateScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, journal, ip, want string
+		fail                    bool
+	}{
+		{name: "ordinary"},
+		{name: "training", journal: "owned.txt", ip: "192.0.2.23", want: `["192.0.2.23"]`},
+		{name: "invalid target", journal: "owned.txt", ip: "worker-name", fail: true},
+		{name: "without journal", ip: "192.0.2.23", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{OwnedIDsFile: tc.journal, TrainingNodeIP: tc.ip}
+			raw, err := cfg.buildCreateRequestBody("tpl-test", nil)
+			if tc.fail {
+				if err == nil {
+					t.Fatal("accepted invalid training scope")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(body["distributionScope"]); got != tc.want {
+				t.Fatalf("distributionScope=%s want %s", got, tc.want)
+			}
+		})
 	}
 }

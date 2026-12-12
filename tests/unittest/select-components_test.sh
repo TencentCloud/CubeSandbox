@@ -195,6 +195,15 @@ assert_set "cubeegress" cubeegress
 files=(tests/perf/bench.sh)
 assert_set "cubebench" cubebench
 
+for path in examples/cube-bench/main.go scripts/cow_pages.py scripts/test_cow_pages.py \
+    scripts/source-training/source_training.py deploy/one-click/install.sh \
+    deploy/one-click/build-release-bundle-arm64.sh \
+    deploy/one-click/scripts/one-click/configure-source-training.sh \
+    deploy/one-click/tests/test_source_training_install.sh; do
+    files=("$path")
+    assert_set "cubebench triggered by $path" cubebench
+done
+
 files=(.github/workflows/build-builder-image.yml)
 assert_all "builder workflow forces all"
 

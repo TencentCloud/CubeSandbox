@@ -342,6 +342,10 @@ pub async fn update_route(
     };
 
     match action {
+        "TrainingPagemap" => {
+            sb.sample_training_pagemap().await?;
+            Ok(UpdateOutcome::default())
+        }
         capabilities::ACTION_ROLLBACK_SNAPSHOT => do_rollback_snapshot(sb, annos, log, trace).await,
         capabilities::ACTION_PAUSE_TO_SNAPSHOT => do_pause_to_snapshot(sb, annos, log, trace).await,
         capabilities::ACTION_CHECK_PAUSE_ALLOWED => do_check_pause_allowed(sb, log).await,

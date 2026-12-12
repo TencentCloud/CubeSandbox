@@ -37,6 +37,7 @@ type snapshotCreateRequest struct {
 }
 
 type snapshotResponse struct {
+	Training *sourceTrainingResult `json:"training,omitempty"`
 	*types.Res
 	Snapshot  *snapshotResource  `json:"snapshot,omitempty"`
 	Operation *operationResource `json:"operation,omitempty"`
@@ -136,6 +137,8 @@ var SnapshotCreateCommand = cli.Command{
 	Name:  "create",
 	Usage: "create a snapshot from an existing sandbox",
 	Flags: []cli.Flag{
+		cli.BoolFlag{Name: "train", Usage: "wait for snapshot creation, then train the final source (default: disabled)"},
+		cli.DurationFlag{Name: "interval", Value: defaultWatchInterval, Usage: "poll interval while waiting for snapshot creation"},
 		cli.StringFlag{Name: "sandbox-id", Usage: "sandbox id to snapshot"},
 		cli.StringFlag{Name: "display-name", Usage: "snapshot display name (must not start with tpl-/snap-)"},
 		cli.Int64Flag{Name: "ttl-seconds", Usage: "expiration time in seconds; 0 means no expiration"},
@@ -164,12 +167,16 @@ var SnapshotCreateCommand = cli.Command{
 		if err := ensureSuccessRet(rsp.Ret); err != nil {
 			return err
 		}
+		if c.Bool("train") {
+			rsp.Training, err = trainSnapshotSource(c, rsp)
+		}
 		if c.Bool("json") {
 			commands.PrintAsJSON(rsp)
-			return nil
+		} else {
+			printSnapshotResponse(rsp)
+			printSourceTraining(rsp.Training)
 		}
-		printSnapshotResponse(rsp)
-		return nil
+		return err
 	},
 }
 
@@ -480,7 +487,13 @@ func operationFinished(info *operationResource) bool {
 }
 
 func printSnapshotResponse(rsp *snapshotResponse) {
-	if rsp == nil || rsp.Snapshot == nil {
+	if rsp == nil {
+		return
+	}
+	if rsp.Snapshot == nil {
+		if rsp.Operation != nil {
+			printOperationResponse(rsp.Operation)
+		}
 		return
 	}
 	log.Printf("snapshot_id: %s\n", rsp.Snapshot.SnapshotID)
