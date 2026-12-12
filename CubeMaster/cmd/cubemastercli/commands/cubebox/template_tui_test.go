@@ -5,6 +5,7 @@
 package cubebox
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -87,6 +88,19 @@ func TestImageJobTUITerminalTransitions(t *testing.T) {
 	}
 	if cmd == nil {
 		t.Fatalf("expected next poll tick cmd")
+	}
+}
+
+func TestTemplateWatchStopsOnUnauthorized(t *testing.T) {
+	ctx := newCreateFromImageContext(t, nil)
+	err := httpStatusError(&http.Response{StatusCode: http.StatusUnauthorized})
+	image, _ := newImageJobTUI(ctx, "job-1").Update(imageJobMsg{err: err})
+	if m := image.(imageJobTUI); !m.done || m.fatal != errUnauthorized {
+		t.Fatalf("image watch did not stop on 401: %v", m.fatal)
+	}
+	build, _ := newBuildJobTUI(ctx, "build-1").Update(buildStatusMsg{err: err})
+	if m := build.(buildJobTUI); !m.done || m.fatal != errUnauthorized {
+		t.Fatalf("build watch did not stop on 401: %v", m.fatal)
 	}
 }
 

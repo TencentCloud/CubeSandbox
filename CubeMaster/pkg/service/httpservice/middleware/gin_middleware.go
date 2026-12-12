@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -23,7 +24,52 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
+
+// BearerAuth verifies internal requests unless the optional skip predicate matches.
+func BearerAuth(v *internalauth.Verifier, skip func(*http.Request) bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if skip != nil && skip(c.Request) {
+			c.Next()
+			return
+		}
+		if status := v.VerifyRequest(c.Request); status != internalauth.StatusOK {
+			code, msg := internalauth.HTTPStatus(status)
+			c.AbortWithStatusJSON(code, gin.H{"error": msg})
+			return
+		}
+		c.Next()
+	}
+}
+
+func dumpRequest(r *http.Request, body bool) []byte {
+	safe := r.Clone(r.Context())
+	// DumpRequest prefers the inbound RequestURI over URL, including its query.
+	safe.RequestURI = ""
+	safe.URL.RawQuery = ""
+	for _, name := range []string{
+		"Authorization",
+		"Proxy-Authorization",
+		"X-Api-Key",
+		"X-Cube-Admin-Token",
+		"X-Cube-Artifact-Token",
+		"X-Cube-Template-Callback-Token",
+		"Cookie",
+		"Referer",
+	} {
+		safe.Header.Del(name)
+	}
+	for name := range safe.Header {
+		if strings.HasSuffix(strings.ToLower(name), "traffic-access-token") {
+			safe.Header.Del(name)
+		}
+	}
+	dump, _ := httputil.DumpRequest(safe, body)
+	// Clone shares the body; DumpRequest replaces it after reading.
+	r.Body = safe.Body
+	return dump
+}
 
 // GinRequestMiddleware is the Gin adaptation of MiddlewareLogging.
 // It performs request trace setup, context enrichment, debug dump,
@@ -52,7 +98,7 @@ func GinRequestMiddleware() gin.HandlerFunc {
 
 		var dump []byte
 		if log.IsDebug() {
-			dump, _ = httputil.DumpRequest(c.Request, config.GetConfig().Common.DebugDumpHttpBody)
+			dump = dumpRequest(c.Request, config.GetConfig().Common.DebugDumpHttpBody)
 		}
 
 		defer func() {

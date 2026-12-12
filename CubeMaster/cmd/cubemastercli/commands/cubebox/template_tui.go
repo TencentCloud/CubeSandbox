@@ -156,6 +156,10 @@ func (m imageJobTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case pollTickMsg:
 		return m, m.fetch()
 	case imageJobMsg:
+		if errors.Is(msg.err, errUnauthorized) {
+			m.fatal, m.done = msg.err, true
+			return m, tea.Quit
+		}
 		if msg.err != nil {
 			// Transient fetch errors are surfaced but polling continues.
 			m.pollErr = msg.err
@@ -407,6 +411,10 @@ func (m buildJobTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case pollTickMsg:
 		return m, m.fetch()
 	case buildStatusMsg:
+		if errors.Is(msg.err, errUnauthorized) {
+			m.fatal, m.done = msg.err, true
+			return m, tea.Quit
+		}
 		if msg.err != nil {
 			m.pollErr = msg.err
 			return m, tea.Tick(m.interval, func(time.Time) tea.Msg { return pollTickMsg{} })

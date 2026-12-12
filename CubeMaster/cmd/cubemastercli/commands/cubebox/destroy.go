@@ -33,6 +33,9 @@ var DestroyCommand = cli.Command{
 			if err != nil {
 				log.Printf("destroy failed: %s %s\n", sandboxID, err.Error())
 				rmErr = errors.Join(rmErr, fmt.Errorf("%s: %w", sandboxID, err))
+				if errors.Is(err, errUnauthorized) {
+					return rmErr
+				}
 				continue
 			}
 			log.Printf("destroyed: %s\n", sandboxID)

@@ -87,6 +87,9 @@ func TestMigrateTemplateArtifactToTCSamePathKeepsLocalFile(t *testing.T) {
 	if _, statErr := os.Stat(ext4Path); statErr != nil {
 		t.Fatalf("migrated artifact file must survive same-path migration: %v", statErr)
 	}
+	var migrated models.RootfsArtifact
+	require.NoError(t, db.Where("artifact_id = ?", artifactID).First(&migrated).Error)
+	require.NotEmpty(t, migrated.DownloadToken, "migration must populate empty download_token")
 }
 
 // Even in the shared-store model the source path can differ from the target

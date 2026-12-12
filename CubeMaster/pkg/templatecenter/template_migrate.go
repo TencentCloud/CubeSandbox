@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
@@ -103,11 +104,12 @@ func MigrateTemplateArtifactToTC(ctx context.Context, templateID string) (*Templ
 	result := &TemplateArtifactMigrationResult{TemplateID: templateID}
 
 	type artifactSnapshot struct {
-		artifactID  string
-		objectKey   string
-		status      string
-		artifactURL string
-		ext4Path    string
+		artifactID    string
+		objectKey     string
+		status        string
+		artifactURL   string
+		ext4Path      string
+		downloadToken string
 	}
 	snapshot := artifactSnapshot{}
 	if err := withTemplateWriteLock(templateID, func() error {
@@ -130,11 +132,12 @@ func MigrateTemplateArtifactToTC(ctx context.Context, templateID string) (*Templ
 			return err
 		}
 		snapshot = artifactSnapshot{
-			artifactID:  artifactID,
-			objectKey:   strings.TrimSpace(artifact.ObjectKey),
-			status:      strings.TrimSpace(artifact.Status),
-			artifactURL: strings.TrimSpace(artifact.ArtifactURL),
-			ext4Path:    strings.TrimSpace(artifact.Ext4Path),
+			artifactID:    artifactID,
+			objectKey:     strings.TrimSpace(artifact.ObjectKey),
+			status:        strings.TrimSpace(artifact.Status),
+			artifactURL:   strings.TrimSpace(artifact.ArtifactURL),
+			ext4Path:      strings.TrimSpace(artifact.Ext4Path),
+			downloadToken: strings.TrimSpace(artifact.DownloadToken),
 		}
 		return nil
 	}); err != nil {
@@ -250,6 +253,9 @@ func MigrateTemplateArtifactToTC(ctx context.Context, templateID string) (*Templ
 		if uploadRes.SizeBytes > 0 {
 			updates["ext4_size_bytes"] = uploadRes.SizeBytes
 		}
+	}
+	if snapshot.downloadToken == "" {
+		updates["download_token"] = uuid.New().String()
 	}
 
 	if err := withTemplateWriteLock(templateID, func() error {

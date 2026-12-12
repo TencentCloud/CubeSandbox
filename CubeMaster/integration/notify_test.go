@@ -122,7 +122,7 @@ func testInternalGetNode(insID string) (*types.GetNodeRes, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := doMasterRequest(req)
 	if err != nil {
 		return nil, err
 	}

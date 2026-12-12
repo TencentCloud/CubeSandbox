@@ -19,25 +19,24 @@ import (
 // without a DB, so we only document the contract; the DB-backed cases live in
 // the integration suite (mysql_testutil_test.go / postgres_testutil_test.go).
 func TestGetRootfsArtifactForRedirectContract(t *testing.T) {
-	// Token comparison semantics: empty DownloadToken means "legacy row, any
-	// token accepted"; non-empty means "must match exactly".
+	// Token comparison semantics: empty DownloadToken fails closed; non-empty
+	// requires an exact constant-time match.
 	legacy := &models.RootfsArtifact{ArtifactID: "a1", DownloadToken: ""}
 	modern := &models.RootfsArtifact{ArtifactID: "a2", DownloadToken: "secret"}
 
-	tokenOK := func(rec *models.RootfsArtifact, token string) bool {
-		return rec.DownloadToken == "" || token == rec.DownloadToken
+	if validArtifactDownloadToken(legacy.DownloadToken, "anything") {
+		t.Fatalf("empty DownloadToken must fail closed on arbitrary token")
 	}
-
-	if !tokenOK(legacy, "anything") {
-		t.Fatalf("legacy row should accept any token")
+	if validArtifactDownloadToken(legacy.DownloadToken, "") {
+		t.Fatalf("empty DownloadToken must fail closed on empty token")
 	}
-	if !tokenOK(modern, "secret") {
+	if !validArtifactDownloadToken(modern.DownloadToken, "secret") {
 		t.Fatalf("modern row should accept matching token")
 	}
-	if tokenOK(modern, "wrong") {
+	if validArtifactDownloadToken(modern.DownloadToken, "wrong") {
 		t.Fatalf("modern row should reject wrong token")
 	}
-	if tokenOK(modern, "") {
+	if validArtifactDownloadToken(modern.DownloadToken, "") {
 		t.Fatalf("modern row should reject empty token")
 	}
 }

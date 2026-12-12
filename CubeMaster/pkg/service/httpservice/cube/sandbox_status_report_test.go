@@ -39,6 +39,13 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+func newInternalSandboxEngine() *gin.Engine {
+	e := gin.New()
+	g := e.Group("/internal/v1")
+	RegisterInternalSandboxRoutes(g, g)
+	return e
+}
+
 type chainIdlePolicy struct{ sandbox.TimeoutProvider }
 
 func (chainIdlePolicy) LookupIdlePolicies(_ context.Context, ids []string) (map[string]sandbox.IdlePolicy, error) {
@@ -62,8 +69,7 @@ func TestIdleCandidateAuthorizationRoundTrip(t *testing.T) {
 	t.Cleanup(func() { pausesnap.Init(nil) })
 	sandbox.SetTimeoutProvider(chainIdlePolicy{})
 	t.Cleanup(func() { sandbox.SetTimeoutProvider(nil) })
-	e := gin.New()
-	RegisterInternalSandboxStatusRoutes(e.Group(""))
+	e := newInternalSandboxEngine()
 	post := func(path string, c sandbox.IdleCandidate) *httptest.ResponseRecorder {
 		body, err := json.Marshal(c)
 		require.NoError(t, err)
@@ -163,8 +169,7 @@ func TestIdleCandidatePauseBranchAndExitedDefer(t *testing.T) {
 }
 
 func TestIdleNodeRoutesRejectMissingNodeID(t *testing.T) {
-	e := gin.New()
-	RegisterInternalSandboxStatusRoutes(e.Group(""))
+	e := newInternalSandboxEngine()
 	for _, tc := range []struct{ path, body string }{
 		{"policies", `{"sandbox_ids":["s"]}`},
 		{"candidates", `{"sandbox_id":"s","policy_id":"p"}`},
@@ -188,8 +193,7 @@ func TestIdleWakeTrafficHeaders(t *testing.T) {
 	// The concurrent-resume path returns OK for an already dialable route,
 	// but still has to verify traffic access before it can acknowledge it.
 	r.HSet(rediskey.SandboxProxy("s"), "HostID", "n", "SandboxIP", "192.0.2.10", "AllowPublicTraffic", "false", "TrafficAccessToken", "traffic")
-	e := gin.New()
-	RegisterInternalSandboxStatusRoutes(e.Group(""))
+	e := newInternalSandboxEngine()
 	for _, tc := range []struct {
 		name, e2b, native, xNative string
 		status                     int
@@ -330,8 +334,7 @@ func TestSandboxStatusBatchSeq(t *testing.T) {
 	require.NoError(t, client.AutoMigrate(&models.SandboxStatus{}))
 	require.NoError(t, sandboxstatus.Init(client))
 
-	engine := gin.New()
-	RegisterInternalSandboxStatusRoutes(engine.Group(""))
+	engine := newInternalSandboxEngine()
 
 	body := `{"host_id":"host-a","items":[{"sandbox_id":"sb-1","restart_state":"BackOff","restart_policy":"RESTART_POLICY_ON_FAILURE","status_seq":2,"restart_count":1}]}`
 	rec := httptest.NewRecorder()
@@ -374,8 +377,7 @@ func TestSandboxStatusBatchRejectsMalformedWithoutFailingBatch(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, client.AutoMigrate(&models.SandboxStatus{}))
 	require.NoError(t, sandboxstatus.Init(client))
-	engine := gin.New()
-	RegisterInternalSandboxStatusRoutes(engine.Group(""))
+	engine := newInternalSandboxEngine()
 	body := `{"items":[{"sandbox_id":"","status_seq":1},{"sandbox_id":"sb-ok","status_seq":1,"restart_state":"Running"}]}`
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/internal/v1/sandbox-status:batch", bytes.NewReader([]byte(body)))
@@ -409,8 +411,7 @@ func TestSandboxStatusBatchRefreshesRouteAndRetriesSameSeq(t *testing.T) {
 		return nil
 	}
 
-	engine := gin.New()
-	RegisterInternalSandboxStatusRoutes(engine.Group(""))
+	engine := newInternalSandboxEngine()
 
 	post := func(body string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()

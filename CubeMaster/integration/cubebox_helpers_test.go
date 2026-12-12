@@ -104,7 +104,7 @@ func testCreateSandboxByReq(reqC *types.CreateCubeSandboxReq) (rsp *types.Create
 		rsp.Ret.RetMsg = err.Error()
 		return
 	}
-	resp, err := httpClient.Do(httpReq)
+	resp, err := doMasterRequest(httpReq)
 	if err != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		rsp.Ret.RetMsg = err.Error()
@@ -158,7 +158,7 @@ func testDestroySandbox(sandboxID string) (rsp *types.DeleteCubeSandboxRes) {
 		return
 	}
 
-	resp, err := httpClient.Do(httpReq)
+	resp, err := doMasterRequest(httpReq)
 	if err != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		rsp.Ret.RetMsg = err.Error()
@@ -195,7 +195,7 @@ func testGetSandboxInfoBySandboxID(sandboxID string) (rsp *types.GetCubeSandboxR
 		return
 	}
 
-	resp, err := httpClient.Do(httpReq)
+	resp, err := doMasterRequest(httpReq)
 	if err != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		rsp.Ret.RetMsg = err.Error()
@@ -233,7 +233,7 @@ func testGetSandboxInfoByInsID(insID string) (rsp *types.GetCubeSandboxRes) {
 		return
 	}
 
-	resp, err := httpClient.Do(httpReq)
+	resp, err := doMasterRequest(httpReq)
 	if err != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		rsp.Ret.RetMsg = err.Error()
@@ -271,7 +271,7 @@ func testListSandboxByInsID(insID string) (rsp *types.ListCubeSandboxRes) {
 		return
 	}
 
-	resp, err := httpClient.Do(httpReq)
+	resp, err := doMasterRequest(httpReq)
 	if err != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		rsp.Ret.RetMsg = err.Error()
@@ -309,7 +309,7 @@ func testListSandboxByPages(index, size int) (rsp *types.ListCubeSandboxRes) {
 		return
 	}
 
-	resp, err := httpClient.Do(httpReq)
+	resp, err := doMasterRequest(httpReq)
 	if err != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		rsp.Ret.RetMsg = err.Error()

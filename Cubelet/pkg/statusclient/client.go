@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 const reportPath = "/internal/v1/sandbox-status:batch"
@@ -109,6 +110,7 @@ func (c *Client) doIdlePost(ctx context.Context, path string, timeout time.Durat
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	internalauth.SetBearer(req, internalauth.TokenFromEnv(internalauth.EnvNodeToken))
 	client := *c.http
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if timeout > 0 {
@@ -189,6 +191,7 @@ func (c *Client) Report(ctx context.Context, hostID string, items []Item) error 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	internalauth.SetBearer(req, internalauth.TokenFromEnv(internalauth.EnvNodeToken))
 	rsp, err := c.http.Do(req)
 	if err != nil {
 		return err

@@ -13,6 +13,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 const ownershipBatchPath = "/internal/v1/sandbox-ownership/batch"
@@ -65,6 +67,7 @@ func (c *Client) CheckOwnership(ctx context.Context, nodeID string, sandboxIDs [
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	internalauth.SetBearer(req, internalauth.TokenFromEnv(internalauth.EnvNodeToken))
 	rsp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err

@@ -32,6 +32,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/api"
 	CubeLog "github.com/tencentcloud/CubeSandbox/cubelog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 // Server wraps the internal HTTP server (gin engine + timeouts).
@@ -130,7 +131,10 @@ func (s *internalHttp) registerRoutes() {
 	root.GET("/metrics", gin.WrapH(promhttp.Handler()))
 	root.GET("/health", s.healthHandler)
 
-	cube.RegisterTemplateRoutes(root.Group(cube.CubeURI()))
+	controlPlaneVerifier := internalauth.FromEnv(internalauth.EnvControlPlaneToken)
+	nodeVerifier := internalauth.FromEnv(internalauth.EnvNodeToken)
+	cube.RegisterCARoutes(root.Group(cube.CubeURI(), middleware.BearerAuth(nodeVerifier, nil)))
+	cube.RegisterTemplateRoutes(root.Group(cube.CubeURI(), middleware.BearerAuth(controlPlaneVerifier, cube.IsDownloadRoute)))
 }
 
 // healthHandler implements the readiness probe.

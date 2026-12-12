@@ -6,6 +6,7 @@ package templatecenter
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"github.com/google/uuid"
@@ -469,6 +470,13 @@ func GetRootfsArtifactInfo(ctx context.Context, artifactID string) (*types.Rootf
 	return artifactModelToInfo(record), nil
 }
 
+func validArtifactDownloadToken(expected, got string) bool {
+	if expected == "" || got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(got)) == 1
+}
+
 // GetRootfsArtifactForRedirect loads the artifact row and validates the
 // download token, but does NOT open the ext4 file. Used by the download
 // handler to decide whether to 302-redirect to the artifact's presigned S3
@@ -479,7 +487,7 @@ func GetRootfsArtifactForRedirect(ctx context.Context, artifactID, token string)
 	if err != nil {
 		return nil, err
 	}
-	if record.DownloadToken != "" && token != record.DownloadToken {
+	if !validArtifactDownloadToken(record.DownloadToken, token) {
 		return nil, fmt.Errorf("invalid artifact token")
 	}
 	return record, nil
@@ -490,7 +498,7 @@ func OpenRootfsArtifact(ctx context.Context, artifactID, token string) (*models.
 	if err != nil {
 		return nil, nil, err
 	}
-	if record.DownloadToken != "" && token != record.DownloadToken {
+	if !validArtifactDownloadToken(record.DownloadToken, token) {
 		return nil, nil, fmt.Errorf("invalid artifact token")
 	}
 	f, err := os.Open(record.Ext4Path)

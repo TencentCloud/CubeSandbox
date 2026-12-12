@@ -26,6 +26,7 @@ import (
 	"github.com/rcrowley/go-metrics"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 	"github.com/urfave/cli"
 )
 
@@ -319,6 +320,19 @@ func checkDone(cancel context.CancelFunc) {
 	}
 }
 
+var errUnauthorized = fmt.Errorf("HTTP 401: authentication failed; check %s", internalauth.EnvControlPlaneToken)
+
+func httpStatusError(resp *http.Response) error {
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusUnauthorized:
+		return errUnauthorized
+	default:
+		return fmt.Errorf("HTTP %s", resp.Status)
+	}
+}
+
 func doHttpReq(c *cli.Context, url, method, requestID string, body io.Reader, rsp interface{}) error {
 	return doHttpReqWithContentType(c, url, method, requestID, body, "", rsp)
 }
@@ -340,6 +354,7 @@ func doHttpReqWithContentType(c *cli.Context, url, method, requestID string, bod
 		return err
 	}
 	httpReq.Header.Set(constants.Caller, "mastercli")
+	internalauth.SetBearer(httpReq, internalauth.TokenFromEnv(internalauth.EnvControlPlaneToken))
 	if contentType != "" {
 		httpReq.Header.Set("Content-Type", contentType)
 	}
@@ -351,8 +366,8 @@ func doHttpReqWithContentType(c *cli.Context, url, method, requestID string, bod
 		return err
 	}
 	defer resp.Body.Close()
-	if http.StatusOK != resp.StatusCode {
-		return fmt.Errorf("status code is not 200, but %d", resp.StatusCode)
+	if err := httpStatusError(resp); err != nil {
+		return err
 	}
 
 	err = getBodyData(resp, rsp)
