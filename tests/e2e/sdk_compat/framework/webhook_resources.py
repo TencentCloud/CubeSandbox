@@ -74,6 +74,12 @@ def process_binary(pid, variable):
     return expected
 
 
+def master_headers():
+    tokens = os.getenv("CUBE_CONTROL_PLANE_TOKEN", "").split(",")
+    token = next((t.strip() for t in tokens if t.strip()), "")
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 def endpoint(name):
     value = setting(name)
     parsed = urlsplit(value)

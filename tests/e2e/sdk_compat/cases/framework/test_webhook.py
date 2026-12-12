@@ -9,8 +9,16 @@ from uuid import uuid4
 
 import pytest
 from framework.webhook import assert_payload, new_events, records, utc_time
+from framework.webhook_resources import master_headers
 
 pytestmark = pytest.mark.framework
+
+
+def test_master_headers(monkeypatch):
+    monkeypatch.delenv("CUBE_CONTROL_PLANE_TOKEN", raising=False)
+    assert master_headers() == {}
+    monkeypatch.setenv("CUBE_CONTROL_PLANE_TOKEN", " , new ,old")
+    assert master_headers() == {"Authorization": "Bearer new"}
 
 
 def event(label="updated"):

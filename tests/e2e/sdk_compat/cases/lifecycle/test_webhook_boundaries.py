@@ -14,7 +14,7 @@ import requests
 
 from cases.lifecycle.test_webhook_delivery import webhook_master, sandbox_with_receiver
 from framework.webhook_resources import (
-    setting, owned_path, container_info, checked_unit, process_binary, resource_label
+    setting, owned_path, container_info, checked_unit, process_binary, resource_label, master_headers
 )
 from framework.lifecycle import wait_until
 from framework.webhook import assert_payload, new_events
@@ -116,7 +116,8 @@ def test_actual_destroy_boundaries(request, sdk_backend, webhook_master, mode):
             body = {"sandbox_id": sandbox.sandbox_id, "sync": mode == "sync"}
             if mode == "sync":
                 body["kill_reason"] = "master-explicit"
-            response = session.delete(master.env["master_url"] + "/cube/sandbox", json=body, timeout=15)
+            response = session.delete(master.env["master_url"] + "/cube/sandbox",
+                                      headers=master_headers(), json=body, timeout=15)
             master.save("delete-response", {"status": response.status_code, "body": response.json(), "at": time.time()})
             assert response.json()["ret"]["ret_code"] == 200
             if stopped:
@@ -175,6 +176,7 @@ def test_business_redis_timeout_fault_preserves_response_event(request, sdk_back
         session.trust_env = False
         try:
             response = session.post(master.env["master_url"] + "/cube/sandbox/timeout",
+                                    headers=master_headers(),
                                     json={"sandboxID": sandbox.sandbox_id, "timeout": 317}, timeout=15)
             response.raise_for_status()
             result = response.json()
