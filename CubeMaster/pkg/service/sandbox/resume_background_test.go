@@ -9,12 +9,15 @@ import (
 	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapredis"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
@@ -43,6 +46,138 @@ func TestResumeDispatchBudgetDefaultsAndConfigured(t *testing.T) {
 		return &config.Config{CubeletConf: &config.CubeletConf{CreateTimeoutInsec: 42}}
 	})
 	require.Equal(t, 42*time.Second, resumeDispatchBudget())
+}
+
+func resumeBackgroundTestRedis(t *testing.T) *miniredis.Miniredis {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	wrapper := wrapredis.GetRedisConnPoolWrap("resume-background-test", &config.RedisConf{
+		Nodes: mr.Addr(), MaxRetry: 1,
+	})
+	t.Cleanup(func() { _ = wrapper.RedisConnPool.Close() })
+	p := gomonkey.NewPatches()
+	t.Cleanup(p.Reset)
+	p.ApplyFunc(wrapredis.GetRedis, func() *wrapredis.RedisWrap { return wrapper })
+	p.ApplyFunc(config.GetConfig, func() *config.Config {
+		return &config.Config{RedisConf: &config.RedisConf{Nodes: mr.Addr()}}
+	})
+	return mr
+}
+
+func TestResumeBackgroundDoneMarkThenClaimIsOneShot(t *testing.T) {
+	resumeBackgroundTestRedis(t)
+	ctx := context.Background()
+	const id = "sb-mark-claim"
+
+	require.False(t, claimResumeBackgroundDone(ctx, id), "nothing marked yet")
+
+	markResumeBackgroundDone(ctx, id, "req-1")
+	require.True(t, claimResumeBackgroundDone(ctx, id), "the first claim must consume the mark")
+	require.False(t, claimResumeBackgroundDone(ctx, id), "a second claim must find nothing left")
+}
+
+func TestResumeBackgroundDoneClearDropsAPendingMark(t *testing.T) {
+	resumeBackgroundTestRedis(t)
+	ctx := context.Background()
+	const id = "sb-clear"
+
+	markResumeBackgroundDone(ctx, id, "req-1")
+	clearResumeBackgroundDone(ctx, id)
+	require.False(t, claimResumeBackgroundDone(ctx, id), "a cleared mark must not be claimable")
+}
+
+func TestResumeBackgroundDoneWithoutRedisIsSafe(t *testing.T) {
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFunc(config.GetConfig, func() *config.Config { return &config.Config{RedisConf: nil} })
+	ctx := context.Background()
+	markResumeBackgroundDone(ctx, "sb-no-redis", "req-1") // must not panic
+	require.False(t, claimResumeBackgroundDone(ctx, "sb-no-redis"))
+	clearResumeBackgroundDone(ctx, "sb-no-redis") // must not panic
+}
+
+// TestResumeAlreadyRunningClaimsBackgroundDoneViaLostBinding covers the
+// branch where the pause binding is already gone (ErrNotFound) and a live
+// instance is found running: without a claimable background-done record,
+// the caller sees "already running"; with one, the caller instead gets the
+// background resume's own success.
+func TestResumeAlreadyRunningClaimsBackgroundDoneViaLostBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		claimed bool
+		wantOK  bool
+	}{
+		{"no background-done record", false, false},
+		{"claims the background-done record", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := gomonkey.NewPatches()
+			t.Cleanup(p.Reset)
+			p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+				return nil, pausesnap.ErrNotFound
+			})
+			p.ApplyFunc(runningHostForLostResume, func(context.Context, string, string) string {
+				return "10.0.0.5"
+			})
+			origClaim := claimResumeBackgroundDoneFn
+			t.Cleanup(func() { claimResumeBackgroundDoneFn = origClaim })
+			claimCalls := 0
+			claimResumeBackgroundDoneFn = func(context.Context, string) bool {
+				claimCalls++
+				return tc.claimed
+			}
+
+			res := resumeFromPauseSnapshot(context.Background(), &types.UpdateRequest{RequestID: "r", SandboxID: "sb-lost-binding", InstanceType: "cubebox"}, "origin-ip")
+			require.Equal(t, 1, claimCalls)
+			if tc.wantOK {
+				require.Equal(t, int(errorcode.ErrorCode_Success), res.Ret.RetCode)
+			} else {
+				require.Equal(t, int(cubeleterrorcode.ErrorCode_TaskStateInvalid), res.Ret.RetCode)
+				require.Contains(t, res.Ret.RetMsg, "already running")
+			}
+		})
+	}
+}
+
+// TestResumeAlreadyRunningClaimsBackgroundDoneViaHealError covers the other
+// "already running" source: recoverTimedOutPauseForResume (reconciling a
+// FAILED binding) itself concludes errResumeAlreadyRunning. Same claim gate.
+func TestResumeAlreadyRunningClaimsBackgroundDoneViaHealError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		claimed bool
+		wantOK  bool
+	}{
+		{"no background-done record", false, false},
+		{"claims the background-done record", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := gomonkey.NewPatches()
+			t.Cleanup(p.Reset)
+			p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+				return &pausesnap.Record{SandboxID: "sb-heal-already-running", Status: pausesnap.StatusFailed}, nil
+			})
+			p.ApplyFunc(recoverTimedOutPauseForResume, func(context.Context, *types.UpdateRequest, *pausesnap.Record, string) (*pausesnap.Record, error) {
+				return nil, errResumeAlreadyRunning
+			})
+			origClaim := claimResumeBackgroundDoneFn
+			t.Cleanup(func() { claimResumeBackgroundDoneFn = origClaim })
+			claimCalls := 0
+			claimResumeBackgroundDoneFn = func(context.Context, string) bool {
+				claimCalls++
+				return tc.claimed
+			}
+
+			res := resumeFromPauseSnapshot(context.Background(), &types.UpdateRequest{RequestID: "r", SandboxID: "sb-heal-already-running", InstanceType: "cubebox"}, "origin-ip")
+			require.Equal(t, 1, claimCalls)
+			if tc.wantOK {
+				require.Equal(t, int(errorcode.ErrorCode_Success), res.Ret.RetCode)
+			} else {
+				require.Equal(t, int(cubeleterrorcode.ErrorCode_TaskStateInvalid), res.Ret.RetCode)
+				require.Contains(t, res.Ret.RetMsg, "already running")
+			}
+		})
+	}
 }
 
 // TestResumeDispatchBudgetStopsRetryOnceSpent: the resume dispatch budget is

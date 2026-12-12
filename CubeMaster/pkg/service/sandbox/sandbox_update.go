@@ -148,6 +148,7 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		lockOpts.KeepAlive = true
 	}
 	err := sandboxlock.WithLock(ctx, req.SandboxID, lockOpts, func(ctx context.Context) error {
+		callerCtx := ctx
 		// Client/HTTP cancel must not abort bookkeeping or release the lock
 		// while SAVE/Create/Destroy is still in flight on Cubelet.
 		ctx = context.WithoutCancel(ctx)
@@ -176,6 +177,15 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 			rctx, cancelResume := context.WithTimeout(ctx, resumeCallbackBudget())
 			defer cancelResume()
 			*rsp = *resumeFromPauseSnapshot(rctx, req, hostIP)
+		}
+		if rsp.Ret.RetCode == int(errorcode.ErrorCode_Success) {
+			if req.Action == "resume" && callerCtx.Err() != nil {
+				// CubeAPI answered 202 and dropped this request; leave the
+				// result for the caller's next resume call.
+				markResumeBackgroundDoneFn(ctx, req.SandboxID, req.RequestID)
+			} else {
+				clearResumeBackgroundDoneFn(ctx, req.SandboxID)
+			}
 		}
 		return nil
 	})
