@@ -358,6 +358,36 @@ func TestReuseExistingArtifactEROFSBranchMissingObjectNotReused(t *testing.T) {
 	}
 }
 
+// TestReuseExistingArtifactShortFingerprintNoPanic proves that a READY row
+// whose fingerprint is shorter than the 16-byte log prefix no longer panics
+// on the unguarded fingerprint[:16] slice removed in favor of
+// fingerprintPrefix.
+func TestReuseExistingArtifactShortFingerprintNoPanic(t *testing.T) {
+	m, err := minimalManifestFixture()
+	if err != nil {
+		t.Fatalf("minimalManifestFixture: %v", err)
+	}
+	db := newTestDB(t)
+	artifact := newArtifactRowForManifest("rfs-fixture-001", m)
+	fingerprint := "short"
+	artifact.TemplateSpecFingerprint = fingerprint
+	if err := db.Create(artifact).Error; err != nil {
+		t.Fatalf("insert artifact row: %v", err)
+	}
+	insertArtifactComposition(t, db, artifact.ArtifactID, m)
+
+	client := newTestS3Client(t)
+	putManifestObjects(t, client, m)
+
+	got, ok := reuseExistingArtifact(context.Background(), db, fingerprint, true, client)
+	if !ok {
+		t.Fatal("reuseExistingArtifact = false, want true (a READY EROFS artifact with a fully present composition)")
+	}
+	if got.ArtifactID != artifact.ArtifactID {
+		t.Fatalf("reuseExistingArtifact returned artifact %s, want %s", got.ArtifactID, artifact.ArtifactID)
+	}
+}
+
 // TestArtifactDeleterDeleteEROFSRowSkipsExt4Delete checks that deleting an
 // EROFS artifact row never attempts the ext4 object delete: a layered EROFS
 // artifact's blobs are shared and owned by CubeMaster's blob GC, not by this
