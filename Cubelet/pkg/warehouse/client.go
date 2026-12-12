@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 const nodeIDHeader = "X-Cube-Node-ID"
@@ -258,6 +260,7 @@ func (c *Client) decorate(req *http.Request) {
 	if c.nodeID != "" {
 		req.Header.Set(nodeIDHeader, c.nodeID)
 	}
+	internalauth.SetBearer(req, internalauth.TokenFromEnv(internalauth.EnvNodeToken))
 }
 
 func readAPIError(resp *http.Response) (code, msg string) {

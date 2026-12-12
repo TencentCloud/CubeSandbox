@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 // SpecResponse mirrors CubeOps' ops-agent pull payload.
@@ -61,6 +63,7 @@ func (c *Client) PullSpec(ctx context.Context, nodeID string) (*SpecResponse, er
 	if err != nil {
 		return nil, err
 	}
+	internalauth.SetBearer(req, internalauth.TokenFromEnv(internalauth.EnvNodeToken))
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("cubeops unreachable: %w", err)

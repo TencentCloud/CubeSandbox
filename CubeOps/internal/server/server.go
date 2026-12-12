@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/warehouse"
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore/gateway"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 // Server is the CubeOps HTTP server.
@@ -192,21 +194,16 @@ func (s *Server) buildRouter() *gin.Engine {
 	}
 	warehouseH.RegisterAdmin(authed)
 
-	// Internal routes — no auth. These endpoints must not be exposed through
-	// nginx or a public Bind address. Callers: CubeMaster, cubeopscli.
-	internalH.Register(r.Group("/internal/v1"))
+	controlPlaneVerifier := internalauth.FromEnv(internalauth.EnvControlPlaneToken)
+	nodeVerifier := internalauth.FromEnv(internalauth.EnvNodeToken)
+	nodeAuth := internalAuthMiddleware(nodeVerifier)
+	// The object gateway verifies its own HMAC-signed URLs.
+	warehouseAuth := internalAuthMiddleware(nodeVerifier, "/internal/warehouse/object")
 
-	// Internal routes — no auth. These endpoints must not be exposed through
-	// nginx or a public Bind address. Callers: Cubelet (register + heartbeat).
-	agentH.Register(r.Group("/internal/v1/node-agent"))
-
-	// Internal routes for node-local ops-agents (pull reconcile). Same
-	// no-public-exposure rule as the routes above.
-	opsAgentH.Register(r.Group("/internal/v1/ops-agent"))
-
-	// Internal warehouse routes — no auth. Callers: Cubelet (blob download,
-	// preinstall claim/ack, inventory report).
-	warehouseH.RegisterInternal(r.Group("/internal/warehouse"))
+	internalH.Register(r.Group("/internal/v1", nodeManagementAuth(controlPlaneVerifier, nodeVerifier)))
+	agentH.Register(r.Group("/internal/v1/node-agent", nodeAuth))
+	opsAgentH.Register(r.Group("/internal/v1/ops-agent", nodeAuth))
+	warehouseH.RegisterInternal(r.Group("/internal/warehouse", warehouseAuth))
 
 	// SDK routes — mounted at both /api/v1/sdk and /api/v1/sdk/v2 because
 	// the WebUI and the E2B-compatible clients hit different prefixes.
@@ -217,6 +214,34 @@ func (s *Server) buildRouter() *gin.Engine {
 	sdkV2Group.GET("/sandboxes/:id/logs", sdkH.GetSandboxLogs)
 
 	return r
+}
+
+func nodeManagementAuth(controlPlane, node *internalauth.Verifier) gin.HandlerFunc {
+	controlPlaneAuth := internalAuthMiddleware(controlPlane)
+	return func(c *gin.Context) {
+		// Compute quickcheck uses the shared node detail endpoint.
+		if c.Request.Method == http.MethodGet && c.FullPath() == "/internal/v1/nodes/:nodeID" &&
+			node.MatchesHeader(c.GetHeader("Authorization")) {
+			c.Next()
+			return
+		}
+		controlPlaneAuth(c)
+	}
+}
+
+func internalAuthMiddleware(v *internalauth.Verifier, skipPaths ...string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if slices.Contains(skipPaths, c.Request.URL.Path) {
+			c.Next()
+			return
+		}
+		if status := v.VerifyRequest(c.Request); status != internalauth.StatusOK {
+			code, msg := internalauth.HTTPStatus(status)
+			c.AbortWithStatusJSON(code, gin.H{"error": msg})
+			return
+		}
+		c.Next()
+	}
 }
 
 // requestLogger emits request traces to the stat log.

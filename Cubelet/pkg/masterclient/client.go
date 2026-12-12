@@ -16,6 +16,7 @@ import (
 	"time"
 
 	cubeletnodemeta "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/nodemeta"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -220,6 +221,7 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte) error
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
+		internalauth.SetBearer(req, internalauth.TokenFromEnv(internalauth.EnvNodeToken))
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("request %s %s failed: %w", method, base+path, err)

@@ -16,8 +16,11 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/config"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement"
+	nmhandler "github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/handler"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/store"
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 // uuidV4Pattern matches the canonical UUID layout from uuid.NewString().
@@ -305,5 +308,94 @@ func TestDispositionRoutesRegistered(t *testing.T) {
 				t.Fatalf("route %q not registered; got %v", want, routes)
 			}
 		}
+	}
+}
+
+type registrationService struct{ nmhandler.NodeService }
+
+func (registrationService) GetNode(_ context.Context, nodeID string) (*model.NodeSnapshot, error) {
+	return &model.NodeSnapshot{NodeID: nodeID, HostIP: "10.0.0.10"}, nil
+}
+
+func TestNodeDetailAcceptsBothRoles(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, mode := range []string{"warn", "enforce"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(internalauth.EnvAuthMode, mode)
+			t.Setenv(internalauth.EnvNodeToken, "new,old")
+			t.Setenv(internalauth.EnvControlPlaneToken, "cp")
+			r := gin.New()
+			auth := nodeManagementAuth(internalauth.FromEnv(internalauth.EnvControlPlaneToken), internalauth.FromEnv(internalauth.EnvNodeToken))
+			nmhandler.NewInternalHandler(registrationService{}).Register(r.Group("/internal/v1", auth))
+			for _, query := range []string{"", "?score_only=true"} {
+				get := func(token string) string {
+					t.Helper()
+					req := httptest.NewRequest(http.MethodGet, "/internal/v1/nodes/n1"+query, nil)
+					internalauth.SetBearer(req, token)
+					w := httptest.NewRecorder()
+					r.ServeHTTP(w, req)
+					if w.Code != http.StatusOK {
+						t.Fatalf("status = %d, body = %s", w.Code, w.Body)
+					}
+					return w.Body.String()
+				}
+				want := get("cp")
+				if !strings.Contains(want, `"InstanceID":"n1"`) || strings.Contains(want, `"IP":"10.0.0.10"`) != (query == "") {
+					t.Fatalf("unexpected node view for %q: %s", query, want)
+				}
+				for _, token := range []string{"new", "old"} {
+					if got := get(token); got != want {
+						t.Fatalf("node report view for %q = %s, want %s", query, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestInternalRoutesAuth(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	captureOutput(t)
+	t.Setenv(internalauth.EnvControlPlaneToken, "cp-tok")
+	t.Setenv(internalauth.EnvNodeToken, "nr-tok")
+	t.Setenv(internalauth.EnvAuthMode, "enforce")
+
+	nodeSvc, err := nodemanagement.New(context.Background(), nil, nodemanagement.DefaultDeclaredVersionInfo())
+	if err != nil {
+		t.Fatalf("node service: %v", err)
+	}
+	r := (&Server{cfg: &config.Config{}, store: &store.Store{}, nodeSvc: nodeSvc}).buildRouter()
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		token  string
+		status int
+	}{
+		{"cp route missing token", http.MethodGet, "/internal/v1/nodes", "", http.StatusUnauthorized},
+		{"cp route wrong role token", http.MethodGet, "/internal/v1/nodes", "nr-tok", http.StatusUnauthorized},
+		{"node detail missing token", http.MethodGet, "/internal/v1/nodes/n1", "", http.StatusUnauthorized},
+		{"node detail wrong token", http.MethodGet, "/internal/v1/nodes/n1", "wrong", http.StatusUnauthorized},
+		{"node report cannot delete", http.MethodDelete, "/internal/v1/nodes/n1", "nr-tok", http.StatusUnauthorized},
+		{"node report cannot read management quota", http.MethodGet, "/internal/v1/nodes/n1/config/quota", "nr-tok", http.StatusUnauthorized},
+		{"cp route valid token reaches handler", http.MethodPut, "/internal/v1/nodes/n1/labels", "cp-tok", http.StatusBadRequest},
+		{"node-agent wrong role token", http.MethodGet, "/internal/v1/node-agent/readyz", "cp-tok", http.StatusUnauthorized},
+		{"node-agent valid token", http.MethodGet, "/internal/v1/node-agent/readyz", "nr-tok", http.StatusOK},
+		{"warehouse blob unauthorized", http.MethodGet, "/internal/warehouse/blob", "", http.StatusUnauthorized},
+		{"warehouse object bypasses bearer", http.MethodGet, "/internal/warehouse/object", "", http.StatusNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != tc.status {
+				t.Fatalf("%s %s: got %d, want %d (body=%s)", tc.method, tc.path, w.Code, tc.status, w.Body.String())
+			}
+		})
 	}
 }
