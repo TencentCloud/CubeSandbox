@@ -775,6 +775,7 @@ type ContainerOverrides struct {
 	WorkingDir      string                    `json:"working_dir,omitempty"`
 	Envs            []*KeyValue               `json:"envs,omitempty"`
 	DnsConfig       *DNSConfig                `json:"dns_config,omitempty"`
+	HostAliases     []*HostAlias              `json:"host_aliases,omitempty"`
 	Resources       *Resource                 `json:"resources,omitempty"`
 	SecurityContext *ContainerSecurityContext `json:"security_context,omitempty"`
 	Probe           *Probe                    `json:"probe,omitempty"`

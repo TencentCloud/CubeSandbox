@@ -1115,6 +1115,13 @@ pub struct EmptyDir {
     pub medium: Option<i32>,
 }
 
+/// One /etc/hosts line: an address and the names that resolve to it.
+#[derive(Debug, Serialize, Clone)]
+pub struct HostAlias {
+    pub ip: String,
+    pub hostnames: Vec<String>,
+}
+
 /// DNS configuration injected into the container's resolv.conf.
 #[derive(Debug, Serialize, Clone)]
 pub struct DnsConfig {
@@ -2636,6 +2643,8 @@ pub struct CreateTemplateContainerOverrides {
     pub envs: Option<Vec<CreateTemplateEnv>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_config: Option<DnsConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_aliases: Option<Vec<HostAlias>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security_context: Option<TemplateSecurityContext>,
 }

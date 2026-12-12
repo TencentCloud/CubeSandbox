@@ -242,6 +242,7 @@ class Template:
         command: list[str] | None = None,
         args: list[str] | None = None,
         dns: list[str] | None = None,
+        hosts: list[dict[str, Any]] | None = None,
         allow_out: list[str] | None = None,
         deny_out: list[str] | None = None,
         enable_ivshmem: bool | None = None,
@@ -289,6 +290,10 @@ class Template:
             command: Override container ENTRYPOINT.
             args: Override container CMD args.
             dns: Container DNS nameservers.
+            hosts: Extra ``/etc/hosts`` entries for sandboxes created from this
+                template. Each item is ``{"ip": "10.0.0.8", "hostnames":
+                ["registry.internal"]}``. Cubelet writes them at start; they
+                are not stored in the image.
             allow_out: Allowed outbound targets for CubeVS egress policy: IPv4
                 addresses/CIDRs, domains, or port-scoped entries such as
                 ``"203.0.113.10:993:tcp"`` / ``"example.com:icmp"``.
@@ -361,6 +366,8 @@ class Template:
             payload["args"] = args
         if dns is not None:
             payload["dns"] = dns
+        if hosts is not None:
+            payload["hosts"] = hosts
         if allow_out is not None:
             payload["allowOut"] = allow_out
         if deny_out is not None:

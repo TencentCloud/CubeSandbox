@@ -194,7 +194,7 @@ func TestFingerprintContainerOverridesClassifiesAllFields(t *testing.T) {
 	assertStructFieldsClassified(t, reflect.TypeOf(types.ContainerOverrides{}),
 		map[string]bool{"SecurityContext": true},
 		map[string]bool{
-			"DnsConfig": true, "Annotations": true, "Command": true, "Args": true,
+			"DnsConfig": true, "HostAliases": true, "Annotations": true, "Command": true, "Args": true,
 			"WorkingDir": true, "Envs": true, "Resources": true, "Probe": true,
 			"VolumeMounts": true, "RLimit": true,
 		},

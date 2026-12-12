@@ -178,6 +178,8 @@ export interface TemplateBuildOptions {
   command?: string[];
   args?: string[];
   dns?: string[];
+  /** Extra /etc/hosts entries for sandboxes created from this template. */
+  hosts?: { ip: string; hostnames: string[] }[];
   /** Allowed outbound targets: IPv4 addresses/CIDRs, domains, or port-scoped entries (`"203.0.113.10:993:tcp"`). */
   allowOut?: string[];
   denyOut?: string[];
@@ -270,6 +272,7 @@ export class Template {
     if (options.command !== undefined) payload.command = options.command;
     if (options.args !== undefined) payload.args = options.args;
     if (options.dns !== undefined) payload.dns = options.dns;
+    if (options.hosts !== undefined) payload.hosts = options.hosts;
     if (options.allowOut !== undefined) payload.allowOut = options.allowOut;
     if (options.denyOut !== undefined) payload.denyOut = options.denyOut;
     if (options.backend !== undefined) {

@@ -144,6 +144,7 @@ describe("Template.build", () => {
       expect(req.pathname).toBe("/templates");
       const body = JSON.parse(req.body.toString());
       expect(body.image).toBe("python:3.11-slim");
+      expect(body.hosts).toEqual([{ ip: "10.0.0.8", hostnames: ["registry.internal"] }]);
       return {
         status: 200,
         json: {
@@ -155,7 +156,11 @@ describe("Template.build", () => {
         },
       };
     };
-    const build = await Template.build({ image: "python:3.11-slim", config: makeConfig() });
+    const build = await Template.build({
+      image: "python:3.11-slim",
+      hosts: [{ ip: "10.0.0.8", hostnames: ["registry.internal"] }],
+      config: makeConfig(),
+    });
     expect(build.buildId).toBe("job-001");
     expect(build.jobId).toBe("job-001");
     expect(build.templateId).toBe("tpl-python");

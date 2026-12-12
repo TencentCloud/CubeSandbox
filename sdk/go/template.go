@@ -72,6 +72,12 @@ type TemplateBuildStatus struct {
 	Message    string `json:"message"`
 }
 
+// TemplateHost is one extra /etc/hosts entry written when a sandbox starts.
+type TemplateHost struct {
+	IP        string   `json:"ip"`
+	Hostnames []string `json:"hostnames"`
+}
+
 type BuildTemplateOptions struct {
 	Image             string
 	Name              string
@@ -96,8 +102,11 @@ type BuildTemplateOptions struct {
 	Command             []string
 	Args                []string
 	DNS                 []string
-	AllowOut            []string
-	DenyOut             []string
+	// Hosts are extra /etc/hosts entries for sandboxes created from this
+	// template. Cubelet writes them at start; they are not stored in the image.
+	Hosts    []TemplateHost
+	AllowOut []string
+	DenyOut  []string
 	// Backend selects the CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
 	Backend string
 	// User is the container user for the template build and later sandboxes:
@@ -257,6 +266,9 @@ func buildTemplatePayload(opts BuildTemplateOptions) (map[string]any, error) {
 	}
 	if len(opts.DNS) > 0 {
 		payload["dns"] = append([]string(nil), opts.DNS...)
+	}
+	if len(opts.Hosts) > 0 {
+		payload["hosts"] = append([]TemplateHost(nil), opts.Hosts...)
 	}
 	if len(opts.AllowOut) > 0 {
 		payload["allowOut"] = append([]string(nil), opts.AllowOut...)
