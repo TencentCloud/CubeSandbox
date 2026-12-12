@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/queueworker"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
@@ -128,6 +129,9 @@ type destroyFixture struct {
 	nodeCalls, specReads      int
 	order                     []string
 	purges                    []string
+	readErr                   error
+	loseStoreAfterApply       bool
+	installed                 *cubebox.CubeNetworkConfig
 }
 
 type capturedDestroyQueue struct {
@@ -165,10 +169,21 @@ func setupDestroyFixture(t *testing.T) *destroyFixture {
 	p.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
 		f.specReads++
 		f.order = append(f.order, "spec-get")
-		return f.spec, nil
+		if f.readErr != nil || f.spec == nil {
+			return nil, f.readErr
+		}
+		// Reads in production are detached from the durable row.
+		copy := *f.spec
+		copy.CubeNetworkConfig = f.spec.CubeNetworkConfig.DeepCopy()
+		return &copy, nil
 	})
-	p.ApplyFunc(sandboxspec.Put, func(context.Context, string, *types.CreateCubeSandboxReq, sandboxspec.PutOptions) error {
+	p.ApplyFunc(sandboxspec.Put, func(_ context.Context, _ string, spec *types.CreateCubeSandboxReq, _ sandboxspec.PutOptions) error {
 		f.order = append(f.order, "spec-put")
+		if f.specErr == nil {
+			copy := *spec
+			copy.CubeNetworkConfig = spec.CubeNetworkConfig.DeepCopy()
+			f.spec = &copy
+		}
 		return f.specErr
 	})
 	p.ApplyFuncReturn(pausesnap.GetBySandbox, nil, pausesnap.ErrNotFound)
@@ -192,7 +207,7 @@ func setupDestroyFixture(t *testing.T) *destroyFixture {
 		}
 		return &cubebox.DestroyCubeSandboxResponse{Ret: &ec.Ret{RetCode: ec.ErrorCode_Success}}, nil
 	})
-	p.ApplyFunc(cubelet.Update, func(context.Context, string, *cubebox.UpdateCubeSandboxRequest) (*cubebox.UpdateCubeSandboxResponse, error) {
+	p.ApplyFunc(cubelet.Update, func(_ context.Context, _ string, req *cubebox.UpdateCubeSandboxRequest) (*cubebox.UpdateCubeSandboxResponse, error) {
 		f.nodeCalls++
 		f.order = append(f.order, "node-network")
 		if f.rpcErr != nil {
@@ -200,6 +215,10 @@ func setupDestroyFixture(t *testing.T) *destroyFixture {
 		}
 		if f.nilReply {
 			return nil, nil
+		}
+		f.installed = req.CubeNetworkConfig
+		if f.loseStoreAfterApply {
+			f.specErr = errors.New("storage unavailable after apply")
 		}
 		return &cubebox.UpdateCubeSandboxResponse{Ret: &ec.Ret{RetCode: ec.ErrorCode_Success}}, nil
 	})
@@ -220,6 +239,112 @@ func networkFixture() *types.UpdateNetworkRequest {
 	no := false
 	return &types.UpdateNetworkRequest{SandboxID: "sb-destroy", InstanceType: "cubebox", CubeNetworkConfig: &types.CubeNetworkConfig{AllowInternetAccess: &no, AllowOut: []string{"8.8.8.8", "10.1.2.3/8", "*.Example.COM"}, DenyOut: []string{"1.2.3.4"}}}
 }
+
+func TestCredentialRevocationAfterStorageFailure(t *testing.T) {
+	if webhooktest.Isolated(t) {
+		return
+	}
+	for _, keepB := range []bool{true, false} {
+		t.Run(map[bool]string{true: "partial", false: "all"}[keepB], func(t *testing.T) {
+			f := setupDestroyFixture(t)
+			p := lifecycleBuffer(t)
+			f.spec.CubeNetworkConfig = &types.CubeNetworkConfig{Credentials: []*cubebox.AgentCredential{
+				{Name: "A", Placeholder: "first", Secret: "old-A"},
+				{Name: "B", Placeholder: "second", Secret: "old-B"},
+			}}
+			// A fresh request on each call simulates a reconnected SDK handle.
+			update := func(names ...string) int {
+				req := networkFixture()
+				for _, name := range names {
+					req.CubeNetworkConfig.Credentials = append(req.CubeNetworkConfig.Credentials, &cubebox.AgentCredential{Name: name, Secret: "rotated-" + name})
+				}
+				return UpdateNetwork(context.Background(), req).Ret.RetCode
+			}
+			var remain []string
+			if keepB {
+				remain = []string{"B"}
+			}
+			f.loseStoreAfterApply = true
+			code := update(remain...)
+			require.NotNil(t, f.installed)
+			require.Len(t, f.installed.Credentials, len(remain))
+			require.Equal(t, int(errorcode.ErrorCode_MasterUnavailable), code)
+			require.Equal(t, []string{"spec-get", "spec-put", "node-network", "spec-put"}, f.order)
+			require.True(t, f.spec.CredentialRevocationPending)
+			require.Len(t, f.spec.CubeNetworkConfig.Credentials, len(remain))
+			if keepB {
+				require.Equal(t, "old-B", f.spec.CubeNetworkConfig.Credentials[0].Secret)
+			}
+			require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), update("A"))
+			require.Equal(t, 1, f.nodeCalls)
+			// Even the all-empty retry still requires a durable write.
+			require.Equal(t, int(errorcode.ErrorCode_MasterUnavailable), update(remain...))
+			require.Empty(t, p.Events())
+			f.loseStoreAfterApply, f.specErr = false, nil
+			require.Equal(t, 200, update(remain...))
+			readUpdateDestroyEvent(t, p)
+			require.False(t, f.spec.CredentialRevocationPending)
+			require.Len(t, f.spec.CubeNetworkConfig.Credentials, len(remain))
+			require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), update("A"))
+			if keepB {
+				require.Equal(t, "second", f.installed.Credentials[0].Placeholder)
+				require.Equal(t, "rotated-B", f.spec.CubeNetworkConfig.Credentials[0].Secret)
+			} else {
+				// Losing the response after commit must not make a repeated full
+				// removal depend on a redundant database write.
+				f.specErr = errors.New("unexpected second write")
+				f.order = nil
+				require.Equal(t, 200, update())
+				require.Equal(t, []string{"spec-get", "node-network"}, f.order)
+				require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), update("A"))
+			}
+		})
+	}
+}
+
+func TestCredentialRevocationBeforeAcknowledgement(t *testing.T) {
+	if webhooktest.Isolated(t) {
+		return
+	}
+	for _, fault := range []string{"read", "write", "rpc"} {
+		t.Run(fault, func(t *testing.T) {
+			f := setupDestroyFixture(t)
+			p := lifecycleBuffer(t)
+			f.spec.CubeNetworkConfig = &types.CubeNetworkConfig{
+				AllowOut:    []string{"old.example"},
+				Credentials: []*cubebox.AgentCredential{{Name: "A", Placeholder: "first"}},
+			}
+			failure := errors.New("unavailable")
+			switch fault {
+			case "read":
+				f.readErr = failure
+			case "write":
+				f.specErr = failure
+			case "rpc":
+				f.rpcErr = failure
+			}
+			result := UpdateNetwork(context.Background(), networkFixture())
+			require.NotEqual(t, 200, result.Ret.RetCode)
+			require.Empty(t, p.Events())
+			require.Equal(t, []string{"old.example"}, f.spec.CubeNetworkConfig.AllowOut)
+			if fault == "rpc" {
+				require.True(t, f.spec.CredentialRevocationPending)
+				require.Empty(t, f.spec.CubeNetworkConfig.Credentials)
+				require.Equal(t, 1, f.nodeCalls)
+			} else {
+				require.Equal(t, int(errorcode.ErrorCode_MasterUnavailable), result.Ret.RetCode)
+				require.Len(t, f.spec.CubeNetworkConfig.Credentials, 1)
+				require.Zero(t, f.nodeCalls)
+			}
+			f.readErr, f.specErr, f.rpcErr = nil, nil, nil
+			require.Equal(t, 200, UpdateNetwork(context.Background(), networkFixture()).Ret.RetCode)
+			require.False(t, f.spec.CredentialRevocationPending)
+			require.Empty(t, f.spec.CubeNetworkConfig.Credentials)
+			readUpdateDestroyEvent(t, p)
+		})
+	}
+}
+
 func TestNetworkBoundary(t *testing.T) {
 	if webhooktest.Isolated(t) {
 		return
@@ -256,6 +381,12 @@ func TestNetworkBoundary(t *testing.T) {
 			rsp := UpdateNetwork(context.Background(), req)
 			after, _ := json.Marshal(req)
 			require.Equal(t, string(before), string(after))
+			if scenario == "spec-missing" {
+				require.Equal(t, int(errorcode.ErrorCode_MasterUnavailable), rsp.Ret.RetCode)
+				require.Zero(t, f.nodeCalls)
+				require.Empty(t, p.Events())
+				return
+			}
 			if scenario == "rpc-fail" || scenario == "nil" || scenario == "oversize" {
 				require.Empty(t, p.Events())
 				return
@@ -415,7 +546,7 @@ func TestUpdateDestroyNotificationFailureIsolation(t *testing.T) {
 			}
 		}
 		// Both destroy paths purge CubeProxy only after the route is deleted.
-		require.Equal(t, []string{"node-network", "spec-get", "spec-put", "spec-get", "node-destroy", "proxy-delete", "proxy-purge", "spec-get", "node-destroy", "proxy-delete", "proxy-purge"}, f.order)
+		require.Equal(t, []string{"spec-get", "node-network", "spec-put", "spec-get", "node-destroy", "proxy-delete", "proxy-purge", "spec-get", "node-destroy", "proxy-delete", "proxy-purge"}, f.order)
 		require.Equal(t, []string{"sb-destroy@127.0.0.1", "sb-destroy@127.0.0.1"}, f.purges)
 		require.Equal(t, 3, f.nodeCalls)
 		require.Equal(t, 3, f.specReads)

@@ -188,6 +188,56 @@ deny 命中时 CubeEgress 直接返 HTTP 403，**完全不**接触上游 ——
 
 ## 凭证注入
 
+### 按需替换 Agent 凭据
+
+沿用 E2B 的 `Sandbox.create`、`envs` 和按域名组织的 `network.rules`。
+`transform.headers` 仍然固定改写请求头。需要读取环境变量的 CLI 或 SDK 可使用
+CubeSandbox 扩展 `transform.credentials`，只有请求实际携带占位符时才代填。
+
+```python
+import os
+from cubesandbox import Sandbox
+
+def policy(token):
+    return {"rules": {"api.github.com": [{"transform": {"credentials": {
+        "GH_TOKEN": {"value": token, "injection_location": {"header": True}}
+    }}}]}}
+
+sb = Sandbox.create(allow_internet_access=False, envs={"LANG": "C"},
+                    network=policy(os.environ["GH_TOKEN"]))
+sb.commands.run('curl -fsS -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user')
+sb.update_network({**policy(os.environ["NEW_TOKEN"]), "allow_internet_access": False})
+```
+
+```ts
+import { Sandbox } from "@cubesandbox/sdk";
+
+const sb = await Sandbox.create({
+  allowInternetAccess: false, envs: { LANG: "C" },
+  network: { rules: { "api.github.com": [{ transform: { credentials: {
+    GH_TOKEN: { value: process.env.GH_TOKEN!, injectionLocation: { header: true } }
+  } } }] } }
+});
+```
+
+- SDK 将简写展开成一条 HTTPS 443 放行规则和独立的 `network.credentials` 绑定。
+  要分开配置网络和凭据，使用有序 L7 规则与
+  `network={"rules": rules, "credentials": {"TOKEN": {"value": token, "allowed_hosts": ["api.example.org"]}}}`
+  （TypeScript 用 `allowedHosts`）。凭据本身不放行网络。优先指定精确域名；
+  `*.example.org` 不含根域，`*` 允许向任意网络已放行且收到该占位符的 HTTPS 目标代填。
+- 同一域名可用多个变量区分账号，不要在 `envs` 中重复声明。服务端每次创建时生成新占位符，
+  重连后可按变量名轮换。更新为全量替换：保留需要的规则和凭据，移除某个绑定即可单独撤销。
+  新增变量或恢复已撤销的变量需重新创建沙箱。
+- 无占位符不注入；网络放行但域名或位置未授权时，原样透传占位符。直接传字符串或省略位置时，
+  默认启用头和正文；显式指定后只启用选中的位置。支持 Basic 解码和重新编码，排除路由和报文定界字段。
+  未压缩的 JSON 和 URL 编码表单会按格式转义并重算长度，改写上限 8 MiB，转发前由 Nginx 缓冲。
+  不支持在客户端用密钥计算签名的协议。
+- 使用前先升级代理和全套控制面。与静态注入一样，真实值经过可信策略存储，不进入沙箱环境变量。
+  此功能不提供密钥保险库；只授权可信服务，目标服务仍可在响应中回显凭据。最多 32 个绑定，
+  每个密钥不超过 4096 字节。同一份策略不可同时配置静态注入。
+
+### 静态请求头
+
 inject 规则在匹配成功后向出方向请求追加固定 header。最经典的
 场景是注入 API token：
 

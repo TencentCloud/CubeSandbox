@@ -469,9 +469,10 @@ func mapCubeNetworkConfig(in *types.CubeNetworkConfig) *cubebox.CubeNetworkConfi
 		return nil
 	}
 	out := &cubebox.CubeNetworkConfig{
-		AllowOut: append([]string(nil), in.AllowOut...),
-		DenyOut:  append([]string(nil), in.DenyOut...),
-		Rules:    mapEgressRules(in.Rules),
+		AllowOut:    append([]string(nil), in.AllowOut...),
+		DenyOut:     append([]string(nil), in.DenyOut...),
+		Rules:       mapEgressRules(in.Rules),
+		Credentials: cubebox.CloneCredentials(in.Credentials),
 	}
 	if in.AllowInternetAccess != nil {
 		allowInternetAccess := *in.AllowInternetAccess
@@ -1236,6 +1237,7 @@ func SafePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 	}
 
 	if tmpReq.CubeNetworkConfig != nil {
+		tmpReq.CubeNetworkConfig.Credentials = nil
 		for _, r := range tmpReq.CubeNetworkConfig.Rules {
 			if r == nil || r.Action == nil {
 				continue

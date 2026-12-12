@@ -104,6 +104,44 @@ func TestCanonicalizeRequestPreservesMaskRequestHost(t *testing.T) {
 	assert.NotSame(t, &mask, out.CubeNetworkConfig.MaskRequestHost)
 }
 
+func TestPendingCredentialRemovalSurvivesFailedFinalWrite(t *testing.T) {
+	database := setupSpecStore(t)
+	ctx := context.Background()
+	const id = "sb-revoke"
+	spec := &sandboxtypes.CreateCubeSandboxReq{CubeNetworkConfig: &sandboxtypes.CubeNetworkConfig{
+		Credentials: []*cubeboxv1.AgentCredential{
+			{Name: "A", Placeholder: "first", Secret: "old-A"},
+			{Name: "B", Placeholder: "second", Secret: "old-B"},
+		},
+	}}
+	require.NoError(t, Put(ctx, id, spec, PutOptions{}))
+	spec.CubeNetworkConfig.Credentials = spec.CubeNetworkConfig.Credentials[1:]
+	spec.CredentialRevocationPending = true
+	require.NoError(t, Put(ctx, id, spec, PutOptions{}))
+
+	// A failed final upsert must leave the removal intact on a fresh read.
+	require.NoError(t, database.Exec("CREATE TRIGGER fail_final BEFORE UPDATE ON "+constants.SandboxSpecTableName+
+		" BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END").Error)
+	spec.CredentialRevocationPending = false
+	spec.CubeNetworkConfig.Credentials[0].Secret = "rotated-B"
+	require.Error(t, Put(ctx, id, spec, PutOptions{}))
+	got, err := Get(ctx, id)
+	require.NoError(t, err)
+	require.True(t, got.CredentialRevocationPending)
+	require.Len(t, got.CubeNetworkConfig.Credentials, 1)
+	remaining := got.CubeNetworkConfig.Credentials[0]
+	require.Equal(t, "B", remaining.Name)
+	require.Equal(t, "second", remaining.Placeholder)
+	require.Equal(t, "old-B", remaining.Secret)
+
+	require.NoError(t, database.Exec("DROP TRIGGER fail_final").Error)
+	require.NoError(t, Put(ctx, id, spec, PutOptions{}))
+	got, err = Get(ctx, id)
+	require.NoError(t, err)
+	require.False(t, got.CredentialRevocationPending)
+	require.Equal(t, "rotated-B", got.CubeNetworkConfig.Credentials[0].Secret)
+}
+
 func TestGetAnnotationsReadsOnlyPersistedAnnotations(t *testing.T) {
 	originalDB := getDB()
 	t.Cleanup(func() {

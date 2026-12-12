@@ -65,6 +65,7 @@ local function format_headers(headers)
 end
 
 function _M.dump_request(scheme)
+    if ngx.ctx.cube_decision and ngx.ctx.cube_decision.agent_credentials then return end
     local headers = ngx.req.get_headers(HEADER_LIMIT, true)
     local sni_line = ""
     if scheme == "https" then
@@ -85,6 +86,7 @@ function _M.dump_request(scheme)
 end
 
 function _M.dump_response_headers()
+    if ngx.ctx.cube_decision and ngx.ctx.cube_decision.agent_credentials then return end
     local headers = ngx.resp.get_headers(HEADER_LIMIT, true)
     local cl
     if headers then

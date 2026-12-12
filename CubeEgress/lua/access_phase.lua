@@ -351,8 +351,19 @@ local function deny(reason, decision)
     return ngx.exit(403)
 end
 
-local function allow(decision)
+local function allow(decision, credentials)
     decision.allow = true
+    if credentials and #credentials > 0 then
+        ngx.ctx.cube_decision = decision
+        local ok, status = pcall(require('agent_credentials').apply, credentials, decision)
+        if not ok or status then
+            decision.allow = false
+            decision.security_event = true
+            decision.reason = 'credential_rewrite_failed'
+            return ngx.exit(ok and status or 403)
+        end
+        return
+    end
     -- If the matched rule wants credential injection, run G1/G4
     -- gates and then apply each inject directive. Failed gates drop
     -- ALL injects but the request still proceeds ("any G
@@ -499,7 +510,7 @@ function _M.decide()
             decision.audit_level = (r.action and r.action.audit) or "metadata"
             decision.inject      = r.action and r.action.inject  -- consumed in Pγ
             if r.action and r.action.allow == true then
-                return allow(decision)
+                return allow(decision, p.credentials)
             else
                 return deny("rule_deny", decision)
             end

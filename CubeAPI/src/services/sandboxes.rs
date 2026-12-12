@@ -457,7 +457,7 @@ impl SandboxService {
             network,
             metadata,
             distribution_scope,
-            env_vars,
+            mut env_vars,
             mcp,
             volume_mounts,
             backend,
@@ -471,6 +471,26 @@ impl SandboxService {
         } = body;
         let rootfs_size = normalize_optional_rootfs_size(rootfs_size)?;
         let distribution_scope = normalize_optional_distribution_scope(distribution_scope)?;
+        let mut cube_network_config =
+            build_cube_network_config(allow_internet_access, network.as_ref())?;
+        if let Some(net) = &mut cube_network_config {
+            for c in &mut net.credentials {
+                c.placeholder = format!(
+                    "cube_ph_{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                );
+                if env_vars
+                    .get_or_insert_with(HashMap::new)
+                    .insert(c.name.clone(), c.placeholder.clone())
+                    .is_some()
+                {
+                    return Err(AppError::BadRequest(
+                        "credential overlaps an environment variable".into(),
+                    ));
+                }
+            }
+        }
         if let Some(env_vars) = env_vars.as_ref() {
             validate_env_vars(env_vars)?;
         }
@@ -500,9 +520,6 @@ impl SandboxService {
             }
             meta
         });
-
-        let cube_network_config =
-            build_cube_network_config(allow_internet_access, network.as_ref())?;
 
         let (auto_pause, auto_resume) = resolve_lifecycle_flags(
             lifecycle.as_ref(),
@@ -2266,6 +2283,7 @@ pub(crate) fn build_cube_network_config(
         validate_mask_request_host(value)?;
     }
 
+    let credentials = agent_credentials(network)?;
     if allow_internet_access.is_none()
         && allow_public_traffic.is_none()
         && mask_request_host.is_none()
@@ -2277,6 +2295,7 @@ pub(crate) fn build_cube_network_config(
     }
 
     Ok(Some(CubeNetworkConfig {
+        credentials,
         allow_internet_access,
         allow_public_traffic,
         mask_request_host,
@@ -2287,6 +2306,69 @@ pub(crate) fn build_cube_network_config(
         rules_present: (!rules.is_empty()).then_some(true),
         rules,
     }))
+}
+
+fn agent_credentials(
+    network: Option<&SandboxNetworkConfig>,
+) -> AppResult<Vec<crate::cubemaster::CubeAgentCredential>> {
+    let Some(net) = network.filter(|n| !n.credentials.is_empty()) else {
+        return Ok(vec![]);
+    };
+    let rules = net.rules.as_deref().unwrap_or_default();
+    if net.credentials.len() > 32
+        || !rules.iter().any(|r| r.action.allow)
+        || rules
+            .iter()
+            .any(|r| r.action.inject.as_ref().is_some_and(|v| !v.is_empty()))
+    {
+        return Err(AppError::BadRequest(
+            "credentials require L7 allow rules without static injection (max 32 credentials)"
+                .into(),
+        ));
+    }
+    let mut names = HashMap::new();
+    let mut out = Vec::new();
+    for (i, c) in net.credentials.iter().enumerate() {
+        let loc = &c.injection_location;
+        let hosts: Vec<_> = c
+            .allowed_hosts
+            .iter()
+            .map(|v| v.to_ascii_lowercase())
+            .collect();
+        if names.insert(c.name.clone(), String::new()).is_some()
+            || c.secret.is_empty()
+            || c.secret.len() > 4096
+            || c.secret.chars().any(char::is_control)
+            || !(loc.header || loc.body)
+            || hosts.is_empty()
+            || hosts.len() > 64
+            || hosts.iter().any(|h| {
+                h != "*"
+                    && (h.len() > 253
+                        || h.strip_prefix("*.").unwrap_or(h).split('.').any(|part| {
+                            part.is_empty()
+                                || part.len() > 63
+                                || part.starts_with('-')
+                                || part.ends_with('-')
+                                || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        }))
+            })
+        {
+            return Err(AppError::BadRequest(format!(
+                "invalid network.credentials[{i}]"
+            )));
+        }
+        out.push(crate::cubemaster::CubeAgentCredential {
+            name: c.name.clone(),
+            placeholder: String::new(),
+            secret: c.secret.clone(),
+            allowed_hosts: hosts,
+            header: loc.header,
+            body: loc.body,
+        });
+    }
+    validate_env_vars(&names)?;
+    Ok(out)
 }
 
 /// Cap inline inject secrets at e2b's maxNetworkRuleHeaderValueLen (2048).
@@ -4891,6 +4973,35 @@ mod tests {
     }
 
     #[test]
+    fn credential_policy_does_not_grant_network_access() {
+        let c = serde_json::json!({"name":"TOKEN",
+            "secret":"fixture-only", "allowed_hosts":["Api.Example.org"]});
+        let mut net: SandboxNetworkConfig =
+            serde_json::from_value(serde_json::json!({"credentials":[c]})).unwrap();
+        assert!(build_cube_network_config(None, Some(&net)).is_err());
+        net.rules = network_with_match(EgressRuleMatch::default()).rules;
+        let cfg = build_cube_network_config(Some(false), Some(&net))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.credentials[0].allowed_hosts, ["api.example.org"]);
+        assert!(cfg.credentials[0].header && cfg.credentials[0].body);
+        assert!(!format!("{cfg:?}").contains("fixture-only"));
+        net.credentials[0].injection_location.body = false;
+        assert!(
+            !build_cube_network_config(None, Some(&net))
+                .unwrap()
+                .unwrap()
+                .credentials[0]
+                .body
+        );
+        net.credentials[0].secret = "x".repeat(4097);
+        assert!(build_cube_network_config(None, Some(&net)).is_err());
+        net.credentials[0].secret = "x".repeat(4096);
+        net.rules = network_with_inject("fixture".into()).rules;
+        assert!(build_cube_network_config(None, Some(&net)).is_err());
+    }
+
+    #[test]
     fn network_context_ignores_allow_public_traffic_for_outbound_access() {
         let context = build_cube_network_config(
             Some(false),
@@ -4899,6 +5010,7 @@ mod tests {
                 allow_out: Some(vec!["github.com".to_string()]),
                 deny_out: Some(vec!["0.0.0.0/0".to_string()]),
                 mask_request_host: None,
+                credentials: vec![],
                 rules: None,
             }),
         )
@@ -5007,6 +5119,7 @@ mod tests {
                 allow_out: Some(allow_out.iter().map(|s| s.to_string()).collect()),
                 deny_out: None,
                 mask_request_host: None,
+                credentials: vec![],
                 rules: Some(rules),
             }),
         )
@@ -5114,6 +5227,7 @@ mod tests {
                 allow_out: Some(vec!["api.example.com".to_string()]),
                 deny_out: Some(vec!["203.0.113.0/24".to_string()]),
                 mask_request_host: None,
+                credentials: vec![],
                 rules: None,
             }),
         )
@@ -5133,6 +5247,7 @@ mod tests {
                 allow_out: Some(vec!["api.example.com".to_string()]),
                 deny_out: None,
                 mask_request_host: None,
+                credentials: vec![],
                 rules: None,
             }),
         )
@@ -5152,6 +5267,7 @@ mod tests {
                 allow_out: Some(vec!["api.example.com".to_string()]),
                 deny_out: None,
                 mask_request_host: None,
+                credentials: vec![],
                 rules: None,
             }),
         )
@@ -5171,6 +5287,7 @@ mod tests {
                 allow_out: None,
                 deny_out: None,
                 mask_request_host: None,
+                credentials: vec![],
                 rules: Some(vec![EgressRule {
                     name: "deepseek_api".to_string(),
                     r#match: EgressRuleMatch {
@@ -5220,6 +5337,7 @@ mod tests {
                 allow_out: None,
                 deny_out: None,
                 mask_request_host: None,
+                credentials: vec![],
                 rules: Some(vec![EgressRule {
                     name: "r1".to_string(),
                     r#match: EgressRuleMatch {
@@ -5254,6 +5372,7 @@ mod tests {
             allow_out: None,
             deny_out: None,
             mask_request_host: None,
+            credentials: vec![],
             rules: Some(vec![EgressRule {
                 name: "r1".to_string(),
                 r#match: rule_match,
@@ -5395,6 +5514,7 @@ mod tests {
             allow_out: None,
             deny_out: None,
             mask_request_host: None,
+            credentials: vec![],
             rules: Some(vec![EgressRule {
                 name: "r1".to_string(),
                 r#match: EgressRuleMatch::default(),
@@ -6083,6 +6203,13 @@ mod tests {
             "CUBE_TEST_CREATE_ENV".to_string(),
             "from-create".to_string(),
         )]);
+        let network = serde_json::from_value(serde_json::json!({
+            "rules": [{"name": "api", "match": {"host": "api.test"}, "action": {"allow": true}}],
+            "credentials": [{"name": "GH_TOKEN",
+                "secret": "only-on-host", "allowed_hosts": ["api.test"],
+                "injection_location": {"header": true}}]
+        }))
+        .unwrap();
         let sandbox = service
             .create_sandbox(NewSandbox {
                 template_id: "tpl-1".to_string(),
@@ -6092,7 +6219,7 @@ mod tests {
                 auto_resume: None,
                 secure: None,
                 allow_internet_access: None,
-                network: None,
+                network: Some(network),
                 metadata: None,
                 distribution_scope: None,
                 env_vars: Some(env_vars),
@@ -6120,6 +6247,18 @@ mod tests {
             create_body["create_time_env_vars"]["CUBE_TEST_CREATE_ENV"],
             serde_json::json!("from-create")
         );
+        let placeholder = create_body["create_time_env_vars"]["GH_TOKEN"]
+            .as_str()
+            .unwrap();
+        assert!(placeholder.starts_with("cube_ph_") && placeholder.len() == 72);
+        assert!(!create_body["create_time_env_vars"]
+            .to_string()
+            .contains("only-on-host"));
+        let credential = &create_body["cube_network_config"]["credentials"][0];
+        assert_eq!(credential["placeholder"], placeholder);
+        assert_eq!(credential["secret"], "only-on-host");
+        assert_eq!(credential["header"], true);
+        assert_eq!(credential["body"], false);
         assert!(create_body.get("envVars").is_none());
     }
 

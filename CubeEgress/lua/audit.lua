@@ -183,7 +183,7 @@ local function build_record(event)
             status     = status,
             req_bytes  = req_len,
             resp_bytes = bytes_sent,
-            user_agent = user_agent(),
+            user_agent = d.agent_credentials and '[redacted]' or user_agent(),
         },
         policy = {
             matched_rule = d.rule_id,
@@ -197,7 +197,7 @@ local function build_record(event)
         -- populate these from header/body filters when
         -- audit_level == "full". For now the fields exist for schema
         -- stability but stay null.
-        redacted_request_headers  = redactor.redact_headers(
+        redacted_request_headers  = d.agent_credentials and {} or redactor.redact_headers(
                                         snapshot_request_headers()),
         redacted_request_body     = nil,
         redacted_response_body    = nil,

@@ -420,6 +420,52 @@ def _normalize_rules_arg(rules: Any) -> List[Any]:
         ) from exc
 
 
+def _credential_policy(network: dict):
+    """Expand the host shorthand without mutating the caller's policy or storing secrets."""
+    net = dict(network)
+    bindings = {}
+
+    def bind(name, spec, host=None):
+        if isinstance(spec, str):
+            spec = {"value": spec}
+        keys = {"value", "injection_location"}
+        if host is None:
+            keys.add("allowed_hosts")
+        if not isinstance(spec, dict) or set(spec) - keys or not isinstance(spec.get("value"), str):
+            raise ValueError("invalid credential specification")
+        if not name or name in bindings:
+            raise ValueError("credential names must be nonempty and unique")
+        hosts = [host] if host is not None else spec.get("allowed_hosts")
+        if not isinstance(hosts, list) or not hosts:
+            raise ValueError("credential requires allowed_hosts")
+        binding = {
+            "name": name, "secret": spec["value"], "allowed_hosts": hosts,
+        }
+        if "injection_location" in spec:
+            binding["injection_location"] = spec["injection_location"]
+        bindings[name] = binding
+
+    for name, spec in net.pop("credentials", {}).items():
+        bind(name, spec)
+    if isinstance(net.get("rules"), dict):
+        rules = []
+        for host, entries in net["rules"].items():
+            if isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict):
+                transform = entries[0].get("transform")
+                if isinstance(transform, dict) and "credentials" in transform:
+                    creds = transform["credentials"]
+                    if (len(entries[0]) != 1 or len(transform) != 1 or not isinstance(creds, dict)
+                            or not creds or not isinstance(host, str) or not host):
+                        raise ValueError("invalid credential transform")
+                    for name, spec in creds.items():
+                        bind(name, spec, host)
+                    rules.append({"name": f"e2b-transform-{host}", "match": {"host": host, "scheme": "https", "port": 443}, "action": {"allow": True}})
+                    continue
+            rules.extend(_convert_e2b_per_host_rules({host: entries}))
+        net["rules"] = rules
+    return net, list(bindings.values())
+
+
 DENY_ALL_IPV4_CIDR = "0.0.0.0/0"
 ALLOW_OUT_DOMAIN_REQUIRES_DENY_ALL = (
     "When specifying allowed domains in allow_out, you must disable public "

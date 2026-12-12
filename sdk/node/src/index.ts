@@ -103,6 +103,8 @@ export {
   type Method,
   type AuditLevel,
   type NetworkRules,
+  type Credential,
+  type Credentials,
   type E2BPerHostRules,
   type E2BTransformEntry,
 } from "./policy.js";
