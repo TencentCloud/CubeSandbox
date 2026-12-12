@@ -213,12 +213,18 @@ deny-all / 自定义 allow-list 场景。
 ### 文件系统
 
 ```python
+from contextlib import closing
+
 from cubesandbox import Sandbox
 
 with Sandbox.create() as sb:
     # 读写
     sb.files.write("/tmp/hello.txt", "Hello, world!")
     print(sb.files.read("/tmp/hello.txt"))  # "Hello, world!"
+
+    # 仅读取第一块数据，退出时关闭下载连接。
+    with closing(sb.files.read("/tmp/hello.txt", format="stream")) as chunks:
+        first_chunk = next(chunks, b"")
 
     # 批量写入
     sb.files.write_files([
@@ -360,7 +366,7 @@ with Sandbox.create(config=cfg) as sb:
 
 | 方法 | 说明 |
 |---|---|
-| `sb.files.read(path)` | 通过 `GET /files` 下载文件内容 |
+| `sb.files.read(path, *, format=...)` | 通过 `GET /files` 下载文件，支持 `text`（默认）、`bytes` 和按需读取的 `stream` |
 | `sb.files.write(path, data)` | 通过 `POST /files` 上传（octet-stream，multipart 回退） |
 | `sb.files.write_files(files)` | 批量写入 `[(path, data), ...]`，遇错即停 |
 | `sb.files.list(path)` | 列出目录条目 → `list[dict]` |

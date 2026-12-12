@@ -7,6 +7,7 @@ import json
 import logging
 import struct
 from typing import TYPE_CHECKING, Any, Iterator, Literal, Union, overload
+from weakref import finalize
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,27 @@ if TYPE_CHECKING:
 
 CONNECT_PROTOCOL_VERSION = "1"
 CONNECT_CONTENT_TYPE = "application/connect+json"
+
+
+class _FileStream(Iterator[bytes]):
+    """Own the open response even if the caller never starts iterating."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        self._chunks = response.iter_bytes()
+        self._close = finalize(self, response.close)
+        if response.headers.get("content-length") == "0":
+            self.close()
+
+    def __next__(self) -> bytes:
+        try:
+            return next(self._chunks)
+        except BaseException:  # Includes StopIteration and interrupted downloads.
+            self.close()
+            raise
+
+    def close(self) -> None:
+        self._chunks = iter(())
+        self._close()
 
 
 class Filesystem:
@@ -109,7 +131,7 @@ class Filesystem:
         *,
         format: Literal["stream"],
         user: str | None = None,
-    ) -> Iterator[bytes]: ...
+    ) -> _FileStream: ...
 
     def read(
         self,
@@ -121,21 +143,30 @@ class Filesystem:
         """Read a file through envd's HTTP file API.
 
         Matches the e2b Python SDK surface: ``format`` is ``text`` (default),
-        ``bytes`` (``bytearray``), or ``stream`` (``Iterator[bytes]``). Without
-        ``format="bytes"``, a binary file is UTF-8-decoded and corrupted — a
-        PNG's ``0x89`` magic becomes the U+FFFD replacement character.
+        ``bytes`` (``bytearray``), or ``stream`` (``Iterator[bytes]``). Use
+        ``bytes`` or ``stream`` for binary files to avoid UTF-8 decoding.
+
+        Stream reads check the HTTP status immediately and download the body
+        during iteration. Call close() if you stop before reaching EOF.
         """
         self._ensure_client()
         effective_user = user or DEFAULT_ENVD_USER
 
         headers = self._base_headers()
 
-        resp = self._sandbox._client.get(
+        client = self._sandbox._client
+        request = client.build_request(
+            "GET",
             f"http://{self._sandbox.get_host(ENVD_PORT)}/files",
             params={"path": path, "username": effective_user},
             headers=headers,
         )
+        resp = client.send(request, stream=format == "stream")
         if resp.status_code != 200:
+            try:
+                resp.read()
+            finally:
+                resp.close()
             message = resp.text or f"HTTP {resp.status_code}"
             try:
                 body = resp.json()
@@ -144,24 +175,15 @@ class Filesystem:
             message = body.get("message") or body.get("detail") or message
             raise IOError(f"Failed to read {path}: {message}")
 
+        if format == "stream":
+            return _FileStream(resp)
+
         # Mirror e2b: an explicit zero-length response short-circuits.
         if resp.headers.get("content-length") == "0":
-            if format == "bytes":
-                return bytearray()
-            if format == "stream":
-                return iter(())
-            return ""
+            return bytearray() if format == "bytes" else ""
 
         if format == "bytes":
             return bytearray(resp.content)
-        if format == "stream":
-            data = resp.content
-
-            def _chunks() -> Iterator[bytes]:
-                if data:
-                    yield bytes(data)
-
-            return _chunks()
         return resp.text
 
     def write(self, path: str, data: str | bytes, *, user: str | None = None) -> None:
