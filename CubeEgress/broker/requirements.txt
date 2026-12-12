@@ -1,0 +1,2 @@
+aiohttp>=3.12,<4
+cryptography>=44
