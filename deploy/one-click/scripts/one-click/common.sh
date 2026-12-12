@@ -284,29 +284,40 @@ start_with_pidfile() {
     rm -f "${pid_file}"
   fi
 
-  # Read role secrets inside the clean child, not via env(1) arguments or
-  # the parent environment shared with CubeAPI and other processes.
+  local -a keys=()
   case "${name}" in
     cubemaster)
+      keys=(CUBE_INTERNAL_AUTH_MODE CUBE_NODE_TOKEN CUBE_CONTROL_PLANE_TOKEN)
       local role_init
       printf -v role_init 'source %q; load_idle_role_env %q; ' \
         "${ONE_CLICK_RUNTIME_SCRIPT_DIR}/../common/validation.sh" "${name}"
-      cmd="set -e; ${role_init}${cmd}"
+      cmd="${role_init}${cmd}"
       ;;
     cubelet)
-      if [[ -n "${CUBE_SANDBOX_NODE_ID:-}" ]]; then
-        local role_init
-        printf -v role_init 'export CUBE_SANDBOX_NODE_ID=%q; ' "${CUBE_SANDBOX_NODE_ID}"
-        cmd="set -e; ${role_init}${cmd}"
-      fi
+      keys=(CUBE_SANDBOX_NODE_ID CUBE_INTERNAL_AUTH_MODE CUBE_NODE_TOKEN)
+      ;;
+    cube-api)
+      keys=(CUBE_CONTROL_PLANE_TOKEN)
       ;;
   esac
+  # Feed the clean shell over stdin so role credentials never appear in argv.
   nohup env -i \
     PATH="${clean_path}" \
     HOME="${clean_home}" \
     LANG="${clean_lang}" \
     SHELL="/bin/bash" \
-    bash -c "${cmd}" >"${log_file}" 2>&1 &
+    bash -se < <(
+      set +x
+      # Bash < 4.4 treats an empty array as unset under set -u.
+      if (( ${#keys[@]} )); then
+        for key in "${keys[@]}"; do
+          if [[ -n "${!key:-}" ]]; then
+            printf 'export %s=%q\n' "${key}" "${!key}"
+          fi
+        done
+      fi
+      printf '%s\n' "${cmd}"
+    ) >"${log_file}" 2>&1 &
   local new_pid=$!
   echo "${new_pid}" >"${pid_file}"
   log "started ${name} pid=${new_pid} log=${log_file}"

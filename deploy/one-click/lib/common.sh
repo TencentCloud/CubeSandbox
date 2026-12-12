@@ -56,10 +56,13 @@ warn() {
 source "${ONE_CLICK_DIR}/scripts/common/validation.sh"
 
 ONE_CLICK_S3_ADDRESSING_KEYS=(CUBE_S3_ADDRESSING_STYLE CUBE_OPS_S3_ADDRESSING_STYLE)
+ONE_CLICK_NODE_TOKENS=(CUBE_NODE_TOKEN)
+ONE_CLICK_AUTH_KEYS=("${ONE_CLICK_NODE_TOKENS[@]}" CUBE_CONTROL_PLANE_TOKEN CUBE_INTERNAL_AUTH_MODE)
 
-# These two settings use one assignment per line, with an optional export.
-normalize_s3_addressing_env() {
-  sed -E 's/^[[:blank:]]*(export[[:blank:]]+)?(CUBE_(OPS_)?S3_ADDRESSING_STYLE=)/\2/' "$1"
+# The merger and runtime writer expect plain KEY=value, even for exported inputs.
+normalize_one_click_env() {
+  local IFS='|'
+  sed -E "s/^[[:blank:]]*(export[[:blank:]]+)?(${ONE_CLICK_S3_ADDRESSING_KEYS[*]}|${ONE_CLICK_AUTH_KEYS[*]})=/\2=/" "$1"
 }
 
 validate_s3_addressing_styles() {
@@ -2012,6 +2015,60 @@ generate_alnum_secret() {
   fi
   [[ ${#pass} -eq "${length}" ]] || die "failed to generate a ${length}-character secret"
   printf '%s' "${pass}"
+}
+
+one_click_auth_is_set() {
+  local key="$1" value="${!1:-}"
+  # Only tokens are comma-separated lists; unknown modes still mean enforce.
+  [[ "${key}" != *_TOKEN ]] || value="${value//,/}"
+  [[ -n "${value//[[:space:]]/}" ]]
+}
+
+# Capture before and after sourcing .env: non-empty .env > process > old runtime.
+# Save the expanded assignments, not the expressions that produced them.
+ONE_CLICK_AUTH_OVERRIDES=()
+snapshot_one_click_auth() {
+  local i key
+  for i in "${!ONE_CLICK_AUTH_KEYS[@]}"; do
+    key="${ONE_CLICK_AUTH_KEYS[i]}"
+    if one_click_auth_is_set "${key}"; then
+      ONE_CLICK_AUTH_OVERRIDES[i]="${key}=${!key}"
+    fi
+  done
+}
+
+ensure_internal_auth_tokens() {
+  local role="$1" key token
+  local keys=("${ONE_CLICK_NODE_TOKENS[@]}")
+  if (( ${#ONE_CLICK_AUTH_OVERRIDES[@]} )); then
+    export "${ONE_CLICK_AUTH_OVERRIDES[@]}"
+  fi
+  if [[ "${role}" == compute ]]; then
+    unset CUBE_CONTROL_PLANE_TOKEN
+    # As in internalauth.FromEnv, unknown modes are treated as enforce.
+    grep -Eiq '^[[:space:]]*(warn)?[[:space:]]*$' <<< "${CUBE_INTERNAL_AUTH_MODE:-}" && return 0
+  else
+    keys+=(CUBE_CONTROL_PLANE_TOKEN)
+  fi
+
+  for key in "${keys[@]}"; do
+    one_click_auth_is_set "${key}" && continue
+    [[ "${role}" != compute ]] || die "${key} is required on compute nodes in enforce mode"
+    token="$(generate_alnum_secret 32)" || return 1
+    export "${key}=${token}"
+    log "generated ${key} (32 chars); it will be saved to .one-click.env"
+  done
+}
+
+persist_one_click_auth() {
+  local file="$1" key
+  for key in "${ONE_CLICK_AUTH_KEYS[@]}"; do
+    if one_click_auth_is_set "${key}"; then
+      upsert_env_kv "${file}" "${key}" "${!key}"
+    else
+      remove_env_kv "${file}" "${key}"
+    fi
+  done
 }
 
 patch_cubelet_config_template() {

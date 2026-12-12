@@ -388,6 +388,113 @@ EOF
   assert_contains "${diff}" "[preserved]"
 }
 
+# Each invocation starts with a fresh installer environment and writes the next
+# runtime file. Only the generic merge sees the previous installation.
+run_auth_install() (
+  local role="$1" dotenv="$2" old="$3" out="$4"
+  local template="${ONE_CLICK_DIR}/env.example"
+  snapshot_one_click_auth
+  if [[ -n "${dotenv}" ]]; then
+    load_env_file "${dotenv}"
+    snapshot_one_click_auth
+  fi
+  if [[ -n "${old}" ]]; then
+    normalize_one_click_env "${old}" > "${out}.old"
+    merge_env_three_way "${template}" "${out}.old" "${template}" "${dotenv}" "${out}" "${out}.diff"
+    load_env_file "${out}"
+  else
+    normalize_one_click_env "${dotenv:-/dev/null}" > "${out}"
+  fi
+  ensure_internal_auth_tokens "${role}"
+  persist_one_click_auth "${out}"
+)
+
+test_internal_auth_upgrade() (
+  local old="${TMP_DIR}/auth.old" dotenv="${TMP_DIR}/auth.env" out="${TMP_DIR}/auth.out"
+  unset "${ONE_CLICK_AUTH_KEYS[@]}" EMPTY_TOKEN
+  printf '%s\n' CUBE_INTERNAL_AUTH_MODE=warn '  export CUBE_NODE_TOKEN=old-node' \
+    CUBE_CONTROL_PLANE_TOKEN=control > "${old}"
+  cat > "${dotenv}" <<'EOF'
+export CUBE_NODE_TOKEN="new,$CUBE_NODE_TOKEN"
+CUBE_CONTROL_PLANE_TOKEN='' # keep
+EOF
+  CUBE_INTERNAL_AUTH_MODE=enforce CUBE_NODE_TOKEN=process \
+    run_auth_install control "${dotenv}" "${old}" "${out}"
+  assert_value "${out}" CUBE_INTERNAL_AUTH_MODE enforce
+  assert_value "${out}" CUBE_NODE_TOKEN new,process
+  assert_value "${out}" CUBE_CONTROL_PLANE_TOKEN control
+  assert_not_contains "${out}.diff" "new,process"
+  assert_not_contains "${out}.diff" "old-node"
+
+  # Empty / whitespace-only placeholders in .env keep previously persisted tokens.
+  cat > "${dotenv}" <<'EOF'
+CUBE_NODE_TOKEN="${EMPTY_TOKEN:-}"
+CUBE_CONTROL_PLANE_TOKEN=" , "
+EOF
+  run_auth_install control "${dotenv}" "${out}" "${out}.keep"
+  assert_value "${out}.keep" CUBE_NODE_TOKEN new,process
+  assert_value "${out}.keep" CUBE_CONTROL_PLANE_TOKEN control
+
+  run_auth_install control "" "${out}" "${out}.next"
+  load_env_file "${out}.next"
+  [[ "${CUBE_NODE_TOKEN}" == new,process && "${CUBE_INTERNAL_AUTH_MODE}" == enforce ]] ||
+    fail "upgrade without overrides changed auth settings"
+)
+
+test_internal_auth_generated_tokens_survive_upgrade() (
+  local out="${TMP_DIR}/generated.env" key
+  unset "${ONE_CLICK_AUTH_KEYS[@]}"
+  generate_alnum_secret() { printf generated; }
+  run_auth_install control "" "" "${out}"
+  generate_alnum_secret() { fail "upgrade regenerated an existing token"; }
+  run_auth_install control "" "${out}" "${out}.next"
+  for key in "${ONE_CLICK_NODE_TOKENS[@]}" CUBE_CONTROL_PLANE_TOKEN; do
+    assert_value "${out}.next" "${key}" generated
+  done
+)
+
+test_internal_auth_compute_runtime() (
+  local dotenv="${TMP_DIR}/compute.env" out="${TMP_DIR}/compute.out"
+  unset "${ONE_CLICK_AUTH_KEYS[@]}"
+  printf '%s\n' 'export CUBE_CONTROL_PLANE_TOKEN=control' 'export CUBE_NODE_TOKEN=worker' \
+    CUBE_INTERNAL_AUTH_MODE=enforce > "${dotenv}"
+  run_auth_install compute "${dotenv}" "" "${out}"
+  assert_not_contains "${out}" CUBE_CONTROL_PLANE_TOKEN
+  assert_not_contains "${out}" 'export CUBE_NODE_TOKEN'
+  assert_value "${out}" CUBE_NODE_TOKEN worker
+  CUBE_NODE_TOKEN=rotated run_auth_install compute "" "${out}" "${out}.next"
+  load_env_file "${out}.next"
+  [[ "${CUBE_NODE_TOKEN}" == rotated ]] ||
+    fail "compute upgrade did not persist the requested rotation"
+)
+
+test_internal_auth_install() (
+  unset CUBE_NODE_TOKEN CUBE_CONTROL_PLANE_TOKEN
+  CUBE_INTERNAL_AUTH_MODE=warn
+  ensure_internal_auth_tokens compute
+  [[ -z "${CUBE_NODE_TOKEN:-}" ]] || fail "compute generated tokens"
+
+  CUBE_INTERNAL_AUTH_MODE=enforce
+  for mode in enforce strict ','; do
+    if (CUBE_INTERNAL_AUTH_MODE="${mode}" ensure_internal_auth_tokens compute) 2>/dev/null; then
+      fail "${mode} accepted missing node token"
+    fi
+  done
+  CUBE_NODE_TOKEN=worker
+  ensure_internal_auth_tokens compute
+  [[ -z "${CUBE_CONTROL_PLANE_TOKEN:-}" ]] || fail "compute generated a control plane token"
+
+  CUBE_CONTROL_PLANE_TOKEN=" , "
+  generate_alnum_secret() { return 1; }
+  if ensure_internal_auth_tokens control; then
+    fail "control ignored token generation failure"
+  fi
+  generate_alnum_secret() { printf generated; }
+  ensure_internal_auth_tokens control
+  [[ "${CUBE_CONTROL_PLANE_TOKEN}" == generated && "${CUBE_NODE_TOKEN}" == worker ]] ||
+    fail "control should generate only missing tokens"
+)
+
 test_new_dotenv_overrides_take_priority() {
   local new="${TMP_DIR}/new9.example" old="${TMP_DIR}/old9.env" dotenv="${TMP_DIR}/new9.env"
   local out="${TMP_DIR}/out9.env" diff="${TMP_DIR}/diff9.txt"
@@ -775,6 +882,10 @@ test_two_way_fallback_without_baseline
 test_two_way_migrates_legacy_cube_proxy_cert_dir_default
 test_two_way_migrates_single_quoted_legacy_cube_proxy_cert_dir_default
 test_two_way_preserves_custom_cube_proxy_cert_dir
+test_internal_auth_upgrade
+test_internal_auth_generated_tokens_survive_upgrade
+test_internal_auth_compute_runtime
+test_internal_auth_install
 test_new_dotenv_overrides_take_priority
 test_dotenv_default_valued_key_not_explicit
 test_absent_dotenv_preserves_cubestor

@@ -958,3 +958,37 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- end }}
+{{- $ia := default dict .Values.internalAuth -}}
+{{- $tokenKeys := list "nodeToken" "controlPlaneToken" }}
+{{- /* Validate before default treats false and 0 as empty. */ -}}
+{{- range $name := concat (list "mode" "existingSecret") $tokenKeys }}
+{{- if not (typeIs "string" (get $ia $name)) }}
+{{- fail (printf "internalAuth.%s must be a string; quote the value in YAML or use --set-string" $name) }}
+{{- end }}
+{{- end }}
+{{- $internalAuthMode := $ia.mode | default "warn" -}}
+{{- if not (has $internalAuthMode (list "warn" "enforce")) }}
+{{- fail (printf "internalAuth.mode must be \"warn\" or \"enforce\", got %q" $internalAuthMode) }}
+{{- end }}
+{{- if and $ia.existingSecret (not (trim $ia.existingSecret)) }}
+{{- fail "internalAuth.existingSecret must not be whitespace" }}
+{{- end }}
+{{- $requireTokens := and .Values.externalControlPlane.enabled (eq $internalAuthMode "enforce") (not $ia.existingSecret) }}
+{{- range $name := $tokenKeys }}
+{{- $token := get $ia $name }}
+{{- if and $ia.existingSecret $token }}
+{{- fail (printf "internalAuth.existingSecret cannot be combined with internalAuth.%s" $name) }}
+{{- else if and $token (not (trim (replace "," "" $token))) }}
+{{- fail (printf "internalAuth.%s must contain a non-empty token" $name) }}
+{{- else if and $requireTokens (not $token) }}
+{{- fail (printf "externalControlPlane with enforce requires internalAuth.existingSecret or both tokens (missing internalAuth.%s)" $name) }}
+{{- end }}
+{{- end }}
+{{- $reservedAuthEnvs := list "CUBE_INTERNAL_AUTH_MODE" "CUBE_NODE_TOKEN" "CUBE_CONTROL_PLANE_TOKEN" }}
+{{- range $source, $entries := dict "global.env" .Values.global.env "controlPlane.master.env" .Values.controlPlane.master.env "controlPlane.templateCenter.env" ((.Values.controlPlane.templateCenter).env) "controlPlane.api.env" .Values.controlPlane.api.env "cubeNode.env" .Values.cubeNode.env "cubeOps.env" .Values.cubeOps.env "opsAgent.extraEnv" ((.Values.opsAgent).extraEnv) "cubemastercli.env" ((.Values.cubemastercli).env) }}
+{{- range $entries }}
+{{- if has .name $reservedAuthEnvs }}
+{{- fail (printf "%s must not set %s; configure internal authentication only through internalAuth" $source .name) }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -25,6 +25,7 @@
 # deliberately removes it. Compute nodes refresh from master on every run
 # so reused hosts and CA rotations converge back to the cluster root CA.
 
+set +x # common.sh sources the shared credential file.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,7 +70,7 @@ download_ca_from_master() {
   url="http://${addr}/cube/ca/${filename}"
 
   log "fetching ${url}"
-  if http_code="$(curl -sS -L --max-time 30 -o "${tmp}" -w '%{http_code}' "${url}")"; then
+  if http_code="$(internal_auth_curl CUBE_NODE_TOKEN -sS --max-time 30 -o "${tmp}" -w '%{http_code}' "${url}")"; then
     :
   else
     curl_status=$?

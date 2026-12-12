@@ -61,6 +61,7 @@ spec:
             - name: CUBEOPSCLI_PORT
               value: {{ include "cube.cubeopscliOpsPort" . | quote }}
             {{- end }}
+            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
             {{- with (dig "env" list $cubemastercli) }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

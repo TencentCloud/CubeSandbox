@@ -3,6 +3,7 @@
 {{- $internalMaster := and .Values.controlPlane.enabled .Values.controlPlane.master.enabled -}}
 {{- $internalAPI := and .Values.controlPlane.enabled .Values.controlPlane.api.enabled -}}
 {{- $internalOps := eq (include "cube.opsEnabled" .) "true" -}}
+{{- $checkNodes := and .Values.cubeNode.enabled (or $internalOps .Values.externalControlPlane.enabled) -}}
 {{- $externalAPIEndpoint := default "" .Values.externalControlPlane.apiEndpoint -}}
 apiVersion: v1
 kind: Pod
@@ -26,10 +27,15 @@ spec:
     - name: curl
       image: {{ include "cube.image" .Values.helmTest.image | quote }}
       imagePullPolicy: {{ .Values.helmTest.image.pullPolicy }}
+      {{- if $checkNodes }}
+      env:
+        {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 8 }}
+      {{- end }}
       command:
         - sh
         - -ec
         - |
+          set +x
           token_path=/var/run/secrets/kubernetes.io/serviceaccount/token
           ca_path=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
           ns={{ .Release.Namespace | quote }}
@@ -37,8 +43,8 @@ spec:
           # IPv4 only (AAAA probes stall); no global --retry.
           curl() { command curl -4 "$@"; }
           kget() {
-            curl --connect-timeout 5 --max-time 20 --cacert "${ca_path}" \
-              -H "Authorization: Bearer $(cat "${token_path}")" \
+            printf 'Authorization: Bearer %s\n' "$(cat "${token_path}")" |
+              curl --connect-timeout 5 --max-time 20 --cacert "${ca_path}" -H @- \
               -fsS "${kube_api}$1"
           }
 
@@ -68,14 +74,17 @@ spec:
           echo '[health-test] skip CubeAPI: no internal API and externalControlPlane.apiEndpoint is empty'
           {{- end }}
 
-          {{- if and .Values.cubeNode.enabled (or $internalOps .Values.externalControlPlane.enabled) }}
+          {{- if $checkNodes }}
           echo '[health-test] check node registration via CubeOps'
           ops_endpoint={{ include "cube.opsEndpoint" . | quote }}
           case "${ops_endpoint}" in
             http://*|https://*) ops_base="${ops_endpoint}" ;;
             *) ops_base="http://${ops_endpoint}" ;;
           esac
-          nodes_json="$(curl --connect-timeout 5 --max-time 15 -fsS "${ops_base%/}/internal/v1/nodes")"
+          nodes_json="$(printf '%s\n' "${CUBE_CONTROL_PLANE_TOKEN:-}" |
+            awk -v RS=, '{gsub(/^[[:space:]]+|[[:space:]]+$/, "")}
+              length {if (!/[\r\n]/) print "Authorization: Bearer " $0; exit}' |
+            curl --connect-timeout 5 --max-time 15 -fsS -H @- "${ops_base%/}/internal/v1/nodes")"
           printf '%s\n' "${nodes_json}"
           healthy_nodes="$(printf '%s\n' "${nodes_json}" | grep -o '"Healthy"[[:space:]]*:[[:space:]]*true' | wc -l | tr -d ' ')"
           node_ids="$(printf '%s\n' "${nodes_json}" | grep -o '"InstanceID"[[:space:]]*:' | wc -l | tr -d ' ')"
@@ -166,6 +175,7 @@ spec:
           value: {{ include "cube.cubemastercliMasterAddress" . | quote }}
         - name: CUBEMASTERCLI_PORT
           value: {{ include "cube.cubemastercliMasterPort" . | quote }}
+        {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 8 }}
       command:
         - /bin/sh
         - -ec
@@ -204,6 +214,7 @@ spec:
           value: {{ include "cube.cubeopscliOpsAddress" . | quote }}
         - name: CUBEOPSCLI_PORT
           value: {{ include "cube.cubeopscliOpsPort" . | quote }}
+        {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 8 }}
       command:
         - /bin/sh
         - -ec
@@ -319,8 +330,9 @@ spec:
         - |
           echo '[health-test] check CubeProxy admin healthz'
           # "/" is 400. Retry refused/timeout/5xx; never --retry-all-errors.
-          status="$(curl -4 --retry 3 --retry-connrefused --retry-delay 1 --connect-timeout 5 --max-time 15 -sS \
-            -H "X-Cube-Admin-Token: ${CUBE_PROXY_ADMIN_TOKEN}" \
+          set +x
+          status="$(printf 'X-Cube-Admin-Token: %s\n' "${CUBE_PROXY_ADMIN_TOKEN}" |
+            curl -4 --retry 3 --retry-connrefused --retry-delay 1 --connect-timeout 5 --max-time 15 -sS -H @- \
             -o /dev/null -w "%{http_code}" \
             "http://{{ include "cube.proxyServiceFQDN" . }}:{{ .Values.cubeProxy.adminPort }}/admin/healthz")" \
             || { echo "cube-proxy admin healthz unreachable"; exit 1; }
@@ -419,14 +431,15 @@ spec:
         - -ec
         - |
           set -eu
+          set +x
           ns={{ .Release.Namespace | quote }}
           token_path=/var/run/secrets/kubernetes.io/serviceaccount/token
           ca_path=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
           kube_api="https://kubernetes.default.svc"
           curl() { command curl -4 "$@"; }
           kget() {
-            curl --connect-timeout 5 --max-time 15 --cacert "${ca_path}" \
-              -H "Authorization: Bearer $(cat "${token_path}")" -fsS \
+            printf 'Authorization: Bearer %s\n' "$(cat "${token_path}")" |
+              curl --connect-timeout 5 --max-time 15 --cacert "${ca_path}" -H @- -fsS \
               "${kube_api}$1"
           }
           pod="$(kget "/api/v1/namespaces/${ns}/pods?labelSelector=app.kubernetes.io%2Fcomponent%3Dcube-node&limit=1" \

@@ -629,15 +629,21 @@ kernel-precheck:
 .PHONY: manual-release
 manual-release: all
 	@mkdir -p "$(RELEASE_DIR)"
-	@PKG_TS="$$(date +%Y%m%d-%H%M%S)"; \
+	@set -e; PKG_TS="$$(date +%Y%m%d-%H%M%S)"; \
 	PKG_NAME="cube-manual-update-$${PKG_TS}.tar.gz"; \
-	tar -C "$(OUTPUT_DIR)" -czf "$(RELEASE_DIR)/$${PKG_NAME}" cubemaster cubemastercli cubelet cubecli cubevsmapdump; \
+	tar -C "$(OUTPUT_DIR)" -czf "$(RELEASE_DIR)/$${PKG_NAME}" cubemaster cubemastercli cubeops cubeopscli cubelet cubecli cubevsmapdump; \
 	sha256sum "$(RELEASE_DIR)/$${PKG_NAME}" > "$(RELEASE_DIR)/$${PKG_NAME}.sha256"; \
 	install -m 0755 "$(MANUAL_DEPLOY_SCRIPT)" "$(RELEASE_DIR)/deploy-manual.sh"; \
-	printf 'Manual release ready:\n  %s\n  %s\n  %s\n' \
+	for lib in lib/common.sh scripts/common/validation.sh; do \
+		install -D -m 0644 "$(ROOT_DIR)/deploy/one-click/$$lib" "$(RELEASE_DIR)/$$lib"; \
+	done; \
+	printf 'Manual release ready (copy together, preserving subdirectories):\n'; \
+	printf '  %s\n' \
 		"$(RELEASE_DIR)/$${PKG_NAME}" \
 		"$(RELEASE_DIR)/$${PKG_NAME}.sha256" \
-		"$(RELEASE_DIR)/deploy-manual.sh"
+		"$(RELEASE_DIR)/deploy-manual.sh" \
+		"$(RELEASE_DIR)/lib/common.sh" \
+		"$(RELEASE_DIR)/scripts/common/validation.sh"
 
 .PHONY: web-install
 web-install:

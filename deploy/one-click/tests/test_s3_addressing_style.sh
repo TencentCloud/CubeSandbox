@@ -11,7 +11,7 @@ mkdir install
 
 # Use the installer's actual upgrade merge and persistence paths with a
 # temporary install prefix. Host setup and service replacement are omitted.
-sed -n '/^  normalize_s3_addressing_env "\${RUNTIME_ENV_OLD}" /,/^  apply_cli_overrides$/p' "${src}/install.sh" > merge.sh
+sed -n '/^  normalize_one_click_env "\${RUNTIME_ENV_OLD}" /,/^  apply_cli_overrides$/p' "${src}/install.sh" > merge.sh
 sed -n '/^RUNTIME_ENV_FILE=/,/^persist_s3_addressing_styles /p' "${src}/install.sh" > persist.sh
 grep -q '^  merge_env_three_way ' merge.sh
 grep -q '^chmod 600 ' persist.sh

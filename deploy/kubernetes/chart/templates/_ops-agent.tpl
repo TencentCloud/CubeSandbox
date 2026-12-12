@@ -18,6 +18,8 @@
               value: {{ include "cube.opsEndpointHTTP" . | quote }}
             - name: OPS_AGENT_DYNAMICCONF_PATH
               value: /usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml
+            {{- include "cube.internalAuthModeEnv" . | nindent 12 }}
+            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_NODE_TOKEN" "key" "cube-node-token") | nindent 12 }}
             {{- with .Values.opsAgent.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

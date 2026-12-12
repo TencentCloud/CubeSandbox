@@ -233,6 +233,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "cube.secretName" . }}
                   key: cube-admin-token
+            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
             - name: CUBE_PROXY_RESOLVER_ADDRS
               value: {{ join " " .Values.cubeProxy.resolver.addresses | quote }}
             - name: CUBE_PROXY_RESOLVER_VALID

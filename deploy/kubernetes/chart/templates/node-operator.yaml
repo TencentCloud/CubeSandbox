@@ -195,6 +195,7 @@ spec:
                   fieldPath: metadata.name
             - name: TEMPLATE_NAME
               value: {{ $template }}
+            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
           securityContext:
             runAsNonRoot: true
             readOnlyRootFilesystem: true

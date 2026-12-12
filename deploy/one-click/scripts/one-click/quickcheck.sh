@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set +x # common.sh sources the shared credential file.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -277,7 +278,7 @@ check_node_registration() {
   local reached=0
   local last_reason="failed to query CubeOps node registration for ${node_id}"
   while :; do
-    if registration="$(curl -fsS \
+    if registration="$(internal_auth_curl CUBE_NODE_TOKEN -fsS \
         --connect-timeout "${QUICKCHECK_CURL_CONNECT_TIMEOUT}" \
         --max-time "${QUICKCHECK_CURL_MAX_TIME}" \
         --max-filesize "${QUICKCHECK_CURL_MAX_FILESIZE}" \

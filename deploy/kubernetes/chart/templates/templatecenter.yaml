@@ -147,6 +147,9 @@ spec:
                 secretKeyRef:
                   name: {{ include "cube.secretName" . }}
                   key: cube-template-callback-token
+            {{- include "cube.internalAuthModeEnv" . | nindent 12 }}
+            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_NODE_TOKEN" "key" "cube-node-token") | nindent 12 }}
+            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
             # S3/MinIO artifact storage. TC reads the SAME CUBE_S3_* variables
             # that Cubelet / volume plugins use, so S3 is configured
             # once for the whole deployment. cube.artifactS3Env injects the

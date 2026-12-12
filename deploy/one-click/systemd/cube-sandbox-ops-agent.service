@@ -6,6 +6,8 @@ PartOf=cube-sandbox-control.target cube-sandbox-compute.target
 
 [Service]
 Type=simple
+EnvironmentFile=-/usr/local/services/cubetoolbox/.one-click.env
+UnsetEnvironment=CUBE_CONTROL_PLANE_TOKEN
 ExecStart=/usr/local/services/cubetoolbox/ops-agent/bin/ops-agent --config /usr/local/services/cubetoolbox/ops-agent/conf/config.yaml
 Restart=on-failure
 RestartSec=2

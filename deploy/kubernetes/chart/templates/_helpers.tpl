@@ -541,6 +541,43 @@ fresh-install double generation.
 {{- end -}}
 {{- end -}}
 
+{{- define "cube.internalAuthSecretName" -}}
+{{- $ia := default dict .Values.internalAuth -}}
+{{- if $ia.existingSecret -}}
+{{- $ia.existingSecret -}}
+{{- else -}}
+{{- printf "%s-internal-auth" (include "cube.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.internalAuthToken" -}}
+{{- $ctx := .context -}}
+{{- if .value -}}
+{{- .value -}}
+{{- else -}}
+{{- $existing := lookup "v1" "Secret" $ctx.Release.Namespace (include "cube.internalAuthSecretName" $ctx) -}}
+{{- if and $existing $existing.data (index $existing.data .key) -}}
+{{- index $existing.data .key | b64dec -}}
+{{- else -}}
+{{- randAlphaNum 32 -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.internalAuthEnvRef" -}}
+- name: {{ .env }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "cube.internalAuthSecretName" .context | quote }}
+      key: {{ .key }}
+{{- end -}}
+
+{{- define "cube.internalAuthModeEnv" -}}
+{{- $ia := default dict .Values.internalAuth -}}
+- name: CUBE_INTERNAL_AUTH_MODE
+  value: {{ ($ia.mode | default "warn") | quote }}
+{{- end -}}
+
 {{- define "cube.masterStoragePVCName" -}}
 {{- if .Values.controlPlane.master.persistence.existingClaim -}}
 {{- .Values.controlPlane.master.persistence.existingClaim -}}

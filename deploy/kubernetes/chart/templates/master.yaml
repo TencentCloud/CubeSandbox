@@ -81,6 +81,9 @@ spec:
                 secretKeyRef:
                   name: {{ include "cube.secretName" . }}
                   key: cube-admin-token
+            {{- include "cube.internalAuthModeEnv" . | nindent 12 }}
+            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_NODE_TOKEN" "key" "cube-node-token") | nindent 12 }}
+            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
             # CubeTemplateCenter's address, injected as an environment variable
             # rather than rendered into conf.yaml: an address is a deployment
             # fact, and this is the exact counterpart of CUBE_MASTER_ADDR on the
