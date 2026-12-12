@@ -4,6 +4,8 @@
 
 package runtime
 
+import cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+
 // EnsureNetworkRequest is Cubelet's desired network shape for one sandbox.
 // SandboxID is also used as the network handle in the current embedded runtime.
 type EnsureNetworkRequest struct {
@@ -119,10 +121,11 @@ type PortMapping struct {
 // creation. cubevs enforces the network-level pieces; CubeEgress receives the
 // full L7 rules.
 type CubeNetworkConfig struct {
-	AllowInternetAccess *bool         `json:"allowInternetAccess,omitempty"`
-	AllowOut            []string      `json:"allowOut,omitempty"`
-	DenyOut             []string      `json:"denyOut,omitempty"`
-	Rules               []*EgressRule `json:"rules,omitempty"`
+	AllowInternetAccess *bool                      `json:"allowInternetAccess,omitempty"`
+	AllowOut            []string                   `json:"allowOut,omitempty"`
+	DenyOut             []string                   `json:"denyOut,omitempty"`
+	Rules               []*EgressRule              `json:"rules,omitempty"`
+	Credentials         []*cubebox.AgentCredential `json:"credentials,omitempty"`
 }
 
 // EgressRule is an L7 egress rule, evaluated first-match-wins.

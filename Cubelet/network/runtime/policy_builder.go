@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 // cloneCubeNetworkConfig deep-copies the request policy before it is stored in
@@ -22,9 +23,10 @@ func cloneCubeNetworkConfig(in *CubeNetworkConfig) *CubeNetworkConfig {
 		return nil
 	}
 	out := &CubeNetworkConfig{
-		AllowOut: append([]string(nil), in.AllowOut...),
-		DenyOut:  append([]string(nil), in.DenyOut...),
-		Rules:    cloneEgressRules(in.Rules),
+		AllowOut:    append([]string(nil), in.AllowOut...),
+		DenyOut:     append([]string(nil), in.DenyOut...),
+		Rules:       cloneEgressRules(in.Rules),
+		Credentials: cubebox.CloneCredentials(in.Credentials),
 	}
 	if in.AllowInternetAccess != nil {
 		v := *in.AllowInternetAccess
