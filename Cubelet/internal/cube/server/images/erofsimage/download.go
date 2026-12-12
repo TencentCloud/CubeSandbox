@@ -42,6 +42,9 @@ const MaxDecoderWindow = 32 << 20
 // downloadTempPrefix names the temporary file a blob is downloaded into.
 const downloadTempPrefix = ".download-"
 
+// syncFile flushes a stored blob; tests swap it to make it slow.
+var syncFile = func(f *os.File) error { return f.Sync() }
+
 // StatusError is a non-success HTTP answer from CubeMaster or the object
 // store.
 type StatusError struct {
@@ -282,7 +285,7 @@ func (p *Preparer) withRetry(ctx context.Context, what string, attempt func() er
 // fetchManifest downloads, parses and identifies the manifest, and checks
 // its digest against the one CubeMaster announced in the response and the
 // one the request expects.
-func (p *Preparer) fetchManifest(ctx context.Context, req Request) (*rootfsmanifest.Manifest, string, error) {
+func (p *Preparer) fetchManifest(ctx context.Context, req Request, watch *progressWatch) (*rootfsmanifest.Manifest, string, error) {
 	var (
 		data         []byte
 		headerDigest string
@@ -303,6 +306,7 @@ func (p *Preparer) fetchManifest(ctx context.Context, req Request) (*rootfsmanif
 	if err != nil {
 		return nil, "", fmt.Errorf("fetch rootfs manifest: %w", err)
 	}
+	watch.mark()
 	if len(data) > maxManifestBytes {
 		return nil, "", fmt.Errorf("rootfs manifest exceeds %d bytes", maxManifestBytes)
 	}
@@ -325,13 +329,15 @@ func (p *Preparer) fetchManifest(ctx context.Context, req Request) (*rootfsmanif
 
 // downloadState is shared by the object downloads of one Prepare.
 type downloadState struct {
+	// watch records the progress the downloads make.
+	watch *progressWatch
 	// proxyOnly is set once a redirect to the object store could not be
 	// reached: the remaining objects go straight through CubeMaster instead
 	// of paying for the same failure again.
 	proxyOnly atomic.Bool
 }
 
-func (p *Preparer) downloadAll(ctx context.Context, req Request, blobs []rootfsmanifest.Blob) error {
+func (p *Preparer) downloadAll(ctx context.Context, req Request, blobs []rootfsmanifest.Blob, watch *progressWatch) error {
 	if len(blobs) == 0 {
 		return nil
 	}
@@ -341,7 +347,8 @@ func (p *Preparer) downloadAll(ctx context.Context, req Request, blobs []rootfsm
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	state := &downloadState{}
+	state := &downloadState{watch: watch}
+	var stored atomic.Int32
 	sem := make(chan struct{}, limit)
 	var (
 		wg       sync.WaitGroup
@@ -360,6 +367,9 @@ func (p *Preparer) downloadAll(ctx context.Context, req Request, blobs []rootfsm
 			defer func() { <-sem }()
 			what := "download rootfs object " + b.ObjectKey
 			err := p.withRetry(ctx, what, func() error { return p.downloadObject(ctx, req, state, b) })
+			if err == nil {
+				stored.Add(1)
+			}
 			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
@@ -371,6 +381,11 @@ func (p *Preparer) downloadAll(ctx context.Context, req Request, blobs []rootfsm
 		}()
 	}
 	wg.Wait()
+	// Every blob in place is success, even if the watch gave up meanwhile:
+	// the last one may have been syncing to disk when the window closed.
+	if int(stored.Load()) == len(blobs) {
+		return nil
+	}
 	if firstErr == nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -397,12 +412,12 @@ func (p *Preparer) downloadObject(ctx context.Context, req Request, state *downl
 			if resp.StatusCode != http.StatusOK {
 				return &StatusError{Code: resp.StatusCode, Body: "unexpected answer to an object request"}
 			}
-			return p.storeBlob(resp.Body, b)
+			return p.storeBlob(resp.Body, b, state.watch)
 		}
 		location, locErr := resp.Location()
 		resp.Body.Close()
 		if locErr == nil {
-			err = p.downloadDirect(ctx, location.String(), b)
+			err = p.downloadDirect(ctx, state, location.String(), b)
 			if err == nil {
 				return nil
 			}
@@ -429,12 +444,12 @@ func (p *Preparer) downloadObject(ctx context.Context, req Request, state *downl
 	if resp.StatusCode != http.StatusOK {
 		return &StatusError{Code: resp.StatusCode, Body: "CubeMaster redirected a proxied object request"}
 	}
-	return p.storeBlob(resp.Body, b)
+	return p.storeBlob(resp.Body, b, state.watch)
 }
 
 // downloadDirect fetches one object from the presigned object store URL a
 // redirect named. It carries no artifact token.
-func (p *Preparer) downloadDirect(ctx context.Context, location string, b rootfsmanifest.Blob) error {
+func (p *Preparer) downloadDirect(ctx context.Context, state *downloadState, location string, b rootfsmanifest.Blob) error {
 	resp, err := p.get(ctx, p.directClient(), location, "")
 	if err != nil {
 		return err
@@ -443,21 +458,25 @@ func (p *Preparer) downloadDirect(ctx context.Context, location string, b rootfs
 	if resp.StatusCode != http.StatusOK {
 		return &StatusError{Code: resp.StatusCode, Body: "unexpected answer from the object store"}
 	}
-	return p.storeBlob(resp.Body, b)
+	return p.storeBlob(resp.Body, b, state.watch)
 }
 
 // countingReader counts the compressed bytes read and keeps the first read
 // error, so a broken transfer is reported as such rather than as whatever
-// the decompressor makes of a truncated stream.
+// the decompressor makes of a truncated stream. Every byte read is progress.
 type countingReader struct {
-	r   io.Reader
-	n   int64
-	err error
+	r     io.Reader
+	n     int64
+	err   error
+	watch *progressWatch
 }
 
 func (c *countingReader) Read(b []byte) (int, error) {
 	n, err := c.r.Read(b)
 	c.n += int64(n)
+	if n > 0 {
+		c.watch.mark()
+	}
 	if err != nil && !errors.Is(err, io.EOF) && c.err == nil {
 		c.err = err
 	}
@@ -468,8 +487,8 @@ func (c *countingReader) Read(b []byte) (int, error) {
 // BlobDir while hashing it, checks the compressed size, the size and the
 // sha256 against the manifest, makes it read-only and renames it into
 // place.
-func (p *Preparer) storeBlob(body io.Reader, b rootfsmanifest.Blob) (err error) {
-	compressed := &countingReader{r: io.LimitReader(body, b.CompressedSize+1)}
+func (p *Preparer) storeBlob(body io.Reader, b rootfsmanifest.Blob, watch *progressWatch) (err error) {
+	compressed := &countingReader{r: io.LimitReader(body, b.CompressedSize+1), watch: watch}
 	defer func() {
 		if err != nil && compressed.err != nil && !errors.Is(err, compressed.err) {
 			err = fmt.Errorf("%w (%v)", compressed.err, err)
@@ -494,7 +513,9 @@ func (p *Preparer) storeBlob(body io.Reader, b rootfsmanifest.Blob) (err error) 
 		}
 	}()
 	hasher := sha256.New()
-	written, err := io.Copy(io.MultiWriter(tmp, hasher), io.LimitReader(dec, b.Size+1))
+	// Writing the decompressed blob is progress too: a highly compressible
+	// blob arrives in few bytes and spends its time here.
+	written, err := io.Copy(io.MultiWriter(progressWriter{w: tmp, watch: watch}, hasher), io.LimitReader(dec, b.Size+1))
 	if err != nil {
 		return err
 	}
@@ -510,7 +531,8 @@ func (p *Preparer) storeBlob(body io.Reader, b rootfsmanifest.Blob) (err error) 
 	if compressed.n != b.CompressedSize {
 		return fmt.Errorf("received %d compressed bytes, manifest says %d", compressed.n, b.CompressedSize)
 	}
-	if err := tmp.Sync(); err != nil {
+	// Flushing a large blob can take longer than the window.
+	if err := watch.whileBusy(func() error { return syncFile(tmp) }); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
@@ -519,5 +541,9 @@ func (p *Preparer) storeBlob(body io.Reader, b rootfsmanifest.Blob) (err error) 
 	if err := os.Chmod(tmp.Name(), 0o444); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), p.blobPath(b.SHA256))
+	if err := os.Rename(tmp.Name(), p.blobPath(b.SHA256)); err != nil {
+		return err
+	}
+	watch.mark()
+	return nil
 }

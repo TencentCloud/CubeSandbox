@@ -104,6 +104,10 @@ type Preparer struct {
 	// IdleTimeout aborts a response body that stops arriving; 0 means
 	// DefaultIdleTimeout.
 	IdleTimeout time.Duration
+	// StallTimeout gives up on a prepare that makes no progress for this
+	// long, whatever attempt its objects are on; 0 means EnvStallTimeout or
+	// DefaultStallTimeout, less than 0 turns it off. See progressWatch.
+	StallTimeout time.Duration
 	// Reserve reserves disk space for the missing blobs before they are
 	// downloaded; nil means ReserveDisk. The returned release runs when
 	// Prepare returns.
@@ -144,9 +148,14 @@ func (p *Preparer) Prepare(ctx context.Context, req Request) error {
 	if err := removeHalfBuiltImage(ctx, req); err != nil {
 		return err
 	}
-	m, digest, err := p.fetchManifest(ctx, req)
+	// From here on, giving up is a matter of progress, not of attempts: a
+	// create has a short budget and must fail early enough to be placed on
+	// another node.
+	netCtx, watch := p.watchProgress(ctx)
+	defer watch.stop()
+	m, digest, err := p.fetchManifest(netCtx, req, watch)
 	if err != nil {
-		return err
+		return watch.explain(err)
 	}
 	exists, err := existingImageMatches(req.ImagePath, digest)
 	if err != nil {
@@ -179,9 +188,10 @@ func (p *Preparer) Prepare(ctx context.Context, req Request) error {
 		log.G(ctx).Infof("EROFS rootfs %s: downloading %d of %d blobs (%d bytes)",
 			filepath.Base(req.ImagePath), len(missing), len(m.Extents()), missingBytes)
 	}
-	if err := p.downloadAll(ctx, req, missing); err != nil {
-		return err
+	if err := p.downloadAll(netCtx, req, missing, watch); err != nil {
+		return watch.explain(err)
 	}
+	watch.stop()
 	return p.compose(m, digest, req.ImagePath)
 }
 
