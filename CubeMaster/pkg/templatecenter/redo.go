@@ -686,8 +686,21 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		failRedoTemplateImageJob(ctx, jobID, resumePhase, fmt.Sprintf("generated template request id mismatch: got %q, want %q", generatedTemplateID, req.TemplateID))
 		return
 	}
+	// Preserve legacy pre-upgrade Cubestor templates (built with pmem) across
+	// redo so snapshots stay consistent with the persisted TemplateDefinition.
+	if hasSharedImageVolume(generatedReq) {
+		if existingDef, defErr := GetDefinition(ctx, req.TemplateID); defErr == nil && existingDef != nil &&
+			!requestJSONUsesSharedImageVolume(existingDef.RequestJSON) {
+			for _, c := range generatedReq.Containers {
+				if c != nil && c.Image != nil && c.Image.Annotations != nil {
+					delete(c.Image.Annotations, constants.CubeAnnotationRootfsImageVolume)
+				}
+			}
+		}
+	}
 
 	readyTargets := targets
+	directURLStamped := false
 	if resumePhase == JobPhaseDistributing {
 		if err := ensureRedoTemplateNotInUse(ctx, req.TemplateID, generatedReq.InstanceType, storageBackendFromCreate(generatedReq), false, targets); err != nil {
 			failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, err.Error())
@@ -698,6 +711,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 			return
 		}
 		distributedTargets, expected, ready, failed, distErr := distributeRootfsArtifact(ctx, &workingReq, generatedReq, artifact, req.TemplateID, jobID)
+		directURLStamped = true
 		if err := updateTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":               JobPhaseSnapshotting,
 			"progress":            80,
@@ -737,6 +751,9 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	}); err != nil {
 		failRedoTemplateImageJob(ctx, jobID, resumePhase, err.Error())
 		return
+	}
+	if !directURLStamped && hasSharedImageVolume(generatedReq) {
+		stampCubestorDirectDownloadURL(ctx, generatedReq, artifact)
 	}
 	if _, err := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
 		ArtifactID: artifact.ArtifactID,

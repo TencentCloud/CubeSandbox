@@ -344,6 +344,7 @@ impl VmConfig {
             let disk_conf = DiskConfig {
                 id: Some(format!("{}-{}", utils::DISK_DEVICE_ID_PRE, ds.len())),
                 path: Some(d.path.clone().into()),
+                readonly: d.readonly,
                 rate_limiter_config: d.rate_limiter_config,
                 ..Default::default()
             };
@@ -622,6 +623,7 @@ mod tests {
             fs_quota: 88,
             rate_limiter_config: None,
             need_resize: false,
+            readonly: true,
         };
 
         config.add_disks(&[disk]);
@@ -629,6 +631,7 @@ mod tests {
         let disks = config.disks.clone().unwrap();
         let disk = disks[disks.len() - 1].clone();
         assert_eq!(disk.path, Some("ut_test".to_string().into()));
+        assert!(disk.readonly);
         assert_eq!(
             disk.id,
             Some(format!("{}-{}", DISK_DEVICE_ID_PRE, disks.len() - 1))

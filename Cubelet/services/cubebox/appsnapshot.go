@@ -20,6 +20,7 @@ import (
 	"github.com/containerd/typeurl/v2"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/cube/server/images/ext4image"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
@@ -33,6 +34,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	cubeimages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -46,6 +48,36 @@ const (
 	snapshotDefaultWorkTimeout = 5 * time.Minute
 	snapshotResumeTimeout      = 30 * time.Second
 )
+
+// ensureCubestorSharedImageVolumes ensures any ext4 container image tagged for
+// a Cubestor shared image volume is imported into the shared baseline and
+// attached before AppSnapshot boots the temporary VM.
+func ensureCubestorSharedImageVolumes(ctx context.Context, createReq *cubebox.RunCubeSandboxRequest) error {
+	if createReq == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	for _, c := range createReq.GetContainers() {
+		if c.GetImage().GetStorageMedia() != cubeimages.ImageStorageMediaType_ext4.String() {
+			continue
+		}
+		volName := sharedImageVolume(c.GetImage())
+		if volName == "" {
+			continue
+		}
+		if _, ok := seen[volName]; ok {
+			continue
+		}
+		seen[volName] = struct{}{}
+		spec := c.GetImage()
+		if err := storage.EnsureCubestorImageVolume(ctx, volName, func(fetchCtx context.Context, dstPath string) error {
+			return ext4image.DownloadPmemToPath(fetchCtx, dstPath, spec)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // detachedSnapshotWorkContext lets an in-flight frozen snapshot finish after
 // client cancellation, while preserving the upstream deadline. When none is
@@ -174,6 +206,15 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		rsp.Ret.RetMsg = string(debug.Stack())
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 	})
+
+	if backend == cow.BackendCubestor {
+		if err := ensureCubestorSharedImageVolumes(ctx, createReq); err != nil {
+			stepLog.Errorf("Failed to ensure cubestor shared image volume: %v", err)
+			rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+			rsp.Ret.RetMsg = fmt.Sprintf("failed to prepare cubestor image volume: %v", err)
+			return rsp, nil
+		}
+	}
 
 	stepLog.Info("Step 1: Creating cubebox...")
 	ctx, releaseMetadataWrite, err := storage.BeginS3PackageWrite(ctx, backend, templateID)

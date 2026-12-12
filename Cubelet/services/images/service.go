@@ -29,6 +29,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/chi"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
@@ -359,6 +360,24 @@ func (s *service) destroyExt4Artifact(ctx context.Context, req *images.DestroyIm
 
 	err := ext4image.DestroyPmemArtifact(ctx, instanceType, artifactID, inUse)
 	if err == nil {
+		if volName := strings.TrimSpace(req.GetSpec().GetAnnotations()[constants.MasterAnnotationRootfsImageVolume]); volName != "" {
+			var cubestorErr error
+			if strings.EqualFold(strings.TrimSpace(req.GetSpec().GetAnnotations()[constants.MasterAnnotationRootfsImageDeactivateOnly]), "true") {
+				cubestorErr = storage.DeactivateCubestorImageVolume(ctx, volName)
+			} else {
+				cubestorErr = storage.DeleteCubestorImageVolume(ctx, volName)
+			}
+			if cubestorErr != nil && !errors.Is(cubestorErr, storage.ErrCubestorNotConfigured) {
+				msg := strings.ToLower(cubestorErr.Error())
+				if strings.Contains(msg, "in use") || strings.Contains(msg, "is mapped") || strings.Contains(msg, "busy") {
+					rsp.Ret.RetCode = errorcode.ErrorCode_Conflict
+				} else {
+					rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+				}
+				rsp.Ret.RetMsg = fmt.Sprintf("destroy cubestor image volume %q: %v", volName, cubestorErr)
+				return rsp
+			}
+		}
 		log.G(ctx).Infof("destroyed ext4 artifact %q (instanceType=%s)", artifactID, instanceType)
 		return rsp
 	}

@@ -315,6 +315,20 @@ func rootfsResizeRefusal(shim, guest capability.Resolved) string {
 	return ""
 }
 
+// readOnlyDiskRefusal gates shared read-only virtio-blk image disks fail-closed
+// on a cube-shim declaring `disk.readonly`. Older shims silently ignore the
+// unknown `readonly` field in `cube.disk` and would open and mount the shared
+// ext4 image read-write.
+func readOnlyDiskRefusal(shim capability.Resolved) string {
+	if !shim.Capabilities.Has(capability.CapDiskReadOnly, capability.LevelInitial) {
+		return fmt.Sprintf(
+			"shared read-only image disk requires a cube-shim with capability %s (pinned version %q lacks it); upgrade cube-shim before creating or restoring this template",
+			capability.CapDiskReadOnly, shim.Version,
+		)
+	}
+	return ""
+}
+
 // preflightRootfsResizeCapabilities runs before storage allocates or resizes
 // the rootfs volume so unsupported templates/snapshots fail fast without
 // cloning and rolling back a CoW volume.

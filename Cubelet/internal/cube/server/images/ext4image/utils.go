@@ -148,6 +148,12 @@ func (b *idleTimeoutBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
+// DownloadPmemToPath downloads and verifies an ext4 rootfs artifact to dstPath
+// using the direct object-store URL when present and falling back to CubeMaster.
+func DownloadPmemToPath(ctx context.Context, dstPath string, spec *cubeimages.ImageSpec) error {
+	return tryDownloadPmemFile(ctx, dstPath, spec)
+}
+
 func tryDownloadPmemFile(ctx context.Context, imagePath string, spec *cubeimages.ImageSpec) error {
 	if spec == nil || spec.Annotations == nil {
 		return fmt.Errorf("image spec annotations are empty")

@@ -453,6 +453,7 @@ impl Utils {
             let disk_config = DiskConfig {
                 id: Some(format!("{}-{}", DISK_DEVICE_ID_PRE, disk_configs.len())),
                 path: Some(PathBuf::from(d.path.clone())),
+                readonly: d.readonly,
                 rate_limiter_config: d.rate_limiter_config,
                 ..Default::default()
             };
@@ -909,24 +910,39 @@ mod tests {
 
     #[test]
     fn utils_restore_disks_config() {
-        let disks = vec![Disk {
-            path: "/dev/test".to_string(),
-            source_dir: "/".to_string(),
-            fs_type: "ext4".to_string(),
-            size: 1024,
-            fs_quota: 1024,
-            rate_limiter_config: None,
-            need_resize: false,
-        }];
+        let disks = vec![
+            Disk {
+                path: "/dev/test".to_string(),
+                source_dir: "/".to_string(),
+                fs_type: "ext4".to_string(),
+                size: 1024,
+                fs_quota: 1024,
+                rate_limiter_config: None,
+                need_resize: false,
+                readonly: false,
+            },
+            Disk {
+                path: "/dev/ro".to_string(),
+                source_dir: "/".to_string(),
+                fs_type: "ext4".to_string(),
+                size: 2048,
+                fs_quota: 0,
+                rate_limiter_config: None,
+                need_resize: false,
+                readonly: true,
+            },
+        ];
         let disk_configs = Utils::restore_disks_config(&disks);
         assert_eq!(disk_configs.len(), disks.len());
 
         let exp_path = Some(PathBuf::from(disks[0].path.clone()));
         assert_eq!(disk_configs[0].path, exp_path);
+        assert!(!disk_configs[0].readonly);
         assert_eq!(
             disk_configs[0].id,
-            Some(format!("{}-{}", DISK_DEVICE_ID_PRE, disk_configs.len() - 1))
-        )
+            Some(format!("{}-0", DISK_DEVICE_ID_PRE))
+        );
+        assert!(disk_configs[1].readonly);
     }
 
     #[test]

@@ -23,7 +23,7 @@ func TestRollbackDisksFromSnapshotSpecReplacesCurrentRootfs(t *testing.T) {
 	spec := &CubeboxSnapshotSpec{
 		Disk: json.RawMessage(`[
 			{"path":"/dev/mapper/old-root","rate_limiter_config":{"bandwidth":{"size":1}}},
-			{"path":"/dev/mapper/data"}
+			{"path":"/dev/nbd9","readonly":true}
 		]`),
 	}
 
@@ -32,7 +32,9 @@ func TestRollbackDisksFromSnapshotSpecReplacesCurrentRootfs(t *testing.T) {
 	require.Len(t, disks, 2)
 	assert.Equal(t, "/dev/mapper/new-root", disks[0].Path)
 	assert.Equal(t, "disk-0", disks[0].ID)
-	assert.Equal(t, "/dev/mapper/data", disks[1].Path)
+	assert.False(t, disks[0].ReadOnly)
+	assert.Equal(t, "/dev/nbd9", disks[1].Path)
+	assert.True(t, disks[1].ReadOnly)
 	assert.NotEmpty(t, disks[0].RateLimiterConfig)
 }
 

@@ -22,6 +22,8 @@ pub struct Disk {
     pub fs_quota: u64,
     #[serde(default)]
     pub need_resize: bool,
+    #[serde(default)]
+    pub readonly: bool,
     pub rate_limiter_config: Option<RateLimiterConfig>,
 }
 
@@ -89,6 +91,9 @@ impl Disk {
 
     pub fn opt(&self) -> Vec<String> {
         if self.fs_type == FS_TYPE_EXT4 {
+            if self.readonly {
+                return vec!["ro".to_string(), "noload".to_string()];
+            }
             return vec!["barrier=0".to_string()];
         }
         vec![]
@@ -100,14 +105,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disk_json_deserializes_need_resize_flag() {
+    fn disk_json_deserializes_need_resize_and_readonly_flags() {
         let raw = r#"[
             {"path":"/dev/vda","source_dir":"disk","fs_type":"ext4","size":4294967296,"fs_quota":4299161600,"need_resize":true},
-            {"path":"/dev/vdb","source_dir":"data","fs_type":"ext4","size":1073741824}
+            {"path":"/dev/vdb","source_dir":"/","fs_type":"ext4","size":1073741824,"readonly":true}
         ]"#;
         let disks: Vec<Disk> = serde_json::from_str(raw).expect("deserialize cube.disk JSON");
         assert_eq!(disks.len(), 2);
         assert!(disks[0].need_resize);
+        assert!(!disks[0].readonly);
+        assert_eq!(disks[0].opt(), vec!["barrier=0".to_string()]);
         assert!(!disks[1].need_resize);
+        assert!(disks[1].readonly);
+        assert_eq!(disks[1].opt(), vec!["ro".to_string(), "noload".to_string()]);
     }
 }

@@ -46,6 +46,9 @@ const (
 	// CapRootfsResize means the shim supports explicit per-disk create-time online
 	// rootfs resize (`need_resize`) on both snapshot restore and cold boot.
 	CapRootfsResize = "rootfs.resize"
+	// CapDiskReadOnly means the shim honors `readonly` in `cube.disk` (opens the
+	// virtio-blk backing O_RDONLY and mounts ext4 with `ro,noload`).
+	CapDiskReadOnly = "disk.readonly"
 )
 
 // ── guest-agent capabilities (`guest.*`) ────────────────────────────────────

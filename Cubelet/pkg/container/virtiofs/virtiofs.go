@@ -54,6 +54,10 @@ type ErofsImagePath struct {
 	Path string `json:"path"`
 
 	LowerDir []string `json:"lower_dir"`
+	// DiskSize carries the backing block-device size for read-only ext4 image
+	// disks (Cubestor shared image volumes) when building cube.disk; omitted
+	// from cube.rootfs.info JSON.
+	DiskSize int64 `json:"-"`
 }
 type CubeRootfsInfo struct {
 	Overlay    *CubeRootfsOverlayInfo `json:"overlay_info,omitempty"`
