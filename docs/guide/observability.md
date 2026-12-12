@@ -509,8 +509,9 @@ The installer does not deploy Alertmanager or alerting rules. Use these PromQL e
 100 * rate(cubesandbox_host_sandbox_cpu_throttled_periods_total[5m])
   / clamp_min(rate(cubesandbox_host_sandbox_cpu_periods_total[5m]), 0.001) > 20
 
-# Sandbox memory usage above 85% of a finite limit
-100 * cubesandbox_host_sandbox_memory_current_bytes
+# Sandbox non-reclaimable memory (anon) above 85% of a finite limit
+# (use anon rather than memory_current_bytes to avoid false alerts from reclaimable host page cache)
+100 * cubesandbox_host_sandbox_memory_anon_bytes
   / clamp_min(cubesandbox_host_sandbox_memory_limit_bytes, 1) > 85
 
 # Any memory-limit failure in the last 5 minutes

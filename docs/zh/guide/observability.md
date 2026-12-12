@@ -508,8 +508,9 @@ cubesandbox_sandbox_id:"<sandbox-id>"
 100 * rate(cubesandbox_host_sandbox_cpu_throttled_periods_total[5m])
   / clamp_min(rate(cubesandbox_host_sandbox_cpu_periods_total[5m]), 0.001) > 20
 
-# 沙箱内存使用率超过 85%
-100 * cubesandbox_host_sandbox_memory_current_bytes
+# 沙箱不可回收内存（anon）超过有限上限的 85%
+# （使用 anon 而非 memory_current_bytes，避免宿主机可回收 page cache 触发误报）
+100 * cubesandbox_host_sandbox_memory_anon_bytes
   / clamp_min(cubesandbox_host_sandbox_memory_limit_bytes, 1) > 85
 
 # 最近 5 分钟内出现内存限制失败
