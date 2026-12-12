@@ -20,10 +20,12 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 const routeTestSandboxID = "aabbccddeeff00112233445566778899"
@@ -1023,4 +1025,253 @@ func TestSandboxRouteDegradedWindowPreventsRedisStorm(t *testing.T) {
 	_, ok = SandboxHostIP(context.Background(), routeTestSandboxID)
 	require.True(t, ok)
 	assert.Equal(t, 2, *reads, "an explicit expiry must break the window")
+}
+
+// A route can name a node Master has since removed, for example the node a
+// sandbox left in a cross-node resume, scaled in afterwards. The cases below
+// drive Info through the resolver against a synced node view.
+const (
+	goneRouteSandboxID = "sb-moved"
+	removedHostIP      = "10.0.1.2" // a node no longer in the view
+	liveHostIP         = "10.0.1.1"
+	otherLiveIP        = "10.0.1.3"
+)
+
+// nodeView replaces the node view with one holding only nodes.
+func nodeView(t *testing.T, synced bool, nodes ...*node.Node) {
+	t.Helper()
+	ensureSandboxTestConfig(t)
+	t.Cleanup(localcache.ResetNodeCacheForTest())
+	for _, n := range nodes {
+		localcache.SetNodeForTest(n)
+	}
+	if synced {
+		localcache.MarkNodeViewSyncedForTest()
+	}
+	t.Cleanup(func() { localcache.DeleteSandboxCache(goneRouteSandboxID) })
+}
+
+func syncedNodeView(t *testing.T, nodes ...*node.Node) {
+	t.Helper()
+	nodeView(t, true, nodes...)
+}
+
+func liveNode(ip string, healthy bool) *node.Node {
+	return &node.Node{InsID: "node-" + ip, IP: ip, Healthy: healthy}
+}
+
+// cacheOn caches a legacy route (no HostID) for the test sandbox.
+func cacheOn(hostIP string) {
+	localcache.SetSandboxCache(goneRouteSandboxID, &localcache.SandboxCache{SandboxID: goneRouteSandboxID, HostIP: hostIP})
+}
+
+func cacheHostIP(id string) string {
+	if c := localcache.GetSandboxCache(id); c != nil {
+		return c.HostIP
+	}
+	return ""
+}
+
+// infoLookup is what one Info test sees: the shared route and the binding.
+type infoLookup struct {
+	proxyHost string
+	binding   *pausesnap.Record
+	reads     int
+}
+
+func (h *infoLookup) deps() sandboxInfoLookupDeps {
+	return sandboxInfoLookupDeps{
+		getPauseBinding: func(context.Context, string) (*pausesnap.Record, error) {
+			if h.binding == nil {
+				return nil, pausesnap.ErrNotFound
+			}
+			return h.binding, nil
+		},
+		getSandboxProxyMap: func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+			h.reads++
+			if h.proxyHost == "" {
+				return nil, false
+			}
+			return &basetypes.SandboxProxyMap{SandboxID: goneRouteSandboxID, HostIP: h.proxyHost}, true
+		},
+		getNode:        localcache.GetNode,
+		getNodesByIP:   localcache.GetNodesByIp,
+		getCubeletAddr: func(hostIP string) string { return hostIP + ":50051" },
+	}
+}
+
+func bindingOn(ip, status string) *pausesnap.Record {
+	return &pausesnap.Record{
+		SandboxID: goneRouteSandboxID, SnapshotID: "snap-1", Status: status, NodeID: "node-" + ip, NodeIP: ip,
+	}
+}
+
+func locateForInfo(t *testing.T, h *infoLookup) (endpoint, locatedHost string, rsp *types.GetCubeSandboxRes, ok bool) {
+	t.Helper()
+	stubProxyRouteGone(t, false)
+	rsp = &types.GetCubeSandboxRes{Ret: &types.Ret{}}
+	endpoint, locatedHost, _, ok = checkValidAndGetReqWithDeps(context.Background(),
+		&types.GetCubeSandboxReq{SandboxID: goneRouteSandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp, h.deps())
+	return endpoint, locatedHost, rsp, ok
+}
+
+// The reported 404: the cache names the node the sandbox left, and that node
+// was removed afterwards. Info must follow the shared route instead.
+func TestInfoSkipsCachedHostOfRemovedNode(t *testing.T) {
+	syncedNodeView(t, liveNode(liveHostIP, true))
+	cacheOn(removedHostIP)
+	h := &infoLookup{proxyHost: liveHostIP}
+
+	endpoint, locatedHost, rsp, ok := locateForInfo(t, h)
+	require.True(t, ok, "ret=%+v", rsp.Ret)
+	assert.Equal(t, liveHostIP+":50051", endpoint)
+	assert.Equal(t, liveHostIP, locatedHost)
+	assert.Equal(t, liveHostIP, cacheHostIP(goneRouteSandboxID), "the shared route replaces the stale entry")
+}
+
+// Only a removed node proves the cache wrong: a known node keeps winning.
+func TestInfoKeepsCachedHostOfKnownNode(t *testing.T) {
+	syncedNodeView(t, liveNode(liveHostIP, true), liveNode(otherLiveIP, true))
+	cacheOn(otherLiveIP)
+	h := &infoLookup{proxyHost: liveHostIP}
+
+	_, locatedHost, _, ok := locateForInfo(t, h)
+	require.True(t, ok)
+	assert.Equal(t, otherLiveIP, locatedHost)
+	assert.Zero(t, h.reads)
+}
+
+// A known but unhealthy node is not a removed one: Info still reports it
+// unhealthy rather than not found.
+func TestInfoReportsUnhealthyNodeNotRemoved(t *testing.T) {
+	syncedNodeView(t, liveNode(otherLiveIP, false))
+	cacheOn(otherLiveIP)
+	h := &infoLookup{proxyHost: otherLiveIP}
+
+	_, _, rsp, ok := locateForInfo(t, h)
+	require.False(t, ok)
+	assert.Equal(t, int(errorcode.ErrorCode_CubeletUnHealthy), rsp.Ret.RetCode)
+}
+
+// The shared route can name the removed node too: it is neither served nor
+// cached, and Info falls back to the pause binding's node.
+func TestInfoFallsBackToBindingWhenProxyNodeIsRemoved(t *testing.T) {
+	for _, cached := range []string{"", removedHostIP} {
+		t.Run("cached="+cached, func(t *testing.T) {
+			syncedNodeView(t, liveNode(otherLiveIP, true))
+			if cached != "" {
+				cacheOn(cached)
+			}
+			h := &infoLookup{proxyHost: removedHostIP, binding: bindingOn(otherLiveIP, pausesnap.StatusCreating)}
+
+			endpoint, locatedHost, rsp, ok := locateForInfo(t, h)
+			require.True(t, ok, "ret=%+v", rsp.Ret)
+			assert.Equal(t, otherLiveIP+":50051", endpoint)
+			assert.Equal(t, otherLiveIP, locatedHost)
+			assert.Equal(t, cached, cacheHostIP(goneRouteSandboxID), "a route on a removed node is not cached")
+		})
+	}
+}
+
+func TestInfoFallsBackToBindingWithoutCacheOrProxy(t *testing.T) {
+	syncedNodeView(t, liveNode(otherLiveIP, true))
+	h := &infoLookup{binding: bindingOn(otherLiveIP, pausesnap.StatusCreating)}
+
+	_, locatedHost, _, ok := locateForInfo(t, h)
+	require.True(t, ok)
+	assert.Equal(t, otherLiveIP, locatedHost)
+}
+
+func TestInfoNotFoundWithoutAnyCandidate(t *testing.T) {
+	syncedNodeView(t, liveNode(liveHostIP, true))
+	h := &infoLookup{}
+
+	_, _, rsp, ok := locateForInfo(t, h)
+	require.False(t, ok)
+	assert.Equal(t, int(errorcode.ErrorCode_NotFound), rsp.Ret.RetCode)
+}
+
+// When every candidate names a removed node, a shimless pause bound there is
+// still answered from Master, and anything else is not found.
+func TestInfoWithOnlyRemovedNodes(t *testing.T) {
+	t.Run("shimless pause bound there", func(t *testing.T) {
+		syncedNodeView(t, liveNode(liveHostIP, true))
+		cacheOn(removedHostIP)
+		h := &infoLookup{proxyHost: removedHostIP, binding: bindingOn(removedHostIP, pausesnap.StatusReady)}
+
+		endpoint, locatedHost, _, ok := locateForInfo(t, h)
+		require.True(t, ok)
+		assert.Empty(t, endpoint)
+		assert.Equal(t, removedHostIP, locatedHost)
+	})
+	t.Run("no binding", func(t *testing.T) {
+		syncedNodeView(t, liveNode(liveHostIP, true))
+		cacheOn(removedHostIP)
+		h := &infoLookup{proxyHost: removedHostIP}
+
+		_, _, rsp, ok := locateForInfo(t, h)
+		require.False(t, ok)
+		assert.Equal(t, int(errorcode.ErrorCode_NotFound), rsp.Ret.RetCode)
+	})
+}
+
+// A stale host is served while the shared route is unreadable, but only when
+// its node still exists. A HostID is judged by AbsentSince, so a node view
+// that has not synced yet removes nothing.
+func TestSandboxRouteStaleFallbackSkipsRemovedNode(t *testing.T) {
+	cases := []struct {
+		name   string
+		synced bool
+		nodes  []*node.Node
+		wantOK bool
+	}{
+		{name: "node removed", synced: true, nodes: []*node.Node{liveNode(liveHostIP, true)}, wantOK: false},
+		{name: "node still known", synced: true, nodes: []*node.Node{{InsID: "node-gone", IP: removedHostIP}}, wantOK: true},
+		{name: "view not synced", synced: false, nodes: []*node.Node{liveNode(liveHostIP, true)}, wantOK: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withShortSandboxCacheTTL(t)
+			nodeView(t, tc.synced, tc.nodes...)
+			localcache.SetSandboxCache(goneRouteSandboxID, &localcache.SandboxCache{
+				SandboxID: goneRouteSandboxID, HostID: "node-gone", HostIP: removedHostIP,
+			})
+			awaitCacheExpiry(t)
+			stubRouteReadGate(t, false)
+
+			ip, ok := SandboxHostIP(context.Background(), goneRouteSandboxID)
+			assert.Equal(t, tc.wantOK, ok)
+			if tc.wantOK {
+				assert.Equal(t, removedHostIP, ip)
+			}
+			assert.Equal(t, removedHostIP, cacheHostIP(goneRouteSandboxID), "the entry is kept for short-ID resolution")
+		})
+	}
+}
+
+// A degraded entry is served without a routability check for a short window;
+// once its node is removed it must fall through to the shared route.
+func TestSandboxRouteDegradedEntryOnRemovedNodeRereads(t *testing.T) {
+	syncedNodeView(t, liveNode(liveHostIP, true))
+	require.True(t, localcache.SetSandboxCacheIfUnchanged(goneRouteSandboxID, localcache.SandboxCacheSnapshot{},
+		&localcache.SandboxCache{SandboxID: goneRouteSandboxID, HostID: "node-gone", HostIP: removedHostIP}, true))
+	stubProxyReadFn(t, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+		return &basetypes.SandboxProxyMap{SandboxID: goneRouteSandboxID, HostIP: liveHostIP}, true
+	})
+
+	ip, ok := SandboxHostIP(context.Background(), goneRouteSandboxID)
+	require.True(t, ok)
+	assert.Equal(t, liveHostIP, ip)
+}
+
+// Lifecycle decisions read the route as stored, even on a removed node.
+func TestSandboxRouteAuthoritativeKeepsRouteOnRemovedNode(t *testing.T) {
+	syncedNodeView(t, liveNode(liveHostIP, true))
+	stubProxyReadFn(t, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+		return &basetypes.SandboxProxyMap{SandboxID: goneRouteSandboxID, HostIP: removedHostIP}, true
+	})
+
+	res := sandboxRouteAuthoritative(context.Background(), goneRouteSandboxID)
+	assert.Equal(t, routeSourceRedis, res.Source)
+	assert.Equal(t, removedHostIP, res.Host.IP)
 }
