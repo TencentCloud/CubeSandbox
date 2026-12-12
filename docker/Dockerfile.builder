@@ -9,11 +9,13 @@ ARG DEBIAN_FRONTEND=noninteractive
 # (archive.ubuntu.com on amd64, ports.ubuntu.com on arm64). The rewrite is also
 # skipped when GITHUB_ACTIONS=true so CI always builds against upstream.
 ARG APT_MIRROR_BASE=
-ARG GO_VERSION=1.25.7
+# Keep in sync with the module go directives (Cubelet requires go >= 1.26.8
+# since it embeds containerd v2.3.x).
+ARG GO_VERSION=1.26.8
 ARG PROTOC_VERSION=28.3
 ARG LIBSECCOMP_VERSION=2.5.5
 ARG RUST_TOOLCHAIN_DEFAULT=1.89
-ARG RUST_TOOLCHAIN_HYPERVISOR=1.77.2
+ARG RUST_TOOLCHAIN_HYPERVISOR=1.89
 ARG RUST_TOOLCHAIN_E2BAPI=1.85
 ARG RUST_TOOLCHAIN_AGENT=1.89
 ARG GITHUB_ACTIONS=false
