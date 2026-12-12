@@ -922,6 +922,58 @@ apply_one_click_ops_ratio_intent() {
   return 0
 }
 
+# Snapshot/capture/apply process-env and .env intent for the 4 global egress
+# policy bootstrap keys so upgrades and `CUBE_OPS_GLOBAL_EGRESS_*=... ./install.sh`
+# preserve operator intent into .one-click.env.
+ONE_CLICK_GLOBAL_EGRESS_KEYS=(
+  CUBE_OPS_GLOBAL_EGRESS_DENY_OUT
+  CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT
+  CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS
+  CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL
+)
+declare -A ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT=()
+declare -A ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT=()
+declare -A ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT=()
+
+snapshot_one_click_global_egress_intent() {
+  local env_file="$1"
+  local k
+  ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT=()
+  ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT=()
+  ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT=()
+  for k in "${ONE_CLICK_GLOBAL_EGRESS_KEYS[@]}"; do
+    if [[ -n "${!k:-}" ]]; then
+      ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT["$k"]="${!k}"
+    fi
+    if [[ -f "${env_file}" ]] && grep -q "^${k}=" "${env_file}"; then
+      ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT["$k"]=1
+    fi
+  done
+  return 0
+}
+
+capture_one_click_global_egress_dotenv_values() {
+  local k
+  for k in "${ONE_CLICK_GLOBAL_EGRESS_KEYS[@]}"; do
+    if [[ "${ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT[$k]:-0}" == "1" && -n "${!k:-}" ]]; then
+      ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT["$k"]="${!k}"
+    fi
+  done
+  return 0
+}
+
+apply_one_click_global_egress_intent() {
+  local k
+  for k in "${ONE_CLICK_GLOBAL_EGRESS_KEYS[@]}"; do
+    if [[ -n "${ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT[$k]:-}" ]]; then
+      printf -v "$k" '%s' "${ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT[$k]}"
+    elif [[ -n "${ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT[$k]:-}" ]]; then
+      printf -v "$k" '%s' "${ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT[$k]}"
+    fi
+  done
+  return 0
+}
+
 # Database engine keys (and CUBE_EXTERNAL_REDIS_DB) are commented out of
 # env.example, so merge_env_three_way always re-appends the previous
 # .one-click.env markers as "preserved custom settings". Without a this-run

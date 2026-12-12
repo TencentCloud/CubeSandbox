@@ -20,10 +20,10 @@
 #include "dns_response.h"
 
 /* create_port_mapping_session installs an egress_sessions entry for a
- * port_mapping connection. Called on the inbound path (SYN for a new
- * connection, or a non-SYN packet whose session was reaped and is being
- * rebuilt). vm_ip and gen are the sandbox identity read from mvm_meta by the
- * caller; both belong in this entry so the key and the value name the same
+ * port_mapping connection. Called on the inbound path for a client SYN opening
+ * a new connection (unsolicited non-SYN packets without an active session are
+ * reset/dropped). vm_ip and gen are the sandbox identity read from mvm_meta by
+ * the caller; both belong in this entry so the key and the value name the same
  * sandbox. */
 static __always_inline void create_port_mapping_session(__be32 vm_ip, __u32 gen,
 							__be32 peer_ip, __be16 peer_port,
@@ -81,7 +81,7 @@ static __always_inline int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l
 
 	/* Track the port_mapping connection's generation. A rollback leaves a
 	 * stale entry: a new-connection SYN replaces it, any other packet is
-	 * reset, and an aged (reaped) session is rebuilt below. */
+	 * reset. An absent session is only opened by a client SYN. */
 	now = bpf_ktime_get_ns();
 	port_mapping_key(&pkey, vm_ip, l3->saddr, l4->source, mvm_port->listen_port);
 	sess = bpf_map_lookup_elem(&egress_sessions, &pkey);
@@ -99,16 +99,18 @@ static __always_inline int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l
 		sess = NULL;
 	}
 	if (!sess) {
-		/* New connection (SYN), a SYN replacing a rolled-back session,
-		 * or a rebuilt aged one (non-SYN). */
-		if (l4->syn && !l4->ack)
-			create_port_mapping_session(vm_ip, gen, l3->saddr, l4->source, mvm_port,
-						    l3->daddr, l4->dest, skb->ingress_ifindex,
-						    now, TCP_CONNTRACK_SYN_SENT);
-		else
-			create_port_mapping_session(vm_ip, gen, l3->saddr, l4->source, mvm_port,
-						    l3->daddr, l4->dest, skb->ingress_ifindex,
-						    now, TCP_CONNTRACK_ESTABLISHED);
+		/* Only a client SYN may open a port-mapping session. Unsolicited
+		 * non-SYN packets cannot reconstruct an absent session (prevents
+		 * pairing with outbound non-SYN packets for egress bypass). */
+		if (!(l4->syn && !l4->ack)) {
+			update_metrics(vm_ip, skb->len, SANDBOX_METRIC_INGRESS,
+				      SANDBOX_METRIC_DROP);
+			return l4->rst ? TC_ACT_SHOT :
+			       tcp_send_reset(skb, skb->ingress_ifindex, l3->saddr);
+		}
+		create_port_mapping_session(vm_ip, gen, l3->saddr, l4->source, mvm_port,
+					    l3->daddr, l4->dest, skb->ingress_ifindex,
+					    now, TCP_CONNTRACK_SYN_SENT);
 	} else {
 		/* Port mapping conntrack orientation: the outside client is
 		 * IP_CT_DIR_ORIGINAL, while the guest VM server is IP_CT_DIR_REPLY. */

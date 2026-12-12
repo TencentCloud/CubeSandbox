@@ -942,6 +942,23 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if and (ne $opsEndpoint "") (not $hasOpsCreds) }}
 {{- fail "cubeOps S3 endpoint is set but no credentials: set cubeOps.s3.existingSecret (keys s3-access-key-id / s3-secret-access-key), cubeOps.s3.accessKeyId+secretAccessKey, or volumeS3.accessKeyId+secretAccessKey. volumeS3.existingSecret (volume-s3.conf) is not a CubeOps credential source." }}
 {{- end }}
+{{- $gep := dig "network" "globalEgressPolicy" dict (.Values.cubeNode | default dict) }}
+{{- if not (kindIs "invalid" $gep.denyOut) }}
+{{- if not (kindIs "slice" $gep.denyOut) }}
+{{- fail "cubeNode.network.globalEgressPolicy.denyOut must be null or a list of IPv4 CIDRs" }}
+{{- end }}
+{{- if gt (len $gep.denyOut) 512 }}
+{{- fail "cubeNode.network.globalEgressPolicy.denyOut exceeds maximum 512 entries" }}
+{{- end }}
+{{- end }}
+{{- if not (kindIs "invalid" $gep.allowOut) }}
+{{- if not (kindIs "slice" $gep.allowOut) }}
+{{- fail "cubeNode.network.globalEgressPolicy.allowOut must be a list of IPv4 CIDRs or port-scoped IPv4 targets" }}
+{{- end }}
+{{- if gt (len $gep.allowOut) 512 }}
+{{- fail "cubeNode.network.globalEgressPolicy.allowOut exceeds maximum 512 entries" }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- if and .Values.trustedCACerts.enabled .Values.controlPlane.enabled }}
 {{- $tc := .Values.trustedCACerts }}

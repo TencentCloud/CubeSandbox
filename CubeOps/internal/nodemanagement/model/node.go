@@ -97,10 +97,11 @@ type RegisterNodeRequest struct {
 	CreateConcurrentNum int64             `json:"create_concurrent_num,omitempty"`
 	MaxMvmNum           int64             `json:"max_mvm_num,omitempty"`
 	// PausedReleaseRatio: nil on cubelets predating ratio reporting.
-	PausedReleaseRatio  *float64           `json:"paused_release_ratio,omitempty"`
-	Versions            []ComponentVersion `json:"versions,omitempty"`
-	InventoryIncomplete bool               `json:"inventory_incomplete,omitempty"`
-	HostFacts           *HostFacts         `json:"host_facts,omitempty"`
+	PausedReleaseRatio  *float64            `json:"paused_release_ratio,omitempty"`
+	Versions            []ComponentVersion  `json:"versions,omitempty"`
+	InventoryIncomplete bool                `json:"inventory_incomplete,omitempty"`
+	HostFacts           *HostFacts          `json:"host_facts,omitempty"`
+	GlobalEgress        *GlobalEgressReport `json:"global_egress,omitempty"`
 }
 
 // UpdateNodeStatusRequest is the cubelet heartbeat payload.
@@ -117,6 +118,20 @@ type UpdateNodeStatusRequest struct {
 	Versions            []ComponentVersion  `json:"versions,omitempty"`
 	InventoryIncomplete bool                `json:"inventory_incomplete,omitempty"`
 	HostFacts           *HostFacts          `json:"host_facts,omitempty"`
+	GlobalEgress        *GlobalEgressReport `json:"global_egress,omitempty"`
+}
+
+// GlobalEgressReport carries the node's currently applied platform global
+// egress policy status reported by Cubelet on register and heartbeat.
+type GlobalEgressReport struct {
+	SpecHash   string `json:"spec_hash,omitempty"`
+	DenyCount  int    `json:"deny_count,omitempty"`
+	AllowCount int    `json:"allow_count,omitempty"`
+	LastError  string `json:"last_error,omitempty"`
+}
+
+func (g *GlobalEgressReport) IsZero() bool {
+	return g == nil || (g.SpecHash == "" && g.DenyCount == 0 && g.AllowCount == 0 && g.LastError == "")
 }
 
 // QuotaReport is the effective quota reported by cubelet on register/heartbeat.
@@ -155,33 +170,34 @@ type DiskUsage struct {
 
 // NodeSnapshot is the authoritative per-node view owned by CubeOps.
 type NodeSnapshot struct {
-	NodeID              string             `json:"node_id,omitempty"`
-	HostIP              string             `json:"host_ip,omitempty"`
-	GRPCPort            int                `json:"grpc_port,omitempty"`
-	Labels              map[string]string  `json:"labels,omitempty"`
-	Capacity            ResourceSnapshot   `json:"capacity,omitempty"`
-	Allocatable         ResourceSnapshot   `json:"allocatable,omitempty"`
-	InstanceType        string             `json:"instance_type,omitempty"`
-	ClusterLabel        string             `json:"cluster_label,omitempty"`
-	QuotaCPU            int64              `json:"quota_cpu,omitempty"`
-	QuotaMemMB          int64              `json:"quota_mem_mb,omitempty"`
-	CreateConcurrentNum int64              `json:"create_concurrent_num,omitempty"`
-	MaxMvmNum           int64              `json:"max_mvm_num,omitempty"`
-	PausedReleaseRatio  *float64           `json:"paused_release_ratio,omitempty"`
-	Conditions          []NodeCondition    `json:"conditions,omitempty"`
-	Images              []ContainerImage   `json:"images,omitempty"`
-	LocalTemplates      []LocalTemplate    `json:"local_templates,omitempty"`
-	Versions            []ComponentVersion `json:"versions,omitempty"`
-	HeartbeatTime       time.Time          `json:"heartbeat_time,omitempty"`
-	HeartbeatReceivedAt time.Time          `json:"heartbeat_received_at,omitempty"`
-	HostFacts           *HostFacts         `json:"host_facts,omitempty"`
-	ReportedReady       bool               `json:"reported_ready,omitempty"`
-	Healthy             bool               `json:"healthy"`
-	UnhealthyReason     string             `json:"unhealthy_reason,omitempty"`
-	SchedulingDisabled  bool               `json:"scheduling_disabled"`
-	Score               float64            `json:"score,omitempty"`
-	MetricUpdate        time.Time          `json:"metric_update,omitempty"`
-	MetricLocalUpdateAt time.Time          `json:"metric_local_update_at,omitempty"`
+	NodeID              string              `json:"node_id,omitempty"`
+	HostIP              string              `json:"host_ip,omitempty"`
+	GRPCPort            int                 `json:"grpc_port,omitempty"`
+	Labels              map[string]string   `json:"labels,omitempty"`
+	Capacity            ResourceSnapshot    `json:"capacity,omitempty"`
+	Allocatable         ResourceSnapshot    `json:"allocatable,omitempty"`
+	InstanceType        string              `json:"instance_type,omitempty"`
+	ClusterLabel        string              `json:"cluster_label,omitempty"`
+	QuotaCPU            int64               `json:"quota_cpu,omitempty"`
+	QuotaMemMB          int64               `json:"quota_mem_mb,omitempty"`
+	CreateConcurrentNum int64               `json:"create_concurrent_num,omitempty"`
+	MaxMvmNum           int64               `json:"max_mvm_num,omitempty"`
+	PausedReleaseRatio  *float64            `json:"paused_release_ratio,omitempty"`
+	Conditions          []NodeCondition     `json:"conditions,omitempty"`
+	Images              []ContainerImage    `json:"images,omitempty"`
+	LocalTemplates      []LocalTemplate     `json:"local_templates,omitempty"`
+	Versions            []ComponentVersion  `json:"versions,omitempty"`
+	HeartbeatTime       time.Time           `json:"heartbeat_time,omitempty"`
+	HeartbeatReceivedAt time.Time           `json:"heartbeat_received_at,omitempty"`
+	HostFacts           *HostFacts          `json:"host_facts,omitempty"`
+	GlobalEgress        *GlobalEgressReport `json:"global_egress,omitempty"`
+	ReportedReady       bool                `json:"reported_ready,omitempty"`
+	Healthy             bool                `json:"healthy"`
+	UnhealthyReason     string              `json:"unhealthy_reason,omitempty"`
+	SchedulingDisabled  bool                `json:"scheduling_disabled"`
+	Score               float64             `json:"score,omitempty"`
+	MetricUpdate        time.Time           `json:"metric_update,omitempty"`
+	MetricLocalUpdateAt time.Time           `json:"metric_local_update_at,omitempty"`
 
 	// Static scheduler fields recovered from the legacy host registry tables.
 	Zone                  string  `json:"zone,omitempty"`

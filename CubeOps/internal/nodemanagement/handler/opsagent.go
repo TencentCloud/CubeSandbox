@@ -22,10 +22,20 @@ func NewOpsAgentHandler(svc NodeService) *OpsAgentHandler {
 
 func (h *OpsAgentHandler) Register(r *gin.RouterGroup) {
 	r.GET("/:nodeID/config/quota", h.GetSpec)
+	r.GET("/:nodeID/config/global-egress", h.GetGlobalEgressSpec)
 }
 
 func (h *OpsAgentHandler) GetSpec(c *gin.Context) {
 	resp, err := h.svc.GetOpsAgentSpec(c.Request.Context(), c.Param("nodeID"))
+	if err != nil {
+		MapNodeError(c, err)
+		return
+	}
+	httputil.WriteJSON(c, http.StatusOK, resp)
+}
+
+func (h *OpsAgentHandler) GetGlobalEgressSpec(c *gin.Context) {
+	resp, err := h.svc.GetOpsAgentGlobalEgressSpec(c.Request.Context(), c.Param("nodeID"))
 	if err != nil {
 		MapNodeError(c, err)
 		return

@@ -54,6 +54,7 @@ from framework.assertions import assert_command_ok
 from framework.capabilities import NETWORK_L7_CUSTOM_PORT, capabilities_for_backend
 from framework.cleanup import safe_kill
 from framework.config import SdkE2EConfig
+from framework.global_egress import temporary_global_allow_out
 
 # Host the sandbox can reach for the custom-port egress leg. Required; the test
 # skips when unset (no safe portable default — see module docstring).
@@ -338,6 +339,20 @@ def test_l7_custom_port_injects_marker_on_custom_http_port(
     _skip_without_capability(sdk_backend)
     target_host, http_port = l7_echo_server
 
+    # Docker-bridge, RFC 6890, and node-local addresses are in the platform
+    # denylist; exempt only this echo TCP port when the active policy denies it.
+    with temporary_global_allow_out(
+        [f"{target_host}:{http_port}:tcp"], only_if_denied=True
+    ):
+        _assert_custom_http_marker(sdk_backend, sdk_e2e_config, target_host, http_port)
+
+
+def _assert_custom_http_marker(
+    sdk_backend: str,
+    sdk_e2e_config: SdkE2EConfig,
+    target_host: str,
+    http_port: int,
+) -> None:
     adapter = None
     try:
         adapter = create_adapter(
@@ -380,6 +395,19 @@ def test_l7_custom_port_scheme_only_intercepts_default_http_set(
     _skip_without_capability(sdk_backend)
 
     target_ips = _resolve_default_host_ipv4()
+    # Exempt :80/tcp only when a resolved address is covered by the cluster's
+    # active global denylist; public endpoints leave the policy untouched.
+    with temporary_global_allow_out(
+        [f"{ip}:80:tcp" for ip in target_ips], only_if_denied=True
+    ):
+        _assert_scheme_only_default(sdk_backend, sdk_e2e_config, target_ips)
+
+
+def _assert_scheme_only_default(
+    sdk_backend: str,
+    sdk_e2e_config: SdkE2EConfig,
+    target_ips: tuple[str, ...],
+) -> None:
     adapter = None
     try:
         adapter = create_adapter(

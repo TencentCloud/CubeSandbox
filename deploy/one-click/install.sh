@@ -59,6 +59,7 @@ snapshot_one_click_database_intent "${ENV_FILE}"
 snapshot_one_click_observability_intent "${ENV_FILE}"
 snapshot_one_click_rcow_log_intent "${ENV_FILE}"
 snapshot_one_click_ops_ratio_intent "${ENV_FILE}"
+snapshot_one_click_global_egress_intent "${ENV_FILE}"
 if [[ -f "${ENV_FILE}" ]]; then
   load_env_file "${ENV_FILE}"
   # CLI flags must win over .env values: load_env_file uses `set -a; source`,
@@ -73,6 +74,7 @@ if [[ -f "${ENV_FILE}" ]]; then
   # Only non-default storage log values; template defaults are not intent.
   capture_one_click_rcow_log_dotenv_values
   capture_one_click_ops_ratio_dotenv_value
+  capture_one_click_global_egress_dotenv_values
   case "${ONE_CLICK_MODE}" in
     ""|install|upgrade|auto) ;;
     *) die "unsupported --mode: ${ONE_CLICK_MODE} (expected install|upgrade|auto)" ;;
@@ -331,6 +333,7 @@ apply_one_click_observability_intent
 # `RCOW_LOG=... ./install.sh`; resolved before validation and persistence.
 apply_one_click_rcow_log_intent
 apply_one_click_ops_ratio_intent
+apply_one_click_global_egress_intent
 # Re-apply this-run DB engine intent so upgrade merge cannot keep a stale
 # opposite-engine CUBE_EXTERNAL_* marker from .one-click.env.
 apply_one_click_database_intent
@@ -2842,6 +2845,10 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_BLOCK_SIZE" "${CUBE_CUBESTOR_
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_COMPRESS" "${CUBE_CUBESTOR_COMPRESS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_S3LVOL_BUCKET" "${CUBE_S3LVOL_BUCKET}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO" "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_DENY_OUT" "${CUBE_OPS_GLOBAL_EGRESS_DENY_OUT:-}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT" "${CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT:-}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS" "${CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS:-}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL" "${CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL:-}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_S3_BUCKET" "${CUBE_OPS_S3_BUCKET:-cube-ops}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_ARTIFACT_STORE_BACKEND" "${CUBE_ARTIFACT_STORE_BACKEND:-s3}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_STORE_BACKEND" "${CUBE_OPS_STORE_BACKEND:-s3}"

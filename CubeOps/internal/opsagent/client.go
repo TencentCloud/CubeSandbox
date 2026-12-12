@@ -66,3 +66,36 @@ func (c *Client) PushQuota(ctx context.Context, hostIP string, req model.OpsAgen
 	}
 	return out.Applied, nil
 }
+
+// PushGlobalEgress posts the cluster global egress policy spec to the agent on
+// hostIP. Returns the agent's applied flag; transport errors or rejections
+// return an error.
+func (c *Client) PushGlobalEgress(ctx context.Context, hostIP string, req model.OpsAgentGlobalEgressPushRequest) (bool, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return false, err
+	}
+	url := fmt.Sprintf("http://%s:%d/api/v1/config/global-egress", hostIP, c.port)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return false, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return false, fmt.Errorf("agent unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("agent returned %s", resp.Status)
+	}
+	var out model.OpsAgentPushResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return false, fmt.Errorf("decode agent response: %w", err)
+	}
+	if out.Error != "" {
+		return false, fmt.Errorf("agent rejected: %s", out.Error)
+	}
+	return out.Applied, nil
+}

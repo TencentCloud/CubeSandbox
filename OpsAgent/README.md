@@ -8,8 +8,10 @@ ops-agent 是 CubeSandbox 在每台节点上部署的本地常驻 Agent 守护�
 
 **quota 配置**：承接 CubeOps 的节点配额下发，写入 `/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml`，并对账收敛漂移。
 
-- **Push**：CubeOps 每次变更后下发配额 spec，agent 校验后合并进 cubelet dynamicconf，同步应答。
-- **Pull**：每个 reconcile tick（默认 300s）拉取权威 spec 纠正漂移；文件未变则零写入，漂移（含手改）则重写并轮转备份。
+**global_egress 配置**：承接 CubeOps 的平台全局出网策略下发与对账，写入 `conf.yaml` 的 `common.global_egress_policy`，由 Cubelet 热重载生效。
+
+- **Push**：CubeOps 每次变更后下发 spec，agent 校验后合并进 cubelet dynamicconf，同步应答。
+- **Pull**：每个 reconcile tick（默认 300s）拉取权威 spec 纠正漂移；文件未变则零写入，漂移（含手改或损坏）则重写并轮转备份。
 - 写入采用原子替换，避免写坏配置文件（tmp → fsync → rename，写后读回校验）。
 
 ## 部署
