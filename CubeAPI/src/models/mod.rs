@@ -1129,7 +1129,10 @@ pub struct ListSnapshotsQuery {
     pub next_token: Option<String>,
     /// Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0)
     pub name: Option<String>,
-    /// Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+    /// Filter by CoW backend (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+    /// Older CubeAPI versions ignored this filter. If a filtered listing spans a rolling
+    /// upgrade, restart it without nextToken after the upgrade. An unfiltered cursor
+    /// can skip matching snapshots.
     pub backend: Option<String>,
 }
 

@@ -1156,6 +1156,7 @@ mod tests {
 
         for (backend, expected) in [
             (Some("xfs"), Some("xfs")),
+            (Some("cubestor"), Some("cubestor")),
             (Some(" jfs "), Some("jfs")),
             (Some("s3"), Some("s3")),
             (Some("   "), None),
