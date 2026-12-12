@@ -267,16 +267,18 @@ const (
 	MapNameLocalPortMapping     = "local_port_mapping"
 	MapNameSandboxMetrics       = "sandbox_metrics"
 	// MapNameAllowOut is the cube-v0.2.0 legacy migration source.
-	MapNameAllowOut      = "allow_out"
-	MapNameAllowOutV2    = "allow_out_v2" // legacy 16-byte policy value
-	MapNameAllowOutV3    = "allow_out_v3" // current 16-byte policy value
-	MapNameDenyOut       = "deny_out"
-	MapNameDNSAllow      = "dns_allow"    // legacy 8-byte DNS value
-	MapNameDNSAllowV2    = "dns_allow_v2" // current 40-byte DNS value
-	MapNameDNSQueryTrack = "dns_query_track"
-	MapNameDNSTrackRL    = "dns_track_rl"
-	MapNameDNSEvents     = "dns_events"
-	MapNameDirectNeigh   = "direct_neigh" // direct-mode on-link neighbor trigger/cache
+	MapNameAllowOut       = "allow_out"
+	MapNameAllowOutV2     = "allow_out_v2" // legacy 16-byte policy value
+	MapNameAllowOutV3     = "allow_out_v3" // current 16-byte policy value
+	MapNameDenyOut        = "deny_out"
+	MapNameGlobalAllowOut = "global_allow_out"
+	MapNameGlobalDenyOut  = "global_deny_out"
+	MapNameDNSAllow       = "dns_allow"    // legacy 8-byte DNS value
+	MapNameDNSAllowV2     = "dns_allow_v2" // current 40-byte DNS value
+	MapNameDNSQueryTrack  = "dns_query_track"
+	MapNameDNSTrackRL     = "dns_track_rl"
+	MapNameDNSEvents      = "dns_events"
+	MapNameDirectNeigh    = "direct_neigh" // direct-mode on-link neighbor trigger/cache
 	// constants referenced by BPF programs.
 	globalNameMVMInnerIP           = "mvm_inner_ip"
 	globalNameMVMMacaddrP1         = "mvm_macaddr_p1"

@@ -54,16 +54,21 @@ flowchart LR
 
 CubeVS 的基础 IP 策略优先级是：
 
-1. **先查 `allow_out_v3`**：查找键是目的 IP、端口和协议，按最长前缀匹配。命中则允许；如果条目带 `L7_REQUIRED` 标记，该 TCP 连接会被送入 CubeEgress。
-2. **再查 `deny_out`**：命中则拒绝。TCP 会尽量返回 RST，非 TCP 直接 drop。
-3. **都不命中时默认允许**：除非 `allow_internet_access=false` 已经通过 `deny_out` 安装了 `0.0.0.0/0`。
+1. **平台全局策略（`global_allow_out` → `global_deny_out`）**：在所有沙箱级规则之前生效：
+   - 命中 `global_allow_out` 时，仅豁免 `global_deny_out`，继续走下方沙箱级规则。
+   - 否则若命中 `global_deny_out`，立即拒绝（已有 TCP 连接也会立即断开）。
+2. **沙箱级 `allow_out_v3`**：查找键是目的 IP、端口和协议，按最长前缀匹配。命中则允许；如果条目带 `L7_REQUIRED` 标记，该 TCP 连接会被送入 CubeEgress。
+3. **沙箱级 `deny_out`**：命中则拒绝。TCP 会尽量返回 RST，非 TCP 直接 drop。
+4. **都不命中时默认允许**：除非 `allow_internet_access=false` 已经通过 `deny_out` 安装了 `0.0.0.0/0`。
 
-也就是说，策略优先级是：**allow > deny > default allow**。
+也就是说，策略优先级是：**`global_deny_out`（除非被 `global_allow_out` 豁免） > 沙箱 `allow_out_v3` > 沙箱 `deny_out` > default allow**。
 
-::: warning 内置内部网段保护
-当 `allow_internet_access` 不是 `false` 时，CubeVS 会默认把沙箱私有网段和宿主机内部网段加入 `deny_out`，包括 `10.0.0.0/8`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.168.0.0/16`。这样可以避免工作负载借公共出网策略访问 Cube 内部基础设施。
+::: warning 内置内网保护
+平台全局策略默认阻止所有非公网 IPv4 网段（RFC 6890，含 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16` 及 `203.0.113.0/24` 等示例网段）以及宿主机本地地址，沙箱级的 `allow_out` 无法绕过该层。
 
-当 `allow_internet_access=false` 时，后端安装的是 `0.0.0.0/0` 的 deny-all；显式 `allow_out` 和 L7 目标仍然可以优先放行。
+如果业务沙箱需要访问内网服务、自定义私网 DNS 或同宿主机 `nodeIP:hostPort` hairpin，须先由平台管理员在 `global_allow_out` 中放行（见下文[平台全局出网策略](#平台全局出网策略)），同时沙箱侧也要允许该目标。
+
+当 `allow_internet_access=false` 时，沙箱安装 `0.0.0.0/0` 兜底拒绝；显式 `allow_out` 和 L7 目标可以覆盖沙箱的 deny-all，但不能覆盖平台全局黑名单。
 :::
 
 ## 数量上限
@@ -72,6 +77,7 @@ CubeVS 的基础 IP 策略优先级是：
 
 | 最终 map 计数 | 上限 |
 | --- | --- |
+| `global_allow_out` / `global_deny_out`：管理员配置的平台全局规则（不含自动追加的 DNS、`operator_allow_out` 和节点本地网段） | 各 `512` 条 |
 | `network.allow_out_v3`：来自 `allow_out` 和 `rules[].match.host/sni` 的 allow 行：每个 IP/CIDR 一行，每个 L7 (host, port) 一行，每条限定端口的条目一行 | `8192` 条 |
 | `network.deny_out`：最终唯一 deny key；启用内置内部网段时也计入其中 | `8192` 条 |
 | `network.dns_allow`：来自 `allow_out`（含限定端口的域名条目）和 `rules[].match.host/sni` 的唯一域名 key | `1024` 条 |
@@ -164,7 +170,7 @@ network={
 }
 ```
 
-`deny_out` 不支持域名。原因是拒绝域名需要处理 DNS 解析、多 A 记录、TTL、CNAME、缓存污染等问题，而当前拒绝逻辑是纯 IP/CIDR LPM 匹配。
+`deny_out` 不支持域名，也不支持限定端口的条目。原因是拒绝域名需要处理 DNS 解析、多 A 记录、TTL、CNAME、缓存污染等问题，而当前拒绝逻辑是纯 IP/CIDR LPM 匹配。
 
 在 `allow_internet_access=false` 的严格模式下，`0.0.0.0/0` 已经作为兜底拒绝安装到 `deny_out`。这时额外配置更窄的 `deny_out` 通常只是表达意图，不会比 deny-all 更严格；真正需要配置的是要放行的 `allow_out` 或带 `host` / `sni` 的 L7 `rules`。
 
@@ -353,12 +359,14 @@ flowchart TD
     B -->|Yes| D[Lookup sandbox metadata]
     D --> E{Destination is sandbox gateway?}
     E -->|Yes| F[Internal cube-dev path]
-    E -->|No| G{Local port mapping?}
-    G -->|Yes| H[SNAT to host mapped port and redirect host NIC]
-    G -->|No| I[Check allow_out_v3 then deny_out]
-    I -->|Denied TCP| J[Send TCP RST back to sandbox]
+    E -->|No| G{Local port-mapping reply?}
+    G -->|Yes| H[SNAT to host mapped port and redirect]
+    G -->|No| GP{Platform global policy}
+    GP -->|Denied| J[TCP RST / Drop non-TCP]
+    GP -->|Allowed| I[Sandbox allow_out_v3 then deny_out]
+    I -->|Denied TCP| J
     I -->|Denied non-TCP| K[Drop]
-    I -->|Allowed| L{TCP + L7_REQUIRED + port 80/443?}
+    I -->|Allowed| L{TCP + L7_REQUIRED?}
     L -->|Yes| M[Redirect original packet to cube-dev ingress]
     L -->|No| N{UDP DNS query?}
     N -->|Yes| O[DNS allow-list check]
@@ -370,24 +378,26 @@ flowchart TD
 
 ### 1. 非 IPv4 和 ARP
 
-CubeVS 主要处理 IPv4 出网。ARP 请求会由 eBPF 直接构造 ARP reply，使沙箱认为网关存在。其他非 IPv4 包会被丢弃。
+CubeVS 主要处理 IPv4 出网。ARP 请求会由 eBPF 直接构造 ARP reply，使沙箱认为网关存在。其他非 IPv4 包和 IPv4 分片包会被丢弃。
 
 ### 2. 访问沙箱网关 / cube-dev
 
 如果目的地址是沙箱网关 `169.254.68.5`，这是内部到 `cube-dev` 的路径，不按普通公网出站策略处理。当前逻辑只允许：
 
-- ICMP。
+- ICMP echo（ping）。
 - TCP 非 SYN 包。
 
 TCP SYN 和其他协议会被丢弃。允许的内部包会被 DNAT 到 `cubegw0_ip`，再重定向到 `cube-dev`。
 
-### 3. 本地端口映射优化
+### 3. 本地端口映射回包路径
 
-对 TCP 流量，`from_cube` 会检查 `local_port_mapping`。如果沙箱源端口对应某个宿主机端口映射，CubeVS 会执行端口 SNAT 并直接重定向到宿主机网卡。这是端口映射场景的优化路径。
+对来自已映射沙箱监听端口的 TCP 流量，`from_cube` 仅在存在对应活跃入站端口映射会话时执行端口 SNAT 并重定向到宿主机网卡。会话消失之后（包括超时回收），后续回包会被丢弃。
 
 ### 4. 出站网络策略
 
-普通外部流量进入 `check_net_policy`：
+普通外部流量会先校验平台全局策略（`global_allow_out` → `global_deny_out`）。被全局拒绝的流量会立即拦截（TCP 返回 RST 并清理会话，非 TCP 直接丢弃）。
+
+通过平台全局策略的流量进入沙箱级判断：
 
 1. 用 `(目的 IP, 目的端口, 协议)` 在 `allow_out_v3[ifindex]` 中做 LPM 查找，最长匹配优先：先是 `(ip, port, proto)/56` 精确行（L7 端口或限定端口的条目），然后是旧版本写入的 `(ip, port)/48` L7 行，最后是 `ip/32` 或网段行。
    - 命中且未过期：允许。
@@ -795,6 +805,7 @@ with Sandbox.create(
 
 ```bash
 sudo cubevsmapdump --list-maps
+sudo cubevsmapdump --map global_allow_out,global_deny_out
 sudo cubevsmapdump --map dns_allow_v2,dns_query_track,allow_out_v3,deny_out
 sudo cubevsmapdump --ifindex tapxxx --map dns_allow_v2,allow_out_v3,deny_out
 ```
@@ -803,6 +814,8 @@ sudo cubevsmapdump --ifindex tapxxx --map dns_allow_v2,allow_out_v3,deny_out
 
 | 字段 | 含义 |
 | --- | --- |
+| `global_allow_out` | 节点级平台全局白名单（`global_egress_policy.allow_out` + 自动展开的 `default_dns_servers` + `operator_allow_out`），仅豁免 `global_deny_out`。 |
+| `global_deny_out` | 节点级平台全局黑名单（`global_egress_policy.deny_out` + `auto_deny_node_local=true` 时追加的节点本地网段），在沙箱策略前逐包校验。 |
 | `ifindex_to_mvmmeta[].dns_policy_flags` | 沙箱级 DNS policy mode 的原始 flags。 |
 | `ifindex_to_mvmmeta[].dns_learning_enabled` | 表示当前沙箱是否启用 DNS 响应学习。 |
 | `dns_allow_v2[].rules[].domain` | 当前沙箱安装的域名策略规则。 |
@@ -822,3 +835,31 @@ sudo systemctl status cube-sandbox-cubelet.service
 sudo systemctl status cube-sandbox-cube-egress.service
 sudo systemctl restart cube-sandbox-compute.target
 ```
+
+## 平台全局出网策略
+
+平台管理员无需重启 Cubelet，即可通过 `cubeopscli cluster global-egress` 或 CubeOps API（`/api/v1/cluster/network/global-egress-policy`）动态调整全集群的 `global_allow_out` 与 `global_deny_out`：
+
+```bash
+# 查看当前策略与各节点同步状态
+cubeopscli cluster global-egress get
+
+# 对指定内网地址或端口放行（从 global_deny_out 豁免）
+cubeopscli cluster global-egress allow add 10.96.0.10:53:udp 10.96.0.10:53:tcp 10.20.0.5:443:tcp
+cubeopscli cluster global-egress allow remove 10.20.0.5:443:tcp
+
+# 新增全局黑名单（立即生效，已有活跃 TCP 连接也会断开）
+cubeopscli cluster global-egress deny add 198.51.100.0/24
+
+# 调整节点本地拦截开关或恢复默认策略
+cubeopscli cluster global-egress patch --auto-deny-node-local=false
+cubeopscli cluster global-egress reset-defaults
+cubeopscli cluster global-egress history --limit 20
+```
+
+使用说明：
+
+- **自动放行项**：平台默认 DNS（开启 `auto_allow_default_dns` 时自动放行 53 端口 TCP/UDP）和 `operator_allow_out`（现同时支持 IPv4 CIDR 与 `<ip>:<port>:tcp|udp`、`<ip>:icmp`）会自动加入 `global_allow_out`。
+- **两层叠加语义**：`global_allow_out` 仅豁免 `global_deny_out`，沙箱自身的 `allow_out` / `deny_out` 仍然生效；`global_allow_out` 不允许配置 `0.0.0.0/0`。
+- **升级提示**：新版 Cubelet 启动后就会拦截非公网（RFC 6890）和节点本地网段，此时新的 CLI 还不可用。存量沙箱如果依赖私网或 VPC 服务、`default_dns_servers` 之外的私网 DNS，或同机 hairpin，请把目标写进升级初始配置（`cubeNode.network.globalEgressPolicy.allowOut` 或 `CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT`，逗号分隔）。地址须是 IPv4 CIDR，例如 `<ip>/32`；单独一个 IP 会被拒绝。
+- **降级提示**：回退到旧版本 Cubelet 前，需先移除 `common.operator_allow_out` 中的端口级条目（旧版仅支持纯 IPv4 CIDR）。

@@ -46,7 +46,7 @@ func loadEgressPolicyTestEnv(t *testing.T) *egressPolicyTestEnv {
 
 	for name, mapSpec := range spec.Maps {
 		switch name {
-		case ".rodata", "allow_out_v3", "deny_out":
+		case ".rodata", "allow_out_v3", "deny_out", "global_allow_out", "global_deny_out":
 			mapSpec.Pinning = ebpf.PinNone
 		default:
 			delete(spec.Maps, name)

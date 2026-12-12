@@ -141,6 +141,10 @@ defaults.
 | `CUBE_OPS_WAREHOUSE_CNB_REPOS` | `CubeSandbox/CubeSandbox` | Comma-separated CNB owner/repo allow-list (`warehouse.cnb_repos`) |
 | `CUBE_OPS_WAREHOUSE_GITHUB_TOKEN` | *(optional)* | Token for private GitHub release downloads (`warehouse.github_token`) |
 | `CUBE_OPS_WAREHOUSE_CNB_TOKEN` | *(optional)* | Token for private CNB release downloads (`warehouse.cnb_token`) |
+| `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT` | *(unset = RFC 6890 non-public CIDRs)* | Initial cluster-wide `global_deny_out` IPv4 CIDRs, comma-separated. `[]` clears the list. A JSON array is rejected and CubeOps will not start. Ignored once changed via CLI/API. |
+| `CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT` | `[]` | Initial exemptions, comma-separated IPv4 CIDRs or `<ip>:<port>:tcp\|udp` / `<ip>:icmp`. `[]` means none. A JSON array is rejected. Skips `global_deny_out` only. |
+| `CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS` | `true` | Automatically allow `default_dns_servers` on UDP/TCP port 53 in `global_allow_out`. |
+| `CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL` | `true` | Automatically include each node's local IP ranges in `global_deny_out`. |
 
 Warehouse blobs use the CubeOps S3 bucket (`cube-ops`):
 

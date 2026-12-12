@@ -24,22 +24,28 @@ import (
 func init() { gin.SetMode(gin.TestMode) }
 
 type fakeNodeService struct {
-	registerNode              func(ctx context.Context, req *model.RegisterNodeRequest) (*model.NodeSnapshot, error)
-	updateNodeStatus          func(ctx context.Context, nodeID string, req *model.UpdateNodeStatusRequest) (*model.NodeSnapshot, error)
-	getNode                   func(ctx context.Context, nodeID string) (*model.NodeSnapshot, error)
-	listNodes                 func(ctx context.Context) ([]*model.NodeSnapshot, error)
-	updateNodeLabels          func(ctx context.Context, nodeID string, labels map[string]string, operator string) error
-	deleteNodeLabel           func(ctx context.Context, nodeID, key, operator string) error
-	setNodeSchedulingDisabled func(ctx context.Context, nodeID string, disabled bool, operator, detail string) (*model.NodeSnapshot, error)
-	getVersionMatrix          func(ctx context.Context) (*model.VersionMatrix, error)
-	listOperations            func(ctx context.Context, nodeID string, limit int) ([]model.NodeOperation, error)
-	listOperationsByTypes     func(ctx context.Context, nodeID string, types []string, limit int) ([]model.NodeOperation, error)
-	deleteNode                func(ctx context.Context, nodeID string, force bool) (*model.NodeSnapshot, error)
-	getNodeQuotaView          func(ctx context.Context, nodeID string) (*model.QuotaView, error)
-	applyQuotaPatch           func(ctx context.Context, nodeID string, patch *model.QuotaSpecPatch, operator string) (*model.QuotaView, *model.PushResult, error)
-	getOpsAgentSpec           func(ctx context.Context, nodeID string) (*model.OpsAgentSpecResponse, error)
-	getClusterQuotaDefaults   func(ctx context.Context) (*model.ClusterQuotaDefaults, error)
-	setClusterQuotaDefaults   func(ctx context.Context, ratio *float64, operator string) (*model.ClusterQuotaDefaults, *model.QuotaPropagation, error)
+	registerNode                func(ctx context.Context, req *model.RegisterNodeRequest) (*model.NodeSnapshot, error)
+	updateNodeStatus            func(ctx context.Context, nodeID string, req *model.UpdateNodeStatusRequest) (*model.NodeSnapshot, error)
+	getNode                     func(ctx context.Context, nodeID string) (*model.NodeSnapshot, error)
+	listNodes                   func(ctx context.Context) ([]*model.NodeSnapshot, error)
+	updateNodeLabels            func(ctx context.Context, nodeID string, labels map[string]string, operator string) error
+	deleteNodeLabel             func(ctx context.Context, nodeID, key, operator string) error
+	setNodeSchedulingDisabled   func(ctx context.Context, nodeID string, disabled bool, operator, detail string) (*model.NodeSnapshot, error)
+	getVersionMatrix            func(ctx context.Context) (*model.VersionMatrix, error)
+	listOperations              func(ctx context.Context, nodeID string, limit int) ([]model.NodeOperation, error)
+	listOperationsByTypes       func(ctx context.Context, nodeID string, types []string, limit int) ([]model.NodeOperation, error)
+	deleteNode                  func(ctx context.Context, nodeID string, force bool) (*model.NodeSnapshot, error)
+	getNodeQuotaView            func(ctx context.Context, nodeID string) (*model.QuotaView, error)
+	applyQuotaPatch             func(ctx context.Context, nodeID string, patch *model.QuotaSpecPatch, operator string) (*model.QuotaView, *model.PushResult, error)
+	getOpsAgentSpec             func(ctx context.Context, nodeID string) (*model.OpsAgentSpecResponse, error)
+	getClusterQuotaDefaults     func(ctx context.Context) (*model.ClusterQuotaDefaults, error)
+	setClusterQuotaDefaults     func(ctx context.Context, ratio *float64, operator string) (*model.ClusterQuotaDefaults, *model.QuotaPropagation, error)
+	getGlobalEgressView         func(ctx context.Context) (*model.GlobalEgressView, error)
+	replaceGlobalEgressPolicy   func(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error)
+	patchGlobalEgressPolicy     func(ctx context.Context, req *model.GlobalEgressPatchRequest, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error)
+	resetGlobalEgressPolicy     func(ctx context.Context, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error)
+	getOpsAgentGlobalEgressSpec func(ctx context.Context, nodeID string) (*model.OpsAgentGlobalEgressSpecResponse, error)
+	listGlobalEgressHistory     func(ctx context.Context, limit int) ([]model.GlobalEgressHistoryEntry, error)
 }
 
 func (f *fakeNodeService) RegisterNode(ctx context.Context, req *model.RegisterNodeRequest) (*model.NodeSnapshot, error) {
@@ -121,6 +127,43 @@ func (f *fakeNodeService) SetClusterQuotaDefaults(ctx context.Context, ratio *fl
 		return &model.ClusterQuotaDefaults{PausedReleaseRatio: ratio}, &model.QuotaPropagation{}, nil
 	}
 	return f.setClusterQuotaDefaults(ctx, ratio, operator)
+}
+
+func (f *fakeNodeService) GetGlobalEgressView(ctx context.Context) (*model.GlobalEgressView, error) {
+	if f.getGlobalEgressView != nil {
+		return f.getGlobalEgressView(ctx)
+	}
+	return nil, errors.New("not implemented")
+}
+func (f *fakeNodeService) ReplaceGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
+	if f.replaceGlobalEgressPolicy != nil {
+		return f.replaceGlobalEgressPolicy(ctx, req, operator)
+	}
+	return nil, nil, errors.New("not implemented")
+}
+func (f *fakeNodeService) PatchGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressPatchRequest, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
+	if f.patchGlobalEgressPolicy != nil {
+		return f.patchGlobalEgressPolicy(ctx, req, operator)
+	}
+	return nil, nil, errors.New("not implemented")
+}
+func (f *fakeNodeService) ResetGlobalEgressPolicy(ctx context.Context, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
+	if f.resetGlobalEgressPolicy != nil {
+		return f.resetGlobalEgressPolicy(ctx, operator)
+	}
+	return nil, nil, errors.New("not implemented")
+}
+func (f *fakeNodeService) GetOpsAgentGlobalEgressSpec(ctx context.Context, nodeID string) (*model.OpsAgentGlobalEgressSpecResponse, error) {
+	if f.getOpsAgentGlobalEgressSpec != nil {
+		return f.getOpsAgentGlobalEgressSpec(ctx, nodeID)
+	}
+	return nil, errors.New("not implemented")
+}
+func (f *fakeNodeService) ListGlobalEgressHistory(ctx context.Context, limit int) ([]model.GlobalEgressHistoryEntry, error) {
+	if f.listGlobalEgressHistory != nil {
+		return f.listGlobalEgressHistory(ctx, limit)
+	}
+	return nil, errors.New("not implemented")
 }
 
 func (f *fakeNodeService) CreateMachineType(context.Context, *model.CreateMachineTypeRequest, string) (*model.MachineTypeView, error) {

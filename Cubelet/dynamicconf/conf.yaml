@@ -1,6 +1,13 @@
 common:
-  # Administrator-owned IPv4 CIDRs; all ports. Restart Cubelet after changes.
+  # Administrator-owned IPv4 CIDRs or port-scoped targets
+  # (<ipv4>[/32]:<port>:tcp|udp, <ipv4>[/32]:icmp). Restart Cubelet after changes.
   operator_allow_out: []
+  # Platform-wide global egress policy evaluated before per-sandbox rules.
+  # Omit deny_out to use built-in RFC 6890 non-public IPv4 defaults; hot-reloaded via hotswap.
+  # global_egress_policy:
+  #   allow_out: []
+  #   auto_allow_default_dns: true
+  #   auto_deny_node_local: true
   enable_pf_mode: false
   sandbox_exec_cmd_time_out: 5s
   enable_sandbox_exec_cmd_before_exist: false

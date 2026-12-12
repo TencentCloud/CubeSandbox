@@ -46,6 +46,13 @@ type NodeService interface {
 	GetClusterQuotaDefaults(ctx context.Context) (*model.ClusterQuotaDefaults, error)
 	SetClusterQuotaDefaults(ctx context.Context, ratio *float64, operator string) (*model.ClusterQuotaDefaults, *model.QuotaPropagation, error)
 
+	GetGlobalEgressView(ctx context.Context) (*model.GlobalEgressView, error)
+	ReplaceGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error)
+	PatchGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressPatchRequest, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error)
+	ResetGlobalEgressPolicy(ctx context.Context, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error)
+	GetOpsAgentGlobalEgressSpec(ctx context.Context, nodeID string) (*model.OpsAgentGlobalEgressSpecResponse, error)
+	ListGlobalEgressHistory(ctx context.Context, limit int) ([]model.GlobalEgressHistoryEntry, error)
+
 	CreateMachineType(ctx context.Context, req *model.CreateMachineTypeRequest, operator string) (*model.MachineTypeView, error)
 	UpdateMachineType(ctx context.Context, name string, req *model.UpdateMachineTypeRequest, operator string) (*model.MachineTypeView, error)
 	DeleteMachineType(ctx context.Context, name string, unbind bool, operator string) error
@@ -73,10 +80,10 @@ func MapNodeError(c *gin.Context, err error) {
 	case errors.Is(err, service.ErrNodeNotIsolated):
 		// 409 Conflict: the node exists but is in the wrong state for deletion.
 		httputil.WriteError(c, http.StatusConflict, err.Error())
-	case errors.Is(err, service.ErrQuotaRevisionConflict):
+	case errors.Is(err, service.ErrQuotaRevisionConflict), errors.Is(err, service.ErrGlobalEgressRevisionConflict):
 		// 409 Conflict: CAS on the spec revision failed; re-read and retry.
 		httputil.WriteError(c, http.StatusConflict, err.Error())
-	case errors.Is(err, service.ErrQuotaValidation):
+	case errors.Is(err, service.ErrQuotaValidation), errors.Is(err, service.ErrGlobalEgressValidation):
 		// 400 Bad Request: operator input rejected by the guard rails.
 		httputil.WriteError(c, http.StatusBadRequest, err.Error())
 	case errors.Is(err, service.ErrNodeHasSandboxes):

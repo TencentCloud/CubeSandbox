@@ -823,7 +823,8 @@ nodeRollout:
       limits: {cpu: 200m, memory: 256Mi}
 
 cubeNode:
-  # Operator-owned IPv4 CIDRs, all ports. Empty preserves existing policy.
+  # Operator-owned IPv4 CIDRs or port-scoped targets
+  # (<ipv4>[/32]:<port>:tcp|udp, <ipv4>[/32]:icmp). Empty preserves existing policy.
   # Restart Cubelet after changes; sandbox callers cannot modify this list.
   operatorAllowOut: []
   enabled: true
@@ -881,6 +882,21 @@ cubeNode:
     # integer in 1280..65535 to pin it, or 0 to keep the packaged Cubelet
     # config.toml value.
     mtu: "auto"
+    # Platform-wide global egress policy evaluated before per-sandbox rules on
+    # the CubeVS eBPF datapath. Helm applies these values on install and on
+    # later upgrades until an operator edits the policy at runtime (including
+    # reset-defaults). After that, upgrades leave the stored policy alone.
+    globalEgressPolicy:
+      # Omit or leave null to use built-in RFC 6890 non-public IPv4 defaults
+      # (14 CIDRs). Set an explicit list (including []) to override defaults.
+      denyOut: null
+      # IPv4 CIDRs or port-scoped IPv4 targets (<ipv4>[/32]:<port>:tcp|udp,
+      # <ipv4>[/32]:icmp) exempted from global_deny_out. Sandbox policy still applies.
+      allowOut: []
+      # Auto-expand platform default_dns_servers into <ip>:53:udp and <ip>:53:tcp.
+      autoAllowDefaultDns: true
+      # Auto-append node-local CIDRs (nodenic_ip/32, cube_router_nat_ip/32, sandbox_cidr, cube_router_cidr).
+      autoDenyNodeLocal: true
 
   dns:
     clusterDomain: cluster.local

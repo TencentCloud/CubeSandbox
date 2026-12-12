@@ -12,9 +12,10 @@ enum packet_class {
 	L7PROXY_PACKET,
 	/* PORT_MAPPING_PACKET marks sessions for statically port-mapped (inbound)
 	 * connections. They have no ingress_sessions entry and their key version is
-	 * fixed at 0; the rollback generation is carried in nat_session.gen so an
-	 * aged (reaped) connection misses and is rebuilt while a stale (rolled-back)
-	 * one is found and reset. */
+	 * fixed at 0; the rollback generation is carried in nat_session.gen so a
+	 * stale (rolled-back) session is found and reset. Only an inbound client
+	 * SYN may create a PORT_MAPPING_PACKET session; non-SYN packets without an
+	 * active session are rejected/reset. */
 	PORT_MAPPING_PACKET,
 	/* HAIRPIN_PACKET marks sessions for same-host port-mapping access
 	 * (sandbox -> its own node's nodeIP:hostPort). The flow takes the
@@ -166,6 +167,42 @@ enum flow_verdict {
 	FLOW_HTTP,
 	FLOW_HTTPS,
 };
+
+/**
+ * global_egress_denied - platform-level per-packet egress check
+ * @daddr:    destination IP address in network byte order
+ * @dport:    destination port in network byte order (0 for ICMP)
+ * @protocol: IPPROTO_* of the packet
+ *
+ * Evaluated on every outbound sandbox packet before sandbox-level
+ * allow_out_v3 / deny_out, and never cached in nat_session.
+ *
+ *   1. Look up (daddr, dport, protocol)/56 in global_allow_out. A match
+ *      merely skips global_deny_out; sandbox policy still governs the flow.
+ *   2. Else look up daddr/32 in global_deny_out. A match rejects the packet.
+ */
+static __always_inline bool global_egress_denied(__u32 daddr, __u16 dport,
+						 __u8 protocol)
+{
+	struct lpm_key_v3 allow_key = {
+		.prefixlen = 56,
+		.ip = daddr,
+		.port = dport,
+		.proto = protocol,
+	};
+	struct lpm_key deny_key = {
+		.prefixlen = 32,
+		.ip = daddr,
+	};
+
+	if (bpf_map_lookup_elem(&global_allow_out, &allow_key))
+		return false;
+
+	if (bpf_map_lookup_elem(&global_deny_out, &deny_key))
+		return true;
+
+	return false;
+}
 
 /**
  * classify_egress_flow - single egress policy decision for a candidate flow

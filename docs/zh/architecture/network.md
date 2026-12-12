@@ -246,7 +246,7 @@ DNS 拦截是逐沙箱按需启用的。`from_cube` 与 `from_world` 都用沙�
 两个 BPF Map 支撑端口映射：
 
 - **`remote_port_mapping`** 将宿主端口映射到（TAP ifindex，沙箱监听端口）。`from_world` 用它将入站连接路由到正确的沙箱。
-- **`local_port_mapping`** 将（TAP ifindex，沙箱监听端口）映射回宿主端口。`from_cube` 将其用作优化：当沙箱从已映射的监听端口发送报文时，过滤器可跳过完整的会话创建，直接将报文 SNAT 到节点 IP 的正确端口。
+- **`local_port_mapping`** 将（TAP ifindex，沙箱监听端口）映射回宿主端口。`from_cube` 在存在对应活跃入站端口映射会话时，将沙箱发出的回包 SNAT 到节点 IP 与映射端口；无会话的非 SYN 报文会被丢弃。
 
 ### 7.2 入站流程
 
@@ -277,11 +277,11 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 端口映射的 DNAT 只挂在宿主机主网卡的 ingress 上（`from_world` 仅当报文来自主网卡时才查 `remote_port_mapping`），因此它天然只覆盖宿主机外部的客户端。同机沙箱之间的访问有两条路径：
 
 - **推荐：直连**。同机调用方使用 `对端沙箱IP:容器端口`，经 cube-dev egress 的 `from_envoy` 直达。CubeProxy 与 CubeMaster 的端口映射端点接口都对同机调用方做了这种特判。
-- **hairpin：同机访问 `nodeIP:hostPort`**。适用于不便区分同机/跨机的客户端。数据面在 `from_cube` 中识别目的为 `nodenic_ip` 且 `remote_port_mapping[dport]` 命中的 TCP 报文，先按普通出口流程做 SNAT（源改写为 `snat_ip:临时端口`，照常经过 `classify_egress_flow` 策略检查），再环回进主网卡 ingress（`BPF_F_INGRESS`）交给 `from_world` 完成 DNAT。回包在 `from_cube` 的 `local_port_mapping` 快路径中按"对端地址是否为本机 SNAT 地址（`nodenic_ip` 或 `snat_iplist` 中的地址）"分流：本机回包环回主网卡 ingress 走 `tcp_nat_session` 反向 NAT，外部回包照旧出物理网卡。整条路径不依赖交换机 hairpin。
+- **hairpin：同机访问 `nodeIP:hostPort`**。适用于不便区分同机/跨机的客户端。数据面在 `from_cube` 中识别目的为 `nodenic_ip` 且 `remote_port_mapping[dport]` 命中的 TCP 报文，先按普通出口流程做 SNAT（源改写为 `snat_ip:临时端口`）。平台全局出网检查先于 `classify_egress_flow`，命中黑名单时会直接重置连接。通过检查的报文再环回进主网卡 ingress（`BPF_F_INGRESS`）交给 `from_world` 完成 DNAT。回包在 `from_cube` 的 `local_port_mapping` 快路径中按"对端地址是否为本机 SNAT 地址（`nodenic_ip` 或 `snat_iplist` 中的地址）"分流：本机回包环回主网卡 ingress 走 `tcp_nat_session` 反向 NAT，外部回包照旧出物理网卡。整条路径不依赖交换机 hairpin。
 
 使用 hairpin 的注意点：
 
-- **策略照常生效**。hairpin 流量不豁免沙箱的 egress 策略。沙箱默认预装的始终拒绝私网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16` 等）会拒绝访问私网母机 IP —— 需要在沙箱网络配置中为母机 IP/网段显式配置 `allowOut`，否则同机 hairpin 访问会被拒绝（fail-fast RST）。
+- **出网策略照常生效（默认禁止）**。平台全局策略先于沙箱策略生效，默认拦截私网和节点本地网段，因此同机 hairpin 在把母机地址写成 IPv4 CIDR（例如 `<nodeIP>/32`）放行之前一直关闭。关闭 `auto_deny_node_local` 不会去掉这些私网段。沙箱侧仍需在 `allow_out` 中放行。
 - **不支持对母机 IP 配置 L7 域名规则**：hairpin 报文若被判定为 L7 代理流量会被直接 RST（L7 代理解析的是外部服务，从宿主协议栈无法触达 hostPort）。
 - SNAT 临时端口段（`30000` 起）与 hostPort 段（`20000`--`29999`）不重叠，回包在主网卡 ingress 上不会误命中 `remote_port_mapping`。
 - 每条 hairpin 连接会建立一对常规 SNAT 会话（egress + ingress），由现有会话回收器按超时清理；沙箱回滚的 generation 语义与普通出口连接一致。

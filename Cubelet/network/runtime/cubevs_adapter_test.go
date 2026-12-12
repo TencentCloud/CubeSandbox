@@ -38,6 +38,8 @@ type fakeCubeVSAdapter struct {
 	attachFilterRelease    chan struct{}
 	attachInFlight         int
 	attachMaxInFlight      int
+	syncGlobalPolicyErr    error
+	syncedGlobalPolicies   []cubevs.GlobalEgressPolicyOptions
 }
 
 // updatedPolicy records one UpdateTAPPolicy call so tests can assert both that
@@ -238,6 +240,14 @@ func (f *fakeCubeVSAdapter) DeletePortMappingsByIfindex(ifindex uint32) error {
 		delete(f.listPortMappings, hostPort)
 	}
 	return nil
+}
+
+func (f *fakeCubeVSAdapter) SyncGlobalEgressPolicy(opts cubevs.GlobalEgressPolicyOptions) error {
+	f.syncedGlobalPolicies = append(f.syncedGlobalPolicies, cubevs.GlobalEgressPolicyOptions{
+		AllowOut: append([]string(nil), opts.AllowOut...),
+		DenyOut:  append([]string(nil), opts.DenyOut...),
+	})
+	return f.syncGlobalPolicyErr
 }
 
 func TestApplyAndClearPortMappingsUseCubeVSAdapter(t *testing.T) {

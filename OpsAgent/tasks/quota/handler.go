@@ -122,6 +122,8 @@ func (d *Domain) handlePush(w http.ResponseWriter, r *http.Request) {
 func (d *Domain) apply(spec *Spec, revision int64, _ PhysicalTotals) (noop bool, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	unlockFile := atomicfile.LockPath(d.dynamicconfPath)
+	defer unlockFile()
 
 	// Skip stale payloads (lower revision, older/equal updated_at); a fresh updated_at self-heals a revision-space reset.
 	if isStale(revision, spec.UpdatedAt, d.lastAppliedRevision, d.lastAppliedAt) {

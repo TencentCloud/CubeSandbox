@@ -11,8 +11,29 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 )
+
+var (
+	pathLocksMu sync.Mutex
+	pathLocks   = map[string]*sync.Mutex{}
+)
+
+// LockPath acquires an in-process mutex for path so multiple task domains
+// editing the same file (e.g. dynamicconf/conf.yaml) serialize read-modify-write.
+func LockPath(path string) func() {
+	clean := filepath.Clean(path)
+	pathLocksMu.Lock()
+	mu, ok := pathLocks[clean]
+	if !ok {
+		mu = &sync.Mutex{}
+		pathLocks[clean] = mu
+	}
+	pathLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
 
 // Replace writes content to path atomically (tmp + fsync + rename) while
 // keeping the existing file mode. It does NOT back up; call Backup first when

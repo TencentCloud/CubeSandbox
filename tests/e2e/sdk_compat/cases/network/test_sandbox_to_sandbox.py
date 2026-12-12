@@ -58,6 +58,7 @@ from framework.capabilities import (
 )
 from framework.cleanup import safe_kill
 from framework.config import SdkE2EConfig
+from framework.global_egress import temporary_global_allow_out
 from framework.lifecycle import (
     wait_until_data_plane_ready,
     wait_until_paused,
@@ -408,43 +409,44 @@ def test_cubeproxy_host_routing_between_sandboxes(
     if not s2s_expose_template_id:
         pytest.skip("CubeProxy cases require a CubeSandbox template build")
     proxy_ip = _proxy_node_ip(sdk_e2e_config)
-    # The proxy node IP may fall inside the built-in always-denied private
-    # ranges, so make this test independent of the deployment's address space.
-    sandbox_a = _create_sandbox(
-        sdk_backend,
-        sdk_e2e_config,
-        request,
-        create_options={"network": {"allow_out": [proxy_ip]}},
-    )
-    try:
-        # B carries SERVICE_PORT in --expose-port so the route also resolves
-        # when A and B land on different nodes (CubeProxy's cross-host path
-        # dials the host-port mapping, which only exists for declared ports).
-        sandbox_b = _create_sandbox(
-            sdk_backend, sdk_e2e_config, request, template_id=s2s_expose_template_id
+    # The proxy node IP may fall inside the platform global_deny_out / RFC 6890
+    # ranges, so exempt it temporarily via CubeOps when reachable.
+    with temporary_global_allow_out([proxy_ip]):
+        sandbox_a = _create_sandbox(
+            sdk_backend,
+            sdk_e2e_config,
+            request,
+            create_options={"network": {"allow_out": [proxy_ip]}},
         )
         try:
-            _start_marker_http_server(sandbox_b, sdk_e2e_config)
+            # B carries SERVICE_PORT in --expose-port so the route also resolves
+            # when A and B land on different nodes (CubeProxy's cross-host path
+            # dials the host-port mapping, which only exists for declared ports).
+            sandbox_b = _create_sandbox(
+                sdk_backend, sdk_e2e_config, request, template_id=s2s_expose_template_id
+            )
+            try:
+                _start_marker_http_server(sandbox_b, sdk_e2e_config)
 
-            host = sandbox_b.get_host(SERVICE_PORT)
-            url = f"http://{host}:{sdk_e2e_config.cube_proxy_port_http}/"
-            rc, code, body = _curl_until_ready(
-                sandbox_a,
-                sdk_e2e_config,
-                url,
-                resolve=(host, sdk_e2e_config.cube_proxy_port_http, proxy_ip),
-            )
-            assert code == "200", (
-                f"CubeProxy should route {host} to B's service; rc={rc} "
-                f"code={code!r} body={body[:120]!r}"
-            )
-            assert SERVICE_BODY in body, (
-                f"response should come from B's service; body={body[:120]!r}"
-            )
+                host = sandbox_b.get_host(SERVICE_PORT)
+                url = f"http://{host}:{sdk_e2e_config.cube_proxy_port_http}/"
+                rc, code, body = _curl_until_ready(
+                    sandbox_a,
+                    sdk_e2e_config,
+                    url,
+                    resolve=(host, sdk_e2e_config.cube_proxy_port_http, proxy_ip),
+                )
+                assert code == "200", (
+                    f"CubeProxy should route {host} to B's service; rc={rc} "
+                    f"code={code!r} body={body[:120]!r}"
+                )
+                assert SERVICE_BODY in body, (
+                    f"response should come from B's service; body={body[:120]!r}"
+                )
+            finally:
+                safe_kill(sandbox_b, sdk_e2e_config)
         finally:
-            safe_kill(sandbox_b, sdk_e2e_config)
-    finally:
-        safe_kill(sandbox_a, sdk_e2e_config)
+            safe_kill(sandbox_a, sdk_e2e_config)
 
 
 def test_cubeproxy_host_routing_requires_token_when_public_access_restricted(
@@ -454,58 +456,59 @@ def test_cubeproxy_host_routing_requires_token_when_public_access_restricted(
     if not s2s_expose_template_id:
         pytest.skip("CubeProxy cases require a CubeSandbox template build")
     proxy_ip = _proxy_node_ip(sdk_e2e_config)
-    sandbox_a = _create_sandbox(
-        sdk_backend,
-        sdk_e2e_config,
-        request,
-        create_options={"network": {"allow_out": [proxy_ip]}},
-    )
-    try:
-        sandbox_b = _create_sandbox(
+    with temporary_global_allow_out([proxy_ip]):
+        sandbox_a = _create_sandbox(
             sdk_backend,
             sdk_e2e_config,
             request,
-            template_id=s2s_expose_template_id,
-            create_options={"network": {"allow_public_traffic": False}},
+            create_options={"network": {"allow_out": [proxy_ip]}},
         )
         try:
-            token = sandbox_b.traffic_access_token()
-            assert token, "restricted public access should issue a traffic token"
-            _start_marker_http_server(sandbox_b, sdk_e2e_config)
-
-            host = sandbox_b.get_host(SERVICE_PORT)
-            url = f"http://{host}:{sdk_e2e_config.cube_proxy_port_http}/"
-            resolve = (host, sdk_e2e_config.cube_proxy_port_http, proxy_ip)
-
-            # Retry until the proxy's token gate answers 403 (a 502 would mean
-            # B's service is still starting and says nothing about auth).
-            rc, code, _ = _curl_until_ready(
-                sandbox_a,
+            sandbox_b = _create_sandbox(
+                sdk_backend,
                 sdk_e2e_config,
-                url,
-                resolve=resolve,
-                expected_codes=("403",),
+                request,
+                template_id=s2s_expose_template_id,
+                create_options={"network": {"allow_public_traffic": False}},
             )
-            assert code == "403", (
-                f"request without a traffic token should be rejected with 403; "
-                f"rc={rc} code={code!r}"
-            )
+            try:
+                token = sandbox_b.traffic_access_token()
+                assert token, "restricted public access should issue a traffic token"
+                _start_marker_http_server(sandbox_b, sdk_e2e_config)
 
-            rc, code, body = _curl_until_ready(
-                sandbox_a,
-                sdk_e2e_config,
-                url,
-                resolve=resolve,
-                headers=(f"e2b-traffic-access-token: {token}",),
-            )
-            assert rc == 0 and code == "200" and SERVICE_BODY in body, (
-                f"request with B's traffic token should succeed; "
-                f"rc={rc} code={code!r} body={body[:120]!r}"
-            )
+                host = sandbox_b.get_host(SERVICE_PORT)
+                url = f"http://{host}:{sdk_e2e_config.cube_proxy_port_http}/"
+                resolve = (host, sdk_e2e_config.cube_proxy_port_http, proxy_ip)
+
+                # Retry until the proxy's token gate answers 403 (a 502 would mean
+                # B's service is still starting and says nothing about auth).
+                rc, code, _ = _curl_until_ready(
+                    sandbox_a,
+                    sdk_e2e_config,
+                    url,
+                    resolve=resolve,
+                    expected_codes=("403",),
+                )
+                assert code == "403", (
+                    f"request without a traffic token should be rejected with 403; "
+                    f"rc={rc} code={code!r}"
+                )
+
+                rc, code, body = _curl_until_ready(
+                    sandbox_a,
+                    sdk_e2e_config,
+                    url,
+                    resolve=resolve,
+                    headers=(f"e2b-traffic-access-token: {token}",),
+                )
+                assert rc == 0 and code == "200" and SERVICE_BODY in body, (
+                    f"request with B's traffic token should succeed; "
+                    f"rc={rc} code={code!r} body={body[:120]!r}"
+                )
+            finally:
+                safe_kill(sandbox_b, sdk_e2e_config)
         finally:
-            safe_kill(sandbox_b, sdk_e2e_config)
-    finally:
-        safe_kill(sandbox_a, sdk_e2e_config)
+            safe_kill(sandbox_a, sdk_e2e_config)
 
 
 def test_host_port_mapping_between_sandboxes(
@@ -522,24 +525,25 @@ def test_host_port_mapping_between_sandboxes(
         endpoint = _wait_host_port_endpoint(sandbox_b, sdk_e2e_config)
         node_ip = endpoint.split(":")[0]
 
-        # The node IP may fall inside the built-in always-denied private
-        # ranges; an explicit allow_out keeps the case environment-independent.
-        sandbox_a = _create_sandbox(
-            sdk_backend,
-            sdk_e2e_config,
-            request,
-            create_options={"network": {"allow_out": [node_ip]}},
-        )
-        try:
-            rc, code, body = _curl_until_ready(
-                sandbox_a, sdk_e2e_config, f"http://{endpoint}/"
+        # Platform global_deny_out blocks node-local and RFC 6890 IPs by default;
+        # exempt node_ip temporarily so the host-port / hairpin dataplane can run.
+        with temporary_global_allow_out([node_ip]):
+            sandbox_a = _create_sandbox(
+                sdk_backend,
+                sdk_e2e_config,
+                request,
+                create_options={"network": {"allow_out": [node_ip]}},
             )
-            assert code == "200" and SERVICE_BODY in body, (
-                f"A should reach B via {endpoint}; "
-                f"rc={rc} code={code!r} body={body[:120]!r}"
-            )
-        finally:
-            safe_kill(sandbox_a, sdk_e2e_config)
+            try:
+                rc, code, body = _curl_until_ready(
+                    sandbox_a, sdk_e2e_config, f"http://{endpoint}/"
+                )
+                assert code == "200" and SERVICE_BODY in body, (
+                    f"A should reach B via {endpoint}; "
+                    f"rc={rc} code={code!r} body={body[:120]!r}"
+                )
+            finally:
+                safe_kill(sandbox_a, sdk_e2e_config)
     finally:
         safe_kill(sandbox_b, sdk_e2e_config)
 
@@ -561,32 +565,35 @@ def test_host_port_mapping_same_node_hairpin(
         _start_marker_http_server(sandbox_b, sdk_e2e_config)
         endpoint = _wait_host_port_endpoint(sandbox_b, sdk_e2e_config)
         node_ip = endpoint.split(":")[0]
-        sandbox_a = _create_sandbox(
-            sdk_backend,
-            sdk_e2e_config,
-            request,
-            # Private node address spaces are denied by default.
-            create_options={"network": {"allow_out": [node_ip]}},
-        )
-        try:
-            a_host = _sandbox_host_id(sandbox_a)
-            b_host = _sandbox_host_id(sandbox_b)
-            if not a_host or not b_host:
-                pytest.skip("clientID is unavailable for same-node placement assertion")
-            if a_host != b_host:
-                pytest.skip(
-                    f"same-node hairpin requires co-located A/B; got A={a_host} B={b_host}"
-                )
+        # Platform global_deny_out intentionally blocks same-host hairpin by default;
+        # exempt node_ip temporarily for this hairpin dataplane test.
+        with temporary_global_allow_out([node_ip]):
+            sandbox_a = _create_sandbox(
+                sdk_backend,
+                sdk_e2e_config,
+                request,
+                # Private node address spaces are denied by default.
+                create_options={"network": {"allow_out": [node_ip]}},
+            )
+            try:
+                a_host = _sandbox_host_id(sandbox_a)
+                b_host = _sandbox_host_id(sandbox_b)
+                if not a_host or not b_host:
+                    pytest.skip("clientID is unavailable for same-node placement assertion")
+                if a_host != b_host:
+                    pytest.skip(
+                        f"same-node hairpin requires co-located A/B; got A={a_host} B={b_host}"
+                    )
 
-            rc, code, body = _curl_until_ready(
-                sandbox_a, sdk_e2e_config, f"http://{endpoint}/"
-            )
-            assert rc == 0 and code == "200" and SERVICE_BODY in body, (
-                f"co-located A should reach B through hairpin at {endpoint}; "
-                f"rc={rc} code={code!r} body={body[:120]!r}"
-            )
-        finally:
-            safe_kill(sandbox_a, sdk_e2e_config)
+                rc, code, body = _curl_until_ready(
+                    sandbox_a, sdk_e2e_config, f"http://{endpoint}/"
+                )
+                assert rc == 0 and code == "200" and SERVICE_BODY in body, (
+                    f"co-located A should reach B through hairpin at {endpoint}; "
+                    f"rc={rc} code={code!r} body={body[:120]!r}"
+                )
+            finally:
+                safe_kill(sandbox_a, sdk_e2e_config)
     finally:
         safe_kill(sandbox_b, sdk_e2e_config)
 
@@ -603,23 +610,27 @@ def test_host_port_mapping_respects_egress_policy(
     try:
         _start_marker_http_server(sandbox_b, sdk_e2e_config)
         endpoint = _wait_host_port_endpoint(sandbox_b, sdk_e2e_config)
+        node_ip = endpoint.split(":")[0]
 
-        sandbox_a = _create_sandbox(
-            sdk_backend,
-            sdk_e2e_config,
-            request,
-            create_options={"network": {"deny_out": ["0.0.0.0/0"]}},
-        )
-        try:
-            rc, code, _ = _curl_probe(
-                sandbox_a, sdk_e2e_config, f"http://{endpoint}/"
+        # The rejection under test is sandbox deny_out, not platform global_deny_out
+        # (which also blocks non-RFC6890 node IPs via auto_deny_node_local).
+        with temporary_global_allow_out([node_ip]):
+            sandbox_a = _create_sandbox(
+                sdk_backend,
+                sdk_e2e_config,
+                request,
+                create_options={"network": {"deny_out": ["0.0.0.0/0"]}},
             )
-            assert rc != 0, (
-                f"deny-all egress policy should reject the nodeIP:hostPort "
-                f"(hairpin) connection; rc={rc} code={code!r}"
-            )
-        finally:
-            safe_kill(sandbox_a, sdk_e2e_config)
+            try:
+                rc, code, _ = _curl_probe(
+                    sandbox_a, sdk_e2e_config, f"http://{endpoint}/"
+                )
+                assert rc != 0, (
+                    f"deny-all egress policy should reject the nodeIP:hostPort "
+                    f"(hairpin) connection; rc={rc} code={code!r}"
+                )
+            finally:
+                safe_kill(sandbox_a, sdk_e2e_config)
     finally:
         safe_kill(sandbox_b, sdk_e2e_config)
 
@@ -686,55 +697,58 @@ def test_host_port_endpoint_unavailable_while_paused_and_renewed_on_resume(
         _start_marker_http_server(sandbox_b, sdk_e2e_config)
         endpoint = _wait_host_port_endpoint(sandbox_b, sdk_e2e_config)
         node_ip = endpoint.split(":")[0]
-        sandbox_a = _create_sandbox(
-            sdk_backend,
-            sdk_e2e_config,
-            request,
-            create_options={"network": {"allow_out": [node_ip]}},
-        )
-        try:
-            rc, code, body = _curl_until_ready(
-                sandbox_a, sdk_e2e_config, f"http://{endpoint}/"
+        with temporary_global_allow_out([node_ip]):
+            sandbox_a = _create_sandbox(
+                sdk_backend,
+                sdk_e2e_config,
+                request,
+                create_options={"network": {"allow_out": [node_ip]}},
             )
-            assert code == "200" and SERVICE_BODY in body, (
-                f"A should reach B via {endpoint} before pause; "
-                f"rc={rc} code={code!r} body={body[:120]!r}"
-            )
-
-            def check_paused_endpoint() -> None:
-                resp = _exposed_port_raw(sdk_e2e_config, sandbox_b.sandbox_id, SERVICE_PORT)
-                assert resp.status_code == 404, (
-                    f"a paused sandbox has no endpoint and must answer 404; "
-                    f"status={resp.status_code} body={resp.text[:200]!r}"
+            try:
+                rc, code, body = _curl_until_ready(
+                    sandbox_a, sdk_e2e_config, f"http://{endpoint}/"
+                )
+                assert code == "200" and SERVICE_BODY in body, (
+                    f"A should reach B via {endpoint} before pause; "
+                    f"rc={rc} code={code!r} body={body[:120]!r}"
                 )
 
-                with pytest.raises(Exception) as excinfo:
-                    sandbox_b.get_exposed_port_endpoint(SERVICE_PORT)
-                assert getattr(excinfo.value, "status_code", None) == 404, (
-                    f"the SDK must raise its not-found error for a paused sandbox, "
-                    f"got {type(excinfo.value).__name__}: {excinfo.value}"
+                def check_paused_endpoint() -> None:
+                    resp = _exposed_port_raw(sdk_e2e_config, sandbox_b.sandbox_id, SERVICE_PORT)
+                    assert resp.status_code == 404, (
+                        f"a paused sandbox has no endpoint and must answer 404; "
+                        f"status={resp.status_code} body={resp.text[:200]!r}"
+                    )
+
+                    with pytest.raises(Exception) as excinfo:
+                        sandbox_b.get_exposed_port_endpoint(SERVICE_PORT)
+                    assert getattr(excinfo.value, "status_code", None) == 404, (
+                        f"the SDK must raise its not-found error for a paused sandbox, "
+                        f"got {type(excinfo.value).__name__}: {excinfo.value}"
+                    )
+
+                    resp = _exposed_port_raw(sdk_e2e_config, sandbox_b.sandbox_id, unexposed_port)
+                    assert resp.status_code == 404, (
+                        f"port {unexposed_port} is not exposed and must stay 404 while "
+                        f"paused; status={resp.status_code} body={resp.text[:200]!r}"
+                    )
+
+                resumed_b = _pause_and_resume(
+                    sandbox_b, sdk_e2e_config, while_paused=check_paused_endpoint
                 )
 
-                resp = _exposed_port_raw(sdk_e2e_config, sandbox_b.sandbox_id, unexposed_port)
-                assert resp.status_code == 404, (
-                    f"port {unexposed_port} is not exposed and must stay 404 while "
-                    f"paused; status={resp.status_code} body={resp.text[:200]!r}"
+                new_endpoint = _wait_host_port_endpoint(resumed_b, sdk_e2e_config)
+                new_node_ip = new_endpoint.split(":")[0]
+                with temporary_global_allow_out([new_node_ip]):
+                    rc, code, body = _curl_until_ready(
+                        sandbox_a, sdk_e2e_config, f"http://{new_endpoint}/"
+                    )
+                assert code == "200" and SERVICE_BODY in body, (
+                    f"A should reach resumed B via {new_endpoint} (was {endpoint}); "
+                    f"rc={rc} code={code!r} body={body[:120]!r}"
                 )
-
-            resumed_b = _pause_and_resume(
-                sandbox_b, sdk_e2e_config, while_paused=check_paused_endpoint
-            )
-
-            new_endpoint = _wait_host_port_endpoint(resumed_b, sdk_e2e_config)
-            rc, code, body = _curl_until_ready(
-                sandbox_a, sdk_e2e_config, f"http://{new_endpoint}/"
-            )
-            assert code == "200" and SERVICE_BODY in body, (
-                f"A should reach resumed B via {new_endpoint} (was {endpoint}); "
-                f"rc={rc} code={code!r} body={body[:120]!r}"
-            )
-        finally:
-            safe_kill(sandbox_a, sdk_e2e_config)
+            finally:
+                safe_kill(sandbox_a, sdk_e2e_config)
     finally:
         safe_kill(resumed_b or sandbox_b, sdk_e2e_config)
 
@@ -753,56 +767,57 @@ def test_cubeproxy_token_still_required_after_pause_resume(
     if not s2s_expose_template_id:
         pytest.skip("CubeProxy cases require a CubeSandbox template build")
     proxy_ip = _proxy_node_ip(sdk_e2e_config)
-    sandbox_a = _create_sandbox(
-        sdk_backend,
-        sdk_e2e_config,
-        request,
-        create_options={"network": {"allow_out": [proxy_ip]}},
-    )
-    try:
-        sandbox_b = _create_sandbox(
+    with temporary_global_allow_out([proxy_ip]):
+        sandbox_a = _create_sandbox(
             sdk_backend,
             sdk_e2e_config,
             request,
-            template_id=s2s_expose_template_id,
-            create_options={"network": {"allow_public_traffic": False}},
+            create_options={"network": {"allow_out": [proxy_ip]}},
         )
-        resumed_b = None
         try:
-            token = sandbox_b.traffic_access_token()
-            assert token, "restricted public access should issue a traffic token"
-            _start_marker_http_server(sandbox_b, sdk_e2e_config)
-            host = sandbox_b.get_host(SERVICE_PORT)
-            url = f"http://{host}:{sdk_e2e_config.cube_proxy_port_http}/"
-            resolve = (host, sdk_e2e_config.cube_proxy_port_http, proxy_ip)
+            sandbox_b = _create_sandbox(
+                sdk_backend,
+                sdk_e2e_config,
+                request,
+                template_id=s2s_expose_template_id,
+                create_options={"network": {"allow_public_traffic": False}},
+            )
+            resumed_b = None
+            try:
+                token = sandbox_b.traffic_access_token()
+                assert token, "restricted public access should issue a traffic token"
+                _start_marker_http_server(sandbox_b, sdk_e2e_config)
+                host = sandbox_b.get_host(SERVICE_PORT)
+                url = f"http://{host}:{sdk_e2e_config.cube_proxy_port_http}/"
+                resolve = (host, sdk_e2e_config.cube_proxy_port_http, proxy_ip)
 
-            def assert_gate(label: str) -> None:
-                rc, code, _ = _curl_until_ready(
-                    sandbox_a, sdk_e2e_config, url, resolve=resolve, expected_codes=("403",)
-                )
-                assert code == "403", (
-                    f"{label}: request without a traffic token should be rejected; "
-                    f"rc={rc} code={code!r}"
-                )
-                rc, code, body = _curl_until_ready(
-                    sandbox_a,
-                    sdk_e2e_config,
-                    url,
-                    resolve=resolve,
-                    headers=(f"e2b-traffic-access-token: {token}",),
-                )
-                assert code == "200" and SERVICE_BODY in body, (
-                    f"{label}: B's own token should reach its service; "
-                    f"rc={rc} code={code!r} body={body[:120]!r}"
-                )
+                def assert_gate(label: str) -> None:
+                    rc, code, _ = _curl_until_ready(
+                        sandbox_a, sdk_e2e_config, url, resolve=resolve, expected_codes=("403",)
+                    )
+                    assert code == "403", (
+                        f"{label}: request without a traffic token should be rejected; "
+                        f"rc={rc} code={code!r}"
+                    )
+                    rc, code, body = _curl_until_ready(
+                        sandbox_a,
+                        sdk_e2e_config,
+                        url,
+                        resolve=resolve,
+                        headers=(f"e2b-traffic-access-token: {token}",),
+                    )
+                    assert code == "200" and SERVICE_BODY in body, (
+                        f"{label}: B's own token should reach its service; "
+                        f"rc={rc} code={code!r} body={body[:120]!r}"
+                    )
 
-            assert_gate("before pause")
-            resumed_b = _pause_and_resume(sandbox_b, sdk_e2e_config)
-            assert_gate("after pause/resume")
+                assert_gate("before pause")
+                resumed_b = _pause_and_resume(sandbox_b, sdk_e2e_config)
+                assert_gate("after pause/resume")
+            finally:
+                safe_kill(resumed_b or sandbox_b, sdk_e2e_config)
         finally:
-            safe_kill(resumed_b or sandbox_b, sdk_e2e_config)
-    finally:
-        safe_kill(sandbox_a, sdk_e2e_config)
+            safe_kill(sandbox_a, sdk_e2e_config)
 
 def _route_addresses(config: SdkE2EConfig, sandbox_id: str) -> tuple[str, str, int]:
     """(hostIP, sandboxIP, hostPort of SERVICE_PORT) of a running sandbox."""
@@ -835,106 +850,107 @@ def test_paused_sandbox_route_never_reaches_sandbox_reusing_its_address(
     body_b = "hello-from-sandbox-b-reused"
 
     # Client first so it does not take the address A is about to release.
-    client = _create_sandbox(
-        sdk_backend,
-        sdk_e2e_config,
-        request,
-        create_options={"network": {"allow_out": [proxy_ip]}},
-    )
-    sandbox_a = None
-    resumed_a = None
-    candidates = []
-    try:
-        sandbox_a = _create_sandbox(
-            sdk_backend, sdk_e2e_config, request, template_id=s2s_expose_template_id
+    with temporary_global_allow_out([proxy_ip]):
+        client = _create_sandbox(
+            sdk_backend,
+            sdk_e2e_config,
+            request,
+            create_options={"network": {"allow_out": [proxy_ip]}},
         )
-        _start_marker_http_server(sandbox_a, sdk_e2e_config, body=body_a)
-        host_a = sandbox_a.get_host(SERVICE_PORT)
-        url_a = f"http://{host_a}:{port}/"
-        resolve_a = (host_a, port, proxy_ip)
-        rc, code, body = _curl_until_ready(client, sdk_e2e_config, url_a, resolve=resolve_a)
-        assert code == "200" and body_a in body, (
-            f"A should be reachable through CubeProxy before pause; "
-            f"rc={rc} code={code!r} body={body[:120]!r}"
-        )
-        _wait_host_port_endpoint(sandbox_a, sdk_e2e_config)
-        node_a, ip_a, hostport_a = _route_addresses(sdk_e2e_config, sandbox_a.sandbox_id)
-
-        sandbox_a.pause(timeout=sdk_e2e_config.default_timeout)
-        wait_until_paused(sandbox_a, timeout=sdk_e2e_config.default_timeout)
-
-        # Find a B that Cubelet gave one of A's released addresses.
-        sandbox_b = None
-        for _ in range(4):
-            candidate = _create_sandbox(
+        sandbox_a = None
+        resumed_a = None
+        candidates = []
+        try:
+            sandbox_a = _create_sandbox(
                 sdk_backend, sdk_e2e_config, request, template_id=s2s_expose_template_id
             )
-            candidates.append(candidate)
-            _wait_host_port_endpoint(candidate, sdk_e2e_config)
-            node_b, ip_b, hostport_b = _route_addresses(sdk_e2e_config, candidate.sandbox_id)
-            if node_b == node_a and (ip_b == ip_a or hostport_b == hostport_a):
-                sandbox_b = candidate
-                break
-        if sandbox_b is None:
-            pytest.skip(
-                f"no new sandbox reused A's released address "
-                f"(sandboxIP={ip_a} hostPort={hostport_a} on {node_a}) within "
-                f"{len(candidates)} creates; the allocator did not recycle it"
+            _start_marker_http_server(sandbox_a, sdk_e2e_config, body=body_a)
+            host_a = sandbox_a.get_host(SERVICE_PORT)
+            url_a = f"http://{host_a}:{port}/"
+            resolve_a = (host_a, port, proxy_ip)
+            rc, code, body = _curl_until_ready(client, sdk_e2e_config, url_a, resolve=resolve_a)
+            assert code == "200" and body_a in body, (
+                f"A should be reachable through CubeProxy before pause; "
+                f"rc={rc} code={code!r} body={body[:120]!r}"
+            )
+            _wait_host_port_endpoint(sandbox_a, sdk_e2e_config)
+            node_a, ip_a, hostport_a = _route_addresses(sdk_e2e_config, sandbox_a.sandbox_id)
+
+            sandbox_a.pause(timeout=sdk_e2e_config.default_timeout)
+            wait_until_paused(sandbox_a, timeout=sdk_e2e_config.default_timeout)
+
+            # Find a B that Cubelet gave one of A's released addresses.
+            sandbox_b = None
+            for _ in range(4):
+                candidate = _create_sandbox(
+                    sdk_backend, sdk_e2e_config, request, template_id=s2s_expose_template_id
+                )
+                candidates.append(candidate)
+                _wait_host_port_endpoint(candidate, sdk_e2e_config)
+                node_b, ip_b, hostport_b = _route_addresses(sdk_e2e_config, candidate.sandbox_id)
+                if node_b == node_a and (ip_b == ip_a or hostport_b == hostport_a):
+                    sandbox_b = candidate
+                    break
+            if sandbox_b is None:
+                pytest.skip(
+                    f"no new sandbox reused A's released address "
+                    f"(sandboxIP={ip_a} hostPort={hostport_a} on {node_a}) within "
+                    f"{len(candidates)} creates; the allocator did not recycle it"
+                )
+
+            _start_marker_http_server(sandbox_b, sdk_e2e_config, body=body_b)
+            host_b = sandbox_b.get_host(SERVICE_PORT)
+            url_b = f"http://{host_b}:{port}/"
+            rc, code, body = _curl_until_ready(
+                client, sdk_e2e_config, url_b, resolve=(host_b, port, proxy_ip)
+            )
+            assert code == "200" and body_b in body, (
+                f"B should serve its own traffic; rc={rc} code={code!r} body={body[:120]!r}"
             )
 
-        _start_marker_http_server(sandbox_b, sdk_e2e_config, body=body_b)
-        host_b = sandbox_b.get_host(SERVICE_PORT)
-        url_b = f"http://{host_b}:{port}/"
-        rc, code, body = _curl_until_ready(
-            client, sdk_e2e_config, url_b, resolve=(host_b, port, proxy_ip)
-        )
-        assert code == "200" and body_b in body, (
-            f"B should serve its own traffic; rc={rc} code={code!r} body={body[:120]!r}"
-        )
+            rc, code, body = _curl_probe(client, sdk_e2e_config, url_a, resolve=resolve_a)
+            assert body_b not in body, (
+                f"request for paused A reached B, which now owns A's former address "
+                f"(sandboxIP={ip_a} hostPort={hostport_a}); code={code!r}"
+            )
+            # Without auto-resume, the cold route must reject A instead of
+            # dialing the address that now belongs to B.
+            assert (rc, code) == (0, "502"), (
+                f"paused A should return sandbox-not-found rather than an upstream error; "
+                f"rc={rc} code={code!r} body={body[:120]!r}"
+            )
+            error = json.loads(body)
+            assert error["sandboxId"] == sandbox_a.sandbox_id
+            assert error["message"] == "The sandbox was not found"
+            assert error["code"] == 502
+            resp = _exposed_port_raw(sdk_e2e_config, sandbox_a.sandbox_id, SERVICE_PORT)
+            assert resp.status_code == 404, (
+                f"paused A must not publish an address now owned by B; "
+                f"status={resp.status_code} body={resp.text[:200]!r}"
+            )
 
-        rc, code, body = _curl_probe(client, sdk_e2e_config, url_a, resolve=resolve_a)
-        assert body_b not in body, (
-            f"request for paused A reached B, which now owns A's former address "
-            f"(sandboxIP={ip_a} hostPort={hostport_a}); code={code!r}"
-        )
-        # Without auto-resume, the cold route must reject A instead of
-        # dialing the address that now belongs to B.
-        assert (rc, code) == (0, "502"), (
-            f"paused A should return sandbox-not-found rather than an upstream error; "
-            f"rc={rc} code={code!r} body={body[:120]!r}"
-        )
-        error = json.loads(body)
-        assert error["sandboxId"] == sandbox_a.sandbox_id
-        assert error["message"] == "The sandbox was not found"
-        assert error["code"] == 502
-        resp = _exposed_port_raw(sdk_e2e_config, sandbox_a.sandbox_id, SERVICE_PORT)
-        assert resp.status_code == 404, (
-            f"paused A must not publish an address now owned by B; "
-            f"status={resp.status_code} body={resp.text[:200]!r}"
-        )
-
-        # Resume gives A fresh addresses; A and B each serve their own traffic.
-        resumed_a = sandbox_a.resume_or_connect(timeout=sdk_e2e_config.default_timeout)
-        wait_until_running(resumed_a, timeout=sdk_e2e_config.default_timeout)
-        wait_until_data_plane_ready(
-            resumed_a,
-            timeout=sdk_e2e_config.default_timeout,
-            command_timeout=sdk_e2e_config.command_timeout,
-        )
-        _start_marker_http_server(resumed_a, sdk_e2e_config, body=body_a)
-        rc, code, body = _curl_until_ready(client, sdk_e2e_config, url_a, resolve=resolve_a)
-        assert code == "200" and body_a in body and body_b not in body, (
-            f"resumed A should serve its own traffic; rc={rc} code={code!r} body={body[:120]!r}"
-        )
-        rc, code, body = _curl_probe(
-            client, sdk_e2e_config, url_b, resolve=(host_b, port, proxy_ip)
-        )
-        assert code == "200" and body_b in body, (
-            f"B must keep its traffic after A resumes; rc={rc} code={code!r} body={body[:120]!r}"
-        )
-    finally:
-        for candidate in candidates:
-            safe_kill(candidate, sdk_e2e_config)
-        if resumed_a is not None or sandbox_a is not None:
-            safe_kill(resumed_a or sandbox_a, sdk_e2e_config)
-        safe_kill(client, sdk_e2e_config)
+            # Resume gives A fresh addresses; A and B each serve their own traffic.
+            resumed_a = sandbox_a.resume_or_connect(timeout=sdk_e2e_config.default_timeout)
+            wait_until_running(resumed_a, timeout=sdk_e2e_config.default_timeout)
+            wait_until_data_plane_ready(
+                resumed_a,
+                timeout=sdk_e2e_config.default_timeout,
+                command_timeout=sdk_e2e_config.command_timeout,
+            )
+            _start_marker_http_server(resumed_a, sdk_e2e_config, body=body_a)
+            rc, code, body = _curl_until_ready(client, sdk_e2e_config, url_a, resolve=resolve_a)
+            assert code == "200" and body_a in body and body_b not in body, (
+                f"resumed A should serve its own traffic; rc={rc} code={code!r} body={body[:120]!r}"
+            )
+            rc, code, body = _curl_probe(
+                client, sdk_e2e_config, url_b, resolve=(host_b, port, proxy_ip)
+            )
+            assert code == "200" and body_b in body, (
+                f"B must keep its traffic after A resumes; rc={rc} code={code!r} body={body[:120]!r}"
+            )
+        finally:
+            for candidate in candidates:
+                safe_kill(candidate, sdk_e2e_config)
+            if resumed_a is not None or sandbox_a is not None:
+                safe_kill(resumed_a or sandbox_a, sdk_e2e_config)
+            safe_kill(client, sdk_e2e_config)

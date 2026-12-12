@@ -21,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/OpsAgent/internal/config"
 	"github.com/tencentcloud/CubeSandbox/OpsAgent/internal/upstream"
 	"github.com/tencentcloud/CubeSandbox/OpsAgent/internal/version"
+	"github.com/tencentcloud/CubeSandbox/OpsAgent/tasks/globalegress"
 	"github.com/tencentcloud/CubeSandbox/OpsAgent/tasks/quota"
 )
 
@@ -43,8 +44,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	quotaDomain := quota.New(cfg.NodeID, cfg.DynamicconfPath, cfg.BackupKeep, upstream.New(cfg.CubeOpsURL))
-	a := agent.New(cfg, quotaDomain)
+	upstreamClient := upstream.New(cfg.CubeOpsURL)
+	quotaDomain := quota.New(cfg.NodeID, cfg.DynamicconfPath, cfg.BackupKeep, upstreamClient)
+	globalEgressDomain := globalegress.New(cfg.NodeID, cfg.DynamicconfPath, cfg.BackupKeep, upstreamClient)
+	a := agent.New(cfg, quotaDomain, globalEgressDomain)
 	if err := a.Run(ctx); err != nil && ctx.Err() == nil {
 		cubelog.Errorf("ops-agent exited: %v", err)
 		os.Exit(1)
