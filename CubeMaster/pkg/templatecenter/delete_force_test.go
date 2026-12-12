@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
@@ -231,6 +232,70 @@ func TestDeleteTemplateWithTargetsForceClearsActiveJob(t *testing.T) {
 		if !rec.stages[stage] {
 			t.Fatalf("force delete must run %s cleanup, ran=%v", stage, rec.stages)
 		}
+	}
+}
+
+func TestForceDeleteFailsBuiltJobBeforeMetadataCleanupError(t *testing.T) {
+	ctx := context.Background()
+	db := newRemoteBuildAdoptTestDB(t)
+	def := models.TemplateDefinition{TemplateID: "tpl-built", Status: StatusCreating}
+	job := models.TemplateImageJob{
+		TemplateID: def.TemplateID, JobID: "job-built", Operation: JobOperationCreate, Status: JobStatusBuilt,
+	}
+	require.NoError(t, db.Create(&def).Error)
+	require.NoError(t, db.Create(&job).Error)
+
+	rec := stubDeleteFlow(t, false)
+	runFailActiveWork = failActiveTemplateWork
+	cleanupErr := errors.New("metadata cleanup failed")
+	runMetadataCleanup = func(ctx context.Context, templateID string) error {
+		// The definition is gone, but cleanup stops before the job row is deleted.
+		require.NoError(t, cleanupTemplateMetadata(ctx, templateID))
+		return cleanupErr
+	}
+	err := deleteTemplateWithTargets(ctx, def.TemplateID, &templateCleanupTargets{
+		Definition: &def, Jobs: []models.TemplateImageJob{job},
+	}, DeleteTemplateOptions{Force: true})
+	require.ErrorIs(t, err, cleanupErr)
+	require.False(t, rec.stages["job"])
+
+	got, err := getTemplateImageJobRecordByID(ctx, job.JobID)
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, got.Status)
+	require.Equal(t, int32(100), got.Progress)
+	require.Equal(t, forcedDeleteJobError, got.ErrorMessage)
+}
+
+func TestFailActiveTemplateWorkRechecksJobStatus(t *testing.T) {
+	for _, tc := range []struct {
+		discovered, current, wantStatus, wantMessage string
+	}{
+		{JobStatusPending, JobStatusPending, JobStatusFailed, forcedDeleteJobError},
+		{JobStatusBuilt, JobStatusReady, JobStatusReady, ""},
+		{JobStatusRunning, JobStatusReady, JobStatusReady, ""},
+		{JobStatusRunning, JobStatusFailed, JobStatusFailed, "build failed"},
+		{JobStatusRunning, JobStatusBuilt, JobStatusFailed, forcedDeleteJobError},
+		{JobStatusBuilt, JobStatusRunning, JobStatusFailed, forcedDeleteJobError},
+		{"built", "built", JobStatusFailed, forcedDeleteJobError},
+	} {
+		t.Run(tc.discovered+" to "+tc.current, func(t *testing.T) {
+			db := newBuiltCallbackTestDB(t)
+			job := models.TemplateImageJob{TemplateID: "tpl", JobID: "job", Status: tc.discovered}
+			targets := &templateCleanupTargets{Jobs: []models.TemplateImageJob{job}}
+			// The stored status may have changed since target discovery.
+			job.Status = tc.current
+			if job.Status == JobStatusFailed {
+				job.ErrorMessage = "build failed"
+			}
+			require.NoError(t, db.Create(&job).Error)
+			ctx := context.Background()
+			require.NoError(t, failActiveTemplateWork(ctx, job.TemplateID, targets))
+
+			got, err := getTemplateImageJobRecordByID(ctx, job.JobID)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, got.Status)
+			require.Equal(t, tc.wantMessage, got.ErrorMessage)
+		})
 	}
 }
 
