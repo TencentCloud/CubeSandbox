@@ -33,6 +33,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/runc"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/resourcesource"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/processlock"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
@@ -218,7 +219,7 @@ func init() {
 				config:                config,
 				events:                ep.(*exchange.Exchange),
 				numaNodeIndex:         0,
-				sandboxLifecycleLocks: utils.NewResourceLocks(),
+				sandboxLifecycleLocks: processlock.Locks,
 				otherRuntime: &ociRuntime{
 					cubeboxMgr: cb,
 				},
@@ -379,6 +380,27 @@ func (s *service) gatePausedReplace(ctx context.Context, req *cubebox.RunCubeSan
 	return s.cubeboxMgr.waitReplacedSandboxGone(ctx, sb)
 }
 
+// createReusesSandboxID returns the ID this create will write to before the
+// workflow assigns one. Pause resume, desired-ID replaces (e.g. evacuation)
+// and app-snapshot builds all reuse an existing or deterministic sandbox ID,
+// so their whole preparation must be serialized with Pause/Destroy/GC.
+func createReusesSandboxID(req *cubebox.RunCubeSandboxRequest) (string, bool) {
+	if req == nil {
+		return "", false
+	}
+	if desired := strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID]); desired != "" {
+		return desired, true
+	}
+	probe := &workflow.CreateContext{ReqInfo: req}
+	if probe.IsCreateSnapshot() {
+		if templateID, ok := probe.GetSnapshotTemplateID(); ok {
+			// createid.Assign mints this deterministic ID for snapshot builds.
+			return templateID + "_0", true
+		}
+	}
+	return "", false
+}
+
 func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, error) {
 	ctx = telemetry.ExtractGRPC(ctx)
 	ctx, span := telemetry.Start(ctx, telemetry.SpanCreate,
@@ -431,6 +453,20 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			req.Annotations[constants.MasterAnnotationStorageBackend] = b
 		}
 	}
+	// Every create that reuses a sandbox ID must be serialized with
+	// Pause/Destroy/GC before it prepares or allocates anything.
+	if sid, reuses := createReusesSandboxID(req); reuses {
+		lockCtx, lockSpan := telemetry.Start(ctx, telemetry.SpanCreateLock,
+			trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, sid)))
+		unlock, lockErr := s.sandboxLifecycleLocks.LockContext(lockCtx, sid)
+		lockSpan.End()
+		if lockErr != nil {
+			rsp.Ret.RetMsg = "sandbox lifecycle operation is in progress; retry Create after 2 seconds"
+			rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
+			return rsp, nil
+		}
+		defer unlock()
+	}
 	// Cross-node restore: the disk describing what to run is not on this
 	// node yet, and the reads below expect it.
 	preparedCtx, prepareErr := prepareCrossNodeRestore(ctx, req)
@@ -452,19 +488,6 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		return rsp, nil
 	}
 	pauseEnvdHash := takePauseEnvdInitHash(req)
-	// Serialize Create-from-pause with Pause/Destroy (same per-sandbox lock).
-	if sid := resumeFromPauseSandboxID(req); sid != "" {
-		lockCtx, lockSpan := telemetry.Start(ctx, telemetry.SpanCreateLock,
-			trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, sid)))
-		unlock, lockErr := s.sandboxLifecycleLocks.LockContext(lockCtx, sid)
-		lockSpan.End()
-		if lockErr != nil {
-			rsp.Ret.RetMsg = "sandbox lifecycle operation is in progress; retry Resume after 2 seconds"
-			rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
-			return rsp, nil
-		}
-		defer unlock()
-	}
 	if err := checkParam(ctx, req); err != nil {
 		rerr, _ := ret.FromError(err)
 		rsp.Ret.RetMsg = rerr.Message()

@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/processlock"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/trace"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
@@ -54,11 +55,23 @@ const defaultMaxCleanupAttempts = 60
 const defaultQuarantineRetryInterval = 10 * time.Minute
 const defaultCleanupInterval = 5 * time.Second
 
+// gcLifecycleLockWait bounds how long GC waits for Create/Pause/Destroy to
+// finish. The cleanup gets a fresh CommonTimeout after acquiring the lock, so
+// a near-deadline holder cannot starve it.
+const gcLifecycleLockWait = 2 * time.Second
+
 type gcService struct {
 	config         *GCServicesConfig
 	engine         *workflow.Engine
 	gc             *local
 	concurrentLock sync.Map
+
+	// cleanupFn is a test seam; nil uses engine.CleanUp.
+	cleanupFn func(context.Context, *workflow.CleanContext) error
+
+	// cleanupOneStarted is a test seam, called before the lifecycle lock is
+	// acquired.
+	cleanupOneStarted func()
 }
 
 func applyGCServiceDefaults(config *GCServicesConfig) {
@@ -172,45 +185,20 @@ func (l *gcService) run(ctx context.Context) {
 					recov.GoWithRecover(func() {
 						defer unlock()
 
-						opts := &workflow.CleanContext{
-							BaseWorkflowInfo: workflow.BaseWorkflowInfo{
-								SandboxID: info.SandboxID,
-							},
-						}
-						tmpCtx, cancel := context.WithTimeout(context.Background(), config.GetCommon().CommonTimeout)
-						defer cancel()
-
+						baseCtx := context.Background()
 						defer recov.HandleCrash(func(panicError interface{}) {
-							l.onCleanupPanic(tmpCtx, info.SandboxID, panicError)
+							l.onCleanupPanic(baseCtx, info.SandboxID, panicError)
 						})
 
-						tmpCtx = namespaces.WithNamespace(tmpCtx, info.Namespace)
+						baseCtx = namespaces.WithNamespace(baseCtx, info.Namespace)
 						gcRt := rt.DeepCopy()
 						gcRt.CalleeAction = "CleanUp"
 						gcRt.RequestID = uuid.New().String()
 						gcRt.InstanceID = info.SandboxID
 
-						tmpCtx = CubeLog.WithRequestTrace(tmpCtx, gcRt)
-						tmpCtx = log.WithLogger(tmpCtx, log.NewWrapperLogEntry(log.AuditLogger.WithContext(tmpCtx)))
-						// A restart keeps the cubebox row and its disk. Drop the
-						// dirty entry instead of reclaiming a sandbox that is
-						// still stored and was not marked deleted.
-						if !l.allowCleanup(tmpCtx, info.SandboxID) {
-							return
-						}
-						if err := l.engine.CleanUp(tmpCtx, opts); err != nil {
-							gcRt.RetCode = int64(errorcode.ErrorCode_RemoveContainerFailed)
-							CubeLog.WithContext(tmpCtx).Fatalf("Cubelet CleanUp fail:%v", err)
-							l.recordFailure(tmpCtx, info.SandboxID, err)
-						} else {
-							cleanupAttempts.WithValues(outcomeSuccess).Inc()
-							if info.quarantined() {
-								CubeLog.WithContext(tmpCtx).Warnf(
-									"sandbox %s cleaned up after quarantine; its host resources are back in the pool",
-									info.SandboxID)
-							}
-						}
-						reportTrace(tmpCtx, opts.GetMetric())
+						baseCtx = CubeLog.WithRequestTrace(baseCtx, gcRt)
+						baseCtx = log.WithLogger(baseCtx, log.NewWrapperLogEntry(log.AuditLogger.WithContext(baseCtx)))
+						l.cleanupOne(baseCtx, info, gcRt)
 					})
 				}
 
@@ -218,6 +206,61 @@ func (l *gcService) run(ctx context.Context) {
 			})
 		}
 	}
+}
+
+// cleanupOne checks and reclaims one sandbox under the shared lifecycle lock.
+// allowCleanup reads the cubebox row, and CleanUp deletes that row and its
+// resources; without the lock a resume completing between those two actions
+// would be torn down by this cleanup.
+func (l *gcService) cleanupOne(ctx context.Context, info *sandBoxInfo, gcRt *CubeLog.RequestTrace) {
+	if l.cleanupOneStarted != nil {
+		l.cleanupOneStarted()
+	}
+	// Wait for the lifecycle lock on a short, separate budget. The cleanup
+	// itself gets a fresh deadline after the lock is acquired: waiting near
+	// the old deadline must not turn into a deadline-exceeded cleanup failure
+	// that counts against the quarantine budget.
+	lockCtx, lockCancel := context.WithTimeout(ctx, gcLifecycleLockWait)
+	unlock, lockErr := processlock.Locks.LockContext(lockCtx, info.SandboxID)
+	lockCancel()
+	if lockErr != nil {
+		CubeLog.WithContext(ctx).Warnf(
+			"cleanup sandbox %s: wait for lifecycle lock: %v; retry next round", info.SandboxID, lockErr)
+		return
+	}
+	defer unlock()
+
+	cleanupCtx, cleanupCancel := context.WithTimeout(ctx, config.GetCommon().CommonTimeout)
+	defer cleanupCancel()
+
+	// A restart keeps the cubebox row and its disk. Drop the dirty entry
+	// instead of reclaiming a sandbox that is still stored and was not
+	// marked deleted.
+	if !l.allowCleanup(cleanupCtx, info.SandboxID) {
+		return
+	}
+	cleanup := l.cleanupFn
+	if cleanup == nil {
+		cleanup = l.engine.CleanUp
+	}
+	opts := &workflow.CleanContext{
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{
+			SandboxID: info.SandboxID,
+		},
+	}
+	if err := cleanup(cleanupCtx, opts); err != nil {
+		gcRt.RetCode = int64(errorcode.ErrorCode_RemoveContainerFailed)
+		CubeLog.WithContext(cleanupCtx).Fatalf("Cubelet CleanUp fail:%v", err)
+		l.recordFailure(cleanupCtx, info.SandboxID, err)
+	} else {
+		cleanupAttempts.WithValues(outcomeSuccess).Inc()
+		if info.quarantined() {
+			CubeLog.WithContext(cleanupCtx).Warnf(
+				"sandbox %s cleaned up after quarantine; its host resources are back in the pool",
+				info.SandboxID)
+		}
+	}
+	reportTrace(cleanupCtx, opts.GetMetric())
 }
 
 // onCleanupPanic accounts for a cleanup round that died with a panic.
