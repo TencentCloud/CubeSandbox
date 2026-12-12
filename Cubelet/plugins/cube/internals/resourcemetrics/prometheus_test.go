@@ -91,6 +91,8 @@ func TestPrometheusHandlerExportsAvailableGuestAndHostSnapshotsWithoutCollecting
 					MemoryCurrentBytes:       8192,
 					MemoryLimitBytes:         32768,
 					MemoryFailuresTotal:      3,
+					MemoryAnonBytes:          2048,
+					MemoryFileBytes:          6144,
 				},
 			},
 		},
@@ -117,6 +119,8 @@ func TestPrometheusHandlerExportsAvailableGuestAndHostSnapshotsWithoutCollecting
 		"cubesandbox_host_sandbox_cpu_usage_seconds_total",
 		"cubesandbox_host_sandbox_cpu_limit_cores",
 		"cubesandbox_host_sandbox_memory_current_bytes",
+		"cubesandbox_host_sandbox_memory_anon_bytes",
+		"cubesandbox_host_sandbox_memory_file_bytes",
 		"cubesandbox_host_sandbox_memory_failures_total",
 		"# TYPE cubesandbox_node_sandbox_count gauge",
 		"cubesandbox_node_sandbox_count 1",
@@ -130,7 +134,9 @@ func TestPrometheusHandlerExportsAvailableGuestAndHostSnapshotsWithoutCollecting
 	require.NotContains(t, body, "baseline_id")
 	require.NotContains(t, body, "last_error")
 	require.NotContains(t, body, "container_cpu")
-	require.Equal(t, 24, countPrometheusSamples(body))
+	require.Contains(t, body, `cubesandbox_host_sandbox_memory_anon_bytes{sandbox_id="sandbox"} 2048`)
+	require.Contains(t, body, `cubesandbox_host_sandbox_memory_file_bytes{sandbox_id="sandbox"} 6144`)
+	require.Equal(t, 26, countPrometheusSamples(body))
 	require.Equal(t, 0, guestReader.calls)
 	require.Equal(t, 0, hostReader.calls)
 	require.True(t, strings.HasPrefix(recorder.Header().Get("Content-Type"), "text/plain"))
@@ -217,6 +223,8 @@ func TestPrometheusHandlerKeepsHostScopeWhenGuestCapabilityIsUnavailable(t *test
 	body := recorder.Body.String()
 
 	require.Contains(t, body, `cubesandbox_host_sandbox_memory_current_bytes{sandbox_id="sandbox"} 4096`)
+	require.Contains(t, body, `cubesandbox_host_sandbox_memory_anon_bytes{sandbox_id="sandbox"} 0`)
+	require.Contains(t, body, `cubesandbox_host_sandbox_memory_file_bytes{sandbox_id="sandbox"} 0`)
 	require.NotContains(t, body, `cubesandbox_guest_workload_`)
 }
 

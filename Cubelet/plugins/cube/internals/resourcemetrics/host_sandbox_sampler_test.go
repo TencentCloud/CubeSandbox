@@ -57,6 +57,8 @@ func TestHostSandboxSamplerEstablishesCompatibilityBaselineForExistingSandbox(t 
 		MemoryCurrentBytes:       4096,
 		MemoryLimit:              handle.ResourceLimit{Value: 16384},
 		MemoryFailuresTotal:      7,
+		MemoryAnonBytes:          2048,
+		MemoryFileBytes:          1024,
 	}}
 	sampler := testHostSandboxSampler(t, store, reader)
 	sampler.now = func() time.Time { return time.Unix(10, 0) }
@@ -82,6 +84,8 @@ func TestHostSandboxSamplerEstablishesCompatibilityBaselineForExistingSandbox(t 
 	require.Zero(t, latest.Snapshot.MemoryFailuresTotal)
 	require.Equal(t, uint64(4096), latest.Snapshot.MemoryCurrentBytes)
 	require.Equal(t, uint64(16384), latest.Snapshot.MemoryLimitBytes)
+	require.Equal(t, uint64(2048), latest.Snapshot.MemoryAnonBytes)
+	require.Equal(t, uint64(1024), latest.Snapshot.MemoryFileBytes)
 
 	reader.mu.Lock()
 	reader.usage.CPUUsageTotalNS += 75
@@ -91,6 +95,8 @@ func TestHostSandboxSamplerEstablishesCompatibilityBaselineForExistingSandbox(t 
 	reader.usage.CPUPeriodsTotal += 3
 	reader.usage.CPUThrottledPeriodsTotal += 2
 	reader.usage.MemoryCurrentBytes = 6144
+	reader.usage.MemoryAnonBytes = 3072
+	reader.usage.MemoryFileBytes = 2048
 	reader.usage.MemoryFailuresTotal += 2
 	reader.mu.Unlock()
 	sampler.now = func() time.Time { return time.Unix(15, 0) }
@@ -105,6 +111,8 @@ func TestHostSandboxSamplerEstablishesCompatibilityBaselineForExistingSandbox(t 
 	require.Equal(t, uint64(2), latest.Snapshot.CPUThrottledPeriodsTotal)
 	require.Equal(t, uint64(2), latest.Snapshot.MemoryFailuresTotal)
 	require.Equal(t, uint64(6144), latest.Snapshot.MemoryCurrentBytes)
+	require.Equal(t, uint64(3072), latest.Snapshot.MemoryAnonBytes)
+	require.Equal(t, uint64(2048), latest.Snapshot.MemoryFileBytes)
 	require.Equal(t, 1, store.syncs)
 }
 
