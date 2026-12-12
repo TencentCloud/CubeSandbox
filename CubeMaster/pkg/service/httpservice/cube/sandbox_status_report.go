@@ -21,17 +21,6 @@ const sandboxStatusMaxItems = 1000
 
 var refreshRestartedProxyRouteFn = sandbox.RefreshRestartedProxyRoute
 
-// RegisterInternalSandboxStatusRoutes mounts the internal Cubelet status report
-// and idle-control routes outside HMAC; all rely on the internal network like
-// /internal/v1/sandbox-status:batch and /internal/v1/sandbox-ownership/batch.
-func RegisterInternalSandboxStatusRoutes(g *gin.RouterGroup) {
-	g.POST("/internal/v1/sandbox-status:batch", handleSandboxStatusBatch)
-	idle := g.Group("/internal/v1/idle")
-	idle.POST("/policies", idlePolicies)
-	idle.POST("/candidates", idleCandidate)
-	idle.POST("/wake", idleWake)
-}
-
 type sandboxStatusReport struct {
 	HostID string              `json:"host_id"`
 	Items  []sandboxStatusItem `json:"items"`

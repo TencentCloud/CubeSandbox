@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -59,6 +60,15 @@ func (status *masterStatus) Error() string {
 	return fmt.Sprintf("CubeMaster returned %d: %s", status.Code, status.Message)
 }
 
+func controlPlaneToken() string {
+	for _, part := range strings.Split(os.Getenv("CUBE_CONTROL_PLANE_TOKEN"), ",") {
+		if tok := strings.TrimSpace(part); tok != "" {
+			return tok
+		}
+	}
+	return ""
+}
+
 func (api upgradeAPI) request(ctx context.Context, method, endpoint string, payload, result any) error {
 	var body io.Reader
 	if payload != nil {
@@ -74,6 +84,9 @@ func (api upgradeAPI) request(ctx context.Context, method, endpoint string, payl
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if tok := controlPlaneToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := api.client.Do(req)
 	if err != nil {

@@ -12,6 +12,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 func TestReportSendsBody(t *testing.T) {
@@ -49,11 +51,12 @@ func TestReportSendsBody(t *testing.T) {
 }
 
 func TestIdlePostRefusesRedirect(t *testing.T) {
+	t.Setenv(internalauth.EnvNodeToken, "nr-tok-1")
 	n := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n++
-		if r.URL.Path != "/internal/v1/idle/candidates" || r.Header.Get("Authorization") != "" {
-			t.Error("unexpected redirected request or authorization header")
+		if r.URL.Path != "/internal/v1/idle/candidates" || r.Header.Get("Authorization") != "Bearer nr-tok-1" {
+			t.Errorf("unexpected path=%q auth=%q", r.URL.Path, r.Header.Get("Authorization"))
 		}
 		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
 	}))

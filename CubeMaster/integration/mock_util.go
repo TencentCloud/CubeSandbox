@@ -28,6 +28,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/inner"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
@@ -86,6 +87,11 @@ func getBaseURL(url string) string {
 	return fmt.Sprintf("http://localhost:%d", config.GetConfig().Common.HttpPort) + url
 }
 
+func doMasterRequest(req *http.Request) (*http.Response, error) {
+	internalauth.SetBearer(req, internalauth.TokenFromEnv(internalauth.EnvControlPlaneToken))
+	return httpClient.Do(req)
+}
+
 func doReqWithCommonRes(t *testing.T, url, method string, reqV interface{}) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -94,7 +100,7 @@ func doReqWithCommonRes(t *testing.T, url, method string, reqV interface{}) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := doMasterRequest(req)
 	if err != nil {
 		t.Fatal(err)
 	}

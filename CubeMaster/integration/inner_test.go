@@ -29,7 +29,7 @@ func TestGetNodeInfo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := doMasterRequest(req)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,11 +11,12 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/cube"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
-// newTestEngine builds the production engine (routes + NoRoute/NoMethod) without
-// needing config/redis: the request middleware only reads config when it *runs*,
-// and these tests only exercise bare NoRoute/NoMethod paths and the route table.
+// Tests executing GinRequestMiddleware must initialize config first.
 func newTestEngine(t *testing.T) *gin.Engine {
 	t.Helper()
 	s := &internalHttp{engine: newEngine()}
@@ -23,23 +24,46 @@ func newTestEngine(t *testing.T) *gin.Engine {
 	return s.engine
 }
 
-// TestCADownloadRouteRegistration verifies that the CA download route is
-// registered for both GET and HEAD.
-func TestCADownloadRouteRegistration(t *testing.T) {
+func TestCADownloadAuth(t *testing.T) {
+	t.Setenv("CUBE_MASTER_CONFIG_PATH", "../../conf.yaml")
+	if _, err := config.Init(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(internalauth.EnvNodeToken, "node")
+	t.Setenv(internalauth.EnvControlPlaneToken, "control")
+	t.Setenv(internalauth.EnvAuthMode, "enforce")
 	s := newTestEngine(t)
-	gotGet, gotHead := false, false
-	for _, route := range s.Routes() {
-		if route.Path == "/cube/ca/:filename" {
-			switch route.Method {
-			case http.MethodGet:
-				gotGet = true
-			case http.MethodHead:
-				gotHead = true
-			}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, tc := range []struct {
+			file, token string
+			want        int
+		}{
+			{"cube-root-ca.key", "", http.StatusUnauthorized},
+			{"cube-root-ca.crt", "control", http.StatusUnauthorized},
+			// An unknown file reaches the handler's business error without disk access.
+			{"unknown", "node", http.StatusOK},
+		} {
+			req := httptest.NewRequest(method, "/cube/ca/"+tc.file, nil)
+			internalauth.SetBearer(req, tc.token)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			assert.Equal(t, tc.want, w.Code, "%s %s", method, tc.file)
 		}
 	}
-	assert.True(t, gotGet, "GET /cube/ca/:filename route should be registered")
-	assert.True(t, gotHead, "HEAD /cube/ca/:filename route should be registered")
+
+	t.Setenv(internalauth.EnvNodeToken, "")
+	for _, tc := range []struct {
+		mode string
+		want int
+	}{
+		{"enforce", http.StatusServiceUnavailable},
+		{"warn", http.StatusOK},
+	} {
+		t.Setenv(internalauth.EnvAuthMode, tc.mode)
+		w := httptest.NewRecorder()
+		newTestEngine(t).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/cube/ca/unknown", nil))
+		assert.Equal(t, tc.want, w.Code, tc.mode)
+	}
 }
 
 // TestNotFoundReturnsBare404 — unmatched paths must return plain HTTP 404 like
@@ -156,4 +180,46 @@ func TestMiddlewareSkippedOnNotFoundAndMethodMismatch(t *testing.T) {
 	w = do(http.MethodGet, "/cube/sandbox")
 	assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
 	assert.Empty(t, w.Header().Get(mwHeader), "middleware must not run on method-mismatch (no auth on 405)")
+}
+
+func TestInternalAndAPIAuth(t *testing.T) {
+	t.Setenv(internalauth.EnvNodeToken, "nr-secret")
+	t.Setenv(internalauth.EnvControlPlaneToken, "cp-secret")
+	t.Setenv(internalauth.EnvAuthMode, "enforce")
+
+	engine := newTestEngine(t)
+
+	do := func(method, path, token string) int {
+		req := httptest.NewRequest(method, path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		return w.Code
+	}
+
+	// Node routes require CUBE_NODE_TOKEN.
+	assert.Equal(t, http.StatusUnauthorized, do(http.MethodPost, "/internal/v1/sandbox-status:batch", ""))
+	for _, route := range []string{"sandbox-status:batch", "sandbox-ownership/batch", "idle/policies", "idle/candidates"} {
+		assert.Equal(t, http.StatusUnauthorized, do(http.MethodPost, "/internal/v1/"+route, "cp-secret"), route)
+	}
+	assert.Equal(t, http.StatusBadRequest, do(http.MethodPost, "/internal/v1/sandbox-status:batch", "nr-secret"))
+
+	// Control-plane internal routes reject node token.
+	for _, route := range []string{"idle/wake", "nodes/n1/evacuate", "nodes/n1/sandboxes/destroy"} {
+		assert.Equal(t, http.StatusUnauthorized, do(http.MethodPost, "/internal/v1/"+route, "nr-secret"), route)
+	}
+
+	// Only signed artifact downloads bypass bearer auth.
+	assert.False(t, cube.IsDownloadRoute(httptest.NewRequest(http.MethodGet, "/cube/ca/root.crt", nil)))
+	assert.False(t, cube.IsDownloadRoute(httptest.NewRequest(http.MethodGet, "/cube/ca/../sandbox", nil)))
+	assert.True(t, cube.IsDownloadRoute(httptest.NewRequest(http.MethodGet, "/cube/template/artifact/download?token=sig", nil)))
+	assert.False(t, cube.IsDownloadRoute(httptest.NewRequest(http.MethodGet, "/cube/template/artifact/download", nil)))
+	assert.False(t, cube.IsDownloadRoute(httptest.NewRequest(http.MethodGet, "/cube/template/artifact/download?token=%20", nil)))
+	assert.False(t, cube.IsDownloadRoute(httptest.NewRequest(http.MethodPost, "/cube/sandbox", nil)))
+
+	// /notify/health bypasses bearer auth, while /notify/host requires it.
+	assert.True(t, isNotifyHealthRoute(httptest.NewRequest(http.MethodGet, "/notify/health", nil)))
+	assert.False(t, isNotifyHealthRoute(httptest.NewRequest(http.MethodPost, "/notify/host", nil)))
 }

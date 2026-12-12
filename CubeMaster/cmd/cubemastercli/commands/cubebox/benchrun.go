@@ -27,6 +27,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/semaphore"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 	"github.com/urfave/cli"
 )
 
@@ -161,6 +162,8 @@ type wrapWg struct {
 	wg              *sync.WaitGroup
 	doneCtx         context.Context
 	cancel          context.CancelFunc
+	errOnce         sync.Once
+	firstErr        error
 	annotaionFn     sync.Once
 	annotation      map[string]string
 	cnt             int64
@@ -233,9 +236,12 @@ func (q *asyncRetryQueue) processTasks() {
 			continue
 		}
 
-		var err error
-		err = doDestroySandbox(task.wg.cliContext, task.containerID)
-
+		err := doDestroySandbox(task.wg.cliContext, task.containerID)
+		if errors.Is(err, errUnauthorized) {
+			log.Printf("[AsyncRetry] %v", err)
+			task.wg.cancel()
+			return
+		}
 		if err == nil {
 			log.Printf("[AsyncRetry] Successfully deleted container: %s after %d retries\n", task.containerID, task.retryCount)
 			continue
@@ -344,7 +350,10 @@ func multiRunAction(c *cli.Context) error {
 			if queueSize > 0 {
 				log.Printf("[AsyncRetry] Waiting for remaining %d tasks to complete...\n", queueSize)
 
-				time.Sleep(5 * time.Second)
+				select {
+				case <-tmpWg.doneCtx.Done():
+				case <-time.After(5 * time.Second):
+				}
 			}
 			globalRetryQueue.stop()
 		}
@@ -365,11 +374,7 @@ func multiRunAction(c *cli.Context) error {
 		tmpWg.wg.Add(1)
 		go func() {
 			defer tmpWg.wg.Done()
-			tmpReq := reqByte
-			if err = doWork(tmpWg, tmpReq); err != nil {
-				log.Printf("Multitun workerwithrm err. %s\n", err.Error())
-				return
-			}
+			doWork(tmpWg, reqByte)
 		}()
 	}
 	tmpWg.wg.Wait()
@@ -380,7 +385,7 @@ func multiRunAction(c *cli.Context) error {
 	if c.Bool("testmocksch") {
 		printBenchStdDevResult(c)
 	}
-	return nil
+	return tmpWg.firstErr
 }
 
 func dealDebugParam(wg *wrapWg, req *types.CreateCubeSandboxReq) {
@@ -405,13 +410,8 @@ func getContext(c *cli.Context) (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }
 
-func doCreateByDefault(wg *wrapWg, reqByte []byte, index int) (s string, err error) {
+func doCreateByDefault(wg *wrapWg, reqByte []byte, index int) (string, error) {
 	requestID := uuid.New().String()
-	defer func() {
-		if err != nil {
-			atomic.AddInt64(&totalRunErr, 1)
-		}
-	}()
 	req := &types.CreateCubeSandboxReq{}
 	if wg.cliContext.Bool("testmocksch") {
 		req = wg.lb.GetCreateCubeSandboxReq()
@@ -436,6 +436,7 @@ func doCreateByDefault(wg *wrapWg, reqByte []byte, index int) (s string, err err
 		return "", err
 	}
 	httpReq.Header.Set(constants.Caller, "mastercli")
+	internalauth.SetBearer(httpReq, internalauth.TokenFromEnv(internalauth.EnvControlPlaneToken))
 	client := &http.Client{
 		Transport: &http.Transport{
 			DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
@@ -449,9 +450,8 @@ func doCreateByDefault(wg *wrapWg, reqByte []byte, index int) (s string, err err
 		return "", err
 	}
 	defer resp.Body.Close()
-	if http.StatusOK != resp.StatusCode {
-		log.Printf("doCreateSandbox_status err. %d. RequestId: %s\n", resp.StatusCode, requestID)
-		return "", err
+	if err := httpStatusError(resp); err != nil {
+		return "", fmt.Errorf("create sandbox: %w (request ID: %s)", err, requestID)
 	}
 
 	rsp := &types.CreateCubeSandboxRes{}
@@ -481,7 +481,6 @@ func doCreateSandbox(wg *wrapWg, reqByte []byte, index int) (s string, err error
 			err = fmt.Errorf("panic %v", r)
 		}
 		if err != nil {
-			time.Sleep(5 * time.Second)
 			atomic.AddInt64(&totalRunErr, 1)
 		}
 	}()
@@ -526,6 +525,7 @@ func doInnerDestroySandbox(clictx *cli.Context, sandboxID string, filter map[str
 		return err
 	}
 	httpReq.Header.Set(constants.Caller, "mastercli")
+	internalauth.SetBearer(httpReq, internalauth.TokenFromEnv(internalauth.EnvControlPlaneToken))
 	startTime := time.Now()
 	client := httpClient()
 
@@ -538,9 +538,8 @@ func doInnerDestroySandbox(clictx *cli.Context, sandboxID string, filter map[str
 		return err
 	}
 	defer resp.Body.Close()
-	if http.StatusOK != resp.StatusCode {
-		log.Printf("doDestroySandbox failure:%v\n", resp.Status)
-		return err
+	if err := httpStatusError(resp); err != nil {
+		return fmt.Errorf("destroy sandbox: %w (request ID: %s)", err, reqC.RequestID)
 	}
 	rsp := &types.DeleteCubeSandboxRes{}
 	err = getBodyData(resp, rsp)
@@ -562,7 +561,7 @@ func doInnerDestroySandbox(clictx *cli.Context, sandboxID string, filter map[str
 	return nil
 }
 
-func doWork(wg *wrapWg, reqByte []byte) error {
+func doWork(wg *wrapWg, reqByte []byte) {
 	concurrencyWg := &sync.WaitGroup{}
 	for idx := 0; idx < wg.concurrentEveryReq; idx++ {
 		index := idx + 1
@@ -579,7 +578,11 @@ func doWork(wg *wrapWg, reqByte []byte) error {
 
 				wg.waitConccurrent(i)
 				containerID, err := doCreateSandbox(wg, reqByte, index)
-				if err == nil {
+				if err != nil {
+					if i+1 < wg.cnt && !wg.cliContext.Bool("fail_exit") && !errors.Is(err, errUnauthorized) {
+						time.Sleep(5 * time.Second)
+					}
+				} else {
 					if norm {
 						continue
 					}
@@ -593,7 +596,7 @@ func doWork(wg *wrapWg, reqByte []byte) error {
 					const maxSyncRetry = 10
 					for {
 						err = doDestroySandbox(wg.cliContext, containerID)
-						if err == nil {
+						if err == nil || errors.Is(err, errUnauthorized) {
 							break
 						}
 						retry++
@@ -615,14 +618,15 @@ func doWork(wg *wrapWg, reqByte []byte) error {
 					}
 				}
 				if err != nil {
+					wg.errOnce.Do(func() { wg.firstErr = err })
 					log.Printf("doWork err:%v\n", err)
-					if wg.cliContext.Bool("fail_exit") {
+					if wg.cliContext.Bool("fail_exit") || errors.Is(err, errUnauthorized) {
 						wg.cancel()
+						return
 					}
 				}
 			}
 		})
 	}
 	concurrencyWg.Wait()
-	return nil
 }

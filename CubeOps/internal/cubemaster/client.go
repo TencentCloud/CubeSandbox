@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 // CMError carries a CubeMaster business error (non-zero ret_code) out of
@@ -499,6 +500,7 @@ func setTraceHeaders(req *http.Request, rid string) {
 	if rid != "" {
 		req.Header.Set("X-RequestID", rid)
 	}
+	internalauth.SetBearer(req, internalauth.TokenFromEnv(internalauth.EnvControlPlaneToken))
 }
 
 // CountNodeSandboxes returns how many sandboxes CubeMaster reports on hostID.

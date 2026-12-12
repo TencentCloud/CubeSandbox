@@ -3,7 +3,40 @@
 
 package cube
 
-import "github.com/gin-gonic/gin"
+import (
+	"net/http"
+	"path"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+)
+
+// IsDownloadRoute exempts only artifact downloads with their own token.
+func IsDownloadRoute(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	p := path.Clean(r.URL.Path)
+	return p == CubeURI()+TemplateArtifactDownloadAction && strings.TrimSpace(r.URL.Query().Get("token")) != ""
+}
+
+// RegisterCARoutes mounts CA downloads under the node token on both servers.
+func RegisterCARoutes(g *gin.RouterGroup) {
+	g.GET(CADownloadActionPrefix+":filename", downloadCAGinHandler)
+	g.HEAD(CADownloadActionPrefix+":filename", headCAGinHandler)
+}
+
+// RegisterInternalSandboxRoutes groups /internal/v1 endpoints by caller role.
+func RegisterInternalSandboxRoutes(node, control *gin.RouterGroup) {
+	node.POST("/sandbox-status:batch", handleSandboxStatusBatch)
+	node.POST("/sandbox-ownership/batch", handleOwnershipBatch)
+	node.POST("/idle/policies", idlePolicies)
+	node.POST("/idle/candidates", idleCandidate)
+
+	control.POST("/idle/wake", idleWake)
+	control.POST("/nodes/:node_id/sandboxes/destroy", handleNodeDestroySandboxes)
+	control.POST("/nodes/:node_id/evacuate", handleNodeEvacuate)
+}
 
 // RegisterCubeRoutes registers all /cube routes onto the given gin.RouterGroup.
 // The method/path registrations preserve parity with the previous observable
@@ -131,10 +164,8 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	g.GET(TemplateArtifactDownloadAction, proxyToTemplateCenter)
 	g.HEAD(TemplateArtifactDownloadAction, proxyToTemplateCenter)
 
-	// Artifact / CA download: served locally from the shared artifact disk so
+	// Rootfs artifact: served locally from the shared artifact disk so
 	// Cubelet does not pay a second network hop through TC.
-	g.GET(CADownloadActionPrefix+":filename", downloadCAGinHandler)
-	g.HEAD(CADownloadActionPrefix+":filename", headCAGinHandler)
 	g.GET(RootfsArtifactAction, handleRootfsArtifactAction)
 
 	// Inventory
@@ -167,7 +198,7 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 // process-local template query caches, which are only coherent on the
 // process that performs the writes (CubeMaster).
 //
-// Mirrors the proxied subset of the Template + Artifact/CA + RootfsArtifact
+// Mirrors the proxied subset of the Template + Artifact + RootfsArtifact
 // block of RegisterCubeRoutes. Keep in sync with that function.
 func RegisterTemplateRoutes(g *gin.RouterGroup) {
 	// Uncached reads + build status + file serving only. The cached reads
@@ -179,9 +210,6 @@ func RegisterTemplateRoutes(g *gin.RouterGroup) {
 	g.GET(TemplateArtifactDownloadAction, downloadTemplateArtifactGinHandler)
 	g.HEAD(TemplateArtifactDownloadAction, headTemplateArtifactGinHandler)
 
-	// Artifact / CA download
-	g.GET(CADownloadActionPrefix+":filename", downloadCAGinHandler)
-	g.HEAD(CADownloadActionPrefix+":filename", headCAGinHandler)
 	g.GET(RootfsArtifactAction, handleRootfsArtifactAction)
 }
 

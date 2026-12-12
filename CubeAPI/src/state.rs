@@ -62,7 +62,9 @@ impl AppState {
             .build()
             .expect("failed to build HTTP client");
 
-        let cubemaster = CubeMasterClient::new(config.cubemaster_url.clone(), http_client.clone());
+        // Keep CubeMaster auth token off the shared http_client used for external callbacks.
+        let cubemaster_http = build_cubemaster_http_client();
+        let cubemaster = CubeMasterClient::new(config.cubemaster_url.clone(), cubemaster_http);
         let services = AppServices::new(&config, cubemaster);
 
         Self {
@@ -75,6 +77,27 @@ impl AppState {
             config: Arc::new(config),
         }
     }
+}
+
+/// Build an HTTP client for CubeMaster with optional `CUBE_CONTROL_PLANE_TOKEN`
+/// bearer auth (first non-empty entry from comma-separated rotation list).
+fn build_cubemaster_http_client() -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .pool_max_idle_per_host(100)
+        .connection_verbose(false);
+    if let Ok(raw) = std::env::var("CUBE_CONTROL_PLANE_TOKEN") {
+        if let Some(tok) = raw.split(',').map(str::trim).find(|s| !s.is_empty()) {
+            let mut headers = reqwest::header::HeaderMap::new();
+            let mut val = reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}"))
+                .expect("invalid CUBE_CONTROL_PLANE_TOKEN header value");
+            val.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, val);
+            builder = builder.default_headers(headers);
+        }
+    }
+    builder
+        .build()
+        .expect("failed to build CubeMaster HTTP client")
 }
 
 /// Build a per-second keyed token bucket; values below 1 clamp to 1 so the

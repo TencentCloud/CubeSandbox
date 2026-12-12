@@ -101,13 +101,8 @@ func openCAFile(c *gin.Context) (filename string, file *os.File, stat os.FileInf
 //
 // Path: /cube/ca/<filename>. Other names → 404.
 //
-// Auth: NONE today. Anyone reachable on the master HTTP port can pull
-// the MITM private key. Acceptable iff the master HTTP port is
-// reachable only from inside the cluster network (the typical
-// one-click deployments). Production hardening — bearer token in a
-// header, request-source ACL, or mTLS — should land before this
-// endpoint is exposed to anything wider; a verifyAuth(r) hook is the
-// natural place to add it.
+// RegisterCARoutes uses node auth. Keep this endpoint on the trusted
+// cluster network: warn mode logs missing credentials but still serves files.
 func downloadCAGinHandler(c *gin.Context) {
 	rt := CubeLog.GetTraceInfo(c.Request.Context())
 	requested, f, stat, ok := openCAFile(c)

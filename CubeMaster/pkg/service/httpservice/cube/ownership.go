@@ -29,15 +29,6 @@ import (
 
 const ownershipMaxItems = 1000
 
-// RegisterInternalOwnershipRoutes mounts the node-facing ownership and
-// evacuation routes. They sit outside HMAC for the same reason as the status
-// report: Cubelet cannot sign them and both ends are on the internal network.
-func RegisterInternalOwnershipRoutes(g *gin.RouterGroup) {
-	g.POST("/internal/v1/sandbox-ownership/batch", handleOwnershipBatch)
-	g.POST("/internal/v1/nodes/:node_id/sandboxes/destroy", handleNodeDestroySandboxes)
-	g.POST("/internal/v1/nodes/:node_id/evacuate", handleNodeEvacuate)
-}
-
 type ownershipBatchRequest struct {
 	NodeID     string   `json:"node_id"`
 	SandboxIDs []string `json:"sandbox_ids"`

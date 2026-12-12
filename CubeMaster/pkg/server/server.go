@@ -26,6 +26,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/middleware"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/notify"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 type Server struct {
@@ -110,16 +111,27 @@ func (s *internalHttp) registerRoutes() {
 	// gate is the only auth on these routes (same shape as TC's internal API).
 	internal := s.engine.Group("", gin.Recovery())
 	cube.RegisterInternalTemplateRoutes(internal)
-	cube.RegisterInternalSandboxStatusRoutes(internal)
-	cube.RegisterInternalOwnershipRoutes(internal)
+
+	nodeVerifier := internalauth.FromEnv(internalauth.EnvNodeToken)
+	controlPlaneVerifier := internalauth.FromEnv(internalauth.EnvControlPlaneToken)
+
+	cube.RegisterInternalSandboxRoutes(
+		internal.Group("/internal/v1", middleware.BearerAuth(nodeVerifier, nil)),
+		internal.Group("/internal/v1", middleware.BearerAuth(controlPlaneVerifier, nil)),
+	)
 
 	root := s.engine.Group("")
 	root.Use(telemetry.GinMiddleware(), middleware.GinRequestMiddleware())
 	root.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
-	notify.RegisterNotifyRoutes(root.Group(notify.NotifyURI()))
-	cube.RegisterCubeRoutes(root.Group(cube.CubeURI()))
-	inner.RegisterInnerRoutes(root.Group(inner.InnerURI()))
+	notify.RegisterNotifyRoutes(root.Group(notify.NotifyURI(), middleware.BearerAuth(controlPlaneVerifier, isNotifyHealthRoute)))
+	cube.RegisterCARoutes(root.Group(cube.CubeURI(), middleware.BearerAuth(nodeVerifier, nil)))
+	cube.RegisterCubeRoutes(root.Group(cube.CubeURI(), middleware.BearerAuth(controlPlaneVerifier, cube.IsDownloadRoute)))
+	inner.RegisterInnerRoutes(root.Group(inner.InnerURI(), middleware.BearerAuth(controlPlaneVerifier, nil)))
+}
+
+func isNotifyHealthRoute(r *http.Request) bool {
+	return r.Method == http.MethodGet && r.URL.Path == notify.NotifyURI()+notify.HealthCheckAction
 }
 
 func (s *internalHttp) Start() error {
