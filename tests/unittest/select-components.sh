@@ -50,6 +50,7 @@ add_all_components() {
 	add_component "cubeegress"
 	add_component "sandboxrestart"
 	add_component "snapshotmode"
+	add_component "internalauth"
 }
 
 add_shared_module_consumers() {
@@ -62,7 +63,7 @@ add_shared_module_consumers() {
 # Mirrors requires_builder in tests/unittest/unit-test-matrix.jq.
 component_needs_builder() {
 	case "$1" in
-	CubeProxy | cubelog | cubedb | blobstore | redisx | kernelcmdline | globalegress | proto | cubebench | cubeegress | sandboxrestart | snapshotmode)
+	CubeProxy | cubelog | cubedb | blobstore | redisx | kernelcmdline | globalegress | proto | cubebench | cubeegress | sandboxrestart | snapshotmode | internalauth)
 		return 1
 		;;
 	*)
@@ -191,6 +192,12 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 	pkgs/snapshotmode/*)
 		add_component "snapshotmode"
 		add_shared_module_consumers
+		;;
+	pkgs/internalauth/*)
+		add_component "internalauth"
+		add_shared_module_consumers
+		add_component "CubeOps"
+		add_component "OpsAgent"
 		;;
 	pkgs/kernelcmdline/*)
 		# Run the shared policy's own tests plus the consumers that compile it.

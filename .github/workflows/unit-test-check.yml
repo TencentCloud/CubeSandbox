@@ -21,6 +21,7 @@ on:
       - 'pkgs/kernelcmdline/**'
       - 'pkgs/globalegress/**'
       - 'pkgs/snapshotmode/**'
+      - 'pkgs/internalauth/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -58,6 +59,7 @@ on:
       - 'pkgs/kernelcmdline/**'
       - 'pkgs/globalegress/**'
       - 'pkgs/snapshotmode/**'
+      - 'pkgs/internalauth/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -111,6 +113,7 @@ on:
           - cubeegress
           - sandboxrestart
           - snapshotmode
+          - internalauth
 
 concurrency:
   group: unit-test-${{ github.event.pull_request.number || github.ref }}
@@ -198,6 +201,7 @@ jobs:
               cubeegress) components=("cubeegress") ;;
               sandboxrestart) components=("sandboxrestart") ;;
               snapshotmode) components=("snapshotmode") ;;
+              internalauth) components=("internalauth") ;;
               *)
                 echo "::error::unsupported component input: ${selected_component}"
                 exit 1

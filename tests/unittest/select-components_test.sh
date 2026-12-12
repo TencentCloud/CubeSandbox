@@ -93,12 +93,12 @@ if [[ "${actual}" != "${all_sorted}" ]]; then
 fi
 echo "ok makefile only"
 
-for required in cubevs globalegress kernelcmdline sandboxrestart snapshotmode; do
+for required in cubevs globalegress kernelcmdline sandboxrestart snapshotmode internalauth; do
 	if ! grep -qx "${required}" <<<"${all_sorted}"; then
 		fail "--all missing ${required}"
 	fi
 done
-echo "ok all includes cubevs sandboxrestart snapshotmode"
+echo "ok all includes cubevs sandboxrestart snapshotmode internalauth"
 
 files=(docker/Dockerfile.builder)
 actual="$(select_sorted "${files[@]}")"
@@ -129,6 +129,10 @@ assert_set "sandboxrestart consumers" \
 files=(pkgs/snapshotmode/mode.go)
 assert_set "snapshotmode consumers" \
 	CubeMaster CubeTemplateCenter cubelet snapshotmode
+
+files=(pkgs/internalauth/auth.go)
+assert_set "internalauth consumers" \
+	CubeMaster CubeOps CubeTemplateCenter OpsAgent cubelet internalauth
 
 files=(pkgs/kernelcmdline/policy.go)
 assert_set "kernelcmdline consumers" \

@@ -115,12 +115,14 @@ WITH_TESTS=(
 	"cubelog|Go|0|cd pkgs/CubeLog && CGO_ENABLED=1 go test -short -race ./..."
 	"cubedb|Go|0|cd pkgs/cubedb && go mod download && go test ./..."
 	"blobstore|Go|0|cd pkgs/blobstore && go mod download && go test ./..."
-	# sandboxrestart, snapshotmode and kernelcmdline are stdlib-only, so no
-	# module download is needed.
+	# sandboxrestart, snapshotmode, kernelcmdline, and internalauth are
+	# stdlib-only, so no module download is needed.
 	"sandboxrestart|Go|0|cd pkgs/sandboxrestart && go test ./..."
 	"snapshotmode|Go|0|cd pkgs/snapshotmode && go test ./..."
 	# kernelcmdline is stdlib-only shared security policy.
 	"kernelcmdline|Go|0|cd pkgs/kernelcmdline && go test ./..."
+	# internalauth is stdlib-only shared internal bearer auth.
+	"internalauth|Go|0|cd pkgs/internalauth && go test -race ./..."
 	"redisx|Go|0|make redisx-test"
 	"cubebench|Shell|0|make cubebench-test"
 	# Same prerequisites and package set as CI's `make cubelet-test`, but via
