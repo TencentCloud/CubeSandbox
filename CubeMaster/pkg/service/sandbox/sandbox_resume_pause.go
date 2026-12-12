@@ -702,7 +702,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			// No new VM was created by this adoption attempt, so rolling back
 			// RESUMING lets a retry adopt the running peer cleanly.
 			if marker != "" {
-				if revErr := pausesnap.RevertResume(ctx, req.SandboxID, snapID, marker); revErr != nil {
+				if revErr := revertResume(ctx, req.SandboxID, snapID, marker); revErr != nil {
 					log.G(ctx).Warnf("resume %s: revert RESUMING after peer adoption failure failed: %v", req.SandboxID, revErr)
 				}
 			}
@@ -766,6 +766,12 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		hasResumeTimeout = true
 		resumePolicyID = uuid.NewString()
 	}
+	// Creating on a node that must first fetch the rootfs can take minutes.
+	// Update runs this on a context the caller cannot cancel, so the server
+	// bounds it instead: no attempt outlives the budget and none starts after
+	// it. A caller with its own deadline (idle wake) is bounded by that too.
+	// Losing the resume lock ends the attempt in flight and stops new ones.
+	dispatchDeadline := time.Now().Add(resumeDispatchBudget())
 	for attempt := 0; attempt < maxResumePlacementAttempts; attempt++ {
 		var perr error
 		if attempt == 0 {
@@ -839,11 +845,13 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		}
 		// Reserve before dispatch so a lost response cannot cause another restore.
 		marker = ""
-		result, err = createWithDispatchGuard(ctx, calleeEndpoint, cubeletReq, volumeIDs, func() error {
+		dispatchCtx, cancelDispatch := dispatchContext(ctx, dispatchDeadline)
+		result, err = createWithDispatchGuard(dispatchCtx, calleeEndpoint, cubeletReq, volumeIDs, func() error {
 			var markErr error
-			marker, markErr = pausesnap.BeginResume(ctx, req.SandboxID, snapID, targetNodeID, targetIP, cubeletReq.RequestID)
+			marker, markErr = pausesnap.BeginResume(dispatchCtx, req.SandboxID, snapID, targetNodeID, targetIP, cubeletReq.RequestID)
 			return markErr
 		})
+		cancelDispatch()
 		if err != nil || !canMove || attempt+1 == maxResumePlacementAttempts {
 			break
 		}
@@ -852,18 +860,14 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			break
 		}
 		if marker != "" {
-			// Revert even if the caller has gone, so the record is left READY.
-			revCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			revErr := pausesnap.RevertResume(revCtx, req.SandboxID, snapID, marker)
-			cancel()
-			if revErr != nil {
+			if revErr := revertResume(ctx, req.SandboxID, snapID, marker); revErr != nil {
 				log.G(ctx).Warnf("resume %s: revert RESUMING before %s retry failed: %v", req.SandboxID, retryReason, revErr)
 				break
 			}
 			marker = ""
 		}
-		if ctx.Err() != nil {
-			log.G(ctx).Infof("resume-from-pause: sandbox=%s node=%s/%s rejected (%s); caller gone, not trying another node",
+		if ctx.Err() != nil || resumeLockLost(ctx) || !time.Now().Before(dispatchDeadline) {
+			log.G(ctx).Infof("resume-from-pause: sandbox=%s node=%s/%s rejected (%s); resume budget spent or lock lost, not trying another node",
 				req.SandboxID, targetNodeID, targetIP, retryReason)
 			break
 		}
@@ -886,7 +890,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	}
 	if err != nil || cubeRsp == nil {
 		if marker != "" && cleanedUp {
-			if revErr := pausesnap.RevertResume(ctx, req.SandboxID, snapID, marker); revErr != nil {
+			if revErr := revertResume(ctx, req.SandboxID, snapID, marker); revErr != nil {
 				log.G(ctx).Warnf("resume %s: revert RESUMING after cleanup failed: %v", req.SandboxID, revErr)
 			}
 		}
@@ -912,7 +916,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		// Roll RESUMING back to READY only when Create did not leave an
 		// uncleaned instance behind (no createdSandboxID or cleanup confirmed).
 		if marker != "" && (!guarded || result.createdSandboxID == "" || cleanedUp) {
-			if revErr := pausesnap.RevertResume(ctx, req.SandboxID, snapID, marker); revErr != nil {
+			if revErr := revertResume(ctx, req.SandboxID, snapID, marker); revErr != nil {
 				log.G(ctx).Warnf("resume %s: revert RESUMING after Cubelet rejection failed: %v", req.SandboxID, revErr)
 			}
 		}
@@ -987,7 +991,7 @@ func reconcileResuming(ctx context.Context, rsp *types.Res, req *types.UpdateReq
 	}
 	sameHost, _ := samePauseHost(rec.NodeID, rec.NodeIP, dispatch.NodeID, probeIP)
 	if container == nil || (sameHost && container.GetState() == cubebox.ContainerState_CONTAINER_PAUSED) {
-		if revErr := pausesnap.RevertResume(ctx, req.SandboxID, rec.SnapshotID, rec.LastError); revErr != nil {
+		if revErr := revertResume(ctx, req.SandboxID, rec.SnapshotID, rec.LastError); revErr != nil {
 			return nil, false
 		}
 		log.G(ctx).Warnf("resume: reverted interrupted RESUMING binding sandbox=%s snap=%s target=%s back to READY",
