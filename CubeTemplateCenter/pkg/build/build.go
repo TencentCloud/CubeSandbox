@@ -293,7 +293,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 			telemetry.End(waitSpan, err)
 			return err
 		}
-		logger.Infof("another replica is building spec %s, waiting to reuse", fingerprint[:16])
+		logger.Infof("another replica is building spec %s, waiting to reuse", fingerprintPrefix(fingerprint))
 
 		if existing, ok := reuseExistingArtifact(ctx, db, fingerprint, s3CfgEnabled, s3Client); ok {
 			waitSpan.SetAttributes(attribute.Bool(telemetry.AttrReused, true))
@@ -906,8 +906,19 @@ func reuseExistingArtifact(ctx context.Context, db *gorm.DB, fingerprint string,
 	}
 
 	log.G(ctx).Infof("reuse check: found READY artifact %s for fingerprint %s (%s)",
-		artifact.ArtifactID, fingerprint[:16], reason)
+		artifact.ArtifactID, fingerprintPrefix(fingerprint), reason)
 	return &artifact, true
+}
+
+// fingerprintPrefix shortens a spec fingerprint for log lines. Fingerprints
+// are hex sha256 strings, but the lookup accepts any stored value, so a
+// shorter one is logged whole instead of panicking on the slice.
+func fingerprintPrefix(fingerprint string) string {
+	const n = 16
+	if len(fingerprint) <= n {
+		return fingerprint
+	}
+	return fingerprint[:n]
 }
 
 // artifactDataExists decides whether a READY artifact's underlying data is
