@@ -21,6 +21,8 @@ pub struct Disk {
     #[serde(default)]
     pub fs_quota: u64,
     #[serde(default)]
+    pub direct: bool,
+    #[serde(default)]
     pub need_resize: bool,
     pub rate_limiter_config: Option<RateLimiterConfig>,
 }
