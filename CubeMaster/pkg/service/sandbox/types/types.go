@@ -65,6 +65,9 @@ type CreateCubeSandboxReq struct {
 	InsIp             string             `json:"ins_ip,omitempty"`
 	Volumes           []*Volume          `json:"volumes,omitempty"`
 	CubeNetworkConfig *CubeNetworkConfig `json:"cube_network_config,omitempty"`
+	// Canonical spec only. A removal was recorded, but the node and full
+	// replacement policy have not yet both been confirmed.
+	CredentialRevocationPending bool `json:"credential_revocation_pending,omitempty"`
 
 	Containers []*Container `json:"containers,omitempty"`
 
