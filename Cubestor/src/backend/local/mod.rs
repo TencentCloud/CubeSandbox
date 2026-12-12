@@ -86,6 +86,11 @@ impl LocalBackend {
     pub fn set_verify_policy(&self, policy: VerifyPolicy) {
         self.state.set_verify_policy(policy);
     }
+
+    /// Open the local volume file with `O_DIRECT`.
+    pub fn set_direct_io(&self, enabled: bool) {
+        self.state.set_direct_io(enabled);
+    }
 }
 
 impl Backend for LocalBackend {

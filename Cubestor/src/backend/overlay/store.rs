@@ -46,8 +46,9 @@ use super::shared::{
 };
 use crate::io_util::{
     fdatasync_fd, fstat_fd, ftruncate_fd, lock_file_ex, lock_unpoison, openat_fd, pread_block,
-    pread_blocks, pread_full, punch_hole_or_zero, pwrite_block, pwrite_blocks, pwrite_full,
-    read_header, read_unpoison, write_unpoison,
+    pread_blocks, pread_full, pread_full_direct, punch_hole_or_zero_direct,
+    pwrite_blocks_direct, pwrite_full, pwrite_full_direct, read_header, read_header_direct,
+    read_unpoison, write_unpoison, DIRECT_IO_ALIGNMENT,
 };
 
 const PAGE_LOCKS: usize = 1024;
@@ -664,6 +665,9 @@ pub struct Image {
     vol_id: u64,
     pub writable: bool,
     pub local_fd: OwnedFd,
+    /// The local file was opened with `O_DIRECT`, so every access has to be
+    /// aligned to [`DIRECT_IO_ALIGNMENT`].
+    direct: bool,
     /// Shared mapping of the local metadata prefix (headers, journal, and chunk 0).
     meta: Option<LocalMeta>,
     /// Lazily mapped metadata regions for chunks `1..chunk_count`.
@@ -1149,13 +1153,7 @@ impl Image {
         self.touch_alloc(chunk, blk)
     }
 
-    fn read_alloc_pages(
-        &mut self,
-        fd: RawFd,
-        chunk: usize,
-        start: usize,
-        end: usize,
-    ) -> Result<()> {
+    fn read_alloc_pages(&mut self, chunk: usize, start: usize, end: usize) -> Result<()> {
         if start >= end {
             return Ok(());
         }
@@ -1171,8 +1169,13 @@ impl Image {
             self.chunk_blocks,
             self.block_size,
         ) + (start as u64) * (self.block_size as u64);
-        pread_full(fd, &mut self.alloc[byte_start..byte_end], off)
-            .map_err(|e| Error::from_io(&format!("read allocation bitmap {}", self.name), e))
+        // `self.pread_local` borrows `self`, so the bitmap page bounces through
+        // a local buffer instead of being read into `self.alloc` directly.
+        let mut page = vec![0u8; byte_end - byte_start];
+        self.pread_local(&mut page, off)
+            .map_err(|e| Error::from_io(&format!("read allocation bitmap {}", self.name), e))?;
+        self.alloc[byte_start..byte_end].copy_from_slice(&page);
+        Ok(())
     }
 
     fn merge_shared_alloc_pages(&mut self, chunk: usize, start: usize, end: usize) -> Result<()> {
@@ -1233,9 +1236,8 @@ impl Image {
         if local_page >= self.alloc_pages || page_bit_test(&self.alloc_resident, page) {
             return Ok(());
         }
-        let fd = self.local_fd.as_raw_fd();
         if (page as u32) < self.alloc_loaded {
-            self.read_alloc_pages(fd, chunk, local_page, local_page + 1)?;
+            self.read_alloc_pages(chunk, local_page, local_page + 1)?;
             self.merge_shared_alloc_pages(chunk, local_page, local_page + 1)?;
             page_bit_set(&mut self.alloc_resident, page);
             return Ok(());
@@ -1248,7 +1250,7 @@ impl Image {
             }
             let earlier_chunk = earlier / self.alloc_pages;
             let earlier_local = earlier % self.alloc_pages;
-            self.read_alloc_pages(fd, earlier_chunk, earlier_local, earlier_local + 1)?;
+            self.read_alloc_pages(earlier_chunk, earlier_local, earlier_local + 1)?;
             self.merge_shared_alloc_pages(earlier_chunk, earlier_local, earlier_local + 1)?;
             page_bit_set(&mut self.alloc_resident, earlier);
         }
@@ -1318,6 +1320,53 @@ impl Image {
         Ok(())
     }
 
+    /// `pread` on the local file, aligned when it was opened with `O_DIRECT`.
+    #[inline]
+    fn pread_local(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
+        if self.direct {
+            pread_full_direct(self.local_fd.as_raw_fd(), buf, off)
+        } else {
+            pread_full(self.local_fd.as_raw_fd(), buf, off)
+        }
+    }
+
+    /// `pwrite` on the local file, aligned when it was opened with `O_DIRECT`.
+    #[inline]
+    fn pwrite_local(&self, buf: &[u8], off: u64) -> io::Result<()> {
+        if self.direct {
+            pwrite_full_direct(self.local_fd.as_raw_fd(), buf, off)
+        } else {
+            pwrite_full(self.local_fd.as_raw_fd(), buf, off)
+        }
+    }
+
+    /// Read one local data block. The offset is `block_size`-aligned, so the
+    /// aligned path never bounces.
+    #[inline]
+    fn pread_local_block(&self, data_begin: u64, blk: u32, buf: &mut [u8]) -> io::Result<()> {
+        let off = data_begin + (u64::from(blk) - 1) * u64::from(self.block_size);
+        self.pread_local(buf, off)
+    }
+
+    /// Read a run of local data blocks.
+    #[inline]
+    fn pread_local_blocks(
+        &self,
+        data_begin: u64,
+        start_blk: u32,
+        buf: &mut [u8],
+    ) -> io::Result<()> {
+        let off = data_begin + (u64::from(start_blk) - 1) * u64::from(self.block_size);
+        self.pread_local(buf, off)
+    }
+
+    /// Write one local data block.
+    #[inline]
+    fn pwrite_local_block(&self, data_begin: u64, blk: u32, buf: &[u8]) -> io::Result<()> {
+        let off = data_begin + (u64::from(blk) - 1) * u64::from(self.block_size);
+        self.pwrite_local(buf, off)
+    }
+
     fn chunk_meta_mapping(&self, off: u64) -> Option<(&LocalMeta, usize)> {
         if let Some(meta) = &self.meta {
             if let Ok(rel) = usize::try_from(off) {
@@ -1364,7 +1413,7 @@ impl Image {
                 return Ok(());
             }
         }
-        pread_full(self.local_fd.as_raw_fd(), dst, off)
+        self.pread_local(dst, off)
     }
 
     #[inline]
@@ -1375,7 +1424,7 @@ impl Image {
             }
         }
         let mut raw = [0u8; 4];
-        pread_full(self.local_fd.as_raw_fd(), &mut raw, off)?;
+        self.pread_local(&mut raw, off)?;
         Ok(u32::from_ne_bytes(raw))
     }
 
@@ -1387,7 +1436,7 @@ impl Image {
             }
         }
         let mut raw = [0u8; 1];
-        pread_full(self.local_fd.as_raw_fd(), &mut raw, off)?;
+        self.pread_local(&mut raw, off)?;
         Ok(raw[0])
     }
 
@@ -1401,7 +1450,7 @@ impl Image {
             }
         }
         if self.writable {
-            pwrite_full(self.local_fd.as_raw_fd(), src, off)
+            self.pwrite_local(src, off)
                 .map_err(|e| Error::from_io(&format!("write metadata {}", self.name), e))?;
         }
         Ok(())
@@ -1892,7 +1941,6 @@ impl Image {
                 self.name
             )));
         }
-        let local = self.local_fd.as_raw_fd();
         let block = self.block_size as usize;
         let bitmap_len = bitmap_bytes(self.nentries) as usize;
         for page in 0..pages {
@@ -1913,7 +1961,7 @@ impl Image {
             if page_bit_test(&self.alloc_resident, page) {
                 local_bytes.copy_from_slice(&self.alloc[start..end]);
             } else {
-                pread_full(local, &mut local_bytes, off).map_err(|e| {
+                self.pread_local(&mut local_bytes, off).map_err(|e| {
                     Error::from_io(&format!("read allocation bitmap {}", self.name), e)
                 })?;
             }
@@ -2260,7 +2308,7 @@ impl Image {
     /// allocation bit stay, so `sync` can still publish that same block.
     fn discard_block(&self, fd: RawFd, data_begin: u64, blk: u32) -> Result<()> {
         let off = data_begin + (u64::from(blk) - 1) * u64::from(self.block_size);
-        punch_hole_or_zero(fd, off, u64::from(self.block_size))
+        punch_hole_or_zero_direct(fd, off, u64::from(self.block_size), self.direct)
             .map_err(|e| Error::from_io(&format!("discard {}", self.name), e))
     }
 
@@ -2275,14 +2323,8 @@ impl Image {
             )
         } else {
             let zeros = vec![0u8; self.block_size as usize];
-            pwrite_block(
-                self.local_fd.as_raw_fd(),
-                self.data_begin_for_page(page)?,
-                blk,
-                self.block_size,
-                &zeros,
-            )
-            .map_err(|e| Error::from_io(&format!("pwrite zeroes {}", self.name), e))
+            self.pwrite_local_block(self.data_begin_for_page(page)?, blk, &zeros)
+                .map_err(|e| Error::from_io(&format!("pwrite zeroes {}", self.name), e))
         }
     }
 
@@ -2588,12 +2630,9 @@ impl Image {
                 PageReadSource::Zero | PageReadSource::SharedZero => dst.fill(0),
                 PageReadSource::Local(start_blk) => {
                     self.charge_local_read(bytes)?;
-                    pread_blocks(
-                        self.local_fd.as_raw_fd(),
+                    self.pread_local_blocks(
                         self.data_begin_for_page(first_page)?,
                         start_blk,
-                        run as u32,
-                        self.block_size,
                         dst,
                     )
                     .map_err(|e| Error::from_io(&format!("pread {}", self.name), e))?;
@@ -2603,12 +2642,9 @@ impl Image {
                         from_parent = true;
                     } else {
                         self.charge_local_read(bytes)?;
-                        pread_blocks(
-                            self.local_fd.as_raw_fd(),
+                        self.pread_local_blocks(
                             self.data_begin_for_page(first_page)?,
                             start_blk,
-                            run as u32,
-                            self.block_size,
                             dst,
                         )
                         .map_err(|e| Error::from_io(&format!("pread {}", self.name), e))?;
@@ -2688,14 +2724,8 @@ impl Image {
                 return Ok(true);
             }
             self.charge_local_read(buf.len() as u64)?;
-            pread_block(
-                self.local_fd.as_raw_fd(),
-                self.data_begin_for_page(page)?,
-                blk,
-                self.block_size,
-                buf,
-            )
-            .map_err(|e| Error::from_io(&format!("pread {}", self.name), e))?;
+            self.pread_local_block(self.data_begin_for_page(page)?, blk, buf)
+                .map_err(|e| Error::from_io(&format!("pread {}", self.name), e))?;
             self.verify_logical_page(page, buf, policy)?;
             return Ok(true);
         }
@@ -2765,13 +2795,7 @@ impl Image {
             self.release_claim(page, blk, fresh);
             return Err(err);
         }
-        if let Err(e) = pwrite_block(
-            self.local_fd.as_raw_fd(),
-            self.data_begin_for_page(page)?,
-            blk,
-            self.block_size,
-            buf,
-        ) {
+        if let Err(e) = self.pwrite_local_block(self.data_begin_for_page(page)?, blk, buf) {
             self.release_claim(page, blk, fresh);
             return Err(Error::from_io(&format!("pwrite {}", self.name), e));
         }
@@ -2806,14 +2830,8 @@ impl Image {
                 )));
             }
             self.charge_local_write(buf.len() as u64)?;
-            pwrite_block(
-                self.local_fd.as_raw_fd(),
-                self.data_begin_for_page(page)?,
-                blk,
-                self.block_size,
-                buf,
-            )
-            .map_err(|e| Error::from_io(&format!("pwrite {}", self.name), e))?;
+            self.pwrite_local_block(self.data_begin_for_page(page)?, blk, buf)
+                .map_err(|e| Error::from_io(&format!("pwrite {}", self.name), e))?;
             if (ent & CUBESTOR_FROM_SHARED) != 0 {
                 self.local_map_set(page, blk)?;
                 self.mark_map(page);
@@ -2830,13 +2848,7 @@ impl Image {
             self.release_claim(page, blk, fresh);
             return Err(err);
         }
-        if let Err(e) = pwrite_block(
-            self.local_fd.as_raw_fd(),
-            self.data_begin_for_page(page)?,
-            blk,
-            self.block_size,
-            buf,
-        ) {
+        if let Err(e) = self.pwrite_local_block(self.data_begin_for_page(page)?, blk, buf) {
             self.release_claim(page, blk, fresh);
             return Err(Error::from_io(&format!("pwrite {}", self.name), e));
         }
@@ -3186,6 +3198,12 @@ pub struct CubestorState {
     /// unlimited.
     pub cache_shared_max_io_bytes: u64,
     pub verify_policy: AtomicU8,
+    /// Open the local overlay file with `O_DIRECT`.
+    ///
+    /// Buffered writes leave guest data in the host page cache a second time,
+    /// so the clone that publishes a volume waits for that backlog and a page
+    /// fault on the node queues behind it. Set from `[backend] local_cache`.
+    direct_io: AtomicBool,
     /// Bytes available on `local_dir`, sampled by the daemon main thread.
     /// `u64::MAX` means the sample is not available yet.
     local_available: AtomicU64,
@@ -3298,6 +3316,7 @@ impl CubestorState {
             cache_shared,
             cache_shared_max_io_bytes,
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
+            direct_io: AtomicBool::new(false),
             local_available: AtomicU64::new(u64::MAX),
             volume_limits: RwLimit::unlimited(),
             storage: Arc::new(StorageRateLimit::unlimited()),
@@ -3344,6 +3363,15 @@ impl CubestorState {
 
     pub fn verify_policy(&self) -> VerifyPolicy {
         VerifyPolicy::from_u8(self.verify_policy.load(Ordering::Acquire))
+    }
+
+    /// Open the local overlay file with `O_DIRECT`.
+    pub fn set_direct_io(&self, enabled: bool) {
+        self.direct_io.store(enabled, Ordering::Release);
+    }
+
+    pub fn direct_io(&self) -> bool {
+        self.direct_io.load(Ordering::Acquire)
     }
 
     /// Update the process-wide memory cap for cached shared-layer metadata pages.
@@ -3403,6 +3431,7 @@ impl CubestorState {
             cache_shared: false,
             cache_shared_max_io_bytes: 0,
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
+            direct_io: AtomicBool::new(false),
             local_available: AtomicU64::new(u64::MAX),
             volume_limits: RwLimit::unlimited(),
             storage: Arc::new(StorageRateLimit::unlimited()),
@@ -3539,16 +3568,72 @@ impl CubestorState {
         })
     }
 
-    fn image_open_local(&self, name: &str, writable: bool) -> Result<Arc<ImageEntry>> {
-        let ldfd = self.local_dirfd.as_raw_fd();
-        let flags = (if writable {
+    /// Open the local overlay file, honouring `[backend] local_cache`.
+    ///
+    /// `O_DIRECT` is not supported by every filesystem: a FUSE mount or some
+    /// network filesystems reject it with `EINVAL`, and the open is the only
+    /// place the kernel reports that (a 4Kn disk, by contrast, accepts the
+    /// open and fails per I/O on alignment). Falling back here keeps the
+    /// default from making a volume unopenable; the effective mode is returned
+    /// so the image can bounce its unaligned metadata.
+    fn open_local_file(
+        &self,
+        ldfd: RawFd,
+        name: &str,
+        writable: bool,
+    ) -> Result<(OwnedFd, bool)> {
+        let base = (if writable {
             libc::O_RDWR
         } else {
             libc::O_RDONLY
         }) | libc::O_CLOEXEC
             | libc::O_NOCTTY;
-        let local_fd = openat_fd(ldfd, name, flags, 0)
+        if writable && self.direct_io() {
+            match openat_fd(ldfd, name, base | libc::O_DIRECT, 0) {
+                Ok(fd) => return Ok((fd, true)),
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    observe::warn(format_args!(
+                        "local overlay {name}: O_DIRECT unsupported on {}; falling back to buffered",
+                        self.local_dir
+                    ));
+                }
+                Err(e) => return Err(Error::from_io(&format!("open {name}"), e)),
+            }
+        }
+        let fd = openat_fd(ldfd, name, base, 0)
             .map_err(|e| Error::from_io(&format!("open {name}"), e))?;
+        Ok((fd, false))
+    }
+
+    fn read_local_header(fd: &OwnedFd, direct: bool) -> Result<(CubestorInfo, bool)> {
+        let raw = fd.as_raw_fd();
+        let info = read_header_direct(raw, direct)?;
+        if !direct || info.block_size as usize >= DIRECT_IO_ALIGNMENT {
+            return Ok((info, direct));
+        }
+
+        // Different logical pages can share a single direct I/O bounce block.
+        // Their page locks cannot serialize a read-modify-write of that block.
+        // Keep the locked inode and switch modes before publishing the image.
+        // SAFETY: fd is live and exclusively owned during image initialization.
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags & !libc::O_DIRECT) } < 0 {
+            return Err(Error::from_io(
+                "disable O_DIRECT",
+                io::Error::last_os_error(),
+            ));
+        }
+        observe::warn(format_args!(
+            "local image {}: block size {} below {DIRECT_IO_ALIGNMENT}, using buffered I/O",
+            name_str(&info.name),
+            info.block_size
+        ));
+        Ok((info, false))
+    }
+
+    fn image_open_local(&self, name: &str, writable: bool) -> Result<Arc<ImageEntry>> {
+        let ldfd = self.local_dirfd.as_raw_fd();
+        let (local_fd, direct) = self.open_local_file(ldfd, name, writable)?;
         let lst = fstat_fd(local_fd.as_raw_fd())
             .map_err(|e| Error::from_io(&format!("fstat {name}"), e))?;
         if (lst.st_mode & libc::S_IFMT) != libc::S_IFREG {
@@ -3557,7 +3642,7 @@ impl CubestorState {
         lock_file_ex(local_fd.as_raw_fd())
             .map_err(|e| Error::from_io(&format!("flock {name}"), e))?;
 
-        let linfo = read_header(local_fd.as_raw_fd())?;
+        let (linfo, direct) = Self::read_local_header(&local_fd, direct)?;
         if !linfo.local_header_present {
             return Err(Error::einval(format!("{name}: local header is missing")));
         }
@@ -3571,6 +3656,7 @@ impl CubestorState {
             vol_id,
             writable: effective_writable,
             local_fd,
+            direct,
             meta: None,
             chunk_metas: Vec::new(),
             shared: None,
@@ -3654,15 +3740,8 @@ impl CubestorState {
             return self.image_open_local(name, writable);
         }
         let ldfd = self.local_dirfd.as_raw_fd();
-        let flags = (if writable {
-            libc::O_RDWR
-        } else {
-            libc::O_RDONLY
-        }) | libc::O_CLOEXEC
-            | libc::O_NOCTTY;
-        let local_fd = openat_fd(ldfd, name, flags, 0)
-            .map_err(|e| Error::from_io(&format!("open local {name}"), e))?;
-        self.finish_open(name, writable, local_fd)
+        let (local_fd, direct) = self.open_local_file(ldfd, name, writable)?;
+        self.finish_open(name, writable, local_fd, direct)
     }
 
     fn finish_open(
@@ -3670,6 +3749,7 @@ impl CubestorState {
         name: &str,
         writable: bool,
         local_fd: OwnedFd,
+        direct: bool,
     ) -> Result<Arc<ImageEntry>> {
         let ldfd = self.local_dirfd.as_raw_fd();
         let store = self.shared_store.as_ref().expect("overlay shared store");
@@ -3711,7 +3791,7 @@ impl CubestorState {
             )));
         }
         let sblocks = sinfo.block_count;
-        let linfo = read_header(local_fd.as_raw_fd())?;
+        let (linfo, direct) = Self::read_local_header(&local_fd, direct)?;
         if linfo.virtual_size != sinfo.virtual_size {
             return Err(Error::einval(format!(
                 "{name}: local and shared virtual sizes differ"
@@ -3765,6 +3845,7 @@ impl CubestorState {
             vol_id,
             writable: effective_writable,
             local_fd,
+            direct,
             meta: None,
             chunk_metas: Vec::new(),
             shared: Some(shared),
@@ -4187,7 +4268,7 @@ impl ExportSession {
         let mut claims = [(0u32, false); MAX_BATCH_PAGES];
         let mut present = [false; MAX_BATCH_PAGES];
         let mut any_claimed = false;
-        let (fd, data_begin, block_size, chunk, start_local) = {
+        let (fd, data_begin, block_size, direct, chunk, start_local) = {
             let mut img = write_unpoison(&self.img.inner);
             if !img.shared_cache_active() {
                 return Ok(());
@@ -4196,6 +4277,7 @@ impl ExportSession {
             let fd = img.local_fd.as_raw_fd();
             let data_begin = img.data_begin_for_page(first_page)?;
             let block_size = img.block_size;
+            let direct = img.direct;
             for i in 0..count {
                 let page = first_page + i as u64;
                 if img.local_map_get(page)? != CUBESTOR_ABSENT {
@@ -4217,7 +4299,7 @@ impl ExportSession {
                     }
                 }
             }
-            (fd, data_begin, block_size, chunk, start_local)
+            (fd, data_begin, block_size, direct, chunk, start_local)
         };
         if !any_claimed {
             return Ok(());
@@ -4253,13 +4335,14 @@ impl ExportSession {
                 }
                 break;
             }
-            if let Err(err) = pwrite_blocks(
+            if let Err(err) = pwrite_blocks_direct(
                 fd,
                 data_begin,
                 start_blk,
                 sub_len as u32,
                 block_size,
                 &buf[sub_off..sub_off + sub_bytes],
+                direct,
             ) {
                 write_err = Some(Error::from_io(&format!("pwrite {}", self.img.name), err));
                 break;
@@ -4534,6 +4617,7 @@ impl ExportSession {
                         img.local_fd.as_raw_fd(),
                         img.data_begin_for_page(start_page)?,
                         img.block_size,
+                        img.direct,
                         chunk,
                         start_local,
                     ))
@@ -4543,8 +4627,16 @@ impl ExportSession {
             }
         };
 
-        if let Some((fd, data_begin, block_size, chunk, start_local)) = fast_mapped {
-            self.write_physical_runs(fd, data_begin, block_size, blk, &blks[..count], buf)?;
+        if let Some((fd, data_begin, block_size, direct, chunk, start_local)) = fast_mapped {
+            self.write_physical_runs(
+                fd,
+                data_begin,
+                block_size,
+                direct,
+                blk,
+                &blks[..count],
+                buf,
+            )?;
             if !meta_needed {
                 let now = unix_time();
                 let img = read_unpoison(&self.img.inner);
@@ -4609,7 +4701,7 @@ impl ExportSession {
         // Allocation or fallback path: claim blocks and capture file geometry
         // inside one RwLock::write scope (no redundant follow-up read lock).
         let mut claims = [(0u32, false); MAX_BATCH_PAGES];
-        let (fd, data_begin, block_size, chunk, start_local) = {
+        let (fd, data_begin, block_size, direct, chunk, start_local) = {
             let mut img = write_unpoison(&self.img.inner);
             if img.device_writes_closed() {
                 return Err(img.device_write_error());
@@ -4627,6 +4719,7 @@ impl ExportSession {
             let fd = img.local_fd.as_raw_fd();
             let data_begin = img.data_begin_for_page(start_page)?;
             let block_size = img.block_size;
+            let direct = img.direct;
             for i in 0..count {
                 let page = start_page + i as u64;
                 let ent = img.local_map_get(page)?;
@@ -4655,7 +4748,7 @@ impl ExportSession {
                 }
                 blks[i] = claims[i].0;
             }
-            (fd, data_begin, block_size, chunk, start_local)
+            (fd, data_begin, block_size, direct, chunk, start_local)
         };
 
         let mut i = 0usize;
@@ -4683,13 +4776,14 @@ impl ExportSession {
                 }
                 return Err(err);
             }
-            if let Err(err) = pwrite_blocks(
+            if let Err(err) = pwrite_blocks_direct(
                 fd,
                 data_begin,
                 start_blk,
                 sub_len as u32,
                 block_size,
                 &buf[sub_off..sub_off + sub_bytes],
+                direct,
             ) {
                 let mut img = write_unpoison(&self.img.inner);
                 if i > 0 {
@@ -4715,6 +4809,7 @@ impl ExportSession {
         fd: RawFd,
         data_begin: u64,
         block_size: u32,
+        direct: bool,
         blk: usize,
         blks: &[u32],
         buf: &[u8],
@@ -4733,13 +4828,14 @@ impl ExportSession {
                 .local
                 .write
                 .charge_request(1, sub_bytes as u64)?;
-            pwrite_blocks(
+            pwrite_blocks_direct(
                 fd,
                 data_begin,
                 start_blk,
                 sub_len as u32,
                 block_size,
                 &buf[sub_off..sub_off + sub_bytes],
+                direct,
             )
             .map_err(|e| Error::from_io(&format!("pwrite {}", self.img.name), e))?;
             i += sub_len;
@@ -5146,7 +5242,7 @@ mod tests {
         alloc_set, chunk_data_bytes, encode_u32s, header_store, local_header_store, set_name,
     };
     use crate::core::Backend;
-    use crate::io_util::store_map_at;
+    use crate::io_util::{pwrite_block, store_map_at};
     use std::fs::{self, OpenOptions};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -5870,6 +5966,50 @@ mod tests {
         session
             .flush()
             .unwrap_or_else(|e| panic!("flush: {}", e.message));
+    }
+
+    #[test]
+    fn direct_io_only_for_writable_images_with_independent_blocks() {
+        let dir = TempDir::new("direct-policy");
+        let ldfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), ldfd, false)
+                .unwrap(),
+        );
+        state.set_direct_io(true);
+        for (block, readonly) in [
+            (512, false),
+            (1024, false),
+            (2048, false),
+            (4096, true),
+            (4096, false),
+            (8192, false),
+        ] {
+            let name = format!("vol-{block}-{readonly}");
+            crate::backend::local::create(dir.path(), &name, 1024 * 1024, 0, block).unwrap();
+            let expected = !readonly
+                && block >= 4096
+                && match crate::io_util::open_path(
+                    &dir.path().join(&name),
+                    libc::O_RDWR | libc::O_DIRECT,
+                    0,
+                ) {
+                    Ok(_) => true,
+                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => false,
+                    Err(e) => panic!("probe failed: {e}"),
+                };
+            let session = state.open_session(&name, readonly).unwrap();
+            let img = read_unpoison(&session.img.inner);
+            let flags = unsafe { libc::fcntl(img.local_fd.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(flags & libc::O_DIRECT != 0, expected, "{name}");
+            assert_eq!(img.direct, expected, "{name}");
+        }
     }
 
     #[test]
