@@ -13,6 +13,31 @@
 FROM ubuntu:24.04 AS erofs-utils
 ARG EROFS_UTILS_VERSION=1.9.4
 ARG EROFS_UTILS_SHA256=46ce2f7dfe6a7d9bb6bff9611ecd62d5e3e194aa677cae2f25064b511d61aaa8
+# APT_MIRROR_BASE (make builder-image MIRROR=cn) points apt at a mirror the
+# same way the builder image does: amd64 under ${APT_MIRROR_BASE}/ubuntu,
+# arm64 under ${APT_MIRROR_BASE}/ubuntu-ports. Empty, or GITHUB_ACTIONS=true,
+# keeps the upstream archive. As in the builder image, ca-certificates comes
+# from the upstream archive first, since a mirror may redirect to https.
+ARG APT_MIRROR_BASE=
+ARG GITHUB_ACTIONS=false
+RUN set -eux; \
+    if [ "${GITHUB_ACTIONS}" != "true" ] && [ -n "${APT_MIRROR_BASE}" ]; then \
+        case "${APT_MIRROR_BASE}" in \
+            http://*|https://*) ;; \
+            *) echo "APT_MIRROR_BASE must be an http(s) URL: ${APT_MIRROR_BASE}" >&2; exit 1;; \
+        esac; \
+        case "${APT_MIRROR_BASE}" in \
+            *[\$\`\"\;\!\&\|\\]*) echo "APT_MIRROR_BASE contains characters unsafe for sed: ${APT_MIRROR_BASE}" >&2; exit 1;; \
+        esac; \
+        apt-get update -o Acquire::Retries=3; \
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates; \
+        for list in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do \
+            [ -f "${list}" ] || continue; \
+            sed -i "s|http://archive.ubuntu.com/ubuntu|${APT_MIRROR_BASE}/ubuntu|g; \
+                    s|http://security.ubuntu.com/ubuntu|${APT_MIRROR_BASE}/ubuntu|g; \
+                    s|http://ports.ubuntu.com/ubuntu-ports|${APT_MIRROR_BASE}/ubuntu-ports|g" "${list}"; \
+        done; \
+    fi
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         autoconf \

@@ -93,7 +93,6 @@ CUBEVSMAPDUMP_BIN_OVERRIDE="${ONE_CLICK_CUBEVSMAPDUMP_BIN:-}"
 VOLUME_S3_BIN_OVERRIDE="${ONE_CLICK_VOLUME_S3_BIN:-}"
 S3LVOL_DIR="${ONE_CLICK_S3LVOL_DIR:-}"
 CUBESTORCLI_BIN_OVERRIDE="${ONE_CLICK_CUBESTORCLI_BIN:-}"
-
 go_version_ldflags() {
   local version_pkg="$1"
   printf -- "-s -w -X '%s.Version=%s' -X '%s.Commit=%s' -X '%s.BuildTime=%s'" \
@@ -846,6 +845,7 @@ chmod +x "${PACKAGE_ROOT}/CubeMaster/docker-install-volume-deps.sh"
 # the extracted sandbox-package without the full source tree.
 copy_dir_contents "${SCRIPT_DIR}/CubeTemplateCenter" "${PACKAGE_ROOT}/CubeTemplateCenter"
 copy_file "${CORE_BIN_DIR}/templatecenter" "${PACKAGE_ROOT}/CubeTemplateCenter/bin/templatecenter"
+package_erofs_utils "${PACKAGE_ROOT}/CubeTemplateCenter/bin" "${ROOT_DIR}/docker/Dockerfile.builder"
 # The repo-root CubeTemplateCenter/conf.yaml is the Helm template (its db/redis/
 # port fields are {{ }} placeholders that are never rendered on a bare host), so
 # ship the single-node template, which install.sh resolves the same way it does

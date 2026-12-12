@@ -4066,3 +4066,88 @@ EOF
     die "ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR or ONE_CLICK_CONTROL_PLANE_IP is required for CubeOps registration"
   fi
 }
+
+# package_erofs_utils installs mkfs.erofs and fsck.erofs into the
+# TemplateCenter bin dir dest: layered EROFS template builds need exactly the
+# pinned erofs-utils release (the EROFS_UTILS_VERSION of builder_dockerfile),
+# built static so it runs on any host.
+#
+# - ONE_CLICK_MKFS_EROFS_BIN (and ONE_CLICK_FSCK_EROFS_BIN, which defaults to
+#   fsck.erofs next to it) name the binaries explicitly; the builder wrapper
+#   hands over the builder image's copies this way. A wrong version or a
+#   dynamically linked binary then fails the packaging.
+# - Otherwise a Linux host's own mkfs.erofs (CUBE_TEMPLATE_CENTER_MKFS_EROFS,
+#   else PATH) is shipped when it is the pinned static release. Anything else,
+#   such as a distribution's erofs-utils, is only warned about: the package
+#   ships none, and its TemplateCenter builds ext4 rootfs only.
+package_erofs_utils() {
+  local dest="$1" builder_dockerfile="$2"
+  local want mkfs fsck problem explicit=0
+  want="$(sed -n 's/^ARG EROFS_UTILS_VERSION=//p' "${builder_dockerfile}" | head -n 1)"
+  if [[ -n "${ONE_CLICK_MKFS_EROFS_BIN:-}" ]]; then
+    explicit=1
+    mkfs="${ONE_CLICK_MKFS_EROFS_BIN:-}"
+  else
+    if [[ "$(uname -s)" != "Linux" ]]; then
+      log "warning: not shipping mkfs.erofs: a $(uname -s) host has none for the package (set ONE_CLICK_MKFS_EROFS_BIN); the package's TemplateCenter will build ext4 rootfs only"
+      return 0
+    fi
+    mkfs="${CUBE_TEMPLATE_CENTER_MKFS_EROFS:-$(command -v mkfs.erofs || true)}"
+    if [[ -z "${mkfs}" ]]; then
+      log "warning: no mkfs.erofs found (set ONE_CLICK_MKFS_EROFS_BIN); the package's TemplateCenter will build ext4 rootfs only"
+      return 0
+    fi
+  fi
+  fsck="${ONE_CLICK_FSCK_EROFS_BIN:-$(dirname "${mkfs}")/fsck.erofs}"
+
+  problem="$(erofs_tool_problem "${mkfs}" mkfs.erofs "${want}")"
+  if [[ -n "${problem}" ]]; then
+    if [[ "${explicit}" == "1" ]]; then
+      die "ONE_CLICK_MKFS_EROFS_BIN: ${problem}"
+    fi
+    log "warning: not shipping mkfs.erofs: ${problem}; the package's TemplateCenter will build ext4 rootfs only (set ONE_CLICK_MKFS_EROFS_BIN to a static mkfs.erofs ${want})"
+    return 0
+  fi
+  copy_file "${mkfs}" "${dest}/mkfs.erofs"
+  chmod 0755 "${dest}/mkfs.erofs"
+
+  # fsck.erofs is only for diagnosing artifacts: a missing or unusable one
+  # fails the packaging only when it was named explicitly.
+  problem="$(erofs_tool_problem "${fsck}" fsck.erofs "${want}")"
+  if [[ -n "${problem}" ]]; then
+    if [[ -n "${ONE_CLICK_FSCK_EROFS_BIN:-}" ]]; then
+      die "ONE_CLICK_FSCK_EROFS_BIN: ${problem}"
+    fi
+    log "warning: not shipping fsck.erofs: ${problem}"
+    return 0
+  fi
+  copy_file "${fsck}" "${dest}/fsck.erofs"
+  chmod 0755 "${dest}/fsck.erofs"
+}
+
+# erofs_tool_problem prints why tool cannot be shipped as the pinned static
+# "<name> (erofs-utils) <want>", or nothing when it can. A non-Linux host
+# cannot run the Linux binaries it is handed, so it only checks that they
+# exist; the builder image checked them when it built them.
+erofs_tool_problem() {
+  local tool="$1" name="$2" want="$3" got linkage
+  if [[ ! -f "${tool}" || ! -x "${tool}" ]]; then
+    printf '%s is not an executable file' "${tool}"
+    return 0
+  fi
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    return 0
+  fi
+  got="$("${tool}" --version 2>/dev/null | head -n 1 || true)"
+  if [[ "${got}" != "${name} (erofs-utils) ${want}" ]]; then
+    printf "%s reports '%s', the package needs %s (erofs-utils) %s" "${tool}" "${got}" "${name}" "${want}"
+    return 0
+  fi
+  if command -v ldd >/dev/null 2>&1; then
+    linkage="$(ldd "${tool}" 2>&1 || true)"
+    case "${linkage}" in
+      *"not a dynamic executable"*|*"statically linked"*) ;;
+      *) printf '%s is not statically linked' "${tool}" ;;
+    esac
+  fi
+}

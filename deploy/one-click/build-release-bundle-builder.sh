@@ -85,7 +85,22 @@ rm -f \
   "${PREBUILT_DIR}/cube-init" \
   "${PREBUILT_DIR}/containerd-shim-cube-rs" \
   "${PREBUILT_DIR}/cube-runtime" \
-  "${PREBUILT_DIR}/cubestorcli"
+  "${PREBUILT_DIR}/cubestorcli" \
+  "${PREBUILT_DIR}/mkfs.erofs" \
+  "${PREBUILT_DIR}/fsck.erofs"
+
+# Layered EROFS template builds need the pinned, static mkfs.erofs next to
+# templatecenter. The builder image carries it for its own architecture (see
+# the erofs-utils stage of docker/Dockerfile.builder), which is the
+# architecture this bundle is built for.
+erofs_bin_dir="$(dirname "${CUBE_TEMPLATE_CENTER_MKFS_EROFS:-/usr/local/bin/mkfs.erofs}")"
+for tool in mkfs.erofs fsck.erofs; do
+  if [[ ! -x "${erofs_bin_dir}/${tool}" ]]; then
+    echo "[one-click] ${erofs_bin_dir}/${tool} is missing from the builder image; rebuild it with make builder-image" >&2
+    exit 1
+  fi
+  install -m 0755 "${erofs_bin_dir}/${tool}" "${PREBUILT_DIR}/${tool}"
+done
 
 # Component builds are split into independent tracks that run concurrently.
 # Cross-step dependencies that must be serialized:
@@ -509,7 +524,9 @@ for artifact in \
   cube-init \
   containerd-shim-cube-rs \
   cube-runtime \
-  cubestorcli
+  cubestorcli \
+  mkfs.erofs \
+  fsck.erofs
 do
   ensure_file "${PREBUILT_DIR}/${artifact}"
 done
@@ -537,4 +554,6 @@ ONE_CLICK_CUBE_RUNTIME_BIN="${PREBUILT_DIR}/cube-runtime" \
 ONE_CLICK_VOLUME_S3_BIN="${PREBUILT_DIR}/cube-volume-s3" \
 ONE_CLICK_S3LVOL_DIR="${PREBUILT_DIR}/s3lvol" \
 ONE_CLICK_CUBESTORCLI_BIN="${PREBUILT_DIR}/cubestorcli" \
+ONE_CLICK_MKFS_EROFS_BIN="${PREBUILT_DIR}/mkfs.erofs" \
+ONE_CLICK_FSCK_EROFS_BIN="${PREBUILT_DIR}/fsck.erofs" \
   "${SCRIPT_DIR}/build-release-bundle.sh" "$@"
