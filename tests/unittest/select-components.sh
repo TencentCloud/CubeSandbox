@@ -228,7 +228,9 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 	CubeEgress/*)
 		add_component "cubeegress"
 		;;
-	tests/perf/*)
+	tests/perf/*|examples/cube-bench/*|scripts/cow_pages.py|scripts/test_cow_pages.py|scripts/source-training/*|\
+	deploy/one-click/install.sh|deploy/one-click/build-release-bundle*.sh|\
+	deploy/one-click/scripts/one-click/configure-source-training.sh|deploy/one-click/tests/test_source_training_install.sh)
 		add_component "cubebench"
 		;;
 	esac

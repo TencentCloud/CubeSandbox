@@ -123,3 +123,17 @@ subcommands selects how guest RAM is captured. The other snapshot artifacts
   also degrades subsequent snapshots to `incremental` for the rest of the
   VM's lifetime, with a warning log.
 
+### Preparing pages selected by a training profile
+
+With an enabled training profile, restore prepares private copies of the
+selected pages before starting the vCPUs. On a single snapshot-backed
+mapping with 4 KiB host pages, the VMM samples the current thread's major
+fault count across its first 32 successful `MADV_POPULATE_WRITE` ranges.
+If that count increases, it prepares the remaining isolated pages by reading
+and writing back one byte with the same value. Contiguous pages still use
+a single advice call per range. Unavailable or incomplete samples, larger
+host pages and multiple guest mappings keep the usual advice path.
+
+The `COW_PREPARE` log records `prefix_majflt` and `singleton_touches`.
+A prefix value of `-1` means that no sample was available. Major faults can
+also occur when the snapshot data is cold.

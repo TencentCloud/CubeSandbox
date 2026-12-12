@@ -72,6 +72,7 @@ mod clone3;
 pub mod config;
 #[cfg(feature = "guest_debug")]
 mod coredump;
+mod cow_pages;
 pub mod cpu;
 pub mod device_manager;
 pub mod device_tree;
@@ -2095,6 +2096,19 @@ impl Vmm {
                                         .map_err(ApiError::VmReboot)
                                         .map(|_| ApiResponsePayload::Empty);
 
+                                    res_sender.send(response).map_err(Error::ApiResponseSend)?;
+                                }
+                                ApiRequest::TrainingPagemap => {
+                                    let response = self
+                                        .vm
+                                        .as_ref()
+                                        .ok_or(VmError::VmNotCreated)
+                                        .and_then(|vm| {
+                                            vm.sample_training_pagemap()
+                                                .map_err(VmError::TrainingPagemap)
+                                        })
+                                        .map(ApiResponsePayload::TrainingPagemap)
+                                        .map_err(ApiError::VmInfo);
                                     res_sender.send(response).map_err(Error::ApiResponseSend)?;
                                 }
                                 ApiRequest::VmInfo => {

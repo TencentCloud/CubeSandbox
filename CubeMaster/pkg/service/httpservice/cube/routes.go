@@ -40,6 +40,10 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	g.GET(SandboxLogsAction, handleSandboxLogsAction)
 	g.POST(SandboxLogsAction, handleSandboxLogsAction)
 
+	// Optional source training uses the same source catalog and node routing.
+	g.POST("/source-training", handleSourceTraining)
+	g.GET("/source-training", handleSourceTraining)
+
 	// Image
 	g.POST(ImageAction, createImageGinHandler)
 	g.DELETE(ImageAction, deleteImageGinHandler)

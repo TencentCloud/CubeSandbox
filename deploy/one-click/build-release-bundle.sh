@@ -82,6 +82,7 @@ VOLUME_S3_BUILD_MODE="${ONE_CLICK_VOLUME_S3_BUILD_MODE:-local}"
 
 CUBEMASTER_BIN_OVERRIDE="${ONE_CLICK_CUBEMASTER_BIN:-}"
 CUBEMASTERCLI_BIN_OVERRIDE="${ONE_CLICK_CUBEMASTERCLI_BIN:-}"
+CUBE_BENCH_BIN_OVERRIDE="${ONE_CLICK_CUBE_BENCH_BIN:-}"
 TEMPLATECENTER_BIN_OVERRIDE="${ONE_CLICK_TEMPLATECENTER_BIN:-}"
 CUBELET_BIN_OVERRIDE="${ONE_CLICK_CUBELET_BIN:-}"
 CUBECLI_BIN_OVERRIDE="${ONE_CLICK_CUBECLI_BIN:-}"
@@ -723,6 +724,10 @@ build_or_copy_go_binary \
   "cubemastercli" "${CUBEMASTERCLI_BIN_OVERRIDE}" \
   "${ROOT_DIR}/CubeMaster" "${CUBEMASTER_BUILD_MODE}" \
   "${CORE_BIN_DIR}/cubemastercli" ./cmd/cubemastercli "${CUBEMASTER_VERSION_PKG}"
+build_or_copy_go_binary \
+  "cube-bench" "${CUBE_BENCH_BIN_OVERRIDE}" \
+  "${ROOT_DIR}/examples/cube-bench" "${CUBEMASTER_BUILD_MODE}" \
+  "${CORE_BIN_DIR}/cube-bench" . "" "static_linux"
 # Separate module, but its ldflags target CubeMaster's version package because
 # that is what its go.mod pulls in for version reporting.
 build_or_copy_go_binary \
@@ -854,6 +859,14 @@ copy_file "${ROOT_DIR}/configs/single-node/templatecenter.yaml" "${PACKAGE_ROOT}
 
 copy_file "${CORE_BIN_DIR}/cubelet" "${PACKAGE_ROOT}/Cubelet/bin/cubelet"
 copy_file "${CORE_BIN_DIR}/cubecli" "${PACKAGE_ROOT}/Cubelet/bin/cubecli"
+# Keep the optional trainer self-contained; no SDK install or training runs here.
+for source in source_training.py train.py training_decode.py training_profile.py training_probes.py compare_pagemap.py; do
+  copy_file "${ROOT_DIR}/scripts/source-training/${source}" \
+    "${PACKAGE_ROOT}/source-training/scripts/source-training/${source}"
+done
+copy_file "${ROOT_DIR}/scripts/cow_pages.py" "${PACKAGE_ROOT}/source-training/scripts/cow_pages.py"
+copy_file "${CORE_BIN_DIR}/cube-bench" "${PACKAGE_ROOT}/source-training/bin/cube-bench"
+copy_file "${CORE_BIN_DIR}/cubemastercli" "${PACKAGE_ROOT}/source-training/bin/cubemastercli"
 if [[ -f "${ROOT_DIR}/Cubelet/contrib/nicl" ]]; then
   copy_file "${ROOT_DIR}/Cubelet/contrib/nicl" "${PACKAGE_ROOT}/Cubelet/bin/nicl"
   chmod +x "${PACKAGE_ROOT}/Cubelet/bin/nicl"

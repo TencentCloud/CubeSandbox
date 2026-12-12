@@ -261,12 +261,21 @@ pub struct VmSendMigrationData {
     pub local: bool,
 }
 
+pub struct TrainingPagemapSample {
+    pub host_page_size: u64,
+    pub scan_us: u64,
+    pub scanned_pages: u64,
+    pub swapped_pages: u64,
+    pub ranges: vm_migration::protocol::MemoryRangeTable,
+}
+
 pub enum ApiResponsePayload {
     /// No data is sent on the channel.
     Empty,
 
     /// Virtual machine information
     VmInfo(VmInfo),
+    TrainingPagemap(TrainingPagemapSample),
 
     /// Vmm ping response
     VmmPing(VmmPingResponse),
@@ -303,6 +312,7 @@ pub enum ApiRequest {
 
     /// Request the VM information.
     VmInfo,
+    TrainingPagemap,
 
     /// Request the VMM API server status
     VmmPing,
