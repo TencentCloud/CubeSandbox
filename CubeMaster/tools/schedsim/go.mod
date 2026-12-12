@@ -61,6 +61,7 @@ require (
 	github.com/sethvargo/go-retry v0.3.0 // indirect
 	github.com/smallnest/weighted v0.0.0-20230419055410-36b780e40a7a // indirect
 	github.com/tencentcloud/CubeSandbox/pkgs/cubedb v0.0.0-00010101000000-000000000000 // indirect
+	github.com/tencentcloud/CubeSandbox/pkgs/internalauth v0.0.0 // indirect
 	github.com/tencentcloud/CubeSandbox/pkgs/proto v0.0.0 // indirect
 	github.com/tencentcloud/CubeSandbox/pkgs/redisx v0.0.0 // indirect
 	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect
@@ -119,3 +120,5 @@ replace github.com/tencentcloud/CubeSandbox/pkgs/redisx => ../../../pkgs/redisx
 replace github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart => ../../../pkgs/sandboxrestart
 
 replace github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode => ../../../pkgs/snapshotmode
+
+replace github.com/tencentcloud/CubeSandbox/pkgs/internalauth => ../../../pkgs/internalauth

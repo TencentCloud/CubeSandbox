@@ -27,5 +27,9 @@
 !pkgs/sandboxrestart/**
 !pkgs/redisx
 !pkgs/redisx/**
+!pkgs/snapshotmode
+!pkgs/snapshotmode/**
+!pkgs/internalauth
+!pkgs/internalauth/**
 !pkgs/kernelcmdline
 !pkgs/kernelcmdline/**

@@ -45,6 +45,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/resourcemetrics"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 	"google.golang.org/grpc"
 
 	containerdserver "github.com/containerd/containerd/v2/cmd/containerd/server"
@@ -145,7 +146,7 @@ func New(ctx context.Context, config *srvconfig.Config) (*Server, error) {
 
 	s := &Server{
 		Server:            baseServer,
-		tcpServer:         grpc.NewServer(),
+		tcpServer:         grpc.NewServer(tcpAuthOptions(internalauth.FromEnv(internalauth.EnvNodeToken))...),
 		tapProvider:       new(tapProvider),
 		httpHandlers:      make(map[string]http.Handler),
 		config:            config,

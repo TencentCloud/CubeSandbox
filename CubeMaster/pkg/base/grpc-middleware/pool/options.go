@@ -8,6 +8,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 	"google.golang.org/grpc"
 )
 
@@ -74,15 +75,20 @@ func Dial(ua, address string) (*grpc.ClientConn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), DialTimeout)
 	defer cancel()
 
-	return grpc.DialContext(ctx, address, grpc.WithInsecure(), grpc.WithBlock(),
+	opts := []grpc.DialOption{
+		grpc.WithInsecure(),
+		grpc.WithBlock(),
 		grpc.WithBackoffMaxDelay(BackoffMaxDelay),
 		grpc.WithInitialWindowSize(InitialWindowSize),
 		grpc.WithInitialConnWindowSize(InitialConnWindowSize),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(MaxSendMsgSize)),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxRecvMsgSize)),
-		grpc.WithUserAgent("cubemaster-"+ua),
-	)
-
+		grpc.WithUserAgent("cubemaster-" + ua),
+	}
+	if tok := internalauth.TokenFromEnv(internalauth.EnvNodeToken); tok != "" {
+		opts = append(opts, grpc.WithPerRPCCredentials(internalauth.BearerCredentials(tok)))
+	}
+	return grpc.DialContext(ctx, address, opts...)
 }
 
 func DialTest(address string) (*grpc.ClientConn, error) {

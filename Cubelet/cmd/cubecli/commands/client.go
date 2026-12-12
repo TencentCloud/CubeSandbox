@@ -36,6 +36,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/platforms"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 	"github.com/urfave/cli/v2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
@@ -76,15 +77,6 @@ func AppContext(context *cli.Context) (gocontext.Context, gocontext.CancelFunc) 
 func NewGrpcConn(context *cli.Context) (*grpc.ClientConn, gocontext.Context, gocontext.CancelFunc, error) {
 	conTimeout := context.Duration("connect-timeout")
 
-	address := context.String("address")
-	if address == "" {
-		address = context.String("tcpaddress")
-		if address == "" {
-			return nil, nil, nil, fmt.Errorf("address is not set")
-		}
-	} else {
-		address = dialer.DialAddress(address)
-	}
 	backoffConfig := backoff.DefaultConfig
 	backoffConfig.MaxDelay = 10 * time.Second
 	connParams := grpc.ConnectParams{
@@ -94,8 +86,20 @@ func NewGrpcConn(context *cli.Context) (*grpc.ClientConn, gocontext.Context, goc
 	gopts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithConnectParams(connParams),
-		grpc.WithContextDialer(dialer.ContextDialer),
 		grpc.WithUserAgent(constants.UserAgentCubecli),
+	}
+	address := context.String("address")
+	if address != "" {
+		address = dialer.DialAddress(address)
+		gopts = append(gopts, grpc.WithContextDialer(dialer.ContextDialer))
+	} else {
+		address = context.String("tcpaddress")
+		if address == "" {
+			return nil, nil, nil, fmt.Errorf("address is not set")
+		}
+		if tok := internalauth.TokenFromEnv(internalauth.EnvNodeToken); tok != "" {
+			gopts = append(gopts, grpc.WithPerRPCCredentials(internalauth.BearerCredentials(tok)))
+		}
 	}
 
 	gopts = append(gopts, grpc.WithDefaultCallOptions(

@@ -35,6 +35,7 @@ require (
 	github.com/tencentcloud/CubeSandbox/pkgs/CubeLog v0.1.1-0.20260113105508-a996703fa42f
 	github.com/tencentcloud/CubeSandbox/pkgs/blobstore v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/cubedb v0.0.0-00010101000000-000000000000
+	github.com/tencentcloud/CubeSandbox/pkgs/internalauth v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/proto v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/redisx v0.0.0
@@ -215,3 +216,5 @@ replace github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart => ../pkgs/sandb
 replace github.com/tencentcloud/CubeSandbox/pkgs/redisx => ../pkgs/redisx
 
 replace github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode => ../pkgs/snapshotmode
+
+replace github.com/tencentcloud/CubeSandbox/pkgs/internalauth => ../pkgs/internalauth
