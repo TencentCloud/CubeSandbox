@@ -253,6 +253,17 @@ type RemoteBuildContinuation struct {
 
 type remoteArtifactRegistrar func(context.Context, *types.CreateTemplateFromImageReq, *RemoteBuildResult) (*models.RootfsArtifact, *types.CreateCubeSandboxReq, bool, error)
 
+// A stale replay must neither fail a job already claimed for distribution
+// nor announce a failure unless it won the BUILT to FAILED transition.
+func failTemplateImageJobIfBuilt(ctx context.Context, jobID string, values map[string]any) (bool, error) {
+	values["status"] = JobStatusFailed
+	failed, err := updateTemplateImageJobIfBuilt(ctx, jobID, values)
+	if failed {
+		PublishTemplateBuildFailedForJob(ctx, jobID)
+	}
+	return failed, err
+}
+
 // prepareTemplateImageJobAfterRemoteBuild validates the durable BUILT job,
 // registers (or adopts) its artifact, and advances the job to DISTRIBUTING.
 // It intentionally stops before any cross-node work so the callback path can
@@ -265,7 +276,7 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 		return nil, fmt.Errorf("remote build result is nil")
 	}
 	if err := result.Validate(); err != nil {
-		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
+		_, _ = failTemplateImageJobIfBuilt(ctx, jobID, map[string]any{
 			"phase":         JobPhaseBuildingExt4,
 			"progress":      100,
 			"error_message": err.Error(),
@@ -297,7 +308,7 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 	req, err := unmarshalTemplateImageJobRequest(job.RequestJSON)
 	if err != nil {
 		failErr := fmt.Errorf("decode job request snapshot: %w", err)
-		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
+		_, _ = failTemplateImageJobIfBuilt(ctx, jobID, map[string]any{
 			"phase":         JobPhaseCreatingTemplate,
 			"progress":      100,
 			"error_message": failErr.Error(),
@@ -307,7 +318,7 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 	if decodedID := strings.TrimSpace(req.TemplateID); decodedID != strings.TrimSpace(job.TemplateID) {
 		failErr := fmt.Errorf("decoded request template_id %q does not match job %s template_id %q; refusing to resume to avoid orphaning the template", decodedID, jobID, job.TemplateID)
 		log.G(ctx).Errorf("%v", failErr)
-		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
+		_, _ = failTemplateImageJobIfBuilt(ctx, jobID, map[string]any{
 			"phase":         JobPhaseCreatingTemplate,
 			"progress":      100,
 			"error_message": failErr.Error(),
@@ -330,16 +341,22 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 	artifact, generatedReq, adopted, err := register(registerCtx, req, result)
 	endRegister(err)
 	if err != nil {
-		if leaveBuiltOnRegisterError || errors.Is(err, errArtifactRegisterRetryable) {
-			// The live callback returns 500 so TC retries while retaining the
-			// build lock. Reconcile-time contention likewise leaves the durable
-			// BUILT report available for the next pass.
+		retryable := errors.Is(err, errArtifactRegisterRetryable)
+		if retryable {
+			// Keep TC's report intact. Refresh updated_at on every deferral so
+			// a busy fingerprint yields its place in the next bounded sweep.
+			if _, markErr := updateTemplateImageJobIfBuilt(ctx, jobID, map[string]any{"phase": JobPhaseRegistering}); markErr != nil {
+				logger.Errorf("record deferred artifact registration: %v", markErr)
+			}
+		}
+		if leaveBuiltOnRegisterError || retryable {
+			// The live callback still returns 500 so TC retries under its build lock.
 			logger.Warnf("resume step 1/3 deferred: %v", err)
 			return nil, err
 		}
 		failErr := fmt.Errorf("register remote artifact: %w", err)
 		logger.Errorf("%v", failErr)
-		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
+		_, _ = failTemplateImageJobIfBuilt(ctx, jobID, map[string]any{
 			"phase":           JobPhaseBuildingExt4,
 			"artifact_id":     result.ArtifactID,
 			"artifact_status": ArtifactStatusFailed,
@@ -431,8 +448,7 @@ func ContinueTemplateImageJobAfterRemoteBuild(ctx context.Context, continuation 
 //  7. write the job's terminal status
 //
 // It is invoked by the BUILT-job reconciler after the live callback path was
-// interrupted. Errors are reported into the job row, so the caller only needs
-// to log them.
+// interrupted or registration was deferred. Retryable errors keep the job BUILT.
 func ResumeTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, result *RemoteBuildResult) error {
 	// Logged unconditionally and BEFORE any early return: a resume that bails
 	// out at the guards below used to produce no trace at all, which is
