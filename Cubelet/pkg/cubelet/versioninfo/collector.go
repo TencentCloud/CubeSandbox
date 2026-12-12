@@ -311,6 +311,14 @@ func (c *Collector) CollectReport() CollectReport {
 	return report
 }
 
+// ActiveKernel returns the active guest kernel variant (bm or pvm) and the
+// sha256 of its vmlinux; see activeKernelDigestLocked.
+func (c *Collector) ActiveKernel() (variant, digest string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.activeKernelDigestLocked()
+}
+
 // activeKernelDigestLocked returns the active guest kernel variant (bm or
 // pvm) and the sha256 of its vmlinux, from the same sources the kernel
 // version is reported from: cube-kernel-scf/version.json, else the release

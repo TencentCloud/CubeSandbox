@@ -6,12 +6,15 @@ package versioninfo
 
 import (
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/pmem"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/reflink"
 )
@@ -70,8 +73,17 @@ var EROFSDAXKernels = map[string]string{
 //     which composing an EROFS image requires;
 //   - the node is amd64, the only verified architecture, or arm64 with
 //     AllowARM64;
-//   - the active guest kernel (bm or pvm) is in EROFSDAXKernels or in
-//     ExtraKernels.
+//   - the node has a verified guest kernel: the active kernel (bm or pvm),
+//     identified by the full sha256 of its vmlinux, is verified, OR the
+//     component inventory holds a verified kernel. Either one is enough,
+//     because a template runs the kernel it is bound to.
+//
+// A kernel is verified when it is in EROFSDAXKernels (or Kernels) or in
+// ExtraKernels. Inventory kernels, and the kernel a template is bound to, are
+// named by their inventory key sha256-<first 12 hex digits of the vmlinux
+// digest>, the identity component multiversion pins kernels by; they are
+// matched on those 12 hex digits (KernelKeyVerified). The probe also gates
+// each sandbox: see KernelDigestVerified and KernelKeyVerified.
 //
 // Otherwise only ext4 is reported, and the reason is logged when it changes.
 type RootfsFormatProbe struct {
@@ -89,6 +101,10 @@ type RootfsFormatProbe struct {
 	ExtraKernels map[string]string
 	// AllowARM64 lets an arm64 node report erofs (EnvAllowARM64).
 	AllowARM64 bool
+	// InventoryKernelKeys lists the inventory keys of the kernels in the
+	// node's component inventory that have a vmlinux; nil scans
+	// templatetypes.DefaultVersionedBaseDir.
+	InventoryKernelKeys func() []string
 	// ReflinkInterval is how long a reflink probe result is reused; 0 probes
 	// on every collection.
 	ReflinkInterval time.Duration
@@ -215,24 +231,18 @@ func (p *RootfsFormatProbe) erofsBlockedLocked(kernelVariant, kernelDigest strin
 	default:
 		return "architecture " + arch + " is not verified for EROFS with DAX (only " + erofsArch + ")"
 	}
-	kernels := p.Kernels
-	if kernels == nil {
-		kernels = EROFSDAXKernels
-	}
 	digest := strings.ToLower(strings.TrimSpace(kernelDigest))
-	if digest == "" {
-		return "the active guest kernel cannot be identified"
-	}
-	_, listed := kernels[digest]
-	if !listed {
-		_, listed = p.ExtraKernels[digest]
-	}
-	if !listed {
-		variant := kernelVariant
-		if variant == "" {
-			variant = "unknown variant"
+	if !p.digestVerifiedLocked(digest) && p.verifiedInventoryKernelLocked() == "" {
+		active := "cannot be identified"
+		if digest != "" {
+			variant := kernelVariant
+			if variant == "" {
+				variant = "unknown variant"
+			}
+			active = digest + " (" + variant + ") is not verified"
 		}
-		return "the active guest kernel " + digest + " (" + variant + ") is not verified for EROFS with DAX"
+		return "no guest kernel verified for EROFS with DAX: the active kernel " + active +
+			", and the component inventory holds no verified kernel"
 	}
 	dir := ""
 	if p.TemplateDir != nil {
@@ -246,6 +256,126 @@ func (p *RootfsFormatProbe) erofsBlockedLocked(kernelVariant, kernelDigest strin
 	}
 	return ""
 }
+
+// KernelDigestVerified reports whether digest, the sha256:<hex> of a vmlinux,
+// is a verified kernel.
+func (p *RootfsFormatProbe) KernelDigestVerified(digest string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.digestVerifiedLocked(strings.ToLower(strings.TrimSpace(digest)))
+}
+
+// KernelKeyVerified reports whether an inventory key, sha256-<first 12 hex
+// digits of a vmlinux digest>, names a verified kernel. Only those 12 hex
+// digits are compared: the key is all a template's kernel binding carries,
+// and the verified list is a handful of kernels.
+func (p *RootfsFormatProbe) KernelKeyVerified(key string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.keyVerifiedLocked(strings.TrimSpace(key))
+}
+
+func (p *RootfsFormatProbe) verifiedDigestsLocked() []string {
+	kernels := p.Kernels
+	if kernels == nil {
+		kernels = EROFSDAXKernels
+	}
+	out := make([]string, 0, len(kernels)+len(p.ExtraKernels))
+	for d := range kernels {
+		out = append(out, d)
+	}
+	for d := range p.ExtraKernels {
+		out = append(out, d)
+	}
+	return out
+}
+
+func (p *RootfsFormatProbe) digestVerifiedLocked(digest string) bool {
+	if digest == "" {
+		return false
+	}
+	for _, d := range p.verifiedDigestsLocked() {
+		if d == digest {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *RootfsFormatProbe) keyVerifiedLocked(key string) bool {
+	if key == "" {
+		return false
+	}
+	for _, d := range p.verifiedDigestsLocked() {
+		if templatetypes.InventoryKeyFromContentDigest(d) == key {
+			return true
+		}
+	}
+	return false
+}
+
+// verifiedInventoryKernelLocked returns the key of a verified kernel in the
+// component inventory, or "".
+func (p *RootfsFormatProbe) verifiedInventoryKernelLocked() string {
+	list := p.InventoryKernelKeys
+	if list == nil {
+		list = func() []string { return InventoryKernelKeys(templatetypes.DefaultVersionedBaseDir) }
+	}
+	for _, key := range list() {
+		if p.keyVerifiedLocked(key) {
+			return key
+		}
+	}
+	return ""
+}
+
+// InventoryKernelKeys lists the inventory keys of the kernels under
+// <baseDir>/cube-kernel-scf whose directory holds a vmlinux, the file a
+// template bound to the kernel boots.
+func InventoryKernelKeys(baseDir string) []string {
+	dir := filepath.Join(baseDir, templatetypes.CubeComponentCubeKernel)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var keys []string
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		key := templatetypes.InventoryVersionKey(e.Name())
+		if key == "" {
+			continue
+		}
+		st, err := os.Stat(filepath.Join(dir, e.Name(), templatetypes.RelativePathCubeKernel))
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+var (
+	nodeProbeOnce sync.Once
+	nodeProbe     *RootfsFormatProbe
+)
+
+// NodeRootfsFormatProbe returns the node's probe, shared by the register and
+// heartbeat report and by the per-sandbox kernel gate at Create: the cubebox
+// template image directory, operator settings from the environment.
+func NodeRootfsFormatProbe() *RootfsFormatProbe {
+	nodeProbeOnce.Do(func() {
+		nodeProbe = NewRootfsFormatProbe(func() string {
+			return pmem.GetPmemBasePath(cubeboxInstanceType)
+		})
+	})
+	return nodeProbe
+}
+
+// cubeboxInstanceType is the instance type whose template images are pmem
+// rootfs artifacts.
+const cubeboxInstanceType = "cubebox"
 
 func (p *RootfsFormatProbe) reflinkLocked(dir string) error {
 	now := time.Now()
