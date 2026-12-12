@@ -18,6 +18,7 @@ require (
 	github.com/tencentcloud/CubeSandbox/pkgs/blobstore v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/cubedb v0.1.0
 	github.com/tencentcloud/CubeSandbox/pkgs/globalegress v0.0.0
+	github.com/tencentcloud/CubeSandbox/pkgs/internalauth v0.0.0
 	github.com/urfave/cli v1.22.15
 	golang.org/x/crypto v0.55.0
 	gorm.io/gorm v1.25.10
@@ -129,3 +130,5 @@ replace github.com/tencentcloud/CubeSandbox/pkgs/cubedb => ../pkgs/cubedb
 replace github.com/tencentcloud/CubeSandbox/pkgs/redisx => ../pkgs/redisx
 
 replace github.com/tencentcloud/CubeSandbox/pkgs/globalegress => ../pkgs/globalegress
+
+replace github.com/tencentcloud/CubeSandbox/pkgs/internalauth => ../pkgs/internalauth

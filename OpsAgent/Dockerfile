@@ -17,6 +17,7 @@ WORKDIR /build/OpsAgent
 COPY OpsAgent/go.mod OpsAgent/go.sum ./
 COPY pkgs/CubeLog /build/pkgs/CubeLog
 COPY pkgs/globalegress /build/pkgs/globalegress
+COPY pkgs/internalauth /build/pkgs/internalauth
 RUN go mod download
 
 COPY OpsAgent/ ./

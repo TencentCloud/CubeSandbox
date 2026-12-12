@@ -12,3 +12,5 @@
 !pkgs/CubeLog/**
 !pkgs/globalegress
 !pkgs/globalegress/**
+!pkgs/internalauth
+!pkgs/internalauth/**
