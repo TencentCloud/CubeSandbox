@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
+set +x # Never trace the shared credential file.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=./lib/common.sh
-source "${SCRIPT_DIR}/lib/common.sh"
 
 usage() {
   cat <<'EOF'
 Usage:
   sudo ./deploy-manual.sh /path/to/cube-manual-update-*.tar.gz
+
+Copy the tarball, deploy-manual.sh, lib/ and scripts/ from the same manual
+release, preserving lib/common.sh and scripts/common/validation.sh beside the script.
 
 Environment overrides:
   ONE_CLICK_RUNTIME_DIR      Runtime dir, default: /var/run/cube-sandbox-one-click
@@ -22,6 +24,9 @@ Behavior:
   - extract package and replace binaries
   - restart local systemd-managed core services
   - run quickcheck and print key status
+
+For core binary updates only. Use install.sh for an internal-auth migration:
+this package does not update CubeAPI, CubeProxy, OpsAgent or runtime scripts.
 EOF
 }
 
@@ -61,6 +66,7 @@ restart_core_services() {
     )
   else
     units=(
+      cube-sandbox-cubeops.service
       cube-sandbox-cubemaster.service
       cube-sandbox-cube-api.service
       cube-sandbox-cubelet.service
@@ -75,11 +81,6 @@ restart_core_services() {
 }
 
 main() {
-  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-    usage
-    exit 0
-  fi
-
   require_root
   require_cmd tar
   require_cmd install
@@ -157,7 +158,8 @@ main() {
 
   if [[ "${role}" != "compute" ]]; then
     log "node metadata after restart"
-    curl -fsS http://127.0.0.1:3010/internal/v1/nodes || true
+    internal_auth_curl CUBE_CONTROL_PLANE_TOKEN -fsS \
+      http://127.0.0.1:3010/internal/v1/nodes || true
     printf '\n'
   fi
 
@@ -165,4 +167,10 @@ main() {
   log "backup dir: ${backup_dir}"
 }
 
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+# shellcheck source=./lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 main "$@"

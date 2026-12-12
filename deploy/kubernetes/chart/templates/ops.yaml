@@ -88,6 +88,9 @@ spec:
               value: {{ include "cube.boolEnvDefaultTrue" $opsS3.createBucket | quote }}
             - name: CUBE_OPS_WAREHOUSE_PRESIGN_TTL
               value: {{ ($wh.presignTTL | default "5m") | quote }}
+            {{- include "cube.internalAuthModeEnv" . | nindent 12 }}
+            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_NODE_TOKEN" "key" "cube-node-token") | nindent 12 }}
+            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
             - name: CUBE_OPS_S3_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:

@@ -269,6 +269,7 @@ test_quickcheck_reports_node_registration_failure_explicitly() {
 
   assert_contains "${path}" "failed to query CubeOps node registration for "
   assert_contains "${path}" "CubeOps node registration missing IP="
+  assert_not_contains "${path}" "CUBE_CONTROL_PLANE_TOKEN"
   assert_not_contains "${path}" "| rg -q"
 }
 
@@ -770,10 +771,42 @@ test_quickcheck_node_registration_succeeds_on_first_match() {
     MASTER_ADDR="127.0.0.1:8089"
     QUICKCHECK_READY_TIMEOUT=30
     QUICKCHECK_READY_INTERVAL=1
-    QUICKCHECK_DEADLINE=$(( $(date +%s) + 30 ))
-    curl() { printf '{"IP":"10.0.0.10"}\n'; }
+    QUICKCHECK_DEADLINE=0
+    CUBE_NODE_TOKEN=", , new ,old"
+    curl() {
+      [[ "$*" == "--config - "* && "$*" == *" http://${MASTER_ADDR}/internal/v1/nodes/10.0.0.10" ]] || return 1
+      [[ "$*" != *Authorization* && "$*" != *new* && "$*" != *old* ]] || return 1
+      [[ "$(cat)" == 'header = "Authorization: Bearer new"' ]] || return 1
+      printf '{"IP":"10.0.0.10"}\n'
+    }
     check_node_registration "10.0.0.10" "${MASTER_ADDR}"
   ) || fail "check_node_registration should succeed when IP matches on the first attempt"
+}
+
+test_internal_auth_curl() {
+  (
+    _quickcheck_source
+    curl() {
+      if [[ "$1" == --config ]]; then
+        cat
+      else
+        printf 'no header'
+      fi
+    }
+    unset CUBE_NODE_TOKEN
+    [[ "$(internal_auth_curl CUBE_NODE_TOKEN -fsS)" == 'no header' ]] || fail "unset token"
+    CUBE_NODE_TOKEN=' , a"b\c ,old'
+    local out
+    out="$( (set -x; internal_auth_curl CUBE_NODE_TOKEN -fsS) 2>"${TMP_DIR}/auth-trace" )"
+    [[ "${out}" == 'header = "Authorization: Bearer a\"b\\c"' ]] || fail "curl config escaping"
+    if grep -Eq 'Bearer|old' "${TMP_DIR}/auth-trace"; then
+      fail "credential in curl trace"
+    fi
+    CUBE_NODE_TOKEN=$'invalid\nheader'
+    if internal_auth_curl CUBE_NODE_TOKEN -fsS; then
+      fail "multiline header accepted"
+    fi
+  )
 }
 
 test_quickcheck_node_registration_response_missing_ip_field() {
@@ -1435,12 +1468,22 @@ test_node_lifecycle_credentials() (
     declare -f load_idle_role_env | sed '1s/load_idle_role_env/read_test_role/'
     printf 'load_idle_role_env() { read_test_role "$1" %q; }\n' "${dir}"
   } > "${TMP_DIR}/pid-launch/common/validation.sh"
-  start_with_pidfile cubemaster '[[ -n $CUBE_PROXY_ADMIN_TOKEN ]]'
+  export CUBE_INTERNAL_AUTH_MODE=enforce CUBE_NODE_TOKEN=worker
+  export CUBE_CONTROL_PLANE_TOKEN=new,old
+  start_with_pidfile cubemaster '[[ -n $CUBE_PROXY_ADMIN_TOKEN && $CUBE_INTERNAL_AUTH_MODE == enforce &&
+    $CUBE_NODE_TOKEN == worker && $CUBE_CONTROL_PLANE_TOKEN == new,old ]]'
   wait "$(<"${RUNTIME_DIR}/cubemaster.pid")" || fail 'pidfile Master role is incomplete'
-  CUBE_SANDBOX_NODE_ID=node-a start_with_pidfile cubelet '[[ $CUBE_SANDBOX_NODE_ID == node-a && ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
+  CUBE_SANDBOX_NODE_ID=node-a start_with_pidfile cubelet '[[ $CUBE_SANDBOX_NODE_ID == node-a &&
+    $CUBE_INTERNAL_AUTH_MODE == enforce && $CUBE_NODE_TOKEN == worker &&
+    ! ${CUBE_CONTROL_PLANE_TOKEN+x} && ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
   wait "$(<"${RUNTIME_DIR}/cubelet.pid")" || fail 'pidfile Cubelet role leaked credentials or lost node ID'
-  start_with_pidfile cube-api '[[ ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
-  wait "$(<"${RUNTIME_DIR}/cube-api.pid")" || fail 'pidfile API inherited lifecycle credentials'
+  start_with_pidfile cube-api '[[ $CUBE_CONTROL_PLANE_TOKEN == new,old && ! ${CUBE_NODE_TOKEN+x} &&
+    ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
+  wait "$(<"${RUNTIME_DIR}/cube-api.pid")" || fail 'unexpected pidfile API credentials'
+  # An empty stdin also exits successfully, so verify the command actually ran.
+  start_with_pidfile cube-egress '[[ ! ${CUBE_CONTROL_PLANE_TOKEN+x} && ! ${CUBE_NODE_TOKEN+x} ]] && echo egress-ready'
+  wait "$(<"${RUNTIME_DIR}/cube-egress.pid")" || fail 'unexpected pidfile egress credentials'
+  assert_contains "${LOG_DIR}/cube-egress.log" egress-ready
   output=$( (set -x; load_idle_role_env cubemaster "${dir}") 2>&1)
   [[ "${output}" != *"${admin}"* ]] || fail 'printed secret in shell trace'
   if output=$(reject_shared_idle_settings "${dir}/cubemaster.env" 2>&1); then fail 'accepted shared env credentials'; fi
@@ -1505,6 +1548,7 @@ test_quickcheck_container_ready_accepts_healthy_status
 test_quickcheck_budget_is_shared_across_sequential_probes
 test_quickcheck_callers_do_not_wrap_in_retry_loop
 test_quickcheck_node_registration_succeeds_on_first_match
+test_internal_auth_curl
 test_quickcheck_node_registration_response_missing_ip_field
 test_quickcheck_check_socket_retries_then_succeeds
 test_quickcheck_check_http_retries_then_succeeds

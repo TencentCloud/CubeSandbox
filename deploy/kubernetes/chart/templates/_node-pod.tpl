@@ -127,6 +127,8 @@
             - name: CUBE_CUBESTOR_VERIFY_CRC
               value: {{ ternary "true" "false" (((.Values.cubeCubestor.daemon).verifyCrc) | default false) | quote }}
             {{- end }}
+            {{- include "cube.internalAuthModeEnv" . | nindent 12 }}
+            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_NODE_TOKEN" "key" "cube-node-token") | nindent 12 }}
           ports:
             - name: cubelet-grpc
               containerPort: 9999

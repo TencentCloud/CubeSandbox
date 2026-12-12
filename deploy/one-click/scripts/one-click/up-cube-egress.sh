@@ -21,7 +21,7 @@ test -x "${SYSTEMD_SCRIPT_DIR}/cube-egress-postcheck.sh" || die "cube-egress pos
 "${SYSTEMD_SCRIPT_DIR}/cube-egress-prepare.sh"
 "${SYSTEMD_SCRIPT_DIR}/cube-egress-net-start.sh"
 
-start_with_pidfile "cube-egress" "export ONE_CLICK_RUNTIME_ENV_FILE=\"${ENV_FILE}\"; \"${CUBE_EGRESS_START_SCRIPT}\""
+start_with_pidfile "cube-egress" "export ONE_CLICK_RUNTIME_ENV_FILE=\"${ENV_FILE}\"; exec \"${CUBE_EGRESS_START_SCRIPT}\""
 
 "${SYSTEMD_SCRIPT_DIR}/cube-egress-postcheck.sh"
 log "cube-egress ready"

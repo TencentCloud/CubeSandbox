@@ -16,6 +16,23 @@ if ! type die >/dev/null 2>&1; then
   }
 fi
 
+# Pass the variable name, not its value, so xtrace and curl argv stay token-free.
+internal_auth_curl() (
+  set +x
+  local key="$1" token
+  shift
+  token="$(awk -v RS=, '{gsub(/^[[:space:]]+|[[:space:]]+$/, "")} length {print; exit}' <<< "${!key:-}")"
+  if [[ -z "${token}" ]]; then
+    curl "$@"
+    return
+  fi
+  [[ "${token}" != *$'\r'* && "${token}" != *$'\n'* ]] || return 1
+  # curl config uses double-quoted strings, even on older curl without -H @-.
+  token="${token//\\/\\\\}"
+  token="${token//\"/\\\"}"
+  curl --config - "$@" <<< "header = \"Authorization: Bearer ${token}\""
+)
+
 reject_shared_idle_settings() {
   local file="$1"
   if [[ -f "${file}" ]] && grep -Eq '^[[:blank:]]*(export[[:blank:]]+)?(CUBE_IDLE_[A-Za-z0-9_]+|CUBE_PROXY_ADMIN_TOKEN)=' "${file}"; then

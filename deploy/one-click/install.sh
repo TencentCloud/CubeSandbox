@@ -59,8 +59,10 @@ snapshot_one_click_database_intent "${ENV_FILE}"
 snapshot_one_click_observability_intent "${ENV_FILE}"
 snapshot_one_click_rcow_log_intent "${ENV_FILE}"
 snapshot_one_click_ops_ratio_intent "${ENV_FILE}"
+snapshot_one_click_auth
 if [[ -f "${ENV_FILE}" ]]; then
   load_env_file "${ENV_FILE}"
+  snapshot_one_click_auth
   # CLI flags must win over .env values: load_env_file uses `set -a; source`,
   # which would otherwise clobber the CLI-provided values set above.
   apply_cli_overrides
@@ -296,7 +298,7 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
   [[ -f "${INSTALL_PREFIX}/env.example" ]] && MERGE_OLD_BASELINE="${INSTALL_PREFIX}/env.example"
 
   # The three-way merger reads plain KEY=VALUE lines.
-  normalize_s3_addressing_env "${RUNTIME_ENV_OLD}" > "${WORK_DIR}/runtime.env"
+  normalize_one_click_env "${RUNTIME_ENV_OLD}" > "${WORK_DIR}/runtime.env"
   merge_env_three_way \
     "${SCRIPT_DIR}/env.example" \
     "${WORK_DIR}/runtime.env" \
@@ -397,6 +399,7 @@ ensure_template_callback_token() {
   fi
 }
 ensure_template_callback_token
+ensure_internal_auth_tokens "${DEPLOY_ROLE}"
 
 CUBE_PVM_ENABLE="${CUBE_PVM_ENABLE:-0}"
 case "${CUBE_PVM_ENABLE}" in
@@ -2620,7 +2623,7 @@ if [[ "${INSTALL_MODE}" == "upgrade" && -n "${MERGED_ENV}" ]]; then
   # Upgrade: write the config-preserving merged env as the runtime env.
   cp -f "${MERGED_ENV}" "${RUNTIME_ENV_FILE}"
 elif [[ -f "${ENV_FILE}" ]]; then
-  normalize_s3_addressing_env "${ENV_FILE}" > "${WORK_DIR}/runtime.env"
+  normalize_one_click_env "${ENV_FILE}" > "${WORK_DIR}/runtime.env"
   install -m 600 "${WORK_DIR}/runtime.env" "${RUNTIME_ENV_FILE}"
 else
   : > "${RUNTIME_ENV_FILE}"
@@ -2632,6 +2635,7 @@ fi
 # mode is preserved across every later upsert rather than reverting to 0644.
 chmod 600 "${RUNTIME_ENV_FILE}"
 persist_s3_addressing_styles "${RUNTIME_ENV_FILE}" "${INSTALL_MODE}"
+persist_one_click_auth "${RUNTIME_ENV_FILE}"
 
 # Install version files so the installed system can report its version.
 if [[ -f "${SCRIPT_DIR}/VERSION.txt" ]]; then
@@ -2981,11 +2985,12 @@ fi
 
 ln -sf "${INSTALL_PREFIX}/cube-shim/bin/containerd-shim-cube-rs" /usr/local/bin/containerd-shim-cube-rs
 ln -sf "${INSTALL_PREFIX}/cube-shim/bin/cube-runtime" /usr/local/bin/cube-runtime
-ln -sf "${INSTALL_PREFIX}/Cubelet/bin/cubecli" /usr/local/bin/cubecli
+cli_wrapper="${INSTALL_PREFIX}/scripts/one-click/cli.sh"
+ln -sf "${cli_wrapper}" /usr/local/bin/cubecli
 ln -sf "${INSTALL_PREFIX}/cube-vs/network/bin/cubevsmapdump" /usr/local/bin/cubevsmapdump
 if [[ "${DEPLOY_ROLE}" != "compute" ]]; then
-  ln -sf "${INSTALL_PREFIX}/CubeMaster/bin/cubemastercli" /usr/local/bin/cubemastercli
-  ln -sf "${INSTALL_PREFIX}/CubeOps/bin/cubeopscli" /usr/local/bin/cubeopscli
+  ln -sf "${cli_wrapper}" /usr/local/bin/cubemastercli
+  ln -sf "${cli_wrapper}" /usr/local/bin/cubeopscli
 else
   rm -f /usr/local/bin/cubemastercli
   rm -f /usr/local/bin/cubeopscli

@@ -16,6 +16,28 @@ global:
   # on Cube-owned images. Set to a host only, e.g. my-registry.example.com.
   imageRegistry: ""
 
+# Internal service-to-service bearer tokens (2 role-scoped tokens:
+# control plane vs compute node).
+# Configure internal authentication only through internalAuth. The chart
+# sets CUBE_INTERNAL_AUTH_MODE and the two role tokens automatically.
+# Do not repeat them in global.env or component-specific env/extraEnv.
+# All fields are strings. Quote values in YAML or pass them with --set-string.
+# Use existingSecret OR inline tokens, never both. Empty inline values are
+# generated and reused on connected Helm upgrades. An explicit non-empty
+# value must contain at least one token, not just commas and whitespace.
+# With externalControlPlane and enforce, supply existingSecret or both
+# inline values matching the control plane. Prefer existingSecret for GitOps.
+# For staged rotation use "old,new", then "new,old", then "new". Restart
+# all consumers after each change; Secret updates alone do not refresh env.
+# Escape commas on the CLI: --set-string 'internalAuth.nodeToken=old\,new'
+# Defaults to "warn" for smooth v0.9.0 rolling upgrades; set to "enforce"
+# for new deployments and once all control-plane/compute nodes are upgraded.
+internalAuth:
+  mode: "warn"           # "warn" (default, upgrade-safe) | "enforce" (recommended for production)
+  existingSecret: ""     # Optional pre-created Secret holding the 2 token keys
+  nodeToken: ""          # CUBE_NODE_TOKEN (compute-plane <-> control-plane node links)
+  controlPlaneToken: ""  # CUBE_CONTROL_PLANE_TOKEN (control-plane management APIs)
+
 images:
   cubeNodeOperator:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-operator

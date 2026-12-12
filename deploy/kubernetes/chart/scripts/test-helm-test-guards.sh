@@ -204,6 +204,12 @@ def check_concat_custom_taints(name):
 
 mode = pathlib.Path(sys.argv[1]).name
 
+health = pod_doc("helm-guard-cube-health-test", required=False)
+if health and ("/internal/v1/nodes" in health) != ("key: cube-control-plane-token" in health):
+    raise SystemExit("health-test must load the control-plane token exactly when checking nodes")
+if health and "/internal/v1/nodes" in health and '-H @- "${ops_base%/}/internal/v1/nodes"' not in health:
+    raise SystemExit("node health check must pass the auth header on stdin")
+
 if mode == "default.yaml":
     for name in TEST_PLACEMENT_PODS:
         check_test_placement(name)
@@ -301,6 +307,8 @@ elif mode == "control-only.yaml":
 
 elif mode == "compute-only.yaml":
     check_rendered_test_placements()
+    if "/internal/v1/nodes" not in health or 'name: "shared-auth"' not in health:
+        raise SystemExit("external CubeOps registration check must use the shared Secret")
     assert_absent("helm-guard-cube-mysql-test")
     assert_absent("helm-guard-cube-redis-test")
     assert_absent("helm-guard-cube-proxy-control-test")
@@ -326,6 +334,17 @@ PY
 
 render "$TMP_DIR/default.yaml"
 python_check "$TMP_DIR/default.yaml"
+python3 - "$TMP_DIR/default.yaml" <<'PY'
+import pathlib, re, sys
+docs = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
+tc = [d for d in docs if re.search(r"^kind: Deployment$", d, re.M) and re.search(r"^    app\.kubernetes\.io/component: templatecenter$", d, re.M)]
+if len(tc) != 1:
+    sys.exit(f"expected 1 templatecenter Deployment, got {len(tc)}")
+for needle in ("name: CUBE_INTERNAL_AUTH_MODE", "name: CUBE_CONTROL_PLANE_TOKEN", "key: cube-control-plane-token",
+               "name: CUBE_NODE_TOKEN", "key: cube-node-token"):
+    if needle not in tc[0]:
+        sys.exit(f"templatecenter Deployment missing {needle!r}")
+PY
 
 render "$TMP_DIR/control-only.yaml" --set cubeNode.enabled=false
 python_check "$TMP_DIR/control-only.yaml"
@@ -333,12 +352,75 @@ python_check "$TMP_DIR/control-only.yaml"
 render "$TMP_DIR/compute-only.yaml" \
   --set controlPlane.enabled=false \
   --set cubeCubestor.enabled=false \
+  --set internalAuth.mode=enforce \
+  --set internalAuth.existingSecret=shared-auth \
   --set externalControlPlane.enabled=true \
-  --set-string externalControlPlane.masterEndpoint=http://10.0.0.1:8080 \
+  --set-string externalControlPlane.masterEndpoint=10.0.0.1:8080 \
   --set-string externalControlPlane.opsEndpoint=http://10.0.0.1:3010 \
   --set mysql.enabled=false \
   --set redis.enabled=false
 python_check "$TMP_DIR/compute-only.yaml"
+
+render_cli_only() {
+  # Exclude test Pods so only the CLI Deployment can satisfy the reference checks.
+  render "$@" --set helmTest.enabled=false \
+    --set controlPlane.enabled=false,cubeNode.enabled=false,cubeCubestor.enabled=false \
+    --set mysql.enabled=false,redis.enabled=false,externalControlPlane.enabled=true \
+    --set-string externalControlPlane.masterEndpoint=10.0.0.1:8080 \
+    --set-string externalControlPlane.opsEndpoint=http://10.0.0.1:3010
+}
+expect_auth_error() {
+  expected="$1"
+  shift
+  if render_cli_only "$TMP_DIR/invalid.yaml" "$@" 2>"$TMP_DIR/error"; then
+    echo "expected validation error: $expected" >&2
+    exit 1
+  fi
+  grep -Fq "$expected" "$TMP_DIR/error" || { cat "$TMP_DIR/error" >&2; exit 1; }
+}
+
+expect_auth_error "internalAuth.nodeToken must be a string" \
+  --set internalAuth.nodeToken=123456
+expect_auth_error "internalAuth.nodeToken must be a string" \
+  --set internalAuth.nodeToken=false,internalAuth.existingSecret=shared-auth
+expect_auth_error "internalAuth.controlPlaneToken must be a string" --set internalAuth.controlPlaneToken=0
+expect_auth_error "internalAuth.existingSecret must be a string" --set internalAuth.existingSecret=false
+expect_auth_error "internalAuth.mode must be a string" --set internalAuth.mode=false
+render_cli_only "$TMP_DIR/string-tokens.yaml" \
+  --set-string internalAuth.nodeToken=123456,internalAuth.controlPlaneToken=false
+grep -Fq 'cube-node-token: "123456"' "$TMP_DIR/string-tokens.yaml"
+grep -Fq 'cube-control-plane-token: "false"' "$TMP_DIR/string-tokens.yaml"
+for mode in warn enforce; do
+  expect_auth_error "internalAuth.existingSecret cannot be combined" \
+    --set internalAuth.mode="$mode",internalAuth.existingSecret=shared-auth,internalAuth.nodeToken=worker
+done
+expect_auth_error "internalAuth.nodeToken must contain a non-empty token" \
+  --set-string 'internalAuth.nodeToken= \, \, '
+expect_auth_error "internalAuth.controlPlaneToken must contain a non-empty token" \
+  --set-string 'internalAuth.controlPlaneToken=   '
+expect_auth_error "requires internalAuth.existingSecret or both tokens" --set internalAuth.mode=enforce
+expect_auth_error "missing internalAuth.controlPlaneToken" \
+  --set internalAuth.mode=enforce,internalAuth.nodeToken=worker
+expect_auth_error "global.env must not set CUBE_INTERNAL_AUTH_MODE" \
+  --set-json 'global.env=[{"name":"CUBE_INTERNAL_AUTH_MODE","value":"warn"}]'
+expect_auth_error "opsAgent.extraEnv must not set CUBE_NODE_TOKEN" \
+  --set-json 'opsAgent.extraEnv=[{"name":"CUBE_NODE_TOKEN","value":"override"}]'
+expect_auth_error "controlPlane.templateCenter.env must not set CUBE_CONTROL_PLANE_TOKEN" \
+  --set-json 'controlPlane.templateCenter.env=[{"name":"CUBE_CONTROL_PLANE_TOKEN","value":"override"}]'
+render_cli_only "$TMP_DIR/inline.yaml" \
+  --set internalAuth.mode=enforce,internalAuth.nodeToken=worker \
+  --set-string 'internalAuth.controlPlaneToken=\, \, new \,old'
+grep -Fq 'cube-control-plane-token: ", , new ,old"' "$TMP_DIR/inline.yaml"
+render_cli_only "$TMP_DIR/cli-only.yaml"
+grep -q '^  name: helm-guard-cube-internal-auth$' "$TMP_DIR/cli-only.yaml"
+grep -q '^    *name: "helm-guard-cube-internal-auth"$' "$TMP_DIR/cli-only.yaml"
+grep -q 'key: cube-control-plane-token' "$TMP_DIR/cli-only.yaml"
+render_cli_only "$TMP_DIR/cli-existing.yaml" --set-string internalAuth.existingSecret=false
+grep -q 'name: "false"$' "$TMP_DIR/cli-existing.yaml"
+if grep -q 'helm-guard-cube-internal-auth' "$TMP_DIR/cli-existing.yaml"; then
+  echo "CLI must reuse the configured internal auth Secret" >&2
+  exit 1
+fi
 
 render "$TMP_DIR/single-node.yaml" -f "$CHART_DIR/values-single-node.yaml"
 python_check "$TMP_DIR/single-node.yaml"
