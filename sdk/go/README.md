@@ -66,6 +66,43 @@ When `WithHTTPClient` is used with a shared `*http.Client`, `Client.Close` also 
 To scale up a sandbox created from a template configured with `MaxCPU` / `MaxMemory` (`x86_64` only), pass `CPU` (in **millicores**, e.g. `cubesandbox.Uint32Ptr(4000)` for 4 vCPUs) and/or `Memory` (in MiB, 128 MiB step) on `CreateOptions`.
 To expand the writable rootfs at create time (scale-up only against the template or snapshot baseline), pass `RootfsSize` as a Kubernetes quantity string in 512 MiB steps up to 1 PiB (e.g. `"2560Mi"`, `"20Gi"`).
 
+### Keep separate variables across calls
+
+On images that implement the interpreter's `/contexts` API, create a kernel
+for each stateful task. Each kernel keeps its own variables. They still share
+the sandbox filesystem and permissions. Use separate sandboxes for untrusted
+workloads.
+
+```go
+kernel, err := sb.CreateCodeContext(ctx, cubesandbox.CreateCodeContextOptions{Language: "python"})
+if err != nil {
+    return err
+}
+defer sb.RemoveCodeContext(context.WithoutCancel(ctx), kernel.ID)
+
+for _, cell := range []string{"price = 120", "price * 10"} {
+    out, err := sb.RunCodeInContext(ctx, kernel.ID, cell, cubesandbox.RunCodeOptions{})
+    if err != nil {
+        return err
+    }
+    if out.Error != nil {
+        return fmt.Errorf("%s: %s", out.Error.Name, out.Error.Value)
+    }
+    if out.Text != "" {
+        fmt.Println(out.Text) // 1200
+    }
+}
+```
+
+Use `ListCodeContexts(ctx)` to find existing kernels and
+`RestartCodeContext(ctx, kernel.ID)` to clear one kernel's variables.
+An empty ID or a language override on `RunCodeInContext` returns an error
+before sending code. For the default kernel, continue to use `RunCode`.
+
+Management calls use `Config.RequestTimeout`. Execution uses the caller's
+context and `RunCodeOptions.Timeout`. A 404 can mean the kernel was removed
+or the image lacks the endpoint. The SDK does not retry on the default kernel.
+
 ## Commands
 
 ```go

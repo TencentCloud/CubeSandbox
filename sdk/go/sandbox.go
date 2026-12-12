@@ -376,6 +376,10 @@ func (s *Sandbox) Close() error {
 }
 
 func (s *Sandbox) RunCode(ctx context.Context, code string, opts RunCodeOptions) (*Execution, error) {
+	return s.runCode(ctx, code, opts, "")
+}
+
+func (s *Sandbox) runCode(ctx context.Context, code string, opts RunCodeOptions, contextID string) (*Execution, error) {
 	if err := s.ensureClient(); err != nil {
 		return nil, err
 	}
@@ -388,11 +392,15 @@ func (s *Sandbox) RunCode(ctx context.Context, code string, opts RunCodeOptions)
 
 	payload := map[string]any{
 		"code":     code,
-		"language": nil,
 		"env_vars": nil,
 	}
-	if opts.Language != "" {
+	switch {
+	case contextID != "":
+		payload["context_id"] = contextID
+	case opts.Language != "":
 		payload["language"] = opts.Language
+	default:
+		payload["language"] = nil
 	}
 	if opts.Envs != nil {
 		payload["env_vars"] = opts.Envs
@@ -403,12 +411,10 @@ func (s *Sandbox) RunCode(ctx context.Context, code string, opts RunCodeOptions)
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.client.config.ProxyScheme+"://"+s.GetHost(JupyterPort)+"/execute", bytes.NewReader(raw))
+	req, err := s.newInterpreterRequest(ctx, http.MethodPost, "/execute", bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	s.addTrafficTokenHeaders(req)
 
 	resp, err := s.client.dataHTTP.Do(req)
 	if err != nil {
@@ -416,7 +422,11 @@ func (s *Sandbox) RunCode(ctx context.Context, code string, opts RunCodeOptions)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= http.StatusBadRequest {
+	if contextID != "" {
+		if err := checkCodeContextResponse(resp); err != nil {
+			return nil, err
+		}
+	} else if resp.StatusCode >= http.StatusBadRequest {
 		return nil, apiErrorFromStatus(resp.StatusCode, fmt.Sprintf("execute failed: HTTP %d", resp.StatusCode))
 	}
 
