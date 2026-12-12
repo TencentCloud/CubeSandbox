@@ -301,6 +301,9 @@ impl CubeMasterClient {
         if let Some(name) = &req.name {
             builder = builder.query(&[("name", name)]);
         }
+        if let Some(backend) = &req.backend {
+            builder = builder.query(&[("backend", backend)]);
+        }
         if let Some(status) = &req.status {
             builder = builder.query(&[("status", status)]);
         }
@@ -2086,6 +2089,7 @@ pub struct ListSnapshotsRequest {
     pub instance_type: String,
     pub sandbox_id: Option<String>,
     pub name: Option<String>,
+    pub backend: Option<String>,
     pub status: Option<String>,
     pub limit: Option<i32>,
     pub next_token: Option<String>,
