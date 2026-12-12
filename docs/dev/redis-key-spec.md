@@ -69,6 +69,7 @@ The following are the standard keys currently registered in the system (`v1`). N
 | Proxy admin endpoint registry | `cube:v1:shared:cube_proxy:registry` | Hash | shared | CubeProxy | CubeMaster (route-cache purge) | no key TTL |
 | Proxy replica heartbeats | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | CubeMaster (route-cache purge) | no key TTL; scores are heartbeat times in Unix milliseconds |
 | Sandbox op lock (pause/resume/delete) | `cube:v1:master:lock:sandbox:{sandboxID}` | String | master | CubeMaster | CubeMaster | SET NX EX by op: pause **180s**, resume/delete **120s**, other **60s**; unlock = token-matched Lua GET+DEL; resume renews while held |
+| Background resume result | `cube:v1:master:sandbox:resume-background-done:{sandboxID}` | String | master | CubeMaster | CubeMaster | **600s** |
 
 `sandbox:route:events` entries carry `sandbox_id` plus an optional `origin` (publishing replica ID). Each CubeMaster replica consumes the stream independently to invalidate its local route cache; hints are best-effort, with `common.sandbox_cache_ttl` (default `1m`, negative disables natural expiry) and proxy-key checks providing convergence. A restarted replica starts at the current tip.
 
@@ -137,6 +138,7 @@ See the `redis` tags on `InstanceInfoMap` in [`CubeMaster/pkg/base/types/redis.g
 | `instance:info` / `instance:meta` | No TTL | Managed per instance lifecycle; may be augmented later |
 | `sandbox:lifecycle:meta` | No TTL | Written on sandbox create, `HDEL` on destroy |
 | `lock:sandbox` | SET NX EX (op-specific) | Crash/leak safety net only; normal unlock is token-safe Lua (`GET` must match holder token before `DEL`). TTLs: pause **180s**, resume/delete **120s**, default **60s** (`CubeMaster/pkg/sandboxlock`). Resume renews its lock every TTL/3 with a token-matched Lua GET+EXPIRE while it runs, because a resume that must fetch the rootfs on a new node can outlive the TTL; the TTL then only bounds a crashed holder. If a renewal finds another holder's token, or two renewals in a row fail (no success for 5/6 of the TTL, which leaves 1/6 before the key can expire), the resume treats the lock as lost and starts no further placement; a single failed renewal is retried. Other operations do not renew. |
+| `sandbox:resume-background-done` | Fixed TTL | `SET EX 600` when a resume succeeds after its caller gave up (CubeAPI answered 202/503). The next resume that finds the sandbox already running claims it with `DEL` and returns success; later calls see `409`. A later successful pause or resume deletes it. |
 | Cache keys (future) | TTL required | Must be declared on write and registered in this document |
 
 ## 7. Per-service implementation

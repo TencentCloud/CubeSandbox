@@ -69,6 +69,7 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | Proxy 管理端点注册表 | `cube:v1:shared:cube_proxy:registry` | Hash | shared | CubeProxy | CubeMaster（清理路由缓存） | 无 key TTL |
 | Proxy 副本心跳 | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | CubeMaster（清理路由缓存） | 无 key TTL；score 为心跳的 Unix 毫秒时间戳 |
 | 沙箱操作锁（pause/resume/delete） | `cube:v1:master:lock:sandbox:{sandboxID}` | String | master | CubeMaster | CubeMaster | 按操作 SET NX EX：pause **180s**，resume/delete **120s**，其它 **60s**；解锁为 token 匹配的 Lua GET+DEL；resume 持锁期间续期 |
+| 后台恢复结果 | `cube:v1:master:sandbox:resume-background-done:{sandboxID}` | String | master | CubeMaster | CubeMaster | **600s** |
 
 `sandbox:route:events` 的条目包含 `sandbox_id`，以及可选的 `origin`（发布副本标识）。每个 CubeMaster 副本独立消费事件以快速失效本地路由；事件仅作 best-effort 提示，由 `common.sandbox_cache_ttl`（默认 `1m`，负值禁用自然过期）与 proxy key 校验兜底收敛。副本重启后从流末尾开始消费。
 
@@ -137,6 +138,7 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | `instance:info` / `instance:meta` | 无 TTL | 随实例生命周期管理；后续可按需补充 |
 | `sandbox:lifecycle:meta` | 无 TTL | 沙箱创建时写入，销毁时 `HDEL` |
 | `lock:sandbox` | SET NX EX（按操作） | 仅作崩溃／泄漏兜底；正常解锁为 token 安全的 Lua（`GET` 匹配持锁 token 后才 `DEL`）。TTL：pause **180s**，resume/delete **120s**，默认 **60s**（见 `CubeMaster/pkg/sandboxlock`）。resume 运行期间每隔 TTL/3 用 token 匹配的 Lua GET+EXPIRE 续期，因为需要在新节点下载 rootfs 的恢复可能超过 TTL；此时 TTL 只用来限制崩溃的持锁方。如果续期时发现 token 已经换成别的持锁方，或者连续两次续期失败（距上次成功超过 TTL 的 5/6，离 key 过期还剩 1/6），恢复就认为锁已丢失，不再发起新的放置；只失败一次会照常重试。其他操作不续期。 |
+| `sandbox:resume-background-done` | 固定 TTL | 恢复在调用方放弃之后（CubeAPI 已返回 202/503）成功时 `SET EX 600`。下一次发现沙箱已在运行的 resume 用 `DEL` 认领它并返回成功，之后的调用得到 `409`。之后成功的暂停或恢复会删除它。 |
 | 缓存类（未来新增） | 必须设 TTL | 写入时显式声明，并在文档中登记 |
 
 ## 7. 各服务实现约定
