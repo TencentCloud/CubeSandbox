@@ -31,6 +31,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/erofs"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/image"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/s3store"
 	"github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest"
@@ -131,9 +132,11 @@ func (d *ArtifactDeleter) Delete(ctx context.Context, artifactID string) error {
 		return nil
 	}
 
-	// Delete the S3 object when the artifact was uploaded.
+	// Delete the S3 object when the artifact was uploaded. A layered EROFS
+	// artifact has no single object: its blobs are shared and belong to
+	// CubeMaster's blob GC, which releases them when the row goes.
 	var dataErrs []error
-	if d.s3Client != nil && templatecenter.ArtifactUsesObjectStore(&artifact) {
+	if d.s3Client != nil && templatecenter.ArtifactUsesObjectStore(&artifact) && !isEROFSArtifactRow(&artifact) {
 		if err := d.s3Client.Delete(ctx, artifact.ArtifactID); err != nil {
 			logger.Warnf("delete s3 object fail: %v", err)
 			dataErrs = append(dataErrs, fmt.Errorf("delete s3 object: %w", err))
@@ -214,6 +217,13 @@ func (d *ArtifactDeleter) DeleteRootfsBlobObject(ctx context.Context, objectKey 
 	}
 	if d.s3Client == nil {
 		return ErrArtifactObjectStoreNotConfigured
+	}
+	// The inject-path capture stored next to a layer blob goes with it. It
+	// is deleted first so a failure leaves the blob, and with it the retry.
+	if captureKey, ok := erofs.LayerCaptureObjectKey(objectKey); ok {
+		if err := d.s3Client.DeleteKey(ctx, captureKey); err != nil {
+			return fmt.Errorf("delete layer capture object %s: %w", captureKey, err)
+		}
 	}
 	if err := d.s3Client.DeleteKey(ctx, objectKey); err != nil {
 		return fmt.Errorf("delete rootfs blob object %s: %w", objectKey, err)

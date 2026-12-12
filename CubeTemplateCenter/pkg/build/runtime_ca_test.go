@@ -29,7 +29,7 @@ func TestRuntimeCABundleSurvivesBuildAndReuseCallbacks(t *testing.T) {
 	reporter := newTestReporter(t, srv)
 	ctx := context.Background()
 	source := &image.PreparedSource{ConfigJSON: `{"Env":["USER_VALUE=kept"]}`}
-	err := reportArtifactBuilt(ctx, "job", &image.BuildResult{}, "artifact", "fingerprint", source,
+	err := reportArtifactBuilt(ctx, "job", &image.BuildResult{}, "artifact", "fingerprint", "", source,
 		reporter, cube_egress_ca.Result{BundlePath: "/bundle", Fingerprint: "ca"}, "", false, nil, "", nil, log.G(ctx))
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestRuntimeCABundleSurvivesBuildAndReuseCallbacks(t *testing.T) {
 		t.Fatal("build callback dropped bundle")
 	}
 	err = reportExistingArtifact(ctx, "reuse", &models.RootfsArtifact{ArtifactID: "artifact", ImageConfigJSON: stored},
-		"fingerprint", source, reporter, []byte("ca"), "ca", false, nil, log.G(ctx))
+		"fingerprint", "", source, reporter, []byte("ca"), "ca", false, nil, log.G(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}

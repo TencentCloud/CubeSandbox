@@ -3,8 +3,8 @@
 //
 
 // Package build implements the core template building logic for CubeTemplateCenter.
-// It ONLY does the build work (pull image, mkfs ext4) and reports status back
-// to CubeMaster via HTTP callback.
+// It ONLY does the build work (pull image, build the ext4 or layered EROFS
+// rootfs) and reports status back to CubeMaster via HTTP callback.
 package build
 
 import (
@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/cube_egress_ca"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/erofs"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/image"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/lock"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/s3store"
@@ -85,8 +86,11 @@ func (k *keyedMutex) Lock(key string) func() {
 //
 // What TC does:
 //   - Pull image (image.PrepareSource)
-//   - Compute fingerprint + artifact ID (same helpers as local mode)
-//   - Build ext4 (image.BuildExt4), baking envd + CubeEgress CA into rootfs
+//   - Settle the rootfs format, then compute fingerprint + artifact ID (same
+//     helpers as local mode)
+//   - Build ext4 (image.BuildExt4), baking envd + CubeEgress CA into rootfs,
+//     or, when CubeMaster asks for it, a layered EROFS rootfs (erofs.Build):
+//     one blob per image layer plus an inject layer holding envd and the CA
 //   - Report status back to CubeMaster via HTTP callback
 //
 // What TC does NOT do (CubeMaster's job):
@@ -233,8 +237,17 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		return fmt.Errorf("load cube egress CA: %w", err)
 	}
 
-	// Step 5: Fingerprint + artifact ID (identical to local mode so artifact
-	// dedup stays compatible across build modes)
+	// Step 5: Settle the rootfs format this build actually produces, then the
+	// fingerprint + artifact ID (identical to local mode so artifact dedup
+	// stays compatible across build modes). The fingerprint hashes the
+	// format, so it must be the built one: an EROFS request on an image
+	// source that cannot be read layer by layer builds ext4, and the request
+	// is rewritten before hashing so the ext4 artifact gets an ext4
+	// fingerprint.
+	_, formatNote := resolveBuildRootfsFormat(req, source.ExportMode)
+	if formatNote != "" {
+		logger.Warnf("%s", formatNote)
+	}
 	fingerprint := templatecenter.BuildTemplateSpecFingerprintWithEnvdSHA(req, source.Digest, caFingerprint, envdSHA)
 	artifactID := templatecenter.BuildArtifactID(fingerprint)
 	if err := reporter.Report(ctx, jobID, map[string]any{
@@ -261,7 +274,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	db := getDB()
 	if db == nil {
 		telemetry.End(waitSpan, nil)
-		return runBuildLocked(ctx, jobID, req, artifactID, fingerprint, source, reporter, caPEM, caFingerprint, envdPayload, pullProgress, pullProgressFlushed, s3CfgEnabled, s3Client, logger)
+		return runBuildLocked(ctx, jobID, req, artifactID, fingerprint, formatNote, source, reporter, caPEM, caFingerprint, envdPayload, pullProgress, pullProgressFlushed, s3CfgEnabled, s3Client, logger)
 	}
 
 	// Wait for the cross-instance lock, reusing any artifact published in the meantime.
@@ -271,7 +284,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		err := lock.WithBuildLock(ctx, db, fingerprint, func() error {
 			acquired = true
 			telemetry.End(waitSpan, nil)
-			return runBuildLocked(ctx, jobID, req, artifactID, fingerprint, source, reporter, caPEM, caFingerprint, envdPayload, pullProgress, pullProgressFlushed, s3CfgEnabled, s3Client, logger)
+			return runBuildLocked(ctx, jobID, req, artifactID, fingerprint, formatNote, source, reporter, caPEM, caFingerprint, envdPayload, pullProgress, pullProgressFlushed, s3CfgEnabled, s3Client, logger)
 		})
 		if acquired {
 			return err
@@ -285,7 +298,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		if existing, ok := reuseExistingArtifact(ctx, db, fingerprint, s3CfgEnabled, s3Client); ok {
 			waitSpan.SetAttributes(attribute.Bool(telemetry.AttrReused, true))
 			telemetry.End(waitSpan, nil)
-			return reportExistingArtifact(ctx, jobID, existing, fingerprint, source, reporter, caPEM, caFingerprint, s3CfgEnabled, s3Client, logger)
+			return reportExistingArtifact(ctx, jobID, existing, fingerprint, formatNote, source, reporter, caPEM, caFingerprint, s3CfgEnabled, s3Client, logger)
 		}
 
 		select {
@@ -297,15 +310,18 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	}
 }
 
-// runBuildLocked performs the reuse check, ext4 conversion, S3 upload and
-// BUILT report while holding the per-artifact lock. It is used both by the
-// in-process fallback and by the cross-instance DB session lock.
+// runBuildLocked performs the reuse check, the rootfs build (ext4, or layered
+// EROFS when the request asks for it), the upload and the BUILT report while
+// holding the per-artifact lock. It is used both by the in-process fallback
+// and by the cross-instance DB session lock. formatNote, when set, explains
+// why the build fell back to ext4 and is reported with BUILT.
 func runBuildLocked(
 	ctx context.Context,
 	jobID string,
 	req *types.CreateTemplateFromImageReq,
 	artifactID string,
 	fingerprint string,
+	formatNote string,
 	source *image.PreparedSource,
 	reporter *Reporter,
 	caPEM []byte,
@@ -343,8 +359,13 @@ func runBuildLocked(
 			// The reused ext4 already contains the CA baked at build time; report
 			// the fingerprint we resolved so CubeMaster records it consistently.
 			trace.SpanFromContext(ctx).SetAttributes(attribute.Bool(telemetry.AttrReused, true))
-			return reportExistingArtifact(ctx, jobID, existing, fingerprint, source, reporter, caPEM, caFingerprint, s3CfgEnabled, s3Client, logger)
+			return reportExistingArtifact(ctx, jobID, existing, fingerprint, formatNote, source, reporter, caPEM, caFingerprint, s3CfgEnabled, s3Client, logger)
 		}
+	}
+
+	if isEROFSRequest(req) {
+		return runEROFSBuildLocked(ctx, jobID, req, artifactID, fingerprint, source, reporter, caPEM, caFingerprint,
+			envdPayload, pullProgress, pullProgressFlushed, s3CfgEnabled, s3Client, logger)
 	}
 
 	// Step 7: Build ext4 (export rootfs, bake envd + CA, mkfs)
@@ -448,7 +469,7 @@ func runBuildLocked(
 	// and resumes the job: finalize rootfs_artifacts, distribute to Cubelet
 	// nodes, register template_definitions.
 	pullProgress.clearLive()
-	if err := reportArtifactBuilt(ctx, jobID, &result, artifactID, fingerprint, source, reporter, caBakeResult, artifactURL, uploaded, s3Client, "", resolvedUser, logger); err != nil {
+	if err := reportArtifactBuilt(ctx, jobID, &result, artifactID, fingerprint, formatNote, source, reporter, caBakeResult, artifactURL, uploaded, s3Client, "", resolvedUser, logger); err != nil {
 		return err
 	}
 
@@ -472,6 +493,7 @@ func reportExistingArtifact(
 	jobID string,
 	existing *models.RootfsArtifact,
 	fingerprint string,
+	formatNote string,
 	source *image.PreparedSource,
 	reporter *Reporter,
 	caPEM []byte,
@@ -480,6 +502,11 @@ func reportExistingArtifact(
 	s3Client *s3store.Client,
 	logger *cubelog.Entry,
 ) error {
+	if isEROFSArtifactRow(existing) {
+		// A layered EROFS artifact has no ext4 object or download URL: report
+		// its manifest instead.
+		return reportExistingEROFSArtifact(ctx, jobID, existing, fingerprint, source, reporter, caPEM, caFingerprint, logger)
+	}
 	inStore := false
 	objectKey := ""
 	if s3Client != nil {
@@ -500,19 +527,68 @@ func reportExistingArtifact(
 		Ext4Path:  existing.Ext4Path,
 		SHA256:    existing.Ext4SHA256,
 		SizeBytes: existing.Ext4SizeBytes,
-	}, existing.ArtifactID, fingerprint, &reusedSource, reporter, cube_egress_ca.Result{
+	}, existing.ArtifactID, fingerprint, formatNote, &reusedSource, reporter, cube_egress_ca.Result{
 		Baked:       len(caPEM) > 0,
 		Fingerprint: caFingerprint,
 	}, artifactURL, inStore, s3Client, objectKey, nil, logger)
 }
 
-// reportArtifactBuilt emits the BUILT callback to CubeMaster.
+// builtReportBase is the part of a BUILT report every rootfs format shares.
+//
+// Two fields deserve explanation:
+//
+// image_config_json lets CubeMaster generate the template's
+// create-sandbox request (Entrypoint/Cmd/Env/WorkingDir/User) without
+// re-inspecting the image: TC pulled it, so TC reports it.
+//
+// master_node_ip is misleadingly named: it holds the artifact DOWNLOAD
+// BASE URL (image.PrepareSource sets it to
+// NormalizeBaseURL(spec.DownloadBaseURL)). CubeMaster passed its own
+// request base URL down when submitting the job, so echoing it back
+// keeps the data plane identical to local mode: Cubelet pulls the rootfs
+// from CubeMaster, not from TC. distributeRootfsArtifact rejects an
+// empty value, so it must be reported.
+func builtReportBase(artifactID, fingerprint string, source *image.PreparedSource, configJSON string, caResult cube_egress_ca.Result) map[string]any {
+	return map[string]any{
+		"status":                         templatecenter.JobStatusBuilt,
+		"phase":                          templatecenter.JobPhaseReady,
+		"progress":                       100,
+		"artifact_id":                    artifactID,
+		"artifact_status":                templatecenter.ArtifactStatusReady,
+		"template_spec_fingerprint":      fingerprint,
+		"source_image_digest":            source.Digest,
+		"image_config_json":              configJSON,
+		"master_node_ip":                 source.MasterNodeIP,
+		"cube_egress_ca_baked":           caResult.Baked || caResult.BundlePath != "",
+		"cube_egress_ca_fingerprint":     caResult.Fingerprint,
+		"cube_egress_ca_targets_written": caResult.TargetsWritten,
+	}
+}
+
+// sendBuiltReport emits a BUILT callback to CubeMaster.
+func sendBuiltReport(ctx context.Context, reporter *Reporter, jobID, artifactID string, payload map[string]any, logger *cubelog.Entry) error {
+	callbackCtx, callbackSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateArtifactCallback,
+		trace.WithAttributes(
+			attribute.String(telemetry.AttrJobID, jobID),
+			attribute.String(telemetry.AttrArtifactID, artifactID),
+		))
+	err := reporter.Report(callbackCtx, jobID, payload)
+	telemetry.End(callbackSpan, err)
+	if err != nil {
+		logger.Errorf("report BUILT status fail: %v", err)
+		return fmt.Errorf("report BUILT status: %w", err)
+	}
+	return nil
+}
+
+// reportArtifactBuilt emits the BUILT callback of an ext4 artifact.
 func reportArtifactBuilt(
 	ctx context.Context,
 	jobID string,
 	result *image.BuildResult,
 	artifactID string,
 	fingerprint string,
+	formatNote string,
 	source *image.PreparedSource,
 	reporter *Reporter,
 	caResult cube_egress_ca.Result,
@@ -523,39 +599,20 @@ func reportArtifactBuilt(
 	resolvedUser *templatecenter.ResolvedTemplateUser,
 	logger *cubelog.Entry,
 ) error {
-	// Two fields deserve explanation:
-	//
-	// image_config_json lets CubeMaster generate the template's
-	// create-sandbox request (Entrypoint/Cmd/Env/WorkingDir/User) without
-	// re-inspecting the image: TC pulled it, so TC reports it.
-	//
-	// master_node_ip is misleadingly named: it holds the artifact DOWNLOAD
-	// BASE URL (image.PrepareSource sets it to
-	// NormalizeBaseURL(spec.DownloadBaseURL)). CubeMaster passed its own
-	// request base URL down when submitting the job, so echoing it back
-	// keeps the data plane identical to local mode: Cubelet pulls the ext4
-	// from CubeMaster, not from TC. distributeRootfsArtifact rejects an
-	// empty value, so it must be reported.
 	configJSON, err := imageConfigWithCABundle(source.ConfigJSON, caResult.BundlePath)
 	if err != nil {
 		return err
 	}
-	payload := map[string]any{
-		"status":                         templatecenter.JobStatusBuilt,
-		"phase":                          templatecenter.JobPhaseReady,
-		"progress":                       100,
-		"artifact_id":                    artifactID,
-		"artifact_status":                templatecenter.ArtifactStatusReady,
-		"template_spec_fingerprint":      fingerprint,
-		"source_image_digest":            source.Digest,
-		"ext4_path":                      result.Ext4Path,
-		"ext4_sha256":                    result.SHA256,
-		"ext4_size_bytes":                result.SizeBytes,
-		"image_config_json":              configJSON,
-		"master_node_ip":                 source.MasterNodeIP,
-		"cube_egress_ca_baked":           caResult.Baked || caResult.BundlePath != "",
-		"cube_egress_ca_fingerprint":     caResult.Fingerprint,
-		"cube_egress_ca_targets_written": caResult.TargetsWritten,
+	payload := builtReportBase(artifactID, fingerprint, source, configJSON, caResult)
+	payload["ext4_path"] = result.Ext4Path
+	payload["ext4_sha256"] = result.SHA256
+	payload["ext4_size_bytes"] = result.SizeBytes
+	if formatNote != "" {
+		// The request asked for another format; say which one was built and
+		// why, so CubeMaster registers the right format and the job keeps
+		// the reason.
+		payload["rootfs_format"] = templatecenter.RootfsFormatExt4
+		payload["rootfs_format_note"] = formatNote
 	}
 	if artifactURL != "" {
 		payload["artifact_url"] = artifactURL
@@ -576,18 +633,7 @@ func reportArtifactBuilt(
 			payload["artifact_url"] = blobstore.ObjectLocator("s3", objectKey)
 		}
 	}
-	callbackCtx, callbackSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateArtifactCallback,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrArtifactID, artifactID),
-		))
-	err = reporter.Report(callbackCtx, jobID, payload)
-	telemetry.End(callbackSpan, err)
-	if err != nil {
-		logger.Errorf("report BUILT status fail: %v", err)
-		return fmt.Errorf("report BUILT status: %w", err)
-	}
-	return nil
+	return sendBuiltReport(ctx, reporter, jobID, artifactID, payload, logger)
 }
 
 // artifactS3Ops is the subset of s3store.Client artifactPresignedURL needs;
@@ -835,11 +881,25 @@ func reuseExistingArtifact(ctx context.Context, db *gorm.DB, fingerprint string,
 		return nil, false
 	}
 
-	var statS3 func() (bool, error)
-	if s3CfgEnabled && s3Client != nil {
-		statS3 = func() (bool, error) { return s3Client.Stat(ctx, artifact.ArtifactID) }
+	var (
+		reason string
+		ok     bool
+	)
+	if isEROFSArtifactRow(&artifact) {
+		// A layered EROFS artifact is many shared objects, never a <id>.ext4
+		// object or file: check every blob of its composition.
+		var store erofs.ObjectStore
+		if s3CfgEnabled && s3Client != nil {
+			store = erofsObjectStore{client: s3Client}
+		}
+		reason, ok = erofsArtifactDataExists(ctx, db, &artifact, store)
+	} else {
+		var statS3 func() (bool, error)
+		if s3CfgEnabled && s3Client != nil {
+			statS3 = func() (bool, error) { return s3Client.Stat(ctx, artifact.ArtifactID) }
+		}
+		reason, ok = artifactDataExists(&artifact, statS3)
 	}
-	reason, ok := artifactDataExists(&artifact, statS3)
 	if !ok {
 		log.G(ctx).Warnf("reuse check: artifact %s is READY but data is missing: %s", artifact.ArtifactID, reason)
 		return nil, false
