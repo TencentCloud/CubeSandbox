@@ -36,9 +36,9 @@ import (
 // erofsInjectPaths are the rootfs paths the inject layer is computed from:
 // every CA bundle and anchor location the CubeEgress CA bake knows, the envd
 // binary, and /etc/passwd, which the template user is resolved against. The
-// inject layer covers exactly what the ext4 build changes in the exported
-// rootfs. Changing this list changes the inject layer, so it must come with a
-// rootfsmanifest.ProcessingVersion bump.
+// inject layer holds what the injection changes there, the same changes the
+// ext4 build makes in the exported rootfs. Changing this list changes the
+// inject layer, so it must come with a rootfsmanifest.ProcessingVersion bump.
 var erofsInjectPaths = []string{
 	"etc/ssl",
 	"etc/pki",
@@ -46,6 +46,41 @@ var erofsInjectPaths = []string{
 	"usr/local/share/ca-certificates",
 	strings.TrimPrefix(constants.CubeEnvdInImagePath, "/"),
 	"etc/passwd",
+}
+
+// erofsInjectProbes are the paths this build's injection actually reads or
+// writes: the CA bake targets when a CA is baked, the envd binary when one is
+// injected, and /etc/passwd when a template user is resolved. A build fails
+// when one of them reaches, through a symbolic or hard link, content outside
+// erofsInjectPaths (for example a trust store that links into /nix/store or
+// /var/lib/ca-certificates): the partial rootfs the inject layer is computed
+// from does not hold that content. Paths the build does not touch are not
+// checked, so such an image still builds when nothing is injected there. See
+// erofs.InjectSpec.
+func erofsInjectProbes(bakeCA, injectEnvd, resolveUser bool) []string {
+	var probes []string
+	if bakeCA {
+		probes = append(probes, cube_egress_ca.TargetPaths()...)
+	}
+	if injectEnvd {
+		probes = append(probes, strings.TrimPrefix(constants.CubeEnvdInImagePath, "/"))
+	}
+	if resolveUser {
+		probes = append(probes, "etc/passwd")
+	}
+	return probes
+}
+
+// requestsTemplateUser reports whether resolving the template user may read
+// the image's /etc/passwd: the request sets any of the user fields. It is a
+// superset of what templatecenter.ResolveTemplateUserFromRootfs acts on, so a
+// change there cannot leave the file unchecked.
+func requestsTemplateUser(req *types.CreateTemplateFromImageReq) bool {
+	if req == nil || req.ContainerOverrides == nil || req.ContainerOverrides.SecurityContext == nil {
+		return false
+	}
+	sc := req.ContainerOverrides.SecurityContext
+	return sc.RunAsUser != nil || sc.RunAsGroup != nil || sc.RunAsUsername != ""
 }
 
 // isEROFSRequest reports whether the build request asks for a layered EROFS
@@ -307,6 +342,7 @@ func (j *erofsBuildJob) layersRead(ok bool) {
 func (j *erofsBuildJob) injectSpec(caResult *cube_egress_ca.Result, resolvedUser **templatecenter.ResolvedTemplateUser) erofs.InjectSpec {
 	return erofs.InjectSpec{
 		Paths: erofsInjectPaths,
+		Probe: erofsInjectProbes(len(j.CAPEM) > 0, j.Envd != nil, requestsTemplateUser(j.Request)),
 		Apply: func(ctx context.Context, dir string) error {
 			user, err := templatecenter.ResolveTemplateUserFromRootfs(dir, j.Request)
 			if err != nil {
