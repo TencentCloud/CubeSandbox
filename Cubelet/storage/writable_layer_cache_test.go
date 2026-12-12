@@ -7,6 +7,7 @@ package storage
 import (
 	"testing"
 
+	"github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,4 +84,22 @@ func TestValidateWritableLayerCacheAcceptsBothPolicies(t *testing.T) {
 		cfg := &Config{Cow: CowInlineConfig{XFS: CowXFSUserConfig{WritableLayerCache: policy}}}
 		require.NoError(t, cfg.validateWritableLayerCache(), "policy %q", policy)
 	}
+}
+
+func TestCubestorCacheIndependentOfXFS(t *testing.T) {
+	setWritableLayerCache(t, "direct")
+	cfg := localStorage.config
+	require.False(t, WritableLayerCacheDirectForBackend("cubestor"))
+	require.NoError(t, toml.Unmarshal([]byte(`
+[cow.xfs]
+writable_layer_cache = "buffered"
+[cow.cubestor]
+writable_layer_cache = "direct"
+`), cfg))
+	require.NoError(t, cfg.validateWritableLayerCache())
+	require.True(t, WritableLayerCacheDirectForBackend("cubestor"))
+	require.False(t, WritableLayerCacheDirectForBackend("xfs"))
+	require.False(t, WritableLayerCacheDirectForBackend("jfs"))
+	cfg.Cow.Cubestor.WritableLayerCache = "invalid"
+	require.ErrorContains(t, cfg.validateWritableLayerCache(), "[cow.cubestor]")
 }

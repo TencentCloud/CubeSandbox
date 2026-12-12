@@ -160,6 +160,9 @@ type CowXFSUserConfig struct {
 // CowCubestorUserConfig configures the cubestord local-overlay backend over a
 // shared POSIX directory. It is deliberately opt-in.
 type CowCubestorUserConfig struct {
+	// WritableLayerCache controls the VMM block device independently of cubestord's local file.
+	WritableLayerCache string `toml:"writable_layer_cache"`
+
 	Enable bool `toml:"enable"`
 	// ConfigPath is the cubestor.conf consumed by both cubestord and
 	// cubestorcli. It carries socket, local-dir and shared-dir, so Cubelet's

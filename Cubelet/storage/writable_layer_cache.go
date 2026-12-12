@@ -25,6 +25,7 @@ const (
 // DefaultWritableLayerCache is the policy applied when the operator sets none.
 // Buffered preserves historical behaviour. Direct I/O can reduce checkpoint
 // writeback and cache pressure that forces allocating tasks into direct reclaim.
+// Cubestor's local image cache is configured independently by cubestord.
 const DefaultWritableLayerCache = WritableLayerCacheBuffered
 
 // NormalizeWritableLayerCache validates a backend `writable_layer_cache`
@@ -59,6 +60,8 @@ func WritableLayerCacheDirectForBackend(backend string) bool {
 	switch backend {
 	case cow.BackendXFS:
 		raw = localStorage.config.Cow.XFS.WritableLayerCache
+	case cow.BackendCubestor:
+		raw = localStorage.config.Cow.Cubestor.WritableLayerCache
 	default:
 		return false
 	}
@@ -74,6 +77,9 @@ func (c *Config) validateWritableLayerCache() error {
 	}
 	if _, err := NormalizeWritableLayerCache(c.Cow.XFS.WritableLayerCache); err != nil {
 		return fmt.Errorf("[cow.xfs] %w", err)
+	}
+	if _, err := NormalizeWritableLayerCache(c.Cow.Cubestor.WritableLayerCache); err != nil {
+		return fmt.Errorf("[cow.cubestor] %w", err)
 	}
 	return nil
 }

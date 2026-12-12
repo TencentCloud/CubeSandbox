@@ -193,6 +193,10 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     # cache_dir = "/data/cubelet/jfs-cache"
 
     [plugins."io.cubelet.internal.v1.storage".cow.cubestor]
+    # VMM cache for the private root block device: buffered | direct.
+    # Independently configure [backend] local_cache in cubestor.conf for local files.
+    writable_layer_cache = "buffered"
+
     # cubestord local-overlay backend over a shared POSIX directory. Enable
     # explicitly once cubestor/init.sh and cubestor/mount.sh have run; Cubelet
     # starts without this backend and reports it as not-ready until then.

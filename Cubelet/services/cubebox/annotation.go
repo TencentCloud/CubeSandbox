@@ -308,7 +308,7 @@ func WithRootfsPropagation(rootfsPropagation string) oci.SpecOpts {
 	}
 }
 
-// Only attached regular XFS files support this policy.
+// Require an attached private file for XFS or a block device for Cubestor.
 func writableLayerMatchesBackend(backend, path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && writableLayerModeMatches(backend, info.Mode())
@@ -318,6 +318,8 @@ func writableLayerModeMatches(backend string, mode os.FileMode) bool {
 	switch backend {
 	case cow.BackendXFS:
 		return mode.IsRegular()
+	case cow.BackendCubestor:
+		return mode.Type() == os.ModeDevice
 	}
 	return false
 }

@@ -149,6 +149,14 @@ func TestGenStorageMediumDefaultAnnotationOptBufferedXFS(t *testing.T) {
 	require.False(t, byName["scratch"])
 }
 
+func TestCubestorWritableLayerDevice(t *testing.T) {
+	require.True(t, writableLayerModeMatches(cow.BackendCubestor, os.ModeDevice|0600))
+	require.False(t, writableLayerModeMatches(cow.BackendCubestor, os.ModeDevice|os.ModeCharDevice))
+	require.False(t, writableLayerModeMatches(cow.BackendCubestor, 0600))
+	require.False(t, writableLayerModeMatches(cow.BackendXFS, os.ModeDevice))
+	require.False(t, writableLayerMatchesBackend(cow.BackendCubestor, ""))
+}
+
 func TestGenStorageMediumDefaultAnnotationOptCubestorDefaultsBuffered(t *testing.T) {
 	byName := directByVolume(t, writableLayerOpts(t, false, cow.BackendCubestor))
 	require.False(t, byName["cube_rootfs_rw"], "cubestor defaults to buffered")
