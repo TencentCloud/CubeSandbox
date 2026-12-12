@@ -101,3 +101,64 @@ func TestWebhookActualInitAndListener(t *testing.T) {
 		})
 	}
 }
+
+func TestWebhookSubscriptionSecretValidationAndRedaction(t *testing.T) {
+	t.Setenv("TEST_WEBHOOK_SIGN_SECRET", "env-signing-secret-xyz")
+	t.Setenv("TEST_WEBHOOK_SIGN_BLANK", "   ")
+
+	for _, bad := range []string{
+		"subscriptions: [{id: one, enabled: true, url: 'https://x.test', events: [sandbox.lifecycle.created], secret: 'a', secret_env: TEST_WEBHOOK_SIGN_SECRET}]",
+		"subscriptions: [{id: one, enabled: true, url: 'https://x.test', events: [sandbox.lifecycle.created], secret: '   '}]",
+		"subscriptions: [{id: one, enabled: true, url: 'https://x.test', events: [sandbox.lifecycle.created], secret: 12345}]",
+		"subscriptions: [{id: one, enabled: true, url: 'https://x.test', events: [sandbox.lifecycle.created], secret: \"line1\\nline2\"}]",
+		"subscriptions: [{id: one, enabled: true, url: 'https://x.test', events: [sandbox.lifecycle.created], secret_env: 123}]",
+		"subscriptions: [{id: one, enabled: true, url: 'https://x.test', events: [sandbox.lifecycle.created], secret_env: '1BAD_NAME'}]",
+		"subscriptions: [{id: one, enabled: true, url: 'https://x.test', events: [sandbox.lifecycle.created], secret_env: 'BAD-NAME'}]",
+		"subscriptions: [{id: one, enabled: true, url: 'https://x.test', events: [sandbox.lifecycle.created], secret_env: TEST_WEBHOOK_SIGN_MISSING}]",
+		"subscriptions: [{id: one, enabled: true, url: 'https://x.test', events: [sandbox.lifecycle.created], secret_env: TEST_WEBHOOK_SIGN_BLANK}]",
+	} {
+		t.Run(bad, func(t *testing.T) {
+			var c Config
+			require.NoError(t, yaml.Unmarshal([]byte("webhooks:\n  enabled: true\n  "+bad+"\n"), &c))
+			require.True(t, c.Webhooks.Invalid)
+			require.False(t, c.Webhooks.Enabled)
+		})
+	}
+
+	// Inline secret parses, resolves, and stays redacted across JSON and fmt.
+	var inlineCfg Config
+	inlineYAML := "webhooks:\n  enabled: true\n  subscriptions:\n    - id: signed\n      enabled: true\n      url: https://example.test/hook\n      events: [sandbox.lifecycle.created]\n      secret: top-secret-signing-value\n"
+	require.NoError(t, yaml.Unmarshal([]byte(inlineYAML), &inlineCfg))
+	require.False(t, inlineCfg.Webhooks.Invalid)
+	require.NoError(t, inlineCfg.Webhooks.Validate())
+	sec, err := inlineCfg.Webhooks.Subscriptions[0].ResolveSecret()
+	require.NoError(t, err)
+	require.Equal(t, "top-secret-signing-value", sec)
+
+	cfgJSON, err := json.Marshal(inlineCfg)
+	require.NoError(t, err)
+	require.NotContains(t, string(cfgJSON), "top-secret-signing-value")
+	require.NotContains(t, fmt.Sprintf("%+v", inlineCfg), "top-secret-signing-value")
+	subJSON, err := json.Marshal(inlineCfg.Webhooks.Subscriptions[0])
+	require.NoError(t, err)
+	require.NotContains(t, string(subJSON), "top-secret-signing-value")
+	require.NotContains(t, fmt.Sprintf("%+v", inlineCfg.Webhooks.Subscriptions[0]), "top-secret-signing-value")
+
+	// secret_env resolves from environment when enabled.
+	var envCfg Config
+	envYAML := "webhooks:\n  enabled: true\n  subscriptions:\n    - id: env-signed\n      enabled: true\n      url: https://example.test/hook\n      events: [sandbox.lifecycle.created]\n      secret_env: TEST_WEBHOOK_SIGN_SECRET\n"
+	require.NoError(t, yaml.Unmarshal([]byte(envYAML), &envCfg))
+	require.False(t, envCfg.Webhooks.Invalid)
+	require.NoError(t, envCfg.Webhooks.Validate())
+	sec, err = envCfg.Webhooks.Subscriptions[0].ResolveSecret()
+	require.NoError(t, err)
+	require.Equal(t, "env-signing-secret-xyz", sec)
+
+	// Disabled subscription with unset secret_env still validates its env var
+	// name without requiring the secret to be present in the environment.
+	var disabledCfg Config
+	disabledYAML := "webhooks:\n  enabled: true\n  subscriptions:\n    - id: off-env\n      enabled: false\n      url: https://example.test/hook\n      events: [sandbox.lifecycle.created]\n      secret_env: TEST_WEBHOOK_SIGN_MISSING\n"
+	require.NoError(t, yaml.Unmarshal([]byte(disabledYAML), &disabledCfg))
+	require.False(t, disabledCfg.Webhooks.Invalid)
+	require.NoError(t, disabledCfg.Webhooks.Validate())
+}
