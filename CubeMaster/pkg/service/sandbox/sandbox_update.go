@@ -143,6 +143,9 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		lockOpts.TTL = sandboxlock.PauseTTL
 	case "resume":
 		lockOpts.TTL = sandboxlock.ResumeTTL
+		// A resume that must fetch the rootfs on a new node can outlive the
+		// TTL; it is bounded by resumeDispatchBudget instead.
+		lockOpts.KeepAlive = true
 	}
 	err := sandboxlock.WithLock(ctx, req.SandboxID, lockOpts, func(ctx context.Context) error {
 		// Client/HTTP cancel must not abort bookkeeping or release the lock

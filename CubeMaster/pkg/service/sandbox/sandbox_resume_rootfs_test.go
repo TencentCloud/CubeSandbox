@@ -443,16 +443,21 @@ func TestResumeNoSpaceLeftWithRootfsFlagMovesToPeer(t *testing.T) {
 	require.Equal(t, "node-b", place.HostID)
 }
 
-// TestResumeRootfsUnavailableStopsWhenCallerGoneAfterRevert: the first
-// attempt reports RootfsUnavailable, and the caller's ctx is canceled while
-// Cubelet is "in flight" (from inside the CreatePrepared stub, matching a
-// real caller timing out mid-RPC). The loop still reverts RESUMING back to
-// READY (on a context detached from the caller, so the revert itself is not
-// aborted), but must not place or create again once it observes ctx.Err().
-// Uses real pausesnap.BeginResume/RevertResume/GetBySandbox against
+// TestResumeRootfsUnavailableStopsWhenCallerDeadlineSpent: the first attempt
+// reports RootfsUnavailable, and the ctx resumeFromPauseSnapshot was called
+// with is canceled while Cubelet is "in flight" (from inside the
+// CreatePrepared stub). On the real API path Update() always runs this on a
+// context.WithoutCancel derivative, so an HTTP client disconnect can no
+// longer reach here -- but resumeFromPauseSnapshot itself has no such
+// guarantee from its other callers (e.g. an idle-wake reconciliation with its
+// own deadline), so this exercises the same ctx.Err() check generically: the
+// loop still reverts RESUMING back to READY (on a context detached from
+// whatever ctx it was given, so the revert itself is not aborted), but must
+// not place or create again once it observes ctx.Err(). Uses real
+// pausesnap.BeginResume/RevertResume/GetBySandbox against
 // evacuationVolumeDB's PauseSnapshotRecord table so the final READY status
 // is asserted from the DB itself, not a stub.
-func TestResumeRootfsUnavailableStopsWhenCallerGoneAfterRevert(t *testing.T) {
+func TestResumeRootfsUnavailableStopsWhenCallerDeadlineSpent(t *testing.T) {
 	db := evacuationVolumeDB(t)
 	t.Cleanup(localcache.ResetRouteBreakerForTest())
 	const sandboxID, snapID = "sb-caller-gone", "snap-caller-gone"
