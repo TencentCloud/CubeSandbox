@@ -2134,6 +2134,75 @@ class TestFilesystem:
             chunks = list(sb.files.read("/tmp/x.png", format="stream"))
         assert b"".join(chunks) == png
 
+    def test_read_stream_consumes_body_on_demand(self):
+        sb = make_sandbox(envdAccessToken="test-token")
+        sent = []
+
+        def body():
+            for chunk in (b"\x89PNG", b"tail"):
+                sent.append(chunk)
+                yield chunk
+
+        response = httpx.Response(200, content=body())
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.params["path"] == "/tmp/x.png"
+            assert request.url.params["username"] == "alice"
+            assert request.headers["X-Access-Token"] == "test-token"
+            return response
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            sb._client = client
+            chunks = sb.files.read("/tmp/x.png", format="stream", user="alice")
+            assert sent == []
+            assert next(chunks) == b"\x89PNG"
+            assert sent == [b"\x89PNG"]
+            assert b"".join(chunks) == b"tail"
+            assert response.is_closed
+
+    @pytest.mark.parametrize("read_first", [False, True])
+    def test_read_stream_close_does_not_drain_body(self, read_first):
+        sb = make_sandbox()
+
+        def body():
+            yield b"first"
+            pytest.fail("read past the requested chunk")
+
+        response = httpx.Response(200, content=body())
+        with httpx.Client(transport=httpx.MockTransport(lambda _: response)) as client:
+            sb._client = client
+            chunks = sb.files.read("/tmp/file", format="stream")
+            if read_first:
+                assert next(chunks) == b"first"
+            chunks.close()
+            assert response.is_closed
+            assert list(chunks) == []
+
+    def test_read_stream_closes_on_transfer_error(self):
+        sb = make_sandbox()
+
+        def body():
+            yield b"first"
+            raise httpx.ReadError("interrupted")
+
+        response = httpx.Response(200, content=body())
+        with httpx.Client(transport=httpx.MockTransport(lambda _: response)) as client:
+            sb._client = client
+            chunks = sb.files.read("/tmp/file", format="stream")
+            assert next(chunks) == b"first"
+            with pytest.raises(httpx.ReadError, match="interrupted"):
+                next(chunks)
+            assert response.is_closed
+
+    def test_read_stream_reports_http_error_before_iteration(self):
+        sb = make_sandbox()
+        response = httpx.Response(404, stream=httpx.ByteStream(b'{"message":"missing file"}'))
+        with httpx.Client(transport=httpx.MockTransport(lambda _: response)) as client:
+            sb._client = client
+            with pytest.raises(OSError, match="Failed to read /tmp/file: missing file"):
+                sb.files.read("/tmp/file", format="stream")
+            assert response.is_closed
+
     def test_read_empty_content_length_zero(self):
         sb = make_sandbox()
 
