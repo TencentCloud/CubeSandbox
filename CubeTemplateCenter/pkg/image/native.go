@@ -218,6 +218,7 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 
 	jobs := nativeExportConcurrency()
 	sem := make(chan struct{}, jobs)
+	stallTimeout := pullStallTimeout()
 
 	type layerFetch struct {
 		path string
@@ -283,6 +284,15 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 			stopWatch := context.AfterFunc(egCtx, closeSrc)
 			defer stopWatch()
 
+			// A read blocked on a silent connection only returns when the
+			// stream is closed; without this a half-open connection stalls the
+			// build until TCP keepalive gives up, or forever behind a middlebox.
+			var guard *stallGuard
+			if !fromCache {
+				guard = newStallGuard(stallTimeout, closeSrc)
+				defer guard.stop()
+			}
+
 			f, err := os.CreateTemp(prefetchDir, fmt.Sprintf("layer-%03d-*.tar", layerIdx))
 			if err != nil {
 				err = fmt.Errorf("failed to create temp file for layer %d: %w", layerIdx, err)
@@ -298,6 +308,7 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 			pr := &progressReader{
 				Reader: src,
 				onRead: func(n int) {
+					guard.touch()
 					atomic.AddInt64(&downloadedBytes, int64(n))
 					reportProgress(false)
 				},
@@ -320,7 +331,9 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 				if cacheWriter != nil {
 					cacheWriter.Abort()
 				}
-				if ctxErr := egCtx.Err(); ctxErr != nil {
+				if guard.stalled() {
+					err = fmt.Errorf("failed to download layer %d: no data received for %s, the registry connection stalled (tune with %s): %w", layerIdx, stallTimeout, pullStallTimeoutEnv, err)
+				} else if ctxErr := egCtx.Err(); ctxErr != nil {
 					err = fmt.Errorf("failed to download layer %d: %v (context canceled: %w)", layerIdx, err, ctxErr)
 				} else {
 					err = fmt.Errorf("failed to download layer %d: %w", layerIdx, err)
