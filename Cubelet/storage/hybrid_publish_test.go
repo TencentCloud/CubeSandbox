@@ -36,7 +36,8 @@ func TestCubestorUploadStatusRetriesSharedProbeAfterRestart(t *testing.T) {
 	run := store.run
 	timeout := true
 	store.run = func(ctx context.Context, cli string, args ...string) ([]byte, error) {
-		if timeout && cubestorTestArgs(args)[0] == "info" {
+		trimmed := cubestorTestArgs(args)
+		if timeout && len(trimmed) > 0 && trimmed[0] == "info" {
 			timeout = false
 			return nil, context.DeadlineExceeded
 		}
@@ -62,7 +63,8 @@ func TestCubestorUploadStatusRestartsMissingVolumeAndReportsSyncFailure(t *testi
 	cubestorTestImages(t, "rootfs", 8192, store.localDir)
 	run := store.run
 	store.run = func(ctx context.Context, cli string, args ...string) ([]byte, error) {
-		if cubestorTestArgs(args)[0] == "sync" {
+		trimmed := cubestorTestArgs(args)
+		if len(trimmed) > 0 && trimmed[0] == "sync" {
 			return nil, errors.New("injected sync failure")
 		}
 		return run(ctx, cli, args...)
