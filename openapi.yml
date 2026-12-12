@@ -1744,6 +1744,26 @@ paths:
       - apiKeyAuth: []
 components:
   schemas:
+    AgentCredential:
+      type: object
+      description: Runtime credential binding. CubeAPI generates a fresh placeholder on create.
+      required:
+      - name
+      - secret
+      - allowed_hosts
+      properties:
+        allowed_hosts:
+          type: array
+          items:
+            type: string
+        injection_location:
+          $ref: '#/components/schemas/InjectionLocation'
+        name:
+          type: string
+        secret:
+          type: string
+          writeOnly: true
+      additionalProperties: false
     ApiError:
       type: object
       required:
@@ -2410,6 +2430,14 @@ components:
       properties:
         status:
           type: string
+    InjectionLocation:
+      type: object
+      properties:
+        body:
+          type: boolean
+        header:
+          type: boolean
+      additionalProperties: false
     ListedSandbox:
       type: object
       description: One entry in GET /sandboxes (RunningSandbox in OpenAPI spec).
@@ -3318,6 +3346,10 @@ components:
           type:
           - boolean
           - 'null'
+        credentials:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentCredential'
         denyOut:
           type:
           - array
@@ -3899,6 +3931,10 @@ components:
           type:
           - boolean
           - 'null'
+        credentials:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentCredential'
         denyOut:
           type:
           - array

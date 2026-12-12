@@ -972,10 +972,28 @@ pub struct CubeNetworkConfig {
     /// L7 egress rules, evaluated first-match-wins in list order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<CubeEgressRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<CubeAgentCredential>,
     /// Set by CubeMaster when the persisted config carried rules (which are
     /// scrubbed from this same payload).
     #[serde(default, rename = "rules_present")]
     pub rules_present: Option<bool>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CubeAgentCredential {
+    pub name: String,
+    pub placeholder: String,
+    pub secret: String,
+    pub allowed_hosts: Vec<String>,
+    pub header: bool,
+    pub body: bool,
+}
+
+impl std::fmt::Debug for CubeAgentCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CubeAgentCredential([redacted])")
+    }
 }
 
 /// L7 egress rule forwarded to CubeMaster (camelCase wire keys).

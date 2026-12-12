@@ -50,6 +50,43 @@ pub enum SandboxState {
     Unknown,
 }
 
+/// Runtime credential binding. CubeAPI generates a fresh placeholder on create.
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCredential {
+    pub name: String,
+    #[schema(write_only)]
+    pub secret: String,
+    #[serde(alias = "allowedHosts")]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default = "InjectionLocation::both", alias = "injectionLocation")]
+    pub injection_location: InjectionLocation,
+}
+
+impl std::fmt::Debug for AgentCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AgentCredential([redacted])")
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InjectionLocation {
+    #[serde(default)]
+    pub header: bool,
+    #[serde(default)]
+    pub body: bool,
+}
+
+impl InjectionLocation {
+    fn both() -> Self {
+        Self {
+            header: true,
+            body: true,
+        }
+    }
+}
+
 /// Network configuration for sandbox egress/ingress control.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
 pub struct SandboxNetworkConfig {
@@ -87,6 +124,8 @@ pub struct SandboxNetworkConfig {
     )]
     #[schema(value_type = Option<SandboxNetworkRulesInput>)]
     pub rules: Option<Vec<EgressRule>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<AgentCredential>,
 }
 
 impl SandboxNetworkConfig {
@@ -98,6 +137,7 @@ impl SandboxNetworkConfig {
             && self.deny_out.is_none()
             && self.mask_request_host.is_none()
             && self.rules.is_none()
+            && self.credentials.is_empty()
     }
 }
 
@@ -1318,6 +1358,8 @@ pub struct UpdateSandboxNetworkRequest {
     pub mask_request_host: Option<String>,
     #[serde(default)]
     pub rules: Option<EgressRulesInput>,
+    #[serde(default)]
+    pub credentials: Vec<AgentCredential>,
 }
 
 impl UpdateSandboxNetworkRequest {
@@ -1336,6 +1378,7 @@ impl UpdateSandboxNetworkRequest {
             allow_out: self.allow_out,
             deny_out: self.deny_out,
             mask_request_host: self.mask_request_host,
+            credentials: self.credentials,
             rules,
         };
         let network = if network.is_empty() {
