@@ -100,6 +100,16 @@ if [[ -n "${TC_NODE_IP}" ]]; then
   export CUBE_TEMPLATE_CENTER_NODE_IP="${TC_NODE_IP}"
 fi
 
+# Layered EROFS template builds run the static mkfs.erofs the package ships
+# next to templatecenter (pinned erofs-utils release, see
+# build-release-bundle.sh). An explicit CUBE_TEMPLATE_CENTER_MKFS_EROFS wins.
+# Without either, templatecenter looks for mkfs.erofs on PATH and, lacking the
+# pinned release, builds ext4 rootfs only.
+TC_MKFS_EROFS="${TOOLBOX_ROOT}/CubeTemplateCenter/bin/mkfs.erofs"
+if [[ -z "${CUBE_TEMPLATE_CENTER_MKFS_EROFS:-}" && -x "${TC_MKFS_EROFS}" ]]; then
+  export CUBE_TEMPLATE_CENTER_MKFS_EROFS="${TC_MKFS_EROFS}"
+fi
+
 if mkdir -p "${TC_ARTIFACT_STORE_DIR}" >/dev/null 2>&1; then
   export CUBE_TEMPLATE_CENTER_ARTIFACT_STORE_DIR="${TC_ARTIFACT_STORE_DIR}"
 else
