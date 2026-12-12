@@ -38,7 +38,7 @@ type pauseSnapshotConfig struct {
 	DestinationURL string  `json:"destination_url"`
 	MemoryVolURL   *string `json:"memory_vol_url,omitempty"`
 	// SnapshotType is the same wire value CommitSandbox passes to
-	// cube-runtime (--snapshot-type): soft-dirty, incremental, or full.
+	// cube-runtime (--snapshot-type): soft-dirty, incremental, sparse-full, or full.
 	SnapshotType string `json:"snapshot_type,omitempty"`
 }
 
@@ -55,6 +55,7 @@ type pauseStageTimings struct {
 	RootfsCloneMS       float64 `json:"rootfs_clone_ms"`
 	SpecWriteMS         float64 `json:"spec_write_ms"`
 	RootfsSpecWallMS    float64 `json:"rootfs_spec_wall_ms"`
+	MemoryFreezeMS      float64 `json:"memory_freeze_ms"`
 	PackageFinalizeMS   float64 `json:"package_finalize_ms"`
 	DestroyLiveMS       float64 `json:"destroy_live_ms"`
 	CubeletTotalMS      float64 `json:"cubelet_total_ms"`
@@ -364,7 +365,7 @@ var (
 	pausePrepareMetadata   = snapshotWorkLayout.prepareWork
 	pauseReleaseMetadata   = snapshotWorkLayout.releaseMetadata
 	pauseCleanupObjects    = cleanupCowSnapshotObjectsOn
-	pauseCommitRootfs      = storage.CommitRootfsFor
+	pauseCommitRootfs      = storage.CommitPauseRootfsFor
 	pauseDeactivateObjects = deactivateCowSnapshotObjectsOn
 	pauseFinalizePackage   = storage.FinalizePublishedPackage
 	pauseDestroyLive       = (*service).destroyLiveAfterPause
@@ -455,17 +456,19 @@ func (s *service) updateWithPauseCow(
 	// Probes would see a frozen guest as dead and restart it mid-pause.
 	// A failed pause resumes them; a successful pause leaves them stopped
 	// until Resume creates the sandbox again.
-	if s.restarts != nil && s.restarts.Suspend(req.SandboxID) {
-		defer func() {
-			if !ret.IsSuccessCode(rsp.Ret.RetCode) {
-				s.restarts.Resume(req.SandboxID)
-			}
-		}()
+	suspended := false
+	if s.restarts != nil {
+		suspended = s.restarts.Suspend(req.SandboxID)
 	}
+	defer func() {
+		if suspended && !ret.IsSuccessCode(rsp.Ret.RetCode) {
+			s.restarts.Resume(req.SandboxID)
+		}
+	}()
 
 	// Cheap exec preflight before layout / memory clone / preStop. Open exec
-	// sessions make PauseToSnapshot fail with the same busy wording; CLM
-	// retries about every 5s and must not redo JuiceFS clone work each cycle.
+	// sessions make PauseToSnapshot fail with the same busy wording. Avoid
+	// redoing JuiceFS clone work on each retry while a session is still open.
 	// Skip the preflight when the shim declares it does not route the action.
 	if shimSupportsCheckPauseAllowed(s.shimCapabilitiesForPause(ctx, sb)) {
 		if busyErr := s.preflightPauseNotBusy(ctx, sb); busyErr != nil {
@@ -689,6 +692,9 @@ func (s *service) updateWithPauseCow(
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
 	}
+	if s.idle != nil {
+		s.idle.Disarm(sb)
+	}
 	stageTimings.VMMPauseWriteSyncMS = durationMS(time.Since(vmmPauseStarted))
 	// Disk after memory freeze: live rootfs volume is still present until
 	// keep_tombstone Destroy. If this fails the MicroVM is already gone —
@@ -713,6 +719,24 @@ func (s *service) updateWithPauseCow(
 		specErr = recordWritableLayer(layout.MetaWork, effectiveSandboxWritableLayer(sb))
 	}
 	stageTimings.SpecWriteMS = durationMS(time.Since(specWriteStarted))
+	// Match CommitSandbox: after the guest is frozen, rootfs cloning and
+	// flushing the independent cubestor memory device cache can run together.
+	// Hybrid keeps the memory device attached (with its page-cache pin) so a
+	// same-node Resume hits a warm page cache; cross-node Resume detaches the
+	// origin device asynchronously during tombstone cleanup.
+	// Always join rootfs before handling errors so cleanup cannot race it.
+	memoryFreezeStarted := time.Now()
+	var (
+		memoryDeactivateStarted bool
+		memoryDeactivateErr     error
+	)
+	if storage.IsCubestorBackend(backend) {
+		memoryDeactivateStarted = true
+		memoryDeactivateErr = storage.FlushObjectCacheFor(
+			workCtx, backend, memoryObject.Name, memoryObject.Kind,
+		)
+	}
+	stageTimings.MemoryFreezeMS = durationMS(time.Since(memoryFreezeStarted))
 	rootfsResult := <-rootfsReady
 	stageTimings.RootfsCloneMS = durationMS(rootfsResult.duration)
 	stageTimings.RootfsSpecWallMS = durationMS(time.Since(rootfsSpecStarted))
@@ -726,6 +750,9 @@ func (s *service) updateWithPauseCow(
 			fmt.Sprintf("failed to create pause rootfs snapshot: %v", err))
 	}
 
+	if memoryDeactivateErr != nil {
+		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to freeze pause memory: %v", memoryDeactivateErr))
+	}
 	if specErr != nil {
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to write pause sandbox_spec: %v", specErr))
 	}
@@ -734,7 +761,11 @@ func (s *service) updateWithPauseCow(
 	}
 	packageFinalizeStarted := time.Now()
 	// Do not write memory.dev — restore uses catalog vol name + ResolveDevPath.
-	if err := pauseDeactivateObjects(workCtx, stepLog, backend, memoryObject, rootfsObject); err != nil {
+	memoryToDeactivate := memoryObject
+	if memoryDeactivateStarted {
+		memoryToDeactivate = nil // already drained; unsupported backends use the fallback
+	}
+	if err := pauseDeactivateObjects(workCtx, stepLog, backend, memoryToDeactivate, rootfsObject); err != nil {
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to deactivate pause snapshot objects: %v", err))
 	}
 	if err := layout.publish(); err != nil {
@@ -745,20 +776,9 @@ func (s *service) updateWithPauseCow(
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to expose shim spec dir: %v", err))
 	}
 
-	if err := storage.WriteSnapshotCatalogFor(backend, &storage.SnapshotCatalogEntry{
-		SnapshotID:      snapID,
-		InstanceType:    "cubebox",
-		SpecDir:         specDir,
-		SnapshotPath:    layout.Home,
-		MetaDir:         layout.MetaDir,
-		RootfsVol:       rootfsObject.Name,
-		RootfsKind:      rootfsObject.Kind,
-		MemoryVol:       memoryObject.Name,
-		MemoryKind:      memoryObject.Kind,
-		RootfsSizeBytes: rootfsObject.SizeBytes,
-		Kind:            storage.CatalogKindPauseSnapshot,
-		Backend:         backend,
-	}); err != nil {
+	if err := storage.WriteSnapshotCatalogFor(backend, buildPauseSnapshotCatalogEntry(
+		sb, backend, snapID, specDir, layout, rootfsObject, memoryObject,
+	)); err != nil {
 		// catalog.json is required for Resume / List / cross-node; do not mark
 		// PAUSED without it (sandbox_spec already fails hard above).
 		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
@@ -1097,7 +1117,7 @@ func firstPauseSnapshotID(candidates []string, allowCatalogMiss bool, backend st
 
 func lookupPauseCatalog(id, preferred string) (*storage.SnapshotCatalogEntry, string) {
 	seen := map[string]struct{}{}
-	for _, backend := range []string{preferred, cow.BackendS3, cow.BackendXFS, cow.BackendJFS} {
+	for _, backend := range []string{preferred, cow.BackendS3, cow.BackendXFS, cow.BackendJFS, cow.BackendCubestor} {
 		backend = strings.TrimSpace(backend)
 		if backend == "" {
 			continue
@@ -1168,4 +1188,140 @@ func (s *service) bestEffortCleanupPauseSnapshot(ctx context.Context, requestID,
 		return false
 	}
 	return true
+}
+
+func buildPauseSnapshotCatalogEntry(
+	sb *cubeboxstore.CubeBox,
+	backend, snapID, specDir string,
+	layout snapshotWorkLayout,
+	rootfsObject, memoryObject *storage.CowSnapshotObject,
+) *storage.SnapshotCatalogEntry {
+	// Preserve component versions captured when the sandbox was created so
+	// cross-node or post-restart resume can re-resolve pinned local paths
+	// without falling back to snapshot/config.json.
+	CaptureForCubeBox(sb)
+	var frozenVersions map[string]string
+	if sb != nil {
+		frozenVersions = cloneStringMap(sb.ComponentVersions)
+	}
+	return &storage.SnapshotCatalogEntry{
+		SnapshotID:        snapID,
+		InstanceType:      "cubebox",
+		SpecDir:           specDir,
+		SnapshotPath:      layout.Home,
+		MetaDir:           layout.MetaDir,
+		RootfsVol:         rootfsObject.Name,
+		RootfsKind:        rootfsObject.Kind,
+		MemoryVol:         memoryObject.Name,
+		MemoryKind:        memoryObject.Kind,
+		RootfsSizeBytes:   rootfsObject.SizeBytes,
+		ComponentVersions: frozenVersions,
+		Kind:              storage.CatalogKindPauseSnapshot,
+		Backend:           backend,
+	}
+}
+
+var (
+	deactivateSnapshotMemoryForFn      = storage.DeactivateObjectFor
+	removeCubestorLocalPauseMetadataFn = storage.RemoveCubestorLocalPauseMetadata
+)
+
+const asyncDetachSnapshotMemoryTimeout = 30 * time.Second
+
+// detachPausedTombstoneMemoryAsync cleans up origin-only cubestor pause state
+// in the background after a cross-node Resume drops the PAUSED tombstone:
+// detaches the pause snapshot memory block device and removes the origin's
+// local metadata package copy (leaving the shared package intact for the
+// target node), keeping the Resume RPC off this critical path.
+func (s *service) detachPausedTombstoneMemoryAsync(ctx context.Context, backend, snapID, excludeSandboxID string) {
+	if strings.TrimSpace(snapID) == "" {
+		return
+	}
+	baseCtx := context.WithoutCancel(ctx)
+	go func() {
+		detachCtx, cancel := context.WithTimeout(baseCtx, asyncDetachSnapshotMemoryTimeout)
+		defer cancel()
+		s.bestEffortDetachSnapshotMemory(detachCtx, backend, snapID, excludeSandboxID)
+		s.bestEffortRemoveCubestorLocalPauseMetadata(detachCtx, backend, snapID, excludeSandboxID)
+	}()
+}
+
+func (s *service) hasLiveSandboxForPauseSnap(snapID, excludeSandboxID string) bool {
+	for _, other := range s.listCubeboxes() {
+		if other == nil || other.ID == excludeSandboxID {
+			continue
+		}
+		if !sandboxLiveForPauseKeep(other) {
+			continue
+		}
+		if other.RestoreBaseID() == snapID || stampedPauseSnapshotID(other) == snapID {
+			return true
+		}
+	}
+	return false
+}
+
+// bestEffortRemoveCubestorLocalPauseMetadata removes the origin node's local
+// cubestor pause metadata package once no remaining live sandbox on this node
+// references snapID, without touching the shared copy on remote storage.
+func (s *service) bestEffortRemoveCubestorLocalPauseMetadata(ctx context.Context, backend, snapID, excludeSandboxID string) {
+	snapID = strings.TrimSpace(snapID)
+	if snapID == "" {
+		return
+	}
+	if !storage.IsCubestorBackend(backend) {
+		if _, used := lookupPauseCatalog(snapID, backend); !storage.IsCubestorBackend(used) {
+			return
+		}
+	}
+	if s.hasLiveSandboxForPauseSnap(snapID, excludeSandboxID) {
+		return
+	}
+	if err := removeCubestorLocalPauseMetadataFn(ctx, snapID); err != nil {
+		log.G(ctx).Warnf("remove local cubestor pause metadata (snap=%s) failed: %v", snapID, err)
+	}
+}
+
+// bestEffortDetachSnapshotMemory detaches a cubestor snapshot's memory block
+// device on this node once no remaining live sandbox references snapID.
+// Base templates stay attached for warm reuse; runtime and pause snapshots are
+// detached without deleting their local/shared image files so NBD/NVMe slots
+// and cubestord FDs are released cleanly on Destroy, Rollback, and cross-node
+// Resume tombstone cleanup.
+func (s *service) bestEffortDetachSnapshotMemory(ctx context.Context, backend, snapID, excludeSandboxID string) {
+	snapID = strings.TrimSpace(snapID)
+	if snapID == "" {
+		return
+	}
+	if !storage.IsCubestorBackend(backend) {
+		if _, used := lookupPauseCatalog(snapID, backend); !storage.IsCubestorBackend(used) {
+			return
+		}
+		backend = cow.BackendCubestor
+	}
+	if s.hasLiveSandboxForPauseSnap(snapID, excludeSandboxID) {
+		return
+	}
+	var memVol, memKind string
+	if entry, err := getLocalSnapshotForFn(ctx, backend, snapID); err == nil && entry != nil {
+		if strings.EqualFold(strings.TrimSpace(entry.Kind), storage.CatalogKindTemplate) {
+			return
+		}
+		memVol = strings.TrimSpace(entry.MemoryVol)
+		memKind = strings.TrimSpace(entry.MemoryKind)
+	} else if strings.HasPrefix(snapID, "snap-") {
+		memVol = fmt.Sprintf("tpl-%s-memory", snapID)
+		memKind = storage.CowKindSnapshot
+	} else {
+		return
+	}
+	if memVol == "" {
+		return
+	}
+	if memKind == "" {
+		memKind = storage.CowKindSnapshot
+	}
+	if err := deactivateSnapshotMemoryForFn(ctx, backend, memVol, memKind); err != nil {
+		log.G(ctx).Warnf("detach cubestor snapshot memory %s (snap=%s) failed: %v", memVol, snapID, err)
+	}
 }

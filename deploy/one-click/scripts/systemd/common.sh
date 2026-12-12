@@ -99,6 +99,7 @@ load_runtime_env() {
     return 0
   fi
 
+  reject_shared_idle_settings "${ENV_FILE}"
   [[ $- == *u* ]] && had_nounset=1
   set +u
   set -a

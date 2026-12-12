@@ -6,6 +6,7 @@ package restoreplace
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -82,6 +83,32 @@ func TestCanCrossNode(t *testing.T) {
 	}
 	if !CanCrossNode(constants.SnapshotBackendJFS, constants.RemoteStatusReady) {
 		t.Fatal("jfs ready must allow cross")
+	}
+}
+
+func TestDecideSkipsExcludedOrigin(t *testing.T) {
+	resetPlacementSeams(t)
+	origin := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
+	peer := &node.Node{InsID: "node-b", IP: "10.0.0.2", Healthy: true}
+	lookupNodeFn = func(nodeID, nodeIP string) *node.Node { return origin }
+	selectPinnedFn = func(sel *selctx.SelectorCtx, pinned node.NodeList) (*node.Node, error) {
+		t.Fatal("an excluded origin must not be selected")
+		return nil, nil
+	}
+	listCompatibleFn = func(ctx context.Context, origin *nodemeta.HostFacts) ([]compatibleCandidate, error) {
+		return []compatibleCandidate{{NodeID: "node-b", NodeIP: "10.0.0.2"}}, nil
+	}
+	selectNodeFn = func(ctx context.Context, instanceType string, reqRes *selctx.RequestResource, scope []string) (*node.Node, error) {
+		return peer, nil
+	}
+	in := s3ReadyInput("node-a")
+	in.ExcludeNodes = []string{"node-a"}
+	got, err := Decide(context.Background(), in)
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if !got.CrossNode || got.NodeID != "node-b" {
+		t.Fatalf("want peer node-b, got %+v", got)
 	}
 }
 
@@ -455,6 +482,16 @@ func TestDecideCrossNodeFailsWhenQueryHasNoMatchingPeer(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "no compatible node") {
 		t.Fatalf("want no-compatible-node, got %v", err)
 	}
+	if errors.Is(err, ErrScopeUnsatisfiable) {
+		t.Fatalf("empty RequestedScope must not be classified as ErrScopeUnsatisfiable: %v", err)
+	}
+
+	scoped := s3ReadyInput("node-a")
+	scoped.RequestedScope = []string{"node-z"}
+	_, err = Decide(context.Background(), scoped)
+	if !errors.Is(err, ErrScopeUnsatisfiable) {
+		t.Fatalf("want ErrScopeUnsatisfiable when RequestedScope has no compatible peer, got %v", err)
+	}
 }
 
 func TestDecideSkipsOriginOutsideRequestedScope(t *testing.T) {
@@ -476,6 +513,9 @@ func TestDecideSkipsOriginOutsideRequestedScope(t *testing.T) {
 	_, err := Decide(context.Background(), in)
 	if err == nil || !strings.Contains(err.Error(), "cannot restore cross-node") {
 		t.Fatalf("want origin-only failure, got %v", err)
+	}
+	if !errors.Is(err, ErrScopeUnsatisfiable) {
+		t.Fatalf("want ErrScopeUnsatisfiable when RequestedScope excludes pinned origin, got %v", err)
 	}
 }
 

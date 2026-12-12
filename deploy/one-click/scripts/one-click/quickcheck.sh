@@ -322,6 +322,7 @@ quickcheck_main() {
   local MASTER_ADDR
   MASTER_ADDR="$(resolve_control_plane_cubemaster_addr)"
   local CUBELET_EGRESS_DUMP_URL="${CUBELET_EGRESS_DUMP_URL:-http://127.0.0.1:9998/v1/policies/dump}"
+  local CUBE_EGRESS_ADMIN_HEALTH_URL="${CUBE_EGRESS_ADMIN_HEALTH_URL:-http://127.0.0.1:${CUBE_EGRESS_ADMIN_PORT:-9091}/admin/v1/health}"
   local CUBE_API_HEALTH_ADDR="${CUBE_API_HEALTH_ADDR:-127.0.0.1:3000}"
   local CUBE_OPS_HEALTH_ADDR="${CUBE_OPS_HEALTH_ADDR:-127.0.0.1:3010}"
   local ROLE
@@ -352,6 +353,7 @@ quickcheck_main() {
   # health-endpoint overrides reach curl unchecked otherwise.
   validate_host_port "${MASTER_ADDR}" "cubemaster address"
   validate_http_url "${CUBELET_EGRESS_DUMP_URL}" "CUBELET_EGRESS_DUMP_URL"
+  validate_http_url "${CUBE_EGRESS_ADMIN_HEALTH_URL}" "CUBE_EGRESS_ADMIN_HEALTH_URL"
   if [[ "${ROLE}" == "compute" ]]; then
     validate_host_port "${OPS_ADDR}" "cubeops address"
   fi
@@ -365,6 +367,7 @@ quickcheck_main() {
   echo "[quickcheck] role=${ROLE}"
   echo "[quickcheck] cubemaster=${MASTER_ADDR}"
   echo "[quickcheck] cubelet-egress-dump=${CUBELET_EGRESS_DUMP_URL}"
+  echo "[quickcheck] cube-egress-health=${CUBE_EGRESS_ADMIN_HEALTH_URL}"
   if [[ "${ROLE}" == "compute" ]]; then
     echo "[quickcheck] cubeops=${OPS_ADDR}"
   fi
@@ -375,9 +378,11 @@ quickcheck_main() {
 
   echo "[quickcheck] check systemd units"
   check_unit_active cube-sandbox-cubelet.service
-  # The targets only Wants= this unit, so a failed start would otherwise go
+  # The targets only Wants= these units, so a failed start would otherwise go
   # unnoticed by the installer.
   check_unit_active cube-sandbox-cube-egress-net.service
+  check_unit_active cube-sandbox-cube-egress.service
+  check_http "${CUBE_EGRESS_ADMIN_HEALTH_URL}"
   # ops-agent ships wherever cubelet does (compute role and all-in-one
   # control); check the unit and its local health endpoint.
   check_unit_active cube-sandbox-ops-agent.service
@@ -394,6 +399,26 @@ quickcheck_main() {
     check_unit_active cube-sandbox-s3lvol.service
     wait_until "s3lvol data-plane layout mismatch (rcow_recovery.sh --verify-only failed)" \
       s3lvol_recovery_verify_ok
+  fi
+  if [[ "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" && "${ONE_CLICK_QUICKCHECK_SKIP_CUBESTOR:-0}" != "1" ]]; then
+    local cubestor_share="${CUBE_CUBESTOR_SHARE_DIR:-/data/cubelet/storage/cubestor/share}"
+    local cubestor_ctl="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
+    echo "[quickcheck] check cube-sandbox-cubestor.service"
+    check_unit_active cube-sandbox-cubestor.service
+    cubestor_share_mounted() {
+      findmnt -rn -T "${cubestor_share}" -o FSTYPE 2>/dev/null | grep -qx 'fuse.juicefs'
+    }
+    wait_until "Cubestor share is not a JuiceFS mount: ${cubestor_share}" cubestor_share_mounted
+    if [[ "${cubestor_ctl}" == /* ]]; then
+      check_socket "${cubestor_ctl}"
+    fi
+    if command -v docker >/dev/null 2>&1; then
+      check_container_ready "${CUBE_CUBESTOR_CUBESTORD_CONTAINER_NAME:-cube-sandbox-cubestord}"
+      check_container_ready "${CUBE_CUBESTOR_JFS_CONTAINER_NAME:-cube-sandbox-cubestor-jfs}"
+      if docker container inspect cube-sandbox-cubestor-redis >/dev/null 2>&1; then
+        check_container_ready cube-sandbox-cubestor-redis
+      fi
+    fi
   fi
   if [[ "${ROLE}" != "compute" ]]; then
     if [[ "${SKIP_LOCAL_MYSQL}" -eq 1 ]]; then
@@ -435,15 +460,18 @@ quickcheck_main() {
     fi
   fi
 
-  if command -v docker >/dev/null 2>&1 && [[ "${ROLE}" != "compute" ]]; then
+  if command -v docker >/dev/null 2>&1; then
     echo "[quickcheck] check container runtime state"
-    [[ "${SKIP_LOCAL_MYSQL}" -eq 1 ]] || check_container_ready "${CUBE_SANDBOX_MYSQL_CONTAINER:-cube-sandbox-mysql}"
-    [[ -n "${CUBE_EXTERNAL_REDIS_CLUSTER_NODES:-}" || -n "${EXTERNAL_REDIS_HOST}" || -n "${EXTERNAL_REDIS_MASTER_NAME}" ]] || check_container_ready "${CUBE_SANDBOX_REDIS_CONTAINER:-cube-sandbox-redis}"
-    [[ "${CUBE_SANDBOX_MINIO_ENABLED:-1}" == "1" ]] && check_container_ready "${CUBE_SANDBOX_MINIO_CONTAINER:-cube-sandbox-minio}"
-    check_container_ready "${CUBE_PROXY_CONTAINER_NAME:-cube-proxy}"
-    check_container_ready "${CUBE_PROXY_COREDNS_CONTAINER:-cube-proxy-coredns}"
-    if [[ "${WEB_UI_ENABLE:-1}" == "1" ]]; then
-      check_container_ready "${WEB_UI_CONTAINER_NAME:-cube-webui}"
+    check_container_ready "${CUBE_SANDBOX_CUBE_EGRESS_CONTAINER:-cube-egress}"
+    if [[ "${ROLE}" != "compute" ]]; then
+      [[ "${SKIP_LOCAL_MYSQL}" -eq 1 ]] || check_container_ready "${CUBE_SANDBOX_MYSQL_CONTAINER:-cube-sandbox-mysql}"
+      [[ -n "${CUBE_EXTERNAL_REDIS_CLUSTER_NODES:-}" || -n "${EXTERNAL_REDIS_HOST}" || -n "${EXTERNAL_REDIS_MASTER_NAME}" ]] || check_container_ready "${CUBE_SANDBOX_REDIS_CONTAINER:-cube-sandbox-redis}"
+      [[ "${CUBE_SANDBOX_MINIO_ENABLED:-1}" == "1" ]] && check_container_ready "${CUBE_SANDBOX_MINIO_CONTAINER:-cube-sandbox-minio}"
+      check_container_ready "${CUBE_PROXY_CONTAINER_NAME:-cube-proxy}"
+      check_container_ready "${CUBE_PROXY_COREDNS_CONTAINER:-cube-proxy-coredns}"
+      if [[ "${WEB_UI_ENABLE:-1}" == "1" ]]; then
+        check_container_ready "${WEB_UI_CONTAINER_NAME:-cube-webui}"
+      fi
     fi
   fi
 

@@ -397,3 +397,80 @@ store:
 		t.Fatal("CUBE_OPS_STORE_FS_SHARED=true")
 	}
 }
+
+func TestLoad_DefaultPausedReleaseRatio(t *testing.T) {
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(yamlPath, []byte(`database_url: "mysql://root:pass@127.0.0.1:3306/testdb"
+default_paused_release_ratio: 0.5
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUBE_OPS_CONFIG", yamlPath)
+	t.Setenv("CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO", "")
+
+	// Empty env leaves YAML value intact.
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load from YAML: %v", err)
+	}
+	if cfg.DefaultPausedReleaseRatio == nil || *cfg.DefaultPausedReleaseRatio != 0.5 {
+		t.Fatalf("DefaultPausedReleaseRatio = %v, want 0.5", cfg.DefaultPausedReleaseRatio)
+	}
+
+	// Env overrides YAML (including boundary values 0 and 1).
+	for _, tc := range []struct {
+		env  string
+		want float64
+	}{
+		{"0", 0},
+		{"1", 1},
+		{"0.75", 0.75},
+	} {
+		t.Setenv("CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO", tc.env)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load env=%q: %v", tc.env, err)
+		}
+		if cfg.DefaultPausedReleaseRatio == nil || *cfg.DefaultPausedReleaseRatio != tc.want {
+			t.Fatalf("env=%q: got %v, want %v", tc.env, cfg.DefaultPausedReleaseRatio, tc.want)
+		}
+	}
+
+	// Unset YAML + unset env yields nil.
+	emptyYAML := filepath.Join(dir, "empty.yaml")
+	if err := os.WriteFile(emptyYAML, []byte(`database_url: "mysql://root:pass@127.0.0.1:3306/testdb"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUBE_OPS_CONFIG", emptyYAML)
+	t.Setenv("CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO", "")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load unset: %v", err)
+	}
+	if cfg.DefaultPausedReleaseRatio != nil {
+		t.Fatalf("unset DefaultPausedReleaseRatio = %v, want nil", *cfg.DefaultPausedReleaseRatio)
+	}
+
+	// Invalid / out-of-range env values fail fast.
+	for _, bad := range []string{"-0.1", "1.1", "abc", "NaN", "Inf", "-Inf"} {
+		t.Setenv("CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("env=%q: expected Load error, got nil", bad)
+		}
+	}
+
+	// Out-of-range YAML value fails fast.
+	badYAML := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(badYAML, []byte(`database_url: "mysql://root:pass@127.0.0.1:3306/testdb"
+default_paused_release_ratio: 1.5
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUBE_OPS_CONFIG", badYAML)
+	t.Setenv("CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("out-of-range YAML default_paused_release_ratio must fail Load")
+	}
+}

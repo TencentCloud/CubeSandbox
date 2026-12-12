@@ -3,8 +3,7 @@
 //
 
 // Package sandboxlock serializes Master sandbox lifecycle RPCs that must not
-// overlap on one sandboxID: pause / resume (including CLM auto-pause /
-// auto-resume, which call Master Update) and delete.
+// overlap on one sandboxID: pause, resume, delete, and idle policy mutations.
 //
 // Contract: callers MUST hold the lock until the operation reaches a terminal
 // Master outcome (success or recorded failure). Do not return from the
@@ -42,6 +41,8 @@ const (
 	// PauseTTL covers Cubelet Update(pause): PauseToSnapshot + in-process
 	// keep_tombstone Destroy under pauseCubeletRPCTimeout (120s), plus Master Complete.
 	PauseTTL = 180 * time.Second
+	// AttachTTL bounds a volume attach RPC and any fallback status reconciliation.
+	AttachTTL = 210 * time.Second
 	// ResumeTTL is an alias of LifecycleTTL for resume callers.
 	ResumeTTL = LifecycleTTL
 	// DeleteTTL is an alias of LifecycleTTL for delete callers.
@@ -69,14 +70,17 @@ type doer interface {
 type Options struct {
 	TTL           time.Duration
 	RetryInterval time.Duration
+	// FailFast returns ErrLockNotAcquired on the first missed SET NX.
+	// Attach uses it so a pause, resume, delete, or other holder is a
+	// conflict instead of a wait that can outlast the caller's deadline.
+	FailFast bool
 	// Value is an optional debug prefix stored with the random lock token
 	// (e.g. "pause"). Ownership always uses a per-acquire UUID suffix.
 	Value string
 }
 
 // WithLock waits for the per-sandbox op lock, runs fn, then token-safe unlock.
-// Covered callers: pause, resume, delete (auto-pause / auto-resume go through
-// Master Update and therefore share this lock).
+// Policy writes, Connect, and sandbox lifecycle operations share this lock.
 func WithLock(ctx context.Context, sandboxID string, opts Options, fn func(context.Context) error) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
@@ -130,9 +134,7 @@ func acquire(ctx context.Context, r doer, key, val string, opts Options) error {
 	if ttlSec < 1 {
 		ttlSec = 1
 	}
-	ticker := time.NewTicker(opts.RetryInterval)
-	defer ticker.Stop()
-
+	var ticker *time.Ticker
 	for {
 		reply, err := r.Do("SET", key, val, "NX", "EX", ttlSec)
 		if err != nil {
@@ -140,6 +142,13 @@ func acquire(ctx context.Context, r doer, key, val string, opts Options) error {
 		}
 		if s, ok := reply.(string); ok && s == "OK" {
 			return nil
+		}
+		if opts.FailFast {
+			return ErrLockNotAcquired
+		}
+		if ticker == nil {
+			ticker = time.NewTicker(opts.RetryInterval)
+			defer ticker.Stop()
 		}
 		select {
 		case <-ctx.Done():

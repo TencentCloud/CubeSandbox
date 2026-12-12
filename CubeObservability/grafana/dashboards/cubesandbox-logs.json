@@ -44,6 +44,22 @@
       "includeVars": false,
       "keepTime": true,
       "targetBlank": false
+    },
+    {
+      "title": "Component metrics",
+      "type": "link",
+      "url": "/d/cubesandbox-components",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "title": "Network metrics",
+      "type": "link",
+      "url": "/d/cubesandbox-network",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
     }
   ],
   "liveNow": false,
@@ -61,7 +77,7 @@
       },
       "id": 1,
       "options": {
-        "content": "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. Sandbox ID is a regex text filter so historical IDs remain searchable without high-cardinality index labels. The text filter uses RE2. The collapsed component log row requires observability.logs.components.enabled=true (Helm only).",
+        "content": "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. Sandbox ID is a regex text filter so historical IDs remain searchable without high-cardinality index labels. The text filter uses RE2. Component logs are the CubeSandbox services' own logs; enable them with CUBE_LOGS_COMPONENTS_ENABLED=1 (one-click) or observability.logs.components.enabled=true (Helm).",
         "mode": "markdown"
       },
       "pluginVersion": "10.4.0",
@@ -189,13 +205,15 @@
         "y": 23
       },
       "id": 5,
+      "title": "Component logs",
+      "type": "row",
       "panels": [
         {
           "datasource": {
             "type": "loki",
             "uid": "$loki_datasource"
           },
-          "description": "Component container log lines per component (Helm component logs).",
+          "description": "Component log lines per component.",
           "fieldConfig": {
             "defaults": {
               "custom": {
@@ -309,7 +327,7 @@
             "type": "loki",
             "uid": "$loki_datasource"
           },
-          "description": "Component container logs for the selected components.",
+          "description": "Component logs for the selected components.",
           "gridPos": {
             "h": 12,
             "w": 24,
@@ -344,9 +362,7 @@
           "title": "Component log query",
           "type": "logs"
         }
-      ],
-      "title": "Component logs (Kubernetes Helm opt-in)",
-      "type": "row"
+      ]
     }
   ],
   "refresh": "10s",
@@ -389,7 +405,7 @@
           "type": "loki",
           "uid": "$loki_datasource"
         },
-        "definition": "label_values({service_name=\"cubesandbox-sandbox\"}, cubesandbox_cluster_id)",
+        "definition": "label_values({service_name=~\"cubesandbox-.+\"}, cubesandbox_cluster_id)",
         "hide": 0,
         "includeAll": true,
         "label": "Cluster",
@@ -399,7 +415,7 @@
         "query": {
           "label": "cubesandbox_cluster_id",
           "refId": "LokiVariableQueryEditor-Cluster",
-          "stream": "{service_name=\"cubesandbox-sandbox\"}",
+          "stream": "{service_name=~\"cubesandbox-.+\"}",
           "type": 1
         },
         "refresh": 2,
@@ -423,7 +439,7 @@
           "type": "loki",
           "uid": "$loki_datasource"
         },
-        "definition": "label_values({service_name=\"cubesandbox-sandbox\", cubesandbox_cluster_id=~\"${cluster:regex}\"}, host_name)",
+        "definition": "label_values({service_name=~\"cubesandbox-.+\", cubesandbox_cluster_id=~\"${cluster:regex}\"}, host_name)",
         "hide": 0,
         "includeAll": true,
         "label": "Node",
@@ -433,7 +449,7 @@
         "query": {
           "label": "host_name",
           "refId": "LokiVariableQueryEditor-Node",
-          "stream": "{service_name=\"cubesandbox-sandbox\", cubesandbox_cluster_id=~\"${cluster:regex}\"}",
+          "stream": "{service_name=~\"cubesandbox-.+\", cubesandbox_cluster_id=~\"${cluster:regex}\"}",
           "type": 1
         },
         "refresh": 2,
@@ -521,7 +537,7 @@
         "type": "textbox"
       },
       {
-        "allValue": "cube-master|cube-api|cube-ops|cube-templatecenter|cubelet|cube-proxy|cube-lifecycle-manager",
+        "allValue": "cube-master|cube-api|cube-ops|cube-templatecenter|cubelet|cube-proxy",
         "current": {
           "selected": true,
           "text": [
@@ -571,14 +587,9 @@
             "selected": false,
             "text": "cube-proxy",
             "value": "cube-proxy"
-          },
-          {
-            "selected": false,
-            "text": "cube-lifecycle-manager",
-            "value": "cube-lifecycle-manager"
           }
         ],
-        "query": "cube-master,cube-api,cube-ops,cube-templatecenter,cubelet,cube-proxy,cube-lifecycle-manager",
+        "query": "cube-master,cube-api,cube-ops,cube-templatecenter,cubelet,cube-proxy",
         "queryValue": "",
         "skipUrlSync": false,
         "type": "custom"

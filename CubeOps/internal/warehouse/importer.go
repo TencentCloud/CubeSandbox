@@ -5,6 +5,7 @@ package warehouse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/store"
 )
 
@@ -33,14 +35,16 @@ const (
 	blobstoreGCInterval     = time.Hour
 )
 
+var errImportReleased = errors.New("warehouse import released on shutdown")
+
 type importStore interface {
 	ListImportWork(ctx context.Context, staleAfter time.Duration) ([]store.ImportJob, error)
-	ClaimImportJob(ctx context.Context, id string, staleAfter time.Duration) (bool, error)
-	UpdateImportJob(ctx context.Context, id, status, errMsg string, bytesTotal int64) error
-	TouchImportJob(ctx context.Context, id string) (bool, error)
-	RequeueImportJob(ctx context.Context, id string) error
+	ClaimImportJob(ctx context.Context, id, token string, staleAfter time.Duration) (bool, error)
+	UpdateImportJob(ctx context.Context, id, token, status, errMsg string, bytesTotal int64) (bool, error)
+	TouchImportJob(ctx context.Context, id, token string) (bool, error)
+	RequeueImportJob(ctx context.Context, id, token string) error
 	GetImportJob(ctx context.Context, id string) (*store.ImportJob, error)
-	InsertWarehouseItem(ctx context.Context, item store.WarehouseItem) (inserted bool, err error)
+	InsertClaimedWarehouseItem(ctx context.Context, id, token string, item store.WarehouseItem) (inserted bool, err error)
 	GetWarehouseItem(ctx context.Context, arch, component, version string) (*store.WarehouseItem, error)
 	ListWarehouseItems(ctx context.Context) ([]store.WarehouseItem, error)
 	CountLiveImportJobsBySourceRef(ctx context.Context, sourceRef string) (int, error)
@@ -48,6 +52,11 @@ type importStore interface {
 
 type advisoryLocker interface {
 	WithAdvisoryLock(ctx context.Context, name string, fn func(context.Context) error) error
+}
+
+type heldImport struct {
+	token  string
+	cancel context.CancelCauseFunc
 }
 
 // Importer runs one-click imports in the background.
@@ -63,8 +72,9 @@ type Importer struct {
 	uploadTTL       time.Duration
 	executeCount    atomic.Int64
 
-	heldMu sync.Mutex
-	held   map[string]struct{}
+	heldMu   sync.Mutex
+	held     map[string]heldImport
+	stopping bool
 
 	lastGC  time.Time
 	gcEvery time.Duration
@@ -90,7 +100,7 @@ func newImporter(s importStore, blobs BlobStore, fetch FetchConfig, workDir stri
 		wake:            make(chan struct{}, 1),
 		claimStaleAfter: DefaultImportClaimStaleAfter,
 		uploadTTL:       DefaultUploadTTL,
-		held:            map[string]struct{}{},
+		held:            make(map[string]heldImport),
 		lastGC:          time.Now(),
 		gcEvery:         blobstoreGCInterval,
 	}
@@ -121,33 +131,43 @@ func (im *Importer) Run(ctx context.Context) {
 	}
 }
 
-// ReleaseHeld returns in-flight jobs to pending so a rolling update does not
-// wait out claimStaleAfter.
+// ReleaseHeld is only for shutdown. It returns in-flight jobs to pending.
 func (im *Importer) ReleaseHeld(ctx context.Context) {
 	im.heldMu.Lock()
-	ids := make([]string, 0, len(im.held))
-	for id := range im.held {
-		ids = append(ids, id)
-	}
-	im.held = map[string]struct{}{}
+	im.stopping = true
+	held := im.held
+	im.held = nil
 	im.heldMu.Unlock()
-	for _, id := range ids {
-		if err := im.store.RequeueImportJob(ctx, id); err != nil {
+	for id, claim := range held {
+		claim.cancel(errImportReleased)
+		if err := im.store.RequeueImportJob(ctx, id, claim.token); err != nil {
 			slog.Warn("requeue import job on shutdown", "id", id, "error", err)
 		}
 	}
 }
 
-func (im *Importer) markHeld(id string) {
+func (im *Importer) claimJob(ctx context.Context, id, token string, cancel context.CancelCauseFunc) (bool, error) {
 	im.heldMu.Lock()
-	im.held[id] = struct{}{}
-	im.heldMu.Unlock()
+	defer im.heldMu.Unlock()
+	if im.stopping || ctx.Err() != nil {
+		return false, nil
+	}
+	// Shutdown takes the held snapshot after canceling ctx. The update may
+	// have committed even if cancellation prevented us reading its result.
+	claimed, err := im.store.ClaimImportJob(ctx, id, token, im.staleAfter())
+	if claimed || (err != nil && ctx.Err() != nil) {
+		im.held[id] = heldImport{token: token, cancel: cancel}
+	}
+	return claimed, err
 }
 
-func (im *Importer) unmarkHeld(id string) {
+func (im *Importer) unmarkHeld(ctx context.Context, id string) {
 	im.heldMu.Lock()
-	delete(im.held, id)
-	im.heldMu.Unlock()
+	defer im.heldMu.Unlock()
+	// During shutdown, keep the claim for ReleaseHeld.
+	if !im.stopping && ctx.Err() == nil {
+		delete(im.held, id)
+	}
 }
 
 func (im *Importer) staleAfter() time.Duration {
@@ -167,17 +187,7 @@ func (im *Importer) drain(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		claimed, err := im.store.ClaimImportJob(ctx, job.ID, im.staleAfter())
-		if err != nil {
-			slog.Error("claim import job", "id", job.ID, "error", err)
-			continue
-		}
-		if !claimed {
-			continue
-		}
-		im.markHeld(job.ID)
 		im.runJob(ctx, job)
-		im.unmarkHeld(job.ID)
 	}
 	im.sweepUploads(ctx)
 	im.maybeGC(ctx)
@@ -323,14 +333,42 @@ func (im *Importer) reconcileBlobsLocked(ctx context.Context) {
 }
 
 func (im *Importer) runJob(ctx context.Context, job store.ImportJob) {
-	bytesTotal, err := im.execute(ctx, job)
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	token := uuid.NewString()
+	claimed, err := im.claimJob(ctx, job.ID, token, cancel)
 	if err != nil {
-		slog.Error("import job failed", "id", job.ID, "error", err)
-		_ = im.store.UpdateImportJob(ctx, job.ID, store.ImportFailed, err.Error(), bytesTotal)
-		im.releaseUpload(ctx, job)
+		slog.Error("claim import job", "id", job.ID, "error", err)
 		return
 	}
-	_ = im.store.UpdateImportJob(ctx, job.ID, store.ImportSucceeded, "", bytesTotal)
+	if !claimed {
+		return
+	}
+	defer im.unmarkHeld(ctx, job.ID)
+	go im.heartbeat(runCtx, cancel, job.ID, token)
+
+	bytesTotal, runErr := im.execute(runCtx, job, token)
+	if ctx.Err() != nil || errors.Is(context.Cause(runCtx), errImportReleased) {
+		// Shutdown returns the claim to pending instead of completing it.
+		return
+	}
+	// A heartbeat after the terminal write would report a false lease loss.
+	cancel(nil)
+	status, errMsg := store.ImportSucceeded, ""
+	if runErr != nil {
+		status, errMsg = store.ImportFailed, runErr.Error()
+	}
+	applied, err := im.store.UpdateImportJob(ctx, job.ID, token, status, errMsg, bytesTotal)
+	switch {
+	case err != nil:
+		slog.Error("write import job completion", "id", job.ID, "status", status, "error", err)
+		return
+	case !applied:
+		slog.Info("import claim lost, completion ignored", "id", job.ID, "status", status)
+		return
+	case runErr != nil:
+		slog.Error("import job failed", "id", job.ID, "error", runErr)
+	}
 	im.releaseUpload(ctx, job)
 }
 
@@ -341,14 +379,14 @@ func (im *Importer) releaseUpload(ctx context.Context, job store.ImportJob) {
 	im.removeUploadIfIdle(ctx, job.SourceRef)
 }
 
-func (im *Importer) execute(ctx context.Context, job store.ImportJob) (int64, error) {
+func (im *Importer) execute(ctx context.Context, job store.ImportJob, token string) (int64, error) {
 	im.executeCount.Add(1)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if im.blobs == nil {
 		return 0, fmt.Errorf("warehouse blob store is not configured")
 	}
-	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
-	go im.heartbeat(runCtx, runCancel, job.ID)
 
 	work := filepath.Join(im.workDir, "import-"+job.ID)
 	defer os.RemoveAll(work)
@@ -366,14 +404,14 @@ func (im *Importer) execute(ctx context.Context, job store.ImportJob) (int64, er
 		if strings.TrimSpace(job.SourceRef) == "" {
 			return 0, fmt.Errorf("uploaded archive missing")
 		}
-		n, err := im.copyObjectToFile(runCtx, job.SourceRef, archive)
+		n, err := im.copyObjectToFile(ctx, job.SourceRef, archive)
 		if err != nil {
 			return 0, err
 		}
 		bytesTotal = n
 	case SourceGitHub, SourceCNB:
 		archive = filepath.Join(work, oneClickAssetName(job.Tag, job.Arch))
-		if err := im.fetch.DownloadRelease(job.Source, job.SourceRef, job.Tag, job.Arch, archive); err != nil {
+		if err := im.fetch.DownloadRelease(ctx, job.Source, job.SourceRef, job.Tag, job.Arch, archive); err != nil {
 			return 0, err
 		}
 		st, err := os.Stat(archive)
@@ -386,24 +424,20 @@ func (im *Importer) execute(ctx context.Context, job store.ImportJob) (int64, er
 	}
 
 	unpackRoot := filepath.Join(work, "unpack")
-	extracted, err := UnpackOneClick(archive, unpackRoot)
+	extracted, err := UnpackOneClick(ctx, archive, unpackRoot)
 	if err != nil {
 		return bytesTotal, err
 	}
 
 	for _, item := range extracted {
-		if runCtx.Err() != nil {
-			return bytesTotal, runCtx.Err()
-		}
-		if err := im.installExtracted(runCtx, job, item); err != nil {
+		if err := im.installExtracted(ctx, job, token, item); err != nil {
 			return bytesTotal, err
 		}
 	}
 	return bytesTotal, nil
 }
 
-func (im *Importer) heartbeat(ctx context.Context, cancel context.CancelFunc, id string) {
-	defer cancel()
+func (im *Importer) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, id, token string) {
 	ticker := time.NewTicker(importHeartbeatInterval)
 	defer ticker.Stop()
 	for {
@@ -411,14 +445,17 @@ func (im *Importer) heartbeat(ctx context.Context, cancel context.CancelFunc, id
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			ok, err := im.store.TouchImportJob(ctx, id)
+			ok, err := im.store.TouchImportJob(ctx, id, token)
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil {
 				slog.Warn("touch import job", "id", id, "error", err)
 				continue
 			}
 			if !ok {
 				slog.Warn("lost import job lease", "id", id)
-				cancel()
+				cancel(store.ErrImportClaimLost)
 				return
 			}
 		}
@@ -435,7 +472,7 @@ func (im *Importer) copyObjectToFile(ctx context.Context, key, dest string) (int
 	if err != nil {
 		return 0, err
 	}
-	n, copyErr := io.Copy(out, rc)
+	n, copyErr := io.Copy(out, contextReader{ctx: ctx, reader: rc})
 	closeErr := out.Close()
 	if copyErr != nil {
 		return n, copyErr
@@ -443,7 +480,10 @@ func (im *Importer) copyObjectToFile(ctx context.Context, key, dest string) (int
 	return n, closeErr
 }
 
-func (im *Importer) installExtracted(ctx context.Context, job store.ImportJob, item ExtractedComponent) error {
+func (im *Importer) installExtracted(ctx context.Context, job store.ImportJob, token string, item ExtractedComponent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	existing, err := im.store.GetWarehouseItem(ctx, job.Arch, item.Component, item.Version)
 	if err != nil {
 		return err
@@ -455,16 +495,24 @@ func (im *Importer) installExtracted(ctx context.Context, job store.ImportJob, i
 	}
 
 	pr, pw := io.Pipe()
+	packed := make(chan struct{})
 	go func() {
-		pw.CloseWithError(WriteTarGz(pw, item.Dir))
+		defer close(packed)
+		pw.CloseWithError(WriteTarGz(ctx, pw, item.Dir))
 	}()
-	defer pr.Close()
+	defer func() {
+		_ = pr.Close()
+		<-packed
+	}()
 	key := ObjectKey(job.Arch, item.Component, item.Version)
 	info, err := im.blobs.Put(ctx, key, pr, "application/gzip")
 	if err != nil {
 		return err
 	}
-	inserted, err := im.store.InsertWarehouseItem(ctx, store.WarehouseItem{
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	inserted, err := im.store.InsertClaimedWarehouseItem(ctx, job.ID, token, store.WarehouseItem{
 		Arch:      job.Arch,
 		Component: item.Component,
 		Version:   item.Version,

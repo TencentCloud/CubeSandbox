@@ -460,3 +460,32 @@ func (r recoveryTasks) Delete(context.Context, *tasksapi.DeleteTaskRequest, ...g
 	}
 	return &tasksapi.DeleteResponse{}, nil
 }
+
+func TestRedactCubeBoxForLog(t *testing.T) {
+	box := &cubeboxstore.CubeBox{
+		Metadata: cubeboxstore.Metadata{
+			ID: "sb-1",
+			Annotations: map[string]string{
+				cubebox.AnnotationPluginVolumeSources:  `[{"name":"data","driver":"s3","private_data":"secret-pd"}]`,
+				cubebox.AnnotationRuntimeVolumeHotplug: `{"volumeID":"data","containerPath":"/data/vol","driver":"s3","privateData":"secret-hp"}`,
+			},
+		},
+	}
+	require.NoError(t, box.SetOriginalRequest(&cubebox.RunCubeSandboxRequest{
+		Annotations: map[string]string{
+			cubebox.AnnotationPluginVolumeSources: `[{"name":"data","driver":"s3","private_data":"secret-orig"}]`,
+		},
+	}))
+
+	redacted := box.RedactForLog()
+	logged := utils.InterfaceToString(redacted)
+	require.NotContains(t, logged, "secret-pd")
+	require.NotContains(t, logged, "secret-hp")
+	require.NotContains(t, logged, "private_data")
+	require.NotContains(t, logged, "privateData")
+	require.Empty(t, redacted.OriginalRequest)
+	require.Contains(t, logged, `\"driver\":\"s3\"`)
+
+	require.Contains(t, box.Annotations[cubebox.AnnotationPluginVolumeSources], "secret-pd")
+	require.NotEmpty(t, box.OriginalRequest)
+}

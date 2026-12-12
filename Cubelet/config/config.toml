@@ -1,7 +1,6 @@
 oom_score = 0
 root = "/data/cubelet/root"
-# Dedicated space for metadata.
-#mount -t tmpfs -o size=1024m none /data/cubelet/state/
+# Durable metadata; cubelet migrates an old tmpfs here and never mounts one.
 state = "/data/cubelet/state"
 version = 3
 pid_file = "/run/cube-let.pid"
@@ -61,7 +60,14 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     # splits the budget across NUMA nodes. The pool grows on demand; it is
     # not a sandbox limit. Lowering it only reduces prewarming: existing
     # slots and assignments are retained.
-    pool_size = 1000
+    #
+    # With pool_size unset, auto_pool_size derives it from host capacity:
+    #   128c/690G+: 5000, 96c/345G+: 3000, 32c/115G+: 1800,
+    #   16c/28G+: 1000, otherwise: 500.
+    # A positive pool_size overrides auto_pool_size. With auto_pool_size=false
+    # and no pool_size, the built-in default is 50.
+    auto_pool_size = true
+    # pool_size = 3000
     pool_workers = 1
     # Pin each sandbox's CPUs and memory to one NUMA node by placing it under
     # cube_sandbox_v2/sandbox/numa<N>. Off by default.
@@ -96,7 +102,14 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
   [plugins."io.cubelet.internal.v1.network"]
     object_dir = "/usr/local/services/cubetoolbox/cube-vs/network"
     eth_name = "eth0"
-    tap_init_num = 500
+    # TAP devices pre-created to avoid on-demand creation. Unset uses
+    # auto_tap_init_num with the same host tiers:
+    #   128c/690G+: 1000, 96c/345G+: 500, 32c/115G+: 400,
+    #   16c/28G+: 300, otherwise: 200.
+    # An explicit tap_init_num wins; 0 disables warmup. With
+    # auto_tap_init_num=false and no tap_init_num, warmup is disabled.
+    auto_tap_init_num = true
+    # tap_init_num = 500
     cidr = "192.168.0.0/18"
     mvm_inner_ip = "169.254.68.6"
     mvm_mac_addr = "20:90:6f:fc:fc:fc"
@@ -165,6 +178,34 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     # package is ready for cross-node restore once none of its blocks is in
     # the --writeback staging area under it.
     # cache_dir = "/data/cubelet/jfs-cache"
+
+    [plugins."io.cubelet.internal.v1.storage".cow.cubestor]
+    # cubestord local-overlay backend over a shared POSIX directory. Enable
+    # explicitly once cubestor/init.sh and cubestor/mount.sh have run; Cubelet
+    # starts without this backend and reports it as not-ready until then.
+    enable = false
+    # Shared by cubestord and cubestorcli: endpoint, local-dir and shared-dir
+    # live here, so Cubelet's CLI calls only name the operation and the object.
+    config_path = "/usr/local/services/cubetoolbox/Cubelet/config/cubestor.conf"
+    cubestorcli_path = "/usr/local/bin/cubestorcli"
+    # Fallback used only when config_path is empty or unset; when cubestor.conf
+    # is readable its control-socket wins.
+    socket_path = "/run/cubestor/cubestord.ctl"
+    local_dir = "/data/cubelet/storage/cubestor/local"
+    # Empty uses <data_path>/cubestor/share. This path is independent of the
+    # existing cow.jfs backend and must itself be a JuiceFS mount rather than
+    # an ordinary directory on the local data disk.
+    shared_dir = ""
+    # Bound for metadata commands (create/clone/attach/info/...). They are local
+    # and finish in milliseconds, so a tight bound surfaces a wedged cubestord
+    # quickly instead of hanging the request.
+    command_timeout_ms = 30000
+    # Bound for `sync` alone: it merges the local overlay into the shared image
+    # and waits for object storage, so it scales with dirty data and bandwidth
+    # rather than staying in the millisecond range.
+    sync_timeout_ms = 300000
+    # Enable per-page CRC32C checksums on newly created volumes (--verify).
+    verify_crc = false
 
     # Only needed when switching back to the legacy ext4 / raw / reflink-pool
     # backend: change storage_backend to the corresponding value (e.g. "ext4")
@@ -239,14 +280,14 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
 
   [plugins."io.containerd.snapshotter.v1.overlayfs"]
     # Dedicated space for metadata.
-    #mount -t tmpfs -o size=300m none /data/cubelet/state/
     root_path = "/data/cubelet/state"
     # Dedicated space for unpacked image and snapshot data.
     data_path = "/data/cubelet/root"
+    # No fdatasync per snapshot transaction.
+    no_sync = true
 
   [plugins."io.containerd.metadata.v1.bolt"]
     # Dedicated space.
-    #mount -t tmpfs -o size=300m none /data/cubelet/state/
     root_path = "/data/cubelet/state"
     content_sharing_policy = "shared"
     no_sync = true

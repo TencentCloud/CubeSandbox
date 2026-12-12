@@ -135,6 +135,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Sandbox state cannot be confirmed yet; retry
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Seconds to wait before retrying
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
     delete:
       tags:
       - handlers::sandboxes
@@ -158,7 +171,7 @@ paths:
         '408':
           description: The existing standard API request timeout expired before the synchronous delete completed
         '409':
-          description: Paused sandbox cannot be admitted for internal resume because node capacity or resource metadata is unavailable
+          description: Sandbox state conflicts with deletion
           content:
             application/json:
               schema:
@@ -170,7 +183,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: Sandbox is pausing, another lifecycle operation is in progress, the Cubelet RPC has too little remaining time, or its internal resume could not be completed
+          description: Sandbox is pausing, another lifecycle operation is in progress, or the Cubelet RPC has too little remaining time
           headers:
             Retry-After:
               schema:
@@ -232,7 +245,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry
+          description: The sandbox state or requested minimum idle window could not be confirmed; retry
           headers:
             Retry-After:
               schema:
@@ -272,6 +285,12 @@ paths:
                 $ref: '#/components/schemas/ExposedPortEndpoint'
         '400':
           description: Invalid container port
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Host-port endpoint lookup is disabled (CUBE_API_ALLOW_GET_HOST_PORT is not enabled)
           content:
             application/json:
               schema:
@@ -493,6 +512,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Another lifecycle operation prevents changing the timeout
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '500':
           description: Unexpected backend error
           content:
@@ -537,7 +562,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '409':
-          description: Sandbox is already running
+          description: Sandbox is already running, or node capacity is insufficient to resume it
           content:
             application/json:
               schema:
@@ -653,6 +678,57 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+  /sandboxes/{sandboxID}/volumes:
+    post:
+      tags:
+      - handlers::sandboxes
+      operationId: attach_sandbox_volume
+      summary: Attach a plugin volume to a running sandbox
+      description: |-
+        Mounts one existing plugin volume into a running sandbox. The same
+        volume, path, and readOnly flag can be sent again and succeeds. A
+        different path or flag is rejected. Pause, resume, and snapshot keep
+        the mount. There is no detach API.
+      parameters:
+      - name: sandboxID
+        in: path
+        description: Sandbox identifier
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AttachVolumeRequest'
+        required: true
+      responses:
+        '204':
+          description: Volume attached
+        '400':
+          description: Invalid volume id or path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Sandbox or volume not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Sandbox cannot accept the volume
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Unexpected backend error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /sandboxes/{sandboxID}/timeout:
     post:
       tags:
@@ -682,6 +758,12 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '404':
           description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Another lifecycle operation prevents changing the timeout
           content:
             application/json:
               schema:
@@ -725,7 +807,7 @@ paths:
           type: string
       - name: backend
         in: query
-        description: Filter by CoW backend (xfs | s3).
+        description: Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         required: false
         schema:
           type: string
@@ -1326,7 +1408,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry
+          description: The sandbox state or requested minimum idle window could not be confirmed; retry
           headers:
             Retry-After:
               schema:
@@ -1352,18 +1434,34 @@ paths:
           type: string
       - name: cursor
         in: query
+        description: Previous `nextCursor`; without `cursorSeq` it skips every event in that millisecond.
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: cursorSeq
+        in: query
+        description: Previous `nextCursorSeq`; send with `cursor` so same-ms events are not skipped.
         required: false
         schema:
           type: integer
           format: int64
       - name: limit
         in: query
+        description: Max entries per page (default 1000, max 2000).
         required: false
         schema:
           type: integer
           format: int32
+      - name: tail
+        in: query
+        description: tail returns the newest entries; mutually exclusive with cursor and cursorSeq.
+        required: false
+        schema:
+          type: boolean
       - name: direction
         in: query
+        description: Accepted and ignored; kept so existing clients and generated types keep working.
         required: false
         schema:
           type: string
@@ -1374,6 +1472,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SandboxLogsV2Response'
+        '400':
+          description: Invalid cursor, cursorSeq or tail combination
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '404':
           description: Sandbox not found
           content:
@@ -1573,6 +1677,71 @@ paths:
                 $ref: '#/components/schemas/ApiError'
       security:
       - apiKeyAuth: []
+  /volumes/{volumeID}/content-url:
+    post:
+      tags:
+      - handlers::volumes
+      summary: Presign object-store URLs for reading one volume path.
+      description: The client sends the returned URLs to the object store itself.
+      operationId: volume_content_url
+      parameters:
+      - name: volumeID
+        in: path
+        description: Identifier of the volume
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VolumeContentRequest'
+        required: true
+      responses:
+        '200':
+          description: Presigned URLs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VolumeContentUrls'
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Authentication error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '501':
+          description: Volume driver does not support content access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+      security:
+      - apiKeyAuth: []
 components:
   schemas:
     ApiError:
@@ -1701,9 +1870,9 @@ components:
           format: int32
           description: |-
             Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
-            and a positive value ensures at least that much remaining lifetime. For an
-            already-running sandbox, a shorter positive window is ignored; use
-            POST /sandboxes/{id}/timeout to shorten it.
+            and a positive value ensures at least that much remaining idle time without
+            shortening a longer or unlimited window. Use POST /sandboxes/{id}/timeout
+            to shorten it.
             Zero and values below -1 are invalid.
     ConnectSandboxV2:
       allOf:
@@ -1749,7 +1918,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | s3). Empty means xfs.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs.
         keepMemory:
           type:
           - boolean
@@ -1791,7 +1960,13 @@ components:
           - 'null'
           items:
             type: string
-          description: Allowed outbound CIDRs for CubeVS egress policy.
+          description: |-
+            Allowed outbound targets: IPv4 addresses and CIDRs, domains
+            (`api.example.com`, `*.example.com`), or a single IPv4 address or
+            domain limited to one port and protocol (`host:port:tcp`,
+            `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+            require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+            `denyOut`).
         args:
           type:
           - array
@@ -1804,7 +1979,7 @@ components:
           - string
           - 'null'
           description: |-
-            CoW backend for this template and its sandboxes/snapshots ("xfs" | "s3").
+            CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
             Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
         command:
           type:
@@ -1956,6 +2131,13 @@ components:
           description: |-
             Whether CubeMaster bakes the CubeEgress root CA into the template rootfs.
             Omitted or null defaults to true on CubeMaster.
+        with_cube_ca_env:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            Configure application CA environment defaults when CA baking is enabled.
+            False keeps CA baking without automatic runtime environment variables.
         writableLayerSize:
           type:
           - string
@@ -2265,7 +2447,7 @@ components:
         endAt:
           type: string
           format: date-time
-          description: Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+          description: Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
         envdVersion:
           type: string
         memoryMB:
@@ -2428,7 +2610,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | s3). Omitted = inherit from the template, else xfs.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs.
         cpu:
           type:
           - integer
@@ -2498,6 +2680,14 @@ components:
           - string
           - 'null'
           description: Never, OnFailure or Always. Omitted means Never.
+        rootfsSize:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Optional target rootfs size as a Kubernetes quantity string in 512Mi
+            steps, up to 1Pi (e.g. `"2560Mi"`, `"20Gi"`). Scale-up only against
+            the template or snapshot baseline; shrinking is rejected.
         secure:
           type:
           - boolean
@@ -2842,7 +3032,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | s3). Empty means Cubelet uses the snapshot catalog.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
         snapshotID:
           type: string
     RollbackResponse:
@@ -2956,7 +3146,7 @@ components:
         endAt:
           type: string
           format: date-time
-          description: Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+          description: Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
         envdAccessToken:
           type:
           - string
@@ -3021,11 +3211,9 @@ components:
         Sandbox lifecycle configuration. Mirrors the e2b SDK's `lifecycle` object —
         see https://e2b.dev/docs/sandbox/auto-resume for the canonical reference.
 
-        `on_timeout` decides what happens when the sandbox idle timer fires; the
-        historical default is "kill" (delete the sandbox) which matches today's
-        behaviour. `auto_resume` only takes effect when `on_timeout = "pause"` —
-        it tells the proxy/sidecar to wake a paused sandbox up automatically when
-        activity arrives, instead of returning an error.
+        `on_timeout` selects the action when the sandbox is idle: "kill" (delete,
+        the default) or "pause". With "pause", enabling `auto_resume` allows an
+        authorized incoming request to wake the sandbox.
       properties:
         autoResume:
           type: boolean
@@ -3090,10 +3278,25 @@ components:
       required:
       - logs
       properties:
+        hasMore:
+          type: boolean
+          description: True when more matching entries exist beyond the returned page.
         logs:
           type: array
           items:
             $ref: '#/components/schemas/SandboxLogEntry'
+        nextCursor:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Last entry's ms timestamp; pass back as `cursor` with `nextCursorSeq`.
+        nextCursorSeq:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Last entry's index within its millisecond; pass back as `cursorSeq`. 0 is valid.
     SandboxNetworkConfig:
       type: object
       description: Network configuration for sandbox egress/ingress control.
@@ -3104,6 +3307,13 @@ components:
           - 'null'
           items:
             type: string
+          description: |-
+            Allowed outbound targets: IPv4 addresses and CIDRs, domains
+            (`api.example.com`, `*.example.com`), or a single IPv4 address or
+            domain limited to one port and protocol (`host:port:tcp`,
+            `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+            require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+            `denyOut`).
         allowPublicTraffic:
           type:
           - boolean
@@ -3224,6 +3434,25 @@ components:
           type:
           - string
           - 'null'
+    AttachVolumeRequest:
+      type: object
+      description: |-
+        Request body for POST /sandboxes/{sandboxID}/volumes.
+
+        `path` is an absolute container path below `/`. `readOnly` defaults to false.
+      required:
+      - volumeID
+      - path
+      properties:
+        volumeID:
+          type: string
+          description: Existing plugin volume id.
+        path:
+          type: string
+          description: Absolute mount path inside the sandbox, below `/`.
+        readOnly:
+          type: boolean
+          description: Mount the volume read-only. Defaults to false.
     SetTimeoutRequest:
       type: object
       description: Request body for POST /sandboxes/{id}/timeout
@@ -3250,7 +3479,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | s3).
+          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         mode:
           $ref: '#/components/schemas/SnapshotMode'
           description: Snapshot artifact mode. Always one of full | fs-only.
@@ -3262,7 +3491,7 @@ components:
           type:
           - string
           - 'null'
-          description: S3 sync status (pending|running|ready|failed). Empty for xfs.
+          description: Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
         snapshotID:
           type: string
     SnapshotListItem:
@@ -3283,7 +3512,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | s3).
+          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         createdAt:
           type:
           - string
@@ -3304,7 +3533,7 @@ components:
           type:
           - string
           - 'null'
-          description: S3 sync status (pending|running|ready|failed). Empty for xfs.
+          description: Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
         snapshotID:
           type: string
         status:
@@ -3659,6 +3888,13 @@ components:
           - 'null'
           items:
             type: string
+          description: |-
+            Allowed outbound targets: IPv4 addresses and CIDRs, domains
+            (`api.example.com`, `*.example.com`), or a single IPv4 address or
+            domain limited to one port and protocol (`host:port:tcp`,
+            `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+            require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+            `denyOut`).
         allowPublicTraffic:
           type:
           - boolean
@@ -3724,6 +3960,52 @@ components:
           description: Auth token returned by the volume plugin. Empty string when not applicable.
         volumeID:
           type: string
+    VolumeContentRequest:
+      type: object
+      description: Request body of POST /volumes/{volumeID}/content-url.
+      required:
+      - op
+      - path
+      properties:
+        continuation:
+          type:
+          - string
+          - 'null'
+          description: Continuation token from the previous ListObjectsV2 page.
+        op:
+          type: string
+          description: '`read`, `stat` or `list`.'
+        path:
+          type: string
+          description: Path inside the volume; `/` is the volume root.
+        recursive:
+          type: boolean
+          description: List every key under the path instead of one level.
+    VolumeContentUrls:
+      type: object
+      description: |-
+        Presigned object-store URLs for one volume path. The client sends them to
+        the object store itself; volume bytes never pass through Cube.
+      required:
+      - urls
+      - expiresAt
+      properties:
+        expiresAt:
+          type: integer
+          format: int64
+          description: Unix seconds after which the URLs are rejected.
+        prefix:
+          type: string
+          description: Key prefix a `list` URL lists under.
+        urls:
+          type: object
+          description: |-
+            `file` (GET for read, HEAD for stat), `dir` (HEAD on the directory
+            marker) and `list` (ListObjectsV2), depending on `op`.
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
     VolumeDetails:
       type: object
       description: Single-volume GET response, including admission state when supplied by CubeMaster.

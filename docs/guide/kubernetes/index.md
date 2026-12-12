@@ -10,8 +10,8 @@ This is the **native K8s path**: components run in the cluster and are managed b
 The current K8s deployment is a **preview** release. Known issues:
 
 1. When compute nodes are under resource pressure, Pods may be incorrectly evicted by the K8s control plane, interrupting sandboxes. This is being fixed.
-2. Compute-node upgrades currently have known issues: an upgrade recreates `cube-node`; on the Pod network that interrupts existing sandbox networking on the node, while on the default host network the netns survives the recreate. Read the [Upgrade guide](./upgrade.md) **before you deploy**.
-3. The default host network is new and may interact with your CNI / Pod Security Admission (e.g. Cilium eBPF, `restricted` PSA). Test it in a non-production cluster first; see [Install · cube-node networking](./install.md#_8-3-cube-node-networking-and-pod-recreation).
+2. Compute-node upgrades recreate the `cube-node` Big Pod, briefly pausing running sandboxes on that node and resetting existing network connections. For production compute-node upgrades, **batched blue-green / canary rolling upgrades** of existing nodes are recommended — see the [Upgrade guide](./upgrade.md).
+3. If you enable `cubeNode.hostNetwork: true`, host networking may interact with your CNI / Pod Security Admission (e.g. Cilium eBPF, `restricted` PSA). Test it in a non-production cluster first; see [Install · cube-node networking](./install.md#_8-3-cube-node-networking-and-pod-recreation).
 
 **These issues will be addressed in later versions. You are welcome to try the K8s deployment path and report issues and suggestions via Issues.**
 :::
@@ -21,8 +21,8 @@ The current K8s deployment is a **preview** release. Known issues:
 | Doc | Contents |
 | --- | --- |
 | [Helm Install](./install.md) | Full steps from cluster readiness to verification (recommended main path) |
-| [Architecture](./architecture.md) | Chart component layers, four DaemonSets, startup order, and data flows |
-| [Upgrade](./upgrade.md) | Control plane can roll; compute upgrades recreate the Big Pod (the netns survives on the default host network) |
+| [Architecture](./architecture.md) | Chart component layers, per-node StatefulSets, startup order, and data flows |
+| [Upgrade](./upgrade.md) | Rolling upgrades for control plane; batched blue-green / canary rolling upgrades recommended for compute nodes |
 | [FAQ](./faq.md) | Troubleshooting for install, scheduling, PVM, Proxy, Egress, and upgrades |
 
 ## Install order (required reading)
@@ -39,7 +39,7 @@ The current K8s deployment is a **preview** release. Known issues:
 ⑤ Verify
 ```
 
-The control plane uses native Deployments; the compute plane uses native `apps/v1` DaemonSets. Install needs only standard Kubernetes / Helm.
+The control plane uses native Deployments. The Operator manages the Big Pod and enabled node preparation, storage, and telemetry workloads as per-node StatefulSets. Install needs only standard Kubernetes and Helm.
 
 
 ## Tested environments

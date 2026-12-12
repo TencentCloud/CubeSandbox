@@ -1,0 +1,260 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="780" viewBox="0 0 1160 780">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 18px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 12.5px; fill: #64748b; }
+      .legend { font-size: 11px; font-weight: 500; fill: #475569; }
+      .badge-text { font-size: 11px; font-weight: 700; fill: #ffffff; }
+      .sec-label { font-size: 10.5px; font-weight: 700; fill: #64748b; letter-spacing: 0.3px; }
+      .card-title { font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .card-sub { font-size: 10.8px; fill: #475569; }
+      .port-text { font-size: 10px; font-weight: 600; }
+      .edge-title { font-size: 10.5px; font-weight: 700; }
+      .note-sm { font-size: 10.2px; fill: #78350f; }
+    </style>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#059669"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-blue-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M10 1.2 L0.5 5 L10 8.8 Z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#0d9488"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#64748b"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-amber-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M10 1.2 L0.5 5 L10 8.8 Z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1158.5" height="778.5" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="28" y="18" width="110" height="24" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="83" y="34" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#1d4ed8">CUBESANDBOX</text>
+  <text x="150" y="36" class="f title">Control Plane HA Architecture</text>
+  <text x="428" y="36" class="f subtitle">Stateless Replicas · External HA Store</text>
+
+  <!-- Legend -->
+  <circle cx="710" cy="31" r="4.5" fill="#059669"/>
+  <text x="720" y="35" class="f legend">Control Path</text>
+  <circle cx="808" cy="31" r="4.5" fill="#2563eb"/>
+  <text x="818" y="35" class="f legend">Cache &amp; Events</text>
+  <circle cx="920" cy="31" r="4.5" fill="#d97706"/>
+  <text x="930" y="35" class="f legend">DB / Object Store</text>
+  <circle cx="1044" cy="31" r="4.5" fill="#7c3aed"/>
+  <text x="1054" y="35" class="f legend">Leader Lease</text>
+  <line x1="28" y1="54" x2="1132" y2="54" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Band 1: HA Ingress / Load Balancing -->
+  <rect x="28" y="64" width="1104" height="54" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+
+  <rect x="44" y="73" width="346" height="36" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.3"/>
+  <text x="58" y="95.5" class="f card-title" font-size="12.5" fill="#065f46">External HA LB / Ingress</text>
+  <rect x="234" y="81.5" width="144" height="19" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="306" y="94.5" text-anchor="middle" class="mono port-text" fill="#047857">E2B / SDK → :3000</text>
+
+  <rect x="407" y="73" width="346" height="36" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="421" y="95.5" class="f card-title" font-size="12.5">Internal HA Entry</text>
+  <rect x="597" y="81.5" width="144" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="669" y="94.5" text-anchor="middle" class="mono port-text" fill="#334155">Admin → :12088</text>
+
+  <rect x="770" y="73" width="346" height="36" rx="8" fill="#ffffff" stroke="#14b8a6" stroke-width="1.3"/>
+  <text x="784" y="95.5" class="f card-title" font-size="12.5" fill="#115e59">Internal HA LB (Hybrid)</text>
+  <rect x="978" y="81.5" width="126" height="19" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="1041" y="94.5" text-anchor="middle" class="mono port-text" fill="#0f766e">:3010 · :8089</text>
+
+  <!-- Band 1 -> Band 2 Arrows -->
+  <line x1="217" y1="118" x2="217" y2="152" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-green)"/>
+  <rect x="137" y="125" width="160" height="18" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="217" y="137.5" text-anchor="middle" class="f port-text" fill="#047857">Balanced Across Replicas</text>
+
+  <line x1="580" y1="118" x2="580" y2="152" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+  <rect x="514" y="125" width="132" height="18" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="580" y="137.5" text-anchor="middle" class="f port-text" fill="#475569">Dashboard Traffic</text>
+
+  <line x1="943" y1="118" x2="943" y2="152" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+  <rect x="850" y="125" width="186" height="18" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="943" y="137.5" text-anchor="middle" class="f port-text" fill="#0f766e">Heartbeats · Artifacts / CA</text>
+
+  <!-- Band 2: Kubernetes Stateless Multi-Replica Control Plane -->
+  <rect x="28" y="158" width="1104" height="314" rx="12" fill="#f4f8ff" stroke="#3b82f6" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <rect x="44" y="168" width="446" height="24" rx="12" fill="#2563eb"/>
+  <text x="267" y="184" text-anchor="middle" class="f badge-text">Kubernetes Control Plane (&gt;= 3 Control Nodes · placement.controlPlane)</text>
+  <text x="1116" y="184" text-anchor="end" class="f sec-label">RollingUpdate (maxUnavailable=0, maxSurge=1) · s3Backed=true</text>
+
+  <!-- Tier 1 -->
+  <text x="44" y="207" class="f sec-label">GATEWAY &amp; OPS LAYER · STATELESS DEPLOYMENTS</text>
+
+  <rect x="44" y="213" width="346" height="58" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="58" y="234" class="f card-title" fill="#065f46">cube-api</text>
+  <rect x="234" y="220" width="88" height="19" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="278" y="233" text-anchor="middle" class="f port-text" fill="#047857">&gt;= 2 replicas</text>
+  <rect x="328" y="220" width="50" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="353" y="233" text-anchor="middle" class="mono port-text" fill="#334155">:3000</text>
+  <text x="58" y="256" class="f card-sub">Stateless · Split read/write limits · Direct DB &amp; Master</text>
+
+  <rect x="407" y="213" width="346" height="58" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="421" y="234" class="f card-title">cube-webui</text>
+  <rect x="593" y="220" width="88" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="637" y="233" text-anchor="middle" class="f port-text" fill="#475569">&gt;= 2 replicas</text>
+  <rect x="687" y="220" width="54" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="714" y="233" text-anchor="middle" class="mono port-text" fill="#334155">:12088</text>
+  <text x="421" y="256" class="f card-sub">Static Nginx · Proxies /opsapi &amp; /cubeapi/v1 to cube-ops</text>
+
+  <rect x="770" y="213" width="346" height="58" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="1.5"/>
+  <text x="784" y="234" class="f card-title" fill="#115e59">cube-ops</text>
+  <rect x="960" y="220" width="88" height="19" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="1004" y="233" text-anchor="middle" class="f port-text" fill="#0f766e">&gt;= 2 replicas</text>
+  <rect x="1054" y="220" width="50" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="1079" y="233" text-anchor="middle" class="mono port-text" fill="#334155">:3010</text>
+  <text x="784" y="256" class="f card-sub">Heartbeats · node:endpoint · S3 warehouse &amp; DB lease</text>
+
+  <!-- Tier 2 -->
+  <text x="44" y="287" class="f sec-label">CORE ORCHESTRATION, TEMPLATE BUILD &amp; COMPUTE OPERATOR</text>
+
+  <!-- cube-master -->
+  <rect x="44" y="293" width="368" height="104" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.6"/>
+  <text x="58" y="314" class="f card-title" fill="#065f46">cube-master</text>
+  <rect x="256" y="300" width="88" height="19" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="300" y="313" text-anchor="middle" class="f port-text" fill="#047857">&gt;= 2 replicas</text>
+  <rect x="350" y="300" width="50" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="375" y="313" text-anchor="middle" class="mono port-text" fill="#334155">:8089</text>
+  <text x="58" y="335" class="f card-sub">• No RWO PVC (persistence=false); free cross-node placement</text>
+  <text x="58" y="353" class="f card-sub">• Redis sandboxlock serializes per-sandbox lifecycle ops</text>
+  <text x="58" y="371" class="f card-sub">• sandbox:route:events stream invalidates peer route caches</text>
+  <text x="58" y="389" class="f card-sub">• Fans out route cache purges to all registered CubeProxies</text>
+
+  <!-- cube-templatecenter -->
+  <rect x="428" y="293" width="356" height="104" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="442" y="314" class="f card-title" fill="#1e3a8a">cube-templatecenter</text>
+  <rect x="628" y="300" width="88" height="19" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="672" y="313" text-anchor="middle" class="f port-text" fill="#1d4ed8">&gt;= 2 replicas</text>
+  <rect x="722" y="300" width="50" height="19" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="747" y="313" text-anchor="middle" class="mono port-text" fill="#334155">:8090</text>
+  <text x="442" y="335" class="f card-sub">• Dedicated 50Gi generic ephemeral scratch PVC per Pod</text>
+  <text x="442" y="353" class="f card-sub">• s3Backed=true removes Master co-location requirement</text>
+  <text x="442" y="371" class="f card-sub">• DB session locks deduplicate concurrent builds</text>
+  <text x="442" y="389" class="f card-sub">• Background Reconciler (10m) fails stale interrupted jobs</text>
+
+  <!-- cube-node-operator -->
+  <rect x="800" y="293" width="316" height="104" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.6"/>
+  <text x="814" y="314" class="f card-title" fill="#5b21b6">cube-node-operator</text>
+  <rect x="1008" y="300" width="96" height="19" rx="5" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1"/>
+  <text x="1056" y="313" text-anchor="middle" class="f port-text" fill="#6d28d9">Active / Standby</text>
+  <rect x="814" y="324" width="142" height="22" rx="5" fill="#7c3aed"/>
+  <text x="885" y="338.5" text-anchor="middle" class="f" font-size="10.2" font-weight="700" fill="#ffffff">Leader · K8s Lease 15s</text>
+  <rect x="964" y="324" width="140" height="22" rx="5" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1"/>
+  <text x="1034" y="338.5" text-anchor="middle" class="f" font-size="10.2" font-weight="600" fill="#6d28d9">Standby · Auto Failover</text>
+  <text x="814" y="366" class="f card-sub">• Labels operator-leader=true to route pre-stop</text>
+  <text x="814" y="385" class="f card-sub">• K8s compute only · Manages StatefulSets &amp; PDB</text>
+
+  <!-- Tier 3: Cross-Replica Coordination Bar -->
+  <rect x="44" y="410" width="1072" height="48" rx="8" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.3"/>
+  <text x="60" y="438" class="f sec-label" fill="#1d4ed8">MULTI-REPLICA SYNC</text>
+
+  <rect x="204" y="420" width="210" height="28" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="309" y="438" text-anchor="middle" class="mono port-text" fill="#1e40af">sandboxlock (Redis Lock)</text>
+
+  <rect x="426" y="420" width="222" height="28" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="537" y="438" text-anchor="middle" class="mono port-text" fill="#1e40af">sandbox:route:events Stream</text>
+
+  <rect x="660" y="420" width="210" height="28" rx="6" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="765" y="438" text-anchor="middle" class="mono port-text" fill="#0f766e">node:endpoint Dynamic IP</text>
+
+  <rect x="882" y="420" width="220" height="28" rx="6" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="992" y="438" text-anchor="middle" class="mono port-text" fill="#047857">Proxy Cache Purge Fan-Out</text>
+
+  <!-- Cross-Band Arrows -->
+  <line x1="180" y1="478" x2="180" y2="520" stroke="#d97706" stroke-width="1.8" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber)"/>
+  <rect x="92" y="489" width="176" height="20" rx="5" fill="#fffbeb" stroke="#fde68a" stroke-width="1"/>
+  <text x="180" y="502.5" text-anchor="middle" class="f edge-title" fill="#92400e">Metadata · Locks · Leases</text>
+
+  <line x1="464" y1="478" x2="464" y2="520" stroke="#2563eb" stroke-width="1.8" marker-start="url(#arr-blue-start)" marker-end="url(#arr-blue)"/>
+  <rect x="372" y="489" width="184" height="20" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="464" y="502.5" text-anchor="middle" class="f edge-title" fill="#1e40af">Routes · Locks · Event Stream</text>
+
+  <line x1="747" y1="478" x2="747" y2="520" stroke="#d97706" stroke-width="1.8" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber)"/>
+  <rect x="655" y="489" width="184" height="20" rx="5" fill="#fffbeb" stroke="#fde68a" stroke-width="1"/>
+  <text x="747" y="502.5" text-anchor="middle" class="f edge-title" fill="#92400e">Template Artifacts · Packages</text>
+
+  <line x1="1022" y1="472" x2="1022" y2="520" stroke="#059669" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-green)"/>
+  <rect x="930" y="489" width="184" height="20" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="1022" y="502.5" text-anchor="middle" class="f edge-title" fill="#065f46">Purge Fan-Out / Scheduling</text>
+
+  <!-- Band 3 Left: External HA Stateful Infrastructure -->
+  <rect x="28" y="526" width="870" height="236" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <rect x="44" y="536" width="406" height="24" rx="12" fill="#d97706"/>
+  <text x="247" y="552" text-anchor="middle" class="f badge-text">External HA Stateful Infrastructure (Replaces Single-Replica Built-ins)</text>
+  <rect x="708" y="537" width="174" height="22" rx="11" fill="#fef3c7" stroke="#fbbf24" stroke-width="1"/>
+  <text x="795" y="551.5" text-anchor="middle" class="f" font-size="10.2" font-weight="700" fill="#92400e">Clock Skew Must Be &lt; 15s</text>
+
+  <!-- Card 1: HA DB -->
+  <rect x="44" y="572" width="272" height="176" rx="8" fill="#ffffff" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="58" y="594" class="f card-title" fill="#92400e">MySQL / PostgreSQL</text>
+  <rect x="218" y="580" width="86" height="19" rx="5" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="261" y="593" text-anchor="middle" class="f port-text" fill="#b45309">HA Cluster</text>
+  <text x="58" y="618" class="f card-sub">• Sandbox specs, templates &amp; jobs</text>
+  <text x="58" y="636" class="f card-sub">• Node inventory, quotas &amp; pauses</text>
+  <text x="58" y="654" class="f card-sub">• Session locks for builds &amp; imports</text>
+  <text x="58" y="672" class="f card-sub">• Setting host skips built-in MySQL</text>
+  <rect x="56" y="688" width="248" height="48" rx="6" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="66" y="707" class="f note-sm" font-weight="700">Upgrade Note</text>
+  <text x="66" y="725" class="f note-sm">Stop old replicas before PG ADD COLUMN</text>
+
+  <!-- Card 2: HA Redis -->
+  <rect x="328" y="572" width="272" height="176" rx="8" fill="#ffffff" stroke="#60a5fa" stroke-width="1.4"/>
+  <text x="342" y="594" class="f card-title" fill="#1e3a8a">HA Redis</text>
+  <rect x="424" y="580" width="164" height="19" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="506" y="593" text-anchor="middle" class="f port-text" fill="#1d4ed8">Managed / Sentinel / Cluster</text>
+  <text x="342" y="618" class="f card-sub">• sandbox:proxy:* routes &amp; timeouts</text>
+  <text x="342" y="636" class="f card-sub">• sandboxlock &amp; route:events stream</text>
+  <text x="342" y="654" class="f card-sub">• node:endpoint &amp; Proxy registry</text>
+  <text x="342" y="672" class="f card-sub">• Auto topology refresh on redirects</text>
+  <rect x="340" y="688" width="248" height="48" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="350" y="707" class="f" font-size="10.2" font-weight="700" fill="#1e40af">Cluster Constraints</text>
+  <text x="350" y="725" class="f" font-size="10.2" fill="#1e40af">DB 0 only · Direct reachability to all shards</text>
+
+  <!-- Card 3: HA Object Storage -->
+  <rect x="612" y="572" width="270" height="176" rx="8" fill="#ffffff" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="626" y="594" class="f card-title" fill="#92400e">Object Store S3 / COS</text>
+  <rect x="774" y="580" width="96" height="19" rx="5" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="822" y="593" text-anchor="middle" class="mono port-text" fill="#b45309">minio: false</text>
+  <text x="626" y="618" class="f card-sub">• Template rootfs artifacts (s3Backed)</text>
+  <text x="626" y="636" class="f card-sub">• CubeOps component warehouse</text>
+  <text x="626" y="654" class="f card-sub">• S3 Volume persistent data</text>
+  <text x="626" y="672" class="f card-sub">• Presigned direct pull + Master fallback</text>
+  <rect x="624" y="688" width="246" height="48" rx="6" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="634" y="707" class="f note-sm" font-weight="700">Addressing Style</text>
+  <text x="634" y="725" class="f note-sm">Set virtual explicitly for COS / OBS</text>
+
+  <!-- Band 3 Right: Data Plane Interaction -->
+  <rect x="912" y="526" width="220" height="236" rx="12" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.6"/>
+  <rect x="926" y="536" width="134" height="24" rx="12" fill="#0f766e"/>
+  <text x="993" y="552" text-anchor="middle" class="f badge-text">Data Plane Links</text>
+
+  <rect x="926" y="572" width="192" height="80" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="938" y="593" class="f card-title" fill="#1e3a8a">cube-proxy</text>
+  <rect x="1028" y="580" width="80" height="18" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="1068" y="592.5" text-anchor="middle" class="f port-text" fill="#1d4ed8">&gt;= 2 replicas</text>
+  <text x="938" y="616" class="f card-sub">• Receives /admin purges</text>
+  <text x="938" y="635" class="f card-sub">• Fallback TTL 55–65s</text>
+
+  <rect x="926" y="664" width="192" height="84" rx="8" fill="#ffffff" stroke="#14b8a6" stroke-width="1.4"/>
+  <text x="938" y="685" class="f card-title" fill="#115e59">Compute Pool</text>
+  <rect x="1040" y="672" width="68" height="18" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="1074" y="684.5" text-anchor="middle" class="mono port-text" fill="#0f766e">Cubelet</text>
+  <text x="938" y="708" class="f card-sub">• gRPC :9999 scheduling</text>
+  <text x="938" y="727" class="f card-sub">• Multi-endpoint failover</text>
+</svg>

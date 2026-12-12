@@ -17,7 +17,6 @@ import (
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/pkg/cio"
-	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/oci"
 	jsoniter "github.com/json-iterator/go"
 	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -321,58 +320,6 @@ func TestAppendExt4NetfileMounts(t *testing.T) {
 		Type:           constants.MountTypeBind,
 		Options:        []string{constants.MountOptBindRO, constants.MountOptReadOnly},
 	})
-}
-
-func TestCleanupAfterEnvdInitFailurePassesExpectedContextAndRequest(t *testing.T) {
-	flowOpts := &workflow.CreateContext{CubeBoxCreated: true}
-	req := &cubebox.RunCubeSandboxRequest{RequestID: "req-cleanup"}
-	sb := &cubeboxstore.CubeBox{
-		Namespace: "ns-cleanup",
-		Metadata: cubeboxstore.Metadata{
-			ID: "sb-cleanup",
-		},
-	}
-
-	called := false
-	l := &local{
-		destroyFn: func(ctx context.Context, opts *workflow.DestroyContext) error {
-			called = true
-			assert.True(t, constants.IsFailoverOperation(ctx))
-			assert.True(t, constants.IsCubeboxCreated(ctx))
-			ns, err := namespaces.NamespaceRequired(ctx)
-			require.NoError(t, err)
-			assert.Equal(t, "ns-cleanup", ns)
-			require.NotNil(t, opts)
-			assert.Equal(t, "sb-cleanup", opts.SandboxID)
-			require.NotNil(t, opts.DestroyInfo)
-			assert.Equal(t, "sb-cleanup", opts.DestroyInfo.SandboxID)
-			assert.Equal(t, "req-cleanup", opts.DestroyInfo.RequestID)
-			return nil
-		},
-	}
-
-	err := l.cleanupAfterEnvdInitFailure(flowOpts, req, sb)
-	require.NoError(t, err)
-	require.True(t, called)
-}
-
-func TestCleanupAfterEnvdInitFailureReturnsDestroyError(t *testing.T) {
-	flowOpts := &workflow.CreateContext{Failover: true}
-	req := &cubebox.RunCubeSandboxRequest{RequestID: "req-cleanup"}
-	sb := &cubeboxstore.CubeBox{
-		Metadata: cubeboxstore.Metadata{
-			ID: "sb-cleanup",
-		},
-	}
-
-	l := &local{
-		destroyFn: func(ctx context.Context, opts *workflow.DestroyContext) error {
-			return fmt.Errorf("destroy failed")
-		},
-	}
-
-	err := l.cleanupAfterEnvdInitFailure(flowOpts, req, sb)
-	require.EqualError(t, err, "destroy failed")
 }
 
 func TestAppendExt4NetfileMountsNoopWithoutNetfile(t *testing.T) {
@@ -1608,136 +1555,47 @@ func TestCBRIcreateErrorKeepsOnlyThePrecondition(t *testing.T) {
 	}
 }
 
-func TestHostDirRootfsMounts(t *testing.T) {
-	t.Parallel()
-
-	const shareDir = "/data/cubelet/hostdir/sandbox/rw"
-	storageInfo := &storage.StorageInfo{
-		HostDirBackendInfos: map[string]*storage.HostDirBackendInfo{
-			"writable": {VolumeName: "writable", ShareDir: shareDir, BindPath: shareDir + "/writable"},
-			"readonly": {VolumeName: "readonly", ShareDir: shareDir, BindPath: shareDir + "/readonly", ReadOnly: true},
-		},
-	}
-	containerReq := &cubebox.ContainerConfig{VolumeMounts: []*cubebox.VolumeMounts{
-		{Name: "writable", ContainerPath: "/mnt/rw"},
-		{Name: "readonly", ContainerPath: "/mnt/ro", Readonly: true},
+func TestGenContainerAnnotationReqDropsKernelCmdline(t *testing.T) {
+	key := constants.AnnotationVMKernelCmdlineAppend
+	c := &cubebox.ContainerConfig{Annotations: map[string]string{
+		key: `["damon_reclaim.enabled=Y"]`,
+		"x": "y",
 	}}
+	ci := &cubeboxstore.Container{Metadata: cubeboxstore.Metadata{SandboxID: "sb"}, IsPod: false}
 
-	tests := []struct {
-		name      string
-		flowOpts  *workflow.CreateContext
-		container *cubebox.ContainerConfig
-		want      []virtiofs.CubeRootfsMount
-	}{
-		{
-			name:      "no workflow context",
-			container: containerReq,
-		},
-		{
-			name:      "no storage info",
-			flowOpts:  &workflow.CreateContext{},
-			container: containerReq,
-		},
-		{
-			name: "memory restore reconnects to the running container",
-			flowOpts: &workflow.CreateContext{
-				ReqInfo: &cubebox.RunCubeSandboxRequest{
-					InstanceType: cubebox.InstanceType_cubebox.String(),
-					Annotations: map[string]string{
-						constants.MasterAnnotationAppSnapshotTemplateID: "tpl-1",
-					},
-				},
-				StorageInfo: storageInfo,
-			},
-			container: containerReq,
-		},
-		{
-			name: "template build has its mounts cleared by the shim",
-			flowOpts: &workflow.CreateContext{
-				ReqInfo: &cubebox.RunCubeSandboxRequest{
-					InstanceType: cubebox.InstanceType_cubebox.String(),
-					Annotations: map[string]string{
-						constants.MasterAnnotationAppSnapshotTemplateID: "tpl-1",
-						constants.MasterAnnotationsAppSnapshotCreate:    "true",
-					},
-				},
-				StorageInfo: storageInfo,
-			},
-			container: containerReq,
-		},
-		{
-			name: "cold boot binds the volumes into the new container",
-			flowOpts: &workflow.CreateContext{
-				ReqInfo:     &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{}},
-				StorageInfo: storageInfo,
-			},
-			container: containerReq,
-			want: []virtiofs.CubeRootfsMount{
-				{
-					VirtiofsID:     constants.PropagationVirtioRo,
-					VirtiofsSource: "readonly",
-					ContainerDest:  "/mnt/ro",
-					Type:           constants.MountTypeBind,
-					Options:        []string{constants.MountOptBindRO, constants.MountOptReadOnly},
-				},
-				{
-					VirtiofsID:     constants.PropagationVirtioRw,
-					VirtiofsSource: "writable",
-					ContainerDest:  "/mnt/rw",
-					Type:           constants.MountTypeBind,
-					Options:        []string{constants.MountOptBindRO},
-				},
-			},
-		},
-		{
-			name: "restart cold boots the same way",
-			flowOpts: &workflow.CreateContext{
-				ReqInfo:     &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{}},
-				StorageInfo: storageInfo,
-				IsRestart:   true,
-			},
-			container: containerReq,
-			want: []virtiofs.CubeRootfsMount{
-				{
-					VirtiofsID:     constants.PropagationVirtioRo,
-					VirtiofsSource: "readonly",
-					ContainerDest:  "/mnt/ro",
-					Type:           constants.MountTypeBind,
-					Options:        []string{constants.MountOptBindRO, constants.MountOptReadOnly},
-				},
-				{
-					VirtiofsID:     constants.PropagationVirtioRw,
-					VirtiofsSource: "writable",
-					ContainerDest:  "/mnt/rw",
-					Type:           constants.MountTypeBind,
-					Options:        []string{constants.MountOptBindRO},
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			mounts, err := hostDirRootfsMounts(context.Background(), tt.flowOpts, tt.container)
-			require.NoError(t, err)
-			require.Equal(t, tt.want, mounts)
-		})
-	}
+	spec := &oci.Spec{}
+	require.NoError(t, genContainerAnnotationReq(context.Background(), c, ci)(
+		context.Background(), nil, &containers.Container{}, spec))
+	_, ok := spec.Annotations[key]
+	require.False(t, ok, "first-container-only annotation must not be written per container")
+	require.Equal(t, "y", spec.Annotations["x"])
 }
 
-func TestHostDirRootfsMountsFailsOnAnUnusableBackend(t *testing.T) {
-	t.Parallel()
-
-	flowOpts := &workflow.CreateContext{
-		ReqInfo: &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{}},
-		StorageInfo: &storage.StorageInfo{HostDirBackendInfos: map[string]*storage.HostDirBackendInfo{
-			"outside": {VolumeName: "outside", ShareDir: "/share", BindPath: "/elsewhere/outside"},
-		}},
+func TestWithCubeFsAnnotationMergesFirstContainerCmdline(t *testing.T) {
+	key := constants.AnnotationVMKernelCmdlineAppend
+	boxFor := func(value string) *cubeboxstore.CubeBox {
+		box := &cubeboxstore.CubeBox{}
+		box.AddContainer(&cubeboxstore.Container{
+			Metadata: cubeboxstore.Metadata{
+				ID:          "sb",
+				SandboxID:   "sb",
+				Annotations: map[string]string{key: value},
+			},
+			IsPod:          true,
+			CubeRootfsInfo: &virtiofs.CubeRootfsInfo{},
+		})
+		return box
 	}
-	mounts, err := hostDirRootfsMounts(context.Background(), flowOpts, &cubebox.ContainerConfig{
-		VolumeMounts: []*cubebox.VolumeMounts{{Name: "outside", ContainerPath: "/mnt/outside"}},
-	})
-	require.ErrorContains(t, err, "unusable bind path")
-	require.Nil(t, mounts)
+
+	opts, err := WithCubeFsAnnotation(context.Background(), &cubebox.RunCubeSandboxRequest{}, boxFor(`["damon_reclaim.enabled=Y"]`))
+	require.NoError(t, err)
+	spec := &oci.Spec{}
+	for _, o := range opts {
+		require.NoError(t, o(context.Background(), nil, &containers.Container{}, spec))
+	}
+	require.Equal(t, `["damon_reclaim.enabled=Y"]`, spec.Annotations[key])
+
+	opts, err = WithCubeFsAnnotation(context.Background(), &cubebox.RunCubeSandboxRequest{}, boxFor(`["init=/bin/sh"]`))
+	require.NoError(t, err)
+	require.Error(t, opts[0](context.Background(), nil, &containers.Container{}, &oci.Spec{}))
 }

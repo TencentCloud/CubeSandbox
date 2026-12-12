@@ -2,7 +2,8 @@
 #
 # Generic Kubernetes (cluster default StorageClass, ClusterIP + Ingress):
 #   cp deploy/kubernetes/chart/runtime-values.example.yaml runtime-values.yaml
-#   # edit passwords / advertiseIP / domain
+#   # Prepare the lifecycle Secret and host token files (README: Lifecycle prerequisites).
+#   # Edit passwords / advertiseIP / domain and pin compatible component images.
 #   helm upgrade --install cube ./deploy/kubernetes/chart \
 #     -n cube-system --create-namespace \
 #     -f runtime-values.yaml
@@ -114,6 +115,12 @@ redis:
 # minio:
 #   persistence:
 #     hostPath: /data/minio
+# Without a StorageClass, give Cubestor's Redis a hostPath too:
+# cubeCubestor:
+#   metadata:
+#     redis:
+#       persistence:
+#         hostPath: /data/cubestor-redis
 
 # Optional: cubevs/sandbox CIDR (Chart default is 172.16.0.0/18).
 # Override when it collides with your VPC; keep tproxyOnIP as the CIDR gateway.
@@ -156,6 +163,22 @@ redis:
 #     bucket: https://bucket.example.com/cube-jfs
 #     existingSecret: cube-jfs-object     # keys: access-key, secret-key
 
+# On by default. Set enabled: false to skip it. Without MinIO, set storage.bucket.
+# cubeCubestor:
+#   enabled: false
+#
+# External services:
+# cubeCubestor:
+#   enabled: true
+#   metadata:
+#     url: redis://redis.example.com:6379/0
+#     existingSecret: cube-cubestor-meta    # key: meta-password
+#     secretRevision: initial               # bump whenever that Secret rotates
+#   storage:
+#     type: s3
+#     bucket: https://bucket.example.com/cubestor
+#     existingSecret: cube-cubestor-object  # keys: access-key, secret-key
+
 # Optional: mirror the official Cube images into a private registry
 # (only official Cube TCR hosts are rewritten):
 # global:
@@ -165,5 +188,5 @@ redis:
 # images:
 #   ops:
 #     repository: my-mirror.example.com/cube-sandbox/cube-ops
-#     tag: v0.8.0
+#     tag: v0.9.0
 #     pullPolicy: Always

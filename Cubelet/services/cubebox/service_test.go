@@ -12,16 +12,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/containerd/api/services/tasks/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/cbri"
 	sandboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/internal/cube/store/sandbox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/numa"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	imagesv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	volpluginv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -911,4 +917,168 @@ func TestSetShimIntentTTLIsReadableFromTheDestroyPath(t *testing.T) {
 	l := &local{}
 	l.SetShimIntentTTL(3 * time.Minute)
 	assert.Equal(t, 3*time.Minute, l.ShimIntentTTL())
+}
+
+func TestSafePrintAndDebugRedactPrivateData(t *testing.T) {
+	req := &cubeboxv1.RunCubeSandboxRequest{
+		Annotations: map[string]string{
+			cubeboxv1.AnnotationPluginVolumeSources:  `[{"name":"data","driver":"s3","private_data":"secret-pd"}]`,
+			cubeboxv1.AnnotationRuntimeVolumeHotplug: `{"volumeID":"data","containerPath":"/data","driver":"s3","privateData":"secret-hp"}`,
+		},
+		Containers: []*cubeboxv1.ContainerConfig{
+			{
+				Name: "main",
+				Envs: []*cubeboxv1.KeyValue{{Key: "FOO", Value: "bar"}},
+			},
+		},
+	}
+
+	errLog := safePrint(req)
+	assert.NotContains(t, errLog, "secret-pd")
+	assert.NotContains(t, errLog, "secret-hp")
+	assert.NotContains(t, errLog, "private_data")
+	assert.NotContains(t, errLog, "privateData")
+	assert.Contains(t, errLog, `\"driver\":\"s3\"`)
+
+	dbgLog := safePrintDebug(req)
+	assert.NotContains(t, dbgLog, "secret-pd")
+	assert.NotContains(t, dbgLog, "secret-hp")
+	assert.NotContains(t, dbgLog, "private_data")
+	assert.NotContains(t, dbgLog, "privateData")
+	assert.Contains(t, dbgLog, `\"driver\":\"s3\"`)
+	assert.Contains(t, dbgLog, "FOO")
+
+	assert.Contains(t, req.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
+	assert.Contains(t, req.Annotations[cubeboxv1.AnnotationRuntimeVolumeHotplug], "secret-hp")
+}
+
+func TestRedactRunReqForDebugAndDestroyRequest(t *testing.T) {
+	assert.Nil(t, redactRunReqForDebug(nil))
+	assert.Nil(t, redactDestroyRequest(nil))
+
+	runReq := &cubeboxv1.RunCubeSandboxRequest{
+		Annotations: map[string]string{
+			cubeboxv1.AnnotationPluginVolumeSources:  `[{"name":"data","driver":"s3","private_data":"secret-pd"}]`,
+			cubeboxv1.AnnotationRuntimeVolumeHotplug: `{"volumeID":"data","driver":"s3","privateData":"secret-hp"}`,
+		},
+	}
+	redactedRun := redactRunReqForDebug(runReq)
+	require.NotNil(t, redactedRun)
+	assert.NotContains(t, redactedRun.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
+	assert.NotContains(t, redactedRun.Annotations[cubeboxv1.AnnotationRuntimeVolumeHotplug], "secret-hp")
+	assert.Contains(t, runReq.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
+
+	delReq := &cubeboxv1.DestroyCubeSandboxRequest{
+		SandboxID: "sb-del-1",
+		Annotations: map[string]string{
+			cubeboxv1.AnnotationPluginVolumeSources:  `[{"name":"data","driver":"s3","private_data":"secret-pd"}]`,
+			cubeboxv1.AnnotationRuntimeVolumeHotplug: `{"volumeID":"data","driver":"s3","privateData":"secret-hp"}`,
+		},
+	}
+	redactedDel := redactDestroyRequest(delReq)
+	require.NotNil(t, redactedDel)
+	assert.NotContains(t, redactedDel.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
+	assert.NotContains(t, redactedDel.Annotations[cubeboxv1.AnnotationRuntimeVolumeHotplug], "secret-hp")
+	assert.Contains(t, delReq.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
+}
+
+func TestLocalCreateDebugLogRedactsPrivateData(t *testing.T) {
+	buf := captureLog(t)
+	origLevel := CubeLog.GetLevel()
+	CubeLog.SetLevel(CubeLog.DEBUG)
+	t.Cleanup(func() { CubeLog.SetLevel(origLevel) })
+
+	existing := newCubeboxWithStatusForTest("sb-create-log-1", cubeboxstore.Status{StartedAt: 1})
+	existing.Metadata.SandboxID = "sb-create-log-1"
+	l := &local{cubeboxManger: &fakeCubeboxAPI{cb: existing}}
+	req := &cubeboxv1.RunCubeSandboxRequest{
+		Annotations: map[string]string{
+			constants.MasterAnnotationDesiredSandboxID: "sb-create-log-1",
+			cubeboxv1.AnnotationPluginVolumeSources:    `[{"name":"data","driver":"s3","private_data":"secret-pd"}]`,
+			cubeboxv1.AnnotationRuntimeVolumeHotplug:   `{"volumeID":"data","driver":"s3","privateData":"secret-hp"}`,
+		},
+		Containers: []*cubeboxv1.ContainerConfig{{Name: "main"}},
+	}
+	ctx := log.WithLogger(context.Background(), log.NewWrapperLogEntry(CubeLog.WithContext(context.Background())))
+	err := l.Create(ctx, &workflow.CreateContext{
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "sb-create-log-1"},
+		ReqInfo:          req,
+	})
+	require.Error(t, err)
+
+	logged := buf.String()
+	assert.Contains(t, logged, "create sandbox sb-create-log-1")
+	assert.Contains(t, logged, "plugin-volume-sources")
+	assert.Contains(t, logged, "s3")
+	assert.NotContains(t, logged, "secret-pd")
+	assert.NotContains(t, logged, "secret-hp")
+	assert.NotContains(t, logged, "private_data")
+	assert.NotContains(t, logged, "privateData")
+	assert.Contains(t, req.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
+}
+
+type fakeDestroyCbriManager struct {
+	cbri.APIManager
+}
+
+func (f *fakeDestroyCbriManager) DestroySandbox(context.Context, string) error {
+	return nil
+}
+
+type fakeDestroyContainerWithID struct {
+	fakeDestroyContainer
+	id string
+}
+
+func (f *fakeDestroyContainerWithID) ID() string {
+	return f.id
+}
+
+type fakeDestroyTasksClient struct {
+	tasks.TasksClient
+	err error
+}
+
+func (f fakeDestroyTasksClient) Delete(context.Context, *tasks.DeleteTaskRequest, ...grpc.CallOption) (*tasks.DeleteResponse, error) {
+	return nil, f.err
+}
+
+func TestLocalDestroyContainerFailureLogRedactsCubeBox(t *testing.T) {
+	buf := captureLog(t)
+	origLevel := CubeLog.GetLevel()
+	CubeLog.SetLevel(CubeLog.WARN)
+	t.Cleanup(func() { CubeLog.SetLevel(origLevel) })
+
+	sb := newCubeboxWithStatusForTest("sb-destroy-log-1", cubeboxstore.Status{
+		StartedAt:              1,
+		LifeTimeMetricReported: true,
+	})
+	sb.Metadata.SandboxID = "sb-destroy-log-1"
+	sb.Metadata.Annotations = map[string]string{
+		cubeboxv1.AnnotationPluginVolumeSources:  `[{"name":"data","driver":"s3","private_data":"secret-pd"}]`,
+		cubeboxv1.AnnotationRuntimeVolumeHotplug: `{"volumeID":"data","driver":"s3","privateData":"secret-hp"}`,
+	}
+	sb.Metadata.OriginalRequest = []byte(`{"annotations":{"plugin-volume-sources":"[{\"private_data\":\"secret-orig\"}]"}}`)
+	sb.FirstContainer().Container = &fakeDestroyContainerWithID{id: "sb-destroy-log-1"}
+
+	l := &local{
+		cubeboxManger: &fakeCubeboxAPI{cb: sb},
+		cbriManager:   &fakeDestroyCbriManager{},
+		localTask:     fakeDestroyTasksClient{err: errors.New("boom")},
+	}
+	ctx := constants.WithTerminatingPod(log.WithLogger(context.Background(), log.NewWrapperLogEntry(CubeLog.WithContext(context.Background()))))
+	err := l.Destroy(ctx, &workflow.DestroyContext{
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "sb-destroy-log-1"},
+		DestroyInfo:      &cubeboxv1.DestroyCubeSandboxRequest{SandboxID: "sb-destroy-log-1"},
+	})
+	require.Error(t, err)
+
+	logged := buf.String()
+	assert.Contains(t, logged, "Destroy container [sb-destroy-log-1] fail")
+	assert.NotContains(t, logged, "secret-pd")
+	assert.NotContains(t, logged, "secret-hp")
+	assert.NotContains(t, logged, "secret-orig")
+	assert.NotContains(t, logged, "original_request")
+	assert.Contains(t, sb.Metadata.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
+	assert.NotEmpty(t, sb.Metadata.OriginalRequest)
 }

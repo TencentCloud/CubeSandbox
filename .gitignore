@@ -61,6 +61,14 @@ __pycache__
 /design
 /plan
 /tests/*
+# Component selector and matrix filter for Unit Test Check. The directory
+# stays ignored except these files; run.sh and run_sdk_test.sh are already tracked.
+!/tests/unittest/
+/tests/unittest/*
+!/tests/unittest/select-components.sh
+!/tests/unittest/select-components_test.sh
+!/tests/unittest/unit-test-matrix.jq
+!/tests/unittest/unit-test-matrix_test.sh
 !/tests/e2e/
 /tests/e2e/*
 !/tests/e2e/sdk_compat/
@@ -73,6 +81,9 @@ __pycache__
 !/tests/e2e/memory_reclaim/
 !/tests/e2e/memory_reclaim/**
 /tests/e2e/memory_reclaim/__pycache__/
+!/tests/e2e/envd_lifecycle/
+!/tests/e2e/envd_lifecycle/**
+/tests/e2e/envd_lifecycle/**/__pycache__/
 !/tests/e2e/hostname/
 !/tests/e2e/hostname/**
 !/tests/e2e/scheduler/

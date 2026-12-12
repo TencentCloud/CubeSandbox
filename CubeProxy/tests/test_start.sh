@@ -330,6 +330,33 @@ EOF
   assert_contains "${resolver_inc}" "# no usable nginx resolver discovered"
 }
 
+test_cube_proxy_trace_hostname_without_resolver() {
+  local resolv_conf="${TMP_DIR}/trace-no-resolver.conf"
+  local global_conf="${TMP_DIR}/trace-global.conf"
+  local resolver_inc="${TMP_DIR}/trace-resolver.inc"
+  local err="${TMP_DIR}/trace-no-resolver.err"
+  : > "${resolv_conf}"
+  printf '%s\n' 'set $redis_ip "127.0.0.1";' > "${global_conf}"
+
+  local endpoint
+  for endpoint in 'http://collector.example:4318/v1/traces' 'http://[::1]:4318/v1/traces'; do
+    CUBE_PROXY_START_SH="${CUBE_PROXY_START_SH}" \
+    CUBE_PROXY_RESOLV_CONF="${resolv_conf}" \
+    CUBE_PROXY_GLOBAL_CONF_PATH="${global_conf}" \
+    CUBE_PROXY_RESOLVER_INCLUDE_PATH="${resolver_inc}" \
+    CUBE_PROXY_OTEL_ENDPOINT="${endpoint}" bash -c '
+      set -euo pipefail
+      source "${CUBE_PROXY_START_SH}"
+      prepare_resolver_include
+      case "$1" in
+        http://collector.example:*) [[ -z "${CUBE_PROXY_OTEL_ENDPOINT+x}" ]] ;;
+        *) [[ "${CUBE_PROXY_OTEL_ENDPOINT}" == "$1" ]] ;;
+      esac
+    ' bash "${endpoint}" 2>> "${err}" || fail "unexpected OTLP resolver handling: ${endpoint}"
+  done
+  assert_contains "${err}" "CUBE_PROXY_OTEL_ENDPOINT needs an nginx resolver"
+}
+
 test_cube_proxy_start_unparseable_redis_host_fails_without_resolver() {
   local resolv_conf="${TMP_DIR}/cube-proxy-unparseable-no-resolver.conf"
   local global_conf="${TMP_DIR}/cube-proxy-unparseable-global.conf"
@@ -455,6 +482,7 @@ EOF
     CUBE_PROXY_RESOLV_CONF="${resolv_conf}" \
     CUBE_PROXY_GLOBAL_CONF_PATH="${global_conf}" \
     CUBE_PROXY_RESOLVER_INCLUDE_PATH="${resolver_inc}" \
+    CUBE_IDLE_MASTER_ADDR=127.0.0.1:9080 \
     bash -c '
       set -euo pipefail
       source "${CUBE_PROXY_START_SH}"
@@ -680,6 +708,19 @@ test_cube_proxy_start_metrics_include_does_not_modify_nginx_conf() {
   assert_contains "${nginx_conf}" 'include metrics_server.inc;'
 }
 
+test_master_wake_env() (
+  source "$CUBE_PROXY_START_SH"
+  local CUBE_IDLE_MASTER_ADDR=master.example:9080
+  validate_master_wake_env || fail 'valid Master wake configuration'
+  local addr
+  for addr in '' master.example '127.0.0.1:0' 'host:65536' 'http://host:80/path'; do
+    if CUBE_IDLE_MASTER_ADDR="$addr" validate_master_wake_env 2>/dev/null; then fail 'accepted invalid Master wake address'; fi
+  done
+)
+test_master_wake_env
+
+# Exercise exact argv, idempotence, counter parsing, and stale-rule handling;
+# these shell functions replace both firewall binaries, including for failures.
 test_cube_proxy_start_discover_resolver_addresses
 test_cube_proxy_start_build_resolver_include
 test_cube_proxy_start_prepare_resolver_include_for_hostname
@@ -691,6 +732,7 @@ test_cube_proxy_start_hostname_uses_ipv6_resolver
 test_cube_proxy_start_trailing_comment_hostname_fails_without_resolver
 test_cube_proxy_start_uses_global_conf_over_unconsumed_env
 test_cube_proxy_start_ip_targets_succeed_without_resolver
+test_cube_proxy_trace_hostname_without_resolver
 test_cube_proxy_start_unparseable_redis_host_fails_without_resolver
 test_cube_proxy_start_prepare_resolver_include_fails_without_resolver
 test_cube_proxy_start_rejects_unspecified_ipv6_resolver

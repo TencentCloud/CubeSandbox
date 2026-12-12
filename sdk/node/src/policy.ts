@@ -10,6 +10,8 @@
  * under ``network.rules`` in the ``POST /sandboxes`` payload.
  */
 
+import { isIPv4, isIPv6 } from "node:net";
+
 import { ApiError } from "./exceptions.js";
 
 /** Align with e2b maxNetworkRuleHeaderValueLen; under nginx's 8k header buffers. */
@@ -326,11 +328,86 @@ function isValidDnsDomainName(domain: string): boolean {
   );
 }
 
+/**
+ * Whether an allowOut entry uses the port-scoped syntax
+ * (`"<host>:<port>:tcp|udp"`, `"<host>:icmp"`). IPv6 literals and CIDRs
+ * also contain ':' but are not port-scoped.
+ */
+function isPortScopedTarget(target: string): boolean {
+  return target.includes(":") && !isIPv6(target.split("/", 1)[0]);
+}
+
+/**
+ * Parse `"<host>:<port>:tcp|udp"` or `"<host>:icmp"` and return the host.
+ * Mirrors the server: a port requires tcp or udp, icmp takes no port, and the
+ * host is a single IPv4 address or a domain (no CIDR). Throws
+ * {@link ApiError} (400) otherwise.
+ */
+function parsePortScopedTarget(target: string): string {
+  const bad = (reason: string) => new ApiError(`invalid allow_out target '${target}': ${reason}`, 400);
+  const parts = target.split(":");
+  if (parts.length === 2) {
+    if (parts[1].toLowerCase() !== "icmp") {
+      throw bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp");
+    }
+  } else if (parts.length === 3) {
+    const [, port, rawProto] = parts;
+    const proto = rawProto.toLowerCase();
+    if (proto === "icmp") {
+      throw bad("icmp takes no port, use <host>:icmp");
+    }
+    if (proto !== "tcp" && proto !== "udp") {
+      throw bad("protocol must be tcp or udp");
+    }
+    if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+      throw bad("port must be a decimal number in 1-65535");
+    }
+  } else {
+    throw bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp");
+  }
+
+  let host = parts[0];
+  if (host.includes("/")) {
+    // "<ip>/32" names the same single address; anything wider cannot carry a port.
+    // Split at the first "/" only, like the server: "1.2.3.4/32/24" has
+    // prefix "32/24" and is rejected rather than truncated to "/32".
+    const slash = host.indexOf("/");
+    const addr = host.slice(0, slash);
+    const prefix = host.slice(slash + 1);
+    if (prefix !== "32" || !isIPv4(addr)) {
+      throw bad(
+        "a port-scoped target must be a single IPv4 address (optionally /32) or a domain, not a CIDR",
+      );
+    }
+    host = addr;
+  }
+  if (!host) {
+    throw bad("empty host");
+  }
+  if (isIPv4(host)) {
+    return host;
+  }
+  if (isDottedDecimalLike(host)) {
+    throw new ApiError(`unsupported allow_out IP target: ${target}`, 400);
+  }
+  if (!isDomainAllowOutTarget(host)) {
+    throw new ApiError(`invalid allow_out domain target: ${target}`, 400);
+  }
+  return host;
+}
+
 function isDomainAllowOutTarget(target: unknown): boolean {
   if (typeof target !== "string") {
     return false;
   }
   const trimmed = target.trim();
+  if (isPortScopedTarget(trimmed)) {
+    try {
+      return !isIPv4(parsePortScopedTarget(trimmed));
+    } catch {
+      return false;
+    }
+  }
   if (!trimmed || trimmed.includes("/")) {
     return false;
   }
@@ -350,15 +427,31 @@ function isDomainAllowOutTarget(target: unknown): boolean {
 }
 
 /**
- * Enforce that allowing specific domains in ``allowOut`` is only permitted
- * when all other egress is denied (public traffic off, or ``0.0.0.0/0`` in
- * ``denyOut``). Throws {@link ApiError} otherwise. Mirrors the Python SDK.
+ * Validate ``allowOut`` / ``denyOut`` client-side. Port-scoped allowOut
+ * entries (``"<host>:<port>:tcp"``, ``"<host>:<port>:udp"``, ``"<host>:icmp"``)
+ * must be well formed, denyOut takes none, and allowing specific domains
+ * (port-scoped ones included) is only permitted when all other egress is
+ * denied (public traffic off, or ``0.0.0.0/0`` in ``denyOut``). Throws
+ * {@link ApiError} otherwise. Mirrors the Python SDK.
  */
 export function validateAllowOutDomainsRequireDenyAll(
   allowOut?: string[],
   denyOut?: string[],
   defaultDenyAll = false,
 ): void {
+  for (const target of allowOut ?? []) {
+    if (typeof target === "string" && isPortScopedTarget(target.trim())) {
+      parsePortScopedTarget(target.trim());
+    }
+  }
+  for (const target of denyOut ?? []) {
+    if (typeof target === "string" && isPortScopedTarget(target.trim())) {
+      throw new ApiError(
+        `invalid deny_out target '${target.trim()}': deny_out does not support port-scoped targets`,
+        400,
+      );
+    }
+  }
   if (!(allowOut ?? []).some(isDomainAllowOutTarget)) {
     return;
   }

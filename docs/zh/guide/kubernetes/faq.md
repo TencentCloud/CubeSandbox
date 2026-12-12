@@ -37,27 +37,28 @@ placement:
 | 报错关键字 | 含义 |
 | --- | --- |
 | `cube-node requires placement.compute.nodeSelector` | 计算节点必须显式指定 |
-| `…placement.pvm… allow-pvm-bootstrap` | PVM DaemonSet 的 selector 必须含该 label；不要写进 `placement.compute` |
+| `…placement.pvm… allow-pvm-bootstrap` | PVM 工作负载的 selector 必须含该 label；不要写进 `placement.compute` |
 | `placement.compute… must not include …allow-pvm-bootstrap` | 写进 compute 会让所有计算节点拉 PVM 大镜像 |
 | `cubeProxy.enabled=true requires placement.controlPlane.nodeSelector` | Proxy 跑在控制面节点上 |
 | `configureClusterDNS=true requires cubeProxy.domain` | 注入集群 DNS 时必须有 sandbox 域名 |
 
 节点怎么打标签见 [Helm 安装 · 打标签](./install.md#3-给节点打标签及角色污点)。
 
-### 计算面 DaemonSet Ready 数不够
+### 计算面 workload Ready 数不足
 
-先看四条原生 DaemonSet：
+Big Pod 和已启用的辅助工作负载均由 Operator 以每节点一个 StatefulSet 管理：
 
 ```bash
-kubectl -n cube-system get daemonset \
-  -l 'app.kubernetes.io/component in (cube-node,cube-node-installer,cube-node-bootstrap,cube-node-pvm)'
+kubectl -n cube-system get deploy -l app.kubernetes.io/component=cube-node-operator
+kubectl -n cube-system get statefulset \
+  -l 'app.kubernetes.io/component in (cube-node,cube-node-installer,cube-node-bootstrap,cube-node-pvm,cube-juicefs,node-otelcol)'
 ```
 
 | 现象 | 处理 |
 | --- | --- |
-| `DESIRED=0` | 没有节点匹配 `placement.compute` → 补 `cube-node=true` label |
-| `CURRENT < DESIRED` | 污点挡住了 → 检查 `compute` 污点与 toleration |
-| `READY < CURRENT` | Pod 起来了但未 Ready → Big Pod 先看 `wait-node-prep` 与 bootstrap，见[计算面](#计算面--pvm--沙箱) |
+| Operator Deployment 不 Ready | StatefulSet 不会被创建或滚动 → 查 operator Pod 日志 |
+| 某计算节点没有 StatefulSet | 没有节点匹配 `placement.compute` → 补 compute label，或该节点已被摘标签下线 |
+| StatefulSet `READY` < 1 | 被污点挡住，或 Pod 起来了但未 Ready → Big Pod 先看 `wait-node-prep` / `cube-net-init` 与 bootstrap，见[计算面](#计算面--pvm--沙箱) |
 
 ### `helm test` 里 CubeAPI `/health` 失败
 
@@ -107,7 +108,7 @@ kubectl -n cube-system logs <test-pod-name>
 
 1. 同一节点打两枚独立 label：`cube-control=true` 与 `cube-node=true`（不要用同一个 key 覆盖写）
 2. 叠加 `values-single-node.yaml`，让控制面 / 计算面都容忍两把角色污点
-3. 需要 PVM 时再加 `allow-pvm-bootstrap=true`
+3. 需要 PVM 时，与 `cube-node=true` 一起打上 `allow-pvm-bootstrap=true`
 
 扩容纯计算节点时只打 `cube-node` + `compute` 污点，**不要**打 `cube-control`。步骤见 [Helm 安装 · 单节点](./install.md#42-单节点试用一台机器既做控制面又做计算面)。
 
@@ -144,9 +145,9 @@ kubectl uncordon <node>
 
 ## 控制面 / 数据库
 
-### CLM 故障切换后沙箱为什么会多一次 pause/resume
+### 为什么沙箱超过预计空闲期限仍在运行？
 
-这是预期行为，且只发生一次，不是循环。新 leader 接管时（副本故障，或滚动升级中的 leader 切换）会重新核对每个沙箱的状态，记录不一致时按安全的一侧记为 `paused`。这只是记录层面的修正，不会向 VM 发 pause，下次请求会照常 auto-resume。代价是最多一次额外的 auto-resume；反过来，把实际已停止的沙箱记成 `running`，会让流量打到已停机的 VM。
+`endAt` 只是预计时刻，不是硬性截止时间。转发到沙箱映射端口的入站 TCP 流量会持续续期空闲计时，活跃沙箱可以一直运行到 `endAt` 之后。若未传 `timeout` 且集群 `default_timeout_insec <= 0`，或设置了 `timeout=-1`（`NEVER_TIMEOUT`），沙箱永不超时。详见[沙箱生命周期](../lifecycle.md)。
 
 ### cube-master 报连不上 MySQL
 
@@ -210,6 +211,10 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ## 计算面 / PVM / 沙箱
 
+### `cube-net-init` 启动失败
+
+先查看 init 容器日志。它在当前 Pod 网络命名空间内用临时 dummy 接口推进 ifindex 自动分配水位，并在 Cubelet 启动前清理这些接口。
+
 ### `pvm-host-bootstrap` 反复重启 / 节点 reboot
 
 跑在 **`cube-node-pvm`**（仅 `allow-pvm-bootstrap` 节点）。多数「反复重启」其实是换核后的正常 reboot。先看日志：
@@ -225,7 +230,7 @@ kubectl -n cube-system logs -l app.kubernetes.io/component=cube-node -c wait-nod
 若卡在 wait-node-prep：先确认 bootstrap Ready，以及 `/var/lib/cube-node-bootstrap/node-prep-ready` 指纹。若换核后迟迟不重启，多半是节点无 reboot 权限或 GRUB 未更新——登录节点人工 `reboot`，并检查：
 
 ```bash
-uname -r     # 应含 cubesandbox.pvm.host（与 Chart 默认 DESIRED_KERNEL_PATTERN 一致）
+uname -r     # 应包含 cubesandbox（例如 *.cubesandbox.oc9.* 或 *.cubesandbox.pvm.host*）
 cat /proc/cmdline | grep -o pti=off
 ```
 
@@ -257,14 +262,13 @@ kubectl -n cube-system logs -l app.kubernetes.io/component=cube-node -c cubelet 
 
 ### 某个节点上所有沙箱同时断网
 
-大概率是该节点上的 `cube-node` Pod 被重建过（手工删除、DaemonSet template 变更、节点 drain 等），**且该 Pod 运行在 Pod 网络上**：沙箱的 TAP 设备位于该 netns 中，Pod 重建会销毁它，**节点上所有沙箱的网络随之全部中断（入站、出站均中断），且不会自愈**。默认宿主机网络下 netns 是宿主机的、重建不销毁，此时出现该症状应另查原因。可对比 Pod 的 AGE / UID 与故障时间确认：
+先对比 `cube-node` Pod 的 AGE / UID 与故障时间。如果刚重建，确认新 Pod 已 Ready，且沙箱已恢复：
 
 ```bash
 kubectl get pods -n cube-system -l app.kubernetes.io/component=cube-node -o wide
 ```
 
-- **恢复**：销毁并重建受影响的沙箱。
-- **预防**：让 `cube-node` 保持默认的宿主机网络（`cubeNode.hostNetwork: true`），Pod 重建不会引起 netns 变化；详见[安装 · cube-node 网络与 Pod 重建](./install.md#_8-3-cube-node-网络与-pod-重建)。若因 NetworkPolicy 需要管控沙箱流量而使用 Pod 网络，同一节也说明了这一取舍。
+- 如果只有已有 TCP 连接断开，尝试重连。滚动限制和排空条件见[升级](./upgrade.md)。
 
 ### 如何在 Kubernetes 部署中运行 `cubecli`？
 
@@ -281,7 +285,7 @@ kubectl exec -n cube-system <cube-node-pod> -- cubecli ls
 
 默认情况下，`kubectl exec` 会进入该 `cube-node` Pod 的 `cubelet` container，这是 Kubernetes 部署中运行 `cubecli` 的支持入口。
 
-对于 `cubecli container taps` 这类网络设备诊断命令，注意 TAP 设备所在的 netns：默认 `hostNetwork: true` 下 TAP 创建在宿主机 network namespace 中，宿主机 login shell 与 `cube-node` Pod 看到的是同一批设备。若使用 Pod 网络（`cubeNode.hostNetwork: false`），TAP 位于 `cube-node` Pod 的 network namespace 中，宿主机 login shell 无法提供同一视角，此时请在 Pod 内执行。
+`cubecli container taps` 等网络设备诊断命令请在 Big Pod 内执行。TAP 位于 Pod 的网络命名空间，而不是宿主机网络命名空间。
 
 ### 沙箱启动很慢（>10s），节点却很空
 
@@ -305,6 +309,20 @@ kubectl exec -n cube-system <cube-node-pod> -- cubecli ls
 - **镜像已经建好**：再改 values **不会**自动扩容。生产建议关掉 loopback，改用预挂载的大容量 XFS 盘；若必须重建 loopback，需维护窗口删旧 img（会清空该路径数据）。
 
 配置示例见 [Helm 安装 · 计算节点数据盘](./install.md#_8-2-计算节点数据盘配置)。
+
+### 为什么给运行中的计算节点补打 `allow-pvm-bootstrap=true` 后没有安装 PVM？
+
+这是为了防止误打标签导致运行中的业务节点意外重启。对于已在运行的计算节点，直接补打该标签不会触发装核或重启：
+
+- **误打标签**：直接移除即可，运行中的节点和沙箱不受影响（后续 `helm upgrade` / `helm test` 也会恢复正常）：
+
+  ```bash
+  kubectl label node <node> cube.tencent.com/allow-pvm-bootstrap-
+  ```
+
+- **新节点分两步打了标签**：如果是刚加入集群、尚未跑沙箱的新节点先打了 `cube-node=true` 再补 `allow-pvm-bootstrap=true`，先移除 `cube-node` 标签等计算组件下线后，再用一条命令同时打上两个标签即可。
+
+- **确需将该节点改为 PVM**：不同模式的模板所用内核不同，不支持原地切换。请先将节点上的沙箱迁移走并按[升级 · 下线计算节点](./upgrade.md#下线计算节点)流程下线，重装系统后同时打上 `cube-node=true` 与 `allow-pvm-bootstrap=true` 重新加入集群，走 PVM bootstrap 初始化。
 
 ### 怎么关掉某台节点的 PVM？
 
@@ -411,7 +429,7 @@ kubectl -n cube-system logs <cube-node-pod> -c cube-egress-net --tail=100
 
 ### `helm upgrade` 会不会中断存量沙箱？Pod IP 会变吗？
 
-**升 Big Pod 运行时镜像 / 改 Pod template 会 recreate Pod（UID 会变）。** 对沙箱的影响取决于网络模式：Pod 网络下 netns 被销毁，该节点存量沙箱断网；默认宿主机网络下 netns 存活——见[安装 · cube-node 网络与 Pod 重建](./install.md#_8-3-cube-node-网络与-pod-重建)。在原地替换落地前，两种模式都建议安排维护窗口。只升 Installer / Bootstrap / PVM 且不动 Big Pod template 时，Big Pod 可保持不变。步骤与红线见 [升级](./upgrade.md)。
+**升级 Big Pod 运行时镜像或修改 Pod 模板会重建 Pod（UID 会变）。** Operator 会暂停运行中的沙箱，替换 Pod 后再恢复；Pod IP 可能变化，即使配置了固定 IP 客户端也需要重连。生产环境升级计算节点**推荐采用分批蓝绿 / 灰度滚动升级**（将已有计算节点分批隔离、升级并验证，必要时先隔离排空当前批次）。只升级 Installer、Bootstrap 或 PVM 镜像且不改 Big Pod 模板，不会重建 Big Pod。详见[升级](./upgrade.md)。
 
 会 recreate Big Pod 的典型操作：bump `images.cubelet` 等运行时镜像、增删容器、改 volumeMount / securityContext / 容器名 / env。
 
@@ -444,7 +462,7 @@ PVC/PV 是否删除取决于实际 StorageClass 的 `reclaimPolicy`（TKE 的 `c
 
 ```bash
 ONE_CLICK_ARCH=arm64 \
-PUSH=1 REGISTRY=<your-registry> IMAGE_TAG=v0.8.0 \
+PUSH=1 REGISTRY=<your-registry> IMAGE_TAG=v0.9.0 \
 ./deploy/kubernetes/images/build-cube-images.sh
 ```
 

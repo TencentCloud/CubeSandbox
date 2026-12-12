@@ -105,10 +105,6 @@ spec:
           {{- end }}
 
           {{- if .Values.cubeNode.enabled }}
-          echo '[health-test] check CubeNode DaemonSet readiness'
-          node_ds="$(kget "{{ include "cube.nodeDaemonSetAPIPath" . }}/${ns}/daemonsets/{{ include "cube.nodeName" . }}")"
-          printf '%s\n' "${node_ds}" | grep -Eq '"numberReady"[[:space:]]*:[[:space:]]*[1-9]'
-          printf '%s\n' "${node_ds}" | grep -Eq '"desiredNumberScheduled"[[:space:]]*:[[:space:]]*[1-9]'
           echo '[health-test] check CubeEgress containers by name in CubeNode pods'
           pods_json="$(kget "/api/v1/namespaces/${ns}/pods?labelSelector=app.kubernetes.io/component%3Dcube-node")"
           # Extract container names precisely instead of grepping the whole JSON,
@@ -131,6 +127,19 @@ spec:
             | awk -F'"' '{print $4}')"
           echo "${container_names}" | grep -qxF 'cube-s3lvol'
           {{- end }}
+    {{- if .Values.cubeNode.enabled }}
+    - name: cube-node-statefulsets
+      image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubeNodeOperator "context" $) | quote }}
+      imagePullPolicy: {{ .Values.images.cubeNodeOperator.pullPolicy }}
+      args: ["--check-rollout"]
+      env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: TEMPLATE_NAME
+          value: {{ include "cube.nodeTemplateName" . | quote }}
+    {{- end }}
 {{ if eq (include "cube.cubemastercliEnabled" .) "true" }}
 ---
 apiVersion: v1
@@ -479,6 +488,10 @@ spec:
           {{- if .Values.cubeJuiceFS.enabled }}
           awk '$2 == {{ .Values.cubeJuiceFS.mountPath | quote }} && $3 == "fuse.juicefs" { found=1 } END { exit !found }' /proc/mounts
           {{- end }}
+          {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
+          awk '$2 == {{ include "cube.cubestorShareDir" . | quote }} && $3 == "fuse.juicefs" { found=1 } END { exit !found }' /proc/mounts
+          test -S {{ include "cube.cubestorControlSocket" . | quote }}
+          {{- end }}
       volumeMounts:
         - name: dev
           mountPath: /dev
@@ -489,9 +502,14 @@ spec:
         - name: data-cubelet
           mountPath: {{ .Values.hostPaths.dataCubelet }}
           readOnly: true
-          {{- if .Values.cubeJuiceFS.enabled }}
+          {{- if or .Values.cubeJuiceFS.enabled (eq (include "cube.cubestorEnabled" .) "true") }}
           mountPropagation: HostToContainer
           {{- end }}
+        {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
+        - name: cubestor-run
+          mountPath: /run/cubestor
+          readOnly: true
+        {{- end }}
         - name: tmp-cube
           mountPath: {{ .Values.hostPaths.tmpCube }}
           readOnly: true
@@ -508,6 +526,12 @@ spec:
       hostPath:
         path: {{ .Values.hostPaths.dataCubelet }}
         type: DirectoryOrCreate
+    {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
+    - name: cubestor-run
+      hostPath:
+        path: {{ trimSuffix "/" (.Values.cubeCubestor.runDir | default "/run/cubestor") }}
+        type: DirectoryOrCreate
+    {{- end }}
     - name: tmp-cube
       hostPath:
         path: {{ .Values.hostPaths.tmpCube }}

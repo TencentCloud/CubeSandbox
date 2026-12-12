@@ -101,6 +101,22 @@ func TestWithLockSerializes(t *testing.T) {
 	}
 }
 
+func TestWithLockFailFastDoesNotWait(t *testing.T) {
+	r := newFakeRedis()
+	r.store["k"] = "pause"
+	start := time.Now()
+	err := withLock(context.Background(), r, "k", "attach", Options{TTL: 10 * time.Second, FailFast: true}, func(context.Context) error {
+		t.Fatal("fn should not run")
+		return nil
+	})
+	if !errors.Is(err, ErrLockNotAcquired) {
+		t.Fatalf("err=%v want ErrLockNotAcquired", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("fail-fast waited %s", time.Since(start))
+	}
+}
+
 func TestWithLockContextCancel(t *testing.T) {
 	r := newFakeRedis()
 	r.store["k"] = "held"

@@ -18,10 +18,6 @@
 //
 // Mutual exclusion across replicas uses the DB session lock (pkg/lock), so
 // only one replica sweeps per tick and no leader election is needed (§9.3).
-//
-// TODO(templatecenter): no unit tests yet for failStaleJobs (the guard-write
-// predicate and the RowsAffected==0 "converged before update" skip path in
-// particular). Track alongside the pkg/lock test gap.
 package reconcile
 
 import (

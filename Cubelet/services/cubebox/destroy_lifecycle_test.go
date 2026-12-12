@@ -22,6 +22,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
@@ -278,4 +279,49 @@ func TestDestroyDebugCleanupPreservesDeleteMarker(t *testing.T) {
 	require.NotNil(t, sb.UserMarkDeletedTime)
 	assert.Equal(t, "debug-cleanup-request", sb.DeleteRequestID)
 	assert.Equal(t, []string{sb.ID}, manager.syncIDs)
+}
+
+func TestDestroyDetachesCubestorRuntimeSnapshotMemorySynchronously(t *testing.T) {
+	origGet := getLocalSnapshotForFn
+	origList := listCubeboxesForTest
+	origDeactivate := deactivateSnapshotMemoryForFn
+	t.Cleanup(func() {
+		getLocalSnapshotForFn = origGet
+		listCubeboxesForTest = origList
+		deactivateSnapshotMemoryForFn = origDeactivate
+	})
+
+	snapID := "snap-destroy-sync-00000001"
+	sb := newCubeboxWithStatusForTest("sb-destroy-sync", cubeboxstore.Status{
+		StartedAt: time.Now().Add(-time.Minute).UnixNano(),
+	})
+	sb.BindRestoreBase(snapID)
+	sb.AddAnnotations(map[string]string{
+		constants.MasterAnnotationStorageBackend: "cubestor",
+	})
+	s, _, flow := newDestroyLifecycleServiceForTest(sb)
+
+	listCubeboxesForTest = func() []*cubeboxstore.CubeBox { return nil }
+	getLocalSnapshotForFn = func(_ context.Context, _, id string) (*storage.SnapshotCatalogEntry, error) {
+		return &storage.SnapshotCatalogEntry{
+			SnapshotID: id,
+			Kind:       storage.CatalogKindRuntimeSnapshot,
+			MemoryVol:  "tpl-" + id + "-memory",
+			MemoryKind: storage.CowKindSnapshot,
+		}, nil
+	}
+	var detached []string
+	deactivateSnapshotMemoryForFn = func(_ context.Context, backend, name, kind string) error {
+		detached = append(detached, backend+":"+name+":"+kind)
+		return nil
+	}
+
+	rsp, err := s.Destroy(context.Background(), &cubebox.DestroyCubeSandboxRequest{
+		SandboxID: sb.ID,
+		RequestID: "destroy-sync-detach-req",
+	})
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_Success, rsp.Ret.RetCode)
+	require.Equal(t, 1, flow.destroyCalls)
+	require.Equal(t, []string{"cubestor:tpl-" + snapID + "-memory:snapshot"}, detached)
 }

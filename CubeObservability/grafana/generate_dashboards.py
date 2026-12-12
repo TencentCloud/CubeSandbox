@@ -23,10 +23,14 @@ def variable(name, label, query, multi=False):
     return result
 
 
+def datasource_variable():
+    return {"name": "datasource", "label": "Prometheus", "type": "datasource",
+            "query": "prometheus", "refresh": 1, "current": {}, "options": [],
+            "hide": 0, "multi": False, "includeAll": False, "skipUrlSync": False}
+
+
 def variables(level):
-    result = [{"name": "datasource", "label": "Prometheus", "type": "datasource",
-               "query": "prometheus", "refresh": 1, "current": {}, "options": [],
-               "hide": 0, "multi": False, "includeAll": False, "skipUrlSync": False}]
+    result = [datasource_variable()]
     result.append(variable("cluster", "Cluster", f'label_values({{__name__=~"{SEEDS}",job="cubesandbox-resource"}}, cluster)'))
     if level != "cluster":
         result.append(variable("node", "Node", f'label_values({{__name__=~"{SEEDS}",job="cubesandbox-resource",cluster=~"${{cluster:regex}}"}}, node)'))
@@ -48,47 +52,63 @@ def selector(metric, level, guest=False, node_only=False):
     return metric + "{" + ",".join(labels) + "}"
 
 
-def dashboard(level):
+def panel_builder(table_links=None):
     panels = []
     y = 0
-    ident = 0
+    next_id = 0
 
-    def add(title, queries=None, unit="short", kind="timeseries", description="", full=False):
-        nonlocal y, ident
-        ident += 1
+    def add(title, queries=None, unit="short", kind="timeseries", description="", full=False, height=None, interval=None):
+        nonlocal y, next_id
+        next_id += 1
         width = 24 if full or kind in ("row", "text", "table") else 12
+        h = height if height is not None else (1 if kind == "row" else 5 if kind == "text" else 8)
         last = panels[-1] if panels else None
-        x = 0
         if width == 12 and last and last["gridPos"]["w"] == 12 and last["gridPos"]["x"] == 0:
-            x = 12
-            py = last["gridPos"]["y"]
+            x, py = 12, last["gridPos"]["y"]
         else:
-            py = y
-            y += 1 if kind == "row" else 5 if kind == "text" else 8
-        panel = {"id": ident, "title": title, "type": kind,
-                 "gridPos": {"h": 1 if kind == "row" else 5 if kind == "text" else 8,
-                             "w": width, "x": x, "y": py}, "description": description}
+            x, py = 0, y
+            y += h
+        panel = {"id": next_id, "title": title, "type": kind,
+                 "gridPos": {"h": h, "w": width, "x": x, "y": py}, "description": description}
+        if interval is not None:
+            panel["interval"] = interval
         if kind == "row":
             panel.update(collapsed=False, panels=[])
         elif kind == "text":
             panel["options"] = {"mode": "markdown", "content": description}
         else:
-            panel.update(datasource=DS, targets=[{"refId": chr(65 + i), "expr": expr,
-                        "legendFormat": legend, "range": kind != "table", "instant": kind == "table",
-                        "format": "table" if kind == "table" else "time_series"}
-                        for i, (expr, legend) in enumerate(queries or [])],
-                        fieldConfig={"defaults": {"unit": unit, "noValue": "No sample / not exported",
-                                     "color": {"mode": "palette-classic"}}, "overrides": []},
-                        options={"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]},
-                                 "tooltip": {"mode": "multi", "sort": "desc"}})
-            if kind == "table":
-                target_level = "node" if level == "cluster" else "sandbox"
-                url = f'/d/cubesandbox-{target_level}?var-cluster=${{__data.fields.cluster}}&var-node=${{__data.fields.node}}'
-                if target_level == "sandbox":
-                    url += '&var-sandbox_id=${__data.fields.sandbox_id}'
-                panel["fieldConfig"]["overrides"] = [{"matcher": {"id": "byName", "options": "node" if level == "cluster" else "sandbox_id"}, "properties": [{"id": "links", "value": [{"title": "Open details", "url": url}]}]}]
-                panel["options"] = {"showHeader": True, "cellHeight": "sm"}
+            table = kind == "table"
+            panel.update(
+                datasource=DS,
+                targets=[{"refId": chr(65 + i), "expr": expr, "legendFormat": legend,
+                          "range": not table, "instant": table,
+                          "format": "table" if table else "time_series"}
+                         for i, (expr, legend) in enumerate(queries or [])],
+                fieldConfig={"defaults": {"unit": unit, "noValue": "No sample / not exported",
+                             "color": {"mode": "palette-classic"}},
+                             "overrides": table_links if (table and table_links) else []},
+                options={"showHeader": True, "cellHeight": "sm"} if table else
+                        {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]},
+                         "tooltip": {"mode": "multi", "sort": "desc"}})
         panels.append(panel)
+        return panel
+
+    return panels, add
+
+
+def dashboard_document(uid, title, tags, links, variable_list, panels):
+    return {"id": None, "uid": uid, "title": title,
+            "schemaVersion": 39, "version": 1, "editable": True, "style": "dark", "timezone": "browser",
+            "tags": tags, "refresh": "30s", "time": {"from": "now-1h", "to": "now"},
+            "timepicker": {}, "annotations": {"list": []}, "links": links, "templating": {"list": variable_list}, "panels": panels}
+
+
+def dashboard(level):
+    target_level = "node" if level == "cluster" else "sandbox"
+    url = f'/d/cubesandbox-{target_level}?var-cluster=${{__data.fields.cluster}}&var-node=${{__data.fields.node}}'
+    if target_level == "sandbox":
+        url += '&var-sandbox_id=${__data.fields.sandbox_id}'
+    panels, add = panel_builder([{"matcher": {"id": "byName", "options": "node" if level == "cluster" else "sandbox_id"}, "properties": [{"id": "links", "value": [{"title": "Open details", "url": url}]}]}])
 
     identity = "cluster,node,sandbox_id,container_id"
 
@@ -158,43 +178,227 @@ def dashboard(level):
     add("Guest epoch age", [(f"time() - {started}", "{{sandbox_id}} / {{container_id}}")], "s")
     add("Observed guest epoch changes in selected range", [(aggregate(f"changes({epoch}[$__range])", True), legend("Observed changes", True))], "short", description="Only changes visible in the sampled series; not a total of newly created sandboxes or exact rollback events.")
     links = [{"title": LEVELS[target] + " metrics", "type": "link", "url": f"/d/cubesandbox-{target}", "includeVars": True, "keepTime": True, "targetBlank": False} for target in LEVELS if target != level]
+    links.append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components", "includeVars": False, "keepTime": True, "targetBlank": False})
+    links.append({"title": "Network metrics", "type": "link", "url": "/d/cubesandbox-network", "includeVars": True, "keepTime": True, "targetBlank": False})
     log_url = '/d/cubesandbox-logs?var-cluster=${cluster:percentencode}'
     if level != "cluster":
         log_url += '&var-node=${node:percentencode}'
     if level == "sandbox":
         log_url += '&var-sandbox_id=${sandbox_id:percentencode}'
     links.append({"title": "Logs", "type": "link", "url": log_url, "includeVars": False, "keepTime": True, "targetBlank": False})
-    return {"id": None, "uid": "cubesandbox-" + level, "title": "CubeSandbox · " + LEVELS[level] + " Metrics",
-            "schemaVersion": 39, "version": 1, "editable": True, "style": "dark", "timezone": "browser",
-            "tags": ["cubesandbox", "metrics", level], "refresh": "30s", "time": {"from": "now-1h", "to": "now"},
-            "timepicker": {}, "annotations": {"list": []}, "links": links, "templating": {"list": variables(level)}, "panels": panels}
+    return dashboard_document("cubesandbox-" + level, "CubeSandbox · " + LEVELS[level] + " Metrics",
+                              ["cubesandbox", "metrics", level], links, variables(level), panels)
+
+
+def network_dashboard():
+    panels, add = panel_builder()
+
+    def nsel(metric, sandbox=False, snat=False):
+        labels = ['job="cubesandbox-network"', 'cluster=~"${cluster:regex}"', 'node=~"${node:regex}"']
+        if sandbox:
+            labels.append('sandbox_ip=~"${sandbox_ip:regex}"')
+        if snat:
+            labels.append('snat_ip=~"${snat_ip:regex}"')
+        return metric + "{" + ",".join(labels) + "}"
+
+    def nrate(metric):
+        return f"sum(rate({nsel(metric, sandbox=True)}[$__rate_interval]))"
+
+    add("About", kind="text", description=(
+        "### CubeSandbox network metrics\n"
+        "Collected from Cubelet `/v1/metrics/network` as `job=\"cubesandbox-network\"`. "
+        "Sandbox series are keyed by `sandbox_ip`, not `sandbox_id`. "
+        "Forwarded traffic and drops are separate counters; do not add SNAT allocation failures to the drop counters. "
+        "SNAT unused/capacity is node-IP-wide physical source-port occupancy, not destination-specific headroom. "
+        "`exporter_up` is one series per source (`sandbox`, `session`, `snat`): 0 means that source was unreadable. "
+        "No sample is not zero."))
+    add("Exporter health", kind="row")
+    add("Source readable", [(f"min by (source) ({nsel('cubesandbox_network_exporter_up')})", "{{source}}")],
+        description="1 means that source was read on the last scrape. A 0 does not zero the other families.")
+    add("Sandbox traffic", kind="row")
+    # Network metrics are scraped every 30s while one-click provisions Prometheus
+    # with timeInterval=5s ($__rate_interval=20s on default ranges). Floor the
+    # panel interval at 2m (4 * 30s) so rate() always spans multiple scrapes.
+    add("Forwarded throughput", [
+        (f"8 * {nrate('cubesandbox_network_sandbox_ingress_bytes_total')}", "Ingress"),
+        (f"8 * {nrate('cubesandbox_network_sandbox_egress_bytes_total')}", "Egress")], "bps", interval="2m")
+    add("Forwarded packets", [
+        (nrate("cubesandbox_network_sandbox_ingress_packets_total"), "Ingress"),
+        (nrate("cubesandbox_network_sandbox_egress_packets_total"), "Egress")], "pps", interval="2m")
+    add("Dropped packets", [
+        (nrate("cubesandbox_network_sandbox_ingress_drop_packets_total"), "Ingress drops"),
+        (nrate("cubesandbox_network_sandbox_egress_drop_packets_total"), "Egress drops")], "pps", interval="2m")
+    add("Dropped bytes", [
+        (f"8 * {nrate('cubesandbox_network_sandbox_ingress_drop_bytes_total')}", "Ingress"),
+        (f"8 * {nrate('cubesandbox_network_sandbox_egress_drop_bytes_total')}", "Egress")], "bps", interval="2m")
+    egress_fwd = nrate("cubesandbox_network_sandbox_egress_packets_total")
+    egress_drop = nrate("cubesandbox_network_sandbox_egress_drop_packets_total")
+    ingress_fwd = nrate("cubesandbox_network_sandbox_ingress_packets_total")
+    ingress_drop = nrate("cubesandbox_network_sandbox_ingress_drop_packets_total")
+    add("Drop ratio", [
+        (f"100 * {ingress_drop} / (({ingress_fwd} + {ingress_drop}) > 0)", "Ingress"),
+        (f"100 * {egress_drop} / (({egress_fwd} + {egress_drop}) > 0)", "Egress")], "percent",
+        description="Drops divided by forwarded plus dropped packets.", interval="2m")
+    add("SNAT allocation failures", [(nrate("cubesandbox_network_sandbox_snat_alloc_failures_total"), "Failures/s")], "ops",
+        description="A reason-specific subset of egress drops. Do not add this rate to the drop rate.", interval="2m")
+    add("Egress throughput by sandbox", [(
+        f"sum by (cluster, node, sandbox_ip) (8 * rate({nsel('cubesandbox_network_sandbox_egress_bytes_total', sandbox=True)}[$__rate_interval]))",
+        "Egress")], "bps", "table", full=True, interval="2m")
+    add("Sessions", kind="row")
+    add("Sessions in use", [(f"sum by (packet_class) ({nsel('cubesandbox_network_sessions_in_use', sandbox=True)})", "{{packet_class}}")],
+        description="Surviving sessions. Classes are snat, l7_proxy, port_mapping, and hairpin.")
+    add("SNAT ports", kind="row")
+    unused = nsel("cubesandbox_network_snat_ports_unused", snat=True)
+    capacity = nsel("cubesandbox_network_snat_ports_capacity", snat=True)
+    add("Unused ports / capacity", [(unused, "{{node}} {{snat_ip}} unused"), (capacity, "{{node}} {{snat_ip}} capacity")])
+    add("Port occupancy", [(f"100 * (1 - {unused} / ({capacity} > 0))", "{{node}} {{snat_ip}}")], "percent",
+        description="Node-IP-wide physical source-port occupancy. One port number can be reused for different destinations. Alert on allocation failures.")
+    variable_list = [
+        datasource_variable(),
+        variable("cluster", "Cluster", 'label_values(cubesandbox_network_exporter_up{job="cubesandbox-network"}, cluster)'),
+        variable("node", "Node", 'label_values(cubesandbox_network_exporter_up{job="cubesandbox-network",cluster=~"${cluster:regex}"}, node)'),
+        variable("sandbox_ip", "Sandbox IP", 'label_values(cubesandbox_network_sandbox_egress_bytes_total{job="cubesandbox-network",cluster=~"${cluster:regex}",node=~"${node:regex}"}, sandbox_ip)', True),
+        variable("snat_ip", "SNAT IP", 'label_values(cubesandbox_network_snat_ports_capacity{job="cubesandbox-network",cluster=~"${cluster:regex}",node=~"${node:regex}"}, snat_ip)', True),
+    ]
+    links = [{"title": LEVELS[level] + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}",
+              "includeVars": True, "keepTime": True, "targetBlank": False} for level in LEVELS]
+    links.append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components",
+                  "includeVars": False, "keepTime": True, "targetBlank": False})
+    links.append({"title": "Logs", "type": "link",
+                  "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&var-node=${node:percentencode}",
+                  "includeVars": False, "keepTime": True, "targetBlank": False})
+    return dashboard_document("cubesandbox-network", "CubeSandbox · Network Metrics",
+                              ["cubesandbox", "metrics", "network"], links, variable_list, panels)
+
+
+COMPONENT_JOB = 'job="cubesandbox-components"'
+
+
+def components_dashboard():
+    scope = f'{COMPONENT_JOB},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}",component=~"${{component:regex}}"'
+    templating = [datasource_variable(),
+                  variable("cluster", "Cluster", f"label_values(up{{{COMPONENT_JOB}}}, cluster)"),
+                  variable("node", "Node", f'label_values(up{{{COMPONENT_JOB},cluster=~"${{cluster:regex}}"}}, node)', True),
+                  variable("component", "Component", f'label_values(up{{{COMPONENT_JOB},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}"}}, component)', True)]
+    legend = "{{component}} {{node}} {{instance}}"
+    panels, add = panel_builder()
+    add("About", kind="text", height=4,
+        description="### Component metrics\nMetrics of CubeSandbox components that serve `/metrics` "
+                    "(scrape job `cubesandbox-components`). Go process panels (`process_*`, `go_*`) apply to "
+                    "Go components such as CubeMaster and CubeTemplateCenter; CubeProxy (OpenResty/Lua) "
+                    "exposes request, in-flight, and upstream latency series (`cube_proxy_*`) shown in the "
+                    "CubeProxy row below when `cubeProxy.metrics` is enabled. Component logs are in the Logs "
+                    "dashboard under Component logs.")
+    add("Overview & Go process metrics", kind="row")
+    status = add("Scrape status (1 = up)", [(f"up{{{scope}}}", legend)], "short", "table", height=6)
+    status["transformations"] = [{"id": "organize", "options": {
+        "excludeByName": {name: True for name in ("Time", "__name__", "job", "cubesandbox_cluster_id", "host_name", "service_instance_id", "service_name")},
+        "renameByName": {"Value": "up"}}}]
+    add("Targets up", [(f"sum by (component) (up{{{scope}}})", "{{component}}")])
+    add("CPU usage (Go processes)", [(f"rate(process_cpu_seconds_total{{{scope}}}[$__rate_interval])", legend)], "cores")
+    add("Resident memory (Go processes)", [(f"process_resident_memory_bytes{{{scope}}}", legend)], "bytes")
+    add("Goroutines (Go processes)", [(f"go_goroutines{{{scope}}}", legend)])
+    add("Open file descriptors (Go processes)", [(f"process_open_fds{{{scope}}}", legend)])
+    add("Uptime (Go processes)", [(f"time() - process_start_time_seconds{{{scope}}}", legend)], "s")
+    add("CubeProxy request metrics", kind="row")
+    add("CubeProxy request rate",
+        [(f"sum by (route, method, result) (rate(cube_proxy_request_total{{{scope}}}[$__rate_interval]))", "{{route}} {{method}} {{result}}")],
+        "reqps",
+        description="Populated when CubeProxy metrics scraping is enabled (`CUBE_PROXY_METRICS_ENABLE=1` in one-click or `cubeProxy.metrics.enabled=true` with a non-loopback `cubeProxy.metrics.listen` in Helm).")
+    add("CubeProxy error rate",
+        [(f'sum by (route, method) (rate(cube_proxy_request_total{{{scope},result="fail"}}[$__rate_interval]))', "{{route}} {{method}}")],
+        "reqps")
+    add("CubeProxy in-flight requests",
+        [(f"sum by (route) (cube_proxy_inflight_requests{{{scope}}})", "{{route}}")],
+        "short")
+    add("CubeProxy upstream response latency",
+        [(f"histogram_quantile(0.50, sum by (le, route) (rate(cube_proxy_upstream_response_seconds_bucket{{{scope}}}[$__rate_interval])))", "p50 {{route}}"),
+         (f"histogram_quantile(0.95, sum by (le, route) (rate(cube_proxy_upstream_response_seconds_bucket{{{scope}}}[$__rate_interval])))", "p95 {{route}}")],
+        "s")
+    links = [{"title": "Component logs", "type": "link", "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&${node:queryparam}&${component:queryparam}",
+              "includeVars": False, "keepTime": True, "targetBlank": False}]
+    links += [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
+    links.append({"title": "Network metrics", "type": "link", "url": "/d/cubesandbox-network", "includeVars": False, "keepTime": True, "targetBlank": False})
+    return dashboard_document("cubesandbox-components", "CubeSandbox · Component Metrics",
+                              ["cubesandbox", "metrics", "components"], links, templating, panels)
+
+
+COMPONENT_LOG_ROW = "Component logs"
+COMPONENT_LOG_PANELS = ("Component log volume", "Component error-like log volume", "Component log query")
+
+
+def collapse_component_logs(document):
+    children = {}
+    top = []
+    row = None
+    for panel in document["panels"]:
+        if panel["type"] == "row" and panel["title"].startswith(COMPONENT_LOG_ROW):
+            for child in panel.pop("panels", []):
+                children[child["title"]] = child
+            panel["title"] = COMPONENT_LOG_ROW
+            panel["collapsed"] = True
+            row = panel
+            top.append(panel)
+        elif panel["title"] in COMPONENT_LOG_PANELS:
+            children[panel["title"]] = panel
+        else:
+            top.append(panel)
+    if row is not None:
+        nested = []
+        for title in COMPONENT_LOG_PANELS:
+            child = children.get(title)
+            if child is None:
+                continue
+            child["description"] = child["description"].replace("Component container log", "Component log").replace(" (Helm component logs)", "")
+            nested.append(child)
+        row["panels"] = nested
+    document["panels"] = top
 
 
 def simplify_logs(document, elasticsearch):
-    keep = {"About", "Sandbox logs", "Sandbox log volume by stream", "Sandbox stdout/stderr log query", "Component logs (Kubernetes Helm opt-in)"}
+    collapse_component_logs(document)
+    keep = {"About", "Sandbox logs", "Sandbox log volume by stream", "Sandbox stdout/stderr log query", COMPONENT_LOG_ROW}
     document["panels"] = [panel for panel in document["panels"] if panel["title"] in keep]
     y = 0
     for panel in document["panels"]:
-        old_y = panel["gridPos"]["y"]
         panel["gridPos"].update(x=0, y=y, w=24)
         if panel["type"] == "text":
             panel["options"]["content"] = (
                 "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. "
                 + ("Sandbox dropdowns follow cluster → node. The text filter uses Lucene syntax. " if elasticsearch else "Sandbox ID is a regex text filter so historical IDs remain searchable without high-cardinality index labels. The text filter uses RE2. ")
-                + "The collapsed component log row requires observability.logs.components.enabled=true (Helm only).")
-        for child in panel.get("panels", []):
-            child["gridPos"]["y"] += y - old_y
+                + "Component logs are the CubeSandbox services' own logs; enable them with CUBE_LOGS_COMPONENTS_ENABLED=1 (one-click) or observability.logs.components.enabled=true (Helm).")
         y += panel["gridPos"]["h"]
+        if panel["type"] == "row" and panel.get("collapsed"):
+            cy = y
+            for i, child in enumerate(panel.get("panels", [])):
+                if child["type"] == "logs":
+                    child["gridPos"].update(x=0, y=cy, w=24)
+                    cy += child["gridPos"]["h"]
+                else:
+                    child["gridPos"].update(x=12 * (i % 2), y=cy, w=12)
+                    if i % 2 == 1:
+                        cy += child["gridPos"]["h"]
     document["links"] = [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
-    if elasticsearch:
-        for item in document["templating"]["list"]:
-            if item["name"] not in ("node", "sandbox_id"):
-                continue
+    document["links"].append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components", "includeVars": False, "keepTime": True, "targetBlank": False})
+    document["links"].append({"title": "Network metrics", "type": "link", "url": "/d/cubesandbox-network", "includeVars": False, "keepTime": True, "targetBlank": False})
+    # Cluster and node come from every CubeSandbox stream, so nodes that run
+    # only control-plane components are selectable too.
+    for item in document["templating"]["list"]:
+        if item["name"] not in ("cluster", "node", "sandbox_id"):
+            continue
+        service = "cubesandbox-sandbox" if item["name"] == "sandbox_id" else "cubesandbox-*"
+        if elasticsearch:
             query = json.loads(item["query"])
-            query["query"] = "service_name.keyword:cubesandbox-sandbox AND cubesandbox_cluster_id.keyword:${cluster:lucene}"
+            query["query"] = "service_name.keyword:" + service
+            if item["name"] != "cluster":
+                query["query"] += " AND cubesandbox_cluster_id.keyword:${cluster:lucene}"
             if item["name"] == "sandbox_id":
                 query["query"] += " AND host_name.keyword:${node:lucene}"
             item["query"] = item["definition"] = json.dumps(query)
+        elif item["name"] != "sandbox_id":
+            stream = '{service_name=~"cubesandbox-.+"' + ("" if item["name"] == "cluster" else ', cubesandbox_cluster_id=~"${cluster:regex}"') + "}"
+            item["query"]["stream"] = stream
+            item["definition"] = f"label_values({stream}, {item['query']['label']})"
     return document
 
 
@@ -202,10 +406,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    for level in LEVELS:
-        content = json.dumps(dashboard(level), ensure_ascii=False, indent=2) + "\n"
+    documents = {f"cubesandbox-{level}.json": dashboard(level) for level in LEVELS}
+    documents["cubesandbox-components.json"] = components_dashboard()
+    documents["cubesandbox-network.json"] = network_dashboard()
+    for filename, document in documents.items():
+        content = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
         for directory in (SOURCE, CHART):
-            path = directory / f"cubesandbox-{level}.json"
+            path = directory / filename
             if args.check:
                 if not path.exists() or path.read_text() != content:
                     raise SystemExit(f"dashboard drift: {path}")

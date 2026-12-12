@@ -32,7 +32,8 @@ func ensureRootSharedMountWithLookup(rootDir string, lookup func(string) (*mount
 
 	if mountInfo == nil {
 
-		if err := mountRoot(rootDir, rootDir, "", unix.MS_BIND, ""); err != nil {
+		// Recursive bind keeps existing submounts.
+		if err := mountRoot(rootDir, rootDir, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 			return fmt.Errorf("failed to bind mount %s: %w", rootDir, err)
 		}
 

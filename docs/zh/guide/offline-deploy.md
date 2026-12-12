@@ -89,20 +89,22 @@
 | 镜像 | 默认引用 | `.env` 覆盖变量 | 说明 |
 | --- | --- | --- | --- |
 | MySQL | `cube-sandbox-image.tencentcloudcr.com/opensource/mysql:8.0` | `CUBE_SANDBOX_MYSQL_IMAGE` | 若使用外部 MySQL / PostgreSQL 可跳过 |
-| Redis | `cube-sandbox-image.tencentcloudcr.com/opensource/redis:7-alpine` | `CUBE_SANDBOX_REDIS_IMAGE` | 若使用外部 Redis 可跳过 |
+| Redis | `cube-sandbox-image.tencentcloudcr.com/opensource/redis:7-alpine` | `CUBE_SANDBOX_REDIS_IMAGE` | 使用外部 Redis 且不使用 Cubestor 内置 Redis 时可跳过 |
 | MinIO | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/minio:<release>` | `CUBE_SANDBOX_MINIO_IMAGE` | 默认开启；关闭内置 MinIO 时可跳过 |
 | CoreDNS | `cube-sandbox-image.tencentcloudcr.com/opensource/coredns/coredns:1.14.2` | `CUBE_PROXY_COREDNS_IMAGE` | 必需 |
 | WebUI（OpenResty） | `cube-sandbox-image.tencentcloudcr.com/opensource/openresty:1.21.4.1-6-alpine-fat` | `WEB_UI_IMAGE` | 必需 |
 | cube-proxy | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:<tag>` | `CUBE_SANDBOX_CUBE_PROXY_IMAGE` | 必需 |
-| cube-lifecycle-manager | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:<tag>` | `CUBE_SANDBOX_CUBE_LCM_IMAGE` | 必需 |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | 必需 |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | 默认需要（关闭 Cubestor 且未启用 JFS 时可跳过）；`MIRROR=cn` 时走 `-cn` 域名 |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | 默认需要（关闭 Cubestor 时可跳过）；`MIRROR=cn` 时走 `-cn` 域名 |
 
 **2. 计算节点（`./install-compute.sh`）：**
 
 | 镜像 | 默认引用 | `.env` 覆盖变量 | 说明 |
 | --- | --- | --- | --- |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **必需**（出口透明代理运行在每个计算节点） |
-| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1` | `CUBE_JFS_IMAGE` | 仅当 `ONE_CLICK_ENABLE_JFS=1` 时需要；`MIRROR=cn` 时默认走 `-cn` 域名 |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | 默认需要（关闭 Cubestor 且未启用 JFS 时可跳过）；`MIRROR=cn` 时走 `-cn` 域名 |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | 默认需要（关闭 Cubestor 时可跳过）；`MIRROR=cn` 时走 `-cn` 域名 |
 
 > **查询精确版本 `<tag>` / `<release>`：** 先在准备机或目标机解压部署包，在解压后的根目录执行：
 >
@@ -110,7 +112,7 @@
 > grep -rhE '_IMAGE.*_DEFAULT="' scripts/
 > ```
 >
-> 即可查出当前版本对应的 `cube-proxy`、`cube-lifecycle-manager`、`cube-egress`、`minio` 和 `juicefs` 精确镜像地址（包含 `-int` 与 `-cn` 两种默认引用）。
+> 即可查出当前版本对应的 `cube-proxy`、`cube-egress`、`minio`、`juicefs` 和 `cubestord` 精确镜像地址（包含 `-int` 与 `-cn` 两种默认引用）。
 
 #### 方式 B（纯离线打包与导入）操作示例
 
@@ -120,9 +122,9 @@ docker pull <镜像引用1>
 docker pull <镜像引用2>
 # ...
 
-# 2. 按节点角色分别打包（计算节点只需打包 cube-egress，可大幅减小传输体积）
+# 2. 按节点角色分别打包（计算节点默认需包含 cube-egress、juicefs 和 cubestord；若关闭 Cubestor 可省略后两者）
 docker save -o cube-images-control.tar <镜像1> <镜像2> ...
-docker save -o cube-images-compute.tar <cube-egress镜像>
+docker save -o cube-images-compute.tar <cube-egress镜像> <juicefs镜像> <cubestord镜像>
 
 # 3. 拷贝到目标节点并导入本地 Docker
 docker load -i cube-images-control.tar
@@ -185,11 +187,9 @@ cp env.example .env
 
 2. **按离线环境编辑 `.env`：**
 
-按需配置节点 IP、外部数据库/Redis、PVM 开关以及镜像引用。
+按需配置节点 IP、外部数据库/Redis 和 PVM 开关。在目标主机上准备[一键部署所需的生命周期凭据](./quickstart.md#前置条件)，不要将凭据打入镜像包或共享 `.env`。
 
-- **使用 `docker load` 预载官方默认镜像时**：
-  - 导入 `-int` 镜像：无需额外设置镜像变量。
-  - 导入 `-cn` 镜像：在 `.env` 中取消注释并设置 `MIRROR=cn`。
+- **使用 `docker load` 预载镜像时**：显式将 `CUBE_SANDBOX_CUBE_PROXY_IMAGE` 设为与发布包匹配的本地镜像引用。其他默认 `-int` 镜像无需覆盖；若导入对应的 `-cn` 镜像，在 `.env` 中设置 `MIRROR=cn`。
 - **使用内网镜像仓库时**：在 `.env` 中配置对应镜像覆盖变量（示例）：
 
 ```bash
@@ -206,7 +206,6 @@ CUBE_SANDBOX_MINIO_IMAGE=harbor.internal/cube/minio:<release>
 CUBE_PROXY_COREDNS_IMAGE=harbor.internal/cube/coredns:1.14.2
 WEB_UI_IMAGE=harbor.internal/cube/openresty:1.21.4.1-6-alpine-fat
 CUBE_SANDBOX_CUBE_PROXY_IMAGE=harbor.internal/cube/cube-proxy:<tag>
-CUBE_SANDBOX_CUBE_LCM_IMAGE=harbor.internal/cube/cube-lifecycle-manager:<tag>
 CUBE_SANDBOX_CUBE_EGRESS_IMAGE=harbor.internal/cube/cube-egress:<tag>
 ```
 
@@ -221,7 +220,7 @@ CUBE_SANDBOX_CUBE_EGRESS_IMAGE=harbor.internal/cube/cube-egress:<tag>
 - **裸金属 / 已有 KVM 的机器**：参考[裸金属部署](./bare-metal-deploy.md)。
 
 ::: tip 离线安装日志说明
-当公网 registry 不可达时，`cube-proxy`、`cube-lifecycle-manager`、`cube-egress` 会各输出一行 `WARN: pull failed but local image exists; using cached copy` 并自动使用预载镜像，其余服务也会静默使用本地镜像。**这些均属正常预期行为，并非报错。** 仅当出现 `pull failed ... and no local copy is cached` 时，才表示对应镜像未导入或名称不匹配，请回到 [1.4](#prepare-container-images) 核对。
+当公网 registry 不可达时，`cube-proxy`、`cube-egress` 会各输出一行 `WARN: pull failed but local image exists; using cached copy` 并自动使用预载镜像，其余服务也会静默使用本地镜像。**这些均属正常预期行为，并非报错。** 仅当出现 `pull failed ... and no local copy is cached` 时，才表示对应镜像未导入或名称不匹配，请回到 [1.4](#prepare-container-images) 核对。
 :::
 
 ### 2.3（可选）添加离线计算节点 {#deploy-compute-node}

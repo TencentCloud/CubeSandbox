@@ -37,27 +37,28 @@ Related validations:
 | Error keyword | Meaning |
 | --- | --- |
 | `cube-node requires placement.compute.nodeSelector` | Compute nodes must be specified explicitly |
-| `…placement.pvm… allow-pvm-bootstrap` | The PVM DaemonSet selector must include this label; do not put it under `placement.compute` |
+| `…placement.pvm… allow-pvm-bootstrap` | The PVM workload selector must include this label; do not put it under `placement.compute` |
 | `placement.compute… must not include …allow-pvm-bootstrap` | Putting it under compute makes every compute node pull the large PVM image |
 | `cubeProxy.enabled=true requires placement.controlPlane.nodeSelector` | Proxy runs on control-plane nodes |
 | `configureClusterDNS=true requires cubeProxy.domain` | Injecting cluster DNS requires a sandbox domain |
 
 How to label nodes: [Helm Install · Label nodes](./install.md#3-label-nodes-and-roles).
 
-### Compute DaemonSet Ready count is short
+### Compute workload Ready count is short
 
-First check the four native DaemonSets:
+The Operator manages the Big Pod and enabled auxiliary workloads as per-node StatefulSets:
 
 ```bash
-kubectl -n cube-system get daemonset \
-  -l 'app.kubernetes.io/component in (cube-node,cube-node-installer,cube-node-bootstrap,cube-node-pvm)'
+kubectl -n cube-system get deploy -l app.kubernetes.io/component=cube-node-operator
+kubectl -n cube-system get statefulset \
+  -l 'app.kubernetes.io/component in (cube-node,cube-node-installer,cube-node-bootstrap,cube-node-pvm,cube-juicefs,node-otelcol)'
 ```
 
 | Symptom | Action |
 | --- | --- |
-| `DESIRED=0` | No nodes match `placement.compute` → add `cube-node=true` label |
-| `CURRENT < DESIRED` | Blocked by taints → check `compute` taint and tolerations |
-| `READY < CURRENT` | Pod is up but not Ready → for Big Pod, check `wait-node-prep` and bootstrap first; see [Compute](#compute--pvm--sandbox) |
+| Operator Deployment not Ready | No StatefulSets are created or rolled → check the operator Pod logs |
+| A compute node has no StatefulSet | No node matches `placement.compute` → add the compute label, or the node was unlabelled for retirement |
+| StatefulSet `READY` < 1 | Blocked by taints, or the Pod is up but not Ready → for Big Pod, check `wait-node-prep` / `cube-net-init` and bootstrap first; see [Compute](#compute--pvm--sandbox) |
 
 ### CubeAPI `/health` fails in `helm test`
 
@@ -107,7 +108,7 @@ When co-locating:
 
 1. Apply two independent labels on the same node: `cube-control=true` and `cube-node=true` (do not overwrite with a single key)
 2. Layer `values-single-node.yaml` so both control and compute tolerate both role taints
-3. Add `allow-pvm-bootstrap=true` when PVM is needed
+3. When PVM is needed, apply `allow-pvm-bootstrap=true` together with `cube-node=true`
 
 When scaling pure compute nodes, only apply `cube-node` + the `compute` taint — **do not** apply `cube-control`. Steps: [Helm Install · Single-node](./install.md#42-single-node-trial-one-machine-is-both-control-and-compute).
 
@@ -144,9 +145,9 @@ kubectl uncordon <node>
 
 ## Control plane / database
 
-### After CLM failover a sandbox pauses or resumes once more
+### Why did a sandbox stay running past its idle deadline?
 
-This is expected, and it happens once — not in a loop. When a new leader takes over (a replica failure, or the leader switch during a rolling upgrade), it re-checks each sandbox's state; where the records disagree it records the safe answer, `paused`. This is bookkeeping only — no pause is sent to the VM — and the next request auto-resumes the sandbox as usual. The cost is one extra auto-resume; the alternative, recording `running` for a sandbox that is actually stopped, would route traffic to a stopped VM.
+`endAt` is a projection, not a hard deadline. Inbound TCP traffic to mapped sandbox ports continuously renews the idle timer, so active sandboxes stay running past `endAt`. If `timeout` was omitted and `default_timeout_insec <= 0`, or `timeout=-1` (`NEVER_TIMEOUT`) was set, the sandbox never times out. See [Sandbox lifecycle](../lifecycle.md).
 
 ### cube-master cannot connect to MySQL
 
@@ -210,6 +211,10 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ## Compute / PVM / sandbox
 
+### `cube-net-init` fails
+
+Check the init container logs. It uses temporary dummy interfaces to advance automatic ifindex allocation in the Pod's network namespace and removes them before Cubelet starts.
+
 ### `pvm-host-bootstrap` keeps restarting / node reboots
 
 Runs on **`cube-node-pvm`** (only nodes with `allow-pvm-bootstrap`). Most “repeated restarts” are actually normal reboots after kernel swap. Check logs first:
@@ -225,7 +230,7 @@ Normal path (summary): ensure `pvm-not-ready` → drain dependent Pods → inval
 If stuck on wait-node-prep: first confirm bootstrap is Ready and the `/var/lib/cube-node-bootstrap/node-prep-ready` fingerprint. If the node never reboots after kernel swap, it usually lacks reboot permission or GRUB was not updated — log into the node, `reboot` manually, and check:
 
 ```bash
-uname -r     # Should contain cubesandbox.pvm.host (matches Chart default DESIRED_KERNEL_PATTERN)
+uname -r     # Should contain cubesandbox (e.g. *.cubesandbox.oc9.* or *.cubesandbox.pvm.host*)
 cat /proc/cmdline | grep -o pti=off
 ```
 
@@ -257,14 +262,13 @@ A common cause is inability to reach CubeMaster (network / DNS).
 
 ### All sandboxes on one node lost network at the same time
 
-Most likely the `cube-node` Pod on that node was recreated (manual deletion, DaemonSet template change, node drain) while running on the Pod network: sandbox TAP devices live in the Pod's netns there, so recreation destroys it and **all sandbox networking on the node breaks — inbound and outbound — and does not self-heal**. On the default host network the netns is the host's and survives recreation, so this symptom there points somewhere else. Confirm by comparing Pod age / UID with the incident time:
+Compare the `cube-node` Pod's age and UID with the incident time. If the Pod was recreated, confirm the replacement is Ready and the sandboxes resumed:
 
 ```bash
 kubectl get pods -n cube-system -l app.kubernetes.io/component=cube-node -o wide
 ```
 
-- **Recovery**: destroy and recreate the affected sandboxes.
-- **Prevention**: keep `cube-node` on the default host network (`cubeNode.hostNetwork: true`), where Pod recreation does not change the netns; see [Install · cube-node networking and Pod recreation](./install.md#_8-3-cube-node-networking-and-pod-recreation). If you run on the Pod network because NetworkPolicy must govern sandbox traffic, the same section covers that trade-off.
+- If only existing TCP connections broke, reconnect. See [Upgrade](./upgrade.md) for rollout limits and when to drain.
 
 ### How do I run `cubecli` in a Kubernetes deployment?
 
@@ -281,7 +285,7 @@ kubectl exec -n cube-system <cube-node-pod> -- cubecli ls
 
 By default, `kubectl exec` enters the `cubelet` container in that `cube-node` Pod, which is the supported place to run `cubecli` in a Kubernetes deployment.
 
-For network-device diagnostics such as `cubecli container taps`, note which netns the TAP devices live in: with the default `hostNetwork: true` they are created in the host network namespace, so a host login shell and the `cube-node` Pod see the same devices. On the Pod network (`cubeNode.hostNetwork: false`) they live in the `cube-node` Pod's network namespace, and a host login shell cannot provide the same view — run the command inside the Pod there.
+Run network-device diagnostics such as `cubecli container taps` in the Big Pod. The TAPs are in the Pod's network namespace, not the host's.
 
 ### Sandbox start is slow (>10s) while the node is mostly idle
 
@@ -305,6 +309,20 @@ Default `bootstrap.nodeInit.dataCubelet.loopback.size` is `25G`; on first run bo
 - **Image already created**: changing values again **does not** auto-expand. In production, prefer disabling loopback and using a pre-mounted large XFS disk; if you must rebuild loopback, delete the old img in a maintenance window (this clears data at that path).
 
 Config examples: [Helm Install · Compute node data disk](./install.md#_8-2-compute-node-data-disk-configuration).
+
+### Why did adding `allow-pvm-bootstrap=true` to a running compute node not install PVM?
+
+This prevents a misapplied label from rebooting an active compute node. On an already-running compute node, adding the label alone does not trigger kernel installation or a reboot:
+
+- **If added by mistake**, simply remove the label — the node and running sandboxes are unaffected (and `helm upgrade` / `helm test` will resume normally):
+
+  ```bash
+  kubectl label node <node> cube.tencent.com/allow-pvm-bootstrap-
+  ```
+
+- **If a brand-new node was labeled in two steps**: if you labeled a newly added node with `cube-node=true` first and `allow-pvm-bootstrap=true` afterwards (before running sandboxes), remove `cube-node`, wait for compute workloads on that node to retire, and then apply both labels together in one command.
+
+- **If you need to convert the node to PVM**: In-place conversion is not supported because sandbox templates use different guest kernels. Migrate sandboxes off the node, follow [Upgrade · Retiring a compute node](./upgrade.md#retiring-a-compute-node), reinstall the OS, and rejoin the cluster with both `cube-node=true` and `allow-pvm-bootstrap=true` to run PVM bootstrap.
 
 ### How do I disable PVM on a node?
 
@@ -411,7 +429,7 @@ kubectl -n cube-system logs <cube-node-pod> -c cube-egress-net --tail=100
 
 ### Will `helm upgrade` interrupt existing sandboxes? Will Pod IP change?
 
-**Bumping Big Pod runtime images / changing the Pod template recreates the Pod (the UID changes).** What that costs the sandboxes depends on the network mode: on the Pod network the netns is destroyed and existing sandboxes on the node lose networking; on the default host network the netns survives — see [Install · cube-node networking and Pod recreation](./install.md#_8-3-cube-node-networking-and-pod-recreation). Plan a maintenance window either way until in-place replacement lands. Bumping only Installer / Bootstrap / PVM while leaving the Big Pod template untouched can leave the Big Pod unchanged. Steps and red lines: [Upgrade](./upgrade.md).
+**Upgrading Big Pod runtime images or changing the Pod template recreates the Pod (the UID changes).** The Operator pauses running sandboxes and resumes them after replacement; the Pod IP can change, and clients must reconnect even with fixed Pod IPs. For production compute-node upgrades, **batched blue-green / canary rolling upgrades** of existing nodes are recommended (upgrade and verify one batch at a time, optionally pre-isolating each batch to drain first). Updating only Installer, Bootstrap, or PVM images does not recreate the Big Pod if its template stays unchanged. See [Upgrade](./upgrade.md).
 
 Typical Big Pod recreate triggers: bump `images.cubelet` and other runtime images, add/remove containers, change volumeMount / securityContext / container name / env.
 
@@ -444,7 +462,7 @@ Whether PVC/PV are deleted depends on the StorageClass `reclaimPolicy` (TKE’s 
 
 ```bash
 ONE_CLICK_ARCH=arm64 \
-PUSH=1 REGISTRY=<your-registry> IMAGE_TAG=v0.8.0 \
+PUSH=1 REGISTRY=<your-registry> IMAGE_TAG=v0.9.0 \
 ./deploy/kubernetes/images/build-cube-images.sh
 ```
 

@@ -1,35 +1,15 @@
--- proxy_registry.lua
---
--- Publishes this CubeProxy replica to Redis so Cube Lifecycle Manager (CLM)
--- can discover it. Schema (owner: this file; consumer: CLM discovery):
---
---   HSET cube:v1:shared:cube_proxy:registry  <proxy_id> <JSON blob>
---   ZADD cube:v1:shared:cube_proxy:heartbeat <unix_ms>  <proxy_id>
---
--- The registry Hash carries the endpoint metadata CLM needs to reach us
--- (admin_url, resume_url, node_ip, ...). The heartbeat Sorted Set is
--- refreshed on every timer tick so CLM can decide who is alive.
---
--- All work runs off `ngx.timer.every`, gated to worker 0 so a multi-worker
--- nginx doesn't spam duplicate writes. Any Redis / JSON error is logged at
--- ERR level and swallowed — the next tick self-heals.
+-- Publish this replica's admin URL and heartbeat so CubeMaster can invalidate
+-- cached routes on live proxies. Only worker zero writes to Redis.
 
 local cjson = require "cjson.safe"
 
 local _M = { _VERSION = "0.01" }
 
--- Redis keys — kept in sync with cube-lifecycle-manager/internal/discovery.
 local REGISTRY_KEY  = "cube:v1:shared:cube_proxy:registry"
 local HEARTBEAT_KEY = "cube:v1:shared:cube_proxy:heartbeat"
 
--- publish is the single-tick worker. It rewrites the registry entry and
--- refreshes the heartbeat score on every tick. Rewriting the Hash row is
--- intentional: CLM pruning cannot atomically check the heartbeat ZSet and
--- delete the Hash field across Redis Cluster slots, so the next heartbeat
--- must always repair a concurrently pruned row. Every network operation is
--- wrapped in pcall
--- so a transient failure never propagates up into ngx.timer.every, which
--- would tear the timer down permanently.
+-- Refresh both entries each tick: in Redis Cluster the registry and heartbeat
+-- live in different slots, so writes and pruning cannot be atomic.
 local function publish(premature, cfg, state)
     if premature then
         return
@@ -53,7 +33,6 @@ local function publish(premature, cfg, state)
     local blob = cjson.encode({
         proxy_id   = cfg.proxy_id,
         admin_url  = cfg.admin_url,
-        resume_url = cfg.resume_url,
         node_ip    = cfg.node_ip,
         started_at = state.started_at,
         version    = cfg.version,

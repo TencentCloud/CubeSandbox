@@ -21,6 +21,7 @@ func runRequest(t *testing.T, method, path string, body string) *httptest.Respon
 	r := gin.New()
 	r.GET("/json", func(c *gin.Context) { WriteJSON(c, http.StatusCreated, map[string]string{"ok": "yes"}) })
 	r.GET("/err", func(c *gin.Context) { WriteError(c, http.StatusBadRequest, "bad input") })
+	r.GET("/internal", func(c *gin.Context) { WriteInternalError(c) })
 	r.GET("/no", func(c *gin.Context) { WriteNoContent(c) })
 
 	req := httptest.NewRequest(method, path, nil)
@@ -57,6 +58,20 @@ func TestWriteError(t *testing.T) {
 	}
 	if body["error"] != "bad input" {
 		t.Errorf("body.error = %q, want %q", body["error"], "bad input")
+	}
+}
+
+func TestWriteInternalError(t *testing.T) {
+	w := runRequest(t, "GET", "/internal", "")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if body["error"] != "internal server error" {
+		t.Errorf("body.error = %q, want a generic message", body["error"])
 	}
 }
 

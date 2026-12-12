@@ -14,6 +14,7 @@ If you plan to use Cube Sandbox in a production environment, please refer to the
 - **Linux kernel ≥ 5.4** (`uname -r`)
 - `/dev/kvm` present and read/writable (`ls -la /dev/kvm`)
 - **Root access**
+- For one-click installation, provision the [lifecycle credentials](./quickstart.md#prerequisites) before running the installer, even on an all-in-one host.
 - **Docker** installed and running
 - Internet access (for downloading release packages and Docker images)
 - RAM ≥ 8 GB, free disk ≥ 50 GB

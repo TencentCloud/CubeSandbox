@@ -1,0 +1,15 @@
+[package]
+name = "cube-shim-ext-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "cube-shim-ext-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+protoc = { path = "../protoc" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+ttrpc = { version = "=0.5.8", features = ["async"] }

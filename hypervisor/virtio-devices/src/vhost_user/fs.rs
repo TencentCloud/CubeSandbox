@@ -148,8 +148,8 @@ impl Fs {
 
                 // Create virtio-fs device configuration.
                 let mut config = VirtioFsConfig::default();
-                let tag_bytes_vec = tag.to_string().into_bytes();
-                config.tag[..tag_bytes_vec.len()].copy_from_slice(tag_bytes_vec.as_slice());
+                config.tag =
+                    crate::fill_virtiofs_tag(&tag.to_string()).map_err(Error::VirtioFsTag)?;
                 config.num_request_queues = req_num_queues as u32;
 
                 (

@@ -16,7 +16,7 @@ assert_contains() { grep -Fq "$2" "$1" || fail "$1 missing: $2"; }
 assert_not_contains() { if grep -Fq "$2" "$1"; then fail "$1 unexpectedly contains: $2"; fi; }
 
 assert_file "${POLICY}"
-assert_contains "${POLICY}" "/data/log/CubeVmm/vmm.log /data/log/CubeShim/*.log"
+assert_contains "${POLICY}" "/data/log/CubeVmm/vmm.log /data/log/CubeShim/*.log /data/log/cubestor/cubestord.log"
 assert_contains "${POLICY}" "su root root"
 assert_contains "${POLICY}" "hourly"
 assert_contains "${POLICY}" "rotate 24"
@@ -101,11 +101,15 @@ exit 0
 E
 chmod +x "${tmp}/bin/logrotate" "${tmp}/bin/systemctl"
 
-run_installer "${tmp}/bin" "${policy_dst}" "${legacy_dst}" "${unit_dir}" "${tmp}/install.log" \
+ONE_CLICK_ENABLE_CUBESTOR=1 run_installer "${tmp}/bin" "${policy_dst}" "${legacy_dst}" "${unit_dir}" "${tmp}/install.log" \
   || { cat "${tmp}/install.log" >&2; fail "success-path installer failed"; }
 
 [[ -f "${policy_dst}" ]] || fail "policy not installed"
 assert_contains "${policy_dst}" "su root root"
+assert_contains "${policy_dst}" "/data/log/cubestor/cubestord.log"
+assert_not_contains "${tmp}/install.log" "cubestor log policy"
+assert_not_contains "${tmp}/install.log" "cubestor log rotation"
+[[ ! -e "$(dirname "${policy_dst}")/cubestor" ]] || fail "unexpected separate cubestor policy installed"
 [[ -f "${unit_dir}/cube-sandbox-logrotate.timer" ]] || fail "timer not installed"
 assert_contains "${unit_dir}/cube-sandbox-logrotate.service" \
   "ExecStart=${tmp}/bin/logrotate --state /var/lib/cube-sandbox-logrotate/status $(dirname "${policy_dst}")"

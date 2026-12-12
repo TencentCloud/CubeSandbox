@@ -107,6 +107,7 @@ func stubSnapshotCreateRun(t *testing.T, s snapshotCreateStubs) {
 		}
 		return nil
 	})
+	patchSnapshotCompletionForTest(patches)
 	patches.ApplyFunc(setTemplateLocalityCache, func(string, []ReplicaStatus) {})
 	patches.ApplyFunc(setTemplateRequestCache, func(string, *sandboxtypes.CreateCubeSandboxReq) error { return nil })
 	patches.ApplyFunc(registerTemplateReplicaForSnapshot, func(string, string, int64) {})
@@ -285,15 +286,15 @@ func TestRunSnapshotCreateJobRegisterFailureNestsCleanupUnderRegister(t *testing
 	}
 }
 
-func TestRunSnapshotCreateJobReadyWriteFailureEmitsNoCleanup(t *testing.T) {
+func TestRunSnapshotCreateJobReadyWriteFailureCleansUp(t *testing.T) {
 	rec, flush := installSpanRecorder(t)
 	stubSnapshotCreateRun(t, snapshotCreateStubs{finalReadyErr: errors.New("persist ready status failed")})
 
 	rootCtx, root := telemetry.Start(context.Background(), "test.root")
 
 	if err := runSnapshotCreateJob(rootCtx, "job-1", "sb-1", "node-a", "10.0.0.1",
-		snapshotCreateRequestFixture("snap-1"), snapshotStoredRequestFixture()); err == nil {
-		t.Fatal("expected the final READY write failure to surface")
+		snapshotCreateRequestFixture("snap-1"), snapshotStoredRequestFixture()); err != nil {
+		t.Fatalf("cleanup succeeded, so runSnapshotCreateJob must return nil: %v", err)
 	}
 	root.End()
 	flush()
@@ -302,8 +303,8 @@ func TestRunSnapshotCreateJobReadyWriteFailureEmitsNoCleanup(t *testing.T) {
 	if register.Status().Code != codes.Error {
 		t.Errorf("register span status = %v, want Error", register.Status().Code)
 	}
-	if got := spanCount(rec, telemetry.SpanSnapshotCreateCleanup); got != 0 {
-		t.Errorf("terminal READY write failure emitted %d cleanup span(s), want 0", got)
+	if got := spanCount(rec, telemetry.SpanSnapshotCreateCleanup); got != 1 {
+		t.Errorf("READY write failure emitted %d cleanup span(s), want 1", got)
 	}
 }
 

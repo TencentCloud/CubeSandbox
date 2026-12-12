@@ -173,7 +173,7 @@ After the first `helm upgrade` succeeds, set `lifecycleChangeAck` back to `false
 
 > The second upgrade only clears the one-time acknowledgement from the Helm release; it does not restart Cube Node, JuiceFS, or the Redis. You can keep `false` afterwards or remove the line from `runtime-values.yaml` — `lifecycleChangeAck` is not a day-to-day JuiceFS setting.
 
-For later changes to the JuiceFS image, storage endpoints, or mount options, see the [Kubernetes upgrade guide](/guide/kubernetes/upgrade#changing-juicefs-enablement-or-storage-configuration).
+For later changes to the JuiceFS image, storage endpoints, or mount options, see the [Kubernetes upgrade guide](/guide/kubernetes/upgrade#changing-independent-storage-enablement-or-configuration).
 
 ### Verify the Kubernetes deployment
 
@@ -183,7 +183,7 @@ kubectl get job,daemonset,pod -n cube-system
 kubectl exec -n cube-system daemonset/cube-juicefs -c juicefs -- \
   findmnt -T /data/cubelet/storage/jfs
 
-kubectl exec -n cube-system daemonset/cube-node -c cubelet -- \
+kubectl exec -n cube-system <cube-node-pod> -c cubelet -- \
   findmnt -T /data/cubelet/storage/jfs
 ```
 
@@ -301,7 +301,7 @@ Place the cache directory on a dedicated fast data disk and keep `CUBE_JFS_CACHE
 
 ## Image distribution
 
-By default, each target node pulls the JuiceFS client image `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1` from Cube's own registry. Set `MIRROR=cn` in `.env` to pull the `-cn` mirror instead, exactly like the other component images.
+By default, each target node pulls the JuiceFS client image `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` from Cube's own registry. Set `MIRROR=cn` in `.env` to pull the `-cn` mirror instead, exactly like the other component images.
 
 For an offline environment, load the image in advance with `docker load`, then set `CUBE_JFS_IMAGE` in the configuration file to the local image name. Kubernetes deployments set `images.juicefs.repository` / `tag` in the values instead.
 

@@ -80,6 +80,22 @@ func (f *fakeClusterNodeService) ListOperationsByTypes(ctx context.Context, node
 	}
 	return nil, errors.New("not implemented")
 }
+func (f *fakeClusterNodeService) MarkNodeDown(context.Context, string, string) (*service.NodeDispositionState, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeClusterNodeService) RecoverNode(context.Context, string, string) (*service.NodeDispositionState, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeClusterNodeService) DestroyNodeSandboxes(context.Context, string, string, []string) (json.RawMessage, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeClusterNodeService) EvacuateNode(context.Context, string, string, service.EvacuateNodeOptions) (json.RawMessage, error) {
+	return nil, errors.New("not implemented")
+}
+
 func (f *fakeClusterNodeService) DeleteNode(ctx context.Context, nodeID string, force bool) (*model.NodeSnapshot, error) {
 	return nil, errors.New("not implemented")
 }

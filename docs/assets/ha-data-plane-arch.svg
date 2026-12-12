@@ -1,0 +1,254 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="800" viewBox="0 0 1160 800">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 18px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 12px; fill: #64748b; }
+      .legend { font-size: 11px; font-weight: 500; fill: #475569; }
+      .badge-text { font-size: 11px; font-weight: 700; fill: #ffffff; }
+      .sec-label { font-size: 10.2px; font-weight: 700; fill: #64748b; letter-spacing: 0.3px; }
+      .card-title { font-size: 12.8px; font-weight: 700; fill: #0f172a; }
+      .card-sub { font-size: 10.5px; fill: #475569; }
+      .port-text { font-size: 10px; font-weight: 600; }
+      .edge-title { font-size: 10.5px; font-weight: 700; }
+      .vm-title { font-size: 11.5px; font-weight: 700; fill: #f8fafc; }
+      .vm-sub { font-size: 9.6px; fill: #94a3b8; }
+      .note-sm { font-size: 10.2px; fill: #78350f; }
+    </style>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#059669"/>
+    </marker>
+    <marker id="arr-green-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M10 1.2 L0.5 5 L10 8.8 Z" fill="#059669"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.2 L9.5 5 L0 8.8 Z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-amber-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M10 1.2 L0.5 5 L10 8.8 Z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1158.5" height="798.5" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="28" y="18" width="110" height="24" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="83" y="34" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#1d4ed8">CUBESANDBOX</text>
+  <text x="150" y="36" class="f title">Data Plane HA Architecture</text>
+  <text x="394" y="36" class="f subtitle">Multi-Replica Proxy · Shared Cubestor Storage</text>
+
+  <!-- Legend -->
+  <circle cx="776" cy="31" r="4.5" fill="#2563eb"/>
+  <text x="786" y="35" class="f legend">Data Traffic</text>
+  <circle cx="868" cy="31" r="4.5" fill="#059669"/>
+  <text x="878" y="35" class="f legend">Orchestration</text>
+  <circle cx="978" cy="31" r="4.5" fill="#d97706"/>
+  <text x="988" y="35" class="f legend">Shared Storage Sync</text>
+  <line x1="28" y1="54" x2="1132" y2="54" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Band 1 Left: Data-Plane Ingress Proxy Layer -->
+  <rect x="28" y="66" width="772" height="120" rx="12" fill="#f4f8ff" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <rect x="44" y="76" width="300" height="24" rx="12" fill="#2563eb"/>
+  <text x="194" y="92" text-anchor="middle" class="f badge-text">Data-Plane Ingress Layer (Stateless Multi-Replica)</text>
+  <text x="786" y="92" text-anchor="end" class="f sec-label">TLS Term · 5s Registry Heartbeat · 55-65s TTL</text>
+
+  <!-- Client + LB -->
+  <rect x="44" y="108" width="174" height="66" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
+  <text x="58" y="129" class="f card-title" fill="#1e3a8a">HA LB / Ingress</text>
+  <text x="58" y="147" class="mono port-text" fill="#2563eb">SSL Passthrough</text>
+  <text x="58" y="164" class="f card-sub">HTTP / WS / gRPC</text>
+
+  <line x1="218" y1="141" x2="246" y2="141" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+
+  <!-- cube-proxy #1 -->
+  <rect x="252" y="108" width="256" height="66" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="266" y="129" class="f card-title" fill="#1e3a8a">cube-proxy #1</text>
+  <rect x="404" y="116" width="92" height="18" rx="5" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
+  <text x="450" y="128.5" text-anchor="middle" class="mono port-text" fill="#1d4ed8">:80/443/9090</text>
+  <text x="266" y="148" class="f card-sub">• HostID→IP cache (10s single-flight)</text>
+  <text x="266" y="165" class="f card-sub">• Last-known IP fallback on Redis errors</text>
+
+  <!-- cube-proxy #2 -->
+  <rect x="522" y="108" width="262" height="66" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="536" y="129" class="f card-title" fill="#1e3a8a">cube-proxy #2</text>
+  <rect x="688" y="116" width="84" height="18" rx="5" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
+  <text x="730" y="128.5" text-anchor="middle" class="f port-text" fill="#1d4ed8">&gt;= 2 replicas</text>
+  <text x="536" y="148" class="f card-sub">• Receives Master /admin cache purges</text>
+  <text x="536" y="165" class="f card-sub">• Failover shifts reconnecting clients</text>
+
+  <!-- Band 1 Right: Control Plane Routing & Orchestration -->
+  <rect x="820" y="66" width="312" height="120" rx="12" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <rect x="836" y="76" width="234" height="24" rx="12" fill="#059669"/>
+  <text x="953" y="92" text-anchor="middle" class="f badge-text">Control-Plane Routing &amp; Recovery</text>
+
+  <rect x="836" y="108" width="280" height="66" rx="8" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.3"/>
+  <text x="850" y="128" class="f card-title" fill="#065f46">CubeMaster · CubeOps · Business Redis</text>
+  <text x="850" y="147" class="f card-sub">• node:endpoint tracks Pod / Host IP changes</text>
+  <text x="850" y="164" class="f card-sub">• node-operator: PDB + batched pause-resume</text>
+
+  <!-- Horizontal sync arrow -->
+  <line x1="802" y1="141" x2="818" y2="141" stroke="#059669" stroke-width="1.8" marker-start="url(#arr-green-start)" marker-end="url(#arr-green)"/>
+
+  <!-- Cross-Band Arrows (Band 1 -> Band 2) -->
+  <line x1="264" y1="186" x2="264" y2="230" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <rect x="148" y="198" width="232" height="22" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1"/>
+  <text x="264" y="212.5" text-anchor="middle" class="mono port-text" fill="#1d4ed8">HostID → HostIP :20000-29999</text>
+
+  <line x1="654" y1="186" x2="654" y2="230" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <rect x="546" y="198" width="216" height="22" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1"/>
+  <text x="654" y="212.5" text-anchor="middle" class="f edge-title" fill="#1d4ed8">Dynamic Failover to Live Targets</text>
+
+  <line x1="976" y1="186" x2="976" y2="230" stroke="#059669" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-green)"/>
+  <rect x="852" y="198" width="248" height="22" rx="6" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="976" y="212.5" text-anchor="middle" class="f edge-title" fill="#065f46">isolate · blue-green · mark-down / evacuate</text>
+
+  <!-- Band 2: Compute Node Pool -->
+  <rect x="28" y="236" width="1104" height="352" rx="12" fill="#f8fafc" stroke="#0f766e" stroke-width="1.6"/>
+  <rect x="44" y="246" width="504" height="24" rx="12" fill="#0f766e"/>
+  <text x="296" y="262" text-anchor="middle" class="f badge-text">Homogeneous Compute Pool (Same CPU / machine-type · Recommended &gt;= 3 Nodes)</text>
+  <rect x="786" y="247" width="330" height="22" rx="11" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1"/>
+  <text x="951" y="261.5" text-anchor="middle" class="f" font-size="10.2" font-weight="700" fill="#047857">K8s Per-Node StatefulSet (PDB minAvailable=1) | Bare Metal</text>
+
+  <!-- Compute Node A -->
+  <rect x="44" y="280" width="440" height="294" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="60" y="303" class="f card-title" font-size="13.5">Compute Node A (Origin)</text>
+  <rect x="224" y="289" width="84" height="19" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="266" y="302" text-anchor="middle" class="f port-text" fill="#0f766e">Stable NodeID</text>
+  <rect x="314" y="289" width="154" height="19" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="391" y="302" text-anchor="middle" class="mono port-text" fill="#1d4ed8">machine-type: prod</text>
+
+  <!-- Node A Row 1 -->
+  <rect x="60" y="318" width="132" height="54" rx="7" fill="#0f172a"/>
+  <text x="126" y="339" text-anchor="middle" class="f vm-title">Sandbox #1</text>
+  <text x="126" y="357" text-anchor="middle" class="mono vm-sub">restart: OnFailure</text>
+
+  <rect x="200" y="318" width="132" height="54" rx="7" fill="#0f172a"/>
+  <text x="266" y="339" text-anchor="middle" class="f vm-title">Sandbox #2</text>
+  <text x="266" y="357" text-anchor="middle" class="mono vm-sub">auto_resume + probe</text>
+
+  <rect x="340" y="318" width="128" height="54" rx="7" fill="#eff6ff" stroke="#60a5fa" stroke-width="1.2"/>
+  <text x="404" y="340" text-anchor="middle" class="f card-title" font-size="12" fill="#1e3a8a">CubeEgress</text>
+  <text x="404" y="358" text-anchor="middle" class="f card-sub">TPROXY Egress</text>
+
+  <!-- Node A Row 2 -->
+  <rect x="60" y="382" width="408" height="72" rx="8" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.3"/>
+  <text x="74" y="403" class="f card-title" fill="#115e59">Cubelet + CubeShim</text>
+  <rect x="282" y="390" width="174" height="18" rx="5" fill="#ffffff" stroke="#99f6e4" stroke-width="1"/>
+  <text x="369" y="402.5" text-anchor="middle" class="f port-text" fill="#0f766e">Persistent State (Non-tmpfs)</text>
+  <text x="74" y="424" class="f card-sub">• Cubelet-only restart: VMs stay alive; reattaches shims &amp; blocks</text>
+  <text x="74" y="442" class="f card-sub">• Host reboot: auto cold-restarts OnFailure/Always + refreshes route</text>
+
+  <!-- Node A Row 3 -->
+  <rect x="60" y="464" width="408" height="98" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="74" y="484" class="f card-title" fill="#92400e">Cubestor Engine (cubestord)</text>
+  <rect x="310" y="471" width="146" height="18" rx="5" fill="#fef3c7" stroke="#fbbf24" stroke-width="1"/>
+  <text x="383" y="483.5" text-anchor="middle" class="mono port-text" fill="#b45309">NVMe/TCP Auto-Reconnect</text>
+
+  <rect x="74" y="496" width="184" height="54" rx="6" fill="#ffffff" stroke="#fde68a" stroke-width="1.1"/>
+  <text x="84" y="515" class="f card-title" font-size="11.2" fill="#0f172a">Local RW Tier (local)</text>
+  <text x="84" y="534" class="f card-sub">XFS + prjquota · Near-local I/O</text>
+
+  <rect x="270" y="496" width="184" height="54" rx="6" fill="#ffffff" stroke="#fde68a" stroke-width="1.1"/>
+  <text x="280" y="515" class="f card-title" font-size="11.2" fill="#0f172a">Shared Base Tier (share)</text>
+  <text x="280" y="534" class="f card-sub">JuiceFS sync · writeback=false</text>
+
+  <!-- Center Cross-Node Recovery Lane -->
+  <line x1="486" y1="364" x2="668" y2="364" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <rect x="498" y="324" width="164" height="74" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="580" y="344" text-anchor="middle" class="f edge-title" font-size="11" fill="#1e3a8a">Warm Resume (Cross-Node)</text>
+  <text x="580" y="362" text-anchor="middle" class="f card-sub">Paused &amp; remote=ready</text>
+  <text x="580" y="378" text-anchor="middle" class="f card-sub">Memory + Disk · Same Type</text>
+
+  <line x1="486" y1="472" x2="668" y2="472" stroke="#d97706" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-amber)"/>
+  <rect x="498" y="426" width="164" height="86" rx="8" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="580" y="446" text-anchor="middle" class="f edge-title" font-size="11" fill="#92400e">Cold Rebuild (Evacuate)</text>
+  <text x="580" y="464" text-anchor="middle" class="f card-sub">mark-down + fenced host</text>
+  <text x="580" y="480" text-anchor="middle" class="f card-sub">Same ID · Synced Baseline</text>
+  <text x="580" y="496" text-anchor="middle" class="f card-sub">No CPU/Kernel Gate</text>
+
+  <!-- Compute Node B -->
+  <rect x="676" y="280" width="440" height="294" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.5"/>
+  <text x="692" y="303" class="f card-title" font-size="13.5" fill="#065f46">Compute Node B (Healthy Peer)</text>
+  <rect x="896" y="289" width="84" height="19" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="938" y="302" text-anchor="middle" class="f port-text" fill="#047857">Stable NodeID</text>
+  <rect x="986" y="289" width="114" height="19" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="1043" y="302" text-anchor="middle" class="f port-text" fill="#1d4ed8">Same Type</text>
+
+  <!-- Node B Row 1 -->
+  <rect x="692" y="318" width="132" height="54" rx="7" fill="#0f172a"/>
+  <text x="758" y="339" text-anchor="middle" class="f vm-title">Sandbox #3</text>
+  <text x="758" y="357" text-anchor="middle" class="f vm-sub">Running Normally</text>
+
+  <rect x="832" y="318" width="132" height="54" rx="7" fill="#064e3b" stroke="#34d399" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <text x="898" y="339" text-anchor="middle" class="f vm-title">Sandbox #1&apos;</text>
+  <text x="898" y="357" text-anchor="middle" class="f" font-size="9.5" fill="#a7f3d0">Resumed / Evacuated</text>
+
+  <rect x="972" y="318" width="128" height="54" rx="7" fill="#eff6ff" stroke="#60a5fa" stroke-width="1.2"/>
+  <text x="1036" y="340" text-anchor="middle" class="f card-title" font-size="12" fill="#1e3a8a">CubeEgress</text>
+  <text x="1036" y="358" text-anchor="middle" class="f card-sub">TPROXY Egress</text>
+
+  <!-- Node B Row 2 -->
+  <rect x="692" y="382" width="408" height="72" rx="8" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.3"/>
+  <text x="706" y="403" class="f card-title" fill="#115e59">Cubelet + CubeShim</text>
+  <rect x="916" y="390" width="172" height="18" rx="5" fill="#ffffff" stroke="#99f6e4" stroke-width="1"/>
+  <text x="1002" y="402.5" text-anchor="middle" class="f port-text" fill="#0f766e">Pre-warmed (tpl redo)</text>
+  <text x="706" y="424" class="f card-sub">• Absorbs creates &amp; cross-node resumes (paused_release_ratio=1.0)</text>
+  <text x="706" y="442" class="f card-sub">• Batched blue-green rollouts (maxUnavailable=1) keep peers live</text>
+
+  <!-- Node B Row 3 -->
+  <rect x="692" y="464" width="408" height="98" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="706" y="484" class="f card-title" fill="#92400e">Cubestor Engine (cubestord)</text>
+  <rect x="942" y="471" width="146" height="18" rx="5" fill="#fef3c7" stroke="#fbbf24" stroke-width="1"/>
+  <text x="1015" y="483.5" text-anchor="middle" class="mono port-text" fill="#b45309">NVMe/TCP Auto-Reconnect</text>
+
+  <rect x="706" y="496" width="184" height="54" rx="6" fill="#ffffff" stroke="#fde68a" stroke-width="1.1"/>
+  <text x="716" y="515" class="f card-title" font-size="11.2" fill="#0f172a">Local RW Tier (local)</text>
+  <text x="716" y="534" class="f card-sub">On-demand pull + local cache</text>
+
+  <rect x="902" y="496" width="184" height="54" rx="6" fill="#ffffff" stroke="#fde68a" stroke-width="1.1"/>
+  <text x="912" y="515" class="f card-title" font-size="11.2" fill="#0f172a">Shared Base Tier (share)</text>
+  <text x="912" y="534" class="f card-sub">Same JuiceFS shared namespace</text>
+
+  <!-- Cross-Band Storage Arrows -->
+  <line x1="264" y1="594" x2="264" y2="628" stroke="#d97706" stroke-width="2" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber)"/>
+  <line x1="896" y1="594" x2="896" y2="628" stroke="#d97706" stroke-width="2" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber)"/>
+  <rect x="336" y="598" width="488" height="22" rx="6" fill="#fffbeb" stroke="#fbbf24" stroke-width="1"/>
+  <text x="580" y="612.5" text-anchor="middle" class="f edge-title" fill="#92400e">Shared Metadata · Block-Level Delta Sync · fsync to S3 Before remote_status=ready</text>
+
+  <!-- Band 3: External HA Shared Storage Tier -->
+  <rect x="28" y="634" width="1104" height="148" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <rect x="44" y="644" width="436" height="24" rx="12" fill="#d97706"/>
+  <text x="262" y="660" text-anchor="middle" class="f badge-text">External HA Shared Storage Infrastructure (Replaces Single-Replica Built-ins)</text>
+
+  <!-- Storage Card 1 -->
+  <rect x="44" y="678" width="348" height="90" rx="8" fill="#ffffff" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="58" y="699" class="f card-title" fill="#92400e">Dedicated Cubestor Metadata</text>
+  <rect x="300" y="686" width="80" height="18" rx="5" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="340" y="698.5" text-anchor="middle" class="f port-text" fill="#b45309">Isolated HA</text>
+  <text x="58" y="722" class="f card-sub">• External HA Redis / MySQL / TiKV (never share app Redis)</text>
+  <text x="58" y="741" class="f card-sub">• Stores shared namespace tree &amp; block indexes</text>
+  <text x="58" y="759" class="f card-sub">• Setting metadata.url skips bundled single-replica Redis</text>
+
+  <!-- Storage Card 2 -->
+  <rect x="406" y="678" width="348" height="90" rx="8" fill="#ffffff" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="420" y="699" class="f card-title" fill="#92400e">HA Object Storage (S3 / COS)</text>
+  <rect x="646" y="686" width="96" height="18" rx="5" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="694" y="698.5" text-anchor="middle" class="f port-text" fill="#b45309">Durable Tier</text>
+  <text x="420" y="722" class="f card-sub">• Persists template baselines, memory &amp; delta blocks</text>
+  <text x="420" y="741" class="f card-sub">• --writeback=false ensures durable ready snapshots</text>
+  <text x="420" y="759" class="f card-sub">• Pluggable shared backends via C ABI or gRPC</text>
+
+  <!-- Storage Card 3 -->
+  <rect x="768" y="678" width="348" height="90" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="782" y="699" class="f card-title">Persistent Plugin Volumes</text>
+  <rect x="1014" y="686" width="90" height="18" rx="5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="1059" y="698.5" text-anchor="middle" class="mono port-text" fill="#334155">S3 / COS / NFS</text>
+  <text x="782" y="722" class="f card-sub">• Survives cross-node Resume &amp; down-node Evacuate</text>
+  <text x="782" y="741" class="f card-sub">• Requires identical drivers &amp; credentials on all nodes</text>
+  <text x="782" y="759" class="f note-sm" font-weight="600">• Note: host-mount is host-local (no cross-node recovery)</text>
+</svg>

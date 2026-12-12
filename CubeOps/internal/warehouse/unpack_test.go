@@ -6,9 +6,11 @@ package warehouse
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,7 +21,7 @@ func TestUnpackOneClick_ShimFromManifestKernelHash(t *testing.T) {
 	dir := t.TempDir()
 	archive := buildFakeOneClick(t, dir, "v0.6.0")
 
-	out, err := UnpackOneClick(archive, filepath.Join(dir, "work"))
+	out, err := UnpackOneClick(t.Context(), archive, filepath.Join(dir, "work"))
 	if err != nil {
 		t.Fatalf("UnpackOneClick: %v", err)
 	}
@@ -65,6 +67,18 @@ func TestUnpackOneClick_ShimFromManifestKernelHash(t *testing.T) {
 	}
 }
 
+func TestCanceledArchiveWork(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	dir := t.TempDir()
+	if _, err := UnpackOneClick(ctx, filepath.Join(dir, "unused.tar.gz"), filepath.Join(dir, "unpack")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("unpack: %v", err)
+	}
+	if err := WriteTarGz(ctx, io.Discard, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pack: %v", err)
+	}
+}
+
 func TestSafeJoinRejectsTraversal(t *testing.T) {
 	root := t.TempDir()
 	if _, err := safeJoin(root, "../etc/passwd"); err == nil {
@@ -80,7 +94,7 @@ func TestFetchWhitelist(t *testing.T) {
 	if !allowedRepo(cfg.GitHubRepos, "TencentCloud/CubeSandbox") {
 		t.Fatal("official repo rejected")
 	}
-	err := cfg.DownloadRelease(SourceGitHub, "evil/repo", "v0.6.0", "amd64", filepath.Join(t.TempDir(), "x"))
+	err := cfg.DownloadRelease(t.Context(), SourceGitHub, "evil/repo", "v0.6.0", "amd64", filepath.Join(t.TempDir(), "x"))
 	if err == nil {
 		t.Fatal("expected whitelist error")
 	}
@@ -106,7 +120,7 @@ func buildFakeOneClick(t *testing.T, dir, tag string) string {
 
 	outerDir := filepath.Join(dir, "outer")
 	mustMkdir(t, filepath.Join(outerDir, "assets", "package"))
-	if err := copyRegularFile(inner, filepath.Join(outerDir, "assets", "package", "sandbox-package.tar.gz")); err != nil {
+	if err := copyRegularFile(t.Context(), inner, filepath.Join(outerDir, "assets", "package", "sandbox-package.tar.gz")); err != nil {
 		t.Fatal(err)
 	}
 	manifest := ReleaseManifest{

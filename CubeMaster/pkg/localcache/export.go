@@ -80,6 +80,8 @@ func Init(ctx context.Context) error {
 	CubeLog.WithContext(context.Background()).Debugf("init_all,cost:%v,:%v", time.Since(start), GetNodes(-1).String())
 
 	go l.cleanSandboxCache(ctx)
+	go l.runSandboxRouteEventsPublisher(ctx)
+	go l.runSandboxRouteEventsConsumer(ctx)
 	return nil
 }
 
@@ -243,10 +245,6 @@ func NotifyEvent(e *Event) error {
 	}
 }
 
-func SetSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap) error {
-	return l.setByPassProsyToRedis(ctx, rediskey.SandboxProxy(proxyInfo.SandboxID), proxyInfo)
-}
-
 func GetSandboxProxyMap(ctx context.Context, sandboxID string) (*types.SandboxProxyMap, bool) {
 	for _, key := range rediskey.ReadKeysWithFallback(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID)) {
 		proxyMap, err := l.getByPassProsyFromRedis(ctx, key)
@@ -254,8 +252,59 @@ func GetSandboxProxyMap(ctx context.Context, sandboxID string) (*types.SandboxPr
 			proxyMap.HostIP = ResolveNodeIP(proxyMap.HostID, proxyMap.HostIP)
 			return proxyMap, true
 		}
+		if isRouteReadStall(err) {
+			// Redis is not answering: skip the second key.
+			break
+		}
 	}
 	return nil, false
+}
+
+// ProxyRouteGone reports whether both proxy keys are absent. Read errors mean
+// "not gone".
+//
+//go:noinline
+func ProxyRouteGone(ctx context.Context, sandboxID string) bool {
+	keys := rediskey.ReadKeysWithFallback(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID))
+	n, err := redis.Int64(redisReadFn("EXISTS", keys[0], keys[1]))
+	reportRouteRead(err)
+	if err != nil {
+		log.G(ctx).Warnf("proxy route exists check %s: %v", sandboxID, err)
+		return false
+	}
+	return n == 0
+}
+
+// LookupNode resolves a node by stable ID, then by IP.
+func LookupNode(hostID, hostIP string) (*node.Node, bool) {
+	hostID = strings.TrimSpace(hostID)
+	if hostID != "" {
+		if n, ok := GetNode(hostID); ok && n != nil {
+			return n, true
+		}
+	}
+	hostIP = strings.TrimSpace(hostIP)
+	if hostIP != "" {
+		return GetNodesByIp(hostIP)
+	}
+	return nil, false
+}
+
+// ResolveNodeIdentity refreshes a route's node ID and IP from the node view.
+func ResolveNodeIdentity(hostID, hostIP string) (string, string) {
+	hostID = strings.TrimSpace(hostID)
+	hostIP = strings.TrimSpace(hostIP)
+	if hostID != "" {
+		if n, ok := GetNode(hostID); ok && n != nil && n.IP != "" {
+			hostIP = n.IP
+		}
+	}
+	if hostID == "" && hostIP != "" {
+		if n, ok := GetNodesByIp(hostIP); ok && n != nil {
+			hostID = n.ID()
+		}
+	}
+	return hostID, hostIP
 }
 
 func GetInstanceInfoMap(ctx context.Context, insID string) (*types.InstanceInfoMap, bool) {
@@ -299,13 +348,37 @@ func DeleteInstanceInfoMap(ctx context.Context, insID string) error {
 	return firstErr
 }
 
+// deleteSandboxRouteKeyFn deletes one proxy route key. Indirection keeps the
+// release-after-delete ordering testable without a live Redis.
+var deleteSandboxRouteKeyFn = func(ctx context.Context, key string) error {
+	return l.deleteKeyFromRedis(ctx, key)
+}
+
+// DeleteSandboxProxyMap removes a sandbox route and releases the owner index
+// entries it still holds. Index release is best effort: a leftover entry only
+// names an owner whose route is gone, which a later claim treats as stale.
 func DeleteSandboxProxyMap(ctx context.Context, sandboxID string) error {
+	// Read the claims before deleting the route, but release them only after
+	// the route key is gone. Releasing first would leave a still-present route
+	// with dial fields and no owner index, so a later sandbox could reuse that
+	// address without evicting it.
+	claims := currentRouteClaims(ctx, sandboxID)
+	routeKey := rediskey.SandboxProxy(sandboxID)
 	var firstErr error
-	for _, key := range rediskey.DeleteKeys(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID)) {
-		if err := l.deleteKeyFromRedis(ctx, key); err != nil && firstErr == nil {
+	routeDeleted := false
+	for _, key := range rediskey.DeleteKeys(routeKey, rediskey.LegacySandboxProxy(sandboxID)) {
+		err := deleteSandboxRouteKeyFn(ctx, key)
+		if key == routeKey && err == nil {
+			routeDeleted = true
+		}
+		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
+	if routeDeleted {
+		releaseRouteClaims(ctx, claims)
+	}
+	PublishSandboxRouteInvalidate(ctx, sandboxID)
 	return firstErr
 }
 

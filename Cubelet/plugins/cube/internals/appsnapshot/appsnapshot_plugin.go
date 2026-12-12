@@ -75,12 +75,12 @@ func (l *appsnapshotCompleter) Create(ctx context.Context, opts *workflow.Create
 
 	ann := opts.ReqInfo.GetAnnotations()
 	if backend, err := cow.NormalizeBackend(ann[constants.MasterAnnotationStorageBackend]); err == nil &&
-		backend == cow.BackendJFS &&
+		(backend == cow.BackendJFS || backend == cow.BackendCubestor) &&
 		ann[constants.MasterAnnotationJFSTemplateVariantPolicy] == constants.MasterJFSTemplateVariantPolicyV1 {
 		variantID := strings.TrimSpace(ann[constants.MasterAnnotationJFSTemplateVariantID])
 		if variantID == "" {
 			return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat,
-				"JFS template %s has no variant id", templateID)
+				"%s template %s has no variant id", backend, templateID)
 		}
 		templateID = variantID
 	}

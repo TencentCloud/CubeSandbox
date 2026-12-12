@@ -52,6 +52,7 @@ When a compute node re-registers with the same `node_id` and a new `HostIP`:
 - Existing `sandbox:proxy:{sandboxID}` entries without `HostID` automatically fall back to their static `HostIP` in both CubeMaster and CubeProxy.
 - Recommended rolling upgrade order: upgrade **CubeOps** first (heartbeats populate `cube:v1:shared:node:endpoint` within ~10s), then **CubeProxy** and **CubeMaster**. (Upgrading CubeMaster before CubeProxy is also safe because older CubeProxy ignores `HostID` and continues using static `HostIP`.)
 - **Multi-replica CubeMaster rolling upgrade**: avoid cross-node Resume while old and new CubeMaster replicas coexist. An old replica does not know about `HostID` and would update `HostIP` without clearing a `HostID` written by a new replica, leaving `HostID` pointing at the previous node until all replicas finish upgrading.
+- **Multi-replica CubeMaster rolling upgrade (route cache)**: an old replica does not consume the `sandbox:route:events` stream, so it keeps serving a cached route after another replica invalidates it. A mixed-version cluster can keep routing to a stale host on that replica until its next periodic cache reset (every 2 hours).
 - **Rollback**: rolling back **CubeMaster** from a new version to an old version leaves existing `HostID` fields in Redis intact; if the old CubeMaster later performs a cross-node Resume, it only rewrites `HostIP` while a new CubeProxy keeps resolving the stale `HostID` to the previous node. Roll back **CubeProxy** first (or remove the `HostID` field from affected `sandbox:proxy:{sandboxID}` entries).
 - **CubeProxy reload behavior**: pre-upgrade cached routes in shared memory lack the `HostID` field and will trigger a one-time reload from Redis on first access after an in-place nginx reload.
 
@@ -239,9 +240,71 @@ Confirm that `SCHEDULING_DISABLED` is `false` before returning the node to servi
 
 For a Kubernetes compute-plane upgrade, follow [Kubernetes Upgrade](./kubernetes/upgrade.md) after isolating and emptying the node.
 
+## Handle a down node
+
+When a compute node suffers hardware failure, power loss, or prolonged unreachability, you can mark it down from the control plane and rebuild restartable sandboxes on healthy peers. Node failure handling is operator-initiated (not automatic); once marked down, the node stops receiving new workloads and control-plane evacuation or cleanup never attempts to contact it.
+
+### Evacuation scope
+
+Evacuation **cold-boots** eligible sandboxes on healthy, schedulable peer nodes using their latest synced snapshot or original template. Only the filesystem is restored — guest memory is not — so targets do not need matching CPU or kernel versions:
+
+- **Evacuated**: Running sandboxes on a shared backend (`cubestor` or `jfs`) with a non-`Never` restart policy and no host directory mounts (`host-mount`).
+- **Skipped**: Sandboxes on local disk (`xfs`), with `Never` restart policy, with host mounts, or in `paused` state. Paused `cubestor` / `jfs` sandboxes can still be restored cross-node via normal `resume`; remaining sandboxes can be cleaned up with `destroy-sandboxes`.
+
+### Procedure
+
+1. **Mark the node down**
+
+   Stop Cubelet on the failed node (or wait for its heartbeat to expire) first, then mark it down. This also disables scheduling without stopping or deleting any sandboxes:
+
+   ```bash
+   cubeopscli node mark-down <node>
+   ```
+
+2. **Preview and run evacuation**
+
+   Preview which sandboxes will be rebuilt or skipped:
+
+   ```bash
+   cubeopscli node evacuate <node> --dry-run
+   ```
+
+   ::: warning Confirm host isolation first
+   Make sure the failed host is powered off or isolated from the network before running evacuation, so it cannot keep writing to shared storage.
+   :::
+
+   ```bash
+   cubeopscli node evacuate <node> --confirm-host-down
+   ```
+
+   Evacuation is idempotent and skips sandboxes already moved elsewhere (pass `--sandbox <sandbox_id>` to target specific sandboxes).
+
+3. **Clean up remaining sandboxes (optional)**
+
+   Remove skipped or unwanted sandboxes directly from the control plane:
+
+   ```bash
+   # Destroy all leftover sandboxes on the node
+   cubeopscli node destroy-sandboxes <node>
+
+   # Or target specific sandboxes
+   cubeopscli node destroy-sandboxes <node> --sandbox <sandbox_id>
+   ```
+
+4. **Recover or retire the node**
+
+   Once the host is repaired, restart Cubelet (stale local leftovers are cleaned up automatically). After `cubeopscli node list` shows the node is healthy again, clear the down state and re-enable scheduling:
+
+   ```bash
+   cubeopscli node recover <node>
+   cubeopscli node unisolate <node>
+   ```
+
+   If the node is permanently retired, see [Delete a node](#delete-a-node).
+
 ## Delete a node
 
-Deleting a node removes its registration, status, component-version metadata, and cached metrics from CubeOps. It does not stop processes, destroy sandboxes, remove disks, or delete a Kubernetes Node object.
+Deleting a node removes its registration, status, component-version metadata, and cached metrics from CubeOps. It does not stop processes, destroy sandboxes, remove disks, delete Kubernetes Node objects, or release shared Cubestor/JFS artifacts left by a down node.
 
 ::: warning Isolate and empty the node first
 CubeOps only deletes a node that is isolated and has no sandboxes. Deletion does not isolate the node or destroy its workloads.

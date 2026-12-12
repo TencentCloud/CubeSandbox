@@ -306,15 +306,22 @@ func (s *store) Capabilities() blobstore.Capabilities {
 	}
 }
 
-func (s *store) putContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), s.putTimeout)
+func (s *store) putContext(ctx context.Context, cancelWithContext bool) (context.Context, context.CancelFunc) {
+	if !cancelWithContext {
+		// Keep the SDK's multipart abort usable after caller cancellation.
+		ctx = context.WithoutCancel(ctx)
+	}
+	return context.WithTimeout(ctx, s.putTimeout)
 }
 
 func (s *store) Put(ctx context.Context, key string, r io.Reader, opts blobstore.PutOptions) (blobstore.ObjectInfo, error) {
 	if err := blobstore.ValidateKey(key); err != nil {
 		return blobstore.ObjectInfo{}, err
 	}
-	putCtx, cancel := s.putContext(ctx)
+	// Caller cancellation can also cancel the SDK's multipart abort. On a
+	// later GC pass, the driver aborts uploads past the retention threshold
+	// (24 hours by default).
+	putCtx, cancel := s.putContext(ctx, opts.CancelWithContext)
 	defer cancel()
 	full := s.objKey(key)
 	h := sha256.New()

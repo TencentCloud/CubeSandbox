@@ -14,7 +14,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
-	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 func unmarshalTemplateImageJobRequest(payload string) (*types.CreateTemplateFromImageReq, error) {
@@ -62,50 +61,52 @@ func buildTemplateSpecFingerprintWithCA(req *types.CreateTemplateFromImageReq, s
 	return buildTemplateSpecFingerprintWithEnvdSHA(req, sourceImageDigest, cubeEgressCAFingerprint, "")
 }
 
-// fingerprintContainerOverrides retains only ContainerOverrides fields that
-// participate in rootfs artifact identity (DnsConfig, SecurityContext,
-// Annotations), dropping runtime-only overrides (Resources, Command, Args,
-// WorkingDir, Envs, Probe, VolumeMounts, RLimit). Returns nil when none of the
-// retained fields are set so runtime-only or empty overrides match nil.
-func fingerprintContainerOverrides(in *types.ContainerOverrides) *types.ContainerOverrides {
-	if in == nil || (in.DnsConfig == nil && in.SecurityContext == nil && len(in.Annotations) == 0) {
-		return nil
-	}
-	kept := &types.ContainerOverrides{
-		DnsConfig:       in.DnsConfig,
-		SecurityContext: in.SecurityContext,
-	}
-	if len(in.Annotations) > 0 {
-		kept.Annotations = in.Annotations
-	}
-	return kept
+type fingerprintTemplateUser struct {
+	RunAsUser     *types.Int64Value `json:"run_as_user,omitempty"`
+	RunAsGroup    *types.Int64Value `json:"run_as_group,omitempty"`
+	RunAsUsername string            `json:"run_as_username,omitempty"`
 }
 
+func fingerprintUserIdentity(req *types.CreateTemplateFromImageReq) *fingerprintTemplateUser {
+	if req == nil || req.ContainerOverrides == nil || req.ContainerOverrides.SecurityContext == nil {
+		return nil
+	}
+	sc := req.ContainerOverrides.SecurityContext
+	if sc.RunAsUser == nil && sc.RunAsGroup == nil && sc.RunAsUsername == "" {
+		return nil
+	}
+	return &fingerprintTemplateUser{
+		RunAsUser:     sc.RunAsUser,
+		RunAsGroup:    sc.RunAsGroup,
+		RunAsUsername: sc.RunAsUsername,
+	}
+}
+
+// buildTemplateSpecFingerprintWithEnvdSHA hashes what changes the rootfs bytes
+// (source image digest, baked CubeEgress CA, injected envd) plus the template
+// user identity (RunAsUser/RunAsGroup/RunAsUsername), which is resolved against
+// /etc/passwd at build time and stored with the artifact.
+//
+// Other request fields (writable size, ports, instance/network type, DNS,
+// lifecycle, runtime overrides, runtime-only SecurityContext fields) are
+// applied per template. Excluding Annotations relies on the only
+// build-affecting annotation (cube.master.inject_envd) being covered by
+// envd_binary_sha256 (template_from_image_multipart.go requires the payload
+// alongside it); any future build-time annotation must enter this payload.
 func buildTemplateSpecFingerprintWithEnvdSHA(req *types.CreateTemplateFromImageReq, sourceImageDigest, cubeEgressCAFingerprint, envdSHA string) string {
 	type fingerprintPayload struct {
-		SourceImageDigest       string                    `json:"source_image_digest"`
-		WritableLayerSize       string                    `json:"writable_layer_size"`
-		ExposedPorts            []int32                   `json:"exposed_ports,omitempty"`
-		InstanceType            string                    `json:"instance_type"`
-		NetworkType             string                    `json:"network_type"`
-		ContainerOverrides      *types.ContainerOverrides `json:"container_overrides,omitempty"`
-		CubeEgressCAFingerprint string                    `json:"cube_egress_ca_fingerprint,omitempty"`
-		EnvdBinarySHA256        string                    `json:"envd_binary_sha256,omitempty"`
-
-		// Artifact metadata also stores the generated create request used by
-		// replica backfill, so templates with different hooks cannot share it.
-		Lifecycle *cubeboxv1.TemplateLifecycleCommands `json:"lifecycle,omitempty"`
+		SourceImageDigest       string                   `json:"source_image_digest"`
+		User                    *fingerprintTemplateUser `json:"user,omitempty"`
+		CubeEgressCAFingerprint string                   `json:"cube_egress_ca_fingerprint,omitempty"`
+		EnvdBinarySHA256        string                   `json:"envd_binary_sha256,omitempty"`
+		RuntimeCATrustVersion   string                   `json:"runtime_ca_trust_version,omitempty"`
 	}
 	payload, _ := json.Marshal(fingerprintPayload{
 		SourceImageDigest:       sourceImageDigest,
-		WritableLayerSize:       req.WritableLayerSize,
-		ExposedPorts:            req.ExposedPorts,
-		InstanceType:            req.InstanceType,
-		NetworkType:             req.NetworkType,
-		ContainerOverrides:      fingerprintContainerOverrides(req.ContainerOverrides),
+		User:                    fingerprintUserIdentity(req),
 		CubeEgressCAFingerprint: cubeEgressCAFingerprint,
 		EnvdBinarySHA256:        envdSHA,
-		Lifecycle:               req.Lifecycle,
+		RuntimeCATrustVersion:   runtimeCATrustVersion(cubeEgressCAFingerprint),
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])

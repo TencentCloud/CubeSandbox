@@ -12,7 +12,7 @@
 #   CUBE_PROXY_GRPC_LISTEN_PORT   - digits only, target plaintext gRPC listen port
 #   CUBE_PROXY_ADMIN_LISTEN       - admin server listen address (default 0.0.0.0)
 #   CUBE_PROXY_ADMIN_PORT         - admin server port (default 8082)
-#   CUBE_PROXY_ADMIN_TOKEN        - optional shared secret for /admin/*
+#   CUBE_PROXY_ADMIN_TOKEN        - required env-only secret for /admin/*
 #   CUBE_PROXY_RESOLVER_ADDRS     - space-separated nameservers; empty means
 #                                   read from /etc/resolv.conf
 #   CUBE_PROXY_RESOLVER_VALID     - nginx `valid=` duration
@@ -21,7 +21,7 @@
 #   REDIS_HOST, REDIS_PORT, REDIS_PASSWORD, REDIS_DB
 #   REDIS_MASTER_NAME, REDIS_SENTINEL_NODES, REDIS_SENTINEL_PASSWORD
 #   TIMEOUT_MIN, TIMEOUT_MAX
-#   NODE_IP, CUBE_SIDECAR_LISTEN_ADDR (cube-lifecycle-manager host:port)
+#   NODE_IP; start.sh uses CUBE_IDLE_MASTER_ADDR for wake
 # Rewrites nginx.conf listen ports / admin bind in-place, then generates
 # /usr/local/openresty/nginx/conf/global/global.conf and execs start.sh.
 
@@ -66,14 +66,7 @@ escape_nginx_value() {
   printf '%s' "$1" | sed 's/[\\"]/\\&/g'
 }
 
-if [ -n "${CUBE_PROXY_ADMIN_TOKEN:-}" ]; then
-  token_escaped="$(escape_nginx_value "${CUBE_PROXY_ADMIN_TOKEN}")"
-  # Stock nginx.conf sets an empty token in each server block; rewrite them
-  # so /admin/* and resume paths share the same secret as cube-lifecycle-manager.
-  sed -i \
-    -e "s/set \\\$cube_admin_token \"\";/set \\\$cube_admin_token \"${token_escaped}\";/g" \
-    /usr/local/openresty/nginx/conf/nginx.conf
-fi
+: "${CUBE_PROXY_ADMIN_TOKEN:?CubeProxy admin listener requires its release Secret credential}"
 
 resolver_addrs="${CUBE_PROXY_RESOLVER_ADDRS:-}"
 if [ -z "${resolver_addrs}" ]; then
@@ -90,12 +83,6 @@ case "${resolver_addrs}${CUBE_PROXY_RESOLVER_VALID}${CUBE_PROXY_RESOLVER_TIMEOUT
     ;;
 esac
 
-sidecar_addr="${CUBE_SIDECAR_LISTEN_ADDR:-}"
-[ -n "${sidecar_addr}" ] || {
-  echo "CUBE_SIDECAR_LISTEN_ADDR is required (cube-lifecycle-manager host:port)" >&2
-  exit 1
-}
-
 cat > /usr/local/openresty/nginx/conf/global/global.conf <<EOF
 resolver ${resolver_addrs} valid=${CUBE_PROXY_RESOLVER_VALID} ipv6=${CUBE_PROXY_RESOLVER_IPV6};
 resolver_timeout ${CUBE_PROXY_RESOLVER_TIMEOUT};
@@ -110,8 +97,6 @@ set \$redis_index "$(escape_nginx_value "${REDIS_DB:-0}")";
 set \$timeout_min "$(escape_nginx_value "${TIMEOUT_MIN}")";
 set \$timeout_max "$(escape_nginx_value "${TIMEOUT_MAX}")";
 set \$cube_proxy_host_ip "$(escape_nginx_value "${NODE_IP}")";
-set \$cube_sidecar_addr "$(escape_nginx_value "${sidecar_addr}")";
-set \$cube_admin_token "$(escape_nginx_value "${CUBE_PROXY_ADMIN_TOKEN:-}")";
 EOF
 
 exec /usr/local/openresty/nginx/sbin/start.sh

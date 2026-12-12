@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart"
@@ -22,6 +23,8 @@ import (
 
 func ensureSandboxTestConfig(t *testing.T) *config.Config {
 	t.Helper()
+	// Reset the breaker so an unconfigured-Redis read cannot leak into the next test.
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
 	if cfg := config.GetConfig(); cfg != nil {
 		return cfg
 	}

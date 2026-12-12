@@ -702,12 +702,51 @@ func TestSandboxExistsOnMasterFailClosedOnSpecError(t *testing.T) {
 	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(ctx context.Context, sandboxID string) (*types.SandboxProxyMap, bool) {
 		return nil, false
 	})
+	patches.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool {
+		return true
+	})
 	patches.ApplyFunc(sandboxspec.Get, func(ctx context.Context, sandboxID string) (*sandboxtypes.CreateCubeSandboxReq, error) {
 		return nil, errors.New("spec db unavailable")
 	})
 
 	if !sandboxExistsOnMaster(context.Background(), "sb-spec-err") {
 		t.Fatal("spec store error must fail closed and treat the sandbox as still present")
+	}
+}
+
+func TestSandboxExistsOnMasterIgnoresTombstone(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(ctx context.Context, sandboxID string) (*types.SandboxProxyMap, bool) {
+		return nil, false
+	})
+	patches.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool {
+		return true
+	})
+	patches.ApplyFunc(sandboxspec.Get, func(ctx context.Context, sandboxID string) (*sandboxtypes.CreateCubeSandboxReq, error) {
+		return nil, sandboxspec.ErrSandboxSpecNotFound
+	})
+
+	const id = "sb-tomb"
+	localcache.DeleteSandboxCache(id)
+	t.Cleanup(func() { localcache.DeleteSandboxCache(id) })
+
+	localcache.TombstoneSandboxCache(id)
+	if sandboxExistsOnMaster(context.Background(), id) {
+		t.Fatal("tombstoned sandbox without a spec must count as gone")
+	}
+
+	localcache.SetSandboxCache(id, &localcache.SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
+	if !sandboxExistsOnMaster(context.Background(), id) {
+		t.Fatal("a live cache entry must count as present")
+	}
+
+	localcache.TombstoneSandboxCache(id)
+	patches.ApplyFunc(sandboxspec.Get, func(ctx context.Context, sandboxID string) (*sandboxtypes.CreateCubeSandboxReq, error) {
+		return &sandboxtypes.CreateCubeSandboxReq{}, nil
+	})
+	if !sandboxExistsOnMaster(context.Background(), id) {
+		t.Fatal("a tombstone with a live spec must still count as present")
 	}
 }
 
@@ -921,5 +960,48 @@ func TestRollbackSandboxToSnapshotAcceptsLegacyEmptyMode(t *testing.T) {
 	_, err := RollbackSandboxToSnapshot(context.Background(), "req-rb", "sb-1", "snap-legacy", "cubebox", "")
 	if errors.Is(err, ErrFilesystemOnlyRollback) {
 		t.Fatalf("legacy empty mode must be treated as full, got %v", err)
+	}
+}
+
+func TestAttachSnapshotRuntimeBindingFinalizesReplacedTombstone(t *testing.T) {
+	db := snapshotReservationTestDB(t)
+	ctx := context.Background()
+
+	if err := db.Create(&models.SnapshotRecord{SnapshotID: "snap-old", Status: StatusDeleted}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&models.SnapshotRecord{SnapshotID: "snap-new", Status: StatusReady}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	var finalized []string
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(maybeFinalizeTombstone, func(_ context.Context, snapshotID string) {
+		finalized = append(finalized, snapshotID)
+	})
+
+	if err := AttachSnapshotRuntimeBinding(ctx, SnapshotRuntimeRefInfo{
+		SnapshotID: "snap-old",
+		SandboxID:  "sb-rb-1",
+		NodeID:     "node-a",
+		NodeIP:     "10.0.0.1",
+	}, "created"); err != nil {
+		t.Fatalf("initial attach failed: %v", err)
+	}
+	if len(finalized) != 0 {
+		t.Fatalf("initial attach must not finalize anything, got %v", finalized)
+	}
+
+	if err := AttachSnapshotRuntimeBinding(ctx, SnapshotRuntimeRefInfo{
+		SnapshotID: "snap-new",
+		SandboxID:  "sb-rb-1",
+		NodeID:     "node-a",
+		NodeIP:     "10.0.0.1",
+	}, "rollback"); err != nil {
+		t.Fatalf("rollback attach failed: %v", err)
+	}
+	if len(finalized) != 1 || finalized[0] != "snap-old" {
+		t.Fatalf("finalized = %v, want [snap-old]", finalized)
 	}
 }

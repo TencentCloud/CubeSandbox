@@ -11,7 +11,7 @@ After reading this page you will know:
 - How to stop / restart the whole stack cleanly
 
 ::: tip Scope
-This page targets the **systemd-managed** one-click installer. If your machine still uses the legacy `up-with-deps.sh` / `down-with-deps.sh` scripts as the daily entry point, that is the pre-systemd version — re-running the latest one-click installer will migrate it to systemd automatically (the installer detects and takes over the old layout).
+This page targets the **systemd-managed** one-click installer. Before upgrading a cluster that runs the retired lifecycle service, follow the [lifecycle handoff procedure](./lifecycle.md): drain accepted work, prevent the old service from restarting, and provision the new role credentials. Re-running the installer alone is not a safe handoff.
 :::
 
 ## TL;DR cheat-sheet
@@ -45,7 +45,7 @@ This is the most common pitfall for new operators: each component **only sends s
 
 ## Service overview
 
-The one-click installer registers 14 systemd units under `/etc/systemd/system/` and aggregates them into two role-specific targets.
+The one-click installer registers 20 systemd units under `/etc/systemd/system/` — 18 `.service` units plus 2 `.target` units — and aggregates the services into two role-specific targets.
 
 ### Role targets
 
@@ -64,25 +64,42 @@ The target lists its child services via `Wants=`; each service declares membersh
 |---|---|---|---|---|
 | `cube-sandbox-mysql.service` | Docker container | `3306` | control | docker |
 | `cube-sandbox-redis.service` | Docker container | `6379` | control | docker |
+| `cube-sandbox-minio.service` | Docker container | `9000` (S3 API) / `9001` console (127.0.0.1) | control | docker |
 | `cube-sandbox-cubemaster.service` | Host process | `8089` | control | mysql, redis |
 | `cube-sandbox-cube-api.service` | Host process | `3000` (E2B-compatible API) | control | cubemaster |
+| `cube-sandbox-cubeops.service` | Host process | `3010` (admin/ops API, 0.0.0.0) | control | mysql, redis, minio |
+| `cube-sandbox-cube-templatecenter.service` | Host process | `8090` | control | mysql, redis, minio, cubemaster |
 | `cube-sandbox-cubelet.service` | Host process | `9999` (gRPC), HTTP diagnostics | control / compute | embedded network runtime + `/data/cubelet` (XFS) |
-| `cube-sandbox-coredns.service` | Docker container | `127.0.0.54:53` or `169.254.254.53:53` | control | docker |
+| `cube-sandbox-ops-agent.service` | Host process | `8890` (0.0.0.0) | control / compute | cubelet (`After`) |
 | `cube-sandbox-cube-proxy.service` | Docker container | `443` (TLS) / `80` / `9090` (gRPC) | control | docker, redis |
+| `cube-sandbox-coredns.service` | Docker container | `127.0.0.54:53` or `169.254.254.53:53` | control | docker |
 | `cube-sandbox-dns.service` | oneshot (no daemon) | — | control | coredns (`BindsTo`) |
 | `cube-sandbox-webui.service` | Docker container | `12088` | control | docker, cube-api |
+| `cube-sandbox-cube-egress-net.service` | oneshot (no daemon) | — (TPROXY + ip rule) | control / compute | cubelet |
+| `cube-sandbox-cube-egress.service` | Docker container (host network) | `8080` HTTP / `8443` HTTPS / `9091` admin (loopback) | control / compute | docker, cubelet, cube-egress-net |
+| `cube-sandbox-jfs.service` | Docker container (FUSE mount) | — (FUSE mount, no TCP) | control / compute (optional, `ONE_CLICK_ENABLE_JFS`) | docker |
+| `cube-sandbox-s3lvol.service` | Host process (SPDK target) | Unix socket `/var/run/s3lvol.sock` | control / compute (optional, `ONE_CLICK_ENABLE_S3LVOL`) | minio |
 
 ### Startup dependency map (control node)
 
 ```text
 docker.service
-   ├─ mysql.service ─┐
-   ├─ redis.service ─┼─ cubemaster.service ─ cube-api.service ─ webui.service
-   │                 └─ cube-proxy.service
+   ├─ mysql.service ──┐
+   ├─ redis.service ──┼─ cubemaster.service ─ cube-api.service ─ webui.service
+   │                  ├─ cube-proxy.service
+   ├─ minio.service ──┼─ cubeops.service
+   │                  └─ cube-templatecenter.service
    └─ coredns.service ─ dns.service (oneshot, BindsTo coredns)
 
 network-online.target
    └─ cubelet.service (embedded network runtime)
+      ├─ cube-egress-net.service (oneshot, TPROXY rules)
+      ├─ cube-egress.service (host network, Requires=cubelet)
+      └─ ops-agent.service (After=cubelet)
+
+optional / gated (not in target Wants=, enabled explicitly):
+   ├─ jfs.service (ONE_CLICK_ENABLE_JFS, FUSE mount, Before=cubelet)
+   └─ s3lvol.service (ONE_CLICK_ENABLE_S3LVOL, After=minio, Unix socket)
 ```
 
 Dependencies only express **startup ordering** via `After=` / `Wants=`. If an upstream service crashes at runtime, downstreams are **not** automatically restarted — cubelet won't be cycled just because cube-api died, and vice versa.
@@ -129,52 +146,6 @@ sudo systemctl restart cube-sandbox-<service>.service
 
 If you only edited the helper script (`/usr/local/services/cubetoolbox/scripts/systemd/*.sh`), `daemon-reload` is **not** needed — the next `restart` re-invokes the script.
 :::
-
-## Cubelet artifact paths {#cubelet-artifact-paths}
-
-Cubelet stores template rootfs artifacts as read-only ext4 files built from Docker/OCI images. Configure their location and the kernel source used for template runtime files in `Cubelet/config/config.toml`, under `[plugins."io.cubelet.internal.v1.images"]`:
-
-```toml
-[plugins."io.cubelet.internal.v1.images"]
-image_base_path = "/usr/local/services/cubetoolbox/cubebox_os_image"
-shared_kernel_path = "/usr/local/services/cubetoolbox/cube-kernel-scf/vmlinux"
-```
-
-`image_base_path` is the final cache directory for cubebox template artifacts. Each artifact is stored below `<image_base_path>/<artifact-id>/<artifact-id>.ext4` (with the corresponding `.vm` file). `shared_kernel_path` is the source `vmlinux` used for template artifacts and sandboxes without a template. Both values must be absolute paths. When omitted, Cubelet keeps the historical toolbox paths; `cubetool_base_dir` remains a legacy fallback for older configurations. Once either new path is set, it takes precedence for that path and the legacy setting does not override it. If the legacy cbri `base_path` is customized, set `shared_kernel_path` explicitly to the matching kernel under that installation; `base_path` still controls the no-template guest and agent images, but no longer selects `vmlinux`. The configured kernel path must resolve to the same active bm/pvm variant and digest selected for the node; changing this path does not select a different kernel identity for node or template reporting.
-
-The image path and kernel path are independent. After changing either value, restart Cubelet. Cubelet does not move existing artifacts automatically; make the affected cache or kernel files available at the new paths before switching. Existing snapshots additionally require their historical artifact paths to remain resolvable (for example through a deployment-level softlink), or the snapshots must be recreated, because snapshot metadata stores absolute kernel and ext4 artifact paths. The legacy cbri plugin's `image_base_path` and `kernel_base_path` fields are ignored as artifact path sources; configure artifact paths under the images plugin instead. If those legacy fields contain custom values, copy the intended values to the images plugin before removing or updating the legacy entries.
-
-`cubelet config dump` and `cubelet config migrate` write the resolved artifact paths as explicit `image_base_path` and `shared_kernel_path` values. After using that output as a configuration file, edit those explicit fields when changing paths; changing only `cubetool_base_dir` will not override them.
-
-## CubeMaster settings {#cubemaster-settings}
-
-Path: `/usr/local/services/cubetoolbox/CubeMaster/conf.yaml` (from `configs/single-node/cubemaster.yaml` in one-click bundles).
-
-Under `cubelet_conf`:
-
-| Key | Purpose |
-|-----|---------|
-| `default_timeout_insec` | Server default **sandbox idle TTL** (seconds) when the client omits `timeout`. **Unset or `<= 0` means no cluster-wide idle timeout** (sandboxes never time out from idle unless the client sets `timeout`). The repository ships `-1` for this “no default” behavior. Set a positive value (e.g. `300`) in production if you want automatic reclamation of sandboxes created without an explicit TTL. |
-| `create_timeout_insec` | Create/scheduling RPC deadline only — **not** sandbox idle TTL. Defaults to `600` when unset. |
-| `common_timeout_insec` | Generic CubeMaster→Cubelet RPC timeout for non-create paths. |
-| `create_image_timeout_insec` | Timeout for CubeMaster to instruct a single compute node to **download an image**. It covers downloading, validating, and storing the rootfs artifact. Increase it for large images, low-bandwidth connections, or slow disks. The default is `300` seconds. |
-| `app_snapshot_timeout_insec` | Timeout for CubeMaster to instruct a single compute node to **create a template**. It covers starting the temporary VM, waiting for its readiness probe, saving memory and disk state, cleaning up the temporary VM, and returning the result. If unset or set to a non-positive value, it defaults to `300` seconds. Increase it when network conditions are poor or the template is large. |
-
-The image-download and template-creation timeouts are independent and each starts when its corresponding RPC begins. Example configuration:
-
-```yaml
-cubelet_conf:
-  create_image_timeout_insec: 300
-  app_snapshot_timeout_insec: 600
-```
-
-After changing any of these CubeMaster settings, restart CubeMaster:
-
-```bash
-sudo systemctl restart cube-sandbox-cubemaster.service
-```
-
-For relevant details, see [Sandbox lifecycle — Operational Notes](lifecycle.md#cluster-default-idle-timeout-default_timeout_insec).
 
 ### Scenario B: a service is failing or restart-looping
 
@@ -251,6 +222,52 @@ sudo systemctl stop cube-sandbox-compute.target   # compute node
 
 `down.sh` does **not** delete data: MySQL / Redis volumes, `/data/cubelet`, `/data/log/...` are all preserved and resumed on the next `start`.
 
+## Cubelet artifact paths {#cubelet-artifact-paths}
+
+Cubelet stores template rootfs artifacts as read-only ext4 files built from Docker/OCI images. Configure their location and the kernel source used for template runtime files in `Cubelet/config/config.toml`, under `[plugins."io.cubelet.internal.v1.images"]`:
+
+```toml
+[plugins."io.cubelet.internal.v1.images"]
+image_base_path = "/usr/local/services/cubetoolbox/cubebox_os_image"
+shared_kernel_path = "/usr/local/services/cubetoolbox/cube-kernel-scf/vmlinux"
+```
+
+`image_base_path` is the final cache directory for cubebox template artifacts. Each artifact is stored below `<image_base_path>/<artifact-id>/<artifact-id>.ext4` (with the corresponding `.vm` file). `shared_kernel_path` is the source `vmlinux` used for template artifacts and sandboxes without a template. Both values must be absolute paths. When omitted, Cubelet keeps the historical toolbox paths; `cubetool_base_dir` remains a legacy fallback for older configurations. Once either new path is set, it takes precedence for that path and the legacy setting does not override it. If the legacy cbri `base_path` is customized, set `shared_kernel_path` explicitly to the matching kernel under that installation; `base_path` still controls the no-template guest and agent images, but no longer selects `vmlinux`. The configured kernel path must resolve to the same active bm/pvm variant and digest selected for the node; changing this path does not select a different kernel identity for node or template reporting.
+
+The image path and kernel path are independent. After changing either value, restart Cubelet. Cubelet does not move existing artifacts automatically; make the affected cache or kernel files available at the new paths before switching. Existing snapshots additionally require their historical artifact paths to remain resolvable (for example through a deployment-level softlink), or the snapshots must be recreated, because snapshot metadata stores absolute kernel and ext4 artifact paths. The legacy cbri plugin's `image_base_path` and `kernel_base_path` fields are ignored as artifact path sources; configure artifact paths under the images plugin instead. If those legacy fields contain custom values, copy the intended values to the images plugin before removing or updating the legacy entries.
+
+`cubelet config dump` and `cubelet config migrate` write the resolved artifact paths as explicit `image_base_path` and `shared_kernel_path` values. After using that output as a configuration file, edit those explicit fields when changing paths; changing only `cubetool_base_dir` will not override them.
+
+## CubeMaster settings {#cubemaster-settings}
+
+Path: `/usr/local/services/cubetoolbox/CubeMaster/conf.yaml` (from `configs/single-node/cubemaster.yaml` in one-click bundles).
+
+Under `cubelet_conf`:
+
+| Key | Purpose |
+|-----|---------|
+| `default_timeout_insec` | Server default **sandbox idle TTL** (seconds) when the client omits `timeout`. **Unset or `<= 0` means no cluster-wide idle timeout** (sandboxes never time out from idle unless the client sets `timeout`). The repository ships `-1` for this "no default" behavior. Set a positive value (e.g. `300`) in production if you want automatic reclamation of sandboxes created without an explicit TTL. |
+| `create_timeout_insec` | Create/scheduling RPC deadline only — **not** sandbox idle TTL. Defaults to `600` when unset. |
+| `common_timeout_insec` | Generic CubeMaster→Cubelet RPC timeout for non-create paths. |
+| `create_image_timeout_insec` | Timeout for CubeMaster to instruct a single compute node to **download an image**. It covers downloading, validating, and storing the rootfs artifact. Increase it for large images, low-bandwidth connections, or slow disks. The default is `300` seconds. |
+| `app_snapshot_timeout_insec` | Timeout for CubeMaster to instruct a single compute node to **create a template**. It covers starting the temporary VM, waiting for its readiness probe, saving memory and disk state, cleaning up the temporary VM, and returning the result. If unset or set to a non-positive value, it defaults to `300` seconds. Increase it when network conditions are poor or the template is large. |
+
+The image-download and template-creation timeouts are independent and each starts when its corresponding RPC begins. Example configuration:
+
+```yaml
+cubelet_conf:
+  create_image_timeout_insec: 300
+  app_snapshot_timeout_insec: 600
+```
+
+After changing any of these CubeMaster settings, restart CubeMaster:
+
+```bash
+sudo systemctl restart cube-sandbox-cubemaster.service
+```
+
+For relevant details, see [Sandbox lifecycle — Operational Notes](lifecycle.md#cluster-default-idle-timeout-default_timeout_insec).
+
 ## Reading logs
 
 CubeSandbox has multiple log sources, including component-specific in-container logs. The two primary host-side entry points are:
@@ -271,6 +288,7 @@ CubeSandbox has multiple log sources, including component-specific in-container 
 | CubeAPI | `/data/log/CubeAPI/` | `cube-api-YYYY-MM-DD.log` (daily-rotated) |
 | CubeShim | `/data/log/CubeShim/` | `cube-shim-req.log`, `cube-shim-stat.log` |
 | Hypervisor (VMM) | `/data/log/CubeVmm/` | `vmm.log` (one entry per sandbox creation) |
+| cubestord | `/data/log/cubestor/` | `cubestord.log` (Cubestor storage data plane; hourly rotation, see below) |
 | cube-proxy | `/data/log/cube-proxy/` | `error.log`, `access.log` (see below) |
 
 Common commands:
@@ -341,6 +359,18 @@ user/group and the `create` owner/group to that account; otherwise logrotate
 cannot switch identity and a newly-created file may not be reopenable.
 The `0640` mode in this example applies to files created by `logrotate`; the
 CubeShim and VMM writers themselves continue to use the process umask.
+
+`cubestord`'s log (`/data/log/cubestor/cubestord.log`) shares the **same**
+policy file and timer (appended to the path list above), so its rotation
+cadence, retention count, and `rename` + `create` strategy match CubeShim and
+VMM. Although `cubestord` also holds an append descriptor open, it checks the
+path's inode once per second: after the host completes `rename` + `create`, the
+next write lands in the new file without any signal, and `copytruncate` is
+likewise **unsupported** (otherwise writes would continue from the pre-truncate
+offset and leave leading holes). The path is configured via `log-file` in
+`cubestor.conf`; one-click creates the directory alongside other components
+when `ONE_CLICK_ENABLE_CUBESTOR=1`, and any manual change to `log-file` must be
+mirrored in the logrotate policy.
 
 ### Rotating S3lvol logs
 
@@ -591,12 +621,16 @@ sudo ss -lntp 'sport = :3000'
 
 | Service | `control` node | `compute` node |
 |---|:-:|:-:|
-| `mysql` / `redis` | ✅ | — |
+| `mysql` / `redis` / `minio` | ✅ | — |
 | `cubemaster` | ✅ | — |
 | `cube-api` | ✅ | — |
+| `cubeops` / `cube-templatecenter` | ✅ | — |
 | `webui` | ✅ | — |
 | `cube-proxy` / `coredns` / `dns` | ✅ | — |
 | `cubelet` | ✅ | ✅ |
+| `cube-egress` / `cube-egress-net` | ✅ | ✅ |
+| `ops-agent` | ✅ | ✅ |
+| `jfs` / `s3lvol` (optional, gated) | ✅ | ✅ |
 
 ### See also
 

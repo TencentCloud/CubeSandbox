@@ -185,6 +185,32 @@ type ControllerPlugin interface {
 	Destroy(ctx context.Context, volumeID, privateData string) error
 }
 
+// ContentRequest asks for presigned object-store URLs for one volume path.
+// Path is volume-relative and already validated; "" is the volume root.
+type ContentRequest struct {
+	Op           string // read, stat or list
+	Path         string
+	Recursive    bool
+	Continuation string
+}
+
+// ContentURLs are presigned URLs the SDK sends to the object store itself.
+// URLs keys: "file" (GET for read, HEAD for stat), "dir" (HEAD on the
+// directory marker) and "list" (ListObjectsV2). Prefix is the key prefix a
+// list URL lists under.
+type ContentURLs struct {
+	URLs      map[string]string `json:"urls"`
+	Prefix    string            `json:"prefix,omitempty"`
+	ExpiresAt int64             `json:"expires_at"`
+}
+
+// ContentSigner presigns object-store reads for the SDK. Every binary and rpc
+// plugin implements it; an rpc server without Presign returns
+// ErrContentUnsupported, and a binary without the presign op fails the call.
+type ContentSigner interface {
+	SignContent(ctx context.Context, volumeID, privateData string, req ContentRequest) (*ContentURLs, error)
+}
+
 // BuiltinDemoPluginName is the registered name of the built-in demo plugin.
 const BuiltinDemoPluginName = "builtin"
 

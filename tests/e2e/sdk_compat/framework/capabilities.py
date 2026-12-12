@@ -29,6 +29,9 @@ NETWORK_MASK_REQUEST_HOST = "network_mask_request_host"
 NETWORK_L7_CUSTOM_PORT = "network_l7_custom_port"
 # CubeVS domain allow_out + DNS A learning (exact / leading "*.").
 NETWORK_DNS_ALLOW = "network_dns_allow"
+# Port- and protocol-scoped allow_out entries ("<host>:<port>:tcp|udp",
+# "<host>:icmp"), a CubeSandbox extension the E2B SDK passes through.
+NETWORK_PORT_SCOPED = "network_port_scoped"
 # Built-in deny of sandbox-private / link-local CIDRs when public egress is on.
 NETWORK_ALWAYS_DENIED = "network_always_denied"
 # CubeEgress L7 rules: inject, first-match, deny, TLS MITM, SNI/host.
@@ -44,6 +47,9 @@ NETWORK_SANDBOX_TO_SANDBOX = "network_sandbox_to_sandbox"
 PLATFORM_LIFECYCLE = "platform_lifecycle"
 HOST_MOUNT = "host_mount"
 VOLUME_PLUGIN = "volume_plugin"
+# Attach a plugin volume to a sandbox that is already running, through the
+# CubeSandbox SDK (POST /sandboxes/{id}/volumes). There is no E2B equivalent.
+VOLUME_RUNTIME_ATTACH = "volume_runtime_attach"
 AUTH_SIMPLE_KEY = "auth_simple_key"
 # E2B-compatible `mcp` create option served by the in-sandbox mcp-gateway.
 MCP_GATEWAY = "mcp_gateway"
@@ -69,6 +75,7 @@ E2B_CAPABILITIES = frozenset(
         NETWORK_ALLOW_DENY,
         NETWORK_PUBLIC_ACCESS,
         NETWORK_MASK_REQUEST_HOST,
+        NETWORK_PORT_SCOPED,
         MCP_GATEWAY,
     }
 )
@@ -86,6 +93,7 @@ CUBESANDBOX_CAPABILITIES = frozenset(
         NETWORK_PUBLIC_ACCESS,
         NETWORK_MASK_REQUEST_HOST,
         NETWORK_DNS_ALLOW,
+        NETWORK_PORT_SCOPED,
         NETWORK_ALWAYS_DENIED,
         NETWORK_L7_EGRESS,
         NETWORK_NODE_LOCAL,
@@ -95,6 +103,7 @@ CUBESANDBOX_CAPABILITIES = frozenset(
         PLATFORM_LIFECYCLE,
         HOST_MOUNT,
         VOLUME_PLUGIN,
+        VOLUME_RUNTIME_ATTACH,
         AUTH_SIMPLE_KEY,
         NETWORK_L7_CUSTOM_PORT,
         MCP_GATEWAY,

@@ -56,6 +56,9 @@ func (l *local) repairRetainedRootfs(ctx context.Context, sandboxID string) erro
 	if info == nil {
 		return nil
 	}
+	if err := l.resolveDynamicVolumePaths(ctx, info); err != nil {
+		return fmt.Errorf("restart repair rootfs %s: %w", sandboxID, err)
+	}
 	targets, err := retainedRootfsTargets(sandboxID, info.Volumes)
 	if err != nil {
 		return err
@@ -112,6 +115,23 @@ func ext4RepairAccepted(exitCode int) bool {
 // step cancels it with SIGKILL; that attempt stays retryable and the next
 // destroy runs e2fsck -fy again.
 func repairExt4AfterCrash(ctx context.Context, path string) error {
+	return repairExt4(ctx, path, true)
+}
+
+// repairSnapshotRootfs replays the journal of a rootfs cloned from a
+// crash-consistent snapshot before boot. A quiesced capture leaves a clean
+// filesystem, so the call is a no-op there.
+func repairSnapshotRootfs(ctx context.Context, path string) error {
+	started := time.Now()
+	err := repairExt4(ctx, path, false)
+	log.G(ctx).Infof("snapshot rootfs repair %s took %s (err=%v)", path, time.Since(started).Round(time.Millisecond), err)
+	return err
+}
+
+// repairExt4 runs e2fsck until the disk is clean. force=true is the
+// same-host restart policy (full check); force=false replays the journal and
+// only checks the rest if the superblock says the filesystem is dirty.
+func repairExt4(ctx context.Context, path string, force bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -126,6 +146,10 @@ func repairExt4AfterCrash(ctx context.Context, path string) error {
 	if !ext4 {
 		return nil
 	}
+	label := "snapshot repair ext4"
+	if force {
+		label = "restart repair ext4"
+	}
 	var lastCode int
 	var lastOut, lastErr string
 	for pass := 1; pass <= ext4RepairMaxPasses; pass++ {
@@ -133,7 +157,7 @@ func repairExt4AfterCrash(ctx context.Context, path string) error {
 			return fmt.Errorf("e2fsck %s: %w", path, err)
 		}
 		passCtx, cancel := context.WithTimeout(ctx, restartExt4RepairTimeout)
-		stdout, stderr, err := runExt4Fsck(passCtx, []string{"e2fsck", "-fy", path})
+		stdout, stderr, err := runExt4Fsck(passCtx, ext4FsckArgs(path, force))
 		passErr := passCtx.Err()
 		cancel()
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -146,7 +170,7 @@ func repairExt4AfterCrash(ctx context.Context, path string) error {
 		if !ok {
 			return fmt.Errorf("e2fsck %s: %w stdout=%s stderr=%s", path, err, trimFsckOutput(stdout), trimFsckOutput(stderr))
 		}
-		line := fmt.Sprintf("restart repair ext4 %s pass %d/%d exit %d: %s", path, pass, ext4RepairMaxPasses, code, trimFsckOutput(stdout))
+		line := fmt.Sprintf("%s %s pass %d/%d exit %d: %s", label, path, pass, ext4RepairMaxPasses, code, trimFsckOutput(stdout))
 		if code == 0 {
 			log.G(ctx).Infof("%s", line)
 			return nil
@@ -162,6 +186,16 @@ func repairExt4AfterCrash(ctx context.Context, path string) error {
 	}
 	return fmt.Errorf("%w: e2fsck %s still exit %d after %d passes stdout=%s stderr=%s",
 		ErrExt4RepairUnrecoverable, path, lastCode, ext4RepairMaxPasses, trimFsckOutput(lastOut), trimFsckOutput(lastErr))
+}
+
+// ext4FsckArgs keeps the two repair policies in one place so a caller cannot
+// accidentally pick "force" for an on-demand import.
+func ext4FsckArgs(path string, force bool) []string {
+	flags := "-y"
+	if force {
+		flags = "-fy"
+	}
+	return []string{"e2fsck", flags, path}
 }
 
 func ext4FsckExitCode(err error) (int, bool) {

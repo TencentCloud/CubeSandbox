@@ -76,6 +76,10 @@ fi
 #   CUBE_OPS_WAREHOUSE_GITHUB_REPOS / CUBE_OPS_WAREHOUSE_CNB_REPOS
 #   CUBE_OPS_WAREHOUSE_GITHUB_TOKEN / CUBE_OPS_WAREHOUSE_CNB_TOKEN
 
+if [[ -n "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO:-}" ]]; then
+  export CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
+fi
+
 # Shared MySQL (same instance as CubeMaster, database cube_mvp).
 if [[ -n "${DATABASE_URL:-}" ]]; then
   export DATABASE_URL
@@ -95,7 +99,7 @@ if [[ -n "${CUBEMASTER_MIGRATION_SKIP_FINGERPRINT_CHECK:-}" ]]; then
   export CUBEMASTER_MIGRATION_SKIP_FINGERPRINT_CHECK
 fi
 
-# Redis (optional). CubeProxy/LCM use the same derivation (CUBE_EXTERNAL → CUBE_SANDBOX).
+# Redis (optional). CubeProxy uses the same derivation (CUBE_EXTERNAL → CUBE_SANDBOX).
 # CubeOps splits host/port/password (no REDIS_URL) and assembles the connection internally.
 # A preserved REDIS_URL has higher priority inside CubeOps and would bypass
 # REDIS_DB, so managed one-click starts must remove it.

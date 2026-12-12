@@ -14,6 +14,7 @@ type CubeDiskConfig struct {
 	Options     []string     `json:"options,omitempty"`
 
 	VolumeSourceName string `json:"volume_source,omitempty"`
+	NeedResize       bool   `json:"need_resize,omitempty"`
 }
 
 type RateLimiter struct {

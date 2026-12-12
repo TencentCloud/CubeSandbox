@@ -321,6 +321,67 @@ inject 的 `secret` 值在写入任何日志路径前都会被剥除。审计日
 仅记录规则名和 inject 已运行的事实；密钥本身从不离开 lua VM。
 :::
 
+## 应用运行时的 CA 信任
+
+新构建的镜像模板在开启 CA 烘焙时，还会默认设置 `NODE_EXTRA_CA_CERTS`、
+`SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE`、`CURL_CA_BUNDLE` 和 `CARGO_HTTP_CAINFO`。这些变量指向镜像内
+实际包含 CubeEgress 根证书的 PEM bundle。构建器按顺序选择已存在的
+`/etc/ssl/certs/ca-certificates.crt`、
+`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`、
+`/etc/pki/tls/certs/ca-bundle.crt`；没有可用 bundle 时创建第一个路径。
+已有 bundle 中的证书会保留。新建的 bundle 只包含 CubeEgress 根证书，
+不会收集 anchor 目录中的其他证书。将该 bundle 用作替代信任库的客户端，
+可能拒绝由其他根证书签署的直连 HTTPS 连接；如需这些连接，请在镜像的
+PEM bundle 中包含相应根证书。只要 CA 烘焙仍开启，设置
+`with_cube_ca_env=false` 关闭运行时变量也不会禁用 bundle 创建。
+
+应用入口通过容器环境获取这些默认值，不依赖登录 shell 或 `/etc/profile`。
+SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
+镜像显式 ENV 优先于自动默认值，模板 `--env` 又优先于镜像 ENV，显式空值也会
+保留。沙箱创建时的 `envs` 优先于传给 envd 的默认值，SDK 单条命令的环境覆盖
+则优先于这些初始化值。
+
+使用 `cubemastercli template create-from-image --with-cube-ca-env=false ...`
+可保留 CA 烘焙、关闭自动环境变量；CubeAPI `POST /templates` 对应参数为
+`"with_cube_ca_env": false`，Web 控制台提供同一开关。`--with-cube-ca=false`
+（API 参数 `"with_cube_ca": false`）同时关闭 CA 烘焙和自动运行时变量。两个选项
+均默认开启。其他运行时请用模板 `--env` 或创建沙箱时的 `envs` 指向同一 bundle。
+
+模板捕获时，Cubelet 在冻结内存前初始化 envd 默认 CA 变量，只有 `/init`
+成功后才记录摘要。显式注入 envd 时，即使无法检测版本，也要求初始化成功。
+对于自定义镜像，捕获前检查服务是否运行，捕获后只收集一次二进制版本。
+预装 envd 不代表模板命令必须启动其服务：自定义服务不可达或拒绝初始化时，
+不记录成功摘要，仍允许构建模板。此时也不发布可选的 envd 版本能力标记，
+避免自动 CA 默认值让普通命令沙箱强制调用 `/init`；显式设置沙箱 `envs`
+仍要求初始化。二进制存在不代表服务就绪，显式注入 envd 时仍要求初始化成功。
+若希望异步启动的自定义服务在捕获前完成初始化，请配置模板就绪探针。
+没有 envd 的镜像不会新增强制 envd 依赖。
+
+完整运行时内存快照保留已初始化环境的摘要，并继承源沙箱显式设置的环境变量；
+文件系统快照不保存摘要。恢复匹配的内存状态时跳过 `/init`，旧快照缺少摘要或
+沙箱 `envs` 有变化时仍初始化。sealed-S3 目录在 Cubelet 重启后从对象名重建时
+无法恢复摘要，因此回退到有超时预算的创建时初始化。
+
+**先升级 Cubelet**，因为 6 秒初始化预算和回滚修复都在 Cubelet 中。
+旧 Cubelet 仍使用 `150ms x 3`（约 500ms）预算，仅升级 CubeMaster 仍可能出现
+`130497`。然后升级 CubeMaster，使其传递可信 CA 默认值，也覆盖已注入 envd
+但版本探测不可用的情况。最后重建模板，记录摘要以启用内存恢复时跳过初始化的路径。
+
+暂停恢复保留已有 envd 状态，不重复 `/init`；显式改变变量时仍初始化。
+`rootfs_only`、`fs-only` 冷启动和容器重启不会恢复 envd 内存，因此必须重新初始化。
+初始化总预算为 6 秒，每次最多 2 秒、重试间隔 100ms，并受调用方更早的截止时间限制。
+失败走正常创建回滚，保留暂停/重启所需状态。显式空值仍具有覆盖语义。
+调用方传入的内部 CA annotation 会在合并可信模板默认值之前清除；需要覆盖变量时，
+应使用公开的沙箱 `envs` 字段。
+
+已有模板和正在运行的沙箱不会被修改。CubeTemplateCenter 与 CubeMaster 应一起升级：
+构建器记录验证过的 bundle 路径，主控生成模板配置时使用该路径。只要烘焙 CA
+（包括 `with_cube_ca_env=false`），新构建都使用独立的制品指纹，避免复用缺少
+该路径的旧 rootfs 缓存；后续复用和 redo 保留已记录的路径。
+
+证书链及主机名校验保持开启。自定义 TLS 上下文、证书固定、不读取这些变量的客户端
+以及 Java truststore 仍可能需要应用专属配置。
+
 ## 不经过代理的路径
 
 少数情形不走 CubeEgress，需要清楚边界：

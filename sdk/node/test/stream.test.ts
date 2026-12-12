@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Tencent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { Execution } from "../src/models.js";
 import { parseLine, parseNdjsonStream } from "../src/stream.js";
@@ -176,5 +176,79 @@ describe("parseNdjsonStream", () => {
     chunks.push("\n");
     await parseNdjsonStream(streamFromChunks(chunks), ex);
     expect(ex.text).toBe(big);
+  });
+
+  function streamWithCancelSpy(
+    chunks: string[],
+    close: boolean,
+  ): { body: ReadableStream<Uint8Array>; cancel: ReturnType<typeof vi.fn> } {
+    const encoder = new TextEncoder();
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) {
+          controller.enqueue(encoder.encode(chunk));
+        }
+        if (close) {
+          controller.close();
+        }
+      },
+      cancel,
+    });
+    return { body, cancel };
+  }
+
+  it("reaches EOF normally with the reader released", async () => {
+    const { body } = streamWithCancelSpy(['{"type":"stdout","text":"a\\n"}\n'], true);
+    const ex = new Execution();
+    await parseNdjsonStream(body, ex);
+    expect(ex.logs.stdout).toEqual(["a\n"]);
+    // cancel() runs unconditionally in finally; on a closed stream the platform
+    // makes it a no-op, so the underlying source's cancel is never invoked.
+    expect(body.locked).toBe(false);
+  });
+
+  it.each(["stdout", "stderr", "result", "error"] as const)(
+    "cancels the stream and rethrows the original error when on%s callback throws",
+    async (type) => {
+      const line = {
+        stdout: '{"type":"stdout","text":"a\\n"}\n',
+        stderr: '{"type":"stderr","text":"a\\n"}\n',
+        result: '{"type":"result","text":"1","is_main_result":true}\n',
+        error: '{"type":"error","name":"E","value":"v","traceback":[]}\n',
+      }[type];
+      const { body, cancel } = streamWithCancelSpy([line], false);
+      const error = new Error("callback failed");
+      const callback = () => {
+        throw error;
+      };
+      const callbacks = {
+        onStdout: callback,
+        onStderr: callback,
+        onResult: callback,
+        onError: callback,
+      };
+
+      await expect(parseNdjsonStream(body, new Execution(), callbacks)).rejects.toBe(error);
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(body.locked).toBe(false);
+    },
+  );
+
+  it("a cancel rejection does not mask the original callback error", async () => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"type":"stdout","text":"a\\n"}\n'));
+      },
+      cancel: () => Promise.reject(new Error("cancel boom")),
+    });
+    const error = new Error("callback failed");
+    const onStdout = () => {
+      throw error;
+    };
+
+    await expect(parseNdjsonStream(body, new Execution(), { onStdout })).rejects.toBe(error);
+    expect(body.locked).toBe(false);
   });
 });

@@ -65,10 +65,18 @@ type portmapTestEnv struct {
 
 func loadPortmapTestEnv(t *testing.T) *portmapTestEnv {
 	t.Helper()
+	return loadPortmapTestEnvWithEgressIfindex(t, 0)
+}
+
+func loadPortmapTestEnvWithEgressIfindex(t *testing.T, ifindex uint32) *portmapTestEnv {
+	t.Helper()
 
 	spec, err := loadPortmap()
 	if err != nil {
 		t.Fatalf("load portmap test spec: %v", err)
+	}
+	if err := spec.Variables[globalNameEgressIfindex].Set(ifindex); err != nil {
+		t.Fatalf("set egress ifindex: %v", err)
 	}
 	allowSpec := spec.Maps["allow_out_v3"]
 	denySpec := spec.Maps["deny_out"]
@@ -615,6 +623,27 @@ func TestHairpinEstablishedFlowKeepsSession(t *testing.T) {
 	}
 	if sess.PacketClass != packetClassHairpin {
 		t.Fatalf("session packet_class=%d, want HAIRPIN_PACKET (%d)", sess.PacketClass, packetClassHairpin)
+	}
+}
+
+func TestEstablishedSNATRedirectsToCurrentIfindex(t *testing.T) {
+	const newIfindex = uint32(3)
+	const destPort = uint16(8080)
+	env := loadPortmapTestEnvWithEgressIfindex(t, newIfindex)
+	env.setMvmMeta(t, 7, hairpinVmAIP)
+	env.setSnatIPs(t, hairpinNodeIP, hairpinSnatPort)
+	syn := buildTCPPacket(hairpinInnerIP, hairpinExternalIP, hairpinClientPort, destPort, 1000, 0, tcpFlagSYN)
+	if ret, _, _ := env.runFromCube(t, syn); ret != tcActRedirectRet {
+		t.Fatalf("SYN returned %d, want TC_ACT_REDIRECT", ret)
+	}
+	sess, ok := env.egressSession(t, hairpinVmAIP, hairpinExternalIP, hairpinClientPort, destPort, 7)
+	if !ok || sess.NodeIfindex != hairpinNodeIfindex {
+		t.Fatalf("expected SNAT session with the old ifindex, got %+v (found=%v)", sess, ok)
+	}
+	ack := buildTCPPacket(hairpinInnerIP, hairpinExternalIP, hairpinClientPort, destPort, 1001, 6001, tcpFlagACK)
+	ret, out, redirect := env.runFromCube(t, ack)
+	if ret != tcActRedirectRet || redirect.Ifindex != newIfindex || out.sport != hairpinSnatPort {
+		t.Fatalf("established flow: result=%d redirect=%+v source port=%d", ret, redirect, out.sport)
 	}
 }
 

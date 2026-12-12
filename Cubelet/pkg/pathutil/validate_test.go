@@ -25,8 +25,18 @@ func TestValidateSafeID(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:    "valid_id_with_single_dot",
+			id:      "valid.id",
+			wantErr: false,
+		},
+		{
 			name:    "empty_id",
 			id:      "",
+			wantErr: true,
+		},
+		{
+			name:    "single_dot_id",
+			id:      ".",
 			wantErr: true,
 		},
 		{

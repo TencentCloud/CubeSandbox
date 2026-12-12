@@ -14,7 +14,7 @@ use containerd_shim::event::Event;
 use containerd_shim::protos::events::task::TaskOOM;
 use containerd_shim::protos::protobuf::MessageDyn;
 use containerd_shim::{Error, Result};
-use cube_hypervisor::config::RestoreConfig;
+use cube_hypervisor::config::{BackendFsConfig, RestoreConfig};
 use cube_hypervisor::vm_config::{DeviceConfig, FsConfig, IvshmemConfig};
 use cube_hypervisor::{SnapshotType, VmRemoveDeviceData};
 use oci_spec::runtime::{LinuxResources, Process, Spec};
@@ -34,12 +34,8 @@ use super::snapshot_mode::{
     ERR_THAW_FAILED,
 };
 use crate::capabilities;
-use crate::common::types::PropagationMount;
-use crate::common::utils::{self, AsyncUtils, CPath, Utils};
-use crate::common::{
-    CResult, ANNO_PROPAGATION_MNTS, CUBE_BIND_SHARE_GUEST_BASE_DIR, CUBE_BIND_SHARE_TYPE,
-    GUEST_VIRTIOFS_MNT_PATH_DEPRECATED,
-};
+use crate::common::utils::{self, AsyncUtils, Utils};
+use crate::common::{CResult, GUEST_VIRTIOFS_MNT_PATH_DEPRECATED};
 use crate::container::container_mgr::ContainerInfo;
 use crate::container::{exec::Tty, Container, GUEST_DEV_SHM};
 use crate::guest_trace::TracePuller;
@@ -142,6 +138,13 @@ impl SnapshotFreezeState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingRootfsResize {
+    guest_mount_point: String,
+    host_path: String,
+    expected_device_size_bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct SandBox {
     id: String,
@@ -168,6 +171,26 @@ pub struct SandBox {
     tx_oom_exited: Option<Sender<()>>,
     oom_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     trace_puller: Arc<Mutex<Option<TracePuller>>>,
+    pending_rootfs_resizes: Vec<PendingRootfsResize>,
+}
+
+/// Absolute container path that stays below `/`. `.` and repeated slashes
+/// are ignored. Any `..` is rejected instead of being resolved.
+fn valid_container_mount_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.contains('\0') {
+        return false;
+    }
+    let mut saw = false;
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return false;
+        }
+        saw = true;
+    }
+    saw
 }
 
 impl SandBox {
@@ -211,6 +234,7 @@ impl SandBox {
             tx_oom_exited: None,
             oom_handle: None,
             trace_puller: Arc::new(Mutex::new(None)),
+            pending_rootfs_resizes: Vec::new(),
         }
     }
 
@@ -477,8 +501,9 @@ impl SandBox {
         }
         // Pause / FromSnap: keep virtiofs devices (restore_virtiofs_configs)
         // but do not ask the agent to remount — guest mountpoints are already live.
+        // Every other start, including template build and restart, mounts here.
         let skip_virtiofs_guest_mount = self.app_snapshot_restore() && self.guest_mount_restore();
-        if !self.app_snapshot_create() && !skip_virtiofs_guest_mount {
+        if !skip_virtiofs_guest_mount {
             for fs in self.conf.virtiofs.iter() {
                 debugf!(self.log, "add virtiofs: {:?}", fs.id.clone());
                 let mut virtiofs = agent::Storage {
@@ -488,13 +513,7 @@ impl SandBox {
                     options: vec![].into(),
                     ..Default::default()
                 };
-                if fs.propagation_mount_name.is_empty() {
-                    virtiofs.mount_point = Utils::virtiofs_guest_base(fs.id.clone());
-                } else {
-                    let mut cp = CPath::new(CUBE_BIND_SHARE_GUEST_BASE_DIR);
-                    cp.join(fs.propagation_mount_name.as_str());
-                    virtiofs.mount_point = cp.to_str().unwrap_or_default().to_string();
-                }
+                virtiofs.mount_point = Utils::virtiofs_guest_base(fs.id.clone());
                 storages.push(virtiofs);
             }
         } else if skip_virtiofs_guest_mount {
@@ -502,21 +521,6 @@ impl SandBox {
                 self.log,
                 "memory restore: skip virtio-fs storages for agent (guest mounts kept)"
             );
-        }
-
-        let anno = self.spec.annotations().as_ref().unwrap();
-        if let Some(mounts_str) = anno.get(ANNO_PROPAGATION_MNTS) {
-            let mounts = Utils::anno_to_obj::<Vec<PropagationMount>>(mounts_str)?;
-            for mnt in mounts {
-                let mut mpath = CPath::new(CUBE_BIND_SHARE_GUEST_BASE_DIR);
-                mpath.join(mnt.name.as_str());
-                let s = agent::Storage {
-                    driver: CUBE_BIND_SHARE_TYPE.to_string(),
-                    mount_point: mpath.to_str().unwrap_or_default().to_string(),
-                    ..Default::default()
-                };
-                storages.push(s);
-            }
         }
 
         let shm = agent::Storage {
@@ -713,6 +717,10 @@ impl SandBox {
 
         if snapshot && self.conf.vm_res.needs_resize() {
             self.apply_post_restore_resize().await?;
+        }
+
+        if !self.pending_rootfs_resizes.is_empty() {
+            self.apply_post_restore_rootfs_resize().await?;
         }
 
         if !self.conf.app_snapshot_create {
@@ -970,19 +978,24 @@ impl SandBox {
         // Add externally passed pmem
         vc.add_pmems(&self.conf.pmem);
 
-        // Check if extra kernel parameters conflict with existing ones
+        // Fill derived guest cmdline params before conflict checking.
         if !self.conf.extra_kernel_params.is_empty() {
-            let conflicts = vc.check_cmdline_conflicts(&self.conf.extra_kernel_params);
+            let extra_kernel_params = super::kernel_cmdline::fill_damon_monitor_region(
+                &self.conf.extra_kernel_params,
+                self.conf.vm_res.memory << 20, // MiB -> bytes
+            )
+            .map_err(|e| format!("invalid kernel cmdline append: {e}"))?;
+
+            let conflicts = vc.check_cmdline_conflicts(&extra_kernel_params);
             if !conflicts.is_empty() {
                 return Err(format!(
                     "kernel parameter conflicts detected, cannot create container: {}",
                     conflicts.join("; ")
                 ));
             }
-        }
-
-        for param in self.conf.extra_kernel_params.iter() {
-            vc.add_cmdline(param.clone());
+            for param in extra_kernel_params {
+                vc.add_cmdline(param);
+            }
         }
 
         Ok(vc)
@@ -1103,6 +1116,7 @@ impl SandBox {
     }
 
     async fn boot_vm(&mut self, trace: &Trace) -> CResult<()> {
+        let pending = self.collect_cold_boot_rootfs_resizes()?;
         let config = trace
             .start(telemetry::SPAN_PREPARE_RESOURCE)
             .run(self.prepare_resource())
@@ -1120,6 +1134,7 @@ impl SandBox {
         }
         self.conf.vm_res.snap_cpu = self.conf.vm_res.cpu;
         self.conf.vm_res.snap_memory = self.conf.vm_res.memory;
+        self.pending_rootfs_resizes = pending;
         Ok(())
     }
 
@@ -1142,8 +1157,9 @@ impl SandBox {
     }
 
     async fn restore_vm(&mut self, trace: &Trace) -> CResult<()> {
+        self.pending_rootfs_resizes.clear();
         let stage = trace.start(telemetry::SPAN_PREPARE_SNAPSHOT);
-        let (align_pmem, config) = stage
+        let (align_pmem, config, pending_resizes) = stage
             .run(async {
                 // Ensure the sandbox-specific ivshmem shm file exists when enabled by template annotation.
                 let enable_ivshmem = self.is_ivshmem_enabled();
@@ -1172,9 +1188,12 @@ impl SandBox {
                 ss_req.set_pmems(&align_pmem);
 
                 //ss_file must be treated as a self object.
-                ss_file
-                    .eq(&ss_req)
+                let resizable_disks: Vec<bool> =
+                    self.conf.disk.iter().map(|d| d.need_resize).collect();
+                let resized_indices = ss_file
+                    .eq_for_restore(&ss_req, &resizable_disks)
                     .map_err(|e| format!("snapshot metadata not match:{}", e))?;
+                let pending_resizes = self.collect_pending_rootfs_resizes(&resized_indices)?;
 
                 let snapshot =
                     Utils::get_snapshot_dir(self.conf.snapshot_base.as_str(), snap_cpu, snap_mem);
@@ -1210,15 +1229,46 @@ impl SandBox {
                     ..Default::default()
                 };
 
-                Ok::<_, String>((align_pmem, config))
+                Ok::<_, String>((align_pmem, config, pending_resizes))
             })
             .await?;
 
+        let add_missing_virtiofs = !self.guest_mount_restore();
+        let fs_configs = Utils::restore_virtiofs_configs(&self.conf.virtiofs);
+        self.pending_rootfs_resizes = pending_resizes;
         let ch = self.ch.as_mut().unwrap().lock().await;
         trace
             .start(telemetry::SPAN_RESTORE_VM)
             .run(ch.restore_vm(config))
             .await?;
+
+        // Restore only reconnects the backends of virtiofs devices that
+        // already exist in the snapshot; it never creates new ones. A guest
+        // restored from a template therefore has none of this sandbox's
+        // devices, so hot-add them (the guest enumerates them via ACPI)
+        // before the agent mounts them by tag. Pause resume and FromSnap
+        // keep the devices from their own snapshot and skip this.
+        if add_missing_virtiofs {
+            let mut added = Vec::new();
+            for fs_config in fs_configs {
+                let id = fs_config.id.clone().unwrap_or_default();
+                match ch.add_fs(fs_config).await {
+                    Ok(bdf) => added.push((id, bdf)),
+                    Err(e) if e.contains("IdentifierNotUnique") || e.contains("not unique") => {
+                        debugf!(self.log, "virtiofs already in restored vm:{}", id);
+                    }
+                    Err(e) => {
+                        return Err(format!("add virtiofs {} after restore failed:{}", id, e));
+                    }
+                }
+            }
+            drop(ch);
+            for (id, bdf) in added {
+                if let Some(fs) = self.conf.virtiofs.iter_mut().find(|fs| fs.id == id) {
+                    fs.pci_bdf = bdf;
+                }
+            }
+        }
         /*
         let ev = ch
             .wait_notify(Duration::from_nanos(self.ctx.timeout_nano as u64))
@@ -1265,8 +1315,48 @@ impl SandBox {
             self.app_snapshot_create(),
         )?;
         c.create_container(trace).await?;
+        // One place for every start that does not already have the mounts in
+        // guest memory: pause/resume and FromSnap return before any RPC.
+        // On a template restore the agent keeps the snapshot container id and
+        // does not register the new task id, so mount into the guest id.
+        self.mount_configured_virtiofs(c.guest_id()).await?;
         containers.insert(id, c);
 
+        Ok(())
+    }
+
+    /// Bind each `cube.virtiofs` mount into the container. Devices were created
+    /// with the VM; this only performs the guest mount and open_tree.
+    async fn mount_configured_virtiofs(&self, container_id: &str) -> CResult<()> {
+        if self.guest_mount_restore() {
+            return Ok(());
+        }
+        let Some(client) = self.client.as_ref() else {
+            if self.conf.virtiofs.iter().any(|fs| !fs.mounts.is_empty()) {
+                return Err("agent client is None".to_string());
+            }
+            return Ok(());
+        };
+        let agent_client = client.lock().await.clone();
+        for fs in &self.conf.virtiofs {
+            for m in &fs.mounts {
+                let req = agent::MountVirtioFsRequest {
+                    container_id: container_id.to_string(),
+                    tag: fs.id.clone(),
+                    mount_point: m.container_path.clone(),
+                    read_only: m.read_only,
+                    pci_addr: fs.pci_bdf.clone(),
+                    ..Default::default()
+                };
+                let ctx = context::with_timeout(5 * 1000 * 1000 * 1000);
+                agent_client.mount_virtio_fs(ctx, &req).await.map_err(|e| {
+                    format!(
+                        "mount virtiofs {} at {} failed:{}",
+                        fs.id, m.container_path, e
+                    )
+                })?;
+            }
+        }
         Ok(())
     }
 
@@ -1546,6 +1636,212 @@ impl SandBox {
         }
 
         Ok(())
+    }
+
+    /// Hot-add a virtiofs share to the running sandbox and mount it into a
+    /// container. Entry point of the shim extension service
+    /// (see protoc/protos/shim_ext.proto).
+    ///
+    /// Callers serialize against VM lifecycle transitions (`PauseToSnapshot`,
+    /// `SnapshotCapture`, `RollbackSnapshot`, `Shutdown`) and concurrent
+    /// hotplug calls via `TaskService::lifecycle_lock`, so `sandbox` is only
+    /// locked for brief in-memory reads/updates and never held across VMM or
+    /// guest agent RPCs (keeping `state`, `stats`, `exec`, `wait`, etc. free).
+    pub async fn hotplug_virtiofs(
+        sandbox: &Arc<Mutex<Self>>,
+        req: &protoc::shim_ext::HotplugVirtioFsRequest,
+    ) -> CResult<String> {
+        let tag = match super::virtiofs_tag::resolve_virtiofs_tag(req.tag.trim()) {
+            Ok(tag) => tag,
+            Err(e) => {
+                return Err(capabilities::coded_hotplug(
+                    capabilities::ERR_HOTPLUG_INVALID_ARGUMENT,
+                    e,
+                ))
+            }
+        };
+        if req.shared_dir.trim().is_empty() {
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_INVALID_ARGUMENT,
+                "shared_dir is empty",
+            ));
+        }
+        if !valid_container_mount_path(&req.mount_path) {
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_INVALID_ARGUMENT,
+                format!(
+                    "mount_path must be an absolute path below /: {:?}",
+                    req.mount_path
+                ),
+            ));
+        }
+
+        // Short critical section #1: check sandbox state and existing virtiofs
+        // table, then clone the VMM/agent handles and drop `sandbox` before I/O.
+        let (existing_bdf, ch, client, log) = {
+            let sb = sandbox.lock().await;
+            let existing_bdf = sb
+                .check_hotplug_virtiofs_ready(&tag, &req.shared_dir, req.read_only)
+                .await?;
+            let ch = sb
+                .ch
+                .as_ref()
+                .ok_or_else(|| {
+                    capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_UNAVAILABLE,
+                        "hypervisor is None",
+                    )
+                })?
+                .clone();
+            let client = sb
+                .client
+                .as_ref()
+                .ok_or_else(|| {
+                    capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_UNAVAILABLE,
+                        "agent client is None",
+                    )
+                })?
+                .clone();
+            (existing_bdf, ch, client, sb.log.clone())
+        };
+
+        // Hot-add the PCI device outside `sandbox` lock unless a previous call
+        // already registered `tag`. A device created by this call is removed
+        // again if the guest mount fails. A reused device is left in place.
+        let added_now = existing_bdf.is_none();
+        let pci_addr = match existing_bdf {
+            Some(bdf) => bdf,
+            None => {
+                let backend = BackendFsConfig {
+                    shared_dir: req.shared_dir.clone(),
+                    read_only: req.read_only,
+                    ..Default::default()
+                };
+                let fs_config = FsConfig {
+                    id: Some(tag.clone()),
+                    tag: tag.clone(),
+                    num_queues: 1,
+                    queue_size: 1024,
+                    backendfs_config: Some(backend.clone()),
+                    ..Default::default()
+                };
+                let bdf = ch.lock().await.add_fs(fs_config).await.map_err(|e| {
+                    capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_DEVICE_FAILED,
+                        format!("hot-add virtiofs {} failed:{}", tag, e),
+                    )
+                })?;
+
+                // Short critical section #2: remember the device in this process
+                // so a pause or snapshot taken before the shim exits still
+                // sees it. The annotation is not updated. The next shim
+                // rebuilds the list from `cube.virtiofs.volumes`.
+                {
+                    let mut sb = sandbox.lock().await;
+                    sb.conf.virtiofs.push(config::VirtioFs {
+                        id: tag.clone(),
+                        pci_bdf: bdf.clone(),
+                        backendfs_config: Some(backend),
+                        mounts: Vec::new(),
+                        ..Default::default()
+                    });
+                }
+                infof!(
+                    log,
+                    "virtiofs hot-added tag:{} bdf:{} dir:{}",
+                    tag,
+                    bdf,
+                    req.shared_dir
+                );
+                bdf
+            }
+        };
+
+        // Clone `AgentServiceClient` and release `client` mutex immediately so
+        // concurrent `stats` / `exec` / `wait` RPCs are not blocked either.
+        let agent_client = client.lock().await.clone();
+        let agent_req = agent::MountVirtioFsRequest {
+            container_id: req.container_id.clone(),
+            tag: tag.clone(),
+            mount_point: req.mount_path.clone(),
+            read_only: req.read_only,
+            pci_addr,
+            ..Default::default()
+        };
+        let ctx = context::with_timeout(25 * 1000 * 1000 * 1000);
+        if let Err(e) = agent_client.mount_virtio_fs(ctx, &agent_req).await {
+            if added_now {
+                {
+                    let mut sb = sandbox.lock().await;
+                    sb.conf.virtiofs.retain(|fs| fs.id != tag);
+                }
+                if let Err(remove_err) = ch.lock().await.remove_device(&tag).await {
+                    errf!(
+                        log,
+                        "roll back hot-added virtiofs {} failed:{}",
+                        tag,
+                        remove_err
+                    );
+                }
+            }
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_MOUNT_FAILED,
+                format!("agent mount virtiofs {} failed:{}", tag, e),
+            ));
+        }
+
+        Ok(Utils::virtiofs_guest_base(tag))
+    }
+
+    async fn check_hotplug_virtiofs_ready(
+        &self,
+        tag: &str,
+        shared_dir: &str,
+        read_only: bool,
+    ) -> CResult<Option<String>> {
+        if !self.inited || !self.normal().await {
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_NOT_RUNNING,
+                "sandbox not running",
+            ));
+        }
+        if self.snapshot_is_frozen().await {
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_FROZEN,
+                "sandbox is frozen for snapshot",
+            ));
+        }
+        let existing = self.conf.virtiofs.iter().find(|fs| fs.id == tag).map(|fs| {
+            let (dir, backend_ro) = fs
+                .backendfs_config
+                .as_ref()
+                .map(|c| (c.shared_dir.as_str(), c.read_only))
+                .unwrap_or(("", false));
+            (dir, backend_ro, fs.pci_bdf.clone())
+        });
+        match existing {
+            Some((dir, backend_ro, bdf)) if dir == shared_dir => {
+                if backend_ro && !read_only {
+                    return Err(capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_CONFLICT,
+                        format!(
+                            "virtiofs tag {} is shared read-only on host, cannot mount read-write",
+                            tag
+                        ),
+                    ));
+                }
+                Ok(Some(bdf))
+            }
+            Some((dir, _, _)) => Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_CONFLICT,
+                format!(
+                    "virtiofs tag {} already shares {:?}, cannot re-share {:?}",
+                    tag, dir, shared_dir
+                ),
+            )),
+            None => Ok(None),
+        }
     }
 
     async fn add_device(&mut self) -> CResult<()> {
@@ -2102,6 +2398,110 @@ impl SandBox {
         Ok(())
     }
 
+    fn collect_pending_rootfs_resizes(
+        &self,
+        resized_indices: &[usize],
+    ) -> CResult<Vec<PendingRootfsResize>> {
+        let mut pending = Vec::new();
+        for &i in resized_indices {
+            let Some(d) = self.conf.disk.get(i) else {
+                continue;
+            };
+            let actual = host_disk_size_bytes(&d.path)?;
+            // Align down to 512-byte virtio-blk sector boundary to match hypervisor Block::new.
+            let expected = actual & !511u64;
+            pending.push(PendingRootfsResize {
+                guest_mount_point: Disk::guest_mount_point(i as u32),
+                host_path: d.path.clone(),
+                expected_device_size_bytes: expected,
+            });
+        }
+        Ok(pending)
+    }
+
+    /// On cold boot (e.g. evacuation rootfs-only rebuild), collect only disks
+    /// explicitly marked `need_resize` by Cubelet instead of scanning disk 0 blindly.
+    fn collect_cold_boot_rootfs_resizes(&self) -> CResult<Vec<PendingRootfsResize>> {
+        let mut pending = Vec::new();
+        for (i, d) in self.conf.disk.iter().enumerate() {
+            if !d.need_resize {
+                continue;
+            }
+            if d.fs_type != "ext4" {
+                return Err(format!(
+                    "online rootfs resize is only supported on ext4 disks, got {} for {}",
+                    d.fs_type, d.path
+                ));
+            }
+            let actual = host_disk_size_bytes(&d.path)? & !511u64;
+            pending.push(PendingRootfsResize {
+                guest_mount_point: Disk::guest_mount_point(i as u32),
+                host_path: d.path.clone(),
+                expected_device_size_bytes: actual,
+            });
+        }
+        Ok(pending)
+    }
+
+    async fn apply_post_restore_rootfs_resize(&mut self) -> CResult<()> {
+        let pending = std::mem::take(&mut self.pending_rootfs_resizes);
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| "client is None in apply_post_restore_rootfs_resize".to_string())?
+            .lock()
+            .await
+            .clone();
+
+        let details_req = agent::GuestDetailsRequest::default();
+        let mut probe_ctx = self.ctx.clone();
+        probe_ctx.timeout_nano = 15 * 1000 * 1000 * 1000;
+        let details = client
+            .get_guest_details(probe_ctx, &details_req)
+            .await
+            .map_err(|e| format!("probe guest rootfs resize capability failed: {e}"))?;
+        if !details.support_rootfs_resize {
+            return Err(
+                "guest agent does not support online rootfs resize (upgrade cube-agent)".into(),
+            );
+        }
+
+        for item in pending {
+            infof!(
+                self.log,
+                "post-restore online rootfs resize: mount={}, host={}, expected_bytes={}",
+                item.guest_mount_point,
+                item.host_path,
+                item.expected_device_size_bytes
+            );
+            let mut ctx = self.ctx.clone();
+            // Sit above cube-agent's internal 60s FSRESIZE_TIMEOUT so agent-side
+            // timeout/error diagnostics surface before the ttrpc client gives up.
+            ctx.timeout_nano = 70 * 1000 * 1000 * 1000;
+            let req = agent::ResizeRootfsRequest {
+                mount_point: item.guest_mount_point.clone(),
+                expected_device_size_bytes: item.expected_device_size_bytes,
+                ..Default::default()
+            };
+            let resp = client.resize_rootfs(ctx, &req).await.map_err(|e| {
+                format!(
+                    "online rootfs resize failed on {}: {e}",
+                    item.guest_mount_point
+                )
+            })?;
+            infof!(
+                self.log,
+                "post-restore online rootfs resize done: mount={}, device_bytes={}, fs_bytes={}, blocks={}*{}",
+                item.guest_mount_point,
+                resp.device_size_bytes,
+                resp.filesystem_size_bytes,
+                resp.block_count,
+                resp.block_size_bytes
+            );
+        }
+        Ok(())
+    }
+
     async fn store_pause_snapshot_metadata(&self, spec_dir: &str) -> CResult<()> {
         let mut snap_info = SnapshotInfo::new_with_limits(
             self.conf.vm_res.cpu,
@@ -2361,8 +2761,21 @@ fn normalize_dns_for_agent(entry: &str) -> CResult<String> {
     Ok(format!("nameserver {}", ip))
 }
 
+fn host_disk_size_bytes(path: &str) -> CResult<u64> {
+    use std::io::{Seek, SeekFrom};
+
+    // Use lseek(SEEK_END) instead of BLKGETSIZE64 ioctl: it works uniformly for
+    // regular files and block devices (e.g. cubestor NVMe/NBD) and is permitted
+    // by the in-process hypervisor seccomp filter.
+    let mut file =
+        stdfs::File::open(path).map_err(|e| format!("open host rootfs disk {path} failed: {e}"))?;
+    file.seek(SeekFrom::End(0))
+        .map_err(|e| format!("seek host rootfs disk {path} failed: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::capabilities;
     use nix::sys::socket::{socketpair, AddressFamily, SockFlag, SockType};
     use oci_spec::runtime::SpecBuilder;
     use opentelemetry::trace::Status;
@@ -2725,6 +3138,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prepare_resource_derives_damon_monitor_region() {
+        let log = Log::default();
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let mut sb = SandBox::new("ut".to_string(), log, false, tx);
+        sb.conf.kernel = "ut_kernel".to_string();
+        sb.conf.vm_res.cpu = 2;
+        sb.conf.vm_res.memory = 4096;
+        sb.conf.product = PRODUCT_CUBEBOX.to_string();
+        sb.conf.extra_kernel_params = vec!["damon_reclaim.enabled=Y".to_string()];
+
+        let vm_config = sb.prepare_resource().await.unwrap();
+        let (want_start, want_end) =
+            crate::sandbox::kernel_cmdline::damon_monitor_region(4096u64 << 20).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!((want_start, want_end), (4096, 5368709120));
+
+        assert!(vm_config
+            .cmdlines
+            .contains(&"damon_reclaim.enabled=Y".to_string()));
+        assert!(vm_config
+            .cmdlines
+            .contains(&format!("damon_reclaim.monitor_region_start={want_start}")));
+        assert!(vm_config
+            .cmdlines
+            .contains(&format!("damon_reclaim.monitor_region_end={want_end}")));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_resource_preserves_explicit_damon_monitor_region() {
+        let log = Log::default();
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let mut sb = SandBox::new("ut".to_string(), log, false, tx);
+        sb.conf.kernel = "ut_kernel".to_string();
+        sb.conf.vm_res.cpu = 2;
+        sb.conf.vm_res.memory = 4096;
+        sb.conf.product = PRODUCT_CUBEBOX.to_string();
+        sb.conf.extra_kernel_params = vec![
+            "damon_reclaim.enabled=Y".to_string(),
+            "damon_reclaim.monitor_region_start=1048576".to_string(),
+            "damon_reclaim.monitor_region_end=2097152".to_string(),
+        ];
+
+        let vm_config = sb.prepare_resource().await.unwrap();
+        let start_entries: Vec<_> = vm_config
+            .cmdlines
+            .iter()
+            .filter(|c| c.starts_with("damon_reclaim.monitor_region_start="))
+            .collect();
+        let end_entries: Vec<_> = vm_config
+            .cmdlines
+            .iter()
+            .filter(|c| c.starts_with("damon_reclaim.monitor_region_end="))
+            .collect();
+        assert_eq!(
+            start_entries,
+            vec!["damon_reclaim.monitor_region_start=1048576"]
+        );
+        assert_eq!(
+            end_entries,
+            vec!["damon_reclaim.monitor_region_end=2097152"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_resource_rejects_partial_damon_monitor_region() {
+        let log = Log::default();
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let mut sb = SandBox::new("ut".to_string(), log, false, tx);
+        sb.conf.kernel = "ut_kernel".to_string();
+        sb.conf.vm_res.cpu = 2;
+        sb.conf.vm_res.memory = 4096;
+        sb.conf.product = PRODUCT_CUBEBOX.to_string();
+        sb.conf.extra_kernel_params = vec![
+            "damon_reclaim.enabled=Y".to_string(),
+            "damon_reclaim.monitor_region_start=4096".to_string(),
+        ];
+
+        let err = sb.prepare_resource().await.unwrap_err();
+        assert!(err.contains("must be set together"), "{err}");
+    }
+
+    #[tokio::test]
     async fn test_prepare_resource_legacy_cgroup_mode_skips_unified_hierarchy() {
         let log = Log::default();
         let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
@@ -2836,7 +3331,6 @@ mod tests {
         sb.conf.app_snapshot_restore = true;
         sb.conf.virtiofs = vec![config::VirtioFs {
             id: "virtio_rw".to_string(),
-            propagation_mount_name: "virtio_rw".to_string(),
             ..Default::default()
         }];
         sb
@@ -2894,5 +3388,166 @@ mod tests {
         assert!(
             virtiofs_sources(&from_tpl.get_storages().unwrap()).contains(&"virtio_rw".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn hotplug_virtiofs_rejects_invalid_requests() {
+        let sb = Arc::new(Mutex::new(new_ut_sandbox()));
+        let base = protoc::shim_ext::HotplugVirtioFsRequest {
+            tag: "vol1".to_string(),
+            shared_dir: "/data/vol1".to_string(),
+            mount_path: "/data".to_string(),
+            ..Default::default()
+        };
+
+        let mut req = base.clone();
+        req.tag = "a/b".to_string();
+        let err = SandBox::hotplug_virtiofs(&sb, &req).await.unwrap_err();
+        assert!(
+            err.starts_with(capabilities::ERR_HOTPLUG_INVALID_ARGUMENT),
+            "{err}"
+        );
+        assert!(err.contains("tag"));
+
+        let mut req = base.clone();
+        req.shared_dir = String::new();
+        assert!(SandBox::hotplug_virtiofs(&sb, &req)
+            .await
+            .unwrap_err()
+            .contains("shared_dir"));
+
+        let mut req = base.clone();
+        req.mount_path = "relative".to_string();
+        assert!(SandBox::hotplug_virtiofs(&sb, &req)
+            .await
+            .unwrap_err()
+            .contains("mount_path"));
+
+        for tag in ["..", ".", "vol\0", "vol 1"] {
+            let mut req = base.clone();
+            req.tag = tag.to_string();
+            assert!(
+                SandBox::hotplug_virtiofs(&sb, &req)
+                    .await
+                    .unwrap_err()
+                    .contains("tag"),
+                "{}",
+                tag
+            );
+        }
+        for path in ["/", "/..", "/data/../.."] {
+            let mut req = base.clone();
+            req.mount_path = path.to_string();
+            assert!(
+                SandBox::hotplug_virtiofs(&sb, &req)
+                    .await
+                    .unwrap_err()
+                    .contains("mount_path"),
+                "{}",
+                path
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hotplug_virtiofs_checks_frozen_and_existing_share_rules() {
+        let mut sb = new_ut_sandbox();
+        sb.inited = true;
+        sb.conf.virtiofs.push(config::VirtioFs {
+            id: "ro_tag".to_string(),
+            pci_bdf: "0000:00:07.0".to_string(),
+            backendfs_config: Some(super::BackendFsConfig {
+                shared_dir: "/host/ro".to_string(),
+                read_only: true,
+                ..Default::default()
+            }),
+            mounts: Vec::new(),
+            ..Default::default()
+        });
+
+        // Re-using the same read-only tag with read_only=true reuses its PCI BDF.
+        assert_eq!(
+            sb.check_hotplug_virtiofs_ready("ro_tag", "/host/ro", true)
+                .await
+                .unwrap(),
+            Some("0000:00:07.0".to_string())
+        );
+
+        // Requesting read-write mount on a read-only host share is rejected.
+        let err = sb
+            .check_hotplug_virtiofs_ready("ro_tag", "/host/ro", false)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with(capabilities::ERR_HOTPLUG_CONFLICT), "{err}");
+        assert!(err.contains("read-only"));
+
+        // Re-sharing an existing tag with a different host directory is rejected.
+        assert!(sb
+            .check_hotplug_virtiofs_ready("ro_tag", "/host/other", true)
+            .await
+            .unwrap_err()
+            .contains("already shares"));
+
+        // Snapshot-frozen sandboxes reject hotplug immediately.
+        *sb.snapshot_frozen.lock().await = SnapshotFreezeState::Frozen {
+            id: "snap-1".to_string(),
+            deadline: super::Instant::now() + super::Duration::from_secs(30),
+            hold: SnapshotHold::Rootfs {
+                mount_point: "/".to_string(),
+            },
+        };
+        assert!(sb
+            .check_hotplug_virtiofs_ready("new_tag", "/host/new", false)
+            .await
+            .unwrap_err()
+            .contains("frozen for snapshot"));
+    }
+
+    #[test]
+    fn collect_cold_boot_rootfs_resizes_uses_explicit_need_resize_flag() {
+        let dir = std::env::temp_dir().join(format!("shim-ext4-resize-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img0 = dir.join("disk0.img");
+        let img1 = dir.join("disk1.img");
+
+        let f0 = std::fs::File::create(&img0).unwrap();
+        f0.set_len(4 * 1024 * 1024).unwrap();
+        let f1 = std::fs::File::create(&img1).unwrap();
+        f1.set_len(8 * 1024 * 1024).unwrap();
+
+        let mut sb = new_ut_sandbox();
+        sb.conf.disk.push(super::Disk {
+            path: img0.to_str().unwrap().to_string(),
+            fs_type: "ext4".to_string(),
+            size: 4 * 1024 * 1024,
+            need_resize: false,
+            ..Default::default()
+        });
+        sb.conf.disk.push(super::Disk {
+            path: img1.to_str().unwrap().to_string(),
+            fs_type: "ext4".to_string(),
+            size: 8 * 1024 * 1024,
+            need_resize: false,
+            ..Default::default()
+        });
+
+        // Without explicit need_resize, cold boot never triggers resize blindly.
+        assert!(sb.collect_cold_boot_rootfs_resizes().unwrap().is_empty());
+
+        // Explicit need_resize on disk 1 targets /run/blk-cube/vdb without guessing disk 0.
+        sb.conf.disk[1].need_resize = true;
+        let pending = sb.collect_cold_boot_rootfs_resizes().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].guest_mount_point, "/run/blk-cube/vdb");
+        assert_eq!(pending[0].expected_device_size_bytes, 8 * 1024 * 1024);
+
+        // Non-ext4 disk marked need_resize fails explicitly.
+        sb.conf.disk[1].fs_type = "xfs".to_string();
+        assert!(sb
+            .collect_cold_boot_rootfs_resizes()
+            .unwrap_err()
+            .contains("only supported on ext4"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

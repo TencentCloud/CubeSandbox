@@ -40,6 +40,7 @@ type NodeService struct {
 
 	sandboxCheckerFn SandboxInventoryChecker
 	opsAgentPusher   OpsAgentPusher
+	masterDisp       MasterDispositionClient
 }
 
 func NewNodeService(s store.NodeStore, declared DeclaredVersionInfo) *NodeService {
@@ -166,7 +167,20 @@ func (svc *NodeService) RegisterNode(ctx context.Context, req *model.RegisterNod
 	applyCurrentHealth(snap, now)
 	snap.SchedulingDisabled = snapSchedulingDisabled(snap)
 
-	svc.ensureClusterRow(ctx, req.NodeID)
+	if row, defaultRatio := svc.ensureClusterRow(ctx, req.NodeID); row != nil && defaultRatio != nil && svc.opsAgentPusher != nil {
+		if reg.PausedReleaseRatio == nil || *reg.PausedReleaseRatio != *defaultRatio {
+			regCopy := *reg
+			rowCopy := *row
+			ratioVal := *defaultRatio
+			go func() {
+				pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				if reason := svc.pushQuotaRow(pushCtx, &regCopy, &rowCopy, &ratioVal); reason != "" {
+					logging.G(pushCtx).Warnf("nodemgmt: initial cluster ratio push deferred (pull reconcile will converge): node=%s: %s", regCopy.NodeID, reason)
+				}
+			}()
+		}
+	}
 	svc.persistVersions(ctx, req.NodeID, req.Versions, req.InventoryIncomplete, snap)
 	nodemetric.WriteNodeSnapshot(snap)
 	logging.G(ctx).Infof("nodemgmt: node registered: node=%s host=%s", req.NodeID, req.HostIP)
@@ -653,6 +667,45 @@ func labelChangeDetail(before, after map[string]string) string {
 	return detail
 }
 
+// UpdateControlPlaneLabel writes (or, with an empty value, removes) a label
+// owned by CubeOps. The generic label API rejects these keys; in-process
+// disposition actions use this method instead.
+func (svc *NodeService) UpdateControlPlaneLabel(ctx context.Context, nodeID, key, value string) error {
+	if nodeID == "" {
+		return ErrNodeIDRequired
+	}
+	if !IsControlPlaneLabelKey(key) {
+		return fmt.Errorf("%w: label key %q is not control-plane managed", ErrReservedLabel, key)
+	}
+	_, changed, err := svc.store.MutateLabels(ctx, nodeID, func(current map[string]string) (map[string]string, bool, error) {
+		if value == "" {
+			if _, ok := current[key]; !ok {
+				return current, false, nil
+			}
+			delete(current, key)
+			return current, true, nil
+		}
+		if current[key] == value {
+			return current, false, nil
+		}
+		current[key] = value
+		return current, true, nil
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrCorruptLabelsJSON) {
+			logging.G(ctx).Errorf("nodemgmt: control-plane label corrupt: node=%s: %v", nodeID, err)
+			return fmt.Errorf("%w: %v", ErrLabelsJSONCorrupt, err)
+		}
+		logging.G(ctx).Errorf("nodemgmt: update control-plane label failed: node=%s key=%s: %v", nodeID, key, err)
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	svc.syncRegistrationLabelsToRedis(ctx, nodeID)
+	return nil
+}
+
 func (svc *NodeService) SetNodeSchedulingDisabled(ctx context.Context, nodeID string, disabled bool, operator, detail string) (*model.NodeSnapshot, error) {
 	if nodeID == "" {
 		return nil, ErrNodeIDRequired
@@ -782,6 +835,7 @@ func (svc *NodeService) persistVersions(ctx context.Context, nodeID string, vers
 // GuestAgentVersionChanged is a hook for template compatibility management.
 var GuestAgentVersionChanged func(nodeID string)
 
+// recordOperation appends an operator action to the node operation log.
 func (svc *NodeService) recordOperation(ctx context.Context, nodeID, opType, operator, detail string) error {
 	return svc.store.CreateOperation(ctx, &store.NodeOperation{
 		NodeID:   nodeID,

@@ -38,13 +38,14 @@ func TestLocalTemplateShimPinOverridesCaller(t *testing.T) {
 	require.Equal(t, "operator-shim", requested.Annotations[key])
 }
 
-// Exercise the actual kind dispatch, template merge and replica injection.
+// Exercise the actual kind dispatch, template merge and pre-scheduling replica
+// binding. Template replica versions are injected post-scheduling by sandbox.
 func TestMasterShimBindingCreateFlow(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind, pin, replica, want string
 	}{
 		{"template_operator", templatecenter.TemplateKindTemplate, "operator-shim", "replica-shim", "operator-shim"},
-		{"template_replica", templatecenter.TemplateKindTemplate, "", "replica-shim", "replica-shim"},
+		{"template_replica_deferred", templatecenter.TemplateKindTemplate, "", "replica-shim", ""},
 		{"snapshot_replica", templatecenter.TemplateKindSnapshot, "saved-shim", "replica-shim", "replica-shim"},
 		{"snapshot_unbound", templatecenter.TemplateKindSnapshot, "saved-shim", "", ""},
 	} {
@@ -76,5 +77,51 @@ func TestMasterShimBindingCreateFlow(t *testing.T) {
 			require.NoError(t, dealCubeboxCreateReqWithTemplateCenter(context.Background(), "template-a", req))
 			require.Equal(t, tc.want, req.Annotations[key])
 		})
+	}
+}
+
+func TestRuntimeCAAnnotationsOnlyComeFromTrustedTemplate(t *testing.T) {
+	for _, snapshot := range []bool{false, true} {
+		for _, enabled := range []bool{false, true} {
+			trusted := &types.CreateCubeSandboxReq{Annotations: map[string]string{constants.CubeAnnotationComponentEnvdVersion: "0.5.11"}}
+			if enabled {
+				trusted.Annotations[constants.CubeAnnotationRuntimeCAEnv] = `{"SSL_CERT_FILE":"/trusted"}`
+			}
+			req := &types.CreateCubeSandboxReq{Annotations: map[string]string{
+				constants.CubeAnnotationRuntimeCAEnv:      `{"SSL_CERT_FILE":"/forged"}`,
+				constants.CubeAnnotationCreateTimeEnvVars: `{"FORGED":"1"}`,
+			}, CreateTimeEnvVars: map[string]string{"USER_OVERRIDE": "kept"}}
+			if snapshot {
+				applySnapshotTemplateAnnotationsAndLabels(trusted, req)
+			} else {
+				applyTemplateAnnotationsAndLabels(trusted, req)
+			}
+			require.Equal(t, trusted.Annotations[constants.CubeAnnotationRuntimeCAEnv], req.Annotations[constants.CubeAnnotationRuntimeCAEnv])
+			require.NotContains(t, req.Annotations, constants.CubeAnnotationCreateTimeEnvVars)
+			require.Equal(t, "0.5.11", req.Annotations[constants.CubeAnnotationComponentEnvdVersion])
+			require.Equal(t, "kept", req.CreateTimeEnvVars["USER_OVERRIDE"])
+		}
+	}
+	// Legacy/opt-out configurations may carry no annotations at all.
+	req := &types.CreateCubeSandboxReq{Annotations: map[string]string{constants.CubeAnnotationRuntimeCAEnv: "forged"}}
+	applyTemplateAnnotationsAndLabels(&types.CreateCubeSandboxReq{}, req)
+	require.NotContains(t, req.Annotations, constants.CubeAnnotationRuntimeCAEnv)
+}
+
+func TestSnapshotEnvironmentPreservesInheritedOverrides(t *testing.T) {
+	source := &types.CreateCubeSandboxReq{CreateTimeEnvVars: map[string]string{"SSL_CERT_FILE": "/source", "USER": "kept"}}
+	for _, changed := range []bool{false, true} {
+		req := &types.CreateCubeSandboxReq{}
+		if changed {
+			req.CreateTimeEnvVars = map[string]string{"SSL_CERT_FILE": ""}
+		}
+		applySnapshotTemplateAnnotationsAndLabels(source, req)
+		require.Equal(t, "kept", req.CreateTimeEnvVars["USER"])
+		want := "/source"
+		if changed {
+			want = ""
+		}
+		require.Equal(t, want, req.CreateTimeEnvVars["SSL_CERT_FILE"])
+		require.Equal(t, "/source", source.CreateTimeEnvVars["SSL_CERT_FILE"])
 	}
 }

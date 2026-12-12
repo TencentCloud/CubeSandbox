@@ -17,9 +17,12 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubecow"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 // Tests of the #1847 reclaim that need no cubecow engine; the ones against
@@ -331,4 +334,71 @@ func TestResumeRetryKeepsRootfsWhenSourceIsGone(t *testing.T) {
 	require.ErrorIs(t, err, notFound)
 	require.ErrorContains(t, err, "resolving "+source)
 	require.Empty(t, fake.deleteCalls)
+}
+
+func TestStaleResumeRootfsKindUsesStructuredAlreadyExistsError(t *testing.T) {
+	require.Equal(t, cowKindVolume, staleResumeRootfsKind(&CowObjectAlreadyExistsError{
+		VolumeName: "sb-1-rootfs-gen0",
+		Kind:       cowKindVolume,
+	}))
+	require.Equal(t, cowKindSnapshot, staleResumeRootfsKind(&CowObjectAlreadyExistsError{
+		VolumeName: "sb-1-rootfs-gen0",
+		Kind:       cowKindSnapshot,
+	}))
+	// Unstructured errors default to snapshot kind rather than substring-matching text.
+	require.Equal(t, cowKindSnapshot, staleResumeRootfsKind(fmt.Errorf("%w: kind=volume", ErrCowObjectAlreadyExists)))
+
+	// End-to-end replaceStaleResumeRootfs deletes using the structured volume kind.
+	gen0, gen0Path := staleGen0(t)
+	fake := &fakeCowVolumeManager{
+		resolvePaths: map[string]string{
+			gen0: gen0Path,
+		},
+	}
+	store := &nameKeptUntilDelete{
+		fakeCowVolumeManager: fake,
+		exists: &CowObjectAlreadyExistsError{
+			VolumeName: gen0,
+			Kind:       cowKindVolume,
+		},
+	}
+	l := &local{cowManager: store}
+	_, err := l.allocateSnapshotRootfs(context.Background(), resumeCreateContext(true),
+		staleResumeSandboxID, staleResumeTemplateID, 0, noVolumes())
+	require.NoError(t, err)
+	require.Equal(t, []fakeCowDeleteCall{{name: gen0, kind: cowKindVolume}}, fake.deleteCalls)
+	require.Equal(t, 2, store.derives)
+}
+
+func TestAllocateSnapshotRootfsPreflightRejectsBeforeVolumeAllocation(t *testing.T) {
+	fake := &fakeCowVolumeManager{
+		sizeBytes: map[string]uint64{
+			cowTemplateRootfsName("tpl-old"): 2 << 30,
+		},
+	}
+	l := &local{cowManager: fake}
+	refusalErr := ret.Err(errorcode.ErrorCode_PreConditionFailed, "rootfs resize requires a resize-capable cube-shim")
+	l.SetRootfsResizePreflight(func(_ context.Context, _ *workflow.CreateContext, needsResize func() bool) error {
+		if needsResize() {
+			return refusalErr
+		}
+		return nil
+	})
+
+	opts := &workflow.CreateContext{
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "sb-preflight"},
+		ReqInfo:          &cubebox.RunCubeSandboxRequest{},
+	}
+
+	// Growing beyond source size must be rejected before creating any volume.
+	_, err := l.allocateSnapshotRootfs(context.Background(), opts, "sb-preflight", "tpl-old", 4<<30, noVolumes())
+	require.Error(t, err)
+	require.True(t, ret.IsErrorCode(err, errorcode.ErrorCode_PreConditionFailed))
+	require.Empty(t, fake.createSnapshotCalls)
+
+	// Equal-size create does not trigger resize refusal and proceeds to clone.
+	vol, err := l.allocateSnapshotRootfs(context.Background(), opts, "sb-preflight", "tpl-old", 2<<30, noVolumes())
+	require.NoError(t, err)
+	require.NotNil(t, vol)
+	require.Len(t, fake.createSnapshotCalls, 1)
 }

@@ -107,7 +107,6 @@ WITH_TESTS=(
 	# builder (eBPF load + bpffs mount need the privilege).
 	"cubevs|Go|0|make cubevs-test"
 	"cubecow|Go+CGO|0|make cubecow-test-native"
-	"cube-lifecycle-manager|Go|0|make builder-run BUILDER_CMD='cd /workspace/cube-lifecycle-manager && go mod download && go test ./...'"
 	"cube-api|Rust|0|make cube-api-test"
 	"shim|Rust|0|make shim-test"
 	"agent|Rust|1|make builder-run BUILDER_CMD='cd /workspace/agent && make test'"
@@ -116,8 +115,12 @@ WITH_TESTS=(
 	"cubelog|Go|0|cd pkgs/CubeLog && CGO_ENABLED=1 go test -short -race ./..."
 	"cubedb|Go|0|cd pkgs/cubedb && go mod download && go test ./..."
 	"blobstore|Go|0|cd pkgs/blobstore && go mod download && go test ./..."
-	# sandboxrestart is stdlib-only, so no module download is needed.
+	# sandboxrestart, snapshotmode and kernelcmdline are stdlib-only, so no
+	# module download is needed.
 	"sandboxrestart|Go|0|cd pkgs/sandboxrestart && go test ./..."
+	"snapshotmode|Go|0|cd pkgs/snapshotmode && go test ./..."
+	# kernelcmdline is stdlib-only shared security policy.
+	"kernelcmdline|Go|0|cd pkgs/kernelcmdline && go test ./..."
 	"redisx|Go|0|make redisx-test"
 	"cubebench|Shell|0|make cubebench-test"
 	# Same prerequisites and package set as CI's `make cubelet-test`, but via

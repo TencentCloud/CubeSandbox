@@ -52,6 +52,7 @@ CubeSandbox 将计算节点的稳定身份标识（`node_id` / `InstanceID`）�
 - 存量不含 `HostID` 的 `sandbox:proxy:{sandboxID}` 路由，在 CubeMaster 和 CubeProxy 中都会自动降级使用静态 `HostIP`，无需数据迁移。
 - 推荐滚动升级顺序：先升级 **CubeOps**（节点心跳约 10s 内自动补齐 `cube:v1:shared:node:endpoint`），再升级 **CubeProxy** 和 **CubeMaster**（先升级 CubeMaster 再升级 CubeProxy 同样安全，旧版 CubeProxy 会忽略 `HostID` 并继续使用静态 `HostIP`）。
 - **多副本 CubeMaster 滚动升级注意事项**：在所有 CubeMaster 副本完成升级前，请避免执行跨节点 Resume。新旧版本混跑期间，旧版 CubeMaster 不识别 `HostID`，跨节点恢复时仅改写 `HostIP` 而不会清除新版写入的 `HostID`，可能导致该沙箱继续解析到旧节点。
+- **多副本 CubeMaster 滚动升级注意事项（路由缓存）**：旧版副本不消费 `sandbox:route:events` 事件流，其他副本发出失效通知后旧副本仍会继续使用本地缓存的路由。混版本集群内，该副本的路由可能持续指向旧节点，直到下一次周期性缓存重置（每 2 小时）为止。
 - **回滚注意事项**：若将 **CubeMaster** 从新版回滚到旧版，Redis 中已写入的 `HostID` 字段不会被旧版清理；后续旧版 CubeMaster 跨节点 Resume 时只改写 `HostIP`，而新版 CubeProxy 仍会按旧 `HostID` 解析并把流量导回原节点。回滚时请**先回滚 CubeProxy**，或清理受影响 `sandbox:proxy:{sandboxID}` 中的 `HostID` 字段。
 - **CubeProxy 平滑重载说明**：升级后通过 nginx 平滑重载保留的旧路由缓存项不含 `HostID` 字段，首次命中时会集中从 Redis 重新加载一次。
 
@@ -239,9 +240,71 @@ curl -X DELETE "http://127.0.0.1:3010/api/v1/nodes/<node_id>/isolation" \
 
 Kubernetes 计算面升级时，请在隔离并清空节点后继续参考 [Kubernetes 升级](./kubernetes/upgrade.md)。
 
+## 节点宕机处置
+
+当计算节点发生硬件故障、断电或失联时，可通过控制面将其标记为故障状态，并在其他健康节点上冷启动重建可恢复的沙箱。节点宕机需由运维显式标记（不会自动触发）；标记为故障后，控制面不再向该节点调度，后续驱逐与清理操作也不会连接该节点。
+
+### 驱逐说明
+
+驱逐会在其他健康、可调度的节点上**冷启动重建**沙箱（基于最新已同步的快照或原模板恢复文件系统，不恢复内存，因此不要求目标节点 CPU/内核完全一致）：
+
+- **支持驱逐**：使用共享存储（`cubestor` 或 `jfs`）、开启了自动重启（`restart_policy` 非 `Never`）且未挂载宿主机目录（`host-mount`）的运行中沙箱。
+- **跳过不驱逐**：本地盘（`xfs`）、`Never` 策略、带 `host-mount` 以及处于暂停状态的沙箱会被跳过。暂停中的 `cubestor` / `jfs` 沙箱可直接通过正常 `resume` 跨机恢复；其余无需保留的沙箱可通过 `destroy-sandboxes` 清理。
+
+### 操作步骤
+
+1. **标记节点故障**
+
+   先停止故障节点上的 Cubelet（或等待心跳过期），再标记为故障。该操作会同时禁用节点调度，不会停止或删除任何沙箱：
+
+   ```bash
+   cubeopscli node mark-down <node>
+   ```
+
+2. **预览并执行驱逐**
+
+   先预览重建计划，确认哪些沙箱会被重建或跳过：
+
+   ```bash
+   cubeopscli node evacuate <node> --dry-run
+   ```
+
+   ::: warning 执行前确认主机已隔离
+   务必确认故障主机已断电或完全隔离网络后再执行驱逐，避免旧节点继续写入共享存储导致数据损坏。
+   :::
+
+   ```bash
+   cubeopscli node evacuate <node> --confirm-host-down
+   ```
+
+   该命令支持幂等重试，已迁出的沙箱会自动跳过（也可通过 `--sandbox <sandbox_id>` 指定单个沙箱）。
+
+3. **清理未驱逐的沙箱（可选）**
+
+   对于被跳过或不再保留的沙箱，可直接从控制面清理：
+
+   ```bash
+   # 清理该节点上所有剩余沙箱
+   cubeopscli node destroy-sandboxes <node>
+
+   # 或仅清理指定沙箱
+   cubeopscli node destroy-sandboxes <node> --sandbox <sandbox_id>
+   ```
+
+4. **恢复节点或下线**
+
+   节点修复后重启 Cubelet（会自动清理本机残留），待 `cubeopscli node list` 中节点恢复健康后，解除故障状态并按需恢复调度：
+
+   ```bash
+   cubeopscli node recover <node>
+   cubeopscli node unisolate <node>
+   ```
+
+   如果该节点不再恢复，请直接参考[删除节点](#删除节点)清理节点记录。
+
 ## 删除节点
 
-删除节点会从 CubeOps 移除节点注册信息、状态、组件版本元数据和指标缓存。它不会停止节点进程、销毁沙箱、删除磁盘或删除 Kubernetes Node 对象。
+删除节点会从 CubeOps 移除节点注册信息、状态、组件版本元数据和指标缓存。它不会停止节点进程、销毁沙箱、删除磁盘、删除 Kubernetes Node 对象，也不会清理故障节点在共享存储（Cubestor / JFS）中遗留的对象。
 
 ::: warning 删除前必须隔离并清空节点
 CubeOps 只允许删除已经隔离且没有沙箱的节点。删除操作本身不会隔离节点，也不会销毁节点上的负载。

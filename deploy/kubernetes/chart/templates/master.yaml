@@ -2,6 +2,16 @@
 {{- $styleName := "CUBE_S3_ADDRESSING_STYLE" }}
 {{- $serviceEnv := .Values.controlPlane.master.env | default list }}
 {{- $globalEnv := .Values.global.env | default list }}
+{{- $masterPersistence := .Values.controlPlane.master.persistence -}}
+{{- $masterUsesRwoPvc := and $masterPersistence.enabled (not $masterPersistence.hostPath) (not (has "ReadWriteMany" ($masterPersistence.accessModes | default list))) -}}
+{{- $masterStrategy := .Values.controlPlane.master.deploymentStrategy | default dict -}}
+{{- if not ($masterStrategy.type) -}}
+{{- if $masterUsesRwoPvc -}}
+{{- $masterStrategy = dict "type" "Recreate" -}}
+{{- else -}}
+{{- $masterStrategy = .Values.controlPlane.deploymentStrategy -}}
+{{- end -}}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,7 +21,7 @@ metadata:
     app.kubernetes.io/component: master
 spec:
   replicas: {{ .Values.controlPlane.master.replicas }}
-  {{- include "cube.deploymentStrategy" (dict "root" . "strategy" .Values.controlPlane.master.deploymentStrategy) | nindent 2 }}
+  {{- include "cube.deploymentStrategy" (dict "root" . "strategy" $masterStrategy) | nindent 2 }}
   selector:
     matchLabels:
       {{- include "cube.selectorLabels" . | nindent 6 }}
@@ -161,6 +171,11 @@ spec:
               mountPath: /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-s3.conf
               subPath: volume-s3.conf
               readOnly: true
+            {{- if .Values.volumeS3.credentialsExistingSecret }}
+            - name: volume-s3-credentials
+              mountPath: /etc/cube/s3-credentials
+              readOnly: true
+            {{- end }}
           {{- end }}
             - name: cube-egress-ca
               mountPath: /etc/cube/ca
@@ -188,6 +203,12 @@ spec:
           secret:
             secretName: {{ include "cube.volumeS3SecretName" . }}
             defaultMode: 0400
+        {{- if .Values.volumeS3.credentialsExistingSecret }}
+        - name: volume-s3-credentials
+          secret:
+            secretName: {{ .Values.volumeS3.credentialsExistingSecret | quote }}
+            defaultMode: 0400
+        {{- end }}
       {{- end }}
         - name: cube-egress-ca
           secret:

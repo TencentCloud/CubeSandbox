@@ -80,11 +80,15 @@ func (s *Server) Start() error {
 	}
 	// Enable sandbox verification on node deletion via CubeMaster.
 	nodeSvc.SetSandboxInventoryChecker(nodemanagement.SandboxInventoryChecker(s.cm))
+	nodeSvc.SetMasterDispositionClient(s.cm)
 	// Wire the ops-agent push channel when configured; without a port the
 	// spec is still persisted and served via pull reconcile.
 	if s.cfg.OpsAgent.Port > 0 {
 		nodeSvc.SetOpsAgentPusher(opsagent.New(s.cfg.OpsAgent.Port, s.cfg.OpsAgent.PushTimeout))
 		logging.G(nodeCtx).Infof("ops-agent push enabled: port=%d", s.cfg.OpsAgent.Port)
+	}
+	if err := nodeSvc.BootstrapClusterPausedRatio(nodeCtx, s.cfg.DefaultPausedReleaseRatio); err != nil {
+		return fmt.Errorf("bootstrap cluster paused release ratio: %w", err)
 	}
 	s.nodeSvc = nodeSvc
 
@@ -176,6 +180,7 @@ func (s *Server) buildRouter() *gin.Engine {
 	authH.RegisterAuthed(authed)
 
 	clusterH.Register(authed)
+	internalH.RegisterDisposition(authed)
 	configH.Register(authed)
 	storeH.Register(authed)
 	agenthubH.Register(authed)

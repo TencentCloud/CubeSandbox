@@ -216,6 +216,9 @@ func init() {
 				envdHTTPClient: newEnvdHTTPClient(),
 				envdInitPort:   defaultEnvdInitPort,
 			}
+			if preflightSetter, ok := storagePluginObj.(storage.RootfsResizePreflightSetter); ok {
+				preflightSetter.SetRootfsResizePreflight(l.preflightRootfsResizeCapabilities)
+			}
 
 			CubeLog.Info("Start recovering state")
 
@@ -232,10 +235,10 @@ func init() {
 				return nil, fmt.Errorf("cubebox manager not support recover")
 			}
 
+			virtiofs.Init(config.StatePath)
 			runc.Init(config.RootPath)
 			taskio.Init(taskio.FIFODir(config.StatePath))
 			rootfs.Init(config.RootPath)
-			virtiofs.Init(config.StatePath)
 			return l, nil
 		},
 	})
@@ -264,7 +267,8 @@ type local struct {
 	cubeboxManger  cubes.CubeboxAPI
 	envdHTTPClient *http.Client
 	envdInitPort   int
-	destroyFn      func(context.Context, *workflow.DestroyContext) error
+	// Optional per-instance retry policy for deterministic, bounded tests.
+	envdInitRetryPolicy *envdRetryPolicy
 
 	// newContainerFn is the container-creation step the create flow starts
 	// with. It is a field so a test can drive the record bookkeeping that has
@@ -282,14 +286,12 @@ type local struct {
 	// fail-closed one — means the intent never ages out. Nanoseconds.
 	shimIntentTTL atomic.Int64
 
-	// resumeAdmitMu serializes the admit-and-reserve step of concurrent
-	// resumes so they cannot all pass against the same pre-admission snapshot.
-	// resumeReserved holds the incremental demand of admitted resumes whose
-	// Create has not yet converged, keyed by sandbox id (a resume keeps its id
-	// across pause/resume, so re-entry overwrites instead of double-counting).
-	// See admitAndReserveResume.
-	resumeAdmitMu  sync.Mutex
-	resumeReserved map[string]resumeReservation
+	// admissionMu protects the shared create/resume ledger, not workflow I/O.
+	// Each reservation holds full demand; accounting adds only the part not
+	// already represented by its current store row.
+	admissionMu    sync.Mutex
+	admissionQuota atomic.Pointer[admissionQuota]
+	reserved       map[string]*resourceReservation
 
 	// A failed Create-from-pause restores its PAUSED row on rollback. Because a
 	// late rollback can overlap with a client retry that already claimed or

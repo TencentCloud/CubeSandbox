@@ -80,7 +80,7 @@ no agent template is registered: register one from the template market (POST /ap
 - **模板市场（WebUI）。** 在已安装的 OpenClaw 模板上点击**启用到数字助手**，或用**安装并启用到数字助手**一步完成制作与注册。安装弹窗要等模板制作完成后才会注册：如果在镜像仍在下载时关闭弹窗，模板会在 CubeSandbox 中就绪，但没有注册到 AgentHub。此时重新打开模板市场，在该模板上点击**启用到数字助手**即可。
 - **API。** 用 `POST /api/v1/agenthub/templates/market` 注册已有模板，只有 `templateId` 是必填，例如 `{"templateId": "<tpl-id>", "name": "OpenClaw"}`。该接口不会检查模板是否真的存在于 CubeSandbox，填错的 ID 也会被接受，并且作为最新注册的模板成为默认模板。
 
-  注册被删除过的模板 ID 目前无法再次注册，无论通过该接口还是**启用到数字助手**：被删除的注册仍占用该 ID，请求会返回 HTTP `500`，报唯一键冲突。请改为注册其他模板，或从助手发布一个。
+  已经注册过又删除的模板 ID，不能通过该接口或**启用到数字助手**再次注册，请求会返回 HTTP 409。请换一个模板，或从助手发布一个。
 - **从助手发布。** 在已有助手上使用**发布助手模板**，把它的某个存档发布为模板（`POST /api/v1/agenthub/instances/{agentID}/publish-template`）。
 - **按请求指定。** 显式传入 `templateId`，此时不会查询已注册模板。
 

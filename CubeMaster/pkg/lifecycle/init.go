@@ -6,32 +6,24 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"math"
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapredis"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 )
 
-// Init wires the lifecycle metadata channel into the sandbox create/destroy
-// hooks. Call exactly once at process start, after wrapredis is reachable.
-//
-// Failures here are intentionally non-fatal: lifecycle metadata is an
-// observability/coordination side channel for the auto-pause sidecar; if it
-// is missing the rest of CubeMaster keeps working and sandboxes still serve
-// traffic. Callers (main.go) should log a warning and proceed.
-//
-// We use the single shared wrapredis pool. The sidecar consumes lifecycle
-// metadata and the sandbox proxy map (cube:v1:shared:sandbox:proxy) from the
-// same Redis instance, so any pool that can write proxy entries can also write
-// lifecycle entries.
+// Init installs the authoritative idle policy hooks once at startup.
 func Init(ctx context.Context) error {
 	pool := wrapredis.GetRedis()
 	if isNilPool(pool) {
-		log.G(ctx).Warnf("lifecycle: redis pool unavailable; auto-pause metadata channel disabled")
-		return nil
+		return errors.New("idle policy Redis pool unavailable")
 	}
 
 	store := NewStore(pool)
@@ -40,16 +32,12 @@ func Init(ctx context.Context) error {
 	sandbox.RegisterAfterCreateSandboxSuccessHook(onAfterCreate)
 	// Both the synchronous destroy path (sandbox_remove.callCubelet) and the
 	// asynchronous task executor end with their own success hook. Register on
-	// both so we publish exactly once for either deletion mode.
+	// both so either deletion path removes its policy.
 	sandbox.RegisterAfterDestroySandboxSuccessHook(onAfterDestroy)
 	task.RegisterAfterDestroyTaskSuccessHook(onAfterDestroy)
-
-	sandbox.RegisterAfterUpdateSandboxSuccessHook(onAfterUpdate)
-
 	sandbox.SetTimeoutProvider(&storeTimeoutProvider{store: store})
 
-	log.G(ctx).Infof("lifecycle: auto-pause metadata channel ready (key=%s, stream=%s)",
-		MetaKey, EventStreamKey)
+	log.G(ctx).Infof("lifecycle: idle policy store ready (key=%s)", MetaKey)
 	return nil
 }
 
@@ -58,29 +46,89 @@ type storeTimeoutProvider struct {
 	store *Store
 }
 
-// RefreshTimeout reads the existing meta (preserving fields the request
-// doesn't carry: AutoPause / AutoResume / TemplateID / HostID / HostIP /
-// InstanceType), rewrites CreatedAt + TimeoutSeconds + EndAt, and publishes
-// an OpUpdate event so every sidecar replica converges on the new view.
+// RefreshTimeout replaces the idle window and its revision, preserving all other policy fields.
 func (p *storeTimeoutProvider) RefreshTimeout(ctx context.Context, sandboxID string, timeoutSeconds int) (int64, error) {
 	if p == nil || p.store == nil {
-		return 0, nil
+		return 0, errors.New("idle policy store unavailable")
 	}
 	meta, err := p.store.LoadMeta(ctx, sandboxID)
 	if err != nil {
 		return 0, err
 	}
-	if meta == nil {
-		return 0, nil
+	if meta == nil || meta.SandboxID != sandboxID || (meta.PolicyID == "" && !importablePolicy(sandboxID, meta)) {
+		return 0, errors.New("authoritative idle policy not found")
 	}
-
-	now := time.Now().UnixMilli()
-	ts := timeoutSeconds
-	meta.TimeoutSeconds = &ts
-	meta.CreatedAt = now
-	meta.EndAt = projectedEndAt(now, timeoutSeconds)
-	p.store.PublishUpdate(ctx, meta)
+	meta.TimeoutSeconds = &timeoutSeconds
+	meta.CreatedAt = time.Now().UnixMilli()
+	meta.EndAt = projectedEndAt(meta.CreatedAt, timeoutSeconds)
+	if err := p.store.writePolicyWithID(meta, sandbox.PresetPolicyIDFromContext(ctx)); err != nil {
+		return 0, err
+	}
 	return meta.EndAt, nil
+}
+
+func (p *storeTimeoutProvider) LookupIdlePolicies(ctx context.Context, ids []string) (map[string]sandbox.IdlePolicy, error) {
+	if p == nil || p.store == nil {
+		return nil, errors.New("idle policy store unavailable")
+	}
+	rows, err := p.store.LoadMetas(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	return idlePolicies(rows), nil
+}
+
+func idlePolicies(rows map[string]*SandboxLifecycleMeta) map[string]sandbox.IdlePolicy {
+	out := make(map[string]sandbox.IdlePolicy, len(rows))
+	for id, m := range rows {
+		if m == nil || m.SandboxID != id || m.PolicyID == "" || m.TimeoutSeconds == nil || *m.TimeoutSeconds < -1 {
+			continue
+		}
+		action := "kill"
+		if m.AutoPause {
+			action = "pause"
+		}
+		out[id] = sandbox.IdlePolicy{
+			SandboxID:      id,
+			PolicyID:       m.PolicyID,
+			TimeoutSeconds: *m.TimeoutSeconds,
+			OnTimeout:      action,
+			AutoResume:     m.AutoResume,
+			InstanceType:   m.InstanceType,
+		}
+	}
+	return out
+}
+
+// Legacy boolean fields used omitempty, so absent means false. Require the
+// identifying fields and a self-consistent timing projection from the old writer.
+func importablePolicy(id string, m *SandboxLifecycleMeta) bool {
+	if m == nil || m.SandboxID != id || m.PolicyID != "" {
+		return false
+	}
+	if m.HostID == "" || m.InstanceType == "" || m.TimeoutSeconds == nil || m.CreatedAt <= 0 {
+		return false
+	}
+	t := int64(*m.TimeoutSeconds)
+	if t == -1 {
+		return m.EndAt == 0
+	}
+	return t >= 0 && t <= (math.MaxInt64-m.CreatedAt)/1000 && m.EndAt == m.CreatedAt+t*1000
+}
+
+// UpgradeIdlePolicy is called under the same lock as normal policy writes.
+// Never reconstruct a missing/malformed row or reset the legacy deadline.
+func (p *storeTimeoutProvider) UpgradeIdlePolicy(ctx context.Context, id string) (sandbox.IdlePolicy, error) {
+	m, err := p.store.LoadMeta(ctx, id)
+	if err != nil {
+		return sandbox.IdlePolicy{}, err
+	}
+	if importablePolicy(id, m) {
+		if err := p.store.writePolicy(m); err != nil {
+			return sandbox.IdlePolicy{}, err
+		}
+	}
+	return idlePolicies(map[string]*SandboxLifecycleMeta{id: m})[id], nil
 }
 
 // projectedEndAt maps idle TTL to EndAt (unix ms). See docs/guide/lifecycle.md.
@@ -101,21 +149,6 @@ func (p *storeTimeoutProvider) LookupEndAt(ctx context.Context, sandboxID string
 		return 0, err
 	}
 	return lifecycleMetaEndAt(meta), nil
-}
-
-func (p *storeTimeoutProvider) LookupEndAts(ctx context.Context, sandboxIDs []string) (map[string]int64, error) {
-	if p == nil || p.store == nil || len(sandboxIDs) == 0 {
-		return nil, nil
-	}
-	metas, err := p.store.LoadMetas(ctx, sandboxIDs)
-	if err != nil {
-		return nil, err
-	}
-	endAts := make(map[string]int64, len(metas))
-	for sandboxID, meta := range metas {
-		endAts[sandboxID] = lifecycleMetaEndAt(meta)
-	}
-	return endAts, nil
 }
 
 // LookupDeadlines returns the live deadline plus the timeout mode for each
@@ -163,7 +196,7 @@ func isNilPool(w *wrapredis.RedisWrap) bool {
 func onAfterCreate(ctx context.Context, sandboxID, hostID, hostIP string, req *sandboxtypes.CreateCubeSandboxReq) error {
 	store := getDefaultStore()
 	if store == nil || req == nil {
-		return nil
+		return sandbox.ErrIdlePolicyWrite
 	}
 	now := time.Now().UnixMilli()
 	// ConstructCubeletReq normalizes req.Timeout before create; guard nil defensively.
@@ -171,17 +204,43 @@ func onAfterCreate(ctx context.Context, sandboxID, hostID, hostIP string, req *s
 	if req.Timeout != nil {
 		timeoutSeconds = *req.Timeout
 	}
+	createdAt := now
+	endAt := projectedEndAt(createdAt, timeoutSeconds)
+	if sandbox.IsEvacuationReplay(ctx) {
+		// Evacuation keeps the timeout; only the host changes.
+		if existing, err := store.LoadMeta(ctx, sandboxID); err == nil && existing != nil {
+			if existing.TimeoutSeconds != nil {
+				timeoutSeconds = *existing.TimeoutSeconds
+			}
+			if existing.CreatedAt > 0 {
+				createdAt = existing.CreatedAt
+			}
+			if existing.EndAt > 0 {
+				endAt = existing.EndAt
+			}
+			if timeoutSeconds < 0 {
+				endAt = 0
+			} else if existing.EndAt <= 0 {
+				endAt = projectedEndAt(createdAt, timeoutSeconds)
+			}
+		}
+	}
 	ts := timeoutSeconds
+	policyID := ""
+	if !sandbox.IsEvacuationReplay(ctx) {
+		policyID = sandbox.PresetPolicyIDFromContext(ctx)
+	}
 	meta := &SandboxLifecycleMeta{
 		SandboxID:      sandboxID,
+		PolicyID:       policyID,
 		HostID:         hostID,
 		HostIP:         hostIP,
 		InstanceType:   req.InstanceType,
 		TimeoutSeconds: &ts,
 		AutoPause:      req.AutoPause,
 		AutoResume:     req.AutoResume,
-		CreatedAt:      now,
-		EndAt:          projectedEndAt(now, timeoutSeconds),
+		CreatedAt:      createdAt,
+		EndAt:          endAt,
 	}
 	if req.Annotations != nil {
 		// Template ID is conventionally carried via annotations from CubeAPI;
@@ -190,43 +249,21 @@ func onAfterCreate(ctx context.Context, sandboxID, hostID, hostIP string, req *s
 			meta.TemplateID = v
 		}
 	}
-	store.PublishCreate(ctx, meta)
-	return nil
-}
-
-func onAfterDestroy(ctx context.Context, sandboxID string) error {
-	if store := getDefaultStore(); store != nil {
-		store.PublishDelete(ctx, sandboxID)
+	var err error
+	if sandbox.IsEvacuationReplay(ctx) {
+		// evacuateToTarget already holds the non-reentrant per-sandbox lock.
+		err = store.writePolicyWithID(meta, policyID)
+	} else {
+		err = sandboxlock.WithLock(ctx, sandboxID, sandboxlock.Options{Value: "create-policy"}, func(context.Context) error {
+			return store.writePolicyWithID(meta, policyID)
+		})
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", sandbox.ErrIdlePolicyWrite, err)
 	}
 	return nil
 }
 
-// PublishStateDefault is the public entry point for callers that don't hold a
-// *Store reference to announce a pause / resume transition to the CLM.
-// Safe to call when lifecycle is disabled or Redis is unreachable — the
-// underlying Store swallows those cases.
-func PublishStateDefault(ctx context.Context, sandboxID, state, source string) {
-	if store := getDefaultStore(); store != nil {
-		store.PublishState(ctx, sandboxID, state, source)
-	}
-}
-
-// onAfterUpdate maps a successful pause / resume action to the corresponding
-// terminal state and forwards it to the CLM via the events stream.
-// Registered with sandbox.RegisterAfterUpdateSandboxSuccessHook in Init.
-//
-// Unknown actions are ignored (the update handler already validates that
-// action ∈ {"pause","resume"}; this is defence-in-depth against future
-// action codes reaching the hook chain without a schema update here).
-func onAfterUpdate(ctx context.Context, sandboxID, _ /*instanceType*/, action, _ /*requestID*/ string) {
-	var state string
-	switch action {
-	case "pause":
-		state = StatePaused
-	case "resume":
-		state = StateRunning
-	default:
-		return
-	}
-	PublishStateDefault(ctx, sandboxID, state, "api")
+func onAfterDestroy(_ context.Context, sandboxID string) error {
+	return getDefaultStore().deletePolicy(sandboxID)
 }

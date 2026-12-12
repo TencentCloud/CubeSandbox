@@ -64,6 +64,7 @@ service AgentService {
 	rpc CreateSandbox(CreateSandboxRequest) returns (google.protobuf.Empty);
 	rpc DestroySandbox(DestroySandboxRequest) returns (google.protobuf.Empty);
 	rpc OnlineCPUMem(OnlineCPUMemRequest) returns (google.protobuf.Empty);
+	rpc MountVirtioFs(MountVirtioFsRequest) returns (google.protobuf.Empty);
 	rpc ReseedRandomDev(ReseedRandomDevRequest) returns (google.protobuf.Empty);
 	rpc GetGuestDetails(GuestDetailsRequest) returns (GuestDetailsResponse);
 	rpc MemHotplugByProbe(MemHotplugByProbeRequest) returns (google.protobuf.Empty);
@@ -76,6 +77,9 @@ service AgentService {
 	// block device is consistent without guest memory. ThawRootfs undoes it.
 	rpc FreezeRootfs(FreezeRootfsRequest) returns (FreezeRootfsResponse);
 	rpc ThawRootfs(ThawRootfsRequest) returns (google.protobuf.Empty);
+	// ResizeRootfs runs online resize2fs on a mounted ext4 rootfs after its
+	// underlying virtio-blk device has grown, and verifies filesystem expansion.
+	rpc ResizeRootfs(ResizeRootfsRequest) returns (ResizeRootfsResponse);
 	rpc ResizeVolume(ResizeVolumeRequest) returns (google.protobuf.Empty);
 
 }
@@ -422,6 +426,24 @@ message OnlineCPUMemRequest {
 	uint64 target_memory_mb = 5;
 }
 
+message MountVirtioFsRequest {
+	// Target container id. Empty selects the sandbox's only container.
+	string container_id = 1;
+
+	// Virtiofs tag of the device the shim already hot-added via the VMM.
+	string tag = 2;
+
+	// Absolute path inside the container where the share is mounted.
+	string mount_point = 3;
+
+	// Mount the share read-only in the guest and in the container.
+	bool read_only = 4;
+
+	// Guest PCI BDF (for example "0000:00:0c.0") returned by VmAddFs so
+	// cube-agent can wait for the virtiofs driver bind uevent before mount.
+	string pci_addr = 5;
+}
+
 message ReseedRandomDevRequest {
 	// Data specifies the random data used to reseed the guest crng.
 	bytes data = 2;
@@ -469,6 +491,9 @@ message GuestDetailsResponse {
 	// SupportFilesystemFreeze reports that the agent can execute FIFREEZE /
 	// FITHAW for a mounted filesystem.
 	bool support_filesystem_freeze = 4;
+
+	// SupportRootfsResize reports that the agent can execute online ResizeRootfs.
+	bool support_rootfs_resize = 5;
 }
 
 message FreezeRootfsRequest {
@@ -485,6 +510,21 @@ message FreezeRootfsResponse {
 message ThawRootfsRequest {
 	// MountPoint must match the mount that is currently frozen.
 	string mount_point = 1;
+}
+
+message ResizeRootfsRequest {
+	// MountPoint is the guest path of the mounted ext4 rootfs (e.g. "/run/blk-cube/vda").
+	string mount_point = 1;
+	// ExpectedDeviceSizeBytes is the minimum expected block device size in bytes
+	// after virtio-blk capacity update (0 means use current block device size).
+	uint64 expected_device_size_bytes = 2;
+}
+
+message ResizeRootfsResponse {
+	uint64 device_size_bytes = 1;
+	uint64 filesystem_size_bytes = 2;
+	uint64 block_size_bytes = 3;
+	uint64 block_count = 4;
 }
 
 message MemHotplugByProbeRequest {

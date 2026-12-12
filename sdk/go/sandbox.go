@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -96,7 +97,14 @@ func (s *Sandbox) IsRunning(ctx context.Context) (bool, error) {
 // GetExposedPortEndpoint returns the hostIP:hostPort endpoint of a
 // template-declared exposed port. The endpoint works identically for
 // off-node, host-side, and in-sandbox callers (same-node sandbox callers are
-// served by CubeVS hairpin).
+// served by CubeVS hairpin). The deployment must enable host-port endpoint
+// lookup (CUBE_API_ALLOW_GET_HOST_PORT=true); it is off by default and the
+// call then fails with ErrAuthentication (HTTP 403).
+// It fails with a not-found error while the sandbox has no endpoint (paused,
+// or its address was reassigned). The endpoint changes on every pause/resume
+// and after a node restart, so do not cache it. Dialing it directly bypasses
+// CubeProxy's routing and traffic-token checks; authenticate at the
+// application layer.
 func (s *Sandbox) GetExposedPortEndpoint(ctx context.Context, port int) (string, error) {
 	if err := s.ensureClient(); err != nil {
 		return "", err
@@ -161,6 +169,61 @@ func (s *Sandbox) Pause(ctx context.Context, opts PauseOptions) error {
 	}
 }
 
+// WaitPauseRemoteReady polls GetInfo until the paused sandbox's
+// PauseRemoteStatus becomes "ready". It returns an error if the sandbox is not
+// paused/pausing, has no PauseRemoteStatus (e.g. local-only backend), reports
+// "failed", or times out (default 300s when timeout <= 0).
+func (s *Sandbox) WaitPauseRemoteReady(ctx context.Context, timeout, interval time.Duration) (*SandboxInfo, error) {
+	if err := s.ensureClient(); err != nil {
+		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = 300 * time.Second
+	}
+	if interval <= 0 {
+		interval = time.Second
+	}
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var lastStatus string
+	for {
+		info, err := s.GetInfo(ctx)
+		if err != nil {
+			return nil, err
+		}
+		switch info.State {
+		case "paused":
+			status := strings.ToLower(strings.TrimSpace(info.PauseRemoteStatus))
+			switch status {
+			case "":
+				return nil, fmt.Errorf("sandbox %q is paused without pauseRemoteStatus (backend=%q); remote pause replication may be unavailable", s.SandboxID, info.Backend)
+			case "ready":
+				return info, nil
+			case "failed":
+				return nil, fmt.Errorf("sandbox %q pause remote upload failed (pauseSnapshotID=%q)", s.SandboxID, info.PauseSnapshotID)
+			default:
+				lastStatus = status
+			}
+		case "pausing":
+			lastStatus = "pausing"
+		default:
+			return nil, fmt.Errorf("sandbox %q is in state %q, expected 'paused' or 'pausing'", s.SandboxID, info.State)
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.C:
+			return nil, fmt.Errorf("sandbox %q pauseRemoteStatus did not reach 'ready' within %s (last status: %q)", s.SandboxID, timeout, lastStatus)
+		case <-ticker.C:
+		}
+	}
+}
+
 // Resume resumes a paused sandbox.
 //
 // Deprecated: use Client.Connect instead, which auto-resumes paused sandboxes
@@ -177,6 +240,59 @@ func (s *Sandbox) Resume(ctx context.Context, timeout *time.Duration) error {
 		payload["timeout"] = timeoutPayloadSeconds(*timeout)
 	}
 	return s.client.doJSON(ctx, http.MethodPost, path, payload, nil, http.StatusOK, http.StatusCreated, http.StatusNoContent)
+}
+
+// AttachVolume mounts an existing plugin volume into this running sandbox
+// (POST /sandboxes/:id/volumes).
+//
+// path must be an absolute container path below "/". Sending the same volume,
+// path, and read-only flag again succeeds. A different path or flag is rejected.
+//
+// A missing volume is ErrVolumeNotFound. A missing sandbox is ErrSandboxNotFound.
+// 409 means the sandbox is paused, not running, or the shim cannot hot-plug.
+//
+// The call uses a 160s budget so it is not cut off by the 30s control-plane
+// default while CubeAPI waits up to 120s.
+func (s *Sandbox) AttachVolume(ctx context.Context, volumeID, path string, readOnly bool) error {
+	if err := s.ensureClient(); err != nil {
+		return err
+	}
+	volumeID = strings.TrimSpace(volumeID)
+	path = strings.TrimSpace(path)
+	if err := validateVolumeID(volumeID); err != nil {
+		return err
+	}
+	if err := validateAttachPath(path); err != nil {
+		return err
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, attachVolumeRequestTimeout)
+		defer cancel()
+	}
+	httpClient := *s.client.controlHTTP
+	httpClient.Timeout = 0
+	reqPath := "/sandboxes/" + url.PathEscape(s.SandboxID) + "/volumes"
+	payload := map[string]any{
+		"volumeID": volumeID,
+		"path":     path,
+		"readOnly": readOnly,
+	}
+	return s.client.doJSONWith(&httpClient, ctx, http.MethodPost, reqPath, payload, nil, http.StatusNoContent)
+}
+
+const attachVolumeRequestTimeout = 160 * time.Second
+
+func validateAttachPath(path string) error {
+	if path == "" || !strings.HasPrefix(path, "/") || path == "/" || strings.ContainsRune(path, 0) {
+		return fmt.Errorf("cubesandbox: container path must be an absolute path below /")
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("cubesandbox: container path must not contain '.' or '..'")
+		}
+	}
+	return nil
 }
 
 // SetTimeout updates the sandbox idle timeout (POST /sandboxes/:id/timeout).

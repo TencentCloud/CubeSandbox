@@ -28,6 +28,7 @@ fi
 if [[ -n "${CUBE_API_KEY:-}" ]]; then
   export CUBE_API_KEY
 fi
+export CUBE_API_ALLOW_GET_HOST_PORT="${CUBE_API_ALLOW_GET_HOST_PORT:-false}"
 if [[ -n "${DATABASE_URL:-}" ]]; then
   export DATABASE_URL
 else

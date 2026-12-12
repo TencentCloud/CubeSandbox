@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReplacePositionalArg(t *testing.T) {
@@ -138,6 +139,69 @@ func TestOpenSandboxLogFromFallsBackToBundle(t *testing.T) {
 
 func TestOpenSandboxLogFromMissingBoth(t *testing.T) {
 	_, _, err := openSandboxLogFrom("aabbccddeeff00112233445566778899", "stdout", t.TempDir(), t.TempDir())
+	if err == nil {
+		t.Fatal("expected missing log error")
+	}
+	if !strings.Contains(err.Error(), "log file not found") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestOpenTemplateLogFromPrefersExactPath(t *testing.T) {
+	base := t.TempDir()
+	tplID := "tpl-ae850ecd594e4660bbb4e82a"
+	exactFile := filepath.Join(base, tplID+"_0", "stdout")
+	variantFile := filepath.Join(base, tplID+"-hf1-12f639bd90865d7b_0", "stdout")
+	for _, p := range []string{exactFile, variantFile} {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("ok\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f, path, err := openTemplateLogFrom(tplID, "stdout", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if path != exactFile {
+		t.Fatalf("path=%q want %q", path, exactFile)
+	}
+}
+
+func TestOpenTemplateLogFromFallsBackToVariantDir(t *testing.T) {
+	base := t.TempDir()
+	tplID := "tpl-ae850ecd594e4660bbb4e82a"
+	older := filepath.Join(base, tplID+"-hf1-1111111111111111_0", "stdout")
+	newer := filepath.Join(base, tplID+"-hf1-2222222222222222_0", "stdout")
+	unrelated := filepath.Join(base, "tpl-other-hf1-3333333333333333_0", "stdout")
+	for _, p := range []string{older, newer, unrelated} {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("envd started\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(older, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	f, path, err := openTemplateLogFrom(tplID, "stdout", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if path != newer {
+		t.Fatalf("path=%q want %q", path, newer)
+	}
+}
+
+func TestOpenTemplateLogFromMissing(t *testing.T) {
+	_, _, err := openTemplateLogFrom("tpl-missing", "stdout", t.TempDir())
 	if err == nil {
 		t.Fatal("expected missing log error")
 	}

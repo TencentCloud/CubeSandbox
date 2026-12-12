@@ -4,7 +4,7 @@
 
 use uuid::Uuid;
 
-use super::validate_allow_out_domains_require_deny_all;
+use super::validate_network_targets;
 use crate::{
     cubemaster::{
         CreateTemplateContainerOverrides, CreateTemplateCubeNetworkConfig, CreateTemplateEnv,
@@ -165,6 +165,7 @@ impl TemplateService {
             enable_ivshmem: body.enable_ivshmem,
             qos,
             with_cube_ca: body.with_cube_ca,
+            with_cube_ca_env: body.with_cube_ca_env,
             backend: non_empty_option(body.backend),
             lifecycle,
             max_cpu: body.max_cpu.map(|v| format!("{v}m")),
@@ -763,7 +764,7 @@ fn build_template_cube_network_config(
 ) -> AppResult<Option<CreateTemplateCubeNetworkConfig>> {
     let allow_out = body.allow_out.clone().unwrap_or_default();
     let deny_out = body.deny_out.clone().unwrap_or_default();
-    validate_allow_out_domains_require_deny_all(
+    validate_network_targets(
         &allow_out,
         &deny_out,
         body.allow_internet_access == Some(false),
@@ -889,9 +890,21 @@ mod tests {
             enable_ivshmem: Some(true),
             qos: None,
             with_cube_ca: Some(false),
+            with_cube_ca_env: Some(false),
             backend: Some("s3".to_string()),
             user: None,
         }
+    }
+
+    #[test]
+    fn runtime_ca_option_preserves_omission_and_explicit_false() {
+        let omitted: CreateTemplateRequest =
+            serde_json::from_str(r#"{"image":"python:3.11-slim"}"#).unwrap();
+        assert_eq!(omitted.with_cube_ca_env, None);
+        let disabled: CreateTemplateRequest =
+            serde_json::from_str(r#"{"image":"python:3.11-slim","with_cube_ca_env":false}"#)
+                .unwrap();
+        assert_eq!(disabled.with_cube_ca_env, Some(false));
     }
 
     #[test]
@@ -1258,6 +1271,9 @@ mod tests {
             .clone()
             .expect("request body should be captured");
         assert_eq!(body["alias"], "stable-python");
+        assert_eq!(body["with_cube_ca"], false);
+        assert_eq!(body["with_cube_ca_env"], false);
+        assert!(body.get("cube_ca_env_vars").is_none());
     }
 
     #[tokio::test]

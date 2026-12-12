@@ -39,9 +39,8 @@ CUBE_EXTERNAL_REDIS_DB=0
 | --- | --- |
 | Master / TemplateCenter | `redis.cluster_nodes`，`redis.db_no: 0` |
 | Ops | `REDIS_CLUSTER_NODES`，`REDIS_DB=0`，不设 `REDIS_URL` |
-| 生命周期管理器 | `CUBE_LCM_REDIS_CLUSTER_NODES`，`CUBE_LCM_REDIS_DB=0` |
 | Proxy 路由 | nginx `$redis_cluster_nodes`，`$redis_index=0` |
-| Proxy 注册心跳 | `CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES`，`CUBE_PROXY_REGISTRY_REDIS_DB=0` |
+| Proxy 注册（供 Master 清理路由缓存） | `CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES`，`CUBE_PROXY_REGISTRY_REDIS_DB=0` |
 
 ## 部署后验证
 
@@ -51,13 +50,12 @@ CUBE_EXTERNAL_REDIS_DB=0
 
 ## 运行行为与限制
 
-- key 名称不变。热点 key（生命周期状态、事件流、代理注册表）仍是单 key，分片拆不开。
+- 每个 key 只落在一个分片，包括共享的超时策略 Hash 和 Master 的路由缓存失效事件流。
 - 单 key 锁、解锁脚本和 WATCH 事务在所属主节点上仍然原子。
 - 跨槽位的批量读取是近似视图，不是全局一致快照。
 - 多 key 删除可能部分成功。失败后重试幂等清理即可。
 - Proxy pipeline 逐条独立路由，保序执行，不重放已成功的命令。
 - Master、Ops、Proxy 只重试服务器明确返回的重定向（MOVED/ASK/TRYAGAIN）。切主后收到 READONLY 会刷新路由并重试一次。传输错误一律返回调用方，不重放。Master 的 `max_retry` 在 Cluster 下不生效。
-- 生命周期管理器保留 go-redis 的重定向和断连重试。EXEC 响应丢失时 WATCH 回调可能重复执行，不重放保证不适用于生命周期写入。
 - 升级本 Chart 会一次性滚动重启全部控制面组件，即使不启用 Cluster。请预留容量。
 
 ## 迁移

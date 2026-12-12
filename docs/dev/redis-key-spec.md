@@ -59,17 +59,18 @@ The following are the standard keys currently registered in the system (`v1`). N
 | Node resource metrics | `cube:v1:master:node:metric:{nodeID}` | Hash | master | CubeMaster | CubeMaster | refresh-style (heartbeat, default 600s) |
 | Node live endpoint table | `cube:v1:shared:node:endpoint` | Hash | shared | CubeOps | CubeProxy | none (`HSET` on register/heartbeat, `HDEL` on node delete) |
 | Sandbox proxy route | `cube:v1:shared:sandbox:proxy:{sandboxID}` | Hash | shared | CubeMaster | CubeProxy | none (lifecycle via `DEL`) |
+| Sandbox route owner (host port) | `cube:v1:master:sandbox:route-owner:hostport:{id\|ip}:{node}:{hostPort}` | String | master | CubeMaster | CubeMaster | none (taken over on eviction; best-effort release on pause/resume/delete; see below) |
+| Sandbox route owner (VM IP) | `cube:v1:master:sandbox:route-owner:vmip:{id\|ip}:{node}:{sandboxIP}` | String | master | CubeMaster | CubeMaster | none (taken over on eviction; best-effort release on pause/resume/delete; see below) |
+| Sandbox route invalidation events | `cube:v1:master:sandbox:route:events` | Stream | master | CubeMaster | CubeMaster | MAXLEN ~ 100000 |
 | Instance info | `cube:v1:master:instance:info:{insID}` | Hash | master | CubeMaster | CubeMaster | none |
 | Describe task result | `cube:v1:master:task:describe:{taskID}` | Hash | master | CubeMaster | CubeMaster / external | 86400s (configurable) |
 | Instance metadata (reserved) | `cube:v1:master:instance:meta:{...}` | string / list | master | CubeMaster | CubeMaster | none |
-| Sandbox lifecycle registry | `cube:v1:shared:sandbox:lifecycle:meta` | Hash | shared | CubeMaster | cube-lifecycle-manager | none (lifecycle via `HDEL`) |
-| Sandbox lifecycle events | `cube:v1:shared:sandbox:lifecycle:events` | Stream | shared | CubeMaster | cube-lifecycle-manager | MAXLEN ~ 100000 |
-| Sandbox lifecycle state | `cube:v1:shared:sandbox:lifecycle:state:{sandboxID}` | String | shared | cube-lifecycle-manager | cube-lifecycle-manager | SET TTL (default 60s); plain-text state (`paused` / `running` / transition markers) |
-| Sandbox lifecycle wakeup | `cube:v1:shared:sandbox:lifecycle:notify` | Pub/Sub channel | shared | cube-lifecycle-manager | cube-lifecycle-manager | n/a (best-effort hint) |
-| CLM leader lease | `cube:v1:shared:lock:lifecycle-manager:leader` | String | shared | cube-lifecycle-manager | cube-lifecycle-manager | SET NX PX, default 10s; single-key WATCH transaction for renew/release |
+| Sandbox timeout and wake policy | `cube:v1:shared:sandbox:lifecycle:meta` | Hash | shared | CubeMaster | CubeMaster (also serves policy lookups for Cubelet) | none (lifecycle via `HDEL`) |
+| Proxy admin endpoint registry | `cube:v1:shared:cube_proxy:registry` | Hash | shared | CubeProxy | CubeMaster (route-cache purge) | no key TTL |
+| Proxy replica heartbeats | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | CubeMaster (route-cache purge) | no key TTL; scores are heartbeat times in Unix milliseconds |
 | Sandbox op lock (pause/resume/delete) | `cube:v1:master:lock:sandbox:{sandboxID}` | String | master | CubeMaster | CubeMaster | SET NX EX by op: pause **180s**, resume/delete **120s**, other **60s**; unlock = token-matched Lua GET+DEL (no renew) |
-| CubeProxy replica registry | `cube:v1:shared:cube_proxy:registry` | Hash | shared | CubeProxy | cube-lifecycle-manager | none (evicted on heartbeat expiry via `HDEL`) |
-| CubeProxy replica heartbeat | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | cube-lifecycle-manager | none (`ZREMRANGEBYSCORE` on expiry, default 15s) |
+
+`sandbox:route:events` entries carry `sandbox_id` plus an optional `origin` (publishing replica ID). Each CubeMaster replica consumes the stream independently to invalidate its local route cache; hints are best-effort, with `common.sandbox_cache_ttl` (default `1m`, negative disables natural expiry) and proxy-key checks providing convergence. A restarted replica starts at the current tip.
 
 ### 5.1 Hash field conventions
 
@@ -117,20 +118,11 @@ See the `redis` tags on `InstanceInfoMap` in [`CubeMaster/pkg/base/types/redis.g
 | `error_code` | Error code |
 | `error_message` | Error message |
 
-**`sandbox:lifecycle:meta`** (sandbox lifecycle registry, cross-service contract)
+**`sandbox:lifecycle:meta`** (authoritative policy, shared namespace)
 
 | field | Meaning |
 | --- | --- |
-| `{sandboxID}` | JSON-encoded `SandboxLifecycleMeta` (see [`CubeMaster/pkg/lifecycle/schema.go`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeMaster/pkg/lifecycle/schema.go)) |
-
-**`sandbox:lifecycle:state`** (pause/resume coordination)
-
-| value | Meaning |
-| --- | --- |
-| `running` | Sandbox is active |
-| `pausing` | Pause transition in progress |
-| `paused` | Sandbox is paused |
-| `resuming` | Resume transition in progress |
+| `{sandboxID}` | JSON-encoded `SandboxLifecycleMeta`: timeout, automatic pause/wake policy, policy ID and timing projection (see [`CubeMaster/pkg/lifecycle/schema.go`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeMaster/pkg/lifecycle/schema.go)). Node-local inbound activity is not written to Redis. |
 
 ## 6. TTL policy
 
@@ -138,16 +130,13 @@ See the `redis` tags on `InstanceInfoMap` in [`CubeMaster/pkg/base/types/redis.g
 | --- | --- | --- |
 | `node:metric` | Refresh-style TTL | `EXPIRE` after each heartbeat write (default 600s); live nodes keep refreshing, offline nodes auto-expire |
 | `node:endpoint` | No TTL | Maintained by CubeOps: `HSET` on node register and every heartbeat, `HDEL` on node deletion. CubeProxy caches lookups in `ngx.shared.local_cache` with a fixed 10s TTL (not renewed on hit) |
-| `sandbox:proxy` | No TTL | Written once at sandbox creation with no refresh path; lifecycle managed by CubeMaster `DEL` on teardown. **Do not** set a TTL shorter than the max sandbox lifetime |
+| `sandbox:proxy` | No TTL | Written by CubeMaster on create and on every resume; pause and eviction remove its dial fields (`SandboxIP` and the port mappings) and keep the rest; lifecycle managed by CubeMaster `DEL` on teardown. **Do not** set a TTL shorter than the max sandbox lifetime |
+| `sandbox:route:events` | MAXLEN ~ | Trimmed on each `XADD` (~100000); invalidation hints are not archived |
+| `sandbox:route-owner:*` | No TTL | Every address is indexed twice: under `id:{HostID}` and under `ip:{HostIP}` as written in the route, because CubeProxy dials `node:endpoint[HostID]` and falls back to `HostIP`. A claim through either index evicts the old owner, so a stale route is caught whether the node came back on a new IP or another node took over the old IP. When one live node moves to a new IP and another live node takes over the old one, a sandbox on the first node can be evicted by a claim on the second: it answers 502 until its route is rewritten (pause and resume it, or recreate it), never reaching the wrong sandbox. Indexes written on create/resume; an evicting sandbox overwrites the entry it takes over. Pause, delete, and a resume that drops an address release the sandbox's own entries with a compare-and-delete Lua script. Release is best-effort: a failed DEL is logged, so a claim can survive until the next write or a manual cleanup. No TTL by design — a paused sandbox can outlive any fixed TTL and a stale claim is harmless (the eviction check verifies the owner still routes to the address) |
 | `task:describe` | Fixed TTL | `EXPIRE` on write, default 86400s (`describe_task_expire_time`) |
 | `instance:info` / `instance:meta` | No TTL | Managed per instance lifecycle; may be augmented later |
 | `sandbox:lifecycle:meta` | No TTL | Written on sandbox create, `HDEL` on destroy |
-| `sandbox:lifecycle:events` | MAXLEN ~ | Stream trimmed on each `XADD` (default ~100000) |
-| `sandbox:lifecycle:state` | SET TTL | `EX` on each write (cube-lifecycle-manager default 60s); released on rollback or sandbox delete |
-| `lock:lifecycle-manager:leader` | Renewable lease | Acquired with `SET NX PX` (default 10s); renewed and released with a token-checked, single-key `WATCH`/`MULTI`/`EXEC` transaction; no Lua/EVAL |
 | `lock:sandbox` | SET NX EX (op-specific) | Crash/leak safety net only; normal unlock is token-safe Lua (`GET` must match holder token before `DEL`). TTLs: pause **180s**, resume/delete **120s**, default **60s** (`CubeMaster/pkg/sandboxlock`). No renew. |
-| `cube_proxy:registry` | No TTL (heartbeat-derived) | Written by each CubeProxy replica on startup; entries are `HDEL`'d by cube-lifecycle-manager once the corresponding heartbeat expires |
-| `cube_proxy:heartbeat` | Sorted Set expiry | Score = last heartbeat unix ms; entries older than `heartbeat_ttl` (default 15s) are removed via `ZREMRANGEBYSCORE` |
 | Cache keys (future) | TTL required | Must be declared on write and registered in this document |
 
 ## 7. Per-service implementation
@@ -162,13 +151,14 @@ See the `redis` tags on `InstanceInfoMap` in [`CubeMaster/pkg/base/types/redis.g
 - Business read/write: [`pkg/localcache`](https://github.com/tencentcloud/CubeSandbox/tree/master/CubeMaster/pkg/localcache), [`pkg/instancecache`](https://github.com/tencentcloud/CubeSandbox/tree/master/CubeMaster/pkg/instancecache)
 - Sandbox lifecycle lock: [`pkg/sandboxlock`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeMaster/pkg/sandboxlock/lock.go)
 - Config (`redis:` block): `node_metric_ttl_sec` (node-metric TTL in seconds)
+- Route writes on every create and resume, eviction, the pause strip and owner-index release run single-key Lua scripts (`EVAL`). Redis must allow scripting: if `EVAL` is disabled or denied by ACL, create and resume fail.
 
 ### CubeProxy (OpenResty / Lua)
 
 - Key builders: [`lua/redis_keys.lua`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeProxy/lua/redis_keys.lua)
 - Business reads: [`lua/sandbox_backend.lua`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeProxy/lua/sandbox_backend.lua), [`lua/utils.lua`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeProxy/lua/utils.lua)
 - CubeProxy resolves `HostID` via `cube:v1:shared:node:endpoint` with a fixed 10s local cache TTL, falling back to `HostIP` when `HostID` is absent or unresolved
-- CubeProxy is **read-only** for keys under `shared`; it does not write them
+- CubeProxy reads sandbox routes and node endpoints; its registration worker writes only replica endpoints and heartbeats for CubeMaster's route-cache purge. These are not sandbox activity signals.
 
 ### CubeAPI (Rust, reserved)
 

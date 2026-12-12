@@ -6,6 +6,7 @@ package node
 import (
 	"encoding/json"
 	"flag"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -32,14 +33,13 @@ func stubServer(t *testing.T, status int, body interface{}) *httptest.Server {
 	}))
 }
 
-// setupStubServer starts a test server and wires package-level serverList/port.
-// Returns the server, host, and port for --address/--port flags.
+// setupStubServer starts a test server. Returns the server, host, and port
+// for the --address/--port flags; actions initialize the package globals from
+// the CLI context themselves.
 func setupStubServer(t *testing.T, status int, body interface{}) (*httptest.Server, string, string) {
 	t.Helper()
 	srv := stubServer(t, status, body)
 	host, p, _ := net.SplitHostPort(srv.Listener.Addr().String())
-	serverList = []string{host}
-	port = p
 	return srv, host, p
 }
 
@@ -68,27 +68,36 @@ var listFlags = []cli.Flag{
 	cli.BoolFlag{Name: "unassigned-machine-type"},
 }
 
-// capturedRequest records the path and query of the last request.
+// capturedRequest records the method, path, query and JSON body of the last
+// request, plus how many requests the server received.
 type capturedRequest struct {
-	path  string
-	query url.Values
+	method string
+	hits   int
+	path   string
+	query  url.Values
+	body   map[string]any
 }
 
 // setupCaptureServer starts a stub server that records request details and
-// returns body. It also wires the package-level serverList/port.
+// returns body. It does not touch the package globals; callers must build a
+// CLI context so the action initializes them.
 func setupCaptureServer(t *testing.T, body interface{}) (*httptest.Server, *capturedRequest, string, string) {
 	t.Helper()
 	cap := &capturedRequest{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cap.hits++
+		cap.method = r.Method
 		cap.path = r.URL.Path
 		cap.query = r.URL.Query()
+		if r.Body != nil {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &cap.body)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		data, _ := json.Marshal(body)
 		_, _ = w.Write(data)
 	}))
 	host, p, _ := net.SplitHostPort(srv.Listener.Addr().String())
-	serverList = []string{host}
-	port = p
 	return srv, cap, host, p
 }
 
@@ -271,7 +280,7 @@ func TestDoHttpReq_EmptyBody(t *testing.T) {
 	defer srv.Close()
 	ctx := newCommandContext(t, "test", nil, h, p, nil)
 	var rsp map[string]string
-	err := doHttpReq(ctx, buildURL(serverList[0], "/x"), http.MethodGet, "req-1", nil, &rsp)
+	err := doHttpReq(ctx, srv.URL+"/x", http.MethodGet, "req-1", nil, &rsp)
 	assert.NoError(t, err)
 	assert.Equal(t, "1", rsp["ok"])
 }
@@ -287,4 +296,61 @@ func TestDeleteAction_MultiNodeErrorOnce(t *testing.T) {
 	assert.Contains(t, err.Error(), "delete failed: node-1")
 	assert.Contains(t, err.Error(), "delete failed: node-2")
 	assert.Empty(t, stderr)
+}
+
+// TestMarkDownSendsNoOverrides verifies mark-down posts to the down endpoint
+// with no body: the absent label is the only precondition.
+func TestMarkDownSendsNoOverrides(t *testing.T) {
+	srv, cap, h, p := setupCaptureServer(t, map[string]any{"node_id": "node-1", "state": "down"})
+	defer srv.Close()
+	flags := []cli.Flag{cli.BoolFlag{Name: "json"}}
+	ctx := newCommandContext(t, "mark-down", flags, h, p, []string{"node-1"})
+
+	var err error
+	captureStdout(t, func() { err = dispositionMarkDownAction(ctx) })
+	assert.NoError(t, err)
+	assert.Equal(t, "/internal/v1/nodes/node-1/down", cap.path)
+	assert.Nil(t, cap.body)
+}
+
+// TestDispositionActionsInitializeHTTPFromContext is the regression test for
+// the port-loss bug: each action must read --port from the CLI context before
+// building its URL. The globals are reset to simulate a fresh process.
+func TestDispositionActionsInitializeHTTPFromContext(t *testing.T) {
+	jsonFlag := cli.BoolFlag{Name: "json"}
+	sandboxFlag := cli.StringSliceFlag{Name: "sandbox"}
+
+	cases := []struct {
+		name   string
+		flags  []cli.Flag
+		args   []string
+		path   string
+		action func(*cli.Context) error
+	}{
+		{"recover", []cli.Flag{jsonFlag}, []string{"node-1"}, "/internal/v1/nodes/node-1/recovery", dispositionRecoverAction},
+		{"mark-down", []cli.Flag{jsonFlag}, []string{"node-1"}, "/internal/v1/nodes/node-1/down", dispositionMarkDownAction},
+		{"destroy-sandboxes", []cli.Flag{sandboxFlag, jsonFlag}, []string{"node-1"}, "/internal/v1/nodes/node-1/sandboxes/destroy", dispositionDestroyAction},
+		{"evacuate", []cli.Flag{cli.BoolFlag{Name: "confirm-host-down"}, cli.BoolFlag{Name: "dry-run"}, sandboxFlag, jsonFlag}, []string{"--dry-run", "node-1"}, "/internal/v1/nodes/node-1/evacuations", dispositionEvacuateAction},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, cap, h, p := setupCaptureServer(t, map[string]any{"node_id": "node-1"})
+			defer srv.Close()
+
+			// Simulate a fresh process: package globals must not leak in.
+			serverList = nil
+			port = ""
+
+			ctx := newCommandContext(t, tc.name, tc.flags, h, p, tc.args)
+			var err error
+			captureStdout(t, func() { err = tc.action(ctx) })
+
+			assert.NoError(t, err)
+			assert.Equal(t, 1, cap.hits)
+			assert.Equal(t, http.MethodPost, cap.method)
+			assert.Equal(t, tc.path, cap.path)
+			assert.Equal(t, p, port)
+		})
+	}
 }

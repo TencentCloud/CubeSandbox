@@ -71,7 +71,6 @@ GO_BUILD_ARTIFACT_DIRS := \
 	$(ROOT_DIR)/Cubelet/coverage \
 	$(ROOT_DIR)/CubeOps/bin \
 	$(ROOT_DIR)/CubeProxy/bin \
-	$(ROOT_DIR)/cube-lifecycle-manager/bin \
 	$(ROOT_DIR)/examples/cube-bench/bin \
 	$(ROOT_DIR)/examples/volume/s3/bin \
 	$(CUBELET_COW_THIRD_PARTY_DIR) \
@@ -148,7 +147,6 @@ help:
 	@printf "  cube-s3lvol-test Run CubeS3lvol offline integration tests in Docker\n"
 	@printf "  cubecow-smoke Build cubecow smoke test CLI in Docker\n"
 	@printf "  cubecow-test-native Build SDK artifacts and run native tests in Docker\n"
-	@printf "  cube-proxy-sidecar Build cube-proxy-sidecar (developer-only; not in 'all')\n"
 	@printf "  cube-volume-s3 Build the S3-compatible Volume plugin in Docker\n"
 	@printf "  cube-volume-s3-test Run S3 Volume plugin unit tests in Docker\n"
 	@printf "  cube-volume-nfs Build the NFS Volume plugin in Docker\n"
@@ -173,6 +171,7 @@ help:
 	@printf "  cubelet-test  Run Cubelet unit tests with coverage in Docker\n"
 	@printf "  cubelet-test-fast Run Cubelet unit tests without coverage in Docker\n"
 	@printf "  cubelet-mount-test Run Cubelet mount tests in privileged Docker\n"
+	@printf "  cubevs-test   Run CubeVS unit tests in privileged Docker\n"
 	@printf "  cube-proxy-test Run CubeProxy unit tests locally\n"
 	@printf "  cube-api-test Run CubeAPI unit tests in Docker\n"
 	@printf "  cubeops-test  Run CubeOps unit tests in Docker\n"
@@ -181,8 +180,12 @@ help:
 	@printf "  cubedb-test   Run CubeDB unit tests on the host\n"
 	@printf "  blobstore-test Run pkgs/blobstore unit tests on the host\n"
 	@printf "  sandboxrestart-test Run pkgs/sandboxrestart unit tests on the host\n"
+	@printf "  snapshotmode-test Run pkgs/snapshotmode unit tests on the host\n"
+	@printf "  kernelcmdline-test Run pkgs/kernelcmdline unit tests on the host\n"
+	@printf "  redisx-test   Run Redis Cluster unit tests on the host\n"
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
-	@printf "  cube-lifecycle-manager-test Run cube-lifecycle-manager unit tests in Docker\n"
+	@printf "  cubebench-test Run CubeBench tests\n"
+	@printf "  cubeegress-test Run CubeEgress iptables-init tests\n"
 	@printf "  agent-test    Run cube-agent unit tests in Docker\n"
 	@printf "  hypervisor-test Run hypervisor --lib --bins unit tests in Docker\n"
 	@printf "  guest-kernel  Build guest kernel vmlinux/Image (KERNEL_SRC=...; native or cross x86_64<->aarch64)\n"
@@ -430,11 +433,6 @@ cube-volume-nfs: builder-image
 	@mkdir -p "$(OUTPUT_DIR)"
 	$(MAKE) builder-run BUILDER_CMD="mkdir -p /workspace/_output/bin && cd /workspace/examples/volume/nfs && CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -trimpath -ldflags '-s -w' -o /workspace/_output/bin/cube-volume-nfs ./cmd/cube-volume-nfs"
 
-.PHONY: cube-proxy-sidecar
-cube-proxy-sidecar: builder-image
-	@mkdir -p "$(OUTPUT_DIR)"
-	$(MAKE) builder-run BUILDER_CMD="mkdir -p /workspace/_output/bin && cd /workspace/CubeProxy/sidecar && go mod download && CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -trimpath -tags 'netgo osusergo' -ldflags '-s -w' -o /workspace/_output/bin/cube-proxy-sidecar ./cmd/sidecar"
-
 .PHONY: agent
 agent: builder-image
 	@mkdir -p "$(OUTPUT_DIR)"
@@ -539,6 +537,10 @@ cubelet-test: builder-image
 cubelet-test-fast: builder-image
 	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/CubeNet/cubevs && make gen && cd /workspace/Cubelet && go mod download && make proto && make test-fast'
 
+.PHONY: cubelet-admission-race-test
+cubelet-admission-race-test: builder-image
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/CubeNet/cubevs && make gen && cd /workspace/Cubelet && go mod download && make proto && go test -race -short -gcflags=all=-l -count=1 -p=2 -timeout=5m ./services/cubebox ./plugins/cube/internals/cgroup -run TestAdmission\|TestCreateAndResume\|TestCreateHoldsAdmission\|TestCreateFromPause\|TestCreateRejectsBefore\|TestCreateKeepsAssigned\|TestResumeQuota\|TestAdmittedCreate'
+
 # Keep the ordinary Cubelet gate unprivileged while still exercising tests that
 # call mount(2) in CI. Run every storage test protected by requireRoot; the full
 # package also contains unrelated timing-sensitive tests. Patchoverlay's other
@@ -548,7 +550,7 @@ cubelet-test-fast: builder-image
 # cleanup or a later unprivileged builder may require ownership repair.
 .PHONY: cubelet-mount-test
 cubelet-mount-test: builder-image
-	$(MAKE) builder-run BUILDER_USER=0:0 BUILDER_RUN_EXTRA_MOUNTS='--privileged' BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/Cubelet && go mod download && CI=true go test -count=1 ./plugins/snapshots/overlay/patchoverlay -run TestRemoveDirectory && CI=true go test -count=1 ./storage -run TestNewExt4\|TestParam\|TestCreateDestroy\|TestCleanupTemplateLocalData\|TestCreateWithTimeoutCtx\|TestCreateWithInvalidParam\|TestCreateCubeboxBySnap\|TestInit\|TestSnapCreateCubebox && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 ./cmd/cube-mntns-init && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 cmd/cubelet/state_tmpfs.go cmd/cubelet/root_shared_mount.go cmd/cubelet/state_tmpfs_test.go cmd/cubelet/root_shared_mount_test.go'
+	$(MAKE) builder-run BUILDER_USER=0:0 BUILDER_RUN_EXTRA_MOUNTS='--privileged' BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/Cubelet && go mod download && CI=true go test -count=1 ./plugins/snapshots/overlay/patchoverlay -run TestRemoveDirectory && CI=true go test -count=1 ./storage -run TestNewExt4\|TestParam\|TestCreateDestroy\|TestCleanupTemplateLocalData\|TestCreateWithTimeoutCtx\|TestCreateWithInvalidParam\|TestCreateCubeboxBySnap\|TestInit\|TestSnapCreateCubebox\|TestCleanupHostDirVolumes\|TestRemoveEmptyHostDirTree && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 ./cmd/cube-mntns-init && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 cmd/cubelet/state_disk.go cmd/cubelet/root_shared_mount.go cmd/cubelet/state_disk_test.go cmd/cubelet/root_shared_mount_test.go && CI=true go test -count=1 ./pkg/utils -run TestIsMountPoint'
 
 .PHONY: cube-proxy-test
 cube-proxy-test:
@@ -581,6 +583,17 @@ blobstore-test:
 .PHONY: sandboxrestart-test
 sandboxrestart-test:
 	cd pkgs/sandboxrestart && go test ./...
+
+# pkgs/snapshotmode is stdlib-only, so no module download is needed.
+.PHONY: snapshotmode-test
+snapshotmode-test:
+	cd pkgs/snapshotmode && go test ./...
+
+# pkgs/kernelcmdline is stdlib-only shared security policy.
+.PHONY: kernelcmdline-test
+kernelcmdline-test:
+	cd pkgs/kernelcmdline && go test ./...
+
 .PHONY: redisx-test
 redisx-test:
 	cd pkgs/redisx && go test ./...
@@ -601,10 +614,6 @@ cubebench-test:
 .PHONY: cubeegress-test
 cubeegress-test:
 	bash CubeEgress/tests/cube-egress-iptables-init_test.sh
-
-.PHONY: cube-lifecycle-manager-test
-cube-lifecycle-manager-test: builder-image
-	$(MAKE) builder-run BUILDER_CMD='cd /workspace/cube-lifecycle-manager && go mod download && go test ./...'
 
 # cubevs-test runs the CubeNet/cubevs module's own unit tests (dataplane policy,
 # DNS learning, migration, dump, classify), which the cubelet targets never
@@ -723,6 +732,8 @@ ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
 	@$(MAKE) -C pkgs/blobstore fmt
 	@printf '  %-8s %s\n' "FMT" "sandboxrestart"
 	@$(MAKE) -C pkgs/sandboxrestart fmt
+	@printf '  %-8s %s\n' "FMT" "kernelcmdline"
+	@$(MAKE) -C pkgs/kernelcmdline fmt
 	@printf '  %-8s %s\n' "FMT" "CubeMaster"
 	@$(MAKE) -C CubeMaster fmt
 	@printf '  %-8s %s\n' "FMT" "CubeTemplateCenter"
@@ -735,8 +746,6 @@ ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
 	@$(MAKE) -C OpsAgent fmt
 	@printf '  %-8s %s\n' "FMT" "CubeShim"
 	@$(MAKE) -C CubeShim fmt
-	@printf '  %-8s %s\n' "FMT" "cube-lifecycle-manager"
-	@$(MAKE) -C cube-lifecycle-manager fmt
 	@printf '  %-8s %s\n' "FMT" "hypervisor"
 	@$(MAKE) -C hypervisor fmt
 	@printf '  %-8s %s\n' "FMT" "sdk/go"

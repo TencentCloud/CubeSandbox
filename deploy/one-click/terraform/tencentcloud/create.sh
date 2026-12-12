@@ -4,6 +4,11 @@
 # plane + CVM compute nodes) with Terraform. Run it from inside an extracted
 # release bundle (or the source tree). Tear everything down with destroy.sh.
 #
+# DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):
+#   This Terraform deployer is in maintenance-only mode. For new production
+#   clusters, use Hybrid Deployment (docs/guide/hybrid-deploy.md) or Kubernetes
+#   Helm Deployment (docs/guide/kubernetes/).
+#
 # Required credentials:
 #   TENCENTCLOUD_SECRET_ID / TENCENTCLOUD_SECRET_KEY   (https://console.cloud.tencent.com/cam/capi)
 #
@@ -17,7 +22,9 @@
 #   TENCENTCLOUD_ALLOW_INSECURE_DEFAULTS allow the built-in demo passwords on a non-interactive run (0)
 #   TENCENTCLOUD_LOCAL_BUNDLE            path to cube-sandbox-one-click-*.tar.gz (auto-detected inside a bundle)
 #   TENCENTCLOUD_PVM_KERNEL_VMLINUX      path to vmlinux-pvm (only if the bundle ships none)
-#   TENCENTCLOUD_PVM_KERNEL_RPM_URL      PVM kernel RPM URL (OpenCloudOS mirror default)
+#   TENCENTCLOUD_PVM_KERNEL_RPM_URL      kernel-core RPM URL (companions are derived from it;
+#                                        a legacy monolithic kernel-*-pvm.host URL is rejected)
+#   CUBE_UPGRADE_PVM_KERNEL              upgrade existing PVM host kernels to the target release (0)
 #   TENCENTCLOUD_SSH_PORT                SSH port on compute nodes through the jumpserver (22)
 #   TENCENTCLOUD_SSH_PRIVATE_KEY_PATH    SSH private key (default ./.ssh/id_rsa, auto-generated)
 #   TENCENTCLOUD_SSH_PUBLIC_KEY_PATH     SSH public key  (default ./.ssh/id_rsa.pub)
@@ -25,6 +32,7 @@
 #
 # Usage: ./create.sh [-h|--help]
 
+set +x
 set -euo pipefail
 
 # Harden permissions for everything this deployer writes locally — Terraform
@@ -47,9 +55,6 @@ esac
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
-
-# Ensure the .kube directory exists (required when the kubernetes provider initializes)
-mkdir -p "$SCRIPT_DIR/.kube"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -604,35 +609,25 @@ EOF
 }
 
 # ---------------------------------------------------------------
-# prepare_cubeproxy_nginx_conf — ensure the cubeproxy-nginx.conf required by
-#   tke-addons.tf exists. The Kubernetes deployment mounts this file so the
-#   admin listener is reachable by cube-lifecycle-manager.
+# The private admin listener is for CubeMaster's per-replica route-cache purge.
 # ---------------------------------------------------------------
-prepare_cubeproxy_nginx_conf() {
-	local dst="${SCRIPT_DIR}/cubeproxy-nginx.conf"
-	if [ -f "${dst}" ]; then
-		# Stale pre-gRPC templates would leave Service:9090 open with no nginx
-		# listener. Force regeneration when the gRPC placeholder is missing.
-		if grep -q -F '__CUBE_PROXY_GRPC_PORT__' "${dst}" \
-			&& grep -q -F '__CUBE_PROXY_ADMIN_PORT__' "${dst}"; then
-			return 0
-		fi
-		echo -e "  ${YELLOW}⚠ existing cubeproxy-nginx.conf lacks __CUBE_PROXY_GRPC_PORT__ or __CUBE_PROXY_ADMIN_PORT__; regenerating${NC}"
-		rm -f "${dst}"
-	fi
+_current_cubeproxy_template() {
+	local token
+	for token in __CUBE_PROXY_GRPC_PORT__ __CUBE_PROXY_ADMIN_PORT__ 'env CUBE_PROXY_ADMIN_TOKEN;' 'env CUBE_IDLE_MASTER_ADDR;' '/includes/master_wake.inc;'; do
+		grep -qF "$token" "$1" || return 1
+	done
+}
 
-	local src
-	src="${SCRIPT_DIR}/../../cubeproxy/nginx.conf.template"
-	if [ -f "${src}" ]; then
-		cp -f "${src}" "${dst}"
-		if ! grep -q -F '__CUBE_PROXY_GRPC_PORT__' "${dst}" \
-			|| ! grep -q -F '__CUBE_PROXY_ADMIN_PORT__' "${dst}"; then
-			rm -f "${dst}"
-			echo -e "  ${RED}✗ cubeproxy nginx template is missing __CUBE_PROXY_GRPC_PORT__ or __CUBE_PROXY_ADMIN_PORT__; refusing stale ${src}${NC}" >&2
-			return 1
-		fi
-		echo -e "  ${GREEN}✓ Generated cubeproxy-nginx.conf from ${src}${NC}"
+prepare_cubeproxy_nginx_conf() {
+	local dst="${SCRIPT_DIR}/cubeproxy-nginx.conf" src
+	if [ -f "$dst" ] && _current_cubeproxy_template "$dst"; then
 		return 0
+	fi
+	src="${SCRIPT_DIR}/../../cubeproxy/nginx.conf.template"
+	if [ -f "$src" ]; then
+		_current_cubeproxy_template "$src" || { echo 'Stale CubeProxy template; use the matching release bundle.' >&2; return 1; }
+		cp -f "$src" "$dst"
+		return
 	fi
 
 	src="${SCRIPT_DIR}/../../../../CubeProxy/nginx.conf"
@@ -656,6 +651,7 @@ EOF
 				"${src}"
 		} >"${dst}"
 		local token
+		_current_cubeproxy_template "$dst" || { echo 'CubeProxy source lacks current wake and purge endpoints.' >&2; return 1; }
 		for token in __CUBE_PROXY_HTTP_PORT__ __CUBE_PROXY_HTTPS_PORT__ __CUBE_PROXY_GRPC_PORT__ __CUBE_PROXY_ADMIN_LISTEN__ __CUBE_PROXY_ADMIN_PORT__ __CUBE_PROXY_SSL_CERT__ __CUBE_PROXY_SSL_KEY__; do
 			if ! grep -q -F "${token}" "${dst}"; then
 				rm -f "${dst}"
@@ -667,36 +663,8 @@ EOF
 		return 0
 	fi
 
-	cat >"${dst}" <<'EOF'
-user root;
-worker_processes auto;
-error_log /data/log/cube-proxy/error.log notice;
-daemon off;
-events { worker_connections 100000; }
-http {
-  include mime.types;
-  default_type application/octet-stream;
-  server {
-    listen __CUBE_PROXY_HTTP_PORT__;
-    server_name _;
-    location / { return 404; }
-  }
-  server {
-    listen __CUBE_PROXY_HTTPS_PORT__ ssl;
-    server_name _;
-    ssl_certificate /usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_CERT__;
-    ssl_certificate_key /usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_KEY__;
-    location / { return 404; }
-  }
-  server {
-    listen __CUBE_PROXY_ADMIN_LISTEN__:__CUBE_PROXY_ADMIN_PORT__;
-    server_name _;
-    location / { return 404; }
-  }
-}
-EOF
-	echo -e "  ${YELLOW}⚠ cube-proxy nginx source not found; generated a minimal fallback that only satisfies probes and will not proxy sandbox traffic${NC}" >&2
-	return 0
+	echo 'Missing CubeProxy nginx template; use a complete matching release bundle.' >&2
+	return 1
 }
 
 # cube-proxy's nginx.conf hard-codes these two TLS files; the cubeproxy-certs
@@ -889,17 +857,21 @@ setup_env() {
 	TENCENTCLOUD_USE_CFS="${TENCENTCLOUD_USE_CFS:-false}"
 	export TF_VAR_use_tcr="$TENCENTCLOUD_USE_TCR"
 	export TF_VAR_use_cfs="$TENCENTCLOUD_USE_CFS"
-	CUBE_IMAGE_TAG="${TENCENTCLOUD_CUBE_IMAGE_TAG:-v0.8.0}"
+	CUBE_IMAGE_TAG="${TENCENTCLOUD_CUBE_IMAGE_TAG:-v0.9.0}"
 	export TF_VAR_image_tag="$CUBE_IMAGE_TAG"
 	export TF_VAR_image_registry="${TENCENTCLOUD_IMAGE_REGISTRY:-cube-sandbox-cn.tencentcloudcr.com}"
 	export TF_VAR_image_namespace="${TENCENTCLOUD_IMAGE_NAMESPACE:-cube-sandbox}"
-	export TF_VAR_cubemaster_image="${TENCENTCLOUD_CUBEMASTER_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-master:${CUBE_IMAGE_TAG}}"
+	export TF_VAR_cubemaster_image="${TENCENTCLOUD_CUBEMASTER_IMAGE:-}"
 	export TF_VAR_templatecenter_image="${TENCENTCLOUD_CUBETEMPLATECENTER_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-templatecenter:${CUBE_IMAGE_TAG}}"
 	export TF_VAR_cubeapi_image="${TENCENTCLOUD_CUBEAPI_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-api:${CUBE_IMAGE_TAG}}"
 	export TF_VAR_cubeops_image="${TENCENTCLOUD_CUBEOPS_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-ops:${CUBE_IMAGE_TAG}}"
-	export TF_VAR_cubeproxy_image="${TENCENTCLOUD_CUBEPROXY_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:${CUBE_IMAGE_TAG}}"
+	export TF_VAR_cubeproxy_image="${TENCENTCLOUD_CUBEPROXY_IMAGE:-}"
+	if [[ $TENCENTCLOUD_USE_TCR != true && (-z $TF_VAR_cubemaster_image || -z $TF_VAR_cubeproxy_image) ]]; then
+		echo 'Supply matching TENCENTCLOUD_CUBEMASTER_IMAGE and TENCENTCLOUD_CUBEPROXY_IMAGE, or build the matching bundle in TCR.' >&2
+		return 1
+	fi
 	export TF_VAR_webui_image="${TENCENTCLOUD_WEBUI_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-webui:${CUBE_IMAGE_TAG}}"
-	export TF_VAR_cube_lifecycle_manager_image="${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:${CUBE_IMAGE_TAG}}"
+	export TF_VAR_cube_proxy_admin_port="${TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT:-8082}"
 	SSH_PORT="${TENCENTCLOUD_SSH_PORT:-22}"
 	[ -n "${TENCENTCLOUD_MYSQL_PASSWORD:-}" ] && export TF_VAR_mysql_root_password="$TENCENTCLOUD_MYSQL_PASSWORD"
 	[ -n "${TENCENTCLOUD_REDIS_PASSWORD:-}" ] && export TF_VAR_redis_password="$TENCENTCLOUD_REDIS_PASSWORD"
@@ -914,23 +886,8 @@ setup_env() {
 	export TF_VAR_cube_api_replicas="${TENCENTCLOUD_CUBE_API_REPLICAS:-1}"
 	export TF_VAR_cube_ops_replicas="${TENCENTCLOUD_CUBE_OPS_REPLICAS:-2}"
 	export TF_VAR_cube_proxy_replicas="${TENCENTCLOUD_CUBE_PROXY_REPLICAS:-1}"
-	export TF_VAR_cube_lifecycle_manager_replicas="${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS:-2}"
 	export TF_VAR_cube_webui_replicas="${TENCENTCLOUD_CUBE_WEBUI_REPLICAS:-1}"
-	export TF_VAR_cube_lifecycle_manager_default_idle_timeout="${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DEFAULT_IDLE_TIMEOUT:-5m}"
-	export TF_VAR_cube_lifecycle_manager_heartbeat_ttl="${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_HEARTBEAT_TTL:-15s}"
-	export TF_VAR_cube_lifecycle_manager_discovery_refresh="${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DISCOVERY_REFRESH:-3s}"
-	# CLM active-standby. Election must stay in step with the replica count:
-	# 2 replicas without it means two uncoordinated actors, not HA. tke-addons.tf
-	# has preconditions on both directions.
-	export TF_VAR_cube_lifecycle_manager_leader_election_enabled="${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_ELECTION_ENABLED:-true}"
-	export TF_VAR_cube_lifecycle_manager_leader_lease_ttl="${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_LEASE_TTL:-10s}"
-	export TF_VAR_cube_lifecycle_manager_leader_renew_interval="${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RENEW_INTERVAL:-3s}"
-	export TF_VAR_cube_lifecycle_manager_leader_retry_interval="${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL:-1s}"
-	export TF_VAR_cube_admin_token="${TENCENTCLOUD_CUBE_ADMIN_TOKEN:-}"
-	export TF_VAR_cube_proxy_heartbeat_interval_ms="${TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS:-5000}"
-	# cube-proxy admin port (host-network admin listener, auto-pause coordination).
-	# Mirrors the systemd path's CUBE_PROXY_ADMIN_PORT; the TF default stays 8082.
-	export TF_VAR_cube_proxy_admin_port="${TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT:-8082}"
+	export TF_VAR_cube_api_allow_get_host_port="${TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT:-false}"
 	# Network exposure mode. Default (false) fronts cube-api/cube-proxy/cube-webui
 	# with VPC-internal CLBs; set to 'true' for public CLBs reachable from the
 	# internet (see the "Hardening the Public-Facing Services" doc section).
@@ -1000,30 +957,82 @@ _setup_jumpserver_key() {
 	if [ -z "$js_pub_ip" ] || [ ! -f "$key_file" ]; then
 		return 1
 	fi
-	echo -e "  ${CYAN}Uploading the SSH private key to the jumpserver...${NC}"
-	scp -i "${key_file}" -P 443 \
-		-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-		-o ConnectTimeout=10 \
-		"${key_file}" "root@${js_pub_ip}:/root/.ssh/id_rsa" 2>&1 || {
-		echo -e "  ${RED}✗ Private key upload failed${NC}"
+	local ssh_opts=(-i "$key_file" -p 443 -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10)
+	ssh "${ssh_opts[@]}" "root@${js_pub_ip}" \
+		'umask 077; mkdir -p /root/.ssh /root/.kube && cat > /root/.ssh/id_rsa && chmod 600 /root/.ssh/id_rsa' <"$key_file" || {
+		echo "Cannot deliver credentials to the verified jumpserver ($js_pub_ip:443); verify/pin the SSH host key and rerun." >&2
 		return 1
 	}
-	ssh -i "${key_file}" -p 443 \
-		-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-		-o ConnectTimeout=10 root@"${js_pub_ip}" \
-		"mkdir -p /root/.ssh /root/.kube && chmod 700 /root/.ssh && chmod 600 /root/.ssh/id_rsa" 2>&1 || true
-	echo -e "  ${GREEN}✓ jumpserver can now reach the internal nodes${NC}"
-
-	# Upload kubeconfig
 	if terraform output -raw tke_kube_config 2>/dev/null | grep -q '^apiVersion'; then
-		echo -e "  ${CYAN}Uploading kubeconfig to the jumpserver...${NC}"
-		terraform output -raw tke_kube_config 2>/dev/null |
-			ssh -i "${key_file}" -p 443 \
-				-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-				-o ConnectTimeout=10 root@"${js_pub_ip}" \
-				"cat > /root/.kube/config && chmod 600 /root/.kube/config" 2>&1 || true
+		terraform output -raw tke_kube_config 2>/dev/null | ssh "${ssh_opts[@]}" "root@${js_pub_ip}" \
+			'umask 077; cat > /root/.kube/config && chmod 600 /root/.kube/config' || return 1
 		echo -e "  ${GREEN}✓ kubeconfig uploaded${NC}"
 	fi
+}
+
+# A targeted addon apply does not retire old controllers. Require a completed
+# operator handoff in both the active cluster and the selected Terraform state.
+_require_retired_controller_absent() {
+	local state js
+	state=$(terraform state list) || { echo 'Cannot verify Terraform state for controller handoff.' >&2; return 1; }
+	if grep -Eq '(^|\.)kubernetes_(deployment|service|secret)\.cube_lifecycle_manager(_conf)?(\[|$)' <<<"$state"; then
+		echo 'Retired lifecycle resources remain in Terraform state. Drain the old service and complete a reviewed cleanup in the original state before retrying.' >&2
+		return 1
+	fi
+	js=$(_js_pub_ip) || return 1
+	ssh -i "${TENCENTCLOUD_SSH_PRIVATE_KEY_PATH:-$SSH_PRI_KEY}" -p 443 \
+		-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 root@"${js}" 'bash -s' <<'CHECK_HANDOFF'
+set -eu
+retired=cube-lifecycle-manager
+for kind in deployments.apps replicasets.apps pods; do
+    # Check names as well as the original app label, including terminating Pods
+    # and orphan ReplicaSets capable of restarting a writer after a handoff.
+    objects=$(kubectl -n cubesandbox get "$kind" --request-timeout=15s -o 'custom-columns=NAME:.metadata.name,APP:.metadata.labels.app' --no-headers) || exit 1
+    while read -r name app; do
+        if [[ $name == "$retired" || $name == "$retired"-* || $app == "$retired" ]]; then
+            echo "Retired $kind/$name still exists in cubesandbox; scaling to zero is not a handoff." >&2
+            exit 1
+        fi
+    done <<<"$objects"
+done
+CHECK_HANDOFF
+}
+
+# Validate the external Secrets where kubectl runs. Only public node identities
+# cross SSH; Secret data never reaches the calling shell or Terraform.
+_require_role_secrets() {
+	local nodes js
+	nodes=$(terraform output -json compute_private_ips | jq -cer 'select(type == "array" and all(.[]; type == "string" and test("^[0-9.]+$")))') || return 1
+	js=$(_js_pub_ip) || return 1
+	ssh -i "${TENCENTCLOUD_SSH_PRIVATE_KEY_PATH:-$SSH_PRI_KEY}" -p 443 \
+		-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 root@"${js}" "python3 - '$nodes'" <<'CHECK_SECRETS'
+import base64, json, re, subprocess, sys
+
+def unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError()
+    return result
+
+try:
+    names = ['cubemaster-idle', 'cube-proxy-idle']
+    keys = ['CUBE_PROXY_ADMIN_TOKEN']
+    roles = []
+    for name in names:
+        raw = subprocess.check_output(['kubectl', '-n', 'cubesandbox', 'get', 'secret', name, '-o', 'json'], stderr=subprocess.DEVNULL, timeout=20)
+        fields = json.loads(raw)['data']
+        if set(fields) != set(keys):
+            raise ValueError()
+        roles.append({k: base64.b64decode(v, validate=True).decode('ascii') for k,v in fields.items()})
+    master, proxy = roles
+    if master != proxy:
+        raise ValueError()
+    tokens = list(master.values())
+    if not all(isinstance(t, str) and re.fullmatch(r'[A-Za-z0-9_-]{32,256}', t) for t in tokens) or len(set(tokens)) != len(tokens):
+        raise ValueError()
+except Exception:
+    sys.exit(1)
+CHECK_SECRETS
 }
 
 # Execute kubectl commands on the jumpserver
@@ -1588,7 +1597,7 @@ build_and_push_images() {
 	reg=$(terraform output -raw tcr_registry_name 2>/dev/null || echo "")
 	ns=$(terraform output -raw tcr_namespace 2>/dev/null || echo "")
 	user=$(terraform output -raw tcr_token_user 2>/dev/null || echo "")
-	tag="${CUBE_IMAGE_TAG:-v0.8.0}"
+	tag="${CUBE_IMAGE_TAG:-v0.9.0}"
 
 	if [ -z "$js_pub_ip" ] || [ -z "$reg" ] || [ -z "$ns" ]; then
 		echo -e "  ${RED}✗ Missing jumpserver / TCR info; cannot build images${NC}"
@@ -1630,7 +1639,7 @@ build_and_push_images() {
 
 	# 4) Build and push (REGISTRY/NAMESPACE/TAG match the defaults in tke-addons.tf)
 	echo -e "  ${CYAN}Running build_images.sh on the jumpserver: building & pushing${NC}"
-	echo -e "  ${CYAN}  cubemaster/cube-api/cube-ops/cubeproxy/cube-lifecycle-manager/cube-webui → ${reg}/${ns} (tag=${tag})...${NC}"
+	echo -e "  ${CYAN}  cubemaster/cube-templatecenter/cube-api/cube-ops/cubeproxy/cube-webui → ${reg}/${ns} (tag=${tag})...${NC}"
 	echo -e "  ${YELLOW}  (docker build produces a lot of output, please be patient)${NC}"
 	if "${js_ssh[@]}" root@"${js_pub_ip}" \
 		"REGISTRY='${reg}' NAMESPACE='${ns}' TAG='${tag}' PUSH=1 bash '${pkg_root}/terraform/tencentcloud/build_images.sh' all"; then
@@ -1699,7 +1708,7 @@ tcr_build_and_push() {
 	# The image tag was already resolved earlier (env / saved selection /
 	# prompt_deployment_env / default), so don't ask again — just remind which tag
 	# will be built & pushed.
-	echo -e "  ${GREEN}✓ Image tag to build & push: ${CUBE_IMAGE_TAG:-v0.8.0}${NC}"
+	echo -e "  ${GREEN}✓ Image tag to build & push: ${CUBE_IMAGE_TAG:-v0.9.0}${NC}"
 	echo ""
 
 	# Pre-pull the base images the build needs from the in-VPC TCR mirror first
@@ -1952,7 +1961,7 @@ prompt_deployment_env() {
 	select_env TENCENTCLOUD_CUBE_DB "Cube database name" "cube_mvp"
 	select_env TENCENTCLOUD_CUBE_USER "Cube database user" "cube"
 	select_env_secret TENCENTCLOUD_CUBE_PASSWORD "Cube database password" "cube_pass"
-	select_env TENCENTCLOUD_CUBE_IMAGE_TAG "Cube component image tag" "v0.8.0" "dev"
+	select_env TENCENTCLOUD_CUBE_IMAGE_TAG "Cube component image tag" "v0.9.0" "dev"
 
 	# Ask whether to print verbose terraform logs (defaults to off). Runs before
 	# setup_env so the resolved value feeds VERBOSE. An explicit
@@ -3494,6 +3503,11 @@ step6_replace_kernel() {
 	local rpm_name
 	rpm_name=$(basename "$pvm_kernel_url")
 	local rpm_file="/tmp/${rpm_name}"
+	if [ "${pvm_kernel_url/kernel-core-/}" = "$pvm_kernel_url" ]; then
+		echo -e "${RED}✗ TENCENTCLOUD_PVM_KERNEL_RPM_URL must name a kernel-core RPM, for example kernel-core-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm${NC}" >&2
+		echo -e "${RED}  A legacy monolithic kernel-*-pvm.host RPM URL is not a complete host set.${NC}" >&2
+		return 1
+	fi
 
 	# SSH to the target node (through the jumpserver proxy)
 	local ssh_opts=(
@@ -3507,114 +3521,124 @@ step6_replace_kernel() {
 		"${JUMP_PROXY_OPTS[@]}"
 	)
 
-	# Pre-check
+	# Default behavior protects existing PVM hosts from unexpected kernel swaps:
+	# - Non-PVM hosts always install the five-package PVM kernel set.
+	# - Hosts already running the target release skip replacement.
+	# - Hosts already running another PVM kernel (e.g. legacy pvm.host or an
+	#   older .oc9 build) skip replacement unless CUBE_UPGRADE_PVM_KERNEL=1 or
+	#   TENCENTCLOUD_REINSTALL=1 is explicitly set.
+	local kernel_release current_kernel upgrade_pvm
+	kernel_release="${rpm_name#kernel-core-}"
+	kernel_release="${kernel_release%.rpm}"
+	upgrade_pvm="${CUBE_UPGRADE_PVM_KERNEL:-0}"
 	if [ "${REINSTALL:-0}" != "1" ] && [ "${REINSTALL:-0}" != "true" ]; then
-		local kvm_check
-		kvm_check=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "ls -la /dev/kvm 2>&1 && modinfo kvm_pvm 2>&1" 2>&1) || true
-		if echo "$kvm_check" | grep -q "kvm_pvm"; then
-			echo -e "  ${GREEN}✓ /dev/kvm + kvm_pvm ready; the ${label} PVM kernel is already installed, skipping replacement${NC}"
+		current_kernel=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "uname -r" 2>/dev/null | tr -d '[:space:]' || true)
+		if [ "$current_kernel" = "$kernel_release" ]; then
+			echo -e "  ${GREEN}✓ ${label} is already running ${kernel_release}; skipping kernel replacement${NC}"
 			echo -e "  ${CYAN}  (set TENCENTCLOUD_REINSTALL=1 to force a reinstall)${NC}"
 			return 0
 		fi
+		if [ "$upgrade_pvm" != "1" ] && [ "$upgrade_pvm" != "true" ]; then
+			if printf '%s' "$current_kernel" | grep -q 'cubesandbox\.\(oc9\|pvm\.host\)'; then
+				local kvm_check
+				kvm_check=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "ls -la /dev/kvm 2>&1 && modinfo kvm_pvm 2>&1" 2>&1) || true
+				if ! echo "$kvm_check" | grep -q "kvm_pvm"; then
+					echo -e "  ${YELLOW}⚠ ${label} is already on PVM kernel ${current_kernel}, but kvm_pvm was not confirmed; still skipping replacement${NC}"
+				fi
+				echo -e "  ${GREEN}✓ ${label} is already running PVM kernel ${current_kernel}; skipping replacement${NC}"
+				echo -e "  ${CYAN}  (set CUBE_UPGRADE_PVM_KERNEL=1 to upgrade to ${kernel_release})${NC}"
+				return 0
+			fi
+		fi
 	fi
 
-	# 1) Download the RPM on the jumpserver (reusing a previously cached copy).
-	#    Reuse the cache only when the file is NON-EMPTY ([ -s ]): a prior failed
-	#    `wget -O` leaves a 0-byte file that would otherwise be treated as cached
-	#    and distributed/installed as a broken RPM on every rerun. On download
-	#    failure, remove the partial file (no poisoned cache) and surface FAILED so
-	#    the marker check below actually aborts (the old `|| echo FAILED` made the
-	#    remote command exit 0, so a failed download was treated as success).
-	echo -e "  ${CYAN}[1/5] Downloading the PVM kernel RPM on the jumpserver...${NC}"
-	echo -e "  URL: ${pvm_kernel_url}"
-	local _rpm_dl_out
-	_rpm_dl_out=$(ssh -i "${key_file}" -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR root@"${js_public_ip}" "
-    if [ -s ${rpm_file} ]; then
+	local pvm_meta_url pvm_modules_url pvm_devel_url pvm_headers_url
+	pvm_meta_url="${pvm_kernel_url/kernel-core-/kernel-}"
+	pvm_modules_url="${pvm_kernel_url/kernel-core-/kernel-modules-}"
+	pvm_devel_url="${pvm_kernel_url/kernel-core-/kernel-devel-}"
+	pvm_headers_url="${pvm_kernel_url/kernel-core-/kernel-headers-}"
+	local -a rpm_urls=(
+		"$pvm_kernel_url"
+		"$pvm_meta_url"
+		"$pvm_modules_url"
+		"$pvm_devel_url"
+		"$pvm_headers_url"
+	)
+	local -a rpm_files=()
+	local url
+	for url in "${rpm_urls[@]}"; do
+		rpm_files+=("/tmp/$(basename "$url")")
+	done
+
+	# 1) Download the five RPMs on the jumpserver. Reuse a cache entry only when
+	#    the file is non-empty; a failed wget must not leave a 0-byte package.
+	echo -e "  ${CYAN}[1/5] Downloading the PVM host RPM set on the jumpserver...${NC}"
+	local idx _rpm_dl_out
+	for idx in 0 1 2 3 4; do
+		echo -e "  URL: ${rpm_urls[$idx]}"
+		_rpm_dl_out=$(ssh -i "${key_file}" -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR root@"${js_public_ip}" "
+    if [ -s '${rpm_files[$idx]}' ]; then
       echo 'CACHED'
-    elif wget -q --timeout=30 --tries=3 '${pvm_kernel_url}' -O ${rpm_file} && [ -s ${rpm_file} ]; then
+    elif wget -q --timeout=30 --tries=3 '${rpm_urls[$idx]}' -O '${rpm_files[$idx]}' && [ -s '${rpm_files[$idx]}' ]; then
       echo 'DOWNLOADED'
     else
-      rm -f ${rpm_file}
+      rm -f '${rpm_files[$idx]}'
       echo 'FAILED'
     fi
   " 2>&1) || true
-	if ! printf '%s' "$_rpm_dl_out" | grep -qE 'DOWNLOADED|CACHED'; then
-		echo ""
-		echo -e "${RED}✗ RPM download failed${NC}"
-		printf '%s\n' "$_rpm_dl_out" | sed 's/^/    /'
-		return 1
-	fi
-	echo -e "${GREEN}✓ RPM ready (jumpserver:${rpm_file})${NC}"
+		if ! printf '%s' "$_rpm_dl_out" | grep -qE 'DOWNLOADED|CACHED'; then
+			echo ""
+			echo -e "${RED}✗ RPM download failed${NC}"
+			printf '%s\n' "$_rpm_dl_out" | sed 's/^/    /'
+			return 1
+		fi
+	done
+	echo -e "${GREEN}✓ RPM set ready on the jumpserver${NC}"
 
-	# 2) Distribute the RPM from the jumpserver to the target node
+	# 2) Distribute the RPMs from the jumpserver to the target node
 	echo ""
-	echo -e "  ${CYAN}[2/5] Distributing the RPM from the jumpserver to ${label} (${target_ip})...${NC}"
+	echo -e "  ${CYAN}[2/5] Distributing the RPM set from the jumpserver to ${label} (${target_ip})...${NC}"
 	ssh -i "${key_file}" -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR root@"${js_public_ip}" "
-    scp -i /root/.ssh/id_rsa -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 ${rpm_file} root@${target_ip}:${rpm_file}
+    scp -i /root/.ssh/id_rsa -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 ${rpm_files[*]} root@${target_ip}:/tmp/
   " 2>&1 || {
 		echo -e "${RED}✗ RPM distribution failed${NC}"
 		return 1
 	}
-	echo -e "${GREEN}✓ RPM distributed to ${label}${NC}"
+	echo -e "${GREEN}✓ RPM set distributed to ${label}${NC}"
 
-	# 3) Install the RPM
+	# 3) Install the five-package set. installonly packages are installed with
+	#    -i so the previous kernel remains for rollback; kernel-headers is upgraded.
 	echo ""
-	echo -e "  ${CYAN}[3/5] Installing the PVM kernel RPM...${NC}"
-
-	local rpm_basename already_installed
-	rpm_basename="${rpm_name%.rpm}"
-	already_installed=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "rpm -q '${rpm_basename}' 2>&1" || true)
-	if echo "$already_installed" | grep -q "^${rpm_basename}"; then
-		echo -e "${GREEN}✓ Kernel RPM already installed, skipping${NC}"
-	else
-		local install_ok=0
-		local install_out install_exit
-
-		_is_install_success() {
-			local out="$1"
-			local filtered
-			filtered=$(echo "$out" | grep -v "dracut-install:" || true)
-			echo "$filtered" | grep -qE "(#+.*#+|Verifying|installed|already)"
-		}
-
-		echo -e "  ${CYAN}Trying: rpm -ivh --oldpackage --nodeps${NC}"
-		install_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" \
-			"sudo rpm -ivh --oldpackage --nodeps --nosignature '${rpm_file}' 2>&1; echo EXIT:\$?") || true
-		echo "$install_out" | grep -v "^EXIT:" || true
-		install_exit=$(echo "$install_out" | grep "^EXIT:" | head -1 | cut -d: -f2 || echo "1")
-		[ "$install_exit" = "0" ] || _is_install_success "$install_out" && install_ok=1
-
-		if [ "$install_ok" -eq 0 ]; then
-			echo ""
-			echo -e "  ${YELLOW}Trying dnf install...${NC}"
-			install_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" \
-				"sudo dnf install -y --nogpgcheck '${rpm_file}' 2>&1; echo EXIT:\$?") || true
-			echo "$install_out" | grep -v "^EXIT:" || true
-			install_exit=$(echo "$install_out" | grep "^EXIT:" | head -1 | cut -d: -f2 || echo "1")
-			[ "$install_exit" = "0" ] || echo "$install_out" | grep -qiE "(Complete|Nothing to do|already|Installed)" && install_ok=1
-		fi
-
-		if [ "$install_ok" -eq 0 ]; then
-			echo ""
-			echo -e "  ${YELLOW}Trying rpm --force...${NC}"
-			install_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" \
-				"sudo rpm -ivh --force --nodeps --nosignature '${rpm_file}' 2>&1; echo EXIT:\$?") || true
-			echo "$install_out" | grep -v "^EXIT:" || true
-			install_exit=$(echo "$install_out" | grep "^EXIT:" | head -1 | cut -d: -f2 || echo "1")
-			[ "$install_exit" = "0" ] || _is_install_success "$install_out" && install_ok=1
-		fi
-
-		if [ "$install_ok" -eq 0 ]; then
-			echo ""
-			echo -e "${RED}✗ RPM installation failed${NC}"
-			echo "$install_out" | grep -v "^EXIT:" | tail -10
-			return 1
-		fi
+	echo -e "  ${CYAN}[3/5] Installing the PVM host RPM set...${NC}"
+	local install_out
+	install_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "
+    set -e
+    core='${rpm_files[0]}'
+    meta='${rpm_files[1]}'
+    modules='${rpm_files[2]}'
+    devel='${rpm_files[3]}'
+    headers='${rpm_files[4]}'
+    if command -v dnf >/dev/null 2>&1; then
+      dnf install -y --nogpgcheck --disablerepo='*' --setopt=installonly_limit=3 \
+        \"\$core\" \"\$meta\" \"\$modules\" \"\$devel\" \"\$headers\"
+    else
+      rpm -ivh --oldpackage --replacepkgs --nosignature \"\$core\" \"\$meta\" \"\$modules\" \"\$devel\"
+      rpm -Uvh --oldpackage --replacepkgs --nosignature \"\$headers\"
+    fi
+    echo EXIT:0
+  " 2>&1) || true
+	echo "$install_out" | grep -v "^EXIT:" || true
+	if ! printf '%s\n' "$install_out" | grep -q '^EXIT:0$'; then
+		echo ""
+		echo -e "${RED}✗ RPM installation failed${NC}"
+		printf '%s\n' "$install_out" | grep -v "^EXIT:" | tail -20
+		return 1
 	fi
 	echo ""
 	echo -e "${GREEN}✓ RPM installation complete${NC}"
 
-	# 4) Update the cmdline
+	# 4) Update the cmdline. grub2-mkconfig can reset the default entry, so the
+	#    exact kernel is selected after this script finishes.
 	echo ""
 	echo -e "  ${CYAN}[4/5] Updating the kernel cmdline...${NC}"
 
@@ -3637,38 +3661,33 @@ step6_replace_kernel() {
 		echo -e "  ${GREEN}✓ cmdline update complete${NC}"
 	fi
 
-	# 5) Set the default kernel
+	# 5) Set the default kernel to the release just installed.
 	echo ""
-	echo -e "  ${CYAN}[5/5] Setting CubeSandbox as the default boot entry...${NC}"
+	echo -e "  ${CYAN}[5/5] Setting ${kernel_release} as the default boot entry...${NC}"
 
 	local set_default_out
-	set_default_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" '
+	set_default_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "
     set -e
-    CUBE_KERNEL=$(ls /boot/vmlinuz-*cubesandbox* 2>/dev/null | head -1)
-    if [ -z "$CUBE_KERNEL" ]; then
-      echo "ERROR: cubesandbox kernel file not found"
+    CUBE_KERNEL=/boot/vmlinuz-${kernel_release}
+    if [ ! -e \"\$CUBE_KERNEL\" ]; then
+      echo \"ERROR: \$CUBE_KERNEL not found\"
       exit 1
     fi
-    echo "Found kernel: $CUBE_KERNEL"
-
-    if command -v grubby &>/dev/null; then
-      grubby --set-default="$CUBE_KERNEL"
-      echo "grubby default kernel: $(grubby --default-kernel)"
-    elif command -v grub2-set-default &>/dev/null && [ -f /boot/grub2/grub.cfg ]; then
-      ENTRY=$(awk -F"'\''" '\''/menuentry.*cubesandbox/ {print $2; exit}'\'' /boot/grub2/grub.cfg)
-      if [ -n "$ENTRY" ]; then
-        grub2-set-default "$ENTRY"
-        echo "grub2 default entry: $ENTRY"
+    echo \"Found kernel: \$CUBE_KERNEL\"
+    if command -v grubby >/dev/null 2>&1; then
+      grubby --set-default=\"\$CUBE_KERNEL\"
+      echo \"grubby default kernel: \$(grubby --default-kernel)\"
+    elif [ -f /etc/default/grub ]; then
+      sed -i \"s|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\\\"Advanced options for OpenCloudOS>OpenCloudOS (${kernel_release}) \$(uname -m)\\\"|\" /etc/default/grub
+      if [ -x /usr/sbin/grub2-mkconfig ] && [ -d /boot/grub2 ]; then
+        grub2-mkconfig -o /boot/grub2/grub.cfg
       fi
+      echo \"Set via /etc/default/grub: ${kernel_release}\"
     else
-      KERNEL_VER=$(basename "$CUBE_KERNEL" | sed "s/^vmlinuz-//")
-      if [ -n "$KERNEL_VER" ] && [ -f /etc/default/grub ]; then
-        sed -i "s/^GRUB_DEFAULT=.*/GRUB_DEFAULT=\"Advanced options for OpenCloudOS>OpenCloudOS ($KERNEL_VER) $(uname -m)\"/" /etc/default/grub
-        [ -x /usr/sbin/grub2-mkconfig ] && grub2-mkconfig -o /boot/grub2/grub.cfg 2>/dev/null || true
-        echo "Set via /etc/default/grub: $KERNEL_VER"
-      fi
+      echo \"ERROR: no grubby or /etc/default/grub\"
+      exit 1
     fi
-  ' 2>&1) || true
+  " 2>&1) || true
 
 	echo "$set_default_out"
 
@@ -3716,15 +3735,32 @@ step7_reboot_and_verify() {
 		"${JUMP_PROXY_OPTS[@]}"
 	)
 
-	# Pre-check: if /dev/kvm exists and the kvm_pvm module is available, skip the reboot
+	# Pre-check aligned with step6_replace_kernel:
+	# - When CUBE_UPGRADE_PVM_KERNEL=1, skip reboot only if the host is already
+	#   running the target kernel release with /dev/kvm + kvm_pvm ready.
+	# - Otherwise, skip reboot whenever /dev/kvm + kvm_pvm is already ready.
+	local pvm_kernel_url rpm_name target_release upgrade_pvm
+	pvm_kernel_url="${TENCENTCLOUD_PVM_KERNEL_RPM_URL:-https://mirrors.opencloudos.tech/opencloudos/9.6/extras/x86_64/os/Packages/kernel-core-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm}"
+	rpm_name=$(basename "$pvm_kernel_url")
+	target_release="${rpm_name#kernel-core-}"
+	target_release="${target_release%.rpm}"
+	upgrade_pvm="${CUBE_UPGRADE_PVM_KERNEL:-0}"
 	if [ "${REINSTALL:-0}" != "1" ] && [ "${REINSTALL:-0}" != "true" ]; then
-		local kvm_check
+		local kvm_check current_kernel
+		current_kernel=$(ssh "${ssh_opts[@]}" root@"${public_ip}" "uname -r" 2>/dev/null | tr -d '[:space:]' || true)
 		kvm_check=$(ssh "${ssh_opts[@]}" root@"${public_ip}" "ls -la /dev/kvm 2>&1 && modinfo kvm_pvm 2>&1" 2>&1) || true
 		if echo "$kvm_check" | grep -q "kvm_pvm"; then
-			echo -e "  ${GREEN}✓ /dev/kvm + kvm_pvm ready; the ${label} PVM kernel is already ready, skipping reboot${NC}"
-			echo ""
-			# Jump directly to the install check section
-			local has_kvm="/dev/kvm"
+			if [ "$upgrade_pvm" != "1" ] && [ "$upgrade_pvm" != "true" ]; then
+				echo -e "  ${GREEN}✓ /dev/kvm + kvm_pvm ready (${current_kernel}); skipping reboot${NC}"
+				echo ""
+				local has_kvm="/dev/kvm"
+			elif [ "$current_kernel" = "$target_release" ]; then
+				echo -e "  ${GREEN}✓ /dev/kvm + kvm_pvm ready on target release ${target_release}; skipping reboot${NC}"
+				echo ""
+				local has_kvm="/dev/kvm"
+			else
+				echo -e "  ${CYAN}CUBE_UPGRADE_PVM_KERNEL is enabled and ${label} is running ${current_kernel} (target ${target_release}); rebooting to activate new kernel${NC}"
+			fi
 		fi
 	fi
 
@@ -3789,17 +3825,26 @@ step7_reboot_and_verify() {
 
 		echo -e "  ${YELLOW}New kernel version: ${new_kernel}${NC}"
 
-		if echo "$new_kernel" | grep -qi "cubesandbox"; then
+		local kernel_ok=0
+		if [ "$upgrade_pvm" = "1" ] || [ "$upgrade_pvm" = "true" ] \
+			|| [ "${REINSTALL:-0}" = "1" ] || [ "${REINSTALL:-0}" = "true" ]; then
+			if [ "$new_kernel" = "$target_release" ]; then
+				kernel_ok=1
+			fi
+		elif echo "$new_kernel" | grep -qi "cubesandbox"; then
+			kernel_ok=1
+		fi
+		if [ "$kernel_ok" -eq 1 ]; then
 			echo ""
 			_draw_box "${GREEN}" "Kernel replacement succeeded! CubeSandbox PVM kernel"
 		else
 			echo ""
-			_draw_box "${RED}" "Kernel verification failed! No cubesandbox marker"
+			_draw_box "${RED}" "Kernel verification failed"
 			# The node booted the wrong kernel (grub default / cmdline did not take).
-			# Fail now: proceeding would only resurface as a confusing "/dev/kvm
-			# missing" / compute-install failure later. The caller records this node
-			# as failed; re-run create.sh (optionally TENCENTCLOUD_REINSTALL=1) to retry.
-			echo -e "  ${YELLOW}Node did not boot the CubeSandbox PVM kernel (uname -r: ${new_kernel:-unknown}); aborting this node.${NC}"
+			# An upgrade must land on target_release; a legacy cubesandbox kernel is
+			# not success. Fail now so this does not resurface later as a missing
+			# /dev/kvm error. Re-run create.sh (optionally TENCENTCLOUD_REINSTALL=1).
+			echo -e "  ${YELLOW}Node did not boot the expected CubeSandbox PVM kernel (uname -r: ${new_kernel:-unknown}; upgrade expects ${target_release}); aborting this node.${NC}"
 			return 1
 		fi
 
@@ -3837,6 +3882,38 @@ step7_reboot_and_verify() {
 
 	echo -e "  ${CYAN}Full system info (uname -a):${NC}"
 	ssh "${ssh_opts[@]}" root@"${public_ip}" "uname -a" 2>&1 || true
+}
+
+# Check the operator-provisioned file on the CVM itself and authenticate an
+# empty policy lookup against the internal Master CLB.
+_require_node_role() {
+	local node=$1 master=$2 key=$3 stage=${4:-file}
+	[[ $node =~ ^[0-9.]+$ && $master =~ ^[0-9.]+$ && ($stage == file || $stage == running) ]] || return 1
+	ssh -i "$key" -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 \
+		"${JUMP_PROXY_OPTS[@]}" "root@$node" "python3 - '$node' '$master' '$stage'" <<'CHECK_NODE'
+import http.client, ipaddress, json, subprocess, sys
+from pathlib import Path
+
+try:
+    node, master = (str(ipaddress.IPv4Address(v)) for v in sys.argv[1:3])
+    if sys.argv[3] == 'running':
+        pid = int(subprocess.check_output(['systemctl','show','-p','MainPID','--value','cube-sandbox-cubelet.service'], timeout=10))
+        if pid < 2:
+            raise ValueError()
+        env = dict(item.split(b'=', 1) for item in Path('/proc', str(pid), 'environ').read_bytes().split(b'\0') if item)
+        if (env.get(b'CUBE_PROXY_ADMIN_TOKEN') or
+                (env.get(b'CUBE_SANDBOX_NODE_ID') or env.get(b'CUBE_SANDBOX_NODE_IP')) != node.encode()):
+            raise ValueError()
+    conn = http.client.HTTPConnection(master, 8089, timeout=10)
+    conn.request('POST', '/internal/v1/idle/policies', json.dumps({'node_id':node,'sandbox_ids':[]}),
+                 {'Content-Type':'application/json'})
+    res = conn.getresponse()
+    if res.status != 200 or json.loads(res.read(4096)) != {'policies': []}:
+        raise ValueError()
+    conn.close()
+except Exception:
+    sys.exit(1)
+CHECK_NODE
 }
 
 # ---------------------------------------------------------------
@@ -3877,6 +3954,15 @@ step8_init_compute_nodes() {
 		return 0
 	fi
 
+	local ci node_ip
+	for ((ci = 0; ci < compute_count; ci++)); do
+		node_ip=$(jq -er ".[$ci]" <<<"$compute_ips_json") || return 1
+		_require_node_role "$node_ip" "$cm_clb_ip" "$key_file" || {
+			echo "Node role check failed on $node_ip (SSH pin, role file or Master policy lookup); see env.example." >&2
+			return 1
+		}
+	done
+
 	# Pre-check: if the bundle is not updated and REINSTALL=0 and RESET_DB=0, and `cubecli ls` works on all compute nodes, skip entirely
 	if [ "${BUNDLE_UPDATED:-0}" != "1" ] && [ "${REINSTALL:-0}" != "1" ] && [ "${REINSTALL:-0}" != "true" ] && [ "${RESET_DB:-0}" != "1" ] && [ "${RESET_DB:-0}" != "true" ]; then
 		local all_ok=1
@@ -3894,8 +3980,8 @@ step8_init_compute_nodes() {
 				-o ConnectTimeout=5 -o BatchMode=yes -o LogLevel=ERROR \
 				"${JUMP_PROXY_OPTS[@]}" \
 				root@"${cpo}" "cubecli ls 2>&1" 2>&1) || true
-			if echo "$pf_out" | grep -qiE "(NAME|READY|STATUS|sandbox)"; then
-				echo -e "  ${GREEN}✓ Compute node ${cpo} cubecli ls works${NC}"
+			if echo "$pf_out" | grep -qiE "(NAME|READY|STATUS|sandbox)" && _require_node_role "$cpo" "$cm_clb_ip" "$key_file" running; then
+				echo -e "  ${GREEN}✓ Compute node ${cpo} has an authenticated Cubelet${NC}"
 			else
 				all_ok=0
 				break
@@ -3972,14 +4058,8 @@ step8_init_compute_nodes() {
 		if [ "${BUNDLE_UPDATED:-0}" != "1" ] && [ "${REINSTALL:-0}" != "1" ] && [ "${REINSTALL:-0}" != "true" ] && [ "${RESET_DB:-0}" != "1" ] && [ "${RESET_DB:-0}" != "true" ]; then
 			local preflight_out
 			preflight_out=$(ssh "${ssh_opts[@]}" root@"${compute_private_ip}" "cubecli ls 2>&1" 2>&1) || true
-			if echo "$preflight_out" | grep -qiE "(NAME|READY|STATUS|sandbox)"; then
-				echo -e "  ${GREEN}✓ cubecli ls works, re-registering with cube-master...${NC}"
-				ssh "${ssh_opts[@]}" root@"${compute_private_ip}" "sh /usr/local/services/cubetoolbox/scripts/one-click/down-compute.sh 2>&1" 2>&1 || true
-				sleep 3
-				ssh "${ssh_opts[@]}" root@"${compute_private_ip}" "sed -i 's/^ONE_CLICK_CONTROL_PLANE_IP=.*/ONE_CLICK_CONTROL_PLANE_IP=\"${cm_clb_ip}\"/' /usr/local/services/cubetoolbox/.one-click.env 2>&1" 2>&1 || true
-				ssh "${ssh_opts[@]}" root@"${compute_private_ip}" "sed -i 's/^ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR=.*/ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR=\"${ops_clb_ip}:3010\"/' /usr/local/services/cubetoolbox/.one-click.env 2>&1" 2>&1 || true
-				ssh "${ssh_opts[@]}" root@"${compute_private_ip}" "sh /usr/local/services/cubetoolbox/scripts/one-click/up-compute.sh 2>&1" 2>&1 || true
-				echo -e "  ${GREEN}✓ Compute node re-registered${NC}"
+			if echo "$preflight_out" | grep -qiE "(NAME|READY|STATUS|sandbox)" && _require_node_role "$compute_private_ip" "$cm_clb_ip" "$key_file" running; then
+				echo -e "  ${GREEN}✓ Existing Cubelet has its authenticated node configuration${NC}"
 				continue
 			fi
 		fi
@@ -4071,12 +4151,11 @@ cat <<EOF > .env
 CUBE_EXTERNAL_MYSQL_HOST=${mysql_ip}
 CUBE_EXTERNAL_REDIS_HOST=${redis_ip}
 CUBE_PVM_ENABLE=1
+CUBE_SANDBOX_NODE_IP=${compute_private_ip}
 ONE_CLICK_CONTROL_PLANE_IP=\"${control_plane_ip}\"
 ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR=\"${ops_clb_ip}:3010\"
 MIRROR=${egress_mirror}
-EOF
-echo '[local-bundle] .env created:'
-cat .env"
+EOF"
 
 			remote_cmd+="
 echo '[local-bundle] Running install-compute.sh...'
@@ -4158,7 +4237,11 @@ grep -q "node_status_update_frequency = \"${freq}\"" "$cfg"
 systemctl restart cube-sandbox-cubelet.service
 REMOTE_CUBELET_FREQ
 			then
-				echo -e "  ${GREEN}✓ cubelet node status update frequency configured${NC}"
+				_require_node_role "$compute_private_ip" "$cm_clb_ip" "$key_file" running || {
+					echo "Cubelet did not load the expected credentials or identity on $compute_private_ip; check the release bundle and service." >&2
+					return 1
+				}
+				echo -e "  ${GREEN}✓ cubelet authenticated with the node-specific configuration${NC}"
 			else
 				echo -e "  ${RED}✗ failed to configure cubelet node status update frequency on node ${node_num}${NC}"
 				failed_nodes+=("${compute_private_ip} (cubelet config)")
@@ -4385,7 +4468,7 @@ TENCENTCLOUD_CUBE_DB='${TENCENTCLOUD_CUBE_DB:-cube_mvp}'
 TENCENTCLOUD_CUBE_USER='${TENCENTCLOUD_CUBE_USER:-cube}'
 TENCENTCLOUD_CUBE_PASSWORD='${TENCENTCLOUD_CUBE_PASSWORD:-}'
 TENCENTCLOUD_CUBELET_NODE_STATUS_UPDATE_FREQUENCY='${CUBELET_NODE_STATUS_UPDATE_FREQUENCY:-${TENCENTCLOUD_CUBELET_NODE_STATUS_UPDATE_FREQUENCY:-1s}}'
-TENCENTCLOUD_CUBE_IMAGE_TAG='${TENCENTCLOUD_CUBE_IMAGE_TAG:-v0.8.0}'
+TENCENTCLOUD_CUBE_IMAGE_TAG='${TENCENTCLOUD_CUBE_IMAGE_TAG:-v0.9.0}'
 TENCENTCLOUD_IMAGE_REGISTRY='${TF_VAR_image_registry:-${TENCENTCLOUD_IMAGE_REGISTRY:-cube-sandbox-cn.tencentcloudcr.com}}'
 TENCENTCLOUD_IMAGE_NAMESPACE='${TF_VAR_image_namespace:-${TENCENTCLOUD_IMAGE_NAMESPACE:-cube-sandbox}}'
 TENCENTCLOUD_CUBEMASTER_IMAGE='${TF_VAR_cubemaster_image:-${TENCENTCLOUD_CUBEMASTER_IMAGE:-}}'
@@ -4393,7 +4476,7 @@ TENCENTCLOUD_CUBETEMPLATECENTER_IMAGE='${TF_VAR_templatecenter_image:-${TENCENTC
 TENCENTCLOUD_CUBEAPI_IMAGE='${TF_VAR_cubeapi_image:-${TENCENTCLOUD_CUBEAPI_IMAGE:-}}'
 TENCENTCLOUD_CUBEOPS_IMAGE='${TF_VAR_cubeops_image:-${TENCENTCLOUD_CUBEOPS_IMAGE:-}}'
 TENCENTCLOUD_CUBEPROXY_IMAGE='${TF_VAR_cubeproxy_image:-${TENCENTCLOUD_CUBEPROXY_IMAGE:-}}'
-TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_IMAGE='${TF_VAR_cube_lifecycle_manager_image:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_IMAGE:-}}'
+TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT='${TF_VAR_cube_proxy_admin_port:-8082}'
 TENCENTCLOUD_WEBUI_IMAGE='${TF_VAR_webui_image:-${TENCENTCLOUD_WEBUI_IMAGE:-}}'
 TENCENTCLOUD_TKE_CLUSTER_VERSION='${TKE_CLUSTER_VERSION:-1.34.1}'
 TENCENTCLOUD_TKE_NODE_COUNT='${TKE_NODE_COUNT:-2}'
@@ -4402,18 +4485,8 @@ TENCENTCLOUD_CUBETEMPLATECENTER_REPLICAS='${TF_VAR_templatecenter_replicas:-${TE
 TENCENTCLOUD_CUBE_API_REPLICAS='${TF_VAR_cube_api_replicas:-${TENCENTCLOUD_CUBE_API_REPLICAS:-1}}'
 TENCENTCLOUD_CUBE_OPS_REPLICAS='${TF_VAR_cube_ops_replicas:-${TENCENTCLOUD_CUBE_OPS_REPLICAS:-2}}'
 TENCENTCLOUD_CUBE_PROXY_REPLICAS='${TF_VAR_cube_proxy_replicas:-${TENCENTCLOUD_CUBE_PROXY_REPLICAS:-1}}'
-TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS='${TF_VAR_cube_lifecycle_manager_replicas:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS:-2}}'
 TENCENTCLOUD_CUBE_WEBUI_REPLICAS='${TF_VAR_cube_webui_replicas:-${TENCENTCLOUD_CUBE_WEBUI_REPLICAS:-1}}'
-TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DEFAULT_IDLE_TIMEOUT='${TF_VAR_cube_lifecycle_manager_default_idle_timeout:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DEFAULT_IDLE_TIMEOUT:-5m}}'
-TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_HEARTBEAT_TTL='${TF_VAR_cube_lifecycle_manager_heartbeat_ttl:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_HEARTBEAT_TTL:-15s}}'
-TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DISCOVERY_REFRESH='${TF_VAR_cube_lifecycle_manager_discovery_refresh:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DISCOVERY_REFRESH:-3s}}'
-TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_ELECTION_ENABLED='${TF_VAR_cube_lifecycle_manager_leader_election_enabled:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_ELECTION_ENABLED:-true}}'
-TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_LEASE_TTL='${TF_VAR_cube_lifecycle_manager_leader_lease_ttl:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_LEASE_TTL:-10s}}'
-TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RENEW_INTERVAL='${TF_VAR_cube_lifecycle_manager_leader_renew_interval:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RENEW_INTERVAL:-3s}}'
-TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL='${TF_VAR_cube_lifecycle_manager_leader_retry_interval:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL:-1s}}'
-TENCENTCLOUD_CUBE_ADMIN_TOKEN='${TF_VAR_cube_admin_token:-${TENCENTCLOUD_CUBE_ADMIN_TOKEN:-}}'
-TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS='${TF_VAR_cube_proxy_heartbeat_interval_ms:-${TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS:-5000}}'
-TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT='${TF_VAR_cube_proxy_admin_port:-${TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT:-8082}}'
+TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT='${TF_VAR_cube_api_allow_get_host_port:-${TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT:-false}}'
 TENCENTCLOUD_ENABLE_PUBLIC_NETWORK='${TF_VAR_enable_public_network:-${TENCENTCLOUD_ENABLE_PUBLIC_NETWORK:-false}}'
 TENCENTCLOUD_LOCAL_BUNDLE='${LOCAL_BUNDLE:-${TENCENTCLOUD_LOCAL_BUNDLE:-}}'
 TENCENTCLOUD_PVM_KERNEL_VMLINUX='${PVM_KERNEL_VMLINUX:-${TENCENTCLOUD_PVM_KERNEL_VMLINUX:-}}'
@@ -4528,7 +4601,7 @@ load_resolved_tfvars_file() {
 		key="$(printf '%s' "$entry" | base64 -d | jq -r '.key' 2>/dev/null || true)"
 		[ -n "$key" ] || continue
 		case "$key" in
-		create_tke | deploy_tke_addons) continue ;;
+		create_tke | deploy_tke_addons | cubemaster_image | cubeproxy_image) continue ;;
 		esac
 		_tf_var_declared "$key" || continue
 		value="$(printf '%s' "$entry" | base64 -d | jq -r 'if (.value | type) == "string" then .value else (.value | tojson) end' 2>/dev/null || true)"
@@ -4593,9 +4666,6 @@ write_resolved_tfvars_file() {
 		--arg ssh_private_key_path "${TF_VAR_ssh_private_key_path:-$SSH_PRI_KEY}" \
 		--argjson compute_node_count "$compute_count" \
 		--argjson compute_data_disk_size "$(_number_or_default "${TF_VAR_compute_data_disk_size:-${TENCENTCLOUD_COMPUTE_DATA_DISK_SIZE:-200}}" 200)" \
-		--arg mysql_root_password "${TF_VAR_mysql_root_password:-${TENCENTCLOUD_MYSQL_PASSWORD:-CubeSandbox123!}}" \
-		--arg redis_password "${TF_VAR_redis_password:-${TENCENTCLOUD_REDIS_PASSWORD:-ceuhvu123}}" \
-		--arg cube_password "${TF_VAR_cube_password:-${CUBE_PASSWORD:-${TENCENTCLOUD_CUBE_PASSWORD:-cube_pass}}}" \
 		--arg cube_db "${TF_VAR_cube_db:-${CUBE_DB:-${TENCENTCLOUD_CUBE_DB:-cube_mvp}}}" \
 		--arg cube_user "${TF_VAR_cube_user:-${CUBE_USER:-${TENCENTCLOUD_CUBE_USER:-cube}}}" \
 		--arg cubelet_node_status_update_frequency "${TF_VAR_cubelet_node_status_update_frequency:-${CUBELET_NODE_STATUS_UPDATE_FREQUENCY:-${TENCENTCLOUD_CUBELET_NODE_STATUS_UPDATE_FREQUENCY:-1s}}}" \
@@ -4608,7 +4678,7 @@ write_resolved_tfvars_file() {
 		--argjson enable_public_network "$(_bool_json "${TF_VAR_enable_public_network:-${TENCENTCLOUD_ENABLE_PUBLIC_NETWORK:-false}}")" \
 		--argjson use_tcr "$(_bool_json "${TF_VAR_use_tcr:-${TENCENTCLOUD_USE_TCR:-false}}")" \
 		--argjson use_cfs "$(_bool_json "${TF_VAR_use_cfs:-${TENCENTCLOUD_USE_CFS:-false}}")" \
-		--arg image_tag "${TF_VAR_image_tag:-${CUBE_IMAGE_TAG:-${TENCENTCLOUD_CUBE_IMAGE_TAG:-v0.8.0}}}" \
+		--arg image_tag "${TF_VAR_image_tag:-${CUBE_IMAGE_TAG:-${TENCENTCLOUD_CUBE_IMAGE_TAG:-v0.9.0}}}" \
 		--arg image_registry "${TF_VAR_image_registry:-${TENCENTCLOUD_IMAGE_REGISTRY:-cube-sandbox-cn.tencentcloudcr.com}}" \
 		--arg image_namespace "${TF_VAR_image_namespace:-${TENCENTCLOUD_IMAGE_NAMESPACE:-cube-sandbox}}" \
 		--arg cubemaster_image "${TF_VAR_cubemaster_image:-${TENCENTCLOUD_CUBEMASTER_IMAGE:-}}" \
@@ -4616,25 +4686,15 @@ write_resolved_tfvars_file() {
 		--arg cubeapi_image "${TF_VAR_cubeapi_image:-${TENCENTCLOUD_CUBEAPI_IMAGE:-}}" \
 		--arg cubeops_image "${TF_VAR_cubeops_image:-${TENCENTCLOUD_CUBEOPS_IMAGE:-}}" \
 		--arg cubeproxy_image "${TF_VAR_cubeproxy_image:-${TENCENTCLOUD_CUBEPROXY_IMAGE:-}}" \
-		--arg cube_lifecycle_manager_image "${TF_VAR_cube_lifecycle_manager_image:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_IMAGE:-}}" \
+		--argjson cube_proxy_admin_port "$(_number_or_default "${TF_VAR_cube_proxy_admin_port:-8082}" 8082)" \
 		--arg webui_image "${TF_VAR_webui_image:-${TENCENTCLOUD_WEBUI_IMAGE:-}}" \
 		--argjson cubemaster_replicas "$(_number_or_default "${TF_VAR_cubemaster_replicas:-${TENCENTCLOUD_CUBEMASTER_REPLICAS:-1}}" 1)" \
 		--argjson templatecenter_replicas "$(_number_or_default "${TF_VAR_templatecenter_replicas:-${TENCENTCLOUD_CUBETEMPLATECENTER_REPLICAS:-${TENCENTCLOUD_TEMPLATECENTER_REPLICAS:-1}}}" 1)" \
 		--argjson cube_api_replicas "$(_number_or_default "${TF_VAR_cube_api_replicas:-${TENCENTCLOUD_CUBE_API_REPLICAS:-1}}" 1)" \
 		--argjson cube_ops_replicas "$(_number_or_default "${TF_VAR_cube_ops_replicas:-${TENCENTCLOUD_CUBE_OPS_REPLICAS:-2}}" 2)" \
 		--argjson cube_proxy_replicas "$(_number_or_default "${TF_VAR_cube_proxy_replicas:-${TENCENTCLOUD_CUBE_PROXY_REPLICAS:-1}}" 1)" \
-		--argjson cube_lifecycle_manager_replicas "$(_number_or_default "${TF_VAR_cube_lifecycle_manager_replicas:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS:-2}}" 2)" \
 		--argjson cube_webui_replicas "$(_number_or_default "${TF_VAR_cube_webui_replicas:-${TENCENTCLOUD_CUBE_WEBUI_REPLICAS:-1}}" 1)" \
-		--arg cube_lifecycle_manager_default_idle_timeout "${TF_VAR_cube_lifecycle_manager_default_idle_timeout:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DEFAULT_IDLE_TIMEOUT:-5m}}" \
-		--arg cube_lifecycle_manager_heartbeat_ttl "${TF_VAR_cube_lifecycle_manager_heartbeat_ttl:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_HEARTBEAT_TTL:-15s}}" \
-		--arg cube_lifecycle_manager_discovery_refresh "${TF_VAR_cube_lifecycle_manager_discovery_refresh:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DISCOVERY_REFRESH:-3s}}" \
-		--argjson cube_lifecycle_manager_leader_election_enabled "$(_bool_json "${TF_VAR_cube_lifecycle_manager_leader_election_enabled:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_ELECTION_ENABLED:-true}}")" \
-		--arg cube_lifecycle_manager_leader_lease_ttl "${TF_VAR_cube_lifecycle_manager_leader_lease_ttl:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_LEASE_TTL:-10s}}" \
-		--arg cube_lifecycle_manager_leader_renew_interval "${TF_VAR_cube_lifecycle_manager_leader_renew_interval:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RENEW_INTERVAL:-3s}}" \
-		--arg cube_lifecycle_manager_leader_retry_interval "${TF_VAR_cube_lifecycle_manager_leader_retry_interval:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL:-1s}}" \
-		--arg cube_admin_token "${TF_VAR_cube_admin_token:-${TENCENTCLOUD_CUBE_ADMIN_TOKEN:-}}" \
-		--argjson cube_proxy_heartbeat_interval_ms "$(_number_or_default "${TF_VAR_cube_proxy_heartbeat_interval_ms:-${TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS:-5000}}" 5000)" \
-		--argjson cube_proxy_admin_port "$(_number_or_default "${TF_VAR_cube_proxy_admin_port:-${TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT:-8082}}" 8082)" \
+		--argjson cube_api_allow_get_host_port "$(_bool_json "${TF_VAR_cube_api_allow_get_host_port:-${TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT:-false}}")" \
 		'{
 			vpc_name: $vpc_name,
 			region: $region,
@@ -4651,9 +4711,9 @@ write_resolved_tfvars_file() {
 			ssh_private_key_path: $ssh_private_key_path,
 			compute_node_count: $compute_node_count,
 			compute_data_disk_size: $compute_data_disk_size,
-			mysql_root_password: $mysql_root_password,
-			redis_password: $redis_password,
-			cube_password: $cube_password,
+			mysql_root_password: env.TF_VAR_mysql_root_password,
+			redis_password: env.TF_VAR_redis_password,
+			cube_password: env.TF_VAR_cube_password,
 			cube_db: $cube_db,
 			cube_user: $cube_user,
 			cubelet_node_status_update_frequency: $cubelet_node_status_update_frequency,
@@ -4674,25 +4734,15 @@ write_resolved_tfvars_file() {
 			cubeapi_image: $cubeapi_image,
 			cubeops_image: $cubeops_image,
 			cubeproxy_image: $cubeproxy_image,
-			cube_lifecycle_manager_image: $cube_lifecycle_manager_image,
+			cube_proxy_admin_port: $cube_proxy_admin_port,
 			webui_image: $webui_image,
 			cubemaster_replicas: $cubemaster_replicas,
 			templatecenter_replicas: $templatecenter_replicas,
 			cube_api_replicas: $cube_api_replicas,
 			cube_ops_replicas: $cube_ops_replicas,
 			cube_proxy_replicas: $cube_proxy_replicas,
-			cube_lifecycle_manager_replicas: $cube_lifecycle_manager_replicas,
 			cube_webui_replicas: $cube_webui_replicas,
-			cube_lifecycle_manager_default_idle_timeout: $cube_lifecycle_manager_default_idle_timeout,
-			cube_lifecycle_manager_heartbeat_ttl: $cube_lifecycle_manager_heartbeat_ttl,
-			cube_lifecycle_manager_discovery_refresh: $cube_lifecycle_manager_discovery_refresh,
-			cube_lifecycle_manager_leader_election_enabled: $cube_lifecycle_manager_leader_election_enabled,
-			cube_lifecycle_manager_leader_lease_ttl: $cube_lifecycle_manager_leader_lease_ttl,
-			cube_lifecycle_manager_leader_renew_interval: $cube_lifecycle_manager_leader_renew_interval,
-			cube_lifecycle_manager_leader_retry_interval: $cube_lifecycle_manager_leader_retry_interval,
-			cube_admin_token: $cube_admin_token,
-			cube_proxy_heartbeat_interval_ms: $cube_proxy_heartbeat_interval_ms,
-			cube_proxy_admin_port: $cube_proxy_admin_port,
+			cube_api_allow_get_host_port: $cube_api_allow_get_host_port,
 		}
 		| with_entries(select(.value != "" and .value != null))' >"$tmp"
 
@@ -4772,7 +4822,7 @@ _start_apiserver_tunnel() {
 	[ -n "$js_ip" ] || return 1
 	_close_apiserver_tunnel
 	ssh -i "$key_file" -p 443 \
-		-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+		-o StrictHostKeyChecking=accept-new \
 		-o ConnectTimeout=10 -o ExitOnForwardFailure=yes -o BatchMode=yes \
 		-o ServerAliveInterval=30 -o ServerAliveCountMax=4 \
 		-fN -L "127.0.0.1:${APISERVER_LOCAL_PORT}:${host}:${port}" \
@@ -5040,7 +5090,7 @@ wait_jumpserver_ready() {
 
 	echo -e "${GREEN}✓ jumpserver SSH is ready${NC}"
 	# Upload the private key to the jumpserver so it can SSH/SCP to internal nodes
-	_setup_jumpserver_key
+	_setup_jumpserver_key || return 1
 	# Every run: make sure the jumpserver's bundle tar.gz exists and its md5 matches
 	# the local bundle (re-upload otherwise), before anything consumes it.
 	ensure_js_bundle || echo -e "  ${YELLOW}⚠ Bundle verification/upload had issues; later steps will retry.${NC}"
@@ -5074,7 +5124,6 @@ _reconcile_addons() {
 kubernetes_secret.cube_egress_ca|-n cubesandbox delete secret cube-egress-ca
 kubernetes_secret.cubemaster_conf|-n cubesandbox delete secret cubemaster-conf
 kubernetes_secret.templatecenter_conf|-n cubesandbox delete secret cube-templatecenter-conf
-kubernetes_secret.cube_lifecycle_manager_conf|-n cubesandbox delete secret cube-lifecycle-manager-conf
 kubernetes_secret.cubeproxy_global|-n cubesandbox delete secret cubeproxy-global
 kubernetes_secret.cubeproxy_certs|-n cubesandbox delete secret cubeproxy-certs
 kubernetes_config_map.cubeproxy_nginx_conf|-n cubesandbox delete configmap cubeproxy-nginx-conf
@@ -5084,14 +5133,12 @@ kubernetes_service.cubemaster|-n cubesandbox delete svc cubemaster
 kubernetes_service.templatecenter|-n cubesandbox delete svc cube-templatecenter
 kubernetes_service.cube_api|-n cubesandbox delete svc cube-api
 kubernetes_service.cube_ops|-n cubesandbox delete svc cube-ops
-kubernetes_service.cube_lifecycle_manager|-n cubesandbox delete svc cube-lifecycle-manager
 kubernetes_service.cube_proxy|-n cubesandbox delete svc cube-proxy
 kubernetes_service.cube_webui|-n cubesandbox delete svc cube-webui
 kubernetes_deployment.cubemaster|-n cubesandbox delete deploy cubemaster
 kubernetes_deployment.templatecenter|-n cubesandbox delete deploy cube-templatecenter
 kubernetes_deployment.cube_api|-n cubesandbox delete deploy cube-api
 kubernetes_deployment.cube_ops|-n cubesandbox delete deploy cube-ops
-kubernetes_deployment.cube_lifecycle_manager|-n cubesandbox delete deploy cube-lifecycle-manager
 kubernetes_deployment.cube_proxy|-n cubesandbox delete deploy cube-proxy
 kubernetes_deployment.cube_webui|-n cubesandbox delete deploy cube-webui
 '
@@ -5124,13 +5171,13 @@ EOF
 # ---------------------------------------------------------------
 # phase7_health_check — synchronously verify the cluster components are healthy
 #   after the TKE addons have been deployed: wait for the cube-master, cube-api,
-#   cube-ops, cube-lifecycle-manager, cube-proxy and cube-webui Deployments to roll out, then probe the HTTP
+#   cube-ops, cube-proxy and cube-webui Deployments to roll out, then probe the HTTP
 #   health endpoints of cube-master and cube-api through their CLBs (reachable
 #   from the jumpserver). Returns 0 only when every component is healthy, so the
 #   orchestrator can fail-fast.
 # ---------------------------------------------------------------
 phase7_health_check() {
-	banner "Step: Health check — cube-master / cube-templatecenter / cube-api / cube-ops / cube-lifecycle-manager / cube-proxy / cube-webui"
+	banner "Step: Health check — cube-master / cube-templatecenter / cube-api / cube-ops / cube-proxy / cube-webui"
 
 	local ns="cubesandbox"
 	# The namespace must be present (created by the addons apply in Step 6).
@@ -5151,7 +5198,7 @@ phase7_health_check() {
 	# ---- 1) Wait for each Deployment to roll out (synchronous, fail-fast) ---
 	#     On failure, dump pod state + events + container logs to explain why.
 	local dep out ready ok=1
-	for dep in cubemaster cube-templatecenter cube-api cube-ops cube-lifecycle-manager cube-proxy cube-webui; do
+	for dep in cubemaster cube-templatecenter cube-api cube-ops cube-proxy cube-webui; do
 		echo -e "  ${CYAN}▶ deployment/${dep}: waiting for rollout (timeout 300s)...${NC}"
 		out=$(_js_kubectl -n "${ns}" rollout status deploy/"${dep}" --timeout=300s 2>&1)
 		if echo "$out" | grep -qi "successfully rolled out"; then
@@ -5293,6 +5340,14 @@ _http_probe() {
 main() {
 	echo ""
 	_draw_box "${GREEN}" "CubeSandbox Cluster on Tencent Cloud"
+	echo -e "${YELLOW}[DEPRECATION WARNING] The Tencent Cloud Terraform deployer is deprecated as of v0.9.0 and scheduled for removal in v1.0.0.${NC}" >&2
+	echo -e "${YELLOW}  For new production clusters, migrate to Hybrid Deployment (docs/guide/hybrid-deploy.md) or Kubernetes Helm Deployment (docs/guide/kubernetes/).${NC}" >&2
+	echo "" >&2
+
+	load_saved_env
+
+	# Required when the Kubernetes provider initializes.
+	mkdir -p "$SCRIPT_DIR/.kube"
 
 	# 0. Environment variable processing
 	# Make sure the terraform CLI exists before anything else needs it
@@ -5300,9 +5355,6 @@ main() {
 	# jq is a hard dependency for parsing `terraform output -json` (compute node
 	# IPs, etc.); install it now so later steps don't silently misread 0/empty.
 	ensure_jq
-	# Preload previously saved selections (if any) so a re-create after destroy
-	# reuses the same configuration. Explicit environment variables still win.
-	load_saved_env
 	# Capture whether the image build/tag were already configured (via env vars or
 	# the saved selection just loaded) BEFORE prompt_deployment_env resolves them,
 	# so tcr_build_and_push can skip the interactive "build & push?" confirmation
@@ -5623,7 +5675,7 @@ main() {
 		exit 1
 	fi
 	# Upload the freshly written kubeconfig to the jump-server (for kubectl).
-	_setup_jumpserver_key
+	_setup_jumpserver_key || return 1
 	# addons prerequisite: the cube-proxy TLS certificate (webui-nginx.conf was
 	# already generated right after terraform init, so the earlier plans/applies
 	# could read it).
@@ -5636,6 +5688,16 @@ main() {
 		exit 1
 	}
 	_require_cubeproxy_certs || exit 1
+	_set_phase_flags "$(phase_addons_flags)"
+	# Create the namespace first, so an operator can provision the two Secrets
+	# on a clean cluster without an import or a failed Deployment rollout.
+	STEP2_LABEL="Step: Prepare namespace for role credentials"
+	STEP2_TARGETS=(kubernetes_namespace.cubesandbox[0])
+	STEP2_CVM_FALLBACK=0
+	step2_apply || exit 1
+	STEP2_TARGETS=()
+	_require_retired_controller_absent || { echo 'Cannot confirm retirement of the old controller; no workload changes made. See env.example.' >&2; exit 1; }
+	_require_role_secrets || { echo 'Role Secrets missing or invalid; see terraform/tencentcloud/env.example, provision them and rerun.' >&2; exit 1; }
 	# Delete stale/drifted objects so the apply can (re)create the Deployments
 	# with the freshly built images.
 	_reconcile_addons
@@ -5656,9 +5718,6 @@ main() {
 		kubernetes_service.cube_api[0]
 		kubernetes_deployment.cube_ops[0]
 		kubernetes_service.cube_ops[0]
-		kubernetes_secret.cube_lifecycle_manager_conf[0]
-		kubernetes_deployment.cube_lifecycle_manager[0]
-		kubernetes_service.cube_lifecycle_manager[0]
 		kubernetes_secret.cubeproxy_global[0]
 		kubernetes_secret.cubeproxy_certs[0]
 		kubernetes_config_map.cubeproxy_nginx_conf[0]
@@ -5682,7 +5741,7 @@ main() {
 	# Restart the Deployments so any ConfigMap changes take effect.
 	if _js_kubectl get ns cubesandbox 2>/dev/null | grep -q Active; then
 		echo -e "  ${CYAN}Restarting Deployments...${NC}"
-		for _dep in cubemaster cube-templatecenter cube-api cube-ops cube-lifecycle-manager cube-proxy cube-webui; do
+		for _dep in cubemaster cube-templatecenter cube-api cube-ops cube-proxy cube-webui; do
 			_js_kubectl -n cubesandbox rollout restart deploy ${_dep} 2>/dev/null || true
 		done
 	fi

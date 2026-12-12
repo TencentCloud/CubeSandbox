@@ -88,7 +88,15 @@ CLI 走内部无鉴权路由：
 `paused_resource_release_ratio` 是调度策略参数：暂停沙箱的 CPU/内存配额中，释放回调度器的比例，取值 `[0,1]`。
 
 - `0` = 不释放（暂停保留全额，恢复有保证）
-- `1` = 全部释放（密度最高，恢复尽力而为）
+- `1` = 全部释放（密度最高，恢复尽力而为；启用 CubeStor / JuiceFS 共享存储时，原节点满载可由调度器自动跨机恢复）
+
+### 2.0 集群初始化默认值（全新安装 vs 存量升级）
+
+CubeOps 支持通过环境变量 `CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO`（或 YAML `default_paused_release_ratio`，取值 `[0, 1]`）在**全新集群首次启动**时一次性初始化集群默认 ratio（写入哨兵行 `*`，审计操作人记为 `bootstrap`）：
+
+- **全新安装**：Helm（`cubeCubestor.enabled || cubeJuiceFS.enabled`）与 One-Click（`ONE_CLICK_ENABLE_CUBESTOR=1 || ONE_CLICK_ENABLE_JFS=1`）在开启共享存储时默认注入 `1`，纯本地 XFS 默认注入 `0`；也可通过 `cubeOps.defaultPausedReleaseRatio` 或 `.env` / 进程环境变量中的 `CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` 显式覆盖。配置留空或 `0` 均表示不触发 bootstrap（保持节点未纳管 `0`，允许手改 `conf.yaml`）；若需要在数据库显式锁定 `0`，请执行 `cubeopscli cluster quota-defaults set 0`。
+- **存量升级**：Helm `helm upgrade` 会通过 `lookup` 识别存量 `cube-ops` Deployment 保留旧默认 `0`，One-Click 升级会将缺失键钉死为 `0`；CubeOps 启动时若发现数据库已存在注册节点且从未设置过哨兵行，也会跳过 bootstrap 并写入 `upgrade-preserve` 哨兵行（值为 `NULL`，等效 `0`，并记入 `node quota history '*'` 审计），确保老集群升级后行为不变。存量集群如需开启，可直接执行 `cubeopscli cluster quota-defaults set 1 --operator <名字>`。
+- **持久化保护**：无论运维后续执行 `cluster quota-defaults set <值>`（如 `0`、`0.6`）还是 `set clear`（置回 `NULL` / 等效 `0`），哨兵行都会保留在数据库中，CubeOps 重启或升级不会重新覆盖。
 
 ### 2.1 两级配置与优先级
 

@@ -64,6 +64,7 @@ Use `Sandbox.Kill` to destroy a sandbox, or `Sandbox.Pause` when you want to kee
 When `WithHTTPClient` is used with a shared `*http.Client`, `Client.Close` also closes that shared client's idle connections.
 
 To scale up a sandbox created from a template configured with `MaxCPU` / `MaxMemory` (`x86_64` only), pass `CPU` (in **millicores**, e.g. `cubesandbox.Uint32Ptr(4000)` for 4 vCPUs) and/or `Memory` (in MiB, 128 MiB step) on `CreateOptions`.
+To expand the writable rootfs at create time (scale-up only against the template or snapshot baseline), pass `RootfsSize` as a Kubernetes quantity string in 512 MiB steps up to 1 PiB (e.g. `"2560Mi"`, `"20Gi"`).
 
 ## Commands
 
@@ -396,6 +397,22 @@ if err := client.DeleteVolume(ctx, "my-data"); err != nil {
 	}
 }
 ```
+
+### Reading volume content without a sandbox
+
+For drivers whose plugin implements the `Presign` hook (such as the bundled `s3` plugin), read volume files directly from the object store via presigned URLs (`POST /volumes/{id}/content-url`):
+
+```go
+vol, err := client.ConnectVolume(ctx, "my-data") // or client.Volume("my-data")
+text, err := vol.ReadFile(ctx, "/note.txt")
+raw, err := vol.ReadFileBytes(ctx, "/plain.bin")
+stream, err := vol.ReadFileStream(ctx, "/large.bin") // caller must Close
+entries, err := vol.List(ctx, "/", cubesandbox.VolumeListOptions{Depth: 2}) // depth 1-3
+info, err := vol.GetInfo(ctx, "/note.txt")
+ok, err := vol.Exists(ctx, "/missing") // false on 404
+```
+
+`VolumeEntryStat.Defaulted` names fields filled with defaults when the store has no `x-amz-meta-*` metadata (`mode`, `uid`, `gid`, `atime`, `ctime`, and `mtime` for prefix-only directories). Missing paths match `ErrVolumePathNotFound` (not `ErrVolume`), missing volumes on content calls match both `ErrVolumePathNotFound` and `ErrVolumeNotFound`, store/control-plane content errors match `ErrVolume`, and write stubs (`WriteFile`, `MakeDir`, `UpdateMetadata`, `Remove`) return `errors.ErrUnsupported`.
 
 ## L7 Egress Policy
 

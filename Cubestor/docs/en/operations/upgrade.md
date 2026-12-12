@@ -1,0 +1,37 @@
+# Upgrades
+
+Replace both binaries as a pair. During a short daemon outage, NVMe I/O can reconnect; NBD cannot.
+
+## Replace binaries
+
+1. Send `SIGTERM` (or `SIGINT` / `SIGHUP`) to `cubestord` and wait until open writable volumes flush and the process exits. Confirm the listen port is free.
+2. Install matching versions of `cubestord` and `cubestorcli`. Do not upgrade only one of them.
+3. Start the new daemon with the same configuration.
+
+After `SIGKILL`, the port is free again and the same `--listen` address can be reused immediately. If a write was interrupted, the next open still follows [data plane](../design/data-plane.md): either the old map entry remains, or a new entry points at data that was already persisted.
+
+## Device I/O during the outage
+
+The two frontends behave differently while the daemon is briefly down:
+
+| Frontend | During the outage | After restart |
+| --- | --- | --- |
+| NVMe | The kernel connection can wait and reconnect using `reconnect_delay` / `ctrl_loss_tmo` / `keep_alive_tmo` | Within those timeouts, I/O on the namespace can resume automatically; another `attach` is usually unnecessary |
+| NBD | The connection to the daemon is gone | It does **not** recover by itself. `detach` (or otherwise release the device), then `attach` again |
+
+Plan NBD rollouts with an explicit re-attach step. NVMe mounts are usually simpler for short replacements.
+
+## Volume format compatibility
+
+The on-disk version is currently **1**. Open / reject decisions use the header version and feature bits:
+
+| Mechanism | Behavior |
+| --- | --- |
+| `version` | Global and local headers each carry a version. Below the supported minimum is rejected. Above the current version, with only known incompat bits, known fields are read at current offsets and the stored version is kept on update |
+| `compat_features` | Unknown bits are ignored; the volume still opens |
+| `incompat_features` | Unknown bits reject the open. The local header has its own compat / incompat pair |
+| Flags and unknown fields | Updates change only known fields: read-modify known flags, never wipe the whole page; a larger `header_size` is not forced back to 4096 |
+
+So v1 images without unknown incompat bits stay openable across binaries that share this ruleset. Once a build sets an incompat bit another binary does not know, that binary refuses the image instead of mis-parsing it.
+
+Field-level detail lives in [volume format](../design/volume-format.md) and [data plane](../design/data-plane.md).

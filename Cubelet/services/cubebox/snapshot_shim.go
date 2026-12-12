@@ -158,6 +158,7 @@ func (s *service) captureSnapshotWithShim(
 			}
 			return fmt.Errorf("%w: %v", errFilesystemOnlyCapturedMemory, err)
 		}
+		return err
 	}
 	return err
 }

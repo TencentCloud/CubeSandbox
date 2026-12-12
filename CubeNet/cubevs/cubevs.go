@@ -28,6 +28,7 @@ type Params struct {
 	EgressSrcMacAddr    net.HardwareAddr
 	EgressDstMacAddr    net.HardwareAddr
 	EgressRedirectFlags uint64
+	EgressIfindex       uint32
 	// Ifindex and MAC address of the cube-router device. Ifindex 0 disables
 	// cube-router hook attachment.
 	CubeRouterIfindex uint32
@@ -48,9 +49,10 @@ type Params struct {
 
 // TAPDevice contains info about a TAP device.
 type TAPDevice struct {
-	IP      net.IP
-	ID      string
-	Ifindex int
+	IP           net.IP
+	ID           string
+	Ifindex      int
+	LastActiveNS uint64
 }
 
 // mvmMetadata is used to retrieve BPF map values.
@@ -67,7 +69,8 @@ type mvmMetadata struct {
 	DNSPolicyFlags uint8
 	Reserved0      [3]uint8
 	PolicyVersion  uint32
-	Reserved       [48]uint8
+	LastActiveNS   uint64
+	Reserved       [40]uint8
 }
 
 // TCDirection is used to specified attach point of a TC filter.
@@ -114,14 +117,18 @@ type netPolicyValueV2 struct {
 }
 
 // lpmKeyV3 mirrors struct lpm_key_v3 on the BPF side. IP and port are
-// in network byte order; a single longest-prefix lookup resolves exact
-// (ip, port) (prefixlen 48), ip-only (prefixlen 32), or ip/mask
-// (prefixlen < 32) rules. Pad keeps the LPM data payload 4-byte aligned.
+// in network byte order; the datapath looks up at /56, so a single
+// longest-prefix lookup resolves exact (ip, port, proto) (prefixlen 56; L7
+// and port-scoped rows), legacy exact (ip, port) (prefixlen 48; L7 rows from
+// older releases), ip-only (prefixlen 32), or ip/mask
+// (prefixlen < 32) rules. Proto is an IPPROTO_* value and is 0 for rows
+// shorter than /56. Pad keeps the LPM data payload 4-byte aligned.
 type lpmKeyV3 struct {
 	Prefixlen uint32
 	IP        uint32
 	Port      uint16
-	Pad       uint16
+	Proto     uint8
+	Pad       uint8
 }
 
 // netPolicyValueV3 mirrors struct net_policy_value_v3 on the BPF side.
@@ -207,7 +214,7 @@ const (
 	netPolicyFlagL7Required = 1 << 0
 	// netPolicyFlagL3Allowed marks a domain present in both plain allow_out
 	// and an L7 rule, so the datapath learns the plain /32 any-port entry
-	// alongside the L7 /48 entries. Must match src/cubevs.h.
+	// alongside the L7 /56 entries. Must match src/cubevs.h.
 	netPolicyFlagL3Allowed = 1 << 1
 	// L7 scheme values in dns_allow_value / net_policy_value_v3 per-port
 	// entries. Must match L7_SCHEME_* in src/cubevs.h.
@@ -284,6 +291,7 @@ const (
 	globalNameEgressDMacaddrP1     = "egress_dmacaddr_p1"
 	globalNameEgressDMacaddrP2     = "egress_dmacaddr_p2"
 	globalNameEgressRedirectFlags  = "egress_redirect_flags"
+	globalNameEgressIfindex        = "egress_ifindex"
 	globalNameNodeIP               = "nodenic_ip"
 	globalNameNodeNetmask          = "nodenic_netmask"
 	globalNameNodeIfindex          = "nodenic_ifindex"

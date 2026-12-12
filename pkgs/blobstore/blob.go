@@ -84,6 +84,9 @@ type PutOptions struct {
 	// cheaply Stat the winner should return its ObjectInfo alongside the
 	// error so callers do not need a second round trip.
 	IfNotExists bool
+	// CancelWithContext keeps the caller's cancellation and deadline on
+	// drivers that normally detach uploads from the caller.
+	CancelWithContext bool
 	// SHA256 is recorded next to the object so Stat can return it. When
 	// empty the driver computes it while writing when it can do so cheaply.
 	SHA256 string

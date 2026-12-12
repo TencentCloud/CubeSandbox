@@ -1,0 +1,152 @@
+// Copyright (c) 2026 Tencent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+package node
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+
+	"github.com/google/uuid"
+	"github.com/urfave/cli"
+)
+
+func init() {
+	NodeCommand.Subcommands = append(NodeCommand.Subcommands, dispositionCommands...)
+}
+
+var dispositionCommands = []cli.Command{
+	{
+		Name:      "recover",
+		Usage:     "finish recovering a node that came back (clears the down label)",
+		ArgsUsage: "<node-id>",
+		Flags:     []cli.Flag{cli.BoolFlag{Name: "json", Usage: "print raw json"}},
+		Action:    dispositionRecoverAction,
+	},
+	{
+		Name:      "mark-down",
+		Usage:     "mark a node down so its sandboxes are handled by the control plane",
+		ArgsUsage: "<node-id>",
+		Flags:     []cli.Flag{cli.BoolFlag{Name: "json", Usage: "print raw json"}},
+		Action:    dispositionMarkDownAction,
+	},
+	{
+		Name:      "destroy-sandboxes",
+		Usage:     "destroy sandboxes on a down node without contacting it",
+		ArgsUsage: "<node-id>",
+		Flags: []cli.Flag{
+			cli.StringSliceFlag{Name: "sandbox", Usage: "only this sandbox id (repeatable)"},
+			cli.BoolFlag{Name: "json", Usage: "print raw json"},
+		},
+		Action: dispositionDestroyAction,
+	},
+	{
+		Name:      "evacuate",
+		Usage:     "rebuild a lost node's restartable sandboxes on healthy peers",
+		ArgsUsage: "<node-id>",
+		Flags: []cli.Flag{
+			cli.BoolFlag{Name: "confirm-host-down", Usage: "confirm the host is powered off (required unless --dry-run)"},
+			cli.BoolFlag{Name: "dry-run", Usage: "only print the plan"},
+			cli.StringSliceFlag{Name: "sandbox", Usage: "only this sandbox id (repeatable)"},
+			cli.BoolFlag{Name: "json", Usage: "print raw json"},
+		},
+		Action: dispositionEvacuateAction,
+	},
+}
+
+func dispositionPrepare(c *cli.Context) (string, string, error) {
+	if c.NArg() == 0 {
+		return "", "", errors.New("node id is required")
+	}
+	if err := initNodeHTTP(c); err != nil {
+		return "", "", err
+	}
+	host, err := pickHost()
+	if err != nil {
+		return "", "", err
+	}
+	return host, c.Args().First(), nil
+}
+
+func dispositionCall(c *cli.Context, method, host, path string, body interface{}, out interface{}) error {
+	requestID := uuid.New().String()
+	u := buildURL(host, fmt.Sprintf("%s?requestID=%s", path, requestID))
+	return doHttpReq(c, u, method, requestID, marshalBody(body), out)
+}
+
+func printRaw(c *cli.Context, v interface{}) error {
+	if c.Bool("json") {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(v)
+	}
+	data, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(data))
+	return nil
+}
+
+func dispositionRecoverAction(c *cli.Context) error {
+	host, nodeID, err := dispositionPrepare(c)
+	if err != nil {
+		return err
+	}
+	var out map[string]any
+	if err := dispositionCall(c, http.MethodPost, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/recovery",
+		nil, &out); err != nil {
+		return err
+	}
+	return printRaw(c, out)
+}
+
+func dispositionMarkDownAction(c *cli.Context) error {
+	host, nodeID, err := dispositionPrepare(c)
+	if err != nil {
+		return err
+	}
+	var out map[string]any
+	if err := dispositionCall(c, http.MethodPost, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/down",
+		nil, &out); err != nil {
+		return err
+	}
+	return printRaw(c, out)
+}
+
+func dispositionDestroyAction(c *cli.Context) error {
+	host, nodeID, err := dispositionPrepare(c)
+	if err != nil {
+		return err
+	}
+	var out map[string]any
+	if err := dispositionCall(c, http.MethodPost, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/sandboxes/destroy",
+		map[string]any{"sandbox_ids": c.StringSlice("sandbox")}, &out); err != nil {
+		return err
+	}
+	return printRaw(c, out)
+}
+
+func dispositionEvacuateAction(c *cli.Context) error {
+	host, nodeID, err := dispositionPrepare(c)
+	if err != nil {
+		return err
+	}
+	dryRun := c.Bool("dry-run")
+	if !dryRun && !c.Bool("confirm-host-down") {
+		return errors.New("--confirm-host-down is required unless --dry-run")
+	}
+	body := map[string]any{
+		"dry_run":     dryRun,
+		"sandbox_ids": c.StringSlice("sandbox"),
+	}
+	if !dryRun {
+		body["confirm_node_id"] = nodeID
+	}
+	var out map[string]any
+	if err := dispositionCall(c, http.MethodPost, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/evacuations", body, &out); err != nil {
+		return err
+	}
+	return printRaw(c, out)
+}

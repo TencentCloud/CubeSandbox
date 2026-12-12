@@ -176,9 +176,18 @@ func AttachSnapshotRuntimeBinding(ctx context.Context, ref SnapshotRuntimeRefInf
 	if lastSeenAt == nil {
 		lastSeenAt = &now
 	}
-	return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		return attachSnapshotRuntimeBindingTx(tx, ref, reason, attachedAt, lastSeenAt, now)
-	})
+	var replacedSnapshotID string
+	if err := store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		replacedSnapshotID, err = attachSnapshotRuntimeBindingTx(tx, ref, reason, attachedAt, lastSeenAt, now)
+		return err
+	}); err != nil {
+		return err
+	}
+	if replacedSnapshotID != "" && replacedSnapshotID != ref.SnapshotID {
+		maybeFinalizeTombstone(ctx, replacedSnapshotID)
+	}
+	return nil
 }
 
 func ReleaseSnapshotRuntimeRefsBySandbox(ctx context.Context, sandboxID, reason string) error {
@@ -209,34 +218,43 @@ func upsertSnapshotRuntimeActiveTx(tx *gorm.DB, active *models.SnapshotRuntimeAc
 		}).Create(active).Error
 }
 
-func attachSnapshotRuntimeBindingTx(tx *gorm.DB, ref SnapshotRuntimeRefInfo, reason string, attachedAt time.Time, lastSeenAt *time.Time, now time.Time) error {
+func attachSnapshotRuntimeBindingTx(tx *gorm.DB, ref SnapshotRuntimeRefInfo, reason string, attachedAt time.Time, lastSeenAt *time.Time, now time.Time) (string, error) {
 	previous, err := findSnapshotRuntimeActiveTx(tx, ref.SandboxID, ref.BindingType)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return err
+		return "", err
+	}
+	var replacedSnapshotID string
+	if previous != nil {
+		if prevID := strings.TrimSpace(previous.SnapshotID); prevID != "" && prevID != ref.SnapshotID {
+			replacedSnapshotID = prevID
+		}
 	}
 	if previous != nil && snapshotRuntimeActiveChanged(*previous, ref) {
 		if err := insertDetachedSnapshotRuntimeHistoryTx(tx, *previous, "switched runtime ref", now); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if err := releaseHistoricalActiveRuntimeRefsTx(tx, ref.SandboxID, ref.BindingType, now, "superseded by active binding"); err != nil {
-		return err
+		return "", err
 	}
 	active := newSnapshotRuntimeActiveModel(ref, attachedAt, lastSeenAt, now)
 	if err := upsertSnapshotRuntimeActiveTx(tx, active); err != nil {
-		return err
+		return "", err
 	}
 	if ref.BindingType == SnapshotRuntimeBindingMemoryBacking {
 		// Publish the live binding and drop the pre-create pin atomically.
 		if err := tx.Table(constants.SnapshotRuntimeActiveTableName).
 			Where("sandbox_id = ? AND binding_type = ?", ref.SandboxID, SnapshotRuntimeBindingCreatePending).
 			Delete(&models.SnapshotRuntimeActive{}).Error; err != nil {
-			return err
+			return "", err
 		}
 	}
 	history := newActiveSnapshotRuntimeRefModel(ref, attachedAt, lastSeenAt)
 	history.LastError = strings.TrimSpace(reason)
-	return tx.Table(constants.SnapshotRuntimeRefTableName).Create(history).Error
+	if err := tx.Table(constants.SnapshotRuntimeRefTableName).Create(history).Error; err != nil {
+		return "", err
+	}
+	return replacedSnapshotID, nil
 }
 
 func findSnapshotRuntimeActiveTx(tx *gorm.DB, sandboxID, bindingType string) (*models.SnapshotRuntimeActive, error) {
@@ -319,7 +337,8 @@ func attachObservedSnapshotRuntimeBindingTx(tx *gorm.DB, ref SnapshotRuntimeRefI
 		}
 	}
 	lastSeen := now
-	return attachSnapshotRuntimeBindingTx(tx, ref, "reconciled runtime ref", now, &lastSeen, now)
+	_, err = attachSnapshotRuntimeBindingTx(tx, ref, "reconciled runtime ref", now, &lastSeen, now)
+	return err
 }
 
 func releaseHistoricalActiveRuntimeRefsTx(tx *gorm.DB, sandboxID, bindingType string, now time.Time, reason string) error {

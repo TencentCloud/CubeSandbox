@@ -233,6 +233,10 @@ func OriginFromContext(ctx context.Context) Origin {
 
 type killReasonKey struct{}
 
+// KillReasonNodeLost marks a kill caused by the sandbox's node being written
+// off. It is the only new kill reason this feature adds.
+const KillReasonNodeLost = "node_lost"
+
 // WithKillReason keeps notification provenance in the existing operation context.
 // It never changes the business request, node annotations or retry state.
 func WithKillReason(ctx context.Context, reason string) context.Context {

@@ -141,6 +141,21 @@ type CreateContext struct {
 
 	Failover bool
 
+	// Fatal bootstrap failures must finish rollback before replying, including
+	// debug-disabled failover and restarts (which retain their disk/network).
+	ForceSynchronousRollback bool
+
+	// Local-only evidence consumed from a pause package before persisting req.
+	PauseEnvdInitHash string
+
+	// ReserveResources refines the early admission with the resolved host
+	// demand before cgroup allocation. A non-nil callback also keeps failed
+	// Create rollback synchronous so its reservation outlives partial resources.
+	ReserveResources func(*cubeboxstore.ResourceWithOverHead) error
+
+	// This pause resume does not fit the node.
+	ResumeCapacityRejected bool
+
 	UserData *cubeboxstore.UserData
 
 	CubeBoxCreated bool
@@ -232,8 +247,23 @@ func (b *CreateContext) hasArtifactSnapshot() bool {
 	return ok
 }
 
+// IsRootfsOnlyRestore reports that Master asked for a full snapshot to be
+// used for its rootfs alone. Only Master's internal rebuild paths set it; the
+// public create entry strips it.
+func (b *CreateContext) IsRootfsOnlyRestore() bool {
+	if b == nil || b.ReqInfo == nil || b.IsCreateSnapshot() {
+		return false
+	}
+	ann := b.ReqInfo.GetAnnotations()
+	if !strings.EqualFold(strings.TrimSpace(ann[constants.MasterAnnotationRestoreRootfsOnly]), "true") {
+		return false
+	}
+	return b.hasArtifactSnapshot()
+}
+
 // IsColdBoot reports that this create starts a brand-new VM instead of
-// restoring guest memory. Restart and create-from-fs-only both qualify.
+// restoring guest memory. Restart, create-from-fs-only, and a rootfs-only
+// restore of a full snapshot all qualify.
 //
 // It is the first predicate every other restore decision consults: a cold boot
 // must never set app_snapshot_restore, a memory URL or a memory lineage.
@@ -244,7 +274,10 @@ func (b *CreateContext) IsColdBoot() bool {
 	if b.IsRestart {
 		return true
 	}
-	return b.GetSnapshotMode().IsFsOnly() && b.hasArtifactSnapshot()
+	if !b.hasArtifactSnapshot() {
+		return false
+	}
+	return b.GetSnapshotMode().IsFsOnly() || b.IsRootfsOnlyRestore()
 }
 
 // IsColdBootFromSnapshot is the narrower CBRI decision: only a create from an
@@ -271,9 +304,10 @@ func (b *CreateContext) IsPauseResume() bool {
 }
 
 // IsGuestMountRestore is true when Create restores a VM whose guest already
-// has virtiofs + container binds live in memory: pause resume or FromSnap.
-// Create-from-template only has appsnapshot.template.id — that memory is a
-// clean template and still needs virtio_rw mounted for newly attached volumes.
+// has this sandbox's virtiofs mounts live in memory: pause resume or FromSnap.
+// Create-from-template only has appsnapshot.template.id. That memory does not
+// contain this sandbox's volumes, so Cubelet still sends mounts and the shim
+// open_tree's them.
 func (b *CreateContext) IsGuestMountRestore() bool {
 	if b == nil || b.IsColdBoot() || b.ReqInfo == nil {
 		return false
@@ -320,7 +354,7 @@ func (b *CreateContext) IsCubeboxV2() bool {
 	if b.ReqInfo == nil {
 		return false
 	}
-	return b.ReqInfo.GetAnnotations()[constants.MasterAnnotationAppSnapshotVersion] == "v2"
+	return b.ReqInfo.GetAnnotations()[constants.MasterAnnotationAppSnapshotVersion] == constants.AppSnapshotVersionV2
 }
 
 func (b *CreateContext) GetRegion() string {
@@ -548,7 +582,9 @@ func (e *Engine) run(do string, ctx context.Context, opts ReqContext) (err error
 			if err := e.parallelRunSteps(do, ctx, opts, step); err != nil {
 
 				if ret.IsErrorCode(err, errorcode.ErrorCode_PreConditionFailed) {
-					return err
+					if do != flow_create || opts.(*CreateContext).ReserveResources == nil {
+						return err
+					}
 				}
 
 				if flow_create == do {
@@ -731,14 +767,17 @@ func (e *Engine) parallelRunSteps(do string, ctx context.Context, opts ReqContex
 }
 
 func (e *Engine) failCreate(ctx context.Context, opts *CreateContext) {
-	if !opts.Failover {
+	if !opts.Failover && !opts.ForceSynchronousRollback {
 		return
 	}
 	if len(opts.PluginVolumeIDs) != 0 && !opts.PluginVolumeAttachUncertain && opts.PluginVolumeRollback == nil {
 		e.failover(ctx, opts, true)
 		return
 	}
-	if opts.PausedTombstone != nil {
+	if opts.ForceSynchronousRollback || opts.IsPauseResume() || opts.PausedTombstone != nil || opts.ReserveResources != nil {
+		// Admitted creates retain their reservation until rollback completes.
+		// Every pause resume, including a cross-node restore without a local
+		// tombstone, must finish before Master can start its failure cleanup.
 		// Same-node resume reuses the paused sandbox's ID. Finish rolling back
 		// its partial allocations and restoring the PAUSED tombstone before
 		// service.Create releases the per-sandbox lifecycle lock and resume
@@ -846,6 +885,11 @@ func (e *Engine) Init(ctx context.Context, opts *InitInfo) error {
 }
 
 func (e *Engine) Create(ctx context.Context, opts *CreateContext) error {
+	// An admitted attempt cannot release its lease with allocations left
+	// behind. Reject this unsupported combination before running any step.
+	if opts != nil && opts.ReserveResources != nil && !opts.Failover {
+		return ret.Err(errorcode.ErrorCode_Unknown, "admitted creates require failure rollback")
+	}
 	err := e.run(flow_create, ctx, opts)
 	return err
 }

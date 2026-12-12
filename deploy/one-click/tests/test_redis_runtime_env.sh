@@ -6,7 +6,7 @@
 # EnvironmentFile whitelist) and the cubeops-start.sh password / DB fallback.
 # --mode=install used to leave CUBE_SANDBOX_REDIS_PASSWORD out of
 # .one-click.env; cubeops then AUTH-skipped against requirepass Redis.
-# CUBE_EXTERNAL_REDIS_DB is the single logical-DB knob for Master/Ops/Proxy/LCM.
+# CUBE_EXTERNAL_REDIS_DB is the single logical-DB knob for Master/Ops/Proxy.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -118,6 +118,8 @@ test_external_redis_persists_unified_db() {
 REDIS_DB=9
 CUBE_PROXY_REGISTRY_REDIS_DB=9
 CUBE_LCM_REDIS_DB=9
+CUBE_LIFECYCLE_MODE=legacy
+CUBE_ADMIN_TOKEN=old-admin
 REDIS_URL=redis://old.example:6379/9
 EOF
 
@@ -131,6 +133,8 @@ EOF
   assert_key_absent "${env_file}" REDIS_DB
   assert_key_absent "${env_file}" CUBE_PROXY_REGISTRY_REDIS_DB
   assert_key_absent "${env_file}" CUBE_LCM_REDIS_DB
+  assert_key_absent "${env_file}" CUBE_LIFECYCLE_MODE
+  assert_key_absent "${env_file}" CUBE_ADMIN_TOKEN
   assert_key_absent "${env_file}" REDIS_URL
 }
 
@@ -151,7 +155,7 @@ test_cubeops_start_derives_redis_db() {
     || fail "cubeops-start.sh must validate CUBE_EXTERNAL_REDIS_DB with REDIS_DB fallback"
 }
 
-test_proxy_lcm_derive_unified_db() {
+test_proxy_derives_unified_db() {
   grep -Fq '"${CUBE_EXTERNAL_REDIS_DB:-${CUBE_PROXY_REDIS_DB:-${CUBE_PROXY_REGISTRY_REDIS_DB:-0}}}"' \
     "${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh" \
     || fail "up-cube-proxy.sh must derive sandbox-routing Redis DB from CUBE_EXTERNAL_REDIS_DB"
@@ -167,13 +171,8 @@ test_proxy_lcm_derive_unified_db() {
   grep -Fq 'CUBE_PROXY_REDIS_DB (${CUBE_PROXY_REDIS_DB}) and CUBE_PROXY_REGISTRY_REDIS_DB (${CUBE_PROXY_REGISTRY_REDIS_DB}) conflict' \
     "${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh" \
     || fail "up-cube-proxy.sh must reject conflicting legacy Redis DB values"
-  grep -Fq '"${CUBE_EXTERNAL_REDIS_DB:-${CUBE_LCM_REDIS_DB:-0}}"' \
-    "${ONE_CLICK_DIR}/scripts/one-click/up-cube-lifecycle-manager.sh" \
-    || fail "up-cube-lifecycle-manager.sh must prefer CUBE_EXTERNAL_REDIS_DB with LCM fallback"
   grep -Fq 'normalize_redis_db' "${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh" \
     || fail "up-cube-proxy.sh must validate Redis DB values"
-  grep -Fq 'normalize_redis_db' "${ONE_CLICK_DIR}/scripts/one-click/up-cube-lifecycle-manager.sh" \
-    || fail "up-cube-lifecycle-manager.sh must validate Redis DB values"
 }
 
 test_install_sh_calls_persist_helper() {
@@ -588,7 +587,7 @@ test_external_redis_persists_external_password
 test_external_redis_persists_unified_db
 test_cubeops_start_redis_password_fallback
 test_cubeops_start_derives_redis_db
-test_proxy_lcm_derive_unified_db
+test_proxy_derives_unified_db
 test_install_sh_calls_persist_helper
 test_install_sh_patches_master_db_no
 test_one_click_patch_conf_redis_db_insert_indented

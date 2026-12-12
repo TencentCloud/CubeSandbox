@@ -235,7 +235,7 @@ func (l *local) Destroy(ctx context.Context, opts *workflow.DestroyContext) (err
 				if strings.Contains(er.Error(), "closed") {
 					continue
 				}
-				log.G(tmpCtx).WithField("cubebox", log.WithJsonValue(sb)).Warnf("Destroy container [%s] fail: %s", cntr.ID, er)
+				log.G(tmpCtx).WithField("cubebox", log.WithJsonValue(sb.RedactForLog())).Warnf("Destroy container [%s] fail: %s", cntr.ID, er)
 				result = multierror.Append(result, fmt.Errorf("destroy container [%s] fail: %w", cntr.ID, er))
 				continue
 			}

@@ -146,10 +146,24 @@ func cleanupTemplateReplicasOnNodes(ctx context.Context, templateID string, repl
 	if len(replicas) == 0 || len(targets) == 0 {
 		return nil
 	}
-	if constants.IsJFSBackend(backend) {
+	// Shared-remote backends (jfs, cubestor) record one replica per host-fact
+	// variant. Cubestor additionally keeps per-node NBD/NVMe attachments and
+	// local overlays for any variant a peer has used, so expand each variant
+	// locator across healthy nodes before rebuilding.
+	if constants.IsSharedRemoteBackend(backend) {
 		locators := jfsRedoCleanupLocators(templateID, replicas, targets)
 		if len(locators) == 0 {
 			return nil
+		}
+		if constants.IsCubestorBackend(backend) {
+			instanceType := cubeboxv1.InstanceType_cubebox.String()
+			for _, replica := range replicas {
+				if it := strings.TrimSpace(replica.InstanceType); it != "" {
+					instanceType = it
+					break
+				}
+			}
+			locators = appendCubestorHealthyCleanupLocators(locators, instanceType)
 		}
 		return cleanupTemplateReplicasWithLocators(ctx, templateID, locators, backend)
 	}
@@ -246,8 +260,11 @@ func distributeRootfsArtifact(ctx context.Context, req *types.CreateTemplateFrom
 }
 
 // jobReplicaWrite maps a backend to the job pipeline's replica write mode.
+// On a shared-remote backend (jfs, cubestor) a replica row means "built the
+// shared package", which only the single build step does; every other backend
+// equates "holds the ext4 artifact" with "has the replica" and keeps both rows.
 func jobReplicaWrite(backend string) replicaWrite {
-	if constants.IsJFSBackend(backend) {
+	if constants.IsSharedRemoteBackend(backend) {
 		return replicaWriteNone
 	}
 	return replicaWriteOwner
@@ -329,7 +346,7 @@ func distributeRootfsArtifactToNodes(ctx context.Context, req *types.CreateTempl
 func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, targets []*node.Node, write replicaWrite) ([]*node.Node, int32, int32, int32, error) {
 	// Always give Cubelets the CubeMaster download endpoint. That keeps the
 	// node-facing address uniform across local-disk and S3-backed artifacts and
-	// avoids per-node dependence on the object-store endpoint's reachability.
+	// stays valid on nodes that cannot reach the object-store endpoint.
 	downloadURL := buildDownloadURL(effectiveArtifactDownloadBaseURL("", artifact), artifact.ArtifactID, artifact.DownloadToken)
 	spec := &imagev1.ImageSpec{
 		Image:        artifact.ArtifactID,
@@ -344,6 +361,11 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 			constants.CubeAnnotationTemplateSpecFingerprint: artifact.TemplateSpecFingerprint,
 			constants.CubeAnnotationsInsType:                req.InstanceType,
 		},
+	}
+	// Optional fast path: newer Cubelets try this presigned S3 URL first and
+	// fall back to the CubeMaster URL above; older ones ignore it.
+	if directURL := artifactDirectDownloadURL(ctx, artifact); directURL != "" {
+		spec.Annotations[constants.CubeAnnotationRootfsArtifactDirectURL] = directURL
 	}
 	expected := int32(len(targets))
 	ready := int32(0)

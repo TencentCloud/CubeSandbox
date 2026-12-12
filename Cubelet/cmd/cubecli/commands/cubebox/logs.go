@@ -367,32 +367,87 @@ func replacePositionalArg(args []string, old, new string) []string {
 	return out
 }
 
-// readTemplateLog reads log files from /data/log/template/<templateID>_0/.
+// readTemplateLog reads log files from /data/log/template/<templateID>_0/ or,
+// for shared-backend host-compat variants (jfs/cubestor), from
+// /data/log/template/<templateID>-hf*-<hash>_0/.
 // The "_0" suffix is the container index within the sandbox (always 0 for
 // single-container templates).
 // Template logs are on the host filesystem; no namespace entry is needed.
 func readTemplateLog(templateID, stream string, all bool, tailN, headN int) error {
-	dir := filepath.Join(templateLogDir, templateID+"_0")
-	logPath := filepath.Join(dir, stream)
-
-	f, err := openNoFollow(logPath, templateLogDir)
+	f, logPath, err := openTemplateLogFrom(templateID, stream, templateLogDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("log file not found: %s", logPath)
-		}
-		return fmt.Errorf("open %s: %w", logPath, err)
+		return err
 	}
 	defer f.Close()
 
-	switch {
-	case all:
-		if _, err = io.Copy(os.Stdout, f); err != nil {
-			return fmt.Errorf("reading log for %s: %w", templateID, err)
-		}
-		return nil
-	case headN > 0:
-		return printHead(f, logPath, headN)
-	default:
-		return printTail(f, logPath, tailN)
+	return printLog(f, logPath, templateID, all, tailN, headN)
+}
+
+func openTemplateLogFrom(templateID, stream, baseDir string) (*os.File, string, error) {
+	exactPath := filepath.Join(baseDir, templateID+"_0", stream)
+	f, err := openNoFollow(exactPath, baseDir)
+	if err == nil {
+		return f, exactPath, nil
 	}
+	if !os.IsNotExist(err) {
+		return nil, "", fmt.Errorf("open %s: %w", exactPath, err)
+	}
+
+	// Shared-backend templates (jfs, cubestor) store per-host-compat-variant
+	// build logs under <templateID>-hf<ver>-<hash>_0/.
+	if variantPath, ok := findTemplateVariantLogPath(templateID, stream, baseDir); ok {
+		f, err := openNoFollow(variantPath, baseDir)
+		if err == nil {
+			return f, variantPath, nil
+		}
+		if !os.IsNotExist(err) {
+			return nil, "", fmt.Errorf("open %s: %w", variantPath, err)
+		}
+	}
+	return nil, "", fmt.Errorf("log file not found: %s", exactPath)
+}
+
+func isTemplateVariantLogDir(entryName, templateID string) bool {
+	if templateID == "" || strings.ContainsAny(templateID, "/\\") || templateID == "." || templateID == ".." {
+		return false
+	}
+	prefix := templateID + "-hf"
+	if !strings.HasPrefix(entryName, prefix) || !strings.HasSuffix(entryName, "_0") {
+		return false
+	}
+	middle := entryName[len(prefix) : len(entryName)-len("_0")]
+	// Variant keys are "hf<ver>-<hash>", e.g. "hf1-12f639bd90865d7b".
+	dash := strings.IndexByte(middle, '-')
+	return dash > 0 && dash < len(middle)-1
+}
+
+func findTemplateVariantLogPath(templateID, stream, baseDir string) (string, bool) {
+	if templateID == "" || strings.ContainsAny(templateID, "/\\") || templateID == "." || templateID == ".." {
+		return "", false
+	}
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return "", false
+	}
+	var bestPath string
+	var bestName string
+	var bestModTime int64
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || !isTemplateVariantLogDir(name, templateID) {
+			continue
+		}
+		candidate := filepath.Join(baseDir, name, stream)
+		fi, err := os.Lstat(candidate)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+			continue
+		}
+		mt := fi.ModTime().UnixNano()
+		if bestPath == "" || mt > bestModTime || (mt == bestModTime && name > bestName) {
+			bestPath = candidate
+			bestName = name
+			bestModTime = mt
+		}
+	}
+	return bestPath, bestPath != ""
 }

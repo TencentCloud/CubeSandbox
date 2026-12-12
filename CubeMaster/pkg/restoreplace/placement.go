@@ -14,6 +14,7 @@ package restoreplace
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -64,6 +65,8 @@ type Input struct {
 	// set, candidates must share this label and the source cpuid_hash; the
 	// host_kernel_release comparison is skipped.
 	SourceMachineType string
+	// Nodes already rejected for this restore.
+	ExcludeNodes []string
 }
 
 // Placement is the chosen host. CrossNode is true only after origin failed
@@ -79,6 +82,11 @@ type compatibleCandidate struct {
 	NodeIP string
 }
 
+// ErrScopeUnsatisfiable indicates that the caller's requested distribution_scope
+// cannot be satisfied given the snapshot's placement constraints or compatible
+// node set (client-visible conflict rather than an internal scheduler failure).
+var ErrScopeUnsatisfiable = errors.New("requested distribution_scope cannot be satisfied")
+
 var (
 	lookupNodeFn                = defaultLookupNode
 	selectNodeFn                = defaultSelectNode
@@ -89,7 +97,9 @@ var (
 	queryHostFactCandidatesFn   = nodemeta.QueryHostFactCandidates
 )
 
-func crossNodeBlockedReason(in Input) string {
+// CrossNodeBlockedReason returns a human-readable reason why in cannot restore
+// cross-node, or "" when cross-node restore is permitted.
+func CrossNodeBlockedReason(in Input) string {
 	if in.PinToOrigin {
 		return "host-mount"
 	}
@@ -126,7 +136,8 @@ func MachineTypeLabel(labels map[string]string) string {
 // when origin cannot, PinToOrigin is false, and CanCrossNode is true.
 func Decide(ctx context.Context, in Input) (*Placement, error) {
 	origin := lookupNodeFn(in.OriginNodeID, in.OriginNodeIP)
-	if origin != nil && nodeInRequestedScope(origin, in.RequestedScope) && originSchedulable(ctx, origin, in) {
+	if origin != nil && !nodeExcluded(origin.ID(), origin.HostIP(), in.ExcludeNodes) &&
+		nodeInRequestedScope(origin, in.RequestedScope) && originSchedulable(ctx, origin, in) {
 		return placementFromNode(origin, false), nil
 	}
 
@@ -138,10 +149,14 @@ func Decide(ctx context.Context, in Input) (*Placement, error) {
 		originDesc = "unknown"
 	}
 
-	if reason := crossNodeBlockedReason(in); reason != "" {
+	if reason := CrossNodeBlockedReason(in); reason != "" {
 		if origin == nil {
 			return nil, fmt.Errorf("origin node unavailable for %s and snapshot cannot restore cross-node (%s)",
 				strings.TrimSpace(in.SnapshotID), reason)
+		}
+		if len(in.RequestedScope) > 0 && !nodeInRequestedScope(origin, in.RequestedScope) {
+			return nil, fmt.Errorf("%w: origin node %s is excluded by distribution_scope and snapshot cannot restore cross-node (%s)",
+				ErrScopeUnsatisfiable, originDesc, reason)
 		}
 		return nil, fmt.Errorf("origin node %s cannot schedule %s and snapshot cannot restore cross-node (%s)",
 			originDesc, strings.TrimSpace(in.SnapshotID), reason)
@@ -199,7 +214,7 @@ func Decide(ctx context.Context, in Input) (*Placement, error) {
 		if c.NodeID == "" && c.NodeIP == "" {
 			continue
 		}
-		if sameNode(c.NodeID, c.NodeIP, excludeID, excludeIP) {
+		if sameNode(c.NodeID, c.NodeIP, excludeID, excludeIP) || nodeExcluded(c.NodeID, c.NodeIP, in.ExcludeNodes) {
 			continue
 		}
 		if !scopeAllows(c.NodeID, c.NodeIP, in.RequestedScope) {
@@ -218,16 +233,21 @@ func Decide(ctx context.Context, in Input) (*Placement, error) {
 		}
 	}
 	if len(scope) == 0 {
+		var msg string
 		if in.Kind == FilesystemColdBoot {
-			return nil, fmt.Errorf("no healthy node for cross-node cold boot of %s",
+			msg = fmt.Sprintf("no healthy node for cross-node cold boot of %s",
+				strings.TrimSpace(in.SnapshotID))
+		} else if strings.TrimSpace(in.SourceMachineType) != "" {
+			msg = fmt.Sprintf("no compatible node for cross-node restore of %s (machine type %q and cpuid match)",
+				strings.TrimSpace(in.SnapshotID), in.SourceMachineType)
+		} else {
+			msg = fmt.Sprintf("no compatible node for cross-node restore of %s (cpuid_hash/kernel match)",
 				strings.TrimSpace(in.SnapshotID))
 		}
-		if strings.TrimSpace(in.SourceMachineType) != "" {
-			return nil, fmt.Errorf("no compatible node for cross-node restore of %s (machine type %q and cpuid match)",
-				strings.TrimSpace(in.SnapshotID), in.SourceMachineType)
+		if len(in.RequestedScope) > 0 {
+			return nil, fmt.Errorf("%w: %s", ErrScopeUnsatisfiable, msg)
 		}
-		return nil, fmt.Errorf("no compatible node for cross-node restore of %s (cpuid_hash/kernel match)",
-			strings.TrimSpace(in.SnapshotID))
+		return nil, errors.New(msg)
 	}
 
 	selected, err := selectNodeFn(ctx, in.InstanceType, cloneReqResForCrossNode(in.ReqRes, scope), scope)
@@ -427,6 +447,12 @@ func nodeInRequestedScope(n *node.Node, scope []string) bool {
 	return scopeAllows(n.ID(), n.HostIP(), scope)
 }
 
+// ScopeAllows reports whether nodeID or nodeIP matches any non-empty entry in
+// scope. An empty scope permits every node.
+func ScopeAllows(nodeID, nodeIP string, scope []string) bool {
+	return scopeAllows(nodeID, nodeIP, scope)
+}
+
 func scopeAllows(nodeID, nodeIP string, scope []string) bool {
 	if len(scope) == 0 {
 		return true
@@ -437,6 +463,19 @@ func scopeAllows(nodeID, nodeIP string, scope []string) bool {
 			continue
 		}
 		if item == strings.TrimSpace(nodeID) || item == strings.TrimSpace(nodeIP) {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeExcluded(id, ip string, excluded []string) bool {
+	for _, item := range excluded {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if sameNode(id, ip, item, item) {
 			return true
 		}
 	}
