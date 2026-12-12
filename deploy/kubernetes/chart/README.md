@@ -210,6 +210,8 @@ To **turn off PVM on one node**: remove the `allow-pvm-bootstrap` label. Bootstr
 
 `bootstrap.pvmHostKernel.enabled` (default `true`) installs/configures the **host** PVM kernel on labeled nodes (`cube-node-pvm`) and may reboot. Boot args default to `nopti pti=off` (`kvm_pvm` does not support host KPTI). `cube-node-init` fail-fast checks match one-click (memory, glibc, cgroup v2 cpu, cubecow, KVM, XFS, PVM consistency): it fails if `kvm_pvm` is loaded but PVM is off for that node, or if PVM is on but the host has not booted a PVM kernel.
 
+Host kernel dev packages (`kernel-devel`, `kernel-headers`) are not installed by default. CubeSandbox does not need them; set `bootstrap.pvmHostKernel.package.installDevPackages=true` only when building out-of-tree host modules.
+
 ## Build and push images
 
 ```bash

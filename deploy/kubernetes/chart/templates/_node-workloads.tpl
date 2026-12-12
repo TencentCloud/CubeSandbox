@@ -75,6 +75,8 @@
               value: {{ .Values.bootstrap.pvmHostKernel.package.headersRpmUrl | quote }}
             - name: PVM_KERNEL_DEB_URL
               value: {{ .Values.bootstrap.pvmHostKernel.package.debUrl | quote }}
+            - name: PVM_KERNEL_DEV_PACKAGES_ENABLED
+              value: {{ .Values.bootstrap.pvmHostKernel.package.installDevPackages | default false | quote }}
             - name: PVM_KERNEL_PACKAGE_SOURCE
               value: {{ .Values.bootstrap.pvmHostKernel.package.source | quote }}
             - name: PVM_KERNEL_UPGRADE_POLICY

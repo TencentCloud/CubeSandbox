@@ -483,6 +483,7 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 | `bootstrap.pvmHostKernel.enabled` | `true` | host kernel bootstrap (may reboot nodes) |
 | `bootstrap.pvmHostKernel.startupGate.enabled` | `true` | Hard NoSchedule node taint gate when PVM is not ready |
 | `bootstrap.pvmHostKernel.bootArgs` | `nopti pti=off` | Current `kvm_pvm` does not support host KPTI |
+| `bootstrap.pvmHostKernel.package.installDevPackages` | `false` | Install host kernel dev packages (`kernel-devel`/`kernel-headers`); only for out-of-tree modules |
 | `bootstrap.nodeInit.*` | several | Preflight, XFS, KVM, CIDR |
 | `mysql.host` / `redis.host` | `""` | Non-empty → use third-party |
 | `volumeS3.endpoint` / `existingSecret` | `""` | S3 config source: auto-filled from the built-in MinIO when both are empty and `minio.enabled=true`; setting either explicitly requires `minio.enabled=false` (pick one, mutually exclusive) |

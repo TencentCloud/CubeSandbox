@@ -1562,6 +1562,9 @@ bootstrap:
       # image: rpm/deb is baked into cube-pvm-host-bootstrap image under /artifacts.
       # production delivery should use image and normal registry pulls.
       source: image
+      # Install kernel-devel/kernel-headers. Off by default; enable only for
+      # out-of-tree host modules. When false, the dev fields below are ignored.
+      installDevPackages: false
       # rpmPath / rpmUrl point at the kernel-core RPM. Companion fields point
       # at the matching meta, modules, devel, and headers RPMs. In download
       # mode an empty companion URL is derived from rpmUrl, which must name a
