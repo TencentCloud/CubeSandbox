@@ -176,10 +176,11 @@ type CubeNetworkConfig struct {
 	// server-side default (true / publicly reachable). false makes the
 	// sandbox require a matching traffic-access-token header on every
 	// request hitting CubeProxy. See plan/restrict-public-access.md.
-	AllowPublicTraffic *bool         `json:"allowPublicTraffic,omitempty"`
-	AllowOut           []string      `json:"allowOut,omitempty"`
-	DenyOut            []string      `json:"denyOut,omitempty"`
-	Rules              []*EgressRule `json:"rules,omitempty"`
+	AllowPublicTraffic *bool                        `json:"allowPublicTraffic,omitempty"`
+	AllowOut           []string                     `json:"allowOut,omitempty"`
+	DenyOut            []string                     `json:"denyOut,omitempty"`
+	Rules              []*EgressRule                `json:"rules,omitempty"`
+	Credentials        []*cubeboxv1.AgentCredential `json:"credentials,omitempty"`
 	// MaskRequestHost is an ingress-only Host authority template consumed by
 	// CubeProxy. It is intentionally not forwarded to Cubelet.
 	MaskRequestHost *string `json:"maskRequestHost,omitempty"`
@@ -242,6 +243,7 @@ func (c *CubeNetworkConfig) DeepCopy() *CubeNetworkConfig {
 		DenyOut:             append([]string(nil), c.DenyOut...),
 		MaskRequestHost:     cloneStringPtr(c.MaskRequestHost),
 		RulesPresent:        cloneBoolPtr(c.RulesPresent),
+		Credentials:         cubeboxv1.CloneCredentials(c.Credentials),
 	}
 	if len(c.Rules) > 0 {
 		out.Rules = make([]*EgressRule, 0, len(c.Rules))
@@ -720,6 +722,7 @@ func scrubEchoNetworkConfig(cfg *CubeNetworkConfig) *CubeNetworkConfig {
 	}
 	out := *cfg
 	out.Rules = nil
+	out.Credentials = nil
 	return &out
 }
 

@@ -259,6 +259,15 @@ func UpdateNetwork(ctx context.Context, req *types.UpdateNetworkRequest) (rsp *t
 // updateSandboxNetworkOnNode pushes the policy to Cubelet and, once the node has
 // accepted it, records it as the sandbox's canonical spec.
 func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkRequest, hostIP string) *types.Ret {
+	if len(req.CubeNetworkConfig.Credentials) != 0 {
+		spec, err := sandboxspec.Get(ctx, req.SandboxID)
+		if err != nil || spec == nil {
+			return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterUnavailable), RetMsg: "credential binding state unavailable"}
+		}
+		if !restoreCredentialBindings(spec.CubeNetworkConfig, req.CubeNetworkConfig) {
+			return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterParamsError), RetMsg: "unknown credential environment variable"}
+		}
+	}
 	cubeletReq := &cubebox.UpdateCubeSandboxRequest{
 		RequestID: req.RequestID,
 		SandboxID: req.SandboxID,
@@ -289,6 +298,28 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 		lifecyclePublisher.PublishContext(ctx, webhook.TypeUpdated, req.SandboxID, "", fields)
 	}
 	return result
+}
+
+// The running guest cannot receive new environment variables on a policy PUT.
+// Resolve names from this sandbox under its lifecycle lock, never from the caller.
+func restoreCredentialBindings(current, next *types.CubeNetworkConfig) bool {
+	if current == nil {
+		return false
+	}
+	byName := make(map[string]string, len(current.Credentials))
+	for _, c := range current.Credentials {
+		if c != nil {
+			byName[c.Name] = c.Placeholder
+		}
+	}
+	for _, c := range next.Credentials {
+		if c == nil || byName[c.Name] == "" {
+			return false
+		}
+		c.Placeholder = byName[c.Name]
+		delete(byName, c.Name)
+	}
+	return true
 }
 
 // persistSandboxNetworkSpec rewrites the stored create spec so clone, snapshot

@@ -336,10 +336,14 @@ func mergeCubeNetworkConfigs(templateCfg *types.CubeNetworkConfig, requestCfg *t
 	case templateCfg == nil:
 		return cloneCubeNetworkConfig(requestCfg)
 	case requestCfg == nil:
-		return cloneCubeNetworkConfig(templateCfg)
+		out := cloneCubeNetworkConfig(templateCfg)
+		out.Credentials = nil
+		return out
 	}
 
 	out := cloneCubeNetworkConfig(templateCfg)
+	// A template cannot lend its bindings to a new sandbox.
+	out.Credentials = cubebox.CloneCredentials(requestCfg.Credentials)
 	if requestCfg.AllowInternetAccess != nil {
 		allowInternetAccess := *requestCfg.AllowInternetAccess
 		out.AllowInternetAccess = &allowInternetAccess
