@@ -92,14 +92,9 @@ type DeleteTemplateOptions struct {
 	// Force allows the delete to proceed even though a build job or a
 	// definition build is still marked active.
 	//
-	// WHY THIS EXISTS
-	// ---------------
-	// A template whose job is stuck in PENDING/RUNNING cannot be deleted at
-	// all: the guards below reject it, and the only thing that ever clears the
-	// state is failStaleRunningJobs, which waits for the staleness window to
-	// elapse. Until then the template is undeletable and its name is taken,
-	// with no way for an operator to intervene. Force marks the in-flight work
-	// FAILED and continues.
+	// A stuck build blocks ordinary deletion and keeps the template ID
+	// reserved. Force marks active work FAILED before cleanup so the
+	// reconciler cannot replay a surviving BUILT job after a partial delete.
 	//
 	// Force deliberately does NOT relax the in-use check: a template still
 	// referenced by a live sandbox stays undeletable, because deleting its
@@ -147,6 +142,19 @@ func activeWorkBlocker(targets *templateCleanupTargets, templateID string) error
 	return nil
 }
 
+// BUILT is still active: the image-job reconciler can replay registration
+// and distribution if a remote build's callback response was lost.
+var activeTemplateJobStatuses = []string{JobStatusPending, JobStatusRunning, JobStatusBuilt}
+
+func isActiveTemplateJobStatus(status string) bool {
+	for _, active := range activeTemplateJobStatuses {
+		if strings.EqualFold(status, active) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasActiveJFSJob(targets *templateCleanupTargets) bool {
 	if targets == nil || !targets.hasActiveJob() {
 		return false
@@ -155,9 +163,7 @@ func hasActiveJFSJob(targets *templateCleanupTargets) bool {
 		return true
 	}
 	for _, job := range targets.Jobs {
-		if !strings.EqualFold(job.Status, JobStatusPending) &&
-			!strings.EqualFold(job.Status, JobStatusRunning) &&
-			!strings.EqualFold(job.Status, JobStatusBuilt) {
+		if !isActiveTemplateJobStatus(job.Status) {
 			continue
 		}
 		var req struct {
@@ -243,47 +249,40 @@ func deleteTemplateWithTargets(ctx context.Context, templateID string, targets *
 // reason survives in logs and in any job row that outlives the cleanup.
 const forcedDeleteJobError = "template force-deleted while this job was still active"
 
-// failActiveTemplateWork marks every active job (PENDING/RUNNING/BUILT) and an
-// in-progress definition build as FAILED. Errors are joined rather than
-// returned early: a force delete that gives up halfway would leave exactly the
-// inconsistent state the caller is trying to escape.
+// failActiveTemplateWork marks active jobs and an in-progress definition
+// build as FAILED before cleanup. Try every target even if one write fails.
 func failActiveTemplateWork(ctx context.Context, templateID string, targets *templateCleanupTargets) error {
 	if targets == nil {
 		return nil
 	}
 	var errs error
 	for _, job := range targets.Jobs {
-		if !strings.EqualFold(job.Status, JobStatusPending) &&
-			!strings.EqualFold(job.Status, JobStatusRunning) &&
-			!strings.EqualFold(job.Status, JobStatusBuilt) {
+		if !isActiveTemplateJobStatus(job.Status) {
 			continue
 		}
-		log.G(ctx).Warnf("force delete: marking active template job %s (status=%s phase=%s operation=%s) as %s",
-			job.JobID, job.Status, job.Phase, job.Operation, JobStatusFailed)
-		values := map[string]any{
-			"progress":      100,
-			"error_message": forcedDeleteJobError,
-		}
-		var err error
-		if isCreateRedoJobOperation(job.Operation) {
-			// The conditional write skips a job that reached READY while this
-			// delete was cleaning up, and failTemplateImageJob only emits
-			// build.failed when this call actually transitioned the row to FAILED.
-			_, err = failTemplateImageJob(ctx, job.JobID, values)
-		} else {
-			// Non-build operations (e.g. COMMIT, MIGRATE) do not belong to the
-			// template.lifecycle.build.* lifecycle: transition to FAILED without
-			// publishing a spurious build.failed event.
-			var failed bool
-			failed, err = transitionTemplateImageJob(ctx, job.JobID, JobStatusFailed, values)
-			if err == nil && !failed {
-				if _, loadErr := getTemplateImageJobWebhookRecordByID(ctx, job.JobID); loadErr != nil {
-					err = loadErr
-				}
-			}
+		// A job can advance between discovery and this write. Fail it in any
+		// active state, but leave a concurrent terminal result untouched.
+		result := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+			Where("job_id = ? AND UPPER(status) IN ?", job.JobID, activeTemplateJobStatuses).
+			Updates(map[string]any{
+				"status":        JobStatusFailed,
+				"progress":      100,
+				"error_message": forcedDeleteJobError,
+				"updated_at":    time.Now(),
+			})
+		err := result.Error
+		if err == nil && result.RowsAffected == 0 {
+			// A concurrent terminal transition is fine, but a missing job is an error.
+			_, err = getTemplateImageJobWebhookRecordByID(ctx, job.JobID)
 		}
 		if err != nil {
 			errs = errors.Join(errs, fmt.Errorf("fail active job %s: %w", job.JobID, err))
+		} else if result.RowsAffected > 0 {
+			log.G(ctx).Warnf("force delete: marked template job %s as %s (discovered status=%s phase=%s operation=%s)",
+				job.JobID, JobStatusFailed, job.Status, job.Phase, job.Operation)
+			if isCreateRedoJobOperation(job.Operation) {
+				PublishTemplateBuildFailedForJob(ctx, job.JobID)
+			}
 		}
 	}
 	if targets.hasActiveDefinitionBuild() {
@@ -471,14 +470,7 @@ func (t *templateCleanupTargets) hasActiveJob() bool {
 		return false
 	}
 	for _, job := range t.Jobs {
-		// BUILT is in-flight too: the resume pipeline (register + distribute)
-		// runs after TC's BUILT callback, and a BUILT job whose callback
-		// response was lost is replayed by the image-job reconciler. Treating
-		// it as idle would let a delete (or a second create) run inside the
-		// resume window.
-		if strings.EqualFold(job.Status, JobStatusPending) ||
-			strings.EqualFold(job.Status, JobStatusRunning) ||
-			strings.EqualFold(job.Status, JobStatusBuilt) {
+		if isActiveTemplateJobStatus(job.Status) {
 			return true
 		}
 	}
