@@ -516,12 +516,18 @@ func (e *cubeboxInstancePlugin) genPmemOpt(ctx context.Context, imageID string) 
 		if fileInfo != nil {
 			fileSize = fileInfo.Size()
 		}
+		// A layered EROFS composite is mounted erofs ro,dax in the guest;
+		// its record and superblock must agree.
+		fsType, err := pmem.ImageFsType(filePath)
+		if err != nil {
+			return fmt.Errorf("template rootfs %s: %w", imageID, err)
+		}
 
 		oldPmems = append(oldPmems, pmem.CubePmem{
 			File:          filePath,
 			DiscardWrites: true,
 			SourceDir:     "/",
-			FsType:        "ext4",
+			FsType:        fsType,
 			Size:          fileSize,
 			ID:            fmt.Sprintf("%s-%d", constants.AnnotationPmemCubeBoxImageIDPrefix, id),
 		})
