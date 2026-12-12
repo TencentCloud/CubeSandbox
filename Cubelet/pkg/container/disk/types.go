@@ -11,6 +11,7 @@ type CubeDiskConfig struct {
 	Size        int64        `json:"size"`
 	FSQuota     int64        `json:"fs_quota,omitempty"`
 	RateLimiter *RateLimiter `json:"rate_limiter_config,omitempty"`
+	Direct      bool         `json:"direct,omitempty"`
 	Options     []string     `json:"options,omitempty"`
 
 	VolumeSourceName string `json:"volume_source,omitempty"`

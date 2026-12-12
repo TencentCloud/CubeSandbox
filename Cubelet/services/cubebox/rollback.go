@@ -68,11 +68,13 @@ type rollbackRestoreConfig struct {
 type rollbackDiskConfig struct {
 	Path              string          `json:"path,omitempty"`
 	ID                string          `json:"id,omitempty"`
+	Direct            bool            `json:"direct,omitempty"`
 	RateLimiterConfig json.RawMessage `json:"rate_limiter_config,omitempty"`
 }
 
 type snapshotDiskSpec struct {
 	Path              string          `json:"path"`
+	Direct            bool            `json:"direct,omitempty"`
 	RateLimiterConfig json.RawMessage `json:"rate_limiter_config,omitempty"`
 	VolumeSourceName  string          `json:"volume_source,omitempty"`
 }
@@ -514,6 +516,7 @@ func rollbackDisksFromSnapshotSpec(spec *CubeboxSnapshotSpec, rootfsMountName, o
 		disks = append(disks, rollbackDiskConfig{
 			Path:              path,
 			ID:                fmt.Sprintf("disk-%d", idx),
+			Direct:            disk.Direct,
 			RateLimiterConfig: disk.RateLimiterConfig,
 		})
 	}
