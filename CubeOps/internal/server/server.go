@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/warehouse"
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore/gateway"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 // Server is the CubeOps HTTP server.
@@ -197,23 +199,26 @@ func (s *Server) buildRouter() *gin.Engine {
 	}
 	warehouseH.RegisterAdmin(authed)
 
-	// Internal routes — no auth. These endpoints must not be exposed through
-	// nginx or a public Bind address. Callers: CubeMaster, cubeopscli.
-	internalGroup := r.Group("/internal/v1")
-	internalH.Register(internalGroup)
-	globalEgressH.Register(internalGroup)
+	controlPlaneAuth := internalAuthMiddleware(internalauth.FromEnv(internalauth.EnvControlPlaneToken))
+	nodeVerifier := internalauth.FromEnv(internalauth.EnvNodeToken)
+	nodeAuth := internalAuthMiddleware(nodeVerifier)
+	dualReadAuth := internalAuthMiddleware(internalauth.FromEnvs(internalauth.EnvNodeToken, internalauth.EnvControlPlaneToken))
+	// The object gateway verifies its own HMAC-signed URLs.
+	warehouseAuth := internalAuthMiddleware(nodeVerifier, "/internal/warehouse/object")
 
-	// Internal routes — no auth. These endpoints must not be exposed through
-	// nginx or a public Bind address. Callers: Cubelet (register + heartbeat).
-	agentH.Register(r.Group("/internal/v1/node-agent"))
+	internalControl := r.Group("/internal/v1", controlPlaneAuth)
+	internalH.RegisterControlPlane(internalControl)
+	globalEgressH.RegisterWrite(internalControl)
 
-	// Internal routes for node-local ops-agents (pull reconcile). Same
-	// no-public-exposure rule as the routes above.
-	opsAgentH.Register(r.Group("/internal/v1/ops-agent"))
+	// Shared read routes callable by both compute nodes (quickcheck, OpsAgent pull)
+	// and control-plane callers.
+	internalDualRead := r.Group("/internal/v1", dualReadAuth)
+	internalH.RegisterNodeReadable(internalDualRead)
+	globalEgressH.RegisterRead(internalDualRead)
 
-	// Internal warehouse routes — no auth. Callers: Cubelet (blob download,
-	// preinstall claim/ack, inventory report).
-	warehouseH.RegisterInternal(r.Group("/internal/warehouse"))
+	agentH.Register(r.Group("/internal/v1/node-agent", nodeAuth))
+	opsAgentH.Register(r.Group("/internal/v1/ops-agent", nodeAuth))
+	warehouseH.RegisterInternal(r.Group("/internal/warehouse", warehouseAuth))
 
 	// SDK routes — mounted at both /api/v1/sdk and /api/v1/sdk/v2 because
 	// the WebUI and the E2B-compatible clients hit different prefixes.
@@ -224,6 +229,21 @@ func (s *Server) buildRouter() *gin.Engine {
 	sdkV2Group.GET("/sandboxes/:id/logs", sdkH.GetSandboxLogs)
 
 	return r
+}
+
+func internalAuthMiddleware(v *internalauth.Verifier, skipPaths ...string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if slices.Contains(skipPaths, c.Request.URL.Path) {
+			c.Next()
+			return
+		}
+		if status := v.VerifyRequest(c.Request); status != internalauth.StatusOK {
+			code, msg := internalauth.HTTPStatus(status)
+			c.AbortWithStatusJSON(code, gin.H{"error": msg})
+			return
+		}
+		c.Next()
+	}
 }
 
 // requestLogger emits request traces to the stat log.

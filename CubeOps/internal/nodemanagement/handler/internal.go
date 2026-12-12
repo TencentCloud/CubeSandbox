@@ -26,8 +26,16 @@ func NewInternalHandler(svc NodeService) *InternalHandler {
 }
 
 func (h *InternalHandler) Register(r *gin.RouterGroup) {
-	r.GET("/nodes", h.ListNodes)
+	h.RegisterNodeReadable(r)
+	h.RegisterControlPlane(r)
+}
+
+func (h *InternalHandler) RegisterNodeReadable(r *gin.RouterGroup) {
 	r.GET("/nodes/:nodeID", h.GetNode)
+}
+
+func (h *InternalHandler) RegisterControlPlane(r *gin.RouterGroup) {
+	r.GET("/nodes", h.ListNodes)
 	h.registerMachineTypes(r)
 	r.PUT("/nodes/:nodeID/isolation", h.Isolate)
 	r.DELETE("/nodes/:nodeID/isolation", h.Unisolate)

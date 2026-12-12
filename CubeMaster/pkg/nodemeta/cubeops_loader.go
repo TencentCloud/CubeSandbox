@@ -14,6 +14,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 // CubeOpsLoader pulls the authoritative node view from CubeOps for
@@ -85,6 +86,7 @@ func (l *CubeOpsLoader) loadOnce(ctx context.Context) ([]*node.Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("new request: %w", err)
 	}
+	internalauth.SetBearer(req, internalauth.TokenFromEnv(internalauth.EnvControlPlaneToken))
 
 	resp, err := l.client.Do(req)
 	if err != nil {

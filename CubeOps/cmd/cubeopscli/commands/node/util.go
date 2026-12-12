@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 	"github.com/urfave/cli"
 )
 
@@ -67,11 +68,15 @@ func doHttpReq(c *cli.Context, url, method, requestID string, body io.Reader, rs
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	internalauth.SetBearer(req, internalauth.TokenFromEnv(internalauth.EnvControlPlaneToken))
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("HTTP 401: authentication failed; check %s", internalauth.EnvControlPlaneToken)
+	}
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err

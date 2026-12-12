@@ -27,9 +27,16 @@ func NewGlobalEgressHandler(svc NodeService) *GlobalEgressHandler {
 }
 
 func (h *GlobalEgressHandler) Register(r *gin.RouterGroup) {
-	const base = "/cluster/network/global-egress-policy"
-	r.GET(base, h.Get)
-	r.PUT(base, h.Replace)
+	h.RegisterRead(r)
+	h.RegisterWrite(r)
+}
+
+func (h *GlobalEgressHandler) RegisterRead(r *gin.RouterGroup) {
+	r.GET("/cluster/network/global-egress-policy", h.Get)
+}
+
+func (h *GlobalEgressHandler) RegisterWrite(r *gin.RouterGroup) {
+	r.PUT("/cluster/network/global-egress-policy", h.Replace)
 }
 
 func (h *GlobalEgressHandler) operator(c *gin.Context) string {

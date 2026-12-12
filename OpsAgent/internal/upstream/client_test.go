@@ -75,10 +75,14 @@ func TestPullSpecBadJSON(t *testing.T) {
 }
 
 func TestPullGlobalEgressPolicy(t *testing.T) {
+	t.Setenv("CUBE_NODE_TOKEN", "node-new,node-old")
 	body := `{"revision":4,"spec":{"deny_enabled":true,"deny_out":["10.0.0.0/8"],"allow_out":["10.96.0.10:53:udp"]},"updated_by":"admin"}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/internal/v1/cluster/network/global-egress-policy" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer node-new" {
+			t.Errorf("Authorization = %q, want Bearer node-new", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(body))
