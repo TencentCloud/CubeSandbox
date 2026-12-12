@@ -171,3 +171,69 @@ Cube API Server 只向回调转发 Header（`Authorization` / `X-API-Key`、`X-R
 | 请求未携带凭证 | `401 Unauthorized` |
 | 回调返回非 200 | `401 Unauthorized` |
 | 回调地址不可达 | `500 Internal Server Error` |
+
+---
+
+## 内部服务间鉴权
+
+内部鉴权用于阻止外部用户和沙箱内的工作负载直接访问控制面及节点服务。管理员部署的组件和节点之间相互信任。2 个共享 Bearer Token（`Authorization: Bearer <token>`）用于将控制面与计算节点链路隔离；它们不标识单个节点，也不提供计算节点之间的互相隔离，且内部链路在私网内仍为明文 HTTP/gRPC。
+
+| 环境变量 | 作用域 / 角色 | 调用方 | 校验方 |
+| --- | --- | --- | --- |
+| `CUBE_NODE_TOKEN` | 计算面链路（Cubelet TCP gRPC `:9999`、OpsAgent 配额下发 `:8890`、节点上报、节点详情查询、全局出网策略拉取及 CA 下载） | CubeMaster、CubeOps、Cubelet、OpsAgent、通过 TCP 连接的 `cubecli`、集成测试、One-Click quickcheck 和 CubeEgress 初始化脚本 | Cubelet TCP gRPC 服务端（本地 Unix Socket `/data/cubelet/cubelet.sock` 仍免 Token）；OpsAgent HTTP 服务端；CubeOps（`/internal/v1/node-agent/*`、`/internal/v1/ops-agent/*`、仓库上报、`GET /internal/v1/nodes/{node_id}` 返回与控制面相同的节点详情、`GET /internal/v1/cluster/network/global-egress-policy`）；CubeMaster（`/internal/v1/sandbox-status:batch`、`/internal/v1/sandbox-ownership/batch`、`/internal/v1/idle/policies`、`/internal/v1/idle/candidates`）；CubeMaster 和 CubeTemplateCenter 的 `GET` / `HEAD /cube/ca/:filename`（证书和私钥） |
+| `CUBE_CONTROL_PLANE_TOKEN` | 控制面管理接口 | CubeAPI、CubeProxy、CubeOps、CubeMaster、`cube-node-operator`、`cubemastercli`、`cubeopscli`、Helm 测试和手动升级脚本 | CubeOps 的节点、机型和集群配额管理；CubeTemplateCenter 的模板管理接口；CubeMaster 的常规 `/cube/*`、`/notify/*` 接口、`/internal/query`、`/internal/ws`、`/internal/v1/idle/wake`、`/internal/v1/nodes/:node_id/sandboxes/destroy` 和 `/internal/v1/nodes/:node_id/evacuate` |
+
+**不使用以上 2 个 Token 的接口**：健康检查和监控指标（`/health`、`/notify/health`、`/metrics`）、独立签名下载（`/cube/template/artifact/download?token=...`、`/internal/warehouse/object`）以及模板回调（`/internal/template/jobs/:job_id/status`，单独校验 `CUBE_TEMPLATE_CALLBACK_TOKEN`）。
+
+### 安全模型与默认 `warn` 模式说明
+
+内部鉴权模式通过 `CUBE_INTERNAL_AUTH_MODE` 控制：
+
+- **`warn`（本版本默认）**：校验请求中的 Bearer Token，当 Token 未配置、缺失或无效时记录 `internalauth: [...]` 告警日志，但**放行请求**。
+- **`enforce`（生产推荐）**：服务端未配置 Token 时返回 HTTP `503` / gRPC `Unavailable`，请求缺少 Token、Token 错误或角色不匹配时返回 HTTP `401` / gRPC `Unauthenticated`。
+
+::: warning `warn` 模式的安全风险与最佳实践
+将 `warn` 设为本版本默认值，**仅是为了确保从 `v0.9.0` 升级时不中断业务**（旧版节点、旧 Pod、手动二进制升级或存量运维脚本尚未携带 Bearer Token）。
+
+在 `CUBE_INTERNAL_AUTH_MODE=warn` 下，**内网未鉴权调用只打告警、不拦截**，此时内部鉴权尚未形成真正的安全边界，存在横向移动风险。
+
+**安全建议：**
+1. **全新生产部署**：安装时即显式启用 `CUBE_INTERNAL_AUTH_MODE=enforce`（Helm 中设置 `internalAuth.mode: "enforce"`）。
+2. **从 `v0.9.0` 升级**：仅在滚动升级窗口期保留默认 `warn` 模式；待所有控制面服务、计算节点及运维脚本升级完成，且确认日志中不再出现 `internalauth:` 告警后，尽快切到 `enforce`。
+3. **纵深防御**：始终将 CubeMaster（`:8089`）、CubeTemplateCenter（`:8090`）、CubeOps（`:3010`）、OpsAgent（`:8890`）与 Cubelet（`:9999`）隔离在私有 VPC / 集群内网，并保持 Cubelet `[debug]` pprof 监听在 `127.0.0.1:9966`。
+4. **最小权限**：切勿把 `CUBE_CONTROL_PLANE_TOKEN` 同步到计算节点；计算节点只需 `CUBE_NODE_TOKEN`。
+:::
+
+### Helm 配置
+
+请统一通过 `internalAuth` 配置内部鉴权。Helm Chart 会自动注入 `CUBE_INTERNAL_AUTH_MODE` 和各组件所需的角色 Token。为避免配置冲突，Helm 会拒绝在 `global.env` 或各组件的 `env`、`extraEnv` 中重复设置这些环境变量。
+
+不同 release 会各自生成随机 Token。同时启用 `externalControlPlane.enabled=true` 和 `internalAuth.mode=enforce` 时，必须从以下两种方式中选择一种，并确保值与控制面一致：
+
+- **推荐**：将 `internalAuth.existingSecret` 指向当前 release 命名空间中的 Secret。Helm 不检查其内容，请确认包含 `cube-node-token`、`cube-control-plane-token`。`cube-control-plane-token` 供 Operator、CLI 和 Helm 测试使用，不注入 Cubelet 和 OpsAgent 容器。
+- **显式配置**：在 `internalAuth` 下填全 `nodeToken`、`controlPlaneToken`。
+
+两种模式均禁止混用以上来源，也不接受只含逗号或空白字符的非空配置。`warn` 模式下仍可自动生成缺失值，探测成功不代表两端 Token 一致。
+
+### 从 `v0.9.0` 升级
+
+由于 `v0.9.0` 组件不会发送 Bearer Token，存量集群建议按两阶段平滑升级：
+
+1. **阶段一：保持默认 `warn` 模式完成全量升级**
+   - **One-Click 单机（All-in-One）**：直接重新执行新版 `install.sh`，脚本会自动生成 2 个 Token 写入 `.one-click.env` 并更新 systemd unit（含 `cube-sandbox-ops-agent.service`）。
+   - **One-Click 控制面 / 计算面分离**：先升级控制节点，再将控制节点 `.one-click.env` 中的 `CUBE_NODE_TOKEN`（**不要**复制 `CUBE_CONTROL_PLANE_TOKEN`）同步到各计算节点，最后逐批升级计算节点。
+   - **One-Click 手动替换二进制（`deploy-manual.sh`）**：补丁包不更新 CubeAPI、CubeProxy、OpsAgent、运行脚本和 systemd unit。仅补写 Token 无法让旧客户端支持鉴权。请使用匹配的 CubeProxy 镜像并通过 `install.sh` 完整升级后再切换到 `enforce`。
+   - **Kubernetes（Helm）**：保持默认 `internalAuth.mode: "warn"` 完成控制面与各批计算节点滚动升级。GitOps 推荐提前创建 Secret 并配置 `internalAuth.existingSecret`。离线渲染无法使用 Helm `lookup`，每次渲染都会为未指定的 Token 生成新的随机值。
+   - **Terraform（`deploy/one-click/terraform/tencentcloud/`）**：当前 Terraform 模板尚未自动注入这 2 个 Token，请待注入 TKE Deployment、计算节点与跳板机 CLI 后再开启 `enforce`。
+   - **CLI 与自研运维脚本**：按上表中的调用角色配置对应 Token。开启强制校验前，先升级 One-Click 计算节点的 CA 下载脚本。单机本地生成 CA 和 Kubernetes 挂载 Secret 的方式不变。
+2. **阶段二：确认无告警后切换至 `enforce`**
+   - 每个校验器每分钟最多记录一次 `internalauth:` 告警。切换前让所有调用方实际发起请求，检查 CubeMaster、CubeTemplateCenter、CubeOps、OpsAgent、Cubelet 日志，观察时间需超过一分钟并覆盖至少一个完整上报周期。
+   - 将 `CUBE_INTERNAL_AUTH_MODE=enforce` 写入 `.one-click.env`（或 Helm 设置 `internalAuth.mode: "enforce"`）并重启/滚动各服务生效。
+
+### 分阶段轮转 Token
+
+客户端发送英文逗号分隔列表中的第一个非空值，服务端接受所有非空值。每一步都要更新所有受影响的服务，确认生效后再进入下一步。仅更新 Secret 不会刷新环境变量，需手动滚动重启相关 Pod（包括 Operator 管理的 CubeNode Pod），或重启对应的 One-Click 服务，并同步更新 CLI 环境。单实例服务重启时可能短暂中断。
+
+1. 配置 `TOKEN=<旧>,<新>` 并滚动重启服务端：服务端开始同时接受旧/新 Token，客户端仍发送 `<旧>`。
+2. 配置 `TOKEN=<新>,<旧>` 并滚动重启调用方与服务端：客户端切换发送 `<新>`，滚动期间仍兼容未重启实例发来的 `<旧>`。
+3. 配置 `TOKEN=<新>` 并滚动重启，彻底吊销 `<旧>` Token。

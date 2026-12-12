@@ -150,6 +150,11 @@ kubectl label nodes <control-node-1> cube.tencent.com/cube-control=true --overwr
 cubeNode:
   enabled: false
 
+# 与步骤 3.2 的计算节点配置保持一致
+internalAuth:
+  mode: "warn"
+  # existingSecret: cube-internal-auth  # 仅在已预建 Secret 时指定
+
 # --- 外部高可用数据库（推荐；填写 host 后自动跳过内置 MySQL StatefulSet） ---
 database:
   driver: mysql              # 如使用外部 PostgreSQL，改为 postgres 并配置下方 postgres.*
@@ -476,6 +481,14 @@ kubectl get secret -n cube-system \
 
 同时记下 `cube-api`（`3000`）与 `cube-proxy`（`80`/`443`/`9090`）的访问入口供客户端和验收阶段使用。
 
+#### 1.5 准备计算节点的内部鉴权 Token
+
+按上面的示例安装时，Helm 会为未指定的 Token 生成随机值，保存在 `cube-system` 命名空间的 `cube-internal-auth` Secret 中。若指定了 `internalAuth.existingSecret`，则使用该 Secret。集群外的 OneClick 计算节点不会自动生成或拉取 Token。
+
+请由控制面管理员通过安全的配置分发渠道，将上述 Secret 中的 `cube-node-token`（`CUBE_NODE_TOKEN`）同步到每台计算节点（包括扩容节点）。若从 Secret 的 `data` 字段读取，先做 Base64 解码。**不要下发整个 Secret 或 `cube-control-plane-token`（`CUBE_CONTROL_PLANE_TOKEN`）。**
+
+默认 `warn` 下，Token 缺失或不匹配只会触发告警，节点注册成功不代表配置一致。生产环境建议配齐后将 Helm `internalAuth.mode` 和各节点的 `CUBE_INTERNAL_AUTH_MODE` 都设为 `enforce`。更新 Secret 后需滚动重启相关 Pod，节点配置变更后也需重启相关服务。详见[内部服务间鉴权与轮转](./authentication.md#内部服务间鉴权)。
+
 ---
 
 ### 第二步：准备物理机 / 虚拟机数据面节点
@@ -569,11 +582,15 @@ cd cube-sandbox-one-click-<version>-<arch>
 cp env.example .env
 ```
 
-编辑 `.env`，填写以下关键配置：
+编辑 `.env`，取消 `CUBE_NODE_TOKEN` 的注释，将占位符替换为步骤 1.5 中 `cube-node-token` 键的值：
 
 ```bash
 # 部署角色：计算节点固定为 compute
 ONE_CLICK_DEPLOY_ROLE=compute
+
+# 与 Helm internalAuth.mode 保持一致；启用 enforce 时必须填写 CUBE_NODE_TOKEN
+CUBE_INTERNAL_AUTH_MODE=warn
+# CUBE_NODE_TOKEN='<cube-node-token>'
 
 # 当前物理机/虚拟机的主网卡内网 IP（必须能被 K8s 控制面 Pod 直接路由到达）
 CUBE_SANDBOX_NODE_IP=<当前计算节点内网IP>
@@ -643,7 +660,7 @@ sudo ./install-compute.sh
 1. 安装 `Cubelet`（内嵌 network runtime 与 CubeVS）、`CubeShim`、guest 内核（按 `CUBE_PVM_ENABLE` 选择普通版或 PVM 版）、guest 镜像、`cube-agent.ext4`、`ops-agent` 及 `CubeEgress` 运行时脚本。
 2. 将 `Cubelet/dynamicconf/conf.yaml` 中的 `meta_server_endpoint` 指向 K8s `CubeOps`（`OPS_ADDR`），将 `cubemaster_http_addr` 指向 K8s `CubeMaster`（`MASTER_ADDR`）——后续 CubeMaster 下发模板制品下载 URL 时，Cubelet 会自动将域名重写为 `cubemaster_http_addr`，无需计算节点解析 K8s 集群内 DNS。模板制品存放在 S3 时，CubeMaster 还会下发基于其自身 `CUBE_S3_ENDPOINT` 签名的预签名 URL；只有计算节点能访问该地址（HTTPS 时还需信任其证书）才会使用，否则回退到 `cubemaster_http_addr`。若希望始终通过 CubeMaster 下载，在 Helm `global.env` 中设置 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true`。
 3. 将 `ops-agent` 指向 K8s `CubeOps`，并监听 `0.0.0.0:8890`。
-4. 通过 `cube-egress-prepare.sh` 自动从 K8s `CubeMaster`（`http://<MASTER_ADDR>/cube/ca/...`）拉取与控制面完全一致的 CubeEgress MITM 根 CA，确保 K8s 中构建的模板与计算节点上运行的 `CubeEgress` 信任链一致。
+4. `cube-egress-prepare.sh` 使用 `CUBE_NODE_TOKEN` 从 K8s `CubeMaster`（`http://<MASTER_ADDR>/cube/ca/...`）拉取 CubeEgress MITM 根 CA 证书和私钥，确保 K8s 中构建的模板与计算节点上运行的 `CubeEgress` 信任链一致。
 5. 若在 `.env` 中开启了 `ONE_CLICK_ENABLE_OBSERVABILITY=1`，自动安装并启动本机 OpenTelemetry Collector（`cube-sandbox-otelcol.service`），采集 Cubelet 指标与沙箱 `stdout`/`stderr` 日志并推送至指定后端。
 6. 启动 `cube-sandbox-compute.target` 下的计算面服务，并自动运行 `quickcheck.sh` 完成基础自检。
 
@@ -1023,7 +1040,7 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
 | `install-compute.sh` 报错 `ONE_CLICK_CONTROL_PLANE_IP ... conflict` | 同时填写了 `ONE_CLICK_CONTROL_PLANE_IP` 与不同 IP/端口的 `ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR` | 在 `.env` 中清空 `ONE_CLICK_CONTROL_PLANE_IP=`，仅使用 `ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR` 和 `ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR` |
 | `cubeopscli node list` 能看到节点，但模板分发或创建沙箱超时 | K8s `cube-master` Pod 无法路由到计算节点 `CUBE_SANDBOX_NODE_IP:9999` | 检查 K8s Pod CIDR 到计算节点的路由表、安全组及计算节点本机防火墙是否放通 TCP `9999` |
 | 沙箱创建成功，但经 `CubeProxy` 访问返回 `502` / `504` | K8s `cube-proxy` Pod 无法访问计算节点动态映射端口 `20000-29999` | 检查 `cube-proxy` Pod 到计算节点 TCP `20000-29999` 的路由与防火墙放行规则 |
-| `cube-sandbox-cube-egress` 启动失败，日志提示 `fetch .../cube/ca/cube-root-ca.crt failed` | 计算节点无法访问 `ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR`，或 K8s `cube-master` 尚未就绪 | 在计算节点测试 `curl -fsS http://<MASTER_ADDR>/cube/ca/cube-root-ca.crt`，并检查 `kubectl logs -n cube-system deploy/cube-master` |
+| `cube-sandbox-cube-egress` 启动失败，日志提示 `fetch .../cube/ca/cube-root-ca.crt failed` | Master 不可达、尚未就绪或节点鉴权失败 | 通过 `curl -fsS http://<MASTER_ADDR>/notify/health` 检查连通性。CA 下载返回 `401` 时核对计算节点脚本版本和两端的 `CUBE_NODE_TOKEN`，返回 `503` 时检查 Master 是否已配置该 Token。 |
 | 节点健康状态反复在健康与 `(down)` 之间抖动 | K8s 控制面节点与计算节点系统时间不同步（偏差接近或超过 15 秒） | 在两侧节点检查并修复 `chrony` / NTP 同步，恢复后可按需执行 `template redo` |
 | S3 Volume 挂载失败或组件仓库下载失败 | 计算节点无法访问 S3 端点（例如误用 K8s 内置 MinIO 的 Headless Service 地址），或 `fs` 模式未配置 `cubeOps.store.fs.publicURL` | 确认外部 S3 地址可同时被 K8s Pod 与计算节点访问，且两侧凭据一致；`fs` 模式确认 `cubeOps.store.fs.publicURL` 为计算节点可达地址 |
 | 安装预检报 `/data/cubelet ... is not XFS` 或拒绝 Snap Docker | 计算节点磁盘非 XFS，或 Docker 通过 Snap 安装 | 按 2.2 / 2.3 节挂载 XFS 分区至 `/data/cubelet`，并改用官方 apt/dnf 源安装标准 Docker |
@@ -1250,7 +1267,7 @@ helm rollback cube <上一版本号> -n cube-system
        sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" \
          node rm --force <node-id>'
      ```
-   - 用新版发布包配置 `.env`，将控制面地址改为绿集群地址后以全新安装模式接入：
+   - 用新版发布包配置 `.env`，将控制面地址改为绿集群地址，并按步骤 3.2 同步**绿集群**的 `CUBE_NODE_TOKEN` 和鉴权模式，再以全新安装模式接入：
      ```bash
      ONE_CLICK_DEPLOY_ROLE=compute
      ONE_CLICK_CONTROL_PLANE_IP=

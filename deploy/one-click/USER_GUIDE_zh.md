@@ -266,7 +266,7 @@ cubeopscli --address 127.0.0.1 --port 3010 node list
 cube-manual-update-*.tar.gz
 ```
 
-可以执行：
+请将 `make manual-release` 生成的 `lib/` 和 `scripts/` 目录与 `deploy-manual.sh` 一起复制到目标机器，然后执行：
 
 ```bash
 sudo ./deploy-manual.sh /path/to/cube-manual-update-*.tar.gz
@@ -275,7 +275,7 @@ sudo ./deploy-manual.sh /path/to/cube-manual-update-*.tar.gz
 该脚本会：
 
 - 备份当前核心二进制
-- 替换 `cubemaster` / `cubemastercli` / `cubelet` / `cubecli`（按角色处理；network runtime 已内置在 `cubelet` 中）
+- 替换 `cubelet`、`cubecli`、`cubevsmapdump`，控制节点还会替换 `cubemaster`、`cubemastercli`、`cubeops` 和 `cubeopscli`
 - 用 `systemctl restart` 重启相关核心服务
 - 默认再跑一轮 quickcheck
 

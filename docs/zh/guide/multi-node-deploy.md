@@ -65,12 +65,20 @@ cd cube-sandbox-one-click-<version>
 cp env.example .env
 ```
 
-编辑 `.env`，设置以下变量：
+**先确认控制节点的内部鉴权配置。** OneClick 在控制节点安装时会为未指定的 Token 生成随机值，保存在 `/usr/local/services/cubetoolbox/.one-click.env`。计算节点不会自动生成或拉取 Token。每次新增节点时，通过安全的配置分发渠道将控制节点的 `CUBE_NODE_TOKEN` 填入该节点的 `.env`。**不要复制整个控制节点配置文件，也不要下发 `CUBE_CONTROL_PLANE_TOKEN`。**
+
+默认 `warn` 下，缺少或不匹配的 Token 只会触发告警，节点注册成功不代表配置一致。生产环境建议在控制节点和所有计算节点都配齐后，将双方的 `CUBE_INTERNAL_AUTH_MODE` 设为 `enforce`。已有节点需重启相关服务，详见[内部服务间鉴权与轮转](./authentication.md#内部服务间鉴权)。
+
+编辑计算节点 `.env`，取消下面 `CUBE_NODE_TOKEN` 的注释并替换占位符：
 
 ```bash
 ONE_CLICK_DEPLOY_ROLE=compute
 CUBE_SANDBOX_NODE_IP=<当前节点IP>
 ONE_CLICK_CONTROL_PLANE_IP=<控制节点IP>
+
+# 与控制节点保持一致；启用 enforce 时必须填写 CUBE_NODE_TOKEN
+CUBE_INTERNAL_AUTH_MODE=warn
+# CUBE_NODE_TOKEN='<控制节点的 CUBE_NODE_TOKEN>'
 
 # CUBE_S3_*：可选但强烈建议。缺失时仅告警并继续安装，S3 卷插件不可用。
 # 取值方式见下方提示。内置 MinIO 时形如：
@@ -125,7 +133,7 @@ sudo ./install-compute.sh
 计算节点安装脚本会：
 
 1. 安装 `Cubelet`、`cube-shim`、`cube-image`、`cube-kernel-scf`、`ops-agent` 和 `CubeEgress` 等组件
-2. 将 `Cubelet` 和 `OpsAgent` 指向控制面的 `CubeOps`，启动 `cube-sandbox-compute.target` 下的服务
+2. 将配置持久化到 `.one-click.env`，将 `Cubelet` 和 `OpsAgent` 指向控制面的 `CubeOps`，并启动 `cube-sandbox-compute.target` 下的服务
 3. 由 `Cubelet` 通过 `/internal/v1/node-agent` 接口向 `CubeOps` 注册节点并上报状态
 
 ## 验证部署
@@ -145,7 +153,7 @@ sudo ./smoke.sh
 
 ### 从控制节点验证
 
-在控制节点上分别检查节点就绪状态和全局策略同步状态：
+在控制节点上分别检查节点就绪状态和全局策略同步状态（若启用了 `enforce` 且未使用已安装的 CLI 包装脚本，请先在当前终端导出 `CUBE_CONTROL_PLANE_TOKEN`）：
 
 ```bash
 cubeopscli node list --json
@@ -357,7 +365,7 @@ sudo rm -rf /usr/local/services/cubetoolbox
 检查网络连通性：
 
 ```bash
-curl http://<控制节点IP>:3010/internal/v1/nodes
+curl -fsS http://<控制节点IP>:3010/health
 ```
 
 如果失败，请检查：
