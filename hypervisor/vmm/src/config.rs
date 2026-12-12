@@ -802,7 +802,7 @@ impl MemoryConfig {
         let thp = parser
             .convert::<Toggle>("thp")
             .map_err(Error::ParseMemory)?
-            .unwrap_or(Toggle(true))
+            .unwrap_or(Toggle(false))
             .0;
         let dirty_log = parser
             .convert::<Toggle>("dirty_log")
@@ -2275,6 +2275,26 @@ impl VmConfig {
         }
     }
 
+    /// Returns true if any configured backend can write guest RAM outside KVM/VMM tracking.
+    pub fn has_external_dma(&self) -> bool {
+        self.memory.exist_shared()
+            || self.devices.as_ref().is_some_and(|d| !d.is_empty())
+            || self.user_devices.as_ref().is_some_and(|d| !d.is_empty())
+            || self.vdpa.as_ref().is_some_and(|d| !d.is_empty())
+            || self
+                .disks
+                .as_ref()
+                .is_some_and(|d| d.iter().any(|c| c.vhost_user))
+            || self
+                .net
+                .as_ref()
+                .is_some_and(|n| n.iter().any(|c| c.vhost_user))
+            || self
+                .fs
+                .as_ref()
+                .is_some_and(|f| f.iter().any(|c| c.backendfs_config.is_none()))
+    }
+
     pub fn update_disks(&mut self, disk_cfgs: &Vec<DiskConfig>) {
         if let Some(disks) = &mut self.disks {
             let mut devices: HashMap<String, PathBuf> = HashMap::default();
@@ -3519,7 +3539,7 @@ mod tests {
                 hugepage_size: None,
                 prefault: false,
                 zones: None,
-                thp: true,
+                thp: false,
                 dirty_log: false,
             },
             payload: Some(PayloadConfig {
@@ -3971,5 +3991,67 @@ mod tests {
             },
         ]);
         assert!(invalid_config.validate().is_err());
+    }
+
+    #[test]
+    fn test_has_external_dma() {
+        let base = VmConfig::default();
+        assert!(!base.has_external_dma());
+
+        // Built-in virtio backends (non-vhost-user disk/net, native virtio-fs) are VMM-tracked.
+        let mut tracked = base.clone();
+        tracked.disks = Some(vec![DiskConfig::default()]);
+        tracked.net = Some(vec![NetConfig::default()]);
+        tracked.fs = Some(vec![FsConfig {
+            backendfs_config: Some(BackendFsConfig {
+                shared_dir: "/tmp".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]);
+        assert!(!tracked.has_external_dma());
+
+        let cases: Vec<VmConfig> = vec![
+            VmConfig {
+                memory: MemoryConfig {
+                    shared: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            VmConfig {
+                devices: Some(vec![DeviceConfig::default()]),
+                ..Default::default()
+            },
+            VmConfig {
+                user_devices: Some(vec![UserDeviceConfig::default()]),
+                ..Default::default()
+            },
+            VmConfig {
+                vdpa: Some(vec![VdpaConfig::default()]),
+                ..Default::default()
+            },
+            VmConfig {
+                disks: Some(vec![DiskConfig {
+                    vhost_user: true,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            VmConfig {
+                net: Some(vec![NetConfig {
+                    vhost_user: true,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            VmConfig {
+                fs: Some(vec![FsConfig::default()]),
+                ..Default::default()
+            },
+        ];
+        for cfg in cases {
+            assert!(cfg.has_external_dma(), "expected external DMA for {cfg:?}");
+        }
     }
 }

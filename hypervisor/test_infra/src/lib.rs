@@ -1518,6 +1518,15 @@ impl<'a> GuestCommand<'a> {
         self
     }
 
+    pub fn env<K, V>(&mut self, key: K, val: V) -> &mut Self
+    where
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        self.command.env(key, val);
+        self
+    }
+
     pub fn default_disks(&mut self) -> &mut Self {
         if self.guest.disk_config.disk(DiskType::CloudInit).is_some() {
             self.args([

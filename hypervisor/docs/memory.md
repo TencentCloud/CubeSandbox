@@ -26,7 +26,7 @@ struct MemoryConfig {
 ```
 
 ```
---memory <memory>	Memory parameters "size=<guest_memory_size>,mergeable=on|off,shared=on|off,hugepages=on|off,hugepage_size=<hugepage_size>,hotplug_method=acpi|virtio-mem,hotplug_size=<hotpluggable_memory_size>,hotplugged_size=<hotplugged_memory_size>,prefault=on|off,thp=on|off" [default: size=512M,thp=on]
+--memory <memory>	Memory parameters "size=<guest_memory_size>,mergeable=on|off,shared=on|off,hugepages=on|off,hugepage_size=<hugepage_size>,hotplug_method=acpi|virtio-mem,hotplug_size=<hotpluggable_memory_size>,hotplugged_size=<hotplugged_memory_size>,prefault=on|off,thp=on|off" [default: size=512M,thp=off]
 ```
 
 ### `size`
@@ -189,7 +189,8 @@ there will fewer virtualisation related page faults. Unlike using
 `hugepages=on` a specific number of huge pages do not need to be allocated by
 the kernel.
 
-By default this option is turned on.
+By default this option is turned off (disabling process-wide THP via
+`prctl(PR_SET_THP_DISABLE)` unless `hugepages=on`).
 
 _Example_
 
