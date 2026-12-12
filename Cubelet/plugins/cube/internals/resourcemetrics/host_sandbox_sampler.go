@@ -61,6 +61,8 @@ type HostSandboxSnapshot struct {
 	CPULimitPeriodUS         uint64
 	CPULimitUnlimited        bool
 	MemoryCurrentBytes       uint64
+	MemoryAnonBytes          uint64
+	MemoryFileBytes          uint64
 	MemoryLimitBytes         uint64
 	MemoryLimitUnlimited     bool
 	MemoryFailuresTotal      uint64
@@ -416,6 +418,8 @@ func newHostSandboxSnapshot(sandboxID, cgroupPath string, timestamp time.Time, u
 		CPULimitPeriodUS:         usage.CPULimit.PeriodUS,
 		CPULimitUnlimited:        usage.CPULimit.Unlimited,
 		MemoryCurrentBytes:       usage.MemoryCurrentBytes,
+		MemoryAnonBytes:          usage.MemoryAnonBytes,
+		MemoryFileBytes:          usage.MemoryFileBytes,
 		MemoryLimitBytes:         usage.MemoryLimit.Value,
 		MemoryLimitUnlimited:     usage.MemoryLimit.Unlimited,
 		MemoryFailuresTotal:      usage.MemoryFailuresTotal,

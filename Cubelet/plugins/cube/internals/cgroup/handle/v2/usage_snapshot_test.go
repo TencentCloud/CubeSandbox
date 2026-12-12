@@ -23,6 +23,7 @@ func TestUsageSnapshotFromRawConvertsV2MicrosecondsToNanoseconds(t *testing.T) {
 			"throttled_usec": 9,
 		},
 		map[string]uint64{"max": 3, "oom": 2, "oom_kill": 1},
+		map[string]uint64{"anon": 2048, "file": 1024, "shmem": 512, "inactive_file": 768},
 		4096, math.MaxUint64,
 		handle.CPULimit{Unlimited: true, PeriodUS: 100000})
 	require.NoError(t, err)
@@ -36,22 +37,26 @@ func TestUsageSnapshotFromRawConvertsV2MicrosecondsToNanoseconds(t *testing.T) {
 	require.Equal(t, uint64(4096), got.MemoryCurrentBytes)
 	require.True(t, got.MemoryLimit.Unlimited)
 	require.Equal(t, uint64(3), got.MemoryFailuresTotal)
+	require.Equal(t, uint64(2048), got.MemoryAnonBytes)
+	require.Equal(t, uint64(1024), got.MemoryFileBytes)
 }
 
 func TestUsageSnapshotFromRawKeepsFiniteMemoryLimit(t *testing.T) {
-	got, err := usageSnapshotFromRaw(nil, nil, 1024, 2048, handle.CPULimit{})
+	got, err := usageSnapshotFromRaw(nil, nil, nil, 1024, 2048, handle.CPULimit{})
 	require.NoError(t, err)
 	require.Equal(t, uint64(1024), got.MemoryCurrentBytes)
 	require.Equal(t, uint64(2048), got.MemoryLimit.Value)
 	require.False(t, got.MemoryLimit.Unlimited)
 	require.Equal(t, uint64(0), got.MemoryFailuresTotal)
 	require.Equal(t, uint64(0), got.CPUUsageTotalNS)
+	require.Zero(t, got.MemoryAnonBytes)
+	require.Zero(t, got.MemoryFileBytes)
 }
 
 func TestUsageSnapshotFromRawRejectsV2TimeOverflow(t *testing.T) {
 	_, err := usageSnapshotFromRaw(
 		map[string]uint64{"usage_usec": math.MaxUint64},
-		nil, 0, 0, handle.CPULimit{})
+		nil, nil, 0, 0, handle.CPULimit{})
 	require.Error(t, err)
 }
 
@@ -68,6 +73,7 @@ func TestUsageSnapshotReadsOnlyConsumedFiles(t *testing.T) {
 		"cpu.max":        "200000 100000\n",
 		"memory.current": "4096\n",
 		"memory.max":     "max\n",
+		"memory.stat":    "anon 2048\nfile 1024\nkernel 1024\n",
 	}
 	for name, content := range files {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0644))
@@ -88,9 +94,25 @@ func TestUsageSnapshotReadsOnlyConsumedFiles(t *testing.T) {
 	require.Equal(t, uint64(4096), got.MemoryCurrentBytes)
 	require.True(t, got.MemoryLimit.Unlimited)
 	require.Zero(t, got.MemoryFailuresTotal)
+	require.Equal(t, uint64(2048), got.MemoryAnonBytes)
+	require.Equal(t, uint64(1024), got.MemoryFileBytes)
 
 	// A vanished cgroup fails on cpu.max.
 	other := &handler{root: root, baseGroup: "/cube_sandbox/sandbox"}
 	_, err = other.UsageSnapshot(context.Background(), "/cube_sandbox/sandbox/8")
 	require.Error(t, err)
+
+	// Missing memory.stat is tolerated as zero (matching ReadKVFile semantics
+	// for optional cgroup files like memory.events).
+	require.NoError(t, os.Remove(filepath.Join(dir, "memory.stat")))
+	gotNoStat, err := h.UsageSnapshot(context.Background(), group)
+	require.NoError(t, err)
+	require.Zero(t, gotNoStat.MemoryAnonBytes)
+	require.Zero(t, gotNoStat.MemoryFileBytes)
+
+	// Malformed memory.stat fails explicitly.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "memory.stat"), []byte("anon notanumber\n"), 0644))
+	_, err = h.UsageSnapshot(context.Background(), group)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "memory.stat")
 }
