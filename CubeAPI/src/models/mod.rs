@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use utoipa::{IntoParams, ToSchema};
 use validator::Validate;
 
+pub mod cgroup_version;
 pub mod snapshot_mode;
 pub use snapshot_mode::{normalize_request, SnapshotMode};
 
@@ -2116,6 +2117,24 @@ mod tests {
     }
 
     #[test]
+    fn create_template_request_accepts_cgroup_version_spellings() {
+        // `cgroupVersion` is the public wire name and `cgroup_version` its
+        // snake_case spelling, like `ttl_seconds` / `allow_out`. The internal
+        // `cgroup_mode` spelling is accepted too, so an internal-vocabulary
+        // value such as "legacy" reaches the normalizer and is rejected
+        // explicitly instead of being dropped by a wrong `#[serde(rename)]`.
+        for key in ["cgroupVersion", "cgroup_version", "cgroup_mode"] {
+            let req: CreateTemplateRequest = serde_json::from_value(serde_json::json!({
+                "image": "example.invalid/sandbox:latest",
+                (key): "v1"
+            }))
+            .expect("create template request should deserialize");
+
+            assert_eq!(req.cgroup_version.as_deref(), Some("v1"), "wire name {key}");
+        }
+    }
+
+    #[test]
     fn template_alias_lookup_response_serializes_e2b_shape() {
         let resp = TemplateAliasLookupResponse {
             template_id: "tpl-abc".to_string(),
@@ -2271,6 +2290,11 @@ pub struct TemplateDetail {
         skip_serializing_if = "Option::is_none"
     )]
     pub allow_internet_access: Option<bool>,
+    /// Cgroup hierarchy version the template was created with: "v1" or "v2".
+    /// Read from the stored create request; "v2" unless the request selects
+    /// the legacy hierarchy.
+    #[serde(rename = "cgroupVersion")]
+    pub cgroup_version: String,
     #[serde(rename = "configuredQos", skip_serializing_if = "Option::is_none")]
     pub configured_qos: Option<QosConfig>,
     /// Latest create/rebuild job id for the template.
@@ -2371,6 +2395,18 @@ pub struct CreateTemplateRequest {
     /// Enable ivshmem when building the template snapshot.
     #[serde(rename = "enableIvshmem", default)]
     pub enable_ivshmem: Option<bool>,
+    /// Cgroup hierarchy for the template and every sandbox created from it:
+    /// "v1" (cgroup v1, required by Android-based guests) or "v2" (unified
+    /// hierarchy, the default when omitted). Translated at the API edge to
+    /// CubeMaster's internal `cgroup_mode` ("v1" → "legacy"). `cgroup_version`
+    /// is accepted as the snake_case spelling.
+    #[serde(
+        rename = "cgroupVersion",
+        alias = "cgroup_version",
+        alias = "cgroup_mode",
+        default
+    )]
+    pub cgroup_version: Option<String>,
     /// Optional template-level QoS. Every sandbox created from this template
     /// receives the same independent ingress and egress network ceilings.
     #[serde(default)]
@@ -2464,6 +2500,9 @@ pub struct BlockIoQosConfig {
 }
 
 /// Body for POST /templates/:id (rebuild).
+///
+/// A rebuild replays the stored create request, so `cgroupVersion` cannot
+/// change here; the field is rejected with a 400 instead of being dropped.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RebuildTemplateRequest {
     #[serde(flatten)]

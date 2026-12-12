@@ -1981,6 +1981,16 @@ components:
           description: |-
             CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
             Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
+        cgroupVersion:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Cgroup hierarchy for the template and every sandbox created from it:
+            "v1" (cgroup v1, required by Android-based guests) or "v2" (unified
+            hierarchy, the default when omitted). Translated at the API edge to
+            CubeMaster's internal `cgroup_mode` ("v1" → "legacy"). `cgroup_version`
+            is accepted as the snake_case spelling.
         command:
           type:
           - array
@@ -2909,7 +2919,11 @@ components:
       additionalProperties: false
     RebuildTemplateRequest:
       type: object
-      description: Body for POST /templates/:id (rebuild).
+      description: |-
+        Body for POST /templates/:id (rebuild).
+
+        A rebuild replays the stored create request, so `cgroupVersion` cannot
+        change here; the field is rejected with a 400 instead of being dropped.
       additionalProperties: {}
     RefreshRequest:
       type: object
@@ -3675,6 +3689,7 @@ components:
       - status
       - replicas
       - aliases
+      - cgroupVersion
       properties:
         aliases:
           type: array
@@ -3693,6 +3708,12 @@ components:
           - type: 'null'
           - $ref: '#/components/schemas/QosConfig'
         createRequest: {}
+        cgroupVersion:
+          type: string
+          description: |-
+            Cgroup hierarchy version the template was created with: "v1" or "v2".
+            Read from the stored create request; "v2" unless the request selects
+            the legacy hierarchy.
         createdAt:
           type:
           - string

@@ -245,6 +245,7 @@ class Template:
         allow_out: list[str] | None = None,
         deny_out: list[str] | None = None,
         enable_ivshmem: bool | None = None,
+        cgroup_version: str | None = None,
         backend: str | None = None,
         user: str | None = None,
         config: Config | None = None,
@@ -294,6 +295,10 @@ class Template:
                 ``"203.0.113.10:993:tcp"`` / ``"example.com:icmp"``.
             deny_out: Denied outbound CIDRs for CubeVS egress policy.
             enable_ivshmem: Whether the template build sandbox should boot with ivshmem enabled.
+            cgroup_version: Cgroup hierarchy for the template and every sandbox created from it:
+                ``"v1"`` boots cgroup v1, required by Android-based guests; ``"v2"`` (or
+                ``None``, the default) keeps the unified hierarchy. Any other value fails
+                fast with a 400.
             backend: CoW backend for this template (``"xfs"`` | ``"jfs"`` | ``"s3"``; ``"s3"`` is deprecated and scheduled for removal in v1.0.0, use ``"jfs"``). Omitted keeps ``xfs``.
             user: Container user for the template build and later sandboxes.
                 ``uid``, ``uid:gid``, ``username``, or ``username:gid``. The group
@@ -367,6 +372,8 @@ class Template:
             payload["denyOut"] = deny_out
         if enable_ivshmem is not None:
             payload["enableIvshmem"] = enable_ivshmem
+        if cgroup_version is not None:
+            payload["cgroupVersion"] = cgroup_version
         if backend is not None:
             if isinstance(backend, str) and backend.strip().lower() == "s3":
                 warnings.warn(
