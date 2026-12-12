@@ -1129,6 +1129,60 @@ mod tests {
         }
     }
 
+    /// CubeMaster must see the backend alongside the cursor so it can filter
+    /// before paging, rather than CubeAPI discarding items from a mixed page.
+    #[tokio::test]
+    async fn list_snapshots_forwards_backend_with_pagination() {
+        use axum::{extract::Query, routing::get};
+
+        let (tx, mut queries) = tokio::sync::mpsc::unbounded_channel();
+        let master = Router::new().route(
+            "/cube/snapshot",
+            get(move |Query(params): Query<Value>| async move {
+                tx.send(params).unwrap();
+                Json(serde_json::json!({
+                    "ret": { "ret_code": 0, "ret_msg": "ok" },
+                    "data": [],
+                    "next_token": "page-3",
+                }))
+            }),
+        );
+        let config = ServerConfig {
+            cubemaster_url: crate::services::test_support::serve(master).await,
+            ..Default::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        for (backend, expected) in [
+            (Some("xfs"), Some("xfs")),
+            (Some(" jfs "), Some("jfs")),
+            (Some("s3"), Some("s3")),
+            (Some("   "), None),
+            (None, None),
+        ] {
+            let mut request = server
+                .get("/snapshots")
+                .add_query_param("sandboxID", "sb-1")
+                .add_query_param("name", "prod")
+                .add_query_param("limit", "1")
+                .add_query_param("nextToken", "page-2");
+            if let Some(backend) = backend {
+                request = request.add_query_param("backend", backend);
+            }
+            let resp = request.await;
+            assert_eq!(resp.status_code(), StatusCode::OK);
+            assert_eq!(resp.headers()["x-next-token"], "page-3");
+
+            let query = queries.try_recv().expect("CubeMaster request");
+            assert_eq!(query.get("backend").and_then(Value::as_str), expected);
+            assert_eq!(query["sandbox_id"], "sb-1");
+            assert_eq!(query["name"], "prod");
+            assert_eq!(query["limit"], "1");
+            assert_eq!(query["next_token"], "page-2");
+        }
+    }
+
     /// `GET /snapshots?name=` must reach CubeMaster, and an empty/whitespace
     /// name must be dropped rather than relayed as an empty query parameter.
     #[tokio::test]

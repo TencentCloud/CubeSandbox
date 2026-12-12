@@ -101,6 +101,7 @@ pub async fn list_snapshots(
             params.limit,
             params.next_token.as_deref(),
             params.name.as_deref(),
+            params.backend.as_deref(),
         )
         .await?;
 

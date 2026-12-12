@@ -100,12 +100,14 @@ impl SnapshotService {
         limit: Option<i32>,
         next_token: Option<&str>,
         name: Option<&str>,
+        backend: Option<&str>,
     ) -> AppResult<(Vec<SnapshotListItem>, String)> {
         let req = ListSnapshotsRequest {
             request_id: new_request_id(),
             instance_type: self.instance_type.clone(),
             sandbox_id: sandbox_id.map(str::to_string),
             name: normalize_next_token(name),
+            backend: backend.and_then(optional_backend),
             status: None,
             // Apply the documented "default 100, max 100" contract here so an
             // oversized or non-positive `limit` never reaches CubeMaster.
@@ -178,6 +180,7 @@ impl SnapshotService {
             instance_type: self.instance_type.clone(),
             sandbox_id: None,
             name: Some(name.to_string()),
+            backend: None,
             status: None,
             limit: None,
             next_token: None,
