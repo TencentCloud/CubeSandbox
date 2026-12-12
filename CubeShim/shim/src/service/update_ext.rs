@@ -52,6 +52,13 @@ struct RollbackRestoreConfig {
     pub disks: Option<Vec<cube_hypervisor::vm_config::DiskConfig>>,
 
     /// Replace network interfaces after restore.
+    ///
+    /// Optional in practice: when omitted, the shim overrides the restored
+    /// VM's net devices with the sandbox's CURRENT net config
+    /// ([`SandBox::net_restore_override`]). A snapshot pins the TAP name the
+    /// sandbox owned when it was taken; after an intervening pause/resume
+    /// that TAP may belong to another sandbox, and restoring it by name
+    /// fails with EBUSY. An explicit `net` here still wins.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub net: Option<Vec<cube_hypervisor::vm_config::NetConfig>>,
 
@@ -203,6 +210,18 @@ pub struct UpdateOutcome {
 
 // ── action implementations ────────────────────────────────────────────────────
 
+/// Net override for a rollback restore. The caller's explicit config wins;
+/// otherwise the sandbox's current net config is applied so the restored VM
+/// binds to the TAP the sandbox owns right now — the snapshot's saved TAP
+/// may have been re-leased to another sandbox across a pause/resume, and
+/// opening it by name fails with EBUSY.
+fn rollback_net_override(
+    caller_net: Option<Vec<cube_hypervisor::vm_config::NetConfig>>,
+    current_net: Option<Vec<cube_hypervisor::vm_config::NetConfig>>,
+) -> Option<Vec<cube_hypervisor::vm_config::NetConfig>> {
+    caller_net.or(current_net)
+}
+
 /// Roll back the running VM to a previously-taken snapshot.
 ///
 /// Steps:
@@ -231,7 +250,31 @@ async fn do_rollback_snapshot(
         rollback_cfg.source_url
     );
 
-    let restore_config: RestoreConfig = rollback_cfg.into();
+    let mut restore_config: RestoreConfig = rollback_cfg.into();
+    // Resolve net BEFORE teardown: failing here leaves the old VM alive,
+    // while a rollback that replays a stale TAP name bricks the sandbox
+    // (restore EBUSY after delete_vm, no pause snapshot to resume).
+    let caller_net = restore_config.net.take();
+    let current_net = if caller_net.is_none() {
+        let current = sb.net_restore_override().map_err(|e| {
+            errf!(
+                log,
+                "rollback snapshot: build current net override failed: {}",
+                e
+            );
+            e
+        })?;
+        if current.is_some() {
+            infof!(
+                log,
+                "rollback snapshot: no caller net override, binding the restored VM to the sandbox's current tap wiring"
+            );
+        }
+        current
+    } else {
+        None
+    };
+    restore_config.net = rollback_net_override(caller_net, current_net);
 
     // --- delegate to sb ---
     sb.rollback_vm(restore_config, trace).await.map_err(|e| {
@@ -488,6 +531,40 @@ mod tests {
             parse_pause_snapshot_type(cfg.snapshot_type.as_deref()),
             SnapshotType::Full
         );
+    }
+
+    fn net_config(tap: &str) -> Vec<cube_hypervisor::vm_config::NetConfig> {
+        vec![cube_hypervisor::vm_config::NetConfig {
+            id: Some("net-0".to_string()),
+            tap: Some(tap.to_string()),
+            ..Default::default()
+        }]
+    }
+
+    #[test]
+    fn rollback_net_override_prefers_the_caller_config() {
+        let merged = rollback_net_override(
+            Some(net_config("tap-caller")),
+            Some(net_config("tap-current")),
+        );
+        assert_eq!(
+            merged.as_ref().map(|n| n[0].tap.as_deref()),
+            Some(Some("tap-caller"))
+        );
+    }
+
+    #[test]
+    fn rollback_net_override_fills_the_current_tap_when_the_caller_omits_net() {
+        let merged = rollback_net_override(None, Some(net_config("tap-current")));
+        assert_eq!(
+            merged.as_ref().map(|n| n[0].tap.as_deref()),
+            Some(Some("tap-current"))
+        );
+    }
+
+    #[test]
+    fn rollback_net_override_stays_none_when_nothing_overrides() {
+        assert!(rollback_net_override(None, None).is_none());
     }
 
     #[test]
