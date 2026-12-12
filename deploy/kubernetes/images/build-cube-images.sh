@@ -219,6 +219,19 @@ blobstore_module_at_ref() {
   return 1
 }
 
+# add_modules_present_at_ref appends to SOURCE_EXPORT_SET each sibling Go
+# module that exists at SOURCE_REF_SHA and is not exported yet. Sibling modules
+# were added over several releases, so an older SOURCE_REF lacks some of them;
+# its go.mod and Dockerfiles do not reference what its tree does not have.
+add_modules_present_at_ref() {
+  local module
+  for module in "$@"; do
+    [[ " ${SOURCE_EXPORT_SET} " != *" ${module} "* ]] || continue
+    git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:${module}/go.mod" 2>/dev/null || continue
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${module}"
+  done
+}
+
 require_blobstore_module() {
   local gomod
   for gomod in \
@@ -516,10 +529,9 @@ ensure_source_tree() {
   if should_build cube-master || should_build cubemastercli \
      || should_build cube-templatecenter; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${CUBELOG_SRC} ${CUBEDB_SRC} Cubelet ${PROTO_SRC}"
-    # rootfsmanifest did not exist on older SOURCE_REF trees.
-    if git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:pkgs/rootfsmanifest/go.mod" 2>/dev/null; then
-      SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} pkgs/rootfsmanifest"
-    fi
+    # The rest of the CubeMaster / CubeTemplateCenter go.mod replace targets
+    # (cubemastercli also compiles CubeOps, which needs pkgs/redisx).
+    add_modules_present_at_ref pkgs/sandboxrestart pkgs/snapshotmode pkgs/kernelcmdline pkgs/redisx pkgs/rootfsmanifest
   fi
   if should_build cube-templatecenter; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeTemplateCenter"
@@ -535,11 +547,7 @@ ensure_source_tree() {
   fi
   if should_build cubelet; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet CubeNet ${CUBELOG_SRC} cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3"
-    for module in pkgs/proto pkgs/sandboxrestart pkgs/snapshotmode pkgs/rootfsmanifest; do
-      if [[ " ${SOURCE_EXPORT_SET} " != *" ${module} "* ]] && git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:${module}/go.mod" 2>/dev/null; then
-        SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${module}"
-      fi
-    done
+    add_modules_present_at_ref pkgs/proto pkgs/sandboxrestart pkgs/snapshotmode pkgs/kernelcmdline pkgs/rootfsmanifest
   fi
   if should_build cube-node-operator; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} deploy/kubernetes/operator"
@@ -552,6 +560,7 @@ ensure_source_tree() {
     if ! should_build cube-master && ! should_build cubemastercli; then
       SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${CUBEDB_SRC}"
     fi
+    add_modules_present_at_ref pkgs/redisx
   fi
   if [[ ! -f "${SOURCE_TREE_STAMP}" ]] \
     || [[ "$(cat "${SOURCE_TREE_STAMP}")" != "${SOURCE_REF_SHA}"$'\n'"${SOURCE_EXPORT_SET}" ]]; then
