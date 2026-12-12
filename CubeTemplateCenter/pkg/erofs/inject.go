@@ -26,16 +26,43 @@ import (
 // InjectSpec describes what CubeTemplateCenter adds to an image rootfs (the
 // envd binary, the CubeEgress CA). The inject layer holds exactly the paths
 // Apply creates or changes, so it can sit on top of the image layers.
+//
+// Apply does not run on the whole image but on a partial rootfs: the merged
+// content of Paths and their ancestor directories (with the image's
+// metadata). Symbolic links in it are rewritten so they resolve inside that
+// partial rootfs; a link whose target lies outside Paths therefore dangles
+// there while it resolves to real content in the image, and a hard link to a
+// file outside Paths has no content there at all. Probe guards against that
+// for the paths Apply uses: when resolving one of them through the image
+// meets such a link, the build fails instead of producing a rootfs that
+// differs from what Apply would have made of the whole image. Capturing link
+// targets as well would lift this limit, but it changes what a layer capture
+// holds and therefore needs a rootfsmanifest.ProcessingVersion bump; it is
+// left for later.
 type InjectSpec struct {
 	// Paths are the rootfs paths ("etc/ssl", "usr/local/bin/envd", ...) Apply
 	// may read or write. Their content in the merged image, including
 	// everything below a directory, is materialized for Apply.
 	Paths []string
-	// Apply mutates dir, a partial rootfs that holds Paths, their ancestors
-	// and every directory of the image. Symlinks inside it resolve within
-	// dir. Nil means nothing is injected.
+	// Probe lists every path (file or directory, each under one of Paths)
+	// Apply reads or writes. Resolving it through the merged image, at every
+	// level, must not follow a symbolic link out of Paths nor reach a hard
+	// link to a file outside them.
+	Probe []string
+	// Apply mutates dir, the partial rootfs described above. Nil means
+	// nothing is injected.
 	Apply func(ctx context.Context, dir string) error
 }
+
+// ErrInjectLinkOutside fails a build whose injected paths reach, through a
+// symbolic or hard link, content outside the captured paths: the partial
+// rootfs the inject layer is computed on does not hold that content, so the
+// injection cannot be done safely there.
+var ErrInjectLinkOutside = errors.New("layered EROFS cannot inject into this image safely")
+
+// maxProbeLinks bounds the symbolic links followed while resolving one probe
+// path, like the kernel's limit, so a link loop cannot hang the build.
+const maxProbeLinks = 40
 
 // maxCapturedFileBytes bounds one captured file; trust stores are a few MiB.
 const maxCapturedFileBytes = 64 << 20
@@ -44,6 +71,10 @@ const maxCapturedFileBytes = 64 << 20
 type injectEntry struct {
 	hdr  tar.Header
 	data []byte
+	// contentOutside marks a hard link whose target is not under the
+	// captured paths: the image has content at this path, but the partial
+	// rootfs cannot hold it. Only the merged view sets it.
+	contentOutside bool
 }
 
 // layerChanges is what one layer does to the paths an InjectSpec cares
@@ -168,10 +199,14 @@ func (v mergedView) apply(ch *layerChanges) {
 			v.removeTree(p, false)
 		}
 		if e.hdr.Typeflag == tar.TypeLink {
-			// A hard link only matters for its content here.
+			// A hard link only matters for its content here. Content the
+			// capture does not hold is outside the captured paths: the
+			// entry stays, unmaterialized, so a probe can tell it from a
+			// path the image does not have.
 			target, ok := v[e.hdr.Linkname]
-			if !ok || target.data == nil {
-				delete(v, p)
+			if !ok || target.data == nil || target.contentOutside {
+				e.contentOutside = true
+				v[p] = &e
 				continue
 			}
 			e.hdr.Typeflag = tar.TypeReg
@@ -208,6 +243,9 @@ func buildInjectTar(ctx context.Context, spec InjectSpec, c *injectCapture, chan
 	for _, ch := range changes {
 		view.apply(ch)
 	}
+	if err := view.checkProbes(c, spec.Probe); err != nil {
+		return nil, err
+	}
 	root, err := os.MkdirTemp(workDir, "inject-view-")
 	if err != nil {
 		return nil, err
@@ -241,6 +279,80 @@ func buildInjectTar(ctx context.Context, spec InjectSpec, c *injectCapture, chan
 		}
 	}
 	return writeInjectTar(root, view, before, after, changed)
+}
+
+// checkProbes resolves every probe path through the merged image and fails
+// with ErrInjectLinkOutside when, at any level, a symbolic link on the way
+// leads outside the captured paths, or the path is a hard link to a file
+// outside them: there the partial rootfs Apply runs on holds nothing, while
+// the image holds real content. Links elsewhere (for example the
+// per-certificate links of a Debian trust store) are not followed and do not
+// matter.
+func (v mergedView) checkProbes(c *injectCapture, probes []string) error {
+	for _, probe := range probes {
+		p := cleanRootfsPath(probe)
+		if p == "" || !c.captured(p) {
+			return fmt.Errorf("inject probe %q is not under the inject paths %v", probe, c.paths)
+		}
+		if err := v.resolveProbe(c, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// injectLinkOutsideHelp is the advice every ErrInjectLinkOutside carries;
+// the fix belongs in the image.
+const injectLinkOutsideHelp = "the image's trust store or another injected path reaches outside the paths a layered EROFS " +
+	"build can inject into safely. Change the image so these paths are regular files and directories, or links that " +
+	"stay within them"
+
+// resolveProbe walks p from the root one level at a time and follows every
+// symbolic link the image has on the way, the way the guest would.
+func (v mergedView) resolveProbe(c *injectCapture, p string) error {
+	parts := strings.Split(p, "/")
+	cur := ""
+	for i, followed := 0, 0; i < len(parts); {
+		next := path.Join(cur, parts[i])
+		e, ok := v[next]
+		if ok && e.contentOutside {
+			return fmt.Errorf("%w: /%s is a hard link to /%s, outside the injected paths %v; %s",
+				ErrInjectLinkOutside, next, e.hdr.Linkname, c.paths, injectLinkOutsideHelp)
+		}
+		if !ok || e.hdr.Typeflag != tar.TypeSymlink {
+			cur = next
+			i++
+			continue
+		}
+		if followed++; followed > maxProbeLinks {
+			return fmt.Errorf("%w: resolving /%s follows more than %d symbolic links", ErrInjectLinkOutside, p, maxProbeLinks)
+		}
+		target := linkTargetPath(next, e.hdr.Linkname)
+		if !c.captured(target) {
+			return fmt.Errorf("%w: /%s links to %s, outside the injected paths %v; %s",
+				ErrInjectLinkOutside, next, e.hdr.Linkname, c.paths, injectLinkOutsideHelp)
+		}
+		// Continue from the link target, which is resolved from the root
+		// again: its own ancestors may be links too.
+		parts = append(strings.Split(target, "/"), parts[i+1:]...)
+		cur, i = "", 0
+	}
+	return nil
+}
+
+// linkTargetPath returns the rootfs path the symbolic link at p points to:
+// absolute targets start at the rootfs root, relative ones at p's directory,
+// and ".." never climbs above the root.
+//
+// ".." is cleaned lexically, before any link on the way is followed. The
+// kernel resolves "a/.." by first following "a", so when "a" is itself a
+// symbolic link to another directory the two can disagree; such a target is
+// then judged by where it points lexically.
+func linkTargetPath(p, target string) string {
+	if strings.HasPrefix(target, "/") {
+		return cleanRootfsPath(target)
+	}
+	return cleanRootfsPath(path.Dir(p) + "/" + target)
 }
 
 // materialize writes the entries Apply needs: captured paths, ancestors of
