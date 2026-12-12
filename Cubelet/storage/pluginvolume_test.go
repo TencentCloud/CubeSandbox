@@ -17,6 +17,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -56,6 +58,64 @@ func TestIsPluginVolume(t *testing.T) {
 	}
 	if isPluginVolume(annotations, "vol-b") {
 		t.Fatal("expected vol-b not to be a plugin volume")
+	}
+}
+
+func TestPrepareRequestVolumesPluginDriver(t *testing.T) {
+	ctx := namespaces.WithNamespace(t.Context(), "default")
+	empty := &cubebox.VolumeSource{}
+	legacy := &cubebox.VolumeSource{EmptyDir: &cubebox.EmptyDirVolumeSource{}}
+	explicit := &cubebox.VolumeSource{PluginVolume: &volumepluginv1.PluginVolumeSource{Driver: "test-explicit"}}
+	const annotation = `[{"name":"vol","driver":"test-annotation","private_data":"secret"}]`
+	const unresolved = `plugin_volume "vol": empty volume_source and no driver in plugin-volume-sources`
+	// Unregistered drivers let us verify dispatch without mounting anything.
+	const annotated = `plugin_volume "vol": no plugin registered for driver "test-annotation"`
+	const fallback = `plugin_volume "vol": no plugin registered for driver "test-explicit"`
+
+	for _, tc := range []struct {
+		name       string
+		source     *cubebox.VolumeSource
+		annotation string
+		wantErr    string
+	}{
+		{"missing annotation", empty, "", unresolved},
+		{"malformed annotation", empty, `[{"name":"vol","private_data":"secret"}`, unresolved},
+		{"unmatched volume", empty, `[{"name":"other","driver":"test-annotation"}]`, unresolved},
+		{"missing driver", empty, `[{"name":"vol","private_data":"secret"}]`, unresolved},
+		{"annotation only", empty, annotation, annotated},
+		{"legacy EmptyDir placeholder", legacy, annotation, annotated},
+		{"explicit fallback", explicit, "", fallback},
+		{"annotation takes precedence", explicit, annotation, annotated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &cubebox.RunCubeSandboxRequest{
+				Volumes: []*cubebox.Volume{{Name: "vol", VolumeSource: tc.source}},
+			}
+			if tc.annotation != "" {
+				req.Annotations = map[string]string{cubebox.AnnotationPluginVolumeSources: tc.annotation}
+			}
+			opts := &workflow.CreateContext{ReqInfo: req}
+			err := (&local{}).prepareRequestVolumes(ctx, opts, req, &StorageInfo{})
+			require.EqualError(t, err, tc.wantErr)
+			require.False(t, opts.PluginVolumeAttachAttempted)
+		})
+	}
+}
+
+func TestAttachPluginVolumeSkipsNonPluginSources(t *testing.T) {
+	unknown := &cubebox.VolumeSource{}
+	unknown.ProtoReflect().SetUnknown([]byte{0x62, 0x00}) // Field 12, an empty submessage.
+	for _, source := range []*cubebox.VolumeSource{
+		nil,
+		unknown,
+		{EmptyDir: &cubebox.EmptyDirVolumeSource{}},
+		{SandboxPath: &cubebox.SandboxPathVolumeSource{}},
+		{HostDirVolumes: &cubebox.HostDirVolumeSources{}},
+		{Image: &images.ImageVolumeSource{}},
+	} {
+		v := &cubebox.Volume{Name: "vol", VolumeSource: source}
+		err := (&local{}).attachPluginVolume(t.Context(), &workflow.CreateContext{}, v, &StorageInfo{})
+		require.NoError(t, err, "source %v", source)
 	}
 }
 
