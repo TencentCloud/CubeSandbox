@@ -34,6 +34,7 @@ type TemplateInfo struct {
 	Name                string `json:"name,omitempty"`
 	InstanceType        string `json:"instanceType,omitempty"`
 	Version             string `json:"version,omitempty"`
+	EnvdVersion         string `json:"envdVersion,omitempty"` // Empty when the collected version is unknown.
 	Status              string `json:"status,omitempty"`
 	LastError           string `json:"lastError,omitempty"`
 	CreatedAt           string `json:"createdAt,omitempty"`
