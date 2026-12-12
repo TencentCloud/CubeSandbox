@@ -47,6 +47,7 @@ local function redact_policy(p)
     local raw = cjson.encode(p)
     if not raw then return nil end
     local copy = cjson.decode(raw)
+    if type(copy) == 'table' then copy.credentials = nil end
     if type(copy) ~= "table" or type(copy.rules) ~= "table" then
         return copy
     end
