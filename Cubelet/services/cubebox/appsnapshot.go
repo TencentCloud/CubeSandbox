@@ -360,6 +360,18 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to load sandbox for snapshot: %v", err)
 		return rsp, nil
 	}
+	// Every restore of the template requires the very rootfs bytes its memory
+	// is captured on: the catalog carries the manifest digests of the layered
+	// EROFS template images. Capture them now: Step 5 destroys the temporary
+	// sandbox, which empties cb's containers, before the catalog is written.
+	rootfs, err := captureSandboxRootfs(cb)
+	if err != nil {
+		cleanupSnapshotObjects()
+		layout.discardTmpDir()
+		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+		rsp.Ret.RetMsg = fmt.Sprintf("failed to read rootfs manifest digests for snapshot: %v", err)
+		return rsp, nil
+	}
 	var snapshotErr, rootfsErr, resumeErr error
 	shimCapability := s.resolveSandboxShimCapabilities(frozenCtx, cb)
 
@@ -593,25 +605,17 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	// CleanupTemplate calls can resolve physical refs locally. The build
 	// rootfs name is deterministic on cubelet side; we record it so cleanup
 	// works even if the live volume has already been removed by other paths.
-	catalogErr := storage.WriteSnapshotCatalogFor(backend, &storage.SnapshotCatalogEntry{
-		SnapshotID:        templateID,
-		InstanceType:      "cubebox",
-		SpecDir:           specDir,
-		SnapshotPath:      layout.Home,
-		MetaDir:           layout.MetaDir,
-		RootfsVol:         rootfsObject.Name,
-		RootfsKind:        rootfsObject.Kind,
-		MemoryVol:         memoryObject.Name,
-		MemoryKind:        memoryObject.Kind,
-		BuildRootfsVol:    storage.TemplateBuildRootfsName(templateID),
-		BuildRootfsKind:   storage.CowKindVolume,
-		RootfsSizeBytes:   rootfsObject.SizeBytes,
-		ComponentVersions: frozenVersions,
-		EnvdInitHash:      envdHash,
-		Kind:              storage.CatalogKindTemplate,
-	})
+	catalog, catalogErr := buildTemplateSnapshotCatalogEntry(
+		templateID, specDir, layout, rootfsObject, memoryObject, frozenVersions, envdHash, rootfs,
+	)
+	if catalogErr == nil {
+		catalogErr = storage.WriteSnapshotCatalogFor(backend, catalog)
+	}
 	if catalogErr != nil {
-		if backend == cow.BackendJFS || backend == cow.BackendCubestor {
+		// A template on layered EROFS images cannot be restored without the
+		// digests its catalog carries, so its catalog is as required as a
+		// shared template's.
+		if backend == cow.BackendJFS || backend == cow.BackendCubestor || rootfs.needsCatalog() {
 			cleanupCtx, cleanupCancel := detachedSnapshotWorkContext(ctx)
 			defer cleanupCancel()
 			cleanupSnapshotObjectsOn(cleanupCtx)
@@ -676,6 +680,44 @@ func validateAppSnapshotAnnotations(req *cubebox.RunCubeSandboxRequest) error {
 	}
 
 	return nil
+}
+
+// buildTemplateSnapshotCatalogEntry describes a template package built by
+// AppSnapshot (template replicas, and shared JFS or cubestor templates and
+// their variants). It records the manifest digests of the template's
+// layered EROFS images from rootfs, captured from the sandbox before its
+// memory was taken; every restore of the template requires the same images.
+// A rootfs that was not captured is an error.
+func buildTemplateSnapshotCatalogEntry(
+	templateID, specDir string,
+	layout snapshotWorkLayout,
+	rootfsObject, memoryObject *storage.CowSnapshotObject,
+	componentVersions map[string]string,
+	envdHash string,
+	rootfs sandboxRootfs,
+) (*storage.SnapshotCatalogEntry, error) {
+	rootfsDigests, err := rootfs.catalogDigests()
+	if err != nil {
+		return nil, err
+	}
+	return &storage.SnapshotCatalogEntry{
+		SnapshotID:            templateID,
+		InstanceType:          "cubebox",
+		SpecDir:               specDir,
+		SnapshotPath:          layout.Home,
+		MetaDir:               layout.MetaDir,
+		RootfsVol:             rootfsObject.Name,
+		RootfsKind:            rootfsObject.Kind,
+		MemoryVol:             memoryObject.Name,
+		MemoryKind:            memoryObject.Kind,
+		BuildRootfsVol:        storage.TemplateBuildRootfsName(templateID),
+		BuildRootfsKind:       storage.CowKindVolume,
+		RootfsSizeBytes:       rootfsObject.SizeBytes,
+		RootfsManifestDigests: rootfsDigests,
+		ComponentVersions:     componentVersions,
+		EnvdInitHash:          envdHash,
+		Kind:                  storage.CatalogKindTemplate,
+	}, nil
 }
 
 func (s *service) getCubeboxSnapshotSpec(ctx context.Context, sandboxID string) (*CubeboxSnapshotSpec, error) {

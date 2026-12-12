@@ -282,6 +282,15 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			}
 		}
 
+		// Guest memory holds page cache and DAX mappings of the template
+		// rootfs bytes it was captured on: refuse a layered EROFS image built
+		// from another manifest.
+		if err := e.verifySnapshotRootfs(ctx, restoreStorageBackend(flowOpts), templateID, snapBasePath,
+			requestedTemplateImages(realReq)); err != nil {
+			logEntry.Errorf("snapshot rootfs check failed: %v", err)
+			return nil, ret.Err(errorcode.ErrorCode_PreConditionFailed, err.Error())
+		}
+
 		annotations[constants.AnnotationVMSnapshotPath] = snapBasePath
 		memoryVolURL := snapshotRestoreMemoryVolURLFromStorageInfo(flowOpts)
 		if memoryVolURL != "" {

@@ -138,6 +138,15 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
 	}
+	// A restore of the snapshot requires the very rootfs bytes its memory is
+	// captured on: the catalog carries the manifest digests of the layered
+	// EROFS template images. Capture them before anything is frozen.
+	rootfs, err := captureSandboxRootfs(cb)
+	if err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+		rsp.Ret.RetMsg = fmt.Sprintf("failed to read rootfs manifest digests for snapshot: %v", err)
+		return rsp, nil
+	}
 
 	spec, err := s.getCubeboxSnapshotSpec(prepareCtx, rsp.SandboxID)
 	if err != nil {
@@ -570,27 +579,19 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 	// guest after every snapshot; legacy templates without the annotation keep
 	// the previous best-effort behavior of returning an empty version.
 	rsp.EnvdVersion = envdVersionFromCubeBox(cb)
-	catalogErr := storage.WriteSnapshotCatalogFor(backend, &storage.SnapshotCatalogEntry{
-		SnapshotID:        rsp.TemplateID,
-		InstanceType:      "cubebox",
-		SpecDir:           specDir,
-		SnapshotPath:      layout.Home,
-		MetaDir:           layout.MetaDir,
-		RootfsVol:         rootfsObject.Name,
-		RootfsKind:        rootfsObject.Kind,
-		MemoryVol:         payload.MemoryVol(),
-		MemoryKind:        payload.MemoryKind(),
-		RootfsSizeBytes:   rootfsObject.SizeBytes,
-		ComponentVersions: cloneStringMap(cb.ComponentVersions),
-		Kind:              storage.CatalogKindRuntimeSnapshot,
-		EnvdInitHash:      runtimeSnapshotEnvdInitHash(cb, payload.HasMemory()),
-		Backend:           backend,
-	})
+	catalog, catalogErr := buildRuntimeSnapshotCatalogEntry(
+		cb, backend, rsp.TemplateID, specDir, layout, rootfsObject, payload, rootfs,
+	)
+	if catalogErr == nil {
+		catalogErr = storage.WriteSnapshotCatalogFor(backend, catalog)
+	}
 	if catalogErr != nil {
-		if backend == cow.BackendCubestor {
+		// A snapshot on layered EROFS images cannot be restored without the
+		// digests its catalog carries.
+		if backend == cow.BackendCubestor || rootfs.needsCatalog() {
 			cleanupArtifacts()
 			rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-			rsp.Ret.RetMsg = fmt.Sprintf("failed to persist cubestor snapshot catalog: %v", catalogErr)
+			rsp.Ret.RetMsg = fmt.Sprintf("failed to persist %s snapshot catalog: %v", backend, catalogErr)
 			return rsp, nil
 		}
 		// Catalog write failures do not invalidate the snapshot: master will
@@ -660,6 +661,42 @@ func endCommitPhase(span trace.Span, errp *error) {
 func s3ExportIncomplete(backend, raw string) bool {
 	normalized, err := cow.NormalizeBackend(backend)
 	return err == nil && normalized == cow.BackendS3 && strings.TrimSpace(raw) == ""
+}
+
+// buildRuntimeSnapshotCatalogEntry describes a runtime snapshot package
+// produced by CommitSandbox. It records the manifest digests of the
+// sandbox's layered EROFS template images from rootfs, captured before the
+// snapshot; every restore of the snapshot requires the same images. A rootfs
+// that was not captured is an error.
+func buildRuntimeSnapshotCatalogEntry(
+	cb *cubeboxstore.CubeBox,
+	backend, snapshotID, specDir string,
+	layout snapshotWorkLayout,
+	rootfsObject *storage.CowSnapshotObject,
+	payload snapshotPayload,
+	rootfs sandboxRootfs,
+) (*storage.SnapshotCatalogEntry, error) {
+	rootfsDigests, err := rootfs.catalogDigests()
+	if err != nil {
+		return nil, err
+	}
+	return &storage.SnapshotCatalogEntry{
+		SnapshotID:            snapshotID,
+		InstanceType:          "cubebox",
+		SpecDir:               specDir,
+		SnapshotPath:          layout.Home,
+		MetaDir:               layout.MetaDir,
+		RootfsVol:             rootfsObject.Name,
+		RootfsKind:            rootfsObject.Kind,
+		MemoryVol:             payload.MemoryVol(),
+		MemoryKind:            payload.MemoryKind(),
+		RootfsSizeBytes:       rootfsObject.SizeBytes,
+		RootfsManifestDigests: rootfsDigests,
+		ComponentVersions:     cloneStringMap(cb.ComponentVersions),
+		Kind:                  storage.CatalogKindRuntimeSnapshot,
+		EnvdInitHash:          runtimeSnapshotEnvdInitHash(cb, payload.HasMemory()),
+		Backend:               backend,
+	}, nil
 }
 
 func validateCommitSandboxTarget(cb *cubeboxstore.CubeBox) (string, error) {

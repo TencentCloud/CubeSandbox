@@ -453,6 +453,15 @@ func (s *service) updateWithPauseCow(
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
 	}
+	// Resume requires the very rootfs bytes the memory snapshot is taken on:
+	// the catalog carries the manifest digests of the sandbox's layered EROFS
+	// template images. Capture them before anything is frozen or allocated.
+	rootfs, err := captureSandboxRootfs(sb)
+	if err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+		rsp.Ret.RetMsg = fmt.Sprintf("failed to read rootfs manifest digests for pause: %v", err)
+		return rsp, nil
+	}
 	// Probes would see a frozen guest as dead and restart it mid-pause.
 	// A failed pause resumes them; a successful pause leaves them stopped
 	// until Resume creates the sandbox again.
@@ -776,9 +785,11 @@ func (s *service) updateWithPauseCow(
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to expose shim spec dir: %v", err))
 	}
 
-	if err := storage.WriteSnapshotCatalogFor(backend, buildPauseSnapshotCatalogEntry(
-		sb, backend, snapID, specDir, layout, rootfsObject, memoryObject,
-	)); err != nil {
+	pauseCatalog, err := buildPauseSnapshotCatalogEntry(sb, backend, snapID, specDir, layout, rootfsObject, memoryObject, rootfs)
+	if err == nil {
+		err = storage.WriteSnapshotCatalogFor(backend, pauseCatalog)
+	}
+	if err != nil {
 		// catalog.json is required for Resume / List / cross-node; do not mark
 		// PAUSED without it (sandbox_spec already fails hard above).
 		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
@@ -1190,12 +1201,21 @@ func (s *service) bestEffortCleanupPauseSnapshot(ctx context.Context, requestID,
 	return true
 }
 
+// buildPauseSnapshotCatalogEntry describes a pause package. It records the
+// manifest digests of the sandbox's layered EROFS template images from
+// rootfs, captured before the pause; Resume requires the same images. A
+// rootfs that was not captured is an error.
 func buildPauseSnapshotCatalogEntry(
 	sb *cubeboxstore.CubeBox,
 	backend, snapID, specDir string,
 	layout snapshotWorkLayout,
 	rootfsObject, memoryObject *storage.CowSnapshotObject,
-) *storage.SnapshotCatalogEntry {
+	rootfs sandboxRootfs,
+) (*storage.SnapshotCatalogEntry, error) {
+	rootfsDigests, err := rootfs.catalogDigests()
+	if err != nil {
+		return nil, err
+	}
 	// Preserve component versions captured when the sandbox was created so
 	// cross-node or post-restart resume can re-resolve pinned local paths
 	// without falling back to snapshot/config.json.
@@ -1205,20 +1225,21 @@ func buildPauseSnapshotCatalogEntry(
 		frozenVersions = cloneStringMap(sb.ComponentVersions)
 	}
 	return &storage.SnapshotCatalogEntry{
-		SnapshotID:        snapID,
-		InstanceType:      "cubebox",
-		SpecDir:           specDir,
-		SnapshotPath:      layout.Home,
-		MetaDir:           layout.MetaDir,
-		RootfsVol:         rootfsObject.Name,
-		RootfsKind:        rootfsObject.Kind,
-		MemoryVol:         memoryObject.Name,
-		MemoryKind:        memoryObject.Kind,
-		RootfsSizeBytes:   rootfsObject.SizeBytes,
-		ComponentVersions: frozenVersions,
-		Kind:              storage.CatalogKindPauseSnapshot,
-		Backend:           backend,
-	}
+		SnapshotID:            snapID,
+		InstanceType:          "cubebox",
+		SpecDir:               specDir,
+		SnapshotPath:          layout.Home,
+		MetaDir:               layout.MetaDir,
+		RootfsVol:             rootfsObject.Name,
+		RootfsKind:            rootfsObject.Kind,
+		MemoryVol:             memoryObject.Name,
+		MemoryKind:            memoryObject.Kind,
+		RootfsSizeBytes:       rootfsObject.SizeBytes,
+		RootfsManifestDigests: rootfsDigests,
+		ComponentVersions:     frozenVersions,
+		Kind:                  storage.CatalogKindPauseSnapshot,
+		Backend:               backend,
+	}, nil
 }
 
 var (
