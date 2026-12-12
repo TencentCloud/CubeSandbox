@@ -257,6 +257,8 @@ write_cubestor_conf() {
   local dir
   dir="$(dirname "${CUBESTOR_CONF}")"
   mkdir -p "${dir}"
+  local local_cache
+  local_cache="$(cubestor_local_cache)" || return 1
   local verify_crc_enabled=0
   case "${CUBE_CUBESTOR_VERIFY_CRC:-false}" in
     true|TRUE|1|yes|YES|on|ON) verify_crc_enabled=1 ;;
@@ -318,6 +320,10 @@ local-dir = ${LOCAL_DIR}
 shared-dir = ${MOUNT_PATH}
 follow = true
 EOF
+    # Older daemons reject unknown keys. Buffered is already their default.
+    if [[ "${local_cache}" == direct ]]; then
+      echo 'local_cache = "direct"'
+    fi
     # Backend tuning. Emitted only when set, so cubestord's own defaults stay in
     # charge otherwise; anything written here must come from .one-click.env.
     # reclaim-low/high accept a size suffix in the env (10G, 100G) because that

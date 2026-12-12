@@ -4,6 +4,21 @@
 # Shared Cubestor metadata defaults, local Redis management, and preflight.
 # Sourced by install.sh, enable.sh, init.sh, and cubestor-mount.sh.
 
+# The named policy takes precedence over the old boolean on upgrades.
+cubestor_local_cache() {
+  local mode="${CUBE_CUBESTOR_LOCAL_CACHE:-}" legacy="${CUBE_CUBESTOR_DIRECT_IO:-false}"
+  case "${mode,,}" in
+    buffered|direct) printf '%s' "${mode,,}" ;;
+    "")
+      case "${legacy,,}" in
+        true|1|yes|on) printf direct ;;
+        false|0|no|off) printf buffered ;;
+        *) die "CUBE_CUBESTOR_DIRECT_IO must be true or false" ;;
+      esac ;;
+    *) die "CUBE_CUBESTOR_LOCAL_CACHE must be buffered or direct" ;;
+  esac
+}
+
 cubestor_url_has_password() {
   [[ "${1:-}" =~ ^[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/@]+@ ]]
 }

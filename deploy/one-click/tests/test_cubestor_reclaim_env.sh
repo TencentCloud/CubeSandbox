@@ -30,6 +30,9 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 # shellcheck source=../scripts/common/cubestor_quota.sh
 source "${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh"
 
+# shellcheck source=../scripts/common/cubestor_env.sh
+source "${ONE_CLICK_DIR}/scripts/common/cubestor_env.sh"
+
 conf_src="$(sed -n '/^write_cubestor_conf() {/,/^}/p' "${MOUNT_SH}")"
 [[ -n "${conf_src}" ]] || fail "write_cubestor_conf not found in ${MOUNT_SH}"
 eval "${conf_src}"
@@ -56,6 +59,20 @@ setup() {
 backend_section() {
   sed -n '/^\[backend\]/,/^\[/p' "${CUBESTOR_CONF}"
 }
+
+echo "== local cache remains compatible with older daemons"
+unset CUBE_CUBESTOR_LOCAL_CACHE CUBE_CUBESTOR_DIRECT_IO
+setup
+if grep -q '^local_cache' "${CUBESTOR_CONF}"; then fail "unexpected default local_cache"; fi
+CUBE_CUBESTOR_DIRECT_IO=true setup
+backend_section | grep -qx 'local_cache = "direct"' || fail "legacy direct ignored"
+CUBE_CUBESTOR_LOCAL_CACHE=buffered CUBE_CUBESTOR_DIRECT_IO=true setup
+if grep -q '^local_cache' "${CUBESTOR_CONF}"; then fail "buffered must override legacy direct"; fi
+CUBE_CUBESTOR_LOCAL_CACHE=direct setup
+backend_section | grep -qx 'local_cache = "direct"' || fail "direct missing"
+if ( CUBE_CUBESTOR_LOCAL_CACHE=bad write_cubestor_conf ) 2>/dev/null; then
+  fail "invalid local cache accepted"
+fi
 
 echo "== unset env leaves cubestord's own defaults in charge"
 setup
