@@ -63,6 +63,25 @@ func main() {
 Use `Sandbox.Kill` to destroy a sandbox, or `Sandbox.Pause` when you want to keep the sandbox for a later `Client.Connect`.
 When `WithHTTPClient` is used with a shared `*http.Client`, `Client.Close` also closes that shared client's idle connections.
 
+### RunCode timeouts
+
+`RunCodeOptions.Timeout` limits the entire request. Set `IdleTimeout` to limit
+the wait for response headers and each subsequent wait for response bytes.
+Even a partial NDJSON line counts as progress. Parsing and synchronous callbacks
+do not use the idle budget. A callback must return before execution can finish.
+
+```go
+exec, err := sb.RunCode(ctx, code, cubesandbox.RunCodeOptions{
+    Timeout:     10 * time.Minute,
+    IdleTimeout: 30 * time.Second,
+})
+```
+
+Non-positive values disable the corresponding limit. Use
+`errors.Is(err, cubesandbox.ErrRunCodeIdleTimeout)` to detect an idle timeout.
+An earlier total deadline or caller cancellation retains its context error.
+Custom HTTP transports must honor request cancellation.
+
 To scale up a sandbox created from a template configured with `MaxCPU` / `MaxMemory` (`x86_64` only), pass `CPU` (in **millicores**, e.g. `cubesandbox.Uint32Ptr(4000)` for 4 vCPUs) and/or `Memory` (in MiB, 128 MiB step) on `CreateOptions`.
 To expand the writable rootfs at create time (scale-up only against the template or snapshot baseline), pass `RootfsSize` as a Kubernetes quantity string in 512 MiB steps up to 1 PiB (e.g. `"2560Mi"`, `"20Gi"`).
 
