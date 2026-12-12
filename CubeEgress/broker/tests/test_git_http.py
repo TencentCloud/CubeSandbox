@@ -84,6 +84,9 @@ class GitHttpTests(unittest.TestCase):
             self.check(None, b"", "GET", DISCOVERY + suffix)
 
     def test_valid_pushes(self):
+        self.check("push", FLUSH)
+        self.check(None, FLUSH, rules=[])
+        self.check(None, FLUSH + VALID)
         self.check("push", VALID)
         self.check("push", FIRST + packet(BASE + b"refs/heads/main\n") + FLUSH + PACK)
         update = b"a" * 40 + CREATE[40:] + b"/nested\0report-status\n"
@@ -126,7 +129,7 @@ class GitHttpTests(unittest.TestCase):
     def test_malformed_packets(self):
         for data in (
             b"",
-            FLUSH,
+            FLUSH + b"x",
             b"0001",
             b"0004",
             b"ffff",

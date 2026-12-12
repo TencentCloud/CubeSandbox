@@ -39,7 +39,8 @@ def _check_commands(body: BinaryIO, exact: set[str], prefixes: tuple[str, ...]) 
     budget = _MAX_COMMAND_BYTES
     while True:
         header = body.read(4)
-        if header == b"0000" and seen:
+        # Git probes authentication with a flush-only POST before streaming a pack.
+        if header == b"0000" and (seen or not body.read(1)):
             return
         if not re.fullmatch(rb"[0-9a-fA-F]{4}", header):
             raise ValueError("invalid packet header or missing flush")
