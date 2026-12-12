@@ -345,7 +345,10 @@ controlPlane:
   #   - compute nodes should reach the same endpoint: Cubelet downloads from
   #     the presigned URL first and falls back to the CubeMaster URL when it
   #     cannot (set CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true in
-  #     global.env to always use CubeMaster), and
+  #     global.env to always use CubeMaster; keep it in global.env rather
+  #     than one service's env, because CubeTemplateCenter reads the same
+  #     variable to decide whether layered EROFS object downloads redirect
+  #     to S3 or stream through it, and both must agree), and
   #   - with master.replicas>1 or templateCenter.replicas>1, set
   #     master.persistence.enabled=false (S3 is durable; the RWO PVC cannot
   #     attach on several nodes anyway) unless the claim is ReadWriteMany.
@@ -370,6 +373,22 @@ controlPlane:
     # Optional override of CUBE_ARTIFACT_STORE_FS_ROOT. Empty uses the
     # existing CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR mount.
     fsRoot: ""
+    # Rootfs format of NEW template builds (CUBE_ROOTFS_FORMAT on CubeMaster):
+    #   ext4  (default) one ext4 image per template, as before.
+    #   erofs layered EROFS: each image layer becomes a read-only EROFS blob
+    #         shared by every template built from it, and a node downloads
+    #         only the layers it lacks. See docs/guide/layered-erofs-rootfs.md.
+    # erofs only takes effect when template artifacts live in an object store:
+    # backend=fs, or backend=s3 with a complete CUBE_S3_* set reaching master
+    # and TC (s3Backed=true). Otherwise CubeMaster logs a warning and keeps
+    # building ext4. It also needs compute nodes that report the erofs
+    # capability (x86_64, a verified guest kernel, and a template directory
+    # whose filesystem supports reflink, e.g. XFS with reflink=1); with none,
+    # erofs builds fail up front instead of falling back to ext4.
+    # Upgrade every CubeTemplateCenter and Cubelet before switching to erofs.
+    # Switching back to ext4 only affects new builds; existing EROFS
+    # templates keep working, and redo keeps each template's own format.
+    rootfsFormat: ext4
 
   # Standalone template build service (CubeTemplateCenter). REQUIRED.
   #
@@ -396,6 +415,27 @@ controlPlane:
     skipMigrationFingerprintCheck: false
     command: []
     args: []
+    # Extra environment for TC. Layered EROFS builds
+    # (controlPlane.artifactStore.rootfsFormat=erofs) read these; all are
+    # optional and the defaults suit most clusters:
+    #   CUBE_TEMPLATE_CENTER_MKFS_EROFS              mkfs.erofs path (the image
+    #                                                ships erofs-utils 1.9.4;
+    #                                                any other version disables
+    #                                                EROFS builds)
+    #   CUBE_TEMPLATE_CENTER_EROFS_LAYER_CONCURRENCY layers converted at once
+    #                                                per build (default 8)
+    #   CUBE_TEMPLATE_CENTER_EROFS_BLOB_CACHE_DIR    local cache of layer blobs
+    #                                                kept across builds
+    #   CUBE_TEMPLATE_CENTER_EROFS_BLOB_CACHE_MAX_DISK_RATIO
+    #                                                disk fill ratio above which
+    #                                                the cache shrinks (default
+    #                                                0.8; 0 disables the cache)
+    #   CUBE_TEMPLATE_CENTER_EROFS_BLOB_LEASE        lease on reused layers
+    #                                                during a build (default 6h)
+    #   CUBE_TEMPLATE_CENTER_EROFS_DELETING_BLOB_POLL / _WAIT
+    #                                                wait for a layer the blob
+    #                                                GC is deleting (default 10s
+    #                                                / 10m, then the build fails)
     env: []
     # Pin TC to the same node as CubeMaster so both can mount the ReadWriteOnce
     # artifact PVC (RWO is per-node, not per-Pod). Required because TC writes the
@@ -892,6 +932,20 @@ cubeNode:
       followNodeDns: true
       nameservers: []
 
+  # Extra environment for the cubelet container. Layered EROFS reads these
+  # settings once per Cubelet process:
+  #   CUBELET_EROFS_EXTRA_KERNEL_DIGESTS  comma separated sha256:<hex> digests
+  #     of further guest kernels (vmlinux) verified to mount layered EROFS
+  #     with DAX; added to the built-in list, never replacing it. A node only
+  #     reports the erofs capability while one of its kernels is verified.
+  #   CUBELET_EROFS_ALLOW_ARM64  "true" lets an arm64 node report erofs (not
+  #     verified upstream yet).
+  #   CUBELET_EROFS_PREPARE_STALL_TIMEOUT  Go duration, default 15s, 0 turns
+  #     it off. Preparing an EROFS rootfs that makes no progress this long
+  #     (manifest fetched, download bytes received, an object written) gives
+  #     up with RootfsUnavailable so CubeMaster tries another node within
+  #     CubeAPI's 30s route timeout; a download still receiving data is not
+  #     cut short.
   env: []
   # Resource defaults for the cubelet run container.
   resources:
