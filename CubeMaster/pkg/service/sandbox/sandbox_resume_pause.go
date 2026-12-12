@@ -645,6 +645,13 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			// dropped the binding. Report "already running" so callers can
 			// treat it as a no-op instead of a hard failure.
 			if runningHostForLostResume(ctx, req.SandboxID, hostIP) != "" {
+				// The resume this caller started and gave up on finished in
+				// the background: hand its success to this call.
+				if claimResumeBackgroundDoneFn(ctx, req.SandboxID) {
+					rsp.Ret.RetCode = int(errorcode.ErrorCode_Success)
+					rsp.Ret.RetMsg = errorcode.ErrorCode_Success.String()
+					return rsp
+				}
 				rsp.Ret.RetCode = int(errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid))
 				rsp.Ret.RetMsg = fmt.Sprintf("sandbox %s is already running", req.SandboxID)
 				return rsp
@@ -675,6 +682,11 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 				rsp.Ret.RetMsg = healErr.Error()
 				switch {
 				case errors.Is(healErr, errResumeAlreadyRunning):
+					if claimResumeBackgroundDoneFn(ctx, req.SandboxID) {
+						rsp.Ret.RetCode = int(errorcode.ErrorCode_Success)
+						rsp.Ret.RetMsg = errorcode.ErrorCode_Success.String()
+						return rsp
+					}
 					rsp.Ret.RetCode = int(errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid))
 					rsp.Ret.RetMsg = fmt.Sprintf("sandbox %s is already running", req.SandboxID)
 				case errors.Is(healErr, errPauseSnapshotFailed), errors.Is(healErr, errPauseResumeNoHost), errors.Is(healErr, errPauseResumeGone):

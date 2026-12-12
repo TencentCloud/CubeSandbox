@@ -46,7 +46,7 @@ func TestConcurrentResumesPlaceOnlyOnce(t *testing.T) {
 		firstCanceled  bool
 		wantSecondCode int
 	}{
-		{"first caller gone: second sees already-running", true, int(cubeleterrorcode.ErrorCode_TaskStateInvalid)},
+		{"first caller gone: second claims the background success", true, int(errorcode.ErrorCode_Success)},
 		{"first caller stayed: second sees already-running", false, int(cubeleterrorcode.ErrorCode_TaskStateInvalid)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,7 +73,7 @@ func TestConcurrentResumesPlaceOnlyOnce(t *testing.T) {
 			p.ApplyFunc(wrapredis.GetRedis, func() *wrapredis.RedisWrap { return wrapper })
 			// Host resolution (route cache / pause-binding lookup) is not
 			// what this test exercises; keep it trivially authoritative for
-			// both calls so the lock behavior is what's under test.
+			// both calls so the lock/claim behavior is what's under test.
 			p.ApplyFunc(resolveSandboxHostAuthoritative, func(context.Context, string) (string, string, hostSource) {
 				return "node-a", "127.0.0.1", hostSourcePause
 			})
