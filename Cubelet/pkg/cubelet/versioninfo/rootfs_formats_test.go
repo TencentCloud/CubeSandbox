@@ -21,6 +21,10 @@ func newTestProbe(dir string) *RootfsFormatProbe {
 	return &RootfsFormatProbe{
 		TemplateDir: func() string { return dir },
 		Reflink:     func(string) error { return nil },
+		// Every test stubs the inventory scan: without this, Formats would
+		// scan templatetypes.DefaultVersionedBaseDir (/data/cubelet/root/...)
+		// on the test host, which is not there and not meant to be.
+		InventoryKernelKeys: func() []string { return nil },
 	}
 }
 
@@ -118,10 +122,11 @@ func TestFormatsReprobesWhenTemplateDirChanges(t *testing.T) {
 	calls := 0
 	dir := t.TempDir()
 	p := &RootfsFormatProbe{
-		TemplateDir:     func() string { return dir },
-		Reflink:         func(string) error { calls++; return nil },
-		ReflinkInterval: time.Hour,
-		Arch:            "amd64",
+		TemplateDir:         func() string { return dir },
+		Reflink:             func(string) error { calls++; return nil },
+		ReflinkInterval:     time.Hour,
+		Arch:                "amd64",
+		InventoryKernelKeys: func() []string { return nil },
 	}
 	p.Formats("bm", testKernelDigest)
 	dir = t.TempDir()
@@ -162,8 +167,9 @@ func TestFormatsLogsOnlyWhenTheReasonChanges(t *testing.T) {
 // A missing template directory blocks erofs with its own reason.
 func TestFormatsBlockedByUnknownTemplateDir(t *testing.T) {
 	p := &RootfsFormatProbe{
-		TemplateDir: func() string { return "" },
-		Arch:        "amd64",
+		TemplateDir:         func() string { return "" },
+		Arch:                "amd64",
+		InventoryKernelKeys: func() []string { return nil },
 	}
 	formats, reason := p.Formats("bm", testKernelDigest)
 	if formats != RootfsFormatsExt4 || reason == "" {
@@ -175,7 +181,7 @@ func TestFormatsBlockedByUnknownTemplateDir(t *testing.T) {
 // must still be able to report erofs) and then probes it.
 func TestProbeTemplateDirCreatesTheDirectory(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "does", "not", "exist", "yet")
-	p := &RootfsFormatProbe{TemplateDir: func() string { return dir }, Arch: "amd64"}
+	p := &RootfsFormatProbe{TemplateDir: func() string { return dir }, Arch: "amd64", InventoryKernelKeys: func() []string { return nil }}
 	// No Reflink override: exercises probeTemplateDir itself.
 	formats, _ := p.Formats("bm", testKernelDigest)
 	if _, err := os.Stat(dir); err != nil {
@@ -207,10 +213,11 @@ func TestCollectorWithProbeReportsRootfsFormats(t *testing.T) {
 	mkKernelLayout(t, dir, "vmlinux-bm")
 
 	probe := &RootfsFormatProbe{
-		TemplateDir: func() string { return dir },
-		Reflink:     func(string) error { return nil },
-		Arch:        "amd64",
-		Kernels:     map[string]string{"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "test bm"},
+		TemplateDir:         func() string { return dir },
+		Reflink:             func(string) error { return nil },
+		Arch:                "amd64",
+		Kernels:             map[string]string{"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "test bm"},
+		InventoryKernelKeys: func() []string { return nil },
 	}
 	c := NewCollector(dir).WithRootfsFormatProbe(probe)
 	got := c.Collect()
@@ -523,5 +530,185 @@ func TestNewRootfsFormatProbeReadsRealEnvironment(t *testing.T) {
 	}
 	if !p.AllowARM64 {
 		t.Fatal("AllowARM64 = false, want true from the environment")
+	}
+}
+
+// --- InventoryKernelKeys ---
+
+func TestInventoryKernelKeys(t *testing.T) {
+	base := t.TempDir()
+	kernelDir := filepath.Join(base, "cube-kernel-scf")
+
+	mkEntry := func(name string, makeVmlinux bool) {
+		dir := filepath.Join(kernelDir, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if makeVmlinux {
+			if err := os.WriteFile(filepath.Join(dir, "vmlinux"), []byte("k"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	mkEntry("sha256-aaaaaaaaaaaa", true)
+	mkEntry("sha256-bbbbbbbbbbbb", false) // no vmlinux: must be skipped.
+	mkEntry(".hidden-dir", true)          // hidden: must be skipped.
+
+	// A vmlinux that is a symlink to a regular file elsewhere still counts.
+	target := filepath.Join(base, "real-vmlinux")
+	if err := os.WriteFile(target, []byte("k"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mkEntry("sha256-cccccccccccc", false)
+	if err := os.Symlink(target, filepath.Join(kernelDir, "sha256-cccccccccccc", "vmlinux")); err != nil {
+		t.Fatal(err)
+	}
+
+	// A regular file next to the entry directories (not a directory itself)
+	// must be skipped.
+	if err := os.WriteFile(filepath.Join(kernelDir, "not-a-dir"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := InventoryKernelKeys(base)
+	sort.Strings(got)
+	want := []string{"sha256-aaaaaaaaaaaa", "sha256-cccccccccccc"}
+	if !equalStrings(got, want) {
+		t.Fatalf("InventoryKernelKeys = %v, want %v", got, want)
+	}
+}
+
+func TestInventoryKernelKeysMissingDir(t *testing.T) {
+	if got := InventoryKernelKeys(filepath.Join(t.TempDir(), "does-not-exist")); got != nil {
+		t.Fatalf("InventoryKernelKeys = %v, want nil for a missing inventory directory", got)
+	}
+}
+
+// --- KernelDigestVerified / KernelKeyVerified ---
+
+func TestKernelDigestVerified(t *testing.T) {
+	builtin := "sha256:" + strings.Repeat("1", 64)
+	extra := "sha256:" + strings.Repeat("2", 64)
+	p := &RootfsFormatProbe{Kernels: map[string]string{builtin: "builtin"}, ExtraKernels: map[string]string{extra: "extra"}}
+
+	if !p.KernelDigestVerified(builtin) {
+		t.Error("a built-in (Kernels) digest must be verified")
+	}
+	if !p.KernelDigestVerified(strings.ToUpper(builtin)) {
+		t.Error("KernelDigestVerified must be case-insensitive")
+	}
+	if !p.KernelDigestVerified(extra) {
+		t.Error("an ExtraKernels digest must be verified")
+	}
+	if p.KernelDigestVerified("sha256:" + strings.Repeat("9", 64)) {
+		t.Error("an unlisted digest must not be verified")
+	}
+	if p.KernelDigestVerified("") {
+		t.Error("an empty digest must not be verified")
+	}
+}
+
+func TestKernelKeyVerified(t *testing.T) {
+	builtin := "sha256:" + strings.Repeat("1", 64)
+	extra := "sha256:" + strings.Repeat("2", 64)
+	p := &RootfsFormatProbe{Kernels: map[string]string{builtin: "builtin"}, ExtraKernels: map[string]string{extra: "extra"}}
+
+	if !p.KernelKeyVerified("sha256-" + strings.Repeat("1", 12)) {
+		t.Error("the inventory key of a built-in digest must be verified")
+	}
+	if !p.KernelKeyVerified("sha256-" + strings.Repeat("2", 12)) {
+		t.Error("the inventory key of an ExtraKernels digest must be verified")
+	}
+	if p.KernelKeyVerified("sha256-" + strings.Repeat("9", 12)) {
+		t.Error("a key matching no verified digest must not be verified")
+	}
+	if p.KernelKeyVerified("") {
+		t.Error("an empty key must not be verified")
+	}
+}
+
+// --- Formats with the component inventory ---
+
+func TestFormatsActiveUnverifiedButInventoryHasAVerifiedKey(t *testing.T) {
+	p := newTestProbe(t.TempDir())
+	p.Arch = "amd64"
+	verified := "sha256:" + strings.Repeat("3", 64)
+	p.Kernels = map[string]string{verified: "verified"}
+	p.InventoryKernelKeys = func() []string { return []string{"sha256-" + strings.Repeat("3", 12)} }
+
+	formats, reason := p.Formats("bm", "sha256:"+strings.Repeat("9", 64)) // active kernel is not verified.
+	if formats != RootfsFormatsExt4Erofs || reason != "" {
+		t.Fatalf("Formats = %q, %q; want ext4,erofs: the inventory holds a verified kernel", formats, reason)
+	}
+}
+
+func TestFormatsActiveVerifiedAndInventoryEmpty(t *testing.T) {
+	p := newTestProbe(t.TempDir())
+	p.Arch = "amd64"
+	p.InventoryKernelKeys = func() []string { return nil }
+	if formats, reason := p.Formats("bm", testKernelDigest); formats != RootfsFormatsExt4Erofs || reason != "" {
+		t.Fatalf("Formats = %q, %q; want ext4,erofs: the active kernel alone is enough", formats, reason)
+	}
+}
+
+func TestFormatsNeitherActiveNorInventoryVerifiedMentionsTheInventory(t *testing.T) {
+	p := newTestProbe(t.TempDir())
+	p.Arch = "amd64"
+	p.InventoryKernelKeys = func() []string { return []string{"sha256-" + strings.Repeat("9", 12)} }
+
+	formats, reason := p.Formats("bm", "sha256:"+strings.Repeat("8", 64))
+	if formats != RootfsFormatsExt4 || reason == "" {
+		t.Fatalf("Formats = %q, %q; want ext4 only, with a reason", formats, reason)
+	}
+	if !strings.Contains(reason, "inventory") {
+		t.Fatalf("reason %q must mention the component inventory", reason)
+	}
+}
+
+func TestFormatsInventoryKeyOfAnUnverifiedKernelDoesNotOpenErofs(t *testing.T) {
+	p := newTestProbe(t.TempDir())
+	p.Arch = "amd64"
+	// The inventory lists a kernel, but it is not in the verified set.
+	p.InventoryKernelKeys = func() []string { return []string{"sha256-" + strings.Repeat("7", 12)} }
+
+	formats, reason := p.Formats("bm", "sha256:"+strings.Repeat("6", 64))
+	if formats != RootfsFormatsExt4 || reason == "" {
+		t.Fatalf("Formats = %q, %q; want ext4 only: the inventory kernel is not verified", formats, reason)
+	}
+}
+
+// --- NodeRootfsFormatProbe ---
+
+func TestNodeRootfsFormatProbeReturnsTheSamePointerTwice(t *testing.T) {
+	p1 := NodeRootfsFormatProbe()
+	p2 := NodeRootfsFormatProbe()
+	if p1 != p2 {
+		t.Fatalf("NodeRootfsFormatProbe returned different pointers: %p != %p", p1, p2)
+	}
+}
+
+// --- Collector.ActiveKernel ---
+
+func TestCollectorActiveKernelMatchesTheInternalComputation(t *testing.T) {
+	dir := t.TempDir()
+	mkKernelLayout(t, dir, "vmlinux-pvm")
+	kernelJSON := `{
+  "schema_version": 1,
+  "variants": {
+    "pvm": {"version": "1.0", "digest_sha256": "sha256:fromjson111111111111111111111111111111111111111111111111111111"}
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "cube-kernel-scf", "version.json"), []byte(kernelJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := NewCollector(dir)
+	wantVariant, wantDigest := c.activeKernelDigestLocked()
+	gotVariant, gotDigest := c.ActiveKernel()
+	if gotVariant != wantVariant || gotDigest != wantDigest {
+		t.Fatalf("ActiveKernel = %q, %q; want %q, %q (activeKernelDigestLocked)", gotVariant, gotDigest, wantVariant, wantDigest)
+	}
+	if wantVariant != "pvm" || wantDigest != "sha256:fromjson111111111111111111111111111111111111111111111111111111" {
+		t.Fatalf("test setup sanity check failed: got %q, %q", wantVariant, wantDigest)
 	}
 }

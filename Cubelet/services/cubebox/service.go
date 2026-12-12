@@ -491,6 +491,15 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
 	}
+	// A layered EROFS rootfs needs a guest kernel verified for it. Decide
+	// before anything is reserved or attached, so another node can be tried.
+	if err := checkEROFSKernel(req); err != nil {
+		rerr, _ := ret.FromError(err)
+		rsp.Ret.RetMsg = rerr.Message()
+		rsp.Ret.RetCode = rerr.Code()
+		rootfsUnavailable = true
+		return rsp, nil
+	}
 
 	start := time.Now()
 	createInfo = &workflow.CreateContext{
