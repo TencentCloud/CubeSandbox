@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -52,26 +53,23 @@ func newResponse(code int, message string, bdf ...string) *response {
 type snhostProvider struct {
 }
 
-var snhostInstance *snhostProvider
-
-type handlerFunc func(w http.ResponseWriter, r *http.Request)
-
-func (h handlerFunc) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	h(w, r)
+func loopbackOnly(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	})
 }
 
 func serveSNHost() map[string]http.Handler {
-	snhostInstance = &snhostProvider{}
-	handlers := make(map[string]http.Handler)
-
-	handlers["/v1/snhost/bdf/by-ifname"] = handlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		snhostInstance.handleGetBDFByIfName(w, r)
-	})
-	handlers["/v1/snhost/bdf/by-uuid"] = handlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		snhostInstance.handleGetBDFByUUID(w, r)
-	})
-
-	return handlers
+	p := &snhostProvider{}
+	return map[string]http.Handler{
+		"/v1/snhost/bdf/by-ifname": loopbackOnly(p.handleGetBDFByIfName),
+		"/v1/snhost/bdf/by-uuid":   loopbackOnly(p.handleGetBDFByUUID),
+	}
 }
 
 func (s *snhostProvider) writeJSONResponse(w http.ResponseWriter, statusCode int, data interface{}) {

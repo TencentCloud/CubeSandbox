@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/api/services/nbi/v1"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/api/services/version/v1"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 )
@@ -72,12 +73,16 @@ func ConnectDaemon(addr string, connTimeout time.Duration) error {
 	connParams := grpc.ConnectParams{
 		Backoff: backoffConfig,
 	}
-	conn, err := grpc.DialContext(ctx, addr,
+	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.FailOnNonTempDialError(true),
 		grpc.WithConnectParams(connParams),
 		grpc.WithReturnConnectionError(),
-	)
+	}
+	if token := internalauth.TokenFromEnv(internalauth.EnvNodeToken); token != "" {
+		opts = append(opts, grpc.WithPerRPCCredentials(internalauth.BearerCredentials(token)))
+	}
+	conn, err := grpc.DialContext(ctx, addr, opts...)
 	if err != nil {
 		return fmt.Errorf("dial cubelet %v: %w", addr, err)
 	}

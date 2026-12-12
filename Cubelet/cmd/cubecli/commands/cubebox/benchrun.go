@@ -31,6 +31,8 @@ import (
 	"github.com/urfave/cli/v2"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var MultiRun = &cli.Command{
@@ -156,7 +158,7 @@ type wrapWg struct {
 	cliContext      *cli.Context
 	wg              *sync.WaitGroup
 	doneCtx         context.Context
-	cancel          context.CancelFunc
+	cancel          context.CancelCauseFunc
 	annotaionFn     sync.Once
 	annotation      map[string]string
 	cnt             int64
@@ -297,8 +299,8 @@ func multiRunAction(c *cli.Context) error {
 	defer conn.Close()
 	defer cancel()
 	tmpWg.conn = conn
-	tmpWg.doneCtx, tmpWg.cancel = context.WithCancel(context.Background())
-	defer tmpWg.cancel()
+	tmpWg.doneCtx, tmpWg.cancel = context.WithCancelCause(context.Background())
+	defer tmpWg.cancel(nil)
 	go func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
@@ -308,7 +310,7 @@ func multiRunAction(c *cli.Context) error {
 			data, err := os.ReadFile(file)
 			if err == nil {
 				if strings.EqualFold(strings.Trim(string(data), "\n"), "1") {
-					tmpWg.cancel()
+					tmpWg.cancel(nil)
 					log.Printf("benchrun stop")
 					return
 				}
@@ -348,6 +350,9 @@ func multiRunAction(c *cli.Context) error {
 	if c.Bool("addrm") {
 		printDestroyResult(c)
 	}
+	if err := context.Cause(tmpWg.doneCtx); status.Code(err) == codes.Unauthenticated {
+		return err
+	}
 	return nil
 }
 func workerwithrm(wg *wrapWg, reqByte []byte) error {
@@ -371,7 +376,7 @@ func workerwithrm(wg *wrapWg, reqByte []byte) error {
 					time.Sleep(sleep)
 					retry := 0
 					for {
-						if err = remove(wg, containerID); err == nil {
+						if err = remove(wg, containerID); err == nil || wg.doneCtx.Err() != nil {
 							break
 						}
 						retry++
@@ -383,10 +388,11 @@ func workerwithrm(wg *wrapWg, reqByte []byte) error {
 					}
 				}
 
-				if err != nil {
-					if wg.cliContext.Bool("fail_exit") {
-						wg.cancel()
-					}
+				if wg.doneCtx.Err() != nil {
+					return
+				}
+				if err != nil && wg.cliContext.Bool("fail_exit") {
+					wg.cancel(nil)
 				}
 
 				if img := wg.cliContext.String("rmimage"); img != "" {
@@ -448,8 +454,12 @@ func runReq(wg *wrapWg, reqByte []byte) (string, error) {
 	cost := time.Since(startTime).Milliseconds()
 	if err != nil {
 		log.Printf("RunContainer err. %s. RequestId: %s", err.Error(), req.RequestID)
-		time.Sleep(5 * time.Second)
 		atomic.AddInt64(&totalRunErr, 1)
+		if status.Code(err) == codes.Unauthenticated {
+			wg.cancel(err)
+			return "", err
+		}
+		time.Sleep(5 * time.Second)
 		return "", err
 	}
 	log.Printf("RunContainer RequestId:%s,sandBoxId:%s,Ip:%s,code:%d, message:%s,cost:%v", resp.RequestID,
@@ -496,6 +506,9 @@ func remove(wg *wrapWg, containerID string) error {
 	if err != nil {
 		log.Printf("destroy failure:%v", err)
 		atomic.AddInt64(&totalDelErr, 1)
+		if status.Code(err) == codes.Unauthenticated {
+			wg.cancel(err)
+		}
 		return err
 	}
 	log.Printf("Remove ContainerRequestId:%s,sandBoxId:%s, code:%d, message:%s,cost:%d", resp.RequestID, containerID,

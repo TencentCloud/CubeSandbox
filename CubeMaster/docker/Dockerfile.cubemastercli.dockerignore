@@ -18,6 +18,12 @@
 !pkgs/proto/**
 !pkgs/redisx
 !pkgs/redisx/**
+!pkgs/sandboxrestart
+!pkgs/sandboxrestart/**
+!pkgs/snapshotmode
+!pkgs/snapshotmode/**
+!pkgs/internalauth
+!pkgs/internalauth/**
 !pkgs/kernelcmdline
 !pkgs/kernelcmdline/**
 !pkgs/globalegress

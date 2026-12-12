@@ -20,6 +20,10 @@
 !pkgs/sandboxrestart/**
 !pkgs/redisx
 !pkgs/redisx/**
+!pkgs/snapshotmode
+!pkgs/snapshotmode/**
+!pkgs/internalauth
+!pkgs/internalauth/**
 !pkgs/kernelcmdline
 !pkgs/kernelcmdline/**
 # Volume plugin host tools installer used by the runtime stage.

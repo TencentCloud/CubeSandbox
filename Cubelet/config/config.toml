@@ -32,7 +32,7 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
   uid = 0
   disable = true
 [debug]
-  address = ":9966"
+  address = "127.0.0.1:9966"
 [cubelog]
   path = "/data/log/Cubelet"
   file_num = 10      # retained files (current + numbered backups)
