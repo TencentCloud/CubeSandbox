@@ -21,7 +21,7 @@
 #   REDIS_HOST, REDIS_PORT, REDIS_PASSWORD, REDIS_DB
 #   REDIS_MASTER_NAME, REDIS_SENTINEL_NODES, REDIS_SENTINEL_PASSWORD
 #   TIMEOUT_MIN, TIMEOUT_MAX
-#   NODE_IP; start.sh uses CUBE_IDLE_MASTER_ADDR for wake
+#   start.sh uses CUBE_IDLE_MASTER_ADDR for wake
 # Rewrites nginx.conf listen ports / admin bind in-place, then generates
 # /usr/local/openresty/nginx/conf/global/global.conf and execs start.sh.
 
@@ -96,7 +96,6 @@ set \$redis_sentinel_pd "$(escape_nginx_value "${REDIS_SENTINEL_PASSWORD:-}")";
 set \$redis_index "$(escape_nginx_value "${REDIS_DB:-0}")";
 set \$timeout_min "$(escape_nginx_value "${TIMEOUT_MIN}")";
 set \$timeout_max "$(escape_nginx_value "${TIMEOUT_MAX}")";
-set \$cube_proxy_host_ip "$(escape_nginx_value "${NODE_IP}")";
 EOF
 
 exec /usr/local/openresty/nginx/sbin/start.sh

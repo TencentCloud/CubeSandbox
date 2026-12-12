@@ -1191,7 +1191,6 @@ resource "kubernetes_secret" "cubeproxy_global" {
       set $redis_index 0;
       set $timeout_min 55;
       set $timeout_max 65;
-      set $cube_proxy_host_ip "127.0.0.1";
     EOT
     # Same Redis password exposed as a discrete key so the cube-proxy container
     # can read it via secret_key_ref instead of a plaintext Deployment env value

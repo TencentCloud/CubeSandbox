@@ -159,12 +159,13 @@ sequenceDiagram
 
 ## 网络层
 
-每个沙箱分配一个独立的 TAP 设备。CubeVS 的三个 eBPF 程序在内核态处理全部数据面转发：
+每个沙箱分配一个独立的 TAP 设备。CubeVS 的 eBPF 程序在内核态处理全部数据面转发：
 
 | 程序 | 挂载点 | 方向 | 职责 |
 |------|--------|------|------|
 | `from_cube` | TAP 的 TC ingress | 沙箱 → 主机 | SNAT、策略、ARP 代理 |
 | `from_world` | 主机网卡的 TC ingress | 外部 → 主机 | 反向 NAT、端口映射 |
+| `from_lo` | `lo` 的 TC egress | 宿主机本机 → 沙箱 | 宿主机本机 `nodeIP:hostPort` 端口映射 |
 | `from_envoy` | cube-dev 的 TC egress | 代理 → 沙箱 | DNAT、透明代理支持 |
 
 无 iptables 规则、无 Linux Bridge、无 OVS——每个边界均为纯 eBPF。

@@ -3,6 +3,7 @@ package cubevs
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -218,5 +219,23 @@ func TestPersistentPolicyGenerationRemovesOrphanPin(t *testing.T) {
 	}
 	if _, err := os.Stat(pinPath(MapNameAllowOutV3)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("orphan %s pin still present after recovery: err=%v", MapNameAllowOutV3, err)
+	}
+}
+
+func TestEnableLoAcceptLocal(t *testing.T) {
+	orig := loAcceptLocalSysctlPath
+	t.Cleanup(func() { loAcceptLocalSysctlPath = orig })
+
+	p := filepath.Join(t.TempDir(), "accept_local")
+	loAcceptLocalSysctlPath = p
+	if err := enableLoAcceptLocal(); err != nil {
+		t.Fatalf("enableLoAcceptLocal: %v", err)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read %s: %v", p, err)
+	}
+	if string(got) != "1" {
+		t.Fatalf("content=%q, want %q", string(got), "1")
 	}
 }

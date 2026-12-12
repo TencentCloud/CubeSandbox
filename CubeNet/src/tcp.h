@@ -5,6 +5,7 @@
 
 #include <vmlinux.h>
 #include "cubevs.h"
+#include "l2l3.h"
 #include "session.h"
 
 #define TCP_CONNTRACK_SYN_SENT2	TCP_CONNTRACK_LISTEN
@@ -98,10 +99,9 @@ static __always_inline __u64 get_conntrack_row(enum ip_conntrack_dir dir,
 
 static __always_inline long snat_tcp(struct __sk_buff *skb,
 				     __u32 ifindex, struct ethhdr *l2, struct iphdr *l3, struct tcphdr *l4,
-				     __u16 listen_port, __u16 host_port)
+				     __u16 listen_port, __u16 host_port, bool to_lo)
 {
 	__u32 saddr, offset, node_ip = nodenic_ip;
-	union macaddr *macaddr;
 	__u16 ip_hlen;
 	__u64 flags;
 	long err;
@@ -112,12 +112,11 @@ static __always_inline long snat_tcp(struct __sk_buff *skb,
 	ip_hlen <<= 2;
 
 	/* Update L2 addrs */
-	macaddr = (union macaddr *)l2->h_dest;
-	macaddr->p1 = nodegw_macaddr_p1;
-	macaddr->p2 = nodegw_macaddr_p2;
-	macaddr = (union macaddr *)l2->h_source;
-	macaddr->p1 = nodenic_macaddr_p1;
-	macaddr->p2 = nodenic_macaddr_p2;
+	if (to_lo)
+		set_mac_pair(l2, 0, 0, 0, 0);
+	else
+		set_mac_pair(l2, nodenic_macaddr_p1, nodenic_macaddr_p2,
+			     nodegw_macaddr_p1, nodegw_macaddr_p2);
 
 	/* Update L4 csum and source port */
 	offset = TCP_CSUM_OFF(ip_hlen);

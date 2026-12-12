@@ -43,9 +43,6 @@ func GinRequestMiddleware() gin.HandlerFunc {
 
 		// Context setup (identical to the original MiddlewareLogging)
 		ctx := getHTTPUA(c.Request.Context(), c.Request)
-		if callerHostIP := getCallerHostIP(c.Request); callerHostIP != "" {
-			ctx = constants.WithHostIP(ctx, callerHostIP)
-		}
 		ctx = CubeLog.WithRequestTrace(ctx, rt)
 		ctx = log.WithLogger(ctx, CubeLog.WithContext(ctx))
 		c.Request = c.Request.WithContext(ctx)

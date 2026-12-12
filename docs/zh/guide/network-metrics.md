@@ -62,12 +62,14 @@ SNAT 端口可以在不同目的地址/协议 tuple 之间复用，因此不能�
 
 ### 纳入统计的流量
 
-每沙箱计数器覆盖三个 CubeVS 边界上能够归属到沙箱的 IPv4 流量：
+每沙箱计数器覆盖各 CubeVS 边界上能够归属到沙箱的 IPv4 流量：
 
 - TAP ingress 上的 `from_cube`：沙箱通过普通 SNAT、端口映射、DNS 处理、
   ICMP 或重定向到 CubeEgress 的出站流量；
 - 节点主网卡 ingress 或 cube-router egress 上的 `from_world`：反向 NAT
   和端口映射后送往沙箱的流量；
+- `lo` egress 上的 `from_lo`：宿主机本机访问 `nodeIP:hostPort` 经端口映射
+  送往沙箱的流量；
 - `cube-dev` egress 上的 `from_envoy`：宿主机或 CubeEgress 送往沙箱的
   流量。该程序名为兼容历史命名而保留，当前 CubeEgress 基于 OpenResty，
   并非 Envoy。
@@ -105,7 +107,7 @@ TCP/UDP payload 字节。重传报文会被再次计数。
 flowchart LR
     subgraph DataPlane["CubeVS eBPF 数据面"]
         TAP["沙箱 TAP<br/>from_cube"]
-        NIC["节点主网卡 / cube-router<br/>from_world"]
+        NIC["节点主网卡 / cube-router / lo<br/>from_world / from_lo"]
         DEV["cube-dev<br/>from_envoy"]
         MAP[("sandbox_metrics<br/>key: 沙箱 IPv4")]
         TAP -->|"原子累加计数器"| MAP

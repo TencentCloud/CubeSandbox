@@ -215,7 +215,6 @@ const (
 const (
 	CubeMasterServiceIDLocalCache = "cubemaster-nodeinfo"
 	Caller                        = "X-Caller"
-	CallerHostIP                  = "X-Cube-Caller-Host-IP"
 	RequestID                     = "X-RequestID"
 	RetCode                       = "X-RetCode"
 	MySQL                         = "MySQL"

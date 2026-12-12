@@ -114,12 +114,8 @@ curl -sS --resolve 8080-<sandboxID-B>.cube.app:80:<proxy节点IP> \
 ```
 
 B 用按上文声明了服务端口的模板创建。调用方在 Host 头里指定 B 的容器
-端口：同节点时 CubeProxy 直接拨 `sandboxIP:容器端口`；跨节点时经该端口
-对应的 `hostIP:hostPort` 映射进入 B（未声明的端口跨节点返回 502「端口未开放」）。
-
-> 实现细节：同节点时 CubeProxy 的同机直连不检查端口映射，未声明的端口
-> 也能访问——但这是宽松行为，A、B 一旦被调度到不同节点就会失败，
-> 不应依赖。
+端口，无论同节点还是跨节点，CubeProxy 都统一经该端口对应的
+`hostIP:hostPort` 映射进入 B（未声明的端口统一返回 502「端口未开放」）。
 
 特点：
 
@@ -138,8 +134,9 @@ B 用按上文声明了服务端口的模板创建。调用方在 Host 头里指
 ## 方式二：母机端口映射（hostIP:hostPort）
 
 模板以 `--expose-port` 声明端口后，Cubelet 在创建沙箱时向 CubeVS 下发
-端口映射：发往 `<节点IP>:<hostPort>` 的 TCP 流量由主网卡 ingress 上的
-`from_world` eBPF 程序直接 DNAT 进沙箱，**不经过 CubeProxy**。
+端口映射：发往 `<节点IP>:<hostPort>` 的 TCP 流量由 CubeVS 直接 DNAT 进
+沙箱，**不经过 CubeProxy**（外部与同机沙箱 hairpin 流量走主网卡 ingress
+上的 `from_world`，目标节点本机进程流量走 `lo` egress 上的 `from_lo`）。
 
 ### 前提
 
@@ -168,14 +165,15 @@ endpoint = sandbox_b.get_exposed_port_endpoint(8080)
 # "9.135.152.214:20006"——恒为 hostIP:hostPort 形式
 ```
 
-该端点适用于跨节点和沙箱内调用方：同节点沙箱流量由 CubeVS hairpin 回环
-到主网卡 ingress 完成投递。如果调用进程运行在目标节点本机，请改用
-CubeProxy Host 路由——host-local 流量不经过 from_world/hairpin DNAT 路径。
-Go / Node SDK 同样有 `GetExposedPortEndpoint` / `getExposedPortEndpoint`。
+该端点适用于所有调用方：跨节点调用方经物理网络进入 `from_world`，同节点
+沙箱流量由 CubeVS hairpin 回环到主网卡 ingress，目标节点上的本机进程由
+`lo` egress 上的 `from_lo` 完成 DNAT（显式绑定 `127.0.0.0/8` 源地址的进程
+除外）。Go / Node SDK 同样有 `GetExposedPortEndpoint` / `getExposedPortEndpoint`。
 
-**节点版本要求**：同节点沙箱互访依赖含 hairpin 的 CubeVS（与本 API 同版本
-发布）。旧节点没有同节点访问能力（既无 hostPort 也无 tap 直连），升级节点
-即可获得，调用方无需改代码。
+**节点版本要求**：同节点沙箱互访依赖含 hairpin 的 CubeVS，宿主机本机访问
+`nodeIP:hostPort` 依赖 `lo` egress 上的 `from_lo`（以及由 `cubevs.Init()` 自动
+开启的 `net.ipv4.conf.lo.accept_local=1`）。升级计算节点即可获得，调用方
+无需改代码。
 
 HTTP 兜底（CubeAPI 转发到 CubeMaster）：
 

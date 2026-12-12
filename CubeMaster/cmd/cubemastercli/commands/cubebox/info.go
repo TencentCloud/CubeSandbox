@@ -45,10 +45,6 @@ var InfoCommand = cli.Command{
 			Name:  "containerport,p",
 			Usage: "Optional, target container port when querying exposed port",
 		},
-		cli.StringFlag{
-			Name:  "callerhostip",
-			Usage: "Optional, simulate the HostIP of the cube proxy node to select tap ip or host port",
-		},
 	},
 	Action: func(c *cli.Context) error {
 		hostID := c.String("hostid")

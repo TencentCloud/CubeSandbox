@@ -32,8 +32,7 @@ const (
 	idleAnnoTimeoutSeconds = idleAnnoPrefix + "timeout_seconds"
 	idleAnnoNodeID         = idleAnnoPrefix + "node_id"
 
-	resumeRequestIDLabel  = "cube.master.resume.request_id"
-	cubeletSandboxIPLabel = "cube.cubelet.sandbox_ip"
+	resumeRequestIDLabel = "cube.master.resume.request_id"
 )
 
 type presetPolicyIDKey struct{}

@@ -71,13 +71,15 @@ are datapath accounting metrics, not application-level billing records.
 
 ### Included traffic
 
-The per-sandbox counters cover attributable IPv4 traffic at the three CubeVS
+The per-sandbox counters cover attributable IPv4 traffic at the CubeVS
 boundaries:
 
 - `from_cube` on TAP ingress: sandbox egress through normal SNAT, port mapping,
   DNS handling, ICMP, or redirection to CubeEgress;
 - `from_world` on node-NIC ingress or cube-router egress: reverse NAT and
   port-mapped traffic delivered toward a sandbox;
+- `from_lo` on `lo` egress: host-local `nodeIP:hostPort` port-mapped traffic
+  delivered toward a sandbox;
 - `from_envoy` on `cube-dev` egress: host or CubeEgress traffic delivered
   toward a sandbox. The program name is retained for compatibility; CubeEgress
   is implemented with OpenResty rather than Envoy.
@@ -121,7 +123,7 @@ counted again.
 flowchart LR
     subgraph DataPlane["CubeVS eBPF data plane"]
         TAP["Sandbox TAP<br/>from_cube"]
-        NIC["Node NIC / cube-router<br/>from_world"]
+        NIC["Node NIC / cube-router / lo<br/>from_world / from_lo"]
         DEV["cube-dev<br/>from_envoy"]
         MAP[("sandbox_metrics<br/>key: sandbox IPv4")]
         TAP -->|"atomic counter updates"| MAP

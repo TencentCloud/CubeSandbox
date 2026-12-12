@@ -32,7 +32,6 @@ ngx = {
     var = {
         timeout_min = "500",
         timeout_max = "700",
-        cube_proxy_host_ip = "10.0.0.1",
         server_addr = "10.0.0.1",
         http_x_cube_request_id = "test-request",
     },
@@ -48,8 +47,10 @@ local endpoint_hget_err = nil
 local node_endpoints = {
     ["node-dynamic"] = "10.0.0.50",
 }
--- Mutable so a test can simulate Resume rewriting the backend (SandboxIP).
-local current_backend_ip = "192.168.0.10"
+-- Mutable so a test can simulate Resume rewriting the host and port mappings.
+local current_host_ip = "10.0.0.1"
+local current_port_49999 = "20001"
+local current_port_49983 = "20002"
 package.loaded["redis_iresty"] = {
     new = function()
         return {
@@ -64,32 +65,31 @@ package.loaded["redis_iresty"] = {
             hgetall = function(_, key)
                 redis_calls = redis_calls + 1
                 local sandbox_id = key:match("([^:]+)$")
-                -- Cross-host sandbox with HostID whose compute-node IP changes
+                -- Sandbox with HostID whose compute-node IP changes
                 -- independently of the static sandbox proxy Hash.
                 if sandbox_id == "dynamic-node" then
                     return {
                         "HostID", "node-dynamic",
                         "HostIP", "10.0.0.50",
-                        "SandboxIP", current_backend_ip,
                         "AllowPublicTraffic", "true",
                         "8080", "25001",
                     }, nil
                 end
-                -- Cross-host sandbox: HostIP differs from the caller (10.0.0.1),
-                -- with per-port host-port mappings.
+                -- Cross-host sandbox with per-port host-port mappings.
                 if sandbox_id == "cross-o1" then
                     return {
                         "HostIP", "10.0.0.9",
-                        "SandboxIP", current_backend_ip,
                         "AllowPublicTraffic", "true",
                         "49999", "30001",
                         "49983", "30002",
                     }, nil
                 end
                 local values = {
-                    "HostIP", "10.0.0.1",
-                    "SandboxIP", current_backend_ip,
+                    "HostIP", current_host_ip,
                     "AllowPublicTraffic", "true",
+                    "3000", "23000",
+                    "49999", current_port_49999,
+                    "49983", current_port_49983,
                 }
                 if sandbox_id == "with-mask" then
                     values[#values + 1] = "MaskRequestHost"
@@ -105,8 +105,8 @@ local backend = require "sandbox_backend"
 local backend_cache = require "backend_cache"
 
 local host, port, mask = backend.resolve_backend("with-mask", "3000")
-assert(host == "192.168.0.10")
-assert(port == "3000")
+assert(host == "10.0.0.1")
+assert(port == "23000")
 assert(mask == "localhost:${PORT}")
 assert(redis_calls == 1)
 
@@ -114,23 +114,23 @@ assert(redis_calls == 1)
 -- request must reload Redis instead of treating the missing key as no mask.
 cache_values["with-mask:MaskRequestHost"] = nil
 host, port, mask = backend.resolve_backend("with-mask", "3000")
-assert(host == "192.168.0.10")
-assert(port == "3000")
+assert(host == "10.0.0.1")
+assert(port == "23000")
 assert(mask == "localhost:${PORT}")
 assert(redis_calls == 2)
 
 -- A genuinely absent mask is represented by boolean false, so warm requests
 -- remain cache hits while decoding the value back to nil.
 host, port, mask = backend.resolve_backend("without-mask", "3000")
-assert(host == "192.168.0.10")
-assert(port == "3000")
+assert(host == "10.0.0.1")
+assert(port == "23000")
 assert(mask == nil)
 assert(cache_values["without-mask:MaskRequestHost"] == false)
 assert(redis_calls == 3)
 
 host, port, mask = backend.resolve_backend("without-mask", "3000")
-assert(host == "192.168.0.10")
-assert(port == "3000")
+assert(host == "10.0.0.1")
+assert(port == "23000")
 assert(mask == nil)
 assert(redis_calls == 3)
 
@@ -140,31 +140,33 @@ assert(redis_calls == 3)
 -- the fresh entry written by port A's reload instead of serving its stale
 -- value.
 redis_calls = 0
-local h1 = backend.resolve_backend("multi-o1", "49999") -- fill port A (old backend)
-assert(h1 == "192.168.0.10")
-local h2 = backend.resolve_backend("multi-o1", "49983") -- port B hits port A's fill
-assert(h2 == "192.168.0.10")
+local h1, p1 = backend.resolve_backend("multi-o1", "49999") -- fill port A (old backend)
+assert(h1 == "10.0.0.1" and p1 == "20001")
+local h2, p2 = backend.resolve_backend("multi-o1", "49983") -- port B hits port A's fill
+assert(h2 == "10.0.0.1" and p2 == "20002")
 assert(redis_calls == 1, "one fill must refresh every port, so port B is a hit")
 
-current_backend_ip = "192.168.0.20" -- Resume rewrites the backend
+current_host_ip = "10.0.0.2" -- Resume rewrites the backend
+current_port_49999 = "21001"
+current_port_49983 = "21002"
 backend_cache.invalidate_sandbox("multi-o1")
 
-h1 = backend.resolve_backend("multi-o1", "49999") -- miss -> reload -> new backend
-assert(h1 == "192.168.0.20", "port A must reload to the new backend")
+h1, p1 = backend.resolve_backend("multi-o1", "49999") -- miss -> reload -> new backend
+assert(h1 == "10.0.0.2" and p1 == "21001", "port A must reload to the new backend")
 assert(redis_calls == 2)
 
 -- The whole point: port B must NOT serve its stale value. port A's reload
 -- mirrored the new backend for the whole sandbox, so port B hits the fresh
 -- entry rather than its old one.
-h2 = backend.resolve_backend("multi-o1", "49983")
-assert(h2 == "192.168.0.20",
-    "port B must serve the new backend refreshed by port A's fill, got " .. tostring(h2))
+h2, p2 = backend.resolve_backend("multi-o1", "49983")
+assert(h2 == "10.0.0.2" and p2 == "21002",
+    "port B must serve the new backend refreshed by port A's fill, got " .. tostring(h2) .. ":" .. tostring(p2))
 assert(redis_calls == 2, "port B must hit the refreshed entry, not reload")
 
 -- Both ports stay warm.
-h1 = backend.resolve_backend("multi-o1", "49999")
-h2 = backend.resolve_backend("multi-o1", "49983")
-assert(h1 == "192.168.0.20" and h2 == "192.168.0.20")
+h1, p1 = backend.resolve_backend("multi-o1", "49999")
+h2, p2 = backend.resolve_backend("multi-o1", "49983")
+assert(h1 == "10.0.0.2" and p1 == "21001" and h2 == "10.0.0.2" and p2 == "21002")
 assert(redis_calls == 2, "warm ports must be cache hits")
 
 -- Cross-host: the serving backend is HostIP + the per-port mapped host port,
@@ -180,7 +182,7 @@ assert(ch2 == "10.0.0.9" and cp2 == "30002",
 assert(redis_calls == 1, "one fill mirrors every port's mapping")
 
 -- Completeness gate: a partial set of fields must not produce a hit. Setting
--- only HostIP (without SandboxIP / the access fields) forces a reload.
+-- only HostIP (without the port mapping / access fields) forces a reload.
 redis_calls = 0
 cache_values["partial:HostIP"] = "10.0.0.1"
 backend.resolve_backend("partial", "3000")

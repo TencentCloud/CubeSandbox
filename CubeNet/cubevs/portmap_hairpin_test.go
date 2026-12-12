@@ -3,6 +3,7 @@ package cubevs
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target $GOARCH portmap ../src/portmap_test.bpf.c -- -I../vmlinux/$GOARCH
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net"
 	"testing"
@@ -269,9 +270,10 @@ func buildTCPPacket(srcIP, dstIP string, sport, dport uint16, seq, ack uint32, t
 }
 
 type parsedTCPPacket struct {
-	srcIP, dstIP  net.IP
-	sport, dport  uint16
-	rst, syn, ack bool
+	dstMAC, srcMAC net.HardwareAddr
+	srcIP, dstIP   net.IP
+	sport, dport   uint16
+	rst, syn, ack  bool
 }
 
 func parseTCPPacket(t *testing.T, pkt []byte) parsedTCPPacket {
@@ -280,13 +282,15 @@ func parseTCPPacket(t *testing.T, pkt []byte) parsedTCPPacket {
 		t.Fatalf("output packet too short: %d bytes", len(pkt))
 	}
 	return parsedTCPPacket{
-		srcIP: net.IP(pkt[26:30]),
-		dstIP: net.IP(pkt[30:34]),
-		sport: binary.BigEndian.Uint16(pkt[34:36]),
-		dport: binary.BigEndian.Uint16(pkt[36:38]),
-		rst:   pkt[47]&tcpFlagRST != 0,
-		syn:   pkt[47]&tcpFlagSYN != 0,
-		ack:   pkt[47]&tcpFlagACK != 0,
+		dstMAC: append(net.HardwareAddr(nil), pkt[0:6]...),
+		srcMAC: append(net.HardwareAddr(nil), pkt[6:12]...),
+		srcIP:  net.IP(pkt[26:30]),
+		dstIP:  net.IP(pkt[30:34]),
+		sport:  binary.BigEndian.Uint16(pkt[34:36]),
+		dport:  binary.BigEndian.Uint16(pkt[36:38]),
+		rst:    pkt[47]&tcpFlagRST != 0,
+		syn:    pkt[47]&tcpFlagSYN != 0,
+		ack:    pkt[47]&tcpFlagACK != 0,
 	}
 }
 
@@ -547,6 +551,57 @@ func TestHairpinReplyLoopsBack(t *testing.T) {
 				t.Fatalf("reply dst=%s:%d, want unchanged %s:%d", out.dstIP.String(), out.dport, tt.peerIP, hairpinSnatPort)
 			}
 		})
+	}
+}
+
+// TestPortMappingReplyToLoWithSession verifies that a mapped port's reply for a
+// session recorded with node_ifindex == LO_IFINDEX zeroes both L2 MACs and
+// redirects into lo ingress.
+func TestPortMappingReplyToLoWithSession(t *testing.T) {
+	env := loadPortmapTestEnv(t)
+	env.setMvmMeta(t, 3, hairpinVmBIP)
+	env.setLocalMapping(t)
+	env.setSnatIPs(t, hairpinNodeIP, hairpinSnatPort)
+
+	pmKey := portmapSessionKey{
+		SrcIp:    ipToUint32(net.ParseIP(hairpinVmBIP)),
+		DstIp:    ipToUint32(net.ParseIP(hairpinNodeIP)),
+		SrcPort:  htons(hairpinListenPort),
+		DstPort:  htons(loTestEphemPort),
+		Protocol: ipprotoTCP,
+	}
+	pmSess := portmapNatSession{
+		NodeIfindex: loIfindex,
+		NodeIp:      ipToUint32(net.ParseIP(hairpinNodeIP)),
+		VmIfindex:   env.ifindex,
+		VmIp:        ipToUint32(net.ParseIP(hairpinVmBIP)),
+		NodePort:    htons(hairpinHostPort),
+		VmPort:      htons(hairpinListenPort),
+		State:       uint8(tcpCTSynSent),
+		PacketClass: packetClassPortMapping,
+		Gen:         3,
+	}
+	if err := env.egress.Put(&pmKey, &pmSess); err != nil {
+		t.Fatalf("seed lo port_mapping session: %v", err)
+	}
+
+	in := buildTCPPacket(hairpinInnerIP, hairpinNodeIP, hairpinListenPort, loTestEphemPort, 5000, 1001, tcpFlagSYN|tcpFlagACK)
+	ret, out, rec := env.runFromCube(t, in)
+
+	if ret != tcActRedirectRet || rec.Calls != 1 || rec.Ifindex != loIfindex || rec.Flags != bpfFIngressFlag {
+		t.Fatalf("ret=%d redirect=%+v, want TC_ACT_REDIRECT to lo ingress (ifindex=%d flags=%d)",
+			ret, rec, loIfindex, bpfFIngressFlag)
+	}
+	if !bytes.Equal(out.srcMAC, zeroMAC) || !bytes.Equal(out.dstMAC, zeroMAC) {
+		t.Fatalf("reply MACs src=%s dst=%s, want all-zero for lo", out.srcMAC, out.dstMAC)
+	}
+	if out.srcIP.String() != hairpinNodeIP || out.sport != hairpinHostPort ||
+		out.dstIP.String() != hairpinNodeIP || out.dport != loTestEphemPort {
+		t.Fatalf("reply tuple=%s:%d->%s:%d, want %s:%d->%s:%d",
+			out.srcIP, out.sport, out.dstIP, out.dport, hairpinNodeIP, hairpinHostPort, hairpinNodeIP, loTestEphemPort)
+	}
+	if sess, ok := env.egressSession(t, hairpinVmBIP, hairpinNodeIP, hairpinListenPort, loTestEphemPort, 0); !ok || sess.State != uint8(tcpCTSynRecv) {
+		t.Fatalf("session found=%v state=%d, want SYN_RECV (%d)", ok, sess.State, tcpCTSynRecv)
 	}
 }
 

@@ -430,19 +430,13 @@ impl SandboxService {
                 sandbox_id, container_port
             )));
         }
-        let is_host_port = item.exposed_port_mode == "host_port";
         Ok(crate::models::ExposedPortEndpoint {
             sandbox_id: sandbox_id.to_string(),
             container_port,
             mode: item.exposed_port_mode,
             endpoint: item.exposed_port_endpoint,
-            host_ip: is_host_port
-                .then_some(item.host_ip)
-                .filter(|s| !s.is_empty()),
-            host_port: is_host_port
-                .then_some(item.exposed_port_host_port)
-                .filter(|p| *p > 0),
-            sandbox_ip: (!item.sandbox_ip.is_empty()).then_some(item.sandbox_ip),
+            host_ip: (!item.host_ip.is_empty()).then_some(item.host_ip),
+            host_port: (item.exposed_port_host_port > 0).then_some(item.exposed_port_host_port),
         })
     }
 
@@ -2574,7 +2568,6 @@ mod tests {
                             "host_id": "host-1",
                             "template_id": "tpl-1",
                             "host_ip": "10.0.0.1",
-                            "sandbox_ip": "192.168.0.5",
                             "exposed_port_endpoint": "10.0.0.1:20001",
                             "exposed_port_mode": "host_port",
                             "exposed_port_host_port": 20001

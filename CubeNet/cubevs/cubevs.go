@@ -246,6 +246,7 @@ const (
 	programNameFromEnvoy = "from_envoy"
 	programNameFromCube  = "from_cube"
 	programNameFromWorld = "from_world"
+	programNameFromLo    = "from_lo"
 
 	// DNS tail-call programs and slot layout. Must match src/dns_query.h.
 	programNameDNSParseChunk            = "dns_parse_chunk"

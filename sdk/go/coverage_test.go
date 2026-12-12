@@ -659,7 +659,7 @@ func TestGetExposedPortEndpoint(t *testing.T) {
 				t.Fatalf("query=%q, want empty", r.URL.RawQuery)
 			}
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"sandboxID":"sb-x","containerPort":8080,"mode":"host_port","endpoint":"9.135.152.214:20006","hostIP":"9.135.152.214","hostPort":20006,"sandboxIP":"192.168.0.20"}`)
+			fmt.Fprint(w, `{"sandboxID":"sb-x","containerPort":8080,"mode":"host_port","endpoint":"9.135.152.214:20006","hostIP":"9.135.152.214","hostPort":20006}`)
 		}))
 		defer server.Close()
 

@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
@@ -93,7 +94,10 @@ func stubEvacuationTargetRoute(t *testing.T) {
 	original := readEvacuationProxyRouteFn
 	t.Cleanup(func() { readEvacuationProxyRouteFn = original })
 	readEvacuationProxyRouteFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, localcache.RouteReadState) {
-		return &proxytypes.SandboxProxyMap{HostID: "node-b", HostIP: "node-b-ip", SandboxIP: "192.168.0.2"}, localcache.RouteReadFound
+		return &proxytypes.SandboxProxyMap{
+			HostID: "node-b", HostIP: "node-b-ip", SandboxIP: "192.168.0.2",
+			ContainerToHostPorts: map[string]string{"49983": "20001"},
+		}, localcache.RouteReadFound
 	}
 }
 
@@ -306,7 +310,7 @@ func testEvacuationRetryRequiresPublishedTargetRoute(t *testing.T, readFailed bo
 	require.Nil(t, item)
 
 	// Once the route is reconciled, a retry can safely adopt the same instance.
-	mr.HSet(key, "HostID", target, "HostIP", targetIP, "SandboxIP", "192.168.0.2")
+	mr.HSet(key, "HostID", target, "HostIP", targetIP, "SandboxIP", "192.168.0.2", "49983", "20001")
 	item, err = evacuateToTarget(ctx, source, spec, restoreSourceTemplate, nil, false, nil, nil, peer, "")
 	require.NoError(t, err)
 	require.Equal(t, EvacuateSucceeded, item.State)
@@ -408,7 +412,10 @@ func TestEvacuationStatusHostDoesNotSkipAsAlreadyMoved(t *testing.T) {
 	original := readEvacuationProxyRouteFn
 	t.Cleanup(func() { readEvacuationProxyRouteFn = original })
 	readEvacuationProxyRouteFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, localcache.RouteReadState) {
-		return &proxytypes.SandboxProxyMap{HostID: "node-a", HostIP: "node-a-ip", SandboxIP: "192.168.0.1"}, localcache.RouteReadFound
+		return &proxytypes.SandboxProxyMap{
+			HostID: "node-a", HostIP: "node-a-ip", SandboxIP: "192.168.0.1",
+			ContainerToHostPorts: map[string]string{"49983": "20001"},
+		}, localcache.RouteReadFound
 	}
 	item, err := evacuateToTarget(ctx, "node-a", spec, restoreSourceTemplate, nil, false, nil, nil, peer, "")
 	require.ErrorContains(t, err, "route reconciliation required")
@@ -419,7 +426,10 @@ func TestEvacuationStatusHostDoesNotSkipAsAlreadyMoved(t *testing.T) {
 	require.Equal(t, "node-a", place.HostID)
 
 	readEvacuationProxyRouteFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, localcache.RouteReadState) {
-		return &proxytypes.SandboxProxyMap{HostID: "node-b", HostIP: "node-b-ip", SandboxIP: "192.168.0.2"}, localcache.RouteReadFound
+		return &proxytypes.SandboxProxyMap{
+			HostID: "node-b", HostIP: "node-b-ip", SandboxIP: "192.168.0.2",
+			ContainerToHostPorts: map[string]string{"49983": "20002"},
+		}, localcache.RouteReadFound
 	}
 	item, err = evacuateToTarget(ctx, "node-a", spec, restoreSourceTemplate, nil, false, nil, nil, peer, "")
 	require.NoError(t, err)
@@ -453,7 +463,10 @@ func TestEvacuationLegacyStatusRequiresDialableRoute(t *testing.T) {
 	original := readEvacuationProxyRouteFn
 	t.Cleanup(func() { readEvacuationProxyRouteFn = original })
 	readEvacuationProxyRouteFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, localcache.RouteReadState) {
-		return &proxytypes.SandboxProxyMap{HostID: "node-a", HostIP: "node-a-ip", SandboxIP: "192.168.0.1"}, localcache.RouteReadFound
+		return &proxytypes.SandboxProxyMap{
+			HostID: "node-a", HostIP: "node-a-ip", SandboxIP: "192.168.0.1",
+			ContainerToHostPorts: map[string]string{"49983": "20001"},
+		}, localcache.RouteReadFound
 	}
 	item, err := evacuateToTarget(ctx, "node-a", spec, restoreSourceTemplate, nil, false, nil, nil, nil, "")
 	require.ErrorContains(t, err, "route reconciliation required")
@@ -461,7 +474,10 @@ func TestEvacuationLegacyStatusRequiresDialableRoute(t *testing.T) {
 	require.Zero(t, *creates)
 
 	readEvacuationProxyRouteFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, localcache.RouteReadState) {
-		return &proxytypes.SandboxProxyMap{HostID: "node-b", HostIP: "node-b-ip", SandboxIP: "192.168.0.2"}, localcache.RouteReadFound
+		return &proxytypes.SandboxProxyMap{
+			HostID: "node-b", HostIP: "node-b-ip", SandboxIP: "192.168.0.2",
+			ContainerToHostPorts: map[string]string{"49983": "20002"},
+		}, localcache.RouteReadFound
 	}
 	item, err = evacuateToTarget(ctx, "node-a", spec, restoreSourceTemplate, nil, false, nil, nil, nil, "")
 	require.NoError(t, err)
@@ -501,12 +517,16 @@ func TestEvacuationWriteFailureRepublishThenAdopt(t *testing.T) {
 	setSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
 		return errors.New("route write did not apply")
 	}
+	prevEnable := config.GetConfig().CubeletConf.EnableExposedPort
+	config.GetConfig().CubeletConf.EnableExposedPort = true
+	t.Cleanup(func() { config.GetConfig().CubeletConf.EnableExposedPort = prevEnable })
 	evacuateCreateFn = func(ctx context.Context, req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
 		create := &createSandboxContext{
-			ctx:        withCreateOriginRequest(ctx, req),
-			selectHost: &node.Node{InsID: target, IP: targetIP},
-			masterRsp:  &types.CreateCubeSandboxRes{SandboxID: id, HostID: target, HostIP: targetIP, SandboxIP: "192.168.0.8"},
-			cubeletReq: &cubebox.RunCubeSandboxRequest{InstanceType: "cubebox", RequestID: "evac-create"},
+			ctx:             withCreateOriginRequest(ctx, req),
+			selectHost:      &node.Node{InsID: target, IP: targetIP},
+			masterRsp:       &types.CreateCubeSandboxRes{SandboxID: id, HostID: target, HostIP: targetIP, SandboxIP: "192.168.0.8"},
+			cubeletReq:      &cubebox.RunCubeSandboxRequest{InstanceType: "cubebox", RequestID: "evac-create"},
+			cubeletRspPorts: map[string]string{"49983": "20001"},
 		}
 		err := create.setProxyToRedis()
 		require.ErrorContains(t, err, "route write did not apply")

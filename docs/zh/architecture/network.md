@@ -16,14 +16,15 @@ Cube-Sandbox 为每个沙箱提供独立的虚拟网络，使其拥有私有的�
 - **内核态策略执行** —— 网络策略在 eBPF 中完成评估，报文无需到达用户态，CPU 开销极低。
 - **可扩展的 NAT** —— SNAT 端口分配使用带自旋锁保护的资源池和防碰撞插入机制，避免了大规模部署中 iptables 规则膨胀的问题。
 
-### 1.2 三个 BPF 程序
+### 1.2 BPF 程序
 
-CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序：
+CubeVS 在宿主机网络边界上挂载四个协同工作的 BPF 程序（分布在三个 ELF 对象文件中）：
 
 | 程序 | 源文件 | 挂载点 | 方向 | 职责 |
 |------|--------|--------|------|------|
 | `from_cube` | `mvmtap.bpf.c` | 各 TAP 设备的 TC ingress | 沙箱 --> 宿主机 | 策略检查、DNS 拦截、SNAT、会话创建、ARP 代理 |
-| `from_world` | `nodenic.bpf.c` | 宿主机网卡的 TC ingress | 外部 --> 宿主机 | 反向 NAT、端口映射代理 |
+| `from_world` | `nodenic.bpf.c` | 宿主机网卡的 TC ingress（及 cube-router egress） | 外部 --> 宿主机 | 反向 NAT、端口映射代理 |
+| `from_lo` | `nodenic.bpf.c` | `lo` 的 TC egress | 宿主机本机 --> 沙箱 | 宿主机本机访问 `nodeIP:hostPort` 的端口映射 DNAT（跳过 `127.0.0.0/8` 源地址） |
 | `from_envoy` | `localgw.bpf.c` | cube-dev 的 TC egress | 宿主机 --> 沙箱 | 处理宿主机侧发往沙箱的流量：透明代理（CubeEgress）回包与宿主机就绪/存活探测 |
 
 ### 1.3 Go 控制面
@@ -250,11 +251,10 @@ DNS 拦截是逐沙箱按需启用的。`from_cube` 与 `from_world` 都用沙�
 
 ### 7.2 入站流程
 
-1. 外部客户端发送报文到 `node_ip:host_port`。
-2. `from_world` 查找 `remote_port_mapping[host_port]`。
-3. 若匹配，过滤器将目标改写为 `169.254.68.6:sandbox_listen_port` 并重定向到 TAP 设备。
-
-此路径不会在会话表中创建条目，使 Map 在长连接服务场景下保持精简。
+1. 外部客户端发送报文到 `node_ip:host_port`（进入主网卡 ingress 的 `from_world`），或宿主机本机进程发送报文到 `node_ip:host_port`（进入 `lo` egress 的 `from_lo`）。
+2. `from_world` / `from_lo` 查找 `remote_port_mapping[host_port]`。
+3. 若匹配，`tcp_nat_proxy()` 在 `egress_sessions` 中记录 `PORT_MAPPING_PACKET` 会话（记录沙箱代际以支持回滚检测，并对 `lo` 来源记录 `node_ifindex = LO_IFINDEX`），将目标改写为 `169.254.68.6:sandbox_listen_port` 并重定向到 TAP 设备。
+4. 沙箱回包在 `from_cube` 中命中 `local_port_mapping`：若 `sess->node_ifindex == LO_IFINDEX`，清零二层 MAC 并重定向到 `lo` ingress（`BPF_F_INGRESS`）；否则按对端地址发往主网卡（同机 hairpin 环回 ingress，外部客户端出物理网卡）。
 
 ### 7.3 管理
 
@@ -272,12 +272,12 @@ Go API 提供了 `AddPortMapping()`、`DelPortMapping()`、`ListPortMapping()` �
 
 Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**仅使用** `20000`--`29999`。产品创建路径通过 `exposedPorts` 声明容器端口，并始终请求自动分配宿主端口（`HostPort=0`），用户无法指定具体 host port。运行时再从该管理段中分配空闲端口，并在创建响应中返回映射结果。
 
-### 7.5 同机互访（hairpin）
+### 7.5 同机互访（本机 `lo` 与沙箱 hairpin）
 
-端口映射的 DNAT 只挂在宿主机主网卡的 ingress 上（`from_world` 仅当报文来自主网卡时才查 `remote_port_mapping`），因此它天然只覆盖宿主机外部的客户端。同机沙箱之间的访问有两条路径：
+所有调用方——跨节点客户端、同节点沙箱以及宿主机本机进程（包括同机 CubeProxy）——均统一访问 `nodeIP:hostPort`：
 
-- **推荐：直连**。同机调用方使用 `对端沙箱IP:容器端口`，经 cube-dev egress 的 `from_envoy` 直达。CubeProxy 与 CubeMaster 的端口映射端点接口都对同机调用方做了这种特判。
-- **hairpin：同机访问 `nodeIP:hostPort`**。适用于不便区分同机/跨机的客户端。数据面在 `from_cube` 中识别目的为 `nodenic_ip` 且 `remote_port_mapping[dport]` 命中的 TCP 报文，先按普通出口流程做 SNAT（源改写为 `snat_ip:临时端口`，照常经过 `classify_egress_flow` 策略检查），再环回进主网卡 ingress（`BPF_F_INGRESS`）交给 `from_world` 完成 DNAT。回包在 `from_cube` 的 `local_port_mapping` 快路径中按"对端地址是否为本机 SNAT 地址（`nodenic_ip` 或 `snat_iplist` 中的地址）"分流：本机回包环回主网卡 ingress 走 `tcp_nat_session` 反向 NAT，外部回包照旧出物理网卡。整条路径不依赖交换机 hairpin。
+- **宿主机本机调用方（`lo` egress 的 `from_lo`）**。宿主机进程拨号 `nodeIP:hostPort` 时内核路由走 `lo`。`from_lo` 拦截目的为 `nodenic_ip` 的 TCP 报文（跳过显式绑定 `127.0.0.0/8` 源地址的流，避免沙箱把源地址视为本地回环），查 `remote_port_mapping[dport]`，创建 `node_ifindex = LO_IFINDEX (1)` 的 `port_mapping` 会话并直接 DNAT 进目标 TAP。回包在 `from_cube` 中识别 `sess->node_ifindex == LO_IFINDEX` 后清零二层 MAC 并重定向回 `lo` ingress（`BPF_F_INGRESS`）。由于 `dev_forward_skb()` 会清除 `skb_dst`，`cubevs.Init()` 在挂载 `from_lo` 前先开启 `net.ipv4.conf.lo.accept_local = 1`，确保回包与回滚 RST 通过 `__fib_validate_source()` 校验。
+- **同节点沙箱（hairpin）**。数据面在 `from_cube` 中识别目的为 `nodenic_ip` 且 `remote_port_mapping[dport]` 命中的 TCP 报文，先按普通出口流程做 SNAT（源改写为 `snat_ip:临时端口`，照常经过 `classify_egress_flow` 策略检查），再环回进主网卡 ingress（`BPF_F_INGRESS`）交给 `from_world` 完成 DNAT。回包在 `from_cube` 的 `local_port_mapping` 快路径中按“对端地址是否为本机 SNAT 地址（`nodenic_ip` 或 `snat_iplist` 中的地址）”分流：本机回包环回主网卡 ingress 走 `tcp_nat_session` 反向 NAT，外部回包照旧出物理网卡。整条路径不依赖交换机 hairpin。
 
 使用 hairpin 的注意点：
 
@@ -304,7 +304,7 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 
 ## 9. 初始化
 
-`cubevs.Init()` 在 Cubelet 内嵌网络运行时启动时调用一次（网络插件 / `NetworkController` 初始化阶段）。在加载之前，先将宿主机相关的常量（沙箱 IP 与网关 IP，cube-dev 接口索引/IP/MAC，宿主机网卡接口索引/IP/MAC，下一跳网关 MAC）注入到 BPF 字节码中，然后将三个 BPF 程序及其 Map 加载并固定到 `/sys/fs/bpf/` 下。随后挂载共享 TC 过滤器：`from_envoy` 挂到 cube-dev 的 egress，`from_world` 挂到宿主机网卡的 ingress。每 TAP 的 `from_cube` 过滤器在稍后随沙箱的创建逐个挂载（见 §8）。
+`cubevs.Init()` 在 Cubelet 内嵌网络运行时启动时调用一次（网络插件 / `NetworkController` 初始化阶段）。在加载之前，先将宿主机相关的常量（沙箱 IP 与网关 IP，cube-dev 接口索引/IP/MAC，宿主机网卡接口索引/IP/MAC，下一跳网关 MAC）注入到 BPF 字节码中，然后将 BPF 程序（`from_envoy`、`from_cube`、`from_world`、`from_lo`）及其 Map 加载并固定到 `/sys/fs/bpf/` 下。随后开启 `/proc/sys/net/ipv4/conf/lo/accept_local = 1` 并挂载共享 TC 过滤器：`from_envoy` 挂到 cube-dev 的 egress，`from_world` 挂到宿主机网卡的 ingress（启用时同步挂到 cube-router 的 egress），`from_lo` 挂到 `lo` 的 egress。每 TAP 的 `from_cube` 过滤器在稍后随沙箱的创建逐个挂载（见 §8）。
 
 ---
 
@@ -325,6 +325,7 @@ graph TB
     subgraph "宿主机"
         EG["CubeEgress 代理 /<br/>宿主机探测"]
         CD["cube-dev<br/>(from_envoy)"]
+        LO["lo<br/>(from_lo)"]
         NIC["宿主机网卡<br/>(from_world)"]
     end
 
@@ -342,6 +343,8 @@ graph TB
 
     EG --> CD
     CD --> T1 & T2 & T3
+    LO -->|本机端口映射 DNAT| T1 & T2 & T3
+    T1 & T2 & T3 -->|lo ingress 回包| LO
     T1 --> S1
     T2 --> S2
     T3 --> S3
