@@ -19,6 +19,8 @@ import { Filesystem } from "./filesystem.js";
 import { Execution, SnapshotInfo } from "./models.js";
 import {
   normalizeRulesArg,
+  credentialPolicy,
+  type Credentials,
   serializeRule,
   validateAllowOutDomainsRequireDenyAll,
   type NetworkRules,
@@ -78,6 +80,7 @@ export interface NetworkOptions {
   /** Host authority forwarded to user services. `${PORT}` expands per request. */
   maskRequestHost?: string;
   rules?: NetworkRules;
+  credentials?: Credentials;
 }
 
 /** Sandbox auto-resume lifecycle, mirroring the e2b SDK's ``lifecycle``. */
@@ -110,6 +113,7 @@ export interface CreateOptions {
   templateId?: string;
   timeout?: number;
   envVars?: Record<string, string>;
+  envs?: Record<string, string>;
   metadata?: Record<string, string>;
   allowInternetAccess?: boolean;
   network?: NetworkOptions;
@@ -531,8 +535,12 @@ export class Sandbox {
     if (options.timeout !== undefined) {
       payload.timeout = options.timeout;
     }
-    if (options.envVars) {
-      payload.envVars = options.envVars;
+    if (options.envVars && options.envs && (Object.keys(options.envVars).length !== Object.keys(options.envs).length ||
+        Object.entries(options.envVars).some(([k,v]) => options.envs![k] !== v))) {
+      throw new Error("envVars and envs must match when both are provided");
+    }
+    if (options.envVars || options.envs) {
+      payload.envVars = options.envVars ?? options.envs;
     }
     if (options.metadata) {
       payload.metadata = options.metadata;
@@ -540,8 +548,10 @@ export class Sandbox {
     if (options.allowInternetAccess === false) {
       payload.allow_internet_access = false;
     }
+    const bindings = credentialPolicy(options.network ?? {});
     if (options.network) {
-      const wire = buildNetworkPayload(options.network, options.allowInternetAccess === false);
+      const wire = buildNetworkPayload({ ...options.network, rules: bindings.rules }, options.allowInternetAccess === false);
+      if (bindings.credentials.length) wire.credentials = bindings.credentials;
       if (Object.keys(wire).length > 0) {
         payload.network = wire;
       }
@@ -1099,10 +1109,12 @@ export class Sandbox {
    */
   async updateNetwork(network: UpdateNetworkOptions = {}): Promise<void> {
     const { allowInternetAccess, ...policy } = network;
+    const bindings = credentialPolicy(policy);
     const payload: Record<string, unknown> = buildNetworkPayload(
-      policy,
+      { ...policy, rules: bindings.rules },
       allowInternetAccess === false,
     );
+    if (bindings.credentials.length) payload.credentials = bindings.credentials;
     if (allowInternetAccess !== undefined) {
       payload.allowInternetAccess = allowInternetAccess;
     }

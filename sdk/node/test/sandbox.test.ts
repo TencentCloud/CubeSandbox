@@ -257,6 +257,24 @@ describe("Sandbox.create", () => {
     sb.close();
   });
 
+  it("binds E2B-style credential transforms once per sandbox and rotates in place", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    const network = (value: string) => ({ rules: { "api.example.org": [{ transform: {
+      credentials: { TOKEN: { value, injectionLocation: { header: true } } },
+    } }] } });
+    const sb = await Sandbox.create({ envs: { LANG: "C" }, network: network("first"), config: makeConfig() });
+    const body = JSON.parse(requests[0].body.toString());
+    const [binding] = body.network.credentials;
+    expect(body.envVars).toEqual({ LANG: "C" });
+    expect(binding.placeholder).toBeUndefined();
+    expect(binding.allowed_hosts).toEqual(["api.example.org"]);
+    expect(binding.injection_location).toEqual({ header: true });
+    expect(body.network.rules[0].action).toEqual({ allow: true });
+    await sb.updateNetwork(network("second"));
+    expect(JSON.parse(requests[1].body.toString()).credentials).toEqual([{ ...binding, secret: "second" }]);
+    sb.close();
+  });
+
   it("serializes typed L7 rules under network.rules", async () => {
     setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
     const sb = await Sandbox.create({
