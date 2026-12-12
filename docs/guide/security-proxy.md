@@ -1,5 +1,13 @@
 # Egress Proxy (Filtering & Secrets)
 
+For CLI/SDK tools that require an environment variable at startup, see the
+[optional session broker](https://github.com/TencentCloud/CubeSandbox/tree/master/CubeEgress/broker).
+The trusted Python runner issues random placeholders, not API keys. After a
+network allow, the broker checks each credential's host and header/body scope.
+Only HTTPS on port 443 is eligible. The broker also supports Git Smart HTTP
+and per-session quotas. Deploy the private socket and configure KMS on the
+node before using the runner. The static rules below require no broker.
+
 Cube Sandbox includes a per-host transparent egress proxy — **CubeEgress** —
 that intercepts every outbound HTTP/HTTPS request a sandbox makes,
 matches it against operator-supplied L7 rules, and either lets it
