@@ -60,10 +60,11 @@ const buildStepCacheInterval = time.Second
 
 // pullProgressHeartbeatInterval is how often a long pull also refreshes the
 // job row's updated_at in the DB, not just the Redis live snapshot. Without
-// this, a pull that runs longer than the reconciler's staleAfter (2h) leaves
-// updated_at untouched and a HEALTHY build gets swept as FAILED mid-pull --
-// after which the eventual BUILT callback flips FAILED back to BUILT. The
-// interval must be comfortably below staleAfter.
+// this, a pull that runs longer than the reconciler's staleAfter (30m for
+// PULLING, 1h for other phases) leaves updated_at untouched and a HEALTHY
+// build gets swept as FAILED mid-pull -- after which the eventual BUILT
+// callback flips FAILED back to BUILT. The interval must be comfortably below
+// staleAfter.
 const pullProgressHeartbeatInterval = 60 * time.Second
 
 func newPullProgressSink(ctx context.Context, jobID string) *pullProgressSink {
@@ -195,7 +196,11 @@ func (s *pullProgressSink) flushProgress(p image.PullProgress) {
 	if s.reporter == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pullProgressFlushTimeout)
+	parent := s.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, pullProgressFlushTimeout)
 	defer cancel()
 	values := map[string]any{
 		"pull_total_bytes":      p.TotalBytes,

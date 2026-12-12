@@ -200,12 +200,15 @@ progress reports stopped arriving and marks them FAILED.
 
 ### 7.3 Abandoned builds
 
-A TC restart abandons in-memory build state. The reconciler sweeps jobs stuck
-in RUNNING beyond the staleness threshold (default cadence 10 minutes,
-configurable via `CUBE_TEMPLATE_CENTER_RECONCILE_*`) and fails them; the
-client must retry (redo reuses a READY artifact when one exists, §3.4). This
-is mandatory, not optional: without it a crashed build would wedge the
-template forever behind invariant I1 (§3.6).
+On a graceful TC shutdown (`SIGTERM`), in-flight builds are canceled and
+best-effort report `FAILED` to CubeMaster on a detached context (bounded by a
+10s grace window) so the job exits `RUNNING` immediately. An abrupt crash
+(`SIGKILL`/OOM) or a dropped callback still abandons in-memory build state; the
+reconciler sweeps jobs stuck in `RUNNING` beyond the staleness threshold
+(default cadence 10 minutes, configurable via `CUBE_TEMPLATE_CENTER_RECONCILE_*`)
+and fails them so the client can retry (redo reuses a READY artifact when one
+exists, §3.4). This is mandatory, not optional: without it a crashed build would
+wedge the template forever behind invariant I1 (§3.6).
 
 ## 8. Health and readiness
 
