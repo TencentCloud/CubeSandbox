@@ -63,9 +63,9 @@ clears it.
 
 `t_cube_template_image_job.status`: PENDING → RUNNING → BUILT | FAILED.
 Phase (`phase`) tracks the pipeline step (`PULLING` / `UNPACKING` /
-`BUILDING_EXT4` / `DISTRIBUTING` / `CREATING_TEMPLATE` / `READY`). BUILT is
-terminal for the build itself; the resume pipeline (§3.5) then registers the
-artifact and distributes it.
+`BUILDING_EXT4` / `REGISTERING` / `DISTRIBUTING` / `CREATING_TEMPLATE` /
+`READY`). `BUILT` means TC has finished the build. CubeMaster then registers
+and distributes the artifact (§3.5).
 
 ### 3.3 Error mapping
 
@@ -91,8 +91,8 @@ row. Distribution resolving zero target nodes fails the job with
 
 ### 3.6 Job idempotency
 
-Invariant **I1**: at most one active (PENDING/RUNNING) job exists per template
-spec. The first-create job JSON and a REDO job's RequestJSON are written in
+Invariant **I1** allows one active job (`PENDING`, `RUNNING` or `BUILT`) per
+template ID. The first-create job JSON and a REDO job's RequestJSON are written in
 the same DB transaction as the state flip, so a crash cannot leave a row that
 disagrees with its payload. COMMIT / SNAPSHOT_* / LEGACY jobs are excluded
 from the from-image idempotency window.
@@ -206,6 +206,20 @@ configurable via `CUBE_TEMPLATE_CENTER_RECONCILE_*`) and fails them; the
 client must retry (redo reuses a READY artifact when one exists, §3.4). This
 is mandatory, not optional: without it a crashed build would wedge the
 template forever behind invariant I1 (§3.6).
+
+### 7.4 Deferred artifact registration
+
+CubeMaster scans `BUILT` jobs every five minutes. Ordinary jobs become eligible
+for replay after 15 minutes without an update by default. When registration
+returns a retryable error, CubeMaster keeps the build report and sets the phase
+to `REGISTERING`. These jobs become eligible after one minute without an update,
+or sooner if `CUBE_MASTER_BUILT_STALE_AFTER` is shorter. Each deferral restarts
+the wait. The sweep processes the oldest updates first, up to 100 jobs per pass.
+
+An artifact in `CLEANUP_PENDING` or `DELETING` still holds its fingerprint.
+CubeMaster can reuse it if it returns to `READY`, or register the reported
+artifact once cleanup frees the fingerprint. Cleanup and the sweep schedule
+both affect when distribution can start.
 
 ## 8. Health and readiness
 

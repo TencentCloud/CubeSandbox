@@ -26,10 +26,9 @@ import (
 // Why this reconciler exists
 //
 // A remote-mode job goes PENDING -> RUNNING -> BUILT -> (resume) -> READY.
-// BUILT means CubeTemplateCenter finished the ext4 and CubeMaster's callback
-// handler kicked off ResumeTemplateImageJobAfterRemoteBuild in a goroutine.
-// That goroutine is in-memory state, so it is lost whenever CubeMaster
-// restarts.
+// CubeMaster persists TC's BUILT report before registering the artifact.
+// A restart can interrupt that handoff. Registration can also be deferred
+// while an older artifact holds the fingerprint, outlasting TC's retries.
 //
 // Without a sweep the job would sit at BUILT forever: no timeout, no error,
 // and a client polling for READY/FAILED would poll indefinitely. This
@@ -56,19 +55,13 @@ import (
 //     recovers.
 
 const (
-	// Timings deliberately REUSE CubeMaster's existing reconcile constants
-	// instead of introducing a third set of thresholds. Keeping one source of
-	// truth per concept avoids the situation where the same kind of sweep runs
-	// on three different cadences and nobody knows which one applies.
-	//
-	// imageJobReconcileInterval: same cadence as the snapshot reconciler.
+	// Ordinary BUILT jobs use the snapshot sweep cadence and operation timeout
+	// to give a live callback time to finish the handoff.
 	imageJobReconcileInterval = snapshotReconcilerInterval
-	// builtStaleAfter: an abandoned resume is just a stalled async operation,
-	// so it reuses the operation timeout the snapshot reconciler already uses.
-	// It only has to be comfortably longer than a normal resume (seconds to a
-	// couple of minutes, dominated by artifact distribution) so the sweep never
-	// races a live one.
-	builtStaleAfter = snapshotOperationTimeout
+	builtStaleAfter           = snapshotOperationTimeout
+	// An explicitly deferred registration has no live distribution to race.
+	// Allow a quiet period between attempts, including TC's callback retries.
+	deferredRegistrationRetryAfter = time.Minute
 	// imageJobReconcileBatch matches artifactGCMaxPerPass: same reasoning, keep
 	// one pass from holding the advisory lock for an unbounded time.
 	imageJobReconcileBatch = artifactGCMaxPerPass
@@ -212,20 +205,28 @@ type stuckImageJob struct {
 	UpdatedAt  time.Time `gorm:"column:updated_at"`
 }
 
-// resumeStuckBuiltJobs replays the post-build pipeline for jobs abandoned at
-// BUILT, and fails the ones that cannot be replayed.
-func resumeStuckBuiltJobs(ctx context.Context) error {
-	threshold := builtStaleThreshold()
-	cutoff := time.Now().Add(-threshold)
+// The ordinary cutoff applies to every BUILT job, including when configured
+// shorter than the retry delay. Only deferred registrations get a second cutoff.
+func listBuiltJobsForReplay(ctx context.Context, now time.Time) ([]stuckImageJob, error) {
+	cutoff := now.Add(-builtStaleThreshold())
+	retryCutoff := now.Add(-deferredRegistrationRetryAfter)
 
 	var jobs []stuckImageJob
-	if err := store.db.WithContext(ctx).
+	err := store.db.WithContext(ctx).
 		Table(constants.TemplateImageJobTableName).
 		Select("job_id, template_id, status, phase, result_json, updated_at").
-		Where("status = ?", JobStatusBuilt).
-		Where("updated_at < ?", cutoff).
+		Where("status = ? AND deleted_at IS NULL", JobStatusBuilt).
+		Where("updated_at < ? OR (phase = ? AND updated_at < ?)", cutoff, JobPhaseRegistering, retryCutoff).
+		Order("updated_at ASC, id ASC").
 		Limit(imageJobReconcileBatch).
-		Find(&jobs).Error; err != nil {
+		Find(&jobs).Error
+	return jobs, err
+}
+
+// resumeStuckBuiltJobs replays interrupted builds and deferred registrations.
+func resumeStuckBuiltJobs(ctx context.Context) error {
+	jobs, err := listBuiltJobsForReplay(ctx, time.Now())
+	if err != nil {
 		return fmt.Errorf("scan BUILT jobs: %w", err)
 	}
 	if len(jobs) == 0 {
@@ -233,7 +234,7 @@ func resumeStuckBuiltJobs(ctx context.Context) error {
 	}
 
 	logger := log.G(ctx).WithFields(map[string]any{"component": "image_job_reconcile"})
-	logger.Warnf("found %d job(s) stuck at BUILT for over %s; replaying the post-build pipeline", len(jobs), threshold)
+	logger.Infof("replaying %d stale or deferred BUILT job(s)", len(jobs))
 
 	for _, job := range jobs {
 		jobCtx, span := telemetry.Start(ctx, telemetry.SpanTemplateImageReconcile,
@@ -249,7 +250,7 @@ func resumeStuckBuiltJobs(ctx context.Context) error {
 				"build finished but the post-build step was lost (likely a CubeMaster restart) "+
 					"and cannot be replayed: %v. retry the build", err)
 			logger.Errorf("job %s: %s", job.JobID, msg)
-			if updErr := updateTemplateImageJob(ctx, job.JobID, map[string]any{
+			if _, updErr := updateTemplateImageJobIfBuilt(ctx, job.JobID, map[string]any{
 				"status":        JobStatusFailed,
 				"progress":      100,
 				"error_message": msg,
@@ -262,9 +263,9 @@ func resumeStuckBuiltJobs(ctx context.Context) error {
 
 		logger.Warnf("job %s: replaying post-build pipeline (artifact %s)", job.JobID, result.ArtifactID)
 		if err := ResumeTemplateImageJobAfterRemoteBuild(jobCtx, job.JobID, result); err != nil {
-			// ResumeTemplateImageJobAfterRemoteBuild already wrote the failure
-			// into the job row, so the client always has a concrete reason.
-			logger.Errorf("job %s: replay failed: %v", job.JobID, err)
+			if !errors.Is(err, errArtifactRegisterRetryable) {
+				logger.Errorf("job %s: replay failed: %v", job.JobID, err)
+			}
 			telemetry.End(span, err)
 			continue
 		}

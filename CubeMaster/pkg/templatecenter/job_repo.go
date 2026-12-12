@@ -338,8 +338,14 @@ func ApplyTemplateImageJobBuiltReport(ctx context.Context, jobID string, values 
 // allowed to advance a registered BUILT job. The status CAS makes the claim
 // safe across CubeMaster processes as well as concurrent callback handlers.
 func claimTemplateImageJobDistribution(ctx context.Context, jobID string, values map[string]any) (bool, error) {
+	return updateTemplateImageJobIfBuilt(ctx, jobID, values)
+}
+
+// updateTemplateImageJobIfBuilt guards deferrals and failures with the same
+// status check as the distribution claim. A concurrent transition wins.
+func updateTemplateImageJobIfBuilt(ctx context.Context, jobID string, values map[string]any) (bool, error) {
 	values["updated_at"] = time.Now()
-	tx := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+	tx := store.db.WithContext(ctx).Model(&models.TemplateImageJob{}).
 		Where("job_id = ? AND status = ?", jobID, JobStatusBuilt).
 		Updates(values)
 	if tx.Error != nil {
