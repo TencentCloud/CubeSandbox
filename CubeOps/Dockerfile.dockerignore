@@ -16,3 +16,5 @@
 !pkgs/cubedb/**
 !pkgs/redisx
 !pkgs/redisx/**
+!pkgs/internalauth
+!pkgs/internalauth/**

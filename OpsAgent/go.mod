@@ -5,6 +5,7 @@ go 1.25.7
 require (
 	github.com/goccy/go-yaml v1.19.2
 	github.com/tencentcloud/CubeSandbox/pkgs/CubeLog v0.1.1-0.20260113105508-a996703fa42f
+	github.com/tencentcloud/CubeSandbox/pkgs/internalauth v0.0.0
 )
 
 require (
@@ -14,3 +15,5 @@ require (
 )
 
 replace github.com/tencentcloud/CubeSandbox/pkgs/CubeLog => ../pkgs/CubeLog
+
+replace github.com/tencentcloud/CubeSandbox/pkgs/internalauth => ../pkgs/internalauth

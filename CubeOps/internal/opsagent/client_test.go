@@ -5,6 +5,7 @@ package opsagent
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,29 +14,33 @@ import (
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
-func TestPushQuotaAppliesResponse(t *testing.T) {
+func TestPushQuotaSendsBearerToken(t *testing.T) {
+	t.Setenv(internalauth.EnvNodeToken, "agent-tok-1,agent-tok-old")
+
+	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"applied":true}`))
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewEncoder(w).Encode(model.OpsAgentPushResponse{Applied: true})
 	}))
 	defer srv.Close()
 
-	// Reuse the server's port so the fixed hostIP:port URL hits it.
-	_, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	host, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
 	if err != nil {
-		t.Fatalf("split addr: %v", err)
+		t.Fatal(err)
 	}
-	c := New(0, time.Second)
-	c.port, _ = strconv.Atoi(portStr)
+	port, _ := strconv.Atoi(portStr)
 
-	req := model.OpsAgentPushRequest{Spec: &model.QuotaSpec{MCpuLimit: 1}}
-	applied, err := c.PushQuota(context.Background(), "127.0.0.1", req)
+	applied, err := New(port, 2*time.Second).PushQuota(context.Background(), host, model.OpsAgentPushRequest{})
 	if err != nil {
-		t.Fatalf("push: %v", err)
+		t.Fatalf("PushQuota error: %v", err)
 	}
 	if !applied {
-		t.Fatal("applied = false, want true")
+		t.Fatal("expected applied=true")
+	}
+	if gotAuth != "Bearer agent-tok-1" {
+		t.Fatalf("Authorization = %q, want Bearer agent-tok-1", gotAuth)
 	}
 }

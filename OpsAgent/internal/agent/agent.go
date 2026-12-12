@@ -13,6 +13,7 @@ import (
 	"time"
 
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 
 	"github.com/tencentcloud/CubeSandbox/OpsAgent/internal/config"
 	"github.com/tencentcloud/CubeSandbox/OpsAgent/internal/version"
@@ -30,20 +31,23 @@ func New(cfg *config.Config, domains ...tasks.TaskDomain) *Agent {
 	return &Agent{cfg: cfg, domains: domains}
 }
 
-// Run serves until ctx is cancelled.
-func (a *Agent) Run(ctx context.Context) error {
+func (a *Agent) handler(v *internalauth.Verifier) http.Handler {
 	mux := http.NewServeMux()
-
-	status := func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "version": version.Version})
-	}
-	mux.HandleFunc("GET /health", status)
-
+	})
 	for _, d := range a.domains {
 		for pattern, h := range d.Routes() {
 			mux.HandleFunc(pattern, h)
 		}
+	}
+	return internalauth.HTTPMiddleware(v, "/health")(mux)
+}
+
+// Run serves until ctx is cancelled.
+func (a *Agent) Run(ctx context.Context) error {
+	for _, d := range a.domains {
 		go func(d tasks.TaskDomain) {
 			ticker := time.NewTicker(a.cfg.ReconcileInterval)
 			defer ticker.Stop()
@@ -61,7 +65,7 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	srv := &http.Server{
 		Addr:              a.cfg.ListenAddr,
-		Handler:           mux,
+		Handler:           a.handler(internalauth.FromEnv(internalauth.EnvNodeToken)),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,

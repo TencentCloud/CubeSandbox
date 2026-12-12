@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
+	"github.com/tencentcloud/CubeSandbox/pkgs/internalauth"
 )
 
 // Client pushes quota specs to ops-agent instances.
@@ -48,6 +49,7 @@ func (c *Client) PushQuota(ctx context.Context, hostIP string, req model.OpsAgen
 		return false, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	internalauth.SetBearer(httpReq, internalauth.TokenFromEnv(internalauth.EnvNodeToken))
 
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
