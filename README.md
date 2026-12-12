@@ -480,6 +480,7 @@ We welcome contributions of all kinds—whether it's a bug report, feature sugge
 | **E2B API Compatibility** | Close remaining gaps with the E2B specification for full drop-in compatibility |
 | **GPU Sandboxes** | Attach host GPUs to sandboxes so Agent and inference workloads can run CUDA inside the isolated VM, with GPU-aware scheduling |
 | **Automated Failover & Live Rebalancing** | Build on operator-initiated node evacuation to support automatic fault detection, affinity/anti-affinity policies, and live cluster rebalancing |
+| **Agent Security & Observability** | Build infrastructure for fine-grained behavioral auditing, runtime observability, and human-in-the-loop controls (approval gates, live takeover, fast rollback) for long-running Agents |
 
 ## Contributors
 
