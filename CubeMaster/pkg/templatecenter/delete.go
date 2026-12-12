@@ -233,6 +233,9 @@ func deleteTemplateWithTargets(ctx context.Context, templateID string, targets *
 	if err := runTemplateJobCleanup(ctx, templateID); err != nil {
 		return err
 	}
+
+	// Publish template deleted event after successful cleanup.
+	PublishTemplateDeleted(ctx, templateID, targets.InstanceType)
 	return nil
 }
 
@@ -255,12 +258,22 @@ func failActiveTemplateWork(ctx context.Context, templateID string, targets *tem
 		}
 		log.G(ctx).Warnf("force delete: marking active template job %s (status=%s phase=%s) as %s",
 			job.JobID, job.Status, job.Phase, JobStatusFailed)
-		if err := updateTemplateImageJob(ctx, job.JobID, map[string]any{
-			"status":        JobStatusFailed,
+		failed, err := failTemplateImageJobIfActive(ctx, job.JobID, map[string]any{
 			"progress":      100,
 			"error_message": forcedDeleteJobError,
-		}); err != nil {
+		})
+		if err != nil {
 			errs = errors.Join(errs, fmt.Errorf("fail active job %s: %w", job.JobID, err))
+			continue
+		}
+		// A job that reached READY while this delete was cleaning up was not
+		// active anymore: a conditional write skipped it, and it has nothing to
+		// announce. For the ones this call did fail, build.failed is published
+		// only if a start was actually announced, and the job row records that
+		// fact — deriving it from the artifact state at this moment would answer
+		// a question about the past with a value that has since changed.
+		if failed && job.AnnouncedStarted {
+			PublishTemplateBuildFailedForJob(ctx, job.JobID)
 		}
 	}
 	if targets.hasActiveDefinitionBuild() {

@@ -27,7 +27,7 @@ Receiver tests cover bounded records/concurrency, raw body and headers, 503,
 disconnect, retry identity and actual rejection policies. Resource tests cover
 path/symlink escape, exact labels, units and executable ownership. The small Unix
 RPC fixture tests native forwarding and local snapshot rejection. None of these
-is a six-event platform run; collection is only discovery.
+is a lifecycle platform run; collection is only discovery.
 
 Use the repository's existing Go toolchain or builder, from `CubeMaster`:
 
@@ -74,7 +74,7 @@ finally path restores configuration and receiver mode. HTTP counters belong only
 to HTTP; terminal counters require successful store Complete. Budget exhaustion
 may leave cancellation unconfirmed, with memory Close reporting actual discards.
 
-## Real six-event run
+## Real lifecycle run
 
 Reuse a healthy Master/Cubelet/API deployment and a real READY template. The
 runner does not provision a platform, change mounts or repair storage. Copy and
