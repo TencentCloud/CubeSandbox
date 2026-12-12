@@ -171,10 +171,16 @@ func (p *cubestorPublisher) UploadStatus(ctx context.Context, snapshotID string)
 		// No publish in this process: either it already finished (a previous
 		// Cubelet) or the row predates asynchronous publishing. Verify against
 		// the shared image rather than guessing.
-		ready, err := p.alreadyPublished(ctx, id)
+		names, err := cubestorPackageObjectNames(ctx, id)
+		if err != nil {
+			return &cow.RemoteStatus{SnapshotID: id, State: cow.RemoteStateFailed, Message: err.Error()}, nil
+		}
+		ready, err := p.alreadyPublished(ctx, id, names)
 		switch {
 		case err != nil:
-			return &cow.RemoteStatus{SnapshotID: id, State: cow.RemoteStateFailed, Message: err.Error()}, nil
+			// A failed probe says nothing about the publish. Let Master
+			// poll again without marking it failed or starting another sync.
+			return nil, err
 		case ready:
 			return &cow.RemoteStatus{SnapshotID: id, State: cow.RemoteStateReady, Message: "all volumes present in shared image"}, nil
 		default:
@@ -219,14 +225,7 @@ func (p *cubestorPublisher) UploadStatus(ctx context.Context, snapshotID string)
 // volume's `FULL` flag and then the published metadata marker verifies both
 // version-1 snapshots (which write `.metadata-published`) and version-0
 // shared-direct templates.
-func (p *cubestorPublisher) alreadyPublished(ctx context.Context, snapshotID string) (bool, error) {
-	names, err := cubestorPackageObjectNames(ctx, snapshotID)
-	if err != nil {
-		return false, err
-	}
-	if len(names) == 0 {
-		return false, nil
-	}
+func (p *cubestorPublisher) alreadyPublished(ctx context.Context, snapshotID string, names []string) (bool, error) {
 	for _, name := range names {
 		full, err := p.store.isSharedVolumeFull(ctx, name)
 		if err != nil {

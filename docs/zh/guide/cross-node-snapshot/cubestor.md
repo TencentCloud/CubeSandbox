@@ -448,6 +448,8 @@ sudo /usr/local/services/cubetoolbox/scripts/systemd/cubestor-mount.sh cleanup-s
 - 检查共享层挂载状态（`findmnt /data/cubelet/storage/cubestor/share`）与对象存储带宽/连通性；
 - 检查是否配置了过低的 `CUBE_CUBESTOR_SYNC_BANDWIDTH` / `CUBE_CUBESTOR_SYNC_IOPS` 限速。
 
+Cubelet 重启后，如果核验共享层镜像时超时，`remote_status` 会保持 `inprogress`，等待后续检查。仅凭这次超时，系统不会将快照标记为 `failed`，也不会再次执行 `cubestorcli sync`。
+
 ### 模板/快照远端只有 2 MiB
 
 本地 overlay 未发布：`cubestorcli sync` 未在提交或关闭时执行成功。检查 `remote_status` 与 Cubelet 日志中 `cubestor publish` 的结果，并核对共享层镜像文件大小是否与本地一致。

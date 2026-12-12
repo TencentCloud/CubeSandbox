@@ -432,6 +432,8 @@ After a snapshot or pause is created, Cubelet runs `cubestorcli sync` in the bac
 - the shared tier mount state (`findmnt /data/cubelet/storage/cubestor/share`) and object store bandwidth/connectivity;
 - whether `CUBE_CUBESTOR_SYNC_BANDWIDTH` / `CUBE_CUBESTOR_SYNC_IOPS` throttling is set too low.
 
+If a shared image check times out after Cubelet restarts, `remote_status` remains `inprogress` pending a later check. The timeout alone does not mark the snapshot `failed` or trigger another `cubestorcli sync`.
+
 ### The remote template/snapshot is only 2 MiB
 
 The local overlay was never published: `cubestorcli sync` did not complete successfully at commit or close. Check `remote_status` and the `cubestor publish` result in the Cubelet log, and compare the shared tier image size with the local one.
