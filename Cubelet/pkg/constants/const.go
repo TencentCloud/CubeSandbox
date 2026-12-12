@@ -263,6 +263,18 @@ const (
 	MasterAnnotationRootfsArtifactSHA256    = "cube.master.rootfs.artifact.sha256"
 	MasterAnnotationRootfsArtifactSizeBytes = "cube.master.rootfs.artifact.size_bytes"
 	MasterAnnotationWritableLayerSize       = "cube.master.rootfs.writable_layer_size"
+	// MasterAnnotationRootfsFormat is "erofs" for a layered EROFS artifact;
+	// absent or "ext4" for an ext4 image. An EROFS image spec carries no
+	// sha256 or direct_url annotation: its rootfs is prepared from the
+	// manifest, never through the ext4 download.
+	MasterAnnotationRootfsFormat = "cube.master.rootfs.format"
+	// MasterAnnotationRootfsManifestURL is the CubeMaster address of an EROFS
+	// artifact's rootfs manifest; object URLs derive from it
+	// (rootfsmanifest.ObjectURL).
+	MasterAnnotationRootfsManifestURL = "cube.master.rootfs.manifest.url"
+	// MasterAnnotationRootfsManifestDigest is the digest of the canonical
+	// rootfs manifest the node must find at the manifest URL.
+	MasterAnnotationRootfsManifestDigest    = "cube.master.rootfs.manifest.digest"
 	MasterAnnotationTemplateSpecFingerprint = "cube.master.template.spec_fingerprint"
 	MasterAnnotationInjectEnvd              = "cube.master.inject_envd"
 	MasterAnnotationComponentEnvdVersion    = "cube.master.components.envd.version"

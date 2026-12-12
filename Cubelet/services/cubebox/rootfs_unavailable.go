@@ -27,9 +27,9 @@ func reportsPluginVolumeAttach(req *cubebox.RunCubeSandboxRequest) bool {
 	return req.GetAnnotations()[cubebox.AnnotationPluginVolumeSources] != "" || resumeFromPauseSandboxID(req) != ""
 }
 
-// ensureRootfsBeforeVolumeAttach prepares every ext4 rootfs of a Create that
-// carries a plugin volume reservation, before the create flow can attach a
-// volume.
+// ensureRootfsBeforeVolumeAttach prepares every pmem template rootfs (ext4,
+// or layered EROFS when the image spec says so) of a Create that carries a
+// plugin volume reservation, before the create flow can attach a volume.
 //
 // The flow runs images and storage in parallel. A rootfs failure there can
 // cancel a volume attach half way, and Master then cannot tell whether the

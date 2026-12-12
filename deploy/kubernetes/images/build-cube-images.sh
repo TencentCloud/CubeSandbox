@@ -535,7 +535,7 @@ ensure_source_tree() {
   fi
   if should_build cubelet; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet CubeNet ${CUBELOG_SRC} cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3"
-    for module in pkgs/proto pkgs/sandboxrestart pkgs/snapshotmode; do
+    for module in pkgs/proto pkgs/sandboxrestart pkgs/snapshotmode pkgs/rootfsmanifest; do
       if [[ " ${SOURCE_EXPORT_SET} " != *" ${module} "* ]] && git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:${module}/go.mod" 2>/dev/null; then
         SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${module}"
       fi

@@ -44,12 +44,17 @@ func EnsurePmemFile(ctx context.Context, instanceType, imageRef string) error {
 	return ensureArtifactRuntimeFiles(ctx, instanceType, imageRef)
 }
 
-// EnsurePmemRootfs ensures the ext4 rootfs artifact exists locally. When this
+// EnsurePmemRootfs ensures the rootfs artifact exists locally. When this
 // node cannot obtain a missing artifact (transfer error, 5xx, digest mismatch,
 // disk full), the error carries ErrorCode_RootfsUnavailable (see
 // IsRootfsUnavailable): another node may still succeed, so the scheduler
 // should try one. A failure every node would hit (no source in the spec, the
 // source answers 404 or 410) and a caller that gave up stay plain errors.
+//
+// A spec whose format annotation is erofs is prepared from its rootfs
+// manifest (ensureEROFSRootfs) under the same image lock, and never through
+// the ext4 download. A spec without annotations, such as a node distribution
+// task, only accepts an image that is already in place.
 func EnsurePmemRootfs(ctx context.Context, instanceType, imageRef string) error {
 	if instanceType == "" || imageRef == "" {
 		return fmt.Errorf("instanceType or imageRef is empty")
@@ -70,12 +75,15 @@ func EnsurePmemRootfs(ctx context.Context, instanceType, imageRef string) error 
 	}
 	defer unlock()
 
+	spec := constants.GetImageSpec(ctx)
+	if isEROFSRootfs(spec) {
+		return ensureEROFSRootfs(ctx, instanceType, imagePath, spec)
+	}
 	exist, err := utils.FileExistAndValid(imagePath)
 	if err != nil {
 		log.G(ctx).Warnf("pmem file %s validation failed, try download: %v", imagePath, err)
 	}
 	if !exist {
-		spec := constants.GetImageSpec(ctx)
 		if spec == nil {
 			return fmt.Errorf("pmem file %s not exist", imagePath)
 		}
