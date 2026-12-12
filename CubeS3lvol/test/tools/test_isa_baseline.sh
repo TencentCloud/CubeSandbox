@@ -84,5 +84,31 @@ printf '#define RTE_COMPILE_TIME_CPUFLAGS RTE_CPUFLAG_AVX2,RTE_CPUFLAG_SSE4_2\n'
 s3lvol_verify_portable_isa "${tmp}/ok" "${tmp}/okflags.h" \
 	|| fail "AVX2-only compile-time flags must pass the ISA gate"
 
+got="$(S3LVOL_HOST_MACHINE=aarch64 "${SETUP}" --print-dpdkbuild-flags)"
+[[ "${got}" == "-Dplatform=generic" ]] \
+	|| fail "aarch64 default must build DPDK for the generic platform (got ${got})"
+
+got="$(S3LVOL_HOST_MACHINE=x86_64 "${SETUP}" --print-dpdkbuild-flags)"
+[[ "${got}" == "" ]] \
+	|| fail "x86_64 default must not add DPDK meson flags (got ${got})"
+
+got="$(DPDKBUILD_FLAGS= S3LVOL_HOST_MACHINE=aarch64 "${SETUP}" --print-dpdkbuild-flags)"
+[[ "${got}" == "" ]] \
+	|| fail "DPDKBUILD_FLAGS= (set, empty) must stay empty (got ${got})"
+
+got="$(DPDKBUILD_FLAGS='-Dplatform=native' S3LVOL_HOST_MACHINE=aarch64 \
+	"${SETUP}" --print-dpdkbuild-flags)"
+[[ "${got}" == "-Dplatform=native" ]] \
+	|| fail "an explicit DPDKBUILD_FLAGS must win over the default (got ${got})"
+
+a_stamp="$(S3LVOL_HOST_MACHINE=aarch64 "${SETUP}" --print-stamp spdk)"
+x_stamp="$(S3LVOL_HOST_MACHINE=x86_64 "${SETUP}" --print-stamp spdk)"
+a_generic_stamp="$(DPDKBUILD_FLAGS= S3LVOL_HOST_MACHINE=aarch64 \
+	"${SETUP}" --print-stamp spdk)"
+[[ "${a_stamp}" != "${x_stamp}" ]] \
+	|| fail "aarch64 and x86_64 stamps must differ while DPDK flags do"
+[[ "${a_stamp}" != "${a_generic_stamp}" ]] \
+	|| fail "changing DPDKBUILD_FLAGS must change the spdk stamp"
+
 echo "isa baseline tests OK"
-echo "result: 14 passed, 0 failed"
+echo "result: 20 passed, 0 failed"
