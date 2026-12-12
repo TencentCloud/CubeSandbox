@@ -117,7 +117,7 @@ TC 上报 `BUILT` / 构建完成后，CubeMaster 执行 resume：
 
 ### 3.7 Job 幂等
 
-不变量 **I1**：同一模板规格最多存在一个活跃（`PENDING` / `RUNNING`）`from-image` job。
+不变量 **I1** 要求同一模板 ID 最多有一个活跃的 `from-image` job，活跃状态包括 `PENDING`、`RUNNING` 和 `BUILT`。
 
 对 migrate 也有类似约束：同一模板在同一时刻最多存在一个活跃 migrate job；跨副本并发提交时，后写入者会在 DB 中让位给“更早创建的赢家”并复用其 job id，避免多个副本同时上传同一个 ext4。
 
@@ -199,6 +199,12 @@ TC 侧 reconciler（`pkg/reconcile`）周期性扫描进度上报停止的 job�
 TC 重启会丢失内存中的构建状态。reconciler 按停滞阈值清扫卡在 `RUNNING` 的 job（默认 10 分钟一轮，可通过 `CUBE_TEMPLATE_CENTER_RECONCILE_*` 调整）并置为 `FAILED`；客户端需要重试。若已经存在 `READY` artifact，redo 会优先复用。
 
 该机制是强制的：没有它，一次崩溃的构建会借助不变量 I1 把模板永久卡死在“已有活跃 job”的状态里。
+
+### 7.4 制品注册推迟后的重试
+
+CubeMaster 每 5 分钟扫描一次 `BUILT` 任务。普通任务默认连续 15 分钟没有更新才会进入重试范围。注册返回可重试错误时，CubeMaster 会保留构建报告并将阶段设为 `REGISTERING`。这类任务连续 1 分钟没有更新即可参与重试。若 `CUBE_MASTER_BUILT_STALE_AFTER` 更短，则使用该配置。每次推迟都会重新计时。每轮扫描最多处理 100 个任务，优先处理最久没有更新的任务。
+
+旧制品处于 `CLEANUP_PENDING` 或 `DELETING` 时仍占用指纹。旧制品恢复为有效的 `READY` 状态后，CubeMaster 才能复用它。如果清理已释放指纹，CubeMaster 则可以注册本次上报的制品。实际开始分发的时间取决于清理进度和扫描时机。
 
 ## 8. 健康与就绪
 
@@ -295,6 +301,5 @@ TC 写 ext4，CubeMaster 通过 `/cube/template/artifact/download` 把它提供�
 以下问题在当前版本里仍然存在：
 
 - **37 天预签名 URL 不刷新。** 上传到 S3 的 artifact 在构建时记录长时效 presigned URL；没有单独的刷新任务，超过时效后需要 redo 或重新 merge / rebuild 才会得到新 URL。
-- **`hasActiveJob` 不含 `BUILT`。** 幂等窗口覆盖 `PENDING` / `RUNNING`；已 `BUILT` 但 resume 流水线还在分发时，重复创建可能发起第二次分发，而不是挂到第一次上。
 - **envd 时代的 redo 直接 `FAILED`。** 对旧版进程内构建器产出的模板，若缺少可复用 artifact 记录，redo 会快速失败而不是自动重建；这类模板请从源镜像重新创建。
 - **TC 仍依赖 CubeMaster 包。** TC 复用 CubeMaster 的 config loader、log、recovery、nodemeta 与 templatecenter store 包，所以当前 `go.mod` 里仍需要 `replace`。把共享部分抽到 `pkgs/` 仍是后续工作。
