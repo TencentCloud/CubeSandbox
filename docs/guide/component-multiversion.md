@@ -57,6 +57,22 @@ There are two places on the node disk:
 
 In one line: **a missing version is never papered over with the current toolbox — it is fetched from the warehouse.** So the current toolbox can be upgraded freely, and replicas already bound to an old version are unaffected — this is stable restore. New templates bind all four components; only history replicas migrated from an older version may have bound only two, and they do not get stable restore.
 
+## Writable layer cache policy
+
+On XFS nodes, set `writable_layer_cache` in the Cubelet storage plugin's
+`[plugins."io.cubelet.internal.v1.storage".cow.xfs]` section. The default
+is `buffered`. Select `direct` to request `O_DIRECT` for the private writable
+root file. This can reduce writeback during snapshots and memory reclaim
+stalls at the cost of slower writes.
+
+Cubelet passes this node policy through the disk configuration. Upgrade
+Cubelet, the shim and the VMM together. An older component may ignore the
+flag. If opening the disk or probing its image format with
+`O_DIRECT` returns `EINVAL`, the VMM retries
+with buffered I/O. Check the `O_DIRECT` bit (octal `040000`) in
+`/proc/<vmm-pid>/fdinfo/<fd>` for the actual root disk after creation and
+restore. Changing the setting does not reopen running disks.
+
 ## What operators do
 
 **1. Import versions into the warehouse** (so nodes have something to download)
