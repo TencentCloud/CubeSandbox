@@ -596,6 +596,27 @@ class TestDomainFiltering:
 # ── network rules (L7 policy) ────────────────────────────────────────────────
 
 class TestNetworkRules:
+    def test_agent_credentials_are_scoped_to_one_create(self):
+        def policy(value):
+            return {"rules": {"api.example.org": [{"transform": {"credentials": {
+                "TOKEN": {"value": value, "injection_location": {"header": True}},
+            }}}]}}
+
+        with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA, 201)) as post:
+            net = policy("fixture-one")
+            sb = Sandbox.create(config=make_config(), envs={"LANG": "C"}, network=net)
+            first = post.call_args.kwargs["json"]
+            assert first["envVars"] == {"LANG": "C"}
+            binding = first["network"]["credentials"][0]
+            assert binding["allowed_hosts"] == ["api.example.org"]
+            assert binding["injection_location"] == {"header": True}
+            assert "placeholder" not in binding
+            assert first["network"]["rules"][0]["action"] == {"allow": True}
+            assert net == policy("fixture-one")
+        with patch("requests.Session.put", return_value=mock_response(status=204)) as put:
+            Sandbox(SANDBOX_DATA, config=make_config()).update_network(policy("fixture-two"))
+            assert put.call_args.kwargs["json"]["credentials"] == [{**binding, "secret": "fixture-two"}]
+
     def test_create_network_rules_dataclass(self):
         from cubesandbox import Action, Match, Rule
         rules = [Rule(
