@@ -61,23 +61,33 @@ type HostFacts struct {
 }
 
 type RegisterNodeRequest struct {
-	RequestID           string             `json:"requestID,omitempty"`
-	NodeID              string             `json:"node_id,omitempty"`
-	HostIP              string             `json:"host_ip,omitempty"`
-	GRPCPort            int                `json:"grpc_port,omitempty"`
-	Labels              map[string]string  `json:"labels,omitempty"`
-	Capacity            ResourceSnapshot   `json:"capacity,omitempty"`
-	Allocatable         ResourceSnapshot   `json:"allocatable,omitempty"`
-	InstanceType        string             `json:"instance_type,omitempty"`
-	ClusterLabel        string             `json:"cluster_label,omitempty"`
-	QuotaCPU            int64              `json:"quota_cpu,omitempty"`
-	QuotaMemMB          int64              `json:"quota_mem_mb,omitempty"`
-	CreateConcurrentNum int64              `json:"create_concurrent_num,omitempty"`
-	MaxMvmNum           int64              `json:"max_mvm_num,omitempty"`
-	PausedReleaseRatio  *float64           `json:"paused_release_ratio,omitempty"`
-	Versions            []ComponentVersion `json:"versions,omitempty"`
-	InventoryIncomplete bool               `json:"inventory_incomplete,omitempty"`
-	HostFacts           *HostFacts         `json:"host_facts,omitempty"`
+	RequestID           string              `json:"requestID,omitempty"`
+	NodeID              string              `json:"node_id,omitempty"`
+	HostIP              string              `json:"host_ip,omitempty"`
+	GRPCPort            int                 `json:"grpc_port,omitempty"`
+	Labels              map[string]string   `json:"labels,omitempty"`
+	Capacity            ResourceSnapshot    `json:"capacity,omitempty"`
+	Allocatable         ResourceSnapshot    `json:"allocatable,omitempty"`
+	InstanceType        string              `json:"instance_type,omitempty"`
+	ClusterLabel        string              `json:"cluster_label,omitempty"`
+	QuotaCPU            int64               `json:"quota_cpu,omitempty"`
+	QuotaMemMB          int64               `json:"quota_mem_mb,omitempty"`
+	CreateConcurrentNum int64               `json:"create_concurrent_num,omitempty"`
+	MaxMvmNum           int64               `json:"max_mvm_num,omitempty"`
+	PausedReleaseRatio  *float64            `json:"paused_release_ratio,omitempty"`
+	Versions            []ComponentVersion  `json:"versions,omitempty"`
+	InventoryIncomplete bool                `json:"inventory_incomplete,omitempty"`
+	HostFacts           *HostFacts          `json:"host_facts,omitempty"`
+	GlobalEgress        *GlobalEgressReport `json:"global_egress,omitempty"`
+}
+
+// GlobalEgressReport summarizes the node's currently applied platform-wide
+// global egress policy for CubeOps drift detection.
+type GlobalEgressReport struct {
+	SpecHash   string `json:"spec_hash,omitempty"`
+	DenyCount  int    `json:"deny_count,omitempty"`
+	AllowCount int    `json:"allow_count,omitempty"`
+	LastError  string `json:"last_error,omitempty"`
 }
 
 // QuotaReport is the node's effective quota, reported on register and heartbeat.
@@ -104,9 +114,10 @@ type UpdateNodeStatusRequest struct {
 	// Quota is the current effective quota; nil = not reported.
 	Quota *QuotaReport `json:"quota,omitempty"`
 
-	Versions            []ComponentVersion `json:"versions,omitempty"`
-	InventoryIncomplete bool               `json:"inventory_incomplete,omitempty"`
-	HostFacts           *HostFacts         `json:"host_facts,omitempty"`
+	Versions            []ComponentVersion  `json:"versions,omitempty"`
+	InventoryIncomplete bool                `json:"inventory_incomplete,omitempty"`
+	HostFacts           *HostFacts          `json:"host_facts,omitempty"`
+	GlobalEgress        *GlobalEgressReport `json:"global_egress,omitempty"`
 }
 
 // AllocatedResources represents sandbox-quota resources already committed by

@@ -994,27 +994,37 @@ current Operator. See [stalled rollout recovery](https://cubesandbox.com/guide/k
 
 Clean those items using the platform runbook for the target environment.
 
-### Operator-managed network allowlist
+### Operator-managed network allowlist & platform global egress policy
 
-`cubeNode.operatorAllowOut` is an administrator-owned list of IPv4 CIDRs.
+`cubeNode.operatorAllowOut` is an administrator-owned list of IPv4 CIDRs or
+port-scoped targets (`<ipv4>:<port>:tcp|udp`, `<ipv4>:icmp`).
 It defaults to `[]`, preserving existing sandbox policy behavior. For example:
 
 ```yaml
 cubeNode:
   operatorAllowOut:
-    - 10.204.0.10/32 # replace with your managed resolver address
+    - 10.204.0.10:53:udp # replace with your managed resolver address
+    - 10.204.0.10:53:tcp
+  network:
+    globalEgressPolicy:
+      denyOut: null        # null = built-in non-public IPv4 CIDRs (RFC 6890)
+      allowOut: []         # exemptions that skip global_deny_out only
+      autoAllowDefaultDns: true
+      autoDenyNodeLocal: true
 ```
 
-The chart writes `common.operator_allow_out` through
-`CUBE_SANDBOX_OPERATOR_ALLOW_OUT`. Restart Cubelet after changing the list.
-Every CubeVS policy installation (create, update, and recovery) layers this
-list onto the sandbox-authored allow_out. Sandbox callers cannot change the
-operator list; replacing or clearing their policy does not remove platform grants.
-Platform grants are not persisted as caller policy, so removing a grant and
-restarting Cubelet does not resurrect it from sandbox state.
+`cubeNode.operatorAllowOut` is written to `common.operator_allow_out` via
+`CUBE_SANDBOX_OPERATOR_ALLOW_OUT` (restart Cubelet after changing it). It is
+layered onto every sandbox's `allow_out` and automatically exempted from the
+platform global deny list, and sandbox callers cannot remove or override it.
 
-This is a general network allowance, independent of guest DNS configuration.
-It admits all ports to the selected CIDRs; it is not a DNS-port-only exception.
-No resolver or Kubernetes Service CIDR is automatically included. Configure
-only the exact resolver /32 when that is the access required. Existing CubeVS
-allow/deny precedence and domain/L7 resolver admission remain unchanged.
+`cubeNode.network.globalEgressPolicy` sets the initial cluster-wide egress
+policy evaluated before per-sandbox rules:
+
+- **Upgrade safety**: Helm updates the policy only while it has not been
+  modified at runtime. Once changed via `cubeopscli cluster global-egress` or
+  the CubeOps API, subsequent Helm upgrades will not overwrite it.
+- **Exemptions**: Entries in `allowOut` only skip the platform deny list —
+  per-sandbox egress rules still apply.
+- **Hairpin**: With `autoDenyNodeLocal: true` (default), same-host
+  `nodeIP:hostPort` hairpin is blocked until the node IP is exempted.

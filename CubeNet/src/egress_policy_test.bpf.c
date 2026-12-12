@@ -71,4 +71,19 @@ int test_session_policy_revoked(struct __sk_buff *skb)
 	return TC_ACT_OK;
 }
 
+SEC("tc")
+int test_global_egress_denied(struct __sk_buff *skb)
+{
+	struct egress_policy_case tc = {};
+
+	if (bpf_skb_load_bytes(skb, 0, &tc, sizeof(tc)))
+		return TC_ACT_SHOT;
+
+	tc.verdict = global_egress_denied(tc.daddr, tc.dport, tc.protocol) ? 1 : 0;
+	if (bpf_skb_store_bytes(skb, 0, &tc, sizeof(tc), 0))
+		return TC_ACT_SHOT;
+
+	return TC_ACT_OK;
+}
+
 char __license[] SEC("license") = "Dual BSD/GPL";

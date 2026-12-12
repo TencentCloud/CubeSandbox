@@ -73,3 +73,35 @@ func TestPullSpecBadJSON(t *testing.T) {
 		t.Fatalf("want decode error, got %v", err)
 	}
 }
+
+func TestPullGlobalEgressSpec(t *testing.T) {
+	body := `{"managed":true,"revision":4,"spec_hash":"abc123","spec":{"deny_out":["10.0.0.0/8"],"allow_out":["10.96.0.10:53:udp"],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/v1/ops-agent/n1/config/global-egress" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	resp, err := New(srv.URL).PullGlobalEgressSpec(context.Background(), "n1")
+	if err != nil {
+		t.Fatalf("PullGlobalEgressSpec: %v", err)
+	}
+	if !resp.Managed || resp.Revision != 4 || resp.SpecHash != "abc123" || resp.Spec == nil || len(resp.Spec.DenyOut) != 1 {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
+	defer srv404.Close()
+	if _, err := New(srv404.URL).PullGlobalEgressSpec(context.Background(), "n1"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("want 404 error, got %v", err)
+	}
+
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "err", http.StatusInternalServerError) }))
+	defer srv500.Close()
+	if _, err := New(srv500.URL).PullGlobalEgressSpec(context.Background(), "n1"); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("want 500 error, got %v", err)
+	}
+}

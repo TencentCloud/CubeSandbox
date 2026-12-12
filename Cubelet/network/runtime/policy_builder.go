@@ -534,18 +534,59 @@ func cloneStringMap(in map[string]string) map[string]string {
 
 // withOperatorAllowOut composes deployment policy at installation time. Keep
 // platform grants out of persisted caller policy so a restart can revoke them.
-func withOperatorAllowOut(cfg *CubeNetworkConfig, cidrs []string) *CubeNetworkConfig {
-	if len(cidrs) == 0 {
+// Port-scoped TCP entries (<ip>:<port>:tcp) that match an L7 rule on the same
+// (ip, port) are skipped because the L7 rule already permits and intercepts
+// that exact tuple; appending both would trigger CubeVS's L7/L4 port conflict
+// rejection.
+func withOperatorAllowOut(cfg *CubeNetworkConfig, targets []string) *CubeNetworkConfig {
+	if len(targets) == 0 {
 		return cfg
 	}
 	out := cloneCubeNetworkConfig(cfg)
 	if out == nil {
 		out = &CubeNetworkConfig{}
 	}
-	for _, cidr := range cidrs {
-		if !slices.Contains(out.AllowOut, cidr) {
-			out.AllowOut = append(out.AllowOut, cidr)
+	l7TCPPorts := extractL7IPv4TCPPorts(out.Rules)
+	for _, target := range targets {
+		if ip, port, ok := cubevs.ParseGlobalAllowTCPPort(target); ok {
+			if _, covered := l7TCPPorts[ipPortKey{ip: ip, port: port}]; covered {
+				continue
+			}
+		}
+		if !slices.Contains(out.AllowOut, target) {
+			out.AllowOut = append(out.AllowOut, target)
 		}
 	}
 	return out
+}
+
+type ipPortKey struct {
+	ip   string
+	port uint16
+}
+
+func extractL7IPv4TCPPorts(rules []*EgressRule) map[ipPortKey]struct{} {
+	if len(rules) == 0 {
+		return nil
+	}
+	l7Targets, err := extractL7AllowOutTargetsFromRules(rules)
+	if err != nil || len(l7Targets) == 0 {
+		return nil
+	}
+	covered := make(map[ipPortKey]struct{}, len(l7Targets)*2)
+	for _, t := range l7Targets {
+		host := strings.TrimSuffix(strings.TrimSpace(t.Host), "/32")
+		ip := net.ParseIP(host)
+		if ip == nil || ip.To4() == nil {
+			continue
+		}
+		ipStr := ip.To4().String()
+		if t.Port == 0 {
+			covered[ipPortKey{ip: ipStr, port: 80}] = struct{}{}
+			covered[ipPortKey{ip: ipStr, port: 443}] = struct{}{}
+			continue
+		}
+		covered[ipPortKey{ip: ipStr, port: t.Port}] = struct{}{}
+	}
+	return covered
 }

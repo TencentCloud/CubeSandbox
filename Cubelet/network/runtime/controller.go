@@ -19,6 +19,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/systemnet"
+	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
@@ -92,8 +93,13 @@ type NetworkController struct {
 	// CubeEgressAdminURL is empty (dev / test setups). The push and
 	// delete sites tolerate nil; the dump endpoint exposes the current
 	// state regardless of whether an adapter is configured.
-	cubeEgressAdapter CubeEgressAdapter
-	legacyStateDir    string
+	cubeEgressAdapter   CubeEgressAdapter
+	legacyStateDir      string
+	nodeLocalDenyCIDRs  []string
+	globalEgressSyncMu  sync.Mutex
+	operatorAllowMu     sync.RWMutex
+	operatorAllowOut    []string
+	operatorAllowSynced bool
 }
 
 // mustNewTapPool is used only for default dependency construction. A failure
@@ -110,17 +116,18 @@ func mustNewTapPool() *TapPool {
 // networkControllerDeps collects test seams for kernel-facing dependencies.
 // Production construction fills these with real adapters in NewNetworkController.
 type networkControllerDeps struct {
-	store             *stateStore
-	allocator         *ipAllocator
-	ports             *PortBinder
-	device            *systemnet.HostDevice
-	cubeDev           *systemnet.CubeDev
-	cubeRouter        *systemnet.CubeRouter
-	tapAdapter        TapDeviceAdapter
-	cubevsAdapter     CubeVSAdapter
-	cubeEgressAdapter CubeEgressAdapter
-	tapPool           *TapPool
-	locks             *SandboxLocks
+	store              *stateStore
+	allocator          *ipAllocator
+	ports              *PortBinder
+	device             *systemnet.HostDevice
+	cubeDev            *systemnet.CubeDev
+	cubeRouter         *systemnet.CubeRouter
+	tapAdapter         TapDeviceAdapter
+	cubevsAdapter      CubeVSAdapter
+	cubeEgressAdapter  CubeEgressAdapter
+	tapPool            *TapPool
+	locks              *SandboxLocks
+	nodeLocalDenyCIDRs []string
 }
 
 // newNetworkControllerFromDeps validates dependencies and builds the in-memory
@@ -149,20 +156,21 @@ func newNetworkControllerFromDeps(cfg Config, deps networkControllerDeps) (*Netw
 		deps.locks = NewSandboxLocks()
 	}
 	return &NetworkController{
-		cfg:               cfg,
-		store:             deps.store,
-		allocator:         deps.allocator,
-		ports:             deps.ports,
-		device:            deps.device,
-		cubeDev:           deps.cubeDev,
-		cubeRouter:        deps.cubeRouter,
-		tapAdapter:        deps.tapAdapter,
-		cubevsAdapter:     deps.cubevsAdapter,
-		locks:             deps.locks,
-		states:            make(map[string]*managedState),
-		tapPool:           deps.tapPool,
-		cubeEgressAdapter: deps.cubeEgressAdapter,
-		legacyStateDir:    defaultLegacyStateDir,
+		cfg:                cfg,
+		store:              deps.store,
+		allocator:          deps.allocator,
+		ports:              deps.ports,
+		device:             deps.device,
+		cubeDev:            deps.cubeDev,
+		cubeRouter:         deps.cubeRouter,
+		tapAdapter:         deps.tapAdapter,
+		cubevsAdapter:      deps.cubevsAdapter,
+		locks:              deps.locks,
+		states:             make(map[string]*managedState),
+		tapPool:            deps.tapPool,
+		cubeEgressAdapter:  deps.cubeEgressAdapter,
+		legacyStateDir:     defaultLegacyStateDir,
+		nodeLocalDenyCIDRs: append([]string(nil), deps.nodeLocalDenyCIDRs...),
 	}, nil
 }
 
@@ -177,6 +185,15 @@ func NewNetworkController(cfg Config) (NetworkRuntime, error) {
 	controller, err := newNetworkControllerFromDeps(cfg, deps)
 	if err != nil {
 		return nil, err
+	}
+	// Register the config watcher before the initial sync so no hotswap event
+	// arriving between startup config load and watcher registration is lost.
+	// SyncGlobalEgressPolicyFromConfig serializes concurrent calls.
+	cubeletconfig.AppendConfigWatcher(&globalEgressConfigWatcher{controller: controller})
+	// Fail closed: populate global_allow_out and global_deny_out before
+	// recovering or admitting any sandbox.
+	if err := controller.SyncGlobalEgressPolicyFromConfig(cubeletconfig.GetConfig()); err != nil {
+		return nil, fmt.Errorf("sync global egress policy failed: %w", err)
 	}
 	if err := controller.startControllerRuntime(); err != nil {
 		return nil, err
@@ -219,15 +236,16 @@ func newProductionControllerDeps(cfg Config) (networkControllerDeps, error) {
 		return networkControllerDeps{}, err
 	}
 	return networkControllerDeps{
-		store:             store,
-		allocator:         allocator,
-		ports:             ports,
-		device:            device,
-		cubeDev:           cubeDev,
-		cubeRouter:        cubeRouter,
-		tapAdapter:        newRealTapDeviceAdapter(cfg.CIDR),
-		cubevsAdapter:     newRealCubeVSAdapter(),
-		cubeEgressAdapter: newCubeEgressAdapterFromConfig(cfg),
+		store:              store,
+		allocator:          allocator,
+		ports:              ports,
+		device:             device,
+		cubeDev:            cubeDev,
+		cubeRouter:         cubeRouter,
+		tapAdapter:         newRealTapDeviceAdapter(cfg.CIDR),
+		cubevsAdapter:      newRealCubeVSAdapter(),
+		cubeEgressAdapter:  newCubeEgressAdapterFromConfig(cfg),
+		nodeLocalDenyCIDRs: collectNodeLocalGlobalDenyCIDRs(cfg, device, cubeRouter),
 	}, nil
 }
 

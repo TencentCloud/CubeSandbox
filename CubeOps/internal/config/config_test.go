@@ -474,3 +474,37 @@ default_paused_release_ratio: 1.5
 		t.Fatal("out-of-range YAML default_paused_release_ratio must fail Load")
 	}
 }
+
+func TestGlobalEgressPolicyEnvOverrides(t *testing.T) {
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(yamlPath, []byte(`database_url: "mysql://root:pass@127.0.0.1:3306/testdb"
+global_egress_policy:
+  allow_out:
+    - "10.20.0.5:443:tcp"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUBE_OPS_CONFIG", yamlPath)
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_DENY_OUT", "[]")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT", "[]")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS", "false")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL", "false")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.GlobalEgressPolicy.DenyOut == nil || len(*cfg.GlobalEgressPolicy.DenyOut) != 0 {
+		t.Fatalf("expected explicit empty DenyOut, got %v", cfg.GlobalEgressPolicy.DenyOut)
+	}
+	if len(cfg.GlobalEgressPolicy.AllowOut) != 0 {
+		t.Fatalf("expected explicit empty AllowOut, got %v", cfg.GlobalEgressPolicy.AllowOut)
+	}
+	if cfg.GlobalEgressPolicy.AutoAllowDefaultDNS == nil || *cfg.GlobalEgressPolicy.AutoAllowDefaultDNS {
+		t.Fatalf("expected AutoAllowDefaultDNS=false, got %v", cfg.GlobalEgressPolicy.AutoAllowDefaultDNS)
+	}
+	if cfg.GlobalEgressPolicy.AutoDenyNodeLocal == nil || *cfg.GlobalEgressPolicy.AutoDenyNodeLocal {
+		t.Fatalf("expected AutoDenyNodeLocal=false, got %v", cfg.GlobalEgressPolicy.AutoDenyNodeLocal)
+	}
+}

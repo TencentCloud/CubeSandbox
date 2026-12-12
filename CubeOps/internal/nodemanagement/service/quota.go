@@ -310,6 +310,8 @@ type OpsAgentPusher interface {
 	// PushQuota posts the spec to the agent on hostIP and returns the
 	// agent-applied flag or an error (unreachable / rejected).
 	PushQuota(ctx context.Context, hostIP string, req model.OpsAgentPushRequest) (bool, error)
+	// PushGlobalEgress posts the cluster global egress policy spec to the agent on hostIP.
+	PushGlobalEgress(ctx context.Context, hostIP string, req model.OpsAgentGlobalEgressPushRequest) (bool, error)
 }
 
 // SetOpsAgentPusher wires the ops-agent push client (server assembly step).

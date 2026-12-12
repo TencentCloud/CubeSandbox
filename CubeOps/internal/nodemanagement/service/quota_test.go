@@ -20,12 +20,14 @@ import (
 
 // fakePusher stubs OpsAgentPusher.
 type fakePusher struct {
-	mu      sync.Mutex
-	calls   int
-	hostIPs []string
-	reqs    []model.OpsAgentPushRequest
-	applied bool
-	err     error
+	mu               sync.Mutex
+	calls            int
+	hostIPs          []string
+	reqs             []model.OpsAgentPushRequest
+	globalEgressReqs []model.OpsAgentGlobalEgressPushRequest
+	globalEgressIPs  []string
+	applied          bool
+	err              error
 }
 
 func (f *fakePusher) PushQuota(ctx context.Context, hostIP string, req model.OpsAgentPushRequest) (bool, error) {
@@ -34,6 +36,14 @@ func (f *fakePusher) PushQuota(ctx context.Context, hostIP string, req model.Ops
 	f.calls++
 	f.hostIPs = append(f.hostIPs, hostIP)
 	f.reqs = append(f.reqs, req)
+	return f.applied, f.err
+}
+
+func (f *fakePusher) PushGlobalEgress(ctx context.Context, hostIP string, req model.OpsAgentGlobalEgressPushRequest) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.globalEgressIPs = append(f.globalEgressIPs, hostIP)
+	f.globalEgressReqs = append(f.globalEgressReqs, req)
 	return f.applied, f.err
 }
 

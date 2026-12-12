@@ -41,6 +41,13 @@ type NodeStore interface {
 	// UpdateQuota persists the effective quota reported by a cubelet
 	// heartbeat, mirroring it into capacity_json/allocatable_json too.
 	UpdateQuota(ctx context.Context, nodeID string, q model.QuotaReport) error
+	// UpdateGlobalEgressStatus persists the node's applied global egress status.
+	UpdateGlobalEgressStatus(ctx context.Context, nodeID string, report model.GlobalEgressReport) error
+	// Cluster global egress policy CRUD (singleton row scope="cluster").
+	GetClusterGlobalEgressPolicy(ctx context.Context) (*ClusterGlobalEgressPolicy, error)
+	CreateClusterGlobalEgressPolicyIfAbsent(ctx context.Context, policy *ClusterGlobalEgressPolicy) error
+	UpdateClusterGlobalEgressPolicyIfRevision(ctx context.Context, policy *ClusterGlobalEgressPolicy, expectedRevision int64) (bool, error)
+	UpdateBootstrapClusterGlobalEgressPolicyIfRevision(ctx context.Context, policy *ClusterGlobalEgressPolicy, expectedRevision int64) (bool, error)
 	// GetQuotaSpec returns the desired quota row; ErrNotFound when unset.
 	GetQuotaSpec(ctx context.Context, nodeID string) (*NodeQuotaSpec, error)
 	// UpsertQuotaSpec inserts a new quota row or replaces an existing one.
@@ -98,7 +105,9 @@ func (s *gormNodeStore) UpsertRegistration(ctx context.Context, reg *NodeRegistr
 			"host_ip", "grpc_port", "capacity_json", "allocatable_json",
 			"instance_type", "cluster_label", "quota_cpu", "quota_mem_mb",
 			"create_concurrent_num", "max_mvm_num", "paused_release_ratio", "host_facts_json",
-			"cpuid_hash", "host_kernel_release", "cpu_count", "mem_total_mb", "updated_at",
+			"cpuid_hash", "host_kernel_release", "cpu_count", "mem_total_mb",
+			"global_egress_hash", "global_egress_deny_count", "global_egress_allow_count", "global_egress_last_error",
+			"updated_at",
 		}),
 	}).Create(reg).Error
 }
@@ -211,6 +220,81 @@ func (s *gormNodeStore) UpdateQuota(ctx context.Context, nodeID string, q model.
 		Where("node_id = ?", nodeID).
 		Updates(updates)
 	return res.Error
+}
+
+func (s *gormNodeStore) UpdateGlobalEgressStatus(ctx context.Context, nodeID string, report model.GlobalEgressReport) error {
+	res := s.db.WithContext(ctx).Table(model.NodeMetaRegistrationTable).
+		Where("node_id = ?", nodeID).
+		Updates(map[string]any{
+			"global_egress_hash":        report.SpecHash,
+			"global_egress_deny_count":  report.DenyCount,
+			"global_egress_allow_count": report.AllowCount,
+			"global_egress_last_error":  report.LastError,
+			"updated_at":                time.Now(),
+		})
+	return res.Error
+}
+
+func (s *gormNodeStore) GetClusterGlobalEgressPolicy(ctx context.Context) (*ClusterGlobalEgressPolicy, error) {
+	var row ClusterGlobalEgressPolicy
+	if err := s.db.WithContext(ctx).Where("scope = ?", ClusterGlobalEgressPolicyScope).First(&row).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &row, nil
+}
+
+func (s *gormNodeStore) CreateClusterGlobalEgressPolicyIfAbsent(ctx context.Context, policy *ClusterGlobalEgressPolicy) error {
+	policy.Scope = ClusterGlobalEgressPolicyScope
+	res := s.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "scope"}},
+		DoNothing: true,
+	}).Create(policy)
+	return res.Error
+}
+
+func (s *gormNodeStore) UpdateClusterGlobalEgressPolicyIfRevision(ctx context.Context, policy *ClusterGlobalEgressPolicy, expectedRevision int64) (bool, error) {
+	updatedAt := policy.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	res := s.db.WithContext(ctx).Model(&ClusterGlobalEgressPolicy{}).
+		Where("scope = ? AND revision = ?", ClusterGlobalEgressPolicyScope, expectedRevision).
+		Updates(map[string]any{
+			"deny_out_json":          policy.DenyOutJSON,
+			"allow_out_json":         policy.AllowOutJSON,
+			"auto_allow_default_dns": policy.AutoAllowDefaultDNS,
+			"auto_deny_node_local":   policy.AutoDenyNodeLocal,
+			"revision":               gorm.Expr("revision + 1"),
+			"spec_hash":              policy.SpecHash,
+			"source":                 policy.Source,
+			"updated_by":             policy.UpdatedBy,
+			"updated_at":             updatedAt,
+		})
+	return res.RowsAffected > 0, res.Error
+}
+
+func (s *gormNodeStore) UpdateBootstrapClusterGlobalEgressPolicyIfRevision(ctx context.Context, policy *ClusterGlobalEgressPolicy, expectedRevision int64) (bool, error) {
+	updatedAt := policy.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	res := s.db.WithContext(ctx).Model(&ClusterGlobalEgressPolicy{}).
+		Where("scope = ? AND source = ? AND revision = ?", ClusterGlobalEgressPolicyScope, model.GlobalEgressSourceBootstrap, expectedRevision).
+		Updates(map[string]any{
+			"deny_out_json":          policy.DenyOutJSON,
+			"allow_out_json":         policy.AllowOutJSON,
+			"auto_allow_default_dns": policy.AutoAllowDefaultDNS,
+			"auto_deny_node_local":   policy.AutoDenyNodeLocal,
+			"revision":               gorm.Expr("revision + 1"),
+			"spec_hash":              policy.SpecHash,
+			"source":                 model.GlobalEgressSourceBootstrap,
+			"updated_by":             policy.UpdatedBy,
+			"updated_at":             updatedAt,
+		})
+	return res.RowsAffected > 0, res.Error
 }
 
 func (s *gormNodeStore) GetQuotaSpec(ctx context.Context, nodeID string) (*NodeQuotaSpec, error) {

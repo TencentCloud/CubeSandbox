@@ -523,6 +523,7 @@ func (kl *Cubelet) buildRegisterRequest(node *cubeletnodemeta.Node, hostCfg *con
 	req.Versions = versions
 	req.InventoryIncomplete = incomplete
 	req.HostFacts = collectHostFactsReport(hostCfg)
+	req.GlobalEgress = buildGlobalEgressReport()
 	return req
 }
 
@@ -540,7 +541,21 @@ func (kl *Cubelet) buildStatusRequest(node *cubeletnodemeta.Node) *masterclient.
 	req.Versions = versions
 	req.InventoryIncomplete = incomplete
 	req.HostFacts = collectHostFactsReport(hostCfg)
+	req.GlobalEgress = buildGlobalEgressReport()
 	return req
+}
+
+func buildGlobalEgressReport() *masterclient.GlobalEgressReport {
+	st := config.GetGlobalEgressAppliedStatus()
+	if st.SpecHash == "" && st.LastError == "" {
+		return nil
+	}
+	return &masterclient.GlobalEgressReport{
+		SpecHash:   st.SpecHash,
+		DenyCount:  st.DenyCount,
+		AllowCount: st.AllowCount,
+		LastError:  st.LastError,
+	}
 }
 
 // hostConfig returns the dynamic host config, or nil when unset.

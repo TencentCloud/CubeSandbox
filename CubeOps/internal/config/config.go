@@ -97,6 +97,19 @@ type Config struct {
 	// bootstrap and leaves nodes unmanaged at 0; use cubeopscli cluster
 	// quota-defaults set 0 to persist an explicit 0 sentinel in DB).
 	DefaultPausedReleaseRatio *float64 `yaml:"default_paused_release_ratio"`
+
+	// GlobalEgressPolicy optionally seeds the cluster-wide platform global
+	// egress policy on fresh installs (never overwrites source="runtime" rows).
+	GlobalEgressPolicy BootstrapGlobalEgressConfig `yaml:"global_egress_policy"`
+}
+
+// BootstrapGlobalEgressConfig holds install-time defaults for the cluster
+// global egress policy.
+type BootstrapGlobalEgressConfig struct {
+	DenyOut             *[]string `yaml:"deny_out"`
+	AllowOut            []string  `yaml:"allow_out"`
+	AutoAllowDefaultDNS *bool     `yaml:"auto_allow_default_dns"`
+	AutoDenyNodeLocal   *bool     `yaml:"auto_deny_node_local"`
 }
 
 // OpsAgentConfig configures the CubeOps → ops-agent push channel;
@@ -661,8 +674,47 @@ func overrideFromEnv(cfg *Config) error {
 			cfg.DefaultPausedReleaseRatio = &v
 		}
 	}
+	if raw, ok := os.LookupEnv("CUBE_OPS_GLOBAL_EGRESS_DENY_OUT"); ok {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "[]" {
+			empty := []string{}
+			cfg.GlobalEgressPolicy.DenyOut = &empty
+		} else if trimmed != "" {
+			items := splitCSVConfig(trimmed)
+			cfg.GlobalEgressPolicy.DenyOut = &items
+		}
+	}
+	if raw, ok := os.LookupEnv("CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT"); ok {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "[]" {
+			cfg.GlobalEgressPolicy.AllowOut = []string{}
+		} else if trimmed != "" {
+			cfg.GlobalEgressPolicy.AllowOut = splitCSVConfig(trimmed)
+		}
+	}
+	if v := os.Getenv("CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS"); v != "" {
+		if p := parseEnvBool(v); p != nil {
+			cfg.GlobalEgressPolicy.AutoAllowDefaultDNS = p
+		}
+	}
+	if v := os.Getenv("CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL"); v != "" {
+		if p := parseEnvBool(v); p != nil {
+			cfg.GlobalEgressPolicy.AutoDenyNodeLocal = p
+		}
+	}
 	overrideStoreFromEnv(&cfg.Store)
 	return nil
+}
+
+func splitCSVConfig(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // CUBE_OPS_STORE_FS_* overlays the nested fs_backend fields.

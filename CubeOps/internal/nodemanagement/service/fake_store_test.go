@@ -39,6 +39,7 @@ type fakeNodeStore struct {
 	lastQuota            model.QuotaReport
 
 	specs                 map[string]*store.NodeQuotaSpec
+	globalEgressPolicy    *store.ClusterGlobalEgressPolicy
 	failOnGetQuotaSpec    error
 	failOnUpsertQuotaSpec error
 
@@ -74,6 +75,10 @@ func (f *fakeNodeStore) UpsertRegistration(_ context.Context, reg *store.NodeReg
 		existing.HostFactsJSON = reg.HostFactsJSON
 		existing.CPUIDHash = reg.CPUIDHash
 		existing.HostKernelRelease = reg.HostKernelRelease
+		existing.GlobalEgressHash = reg.GlobalEgressHash
+		existing.GlobalEgressDenyCount = reg.GlobalEgressDenyCount
+		existing.GlobalEgressAllowCount = reg.GlobalEgressAllowCount
+		existing.GlobalEgressLastError = reg.GlobalEgressLastError
 		f.regs[reg.NodeID] = existing
 		return nil
 	}
@@ -206,6 +211,71 @@ func (f *fakeNodeStore) UpdateQuota(_ context.Context, nodeID string, q model.Qu
 	}
 	f.lastQuota = q
 	return nil
+}
+
+func (f *fakeNodeStore) UpdateGlobalEgressStatus(_ context.Context, nodeID string, report model.GlobalEgressReport) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	reg, ok := f.regs[nodeID]
+	if !ok {
+		return store.ErrNotFound
+	}
+	reg.GlobalEgressHash = report.SpecHash
+	reg.GlobalEgressDenyCount = report.DenyCount
+	reg.GlobalEgressAllowCount = report.AllowCount
+	reg.GlobalEgressLastError = report.LastError
+	return nil
+}
+
+func (f *fakeNodeStore) GetClusterGlobalEgressPolicy(_ context.Context) (*store.ClusterGlobalEgressPolicy, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.globalEgressPolicy == nil {
+		return nil, store.ErrNotFound
+	}
+	cp := *f.globalEgressPolicy
+	return &cp, nil
+}
+
+func (f *fakeNodeStore) CreateClusterGlobalEgressPolicyIfAbsent(_ context.Context, policy *store.ClusterGlobalEgressPolicy) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.globalEgressPolicy != nil {
+		return nil
+	}
+	cp := *policy
+	cp.Scope = store.ClusterGlobalEgressPolicyScope
+	f.globalEgressPolicy = &cp
+	return nil
+}
+
+func (f *fakeNodeStore) UpdateClusterGlobalEgressPolicyIfRevision(_ context.Context, policy *store.ClusterGlobalEgressPolicy, expectedRevision int64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.globalEgressPolicy == nil || f.globalEgressPolicy.Revision != expectedRevision {
+		return false, nil
+	}
+	cp := *policy
+	cp.Scope = store.ClusterGlobalEgressPolicyScope
+	cp.Revision = expectedRevision + 1
+	f.globalEgressPolicy = &cp
+	return true, nil
+}
+
+func (f *fakeNodeStore) UpdateBootstrapClusterGlobalEgressPolicyIfRevision(_ context.Context, policy *store.ClusterGlobalEgressPolicy, expectedRevision int64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.globalEgressPolicy == nil ||
+		f.globalEgressPolicy.Source != model.GlobalEgressSourceBootstrap ||
+		f.globalEgressPolicy.Revision != expectedRevision {
+		return false, nil
+	}
+	cp := *policy
+	cp.Scope = store.ClusterGlobalEgressPolicyScope
+	cp.Source = model.GlobalEgressSourceBootstrap
+	cp.Revision = expectedRevision + 1
+	f.globalEgressPolicy = &cp
+	return true, nil
 }
 
 func (f *fakeNodeStore) GetQuotaSpec(_ context.Context, nodeID string) (*store.NodeQuotaSpec, error) {

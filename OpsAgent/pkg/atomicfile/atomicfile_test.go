@@ -6,6 +6,7 @@ package atomicfile
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -91,5 +92,26 @@ func TestBackupPreservesMode(t *testing.T) {
 	}
 	if info, _ := os.Stat(bak); info.Mode().Perm() != 0600 {
 		t.Fatalf("backup mode = %v, want 0600 preserved", info.Mode().Perm())
+	}
+}
+
+func TestLockPathSerializesConcurrentAccess(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "conf.yaml")
+	var wg sync.WaitGroup
+	counter := 0
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				unlock := LockPath(path)
+				counter++
+				unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if counter != 320 {
+		t.Fatalf("counter = %d, want 320", counter)
 	}
 }

@@ -91,12 +91,16 @@ func (o *FileOperator) reload(path string) bool {
 		return false
 	}
 	new, err := yaml.Marshal(config)
+	if err != nil {
+		return false
+	}
 	if len(o.backupOldCfg) == len(new) && bytes.EqualFold(o.backupOldCfg, new) {
 		return false
 	}
-	o.backupOldCfg = new
 	o.data = config
-	o.notify(config)
+	if o.notify(config) {
+		o.backupOldCfg = new
+	}
 	return true
 }
 
@@ -136,7 +140,7 @@ func (o *FileOperator) listenFile(path string) error {
 				switch {
 				case event.Op&fsnotify.Write == fsnotify.Write:
 					o.reload(path)
-				case event.Op&fsnotify.Remove == fsnotify.Remove:
+				case event.Op&(fsnotify.Remove|fsnotify.Rename) != 0:
 					time.Sleep(time.Millisecond * 200)
 					if err := o.Watcher.Add(path); err != nil {
 						o.Errorf(context.Background(), "fileWatcher reWatch file error:%v", err)
@@ -172,13 +176,24 @@ func (o *FileOperator) listenFile(path string) error {
 	return nil
 }
 
-func (o *FileOperator) notify(config interface{}) {
-	if len(o.listeners) == 0 {
-		return
+func (o *FileOperator) notify(config interface{}) bool {
+	o.RLock()
+	listeners := append([]Listener(nil), o.listeners...)
+	o.RUnlock()
+	if len(listeners) == 0 {
+		return true
 	}
-	for _, l := range o.listeners {
+	allOK := true
+	for _, l := range listeners {
+		if rl, ok := l.(RetryableListener); ok {
+			if !rl.OnEventResult(config) {
+				allOK = false
+			}
+			continue
+		}
 		l.OnEvent(config)
 	}
+	return allOK
 }
 
 func (o *FileOperator) Load() interface{} {
@@ -201,6 +216,13 @@ func (o *FileOperator) Close() error {
 
 type Listener interface {
 	OnEvent(data interface{})
+}
+
+// RetryableListener is an optional extension of Listener. Returning false
+// keeps backupOldCfg unchanged so the periodic sync ticker retries the reload.
+type RetryableListener interface {
+	Listener
+	OnEventResult(data interface{}) bool
 }
 
 func (o *FileOperator) AppendWatcher(listener Listener) {

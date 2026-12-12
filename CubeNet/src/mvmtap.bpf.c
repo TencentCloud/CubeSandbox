@@ -95,17 +95,10 @@ static __always_inline int handle_arp(struct __sk_buff *skb, __u32 ifindex)
 
 static __always_inline bool should_do_nat(const struct iphdr *l3)
 {
-	__u16 frag_off;
-
-	/* Support TCP, UDP, and ICMP */
-	if (l3->protocol != IPPROTO_TCP && l3->protocol != IPPROTO_UDP && l3->protocol != IPPROTO_ICMP)
-		return false;
-
-	frag_off = l3->frag_off;
-	if ((frag_off & IP_FLAG_MF) || (frag_off & IP_FRAG_OFF_MASK))
-		return false;
-
-	return true;
+	/* Support TCP, UDP, and ICMP (fragments are rejected upfront in from_cube). */
+	return l3->protocol == IPPROTO_TCP ||
+	       l3->protocol == IPPROTO_UDP ||
+	       l3->protocol == IPPROTO_ICMP;
 }
 
 /* Primary IPv4 prefix of the node NIC. Direct mode only. */
@@ -415,6 +408,7 @@ static __always_inline void del_session(struct session_key *ekey, struct nat_ses
 static __always_inline __u32 do_icmp_nat(struct __sk_buff *skb, struct mvm_meta *mvm_meta)
 {
 	__u32 old_saddr, new_saddr, icmp_csum_off;
+	__u32 ifindex = skb->ingress_ifindex;
 	__u16 old_id, new_id;
 	struct session_key key = {};
 	struct nat_session *sess;
@@ -453,11 +447,16 @@ static __always_inline __u32 do_icmp_nat(struct __sk_buff *skb, struct mvm_meta 
 	key.protocol = IPPROTO_ICMP;
 
 	sess = bpf_map_lookup_elem(&egress_sessions, &key);
+	if (global_egress_denied(key.dst_ip, 0, IPPROTO_ICMP)) {
+		if (sess)
+			del_session(&key, sess);
+		return 0;
+	}
 	if (sess) {
 		/* revoked by a policy update: retire the pair and drop, since
 		 * there is nothing to reset on ICMP
 		 */
-		if (session_policy_revoked(sess, policy_version, skb->ingress_ifindex,
+		if (session_policy_revoked(sess, policy_version, ifindex,
 					   key.dst_ip, key.dst_port, key.protocol)) {
 			del_session(&key, sess);
 			return 0;
@@ -467,7 +466,7 @@ static __always_inline __u32 do_icmp_nat(struct __sk_buff *skb, struct mvm_meta 
 	}
 
 	/* create new session */
-	if (classify_egress_flow(skb->ingress_ifindex, key.dst_ip,
+	if (classify_egress_flow(ifindex, key.dst_ip,
 				 key.dst_port, key.protocol) == FLOW_REJECT)
 		return 0;
 	if (key.dst_ip == nodenic_ip) {
@@ -486,7 +485,7 @@ static __always_inline __u32 do_icmp_nat(struct __sk_buff *skb, struct mvm_meta 
 			return 0;
 		}
 	}
-	ok = create_icmp_sessions(skb, &key, now, skb->ingress_ifindex, snat_ip, snat_id,
+	ok = create_icmp_sessions(skb, &key, now, ifindex, snat_ip, snat_id,
 				  policy_version);
 	if (!ok)
 		return 0;
@@ -550,6 +549,7 @@ static __always_inline __u32 do_udp_nat_inline(struct __sk_buff *skb,
 					       struct mvm_meta *mvm_meta)
 {
 	__u32 old_saddr, new_saddr, udp_csum_off;
+	__u32 ifindex = skb->ingress_ifindex;
 	__u16 old_sport, new_sport, old_csum;
 	struct session_key key = {};
 	struct nat_session *sess;
@@ -580,11 +580,16 @@ static __always_inline __u32 do_udp_nat_inline(struct __sk_buff *skb,
 	key.protocol = IPPROTO_UDP;
 
 	sess = bpf_map_lookup_elem(&egress_sessions, &key);
+	if (global_egress_denied(key.dst_ip, key.dst_port, IPPROTO_UDP)) {
+		if (sess)
+			del_session(&key, sess);
+		return 0;
+	}
 	if (sess) {
 		/* revoked by a policy update: retire the pair and drop, since
 		 * there is nothing to reset on UDP
 		 */
-		if (session_policy_revoked(sess, policy_version, skb->ingress_ifindex,
+		if (session_policy_revoked(sess, policy_version, ifindex,
 					   key.dst_ip, key.dst_port, key.protocol)) {
 			del_session(&key, sess);
 			return 0;
@@ -594,7 +599,7 @@ static __always_inline __u32 do_udp_nat_inline(struct __sk_buff *skb,
 	}
 
 	/* create new session */
-	if (classify_egress_flow(skb->ingress_ifindex, key.dst_ip,
+	if (classify_egress_flow(ifindex, key.dst_ip,
 				 key.dst_port, key.protocol) == FLOW_REJECT)
 		return 0;
 	if (key.dst_ip == nodenic_ip) {
@@ -613,7 +618,7 @@ static __always_inline __u32 do_udp_nat_inline(struct __sk_buff *skb,
 			return 0;
 		}
 	}
-	ok = create_udp_sessions(skb, &key, now, skb->ingress_ifindex, snat_ip, snat_port,
+	ok = create_udp_sessions(skb, &key, now, ifindex, snat_ip, snat_port,
 				 policy_version);
 	if (!ok)
 		return 0;
@@ -743,6 +748,7 @@ static __always_inline int finish_udp_nat(struct __sk_buff *skb, struct mvm_meta
 static __always_inline __u64 do_tcp_nat(struct __sk_buff *skb, struct mvm_meta *mvm_meta)
 {
 	__u32 old_saddr, new_saddr, tcp_csum_off;
+	__u32 ifindex = skb->ingress_ifindex;
 	__u16 old_sport, new_sport;
 	struct session_key key = {};
 	struct nat_session *sess;
@@ -781,6 +787,15 @@ static __always_inline __u64 do_tcp_nat(struct __sk_buff *skb, struct mvm_meta *
 	key.dst_port = l4->dest;
 	key.version = mvm_meta->version;
 	key.protocol = l3->protocol;
+
+	if (global_egress_denied(key.dst_ip, key.dst_port, IPPROTO_TCP)) {
+		sess = bpf_map_lookup_elem(&egress_sessions, &key);
+		if (sess)
+			del_session(&key, sess);
+		nat_cb_set(skb, NAT_CB_DENIED_BY_POLICY);
+		return rst ? TCP_NAT_DROP : TCP_NAT_PACK(0, TCP_NAT_RESET);
+	}
+
 	if (syn && !ack && !fin && !rst) {
 		/* retransmission */
 		sess = bpf_map_lookup_elem(&egress_sessions, &key);
@@ -807,7 +822,7 @@ do_create:
 	/* Classify the flow with the unified egress policy. The verdict is
 	 * cached in nat_session and reused for every later packet.
 	 */
-	verdict = classify_egress_flow(skb->ingress_ifindex, key.dst_ip,
+	verdict = classify_egress_flow(ifindex, key.dst_ip,
 				       key.dst_port, key.protocol);
 	switch (verdict) {
 	case FLOW_HTTP:
@@ -856,7 +871,7 @@ do_create:
 		goto prepare_snat;
 	}
 create_session:
-	ok = create_new_sessions(skb, &key, now, skb->ingress_ifindex,
+	ok = create_new_sessions(skb, &key, now, ifindex,
 				 snat_ip, snat_port, packet_class, l7_scheme,
 				 policy_version);
 	if (!ok)
@@ -891,7 +906,7 @@ do_update:
 	 * be retired is wasted work -- and a cold ARP miss would consume this packet
 	 * as a probe, deferring the revocation by one more packet.
 	 */
-	if (session_policy_revoked(sess, policy_version, skb->ingress_ifindex,
+	if (session_policy_revoked(sess, policy_version, ifindex,
 				   key.dst_ip, key.dst_port, key.protocol)) {
 		del_session(&key, sess);
 		return rst ? TCP_NAT_DROP : TCP_NAT_RESET;
@@ -1161,6 +1176,13 @@ int from_cube(struct __sk_buff *skb)
 		return ret;
 	}
 
+	/* Reject fragmented IPv4 packets upfront before any L4 inspection. */
+	if ((l3->frag_off & IP_FLAG_MF) || (l3->frag_off & IP_FRAG_OFF_MASK)) {
+		update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
+			      SANDBOX_METRIC_DROP);
+		return TC_ACT_SHOT;
+	}
+
 	daddr = l3->daddr;
 	proto = l3->protocol;
 
@@ -1172,11 +1194,20 @@ int from_cube(struct __sk_buff *skb)
 	}
 
 	if (daddr == mvm_gateway_ip) {
+		struct icmphdr *icmp;
+
 		/* Filter traffic to cubegw0:
-		 * allow ICMP, allow TCP non-SYN, drop everything else.
+		 * allow ICMP Echo Request/Reply, allow TCP non-SYN, drop everything else.
 		 */
 		switch (proto) {
 		case IPPROTO_ICMP:
+			if (!__pull_headers_icmp(skb, &l2, &l3, &icmp) ||
+			    (icmp->type != ICMP_ECHO && icmp->type != ICMP_ECHOREPLY) ||
+			    icmp->code != 0) {
+				update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
+					      SANDBOX_METRIC_DROP);
+				return TC_ACT_SHOT;
+			}
 			break;
 		case IPPROTO_TCP:
 			if (!__pull_headers(skb, &l2, &l3, &l4)) {
@@ -1237,24 +1268,29 @@ int from_cube(struct __sk_buff *skb)
 				return TC_ACT_SHOT;
 			}
 
-			/* A port_mapping session whose gen differs from the VM's current
-			 * mvm_meta->version is stale (the sandbox was rolled back); reset
-			 * the guest side so the application unblocks. A miss forwards
-			 * statelessly (today's behaviour). port_mapping sessions have no
-			 * ingress entry. The key uses the sandbox-assigned address: the
-			 * shared mvm_inner_ip cannot tell two sandboxes apart. */
+			/* A port_mapping reply is only allowed when an inbound
+			 * session exists in egress_sessions. Stateless forwarding
+			 * on a miss would let a sandbox bypass every egress policy
+			 * (including global_deny_out) by sourcing non-SYN packets
+			 * from a mapped listen port. A stale session (gen mismatch
+			 * after rollback) resets the guest side so it unblocks. */
 			port_mapping_key(&pmkey, vm_ip, l3->daddr, l4->dest, l4->source);
 			sess = bpf_map_lookup_elem(&egress_sessions, &pmkey);
-			if (sess && session_is_stale(sess)) {
+			if (!sess) {
+				update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
+					      SANDBOX_METRIC_DROP);
+				return TC_ACT_SHOT;
+			}
+			if (session_is_stale(sess)) {
 				bpf_map_delete_elem(&egress_sessions, &pmkey);
 				update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
 					      SANDBOX_METRIC_DROP);
 				return tcp_send_reset(skb, skb->ingress_ifindex, mvm_inner_ip);
 			}
 
-			if (sess) {
-				/* Port mapping conntrack orientation: the guest VM server is
-				 * IP_CT_DIR_REPLY, while the outside client is IP_CT_DIR_ORIGINAL. */
+			/* Port mapping conntrack orientation: the guest VM server is
+			 * IP_CT_DIR_REPLY, while the outside client is IP_CT_DIR_ORIGINAL. */
+			{
 				bool syn = l4->syn;
 				bool ack = l4->ack;
 				bool fin = l4->fin;
@@ -1352,7 +1388,8 @@ int from_cube(struct __sk_buff *skb)
 		}
 
 		if (udp->dest == DNS_PORT && dns_policy_enabled(mvm_meta) &&
-		    dns_payload_offset(l3, udp, &dns_off)) {
+		    dns_payload_offset(l3, udp, &dns_off) &&
+		    !global_egress_denied(daddr, DNS_PORT, IPPROTO_UDP)) {
 			ret = dns_handle_query(skb, dns_off, ifindex);
 			if (ret != CUBE_DNS_PASS) {
 				if (ret == TC_ACT_SHOT)

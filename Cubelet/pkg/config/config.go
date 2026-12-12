@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/hotswap"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -26,7 +27,10 @@ const (
 	maxHostMemOvercommitFactor = 3.0
 )
 
-var cfg *Config
+var (
+	cfgMu sync.RWMutex
+	cfg   *Config
+)
 
 type MetaServerConfig struct {
 	MetaServerEndpoint  string `yaml:"meta_server_endpoint,omitempty"`
@@ -162,12 +166,15 @@ type CommonConf struct {
 
 	DisableHostNetfile bool `yaml:"disable_host_netfile"`
 
-	// OperatorAllowOut is an administrator-owned IPv4 CIDR allowlist. Restart Cubelet after changes.
-	OperatorAllowOut   []string      `yaml:"operator_allow_out"`
-	DefaultDNSServers  []string      `yaml:"default_dns_servers"`
-	DefaultDNSSearches []string      `yaml:"default_dns_searches"`
-	DefaultDNSOptions  []string      `yaml:"default_dns_options"`
-	ReconcileInterval  time.Duration `yaml:"reconcile_interval"`
+	// OperatorAllowOut is an administrator-owned IPv4 CIDR or port-scoped
+	// (<ipv4>[/32]:<port>:tcp|udp, <ipv4>[/32]:icmp) allowlist layered onto
+	// every sandbox and folded into global_allow_out. Restart Cubelet after changes.
+	OperatorAllowOut   []string                `yaml:"operator_allow_out"`
+	GlobalEgressPolicy *GlobalEgressPolicyConf `yaml:"global_egress_policy,omitempty"`
+	DefaultDNSServers  []string                `yaml:"default_dns_servers"`
+	DefaultDNSSearches []string                `yaml:"default_dns_searches"`
+	DefaultDNSOptions  []string                `yaml:"default_dns_options"`
+	ReconcileInterval  time.Duration           `yaml:"reconcile_interval"`
 
 	DisableCubeBoxTemplateBaseFormatPoolOfNumberVer bool `yaml:"disable_cube_box_template_base_format_pool_of_number_ver"`
 }
@@ -197,8 +204,10 @@ func Init(configPath string, useDefault bool) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("validate config fail:%v", err)
 	}
+	cfgMu.Lock()
 	cfg = newCfg
-	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(cfg))
+	cfgMu.Unlock()
+	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(newCfg))
 	return newCfg, nil
 }
 
@@ -248,16 +257,26 @@ func validate(cfg *Config) error {
 		}
 	}
 	if cfg.Common != nil {
-		for _, cidr := range cfg.Common.OperatorAllowOut {
-			ip, _, err := net.ParseCIDR(cidr)
-			if err != nil || ip.To4() == nil {
-				return fmt.Errorf("invalid common.operator_allow_out IPv4 CIDR: %q", cidr)
+		for _, target := range cfg.Common.OperatorAllowOut {
+			if _, err := cubevs.ValidateGlobalAllowTarget(target); err != nil {
+				return fmt.Errorf("invalid common.operator_allow_out entry %q: %w", target, err)
 			}
+		}
+		if err := validateGlobalEgressPolicy(cfg.Common.GlobalEgressPolicy); err != nil {
+			return err
 		}
 		for _, dns := range cfg.Common.DefaultDNSServers {
 			if net.ParseIP(dns) == nil {
 				return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
 			}
+		}
+		// Guard combined expanded allowlist size against the kernel LPM map capacity.
+		allowCap := len(cfg.Common.GlobalEgressPolicy.EffectiveAllowOut()) + len(cfg.Common.OperatorAllowOut)
+		if cfg.Common.GlobalEgressPolicy.EffectiveAutoAllowDefaultDNS() {
+			allowCap += 2 * len(cfg.Common.DefaultDNSServers)
+		}
+		if allowCap > cubevs.MaxGlobalPolicyEntries {
+			return fmt.Errorf("combined global allow_out + operator_allow_out + default_dns_servers exceeds kernel map capacity (%d)", cubevs.MaxGlobalPolicyEntries)
 		}
 		for _, search := range cfg.Common.DefaultDNSSearches {
 			if !validDNSConfigToken(search) {
@@ -337,6 +356,7 @@ func preHandle(config *Config) (*Config, error) {
 		config.Common.GetBDFByIfNameCmd = "/usr/local/services/AdamPlugins-1.0/snhost_snic_sdk/cath/bm/tools/get_bdf_by_ifname"
 	}
 	config.Common.OperatorAllowOut = normalizeStringList(config.Common.OperatorAllowOut)
+	normalizeGlobalEgressPolicy(config.Common.GlobalEgressPolicy)
 	config.Common.DefaultDNSServers = normalizeStringList(config.Common.DefaultDNSServers)
 	config.Common.DefaultDNSSearches = normalizeStringList(config.Common.DefaultDNSSearches)
 	config.Common.DefaultDNSOptions = normalizeStringList(config.Common.DefaultDNSOptions)
@@ -400,12 +420,15 @@ func normalizeStringList(values []string) []string {
 
 //go:noinline
 func GetConfig() *Config {
-	return cfg
+	cfgMu.RLock()
+	c := cfg
+	cfgMu.RUnlock()
+	return c
 }
 
 //go:noinline
 func GetCommon() *CommonConf {
-	return cfg.Common
+	return GetConfig().Common
 }
 
 // DefaultLivenessProbeEnabled is true unless config turns the envd probe off.
@@ -466,10 +489,11 @@ func defaultHostConf() *HostConf {
 
 //go:noinline
 func GetHostConf() *HostConf {
-	if cfg == nil || cfg.HostConf == nil {
+	c := GetConfig()
+	if c == nil || c.HostConf == nil {
 		return defaultHostConf()
 	}
-	return cfg.HostConf
+	return c.HostConf
 }
 
 //go:noinline
@@ -485,29 +509,58 @@ type listener struct {
 }
 
 func (l *listener) OnEvent(data interface{}) {
+	_ = l.OnEventResult(data)
+}
+
+// OnEventResult implements hotswap.RetryableListener so validation failures or
+// failed watcher syncs keep backupOldCfg unchanged and retry on the next tick.
+func (l *listener) OnEventResult(data interface{}) bool {
 	conf, err := preHandle(data.(*Config))
 	if err != nil {
 		fmt.Printf("preHandle Config:%v fail:%v\n", data, err)
-		return
+		RecordGlobalEgressError(fmt.Errorf("config preHandle failed: %w", err))
+		return false
 	}
 	err = validate(conf)
 	if err != nil {
 		fmt.Printf("validate Config:%v fail:%v\n", data, err)
-		return
+		RecordGlobalEgressError(fmt.Errorf("config validate failed: %w", err))
+		return false
 	}
+	cfgMu.Lock()
 	cfg = conf
-	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(cfg))
-	notify(conf)
+	cfgMu.Unlock()
+	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(conf))
+	return notify(conf)
 }
 
-func notify(config *Config) {
-	for _, l := range listeners {
+func notify(config *Config) bool {
+	listenerMutex.RLock()
+	snapshot := append([]Watcher(nil), listeners...)
+	listenerMutex.RUnlock()
+	allOK := true
+	for _, l := range snapshot {
+		if rw, ok := l.(RetryableWatcher); ok {
+			if !rw.OnEventResult(config) {
+				allOK = false
+			}
+			continue
+		}
 		l.OnEvent(config)
 	}
+	return allOK
 }
 
 type Watcher interface {
 	OnEvent(data *Config)
+}
+
+// RetryableWatcher is an optional extension of Watcher that reports whether
+// the config update converged; returning false schedules a retry on the next
+// hotswap sync tick.
+type RetryableWatcher interface {
+	Watcher
+	OnEventResult(data *Config) bool
 }
 
 var listeners []Watcher
@@ -533,5 +586,5 @@ type TenantConf struct {
 
 func GetTenantNamespaceFromMap(annos map[string]string) string {
 	_ = annos
-	return cfg.Tenant.DefaultNS
+	return GetConfig().Tenant.DefaultNS
 }

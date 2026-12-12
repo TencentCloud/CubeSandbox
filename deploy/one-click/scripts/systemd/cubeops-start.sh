@@ -79,6 +79,15 @@ fi
 if [[ -n "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO:-}" ]]; then
   export CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
 fi
+for _gep_var in \
+  CUBE_OPS_GLOBAL_EGRESS_DENY_OUT \
+  CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT \
+  CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS \
+  CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL; do
+  if [[ -n "${!_gep_var:-}" ]]; then
+    export "${_gep_var}"
+  fi
+done
 
 # Shared MySQL (same instance as CubeMaster, database cube_mvp).
 if [[ -n "${DATABASE_URL:-}" ]]; then

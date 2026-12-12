@@ -52,6 +52,23 @@ spec:
               value: {{ .Values.opsAgent.port | quote }}
             - name: CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
               value: {{ include "cube.opsDefaultPausedReleaseRatio" . | quote }}
+            {{- $gep := dig "network" "globalEgressPolicy" dict (.Values.cubeNode | default dict) }}
+            {{- if not (kindIs "invalid" $gep.denyOut) }}
+            - name: CUBE_OPS_GLOBAL_EGRESS_DENY_OUT
+              value: {{ if eq (len $gep.denyOut) 0 }}"[]"{{ else }}{{ join "," $gep.denyOut | quote }}{{ end }}
+            {{- end }}
+            {{- if $gep.allowOut }}
+            - name: CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT
+              value: {{ join "," $gep.allowOut | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $gep.autoAllowDefaultDns) }}
+            - name: CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS
+              value: {{ include "cube.boolEnvDefaultTrue" $gep.autoAllowDefaultDns | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $gep.autoDenyNodeLocal) }}
+            - name: CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL
+              value: {{ include "cube.boolEnvDefaultTrue" $gep.autoDenyNodeLocal | quote }}
+            {{- end }}
             - name: CUBE_OPS_WAREHOUSE_WORK_DIR
               value: {{ $workDir | quote }}
             - name: TMPDIR

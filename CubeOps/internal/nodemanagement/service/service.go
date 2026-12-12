@@ -112,6 +112,12 @@ func (svc *NodeService) RegisterNode(ctx context.Context, req *model.RegisterNod
 	if req.PausedReleaseRatio == nil && prevReg != nil {
 		reg.PausedReleaseRatio = prevReg.PausedReleaseRatio
 	}
+	if !req.GlobalEgress.IsZero() {
+		reg.GlobalEgressHash = req.GlobalEgress.SpecHash
+		reg.GlobalEgressDenyCount = req.GlobalEgress.DenyCount
+		reg.GlobalEgressAllowCount = req.GlobalEgress.AllowCount
+		reg.GlobalEgressLastError = sanitizeStatusText(req.GlobalEgress.LastError, 512)
+	}
 
 	if err := svc.store.UpsertRegistration(ctx, reg); err != nil {
 		logging.G(ctx).Errorf("nodemgmt: register upsert failed: node=%s: %v", req.NodeID, err)
@@ -161,6 +167,7 @@ func (svc *NodeService) RegisterNode(ctx context.Context, req *model.RegisterNod
 		// Use the persisted value so the response matches the DB, preserving the previous ratio for nil or non-reporting cubelets.
 		PausedReleaseRatio:  reg.PausedReleaseRatio,
 		HostFacts:           cloneHostFacts(mergedFacts),
+		GlobalEgress:        globalEgressReportFromReg(reg),
 		HeartbeatTime:       now,
 		HeartbeatReceivedAt: now,
 	}
@@ -275,6 +282,7 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 	if req.Quota != nil && !req.Quota.IsZero() {
 		svc.applyHeartbeatQuota(ctx, nodeID, req.Quota, snap)
 	}
+	svc.applyHeartbeatGlobalEgress(ctx, nodeID, req.GlobalEgress, snap)
 
 	svc.persistVersions(ctx, nodeID, req.Versions, req.InventoryIncomplete, snap)
 	nodemetric.WriteNodeSnapshot(snap)

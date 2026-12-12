@@ -45,6 +45,7 @@ func buildSnapshotFromStore(reg *store.NodeRegistration, st *store.NodeStatus, v
 	if reg.HostFactsJSON != "" {
 		snap.HostFacts = unmarshalHostFacts(reg.HostFactsJSON)
 	}
+	snap.GlobalEgress = globalEgressReportFromReg(reg)
 
 	if st != nil {
 		_ = json.Unmarshal([]byte(st.ConditionsJSON), &snap.Conditions)
