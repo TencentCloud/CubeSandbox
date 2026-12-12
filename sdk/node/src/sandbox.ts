@@ -349,6 +349,82 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * How long connect() and resume() keep calling while a resume continues on
+ * the server. It outlasts the server's default 600s resume budget plus lock
+ * waits and bookkeeping; no request runs past it.
+ */
+const RESUME_RETRY_BUDGET_MS = 720_000;
+/**
+ * One pause/resume/connect/volume-attach call outlasts CubeAPI's 120s
+ * lifecycle route budget (110s resume budget), with the same headroom Python uses.
+ */
+const LIFECYCLE_REQUEST_TIMEOUT_MS = 160_000;
+/** Delay used when Retry-After is missing or unusable, and its cap. */
+const DEFAULT_RETRY_AFTER_MS = 2_000;
+const MAX_RETRY_AFTER_MS = 60_000;
+
+/**
+ * Delay CubeAPI asks for before the next call, or undefined for a final
+ * answer. It asks with 503 + Retry-After (connect: the resume continues on
+ * the server, or another lifecycle operation holds the sandbox) and, for
+ * resume, with 202. Retry-After may be seconds or an HTTP date; it is capped
+ * at 60s, and a missing, invalid, negative or past value means 2s.
+ */
+function retryAfterMs(
+  resp: { status: number; headers: { get(name: string): string | null } },
+  acceptedPending: boolean,
+): number | undefined {
+  const header = resp.headers.get("retry-after");
+  if (!((acceptedPending && resp.status === 202) || (resp.status === 503 && header !== null))) {
+    return undefined;
+  }
+  const value = (header ?? "").trim();
+  let ms = value === "" ? Number.NaN : Number(value) * 1000;
+  if (Number.isNaN(ms)) {
+    ms = Date.parse(value) - Date.now();
+  }
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return DEFAULT_RETRY_AFTER_MS;
+  }
+  return Math.min(ms, MAX_RETRY_AFTER_MS);
+}
+
+/**
+ * POSTs a resume or connect until CubeAPI's answer is final; see retryAfterMs.
+ * No request runs past the retry budget, and when the next wait would not fit
+ * the last answer is returned as is. sawAccepted reports any 202.
+ */
+async function postUntilSettled(
+  cfg: Config,
+  url: string,
+  body: unknown,
+  acceptedPending: boolean,
+): Promise<{ resp: Awaited<ReturnType<typeof controlFetch>>; sawAccepted: boolean }> {
+  const deadline = Date.now() + RESUME_RETRY_BUDGET_MS;
+  let sawAccepted = false;
+  for (;;) {
+    const remaining = deadline - Date.now();
+    const resp = await controlFetch(cfg, url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(
+        Math.max(Math.min(Math.max(cfg.requestTimeoutMs, LIFECYCLE_REQUEST_TIMEOUT_MS), remaining), 100),
+      ),
+    });
+    if (resp.status === 202) {
+      sawAccepted = true;
+    }
+    const wait = retryAfterMs(resp, acceptedPending);
+    if (wait === undefined || Date.now() + wait >= deadline) {
+      return { resp, sawAccepted };
+    }
+    await resp.text().catch(() => "");
+    await sleep(wait);
+  }
+}
+
 class CloneCleanup {
   private readonly released = new Set<string>();
   private cleanupStarted = false;
@@ -642,7 +718,13 @@ export class Sandbox {
     return this._mcpToken;
   }
 
-  /** POST /sandboxes/:id/connect — connect (auto-resumes if paused). */
+  /**
+   * POST /sandboxes/:id/connect — connect (auto-resumes if paused).
+   *
+   * A resume that takes longer than one request continues on the server;
+   * CubeAPI then answers 503 + Retry-After, and connect keeps calling for up
+   * to about 12 minutes.
+   */
   static async connect(
     sandboxId: string,
     options: {
@@ -659,11 +741,7 @@ export class Sandbox {
     if (options.distributionScope && options.distributionScope.length > 0) {
       body.distributionScope = options.distributionScope;
     }
-    const resp = await controlFetch(cfg, `${cfg.apiUrl}/sandboxes/${sandboxId}/connect`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const { resp } = await postUntilSettled(cfg, `${cfg.apiUrl}/sandboxes/${sandboxId}/connect`, body, false);
     await checkControlResponse(resp);
     return new Sandbox((await resp.json()) as Record<string, any>, cfg);
   }
@@ -1021,6 +1099,10 @@ export class Sandbox {
 
   /**
    * POST /sandboxes/:id/resume — resume a paused sandbox.
+   *
+   * A resume that takes longer than one request is answered 202 and
+   * continues on the server; this keeps calling (each call waits for that
+   * resume) for up to about 12 minutes.
    * @deprecated Use {@link Sandbox.connect} which auto-resumes and returns a
    * fresh instance.
    */
@@ -1029,11 +1111,26 @@ export class Sandbox {
     if (timeout !== undefined) {
       payload.timeout = timeout;
     }
-    const resp = await controlFetch(this.config, `${this.config.apiUrl}/sandboxes/${this.sandboxId}/resume`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const { resp, sawAccepted } = await postUntilSettled(
+      this.config,
+      `${this.config.apiUrl}/sandboxes/${this.sandboxId}/resume`,
+      payload,
+      true,
+    );
+    if (resp.status === 202) {
+      await resp.text().catch(() => "");
+      throw new ApiError(`sandbox ${this.sandboxId} is still resuming on the server`, 202);
+    }
+    if (resp.status === 409 && sawAccepted) {
+      // After a 202, another caller may have collected the background result
+      // first, so this call sees "already running". 409 also means no
+      // capacity, so it only counts when the sandbox is running.
+      const info = await this.getInfo().catch(() => undefined);
+      if (info?.state === "running") {
+        await resp.text().catch(() => "");
+        return;
+      }
+    }
     await checkControlResponse(resp);
   }
 
@@ -1054,7 +1151,6 @@ export class Sandbox {
     if (mountPath === "/") {
       throw new Error("volume mount path must be below '/'");
     }
-    // Match CubeAPI's 120s pause/resume budget, plus the same headroom Python uses.
     const resp = await controlFetch(
       this.config,
       `${this.config.apiUrl}/sandboxes/${this.sandboxId}/volumes`,
@@ -1062,7 +1158,7 @@ export class Sandbox {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ volumeID, path: mountPath, readOnly }),
-        signal: AbortSignal.timeout(160_000),
+        signal: AbortSignal.timeout(LIFECYCLE_REQUEST_TIMEOUT_MS),
       },
     );
     await checkControlResponse(resp);

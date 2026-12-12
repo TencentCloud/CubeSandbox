@@ -65,6 +65,13 @@ type SnapshotCatalogEntry struct {
 	BuildRootfsVol  string `json:"build_rootfs_vol,omitempty"`
 	BuildRootfsKind string `json:"build_rootfs_kind,omitempty"`
 	RootfsSizeBytes uint64 `json:"rootfs_size_bytes,omitempty"`
+	// RootfsManifestDigests maps each layered EROFS template rootfs image (by
+	// image id) the snapshot was taken on to the manifest digest of its
+	// composite. A restore requires the local images to be recorded with the
+	// same digests: guest memory holds page cache and DAX mappings of those
+	// exact bytes. ext4 images are not listed; empty on snapshots without
+	// EROFS images and on catalogs written before the field existed.
+	RootfsManifestDigests map[string]string `json:"rootfs_manifest_digests,omitempty"`
 	// ComponentVersions: inventory dir name → version string (no absolute paths).
 	ComponentVersions map[string]string `json:"component_versions,omitempty"`
 	// EnvdInitHash proves which default env was initialized before memory capture.
@@ -555,6 +562,12 @@ func cloneCatalogEntry(in *SnapshotCatalogEntry) *SnapshotCatalogEntry {
 		out.ComponentVersions = make(map[string]string, len(in.ComponentVersions))
 		for k, v := range in.ComponentVersions {
 			out.ComponentVersions[k] = v
+		}
+	}
+	if in.RootfsManifestDigests != nil {
+		out.RootfsManifestDigests = make(map[string]string, len(in.RootfsManifestDigests))
+		for k, v := range in.RootfsManifestDigests {
+			out.RootfsManifestDigests[k] = v
 		}
 	}
 	return &out

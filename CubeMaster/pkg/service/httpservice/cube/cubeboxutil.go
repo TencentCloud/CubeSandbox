@@ -1036,6 +1036,7 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 		RequestedScope:      requestedScope,
 		PinToOrigin:         pinToOrigin,
 		Kind:                kind,
+		RootfsFormat:        src.RootfsFormat,
 	})
 }
 

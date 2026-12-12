@@ -110,6 +110,13 @@ func LockSandbox(sandboxID string) string {
 	return join(Prefix, Version, ScopeMaster, "lock", "sandbox", sandboxID)
 }
 
+// ResumeBackgroundDone marks a resume that finished after its caller had
+// given up; the next resume call claims it as its own success.
+// Format: cube:v1:master:sandbox:resume-background-done:{sandboxID}
+func ResumeBackgroundDone(sandboxID string) string {
+	return join(Prefix, Version, ScopeMaster, "sandbox", "resume-background-done", sandboxID)
+}
+
 // SandboxRouteEvents is the Master-private stream of route invalidation hints.
 func SandboxRouteEvents() string {
 	return join(Prefix, Version, ScopeMaster, "sandbox", "route", "events")

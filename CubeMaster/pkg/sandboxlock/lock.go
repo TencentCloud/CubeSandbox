@@ -16,7 +16,10 @@
 // Lua (GET+DEL only when the token still matches). A missed unlock self-heals
 // when the TTL expires; a late unlock after expiry cannot delete a newer
 // holder's lock. Pause / Resume / Delete use lock TTLs aligned with the
-// Pause RPC budget (see PauseTTL / LifecycleTTL).
+// Pause RPC budget (see PauseTTL / LifecycleTTL). A holder that sets
+// Options.KeepAlive renews the TTL while its callback runs, so an operation
+// that legitimately outlives the TTL keeps the lock; the TTL then only bounds
+// how long a crashed holder blocks others.
 package sandboxlock
 
 import (
@@ -24,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -53,6 +57,9 @@ const (
 	// unlockScript deletes KEYS[1] only when its value still equals ARGV[1]
 	// (this holder's token). Returns 1 if deleted, 0 if ownership was lost.
 	unlockScript = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end`
+	// renewScript resets KEYS[1]'s TTL to ARGV[2] seconds only while its value
+	// still equals ARGV[1]. Returns 1 if renewed, 0 if ownership was lost.
+	renewScript = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("EXPIRE", KEYS[1], ARGV[2]) else return 0 end`
 )
 
 var (
@@ -60,6 +67,9 @@ var (
 	ErrLockNotAcquired = errors.New("sandbox lifecycle lock not acquired")
 	// ErrRedisUnavailable is returned when the shared Redis pool cannot be used.
 	ErrRedisUnavailable = errors.New("redis unavailable for sandbox lifecycle lock")
+	// ErrLockLost is the cause HeldContext reports once a KeepAlive holder
+	// no longer holds its lock.
+	ErrLockLost = errors.New("sandbox lifecycle lock lost")
 )
 
 type doer interface {
@@ -77,6 +87,11 @@ type Options struct {
 	// Value is an optional debug prefix stored with the random lock token
 	// (e.g. "pause"). Ownership always uses a per-acquire UUID suffix.
 	Value string
+	// KeepAlive renews the TTL every TTL/3 while fn runs. Use it only when fn
+	// is itself bounded: a callback that never returns then holds the lock
+	// for as long as this process lives. fn can watch HeldContext to learn
+	// that the lock was lost anyway.
+	KeepAlive bool
 }
 
 // WithLock waits for the per-sandbox op lock, runs fn, then token-safe unlock.
@@ -116,7 +131,15 @@ func withLock(ctx context.Context, r doer, key, token string, opts Options, fn f
 	if err := acquire(ctx, r, key, token, opts); err != nil {
 		return err
 	}
+	stopRenew := func() {}
+	if opts.KeepAlive {
+		held, release := context.WithCancelCause(context.Background())
+		defer release(nil)
+		stopRenew = keepAlive(ctx, r, key, token, opts.TTL, func() { release(ErrLockLost) })
+		ctx = context.WithValue(ctx, heldKey{}, held)
+	}
 	defer func() {
+		stopRenew()
 		if err := unlock(r, key, token); err != nil {
 			log.G(ctx).Warnf("sandboxlock: unlock %s failed: %v", key, err)
 		}
@@ -124,11 +147,102 @@ func withLock(ctx context.Context, r doer, key, token string, opts Options, fn f
 	return fn(ctx)
 }
 
+type heldKey struct{}
+
+// HeldContext returns a context that is canceled with ErrLockLost once this
+// process can no longer count on the KeepAlive lock whose callback received
+// ctx: another holder took it, or two renewals in a row failed (no success
+// for TTL - TTL/6), which still leaves TTL/6 before the key can expire. A
+// single failed renewal does not cancel it. It carries no values and ignores
+// ctx's own cancellation, so it survives context.WithoutCancel(ctx). It is
+// nil outside such a callback.
+//
+// A holder must stop starting work the lock protects once it is done; work
+// already in flight is the holder's to finish or roll back.
+func HeldContext(ctx context.Context) context.Context {
+	held, _ := ctx.Value(heldKey{}).(context.Context)
+	return held
+}
+
+// keepAlive renews key every ttl/3 until the returned stop is called, which
+// waits for the renewer to exit. Each successful renewal resets the key's
+// expiry to ttl after that renewal was sent. keepAlive calls lost and stops
+// renewing when a renewal finds the key no longer ours, or when ttl - ttl/6
+// passes after the last successful renewal was sent. Renewals go out ttl/3
+// apart, so that deadline falls between the second and third renewal after
+// the last success: one failed renewal is retried in time, two in a row give
+// the lock up with ttl/6 left before the key may expire and another process
+// take it. The deadline runs on its own timer, so a renewal stuck in Redis
+// cannot delay it.
+//
+// The ticker and the first deadline both start when keepAlive is called, just
+// after the winning SET returned, so the first cycle keeps the same spacing as
+// the rest. That SET started the key's expiry a round trip earlier, which the
+// ttl/6 left at the deadline more than covers.
+func keepAlive(ctx context.Context, r doer, key, token string, ttl time.Duration, lost func()) (stop func()) {
+	ttlSec := int(ttl.Seconds())
+	if ttlSec < 1 {
+		ttlSec = 1
+	}
+	margin := ttl - ttl/6
+	start := time.Now()
+	ticker := time.NewTicker(ttl / 3)
+	expired := make(chan struct{})
+	lostTimer := time.AfterFunc(time.Until(start.Add(margin)), func() {
+		log.G(ctx).Errorf("sandboxlock: no renewal of %s for %s, treating it as lost", key, margin)
+		lost()
+		close(expired)
+	})
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		defer lostTimer.Stop()
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-expired:
+				return
+			case <-ticker.C:
+			}
+			sent := time.Now()
+			reply, err := r.Do("EVAL", renewScript, 1, key, token, ttlSec)
+			if err != nil {
+				// The next tick retries; lostTimer decides when to give up.
+				log.G(ctx).Warnf("sandboxlock: renew %s failed: %v", key, err)
+				continue
+			}
+			if n, ok := reply.(int64); !ok || n != 1 {
+				log.G(ctx).Errorf("sandboxlock: lost %s while still holding it; stop renewing", key)
+				lostTimer.Stop()
+				lost()
+				return
+			}
+			// Stop reports false once the lock has already been given up.
+			if !lostTimer.Stop() {
+				return
+			}
+			lostTimer.Reset(time.Until(sent.Add(margin)))
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(done)
+			<-exited
+		})
+	}
+}
+
 func unlock(r doer, key, token string) error {
 	_, err := r.Do("EVAL", unlockScript, 1, key, token)
 	return err
 }
 
+// acquire takes the lock, retrying every opts.RetryInterval until ctx ends
+// unless opts.FailFast is set.
 func acquire(ctx context.Context, r doer, key, val string, opts Options) error {
 	ttlSec := int(opts.TTL.Seconds())
 	if ttlSec < 1 {

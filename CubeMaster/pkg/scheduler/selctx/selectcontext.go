@@ -8,6 +8,7 @@ package selctx
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -119,6 +120,18 @@ type RequestResource struct {
 	// local on the node" check. Used for S3 remote_ready cross-node restore
 	// where CubeCow loads objects on demand.
 	AllowNonLocalTemplate bool
+	// RootfsFormat is the rootfs format the sandbox runs on ("erofs"), or
+	// empty for ext4. A node must report the format to be a candidate.
+	RootfsFormat string
+}
+
+// RequiredRootfsFormat returns the rootfs format a node must support for the
+// request, or "" when every node qualifies.
+func (r *RequestResource) RequiredRootfsFormat() string {
+	if r == nil {
+		return ""
+	}
+	return strings.TrimSpace(r.RootfsFormat)
 }
 
 type ImageSpec struct {

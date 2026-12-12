@@ -31,8 +31,10 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/erofs"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/image"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/s3store"
+	"github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest"
 	"gorm.io/gorm"
 )
 
@@ -130,9 +132,11 @@ func (d *ArtifactDeleter) Delete(ctx context.Context, artifactID string) error {
 		return nil
 	}
 
-	// Delete the S3 object when the artifact was uploaded.
+	// Delete the S3 object when the artifact was uploaded. A layered EROFS
+	// artifact has no single object: its blobs are shared and belong to
+	// CubeMaster's blob GC, which releases them when the row goes.
 	var dataErrs []error
-	if d.s3Client != nil && templatecenter.ArtifactUsesObjectStore(&artifact) {
+	if d.s3Client != nil && templatecenter.ArtifactUsesObjectStore(&artifact) && !isEROFSArtifactRow(&artifact) {
 		if err := d.s3Client.Delete(ctx, artifact.ArtifactID); err != nil {
 			logger.Warnf("delete s3 object fail: %v", err)
 			dataErrs = append(dataErrs, fmt.Errorf("delete s3 object: %w", err))
@@ -189,6 +193,43 @@ func (d *ArtifactDeleter) Delete(ctx context.Context, artifactID string) error {
 		return nil
 	}
 	logger.Infof("artifact deleted")
+	return nil
+}
+
+// ErrInvalidRootfsBlobObjectKey reports a rootfs blob delete for a key that is
+// not a layered EROFS blob object key.
+var ErrInvalidRootfsBlobObjectKey = errors.New("not a rootfs blob object key")
+
+// ErrArtifactObjectStoreNotConfigured reports a rootfs blob delete on a TC
+// without an artifact object store. Layered EROFS blobs only exist in one.
+var ErrArtifactObjectStoreNotConfigured = errors.New("artifact object store is not configured")
+
+// DeleteRootfsBlobObject removes one stored object of a layered EROFS rootfs
+// blob. CubeMaster's blob GC requests it after committing the blob row to
+// DELETING; CubeMaster owns the blob rows, TC only removes the object.
+// Deleting an object that is already gone succeeds. Only keys under the
+// erofs/ root are accepted, so the endpoint cannot remove ext4 artifacts or
+// anything else in the store.
+func (d *ArtifactDeleter) DeleteRootfsBlobObject(ctx context.Context, objectKey string) error {
+	objectKey = strings.TrimSpace(objectKey)
+	if !rootfsmanifest.IsObjectKey(objectKey) {
+		return fmt.Errorf("%w: %q", ErrInvalidRootfsBlobObjectKey, objectKey)
+	}
+	if d.s3Client == nil {
+		return ErrArtifactObjectStoreNotConfigured
+	}
+	// The inject-path capture stored next to a layer blob goes with it. It
+	// is deleted first so a failure leaves the blob, and with it the retry.
+	if captureKey, ok := erofs.LayerCaptureObjectKey(objectKey); ok {
+		if err := d.s3Client.DeleteKey(ctx, captureKey); err != nil {
+			return fmt.Errorf("delete layer capture object %s: %w", captureKey, err)
+		}
+	}
+	if err := d.s3Client.DeleteKey(ctx, objectKey); err != nil {
+		return fmt.Errorf("delete rootfs blob object %s: %w", objectKey, err)
+	}
+	log.G(ctx).WithFields(map[string]any{"component": "rootfs_blob_delete", "object_key": objectKey}).
+		Infof("deleted rootfs blob object")
 	return nil
 }
 

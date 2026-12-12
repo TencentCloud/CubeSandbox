@@ -1226,11 +1226,17 @@ func prepareImagePmems(rootfsConfig []*virtiofs.CubeRootfsInfo) oci.SpecOpts {
 				if fileInfo != nil {
 					fileSize = fileInfo.Size()
 				}
+				// A layered EROFS composite is mounted erofs ro,dax in the
+				// guest; its record and superblock must agree.
+				fsType, err := pmem.ImageFsType(r.PmemFile)
+				if err != nil {
+					return fmt.Errorf("prepareImagePmems: %w", err)
+				}
 				tmpPmems = append(tmpPmems, pmem.CubePmem{
 					File:          r.PmemFile,
 					DiscardWrites: true,
 					SourceDir:     "/",
-					FsType:        "ext4",
+					FsType:        fsType,
 					Size:          fileSize,
 					ID:            fmt.Sprintf("%s-%d", constants.AnnotationPmemContainerPrefix, len(tmpPmems)),
 				})

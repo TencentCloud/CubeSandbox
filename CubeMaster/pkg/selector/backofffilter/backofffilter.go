@@ -13,6 +13,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 )
 
@@ -61,6 +62,11 @@ func (l *backofffilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error
 
 		if selCtx.Affinity.BackoffNodeSelector != nil && !selCtx.Affinity.BackoffNodeSelector.Match(n) {
 			log.G(selCtx.Ctx).Warnf("%s backoff affinity_out", n.IP)
+			continue
+		}
+		// The relaxed backoff conditions never relax the rootfs format.
+		if format := selCtx.ReqRes.RequiredRootfsFormat(); !nodemeta.NodeSupportsRootfsFormat(n, format) {
+			log.G(selCtx.Ctx).Warnf("%s backoff rootfs_format_out: does not report %s=%s", n.IP, nodemeta.ComponentCubeletRootfsFormats, format)
 			continue
 		}
 

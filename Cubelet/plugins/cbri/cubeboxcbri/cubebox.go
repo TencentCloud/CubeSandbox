@@ -282,6 +282,15 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			}
 		}
 
+		// Guest memory holds page cache and DAX mappings of the template
+		// rootfs bytes it was captured on: refuse a layered EROFS image built
+		// from another manifest.
+		if err := e.verifySnapshotRootfs(ctx, restoreStorageBackend(flowOpts), templateID, snapBasePath,
+			requestedTemplateImages(realReq)); err != nil {
+			logEntry.Errorf("snapshot rootfs check failed: %v", err)
+			return nil, ret.Err(errorcode.ErrorCode_PreConditionFailed, err.Error())
+		}
+
 		annotations[constants.AnnotationVMSnapshotPath] = snapBasePath
 		memoryVolURL := snapshotRestoreMemoryVolURLFromStorageInfo(flowOpts)
 		if memoryVolURL != "" {
@@ -516,12 +525,18 @@ func (e *cubeboxInstancePlugin) genPmemOpt(ctx context.Context, imageID string) 
 		if fileInfo != nil {
 			fileSize = fileInfo.Size()
 		}
+		// A layered EROFS composite is mounted erofs ro,dax in the guest;
+		// its record and superblock must agree.
+		fsType, err := pmem.ImageFsType(filePath)
+		if err != nil {
+			return fmt.Errorf("template rootfs %s: %w", imageID, err)
+		}
 
 		oldPmems = append(oldPmems, pmem.CubePmem{
 			File:          filePath,
 			DiscardWrites: true,
 			SourceDir:     "/",
-			FsType:        "ext4",
+			FsType:        fsType,
 			Size:          fileSize,
 			ID:            fmt.Sprintf("%s-%d", constants.AnnotationPmemCubeBoxImageIDPrefix, id),
 		})

@@ -106,6 +106,9 @@ spec:
             # volumeS3.* / builtin MinIO when global.env does not carry it;
             # placed before global.env so an operator entry still wins.
             {{- include "cube.artifactStoreEnv" . | nindent 12 }}
+            {{- with include "cube.rootfsFormatEnv" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- include "cube.artifactS3Env" . | nindent 12 }}
             {{- if (.Values.controlPlane.artifactStore).s3Backed }}
             {{- with include "cube.s3AddressingStyleEnv" (dict "name" $styleName "default" (.Values.controlPlane.artifactStore).s3AddressingStyle) }}

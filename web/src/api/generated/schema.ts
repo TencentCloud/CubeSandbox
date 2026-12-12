@@ -223,6 +223,13 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /**
+         * Attach a plugin volume to a running sandbox
+         * @description Mounts one existing plugin volume into a running sandbox. The same
+         *     volume, path, and readOnly flag can be sent again and succeeds. A
+         *     different path or flag is rejected. Pause, resume, and snapshot keep
+         *     the mount. There is no detach API.
+         */
         post: operations["attach_sandbox_volume"];
         delete?: never;
         options?: never;
@@ -612,9 +619,9 @@ export interface components {
             /**
              * Format: int32
              * @description Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
-             *     and a positive value ensures at least that much remaining lifetime. For an
-             *     already-running sandbox, a shorter positive window is ignored; use
-             *     POST /sandboxes/{id}/timeout to shorten it.
+             *     and a positive value ensures at least that much remaining idle time without
+             *     shortening a longer or unlimited window. Use POST /sandboxes/{id}/timeout
+             *     to shorten it.
              *     Zero and values below -1 are invalid.
              */
             timeout?: number | null;
@@ -699,6 +706,16 @@ export interface components {
             image: string;
             instanceType?: string | null;
             lifecycle?: null | components["schemas"]["TemplateLifecycle"];
+            /**
+             * Format: int32
+             * @description Maximum hotplug vCPU ceiling in millicores, e.g. 8000 means 8 vCPUs.
+             */
+            maxCpu?: number | null;
+            /**
+             * Format: int32
+             * @description Maximum hotplug memory ceiling in MiB, e.g. 8192.
+             */
+            maxMemory?: number | null;
             /**
              * Format: int32
              * @description Memory in MiB, e.g. 2000.
@@ -915,7 +932,7 @@ export interface components {
             diskSizeMB?: number | null;
             /**
              * Format: date-time
-             * @description Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+             * @description Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
              */
             endAt: string;
             envdVersion: string;
@@ -991,6 +1008,11 @@ export interface components {
             autoResume?: null | components["schemas"]["SandboxAutoResume"];
             /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs. */
             backend?: string | null;
+            /**
+             * Format: int32
+             * @description Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
+             */
+            cpu?: number | null;
             distributionScope?: string[] | null;
             envVars?: null | components["schemas"]["HashMap"];
             lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
@@ -1005,11 +1027,22 @@ export interface components {
             mcp?: {
                 [key: string]: Record<string, never>;
             } | null;
+            /**
+             * Format: int32
+             * @description Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
+             */
+            memory?: number | null;
             metadata?: null | components["schemas"]["HashMap"];
             network?: null | components["schemas"]["SandboxNetworkConfig"];
             restartBackoff?: null | components["schemas"]["RestartBackoff"];
             /** @description Never, OnFailure or Always. Omitted means Never. */
             restartPolicy?: string | null;
+            /**
+             * @description Optional target rootfs size as a Kubernetes quantity string in 512Mi
+             *     steps, up to 1Pi (e.g. `"2560Mi"`, `"20Gi"`). Scale-up only against
+             *     the template or snapshot baseline; shrinking is rejected.
+             */
+            rootfsSize?: string | null;
             secure?: boolean | null;
             templateID: string;
             /**
@@ -1271,7 +1304,7 @@ export interface components {
             domain?: string | null;
             /**
              * Format: date-time
-             * @description Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+             * @description Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
              */
             endAt: string;
             envdAccessToken?: string | null;
@@ -1302,11 +1335,9 @@ export interface components {
          * @description Sandbox lifecycle configuration. Mirrors the e2b SDK's `lifecycle` object —
          *     see https://e2b.dev/docs/sandbox/auto-resume for the canonical reference.
          *
-         *     `on_timeout` decides what happens when the sandbox idle timer fires; the
-         *     historical default is "kill" (delete the sandbox) which matches today's
-         *     behaviour. `auto_resume` only takes effect when `on_timeout = "pause"` —
-         *     it tells the proxy/sidecar to wake a paused sandbox up automatically when
-         *     activity arrives, instead of returning an error.
+         *     `on_timeout` selects the action when the sandbox is idle: "kill" (delete,
+         *     the default) or "pause". With "pause", enabling `auto_resume` allows an
+         *     authorized incoming request to wake the sandbox.
          */
         SandboxLifecycleConfig: {
             /**
@@ -1402,6 +1433,19 @@ export interface components {
         };
         /** @enum {string} */
         SandboxOnTimeout: "kill" | "pause";
+        /**
+         * @description Body of `202 Accepted` from POST /sandboxes/{id}/resume: the resume did
+         *     not finish within the request budget. It may still be running on the
+         *     server or may not have started yet, so call resume or connect again; a
+         *     resume still running is waited for, not repeated. Success is 201, or 409
+         *     while GET /sandboxes/{id} shows the sandbox running.
+         */
+        SandboxResumeAccepted: {
+            message: string;
+            sandboxID: string;
+            /** @description Always `resuming`. */
+            state: string;
+        };
         /**
          * @description State of the sandbox (running | paused | pausing | unknown)
          * @enum {string}
@@ -1870,6 +1914,17 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
+            /** @description Sandbox state cannot be confirmed yet; retry */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
         };
     };
     kill_sandbox: {
@@ -1999,7 +2054,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry */
+            /** @description The sandbox state or requested minimum idle window could not be confirmed, or the request did not finish within the request budget (a resume of a paused sandbox continues on the server); retry */
             503: {
                 headers: {
                     /** @description Seconds a client should wait before retrying connect */
@@ -2330,6 +2385,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
+            /** @description Another lifecycle operation prevents changing the timeout */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Unexpected backend error */
             500: {
                 headers: {
@@ -2364,6 +2428,17 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Sandbox"];
+                };
+            };
+            /** @description The resume did not finish within the request budget. It may still be running on the server, or may not have started yet (for example while it waits for another lifecycle operation on the sandbox). Call resume or connect again: a resume still running is waited for, not repeated. Success is 201, or 409 while GET /sandboxes/{sandboxID} shows the sandbox running. A paused sandbox after a 202 does not mean the resume failed; call resume again */
+            202: {
+                headers: {
+                    /** @description Seconds a client should wait before calling resume again */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxResumeAccepted"];
                 };
             };
             /** @description Invalid timeout value */
@@ -2627,6 +2702,15 @@ export interface operations {
             };
             /** @description Sandbox not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Another lifecycle operation prevents changing the timeout */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3404,7 +3488,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry */
+            /** @description The sandbox state or requested minimum idle window could not be confirmed, or the request did not finish within the request budget (a resume of a paused sandbox continues on the server); retry */
             503: {
                 headers: {
                     /** @description Seconds a client should wait before retrying connect */
@@ -3668,6 +3752,54 @@ export interface operations {
             };
         };
     };
+    delete_volume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifier of the volume */
+                volumeID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successfully deleted a volume */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     volume_content_url: {
         parameters: {
             query?: never;
@@ -3740,54 +3872,6 @@ export interface operations {
             };
             /** @description Volume driver does not support content access */
             501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-        };
-    };
-    delete_volume: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Identifier of the volume */
-                volumeID: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successfully deleted a volume */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Authentication error */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description Server error */
-            500: {
                 headers: {
                     [name: string]: unknown;
                 };

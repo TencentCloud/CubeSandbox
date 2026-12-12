@@ -114,6 +114,10 @@ changes. A zero replica count does not prove that terminating pods have exited. 
 {{- if and .Values.controlPlane.enabled $s3Backed (eq $artifactBackend "fs") }}
 {{- fail "controlPlane.artifactStore.backend=fs cannot be combined with controlPlane.artifactStore.s3Backed=true" }}
 {{- end }}
+{{- $rootfsFormat := include "cube.rootfsFormat" . }}
+{{- if not (has $rootfsFormat (list "ext4" "erofs")) }}
+{{- fail (printf "controlPlane.artifactStore.rootfsFormat must be ext4 or erofs, got %q" $rootfsFormat) }}
+{{- end }}
 {{- if and .Values.controlPlane.enabled $s3Backed }}
 {{- /* s3Backed only works when a COMPLETE CUBE_S3_* set
 (ENDPOINT+BUCKET+ACCESS_KEY_ID+SECRET_ACCESS_KEY) actually reaches BOTH the

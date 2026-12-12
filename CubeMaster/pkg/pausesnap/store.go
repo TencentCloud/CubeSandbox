@@ -99,8 +99,12 @@ type Record struct {
 	RemoteStatus        string
 	OriginHostFactsJSON string
 	ExportUUIDs         string
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	// RootfsArtifactID is the rootfs artifact the binding pins. Empty when the
+	// sandbox runs on no Master-managed artifact or the binding has not been
+	// backfilled yet.
+	RootfsArtifactID string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 // DerivedRemoteStatus returns the effective remote replication status to report
@@ -164,7 +168,9 @@ func List(ctx context.Context, opts ListOptions) ([]*Record, error) {
 	return out, nil
 }
 
-// Begin allocates snapshotID and inserts a CREATING pause binding.
+// Begin allocates snapshotID and inserts a CREATING pause binding. The binding
+// pins the rootfs artifact named by the sandbox's persisted create spec, so
+// the artifact outlives template deletion or rebuild until Resume or Delete.
 func Begin(ctx context.Context, sandboxID, nodeID, nodeIP, instanceType, backend string) (string, error) {
 	client := getDB()
 	if client == nil {
@@ -196,6 +202,7 @@ func Begin(ctx context.Context, sandboxID, nodeID, nodeIP, instanceType, backend
 		Backend:             normalized,
 		RemoteStatus:        constants.SnapshotRemoteStatus(normalized),
 		OriginHostFactsJSON: freezeOriginHostFacts(ctx, nodeID),
+		RootfsArtifactID:    rootfsArtifactPinAtPause(ctx, client, sandboxID),
 	}
 	if err := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).Create(row).Error; err != nil {
 		return "", err
@@ -544,6 +551,7 @@ func recordFromModel(row *models.PauseSnapshotRecord) *Record {
 		RemoteStatus:        row.RemoteStatus,
 		OriginHostFactsJSON: row.OriginHostFactsJSON,
 		ExportUUIDs:         row.ExportUUIDs,
+		RootfsArtifactID:    rootfsArtifactIDValue(row.RootfsArtifactID),
 		CreatedAt:           row.CreatedAt,
 		UpdatedAt:           row.UpdatedAt,
 	}

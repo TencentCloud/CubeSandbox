@@ -5,6 +5,8 @@
 package models
 
 import (
+	"time"
+
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"gorm.io/gorm"
 )
@@ -43,10 +45,62 @@ type RootfsArtifact struct {
 	CubeEgressCABaked          bool   `json:"cube_egress_ca_baked" gorm:"column:cube_egress_ca_baked"`
 	CubeEgressCAFingerprint    string `json:"cube_egress_ca_fingerprint" gorm:"column:cube_egress_ca_fingerprint"`
 	CubeEgressCATargetsWritten int    `json:"cube_egress_ca_targets_written" gorm:"column:cube_egress_ca_targets_written"`
+
+	// RootfsFormat is "ext4" (the Ext4* columns describe one image file) or
+	// "erofs" (RootfsManifest lists the blobs in t_cube_rootfs_blob). Rows
+	// written before the column existed read as ext4.
+	RootfsFormat         string `json:"rootfs_format" gorm:"column:rootfs_format;default:ext4"`
+	RootfsManifest       string `json:"rootfs_manifest" gorm:"column:rootfs_manifest"`
+	RootfsManifestDigest string `json:"rootfs_manifest_digest" gorm:"column:rootfs_manifest_digest"`
 }
 
 func (RootfsArtifact) TableName() string {
 	return constants.RootfsArtifactTableName
+}
+
+// RootfsBlob is one stored object of a layered EROFS rootfs artifact. Layer
+// blobs are shared by every artifact built with the same converter that has
+// the layer; meta and inject blobs belong to one artifact. Status moves
+// AVAILABLE -> DELETE_PENDING once no artifact links the blob, and the blob
+// GC moves an expired one to DELETING before it deletes the object and then
+// the row.
+type RootfsBlob struct {
+	ID                  uint       `json:"id" gorm:"column:id;primaryKey"`
+	BlobKey             string     `json:"blob_key" gorm:"column:blob_key;size:255;uniqueIndex:uniq_rootfs_blob_key"`
+	Role                string     `json:"role" gorm:"column:role"`
+	ConverterID         string     `json:"converter_id" gorm:"column:converter_id"`
+	DiffID              string     `json:"diff_id" gorm:"column:diff_id"`
+	SHA256              string     `json:"sha256" gorm:"column:sha256"`
+	SizeBytes           int64      `json:"size_bytes" gorm:"column:size_bytes"`
+	CompressedSizeBytes int64      `json:"compressed_size_bytes" gorm:"column:compressed_size_bytes"`
+	ObjectKey           string     `json:"object_key" gorm:"column:object_key"`
+	Status              string     `json:"status" gorm:"column:status"`
+	DeletePendingAt     *time.Time `json:"delete_pending_at" gorm:"column:delete_pending_at"`
+	// LeaseUntil holds the blob for a build that decided to reuse it: the
+	// blob GC does not delete a blob whose lease has not expired.
+	LeaseUntil     *time.Time `json:"lease_until" gorm:"column:lease_until"`
+	DeleteAttempts int        `json:"delete_attempts" gorm:"column:delete_attempts"`
+	CreatedAt      time.Time  `json:"created_at" gorm:"column:created_at"`
+	UpdatedAt      time.Time  `json:"updated_at" gorm:"column:updated_at"`
+}
+
+func (RootfsBlob) TableName() string {
+	return constants.RootfsBlobTableName
+}
+
+// RootfsArtifactBlob links an artifact to one of its blobs at its position
+// in the composite image (0 is meta, then layers bottom first, inject last).
+type RootfsArtifactBlob struct {
+	ID         uint      `json:"id" gorm:"column:id;primaryKey"`
+	ArtifactID string    `json:"artifact_id" gorm:"column:artifact_id;size:128;uniqueIndex:uniq_rootfs_artifact_blob_index,priority:1"`
+	BlobIndex  int       `json:"blob_index" gorm:"column:blob_index;uniqueIndex:uniq_rootfs_artifact_blob_index,priority:2"`
+	Role       string    `json:"role" gorm:"column:role"`
+	BlobKey    string    `json:"blob_key" gorm:"column:blob_key;size:255;index:idx_rootfs_artifact_blob_key"`
+	CreatedAt  time.Time `json:"created_at" gorm:"column:created_at"`
+}
+
+func (RootfsArtifactBlob) TableName() string {
+	return constants.RootfsArtifactBlobTableName
 }
 
 type TemplateImageJob struct {

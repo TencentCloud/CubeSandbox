@@ -19,6 +19,7 @@
 #    ./setup_dep.sh --print-stamp spdk|aws
 #    ./setup_dep.sh --print-target-arch
 #    ./setup_dep.sh --print-configure-args
+#    ./setup_dep.sh --print-dpdkbuild-flags
 #    ./setup_dep.sh --emit-builder-prebuilt   # image build only
 #
 #  Environment, for when the defaults are wrong:
@@ -29,6 +30,11 @@
 #                          portable release baseline (haswell on x86_64,
 #                          armv8.2-a+crypto on aarch64), not native.
 #    SPDK_CONFIGURE_ARGS   replaces SPDK's ./configure arguments outright
+#    DPDKBUILD_FLAGS       extra flags for DPDK's meson. Default on aarch64 is
+#                          -Dplatform=generic, so DPDK does not follow the
+#                          build machine's SoC (neoverse-n2/-v3 on CI arm64
+#                          runners; gcc-10 cannot target them). Empty on
+#                          x86_64, where native is the generic x86 baseline.
 #    SPDK_COMMIT           the pinned upstream baseline
 #
 #  Two dependencies, installed under deps/ unless the builder image has a
@@ -118,6 +124,29 @@ if [ -z "${SPDK_CONFIGURE_ARGS:-}" ]; then
 	SPDK_CONFIGURE_ARGS="--enable-debug --without-nvme-cuse --target-arch=${SPDK_TARGET_ARCH}"
 fi
 
+# DPDK's meson decides DPDK's own -mcpu, and SPDK's --target-arch does not
+# reach it. With DPDK's default platform=native its meson reads the build
+# host's SoC (config/arm/armv8_machine.py) and picks the matching -mcpu --
+# neoverse-n2 on one CI runner generation, neoverse-v3 on the next -- and
+# errors out when the compiler cannot target it: gcc-10, the newest Ubuntu
+# 20.04 ships, knows nothing past neoverse-v2. SPDK's dpdkbuild/Makefile
+# forces platform=generic only on hosts it does not recognize, so a runner
+# with a known-but-untargetable SoC dies in `meson setup`. platform=generic
+# builds DPDK for plain armv8-a, the same baseline as SPDK_TARGET_ARCH, so
+# DPDK runs everywhere the SPDK half does. dpdkbuild/Makefile appends
+# $(DPDKBUILD_FLAGS) to its meson command line; meson keeps the last value
+# of a repeated -D, so this agrees with whatever SPDK itself adds. An
+# explicit DPDKBUILD_FLAGS from the caller wins.
+if [ "$(s3lvol_host_machine)" = aarch64 ] || [ "$(s3lvol_host_machine)" = arm64 ]; then
+	# ${VAR+x} is empty both when unset and when set-but-empty under set -u,
+	# so tell "caller said nothing" (x is empty) from "caller set it, even to
+	# nothing" (x is x) here. DPDKBUILD_FLAGS= then means a deliberate native
+	# DPDK on a host whose compiler can target its SoC.
+	if [ "${DPDKBUILD_FLAGS+x}" != "x" ]; then
+		DPDKBUILD_FLAGS="-Dplatform=generic"
+	fi
+fi
+
 JOBS="$(nproc 2>/dev/null || echo 4)"
 MODE="setup"
 FORCE=0
@@ -148,6 +177,9 @@ while [ $# -gt 0 ]; do
 		;;
 	--print-configure-args)
 		MODE="print-configure-args"
+		;;
+	--print-dpdkbuild-flags)
+		MODE="print-dpdkbuild-flags"
 		;;
 	--emit-builder-prebuilt)
 		MODE="emit-builder-prebuilt"
@@ -273,9 +305,20 @@ spdk_patches_hash()
 
 spdk_recipe_stamp()
 {
-	printf 'commit=%s\nconfigure=%s\npatches=%s\n' \
-		"${SPDK_COMMIT}" "${SPDK_CONFIGURE_ARGS}" "$(spdk_patches_hash)" \
-		| digest_sha256
+	# The dpdk line is emitted only when DPDK flags are in play, so an x86_64
+	# stamp -- where the default is no flags -- is byte-identical to a stamp
+	# computed before the flags existed, and an existing prebuilt does not go
+	# stale for nothing.
+	if [ -n "${DPDKBUILD_FLAGS:-}" ]; then
+		printf 'commit=%s\nconfigure=%s\ndpdk=%s\npatches=%s\n' \
+			"${SPDK_COMMIT}" "${SPDK_CONFIGURE_ARGS}" "${DPDKBUILD_FLAGS}" \
+			"$(spdk_patches_hash)" \
+			| digest_sha256
+	else
+		printf 'commit=%s\nconfigure=%s\npatches=%s\n' \
+			"${SPDK_COMMIT}" "${SPDK_CONFIGURE_ARGS}" "$(spdk_patches_hash)" \
+			| digest_sha256
+	fi
 }
 
 spdk_stamp_file()
@@ -434,6 +477,13 @@ spdk_build()
 		export CC="${CC:-gcc-10}"
 		export CXX="${CXX:-g++-10}"
 		log "spdk: using ${CC} (ISA-L SVE needs arm_sve.h)"
+	fi
+
+	# Reaches dpdkbuild/Makefile's meson line through the environment; see
+	# the DPDKBUILD_FLAGS default near SPDK_TARGET_ARCH for why it is set.
+	if [ -n "${DPDKBUILD_FLAGS:-}" ]; then
+		export DPDKBUILD_FLAGS
+		log "spdk: DPDK meson flags ${DPDKBUILD_FLAGS}"
 	fi
 
 	if [ ! -f "${SPDK_DIR}/mk/config.mk" ] || [ "${FORCE}" -eq 1 ]; then
@@ -1046,6 +1096,11 @@ fi
 
 if [ "${MODE}" = "print-configure-args" ]; then
 	printf '%s\n' "${SPDK_CONFIGURE_ARGS}"
+	exit 0
+fi
+
+if [ "${MODE}" = "print-dpdkbuild-flags" ]; then
+	printf '%s\n' "${DPDKBUILD_FLAGS:-}"
 	exit 0
 fi
 

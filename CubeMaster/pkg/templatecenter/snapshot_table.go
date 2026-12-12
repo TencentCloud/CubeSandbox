@@ -204,6 +204,9 @@ type RestoreSource struct {
 	InstanceType              string
 	ExportUUIDs               string
 	RootfsSizeBytesAtSnapshot uint64
+	// RootfsFormat is the format of the artifact the snapshot pins ("erofs"),
+	// or empty for ext4.
+	RootfsFormat string
 }
 
 // GetSnapshotRestoreSource loads backend, remote_status, origin node and
@@ -216,6 +219,13 @@ func GetSnapshotRestoreSource(ctx context.Context, snapshotID string) (*RestoreS
 	if snapshotRejectsNewUse(rec.Status) {
 		return nil, wrapSnapshotNotFound(snapshotID)
 	}
+	format, err := RootfsArtifactFormat(ctx, rec.RootfsArtifactID)
+	if err != nil {
+		return nil, fmt.Errorf("rootfs format of snapshot %s artifact %s: %w", snapshotID, rec.RootfsArtifactID, err)
+	}
+	if format == RootfsFormatExt4 {
+		format = ""
+	}
 	return &RestoreSource{
 		SnapshotID:                rec.SnapshotID,
 		Backend:                   rec.Backend,
@@ -227,6 +237,7 @@ func GetSnapshotRestoreSource(ctx context.Context, snapshotID string) (*RestoreS
 		InstanceType:              rec.InstanceType,
 		ExportUUIDs:               rec.ExportUUIDs,
 		RootfsSizeBytesAtSnapshot: rec.RootfsSizeBytesAtSnapshot,
+		RootfsFormat:              format,
 	}, nil
 }
 

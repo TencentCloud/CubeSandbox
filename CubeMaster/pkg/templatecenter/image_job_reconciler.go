@@ -256,6 +256,8 @@ func resumeStuckBuiltJobs(ctx context.Context) error {
 			}); updErr != nil {
 				logger.Errorf("job %s: mark FAILED: %v", job.JobID, updErr)
 			}
+			// The objects an EROFS build stored will never be registered.
+			abandonUnregisteredRootfsBlobs(jobCtx, result)
 			telemetry.End(span, err)
 			continue
 		}
@@ -276,7 +278,8 @@ func resumeStuckBuiltJobs(ctx context.Context) error {
 
 // remoteBuildResultFromResultJSON rebuilds the artifact metadata from the
 // terminal callback payload the handler stored in result_json. This is the
-// reason the raw payload is persisted there.
+// reason the raw payload is persisted there. When the payload decodes but
+// cannot be replayed, the decoded result is returned with the error.
 func remoteBuildResultFromResultJSON(payload string) (*RemoteBuildResult, error) {
 	if strings.TrimSpace(payload) == "" {
 		return nil, errors.New("result_json is empty")
@@ -302,6 +305,9 @@ func remoteBuildResultFromResultJSON(payload string) (*RemoteBuildResult, error)
 		CubeEgressCAFingerprint string `json:"cube_egress_ca_fingerprint"`
 		CubeEgressCATargets     int    `json:"cube_egress_ca_targets_written"`
 		ResolvedUser            any    `json:"resolved_user"`
+		RootfsFormat            string `json:"rootfs_format"`
+		RootfsManifest          any    `json:"rootfs_manifest"`
+		ReusedDiffIDs           []any  `json:"reused_diff_ids"`
 	}
 	if err := json.Unmarshal([]byte(payload), &raw); err != nil {
 		return nil, fmt.Errorf("decode result_json: %w", err)
@@ -322,9 +328,14 @@ func remoteBuildResultFromResultJSON(payload string) (*RemoteBuildResult, error)
 		CubeEgressCAFingerprint: raw.CubeEgressCAFingerprint,
 		CubeEgressCATargets:     raw.CubeEgressCATargets,
 		ResolvedUser:            DecodeResolvedTemplateUser(raw.ResolvedUser),
+		RootfsFormat:            strings.TrimSpace(raw.RootfsFormat),
+		RootfsManifest:          RootfsManifestText(raw.RootfsManifest),
+		ReusedDiffIDs:           StringList(raw.ReusedDiffIDs),
 	}
 	if err := result.Validate(); err != nil {
-		return nil, err
+		// The decoded result still names what the build stored; the caller
+		// hands those objects to the blob GC.
+		return result, err
 	}
 	// The ext4 must still be on disk. CubeMaster and CubeTemplateCenter share
 	// the artifact volume, mounted at possibly different roots (design §9.7),
@@ -337,7 +348,9 @@ func remoteBuildResultFromResultJSON(payload string) (*RemoteBuildResult, error)
 	// file is a cache that may legitimately be absent -- on a multi-replica /
 	// un-colocated deployment the resume replay can land on a master that
 	// never shared TC's disk at all.
-	if result.ArtifactURL == "" {
+	// EROFS results have no ext4 file at all: their blobs live in the object
+	// store and registration checks their rows instead.
+	if result.ArtifactURL == "" && !result.isEROFS() {
 		if _, err := os.Stat(result.Ext4Path); err != nil {
 			return nil, fmt.Errorf("artifact file %s is gone: %w", result.Ext4Path, err)
 		}

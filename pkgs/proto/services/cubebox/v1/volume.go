@@ -40,3 +40,8 @@ const ExtVolumeCreateReportFailed = "cube-volume-create-report-failed"
 
 // Create-from-pause did not fit this node.
 const ExtResumeCapacityRejected = "cube.resume.capacity_rejected"
+
+// ExtResumeRootfsUnavailable is set to "true" on a failed Create whose rootfs
+// this node could not prepare (ret code RootfsUnavailable). Another node may
+// still succeed. Despite the name it is set for every Create, not only resume.
+const ExtResumeRootfsUnavailable = "cube.resume.rootfs_unavailable"

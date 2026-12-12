@@ -1,5 +1,89 @@
 # syntax=docker/dockerfile:1.7
 
+# ── erofs-utils stage ──────────────────────────────────────────────────────────
+# Layered EROFS rootfs: CubeTemplateCenter converts image layers with exactly
+# this mkfs.erofs release (pinned in pkgs/rootfsmanifest, which derives the
+# converter id from it); any other version disables EROFS builds. Built for the
+# target platform, static, and without any optional library: the blobs are
+# uncompressed, so the output does not depend on them, and erofs-utils would
+# otherwise link whatever optional libraries (openssl, libxml2, json-c,
+# libcurl, ...) the build host happens to have. The same stage is in
+# CubeTemplateCenter/docker/Dockerfile, docker/Dockerfile.builder and
+# deploy/one-click/CubeTemplateCenter/Dockerfile; keep the three identical.
+FROM ubuntu:24.04 AS erofs-utils
+ARG EROFS_UTILS_VERSION=1.9.4
+ARG EROFS_UTILS_SHA256=46ce2f7dfe6a7d9bb6bff9611ecd62d5e3e194aa677cae2f25064b511d61aaa8
+ARG EROFS_UTILS_GITHUB_SHA256=7d135aa2550326a5acf20f53c518aea5a8900015ce50700044e40f818c31dd80
+# APT_MIRROR_BASE (make builder-image MIRROR=cn) points apt at a mirror the
+# same way the builder image does: amd64 under ${APT_MIRROR_BASE}/ubuntu,
+# arm64 under ${APT_MIRROR_BASE}/ubuntu-ports. Empty, or GITHUB_ACTIONS=true,
+# keeps the upstream archive. As in the builder image, ca-certificates comes
+# from the upstream archive first, since a mirror may redirect to https.
+ARG APT_MIRROR_BASE=
+ARG GITHUB_ACTIONS=false
+RUN set -eux; \
+    if [ "${GITHUB_ACTIONS}" != "true" ] && [ -n "${APT_MIRROR_BASE}" ]; then \
+        case "${APT_MIRROR_BASE}" in \
+            http://*|https://*) ;; \
+            *) echo "APT_MIRROR_BASE must be an http(s) URL: ${APT_MIRROR_BASE}" >&2; exit 1;; \
+        esac; \
+        case "${APT_MIRROR_BASE}" in \
+            *[\$\`\"\;\!\&\|\\]*) echo "APT_MIRROR_BASE contains characters unsafe for sed: ${APT_MIRROR_BASE}" >&2; exit 1;; \
+        esac; \
+        apt-get update -o Acquire::Retries=3; \
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates; \
+        for list in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do \
+            [ -f "${list}" ] || continue; \
+            sed -i "s|http://archive.ubuntu.com/ubuntu|${APT_MIRROR_BASE}/ubuntu|g; \
+                    s|http://security.ubuntu.com/ubuntu|${APT_MIRROR_BASE}/ubuntu|g; \
+                    s|http://ports.ubuntu.com/ubuntu-ports|${APT_MIRROR_BASE}/ubuntu-ports|g" "${list}"; \
+        done; \
+    fi
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        autoconf \
+        automake \
+        build-essential \
+        ca-certificates \
+        curl \
+        libtool \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+# kernel.org is the canonical home of the tarball, but not every build
+# network reaches it (GitHub's arm64 runners cannot connect to it at all),
+# so retry briefly and then fall back to the GitHub mirror. The two archives
+# are byte-identical after extraction, but not as tarballs; each source has
+# its own pinned digest.
+RUN set -eux; \
+    if curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --retry-all-errors \
+            -o /tmp/erofs-utils.tar.gz \
+            "https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-v${EROFS_UTILS_VERSION}.tar.gz"; then \
+        echo "${EROFS_UTILS_SHA256}  /tmp/erofs-utils.tar.gz" | sha256sum -c -; \
+    else \
+        echo "kernel.org unreachable; falling back to the GitHub mirror" >&2; \
+        curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --retry-all-errors \
+            -o /tmp/erofs-utils.tar.gz \
+            "https://github.com/erofs/erofs-utils/archive/refs/tags/v${EROFS_UTILS_VERSION}.tar.gz"; \
+        echo "${EROFS_UTILS_GITHUB_SHA256}  /tmp/erofs-utils.tar.gz" | sha256sum -c -; \
+    fi; \
+    tar -xzf /tmp/erofs-utils.tar.gz --strip-components=1; \
+    rm -f /tmp/erofs-utils.tar.gz; \
+    ./autogen.sh; \
+    ./configure --enable-static --disable-shared \
+        --disable-fuse --disable-lz4 --disable-lzma \
+        --without-zlib --without-libzstd --without-libdeflate --without-qpl --without-xxhash \
+        --without-uuid --without-selinux --without-libcurl --without-openssl --without-libxml2 \
+        --without-json-c --without-libnl3; \
+    make -j"$(nproc)" LDFLAGS="-all-static"; \
+    install -s -m 0755 mkfs/mkfs.erofs /usr/local/bin/mkfs.erofs; \
+    install -s -m 0755 fsck/fsck.erofs /usr/local/bin/fsck.erofs; \
+    /usr/local/bin/mkfs.erofs --version | grep -qx "mkfs.erofs (erofs-utils) ${EROFS_UTILS_VERSION}"; \
+    for bin in /usr/local/bin/mkfs.erofs /usr/local/bin/fsck.erofs; do \
+        if ldd "$bin" >/dev/null 2>&1; then echo "$bin is not statically linked" >&2; exit 1; fi; \
+    done
+
+# ── Builder stage ──────────────────────────────────────────────────────────────
 FROM ubuntu:20.04
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -147,6 +231,7 @@ RUN . /etc/buildenv \
         unzip \
         uuid-dev \
         wget \
+        xfsprogs \
         xz-utils \
         zip \
         zlib1g-dev \
@@ -273,10 +358,26 @@ RUN chmod +x /tmp/s3lvol-dep/setup_dep.sh \
     && /tmp/s3lvol-dep/setup_dep.sh --jobs "$(nproc)" --emit-builder-prebuilt \
     && rm -rf /tmp/s3lvol-dep
 
+# The pinned mkfs.erofs (see the erofs-utils stage): CubeTemplateCenter tests
+# that convert with the real converter find it through
+# CUBE_TEMPLATE_CENTER_MKFS_EROFS, and fail instead of skipping in CI.
+# The label lets `make builder-image` rebuild an image that predates it.
+COPY --from=erofs-utils /usr/local/bin/mkfs.erofs /usr/local/bin/fsck.erofs /usr/local/bin/
+ENV CUBE_TEMPLATE_CENTER_MKFS_EROFS=/usr/local/bin/mkfs.erofs
+ARG EROFS_UTILS_VERSION=1.9.4
+RUN mkfs.erofs --version | grep -qx "mkfs.erofs (erofs-utils) ${EROFS_UTILS_VERSION}"
+
+# xfsprogs backs the loopback XFS of the Cubelet reflink tests
+# (Cubelet/hack/reflink-xfs-test.sh); the org.cubesandbox.xfsprogs label
+# below lets builder-image notice an older image without it.
+RUN mkfs.xfs -V
+
 ARG S3LVOL_SPDK_STAMP=unknown
 ARG S3LVOL_AWS_STAMP=unknown
 LABEL org.cubesandbox.s3lvol.spdk-stamp="${S3LVOL_SPDK_STAMP}" \
-      org.cubesandbox.s3lvol.aws-stamp="${S3LVOL_AWS_STAMP}"
+      org.cubesandbox.s3lvol.aws-stamp="${S3LVOL_AWS_STAMP}" \
+      org.cubesandbox.erofs-utils.version="${EROFS_UTILS_VERSION}" \
+      org.cubesandbox.xfsprogs="1"
 
 WORKDIR /workspace
 

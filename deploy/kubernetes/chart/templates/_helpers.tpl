@@ -1996,6 +1996,26 @@ sock={{ include "cube.s3lvolSocketPath" . }}; test -S "${sock}" && python3 /opt/
 {{- end }}
 {{- end -}}
 
+{{/*
+Rootfs format of new template builds, normalized; empty means ext4.
+validate.yaml rejects anything but ext4 and erofs.
+*/}}
+{{- define "cube.rootfsFormat" -}}
+{{- ((.Values.controlPlane.artifactStore).rootfsFormat) | default "ext4" | toString | trim | lower -}}
+{{- end -}}
+
+{{/*
+CUBE_ROOTFS_FORMAT for CubeMaster. Rendered only for erofs: CubeMaster builds
+ext4 without it, so the default render stays byte-identical to releases that
+predate the setting.
+*/}}
+{{- define "cube.rootfsFormatEnv" -}}
+{{- if eq (include "cube.rootfsFormat" .) "erofs" -}}
+- name: CUBE_ROOTFS_FORMAT
+  value: "erofs"
+{{- end -}}
+{{- end -}}
+
 {{- define "cube.opsStoreBackend" -}}
 {{- $raw := (((.Values.cubeOps).store).backend) | default "s3" | toString | lower | trim -}}
 {{- if eq $raw "fs" -}}fs{{- else -}}s3{{- end -}}

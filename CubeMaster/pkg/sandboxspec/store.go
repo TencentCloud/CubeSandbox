@@ -644,6 +644,55 @@ func VolumeIDs(spec *sandboxtypes.CreateCubeSandboxReq) []string {
 	return out
 }
 
+// RootfsArtifactID returns the Master-managed rootfs artifact a create request
+// runs on: the top-level artifact annotation, else the first non-empty
+// container image annotation. Empty means the request names no artifact.
+func RootfsArtifactID(spec *sandboxtypes.CreateCubeSandboxReq) string {
+	if spec == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(spec.Annotations[constants.CubeAnnotationRootfsArtifactID]); id != "" {
+		return id
+	}
+	for _, container := range spec.Containers {
+		if container == nil || container.Image == nil {
+			continue
+		}
+		if id := strings.TrimSpace(container.Image.Annotations[constants.CubeAnnotationRootfsArtifactID]); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// RootfsFormat returns the rootfs format a create request runs on, from the
+// same annotations as RootfsArtifactID: "erofs" for a layered EROFS artifact,
+// "" otherwise (ext4, or a request that names no Master-managed artifact).
+// Any source naming erofs wins: a top-level "ext4" annotation must not let a
+// request whose image is EROFS bypass node filtering. Requests persisted
+// before formats existed carry no format and are ext4.
+func RootfsFormat(spec *sandboxtypes.CreateCubeSandboxReq) string {
+	if spec == nil {
+		return ""
+	}
+	if isEROFSFormat(spec.Annotations[constants.CubeAnnotationRootfsFormat]) {
+		return "erofs"
+	}
+	for _, container := range spec.Containers {
+		if container == nil || container.Image == nil {
+			continue
+		}
+		if isEROFSFormat(container.Image.Annotations[constants.CubeAnnotationRootfsFormat]) {
+			return "erofs"
+		}
+	}
+	return ""
+}
+
+func isEROFSFormat(format string) bool {
+	return strings.EqualFold(strings.TrimSpace(format), "erofs")
+}
+
 // UnreferencedVolumeIDs returns candidates no remaining spec on hostID references;
 // ignoredSandboxIDs skip sandboxes, ignoredVolumes skip specific volumes.
 func UnreferencedVolumeIDs(ctx context.Context, hostID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) ([]string, error) {

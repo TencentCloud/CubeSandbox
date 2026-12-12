@@ -8,6 +8,23 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use std::time::Duration;
+
+/// Default bound on one auth callback for routes that set
+/// AuthCallbackTimeout (resume and connect), equal to the default route
+/// budget. Other routes keep an unbounded callback.
+pub(crate) const RESUME_AUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Request extension a route group sets to bound its auth callback. Resume
+/// and connect use it so a slow callback cannot use up the budget they
+/// measure from the request's arrival; the request then gets 503 with
+/// Retry-After instead of a route timeout.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AuthCallbackTimeout(pub(crate) Duration);
+
+/// Seconds a client should wait before retrying after a bounded auth
+/// callback timed out.
+const AUTH_CALLBACK_RETRY_AFTER_SECS: u64 = 2;
 
 /// Auth credential extracted from the request headers.
 #[derive(Debug)]
@@ -136,11 +153,18 @@ pub async fn unified_auth(
     // Build the callback POST, forwarding the credential headers, request path, and HTTP method.
     // X-Request-Method is required for correct authz: the same path (e.g. /templates/:id)
     // serves GET/POST/DELETE/PATCH, so path alone is insufficient to distinguish read vs write.
-    let req_builder = state
+    let callback_timeout = request
+        .extensions()
+        .get::<AuthCallbackTimeout>()
+        .map(|AuthCallbackTimeout(timeout)| *timeout);
+    let mut req_builder = state
         .http_client
         .post(&callback_url)
         .header("X-Request-Path", &request_path)
         .header("X-Request-Method", &request_method);
+    if let Some(timeout) = callback_timeout {
+        req_builder = req_builder.timeout(timeout);
+    }
 
     let req_builder = match &credential {
         AuthCredential::Bearer(token) => {
@@ -151,6 +175,13 @@ pub async fn unified_auth(
 
     let callback_resp = req_builder.send().await.map_err(|e| {
         tracing::error!(error = %e, callback_url = %callback_url, "auth callback request failed");
+        if callback_timeout.is_some() && e.is_timeout() {
+            return AppError::ServiceUnavailable {
+                message: "authentication did not finish within the request budget; retry"
+                    .to_string(),
+                retry_after: AUTH_CALLBACK_RETRY_AFTER_SECS,
+            };
+        }
         AppError::Internal(anyhow::anyhow!("Auth callback unreachable: {}", e))
     })?;
 

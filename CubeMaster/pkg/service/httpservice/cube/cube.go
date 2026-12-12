@@ -45,6 +45,12 @@ const (
 	ListInventoryAction                    = "/listinventory"
 	SandboxLogsAction                      = "/sandbox/logs"
 	VolumeAction                           = "/volume"
+
+	// TemplateArtifactManifestAction and TemplateArtifactObjectAction serve a
+	// layered EROFS artifact's manifest and objects to nodes. CubeTemplateCenter
+	// implements them; CubeMaster forwards them, like the ext4 download.
+	TemplateArtifactManifestAction = "/template/artifact/manifest"
+	TemplateArtifactObjectAction   = "/template/artifact/object"
 )
 
 func CubeURI() string {

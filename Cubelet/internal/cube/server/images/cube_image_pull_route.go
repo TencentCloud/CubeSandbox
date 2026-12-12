@@ -61,7 +61,7 @@ func (c *CubeImageService) EnsureImage(ctx context.Context, ref, username, passw
 		}
 		err := ext4image.EnsurePmemFile(ctx, instanceType, ref)
 		if err != nil {
-			return nil, fmt.Errorf("ensure pmem file failed: %v", err)
+			return nil, fmt.Errorf("ensure pmem file failed: %w", err)
 		}
 		return nil, nil
 	}
@@ -171,7 +171,7 @@ func (c *CubeImageService) PullImage(ctx context.Context, name string, credentia
 			}
 			err := ext4image.EnsurePmemFile(ctx, instanceType, ref)
 			if err != nil {
-				return "", fmt.Errorf("ensure pmem file failed: %v", err)
+				return "", fmt.Errorf("ensure pmem file failed: %w", err)
 			}
 			return name, ErrSkip
 		case "nfs":

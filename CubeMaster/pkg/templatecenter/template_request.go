@@ -93,6 +93,13 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 		constants.CubeAnnotationWritableLayerSize:       req.WritableLayerSize,
 		constants.CubeAnnotationTemplateSpecFingerprint: artifact.TemplateSpecFingerprint,
 	}
+	if isEROFSArtifact(artifact) {
+		baseURL := effectiveArtifactDownloadBaseURL(downloadBaseURL, artifact)
+		applyEROFSAnnotations(imageAnnotations, artifact, baseURL)
+		// The format also goes on the request itself: scheduling reads it from
+		// there, and it survives a create that supplies its own containers.
+		annotations[constants.CubeAnnotationRootfsFormat] = RootfsFormatEROFS
+	}
 	command := imageCfg.Entrypoint
 	args := imageCfg.Cmd
 	if req.ContainerOverrides != nil {
@@ -291,12 +298,36 @@ func probeOrNil(overrides *types.ContainerOverrides) *types.Probe {
 	return overrides.Probe
 }
 
+// applyEROFSAnnotations turns ext4 image annotations into those of a layered
+// EROFS artifact: the format, the manifest URL and its digest. The ext4
+// sha256 annotation is dropped: Ext4SHA256 of an EROFS row is a layout
+// digest, and an ext4 code path that hashed a file against it must not get
+// the chance to.
+func applyEROFSAnnotations(annotations map[string]string, artifact *models.RootfsArtifact, baseURL string) {
+	delete(annotations, constants.CubeAnnotationRootfsArtifactSHA256)
+	delete(annotations, constants.CubeAnnotationRootfsArtifactDirectURL)
+	annotations[constants.CubeAnnotationRootfsFormat] = RootfsFormatEROFS
+	annotations[constants.CubeAnnotationRootfsManifestURL] = buildManifestURL(baseURL, artifact.ArtifactID, artifact.DownloadToken)
+	annotations[constants.CubeAnnotationRootfsManifestDigest] = artifact.RootfsManifestDigest
+}
+
+// buildManifestURL is the node-facing manifest URL of an EROFS artifact,
+// served like the ext4 download URL through CubeMaster. Object URLs derive
+// from it (rootfsmanifest.ObjectURL).
+func buildManifestURL(baseURL, artifactID, token string) string {
+	return buildArtifactEndpointURL(baseURL, "/cube/template/artifact/manifest", artifactID, token)
+}
+
 func buildDownloadURL(baseURL, artifactID, token string) string {
+	return buildArtifactEndpointURL(baseURL, "/cube/template/artifact/download", artifactID, token)
+}
+
+func buildArtifactEndpointURL(baseURL, endpoint, artifactID, token string) string {
 	trimmed := strings.TrimRight(NormalizeBaseURL(baseURL), "/")
 	if trimmed == "" {
 		trimmed = "http://" + artifactRootHostHint()
 	}
-	u, err := url.Parse(trimmed + "/cube/template/artifact/download")
+	u, err := url.Parse(trimmed + endpoint)
 	if err != nil {
 		return trimmed
 	}

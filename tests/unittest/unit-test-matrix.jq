@@ -22,6 +22,7 @@ split("\n")[:-1]
       elif . == "cubevs" then "CubeVS"
       elif . == "sandboxrestart" then "Sandbox Restart"
       elif . == "snapshotmode" then "Snapshot Mode"
+      elif . == "rootfsmanifest" then "Rootfs Manifest"
       elif . == "agent" then "Agent"
       elif . == "hypervisor" then "Hypervisor"
       elif . == "volume-s3" then "S3 Volume Plugin"
@@ -51,6 +52,7 @@ split("\n")[:-1]
       elif . == "cubevs" then "cubevs-test"
       elif . == "sandboxrestart" then "sandboxrestart-test"
       elif . == "snapshotmode" then "snapshotmode-test"
+      elif . == "rootfsmanifest" then "rootfsmanifest-test"
       elif . == "agent" then "agent-test"
       elif . == "hypervisor" then "hypervisor-test"
       elif . == "volume-s3" then "cube-volume-s3-test"
@@ -62,7 +64,7 @@ split("\n")[:-1]
       else error("unsupported component: " + .)
       end
     ),
-    requires_builder: (. != "CubeProxy" and . != "cubelog" and . != "cubedb" and . != "blobstore" and . != "redisx" and . != "kernelcmdline" and . != "proto" and . != "cubebench" and . != "cubeegress" and . != "sandboxrestart" and . != "snapshotmode"),
+    requires_builder: (. != "CubeProxy" and . != "cubelog" and . != "cubedb" and . != "blobstore" and . != "redisx" and . != "kernelcmdline" and . != "proto" and . != "cubebench" and . != "cubeegress" and . != "sandboxrestart" and . != "snapshotmode" and . != "rootfsmanifest"),
     run_mode: "root_make"
   })
 | [

@@ -31,6 +31,9 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/middleware"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/api"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/build"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/rootfsdownload"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/tcconfig"
 	CubeLog "github.com/tencentcloud/CubeSandbox/cubelog"
 )
 
@@ -110,9 +113,11 @@ func NewInternalHttp(ctx context.Context, cfg *config.Config) (*internalHttp, er
 //     address -- without these routes mounted here every proxied request
 //     would 404.
 //
-// The artifact download endpoint stays on CubeMaster: Cubelet pulls ext4
+// The ext4 artifact download endpoint stays on CubeMaster: Cubelet pulls ext4
 // files from CubeMaster, which shares TC's artifact directory (one CBS disk /
-// PVC). See docs/dev/templatecenter-design.md §9.7.
+// PVC). See docs/dev/templatecenter-design.md §9.7. Layered EROFS artifacts
+// are served here (manifest and objects, see pkg/rootfsdownload); CubeMaster
+// forwards those requests.
 func (s *internalHttp) registerRoutes() {
 	// The internal service-to-service API sits OUTSIDE GinRequestMiddleware:
 	// that middleware's checkAuth rejects unauthenticated calls with an HTTP
@@ -130,7 +135,21 @@ func (s *internalHttp) registerRoutes() {
 	root.GET("/metrics", gin.WrapH(promhttp.Handler()))
 	root.GET("/health", s.healthHandler)
 
-	cube.RegisterTemplateRoutes(root.Group(cube.CubeURI()))
+	cubeGroup := root.Group(cube.CubeURI())
+	cube.RegisterTemplateRoutes(cubeGroup)
+	// Layered EROFS rootfs manifest and object downloads. CubeMaster
+	// forwards these paths here; it registers no handler of its own for them.
+	rootfsdownload.New(templatecenter.GetDB, artifactObjectStore, tcconfig.ArtifactDirectDownloadDisabled).Register(cubeGroup)
+}
+
+// artifactObjectStore returns the artifact object store the rootfs download
+// endpoints read, or nil when none is configured.
+func artifactObjectStore() rootfsdownload.ObjectStore {
+	client, ok := build.SharedS3Client()
+	if !ok || client == nil {
+		return nil
+	}
+	return client
 }
 
 // healthHandler implements the readiness probe.

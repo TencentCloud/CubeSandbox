@@ -13,6 +13,21 @@ import (
 
 const incompleteVersionsHashTag = "|incomplete"
 
+// nodeCapabilityComponents are entries a node reports in its version list
+// that are not components: their version is a capability the node measured,
+// such as the template rootfs formats its Cubelet can prepare ("ext4" or
+// "ext4,erofs"). No release declares them and nodes may differ by design, so
+// the version matrix leaves them out rather than showing them as undeclared
+// or inconsistent. They stay in each node's own version report.
+var nodeCapabilityComponents = map[string]struct{}{
+	"cubelet-rootfs-formats": {},
+}
+
+func isNodeCapability(component string) bool {
+	_, ok := nodeCapabilityComponents[component]
+	return ok
+}
+
 func VersionsHash(versions []model.ComponentVersion) string {
 	if len(versions) == 0 {
 		return ""
@@ -85,7 +100,7 @@ func BuildVersionMatrix(declared map[string]string, declaredSets map[string]map[
 	componentVersions := map[string]map[string]struct{}{}
 	for _, snap := range nodes {
 		for _, v := range snap.Versions {
-			if v.Component == "" {
+			if v.Component == "" || isNodeCapability(v.Component) {
 				continue
 			}
 			if componentNodes[v.Component] == nil {
@@ -133,6 +148,9 @@ func BuildVersionMatrix(declared map[string]string, declaredSets map[string]map[
 			Healthy: snap.Healthy,
 		}
 		for _, v := range snap.Versions {
+			if isNodeCapability(v.Component) {
+				continue
+			}
 			isDeclared := false
 			if set := declaredSets[v.Component]; set != nil {
 				_, isDeclared = set[v.Version]

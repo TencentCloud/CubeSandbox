@@ -245,7 +245,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: The sandbox state or requested minimum idle window could not be confirmed; retry
+          description: The sandbox state or requested minimum idle window could not be confirmed, or the request did not finish within the request budget (a resume of a paused sandbox continues on the server); retry
           headers:
             Retry-After:
               schema:
@@ -549,6 +549,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Sandbox'
+        '202':
+          description: 'The resume did not finish within the request budget. It may still be running on the server, or may not have started yet (for example while it waits for another lifecycle operation on the sandbox). Call resume or connect again: a resume still running is waited for, not repeated. Success is 201, or 409 while GET /sandboxes/{sandboxID} shows the sandbox running. A paused sandbox after a 202 does not mean the resume failed; call resume again'
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Seconds a client should wait before calling resume again
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxResumeAccepted'
         '400':
           description: Invalid timeout value
           content:
@@ -1408,7 +1421,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: The sandbox state or requested minimum idle window could not be confirmed; retry
+          description: The sandbox state or requested minimum idle window could not be confirmed, or the request did not finish within the request budget (a resume of a paused sandbox continues on the server); retry
           headers:
             Retry-After:
               schema:
@@ -3397,6 +3410,26 @@ components:
       enum:
       - kill
       - pause
+    SandboxResumeAccepted:
+      type: object
+      description: |-
+        Body of `202 Accepted` from POST /sandboxes/{id}/resume: the resume did
+        not finish within the request budget. It may still be running on the
+        server or may not have started yet, so call resume or connect again; a
+        resume still running is waited for, not repeated. Success is 201, or 409
+        while GET /sandboxes/{id} shows the sandbox running.
+      required:
+      - sandboxID
+      - state
+      - message
+      properties:
+        message:
+          type: string
+        sandboxID:
+          type: string
+        state:
+          type: string
+          description: Always `resuming`.
     SandboxState:
       type: string
       description: State of the sandbox (running | paused | pausing | unknown)

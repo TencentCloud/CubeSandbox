@@ -119,6 +119,7 @@ WITH_TESTS=(
 	# module download is needed.
 	"sandboxrestart|Go|0|cd pkgs/sandboxrestart && go test ./..."
 	"snapshotmode|Go|0|cd pkgs/snapshotmode && go test ./..."
+	"rootfsmanifest|Go|0|cd pkgs/rootfsmanifest && go test ./..."
 	# kernelcmdline is stdlib-only shared security policy.
 	"kernelcmdline|Go|0|cd pkgs/kernelcmdline && go test ./..."
 	"redisx|Go|0|make redisx-test"

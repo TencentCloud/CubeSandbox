@@ -29,6 +29,11 @@ var (
 		if !isReady() {
 			return false, ErrTemplateStoreNotInitialized
 		}
+		// A pause binding not backfilled yet may pin the artifact without
+		// saying so; keep its node files until a backfill has completed.
+		if !pauseRootfsBackfillComplete() {
+			return true, nil
+		}
 		var refs int64
 		err := store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var err error
@@ -50,7 +55,7 @@ func cleanupRedoArtifactBeforeRedistribute(ctx context.Context, artifactID, inst
 		return fmt.Errorf("check shared artifact references before cleanup failed: %w", err)
 	}
 	if shared {
-		log.G(ctx).Warnf("redo template=%s artifact=%s: skipping node artifact cleanup because other templates or snapshots still reference it; existing on-node ext4 files will be kept as-is", templateID, artifactID)
+		log.G(ctx).Warnf("redo template=%s artifact=%s: skipping node artifact cleanup because other templates, snapshots or paused sandboxes may still reference it; existing on-node ext4 files will be kept as-is", templateID, artifactID)
 		return nil
 	}
 	if err := cleanupArtifactOnNodes(ctx, artifactID, instanceType, targets); err != nil {
@@ -687,6 +692,14 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		return
 	}
 
+	// Only nodes that can run the artifact's rootfs format are targets.
+	// Narrow them before anything old is cleaned up, so a redo no node can
+	// serve fails without touching the existing replicas or artifact copies.
+	targets, err = filterTargetsForRootfsFormat(ctx, artifactRootfsFormat(artifact), targets)
+	if err != nil {
+		failRedoTemplateImageJob(ctx, jobID, resumePhase, err.Error())
+		return
+	}
 	readyTargets := targets
 	if resumePhase == JobPhaseDistributing {
 		if err := ensureRedoTemplateNotInUse(ctx, req.TemplateID, generatedReq.InstanceType, storageBackendFromCreate(generatedReq), false, targets); err != nil {
@@ -708,6 +721,13 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 			"error_message":       errorString(distErr),
 		}); err != nil {
 			logger.Errorf("update redo distribution status fail: %v", err)
+		}
+		// Distribution resolves its own scope. When the format filter
+		// leaves it empty, expected is 0: fail rather than carry on with
+		// no targets and finish having done nothing.
+		if errors.Is(distErr, ErrNoRootfsFormatNodes) {
+			failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, distErr.Error())
+			return
 		}
 		if expected > 0 && ready == 0 {
 			_ = updateTemplateImageJob(ctx, jobID, map[string]any{

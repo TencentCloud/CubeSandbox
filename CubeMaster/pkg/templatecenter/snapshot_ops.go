@@ -1763,22 +1763,10 @@ func deleteSnapshotMetadataOnly(ctx context.Context, snapshotID string) error {
 	return cleanupTemplateMetadata(ctx, snapshotID)
 }
 
+// rootfsArtifactIDFromCreateRequest shares the extraction pause bindings use
+// (sandboxspec.RootfsArtifactID), so snapshots and pauses pin the same artifact.
 func rootfsArtifactIDFromCreateRequest(req *sandboxtypes.CreateCubeSandboxReq) string {
-	if req == nil {
-		return ""
-	}
-	if id := strings.TrimSpace(req.Annotations[constants.CubeAnnotationRootfsArtifactID]); id != "" {
-		return id
-	}
-	for _, container := range req.Containers {
-		if container == nil || container.Image == nil {
-			continue
-		}
-		if id := strings.TrimSpace(container.Image.Annotations[constants.CubeAnnotationRootfsArtifactID]); id != "" {
-			return id
-		}
-	}
-	return ""
+	return sandboxspec.RootfsArtifactID(req)
 }
 
 func createDefinitionTx(ctx context.Context, tx *gorm.DB, templateID string, storedReq *sandboxtypes.CreateCubeSandboxReq, instanceType, version string, opts definitionCreateOptions) error {

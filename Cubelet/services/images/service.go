@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -131,8 +132,14 @@ func initFunc(ic *plugin.InitContext) (interface{}, error) {
 	}
 	if usage, ok := cubeboxAPIObj.(imageUsageChecker); ok {
 		srv.imageUsage = usage
+		ext4image.SetImageInUseChecker(usage.IsImageInUse)
 	}
 	go srv.imageGCManager.Run(ic.Context)
+	// Drop the EROFS blobs and temporary files a crash or an earlier artifact
+	// deletion left behind.
+	if _, err := os.Stat(ext4image.EROFSBlobDir(cubebox.InstanceType_cubebox.String())); err == nil {
+		ext4image.ScheduleEROFSBlobReclaim(cubebox.InstanceType_cubebox.String())
+	}
 
 	return srv, nil
 }

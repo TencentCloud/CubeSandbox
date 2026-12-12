@@ -650,7 +650,9 @@ func TestBuildPauseSnapshotCatalogEntryPreservesComponentVersions(t *testing.T) 
 		},
 	}
 
-	entry := buildPauseSnapshotCatalogEntry(
+	rootfs, err := captureSandboxRootfs(sb)
+	require.NoError(t, err)
+	entry, err := buildPauseSnapshotCatalogEntry(
 		sb,
 		"jfs",
 		"snap-pauseversions0000000000001",
@@ -658,8 +660,10 @@ func TestBuildPauseSnapshotCatalogEntryPreservesComponentVersions(t *testing.T) 
 		snapshotWorkLayout{Home: home, MetaDir: metaDir},
 		&storage.CowSnapshotObject{Name: "tpl-snap-rootfs", Kind: storage.CowKindSnapshot, SizeBytes: 4096},
 		&storage.CowSnapshotObject{Name: "tpl-snap-mem", Kind: storage.CowKindSnapshot},
+		rootfs,
 	)
-
+	require.NoError(t, err)
+	require.Empty(t, entry.RootfsManifestDigests, "this sandbox maps no images, so its catalog carries no rootfs digests")
 	require.Equal(t, storage.CatalogKindPauseSnapshot, entry.Kind)
 	require.Equal(t, "jfs", entry.Backend)
 	require.Equal(t, map[string]string{

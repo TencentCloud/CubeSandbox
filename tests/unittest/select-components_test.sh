@@ -93,12 +93,12 @@ if [[ "${actual}" != "${all_sorted}" ]]; then
 fi
 echo "ok makefile only"
 
-for required in cubevs kernelcmdline sandboxrestart snapshotmode; do
+for required in cubevs kernelcmdline sandboxrestart snapshotmode rootfsmanifest; do
 	if ! grep -qx "${required}" <<<"${all_sorted}"; then
 		fail "--all missing ${required}"
 	fi
 done
-echo "ok all includes cubevs sandboxrestart snapshotmode"
+echo "ok all includes cubevs sandboxrestart snapshotmode rootfsmanifest"
 
 files=(docker/Dockerfile.builder)
 actual="$(select_sorted "${files[@]}")"
@@ -125,6 +125,10 @@ assert_set "proto consumers" \
 files=(pkgs/sandboxrestart/policy.go)
 assert_set "sandboxrestart consumers" \
 	CubeMaster CubeTemplateCenter cubelet sandboxrestart
+
+files=(pkgs/rootfsmanifest/manifest.go)
+assert_set "rootfsmanifest consumers" \
+	CubeMaster CubeTemplateCenter cubelet rootfsmanifest
 
 files=(pkgs/snapshotmode/mode.go)
 assert_set "snapshotmode consumers" \

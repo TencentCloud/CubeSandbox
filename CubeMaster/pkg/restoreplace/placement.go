@@ -67,7 +67,23 @@ type Input struct {
 	SourceMachineType string
 	// Nodes already rejected for this restore.
 	ExcludeNodes []string
+	// RootfsFormat is the rootfs format of the artifact the snapshot was taken
+	// on, from the pause binding's or snapshot row's rootfs_artifact_id. It
+	// overrides the format in ReqRes, which may be unknown when the create
+	// spec is missing; empty means ext4.
+	RootfsFormat string
+	// RootfsFormatUnknown reports that the snapshot's artifact format could
+	// not be read and the create spec does not name one either. A peer might
+	// not be able to run that rootfs, so the restore may not leave the
+	// origin; when the origin cannot take it Decide returns
+	// ErrRootfsFormatUnknown.
+	RootfsFormatUnknown bool
 }
+
+// ErrRootfsFormatUnknown reports a restore held on its origin because the
+// rootfs format of its artifact is unknown, while the origin cannot take it
+// now. Retrying later can succeed.
+var ErrRootfsFormatUnknown = errors.New("rootfs format of the snapshot's artifact is unknown")
 
 // Placement is the chosen host. CrossNode is true only after origin failed
 // and a compatible peer passed scheduler.Select.
@@ -135,6 +151,7 @@ func MachineTypeLabel(labels map[string]string) string {
 // the job (including when cross-node is allowed). Cross-node Select runs only
 // when origin cannot, PinToOrigin is false, and CanCrossNode is true.
 func Decide(ctx context.Context, in Input) (*Placement, error) {
+	in.ReqRes = withRootfsFormat(in.ReqRes, in.RootfsFormat)
 	origin := lookupNodeFn(in.OriginNodeID, in.OriginNodeIP)
 	if origin != nil && !nodeExcluded(origin.ID(), origin.HostIP(), in.ExcludeNodes) &&
 		nodeInRequestedScope(origin, in.RequestedScope) && originSchedulable(ctx, origin, in) {
@@ -149,6 +166,10 @@ func Decide(ctx context.Context, in Input) (*Placement, error) {
 		originDesc = "unknown"
 	}
 
+	if in.RootfsFormatUnknown {
+		return nil, fmt.Errorf("%w: origin node %s cannot schedule %s, and the restore cannot leave it",
+			ErrRootfsFormatUnknown, originDesc, strings.TrimSpace(in.SnapshotID))
+	}
 	if reason := CrossNodeBlockedReason(in); reason != "" {
 		if origin == nil {
 			return nil, fmt.Errorf("origin node unavailable for %s and snapshot cannot restore cross-node (%s)",
@@ -314,6 +335,22 @@ func cloneReqResForCrossNode(src *selctx.RequestResource, scope []string) *selct
 
 func emptyReqRes() *selctx.RequestResource {
 	return &selctx.RequestResource{}
+}
+
+// withRootfsFormat returns reqRes with its rootfs format set to format, as a
+// copy so the caller's request stays untouched. An empty format keeps reqRes.
+func withRootfsFormat(reqRes *selctx.RequestResource, format string) *selctx.RequestResource {
+	format = strings.TrimSpace(format)
+	if format == "" {
+		return reqRes
+	}
+	out := emptyReqRes()
+	if reqRes != nil {
+		copied := *reqRes
+		out = &copied
+	}
+	out.RootfsFormat = format
+	return out
 }
 
 func placementFromNode(n *node.Node, cross bool) *Placement {

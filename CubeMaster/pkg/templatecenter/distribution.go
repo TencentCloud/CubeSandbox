@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -300,6 +301,17 @@ func ensureArtifactDistributable(ctx context.Context, artifact *models.RootfsArt
 			strings.TrimSpace(artifact.Ext4SHA256) != "", strings.TrimSpace(artifact.DownloadToken) != "", downloadBaseURL, artifact.MasterNodeIP,
 		)
 	}
+	// An EROFS row describes its composite image through the manifest:
+	// Ext4SizeBytes is the composite size and Ext4SHA256 a layout digest.
+	if isEROFSArtifact(artifact) {
+		if strings.TrimSpace(artifact.RootfsManifest) == "" || strings.TrimSpace(artifact.RootfsManifestDigest) == "" ||
+			!rootfsmanifest.IsLayoutDigest(artifact.Ext4SHA256) {
+			return fmt.Errorf(
+				"erofs artifact %s is not ready for distribution (manifest_set=%t manifest_digest_set=%t layout_digest=%t)",
+				artifact.ArtifactID, strings.TrimSpace(artifact.RootfsManifest) != "",
+				strings.TrimSpace(artifact.RootfsManifestDigest) != "", rootfsmanifest.IsLayoutDigest(artifact.Ext4SHA256))
+		}
+	}
 	// The five checks above only read the artifact row. A row can be perfectly
 	// READY while the ext4 it points at is not servable — either because the
 	// artifact store did not survive a restart (issue #852) or because the
@@ -344,6 +356,12 @@ func distributeRootfsArtifactToNodes(ctx context.Context, req *types.CreateTempl
 }
 
 func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, targets []*node.Node, write replicaWrite) ([]*node.Node, int32, int32, int32, error) {
+	// Nodes that cannot run the artifact's rootfs format are not targets: the
+	// template neither waits for them nor turns partially ready over them.
+	targets, err := filterTargetsForRootfsFormat(ctx, artifactRootfsFormat(artifact), targets)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
 	// Always give Cubelets the CubeMaster download endpoint. That keeps the
 	// node-facing address uniform across local-disk and S3-backed artifacts and
 	// stays valid on nodes that cannot reach the object-store endpoint.
@@ -362,9 +380,13 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 			constants.CubeAnnotationsInsType:                req.InstanceType,
 		},
 	}
-	// Optional fast path: newer Cubelets try this presigned S3 URL first and
-	// fall back to the CubeMaster URL above; older ones ignore it.
-	if directURL := artifactDirectDownloadURL(ctx, artifact); directURL != "" {
+	if isEROFSArtifact(artifact) {
+		// No ext4 image to verify or fetch directly: the node prepares the
+		// rootfs from the manifest and its objects.
+		applyEROFSAnnotations(spec.Annotations, artifact, effectiveArtifactDownloadBaseURL("", artifact))
+	} else if directURL := artifactDirectDownloadURL(ctx, artifact); directURL != "" {
+		// Optional fast path: newer Cubelets try this presigned S3 URL first
+		// and fall back to the CubeMaster URL above; older ones ignore it.
 		spec.Annotations[constants.CubeAnnotationRootfsArtifactDirectURL] = directURL
 	}
 	expected := int32(len(targets))

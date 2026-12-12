@@ -178,11 +178,30 @@ func (r *Reporter) postOnce(ctx context.Context, url string, body []byte) (retry
 	}
 
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	err = fmt.Errorf("master returned %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return true, err
+		return true, fmt.Errorf("master returned %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
-	return false, err
+	return false, &ReportRejectedError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBody))}
+}
+
+// ReportRejectedError is CubeMaster's definitive refusal of a status report:
+// a 4xx other than 429. Replaying the report cannot change the answer, so it
+// is not retried. For a BUILT report, 409 means CubeMaster failed the job and
+// will never register the artifact.
+type ReportRejectedError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *ReportRejectedError) Error() string {
+	return fmt.Sprintf("master returned %d: %s", e.StatusCode, e.Body)
+}
+
+// IsReportRejected reports whether err is CubeMaster's definitive refusal of
+// a status report (see ReportRejectedError).
+func IsReportRejected(err error) bool {
+	var rejected *ReportRejectedError
+	return errors.As(err, &rejected)
 }
 
 // isTerminalReport reports whether fields carry a terminal job status.
