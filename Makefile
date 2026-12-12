@@ -214,11 +214,19 @@ help:
 # Rebuilds only when the image is missing or BUILDER_FORCE_REBUILD=1; existing
 # toolchain layers stay cached.
 builder-image:
-	@need_build=0; \
+	@expected_erofs="$$(sed -n 's/^ARG EROFS_UTILS_VERSION=//p' $(BUILDER_DOCKERFILE) | head -n 1)"; \
+	need_build=0; \
 	if [ -n "$(BUILDER_FORCE_REBUILD)" ]; then \
 		need_build=1; \
 	elif ! docker image inspect $(BUILDER_IMAGE) >/dev/null 2>&1; then \
 		need_build=1; \
+	else \
+		actual_erofs="$$(docker image inspect -f '{{index .Config.Labels "org.cubesandbox.erofs-utils.version"}}' $(BUILDER_IMAGE) 2>/dev/null || true)"; \
+		if [ "$$actual_erofs" != "$$expected_erofs" ]; then \
+			printf 'Builder image %s erofs-utils stale (%s -> %s), rebuilding\n' \
+				"$(BUILDER_IMAGE)" "$${actual_erofs:-none}" "$$expected_erofs"; \
+			need_build=1; \
+		fi; \
 	fi; \
 	if [ "$$need_build" -eq 0 ]; then \
 		printf 'Builder image %s already present, skipping build (set BUILDER_FORCE_REBUILD=1 to rebuild)\n' "$(BUILDER_IMAGE)"; \
@@ -464,7 +472,7 @@ cubemaster-test: builder-image
 # -short test target keeps Docker-backed cases for the host lane below.
 .PHONY: cubetemplatecenter-test
 cubetemplatecenter-test: builder-image
-	$(MAKE) builder-run BUILDER_CMD='cd /workspace/CubeTemplateCenter && go mod download && CUBEMASTER_REQUIRE_EXT4_TESTS=1 make test'
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace/CubeTemplateCenter && go mod download && CUBEMASTER_REQUIRE_EXT4_TESTS=1 CUBE_REQUIRE_EROFS_TESTS=1 make test'
 
 # Docker-backed CubeTemplateCenter tests run on the host so dockertest can reach
 # the daemon and its published 127.0.0.1 ports. The component target fails
