@@ -64,12 +64,20 @@ cd cube-sandbox-one-click-<version>
 cp env.example .env
 ```
 
-Edit `.env` and set the following variables:
+**Check the control node's internal authentication settings first.** On the control node, One-Click generates any missing tokens and saves them in `/usr/local/services/cubetoolbox/.one-click.env`. Compute nodes neither generate nor fetch tokens. For each new node, use a secure configuration channel to supply `CUBE_NODE_TOKEN` from the control node. **Never copy the entire control node file or distribute `CUBE_CONTROL_PLANE_TOKEN` to compute nodes.**
+
+The default `warn` mode logs missing or mismatched tokens but allows requests, so successful registration does not prove the tokens match. For production, configure all tokens first, then set `CUBE_INTERNAL_AUTH_MODE=enforce` on the control node and all compute nodes. Restart affected services on existing nodes. See [Internal Service-to-Service Authentication and rotation](./authentication.md#internal-service-to-service-authentication).
+
+Edit the compute node's `.env`, uncomment `CUBE_NODE_TOKEN` and replace the placeholder:
 
 ```bash
 ONE_CLICK_DEPLOY_ROLE=compute
 CUBE_SANDBOX_NODE_IP=<current-node-ip>
 ONE_CLICK_CONTROL_PLANE_IP=<control-plane-ip>
+
+# Match the control node. CUBE_NODE_TOKEN is required for enforce.
+CUBE_INTERNAL_AUTH_MODE=warn
+# CUBE_NODE_TOKEN='<CUBE_NODE_TOKEN from the control node>'
 
 # CUBE_S3_*: optional but strongly recommended. If missing, install proceeds
 # with a warning and the S3 volume plugin stays disabled. See the tip below
@@ -129,8 +137,8 @@ sudo ./install-compute.sh
 
 The compute-node install script will:
 
-1. Install only `Cubelet` with the embedded network runtime, `cube-shim`, `cube-image`, `cube-kernel-scf`, and the runtime scripts
-2. Start only the host process `cubelet`
+1. Install `Cubelet`, `ops-agent`, `cube-shim`, `cube-image`, `cube-kernel-scf`, and the runtime scripts
+2. Persist settings in `.one-click.env` and start compute services including `cubelet` and `ops-agent`
 3. Automatically point `Cubelet`'s `meta_server_endpoint` to the control-plane `CubeOps`
 4. Register the node and report status through the control plane `/internal/v1/node-agent` API to CubeOps
 
@@ -150,10 +158,10 @@ In compute-node mode, `quickcheck.sh` verifies:
 
 ### Verify from the Control Node
 
-On the control node, you can confirm the compute node has registered:
+Verify registration on the control node. In `enforce` mode, first export `CUBE_CONTROL_PLANE_TOKEN` in the control node's shell:
 
 ```bash
-curl http://127.0.0.1:3010/internal/v1/nodes
+cubeopscli --address 127.0.0.1 --port 3010 node list
 ```
 
 The response should include the compute node's IP and a healthy status.
@@ -359,7 +367,7 @@ For the full configuration reference (build-time options, database, proxy, etc.)
 Verify network connectivity:
 
 ```bash
-curl http://<control-plane-ip>:3010/internal/v1/nodes
+curl -fsS http://<control-plane-ip>:3010/health
 ```
 
 If this fails, check:

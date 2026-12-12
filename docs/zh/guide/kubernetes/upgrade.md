@@ -15,6 +15,7 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 - 若本次跨版本升级涉及数据库表结构变更（尤其是从 `v0.8.0` 及更早版本升级且使用 PostgreSQL），请先阅读文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 建议每次升级只修改 `runtime-values.yaml` 中需要变更的镜像 `tag`，各镜像对应哪条工作负载见[工作负载分工与重建边界](#工作负载分工与重建边界)。
 - 本版本默认开启 Cubestor。原本关闭的集群若要保持关闭，升级时设置 `cubeCubestor.enabled: false`。
+- **内部服务间鉴权（`v0.9.0` 升级兼容）**：本版本 `internalAuth.mode` 默认为 `"warn"`，避免从 `v0.9.0` 滚动升级期间因新旧 Pod/节点混跑出现 `401`/`503`。但 `warn` 模式仅记录告警不拦截请求，生产环境务必在所有控制面、计算批次和运维脚本升级完成且日志无 `internalauth:` 告警后，切换为 `internalAuth.mode: "enforce"`。使用 **ArgoCD / `helm template`** 时需预先创建 Secret 并指定 `internalAuth.existingSecret`。详见[内部服务间鉴权](../authentication.md#内部服务间鉴权)。
 :::
 
 **从使用旧生命周期服务的版本升级时，不能直接滚动更新。** 先暂停生命周期写入和入口唤醒，排空旧服务已受理的操作，并暂停可能重建旧服务的自动化。再以前台级联方式删除旧 Deployment，等其 ReplicaSet 和 Pod 全部消失。仅将 Deployment 缩容到零不够。

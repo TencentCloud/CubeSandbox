@@ -1154,3 +1154,34 @@ config hard-codes the certificate paths `…/certs/cube.app+3.pem` and
   deploy stage refreshes the `cubeproxy-certs` Secret and restarts cube-proxy
   to pick up the new material. The self-signed default trips browsers/clients with
   an "untrusted CA" warning, so replace it for any non-throwaway use.
+
+### Internal Service Authentication & Upgrading from `v0.9.0`
+
+Internal links between CubeAPI, CubeProxy, CubeMaster, CubeOps, OpsAgent, and
+Cubelet use 2 role-scoped Bearer tokens persisted in `.one-click.env`
+(`CUBE_NODE_TOKEN` for compute-node links and `CUBE_CONTROL_PLANE_TOKEN` for
+control-plane management).
+
+- **Upgrade precedence:** For each internal auth setting, `install.sh` uses the
+  first non-empty value from `.env` (including `export KEY=value`), the process
+  environment, then the existing `.one-click.env`. Empty placeholders do not
+  clear saved values. Only control nodes generate missing tokens.
+- **Default mode (`CUBE_INTERNAL_AUTH_MODE=warn`):** kept as the default in this
+  release so upgrading from `v0.9.0` (including split control/compute upgrades
+  and `deploy-manual.sh`) does not break unupgraded nodes or scripts mid-rollout.
+- **Security warning:** `warn` mode only logs `internalauth:` warnings and does
+  **not** block unauthorized internal requests. For fresh production deployments
+  — and immediately after finishing a `v0.9.0` upgrade — set
+  `CUBE_INTERNAL_AUTH_MODE=enforce` in `.one-click.env` and restart the services.
+- **Split deployments:** copy only `CUBE_NODE_TOKEN` from the control node to
+  compute nodes — never copy `CUBE_CONTROL_PLANE_TOKEN` to compute nodes.
+- **Manual binary updates (`deploy-manual.sh`):** copy the tarball, `deploy-manual.sh`,
+  `lib/` and `scripts/` from the same `make manual-release` output, preserving
+  the directory layout. This patch package does not
+  update CubeAPI, CubeProxy, OpsAgent, runtime scripts or systemd units.
+  To migrate from `v0.9.0`, run the full `install.sh` upgrade with a matching
+  CubeProxy image before enabling `enforce`.
+- **CLIs:** the `/usr/local/bin` wrappers load `CUBE_CONTROL_PLANE_TOKEN`
+  (`cubemastercli`, `cubeopscli`) or `CUBE_NODE_TOKEN` (`cubecli` over TCP)
+  from `.one-click.env` if readable. A non-empty environment variable takes
+  precedence. See `docs/guide/authentication.md` for staged rotation.

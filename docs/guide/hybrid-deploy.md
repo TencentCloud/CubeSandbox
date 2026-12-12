@@ -150,6 +150,11 @@ Create `hybrid-control-plane-values.yaml` in a dedicated local deployment direct
 cubeNode:
   enabled: false
 
+# Match the compute node settings in Step 3.2
+internalAuth:
+  mode: "warn"
+  # existingSecret: cube-internal-auth  # Only if you pre-created the Secret
+
 # --- External HA Database (Recommended; setting host skips built-in MySQL StatefulSet) ---
 database:
   driver: mysql              # Set to postgres and configure postgres.* below for external PostgreSQL
@@ -475,6 +480,14 @@ kubectl get secret -n cube-system \
 
 Also note the `cube-api` (`3000`) and `cube-proxy` (`80`/`443`/`9090`) entrypoints for verification and client access.
 
+#### 1.5 Prepare internal authentication tokens for compute nodes
+
+With the release and namespace above, Helm generates any missing tokens and stores them in the `cube-internal-auth` Secret in `cube-system`. If `internalAuth.existingSecret` is set, use that Secret instead. One-Click compute nodes outside Kubernetes neither generate nor fetch tokens.
+
+Have the control-plane administrator supply the Secret's `cube-node-token` (`CUBE_NODE_TOKEN`) value to every compute node, including new nodes, through a secure configuration channel. Decode Base64 first if reading from the Secret's `data` field. **Never distribute the entire Secret or `cube-control-plane-token` (`CUBE_CONTROL_PLANE_TOKEN`) to compute nodes.**
+
+The default `warn` mode logs missing or mismatched tokens but allows requests, so successful registration does not prove the tokens match. For production, configure the tokens first, then set both Helm `internalAuth.mode` and each node's `CUBE_INTERNAL_AUTH_MODE` to `enforce`. Roll affected Pods after Secret changes and restart affected services after node configuration changes. See [Internal Service-to-Service Authentication and rotation](./authentication.md#internal-service-to-service-authentication).
+
 ---
 
 ### Step 2: Prepare Bare-Metal / VM Compute Nodes
@@ -566,11 +579,15 @@ cd cube-sandbox-one-click-<version>-<arch>
 cp env.example .env
 ```
 
-Edit `.env` and configure the following fields:
+Edit `.env`, uncomment `CUBE_NODE_TOKEN` and replace the placeholder with the value of `cube-node-token` from Step 1.5:
 
 ```bash
 # Compute-only role
 ONE_CLICK_DEPLOY_ROLE=compute
+
+# Match Helm internalAuth.mode. CUBE_NODE_TOKEN is required for enforce.
+CUBE_INTERNAL_AUTH_MODE=warn
+# CUBE_NODE_TOKEN='<cube-node-token>'
 
 # Private IP of this physical machine / VM (must be directly routable from K8s control-plane Pods)
 CUBE_SANDBOX_NODE_IP=<this-compute-node-ip>
@@ -642,7 +659,7 @@ In hybrid mode, `install-compute.sh` automatically:
 1. Installs `Cubelet` (with embedded network runtime / CubeVS), `CubeShim`, the guest kernel (standard or PVM based on `CUBE_PVM_ENABLE`), guest rootfs image, `cube-agent.ext4`, `ops-agent`, and `CubeEgress` runtime units.
 2. Writes `meta_server_endpoint` (`OPS_ADDR`) and `cubemaster_http_addr` (`MASTER_ADDR`) into `Cubelet/dynamicconf/conf.yaml` — when `CubeMaster` distributes template artifacts, `Cubelet` automatically rewrites download URLs to `cubemaster_http_addr`, so compute nodes never need to resolve in-cluster Kubernetes DNS names. When template artifacts are stored in S3, CubeMaster also hands Cubelet a presigned URL on its own `CUBE_S3_ENDPOINT`; compute nodes use it only if they can reach that endpoint (and trust its certificate for HTTPS), and otherwise fall back to `cubemaster_http_addr`. To always download through CubeMaster, set `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` in Helm `global.env`.
 3. Configures `ops-agent` against K8s `CubeOps` and starts listening on `0.0.0.0:8890`.
-4. Pulls the cluster CubeEgress MITM root CA (`cube-root-ca.crt` and `cube-root-ca.key`) from K8s `CubeMaster` via `http://<MASTER_ADDR>/cube/ca/...`, keeping template-baked CA certificates and compute-node `CubeEgress` signing keys in sync.
+4. Uses `CUBE_NODE_TOKEN` to pull the cluster CubeEgress MITM root CA (`cube-root-ca.crt` and `cube-root-ca.key`) from K8s `CubeMaster` via `http://<MASTER_ADDR>/cube/ca/...`, keeping template-baked CA certificates and compute-node `CubeEgress` signing keys in sync.
 5. If `ONE_CLICK_ENABLE_OBSERVABILITY=1` is set in `.env`, installs and starts the local OpenTelemetry Collector (`cube-sandbox-otelcol.service`) to scrape Cubelet metrics and export sandbox `stdout`/`stderr` logs to the configured backend.
 6. Enables and starts `cube-sandbox-compute.target` and runs `quickcheck.sh`.
 
@@ -1022,7 +1039,7 @@ If your private registry uses a self-signed or internal CA, make sure `trustedCA
 | `install-compute.sh` fails with `ONE_CLICK_CONTROL_PLANE_IP ... conflict` | Both `ONE_CLICK_CONTROL_PLANE_IP` and a differing `ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR` are set | Leave `ONE_CLICK_CONTROL_PLANE_IP=` empty in `.env` and specify both `ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR` and `ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR` |
 | Node shows up in `cubeopscli node list`, but template distribution or sandbox creation times out | K8s `cube-master` Pod cannot reach `<compute-node-ip>:9999` | Check routing from K8s Pod CIDR to compute nodes and open TCP `9999` in compute-node security groups / firewalls |
 | Sandbox starts, but requests via `CubeProxy` return `502` / `504` | K8s `cube-proxy` Pod cannot reach mapped sandbox ports `20000-29999` on the compute node | Allow TCP `20000-29999` from the K8s Pod CIDR / Node CIDR to compute nodes |
-| `cube-sandbox-cube-egress` fails to start (`fetch .../cube/ca/cube-root-ca.crt failed`) | Compute node cannot reach `ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR` or `cube-master` is not ready | Test `curl -fsS http://<MASTER_ADDR>/cube/ca/cube-root-ca.crt` from the compute node and check `kubectl logs -n cube-system deploy/cube-master` |
+| `cube-sandbox-cube-egress` fails to start (`fetch .../cube/ca/cube-root-ca.crt failed`) | Master is unreachable, not ready or rejected the node token | Check connectivity with `curl -fsS http://<MASTER_ADDR>/notify/health`. For a CA download `401`, check the compute script version and `CUBE_NODE_TOKEN` on both sides. For `503`, check the Master token configuration. |
 | Node alternates between healthy and `(down)` | Clock skew between K8s control-plane nodes and compute nodes exceeds the 15-second heartbeat window | Fix `chrony` / NTP synchronization on both sides; trigger `template redo` afterwards if needed |
 | S3 Volume mount or component warehouse download fails | Compute nodes cannot reach the S3 endpoint (for example, pointing at K8s built-in MinIO's Headless Service), or `cubeOps.store.fs.publicURL` is unset/unreachable in `fs` mode | Ensure the external S3 endpoint is reachable from both K8s Pods and compute nodes with matching credentials, or set a node-reachable `cubeOps.store.fs.publicURL` in `fs` mode |
 | Preflight fails with `/data/cubelet ... is not XFS` or rejects Snap Docker | `/data/cubelet` is not on XFS, or Docker was installed via Snap | Mount an XFS partition at `/data/cubelet` (Step 2.2) and install standard Docker from official OS/Docker packages |
@@ -1251,7 +1268,7 @@ Core idea: **Deploy a second (green) control plane in a new Namespace inside the
        sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" \
          node rm --force <node-id>'
      ```
-   - Configure `.env` in the new release bundle pointing to the green control plane and perform a fresh install:
+   - In the new release bundle's `.env`, set the green control-plane addresses and use the **green cluster's** `CUBE_NODE_TOKEN` and authentication mode as in Step 3.2 before performing a fresh install:
      ```bash
      ONE_CLICK_DEPLOY_ROLE=compute
      ONE_CLICK_CONTROL_PLANE_IP=

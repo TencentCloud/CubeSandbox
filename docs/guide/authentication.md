@@ -173,3 +173,69 @@ For end-to-end multi-tenant isolation on a shared deployment, gate or proxy `POS
 | No credential provided | `401 Unauthorized` |
 | Callback returned non-200 | `401 Unauthorized` |
 | Callback unreachable | `500 Internal Server Error` |
+
+---
+
+## Internal Service-to-Service Authentication
+
+Internal authentication protects control-plane and node services from external users and sandbox workloads. Administrator-provisioned components and nodes are mutually trusted. Two shared Bearer tokens (`Authorization: Bearer <token>`) separate the control plane from compute-node links; they do not identify individual nodes or isolate compute nodes from one another, and internal links remain plaintext HTTP/gRPC over the private network.
+
+| Environment Variable | Role / Scope | Callers | Verified By |
+| --- | --- | --- | --- |
+| `CUBE_NODE_TOKEN` | Compute-node links (Cubelet TCP gRPC `:9999`, OpsAgent quota push `:8890`, node reports, node details and CA downloads) | CubeMaster, CubeOps, Cubelet, OpsAgent, `cubecli` over TCP, integration tests, One-Click quickcheck and CubeEgress initialization | Cubelet TCP gRPC server (local Unix socket `/data/cubelet/cubelet.sock` stays unauthenticated); OpsAgent HTTP server; CubeOps (`/internal/v1/node-agent/*`, `/internal/v1/ops-agent/*`, warehouse reports, `GET /internal/v1/nodes/{node_id}` returns the same node details as for the control plane); CubeMaster (`/internal/v1/sandbox-status:batch`, `/internal/v1/sandbox-ownership/batch`, `/internal/v1/idle/policies`, `/internal/v1/idle/candidates`); both CubeMaster and CubeTemplateCenter (`GET`/`HEAD /cube/ca/:filename`, certificate and private key) |
+| `CUBE_CONTROL_PLANE_TOKEN` | Control-plane management | CubeAPI, CubeProxy, CubeOps, CubeMaster, `cube-node-operator`, `cubemastercli`, `cubeopscli`, Helm tests and manual updates | CubeOps node, machine type and cluster quota management; CubeTemplateCenter template APIs; CubeMaster ordinary `/cube/*` and `/notify/*` routes, `/internal/query`, `/internal/ws`, `/internal/v1/idle/wake`, `/internal/v1/nodes/:node_id/sandboxes/destroy` and `/internal/v1/nodes/:node_id/evacuate` |
+
+**Outside these two checks:** probes (`/health`, `/notify/health`, `/metrics`), signed downloads (`/cube/template/artifact/download?token=...`, `/internal/warehouse/object`) and the template callback (`/internal/template/jobs/:job_id/status`, verified separately with `CUBE_TEMPLATE_CALLBACK_TOKEN`).
+
+### Security Model & Default `warn` Mode
+
+Internal authentication is controlled by `CUBE_INTERNAL_AUTH_MODE`:
+
+- **`warn` (default in this release)**: verifies incoming Bearer tokens and logs `internalauth: [...]` warnings when a token is missing, unset, or invalid, **without rejecting the request**.
+- **`enforce` (recommended for production)**: returns HTTP `503` / gRPC `Unavailable` if a server's token is unset, and HTTP `401` / gRPC `Unauthenticated` for missing, invalid, or wrong-role tokens.
+
+::: warning Security implications of `warn` mode
+`warn` is the default **only** to prevent service disruption when upgrading existing `v0.9.0` clusters (where old nodes, pods, manual binaries, or operator scripts do not yet send Bearer tokens).
+
+While `CUBE_INTERNAL_AUTH_MODE=warn` is active, **unauthenticated callers on the internal network are logged, not blocked** — internal auth does not provide an enforcement boundary until switched to `enforce`.
+
+**Recommendations:**
+1. **Fresh production deployments:** set `CUBE_INTERNAL_AUTH_MODE=enforce` (`internalAuth.mode: "enforce"` in Helm) immediately on initial install.
+2. **Upgrades from `v0.9.0`:** keep `warn` only during the rollout window; switch to `enforce` as soon as all control-plane services, compute nodes, and automation scripts are upgraded and logs show zero `internalauth:` warnings.
+3. **Defense in depth:** keep CubeMaster (`:8089`), CubeTemplateCenter (`:8090`), CubeOps (`:3010`), OpsAgent (`:8890`), and Cubelet (`:9999`) isolated on a private VPC/cluster network, and keep Cubelet's `[debug]` pprof listener bound to `127.0.0.1:9966`.
+4. **Least privilege:** never copy `CUBE_CONTROL_PLANE_TOKEN` to compute nodes; compute nodes only need `CUBE_NODE_TOKEN`.
+:::
+
+### Helm configuration
+
+Configure internal authentication only through `internalAuth`. The chart automatically sets `CUBE_INTERNAL_AUTH_MODE` and the role tokens each component needs. To avoid conflicting values, Helm rejects setting the same variables in `global.env` or a component's `env` or `extraEnv`.
+
+Separate releases generate unrelated tokens. With `externalControlPlane.enabled=true` and `internalAuth.mode=enforce`, choose one source matching the control plane:
+
+- **Recommended:** set `internalAuth.existingSecret` to a Secret in the release namespace. Verify that it contains `cube-node-token` and `cube-control-plane-token`. Helm does not inspect its contents. The operator, CLI and Helm tests need `cube-control-plane-token`; Cubelet and OpsAgent do not receive it.
+- **Inline:** set both `internalAuth` values: `nodeToken` and `controlPlaneToken`.
+
+In both modes, Helm rejects mixing sources and non-empty values containing only commas or whitespace. In `warn`, missing values can still be generated, so a successful probe does not prove the two releases agree.
+
+### Upgrading from `v0.9.0`
+
+Because `v0.9.0` components do not send Bearer tokens, follow this two-stage rollout when upgrading an existing cluster:
+
+1. **Stage 1 — Roll out binaries/images under `warn` mode (default):**
+   - **One-Click All-in-One:** re-run the new `install.sh`. It auto-generates the 2 tokens into `.one-click.env` and updates systemd units (including `cube-sandbox-ops-agent.service`).
+   - **One-Click Split (control + compute):** upgrade the control node first, copy `CUBE_NODE_TOKEN` (not `CUBE_CONTROL_PLANE_TOKEN`) into each compute node's `.env` / `.one-click.env`, then upgrade compute nodes.
+   - **One-Click `deploy-manual.sh`:** this patch package leaves CubeAPI, CubeProxy, OpsAgent, runtime scripts and systemd units unchanged. Adding tokens alone will not upgrade old clients. Complete the `install.sh` upgrade with a matching CubeProxy image before switching to `enforce`.
+   - **Kubernetes (Helm):** upgrade control-plane and compute batches with `internalAuth.mode: "warn"`. Prefer `internalAuth.existingSecret` for GitOps: offline rendering cannot use Helm `lookup` and regenerates unspecified tokens on every render.
+   - **Terraform (`deploy/one-click/terraform/tencentcloud/`):** current Terraform templates do not yet inject the 2 token env vars; do not switch to `enforce` until tokens are wired into the TKE Deployments, compute nodes, and jumpserver CLIs.
+   - **CLIs & custom scripts:** use the caller's role from the table above. Upgrade One-Click compute scripts before enforcing CA download authentication. All-in-one local CA generation and Kubernetes Secret mounts are unchanged.
+2. **Stage 2 — Verify & switch to `enforce`:**
+   - Each verifier logs `internalauth:` warnings at most once per minute. Exercise all callers and observe CubeMaster, CubeTemplateCenter, CubeOps, OpsAgent and Cubelet for more than a minute and at least one full reporting cycle before switching.
+   - Set `CUBE_INTERNAL_AUTH_MODE=enforce` (in `.one-click.env` or Helm `internalAuth.mode: "enforce"`) and restart/roll the services.
+
+### Staged token rotation
+
+Clients send the first non-empty comma-separated token. Servers accept all non-empty entries. For each phase below, update every affected service and wait for the rollout to finish before proceeding. Secret changes alone do not refresh environment variables: explicitly roll the affected Pods, including operator-managed CubeNode Pods, or restart the affected One-Click services. Refresh CLI environments too. A single-instance restart may interrupt service.
+
+1. Set `TOKEN=<old>,<new>` and rolling-restart servers so all servers accept both `<old>` and `<new>` while clients continue sending `<old>`.
+2. Set `TOKEN=<new>,<old>` and rolling-restart callers/servers so clients switch to sending `<new>` while `<old>` remains accepted during rollout.
+3. Set `TOKEN=<new>` and rolling-restart to revoke `<old>`.
