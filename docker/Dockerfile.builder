@@ -208,6 +208,7 @@ RUN . /etc/buildenv \
         unzip \
         uuid-dev \
         wget \
+        xfsprogs \
         xz-utils \
         zip \
         zlib1g-dev \
@@ -311,7 +312,13 @@ ENV CUBE_TEMPLATE_CENTER_MKFS_EROFS=/usr/local/bin/mkfs.erofs
 ARG EROFS_UTILS_VERSION=1.9.4
 RUN mkfs.erofs --version | grep -qx "mkfs.erofs (erofs-utils) ${EROFS_UTILS_VERSION}"
 
-LABEL org.cubesandbox.erofs-utils.version="${EROFS_UTILS_VERSION}"
+# xfsprogs backs the loopback XFS of the Cubelet reflink tests
+# (Cubelet/hack/reflink-xfs-test.sh); the org.cubesandbox.xfsprogs label
+# below lets builder-image notice an older image without it.
+RUN mkfs.xfs -V
+
+LABEL org.cubesandbox.erofs-utils.version="${EROFS_UTILS_VERSION}" \
+      org.cubesandbox.xfsprogs="1"
 
 WORKDIR /workspace
 

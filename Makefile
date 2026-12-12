@@ -222,9 +222,13 @@ builder-image:
 		need_build=1; \
 	else \
 		actual_erofs="$$(docker image inspect -f '{{index .Config.Labels "org.cubesandbox.erofs-utils.version"}}' $(BUILDER_IMAGE) 2>/dev/null || true)"; \
+		actual_xfs="$$(docker image inspect -f '{{index .Config.Labels "org.cubesandbox.xfsprogs"}}' $(BUILDER_IMAGE) 2>/dev/null || true)"; \
 		if [ "$$actual_erofs" != "$$expected_erofs" ]; then \
 			printf 'Builder image %s erofs-utils stale (%s -> %s), rebuilding\n' \
 				"$(BUILDER_IMAGE)" "$${actual_erofs:-none}" "$$expected_erofs"; \
+			need_build=1; \
+		elif [ "$$actual_xfs" != "1" ]; then \
+			printf 'Builder image %s lacks xfsprogs, rebuilding\n' "$(BUILDER_IMAGE)"; \
 			need_build=1; \
 		fi; \
 	fi; \
@@ -501,10 +505,12 @@ cubelet-admission-race-test: builder-image
 # privileged tests need host overlayfs support, so only its affected removal test
 # runs here. Running the builder as root can leave both ignored workspace
 # artifacts and shared builder-home caches root-owned; harmless in CI, but local
-# cleanup or a later unprivileged builder may require ownership repair.
+# cleanup or a later unprivileged builder may require ownership repair. The
+# reflink tests (FICLONERANGE for layered EROFS rootfs) run on a loopback XFS
+# with reflink=1 that Cubelet/hack/reflink-xfs-test.sh creates and removes.
 .PHONY: cubelet-mount-test
 cubelet-mount-test: builder-image
-	$(MAKE) builder-run BUILDER_USER=0:0 BUILDER_RUN_EXTRA_MOUNTS='--privileged' BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/Cubelet && go mod download && CI=true go test -count=1 ./plugins/snapshots/overlay/patchoverlay -run TestRemoveDirectory && CI=true go test -count=1 ./storage -run TestNewExt4\|TestParam\|TestCreateDestroy\|TestCleanupTemplateLocalData\|TestCreateWithTimeoutCtx\|TestCreateWithInvalidParam\|TestCreateCubeboxBySnap\|TestInit\|TestSnapCreateCubebox\|TestCleanupHostDirVolumes\|TestRemoveEmptyHostDirTree && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 ./cmd/cube-mntns-init && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 cmd/cubelet/state_disk.go cmd/cubelet/root_shared_mount.go cmd/cubelet/state_disk_test.go cmd/cubelet/root_shared_mount_test.go && CI=true go test -count=1 ./pkg/utils -run TestIsMountPoint'
+	$(MAKE) builder-run BUILDER_USER=0:0 BUILDER_RUN_EXTRA_MOUNTS='--privileged' BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/Cubelet && go mod download && CI=true go test -count=1 ./plugins/snapshots/overlay/patchoverlay -run TestRemoveDirectory && CI=true go test -count=1 ./storage -run TestNewExt4\|TestParam\|TestCreateDestroy\|TestCleanupTemplateLocalData\|TestCreateWithTimeoutCtx\|TestCreateWithInvalidParam\|TestCreateCubeboxBySnap\|TestInit\|TestSnapCreateCubebox\|TestCleanupHostDirVolumes\|TestRemoveEmptyHostDirTree && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 ./cmd/cube-mntns-init && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 cmd/cubelet/state_disk.go cmd/cubelet/root_shared_mount.go cmd/cubelet/state_disk_test.go cmd/cubelet/root_shared_mount_test.go && CI=true go test -count=1 ./pkg/utils -run TestIsMountPoint && bash /workspace/Cubelet/hack/reflink-xfs-test.sh'
 
 .PHONY: cube-proxy-test
 cube-proxy-test:
