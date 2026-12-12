@@ -324,22 +324,6 @@ local function build_ctx()
     }
 end
 
-local function broker_route(decision, generation, deny)
-    -- Session rules contain no inline secrets. Only the node's private
-    -- broker can resolve a generation against the authoritative sandbox ID.
-    if decision.scheme ~= 'https' or decision.dst_port ~= 443
-        or not decision.sni or lower(decision.host) ~= lower(decision.sni)
-        or (decision.inject and #decision.inject > 0)
-        or not decision.policy_id:match('^[%w_.%-]+$') then
-        return deny('invalid_broker_route', decision)
-    end
-    ngx.var.cube_session = generation
-    ngx.var.cube_sandbox = decision.policy_id
-    ngx.var.cube_broker_rule = decision.rule_id
-    ngx.var.cube_broker_audit = decision.audit_level
-    return ngx.exec('@credential_broker')
-end
-
 local function deny(reason, decision)
     decision.allow  = false
     decision.reason = reason
@@ -385,10 +369,6 @@ local function allow(decision)
     --   gate pass → ngx.req.set_header writes the real value
     --   gate fail → header is empty (sandbox's forgery is gone)
     local injects = decision.inject
-    local generation = type(decision.rule_id) == 'string' and decision.rule_id:match('^broker%-([a-f0-9]+)%-%d+$')
-    if generation and #generation == 32 then
-        return broker_route(decision, generation, deny)
-    end
     if type(injects) == "table" and #injects > 0 then
         for _, inj in ipairs(injects) do
             if type(inj.header) == "string" and inj.header ~= "" then
