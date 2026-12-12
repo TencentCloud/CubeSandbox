@@ -48,13 +48,17 @@ func buildFakeLayerTar(t *testing.T, content string) []byte {
 }
 
 // realEROFSConverter returns the pinned mkfs.erofs from
-// CUBE_TEMPLATE_CENTER_MKFS_EROFS, or skips the test. Mirrors
-// pkg/erofs/mkfs_test.go's realConverter helper (test files cannot be
-// imported across packages).
+// CUBE_TEMPLATE_CENTER_MKFS_EROFS. In CI (CI set, or
+// CUBE_REQUIRE_EROFS_TESTS=1) a missing or wrong-version mkfs.erofs fails the
+// test instead of skipping it, mirroring pkg/erofs/mkfs_test.go's
+// realConverter (test files cannot be imported across packages).
 func realEROFSConverter(t *testing.T) *erofs.Converter {
 	t.Helper()
 	conv, err := erofs.NewConverter(context.Background(), os.Getenv("CUBE_TEMPLATE_CENTER_MKFS_EROFS"))
 	if err != nil {
+		if os.Getenv("CI") != "" || os.Getenv("CUBE_REQUIRE_EROFS_TESTS") == "1" {
+			t.Fatalf("mkfs.erofs %s is required in CI (set CUBE_TEMPLATE_CENTER_MKFS_EROFS): %v", rootfsmanifest.ConverterVersion, err)
+		}
 		t.Skipf("mkfs.erofs %s is not available (set CUBE_TEMPLATE_CENTER_MKFS_EROFS): %v", rootfsmanifest.ConverterVersion, err)
 	}
 	return conv

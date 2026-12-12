@@ -218,6 +218,7 @@ help:
 builder-image:
 	@expected_spdk="$$($(CUBES3LVOL_DIR)/setup_dep.sh --print-stamp spdk)"; \
 	expected_aws="$$($(CUBES3LVOL_DIR)/setup_dep.sh --print-stamp aws)"; \
+	expected_erofs="$$(sed -n 's/^ARG EROFS_UTILS_VERSION=//p' $(BUILDER_DOCKERFILE) | head -n 1)"; \
 	need_build=0; \
 	if [ -n "$(BUILDER_FORCE_REBUILD)" ]; then \
 		need_build=1; \
@@ -226,9 +227,14 @@ builder-image:
 	else \
 		actual_spdk="$$(docker image inspect -f '{{index .Config.Labels "org.cubesandbox.s3lvol.spdk-stamp"}}' $(BUILDER_IMAGE) 2>/dev/null || true)"; \
 		actual_aws="$$(docker image inspect -f '{{index .Config.Labels "org.cubesandbox.s3lvol.aws-stamp"}}' $(BUILDER_IMAGE) 2>/dev/null || true)"; \
+		actual_erofs="$$(docker image inspect -f '{{index .Config.Labels "org.cubesandbox.erofs-utils.version"}}' $(BUILDER_IMAGE) 2>/dev/null || true)"; \
 		if [ "$$actual_spdk" != "$$expected_spdk" ] || [ "$$actual_aws" != "$$expected_aws" ]; then \
 			printf 'Builder image %s s3lvol stamps stale (spdk %s -> %s, aws %s -> %s), rebuilding\n' \
 				"$(BUILDER_IMAGE)" "$${actual_spdk:-none}" "$$expected_spdk" "$${actual_aws:-none}" "$$expected_aws"; \
+			need_build=1; \
+		elif [ "$$actual_erofs" != "$$expected_erofs" ]; then \
+			printf 'Builder image %s erofs-utils stale (%s -> %s), rebuilding\n' \
+				"$(BUILDER_IMAGE)" "$${actual_erofs:-none}" "$$expected_erofs"; \
 			need_build=1; \
 		fi; \
 	fi; \
@@ -519,7 +525,7 @@ cubemaster-test: builder-image
 # -short test target keeps Docker-backed cases for the host lane below.
 .PHONY: cubetemplatecenter-test
 cubetemplatecenter-test: builder-image
-	$(MAKE) builder-run BUILDER_CMD='cd /workspace/CubeTemplateCenter && go mod download && CUBEMASTER_REQUIRE_EXT4_TESTS=1 make test'
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace/CubeTemplateCenter && go mod download && CUBEMASTER_REQUIRE_EXT4_TESTS=1 CUBE_REQUIRE_EROFS_TESTS=1 make test'
 
 # Docker-backed CubeTemplateCenter tests run on the host so dockertest can reach
 # the daemon and its published 127.0.0.1 ports. The component target fails

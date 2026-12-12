@@ -28,11 +28,18 @@ import (
 )
 
 // realConverter returns the pinned mkfs.erofs, from
-// CUBE_TEMPLATE_CENTER_MKFS_EROFS or PATH, or skips the test.
+// CUBE_TEMPLATE_CENTER_MKFS_EROFS or PATH. In CI (CI set, or
+// CUBE_REQUIRE_EROFS_TESTS=1) a missing or wrong-version mkfs.erofs fails the
+// test instead of skipping it, so CI cannot silently lose this coverage; see
+// pkg/image/shrink_e2e_test.go's requireExt4Tools for the same pattern.
+// Outside CI it still skips, so a plain `go test` works without the binary.
 func realConverter(t *testing.T) *Converter {
 	t.Helper()
 	conv, err := NewConverter(context.Background(), os.Getenv("CUBE_TEMPLATE_CENTER_MKFS_EROFS"))
 	if err != nil {
+		if os.Getenv("CI") != "" || os.Getenv("CUBE_REQUIRE_EROFS_TESTS") == "1" {
+			t.Fatalf("mkfs.erofs %s is required in CI (set CUBE_TEMPLATE_CENTER_MKFS_EROFS): %v", rootfsmanifest.ConverterVersion, err)
+		}
 		t.Skipf("mkfs.erofs %s is not available (set CUBE_TEMPLATE_CENTER_MKFS_EROFS): %v", rootfsmanifest.ConverterVersion, err)
 	}
 	return conv
@@ -306,18 +313,21 @@ func checkRootMode(t *testing.T, meta []byte, want fs.FileMode) {
 	}
 }
 
-// extractAndCheck extracts the artifact with fsck.erofs, when it is next to
-// mkfs.erofs (the meta image with every blob as an extra device, in
-// manifest order), and checks the merged content.
+// extractAndCheck extracts the artifact with fsck.erofs (next to the pinned
+// mkfs.erofs, else on PATH; the meta image with every blob as an extra
+// device, in manifest order) and checks the merged content. Without
+// fsck.erofs the check is skipped, except in CI, where it fails.
 func extractAndCheck(t *testing.T, m *rootfsmanifest.Manifest, store memStore) {
 	t.Helper()
-	mkfs := os.Getenv("CUBE_TEMPLATE_CENTER_MKFS_EROFS")
-	if mkfs == "" {
-		return
+	fsck := "fsck.erofs"
+	if mkfs := os.Getenv("CUBE_TEMPLATE_CENTER_MKFS_EROFS"); mkfs != "" {
+		fsck = filepath.Join(filepath.Dir(mkfs), "fsck.erofs")
 	}
-	fsck := filepath.Join(filepath.Dir(mkfs), "fsck.erofs")
-	if _, err := os.Stat(fsck); err != nil {
-		t.Logf("fsck.erofs not found next to mkfs.erofs, skipping content check")
+	if _, err := exec.LookPath(fsck); err != nil {
+		if os.Getenv("CI") != "" || os.Getenv("CUBE_REQUIRE_EROFS_TESTS") == "1" {
+			t.Fatalf("fsck.erofs is required in CI next to mkfs.erofs: %v", err)
+		}
+		t.Logf("fsck.erofs not found, skipping content check: %v", err)
 		return
 	}
 	dir := t.TempDir()
