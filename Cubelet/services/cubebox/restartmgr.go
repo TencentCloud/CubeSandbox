@@ -33,7 +33,7 @@ import (
 type restartMgr struct {
 	store     cubes.CubeboxAPI
 	restarter interface {
-		restartClassified(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, restartClass, error)
+		restartClassified(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, restartClass, *cubebox.RunCubeSandboxRequest, error)
 	}
 
 	mu        sync.Mutex
@@ -136,10 +136,9 @@ func restartDisabled() bool {
 	return config.GetCommon().DisableRestartPolicy
 }
 
-// noteHotplug replaces the request a later restart will rebuild from.
-// The copy taken at create stays in memory until this process exits, so a
-// hotplug has to refresh it. A restart that has already begun keeps the
-// request it captured.
+// noteHotplug refreshes the cached request for future restart scheduling.
+// restartClassified reloads the stored request under the lifecycle lock so
+// already queued restarts also include subsequently hotplugged volumes.
 func (m *restartMgr) noteHotplug(sandboxID string, req *cubebox.RunCubeSandboxRequest) {
 	if m == nil || sandboxID == "" || req == nil || !restartpolicy.KeepsRequest(req.GetRestartPolicy()) {
 		return
@@ -625,7 +624,7 @@ func (m *restartMgr) runOneRestart(ctx context.Context, sandboxID string, req *c
 		log.G(ctx).Errorf("restart: sandbox %s has no restarter", sandboxID)
 		return restartLoopDone
 	}
-	rsp, class, err := m.restarter.restartClassified(ctx, req)
+	rsp, class, effective, err := m.restarter.restartClassified(ctx, req)
 	if err != nil {
 		m.dropQueued(sandboxID)
 		log.G(ctx).Errorf("restart: sandbox %s failed: %v", sandboxID, err)
@@ -638,8 +637,9 @@ func (m *restartMgr) runOneRestart(ctx context.Context, sandboxID string, req *c
 		// Busy or concurrency-limited; retry without spending retry budgets.
 		m.dropQueued(sandboxID)
 		return restartLoopAgain
-	case restartDestroyUnrecoverable:
+	case restartDestroyUnrecoverable, restartRequestInvalid:
 		m.dropQueued(sandboxID)
+		log.G(ctx).Errorf("restart: sandbox %s cannot restart: %s", sandboxID, rsp.GetRet().GetRetMsg())
 		m.setState(sandboxID, restartpolicy.StateGaveUp, 0)
 		m.Stop(sandboxID)
 		return restartLoopDone
@@ -657,6 +657,9 @@ func (m *restartMgr) runOneRestart(ctx context.Context, sandboxID string, req *c
 		log.G(ctx).Errorf("restart: sandbox %s destroy failed: %s", sandboxID, msg)
 		return restartLoopAgain
 	case restartOK:
+		if effective != nil {
+			req = effective
+		}
 		if q := m.takeQueued(sandboxID); q != nil {
 			if !restartpolicy.ShouldRestart(req.GetRestartPolicy(), q.reason) {
 				m.clearDestroySuppress(sandboxID)

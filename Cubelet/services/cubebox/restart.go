@@ -41,17 +41,18 @@ const (
 	restartDestroyRetryable
 	restartDestroyUnrecoverable
 	restartCreateFailed
+	restartRequestInvalid
 )
 
 // Restart rebuilds a sandbox in place: destroy keeps disk, network, volume
 // metadata and the cubebox row; create reuses the sandbox ID and cold-boots.
 // Callers must have already decided that the policy allows a restart.
 func (s *service) Restart(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, error) {
-	rsp, _, err := s.restartClassified(ctx, req)
+	rsp, _, _, err := s.restartClassified(ctx, req)
 	return rsp, err
 }
 
-func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, restartClass, error) {
+func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, restartClass, *cubebox.RunCubeSandboxRequest, error) {
 	rsp := &cubebox.RunCubeSandboxResponse{
 		RequestID: req.GetRequestID(),
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
@@ -59,13 +60,13 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 	if req == nil || req.GetAnnotations() == nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		rsp.Ret.RetMsg = "restart requires the original create request"
-		return rsp, restartStop, nil
+		return rsp, restartStop, nil, nil
 	}
 	sandboxID := req.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID]
 	if sandboxID == "" {
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		rsp.Ret.RetMsg = "restart requires cube.master.desired.sandbox.id"
-		return rsp, restartStop, nil
+		return rsp, restartStop, nil, nil
 	}
 	rsp.SandboxID = sandboxID
 
@@ -73,7 +74,7 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 	if lockErr != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
 		rsp.Ret.RetMsg = "sandbox lifecycle operation is in progress"
-		return rsp, restartLockBusy, nil
+		return rsp, restartLockBusy, nil, nil
 	}
 	defer unlock()
 
@@ -81,24 +82,40 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 	if err != nil || old == nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
 		rsp.Ret.RetMsg = "sandbox is not found"
-		return rsp, restartStop, nil
+		return rsp, restartStop, nil, nil
 	}
 	if old.IsPaused() {
 		rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
 		rsp.Ret.RetMsg = "sandbox is paused"
-		return rsp, restartStop, nil
+		return rsp, restartStop, nil, nil
 	}
 	if old.UserMarkDeletedTime != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
 		rsp.Ret.RetMsg = "sandbox is being deleted"
-		return rsp, restartStop, nil
+		return rsp, restartStop, nil, nil
 	}
+	// A queued restart may have captured its request before a hotplug completed.
+	latest, err := old.CopyOriginalRequest()
+	if err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+		rsp.Ret.RetMsg = "cannot decode original create request: " + err.Error()
+		return rsp, restartRequestInvalid, nil, nil
+	}
+	if latest == nil {
+		latest = proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
+	}
+	latest.RequestID = req.GetRequestID()
+	// Update(network) persists the current policy outside OriginalRequest.
+	if old.CubeNetworkConfig != nil {
+		latest.CubeNetworkConfig = cloneCubeNetworkConfig(old.CubeNetworkConfig)
+	}
+	req = latest
 	if err := checkParam(ctx, req); err != nil {
 		rerr, _ := ret.FromError(err)
 		rsp.Ret.RetMsg = rerr.Message()
 		rsp.Ret.RetCode = rerr.Code()
 		s.noteRestartFailure(sandboxID, old.RestartCount)
-		return rsp, restartCreateFailed, nil
+		return rsp, restartCreateFailed, nil, nil
 	}
 
 	ids := savedContainerIDs(old)
@@ -121,7 +138,7 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		rsp.Ret.RetMsg = rtErr.Error()
 		s.noteRestartFailure(sandboxID, oldCount)
-		return rsp, restartCreateFailed, nil
+		return rsp, restartCreateFailed, nil, nil
 	}
 	base := constants.WithRuntimeType(namespaces.WithNamespace(ctx, ns), runtime.Type)
 	// Same bound as user delete, applied separately to Destroy and Create.
@@ -170,7 +187,7 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 			// Concurrency limit rejection must not spend the destroy retry budget.
 			class = restartLockBusy
 		}
-		return rsp, class, nil
+		return rsp, class, nil, nil
 	}
 
 	// Failover stays off. A failed cold start must not start engine.failover:
@@ -205,12 +222,12 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		if isConcurrencyRejection(rerr.Code()) {
 			// Concurrency limit rejection must not spend maxRestarts.
 			log.G(base).Warnf("restart create %s deferred by the node create limit: %s", sandboxID, rerr.Message())
-			return rsp, restartLockBusy, nil
+			return rsp, restartLockBusy, nil, nil
 		}
 		// Destroy already finished. A guest that did not become ready used
 		// this restart attempt.
 		s.noteRestartFailure(sandboxID, oldCount)
-		return rsp, restartCreateFailed, nil
+		return rsp, restartCreateFailed, nil, nil
 	}
 	s.noteRestartSuccess(sandboxID)
 	if s.idle != nil {
@@ -219,7 +236,7 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		}
 	}
 	log.G(ctx).Infof("restarted sandbox %s", sandboxID)
-	return rsp, restartOK, nil
+	return rsp, restartOK, req, nil
 }
 
 // stripRestartVMSnapshotAnnotations clears template snapshot boot-spec overrides
