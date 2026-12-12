@@ -209,6 +209,65 @@ immediately, no DNS leak, no TCP handshake.
 
 ## Credential injection
 
+### Agent credentials: substitute only on use
+
+Keep E2B's `Sandbox.create`, `envs` and host-keyed `network.rules`. Use the
+CubeSandbox `transform.credentials` extension for tools that read a token at
+startup. Unlike `transform.headers`, it does not attach a credential to every
+matching request. Each variable receives a fresh random placeholder on create.
+
+```python
+import os
+from cubesandbox import Sandbox
+
+def policy(token):
+    return {"rules": {"api.github.com": [{"transform": {"credentials": {
+        "GH_TOKEN": {"value": token, "injection_location": {"header": True}}
+    }}}]}}
+
+sb = Sandbox.create(allow_internet_access=False, envs={"LANG": "C"},
+                    network=policy(os.environ["GH_TOKEN"]))
+sb.commands.run('curl -fsS -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user')
+sb.update_network({**policy(os.environ["NEW_TOKEN"]), "allow_internet_access": False})
+```
+
+```ts
+import { Sandbox } from "@cubesandbox/sdk";
+
+const sb = await Sandbox.create({
+  allowInternetAccess: false, envs: { LANG: "C" },
+  network: { rules: { "api.github.com": [{ transform: { credentials: {
+    GH_TOKEN: { value: process.env.GH_TOKEN!, injectionLocation: { header: true } }
+  } } }] } }
+});
+```
+
+- The SDK expands this shortcut into one HTTPS port 443 allow rule and separate
+  `network.credentials` bindings. To scope a credential independently, use
+  `network={"rules": rules, "credentials": {"TOKEN": {"value": token, "allowed_hosts": ["api.example.org"]}}}`
+  with ordered L7 rules (TypeScript: `allowedHosts`). A credential does not
+  grant network access. Use exact hosts where possible. `*.example.org` excludes
+  the apex; `*` authorizes any allowed HTTPS destination receiving that token.
+- Pass several variable names for distinct accounts. Do not repeat a name in
+  `envs`. CubeMaster resolves existing bindings by variable name, even after reconnect. Network
+  updates replace the full policy: keep the rules and credentials you still
+  need; omit a binding to revoke it. New variables require a new sandbox.
+  A revoked name cannot be rebound to an old placeholder.
+- No placeholder means no injection. For an allowed but unauthorized host or
+  location the placeholder stays literal. Omitting the location (including
+  string shorthand) enables both headers and bodies. Explicit options enable
+  only the selected locations. Basic authorization is decoded and re-encoded;
+  routing and framing headers are excluded. Uncompressed JSON and URL-encoded
+  forms are escaped and re-sized, with an 8 MiB rewrite limit. Nginx buffers
+  the request before forwarding. Local signing protocols are not supported.
+- Upgrade the proxy and all control-plane components before use. As with
+  static injection, real values travel in trusted policy storage, not in guest
+  environment variables. This is not a vault. Use only trusted destinations:
+  an upstream can reflect a credential in a response. At most 32 bindings,
+  4096 bytes per secret. Do not combine with static injection in one policy.
+
+### Static headers
+
 Inject rules attach static headers to outbound requests after the
 match succeeds. The classic case is auth-token injection:
 
