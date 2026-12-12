@@ -25,6 +25,7 @@
 FROM ubuntu:24.04 AS erofs-utils
 ARG EROFS_UTILS_VERSION=1.9.4
 ARG EROFS_UTILS_SHA256=46ce2f7dfe6a7d9bb6bff9611ecd62d5e3e194aa677cae2f25064b511d61aaa8
+ARG EROFS_UTILS_GITHUB_SHA256=7d135aa2550326a5acf20f53c518aea5a8900015ce50700044e40f818c31dd80
 # APT_MIRROR_BASE (make builder-image MIRROR=cn) points apt at a mirror the
 # same way the builder image does: amd64 under ${APT_MIRROR_BASE}/ubuntu,
 # arm64 under ${APT_MIRROR_BASE}/ubuntu-ports. Empty, or GITHUB_ACTIONS=true,
@@ -61,10 +62,23 @@ RUN apt-get update \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+# kernel.org is the canonical home of the tarball, but not every build
+# network reaches it (GitHub's arm64 runners cannot connect to it at all),
+# so retry briefly and then fall back to the GitHub mirror. The two archives
+# are byte-identical after extraction, but not as tarballs; each source has
+# its own pinned digest.
 RUN set -eux; \
-    curl -fsSL -o /tmp/erofs-utils.tar.gz \
-        "https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-v${EROFS_UTILS_VERSION}.tar.gz"; \
-    echo "${EROFS_UTILS_SHA256}  /tmp/erofs-utils.tar.gz" | sha256sum -c -; \
+    if curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --retry-all-errors \
+            -o /tmp/erofs-utils.tar.gz \
+            "https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-v${EROFS_UTILS_VERSION}.tar.gz"; then \
+        echo "${EROFS_UTILS_SHA256}  /tmp/erofs-utils.tar.gz" | sha256sum -c -; \
+    else \
+        echo "kernel.org unreachable; falling back to the GitHub mirror" >&2; \
+        curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --retry-all-errors \
+            -o /tmp/erofs-utils.tar.gz \
+            "https://github.com/erofs/erofs-utils/archive/refs/tags/v${EROFS_UTILS_VERSION}.tar.gz"; \
+        echo "${EROFS_UTILS_GITHUB_SHA256}  /tmp/erofs-utils.tar.gz" | sha256sum -c -; \
+    fi; \
     tar -xzf /tmp/erofs-utils.tar.gz --strip-components=1; \
     rm -f /tmp/erofs-utils.tar.gz; \
     ./autogen.sh; \
