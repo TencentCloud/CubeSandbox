@@ -152,6 +152,16 @@ func TestGetRootfsArtifactForRedirectAcceptsExt4(t *testing.T) {
 	require.Equal(t, ext4.ArtifactID, got.ArtifactID)
 }
 
+func TestGetRootfsArtifactForRedirectRejectsWrongToken(t *testing.T) {
+	db := newMigrateSharedStoreTestDB(t)
+	ctx := context.Background()
+	ext4 := ext4ReadyArtifact("rfs-ext4-redirect-wrong-token")
+	require.NoError(t, db.Create(ext4).Error)
+
+	_, err := GetRootfsArtifactForRedirect(ctx, ext4.ArtifactID, "wrong-token")
+	require.Error(t, err)
+}
+
 func TestOpenRootfsArtifactRejectsEROFS(t *testing.T) {
 	db := newMigrateSharedStoreTestDB(t)
 	ctx := context.Background()

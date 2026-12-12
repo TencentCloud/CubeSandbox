@@ -6,6 +6,7 @@ package templatecenter
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"github.com/google/uuid"
@@ -480,6 +481,17 @@ func GetRootfsArtifactInfo(ctx context.Context, artifactID string) (*types.Rootf
 	return artifactModelToInfo(record), nil
 }
 
+// artifactDownloadTokenValid reports whether token may download record. A row
+// without a token (written before tokens existed) accepts any request. The
+// comparison takes the same time wherever the first differing byte is, so a
+// caller cannot recover the token one byte at a time from response latency.
+func artifactDownloadTokenValid(record *models.RootfsArtifact, token string) bool {
+	if record.DownloadToken == "" {
+		return true
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(record.DownloadToken)) == 1
+}
+
 // GetRootfsArtifactForRedirect loads the artifact row and validates the
 // download token, but does NOT open the ext4 file. Used by the download
 // handler to decide whether to 302-redirect to the artifact's presigned S3
@@ -490,7 +502,7 @@ func GetRootfsArtifactForRedirect(ctx context.Context, artifactID, token string)
 	if err != nil {
 		return nil, err
 	}
-	if record.DownloadToken != "" && token != record.DownloadToken {
+	if !artifactDownloadTokenValid(record, token) {
 		return nil, fmt.Errorf("invalid artifact token")
 	}
 	if isEROFSArtifact(record) {
@@ -504,7 +516,7 @@ func OpenRootfsArtifact(ctx context.Context, artifactID, token string) (*models.
 	if err != nil {
 		return nil, nil, err
 	}
-	if record.DownloadToken != "" && token != record.DownloadToken {
+	if !artifactDownloadTokenValid(record, token) {
 		return nil, nil, fmt.Errorf("invalid artifact token")
 	}
 	if isEROFSArtifact(record) {

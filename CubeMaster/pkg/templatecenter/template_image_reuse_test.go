@@ -13,31 +13,42 @@ import (
 // GetRootfsArtifactForRedirect must NOT touch the filesystem (unlike
 // OpenRootfsArtifact), and must enforce the token when one is set.
 //
-// These cases need a DB handle, which is provided by the package's testutils
-// in integration runs. The pure token-comparison branches are covered here via
-// a record stub by testing the comparison logic directly is not possible
-// without a DB, so we only document the contract; the DB-backed cases live in
-// the integration suite (mysql_testutil_test.go / postgres_testutil_test.go).
-func TestGetRootfsArtifactForRedirectContract(t *testing.T) {
-	// Token comparison semantics: empty DownloadToken means "legacy row, any
-	// token accepted"; non-empty means "must match exactly".
-	legacy := &models.RootfsArtifact{ArtifactID: "a1", DownloadToken: ""}
+// Token comparison semantics: empty DownloadToken means "legacy row, any
+// token accepted"; non-empty means "must match exactly" via
+// artifactDownloadTokenValid (CubeMaster/pkg/templatecenter/template_image.go).
+func TestArtifactDownloadTokenValid(t *testing.T) {
+	cases := []struct {
+		name  string
+		token string
+		want  bool
+	}{
+		{name: "empty stored token accepts anything", token: "anything", want: true},
+		{name: "empty stored token accepts empty", token: "", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			record := &models.RootfsArtifact{ArtifactID: "a1", DownloadToken: ""}
+			if got := artifactDownloadTokenValid(record, tc.token); got != tc.want {
+				t.Fatalf("artifactDownloadTokenValid(%q) = %v, want %v", tc.token, got, tc.want)
+			}
+		})
+	}
+
 	modern := &models.RootfsArtifact{ArtifactID: "a2", DownloadToken: "secret"}
-
-	tokenOK := func(rec *models.RootfsArtifact, token string) bool {
-		return rec.DownloadToken == "" || token == rec.DownloadToken
-	}
-
-	if !tokenOK(legacy, "anything") {
-		t.Fatalf("legacy row should accept any token")
-	}
-	if !tokenOK(modern, "secret") {
-		t.Fatalf("modern row should accept matching token")
-	}
-	if tokenOK(modern, "wrong") {
-		t.Fatalf("modern row should reject wrong token")
-	}
-	if tokenOK(modern, "") {
-		t.Fatalf("modern row should reject empty token")
+	for _, tc := range []struct {
+		name  string
+		token string
+		want  bool
+	}{
+		{name: "matching token", token: "secret", want: true},
+		{name: "mismatch same length", token: "secrez", want: false},
+		{name: "mismatch different length", token: "secrets", want: false},
+		{name: "empty presented token against non-empty stored", token: "", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := artifactDownloadTokenValid(modern, tc.token); got != tc.want {
+				t.Fatalf("artifactDownloadTokenValid(%q) = %v, want %v", tc.token, got, tc.want)
+			}
+		})
 	}
 }
