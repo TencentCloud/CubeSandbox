@@ -88,5 +88,10 @@ func DestroyPmemArtifact(ctx context.Context, instanceType, artifactID string, i
 		return fmt.Errorf("remove ext4 artifact dir %q: %w", resolved, err)
 	}
 	log.G(ctx).Infof("destroyed ext4 artifact dir %q (instanceType=%s artifactID=%s)", resolved, instanceType, artifactID)
+	// A layered EROFS artifact leaves its blobs behind in the shared blob
+	// directory; drop those no remaining image was built from.
+	if _, err := os.Stat(EROFSBlobDir(instanceType)); err == nil {
+		ScheduleEROFSBlobReclaim(instanceType)
+	}
 	return nil
 }
