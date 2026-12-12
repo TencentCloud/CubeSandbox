@@ -52,6 +52,16 @@ impl TemplateService {
             .collect())
     }
 
+    pub async fn get_template_replica_storage(
+        &self,
+        template_id: &str,
+    ) -> AppResult<crate::models::TemplateReplicaStorage> {
+        self.cubemaster
+            .get_template_replica_storage(template_id)
+            .await
+            .map_err(map_err)
+    }
+
     pub async fn get_template(&self, template_id: &str) -> AppResult<TemplateDetail> {
         let resp = self
             .cubemaster

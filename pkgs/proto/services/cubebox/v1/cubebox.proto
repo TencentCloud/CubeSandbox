@@ -1195,6 +1195,8 @@ message GetLocalSnapshotRequest {
   string snapshotID = 2;
   // Optional. When set, must match the catalog backend.
   string backend = 3;
+  // Opt-in live storage inspection. Existing catalog callers remain unchanged.
+  bool include_storage = 4;
 }
 
 message GetLocalSnapshotResponse {
@@ -1204,6 +1206,7 @@ message GetLocalSnapshotResponse {
   cubelet.services.errorcode.v1.Ret ret = 2;
   // Catalog entry. Nil/empty when not found.
   LocalSnapshotInfo snapshot = 3;
+  SnapshotStorageUsage storage = 4;
 }
 
 message GetStorageMetricsRequest {
@@ -1345,4 +1348,17 @@ message GetSandboxEventsResponse {
   bool hasMore = 5;
   // Last entry's index within its millisecond; pass back as cursorSeq.
   int64 nextCursorSeq = 6;
+}
+
+// Allocated bytes reference filesystem blocks, including shared CoW extents.
+// They are NOT exclusive usage and must not be summed across replicas/templates.
+// Optional scalars preserve unknown versus a measured zero.
+message SnapshotStorageUsage {
+  optional uint64 rootfs_allocated_size_bytes = 1;
+  optional uint64 memory_allocated_size_bytes = 2;
+  optional uint64 metadata_allocated_size_bytes = 3;
+  optional uint64 total_allocated_size_bytes = 4;
+  string allocation_semantics = 5;
+  repeated string warnings = 6;
+  string collected_at = 7;
 }

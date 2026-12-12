@@ -1742,8 +1742,154 @@ paths:
                 $ref: '#/components/schemas/ApiError'
       security:
       - apiKeyAuth: []
+  /templates/{templateID}/replicas/storage:
+    get:
+      tags:
+      - handlers::templates
+      summary: |-
+        Inspect each replica independently. Allocation includes shared CoW extents,
+        is not exclusive or reclaimable, and must not be summed across templates.
+      operationId: get_template_replica_storage
+      parameters:
+      - name: templateID
+        in: path
+        description: Template identifier or alias
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Per-replica storage, including partial node failures. Unsupported sizes are null.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplateReplicaStorage'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Template not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Unexpected backend error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+      security:
+      - apiKeyAuth: []
+      - bearerAuth: []
 components:
   schemas:
+    ReplicaStorageError:
+      type: object
+      required:
+      - code
+      - message
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+    ReplicaStorageSizes:
+      type: object
+      required:
+      - rootfsLogicalSizeBytes
+      - rootfsAllocatedSizeBytes
+      - memoryAllocatedSizeBytes
+      - metadataAllocatedSizeBytes
+      - totalAllocatedSizeBytes
+      properties:
+        memoryAllocatedSizeBytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+        metadataAllocatedSizeBytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+        rootfsAllocatedSizeBytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Referenced allocated bytes, including shared CoW extents. Not exclusive usage.
+          minimum: 0
+        rootfsLogicalSizeBytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Provisioned rootfs bytes recorded in the local catalog, not disk usage.
+          minimum: 0
+        totalAllocatedSizeBytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Sum only when every component is known; not additive across replicas/templates.
+          minimum: 0
+    ReplicaStorage:
+      type: object
+      required:
+      - nodeID
+      - nodeIP
+      - status
+      - backend
+      - storage
+      properties:
+        allocationSemantics:
+          type:
+          - string
+          - 'null'
+          description: referenced includes shared CoW extents; unsupported means no allocation metric.
+        backend:
+          type: string
+        collectedAt:
+          type:
+          - string
+          - 'null'
+        error:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ReplicaStorageError'
+        nodeID:
+          type: string
+        nodeIP:
+          type: string
+        status:
+          type: string
+        storage:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ReplicaStorageSizes'
+        warnings:
+          type: array
+          items:
+            type: string
+    TemplateReplicaStorage:
+      type: object
+      description: Live per-replica snapshot storage inspection. Unknown sizes serialize as null.
+      required:
+      - templateID
+      - replicas
+      properties:
+        replicas:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReplicaStorage'
+        templateID:
+          type: string
     ApiError:
       type: object
       required:
