@@ -10,6 +10,8 @@ source "${SCRIPT_DIR}/lib/common.sh"
 source "${SCRIPT_DIR}/scripts/common/cubestor_quota.sh"
 # shellcheck source=./scripts/common/cubestor_env.sh
 source "${SCRIPT_DIR}/scripts/common/cubestor_env.sh"
+# shellcheck source=./scripts/common/erofs_preflight.sh
+source "${SCRIPT_DIR}/scripts/common/erofs_preflight.sh"
 
 # Install mode and upgrade-related flags (M3-1/M3-2/M3-3).
 #   --mode=install   full reinstall (existing config is reset)
@@ -1993,6 +1995,7 @@ mask_external_dep_services() {
 check_hardware_preflight
 check_pvm_consistency_preflight
 check_cubelet_fs_preflight
+check_template_dir_reflink_preflight
 check_cgroup_cpu_preflight
 check_bpf_fs_preflight
 check_glibc_preflight
@@ -2025,6 +2028,7 @@ fi
 export CUBE_ARTIFACT_STORE_BACKEND CUBE_OPS_STORE_BACKEND
 fill_s3_from_local_minio
 validate_s3_addressing_endpoints
+erofs_rootfs_format_hint "${DEPLOY_ROLE}"
 CUBE_SANDBOX_ETH_NAME="${CUBE_SANDBOX_ETH_NAME:-$(detect_primary_interface || true)}"
 if [[ -n "${CUBE_SANDBOX_ETH_NAME}" ]]; then
   export CUBE_SANDBOX_ETH_NAME
@@ -2844,6 +2848,12 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_S3LVOL_BUCKET" "${CUBE_S3LVOL_BUCKET}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO" "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_S3_BUCKET" "${CUBE_OPS_S3_BUCKET:-cube-ops}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_ARTIFACT_STORE_BACKEND" "${CUBE_ARTIFACT_STORE_BACKEND:-s3}"
+# Persisted only when set, so `CUBE_ROOTFS_FORMAT=erofs ./install.sh` reaches
+# CubeMaster while an install that never sets it keeps the same runtime env
+# as releases without the setting (CubeMaster builds ext4 when it is absent).
+if [[ -n "${CUBE_ROOTFS_FORMAT:-}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_ROOTFS_FORMAT" "${CUBE_ROOTFS_FORMAT}"
+fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_STORE_BACKEND" "${CUBE_OPS_STORE_BACKEND:-s3}"
 if [[ "${CUBE_OPS_STORE_BACKEND}" == "fs" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_STORE_FS_ROOT" "${CUBE_OPS_STORE_FS_ROOT:-/var/lib/cubeops/blobs}"

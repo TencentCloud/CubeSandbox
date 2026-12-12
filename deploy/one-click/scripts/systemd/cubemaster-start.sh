@@ -34,5 +34,10 @@ fi
 # having it set keeps the later enable to a single edit.
 export CUBE_TEMPLATE_CENTER_ADDR="${CUBE_TEMPLATE_CENTER_ADDR:-http://127.0.0.1:8090}"
 
+# CUBE_ROOTFS_FORMAT (rootfs format of new template builds: ext4 unless set
+# to erofs) reaches cubemaster from .one-click.env, next to the CUBE_S3_* /
+# CUBE_ARTIFACT_STORE_BACKEND settings erofs depends on; install.sh persists
+# it there. Nothing to export here.
+
 load_idle_role_env cubemaster
 exec "${CUBEMASTER_BIN}"
