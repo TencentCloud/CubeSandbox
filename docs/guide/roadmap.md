@@ -24,6 +24,10 @@ Attach host GPUs to sandboxes so Agent and inference workloads can run CUDA (and
 
 v0.9.0 delivered operator-initiated node evacuation (`node evacuate`), reboot auto-recovery, and Kubernetes batched canary rollouts (`nodeRollout`). Next is full automation: automated node/VM failure detection and failover policies, affinity/anti-affinity placement rules, priority classes, and live cluster rebalancing.
 
+### Agent Security & Observability
+
+Build sandbox-level infrastructure for security auditing, runtime observability, and human-in-the-loop collaboration to manage unpredictable behaviors in long-running Agents. Building on hardware isolation, `CubeEgress`, and `CubeObservability`, this adds fine-grained in-sandbox behavioral auditing (process execution, file changes, and egress trails), runtime state visibility and replay, and human-intervention primitives such as high-risk action approval gates, live interactive takeover, and snapshot-backed rollback.
+
 ---
 
 ## How to Influence the Roadmap
