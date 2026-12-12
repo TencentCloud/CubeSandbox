@@ -181,6 +181,7 @@ help:
 	@printf "  blobstore-test Run pkgs/blobstore unit tests on the host\n"
 	@printf "  sandboxrestart-test Run pkgs/sandboxrestart unit tests on the host\n"
 	@printf "  snapshotmode-test Run pkgs/snapshotmode unit tests on the host\n"
+	@printf "  internalauth-test Run pkgs/internalauth unit tests on the host\n"
 	@printf "  kernelcmdline-test Run pkgs/kernelcmdline unit tests on the host\n"
 	@printf "  redisx-test   Run Redis Cluster unit tests on the host\n"
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
@@ -588,6 +589,11 @@ sandboxrestart-test:
 .PHONY: snapshotmode-test
 snapshotmode-test:
 	cd pkgs/snapshotmode && go test ./...
+
+# pkgs/internalauth is stdlib-only, so no module download is needed.
+.PHONY: internalauth-test
+internalauth-test:
+	cd pkgs/internalauth && go test ./...
 
 # pkgs/kernelcmdline is stdlib-only shared security policy.
 .PHONY: kernelcmdline-test

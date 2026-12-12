@@ -349,6 +349,7 @@ should_build() {
 
 selection_needs_package() {
   local name
+  (( ${#PACKAGE_IMAGES[@]} )) || return 1
   for name in "${PACKAGE_IMAGES[@]}"; do
     should_build "${name}" && return 0
   done
@@ -478,7 +479,7 @@ ensure_source_tree() {
   BLOBSTORE_SRC=""
   if should_build cube-master || should_build cubemastercli \
      || should_build cubelet || should_build cube-ops \
-     || should_build cube-templatecenter; then
+     || should_build cube-templatecenter || should_build cube-ops-agent; then
     CUBELOG_SRC="$(cubelog_module_at_ref "${SOURCE_REF_SHA}")" \
       || fail "SOURCE_REF=${SOURCE_REF} has neither pkgs/CubeLog nor cubelog"
   fi
@@ -486,17 +487,7 @@ ensure_source_tree() {
      || should_build cube-ops || should_build cube-templatecenter; then
     CUBEDB_SRC="$(cubedb_module_at_ref "${SOURCE_REF_SHA}")" \
       || fail "SOURCE_REF=${SOURCE_REF} has neither pkgs/cubedb nor CubeDB"
-  fi
-  if should_build cube-master || should_build cubemastercli \
-     || should_build cube-ops || should_build cube-templatecenter; then
     BLOBSTORE_SRC="$(blobstore_module_at_ref "${SOURCE_REF_SHA}" || true)"
-  fi
-  PROTO_SRC=""
-  if should_build cube-master || should_build cubemastercli \
-     || should_build cube-templatecenter; then
-    if git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:pkgs/proto/go.mod" 2>/dev/null; then
-      PROTO_SRC="pkgs/proto"
-    fi
   fi
   # CubeOps is post-v0.5.1; only export when building cube-ops so older release
   # tags still work for cube-api / cube-proxy / webui / etc. cube-master /
@@ -513,41 +504,46 @@ ensure_source_tree() {
   if should_build cubestord; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubestor deploy/one-click/cubestord deploy/one-click/scripts/common/cubestor_quota.sh"
   fi
-  if should_build cube-master || should_build cubemastercli \
-     || should_build cube-templatecenter; then
-    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${CUBELOG_SRC} ${CUBEDB_SRC} Cubelet ${PROTO_SRC}"
+  local modules="" module
+  if [[ -n "${CUBELOG_SRC}" ]]; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${CUBELOG_SRC}"
+    modules="pkgs/internalauth"
   fi
+  if [[ -n "${CUBEDB_SRC}" ]]; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${CUBEDB_SRC} ${BLOBSTORE_SRC}"
+    modules+=" pkgs/redisx"
+  fi
+  if should_build cube-master || should_build cubemastercli \
+     || should_build cube-templatecenter || should_build cubelet; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet"
+    modules+=" pkgs/proto pkgs/sandboxrestart pkgs/snapshotmode pkgs/kernelcmdline"
+  fi
+  # Older release tags may predate some sibling modules.
+  for module in ${modules}; do
+    if git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:${module}/go.mod" 2>/dev/null; then
+      SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${module}"
+    fi
+  done
   if should_build cube-templatecenter; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeTemplateCenter"
   fi
-  if [[ -n "${BLOBSTORE_SRC}" ]]; then
-    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${BLOBSTORE_SRC}"
+  if should_build cube-ops-agent; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} OpsAgent"
   fi
-  if should_build cubemastercli; then
+  if should_build cubemastercli || should_build cube-ops; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeOps"
   fi
   if should_build cube-master; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} deploy/scripts examples/volume/cos examples/volume/s3"
   fi
   if should_build cubelet; then
-    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet CubeNet ${CUBELOG_SRC} cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3"
-    for module in pkgs/proto pkgs/sandboxrestart pkgs/snapshotmode; do
-      if [[ " ${SOURCE_EXPORT_SET} " != *" ${module} "* ]] && git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:${module}/go.mod" 2>/dev/null; then
-        SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${module}"
-      fi
-    done
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeNet cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3"
   fi
   if should_build cube-node-operator; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} deploy/kubernetes/operator"
   fi
   if should_build cube-shim; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeShim hypervisor deploy/one-click/config-cube.toml deploy/kubernetes/images/scripts"
-  fi
-  if should_build cube-ops; then
-    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeOps ${CUBELOG_SRC}"
-    if ! should_build cube-master && ! should_build cubemastercli; then
-      SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${CUBEDB_SRC}"
-    fi
   fi
   if [[ ! -f "${SOURCE_TREE_STAMP}" ]] \
     || [[ "$(cat "${SOURCE_TREE_STAMP}")" != "${SOURCE_REF_SHA}"$'\n'"${SOURCE_EXPORT_SET}" ]]; then
