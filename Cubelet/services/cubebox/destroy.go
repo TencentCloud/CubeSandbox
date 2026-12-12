@@ -63,7 +63,10 @@ func (l *local) Destroy(ctx context.Context, opts *workflow.DestroyContext) (err
 		// leave a resumable tombstone. restorePausedTombstone itself refuses
 		// to overwrite a row owned by a newer attempt.
 		if rollback {
-			if staleRollback {
+			// Durable rollback restores only after the entire workflow succeeds.
+			// Replacing a partial row early would hide its live runtime from the
+			// next cleanup attempt. The journal keeps the original PAUSED row.
+			if staleRollback || opts.Rollback != nil {
 				return
 			}
 			if ferr := l.restorePausedTombstone(ctx, opts.RestorePausedTombstone,
@@ -120,8 +123,20 @@ func (l *local) Destroy(ctx context.Context, opts *workflow.DestroyContext) (err
 	} else {
 		var getErr error
 		sb, getErr = l.cubeboxManger.Get(ctx, sandBoxID)
+		if getErr == nil && opts.Rollback != nil && sb != nil && sb.SandboxID != sandBoxID && sb.ID != sandBoxID {
+			// Prefix lookup must not destroy a different sandbox.
+			getErr = utils.ErrorKeyNotFound
+			sb = nil
+		}
 		if getErr != nil {
 			if errors.Is(getErr, utils.ErrorKeyNotFound) {
+				if opts.Rollback != nil {
+					ev, evidenceErr := l.collectRollbackEvidence(ctx, nil, opts.Rollback)
+					if evidenceErr != nil {
+						return evidenceErr
+					}
+					return waitSandboxRuntimeGone(ctx, sandBoxID, ev)
+				}
 				return nil
 			}
 			return getErr
@@ -169,7 +184,15 @@ func (l *local) Destroy(ctx context.Context, opts *workflow.DestroyContext) (err
 	// Snapshot pids before Kill/DeleteTask. TaskExit and ttrpc close return
 	// while the shim process may still hold the guest disks; storage Destroy
 	// is the next workflow step and must not delete those volumes yet.
-	runtimeEvidence := l.collectSandboxRuntimeEvidence(ctx, sb)
+	var runtimeEvidence sandboxRuntimeEvidence
+	if opts.Rollback != nil {
+		runtimeEvidence, err = l.collectRollbackEvidence(ctx, sb, opts.Rollback)
+		if err != nil {
+			return err
+		}
+	} else {
+		runtimeEvidence = l.collectSandboxRuntimeEvidence(ctx, sb)
+	}
 	err = l.cbriManager.DestroySandbox(ctx, sb.SandboxID)
 	if err != nil {
 		log.G(ctx).Errorf("faild to destroy cbri sandbox %s", err.Error())
@@ -266,6 +289,9 @@ func (l *local) Destroy(ctx context.Context, opts *workflow.DestroyContext) (err
 		}
 	}
 	if er := result.ErrorOrNil(); er != nil {
+		if opts.Rollback != nil {
+			return statusErr(errorcode.ErrorCode_RemoveContainerFailed, er)
+		}
 		return ret.Errorf(errorcode.ErrorCode_RemoveContainerFailed, "%s", er.Error())
 	}
 	return nil
@@ -573,7 +599,12 @@ func (l *local) stopTask(ctx context.Context, container containerd.Container) (e
 			}
 			// The shim did not take the signal. Reap its host process so
 			// the disconnect callback starts, then Delete joins that callback.
-			l.reapShimProcess(ctx, id)
+			// Rollback may signal only an identity whose start time was already durable.
+			if dc, _ := ctx.Value(workflow.KDestroyContext).(*workflow.DestroyContext); dc != nil && dc.Rollback != nil {
+				reapVerifiedRollback(ctx, dc)
+			} else {
+				l.reapShimProcess(ctx, id)
+			}
 		}
 	}
 

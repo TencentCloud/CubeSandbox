@@ -30,8 +30,59 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gorm.io/gorm"
 )
+
+func TestReconcileResumingPreservesDispatchDuringRollback(t *testing.T) {
+	for _, sameNode := range []bool{true, false} {
+		t.Run(fmt.Sprintf("same-node=%t", sameNode), func(t *testing.T) {
+			db, err := gorm.Open(sqlite.Open(":memory:"))
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+			require.NoError(t, db.AutoMigrate(&dbmodels.PauseSnapshotRecord{}))
+			pausesnap.Init(db)
+			t.Cleanup(func() { pausesnap.Init(nil) })
+			id := "rollback-reconcile"
+			require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+				SandboxID: id, SnapshotID: "snap", Status: pausesnap.StatusReady,
+				NodeID: "origin", NodeIP: "10.0.0.1", Backend: "s3",
+			}).Error)
+			targetID, targetIP := "origin", "10.0.0.1"
+			if !sameNode {
+				targetID, targetIP = "target", "10.0.0.2"
+			}
+			marker, err := pausesnap.BeginResume(t.Context(), id, "snap", targetID, targetIP, "resume-request")
+			require.NoError(t, err)
+			rec, err := pausesnap.GetBySandbox(t.Context(), id)
+			require.NoError(t, err)
+			st, err := status.New(codes.Unavailable, "cleanup pending").WithDetails(&cubeleterrorcode.Ret{
+				RetCode: cubeleterrorcode.ErrorCode_ResumeRollbackPending, RetMsg: "cleanup pending",
+			})
+			require.NoError(t, err)
+			p := gomonkey.NewPatches()
+			t.Cleanup(p.Reset)
+			p.ApplyFunc(localcache.ResolveNodeIP, func(_, fallback string) string { return fallback })
+			p.ApplyFunc(cubelet.List, func(_ context.Context, addr string, req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+				require.Equal(t, cubelet.GetCubeletAddr(targetIP), addr)
+				require.Equal(t, id, req.GetId())
+				return nil, status.FromProto(st.Proto()).Err()
+			})
+			rsp := &types.Res{Ret: &types.Ret{}}
+			doneRsp, mayRedispatch := reconcileResuming(t.Context(), rsp, &types.UpdateRequest{SandboxID: id}, rec)
+			require.Same(t, rsp, doneRsp, "return the pending response before placement can run")
+			require.False(t, mayRedispatch)
+			require.Equal(t, int(cubeleterrorcode.ErrorCode_ResumeRollbackPending), rsp.Ret.RetCode)
+			stored, err := pausesnap.GetBySandbox(t.Context(), id)
+			require.NoError(t, err)
+			require.Equal(t, pausesnap.StatusResuming, stored.Status)
+			require.Equal(t, marker, stored.LastError, "retain the original target and attempt")
+		})
+	}
+}
 
 func TestPauseStaleRepairSkipsResumeClaim(t *testing.T) {
 	p := gomonkey.NewPatches()

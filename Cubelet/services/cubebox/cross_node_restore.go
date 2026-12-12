@@ -12,10 +12,12 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 // isCrossNodeRestore reports Master's verdict that it placed this restore on
@@ -82,6 +84,27 @@ func prepareCrossNodeRestore(ctx context.Context, req *cubebox.RunCubeSandboxReq
 	}
 	log.G(ctx).Infof("cross-node restore %s: imported metadata at %s", sandboxID, dir)
 	return ctx, nil
+}
+
+// resolveResumeSandboxID fixes the restore identity before gate checks or
+// lifecycle locking. Cross-node metadata import must not mint an ID later and
+// thereby bypass the lock and durable rollback intent for a pause resume.
+func resolveResumeSandboxID(req *cubebox.RunCubeSandboxRequest) (string, error) {
+	// A pause resume must name its sandbox before any path that can mint an ID.
+	if strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID]) != "" {
+		id := strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID])
+		if id == "" {
+			return "", ret.Errorf(errorcode.ErrorCode_PreConditionFailed, "pause-snapshot resume requires a desired sandbox id")
+		}
+		if err := pathutil.ValidateSafeID(id); err != nil {
+			return "", ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "invalid desired sandbox id")
+		}
+		return id, nil
+	}
+	if isCrossNodeRestore(req.GetAnnotations()) {
+		return ensureCrossNodeSandboxID(req)
+	}
+	return "", nil
 }
 
 // ensureCrossNodeSandboxID pins the id this restore will run under, minting

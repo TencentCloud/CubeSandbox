@@ -296,6 +296,11 @@ func probeCubeletSandboxItem(ctx context.Context, hostIP, sandboxID string) (*cu
 		Id: &sandboxID,
 	})
 	if err != nil {
+		for _, detail := range status.Convert(err).Details() {
+			if r, ok := detail.(*cubeleterrorcode.Ret); ok && r.GetRetCode() == cubeleterrorcode.ErrorCode_ResumeRollbackPending {
+				return nil, nil, ret.Err(errorcode.MasterCode(r.GetRetCode()), r.GetRetMsg())
+			}
+		}
 		return nil, nil, err
 	}
 	if listRsp == nil {
@@ -966,6 +971,11 @@ func reconcileResuming(ctx context.Context, rsp *types.Res, req *types.UpdateReq
 	probeIP := localcache.ResolveNodeIP(dispatch.NodeID, dispatch.NodeIP)
 	item, container, probeErr := probeCubeletSandboxItem(ctx, probeIP, req.SandboxID)
 	if probeErr != nil {
+		if st, ok := ret.FromError(probeErr); ok && st.Code() == errorcode.MasterCode(cubeleterrorcode.ErrorCode_ResumeRollbackPending) {
+			rsp.Ret.RetCode = int(st.Code())
+			rsp.Ret.RetMsg = st.Message()
+			return rsp, false
+		}
 		return nil, false
 	}
 	sameHost, _ := samePauseHost(rec.NodeID, rec.NodeIP, dispatch.NodeID, probeIP)
