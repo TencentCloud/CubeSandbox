@@ -71,6 +71,8 @@ flowchart TD
 
 仓库首页每张卡片有个「对照」：绿的 = 都齐了，黄的 = 有 N 个节点缺，灰的「对照不可用」= CubeOps 列不出节点。**版本库不会自动清**，老版本越攒越多；删之前先看兼容矩阵的「已绑版本」列，确认没有副本还绑着这个版本。在控制台删某版本，只删仓库里的中心副本，节点上那份不删。
 
+> **分层 EROFS 模板与 guest 内核**：[分层 EROFS 模板](./layered-erofs-rootfs.md)的沙箱使用模板绑定的 `cube-kernel-scf` 版本启动，这个内核必须已验证支持 EROFS + DAX。推送新的 guest 内核之前，先完成验证并把它加入 `CUBELET_EROFS_EXTRA_KERNEL_DIGESTS`，见 [Guest 内核](./layered-erofs-rootfs.md#guest-内核)。
+
 ## 出问题怎么查
 
 | 报错 | 啥意思 | 怎么办 |
