@@ -497,11 +497,19 @@ func genPmemOpt(filePath string, fileSize int64) oci.SpecOpts {
 			}
 		}
 
+		// A layered EROFS composite is mounted erofs ro,dax in the guest;
+		// its record and superblock must agree. The shared-image-volume path
+		// (cubestor ext4) detects the ext4 superblock the same way.
+		fsType, err := pmem.ImageFsType(filePath)
+		if err != nil {
+			return fmt.Errorf("template rootfs %s: %w", filePath, err)
+		}
+
 		oldPmems = append(oldPmems, pmem.CubePmem{
 			File:          filePath,
 			DiscardWrites: true,
 			SourceDir:     "/",
-			FsType:        "ext4",
+			FsType:        fsType,
 			Size:          fileSize,
 			ID:            fmt.Sprintf("%s-%d", constants.AnnotationPmemCubeBoxImageIDPrefix, id),
 		})
