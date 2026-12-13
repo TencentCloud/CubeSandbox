@@ -13,6 +13,7 @@ use protoc::{agent, agent_ttrpc};
 use tokio::sync::{mpsc::channel, mpsc::Receiver, mpsc::Sender, Mutex};
 use ttrpc::context;
 
+use crate::common::utils::PassfdStdin;
 use crate::log::Log;
 use crate::{errf, infof};
 
@@ -92,11 +93,12 @@ impl ContainerState {
         real_cid: String,
         exec_id: String,
         tx_containerd: Sender<(String, Box<dyn MessageDyn>)>,
+        passfd_stdin: PassfdStdin,
     ) {
         let mut state = self.clone();
         let handle = tokio::spawn(async move {
             state
-                .wait_process_task(client, cid, real_cid, exec_id, tx_containerd)
+                .wait_process_task(client, cid, real_cid, exec_id, tx_containerd, passfd_stdin)
                 .await;
         });
         self.wait_handle = Some(Arc::new(handle));
@@ -109,6 +111,7 @@ impl ContainerState {
         real_cid: String,
         exec_id: String,
         tx_containerd: Sender<(String, Box<dyn MessageDyn>)>,
+        passfd_stdin: PassfdStdin,
     ) {
         let tx = self.tx.lock().await;
         let mut vm_rx = self.vm_rx.lock().await;
@@ -150,6 +153,7 @@ impl ContainerState {
 
         };
 
+        passfd_stdin.detach();
         let mut exit_info = self.exit_info.lock().await;
         exit_info.1 = Utc::now();
         let _exit_code = 0;
@@ -300,6 +304,7 @@ mod pause_vm_forbidding_tests {
             state: None,
             tx_containerd,
             execs: Arc::new(Mutex::new(execs)),
+            passfd_stdin: PassfdStdin::default(),
             app_snapshot: false,
             log_forward: LogForwardHandle::new(),
         }
