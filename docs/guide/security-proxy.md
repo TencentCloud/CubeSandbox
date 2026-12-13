@@ -253,13 +253,19 @@ const sb = await Sandbox.create({
   updates replace the full policy: keep the rules and credentials you still
   need; omit a binding to revoke it. New variables require a new sandbox.
   A revoked name cannot be rebound to an old placeholder.
+- Fork copies the source's active bindings with their placeholders. Rotating
+  a credential in the child does not change the source. Ordinary creation
+  from a template or snapshot does not inherit these bindings.
 - No placeholder means no injection. For an allowed but unauthorized host or
   location the placeholder stays literal. Omitting the location (including
   string shorthand) enables both headers and bodies. Explicit options enable
   only the selected locations. Basic authorization is decoded and re-encoded;
   routing and framing headers are excluded. Uncompressed JSON and URL-encoded
-  forms are escaped and re-sized, with an 8 MiB rewrite limit. Nginx buffers
-  the request before forwarding. Local signing protocols are not supported.
+  forms are escaped and re-sized. A body without a matching placeholder
+  passes through unchanged. For rewrites, both the original and rewritten
+  body must fit in 8 MiB or the proxy returns HTTP 413, including for chunked
+  uploads. Nginx buffers the request before forwarding. Local signing
+  protocols are not supported.
 - Upgrade the proxy and all control-plane components before use. As with
   static injection, real values travel in trusted policy storage, not in guest
   environment variables. This is not a vault. Use only trusted destinations:

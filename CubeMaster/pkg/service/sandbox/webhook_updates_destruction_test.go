@@ -345,6 +345,22 @@ func TestCredentialRevocationBeforeAcknowledgement(t *testing.T) {
 	}
 }
 
+func TestLegacyNetworkUpdateWithoutStoredSpec(t *testing.T) {
+	if webhooktest.Isolated(t) {
+		return
+	}
+	f := setupDestroyFixture(t)
+	f.readErr = sandboxspec.ErrSandboxSpecNotFound
+	req := networkFixture()
+	require.Equal(t, 200, UpdateNetwork(context.Background(), req).Ret.RetCode)
+	require.Equal(t, []string{"spec-get", "node-network"}, f.order)
+	req.CubeNetworkConfig.Credentials = []*cubebox.AgentCredential{{Name: "KEY", Secret: "new"}}
+	require.NotEqual(t, 200, UpdateNetwork(context.Background(), req).Ret.RetCode)
+	f.readErr = errors.New("store unavailable")
+	require.NotEqual(t, 200, UpdateNetwork(context.Background(), networkFixture()).Ret.RetCode)
+	require.Equal(t, 1, f.nodeCalls)
+}
+
 func TestNetworkBoundary(t *testing.T) {
 	if webhooktest.Isolated(t) {
 		return

@@ -90,7 +90,9 @@ func dealCubeboxReqTemplateByLocalConfig(ctx context.Context, reqInOut *types.Cr
 	}
 
 	applyTemplateAnnotationsAndLabels(templateReq, reqInOut)
-	reqInOut.CubeNetworkConfig = mergeCubeNetworkConfigs(templateReq.CubeNetworkConfig, reqInOut.CubeNetworkConfig)
+	if err := mergeTemplateNetwork(templateReq, reqInOut); err != nil {
+		return err
+	}
 
 	if templateReq.NetworkType != "" {
 		reqInOut.NetworkType = templateReq.NetworkType
@@ -329,6 +331,21 @@ func applyTemplateAnnotationsAndLabels(reqIn *types.CreateCubeSandboxReq, reqOut
 		}
 		reqOut.Labels[constants.CubeAnnotationAppSnapshotTemplateAlias] = v
 	}
+}
+
+// Validate after combining the two policies: static injection can come
+// from a template even when the request contains only dynamic credentials.
+func mergeTemplateNetwork(template, req *types.CreateCubeSandboxReq) error {
+	cfg := mergeCubeNetworkConfigs(template.CubeNetworkConfig, req.CubeNetworkConfig)
+	if cfg != nil && len(cfg.Credentials) > 0 {
+		for _, rule := range cfg.Rules {
+			if rule != nil && rule.Action != nil && len(rule.Action.Inject) != 0 {
+				return errors.New("network credentials cannot be combined with static injection after template merge")
+			}
+		}
+	}
+	req.CubeNetworkConfig = cfg
+	return nil
 }
 
 func mergeCubeNetworkConfigs(templateCfg *types.CubeNetworkConfig, requestCfg *types.CubeNetworkConfig) *types.CubeNetworkConfig {
@@ -649,7 +666,9 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 			return err
 		}
 	}
-	reqInOut.CubeNetworkConfig = mergeCubeNetworkConfigs(templateReq.CubeNetworkConfig, reqInOut.CubeNetworkConfig)
+	if err := mergeTemplateNetwork(templateReq, reqInOut); err != nil {
+		return err
+	}
 
 	reqInOut.Volumes = append(reqInOut.Volumes, templateReq.Volumes...)
 

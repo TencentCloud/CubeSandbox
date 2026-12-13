@@ -65,19 +65,7 @@ func previewSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		"Action":       "PreviewSandbox",
 	}))
 
-	apiReq, err := cloneCreateReq(req)
-	if err != nil {
-		rt.RetCode = int64(errorcode.ErrorCode_MasterInternalError)
-		return &sandboxPreviewResponse{
-			Res: &types.Res{
-				RequestID: req.RequestID,
-				Ret: &types.Ret{
-					RetCode: int(errorcode.ErrorCode_MasterInternalError),
-					RetMsg:  err.Error(),
-				},
-			},
-		}
-	}
+	apiReq := redactPreviewMergedRequest(sanitizeTemplateCreateRequest(req))
 	mergedReq, err := cloneCreateReq(req)
 	if err != nil {
 		rt.RetCode = int64(errorcode.ErrorCode_MasterInternalError)
@@ -181,6 +169,8 @@ func redactPreviewPluginVolumeSources(req *api.RunCubeSandboxRequest) *api.RunCu
 		return nil
 	}
 	api.RedactPluginVolumeAnnotations(cloned.Annotations)
+	api.RedactNetworkCredentials(cloned.CubeNetworkConfig)
+	delete(cloned.Annotations, constants.CubeAnnotationCreateTimeEnvVars)
 	return cloned
 }
 

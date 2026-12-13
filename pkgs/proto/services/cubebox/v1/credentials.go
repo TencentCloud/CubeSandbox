@@ -16,3 +16,17 @@ func CloneCredentials(in []*AgentCredential) []*AgentCredential {
 	}
 	return out
 }
+
+// RedactNetworkCredentials removes dynamic bindings and static injections
+// from a cloned request. The original is still required to program egress.
+func RedactNetworkCredentials(cfg *CubeNetworkConfig) {
+	if cfg == nil {
+		return
+	}
+	cfg.Credentials = nil
+	for _, rule := range cfg.Rules {
+		if action := rule.GetAction(); action != nil {
+			action.Inject = nil
+		}
+	}
+}

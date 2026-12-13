@@ -3,6 +3,7 @@ local json = require 'cjson.safe'
 local M = {}
 local token = 'cube_ph_' .. string.rep('[0-9a-f]', 64)
 local max_body = 8 * 1024 * 1024
+local expansion_limit = {}
 local excluded = {}
 for key in string.gmatch([[
     host connection upgrade keep-alive transfer-encoding te trailer expect
@@ -62,7 +63,7 @@ local function substitute(value, secrets, escape, limit)
         if not real then return key end
         local replacement = escape and escape(real) or real
         bytes = bytes + #replacement - #key
-        if bytes > limit then error('credential expansion limit') end
+        if bytes > limit then error(expansion_limit) end
         return replacement
     end))
 end
@@ -85,12 +86,22 @@ local function json_string(value)
     return assert(json.encode(value)):sub(2, -2)
 end
 
+-- Reject an oversized original only when a binding for this host would
+-- actually rewrite it. Unknown placeholders pass through untouched.
+local function check_oversized(data, secrets)
+    for key in data:gmatch(token) do
+        if secrets[key] then error(expansion_limit) end
+    end
+end
+
 -- Nginx may spool the original body. Read it in blocks, retaining only a
 -- potential split token between blocks. Keep substituted data out of temp files.
 local function replace_file(file, secrets, escape)
     local f = assert(io.open(file, 'rb'))
     local chunks, tail, size, changed = {}, '', 0, false
     local function scan()
+        local oversized = assert(f:seek('end')) > max_body
+        assert(f:seek('set', 0))
         while true do
             local part, err = f:read(16384)
             if err then error('body read failed') end
@@ -101,17 +112,21 @@ local function replace_file(file, secrets, escape)
             if i and i <= stop then stop = j end
             local input = data:sub(1, stop)
             tail = data:sub(stop + 1)
-            local output = substitute(input, secrets, escape, max_body - size)
-            changed = changed or output ~= input
-            size = size + #output
-            if size > max_body then error('body expansion limit') end
-            chunks[#chunks+1] = output
+            if oversized then
+                check_oversized(input, secrets)
+            else
+                local output = substitute(input, secrets, escape, max_body - size)
+                changed = changed or output ~= input
+                size = size + #output
+                if size > max_body then error(expansion_limit) end
+                chunks[#chunks+1] = output
+            end
             if not part then return end
         end
     end
-    local ok = pcall(scan)
+    local ok, err = pcall(scan)
     f:close()
-    if not ok then error('credential body rewrite failed') end
+    if not ok then error(err) end
     if changed then return table.concat(chunks) end
 end
 
@@ -120,7 +135,6 @@ local function replace_body(secrets)
     local form = media == 'application/x-www-form-urlencoded'
     if not form and media ~= 'application/json' and not (media and media:match('^application/[^;]+%+json$')) then return end
     if ngx.var.http_content_encoding and ngx.var.http_content_encoding ~= 'identity' then return end
-    if (tonumber(ngx.var.content_length) or 0) > max_body then return 413 end
     ngx.req.read_body()
     local data = ngx.req.get_body_data()
     local file = ngx.req.get_body_file()
@@ -129,7 +143,7 @@ local function replace_body(secrets)
     if file then
         updated = replace_file(file, secrets, escape)
     elseif data and data:find('cube_ph_', 1, true) then
-        if #data > max_body then return 413 end
+        if #data > max_body then return check_oversized(data, secrets) end
         updated = substitute(data, secrets, escape, max_body)
     end
     if updated and updated ~= data then
@@ -146,8 +160,11 @@ function M.apply(list, d)
     if not next(headers) and not next(bodies) then return end
     d.agent_credentials = true
     if next(bodies) then
-        local status = replace_body(bodies)
-        if status then return status end
+        local ok, err = pcall(replace_body, bodies)
+        if not ok then
+            if err == expansion_limit then return 413 end
+            error(err)
+        end
     end
     if not next(headers) then return end
     local all, err = ngx.req.get_headers(100, true)

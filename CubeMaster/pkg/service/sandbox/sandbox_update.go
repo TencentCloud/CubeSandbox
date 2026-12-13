@@ -260,7 +260,13 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 	// An empty request can revoke the last credential. Reading only for
 	// nonempty lists would miss that case. Get returns a detached copy.
 	spec, err := sandboxspec.Get(ctx, req.SandboxID)
-	if err != nil || spec == nil {
+	// A legacy sandbox may have no stored spec. Permit only a policy
+	// without credentials in that case. Never synthesize a partial spec
+	// or treat a storage failure as evidence that bindings are absent.
+	legacy := errors.Is(err, sandboxspec.ErrSandboxSpecNotFound) && len(req.CubeNetworkConfig.Credentials) == 0
+	if legacy {
+		spec = &types.CreateCubeSandboxReq{}
+	} else if err != nil || spec == nil {
 		return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterUnavailable), RetMsg: "network binding state unavailable; retry the request"}
 	}
 	current, next := spec.CubeNetworkConfig, req.CubeNetworkConfig.DeepCopy()
@@ -309,7 +315,7 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 	// If the last acknowledgement was lost, replay the RPC but don't rewrite
 	// an already committed empty binding set. Pending removals always need a save.
 	requirePersistence := spec.CredentialRevocationPending || len(next.Credentials) > 0
-	if requirePersistence || !reflect.DeepEqual(current, next) {
+	if !legacy && (requirePersistence || !reflect.DeepEqual(current, next)) {
 		spec.CubeNetworkConfig = next
 		spec.CredentialRevocationPending = false
 		if err := persistSandboxNetworkSpec(ctx, req.SandboxID, hostIP, spec); err != nil && requirePersistence {

@@ -25,7 +25,7 @@ put() {
 request() {
     host=$1
     shift
-    curl -sS --cacert /fixture/cert --resolve "$host:443:127.0.0.1" "$@" "https://$host/"
+    curl -sS --cacert /fixture/cert --resolve "$host:443:127.0.0.1" "$@" "https://$host/${endpoint:-}"
 }
 expect() { if [ "$1" != "$2" ]; then echo "expected '$1', got '$2'" >&2; exit 1; fi; }
 put "$first,$second"
@@ -39,6 +39,25 @@ expect "||{\"x\":\"$a:a&b\"}" "$(request api.test -H 'Content-Type: application/
 expect '||token=a%26b' "$(request api.test -H 'Transfer-Encoding: chunked' -d "token=$b")"
 pad=$(printf '%016370d' 0)
 expect "||token=${pad}a%26b" "$(request api.test -d "token=${pad}${b}")"
+# The rewrite cap is not a host-wide upload cap. Compare the actual
+# upstream body in memory and on disk, including an unbound key.
+head -c 9437184 /dev/zero | tr '\000' x >/tmp/pad
+{ printf '{"data":"'; cat /tmp/pad; printf '"}'; } >/tmp/plain
+{ printf 'data='; cat /tmp/pad; printf '%s' "$a"; } >/tmp/unbound
+{ printf 'data='; cat /tmp/pad; printf '%s' "$b"; } >/tmp/oversize
+# A short input can still exceed the limit after substitution.
+put "$(echo "$second" | sed "s/a&b/$(printf '%04096d' 0)/")"
+awk -v ph="$b" 'BEGIN {printf "data="; for(i=0;i<2049;i++) printf "%s",ph}' >/tmp/expand
+for endpoint in digest memory; do
+    for transfer in 'Transfer-Encoding:' 'Transfer-Encoding: chunked'; do
+        expect "$(md5sum /tmp/plain | cut -d' ' -f1)" "$(request api.test -H "$transfer" -H 'Content-Type: application/json' --data-binary @/tmp/plain)"
+        expect "$(md5sum /tmp/unbound | cut -d' ' -f1)" "$(request api.test -H "$transfer" --data-binary @/tmp/unbound)"
+        for input in /tmp/oversize /tmp/expand; do
+            expect 413 "$(request api.test -H "$transfer" --data-binary @"$input" -o /dev/null -w '%{http_code}')"
+        done
+    done
+done
+endpoint=
 put "$(echo "$first" | sed 's/"api.test"/"*.api.test"/')"
 expect '|first|' "$(request sub.api.test -H "X-Key: $a")"
 expect "|$a|" "$(request api.test -H "X-Key: $a")"
