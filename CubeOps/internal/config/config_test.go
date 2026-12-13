@@ -486,6 +486,7 @@ global_egress_policy:
 		t.Fatal(err)
 	}
 	t.Setenv("CUBE_OPS_CONFIG", yamlPath)
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_ENABLED", "false")
 	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_DENY_OUT", "[]")
 	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT", "[]")
 	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS", "false")
@@ -494,6 +495,9 @@ global_egress_policy:
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
+	}
+	if cfg.GlobalEgressPolicy.Enabled == nil || *cfg.GlobalEgressPolicy.Enabled {
+		t.Fatalf("expected Enabled=false, got %v", cfg.GlobalEgressPolicy.Enabled)
 	}
 	if cfg.GlobalEgressPolicy.DenyOut == nil || len(*cfg.GlobalEgressPolicy.DenyOut) != 0 {
 		t.Fatalf("expected explicit empty DenyOut, got %v", cfg.GlobalEgressPolicy.DenyOut)

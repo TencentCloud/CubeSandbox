@@ -841,25 +841,25 @@ sudo systemctl restart cube-sandbox-compute.target
 Platform operators can manage the cluster-wide `global_allow_out` and `global_deny_out` policy live — without restarting Cubelet — using `cubeopscli cluster global-egress` or the CubeOps API (`/api/v1/cluster/network/global-egress-policy`):
 
 ```bash
-# View current policy and node sync status
+# View current policy, revision, and node convergence status
 cubeopscli cluster global-egress get
 
-# Exempt specific internal endpoints or ports from global_deny_out
-cubeopscli cluster global-egress allow add 10.96.0.10:53:udp 10.96.0.10:53:tcp 10.20.0.5:443:tcp
-cubeopscli cluster global-egress allow remove 10.20.0.5:443:tcp
+# Replace allow_out exemptions (pass --revision for optimistic concurrency check)
+cubeopscli cluster global-egress set --allow 10.96.0.10:53:udp --allow 10.96.0.10:53:tcp --allow 10.20.0.5:443:tcp --revision 1
 
-# Add a global block rule (takes effect immediately, including on active TCP connections)
-cubeopscli cluster global-egress deny add 198.51.100.0/24
+# Update policy from a JSON or YAML spec file
+cubeopscli cluster global-egress set --file policy.yaml --revision 2
 
-# Toggle automatic node-local blocking or restore defaults
-cubeopscli cluster global-egress patch --auto-deny-node-local=false
-cubeopscli cluster global-egress reset-defaults
-cubeopscli cluster global-egress history --limit 20
+# Temporarily disable or re-enable global enforcement while preserving configured rules
+cubeopscli cluster global-egress set --enabled=false --revision 3
+cubeopscli cluster global-egress set --enabled=true --revision 4
 ```
 
 Key behaviors:
 
+- **Pull-only convergence**: OpsAgent pulls the cluster policy from CubeOps every `10s` by default (`global_egress_reconcile_interval`) and atomically writes `dynamicconf/global-egress.json`. Cubelet watches that file, updates CubeVS eBPF maps live without restarting, and reports `applied_revision` in heartbeats.
+- **Explicit `enabled` toggle**: Setting `enabled: false` empties both `global_allow_out` and `global_deny_out` BPF maps while preserving configured rules in CubeOps and `global-egress.json` for instant rollback or opt-out.
 - **Default exemptions**: Platform `default_dns_servers` (port 53 UDP/TCP, when `auto_allow_default_dns` is enabled) and `operator_allow_out` (which supports IPv4 CIDRs as well as `<ip>:<port>:tcp|udp` and `<ip>:icmp`) are automatically added to `global_allow_out`.
 - **Two-layer precedence**: `global_allow_out` skips `global_deny_out` only; sandbox-level `allow_out` and `deny_out` still apply. `0.0.0.0/0` is not allowed in `global_allow_out`.
-- **Upgrades**: The new Cubelet blocks RFC 6890 and node-local ranges as soon as it starts, before the new CLI is available. If existing sandboxes need private or VPC services, custom private DNS outside `default_dns_servers`, or same-host hairpin, put those destinations in the upgrade seed (`cubeNode.network.globalEgressPolicy.allowOut` or `CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT`, comma-separated). Use an IPv4 CIDR such as `<ip>/32`; a bare IP is rejected.
+- **Upgrades**: If `dynamicconf/global-egress.json` does not exist yet at startup, the new Cubelet enforces built-in RFC 6890 and node-local defaults fail-closed until OpsAgent pulls the cluster policy. If existing sandboxes need private or VPC services, custom private DNS outside `default_dns_servers`, or same-host hairpin, either pre-seed those destinations (`cubeNode.network.globalEgressPolicy.allowOut` or `CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT`, comma-separated IPv4 CIDRs/targets) or opt out initially with `cubeNode.network.globalEgressPolicy.enabled: false` (`CUBE_OPS_GLOBAL_EGRESS_ENABLED=false`).
 - **Rollbacks**: Before downgrading to an older Cubelet release, remove any port-scoped entries from `common.operator_allow_out` (older releases accept IPv4 CIDRs only).

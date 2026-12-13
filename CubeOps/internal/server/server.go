@@ -92,6 +92,7 @@ func (s *Server) Start() error {
 		return fmt.Errorf("bootstrap cluster paused release ratio: %w", err)
 	}
 	if err := nodeSvc.BootstrapClusterGlobalEgressPolicy(nodeCtx, nmmodel.GlobalEgressBootstrapConfig{
+		Enabled:             s.cfg.GlobalEgressPolicy.Enabled,
 		DenyOut:             s.cfg.GlobalEgressPolicy.DenyOut,
 		AllowOut:            s.cfg.GlobalEgressPolicy.AllowOut,
 		AutoAllowDefaultDNS: s.cfg.GlobalEgressPolicy.AutoAllowDefaultDNS,

@@ -47,11 +47,8 @@ type NodeService interface {
 	SetClusterQuotaDefaults(ctx context.Context, ratio *float64, operator string) (*model.ClusterQuotaDefaults, *model.QuotaPropagation, error)
 
 	GetGlobalEgressView(ctx context.Context) (*model.GlobalEgressView, error)
-	ReplaceGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error)
-	PatchGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressPatchRequest, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error)
-	ResetGlobalEgressPolicy(ctx context.Context, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error)
+	ReplaceGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressView, error)
 	GetOpsAgentGlobalEgressSpec(ctx context.Context, nodeID string) (*model.OpsAgentGlobalEgressSpecResponse, error)
-	ListGlobalEgressHistory(ctx context.Context, limit int) ([]model.GlobalEgressHistoryEntry, error)
 
 	CreateMachineType(ctx context.Context, req *model.CreateMachineTypeRequest, operator string) (*model.MachineTypeView, error)
 	UpdateMachineType(ctx context.Context, name string, req *model.UpdateMachineTypeRequest, operator string) (*model.MachineTypeView, error)

@@ -28,13 +28,15 @@ type FileOperator struct {
 	*fsnotify.Watcher
 	Logger
 	sync.RWMutex
-	listeners    []Listener
-	backupOldCfg []byte
-	syncInterval int
-	path         string
-	obj          reflect.Type
-	data         interface{}
-	stop         chan struct{}
+	reloadMu         sync.Mutex
+	listeners        []Listener
+	backupOldCfg     []byte
+	lastNotifyFailed bool
+	syncInterval     int
+	path             string
+	obj              reflect.Type
+	data             interface{}
+	stop             chan struct{}
 }
 
 func NewWatcher(path string, syncInterval int, conf interface{}) (*FileOperator, error) {
@@ -72,12 +74,14 @@ func (o *FileOperator) Init() (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
+	o.Lock()
 	o.backupOldCfg = new
+	o.data = config
+	o.Unlock()
 	err = o.listenFile(o.path)
 	if err != nil {
 		return nil, err
 	}
-	o.data = config
 	return config, nil
 }
 
@@ -86,6 +90,9 @@ func (o *FileOperator) SetLogger(l Logger) {
 }
 
 func (o *FileOperator) reload(path string) bool {
+	o.reloadMu.Lock()
+	defer o.reloadMu.Unlock()
+
 	config, err := o.load(path)
 	if err != nil {
 		return false
@@ -94,12 +101,17 @@ func (o *FileOperator) reload(path string) bool {
 	if err != nil {
 		return false
 	}
-	if len(o.backupOldCfg) == len(new) && bytes.EqualFold(o.backupOldCfg, new) {
+	if !o.lastNotifyFailed && len(o.backupOldCfg) == len(new) && bytes.EqualFold(o.backupOldCfg, new) {
 		return false
 	}
-	o.data = config
 	if o.notify(config) {
+		o.Lock()
+		o.data = config
+		o.Unlock()
 		o.backupOldCfg = new
+		o.lastNotifyFailed = false
+	} else {
+		o.lastNotifyFailed = true
 	}
 	return true
 }
@@ -197,6 +209,8 @@ func (o *FileOperator) notify(config interface{}) bool {
 }
 
 func (o *FileOperator) Load() interface{} {
+	o.RLock()
+	defer o.RUnlock()
 	return o.data
 }
 

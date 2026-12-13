@@ -10,14 +10,15 @@ import (
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
-	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/hotswap"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
@@ -28,8 +29,9 @@ const (
 )
 
 var (
-	cfgMu sync.RWMutex
-	cfg   *Config
+	cfgMu           sync.RWMutex
+	cfg             *Config
+	dynamicConfPath string
 )
 
 type MetaServerConfig struct {
@@ -168,13 +170,12 @@ type CommonConf struct {
 
 	// OperatorAllowOut is an administrator-owned IPv4 CIDR or port-scoped
 	// (<ipv4>[/32]:<port>:tcp|udp, <ipv4>[/32]:icmp) allowlist layered onto
-	// every sandbox and folded into global_allow_out. Restart Cubelet after changes.
-	OperatorAllowOut   []string                `yaml:"operator_allow_out"`
-	GlobalEgressPolicy *GlobalEgressPolicyConf `yaml:"global_egress_policy,omitempty"`
-	DefaultDNSServers  []string                `yaml:"default_dns_servers"`
-	DefaultDNSSearches []string                `yaml:"default_dns_searches"`
-	DefaultDNSOptions  []string                `yaml:"default_dns_options"`
-	ReconcileInterval  time.Duration           `yaml:"reconcile_interval"`
+	// every sandbox and folded into global_allow_out.
+	OperatorAllowOut   []string      `yaml:"operator_allow_out"`
+	DefaultDNSServers  []string      `yaml:"default_dns_servers"`
+	DefaultDNSSearches []string      `yaml:"default_dns_searches"`
+	DefaultDNSOptions  []string      `yaml:"default_dns_options"`
+	ReconcileInterval  time.Duration `yaml:"reconcile_interval"`
 
 	DisableCubeBoxTemplateBaseFormatPoolOfNumberVer bool `yaml:"disable_cube_box_template_base_format_pool_of_number_ver"`
 }
@@ -206,9 +207,23 @@ func Init(configPath string, useDefault bool) (*Config, error) {
 	}
 	cfgMu.Lock()
 	cfg = newCfg
+	dynamicConfPath = configPath
 	cfgMu.Unlock()
 	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(newCfg))
 	return newCfg, nil
+}
+
+// GetGlobalEgressPolicyPath returns the path of the dedicated global egress
+// policy JSON file next to dynamicconf/conf.yaml, or "" when Cubelet was
+// initialized without a config file path.
+func GetGlobalEgressPolicyPath() string {
+	cfgMu.RLock()
+	p := dynamicConfPath
+	cfgMu.RUnlock()
+	if strings.TrimSpace(p) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(p), globalegress.PolicyFileName)
 }
 
 // validateHostOvercommitFactor accepts 0 ("use default") and rejects NaN/Inf,
@@ -258,25 +273,19 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Common != nil {
 		for _, target := range cfg.Common.OperatorAllowOut {
-			if _, err := cubevs.ValidateGlobalAllowTarget(target); err != nil {
+			if _, err := globalegress.ValidateAllowTarget(target); err != nil {
 				return fmt.Errorf("invalid common.operator_allow_out entry %q: %w", target, err)
 			}
-		}
-		if err := validateGlobalEgressPolicy(cfg.Common.GlobalEgressPolicy); err != nil {
-			return err
 		}
 		for _, dns := range cfg.Common.DefaultDNSServers {
 			if net.ParseIP(dns) == nil {
 				return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
 			}
 		}
-		// Guard combined expanded allowlist size against the kernel LPM map capacity.
-		allowCap := len(cfg.Common.GlobalEgressPolicy.EffectiveAllowOut()) + len(cfg.Common.OperatorAllowOut)
-		if cfg.Common.GlobalEgressPolicy.EffectiveAutoAllowDefaultDNS() {
-			allowCap += 2 * len(cfg.Common.DefaultDNSServers)
-		}
-		if allowCap > cubevs.MaxGlobalPolicyEntries {
-			return fmt.Errorf("combined global allow_out + operator_allow_out + default_dns_servers exceeds kernel map capacity (%d)", cubevs.MaxGlobalPolicyEntries)
+		// Guard combined local allowlist size against the kernel LPM map capacity.
+		allowCap := len(cfg.Common.OperatorAllowOut) + 2*len(cfg.Common.DefaultDNSServers)
+		if allowCap > globalegress.MaxKernelEntries {
+			return fmt.Errorf("combined operator_allow_out + default_dns_servers exceeds kernel map capacity (%d)", globalegress.MaxKernelEntries)
 		}
 		for _, search := range cfg.Common.DefaultDNSSearches {
 			if !validDNSConfigToken(search) {
@@ -356,7 +365,6 @@ func preHandle(config *Config) (*Config, error) {
 		config.Common.GetBDFByIfNameCmd = "/usr/local/services/AdamPlugins-1.0/snhost_snic_sdk/cath/bm/tools/get_bdf_by_ifname"
 	}
 	config.Common.OperatorAllowOut = normalizeStringList(config.Common.OperatorAllowOut)
-	normalizeGlobalEgressPolicy(config.Common.GlobalEgressPolicy)
 	config.Common.DefaultDNSServers = normalizeStringList(config.Common.DefaultDNSServers)
 	config.Common.DefaultDNSSearches = normalizeStringList(config.Common.DefaultDNSSearches)
 	config.Common.DefaultDNSOptions = normalizeStringList(config.Common.DefaultDNSOptions)
@@ -518,13 +526,11 @@ func (l *listener) OnEventResult(data interface{}) bool {
 	conf, err := preHandle(data.(*Config))
 	if err != nil {
 		fmt.Printf("preHandle Config:%v fail:%v\n", data, err)
-		RecordGlobalEgressError(fmt.Errorf("config preHandle failed: %w", err))
 		return false
 	}
 	err = validate(conf)
 	if err != nil {
 		fmt.Printf("validate Config:%v fail:%v\n", data, err)
-		RecordGlobalEgressError(fmt.Errorf("config validate failed: %w", err))
 		return false
 	}
 	cfgMu.Lock()

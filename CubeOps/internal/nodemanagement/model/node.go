@@ -124,14 +124,14 @@ type UpdateNodeStatusRequest struct {
 // GlobalEgressReport carries the node's currently applied platform global
 // egress policy status reported by Cubelet on register and heartbeat.
 type GlobalEgressReport struct {
-	SpecHash   string `json:"spec_hash,omitempty"`
-	DenyCount  int    `json:"deny_count,omitempty"`
-	AllowCount int    `json:"allow_count,omitempty"`
-	LastError  string `json:"last_error,omitempty"`
+	AppliedRevision int64  `json:"applied_revision,omitempty"`
+	DenyCount       int    `json:"deny_count,omitempty"`
+	AllowCount      int    `json:"allow_count,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
 }
 
 func (g *GlobalEgressReport) IsZero() bool {
-	return g == nil || (g.SpecHash == "" && g.DenyCount == 0 && g.AllowCount == 0 && g.LastError == "")
+	return g == nil || (g.AppliedRevision == 0 && g.DenyCount == 0 && g.AllowCount == 0 && g.LastError == "")
 }
 
 // QuotaReport is the effective quota reported by cubelet on register/heartbeat.

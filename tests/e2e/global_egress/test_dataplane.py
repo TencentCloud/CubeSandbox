@@ -4,7 +4,7 @@
 """Live dataplane E2E tests for platform-wide global egress policy.
 
 Exercises the complete stack end-to-end:
-CubeOps API -> OpsAgent Push/Pull -> Cubelet conf.yaml hot-reload ->
+CubeOps API -> OpsAgent Pull -> Cubelet dynamicconf/global-egress.json watch ->
 CubeVS eBPF global_allow_out / global_deny_out -> real sandbox traffic.
 """
 
@@ -13,7 +13,6 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-import socket
 import subprocess
 import threading
 import time
@@ -67,7 +66,6 @@ def _detect_local_node_ipv4() -> str | None:
     if override:
         ipaddress.IPv4Address(override)
         return override
-    # Only bind a local listener when running directly on a sandbox compute node.
     try:
         subprocess.check_output(["ip", "-4", "-o", "addr", "show", "dev", "cube-dev"], text=True)
         out = subprocess.check_output(["ip", "-4", "route", "get", "1.1.1.1"], text=True)
@@ -103,7 +101,7 @@ def _local_tcp_listener() -> Iterator[int]:
         server.server_close()
 
 
-def test_global_deny_overrides_sandbox_allow_and_hot_reload_exempts_with_two_layer_semantics(
+def test_global_deny_overrides_sandbox_allow_and_hot_reload_exempts_and_toggles_enabled(
     ops, sandboxes, e2e_config, restore_global_egress
 ) -> None:
     """Verify:
@@ -114,6 +112,8 @@ def test_global_deny_overrides_sandbox_allow_and_hot_reload_exempts_with_two_lay
        portB on the same IP stays blocked by global_deny_out.
     3. global_allow_out skips global_deny_out ONLY: a sandbox with
        allow_internet_access=False still cannot reach portA.
+    4. Setting enabled=false empties global BPF maps so portB becomes reachable
+       for sb_allow while sb_deny remains governed by its own sandbox policy.
     """
     node_ip = _detect_local_node_ipv4()
     if not node_ip:
@@ -122,8 +122,8 @@ def test_global_deny_overrides_sandbox_allow_and_hot_reload_exempts_with_two_lay
             "so the test can bind two deterministic local TCP listeners"
         )
 
-    res = ops.reset_defaults()
-    ops.wait_converged(res["view"]["spec_hash"], timeout=e2e_config.converge_timeout)
+    view = ops.apply_defaults()
+    ops.wait_converged(view["revision"], timeout=e2e_config.converge_timeout)
 
     with _local_tcp_listener() as port_a, _local_tcp_listener() as port_b:
         sb_allow = sandboxes.create(
@@ -140,14 +140,22 @@ def test_global_deny_overrides_sandbox_allow_and_hot_reload_exempts_with_two_lay
         _assert_tcp_blocked(sb_allow, node_ip, port_b, e2e_config.probe_timeout)
 
         # 2. Hot-reload port-scoped exemption for port_a only.
-        patch = ops.patch_policy(add_allow_out=[f"{node_ip}/32:{port_a}:tcp"])
-        ops.wait_converged(patch["view"]["spec_hash"], timeout=e2e_config.converge_timeout)
+        updated = ops.update_policy(
+            lambda s: s["allow_out"].append(f"{node_ip}/32:{port_a}:tcp")
+        )
+        ops.wait_converged(updated["revision"], timeout=e2e_config.converge_timeout)
 
         _assert_tcp_ok(sb_allow, node_ip, port_a, e2e_config.probe_timeout)
         _assert_tcp_blocked(sb_allow, node_ip, port_b, e2e_config.probe_timeout)
 
         # 3. Two-layer semantics: sandbox without allow_out is still blocked on port_a.
         _assert_tcp_blocked(sb_deny, node_ip, port_a, e2e_config.probe_timeout)
+
+        # 4. Disabling global egress clears global BPF maps cleanly.
+        disabled = ops.replace_policy(revision=updated["revision"], enabled=False)
+        ops.wait_converged(disabled["revision"], timeout=e2e_config.converge_timeout)
+        _assert_tcp_ok(sb_allow, node_ip, port_b, e2e_config.probe_timeout)
+        _assert_tcp_blocked(sb_deny, node_ip, port_b, e2e_config.probe_timeout)
 
 
 _FLOW_HOLDER = """
@@ -190,12 +198,11 @@ def test_global_deny_immediately_revokes_established_tcp_session(
     target_ip = e2e_config.tcp_target_ip
     target_port = e2e_config.established_target_port
 
-    res = ops.reset_defaults()
-    ops.wait_converged(res["view"]["spec_hash"], timeout=e2e_config.converge_timeout)
+    view = ops.apply_defaults()
+    ops.wait_converged(view["revision"], timeout=e2e_config.converge_timeout)
 
     sb = sandboxes.create(allow_internet_access=True)
 
-    # Skip cleanly in air-gapped labs where the public target is unreachable.
     probe = _run_cmd(sb, _tcp_probe(target_ip, target_port, e2e_config.probe_timeout))
     if probe != "OK":
         pytest.skip(f"public target {target_ip}:{target_port} unreachable ({probe!r})")
@@ -219,9 +226,8 @@ def test_global_deny_immediately_revokes_established_tcp_session(
     if not connected:
         pytest.skip(f"could not establish held flow to {target_ip}:{target_port}")
 
-    # Dynamically deny the target globally; keepalive probe triggers immediate RST.
-    denied = ops.patch_policy(add_deny_out=[f"{target_ip}/32"])
-    ops.wait_converged(denied["view"]["spec_hash"], timeout=e2e_config.converge_timeout)
+    denied = ops.update_policy(lambda s: s["deny_out"].append(f"{target_ip}/32"))
+    ops.wait_converged(denied["revision"], timeout=e2e_config.converge_timeout)
 
     outcome = "PENDING"
     for _ in range(25):
@@ -235,11 +241,14 @@ def test_global_deny_immediately_revokes_established_tcp_session(
         pytest.skip(f"inconclusive peer-side flow outcome {outcome!r} for {target_ip}:{target_port}")
     assert outcome == "RESET", f"expected established flow to be reset by global_deny_out, got {outcome!r}"
 
-    # New connections are also blocked until the global deny is removed.
     _assert_tcp_blocked(sb, target_ip, target_port, e2e_config.probe_timeout)
 
-    unblocked = ops.patch_policy(remove_deny_out=[f"{target_ip}/32"])
-    ops.wait_converged(unblocked["view"]["spec_hash"], timeout=e2e_config.converge_timeout)
+    unblocked = ops.update_policy(
+        lambda s: s["deny_out"].remove(f"{target_ip}/32")
+        if f"{target_ip}/32" in s["deny_out"]
+        else None
+    )
+    ops.wait_converged(unblocked["revision"], timeout=e2e_config.converge_timeout)
     _assert_tcp_ok(sb, target_ip, target_port, e2e_config.probe_timeout)
 
 
@@ -247,8 +256,8 @@ def test_auto_allow_default_dns_preserves_sandbox_resolution(
     ops, sandboxes, e2e_config, restore_global_egress
 ) -> None:
     """Under default RFC 6890 deny + auto_allow_default_dns=true, DNS resolution works."""
-    res = ops.reset_defaults()
-    ops.wait_converged(res["view"]["spec_hash"], timeout=e2e_config.converge_timeout)
+    view = ops.apply_defaults()
+    ops.wait_converged(view["revision"], timeout=e2e_config.converge_timeout)
 
     sb = sandboxes.create(allow_internet_access=True)
     out = _run_cmd(

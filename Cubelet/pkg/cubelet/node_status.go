@@ -547,14 +547,14 @@ func (kl *Cubelet) buildStatusRequest(node *cubeletnodemeta.Node) *masterclient.
 
 func buildGlobalEgressReport() *masterclient.GlobalEgressReport {
 	st := config.GetGlobalEgressAppliedStatus()
-	if st.SpecHash == "" && st.LastError == "" {
+	if !st.Synced && st.LastError == "" {
 		return nil
 	}
 	return &masterclient.GlobalEgressReport{
-		SpecHash:   st.SpecHash,
-		DenyCount:  st.DenyCount,
-		AllowCount: st.AllowCount,
-		LastError:  st.LastError,
+		AppliedRevision: st.AppliedRevision,
+		DenyCount:       st.DenyCount,
+		AllowCount:      st.AllowCount,
+		LastError:       st.LastError,
 	}
 }
 

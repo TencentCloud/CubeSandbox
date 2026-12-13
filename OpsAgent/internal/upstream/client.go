@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 )
 
 // SpecResponse mirrors CubeOps' ops-agent pull payload.
@@ -82,19 +84,9 @@ func (c *Client) PullSpec(ctx context.Context, nodeID string) (*SpecResponse, er
 // GlobalEgressSpecResponse mirrors CubeOps' ops-agent pull payload for
 // platform-wide global egress policy.
 type GlobalEgressSpecResponse struct {
-	Managed  bool              `json:"managed"`
-	Revision int64             `json:"revision"`
-	SpecHash string            `json:"spec_hash,omitempty"`
-	Spec     *GlobalEgressSpec `json:"spec"`
-}
-
-// GlobalEgressSpec mirrors the desired cluster global egress policy shape.
-type GlobalEgressSpec struct {
-	DenyOut             []string  `json:"deny_out"`
-	AllowOut            []string  `json:"allow_out"`
-	AutoAllowDefaultDNS bool      `json:"auto_allow_default_dns"`
-	AutoDenyNodeLocal   bool      `json:"auto_deny_node_local"`
-	UpdatedAt           time.Time `json:"updated_at,omitempty"`
+	Managed  bool               `json:"managed"`
+	Revision int64              `json:"revision"`
+	Spec     *globalegress.Spec `json:"spec"`
 }
 
 // PullGlobalEgressSpec fetches the cluster global egress policy spec for nodeID.

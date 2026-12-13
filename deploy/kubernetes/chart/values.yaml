@@ -884,9 +884,12 @@ cubeNode:
     mtu: "auto"
     # Platform-wide global egress policy evaluated before per-sandbox rules on
     # the CubeVS eBPF datapath. Helm applies these values on install and on
-    # later upgrades until an operator edits the policy at runtime (including
-    # reset-defaults). After that, upgrades leave the stored policy alone.
+    # later upgrades until an operator edits the policy at runtime. After that,
+    # upgrades leave the stored policy alone.
     globalEgressPolicy:
+      # Set to false to disable global egress policy enforcement while keeping
+      # configured rules intact (Cubelet empties both global BPF maps).
+      enabled: true
       # Omit or leave null to use built-in RFC 6890 non-public IPv4 defaults
       # (14 CIDRs). Set an explicit list (including []) to override defaults.
       denyOut: null

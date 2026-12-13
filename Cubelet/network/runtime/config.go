@@ -25,6 +25,10 @@ type Config struct {
 	// OperatorAllowOut is layered onto every installed policy, never persisted as caller state.
 	OperatorAllowOut []string
 
+	// GlobalEgressPolicyPath optionally overrides the dedicated JSON policy file
+	// path (defaults to <dynamicconf_dir>/global-egress.json).
+	GlobalEgressPolicyPath string
+
 	// Host and sandbox network identity. EthName must be provided by Cubelet; the
 	// rest are defaults for the mvm-facing gateway and inner interface.
 	EthName        string

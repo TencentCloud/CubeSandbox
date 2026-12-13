@@ -33,7 +33,7 @@ type NodeRegistration struct {
 	CPUCount   int64 `gorm:"column:cpu_count"`
 	MemTotalMB int64 `gorm:"column:mem_total_mb"`
 	// Platform global egress policy status reported by Cubelet.
-	GlobalEgressHash       string `gorm:"column:global_egress_hash"`
+	GlobalEgressRevision   int64  `gorm:"column:global_egress_revision"`
 	GlobalEgressDenyCount  int    `gorm:"column:global_egress_deny_count"`
 	GlobalEgressAllowCount int    `gorm:"column:global_egress_allow_count"`
 	GlobalEgressLastError  string `gorm:"column:global_egress_last_error"`
@@ -174,16 +174,16 @@ func (MachineType) TableName() string { return "t_cube_machine_type" }
 const ClusterGlobalEgressPolicyScope = "cluster"
 
 // ClusterGlobalEgressPolicy stores the authoritative cluster-wide platform
-// global egress policy pushed to nodes via ops-agent.
+// global egress policy pulled by nodes via ops-agent.
 type ClusterGlobalEgressPolicy struct {
 	gorm.Model
 	Scope               string `gorm:"column:scope"`
+	Enabled             bool   `gorm:"column:enabled"`
 	DenyOutJSON         string `gorm:"column:deny_out_json"`
 	AllowOutJSON        string `gorm:"column:allow_out_json"`
 	AutoAllowDefaultDNS bool   `gorm:"column:auto_allow_default_dns"`
 	AutoDenyNodeLocal   bool   `gorm:"column:auto_deny_node_local"`
 	Revision            int64  `gorm:"column:revision"`
-	SpecHash            string `gorm:"column:spec_hash"`
 	Source              string `gorm:"column:source"`
 	UpdatedBy           string `gorm:"column:updated_by"`
 }

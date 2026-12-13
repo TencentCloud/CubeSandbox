@@ -8,87 +8,117 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 	"github.com/urfave/cli"
 )
 
-func TestParseStrictReplaceSpecRejectsUnknownFields(t *testing.T) {
-	// Valid JSON spec parses cleanly.
-	req, err := parseStrictReplaceSpec([]byte(`{"deny_out":["10.0.0.0/8"],"allow_out":["10.96.0.10:53:udp"],"auto_allow_default_dns":true}`))
-	if err != nil || req.DenyOut == nil || len(*req.DenyOut) != 1 || req.AllowOut == nil || len(*req.AllowOut) != 1 || req.AutoAllowDefaultDNS == nil || !*req.AutoAllowDefaultDNS {
-		t.Fatalf("valid JSON spec failed: req=%+v err=%v", req, err)
+func runBuildSetRequest(t *testing.T, args []string) (model.GlobalEgressReplaceRequest, error) {
+	t.Helper()
+	var got model.GlobalEgressReplaceRequest
+	var gotErr error
+	var setCmd cli.Command
+	for _, sc := range globalEgressCommand.Subcommands {
+		if sc.Name == "set" {
+			setCmd = sc
+			break
+		}
 	}
-
-	// Valid YAML spec parses cleanly.
-	reqY, err := parseStrictReplaceSpec([]byte("deny_out:\n  - 10.0.0.0/8\nallow_out: []\nauto_deny_node_local: false\n"))
-	if err != nil || reqY.DenyOut == nil || len(*reqY.DenyOut) != 1 || reqY.AllowOut == nil || len(*reqY.AllowOut) != 0 || reqY.AutoDenyNodeLocal == nil || *reqY.AutoDenyNodeLocal {
-		t.Fatalf("valid YAML spec failed: req=%+v err=%v", reqY, err)
+	app := cli.NewApp()
+	app.Commands = []cli.Command{
+		{
+			Name:  "set",
+			Flags: setCmd.Flags,
+			Action: func(c *cli.Context) error {
+				got, gotErr = buildGlobalEgressSetRequest(c)
+				return nil
+			},
+		},
 	}
-
-	// Feeding `get --json` output (contains unknown fields like "spec", "revision") MUST fail.
-	getOutput := []byte(`{"spec":{"deny_out":["10.0.0.0/8"]},"revision":3,"spec_hash":"abc"}`)
-	if _, err := parseStrictReplaceSpec(getOutput); err == nil {
-		t.Fatal("expected parseStrictReplaceSpec to reject `get --json` output with unknown fields")
+	if err := app.Run(append([]string{"cubeopscli", "set"}, args...)); err != nil {
+		t.Fatalf("app.Run: %v", err)
 	}
-
-	omitted, err := parseStrictReplaceSpec([]byte(`{"allow_out":["10.96.0.10:53:udp"]}`))
-	if err != nil || omitted.DenyOut != nil {
-		t.Fatalf("omitted deny_out must stay nil, got %+v err=%v", omitted, err)
-	}
-	cleared, err := parseStrictReplaceSpec([]byte(`{"deny_out":[]}`))
-	if err != nil || cleared.DenyOut == nil || len(*cleared.DenyOut) != 0 {
-		t.Fatalf("explicit empty deny_out must clear, got %+v err=%v", cleared, err)
-	}
+	return got, gotErr
 }
 
-func TestGlobalEgressSetFootgunGuards(t *testing.T) {
-	runSet := func(args ...string) error {
-		app := cli.NewApp()
-		app.Commands = []cli.Command{
-			{
-				Name: "set",
-				Flags: append(globalEgressWriteFlags(),
-					cli.StringFlag{Name: "file, f"},
-					cli.StringSliceFlag{Name: "deny"},
-					cli.BoolFlag{Name: "clear-deny"},
-					cli.StringSliceFlag{Name: "allow"},
-					cli.StringFlag{Name: "auto-allow-default-dns"},
-					cli.StringFlag{Name: "auto-deny-node-local"},
-				),
-				Action: func(c *cli.Context) error {
-					_, err := buildGlobalEgressSetRequest(c)
-					return err
-				},
-			},
+func TestBuildGlobalEgressSetRequest(t *testing.T) {
+	t.Run("rejects empty invocation", func(t *testing.T) {
+		if _, err := runBuildSetRequest(t, nil); err == nil {
+			t.Fatal("expected error when no flags are provided")
 		}
-		return app.Run(append([]string{"cli", "set"}, args...))
-	}
+	})
 
-	// 1) Omitting --deny without --clear-deny MUST fail (prevents silent wipe).
-	if err := runSet("--auto-allow-default-dns=false"); err == nil {
-		t.Fatal("expected set without --deny or --clear-deny to fail")
-	}
+	t.Run("toggles enabled without touching deny_out", func(t *testing.T) {
+		req, err := runBuildSetRequest(t, []string{"--enabled=false", "--revision", "3"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if req.Enabled == nil || *req.Enabled {
+			t.Fatalf("Enabled = %v, want false", req.Enabled)
+		}
+		if req.DenyOut != nil || req.AllowOut != nil {
+			t.Fatalf("expected nil DenyOut/AllowOut to preserve stored lists, got deny=%v allow=%v", req.DenyOut, req.AllowOut)
+		}
+		if req.Revision == nil || *req.Revision != 3 {
+			t.Fatalf("Revision = %v, want 3", req.Revision)
+		}
+	})
 
-	// 2) Explicit --clear-deny succeeds.
-	if err := runSet("--clear-deny", "--auto-allow-default-dns=false"); err != nil {
-		t.Fatalf("expected --clear-deny to succeed, got %v", err)
-	}
+	t.Run("explicit clear-deny and clear-allow", func(t *testing.T) {
+		req, err := runBuildSetRequest(t, []string{"--clear-deny", "--clear-allow"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if req.DenyOut == nil || len(*req.DenyOut) != 0 {
+			t.Fatalf("DenyOut = %v, want empty non-nil slice", req.DenyOut)
+		}
+		if req.AllowOut == nil || len(*req.AllowOut) != 0 {
+			t.Fatalf("AllowOut = %v, want empty non-nil slice", req.AllowOut)
+		}
+	})
 
-	// 3) Combining --clear-deny and --deny fails.
-	if err := runSet("--clear-deny", "--deny", "10.0.0.0/8"); err == nil {
-		t.Fatal("expected --clear-deny + --deny to fail")
-	}
+	t.Run("rejects conflicting deny and clear-deny", func(t *testing.T) {
+		if _, err := runBuildSetRequest(t, []string{"--deny", "10.0.0.0/8", "--clear-deny"}); err == nil {
+			t.Fatal("expected error when combining --deny and --clear-deny")
+		}
+	})
 
-	// 4) Combining --file with inline flags fails instead of silently ignoring flags.
-	specFile := filepath.Join(t.TempDir(), "spec.json")
-	if err := os.WriteFile(specFile, []byte(`{"deny_out":["10.0.0.0/8"],"allow_out":[]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := runSet("--file", specFile, "--allow", "10.96.0.10:53:udp"); err == nil {
-		t.Fatal("expected --file combined with --allow to fail")
-	}
+	t.Run("rejects unknown fields in spec file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "get-output.json")
+		if err := os.WriteFile(path, []byte(`{"spec":{"deny_out":["10.0.0.0/8"]},"revision":1}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runBuildSetRequest(t, []string{"--file", path}); err == nil {
+			t.Fatal("expected strict decode error for wrapped get --json output")
+		}
+	})
 
-	// 5) --file alone succeeds.
-	if err := runSet("--file", specFile); err != nil {
-		t.Fatalf("expected --file alone to succeed, got %v", err)
-	}
+	t.Run("accepts valid YAML spec file with --revision override", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "spec.yaml")
+		if err := os.WriteFile(path, []byte("enabled: true\ndeny_out:\n  - 10.0.0.0/8\nallow_out:\n  - 10.0.0.5:443:tcp\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		req, err := runBuildSetRequest(t, []string{"--file", path, "--revision", "7"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if req.Enabled == nil || !*req.Enabled {
+			t.Fatalf("Enabled = %v, want true", req.Enabled)
+		}
+		if req.DenyOut == nil || len(*req.DenyOut) != 1 || (*req.DenyOut)[0] != "10.0.0.0/8" {
+			t.Fatalf("DenyOut = %v", req.DenyOut)
+		}
+		if req.Revision == nil || *req.Revision != 7 {
+			t.Fatalf("Revision = %v, want 7", req.Revision)
+		}
+	})
+
+	t.Run("rejects file combined with inline spec flags", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "spec.json")
+		if err := os.WriteFile(path, []byte(`{"deny_out":["10.0.0.0/8"]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runBuildSetRequest(t, []string{"--file", path, "--enabled=false"}); err == nil {
+			t.Fatal("expected error when combining --file and --enabled")
+		}
+	})
 }

@@ -219,6 +219,14 @@ func TestGlobalEgressDeniedBPF(t *testing.T) {
 	check("10.96.0.10", 53, unix.IPPROTO_TCP, true)
 	check("10.96.0.10", 53, unix.IPPROTO_UDP, false)
 	check("169.254.169.254", 80, unix.IPPROTO_TCP, false)
+
+	// Disabling global egress (enabled: true -> false) clears both maps cleanly.
+	if err := syncGlobalMaps(allowMap, denyMap, nil, nil); err != nil {
+		t.Fatalf("syncGlobalMaps empty: %v", err)
+	}
+	check("10.30.0.42", 8443, unix.IPPROTO_TCP, false)
+	check("10.96.0.10", 53, unix.IPPROTO_TCP, false)
+	check("10.96.0.10", 53, unix.IPPROTO_UDP, false)
 }
 
 func (env *portmapTestEnv) runFromCubeRaw(t *testing.T, pkt []byte) (uint32, []byte, portmapRedirectRecord) {

@@ -117,19 +117,10 @@ func (f *fakeClusterNodeService) SetClusterQuotaDefaults(ctx context.Context, ra
 func (f *fakeClusterNodeService) GetGlobalEgressView(context.Context) (*model.GlobalEgressView, error) {
 	return nil, errors.New("not implemented")
 }
-func (f *fakeClusterNodeService) ReplaceGlobalEgressPolicy(context.Context, *model.GlobalEgressReplaceRequest, string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
-	return nil, nil, errors.New("not implemented")
-}
-func (f *fakeClusterNodeService) PatchGlobalEgressPolicy(context.Context, *model.GlobalEgressPatchRequest, string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
-	return nil, nil, errors.New("not implemented")
-}
-func (f *fakeClusterNodeService) ResetGlobalEgressPolicy(context.Context, string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
-	return nil, nil, errors.New("not implemented")
-}
-func (f *fakeClusterNodeService) GetOpsAgentGlobalEgressSpec(context.Context, string) (*model.OpsAgentGlobalEgressSpecResponse, error) {
+func (f *fakeClusterNodeService) ReplaceGlobalEgressPolicy(context.Context, *model.GlobalEgressReplaceRequest, string) (*model.GlobalEgressView, error) {
 	return nil, errors.New("not implemented")
 }
-func (f *fakeClusterNodeService) ListGlobalEgressHistory(context.Context, int) ([]model.GlobalEgressHistoryEntry, error) {
+func (f *fakeClusterNodeService) GetOpsAgentGlobalEgressSpec(context.Context, string) (*model.OpsAgentGlobalEgressSpecResponse, error) {
 	return nil, errors.New("not implemented")
 }
 func (f *fakeClusterNodeService) CreateMachineType(context.Context, *model.CreateMachineTypeRequest, string) (*model.MachineTypeView, error) {

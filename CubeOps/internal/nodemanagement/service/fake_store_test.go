@@ -75,7 +75,7 @@ func (f *fakeNodeStore) UpsertRegistration(_ context.Context, reg *store.NodeReg
 		existing.HostFactsJSON = reg.HostFactsJSON
 		existing.CPUIDHash = reg.CPUIDHash
 		existing.HostKernelRelease = reg.HostKernelRelease
-		existing.GlobalEgressHash = reg.GlobalEgressHash
+		existing.GlobalEgressRevision = reg.GlobalEgressRevision
 		existing.GlobalEgressDenyCount = reg.GlobalEgressDenyCount
 		existing.GlobalEgressAllowCount = reg.GlobalEgressAllowCount
 		existing.GlobalEgressLastError = reg.GlobalEgressLastError
@@ -220,7 +220,7 @@ func (f *fakeNodeStore) UpdateGlobalEgressStatus(_ context.Context, nodeID strin
 	if !ok {
 		return store.ErrNotFound
 	}
-	reg.GlobalEgressHash = report.SpecHash
+	reg.GlobalEgressRevision = report.AppliedRevision
 	reg.GlobalEgressDenyCount = report.DenyCount
 	reg.GlobalEgressAllowCount = report.AllowCount
 	reg.GlobalEgressLastError = report.LastError

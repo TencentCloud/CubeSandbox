@@ -37,22 +37,21 @@ const (
 )
 
 const (
-	OpIsolate           = "isolate"
-	OpUnisolate         = "unisolate"
-	OpSetLabels         = "set-labels"
-	OpReplaceLabels     = "replace-labels"
-	OpDelLabel          = "delete-label"
-	OpSetMachineType    = "set-machine-type"
-	OpClearMachineType  = "clear-machine-type"
-	OpSetQuota          = "set-quota"
-	OpSetClusterQuota   = "set-cluster-quota"
-	OpDelete            = "delete"
-	OpMarkDown          = "mark-down"
-	OpRecover           = "recover"
-	OpEvacuate          = "evacuate"
-	OpDestroySandboxes  = "destroy-sandboxes"
-	OpSetGlobalEgress   = "set-global-egress"
-	OpResetGlobalEgress = "reset-global-egress"
+	OpIsolate          = "isolate"
+	OpUnisolate        = "unisolate"
+	OpSetLabels        = "set-labels"
+	OpReplaceLabels    = "replace-labels"
+	OpDelLabel         = "delete-label"
+	OpSetMachineType   = "set-machine-type"
+	OpClearMachineType = "clear-machine-type"
+	OpSetQuota         = "set-quota"
+	OpSetClusterQuota  = "set-cluster-quota"
+	OpDelete           = "delete"
+	OpMarkDown         = "mark-down"
+	OpRecover          = "recover"
+	OpEvacuate         = "evacuate"
+	OpDestroySandboxes = "destroy-sandboxes"
+	OpSetGlobalEgress  = "set-global-egress"
 )
 
 // ClusterGlobalEgressAuditNodeID is the synthetic node_id used to record

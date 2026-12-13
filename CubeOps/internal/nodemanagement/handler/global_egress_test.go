@@ -6,103 +6,105 @@ package handler_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
-
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/service"
 )
 
-func TestGlobalEgressHandlerEndpointsAndSanitization(t *testing.T) {
-	var capturedOp string
+func TestGlobalEgressHandlerRoutes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var gotReq *model.GlobalEgressReplaceRequest
+	var gotOp string
 	fs := &fakeNodeService{
-		getGlobalEgressView: func(context.Context) (*model.GlobalEgressView, error) {
-			return &model.GlobalEgressView{Revision: 3, SpecHash: "h3"}, nil
+		getGlobalEgressView: func(ctx context.Context) (*model.GlobalEgressView, error) {
+			return &model.GlobalEgressView{
+				Revision: 3,
+				Source:   model.GlobalEgressSourceRuntime,
+				Spec:     model.DefaultGlobalEgressSpec(),
+			}, nil
 		},
-		replaceGlobalEgressPolicy: func(_ context.Context, _ *model.GlobalEgressReplaceRequest, op string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
-			capturedOp = op
-			return &model.GlobalEgressView{Revision: 4}, &model.GlobalEgressPropagation{Total: 1, Pushed: 1}, nil
-		},
-		patchGlobalEgressPolicy: func(_ context.Context, _ *model.GlobalEgressPatchRequest, op string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
-			capturedOp = op
-			return nil, nil, service.ErrGlobalEgressRevisionConflict
-		},
-		resetGlobalEgressPolicy: func(_ context.Context, op string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
-			capturedOp = op
-			return &model.GlobalEgressView{Revision: 5}, &model.GlobalEgressPropagation{}, nil
-		},
-		listGlobalEgressHistory: func(_ context.Context, limit int) ([]model.GlobalEgressHistoryEntry, error) {
-			return []model.GlobalEgressHistoryEntry{{Type: model.OpSetGlobalEgress, Operator: "alice"}}, nil
-		},
-		getOpsAgentGlobalEgressSpec: func(_ context.Context, nodeID string) (*model.OpsAgentGlobalEgressSpecResponse, error) {
-			return &model.OpsAgentGlobalEgressSpecResponse{Managed: true, Revision: 5, SpecHash: "h5"}, nil
+		replaceGlobalEgressPolicy: func(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressView, error) {
+			gotReq = req
+			gotOp = operator
+			if req.Revision != nil && *req.Revision == 1 {
+				return nil, service.ErrGlobalEgressRevisionConflict
+			}
+			return &model.GlobalEgressView{
+				Revision: 4,
+				Source:   model.GlobalEgressSourceRuntime,
+				Spec:     model.DefaultGlobalEgressSpec(),
+			}, nil
 		},
 	}
 
 	r := gin.New()
 	handler.NewGlobalEgressHandler(fs).Register(r.Group("/internal/v1"))
-	handler.NewOpsAgentHandler(fs).Register(r.Group("/internal/v1/ops-agent"))
 
-	// GET
-	rec := httptest.NewRecorder()
-	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/internal/v1/cluster/network/global-egress-policy", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"h3"`) {
-		t.Fatalf("GET = %d %s", rec.Code, rec.Body.String())
+	// GET returns view directly.
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/internal/v1/cluster/network/global-egress-policy", nil)
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	var view model.GlobalEgressView
+	if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode GET: %v", err)
+	}
+	if view.Revision != 3 || !view.Spec.Enabled {
+		t.Fatalf("unexpected GET view: %+v", view)
 	}
 
-	// PUT with control chars & >128 char ?operator= gets sanitized and truncated.
-	dirtyOp := "alice\r\n" + strings.Repeat("x", 200)
-	rec = httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy?operator="+url.QueryEscape(dirtyOp),
-		strings.NewReader(`{"deny_out":["10.0.0.0/8"],"allow_out":[]}`))
-	r.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("PUT = %d %s", rec.Code, rec.Body.String())
+	// PUT succeeds and returns GlobalEgressView directly.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy?operator=alice",
+		bytes.NewBufferString(`{"revision":3,"enabled":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d, want 200: %s", w.Code, w.Body.String())
 	}
-	if strings.ContainsAny(capturedOp, "\r\n") || len([]rune(capturedOp)) != 128 {
-		t.Fatalf("operator not sanitized/truncated: len=%d val=%q", len([]rune(capturedOp)), capturedOp)
+	if gotOp != "alice" || gotReq == nil || gotReq.Enabled == nil || *gotReq.Enabled {
+		t.Fatalf("unexpected PUT capture: op=%q req=%+v", gotOp, gotReq)
 	}
-
-	// PATCH revision conflict maps to 409 Conflict.
-	rec = httptest.NewRecorder()
-	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPatch, "/internal/v1/cluster/network/global-egress-policy",
-		strings.NewReader(`{"add_allow_out":["10.96.0.10:53:udp"]}`)))
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("PATCH conflict = %d, want 409", rec.Code)
+	var putView model.GlobalEgressView
+	if err := json.Unmarshal(w.Body.Bytes(), &putView); err != nil {
+		t.Fatalf("decode PUT: %v", err)
 	}
-
-	// Oversized body (>1 MiB) maps to 400 Bad Request.
-	rec = httptest.NewRecorder()
-	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy",
-		bytes.NewReader(bytes.Repeat([]byte("a"), (1<<20)+1024))))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("oversized PUT = %d, want 400", rec.Code)
+	if putView.Revision != 4 {
+		t.Fatalf("PUT view revision = %d, want 4", putView.Revision)
 	}
 
-	// POST reset-defaults
-	rec = httptest.NewRecorder()
-	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/internal/v1/cluster/network/global-egress-policy/reset-defaults?operator=bob", nil))
-	if rec.Code != http.StatusOK || capturedOp != "bob" {
-		t.Fatalf("POST reset = %d op=%q", rec.Code, capturedOp)
+	// PUT with stale revision returns 409 Conflict.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy",
+		bytes.NewBufferString(`{"revision":1,"enabled":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("stale PUT status = %d, want 409: %s", w.Code, w.Body.String())
 	}
 
-	// GET history
-	rec = httptest.NewRecorder()
-	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/internal/v1/cluster/network/global-egress-policy/history?limit=5", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"alice"`) {
-		t.Fatalf("GET history = %d %s", rec.Code, rec.Body.String())
-	}
-
-	// OpsAgent pull endpoint
-	rec = httptest.NewRecorder()
-	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/internal/v1/ops-agent/node-1/config/global-egress", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"h5"`) {
-		t.Fatalf("OpsAgent pull = %d %s", rec.Code, rec.Body.String())
+	// Removed routes return 404/405.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPatch, "/internal/v1/cluster/network/global-egress-policy"},
+		{http.MethodPost, "/internal/v1/cluster/network/global-egress-policy/reset-defaults"},
+		{http.MethodGet, "/internal/v1/cluster/network/global-egress-policy/history"},
+	} {
+		w = httptest.NewRecorder()
+		req = httptest.NewRequest(tc.method, tc.path, nil)
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s status = %d, want 404/405", tc.method, tc.path, w.Code)
+		}
 	}
 }

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -122,81 +123,92 @@ class GlobalEgressOpsClient:
     def replace_policy(
         self,
         *,
-        deny_out: list[str],
-        allow_out: list[str],
-        auto_allow_default_dns: bool = True,
-        auto_deny_node_local: bool = True,
-        operator: str = "",
-        use_internal: bool = False,
-    ) -> dict[str, Any]:
-        """Return {"view": GlobalEgressView, "propagation": GlobalEgressPropagation}."""
-        base = INTERNAL_POLICY_PATH if use_internal else POLICY_PATH
-        path = f"{base}?operator={quote(operator, safe='')}" if operator else base
-        _, payload = self._request(
-            "PUT",
-            path,
-            {
-                "deny_out": list(deny_out),
-                "allow_out": list(allow_out),
-                "auto_allow_default_dns": auto_allow_default_dns,
-                "auto_deny_node_local": auto_deny_node_local,
-            },
-            auth=not use_internal,
-        )
-        return payload or {}
-
-    def patch_policy(
-        self,
-        *,
-        add_deny_out: list[str] | None = None,
-        remove_deny_out: list[str] | None = None,
-        add_allow_out: list[str] | None = None,
-        remove_allow_out: list[str] | None = None,
+        revision: int | None = None,
+        enabled: bool | None = None,
+        deny_out: list[str] | None = None,
+        allow_out: list[str] | None = None,
         auto_allow_default_dns: bool | None = None,
         auto_deny_node_local: bool | None = None,
         operator: str = "",
         use_internal: bool = False,
     ) -> dict[str, Any]:
-        """Return {"view": GlobalEgressView, "propagation": GlobalEgressPropagation}."""
+        """PUT /cluster/network/global-egress-policy and return GlobalEgressView."""
         body: dict[str, Any] = {}
-        if add_deny_out:
-            body["add_deny_out"] = list(add_deny_out)
-        if remove_deny_out:
-            body["remove_deny_out"] = list(remove_deny_out)
-        if add_allow_out:
-            body["add_allow_out"] = list(add_allow_out)
-        if remove_allow_out:
-            body["remove_allow_out"] = list(remove_allow_out)
+        if revision is not None:
+            body["revision"] = revision
+        if enabled is not None:
+            body["enabled"] = enabled
+        if deny_out is not None:
+            body["deny_out"] = list(deny_out)
+        if allow_out is not None:
+            body["allow_out"] = list(allow_out)
         if auto_allow_default_dns is not None:
             body["auto_allow_default_dns"] = auto_allow_default_dns
         if auto_deny_node_local is not None:
             body["auto_deny_node_local"] = auto_deny_node_local
         base = INTERNAL_POLICY_PATH if use_internal else POLICY_PATH
         path = f"{base}?operator={quote(operator, safe='')}" if operator else base
-        _, payload = self._request("PATCH", path, body, auth=not use_internal)
+        _, payload = self._request("PUT", path, body, auth=not use_internal)
         return payload or {}
 
-    def reset_defaults(
+    def update_policy(
         self,
+        mutate: Callable[[dict[str, Any]], None],
         *,
         operator: str = "",
         use_internal: bool = False,
+        retries: int = 5,
     ) -> dict[str, Any]:
-        """Return {"view": GlobalEgressView, "propagation": GlobalEgressPropagation}."""
-        base = f"{INTERNAL_POLICY_PATH if use_internal else POLICY_PATH}/reset-defaults"
-        path = f"{base}?operator={quote(operator, safe='')}" if operator else base
-        _, payload = self._request("POST", path, {}, auth=not use_internal)
-        return payload or {}
+        """Read-modify-write via GET -> PUT(revision) with 409 retry."""
+        last_exc: Exception | None = None
+        for attempt in range(retries):
+            view = self.get_policy()
+            spec = dict(view.get("spec") or {})
+            spec["deny_out"] = list(spec.get("deny_out") or [])
+            spec["allow_out"] = list(spec.get("allow_out") or [])
+            mutate(spec)
+            try:
+                return self.replace_policy(
+                    revision=view.get("revision"),
+                    enabled=bool(spec.get("enabled", True)),
+                    deny_out=spec["deny_out"],
+                    allow_out=spec["allow_out"],
+                    auto_allow_default_dns=bool(spec.get("auto_allow_default_dns", True)),
+                    auto_deny_node_local=bool(spec.get("auto_deny_node_local", True)),
+                    operator=operator,
+                    use_internal=use_internal,
+                )
+            except OpsError as exc:
+                last_exc = exc
+                if exc.status == 409 and attempt + 1 < retries:
+                    time.sleep(0.2 * (attempt + 1))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
-    def history(self, *, limit: int = 20) -> list[dict[str, Any]]:
-        _, payload = self._request("GET", f"{POLICY_PATH}/history?limit={limit}")
-        return payload or []
+    def apply_defaults(
+        self,
+        *,
+        operator: str = "e2e-defaults",
+        use_internal: bool = False,
+    ) -> dict[str, Any]:
+        """Replace policy with built-in RFC 6890 defaults (enabled=True)."""
+        return self.replace_policy(
+            enabled=True,
+            deny_out=list(DEFAULT_RFC6890_CIDRS),
+            allow_out=[],
+            auto_allow_default_dns=True,
+            auto_deny_node_local=True,
+            operator=operator,
+            use_internal=use_internal,
+        )
 
     def send_raw(
         self,
         method: str,
         path: str,
-        raw_body: bytes,
+        raw_body: bytes | None = None,
         *,
         auth: bool = True,
     ) -> tuple[int, Any]:
@@ -204,18 +216,22 @@ class GlobalEgressOpsClient:
 
     def wait_converged(
         self,
-        expected_hash: str | None = None,
+        expected_revision: int | None = None,
         *,
         timeout: float = 45.0,
         interval: float = 1.0,
         require_nodes: bool = True,
     ) -> dict[str, Any]:
-        """Poll GET until every online node reports synced with the desired spec_hash."""
+        """Poll GET until every online node reports synced at >= expected_revision."""
         deadline = time.monotonic() + timeout
         last: dict[str, Any] = {}
         while True:
             last = self.get_policy()
-            desired_hash = expected_hash or last.get("spec_hash") or ""
+            desired_rev = (
+                expected_revision
+                if expected_revision is not None
+                else int(last.get("revision") or 0)
+            )
             nodes = last.get("nodes") or []
             online_nodes = [n for n in nodes if n.get("online", True)]
             if require_nodes and not online_nodes:
@@ -227,14 +243,14 @@ class GlobalEgressOpsClient:
                 continue
             if all(
                 n.get("status") == "synced"
-                and (not desired_hash or n.get("actual_hash") == desired_hash)
+                and int(n.get("applied_revision") or 0) >= desired_rev
                 and not (n.get("last_error") or "")
                 for n in online_nodes
             ):
                 return last
             if time.monotonic() >= deadline:
                 raise AssertionError(
-                    f"global egress policy did not converge to hash={desired_hash!r} "
+                    f"global egress policy did not converge to revision={desired_rev} "
                     f"within {timeout}s: nodes={online_nodes!r}"
                 )
             time.sleep(interval)
@@ -252,16 +268,16 @@ class GlobalEgressOpsClient:
         last_exc: Exception | None = None
         for attempt in range(retries):
             try:
-                res = self.replace_policy(
+                view = self.replace_policy(
+                    enabled=bool(spec.get("enabled", True)),
                     deny_out=list(spec.get("deny_out") or []),
                     allow_out=list(spec.get("allow_out") or []),
                     auto_allow_default_dns=bool(spec.get("auto_allow_default_dns", True)),
                     auto_deny_node_local=bool(spec.get("auto_deny_node_local", True)),
                     operator=operator,
                 )
-                view = res.get("view") or res
                 return self.wait_converged(
-                    view.get("spec_hash"),
+                    view.get("revision"),
                     timeout=converge_timeout,
                     require_nodes=bool(snapshot.get("nodes")),
                 )

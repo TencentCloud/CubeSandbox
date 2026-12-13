@@ -1007,6 +1007,7 @@ cubeNode:
     - 10.204.0.10:53:tcp
   network:
     globalEgressPolicy:
+      enabled: true        # set false to disable enforcement without losing rules
       denyOut: null        # null = built-in non-public IPv4 CIDRs (RFC 6890)
       allowOut: []         # exemptions that skip global_deny_out only
       autoAllowDefaultDns: true

@@ -106,7 +106,7 @@ func (s *gormNodeStore) UpsertRegistration(ctx context.Context, reg *NodeRegistr
 			"instance_type", "cluster_label", "quota_cpu", "quota_mem_mb",
 			"create_concurrent_num", "max_mvm_num", "paused_release_ratio", "host_facts_json",
 			"cpuid_hash", "host_kernel_release", "cpu_count", "mem_total_mb",
-			"global_egress_hash", "global_egress_deny_count", "global_egress_allow_count", "global_egress_last_error",
+			"global_egress_revision", "global_egress_deny_count", "global_egress_allow_count", "global_egress_last_error",
 			"updated_at",
 		}),
 	}).Create(reg).Error
@@ -226,7 +226,7 @@ func (s *gormNodeStore) UpdateGlobalEgressStatus(ctx context.Context, nodeID str
 	res := s.db.WithContext(ctx).Table(model.NodeMetaRegistrationTable).
 		Where("node_id = ?", nodeID).
 		Updates(map[string]any{
-			"global_egress_hash":        report.SpecHash,
+			"global_egress_revision":    report.AppliedRevision,
 			"global_egress_deny_count":  report.DenyCount,
 			"global_egress_allow_count": report.AllowCount,
 			"global_egress_last_error":  report.LastError,
@@ -263,12 +263,12 @@ func (s *gormNodeStore) UpdateClusterGlobalEgressPolicyIfRevision(ctx context.Co
 	res := s.db.WithContext(ctx).Model(&ClusterGlobalEgressPolicy{}).
 		Where("scope = ? AND revision = ?", ClusterGlobalEgressPolicyScope, expectedRevision).
 		Updates(map[string]any{
+			"enabled":                policy.Enabled,
 			"deny_out_json":          policy.DenyOutJSON,
 			"allow_out_json":         policy.AllowOutJSON,
 			"auto_allow_default_dns": policy.AutoAllowDefaultDNS,
 			"auto_deny_node_local":   policy.AutoDenyNodeLocal,
 			"revision":               gorm.Expr("revision + 1"),
-			"spec_hash":              policy.SpecHash,
 			"source":                 policy.Source,
 			"updated_by":             policy.UpdatedBy,
 			"updated_at":             updatedAt,
@@ -284,12 +284,12 @@ func (s *gormNodeStore) UpdateBootstrapClusterGlobalEgressPolicyIfRevision(ctx c
 	res := s.db.WithContext(ctx).Model(&ClusterGlobalEgressPolicy{}).
 		Where("scope = ? AND source = ? AND revision = ?", ClusterGlobalEgressPolicyScope, model.GlobalEgressSourceBootstrap, expectedRevision).
 		Updates(map[string]any{
+			"enabled":                policy.Enabled,
 			"deny_out_json":          policy.DenyOutJSON,
 			"allow_out_json":         policy.AllowOutJSON,
 			"auto_allow_default_dns": policy.AutoAllowDefaultDNS,
 			"auto_deny_node_local":   policy.AutoDenyNodeLocal,
 			"revision":               gorm.Expr("revision + 1"),
-			"spec_hash":              policy.SpecHash,
 			"source":                 model.GlobalEgressSourceBootstrap,
 			"updated_by":             policy.UpdatedBy,
 			"updated_at":             updatedAt,

@@ -922,10 +922,11 @@ apply_one_click_ops_ratio_intent() {
   return 0
 }
 
-# Snapshot/capture/apply process-env and .env intent for the 4 global egress
+# Snapshot/capture/apply process-env and .env intent for the global egress
 # policy bootstrap keys so upgrades and `CUBE_OPS_GLOBAL_EGRESS_*=... ./install.sh`
 # preserve operator intent into .one-click.env.
 ONE_CLICK_GLOBAL_EGRESS_KEYS=(
+  CUBE_OPS_GLOBAL_EGRESS_ENABLED
   CUBE_OPS_GLOBAL_EGRESS_DENY_OUT
   CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT
   CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS

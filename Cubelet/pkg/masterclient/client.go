@@ -82,12 +82,12 @@ type RegisterNodeRequest struct {
 }
 
 // GlobalEgressReport summarizes the node's currently applied platform-wide
-// global egress policy for CubeOps drift detection.
+// global egress policy for CubeOps revision-based convergence tracking.
 type GlobalEgressReport struct {
-	SpecHash   string `json:"spec_hash,omitempty"`
-	DenyCount  int    `json:"deny_count,omitempty"`
-	AllowCount int    `json:"allow_count,omitempty"`
-	LastError  string `json:"last_error,omitempty"`
+	AppliedRevision int64  `json:"applied_revision,omitempty"`
+	DenyCount       int    `json:"deny_count,omitempty"`
+	AllowCount      int    `json:"allow_count,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
 }
 
 // QuotaReport is the node's effective quota, reported on register and heartbeat.

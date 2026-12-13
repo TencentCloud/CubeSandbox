@@ -5,9 +5,9 @@
 ## 测试文件
 
 - `test_framework.py` — 不依赖集群的客户端本地单元测试（直接运行 `pytest` 即可）。
-- `test_policy_api.py` — CubeOps API 读写、参数校验、恢复默认、审计历史与并发更新。
-- `test_cli.py` — `cubeopscli cluster global-egress` 子命令与安全护栏。
-- `test_dataplane.py` — 实机沙箱流量验证（全局拒绝优先级、热更新豁免、存量连接踢断、默认 DNS 解析）。
+- `test_policy_api.py` — CubeOps GET/PUT 接口、`enabled` 开关、参数校验、基于 `revision` 的乐观并发控制（`409`）与节点收敛。
+- `test_cli.py` — `cubeopscli cluster global-egress get|set` 子命令与安全护栏。
+- `test_dataplane.py` — 实机沙箱流量验证（全局拒绝优先级、热更新豁免、`enabled=false` 清空 map、存量连接踢断、默认 DNS 解析）。
 
 ## 运行前置条件
 

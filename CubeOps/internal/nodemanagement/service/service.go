@@ -113,7 +113,7 @@ func (svc *NodeService) RegisterNode(ctx context.Context, req *model.RegisterNod
 		reg.PausedReleaseRatio = prevReg.PausedReleaseRatio
 	}
 	if !req.GlobalEgress.IsZero() {
-		reg.GlobalEgressHash = req.GlobalEgress.SpecHash
+		reg.GlobalEgressRevision = req.GlobalEgress.AppliedRevision
 		reg.GlobalEgressDenyCount = req.GlobalEgress.DenyCount
 		reg.GlobalEgressAllowCount = req.GlobalEgress.AllowCount
 		reg.GlobalEgressLastError = sanitizeStatusText(req.GlobalEgress.LastError, 512)

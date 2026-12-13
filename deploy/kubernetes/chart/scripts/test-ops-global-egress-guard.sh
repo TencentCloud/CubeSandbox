@@ -24,11 +24,16 @@ if grep -q "CUBE_OPS_GLOBAL_EGRESS_DENY_OUT" <<< "${out}"; then
   exit 1
 fi
 
-# 2. --set-string autoAllowDefaultDns=false and autoDenyNodeLocal=false MUST render "false".
+# 2. --set-string enabled=false, autoAllowDefaultDns=false, and autoDenyNodeLocal=false MUST render "false".
 out_false="$(helm template test "${CHART_DIR}" "${COMMON_ARGS[@]}" \
+  --set-string cubeNode.network.globalEgressPolicy.enabled=false \
   --set-string cubeNode.network.globalEgressPolicy.autoAllowDefaultDns=false \
   --set-string cubeNode.network.globalEgressPolicy.autoDenyNodeLocal=false \
   -s templates/ops.yaml)"
+if ! grep -A1 "CUBE_OPS_GLOBAL_EGRESS_ENABLED" <<< "${out_false}" | grep -q '"false"'; then
+  echo "FAIL: --set-string enabled=false did not render false" >&2
+  exit 1
+fi
 if ! grep -A1 "CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS" <<< "${out_false}" | grep -q '"false"'; then
   echo "FAIL: --set-string autoAllowDefaultDns=false did not render false" >&2
   exit 1

@@ -23,11 +23,13 @@ class _FakeOps:
         self,
         initial_allow: list[str] | None = None,
         *,
+        enabled: bool = True,
         deny_out: list[str] | None = None,
         auto_deny_node_local: bool = True,
         node_host_ip: str = "9.135.152.214",
     ) -> None:
         self.lock = threading.Lock()
+        self.enabled = enabled
         self.allow_out: list[str] = list(initial_allow or [])
         self.deny_out: list[str] = list(
             deny_out if deny_out is not None else ["10.0.0.0/8", "172.16.0.0/12"]
@@ -36,12 +38,12 @@ class _FakeOps:
         self.node_host_ip = node_host_ip
         self.revision = 1
         self.conflicts_remaining = 0
-        self.patch_calls = 0
-        self.drifted_polls_after_patch = 0
+        self.put_calls = 0
+        self.drifted_polls_after_put = 0
         self._drifted_polls_remaining = 0
         self.valid_token = "tok-1"
         self.login_counter = 0
-        self.fail_next_patch_status: int | None = None
+        self.fail_next_put_status: int | None = None
 
     def view(self, *, consume_drift: bool = True) -> dict[str, Any]:
         synced = self._drifted_polls_remaining <= 0
@@ -49,22 +51,20 @@ class _FakeOps:
             self._drifted_polls_remaining -= 1
         return {
             "spec": {
+                "enabled": self.enabled,
                 "deny_out": list(self.deny_out),
                 "allow_out": list(self.allow_out),
                 "auto_allow_default_dns": True,
                 "auto_deny_node_local": self.auto_deny_node_local,
             },
             "revision": self.revision,
-            "spec_hash": f"sha256:r{self.revision}",
             "nodes": [
                 {
                     "node_id": "node-1",
                     "host_ip": self.node_host_ip,
                     "online": True,
                     "status": "synced" if synced else "drifted",
-                    "actual_hash": (
-                        f"sha256:r{self.revision}" if synced else "sha256:old"
-                    ),
+                    "applied_revision": self.revision if synced else max(0, self.revision - 1),
                     "last_error": "",
                 }
             ],
@@ -101,33 +101,37 @@ def _start_ops(state: _FakeOps):
                     return
                 self._send(200, state.view())
 
-        def do_PATCH(self) -> None:  # noqa: N802
+        def do_PUT(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             with state.lock:
                 if not self._authorized():
                     self._send(401, {"error": "expired"})
                     return
-                if state.fail_next_patch_status is not None:
-                    code = state.fail_next_patch_status
-                    state.fail_next_patch_status = None
+                if state.fail_next_put_status is not None:
+                    code = state.fail_next_put_status
+                    state.fail_next_put_status = None
                     self._send(code, {"error": "injected failure"})
                     return
                 if state.conflicts_remaining > 0:
                     state.conflicts_remaining -= 1
                     self._send(409, {"error": "conflict"})
                     return
-                state.patch_calls += 1
-                for item in payload.get("add_allow_out") or []:
-                    canon = _normalize_target(item)
-                    if canon and canon not in state.allow_out:
-                        state.allow_out.append(canon)
-                for item in payload.get("remove_allow_out") or []:
-                    canon = _normalize_target(item)
-                    state.allow_out = [x for x in state.allow_out if x != canon]
+                if payload.get("revision") is not None and payload["revision"] != state.revision:
+                    self._send(409, {"error": "revision mismatch"})
+                    return
+                state.put_calls += 1
+                if "enabled" in payload and payload["enabled"] is not None:
+                    state.enabled = bool(payload["enabled"])
+                if "allow_out" in payload and payload["allow_out"] is not None:
+                    state.allow_out = [
+                        canon
+                        for item in payload["allow_out"]
+                        if (canon := _normalize_target(item))
+                    ]
                 state.revision += 1
-                state._drifted_polls_remaining = state.drifted_polls_after_patch
-                self._send(200, {"view": state.view(consume_drift=False)})
+                state._drifted_polls_remaining = state.drifted_polls_after_put
+                self._send(200, state.view(consume_drift=False))
 
         def log_message(self, *_args: object) -> None:
             pass
@@ -156,8 +160,6 @@ def test_temporary_allow_adds_refcounts_and_preserves_preexisting(
         monkeypatch.setenv("CUBEOPS_URL", f"http://127.0.0.1:{srv.server_port}")
         monkeypatch.setenv("SDK_E2E_AUTO_EXEMPT_GLOBAL_EGRESS", "1")
 
-        # Nested contexts simulate two concurrent xdist workers leasing the same IP
-        # and port-scoped target spelled with/without /32 and uppercase protocol.
         with temporary_global_allow_out(
             ["10.0.0.1", "10.0.0.2", "10.1.2.3/32:443:TCP", "10.1.2.4/32:8080:TCP"],
             state_dir=tmp_path,
@@ -174,18 +176,16 @@ def test_temporary_allow_adds_refcounts_and_preserves_preexisting(
             ) as active2:
                 assert active2 is True
                 assert "10.1.2.4:8080:tcp" in state.allow_out
-            # Inner lease released, outer lease still active -> entries remain!
             assert "10.0.0.2/32" in state.allow_out
             assert "10.1.2.4:8080:tcp" in state.allow_out
 
-        # Outer lease released -> temporary entries removed, pre-existing preserved!
         assert sorted(state.allow_out) == ["10.0.0.1/32", "10.1.2.3:443:tcp"]
     finally:
         srv.shutdown()
         srv.server_close()
 
 
-def test_only_if_denied_exempts_deny_out_and_node_ip_but_skips_public(
+def test_only_if_denied_exempts_deny_out_and_node_ip_but_skips_public_and_disabled(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     state = _FakeOps(
@@ -198,15 +198,13 @@ def test_only_if_denied_exempts_deny_out_and_node_ip_but_skips_public(
         monkeypatch.setenv("CUBEOPS_URL", f"http://127.0.0.1:{srv.server_port}")
         monkeypatch.setenv("SDK_E2E_AUTO_EXEMPT_GLOBAL_EGRESS", "1")
 
-        # Public IP and hostname are not denied -> no PATCH, no revision bump.
         with temporary_global_allow_out(
             ["8.8.8.8", "example.com"], only_if_denied=True, state_dir=tmp_path
         ) as active:
             assert active is True
-            assert state.patch_calls == 0
+            assert state.put_calls == 0
             assert state.allow_out == []
 
-        # RFC 6890 port target + non-RFC6890 node IP are both denied -> exempted.
         with temporary_global_allow_out(
             ["172.19.0.1:12865:tcp", "9.135.152.214", "1.1.1.1:80:tcp"],
             only_if_denied=True,
@@ -218,6 +216,15 @@ def test_only_if_denied_exempts_deny_out_and_node_ip_but_skips_public(
                 "9.135.152.214/32",
             ]
         assert state.allow_out == []
+
+        # When policy is disabled (enabled=false), only_if_denied skips PUT.
+        state.enabled = False
+        before_puts = state.put_calls
+        with temporary_global_allow_out(
+            ["172.19.0.1:12865:tcp"], only_if_denied=True, state_dir=tmp_path
+        ) as active:
+            assert active is True
+            assert state.put_calls == before_puts
     finally:
         srv.shutdown()
         srv.server_close()
@@ -227,7 +234,7 @@ def test_temporary_allow_waits_for_convergence_on_reuse_and_teardown(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     state = _FakeOps()
-    state.drifted_polls_after_patch = 1
+    state.drifted_polls_after_put = 1
     srv = _start_ops(state)
     try:
         monkeypatch.setenv("CUBEOPS_URL", f"http://127.0.0.1:{srv.server_port}")
@@ -236,13 +243,10 @@ def test_temporary_allow_waits_for_convergence_on_reuse_and_teardown(
         with temporary_global_allow_out(["10.0.0.5"], state_dir=tmp_path) as active1:
             assert active1 is True
             assert state._drifted_polls_remaining == 0
-            # Simulate an in-flight convergence when a second worker reuses the lease:
-            # 1 drifted poll for the initial GET under lock + 1 for _wait_converged.
             state._drifted_polls_remaining = 2
             with temporary_global_allow_out(["10.0.0.5"], state_dir=tmp_path) as active2:
                 assert active2 is True
                 assert state._drifted_polls_remaining == 0
-        # Teardown remove_allow_out must also wait until nodes converge.
         assert state.allow_out == []
         assert state._drifted_polls_remaining == 0
     finally:
@@ -262,7 +266,6 @@ def test_temporary_allow_cleans_up_on_test_failure_and_expired_token(
         with pytest.raises(AssertionError, match="boom"):
             with temporary_global_allow_out(["10.0.0.7"], state_dir=tmp_path):
                 assert state.allow_out == ["10.0.0.7/32"]
-                # Simulate JWT expiring while a long test body runs.
                 state.valid_token = "rotated-expired"
                 raise AssertionError("boom")
 
@@ -305,7 +308,7 @@ def test_temporary_allow_cleans_up_if_interrupted_during_convergence(
         srv.server_close()
 
 
-def test_temporary_allow_failed_patch_does_not_leak_reused_lease_or_lock(
+def test_temporary_allow_failed_put_does_not_leak_reused_lease_or_lock(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     state = _FakeOps()
@@ -318,19 +321,16 @@ def test_temporary_allow_failed_patch_does_not_leak_reused_lease_or_lock(
             assert outer is True
             assert state.allow_out == ["10.0.0.11/32"]
 
-            # Inner call reuses 10.0.0.11 and tries to add 10.0.0.12, but PATCH fails.
-            state.fail_next_patch_status = 500
+            state.fail_next_put_status = 500
             with temporary_global_allow_out(
                 ["10.0.0.11", "10.0.0.12"], state_dir=tmp_path
             ) as inner:
                 assert inner is False
-                # Lock must already be released so another acquisition does not deadlock.
                 with temporary_global_allow_out(["10.0.0.13"], state_dir=tmp_path) as third:
                     assert third is True
                     assert "10.0.0.13/32" in state.allow_out
                 assert "10.0.0.13/32" not in state.allow_out
 
-        # Outer lease count was never inflated by failed inner call -> 10.0.0.11 removed.
         assert state.allow_out == []
     finally:
         srv.shutdown()

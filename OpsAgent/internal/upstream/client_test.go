@@ -75,7 +75,7 @@ func TestPullSpecBadJSON(t *testing.T) {
 }
 
 func TestPullGlobalEgressSpec(t *testing.T) {
-	body := `{"managed":true,"revision":4,"spec_hash":"abc123","spec":{"deny_out":["10.0.0.0/8"],"allow_out":["10.96.0.10:53:udp"],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`
+	body := `{"managed":true,"revision":4,"spec":{"enabled":true,"deny_out":["10.0.0.0/8"],"allow_out":["10.96.0.10:53:udp"],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/internal/v1/ops-agent/n1/config/global-egress" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
@@ -89,7 +89,7 @@ func TestPullGlobalEgressSpec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PullGlobalEgressSpec: %v", err)
 	}
-	if !resp.Managed || resp.Revision != 4 || resp.SpecHash != "abc123" || resp.Spec == nil || len(resp.Spec.DenyOut) != 1 {
+	if !resp.Managed || resp.Revision != 4 || resp.Spec == nil || !resp.Spec.Enabled || len(resp.Spec.DenyOut) != 1 {
 		t.Fatalf("unexpected response: %+v", resp)
 	}
 

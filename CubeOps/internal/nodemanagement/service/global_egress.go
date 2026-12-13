@@ -10,123 +10,84 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
-	"unicode"
 	"unicode/utf8"
-
-	"github.com/google/uuid"
 
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/logging"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/store"
+	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 )
 
 var (
-	ErrGlobalEgressValidation       = errors.New("global egress policy validation failed")
-	ErrGlobalEgressRevisionConflict = errors.New("cluster global egress policy modified concurrently; retry")
+	ErrGlobalEgressValidation       = errors.New("invalid global egress policy")
+	ErrGlobalEgressRevisionConflict = errors.New("global egress policy revision conflict")
 )
 
-func globalEgressReportFromReg(reg *store.NodeRegistration) *model.GlobalEgressReport {
-	if reg == nil {
-		return nil
-	}
-	if reg.GlobalEgressHash == "" && reg.GlobalEgressDenyCount == 0 && reg.GlobalEgressAllowCount == 0 && reg.GlobalEgressLastError == "" {
-		return nil
-	}
-	return &model.GlobalEgressReport{
-		SpecHash:   reg.GlobalEgressHash,
-		DenyCount:  reg.GlobalEgressDenyCount,
-		AllowCount: reg.GlobalEgressAllowCount,
-		LastError:  reg.GlobalEgressLastError,
-	}
-}
+const globalEgressCASRetries = 3
 
-func truncateString(s string, maxRunes int) string {
-	if utf8.RuneCountInString(s) <= maxRunes {
-		return s
-	}
-	return string([]rune(s)[:maxRunes])
-}
-
-func sanitizeStatusText(s string, maxRunes int) string {
-	cleaned := strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, s)
-	return truncateString(cleaned, maxRunes)
-}
-
-func (svc *NodeService) applyHeartbeatGlobalEgress(ctx context.Context, nodeID string, report *model.GlobalEgressReport, snap *model.NodeSnapshot) {
-	if report.IsZero() {
-		return
-	}
-	trimmedErr := sanitizeStatusText(report.LastError, 512)
-	if snap.GlobalEgress != nil &&
-		snap.GlobalEgress.SpecHash == report.SpecHash &&
-		snap.GlobalEgress.DenyCount == report.DenyCount &&
-		snap.GlobalEgress.AllowCount == report.AllowCount &&
-		snap.GlobalEgress.LastError == trimmedErr {
-		return
-	}
-	normalized := model.GlobalEgressReport{
-		SpecHash:   report.SpecHash,
-		DenyCount:  report.DenyCount,
-		AllowCount: report.AllowCount,
-		LastError:  trimmedErr,
-	}
-	if err := svc.store.UpdateGlobalEgressStatus(ctx, nodeID, normalized); err != nil {
-		logging.G(ctx).Warnf("nodemgmt: persist global egress status failed: node=%s: %v", nodeID, err)
-		return
-	}
-	snap.GlobalEgress = &normalized
-}
-
-func defaultGlobalEgressSpec() model.GlobalEgressSpec {
-	deny := append([]string(nil), model.DefaultGlobalDenyOutCIDRs...)
-	sort.Strings(deny)
-	return model.GlobalEgressSpec{
-		DenyOut:             deny,
-		AllowOut:            []string{},
-		AutoAllowDefaultDNS: true,
-		AutoDenyNodeLocal:   true,
-	}
-}
-
-func specFromGlobalEgressRow(row *store.ClusterGlobalEgressPolicy) (model.GlobalEgressSpec, error) {
-	var deny, allow []string
-	if err := json.Unmarshal([]byte(row.DenyOutJSON), &deny); err != nil {
-		return model.GlobalEgressSpec{}, fmt.Errorf("decode cluster global egress deny_out_json: %w", err)
-	}
-	if err := json.Unmarshal([]byte(row.AllowOutJSON), &allow); err != nil {
-		return model.GlobalEgressSpec{}, fmt.Errorf("decode cluster global egress allow_out_json: %w", err)
-	}
-	if deny == nil {
-		deny = []string{}
-	}
-	if allow == nil {
-		allow = []string{}
-	}
-	return model.GlobalEgressSpec{
-		DenyOut:             deny,
-		AllowOut:            allow,
-		AutoAllowDefaultDNS: row.AutoAllowDefaultDNS,
-		AutoDenyNodeLocal:   row.AutoDenyNodeLocal,
-		UpdatedAt:           row.UpdatedAt,
-	}, nil
-}
-
-// BootstrapClusterGlobalEgressPolicy seeds t_cube_cluster_global_egress_policy
-// on startup from install-time config. If an existing row has source="runtime",
-// upgrades NEVER overwrite it.
+// BootstrapClusterGlobalEgressPolicy ensures the singleton cluster global
+// egress policy row exists at CubeOps startup.
+//
+// Upgrade safety rules:
+//   - Fresh install (row missing): inserts the configured bootstrap policy
+//     (or RFC 6890 defaults if unconfigured) with source="bootstrap", revision=1.
+//   - Existing row with source="runtime": NEVER overwritten on restart/upgrade.
+//   - Existing row with source="bootstrap": updated only when the resolved
+//     bootstrap spec differs from the stored spec.
 func (svc *NodeService) BootstrapClusterGlobalEgressPolicy(ctx context.Context, cfg model.GlobalEgressBootstrapConfig) error {
-	spec := defaultGlobalEgressSpec()
+	spec := resolveBootstrapGlobalEgressSpec(cfg)
+	norm, err := model.NormalizeGlobalEgressSpec(spec)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrGlobalEgressValidation, err)
+	}
+	row, err := encodeGlobalEgressRow(norm, model.GlobalEgressSourceBootstrap, "bootstrap", 1)
+	if err != nil {
+		return err
+	}
+
+	existing, err := svc.store.GetClusterGlobalEgressPolicy(ctx)
+	if errors.Is(err, store.ErrNotFound) {
+		if createErr := svc.store.CreateClusterGlobalEgressPolicyIfAbsent(ctx, row); createErr != nil {
+			return fmt.Errorf("create cluster global egress policy: %w", createErr)
+		}
+		logging.G(ctx).Infof("nodemgmt: bootstrapped cluster global egress policy enabled=%v deny=%d allow=%d",
+			norm.Enabled, len(norm.DenyOut), len(norm.AllowOut))
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load cluster global egress policy: %w", err)
+	}
+	if existing.Source == model.GlobalEgressSourceRuntime {
+		return nil
+	}
+	existingSpec, err := decodeGlobalEgressRow(existing)
+	if err != nil {
+		return fmt.Errorf("decode existing bootstrap global egress policy: %w", err)
+	}
+	if globalegress.EqualSpec(existingSpec, norm) {
+		return nil
+	}
+	ok, err := svc.store.UpdateBootstrapClusterGlobalEgressPolicyIfRevision(ctx, row, existing.Revision)
+	if err != nil {
+		return fmt.Errorf("update bootstrap global egress policy: %w", err)
+	}
+	if ok {
+		logging.G(ctx).Infof("nodemgmt: updated bootstrap cluster global egress policy rev=%d enabled=%v deny=%d allow=%d",
+			existing.Revision+1, norm.Enabled, len(norm.DenyOut), len(norm.AllowOut))
+	}
+	return nil
+}
+
+func resolveBootstrapGlobalEgressSpec(cfg model.GlobalEgressBootstrapConfig) model.GlobalEgressSpec {
+	spec := model.DefaultGlobalEgressSpec()
+	if cfg.Enabled != nil {
+		spec.Enabled = *cfg.Enabled
+	}
 	if cfg.DenyOut != nil {
 		spec.DenyOut = append([]string(nil), (*cfg.DenyOut)...)
 	}
-	if len(cfg.AllowOut) > 0 {
+	if cfg.AllowOut != nil {
 		spec.AllowOut = append([]string(nil), cfg.AllowOut...)
 	}
 	if cfg.AutoAllowDefaultDNS != nil {
@@ -135,409 +96,307 @@ func (svc *NodeService) BootstrapClusterGlobalEgressPolicy(ctx context.Context, 
 	if cfg.AutoDenyNodeLocal != nil {
 		spec.AutoDenyNodeLocal = *cfg.AutoDenyNodeLocal
 	}
+	return spec
+}
 
-	norm, err := model.NormalizeGlobalEgressSpec(spec)
+func encodeGlobalEgressRow(spec model.GlobalEgressSpec, source, updatedBy string, revision int64) (*store.ClusterGlobalEgressPolicy, error) {
+	denyJSON, err := json.Marshal(spec.DenyOut)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrGlobalEgressValidation, err)
+		return nil, fmt.Errorf("marshal deny_out: %w", err)
 	}
-	hash := model.HashNormalizedGlobalEgressSpec(norm)
-
-	existing, err := svc.store.GetClusterGlobalEgressPolicy(ctx)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return fmt.Errorf("read cluster global egress policy: %w", err)
+	allowJSON, err := json.Marshal(spec.AllowOut)
+	if err != nil {
+		return nil, fmt.Errorf("marshal allow_out: %w", err)
 	}
-	if existing != nil {
-		if existing.Source == model.GlobalEgressSourceRuntime {
-			logging.G(ctx).Infof("nodemgmt-global-egress: preserving runtime-managed policy (revision=%d spec_hash=%s)", existing.Revision, existing.SpecHash)
-			return nil
-		}
-		if existing.SpecHash == hash {
-			return nil
-		}
-		nextRow := &store.ClusterGlobalEgressPolicy{
-			Scope:               store.ClusterGlobalEgressPolicyScope,
-			DenyOutJSON:         model.MustJSON(norm.DenyOut),
-			AllowOutJSON:        model.MustJSON(norm.AllowOut),
-			AutoAllowDefaultDNS: norm.AutoAllowDefaultDNS,
-			AutoDenyNodeLocal:   norm.AutoDenyNodeLocal,
-			SpecHash:            hash,
-			Source:              model.GlobalEgressSourceBootstrap,
-			UpdatedBy:           "bootstrap",
-		}
-		nextRow.UpdatedAt = time.Now().UTC()
-		updated, err := svc.store.UpdateBootstrapClusterGlobalEgressPolicyIfRevision(ctx, nextRow, existing.Revision)
-		if err != nil {
-			return fmt.Errorf("update bootstrap global egress policy: %w", err)
-		}
-		if !updated {
-			logging.G(ctx).Infof("nodemgmt-global-egress: bootstrap update skipped (concurrent update or switched to runtime at revision=%d)", existing.Revision)
-			return nil
-		}
-		logging.G(ctx).Infof("nodemgmt-global-egress: updated bootstrap policy revision=%d spec_hash=%s", existing.Revision+1, hash)
-		return nil
-	}
-
-	row := &store.ClusterGlobalEgressPolicy{
+	return &store.ClusterGlobalEgressPolicy{
 		Scope:               store.ClusterGlobalEgressPolicyScope,
-		DenyOutJSON:         model.MustJSON(norm.DenyOut),
-		AllowOutJSON:        model.MustJSON(norm.AllowOut),
-		AutoAllowDefaultDNS: norm.AutoAllowDefaultDNS,
-		AutoDenyNodeLocal:   norm.AutoDenyNodeLocal,
-		Revision:            1,
-		SpecHash:            hash,
-		Source:              model.GlobalEgressSourceBootstrap,
-		UpdatedBy:           "bootstrap",
-	}
-	if err := svc.store.CreateClusterGlobalEgressPolicyIfAbsent(ctx, row); err != nil {
-		return fmt.Errorf("seed cluster global egress policy: %w", err)
-	}
-	logging.G(ctx).Infof("nodemgmt-global-egress: seeded bootstrap policy revision=1 spec_hash=%s", hash)
-	return nil
+		Enabled:             spec.Enabled,
+		DenyOutJSON:         string(denyJSON),
+		AllowOutJSON:        string(allowJSON),
+		AutoAllowDefaultDNS: spec.AutoAllowDefaultDNS,
+		AutoDenyNodeLocal:   spec.AutoDenyNodeLocal,
+		Revision:            revision,
+		Source:              source,
+		UpdatedBy:           updatedBy,
+	}, nil
 }
 
-// GetGlobalEgressView returns the desired cluster global egress policy along
-// with per-node sync/drift status.
-func (svc *NodeService) GetGlobalEgressView(ctx context.Context) (*model.GlobalEgressView, error) {
+func decodeGlobalEgressRow(row *store.ClusterGlobalEgressPolicy) (model.GlobalEgressSpec, error) {
+	var denyOut, allowOut []string
+	if row.DenyOutJSON != "" {
+		if err := json.Unmarshal([]byte(row.DenyOutJSON), &denyOut); err != nil {
+			return model.GlobalEgressSpec{}, fmt.Errorf("unmarshal deny_out: %w", err)
+		}
+	}
+	if row.AllowOutJSON != "" {
+		if err := json.Unmarshal([]byte(row.AllowOutJSON), &allowOut); err != nil {
+			return model.GlobalEgressSpec{}, fmt.Errorf("unmarshal allow_out: %w", err)
+		}
+	}
+	if denyOut == nil {
+		denyOut = []string{}
+	}
+	if allowOut == nil {
+		allowOut = []string{}
+	}
+	return model.GlobalEgressSpec{
+		Enabled:             row.Enabled,
+		DenyOut:             denyOut,
+		AllowOut:            allowOut,
+		AutoAllowDefaultDNS: row.AutoAllowDefaultDNS,
+		AutoDenyNodeLocal:   row.AutoDenyNodeLocal,
+	}, nil
+}
+
+func (svc *NodeService) loadOrBootstrapGlobalEgressRow(ctx context.Context) (*store.ClusterGlobalEgressPolicy, model.GlobalEgressSpec, error) {
 	row, err := svc.store.GetClusterGlobalEgressPolicy(ctx)
-	if err != nil {
-		return nil, err
+	if errors.Is(err, store.ErrNotFound) {
+		if bErr := svc.BootstrapClusterGlobalEgressPolicy(ctx, model.GlobalEgressBootstrapConfig{}); bErr != nil {
+			return nil, model.GlobalEgressSpec{}, bErr
+		}
+		row, err = svc.store.GetClusterGlobalEgressPolicy(ctx)
 	}
-	return svc.buildGlobalEgressView(ctx, row)
+	if err != nil {
+		return nil, model.GlobalEgressSpec{}, err
+	}
+	spec, err := decodeGlobalEgressRow(row)
+	if err != nil {
+		return nil, model.GlobalEgressSpec{}, err
+	}
+	return row, spec, nil
 }
 
-func (svc *NodeService) buildGlobalEgressView(ctx context.Context, row *store.ClusterGlobalEgressPolicy) (*model.GlobalEgressView, error) {
-	spec, err := specFromGlobalEgressRow(row)
+// GetGlobalEgressView returns the cluster global egress policy together with
+// per-node convergence status.
+func (svc *NodeService) GetGlobalEgressView(ctx context.Context) (*model.GlobalEgressView, error) {
+	row, spec, err := svc.loadOrBootstrapGlobalEgressRow(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return svc.buildGlobalEgressView(ctx, row, spec)
+}
+
+func (svc *NodeService) buildGlobalEgressView(ctx context.Context, row *store.ClusterGlobalEgressPolicy, spec model.GlobalEgressSpec) (*model.GlobalEgressView, error) {
 	nodes, err := svc.ListNodes(ctx)
 	if err != nil {
 		return nil, err
 	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].NodeID < nodes[j].NodeID })
 
 	view := &model.GlobalEgressView{
 		Spec:      spec,
 		Revision:  row.Revision,
-		SpecHash:  row.SpecHash,
 		Source:    row.Source,
 		UpdatedBy: row.UpdatedBy,
 		UpdatedAt: row.UpdatedAt,
 		Nodes:     make([]model.GlobalEgressNodeStatus, 0, len(nodes)),
 	}
-
 	for _, n := range nodes {
 		st := model.GlobalEgressNodeStatus{
 			NodeID: n.NodeID,
 			HostIP: n.HostIP,
-			Online: n.Healthy,
 			Status: "unknown",
 		}
-		if n.GlobalEgress != nil {
-			st.ActualHash = n.GlobalEgress.SpecHash
+		if n.GlobalEgress != nil && !n.GlobalEgress.IsZero() {
+			st.AppliedRevision = n.GlobalEgress.AppliedRevision
 			st.DenyCount = n.GlobalEgress.DenyCount
 			st.AllowCount = n.GlobalEgress.AllowCount
 			st.LastError = n.GlobalEgress.LastError
 			switch {
-			case st.ActualHash == "":
-				st.Status = "unknown"
-			case st.ActualHash == row.SpecHash && st.LastError == "":
+			case st.LastError == "" && st.AppliedRevision == row.Revision:
 				st.Status = "synced"
+				view.SyncedCount++
 			default:
 				st.Status = "drifted"
+				view.DriftedCount++
 			}
-		}
-		switch st.Status {
-		case "synced":
-			view.SyncedCount++
-		case "drifted":
-			view.DriftedCount++
-		default:
+		} else {
 			view.UnknownCount++
 		}
 		view.Nodes = append(view.Nodes, st)
 	}
-	sort.Slice(view.Nodes, func(i, j int) bool { return view.Nodes[i].NodeID < view.Nodes[j].NodeID })
 	return view, nil
 }
 
-// ReplaceGlobalEgressPolicy atomically replaces the cluster policy, marks
-// source="runtime", records audit history, and fans out to ops-agent instances.
-func (svc *NodeService) ReplaceGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
-	currentRow, err := svc.store.GetClusterGlobalEgressPolicy(ctx)
-	if err != nil {
-		return nil, nil, err
+// ReplaceGlobalEgressPolicy replaces the cluster global egress policy via PUT.
+// Nil pointer fields preserve the current stored value. When req.Revision is
+// provided, optimistic concurrency control rejects stale writes with
+// ErrGlobalEgressRevisionConflict (HTTP 409).
+func (svc *NodeService) ReplaceGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressView, error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: empty request", ErrGlobalEgressValidation)
 	}
-	currentSpec, err := specFromGlobalEgressRow(currentRow)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	denyOut := append([]string(nil), currentSpec.DenyOut...)
-	if req.DenyOut != nil {
-		denyOut = append([]string(nil), (*req.DenyOut)...)
-	}
-	allowOut := append([]string(nil), currentSpec.AllowOut...)
-	if req.AllowOut != nil {
-		allowOut = append([]string(nil), (*req.AllowOut)...)
-	}
-	next := model.GlobalEgressSpec{
-		DenyOut:             denyOut,
-		AllowOut:            allowOut,
-		AutoAllowDefaultDNS: currentSpec.AutoAllowDefaultDNS,
-		AutoDenyNodeLocal:   currentSpec.AutoDenyNodeLocal,
-	}
-	if req.AutoAllowDefaultDNS != nil {
-		next.AutoAllowDefaultDNS = *req.AutoAllowDefaultDNS
-	}
-	if req.AutoDenyNodeLocal != nil {
-		next.AutoDenyNodeLocal = *req.AutoDenyNodeLocal
-	}
-	return svc.saveAndFanOutGlobalEgress(ctx, currentRow, next, model.OpSetGlobalEgress, operator)
-}
-
-// PatchGlobalEgressPolicy applies incremental add/remove edits to the cluster
-// global egress policy.
-func (svc *NodeService) PatchGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressPatchRequest, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
-	if len(req.AddDenyOut) > model.MaxGlobalEgressPolicyEntries ||
-		len(req.RemoveDenyOut) > model.MaxGlobalEgressPolicyEntries ||
-		len(req.AddAllowOut) > model.MaxGlobalEgressPolicyEntries ||
-		len(req.RemoveAllowOut) > model.MaxGlobalEgressPolicyEntries {
-		return nil, nil, fmt.Errorf("%w: patch list exceeds max entries (%d)", ErrGlobalEgressValidation, model.MaxGlobalEgressPolicyEntries)
-	}
-	currentRow, err := svc.store.GetClusterGlobalEgressPolicy(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	cur, err := specFromGlobalEgressRow(currentRow)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	denySet := make(map[string]struct{}, len(cur.DenyOut)+len(req.AddDenyOut))
-	for _, item := range cur.DenyOut {
-		denySet[item] = struct{}{}
-	}
-	for _, raw := range req.AddDenyOut {
-		c, err := model.ValidateGlobalDenyTarget(raw)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: add_deny_out %q: %v", ErrGlobalEgressValidation, raw, err)
+	return svc.mutateGlobalEgressPolicy(ctx, req.Revision, operator, func(current model.GlobalEgressSpec) (model.GlobalEgressSpec, error) {
+		next := current
+		if req.Enabled != nil {
+			next.Enabled = *req.Enabled
 		}
-		denySet[c] = struct{}{}
-	}
-	for _, raw := range req.RemoveDenyOut {
-		c, err := model.ValidateGlobalDenyTarget(raw)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: remove_deny_out %q: %v", ErrGlobalEgressValidation, raw, err)
+		if req.DenyOut != nil {
+			next.DenyOut = append([]string(nil), (*req.DenyOut)...)
 		}
-		delete(denySet, c)
-	}
-
-	allowSet := make(map[string]struct{}, len(cur.AllowOut)+len(req.AddAllowOut))
-	for _, item := range cur.AllowOut {
-		allowSet[item] = struct{}{}
-	}
-	for _, raw := range req.AddAllowOut {
-		c, err := model.ValidateGlobalAllowTarget(raw)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: add_allow_out %q: %v", ErrGlobalEgressValidation, raw, err)
+		if req.AllowOut != nil {
+			next.AllowOut = append([]string(nil), (*req.AllowOut)...)
 		}
-		allowSet[c] = struct{}{}
-	}
-	for _, raw := range req.RemoveAllowOut {
-		c, err := model.ValidateGlobalAllowTarget(raw)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: remove_allow_out %q: %v", ErrGlobalEgressValidation, raw, err)
+		if req.AutoAllowDefaultDNS != nil {
+			next.AutoAllowDefaultDNS = *req.AutoAllowDefaultDNS
 		}
-		delete(allowSet, c)
-	}
-
-	next := model.GlobalEgressSpec{
-		DenyOut:             mapKeysSorted(denySet),
-		AllowOut:            mapKeysSorted(allowSet),
-		AutoAllowDefaultDNS: cur.AutoAllowDefaultDNS,
-		AutoDenyNodeLocal:   cur.AutoDenyNodeLocal,
-	}
-	if req.AutoAllowDefaultDNS != nil {
-		next.AutoAllowDefaultDNS = *req.AutoAllowDefaultDNS
-	}
-	if req.AutoDenyNodeLocal != nil {
-		next.AutoDenyNodeLocal = *req.AutoDenyNodeLocal
-	}
-	return svc.saveAndFanOutGlobalEgress(ctx, currentRow, next, model.OpSetGlobalEgress, operator)
-}
-
-// ResetGlobalEgressPolicy restores the built-in RFC 6890 defaults (with empty
-// allow_out and both auto flags true), preserving source="runtime".
-func (svc *NodeService) ResetGlobalEgressPolicy(ctx context.Context, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
-	currentRow, err := svc.store.GetClusterGlobalEgressPolicy(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	return svc.saveAndFanOutGlobalEgress(ctx, currentRow, defaultGlobalEgressSpec(), model.OpResetGlobalEgress, operator)
-}
-
-func (svc *NodeService) saveAndFanOutGlobalEgress(ctx context.Context, currentRow *store.ClusterGlobalEgressPolicy, next model.GlobalEgressSpec, opType, operator string) (*model.GlobalEgressView, *model.GlobalEgressPropagation, error) {
-	norm, err := model.NormalizeGlobalEgressSpec(next)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrGlobalEgressValidation, err)
-	}
-	now := time.Now().UTC()
-	norm.UpdatedAt = now
-	hash := model.HashNormalizedGlobalEgressSpec(norm)
-
-	row := &store.ClusterGlobalEgressPolicy{
-		Scope:               store.ClusterGlobalEgressPolicyScope,
-		DenyOutJSON:         model.MustJSON(norm.DenyOut),
-		AllowOutJSON:        model.MustJSON(norm.AllowOut),
-		AutoAllowDefaultDNS: norm.AutoAllowDefaultDNS,
-		AutoDenyNodeLocal:   norm.AutoDenyNodeLocal,
-		Revision:            currentRow.Revision + 1,
-		SpecHash:            hash,
-		Source:              model.GlobalEgressSourceRuntime,
-		UpdatedBy:           operator,
-	}
-	row.UpdatedAt = now
-
-	updated, err := svc.store.UpdateClusterGlobalEgressPolicyIfRevision(ctx, row, currentRow.Revision)
-	if err != nil {
-		return nil, nil, fmt.Errorf("persist cluster global egress policy: %w", err)
-	}
-	if !updated {
-		return nil, nil, ErrGlobalEgressRevisionConflict
-	}
-
-	prop := svc.fanOutGlobalEgress(ctx, row, &norm)
-
-	detail := model.MustJSON(map[string]any{
-		"revision":               row.Revision,
-		"spec_hash":              row.SpecHash,
-		"deny_out":               norm.DenyOut,
-		"allow_out":              norm.AllowOut,
-		"auto_allow_default_dns": norm.AutoAllowDefaultDNS,
-		"auto_deny_node_local":   norm.AutoDenyNodeLocal,
-		"propagation":            prop,
+		if req.AutoDenyNodeLocal != nil {
+			next.AutoDenyNodeLocal = *req.AutoDenyNodeLocal
+		}
+		return next, nil
 	})
-	auditCtx := context.WithoutCancel(ctx)
-	if err := svc.store.CreateOperation(auditCtx, &store.NodeOperation{
-		NodeID:    model.ClusterGlobalEgressAuditNodeID,
-		Type:      opType,
-		Operator:  operator,
-		Detail:    detail,
-		CreatedAt: now,
-	}); err != nil {
-		logging.G(auditCtx).Warnf("nodemgmt-global-egress: audit write failed: %v", err)
-	}
-
-	view, err := svc.buildGlobalEgressView(ctx, row)
-	if err != nil {
-		return nil, prop, err
-	}
-	return view, prop, nil
 }
 
-func (svc *NodeService) fanOutGlobalEgress(ctx context.Context, row *store.ClusterGlobalEgressPolicy, spec *model.GlobalEgressSpec) *model.GlobalEgressPropagation {
-	prop := &model.GlobalEgressPropagation{}
-	regs, err := svc.store.ListRegistrations(ctx)
-	if err != nil {
-		logging.G(ctx).Warnf("nodemgmt-global-egress: list registrations for fan-out failed: %v", err)
-		return prop
-	}
-	prop.Total = len(regs)
-	if svc.opsAgentPusher == nil {
-		prop.Skipped = len(regs)
-		return prop
+func (svc *NodeService) mutateGlobalEgressPolicy(
+	ctx context.Context,
+	clientExpectedRev *int64,
+	operator string,
+	transform func(current model.GlobalEgressSpec) (model.GlobalEgressSpec, error),
+) (*model.GlobalEgressView, error) {
+	if operator == "" {
+		operator = "cli"
 	}
 
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 16)
-	for _, r := range regs {
-		reg := r
-		if reg.HostIP == "" {
-			mu.Lock()
-			prop.Skipped++
-			mu.Unlock()
+	// When the caller supplies an explicit revision for optimistic concurrency
+	// control, attempt at most once so a concurrent write immediately returns
+	// 409 Conflict instead of silently overwriting it on retry.
+	maxAttempts := globalEgressCASRetries
+	if clientExpectedRev != nil {
+		maxAttempts = 1
+	}
+
+	var updatedRow *store.ClusterGlobalEgressPolicy
+	var updatedSpec model.GlobalEgressSpec
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		currentRow, currentSpec, err := svc.loadOrBootstrapGlobalEgressRow(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if clientExpectedRev != nil && currentRow.Revision != *clientExpectedRev {
+			return nil, fmt.Errorf("%w: expected revision %d, current revision is %d",
+				ErrGlobalEgressRevisionConflict, *clientExpectedRev, currentRow.Revision)
+		}
+		candidate, err := transform(currentSpec)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrGlobalEgressValidation, err)
+		}
+		norm, err := model.NormalizeGlobalEgressSpec(candidate)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrGlobalEgressValidation, err)
+		}
+		nextRow, err := encodeGlobalEgressRow(norm, model.GlobalEgressSourceRuntime, operator, currentRow.Revision+1)
+		if err != nil {
+			return nil, err
+		}
+		now := time.Now().UTC()
+		nextRow.UpdatedAt = now
+		ok, err := svc.store.UpdateClusterGlobalEgressPolicyIfRevision(ctx, nextRow, currentRow.Revision)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			if clientExpectedRev != nil {
+				return nil, fmt.Errorf("%w: expected revision %d, policy was modified concurrently",
+					ErrGlobalEgressRevisionConflict, *clientExpectedRev)
+			}
 			continue
 		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			pushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			req := model.OpsAgentGlobalEgressPushRequest{
-				RequestID: uuid.NewString(),
-				Revision:  row.Revision,
-				SpecHash:  row.SpecHash,
-				Spec:      spec,
-			}
-			applied, pushErr := svc.opsAgentPusher.PushGlobalEgress(pushCtx, reg.HostIP, req)
-			mu.Lock()
-			defer mu.Unlock()
-			if pushErr != nil || !applied {
-				prop.Failed++
-				logging.G(pushCtx).Warnf("nodemgmt-global-egress: push failed (pull reconcile will converge): node=%s ip=%s applied=%v err=%v",
-					reg.NodeID, reg.HostIP, applied, pushErr)
-				return
-			}
-			prop.Pushed++
-		}()
+		updatedRow = nextRow
+		updatedSpec = norm
+		break
 	}
-	wg.Wait()
-	return prop
+	if updatedRow == nil {
+		return nil, ErrGlobalEgressRevisionConflict
+	}
+
+	auditPayload, _ := json.Marshal(struct {
+		Revision int64                  `json:"revision"`
+		Spec     model.GlobalEgressSpec `json:"spec"`
+	}{
+		Revision: updatedRow.Revision,
+		Spec:     updatedSpec,
+	})
+	if err := svc.store.CreateOperation(ctx, &store.NodeOperation{
+		NodeID:    model.ClusterGlobalEgressAuditNodeID,
+		Type:      model.OpSetGlobalEgress,
+		Operator:  operator,
+		Detail:    string(auditPayload),
+		CreatedAt: updatedRow.UpdatedAt,
+	}); err != nil {
+		logging.G(ctx).Warnf("nodemgmt: audit global egress write failed: %v", err)
+	}
+
+	return svc.buildGlobalEgressView(ctx, updatedRow, updatedSpec)
 }
 
-// GetOpsAgentGlobalEgressSpec serves the ops-agent pull reconcile endpoint.
-func (svc *NodeService) GetOpsAgentGlobalEgressSpec(ctx context.Context, _ string) (*model.OpsAgentGlobalEgressSpecResponse, error) {
-	row, err := svc.store.GetClusterGlobalEgressPolicy(ctx)
-	if err != nil {
+// GetOpsAgentGlobalEgressSpec serves the ops-agent pull endpoint.
+func (svc *NodeService) GetOpsAgentGlobalEgressSpec(ctx context.Context, nodeID string) (*model.OpsAgentGlobalEgressSpecResponse, error) {
+	if _, err := svc.store.GetRegistration(ctx, nodeID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return &model.OpsAgentGlobalEgressSpecResponse{Managed: false}, nil
+			return nil, ErrNodeNotFound
 		}
 		return nil, err
 	}
-	spec, err := specFromGlobalEgressRow(row)
+	row, err := svc.store.GetClusterGlobalEgressPolicy(ctx)
+	if errors.Is(err, store.ErrNotFound) {
+		return &model.OpsAgentGlobalEgressSpecResponse{Managed: false}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	spec, err := decodeGlobalEgressRow(row)
 	if err != nil {
 		return nil, err
 	}
 	return &model.OpsAgentGlobalEgressSpecResponse{
 		Managed:  true,
 		Revision: row.Revision,
-		SpecHash: row.SpecHash,
 		Spec:     &spec,
 	}, nil
 }
 
-// ListGlobalEgressHistory returns recent cluster global egress policy audit entries.
-func (svc *NodeService) ListGlobalEgressHistory(ctx context.Context, limit int) ([]model.GlobalEgressHistoryEntry, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 50
+// applyHeartbeatGlobalEgress persists a heartbeat-reported global egress status
+// change using diff-then-write so steady-state heartbeats do not write to DB.
+func (svc *NodeService) applyHeartbeatGlobalEgress(ctx context.Context, nodeID string, report *model.GlobalEgressReport, snap *model.NodeSnapshot) {
+	if report == nil || report.IsZero() {
+		return
 	}
-	ops, err := svc.store.ListOperationsByTypes(ctx, model.ClusterGlobalEgressAuditNodeID, []string{
-		model.OpSetGlobalEgress,
-		model.OpResetGlobalEgress,
-	}, limit)
-	if err != nil {
-		return nil, err
+	cleaned := *report
+	cleaned.LastError = sanitizeStatusText(cleaned.LastError, 512)
+	if snap.GlobalEgress != nil &&
+		snap.GlobalEgress.AppliedRevision == cleaned.AppliedRevision &&
+		snap.GlobalEgress.DenyCount == cleaned.DenyCount &&
+		snap.GlobalEgress.AllowCount == cleaned.AllowCount &&
+		snap.GlobalEgress.LastError == cleaned.LastError {
+		return
 	}
-	out := make([]model.GlobalEgressHistoryEntry, 0, len(ops))
-	for _, op := range ops {
-		out = append(out, model.GlobalEgressHistoryEntry{
-			Type:      op.Type,
-			Operator:  op.Operator,
-			Detail:    op.Detail,
-			CreatedAt: op.CreatedAt,
-		})
+	if err := svc.store.UpdateGlobalEgressStatus(ctx, nodeID, cleaned); err != nil {
+		logging.G(ctx).Warnf("nodemgmt: persist global egress status failed: node=%s: %v", nodeID, err)
 	}
-	return out, nil
+	cp := cleaned
+	snap.GlobalEgress = &cp
 }
 
-func mapKeysSorted(m map[string]struct{}) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
+func globalEgressReportFromReg(reg *store.NodeRegistration) *model.GlobalEgressReport {
+	if reg == nil {
+		return nil
 	}
-	sort.Strings(out)
-	return out
+	if reg.GlobalEgressRevision == 0 && reg.GlobalEgressDenyCount == 0 && reg.GlobalEgressAllowCount == 0 && reg.GlobalEgressLastError == "" {
+		return nil
+	}
+	return &model.GlobalEgressReport{
+		AppliedRevision: reg.GlobalEgressRevision,
+		DenyCount:       reg.GlobalEgressDenyCount,
+		AllowCount:      reg.GlobalEgressAllowCount,
+		LastError:       reg.GlobalEgressLastError,
+	}
+}
+
+func sanitizeStatusText(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	return string([]rune(s)[:maxRunes])
 }

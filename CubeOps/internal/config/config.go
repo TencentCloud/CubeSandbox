@@ -106,6 +106,7 @@ type Config struct {
 // BootstrapGlobalEgressConfig holds install-time defaults for the cluster
 // global egress policy.
 type BootstrapGlobalEgressConfig struct {
+	Enabled             *bool     `yaml:"enabled"`
 	DenyOut             *[]string `yaml:"deny_out"`
 	AllowOut            []string  `yaml:"allow_out"`
 	AutoAllowDefaultDNS *bool     `yaml:"auto_allow_default_dns"`
@@ -672,6 +673,11 @@ func overrideFromEnv(cfg *Config) error {
 				return fmt.Errorf("default_paused_release_ratio (CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO): invalid float %q: %w", trimmed, err)
 			}
 			cfg.DefaultPausedReleaseRatio = &v
+		}
+	}
+	if v := os.Getenv("CUBE_OPS_GLOBAL_EGRESS_ENABLED"); v != "" {
+		if p := parseEnvBool(v); p != nil {
+			cfg.GlobalEgressPolicy.Enabled = p
 		}
 	}
 	if raw, ok := os.LookupEnv("CUBE_OPS_GLOBAL_EGRESS_DENY_OUT"); ok {

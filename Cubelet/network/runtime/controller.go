@@ -93,13 +93,18 @@ type NetworkController struct {
 	// CubeEgressAdminURL is empty (dev / test setups). The push and
 	// delete sites tolerate nil; the dump endpoint exposes the current
 	// state regardless of whether an adapter is configured.
-	cubeEgressAdapter   CubeEgressAdapter
-	legacyStateDir      string
-	nodeLocalDenyCIDRs  []string
-	globalEgressSyncMu  sync.Mutex
-	operatorAllowMu     sync.RWMutex
-	operatorAllowOut    []string
-	operatorAllowSynced bool
+	cubeEgressAdapter         CubeEgressAdapter
+	legacyStateDir            string
+	nodeLocalDenyCIDRs        []string
+	globalEgressSyncMu        sync.Mutex
+	globalEgressLastSynced    bool
+	globalEgressLastFailed    bool
+	globalEgressLastRevision  int64
+	globalEgressLastOpts      cubevs.GlobalEgressPolicyOptions
+	globalEgressWatchInterval time.Duration
+	operatorAllowMu           sync.RWMutex
+	operatorAllowOut          []string
+	operatorAllowSynced       bool
 }
 
 // mustNewTapPool is used only for default dependency construction. A failure
@@ -188,13 +193,14 @@ func NewNetworkController(cfg Config) (NetworkRuntime, error) {
 	}
 	// Register the config watcher before the initial sync so no hotswap event
 	// arriving between startup config load and watcher registration is lost.
-	// SyncGlobalEgressPolicyFromConfig serializes concurrent calls.
+	// SyncGlobalEgressPolicy serializes concurrent calls.
 	cubeletconfig.AppendConfigWatcher(&globalEgressConfigWatcher{controller: controller})
 	// Fail closed: populate global_allow_out and global_deny_out before
 	// recovering or admitting any sandbox.
-	if err := controller.SyncGlobalEgressPolicyFromConfig(cubeletconfig.GetConfig()); err != nil {
+	if err := controller.SyncGlobalEgressPolicy(cubeletconfig.GetConfig()); err != nil {
 		return nil, fmt.Errorf("sync global egress policy failed: %w", err)
 	}
+	controller.startGlobalEgressPolicyWatcher(context.Background())
 	if err := controller.startControllerRuntime(); err != nil {
 		return nil, err
 	}

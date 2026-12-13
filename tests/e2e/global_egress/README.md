@@ -5,9 +5,9 @@ End-to-end tests for the platform global egress policy across CubeOps API, `cube
 ## Test Files
 
 - `test_framework.py` — Local unit tests for the test client (no cluster required).
-- `test_policy_api.py` — CubeOps API CRUD, validation, reset, audit history, and concurrent updates.
-- `test_cli.py` — `cubeopscli cluster global-egress` subcommands and safety guards.
-- `test_dataplane.py` — Live sandbox traffic checks (global deny precedence, hot-reload exemptions, active TCP revocation, default DNS).
+- `test_policy_api.py` — CubeOps GET/PUT API, `enabled` toggle, validation, optimistic revision CAS (`409`), and pull-based convergence.
+- `test_cli.py` — `cubeopscli cluster global-egress get|set` subcommands and safety guards.
+- `test_dataplane.py` — Live sandbox traffic checks (global deny precedence, hot-reload exemptions, `enabled=false` map clearing, active TCP revocation, default DNS).
 
 ## Requirements
 

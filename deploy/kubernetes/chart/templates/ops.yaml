@@ -53,6 +53,10 @@ spec:
             - name: CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
               value: {{ include "cube.opsDefaultPausedReleaseRatio" . | quote }}
             {{- $gep := dig "network" "globalEgressPolicy" dict (.Values.cubeNode | default dict) }}
+            {{- if not (kindIs "invalid" $gep.enabled) }}
+            - name: CUBE_OPS_GLOBAL_EGRESS_ENABLED
+              value: {{ include "cube.boolEnvDefaultTrue" $gep.enabled | quote }}
+            {{- end }}
             {{- if not (kindIs "invalid" $gep.denyOut) }}
             - name: CUBE_OPS_GLOBAL_EGRESS_DENY_OUT
               value: {{ if eq (len $gep.denyOut) 0 }}"[]"{{ else }}{{ join "," $gep.denyOut | quote }}{{ end }}

@@ -31,7 +31,7 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -124,15 +124,19 @@ def _target_network(canonical: str) -> ipaddress.IPv4Network | None:
 def _is_denied_by_view(canonical: str, view: dict[str, Any]) -> bool:
     """Report whether ``canonical`` overlaps the cluster's active deny rules.
 
-    Checks both ``spec.deny_out`` CIDRs and (when ``auto_deny_node_local`` is
-    enabled) each registered node's ``host_ip``, since node-local IPs may be
-    non-RFC6890 addresses.
+    Returns ``False`` immediately when global egress enforcement is disabled
+    (``spec.enabled == False``). Otherwise checks both ``spec.deny_out`` CIDRs
+    and (when ``auto_deny_node_local`` is enabled) each registered node's
+    ``host_ip``.
     """
+    spec = view.get("spec") or {}
+    if not spec.get("enabled", True):
+        return False
+
     target_net = _target_network(canonical)
     if target_net is None:
         return False
 
-    spec = view.get("spec") or {}
     for cidr in spec.get("deny_out") or []:
         try:
             if target_net.overlaps(ipaddress.IPv4Network(str(cidr), strict=False)):
@@ -193,20 +197,61 @@ def _login(base_url: str, timeout: float = 10.0) -> str | None:
     return payload.get("accessToken") or None
 
 
-def _patch_with_retry(
+def _get_view_with_auth(
+    base_url: str, token: str
+) -> tuple[dict[str, Any] | None, str]:
+    url = f"{base_url}{_POLICY_PATH}"
+    active_token = token
+    for attempt in range(2):
+        try:
+            _, payload = _http_json("GET", url, token=active_token)
+            return (payload if isinstance(payload, dict) else None), active_token
+        except HTTPError as exc:
+            if exc.code == 401 and attempt == 0:
+                refreshed = _login(base_url)
+                if refreshed:
+                    active_token = refreshed
+                    continue
+            return None, active_token
+        except (URLError, OSError, ValueError):
+            return None, active_token
+    return None, active_token
+
+
+def _put_allow_out_with_retry(
     base_url: str,
     token: str,
-    body: dict[str, Any],
+    mutate_allow: Callable[[list[str]], list[str]],
     *,
+    initial_view: dict[str, Any] | None = None,
     retries: int = 6,
-) -> dict[str, Any] | None:
-    url = f"{base_url}{_POLICY_PATH}?operator=sdk-e2e"
+) -> tuple[dict[str, Any] | None, str]:
+    """Read-modify-write ``allow_out`` via GET -> PUT(revision) with 409 retry."""
+    put_url = f"{base_url}{_POLICY_PATH}?operator=sdk-e2e"
     active_token = token
     reauthenticated = False
+    view = initial_view
+
     for attempt in range(retries):
+        if view is None:
+            view, active_token = _get_view_with_auth(base_url, active_token)
+            if view is None:
+                return None, active_token
+
+        spec = view.get("spec") or {}
+        current_allow = [
+            c
+            for raw_item in (spec.get("allow_out") or [])
+            if (c := _normalize_target(str(raw_item)))
+        ]
+        next_allow = mutate_allow(list(current_allow))
+        body: dict[str, Any] = {
+            "revision": view.get("revision"),
+            "allow_out": next_allow,
+        }
         try:
-            _, payload = _http_json("PATCH", url, body, token=active_token)
-            return payload or {}
+            _, payload = _http_json("PUT", put_url, body, token=active_token)
+            return (payload if isinstance(payload, dict) else {}), active_token
         except HTTPError as exc:
             if exc.code == 401 and not reauthenticated:
                 refreshed = _login(base_url)
@@ -215,20 +260,21 @@ def _patch_with_retry(
                     reauthenticated = True
                     continue
             if exc.code == 409 and attempt + 1 < retries:
+                view = None  # re-read latest revision before retrying
                 time.sleep(0.2 * (attempt + 1))
                 continue
-            return None
+            return None, active_token
         except (URLError, OSError, ValueError):
-            return None
-    return None
+            return None, active_token
+    return None, active_token
 
 
 def _wait_converged(
     base_url: str,
     token: str,
-    expected_hash: str,
+    expected_revision: int,
     *,
-    timeout: float = 30.0,
+    timeout: float = 45.0,
 ) -> None:
     deadline = time.monotonic() + timeout
     url = f"{base_url}{_POLICY_PATH}"
@@ -253,7 +299,7 @@ def _wait_converged(
         online = [n for n in nodes if n.get("online", True)]
         if online and all(
             n.get("status") == "synced"
-            and (not expected_hash or n.get("actual_hash") == expected_hash)
+            and int(n.get("applied_revision") or 0) >= expected_revision
             and not (n.get("last_error") or "")
             for n in online
         ):
@@ -304,7 +350,7 @@ def temporary_global_allow_out(
     *,
     only_if_denied: bool = False,
     state_dir: Path | None = None,
-    converge_timeout: float = 30.0,
+    converge_timeout: float = 45.0,
 ) -> Iterator[bool]:
     """Ensure ``targets`` are exempted in platform ``global_allow_out`` for this block.
 
@@ -330,15 +376,12 @@ def temporary_global_allow_out(
 
     lease_dir = state_dir or _STATE_DIR
     leased_by_us: list[str] = []
-    expected_hash = ""
+    expected_revision = 0
     setup_ok = True
 
     with _lease_lock(lease_dir) as leases_path:
         leases = _read_leases(leases_path)
-        try:
-            _, view = _http_json("GET", f"{base_url}{_POLICY_PATH}", token=token)
-        except (HTTPError, URLError, OSError, ValueError):
-            view = None
+        view, token = _get_view_with_auth(base_url, token)
         if not isinstance(view, dict):
             setup_ok = False
         else:
@@ -363,16 +406,23 @@ def temporary_global_allow_out(
                 # pre-configured by the operator; do not take ownership or remove it.
 
             if to_add:
-                patched = _patch_with_retry(base_url, token, {"add_allow_out": to_add})
-                if patched is None:
+                def _add(cur: list[str]) -> list[str]:
+                    merged = list(cur)
+                    for item in to_add:
+                        if item not in merged:
+                            merged.append(item)
+                    return merged
+
+                updated, token = _put_allow_out_with_retry(
+                    base_url, token, _add, initial_view=view
+                )
+                if updated is None:
                     setup_ok = False
                 else:
-                    expected_hash = (
-                        (patched.get("view") or patched).get("spec_hash")
-                    ) or ""
+                    expected_revision = int(updated.get("revision") or 0)
             elif reused:
                 # Another worker may still be waiting for this revision to converge.
-                expected_hash = str(view.get("spec_hash") or "")
+                expected_revision = int(view.get("revision") or 0)
 
             if setup_ok:
                 for entry in reused:
@@ -388,13 +438,15 @@ def temporary_global_allow_out(
         return
 
     try:
-        if expected_hash:
-            _wait_converged(base_url, token, expected_hash, timeout=converge_timeout)
+        if expected_revision > 0:
+            _wait_converged(
+                base_url, token, expected_revision, timeout=converge_timeout
+            )
         yield True
     finally:
         if leased_by_us:
             to_remove: list[str] = []
-            removed_hash = ""
+            removed_revision = 0
             with _lease_lock(lease_dir) as leases_path:
                 leases = _read_leases(leases_path)
                 for entry in leased_by_us:
@@ -405,15 +457,18 @@ def temporary_global_allow_out(
                     else:
                         leases[entry] = remaining
                 if to_remove:
-                    patched = _patch_with_retry(
-                        base_url, token, {"remove_allow_out": to_remove}
+                    remove_set = set(to_remove)
+
+                    def _remove(cur: list[str]) -> list[str]:
+                        return [x for x in cur if x not in remove_set]
+
+                    updated, token = _put_allow_out_with_retry(
+                        base_url, token, _remove
                     )
-                    if patched is not None:
-                        removed_hash = (
-                            (patched.get("view") or patched).get("spec_hash")
-                        ) or ""
+                    if updated is not None:
+                        removed_revision = int(updated.get("revision") or 0)
                 _write_leases(leases_path, leases)
-            if removed_hash:
+            if removed_revision > 0:
                 _wait_converged(
-                    base_url, token, removed_hash, timeout=converge_timeout
+                    base_url, token, removed_revision, timeout=converge_timeout
                 )
