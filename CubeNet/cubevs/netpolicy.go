@@ -310,19 +310,9 @@ func gcStaleOuterKeys(mapName string, keep map[uint32]struct{}, stillPresent fun
 	}
 	defer outer.Close()
 
-	var (
-		ifindex uint32
-		value   uint32
-		stale   []uint32
-	)
-	iter := outer.Iterate()
-	for iter.Next(&ifindex, &value) {
-		if _, ok := keep[ifindex]; !ok {
-			stale = append(stale, ifindex)
-		}
-	}
-	if err := iter.Err(); err != nil {
-		return 0, fmt.Errorf("iterate %s failed: %w", mapName, err)
+	stale, err := staleOuterKeys(outer, mapName, keep)
+	if err != nil {
+		return 0, err
 	}
 
 	deleted := 0
@@ -342,6 +332,65 @@ func gcStaleOuterKeys(mapName string, keep map[uint32]struct{}, stillPresent fun
 		}
 	}
 	return deleted, errors.Join(errs...)
+}
+
+// nextOuterKey is Map.NextKey. Tests replace it to script a walk.
+var nextOuterKey = func(outer *ebpf.Map, key, nextKeyOut any) error {
+	return outer.NextKey(key, nextKeyOut)
+}
+
+// staleOuterKeys returns the outer keys that keep does not contain.
+//
+// The map is walked by key only (BPF_MAP_GET_NEXT_KEY). Map.Iterate() would
+// look every value up as well, and on the Linux 6.6 kernel where this was
+// measured a lookup of a map-in-map from user space waits for an RCU grace
+// period in bpf_map_copy_value before it returns the id of the inner map.
+// There is one outer key per pool TAP, so that wait is paid for every TAP in
+// each of the three policy maps, before Cubelet opens its network listener.
+// The values are not needed here: a stale key is removed by
+// deleteCachedInnerAndOuter, which deletes the outer entry without reading it.
+//
+// BPF_MAP_GET_NEXT_KEY starts again from the first key when the key it is
+// given no longer exists, so a walk of a map that changes meanwhile can see
+// the same key more than once. Each key is collected once, and, like
+// Map.Iterate(), the walk stops with an error when a further key turns up
+// after maxEntries keys, instead of running for ever.
+func staleOuterKeys(outer *ebpf.Map, mapName string, keep map[uint32]struct{}) ([]uint32, error) {
+	var (
+		prev    uint32
+		ifindex uint32
+		stale   []uint32
+		seen    map[uint32]struct{}
+	)
+	maxKeys := outer.MaxEntries()
+	for i := uint32(0); i <= maxKeys; i++ {
+		var err error
+		if i == 0 {
+			err = nextOuterKey(outer, nil, &ifindex)
+		} else {
+			err = nextOuterKey(outer, &prev, &ifindex)
+		}
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return stale, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("iterate %s failed: %w", mapName, err)
+		}
+		if i == maxKeys {
+			break
+		}
+		if _, ok := keep[ifindex]; !ok {
+			if _, dup := seen[ifindex]; !dup {
+				if seen == nil {
+					seen = make(map[uint32]struct{})
+				}
+				seen[ifindex] = struct{}{}
+				stale = append(stale, ifindex)
+			}
+		}
+		prev = ifindex
+	}
+	return nil, fmt.Errorf("iterate %s aborted: more than %d keys visited: %w", mapName, maxKeys, ebpf.ErrIterationAborted)
 }
 
 // deleteStaleOuterKey drops one GC'd ifindex's outer key, its cached inner FD
