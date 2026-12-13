@@ -141,7 +141,7 @@ defaults.
 | `CUBE_OPS_WAREHOUSE_CNB_REPOS` | `CubeSandbox/CubeSandbox` | Comma-separated CNB owner/repo allow-list (`warehouse.cnb_repos`) |
 | `CUBE_OPS_WAREHOUSE_GITHUB_TOKEN` | *(optional)* | Token for private GitHub release downloads (`warehouse.github_token`) |
 | `CUBE_OPS_WAREHOUSE_CNB_TOKEN` | *(optional)* | Token for private CNB release downloads (`warehouse.cnb_token`) |
-| `CUBE_OPS_GLOBAL_EGRESS_ENABLED` | `false` | Initial `enabled` flag seeded when no global egress policy record exists in DB yet (policy is pre-populated with the 14 RFC 6890 deny CIDRs). Leave `false` during install, configure `allow_out`/`deny_out` via `cubeopscli cluster global-egress set`, then turn on `--enabled=true`. Ignored on subsequent restarts/upgrades. |
+| `CUBE_OPS_GLOBAL_EGRESS_ENABLED` | `false` | Initial `enabled` flag seeded when no global egress policy record exists in DB yet (policy is pre-populated with the 14 RFC 6890 deny CIDRs). Leave `false` during install, configure `allow_out`/`deny_out` via `cubeopscli cluster global-egress set`, then turn on `--enabled=true`. Ignored on subsequent restarts/upgrades. See [Network Policy Operator Walkthrough](../docs/guide/network-policy.md#operator-walkthrough). |
 
 Warehouse blobs use the CubeOps S3 bucket (`cube-ops`):
 

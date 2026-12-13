@@ -97,9 +97,25 @@ func (c *Client) PullGlobalEgressPolicy(ctx context.Context) (*globalegress.Poli
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("cubeops returned %s", resp.Status)
 	}
-	var out globalegress.PolicyFile
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	var payload struct {
+		Revision *int64                  `json:"revision"`
+		Spec     *globalegress.SpecInput `json:"spec"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("decode global egress policy: %w", err)
 	}
-	return &out, nil
+	if payload.Revision == nil || *payload.Revision <= 0 {
+		return nil, fmt.Errorf("invalid global egress policy response: positive revision is required")
+	}
+	if payload.Spec == nil {
+		return nil, fmt.Errorf("invalid global egress policy response: spec is required")
+	}
+	spec, err := payload.Spec.ValidateAndNormalize()
+	if err != nil {
+		return nil, fmt.Errorf("invalid global egress policy response: %w", err)
+	}
+	return &globalegress.PolicyFile{
+		Revision: *payload.Revision,
+		Spec:     spec,
+	}, nil
 }

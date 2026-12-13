@@ -106,7 +106,7 @@ func buildNormalizedGlobalEgressPolicyOptions(norm globalegress.Spec, common *cu
 		for _, op := range common.OperatorAllowOut {
 			canonical, err := globalegress.ValidateAllowTarget(op)
 			if err != nil {
-				return cubevs.GlobalEgressPolicyOptions{}, fmt.Errorf("invalid global allow_out entry %q: %w", op, err)
+				return cubevs.GlobalEgressPolicyOptions{}, fmt.Errorf("invalid common.operator_allow_out entry %q: %w", op, err)
 			}
 			allowSet[canonical] = struct{}{}
 		}
@@ -150,9 +150,12 @@ func (s *NetworkController) globalEgressPolicyPath() string {
 	return cubeletconfig.GetGlobalEgressPolicyPath()
 }
 
-// loadGlobalEgressPolicyFile reads dynamicconf/global-egress.json. When absent
-// (fresh node before OpsAgent's first pull), returns DefaultSpec() (enabled=false)
-// with revision=0.
+// loadGlobalEgressPolicyFile reads dynamicconf/global-egress.json. On cold start
+// (before any real cluster policy file has been applied), a missing file returns
+// DefaultSpec() (enabled=false) with revision=0. Once a cluster policy has been
+// applied, a missing file at runtime is treated as an error so the last good
+// BPF maps are preserved and an error is reported in heartbeats until OpsAgent
+// restores the file.
 func (s *NetworkController) loadGlobalEgressPolicyFile() (globalegress.PolicyFile, error) {
 	path := s.globalEgressPolicyPath()
 	if path == "" {
@@ -161,6 +164,12 @@ func (s *NetworkController) loadGlobalEgressPolicyFile() (globalegress.PolicyFil
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if s.globalEgressAppliedRevision > 0 {
+				return globalegress.PolicyFile{}, fmt.Errorf(
+					"global egress policy file %s missing after revision %d was applied: %w",
+					path, s.globalEgressAppliedRevision, err,
+				)
+			}
 			return globalegress.PolicyFile{Revision: 0, Spec: globalegress.DefaultSpec()}, nil
 		}
 		return globalegress.PolicyFile{}, fmt.Errorf("read global egress policy file %s: %w", path, err)
@@ -224,6 +233,9 @@ func (s *NetworkController) SyncGlobalEgressPolicy(cfg *cubeletconfig.Config) er
 
 	s.globalEgressAppliedDigest = digest
 	s.globalEgressHasApplied = true
+	if pf.Revision > 0 {
+		s.globalEgressAppliedRevision = pf.Revision
+	}
 
 	cubeletconfig.SetGlobalEgressAppliedStatus(cubeletconfig.GlobalEgressAppliedStatus{
 		AppliedRevision: pf.Revision,

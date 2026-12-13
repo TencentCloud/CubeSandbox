@@ -354,7 +354,7 @@ cubeopscli cluster global-egress get
 cubeopscli cluster global-egress set --allow <vpc-or-dns-target> --enabled=true
 ```
 
-See [Network Policy](../../docs/guide/network-policy.md#platform-global-egress-policy) for details.
+See [Network Policy · Operator Walkthrough](../../docs/guide/network-policy.md#operator-walkthrough) for a complete `policy.yaml` example, convergence checks, rollback steps, and rolling-upgrade notes.
 
 Before installation, you can explicitly set the current node's internal IP in `.env`. If not set, `install.sh` will attempt to auto-detect the IPv4 address of `eth0`:
 

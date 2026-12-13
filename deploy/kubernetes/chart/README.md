@@ -1031,8 +1031,12 @@ platform global deny list, and sandbox callers cannot remove or override it.
 
 - **Initial provisioning only**: Subsequent Helm upgrades leave the stored
   policy untouched; manage ongoing changes via `cubeopscli cluster global-egress set`
-  or the CubeOps API.
+  or the CubeOps API. During rolling upgrades, verify node compatibility and
+  `synced` convergence before enabling enforcement.
 - **Exemptions**: Entries in `allow_out` only skip the platform deny list —
   per-sandbox egress rules still apply.
 - **Hairpin**: When enabled with `auto_deny_node_local: true` (default),
   same-host `nodeIP:hostPort` hairpin is blocked until the node IP is exempted.
+- **Operator walkthrough**: See the [Network Policy Operator Walkthrough](../../../docs/guide/network-policy.md#operator-walkthrough)
+  ([中文](../../../docs/zh/guide/network-policy.md#运维操作指南)) for a complete
+  `policy.yaml` example, backup/rollback steps, and upgrade checks.

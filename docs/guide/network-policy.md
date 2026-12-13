@@ -863,4 +863,100 @@ Key behaviors:
 - **Explicit `enabled` toggle**: Setting `enabled: false` empties both `global_allow_out` and `global_deny_out` BPF maps while preserving configured rules in CubeOps and `global-egress.json` for instant rollback or opt-out.
 - **Default exemptions**: Platform `default_dns_servers` (port 53 UDP/TCP, when `auto_allow_default_dns` is enabled) and `operator_allow_out` (which supports IPv4 CIDRs as well as `<ip>:<port>:tcp|udp` and `<ip>:icmp`) are automatically added to `global_allow_out`.
 - **Two-layer precedence**: `global_allow_out` skips `global_deny_out` only; sandbox-level `allow_out` and `deny_out` still apply. `0.0.0.0/0` is not allowed in `global_allow_out`.
-- **Upgrades & rollbacks**: On upgrades from older releases, the initial policy defaults to `enabled: false` so existing private/VPC workloads are unaffected until you configure exemptions and enable it. Before downgrading to an older Cubelet release, remove any port-scoped entries from `common.operator_allow_out` (older releases accept IPv4 CIDRs only).
+- **Upgrades & rollbacks**: On upgrades from older releases, the initial policy defaults to `enabled: false` so existing private/VPC workloads are unaffected until you configure exemptions and enable it. Existing `common.operator_allow_out` entries (including legacy `0.0.0.0/0` or large lists) do not block Cubelet startup while enforcement is disabled, but must comply with global allowlist rules (no `0.0.0.0/0`, total expanded entries `<= 4096`) before enabling enforcement. Before downgrading to an older Cubelet release, remove any port-scoped entries from `common.operator_allow_out` (older releases accept IPv4 CIDRs only).
+
+### Operator walkthrough
+
+#### 1. Complete `policy.yaml` example and field reference
+
+When using `cubeopscli cluster global-egress set --file policy.yaml`, provide the complete spec fields:
+
+```yaml
+# policy.yaml — complete spec for `cubeopscli cluster global-egress set --file`
+enabled: true                  # default: false (false clears both global BPF maps while keeping rules)
+deny_out:                      # default: 14 RFC 6890 non-public IPv4 CIDRs; max 512 operator entries
+  - 0.0.0.0/8
+  - 10.0.0.0/8
+  - 100.64.0.0/10
+  - 127.0.0.0/8
+  - 169.254.0.0/16
+  - 172.16.0.0/12
+  - 192.0.0.0/24
+  - 192.0.2.0/24
+  - 192.168.0.0/16
+  - 198.18.0.0/15
+  - 198.51.100.0/24
+  - 203.0.113.0/24
+  - 224.0.0.0/4
+  - 240.0.0.0/4
+allow_out:                     # default: []; max 512 operator entries; 0.0.0.0/0 is rejected
+  - 10.96.0.10:53:udp          # port-scoped UDP (<ipv4>[/32]:<port>:udp)
+  - 10.96.0.10:53:tcp          # port-scoped TCP (<ipv4>[/32]:<port>:tcp)
+  - 10.20.0.5:443:tcp          # VPC service exemption
+  - 10.20.0.5:icmp             # ICMP exemption (<ipv4>[/32]:icmp)
+  - 10.200.0.0/24              # IPv4 CIDR exemption (prefix 1..32)
+auto_allow_default_dns: true   # default: true (auto-adds each node's default_dns_servers:53 TCP/UDP)
+auto_deny_node_local: true     # default: true (auto-adds host NIC IP, cube-router NAT IP, sandbox/router CIDRs)
+```
+
+Limits: at most `512` operator entries each in `deny_out` and `allow_out`, and at most `4096` total expanded kernel entries per map (including auto-expanded DNS, `operator_allow_out`, and node-local CIDRs).
+
+::: warning `--allow` and `--deny` replace the entire list
+Inline `--allow` and `--deny` flags **replace** their respective list rather than appending to it — always pass every entry you want to keep (or edit a YAML/JSON file with `--file`). To explicitly empty a list, use `--clear-allow` or `--clear-deny`:
+
+```bash
+cubeopscli cluster global-egress set --clear-allow --revision 2
+cubeopscli cluster global-egress set --clear-deny --revision 3
+```
+:::
+
+#### 2. How the three policy layers interact
+
+| Layer | Configured via | Scope & precedence | Effect on existing sandboxes |
+| --- | --- | --- | --- |
+| Node `common.operator_allow_out` | `Cubelet/dynamicconf/conf.yaml` (or Helm `cubeNode.operatorAllowOut`) | Automatically added to `global_allow_out` (when global egress is enabled) **and** merged into sandbox `allow_out` | Global map updates live on Cubelet hot-reload; sandbox-level allowlist applies to newly created/updated sandboxes |
+| Platform global policy (`global_allow_out` → `global_deny_out`) | CubeOps API / `cubeopscli cluster global-egress` | Evaluated **first** on every packet; `global_allow_out` skips `global_deny_out` only and never overrides sandbox `deny_out` | Applies **immediately to all running sandboxes** (tightening rules resets active TCP sessions on the next packet) |
+| Sandbox policy (`allow_out_v3` → `deny_out`) | Sandbox create / network update API | Evaluated only after a packet passes the platform global policy; cannot bypass `global_deny_out` | Applies to that sandbox only |
+
+#### 3. Inspect, back up, update, verify convergence, and roll back
+
+```bash
+# 1. Inspect current policy, revision, and per-node convergence
+cubeopscli cluster global-egress get
+
+# 2. Save the current spec locally before making changes
+cubeopscli cluster global-egress get --json | jq '.spec | del(.updated_at)' > backup-spec.json
+
+# 3. Apply a new spec with optimistic concurrency (--revision must match current revision)
+cubeopscli cluster global-egress set --file policy.yaml --revision 1
+
+# 4. Verify node convergence (~10s OpsAgent pull + ~5s Cubelet reconcile)
+cubeopscli cluster global-egress get
+```
+
+Node convergence states reported by `cubeopscli cluster global-egress get`:
+
+- **`synced`**: `applied_revision` matches the cluster revision and `last_error` is empty.
+- **`drifted`**: `applied_revision` lags behind the cluster revision, or `last_error` is non-empty (for example, an incompatible `operator_allow_out` entry or a missing/corrupt local policy file).
+- **`unknown`**: the node has not yet reported a global egress status in its heartbeat (for example, an older Cubelet release or a node that has not completed its first sync).
+
+To roll back, re-apply the saved spec using the **current** cluster revision (or quickly disable enforcement with `--enabled=false`):
+
+```bash
+# Roll back to the previous spec using the current revision (e.g. revision 2 -> 3)
+cubeopscli cluster global-egress set --file backup-spec.json --revision 2
+
+# Or temporarily clear both global BPF maps while keeping rules stored
+cubeopscli cluster global-egress set --enabled=false --revision 2
+```
+
+Rollback uses the same pull-and-reconcile pipeline as forward updates (default `10s` OpsAgent pull + `5s` Cubelet reconcile); verify that all nodes reach `synced` at the new revision.
+
+#### 4. Initial seeding and rolling-upgrade checklist
+
+- Helm (`cubeNode.network.globalEgressPolicy.enabled`) and one-click (`CUBE_OPS_GLOBAL_EGRESS_ENABLED`) settings **only seed the initial policy** when no record exists in the CubeOps database yet. Subsequent Helm upgrades or restarts never overwrite the stored cluster policy — manage all ongoing changes via CubeOps / `cubeopscli`.
+- During a rolling upgrade from an older release:
+  1. Keep `enabled: false` while upgrading control-plane and compute nodes.
+  2. Check each compute node's `common.operator_allow_out` in `dynamicconf/conf.yaml` and remove any `0.0.0.0/0` entry or excess entries (`operator_allow_out + 2 * default_dns_servers + global allow_out <= 4096`).
+  3. Confirm with `cubeopscli cluster global-egress get` that all upgraded nodes report `synced` (no `unknown` or `drifted` nodes).
+  4. Configure any required internal `allow_out` exemptions and enable enforcement via `cubeopscli cluster global-egress set --enabled=true`.

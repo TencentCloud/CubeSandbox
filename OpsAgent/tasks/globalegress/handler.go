@@ -78,6 +78,9 @@ func (d *Domain) syncFile(pf globalegress.PolicyFile) (changed bool, err error) 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	if pf.Revision <= 0 {
+		return false, fmt.Errorf("invalid global egress policy revision %d: must be positive", pf.Revision)
+	}
 	desired, err := globalegress.NormalizePolicyFile(pf)
 	if err != nil {
 		return false, err

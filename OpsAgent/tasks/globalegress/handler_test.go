@@ -127,6 +127,21 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 		t.Fatalf("invalid upstream spec must not overwrite last good policy, got pf=%+v err=%v", pf, err)
 	}
 
+	// 5b. Non-positive revision is rejected and preserves last good file.
+	puller.pf = &globalegress.PolicyFile{
+		Revision: 0,
+		Spec:     globalegress.DefaultSpec(),
+	}
+	d.Reconcile(context.Background())
+	raw, err = os.ReadFile(d.PolicyPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf, err = globalegress.ParsePolicyFile(raw)
+	if err != nil || pf.Revision != 3 {
+		t.Fatalf("zero revision must not overwrite last good policy, got pf=%+v err=%v", pf, err)
+	}
+
 	// 6. Upstream transport error is ignored without disturbing local file.
 	puller.err = errors.New("connection refused")
 	d.Reconcile(context.Background())

@@ -99,3 +99,34 @@ func TestPullGlobalEgressPolicy(t *testing.T) {
 		t.Fatalf("want 500 error, got %v", err)
 	}
 }
+
+func TestPullGlobalEgressPolicyRejectsIncompletePayloads(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "empty object", body: `{}`},
+		{name: "zero revision", body: `{"revision":0,"spec":{"enabled":true,"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`},
+		{name: "negative revision", body: `{"revision":-1,"spec":{"enabled":true,"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`},
+		{name: "missing spec", body: `{"revision":2}`},
+		{name: "missing enabled", body: `{"revision":2,"spec":{"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`},
+		{name: "missing deny_out", body: `{"revision":2,"spec":{"enabled":true,"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`},
+		{name: "missing allow_out", body: `{"revision":2,"spec":{"enabled":true,"deny_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`},
+		{name: "missing auto_allow_default_dns", body: `{"revision":2,"spec":{"enabled":true,"deny_out":[],"allow_out":[],"auto_deny_node_local":true}}`},
+		{name: "missing auto_deny_node_local", body: `{"revision":2,"spec":{"enabled":true,"deny_out":[],"allow_out":[],"auto_allow_default_dns":true}}`},
+		{name: "invalid cidr", body: `{"revision":2,"spec":{"enabled":true,"deny_out":["bad"],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			if pf, err := New(srv.URL).PullGlobalEgressPolicy(context.Background()); err == nil {
+				t.Fatalf("expected error for %s, got pf=%+v", tc.name, pf)
+			}
+		})
+	}
+}

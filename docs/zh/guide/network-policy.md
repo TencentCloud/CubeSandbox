@@ -863,4 +863,100 @@ cubeopscli cluster global-egress set --enabled=true --revision 4
 - **显式 `enabled` 开关**：将 `enabled` 设为 `false` 会同时清空 `global_allow_out` 和 `global_deny_out` 两张 BPF map，同时保留数据库与策略文件中的规则，便于灰度切换或紧急回滚。
 - **自动放行项**：平台默认 DNS（开启 `auto_allow_default_dns` 时自动放行 53 端口 TCP/UDP）和 `operator_allow_out`（现同时支持 IPv4 CIDR 与 `<ip>:<port>:tcp|udp`、`<ip>:icmp`）会自动加入 `global_allow_out`。
 - **两层叠加语义**：`global_allow_out` 仅豁免 `global_deny_out`，沙箱自身的 `allow_out` / `deny_out` 仍然生效；`global_allow_out` 不允许配置 `0.0.0.0/0`。
-- **升级与降级提示**：从旧版本升级时初始策略默认 `enabled: false`，不会影响存量私网/VPC 业务，待通过 `cubeopscli` 配好放行规则后再开启即可。回退到旧版本 Cubelet 前，需先移除 `common.operator_allow_out` 中的端口级条目（旧版仅支持纯 IPv4 CIDR）。
+- **升级与降级提示**：从旧版本升级时初始策略默认 `enabled: false`，不会影响存量私网/VPC 业务；节点 `common.operator_allow_out` 中原有的 `0.0.0.0/0` 或超大规模条目在关闭状态下也不会阻塞 Cubelet 启动，但在开启全局策略前需清理为符合全局白名单约束的配置（不含 `0.0.0.0/0` 且展开后 `<= 4096` 条）。回退到旧版本 Cubelet 前，需先移除 `common.operator_allow_out` 中的端口级条目（旧版仅支持纯 IPv4 CIDR）。
+
+### 运维操作指南
+
+#### 1. 完整 `policy.yaml` 示例与字段说明
+
+使用 `cubeopscli cluster global-egress set --file policy.yaml` 时需提供完整字段：
+
+```yaml
+# policy.yaml — 供 `cubeopscli cluster global-egress set --file` 使用的完整策略示例
+enabled: true                  # 默认 false（设为 false 会清空节点两张全局 BPF map，但保留已配置规则）
+deny_out:                      # 默认 14 条 RFC 6890 非公网 IPv4 CIDR；管理员最多配 512 条
+  - 0.0.0.0/8
+  - 10.0.0.0/8
+  - 100.64.0.0/10
+  - 127.0.0.0/8
+  - 169.254.0.0/16
+  - 172.16.0.0/12
+  - 192.0.0.0/24
+  - 192.0.2.0/24
+  - 192.168.0.0/16
+  - 198.18.0.0/15
+  - 198.51.100.0/24
+  - 203.0.113.0/24
+  - 224.0.0.0/4
+  - 240.0.0.0/4
+allow_out:                     # 默认 []；管理员最多配 512 条；不允许 0.0.0.0/0
+  - 10.96.0.10:53:udp          # 端口级 UDP（<ipv4>[/32]:<port>:udp）
+  - 10.96.0.10:53:tcp          # 端口级 TCP（<ipv4>[/32]:<port>:tcp）
+  - 10.20.0.5:443:tcp          # 内网/VPC 服务放行
+  - 10.20.0.5:icmp             # ICMP 放行（<ipv4>[/32]:icmp）
+  - 10.200.0.0/24              # IPv4 CIDR 放行（掩码 1..32）
+auto_allow_default_dns: true   # 默认 true（自动放行节点 default_dns_servers 的 53 端口 TCP/UDP）
+auto_deny_node_local: true     # 默认 true（自动拒绝节点网卡 IP、cube-router NAT IP、沙箱/路由网段）
+```
+
+上限说明：`deny_out` 与 `allow_out` 管理员配置各上限 `512` 条；展开自动追加项（默认 DNS、`operator_allow_out`、节点本地网段）后，每张内核 LPM map 上限 `4096` 条。
+
+::: warning `--allow` 与 `--deny` 是整表替换，不是追加
+行内参数 `--allow` 和 `--deny` 会**整份替换**对应列表而不是追加——使用时请传入所有要保留的条目（或通过 `--file` 维护完整的 YAML/JSON 文件）。如需显式清空列表，请使用 `--clear-allow` 或 `--clear-deny`：
+
+```bash
+cubeopscli cluster global-egress set --clear-allow --revision 2
+cubeopscli cluster global-egress set --clear-deny --revision 3
+```
+:::
+
+#### 2. 三层策略的叠加关系与生效范围
+
+| 策略层级 | 配置入口 | 优先级与作用范围 | 对存量沙箱的影响 |
+| --- | --- | --- | --- |
+| 节点级 `common.operator_allow_out` | `Cubelet/dynamicconf/conf.yaml`（或 Helm `cubeNode.operatorAllowOut`） | 全局策略开启时自动并入 `global_allow_out`，同时也合入沙箱 `allow_out` | `global_allow_out` 随 Cubelet 热重载立即生效；沙箱侧白名单作用于新建/更新的沙箱 |
+| 平台全局策略（`global_allow_out` → `global_deny_out`） | CubeOps API / `cubeopscli cluster global-egress` | 每个数据包**最先**检查；`global_allow_out` 仅豁免 `global_deny_out`，不绕过沙箱 `deny_out` | **立即作用于全部运行中沙箱**（收紧黑名单后，命中规则的存量 TCP 连接会在下一个报文被立刻 RST 踢断） |
+| 沙箱级策略（`allow_out_v3` → `deny_out`） | 创建沙箱 / 更新网络策略 API | 仅在通过平台全局策略后才评估，无法绕过 `global_deny_out` | 仅作用于当前沙箱 |
+
+#### 3. 查看备份、更新、核对收敛与回滚流程
+
+```bash
+# 1. 查看当前策略、revision 与各节点收敛状态
+cubeopscli cluster global-egress get
+
+# 2. 变更前先备份当前 spec（去掉只读的 updated_at 字段，可直接用于 --file 回滚）
+cubeopscli cluster global-egress get --json | jq '.spec | del(.updated_at)' > backup-spec.json
+
+# 3. 携带当前 revision 乐观锁下发新策略
+cubeopscli cluster global-egress set --file policy.yaml --revision 1
+
+# 4. 等待约 15s（OpsAgent 10s 拉取 + Cubelet 5s 对账）后核对各节点收敛状态
+cubeopscli cluster global-egress get
+```
+
+`cubeopscli cluster global-egress get` 中节点状态含义：
+
+- **`synced`**：节点上报的 `applied_revision` 与集群最新 revision 一致，且 `last_error` 为空。
+- **`drifted`**：`applied_revision` 落后于集群最新 revision，或 `last_error` 非空（例如节点存在不兼容的 `operator_allow_out` 或本地策略文件缺失/损坏）。
+- **`unknown`**：节点心跳尚未携带全局策略状态（例如尚未升级的旧版 Cubelet，或节点尚未完成首次同步）。
+
+如需回滚，请使用**当前最新**的 `revision` 重新下发备份的 spec（或先快速关闭全局拦截）：
+
+```bash
+# 基于当前最新 revision（例如 2 -> 3）回滚到备份的 spec
+cubeopscli cluster global-egress set --file backup-spec.json --revision 2
+
+# 或临时关闭全局拦截（清空两张 BPF map，同时保留已配规则）
+cubeopscli cluster global-egress set --enabled=false --revision 2
+```
+
+回滚与正向更新走完全相同的拉取对账链路（默认 OpsAgent `10s` 拉取 + Cubelet `5s` 对账），执行后同样通过 `cubeopscli cluster global-egress get` 确认所有节点收敛到新 revision 的 `synced`。
+
+#### 4. 初始化配置与滚动升级检查清单
+
+- Helm（`cubeNode.network.globalEgressPolicy.enabled`）与一键安装（`CUBE_OPS_GLOBAL_EGRESS_ENABLED`）**仅在数据库为空时初始化一次默认策略**。后续 Helm 升级或服务重启不会覆盖数据库中的已有策略，日常运维请统一通过 CubeOps / `cubeopscli` 管理。
+- 从旧版本滚动升级建议步骤：
+  1. 升级控制面与计算节点期间保持 `enabled: false`。
+  2. 检查各计算节点 `dynamicconf/conf.yaml` 中的 `common.operator_allow_out`，移除不兼容的 `0.0.0.0/0` 或超限条目（确保 `operator_allow_out + 2 * default_dns_servers + 全局 allow_out <= 4096`）。
+  3. 执行 `cubeopscli cluster global-egress get`，确认所有节点升级完成并达到 `synced`（无 `unknown` / `drifted`）。
+  4. 通过 `cubeopscli cluster global-egress set` 配置所需内网豁免后，再执行 `--enabled=true` 开启全局拦截。

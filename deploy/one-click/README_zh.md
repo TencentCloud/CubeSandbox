@@ -338,7 +338,7 @@ cubeopscli cluster global-egress get
 cubeopscli cluster global-egress set --allow <内网服务或私有DNS目标> --enabled=true
 ```
 
-详细用法见[网络策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。
+完整 `policy.yaml` 示例、收敛校验、回滚与滚动升级步骤见[网络策略 · 运维操作指南](../../docs/zh/guide/network-policy.md#运维操作指南)。
 
 安装前可以在 `.env` 里显式设置当前节点内网 IP；如果不设置，`install.sh` 会尝试自动探测 `eth0` 的 IPv4：
 

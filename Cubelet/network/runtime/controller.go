@@ -93,13 +93,14 @@ type NetworkController struct {
 	// CubeEgressAdminURL is empty (dev / test setups). The push and
 	// delete sites tolerate nil; the dump endpoint exposes the current
 	// state regardless of whether an adapter is configured.
-	cubeEgressAdapter         CubeEgressAdapter
-	legacyStateDir            string
-	nodeLocalDenyCIDRs        []string
-	globalEgressSyncMu        sync.Mutex
-	globalEgressAppliedDigest [32]byte
-	globalEgressHasApplied    bool
-	globalEgressWatchInterval time.Duration
+	cubeEgressAdapter           CubeEgressAdapter
+	legacyStateDir              string
+	nodeLocalDenyCIDRs          []string
+	globalEgressSyncMu          sync.Mutex
+	globalEgressAppliedDigest   [32]byte
+	globalEgressHasApplied      bool
+	globalEgressAppliedRevision int64
+	globalEgressWatchInterval   time.Duration
 }
 
 // mustNewTapPool is used only for default dependency construction. A failure

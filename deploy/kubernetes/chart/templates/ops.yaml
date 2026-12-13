@@ -55,7 +55,7 @@ spec:
             {{- $gep := dig "network" "globalEgressPolicy" dict (.Values.cubeNode | default dict) }}
             {{- if not (kindIs "invalid" $gep.enabled) }}
             - name: CUBE_OPS_GLOBAL_EGRESS_ENABLED
-              value: {{ ternary "true" "false" (or (eq $gep.enabled true) (eq (toString $gep.enabled) "true")) | quote }}
+              value: {{ ternary "true" "false" (eq (toString $gep.enabled) "true") | quote }}
             {{- end }}
             - name: CUBE_OPS_WAREHOUSE_WORK_DIR
               value: {{ $workDir | quote }}

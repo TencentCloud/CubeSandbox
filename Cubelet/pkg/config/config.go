@@ -273,6 +273,13 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Common != nil {
 		for _, target := range cfg.Common.OperatorAllowOut {
+			// Preserve startup compatibility with legacy IPv4 CIDRs (including 0.0.0.0/0)
+			// while also accepting port-scoped allow targets. Strict global_allow_out
+			// constraints (no /0 CIDR and kernel map capacity) are enforced when global
+			// egress enforcement is enabled.
+			if ip, _, err := net.ParseCIDR(target); err == nil && ip.To4() != nil {
+				continue
+			}
 			if _, err := globalegress.ValidateAllowTarget(target); err != nil {
 				return fmt.Errorf("invalid common.operator_allow_out entry %q: %w", target, err)
 			}
@@ -281,11 +288,6 @@ func validate(cfg *Config) error {
 			if net.ParseIP(dns) == nil {
 				return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
 			}
-		}
-		// Guard combined local allowlist size against the kernel LPM map capacity.
-		allowCap := len(cfg.Common.OperatorAllowOut) + 2*len(cfg.Common.DefaultDNSServers)
-		if allowCap > globalegress.MaxKernelEntries {
-			return fmt.Errorf("combined operator_allow_out + default_dns_servers exceeds kernel map capacity (%d)", globalegress.MaxKernelEntries)
 		}
 		for _, search := range cfg.Common.DefaultDNSSearches {
 			if !validDNSConfigToken(search) {

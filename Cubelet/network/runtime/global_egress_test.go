@@ -328,3 +328,122 @@ func TestCollectNodeLocalGlobalDenyCIDRsWithDeviceAndCubeRouter(t *testing.T) {
 		t.Fatalf("collectNodeLocalGlobalDenyCIDRs(ipv6/nil) = %v, want %v", v6, wantV6)
 	}
 }
+
+func TestSyncGlobalEgressPolicyRuntimeFileMissingPreservesPolicyAndRecovers(t *testing.T) {
+	cubeletconfig.ResetGlobalEgressAppliedStatus()
+	t.Cleanup(cubeletconfig.ResetGlobalEgressAppliedStatus)
+
+	policyPath := filepath.Join(t.TempDir(), globalegress.PolicyFileName)
+	c := newCreateTestController(t, nil)
+	c.cfg.GlobalEgressPolicyPath = policyPath
+	c.nodeLocalDenyCIDRs = []string{"10.1.2.3/32"}
+	fake := c.cubevsAdapter.(*fakeCubeVSAdapter)
+
+	cfg := &cubeletconfig.Config{
+		Common: &cubeletconfig.CommonConf{
+			DefaultDNSServers: []string{"10.96.0.10"},
+		},
+	}
+
+	// 1. Cold start with missing file: revision=0, enabled=false, no error.
+	if err := c.SyncGlobalEgressPolicy(cfg); err != nil {
+		t.Fatalf("cold-start sync with missing file failed: %v", err)
+	}
+	st := cubeletconfig.GetGlobalEgressAppliedStatus()
+	if !st.Synced || st.AppliedRevision != 0 || st.DenyCount != 0 || st.AllowCount != 0 || st.LastError != "" {
+		t.Fatalf("unexpected cold-start status: %+v", st)
+	}
+	if len(fake.syncedGlobalPolicies) != 1 {
+		t.Fatalf("expected 1 sync on cold start, got %d", len(fake.syncedGlobalPolicies))
+	}
+
+	// 2. Apply valid cluster policy (rev=3, enabled=true).
+	pfRev3 := globalegress.PolicyFile{
+		Revision: 3,
+		Spec: globalegress.Spec{
+			Enabled:             true,
+			DenyOut:             []string{"10.0.0.0/8"},
+			AllowOut:            []string{"10.20.0.5:443:tcp"},
+			AutoAllowDefaultDNS: true,
+			AutoDenyNodeLocal:   true,
+		},
+	}
+	rawRev3, err := globalegress.MarshalPolicyFile(pfRev3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyPath, rawRev3, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SyncGlobalEgressPolicy(cfg); err != nil {
+		t.Fatalf("apply rev=3 failed: %v", err)
+	}
+	st = cubeletconfig.GetGlobalEgressAppliedStatus()
+	if st.AppliedRevision != 3 || st.DenyCount != 2 || st.AllowCount != 3 || st.LastError != "" {
+		t.Fatalf("unexpected rev=3 status: %+v", st)
+	}
+	if len(fake.syncedGlobalPolicies) != 2 {
+		t.Fatalf("expected 2 sync calls after rev=3, got %d", len(fake.syncedGlobalPolicies))
+	}
+
+	// 3. Policy file disappears at runtime: MUST preserve last good BPF maps and report error.
+	if err := os.Remove(policyPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SyncGlobalEgressPolicy(cfg); err == nil {
+		t.Fatal("expected error when policy file disappears after rev=3 was applied")
+	}
+	if len(fake.syncedGlobalPolicies) != 2 {
+		t.Fatalf("runtime file loss must not overwrite/clear BPF maps; got %d sync calls", len(fake.syncedGlobalPolicies))
+	}
+	stMissing := cubeletconfig.GetGlobalEgressAppliedStatus()
+	if !stMissing.Synced || stMissing.AppliedRevision != 3 || stMissing.DenyCount != 2 || stMissing.AllowCount != 3 || stMissing.LastError == "" {
+		t.Fatalf("expected heartbeat status to retain rev=3 counts and report LastError, got %+v", stMissing)
+	}
+
+	// Repeated ticks while missing continue reporting error without clearing maps.
+	if err := c.SyncGlobalEgressPolicy(cfg); err == nil {
+		t.Fatal("expected repeated error while policy file remains missing")
+	}
+	if len(fake.syncedGlobalPolicies) != 2 {
+		t.Fatalf("repeated missing ticks must not touch BPF maps; got %d sync calls", len(fake.syncedGlobalPolicies))
+	}
+
+	// 4. Recovery: file restored (even with identical rev=3 content) re-syncs and clears LastError.
+	if err := os.WriteFile(policyPath, rawRev3, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SyncGlobalEgressPolicy(cfg); err != nil {
+		t.Fatalf("recovery sync failed: %v", err)
+	}
+	if len(fake.syncedGlobalPolicies) != 3 {
+		t.Fatalf("expected recovery sync to re-apply BPF maps; got %d calls", len(fake.syncedGlobalPolicies))
+	}
+	stRecovered := cubeletconfig.GetGlobalEgressAppliedStatus()
+	if !stRecovered.Synced || stRecovered.AppliedRevision != 3 || stRecovered.DenyCount != 2 || stRecovered.AllowCount != 3 || stRecovered.LastError != "" {
+		t.Fatalf("expected clean heartbeat status after recovery, got %+v", stRecovered)
+	}
+}
+
+func TestBuildGlobalEgressPolicyOptionsLegacyOperatorAllowOut(t *testing.T) {
+	common := &cubeletconfig.CommonConf{
+		OperatorAllowOut: []string{"0.0.0.0/0"},
+	}
+	// Disabled global egress ignores legacy /0 operator_allow_out so nodes start cleanly on upgrade.
+	disabled := globalegress.DefaultSpec()
+	disabled.Enabled = false
+	opts, err := BuildGlobalEgressPolicyOptions(disabled, common, nil)
+	if err != nil {
+		t.Fatalf("expected disabled policy to ignore legacy /0 operator_allow_out, got: %v", err)
+	}
+	if len(opts.AllowOut) != 0 || len(opts.DenyOut) != 0 {
+		t.Fatalf("expected empty maps when disabled, got %+v", opts)
+	}
+
+	// Enabling global egress rejects 0.0.0.0/0 in operator_allow_out.
+	enabled := globalegress.DefaultSpec()
+	enabled.Enabled = true
+	if _, err := BuildGlobalEgressPolicyOptions(enabled, common, nil); err == nil {
+		t.Fatal("expected enabled policy to reject 0.0.0.0/0 in operator_allow_out")
+	}
+}
