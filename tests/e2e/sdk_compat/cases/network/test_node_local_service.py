@@ -52,6 +52,7 @@ pytestmark = [
     pytest.mark.network,
     pytest.mark.p1,
     pytest.mark.requires_capability(NETWORK_NODE_LOCAL),
+    pytest.mark.xdist_group("global_egress"),
 ]
 
 

@@ -21,7 +21,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/logging"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement"
 	nmhandler "github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/handler"
-	nmmodel "github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/nodemetric"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/opsagent"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/service"
@@ -91,13 +90,7 @@ func (s *Server) Start() error {
 	if err := nodeSvc.BootstrapClusterPausedRatio(nodeCtx, s.cfg.DefaultPausedReleaseRatio); err != nil {
 		return fmt.Errorf("bootstrap cluster paused release ratio: %w", err)
 	}
-	if err := nodeSvc.BootstrapClusterGlobalEgressPolicy(nodeCtx, nmmodel.GlobalEgressBootstrapConfig{
-		Enabled:             s.cfg.GlobalEgressPolicy.Enabled,
-		DenyOut:             s.cfg.GlobalEgressPolicy.DenyOut,
-		AllowOut:            s.cfg.GlobalEgressPolicy.AllowOut,
-		AutoAllowDefaultDNS: s.cfg.GlobalEgressPolicy.AutoAllowDefaultDNS,
-		AutoDenyNodeLocal:   s.cfg.GlobalEgressPolicy.AutoDenyNodeLocal,
-	}); err != nil {
+	if err := nodeSvc.BootstrapClusterGlobalEgressPolicy(nodeCtx, s.cfg.GlobalEgressEnabled); err != nil {
 		return fmt.Errorf("bootstrap cluster global egress policy: %w", err)
 	}
 	s.nodeSvc = nodeSvc

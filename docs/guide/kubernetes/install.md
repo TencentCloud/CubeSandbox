@@ -435,6 +435,7 @@ More detail in the other docs in this directory:
 
 ## Next steps
 
+- **Configure & enable platform global egress policy**: Fresh installs seed the cluster global egress policy with `enabled: false` (`cubeNode.network.globalEgressPolicy.enabled: false`) and the 14 RFC 6890 non-public IPv4 CIDRs pre-populated in `deny_out`. After installation, configure any internal allowlist/denylist rules via `cubeopscli cluster global-egress set` and then enable enforcement with `--enabled=true` (see [Network Policy](../network-policy.md#platform-global-egress-policy)).
 - [Kubernetes Deployment Overview](./index.md)
 - [Architecture](./architecture.md)
 - [Upgrade](./upgrade.md)

@@ -15,6 +15,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/service"
+	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 )
 
 func TestGlobalEgressHandlerRoutes(t *testing.T) {
@@ -22,23 +23,21 @@ func TestGlobalEgressHandlerRoutes(t *testing.T) {
 	var gotReq *model.GlobalEgressReplaceRequest
 	var gotOp string
 	fs := &fakeNodeService{
-		getGlobalEgressView: func(ctx context.Context) (*model.GlobalEgressView, error) {
-			return &model.GlobalEgressView{
+		getGlobalEgressPolicy: func(ctx context.Context) (*model.GlobalEgressPolicy, error) {
+			return &model.GlobalEgressPolicy{
 				Revision: 3,
-				Source:   model.GlobalEgressSourceRuntime,
-				Spec:     model.DefaultGlobalEgressSpec(),
+				Spec:     globalegress.DefaultSpec(),
 			}, nil
 		},
-		replaceGlobalEgressPolicy: func(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressView, error) {
+		replaceGlobalEgressPolicy: func(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressPolicy, error) {
 			gotReq = req
 			gotOp = operator
 			if req.Revision != nil && *req.Revision == 1 {
 				return nil, service.ErrGlobalEgressRevisionConflict
 			}
-			return &model.GlobalEgressView{
+			return &model.GlobalEgressPolicy{
 				Revision: 4,
-				Source:   model.GlobalEgressSourceRuntime,
-				Spec:     model.DefaultGlobalEgressSpec(),
+				Spec:     globalegress.DefaultSpec(),
 			}, nil
 		},
 	}
@@ -46,25 +45,26 @@ func TestGlobalEgressHandlerRoutes(t *testing.T) {
 	r := gin.New()
 	handler.NewGlobalEgressHandler(fs).Register(r.Group("/internal/v1"))
 
-	// GET returns view directly.
+	// GET returns policy directly without node list.
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/internal/v1/cluster/network/global-egress-policy", nil)
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET status = %d, want 200: %s", w.Code, w.Body.String())
 	}
-	var view model.GlobalEgressView
-	if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
+	var policy model.GlobalEgressPolicy
+	if err := json.Unmarshal(w.Body.Bytes(), &policy); err != nil {
 		t.Fatalf("decode GET: %v", err)
 	}
-	if view.Revision != 3 || !view.Spec.Enabled {
-		t.Fatalf("unexpected GET view: %+v", view)
+	if policy.Revision != 3 || policy.Spec.Enabled {
+		t.Fatalf("unexpected GET policy: %+v", policy)
 	}
 
-	// PUT succeeds and returns GlobalEgressView directly.
+	// PUT succeeds and returns GlobalEgressPolicy directly.
+	fullBody := `{"revision":3,"enabled":false,"deny_out":["10.0.0.0/8"],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}`
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy?operator=alice",
-		bytes.NewBufferString(`{"revision":3,"enabled":false}`))
+		bytes.NewBufferString(fullBody))
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -73,18 +73,28 @@ func TestGlobalEgressHandlerRoutes(t *testing.T) {
 	if gotOp != "alice" || gotReq == nil || gotReq.Enabled == nil || *gotReq.Enabled {
 		t.Fatalf("unexpected PUT capture: op=%q req=%+v", gotOp, gotReq)
 	}
-	var putView model.GlobalEgressView
-	if err := json.Unmarshal(w.Body.Bytes(), &putView); err != nil {
+	var putPolicy model.GlobalEgressPolicy
+	if err := json.Unmarshal(w.Body.Bytes(), &putPolicy); err != nil {
 		t.Fatalf("decode PUT: %v", err)
 	}
-	if putView.Revision != 4 {
-		t.Fatalf("PUT view revision = %d, want 4", putView.Revision)
+	if putPolicy.Revision != 4 {
+		t.Fatalf("PUT policy revision = %d, want 4", putPolicy.Revision)
+	}
+
+	// Unknown JSON fields are rejected with 400.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy",
+		bytes.NewBufferString(`{"revision":3,"enabled":true,"unknown_field":1}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field PUT status = %d, want 400: %s", w.Code, w.Body.String())
 	}
 
 	// PUT with stale revision returns 409 Conflict.
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy",
-		bytes.NewBufferString(`{"revision":1,"enabled":true}`))
+		bytes.NewBufferString(`{"revision":1,"enabled":true,"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}`))
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusConflict {

@@ -119,11 +119,9 @@ warehouse:
 # unless configured via cubeopscli cluster quota-defaults set).
 # default_paused_release_ratio: 1.0
 
-# --- Platform-wide global egress policy bootstrap (optional) ---
-# Configured via environment variables (used to seed/update the cluster policy
-# while source="bootstrap"; once modified at runtime via cubeopscli or API,
-# source flips to "runtime" and upgrades never overwrite it):
-#   CUBE_OPS_GLOBAL_EGRESS_DENY_OUT              # unset = 14 built-in RFC 6890 CIDRs; "[]" = empty; comma-separated CIDRs only (max 512). A JSON array is rejected.
-#   CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT             # default "[]"; comma-separated IPv4 CIDRs or <ip>[/32]:<port>:tcp|udp / <ip>[/32]:icmp (max 512). A JSON array is rejected.
-#   CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS # default true
-#   CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL   # default true
+# --- Platform-wide global egress policy initial switch (optional) ---
+# Env: CUBE_OPS_GLOBAL_EGRESS_ENABLED (default false).
+# Applied only once when no policy record exists in DB yet. By default the
+# policy is seeded with the 14 RFC 6890 deny CIDRs and enabled=false so
+# operators can configure allow_out/deny_out via cubeopscli before enabling.
+# global_egress_enabled: false

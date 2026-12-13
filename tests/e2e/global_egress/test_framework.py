@@ -18,9 +18,19 @@ from ops_client import (
     GlobalEgressOpsClient,
     OpsError,
     canonical_allow_target,
+    node_global_egress,
 )
 
 pytestmark = [pytest.mark.framework, pytest.mark.global_egress]
+
+_REQUIRED_PUT_FIELDS = (
+    "revision",
+    "enabled",
+    "deny_out",
+    "allow_out",
+    "auto_allow_default_dns",
+    "auto_deny_node_local",
+)
 
 
 class _FakeCubeOps:
@@ -34,37 +44,34 @@ class _FakeCubeOps:
             "auto_deny_node_local": True,
         }
         self.revision = 1
-        self.source = "bootstrap"
         self.updated_by = "bootstrap"
-        self.get_polls_remaining = 0
+        self.node_polls_remaining = 0
         self.put_conflicts_remaining = 0
 
-    def view(self) -> dict[str, Any]:
-        with self.lock:
-            synced = self.get_polls_remaining <= 0
-            if self.get_polls_remaining > 0:
-                self.get_polls_remaining -= 1
-            return {
-                "spec": dict(self.spec),
-                "revision": self.revision,
-                "source": self.source,
-                "updated_by": self.updated_by,
-                "synced_count": 1 if synced else 0,
-                "drifted_count": 0 if synced else 1,
-                "unknown_count": 0,
-                "nodes": [
-                    {
-                        "node_id": "node-1",
-                        "host_ip": "10.0.0.10",
-                        "online": True,
-                        "status": "synced" if synced else "drifted",
-                        "applied_revision": self.revision if synced else max(0, self.revision - 1),
-                        "deny_count": len(self.spec["deny_out"]) if self.spec["enabled"] else 0,
-                        "allow_count": len(self.spec["allow_out"]) if self.spec["enabled"] else 0,
-                        "last_error": "",
-                    }
-                ],
+    def policy(self) -> dict[str, Any]:
+        return {
+            "spec": dict(self.spec),
+            "revision": self.revision,
+            "updated_by": self.updated_by,
+        }
+
+    def nodes(self) -> list[dict[str, Any]]:
+        synced = self.node_polls_remaining <= 0
+        if self.node_polls_remaining > 0:
+            self.node_polls_remaining -= 1
+        return [
+            {
+                "nodeID": "node-1",
+                "hostIP": "10.0.0.10",
+                "healthy": True,
+                "globalEgress": {
+                    "appliedRevision": self.revision if synced else max(0, self.revision - 1),
+                    "denyCount": len(self.spec["deny_out"]) if self.spec["enabled"] else 0,
+                    "allowCount": len(self.spec["allow_out"]) if self.spec["enabled"] else 0,
+                    "lastError": "",
+                },
             }
+        ]
 
 
 def _serve(state: _FakeCubeOps):
@@ -91,9 +98,13 @@ def _serve(state: _FakeCubeOps):
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlsplit(self.path)
-            if parsed.path.endswith("/global-egress-policy"):
-                self._send(200, state.view())
-                return
+            with state.lock:
+                if parsed.path.endswith("/global-egress-policy"):
+                    self._send(200, state.policy())
+                    return
+                if parsed.path == "/api/v1/nodes":
+                    self._send(200, state.nodes())
+                    return
             self._send(404, {"error": "not found"})
 
         def do_PUT(self) -> None:  # noqa: N802
@@ -103,21 +114,23 @@ def _serve(state: _FakeCubeOps):
                 return
             payload = self._read_json()
             op = parse_qs(parsed.query).get("operator", ["admin"])[0]
+            for field in _REQUIRED_PUT_FIELDS:
+                if field not in payload or payload[field] is None:
+                    self._send(400, {"error": f"{field} is required"})
+                    return
             with state.lock:
                 if state.put_conflicts_remaining > 0:
                     state.put_conflicts_remaining -= 1
                     self._send(409, {"error": "revision conflict"})
                     return
-                if payload.get("revision") is not None and payload["revision"] != state.revision:
+                if payload["revision"] != state.revision:
                     self._send(409, {"error": "revision mismatch"})
                     return
                 for field in ("enabled", "deny_out", "allow_out", "auto_allow_default_dns", "auto_deny_node_local"):
-                    if field in payload and payload[field] is not None:
-                        state.spec[field] = payload[field]
+                    state.spec[field] = payload[field]
                 state.revision += 1
-                state.source = "runtime"
                 state.updated_by = op
-            self._send(200, state.view())
+                self._send(200, state.policy())
 
         def log_message(self, *_args: object) -> None:
             pass
@@ -128,16 +141,16 @@ def _serve(state: _FakeCubeOps):
     return server
 
 
-def test_wait_converged_polls_until_synced() -> None:
+def test_wait_converged_polls_nodes_until_synced() -> None:
     state = _FakeCubeOps()
-    state.get_polls_remaining = 2
+    state.node_polls_remaining = 2
     server = _serve(state)
     try:
         client = GlobalEgressOpsClient(f"http://127.0.0.1:{server.server_port}")
         client.login()
-        res = client.wait_converged(1, timeout=5.0, interval=0.05)
-        assert res["nodes"][0]["status"] == "synced"
-        assert res["nodes"][0]["applied_revision"] == 1
+        nodes = client.wait_converged(1, timeout=5.0, interval=0.05)
+        assert len(nodes) == 1
+        assert node_global_egress(nodes[0])["applied_revision"] == 1
     finally:
         server.shutdown()
         server.server_close()
@@ -176,15 +189,26 @@ def test_canonical_allow_target_drops_host_prefix() -> None:
     assert canonical_allow_target("198.51.100.0/24") == "198.51.100.0/24"
 
 
-def test_ops_error_captures_http_status_on_stale_revision() -> None:
+def test_ops_error_captures_http_status_on_stale_revision_and_partial_put() -> None:
     state = _FakeCubeOps()
     server = _serve(state)
     try:
         client = GlobalEgressOpsClient(f"http://127.0.0.1:{server.server_port}")
         client.login()
-        with pytest.raises(OpsError) as exc_info:
-            client.replace_policy(revision=99, deny_out=[], allow_out=[])
-        assert exc_info.value.status == 409
+        with pytest.raises(OpsError) as exc_partial:
+            client.replace_policy(revision=1, enabled=False)
+        assert exc_partial.value.status == 400
+
+        with pytest.raises(OpsError) as exc_stale:
+            client.replace_policy(
+                revision=99,
+                enabled=True,
+                deny_out=[],
+                allow_out=[],
+                auto_allow_default_dns=True,
+                auto_deny_node_local=True,
+            )
+        assert exc_stale.value.status == 409
     finally:
         server.shutdown()
         server.server_close()

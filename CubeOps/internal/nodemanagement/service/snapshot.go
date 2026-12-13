@@ -45,7 +45,6 @@ func buildSnapshotFromStore(reg *store.NodeRegistration, st *store.NodeStatus, v
 	if reg.HostFactsJSON != "" {
 		snap.HostFacts = unmarshalHostFacts(reg.HostFactsJSON)
 	}
-	snap.GlobalEgress = globalEgressReportFromReg(reg)
 
 	if st != nil {
 		_ = json.Unmarshal([]byte(st.ConditionsJSON), &snap.Conditions)
@@ -143,6 +142,10 @@ func cloneSnapshot(in *model.NodeSnapshot) *model.NodeSnapshot {
 	if in.HostFacts != nil {
 		hf := *in.HostFacts
 		out.HostFacts = &hf
+	}
+	if in.GlobalEgress != nil {
+		ge := *in.GlobalEgress
+		out.GlobalEgress = &ge
 	}
 	// Re-derive from Labels to guard against upstream only updating Labels
 	// without syncing the cached SchedulingDisabled field.

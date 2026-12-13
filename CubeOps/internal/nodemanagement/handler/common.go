@@ -46,9 +46,8 @@ type NodeService interface {
 	GetClusterQuotaDefaults(ctx context.Context) (*model.ClusterQuotaDefaults, error)
 	SetClusterQuotaDefaults(ctx context.Context, ratio *float64, operator string) (*model.ClusterQuotaDefaults, *model.QuotaPropagation, error)
 
-	GetGlobalEgressView(ctx context.Context) (*model.GlobalEgressView, error)
-	ReplaceGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressView, error)
-	GetOpsAgentGlobalEgressSpec(ctx context.Context, nodeID string) (*model.OpsAgentGlobalEgressSpecResponse, error)
+	GetGlobalEgressPolicy(ctx context.Context) (*model.GlobalEgressPolicy, error)
+	ReplaceGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressPolicy, error)
 
 	CreateMachineType(ctx context.Context, req *model.CreateMachineTypeRequest, operator string) (*model.MachineTypeView, error)
 	UpdateMachineType(ctx context.Context, name string, req *model.UpdateMachineTypeRequest, operator string) (*model.MachineTypeView, error)
@@ -153,6 +152,16 @@ type NodeView struct {
 	MachineType string `json:"machineType"`
 	// HostFacts is the restore-compatibility identity reported by Cubelet.
 	HostFacts *NodeHostFactsView `json:"hostFacts,omitempty"`
+	// GlobalEgress is the platform global egress policy sync status reported by Cubelet.
+	GlobalEgress *NodeGlobalEgressView `json:"globalEgress,omitempty"`
+}
+
+// NodeGlobalEgressView is the per-node global egress status exposed on /api/v1/nodes.
+type NodeGlobalEgressView struct {
+	AppliedRevision int64  `json:"appliedRevision"`
+	DenyCount       int    `json:"denyCount"`
+	AllowCount      int    `json:"allowCount"`
+	LastError       string `json:"lastError,omitempty"`
 }
 
 // NodeHostFactsView is the subset of host facts the console shows.
@@ -253,6 +262,19 @@ func ToNodeView(s *model.NodeSnapshot, usedMap map[string]struct{ CPUMilli, Memo
 		Labels:              cloneLabelsOrEmpty(s.Labels),
 		MachineType:         model.MachineTypeValue(s.Labels),
 		HostFacts:           hostFactsView(s.HostFacts),
+		GlobalEgress:        globalEgressNodeView(s.GlobalEgress),
+	}
+}
+
+func globalEgressNodeView(r *model.GlobalEgressReport) *NodeGlobalEgressView {
+	if r == nil || r.IsZero() {
+		return nil
+	}
+	return &NodeGlobalEgressView{
+		AppliedRevision: r.AppliedRevision,
+		DenyCount:       r.DenyCount,
+		AllowCount:      r.AllowCount,
+		LastError:       r.LastError,
 	}
 }
 

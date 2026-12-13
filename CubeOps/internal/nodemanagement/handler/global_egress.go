@@ -4,10 +4,9 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
@@ -15,8 +14,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/logging"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 )
-
-const maxGlobalEgressBodyBytes = 1 << 20 // 1 MiB
 
 // GlobalEgressHandler serves the cluster-wide platform global egress policy API
 // on both authenticated (/api/v1) and internal (/internal/v1) router groups.
@@ -34,58 +31,44 @@ func (h *GlobalEgressHandler) Register(r *gin.RouterGroup) {
 	r.PUT(base, h.Replace)
 }
 
-func sanitizeOperator(raw string) string {
-	// Strip control characters (including CR/LF to prevent log injection) and
-	// cap to the varchar(128) audit column width.
-	cleaned := strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, strings.TrimSpace(raw))
-	if cleaned == "" {
+func (h *GlobalEgressHandler) operator(c *gin.Context) string {
+	op := strings.TrimSpace(c.GetString("username"))
+	if op == "" {
+		op = strings.TrimSpace(c.Query("operator"))
+	}
+	if op == "" {
 		return "cli"
 	}
-	const maxOperatorLen = 128
-	if utf8.RuneCountInString(cleaned) > maxOperatorLen {
-		return string([]rune(cleaned)[:maxOperatorLen])
+	if len(op) > 128 {
+		return op[:128]
 	}
-	return cleaned
-}
-
-func (h *GlobalEgressHandler) operator(c *gin.Context) string {
-	if u := c.GetString("username"); u != "" {
-		return sanitizeOperator(u)
-	}
-	if q := c.Query("operator"); q != "" {
-		return sanitizeOperator(q)
-	}
-	return "cli"
+	return op
 }
 
 func (h *GlobalEgressHandler) Get(c *gin.Context) {
-	view, err := h.svc.GetGlobalEgressView(c.Request.Context())
+	policy, err := h.svc.GetGlobalEgressPolicy(c.Request.Context())
 	if err != nil {
 		logging.G(c.Request.Context()).Errorf("nodemgmt-global-egress: get failed: %v", err)
 		MapNodeError(c, err)
 		return
 	}
-	httputil.WriteJSON(c, http.StatusOK, view)
+	httputil.WriteJSON(c, http.StatusOK, policy)
 }
 
 func (h *GlobalEgressHandler) Replace(c *gin.Context) {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxGlobalEgressBodyBytes)
+	dec := json.NewDecoder(c.Request.Body)
+	dec.DisallowUnknownFields()
 	var req model.GlobalEgressReplaceRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := dec.Decode(&req); err != nil {
 		httputil.WriteError(c, http.StatusBadRequest, "invalid body: "+err.Error())
 		return
 	}
 	op := h.operator(c)
-	view, err := h.svc.ReplaceGlobalEgressPolicy(c.Request.Context(), &req, op)
+	policy, err := h.svc.ReplaceGlobalEgressPolicy(c.Request.Context(), &req, op)
 	if err != nil {
 		logging.G(c.Request.Context()).Errorf("nodemgmt-global-egress: replace failed: operator=%s: %v", op, err)
 		MapNodeError(c, err)
 		return
 	}
-	httputil.WriteJSON(c, http.StatusOK, view)
+	httputil.WriteJSON(c, http.StatusOK, policy)
 }

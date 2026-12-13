@@ -64,11 +64,11 @@ CubeVS 的基础 IP 策略优先级是：
 也就是说，策略优先级是：**`global_deny_out`（除非被 `global_allow_out` 豁免） > 沙箱 `allow_out_v3` > 沙箱 `deny_out` > default allow**。
 
 ::: warning 内置内网保护
-平台全局策略默认阻止所有非公网 IPv4 网段（RFC 6890，含 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16` 及 `203.0.113.0/24` 等示例网段）以及宿主机本地地址，沙箱级的 `allow_out` 无法绕过该层。
+平台全局出网策略内置了全部 14 个非公网 IPv4 网段（RFC 6890，含 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16` 及 `203.0.113.0/24` 等示例网段）与宿主机本地地址（`auto_deny_node_local: true`）。新装集群默认 `enabled: false`，便于运维先按需配好黑白名单豁免后再开启。
 
-如果业务沙箱需要访问内网服务、自定义私网 DNS 或同宿主机 `nodeIP:hostPort` hairpin，须先由平台管理员在 `global_allow_out` 中放行（见下文[平台全局出网策略](#平台全局出网策略)），同时沙箱侧也要允许该目标。
+开启后，沙箱级的 `allow_out` 无法绕过该层。如果业务沙箱需要访问内网服务、自定义私网 DNS 或同宿主机 `nodeIP:hostPort` hairpin，须先由平台管理员在 `global_allow_out` 中放行（见下文[平台全局出网策略](#平台全局出网策略)），同时沙箱侧也要允许该目标。
 
-当 `allow_internet_access=false` 时，沙箱安装 `0.0.0.0/0` 兜底拒绝；显式 `allow_out` 和 L7 目标可以覆盖沙箱的 deny-all，但不能覆盖平台全局黑名单。
+当 `allow_internet_access=false` 时，沙箱安装 `0.0.0.0/0` 兜底拒绝；显式 `allow_out` 和 L7 目标可以覆盖沙箱的 deny-all，但在平台全局策略开启时不能覆盖平台全局黑名单。
 :::
 
 ## 数量上限
@@ -857,9 +857,10 @@ cubeopscli cluster global-egress set --enabled=true --revision 4
 
 使用说明：
 
-- **纯 Pull 收敛**：OpsAgent 默认每 `10s`（`global_egress_reconcile_interval`）从 CubeOps 拉取集群策略并原子写入 `dynamicconf/global-egress.json`；Cubelet 监听该文件热更新 CubeVS eBPF map，并在心跳中上报 `applied_revision`。
+- **新装默认关闭，先配规则再开启**：数据库为空时 CubeOps 仅初始化一次默认策略（`enabled` 默认 `false`，可通过 `CUBE_OPS_GLOBAL_EGRESS_ENABLED` / `cubeNode.network.globalEgressPolicy.enabled` 控制；同时预置 14 条 RFC 6890 非公网 `deny_out`、`auto_allow_default_dns: true`、`auto_deny_node_local: true`）。建议安装完成后先通过 `cubeopscli cluster global-egress set` 配好所需的 `allow_out`/`deny_out` 规则，再执行 `--enabled=true` 开启拦截。
+- **纯 Pull 收敛**：OpsAgent 默认每 `10s`（`global_egress_reconcile_interval`）从 CubeOps 的 `GET /internal/v1/cluster/network/global-egress-policy` 拉取集群策略并原子写入 `dynamicconf/global-egress.json`；Cubelet 每 `5s` 定时重载该文件热更新 CubeVS eBPF map，并在心跳中上报 `applied_revision` / `last_error`（通过 `/api/v1/nodes` 暴露，并由 `cubeopscli cluster global-egress get` 按需汇总收敛状态）。
+- **整份替换 PUT 与乐观锁**：`GET` 返回带版本号的完整策略，`PUT` 整份替换策略并要求传入 `revision`（版本冲突返回 `409 Conflict`）；`cubeopscli cluster global-egress set` 在使用行内参数时会在客户端自动完成读取-修改-写回。
 - **显式 `enabled` 开关**：将 `enabled` 设为 `false` 会同时清空 `global_allow_out` 和 `global_deny_out` 两张 BPF map，同时保留数据库与策略文件中的规则，便于灰度切换或紧急回滚。
 - **自动放行项**：平台默认 DNS（开启 `auto_allow_default_dns` 时自动放行 53 端口 TCP/UDP）和 `operator_allow_out`（现同时支持 IPv4 CIDR 与 `<ip>:<port>:tcp|udp`、`<ip>:icmp`）会自动加入 `global_allow_out`。
 - **两层叠加语义**：`global_allow_out` 仅豁免 `global_deny_out`，沙箱自身的 `allow_out` / `deny_out` 仍然生效；`global_allow_out` 不允许配置 `0.0.0.0/0`。
-- **升级提示**：若启动时 `dynamicconf/global-egress.json` 尚不存在，新版 Cubelet 会以 fail-closed 方式先启用内置 RFC 6890 与节点本地拦截，直到 OpsAgent 拉取到集群策略。存量沙箱如果依赖私网或 VPC 服务、`default_dns_servers` 之外的私网 DNS，或同机 hairpin，可提前在升级初始配置中预置豁免（`cubeNode.network.globalEgressPolicy.allowOut` 或 `CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT`，逗号分隔），或先将 `cubeNode.network.globalEgressPolicy.enabled: false`（`CUBE_OPS_GLOBAL_EGRESS_ENABLED=false`）保持关闭后再按需开启。
-- **降级提示**：回退到旧版本 Cubelet 前，需先移除 `common.operator_allow_out` 中的端口级条目（旧版仅支持纯 IPv4 CIDR）。
+- **升级与降级提示**：从旧版本升级时初始策略默认 `enabled: false`，不会影响存量私网/VPC 业务，待通过 `cubeopscli` 配好放行规则后再开启即可。回退到旧版本 Cubelet 前，需先移除 `common.operator_allow_out` 中的端口级条目（旧版仅支持纯 IPv4 CIDR）。

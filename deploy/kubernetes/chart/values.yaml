@@ -883,23 +883,14 @@ cubeNode:
     # config.toml value.
     mtu: "auto"
     # Platform-wide global egress policy evaluated before per-sandbox rules on
-    # the CubeVS eBPF datapath. Helm applies these values on install and on
-    # later upgrades until an operator edits the policy at runtime. After that,
-    # upgrades leave the stored policy alone.
+    # the CubeVS eBPF datapath. Seeded once on initial install when no policy
+    # record exists in DB yet (with the 14 RFC 6890 non-public CIDRs,
+    # auto_allow_default_dns=true, auto_deny_node_local=true).
+    # Defaults to enabled=false so operators can configure allow_out/deny_out
+    # rules via `cubeopscli cluster global-egress set` before enabling.
+    # Subsequent upgrades leave the stored policy untouched.
     globalEgressPolicy:
-      # Set to false to disable global egress policy enforcement while keeping
-      # configured rules intact (Cubelet empties both global BPF maps).
-      enabled: true
-      # Omit or leave null to use built-in RFC 6890 non-public IPv4 defaults
-      # (14 CIDRs). Set an explicit list (including []) to override defaults.
-      denyOut: null
-      # IPv4 CIDRs or port-scoped IPv4 targets (<ipv4>[/32]:<port>:tcp|udp,
-      # <ipv4>[/32]:icmp) exempted from global_deny_out. Sandbox policy still applies.
-      allowOut: []
-      # Auto-expand platform default_dns_servers into <ip>:53:udp and <ip>:53:tcp.
-      autoAllowDefaultDns: true
-      # Auto-append node-local CIDRs (nodenic_ip/32, cube_router_nat_ip/32, sandbox_cidr, cube_router_cidr).
-      autoDenyNodeLocal: true
+      enabled: false
 
   dns:
     clusterDomain: cluster.local

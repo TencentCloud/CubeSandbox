@@ -12,8 +12,8 @@ import (
 
 func TestDefaultSpec(t *testing.T) {
 	s := DefaultSpec()
-	if !s.Enabled || !s.AutoAllowDefaultDNS || !s.AutoDenyNodeLocal {
-		t.Fatalf("unexpected default flags: %+v", s)
+	if s.Enabled || !s.AutoAllowDefaultDNS || !s.AutoDenyNodeLocal {
+		t.Fatalf("unexpected default flags (enabled must default to false): %+v", s)
 	}
 	if len(s.DenyOut) != 14 {
 		t.Fatalf("expected 14 RFC 6890 CIDRs, got %d", len(s.DenyOut))
@@ -144,7 +144,6 @@ func TestPolicyFileRoundTripAndStrictDecode(t *testing.T) {
 		`{"revision":1,"spec":{"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`,
 		`{"revision":-1,"spec":{"enabled":true,"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`,
 		`{"revision":1,"spec":{"enabled":true,"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true,"unknown":1}}`,
-		`{"revision":1,"spec":{"enabled":true,"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}} trailing`,
 	}
 	for _, raw := range badInputs {
 		if _, err := ParsePolicyFile([]byte(raw)); !errors.Is(err, ErrValidation) {

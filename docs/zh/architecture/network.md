@@ -281,7 +281,7 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 
 使用 hairpin 的注意点：
 
-- **出网策略照常生效（默认禁止）**。平台全局策略先于沙箱策略生效，默认拦截私网和节点本地网段，因此同机 hairpin 在把母机地址写成 IPv4 CIDR（例如 `<nodeIP>/32`）放行之前一直关闭。关闭 `auto_deny_node_local` 不会去掉这些私网段。沙箱侧仍需在 `allow_out` 中放行。
+- **出网策略照常生效**。启用平台全局出网策略后，全局策略先于沙箱策略生效并拦截私网和节点本地网段，因此同机 hairpin 在把母机地址写成 IPv4 CIDR（例如 `<nodeIP>/32`）放行之前一直关闭。关闭 `auto_deny_node_local` 不会去掉这些私网段。沙箱侧仍需在 `allow_out` 中放行。
 - **不支持对母机 IP 配置 L7 域名规则**：hairpin 报文若被判定为 L7 代理流量会被直接 RST（L7 代理解析的是外部服务，从宿主协议栈无法触达 hostPort）。
 - SNAT 临时端口段（`30000` 起）与 hostPort 段（`20000`--`29999`）不重叠，回包在主网卡 ingress 上不会误命中 `remote_port_mapping`。
 - 每条 hairpin 连接会建立一对常规 SNAT 会话（egress + ingress），由现有会话回收器按超时清理；沙箱回滚的 generation 语义与普通出口连接一致。

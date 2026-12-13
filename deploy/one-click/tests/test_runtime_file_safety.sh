@@ -1540,16 +1540,9 @@ test_ops_global_egress_wiring() {
   local install_sh="${ONE_CLICK_DIR}/install.sh"
   local start_sh="${ONE_CLICK_DIR}/scripts/systemd/cubeops-start.sh"
   local env_example="${ONE_CLICK_DIR}/env.example"
-  for key in \
-    CUBE_OPS_GLOBAL_EGRESS_ENABLED \
-    CUBE_OPS_GLOBAL_EGRESS_DENY_OUT \
-    CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT \
-    CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS \
-    CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL; do
-    assert_contains "${env_example}" "${key}="
-    assert_contains "${install_sh}" "upsert_env_kv \"\${RUNTIME_ENV_FILE}\" \"${key}\" \"\${${key}:-}\""
-    assert_contains "${start_sh}" "${key}"
-  done
+  assert_contains "${env_example}" "CUBE_OPS_GLOBAL_EGRESS_ENABLED=false"
+  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_ENABLED" "${CUBE_OPS_GLOBAL_EGRESS_ENABLED:-false}"'
+  assert_contains "${start_sh}" "CUBE_OPS_GLOBAL_EGRESS_ENABLED"
 }
 
 test_ops_global_egress_wiring

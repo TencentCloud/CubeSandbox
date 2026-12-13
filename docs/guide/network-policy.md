@@ -64,11 +64,11 @@ CubeVS evaluates the base IP policy in this order:
 In short, policy priority is: **`global_deny_out` (unless exempted by `global_allow_out`) > sandbox `allow_out_v3` > sandbox `deny_out` > default allow**.
 
 ::: warning Built-in protection for internal networks
-By default, the platform global policy blocks all non-public IPv4 ranges (RFC 6890, including private networks such as `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, link-local `169.254.0.0/16`, and documentation ranges like `203.0.113.0/24`) as well as node-local addresses. Sandbox `allow_out` rules cannot bypass this layer.
+The platform global egress policy comes pre-populated with all 14 non-public IPv4 ranges (RFC 6890, including `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, link-local `169.254.0.0/16`, and documentation ranges like `203.0.113.0/24`) and node-local addresses (`auto_deny_node_local: true`), and starts with `enabled: false` on fresh installs so operators can configure allow/deny exemptions before enabling it.
 
-To allow sandboxes to reach an internal address (such as a VPC service, custom private DNS, or same-host `nodeIP:hostPort` hairpin), a platform operator must first exempt it in `global_allow_out` (see [Platform global egress policy](#platform-global-egress-policy) below), and the sandbox policy must also allow it.
+Once enabled, sandbox `allow_out` rules cannot bypass this layer. To allow sandboxes to reach an internal address (such as a VPC service, custom private DNS, or same-host `nodeIP:hostPort` hairpin), a platform operator must first exempt it in `global_allow_out` (see [Platform global egress policy](#platform-global-egress-policy) below), and the sandbox policy must also allow it.
 
-When `allow_internet_access=false`, the sandbox installs `0.0.0.0/0` as deny-all; explicit `allow_out` and L7 targets override the sandbox deny-all, but not the platform global denylist.
+When `allow_internet_access=false`, the sandbox installs `0.0.0.0/0` as deny-all; explicit `allow_out` and L7 targets override the sandbox deny-all, but not the platform global denylist when enabled.
 :::
 
 ## Entry limits
@@ -857,9 +857,10 @@ cubeopscli cluster global-egress set --enabled=true --revision 4
 
 Key behaviors:
 
-- **Pull-only convergence**: OpsAgent pulls the cluster policy from CubeOps every `10s` by default (`global_egress_reconcile_interval`) and atomically writes `dynamicconf/global-egress.json`. Cubelet watches that file, updates CubeVS eBPF maps live without restarting, and reports `applied_revision` in heartbeats.
+- **Disabled by default on fresh installs**: CubeOps seeds the initial policy once when no record exists in DB yet, with `enabled: false` (controlled by `CUBE_OPS_GLOBAL_EGRESS_ENABLED` / `cubeNode.network.globalEgressPolicy.enabled`), all 14 RFC 6890 non-public CIDRs in `deny_out`, `auto_allow_default_dns: true`, and `auto_deny_node_local: true`. Configure your `allow_out`/`deny_out` rules via `cubeopscli cluster global-egress set` after installation, then turn enforcement on with `--enabled=true`.
+- **Pull-only convergence**: OpsAgent pulls `GET /internal/v1/cluster/network/global-egress-policy` from CubeOps every `10s` by default (`global_egress_reconcile_interval`) and atomically writes `dynamicconf/global-egress.json`. Cubelet reconciles that file every `5s`, updates CubeVS eBPF maps live without restarting, and reports `applied_revision` / `last_error` in heartbeats (exposed on `/api/v1/nodes` and summarized by `cubeopscli cluster global-egress get`).
+- **Full-replace PUT with optimistic concurrency**: `GET` returns the versioned policy and `PUT` replaces the complete spec with a required `revision` check (`409 Conflict` on mismatch). `cubeopscli cluster global-egress set` performs read-modify-write automatically for inline flags.
 - **Explicit `enabled` toggle**: Setting `enabled: false` empties both `global_allow_out` and `global_deny_out` BPF maps while preserving configured rules in CubeOps and `global-egress.json` for instant rollback or opt-out.
 - **Default exemptions**: Platform `default_dns_servers` (port 53 UDP/TCP, when `auto_allow_default_dns` is enabled) and `operator_allow_out` (which supports IPv4 CIDRs as well as `<ip>:<port>:tcp|udp` and `<ip>:icmp`) are automatically added to `global_allow_out`.
 - **Two-layer precedence**: `global_allow_out` skips `global_deny_out` only; sandbox-level `allow_out` and `deny_out` still apply. `0.0.0.0/0` is not allowed in `global_allow_out`.
-- **Upgrades**: If `dynamicconf/global-egress.json` does not exist yet at startup, the new Cubelet enforces built-in RFC 6890 and node-local defaults fail-closed until OpsAgent pulls the cluster policy. If existing sandboxes need private or VPC services, custom private DNS outside `default_dns_servers`, or same-host hairpin, either pre-seed those destinations (`cubeNode.network.globalEgressPolicy.allowOut` or `CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT`, comma-separated IPv4 CIDRs/targets) or opt out initially with `cubeNode.network.globalEgressPolicy.enabled: false` (`CUBE_OPS_GLOBAL_EGRESS_ENABLED=false`).
-- **Rollbacks**: Before downgrading to an older Cubelet release, remove any port-scoped entries from `common.operator_allow_out` (older releases accept IPv4 CIDRs only).
+- **Upgrades & rollbacks**: On upgrades from older releases, the initial policy defaults to `enabled: false` so existing private/VPC workloads are unaffected until you configure exemptions and enable it. Before downgrading to an older Cubelet release, remove any port-scoped entries from `common.operator_allow_out` (older releases accept IPv4 CIDRs only).

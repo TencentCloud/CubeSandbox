@@ -11,8 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -24,19 +24,11 @@ const (
 	MaxKernelEntries = 4096
 
 	// MaxUserEntries bounds operator-configured deny_out and allow_out lists.
-	// Keeping user entries well below MaxKernelEntries reserves headroom for
-	// Cubelet auto-appended entries (node-local CIDRs, default DNS servers,
-	// operator_allow_out) and guarantees put-before-delete map updates never hit E2BIG.
 	MaxUserEntries = 512
 
 	// PolicyFileName is the dedicated policy file managed by OpsAgent and
 	// watched by Cubelet inside the dynamicconf directory.
 	PolicyFileName = "global-egress.json"
-
-	// SourceBootstrap marks a cluster policy seeded from install-time config.
-	SourceBootstrap = "bootstrap"
-	// SourceRuntime marks a cluster policy modified via runtime API/CLI.
-	SourceRuntime = "runtime"
 )
 
 // ErrValidation marks policy validation failures so callers can distinguish
@@ -82,6 +74,51 @@ type Spec struct {
 	UpdatedAt           time.Time `json:"updated_at,omitempty"`
 }
 
+// SpecInput holds required pointer fields for strict JSON decoding (shared by
+// global-egress.json and CubeOps full-replace PUT).
+type SpecInput struct {
+	Enabled             *bool      `json:"enabled"`
+	DenyOut             *[]string  `json:"deny_out"`
+	AllowOut            *[]string  `json:"allow_out"`
+	AutoAllowDefaultDNS *bool      `json:"auto_allow_default_dns"`
+	AutoDenyNodeLocal   *bool      `json:"auto_deny_node_local"`
+	UpdatedAt           *time.Time `json:"updated_at,omitempty"`
+}
+
+// ValidateAndNormalize checks all required fields are present and normalizes the spec.
+func (in *SpecInput) ValidateAndNormalize() (Spec, error) {
+	if in == nil {
+		return Spec{}, fmt.Errorf("%w: missing spec", ErrValidation)
+	}
+	if in.Enabled == nil {
+		return Spec{}, fmt.Errorf("%w: enabled is required", ErrValidation)
+	}
+	if in.DenyOut == nil {
+		return Spec{}, fmt.Errorf("%w: deny_out is required", ErrValidation)
+	}
+	if in.AllowOut == nil {
+		return Spec{}, fmt.Errorf("%w: allow_out is required", ErrValidation)
+	}
+	if in.AutoAllowDefaultDNS == nil {
+		return Spec{}, fmt.Errorf("%w: auto_allow_default_dns is required", ErrValidation)
+	}
+	if in.AutoDenyNodeLocal == nil {
+		return Spec{}, fmt.Errorf("%w: auto_deny_node_local is required", ErrValidation)
+	}
+	var updatedAt time.Time
+	if in.UpdatedAt != nil {
+		updatedAt = *in.UpdatedAt
+	}
+	return NormalizeSpec(Spec{
+		Enabled:             *in.Enabled,
+		DenyOut:             *in.DenyOut,
+		AllowOut:            *in.AllowOut,
+		AutoAllowDefaultDNS: *in.AutoAllowDefaultDNS,
+		AutoDenyNodeLocal:   *in.AutoDenyNodeLocal,
+		UpdatedAt:           updatedAt,
+	})
+}
+
 // PolicyFile is the on-disk envelope written atomically by OpsAgent and read
 // by Cubelet from dynamicconf/global-egress.json.
 type PolicyFile struct {
@@ -107,14 +144,14 @@ type ParsedAllowTarget struct {
 	Proto      Proto
 }
 
-// DefaultSpec returns a fresh copy of the built-in default global egress spec
-// (enabled with all 14 RFC 6890 non-public CIDRs, auto DNS allow, auto node-local deny).
+// DefaultSpec returns a fresh copy of the built-in default global egress spec.
+// Enforcement is disabled by default (Enabled: false) so fresh installs let
+// operators configure allow_out/deny_out exemptions before turning it on.
 func DefaultSpec() Spec {
-	deny := make([]string, len(DefaultDenyOutCIDRs))
-	copy(deny, DefaultDenyOutCIDRs)
+	deny := append([]string(nil), DefaultDenyOutCIDRs...)
 	sort.Strings(deny)
 	return Spec{
-		Enabled:             true,
+		Enabled:             false,
 		DenyOut:             deny,
 		AllowOut:            []string{},
 		AutoAllowDefaultDNS: true,
@@ -125,10 +162,7 @@ func DefaultSpec() Spec {
 // ParseDenyTarget parses and validates a strict IPv4 CIDR target.
 func ParseDenyTarget(raw string) (ParsedDenyTarget, error) {
 	t := strings.TrimSpace(raw)
-	if t == "" {
-		return ParsedDenyTarget{}, fmt.Errorf("%w: empty CIDR", ErrValidation)
-	}
-	if strings.Contains(t, ":") {
+	if t == "" || strings.Contains(t, ":") {
 		return ParsedDenyTarget{}, fmt.Errorf("%w: must be a strict IPv4 CIDR", ErrValidation)
 	}
 	ip, ipNet, err := net.ParseCIDR(t)
@@ -142,11 +176,7 @@ func ParseDenyTarget(raw string) (ParsedDenyTarget, error) {
 	}
 	var out [4]byte
 	copy(out[:], ip4)
-	return ParsedDenyTarget{
-		Canonical: ipNet.String(),
-		IP:        out,
-		PrefixLen: uint8(ones),
-	}, nil
+	return ParsedDenyTarget{Canonical: ipNet.String(), IP: out, PrefixLen: uint8(ones)}, nil
 }
 
 // ValidateDenyTarget validates a strict IPv4 CIDR and returns its canonical form.
@@ -177,14 +207,7 @@ func ParseAllowTarget(raw string) (ParsedAllowTarget, error) {
 			if err != nil {
 				return ParsedAllowTarget{}, err
 			}
-			return ParsedAllowTarget{
-				Canonical:  ipStr + ":icmp",
-				IP:         ip4,
-				PrefixLen:  32,
-				PortScoped: true,
-				Port:       0,
-				Proto:      ProtoICMP,
-			}, nil
+			return ParsedAllowTarget{Canonical: ipStr + ":icmp", IP: ip4, PrefixLen: 32, PortScoped: true, Proto: ProtoICMP}, nil
 		case 3:
 			ip4, ipStr, err := parseHostIPv4(parts[0])
 			if err != nil {
@@ -222,15 +245,13 @@ func ParseAllowTarget(raw string) (ParsedAllowTarget, error) {
 		return ParsedAllowTarget{}, err
 	}
 	if deny.PrefixLen == 0 {
-		return ParsedAllowTarget{}, fmt.Errorf("%w: /0 CIDR is not allowed in global allow_out (would bypass all global_deny_out rules)", ErrValidation)
+		return ParsedAllowTarget{}, fmt.Errorf("%w: /0 CIDR is not allowed in global allow_out", ErrValidation)
 	}
 	return ParsedAllowTarget{
-		Canonical:  deny.Canonical,
-		IP:         deny.IP,
-		PrefixLen:  deny.PrefixLen,
-		PortScoped: false,
-		Port:       0,
-		Proto:      ProtoAny,
+		Canonical: deny.Canonical,
+		IP:        deny.IP,
+		PrefixLen: deny.PrefixLen,
+		Proto:     ProtoAny,
 	}, nil
 }
 
@@ -251,8 +272,7 @@ func ParseAllowTCPPort(raw string) (string, uint16, bool) {
 	if err != nil || !parsed.PortScoped || parsed.Proto != ProtoTCP {
 		return "", 0, false
 	}
-	ip := net.IPv4(parsed.IP[0], parsed.IP[1], parsed.IP[2], parsed.IP[3]).String()
-	return ip, parsed.Port, true
+	return net.IPv4(parsed.IP[0], parsed.IP[1], parsed.IP[2], parsed.IP[3]).String(), parsed.Port, true
 }
 
 func parseHostIPv4(raw string) ([4]byte, string, error) {
@@ -260,17 +280,14 @@ func parseHostIPv4(raw string) ([4]byte, string, error) {
 	if raw == "" || strings.TrimSpace(raw) != raw || strings.Contains(raw, ":") {
 		return zero, "", fmt.Errorf("%w: invalid IPv4 host %q", ErrValidation, raw)
 	}
-	if addr, prefix, ok := strings.Cut(raw, "/"); ok {
-		ip := net.ParseIP(addr)
-		ip4 := ip.To4()
-		if prefix != "32" || ip == nil || ip4 == nil || strings.Contains(addr, ":") {
+	addr := raw
+	if a, prefix, ok := strings.Cut(raw, "/"); ok {
+		if prefix != "32" {
 			return zero, "", fmt.Errorf("%w: port-scoped target requires /32 IPv4 host, got %q", ErrValidation, raw)
 		}
-		var out [4]byte
-		copy(out[:], ip4)
-		return out, ip4.String(), nil
+		addr = a
 	}
-	ip := net.ParseIP(raw)
+	ip := net.ParseIP(addr)
 	ip4 := ip.To4()
 	if ip == nil || ip4 == nil {
 		return zero, "", fmt.Errorf("%w: invalid IPv4 address %q", ErrValidation, raw)
@@ -297,43 +314,36 @@ func parseCanonicalPort(s string) (uint16, bool) {
 	return uint16(n), true
 }
 
+func normalizeTargetList(field string, raw []string, validate func(string) (string, error)) ([]string, error) {
+	if len(raw) > MaxUserEntries {
+		return nil, fmt.Errorf("%w: %s exceeds max entries (%d)", ErrValidation, field, MaxUserEntries)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		c, err := validate(item)
+		if err != nil {
+			return nil, fmt.Errorf("%s %q: %w", field, item, err)
+		}
+		if _, dup := seen[c]; !dup {
+			seen[c] = struct{}{}
+			out = append(out, c)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // NormalizeSpec validates, deduplicates, and sorts a Spec.
 func NormalizeSpec(in Spec) (Spec, error) {
-	if len(in.DenyOut) > MaxUserEntries {
-		return Spec{}, fmt.Errorf("%w: deny_out exceeds max entries (%d)", ErrValidation, MaxUserEntries)
+	deny, err := normalizeTargetList("deny_out", in.DenyOut, ValidateDenyTarget)
+	if err != nil {
+		return Spec{}, err
 	}
-	if len(in.AllowOut) > MaxUserEntries {
-		return Spec{}, fmt.Errorf("%w: allow_out exceeds max entries (%d)", ErrValidation, MaxUserEntries)
+	allow, err := normalizeTargetList("allow_out", in.AllowOut, ValidateAllowTarget)
+	if err != nil {
+		return Spec{}, err
 	}
-
-	denySet := make(map[string]struct{}, len(in.DenyOut))
-	for _, raw := range in.DenyOut {
-		c, err := ValidateDenyTarget(raw)
-		if err != nil {
-			return Spec{}, fmt.Errorf("deny_out %q: %w", raw, err)
-		}
-		denySet[c] = struct{}{}
-	}
-	deny := make([]string, 0, len(denySet))
-	for c := range denySet {
-		deny = append(deny, c)
-	}
-	sort.Strings(deny)
-
-	allowSet := make(map[string]struct{}, len(in.AllowOut))
-	for _, raw := range in.AllowOut {
-		c, err := ValidateAllowTarget(raw)
-		if err != nil {
-			return Spec{}, fmt.Errorf("allow_out %q: %w", raw, err)
-		}
-		allowSet[c] = struct{}{}
-	}
-	allow := make([]string, 0, len(allowSet))
-	for c := range allowSet {
-		allow = append(allow, c)
-	}
-	sort.Strings(allow)
-
 	return Spec{
 		Enabled:             in.Enabled,
 		DenyOut:             deny,
@@ -353,10 +363,16 @@ func NormalizePolicyFile(in PolicyFile) (PolicyFile, error) {
 	if err != nil {
 		return PolicyFile{}, err
 	}
-	return PolicyFile{
-		Revision: in.Revision,
-		Spec:     spec,
-	}, nil
+	return PolicyFile{Revision: in.Revision, Spec: spec}, nil
+}
+
+// EncodePolicyFile renders a pre-normalized PolicyFile as deterministic indented JSON.
+func EncodePolicyFile(norm PolicyFile) ([]byte, error) {
+	raw, err := json.MarshalIndent(norm, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
 }
 
 // MarshalPolicyFile normalizes pf and renders deterministic indented JSON.
@@ -365,100 +381,38 @@ func MarshalPolicyFile(pf PolicyFile) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := json.MarshalIndent(norm, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(raw, '\n'), nil
-}
-
-type rawPolicySpec struct {
-	Enabled             *bool      `json:"enabled"`
-	DenyOut             *[]string  `json:"deny_out"`
-	AllowOut            *[]string  `json:"allow_out"`
-	AutoAllowDefaultDNS *bool      `json:"auto_allow_default_dns"`
-	AutoDenyNodeLocal   *bool      `json:"auto_deny_node_local"`
-	UpdatedAt           *time.Time `json:"updated_at,omitempty"`
-}
-
-type rawPolicyFile struct {
-	Revision *int64         `json:"revision"`
-	Spec     *rawPolicySpec `json:"spec"`
+	return EncodePolicyFile(norm)
 }
 
 // ParsePolicyFile strictly decodes and validates a global-egress.json file.
-// All required fields must be present so a truncated or malformed file can
-// never silently flip Enabled to false.
 func ParsePolicyFile(data []byte) (PolicyFile, error) {
-	var raw rawPolicyFile
+	var raw struct {
+		Revision *int64     `json:"revision"`
+		Spec     *SpecInput `json:"spec"`
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&raw); err != nil {
 		return PolicyFile{}, fmt.Errorf("%w: decode policy file: %v", ErrValidation, err)
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return PolicyFile{}, fmt.Errorf("%w: unexpected trailing data in policy file", ErrValidation)
-	}
 	if raw.Revision == nil {
 		return PolicyFile{}, fmt.Errorf("%w: missing revision", ErrValidation)
 	}
-	if raw.Spec == nil {
-		return PolicyFile{}, fmt.Errorf("%w: missing spec", ErrValidation)
+	spec, err := raw.Spec.ValidateAndNormalize()
+	if err != nil {
+		return PolicyFile{}, err
 	}
-	if raw.Spec.Enabled == nil {
-		return PolicyFile{}, fmt.Errorf("%w: missing spec.enabled", ErrValidation)
-	}
-	if raw.Spec.DenyOut == nil {
-		return PolicyFile{}, fmt.Errorf("%w: missing spec.deny_out", ErrValidation)
-	}
-	if raw.Spec.AllowOut == nil {
-		return PolicyFile{}, fmt.Errorf("%w: missing spec.allow_out", ErrValidation)
-	}
-	if raw.Spec.AutoAllowDefaultDNS == nil {
-		return PolicyFile{}, fmt.Errorf("%w: missing spec.auto_allow_default_dns", ErrValidation)
-	}
-	if raw.Spec.AutoDenyNodeLocal == nil {
-		return PolicyFile{}, fmt.Errorf("%w: missing spec.auto_deny_node_local", ErrValidation)
-	}
-	var updatedAt time.Time
-	if raw.Spec.UpdatedAt != nil {
-		updatedAt = *raw.Spec.UpdatedAt
-	}
-	return NormalizePolicyFile(PolicyFile{
-		Revision: *raw.Revision,
-		Spec: Spec{
-			Enabled:             *raw.Spec.Enabled,
-			DenyOut:             *raw.Spec.DenyOut,
-			AllowOut:            *raw.Spec.AllowOut,
-			AutoAllowDefaultDNS: *raw.Spec.AutoAllowDefaultDNS,
-			AutoDenyNodeLocal:   *raw.Spec.AutoDenyNodeLocal,
-			UpdatedAt:           updatedAt,
-		},
-	})
+	return NormalizePolicyFile(PolicyFile{Revision: *raw.Revision, Spec: spec})
 }
 
 // EqualSpec reports whether two normalized specs have identical enforcement
 // semantics (ignoring UpdatedAt metadata).
 func EqualSpec(a, b Spec) bool {
-	if a.Enabled != b.Enabled ||
-		a.AutoAllowDefaultDNS != b.AutoAllowDefaultDNS ||
-		a.AutoDenyNodeLocal != b.AutoDenyNodeLocal ||
-		len(a.DenyOut) != len(b.DenyOut) ||
-		len(a.AllowOut) != len(b.AllowOut) {
-		return false
-	}
-	for i := range a.DenyOut {
-		if a.DenyOut[i] != b.DenyOut[i] {
-			return false
-		}
-	}
-	for i := range a.AllowOut {
-		if a.AllowOut[i] != b.AllowOut[i] {
-			return false
-		}
-	}
-	return true
+	return a.Enabled == b.Enabled &&
+		a.AutoAllowDefaultDNS == b.AutoAllowDefaultDNS &&
+		a.AutoDenyNodeLocal == b.AutoDenyNodeLocal &&
+		slices.Equal(a.DenyOut, b.DenyOut) &&
+		slices.Equal(a.AllowOut, b.AllowOut)
 }
 
 // EqualPolicyFile reports whether two normalized PolicyFiles carry the same

@@ -415,6 +415,7 @@ cubeCubestor:
 
 ## 下一步
 
+- **配置并开启平台全局出网策略**：全新安装默认以 `enabled: false`（`cubeNode.network.globalEgressPolicy.enabled: false`）初始化集群全局出网策略，并预置 14 条 RFC 6890 非公网 `deny_out` 网段。请在安装完成后先通过 `cubeopscli cluster global-egress set` 配好所需的黑白名单规则，再执行 `--enabled=true` 开启拦截（详见[网络策略](../network-policy.md#平台全局出网策略)）。
 - [Kubernetes 部署概览](./index.md)
 - [架构说明](./architecture.md)
 - [升级](./upgrade.md)

@@ -101,6 +101,7 @@ pytestmark = [
     pytest.mark.sdk_compat,
     pytest.mark.network,
     pytest.mark.p1,
+    pytest.mark.xdist_group("global_egress"),
 ]
 
 

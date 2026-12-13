@@ -460,20 +460,9 @@ func assertHeadSchema(t *testing.T, db *sql.DB) {
 			},
 		},
 		{
-			table: "t_cube_cluster_global_egress_policy",
-			columns: []string{
-				"scope", "enabled", "deny_out_json", "allow_out_json",
-				"auto_allow_default_dns", "auto_deny_node_local",
-				"revision", "source", "updated_by",
-			},
+			table:   "t_cube_cluster_global_egress_policy",
+			columns: []string{"scope", "revision", "spec_json", "updated_by"},
 			indexes: []string{"uniq_global_egress_scope"},
-		},
-		{
-			table: "t_cube_node_registration",
-			columns: []string{
-				"global_egress_revision", "global_egress_deny_count",
-				"global_egress_allow_count", "global_egress_last_error",
-			},
 		},
 		{
 			table:   "t_cube_snapshot_runtime_ref",

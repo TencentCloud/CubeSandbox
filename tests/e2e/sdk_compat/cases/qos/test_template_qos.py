@@ -48,6 +48,7 @@ pytestmark = [
     pytest.mark.p2,
     pytest.mark.slow,
     pytest.mark.self_managed_template,
+    pytest.mark.xdist_group("global_egress"),
 ]
 
 

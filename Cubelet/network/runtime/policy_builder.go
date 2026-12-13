@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
+	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 )
 
 // cloneCubeNetworkConfig deep-copies the request policy before it is stored in
@@ -548,7 +549,7 @@ func withOperatorAllowOut(cfg *CubeNetworkConfig, targets []string) *CubeNetwork
 	}
 	l7TCPPorts := extractL7IPv4TCPPorts(out.Rules)
 	for _, target := range targets {
-		if ip, port, ok := cubevs.ParseGlobalAllowTCPPort(target); ok {
+		if ip, port, ok := globalegress.ParseAllowTCPPort(target); ok {
 			if _, covered := l7TCPPorts[ipPortKey{ip: ip, port: port}]; covered {
 				continue
 			}

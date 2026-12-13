@@ -152,7 +152,7 @@ def test_global_deny_overrides_sandbox_allow_and_hot_reload_exempts_and_toggles_
         _assert_tcp_blocked(sb_deny, node_ip, port_a, e2e_config.probe_timeout)
 
         # 4. Disabling global egress clears global BPF maps cleanly.
-        disabled = ops.replace_policy(revision=updated["revision"], enabled=False)
+        disabled = ops.update_policy(lambda s: s.__setitem__("enabled", False))
         ops.wait_converged(disabled["revision"], timeout=e2e_config.converge_timeout)
         _assert_tcp_ok(sb_allow, node_ip, port_b, e2e_config.probe_timeout)
         _assert_tcp_blocked(sb_deny, node_ip, port_b, e2e_config.probe_timeout)

@@ -11,22 +11,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tencentcloud/CubeSandbox/OpsAgent/internal/upstream"
 	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 )
 
 type fakePuller struct {
-	resp *upstream.GlobalEgressSpecResponse
-	err  error
+	pf  *globalegress.PolicyFile
+	err error
 }
 
-func (f *fakePuller) PullGlobalEgressSpec(_ context.Context, _ string) (*upstream.GlobalEgressSpecResponse, error) {
-	return f.resp, f.err
+func (f *fakePuller) PullGlobalEgressPolicy(_ context.Context) (*globalegress.PolicyFile, error) {
+	return f.pf, f.err
 }
 
 func TestDomainPullOnlyMetadata(t *testing.T) {
 	dir := t.TempDir()
-	d := New("node-1", filepath.Join(dir, "conf.yaml"), 10*time.Second, &fakePuller{})
+	d := New(filepath.Join(dir, "conf.yaml"), 10*time.Second, &fakePuller{})
 	if len(d.Routes()) != 0 {
 		t.Fatalf("expected no HTTP routes for pull-only globalegress domain, got %v", d.Routes())
 	}
@@ -50,13 +49,9 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 		AutoDenyNodeLocal:   true,
 	}
 	puller := &fakePuller{
-		resp: &upstream.GlobalEgressSpecResponse{
-			Managed:  true,
-			Revision: 2,
-			Spec:     &spec,
-		},
+		pf: &globalegress.PolicyFile{Revision: 2, Spec: spec},
 	}
-	d := New("node-1", confPath, 10*time.Second, puller)
+	d := New(confPath, 10*time.Second, puller)
 
 	// 1. First reconcile creates dynamicconf/global-egress.json with normalized entries.
 	d.Reconcile(context.Background())
@@ -89,11 +84,7 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 	// 3. Enabled=false toggle updates the file cleanly while preserving rules.
 	disabled := spec
 	disabled.Enabled = false
-	puller.resp = &upstream.GlobalEgressSpecResponse{
-		Managed:  true,
-		Revision: 3,
-		Spec:     &disabled,
-	}
+	puller.pf = &globalegress.PolicyFile{Revision: 3, Spec: disabled}
 	d.Reconcile(context.Background())
 	raw, err = os.ReadFile(d.PolicyPath())
 	if err != nil {
@@ -122,14 +113,9 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 	}
 
 	// 5. Invalid upstream spec is rejected and preserves last good file.
-	badSpec := globalegress.Spec{
-		Enabled: true,
-		DenyOut: []string{"not-a-cidr"},
-	}
-	puller.resp = &upstream.GlobalEgressSpecResponse{
-		Managed:  true,
+	puller.pf = &globalegress.PolicyFile{
 		Revision: 4,
-		Spec:     &badSpec,
+		Spec:     globalegress.Spec{Enabled: true, DenyOut: []string{"not-a-cidr"}},
 	}
 	d.Reconcile(context.Background())
 	raw, err = os.ReadFile(d.PolicyPath())

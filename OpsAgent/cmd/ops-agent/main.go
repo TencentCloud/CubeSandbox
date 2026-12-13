@@ -46,7 +46,7 @@ func main() {
 
 	upstreamClient := upstream.New(cfg.CubeOpsURL)
 	quotaDomain := quota.New(cfg.NodeID, cfg.DynamicconfPath, cfg.BackupKeep, upstreamClient)
-	globalEgressDomain := globalegress.New(cfg.NodeID, cfg.DynamicconfPath, cfg.GlobalEgressReconcileInterval, upstreamClient)
+	globalEgressDomain := globalegress.New(cfg.DynamicconfPath, cfg.GlobalEgressReconcileInterval, upstreamClient)
 	a := agent.New(cfg, quotaDomain, globalEgressDomain)
 	if err := a.Run(ctx); err != nil && ctx.Err() == nil {
 		cubelog.Errorf("ops-agent exited: %v", err)

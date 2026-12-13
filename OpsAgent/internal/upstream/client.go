@@ -81,17 +81,10 @@ func (c *Client) PullSpec(ctx context.Context, nodeID string) (*SpecResponse, er
 	return &out, nil
 }
 
-// GlobalEgressSpecResponse mirrors CubeOps' ops-agent pull payload for
-// platform-wide global egress policy.
-type GlobalEgressSpecResponse struct {
-	Managed  bool               `json:"managed"`
-	Revision int64              `json:"revision"`
-	Spec     *globalegress.Spec `json:"spec"`
-}
-
-// PullGlobalEgressSpec fetches the cluster global egress policy spec for nodeID.
-func (c *Client) PullGlobalEgressSpec(ctx context.Context, nodeID string) (*GlobalEgressSpecResponse, error) {
-	url := fmt.Sprintf("%s/internal/v1/ops-agent/%s/config/global-egress", c.baseURL, nodeID)
+// PullGlobalEgressPolicy fetches the cluster-wide global egress policy from
+// CubeOps' internal cluster policy endpoint.
+func (c *Client) PullGlobalEgressPolicy(ctx context.Context) (*globalegress.PolicyFile, error) {
+	url := fmt.Sprintf("%s/internal/v1/cluster/network/global-egress-policy", c.baseURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -101,15 +94,12 @@ func (c *Client) PullGlobalEgressSpec(ctx context.Context, nodeID string) (*Glob
 		return nil, fmt.Errorf("cubeops unreachable: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("global egress policy endpoint not found for node %s", nodeID)
-	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("cubeops returned %s", resp.Status)
 	}
-	var out GlobalEgressSpecResponse
+	var out globalegress.PolicyFile
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode global egress spec: %w", err)
+		return nil, fmt.Errorf("decode global egress policy: %w", err)
 	}
 	return &out, nil
 }

@@ -922,56 +922,31 @@ apply_one_click_ops_ratio_intent() {
   return 0
 }
 
-# Snapshot/capture/apply process-env and .env intent for the global egress
-# policy bootstrap keys so upgrades and `CUBE_OPS_GLOBAL_EGRESS_*=... ./install.sh`
-# preserve operator intent into .one-click.env.
-ONE_CLICK_GLOBAL_EGRESS_KEYS=(
-  CUBE_OPS_GLOBAL_EGRESS_ENABLED
-  CUBE_OPS_GLOBAL_EGRESS_DENY_OUT
-  CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT
-  CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS
-  CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL
-)
-declare -A ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT=()
-declare -A ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT=()
-declare -A ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT=()
-
+# Snapshot/capture/apply process-env and .env intent for CUBE_OPS_GLOBAL_EGRESS_ENABLED.
 snapshot_one_click_global_egress_intent() {
   local env_file="$1"
-  local k
-  ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT=()
-  ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT=()
-  ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT=()
-  for k in "${ONE_CLICK_GLOBAL_EGRESS_KEYS[@]}"; do
-    if [[ -n "${!k:-}" ]]; then
-      ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT["$k"]="${!k}"
-    fi
-    if [[ -f "${env_file}" ]] && grep -q "^${k}=" "${env_file}"; then
-      ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT["$k"]=1
-    fi
-  done
+  ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT="${CUBE_OPS_GLOBAL_EGRESS_ENABLED:-}"
+  ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT=""
+  ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT=0
+  if [[ -f "${env_file}" ]] && grep -q "^CUBE_OPS_GLOBAL_EGRESS_ENABLED=" "${env_file}"; then
+    ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT=1
+  fi
   return 0
 }
 
 capture_one_click_global_egress_dotenv_values() {
-  local k
-  for k in "${ONE_CLICK_GLOBAL_EGRESS_KEYS[@]}"; do
-    if [[ "${ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT[$k]:-0}" == "1" && -n "${!k:-}" ]]; then
-      ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT["$k"]="${!k}"
-    fi
-  done
+  if [[ "${ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT:-0}" == "1" && -n "${CUBE_OPS_GLOBAL_EGRESS_ENABLED:-}" ]]; then
+    ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT="${CUBE_OPS_GLOBAL_EGRESS_ENABLED}"
+  fi
   return 0
 }
 
 apply_one_click_global_egress_intent() {
-  local k
-  for k in "${ONE_CLICK_GLOBAL_EGRESS_KEYS[@]}"; do
-    if [[ -n "${ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT[$k]:-}" ]]; then
-      printf -v "$k" '%s' "${ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT[$k]}"
-    elif [[ -n "${ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT[$k]:-}" ]]; then
-      printf -v "$k" '%s' "${ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT[$k]}"
-    fi
-  done
+  if [[ -n "${ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT:-}" ]]; then
+    CUBE_OPS_GLOBAL_EGRESS_ENABLED="${ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT}"
+  elif [[ -n "${ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT:-}" ]]; then
+    CUBE_OPS_GLOBAL_EGRESS_ENABLED="${ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT}"
+  fi
   return 0
 }
 

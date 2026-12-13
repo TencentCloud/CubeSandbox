@@ -475,40 +475,30 @@ default_paused_release_ratio: 1.5
 	}
 }
 
-func TestGlobalEgressPolicyEnvOverrides(t *testing.T) {
+func TestGlobalEgressEnabledEnvOverride(t *testing.T) {
 	dir := t.TempDir()
 	yamlPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(yamlPath, []byte(`database_url: "mysql://root:pass@127.0.0.1:3306/testdb"
-global_egress_policy:
-  allow_out:
-    - "10.20.0.5:443:tcp"
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("CUBE_OPS_CONFIG", yamlPath)
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_ENABLED", "false")
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_DENY_OUT", "[]")
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_ALLOW_OUT", "[]")
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_AUTO_ALLOW_DEFAULT_DNS", "false")
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_AUTO_DENY_NODE_LOCAL", "false")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_ENABLED", "")
 
 	cfg, err := Load()
 	if err != nil {
-		t.Fatalf("Load: %v", err)
+		t.Fatalf("Load default: %v", err)
 	}
-	if cfg.GlobalEgressPolicy.Enabled == nil || *cfg.GlobalEgressPolicy.Enabled {
-		t.Fatalf("expected Enabled=false, got %v", cfg.GlobalEgressPolicy.Enabled)
+	if cfg.GlobalEgressEnabled {
+		t.Fatal("expected GlobalEgressEnabled default=false")
 	}
-	if cfg.GlobalEgressPolicy.DenyOut == nil || len(*cfg.GlobalEgressPolicy.DenyOut) != 0 {
-		t.Fatalf("expected explicit empty DenyOut, got %v", cfg.GlobalEgressPolicy.DenyOut)
+
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_ENABLED", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load override: %v", err)
 	}
-	if len(cfg.GlobalEgressPolicy.AllowOut) != 0 {
-		t.Fatalf("expected explicit empty AllowOut, got %v", cfg.GlobalEgressPolicy.AllowOut)
-	}
-	if cfg.GlobalEgressPolicy.AutoAllowDefaultDNS == nil || *cfg.GlobalEgressPolicy.AutoAllowDefaultDNS {
-		t.Fatalf("expected AutoAllowDefaultDNS=false, got %v", cfg.GlobalEgressPolicy.AutoAllowDefaultDNS)
-	}
-	if cfg.GlobalEgressPolicy.AutoDenyNodeLocal == nil || *cfg.GlobalEgressPolicy.AutoDenyNodeLocal {
-		t.Fatalf("expected AutoDenyNodeLocal=false, got %v", cfg.GlobalEgressPolicy.AutoDenyNodeLocal)
+	if !cfg.GlobalEgressEnabled {
+		t.Fatal("expected GlobalEgressEnabled=true from env override")
 	}
 }

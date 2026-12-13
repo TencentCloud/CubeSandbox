@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
+	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 	"github.com/urfave/cli"
 )
 
@@ -40,39 +41,55 @@ func runBuildSetRequest(t *testing.T, args []string) (model.GlobalEgressReplaceR
 	return got, gotErr
 }
 
-func TestBuildGlobalEgressSetRequest(t *testing.T) {
+func TestBuildGlobalEgressSetRequestAndClientRMW(t *testing.T) {
 	t.Run("rejects empty invocation", func(t *testing.T) {
 		if _, err := runBuildSetRequest(t, nil); err == nil {
 			t.Fatal("expected error when no flags are provided")
 		}
 	})
 
-	t.Run("toggles enabled without touching deny_out", func(t *testing.T) {
-		req, err := runBuildSetRequest(t, []string{"--enabled=false", "--revision", "3"})
+	t.Run("toggles enabled and merges full PUT payload client-side", func(t *testing.T) {
+		overrides, err := runBuildSetRequest(t, []string{"--enabled=true", "--revision", "3"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if req.Enabled == nil || *req.Enabled {
-			t.Fatalf("Enabled = %v, want false", req.Enabled)
+		current := &model.GlobalEgressPolicy{
+			Revision: 3,
+			Spec:     globalegress.DefaultSpec(),
 		}
-		if req.DenyOut != nil || req.AllowOut != nil {
-			t.Fatalf("expected nil DenyOut/AllowOut to preserve stored lists, got deny=%v allow=%v", req.DenyOut, req.AllowOut)
+		merged := mergeGlobalEgressReplaceRequest(current, overrides)
+		if merged.Revision == nil || *merged.Revision != 3 {
+			t.Fatalf("Revision = %v, want 3", merged.Revision)
 		}
-		if req.Revision == nil || *req.Revision != 3 {
-			t.Fatalf("Revision = %v, want 3", req.Revision)
+		if merged.Enabled == nil || !*merged.Enabled {
+			t.Fatalf("Enabled = %v, want true", merged.Enabled)
+		}
+		if merged.DenyOut == nil || len(*merged.DenyOut) != len(globalegress.DefaultDenyOutCIDRs) {
+			t.Fatalf("expected merged DenyOut to keep current list, got %v", merged.DenyOut)
+		}
+		if merged.AllowOut == nil || merged.AutoAllowDefaultDNS == nil || merged.AutoDenyNodeLocal == nil {
+			t.Fatalf("expected all fields populated in full PUT request: %+v", merged)
 		}
 	})
 
 	t.Run("explicit clear-deny and clear-allow", func(t *testing.T) {
-		req, err := runBuildSetRequest(t, []string{"--clear-deny", "--clear-allow"})
+		overrides, err := runBuildSetRequest(t, []string{"--clear-deny", "--clear-allow"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if req.DenyOut == nil || len(*req.DenyOut) != 0 {
-			t.Fatalf("DenyOut = %v, want empty non-nil slice", req.DenyOut)
+		current := &model.GlobalEgressPolicy{
+			Revision: 5,
+			Spec:     globalegress.DefaultSpec(),
 		}
-		if req.AllowOut == nil || len(*req.AllowOut) != 0 {
-			t.Fatalf("AllowOut = %v, want empty non-nil slice", req.AllowOut)
+		merged := mergeGlobalEgressReplaceRequest(current, overrides)
+		if merged.Revision == nil || *merged.Revision != 5 {
+			t.Fatalf("Revision = %v, want 5 from current", merged.Revision)
+		}
+		if merged.DenyOut == nil || len(*merged.DenyOut) != 0 {
+			t.Fatalf("DenyOut = %v, want empty non-nil slice", merged.DenyOut)
+		}
+		if merged.AllowOut == nil || len(*merged.AllowOut) != 0 {
+			t.Fatalf("AllowOut = %v, want empty non-nil slice", merged.AllowOut)
 		}
 	})
 
@@ -121,4 +138,22 @@ func TestBuildGlobalEgressSetRequest(t *testing.T) {
 			t.Fatal("expected error when combining --file and --enabled")
 		}
 	})
+}
+
+func TestBuildGlobalEgressGetViewComputesConvergence(t *testing.T) {
+	policy := &model.GlobalEgressPolicy{
+		Revision:  3,
+		UpdatedBy: "alice",
+		Spec:      globalegress.DefaultSpec(),
+	}
+	nodes := []model.NodeSnapshot{
+		{NodeID: "n-synced", HostIP: "10.0.0.1", GlobalEgress: &model.GlobalEgressReport{AppliedRevision: 3, DenyCount: 16, AllowCount: 2}},
+		{NodeID: "n-drifted", HostIP: "10.0.0.2", GlobalEgress: &model.GlobalEgressReport{AppliedRevision: 2, DenyCount: 16}},
+		{NodeID: "n-err", HostIP: "10.0.0.3", GlobalEgress: &model.GlobalEgressReport{AppliedRevision: 3, LastError: "bpf full"}},
+		{NodeID: "n-unknown", HostIP: "10.0.0.4"},
+	}
+	view := buildGlobalEgressGetView(policy, nodes)
+	if view.SyncedCount != 1 || view.DriftedCount != 2 || view.UnknownCount != 1 {
+		t.Fatalf("unexpected counts: synced=%d drifted=%d unknown=%d", view.SyncedCount, view.DriftedCount, view.UnknownCount)
+	}
 }

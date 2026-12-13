@@ -24,6 +24,7 @@ func TestBuildGlobalEgressPolicyOptionsAggregationAndDisabled(t *testing.T) {
 		OperatorAllowOut:  []string{"10.200.0.5:443:tcp", "10.201.0.0/24"},
 	}
 	spec := globalegress.DefaultSpec()
+	spec.Enabled = true
 	spec.AllowOut = []string{"10.30.0.5:8080:tcp", "10.30.0.5:icmp"}
 	nodeLocal := []string{"192.168.100.5/32", "192.168.0.0/18", "100.64.10.2/32"}
 
@@ -82,7 +83,6 @@ func TestBuildGlobalEgressPolicyOptionsAggregationAndDisabled(t *testing.T) {
 		t.Fatalf("expected operator_allow_out still folded, got %v", optsOff.AllowOut)
 	}
 
-	// Invalid policy entries fail closed.
 	if _, err := BuildGlobalEgressPolicyOptions(globalegress.Spec{
 		Enabled: true,
 		DenyOut: []string{"not-a-cidr"},
@@ -91,7 +91,7 @@ func TestBuildGlobalEgressPolicyOptionsAggregationAndDisabled(t *testing.T) {
 	}
 }
 
-func TestSyncGlobalEgressPolicyFailClosedDefaultReloadRollbackAndWatch(t *testing.T) {
+func TestSyncGlobalEgressPolicyDefaultReloadRollbackAndWatch(t *testing.T) {
 	cubeletconfig.ResetGlobalEgressAppliedStatus()
 	t.Cleanup(cubeletconfig.ResetGlobalEgressAppliedStatus)
 
@@ -109,19 +109,18 @@ func TestSyncGlobalEgressPolicyFailClosedDefaultReloadRollbackAndWatch(t *testin
 		},
 	}
 
-	// 1. Missing policy file falls back fail-closed to RFC 6890 defaults (revision=0).
+	// 1. Missing policy file falls back to DefaultSpec (enabled=false, revision=0 -> empty maps).
 	if err := c.SyncGlobalEgressPolicy(cfg); err != nil {
 		t.Fatalf("SyncGlobalEgressPolicy (missing file): %v", err)
 	}
 	st := cubeletconfig.GetGlobalEgressAppliedStatus()
-	if !st.Synced || st.AppliedRevision != 0 || st.DenyCount == 0 || st.LastError != "" {
+	if !st.Synced || st.AppliedRevision != 0 || st.DenyCount != 0 || st.AllowCount != 0 || st.LastError != "" {
 		t.Fatalf("unexpected default status: %+v", st)
 	}
 	if len(fake.syncedGlobalPolicies) != 1 {
 		t.Fatalf("expected 1 sync call, got %d", len(fake.syncedGlobalPolicies))
 	}
 
-	// 2. Atomic policy file creation applies revision=2.
 	writePolicy := func(pf globalegress.PolicyFile) {
 		t.Helper()
 		raw, err := globalegress.MarshalPolicyFile(pf)
@@ -137,6 +136,7 @@ func TestSyncGlobalEgressPolicyFailClosedDefaultReloadRollbackAndWatch(t *testin
 		}
 	}
 
+	// 2. Atomic policy file creation applies revision=2 (enabled=true).
 	pfRev2 := globalegress.PolicyFile{
 		Revision: 2,
 		Spec: globalegress.Spec{
@@ -159,7 +159,7 @@ func TestSyncGlobalEgressPolicyFailClosedDefaultReloadRollbackAndWatch(t *testin
 		t.Fatalf("expected 2 sync calls, got %d", len(fake.syncedGlobalPolicies))
 	}
 
-	// Idempotent sync does not re-write BPF maps.
+	// Idempotent sync skips redundant BPF write.
 	if err := c.SyncGlobalEgressPolicy(cfg); err != nil {
 		t.Fatalf("idempotent sync: %v", err)
 	}
@@ -167,8 +167,7 @@ func TestSyncGlobalEgressPolicyFailClosedDefaultReloadRollbackAndWatch(t *testin
 		t.Fatalf("expected idempotent sync to skip BPF write, got %d calls", len(fake.syncedGlobalPolicies))
 	}
 
-	// 3. A -> B (corrupt file) -> A rollback: corrupt file preserves rev=2 and sets LastError;
-	//    rolling back to rev=2 re-syncs and clears LastError!
+	// 3. A -> B (corrupt file) -> A rollback clears LastError and re-syncs.
 	if err := os.WriteFile(policyPath, []byte(`{"revision":3`), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +188,7 @@ func TestSyncGlobalEgressPolicyFailClosedDefaultReloadRollbackAndWatch(t *testin
 		t.Fatalf("expected LastError cleared on rollback to rev=2, got %+v", stRecovered)
 	}
 
-	// 4. Watcher reacts to atomic rename for enabled=false (rev=3 -> empty maps).
+	// 4. Periodic watcher converges rev=3 enabled=false -> empty maps.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c.globalEgressWatchInterval = 50 * time.Millisecond
@@ -235,12 +234,12 @@ func TestWithOperatorAllowOutSkipsL7ConflictingTCPPort(t *testing.T) {
 	}
 
 	got := withOperatorAllowOut(cfg, []string{
-		"10.20.0.5:8443:tcp", // conflicts with explicit L7 port 8443 -> skipped
-		"10.20.0.5:443:tcp",  // conflicts with legacy L7 default 443 -> skipped
-		"10.20.0.5:80:tcp",   // conflicts with legacy L7 default 80 -> skipped
-		"10.20.0.5:5432:tcp", // distinct TCP port -> kept
-		"10.20.0.5:53:udp",   // UDP -> kept
-		"10.20.0.0/24",       // CIDR -> kept
+		"10.20.0.5:8443:tcp",
+		"10.20.0.5:443:tcp",
+		"10.20.0.5:80:tcp",
+		"10.20.0.5:5432:tcp",
+		"10.20.0.5:53:udp",
+		"10.20.0.0/24",
 	})
 
 	want := []string{"10.20.0.5:5432:tcp", "10.20.0.5:53:udp", "10.20.0.0/24"}
@@ -253,7 +252,7 @@ func TestWithOperatorAllowOutSkipsL7ConflictingTCPPort(t *testing.T) {
 	}
 }
 
-func TestCollectNodeLocalGlobalDenyCIDRsAndHotswapOperatorAllowOut(t *testing.T) {
+func TestCollectNodeLocalGlobalDenyCIDRsAndRetryAfterError(t *testing.T) {
 	got := collectNodeLocalGlobalDenyCIDRs(
 		Config{CIDR: "192.168.0.0/18", CubeRouterCIDR: "100.64.0.0/24"},
 		nil,
@@ -267,31 +266,29 @@ func TestCollectNodeLocalGlobalDenyCIDRsAndHotswapOperatorAllowOut(t *testing.T)
 	c := newCreateTestController(t, nil)
 	c.cfg.OperatorAllowOut = []string{"10.1.0.1/32"}
 	if !slices.Equal(c.getOperatorAllowOut(), []string{"10.1.0.1/32"}) {
-		t.Fatalf("before sync getOperatorAllowOut = %v", c.getOperatorAllowOut())
-	}
-
-	watcher := &globalEgressConfigWatcher{controller: c}
-	updatedCfg := &cubeletconfig.Config{
-		Common: &cubeletconfig.CommonConf{
-			OperatorAllowOut: []string{"10.2.0.2:443:tcp"},
-		},
-	}
-	if !watcher.OnEventResult(updatedCfg) {
-		t.Fatal("expected OnEventResult to succeed")
-	}
-	if !slices.Equal(c.getOperatorAllowOut(), []string{"10.2.0.2:443:tcp"}) {
-		t.Fatalf("after sync getOperatorAllowOut = %v, want [10.2.0.2:443:tcp]", c.getOperatorAllowOut())
+		t.Fatalf("fallback getOperatorAllowOut = %v", c.getOperatorAllowOut())
 	}
 
 	fake := c.cubevsAdapter.(*fakeCubeVSAdapter)
 	fake.syncGlobalPolicyErr = errors.New("map busy")
-	updatedCfg2 := &cubeletconfig.Config{
+	watcher := &globalEgressConfigWatcher{controller: c}
+	updatedCfg := &cubeletconfig.Config{
 		Common: &cubeletconfig.CommonConf{
 			OperatorAllowOut: []string{"10.2.0.3:443:tcp"},
 		},
 	}
-	if watcher.OnEventResult(updatedCfg2) {
-		t.Fatal("expected OnEventResult to return false on adapter sync error")
+	watcher.OnEvent(updatedCfg)
+	if c.globalEgressHasApplied {
+		t.Fatal("expected globalEgressHasApplied=false after adapter sync error")
+	}
+
+	// Retry succeeds once adapter error clears.
+	fake.syncGlobalPolicyErr = nil
+	if err := c.SyncGlobalEgressPolicy(updatedCfg); err != nil {
+		t.Fatalf("retry SyncGlobalEgressPolicy failed: %v", err)
+	}
+	if !c.globalEgressHasApplied {
+		t.Fatal("expected globalEgressHasApplied=true after retry")
 	}
 }
 

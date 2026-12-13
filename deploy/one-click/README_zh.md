@@ -329,6 +329,17 @@ CubeS3lvol（s3lvol）作为 `cube-sandbox-*` 角色 target 的 `Wants=` 成员�
 http://<target-host>:12088
 ```
 
+### 平台全局出网策略（安装后配置）
+
+全新安装默认以 `enabled: false`（`CUBE_OPS_GLOBAL_EGRESS_ENABLED=false`）初始化全集群平台全局出网策略，同时预置 14 条 RFC 6890 非公网 IPv4 `deny_out` 网段、`auto_allow_default_dns: true` 与 `auto_deny_node_local: true`。请在安装完成后先通过 `cubeopscli` 配好所需的黑白名单豁免规则，再开启拦截：
+
+```bash
+cubeopscli cluster global-egress get
+cubeopscli cluster global-egress set --allow <内网服务或私有DNS目标> --enabled=true
+```
+
+详细用法见[网络策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。
+
 安装前可以在 `.env` 里显式设置当前节点内网 IP；如果不设置，`install.sh` 会尝试自动探测 `eth0` 的 IPv4：
 
 ```bash

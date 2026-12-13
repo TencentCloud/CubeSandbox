@@ -345,6 +345,17 @@ After a control-node installation, open the dashboard at:
 http://<target-host>:12088
 ```
 
+### Platform Global Egress Policy (post-install)
+
+Fresh installations seed the cluster-wide platform global egress policy with `enabled: false` (`CUBE_OPS_GLOBAL_EGRESS_ENABLED=false` by default) and the 14 RFC 6890 non-public IPv4 CIDRs pre-populated in `deny_out` (`auto_allow_default_dns: true`, `auto_deny_node_local: true`). Configure any required internal allowlist/denylist rules after installation and then enable enforcement:
+
+```bash
+cubeopscli cluster global-egress get
+cubeopscli cluster global-egress set --allow <vpc-or-dns-target> --enabled=true
+```
+
+See [Network Policy](../../docs/guide/network-policy.md#platform-global-egress-policy) for details.
+
 Before installation, you can explicitly set the current node's internal IP in `.env`. If not set, `install.sh` will attempt to auto-detect the IPv4 address of `eth0`:
 
 ```bash

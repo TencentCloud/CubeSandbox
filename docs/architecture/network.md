@@ -281,7 +281,7 @@ The port-mapping DNAT lives only on the host's primary NIC ingress (`from_world`
 
 Caveats when using hairpin:
 
-- **Egress policies still apply (blocked by default).** The platform global policy runs before the sandbox policy. It blocks private and node-local ranges, so same-host hairpin stays off until the node address is exempted as an IPv4 CIDR such as `<nodeIP>/32`. Turning off `auto_deny_node_local` does not remove those private ranges. The sandbox must also allow the node IP in `allow_out`.
+- **Egress policies still apply.** When the platform global egress policy is enabled, it runs before the sandbox policy and blocks private and node-local ranges, so same-host hairpin stays off until the node address is exempted as an IPv4 CIDR such as `<nodeIP>/32`. Turning off `auto_deny_node_local` does not remove those private ranges. The sandbox must also allow the node IP in `allow_out`.
 - **L7 domain rules on the node IP are not supported**: a hairpin packet classified as L7-proxied traffic is reset directly (the L7 proxy resolves external services; the host stack cannot reach hostPort).
 - The SNAT ephemeral port range (starting at `30000`) does not overlap the hostPort range (`20000`--`29999`), so replies on the primary NIC ingress never false-match `remote_port_mapping`.
 - Each hairpin connection creates a regular SNAT session pair (egress + ingress), reclaimed by the existing session reaper on timeout; the generation semantics on sandbox rollback match ordinary egress connections.

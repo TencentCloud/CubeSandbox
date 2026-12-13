@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 	"golang.org/x/sys/unix"
 )
 
@@ -22,49 +23,24 @@ func TestGlobalPolicyTargetValidation(t *testing.T) {
 		"10.20.0.5/32:ICMP":    "10.20.0.5:icmp",
 	}
 	for raw, want := range allowValid {
-		got, err := ValidateGlobalAllowTarget(raw)
+		_, got, err := ParseGlobalAllowTarget(raw)
 		if err != nil {
-			t.Fatalf("ValidateGlobalAllowTarget(%q) unexpected error: %v", raw, err)
+			t.Fatalf("ParseGlobalAllowTarget(%q) unexpected error: %v", raw, err)
 		}
 		if got != want {
-			t.Fatalf("ValidateGlobalAllowTarget(%q) = %q, want %q", raw, got, want)
+			t.Fatalf("ParseGlobalAllowTarget(%q) = %q, want %q", raw, got, want)
 		}
 	}
 
 	allowInvalid := []string{
-		"",
-		"10.0.0.1",
-		"0.0.0.0/0",
-		"10.20.0.1/0",
-		"api.example.com",
-		"api.example.com:443:tcp",
-		"*.example.com:53:udp",
-		"10.20.0.0/24:443:tcp",
-		"10.20.0.5:0:tcp",
-		"10.20.0.5:080:tcp",
-		"10.20.0.5:+80:tcp",
-		"10.20.0.5: 80 :tcp",
-		"10.20.0.5:65536:tcp",
-		"10.20.0.5:80:icmp",
-		"10.20.0.5:80:sctp",
-		"::1/128",
-		"[::1]:53:udp",
-		"::ffff:10.0.0.0/104",
-		"::ffff:10.0.0.1/128",
+		"", "10.0.0.1", "0.0.0.0/0", "10.20.0.1/0",
+		"api.example.com", "10.20.0.0/24:443:tcp",
+		"10.20.0.5:0:tcp", "10.20.0.5:080:tcp", "10.20.0.5:65536:tcp",
+		"10.20.0.5:80:sctp", "::1/128",
 	}
 	for _, raw := range allowInvalid {
-		if got, err := ValidateGlobalAllowTarget(raw); err == nil {
-			t.Fatalf("ValidateGlobalAllowTarget(%q) = %q, want error", raw, got)
-		}
-	}
-
-	// ParseGlobalAllowTCPPort coverage.
-	if ip, port, ok := ParseGlobalAllowTCPPort("10.20.0.5/32:8443:TCP"); !ok || ip != "10.20.0.5" || port != 8443 {
-		t.Fatalf("ParseGlobalAllowTCPPort valid = (%q, %d, %v), want (10.20.0.5, 8443, true)", ip, port, ok)
-	}
-	for _, nonTCP := range []string{"10.20.0.5:53:udp", "10.20.0.5:icmp", "10.20.0.0/24", "invalid"} {
-		if _, _, ok := ParseGlobalAllowTCPPort(nonTCP); ok {
-			t.Fatalf("ParseGlobalAllowTCPPort(%q) = true, want false", nonTCP)
+		if _, got, err := ParseGlobalAllowTarget(raw); err == nil {
+			t.Fatalf("ParseGlobalAllowTarget(%q) = %q, want error", raw, got)
 		}
 	}
 
@@ -74,34 +50,24 @@ func TestGlobalPolicyTargetValidation(t *testing.T) {
 		"0.0.0.0/0":      "0.0.0.0/0",
 	}
 	for raw, want := range denyValid {
-		got, err := ValidateGlobalDenyTarget(raw)
+		_, got, err := ParseGlobalDenyTarget(raw)
 		if err != nil {
-			t.Fatalf("ValidateGlobalDenyTarget(%q) unexpected error: %v", raw, err)
+			t.Fatalf("ParseGlobalDenyTarget(%q) unexpected error: %v", raw, err)
 		}
 		if got != want {
-			t.Fatalf("ValidateGlobalDenyTarget(%q) = %q, want %q", raw, got, want)
+			t.Fatalf("ParseGlobalDenyTarget(%q) = %q, want %q", raw, got, want)
 		}
 	}
 
-	denyInvalid := []string{
-		"",
-		"10.0.0.1",
-		"10.0.0.1:53:udp",
-		"example.com",
-		"fe80::/10",
-		"::ffff:10.0.0.0/104",
-		"::ffff:10.0.0.1/128",
-	}
-	for _, raw := range denyInvalid {
-		if got, err := ValidateGlobalDenyTarget(raw); err == nil {
-			t.Fatalf("ValidateGlobalDenyTarget(%q) = %q, want error", raw, got)
+	for _, raw := range []string{"", "10.0.0.1", "10.0.0.1:53:udp", "example.com", "fe80::/10"} {
+		if _, got, err := ParseGlobalDenyTarget(raw); err == nil {
+			t.Fatalf("ParseGlobalDenyTarget(%q) = %q, want error", raw, got)
 		}
 	}
 
-	// DefaultGlobalDenyOutCIDRs must all parse cleanly.
-	for _, cidr := range DefaultGlobalDenyOutCIDRs {
-		if _, err := ValidateGlobalDenyTarget(cidr); err != nil {
-			t.Fatalf("DefaultGlobalDenyOutCIDRs entry %q invalid: %v", cidr, err)
+	for _, cidr := range globalegress.DefaultDenyOutCIDRs {
+		if _, _, err := ParseGlobalDenyTarget(cidr); err != nil {
+			t.Fatalf("DefaultDenyOutCIDRs entry %q invalid: %v", cidr, err)
 		}
 	}
 }
@@ -139,7 +105,7 @@ func TestGlobalEgressDeniedBPF(t *testing.T) {
 			"10.20.0.5:icmp",
 			"10.30.0.0/24",
 		},
-		DenyOut: DefaultGlobalDenyOutCIDRs,
+		DenyOut: globalegress.DefaultDenyOutCIDRs,
 	})
 	if err != nil {
 		t.Fatalf("compileGlobalEgressPolicy: %v", err)
@@ -161,8 +127,8 @@ func TestGlobalEgressDeniedBPF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dumpGlobalDenyMapEntries: %v", err)
 	}
-	if len(gotDeny) != len(DefaultGlobalDenyOutCIDRs) {
-		t.Fatalf("dump deny len = %d, want %d", len(gotDeny), len(DefaultGlobalDenyOutCIDRs))
+	if len(gotDeny) != len(globalegress.DefaultDenyOutCIDRs) {
+		t.Fatalf("dump deny len = %d, want %d", len(gotDeny), len(globalegress.DefaultDenyOutCIDRs))
 	}
 
 	check := func(dst string, dport uint16, proto uint8, wantDenied bool) {

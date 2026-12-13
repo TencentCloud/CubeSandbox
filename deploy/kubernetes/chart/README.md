@@ -1007,11 +1007,7 @@ cubeNode:
     - 10.204.0.10:53:tcp
   network:
     globalEgressPolicy:
-      enabled: true        # set false to disable enforcement without losing rules
-      denyOut: null        # null = built-in non-public IPv4 CIDRs (RFC 6890)
-      allowOut: []         # exemptions that skip global_deny_out only
-      autoAllowDefaultDns: true
-      autoDenyNodeLocal: true
+      enabled: false       # default false: configure allow_out/deny_out via cubeopscli before enabling
 ```
 
 `cubeNode.operatorAllowOut` is written to `common.operator_allow_out` via
@@ -1019,13 +1015,24 @@ cubeNode:
 layered onto every sandbox's `allow_out` and automatically exempted from the
 platform global deny list, and sandbox callers cannot remove or override it.
 
-`cubeNode.network.globalEgressPolicy` sets the initial cluster-wide egress
-policy evaluated before per-sandbox rules:
+`cubeNode.network.globalEgressPolicy.enabled` controls only the initial
+`enabled` state seeded when no policy record exists in the database yet
+(default `false`, pre-populated with the 14 RFC 6890 non-public IPv4 CIDRs,
+`auto_allow_default_dns: true`, and `auto_deny_node_local: true`):
 
-- **Upgrade safety**: Helm updates the policy only while it has not been
-  modified at runtime. Once changed via `cubeopscli cluster global-egress` or
-  the CubeOps API, subsequent Helm upgrades will not overwrite it.
-- **Exemptions**: Entries in `allowOut` only skip the platform deny list —
+- **Recommended rollout**: Keep `enabled: false` during installation, then
+  inspect and customize exemptions (`allow_out` / `deny_out`) before turning
+  enforcement on:
+
+  ```bash
+  cubeopscli cluster global-egress get
+  cubeopscli cluster global-egress set --allow 10.20.0.5:443:tcp --enabled=true
+  ```
+
+- **Initial provisioning only**: Subsequent Helm upgrades leave the stored
+  policy untouched; manage ongoing changes via `cubeopscli cluster global-egress set`
+  or the CubeOps API.
+- **Exemptions**: Entries in `allow_out` only skip the platform deny list —
   per-sandbox egress rules still apply.
-- **Hairpin**: With `autoDenyNodeLocal: true` (default), same-host
-  `nodeIP:hostPort` hairpin is blocked until the node IP is exempted.
+- **Hairpin**: When enabled with `auto_deny_node_local: true` (default),
+  same-host `nodeIP:hostPort` hairpin is blocked until the node IP is exempted.

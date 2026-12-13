@@ -114,13 +114,10 @@ func (f *fakeClusterNodeService) GetClusterQuotaDefaults(ctx context.Context) (*
 func (f *fakeClusterNodeService) SetClusterQuotaDefaults(ctx context.Context, ratio *float64, operator string) (*model.ClusterQuotaDefaults, *model.QuotaPropagation, error) {
 	return nil, nil, errors.New("not implemented")
 }
-func (f *fakeClusterNodeService) GetGlobalEgressView(context.Context) (*model.GlobalEgressView, error) {
+func (f *fakeClusterNodeService) GetGlobalEgressPolicy(context.Context) (*model.GlobalEgressPolicy, error) {
 	return nil, errors.New("not implemented")
 }
-func (f *fakeClusterNodeService) ReplaceGlobalEgressPolicy(context.Context, *model.GlobalEgressReplaceRequest, string) (*model.GlobalEgressView, error) {
-	return nil, errors.New("not implemented")
-}
-func (f *fakeClusterNodeService) GetOpsAgentGlobalEgressSpec(context.Context, string) (*model.OpsAgentGlobalEgressSpecResponse, error) {
+func (f *fakeClusterNodeService) ReplaceGlobalEgressPolicy(context.Context, *model.GlobalEgressReplaceRequest, string) (*model.GlobalEgressPolicy, error) {
 	return nil, errors.New("not implemented")
 }
 func (f *fakeClusterNodeService) CreateMachineType(context.Context, *model.CreateMachineTypeRequest, string) (*model.MachineTypeView, error) {

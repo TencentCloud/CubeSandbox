@@ -74,10 +74,10 @@ func TestPullSpecBadJSON(t *testing.T) {
 	}
 }
 
-func TestPullGlobalEgressSpec(t *testing.T) {
-	body := `{"managed":true,"revision":4,"spec":{"enabled":true,"deny_out":["10.0.0.0/8"],"allow_out":["10.96.0.10:53:udp"],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`
+func TestPullGlobalEgressPolicy(t *testing.T) {
+	body := `{"revision":4,"spec":{"enabled":true,"deny_out":["10.0.0.0/8"],"allow_out":["10.96.0.10:53:udp"],"auto_allow_default_dns":true,"auto_deny_node_local":true},"updated_by":"admin"}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/internal/v1/ops-agent/n1/config/global-egress" {
+		if r.URL.Path != "/internal/v1/cluster/network/global-egress-policy" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -85,23 +85,17 @@ func TestPullGlobalEgressSpec(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	resp, err := New(srv.URL).PullGlobalEgressSpec(context.Background(), "n1")
+	pf, err := New(srv.URL).PullGlobalEgressPolicy(context.Background())
 	if err != nil {
-		t.Fatalf("PullGlobalEgressSpec: %v", err)
+		t.Fatalf("PullGlobalEgressPolicy: %v", err)
 	}
-	if !resp.Managed || resp.Revision != 4 || resp.Spec == nil || !resp.Spec.Enabled || len(resp.Spec.DenyOut) != 1 {
-		t.Fatalf("unexpected response: %+v", resp)
-	}
-
-	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
-	defer srv404.Close()
-	if _, err := New(srv404.URL).PullGlobalEgressSpec(context.Background(), "n1"); err == nil || !strings.Contains(err.Error(), "not found") {
-		t.Fatalf("want 404 error, got %v", err)
+	if pf.Revision != 4 || !pf.Spec.Enabled || len(pf.Spec.DenyOut) != 1 {
+		t.Fatalf("unexpected response: %+v", pf)
 	}
 
 	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "err", http.StatusInternalServerError) }))
 	defer srv500.Close()
-	if _, err := New(srv500.URL).PullGlobalEgressSpec(context.Background(), "n1"); err == nil || !strings.Contains(err.Error(), "500") {
+	if _, err := New(srv500.URL).PullGlobalEgressPolicy(context.Background()); err == nil || !strings.Contains(err.Error(), "500") {
 		t.Fatalf("want 500 error, got %v", err)
 	}
 }

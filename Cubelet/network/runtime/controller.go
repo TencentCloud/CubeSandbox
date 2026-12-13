@@ -97,14 +97,9 @@ type NetworkController struct {
 	legacyStateDir            string
 	nodeLocalDenyCIDRs        []string
 	globalEgressSyncMu        sync.Mutex
-	globalEgressLastSynced    bool
-	globalEgressLastFailed    bool
-	globalEgressLastRevision  int64
-	globalEgressLastOpts      cubevs.GlobalEgressPolicyOptions
+	globalEgressAppliedDigest [32]byte
+	globalEgressHasApplied    bool
 	globalEgressWatchInterval time.Duration
-	operatorAllowMu           sync.RWMutex
-	operatorAllowOut          []string
-	operatorAllowSynced       bool
 }
 
 // mustNewTapPool is used only for default dependency construction. A failure

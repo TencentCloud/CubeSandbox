@@ -8,19 +8,42 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/goccy/go-yaml"
 	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
+	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 	"github.com/urfave/cli"
 )
+
+type globalEgressNodeConvergence struct {
+	NodeID          string `json:"node_id"`
+	HostIP          string `json:"host_ip"`
+	Status          string `json:"status"` // synced | drifted | unknown
+	AppliedRevision int64  `json:"applied_revision"`
+	DenyCount       int    `json:"deny_count"`
+	AllowCount      int    `json:"allow_count"`
+	LastError       string `json:"last_error,omitempty"`
+}
+
+type globalEgressGetView struct {
+	Spec         globalegress.Spec             `json:"spec"`
+	Revision     int64                         `json:"revision"`
+	UpdatedBy    string                        `json:"updated_by,omitempty"`
+	UpdatedAt    time.Time                     `json:"updated_at"`
+	SyncedCount  int                           `json:"synced_count"`
+	DriftedCount int                           `json:"drifted_count"`
+	UnknownCount int                           `json:"unknown_count"`
+	Nodes        []globalEgressNodeConvergence `json:"nodes"`
+}
 
 var globalEgressCommand = cli.Command{
 	Name:    "global-egress",
@@ -35,7 +58,7 @@ var globalEgressCommand = cli.Command{
 		},
 		{
 			Name:  "set",
-			Usage: "update the global egress policy via PUT (from --file or inline flags)",
+			Usage: "update the global egress policy via read-modify-write PUT (from --file or inline flags)",
 			Flags: []cli.Flag{
 				cli.StringFlag{Name: "file, f", Usage: "path to JSON or YAML spec file"},
 				cli.StringFlag{Name: "enabled", Usage: "enable or disable global egress enforcement (true|false)"},
@@ -58,48 +81,127 @@ func globalEgressGetAction(c *cli.Context) error {
 	if err := setupClient(c); err != nil {
 		return err
 	}
-	u := buildURL(c, "/internal/v1/cluster/network/global-egress-policy?requestID="+url.QueryEscape(uuid.New().String()))
-	var view model.GlobalEgressView
-	if err := doReq(c, u, http.MethodGet, nil, &view); err != nil {
+	reqID := url.QueryEscape(uuid.New().String())
+	var policy model.GlobalEgressPolicy
+	if err := doReq(c, buildURL(c, "/internal/v1/cluster/network/global-egress-policy?requestID="+reqID), http.MethodGet, nil, &policy); err != nil {
 		return err
 	}
-	return renderGlobalEgressView(c, &view)
+	var nodes []model.NodeSnapshot
+	if err := doReq(c, buildURL(c, "/internal/v1/nodes?requestID="+reqID), http.MethodGet, nil, &nodes); err != nil {
+		return err
+	}
+	view := buildGlobalEgressGetView(&policy, nodes)
+	return renderGlobalEgress(c, &policy, view)
 }
 
 func globalEgressSetAction(c *cli.Context) error {
 	if err := setupClient(c); err != nil {
 		return err
 	}
-	req, err := buildGlobalEgressSetRequest(c)
+	overrides, err := buildGlobalEgressSetRequest(c)
 	if err != nil {
 		return err
 	}
-	data, _ := json.Marshal(req)
+
+	reqID := url.QueryEscape(uuid.New().String())
+	var current model.GlobalEgressPolicy
+	if err := doReq(c, buildURL(c, "/internal/v1/cluster/network/global-egress-policy?requestID="+reqID), http.MethodGet, nil, &current); err != nil {
+		return err
+	}
+	fullReq := mergeGlobalEgressReplaceRequest(&current, overrides)
+
+	data, _ := json.Marshal(fullReq)
 	q := url.Values{}
 	q.Set("requestID", uuid.New().String())
 	q.Set("operator", c.String("operator"))
 	u := buildURL(c, "/internal/v1/cluster/network/global-egress-policy?"+q.Encode())
-
-	var view model.GlobalEgressView
-	if err := doReq(c, u, http.MethodPut, data, &view); err != nil {
+	var updated model.GlobalEgressPolicy
+	if err := doReq(c, u, http.MethodPut, data, &updated); err != nil {
 		return err
 	}
-	return renderGlobalEgressView(c, &view)
+	return renderGlobalEgress(c, &updated, nil)
 }
 
-func parseStrictReplaceSpec(raw []byte) (model.GlobalEgressReplaceRequest, error) {
-	var req model.GlobalEgressReplaceRequest
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err == nil {
-		// Ensure no trailing non-whitespace tokens remain.
-		if err := dec.Decode(&struct{}{}); err == io.EOF {
-			return req, nil
-		}
+func buildGlobalEgressGetView(policy *model.GlobalEgressPolicy, nodes []model.NodeSnapshot) *globalEgressGetView {
+	sorted := append([]model.NodeSnapshot(nil), nodes...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].NodeID < sorted[j].NodeID })
+
+	view := &globalEgressGetView{
+		Spec:      policy.Spec,
+		Revision:  policy.Revision,
+		UpdatedBy: policy.UpdatedBy,
+		UpdatedAt: policy.UpdatedAt,
+		Nodes:     make([]globalEgressNodeConvergence, 0, len(sorted)),
 	}
-	req = model.GlobalEgressReplaceRequest{}
-	if err := yaml.UnmarshalWithOptions(raw, &req, yaml.Strict()); err != nil {
-		return model.GlobalEgressReplaceRequest{}, fmt.Errorf("strict JSON/YAML decode failed (note: pass a spec object with enabled/deny_out/allow_out, not `get --json` output): %w", err)
+	for _, n := range sorted {
+		st := globalEgressNodeConvergence{NodeID: n.NodeID, HostIP: n.HostIP, Status: "unknown"}
+		if !n.GlobalEgress.IsZero() {
+			st.AppliedRevision = n.GlobalEgress.AppliedRevision
+			st.DenyCount = n.GlobalEgress.DenyCount
+			st.AllowCount = n.GlobalEgress.AllowCount
+			st.LastError = n.GlobalEgress.LastError
+			if st.LastError == "" && st.AppliedRevision == policy.Revision {
+				st.Status = "synced"
+				view.SyncedCount++
+			} else {
+				st.Status = "drifted"
+				view.DriftedCount++
+			}
+		} else {
+			view.UnknownCount++
+		}
+		view.Nodes = append(view.Nodes, st)
+	}
+	return view
+}
+
+func mergeGlobalEgressReplaceRequest(current *model.GlobalEgressPolicy, overrides model.GlobalEgressReplaceRequest) model.GlobalEgressReplaceRequest {
+	rev := current.Revision
+	if overrides.Revision != nil {
+		rev = *overrides.Revision
+	}
+	enabled := current.Spec.Enabled
+	if overrides.Enabled != nil {
+		enabled = *overrides.Enabled
+	}
+	deny := append([]string{}, current.Spec.DenyOut...)
+	if overrides.DenyOut != nil {
+		deny = append([]string{}, (*overrides.DenyOut)...)
+	}
+	allow := append([]string{}, current.Spec.AllowOut...)
+	if overrides.AllowOut != nil {
+		allow = append([]string{}, (*overrides.AllowOut)...)
+	}
+	autoDNS := current.Spec.AutoAllowDefaultDNS
+	if overrides.AutoAllowDefaultDNS != nil {
+		autoDNS = *overrides.AutoAllowDefaultDNS
+	}
+	autoNodeLocal := current.Spec.AutoDenyNodeLocal
+	if overrides.AutoDenyNodeLocal != nil {
+		autoNodeLocal = *overrides.AutoDenyNodeLocal
+	}
+	return model.GlobalEgressReplaceRequest{
+		Revision: &rev,
+		SpecInput: globalegress.SpecInput{
+			Enabled:             &enabled,
+			DenyOut:             &deny,
+			AllowOut:            &allow,
+			AutoAllowDefaultDNS: &autoDNS,
+			AutoDenyNodeLocal:   &autoNodeLocal,
+		},
+	}
+}
+
+func parseSpecFile(raw []byte) (model.GlobalEgressReplaceRequest, error) {
+	jsonBytes, err := yaml.YAMLToJSON(raw)
+	if err != nil {
+		return model.GlobalEgressReplaceRequest{}, err
+	}
+	var req model.GlobalEgressReplaceRequest
+	dec := json.NewDecoder(bytes.NewReader(jsonBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return model.GlobalEgressReplaceRequest{}, err
 	}
 	return req, nil
 }
@@ -117,104 +219,92 @@ func buildGlobalEgressSetRequest(c *cli.Context) (model.GlobalEgressReplaceReque
 	var req model.GlobalEgressReplaceRequest
 	if path != "" {
 		if hasInline {
-			return req, errors.New("--file cannot be combined with inline spec flags (--enabled, --deny, --clear-deny, --allow, --clear-allow, --auto-allow-default-dns, --auto-deny-node-local)")
+			return req, errors.New("--file cannot be combined with inline spec flags")
 		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return req, fmt.Errorf("read file %s: %w", path, err)
 		}
-		req, err = parseStrictReplaceSpec(raw)
+		req, err = parseSpecFile(raw)
 		if err != nil {
 			return req, fmt.Errorf("parse spec file %s: %w", path, err)
 		}
 	} else {
 		if !hasInline {
-			return req, errors.New("set requires --file <spec> or at least one inline flag (--enabled, --deny, --clear-deny, --allow, --clear-allow, --auto-allow-default-dns, --auto-deny-node-local)")
+			return req, errors.New("set requires --file <spec> or at least one inline flag")
 		}
-		deny := c.StringSlice("deny")
-		clearDeny := c.Bool("clear-deny")
-		if len(deny) > 0 && clearDeny {
+		if deny := c.StringSlice("deny"); len(deny) > 0 && c.Bool("clear-deny") {
 			return req, errors.New("--clear-deny cannot be combined with --deny")
-		}
-		if clearDeny {
+		} else if c.Bool("clear-deny") {
 			empty := []string{}
 			req.DenyOut = &empty
 		} else if len(deny) > 0 {
-			denyCopy := append([]string(nil), deny...)
-			req.DenyOut = &denyCopy
+			cp := append([]string(nil), deny...)
+			req.DenyOut = &cp
 		}
 
-		allow := c.StringSlice("allow")
-		clearAllow := c.Bool("clear-allow")
-		if len(allow) > 0 && clearAllow {
+		if allow := c.StringSlice("allow"); len(allow) > 0 && c.Bool("clear-allow") {
 			return req, errors.New("--clear-allow cannot be combined with --allow")
-		}
-		if clearAllow {
+		} else if c.Bool("clear-allow") {
 			empty := []string{}
 			req.AllowOut = &empty
 		} else if len(allow) > 0 {
-			allowCopy := append([]string(nil), allow...)
-			req.AllowOut = &allowCopy
+			cp := append([]string(nil), allow...)
+			req.AllowOut = &cp
 		}
 
-		if v := strings.TrimSpace(c.String("enabled")); v != "" {
-			b, err := strconv.ParseBool(v)
-			if err != nil {
-				return req, fmt.Errorf("invalid --enabled %q: %w", v, err)
+		for _, flag := range []struct {
+			name string
+			dst  **bool
+		}{
+			{"enabled", &req.Enabled},
+			{"auto-allow-default-dns", &req.AutoAllowDefaultDNS},
+			{"auto-deny-node-local", &req.AutoDenyNodeLocal},
+		} {
+			if v := strings.TrimSpace(c.String(flag.name)); v != "" {
+				b, err := strconv.ParseBool(v)
+				if err != nil {
+					return req, fmt.Errorf("invalid --%s %q: %w", flag.name, v, err)
+				}
+				*flag.dst = &b
 			}
-			req.Enabled = &b
-		}
-		if v := strings.TrimSpace(c.String("auto-allow-default-dns")); v != "" {
-			b, err := strconv.ParseBool(v)
-			if err != nil {
-				return req, fmt.Errorf("invalid --auto-allow-default-dns %q: %w", v, err)
-			}
-			req.AutoAllowDefaultDNS = &b
-		}
-		if v := strings.TrimSpace(c.String("auto-deny-node-local")); v != "" {
-			b, err := strconv.ParseBool(v)
-			if err != nil {
-				return req, fmt.Errorf("invalid --auto-deny-node-local %q: %w", v, err)
-			}
-			req.AutoDenyNodeLocal = &b
 		}
 	}
 
 	if v := strings.TrimSpace(c.String("revision")); v != "" {
 		rev, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || rev < 0 {
-			return req, fmt.Errorf("invalid --revision %q: expected non-negative integer", v)
+		if err != nil || rev <= 0 {
+			return req, fmt.Errorf("invalid --revision %q: expected positive integer", v)
 		}
 		req.Revision = &rev
 	}
 	return req, nil
 }
 
-func renderGlobalEgressView(c *cli.Context, view *model.GlobalEgressView) error {
+func renderGlobalEgress(c *cli.Context, policy *model.GlobalEgressPolicy, view *globalEgressGetView) error {
 	if c.Bool("json") {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(view)
-	}
-	printGlobalEgressView(view)
-	return nil
-}
-
-func printGlobalEgressView(v *model.GlobalEgressView) {
-	fmt.Printf("enabled: %t  revision: %d  source: %s  updated_by: %s\n",
-		v.Spec.Enabled, v.Revision, v.Source, v.UpdatedBy)
-	fmt.Printf("auto_allow_default_dns: %t  auto_deny_node_local: %t\n",
-		v.Spec.AutoAllowDefaultDNS, v.Spec.AutoDenyNodeLocal)
-	fmt.Printf("deny_out (%d): %s\n", len(v.Spec.DenyOut), strings.Join(v.Spec.DenyOut, ", "))
-	fmt.Printf("allow_out (%d): %s\n", len(v.Spec.AllowOut), strings.Join(v.Spec.AllowOut, ", "))
-	fmt.Printf("nodes: synced=%d drifted=%d unknown=%d\n", v.SyncedCount, v.DriftedCount, v.UnknownCount)
-	if len(v.Nodes) > 0 {
-		w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(w, "NODE\tIP\tSTATUS\tREV\tDENY\tALLOW\tERROR")
-		for _, n := range v.Nodes {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%d\t%s\n",
-				n.NodeID, n.HostIP, n.Status, n.AppliedRevision, n.DenyCount, n.AllowCount, n.LastError)
+		if view != nil {
+			return enc.Encode(view)
 		}
-		_ = w.Flush()
+		return enc.Encode(policy)
 	}
+	fmt.Printf("enabled: %t  revision: %d  updated_by: %s\n", policy.Spec.Enabled, policy.Revision, policy.UpdatedBy)
+	fmt.Printf("auto_allow_default_dns: %t  auto_deny_node_local: %t\n", policy.Spec.AutoAllowDefaultDNS, policy.Spec.AutoDenyNodeLocal)
+	fmt.Printf("deny_out (%d): %s\n", len(policy.Spec.DenyOut), strings.Join(policy.Spec.DenyOut, ", "))
+	fmt.Printf("allow_out (%d): %s\n", len(policy.Spec.AllowOut), strings.Join(policy.Spec.AllowOut, ", "))
+	if view != nil {
+		fmt.Printf("nodes: synced=%d drifted=%d unknown=%d\n", view.SyncedCount, view.DriftedCount, view.UnknownCount)
+		if len(view.Nodes) > 0 {
+			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(w, "NODE\tIP\tSTATUS\tREV\tDENY\tALLOW\tERROR")
+			for _, n := range view.Nodes {
+				fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%d\t%s\n",
+					n.NodeID, n.HostIP, n.Status, n.AppliedRevision, n.DenyCount, n.AllowCount, n.LastError)
+			}
+			_ = w.Flush()
+		}
+	}
+	return nil
 }

@@ -18,18 +18,16 @@ import (
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 
-	"github.com/tencentcloud/CubeSandbox/OpsAgent/internal/upstream"
 	"github.com/tencentcloud/CubeSandbox/OpsAgent/pkg/atomicfile"
 )
 
-// Puller abstracts the CubeOps pull endpoint for tests.
+// Puller abstracts the CubeOps cluster global egress pull endpoint for tests.
 type Puller interface {
-	PullGlobalEgressSpec(ctx context.Context, nodeID string) (*upstream.GlobalEgressSpecResponse, error)
+	PullGlobalEgressPolicy(ctx context.Context) (*globalegress.PolicyFile, error)
 }
 
 // Domain implements the pull-only globalegress task domain.
 type Domain struct {
-	nodeID            string
 	policyPath        string
 	reconcileInterval time.Duration
 	puller            Puller
@@ -37,61 +35,48 @@ type Domain struct {
 	mu sync.Mutex
 }
 
-// New creates the global egress task domain for one node.
+// New creates the global egress task domain.
 // dynamicconfPath is the Cubelet dynamicconf file path (e.g. .../dynamicconf/conf.yaml);
 // global egress policy is written to the sibling file global-egress.json.
-func New(nodeID, dynamicconfPath string, reconcileInterval time.Duration, puller Puller) *Domain {
-	policyPath := filepath.Join(filepath.Dir(dynamicconfPath), globalegress.PolicyFileName)
+func New(dynamicconfPath string, reconcileInterval time.Duration, puller Puller) *Domain {
 	return &Domain{
-		nodeID:            nodeID,
-		policyPath:        policyPath,
+		policyPath:        filepath.Join(filepath.Dir(dynamicconfPath), globalegress.PolicyFileName),
 		reconcileInterval: reconcileInterval,
 		puller:            puller,
 	}
 }
 
-func (d *Domain) Name() string { return "globalegress" }
-
-// PolicyPath returns the node-local JSON policy file path managed by this domain.
-func (d *Domain) PolicyPath() string { return d.policyPath }
-
-// Routes returns nil: global egress policy uses pull-only reconciliation.
+func (d *Domain) Name() string                        { return "globalegress" }
+func (d *Domain) PolicyPath() string                  { return d.policyPath }
 func (d *Domain) Routes() map[string]http.HandlerFunc { return nil }
-
-// ReconcileInterval returns this domain's dedicated pull cadence.
-func (d *Domain) ReconcileInterval() time.Duration { return d.reconcileInterval }
+func (d *Domain) ReconcileInterval() time.Duration    { return d.reconcileInterval }
 
 // Reconcile pulls the authoritative cluster global egress policy from CubeOps
 // and atomically writes <dynamicconf_dir>/global-egress.json on change or drift.
 func (d *Domain) Reconcile(ctx context.Context) {
-	resp, err := d.puller.PullGlobalEgressSpec(ctx, d.nodeID)
+	pf, err := d.puller.PullGlobalEgressPolicy(ctx)
 	if err != nil {
 		cubelog.Warnf("globalegress: reconcile pull failed: %v", err)
 		return
 	}
-	if !resp.Managed || resp.Spec == nil {
+	if pf == nil {
 		return
 	}
-	changed, err := d.syncFile(globalegress.PolicyFile{
-		Revision: resp.Revision,
-		Spec:     *resp.Spec,
-	})
+	changed, err := d.syncFile(*pf)
 	if err != nil {
-		cubelog.Errorf("globalegress: reconcile apply failed: revision=%d err=%v", resp.Revision, err)
+		cubelog.Errorf("globalegress: reconcile apply failed: revision=%d err=%v", pf.Revision, err)
 		return
 	}
 	if !changed {
 		return
 	}
 	cubelog.Infof("globalegress: reconciled %s revision=%d enabled=%v deny=%d allow=%d",
-		d.policyPath, resp.Revision, resp.Spec.Enabled, len(resp.Spec.DenyOut), len(resp.Spec.AllowOut))
+		d.policyPath, pf.Revision, pf.Spec.Enabled, len(pf.Spec.DenyOut), len(pf.Spec.AllowOut))
 }
 
 func (d *Domain) syncFile(pf globalegress.PolicyFile) (changed bool, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	unlockFile := atomicfile.LockPath(d.policyPath)
-	defer unlockFile()
 
 	desired, err := globalegress.NormalizePolicyFile(pf)
 	if err != nil {
@@ -106,7 +91,7 @@ func (d *Domain) syncFile(pf globalegress.PolicyFile) (changed bool, err error) 
 		}
 	}
 
-	encoded, err := globalegress.MarshalPolicyFile(desired)
+	encoded, err := globalegress.EncodePolicyFile(desired)
 	if err != nil {
 		return false, fmt.Errorf("marshal policy file: %w", err)
 	}

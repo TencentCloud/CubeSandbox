@@ -6,16 +6,14 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/fsnotify/fsnotify"
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/systemnet"
 	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
@@ -23,11 +21,10 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 )
 
-const defaultGlobalEgressWatchInterval = 10 * time.Second
+const defaultGlobalEgressWatchInterval = 5 * time.Second
 
 // collectNodeLocalGlobalDenyCIDRs gathers the host/node-local IPv4 addresses
-// and CIDRs that should be auto-appended to global_deny_out when
-// auto_deny_node_local is enabled.
+// and CIDRs auto-appended to global_deny_out when auto_deny_node_local is true.
 func collectNodeLocalGlobalDenyCIDRs(cfg Config, device *systemnet.HostDevice, cubeRouter *systemnet.CubeRouter) []string {
 	var raw []string
 	if device != nil && device.IP != nil && device.IP.To4() != nil {
@@ -42,83 +39,57 @@ func collectNodeLocalGlobalDenyCIDRs(cfg Config, device *systemnet.HostDevice, c
 	if strings.TrimSpace(cfg.CubeRouterCIDR) != "" {
 		raw = append(raw, strings.TrimSpace(cfg.CubeRouterCIDR))
 	}
-	return dedupeCanonicalCIDRs(raw)
-}
-
-func dedupeCanonicalCIDRs(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
-	out := make([]string, 0, len(values))
-	for _, v := range values {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, v := range raw {
 		canonical, err := globalegress.ValidateDenyTarget(v)
 		if err != nil {
-			CubeLog.WithContext(context.Background()).Warnf(
-				"network runtime ignoring invalid node-local global deny CIDR %q: %v", v, err,
-			)
+			CubeLog.WithContext(context.Background()).Warnf("network runtime ignoring invalid node-local global deny CIDR %q: %v", v, err)
 			continue
 		}
-		if _, exists := seen[canonical]; exists {
-			continue
+		if _, dup := seen[canonical]; !dup {
+			seen[canonical] = struct{}{}
+			out = append(out, canonical)
 		}
-		seen[canonical] = struct{}{}
-		out = append(out, canonical)
 	}
 	sort.Strings(out)
 	return out
 }
 
-// BuildGlobalEgressPolicyOptions translates the authoritative cluster spec plus
-// node-local sources into the CubeVS BPF map options.
-//
-// When spec.Enabled is false, returns empty AllowOut and DenyOut so CubeVS
-// empties both global BPF maps (disabling global enforcement cleanly without
-// losing stored rules).
+// BuildGlobalEgressPolicyOptions validates and translates a cluster spec plus
+// node-local sources into CubeVS BPF map options.
+// When spec.Enabled is false, both AllowOut and DenyOut are empty so CubeVS
+// empties both global BPF maps.
 func BuildGlobalEgressPolicyOptions(spec globalegress.Spec, common *cubeletconfig.CommonConf, nodeLocalCIDRs []string) (cubevs.GlobalEgressPolicyOptions, error) {
 	norm, err := globalegress.NormalizeSpec(spec)
 	if err != nil {
 		return cubevs.GlobalEgressPolicyOptions{}, err
 	}
+	return buildNormalizedGlobalEgressPolicyOptions(norm, common, nodeLocalCIDRs)
+}
+
+func buildNormalizedGlobalEgressPolicyOptions(norm globalegress.Spec, common *cubeletconfig.CommonConf, nodeLocalCIDRs []string) (cubevs.GlobalEgressPolicyOptions, error) {
 	if !norm.Enabled {
-		return cubevs.GlobalEgressPolicyOptions{
-			AllowOut: []string{},
-			DenyOut:  []string{},
-		}, nil
+		return cubevs.GlobalEgressPolicyOptions{AllowOut: []string{}, DenyOut: []string{}}, nil
 	}
 
-	denySet := make(map[string]struct{})
-	addDeny := func(raw string) error {
-		canonical, err := globalegress.ValidateDenyTarget(raw)
-		if err != nil {
-			return fmt.Errorf("invalid global deny_out entry %q: %w", raw, err)
-		}
-		denySet[canonical] = struct{}{}
-		return nil
-	}
+	denySet := make(map[string]struct{}, len(norm.DenyOut)+len(nodeLocalCIDRs))
 	for _, cidr := range norm.DenyOut {
-		if err := addDeny(cidr); err != nil {
-			return cubevs.GlobalEgressPolicyOptions{}, err
-		}
+		denySet[cidr] = struct{}{}
 	}
 	if norm.AutoDenyNodeLocal {
 		for _, cidr := range nodeLocalCIDRs {
-			if err := addDeny(cidr); err != nil {
-				return cubevs.GlobalEgressPolicyOptions{}, err
+			canonical, err := globalegress.ValidateDenyTarget(cidr)
+			if err != nil {
+				return cubevs.GlobalEgressPolicyOptions{}, fmt.Errorf("invalid global deny_out entry %q: %w", cidr, err)
 			}
+			denySet[canonical] = struct{}{}
 		}
 	}
 
-	allowSet := make(map[string]struct{})
-	addAllow := func(raw string) error {
-		canonical, err := globalegress.ValidateAllowTarget(raw)
-		if err != nil {
-			return fmt.Errorf("invalid global allow_out entry %q: %w", raw, err)
-		}
-		allowSet[canonical] = struct{}{}
-		return nil
-	}
+	allowSet := make(map[string]struct{}, len(norm.AllowOut))
 	for _, entry := range norm.AllowOut {
-		if err := addAllow(entry); err != nil {
-			return cubevs.GlobalEgressPolicyOptions{}, err
-		}
+		allowSet[entry] = struct{}{}
 	}
 	if common != nil {
 		if norm.AutoAllowDefaultDNS {
@@ -128,14 +99,16 @@ func BuildGlobalEgressPolicyOptions(spec globalegress.Spec, common *cubeletconfi
 					continue
 				}
 				ip4 := ip.To4().String()
-				_ = addAllow(ip4 + ":53:udp")
-				_ = addAllow(ip4 + ":53:tcp")
+				allowSet[ip4+":53:udp"] = struct{}{}
+				allowSet[ip4+":53:tcp"] = struct{}{}
 			}
 		}
 		for _, op := range common.OperatorAllowOut {
-			if err := addAllow(op); err != nil {
-				return cubevs.GlobalEgressPolicyOptions{}, err
+			canonical, err := globalegress.ValidateAllowTarget(op)
+			if err != nil {
+				return cubevs.GlobalEgressPolicyOptions{}, fmt.Errorf("invalid global allow_out entry %q: %w", op, err)
 			}
+			allowSet[canonical] = struct{}{}
 		}
 	}
 
@@ -158,34 +131,15 @@ func BuildGlobalEgressPolicyOptions(spec globalegress.Spec, common *cubeletconfi
 	}
 	sort.Strings(allowOut)
 
-	return cubevs.GlobalEgressPolicyOptions{
-		AllowOut: allowOut,
-		DenyOut:  denyOut,
-	}, nil
+	return cubevs.GlobalEgressPolicyOptions{AllowOut: allowOut, DenyOut: denyOut}, nil
 }
 
-// setOperatorAllowOut updates the controller's live operator_allow_out list so
-// per-sandbox TAP registration and global_allow_out always share one source of
-// truth across startup and hotswap reloads.
-func (s *NetworkController) setOperatorAllowOut(entries []string) {
-	copied := append([]string(nil), entries...)
-	s.operatorAllowMu.Lock()
-	s.operatorAllowOut = copied
-	s.operatorAllowSynced = true
-	s.operatorAllowMu.Unlock()
-}
-
-// getOperatorAllowOut returns the current operator_allow_out list, preferring
-// the latest config synced through SyncGlobalEgressPolicy and falling back to
-// startup cfg.OperatorAllowOut when no sync has run yet.
+// getOperatorAllowOut reads the live operator_allow_out list from Cubelet's
+// dynamic config, falling back to startup cfg.OperatorAllowOut when unset.
 func (s *NetworkController) getOperatorAllowOut() []string {
-	s.operatorAllowMu.RLock()
-	if s.operatorAllowSynced {
-		out := append([]string(nil), s.operatorAllowOut...)
-		s.operatorAllowMu.RUnlock()
-		return out
+	if cfg := cubeletconfig.GetConfig(); cfg != nil && cfg.Common != nil {
+		return cfg.Common.OperatorAllowOut
 	}
-	s.operatorAllowMu.RUnlock()
 	return s.cfg.OperatorAllowOut
 }
 
@@ -196,24 +150,18 @@ func (s *NetworkController) globalEgressPolicyPath() string {
 	return cubeletconfig.GetGlobalEgressPolicyPath()
 }
 
-// loadGlobalEgressPolicyFile reads dynamicconf/global-egress.json. When the
-// file does not exist yet (e.g. fresh node before OpsAgent's first pull), it
-// returns the built-in fail-closed RFC 6890 defaults with revision=0.
+// loadGlobalEgressPolicyFile reads dynamicconf/global-egress.json. When absent
+// (fresh node before OpsAgent's first pull), returns DefaultSpec() (enabled=false)
+// with revision=0.
 func (s *NetworkController) loadGlobalEgressPolicyFile() (globalegress.PolicyFile, error) {
 	path := s.globalEgressPolicyPath()
 	if path == "" {
-		return globalegress.PolicyFile{
-			Revision: 0,
-			Spec:     globalegress.DefaultSpec(),
-		}, nil
+		return globalegress.PolicyFile{Revision: 0, Spec: globalegress.DefaultSpec()}, nil
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return globalegress.PolicyFile{
-				Revision: 0,
-				Spec:     globalegress.DefaultSpec(),
-			}, nil
+			return globalegress.PolicyFile{Revision: 0, Spec: globalegress.DefaultSpec()}, nil
 		}
 		return globalegress.PolicyFile{}, fmt.Errorf("read global egress policy file %s: %w", path, err)
 	}
@@ -224,14 +172,17 @@ func (s *NetworkController) loadGlobalEgressPolicyFile() (globalegress.PolicyFil
 	return pf, nil
 }
 
-func equalGlobalEgressOpts(a, b cubevs.GlobalEgressPolicyOptions) bool {
-	return slices.Equal(a.AllowOut, b.AllowOut) && slices.Equal(a.DenyOut, b.DenyOut)
+func globalEgressSyncDigest(rev int64, opts cubevs.GlobalEgressPolicyOptions) [32]byte {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "rev=%d\nallow=%s\ndeny=%s\n", rev, strings.Join(opts.AllowOut, ","), strings.Join(opts.DenyOut, ","))
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
 }
 
-// SyncGlobalEgressPolicy loads dynamicconf/global-egress.json (or fail-closed
-// defaults when absent), combines it with node-local config (default DNS,
-// operator_allow_out, node-local CIDRs), syncs the CubeVS BPF maps, and updates
-// the heartbeat status.
+// SyncGlobalEgressPolicy loads dynamicconf/global-egress.json, combines it with
+// node-local config (default DNS, operator_allow_out, node-local CIDRs), syncs
+// the CubeVS BPF maps, and updates the heartbeat status.
 func (s *NetworkController) SyncGlobalEgressPolicy(cfg *cubeletconfig.Config) error {
 	s.globalEgressSyncMu.Lock()
 	defer s.globalEgressSyncMu.Unlock()
@@ -242,7 +193,7 @@ func (s *NetworkController) SyncGlobalEgressPolicy(cfg *cubeletconfig.Config) er
 	}
 
 	recordErr := func(err error) error {
-		s.globalEgressLastFailed = true
+		s.globalEgressHasApplied = false
 		cubeletconfig.RecordGlobalEgressError(err)
 		return err
 	}
@@ -252,21 +203,14 @@ func (s *NetworkController) SyncGlobalEgressPolicy(cfg *cubeletconfig.Config) er
 		CubeLog.WithContext(context.Background()).Errorf("network runtime load global egress policy failed: err=%v", err)
 		return recordErr(err)
 	}
-	opts, err := BuildGlobalEgressPolicyOptions(pf.Spec, common, s.nodeLocalDenyCIDRs)
+	opts, err := buildNormalizedGlobalEgressPolicyOptions(pf.Spec, common, s.nodeLocalDenyCIDRs)
 	if err != nil {
 		CubeLog.WithContext(context.Background()).Errorf("network runtime build global egress policy failed: rev=%d err=%v", pf.Revision, err)
 		return recordErr(err)
 	}
 
-	// Skip redundant BPF map writes on periodic ticks when nothing changed and
-	// the last sync succeeded. If the last sync failed, always re-sync so
-	// A -> B (fail) -> A rollback clears LastError and confirms live maps.
-	if !s.globalEgressLastFailed && s.globalEgressLastSynced &&
-		s.globalEgressLastRevision == pf.Revision &&
-		equalGlobalEgressOpts(s.globalEgressLastOpts, opts) {
-		if common != nil {
-			s.setOperatorAllowOut(common.OperatorAllowOut)
-		}
+	digest := globalEgressSyncDigest(pf.Revision, opts)
+	if s.globalEgressHasApplied && s.globalEgressAppliedDigest == digest {
 		return nil
 	}
 
@@ -278,14 +222,8 @@ func (s *NetworkController) SyncGlobalEgressPolicy(cfg *cubeletconfig.Config) er
 		return recordErr(err)
 	}
 
-	if common != nil {
-		s.setOperatorAllowOut(common.OperatorAllowOut)
-	}
-
-	s.globalEgressLastSynced = true
-	s.globalEgressLastFailed = false
-	s.globalEgressLastRevision = pf.Revision
-	s.globalEgressLastOpts = opts
+	s.globalEgressAppliedDigest = digest
+	s.globalEgressHasApplied = true
 
 	cubeletconfig.SetGlobalEgressAppliedStatus(cubeletconfig.GlobalEgressAppliedStatus{
 		AppliedRevision: pf.Revision,
@@ -299,68 +237,25 @@ func (s *NetworkController) SyncGlobalEgressPolicy(cfg *cubeletconfig.Config) er
 	return nil
 }
 
-// startGlobalEgressPolicyWatcher watches the parent directory of
-// dynamicconf/global-egress.json for atomic file creation/renames and runs a
-// periodic retry ticker so missed inotify events or transient sync failures
-// self-heal automatically.
+// startGlobalEgressPolicyWatcher periodically reconciles dynamicconf/global-egress.json
+// into CubeVS BPF maps. Because global egress updates are low-frequency and
+// OpsAgent already pulls on a 10s interval, a simple 5s ticker provides prompt
+// eventual consistency and automatic retry without fsnotify complexity.
 func (s *NetworkController) startGlobalEgressPolicyWatcher(ctx context.Context) {
-	path := s.globalEgressPolicyPath()
-	if path == "" {
+	if s.globalEgressPolicyPath() == "" {
 		return
 	}
-	dir := filepath.Dir(path)
-	base := filepath.Base(path)
 	interval := s.globalEgressWatchInterval
 	if interval <= 0 {
 		interval = defaultGlobalEgressWatchInterval
 	}
-
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		CubeLog.WithContext(ctx).Warnf("network runtime global egress fsnotify unavailable (%v); falling back to periodic polling", err)
-	} else if addErr := watcher.Add(dir); addErr != nil {
-		CubeLog.WithContext(ctx).Warnf("network runtime global egress watch dir %s failed (%v); falling back to periodic polling", dir, addErr)
-		_ = watcher.Close()
-		watcher = nil
-	}
-
 	go func() {
-		defer func() {
-			if watcher != nil {
-				_ = watcher.Close()
-			}
-		}()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-
-		var events <-chan fsnotify.Event
-		var errs <-chan error
-		if watcher != nil {
-			events = watcher.Events
-			errs = watcher.Errors
-		}
-
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case ev, ok := <-events:
-				if !ok {
-					events = nil
-					continue
-				}
-				if filepath.Base(ev.Name) != base {
-					continue
-				}
-				if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename|fsnotify.Remove) != 0 {
-					_ = s.SyncGlobalEgressPolicy(cubeletconfig.GetConfig())
-				}
-			case err, ok := <-errs:
-				if !ok {
-					errs = nil
-					continue
-				}
-				CubeLog.WithContext(ctx).Warnf("network runtime global egress watcher error: %v", err)
 			case <-ticker.C:
 				_ = s.SyncGlobalEgressPolicy(cubeletconfig.GetConfig())
 			}
@@ -374,8 +269,4 @@ type globalEgressConfigWatcher struct {
 
 func (w *globalEgressConfigWatcher) OnEvent(cfg *cubeletconfig.Config) {
 	_ = w.controller.SyncGlobalEgressPolicy(cfg)
-}
-
-func (w *globalEgressConfigWatcher) OnEventResult(cfg *cubeletconfig.Config) bool {
-	return w.controller.SyncGlobalEgressPolicy(cfg) == nil
 }
