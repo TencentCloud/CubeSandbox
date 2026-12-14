@@ -484,10 +484,18 @@ func TestGetSnapshotListSupportsFiltersAndPagination(t *testing.T) {
 }
 
 func TestGetSnapshotListRejectsUnknownBackend(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/cube/snapshot?backend=unknown", nil)
-	resp := getSnapshot(req, &CubeLog.RequestTrace{}, "").(*snapshotListResponse)
-	require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), resp.Ret.RetCode)
-	require.Contains(t, resp.Ret.RetMsg, "snapshot_backend_invalid:")
+	// A rejected value that resembles another error must still produce a bad request.
+	for _, backend := range []string{"nfs", snapshotmode.ErrSnapshotMemoryMissing} {
+		t.Run(backend, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/cube/snapshot?backend="+backend, nil)
+			resp := getSnapshot(req, &CubeLog.RequestTrace{}, "").(*snapshotListResponse)
+			require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), resp.Ret.RetCode)
+			require.True(t, strings.HasPrefix(resp.Ret.RetMsg, "snapshot_backend_invalid:"), "got %q", resp.Ret.RetMsg)
+			for _, value := range []string{backend, "xfs", "s3", "jfs", "cubestor"} {
+				require.Contains(t, resp.Ret.RetMsg, fmt.Sprintf("%q", value))
+			}
+		})
+	}
 }
 
 func TestSnapshotResourceHidesInternalNetworkQosAnnotation(t *testing.T) {

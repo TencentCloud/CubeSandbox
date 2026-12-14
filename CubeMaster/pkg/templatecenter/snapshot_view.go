@@ -7,6 +7,7 @@ package templatecenter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -19,9 +20,9 @@ import (
 var (
 	ErrSnapshotNotFound          = errors.New("snapshot not found")
 	ErrSnapshotOperationNotFound = errors.New("snapshot operation not found")
-	// CubeAPI uses the stable identifier to distinguish invalid filters
-	// from storage failures that also return MasterParamsError.
-	errInvalidSnapshotBackendFilter = errors.New("snapshot_backend_invalid: unsupported backend filter")
+	// ErrInvalidSnapshotBackendFilter identifies a bad list filter. CubeAPI
+	// uses its prefix to distinguish it from storage errors with the same code.
+	ErrInvalidSnapshotBackendFilter = errors.New("snapshot_backend_invalid")
 )
 
 type SnapshotInfo struct {
@@ -326,7 +327,7 @@ func normalizeListSnapshotsOptions(opts *ListSnapshotsOptions) (ListSnapshotsOpt
 	}
 	backend, _, err := constants.OptionalSnapshotBackend(opts.Backend)
 	if err != nil {
-		return normalized, errInvalidSnapshotBackendFilter
+		return normalized, fmt.Errorf("%w: %v", ErrInvalidSnapshotBackendFilter, err)
 	}
 	normalized.SnapshotID = strings.TrimSpace(opts.SnapshotID)
 	normalized.SandboxID = strings.TrimSpace(opts.SandboxID)
