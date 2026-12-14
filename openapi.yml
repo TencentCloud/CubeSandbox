@@ -809,6 +809,8 @@ paths:
         in: query
         description: |-
           Filter by CoW backend (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+          Blank means no filter. Historical snapshots without a backend match xfs.
+          Aliases: cow, cubecow, reflink and xfscow match xfs; juicefs matches jfs.
           Older CubeAPI versions ignored this filter. If a filtered listing spans a rolling
           upgrade, restart it without nextToken after the upgrade. An unfiltered cursor
           can skip matching snapshots.
@@ -824,6 +826,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/SnapshotListItem'
+        '400':
+          description: Unsupported snapshot backend filter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '500':
           description: Unexpected backend error
           content:
@@ -1922,7 +1930,9 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs.
+          description: |-
+            Compatibility field. Snapshots use the sandbox's stored CoW backend
+            (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         keepMemory:
           type:
           - boolean
@@ -1983,7 +1993,7 @@ components:
           - string
           - 'null'
           description: |-
-            CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
+            CoW backend for this template and its sandboxes/snapshots ("xfs" | "cubestor" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
             Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
         command:
           type:
@@ -3036,7 +3046,10 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
+          description: |-
+            Compatibility field. Rollback uses the snapshot's stored CoW backend,
+            falling back to the saved sandbox spec if the snapshot has none
+            (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         snapshotID:
           type: string
     RollbackResponse:
@@ -3483,7 +3496,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+          description: CoW backend that produced this snapshot (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         mode:
           $ref: '#/components/schemas/SnapshotMode'
           description: Snapshot artifact mode. Always one of full | fs-only.
@@ -3516,7 +3529,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+          description: CoW backend that produced this snapshot (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         createdAt:
           type:
           - string

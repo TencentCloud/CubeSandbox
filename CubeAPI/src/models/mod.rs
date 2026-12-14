@@ -1079,7 +1079,8 @@ pub struct CreateSnapshotRequest {
     /// Lifetime from READY in seconds; omitted or zero means no expiration.
     #[serde(default, rename = "ttlSeconds", alias = "ttl_seconds")]
     pub ttl_seconds: Option<i64>,
-    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs.
+    /// Compatibility field. Snapshots use the sandbox's stored CoW backend
+    /// (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Snapshot artifact mode: full | fs-only | filesystem (E2B alias).
@@ -1105,7 +1106,7 @@ pub struct SnapshotInfo {
     pub names: Vec<String>,
     #[serde(rename = "expiresAt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
-    /// CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+    /// CoW backend that produced this snapshot (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
@@ -1130,6 +1131,8 @@ pub struct ListSnapshotsQuery {
     /// Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0)
     pub name: Option<String>,
     /// Filter by CoW backend (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+    /// Blank means no filter. Historical snapshots without a backend match xfs.
+    /// Aliases: cow, cubecow, reflink and xfscow match xfs; juicefs matches jfs.
     /// Older CubeAPI versions ignored this filter. If a filtered listing spans a rolling
     /// upgrade, restart it without nextToken after the upgrade. An unfiltered cursor
     /// can skip matching snapshots.
@@ -1151,7 +1154,7 @@ pub struct SnapshotListItem {
     pub created_at: Option<DateTime<Utc>>,
     #[serde(rename = "updatedAt", skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
-    /// CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+    /// CoW backend that produced this snapshot (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
@@ -1166,7 +1169,9 @@ pub struct SnapshotListItem {
 pub struct RollbackRequest {
     #[serde(rename = "snapshotID")]
     pub snapshot_id: String,
-    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
+    /// Compatibility field. Rollback uses the snapshot's stored CoW backend,
+    /// falling back to the saved sandbox spec if the snapshot has none
+    /// (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 }
@@ -2386,7 +2391,7 @@ pub struct CreateTemplateRequest {
     /// False keeps CA baking without automatic runtime environment variables.
     #[serde(rename = "with_cube_ca_env", default)]
     pub with_cube_ca_env: Option<bool>,
-    /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
+    /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "cubestor" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
     /// Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
     #[serde(rename = "backend", default)]
     pub backend: Option<String>,

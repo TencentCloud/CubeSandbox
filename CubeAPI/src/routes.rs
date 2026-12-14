@@ -1139,11 +1139,22 @@ mod tests {
         let master = Router::new().route(
             "/cube/snapshot",
             get(move |Query(params): Query<Value>| async move {
+                let backend = params
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .unwrap_or("all");
+                let token = format!("{backend}-page-3");
                 tx.send(params).unwrap();
+                // Only Master knows how these rows matched. A legacy row has
+                // no backend; the deliberately mismatched row catches a second
+                // filtering pass even if it special-cases legacy rows.
                 Json(serde_json::json!({
                     "ret": { "ret_code": 0, "ret_msg": "ok" },
-                    "data": [],
-                    "next_token": "page-3",
+                    "data": [
+                        { "snapshot_id": "legacy" },
+                        { "snapshot_id": "decoy", "backend": "jfs" },
+                    ],
+                    "next_token": token,
                 }))
             }),
         );
@@ -1158,6 +1169,7 @@ mod tests {
             (Some("xfs"), Some("xfs")),
             (Some("cubestor"), Some("cubestor")),
             (Some(" jfs "), Some("jfs")),
+            (Some(" JuiceFS "), Some("JuiceFS")),
             (Some("s3"), Some("s3")),
             (Some("   "), None),
             (None, None),
@@ -1166,21 +1178,71 @@ mod tests {
                 .get("/snapshots")
                 .add_query_param("sandboxID", "sb-1")
                 .add_query_param("name", "prod")
-                .add_query_param("limit", "1")
+                .add_query_param("limit", "2")
                 .add_query_param("nextToken", "page-2");
             if let Some(backend) = backend {
                 request = request.add_query_param("backend", backend);
             }
             let resp = request.await;
             assert_eq!(resp.status_code(), StatusCode::OK);
-            assert_eq!(resp.headers()["x-next-token"], "page-3");
+            let token = format!("{}-page-3", expected.unwrap_or("all"));
+            assert_eq!(resp.headers().get("x-next-token").unwrap(), token.as_str());
+            let items = resp.json::<Vec<Value>>();
+            assert_eq!(items.len(), 2);
+            assert_eq!(
+                items[0].get("snapshotID").and_then(Value::as_str),
+                Some("legacy")
+            );
+            assert_eq!(
+                items[1].get("snapshotID").and_then(Value::as_str),
+                Some("decoy")
+            );
 
             let query = queries.try_recv().expect("CubeMaster request");
-            assert_eq!(query.get("backend").and_then(Value::as_str), expected);
-            assert_eq!(query["sandbox_id"], "sb-1");
-            assert_eq!(query["name"], "prod");
-            assert_eq!(query["limit"], "1");
-            assert_eq!(query["next_token"], "page-2");
+            for (key, value) in [
+                ("backend", expected),
+                ("sandbox_id", Some("sb-1")),
+                ("name", Some("prod")),
+                ("limit", Some("2")),
+                ("next_token", Some("page-2")),
+            ] {
+                assert_eq!(query.get(key).and_then(Value::as_str), value, "{key}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_snapshots_only_maps_backend_validation_errors_to_bad_request() {
+        use axum::{extract::Query, routing::get};
+
+        let master = Router::new().route(
+            "/cube/snapshot",
+            get(|Query(params): Query<Value>| async move {
+                let message = match params.get("backend").and_then(Value::as_str) {
+                    Some("unknown") => "snapshot_backend_invalid: unsupported backend filter",
+                    _ => "gorm: database is locked",
+                };
+                Json(serde_json::json!({
+                    "ret": { "ret_code": 130400, "ret_msg": message },
+                }))
+            }),
+        );
+        let config = ServerConfig {
+            cubemaster_url: crate::services::test_support::serve(master).await,
+            ..Default::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        for (backend, expected) in [
+            ("unknown", StatusCode::BAD_REQUEST),
+            ("xfs", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let resp = server
+                .get("/snapshots")
+                .add_query_param("backend", backend)
+                .await;
+            assert_eq!(resp.status_code(), expected);
         }
     }
 

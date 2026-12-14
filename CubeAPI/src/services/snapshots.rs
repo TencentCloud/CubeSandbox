@@ -106,8 +106,9 @@ impl SnapshotService {
             request_id: new_request_id(),
             instance_type: self.instance_type.clone(),
             sandbox_id: sandbox_id.map(str::to_string),
-            name: normalize_next_token(name),
-            backend: backend.and_then(optional_backend),
+            name: normalize_list_param(name),
+            // CubeMaster owns backend aliases and legacy rows. Never re-filter a page.
+            backend: normalize_list_param(backend),
             status: None,
             // Apply the documented "default 100, max 100" contract here so an
             // oversized or non-positive `limit` never reaches CubeMaster.
@@ -116,12 +117,12 @@ impl SnapshotService {
             // back to `None` so we don't relay a meaningless pagination token
             // to CubeMaster (Bug 3).  Whitespace-only tokens get the same
             // treatment.
-            next_token: normalize_next_token(next_token),
+            next_token: normalize_list_param(next_token),
         };
 
         match self.cubemaster.list_snapshots(&req).await {
             Ok(resp) => {
-                resp.ret.as_result().map_err(internal_error)?;
+                resp.ret.as_result().map_err(map_snapshot_list_error)?;
                 let items = resp
                     .items
                     .into_iter()
@@ -129,7 +130,7 @@ impl SnapshotService {
                     .collect();
                 Ok((items, resp.next_token))
             }
-            Err(e) => Err(internal_error(e)),
+            Err(e) => Err(map_snapshot_list_error(e)),
         }
     }
 
@@ -257,12 +258,9 @@ fn new_request_id() -> String {
     Uuid::new_v4().to_string()
 }
 
-/// Normalise a pagination cursor coming from the request URL.  CubeMaster
-/// only accepts a real cursor or no parameter at all; an empty / whitespace
-/// `next_token=` query restarts pagination silently in some builds, so we
-/// strip it here before reaching the client (Bug 3).
-fn normalize_next_token(token: Option<&str>) -> Option<String> {
-    token
+/// Omit blank list filters and cursors rather than forwarding empty parameters.
+fn normalize_list_param(value: Option<&str>) -> Option<String> {
+    value
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_string)
@@ -298,12 +296,25 @@ const SNAPSHOT_PAGE_LIMIT_MAX: i32 = 100;
 /// omit `limit` from 20 to 100.
 ///
 /// Non-positive values fall back to the default rather than being forwarded,
-/// mirroring how `normalize_next_token` strips an empty cursor instead of
+/// mirroring how `normalize_list_param` strips an empty cursor instead of
 /// relaying it.
 fn normalize_limit(limit: Option<i32>) -> i32 {
     match limit {
         Some(value) if value > 0 => value.min(SNAPSHOT_PAGE_LIMIT_MAX),
         _ => SNAPSHOT_PAGE_LIMIT_DEFAULT,
+    }
+}
+
+fn map_snapshot_list_error(e: CubeMasterError) -> AppError {
+    // MasterParamsError also covers unrelated storage failures. Only map
+    // CubeMaster's dedicated backend filter rejection to a client error.
+    const INVALID_BACKEND_FILTER: &str = "snapshot_backend_invalid:";
+    match e {
+        CubeMasterError::Api {
+            ret_code: 130400,
+            ret_msg,
+        } if ret_msg.starts_with(INVALID_BACKEND_FILTER) => AppError::BadRequest(ret_msg),
+        other => internal_error(other),
     }
 }
 
@@ -745,17 +756,17 @@ mod tests {
     }
 
     #[test]
-    fn normalize_next_token_drops_empty_and_whitespace_cursors() {
-        assert_eq!(normalize_next_token(None), None);
-        assert_eq!(normalize_next_token(Some("")), None);
-        assert_eq!(normalize_next_token(Some("   ")), None);
-        assert_eq!(normalize_next_token(Some("\t\n")), None);
+    fn normalize_list_param_drops_empty_and_whitespace_cursors() {
+        assert_eq!(normalize_list_param(None), None);
+        assert_eq!(normalize_list_param(Some("")), None);
+        assert_eq!(normalize_list_param(Some("   ")), None);
+        assert_eq!(normalize_list_param(Some("\t\n")), None);
         assert_eq!(
-            normalize_next_token(Some("  cursor-42  ")),
+            normalize_list_param(Some("  cursor-42  ")),
             Some("cursor-42".to_string())
         );
         assert_eq!(
-            normalize_next_token(Some("cursor-42")),
+            normalize_list_param(Some("cursor-42")),
             Some("cursor-42".to_string())
         );
     }
