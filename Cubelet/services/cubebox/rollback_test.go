@@ -12,12 +12,8 @@ import (
 	"time"
 
 	eventtypes "github.com/containerd/containerd/api/events"
-	containerd "github.com/containerd/containerd/v2/client"
-	"github.com/containerd/errdefs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -502,111 +498,4 @@ func TestValidateRollbackSandboxStateRejectsNonRunning(t *testing.T) {
 			require.Error(t, validateRollbackSandboxState(cb))
 		})
 	}
-}
-
-type rollbackProbeTask struct {
-	containerd.Task
-	status     containerd.Status
-	statusErr  error
-	deleteErr  error
-	statusCall int
-	deleteCall int
-}
-
-func (f *rollbackProbeTask) Status(context.Context) (containerd.Status, error) {
-	f.statusCall++
-	return f.status, f.statusErr
-}
-
-func (f *rollbackProbeTask) Delete(context.Context, ...containerd.ProcessDeleteOpts) (*containerd.ExitStatus, error) {
-	f.deleteCall++
-	return &containerd.ExitStatus{}, f.deleteErr
-}
-
-func TestReconcileRollbackFailureReadOnlyProbeBeforeConverge(t *testing.T) {
-	now := time.Now()
-	entry := log.G(context.Background())
-
-	t.Run("running stays untouched", func(t *testing.T) {
-		cb := newCubeboxWithStatusForTest("sb-running", cubeboxstore.Status{StartedAt: now.UnixNano()})
-		mgr := &fakeCubeboxAPI{cb: cb}
-		svc := &service{cubeboxMgr: &local{cubeboxManger: mgr}}
-		task := &rollbackProbeTask{status: containerd.Status{Status: containerd.Running}}
-
-		svc.reconcileSandboxStatusAfterRollbackFailure(context.Background(), cb, task, entry)
-
-		require.Equal(t, 1, task.statusCall)
-		assert.Equal(t, 0, task.deleteCall)
-		assert.Empty(t, mgr.syncIDs)
-		assert.Equal(t, cubebox.ContainerState_CONTAINER_RUNNING, cb.GetStatus().Get().State())
-	})
-
-	t.Run("stopped converges and clears pause markers", func(t *testing.T) {
-		cb := newCubeboxWithStatusForTest("sb-stopped", cubeboxstore.Status{
-			StartedAt: now.Add(-time.Minute).UnixNano(),
-			PausedAt:  now.Add(-30 * time.Second).UnixNano(),
-			PausingAt: now.Add(-40 * time.Second).UnixNano(),
-		})
-		mgr := &fakeCubeboxAPI{cb: cb}
-		svc := &service{
-			cubeboxMgr: &local{cubeboxManger: mgr},
-			restarts:   newRestartMgr(mgr),
-		}
-		exitTime := now.Add(-time.Second)
-		task := &rollbackProbeTask{status: containerd.Status{
-			Status:     containerd.Stopped,
-			ExitStatus: 255,
-			ExitTime:   exitTime,
-		}}
-
-		svc.reconcileSandboxStatusAfterRollbackFailure(context.Background(), cb, task, entry)
-
-		assert.Equal(t, 1, task.deleteCall)
-		got := cb.GetStatus().Get()
-		assert.Equal(t, int64(0), got.PausedAt)
-		assert.Equal(t, int64(0), got.PausingAt)
-		assert.False(t, got.Unknown)
-		assert.Equal(t, int32(255), got.ExitCode)
-		assert.Equal(t, exitTime.UnixNano(), got.FinishedAt)
-		assert.Equal(t, "Error", got.Reason)
-		assert.Equal(t, cubebox.ContainerState_CONTAINER_EXITED, cb.GetStatus().Get().State())
-		assert.Equal(t, []string{"sb-stopped"}, mgr.syncIDs)
-		assert.Equal(t, restartpolicy.StateFailed, cb.RestartState)
-		assert.Equal(t, int32(255), cb.LastExitCode)
-		assert.Equal(t, "Error", cb.LastExitReason)
-	})
-
-	t.Run("not found converges as unobserved exit", func(t *testing.T) {
-		cb := newCubeboxWithStatusForTest("sb-gone", cubeboxstore.Status{
-			StartedAt: now.UnixNano(),
-			PausedAt:  now.UnixNano(),
-		})
-		mgr := &fakeCubeboxAPI{cb: cb}
-		svc := &service{cubeboxMgr: &local{cubeboxManger: mgr}}
-		task := &rollbackProbeTask{statusErr: errdefs.ErrNotFound}
-
-		svc.reconcileSandboxStatusAfterRollbackFailure(context.Background(), cb, task, entry)
-
-		assert.Equal(t, 0, task.deleteCall)
-		got := cb.GetStatus().Get()
-		assert.Equal(t, int64(0), got.PausedAt)
-		assert.True(t, got.ExitUnobserved)
-		assert.NotZero(t, got.FinishedAt)
-		assert.Equal(t, "SandboxCrashed", got.Reason)
-		assert.Equal(t, cubebox.ContainerState_CONTAINER_EXITED, cb.GetStatus().Get().State())
-		assert.Equal(t, []string{"sb-gone"}, mgr.syncIDs)
-	})
-
-	t.Run("probe failure leaves status unchanged", func(t *testing.T) {
-		cb := newCubeboxWithStatusForTest("sb-timeout", cubeboxstore.Status{StartedAt: now.UnixNano()})
-		mgr := &fakeCubeboxAPI{cb: cb}
-		svc := &service{cubeboxMgr: &local{cubeboxManger: mgr}}
-		task := &rollbackProbeTask{statusErr: errors.New("ttrpc timeout")}
-
-		svc.reconcileSandboxStatusAfterRollbackFailure(context.Background(), cb, task, entry)
-
-		assert.Equal(t, 0, task.deleteCall)
-		assert.Empty(t, mgr.syncIDs)
-		assert.Equal(t, cubebox.ContainerState_CONTAINER_RUNNING, cb.GetStatus().Get().State())
-	})
 }

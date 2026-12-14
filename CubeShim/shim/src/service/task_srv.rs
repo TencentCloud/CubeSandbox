@@ -457,7 +457,7 @@ impl Task for TaskService {
             req.exec_id()
         );
         let mut sb = self.sandbox.lock().await;
-        if !sb.normal().await {
+        if sb.paused().await {
             errf!(self.log, "sandbox not in normal state");
             return Err(Others(format!("sandbox not in normal state")));
         }
@@ -893,7 +893,7 @@ impl Task for TaskService {
             infof!(self.log, "exec disabled while app snapshotting");
             return Err(Others("exec disabled while app snapshotting".to_string()));
         }
-        if !sb.normal().await {
+        if sb.paused().await {
             errf!(self.log, "sandbox not in normal state");
             return Err(Others(format!("sandbox not in normal state")));
         }
@@ -964,7 +964,7 @@ impl Task for TaskService {
         }
 
         let sb = self.sandbox.lock().await;
-        if !sb.normal().await {
+        if sb.paused().await {
             errf!(self.log, "sandbox not in normal state");
             return Err(Others(format!("sandbox not in normal state")));
         }
@@ -999,7 +999,7 @@ impl Task for TaskService {
             req.width
         );
         let sb = self.sandbox.lock().await;
-        if !sb.normal().await {
+        if sb.paused().await {
             errf!(self.log, "sandbox not in normal state");
             return Err(Others(format!("sandbox not in normal state")));
         }

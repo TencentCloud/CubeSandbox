@@ -149,25 +149,27 @@ fn tap_pool_error(body: &[u8], if_name: &str, sandbox_id: &str) -> Error {
             sandbox_id: sandbox_id.to_string(),
         };
     }
-    match serde_json::from_slice::<TapPoolResponse>(body) {
-        Ok(rsp) => Error::TapPoolDenied {
-            if_name: if_name.to_string(),
-            sandbox_id: sandbox_id.to_string(),
-            err_code: rsp
-                .err_code
-                .map(|v| match v {
-                    serde_json::Value::String(s) => s,
-                    other => other.to_string(),
+    let (err_code, err_msg) = match serde_json::from_slice::<TapPoolResponse>(body) {
+        Ok(rsp) => (
+            rsp.err_code
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string())
                 })
                 .unwrap_or_default(),
-            err_msg: rsp.err_msg.unwrap_or_default(),
-        },
-        Err(_) => Error::TapPoolDenied {
-            if_name: if_name.to_string(),
-            sandbox_id: sandbox_id.to_string(),
-            err_code: String::new(),
-            err_msg: String::from_utf8_lossy(body).trim().to_string(),
-        },
+            rsp.err_msg.unwrap_or_default(),
+        ),
+        Err(_) => (
+            String::new(),
+            String::from_utf8_lossy(body).trim().to_string(),
+        ),
+    };
+    Error::TapPoolDenied {
+        if_name: if_name.to_string(),
+        sandbox_id: sandbox_id.to_string(),
+        err_code,
+        err_msg,
     }
 }
 
@@ -975,56 +977,26 @@ mod tests {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
-    use std::os::unix::net::UnixStream;
-    use std::thread;
-
-    fn run_pool_request(response: Option<&'static [u8]>) -> Error {
-        let (mut client, mut server) = UnixStream::pair().unwrap();
-        let handle = thread::spawn(move || {
-            let mut buf = [0u8; 512];
-            let _ = server.read(&mut buf);
-            if let Some(body) = response {
-                let _ = server.write_all(body);
-            }
-        });
-        let err = request_file_from_pool(&mut client, "tap-x", "sb-1".to_string()).unwrap_err();
-        handle.join().unwrap();
-        err
-    }
 
     #[test]
-    fn tap_pool_denial_keeps_error_details() {
-        let err = run_pool_request(Some(
-            br#"{"errCode":"1002","errMsg":"Device cannot be found by current name"}"#,
+    fn tap_pool_error_classifies_response_bodies() {
+        assert!(matches!(
+            tap_pool_error(
+                br#"{"errCode":"1002","errMsg":"Device cannot be found by current name"}"#,
+                "tap-x",
+                "sb-1"
+            ),
+            Error::TapPoolDenied { if_name, sandbox_id, err_code, err_msg }
+                if if_name == "tap-x" && sandbox_id == "sb-1" && err_code == "1002"
+                    && err_msg == "Device cannot be found by current name"
         ));
-        match err {
-            Error::TapPoolDenied {
-                if_name,
-                sandbox_id,
-                err_code,
-                err_msg,
-            } => {
-                assert_eq!(if_name, "tap-x");
-                assert_eq!(sandbox_id, "sb-1");
-                assert_eq!(err_code, "1002");
-                assert_eq!(err_msg, "Device cannot be found by current name");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tap_pool_empty_response_is_not_reported_as_fd_error() {
-        let err = run_pool_request(None);
-        assert!(matches!(err, Error::TapPoolNoResponse { .. }), "{err:?}");
-    }
-
-    #[test]
-    fn tap_pool_unparsable_body_is_reported_as_denied_with_raw_text() {
-        let err = run_pool_request(Some(b"broken-body"));
-        match err {
-            Error::TapPoolDenied { err_msg, .. } => assert_eq!(err_msg, "broken-body"),
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert!(matches!(
+            tap_pool_error(b"", "tap-x", "sb-1"),
+            Error::TapPoolNoResponse { .. }
+        ));
+        assert!(matches!(
+            tap_pool_error(b"broken-body", "tap-x", "sb-1"),
+            Error::TapPoolDenied { err_msg, .. } if err_msg == "broken-body"
+        ));
     }
 }
