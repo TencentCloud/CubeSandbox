@@ -129,6 +129,15 @@ type CommonConf struct {
 
 	DisableHostCgroup bool `yaml:"disable_host_cgroup"`
 
+	// ShimRPCTimeoutMs raises the CubeShim default guest-agent RPC timeouts
+	// (sandbox context 3s, container context 10s) by attaching the
+	// cube.shim.rpc_timeout_ms annotation to every sandbox spec this node
+	// creates. For hosts where guest init runs slower than the defaults
+	// (e.g. nested virtualization), set it above the slowest guest init
+	// step. 0 keeps the shim defaults; CubeShim accepts 1000..600000 ms and
+	// applies the value only where it exceeds the built-in default.
+	ShimRPCTimeoutMs int `yaml:"shim_rpc_timeout_ms"`
+
 	// DisableRestartPolicy stops new liveness probes and restart loops.
 	// In-flight loops exit at their next check. Default false (enabled).
 	DisableRestartPolicy bool `yaml:"disable_restart_policy"`
