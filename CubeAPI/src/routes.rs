@@ -1129,10 +1129,11 @@ mod tests {
         }
     }
 
-    /// CubeMaster must see the backend alongside the cursor so it can filter
-    /// before paging, rather than CubeAPI discarding items from a mixed page.
+    /// CubeMaster filters by backend before paging, so forward backend with the cursor.
     #[tokio::test]
     async fn list_snapshots_forwards_backend_with_pagination() {
+        use std::time::Duration;
+
         use axum::{extract::Query, routing::get};
 
         let (tx, mut queries) = tokio::sync::mpsc::unbounded_channel();
@@ -1165,23 +1166,27 @@ mod tests {
         let state = AppState::new(config, arc(NoopLogger)).await;
         let server = TestServer::new(build_router(state)).expect("router should build");
 
-        for (backend, expected) in [
-            (Some("xfs"), Some("xfs")),
-            (Some("cubestor"), Some("cubestor")),
-            (Some(" jfs "), Some("jfs")),
-            (Some(" JuiceFS "), Some("JuiceFS")),
-            (Some("s3"), Some("s3")),
-            (Some("   "), None),
-            (None, None),
+        for (backend, expected, cursor) in [
+            (Some("xfs"), Some("xfs"), None),
+            (Some("xfs"), Some("xfs"), Some("page-2")),
+            (Some("cubestor"), Some("cubestor"), Some("page-2")),
+            (Some(" jfs "), Some("jfs"), Some("page-2")),
+            (Some(" JuiceFS "), Some("JuiceFS"), Some("page-2")),
+            (Some("s3"), Some("s3"), Some("page-2")),
+            (Some(""), None, Some("page-2")),
+            (Some("   "), None, Some("page-2")),
+            (None, None, Some("page-2")),
         ] {
             let mut request = server
                 .get("/snapshots")
                 .add_query_param("sandboxID", "sb-1")
                 .add_query_param("name", "prod")
-                .add_query_param("limit", "2")
-                .add_query_param("nextToken", "page-2");
+                .add_query_param("limit", "2");
             if let Some(backend) = backend {
                 request = request.add_query_param("backend", backend);
+            }
+            if let Some(cursor) = cursor {
+                request = request.add_query_param("nextToken", cursor);
             }
             let resp = request.await;
             assert_eq!(resp.status_code(), StatusCode::OK);
@@ -1198,13 +1203,17 @@ mod tests {
                 Some("decoy")
             );
 
-            let query = queries.try_recv().expect("CubeMaster request");
+            let query = tokio::time::timeout(Duration::from_secs(1), queries.recv())
+                .await
+                .expect("timed out waiting for CubeMaster request")
+                .expect("CubeMaster request channel closed");
+            assert!(queries.is_empty(), "expected one CubeMaster request");
             for (key, value) in [
                 ("backend", expected),
                 ("sandbox_id", Some("sb-1")),
                 ("name", Some("prod")),
                 ("limit", Some("2")),
-                ("next_token", Some("page-2")),
+                ("next_token", cursor),
             ] {
                 assert_eq!(query.get(key).and_then(Value::as_str), value, "{key}");
             }

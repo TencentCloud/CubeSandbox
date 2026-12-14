@@ -1133,9 +1133,7 @@ pub struct ListSnapshotsQuery {
     /// Filter by CoW backend (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
     /// Blank means no filter. Historical snapshots without a backend match xfs.
     /// Aliases: cow, cubecow, reflink and xfscow match xfs; juicefs matches jfs.
-    /// Older CubeAPI versions ignored this filter. If a filtered listing spans a rolling
-    /// upgrade, restart it without nextToken after the upgrade. An unfiltered cursor
-    /// can skip matching snapshots.
+    /// Filtering happens before pagination. Keep the same backend when following nextToken.
     pub backend: Option<String>,
 }
 
