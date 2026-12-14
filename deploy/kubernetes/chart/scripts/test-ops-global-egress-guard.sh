@@ -10,7 +10,7 @@ COMMON_ARGS=(
   --set mysql.password=testpass
   --set mysql.rootPassword=testpass
   --set redis.password=testpass
-  --set cubeProxy.adminToken=testtoken
+  --set-string cubeProxy.adminToken=test-admin-token-16ch
   --set cubeOps.auth.jwtSecret=testjwtsecret123456
   --set cubeOps.auth.adminPassword=testadminpass
   --set s3.accessKeyId=testak
@@ -51,7 +51,15 @@ if ! grep -A1 "CUBE_OPS_GLOBAL_EGRESS_ENABLED" <<< "${out_false}" | grep -q '"fa
   exit 1
 fi
 
-# 5. cubeNode.network=null must not crash template rendering (dig guard).
-helm template test "${CHART_DIR}" "${COMMON_ARGS[@]}" --set cubeNode.network=null -s templates/ops.yaml >/dev/null
+# 5. Nulling only globalEgressPolicy must not crash, and must omit the env.
+#    Other templates read cubeNode.network.cidr directly, so this guard stays
+#    scoped to the global-egress key.
+out_null="$(helm template test "${CHART_DIR}" "${COMMON_ARGS[@]}" \
+  --set cubeNode.network.globalEgressPolicy=null \
+  -s templates/ops.yaml)"
+if grep -q "CUBE_OPS_GLOBAL_EGRESS_ENABLED" <<< "${out_null}"; then
+  echo "FAIL: null globalEgressPolicy must omit CUBE_OPS_GLOBAL_EGRESS_ENABLED" >&2
+  exit 1
+fi
 
 echo "PASS: ops globalEgressPolicy guard tests OK"
