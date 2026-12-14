@@ -4,11 +4,17 @@
 package cluster
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/service"
 	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 	"github.com/urfave/cli"
 )
@@ -146,14 +152,116 @@ func TestBuildGlobalEgressGetViewComputesConvergence(t *testing.T) {
 		UpdatedBy: "alice",
 		Spec:      globalegress.DefaultSpec(),
 	}
-	nodes := []model.NodeSnapshot{
-		{NodeID: "n-synced", HostIP: "10.0.0.1", GlobalEgress: &model.GlobalEgressReport{AppliedRevision: 3, DenyCount: 16, AllowCount: 2}},
-		{NodeID: "n-drifted", HostIP: "10.0.0.2", GlobalEgress: &model.GlobalEgressReport{AppliedRevision: 2, DenyCount: 16}},
-		{NodeID: "n-err", HostIP: "10.0.0.3", GlobalEgress: &model.GlobalEgressReport{AppliedRevision: 3, LastError: "bpf full"}},
-		{NodeID: "n-unknown", HostIP: "10.0.0.4"},
+	nodes := []*model.SchedulerNode{
+		{InsID: "n-synced", IP: "10.0.0.1", GlobalEgress: &model.GlobalEgressReport{AppliedRevision: 3, DenyCount: 16, AllowCount: 2}},
+		{InsID: "n-drifted", IP: "10.0.0.2", GlobalEgress: &model.GlobalEgressReport{AppliedRevision: 2, DenyCount: 16}},
+		{InsID: "n-err", IP: "10.0.0.3", GlobalEgress: &model.GlobalEgressReport{AppliedRevision: 3, LastError: "bpf full"}},
+		{InsID: "n-unknown", IP: "10.0.0.4"},
 	}
 	view := buildGlobalEgressGetView(policy, nodes)
 	if view.SyncedCount != 1 || view.DriftedCount != 2 || view.UnknownCount != 1 {
 		t.Fatalf("unexpected counts: synced=%d drifted=%d unknown=%d", view.SyncedCount, view.DriftedCount, view.UnknownCount)
 	}
+}
+
+func TestGlobalEgressGetAction_DecodesSchedulerNodesFromInternalEndpoint(t *testing.T) {
+	policy := model.GlobalEgressPolicy{
+		Revision:  5,
+		UpdatedBy: "ops-admin",
+		Spec:      globalegress.DefaultSpec(),
+	}
+	// Encode the exact wire shape served by GET /internal/v1/nodes (service.ToSchedulerNode).
+	snaps := []*model.NodeSnapshot{
+		{
+			NodeID: "node-b",
+			HostIP: "10.0.0.12",
+			GlobalEgress: &model.GlobalEgressReport{
+				AppliedRevision: 4,
+				DenyCount:       14,
+				AllowCount:      2,
+			},
+		},
+		{
+			NodeID: "node-a",
+			HostIP: "10.0.0.11",
+			GlobalEgress: &model.GlobalEgressReport{
+				AppliedRevision: 5,
+				DenyCount:       16,
+				AllowCount:      3,
+			},
+		},
+		{
+			NodeID: "node-c",
+			HostIP: "10.0.0.13",
+		},
+	}
+	wireNodes := make([]*model.SchedulerNode, 0, len(snaps))
+	for _, s := range snaps {
+		wireNodes = append(wireNodes, service.ToSchedulerNode(s))
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		switch r.URL.Path {
+		case "/internal/v1/cluster/network/global-egress-policy":
+			writeJSONBody(t, w, policy)
+		case "/internal/v1/nodes":
+			writeJSONBody(t, w, wireNodes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	host, port := hostPort(t, srv)
+
+	// 1. JSON output preserves node_id, host_ip, and convergence statuses.
+	jsonCtx := newContext(t, []cli.Flag{cli.BoolFlag{Name: "json"}}, host, port, []string{"--json"})
+	var jsonErr error
+	jsonOut := captureStdout(t, func() { jsonErr = globalEgressGetAction(jsonCtx) })
+	require.NoError(t, jsonErr)
+
+	var got globalEgressGetView
+	require.NoError(t, json.Unmarshal([]byte(jsonOut), &got))
+	assert.Equal(t, int64(5), got.Revision)
+	assert.Equal(t, 1, got.SyncedCount)
+	assert.Equal(t, 1, got.DriftedCount)
+	assert.Equal(t, 1, got.UnknownCount)
+	require.Len(t, got.Nodes, 3)
+
+	assert.Equal(t, globalEgressNodeConvergence{
+		NodeID:          "node-a",
+		HostIP:          "10.0.0.11",
+		Status:          "synced",
+		AppliedRevision: 5,
+		DenyCount:       16,
+		AllowCount:      3,
+	}, got.Nodes[0])
+	assert.Equal(t, globalEgressNodeConvergence{
+		NodeID:          "node-b",
+		HostIP:          "10.0.0.12",
+		Status:          "drifted",
+		AppliedRevision: 4,
+		DenyCount:       14,
+		AllowCount:      2,
+	}, got.Nodes[1])
+	assert.Equal(t, globalEgressNodeConvergence{
+		NodeID: "node-c",
+		HostIP: "10.0.0.13",
+		Status: "unknown",
+	}, got.Nodes[2])
+
+	// 2. Table output also shows node identities and statuses.
+	tableCtx := newContext(t, []cli.Flag{cli.BoolFlag{Name: "json"}}, host, port, nil)
+	var tableErr error
+	tableOut := captureStdout(t, func() { tableErr = globalEgressGetAction(tableCtx) })
+	require.NoError(t, tableErr)
+	assert.Contains(t, tableOut, "nodes: synced=1 drifted=1 unknown=1")
+	assert.Contains(t, tableOut, "node-a")
+	assert.Contains(t, tableOut, "10.0.0.11")
+	assert.Contains(t, tableOut, "synced")
+	assert.Contains(t, tableOut, "node-b")
+	assert.Contains(t, tableOut, "drifted")
+	assert.Contains(t, tableOut, "node-c")
+	assert.Contains(t, tableOut, "unknown")
 }

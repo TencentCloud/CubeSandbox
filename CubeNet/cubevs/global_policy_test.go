@@ -600,3 +600,142 @@ func TestNodenicPortMappingRejectsUnsolicitedNonSYN(t *testing.T) {
 		t.Fatalf("created session gen = %d, want 3", sess.Gen)
 	}
 }
+
+// TestPortMappingReapedSessionNotRebuiltWhenGlobalEgressDisabled documents and
+// pins the intentional strict stateful HostPort behavior even when global
+// egress enforcement is disabled (both global BPF maps empty): once a
+// PORT_MAPPING_PACKET session is reaped (e.g. after the 3h tcpCTEstablished
+// idle timeout without keepalives), neither direction rebuilds or forwards
+// non-SYN packets statelessly.
+func TestPortMappingReapedSessionNotRebuiltWhenGlobalEgressDisabled(t *testing.T) {
+	// Part 1: Inbound (nodenic from_world) — establish via SYN, reap session,
+	// then verify a resuming client non-SYN ACK gets RST and does not rebuild.
+	t.Run("inbound_nodenic_resets_after_reap", func(t *testing.T) {
+		probeEnv := loadPortmapTestEnv(t)
+		skbIfindex := uint32(probeEnv.readRedirectLog(t).Flags)
+
+		spec, err := loadNodenic()
+		if err != nil {
+			t.Fatalf("load nodenic spec: %v", err)
+		}
+		if err := spec.Variables["nodenic_ifindex"].Set(skbIfindex); err != nil {
+			t.Fatalf("set nodenic_ifindex: %v", err)
+		}
+		for _, mapSpec := range spec.Maps {
+			mapSpec.Pinning = ebpf.PinNone
+		}
+		coll, err := ebpf.NewCollection(spec)
+		if err != nil {
+			if bpfTestUnavailable(err) {
+				t.Skipf("kernel BPF unavailable: %v", err)
+			}
+			t.Fatalf("load nodenic collection: %v", err)
+		}
+		defer coll.Close()
+
+		fromWorld := coll.Programs["from_world"]
+		remoteMap := coll.Maps["remote_port_mapping"]
+		metaMap := coll.Maps["ifindex_to_mvmmeta"]
+		egressMap := coll.Maps["egress_sessions"]
+		if fromWorld == nil || remoteMap == nil || metaMap == nil || egressMap == nil {
+			t.Fatal("expected nodenic program/maps missing")
+		}
+
+		hostPortKey := htons(hairpinHostPort)
+		mvmPortVal := portmapMvmPort{Ifindex: hairpinBTapIfidx, ListenPort: htons(hairpinListenPort)}
+		if err := remoteMap.Put(&hostPortKey, &mvmPortVal); err != nil {
+			t.Fatalf("put remote_port_mapping: %v", err)
+		}
+		tapKey := hairpinBTapIfidx
+		metaVal := portmapMvmMeta{Ip: ipToUint32(net.ParseIP(hairpinVmBIP)), Version: 3}
+		if err := metaMap.Put(&tapKey, &metaVal); err != nil {
+			t.Fatalf("put ifindex_to_mvmmeta: %v", err)
+		}
+
+		const clientPort = 54322
+		pmKey := portmapSessionKey{
+			SrcIp:    ipToUint32(net.ParseIP(hairpinVmBIP)),
+			DstIp:    ipToUint32(net.ParseIP(hairpinExternalIP)),
+			SrcPort:  htons(hairpinListenPort),
+			DstPort:  htons(clientPort),
+			Version:  0,
+			Protocol: ipprotoTCP,
+		}
+
+		// Open session via client SYN.
+		synPkt := buildTCPPacket(hairpinExternalIP, hairpinNodeIP, clientPort, hairpinHostPort, 1000, 0, tcpFlagSYN)
+		if _, _, err := fromWorld.Test(synPkt); err != nil {
+			if bpfTestUnavailable(err) {
+				t.Skipf("kernel BPF test-run unavailable: %v", err)
+			}
+			t.Fatalf("from_world SYN test: %v", err)
+		}
+		var sess portmapNatSession
+		if err := egressMap.Lookup(&pmKey, &sess); err != nil {
+			t.Fatalf("client SYN did not create PORT_MAPPING_PACKET session: %v", err)
+		}
+
+		// Simulate the 3h tcpCTEstablished reaper removing the idle session.
+		if err := egressMap.Delete(&pmKey); err != nil {
+			t.Fatalf("delete reaped session: %v", err)
+		}
+
+		// Subsequent client non-SYN ACK must NOT reconstruct the session and must RST.
+		ackPkt := buildTCPPacket(hairpinExternalIP, hairpinNodeIP, clientPort, hairpinHostPort, 1001, 2001, tcpFlagACK)
+		ret, out, err := fromWorld.Test(ackPkt)
+		if err != nil {
+			t.Fatalf("from_world post-reap ACK test: %v", err)
+		}
+		if err := egressMap.Lookup(&pmKey, &sess); err == nil {
+			t.Fatal("post-reap client ACK unexpectedly reconstructed PORT_MAPPING_PACKET session")
+		}
+		parsed := parseTCPPacket(t, out)
+		if ret != tcActRedirectRet || !parsed.rst {
+			t.Fatalf("post-reap client ACK: ret=%d rst=%v, want TC_ACT_REDIRECT with RST", ret, parsed.rst)
+		}
+	})
+
+	// Part 2: Outbound (mvmtap from_cube) with global_allow_out and
+	// global_deny_out both empty (enabled=false) — guest reply forwards while
+	// session exists, then drops once the session is reaped.
+	t.Run("outbound_mvmtap_drops_after_reap_even_when_global_disabled", func(t *testing.T) {
+		env := loadPortmapTestEnv(t)
+		env.setMvmMeta(t, 3, hairpinVmBIP)
+		env.setLocalMapping(t)
+		env.setSnatIPs(t, hairpinNodeIP, hairpinSnatPort)
+
+		// Explicitly confirm global egress is disabled (empty maps).
+		if err := syncGlobalMaps(env.coll.Maps["global_allow_out"], env.coll.Maps["global_deny_out"], nil, nil); err != nil {
+			t.Fatalf("clear global maps: %v", err)
+		}
+
+		const clientPort = 54322
+		env.seedPortMappingSession(t, hairpinVmBIP, hairpinExternalIP, clientPort, hairpinListenPort, 3)
+
+		// While the session is active, guest reply ACK forwards normally.
+		reply := buildTCPPacket(hairpinInnerIP, hairpinExternalIP, hairpinListenPort, clientPort, 2001, 1001, tcpFlagACK)
+		ret, _, rec := env.runFromCubeRaw(t, reply)
+		if ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
+			t.Fatalf("active session reply: ret=%d rec=%+v, want redirect to nodenic", ret, rec)
+		}
+
+		// Simulate the reaper expiring the idle session.
+		pmKey := portmapSessionKey{
+			SrcIp:    ipToUint32(net.ParseIP(hairpinVmBIP)),
+			DstIp:    ipToUint32(net.ParseIP(hairpinExternalIP)),
+			SrcPort:  htons(hairpinListenPort),
+			DstPort:  htons(clientPort),
+			Version:  0,
+			Protocol: ipprotoTCP,
+		}
+		if err := env.egress.Delete(&pmKey); err != nil {
+			t.Fatalf("delete reaped session: %v", err)
+		}
+
+		// After reap, guest non-SYN reply must drop instead of forwarding statelessly.
+		ret, _, rec = env.runFromCubeRaw(t, reply)
+		if ret != 2 || rec.Calls != 0 {
+			t.Fatalf("post-reap guest ACK: ret=%d rec=%+v, want TC_ACT_SHOT with no redirect", ret, rec)
+		}
+	})
+}

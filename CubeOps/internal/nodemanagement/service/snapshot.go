@@ -285,6 +285,7 @@ func ToSchedulerNode(snap *model.NodeSnapshot) *model.SchedulerNode {
 		LocalTemplates:        localTemplates,
 		Versions:              snap.Versions,
 		HostFacts:             cloneHostFacts(snap.HostFacts),
+		GlobalEgress:          cloneGlobalEgressReport(snap.GlobalEgress),
 	}
 }
 

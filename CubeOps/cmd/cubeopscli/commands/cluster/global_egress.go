@@ -86,7 +86,7 @@ func globalEgressGetAction(c *cli.Context) error {
 	if err := doReq(c, buildURL(c, "/internal/v1/cluster/network/global-egress-policy?requestID="+reqID), http.MethodGet, nil, &policy); err != nil {
 		return err
 	}
-	var nodes []model.NodeSnapshot
+	var nodes []*model.SchedulerNode
 	if err := doReq(c, buildURL(c, "/internal/v1/nodes?requestID="+reqID), http.MethodGet, nil, &nodes); err != nil {
 		return err
 	}
@@ -122,9 +122,14 @@ func globalEgressSetAction(c *cli.Context) error {
 	return renderGlobalEgress(c, &updated, nil)
 }
 
-func buildGlobalEgressGetView(policy *model.GlobalEgressPolicy, nodes []model.NodeSnapshot) *globalEgressGetView {
-	sorted := append([]model.NodeSnapshot(nil), nodes...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].NodeID < sorted[j].NodeID })
+func buildGlobalEgressGetView(policy *model.GlobalEgressPolicy, nodes []*model.SchedulerNode) *globalEgressGetView {
+	sorted := make([]*model.SchedulerNode, 0, len(nodes))
+	for _, n := range nodes {
+		if n != nil {
+			sorted = append(sorted, n)
+		}
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID() < sorted[j].ID() })
 
 	view := &globalEgressGetView{
 		Spec:      policy.Spec,
@@ -134,7 +139,7 @@ func buildGlobalEgressGetView(policy *model.GlobalEgressPolicy, nodes []model.No
 		Nodes:     make([]globalEgressNodeConvergence, 0, len(sorted)),
 	}
 	for _, n := range sorted {
-		st := globalEgressNodeConvergence{NodeID: n.NodeID, HostIP: n.HostIP, Status: "unknown"}
+		st := globalEgressNodeConvergence{NodeID: n.ID(), HostIP: n.HostIP(), Status: "unknown"}
 		if !n.GlobalEgress.IsZero() {
 			st.AppliedRevision = n.GlobalEgress.AppliedRevision
 			st.DenyCount = n.GlobalEgress.DenyCount

@@ -13,9 +13,45 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from ops_client import canonical_allow_target
+from ops_client import canonical_allow_target, node_host_ip
 
 pytestmark = [pytest.mark.e2e, pytest.mark.global_egress]
+
+
+def _online_node_ips(ops) -> dict[str, str]:
+    nodes = ops.list_nodes()
+    online = [n for n in nodes if n.get("healthy", n.get("online", True))]
+    assert online, "expected at least one healthy node in cluster"
+    out: dict[str, str] = {}
+    for n in online:
+        node_id = str(n.get("nodeID") or n.get("node_id") or n.get("id") or "").strip()
+        host_ip = node_host_ip(n)
+        assert node_id, f"missing node_id in /api/v1/nodes entry: {n}"
+        assert host_ip, f"missing host_ip in /api/v1/nodes entry: {n}"
+        out[node_id] = host_ip
+    return out
+
+
+def _assert_cli_nodes_converged(data: dict, expected_rev: int, expected_nodes: dict[str, str]) -> None:
+    cli_nodes = data.get("nodes")
+    assert isinstance(cli_nodes, list) and cli_nodes, f"expected non-empty nodes in CLI get --json: {data}"
+    by_id: dict[str, dict] = {}
+    for entry in cli_nodes:
+        nid = str(entry.get("node_id") or "").strip()
+        hip = str(entry.get("host_ip") or "").strip()
+        assert nid, f"CLI returned empty node_id: {entry}"
+        assert hip, f"CLI returned empty host_ip: {entry}"
+        by_id[nid] = entry
+
+    for nid, expected_ip in expected_nodes.items():
+        assert nid in by_id, f"healthy node {nid} missing from CLI nodes: {cli_nodes}"
+        entry = by_id[nid]
+        assert entry["host_ip"] == expected_ip, f"node {nid} host_ip mismatch: {entry} vs {expected_ip}"
+        assert entry["status"] == "synced", f"node {nid} not synced in CLI output: {entry}"
+        assert entry["applied_revision"] == expected_rev, f"node {nid} applied_revision mismatch: {entry}"
+        assert not entry.get("last_error"), f"node {nid} reported last_error: {entry}"
+
+    assert data.get("synced_count", 0) >= len(expected_nodes), f"synced_count too low: {data}"
 
 
 def _cli(ops, *args: str) -> subprocess.CompletedProcess[str]:
@@ -38,16 +74,26 @@ def _cli(ops, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
-def test_cli_get_and_json_output(ops) -> None:
+def test_cli_get_and_json_output(ops, e2e_config) -> None:
+    policy = ops.get_policy()
+    expected_rev = int(policy["revision"])
+    ops.wait_converged(expected_rev, timeout=e2e_config.converge_timeout)
+    expected_nodes = _online_node_ips(ops)
+
     plain = _cli(ops, "get")
     assert plain.returncode == 0, plain.stderr
     assert "revision" in plain.stdout.lower()
     assert "enabled" in plain.stdout.lower()
+    assert "synced" in plain.stdout.lower()
+    for nid, hip in expected_nodes.items():
+        assert nid in plain.stdout, f"node_id {nid} missing from plain CLI output:\n{plain.stdout}"
+        assert hip in plain.stdout, f"host_ip {hip} missing from plain CLI output:\n{plain.stdout}"
 
     as_json = _cli(ops, "get", "--json")
     assert as_json.returncode == 0, as_json.stderr
     data = json.loads(as_json.stdout)
     assert "spec" in data and "revision" in data and "enabled" in data["spec"]
+    _assert_cli_nodes_converged(data, expected_rev, expected_nodes)
 
 
 def test_cli_set_inline_and_enabled_toggle_with_revision(
@@ -86,6 +132,14 @@ def test_cli_set_inline_and_enabled_toggle_with_revision(
     assert canonical_allow_target("198.51.100.92/32:icmp") in v2["spec"]["allow_out"]
 
     ops.wait_converged(v2["revision"], timeout=e2e_config.converge_timeout)
+    expected_nodes = _online_node_ips(ops)
+    after = _cli(ops, "get", "--json")
+    assert after.returncode == 0, after.stderr
+    after_data = json.loads(after.stdout)
+    _assert_cli_nodes_converged(after_data, int(v2["revision"]), expected_nodes)
+    for entry in after_data["nodes"]:
+        if entry["node_id"] in expected_nodes:
+            assert entry["allow_count"] >= 2, f"expected allow_count >= 2 after set: {entry}"
 
 
 def test_cli_set_footgun_guards(

@@ -864,6 +864,7 @@ cubeopscli cluster global-egress set --enabled=true --revision 4
 - **自动放行项**：平台默认 DNS（开启 `auto_allow_default_dns` 时自动放行 53 端口 TCP/UDP）和 `operator_allow_out`（现同时支持 IPv4 CIDR 与 `<ip>:<port>:tcp|udp`、`<ip>:icmp`）会自动加入 `global_allow_out`。
 - **两层叠加语义**：`global_allow_out` 仅豁免 `global_deny_out`，沙箱自身的 `allow_out` / `deny_out` 仍然生效；`global_allow_out` 不允许配置 `0.0.0.0/0`。
 - **升级与降级提示**：从旧版本升级时初始策略默认 `enabled: false`，不会影响存量私网/VPC 业务；节点 `common.operator_allow_out` 中原有的 `0.0.0.0/0` 或超大规模条目在关闭状态下也不会阻塞 Cubelet 启动，但在开启全局策略前需清理为符合全局白名单约束的配置（不含 `0.0.0.0/0` 且展开后 `<= 4096` 条）。回退到旧版本 Cubelet 前，需先移除 `common.operator_allow_out` 中的端口级条目（旧版仅支持纯 IPv4 CIDR）。
+- **HostPort 严格有状态连接跟踪**：为修复沙箱利用映射监听端口构造非 SYN 包绕过出网策略（同时影响沙箱级与全局出网策略）的漏洞，CubeVS 现对 HostPort 连接强制启用严格有状态跟踪，**即使全局出网策略关闭（`enabled: false`）也保持生效**。仅入向客户端 `SYN` 可建立 `PORT_MAPPING_PACKET` 会话；若空闲连接超过 3 小时 `tcpCTEstablished` conntrack 超时被 reaper 回收（与普通 SNAT 出网连接一致），后续非 SYN 包将不再无状态重建会话，而是入向回 RST、出向直接丢弃。若业务存在可能连续静默超过 3 小时的 HostPort TCP 长连接，请开启间隔小于 3 小时的 TCP keepalive。
 
 ### 运维操作指南
 
