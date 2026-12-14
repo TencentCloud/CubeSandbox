@@ -47,8 +47,10 @@ func TestFragmentationRatio(t *testing.T) {
 	almostEq(t, FragmentationRatio([]float64{10, 10, 10}, 8), 0)
 	// free=[5,5,20], shape=8: unfit free=10 out of 30 -> 1/3.
 	almostEq(t, FragmentationRatio([]float64{5, 5, 20}, 8), 1.0/3.0)
-	// free == shape cannot fit (the cpu filter needs free > req).
-	almostEq(t, FragmentationRatio([]float64{8}, 8), 1)
+	// free == shape still fits (the cpu filter admits free >= req).
+	almostEq(t, FragmentationRatio([]float64{8}, 8), 0)
+	// free one below shape is stranded.
+	almostEq(t, FragmentationRatio([]float64{7}, 8), 1)
 	// No free CPU at all -> defined as 0.
 	almostEq(t, FragmentationRatio([]float64{0, 0}, 8), 0)
 	almostEq(t, FragmentationRatio(nil, 8), 0)

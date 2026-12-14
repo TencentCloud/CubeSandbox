@@ -126,6 +126,11 @@ func TestSelectPinnedAgreesWithSelect(t *testing.T) {
 		{name: "unhealthy", mutate: func(n *node.Node) { n.Healthy = false }},
 		{name: "cpu", mutate: func(n *node.Node) { n.QuotaCpuUsage = n.QuotaCpu }},
 		{name: "mem", mutate: func(n *node.Node) { n.QuotaMemUsage = n.QuotaMem }},
+		// Exact fit is admitted; one unit short is rejected.
+		{name: "cpu exact fit", mutate: func(n *node.Node) { n.QuotaCpuUsage = n.QuotaCpu - 1000 }, wantOrigin: true},
+		{name: "cpu one millicore short", mutate: func(n *node.Node) { n.QuotaCpuUsage = n.QuotaCpu - 999 }},
+		{name: "mem exact fit", mutate: func(n *node.Node) { n.QuotaMemUsage = n.QuotaMem - 1024 }, wantOrigin: true},
+		{name: "mem one MiB short", mutate: func(n *node.Node) { n.QuotaMemUsage = n.QuotaMem - 1023 }},
 		{name: "disk", mutate: func(n *node.Node) { n.StorageDiskUsagePer = 100 }},
 		{name: "mvm", mutate: func(n *node.Node) { n.MvmNum = 100000 }},
 		{name: "stale metric", mutate: func(n *node.Node) { n.MetricUpdate = time.Now().Add(-2 * time.Hour) }},

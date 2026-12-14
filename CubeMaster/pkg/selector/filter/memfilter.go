@@ -40,22 +40,23 @@ func (l *memFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 	inList := selCtx.Nodes()
 	nodes := make(node.NodeList, 0, inList.Len())
 	rejects := newRejectLog(selCtx)
+	memReqMB := memq.Value() / 1024 / 1024
 	for i := range inList {
 		quotaMemFree := inList[i].QuotaMem -
 			sconf.EffectiveAllocated(inList[i].QuotaMemUsage)
 
-		if quotaMemFree <= memq.Value()/1024/1024 {
+		if quotaMemFree < memReqMB {
 			rejects.warnf("%v select:%v, quotaMemFree:%v, memq:%v",
-				l.ID(), inList[i].ID(), quotaMemFree, memq.Value()/1024/1024)
+				l.ID(), inList[i].ID(), quotaMemFree, memReqMB)
 			continue
 		}
 
 		loadMemFree := inList[i].MemMBTotal - inList[i].MemUsage
 		nodeMaxMemReservedInMB := sconf.GetEffectiveNodeMaxMemReservedInMB(inList[i].InstanceType, inList[i].QuotaMem)
 
-		if loadMemFree <= (memq.Value()/1024/1024 + nodeMaxMemReservedInMB) {
+		if loadMemFree < memReqMB+nodeMaxMemReservedInMB {
 			rejects.warnf("%v select:%v, loadMemFree:%v, expectWithReserved:%v",
-				l.ID(), inList[i].ID(), loadMemFree, memq.Value()/1024/1024+nodeMaxMemReservedInMB)
+				l.ID(), inList[i].ID(), loadMemFree, memReqMB+nodeMaxMemReservedInMB)
 			continue
 		}
 		nodes.Append(inList[i])
