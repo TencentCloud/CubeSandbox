@@ -145,6 +145,8 @@ cubemastercli tpl create-from-image \
 
 **控制节点和所有计算节点都要配置同一个 `CUBE_CUBESTOR_META_URL` 与 `CUBE_CUBESTOR_META_PASSWORD`**
 
+> Cubestor 使用的 JuiceFS 客户端与独立的 JuiceFS 存储后端是两个独立客户端。如果两者的元数据和数据需要相互独立，请勿将 `CUBE_CUBESTOR_META_URL` 与 `CUBE_JFS_META_URL` 配置为相同的元数据 URL；应分别使用不同的元数据库（或 Redis DB 编号）以及对象存储桶或前缀。
+
 ```bash
 CUBE_CUBESTOR_META_URL="mysql://user:@(10.0.0.20:3306)/cubestor"
 CUBE_CUBESTOR_META_PASSWORD="<password>"
@@ -255,7 +257,7 @@ cubeCubestor:
     secretRevision: initial               # 轮换 Secret 后更新此值以滚动 cube-cubestor
 ```
 
-> 若同时启用 `cubeJuiceFS` 与 `cubeCubestor`，两者的 `metadata.url`（或 Redis DB 编号）以及宿主机目录须保持独立，不可共用同一个 JuiceFS 卷。
+> Cubestor 使用的 JuiceFS 客户端与独立的 `cubeJuiceFS` 客户端是两个独立客户端。如果两者的元数据和数据需要相互独立，请勿配置相同的 `metadata.url`；应分别使用不同的元数据库（或 Redis DB 编号）、对象存储桶或前缀以及宿主机目录，不可共用同一个 JuiceFS 卷。
 
 ### 生产注意事项与排障
 
