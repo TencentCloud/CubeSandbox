@@ -189,6 +189,8 @@ If your cluster has spare capacity and you prefer not to wait for existing nodes
 
 > If you are upgrading from `v0.8.0` or earlier, complete [Migrating from legacy DaemonSets](#migrating-from-legacy-daemonsets) first before using control-plane-only upgrades.
 
+If you paginate through `GET /snapshots?backend=…` during a rolling upgrade, restart the listing without `nextToken` after both `cube-master` and `cube-api` finish rolling out. Older versions could ignore the filter or omit historical snapshots, so reusing a cursor can skip matches.
+
 To upgrade only control-plane services (such as `cube-api`, `cube-master`, `cube-ops`, or `cube-webui`), set `nodeRollout.enabled=false` to freeze all existing compute nodes (no compute Pods are restarted):
 
 ```bash

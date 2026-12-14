@@ -189,6 +189,8 @@ nodeRollout:
 
 > 从 `v0.8.0` 及更早版本升级时，请先完成[从旧 DaemonSet 迁移](#从旧-daemonset-迁移)，之后再使用此方式单独升级控制面。
 
+如果在滚动升级期间使用 `GET /snapshots?backend=…` 分页查询，等 `cube-master` 和 `cube-api` 都升级完成后，请去掉 `nextToken` 从第一页重新查询。旧版本可能忽略筛选条件或遗漏历史快照，沿用旧游标会跳过匹配项。
+
 如果本次只发布控制面组件（如 `cube-api`、`cube-master`、`cube-ops`、`cube-webui` 等），将 `nodeRollout.enabled` 设为 `false` 即可冻结所有已有计算节点（不重启计算面 Pod）：
 
 ```bash
