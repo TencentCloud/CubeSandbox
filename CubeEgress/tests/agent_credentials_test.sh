@@ -57,6 +57,36 @@ for endpoint in digest memory; do
         done
     done
 done
+# Three 72-byte placeholders become 146 + 35 + 35 bytes after JSON
+# escaping. Both orders must fit exactly, including at the end of a file.
+limit=$((8 * 1024 * 1024))
+{ printf '{"x":"'; head -c $((limit - 8 - 3 * 72)) /tmp/pad; } >/tmp/prefix
+grow="$(printf '%0144d' 0)"'\"'
+shrink=$(printf '%035d' 0)
+{ cat /tmp/prefix; printf 'x%s%s%s"}' "$b" "$b" "$b"; } >/tmp/original-over
+c=cube_ph_$(printf '%064d' 3)
+body_binding() {
+    printf '{"placeholder":"%s","allowed_hosts":["api.test"],"body":true,"secret":"%s"}' "$1" "$2"
+}
+put "$(body_binding "$a" "$grow"),$(body_binding "$b" "$shrink"),$(body_binding "$c" "${grow}x")"
+check_boundary() {
+    { cat /tmp/prefix; printf '%s"}' "$1"; } >/tmp/boundary
+    { cat /tmp/prefix; printf '%s"}' "$2"; } >/tmp/expected
+    { cat /tmp/prefix; printf '%s"}' "$3"; } >/tmp/expanded-over
+    expect "$limit" "$(wc -c </tmp/boundary)"
+    expect "$limit" "$(wc -c </tmp/expected)"
+    digest=$(md5sum /tmp/expected | cut -d' ' -f1)
+    for endpoint in digest memory; do
+        for transfer in 'Transfer-Encoding:' 'Transfer-Encoding: chunked'; do
+            expect "$digest" "$(request api.test -H "$transfer" -H 'Content-Type: application/json' --data-binary @/tmp/boundary)"
+            for input in /tmp/original-over /tmp/expanded-over; do
+                expect 413 "$(request api.test -H "$transfer" -H 'Content-Type: application/json' --data-binary @"$input" -o /dev/null -w '%{http_code}')"
+            done
+        done
+    done
+}
+check_boundary "$a$b$b" "$grow$shrink$shrink" "$c$b$b"
+check_boundary "$b$b$a" "$shrink$shrink$grow" "$b$b$c"
 endpoint=
 put "$(echo "$first" | sed 's/"api.test"/"*.api.test"/')"
 expect '|first|' "$(request sub.api.test -H "X-Key: $a")"

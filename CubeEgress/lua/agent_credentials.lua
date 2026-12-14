@@ -2,6 +2,7 @@
 local json = require 'cjson.safe'
 local M = {}
 local token = 'cube_ph_' .. string.rep('[0-9a-f]', 64)
+local token_with_end = '(' .. token .. ')()'
 local max_body = 8 * 1024 * 1024
 local expansion_limit = {}
 local excluded = {}
@@ -56,16 +57,21 @@ local function grants(list, host)
 end
 
 local function substitute(value, secrets, escape, limit)
-    local bytes = #value
+    local delta = 0
     -- One pass: a secret that looks like another placeholder is still data.
-    return (value:gsub(token, function(key)
+    local updated = value:gsub(token_with_end, function(key, after)
         local real = secrets[key]
         if not real then return key end
         local replacement = escape and escape(real) or real
-        bytes = bytes + #replacement - #key
-        if bytes > limit then error(expansion_limit) end
+        delta = delta + #replacement - #key
+        -- A later match can shrink the unprocessed suffix. Only the bytes
+        -- already emitted are final, including escapes and intervening text.
+        if after - 1 + delta > limit then error(expansion_limit) end
         return replacement
-    end))
+    end)
+    -- Include the literal tail after the last match in the body budget.
+    if escape and #updated > limit then error(expansion_limit) end
+    return updated
 end
 
 local function header_value(name, value, secrets)
@@ -118,7 +124,6 @@ local function replace_file(file, secrets, escape)
                 local output = substitute(input, secrets, escape, max_body - size)
                 changed = changed or output ~= input
                 size = size + #output
-                if size > max_body then error(expansion_limit) end
                 chunks[#chunks+1] = output
             end
             if not part then return end
