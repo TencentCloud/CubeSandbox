@@ -57,8 +57,8 @@ type cubestorCommandRunner func(context.Context, string, ...string) ([]byte, err
 
 // HybridStore adapts cubestor's persistent local overlay to Cube's CoW Store
 // contract. cubestor owns the on-disk format and kernel block device lifecycle
-// (NBD or NVMe/TCP, selected via cubestor.conf); Cube stores only stable export
-// names and resolves transient /dev/nbdN or /dev/nvmeXnY paths.
+// (selected via cubestor.conf); Cube stores only stable export names and
+// resolves transient /dev/... block device paths on demand.
 //
 // Locking: there is deliberately no store-wide lock around the cubestorcli
 // invocations. create/clone are subprocess calls whose duration grows with the
@@ -66,18 +66,19 @@ type cubestorCommandRunner func(context.Context, string, ...string) ([]byte, err
 // so a single mutex serialized every concurrent sandbox creation and made
 // template start scale linearly worse with concurrency. Instead:
 //
-//   - devMu guards ownedDevice and bindings; every critical section is a map read or write.
+//   - devMu guards ownedDevice, unattached, and bindings; every critical section is a map read or write.
 //   - nameLocks serializes the attach/detach lifecycle of ONE object, which is
 //     what actually needs ordering: two attaches for the same export would
 //     otherwise race on the same image. Unrelated objects run in parallel.
 //
-// Device allocation itself needs no lock here: cubestorcli takes an exclusive
-// flock on /dev/nbdN and the NBD worker inherits it, so the kernel arbitrates
-// which device a concurrent attach gets.
+// Device allocation itself needs no lock here: cubestorcli / cubestord
+// arbitrate slot assignment on attach.
 type HybridStore struct {
 	cubestorCLIPath string
 	configPath      string
 	socketPath      string
+	listenEndpoint  string
+	controlSocket   string
 	localDir        string
 	sharedDir       string
 	timeout         time.Duration
@@ -89,15 +90,22 @@ type HybridStore struct {
 	run         cubestorCommandRunner
 
 	devMu         sync.Mutex
+	devEpoch      uint64
 	ownedDevice   map[string]string
 	unattached    map[string]bool // Objects created here and not yet attached; guarded by devMu.
 	nameLocks     keyedMutex
 	restoreLocks  keyedMutex
 	bindings      map[string]cubestorDeviceIdentity
+	bindingEpoch  map[string]uint64
 	readDevice    func(string) (cubestorDeviceIdentity, error)
 	discovery     singleflight.Group
 	publisherOnce sync.Once
 	publisher     *cubestorPublisher
+}
+
+type cubestorDiscoveryResult struct {
+	devices map[string]string
+	epoch   uint64
 }
 
 // keyedMutex serializes mutations per key (one CoW object name), while
@@ -191,6 +199,9 @@ func newCubestorStore(cfg *Config) (*HybridStore, error) {
 			return nil, fmt.Errorf("cubestor config %q: %w", configPath, parseErr)
 		}
 		parsedCfg = parsed
+		if parsedCfg.listenEndpoint() == "" && parsedCfg.controlEndpoint() == "" {
+			return nil, fmt.Errorf("cubestor config %q: missing [frontend] listen and [common] control-socket", configPath)
+		}
 	}
 	// When cubestor.conf is configured, it is the single source of truth for
 	// the frontend endpoint (NBD Unix socket, NBD TCP listen, or NVMe/TCP
@@ -243,6 +254,8 @@ func newCubestorStore(cfg *Config) (*HybridStore, error) {
 		cubestorCLIPath: resolved,
 		configPath:      configPath,
 		socketPath:      socketPath,
+		listenEndpoint:  parsedCfg.listenEndpoint(),
+		controlSocket:   parsedCfg.controlEndpoint(),
 		localDir:        filepath.Clean(localDir),
 		sharedDir:       filepath.Clean(sharedDir),
 		timeout:         timeout,
@@ -252,6 +265,7 @@ func newCubestorStore(cfg *Config) (*HybridStore, error) {
 		ownedDevice:     make(map[string]string),
 		unattached:      make(map[string]bool),
 		bindings:        make(map[string]cubestorDeviceIdentity),
+		bindingEpoch:    make(map[string]uint64),
 	}
 	store.publisher = newCubestorPublisher(store)
 	return store, nil
@@ -762,22 +776,32 @@ func (s *HybridStore) findDevice(ctx context.Context, name string) (string, erro
 	device := s.ownedDevice[name]
 	unattached := s.unattached[name]
 	expected, cached := s.bindings[name]
+	cacheEpoch := s.bindingEpoch[name]
 	s.devMu.Unlock()
 	if unattached {
 		return "", nil
 	}
 	if cached && device != "" {
 		actual, err := s.deviceIdentity(device)
-		if err == nil && actual == expected && actual.Name == name && actual.Socket == s.socketPath {
+		if err == nil && actual.matchesCached(expected) && s.identityMatchesStore(actual) {
 			return device, nil
 		}
-		s.forgetDevice(name)
+		s.forgetCachedBindingIfUnchanged(name, cacheEpoch)
 	}
 	// Share overlapping discovery calls only; do not retain negative results
 	// across later attaches or an external worker restart. Detach the caller's
 	// cancellation so one cancelled waiter cannot abort other coalesced callers
-	// (s.command still enforces s.timeout).
-	result := s.discovery.DoChan("devices", func() (any, error) { return s.listDevices(context.WithoutCancel(ctx)) })
+	// (s.command still enforces s.timeout). Capture devEpoch right before
+	// invoking `cubestorcli devices` so an empty scan does not erase an
+	// attachment recorded after scanEpoch was captured while the scan was in
+	// flight.
+	result := s.discovery.DoChan("devices", func() (any, error) {
+		s.devMu.Lock()
+		scanEpoch := s.devEpoch
+		s.devMu.Unlock()
+		devs, err := s.listDevices(context.WithoutCancel(ctx))
+		return cubestorDiscoveryResult{devices: devs, epoch: scanEpoch}, err
+	})
 	select {
 	case <-ctx.Done():
 		return "", ctx.Err()
@@ -785,21 +809,32 @@ func (s *HybridStore) findDevice(ctx context.Context, name string) (string, erro
 		if r.Err != nil {
 			return "", r.Err
 		}
-		device = r.Val.(map[string]string)[name]
+		discovered := r.Val.(cubestorDiscoveryResult)
+		device = discovered.devices[name]
 		if device != "" {
 			identity, identityErr := s.deviceIdentity(device)
-			if identityErr == nil && (identity.Name != name || identity.Socket != s.socketPath) {
-				return "", nil
+			if identityErr == nil {
+				if identity.Name != name || !s.identityMatchesStore(identity) {
+					s.forgetBindingIfUnchanged(name, discovered.epoch)
+					return "", fmt.Errorf("cubestor device %s for %s failed identity verification: export=%q instance=%q control=%q",
+						device, name, identity.Name, identity.Instance, identity.Control)
+				}
+				s.rememberDeviceWithIdentity(name, device, identity, nil)
+				return device, nil
 			}
-			s.rememberDeviceWithIdentity(name, device, identity, identityErr)
+			if errors.Is(identityErr, errCubestorBindingNotFound) {
+				s.rememberDeviceWithIdentity(name, device, cubestorDeviceIdentity{}, identityErr)
+				return device, nil
+			}
+			s.forgetBindingIfUnchanged(name, discovered.epoch)
+			return "", fmt.Errorf("cubestor device %s for %s failed identity verification: %w", device, name, identityErr)
 		}
-		return device, nil
+		s.forgetBindingIfUnchanged(name, discovered.epoch)
+		return "", nil
 	}
 }
 
 // listDevices maps export name to device path from `cubestorcli devices`.
-// Identity verification is deferred to findDevice for the single requested
-// export so discovery does not stat every unrelated device on the host.
 func (s *HybridStore) listDevices(ctx context.Context) (map[string]string, error) {
 	out, err := s.command(ctx, "devices")
 	if err != nil {
@@ -811,26 +846,27 @@ func (s *HybridStore) listDevices(ctx context.Context) (map[string]string, error
 		if len(fields) < 2 {
 			continue
 		}
-		if _, _, ok := parseCubestorDeviceBase(fields[0]); !ok {
+		devPath, ok := parseCubestorDeviceToken(fields[0])
+		if !ok {
 			continue
 		}
 		reportedName := ""
-		socket := ""
+		plugin := ""
 		for i := 1; i+1 < len(fields); i++ {
 			switch fields[i] {
 			case "name":
 				reportedName = fields[i+1]
-			case "socket":
-				socket = fields[i+1]
+			case "plugin":
+				plugin = fields[i+1]
 			}
 		}
 		if reportedName == "" {
 			continue
 		}
-		if socket != "" && socket != s.socketPath {
+		if plugin != "cubestor" {
 			continue
 		}
-		devices[reportedName] = filepath.Join("/dev", fields[0])
+		devices[reportedName] = devPath
 	}
 	return devices, nil
 }
@@ -924,11 +960,19 @@ func (s *HybridStore) attachLocked(ctx context.Context, name string) (string, er
 		_, _ = s.findDevice(ctx, name)
 		return "", fmt.Errorf("cubestorcli attach %s returned no device: %s", name, strings.TrimSpace(string(out)))
 	}
-	if _, _, _, ok := parseCubestorDevicePath(device); !ok {
+	cleanDevice, ok := parseCubestorDevicePath(device)
+	if !ok {
 		return "", fmt.Errorf("cubestorcli attach %s returned invalid device %q", name, device)
 	}
-	s.rememberDevice(name, device)
-	return device, nil
+	identity, identityErr := s.deviceIdentity(cleanDevice)
+	if identityErr == nil && (identity.Name != name || !s.identityMatchesStore(identity)) {
+		return "", fmt.Errorf("cubestorcli attach %s returned mismatched device %s (export=%q instance=%q)", name, cleanDevice, identity.Name, identity.Instance)
+	}
+	if identityErr != nil && !errors.Is(identityErr, errCubestorBindingNotFound) {
+		return "", fmt.Errorf("cubestorcli attach %s device %s failed identity verification: %w", name, cleanDevice, identityErr)
+	}
+	s.rememberDeviceWithIdentity(name, cleanDevice, identity, identityErr)
+	return cleanDevice, nil
 }
 
 // rememberDevice records our ownership of an attachment. devMu only guards the
@@ -938,6 +982,14 @@ func (s *HybridStore) rememberDevice(name, device string) {
 	s.rememberDeviceWithIdentity(name, device, identity, identityErr)
 }
 
+func (s *HybridStore) bumpBindingEpochLocked(name string) {
+	s.devEpoch++
+	if s.bindingEpoch == nil {
+		s.bindingEpoch = make(map[string]uint64)
+	}
+	s.bindingEpoch[name] = s.devEpoch
+}
+
 func (s *HybridStore) rememberDeviceWithIdentity(name, device string, identity cubestorDeviceIdentity, identityErr error) {
 	s.devMu.Lock()
 	if s.ownedDevice == nil {
@@ -945,7 +997,7 @@ func (s *HybridStore) rememberDeviceWithIdentity(name, device string, identity c
 	}
 	delete(s.unattached, name)
 	s.ownedDevice[name] = device
-	if identityErr == nil && identity.Name == name && identity.Socket == s.socketPath {
+	if identityErr == nil && identity.Name == name && s.identityMatchesStore(identity) {
 		if s.bindings == nil {
 			s.bindings = make(map[string]cubestorDeviceIdentity)
 		}
@@ -953,6 +1005,7 @@ func (s *HybridStore) rememberDeviceWithIdentity(name, device string, identity c
 	} else {
 		delete(s.bindings, name)
 	}
+	s.bumpBindingEpochLocked(name)
 	s.devMu.Unlock()
 }
 
@@ -961,6 +1014,32 @@ func (s *HybridStore) forgetDevice(name string) {
 	delete(s.unattached, name)
 	delete(s.ownedDevice, name)
 	delete(s.bindings, name)
+	delete(s.bindingEpoch, name)
+	s.devMu.Unlock()
+}
+
+// forgetCachedBindingIfUnchanged evicts only the cached unified binding for
+// name when no mutation for name has occurred after maxEpoch, preserving
+// ownedDevice so transient sysfs/binding read errors do not drop ownership.
+func (s *HybridStore) forgetCachedBindingIfUnchanged(name string, maxEpoch uint64) {
+	s.devMu.Lock()
+	if _, hasBinding := s.bindings[name]; hasBinding && s.bindingEpoch[name] <= maxEpoch {
+		delete(s.bindings, name)
+	}
+	s.devMu.Unlock()
+}
+
+// forgetBindingIfUnchanged evicts cached device state for name only if no
+// mutation for name has occurred after maxEpoch.
+func (s *HybridStore) forgetBindingIfUnchanged(name string, maxEpoch uint64) {
+	s.devMu.Lock()
+	_, hasOwned := s.ownedDevice[name]
+	_, hasBinding := s.bindings[name]
+	if (hasOwned || hasBinding) && s.bindingEpoch[name] <= maxEpoch {
+		delete(s.ownedDevice, name)
+		delete(s.bindings, name)
+		delete(s.bindingEpoch, name)
+	}
 	s.devMu.Unlock()
 }
 
@@ -1113,17 +1192,16 @@ func (s *HybridStore) prepareLocked(ctx context.Context, name string) error {
 }
 
 func (s *HybridStore) deactivateLocked(ctx context.Context, name string) error {
-	device, err := s.findDevice(ctx, name)
-	if err != nil {
-		return err
-	}
-	if device == "" {
+	// Let Cubestor locate and flush the export even when its binding is stale.
+	// A fresh clone is known to be unattached until the first attach attempt.
+	s.devMu.Lock()
+	unattached := s.unattached[name]
+	s.devMu.Unlock()
+	if unattached {
 		return nil
 	}
-	// cubestorcli nbd detach flushes the block device before NBD_DISCONNECT and
-	// waits on the detach fence until cubestord releases the local file lock, so
-	// no separate pre-detach flush subprocess is needed.
-	if _, err := s.detachDevice(ctx, name, device); err != nil {
+	out, err := s.command(ctx, "detach", "--name", name)
+	if err != nil && strings.TrimSpace(string(out)) != "cubestorcli: no attached device for export '"+name+"'" {
 		return err
 	}
 	s.forgetDevice(name)
@@ -1260,9 +1338,11 @@ func parseCubestorSizeOutput(out []byte, name string) (uint64, error) {
 	return size, nil
 }
 
-// GetSizeBytes reports an object's virtual size. Attached block devices
-// (/dev/nbdN or /dev/nvmeXnY) are read directly from /sys/block/<dev>/size
-// with no subprocess; unattached volumes ask for just the size.
+// GetSizeBytes reports an object's virtual size. For an attached volume whose
+// unified binding record (/run/cubestor/bindings/<major>:<minor>) still
+// verifies against live sysfs_ino and gen, the size is read directly from
+// /sys/dev/block/<major>:<minor>/size with no subprocess; otherwise it falls
+// back to `cubestorcli info --size`.
 func (s *HybridStore) GetSizeBytes(ctx context.Context, name string) (uint64, error) {
 	if err := validateCubestorName(name); err != nil {
 		return 0, err
@@ -1272,11 +1352,16 @@ func (s *HybridStore) GetSizeBytes(ctx context.Context, name string) (uint64, er
 	}
 	s.devMu.Lock()
 	device := s.ownedDevice[name]
+	expected, cached := s.bindings[name]
+	cacheEpoch := s.bindingEpoch[name]
 	s.devMu.Unlock()
-	if device != "" {
-		if size, err := s.deviceSizeBytes(device); err == nil && size > 0 {
-			return size, nil
+	if cached && device != "" {
+		if actual, err := s.deviceIdentity(device); err == nil &&
+			actual.matchesCached(expected) &&
+			s.identityMatchesStore(actual) && actual.SizeBytes > 0 {
+			return actual.SizeBytes, nil
 		}
+		s.forgetCachedBindingIfUnchanged(name, cacheEpoch)
 	}
 	return s.infoSizeBytes(ctx, name)
 }
@@ -1387,6 +1472,8 @@ func (s *HybridStore) Close(_ context.Context) error {
 	clear(s.ownedDevice)
 	clear(s.unattached)
 	clear(s.bindings)
+	clear(s.bindingEpoch)
+	s.devEpoch++
 	s.devMu.Unlock()
 	return nil
 }

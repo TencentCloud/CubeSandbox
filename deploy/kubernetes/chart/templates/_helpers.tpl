@@ -1727,13 +1727,26 @@ would dial the new frontend while cubestord was still listening on the old one. 
 
 {{- define "cube.cubestorFrontendPort" -}}
 {{- $fe := default dict ((.Values.cubeCubestor).frontend) -}}
-{{- $port := toString ($fe.port | default "") -}}
+{{- $feType := ($fe.type) | default "nvme" -}}
+{{- $port := "" -}}
+{{- if hasKey $fe "port" -}}
+{{- $rawPort := index $fe "port" -}}
+{{- if and (not (kindIs "invalid" $rawPort)) (ne (toString $rawPort) "") -}}
+{{- if kindIs "float64" $rawPort -}}
+{{- $port = ternary (printf "%.0f" $rawPort) (printf "%v" $rawPort) (eq (float64 ($rawPort | int64)) $rawPort) -}}
+{{- else -}}
+{{- $port = toString $rawPort -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if ne $port "" -}}
 {{- $port -}}
-{{- else if eq (($fe.type) | default "nvme") "nbd" -}}
+{{- else if eq $feType "nbd" -}}
 10809
-{{- else -}}
+{{- else if eq $feType "nvme" -}}
 4420
+{{- else if eq $feType "ublk" -}}
+10810
 {{- end -}}
 {{- end -}}
 
@@ -1764,9 +1777,13 @@ verify-policy = {{ $dm.verifyPolicy | default "abort" }}
 
 [frontend]
 type = {{ $feType }}
+{{- if ne $fePort "" }}
 listen = 127.0.0.1:{{ $fePort }}
+{{- end }}
 {{- if eq $feType "nvme" }}
 io-queues = {{ $fe.ioQueues | default 4 }}
+{{- else if and (eq $feType "ublk") (hasKey $fe "ioQueues") (not (kindIs "invalid" $fe.ioQueues)) (ne (toString $fe.ioQueues) "") }}
+io-queues = {{ $fe.ioQueues }}
 {{- end }}
 
 [backend]
@@ -1813,6 +1830,22 @@ sync-bandwidth = {{ $dm.syncBandwidth }}
 {{- define "cube.cubestorConfigHash" -}}
 {{- $meta := default dict ((.Values.cubeCubestor).metadata) -}}
 {{- $storage := default dict ((.Values.cubeCubestor).storage) -}}
+{{- $fe := default dict ((.Values.cubeCubestor).frontend) -}}
+{{- $feType := ($fe.type) | default "nvme" -}}
+{{- $feIoQueues := $fe.ioQueues -}}
+{{- if and (ne $feType "ublk") (or (kindIs "invalid" $feIoQueues) (eq (toString $feIoQueues) "")) -}}
+{{- $feIoQueues = 4 -}}
+{{- end -}}
+{{- $hashFrontend := dict
+  "type" $feType
+  "port" (($fe.port) | default "")
+  "ioQueues" $feIoQueues
+  "nbdsMax" (($fe.nbdsMax) | default 1000)
+  "nbdMaxPart" (($fe.nbdMaxPart) | default 15)
+-}}
+{{- if eq $feType "ublk" -}}
+{{- $_ := set $hashFrontend "ublksMax" (($fe.ublksMax) | default 10240) -}}
+{{- end -}}
 {{- $spec := dict
   "enabled" (eq (include "cube.cubestorEnabled" .) "true")
   "cubestordImage" .Values.images.cubestord
@@ -1827,7 +1860,7 @@ sync-bandwidth = {{ $dm.syncBandwidth }}
   "localQuota" .Values.cubeCubestor.localQuota
   "localQuotaProjectID" .Values.cubeCubestor.localQuotaProjectID
   "mountOptions" .Values.cubeCubestor.mountOptions
-  "frontend" .Values.cubeCubestor.frontend
+  "frontend" $hashFrontend
   "cubestorConf" (include "cube.cubestorConfBody" .)
   "metadataURL" (include "cube.cubestorMetadataURL" .)
   "metadataSecret" (include "cube.cubestorMetadataSecretName" .)
@@ -1849,7 +1882,10 @@ deploy/kubernetes/images/scripts/node-prep-lib.sh. */}}
 {{- define "cube.hostPortReserved" -}}
 {{- $ports := list "9998" "9999" "9966" -}}
 {{- if eq (include "cube.cubestorEnabled" .) "true" -}}
-{{- $ports = append $ports (include "cube.cubestorFrontendPort" .) -}}
+{{- $csPort := include "cube.cubestorFrontendPort" . -}}
+{{- if ne $csPort "" -}}
+{{- $ports = append $ports $csPort -}}
+{{- end -}}
 {{- end -}}
 {{- join " " $ports -}}
 {{- end -}}

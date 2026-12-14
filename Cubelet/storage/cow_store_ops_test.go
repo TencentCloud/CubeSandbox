@@ -271,14 +271,19 @@ func TestCommitRootfsForVsCommitPauseRootfsForCubestorFollow(t *testing.T) {
 func TestFlushObjectCacheForDispatchesToCubestorAndNoOpsElsewhere(t *testing.T) {
 	cubestorStore, calls := newFakeCubestorStore(t)
 	mem := "tpl-snap-cache-flush-memory"
-	cubestorTestImages(t, mem, 8192, cubestorStore.localDir, cubestorStore.sharedDir)
-	cubestorStore.readDevice = func(device string) (cubestorDeviceIdentity, error) {
+	cubestorStore.readDevice = func(dev string) (cubestorDeviceIdentity, error) {
 		return cubestorDeviceIdentity{
+			Major:     43,
+			Minor:     7,
+			SysfsIno:  7007,
+			Gen:       1,
+			Frontend:  "nbd",
 			Name:      mem,
-			Socket:    cubestorStore.socketPath,
-			SizeBytes: 8192,
+			Instance:  cubestorStore.socketPath,
+			SizeBytes: 8388608,
 		}, nil
 	}
+	cubestorTestImages(t, mem, 8192, cubestorStore.localDir, cubestorStore.sharedDir)
 	dev, err := cubestorStore.ResolveDevPath(context.Background(), mem, cowKindSnapshot)
 	require.NoError(t, err)
 

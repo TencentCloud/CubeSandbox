@@ -368,9 +368,102 @@ helm template cs-upgrade "$CHART_DIR" $COMMON_SETS --is-upgrade > "$TMP_DIR/upgr
 expect_fail cs-bad-rundir "dedicated clean absolute path" \
   --set cubeCubestor.enabled=true \
   --set-string cubeCubestor.runDir=/run
-expect_fail cs-bad-frontend "must be nvme or nbd" \
+# ublk frontend: defaults to port 10810, loads ublk_drv, and grants cubestord
+# privileged/SYS_ADMIN/Unconfined + host /dev mount while nvme/nbd stay drop ALL.
+helm template cs-ublk "$CHART_DIR" $COMMON_SETS \
   --set cubeCubestor.enabled=true \
-  --set-string cubeCubestor.frontend.type=iscsi
+  --set-string cubeCubestor.frontend.type=ublk > "$TMP_DIR/ublk.yaml"
+grep -q 'type = ublk' "$TMP_DIR/ublk.yaml" \
+  || { echo "ublk mode must write type = ublk" >&2; exit 1; }
+grep -q 'listen = 127.0.0.1:10810' "$TMP_DIR/ublk.yaml" \
+  || { echo "ublk mode must default listen to 127.0.0.1:10810" >&2; exit 1; }
+awk '/name: CUBE_CUBESTOR_FRONTEND_ENDPOINT/{getline; if ($0 ~ /value: "ublk:\/\/127\.0\.0\.1:10810"/) found=1} END{exit !found}' "$TMP_DIR/ublk.yaml" \
+  || { echo "ublk mode must set CUBE_CUBESTOR_FRONTEND_ENDPOINT=ublk://127.0.0.1:10810" >&2; exit 1; }
+grep -q 'modprobe ublk_drv ublks_max="$UBLKS_MAX"' "$TMP_DIR/ublk.yaml" \
+  || { echo "ublk mode prepare-cubestor must modprobe ublk_drv with UBLKS_MAX" >&2; exit 1; }
+if grep -q '|| modprobe ublk_drv' "$TMP_DIR/ublk.yaml"; then
+  echo "ublk mode prepare-cubestor must not silently fall back to parameterless modprobe ublk_drv" >&2
+  exit 1
+fi
+grep -q '\[ ! -c /dev/ublk-control \]' "$TMP_DIR/ublk.yaml" \
+  || { echo "ublk mode prepare-cubestor must fail fast when /dev/ublk-control is missing" >&2; exit 1; }
+awk '/name: UBLKS_MAX/{getline; if ($0 ~ /value: "10240"/) found=1} END{exit !found}' "$TMP_DIR/ublk.yaml" \
+  || { echo "ublk mode prepare-cubestor must set default UBLKS_MAX=10240" >&2; exit 1; }
+if grep -q 'io-queues =' "$TMP_DIR/ublk.yaml"; then
+  echo "ublk mode without explicit ioQueues must omit io-queues so daemon default (8) applies" >&2
+  exit 1
+fi
+helm template cs-ublk-tuned "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.frontend.type=ublk \
+  --set cubeCubestor.frontend.ioQueues=16 \
+  --set cubeCubestor.frontend.ublksMax=20480 > "$TMP_DIR/ublk-tuned.yaml"
+grep -q 'io-queues = 16' "$TMP_DIR/ublk-tuned.yaml" \
+  || { echo "ublk mode with explicit ioQueues must write io-queues = 16" >&2; exit 1; }
+awk '/name: UBLKS_MAX/{getline; if ($0 ~ /value: "20480"/) found=1} END{exit !found}' "$TMP_DIR/ublk-tuned.yaml" \
+  || { echo "ublk mode must honor frontend.ublksMax override" >&2; exit 1; }
+awk 'BEGIN{RS="\n        - name: "} /^prepare-cubestor\n/{print; found=1} END{exit !found}' "$TMP_DIR/ublk.yaml" > "$TMP_DIR/ublk-prepare.yaml"
+grep -q 'name: host-dev' "$TMP_DIR/ublk-prepare.yaml" \
+  || { echo "ublk mode prepare-cubestor must mount host-dev for /dev/ublk-control check" >&2; exit 1; }
+grep -q 'mountPath: /dev' "$TMP_DIR/ublk-prepare.yaml" \
+  || { echo "ublk mode prepare-cubestor must mount /dev" >&2; exit 1; }
+awk 'BEGIN{RS="\n        - name: "} /^cubestord\n/{print; found=1} END{exit !found}' "$TMP_DIR/ublk.yaml" > "$TMP_DIR/ublk-cubestord.yaml"
+grep -q 'privileged: true' "$TMP_DIR/ublk-cubestord.yaml" \
+  || { echo "ublk mode cubestord must set privileged: true" >&2; exit 1; }
+grep -q 'add: \["SYS_ADMIN"\]' "$TMP_DIR/ublk-cubestord.yaml" \
+  || { echo "ublk mode cubestord must add SYS_ADMIN capability" >&2; exit 1; }
+grep -q 'type: Unconfined' "$TMP_DIR/ublk-cubestord.yaml" \
+  || { echo "ublk mode cubestord must set Unconfined seccompProfile for io_uring" >&2; exit 1; }
+grep -q 'mountPath: /dev' "$TMP_DIR/ublk-cubestord.yaml" \
+  || { echo "ublk mode cubestord must mount host /dev" >&2; exit 1; }
+grep -q 'name: host-dev' "$TMP_DIR/ublk.yaml" \
+  || { echo "ublk mode must declare host-dev hostPath volume" >&2; exit 1; }
+awk '/name: ALWAYS_HOST_PORT_RESERVED_PORTS/{getline; if ($0 ~ /value: "10810"/) found=1} END{exit !found}' "$TMP_DIR/ublk.yaml" \
+  || { echo "ublk mode must reserve default port 10810 in ALWAYS_HOST_PORT_RESERVED_PORTS" >&2; exit 1; }
+if grep -q 'name: host-dev' "$TMP_DIR/on.yaml"; then
+  echo "nvme mode must not mount host /dev" >&2
+  exit 1
+fi
+
+# Changing unused ublksMax or equivalent default ioQueues ("" vs 4) must not
+# churn nvme/nbd templates or cubestor-config-hash across upgrades.
+helm template cs-on "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.frontend.ioQueues=4 \
+  --set cubeCubestor.frontend.ublksMax=20480 > "$TMP_DIR/on-equiv.yaml"
+nvme_tpl_base=$(sed -n '/^  template-cube-cubestor.yaml: |/,/^  template-cube-node.yaml: |/p' "$TMP_DIR/on.yaml")
+nvme_tpl_equiv=$(sed -n '/^  template-cube-cubestor.yaml: |/,/^  template-cube-node.yaml: |/p' "$TMP_DIR/on-equiv.yaml")
+[ "$nvme_tpl_base" = "$nvme_tpl_equiv" ] \
+  || { echo "nvme template/config-hash must not change for equivalent ioQueues=4 or unused ublksMax" >&2; exit 1; }
+helm template cs-nbd "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.frontend.type=nbd \
+  --set cubeCubestor.frontend.ublksMax=20480 > "$TMP_DIR/nbd-equiv.yaml"
+nbd_tpl_base=$(sed -n '/^  template-cube-cubestor.yaml: |/,/^  template-cube-node.yaml: |/p' "$TMP_DIR/nbd.yaml")
+nbd_tpl_equiv=$(sed -n '/^  template-cube-cubestor.yaml: |/,/^  template-cube-node.yaml: |/p' "$TMP_DIR/nbd-equiv.yaml")
+[ "$nbd_tpl_base" = "$nbd_tpl_equiv" ] \
+  || { echo "nbd template/config-hash must not change when ublksMax changes" >&2; exit 1; }
+awk 'BEGIN{RS="\n        - name: "} /^cubestord\n/{print; found=1} END{exit !found}' "$TMP_DIR/on.yaml" \
+  | grep -q 'drop: \["ALL"\]' \
+  || { echo "nvme mode cubestord must keep capabilities drop ALL" >&2; exit 1; }
+
+# Only nvme, nbd, and ublk frontends are accepted; typos, whitespace, and
+# newline config-injection attempts must fail at render time.
+expect_fail cs-bad-frontend "must be nvme, nbd, or ublk" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.frontend.type=future-blk
+expect_fail cs-space-frontend "must be nvme, nbd, or ublk" \
+  --set cubeCubestor.enabled=true \
+  --set-string "cubeCubestor.frontend.type= nbd "
+expect_fail cs-newline-frontend "must be nvme, nbd, or ublk" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.frontend.type=$'nvme\n[backend]\ntype = local'
+expect_fail cs-bad-ublks-max "cubeCubestor.frontend.ublksMax must be >= 1" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.frontend.ublksMax=0
+expect_fail cs-port-zero "cubeCubestor.frontend.port must be in 1..65535" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.frontend.port=0
 expect_fail cs-no-minio "storage.bucket is required" \
   --set cubeCubestor.enabled=true \
   --set minio.enabled=false \

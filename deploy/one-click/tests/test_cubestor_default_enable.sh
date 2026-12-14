@@ -109,6 +109,20 @@ if cubestor_url_has_password "${CUBE_CUBESTOR_META_URL}"; then
 fi
 
 die() { printf '%s\n' "$*" >&2; exit 7; }
+cubestor_kernel_module_ready() { return 0; }
+
+# Known frontends (nvme, nbd, ublk) pass when their kernel modules are ready;
+# missing modules and unsupported frontends fail fast.
+cubestor_check_kernel_and_ports nvme >/dev/null
+cubestor_check_kernel_and_ports nbd >/dev/null
+cubestor_check_kernel_and_ports ublk >/dev/null
+if ( cubestor_kernel_module_ready() { [[ "$1" != "ublk_drv" ]]; }; cubestor_check_kernel_and_ports ublk ) >/dev/null 2>&1; then
+  fail "missing ublk_drv must fail cubestor_check_kernel_and_ports"
+fi
+if ( cubestor_check_kernel_and_ports future-blk ) >/dev/null 2>&1; then
+  fail "unsupported frontend must fail cubestor_check_kernel_and_ports"
+fi
+
 # Explicit 0 is operator intent, so the v0.8 hint must not be selected.
 dotenv="${TMP_DIR}/explicit-off.env"
 printf 'ONE_CLICK_ENABLE_CUBESTOR=0\n' > "${dotenv}"
@@ -332,5 +346,46 @@ PATH="${rot_bin}:${PATH}" EXISTING_REDIS_PW="old-pass" CUBE_CUBESTOR_META_PASSWO
 grep -q '^rm -f cube-sandbox-cubestor-redis$' "${ROT_LOG}" || fail "password rotation must remove old container"
 grep -q '^run -d .* -v cube-sandbox-cubestor-redis-data:/data ' "${ROT_LOG}" || fail "password rotation must keep persistent data volume"
 grep -q '^exec cube-sandbox-cubestor-redis redis-cli -a new-rotated-pass ping$' "${ROT_LOG}" || fail "password rotation must verify new password"
+
+# check.sh dep must be read-only (never invoke modprobe with default parameters).
+dep_bin="${TMP_DIR}/dep-bin"
+mkdir -p "${dep_bin}" "${TMP_DIR}/dep-tree/scripts/cubestor" "${TMP_DIR}/dep-tree/scripts/common"
+cat > "${dep_bin}/modprobe" <<'EOF'
+#!/bin/sh
+echo "unexpected modprobe invocation: $*" >&2
+exit 99
+EOF
+cat > "${dep_bin}/modinfo" <<'EOF'
+#!/bin/sh
+echo "/lib/modules/fake/$3.ko"
+EOF
+cat > "${dep_bin}/findmnt" <<'EOF'
+#!/bin/sh
+case "$*" in
+  *"-o TARGET"*) echo "/" ;;
+  *"-o FSTYPE"*) echo "xfs" ;;
+  *) echo "xfs" ;;
+esac
+EOF
+sed '/id -u/s/.*/true/' "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" > "${TMP_DIR}/dep-tree/scripts/cubestor/check.sh"
+ln -s "${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh" "${TMP_DIR}/dep-tree/scripts/common/cubestor_quota.sh"
+chmod 0755 "${dep_bin}/modprobe" "${dep_bin}/modinfo" "${dep_bin}/findmnt" "${TMP_DIR}/dep-tree/scripts/cubestor/check.sh"
+for fe in nvme nbd ublk; do
+  PATH="${dep_bin}:${PATH}" \
+    CUBE_INSTALL_PREFIX="${TMP_DIR}/no-env-prefix" \
+    CUBE_CUBESTOR_FRONTEND="${fe}" \
+    CUBE_CUBESTOR_LOCAL_DIR="${TMP_DIR}" \
+    CUBE_CUBESTOR_LOCAL_QUOTA=0 \
+    bash "${TMP_DIR}/dep-tree/scripts/cubestor/check.sh" dep >/dev/null \
+    || fail "check.sh dep must succeed read-only without calling modprobe for frontend=${fe}"
+done
+
+# Non-numeric CUBE_CUBESTOR_UBLKS_MAX / NBDS_MAX must fail validation in install.sh and cubestor-mount.sh,
+# and cubestor-mount.sh must not silently fall back to parameterless modprobe ublk_drv.
+assert_contains "${install}" 'CUBE_CUBESTOR_UBLKS_MAX must be a positive integer'
+assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh" 'CUBE_CUBESTOR_UBLKS_MAX must be a positive integer'
+if grep -Fq '|| modprobe ublk_drv' "${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh"; then
+  fail "cubestor-mount.sh must not silently fall back to parameterless modprobe ublk_drv"
+fi
 
 echo "test_cubestor_default_enable: ok"
