@@ -294,11 +294,23 @@ func claimBuildStartedAnnouncement(ctx context.Context, jobID string) (bool, err
 // in the meantime: the row it saw was active, the row it is about to touch may
 // not be.
 func failTemplateImageJobIfActive(ctx context.Context, jobID string, values map[string]any) (bool, error) {
+	return failTemplateImageJobWhere(ctx, jobID, "status IN ?", []any{[]string{JobStatusPending, JobStatusRunning}}, values)
+}
+
+// failTemplateImageJobUnlessTerminal moves a job to FAILED unless it already
+// ended, and reports whether this call did it. READY and FAILED are the only
+// terminal states, so a non-terminal one — PENDING, RUNNING, and BUILT, which
+// the reconciler fails deliberately when a build cannot be replayed — still
+// accepts the write.
+func failTemplateImageJobUnlessTerminal(ctx context.Context, jobID string, values map[string]any) (bool, error) {
+	return failTemplateImageJobWhere(ctx, jobID, "status NOT IN ?", []any{[]string{JobStatusReady, JobStatusFailed}}, values)
+}
+
+func failTemplateImageJobWhere(ctx context.Context, jobID, condition string, args []any, values map[string]any) (bool, error) {
 	values["status"] = JobStatusFailed
 	values["updated_at"] = time.Now()
 	result := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
-		Where("job_id = ? AND status IN ?", jobID, []string{JobStatusPending, JobStatusRunning}).
-		Updates(values)
+		Where("job_id = ?", jobID).Where(condition, args...).Updates(values)
 	if result.Error != nil {
 		return false, result.Error
 	}
