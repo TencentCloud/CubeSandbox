@@ -364,3 +364,68 @@ write_cubelet_cubestor_config() {
   mv -f "${tmp}" "${config_path}"
   log "updated Cubelet cow.cubestor enable=${enable_toml} local=${local_dir} verify_crc=${verify_crc_toml:-unchanged}"
 }
+
+# Live [images] header for artifact path keys. Comments do not count.
+cubelet_images_header_re() {
+  printf '%s' '^[[:space:]]*\[plugins\."io\.cubelet\.internal\.v1\.images"\]'
+}
+
+# _cubelet_assert_abs_env_path NAME VALUE
+_cubelet_assert_abs_env_path() {
+  local name="${1:-}"
+  local value="${2:-}"
+  [[ -n "${value}" ]] || return 0
+  [[ "${value}" == /* ]] || die "${name} must be an absolute path (got: '${value}')"
+  # Unquoted forms: *\"* / *\\* match a bare quote or a single backslash.
+  # Quoted *'\"'* / *'\\'*) only match the two-character sequences \" and \\.
+  case "${value}" in
+    *$'\n'*|*$'\r'*|*\\*|*\"*)
+      die "${name} must not contain quotes, backslashes, or newlines"
+      ;;
+  esac
+}
+
+# write_cubelet_image_base_path CONFIG_PATH IMAGE_BASE_PATH
+# Rewrite image_base_path under the images plugin. Empty is a no-op.
+# Non-empty values must be absolute and the key must already exist (shipped as "").
+# Install/upgrade only. shared_kernel_path is intentionally not exposed.
+write_cubelet_image_base_path() {
+  local config_path="${1:-}"
+  local image_base_path="${2:-}"
+  local header='[plugins."io.cubelet.internal.v1.images"]'
+  local tmp
+  [[ -n "${config_path}" ]] || die "write_cubelet_image_base_path requires a config path"
+  [[ -f "${config_path}" ]] || die "required file not found: ${config_path}"
+  if [[ -L "${config_path}" ]]; then
+    die "refusing to patch a symlink target: ${config_path} -> $(readlink "${config_path}")"
+  fi
+  [[ -n "${image_base_path}" ]] || return 0
+  _cubelet_assert_abs_env_path "CUBE_IMAGE_BASE_PATH" "${image_base_path}"
+  grep -Eq "$(cubelet_images_header_re)" "${config_path}" \
+    || die "Cubelet config is missing ${header}"
+
+  tmp="$(mktemp "${config_path}.XXXXXX")"
+  awk -v header="${header}" -v image_base_path="${image_base_path}" '
+    function is_table(line, name,    t) {
+      t = line
+      sub(/^[[:space:]]+/, "", t)
+      return index(t, name) == 1
+    }
+    is_table($0, header) { in_images = 1; print; next }
+    in_images && /^[[:space:]]*\[/ { in_images = 0 }
+    in_images && /^[[:space:]]*image_base_path[[:space:]]*=/ {
+      print "    image_base_path = \"" image_base_path "\""
+      saw_image = 1
+      next
+    }
+    { print }
+    END { if (!saw_image) exit 2 }
+  ' "${config_path}" > "${tmp}" || {
+    rm -f "${tmp}"
+    die "failed to patch image_base_path in ${config_path} (key must already exist under ${header})"
+  }
+  grep -Fq "    image_base_path = \"${image_base_path}\"" "${tmp}" \
+    || { rm -f "${tmp}"; die "failed to set image_base_path=${image_base_path}"; }
+  mv -f "${tmp}" "${config_path}"
+  log "updated cubelet image_base_path=${image_base_path}"
+}

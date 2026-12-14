@@ -10,6 +10,8 @@ source "${SCRIPT_DIR}/lib/common.sh"
 source "${SCRIPT_DIR}/scripts/common/cubestor_quota.sh"
 # shellcheck source=./scripts/common/cubestor_env.sh
 source "${SCRIPT_DIR}/scripts/common/cubestor_env.sh"
+# shellcheck source=./scripts/common/cubelet_config.sh
+source "${SCRIPT_DIR}/scripts/common/cubelet_config.sh"
 
 # Install mode and upgrade-related flags (M3-1/M3-2/M3-3).
 #   --mode=install   full reinstall (existing config is reset)
@@ -59,6 +61,7 @@ snapshot_one_click_database_intent "${ENV_FILE}"
 snapshot_one_click_observability_intent "${ENV_FILE}"
 snapshot_one_click_rcow_log_intent "${ENV_FILE}"
 snapshot_one_click_ops_ratio_intent "${ENV_FILE}"
+snapshot_one_click_image_base_path_intent "${ENV_FILE}"
 if [[ -f "${ENV_FILE}" ]]; then
   load_env_file "${ENV_FILE}"
   # CLI flags must win over .env values: load_env_file uses `set -a; source`,
@@ -73,6 +76,8 @@ if [[ -f "${ENV_FILE}" ]]; then
   # Only non-default storage log values; template defaults are not intent.
   capture_one_click_rcow_log_dotenv_values
   capture_one_click_ops_ratio_dotenv_value
+  # Include empty CUBE_IMAGE_BASE_PATH so upgrade can clear a sticky path.
+  capture_one_click_image_base_path_dotenv_value
   case "${ONE_CLICK_MODE}" in
     ""|install|upgrade|auto) ;;
     *) die "unsupported --mode: ${ONE_CLICK_MODE} (expected install|upgrade|auto)" ;;
@@ -331,6 +336,9 @@ apply_one_click_observability_intent
 # `RCOW_LOG=... ./install.sh`; resolved before validation and persistence.
 apply_one_click_rcow_log_intent
 apply_one_click_ops_ratio_intent
+# Commented env.example key: merge re-appends old .one-click.env value unless
+# this-run .env / process env (including empty clear) is re-applied.
+apply_one_click_image_base_path_intent
 # Re-apply this-run DB engine intent so upgrade merge cannot keep a stale
 # opposite-engine CUBE_EXTERNAL_* marker from .one-click.env.
 apply_one_click_database_intent
@@ -2382,6 +2390,13 @@ patch_cubelet_config_template \
   "${CUBE_SANDBOX_CUBE_ROUTER_CIDR}" \
   "${CUBE_EGRESS_ADMIN_PORT}"
 
+# Optional template cache path from .env. Empty keeps the packaged "" default
+# (ResolvePaths fills <toolbox>/cubebox_os_image). Before services stop.
+CUBE_IMAGE_BASE_PATH="${CUBE_IMAGE_BASE_PATH:-}"
+write_cubelet_image_base_path \
+  "${PKG_ROOT}/Cubelet/config/config.toml" \
+  "${CUBE_IMAGE_BASE_PATH}"
+
 installed_role="${DEPLOY_ROLE}"
 detected_installed_role="$(detect_installed_role)"
 if [[ -n "${detected_installed_role}" ]]; then
@@ -2712,6 +2727,11 @@ if [[ -n "${CUBE_SANDBOX_NETWORK_CIDR:-}" ]]; then
     esac
     upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK" "${CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK}"
   fi
+fi
+if [[ -n "${CUBE_IMAGE_BASE_PATH}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_IMAGE_BASE_PATH" "${CUBE_IMAGE_BASE_PATH}"
+else
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_IMAGE_BASE_PATH"
 fi
 if [[ "${CUBE_SANDBOX_CUBE_ROUTER_ENABLE}" == "1" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_ROUTER_ENABLE" "${CUBE_SANDBOX_CUBE_ROUTER_ENABLE}"
