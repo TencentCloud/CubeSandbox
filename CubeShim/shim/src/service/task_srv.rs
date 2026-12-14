@@ -457,7 +457,7 @@ impl Task for TaskService {
             req.exec_id()
         );
         let mut sb = self.sandbox.lock().await;
-        if sb.paused().await {
+        if !sb.normal().await {
             errf!(self.log, "sandbox not in normal state");
             return Err(Others(format!("sandbox not in normal state")));
         }
@@ -861,9 +861,12 @@ impl Task for TaskService {
                     })
                     .into();
                 }
-                if sb.paused().await {
-                    rsp.status = protobuf::EnumOrUnknown::new(task::Status::PAUSED);
-                }
+                apply_sandbox_state_overrides(
+                    &mut rsp,
+                    sb.paused().await,
+                    &req.exec_id,
+                    sb.exit_info().await,
+                );
                 return Ok(rsp);
             }
             Err(e) => {
@@ -890,7 +893,7 @@ impl Task for TaskService {
             infof!(self.log, "exec disabled while app snapshotting");
             return Err(Others("exec disabled while app snapshotting".to_string()));
         }
-        if sb.paused().await {
+        if !sb.normal().await {
             errf!(self.log, "sandbox not in normal state");
             return Err(Others(format!("sandbox not in normal state")));
         }
@@ -961,7 +964,7 @@ impl Task for TaskService {
         }
 
         let sb = self.sandbox.lock().await;
-        if sb.paused().await {
+        if !sb.normal().await {
             errf!(self.log, "sandbox not in normal state");
             return Err(Others(format!("sandbox not in normal state")));
         }
@@ -996,7 +999,7 @@ impl Task for TaskService {
             req.width
         );
         let sb = self.sandbox.lock().await;
-        if sb.paused().await {
+        if !sb.normal().await {
             errf!(self.log, "sandbox not in normal state");
             return Err(Others(format!("sandbox not in normal state")));
         }
@@ -1081,6 +1084,30 @@ impl Task for TaskService {
     }
 }
 
+/// Map sandbox-level pause/exit transitions onto a task state response.
+/// The exit branch only fills in when the container state was cleared.
+fn apply_sandbox_state_overrides(
+    rsp: &mut api::StateResponse,
+    paused: bool,
+    exec_id: &str,
+    exit_info: Option<(u32, chrono::DateTime<chrono::Utc>)>,
+) {
+    if paused {
+        rsp.status = protobuf::EnumOrUnknown::new(task::Status::PAUSED);
+    } else if exec_id.is_empty() {
+        if let Some((code, tm)) = exit_info {
+            rsp.status = protobuf::EnumOrUnknown::new(task::Status::STOPPED);
+            rsp.pid = 0;
+            rsp.exit_status = code;
+            rsp.exited_at = Some(protobuf::well_known_types::timestamp::Timestamp {
+                seconds: tm.timestamp(),
+                ..Default::default()
+            })
+            .into();
+        }
+    }
+}
+
 fn is_internal_probe_exec_id(exec_id: &str) -> bool {
     exec_id.starts_with(INTERNAL_PROBE_EXEC_ID_PREFIX)
 }
@@ -1098,6 +1125,27 @@ mod tests {
         assert!(!is_internal_probe_exec_id(
             "user-cubesandbox-internal-probe-4e7d6a"
         ));
+    }
+
+    #[test]
+    fn exited_sandbox_maps_container_to_stopped() {
+        let mut rsp = api::StateResponse::default();
+        let tm = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        apply_sandbox_state_overrides(&mut rsp, false, "", Some((255, tm)));
+
+        assert_eq!(rsp.status.enum_value(), Ok(task::Status::STOPPED));
+        assert_eq!(rsp.pid, 0);
+        assert_eq!(rsp.exit_status, 255);
+        let exited_at = rsp.exited_at.unwrap();
+        assert_eq!(exited_at.seconds, 1_700_000_000);
+
+        let mut exec_rsp = api::StateResponse::default();
+        apply_sandbox_state_overrides(&mut exec_rsp, false, "exec-1", Some((255, tm)));
+        assert_ne!(exec_rsp.status.enum_value(), Ok(task::Status::STOPPED));
+
+        let mut paused_rsp = api::StateResponse::default();
+        apply_sandbox_state_overrides(&mut paused_rsp, true, "", Some((255, tm)));
+        assert_eq!(paused_rsp.status.enum_value(), Ok(task::Status::PAUSED));
     }
 }
 

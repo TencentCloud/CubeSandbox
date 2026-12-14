@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs as stdfs;
 use std::net::IpAddr;
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,7 +16,7 @@ use containerd_shim::protos::events::task::TaskOOM;
 use containerd_shim::protos::protobuf::MessageDyn;
 use containerd_shim::{Error, Result};
 use cube_hypervisor::config::{BackendFsConfig, RestoreConfig};
-use cube_hypervisor::vm_config::{DeviceConfig, FsConfig, IvshmemConfig};
+use cube_hypervisor::vm_config::{DeviceConfig, DiskConfig, FsConfig, IvshmemConfig};
 use cube_hypervisor::{SnapshotType, VmRemoveDeviceData};
 use oci_spec::runtime::{LinuxResources, Process, Spec};
 use protoc::{agent, agent_ttrpc, health, health_ttrpc};
@@ -36,7 +37,7 @@ use super::snapshot_mode::{
 use crate::capabilities;
 use crate::common::utils::{self, AsyncUtils, Utils};
 use crate::common::{CResult, GUEST_VIRTIOFS_MNT_PATH_DEPRECATED};
-use crate::container::container_mgr::ContainerInfo;
+use crate::container::container_mgr::{ContainerInfo, EXIT_CODE_255};
 use crate::container::{exec::Tty, Container, GUEST_DEV_SHM};
 use crate::guest_trace::TracePuller;
 use crate::hypervisor::config::{HypConfig, VmConfig};
@@ -85,10 +86,11 @@ fn freeze_rpc_context() -> Context {
 /// above [`FREEZE_RPC_TIMEOUT`], which is the timer that normally ends the call.
 const FREEZE_CALL_BACKSTOP: Duration = Duration::from_secs(FREEZE_RPC_TIMEOUT.as_secs() + 2);
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum SandBoxState {
     Normal,
     Paused,
+    RollingBack,
     Exited,
 }
 
@@ -161,6 +163,7 @@ pub struct SandBox {
     tx_containerd: Sender<(String, Box<dyn MessageDyn>)>,
     debug: bool,
     state: Arc<Mutex<SandBoxState>>,
+    exit_info: Arc<Mutex<Option<(u32, DateTime<Utc>)>>>,
     snapshot_frozen: Arc<Mutex<SnapshotFreezeState>>,
     tx_monitor_exited: Option<Sender<()>>,
     monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
@@ -172,6 +175,8 @@ pub struct SandBox {
     oom_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     trace_puller: Arc<Mutex<Option<TracePuller>>>,
     pending_rootfs_resizes: Vec<PendingRootfsResize>,
+    #[cfg(test)]
+    delete_vm_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Absolute container path that stays below `/`. `.` and repeated slashes
@@ -227,6 +232,7 @@ impl SandBox {
             tx_containerd,
             debug,
             state: Arc::new(Mutex::new(SandBoxState::Normal)),
+            exit_info: Arc::new(Mutex::new(None)),
             snapshot_frozen: Arc::new(Mutex::new(SnapshotFreezeState::Idle)),
             tx_monitor_exited: None,
             monitor_handle: None,
@@ -235,6 +241,8 @@ impl SandBox {
             oom_handle: None,
             trace_puller: Arc::new(Mutex::new(None)),
             pending_rootfs_resizes: Vec::new(),
+            #[cfg(test)]
+            delete_vm_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -1156,18 +1164,246 @@ impl SandBox {
         Ok(())
     }
 
+    /// Host-side device bindings for a restore, from the live sandbox config.
+    /// Snapshot metadata alignment and validation stay with the callers.
+    fn build_host_restore_config(
+        &self,
+        source_url: PathBuf,
+        memory_vol_url: Option<String>,
+        pmems: &[Pmem],
+    ) -> CResult<RestoreConfig> {
+        let enable_ivshmem = self.is_ivshmem_enabled();
+        if enable_ivshmem {
+            Self::ensure_ivshmem_file(&self.id)?;
+        }
+
+        let mut fss = vec![];
+        if let Some(fs) = self.conf.fs.as_ref() {
+            fss.push(Utils::restore_fs_configs(fs));
+        }
+        fss.extend(Utils::restore_virtiofs_configs(&self.conf.virtiofs));
+        let nets = Utils::restore_nets_config(&self.conf.net.interfaces)?;
+        let disks = Utils::restore_disks_config(&self.conf.disk);
+        // Always rebuild builtin pmem0/pmem1 then append business pmems (order is guest device order).
+        let mut pmems_cfg =
+            VmConfig::builtin_pmems(&self.conf.os_image_path, &self.conf.agent_path);
+        pmems_cfg.extend(Utils::restore_pmems_config(pmems));
+        let vsock = Utils::gen_vsock_config(&self.id);
+
+        Ok(RestoreConfig {
+            source_url,
+            fs: Some(fss),
+            net: Some(nets),
+            disks: Some(disks),
+            pmem: Some(pmems_cfg),
+            vsock: Some(vsock),
+            memory_vol_url,
+            ivshmem: if enable_ivshmem {
+                Some(Self::default_ivshmem_config(&self.id)?)
+            } else {
+                None
+            },
+            ..Default::default()
+        })
+    }
+
+    /// Merge the caller's rollback deltas onto the live host bindings. The
+    /// caller must supply the new rootfs disks: falling back to the live disks
+    /// would attach the restored memory to the active rootfs.
+    fn merge_rollback_restore_config(&self, caller: RestoreConfig) -> CResult<RestoreConfig> {
+        let disks = match caller.disks.as_ref() {
+            Some(disks) if !disks.is_empty() => disks,
+            _ => {
+                return Err(
+                    "rollback restore_config.disks is required and must be non-empty".to_string(),
+                )
+            }
+        };
+        for disk in disks {
+            let has_id = disk
+                .id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|id| !id.is_empty());
+            let has_path = disk
+                .path
+                .as_ref()
+                .is_some_and(|path| !path.as_os_str().is_empty());
+            if !has_id || !has_path {
+                return Err(format!(
+                    "rollback restore_config.disks entry requires non-empty id and path: {:?}",
+                    disk
+                ));
+            }
+        }
+        if let Some(url) = caller.memory_vol_url.as_deref() {
+            if url.trim().is_empty() {
+                return Err("rollback restore_config.memory_vol_url must not be empty".to_string());
+            }
+        }
+
+        let mut base = self.build_host_restore_config(
+            caller.source_url.clone(),
+            caller.memory_vol_url.clone(),
+            &self.conf.pmem,
+        )?;
+        base.disks = caller.disks.clone();
+        base.prefault = caller.prefault;
+        base.dirty_log = caller.dirty_log;
+        if caller.net.is_some() {
+            base.net = caller.net;
+        }
+        if caller.fs.is_some() {
+            base.fs = caller.fs;
+        }
+        if caller.pmem.is_some() {
+            base.pmem = caller.pmem;
+        }
+        if caller.vsock.is_some() {
+            base.vsock = caller.vsock;
+        }
+        if caller.ivshmem.is_some() {
+            base.ivshmem = caller.ivshmem;
+        }
+        Ok(base)
+    }
+
+    /// Read-only preflight of the snapshot the VMM will consume.
+    fn validate_rollback_snapshot(config: &RestoreConfig) -> CResult<()> {
+        let source_url = config
+            .source_url
+            .to_str()
+            .ok_or("rollback restore_config.source_url is not valid UTF-8")?;
+        let snapshot_dir = source_url
+            .strip_prefix("file://")
+            .ok_or_else(|| format!("rollback source_url must be a file:// URL: {}", source_url))?;
+        let snapshot_dir = PathBuf::from(snapshot_dir);
+        if !snapshot_dir.is_dir() {
+            return Err(format!(
+                "rollback snapshot directory does not exist: {}",
+                snapshot_dir.display()
+            ));
+        }
+        let config_path = snapshot_dir.join("config.json");
+        let state_path = snapshot_dir.join("state.json");
+        for path in [&config_path, &state_path] {
+            if !path.is_file() {
+                return Err(format!(
+                    "rollback snapshot file is missing: {}",
+                    path.display()
+                ));
+            }
+        }
+        let config_bytes = stdfs::read(&config_path).map_err(|e| {
+            format!(
+                "read rollback snapshot config {}: {}",
+                config_path.display(),
+                e
+            )
+        })?;
+        let _ = stdfs::File::open(&state_path).map_err(|e| {
+            format!(
+                "open rollback snapshot state {}: {}",
+                state_path.display(),
+                e
+            )
+        })?;
+        let snapshot_config: cube_hypervisor::vm_config::VmConfig =
+            serde_json::from_slice(&config_bytes).map_err(|e| {
+                format!(
+                    "parse rollback snapshot config {}: {}",
+                    config_path.display(),
+                    e
+                )
+            })?;
+        let target_ids: HashSet<String> = snapshot_config
+            .disks
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|disk| disk.id)
+            .collect();
+        if let Some(disks) = config.disks.as_ref() {
+            for disk in disks {
+                let id = disk.id.as_deref().unwrap_or_default();
+                if !target_ids.contains(id) {
+                    return Err(format!(
+                        "rollback disk id {} is not present in snapshot config",
+                        id
+                    ));
+                }
+            }
+        }
+        if let Some(url) = config.memory_vol_url.as_deref() {
+            let path = url.strip_prefix("file://").unwrap_or(url);
+            if !std::path::Path::new(path).is_absolute() {
+                return Err(format!(
+                    "rollback memory_vol_url {} must be an absolute path",
+                    path
+                ));
+            }
+            let meta = stdfs::metadata(path)
+                .map_err(|e| format!("rollback memory_vol_url {} is not readable: {}", path, e))?;
+            if !(meta.is_file() || meta.file_type().is_block_device()) {
+                return Err(format!(
+                    "rollback memory_vol_url {} must be a regular file or block device",
+                    path
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Update the live disk bindings after a successful rollback so later
+    /// snapshots resolve the new rootfs path.
+    fn sync_disks_after_rollback(&mut self, applied_disks: &[DiskConfig]) {
+        for disk in applied_disks {
+            let Some(id) = disk.id.as_deref() else {
+                continue;
+            };
+            let Some(idx) = id
+                .strip_prefix("disk-")
+                .and_then(|raw| raw.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            let Some(target) = self.conf.disk.get_mut(idx) else {
+                continue;
+            };
+            if let Some(path) = disk.path.as_ref() {
+                target.path = path.to_string_lossy().into_owned();
+            }
+            if disk.rate_limiter_config.is_some() {
+                target.rate_limiter_config = disk.rate_limiter_config;
+            }
+        }
+        let mut disk_path_map = HashMap::new();
+        for (i, disk) in self.conf.disk.iter().enumerate() {
+            disk_path_map.insert(disk.path.clone(), i as u32);
+        }
+        self.conf.disk_path_map = disk_path_map;
+    }
+
+    /// Destroy any VM first: `destroy_guest_and_vm` skips cleanup for `Exited`,
+    /// so entering that state must never leave a running VM behind.
+    async fn teardown_vm_and_mark_exited(&mut self, exit_code: u32) {
+        if let Err(e) = self.delete_vm().await {
+            errf!(
+                self.log,
+                "best-effort delete_vm failed during teardown: {}",
+                e
+            );
+        }
+        let _ = self.disconnect_agent().await;
+        *self.exit_info.lock().await = Some((exit_code, Utc::now()));
+        let mut state = self.state.lock().await;
+        *state = SandBoxState::Exited;
+    }
+
     async fn restore_vm(&mut self, trace: &Trace) -> CResult<()> {
         self.pending_rootfs_resizes.clear();
         let stage = trace.start(telemetry::SPAN_PREPARE_SNAPSHOT);
         let (align_pmem, config, pending_resizes) = stage
             .run(async {
-                // Ensure the sandbox-specific ivshmem shm file exists when enabled by template annotation.
-                let enable_ivshmem = self.is_ivshmem_enabled();
-
-                if enable_ivshmem {
-                    Self::ensure_ivshmem_file(&self.id)?;
-                }
-
                 let snap_cpu = self.conf.vm_res.effective_snap_cpu();
                 let snap_mem = self.conf.vm_res.effective_snap_memory();
                 let ss_file =
@@ -1199,35 +1435,11 @@ impl SandBox {
                     Utils::get_snapshot_dir(self.conf.snapshot_base.as_str(), snap_cpu, snap_mem);
                 infof!(self.log, "snapshot dir:{}", snapshot.clone());
                 let restore_memory_vol_url = self.conf.snapshot_memory_vol_url.clone();
-                let mut fss = vec![];
-                if let Some(fs) = self.conf.fs.as_ref() {
-                    let f = Utils::restore_fs_configs(fs);
-                    fss.push(f);
-                }
-                fss.extend(Utils::restore_virtiofs_configs(&self.conf.virtiofs));
-                let nets = Utils::restore_nets_config(&self.conf.net.interfaces)?;
-                let disks = Utils::restore_disks_config(&self.conf.disk);
-                // Always rebuild builtin pmem0/pmem1 then append business pmems (order is guest device order).
-                let mut pmems =
-                    VmConfig::builtin_pmems(&self.conf.os_image_path, &self.conf.agent_path);
-                pmems.extend(Utils::restore_pmems_config(&self.conf.pmem));
-                let vsock = Utils::gen_vsock_config(&self.id);
-
-                let config = RestoreConfig {
-                    source_url: PathBuf::from(snapshot),
-                    fs: Some(fss),
-                    net: Some(nets),
-                    disks: Some(disks),
-                    pmem: Some(pmems),
-                    vsock: Some(vsock),
-                    memory_vol_url: restore_memory_vol_url,
-                    ivshmem: if enable_ivshmem {
-                        Some(Self::default_ivshmem_config(&self.id)?)
-                    } else {
-                        None
-                    },
-                    ..Default::default()
-                };
+                let config = self.build_host_restore_config(
+                    PathBuf::from(snapshot),
+                    restore_memory_vol_url,
+                    &align_pmem,
+                )?;
 
                 Ok::<_, String>((align_pmem, config, pending_resizes))
             })
@@ -2247,6 +2459,10 @@ impl SandBox {
         *state == SandBoxState::Normal
     }
 
+    pub async fn exit_info(&self) -> Option<(u32, DateTime<Utc>)> {
+        *self.exit_info.lock().await
+    }
+
     pub async fn pause_vm(&mut self) -> CResult<()> {
         // Legacy pausevm path removed; Pause must use PauseToSnapshot
         // (pause_vm_to_snapshot with Cubelet-provided destination + memory vol).
@@ -2288,11 +2504,8 @@ impl SandBox {
             .pause_vm_to_snapshot_inner(destination_path, memory_vol_url, snapshot_type)
             .await
         {
-            // A failed pause leaves the sandbox unusable (no resume will
-            // follow), so run the full teardown.
-            let _ = self.disconnect_agent().await;
-            let mut state = self.state.lock().await;
-            *state = SandBoxState::Exited;
+            // A failed pause leaves the sandbox unusable (no resume will follow).
+            self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
             return Err(e);
         }
         self.stop_log_forward_detached().await;
@@ -2563,44 +2776,58 @@ impl SandBox {
     /// snapshot. Uses `VmDelete` instead of a temporary checkpoint snapshot,
     /// which avoids the I/O cost of writing VM memory to disk.
     ///
-    /// If the target restore fails the VM is left deleted and the error is
-    /// returned to the caller (no fallback is possible without a checkpoint).
+    /// Preflight failures before teardown are lossless. Once teardown starts,
+    /// any failure destroys the VM and leaves the sandbox `Exited`.
     ///
     /// * `target_config` – `RestoreConfig` pointing to the desired snapshot.
-    ///   `source_url` is mandatory; `disks`, `memory_vol_url`, etc. carry the
-    ///   new backend-file descriptors.
+    ///   `source_url` and `disks` are mandatory; `net`/`fs`/etc. override the
+    ///   live host bindings when present.
     pub async fn rollback_vm(
         &mut self,
         target_config: RestoreConfig,
         trace: &Trace,
     ) -> CResult<()> {
-        trace
+        let merged_config = trace
             .start(telemetry::SPAN_ROLLBACK_TEARDOWN)
             .run(async {
                 if target_config.source_url.as_os_str().is_empty() {
-                    return Err(format!("rollback restore_config.source_url is empty").into());
+                    return Err("rollback restore_config.source_url is empty".to_string());
                 }
                 {
                     let mut state = self.state.lock().await;
                     if *state != SandBoxState::Normal {
-                        return Err(format!("sandbox not running, cannot rollback").into());
+                        return Err("sandbox not running, cannot rollback".to_string());
                     }
                     if self.pause_vm_forbidding().await {
-                        return Err(capabilities::coded_pause_busy().into());
+                        return Err(capabilities::coded_pause_busy());
                     }
-                    *state = SandBoxState::Paused;
+                    *state = SandBoxState::RollingBack;
                 }
+
+                let merged = match self
+                    .merge_rollback_restore_config(target_config)
+                    .and_then(|cfg| Self::validate_rollback_snapshot(&cfg).map(|_| cfg))
+                {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        let mut state = self.state.lock().await;
+                        *state = SandBoxState::Normal;
+                        return Err(e);
+                    }
+                };
 
                 // disconnect_agent aborts the OLD monitor_vm / watch_oom tasks
                 // before we delete the VM out from under them.
-                self.disconnect_agent().await?;
+                if let Err(e) = self.disconnect_agent().await {
+                    self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
+                    return Err(e);
+                }
 
                 // Delete the current VM in place of a checkpoint snapshot.
                 // VmDelete shuts the VM down and destroys its object; the VMM process
                 // stays alive and can immediately host the restored VM.
                 if let Err(e) = self.delete_vm().await {
-                    let mut state = self.state.lock().await;
-                    *state = SandBoxState::Normal;
+                    self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
                     return Err(e);
                 }
 
@@ -2621,48 +2848,70 @@ impl SandBox {
                         );
                     }
                 }
-                Ok(())
+                Ok(merged)
             })
             .await?;
 
-        self.resume_vm_with_config(Some(target_config), trace).await
+        self.resume_vm_with_config(merged_config, trace).await
     }
 
     async fn delete_vm(&mut self) -> CResult<()> {
-        let ch = self.ch.as_mut().unwrap().lock().await;
+        #[cfg(test)]
+        self.delete_vm_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let Some(ch) = self.ch.as_ref() else {
+            return Ok(());
+        };
+        let ch = ch.lock().await;
         ch.delete_vm().await
     }
 
     async fn resume_vm_with_config(
         &mut self,
-        config: Option<RestoreConfig>,
+        restore_config: RestoreConfig,
         trace: &Trace,
     ) -> CResult<()> {
-        let restored_disks = config.as_ref().and_then(|c| c.disks.clone());
-        trace
+        {
+            let state = self.state.lock().await;
+            if *state != SandBoxState::RollingBack {
+                return Err("sandbox is not rolling back".to_string());
+            }
+        }
+        let applied_disks: Vec<DiskConfig> = restore_config.disks.clone().unwrap_or_default();
+        self.restore_vm_from_snapshot(restore_config, trace).await?;
+        self.reconnect_after_restore(trace).await?;
+        self.sync_disks_after_rollback(&applied_disks);
+        {
+            let mut state = self.state.lock().await;
+            *state = SandBoxState::Normal;
+        }
+        Ok(())
+    }
+
+    async fn restore_vm_from_snapshot(
+        &mut self,
+        restore_config: RestoreConfig,
+        trace: &Trace,
+    ) -> CResult<()> {
+        let restore_result: CResult<()> = trace
             .start(telemetry::SPAN_RESTORE_VM)
             .run(async {
-                {
-                    let state = self.state.lock().await;
-                    if *state != SandBoxState::Paused {
-                        return Err("sandbox not paused".to_string());
-                    };
-                }
-                let ch = self.ch.as_mut().unwrap().lock().await;
-                match config {
-                    Some(restore_config) => ch.resume_vm_cube_with_config(restore_config).await,
-                    None => {
-                        Err("legacy pausevm resume is removed; restore_config required".to_string())
-                    }
-                }
+                let Some(ch) = self.ch.as_ref() else {
+                    return Err("hypervisor is not initialized".to_string());
+                };
+                let ch = ch.lock().await;
+                ch.resume_vm_cube_with_config(restore_config).await
             })
-            .await?;
-
-        if let Some(disks) = restored_disks.as_deref() {
-            self.conf.apply_restored_disks(disks);
+            .await;
+        if let Err(e) = restore_result {
+            self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
+            return Err(e);
         }
+        Ok(())
+    }
 
-        trace
+    async fn reconnect_after_restore(&mut self, trace: &Trace) -> CResult<()> {
+        let reconnect_result: CResult<()> = trace
             .start(telemetry::SPAN_ROLLBACK_RECONNECT)
             .run(async {
                 self.connect_agent_with_retry(true).await?;
@@ -2685,14 +2934,15 @@ impl SandBox {
                 self.tx_monitor_exited = Some(sender);
                 self.monitor_handle = Some(Arc::new(handle));
 
-                {
-                    let mut state = self.state.lock().await;
-                    *state = SandBoxState::Normal;
-                }
-
-                Ok(())
+                Ok::<(), String>(())
             })
-            .await
+            .await;
+        if let Err(e) = reconnect_result {
+            // The restored VM is running; destroy it before converging to Exited.
+            self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -2836,6 +3086,12 @@ mod tests {
     use crate::hypervisor::config::HypConfig;
     use crate::hypervisor::cube_hypervisor::CubeHypervisor;
     use cube_hypervisor::SnapshotType;
+
+    use std::path::PathBuf;
+
+    use crate::sandbox::net::{Interface, NetQos};
+    use cube_hypervisor::config::BackendFsConfig;
+    use cube_hypervisor::vm_config::{DiskConfig, NetConfig};
 
     fn new_ut_sandbox() -> SandBox {
         let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
@@ -3705,5 +3961,448 @@ mod tests {
             .contains("only supported on ext4"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rollback_disk(id: &str, path: &str) -> DiskConfig {
+        DiskConfig {
+            id: Some(id.to_string()),
+            path: Some(PathBuf::from(path)),
+            ..Default::default()
+        }
+    }
+
+    fn host_device_sandbox() -> SandBox {
+        let mut sb = new_ut_sandbox();
+        sb.conf.net.interfaces.push(Interface {
+            name: Some("tap-b".to_string()),
+            guest_name: "eth0".to_string(),
+            mac: "aa:bb:cc:dd:ee:ff".to_string(),
+            mtu: 1500,
+            ip: "192.168.0.10".to_string(),
+            family: 0,
+            mask: 18,
+            ips: vec![],
+            qos: Some(NetQos {
+                bw_size: 1234,
+                bw_one_time_burst: 5678,
+                bw_refill_time: 90,
+                ops_size: 11,
+                ops_one_time_burst: 22,
+                ops_refill_time: 33,
+            }),
+        });
+        sb.conf.disk.push(super::Disk {
+            path: "/dev/gen0-root".to_string(),
+            source_dir: "/data/cube-shared".to_string(),
+            fs_type: "ext4".to_string(),
+            size: 1024,
+            fs_quota: 512,
+            need_resize: true,
+            rate_limiter_config: None,
+        });
+        sb.conf
+            .disk_path_map
+            .insert("/dev/gen0-root".to_string(), 0);
+        sb.conf.fs = Some(config::Fs {
+            backendfs_config: Some(BackendFsConfig::default()),
+            rate_limiter_config: None,
+        });
+        sb.conf.virtiofs.push(config::VirtioFs {
+            id: "vol-1".to_string(),
+            backendfs_config: Some(BackendFsConfig {
+                shared_dir: "/data/vol".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        sb.conf.pmem.push(super::Pmem {
+            file: "/data/business-pmem".to_string(),
+            discard_writes: false,
+            source_dir: String::new(),
+            fs_type: "ext4".to_string(),
+            size: Some(1024),
+            id: "pmem-0".to_string(),
+            placeholder: false,
+        });
+        sb
+    }
+
+    fn snapshot_dir_for_test(config: Option<&str>, state: Option<&str>) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("shim-rollback-snapshot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Some(config) = config {
+            std::fs::write(dir.join("config.json"), config).unwrap();
+        }
+        if let Some(state) = state {
+            std::fs::write(dir.join("state.json"), state).unwrap();
+        }
+        dir
+    }
+
+    fn rollback_config_for_dir(dir: &PathBuf, disks: Vec<DiskConfig>) -> RestoreConfig {
+        RestoreConfig {
+            source_url: PathBuf::from(format!("file://{}", dir.display())),
+            disks: Some(disks),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn build_host_restore_config_matches_restore_vm_fields() {
+        let sb = host_device_sandbox();
+        let cfg = sb
+            .build_host_restore_config(
+                PathBuf::from("file:///snap"),
+                Some("/dev/mem".to_string()),
+                &sb.conf.pmem,
+            )
+            .unwrap();
+        assert_eq!(cfg.source_url, PathBuf::from("file:///snap"));
+        assert_eq!(cfg.memory_vol_url.as_deref(), Some("/dev/mem"));
+
+        let nets = cfg.net.unwrap();
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0].id.as_deref(), Some("tap-0"));
+        assert_eq!(nets[0].tap.as_deref(), Some("tap-b"));
+        assert_eq!(
+            nets[0].rate_limiter_config.unwrap().bandwidth.unwrap().size,
+            1234
+        );
+
+        let disks = cfg.disks.unwrap();
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].id.as_deref(), Some("disk-0"));
+        assert_eq!(disks[0].path, Some(PathBuf::from("/dev/gen0-root")));
+
+        let fses = cfg.fs.unwrap();
+        assert_eq!(fses.len(), 2);
+        assert_eq!(fses[0].id.as_deref(), Some(config::VIRTIO_FS_ID));
+        assert_eq!(fses[1].id.as_deref(), Some("vol-1"));
+        assert_eq!(
+            fses[1]
+                .backendfs_config
+                .as_ref()
+                .map(|f| f.shared_dir.as_str()),
+            Some("/data/vol")
+        );
+
+        let pmems = cfg.pmem.unwrap();
+        assert_eq!(pmems.len(), 3);
+        assert_eq!(pmems[2].id.as_deref(), Some("pmem-0"));
+        assert_eq!(pmems[2].file, PathBuf::from("/data/business-pmem"));
+
+        let vsock = cfg.vsock.unwrap();
+        assert_eq!(vsock.id.as_deref(), Some("vsock"));
+        assert!(cfg.ivshmem.is_none());
+    }
+
+    #[test]
+    fn rollback_merge_preserves_current_host_devices() {
+        let id = format!("ut-2664-{}", uuid::Uuid::new_v4());
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let mut sb = SandBox::new(id.clone(), Log::default(), false, tx);
+        sb.conf = host_device_sandbox().conf;
+        sb.spec = SpecBuilder::default()
+            .annotations(HashMap::from([(
+                "cube.master.enable_ivshmem".to_string(),
+                "true".to_string(),
+            )]))
+            .build()
+            .unwrap();
+
+        let merged = sb
+            .merge_rollback_restore_config(RestoreConfig {
+                source_url: PathBuf::from("file:///snap"),
+                disks: Some(vec![rollback_disk("disk-0", "/dev/gen1-root")]),
+                memory_vol_url: Some("/dev/cube-memory".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(merged.source_url, PathBuf::from("file:///snap"));
+        assert_eq!(merged.memory_vol_url.as_deref(), Some("/dev/cube-memory"));
+        let disks = merged.disks.as_ref().unwrap();
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].path, Some(PathBuf::from("/dev/gen1-root")));
+        let nets = merged.net.as_ref().unwrap();
+        assert_eq!(nets[0].tap.as_deref(), Some("tap-b"));
+        assert_eq!(
+            nets[0].rate_limiter_config.unwrap().bandwidth.unwrap().size,
+            1234
+        );
+        assert_eq!(merged.fs.as_ref().unwrap().len(), 2);
+        assert_eq!(merged.pmem.as_ref().unwrap().len(), 3);
+        assert!(merged.vsock.is_some());
+        assert!(merged.ivshmem.is_some());
+
+        let _ = std::fs::remove_file(format!("/dev/shm/ivshmem-{id}"));
+    }
+
+    #[test]
+    fn rollback_merge_rejects_missing_or_empty_disks() {
+        let sb = host_device_sandbox();
+        let base = |disks: Option<Vec<DiskConfig>>| RestoreConfig {
+            source_url: PathBuf::from("file:///snap"),
+            disks,
+            ..Default::default()
+        };
+
+        assert!(sb
+            .merge_rollback_restore_config(base(None))
+            .unwrap_err()
+            .contains("disks is required"));
+        assert!(sb
+            .merge_rollback_restore_config(base(Some(vec![])))
+            .unwrap_err()
+            .contains("disks is required"));
+
+        let mut missing_id = rollback_disk("disk-0", "/dev/gen1-root");
+        missing_id.id = None;
+        assert!(sb
+            .merge_rollback_restore_config(base(Some(vec![missing_id])))
+            .unwrap_err()
+            .contains("non-empty id and path"));
+
+        let mut missing_path = rollback_disk("disk-0", "/dev/gen1-root");
+        missing_path.path = Some(PathBuf::new());
+        assert!(sb
+            .merge_rollback_restore_config(base(Some(vec![missing_path])))
+            .unwrap_err()
+            .contains("non-empty id and path"));
+
+        let empty_mem = RestoreConfig {
+            source_url: PathBuf::from("file:///snap"),
+            disks: Some(vec![rollback_disk("disk-0", "/dev/gen1-root")]),
+            memory_vol_url: Some("  ".to_string()),
+            ..Default::default()
+        };
+        assert!(sb
+            .merge_rollback_restore_config(empty_mem)
+            .unwrap_err()
+            .contains("memory_vol_url"));
+    }
+
+    #[test]
+    fn rollback_merge_allows_explicit_caller_override() {
+        let sb = host_device_sandbox();
+        let merged = sb
+            .merge_rollback_restore_config(RestoreConfig {
+                source_url: PathBuf::from("file:///snap"),
+                disks: Some(vec![rollback_disk("disk-0", "/dev/gen1-root")]),
+                net: Some(vec![NetConfig {
+                    tap: Some("tap-explicit".to_string()),
+                    ..Default::default()
+                }]),
+                fs: Some(vec![]),
+                prefault: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(merged.net.unwrap()[0].tap.as_deref(), Some("tap-explicit"));
+        assert!(merged.fs.unwrap().is_empty());
+        assert!(merged.prefault);
+    }
+
+    #[test]
+    fn rollback_preflight_rejects_invalid_snapshot_or_unknown_disk_id() {
+        let valid_cfg = r#"{"disks":[{"path":"/dev/old-root","id":"disk-0"}]}"#;
+
+        let ok_dir = snapshot_dir_for_test(Some(valid_cfg), Some("{}"));
+        let valid =
+            rollback_config_for_dir(&ok_dir, vec![rollback_disk("disk-0", "/dev/gen1-root")]);
+        assert!(SandBox::validate_rollback_snapshot(&valid).is_ok());
+
+        let unknown =
+            rollback_config_for_dir(&ok_dir, vec![rollback_disk("disk-1", "/dev/gen1-root")]);
+        assert!(SandBox::validate_rollback_snapshot(&unknown)
+            .unwrap_err()
+            .contains("not present in snapshot config"));
+
+        let bad_mem = RestoreConfig {
+            memory_vol_url: Some("/nonexistent/cube-memory".to_string()),
+            ..valid.clone()
+        };
+        assert!(SandBox::validate_rollback_snapshot(&bad_mem)
+            .unwrap_err()
+            .contains("memory_vol_url"));
+
+        let missing_state = snapshot_dir_for_test(Some(valid_cfg), None);
+        let cfg = rollback_config_for_dir(
+            &missing_state,
+            vec![rollback_disk("disk-0", "/dev/gen1-root")],
+        );
+        assert!(SandBox::validate_rollback_snapshot(&cfg)
+            .unwrap_err()
+            .contains("state.json"));
+
+        let missing_config = snapshot_dir_for_test(None, Some("{}"));
+        let cfg = rollback_config_for_dir(
+            &missing_config,
+            vec![rollback_disk("disk-0", "/dev/gen1-root")],
+        );
+        assert!(SandBox::validate_rollback_snapshot(&cfg)
+            .unwrap_err()
+            .contains("config.json"));
+
+        let bad_json_dir = snapshot_dir_for_test(Some("not-json"), Some("{}"));
+        let cfg = rollback_config_for_dir(
+            &bad_json_dir,
+            vec![rollback_disk("disk-0", "/dev/gen1-root")],
+        );
+        assert!(SandBox::validate_rollback_snapshot(&cfg)
+            .unwrap_err()
+            .contains("parse rollback snapshot config"));
+
+        for dir in [ok_dir, missing_state, missing_config, bad_json_dir] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn rollback_syncs_disk_path_map_preserving_metadata() {
+        let mut sb = host_device_sandbox();
+        let mut updated = rollback_disk("disk-0", "/dev/gen1-root");
+        updated.rate_limiter_config = None;
+        sb.sync_disks_after_rollback(&[updated, rollback_disk("disk-99", "/dev/does-not-exist")]);
+
+        let disk = &sb.conf.disk[0];
+        assert_eq!(disk.path, "/dev/gen1-root");
+        assert_eq!(disk.fs_type, "ext4");
+        assert_eq!(disk.size, 1024);
+        assert_eq!(disk.fs_quota, 512);
+        assert!(disk.need_resize);
+        assert_eq!(disk.source_dir, "/data/cube-shared");
+        assert_eq!(sb.conf.disk_path_map.get("/dev/gen1-root"), Some(&0));
+        assert!(!sb.conf.disk_path_map.contains_key("/dev/gen0-root"));
+        assert_eq!(
+            sb.rootfs_guest_mount_point(Some("/dev/gen1-root")).unwrap(),
+            super::Disk::guest_mount_point(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_preflight_failure_keeps_sandbox_normal() {
+        let dir = snapshot_dir_for_test(None, Some("{}"));
+        let mut sb = host_device_sandbox();
+        let trace = Trace::extract(&HashMap::new(), crate::telemetry::testutil::SANDBOX_ID);
+        let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1-root")]);
+        assert!(sb.rollback_vm(cfg, &trace).await.is_err());
+        assert_eq!(*sb.state.lock().await, SandBoxState::Normal);
+        assert!(sb.exit_info().await.is_none());
+        assert_eq!(
+            sb.delete_vm_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rollback_restore_failure_converges_to_exited_and_reports_stopped() {
+        let dir = snapshot_dir_for_test(
+            Some(r#"{"disks":[{"path":"/dev/old-root","id":"disk-0"}]}"#),
+            Some("{}"),
+        );
+        let mut sb = host_device_sandbox();
+        let trace = Trace::extract(&HashMap::new(), crate::telemetry::testutil::SANDBOX_ID);
+        let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1-root")]);
+        let err = sb.rollback_vm(cfg, &trace).await.unwrap_err();
+        assert!(err.contains("resume vm from snapshot failed"), "{err}");
+        assert_eq!(*sb.state.lock().await, SandBoxState::Exited);
+        assert_eq!(sb.exit_info().await.map(|(code, _)| code), Some(255));
+        // Stage B delete_vm + idempotent teardown delete_vm.
+        assert_eq!(
+            sb.delete_vm_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rollback_post_restore_failure_tears_down_vm_and_converges_to_exited() {
+        let mut sb = new_ut_sandbox();
+        *sb.state.lock().await = SandBoxState::RollingBack;
+        let trace = Trace::extract(&HashMap::new(), crate::telemetry::testutil::SANDBOX_ID);
+        let err = sb.reconnect_after_restore(&trace).await.unwrap_err();
+        assert!(err.contains("Connect agent failed"), "{err}");
+        assert_eq!(*sb.state.lock().await, SandBoxState::Exited);
+        assert_eq!(sb.exit_info().await.map(|(code, _)| code), Some(255));
+        assert_eq!(
+            sb.delete_vm_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        sb.teardown_vm_and_mark_exited(255).await;
+        assert_eq!(
+            sb.delete_vm_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert_eq!(*sb.state.lock().await, SandBoxState::Exited);
+    }
+
+    #[tokio::test]
+    async fn pause_to_snapshot_failure_converges_to_exited() {
+        let mut sb = new_ut_sandbox();
+        let file =
+            std::env::temp_dir().join(format!("shim-pause-not-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, b"x").unwrap();
+        let bad_dest = file.join("spec");
+        assert!(sb
+            .pause_vm_to_snapshot(bad_dest.to_str().unwrap(), None, SnapshotType::Full)
+            .await
+            .is_err());
+        assert_eq!(*sb.state.lock().await, SandBoxState::Exited);
+        assert_eq!(sb.exit_info().await.map(|(code, _)| code), Some(255));
+        assert_eq!(
+            sb.delete_vm_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn kill_container_on_exited_sandbox_is_idempotent_for_kill_signals() {
+        let (client_fd, _peer_fd) = socketpair(
+            AddressFamily::Unix,
+            SockType::Stream,
+            None,
+            SockFlag::empty(),
+        )
+        .unwrap();
+        let client = ttrpc::r#async::Client::new(client_fd.into_raw_fd());
+        let agent_client = Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(client)));
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let spec = SpecBuilder::default().build().unwrap();
+        let container = Container::new(
+            "ut".to_string(),
+            "ut".to_string(),
+            spec,
+            agent_client,
+            Log::default(),
+            config::Config::default(),
+            ContainerInfo::default(),
+            tx.clone(),
+            false,
+        )
+        .unwrap();
+        let mut sb = SandBox::new("ut".to_string(), Log::default(), false, tx);
+        sb.containers
+            .lock()
+            .await
+            .insert("ut".to_string(), container);
+        *sb.state.lock().await = SandBoxState::Exited;
+
+        let id = "ut".to_string();
+        let empty = String::new();
+        sb.kill_container(&id, &empty, libc::SIGKILL as u32)
+            .await
+            .unwrap();
+        sb.kill_container(&id, &empty, libc::SIGTERM as u32)
+            .await
+            .unwrap();
+        assert!(sb
+            .kill_container(&id, &empty, libc::SIGINT as u32)
+            .await
+            .is_err());
     }
 }

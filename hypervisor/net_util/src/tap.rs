@@ -49,8 +49,15 @@ pub enum Error {
     OpenTunSendmsg(IoError),
     #[error("Failed to recvmsg from tap pool: {0}")]
     OpenTunRecvmsg(vmm_sys_util::errno::Error),
-    #[error("Couldn't got FD from tap pool")]
-    OpenTunNoFD,
+    #[error("Tap pool denied request for sandbox {sandbox_id} tap {if_name}: errCode={err_code} errMsg={err_msg}")]
+    TapPoolDenied {
+        if_name: String,
+        sandbox_id: String,
+        err_code: String,
+        err_msg: String,
+    },
+    #[error("Tap pool returned no response for sandbox {sandbox_id} tap {if_name}")]
+    TapPoolNoResponse { if_name: String, sandbox_id: String },
     #[error("Couldn't dup FD from tap pool")]
     OpenTunDupErr(IoError),
     #[error("Couldn't set FD flags ")]
@@ -127,15 +134,52 @@ struct TapRequest {
     sandboxId: String,
 }
 
+#[derive(Default, Deserialize)]
+struct TapPoolResponse {
+    #[serde(default, rename = "errCode")]
+    err_code: Option<serde_json::Value>,
+    #[serde(default, rename = "errMsg")]
+    err_msg: Option<String>,
+}
+
+fn tap_pool_error(body: &[u8], if_name: &str, sandbox_id: &str) -> Error {
+    if body.is_empty() {
+        return Error::TapPoolNoResponse {
+            if_name: if_name.to_string(),
+            sandbox_id: sandbox_id.to_string(),
+        };
+    }
+    match serde_json::from_slice::<TapPoolResponse>(body) {
+        Ok(rsp) => Error::TapPoolDenied {
+            if_name: if_name.to_string(),
+            sandbox_id: sandbox_id.to_string(),
+            err_code: rsp
+                .err_code
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                })
+                .unwrap_or_default(),
+            err_msg: rsp.err_msg.unwrap_or_default(),
+        },
+        Err(_) => Error::TapPoolDenied {
+            if_name: if_name.to_string(),
+            sandbox_id: sandbox_id.to_string(),
+            err_code: String::new(),
+            err_msg: String::from_utf8_lossy(body).trim().to_string(),
+        },
+    }
+}
+
 fn request_file_from_pool<T: Read + Write + ScmSocket>(
     sock: &mut T,
     if_name: &str,
     sandbox_id: String,
 ) -> Result<File> {
-    let buf = &mut vec![0; 256];
+    let mut buf = vec![0u8; 512];
     let request = TapRequest {
         name: if_name.to_string(),
-        sandboxId: sandbox_id,
+        sandboxId: sandbox_id.clone(),
     };
     let start = std::time::Instant::now();
 
@@ -151,10 +195,10 @@ fn request_file_from_pool<T: Read + Write + ScmSocket>(
     }];
 
     let mut cnt = 0;
-    let fd_count = loop {
+    let (read_len, fd_count) = loop {
         unsafe {
             match sock.recv_with_fds(&mut iovecs, &mut fds) {
-                Ok((_, fd_count)) => break fd_count,
+                Ok((n, fd_count)) => break (n, fd_count),
                 Err(ref err) if err.errno() == libc::EAGAIN => {
                     std::thread::sleep(Duration::from_millis(1));
                     cnt += 1;
@@ -167,7 +211,11 @@ fn request_file_from_pool<T: Read + Write + ScmSocket>(
         };
     };
     if fd_count == 0 {
-        return Err(Error::OpenTunNoFD);
+        return Err(tap_pool_error(
+            &buf[..read_len.min(buf.len())],
+            if_name,
+            &sandbox_id,
+        ));
     }
     let ts_recv = std::time::Instant::now();
 
@@ -921,5 +969,62 @@ mod tests {
         }
 
         assert!(found_test_packet);
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::thread;
+
+    fn run_pool_request(response: Option<&'static [u8]>) -> Error {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let _ = server.read(&mut buf);
+            if let Some(body) = response {
+                let _ = server.write_all(body);
+            }
+        });
+        let err = request_file_from_pool(&mut client, "tap-x", "sb-1".to_string()).unwrap_err();
+        handle.join().unwrap();
+        err
+    }
+
+    #[test]
+    fn tap_pool_denial_keeps_error_details() {
+        let err = run_pool_request(Some(
+            br#"{"errCode":"1002","errMsg":"Device cannot be found by current name"}"#,
+        ));
+        match err {
+            Error::TapPoolDenied {
+                if_name,
+                sandbox_id,
+                err_code,
+                err_msg,
+            } => {
+                assert_eq!(if_name, "tap-x");
+                assert_eq!(sandbox_id, "sb-1");
+                assert_eq!(err_code, "1002");
+                assert_eq!(err_msg, "Device cannot be found by current name");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tap_pool_empty_response_is_not_reported_as_fd_error() {
+        let err = run_pool_request(None);
+        assert!(matches!(err, Error::TapPoolNoResponse { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn tap_pool_unparsable_body_is_reported_as_denied_with_raw_text() {
+        let err = run_pool_request(Some(b"broken-body"));
+        match err {
+            Error::TapPoolDenied { err_msg, .. } => assert_eq!(err_msg, "broken-body"),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

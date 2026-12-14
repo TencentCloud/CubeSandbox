@@ -16,8 +16,10 @@ import (
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/errdefs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
@@ -154,9 +156,9 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		rsp.Ret.RetMsg = fmt.Sprintf("sandbox is not found: %v", err)
 		return rsp, nil
 	}
-	if cb.GetStatus() == nil || cb.GetStatus().IsTerminated() {
+	if err := validateRollbackSandboxState(cb); err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
-		rsp.Ret.RetMsg = "sandbox is not running"
+		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
 	}
 	prevRestoreBaseID := cb.RestoreBaseID()
@@ -275,6 +277,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 			return err
 		},
 	); err != nil {
+		s.reconcileSandboxStatusAfterRollbackFailure(ctx, cb, rollbackTask, stepLog)
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
@@ -358,6 +361,118 @@ func runRollbackWithPreparedGuestMetrics(
 		return fmt.Errorf("restore sandbox runtime: %w", err)
 	}
 	return nil
+}
+
+func validateRollbackSandboxState(cb *cubeboxstore.CubeBox) error {
+	if cb == nil || cb.GetStatus() == nil || cb.GetStatus().Get().State() != cubebox.ContainerState_CONTAINER_RUNNING {
+		return fmt.Errorf("sandbox is not running")
+	}
+	return nil
+}
+
+type rollbackExitObservation struct {
+	exitCode   int32
+	exitTime   time.Time
+	unobserved bool
+}
+
+// reconcileSandboxStatusAfterRollbackFailure converges the status only when the
+// task is authoritatively Stopped or NotFound. A Running task means the shim
+// rejected the rollback before touching the VM.
+func (s *service) reconcileSandboxStatusAfterRollbackFailure(ctx context.Context, cb *cubeboxstore.CubeBox, task containerd.Task, stepLog *log.CubeWrapperLogEntry) {
+	if cb == nil {
+		return
+	}
+	ns := cb.Namespace
+	if ns == "" {
+		ns = namespaces.Default
+	}
+	nsCtx := namespaces.WithNamespace(ctx, ns)
+
+	if task == nil {
+		first := cb.FirstContainer()
+		if first == nil || first.Container == nil {
+			return
+		}
+		loaded, err := first.Container.Task(nsCtx, nil)
+		if err != nil {
+			if errdefs.IsNotFound(err) {
+				s.applyRollbackFailureExit(nsCtx, cb, rollbackExitObservation{
+					exitCode: 255, unobserved: true,
+				}, stepLog)
+				return
+			}
+			stepLog.Warnf("rollback failure reconcile: load task: %v", err)
+			return
+		}
+		task = loaded
+	}
+
+	st, err := task.Status(nsCtx)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			s.applyRollbackFailureExit(nsCtx, cb, rollbackExitObservation{
+				exitCode: 255, unobserved: true,
+			}, stepLog)
+			return
+		}
+		stepLog.Warnf("rollback failure reconcile: probe task status: %v", err)
+		return
+	}
+	switch st.Status {
+	case containerd.Running:
+		return
+	case containerd.Stopped:
+		if _, delErr := task.Delete(nsCtx); delErr != nil && !errdefs.IsNotFound(delErr) {
+			stepLog.Warnf("rollback failure reconcile: delete stopped task: %v", delErr)
+		}
+		exitTime := st.ExitTime
+		if exitTime.IsZero() {
+			exitTime = time.Now()
+		}
+		s.applyRollbackFailureExit(nsCtx, cb, rollbackExitObservation{
+			exitCode: int32(st.ExitStatus),
+			exitTime: exitTime,
+		}, stepLog)
+	default:
+		stepLog.Warnf("rollback failure reconcile: unexpected task status %q", st.Status)
+	}
+}
+
+func (s *service) applyRollbackFailureExit(ctx context.Context, cb *cubeboxstore.CubeBox, obs rollbackExitObservation, stepLog *log.CubeWrapperLogEntry) {
+	finishedAt := obs.exitTime.UnixNano()
+	if finishedAt <= 0 {
+		finishedAt = time.Now().UnixNano()
+	}
+	reason := restartpolicy.ReasonForExit(obs.exitCode)
+	if obs.unobserved {
+		reason = restartpolicy.ReasonSandboxCrashed
+	}
+	cb.Lock()
+	for _, c := range cb.AllContainers() {
+		if c == nil || c.Status == nil {
+			continue
+		}
+		_ = c.Status.Update(func(st cubeboxstore.Status) (cubeboxstore.Status, error) {
+			st.PausedAt = 0
+			st.PausingAt = 0
+			st.Unknown = false
+			st.Pid = 0
+			st.FinishedAt = finishedAt
+			st.ExitCode = obs.exitCode
+			st.ExitUnobserved = obs.unobserved
+			st.Reason = string(reason)
+			return st, nil
+		})
+	}
+	syncErr := s.cubeboxMgr.cubeboxManger.SyncByID(ctx, cb.ID)
+	cb.Unlock()
+	if syncErr != nil {
+		stepLog.Warnf("rollback failure reconcile: persist status: %v", syncErr)
+	}
+	if s.restarts != nil {
+		s.restarts.OnExit(cb.ID, obs.exitCode, reason)
+	}
 }
 
 func validateRollbackSandboxRequest(req *cubebox.RollbackSandboxRequest) error {

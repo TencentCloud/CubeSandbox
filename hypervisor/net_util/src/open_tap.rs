@@ -58,6 +58,12 @@ fn check_mq_support(if_name: &Option<&str>, queue_pairs: usize) -> Result<()> {
     Ok(())
 }
 
+/// Standalone VMMs and tests have no tap_provider socket; a serving provider
+/// that rejects or ignores a request must fail closed.
+fn should_fallback_to_open_named(err: &TapError) -> bool {
+    matches!(err, TapError::OpenTunConnect(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
 /// Create a new virtio network device with the given IP address and
 /// netmask.
 pub fn open_tap(
@@ -78,17 +84,28 @@ pub fn open_tap(
         Path::new(&format!("/sys/class/net/{n}")).exists()
     });
 
+    // Only single-queue TAPs are handed off by Cubelet's tap_provider.
     if num_rx_q == 1 {
         if let Some(name) = if_name {
             if let Some(sandbox_id) = sandbox_id {
-                match Tap::lookup_from_pool(name, sandbox_id) {
+                match Tap::lookup_from_pool(name, sandbox_id.clone()) {
                     Ok(tap) => {
                         taps.push(tap);
                         info!("Fast request tap success");
                         return Ok(taps);
                     }
+                    Err(e) if should_fallback_to_open_named(&e) => {
+                        info!(
+                            "Tap pool socket unavailable ({}), falling back to direct open for tap {}",
+                            e, name
+                        );
+                    }
                     Err(e) => {
-                        info!("Fast request tap failed {:?}, fall back to slow path", e)
+                        error!(
+                            "Tap pool handoff failed for sandbox_id={} tap={}: {}; refusing fallback to open_named",
+                            sandbox_id, name, e
+                        );
+                        return Err(Error::TapOpen(e));
                     }
                 }
             }
@@ -146,4 +163,116 @@ pub fn open_tap(
         taps.push(tap);
     }
     Ok(taps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::thread;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static SOCK_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn with_tap_serv_path<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("CUBE_TAP_SERV_PATH");
+        std::env::set_var("CUBE_TAP_SERV_PATH", path);
+        let out = f();
+        match old {
+            Some(v) => std::env::set_var("CUBE_TAP_SERV_PATH", v),
+            None => std::env::remove_var("CUBE_TAP_SERV_PATH"),
+        }
+        out
+    }
+
+    fn mock_provider(response: Option<&'static [u8]>) -> (PathBuf, thread::JoinHandle<()>) {
+        let seq = SOCK_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("cube-tap-ut-{}-{}.sock", std::process::id(), seq));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                if let Some(body) = response {
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+        (path, handle)
+    }
+
+    #[test]
+    fn open_tap_fails_closed_on_tap_pool_denied_or_empty_response() {
+        let cases: [(Option<&'static [u8]>, Option<&str>); 2] = [
+            (
+                Some(br#"{"errCode":"1002","errMsg":"Device cannot be found by current name"}"#),
+                Some("1002"),
+            ),
+            (None, None),
+        ];
+        for (response, expected_code) in cases {
+            let (path, handle) = mock_provider(response);
+            let mut host_mac: Option<MacAddr> = None;
+            let err = with_tap_serv_path(&path, || {
+                open_tap(
+                    Some("tap-ut"),
+                    None,
+                    None,
+                    &mut host_mac,
+                    None,
+                    1,
+                    None,
+                    Some("sb-1".to_string()),
+                )
+            })
+            .unwrap_err();
+            handle.join().unwrap();
+            let _ = std::fs::remove_file(&path);
+            match (err, expected_code) {
+                (Error::TapOpen(TapError::TapPoolDenied { err_code, .. }), Some(code)) => {
+                    assert_eq!(err_code, code)
+                }
+                (Error::TapOpen(TapError::TapPoolNoResponse { .. }), None) => {}
+                (other, _) => panic!("unexpected error: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn missing_tap_pool_socket_allows_direct_open_fallback() {
+        let path = std::env::temp_dir().join(format!(
+            "cube-tap-missing-{}-{}.sock",
+            std::process::id(),
+            SOCK_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let err = with_tap_serv_path(&path, || {
+            Tap::lookup_from_pool("tap-ut", "sb-1".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            should_fallback_to_open_named(&err),
+            "unexpected error: {err:?}"
+        );
+        let denied = TapError::TapPoolDenied {
+            if_name: "tap-ut".to_string(),
+            sandbox_id: "sb-1".to_string(),
+            err_code: "1002".to_string(),
+            err_msg: "denied".to_string(),
+        };
+        assert!(!should_fallback_to_open_named(&denied));
+        assert!(!should_fallback_to_open_named(
+            &TapError::TapPoolNoResponse {
+                if_name: "tap-ut".to_string(),
+                sandbox_id: "sb-1".to_string(),
+            }
+        ));
+    }
 }
