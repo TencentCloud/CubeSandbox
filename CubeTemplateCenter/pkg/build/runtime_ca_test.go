@@ -30,7 +30,7 @@ func TestRuntimeCABundleSurvivesBuildAndReuseCallbacks(t *testing.T) {
 	ctx := context.Background()
 	source := &image.PreparedSource{ConfigJSON: `{"Env":["USER_VALUE=kept"]}`}
 	err := reportArtifactBuilt(ctx, "job", &image.BuildResult{}, "artifact", "fingerprint", source,
-		reporter, cube_egress_ca.Result{BundlePath: "/bundle", Fingerprint: "ca"}, "", false, nil, "", nil, log.G(ctx))
+		reporter, cube_egress_ca.Result{BundlePath: "/bundle", CertPath: "/cert", Fingerprint: "ca"}, "", false, nil, "", nil, log.G(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,6 +44,9 @@ func TestRuntimeCABundleSurvivesBuildAndReuseCallbacks(t *testing.T) {
 	}
 	if cfg.CubeEgressCABundlePath != "/bundle" {
 		t.Fatal("build callback dropped bundle")
+	}
+	if cfg.CubeEgressCACertPath != "/cert" {
+		t.Fatal("build callback dropped standalone cert path")
 	}
 	err = reportExistingArtifact(ctx, "reuse", &models.RootfsArtifact{ArtifactID: "artifact", ImageConfigJSON: stored},
 		"fingerprint", source, reporter, []byte("ca"), "ca", false, nil, log.G(ctx))
@@ -60,7 +63,7 @@ func TestRuntimeCABundleSurvivesBuildAndReuseCallbacks(t *testing.T) {
 
 func TestRuntimeCABundleBuildReportMetadata(t *testing.T) {
 	for _, source := range []string{`{"Env":["A=1"],"custom":42}`, `{"config":{"Env":["A=1"]},"custom":42}`} {
-		payload, err := imageConfigWithCABundle(source, "/etc/pki/tls/certs/ca-bundle.crt")
+		payload, err := imageConfigWithCABundle(source, "/etc/pki/tls/certs/ca-bundle.crt", "/etc/cube/ca/cube-egress-ca.pem")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -78,13 +81,16 @@ func TestRuntimeCABundleBuildReportMetadata(t *testing.T) {
 		if cfg.CubeEgressCABundlePath != "/etc/pki/tls/certs/ca-bundle.crt" {
 			t.Fatalf("path lost: %+v", cfg)
 		}
+		if cfg.CubeEgressCACertPath != "/etc/cube/ca/cube-egress-ca.pem" {
+			t.Fatalf("cert path lost: %+v", cfg)
+		}
 		// A reuse report without a new bake must retain existing metadata.
-		reused, err := imageConfigWithCABundle(payload, "")
+		reused, err := imageConfigWithCABundle(payload, "", "")
 		if err != nil || reused != payload {
 			t.Fatalf("reuse changed metadata: %s %v", reused, err)
 		}
 	}
-	if _, err := imageConfigWithCABundle(`null`, "/bundle"); err == nil {
+	if _, err := imageConfigWithCABundle(`null`, "/bundle", ""); err == nil {
 		t.Fatal("accepted null image config")
 	}
 }

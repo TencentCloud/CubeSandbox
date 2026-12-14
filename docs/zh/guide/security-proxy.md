@@ -335,6 +335,45 @@ inject 的 `secret` 值在写入任何日志路径前都会被剥除。审计日
 PEM bundle 中包含相应根证书。只要 CA 烘焙仍开启，设置
 `with_cube_ca_env=false` 关闭运行时变量也不会禁用 bundle 创建。
 
+每次烘焙还会把 CubeEgress 根证书单独（不并入 bundle）写入镜像内的稳定路径
+`/etc/cube/ca/cube-egress-ca.pem`，并通过环境变量 `CUBE_EGRESS_CA_CERT` 暴露。
+单证书形式对单证书导入工具很关键：`certutil -A`（NSS）只导入 PEM 文件中的
+第一张证书并静默忽略其余，指向含多张证书的 bundle 会“看似成功”而实际无效。
+请导入 `$CUBE_EGRESS_CA_CERT`，不要导入 bundle。
+
+### Chromium、Playwright 与 Puppeteer（NSS 数据库）
+
+基于 Chromium 的浏览器——包括由 Playwright 或 Puppeteer 驱动的 headless
+Chromium，以及以 `--remote-debugging-port` 启动的 Chrome——既不读取上述
+bundle，也不读取任何运行时 CA 变量。在 Linux 上，它们从每用户的 NSS 数据库
+（`$HOME/.pki/nssdb`）读取本地添加的信任锚，而 CA 烘焙不会播种该数据库。
+请以运行浏览器的用户身份将根证书导入其中，然后重启浏览器：
+
+```bash
+DB="sql:$HOME/.pki/nssdb"
+[ -f "$HOME/.pki/nssdb/cert9.db" ] || certutil -d "$DB" -N --empty-password
+```
+
+```bash
+certutil -d "$DB" -A -t "C,," -n "CubeEgress Root CA" -i "$CUBE_EGRESS_CA_CERT"
+```
+
+之后，原先报 `net::ERR_CERT_AUTHORITY_INVALID` 的请求即可成功。注意以下陷阱：
+
+- `certutil -A` 只导入 PEM 文件中的第一张证书且静默无提示。请导入
+  `$CUBE_EGRESS_CA_CERT`（单张证书），不要导入 bundle。
+- NSS 数据库必须属于运行浏览器的用户。启动钩子通常以 root 运行，无法使用
+  `$HOME`；请从 `/etc/passwd` 解析浏览器用户的家目录，或为之后创建的用户
+  预先播种 `/etc/skel/.pki/nssdb`。
+- NSS 在浏览器启动时读取一次。导入后必须重启长驻的浏览器进程。
+- `certutil` 来自 `libnss3-tools`，镜像中通常没有；运行时安装需要 root 和
+  网络访问。
+- 若 `$HOME` 是模板快照之后才挂载的卷，构建期写入的 NSS 数据库会被该挂载
+  遮盖。此时应在容器启动时导入。
+
+`$CUBE_EGRESS_CA_CERT` 同样可供 Java `keytool`（`keytool -importcert`）使用，
+它同样不读取运行时 CA 变量。
+
 应用入口通过容器环境获取这些默认值，不依赖登录 shell 或 `/etc/profile`。
 SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 镜像显式 ENV 优先于自动默认值，模板 `--env` 又优先于镜像 ENV，显式空值也会

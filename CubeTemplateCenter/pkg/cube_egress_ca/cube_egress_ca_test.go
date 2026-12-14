@@ -73,6 +73,32 @@ func mustReadFile(t *testing.T, full string) string {
 	return string(b)
 }
 
+// assertStandaloneCert checks the bake planted exactly one CERTIFICATE
+// block, byte-identical to the canonical PEM, at the documented path.
+// Single-cert form is the contract single-cert importers (NSS certutil,
+// keytool) rely on.
+func assertStandaloneCert(t *testing.T, root string, wantPEM []byte) {
+	t.Helper()
+	full := filepath.Join(root, StandaloneCertPath)
+	got := mustReadFile(t, full)
+	if got != string(wantPEM) {
+		t.Fatalf("standalone cert content mismatch:\ngot=%q\nwant=%q", got, wantPEM)
+	}
+	rest := []byte(got)
+	blocks := 0
+	for {
+		block, next := pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		blocks++
+		rest = next
+	}
+	if blocks != 1 {
+		t.Fatalf("standalone cert contains %d PEM blocks, want exactly 1", blocks)
+	}
+}
+
 func TestBakeRejectsEmptyRootfs(t *testing.T) {
 	caPEM, _ := makeCA(t, "cube-egress-root")
 	if _, err := Bake("", caPEM); err == nil {
@@ -131,11 +157,15 @@ func TestBakeDebianStyle(t *testing.T) {
 		t.Fatalf("Bake err=%v", err)
 	}
 	if !res.Baked {
-		t.Fatal("Baked=false, want true (bundle + anchor both available)")
+		t.Fatal("Baked=false, want true (bundle + anchor + standalone cert available)")
 	}
-	if res.TargetsWritten != 2 {
-		t.Fatalf("TargetsWritten=%d, want 2 (bundle + anchor)", res.TargetsWritten)
+	if res.TargetsWritten != 3 {
+		t.Fatalf("TargetsWritten=%d, want 3 (bundle + anchor + standalone cert)", res.TargetsWritten)
 	}
+	if res.CertPath != "/"+StandaloneCertPath {
+		t.Fatalf("CertPath=%q, want %q", res.CertPath, "/"+StandaloneCertPath)
+	}
+	assertStandaloneCert(t, root, caPEM)
 
 	// Bundle file still contains the pre-existing entry AND our new CA.
 	bundle := mustReadFile(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"))
@@ -173,9 +203,13 @@ func TestBakeRHELStyle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Bake err=%v", err)
 	}
-	if !res.Baked || res.TargetsWritten != 2 {
-		t.Fatalf("res=%+v, want Baked=true TargetsWritten=2", res)
+	if !res.Baked || res.TargetsWritten != 3 {
+		t.Fatalf("res=%+v, want Baked=true TargetsWritten=3", res)
 	}
+	if res.CertPath != "/"+StandaloneCertPath {
+		t.Fatalf("CertPath=%q, want %q", res.CertPath, "/"+StandaloneCertPath)
+	}
+	assertStandaloneCert(t, root, caPEM)
 	bundle := mustReadFile(t, filepath.Join(root, "etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"))
 	if !strings.Contains(bundle, string(pre)) || !strings.Contains(bundle, string(caPEM)) {
 		t.Fatal("RHEL bundle missing pre-existing or new CA")
@@ -200,8 +234,8 @@ func TestBakeMultiFamily(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Bake err=%v", err)
 	}
-	if res.TargetsWritten != 5 {
-		t.Fatalf("TargetsWritten=%d, want 5 (3 bundles + 2 anchors)", res.TargetsWritten)
+	if res.TargetsWritten != 6 {
+		t.Fatalf("TargetsWritten=%d, want 6 (3 bundles + 2 anchors + standalone cert)", res.TargetsWritten)
 	}
 }
 
@@ -223,9 +257,13 @@ func TestBakeDistroless(t *testing.T) {
 	if !res.Seeded {
 		t.Fatal("Seeded=false; want true (image had no trust store)")
 	}
-	if res.TargetsWritten != 1 {
-		t.Fatalf("TargetsWritten=%d, want 1 (seeded bundle)", res.TargetsWritten)
+	if res.TargetsWritten != 2 {
+		t.Fatalf("TargetsWritten=%d, want 2 (seeded bundle + standalone cert)", res.TargetsWritten)
 	}
+	if res.CertPath != "/"+StandaloneCertPath {
+		t.Fatalf("CertPath=%q, want %q on seeded bake", res.CertPath, "/"+StandaloneCertPath)
+	}
+	assertStandaloneCert(t, root, caPEM)
 	// The seeded bundle exists at the canonical path and is exactly our CA.
 	seeded := mustReadFile(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"))
 	if seeded != string(caPEM) {
@@ -306,8 +344,8 @@ func TestBakeIdempotentDespiteWhitespace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Bake: %v", err)
 	}
-	if res.TargetsWritten != 0 {
-		t.Fatalf("TargetsWritten=%d; bake should have detected our CA already present despite whitespace", res.TargetsWritten)
+	if res.TargetsWritten != 1 {
+		t.Fatalf("TargetsWritten=%d; only the standalone cert should have been written (whitespace-tolerant bundle match)", res.TargetsWritten)
 	}
 	bundle := mustReadFile(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"))
 	if bundle != bundleContent {
@@ -403,4 +441,43 @@ func TestFingerprintOfIgnoresPEMWhitespace(t *testing.T) {
 	if fpA != fpB {
 		t.Fatalf("FingerprintOf differs on cosmetic re-encoding: %s vs %s", fpA, fpB)
 	}
+}
+
+// The standalone cert survives re-bakes unchanged and is replaced when the
+// CA rotates (same divergent-replacement rule as anchors).
+func TestBakeStandaloneCertIdempotentAndReplacesDivergent(t *testing.T) {
+	caPEM, _ := makeCA(t, "cube-egress-root")
+	root := t.TempDir()
+
+	res1, err := Bake(root, caPEM)
+	if err != nil {
+		t.Fatalf("first bake: %v", err)
+	}
+	if res1.CertPath != "/"+StandaloneCertPath {
+		t.Fatalf("CertPath=%q on first bake, want %q", res1.CertPath, "/"+StandaloneCertPath)
+	}
+	assertStandaloneCert(t, root, caPEM)
+
+	// Idempotent re-bake: nothing written, CertPath still reported.
+	res2, err := Bake(root, caPEM)
+	if err != nil {
+		t.Fatalf("second bake: %v", err)
+	}
+	if res2.TargetsWritten != 0 || res2.Baked {
+		t.Fatalf("re-bake not idempotent: res=%+v", res2)
+	}
+	if res2.CertPath != "/"+StandaloneCertPath {
+		t.Fatalf("CertPath=%q on idempotent re-bake, want %q", res2.CertPath, "/"+StandaloneCertPath)
+	}
+
+	// CA rotation: the divergent file is replaced, not left stale.
+	rotatedPEM, _ := makeCA(t, "cube-egress-root-rotated")
+	res3, err := Bake(root, rotatedPEM)
+	if err != nil {
+		t.Fatalf("rotated bake: %v", err)
+	}
+	if res3.TargetsWritten == 0 {
+		t.Fatal("rotated bake wrote nothing; divergent standalone cert not replaced")
+	}
+	assertStandaloneCert(t, root, rotatedPEM)
 }
