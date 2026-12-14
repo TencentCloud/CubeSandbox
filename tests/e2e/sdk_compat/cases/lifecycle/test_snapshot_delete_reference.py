@@ -184,6 +184,74 @@ def test_delete_referenced_snapshot_retires_new_use_but_keeps_runtime_alive(
             assert not cleanup_errors, cleanup_errors
 
 
+@pytest.mark.requires_capability(RUN_CODE)
+@pytest.mark.requires_code_interpreter
+@pytest.mark.sandbox_create_options(timeout=900)
+@pytest.mark.parametrize(
+    "release",
+    [pytest.param("destroy", marks=pytest.mark.slow), "rollback"],
+)
+def test_rollback_backing_survives_commit_and_delete(sdk_sandbox, sdk_e2e_config, release):
+    """Commit moves the incremental base to B, but the VM still reads A."""
+    snapshots = []
+    timeout = sdk_e2e_config.default_timeout
+
+    def run(code):
+        assert_code_ok(sdk_sandbox.run_code(code, timeout=sdk_e2e_config.run_code_timeout))
+
+    def retire(snapshot_id):
+        assert sdk_sandbox.delete_snapshot(snapshot_id) is not False
+        wait_until(
+            lambda: snapshot_id not in sdk_sandbox.list_snapshot_ids(),
+            timeout=timeout,
+            interval=0.5,
+            description=f"rollback snapshot {snapshot_id} to be logically retired",
+        )
+
+    try:
+        # Leave the bulk of the captured pages untouched until after deletion.
+        run("backing_pages = bytearray(b'A' * (8 << 20)); generation = 'A'")
+        base = sdk_sandbox.create_snapshot()
+        snapshots.append(base)
+        run("generation = 'uncaptured'")
+        assert sdk_sandbox.rollback(base)["snapshotID"] == base
+        run("assert generation == 'A'; generation = 'B'")
+        later = sdk_sandbox.create_snapshot()
+        snapshots.append(later)
+        run("generation = 'live'")
+
+        retire(base)
+        if release == "destroy":
+            # Span CubeMaster's five-minute snapshot reconciliation interval.
+            # The SDK has no API to trigger or observe individual passes.
+            deadline = time.monotonic() + 315
+            while (remaining := deadline - time.monotonic()) > 0:
+                time.sleep(min(30, remaining))
+                assert_command_ok(sdk_sandbox.run_command("true", timeout=sdk_e2e_config.command_timeout))
+
+        # A repeat DELETE returns not-found if the tombstone vanished early.
+        assert sdk_sandbox.delete_snapshot(base) is not False
+        run("assert generation == 'live' and backing_pages == b'A' * (8 << 20)")
+
+        if release == "rollback":
+            assert sdk_sandbox.rollback(later)["snapshotID"] == later
+            _wait_for_physical_cleanup(sdk_sandbox, base, timeout=timeout)
+            snapshots.remove(base)
+            retire(later)
+            run("assert generation == 'B' and backing_pages == b'A' * (8 << 20)")
+            assert sdk_sandbox.delete_snapshot(later) is not False
+    finally:
+        active_failure = sys.exc_info()[0] is not None
+        cleanup_errors = safe_kill(sdk_sandbox, sdk_e2e_config)
+        for snapshot_id in reversed(snapshots):
+            try:
+                _wait_for_physical_cleanup(sdk_sandbox, snapshot_id, timeout=timeout)
+            except Exception as exc:  # noqa: BLE001 - preserve the original failure
+                cleanup_errors.append(exc)
+        if not active_failure:
+            assert not cleanup_errors, cleanup_errors
+
+
 def test_delete_snapshot_by_name(sdk_sandbox, sdk_e2e_config):
     """A snapshot can be deleted by its name (E2B-compatible delete semantics)."""
     name = f"e2e-snap-{uuid.uuid4().hex[:8]}"

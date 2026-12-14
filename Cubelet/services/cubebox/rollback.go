@@ -269,6 +269,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 				s.cubeboxMgr.cubeboxManger,
 				cb,
 				rollbackTime,
+				req.GetSnapshotID(),
 			)
 		},
 		func() error {
@@ -330,7 +331,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		s.cubeboxMgr.cubeboxManger,
 		cb,
 		req.GetSnapshotID(),
-		time.Now().UTC(),
+		rsp.NewGen,
 	); err != nil {
 		stepLog.Warnf("rollback succeeded but guest metrics epoch remains pending or prepared: %v", err)
 	}

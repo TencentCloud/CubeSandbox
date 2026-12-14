@@ -552,9 +552,10 @@ func TestKeepLivePausePackage(t *testing.T) {
 func TestStripUserCubeMasterLabels(t *testing.T) {
 	t.Parallel()
 	got := stripUserCubeMasterLabels(map[string]string{
-		constants.MasterAnnotationPauseSnapshotID:          "snap-forged",
-		constants.MasterAnnotationPauseAbortedSnapshotID:   "snap-aborted",
-		constants.MasterAnnotationRuntimeRestoreSnapshotID: "snap-restore",
+		constants.MasterAnnotationPauseSnapshotID:           "snap-forged",
+		constants.MasterAnnotationPauseAbortedSnapshotID:    "snap-aborted",
+		constants.MasterAnnotationRuntimeRestoreSnapshotID:  "snap-restore",
+		constants.MasterAnnotationRuntimeRestoreSnapshotGen: "42",
 		"app": "ok",
 	})
 	if _, ok := got[constants.MasterAnnotationPauseSnapshotID]; ok {
@@ -565,6 +566,9 @@ func TestStripUserCubeMasterLabels(t *testing.T) {
 	}
 	if _, ok := got[constants.MasterAnnotationRuntimeRestoreSnapshotID]; ok {
 		t.Fatal("forged restore-base must be stripped from Create Labels")
+	}
+	if _, ok := got[constants.MasterAnnotationRuntimeRestoreSnapshotGen]; ok {
+		t.Fatal("forged restore generation must be stripped from Create Labels")
 	}
 	if got["app"] != "ok" {
 		t.Fatalf("ordinary labels must pass through, got %#v", got)

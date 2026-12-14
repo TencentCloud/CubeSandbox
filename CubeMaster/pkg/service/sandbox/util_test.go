@@ -326,6 +326,7 @@ func TestCheckAndGetAnnotationStripsPlatformPauseKeys(t *testing.T) {
 
 func TestStripUserCubeMasterLabelsDropsPauseKeys(t *testing.T) {
 	got := stripUserCubeMasterLabels(map[string]string{
+		constants.CubeAnnotationRuntimeRestoreSnapshotGen:        "42",
 		constants.CubeAnnotationPauseSnapshotID:                  "snap-forged-pause",
 		constants.CubeAnnotationLaunchMemorySnapshotID:           "tpl-forged",
 		constants.CubeAnnotationRuntimeRestoreSnapshotID:         "snap-forged-restore",
@@ -340,6 +341,9 @@ func TestStripUserCubeMasterLabelsDropsPauseKeys(t *testing.T) {
 	}
 	if _, ok := got[constants.CubeAnnotationRuntimeRestoreSnapshotID]; ok {
 		t.Fatal("forged restore-base must not reach Cubelet Labels")
+	}
+	if _, ok := got[constants.CubeAnnotationRuntimeRestoreSnapshotGen]; ok {
+		t.Fatal("forged restore generation must not reach Cubelet Labels")
 	}
 	if _, ok := got[constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt]; ok {
 		t.Fatal("forged restore-base timestamp must not reach Cubelet Labels")

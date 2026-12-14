@@ -1144,6 +1144,7 @@ func rejectUserCubeMasterAnnotation(key string) bool {
 		constants.CubeAnnotationPauseAbortedSnapshotID,
 		constants.CubeAnnotationLaunchMemorySnapshotID,
 		constants.CubeAnnotationRuntimeRestoreSnapshotID,
+		constants.CubeAnnotationRuntimeRestoreSnapshotGen,
 		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt,
 		constants.CubeAnnotationRuntimeCAEnv,
 		constants.CubeAnnotationCreateTimeEnvVars,
