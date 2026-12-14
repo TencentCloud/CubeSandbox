@@ -23,35 +23,34 @@ import (
 
 // Route ownership
 //
-// CubeProxy dials a sandbox at nodeIP:hostPort (cross-node) or at
-// SandboxIP:containerPort (same node). Cubelet hands those addresses out
-// again after a node reboot, after a node is replaced on the same IP, and to
-// new sandboxes while an earlier one is paused. A route left behind for the
-// earlier owner would then send its traffic to the new sandbox.
+// CubeProxy dials every sandbox at nodeIP:hostPort (both same-node and
+// cross-node). Cubelet hands those host ports out again after a node reboot,
+// after a node is replaced on the same IP, and to new sandboxes while an
+// earlier one is paused. A route left behind for the earlier owner would then
+// send its traffic to the new sandbox.
 //
-// Every route write therefore claims its addresses in owner indexes. Each
-// address is indexed twice on its node: under the route's HostID and under
+// Every route write therefore claims its host ports in owner indexes. Each
+// host port is indexed twice on its node: under the route's HostID and under
 // its HostIP. CubeProxy dials node_endpoint[HostID] and falls back to HostIP
-// when that node ID has no endpoint, so a stale route reaches an address
-// through either: the same node back on a new IP, or another node taking over
-// the old IP. A claim through either index evicts the old owner. The cost:
-// when a live node moves to a new IP and another live node takes over the old
-// one, a sandbox on the first node can be evicted by a claim on the second.
-// It answers 502 until its route is rewritten (pause and resume it, or
-// recreate it); it never reaches the wrong sandbox.
+// when that node ID has no endpoint, so a stale route reaches a port through
+// either: the same node back on a new IP, or another node taking over the old
+// IP. A claim through either index evicts the old owner. The cost: when a live
+// node moves to a new IP and another live node takes over the old one, a
+// sandbox on the first node can be evicted by a claim on the second. It answers
+// 502 until its route is rewritten (pause and resume it, or recreate it); it
+// never reaches the wrong sandbox.
 //
-// When an address is already owned by another sandbox whose route still
+// When a host port is already owned by another sandbox whose route still
 // points at it, that sandbox loses all of its dial fields (every
-// container-port mapping and SandboxIP). Its identity and access fields stay:
-// Resume inherits AllowPublicTraffic / TrafficAccessToken from them and
-// Delete locates the node through HostIP. CubeProxy answers 502 "The sandbox
-// was not found" for a route without dial fields.
+// container-port mapping, plus diagnostic SandboxIP). Its identity and access
+// fields stay: Resume inherits AllowPublicTraffic / TrafficAccessToken from
+// them and Delete locates the node through HostIP. CubeProxy answers 502 "The
+// sandbox was not found" for a route without dial fields.
 //
 // Each step is a single-key Redis operation so it works on Redis Cluster.
 
 const (
 	routeOwnerKindHostPort = "hostport"
-	routeOwnerKindVMIP     = "vmip"
 
 	routeFieldHostIP    = "HostIP"
 	routeFieldHostID    = "HostID"
@@ -111,7 +110,7 @@ type RouteEviction struct {
 	// NodeIP is the evicted sandbox's node IP, used to reach CubeProxy when
 	// no replica is registered.
 	NodeIP string
-	// Kind is "hostport" or "vmip"; Address is the host port or sandbox IP.
+	// Kind is "hostport"; Address is the host port.
 	Kind    string
 	Address string
 }
@@ -138,8 +137,8 @@ func routeNodeField(nodeKind string) string {
 }
 
 // buildRouteClaims lists the owner indexes a route on the node hostID /
-// hostIP occupies: every address once per non-empty node identity.
-func buildRouteClaims(sandboxID, hostID, hostIP, sandboxIP string, ports map[string]string) []routeClaim {
+// hostIP occupies: every host port once per non-empty node identity.
+func buildRouteClaims(sandboxID, hostID, hostIP string, ports map[string]string) []routeClaim {
 	sandboxID = strings.TrimSpace(sandboxID)
 	hostID = strings.TrimSpace(hostID)
 	hostIP = strings.TrimSpace(hostIP)
@@ -154,34 +153,25 @@ func buildRouteClaims(sandboxID, hostID, hostIP, sandboxIP string, ports map[str
 	if hostIP != "" {
 		nodes = append(nodes, nodeRef{rediskey.RouteOwnerNodeIP, hostIP})
 	}
-	claims := make([]routeClaim, 0, (len(ports)+1)*len(nodes))
-	add := func(kind, field, address, value string) {
-		for _, n := range nodes {
-			key := rediskey.SandboxRouteOwnerHostPort(n.kind, n.node, address)
-			if kind == routeOwnerKindVMIP {
-				key = rediskey.SandboxRouteOwnerVMIP(n.kind, n.node, address)
-			}
-			claims = append(claims, routeClaim{
-				key:      key,
-				value:    value,
-				kind:     kind,
-				nodeKind: n.kind,
-				node:     n.node,
-				field:    field,
-				address:  address,
-			})
-		}
-	}
+	claims := make([]routeClaim, 0, len(ports)*len(nodes))
 	for containerPort, hostPort := range ports {
 		containerPort = strings.TrimSpace(containerPort)
 		hostPort = strings.TrimSpace(hostPort)
 		if !containerPortFieldRE.MatchString(containerPort) || hostPort == "" {
 			continue
 		}
-		add(routeOwnerKindHostPort, containerPort, hostPort, sandboxID+"|"+containerPort)
-	}
-	if ip := strings.TrimSpace(sandboxIP); ip != "" {
-		add(routeOwnerKindVMIP, routeFieldSandboxIP, ip, sandboxID)
+		value := sandboxID + "|" + containerPort
+		for _, n := range nodes {
+			claims = append(claims, routeClaim{
+				key:      rediskey.SandboxRouteOwnerHostPort(n.kind, n.node, hostPort),
+				value:    value,
+				kind:     routeOwnerKindHostPort,
+				nodeKind: n.kind,
+				node:     n.node,
+				field:    containerPort,
+				address:  hostPort,
+			})
+		}
 	}
 	sort.Slice(claims, func(i, j int) bool { return claims[i].key < claims[j].key })
 	return claims
@@ -198,15 +188,12 @@ func routeClaimsFromHash(sandboxID string, fields map[string]string) []routeClai
 			ports[k] = v
 		}
 	}
-	return buildRouteClaims(sandboxID, fields[routeFieldHostID], fields[routeFieldHostIP], fields[routeFieldSandboxIP], ports)
+	return buildRouteClaims(sandboxID, fields[routeFieldHostID], fields[routeFieldHostIP], ports)
 }
 
 // parseRouteOwner returns the owning sandbox and the route field holding the
 // address from an owner index value.
-func parseRouteOwner(kind, value string) (owner, field string) {
-	if kind == routeOwnerKindVMIP {
-		return strings.TrimSpace(value), routeFieldSandboxIP
-	}
+func parseRouteOwner(value string) (owner, field string) {
 	owner, field, _ = strings.Cut(value, "|")
 	return strings.TrimSpace(owner), strings.TrimSpace(field)
 }
@@ -377,7 +364,7 @@ func ClaimSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap)
 		return nil, errors.New("sandbox proxy map requires a sandbox id")
 	}
 	sandboxID := proxyInfo.SandboxID
-	claims := buildRouteClaims(sandboxID, proxyInfo.HostID, proxyInfo.HostIP, proxyInfo.SandboxIP, proxyInfo.ContainerToHostPorts)
+	claims := buildRouteClaims(sandboxID, proxyInfo.HostID, proxyInfo.HostIP, proxyInfo.ContainerToHostPorts)
 	// The stored route's claims are the indexes to release after the write.
 	routeKey := rediskey.SandboxProxy(sandboxID)
 	oldFields, err := readRouteHash(routeKey)
@@ -396,7 +383,7 @@ func ClaimSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap)
 			return evictions, fmt.Errorf("read route owner %s: %w", claim.key, err)
 		}
 		if current != "" && current != claim.value {
-			owner, field := parseRouteOwner(claim.kind, current)
+			owner, field := parseRouteOwner(current)
 			if owner != "" && owner != sandboxID && field != "" && !evicted[owner] {
 				ev, err := evictRouteOwner(ctx, owner, field, sandboxID, claim)
 				if err != nil {

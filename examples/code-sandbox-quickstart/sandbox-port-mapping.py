@@ -8,16 +8,17 @@ no Host-header routing; CubeVS eBPF DNATs the traffic into B's MicroVM.
 
 Traffic path:
 
-    client ──► nodeIP:hostPort ── CubeVS from_world (node NIC ingress) DNAT ──► B
+    client ──► nodeIP:hostPort ── CubeVS DNAT (from_world / from_lo) ──► B
 
 How it works:
-    The port-mapping DNAT lives in the `from_world` TC program on the
-    primary NIC *ingress* (CubeNet/src/nodenic.bpf.c). When A and B are on
-    the same node, A's packets to nodeIP:hostPort are SNATed in `from_cube`
-    and looped back into the NIC ingress in software
-    (`bpf_redirect(..., BPF_F_INGRESS)`), where from_world DNATs them into
-    B's tap — no NIC/switch hairpinning required. Off-node clients reach
-    the same ingress path over the wire, so the mapping works cluster-wide.
+    The port-mapping DNAT lives in `CubeNet/src/nodenic.bpf.c`:
+    - `from_world` on the primary NIC *ingress* handles off-node callers over
+      the wire and same-node sandboxes (SNATed in `from_cube` and looped back
+      in software via `bpf_redirect(..., BPF_F_INGRESS)`, no switch hairpinning
+      required).
+    - `from_lo` on `lo` *egress* handles host-local processes on the target
+      node itself (skipping sources explicitly bound to 127.0.0.0/8), with
+      replies redirected by `from_cube` back into `lo` ingress.
 
 Exposed ports come from the TEMPLATE (`cubemastercli tpl create-from-image
 --expose-port ...`); cubemaster `cubelet_conf.enable_exposed_port` must be
@@ -26,10 +27,7 @@ true (shipped default), and CubeAPI must allow host-port endpoint lookup
 otherwise). The host port is discovered with the CubeSandbox SDK:
 
     endpoint = sandbox_b.get_exposed_port_endpoint(8080)
-    # "<hostIP>:<hostPort>", usable by off-node and in-sandbox callers
-    # (same-node callers are served by CubeVS hairpin). For a process running
-    # on the target node itself, use CubeProxy Host routing instead:
-    # host-local traffic does not traverse the from_world/hairpin DNAT path.
+    # "<hostIP>:<hostPort>", usable by off-node, in-sandbox, and host-local callers.
 
 Required env (see .env.example):
     CUBE_TEMPLATE_ID     template used for both sandboxes

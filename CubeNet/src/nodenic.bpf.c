@@ -56,7 +56,8 @@ static __always_inline void create_port_mapping_session(__be32 vm_ip, __u32 gen,
  * version-dependent inlining decisions.
  */
 static __always_inline int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3,
-					 struct tcphdr *l4, struct mvm_port *mvm_port)
+					 struct tcphdr *l4, struct mvm_port *mvm_port,
+					 __u32 origin_ifindex, __u64 rst_flags)
 {
 	__u32 old_daddr, new_daddr, tcp_csum_off;
 	struct mvm_meta *meta;
@@ -91,10 +92,18 @@ static __always_inline int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l
 		 * forwarded. Any other packet resets the peer and drops the
 		 * entry. port_mapping sessions have no ingress entry. */
 		if (!(l4->syn && !l4->ack)) {
-				update_metrics(vm_ip, skb->len, SANDBOX_METRIC_INGRESS,
-					      SANDBOX_METRIC_DROP);
+			update_metrics(vm_ip, skb->len, SANDBOX_METRIC_INGRESS,
+				      SANDBOX_METRIC_DROP);
+			/* Keep the stale entry intact when dropping a GSO skb:
+			 * tcp_send_reset_flags cannot safely shrink GSO skbs,
+			 * so deleting here would let the peer's non-GSO
+			 * retransmit miss and rebuild a fresh-generation
+			 * session, leaking old-connection data into the
+			 * rolled-back sandbox. */
+			if (skb->gso_segs)
+				return TC_ACT_SHOT;
 			bpf_map_delete_elem(&egress_sessions, &pkey);
-			return tcp_send_reset(skb, skb->ingress_ifindex, l3->saddr);
+			return tcp_send_reset_flags(skb, origin_ifindex, l3->saddr, rst_flags);
 		}
 		sess = NULL;
 	}
@@ -103,11 +112,11 @@ static __always_inline int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l
 		 * or a rebuilt aged one (non-SYN). */
 		if (l4->syn && !l4->ack)
 			create_port_mapping_session(vm_ip, gen, l3->saddr, l4->source, mvm_port,
-						    l3->daddr, l4->dest, skb->ingress_ifindex,
+						    l3->daddr, l4->dest, origin_ifindex,
 						    now, TCP_CONNTRACK_SYN_SENT);
 		else
 			create_port_mapping_session(vm_ip, gen, l3->saddr, l4->source, mvm_port,
-						    l3->daddr, l4->dest, skb->ingress_ifindex,
+						    l3->daddr, l4->dest, origin_ifindex,
 						    now, TCP_CONNTRACK_ESTABLISHED);
 	} else {
 		/* Port mapping conntrack orientation: the outside client is
@@ -581,10 +590,51 @@ static __always_inline int do_tcp_nat(struct __sk_buff *skb)
 		dport = l4->dest;
 		mvm_port = bpf_map_lookup_elem(&remote_port_mapping, &dport);
 		if (mvm_port)
-			return tcp_nat_proxy(skb, l2, l3, l4, mvm_port);
+			return tcp_nat_proxy(skb, l2, l3, l4, mvm_port, skb->ingress_ifindex, 0);
 	}
 
 	return tcp_nat_session(skb, l2, l3, l4);
+}
+
+/* This filter is attached to the egress path of lo. It intercepts host-local
+ * TCP traffic targeting nodeIP:hostPort and forwards mapped ports directly
+ * into the target sandbox TAP, bypassing loopback_xmit() while preserving
+ * CHECKSUM_PARTIAL. Non-matching traffic (including all 127.0.0.0/8 flows)
+ * returns TC_ACT_OK on the fast path without any map lookup.
+ */
+SEC("tc")
+int from_lo(struct __sk_buff *skb)
+{
+	struct mvm_port *mvm_port;
+	struct ethhdr *l2;
+	struct iphdr *l3;
+	struct tcphdr *l4;
+	__u16 dport;
+
+	if (skb->protocol != bpf_htons(ETH_P_IP))
+		return TC_ACT_OK;
+
+	if (pull_headers(skb, &l2, &l3) != TC_ACT_OK)
+		return TC_ACT_OK;
+
+	if (l3->protocol != IPPROTO_TCP || l3->daddr != nodenic_ip)
+		return TC_ACT_OK;
+
+	/* Skip host processes explicitly bound to 127.0.0.0/8: the guest would
+	 * treat a loopback source address as local and refuse to reply.
+	 */
+	if ((l3->saddr & bpf_htonl(0xff000000)) == bpf_htonl(0x7f000000))
+		return TC_ACT_OK;
+
+	if (!__pull_headers(skb, &l2, &l3, &l4))
+		return TC_ACT_OK;
+
+	dport = l4->dest;
+	mvm_port = bpf_map_lookup_elem(&remote_port_mapping, &dport);
+	if (!mvm_port)
+		return TC_ACT_OK;
+
+	return tcp_nat_proxy(skb, l2, l3, l4, mvm_port, LO_IFINDEX, BPF_F_INGRESS);
 }
 
 /* This filter is shared by the primary NIC ingress and cube-router egress.

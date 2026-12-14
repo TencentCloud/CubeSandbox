@@ -84,7 +84,7 @@ func TestIdleCandidateAuthorizationRoundTrip(t *testing.T) {
 	})
 	c := sandbox.IdleCandidate{SandboxID: "s", PolicyID: "policy", NodeID: "n"}
 	route := rediskey.SandboxProxy(c.SandboxID)
-	r.HSet(route, "HostID", "n", "HostIP", "192.0.2.10", "SandboxIP", "192.0.2.11")
+	r.HSet(route, "HostID", "n", "HostIP", "192.0.2.10", "49983", "20001")
 	r.HSet(rediskey.NodeEndpoint(), "n", "127.0.0.1")
 	stale := c
 	stale.PolicyID = "old"
@@ -102,7 +102,7 @@ func TestIdleCandidateAuthorizationRoundTrip(t *testing.T) {
 	// removed, even if Master cannot finish its metadata cleanup.
 	c.SandboxID = "cleanup-error"
 	route = rediskey.SandboxProxy(c.SandboxID)
-	r.HSet(route, "HostID", "n", "SandboxIP", "192.0.2.12")
+	r.HSet(route, "HostID", "n", "49983", "20002")
 	sandbox.RegisterAfterDestroySandboxSuccessHook(func(_ context.Context, id string) error {
 		if id == c.SandboxID {
 			return errors.New("policy cleanup failed")
@@ -127,7 +127,7 @@ func TestIdleCandidatePauseBranchAndExitedDefer(t *testing.T) {
 	t.Cleanup(func() { sandbox.SetTimeoutProvider(nil) })
 
 	route := rediskey.SandboxProxy("sb-pause")
-	r.HSet(route, "HostID", "n", "HostIP", "192.0.2.10", "SandboxIP", "192.0.2.11")
+	r.HSet(route, "HostID", "n", "HostIP", "192.0.2.10", "49983", "20001")
 	r.HSet(rediskey.NodeEndpoint(), "n", "127.0.0.1")
 
 	pauseCalls := 0
@@ -187,7 +187,7 @@ func TestIdleWakeTrafficHeaders(t *testing.T) {
 	t.Cleanup(func() { pausesnap.Init(nil) })
 	// The concurrent-resume path returns OK for an already dialable route,
 	// but still has to verify traffic access before it can acknowledge it.
-	r.HSet(rediskey.SandboxProxy("s"), "HostID", "n", "SandboxIP", "192.0.2.10", "AllowPublicTraffic", "false", "TrafficAccessToken", "traffic")
+	r.HSet(rediskey.SandboxProxy("s"), "HostID", "n", "49983", "20001", "AllowPublicTraffic", "false", "TrafficAccessToken", "traffic")
 	e := gin.New()
 	RegisterInternalSandboxStatusRoutes(e.Group(""))
 	for _, tc := range []struct {
@@ -272,9 +272,10 @@ func TestIdleWakeTrafficHeaders(t *testing.T) {
 		// Simulate target already running the interrupted attempt with route ready on retry.
 		p.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
 			return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
-				Id:         sbID,
-				Labels:     map[string]string{"cube.master.resume.request_id": "req-wake-1", "cube.cubelet.sandbox_ip": "10.30.0.99"},
-				Containers: []*cubebox.Container{{Id: sbID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
+				Id:           sbID,
+				Labels:       map[string]string{"cube.master.resume.request_id": "req-wake-1"},
+				PortMappings: []*cubebox.PortMapping{{ContainerPort: 49983, HostPort: 20001}},
+				Containers:   []*cubebox.Container{{Id: sbID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
 			}}}, nil
 		})
 		p.ApplyFunc(cubeproxy.InvalidateBackendCache, func(context.Context, string, string) error { return nil })

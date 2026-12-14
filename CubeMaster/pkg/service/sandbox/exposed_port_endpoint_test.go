@@ -12,7 +12,7 @@ import (
 )
 
 func TestResolveExposedPortEndpoint(t *testing.T) {
-	t.Run("same host uses tap ip", func(t *testing.T) {
+	t.Run("always resolves host port", func(t *testing.T) {
 		proxyMap := &proxytypes.SandboxProxyMap{
 			HostIP:    "10.0.0.1",
 			SandboxIP: "192.168.0.2",
@@ -21,25 +21,25 @@ func TestResolveExposedPortEndpoint(t *testing.T) {
 			},
 		}
 
-		endpoint, err := ResolveExposedPortEndpoint("10.0.0.1", proxyMap, 8080)
+		endpoint, err := ResolveExposedPortEndpoint(proxyMap, 8080)
 		if !assert.NoError(t, err) {
 			return
 		}
-		assert.Equal(t, ExposedPortModeTapIP, endpoint.Mode)
-		assert.Equal(t, "192.168.0.2:8080", endpoint.Address)
-		assert.Equal(t, int32(0), endpoint.HostPort)
+		assert.Equal(t, ExposedPortModeHostPort, endpoint.Mode)
+		assert.Equal(t, "10.0.0.1:32000", endpoint.Address)
+		assert.Equal(t, "10.0.0.1", endpoint.HostIP)
+		assert.Equal(t, int32(32000), endpoint.HostPort)
 	})
 
-	t.Run("different host uses host port", func(t *testing.T) {
+	t.Run("succeeds without sandbox ip", func(t *testing.T) {
 		proxyMap := &proxytypes.SandboxProxyMap{
-			HostIP:    "10.0.0.1",
-			SandboxIP: "192.168.0.2",
+			HostIP: "10.0.0.1",
 			ContainerToHostPorts: map[string]string{
 				"8080": "32000",
 			},
 		}
 
-		endpoint, err := ResolveExposedPortEndpoint("10.0.0.2", proxyMap, 8080)
+		endpoint, err := ResolveExposedPortEndpoint(proxyMap, 8080)
 		if !assert.NoError(t, err) {
 			return
 		}
@@ -48,47 +48,13 @@ func TestResolveExposedPortEndpoint(t *testing.T) {
 		assert.Equal(t, int32(32000), endpoint.HostPort)
 	})
 
-	t.Run("empty caller host falls back to host port", func(t *testing.T) {
-		proxyMap := &proxytypes.SandboxProxyMap{
-			HostIP: "10.0.0.1",
-			ContainerToHostPorts: map[string]string{
-				"8080": "32000",
-			},
-		}
-
-		endpoint, err := ResolveExposedPortEndpoint("", proxyMap, 8080)
-		if !assert.NoError(t, err) {
-			return
-		}
-		assert.Equal(t, ExposedPortModeHostPort, endpoint.Mode)
-		assert.Equal(t, "10.0.0.1:32000", endpoint.Address)
-	})
-
-	t.Run("same host without sandbox ip fails", func(t *testing.T) {
-		proxyMap := &proxytypes.SandboxProxyMap{
-			HostIP: "10.0.0.1",
-			ContainerToHostPorts: map[string]string{
-				"8080": "32000",
-			},
-		}
-
-		_, err := ResolveExposedPortEndpoint("10.0.0.1", proxyMap, 8080)
-		if !assert.Error(t, err) {
-			return
-		}
-		assert.Contains(t, err.Error(), "sandbox ip is empty")
-		assert.Contains(t, err.Error(), "container port 8080", "CubeAPI maps only port errors to 404")
-	})
-
 	t.Run("route without dial fields has no endpoint", func(t *testing.T) {
 		// A paused or displaced sandbox keeps only identity fields.
 		proxyMap := &proxytypes.SandboxProxyMap{HostIP: "10.0.0.1"}
 
-		for _, caller := range []string{"", "10.0.0.1", "10.0.0.2"} {
-			_, err := ResolveExposedPortEndpoint(caller, proxyMap, 8080)
-			if assert.Error(t, err, "caller=%q", caller) {
-				assert.Contains(t, err.Error(), "container port 8080 has no endpoint", "caller=%q", caller)
-			}
+		_, err := ResolveExposedPortEndpoint(proxyMap, 8080)
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "container port 8080 has no endpoint")
 		}
 	})
 
@@ -96,9 +62,12 @@ func TestResolveExposedPortEndpoint(t *testing.T) {
 		proxyMap := &proxytypes.SandboxProxyMap{
 			HostIP:    "10.0.0.1",
 			SandboxIP: "192.168.0.2",
+			ContainerToHostPorts: map[string]string{
+				"49983": "32001",
+			},
 		}
 
-		_, err := ResolveExposedPortEndpoint("10.0.0.2", proxyMap, 8080)
+		_, err := ResolveExposedPortEndpoint(proxyMap, 8080)
 		if !assert.Error(t, err) {
 			return
 		}

@@ -296,13 +296,12 @@ func decorateSandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq, rsp 
 	if req.ContainerPort == 0 {
 		return nil
 	}
-	endpoint, err := ResolveExposedPortEndpoint(constants.GetHostIP(ctx), proxyMap, req.ContainerPort)
+	endpoint, err := ResolveExposedPortEndpoint(proxyMap, req.ContainerPort)
 	if err != nil {
 		return err
 	}
 	for _, item := range rsp.Data {
 		item.HostIP = endpoint.HostIP
-		item.SandboxIP = endpoint.SandboxIP
 		item.RequestedContainerPort = endpoint.ContainerPort
 		item.ExposedPortEndpoint = endpoint.Address
 		item.ExposedPortMode = endpoint.Mode

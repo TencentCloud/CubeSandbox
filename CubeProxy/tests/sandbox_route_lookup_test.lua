@@ -19,7 +19,6 @@ ngx = {
     var = {
         timeout_min = "500",
         timeout_max = "700",
-        cube_proxy_host_ip = "10.0.0.1",
         server_addr = "10.0.0.1",
         http_x_cube_request_id = "test-request",
     },
@@ -51,8 +50,8 @@ package.loaded["redis_iresty"] = {
                 if sandbox_id == "other-host" then
                     return {
                         "HostIP", "10.0.0.2",
-                        "SandboxIP", "192.168.0.30",
                         "AllowPublicTraffic", "true",
+                        "8080", "28080",
                     }, nil
                 end
                 if sandbox_id == "stripped-local" then
@@ -67,7 +66,7 @@ package.loaded["redis_iresty"] = {
                         "AllowPublicTraffic", "true",
                     }, nil
                 end
-                if sandbox_id == "legacy-local" then
+                if sandbox_id == "same-host-mapped" then
                     return {
                         "HostIP", "10.0.0.1",
                         "AllowPublicTraffic", "true",
@@ -76,8 +75,8 @@ package.loaded["redis_iresty"] = {
                 end
                 if sandbox_id == "missing-hostip" then
                     return {
-                        "SandboxIP", "192.168.0.40",
                         "AllowPublicTraffic", "true",
+                        "3000", "23000",
                     }, nil
                 end
                 if sandbox_id == "mixed-remote" then
@@ -103,12 +102,10 @@ package.loaded["redis_iresty"] = {
                     end
                     return {}, nil
                 end
-                local sandbox_ip = sandbox_id == "recreated"
-                    and "192.168.0.20" or "192.168.0.10"
                 return {
                     "HostIP", "10.0.0.1",
-                    "SandboxIP", sandbox_ip,
                     "AllowPublicTraffic", "true",
+                    "3000", "23000",
                 }, nil
             end,
         }
@@ -167,17 +164,17 @@ expect_exit(502,
     end)
 
 -- "Stripped" is a property of the whole route, not of the requested port. A
--- route without SandboxIP that still maps another port is answerable
--- cross-node, so an unmapped port there is "port is not open", not "gone".
+-- route that still maps another port is running, so an unmapped port there is
+-- "port is not open", not "gone".
 expect_exit(502,
     '{"sandboxId":"mixed-remote","message":"The sandbox is running but port is not open","port":4000,"code":502}',
     function()
         backend.resolve_backend("mixed-remote", "4000")
     end)
 
--- Pause and displacement strip SandboxIP and every port mapping together. Such
--- a route no longer has an address, so it answers like a missing route on both
--- the same-host and the cross-node path.
+-- Pause and displacement strip every port mapping. Such a route no longer has
+-- an address, so it answers like a missing route on both same-host and
+-- cross-node paths.
 expect_exit(502,
     '{"sandboxId":"stripped-local","message":"The sandbox was not found","code":502}',
     function()
@@ -191,11 +188,15 @@ expect_exit(502,
         backend.resolve_backend("stripped-remote", "3000")
     end)
 
--- A legacy same-host route that still has a port mapping but no SandboxIP keeps
--- answering 404: it is malformed, not a stripped route.
-expect_exit(404, '{"error":"not found"}', function()
-    backend.resolve_backend("legacy-local", "3000")
-end)
+-- A same-host route uses HostIP:mapped_port just like a cross-node route, and
+-- unexposed ports consistently return "port is not open" even on the same host.
+local h, p = backend.resolve_backend("same-host-mapped", "3000")
+assert(h == "10.0.0.1" and p == "23000", "same-host route must dial HostIP:mapped_port")
+expect_exit(502,
+    '{"sandboxId":"same-host-mapped","message":"The sandbox is running but port is not open","port":4000,"code":502}',
+    function()
+        backend.resolve_backend("same-host-mapped", "4000")
+    end)
 
 -- A route without HostIP is malformed, not a lifecycle state.
 expect_exit(404, '{"error":"not found"}', function()

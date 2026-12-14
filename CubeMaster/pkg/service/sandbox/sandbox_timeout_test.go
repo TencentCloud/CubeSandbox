@@ -53,7 +53,7 @@ func TestConnectMinimumUsesNodeRemaining(t *testing.T) {
 	patch := gomonkey.ApplyFuncReturn(wrapredis.GetRedis, pool)
 	t.Cleanup(patch.Reset)
 	seedCache(t, id, "127.0.0.1")
-	r.HSet(rediskey.SandboxProxy(id), "HostID", "node", "SandboxIP", "192.0.2.1")
+	r.HSet(rediskey.SandboxProxy(id), "HostID", "node", "49983", "20001")
 	r.HSet(rediskey.NodeEndpoint(), "node", "127.0.0.1")
 	for _, tc := range []struct {
 		name         string
@@ -211,11 +211,11 @@ func TestNodeIdlePoliciesUpgradesLegacyRunningSandbox(t *testing.T) {
 	patches.ApplyFunc(localcache.ReadPublishedRoute, func(id string) (map[string]string, error) {
 		switch id {
 		case "sb-new", "sb-legacy", "sb-missing", "sb-contended":
-			return map[string]string{"HostID": "node-1", "SandboxIP": "10.0.0.5"}, nil
+			return map[string]string{"HostID": "node-1", "49983": "20001"}, nil
 		case "sb-paused":
 			return map[string]string{"HostID": "node-1"}, nil // no dial fields
 		case "sb-foreign":
-			return map[string]string{"HostID": "node-2", "SandboxIP": "10.0.0.6"}, nil
+			return map[string]string{"HostID": "node-2", "49983": "20002"}, nil
 		default:
 			return map[string]string{}, nil
 		}

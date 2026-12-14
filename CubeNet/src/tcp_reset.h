@@ -93,8 +93,8 @@ static __always_inline int rewrite_l3_tot_len(struct __sk_buff *skb,
 				   sizeof(new_tot_len), 0);
 }
 
-/* tcp_send_reset builds a TCP RST from the triggering packet and redirects it
- * out out_ifindex.
+/* tcp_send_reset_flags builds a TCP RST from the triggering packet and
+ * redirects it via bpf_redirect(out_ifindex, redirect_flags).
  *
  * The reply mirrors the trigger except for its destination: new_saddr is the
  * address the sender talked to (the trigger's destination), ports and MACs are
@@ -108,10 +108,12 @@ static __always_inline int rewrite_l3_tot_len(struct __sk_buff *skb,
  * localgw) pass the trigger's source (l3->saddr, i.e. back to the sender);
  * guest-facing paths (mvmtap) pass mvm_inner_ip, because from_cube rewrites the
  * source to the sandbox's real IP before the reset, so the trigger's source is
- * no longer the guest's TAP-side address.
+ * no longer the guest's TAP-side address. Callers on TC egress (e.g. from_lo)
+ * pass redirect_flags = BPF_F_INGRESS so the RST is delivered back into the
+ * local stack; MACs on lo are already all-zero, so swapping preserves them.
  */
-static __always_inline int tcp_send_reset(struct __sk_buff *skb, __u32 out_ifindex,
-					  __be32 new_daddr)
+static __always_inline int tcp_send_reset_flags(struct __sk_buff *skb, __u32 out_ifindex,
+						__be32 new_daddr, __u64 redirect_flags)
 {
 	struct tcphdr new_tcp = {};
 	union macaddr old_smac, old_dmac;
@@ -211,7 +213,13 @@ static __always_inline int tcp_send_reset(struct __sk_buff *skb, __u32 out_ifind
 	if (err)
 		return TC_ACT_SHOT;
 
-	return bpf_redirect(out_ifindex, 0);
+	return bpf_redirect(out_ifindex, redirect_flags);
+}
+
+static __always_inline int tcp_send_reset(struct __sk_buff *skb, __u32 out_ifindex,
+					  __be32 new_daddr)
+{
+	return tcp_send_reset_flags(skb, out_ifindex, new_daddr, 0);
 }
 
 #endif /* __TCP_RESET_H */

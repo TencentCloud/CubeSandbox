@@ -61,7 +61,7 @@ func stubResumeReplay(t *testing.T, db *gorm.DB, sandboxID, recordNodeID string,
 	p.ApplyFunc(cubeproxy.InvalidateBackendCache, func(context.Context, string, string) error { return nil })
 	p.ApplyFunc(pausesnap.DropPausedTombstone, func(context.Context, string, string, string) error { return nil })
 	deleteCalls = new(int)
-	p.ApplyFuncReturn(localcache.ReadPublishedRoute, map[string]string{"HostID": "node-b", "SandboxIP": "192.0.2.1"}, nil)
+	p.ApplyFuncReturn(localcache.ReadPublishedRoute, map[string]string{"HostID": "node-b", "49983": "20001"}, nil)
 	p.ApplyFuncReturn(pausesnap.BeginResume, "reserved", nil)
 	p.ApplyFunc(pausesnap.FinishResume, func(_ context.Context, id, snap, marker string) error {
 		require.Equal(t, sandboxID, id)

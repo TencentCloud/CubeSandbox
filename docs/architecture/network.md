@@ -16,14 +16,15 @@ Traditional container networking stacks (Linux Bridge, OVS, iptables-based NAT) 
 - **Kernel-space policy enforcement** -- Network policies are evaluated in eBPF before a packet ever reaches userspace, keeping CPU overhead minimal.
 - **Scalable NAT** -- SNAT port allocation uses a lock-protected pool with collision-resistant insertion, avoiding the iptables rule explosion that plagues large deployments.
 
-### 1.2 The Three BPF Programs
+### 1.2 The BPF Programs
 
-CubeVS attaches one BPF program to each of the three network boundaries a packet can cross on a host:
+CubeVS attaches four cooperating BPF programs (across three ELF objects) to the network boundaries a packet can cross on a host:
 
 | Program | File | Attach Point | Direction | Role |
 |---------|------|-------------|-----------|------|
 | `from_cube` | `mvmtap.bpf.c` | TC ingress on each TAP device | Sandbox --> Host | Policy check, DNS inspection, SNAT, session creation, ARP proxy |
-| `from_world` | `nodenic.bpf.c` | TC ingress on host NIC | External --> Host | Reverse NAT, port-mapping proxy |
+| `from_world` | `nodenic.bpf.c` | TC ingress on host NIC (and cube-router egress) | External --> Host | Reverse NAT, port-mapping proxy |
+| `from_lo` | `nodenic.bpf.c` | TC egress on `lo` | Host-local --> Sandbox | Host-local `nodeIP:hostPort` port-mapping DNAT (skips `127.0.0.0/8` sources) |
 | `from_envoy` | `localgw.bpf.c` | TC egress on cube-dev | Host --> Sandbox | Handle host-side traffic to sandboxes: transparent-proxy replies (CubeEgress) and host-originated probes |
 
 ### 1.3 The Go Control Plane
@@ -250,11 +251,10 @@ Two BPF maps support port mapping:
 
 ### 7.2 Inbound Flow
 
-1. An external client sends a packet to `node_ip:host_port`.
-2. `from_world` looks up `remote_port_mapping[host_port]`.
-3. On a match, the filter rewrites the destination to `169.254.68.6:sandbox_listen_port` and redirects to the TAP device.
-
-This path does not create entries in the session tables, which keeps the maps lean for long-lived service connections.
+1. An external client sends a packet to `node_ip:host_port` (entering `from_world` on the primary NIC ingress), or a host-local process sends a packet to `node_ip:host_port` (entering `from_lo` on `lo` egress).
+2. `from_world` / `from_lo` looks up `remote_port_mapping[host_port]`.
+3. On a match, `tcp_nat_proxy()` records a `PORT_MAPPING_PACKET` session in `egress_sessions` (recording the sandbox generation for rollback protection and `node_ifindex = LO_IFINDEX` for `lo`-originated flows), rewrites the destination to `169.254.68.6:sandbox_listen_port`, and redirects to the TAP device.
+4. Replies from the sandbox hit `local_port_mapping` in `from_cube`: if `sess->node_ifindex == LO_IFINDEX`, `from_cube` zeroes the L2 MACs and redirects into `lo` ingress (`BPF_F_INGRESS`); otherwise it routes to the primary NIC (ingress for same-host hairpin, egress for off-node clients).
 
 ### 7.3 Management
 
@@ -272,12 +272,12 @@ To prevent collisions between subsystems, the host's usable port space is partit
 
 Cubelet's embedded network runtime allocates host ports for sandbox port mappings only from `20000`--`29999`. The product create path exposes container ports via `exposedPorts` and always requests automatic host-port allocation (`HostPort=0`); users cannot choose a specific host port. The runtime then assigns a free port from this managed range and returns the mapping in the create response.
 
-### 7.5 Same-Host Access (Hairpin)
+### 7.5 Same-Host Access (Host-Local & Hairpin)
 
-The port-mapping DNAT lives only on the host's primary NIC ingress (`from_world` consults `remote_port_mapping` only for packets arriving from the primary NIC), so it naturally covers clients outside the host. Sandboxes on the same host have two paths to reach each other:
+All callers — off-node clients, same-node sandboxes, and host-local processes (including same-node CubeProxy) — dial the same `nodeIP:hostPort` endpoint:
 
-- **Recommended: direct connection.** A same-host caller uses `peerSandboxIP:containerPort`, delivered straight through `from_envoy` on cube-dev egress. Both CubeProxy and CubeMaster's port-mapping endpoint APIs special-case same-host callers this way.
-- **Hairpin: same-host access to `nodeIP:hostPort`.** For clients that cannot (or do not want to) distinguish same-host from cross-host peers, the data plane in `from_cube` recognizes TCP packets destined to `nodenic_ip` whose `remote_port_mapping[dport]` lookup hits, SNATs them through the normal egress flow (source rewritten to `snat_ip:ephemeralPort`, still subject to the `classify_egress_flow` policy check), then loops them back into the primary NIC ingress (`BPF_F_INGRESS`) where `from_world` applies the DNAT. Replies are disambiguated in `from_cube`'s `local_port_mapping` fast path by whether the peer address is one of this node's own SNAT addresses (`nodenic_ip` or an address in `snat_iplist`): same-host replies loop back into the primary NIC ingress for `tcp_nat_session` reverse NAT, while external replies egress the wire as before. The whole path does not rely on switch hairpinning.
+- **Host-local callers (`from_lo` on `lo` egress).** A host process dialing `nodeIP:hostPort` routes via `lo`. `from_lo` intercepts TCP packets targeting `nodenic_ip` (skipping `127.0.0.0/8` sources so the guest never sees a loopback peer address), looks up `remote_port_mapping[dport]`, creates a `port_mapping` session with `node_ifindex = LO_IFINDEX (1)`, and DNATs directly to the target TAP. On the return path, `from_cube` sees `sess->node_ifindex == LO_IFINDEX`, zeroes both L2 MACs, and redirects into `lo` ingress (`BPF_F_INGRESS`). Because `dev_forward_skb()` scrubs `skb_dst`, `cubevs.Init()` enables `net.ipv4.conf.lo.accept_local = 1` before attaching `from_lo` so replies and rollback RSTs pass `__fib_validate_source()`.
+- **Same-node sandboxes (hairpin).** The data plane in `from_cube` recognizes TCP packets destined to `nodenic_ip` whose `remote_port_mapping[dport]` lookup hits, SNATs them through the normal egress flow (source rewritten to `snat_ip:ephemeralPort`, still subject to the `classify_egress_flow` policy check), then loops them back into the primary NIC ingress (`BPF_F_INGRESS`) where `from_world` applies the DNAT. Replies are disambiguated in `from_cube`'s `local_port_mapping` fast path by whether the peer address is one of this node's own SNAT addresses (`nodenic_ip` or an address in `snat_iplist`): same-host replies loop back into the primary NIC ingress for `tcp_nat_session` reverse NAT, while external replies egress the wire as before. The whole path does not rely on switch hairpinning.
 
 Caveats when using hairpin:
 
@@ -305,7 +305,7 @@ Each sandbox gets a dedicated TAP device that serves as its sole network interfa
 
 ## 9. Initialization
 
-`cubevs.Init()` is called once when Cubelet's embedded network runtime starts (during network plugin / `NetworkController` startup). It loads and pins the three BPF programs and their maps under `/sys/fs/bpf/`, injecting host-specific values (sandbox IP and gateway IP, cube-dev interface index/IP/MAC, host NIC interface index/IP/MAC, next-hop gateway MAC) into the BPF bytecode before load. It then attaches the shared TC filters: `from_envoy` to cube-dev's egress, and `from_world` to the host NIC's ingress. Per-TAP `from_cube` filters are attached later, one at a time, as sandboxes are created (§8).
+`cubevs.Init()` is called once when Cubelet's embedded network runtime starts (during network plugin / `NetworkController` startup). It loads and pins the BPF programs (`from_envoy`, `from_cube`, `from_world`, `from_lo`) and their maps under `/sys/fs/bpf/`, injecting host-specific values (sandbox IP and gateway IP, cube-dev interface index/IP/MAC, host NIC interface index/IP/MAC, next-hop gateway MAC) into the BPF bytecode before load. It then enables `/proc/sys/net/ipv4/conf/lo/accept_local = 1` and attaches the shared TC filters: `from_envoy` to cube-dev's egress, `from_world` to the host NIC's ingress (and cube-router's egress when enabled), and `from_lo` to `lo`'s egress. Per-TAP `from_cube` filters are attached later, one at a time, as sandboxes are created (§8).
 
 ---
 
@@ -326,6 +326,7 @@ graph TB
     subgraph "Host"
         EG["CubeEgress proxy /<br/>Host probes"]
         CD["cube-dev<br/>(from_envoy)"]
+        LO["lo<br/>(from_lo)"]
         NIC["Host NIC<br/>(from_world)"]
     end
 
@@ -343,6 +344,8 @@ graph TB
 
     EG --> CD
     CD --> T1 & T2 & T3
+    LO -->|Host-local DNAT| T1 & T2 & T3
+    T1 & T2 & T3 -->|lo ingress reply| LO
     T1 --> S1
     T2 --> S2
     T3 --> S3

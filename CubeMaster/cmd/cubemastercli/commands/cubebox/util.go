@@ -343,9 +343,6 @@ func doHttpReqWithContentType(c *cli.Context, url, method, requestID string, bod
 	if contentType != "" {
 		httpReq.Header.Set("Content-Type", contentType)
 	}
-	if callerHostIP := c.String("callerhostip"); callerHostIP != "" {
-		httpReq.Header.Set(constants.CallerHostIP, callerHostIP)
-	}
 	resp, err := http.DefaultClient.Do(httpReq)
 	if err != nil {
 		return err

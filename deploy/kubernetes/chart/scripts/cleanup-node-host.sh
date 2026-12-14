@@ -119,6 +119,11 @@ if command -v tc >/dev/null 2>&1 && [[ "${CUBE_NETWORK_DEVICE}" =~ ^[[:alnum:]_.
     run "tc filter del dev '${CUBE_NETWORK_DEVICE}' ingress protocol all pref 1 handle 1 bpf"
   fi
 fi
+if command -v tc >/dev/null 2>&1; then
+  if tc filter show dev lo egress pref 1 2>/dev/null | grep -q 'handle 0x1 from_lo direct-action'; then
+    run "tc filter del dev lo egress protocol all pref 1 handle 1 bpf"
+  fi
+fi
 
 for tool in iptables iptables-legacy; do
   command -v "${tool}" >/dev/null 2>&1 || continue
@@ -133,7 +138,7 @@ for tool in iptables iptables-legacy; do
   done
 done
 
-for pin in from_world from_cube from_envoy mvmip_to_ifindex ifindex_to_mvmmeta \
+for pin in from_world from_lo from_cube from_envoy mvmip_to_ifindex ifindex_to_mvmmeta \
   remote_port_mapping local_port_mapping egress_sessions ingress_sessions snat_iplist direct_neigh \
   allow_out allow_out_v2 allow_out_v3 deny_out dns_allow dns_allow_v2 dns_query_track dns_query_scratch \
   dns_query_state dns_response_state sandbox_metrics dns_tail_calls dns_track_rl dns_events \

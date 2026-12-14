@@ -618,7 +618,6 @@ describe("Sandbox instance operations", () => {
           endpoint: "9.135.152.214:20006",
           hostIP: "9.135.152.214",
           hostPort: 20006,
-          sandboxIP: "192.168.0.20",
         },
       };
     });

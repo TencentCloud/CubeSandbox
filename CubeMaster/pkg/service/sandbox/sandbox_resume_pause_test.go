@@ -134,7 +134,8 @@ func TestResumeReconcilesRunningAttemptAfterPostCreateFailure(t *testing.T) {
 		if routeCalls == 1 {
 			return errors.New("transient redis error")
 		}
-		require.Equal(t, "10.30.0.55", rsp.GetSandboxIP())
+		require.Len(t, rsp.GetPortMappings(), 1)
+		require.Equal(t, int32(20001), rsp.GetPortMappings()[0].GetHostPort())
 		return nil
 	})
 	createCalls := 0
@@ -142,12 +143,19 @@ func TestResumeReconcilesRunningAttemptAfterPostCreateFailure(t *testing.T) {
 		createCalls++
 		require.NoError(t, before())
 		dispatchedReqID = req.RequestID
-		return &cubebox.RunCubeSandboxResponse{RequestID: req.RequestID, SandboxID: id, SandboxIP: "10.30.0.55", Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success}}, nil
+		return &cubebox.RunCubeSandboxResponse{
+			RequestID:    req.RequestID,
+			SandboxID:    id,
+			SandboxIP:    "10.30.0.55",
+			PortMappings: []*cubebox.PortMapping{{ContainerPort: 49983, HostPort: 20001}},
+			Ret:          &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success},
+		}, nil
 	})
 	p.ApplyFunc(probeCubeletSandboxItem, func(_ context.Context, _ string, _ string) (*cubebox.CubeSandbox, *cubebox.Container, error) {
 		return &cubebox.CubeSandbox{
-			Id:     id,
-			Labels: map[string]string{resumeRequestIDLabel: dispatchedReqID, cubeletSandboxIPLabel: "10.30.0.55"},
+			Id:           id,
+			Labels:       map[string]string{resumeRequestIDLabel: dispatchedReqID},
+			PortMappings: []*cubebox.PortMapping{{ContainerPort: 49983, HostPort: 20001}},
 		}, &cubebox.Container{Id: id, State: cubebox.ContainerState_CONTAINER_RUNNING}, nil
 	})
 
@@ -217,7 +225,7 @@ func TestResumePeerAdoptionFailureRevertsResuming(t *testing.T) {
 	defer p.Reset()
 	p.ApplyFuncReturn(sandboxspec.Get, nil, sandboxspec.ErrSandboxSpecNotFound)
 	p.ApplyFuncReturn(existingCrossNodeResumeTarget, "node-b", "10.0.0.2", true, nil)
-	p.ApplyFuncReturn(localcache.ReadPublishedRoute, map[string]string{"HostID": "node-b", "SandboxIP": "10.30.0.1"}, nil)
+	p.ApplyFuncReturn(localcache.ReadPublishedRoute, map[string]string{"HostID": "node-b", "49983": "20001"}, nil)
 	p.ApplyFuncReturn(commitResumeMove, errors.New("db hiccup"))
 
 	rsp := resumeFromPauseSnapshot(t.Context(), &types.UpdateRequest{SandboxID: id, RequestID: "r", Action: "resume", InstanceType: "cubebox"}, "10.0.0.2")

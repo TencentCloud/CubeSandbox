@@ -1230,6 +1230,7 @@ int from_cube(struct __sk_buff *skb)
 			/* Spill the reply destination before snat_tcp() invalidates
 			 * the packet pointers; it decides the redirect below. */
 			__be32 reply_daddr = l3->daddr;
+			bool to_lo = false;
 
 			if (l4->syn && !l4->ack) {
 				update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
@@ -1262,9 +1263,10 @@ int from_cube(struct __sk_buff *skb)
 				__u64 now = bpf_ktime_get_ns();
 
 				update_session(IP_CT_DIR_REPLY, sess, now, syn, ack, fin, rst);
+				to_lo = (sess->node_ifindex == LO_IFINDEX);
 			}
 
-			err = snat_tcp(skb, ifindex, l2, l3, l4, l4->source, *host_port);
+			err = snat_tcp(skb, ifindex, l2, l3, l4, l4->source, *host_port, to_lo);
 			if (err) {
 				update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
 					      SANDBOX_METRIC_DROP);
@@ -1273,6 +1275,9 @@ int from_cube(struct __sk_buff *skb)
 
 			update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
 				      SANDBOX_METRIC_FORWARDED);
+
+			if (to_lo)
+				return bpf_redirect(LO_IFINDEX, BPF_F_INGRESS);
 
 			/* Same-host hairpin reply: when the peer address is one of
 			 * this node's own SNAT addresses, the connection was opened

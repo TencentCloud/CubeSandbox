@@ -157,10 +157,16 @@ data-plane access (`network_sandbox_to_sandbox`, CubeSandbox only), mirroring
   node IP, so no wildcard DNS is needed inside the sandbox);
 - the same path with B created `allow_public_traffic=False`: no token gets
   HTTP 403, B's traffic access token gets 200;
-- node host-port mapping: B is created from a module-provisioned template
+- an unexposed port actively listening inside B is uniformly rejected by
+  CubeProxy (including same-node CubeProxy) with HTTP 502 `"The sandbox is
+  running but port is not open"`;
+- node host-port mapping from a host client: the test runner directly dials
+  B's `hostIP:hostPort` endpoint (including a 128 KiB payload), exercising
+  `from_lo` (`lo` egress -> TAP -> `lo` ingress) when co-located with B's
+  node and `from_world` when off-node;
+- node host-port mapping between sandboxes: B is created from a module-provisioned template
   exposing the service port, the `hostIP:hostPort` endpoint is discovered via
-  the SDK's `get_exposed_port_endpoint` (a caller-IP override forces
-  `host_port` mode),
+  the SDK's `get_exposed_port_endpoint`,
   and A is created with `allow_out` for the node IP so the case also holds
   when the node IP falls inside the built-in always-denied private ranges;
 - egress policy applied to hairpin traffic: a deny-all A is rejected when
@@ -173,7 +179,7 @@ data-plane access (`network_sandbox_to_sandbox`, CubeSandbox only), mirroring
   token and 200 with its original token after pause/resume through CubeProxy,
   i.e. pause releases only the route's dial addresses (requires
   `pause_resume`);
-- after A is paused and a new B receives A's released sandbox IP or host
+- after A is paused and a new B receives A's released host
   port, requests for A through CubeProxy never reach B: with auto-resume
   disabled they return 502 "The sandbox was not found". A's exposed-port
   answers 404, and after resume A and B each
@@ -182,15 +188,17 @@ data-plane access (`network_sandbox_to_sandbox`, CubeSandbox only), mirroring
 
 All cases create B from a module-provisioned template that declares the
 service port (same pattern as `test_mask_request_host.py`), which makes them
-scheduler-placement independent: the CubeProxy route resolves cross-node via
-the host-port mapping, and same-node pairs exercise the in-software hairpin
-loopback while cross-node pairs traverse the wire, both satisfying the same
-assertions. Neither group needs public internet. Five cases need the
-deployment to set `CUBE_API_ALLOW_GET_HOST_PORT=true`: the three host-port
-mapping cases, the pause/resume endpoint case, and the paused-address-reuse
+scheduler-placement independent: CubeProxy uniformly dials `hostIP:hostPort`
+on both same-node (`from_lo`) and cross-node (`from_world`) paths, and the
+host-port mapping cases exercise host-local (`from_lo`), same-node hairpin,
+and cross-node wire paths with the same assertions. Neither group needs public
+internet. Six cases need the deployment to set
+`CUBE_API_ALLOW_GET_HOST_PORT=true`: the four host-port mapping cases (host
+client, sandbox-to-sandbox, same-node hairpin, egress policy), the
+pause/resume endpoint case, and the paused-address-reuse
 case, which uses the exposed-port lookup to tell when a new sandbox got A's
 released address. With the default (off) a module fixture probes the lookup
-once, sees CubeAPI's gate 403, and skips all five before building the template
+once, sees CubeAPI's gate 403, and skips all six before building the template
 or creating sandboxes. **This also drops the CubeProxy cross-tenant routing
 regression (paused-address reuse) on default deployments**, so the live E2E
 deployment should enable the switch. Only the gate's own 403 (naming

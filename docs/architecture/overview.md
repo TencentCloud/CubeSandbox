@@ -159,12 +159,13 @@ Template (read-only base)
 
 ## Network Layer
 
-Each sandbox gets a dedicated TAP device. CubeVS's three eBPF programs handle all data-plane forwarding in kernel space:
+Each sandbox gets a dedicated TAP device. CubeVS's eBPF programs handle all data-plane forwarding in kernel space:
 
 | Program | Attach Point | Direction | Role |
 |---------|-------------|-----------|------|
 | `from_cube` | TC ingress on TAP | Sandbox → Host | SNAT, policy, ARP proxy |
 | `from_world` | TC ingress on host NIC | External → Host | Reverse NAT, port mapping |
+| `from_lo` | TC egress on `lo` | Host-local → Sandbox | Host-local `nodeIP:hostPort` port mapping |
 | `from_envoy` | TC egress on cube-dev | Proxy → Sandbox | DNAT, transparent proxy support |
 
 No iptables rules, no Linux Bridge, no OVS — pure eBPF at each boundary.

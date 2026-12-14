@@ -142,7 +142,10 @@ func TestRefreshProxyMapAfterResumeRetriesWrite(t *testing.T) {
 				return nil
 			}
 			err := refreshProxyMapAfterResume(context.Background(), "sb-1", "node-1", "10.0.0.1",
-				&cubebox.RunCubeSandboxResponse{SandboxIP: "192.168.1.62"})
+				&cubebox.RunCubeSandboxResponse{
+					SandboxIP:    "192.168.1.62",
+					PortMappings: []*cubebox.PortMapping{{ContainerPort: 49999, HostPort: 20010}},
+				})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err=%v, wantErr=%v", err, tt.wantErr)
 			}
@@ -170,7 +173,10 @@ func TestRefreshProxyMapAfterResumeWritesBackLocalCache(t *testing.T) {
 	})
 
 	err := refreshProxyMapAfterResume(context.Background(), "sb-1", "node-2", "10.0.0.2",
-		&cubebox.RunCubeSandboxResponse{SandboxIP: "192.168.1.62"})
+		&cubebox.RunCubeSandboxResponse{
+			SandboxIP:    "192.168.1.62",
+			PortMappings: []*cubebox.PortMapping{{ContainerPort: 49999, HostPort: 20010}},
+		})
 	if err != nil {
 		t.Fatalf("refreshProxyMapAfterResume: %v", err)
 	}
@@ -184,7 +190,7 @@ func TestRefreshProxyMapAfterResumeWritesBackLocalCache(t *testing.T) {
 	}
 }
 
-func TestRefreshProxyMapAfterResumeRequiresSandboxIP(t *testing.T) {
+func TestRefreshProxyMapAfterResumeRequiresPortMappings(t *testing.T) {
 	origGet := getSandboxProxyMapFn
 	origSet := rewriteSandboxProxyMapFn
 	defer func() {
@@ -193,11 +199,13 @@ func TestRefreshProxyMapAfterResumeRequiresSandboxIP(t *testing.T) {
 	}()
 	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }
 	rewriteSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
-		t.Fatal("must not write without SandboxIP")
+		t.Fatal("must not write without port mappings")
 		return nil
 	}
-	err := refreshProxyMapAfterResume(context.Background(), "sb-1", "node-1", "10.0.0.1", &cubebox.RunCubeSandboxResponse{})
+	err := refreshProxyMapAfterResume(context.Background(), "sb-1", "node-1", "10.0.0.1", &cubebox.RunCubeSandboxResponse{
+		SandboxIP: "192.168.1.62",
+	})
 	if err == nil {
-		t.Fatal("expected error for missing SandboxIP")
+		t.Fatal("expected error for missing port mappings")
 	}
 }

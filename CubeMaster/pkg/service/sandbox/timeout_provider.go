@@ -46,9 +46,6 @@ func lookupPolicies(ctx context.Context, ids []string) (map[string]IdlePolicy, e
 }
 
 func hasDialFields(route map[string]string) bool {
-	if route["SandboxIP"] != "" {
-		return true
-	}
 	for k, v := range route {
 		if port, err := strconv.ParseUint(k, 10, 16); err == nil && port != 0 && v != "" {
 			return true

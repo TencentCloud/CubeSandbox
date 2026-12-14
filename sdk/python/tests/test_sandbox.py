@@ -1109,7 +1109,6 @@ class TestGetInfo:
             "endpoint": "9.135.152.214:20006",
             "hostIP": "9.135.152.214",
             "hostPort": 20006,
-            "sandboxIP": "192.168.0.20",
         }
         with patch.object(sb._session, "get", return_value=mock_response(body)) as get:
             endpoint = sb.get_exposed_port_endpoint(8080)

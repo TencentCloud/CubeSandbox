@@ -15,12 +15,4 @@ func TestSandboxRouteOwnerKeys(t *testing.T) {
 		"cube:v1:master:sandbox:route-owner:hostport:id:node-1:20003"; got != want {
 		t.Fatalf("SandboxRouteOwnerHostPort = %q, want %q", got, want)
 	}
-	if got, want := SandboxRouteOwnerVMIP(RouteOwnerNodeIP, "10.0.0.1", "192.168.0.5"),
-		"cube:v1:master:sandbox:route-owner:vmip:ip:10.0.0.1:192.168.0.5"; got != want {
-		t.Fatalf("SandboxRouteOwnerVMIP = %q, want %q", got, want)
-	}
-	if got, want := SandboxRouteOwnerVMIP(RouteOwnerNodeID, "node-1", "192.168.0.5"),
-		"cube:v1:master:sandbox:route-owner:vmip:id:node-1:192.168.0.5"; got != want {
-		t.Fatalf("SandboxRouteOwnerVMIP = %q, want %q", got, want)
-	}
 }

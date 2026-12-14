@@ -6,7 +6,6 @@ package localcache
 
 import (
 	"context"
-	"net"
 	"strconv"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
@@ -64,9 +63,6 @@ func RouteTargetsNode(route *types.SandboxProxyMap, nodeID, nodeIP string) bool 
 	}
 	if route.HostID != "" && route.HostID != nodeID {
 		return false
-	}
-	if net.ParseIP(route.SandboxIP) != nil {
-		return true
 	}
 	for containerPort, hostPort := range route.ContainerToHostPorts {
 		container, containerErr := strconv.ParseUint(containerPort, 10, 16)

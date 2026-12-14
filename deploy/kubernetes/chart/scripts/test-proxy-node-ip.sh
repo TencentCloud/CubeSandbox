@@ -1,10 +1,6 @@
 #!/bin/sh
 # Guard: the proxy Deployment resolves NODE_IP / CUBE_PROXY_NODE_IP from
-# status.hostIP. CubeProxy compares its caller host IP against the sandbox's
-# HostIP to pick the direct same-host path; feeding it the Pod IP makes the
-# comparison always false, so single-node deployments route every request
-# through the cross-host HostPort path and fail with 502
-# (see CubeProxy/lua/sandbox_backend.lua get_caller_host_ip / same_host).
+# status.hostIP (used by proxy_registry to advertise the proxy's node IP).
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"

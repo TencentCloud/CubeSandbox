@@ -7,7 +7,6 @@ package middleware
 
 import (
 	"context"
-	"net"
 	"net/http"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/auth"
@@ -36,17 +35,6 @@ func getCaller(r *http.Request) string {
 		return v
 	}
 	return constants.Caller
-}
-
-func getCallerHostIP(r *http.Request) string {
-	if v := r.Header.Get(constants.CallerHostIP); v != "" {
-		return v
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return ""
 }
 
 func checkAuth(ctx context.Context, r *http.Request) error {

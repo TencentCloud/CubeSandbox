@@ -61,20 +61,6 @@ func GetPreferredSchedulingTerms(ctx context.Context) interface{} {
 	return ctx.Value(affinityPreferredSchedulingTermsKey{})
 }
 
-type hostIPKey struct{}
-
-func WithHostIP(ctx context.Context, value string) context.Context {
-	return context.WithValue(ctx, hostIPKey{}, value)
-}
-
-func GetHostIP(ctx context.Context) string {
-	v := ctx.Value(hostIPKey{})
-	if v == nil {
-		return ""
-	}
-	return v.(string)
-}
-
 type insUserDataKey struct{}
 
 func WithUserData(ctx context.Context, value string) context.Context {
