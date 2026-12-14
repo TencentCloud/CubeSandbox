@@ -441,16 +441,15 @@ This release changes the default no-`-c` `kubectl exec` and `kubectl logs` targe
 
 ### Data remains on nodes after `helm uninstall`
 
-By design. Uninstall only deletes Chart-managed objects. Common leftovers on compute nodes:
+By design. Uninstall only deletes Chart-managed objects. Because Big Pod creates host bind mounts (such as `/data/cubelet` and `/data/cubelet/state`), running `rm -rf /data/cubelet` directly hits `Device or resource busy`. Use the Chart’s cleanup script on each compute node so those mounts are unmounted before deleting leftovers:
 
 ```bash
-sudo rm -rf /data/cubelet /data/cube-shim /data/cube-shared /data/snapshot_pack \
-  /data/log/Cubelet /data/log/CubeShim /data/log/CubeVmm \
-  /usr/local/services/cubetoolbox /var/lib/cube-node-bootstrap /tmp/cube \
-  /data/cubelet-xfs.img
+sudo ./deploy/kubernetes/chart/scripts/cleanup-node-host.sh
 ```
 
-PVM kernels also need package removal, GRUB changes, and reboot. You can also use the Chart’s `deploy/kubernetes/chart/scripts/cleanup-node-host.sh`.
+If you clean up manually instead, unmount `/data/cubelet/state` and the other Big Pod host mounts (`/data/cubelet`, `/data/cube-shim`, `/data/cube-shared`, `/tmp/cube`, and `/run/cube-node-mntns`) before removing `/data/cubelet`, `/data/cube-shim`, `/data/cube-shared`, `/data/snapshot_pack`, `/data/log/Cubelet`, `/data/log/CubeShim`, `/data/log/CubeVmm`, `/usr/local/services/cubetoolbox`, `/var/lib/cube-node-bootstrap`, `/tmp/cube`, and `/data/cubelet-xfs.img`.
+
+PVM kernels also need package removal, GRUB changes, and reboot.
 
 Whether PVC/PV are deleted depends on the StorageClass `reclaimPolicy` (TKE’s `cube-cbs-wffc` is commonly `Delete`; `Retain` leaves them behind).
 

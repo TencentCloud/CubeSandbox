@@ -21,75 +21,243 @@ BOOTSTRAP_STATE="${BOOTSTRAP_STATE:-/var/lib/cube-node-bootstrap}"
 ANCHOR_PIN_DIR="${ANCHOR_PIN_DIR:-/run/cube-node-mntns}"
 ANCHOR_PIN_FILE="${ANCHOR_PIN_FILE:-${ANCHOR_PIN_DIR}/anchor}"
 MOUNTINFO_FILE="${MOUNTINFO_FILE:-/proc/self/mountinfo}"
+UMOUNT_RETRY_SLEEP="${UMOUNT_RETRY_SLEEP:-0.2}"
 CUBE_NETWORK_CIDR="${CUBE_NETWORK_CIDR:-172.16.0.0/18}"
 CUBE_NETWORK_DEVICE="${CUBE_NETWORK_DEVICE:-eth0}"
 DRY_RUN="${DRY_RUN:-0}"
 
 log() { printf '[cleanup-node-host] %s\n' "$*"; }
+
+# Execute commands directly without eval so special characters in mountpoints
+# or paths (such as single quotes or spaces) can never inject shell syntax.
 run() {
   if [[ "${DRY_RUN}" == "1" ]]; then
-    log "DRY_RUN: $*"
+    printf '[cleanup-node-host] DRY_RUN:'
+    printf ' %q' "$@"
+    printf '\n'
   else
-    log "+ $*"
-    eval "$@"
+    printf '[cleanup-node-host] +'
+    printf ' %q' "$@"
+    printf '\n'
+    "$@"
   fi
 }
+
+# Collapse repeated slashes and strip trailing slashes (preserving "/" only for root).
+normalize_abs_path() {
+  local raw="$1"
+  [[ -n "${raw}" ]] || return 0
+  RAW_PATH="${raw}" awk 'BEGIN {
+    p = ENVIRON["RAW_PATH"]
+    gsub(/\/+/, "/", p)
+    if (length(p) > 1) sub(/\/$/, "", p)
+    printf "%s\n", p
+  }'
+}
+
+validate_cleanup_dir() {
+  local name="$1"
+  local val="$2"
+  if [[ -z "${val}" || "${val}" != /* || "${val}" == "/" || "/${val}/" == *"/../"* || "/${val}/" == *"/./"* ]]; then
+    echo "refusing unsafe ${name} path: '${val}'" >&2
+    return 1
+  fi
+}
+
+is_same_or_ancestor() {
+  local dir="$1"
+  local child="$2"
+  [[ -n "${dir}" && -n "${child}" ]] || return 1
+  [[ "${child}" == "${dir}" || "${child}" == "${dir}/"* ]]
+}
+
+# Shared awk helper to decode Linux /proc/self/mountinfo octal escapes (\040, \011, \134, ...).
+MOUNTINFO_AWK_LIB='
+function unescape_mountinfo(s,    out, i, len, c, oct, val) {
+  out = ""
+  len = length(s)
+  for (i = 1; i <= len; i++) {
+    c = substr(s, i, 1)
+    if (c == "\\" && i + 3 <= len) {
+      oct = substr(s, i + 1, 3)
+      if (oct ~ /^[0-7][0-7][0-7]$/) {
+        val = (substr(oct, 1, 1) + 0) * 64 + (substr(oct, 2, 1) + 0) * 8 + (substr(oct, 3, 1) + 0)
+        out = out sprintf("%c", val)
+        i += 3
+        continue
+      }
+    }
+    out = out c
+  }
+  return out
+}
+'
 
 is_mounted() {
-  local target="${1%/}"
-  [[ -n "${target}" ]] || return 1
+  local target
+  target="$(normalize_abs_path "$1")"
+  [[ -n "${target}" && "${target}" != "/" ]] || return 1
   if [[ -r "${MOUNTINFO_FILE}" ]]; then
-    awk -v p="${target}" '$5 == p { found = 1; exit } END { exit !found }' "${MOUNTINFO_FILE}" 2>/dev/null && return 0
+    TARGET_PATH="${target}" awk "${MOUNTINFO_AWK_LIB}"'
+      BEGIN { p = ENVIRON["TARGET_PATH"] }
+      unescape_mountinfo($5) == p { found = 1; exit }
+      END { exit !found }
+    ' "${MOUNTINFO_FILE}" 2>/dev/null && return 0
   fi
-  mountpoint -q "${target}" 2>/dev/null
+  mountpoint -q -- "${target}" 2>/dev/null
 }
 
+# Unmounts $1 with up to 4 retries. Returns 0 if unmounted (or DRY_RUN=1),
+# non-zero if still mounted after retries (never aborts under set -e when checked).
 unmount_path() {
-  local target="${1%/}"
+  local target
+  target="$(normalize_abs_path "$1")"
   local attempt
-  [[ -n "${target}" ]] || return 0
+  [[ -n "${target}" && "${target}" != "/" ]] || return 0
   for attempt in 1 2 3 4; do
     if ! is_mounted "${target}"; then
       return 0
     fi
-    run "umount '${target}'"
     if [[ "${DRY_RUN}" == "1" ]]; then
+      run umount -- "${target}"
       return 0
     fi
+    if ! run umount -- "${target}"; then
+      if [[ "${attempt}" -lt 4 ]]; then
+        sleep "${UMOUNT_RETRY_SLEEP}" 2>/dev/null || sleep 1
+      fi
+    fi
   done
+  if is_mounted "${target}"; then
+    log "WARNING: failed to unmount ${target} after 4 attempts"
+    return 1
+  fi
+  return 0
 }
 
-# Lists unique mountpoints strictly beneath $1, deepest paths first, so nested
-# mounts (such as ${DATA_CUBELET}/state self-bind mounts or FUSE submounts) are
-# unmounted before their parent directory and before rm -rf.
-list_nested_mounts() {
-  local target="${1%/}"
-  [[ -n "${target}" && -r "${MOUNTINFO_FILE}" ]] || return 0
-  awk -v p="${target}/" '
-    index($5, p) == 1 && !seen[$5]++ {
-      printf "%d\t%s\n", length($5), $5
+# Lists unique nested self-bind mountpoints (root == mountpoint) strictly beneath
+# $1, deepest paths first, excluding $2 (DATA_SHARED) and anything beneath it.
+# Non-self-bind operator mounts (e.g. NFS or dedicated disks) are intentionally
+# excluded so cleanup never unmounts or deletes operator-managed data.
+list_nested_self_bind_mounts() {
+  local target protected
+  target="$(normalize_abs_path "$1")"
+  protected="$(normalize_abs_path "${2:-}")"
+  [[ -n "${target}" && "${target}" != "/" && -r "${MOUNTINFO_FILE}" ]] || return 0
+  TARGET_PREFIX="${target}/" PROTECTED_PATH="${protected}" awk "${MOUNTINFO_AWK_LIB}"'
+    BEGIN {
+      p = ENVIRON["TARGET_PREFIX"]
+      prot = ENVIRON["PROTECTED_PATH"]
+      prot_prefix = (prot != "" && prot != "/") ? prot "/" : ""
+    }
+    {
+      mp = unescape_mountinfo($5)
+      root = unescape_mountinfo($4)
+      if (index(mp, p) != 1 || mp ~ /\n/) next
+      if (prot != "" && (mp == prot || (prot_prefix != "" && index(mp, prot_prefix) == 1))) next
+      last_root[mp] = root
+    }
+    END {
+      for (mp in last_root) {
+        if (last_root[mp] == mp) {
+          printf "%d\t%s\n", length(mp), mp
+        }
+      }
     }
   ' "${MOUNTINFO_FILE}" 2>/dev/null | sort -t $'\t' -k1,1nr -k2,2r | cut -f2-
 }
 
-unmount_tree() {
-  local target="${1%/}"
-  local sub
-  [[ -n "${target}" ]] || return 0
+# Returns 0 if any mountpoint strictly beneath $1 is outside managed cleanup
+# (either a non-self-bind operator mount or $2 / a descendant of $2).
+has_unmanaged_nested_mounts() {
+  local target protected
+  target="$(normalize_abs_path "$1")"
+  protected="$(normalize_abs_path "${2:-}")"
+  [[ -n "${target}" && "${target}" != "/" && -r "${MOUNTINFO_FILE}" ]] || return 1
+  TARGET_PREFIX="${target}/" PROTECTED_PATH="${protected}" awk "${MOUNTINFO_AWK_LIB}"'
+    BEGIN {
+      p = ENVIRON["TARGET_PREFIX"]
+      prot = ENVIRON["PROTECTED_PATH"]
+      prot_prefix = (prot != "" && prot != "/") ? prot "/" : ""
+    }
+    {
+      mp = unescape_mountinfo($5)
+      root = unescape_mountinfo($4)
+      if (index(mp, p) != 1) next
+      seen[mp] = 1
+      last_root[mp] = root
+    }
+    END {
+      for (mp in seen) {
+        if (prot != "" && (mp == prot || (prot_prefix != "" && index(mp, prot_prefix) == 1))) {
+          exit 0
+        }
+        if (last_root[mp] != mp || mp ~ /\n/) {
+          exit 0
+        }
+      }
+      exit 1
+    }
+  ' "${MOUNTINFO_FILE}" 2>/dev/null
+}
+
+# Returns 0 if any mountpoint still exists strictly beneath $1.
+has_nested_mounts() {
+  local target
+  target="$(normalize_abs_path "$1")"
+  [[ -n "${target}" && "${target}" != "/" && -r "${MOUNTINFO_FILE}" ]] || return 1
+  TARGET_PREFIX="${target}/" awk "${MOUNTINFO_AWK_LIB}"'
+    BEGIN { p = ENVIRON["TARGET_PREFIX"] }
+    index(unescape_mountinfo($5), p) == 1 { found = 1; exit }
+    END { exit !found }
+  ' "${MOUNTINFO_FILE}" 2>/dev/null
+}
+
+# Unmounts managed self-bind nested mounts (such as ${DATA_CUBELET}/state created
+# by component-entrypoint.sh) before unmounting $1 itself. If any non-self-bind,
+# protected (DATA_SHARED), or busy nested mount remains beneath $1, skips
+# unmounting $1 and returns 1 so the caller skips rm -rf on $1 without aborting
+# the rest of cleanup.
+unmount_managed_tree() {
+  local target protected sub rc=0
+  target="$(normalize_abs_path "$1")"
+  protected="$(normalize_abs_path "${2:-${DATA_SHARED}}")"
+  [[ -n "${target}" && "${target}" != "/" ]] || return 1
+
   while IFS= read -r sub; do
     [[ -n "${sub}" ]] || continue
-    unmount_path "${sub}"
-  done < <(list_nested_mounts "${target}")
-  unmount_path "${target}"
+    if ! unmount_path "${sub}"; then
+      rc=1
+    fi
+  done < <(list_nested_self_bind_mounts "${target}" "${protected}")
+
+  if has_unmanaged_nested_mounts "${target}" "${protected}"; then
+    log "WARNING: unmanaged or protected mount(s) present beneath ${target}; skipping unmount and removal of ${target}"
+    return 1
+  fi
+  if [[ "${DRY_RUN}" != "1" ]] && has_nested_mounts "${target}"; then
+    log "WARNING: mount(s) still present beneath ${target}; skipping unmount and removal of ${target}"
+    return 1
+  fi
+
+  if ! unmount_path "${target}"; then
+    rc=1
+  fi
+  return "${rc}"
 }
 
 # Returns 0 only when the topmost mount at $1 is a self-bind (root == mountpoint),
 # such as the shared peer mountpoints created by cube-mntns-init. Avoids
 # unmounting a dedicated operator disk/NFS filesystem mounted on DATA_SHARED.
 is_self_bind() {
-  local target="${1%/}"
-  [[ -n "${target}" && -r "${MOUNTINFO_FILE}" ]] || return 1
-  awk -v p="${target}" '$5 == p { root = $4 } END { exit !(root == p) }' "${MOUNTINFO_FILE}" 2>/dev/null
+  local target
+  target="$(normalize_abs_path "$1")"
+  [[ -n "${target}" && "${target}" != "/" && -r "${MOUNTINFO_FILE}" ]] || return 1
+  TARGET_PATH="${target}" awk "${MOUNTINFO_AWK_LIB}"'
+    BEGIN { p = ENVIRON["TARGET_PATH"] }
+    unescape_mountinfo($5) == p { root = unescape_mountinfo($4); found = 1 }
+    END { exit !(found && root == p) }
+  ' "${MOUNTINFO_FILE}" 2>/dev/null
 }
 
 ipv4_number() {
@@ -102,58 +270,99 @@ ipv4_number() {
 }
 
 main() {
+  local network_address network_bits host_bits dir dev ifc tap_address tool chain pin
+  local -a rm_dirs=() ivshmem_paths=()
+
   [[ "$(id -u)" -eq 0 ]] || { echo "must run as root" >&2; exit 1; }
+
+  TOOLBOX_ROOT="$(normalize_abs_path "${TOOLBOX_ROOT}")"
+  DATA_CUBELET="$(normalize_abs_path "${DATA_CUBELET}")"
+  DEV_SHM="$(normalize_abs_path "${DEV_SHM}")"
+  DATA_CUBE_SHIM="$(normalize_abs_path "${DATA_CUBE_SHIM}")"
+  DATA_CUBE_SHARED="$(normalize_abs_path "${DATA_CUBE_SHARED}")"
+  DATA_SHARED="$(normalize_abs_path "${DATA_SHARED}")"
+  TMP_CUBE="$(normalize_abs_path "${TMP_CUBE}")"
+  BOOTSTRAP_STATE="$(normalize_abs_path "${BOOTSTRAP_STATE}")"
+  ANCHOR_PIN_DIR="$(normalize_abs_path "${ANCHOR_PIN_DIR}")"
+  ANCHOR_PIN_FILE="$(normalize_abs_path "${ANCHOR_PIN_FILE}")"
+
+  validate_cleanup_dir TOOLBOX_ROOT "${TOOLBOX_ROOT}" || exit 1
+  validate_cleanup_dir DATA_CUBELET "${DATA_CUBELET}" || exit 1
+  validate_cleanup_dir DEV_SHM "${DEV_SHM}" || exit 1
+  validate_cleanup_dir DATA_CUBE_SHIM "${DATA_CUBE_SHIM}" || exit 1
+  validate_cleanup_dir DATA_CUBE_SHARED "${DATA_CUBE_SHARED}" || exit 1
+  validate_cleanup_dir DATA_SHARED "${DATA_SHARED}" || exit 1
+  validate_cleanup_dir TMP_CUBE "${TMP_CUBE}" || exit 1
+  validate_cleanup_dir BOOTSTRAP_STATE "${BOOTSTRAP_STATE}" || exit 1
+  validate_cleanup_dir ANCHOR_PIN_DIR "${ANCHOR_PIN_DIR}" || exit 1
+  validate_cleanup_dir ANCHOR_PIN_FILE "${ANCHOR_PIN_FILE}" || exit 1
+
   network_address="$(ipv4_number "${CUBE_NETWORK_CIDR%/*}")" || { echo 'invalid CUBE_NETWORK_CIDR' >&2; exit 1; }
   network_bits="${CUBE_NETWORK_CIDR#*/}"
   [[ "${network_bits}" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || { echo 'invalid CUBE_NETWORK_CIDR prefix length' >&2; exit 1; }
   host_bits=$((32 - network_bits))
 
   log "unmounting Big Pod anchor mount namespace ${ANCHOR_PIN_DIR}"
-  unmount_path "${ANCHOR_PIN_FILE}"
-  unmount_path "${ANCHOR_PIN_DIR}"
-  run "rm -rf '${ANCHOR_PIN_DIR}'"
+  if unmount_path "${ANCHOR_PIN_FILE}" && unmount_path "${ANCHOR_PIN_DIR}"; then
+    run rm -rf -- "${ANCHOR_PIN_DIR}"
+  else
+    log "WARNING: skipping removal of ${ANCHOR_PIN_DIR} because anchor mount(s) remain"
+  fi
 
   log "removing toolbox hostPath ${TOOLBOX_ROOT}"
-  run "rm -rf '${TOOLBOX_ROOT}'"
+  run rm -rf -- "${TOOLBOX_ROOT}"
 
   log "removing bootstrap state ${BOOTSTRAP_STATE}"
-  run "rm -rf '${BOOTSTRAP_STATE}'"
+  run rm -rf -- "${BOOTSTRAP_STATE}"
 
   log "unmounting dataplane host mounts created for Big Pod"
   for dir in "${DATA_CUBELET}" "${DATA_CUBE_SHIM}" "${DATA_CUBE_SHARED}" "${TMP_CUBE}"; do
-    unmount_tree "${dir}"
+    if unmount_managed_tree "${dir}" "${DATA_SHARED}"; then
+      if is_same_or_ancestor "${dir}" "${DATA_SHARED}"; then
+        log "WARNING: ${dir} contains DATA_SHARED (${DATA_SHARED}); skipping rm -rf of ${dir}"
+      else
+        rm_dirs+=("${dir}")
+      fi
+    fi
   done
   if is_self_bind "${DATA_SHARED}"; then
-    unmount_path "${DATA_SHARED}"
+    unmount_path "${DATA_SHARED}" || true
   fi
 
-  log "removing data dirs ${DATA_CUBELET} ${DATA_CUBE_SHIM} ${DATA_CUBE_SHARED} ${TMP_CUBE}"
-  run "rm -rf '${DATA_CUBELET}' '${DATA_CUBE_SHIM}' '${DATA_CUBE_SHARED}' '${TMP_CUBE}'"
+  if [[ "${#rm_dirs[@]}" -gt 0 ]]; then
+    log "removing data dirs ${rm_dirs[*]}"
+    run rm -rf -- "${rm_dirs[@]}"
+  fi
 
   # Cube paths under the host tmpfs. Keep the /dev/shm mount.
   log "removing Cube runtime state under ${DEV_SHM}"
-  run "rm -rf '${DEV_SHM}/cubelet' '${DEV_SHM}/cubevs'"
-  run "rm -rf ${DEV_SHM}/ivshmem-*"
-  run "rm -rf /data/cubelet-xfs.img /data/log/Cubelet /data/log/CubeShim /data/log/CubeVmm /data/snapshot_pack || true"
+  run rm -rf -- "${DEV_SHM}/cubelet" "${DEV_SHM}/cubevs"
+  shopt -s nullglob
+  ivshmem_paths=("${DEV_SHM}"/ivshmem-*)
+  shopt -u nullglob
+  if [[ "${#ivshmem_paths[@]}" -gt 0 ]]; then
+    run rm -rf -- "${ivshmem_paths[@]}"
+  fi
+  run rm -rf -- /data/cubelet-xfs.img /data/log/Cubelet /data/log/CubeShim /data/log/CubeVmm /data/snapshot_pack || true
 
   # Best-effort residual dataplane cleanup (safe if devices/rules absent).
   if command -v ip >/dev/null 2>&1; then
     for dev in cube-dev; do
       if ip link show "${dev}" >/dev/null 2>&1; then
-        run "ip link delete '${dev}' || true"
+        run ip link delete "${dev}" || true
       fi
     done
     while read -r ifc; do
       tap_address="$(ipv4_number "${ifc#z}")" || continue
       if (( tap_address >> host_bits == network_address >> host_bits )); then
-        run "ip tuntap del dev '${ifc}' mode tap"
+        run ip tuntap del dev "${ifc}" mode tap
       fi
     done < <(ip -d -o link show type tun | awk '/ tun type tap / {sub(/:$/, "", $2); print $2}')
   fi
 
   if command -v tc >/dev/null 2>&1 && [[ "${CUBE_NETWORK_DEVICE}" =~ ^[[:alnum:]_.-]+$ ]]; then
     if tc filter show dev "${CUBE_NETWORK_DEVICE}" ingress pref 1 2>/dev/null | grep -q 'handle 0x1 from_world direct-action'; then
-      run "tc filter del dev '${CUBE_NETWORK_DEVICE}' ingress protocol all pref 1 handle 1 bpf"
+      run tc filter del dev "${CUBE_NETWORK_DEVICE}" ingress protocol all pref 1 handle 1 bpf
     fi
   fi
 
@@ -162,10 +371,10 @@ main() {
     for chain in TRANSPROXY CUBE_TPROXY; do
       if "${tool}" -t mangle -S "${chain}" 2>/dev/null | grep -q -- '-i cube-dev'; then
         if "${tool}" -t mangle -C PREROUTING -j "${chain}" >/dev/null 2>&1; then
-          run "${tool} -t mangle -D PREROUTING -j ${chain}"
+          run "${tool}" -t mangle -D PREROUTING -j "${chain}"
         fi
-        run "${tool} -t mangle -F ${chain}"
-        run "${tool} -t mangle -X ${chain}"
+        run "${tool}" -t mangle -F "${chain}"
+        run "${tool}" -t mangle -X "${chain}"
       fi
     done
   done
@@ -175,7 +384,7 @@ main() {
     allow_out allow_out_v2 allow_out_v3 deny_out dns_allow dns_allow_v2 dns_query_track dns_query_scratch \
     dns_query_state dns_response_state sandbox_metrics dns_tail_calls dns_track_rl dns_events \
     dns_parse_chunk dns_rev_chunk dns_finish dns_handle_response_prog dns_response_finish_prog; do
-    [[ ! -e "/sys/fs/bpf/${pin}" ]] || run "rm -f '/sys/fs/bpf/${pin}'"
+    [[ ! -e "/sys/fs/bpf/${pin}" ]] || run rm -f -- "/sys/fs/bpf/${pin}"
   done
 
   log "done. Reinstall with:"
