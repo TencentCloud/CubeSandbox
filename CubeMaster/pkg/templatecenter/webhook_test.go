@@ -214,7 +214,7 @@ func TestCheckpointUploadResult(t *testing.T) {
 			db := webhooktest.SnapshotDB(t)
 			// Seed the persisted READY result of the controlled storage dependency.
 			require.NoError(t, db.Create(&models.SnapshotRecord{SnapshotID: "snap-new", OriginNodeIP: "127.0.0.1", Backend: "jfs", Status: "READY", RemoteStatus: constants.RemoteStatusInProgress}).Error)
-			webhooktest.ReconcileUpload(t, db, constants.SnapshotTableName, "snap-new", terminal, p)
+			webhooktest.ReconcileUpload(t, db, constants.SnapshotTableName, "snap-new", terminal, p, 2)
 			_, err = executeSnapshotCreateJob(context.Background(), &sandboxtypes.TemplateImageJobInfo{Status: JobStatusReady}, nil, "sb", "node", "ip", "")
 			require.NoError(t, err)
 			// checkpointed and snapshot.created, neither retracted nor repeated.

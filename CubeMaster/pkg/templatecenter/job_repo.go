@@ -278,9 +278,14 @@ func updateTemplateImageJobTx(tx *gorm.DB, jobID string, values map[string]any) 
 // single-shot: a resumed or replayed build cannot announce the same start twice,
 // and the delete-time force-fail path can read the flag instead of inferring a
 // past decision from present artifact state.
+//
+// The claim is also gated on the job not having ended: once a force delete has
+// marked the job FAILED (and closed its pair with build.failed), a late
+// forwarding goroutine must not flip the flag and announce an orphaned start.
 func claimBuildStartedAnnouncement(ctx context.Context, jobID string) (bool, error) {
 	result := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
 		Where("job_id = ? AND announced_started = ?", jobID, false).
+		Where("status NOT IN ?", []string{JobStatusReady, JobStatusFailed}).
 		Updates(map[string]any{"announced_started": true, "updated_at": time.Now()})
 	if result.Error != nil {
 		return false, result.Error
@@ -288,33 +293,38 @@ func claimBuildStartedAnnouncement(ctx context.Context, jobID string) (bool, err
 	return result.RowsAffected > 0, nil
 }
 
-// failTemplateImageJobIfActive moves a job to FAILED only while it is still
-// PENDING or RUNNING, and reports whether this call did it. A force delete that
-// reads the job list, then blocks on cleanup, must not overwrite a READY written
-// in the meantime: the row it saw was active, the row it is about to touch may
-// not be.
-func failTemplateImageJobIfActive(ctx context.Context, jobID string, values map[string]any) (bool, error) {
-	return failTemplateImageJobWhere(ctx, jobID, "status IN ?", []any{[]string{JobStatusPending, JobStatusRunning}}, values)
-}
-
-// failTemplateImageJobUnlessTerminal moves a job to FAILED unless it already
-// ended, and reports whether this call did it. READY and FAILED are the only
-// terminal states, so a non-terminal one — PENDING, RUNNING, and BUILT, which
-// the reconciler fails deliberately when a build cannot be replayed — still
-// accepts the write.
-func failTemplateImageJobUnlessTerminal(ctx context.Context, jobID string, values map[string]any) (bool, error) {
-	return failTemplateImageJobWhere(ctx, jobID, "status NOT IN ?", []any{[]string{JobStatusReady, JobStatusFailed}}, values)
-}
-
-func failTemplateImageJobWhere(ctx context.Context, jobID, condition string, args []any, values map[string]any) (bool, error) {
-	values["status"] = JobStatusFailed
-	values["updated_at"] = time.Now()
+// transitionTemplateImageJob applies a conditional update that moves a
+// non-terminal job to a terminal status (READY or FAILED), with the terminal
+// guard in the UPDATE's WHERE so a concurrent terminal writer cannot be
+// overwritten. It reports whether this call performed the transition; a job
+// that already ended (or does not exist) is not an error for the caller.
+//
+// values is copied: the caller's map is never mutated.
+func transitionTemplateImageJob(ctx context.Context, jobID, status string, values map[string]any) (bool, error) {
+	update := make(map[string]any, len(values)+2)
+	for k, v := range values {
+		update[k] = v
+	}
+	update["status"] = status
+	update["updated_at"] = time.Now()
 	result := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
-		Where("job_id = ?", jobID).Where(condition, args...).Updates(values)
+		Where("job_id = ?", jobID).
+		Where("status NOT IN ?", []string{JobStatusReady, JobStatusFailed}).
+		Updates(update)
 	if result.Error != nil {
 		return false, result.Error
 	}
 	return result.RowsAffected > 0, nil
+}
+
+// failTemplateImageJobWhere is the single conditional FAILED write: it moves a
+// job to FAILED unless the row already reached a terminal state, and reports
+// whether this call was the one that transitioned it. Every failure path —
+// the builder callback, a forward failure, a redo, force delete, the BUILT
+// reconciler — goes through it, so "did this call fail the row" is answered by
+// the UPDATE itself instead of by a read-modify-write window.
+func failTemplateImageJobWhere(ctx context.Context, jobID string, values map[string]any) (bool, error) {
+	return transitionTemplateImageJob(ctx, jobID, JobStatusFailed, values)
 }
 
 // UpdateTemplateImageJob exports updateTemplateImageJob for the internal
@@ -421,4 +431,13 @@ func updateRootfsArtifact(ctx context.Context, artifactID string, values map[str
 		return gorm.ErrRecordNotFound
 	}
 	return nil
+}
+
+// SetStoreDBForTest swaps the store's database handle and returns the previous
+// one, so tests outside this package (the HTTP handlers' webhook producer
+// tests) can drive real job rows without exporting the store type.
+func SetStoreDBForTest(dbHandle *gorm.DB) *gorm.DB {
+	previous := store.db
+	store.db = dbHandle
+	return previous
 }

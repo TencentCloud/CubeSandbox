@@ -58,7 +58,7 @@ func PublishTemplateBuildStarted(ctx context.Context, templateID, buildID, sourc
 	if !lifecyclePublisher.Enabled() {
 		return
 	}
-	fields := webhook.PrepareTemplateLifecycle(webhook.TemplateLifecycleOpts{
+	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
 		SourceImageRef: sourceImageRef,
 		InstanceType:   instanceType,
 		BuildMode:      buildMode,
@@ -71,12 +71,13 @@ func PublishTemplateBuildCompleted(ctx context.Context, templateID, buildID, sou
 	if !lifecyclePublisher.Enabled() {
 		return
 	}
-	fields := webhook.PrepareTemplateLifecycle(webhook.TemplateLifecycleOpts{
-		SourceImageRef: sourceImageRef,
-		InstanceType:   instanceType,
-		BuildMode:      buildMode,
-		ArtifactID:     artifactID,
-		ReadyNodeCount: readyNodeCount,
+	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
+		SourceImageRef:    sourceImageRef,
+		InstanceType:      instanceType,
+		BuildMode:         buildMode,
+		ArtifactID:        artifactID,
+		ReadyNodeCount:    readyNodeCount,
+		HasReadyNodeCount: readyNodeCount >= 0,
 	})
 	lifecyclePublisher.PublishContext(webhook.WithBuildID(ctx, buildID), webhook.TypeTemplateBuildCompleted, "", templateID, fields)
 }
@@ -86,7 +87,7 @@ func PublishTemplateBuildFailed(ctx context.Context, templateID, buildID, source
 	if !lifecyclePublisher.Enabled() {
 		return
 	}
-	fields := webhook.PrepareTemplateLifecycle(webhook.TemplateLifecycleOpts{
+	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
 		SourceImageRef: sourceImageRef,
 		InstanceType:   instanceType,
 		BuildMode:      buildMode,
@@ -97,10 +98,16 @@ func PublishTemplateBuildFailed(ctx context.Context, templateID, buildID, source
 
 // PublishTemplateBuildFailedForJob publishes template.lifecycle.build.failed for
 // a job that has just been persisted as FAILED, rebuilding the build metadata
-// from the job row. Failure paths do not all carry the original request (the
-// builder callback only knows the job id, and the resume/reconcile paths keep
-// the request in different shapes), so the row is the one place the source
-// image, instance type and error message are always available.
+// from the job row. It is the single publish exit for every failure path, and
+// it re-reads the row so it decides on the state that actually landed: the
+// event is emitted only when the row is FAILED.
+//
+// A persisted FAILED is a fact subscribers need regardless of pairing: a job
+// created before announced_started existed, or a failure before the start
+// boundary (e.g. the forward itself could not be delivered), has no start
+// event to close and still announces its failure. The announcement to avoid
+// is a late or duplicate build.started, which the claim's terminal guard and
+// single-shot write prevent.
 func PublishTemplateBuildFailedForJob(ctx context.Context, jobID string) {
 	if !lifecyclePublisher.Enabled() {
 		return
@@ -110,9 +117,6 @@ func PublishTemplateBuildFailedForJob(ctx context.Context, jobID string) {
 		log.G(ctx).Warnf("publish template build failed: load job fail: job_id=%s err=%v", jobID, err)
 		return
 	}
-	// Same rule as the completion helper, in the other direction: the failure
-	// producers write the terminal row best-effort and drop the write error, so
-	// "the caller saw an error" does not prove the row reached FAILED.
 	if !strings.EqualFold(job.Status, JobStatusFailed) {
 		log.G(ctx).Warnf("publish template build failed skipped: job is %s, not %s: job_id=%s",
 			job.Status, JobStatusFailed, jobID)
@@ -128,10 +132,10 @@ func PublishTemplateBuildFailedForJob(ctx context.Context, jobID string) {
 // and failed describe the same build (same build_mode) without every caller
 // having to reconstruct the request.
 //
-// The record comes first and the event second, so no failure can be published
-// for a job whose start was never announced: a subscriber that sees
-// build.failed always had the chance to see its build.started. Announcing is
-// single-shot — a resumed or replayed build returns here without a second event.
+// The claim is a conditional UPDATE that is single-shot and refuses a
+// terminal row: a resumed, replayed or already-ended build returns here without
+// a second or orphaned start. It is persisted before the event is published, so
+// a crash in between records a start the subscriber never received.
 func PublishTemplateBuildStartedForJob(ctx context.Context, jobID string) {
 	if !lifecyclePublisher.Enabled() {
 		return
@@ -170,10 +174,6 @@ func publishTemplateBuildCompletionForJob(ctx context.Context, jobID, artifactID
 		log.G(ctx).Warnf("publish template build completed: load job fail: job_id=%s err=%v", jobID, err)
 		return
 	}
-	// finishTemplateImageJobAfterArtifact records a failed terminal write on its
-	// span instead of returning it, so "no error" does not prove the row reached
-	// READY. Announcing completed from a row that is still RUNNING would
-	// contradict the after-the-write rule build.failed follows.
 	if job.Status != JobStatusReady {
 		log.G(ctx).Warnf("publish template build completed skipped: job is %s, not %s: job_id=%s",
 			job.Status, JobStatusReady, jobID)
@@ -184,27 +184,6 @@ func publishTemplateBuildCompletionForJob(ctx context.Context, jobID, artifactID
 	if job.Operation == JobOperationRedo {
 		PublishTemplateMigrated(ctx, job.TemplateID, jobID, job.InstanceType, job.ReadyNodeCount)
 	}
-}
-
-// publishTemplateMigratedForJob announces template.lifecycle.migrated for a redo
-// whose terminal row is READY, taking instance_type and ready_node_count from
-// the row so the event describes the state that was actually persisted: the
-// producer's in-memory status is not evidence the write landed.
-func publishTemplateMigratedForJob(ctx context.Context, jobID string) {
-	if !lifecyclePublisher.Enabled() {
-		return
-	}
-	job, err := getTemplateImageJobRecordByID(ctx, jobID)
-	if err != nil {
-		log.G(ctx).Warnf("publish template migrated: load job fail: job_id=%s err=%v", jobID, err)
-		return
-	}
-	if job.Status != JobStatusReady {
-		log.G(ctx).Warnf("publish template migrated skipped: job is %s, not %s: job_id=%s",
-			job.Status, JobStatusReady, jobID)
-		return
-	}
-	PublishTemplateMigrated(ctx, job.TemplateID, jobID, job.InstanceType, job.ReadyNodeCount)
 }
 
 // templateBuildMode rebuilds the build mode carried by build.started so a
@@ -220,24 +199,20 @@ func templateBuildMode(job *models.TemplateImageJob) string {
 	return mode
 }
 
-// failTemplateImageJob persists the terminal FAILED state of a build job and
-// publishes template.lifecycle.build.failed once the write lands, so a write
-// that failed cannot announce a state that was never persisted.
+// failTemplateImageJob is the single "conditionally mark FAILED + publish if
+// transitioned" entry point for a build job. The conditional write
+// (failTemplateImageJobWhere) only touches a non-terminal row, so a job that
+// already reached READY (or was failed by a concurrent writer) is left alone
+// and nothing is announced; build.failed is published only when this call was
+// the one that moved the row to FAILED.
 //
-// The write is conditional on the job not having ended yet. Every remote build
-// failure and now every redo failure routes through here, so the window in which
-// a job could reach READY between the decision to fail it and the write is wide
-// enough to matter: a forced FAILED would rewrite the success that won and then
-// announce a failure for a build subscribers saw complete.
+// A missing row still returns the load error: a bad job id is not a lost race.
 func failTemplateImageJob(ctx context.Context, jobID string, values map[string]any) error {
-	failed, err := failTemplateImageJobUnlessTerminal(ctx, jobID, values)
+	failed, err := failTemplateImageJobWhere(ctx, jobID, values)
 	if err != nil {
 		return err
 	}
 	if !failed {
-		// A missing row is not a lost race and stays an error; an already
-		// terminal one is the race resolving in the other direction, and
-		// there is nothing left to fail or announce.
 		if _, loadErr := getTemplateImageJobRecordByID(ctx, jobID); loadErr != nil {
 			return loadErr
 		}
@@ -248,12 +223,20 @@ func failTemplateImageJob(ctx context.Context, jobID string, values map[string]a
 	return nil
 }
 
+// FailTemplateImageJob is the exported form used by callers outside this
+// package (the builder callback and the forward-to-TC path) that share the
+// same conditional FAILED write + build.failed publish contract as local
+// build paths.
+func FailTemplateImageJob(ctx context.Context, jobID string, values map[string]any) error {
+	return failTemplateImageJob(ctx, jobID, values)
+}
+
 // PublishTemplateDeleted publishes the template.lifecycle.deleted event.
 func PublishTemplateDeleted(ctx context.Context, templateID, instanceType string) {
 	if !lifecyclePublisher.Enabled() {
 		return
 	}
-	fields := webhook.PrepareTemplateLifecycle(webhook.TemplateLifecycleOpts{
+	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
 		InstanceType: instanceType,
 	})
 	lifecyclePublisher.PublishContext(ctx, webhook.TypeTemplateDeleted, "", templateID, fields)
@@ -266,9 +249,10 @@ func PublishTemplateMigrated(ctx context.Context, templateID, buildID, instanceT
 	if !lifecyclePublisher.Enabled() {
 		return
 	}
-	fields := webhook.PrepareTemplateLifecycle(webhook.TemplateLifecycleOpts{
-		InstanceType:   instanceType,
-		ReadyNodeCount: readyNodeCount,
+	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
+		InstanceType:      instanceType,
+		ReadyNodeCount:    readyNodeCount,
+		HasReadyNodeCount: readyNodeCount >= 0,
 	})
 	lifecyclePublisher.PublishContext(webhook.WithBuildID(ctx, buildID), webhook.TypeTemplateMigrated, "", templateID, fields)
 }
@@ -280,8 +264,8 @@ func PublishSnapshotCreated(ctx context.Context, snapshotID, sandboxID, template
 	if !lifecyclePublisher.Enabled() {
 		return
 	}
-	fields := webhook.PrepareTemplateLifecycle(webhook.TemplateLifecycleOpts{
-		InstanceType: backend,
+	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
+		SnapshotBackend: backend,
 	})
 	lifecyclePublisher.PublishSnapshotContext(ctx, webhook.TypeSnapshotCreated, sandboxID, templateID, snapshotID, fields)
 }
@@ -305,7 +289,7 @@ func PublishSnapshotRollback(ctx context.Context, snapshotID, sandboxID string, 
 	if !lifecyclePublisher.Enabled() {
 		return
 	}
-	fields := webhook.PrepareTemplateLifecycle(webhook.TemplateLifecycleOpts{
+	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
 		NewGen: newGen,
 	})
 	lifecyclePublisher.PublishSnapshotContext(ctx, webhook.TypeSnapshotRollback, sandboxID, "", snapshotID, fields)

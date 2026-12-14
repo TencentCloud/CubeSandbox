@@ -26,7 +26,7 @@ import (
 // the caller's deadline-bound callCtx. Otherwise, by the time the submit's 60s
 // deadline fires, the FAILED write is dropped and the job stays PENDING.
 //
-// They stub the LOWEST seam (updateTemplateImageJobFn), so the real
+// They stub the LOWEST seam (failTemplateImageJobFn), so the real
 // markForwardBuildJobFailed runs and the ctx it actually produces for the DB
 // write is what gets captured. Stubbing markForwardBuildJobFailed itself would
 // record the caller's ctx and prove nothing -- that was the bug in the first
@@ -36,7 +36,7 @@ import (
 // captured call, restoring the original when the test ends.
 //
 // errAtCall records ctx.Err() synchronously INSIDE the stub, at the moment
-// updateTemplateImageJobFn is invoked. This matters because
+// failTemplateImageJobFn is invoked. This matters because
 // markForwardBuildJobFailed defers its own cancel() on the context it
 // builds; by the time the function returns to the test, that deferred
 // cancel has already fired, so captured.ctx.Err() checked AFTER the call
@@ -58,8 +58,8 @@ func captureUpdateJob(t *testing.T) *struct {
 		called    bool
 		errAtCall error
 	}{}
-	orig := updateTemplateImageJobFn
-	updateTemplateImageJobFn = func(ctx context.Context, jobID string, values map[string]any) error {
+	orig := failTemplateImageJobFn
+	failTemplateImageJobFn = func(ctx context.Context, jobID string, values map[string]any) error {
 		captured.ctx = ctx
 		captured.jobID = jobID
 		captured.values = values
@@ -67,7 +67,7 @@ func captureUpdateJob(t *testing.T) *struct {
 		captured.errAtCall = ctx.Err()
 		return nil
 	}
-	t.Cleanup(func() { updateTemplateImageJobFn = orig })
+	t.Cleanup(func() { failTemplateImageJobFn = orig })
 	return captured
 }
 
@@ -95,8 +95,8 @@ func TestForwardBuildJobFailedUsesFreshContext(t *testing.T) {
 	if captured.jobID != "job-1" {
 		t.Fatalf("jobID = %q, want job-1", captured.jobID)
 	}
-	if captured.values["status"] != "FAILED" || captured.values["error_message"] != "boom" {
-		t.Fatalf("values = %v, want status=FAILED error_message=boom", captured.values)
+	if captured.values["error_message"] != "boom" {
+		t.Fatalf("values = %v, want error_message=boom (the helper writes status=FAILED itself)", captured.values)
 	}
 }
 

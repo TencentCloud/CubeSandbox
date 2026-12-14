@@ -6,14 +6,21 @@ package templatecenter
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/internal/webhooktest"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	ec "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 // TestBuildCompletionEventsOnlyAfterReadyWrite pins the boundary the completion
@@ -81,6 +88,10 @@ func TestBuildStartedCarriesRowBuildMode(t *testing.T) {
 // arrived. The two events of one build can be delivered by different workers, so
 // a helper that returns on the first match would drop the other one and then
 // wait for an event that is already gone.
+// hookMu serializes tests that install a process-global webhook publisher
+// while other tests in the package may run in parallel.
+var hookMu sync.Mutex
+
 func awaitEvents(t *testing.T, bodies <-chan []byte, want ...string) map[string]map[string]any {
 	t.Helper()
 	got := make(map[string]map[string]any, len(want))
@@ -201,7 +212,7 @@ func TestFailTemplateImageJobLeavesAFinishedRowAlone(t *testing.T) {
 	// accepted PENDING/RUNNING would leave those jobs stuck forever.
 	require.NoError(t, db.Create(&models.TemplateImageJob{
 		JobID: "job-built", TemplateID: "tpl-built", Operation: JobOperationCreate,
-		Status: JobStatusBuilt,
+		Status: JobStatusBuilt, AnnouncedStarted: true,
 	}).Error)
 	require.NoError(t, failTemplateImageJob(context.Background(), "job-built", map[string]any{
 		"error_message": "cannot be replayed",
@@ -228,6 +239,21 @@ func TestRedoJobAnnouncesItsStartOnTheRealPath(t *testing.T) {
 		RequestJSON: "not-a-request",
 	}).Error)
 
+	// The definition lookup happens before the job row is even read; make it
+	// report "not a committed template" so the run reaches the job and fails at
+	// the request decode instead.
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(GetDefinition, func(context.Context, string) (*models.TemplateDefinition, error) {
+		return nil, ErrTemplateNotFound
+	})
+
+	// Other tests in this package switch the publisher while running in
+	// parallel; hold the publisher slot for the duration of this run so the
+	// async checks below observe only this test's events.
+	hookMu.Lock()
+	defer hookMu.Unlock()
+
 	r, bodies := webhooktest.Runtime(t, webhook.TypeTemplateBuildStarted, webhook.TypeTemplateBuildFailed)
 	SetWebhookPublisher(r.Publisher())
 	t.Cleanup(func() { SetWebhookPublisher(nil) })
@@ -248,4 +274,200 @@ func TestRedoJobAnnouncesItsStartOnTheRealPath(t *testing.T) {
 	require.NoError(t, db.Where("job_id = ?", "job-run-redo").First(&row).Error)
 	require.Equal(t, JobStatusFailed, row.Status)
 	require.True(t, row.AnnouncedStarted)
+}
+
+// TestRedoSuccessPublishesBuildCompletedAndMigrated drives runRedoTemplateImageJob
+// through its real in-process redistribution to READY. The regression this pins:
+// the local redo used to publish only migrated on success, so a subscriber that
+// closes build.started with completed/failed never saw it end.
+func TestRedoSuccessPublishesBuildCompletedAndMigrated(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-redo-ready", TemplateID: "tpl-redo-ready", SourceImageRef: "registry/img:4",
+		InstanceType: "SA2", Operation: JobOperationRedo, Status: JobStatusPending,
+		ResumePhase: JobPhaseDistributing, ArtifactID: "art-redo-ready",
+		RequestJSON: `{"request_id":"req-1","template_id":"tpl-redo-ready","instance_type":"SA2","source_image_ref":"registry/img:4"}`,
+	}).Error)
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(GetDefinition, func(context.Context, string) (*models.TemplateDefinition, error) {
+		return nil, ErrTemplateNotFound
+	})
+	patches.ApplyFunc(unmarshalTemplateImageJobRequest, func(string) (*types.CreateTemplateFromImageReq, error) {
+		return &types.CreateTemplateFromImageReq{
+			Request:        &types.Request{RequestID: "req-1"},
+			TemplateID:     "tpl-redo-ready",
+			InstanceType:   "SA2",
+			SourceImageRef: "registry/img:4",
+			Backend:        "xfs",
+		}, nil
+	})
+	patches.ApplyFunc(ListReplicas, func(context.Context, string) ([]models.TemplateReplica, error) {
+		return []models.TemplateReplica{{NodeID: "node-a", Status: ReplicaStatusFailed}}, nil
+	})
+	patches.ApplyFunc(resolveRedoTargets, func(string, *types.RedoTemplateFromImageReq, []models.TemplateReplica) ([]*node.Node, error) {
+		return []*node.Node{{InsID: "node-a", IP: "10.0.0.1", Healthy: true}}, nil
+	})
+	patches.ApplyFunc(rootfsArtifactReusableForRedo, func(context.Context, string) bool { return true })
+	patches.ApplyFunc(getRootfsArtifactByID, func(_ context.Context, _ string) (*models.RootfsArtifact, error) {
+		return &models.RootfsArtifact{ArtifactID: "art-redo-ready", Status: ArtifactStatusReady, GeneratedRequestJSON: "{}", ImageConfigJSON: "{}", Ext4Path: "/tmp/art.ext4"}, nil
+	})
+	patches.ApplyFunc(validateReusableRootfsArtifactFile, func(*models.RootfsArtifact) error { return nil })
+	patches.ApplyFunc(generateTemplateCreateRequest, func(context.Context, *types.CreateTemplateFromImageReq, *models.RootfsArtifact, DockerImageConfig, string) (*types.CreateCubeSandboxReq, error) {
+		return &types.CreateCubeSandboxReq{
+			InstanceType: "SA2",
+			Annotations:  map[string]string{constants.CubeAnnotationAppSnapshotTemplateID: "tpl-redo-ready"},
+		}, nil
+	})
+	patches.ApplyFunc(ensureRedoTemplateNotInUse, func(context.Context, string, string, string, bool, []*node.Node) error { return nil })
+	patches.ApplyFunc(cleanupRedoArtifactBeforeRedistribute, func(context.Context, string, string, string, []*node.Node) error { return nil })
+	patches.ApplyFunc(distributeRootfsArtifact, func(context.Context, *types.CreateTemplateFromImageReq, *types.CreateCubeSandboxReq, *models.RootfsArtifact, string, string) ([]*node.Node, int32, int32, int32, error) {
+		return []*node.Node{{InsID: "node-a", IP: "10.0.0.1", Healthy: true}}, 1, 1, 0, nil
+	})
+	patches.ApplyFunc(prepareRedoTemplateReplicas, func(context.Context, string, string, []models.TemplateReplica, []*node.Node, string) error {
+		return nil
+	})
+	patches.ApplyFunc(normalizeStoredTemplateRequest, func(req *types.CreateCubeSandboxReq, _ bool) (*types.CreateCubeSandboxReq, error) {
+		if req.Annotations == nil {
+			req.Annotations = map[string]string{}
+		}
+		req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID] = "tpl-redo-ready"
+		return req, nil
+	})
+	patches.ApplyFunc(ensureTemplateDefinitionWithOptions, func(context.Context, string, *types.CreateCubeSandboxReq, string, string, definitionCreateOptions) (bool, error) {
+		return true, nil
+	})
+	origList := listRedoTemplateSandboxes
+	t.Cleanup(func() { listRedoTemplateSandboxes = origList })
+	listRedoTemplateSandboxes = func(context.Context, *types.ListCubeSandboxReq) *types.ListCubeSandboxRes {
+		return &types.ListCubeSandboxRes{Ret: &types.Ret{RetCode: int(ec.ErrorCode_Success)}}
+	}
+	patches.ApplyFunc(createTemplateReplicasOnNodes, func(context.Context, string, *types.CreateCubeSandboxReq, []*node.Node, replicaRunOptions) ([]ReplicaStatus, error) {
+		return []ReplicaStatus{{NodeID: "node-a", Status: ReplicaStatusReady}}, nil
+	})
+	patches.ApplyFunc(refreshTemplateReplicaSummary, func(context.Context, string, string) (string, error) { return "", nil })
+	patches.ApplyFunc(GetTemplateInfo, func(_ context.Context, templateID string) (*TemplateInfo, error) {
+		return &TemplateInfo{TemplateID: templateID, Status: StatusReady}, nil
+	})
+
+	hookMu.Lock()
+	defer hookMu.Unlock()
+	r, bodies := webhooktest.Runtime(t, webhook.TypeTemplateBuildStarted, webhook.TypeTemplateBuildCompleted, webhook.TypeTemplateMigrated)
+	SetWebhookPublisher(r.Publisher())
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	runRedoTemplateImageJob(context.Background(), "job-redo-ready", &types.RedoTemplateFromImageReq{TemplateID: "tpl-redo-ready"}, "")
+
+	events := awaitEvents(t, bodies, webhook.TypeTemplateBuildStarted, webhook.TypeTemplateBuildCompleted, webhook.TypeTemplateMigrated)
+	completedData, _ := events[webhook.TypeTemplateBuildCompleted]["event_data"].(map[string]any)
+	require.Equal(t, "redo:SA2", completedData["build_mode"])
+	require.EqualValues(t, 1, completedData["ready_node_count"])
+	require.Equal(t, "job-redo-ready", events[webhook.TypeTemplateBuildCompleted]["sandbox_build_id"])
+
+	migratedData, _ := events[webhook.TypeTemplateMigrated]["event_data"].(map[string]any)
+	require.Equal(t, "SA2", migratedData["instance_type"])
+	require.EqualValues(t, 1, migratedData["ready_node_count"])
+
+	var row models.TemplateImageJob
+	require.NoError(t, db.Where("job_id = ?", "job-redo-ready").First(&row).Error)
+	require.Equal(t, JobStatusReady, row.Status)
+}
+
+// TestDeleteTemplatePublishesDeleted exercises the real delete flow (cleanup
+// seams only) and asserts template.lifecycle.deleted carries the instance type
+// and template id.
+func TestDeleteTemplatePublishesDeleted(t *testing.T) {
+	rec := stubDeleteFlow(t, false)
+	r, bodies := webhooktest.Runtime(t, webhook.TypeTemplateDeleted)
+	SetWebhookPublisher(r.Publisher())
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	err := deleteTemplateWithTargets(context.Background(), "tpl-del-webhook", &templateCleanupTargets{
+		InstanceType: "SA2",
+		ArtifactIDs:  map[string]struct{}{},
+		Locators:     []templateCleanupLocator{{NodeID: "node-a", NodeIP: "10.0.0.1"}},
+		Jobs:         []models.TemplateImageJob{{TemplateID: "tpl-del-webhook", Status: JobStatusReady}},
+	}, DeleteTemplateOptions{})
+	require.NoError(t, err)
+	require.Len(t, rec.stages, 4)
+
+	payload := awaitEvents(t, bodies, webhook.TypeTemplateDeleted)[webhook.TypeTemplateDeleted]
+	require.Equal(t, "tpl-del-webhook", payload["sandbox_template_id"])
+	data, _ := payload["event_data"].(map[string]any)
+	require.Equal(t, "SA2", data["instance_type"])
+}
+
+// TestSnapshotDeleteJobPublishesDeleted drives runSnapshotDeleteJob to its
+// committed boundary and asserts template.lifecycle.snapshot.deleted carries the
+// snapshot id and no error_message.
+func TestSnapshotDeleteJobPublishesDeleted(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	origReplicaCleanup := runReplicaCleanup
+	origMetadataCleanup := runMetadataCleanup
+	origJobCleanup := runTemplateJobCleanup
+	origArtifactCleanup := runArtifactCleanup
+	origReferenceCleanup := runSnapshotReferenceCleanup
+	t.Cleanup(func() {
+		runReplicaCleanup = origReplicaCleanup
+		runMetadataCleanup = origMetadataCleanup
+		runTemplateJobCleanup = origJobCleanup
+		runArtifactCleanup = origArtifactCleanup
+		runSnapshotReferenceCleanup = origReferenceCleanup
+	})
+	runReplicaCleanup = func(context.Context, string, []templateCleanupLocator, string) error { return nil }
+	runMetadataCleanup = func(context.Context, string) error { return nil }
+	runTemplateJobCleanup = func(context.Context, string) error { return nil }
+	runArtifactCleanup = func(context.Context, string, *templateCleanupTargets) error { return nil }
+	runSnapshotReferenceCleanup = func(context.Context, string, *templateCleanupTargets) error { return nil }
+
+	patches.ApplyFunc(updateTemplateImageJob, func(context.Context, string, map[string]any) error { return nil })
+	patches.ApplyFunc(discoverTemplateCleanupTargets, func(context.Context, string, string) (*templateCleanupTargets, error) {
+		return &templateCleanupTargets{ArtifactIDs: map[string]struct{}{}}, nil
+	})
+	patches.ApplyFunc(snapshotDeleteLocators, func(*templateCleanupTargets) ([]templateCleanupLocator, error) { return nil, nil })
+	patches.ApplyFunc(invalidateTemplateCaches, func(string) {})
+	origCount := countActiveSnapshotRuntimeRefsFn
+	t.Cleanup(func() { countActiveSnapshotRuntimeRefsFn = origCount })
+	countActiveSnapshotRuntimeRefsFn = func(context.Context, string) (int64, error) { return 0, nil }
+
+	r, bodies := webhooktest.Runtime(t, webhook.TypeSnapshotDeleted)
+	SetWebhookPublisher(r.Publisher())
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	require.NoError(t, runSnapshotDeleteJob(context.Background(), "job-snap-del", "snap-del-webhook"))
+
+	payload := awaitEvents(t, bodies, webhook.TypeSnapshotDeleted)[webhook.TypeSnapshotDeleted]
+	require.Equal(t, "snap-del-webhook", payload["snapshot_id"])
+	require.NotContains(t, payload, "event_data")
+}
+
+// TestSnapshotRollbackPublishesNewGen drives runSnapshotRollbackJob to success
+// and asserts template.lifecycle.snapshot.rollback.completed carries the new
+// generation returned by the rollback RPC.
+func TestSnapshotRollbackPublishesNewGen(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	patches.ApplyFunc(cubelet.RollbackSandbox, func(context.Context, string, *cubebox.RollbackSandboxRequest) (*cubebox.RollbackSandboxResponse, error) {
+		return &cubebox.RollbackSandboxResponse{Ret: &ec.Ret{RetCode: ec.ErrorCode_Success}, NewGen: 7}, nil
+	})
+	patches.ApplyFunc(AttachSnapshotRuntimeBinding, func(context.Context, SnapshotRuntimeRefInfo, string) error { return nil })
+	patches.ApplyFunc(updateTemplateImageJob, func(context.Context, string, map[string]any) error { return nil })
+	patches.ApplyFunc(recordSnapshotRollbackResult, func(bool) {})
+
+	r, bodies := webhooktest.Runtime(t, webhook.TypeSnapshotRollback)
+	SetWebhookPublisher(r.Publisher())
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	require.NoError(t, runSnapshotRollbackJob(context.Background(), "job-rb", "sb-rb", "snap-rb", "node-1", "10.0.0.1",
+		ReplicaStatus{}, 7, 0, "xfs"))
+
+	payload := awaitEvents(t, bodies, webhook.TypeSnapshotRollback)[webhook.TypeSnapshotRollback]
+	require.Equal(t, "snap-rb", payload["snapshot_id"])
+	require.Equal(t, "sb-rb", payload["sandbox_id"])
+	data, _ := payload["event_data"].(map[string]any)
+	require.EqualValues(t, 7, data["new_gen"])
 }

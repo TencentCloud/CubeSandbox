@@ -179,11 +179,7 @@ func protocolData(eventType string, p *ProtocolEventData) (map[string]any, error
 		(p.ResumeMode != "" && eventType != TypeResumed) ||
 		(p.KillReason != "" && eventType != TypeKilled) ||
 		((p.SetTimeout != nil || p.NetworkEgress != nil) && eventType != TypeUpdated) {
-		// Template and snapshot events carry their own data via TemplateInfo/ErrorMsg,
-		// so the above guard does not apply to them.
-		if !IsTemplateEvent(eventType) && !IsSnapshotEvent(eventType) {
-			return nil, fmt.Errorf("%w: fields do not belong to event type", ErrInvalidEvent)
-		}
+		return nil, fmt.Errorf("%w: fields do not belong to event type", ErrInvalidEvent)
 	}
 	data := make(map[string]any)
 	if p.SandboxMetadata != nil {
@@ -221,43 +217,39 @@ func protocolData(eventType string, p *ProtocolEventData) (map[string]any, error
 		}
 		data["kill_reason"] = reason
 	case TypeTemplateBuildStarted:
-		data["source_image_ref"] = p.SourceImageRef
-		data["instance_type"] = p.InstanceType
-		data["build_mode"] = p.BuildMode
+		putString(data, "source_image_ref", p.SourceImageRef)
+		putString(data, "instance_type", p.InstanceType)
+		putString(data, "build_mode", p.BuildMode)
 	case TypeTemplateBuildCompleted:
-		data["source_image_ref"] = p.SourceImageRef
-		data["artifact_id"] = p.ArtifactID
-		data["instance_type"] = p.InstanceType
-		data["build_mode"] = p.BuildMode
-		if p.ReadyNodeCount >= 0 {
+		putString(data, "source_image_ref", p.SourceImageRef)
+		putString(data, "artifact_id", p.ArtifactID)
+		putString(data, "instance_type", p.InstanceType)
+		putString(data, "build_mode", p.BuildMode)
+		if p.HasReadyNodeCount {
 			data["ready_node_count"] = p.ReadyNodeCount
 		}
 	case TypeTemplateBuildFailed:
-		data["source_image_ref"] = p.SourceImageRef
-		data["instance_type"] = p.InstanceType
-		if p.ErrorMsg != "" {
-			data["error_message"] = p.ErrorMsg
-		}
-		data["build_mode"] = p.BuildMode
+		putString(data, "source_image_ref", p.SourceImageRef)
+		putString(data, "instance_type", p.InstanceType)
+		putString(data, "error_message", p.ErrorMsg)
+		putString(data, "build_mode", p.BuildMode)
 	case TypeTemplateDeleted:
-		data["instance_type"] = p.InstanceType
+		putString(data, "instance_type", p.InstanceType)
 	case TypeTemplateMigrated:
-		data["instance_type"] = p.InstanceType
-		if p.ReadyNodeCount >= 0 {
+		putString(data, "instance_type", p.InstanceType)
+		if p.HasReadyNodeCount {
 			data["ready_node_count"] = p.ReadyNodeCount
 		}
 	case TypeSnapshotCreated:
-		data["backend"] = p.InstanceType
+		putString(data, "backend", p.SnapshotBackend)
 	case TypeSnapshotDeleted:
-		if p.ErrorMsg != "" {
-			data["error_message"] = p.ErrorMsg
-		}
+		// A committed delete has nothing to report beyond the snapshot id.
 	case TypeSnapshotRollback:
-		data["new_gen"] = p.NewGen
-	case TypeVolumeCreated, TypeVolumeDeleted:
-		if p.VolumeDriver != "" {
-			data["volume_driver"] = p.VolumeDriver
+		if p.NewGen > 0 {
+			data["new_gen"] = p.NewGen
 		}
+	case TypeVolumeCreated, TypeVolumeDeleted:
+		putString(data, "volume_driver", p.VolumeDriver)
 	}
 	if eventType == TypePaused || eventType == TypeKilled {
 		execution := ExecutionData{}
@@ -279,4 +271,12 @@ func protocolData(eventType string, p *ProtocolEventData) (map[string]any, error
 		data["execution"] = execution
 	}
 	return data, nil
+}
+
+// putString adds key only when the value is non-empty, so an event whose
+// source carried no value omits the field instead of publishing "".
+func putString(data map[string]any, key, value string) {
+	if value != "" {
+		data[key] = value
+	}
 }

@@ -98,7 +98,7 @@ func finishTemplateImageJobAfterArtifact(
 	// pipeline silently not executing at all.
 	logger.Infof("distribute artifact: expected=%d ready=%d failed=%d err=%v",
 		expected, ready, failed, distErr)
-	if err := updateTemplateImageJob(ctx, jobID, map[string]any{
+	if updated, err := transitionTemplateImageJob(ctx, jobID, JobStatusRunning, map[string]any{
 		"phase":               JobPhaseCreatingTemplate,
 		"progress":            85,
 		"expected_node_count": expected,
@@ -107,6 +107,8 @@ func finishTemplateImageJobAfterArtifact(
 		"error_message":       errorString(distErr),
 	}); err != nil {
 		logger.Errorf("update distribution status fail: %v", err)
+	} else if !updated {
+		logger.Warnf("template job is already terminal, distribution status update skipped: job_id=%s", jobID)
 	}
 	// Zero ready nodes is terminal, whatever the reason.
 	if failErr := distributionFailure(expected, ready, distErr); failErr != nil {
@@ -116,8 +118,8 @@ func finishTemplateImageJobAfterArtifact(
 		// per-node error messages recorded during distribution do not survive
 		// it; the job row is the only place the reason can still be read
 		// afterwards, and it must be written even if cleanup then fails.
-		if err := updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":        JobStatusFailed,
+		// The write is conditional and publishes build.failed when it lands.
+		if err := failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseDistributing,
 			"progress":      100,
 			"error_message": failErr.Error(),
@@ -133,12 +135,13 @@ func finishTemplateImageJobAfterArtifact(
 	}
 	jobRecord, err := getTemplateImageJobRecordByID(ctx, jobID)
 	if err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":        JobStatusFailed,
+		if writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseCreatingTemplate,
 			"progress":      100,
 			"error_message": fmt.Sprintf("load template image job before replica creation: %v", err),
-		})
+		}); writeErr != nil {
+			logger.Errorf("record job failure on job fail: %v", writeErr)
+		}
 		return err
 	}
 	if jobRecord.Operation == JobOperationRedo {
@@ -147,13 +150,14 @@ func finishTemplateImageJobAfterArtifact(
 			listErr = prepareRedoTemplateReplicas(ctx, req.TemplateID, generatedReq.InstanceType, existingReplicas, readyTargets, storageBackendFromCreate(generatedReq))
 		}
 		if listErr != nil {
-			_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-				"status":          JobStatusFailed,
+			if writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
 				"phase":           JobPhaseCreatingTemplate,
 				"progress":        100,
 				"template_status": StatusFailed,
 				"error_message":   listErr.Error(),
-			})
+			}); writeErr != nil {
+				logger.Errorf("record job failure on job fail: %v", writeErr)
+			}
 			return listErr
 		}
 	}
@@ -171,13 +175,14 @@ func finishTemplateImageJobAfterArtifact(
 	endRegistry(registryErr)
 	if registryErr != nil {
 		err = registryErr
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":          JobStatusFailed,
+		if writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":           JobPhaseCreatingTemplate,
 			"progress":        100,
 			"template_status": StatusFailed,
 			"error_message":   registryErr.Error(),
-		})
+		}); writeErr != nil {
+			logger.Errorf("record job failure on job fail: %v", writeErr)
+		}
 		return err
 	}
 
@@ -207,20 +212,26 @@ func finishTemplateImageJobAfterArtifact(
 			}
 		}
 		failure := map[string]any{
-			"status":          JobStatusFailed,
 			"phase":           JobPhaseCreatingTemplate,
 			"progress":        100,
 			"template_status": StatusFailed,
 			"error_message":   err.Error(),
 		}
+		var step string
 		switch {
 		case persistErr != nil:
-			_ = completeReplicaJob(ctx, jobID, replicas, "PersistReplica", failure)
+			step = "PersistReplica"
 		case info == nil:
-			_ = completeReplicaJob(ctx, jobID, replicas, "FinalizeTemplate", failure)
+			step = "FinalizeTemplate"
 		default:
 			// A non-nil result with an error means all replicas failed.
-			_ = completeSnapshotJob(ctx, jobID, replicas, failure)
+			step = "AppSnapshot"
+		}
+		failed, writeErr := completeReplicaJobTransition(ctx, jobID, replicas, step, JobStatusFailed, failure)
+		if writeErr != nil {
+			logger.Errorf("record template failure on job fail: %v", writeErr)
+		} else if failed {
+			PublishTemplateBuildFailedForJob(ctx, jobID)
 		}
 		return err
 	}
@@ -241,8 +252,7 @@ func finishTemplateImageJobAfterArtifact(
 	if errorMessage == "" && claimWarning != "" {
 		errorMessage = claimWarning
 	}
-	writeErr := completeSnapshotJob(finalizeCtx, jobID, replicas, map[string]any{
-		"status":          jobStatus,
+	transitioned, writeErr := completeSnapshotJobTransition(finalizeCtx, jobID, jobStatus, replicas, map[string]any{
 		"phase":           jobPhase,
 		"progress":        100,
 		"template_status": info.Status,
@@ -254,7 +264,18 @@ func finishTemplateImageJobAfterArtifact(
 		spanErr = errors.New("template status failed")
 	}
 	endFinalize(spanErr)
+	if writeErr != nil {
+		// The terminal write did not land: the row is still active and the
+		// caller must not announce a state it never persisted.
+		return fmt.Errorf("record template job terminal status: %w", writeErr)
+	}
+	if !transitioned {
+		// A concurrent terminal writer (force delete) already ended this job;
+		// its outcome, not this one, is what the row and subscribers see.
+		return fmt.Errorf("template job %s is already terminal", jobID)
+	}
 	if jobStatus == JobStatusFailed {
+		PublishTemplateBuildFailedForJob(ctx, jobID)
 		return fmt.Errorf("template creation failed: %s", errorMessage)
 	}
 	return nil

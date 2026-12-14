@@ -118,9 +118,9 @@ func TestRestoreRejectsBodyWithWrongIdentity(t *testing.T) {
 // a name added to one without the other is either uncapturable or unusable as a
 // subscription filter.
 func TestEventTableMatchesCategoryPredicates(t *testing.T) {
-	require.Len(t, webhookEventNames, MaxEventsPerSubscription)
-	seen := make(map[string]bool, len(webhookEventNames))
-	for _, typ := range webhookEventNames {
+	require.Len(t, eventCategory, MaxEventsPerSubscription)
+	seen := make(map[string]bool, len(eventCategory))
+	for typ := range eventCategory {
 		require.True(t, validType(typ), typ)
 		require.True(t,
 			IsSandboxEvent(typ) || IsTemplateEvent(typ) || IsSnapshotEvent(typ) || IsVolumeEvent(typ),

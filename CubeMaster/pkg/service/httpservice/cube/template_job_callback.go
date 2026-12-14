@@ -171,18 +171,6 @@ func handleTemplateJobStatusCallback(c *gin.Context) {
 	ctx, endCallback := traceTemplateJobCallback(ctx, c.Request.Header, jobID, builtReport)
 	defer func() { endCallback(callbackErr) }()
 
-	// A retried FAILED report is legal -- ValidateTemplateJobStatusTransition
-	// allows re-reporting a terminal state -- and the conditional update below
-	// accepts it, so the prior status decides whether this callback is the one
-	// that announces build.failed. Read it only for FAILED: every other status
-	// is judged by the update itself.
-	alreadyFailed := false
-	if newStatus, ok := values["status"].(string); ok && strings.EqualFold(newStatus, templatecenter.JobStatusFailed) {
-		if prior, err := templatecenter.GetTemplateImageJobRecordByID(ctx, jobID); err == nil && prior != nil {
-			alreadyFailed = strings.EqualFold(prior.Status, templatecenter.JobStatusFailed)
-		}
-	}
-
 	// Conditional update: guards live in the UPDATE's WHERE (not a preceding
 	// SELECT). Terminal jobs cannot be rewritten, and a retried BUILT report
 	// cannot move an already claimed distribution back to BUILT.
@@ -202,6 +190,23 @@ func handleTemplateJobStatusCallback(c *gin.Context) {
 				c.JSON(http.StatusOK, gin.H{"status": "ok"})
 				return
 			}
+		} else if strings.EqualFold(newStatus, templatecenter.JobStatusFailed) {
+			// A FAILED report is CubeTemplateCenter's own terminal boundary for a
+			// build (its builder error report, and the stale-job reconciler). It
+			// shares the single conditional FAILED write + build.failed publish
+			// helper with the local paths: the write only touches a non-terminal
+			// row, and only the call that transitioned the row publishes, so a
+			// retried or concurrent FAILED report cannot emit a second event.
+			if err := templatecenter.FailTemplateImageJob(ctx, jobID, values); err != nil {
+				if errors.Is(err, templatecenter.ErrTerminalJobStatusFlip) {
+					log.G(ctx).Warnf("template job status callback rejected: job_id=%s err=%v", jobID, err)
+					c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+					return
+				}
+				log.G(ctx).Errorf("template job status callback: update fail: job_id=%s err=%v", jobID, err)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
 		} else if err := templatecenter.UpdateTemplateImageJobIfTransitionAllowed(ctx, jobID, values, newStatus); err != nil {
 			if errors.Is(err, templatecenter.ErrTerminalJobStatusFlip) {
 				log.G(ctx).Warnf("template job status callback rejected: job_id=%s err=%v", jobID, err)
@@ -211,17 +216,6 @@ func handleTemplateJobStatusCallback(c *gin.Context) {
 			log.G(ctx).Errorf("template job status callback: update fail: job_id=%s err=%v", jobID, err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
-		} else if strings.EqualFold(newStatus, templatecenter.JobStatusFailed) {
-			// A FAILED report is CubeTemplateCenter's own terminal boundary for a
-			// build (its builder error report, and the stale-job reconciler). It
-			// never passes through failTemplateImageJob, so without this the
-			// primary failure path announced nothing. Publishing only after the
-			// write landed keeps the event from describing a status the row never
-			// reached; skipping a re-reported FAILED keeps one failure from
-			// arriving twice with two different ids.
-			if !alreadyFailed {
-				templatecenter.PublishTemplateBuildFailedForJob(ctx, jobID)
-			}
 		}
 	} else {
 		if err := templatecenter.UpdateTemplateImageJob(ctx, jobID, values); err != nil {

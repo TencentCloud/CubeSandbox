@@ -183,11 +183,16 @@ published after the state it announces is persisted, and never retracted.
   builder status callback, a resume after a Master restart, the BUILT reconciler,
   a redo that fails mid-redistribution, and a force delete of the template. The
   announcement is recorded on the job row, so a resumed job does not announce the
-  same start twice and a failure is never published without its start.
+  same start twice, and a failure is published only after the FAILED row landed;
+  a failure that had no start (a pre-existing job, or a failure before the start
+  boundary) is still published. Pairing is best-effort at-least-once: a crash
+  between claiming the start and publishing it can leave the pair incomplete.
 - **Template**: `deleted` fires when cleanup succeeded for every target, right
   before the delete call returns. `migrated` fires only for a redo whose job ended
-  `READY`; a redo that fails or rolls back publishes nothing, so a subscriber
-  never sees a migration that was reverted.
+  `READY` (alongside `build.completed`, whether the redo redistributed in-process
+  or rebuilt through CubeTemplateCenter); a redo that fails emits `build.failed`
+  instead and does not publish `migrated`, so a subscriber never sees a migration
+  that was reverted.
 - **Snapshots**: one snapshot success is **two** events — `checkpointed`
   identified by `sandbox_id`, and `snapshot.created` identified by `snapshot_id`
   — so a consumer that treats a snapshot as a resource can correlate it with
@@ -221,12 +226,14 @@ Webhooks use an E2B-compatible `v2` JSON envelope (without claiming complete par
 | --- | --- |
 | `id` | Unique event UUID. **Stable across retries and multi-subscription fanout — use this for deduplication** |
 | `version` | Always `"v2"` |
-| `type` | One of the 6 full event names |
+| `type` | One of the 16 full event names (see section 2) |
 | `timestamp` | Capture time in UTC RFC3339Nano (not the HTTP send time) |
-| `sandbox_id` | Sandbox ID |
-| `sandbox_template_id` | Template ID when already known (create, pause, resume, checkpoint); `""` for timeout/network updates and kill |
+| `sandbox_id` | Sandbox ID; `""` for template, snapshot and volume events |
+| `sandbox_template_id` | Template ID on template events; the source template on snapshot events when known; on sandbox events, the template when already known (create, pause, resume, checkpoint) and `""` for timeout/network updates and kill |
+| `snapshot_id` | Snapshot ID on snapshot events; omitted on other events |
+| `volume_id` | Volume ID on volume events; omitted on other events |
 | `sandbox_execution_id` | Always `""` (do not enforce strict UUID validation) |
-| `sandbox_build_id` | Always `""` |
+| `sandbox_build_id` | Build (job) ID on `build.*` and `migrated` events; `""` otherwise |
 | `sandbox_team_id` | Always `""` (do not enforce strict validation) |
 | `event_category` | Always `""` (key retained) |
 | `event_label` | Always `""` (key retained) |
@@ -313,11 +320,12 @@ Webhooks use an E2B-compatible `v2` JSON envelope (without claiming complete par
   - Empty lists are serialized as `null` rather than `[]`. When `allow_internet_access=false`, `denied_cidrs` becomes `["0.0.0.0/0"]`.
   - `allowed_ports` is a CubeSandbox extension to `v2` (normalized as `<host>:<port>:tcp|udp` or `<host>:icmp`) and is omitted when the request has no port-scoped entries. Strict decoders that reject unknown JSON keys should be updated before using port-scoped policies.
 - **Template, snapshot and volume `event_data`** (Cube extensions):
-  - `instance_type` and `build_mode` come from the job row, so the `started`, `completed` and `failed` events of one build agree.
+  - `instance_type` and `build_mode` come from the job row, so the `started`, `completed` and `failed` events of one build agree. Both are omitted when empty.
   - `error_message` appears only on `build.failed`, carrying the error persisted on the job row; it is absent when the row carried none. `snapshot.deleted` never carries one — it only fires on the committed boundary.
   - `ready_node_count` is `0` only when distribution reached no node; it is not a placeholder for "unknown".
-  - `source_image_ref` is the image the build was requested from, and is absent when the request carried none.
+  - `source_image_ref` is the image the build was requested from, and is absent when the request carried none. `artifact_id` is likewise omitted when empty.
   - `backend` on `snapshot.created` is the storage backend the commit actually used, not the request default. `new_gen` on `snapshot.rollback.completed` is omitted when zero. `volume_driver` names the plugin and is omitted when empty.
+  - Empty strings and zero values are omitted from `event_data` rather than written as `""` or `0`.
   - `event_data` is omitted entirely for events that carry no fields, for example `snapshot.deleted`.
 
 ---

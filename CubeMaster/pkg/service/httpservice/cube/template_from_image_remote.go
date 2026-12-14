@@ -125,34 +125,36 @@ func remoteTemplateBuildEnabled() bool {
 //     callCtx would be dropped, so the job would stay PENDING -- exactly what
 //     markForwardBuildJobFailed exists to prevent.
 //
-// updateTemplateImageJobFn is the lowest seam: the actual DB write. Tests stub
-// THIS (not markForwardBuildJobFailed) so the real context-creation logic in
+// failTemplateImageJobFn is the lowest seam over the shared conditional FAILED
+// write + build.failed publish helper. Tests stub THIS (not
+// markForwardBuildJobFailed) so the real context-creation logic in
 // markForwardBuildJobFailed runs and the ctx it produces can be observed.
 // Stubbing markForwardBuildJobFailed itself would bypass exactly the code under
 // test, which is the mistake that made the original tests assert the caller's
-// deadline-bound ctx instead of the fresh one.
-var updateTemplateImageJobFn = templatecenter.UpdateTemplateImageJob
+// deadline-bound ctx instead of the fresh one. Tests stub THIS so the real
+// context-creation logic in markForwardBuildJobFailed runs and the ctx it
+// produces can be observed.
+var failTemplateImageJobFn = templatecenter.FailTemplateImageJob
 
 // markForwardBuildJobFailed marks the job FAILED. It derives its context from
 // context.Background(), NOT from the caller's callCtx: by the time the submit's
 // 60s deadline fires, a callCtx-derived write would be dropped and the job
 // would stay PENDING -- exactly what this function exists to prevent. Asserted
 // by TestForwardBuildJobFailed*.
+//
+// The write is conditional (status NOT IN READY/FAILED) and build.failed is
+// published only if this call transitioned the row: a job that reached
+// BUILT/READY in the meantime is never rewritten to FAILED, and a failure the
+// builder callback already reported is not announced twice.
 func markForwardBuildJobFailed(ctx context.Context, jobID, msg string) {
 	// Persist failure even if the dispatch deadline has expired.
 	failCtx, failCancel := context.WithTimeout(telemetry.DetachTrace(context.Background(), ctx), 10*time.Second)
 	defer failCancel()
-	if err := updateTemplateImageJobFn(failCtx, jobID, map[string]any{
-		"status":        templatecenter.JobStatusFailed,
+	if err := failTemplateImageJobFn(failCtx, jobID, map[string]any{
 		"error_message": msg,
 	}); err != nil {
 		log.G(failCtx).Errorf("forward to templatecenter: mark job failed fail: job_id=%s err=%v", jobID, err)
-		return
 	}
-	// build.started is announced when the job is accepted for forwarding, so a
-	// forward failure has to close the pair: a subscriber that saw started would
-	// otherwise wait for a terminal event that never comes.
-	templatecenter.PublishTemplateBuildFailedForJob(failCtx, jobID)
 }
 
 func forwardBuildJobToTemplateCenter(jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL string, envdPayload *templatecenter.EnvdInjectionPayload, parent traceParent) {

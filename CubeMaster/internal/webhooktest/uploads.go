@@ -32,13 +32,15 @@ func SnapshotDB(t *testing.T) *gorm.DB {
 }
 
 // ReconcileUpload exercises the real upload completion path (polling, not a
-// callback). The caller has already executed the local lifecycle success, which
-// publishes at least one event; a snapshot resource publishes two, the sandbox
-// event and its companion snapshot event.
-func ReconcileUpload(t *testing.T, db *gorm.DB, table, snapshotID, terminal string, p *webhook.BufferedPublisher) {
+// callback). The caller has already executed the local lifecycle success and
+// states how many events it published: a pause snapshot publishes one
+// (paused), a user snapshot publishes two (checkpointed + snapshot.created).
+// The count is asserted exactly so a missing or duplicated companion event
+// cannot pass as "something was published".
+func ReconcileUpload(t *testing.T, db *gorm.DB, table, snapshotID, terminal string, p *webhook.BufferedPublisher, wantEvents int) {
 	t.Helper()
 	before := len(p.Events())
-	require.NotZero(t, before, "local success must already have published")
+	require.Equal(t, wantEvents, before, "local success must already have published exactly its own events")
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })

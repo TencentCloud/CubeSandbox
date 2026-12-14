@@ -50,10 +50,16 @@ type LifecycleFields struct {
 	ErrorMsg       string
 
 	// Snapshot lifecycle fields
-	NewGen uint32
+	SnapshotBackend string
+	NewGen          uint32
 
 	// Volume lifecycle fields
 	VolumeDriver string
+
+	// HasReadyNodeCount distinguishes a known count of zero from "the producer
+	// has no count to report"; without it every LifecycleFields zero value
+	// would publish ready_node_count: 0.
+	HasReadyNodeCount bool
 }
 
 func validateFields(f LifecycleFields) error {
@@ -63,7 +69,8 @@ func validateFields(f LifecycleFields) error {
 		len(f.PauseMode) > 16 || len(f.ResumeMode) > 16 ||
 		len(f.SourceImageRef) > maxStringBytes || len(f.InstanceType) > 128 ||
 		len(f.BuildMode) > buildModeLimit || len(f.ArtifactID) > maxStringBytes ||
-		len(f.ErrorMsg) > maxStringBytes || len(f.VolumeDriver) > volumeDriverLimit {
+		len(f.ErrorMsg) > maxStringBytes || len(f.VolumeDriver) > volumeDriverLimit ||
+		len(f.SnapshotBackend) > 32 {
 		return ErrCaptureTooLarge
 	}
 	total := 0
@@ -97,6 +104,7 @@ func cloneFields(f LifecycleFields) LifecycleFields {
 	f.BuildMode = strings.Clone(f.BuildMode)
 	f.ArtifactID = strings.Clone(f.ArtifactID)
 	f.ErrorMsg = strings.Clone(f.ErrorMsg)
+	f.SnapshotBackend = strings.Clone(f.SnapshotBackend)
 	f.VolumeDriver = strings.Clone(f.VolumeDriver)
 	return f
 }
@@ -108,33 +116,13 @@ func IsUserMetadataKey(key string) bool {
 	return key != "host-mount" && key != constants.Caller && !strings.HasPrefix(key, "cube.master.")
 }
 
-// TemplateLifecycleOpts carries the template build context a subscriber needs
-// to correlate build.started with build.completed/failed. Every field is
-// optional: a template event is identified by its template id, not by these.
-type TemplateLifecycleOpts struct {
-	SourceImageRef string
-	InstanceType   string
-	BuildMode      string
-	ArtifactID     string
-	ReadyNodeCount int32
-	ErrorMsg       string
-	NewGen         uint32
-	Metadata       map[string]string
-}
-
-func PrepareTemplateLifecycle(opts TemplateLifecycleOpts) LifecycleFields {
-	f := LifecycleFields{
-		SourceImageRef: opts.SourceImageRef,
-		InstanceType:   opts.InstanceType,
-		BuildMode:      opts.BuildMode,
-		ArtifactID:     opts.ArtifactID,
-		ReadyNodeCount: opts.ReadyNodeCount,
-		ErrorMsg:       opts.ErrorMsg,
-		NewGen:         opts.NewGen,
-	}
-	if opts.Metadata != nil {
-		f.Metadata = opts.Metadata
-	}
+// PrepareLifecycleFields validates and copies the module-specific lifecycle
+// fields a template, snapshot or volume producer wants to carry. Callers fill
+// the LifecycleFields directly instead of going through an intermediate
+// struct: every field is optional, and the event type decides which ones are
+// encoded. A producer that has a ready-node count sets HasReadyNodeCount so a
+// real zero is published while an absent count is omitted.
+func PrepareLifecycleFields(f LifecycleFields) LifecycleFields {
 	if validateFields(f) != nil {
 		return LifecycleFields{TooLarge: true}
 	}
@@ -145,11 +133,7 @@ func PrepareTemplateLifecycle(opts TemplateLifecycleOpts) LifecycleFields {
 // the only attribute a subscriber needs to route the event, and it cannot be
 // recovered from the volume id afterwards.
 func PrepareVolumeLifecycle(driver string) LifecycleFields {
-	f := LifecycleFields{VolumeDriver: driver}
-	if validateFields(f) != nil {
-		return LifecycleFields{TooLarge: true}
-	}
-	return cloneFields(f)
+	return PrepareLifecycleFields(LifecycleFields{VolumeDriver: driver})
 }
 
 // UserMetadata must run before template merging. The request constructor's
@@ -236,17 +220,19 @@ func quantityInteger(raw string, memory bool) *int64 {
 func mapLifecycle(c *CapturedEvent) *ProtocolEventData {
 	f := cloneFields(c.input.Fields)
 	p := &ProtocolEventData{
-		SandboxMetadata: f.Metadata,
-		PauseMode:       f.PauseMode,
-		ResumeMode:      f.ResumeMode,
-		SourceImageRef:  f.SourceImageRef,
-		InstanceType:    f.InstanceType,
-		BuildMode:       f.BuildMode,
-		ArtifactID:      f.ArtifactID,
-		ReadyNodeCount:  f.ReadyNodeCount,
-		ErrorMsg:        f.ErrorMsg,
-		NewGen:          f.NewGen,
-		VolumeDriver:    f.VolumeDriver,
+		SandboxMetadata:   f.Metadata,
+		PauseMode:         f.PauseMode,
+		ResumeMode:        f.ResumeMode,
+		SourceImageRef:    f.SourceImageRef,
+		InstanceType:      f.InstanceType,
+		BuildMode:         f.BuildMode,
+		ArtifactID:        f.ArtifactID,
+		ReadyNodeCount:    f.ReadyNodeCount,
+		ErrorMsg:          f.ErrorMsg,
+		SnapshotBackend:   f.SnapshotBackend,
+		NewGen:            f.NewGen,
+		VolumeDriver:      f.VolumeDriver,
+		HasReadyNodeCount: f.HasReadyNodeCount,
 	}
 	if c.input.Type == TypeUpdated {
 		if f.EndAtMS > 0 {

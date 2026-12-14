@@ -6,35 +6,39 @@
 // protocol encoding. Acceptance into memory does not imply durable delivery.
 package webhook
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+)
 
 const (
 	VersionV2        = "v2"
-	TypeCreated      = "sandbox.lifecycle.created"
-	TypeKilled       = "sandbox.lifecycle.killed"
-	TypePaused       = "sandbox.lifecycle.paused"
-	TypeResumed      = "sandbox.lifecycle.resumed"
-	TypeUpdated      = "sandbox.lifecycle.updated"
-	TypeCheckpointed = "sandbox.lifecycle.checkpointed"
+	TypeCreated      = constants.WebhookEventCreated
+	TypeKilled       = constants.WebhookEventKilled
+	TypePaused       = constants.WebhookEventPaused
+	TypeResumed      = constants.WebhookEventResumed
+	TypeUpdated      = constants.WebhookEventUpdated
+	TypeCheckpointed = constants.WebhookEventCheckpointed
 
 	// Template lifecycle events
-	TypeTemplateBuildStarted   = "template.lifecycle.build.started"
-	TypeTemplateBuildCompleted = "template.lifecycle.build.completed"
-	TypeTemplateBuildFailed    = "template.lifecycle.build.failed"
-	TypeTemplateDeleted        = "template.lifecycle.deleted"
+	TypeTemplateBuildStarted   = constants.WebhookEventTemplateBuildStarted
+	TypeTemplateBuildCompleted = constants.WebhookEventTemplateBuildCompleted
+	TypeTemplateBuildFailed    = constants.WebhookEventTemplateBuildFailed
+	TypeTemplateDeleted        = constants.WebhookEventTemplateDeleted
 	// TypeTemplateMigrated is emitted when a template is redistributed
 	// to a new set of nodes via the redo/migrate flow.
-	TypeTemplateMigrated = "template.lifecycle.migrated"
+	TypeTemplateMigrated = constants.WebhookEventTemplateMigrated
 
 	// Snapshot lifecycle events
-	TypeSnapshotCreated  = "template.lifecycle.snapshot.created"
-	TypeSnapshotDeleted  = "template.lifecycle.snapshot.deleted"
-	TypeSnapshotRollback = "template.lifecycle.snapshot.rollback.completed"
+	TypeSnapshotCreated  = constants.WebhookEventSnapshotCreated
+	TypeSnapshotDeleted  = constants.WebhookEventSnapshotDeleted
+	TypeSnapshotRollback = constants.WebhookEventSnapshotRollback
 
 	// Volume lifecycle events. A volume is its own resource with its own id, so
 	// it sits beside the sandbox and template families rather than under them.
-	TypeVolumeCreated = "volume.lifecycle.created"
-	TypeVolumeDeleted = "volume.lifecycle.deleted"
+	TypeVolumeCreated = constants.WebhookEventVolumeCreated
+	TypeVolumeDeleted = constants.WebhookEventVolumeDeleted
 )
 
 // Origin identifies internal operations and is never part of the public body.
@@ -47,72 +51,42 @@ const (
 	OriginPauseTeardown        Origin = "pause_teardown"
 )
 
-// webhookEventNames is the single source of truth for the accepted types. Both
-// the membership check and the per-subscription bound derive from it, so a
-// subscription that lists every supported event stays valid.
-var webhookEventNames = []string{
-	TypeCreated, TypeKilled, TypePaused, TypeResumed, TypeUpdated, TypeCheckpointed,
-
-	TypeTemplateBuildStarted, TypeTemplateBuildCompleted, TypeTemplateBuildFailed,
-	TypeTemplateDeleted, TypeTemplateMigrated,
-
-	TypeSnapshotCreated, TypeSnapshotDeleted, TypeSnapshotRollback,
-
-	TypeVolumeCreated, TypeVolumeDeleted,
-}
+// eventCategory is the accepted-name table shared through pkg/base/constants:
+// membership, the per-subscription bound and the Is*Event predicates all
+// derive from it.
+var eventCategory = constants.WebhookEventCategories
 
 // MaxEventsPerSubscription bounds one subscription's filter; subscribing to
 // every supported type must be accepted.
-var MaxEventsPerSubscription = len(webhookEventNames)
+var MaxEventsPerSubscription = len(eventCategory)
 
 func validType(eventType string) bool {
-	for _, name := range webhookEventNames {
-		if name == eventType {
-			return true
-		}
-	}
-	return false
+	_, ok := eventCategory[eventType]
+	return ok
+}
+
+func categoryOf(eventType string) string {
+	return eventCategory[eventType]
 }
 
 // IsSandboxEvent reports whether the event type belongs to the sandbox category.
 func IsSandboxEvent(eventType string) bool {
-	switch eventType {
-	case TypeCreated, TypeKilled, TypePaused, TypeResumed, TypeUpdated, TypeCheckpointed:
-		return true
-	default:
-		return false
-	}
+	return categoryOf(eventType) == constants.WebhookCategorySandbox
 }
 
 // IsTemplateEvent reports whether the event type belongs to the template category.
 func IsTemplateEvent(eventType string) bool {
-	switch eventType {
-	case TypeTemplateBuildStarted, TypeTemplateBuildCompleted, TypeTemplateBuildFailed,
-		TypeTemplateDeleted, TypeTemplateMigrated:
-		return true
-	default:
-		return false
-	}
+	return categoryOf(eventType) == constants.WebhookCategoryTemplate
 }
 
 // IsSnapshotEvent reports whether the event type belongs to the snapshot category.
 func IsSnapshotEvent(eventType string) bool {
-	switch eventType {
-	case TypeSnapshotCreated, TypeSnapshotDeleted, TypeSnapshotRollback:
-		return true
-	default:
-		return false
-	}
+	return categoryOf(eventType) == constants.WebhookCategorySnapshot
 }
 
 // IsVolumeEvent reports whether the event type belongs to the volume category.
 func IsVolumeEvent(eventType string) bool {
-	switch eventType {
-	case TypeVolumeCreated, TypeVolumeDeleted:
-		return true
-	default:
-		return false
-	}
+	return categoryOf(eventType) == constants.WebhookCategoryVolume
 }
 
 func (o Origin) Allows(eventType string) bool {

@@ -551,12 +551,19 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		logger.Errorf("lookup redo job fail: %v", err)
 		return
 	}
-	if err := updateTemplateImageJob(ctx, jobID, map[string]any{
-		"status":   JobStatusRunning,
+	// The start transition is conditional on the job not having ended yet: a
+	// force delete may have already moved the row to FAILED (and closed its
+	// pair with build.failed) while this goroutine was starting up.
+	started, err := transitionTemplateImageJob(ctx, jobID, JobStatusRunning, map[string]any{
 		"phase":    jobRecord.ResumePhase,
 		"progress": 5,
-	}); err != nil {
+	})
+	if err != nil {
 		logger.Errorf("update redo job start fail: %v", err)
+		return
+	}
+	if !started {
+		logger.Warnf("redo job is already terminal, skipping run: job_id=%s status=%s", jobID, jobRecord.Status)
 		return
 	}
 	// From the subscriber's side this redo is a build: it produces a new
@@ -786,15 +793,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		JobID:      jobID,
 	})
 	if snapshotErr != nil {
-		if writeErr := completeReplicaJob(ctx, jobID, replicas, "PersistReplica", map[string]any{
-			"status":          JobStatusFailed,
-			"phase":           JobPhaseSnapshotting,
-			"progress":        100,
-			"template_status": StatusFailed,
-			"error_message":   snapshotErr.Error(),
-		}); writeErr != nil {
-			logger.Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, writeErr)
-		}
+		failRedoAfterReplicas(ctx, jobID, replicas, "PersistReplica", snapshotErr.Error())
 		return
 	}
 	// refreshTemplateReplicaSummary claims the alias *before* publishing the
@@ -802,44 +801,28 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	// resolve the alias (closes the redo/claim publish-ordering race).
 	claimWarning, err := refreshTemplateReplicaSummary(ctx, req.TemplateID, jobID)
 	if err != nil {
-		if writeErr := completeReplicaJob(ctx, jobID, replicas, "RefreshTemplateReplicaSummary", map[string]any{
-			"status":          JobStatusFailed,
-			"phase":           JobPhaseSnapshotting,
-			"progress":        100,
-			"template_status": StatusFailed,
-			"error_message":   err.Error(),
-		}); writeErr != nil {
-			logger.Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, writeErr)
-		}
+		failRedoAfterReplicas(ctx, jobID, replicas, "RefreshTemplateReplicaSummary", err.Error())
 		return
 	}
 	info, err := GetTemplateInfo(ctx, req.TemplateID)
 	if err != nil {
-		if writeErr := completeReplicaJob(ctx, jobID, replicas, "GetTemplateInfo", map[string]any{
-			"status":          JobStatusFailed,
-			"phase":           JobPhaseSnapshotting,
-			"progress":        100,
-			"template_status": StatusFailed,
-			"error_message":   err.Error(),
-		}); writeErr != nil {
-			logger.Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, writeErr)
-		}
+		failRedoAfterReplicas(ctx, jobID, replicas, "GetTemplateInfo", err.Error())
 		return
-	}
-	finalStatus := JobStatusReady
-	finalPhase := JobPhaseReady
-	if info.Status == StatusFailed {
-		finalStatus = JobStatusFailed
-		finalPhase = JobPhaseSnapshotting
 	}
 	resultPayload, _ := json.Marshal(info)
 	errorMessage := info.LastError
 	if errorMessage == "" && claimWarning != "" {
 		errorMessage = claimWarning
 	}
-	writeErr := completeSnapshotJob(ctx, jobID, replicas, map[string]any{
-		"status":           finalStatus,
-		"phase":            finalPhase,
+	if info.Status == StatusFailed {
+		failRedoAfterReplicas(ctx, jobID, replicas, "AppSnapshot", errorMessage)
+		return
+	}
+	// Terminal READY write, conditional on the row not having ended already: a
+	// concurrent force delete must not be turned back into READY, and only the
+	// write that landed may announce the completion.
+	values := map[string]any{
+		"phase":            JobPhaseReady,
 		"progress":         100,
 		"artifact_id":      artifact.ArtifactID,
 		"artifact_status":  artifact.Status,
@@ -847,20 +830,42 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		"ready_node_count": len(readyTargets),
 		"result_json":      string(resultPayload),
 		"error_message":    errorMessage,
-	})
-	if writeErr != nil {
-		log.G(ctx).Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, writeErr)
+	}
+	ready, err := completeSnapshotJobTransition(ctx, jobID, JobStatusReady, replicas, values)
+	if err != nil {
+		log.G(ctx).Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, err)
+		return
+	}
+	if !ready {
+		log.G(ctx).Warnf("redo job is already terminal, READY write skipped: job_id=%s", jobID)
+		return
 	}
 	// A redo IS the migrate/redistribute flow: the template now serves from its
-	// new node set. Publish only on the READY outcome, and only once the
-	// terminal row landed — the event is rebuilt from that row so it cannot
-	// announce a redistribution the database never recorded.
-	if finalStatus == JobStatusReady && writeErr == nil {
-		publishTemplateMigratedForJob(ctx, jobID)
+	// new node set. The shared completion helper publishes build.completed and,
+	// because the job is a redo, template.lifecycle.migrated — both rebuilt
+	// from the row that just reached READY.
+	publishTemplateBuildCompletionForJob(ctx, jobID, artifact.ArtifactID)
+}
+
+// failRedoAfterReplicas marks a redo job FAILED after replica work and closes
+// its build pair through the shared conditional write. It passes the replica
+// build tails to the terminal write so the failure diagnostics stay the same
+// as on the success path.
+func failRedoAfterReplicas(ctx context.Context, jobID string, replicas []ReplicaStatus, step, message string) {
+	failure := map[string]any{
+		"phase":           JobPhaseSnapshotting,
+		"progress":        100,
+		"template_status": StatusFailed,
+		"error_message":   message,
 	}
-	// The other terminal outcome: a redo that ended FAILED is a build that
-	// failed, so it closes its own start the same way a forwarded build does.
-	if finalStatus == JobStatusFailed && writeErr == nil {
-		PublishTemplateBuildFailedForJob(ctx, jobID)
+	failed, writeErr := completeSnapshotJobTransition(ctx, jobID, JobStatusFailed, replicas, failure)
+	if writeErr != nil {
+		log.G(ctx).Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, writeErr)
+		return
 	}
+	if !failed {
+		log.G(ctx).Warnf("redo job is already terminal, FAILED write skipped: job_id=%s", jobID)
+		return
+	}
+	PublishTemplateBuildFailedForJob(ctx, jobID)
 }

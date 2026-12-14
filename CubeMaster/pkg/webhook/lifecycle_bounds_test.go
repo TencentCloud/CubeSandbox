@@ -7,7 +7,9 @@ package webhook
 import (
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,7 +24,7 @@ func TestTemplateBuildModeFitsLongestInstanceType(t *testing.T) {
 		in := captureInput(TypeTemplateBuildStarted)
 		in.SandboxID = ""
 		in.BuildID = "job-1"
-		in.Fields = PrepareTemplateLifecycle(TemplateLifecycleOpts{
+		in.Fields = PrepareLifecycleFields(LifecycleFields{
 			InstanceType: instanceType,
 			BuildMode:    mode,
 		})
@@ -55,7 +57,7 @@ func TestBuildFailedCarriesInstanceType(t *testing.T) {
 	in := captureInput(TypeTemplateBuildFailed)
 	in.SandboxID = ""
 	in.BuildID = "job-1"
-	in.Fields = PrepareTemplateLifecycle(TemplateLifecycleOpts{
+	in.Fields = PrepareLifecycleFields(LifecycleFields{
 		SourceImageRef: "registry/img:1",
 		InstanceType:   "SA2",
 		BuildMode:      "remote:SA2",
@@ -75,4 +77,45 @@ func TestBuildFailedCarriesInstanceType(t *testing.T) {
 	require.Equal(t, "SA2", data["instance_type"])
 	require.Equal(t, "remote:SA2", data["build_mode"])
 	require.Equal(t, "build boom", data["error_message"])
+}
+
+// TestEmptyAndZeroEventDataFieldsAreOmitted pins the encoder contract the docs
+// promise: a value the producer did not carry is absent from event_data, not
+// written as "" or 0.
+func TestEmptyAndZeroEventDataFieldsAreOmitted(t *testing.T) {
+	newCaptured := func(eventType string, fields LifecycleFields) (*CapturedEvent, *Event) {
+		t.Helper()
+		captured, err := Capture(CaptureInput{
+			ID:         uuid.MustParse("d12727fc-ab97-43d8-80cf-556cc1215017"),
+			Type:       eventType,
+			Origin:     OriginLifecycle,
+			TemplateID: "tpl-1",
+			OccurredAt: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC),
+			Fields:     PrepareLifecycleFields(fields),
+		})
+		require.NoError(t, err)
+		encoded, err := Encode(captured, mapLifecycle(captured))
+		require.NoError(t, err)
+		return captured, encoded
+	}
+
+	_, encoded := newCaptured(TypeTemplateBuildStarted, LifecycleFields{})
+	require.NotContains(t, decodeBody(t, encoded), "event_data", "no field was carried, so event_data must be omitted")
+
+	_, encoded = newCaptured(TypeTemplateBuildCompleted, LifecycleFields{ReadyNodeCount: 0, HasReadyNodeCount: true})
+	data, ok := decodeBody(t, encoded)["event_data"].(map[string]any)
+	require.True(t, ok)
+	require.EqualValues(t, 0, data["ready_node_count"], "a known zero count is published")
+
+	_, encoded = newCaptured(TypeTemplateBuildCompleted, LifecycleFields{})
+	require.NotContains(t, decodeBody(t, encoded), "event_data",
+		"an unreported count and empty strings must not produce event_data at all")
+
+	_, encoded = newCaptured(TypeTemplateBuildFailed, LifecycleFields{InstanceType: "SA2", BuildMode: "remote:SA2"})
+	data, ok = decodeBody(t, encoded)["event_data"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "SA2", data["instance_type"])
+	require.Equal(t, "remote:SA2", data["build_mode"])
+	require.NotContains(t, data, "source_image_ref", "an empty source_image_ref must be omitted, not \"\"")
+	require.NotContains(t, data, "error_message", "an empty error_message must be omitted, not \"\"")
 }

@@ -142,6 +142,36 @@ func completeSnapshotJob(ctx context.Context, id string, replicas []ReplicaStatu
 	return completeReplicaJob(ctx, id, replicas, step, values)
 }
 
+// completeReplicaJobTransition is completeReplicaJob for a terminal status
+// transition. The write is conditional (status NOT IN READY/FAILED); false
+// means the row was already terminal and nothing was written.
+func completeReplicaJobTransition(ctx context.Context, id string, replicas []ReplicaStatus, step, status string, values map[string]any) (bool, error) {
+	report := buildReport{Step: step}
+	if values["phase"] == JobPhaseCreatingTemplate {
+		report.LastCompleted = "distribute"
+	}
+	if step == "AppSnapshot" {
+		if cfg := config.GetConfig(); cfg != nil && cfg.CubeletConf != nil {
+			report.BudgetMS = int64(cfg.CubeletConf.AppSnapshotTimeoutInSec) * 1000
+		}
+	}
+	for i := range replicas {
+		if tail := replicas[i].buildTail; tail != nil {
+			if len(report.Tails) >= maxLogNodes {
+				report.Truncated = true
+				break
+			}
+			report.Tails = append(report.Tails, *tail)
+		}
+	}
+	update := make(map[string]any, len(values)+1)
+	for k, v := range values {
+		update[k] = v
+	}
+	update["result_json"] = withBuildDiagnostics(ctx, id, report, update)
+	return transitionTemplateImageJob(ctx, id, status, update)
+}
+
 // A control-plane failure takes precedence over individual replica errors.
 // Keep their output in the logs without attributing the job to an RPC timeout.
 func completeReplicaJob(ctx context.Context, id string, replicas []ReplicaStatus, step string, values map[string]any) error {
@@ -176,24 +206,52 @@ func writeSnapshotReport(ctx context.Context, id string, r buildReport, values m
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 	}
-	if values["status"] == JobStatusFailed || len(r.Tails) > 0 {
-		raw, _ := values["result_json"].(string)
-		if raw == "" {
-			var previous models.TemplateImageJob
-			if err := store.db.WithContext(ctx).Select("result_json").Where("job_id = ?", id).First(&previous).Error; err != nil {
-				return updateTemplateImageJob(ctx, id, values)
-			}
-			raw = previous.ResultJSON
+	values["result_json"] = withBuildDiagnostics(ctx, id, r, values)
+	return updateTemplateImageJob(ctx, id, values)
+}
+
+// withBuildDiagnostics merges the build report into result_json for a terminal
+// report that carries tails or failed. It returns the (possibly unchanged)
+// result_json string; an empty result means the caller's value must stay, so
+// pass it straight through when it is not empty.
+func withBuildDiagnostics(ctx context.Context, id string, r buildReport, values map[string]any) string {
+	raw, _ := values["result_json"].(string)
+	if status, _ := values["status"].(string); len(r.Tails) == 0 && status != JobStatusFailed {
+		return raw
+	}
+	if raw == "" {
+		var previous models.TemplateImageJob
+		if err := store.db.WithContext(ctx).Select("result_json").Where("job_id = ?", id).First(&previous).Error; err != nil {
+			return raw
 		}
-		fields := map[string]json.RawMessage{}
-		if raw == "" || strings.TrimSpace(raw) == "null" || (json.Unmarshal([]byte(raw), &fields) == nil && fields != nil) {
-			fields["buildDiagnostics"], _ = json.Marshal(r)
-			if data, err := json.Marshal(fields); err == nil {
-				values["result_json"] = string(data)
-			}
+		raw = previous.ResultJSON
+	}
+	fields := map[string]json.RawMessage{}
+	if raw == "" || strings.TrimSpace(raw) == "null" || (json.Unmarshal([]byte(raw), &fields) == nil && fields != nil) {
+		fields["buildDiagnostics"], _ = json.Marshal(r)
+		if data, err := json.Marshal(fields); err == nil {
+			return string(data)
 		}
 	}
-	return updateTemplateImageJob(ctx, id, values)
+	return raw
+}
+
+// completeSnapshotJobTransition is completeSnapshotJob for a terminal status
+// transition: the write is conditional on the job not having ended yet, so a
+// concurrent terminal writer is never overwritten. It returns false when the
+// row was already terminal (nothing was written).
+func completeSnapshotJobTransition(ctx context.Context, id, status string, replicas []ReplicaStatus, values map[string]any) (bool, error) {
+	step := "FinalizeTemplate"
+	for i := range replicas {
+		if replicas[i].buildTail != nil {
+			step = "AppSnapshot"
+			break
+		}
+		if replicas[i].Status == ReplicaStatusFailed {
+			step = "PrepareSnapshot"
+		}
+	}
+	return completeReplicaJobTransition(ctx, id, replicas, step, status, values)
 }
 
 func reportForJob(job *models.TemplateImageJob) buildReport {

@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"gopkg.in/yaml.v3"
 )
 
@@ -77,27 +78,9 @@ func (c WebhookConf) MarshalJSON() ([]byte, error) {
 
 var ErrWebhookConfig = errors.New("webhooks disabled: invalid configuration (values redacted)")
 
-// webhookEventNames is the closed set of event names a subscription may select.
-// pkg/base/config cannot import pkg/webhook (webhook depends on the parsed
-// config), so the names are repeated here; keep them in sync with event.go.
-var webhookEventNames = map[string]struct{}{
-	"sandbox.lifecycle.created":                      {},
-	"sandbox.lifecycle.killed":                       {},
-	"sandbox.lifecycle.paused":                       {},
-	"sandbox.lifecycle.resumed":                      {},
-	"sandbox.lifecycle.updated":                      {},
-	"sandbox.lifecycle.checkpointed":                 {},
-	"template.lifecycle.build.started":               {},
-	"template.lifecycle.build.completed":             {},
-	"template.lifecycle.build.failed":                {},
-	"template.lifecycle.deleted":                     {},
-	"template.lifecycle.migrated":                    {},
-	"template.lifecycle.snapshot.created":            {},
-	"template.lifecycle.snapshot.deleted":            {},
-	"template.lifecycle.snapshot.rollback.completed": {},
-	"volume.lifecycle.created":                       {},
-	"volume.lifecycle.deleted":                       {},
-}
+// webhookEventNames is the closed set of event names a subscription may select,
+// shared with pkg/webhook through pkg/base/constants so the two cannot drift.
+var webhookEventNames = constants.WebhookEventCategories
 
 // maxWebhookEventsPerSubscription bounds one subscription's event list at the
 // number of supported events, so subscribing to every one of them stays valid.
