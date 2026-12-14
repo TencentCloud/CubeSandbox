@@ -33,6 +33,19 @@ type cubestorPublisher struct {
 
 	mu     sync.Mutex
 	states map[string]*cubestorPublishState
+	probes map[string]*cubestorPublishProbe
+}
+
+// A probe is shared while in flight. Only an inconclusive result survives
+// completion, so a successful check never hides a later change to the image.
+type cubestorPublishProbe struct {
+	done      chan struct{}
+	status    cow.RemoteStatus
+	err       error
+	forgotten bool
+	canceled  bool
+	backoff   time.Duration
+	nextCheck time.Time // zero while the probe is in flight
 }
 
 type cubestorPublishState struct {
@@ -48,7 +61,11 @@ type cubestorPublishState struct {
 }
 
 func newCubestorPublisher(store *HybridStore) *cubestorPublisher {
-	return &cubestorPublisher{store: store, states: make(map[string]*cubestorPublishState)}
+	return &cubestorPublisher{
+		store:  store,
+		states: make(map[string]*cubestorPublishState),
+		probes: make(map[string]*cubestorPublishProbe),
+	}
 }
 
 // Upload starts publishing the package in the background and returns
@@ -67,13 +84,23 @@ func (p *cubestorPublisher) Upload(ctx context.Context, snapshotID string) (*cow
 	return uuids, nil
 }
 
-const cubestorPublishStateTTL = 10 * time.Minute
+const (
+	cubestorPublishStateTTL = 10 * time.Minute
+	cubestorProbeRetryMin   = 100 * time.Millisecond
+	cubestorProbeRetryMax   = time.Second
+	cubestorProbeIdleGrace  = time.Second
+)
 
 // start launches one background publish per snapshot id. A second call for the
 // same id joins the running one instead of queueing another merge.
 func (p *cubestorPublisher) start(id string) {
-	now := time.Now()
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.startLocked(id)
+}
+
+func (p *cubestorPublisher) startLocked(id string) {
+	now := time.Now()
 	// Evict finished states past TTL so a long-lived Cubelet does not leak map
 	// entries across tens of thousands of snapshots/pauses.
 	for oldID, oldState := range p.states {
@@ -82,12 +109,11 @@ func (p *cubestorPublisher) start(id string) {
 		}
 	}
 	if _, ok := p.states[id]; ok {
-		p.mu.Unlock()
 		return
 	}
 	state := &cubestorPublishState{done: make(chan struct{}), started: now}
+	p.forgetProbeLocked(id)
 	p.states[id] = state
-	p.mu.Unlock()
 
 	go func() {
 		// Deliberately detached from the request context: the snapshot RPC has
@@ -164,32 +190,37 @@ func (p *cubestorPublisher) UploadStatus(ctx context.Context, snapshotID string)
 		return nil, fmt.Errorf("snapshot_id is required")
 	}
 	p.mu.Lock()
+	for p.states[id] == nil {
+		if err := ctx.Err(); err != nil {
+			p.mu.Unlock()
+			return nil, err
+		}
+		last := p.probes[id]
+		if last != nil && (last.nextCheck.IsZero() || time.Now().Before(last.nextCheck)) {
+			p.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-last.done:
+				if last.canceled {
+					// Only the caller that owned the probe was canceled.
+					p.mu.Lock()
+					continue
+				}
+				return last.result()
+			}
+		}
+
+		probe := &cubestorPublishProbe{done: make(chan struct{}), backoff: cubestorProbeRetryMin}
+		if last != nil {
+			probe.backoff = min(last.backoff*2, cubestorProbeRetryMax)
+		}
+		p.probes[id] = probe
+		p.mu.Unlock()
+		return p.recoverPublish(ctx, id, probe)
+	}
 	state := p.states[id]
 	p.mu.Unlock()
-
-	if state == nil {
-		// No publish in this process: either it already finished (a previous
-		// Cubelet) or the row predates asynchronous publishing. Verify against
-		// the shared image rather than guessing.
-		names, err := cubestorPackageObjectNames(ctx, id)
-		if err != nil {
-			return &cow.RemoteStatus{SnapshotID: id, State: cow.RemoteStateFailed, Message: err.Error()}, nil
-		}
-		ready, err := p.alreadyPublished(ctx, id, names)
-		switch {
-		case err != nil:
-			// A failed probe says nothing about the publish. Let Master
-			// poll again without marking it failed or starting another sync.
-			return nil, err
-		case ready:
-			return &cow.RemoteStatus{SnapshotID: id, State: cow.RemoteStateReady, Message: "all volumes present in shared image"}, nil
-		default:
-			// Nothing to resume from: kick one off so a Cubelet restart does
-			// not strand the row in "in progress" forever.
-			p.start(id)
-			return &cow.RemoteStatus{SnapshotID: id, State: cow.RemoteStateRunning, Message: "publish restarted"}, nil
-		}
-	}
 
 	select {
 	case <-state.done:
@@ -215,6 +246,73 @@ func (p *cubestorPublisher) UploadStatus(ctx context.Context, snapshotID string)
 			Message:    message,
 		}, nil
 	}
+}
+
+// recoverPublish handles a snapshot with no publish in this process. Reserve
+// the probe under mu, but never hold it across catalog reads or cubestorcli.
+func (p *cubestorPublisher) recoverPublish(ctx context.Context, id string, probe *cubestorPublishProbe) (*cow.RemoteStatus, error) {
+	names, catalogErr := cubestorPackageObjectNames(ctx, id)
+	// Match Cubestor's valid_export_name, including the 256-byte UUID field.
+	// A malformed catalog is terminal, not an inconclusive image probe.
+	for _, name := range names {
+		if name == "." || name == ".." || strings.ContainsAny(name, "/\x00") || len(name) >= 256 {
+			catalogErr = fmt.Errorf("invalid cubestor object name %q", name)
+			break
+		}
+	}
+	var ready bool
+	var err error
+	if catalogErr == nil {
+		ready, err = p.alreadyPublished(ctx, id, names)
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	defer close(probe.done)
+	delete(p.probes, id)
+	probe.status.SnapshotID = id
+	switch {
+	case probe.forgotten:
+		probe.err = errors.New("cubestor publish probe superseded")
+	case ctx.Err() != nil:
+		probe.canceled = true
+		probe.err = ctx.Err()
+	case catalogErr != nil:
+		probe.status.State = cow.RemoteStateFailed
+		probe.status.Message = catalogErr.Error()
+	case err != nil:
+		// A failed probe says nothing about the publish. Keep it nonterminal
+		// and avoid running cubestorcli on every 100ms wait_ready_ms poll.
+		probe.err = err
+		probe.nextCheck = time.Now().Add(probe.backoff)
+		p.probes[id] = probe
+		// Allow one second past the retry deadline for the next poll.
+		// A prior timer must not evict a newer probe for the same ID.
+		time.AfterFunc(probe.backoff+cubestorProbeIdleGrace, func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.probes[id] == probe {
+				delete(p.probes, id)
+			}
+		})
+	case ready:
+		probe.status.State = cow.RemoteStateReady
+		probe.status.Message = "all volumes present in shared image"
+	default:
+		// Restart only for confirmed absence, before admitting another probe.
+		p.startLocked(id)
+		probe.status.State = cow.RemoteStateRunning
+		probe.status.Message = "publish restarted"
+	}
+	return probe.result()
+}
+
+func (probe *cubestorPublishProbe) result() (*cow.RemoteStatus, error) {
+	if probe.err != nil {
+		return nil, probe.err
+	}
+	status := probe.status
+	return &status, nil
 }
 
 // alreadyPublished reports whether the package has already reached the shared
@@ -322,16 +420,27 @@ func cubestorUploaderFor() (cow.Uploader, error) {
 
 var errCubestorPublishNotConfigured = errors.New("cubestor publisher is not configured")
 
+// Keep an invalidated probe in flight until the CLI returns. Its stale
+// result must neither restart publishing nor overlap another probe.
+func (p *cubestorPublisher) forgetProbeLocked(id string) {
+	if probe := p.probes[id]; probe != nil && probe.nextCheck.IsZero() {
+		probe.forgotten = true
+	} else {
+		delete(p.probes, id)
+	}
+}
+
 func (p *cubestorPublisher) forget(id string) {
 	p.mu.Lock()
+	p.forgetProbeLocked(id)
 	if st := p.states[id]; st != nil && !st.finished.IsZero() {
 		delete(p.states, id)
 	}
 	p.mu.Unlock()
 }
 
-// forgetCubestorSnapshotPublish removes a completed publish entry when the
-// snapshot is cleaned up so p.states does not grow unboundedly.
+// forgetCubestorSnapshotPublish invalidates any probe and drops completed
+// publish state when the snapshot is cleaned up.
 func forgetCubestorSnapshotPublish(id string) {
 	if p := activeCubestorPublisher(); p != nil {
 		p.forget(id)
