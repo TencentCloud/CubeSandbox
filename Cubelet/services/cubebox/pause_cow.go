@@ -139,6 +139,8 @@ func stampedPauseSnapshotID(sb *cubeboxstore.CubeBox) string {
 	if sb == nil {
 		return ""
 	}
+	sb.MetaLock.Lock()
+	defer sb.MetaLock.Unlock()
 	if id := strings.TrimSpace(sb.Labels[constants.MasterAnnotationPauseSnapshotID]); id != "" {
 		return id
 	}
@@ -241,6 +243,7 @@ func rejectUserCubeMasterLabel(key string) bool {
 		constants.MasterAnnotationPauseAbortedSnapshotID,
 		constants.MasterAnnotationLaunchMemorySnapshotID,
 		constants.MasterAnnotationRuntimeRestoreSnapshotID,
+		constants.MasterAnnotationRuntimeRestoreSnapshotGen,
 		constants.MasterAnnotationRuntimeRestoreSnapshotAttachedAt:
 		return true
 	default:

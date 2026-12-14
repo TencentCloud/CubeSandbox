@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
@@ -74,6 +75,104 @@ func TestCleanupTemplateKeepsLivePauseAndHonorLiveFalseDeletes(t *testing.T) {
 			require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
 			require.Equal(t, 1, deleted, "next Pause / Destroy GC (honorLive=false) must still delete")
 		})
+	}
+}
+
+func TestCleanupTemplateKeepsLiveMemoryOnCatalogMissExceptOwnPauseGC(t *testing.T) {
+	installCleanupTemplateTestHooks(t)
+	const id = "snap-pause-missing-catalog"
+	getLocalSnapshotForFn = func(context.Context, string, string) (*storage.SnapshotCatalogEntry, error) {
+		return nil, storage.ErrSnapshotCatalogNotFound
+	}
+	live := newCubeboxWithStatusForTest("owner", cubeboxstore.Status{StartedAt: 1})
+	live.BindRestoreBase(id)
+	stampPauseSnapshotID(live, id)
+	boxes := []*cubeboxstore.CubeBox{live}
+	listCubeboxesForTest = func() []*cubeboxstore.CubeBox { return boxes }
+	deleted := 0
+	cleanupTemplateLocalDataFn = func(context.Context, string, string) error {
+		deleted++
+		return nil
+	}
+
+	s := &service{}
+	ctx := context.Background()
+	rsp, err := s.CleanupTemplate(ctx, &cubebox.CleanupTemplateRequest{TemplateID: id, Backend: cow.BackendXFS})
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp.GetRet().GetRetCode())
+	require.Zero(t, deleted)
+
+	other := newCubeboxWithStatusForTest("other", cubeboxstore.Status{StartedAt: 1})
+	other.BindRollbackBase(id, 2)
+	boxes = append(boxes, other)
+	require.False(t, s.bestEffortCleanupPauseSnapshot(ctx, "gc", id, cow.BackendXFS))
+	require.Zero(t, deleted)
+
+	boxes = boxes[:1]
+	require.True(t, s.bestEffortCleanupPauseSnapshot(ctx, "gc", id, cow.BackendXFS))
+	require.Equal(t, 1, deleted)
+}
+
+func TestCommitKeepsLiveRollbackMemoryUntilNextRestore(t *testing.T) {
+	installCleanupTemplateTestHooks(t)
+	live := newCubeboxWithStatusForTest("sb", cubeboxstore.Status{StartedAt: time.Now().UnixNano()})
+	live.BindRollbackBase("snap-a", 2)
+	live.BindRuntimeBase("snap-b")
+	listCubeboxesForTest = func() []*cubeboxstore.CubeBox { return []*cubeboxstore.CubeBox{live} }
+	labels := toGRPCCubeBox(live, nil).GetLabels()
+	require.Equal(t, "snap-a", labels[constants.MasterAnnotationRuntimeRestoreSnapshotID])
+	require.Equal(t, "2", labels[constants.MasterAnnotationRuntimeRestoreSnapshotGen])
+	require.Empty(t, live.Labels, "listing must not mutate the stored labels")
+
+	getLocalSnapshotForFn = func(_ context.Context, _, id string) (*storage.SnapshotCatalogEntry, error) {
+		return &storage.SnapshotCatalogEntry{SnapshotID: id, Kind: storage.CatalogKindRuntimeSnapshot}, nil
+	}
+	var deleted []string
+	cleanupTemplateLocalDataFn = func(_ context.Context, id, _ string) error {
+		deleted = append(deleted, id)
+		return nil
+	}
+	s := &service{}
+	req := &cubebox.CleanupTemplateRequest{
+		TemplateID: "snap-a",
+		Backend:    "s3",
+		Objects:    []*cubebox.CowObjectRef{{Name: "a-memory", Kind: "snapshot", Role: "memory"}},
+	}
+	rsp, err := s.CleanupTemplate(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
+	require.Empty(t, deleted)
+
+	live.BindRollbackBase("snap-b", 3)
+	labels = toGRPCCubeBox(live, nil).GetLabels()
+	require.Equal(t, "snap-b", labels[constants.MasterAnnotationRuntimeRestoreSnapshotID])
+	require.Equal(t, "3", labels[constants.MasterAnnotationRuntimeRestoreSnapshotGen])
+	rsp, err = s.CleanupTemplate(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
+	require.Equal(t, []string{"snap-a"}, deleted)
+}
+
+func TestSnapshotRestoreInventorySkipsRetiredAndNonRuntimeBases(t *testing.T) {
+	for _, tc := range []struct {
+		id     string
+		status cubeboxstore.Status
+	}{
+		{"snap-a", cubeboxstore.Status{FinishedAt: 1}},
+		{"snap-a", cubeboxstore.Status{PausedAt: 1}},
+		{"tpl-a", cubeboxstore.Status{StartedAt: 1}},
+		{"snap-pause", cubeboxstore.Status{StartedAt: 1}},
+	} {
+		box := newCubeboxWithStatusForTest("sb", tc.status)
+		box.BindRestoreBase(tc.id)
+		box.Labels = map[string]string{
+			constants.MasterAnnotationRuntimeRestoreSnapshotID: "snap-stale",
+			constants.MasterAnnotationPauseSnapshotID:          "snap-pause",
+		}
+		box.Labels[constants.MasterAnnotationRuntimeRestoreSnapshotGen] = "99"
+		labels := toGRPCCubeBox(box, nil).GetLabels()
+		require.Empty(t, labels[constants.MasterAnnotationRuntimeRestoreSnapshotID])
+		require.Empty(t, labels[constants.MasterAnnotationRuntimeRestoreSnapshotGen])
 	}
 }
 

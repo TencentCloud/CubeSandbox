@@ -98,6 +98,7 @@ const (
 	// CubeAnnotationRuntimeRestoreSnapshotID is the memory image the VM was
 	// last restored from. User Create must not set it.
 	CubeAnnotationRuntimeRestoreSnapshotID         = "cube.master.runtime.restore.snapshot.id"
+	CubeAnnotationRuntimeRestoreSnapshotGen        = "cube.master.runtime.restore.snapshot.gen"
 	CubeAnnotationRuntimeRestoreSnapshotAttachedAt = "cube.master.runtime.restore.snapshot.attached_at"
 	// CubeAnnotationStorageBackend is the CoW backend Master passes to Cubelet
 	// on Pause / Commit (xfs｜s3). Empty means xfs.

@@ -1033,10 +1033,31 @@ func (s *service) cleanupTemplate(ctx context.Context, req *cubebox.CleanupTempl
 	if entry == nil && backend == cow.BackendCubestor && !cleanupCubestorConfigured() {
 		return rsp, nil
 	}
-	if shouldKeepLivePausePackage(honorLivePauseKeep, s.listCubeboxes(), rsp.TemplateID, catalogKindForKeep(entry)) {
+	boxes := s.listCubeboxes()
+	kind := catalogKindForKeep(entry)
+	if shouldKeepLivePausePackage(honorLivePauseKeep, boxes, rsp.TemplateID, kind) {
 		log.G(ctx).Infof("CleanupTemplate %s: keeping pause package; a live sandbox still restores from it",
 			rsp.TemplateID)
 		return rsp, nil
+	}
+	// Customer snapshot cleanup must be retried, not acknowledged as a
+	// successful pause-package keep. A catalog miss can still reach the
+	// deterministic object cleanup below.
+	if (kind == storage.CatalogKindRuntimeSnapshot || kind == "") && strings.HasPrefix(rsp.TemplateID, "snap-") {
+		pauseGCOnMiss := !honorLivePauseKeep && entry == nil && errors.Is(catErr, storage.ErrSnapshotCatalogNotFound)
+		for _, box := range boxes {
+			if !box.MayUseMemorySnapshot(rsp.TemplateID) || !mayHaveLiveMemory(box) {
+				continue
+			}
+			// Only internal GC may retire this box's stamped pause package.
+			// Another box can still hold a live reference to the same ID.
+			if pauseGCOnMiss && stampedPauseSnapshotID(box) == rsp.TemplateID {
+				continue
+			}
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = fmt.Sprintf("snapshot %s still backs a live sandbox's memory", rsp.TemplateID)
+			return rsp, nil
+		}
 	}
 	if backend == cow.BackendCubestor {
 		if err := storage.WaitCubestorSnapshotPublish(ctx, rsp.TemplateID); err != nil {

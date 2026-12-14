@@ -1347,6 +1347,21 @@ func toGRPCCubeBox(box *cubeboxstore.CubeBox, opt *cubebox.ListCubeSandboxOption
 		}
 	}
 
+	// List is the inventory used to reconcile memory backing. Publish the
+	// last restore, never the commit base or a label left by an older build.
+	// Templates and pause packages have separate lifecycles.
+	delete(cb.Labels, constants.MasterAnnotationRuntimeRestoreSnapshotID)
+	delete(cb.Labels, constants.MasterAnnotationRuntimeRestoreSnapshotGen)
+	if base := liveMemorySnapshot(box); base.SnapshotID != "" && base.SnapshotID != cb.Labels[constants.MasterAnnotationPauseSnapshotID] {
+		if cb.Labels == nil {
+			cb.Labels = make(map[string]string)
+		}
+		cb.Labels[constants.MasterAnnotationRuntimeRestoreSnapshotID] = base.SnapshotID
+		if base.SandboxGen != 0 {
+			cb.Labels[constants.MasterAnnotationRuntimeRestoreSnapshotGen] = strconv.FormatUint(uint64(base.SandboxGen), 10)
+		}
+	}
+
 	for _, c := range box.AllContainers() {
 		cc := toGRPCContainer(c)
 		if c.IsPod {

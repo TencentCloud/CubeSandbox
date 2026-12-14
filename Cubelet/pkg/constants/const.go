@@ -204,6 +204,7 @@ const (
 	// still tracking "anon pages dirtied since the last restore", which
 	// matches the memory file recorded here.
 	MasterAnnotationRuntimeRestoreSnapshotID         = "cube.master.runtime.restore.snapshot.id"
+	MasterAnnotationRuntimeRestoreSnapshotGen        = "cube.master.runtime.restore.snapshot.gen"
 	MasterAnnotationRuntimeRestoreSnapshotAttachedAt = "cube.master.runtime.restore.snapshot.attached_at"
 	// MasterAnnotationPauseSnapshotID is the Master-allocated pause snapshot
 	// id (same snap-* format as normal Commit snapshots). Cubelet only stores
