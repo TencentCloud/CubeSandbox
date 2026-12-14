@@ -40,7 +40,8 @@ func (l *memFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 	inList := selCtx.Nodes()
 	nodes := make(node.NodeList, 0, inList.Len())
 	rejects := newRejectLog(selCtx)
-	memReqMB := memq.Value() / 1024 / 1024
+	// Round up like Cubelet admission: floor would admit a node one MiB short.
+	memReqMB := (memq.Value() + (1 << 20) - 1) / (1 << 20)
 	for i := range inList {
 		quotaMemFree := inList[i].QuotaMem -
 			sconf.EffectiveAllocated(inList[i].QuotaMemUsage)

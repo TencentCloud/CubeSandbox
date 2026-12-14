@@ -68,6 +68,53 @@ func TestMemFilterPhysicalMemoryBoundary(t *testing.T) {
 	}
 }
 
+func TestMemFilterNonMiBAlignedRequest(t *testing.T) {
+	// 500M is 476.84MiB; matching Cubelet admission's ceiling makes it 477MiB.
+	patchSchedulerConf(t, config.SchedulerConf{NodeMaxMemReservedInMB: 500})
+
+	quotaCases := []struct {
+		name     string
+		usage    int64
+		wantKeep bool
+	}{
+		{name: "free equals ceiled request", usage: 2523, wantKeep: true},
+		{name: "free one below ceiled request", usage: 2524, wantKeep: false},
+	}
+	for _, tc := range quotaCases {
+		t.Run("quota/"+tc.name, func(t *testing.T) {
+			n := &node.Node{InsID: "n0", QuotaMem: 3000, QuotaMemUsage: tc.usage, MemMBTotal: 4000}
+			assertMemFilterKeeps(t, n, tc.wantKeep)
+		})
+	}
+
+	// Physical headroom: 477MiB request plus the 500MiB node reserve.
+	physicalCases := []struct {
+		name     string
+		usage    int64
+		wantKeep bool
+	}{
+		{name: "free equals request plus reserve", usage: 3023, wantKeep: true},
+		{name: "free one below request plus reserve", usage: 3024, wantKeep: false},
+	}
+	for _, tc := range physicalCases {
+		t.Run("physical/"+tc.name, func(t *testing.T) {
+			n := &node.Node{InsID: "n0", QuotaMem: 8000, MemMBTotal: 4000, MemUsage: tc.usage}
+			assertMemFilterKeeps(t, n, tc.wantKeep)
+		})
+	}
+}
+
+func assertMemFilterKeeps(t *testing.T, n *node.Node, want bool) {
+	t.Helper()
+	got, err := NewMemFilter().Select(filterCtx("1", "500M", node.NodeList{n}))
+	if err != nil {
+		t.Fatalf("Select returned error: %v", err)
+	}
+	if kept := got.Len() == 1; kept != want {
+		t.Fatalf("kept = %v, want %v", kept, want)
+	}
+}
+
 func TestMemFilterIgnoreRedisAllocation(t *testing.T) {
 	ignore := true
 	patchSchedulerConf(t, config.SchedulerConf{NodeMaxMemReservedInMB: 500, IgnoreRedisAllocation: &ignore})
