@@ -2636,25 +2636,21 @@ func TestRunRedoTemplateImageJobDistributingChecksInUseBeforeArtifactCleanup(t *
 		},
 	})
 
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID:       "job-dist-guard",
+		TemplateID:  "tpl-dist-guard",
+		Status:      JobStatusRunning,
+		ResumePhase: JobPhaseDistributing,
+		ArtifactID:  "artifact-ready",
+	}).Error)
+
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
 		return node.NodeList{nodeA, nodeB}
 	})
 
-	var lastUpdate map[string]any
-	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
-		return &models.TemplateImageJob{
-			JobID:       jobID,
-			TemplateID:  "tpl-dist-guard",
-			ResumePhase: JobPhaseDistributing,
-			ArtifactID:  "artifact-ready",
-		}, nil
-	})
-	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, values map[string]any) error {
-		lastUpdate = values
-		return nil
-	})
 	patches.ApplyFunc(unmarshalTemplateImageJobRequest, func(payload string) (*types.CreateTemplateFromImageReq, error) {
 		return &types.CreateTemplateFromImageReq{
 			Request:           &types.Request{RequestID: "req-1"},
@@ -2714,9 +2710,11 @@ func TestRunRedoTemplateImageJobDistributingChecksInUseBeforeArtifactCleanup(t *
 	}, "http://master.example")
 
 	require.Equal(t, []string{"node-b"}, seenHostIDs)
-	require.NotNil(t, lastUpdate)
-	require.Equal(t, JobStatusFailed, lastUpdate["status"])
-	require.Contains(t, lastUpdate["error_message"], ErrTemplateInUse.Error())
+
+	job, err := getTemplateImageJobRecordByID(context.Background(), "job-dist-guard")
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, job.Status)
+	require.Contains(t, job.ErrorMessage, ErrTemplateInUse.Error())
 }
 
 func TestRedoInUseScopeCovers(t *testing.T) {
@@ -2861,6 +2859,15 @@ func TestJobModelToInfoIncludesRedoMetadata(t *testing.T) {
 }
 
 func TestRunRedoTemplateImageJobStopsOnArtifactCleanupFailure(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID:       "job-1",
+		TemplateID:  "tpl-1",
+		Status:      JobStatusRunning,
+		ResumePhase: JobPhaseDistributing,
+		ArtifactID:  "artifact-1",
+	}).Error)
+
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
@@ -2875,19 +2882,6 @@ func TestRunRedoTemplateImageJobStopsOnArtifactCleanupFailure(t *testing.T) {
 		},
 	})
 
-	var lastUpdate map[string]any
-	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
-		return &models.TemplateImageJob{
-			JobID:       jobID,
-			TemplateID:  "tpl-1",
-			ResumePhase: JobPhaseDistributing,
-			ArtifactID:  "artifact-1",
-		}, nil
-	})
-	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, values map[string]any) error {
-		lastUpdate = values
-		return nil
-	})
 	patches.ApplyFunc(unmarshalTemplateImageJobRequest, func(payload string) (*types.CreateTemplateFromImageReq, error) {
 		return &types.CreateTemplateFromImageReq{
 			Request:           &types.Request{RequestID: "req-1"},
@@ -2938,15 +2932,10 @@ func TestRunRedoTemplateImageJobStopsOnArtifactCleanupFailure(t *testing.T) {
 		TemplateID: "tpl-1",
 	}, "http://master.example")
 
-	if lastUpdate == nil {
-		t.Fatal("expected job status update")
-	}
-	if lastUpdate["status"] != JobStatusFailed {
-		t.Fatalf("unexpected status update: %+v", lastUpdate)
-	}
-	if got, _ := lastUpdate["error_message"].(string); !strings.Contains(got, "cleanup artifact before redistribute failed") {
-		t.Fatalf("unexpected error message: %q", got)
-	}
+	job, err := getTemplateImageJobRecordByID(context.Background(), "job-1")
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, job.Status)
+	require.Contains(t, job.ErrorMessage, "cleanup artifact before redistribute failed")
 }
 
 func TestRunRedoTemplateImageJobReloadsArtifactAfterBuildLock(t *testing.T) {
@@ -3004,17 +2993,14 @@ func TestRunRedoTemplateImageJobReloadsArtifactAfterBuildLock(t *testing.T) {
 	generatedToken := ""
 	generatedSHA := ""
 
-	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
-		return &models.TemplateImageJob{
-			JobID:       jobID,
-			TemplateID:  "tpl-1",
-			ResumePhase: JobPhaseDistributing,
-			ArtifactID:  artifactID,
-		}, nil
-	})
-	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, values map[string]any) error {
-		return nil
-	})
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID:       "job-lock-refresh",
+		TemplateID:  "tpl-1",
+		Status:      JobStatusRunning,
+		ResumePhase: JobPhaseDistributing,
+		ArtifactID:  artifactID,
+	}).Error)
 	patches.ApplyFunc(unmarshalTemplateImageJobRequest, func(payload string) (*types.CreateTemplateFromImageReq, error) {
 		return &types.CreateTemplateFromImageReq{
 			Request:           &types.Request{RequestID: "req-1"},
@@ -3146,20 +3132,15 @@ func TestRunRedoTemplateImageJobFailsOnArtifactReloadError(t *testing.T) {
 	reloadErr := errors.New("database connection reset")
 	targets := []*node.Node{{InsID: "node-a", IP: "10.0.0.1", Healthy: true}}
 	lookupCalls := 0
-	var lastUpdate map[string]any
 
-	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
-		return &models.TemplateImageJob{
-			JobID:       jobID,
-			TemplateID:  "tpl-1",
-			ResumePhase: JobPhaseDistributing,
-			ArtifactID:  artifactID,
-		}, nil
-	})
-	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, values map[string]any) error {
-		lastUpdate = values
-		return nil
-	})
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID:       "job-reload-error",
+		TemplateID:  "tpl-1",
+		Status:      JobStatusRunning,
+		ResumePhase: JobPhaseDistributing,
+		ArtifactID:  artifactID,
+	}).Error)
 	patches.ApplyFunc(unmarshalTemplateImageJobRequest, func(payload string) (*types.CreateTemplateFromImageReq, error) {
 		return &types.CreateTemplateFromImageReq{
 			Request:           &types.Request{RequestID: "req-1"},
@@ -3199,16 +3180,16 @@ func TestRunRedoTemplateImageJobFailsOnArtifactReloadError(t *testing.T) {
 	if lookupCalls != 3 {
 		t.Fatalf("artifact lookups = %d, want reusability gate + foreign re-check + locked reload", lookupCalls)
 	}
-	if lastUpdate == nil || lastUpdate["status"] != JobStatusFailed || lastUpdate["phase"] != JobPhaseBuildingExt4 {
-		t.Fatalf("unexpected redo failure update: %+v", lastUpdate)
-	}
+	job, err := getTemplateImageJobRecordByID(context.Background(), "job-reload-error")
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, job.Status)
+	require.Equal(t, JobPhaseBuildingExt4, job.Phase)
 	// prepareRootfsArtifactForRedoBuild deliberately collapses the reload
 	// error into "not reusable", and with local ext4 builds disabled in
 	// CubeMaster the only honest outcome is failing the job so the caller
 	// forwards a full rebuild to CubeTemplateCenter.
-	if got, _ := lastUpdate["error_message"].(string); !strings.Contains(got, "full rebuild") || !strings.Contains(got, "CubeTemplateCenter") {
-		t.Fatalf("unexpected reload failure message: %q", got)
-	}
+	require.Contains(t, job.ErrorMessage, "full rebuild")
+	require.Contains(t, job.ErrorMessage, "CubeTemplateCenter")
 }
 
 func TestTemplateImageSubmit_FailFastNodes(t *testing.T) {
