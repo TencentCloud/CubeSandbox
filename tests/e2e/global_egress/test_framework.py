@@ -47,6 +47,8 @@ class _FakeCubeOps:
         self.updated_by = "bootstrap"
         self.node_polls_remaining = 0
         self.put_conflicts_remaining = 0
+        self.on_put_conflict: Any = None
+        self.put_count = 0
 
     def policy(self) -> dict[str, Any]:
         return {
@@ -119,8 +121,11 @@ def _serve(state: _FakeCubeOps):
                     self._send(400, {"error": f"{field} is required"})
                     return
             with state.lock:
+                state.put_count += 1
                 if state.put_conflicts_remaining > 0:
                     state.put_conflicts_remaining -= 1
+                    if state.on_put_conflict is not None:
+                        state.on_put_conflict(state)
                     self._send(409, {"error": "revision conflict"})
                     return
                 if payload["revision"] != state.revision:
@@ -179,6 +184,97 @@ def test_restore_snapshot_retries_on_409_conflict() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_restore_snapshot_skips_put_when_unchanged() -> None:
+    state = _FakeCubeOps()
+    server = _serve(state)
+    try:
+        client = GlobalEgressOpsClient(f"http://127.0.0.1:{server.server_port}")
+        client.login()
+        before = client.get_policy()
+
+        restored = client.restore_snapshot(before, operator="e2e-restore", converge_timeout=5.0)
+        assert restored["revision"] == before["revision"]
+        assert state.put_count == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_restore_snapshot_waits_without_put_when_revision_changed_but_spec_matches() -> None:
+    state = _FakeCubeOps()
+    server = _serve(state)
+    try:
+        client = GlobalEgressOpsClient(f"http://127.0.0.1:{server.server_port}")
+        client.login()
+        before = client.get_policy()
+
+        # Simulate another writer advancing revision while leaving the spec identical.
+        state.revision = 3
+        state.node_polls_remaining = 2
+        restored = client.restore_snapshot(before, operator="e2e-restore", converge_timeout=5.0)
+        assert restored["revision"] == 3
+        assert state.put_count == 0
+        assert state.node_polls_remaining == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_restore_snapshot_skips_second_put_if_concurrent_writer_already_restored() -> None:
+    state = _FakeCubeOps()
+    server = _serve(state)
+    try:
+        client = GlobalEgressOpsClient(f"http://127.0.0.1:{server.server_port}")
+        client.login()
+        before = client.get_policy()
+
+        client.update_policy(
+            lambda s: s["allow_out"].append("10.20.0.5:443:tcp"),
+            operator="e2e-test",
+        )
+        state.put_count = 0
+        state.put_conflicts_remaining = 1
+
+        def _concurrent_restore(st: _FakeCubeOps) -> None:
+            st.spec["allow_out"] = []
+            st.revision += 1
+            st.node_polls_remaining = 1
+
+        state.on_put_conflict = _concurrent_restore
+        restored = client.restore_snapshot(before, operator="e2e-restore", converge_timeout=5.0)
+        assert restored["spec"]["allow_out"] == []
+        assert restored["revision"] == 3
+        assert state.put_count == 1
+        assert state.node_polls_remaining == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_restore_snapshot_and_update_policy_reject_incomplete_spec_and_bad_retries() -> None:
+    client = GlobalEgressOpsClient("http://127.0.0.1:1")
+    with pytest.raises(ValueError, match="missing required fields"):
+        client.restore_snapshot({"revision": 1, "spec": {"enabled": False}})
+    with pytest.raises(ValueError, match="missing spec"):
+        client.restore_snapshot({"revision": 1})
+    with pytest.raises(ValueError, match="retries"):
+        client.update_policy(lambda _s: None, retries=0)
+    with pytest.raises(ValueError, match="retries"):
+        client.restore_snapshot(
+            {
+                "revision": 1,
+                "spec": {
+                    "enabled": False,
+                    "deny_out": [],
+                    "allow_out": [],
+                    "auto_allow_default_dns": True,
+                    "auto_deny_node_local": True,
+                },
+            },
+            retries=0,
+        )
 
 
 def test_canonical_allow_target_drops_host_prefix() -> None:

@@ -34,3 +34,5 @@ CUBE_API_URL=http://127.0.0.1:3000 \
 CUBE_TEMPLATE_ID=tpl-xxxxxxxxxxxxxxxxxxxxxxxx \
 python3 -m pytest --run-e2e
 ```
+
+> 说明：`tests/e2e/sdk_compat` 不会修改集群级全局出网策略。如果在已开启全局拦截的集群上运行依赖内网/节点通信的 `sdk_compat` 用例，请提前配置好所需的 `allow_out` 豁免规则。

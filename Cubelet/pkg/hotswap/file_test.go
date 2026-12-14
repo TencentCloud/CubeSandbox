@@ -4,8 +4,11 @@
 package hotswap
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -15,30 +18,30 @@ type testConfig struct {
 	Value string `yaml:"value"`
 }
 
-type testRetryableListener struct {
+type recordingListener struct {
+	mu     sync.Mutex
 	events []string
-	failOn string
 }
 
-func (l *testRetryableListener) OnEvent(data interface{}) {
-	l.OnEventResult(data)
-}
-
-func (l *testRetryableListener) OnEventResult(data interface{}) bool {
+func (l *recordingListener) OnEvent(data interface{}) {
 	cfg := data.(*testConfig)
+	l.mu.Lock()
 	l.events = append(l.events, cfg.Value)
-	return cfg.Value != l.failOn
+	l.mu.Unlock()
 }
 
-// Regression test for A -> B (fail) -> A rollback:
-// When notify(B) fails, backupOldCfg remains A. Rolling the file back to A must
-// still re-notify listeners so error state recorded during B is cleared.
-func TestReloadRollbackAfterFailedNotifyReNotifies(t *testing.T) {
+func (l *recordingListener) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.events...)
+}
+
+func newTestFileOperator(t *testing.T, initialYAML string) (*FileOperator, string) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "conf.yaml")
-	if err := os.WriteFile(path, []byte("value: A\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(initialYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
 	op, err := NewWatcher(path, 60, &testConfig{})
 	if err != nil {
 		t.Fatalf("NewWatcher: %v", err)
@@ -53,42 +56,93 @@ func TestReloadRollbackAfterFailedNotifyReNotifies(t *testing.T) {
 	}
 	op.backupOldCfg = initBytes
 	op.data = initCfg
+	return op, path
+}
 
-	listener := &testRetryableListener{failOn: "B"}
-	op.AppendWatcher(listener)
+func TestReloadDetectsChanges(t *testing.T) {
+	op, path := newTestFileOperator(t, "value: 24h\n")
+	rec := &recordingListener{}
+	op.AppendWatcher(rec)
 
-	// No-op reload on unchanged A must not notify.
+	// Unchanged content must be a no-op.
 	if op.reload(path) {
 		t.Fatal("expected unchanged reload to return false")
 	}
-	if len(listener.events) != 0 {
-		t.Fatalf("expected 0 events on unchanged reload, got %v", listener.events)
+	if got := rec.snapshot(); len(got) != 0 {
+		t.Fatalf("expected 0 events on unchanged reload, got %v", got)
 	}
 
-	// Transition A -> B (fails): notify runs, returns false, data stays A.
-	if err := os.WriteFile(path, []byte("value: B\n"), 0o644); err != nil {
+	// Case-only changes (e.g. fixing an invalid "72H" duration to "72h") must
+	// trigger reload and notify listeners, as must reverting back to "24h".
+	for _, next := range []string{"72H", "72h", "24h"} {
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("value: %s\n", next)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if !op.reload(path) {
+			t.Fatalf("expected reload(%q) to return true", next)
+		}
+		if got := op.Load().(*testConfig).Value; got != next {
+			t.Fatalf("Load().Value = %q, want %q", got, next)
+		}
+	}
+
+	wantEvents := []string{"72H", "72h", "24h"}
+	if got := rec.snapshot(); !slices.Equal(got, wantEvents) {
+		t.Fatalf("listener events = %v, want %v", got, wantEvents)
+	}
+}
+
+func TestReloadConcurrency(t *testing.T) {
+	op, path := newTestFileOperator(t, "value: init\n")
+	rec := &recordingListener{}
+	op.AppendWatcher(rec)
+
+	// Concurrent reloads (exercising reloadMu), Load, and AppendWatcher must be race-free.
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if err := os.WriteFile(path, []byte(fmt.Sprintf("value: w1-%d\n", i)), 0o644); err != nil {
+				t.Errorf("WriteFile w1: %v", err)
+				return
+			}
+			op.reload(path)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			op.reload(path)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			if cfg := op.Load().(*testConfig); cfg == nil {
+				t.Errorf("Load returned nil")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			op.AppendWatcher(&recordingListener{})
+		}
+	}()
+	wg.Wait()
+
+	if err := os.WriteFile(path, []byte("value: final\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if !op.reload(path) {
-		t.Fatal("expected reload(B) to attempt notification")
+		t.Fatal("expected final reload to notify")
 	}
-	if got := op.Load().(*testConfig).Value; got != "A" {
-		t.Fatalf("Load().Value = %q after failed notify, want A", got)
+	if got := op.Load().(*testConfig).Value; got != "final" {
+		t.Fatalf("Load().Value = %q, want final", got)
 	}
-
-	// Roll back B -> A: bytes equal backupOldCfg (A), yet reload MUST re-notify A.
-	if err := os.WriteFile(path, []byte("value: A\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if !op.reload(path) {
-		t.Fatal("expected rollback reload(A) to re-notify after failed B")
-	}
-	if len(listener.events) != 2 || listener.events[0] != "B" || listener.events[1] != "A" {
-		t.Fatalf("listener events = %v, want [B A]", listener.events)
-	}
-
-	// Subsequent unchanged A is a no-op again once lastNotifyFailed is cleared.
-	if op.reload(path) {
-		t.Fatal("expected unchanged A after recovery to be a no-op")
+	events := rec.snapshot()
+	if len(events) == 0 || events[len(events)-1] != "final" {
+		t.Fatalf("expected final notification to reach listener, got events=%v", events)
 	}
 }

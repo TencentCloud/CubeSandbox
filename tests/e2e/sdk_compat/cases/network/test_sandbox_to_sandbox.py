@@ -58,7 +58,6 @@ from framework.capabilities import (
 )
 from framework.cleanup import safe_kill
 from framework.config import SdkE2EConfig
-from framework.global_egress import ensure_global_allow_out
 from framework.lifecycle import (
     wait_until_data_plane_ready,
     wait_until_paused,
@@ -83,7 +82,6 @@ pytestmark = [
     pytest.mark.sdk_compat,
     pytest.mark.network,
     pytest.mark.p1,
-    pytest.mark.xdist_group("global_egress"),
 ]
 
 
@@ -410,7 +408,6 @@ def test_cubeproxy_host_routing_between_sandboxes(
     if not s2s_expose_template_id:
         pytest.skip("CubeProxy cases require a CubeSandbox template build")
     proxy_ip = _proxy_node_ip(sdk_e2e_config)
-    ensure_global_allow_out(request, [proxy_ip])
     # The proxy node IP may fall inside the built-in always-denied private
     # ranges, so make this test independent of the deployment's address space.
     sandbox_a = _create_sandbox(
@@ -457,7 +454,6 @@ def test_cubeproxy_host_routing_requires_token_when_public_access_restricted(
     if not s2s_expose_template_id:
         pytest.skip("CubeProxy cases require a CubeSandbox template build")
     proxy_ip = _proxy_node_ip(sdk_e2e_config)
-    ensure_global_allow_out(request, [proxy_ip])
     sandbox_a = _create_sandbox(
         sdk_backend,
         sdk_e2e_config,
@@ -525,7 +521,6 @@ def test_host_port_mapping_between_sandboxes(
         _start_marker_http_server(sandbox_b, sdk_e2e_config)
         endpoint = _wait_host_port_endpoint(sandbox_b, sdk_e2e_config)
         node_ip = endpoint.split(":")[0]
-        ensure_global_allow_out(request, [node_ip])
 
         # The node IP may fall inside the built-in always-denied private
         # ranges; an explicit allow_out keeps the case environment-independent.
@@ -566,7 +561,6 @@ def test_host_port_mapping_same_node_hairpin(
         _start_marker_http_server(sandbox_b, sdk_e2e_config)
         endpoint = _wait_host_port_endpoint(sandbox_b, sdk_e2e_config)
         node_ip = endpoint.split(":")[0]
-        ensure_global_allow_out(request, [node_ip])
         sandbox_a = _create_sandbox(
             sdk_backend,
             sdk_e2e_config,
@@ -609,7 +603,6 @@ def test_host_port_mapping_respects_egress_policy(
     try:
         _start_marker_http_server(sandbox_b, sdk_e2e_config)
         endpoint = _wait_host_port_endpoint(sandbox_b, sdk_e2e_config)
-        ensure_global_allow_out(request, [endpoint.split(":")[0]])
 
         sandbox_a = _create_sandbox(
             sdk_backend,
@@ -693,7 +686,6 @@ def test_host_port_endpoint_unavailable_while_paused_and_renewed_on_resume(
         _start_marker_http_server(sandbox_b, sdk_e2e_config)
         endpoint = _wait_host_port_endpoint(sandbox_b, sdk_e2e_config)
         node_ip = endpoint.split(":")[0]
-        ensure_global_allow_out(request, [node_ip])
         sandbox_a = _create_sandbox(
             sdk_backend,
             sdk_e2e_config,
@@ -734,9 +726,6 @@ def test_host_port_endpoint_unavailable_while_paused_and_renewed_on_resume(
             )
 
             new_endpoint = _wait_host_port_endpoint(resumed_b, sdk_e2e_config)
-            new_node_ip = new_endpoint.split(":")[0]
-            if new_node_ip != node_ip:
-                ensure_global_allow_out(request, [new_node_ip])
             rc, code, body = _curl_until_ready(
                 sandbox_a, sdk_e2e_config, f"http://{new_endpoint}/"
             )
@@ -764,7 +753,6 @@ def test_cubeproxy_token_still_required_after_pause_resume(
     if not s2s_expose_template_id:
         pytest.skip("CubeProxy cases require a CubeSandbox template build")
     proxy_ip = _proxy_node_ip(sdk_e2e_config)
-    ensure_global_allow_out(request, [proxy_ip])
     sandbox_a = _create_sandbox(
         sdk_backend,
         sdk_e2e_config,
@@ -842,7 +830,6 @@ def test_paused_sandbox_route_never_reaches_sandbox_reusing_its_address(
     if not s2s_expose_template_id:
         pytest.skip("CubeProxy cases require a CubeSandbox template build")
     proxy_ip = _proxy_node_ip(sdk_e2e_config)
-    ensure_global_allow_out(request, [proxy_ip])
     port = sdk_e2e_config.cube_proxy_port_http
     body_a = "hello-from-sandbox-a"
     body_b = "hello-from-sandbox-b-reused"

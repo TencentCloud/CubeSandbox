@@ -28,9 +28,9 @@ func TestBuildGlobalEgressPolicyOptionsAggregationAndDisabled(t *testing.T) {
 	spec.AllowOut = []string{"10.30.0.5:8080:tcp", "10.30.0.5:icmp"}
 	nodeLocal := []string{"192.168.100.5/32", "192.168.0.0/18", "100.64.10.2/32"}
 
-	opts, err := BuildGlobalEgressPolicyOptions(spec, common, nodeLocal)
+	opts, err := buildNormalizedGlobalEgressPolicyOptions(spec, common, nodeLocal)
 	if err != nil {
-		t.Fatalf("BuildGlobalEgressPolicyOptions failed: %v", err)
+		t.Fatalf("buildNormalizedGlobalEgressPolicyOptions failed: %v", err)
 	}
 
 	for _, want := range []string{"0.0.0.0/8", "169.254.0.0/16", "192.168.100.5/32", "192.168.0.0/18", "100.64.10.2/32"} {
@@ -54,16 +54,16 @@ func TestBuildGlobalEgressPolicyOptionsAggregationAndDisabled(t *testing.T) {
 	// Enabled=false empties BOTH maps regardless of configured rules/node-local/DNS.
 	disabled := spec
 	disabled.Enabled = false
-	optsDisabled, err := BuildGlobalEgressPolicyOptions(disabled, common, nodeLocal)
+	optsDisabled, err := buildNormalizedGlobalEgressPolicyOptions(disabled, common, nodeLocal)
 	if err != nil {
-		t.Fatalf("BuildGlobalEgressPolicyOptions(disabled) failed: %v", err)
+		t.Fatalf("buildNormalizedGlobalEgressPolicyOptions(disabled) failed: %v", err)
 	}
 	if len(optsDisabled.DenyOut) != 0 || len(optsDisabled.AllowOut) != 0 {
 		t.Fatalf("expected empty maps when enabled=false, got deny=%v allow=%v", optsDisabled.DenyOut, optsDisabled.AllowOut)
 	}
 
 	// Turning auto flags off suppresses default DNS and node-local CIDRs.
-	optsOff, err := BuildGlobalEgressPolicyOptions(globalegress.Spec{
+	optsOff, err := buildNormalizedGlobalEgressPolicyOptions(globalegress.Spec{
 		Enabled:             true,
 		DenyOut:             []string{},
 		AllowOut:            []string{},
@@ -71,7 +71,7 @@ func TestBuildGlobalEgressPolicyOptionsAggregationAndDisabled(t *testing.T) {
 		AutoDenyNodeLocal:   false,
 	}, common, nodeLocal)
 	if err != nil {
-		t.Fatalf("BuildGlobalEgressPolicyOptions(off) failed: %v", err)
+		t.Fatalf("buildNormalizedGlobalEgressPolicyOptions(off) failed: %v", err)
 	}
 	if len(optsOff.DenyOut) != 0 {
 		t.Fatalf("expected empty DenyOut, got %v", optsOff.DenyOut)
@@ -83,11 +83,12 @@ func TestBuildGlobalEgressPolicyOptionsAggregationAndDisabled(t *testing.T) {
 		t.Fatalf("expected operator_allow_out still folded, got %v", optsOff.AllowOut)
 	}
 
-	if _, err := BuildGlobalEgressPolicyOptions(globalegress.Spec{
-		Enabled: true,
-		DenyOut: []string{"not-a-cidr"},
-	}, nil, nil); err == nil {
-		t.Fatal("expected error for invalid deny_out entry")
+	// Invalid node-local CIDR is rejected when auto_deny_node_local is enabled.
+	if _, err := buildNormalizedGlobalEgressPolicyOptions(globalegress.Spec{
+		Enabled:           true,
+		AutoDenyNodeLocal: true,
+	}, nil, []string{"not-a-cidr"}); err == nil {
+		t.Fatal("expected error for invalid node-local deny_out entry")
 	}
 }
 
@@ -432,7 +433,7 @@ func TestBuildGlobalEgressPolicyOptionsLegacyOperatorAllowOut(t *testing.T) {
 	// Disabled global egress ignores legacy /0 operator_allow_out so nodes start cleanly on upgrade.
 	disabled := globalegress.DefaultSpec()
 	disabled.Enabled = false
-	opts, err := BuildGlobalEgressPolicyOptions(disabled, common, nil)
+	opts, err := buildNormalizedGlobalEgressPolicyOptions(disabled, common, nil)
 	if err != nil {
 		t.Fatalf("expected disabled policy to ignore legacy /0 operator_allow_out, got: %v", err)
 	}
@@ -443,7 +444,7 @@ func TestBuildGlobalEgressPolicyOptionsLegacyOperatorAllowOut(t *testing.T) {
 	// Enabling global egress rejects 0.0.0.0/0 in operator_allow_out.
 	enabled := globalegress.DefaultSpec()
 	enabled.Enabled = true
-	if _, err := BuildGlobalEgressPolicyOptions(enabled, common, nil); err == nil {
+	if _, err := buildNormalizedGlobalEgressPolicyOptions(enabled, common, nil); err == nil {
 		t.Fatal("expected enabled policy to reject 0.0.0.0/0 in operator_allow_out")
 	}
 }

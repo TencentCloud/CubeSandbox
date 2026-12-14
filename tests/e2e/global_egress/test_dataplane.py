@@ -265,6 +265,4 @@ def test_auto_allow_default_dns_preserves_sandbox_resolution(
         "python3 -c \"import socket; print(socket.gethostbyname('dns.google'))\"",
         timeout=15,
     )
-    if not out:
-        pytest.skip("DNS lookup returned empty output (air-gapped environment?)")
     ipaddress.IPv4Address(out)

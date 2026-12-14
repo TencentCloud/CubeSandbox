@@ -7,7 +7,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestDefaultSpec(t *testing.T) {
@@ -93,7 +92,6 @@ func TestValidateTargets(t *testing.T) {
 }
 
 func TestPolicyFileRoundTripAndStrictDecode(t *testing.T) {
-	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	pf := PolicyFile{
 		Revision: 7,
 		Spec: Spec{
@@ -102,13 +100,15 @@ func TestPolicyFileRoundTripAndStrictDecode(t *testing.T) {
 			AllowOut:            []string{"10.96.0.10/32:53:UDP", "10.20.0.5/24"},
 			AutoAllowDefaultDNS: true,
 			AutoDenyNodeLocal:   false,
-			UpdatedAt:           now,
 		},
 	}
 
 	data, err := MarshalPolicyFile(pf)
 	if err != nil {
 		t.Fatalf("MarshalPolicyFile: %v", err)
+	}
+	if strings.Contains(string(data), "updated_at") {
+		t.Fatalf("MarshalPolicyFile unexpectedly serialized updated_at in spec:\n%s", data)
 	}
 	parsed, err := ParsePolicyFile(data)
 	if err != nil {

@@ -1,6 +1,7 @@
 common:
   # Administrator-owned IPv4 CIDRs or port-scoped targets
-  # (<ipv4>[/32]:<port>:tcp|udp, <ipv4>[/32]:icmp). Restart Cubelet after changes.
+  # (<ipv4>[/32]:<port>:tcp|udp, <ipv4>[/32]:icmp). Global map updates on
+  # hot-reload; sandbox-level allowlist applies to newly created/updated sandboxes.
   operator_allow_out: []
   enable_pf_mode: false
   sandbox_exec_cmd_time_out: 5s

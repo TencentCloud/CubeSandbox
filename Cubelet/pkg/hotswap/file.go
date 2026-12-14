@@ -28,15 +28,14 @@ type FileOperator struct {
 	*fsnotify.Watcher
 	Logger
 	sync.RWMutex
-	reloadMu         sync.Mutex
-	listeners        []Listener
-	backupOldCfg     []byte
-	lastNotifyFailed bool
-	syncInterval     int
-	path             string
-	obj              reflect.Type
-	data             interface{}
-	stop             chan struct{}
+	reloadMu     sync.Mutex
+	listeners    []Listener
+	backupOldCfg []byte
+	syncInterval int
+	path         string
+	obj          reflect.Type
+	data         interface{}
+	stop         chan struct{}
 }
 
 func NewWatcher(path string, syncInterval int, conf interface{}) (*FileOperator, error) {
@@ -101,18 +100,14 @@ func (o *FileOperator) reload(path string) bool {
 	if err != nil {
 		return false
 	}
-	if !o.lastNotifyFailed && len(o.backupOldCfg) == len(new) && bytes.EqualFold(o.backupOldCfg, new) {
+	if bytes.Equal(o.backupOldCfg, new) {
 		return false
 	}
-	if o.notify(config) {
-		o.Lock()
-		o.data = config
-		o.Unlock()
-		o.backupOldCfg = new
-		o.lastNotifyFailed = false
-	} else {
-		o.lastNotifyFailed = true
-	}
+	o.backupOldCfg = new
+	o.Lock()
+	o.data = config
+	o.Unlock()
+	o.notify(config)
 	return true
 }
 
@@ -188,24 +183,13 @@ func (o *FileOperator) listenFile(path string) error {
 	return nil
 }
 
-func (o *FileOperator) notify(config interface{}) bool {
+func (o *FileOperator) notify(config interface{}) {
 	o.RLock()
 	listeners := append([]Listener(nil), o.listeners...)
 	o.RUnlock()
-	if len(listeners) == 0 {
-		return true
-	}
-	allOK := true
 	for _, l := range listeners {
-		if rl, ok := l.(RetryableListener); ok {
-			if !rl.OnEventResult(config) {
-				allOK = false
-			}
-			continue
-		}
 		l.OnEvent(config)
 	}
-	return allOK
 }
 
 func (o *FileOperator) Load() interface{} {
@@ -230,13 +214,6 @@ func (o *FileOperator) Close() error {
 
 type Listener interface {
 	OnEvent(data interface{})
-}
-
-// RetryableListener is an optional extension of Listener. Returning false
-// keeps backupOldCfg unchanged so the periodic sync ticker retries the reload.
-type RetryableListener interface {
-	Listener
-	OnEventResult(data interface{}) bool
 }
 
 func (o *FileOperator) AppendWatcher(listener Listener) {

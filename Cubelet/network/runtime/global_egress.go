@@ -56,18 +56,10 @@ func collectNodeLocalGlobalDenyCIDRs(cfg Config, device *systemnet.HostDevice, c
 	return out
 }
 
-// BuildGlobalEgressPolicyOptions validates and translates a cluster spec plus
-// node-local sources into CubeVS BPF map options.
-// When spec.Enabled is false, both AllowOut and DenyOut are empty so CubeVS
+// buildNormalizedGlobalEgressPolicyOptions translates a pre-normalized cluster
+// spec plus node-local sources into CubeVS BPF map options.
+// When norm.Enabled is false, both AllowOut and DenyOut are empty so CubeVS
 // empties both global BPF maps.
-func BuildGlobalEgressPolicyOptions(spec globalegress.Spec, common *cubeletconfig.CommonConf, nodeLocalCIDRs []string) (cubevs.GlobalEgressPolicyOptions, error) {
-	norm, err := globalegress.NormalizeSpec(spec)
-	if err != nil {
-		return cubevs.GlobalEgressPolicyOptions{}, err
-	}
-	return buildNormalizedGlobalEgressPolicyOptions(norm, common, nodeLocalCIDRs)
-}
-
 func buildNormalizedGlobalEgressPolicyOptions(norm globalegress.Spec, common *cubeletconfig.CommonConf, nodeLocalCIDRs []string) (cubevs.GlobalEgressPolicyOptions, error) {
 	if !norm.Enabled {
 		return cubevs.GlobalEgressPolicyOptions{AllowOut: []string{}, DenyOut: []string{}}, nil

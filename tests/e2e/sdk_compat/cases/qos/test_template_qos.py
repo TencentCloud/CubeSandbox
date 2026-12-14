@@ -39,7 +39,6 @@ import requests
 from cubesandbox import Config, Sandbox, Template
 from cubesandbox._config import _auth_headers
 from cubesandbox._exceptions import ApiError, SandboxNotFoundError, TemplateNotFoundError
-from framework.global_egress import temporary_global_allow_out
 
 pytestmark = [
     pytest.mark.e2e,
@@ -48,7 +47,6 @@ pytestmark = [
     pytest.mark.p2,
     pytest.mark.slow,
     pytest.mark.self_managed_template,
-    pytest.mark.xdist_group("global_egress"),
 ]
 
 
@@ -302,15 +300,11 @@ def qos_environment(sdk_e2e_config) -> Iterator[QosEnvironment]:
 
 
 @pytest.fixture(scope="module")
-def iperf_server() -> Iterator[tuple[str, int]]:
+def iperf_server() -> tuple[str, int]:
     server = os.environ.get("CUBE_QOS_IPERF_SERVER")
     if server is None:
         pytest.skip("set CUBE_QOS_IPERF_SERVER for bandwidth tests")
-    port = _positive_int("CUBE_QOS_IPERF_PORT", 5201)
-    # A private or node-local iperf server sits in the active platform denylist;
-    # exempt it so bandwidth traffic reaches the server (public IPs stay untouched).
-    with temporary_global_allow_out([server], only_if_denied=True):
-        yield server, port
+    return server, _positive_int("CUBE_QOS_IPERF_PORT", 5201)
 
 
 def _iperf_result(
@@ -503,15 +497,14 @@ def node_pps_environment(
         }
     }
     config = Config(api_url=sdk_e2e_config.cube_api_url)
-    with temporary_global_allow_out([server], only_if_denied=True):
-        with _provision_qos_environment(
-            config,
-            expected_qos,
-            template_id=os.environ.get("CUBE_QOS_PPS_TEMPLATE_ID"),
-            allow_out=_server_allow_out(server),
-            name_prefix="e2e-qos-pps",
-        ) as environment:
-            yield environment, server
+    with _provision_qos_environment(
+        config,
+        expected_qos,
+        template_id=os.environ.get("CUBE_QOS_PPS_TEMPLATE_ID"),
+        allow_out=_server_allow_out(server),
+        name_prefix="e2e-qos-pps",
+    ) as environment:
+        yield environment, server
 
 
 @pytest.fixture(scope="module")

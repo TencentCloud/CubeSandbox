@@ -191,8 +191,10 @@ func NewNetworkController(cfg Config) (NetworkRuntime, error) {
 	// arriving between startup config load and watcher registration is lost.
 	// SyncGlobalEgressPolicy serializes concurrent calls.
 	cubeletconfig.AppendConfigWatcher(&globalEgressConfigWatcher{controller: controller})
-	// Fail closed: populate global_allow_out and global_deny_out before
-	// recovering or admitting any sandbox.
+	// Sync global_allow_out and global_deny_out before recovering or admitting
+	// any sandbox. On a fresh cold start without dynamicconf/global-egress.json,
+	// this initializes empty maps (enabled=false, revision=0); if an existing
+	// local policy file is invalid or BPF map programming fails, startup fails.
 	if err := controller.SyncGlobalEgressPolicy(cubeletconfig.GetConfig()); err != nil {
 		return nil, fmt.Errorf("sync global egress policy failed: %w", err)
 	}

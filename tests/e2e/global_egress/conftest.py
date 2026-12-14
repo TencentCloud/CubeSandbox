@@ -67,7 +67,6 @@ class GlobalEgressE2EConfig:
     converge_timeout: float
     probe_timeout: int
     tcp_target_ip: str
-    tcp_target_port: int
     established_target_port: int
 
 
@@ -82,7 +81,6 @@ def e2e_config() -> GlobalEgressE2EConfig:
         converge_timeout=float(os.environ.get("GLOBAL_EGRESS_CONVERGE_TIMEOUT", "45")),
         probe_timeout=int(os.environ.get("GLOBAL_EGRESS_PROBE_TIMEOUT", "5")),
         tcp_target_ip=os.environ.get("SDK_E2E_TCP_TARGET_IP", "8.8.8.8").strip(),
-        tcp_target_port=int(os.environ.get("SDK_E2E_TCP_TARGET_PORT", "53")),
         established_target_port=int(
             os.environ.get("SDK_E2E_ESTABLISHED_TARGET_PORT", "443")
         ),

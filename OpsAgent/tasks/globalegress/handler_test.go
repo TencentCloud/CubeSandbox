@@ -33,8 +33,8 @@ func TestDomainPullOnlyMetadata(t *testing.T) {
 		t.Fatalf("ReconcileInterval() = %v, want 10s", d.ReconcileInterval())
 	}
 	wantPath := filepath.Join(dir, globalegress.PolicyFileName)
-	if d.PolicyPath() != wantPath {
-		t.Fatalf("PolicyPath() = %q, want %q", d.PolicyPath(), wantPath)
+	if d.policyPath != wantPath {
+		t.Fatalf("policyPath = %q, want %q", d.policyPath, wantPath)
 	}
 }
 
@@ -55,7 +55,7 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 
 	// 1. First reconcile creates dynamicconf/global-egress.json with normalized entries.
 	d.Reconcile(context.Background())
-	raw, err := os.ReadFile(d.PolicyPath())
+	raw, err := os.ReadFile(d.policyPath)
 	if err != nil {
 		t.Fatalf("read policy file after first reconcile: %v", err)
 	}
@@ -69,11 +69,11 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 
 	// 2. Second reconcile with identical policy is a no-op (mtime unchanged).
 	past := time.Now().Add(-10 * time.Minute)
-	if err := os.Chtimes(d.PolicyPath(), past, past); err != nil {
+	if err := os.Chtimes(d.policyPath, past, past); err != nil {
 		t.Fatal(err)
 	}
 	d.Reconcile(context.Background())
-	info, err := os.Stat(d.PolicyPath())
+	info, err := os.Stat(d.policyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 	disabled.Enabled = false
 	puller.pf = &globalegress.PolicyFile{Revision: 3, Spec: disabled}
 	d.Reconcile(context.Background())
-	raw, err = os.ReadFile(d.PolicyPath())
+	raw, err = os.ReadFile(d.policyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,11 +99,11 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 	}
 
 	// 4. Local file corruption is self-healed on next reconcile.
-	if err := os.WriteFile(d.PolicyPath(), []byte("{truncated"), 0o644); err != nil {
+	if err := os.WriteFile(d.policyPath, []byte("{truncated"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	d.Reconcile(context.Background())
-	raw, err = os.ReadFile(d.PolicyPath())
+	raw, err = os.ReadFile(d.policyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 		Spec:     globalegress.Spec{Enabled: true, DenyOut: []string{"not-a-cidr"}},
 	}
 	d.Reconcile(context.Background())
-	raw, err = os.ReadFile(d.PolicyPath())
+	raw, err = os.ReadFile(d.policyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 		Spec:     globalegress.DefaultSpec(),
 	}
 	d.Reconcile(context.Background())
-	raw, err = os.ReadFile(d.PolicyPath())
+	raw, err = os.ReadFile(d.policyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 	// 6. Upstream transport error is ignored without disturbing local file.
 	puller.err = errors.New("connection refused")
 	d.Reconcile(context.Background())
-	if _, err := os.Stat(d.PolicyPath()); err != nil {
+	if _, err := os.Stat(d.policyPath); err != nil {
 		t.Fatalf("local policy file must remain intact on upstream error: %v", err)
 	}
 }

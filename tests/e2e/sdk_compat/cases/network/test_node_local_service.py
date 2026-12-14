@@ -36,7 +36,6 @@ from framework.capabilities import (
 )
 from framework.cleanup import safe_kill
 from framework.config import SdkE2EConfig
-from framework.global_egress import temporary_global_allow_out
 from framework.network_probe import (
     TCP_TARGET_IP,
     assert_tcp_blocked,
@@ -52,7 +51,6 @@ pytestmark = [
     pytest.mark.network,
     pytest.mark.p1,
     pytest.mark.requires_capability(NETWORK_NODE_LOCAL),
-    pytest.mark.xdist_group("global_egress"),
 ]
 
 
@@ -305,7 +303,7 @@ def test_node_local_direct_tcp_udp(
     sandbox_net = _cube_dev_network()
     payload = f"cube-node-local-{uuid.uuid4().hex[:8]}"
 
-    with temporary_global_allow_out([node_ip]), _http_server() as http_port, _udp_server() as udp_port:
+    with _http_server() as http_port, _udp_server() as udp_port:
         adapter = None
         try:
             adapter = create_adapter(
@@ -373,32 +371,31 @@ def test_node_local_direct_icmp(
         )
 
     adapter = None
-    with temporary_global_allow_out([node_ip]):
-        try:
-            adapter = create_adapter(
-                sdk_backend,
-                sdk_e2e_config,
-                metadata={
-                    "test_suite": "sdk_compat",
-                    "test_backend": sdk_backend,
-                    "test_case": "node_local_icmp",
+    try:
+        adapter = create_adapter(
+            sdk_backend,
+            sdk_e2e_config,
+            metadata={
+                "test_suite": "sdk_compat",
+                "test_backend": sdk_backend,
+                "test_case": "node_local_icmp",
+            },
+            create_options={
+                "allow_internet_access": False,
+                "network": {
+                    "allow_out": [node_ip],
+                    "deny_out": ["0.0.0.0/0"],
                 },
-                create_options={
-                    "allow_internet_access": False,
-                    "network": {
-                        "allow_out": [node_ip],
-                        "deny_out": ["0.0.0.0/0"],
-                    },
-                },
-            )
-            result = adapter.run_command(
-                _icmp_probe(node_ip),
-                timeout=sdk_e2e_config.command_timeout,
-            )
-            assert_command_ok(result)
-        finally:
-            if adapter is not None:
-                safe_kill(adapter, sdk_e2e_config)
+            },
+        )
+        result = adapter.run_command(
+            _icmp_probe(node_ip),
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert_command_ok(result)
+    finally:
+        if adapter is not None:
+            safe_kill(adapter, sdk_e2e_config)
 
 
 @pytest.mark.requires_capability(NETWORK_L7_CUSTOM_PORT)
@@ -411,7 +408,7 @@ def test_node_local_http_via_cubeegress(
     node_ip = _node_ipv4()
     _cube_dev_network()
 
-    with temporary_global_allow_out([node_ip]), _http_server() as http_port:
+    with _http_server() as http_port:
         adapter = None
         try:
             adapter = create_adapter(

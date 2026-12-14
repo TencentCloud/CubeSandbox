@@ -15,7 +15,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"time"
 )
 
 const (
@@ -66,23 +65,21 @@ const (
 
 // Spec is the cluster-wide platform global egress policy specification.
 type Spec struct {
-	Enabled             bool      `json:"enabled"`
-	DenyOut             []string  `json:"deny_out"`
-	AllowOut            []string  `json:"allow_out"`
-	AutoAllowDefaultDNS bool      `json:"auto_allow_default_dns"`
-	AutoDenyNodeLocal   bool      `json:"auto_deny_node_local"`
-	UpdatedAt           time.Time `json:"updated_at,omitempty"`
+	Enabled             bool     `json:"enabled"`
+	DenyOut             []string `json:"deny_out"`
+	AllowOut            []string `json:"allow_out"`
+	AutoAllowDefaultDNS bool     `json:"auto_allow_default_dns"`
+	AutoDenyNodeLocal   bool     `json:"auto_deny_node_local"`
 }
 
 // SpecInput holds required pointer fields for strict JSON decoding (shared by
 // global-egress.json and CubeOps full-replace PUT).
 type SpecInput struct {
-	Enabled             *bool      `json:"enabled"`
-	DenyOut             *[]string  `json:"deny_out"`
-	AllowOut            *[]string  `json:"allow_out"`
-	AutoAllowDefaultDNS *bool      `json:"auto_allow_default_dns"`
-	AutoDenyNodeLocal   *bool      `json:"auto_deny_node_local"`
-	UpdatedAt           *time.Time `json:"updated_at,omitempty"`
+	Enabled             *bool     `json:"enabled"`
+	DenyOut             *[]string `json:"deny_out"`
+	AllowOut            *[]string `json:"allow_out"`
+	AutoAllowDefaultDNS *bool     `json:"auto_allow_default_dns"`
+	AutoDenyNodeLocal   *bool     `json:"auto_deny_node_local"`
 }
 
 // ValidateAndNormalize checks all required fields are present and normalizes the spec.
@@ -105,17 +102,12 @@ func (in *SpecInput) ValidateAndNormalize() (Spec, error) {
 	if in.AutoDenyNodeLocal == nil {
 		return Spec{}, fmt.Errorf("%w: auto_deny_node_local is required", ErrValidation)
 	}
-	var updatedAt time.Time
-	if in.UpdatedAt != nil {
-		updatedAt = *in.UpdatedAt
-	}
 	return NormalizeSpec(Spec{
 		Enabled:             *in.Enabled,
 		DenyOut:             *in.DenyOut,
 		AllowOut:            *in.AllowOut,
 		AutoAllowDefaultDNS: *in.AutoAllowDefaultDNS,
 		AutoDenyNodeLocal:   *in.AutoDenyNodeLocal,
-		UpdatedAt:           updatedAt,
 	})
 }
 
@@ -350,7 +342,6 @@ func NormalizeSpec(in Spec) (Spec, error) {
 		AllowOut:            allow,
 		AutoAllowDefaultDNS: in.AutoAllowDefaultDNS,
 		AutoDenyNodeLocal:   in.AutoDenyNodeLocal,
-		UpdatedAt:           in.UpdatedAt,
 	}, nil
 }
 
@@ -398,15 +389,18 @@ func ParsePolicyFile(data []byte) (PolicyFile, error) {
 	if raw.Revision == nil {
 		return PolicyFile{}, fmt.Errorf("%w: missing revision", ErrValidation)
 	}
+	if *raw.Revision < 0 {
+		return PolicyFile{}, fmt.Errorf("%w: revision must be >= 0, got %d", ErrValidation, *raw.Revision)
+	}
 	spec, err := raw.Spec.ValidateAndNormalize()
 	if err != nil {
 		return PolicyFile{}, err
 	}
-	return NormalizePolicyFile(PolicyFile{Revision: *raw.Revision, Spec: spec})
+	return PolicyFile{Revision: *raw.Revision, Spec: spec}, nil
 }
 
 // EqualSpec reports whether two normalized specs have identical enforcement
-// semantics (ignoring UpdatedAt metadata).
+// semantics.
 func EqualSpec(a, b Spec) bool {
 	return a.Enabled == b.Enabled &&
 		a.AutoAllowDefaultDNS == b.AutoAllowDefaultDNS &&

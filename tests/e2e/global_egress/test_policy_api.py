@@ -31,10 +31,13 @@ def test_put_allow_out_and_enabled_toggle_converges_nodes(
     test_allow = "198.51.100.77/32:8443:tcp"
     test_icmp = "198.51.100.78/32:icmp"
 
-    policy = ops.update_policy(
-        lambda s: s["allow_out"].extend([test_allow, test_icmp])
-    )
+    def _enable_and_add_allow(spec: dict) -> None:
+        spec["enabled"] = True
+        spec["allow_out"].extend([test_allow, test_icmp])
+
+    policy = ops.update_policy(_enable_and_add_allow)
     assert policy["revision"] == before_rev + 1
+    assert policy["spec"]["enabled"] is True
     assert canonical_allow_target(test_allow) in policy["spec"]["allow_out"]
     assert canonical_allow_target(test_icmp) in policy["spec"]["allow_out"]
 
@@ -42,6 +45,11 @@ def test_put_allow_out_and_enabled_toggle_converges_nodes(
         policy["revision"], timeout=e2e_config.converge_timeout
     )
     assert len(converged_nodes) >= 1
+    min_deny = len(policy["spec"]["deny_out"])
+    for node in converged_nodes:
+        ge = node_global_egress(node)
+        assert ge["allow_count"] >= 2, f"expected allow_count >= 2 while enabled: {node}"
+        assert ge["deny_count"] >= min_deny, f"expected deny_count >= {min_deny} while enabled: {node}"
 
     # Disabling global egress clears BPF maps on nodes while preserving stored rules.
     disabled = ops.update_policy(lambda s: s.__setitem__("enabled", False))
@@ -58,7 +66,13 @@ def test_put_allow_out_and_enabled_toggle_converges_nodes(
     # Re-enabling restores enforcement without losing rules.
     reenabled = ops.update_policy(lambda s: s.__setitem__("enabled", True))
     assert reenabled["spec"]["enabled"] is True
-    ops.wait_converged(reenabled["revision"], timeout=e2e_config.converge_timeout)
+    reenabled_nodes = ops.wait_converged(
+        reenabled["revision"], timeout=e2e_config.converge_timeout
+    )
+    for node in reenabled_nodes:
+        ge = node_global_egress(node)
+        assert ge["allow_count"] >= 2, f"expected allow_count >= 2 after re-enable: {node}"
+        assert ge["deny_count"] >= min_deny, f"expected deny_count >= {min_deny} after re-enable: {node}"
 
 
 @pytest.mark.parametrize(

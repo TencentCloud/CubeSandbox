@@ -47,7 +47,6 @@ func New(dynamicconfPath string, reconcileInterval time.Duration, puller Puller)
 }
 
 func (d *Domain) Name() string                        { return "globalegress" }
-func (d *Domain) PolicyPath() string                  { return d.policyPath }
 func (d *Domain) Routes() map[string]http.HandlerFunc { return nil }
 func (d *Domain) ReconcileInterval() time.Duration    { return d.reconcileInterval }
 

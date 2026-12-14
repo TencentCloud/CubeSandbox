@@ -814,8 +814,8 @@ sudo cubevsmapdump --ifindex tapxxx --map dns_allow_v2,allow_out_v3,deny_out
 
 | 字段 | 含义 |
 | --- | --- |
-| `global_allow_out` | 节点级平台全局白名单（`global_egress_policy.allow_out` + 自动展开的 `default_dns_servers` + `operator_allow_out`），仅豁免 `global_deny_out`。 |
-| `global_deny_out` | 节点级平台全局黑名单（`global_egress_policy.deny_out` + `auto_deny_node_local=true` 时追加的节点本地网段），在沙箱策略前逐包校验。 |
+| `global_allow_out` | 节点级平台全局白名单（`global-egress.json` 中的 `spec.allow_out` + 自动展开的 `default_dns_servers` + `operator_allow_out`），仅豁免 `global_deny_out`。 |
+| `global_deny_out` | 节点级平台全局黑名单（`global-egress.json` 中的 `spec.deny_out` + `auto_deny_node_local=true` 时追加的节点本地网段），在沙箱策略前逐包校验。 |
 | `ifindex_to_mvmmeta[].dns_policy_flags` | 沙箱级 DNS policy mode 的原始 flags。 |
 | `ifindex_to_mvmmeta[].dns_learning_enabled` | 表示当前沙箱是否启用 DNS 响应学习。 |
 | `dns_allow_v2[].rules[].domain` | 当前沙箱安装的域名策略规则。 |
@@ -864,6 +864,7 @@ cubeopscli cluster global-egress set --enabled=true --revision 4
 - **自动放行项**：平台默认 DNS（开启 `auto_allow_default_dns` 时自动放行 53 端口 TCP/UDP）和 `operator_allow_out`（现同时支持 IPv4 CIDR 与 `<ip>:<port>:tcp|udp`、`<ip>:icmp`）会自动加入 `global_allow_out`。
 - **两层叠加语义**：`global_allow_out` 仅豁免 `global_deny_out`，沙箱自身的 `allow_out` / `deny_out` 仍然生效；`global_allow_out` 不允许配置 `0.0.0.0/0`。
 - **升级与降级提示**：从旧版本升级时初始策略默认 `enabled: false`，不会影响存量私网/VPC 业务；节点 `common.operator_allow_out` 中原有的 `0.0.0.0/0` 或超大规模条目在关闭状态下也不会阻塞 Cubelet 启动，但在开启全局策略前需清理为符合全局白名单约束的配置（不含 `0.0.0.0/0` 且展开后 `<= 4096` 条）。回退到旧版本 Cubelet 前，需先移除 `common.operator_allow_out` 中的端口级条目（旧版仅支持纯 IPv4 CIDR）。
+- **新节点冷启动与首次同步窗口**：全新扩容的计算节点在首次启动时本地尚无 `dynamicconf/global-egress.json`，Cubelet 会先以 `enabled: false`（`revision: 0`、两张全局 BPF map 为空）初始化，避免启动阶段强依赖控制面可达性。随后在 OpsAgent 完成首次拉取（默认 `10s` 周期）且 Cubelet 完成对账（默认 `5s` 周期）后自动收敛生效（控制面正常时通常在 15s 内；若 CubeOps 暂不可达则窗口相应延长）。首次同步完成后，规则会立即作用于新建与存量连接，且此后若本地文件在运行时丢失或损坏，节点将保留最后一次生效的 BPF map 并通过心跳上报 `last_error`。若在已开启全局拦截的集群中要求新扩容节点零窗口期，建议先保持新节点隔离/不调度，待 `cubeopscli cluster global-egress get` 显示其达到 `synced` 后再放开调度（或在启动 Cubelet 前预置 `dynamicconf/global-egress.json`）。
 - **HostPort 严格有状态连接跟踪**：为修复沙箱利用映射监听端口构造非 SYN 包绕过出网策略（同时影响沙箱级与全局出网策略）的漏洞，CubeVS 现对 HostPort 连接强制启用严格有状态跟踪，**即使全局出网策略关闭（`enabled: false`）也保持生效**。仅入向客户端 `SYN` 可建立 `PORT_MAPPING_PACKET` 会话；若空闲连接超过 3 小时 `tcpCTEstablished` conntrack 超时被 reaper 回收（与普通 SNAT 出网连接一致），后续非 SYN 包将不再无状态重建会话，而是入向回 RST、出向直接丢弃。若业务存在可能连续静默超过 3 小时的 HostPort TCP 长连接，请开启间隔小于 3 小时的 TCP keepalive。
 
 ### 运维操作指南
@@ -925,8 +926,8 @@ cubeopscli cluster global-egress set --clear-deny --revision 3
 # 1. 查看当前策略、revision 与各节点收敛状态
 cubeopscli cluster global-egress get
 
-# 2. 变更前先备份当前 spec（去掉只读的 updated_at 字段，可直接用于 --file 回滚）
-cubeopscli cluster global-egress get --json | jq '.spec | del(.updated_at)' > backup-spec.json
+# 2. 变更前先备份当前 spec，可直接用于 --file 回滚
+cubeopscli cluster global-egress get --json | jq '.spec' > backup-spec.json
 
 # 3. 携带当前 revision 乐观锁下发新策略
 cubeopscli cluster global-egress set --file policy.yaml --revision 1

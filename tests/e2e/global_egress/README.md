@@ -35,3 +35,5 @@ CUBE_API_URL=http://127.0.0.1:3000 \
 CUBE_TEMPLATE_ID=tpl-xxxxxxxxxxxxxxxxxxxxxxxx \
 python3 -m pytest --run-e2e
 ```
+
+> Note: `tests/e2e/sdk_compat` does not modify cluster-wide global egress policy. If global egress enforcement is enabled on the target cluster, pre-configure any required `allow_out` exemptions before running network-dependent `sdk_compat` tests.

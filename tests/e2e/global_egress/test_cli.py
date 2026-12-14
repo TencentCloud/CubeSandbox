@@ -18,9 +18,7 @@ from ops_client import canonical_allow_target, node_host_ip
 pytestmark = [pytest.mark.e2e, pytest.mark.global_egress]
 
 
-def _online_node_ips(ops) -> dict[str, str]:
-    nodes = ops.list_nodes()
-    online = [n for n in nodes if n.get("healthy", n.get("online", True))]
+def _online_node_ips(online: list[dict]) -> dict[str, str]:
     assert online, "expected at least one healthy node in cluster"
     out: dict[str, str] = {}
     for n in online:
@@ -77,8 +75,8 @@ def _cli(ops, *args: str) -> subprocess.CompletedProcess[str]:
 def test_cli_get_and_json_output(ops, e2e_config) -> None:
     policy = ops.get_policy()
     expected_rev = int(policy["revision"])
-    ops.wait_converged(expected_rev, timeout=e2e_config.converge_timeout)
-    expected_nodes = _online_node_ips(ops)
+    converged_nodes = ops.wait_converged(expected_rev, timeout=e2e_config.converge_timeout)
+    expected_nodes = _online_node_ips(converged_nodes)
 
     plain = _cli(ops, "get")
     assert plain.returncode == 0, plain.stderr
@@ -131,8 +129,8 @@ def test_cli_set_inline_and_enabled_toggle_with_revision(
     assert canonical_allow_target("198.51.100.91/32:993:tcp") in v2["spec"]["allow_out"]
     assert canonical_allow_target("198.51.100.92/32:icmp") in v2["spec"]["allow_out"]
 
-    ops.wait_converged(v2["revision"], timeout=e2e_config.converge_timeout)
-    expected_nodes = _online_node_ips(ops)
+    converged_nodes = ops.wait_converged(v2["revision"], timeout=e2e_config.converge_timeout)
+    expected_nodes = _online_node_ips(converged_nodes)
     after = _cli(ops, "get", "--json")
     assert after.returncode == 0, after.stderr
     after_data = json.loads(after.stdout)

@@ -77,7 +77,7 @@ Before changing a sandbox's eBPF maps, CubeVS counts the final unique map keys p
 
 | Final map counter | Limit |
 | --- | --- |
-| `global_allow_out` / `global_deny_out`: platform-wide global rules | `512` operator entries each |
+| `global_allow_out` / `global_deny_out`: operator-configured platform-wide global rules (excluding auto-expanded DNS, `operator_allow_out`, and node-local CIDRs) | `512` entries each |
 | `network.allow_out_v3`: allow rows from `allow_out` plus `rules[].match.host/sni`: one per IP/CIDR, one per L7 (host, port), one per port-scoped entry | `8192` entries |
 | `network.deny_out`: unique effective deny keys, including built-in internal CIDRs when enabled | `8192` entries |
 | `network.dns_allow`: unique domain keys from `allow_out` (port-scoped domain entries included) plus `rules[].match.host/sni` | `1024` entries |
@@ -814,8 +814,8 @@ Useful fields:
 
 | Field | Meaning |
 | --- | --- |
-| `global_allow_out` | Node-wide platform exemptions (`global_egress_policy.allow_out` + auto-expanded `default_dns_servers` + `operator_allow_out`). Skips `global_deny_out` only. |
-| `global_deny_out` | Node-wide platform denylist (`global_egress_policy.deny_out` + node-local CIDRs when `auto_deny_node_local=true`). Evaluated per packet before sandbox rules. |
+| `global_allow_out` | Node-wide platform exemptions (`global-egress.json` `spec.allow_out` + auto-expanded `default_dns_servers` + `operator_allow_out`). Skips `global_deny_out` only. |
+| `global_deny_out` | Node-wide platform denylist (`global-egress.json` `spec.deny_out` + node-local CIDRs when `auto_deny_node_local=true`). Evaluated per packet before sandbox rules. |
 | `ifindex_to_mvmmeta[].dns_policy_flags` | Raw sandbox-level DNS policy mode flags. |
 | `ifindex_to_mvmmeta[].dns_learning_enabled` | Whether DNS response learning is enabled for this sandbox. |
 | `dns_allow_v2[].rules[].domain` | Domain policy rule installed for the sandbox. |
@@ -864,6 +864,7 @@ Key behaviors:
 - **Default exemptions**: Platform `default_dns_servers` (port 53 UDP/TCP, when `auto_allow_default_dns` is enabled) and `operator_allow_out` (which supports IPv4 CIDRs as well as `<ip>:<port>:tcp|udp` and `<ip>:icmp`) are automatically added to `global_allow_out`.
 - **Two-layer precedence**: `global_allow_out` skips `global_deny_out` only; sandbox-level `allow_out` and `deny_out` still apply. `0.0.0.0/0` is not allowed in `global_allow_out`.
 - **Upgrades & rollbacks**: On upgrades from older releases, the initial policy defaults to `enabled: false` so existing private/VPC workloads are unaffected until you configure exemptions and enable it. Existing `common.operator_allow_out` entries (including legacy `0.0.0.0/0` or large lists) do not block Cubelet startup while enforcement is disabled, but must comply with global allowlist rules (no `0.0.0.0/0`, total expanded entries `<= 4096`) before enabling enforcement. Before downgrading to an older Cubelet release, remove any port-scoped entries from `common.operator_allow_out` (older releases accept IPv4 CIDRs only).
+- **New node cold start & initial sync window**: When a newly provisioned node starts before `dynamicconf/global-egress.json` exists locally, Cubelet initializes with `enabled: false` (`revision: 0`, empty global BPF maps) so startup does not block on control-plane reachability. Global enforcement takes effect automatically once OpsAgent completes its first pull (default `10s` interval) and Cubelet reconciles (default `5s` interval) — typically within ~15s while CubeOps is healthy, or longer if CubeOps is temporarily unreachable. Once synced, enforcement applies immediately to both new and active flows, and any subsequent runtime file loss preserves the last applied maps while reporting `last_error`. For zero-window node scale-out when global enforcement is enabled, keep newly added nodes isolated/unscheduled until `cubeopscli cluster global-egress get` reports `synced` (or pre-seed `dynamicconf/global-egress.json` before starting Cubelet).
 - **HostPort stateful connection tracking**: To close an egress-policy bypass where a sandbox could send unsolicited non-SYN packets from a mapped listen port (affecting both sandbox-level and global egress policies), HostPort connections are now strictly stateful in CubeVS **even when global egress enforcement is disabled** (`enabled: false`). Only an inbound client `SYN` opens a `PORT_MAPPING_PACKET` session; once an idle session is reaped after the 3-hour `tcpCTEstablished` conntrack timeout (matching standard outbound SNAT connections), subsequent non-SYN packets are reset (inbound) or dropped (outbound) instead of rebuilding the session statelessly. Long-lived HostPort TCP connections that may stay silent for more than 3 hours should enable TCP keepalives with an interval shorter than 3 hours.
 
 ### Operator walkthrough
@@ -926,7 +927,7 @@ cubeopscli cluster global-egress set --clear-deny --revision 3
 cubeopscli cluster global-egress get
 
 # 2. Save the current spec locally before making changes
-cubeopscli cluster global-egress get --json | jq '.spec | del(.updated_at)' > backup-spec.json
+cubeopscli cluster global-egress get --json | jq '.spec' > backup-spec.json
 
 # 3. Apply a new spec with optimistic concurrency (--revision must match current revision)
 cubeopscli cluster global-egress set --file policy.yaml --revision 1

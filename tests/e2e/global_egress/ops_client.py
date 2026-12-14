@@ -14,7 +14,6 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 POLICY_PATH = "/api/v1/cluster/network/global-egress-policy"
-INTERNAL_POLICY_PATH = "/internal/v1/cluster/network/global-egress-policy"
 NODES_PATH = "/api/v1/nodes"
 
 
@@ -169,7 +168,6 @@ class GlobalEgressOpsClient:
         auto_allow_default_dns: bool | None = None,
         auto_deny_node_local: bool | None = None,
         operator: str = "",
-        use_internal: bool = False,
     ) -> dict[str, Any]:
         """PUT /cluster/network/global-egress-policy and return GlobalEgressPolicy."""
         body: dict[str, Any] = {}
@@ -185,9 +183,12 @@ class GlobalEgressOpsClient:
             body["auto_allow_default_dns"] = auto_allow_default_dns
         if auto_deny_node_local is not None:
             body["auto_deny_node_local"] = auto_deny_node_local
-        base = INTERNAL_POLICY_PATH if use_internal else POLICY_PATH
-        path = f"{base}?operator={quote(operator, safe='')}" if operator else base
-        _, payload = self._request("PUT", path, body, auth=not use_internal)
+        path = (
+            f"{POLICY_PATH}?operator={quote(operator, safe='')}"
+            if operator
+            else POLICY_PATH
+        )
+        _, payload = self._request("PUT", path, body, auth=True)
         return payload or {}
 
     def update_policy(
@@ -195,46 +196,37 @@ class GlobalEgressOpsClient:
         mutate: Callable[[dict[str, Any]], None],
         *,
         operator: str = "",
-        use_internal: bool = False,
         retries: int = 5,
-        initial_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Read-modify-write via GET -> full PUT(revision) with 409 retry."""
-        last_exc: Exception | None = None
-        current = initial_policy
-        for attempt in range(retries):
-            if current is None:
-                current = self.get_policy()
-            spec = dict(current.get("spec") or {})
-            spec["deny_out"] = list(spec.get("deny_out") or [])
-            spec["allow_out"] = list(spec.get("allow_out") or [])
+        if retries < 1:
+            raise ValueError(f"retries must be >= 1, got {retries}")
+        attempt = 0
+        while True:
+            current = self.get_policy()
+            spec = _extract_spec(current)
             mutate(spec)
             try:
                 return self.replace_policy(
-                    revision=int(current.get("revision") or 0),
-                    enabled=bool(spec.get("enabled", True)),
+                    revision=int(current["revision"]),
+                    enabled=spec["enabled"],
                     deny_out=spec["deny_out"],
                     allow_out=spec["allow_out"],
-                    auto_allow_default_dns=bool(spec.get("auto_allow_default_dns", True)),
-                    auto_deny_node_local=bool(spec.get("auto_deny_node_local", True)),
+                    auto_allow_default_dns=spec["auto_allow_default_dns"],
+                    auto_deny_node_local=spec["auto_deny_node_local"],
                     operator=operator,
-                    use_internal=use_internal,
                 )
             except OpsError as exc:
-                last_exc = exc
-                if exc.status == 409 and attempt + 1 < retries:
-                    current = None
-                    time.sleep(0.2 * (attempt + 1))
+                attempt += 1
+                if exc.status == 409 and attempt < retries:
+                    time.sleep(0.2 * attempt)
                     continue
                 raise
-        assert last_exc is not None
-        raise last_exc
 
     def apply_defaults(
         self,
         *,
         operator: str = "e2e-defaults",
-        use_internal: bool = False,
     ) -> dict[str, Any]:
         """Replace policy with built-in RFC 6890 defaults (enabled=True)."""
         def _set_defaults(spec: dict[str, Any]) -> None:
@@ -244,9 +236,7 @@ class GlobalEgressOpsClient:
             spec["auto_allow_default_dns"] = True
             spec["auto_deny_node_local"] = True
 
-        return self.update_policy(
-            _set_defaults, operator=operator, use_internal=use_internal
-        )
+        return self.update_policy(_set_defaults, operator=operator)
 
     def send_raw(
         self,
@@ -306,24 +296,72 @@ class GlobalEgressOpsClient:
         retries: int = 5,
         converge_timeout: float = 45.0,
     ) -> dict[str, Any]:
-        """Restore a previously captured GlobalEgressPolicy, retrying on transient 409 CAS conflicts."""
-        target = snapshot.get("spec") or {}
+        """Restore a previously captured GlobalEgressPolicy, skipping PUT when unchanged.
 
-        def _restore(spec: dict[str, Any]) -> None:
-            spec["enabled"] = bool(target.get("enabled", True))
-            spec["deny_out"] = list(target.get("deny_out") or [])
-            spec["allow_out"] = list(target.get("allow_out") or [])
-            spec["auto_allow_default_dns"] = bool(
-                target.get("auto_allow_default_dns", True)
+        Re-checks equality on every 409 retry so an already-restored policy is
+        never written again. Convergence wait uses ``require_nodes=False`` so
+        teardown still restores control-plane state even if all nodes went
+        offline mid-test.
+        """
+        if retries < 1:
+            raise ValueError(f"retries must be >= 1, got {retries}")
+        target = _extract_spec(snapshot)
+        attempt = 0
+        while True:
+            current = self.get_policy()
+            current_spec = _extract_spec(current)
+            if current_spec == target:
+                if current.get("revision") != snapshot.get("revision"):
+                    self.wait_converged(
+                        current["revision"],
+                        timeout=converge_timeout,
+                        require_nodes=False,
+                    )
+                return current
+            try:
+                updated = self.replace_policy(
+                    revision=int(current["revision"]),
+                    enabled=target["enabled"],
+                    deny_out=target["deny_out"],
+                    allow_out=target["allow_out"],
+                    auto_allow_default_dns=target["auto_allow_default_dns"],
+                    auto_deny_node_local=target["auto_deny_node_local"],
+                    operator=operator,
+                )
+            except OpsError as exc:
+                attempt += 1
+                if exc.status == 409 and attempt < retries:
+                    time.sleep(0.2 * attempt)
+                    continue
+                raise
+            self.wait_converged(
+                updated["revision"],
+                timeout=converge_timeout,
+                require_nodes=False,
             )
-            spec["auto_deny_node_local"] = bool(
-                target.get("auto_deny_node_local", True)
-            )
+            return updated
 
-        updated = self.update_policy(_restore, operator=operator, retries=retries)
-        self.wait_converged(
-            updated.get("revision"),
-            timeout=converge_timeout,
-            require_nodes=False,
-        )
-        return updated
+
+_REQUIRED_SPEC_FIELDS = (
+    "enabled",
+    "deny_out",
+    "allow_out",
+    "auto_allow_default_dns",
+    "auto_deny_node_local",
+)
+
+
+def _extract_spec(policy: dict[str, Any]) -> dict[str, Any]:
+    spec = policy.get("spec")
+    if not isinstance(spec, dict):
+        raise ValueError(f"policy missing spec object: {policy!r}")
+    missing = [k for k in _REQUIRED_SPEC_FIELDS if k not in spec or spec[k] is None]
+    if missing:
+        raise ValueError(f"policy spec missing required fields {missing}: {spec!r}")
+    return {
+        "enabled": bool(spec["enabled"]),
+        "deny_out": list(spec["deny_out"]),
+        "allow_out": list(spec["allow_out"]),
+        "auto_allow_default_dns": bool(spec["auto_allow_default_dns"]),
+        "auto_deny_node_local": bool(spec["auto_deny_node_local"]),
+    }

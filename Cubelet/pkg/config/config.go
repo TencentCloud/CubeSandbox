@@ -519,56 +519,34 @@ type listener struct {
 }
 
 func (l *listener) OnEvent(data interface{}) {
-	_ = l.OnEventResult(data)
-}
-
-// OnEventResult implements hotswap.RetryableListener so validation failures or
-// failed watcher syncs keep backupOldCfg unchanged and retry on the next tick.
-func (l *listener) OnEventResult(data interface{}) bool {
 	conf, err := preHandle(data.(*Config))
 	if err != nil {
 		fmt.Printf("preHandle Config:%v fail:%v\n", data, err)
-		return false
+		return
 	}
 	err = validate(conf)
 	if err != nil {
 		fmt.Printf("validate Config:%v fail:%v\n", data, err)
-		return false
+		return
 	}
 	cfgMu.Lock()
 	cfg = conf
 	cfgMu.Unlock()
 	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(conf))
-	return notify(conf)
+	notify(conf)
 }
 
-func notify(config *Config) bool {
+func notify(config *Config) {
 	listenerMutex.RLock()
 	snapshot := append([]Watcher(nil), listeners...)
 	listenerMutex.RUnlock()
-	allOK := true
 	for _, l := range snapshot {
-		if rw, ok := l.(RetryableWatcher); ok {
-			if !rw.OnEventResult(config) {
-				allOK = false
-			}
-			continue
-		}
 		l.OnEvent(config)
 	}
-	return allOK
 }
 
 type Watcher interface {
 	OnEvent(data *Config)
-}
-
-// RetryableWatcher is an optional extension of Watcher that reports whether
-// the config update converged; returning false schedules a retry on the next
-// hotswap sync tick.
-type RetryableWatcher interface {
-	Watcher
-	OnEventResult(data *Config) bool
 }
 
 var listeners []Watcher

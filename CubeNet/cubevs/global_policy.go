@@ -195,32 +195,6 @@ func deleteGlobalLPMMap[K comparable](m *ebpf.Map, mapName string, keys []K) err
 	return nil
 }
 
-// DumpGlobalEgressPolicy reads the currently installed entries from the pinned
-// global_allow_out and global_deny_out maps in sorted canonical string form.
-func DumpGlobalEgressPolicy() (allow []string, deny []string, err error) {
-	allowMap, err := loadPinnedMap(MapNameGlobalAllowOut)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer allowMap.Close()
-
-	denyMap, err := loadPinnedMap(MapNameGlobalDenyOut)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer denyMap.Close()
-
-	allow, err = dumpGlobalAllowMapEntries(allowMap)
-	if err != nil {
-		return nil, nil, err
-	}
-	deny, err = dumpGlobalDenyMapEntries(denyMap)
-	if err != nil {
-		return nil, nil, err
-	}
-	return allow, deny, nil
-}
-
 func dumpGlobalAllowMapEntries(m *ebpf.Map) ([]string, error) {
 	out := make([]string, 0)
 	var key lpmKeyV3

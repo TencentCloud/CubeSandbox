@@ -195,17 +195,17 @@ func TestGlobalEgressDeniedBPF(t *testing.T) {
 	check("10.96.0.10", 53, unix.IPPROTO_UDP, false)
 }
 
-func (env *portmapTestEnv) runFromCubeRaw(t *testing.T, pkt []byte) (uint32, []byte, portmapRedirectRecord) {
+func (env *portmapTestEnv) runFromCubeRaw(t *testing.T, pkt []byte) (uint32, portmapRedirectRecord) {
 	t.Helper()
 	env.resetRedirectLog(t)
-	ret, out, err := env.fromCube.Test(pkt)
+	ret, _, err := env.fromCube.Test(pkt)
 	if err != nil {
 		if bpfTestUnavailable(err) {
 			t.Skipf("kernel BPF test-run unavailable: %v", err)
 		}
 		t.Fatalf("run from_cube: %v", err)
 	}
-	return ret, out, env.readRedirectLog(t)
+	return ret, env.readRedirectLog(t)
 }
 
 func buildICMPPacket(srcIP, dstIP string, icmpType, icmpCode uint8, id, seq uint16) []byte {
@@ -300,11 +300,11 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 
 	// Also establish UDP and ICMP sessions to privateTarget.
 	udpPkt := buildUDPPacket(hairpinInnerIP, privateTarget, 41000, 5353)
-	if ret, _, rec := env.runFromCubeRaw(t, udpPkt); ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
+	if ret, rec := env.runFromCubeRaw(t, udpPkt); ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
 		t.Fatalf("UDP after global_allow_out: ret=%d rec=%+v, want redirect", ret, rec)
 	}
 	icmpPkt := buildICMPPacket(hairpinInnerIP, privateTarget, 8, 0, 1234, 1)
-	if ret, _, rec := env.runFromCubeRaw(t, icmpPkt); ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
+	if ret, rec := env.runFromCubeRaw(t, icmpPkt); ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
 		t.Fatalf("ICMP after global_allow_out: ret=%d rec=%+v, want redirect", ret, rec)
 	}
 
@@ -328,11 +328,11 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 
 	// RST packet to denied IP must drop without sending another RST.
 	rst := buildTCPPacket(hairpinInnerIP, privateTarget, hairpinClientPort, targetPort, 1001, 2001, tcpFlagRST)
-	if ret, _, rec := env.runFromCubeRaw(t, rst); ret != 2 || rec.Calls != 0 {
+	if ret, rec := env.runFromCubeRaw(t, rst); ret != 2 || rec.Calls != 0 {
 		t.Fatalf("RST to globally denied IP: ret=%d rec=%+v, want TC_ACT_SHOT with no redirect", ret, rec)
 	}
 
-	if ret, _, rec := env.runFromCubeRaw(t, udpPkt); ret != 2 || rec.Calls != 0 {
+	if ret, rec := env.runFromCubeRaw(t, udpPkt); ret != 2 || rec.Calls != 0 {
 		t.Fatalf("established UDP after global revoke: ret=%d rec=%+v, want TC_ACT_SHOT", ret, rec)
 	}
 	udpKey := portmapSessionKey{
@@ -348,7 +348,7 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 		t.Fatal("globally revoked UDP session was not deleted from egress_sessions")
 	}
 
-	if ret, _, rec := env.runFromCubeRaw(t, icmpPkt); ret != 2 || rec.Calls != 0 {
+	if ret, rec := env.runFromCubeRaw(t, icmpPkt); ret != 2 || rec.Calls != 0 {
 		t.Fatalf("established ICMP after global revoke: ret=%d rec=%+v, want TC_ACT_SHOT", ret, rec)
 	}
 	icmpKey := portmapSessionKey{
@@ -365,7 +365,7 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 
 	// DNS query UDP/53 to a globally denied DNS server must be dropped upfront.
 	dnsPkt := buildUDPPacket(hairpinInnerIP, privateTarget, 41001, 53)
-	if ret, _, rec := env.runFromCubeRaw(t, dnsPkt); ret != 2 || rec.Calls != 0 {
+	if ret, rec := env.runFromCubeRaw(t, dnsPkt); ret != 2 || rec.Calls != 0 {
 		t.Fatalf("UDP/53 DNS to globally denied IP: ret=%d rec=%+v, want TC_ACT_SHOT", ret, rec)
 	}
 
@@ -407,7 +407,7 @@ func TestPortMappingUnsolicitedNonSYNEgressBlocked(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := buildTCPPacket(hairpinInnerIP, "169.254.169.254", hairpinListenPort, 80, 5000, 1001, tc.flags)
-			ret, _, rec := env.runFromCubeRaw(t, in)
+			ret, rec := env.runFromCubeRaw(t, in)
 			if ret != 2 || rec.Calls != 0 {
 				t.Fatalf("unsolicited %s from mapped port: ret=%d rec=%+v, want TC_ACT_SHOT with no redirect", tc.name, ret, rec)
 			}
@@ -423,26 +423,26 @@ func TestGatewayTrafficHardening(t *testing.T) {
 
 	// Valid ICMP Echo Request to mvm_gateway_ip is forwarded to cube-dev.
 	echo := buildICMPPacket(hairpinInnerIP, mvmGatewayIP, 8, 0, 1, 1)
-	if ret, _, rec := env.runFromCubeRaw(t, echo); ret != tcActRedirectRet || rec.Ifindex != hairpinGwIfindex || rec.Flags != bpfFIngressFlag {
+	if ret, rec := env.runFromCubeRaw(t, echo); ret != tcActRedirectRet || rec.Ifindex != hairpinGwIfindex || rec.Flags != bpfFIngressFlag {
 		t.Fatalf("ICMP Echo to gateway: ret=%d rec=%+v, want redirect to cube-dev ingress", ret, rec)
 	}
 
 	// Valid ICMP Echo Reply to mvm_gateway_ip (response to host/Cubelet ping
 	// probe SNATed by localgw) must also be forwarded to cube-dev.
 	echoReply := buildICMPPacket(hairpinInnerIP, mvmGatewayIP, 0, 0, 1, 1)
-	if ret, _, rec := env.runFromCubeRaw(t, echoReply); ret != tcActRedirectRet || rec.Ifindex != hairpinGwIfindex || rec.Flags != bpfFIngressFlag {
+	if ret, rec := env.runFromCubeRaw(t, echoReply); ret != tcActRedirectRet || rec.Ifindex != hairpinGwIfindex || rec.Flags != bpfFIngressFlag {
 		t.Fatalf("ICMP Echo Reply to gateway: ret=%d rec=%+v, want redirect to cube-dev ingress", ret, rec)
 	}
 
 	// ICMP Echo with non-zero code must be dropped.
 	badCode := buildICMPPacket(hairpinInnerIP, mvmGatewayIP, 8, 1, 1, 1)
-	if ret, _, rec := env.runFromCubeRaw(t, badCode); ret != 2 || rec.Calls != 0 {
+	if ret, rec := env.runFromCubeRaw(t, badCode); ret != 2 || rec.Calls != 0 {
 		t.Fatalf("ICMP Echo with code=1 to gateway: ret=%d rec=%+v, want TC_ACT_SHOT", ret, rec)
 	}
 
 	// Non-Echo ICMP (e.g. Redirect Type 5) to mvm_gateway_ip must be dropped.
 	redir := buildICMPPacket(hairpinInnerIP, mvmGatewayIP, 5, 0, 1, 1)
-	if ret, _, rec := env.runFromCubeRaw(t, redir); ret != 2 || rec.Calls != 0 {
+	if ret, rec := env.runFromCubeRaw(t, redir); ret != 2 || rec.Calls != 0 {
 		t.Fatalf("ICMP Redirect to gateway: ret=%d rec=%+v, want TC_ACT_SHOT", ret, rec)
 	}
 
@@ -450,14 +450,14 @@ func TestGatewayTrafficHardening(t *testing.T) {
 	fragEcho := buildICMPPacket(hairpinInnerIP, mvmGatewayIP, 8, 0, 1, 1)
 	// Set IPv4 MF flag (0x2000) in frag_off (IP header bytes 6..7 -> pkt[20:22]).
 	binary.BigEndian.PutUint16(fragEcho[20:22], 0x2000)
-	if ret, _, rec := env.runFromCubeRaw(t, fragEcho); ret != 2 || rec.Calls != 0 {
+	if ret, rec := env.runFromCubeRaw(t, fragEcho); ret != 2 || rec.Calls != 0 {
 		t.Fatalf("fragmented ICMP (MF) to gateway: ret=%d rec=%+v, want TC_ACT_SHOT", ret, rec)
 	}
 
 	// Non-zero fragment offset (without MF) must also be dropped upfront.
 	fragOffEcho := buildICMPPacket(hairpinInnerIP, mvmGatewayIP, 8, 0, 1, 1)
 	binary.BigEndian.PutUint16(fragOffEcho[20:22], 0x0008)
-	if ret, _, rec := env.runFromCubeRaw(t, fragOffEcho); ret != 2 || rec.Calls != 0 {
+	if ret, rec := env.runFromCubeRaw(t, fragOffEcho); ret != 2 || rec.Calls != 0 {
 		t.Fatalf("fragmented ICMP (offset>0) to gateway: ret=%d rec=%+v, want TC_ACT_SHOT", ret, rec)
 	}
 }
@@ -505,7 +505,13 @@ func TestHairpinBlockedWhenNodeIPInGlobalDenyOut(t *testing.T) {
 	}
 }
 
-func TestNodenicPortMappingRejectsUnsolicitedNonSYN(t *testing.T) {
+type nodenicPortmapTestEnv struct {
+	fromWorld *ebpf.Program
+	egressMap *ebpf.Map
+}
+
+func loadNodenicPortmapTestEnv(t *testing.T) *nodenicPortmapTestEnv {
+	t.Helper()
 	// Probe the skb->ifindex the kernel assigns to BPF_PROG_TEST_RUN skbs
 	// (probe_ifindex stores skb->ifindex in redirect_log.flags).
 	probeEnv := loadPortmapTestEnv(t)
@@ -528,7 +534,7 @@ func TestNodenicPortMappingRejectsUnsolicitedNonSYN(t *testing.T) {
 		}
 		t.Fatalf("load nodenic collection: %v", err)
 	}
-	defer coll.Close()
+	t.Cleanup(coll.Close)
 
 	fromWorld := coll.Programs["from_world"]
 	remoteMap := coll.Maps["remote_port_mapping"]
@@ -550,6 +556,15 @@ func TestNodenicPortMappingRejectsUnsolicitedNonSYN(t *testing.T) {
 		t.Fatalf("put ifindex_to_mvmmeta: %v", err)
 	}
 
+	return &nodenicPortmapTestEnv{
+		fromWorld: fromWorld,
+		egressMap: egressMap,
+	}
+}
+
+func TestNodenicPortMappingRejectsUnsolicitedNonSYN(t *testing.T) {
+	env := loadNodenicPortmapTestEnv(t)
+
 	pmKey := portmapSessionKey{
 		SrcIp:    ipToUint32(net.ParseIP(hairpinVmBIP)),
 		DstIp:    ipToUint32(net.ParseIP(hairpinExternalIP)),
@@ -562,7 +577,7 @@ func TestNodenicPortMappingRejectsUnsolicitedNonSYN(t *testing.T) {
 	// 1) Unsolicited non-SYN ACK with no active session must NOT create a
 	// PORT_MAPPING_PACKET session and must reply with RST (TC_ACT_REDIRECT).
 	ackPkt := buildTCPPacket(hairpinExternalIP, hairpinNodeIP, 54321, hairpinHostPort, 1000, 2000, tcpFlagACK)
-	ret, out, err := fromWorld.Test(ackPkt)
+	ret, out, err := env.fromWorld.Test(ackPkt)
 	if err != nil {
 		if bpfTestUnavailable(err) {
 			t.Skipf("kernel BPF test-run unavailable: %v", err)
@@ -570,7 +585,7 @@ func TestNodenicPortMappingRejectsUnsolicitedNonSYN(t *testing.T) {
 		t.Fatalf("from_world ACK test: %v", err)
 	}
 	var sess portmapNatSession
-	if err := egressMap.Lookup(&pmKey, &sess); err == nil {
+	if err := env.egressMap.Lookup(&pmKey, &sess); err == nil {
 		t.Fatal("unsolicited ACK unexpectedly created a PORT_MAPPING_PACKET session")
 	}
 	parsed := parseTCPPacket(t, out)
@@ -580,7 +595,7 @@ func TestNodenicPortMappingRejectsUnsolicitedNonSYN(t *testing.T) {
 
 	// 2) Unsolicited RST with no active session must drop cleanly (TC_ACT_SHOT=2).
 	rstPkt := buildTCPPacket(hairpinExternalIP, hairpinNodeIP, 54321, hairpinHostPort, 1000, 2000, tcpFlagRST)
-	ret, _, err = fromWorld.Test(rstPkt)
+	ret, _, err = env.fromWorld.Test(rstPkt)
 	if err != nil {
 		t.Fatalf("from_world RST test: %v", err)
 	}
@@ -590,10 +605,10 @@ func TestNodenicPortMappingRejectsUnsolicitedNonSYN(t *testing.T) {
 
 	// 3) Client SYN must create a PORT_MAPPING_PACKET session.
 	synPkt := buildTCPPacket(hairpinExternalIP, hairpinNodeIP, 54321, hairpinHostPort, 1000, 0, tcpFlagSYN)
-	if _, _, err := fromWorld.Test(synPkt); err != nil {
+	if _, _, err := env.fromWorld.Test(synPkt); err != nil {
 		t.Fatalf("from_world SYN test: %v", err)
 	}
-	if err := egressMap.Lookup(&pmKey, &sess); err != nil {
+	if err := env.egressMap.Lookup(&pmKey, &sess); err != nil {
 		t.Fatalf("client SYN did not create PORT_MAPPING_PACKET session: %v", err)
 	}
 	if sess.Gen != 3 {
@@ -611,46 +626,7 @@ func TestPortMappingReapedSessionNotRebuiltWhenGlobalEgressDisabled(t *testing.T
 	// Part 1: Inbound (nodenic from_world) — establish via SYN, reap session,
 	// then verify a resuming client non-SYN ACK gets RST and does not rebuild.
 	t.Run("inbound_nodenic_resets_after_reap", func(t *testing.T) {
-		probeEnv := loadPortmapTestEnv(t)
-		skbIfindex := uint32(probeEnv.readRedirectLog(t).Flags)
-
-		spec, err := loadNodenic()
-		if err != nil {
-			t.Fatalf("load nodenic spec: %v", err)
-		}
-		if err := spec.Variables["nodenic_ifindex"].Set(skbIfindex); err != nil {
-			t.Fatalf("set nodenic_ifindex: %v", err)
-		}
-		for _, mapSpec := range spec.Maps {
-			mapSpec.Pinning = ebpf.PinNone
-		}
-		coll, err := ebpf.NewCollection(spec)
-		if err != nil {
-			if bpfTestUnavailable(err) {
-				t.Skipf("kernel BPF unavailable: %v", err)
-			}
-			t.Fatalf("load nodenic collection: %v", err)
-		}
-		defer coll.Close()
-
-		fromWorld := coll.Programs["from_world"]
-		remoteMap := coll.Maps["remote_port_mapping"]
-		metaMap := coll.Maps["ifindex_to_mvmmeta"]
-		egressMap := coll.Maps["egress_sessions"]
-		if fromWorld == nil || remoteMap == nil || metaMap == nil || egressMap == nil {
-			t.Fatal("expected nodenic program/maps missing")
-		}
-
-		hostPortKey := htons(hairpinHostPort)
-		mvmPortVal := portmapMvmPort{Ifindex: hairpinBTapIfidx, ListenPort: htons(hairpinListenPort)}
-		if err := remoteMap.Put(&hostPortKey, &mvmPortVal); err != nil {
-			t.Fatalf("put remote_port_mapping: %v", err)
-		}
-		tapKey := hairpinBTapIfidx
-		metaVal := portmapMvmMeta{Ip: ipToUint32(net.ParseIP(hairpinVmBIP)), Version: 3}
-		if err := metaMap.Put(&tapKey, &metaVal); err != nil {
-			t.Fatalf("put ifindex_to_mvmmeta: %v", err)
-		}
+		env := loadNodenicPortmapTestEnv(t)
 
 		const clientPort = 54322
 		pmKey := portmapSessionKey{
@@ -664,29 +640,29 @@ func TestPortMappingReapedSessionNotRebuiltWhenGlobalEgressDisabled(t *testing.T
 
 		// Open session via client SYN.
 		synPkt := buildTCPPacket(hairpinExternalIP, hairpinNodeIP, clientPort, hairpinHostPort, 1000, 0, tcpFlagSYN)
-		if _, _, err := fromWorld.Test(synPkt); err != nil {
+		if _, _, err := env.fromWorld.Test(synPkt); err != nil {
 			if bpfTestUnavailable(err) {
 				t.Skipf("kernel BPF test-run unavailable: %v", err)
 			}
 			t.Fatalf("from_world SYN test: %v", err)
 		}
 		var sess portmapNatSession
-		if err := egressMap.Lookup(&pmKey, &sess); err != nil {
+		if err := env.egressMap.Lookup(&pmKey, &sess); err != nil {
 			t.Fatalf("client SYN did not create PORT_MAPPING_PACKET session: %v", err)
 		}
 
 		// Simulate the 3h tcpCTEstablished reaper removing the idle session.
-		if err := egressMap.Delete(&pmKey); err != nil {
+		if err := env.egressMap.Delete(&pmKey); err != nil {
 			t.Fatalf("delete reaped session: %v", err)
 		}
 
 		// Subsequent client non-SYN ACK must NOT reconstruct the session and must RST.
 		ackPkt := buildTCPPacket(hairpinExternalIP, hairpinNodeIP, clientPort, hairpinHostPort, 1001, 2001, tcpFlagACK)
-		ret, out, err := fromWorld.Test(ackPkt)
+		ret, out, err := env.fromWorld.Test(ackPkt)
 		if err != nil {
 			t.Fatalf("from_world post-reap ACK test: %v", err)
 		}
-		if err := egressMap.Lookup(&pmKey, &sess); err == nil {
+		if err := env.egressMap.Lookup(&pmKey, &sess); err == nil {
 			t.Fatal("post-reap client ACK unexpectedly reconstructed PORT_MAPPING_PACKET session")
 		}
 		parsed := parseTCPPacket(t, out)
@@ -714,7 +690,7 @@ func TestPortMappingReapedSessionNotRebuiltWhenGlobalEgressDisabled(t *testing.T
 
 		// While the session is active, guest reply ACK forwards normally.
 		reply := buildTCPPacket(hairpinInnerIP, hairpinExternalIP, hairpinListenPort, clientPort, 2001, 1001, tcpFlagACK)
-		ret, _, rec := env.runFromCubeRaw(t, reply)
+		ret, rec := env.runFromCubeRaw(t, reply)
 		if ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
 			t.Fatalf("active session reply: ret=%d rec=%+v, want redirect to nodenic", ret, rec)
 		}
@@ -733,7 +709,7 @@ func TestPortMappingReapedSessionNotRebuiltWhenGlobalEgressDisabled(t *testing.T
 		}
 
 		// After reap, guest non-SYN reply must drop instead of forwarding statelessly.
-		ret, _, rec = env.runFromCubeRaw(t, reply)
+		ret, rec = env.runFromCubeRaw(t, reply)
 		if ret != 2 || rec.Calls != 0 {
 			t.Fatalf("post-reap guest ACK: ret=%d rec=%+v, want TC_ACT_SHOT with no redirect", ret, rec)
 		}
