@@ -2496,6 +2496,19 @@ func TestRunRedoTemplateImageJobBuildingExt4ChecksClusterWideInUseBeforeDestruct
 	nodeA := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
 	nodeB := &node.Node{InsID: "node-b", IP: "10.0.0.2", Healthy: true}
 
+	// A real row rather than a stubbed loader and writer: the terminal FAILED
+	// write now goes through failTemplateImageJobUnlessTerminal, a conditional
+	// UPDATE, so the test has to observe what actually landed in the row instead
+	// of the values map a stub was handed.
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID:       "job-ext4-guard",
+		TemplateID:  "tpl-ext4-guard",
+		Status:      JobStatusRunning,
+		ResumePhase: JobPhaseDistributing,
+		ArtifactID:  "artifact-stale",
+	}).Error)
+
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
@@ -2503,19 +2516,6 @@ func TestRunRedoTemplateImageJobBuildingExt4ChecksClusterWideInUseBeforeDestruct
 		return []*node.Node{nodeA, nodeB}
 	})
 
-	var lastUpdate map[string]any
-	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
-		return &models.TemplateImageJob{
-			JobID:       jobID,
-			TemplateID:  "tpl-ext4-guard",
-			ResumePhase: JobPhaseDistributing,
-			ArtifactID:  "artifact-stale",
-		}, nil
-	})
-	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, values map[string]any) error {
-		lastUpdate = values
-		return nil
-	})
 	patches.ApplyFunc(unmarshalTemplateImageJobRequest, func(payload string) (*types.CreateTemplateFromImageReq, error) {
 		return &types.CreateTemplateFromImageReq{
 			Request:           &types.Request{RequestID: "req-1"},
@@ -2570,9 +2570,11 @@ func TestRunRedoTemplateImageJobBuildingExt4ChecksClusterWideInUseBeforeDestruct
 	}, "http://master.example")
 
 	require.Equal(t, []string{""}, seenHostIDs)
-	require.NotNil(t, lastUpdate)
-	require.Equal(t, JobStatusFailed, lastUpdate["status"])
-	require.Contains(t, lastUpdate["error_message"], ErrTemplateInUse.Error())
+
+	job, err := getTemplateImageJobRecordByID(context.Background(), "job-ext4-guard")
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, job.Status)
+	require.Contains(t, job.ErrorMessage, ErrTemplateInUse.Error())
 }
 
 func TestTemplateInUseSeamsKeepDeleteFailOpenAndRedoFailClosed(t *testing.T) {
