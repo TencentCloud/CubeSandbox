@@ -2,22 +2,35 @@
 --
 -- redactor is a pure module (no ngx.*), so these run from plain lua /
 -- luajit like port_scheme_test. lua-cjson ships with openresty, not with
--- the CI luajit package, so cjson.safe is stubbed here and redact_json is
--- exercised on its failure / bounding paths only: header and cookie
--- redaction, which need no JSON, carry the behavioral weight.
+-- the CI luajit package, so cjson.safe is stubbed here: one sentinel
+-- input decodes to a fixed table (exercising walk() and encode() end to
+-- end), everything else fails so the failure / bounding paths stay
+-- reachable. Header and cookie redaction, which need no JSON, carry the
+-- behavioral weight.
 
 package.path = "lua/?.lua;" .. package.path
 
+-- The one input the stub parses successfully: secret keys at the top
+-- level, nested inside an object, and benign array elements.
+local SENTINEL = '{"session":"s1","nested":{"api_key":1234,"tags":["x",true]}}'
+
 local decode_input = nil
+local encode_input = nil
 package.preload["cjson.safe"] = function()
     return {
-        encode = function() return "{}" end,
-        -- Capture what redact_json actually hands to the parser so the
-        -- max_bytes bounding can be asserted, and fail the parse so the
-        -- decode_failed path is reachable without a real JSON codec.
         decode = function(s)
+            if s == SENTINEL then
+                return { session = "s1", nested = { api_key = 1234, tags = { "x", true } } }
+            end
+            -- Capture what redact_json actually hands to the parser so
+            -- the max_bytes bounding can be asserted, and fail the parse
+            -- so the decode_failed path stays reachable.
             decode_input = s
-            return nil, "stub: no JSON codec in test harness"
+            return nil, "stub: not the sentinel input"
+        end,
+        encode = function(t)
+            encode_input = t
+            return "{}"
         end,
     }
 end
@@ -158,6 +171,19 @@ redactor.redact_json(big, 256)
 assert_eq(#decode_input, 256, "max_bytes truncates the parse input")
 redactor.redact_json(big)
 assert_eq(#decode_input, 4096, "no max_bytes keeps the full body")
+
+-- ---------- JSON body: successful decode → walk → encode ----------
+
+-- The sentinel decodes via the stub, so the recursive walk runs for real:
+-- values at secret keys are replaced (numbers included), nested objects
+-- descend, and benign array elements pass through untouched.
+local ok_json = redactor.redact_json(SENTINEL)
+assert_eq(ok_json, "{}", "encoded output returned")
+local enc = encode_input
+assert_eq(enc.session, "s1", "benign top-level key kept")
+assert_eq(enc.nested.api_key, "<redacted>", "nested secret key redacted (number)")
+assert_eq(enc.nested.tags[1], "x", "array string element kept")
+assert_eq(enc.nested.tags[2], true, "array boolean element kept")
 
 -- ---------- direct helper probes ----------
 
