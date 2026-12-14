@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/internal/webhooktest"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 )
 
@@ -166,4 +167,85 @@ func TestRedoFailurePairsWithItsOwnStart(t *testing.T) {
 	require.NoError(t, db.Where("job_id = ?", "job-redo").First(&row).Error)
 	require.True(t, row.AnnouncedStarted)
 	require.Equal(t, JobStatusFailed, row.Status)
+}
+
+// TestFailTemplateImageJobLeavesAFinishedRowAlone pins the guard on the shared
+// failure writer. Widening its reach to every redo path widened the window in
+// which the job can reach READY between the decision to fail it and the write,
+// so a finished row must keep its state and announce nothing — while a missing
+// row stays an error, because that is not a lost race.
+func TestFailTemplateImageJobLeavesAFinishedRowAlone(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-ready", TemplateID: "tpl-ready", Operation: JobOperationRedo,
+		Status: JobStatusReady,
+	}).Error)
+
+	p, err := webhook.NewBufferedPublisher(4)
+	require.NoError(t, err)
+	SetWebhookPublisher(p)
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	require.NoError(t, failTemplateImageJob(context.Background(), "job-ready", map[string]any{
+		"error_message": "late failure",
+	}))
+	require.Empty(t, p.Events(), "a finished job has no failure to announce")
+
+	var row models.TemplateImageJob
+	require.NoError(t, db.Where("job_id = ?", "job-ready").First(&row).Error)
+	require.Equal(t, JobStatusReady, row.Status)
+	require.Empty(t, row.ErrorMessage)
+
+	// BUILT is not terminal: failing a job stuck there is exactly what the
+	// reconciler does when a build cannot be replayed, so a guard that only
+	// accepted PENDING/RUNNING would leave those jobs stuck forever.
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-built", TemplateID: "tpl-built", Operation: JobOperationCreate,
+		Status: JobStatusBuilt,
+	}).Error)
+	require.NoError(t, failTemplateImageJob(context.Background(), "job-built", map[string]any{
+		"error_message": "cannot be replayed",
+	}))
+	var built models.TemplateImageJob
+	require.NoError(t, db.Where("job_id = ?", "job-built").First(&built).Error)
+	require.Equal(t, JobStatusFailed, built.Status)
+
+	require.Error(t, failTemplateImageJob(context.Background(), "job-that-does-not-exist", map[string]any{}))
+}
+
+// TestRedoJobAnnouncesItsStartOnTheRealPath drives runRedoTemplateImageJob, the
+// function that actually runs a redistribution-only redo, instead of the
+// producers — so deleting the announcement from the run fails this test. The run
+// is made to fail at its first real step (decoding the persisted request), which
+// is already past the announcement, and both event types are required: a start
+// with no failure after it and a failure with no start before it each fail here.
+func TestRedoJobAnnouncesItsStartOnTheRealPath(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-run-redo", TemplateID: "tpl-run-redo", SourceImageRef: "registry/img:5",
+		InstanceType: "SA2", Operation: JobOperationRedo, Status: JobStatusPending,
+		// Not a request JSON: the run fails immediately after announcing.
+		RequestJSON: "not-a-request",
+	}).Error)
+
+	r, bodies := webhooktest.Runtime(t, webhook.TypeTemplateBuildStarted, webhook.TypeTemplateBuildFailed)
+	SetWebhookPublisher(r.Publisher())
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	runRedoTemplateImageJob(context.Background(), "job-run-redo",
+		&types.RedoTemplateFromImageReq{TemplateID: "tpl-run-redo"}, "")
+
+	events := awaitEvents(t, bodies, webhook.TypeTemplateBuildStarted, webhook.TypeTemplateBuildFailed)
+
+	startedData, _ := events[webhook.TypeTemplateBuildStarted]["event_data"].(map[string]any)
+	require.Equal(t, "redo:SA2", startedData["build_mode"])
+
+	failedData, _ := events[webhook.TypeTemplateBuildFailed]["event_data"].(map[string]any)
+	require.Equal(t, "redo:SA2", failedData["build_mode"])
+	require.NotEmpty(t, failedData["error_message"])
+
+	var row models.TemplateImageJob
+	require.NoError(t, db.Where("job_id = ?", "job-run-redo").First(&row).Error)
+	require.Equal(t, JobStatusFailed, row.Status)
+	require.True(t, row.AnnouncedStarted)
 }

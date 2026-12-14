@@ -223,10 +223,26 @@ func templateBuildMode(job *models.TemplateImageJob) string {
 // failTemplateImageJob persists the terminal FAILED state of a build job and
 // publishes template.lifecycle.build.failed once the write lands, so a write
 // that failed cannot announce a state that was never persisted.
+//
+// The write is conditional on the job not having ended yet. Every remote build
+// failure and now every redo failure routes through here, so the window in which
+// a job could reach READY between the decision to fail it and the write is wide
+// enough to matter: a forced FAILED would rewrite the success that won and then
+// announce a failure for a build subscribers saw complete.
 func failTemplateImageJob(ctx context.Context, jobID string, values map[string]any) error {
-	values["status"] = JobStatusFailed
-	if err := updateTemplateImageJob(ctx, jobID, values); err != nil {
+	failed, err := failTemplateImageJobUnlessTerminal(ctx, jobID, values)
+	if err != nil {
 		return err
+	}
+	if !failed {
+		// A missing row is not a lost race and stays an error; an already
+		// terminal one is the race resolving in the other direction, and
+		// there is nothing left to fail or announce.
+		if _, loadErr := getTemplateImageJobRecordByID(ctx, jobID); loadErr != nil {
+			return loadErr
+		}
+		log.G(ctx).Warnf("template job is no longer active, FAILED write skipped: job_id=%s", jobID)
+		return nil
 	}
 	PublishTemplateBuildFailedForJob(ctx, jobID)
 	return nil
