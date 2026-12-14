@@ -463,13 +463,14 @@ func TestGetSnapshotListSupportsFiltersAndPagination(t *testing.T) {
 		assert.Equal(t, "snap-1", opts.SnapshotID)
 		assert.Equal(t, "sb-1", opts.SandboxID)
 		assert.Equal(t, "prod", opts.Name)
+		assert.Equal(t, "jfs", opts.Backend)
 		assert.Equal(t, "READY", opts.Status)
 		assert.Equal(t, 1, opts.Limit)
 		assert.Equal(t, "1", opts.NextToken)
 		return []templatecenter.SnapshotInfo{{SnapshotID: "snap-1", OriginSandboxID: "sb-1", Status: "READY"}}, "2", nil
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/cube/snapshot?snapshot_id=snap-1&sandbox_id=sb-1&name=prod&status=READY&limit=1&next_token=1&request_id=req-list", nil)
+	req := httptest.NewRequest(http.MethodGet, "/cube/snapshot?snapshot_id=snap-1&sandbox_id=sb-1&name=prod&backend=jfs&status=READY&limit=1&next_token=1&request_id=req-list", nil)
 	rt := &CubeLog.RequestTrace{}
 	resp := getSnapshot(req, rt, "")
 
@@ -480,6 +481,13 @@ func TestGetSnapshotListSupportsFiltersAndPagination(t *testing.T) {
 	if assert.Len(t, got.Data, 1) {
 		assert.Equal(t, "snap-1", got.Data[0].SnapshotID)
 	}
+}
+
+func TestGetSnapshotListRejectsUnknownBackend(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/cube/snapshot?backend=unknown", nil)
+	resp := getSnapshot(req, &CubeLog.RequestTrace{}, "").(*snapshotListResponse)
+	require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), resp.Ret.RetCode)
+	require.Contains(t, resp.Ret.RetMsg, "snapshot_backend_invalid:")
 }
 
 func TestSnapshotResourceHidesInternalNetworkQosAnnotation(t *testing.T) {
