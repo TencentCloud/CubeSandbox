@@ -380,6 +380,11 @@ func assertHeadSchema(t *testing.T, db *sql.DB) {
 	}
 	cases := []expect{
 		{
+			table:   "t_cube_template_build_event",
+			columns: []string{"id", "job_id", "created_at", "component", "code", "phase", "step", "level", "node_id", "node_ip", "stream", "message", "budget_ms"},
+			indexes: []string{"idx_build_event_cursor"},
+		},
+		{
 			table: "t_cube_template_definition",
 			columns: []string{
 				"kind", "origin_sandbox_id", "origin_node_id",
