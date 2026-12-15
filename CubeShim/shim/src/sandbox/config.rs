@@ -5,10 +5,11 @@
 use std::collections::HashMap;
 
 use cube_hypervisor::config::{BackendFsConfig, RateLimiterConfig};
+use cube_hypervisor::vm_config::DiskConfig;
 use serde::{Deserialize, Serialize};
 
 use super::device::{self, Device, DeviceDisk};
-use crate::common::utils::Utils;
+use crate::common::utils::{Utils, DISK_DEVICE_ID_PRE};
 use crate::common::CResult;
 use crate::common::PRODUCT_CUBEBOX;
 use crate::sandbox::disk::{Disk, ANNO_DISK};
@@ -285,6 +286,51 @@ impl Config {
             extra_kernel_params,
         };
         Ok(c)
+    }
+
+    /// Applies disk path and rate-limiter overrides from a successful VM
+    /// restore, matching disks by their hypervisor ID (`disk-<index>`) and
+    /// rebuilding `disk_path_map` so stale pre-rollback paths are removed.
+    pub fn apply_restored_disks(&mut self, restored_disks: &[DiskConfig]) {
+        let mut paths_by_id: HashMap<&str, &str> = HashMap::new();
+        let mut limiters_by_id: HashMap<&str, RateLimiterConfig> = HashMap::new();
+        for cfg in restored_disks {
+            let Some(id) = cfg.id.as_deref() else {
+                continue;
+            };
+            if let Some(path) = cfg.path.as_deref().and_then(|p| p.to_str()) {
+                paths_by_id.insert(id, path);
+            }
+            if let Some(limiter) = cfg.rate_limiter_config {
+                limiters_by_id.insert(id, limiter);
+            }
+        }
+        if paths_by_id.is_empty() && limiters_by_id.is_empty() {
+            return;
+        }
+
+        let mut path_changed = false;
+        for (i, d) in self.disk.iter_mut().enumerate() {
+            let id = format!("{}-{}", DISK_DEVICE_ID_PRE, i);
+            if let Some(new_path) = paths_by_id.get(id.as_str()) {
+                if d.path != *new_path {
+                    d.path = (*new_path).to_string();
+                    path_changed = true;
+                }
+            }
+            if let Some(limiter) = limiters_by_id.get(id.as_str()) {
+                d.rate_limiter_config = Some(*limiter);
+            }
+        }
+
+        if path_changed {
+            self.disk_path_map = self
+                .disk
+                .iter()
+                .enumerate()
+                .map(|(i, d)| (d.path.clone(), i as u32))
+                .collect();
+        }
     }
 }
 
@@ -722,5 +768,94 @@ mod tests {
         };
         assert!(with_resize.validate_arch_support("x86_64").is_ok());
         assert!(with_resize.validate_arch_support("aarch64").is_err());
+    }
+
+    #[test]
+    fn apply_restored_disks_matches_by_id_and_rebuilds_map() {
+        use cube_hypervisor::config::{RateLimiterConfig, TokenBucketConfig};
+        use cube_hypervisor::vm_config::DiskConfig;
+        use std::path::PathBuf;
+
+        let mut annotations = HashMap::<String, String>::new();
+        annotations.insert(
+            ANNO_VM_RES.to_string(),
+            r#"{"cpu": 1, "memory": 2048, "preserve_memory": 2048, "snap_memory": 2048}"#
+                .to_string(),
+        );
+        annotations.insert(
+            crate::sandbox::disk::ANNO_DISK.to_string(),
+            r#"[
+                {"path":"/dev/data-0","source_dir":"data","fs_type":"ext4","size":1024},
+                {"path":"/dev/rootfs-gen1","source_dir":"root","fs_type":"ext4","size":4096},
+                {"path":"/dev/scratch-2","source_dir":"tmp","fs_type":"xfs","size":2048}
+            ]"#
+            .to_string(),
+        );
+
+        let mut config = Config::new(&Some(annotations)).unwrap();
+        assert_eq!(config.disk_path_map.get("/dev/data-0"), Some(&0));
+        assert_eq!(config.disk_path_map.get("/dev/rootfs-gen1"), Some(&1));
+        assert_eq!(config.disk_path_map.get("/dev/scratch-2"), Some(&2));
+
+        let new_limiter = RateLimiterConfig {
+            bandwidth: Some(TokenBucketConfig {
+                size: 1024,
+                one_time_burst: None,
+                refill_time: 100,
+            }),
+            ops: None,
+        };
+
+        // Out-of-order partial override with unknown/incomplete entries ignored.
+        config.apply_restored_disks(&[
+            DiskConfig {
+                id: Some("disk-99".to_string()),
+                path: Some(PathBuf::from("/dev/unknown")),
+                ..Default::default()
+            },
+            DiskConfig {
+                id: None,
+                path: Some(PathBuf::from("/dev/no-id")),
+                ..Default::default()
+            },
+            DiskConfig {
+                id: Some("disk-1".to_string()),
+                path: Some(PathBuf::from("/dev/rootfs-gen2")),
+                rate_limiter_config: Some(new_limiter),
+                ..Default::default()
+            },
+            DiskConfig {
+                id: Some("disk-0".to_string()),
+                path: None,
+                ..Default::default()
+            },
+        ]);
+
+        // Unreplaced disks and other attributes are preserved.
+        assert_eq!(config.disk[0].path, "/dev/data-0");
+        assert_eq!(config.disk[0].source_dir, "data");
+        assert_eq!(config.disk[1].path, "/dev/rootfs-gen2");
+        assert_eq!(config.disk[1].source_dir, "root");
+        assert_eq!(config.disk[1].fs_type, "ext4");
+        assert_eq!(config.disk[1].size, 4096);
+        assert_eq!(config.disk[1].rate_limiter_config, Some(new_limiter));
+        assert_eq!(config.disk[2].path, "/dev/scratch-2");
+
+        // Stale pre-rollback path is cleared; new path resolves to the same index.
+        assert_eq!(config.disk_path_map.len(), 3);
+        assert_eq!(config.disk_path_map.get("/dev/rootfs-gen1"), None);
+        assert_eq!(config.disk_path_map.get("/dev/data-0"), Some(&0));
+        assert_eq!(config.disk_path_map.get("/dev/rootfs-gen2"), Some(&1));
+        assert_eq!(config.disk_path_map.get("/dev/scratch-2"), Some(&2));
+
+        // Consecutive rollback replaces gen2 with gen3 and clears gen2.
+        config.apply_restored_disks(&[DiskConfig {
+            id: Some("disk-1".to_string()),
+            path: Some(PathBuf::from("/dev/rootfs-gen3")),
+            ..Default::default()
+        }]);
+        assert_eq!(config.disk[1].path, "/dev/rootfs-gen3");
+        assert_eq!(config.disk_path_map.get("/dev/rootfs-gen2"), None);
+        assert_eq!(config.disk_path_map.get("/dev/rootfs-gen3"), Some(&1));
     }
 }

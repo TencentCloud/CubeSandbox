@@ -2614,6 +2614,7 @@ impl SandBox {
         config: Option<RestoreConfig>,
         trace: &Trace,
     ) -> CResult<()> {
+        let restored_disks = config.as_ref().and_then(|c| c.disks.clone());
         trace
             .start(telemetry::SPAN_RESTORE_VM)
             .run(async {
@@ -2632,6 +2633,10 @@ impl SandBox {
                 }
             })
             .await?;
+
+        if let Some(disks) = restored_disks.as_deref() {
+            self.conf.apply_restored_disks(disks);
+        }
 
         trace
             .start(telemetry::SPAN_ROLLBACK_RECONNECT)
@@ -3040,6 +3045,83 @@ mod tests {
             crate::telemetry::SPAN_ROLLBACK_TEARDOWN
         );
         assert_eq!(spans[0].status, Status::error("error"));
+    }
+
+    #[test]
+    fn rootfs_guest_mount_point_tracks_restored_disk_paths() {
+        use cube_hypervisor::vm_config::DiskConfig;
+        use std::path::PathBuf;
+
+        let mut sb = new_ut_sandbox();
+        sb.conf.disk = vec![
+            super::Disk {
+                path: "/dev/data-0".to_string(),
+                ..Default::default()
+            },
+            super::Disk {
+                path: "/dev/rootfs-gen1".to_string(),
+                ..Default::default()
+            },
+        ];
+        sb.conf.disk_path_map.insert("/dev/data-0".to_string(), 0);
+        sb.conf
+            .disk_path_map
+            .insert("/dev/rootfs-gen1".to_string(), 1);
+
+        assert_eq!(
+            sb.rootfs_guest_mount_point(Some("/dev/rootfs-gen1"))
+                .unwrap(),
+            "/run/blk-cube/vdb"
+        );
+
+        sb.conf.apply_restored_disks(&[DiskConfig {
+            id: Some("disk-1".to_string()),
+            path: Some(PathBuf::from("/dev/rootfs-gen2")),
+            ..Default::default()
+        }]);
+
+        assert_eq!(
+            sb.rootfs_guest_mount_point(Some("/dev/rootfs-gen2"))
+                .unwrap(),
+            "/run/blk-cube/vdb"
+        );
+        let err = sb
+            .rootfs_guest_mount_point(Some("/dev/rootfs-gen1"))
+            .unwrap_err();
+        assert!(err.to_string().contains(ERR_ROOTFS_UNSUPPORTED));
+    }
+
+    #[tokio::test]
+    async fn failed_rollback_does_not_mutate_disk_path_map() {
+        use cube_hypervisor::vm_config::DiskConfig;
+        use std::path::PathBuf;
+
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let mut sb = SandBox::new("ut".to_string(), Log::default(), false, tx);
+        sb.conf.disk = vec![super::Disk {
+            path: "/dev/rootfs-gen1".to_string(),
+            ..Default::default()
+        }];
+        sb.conf
+            .disk_path_map
+            .insert("/dev/rootfs-gen1".to_string(), 0);
+        *sb.state.lock().await = SandBoxState::Paused;
+
+        let trace = Trace::extract(&HashMap::new(), crate::telemetry::testutil::SANDBOX_ID);
+        let cfg = RestoreConfig {
+            source_url: PathBuf::from("/data/snap/1"),
+            disks: Some(vec![DiskConfig {
+                id: Some("disk-0".to_string()),
+                path: Some(PathBuf::from("/dev/rootfs-gen2")),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert!(sb.rollback_vm(cfg, &trace).await.is_err());
+
+        assert_eq!(sb.conf.disk[0].path, "/dev/rootfs-gen1");
+        assert_eq!(sb.conf.disk_path_map.get("/dev/rootfs-gen1"), Some(&0));
+        assert_eq!(sb.conf.disk_path_map.get("/dev/rootfs-gen2"), None);
     }
 
     #[tokio::test]
