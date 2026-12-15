@@ -133,6 +133,9 @@ const (
 	CubeAnnotationRootfsArtifactDirectURL   = "cube.master.rootfs.artifact.direct_url"
 	CubeAnnotationRootfsArtifactSHA256      = "cube.master.rootfs.artifact.sha256"
 	CubeAnnotationRootfsArtifactSizeBytes   = "cube.master.rootfs.artifact.size_bytes"
+	CubeAnnotationRootfsImageVolume         = "cube.master.rootfs.image.volume"
+	CubeAnnotationRootfsImageDeactivateOnly = "cube.master.rootfs.image.deactivate_only"
+	DestroyImageCubestorNotConfiguredMsg    = "cubestor_not_configured"
 	CubeAnnotationWritableLayerSize         = "cube.master.rootfs.writable_layer_size"
 	CubeAnnotationTemplateSpecFingerprint   = "cube.master.template.spec_fingerprint"
 	// CubeAnnotationCreateTimeEnvVars stores the serialized create-time env map

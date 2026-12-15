@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/pmem"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/virtiofs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/versioninfo"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
@@ -147,10 +148,29 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 	specOpts = append(specOpts, replaceDevMounts()...)
 	realReq := flowOpts.ReqInfo
 
+	sandbox := cubeboxstore.GetCubeBox(ctx)
+	hasSharedImageVolume := false
 	for _, c := range realReq.Containers {
-		if c.GetImage().GetStorageMedia() == cubeimages.ImageStorageMediaType_ext4.String() {
-			specOpts = append(specOpts, e.genPmemOpt(ctx, c.GetImage().GetImage()))
+		if c.GetImage().GetStorageMedia() != cubeimages.ImageStorageMediaType_ext4.String() {
+			continue
 		}
+		if strings.TrimSpace(c.GetImage().GetAnnotations()[constants.MasterAnnotationRootfsImageVolume]) != "" {
+			hasSharedImageVolume = true
+			var devPath string
+			var devSize int64
+			if sandbox != nil {
+				if ci, err := sandbox.Get(c.GetId()); err == nil && ci != nil && ci.CubeRootfsInfo != nil {
+					devPath = ci.CubeRootfsInfo.PmemFile
+					devSize = ci.CubeRootfsInfo.PmemSize
+				}
+			}
+			if devPath == "" || devSize <= 0 {
+				return nil, ret.Errorf(errorcode.ErrorCode_PullImageFailed, "shared image volume for container %s is not attached", c.GetId())
+			}
+			specOpts = append(specOpts, genPmemOpt(devPath, devSize))
+			continue
+		}
+		specOpts = append(specOpts, e.genPmemOpt(ctx, c.GetImage().GetImage()))
 	}
 
 	var (
@@ -160,7 +180,9 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 
 	appImageID := constants.GetAppImageID(ctx)
 	if appImageID == "" {
-		kernelPath = e.artifactPaths.SharedKernelPath
+		if hasSharedImageVolume {
+			specOpts = append(specOpts, oci.WithRootFSPath(e.config.BasePath))
+		}
 	} else {
 		if flowOpts.IsCreateSnapshot() {
 			if err := e.syncLatestKernelForImage(ctx, appImageID); err != nil {
@@ -379,6 +401,10 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 		specOpts = append(specOpts, opts...)
 	}
 
+	if appImageID == "" && annotations[constants.AnnotationsVMKernelPath] == "" {
+		annotations[constants.AnnotationsVMKernelPath] = e.resolveSharedKernelPath()
+	}
+
 	if sandbox := cubeboxstore.GetCubeBox(ctx); sandbox != nil && sandbox.FirstContainer() != nil {
 		opts, err := virtiofsSpecOpts(ctx, flowOpts, sandbox.FirstContainer().Config)
 		if err != nil {
@@ -417,6 +443,10 @@ func (e *cubeboxInstancePlugin) CreateContainer(ctx context.Context, cubeBox *cu
 	specOpts = append(specOpts, replaceDevMounts()...)
 	if constants.GetAppImageID(ctx) != "" {
 		specOpts = append(specOpts, oci.WithRootFSPath(filepath.Join(e.artifactPaths.ImageDir(e.config.instanceType), constants.GetAppImageID(ctx))))
+	} else if c != nil && c.Config != nil &&
+		c.Config.GetImage().GetStorageMedia() == cubeimages.ImageStorageMediaType_ext4.String() &&
+		strings.TrimSpace(c.Config.GetImage().GetAnnotations()[constants.MasterAnnotationRootfsImageVolume]) != "" {
+		specOpts = append(specOpts, oci.WithRootFSPath(e.config.BasePath))
 	}
 	flowOpts := workflow.GetCreateContext(ctx)
 	if flowOpts != nil {
@@ -490,6 +520,15 @@ func (e *cubeboxInstancePlugin) DestroySandbox(ctx context.Context, sandboxID st
 }
 
 func (e *cubeboxInstancePlugin) genPmemOpt(ctx context.Context, imageID string) oci.SpecOpts {
+	filePath := e.getImageFilePath(imageID)
+	var fileSize int64
+	if fileInfo, _ := os.Stat(filePath); fileInfo != nil {
+		fileSize = fileInfo.Size()
+	}
+	return genPmemOpt(filePath, fileSize)
+}
+
+func genPmemOpt(filePath string, fileSize int64) oci.SpecOpts {
 	return func(ctx context.Context, client oci.Client, ctr *containers.Container, spec *oci.Spec) error {
 		var oldPmems []pmem.CubePmem
 
@@ -503,18 +542,10 @@ func (e *cubeboxInstancePlugin) genPmemOpt(ctx context.Context, imageID string) 
 			}
 		}
 		id := 0
-		for _, pmem := range oldPmems {
-
-			if strings.HasPrefix(pmem.ID, constants.AnnotationPmemCubeBoxImageIDPrefix) {
+		for _, p := range oldPmems {
+			if strings.HasPrefix(p.ID, constants.AnnotationPmemCubeBoxImageIDPrefix) {
 				id++
 			}
-		}
-
-		filePath := e.getImageFilePath(imageID)
-		var fileSize int64
-		fileInfo, _ := os.Stat(filePath)
-		if fileInfo != nil {
-			fileSize = fileInfo.Size()
 		}
 
 		oldPmems = append(oldPmems, pmem.CubePmem{
@@ -603,6 +634,42 @@ func (e *cubeboxInstancePlugin) resolveSnapshotRuntimeArtifacts(
 		return "", "", fmt.Errorf("template have no os image component")
 	}
 	return kernelPath, imagePath, nil
+}
+
+// resolveSharedKernelPath returns the content-addressed inventory kernel path
+// matching the active toolbox kernel variant (e.g. PVM vmlinux-pvm), falling
+// back to e.artifactPaths.SharedKernelPath when inventory is absent.
+//
+// On PVM hosts, cube-kernel-scf/vmlinux points to vmlinux-pvm while the sibling
+// cube-kernel-scf/version file still holds the BM digest; CubeShim reads that
+// sibling file when writing snapshot metadata, whereas restore resolves the
+// inventory path whose sibling version matches vmlinux-pvm.
+func (e *cubeboxInstancePlugin) resolveSharedKernelPath() string {
+	baseDir := e.versionedBaseDir
+	if baseDir == "" {
+		baseDir = templatetypes.DefaultVersionedBaseDir
+	}
+	for _, item := range versioninfo.NewCollector(e.config.BasePath).Collect() {
+		if item.Component != versioninfo.ComponentKernel {
+			continue
+		}
+		key := templatetypes.InventoryVersionKey(item.Version)
+		if key == "" {
+			break
+		}
+		candidate := templatetypes.VersionedLocalPath(
+			baseDir,
+			string(templatetypes.CubeComponentCubeKernel),
+			key,
+			templatetypes.RelativePathCubeKernel,
+		)
+		if regularFileExists(candidate) &&
+			templatetypes.InventoryVersionKey(componentVersionFromPath(candidate)) == key {
+			return candidate
+		}
+		break
+	}
+	return e.artifactPaths.SharedKernelPath
 }
 
 // applyPinnedGuestArtifacts repoints the guest artifact annotations at the

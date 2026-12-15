@@ -520,7 +520,8 @@ fn parse_volume_type(raw: &str) -> u32 {
         "snapshot" => 1,
         "checkpoint" => 2,
         "template" => 3,
-        _ => die("--type must be temporary, snapshot, checkpoint, or template"),
+        "image" => 4,
+        _ => die("--type must be temporary, snapshot, checkpoint, template, or image"),
     }
 }
 
@@ -9254,8 +9255,8 @@ With a local config this writes one image in --dir.
   --dir DIR             Shared directory, or the local-backend directory.
   --local-dir DIR       Overlay local directory.
   --priority N          Priority stored in the image. Default 0.
-  --type TYPE           temporary (0), snapshot (1), checkpoint (2), or
-                        template (3). Cannot be combined with --priority.
+  --type TYPE           temporary (0), snapshot (1), checkpoint (2),
+                        template (3), or image (4). Cannot be combined with --priority.
   --block-size BYTES    Power of two, at least 512. Default 4096.
   --journal-size BYTES  Overlay only. Reserves space and sets the journal flag.
   --verify              Store per-page CRC32C checksums (overlay and local).
@@ -9280,8 +9281,8 @@ also creates the local image.
   --dir DIR             Shared directory, or the local-backend directory.
   --local-dir DIR       Overlay local directory.
   --priority N          Priority stored in the image. Default 0.
-  --type TYPE           temporary (0), snapshot (1), checkpoint (2), or
-                        template (3). Cannot be combined with --priority.
+  --type TYPE           temporary (0), snapshot (1), checkpoint (2),
+                        template (3), or image (4). Cannot be combined with --priority.
   --block-size BYTES    Power of two, at least 512. Default 4096 for raw
                         sources, or the Cubestor source block size.
   --journal-size BYTES  Overlay only. Reserves space and sets the journal flag.
@@ -9301,8 +9302,8 @@ Names may be flags or the two trailing arguments.
   --local-dir DIR       Overlay local directory.
   --shared-dir DIR      Overlay shared directory.
   --priority N          Priority stored in the clone. Default 0.
-  --type TYPE           temporary (0), snapshot (1), checkpoint (2), or
-                        template (3). Cannot be combined with --priority.
+  --type TYPE           temporary (0), snapshot (1), checkpoint (2),
+                        template (3), or image (4). Cannot be combined with --priority.
   --follow true|false   Let the clone read unmodified pages from its parent.
 ";
 
@@ -10787,9 +10788,11 @@ end
         assert_eq!(parse_volume_type("snapshot"), 1);
         assert_eq!(parse_volume_type("checkpoint"), 2);
         assert_eq!(parse_volume_type("template"), 3);
+        assert_eq!(parse_volume_type("image"), 4);
         assert_eq!(resolve_volume_priority(None, None), 0);
         assert_eq!(resolve_volume_priority(Some(9), None), 9);
         assert_eq!(resolve_volume_priority(None, Some("template")), 3);
+        assert_eq!(resolve_volume_priority(None, Some("image")), 4);
     }
 
     #[test]

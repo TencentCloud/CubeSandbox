@@ -139,8 +139,10 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 
 	// ── Phase 1 ──────────────────────────────────────────────────────────────
 	var (
-		proceed bool
-		nodes   []models.ArtifactNodePlacement
+		proceed              bool
+		nodes                []models.ArtifactNodePlacement
+		cubestorSharedImage  bool
+		cubestorInstanceType string
 	)
 	if err := store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var artifact models.RootfsArtifact
@@ -181,6 +183,7 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 		if err != nil {
 			return err
 		}
+		cubestorSharedImage, cubestorInstanceType = sharedImageCleanupInfo(artifact.GeneratedRequestJSON)
 		if err := tx.Table(constants.RootfsArtifactTableName).
 			Where("artifact_id = ?", artifactID).
 			Update("status", ArtifactStatusCleanupPending).Error; err != nil {
@@ -198,8 +201,19 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 	// ── Phase 2 (no lock) ──────────────────────────────────────────────────────
 	allPhysicalOK := true
 	var deferredNodeIDs []string
+	var deferCubestorShared bool
+	cleanupInstType := strings.TrimSpace(instanceType)
+	if cleanupInstType == "" {
+		cleanupInstType = cubestorInstanceType
+	}
+	if cleanupInstType == "" {
+		cleanupInstType = "cubebox"
+	}
 	phase2Now := time.Now()
 	for i := range nodes {
+		if isCubestorSharedPlacement(&nodes[i]) {
+			continue
+		}
 		// Deferred rows are owned by the GC retry step, not re-attempted here.
 		// A node absent past the grace period joins them so this artifact can
 		// still finalise and release its pin instead of retrying forever.
@@ -236,6 +250,15 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 		if err != nil {
 			allPhysicalOK = false
 			logger.Warnf("artifact cleanup: destroy on node %s failed: %v", target.ID(), err)
+		}
+	}
+	if cubestorSharedImage {
+		switch cleanupCubestorSharedImage(ctx, artifactID, cleanupInstType) {
+		case cubestorCleanupRetry:
+			allPhysicalOK = false
+		case cubestorCleanupNoCubestorNode:
+			deferCubestorShared = true
+			deferredNodeIDs = append(deferredNodeIDs, cubestorSharedPlacementNodeID)
 		}
 	}
 	if !allPhysicalOK {
@@ -284,7 +307,13 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 		if remaining > 0 || artifact.Status != ArtifactStatusCleanupPending {
 			return nil
 		}
-		if err := markArtifactNodePlacementsDeferredTx(tx, artifactID, deferredNodeIDs, time.Now().Unix()); err != nil {
+		nowUnix := time.Now().Unix()
+		if deferCubestorShared {
+			if err := ensureDeferredCubestorPlacementTx(tx, artifactID, cleanupInstType, nowUnix); err != nil {
+				return err
+			}
+		}
+		if err := markArtifactNodePlacementsDeferredTx(tx, artifactID, deferredNodeIDs, nowUnix); err != nil {
 			return err
 		}
 		if err := deleteArtifactNodePlacementsTx(tx, artifactID, deferredNodeIDs); err != nil {
@@ -300,6 +329,84 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 	}
 	notifyTemplateCenterArtifactDelete(ctx, artifactID)
 	return nil
+}
+
+type cubestorCleanupOutcome int
+
+const (
+	cubestorCleanupDone cubestorCleanupOutcome = iota
+	cubestorCleanupRetry
+	cubestorCleanupNoCubestorNode
+)
+
+// cleanupCubestorSharedImage runs two-pass cluster cleanup for a shared
+// Cubestor ext4 image volume:
+//   - Pass 1: check inUse and detach local NBD on every healthy node.
+//   - Pass 2: once every node passed Pass 1, delete the shared baseline and
+//     local overlay on every healthy node (idempotent), requiring at least one
+//     Cubestor-enabled node to confirm execution.
+func cleanupCubestorSharedImage(ctx context.Context, artifactID, instanceType string) cubestorCleanupOutcome {
+	logger := log.G(ctx).WithFields(map[string]any{"artifact_id": artifactID})
+	cleanupInstType := strings.TrimSpace(instanceType)
+	if cleanupInstType == "" {
+		cleanupInstType = "cubebox"
+	}
+	var cubestorTargets []*node.Node
+	seen := make(map[string]struct{})
+	pass1OK := true
+	for _, target := range cubestorCleanupNodes(cleanupInstType) {
+		if target == nil {
+			continue
+		}
+		if _, dup := seen[target.ID()]; dup {
+			continue
+		}
+		seen[target.ID()] = struct{}{}
+		cubestorTargets = append(cubestorTargets, target)
+		inUse, _, err := destroyCubestorImageOnNode(ctx, artifactID, cleanupInstType, target, true)
+		if inUse {
+			pass1OK = false
+			logger.Infof("artifact cleanup retry: cubestor node %s still uses artifact, GC will retry", target.ID())
+			continue
+		}
+		if err != nil {
+			pass1OK = false
+			logger.Warnf("artifact cleanup: cubestor deactivate on node %s failed: %v", target.ID(), err)
+		}
+	}
+	if len(cubestorTargets) == 0 {
+		logger.Warnf("artifact cleanup deferred: no healthy cubestor nodes available for %s, deferred GC will retry", artifactID)
+		return cubestorCleanupNoCubestorNode
+	}
+	if !pass1OK {
+		return cubestorCleanupRetry
+	}
+	pass2OK := true
+	executedCount := 0
+	for _, target := range cubestorTargets {
+		inUse, executed, err := destroyCubestorImageOnNode(ctx, artifactID, cleanupInstType, target, false)
+		if inUse {
+			pass2OK = false
+			logger.Infof("artifact cleanup retry: cubestor node %s still uses artifact, GC will retry", target.ID())
+			continue
+		}
+		if err != nil {
+			pass2OK = false
+			logger.Warnf("artifact cleanup: cubestor delete on node %s failed: %v", target.ID(), err)
+			continue
+		}
+		if executed {
+			executedCount++
+		}
+	}
+	if !pass2OK {
+		return cubestorCleanupRetry
+	}
+	if executedCount == 0 {
+		logger.Warnf("artifact cleanup deferred: no healthy cubestor-enabled node executed delete for %s, deferred GC will retry", artifactID)
+		return cubestorCleanupNoCubestorNode
+	}
+	return cubestorCleanupDone
 }
 
 // notifyTemplateCenterArtifactDelete is the post-finalize step of
