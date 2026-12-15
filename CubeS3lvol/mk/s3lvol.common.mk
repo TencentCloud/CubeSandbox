@@ -221,6 +221,20 @@ endif
 # ---------------------------------------------------------------------------
 S3LVOL_BUILD_TYPE ?= debug
 
+# QAT LZ4 offload is built in by default. Building needs only the qatlib
+# headers (qatlib is dlopen()ed at run time); without them, liblz4 alone.
+S3LVOL_QAT ?= 1
+ifeq ($(S3LVOL_QAT),1)
+ifeq ($(wildcard /usr/include/qat/cpa_dc.h /usr/local/include/qat/cpa_dc.h),)
+ifndef S3LVOL_QAT_WARNED
+$(warning qatlib headers (qat/cpa_dc.h) not found; building without QAT. \
+	Install qatlib-devel (RHEL) or libqat-dev (Debian/Ubuntu) to enable it)
+export S3LVOL_QAT_WARNED := 1
+endif
+override S3LVOL_QAT := 0
+endif
+endif
+
 # Normalise case: writing Debug should not earn an $(error).
 s3lvol_bt := $(shell printf '%s' '$(S3LVOL_BUILD_TYPE)' | tr 'A-Z' 'a-z')
 
@@ -305,7 +319,8 @@ endif
 # Directories add the dependency with one line, `$(OBJS): $(S3LVOL_BUILD_STAMP)`,
 # leaving their own rules untouched.
 # ---------------------------------------------------------------------------
-S3LVOL_BUILD_STAMP := $(S3LVOL_ROOT)/.build-$(s3lvol_bt)
+# S3LVOL_QAT=1 changes what lib/s3bsdev compiles, so it is part of the stamp.
+S3LVOL_BUILD_STAMP := $(S3LVOL_ROOT)/.build-$(s3lvol_bt)$(if $(filter 1,$(S3LVOL_QAT)),-qat)
 
 $(S3LVOL_BUILD_STAMP):
 	@rm -f $(S3LVOL_ROOT)/.build-*
@@ -476,6 +491,16 @@ OPENSSL_ZLIB := $(shell nm -u $(OPENSSL_LIBDIR)/libcrypto.a 2>/dev/null \
         | grep -qw inflate && echo -lz)
 OPENSSL_STATIC_LIBS := $(OPENSSL_LIBDIR)/libssl.a $(OPENSSL_LIBDIR)/libcrypto.a \
         $(OPENSSL_ZLIB)
+endif
+
+# Chunk-object compression (lib/s3bsdev/s3_compress.c). liblz4 is linked from
+# its archive when there is one, so the package needs no liblz4.so on the
+# target. qatlib (S3LVOL_QAT=1) is dlopen()ed at run time, never linked.
+LZ4_STATIC_A := $(shell $(CC) -print-file-name=liblz4.a 2>/dev/null)
+ifneq ($(wildcard $(LZ4_STATIC_A)),)
+S3LVOL_COMPRESS_LIBS := $(LZ4_STATIC_A)
+else
+S3LVOL_COMPRESS_LIBS := -llz4
 endif
 
 # $(call dpdk_link_args,<pkg-config --libs output>) -- the DPDK half, ready to
