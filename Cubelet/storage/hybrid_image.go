@@ -90,7 +90,7 @@ func (s *HybridStore) importSharedImageLocked(ctx context.Context, name string, 
 		}
 	}
 
-	importArgs := []string{"import", "--file", stagePath, "--name", name, "--type", "image"}
+	importArgs := []string{"import", "--file", stagePath, "--name", name, "--type", CubestorVolumeTypeImage}
 	if s.verifyCRC {
 		importArgs = append(importArgs, "--verify")
 	}

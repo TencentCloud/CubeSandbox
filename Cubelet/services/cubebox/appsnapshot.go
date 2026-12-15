@@ -788,7 +788,7 @@ func prepareAppSnapshotMemoryArtifact(
 	backend, templateID string,
 	memorySizeBytes uint64,
 ) (*storage.CowSnapshotObject, string, error) {
-	memCtx := storage.WithCubestorPriority(ctx, storage.CubestorPriorityTemplate)
+	memCtx := storage.WithCubestorVolumeType(ctx, storage.CubestorVolumeTypeTemplate)
 	created, createErr := createMemoryVolumeFor(memCtx, backend, templateID, memorySizeBytes)
 	if createErr != nil {
 		return nil, "", createErr

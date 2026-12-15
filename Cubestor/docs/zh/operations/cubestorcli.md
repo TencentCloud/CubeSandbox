@@ -40,7 +40,7 @@ cubestorcli --config cubestord.conf local list volume
 | `--dir` / `--shared-dir` | 配置里的 shared 或 local 后端目录 | 共享目录（overlay），或 local 后端目录（`local` 仅用 `--dir`） |
 | `--local-dir` | 配置里的 local | 仅 overlay |
 | `--priority` | 0 | 写进镜像，回收时越大越晚淘汰 |
-| `--type` | 不写 | `temporary` `snapshot` `checkpoint` `template` `image`，对应 priority 0 到 4。不能和 `--priority` 一起用 |
+| `--type` | 不写 | `temporary` `snapshot` `checkpoint` `template` `image`，对应 priority 0 / 10 / 20 / 30 / 40。不能和 `--priority` 一起用 |
 | `--block-size` | 4096 | 2 的幂，至少 512，至多 1 MiB |
 | `--journal-size` | 0 | 仅 overlay。预留 journal 空间并置上 journal flag；journal 本身未实现 |
 | `--verify` | false | 预留每段 CRC32C 校验表并置上 `DATA_VERIFY` |
