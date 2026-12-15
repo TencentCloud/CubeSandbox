@@ -170,7 +170,7 @@ TC 读取的变量一律是 `CUBE_TEMPLATE_CENTER_*`。CubeMaster 主要读取�
 
 ### 5.4 层流式 ext4 构建
 
-在 native 导出模式下，TC 默认优先走用户态层流式构建：将展平后的 OCI 层 tar 流直接送入 `mke2fs -t ext4 -d -`（需要带 `libarchive` 支持的 `e2fsprogs >= 1.47.1`，无需解包 rootfs 目录、loop 设备或特权）。设置 `CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` 可关闭该路径。当 `mke2fs` 版本过低，或镜像包含 `mke2fs -d -` 无法无损保留的内容（非 `security.capability` 的扩展属性、held 钩子路径为非普通文件或其祖先非目录、无法解析的跨层硬链接、或扫描超出内存预算）时，TC 会自动回退到 loop-mount 或 rootfs 目录构建。这两种回退路径需要 root，因此在无特权（`CapEff=0`）的 Pod 中此类构建会失败。
+在 native 导出模式下，TC 默认优先走用户态层流式构建：将展平后的 OCI 层 tar 流直接送入 `mke2fs -t ext4 -d -`（需要带 `libarchive` 支持的 `e2fsprogs >= 1.47.1`，无需解包 rootfs 目录、loop 设备或特权）。TC 运行镜像（`ubuntu:26.04`）已内置该工具链；设置 `CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` 可关闭该路径。当 `mke2fs` 不支持 tar 输入、无法从 manifest 估算镜像大小，或镜像包含 `mke2fs -d -` 无法无损表达的内容（具体判定见 `layerstream.go`）时，TC 会自动回退到 rootfs 目录构建（若启用了 `CUBEMASTER_LOOP_MOUNT_EXT4_ENABLED=true` 则先尝试 loop-mount）。回退路径需要 root，因此在无特权（`CapEff=0`）的 Pod 中此类构建会失败。
 
 ## 6. 安全
 

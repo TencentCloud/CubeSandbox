@@ -39,9 +39,8 @@ test-docker:
 	CI=true CUBEMASTER_REQUIRE_DOCKER_TESTS=1 CGO_ENABLED=0 go test -v -count=1 \
 		-gcflags=all=-l -timeout=20m ./pkg/reconcile
 
-# Exercises mke2fs -d - (e2fsprogs >= 1.47.1 + libarchive) inside an
-# unprivileged ubuntu:26.04 container so CI does not silently skip the
-# layer-stream ext4 integration tests on older builder/host e2fsprogs.
+# Runs the mke2fs -d - tests in an unprivileged ubuntu:26.04 container so they
+# do not skip on the ubuntu2004 builder (e2fsprogs 1.45).
 LAYERSTREAM_BASE_IMAGE ?= ubuntu:26.04
 LAYERSTREAM_TEST_IMAGE ?= cube-templatecenter-layerstream-test:ubuntu26.04
 test-layerstream:
@@ -60,7 +59,7 @@ test-layerstream:
 		-e CI=true -e CUBE_REQUIRE_LAYER_STREAM_TESTS=1 -e TMPDIR=/tmp \
 		-v "$$tmpdir/image.test:/image.test:ro" \
 		"$(LAYERSTREAM_TEST_IMAGE)" \
-		/image.test -test.v -test.count=1 -test.run '^TestLayerStreamMke2fs'
+		/image.test -test.v -test.count=1 -test.timeout=20m -test.run '^TestLayerStreamMke2fs'
 
 # Full local integration run; CI uses the narrower test-docker lane.
 test-integration:

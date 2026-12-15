@@ -357,37 +357,39 @@ func runBuildLocked(
 	var caBakeResult cube_egress_ca.Result
 	var resolvedUser *templatecenter.ResolvedTemplateUser
 	willUpload := s3CfgEnabled && s3Client != nil
-	heldPaths, heldDirs := postExportHeldPaths()
+	heldPaths, heldDirs := postExportHeldPaths(req, envdPayload, caPEM)
 	opts := image.BuildOptions{
 		ArtifactID: artifactID,
 		SkipSHA256: willUpload,
 		HeldPaths:  heldPaths,
 		HeldDirs:   heldDirs,
 	}
-	opts.PostRootfsExport = func(ctx context.Context, rootfsDir string) error {
-		// Resolve --user against the image's own /etc/passwd before anything
-		// is baked in. Requests without a user skip this entirely.
-		user, err := templatecenter.ResolveTemplateUserFromRootfs(rootfsDir, req)
-		if err != nil {
-			// Only failures caused by the image content are permanent. Host
-			// I/O errors keep the phase-1 fallback reachable.
-			if templatecenter.IsTemplateUserImageError(err) {
-				return fmt.Errorf("%w: resolve template user: %w", image.ErrPostExportPermanent, err)
+	if len(heldPaths) > 0 || len(heldDirs) > 0 {
+		opts.PostRootfsExport = func(ctx context.Context, rootfsDir string) error {
+			// Resolve --user against the image's own /etc/passwd before anything
+			// is baked in. Requests without a user skip this entirely.
+			user, err := templatecenter.ResolveTemplateUserFromRootfs(rootfsDir, req)
+			if err != nil {
+				// Only failures caused by the image content are permanent. Host
+				// I/O errors keep the phase-1 fallback reachable.
+				if templatecenter.IsTemplateUserImageError(err) {
+					return fmt.Errorf("%w: resolve template user: %w", image.ErrPostExportPermanent, err)
+				}
+				return fmt.Errorf("resolve template user: %w", err)
 			}
-			return fmt.Errorf("resolve template user: %w", err)
-		}
-		if user != nil {
-			if !user.InPasswd {
-				logger.Warnf("template user uid %d has no /etc/passwd entry in the image; running with gid %d and HOME=/", user.UID, user.GID)
+			if user != nil {
+				if !user.InPasswd {
+					logger.Warnf("template user uid %d has no /etc/passwd entry in the image; running with gid %d and HOME=/", user.UID, user.GID)
+				}
+				logger.Infof("template user resolved: uid=%d gid=%d", user.UID, user.GID)
 			}
-			logger.Infof("template user resolved: uid=%d gid=%d", user.UID, user.GID)
-		}
-		resolvedUser = user
-		if _, err := templatecenter.InjectEnvdPayloadIntoRootfs(ctx, rootfsDir, envdPayload); err != nil {
+			resolvedUser = user
+			if _, err := templatecenter.InjectEnvdPayloadIntoRootfs(ctx, rootfsDir, envdPayload); err != nil {
+				return err
+			}
+			caBakeResult, err = ApplyCubeEgressCAToRootfs(ctx, rootfsDir, caPEM, caFingerprint)
 			return err
 		}
-		caBakeResult, err = ApplyCubeEgressCAToRootfs(ctx, rootfsDir, caPEM, caFingerprint)
-		return err
 	}
 	result, err := image.BuildExt4(ctx, source, opts)
 	// BuildExt4 may run PostRootfsExport again when it falls back to another build path.
@@ -891,18 +893,24 @@ func artifactDataExists(artifact *models.RootfsArtifact, statS3 func() (bool, er
 }
 
 // postExportHeldPaths returns the rootfs-relative files and directories read
-// or mutated by PostRootfsExport (user resolution, envd injection, and
-// CubeEgress CA baking). Kept next to the hook so BuildOptions.HeldPaths stays
-// in lockstep with what the hook touches.
-func postExportHeldPaths() (paths, dirs []string) {
-	paths = []string{
-		"etc/passwd",
-		strings.TrimPrefix(constants.CubeEnvdInImagePath, "/"),
+// or mutated by PostRootfsExport for this request. Every path the hook reads
+// or writes must be listed here; TestPostExportHeldPathsCoversHookTargets only
+// covers writes, so keep reads in mind when editing the hook.
+func postExportHeldPaths(req *types.CreateTemplateFromImageReq, envdPayload *templatecenter.EnvdInjectionPayload, caPEM []byte) (paths, dirs []string) {
+	if req != nil && req.ContainerOverrides != nil {
+		if sc := req.ContainerOverrides.SecurityContext; sc != nil && (sc.RunAsUser != nil || sc.RunAsUsername != "") {
+			paths = append(paths, "etc/passwd")
+		}
 	}
-	paths = append(paths, cube_egress_ca.BundleFiles()...)
-	dirs = cube_egress_ca.AnchorDirs()
-	for _, d := range dirs {
-		paths = append(paths, path.Join(d, cube_egress_ca.AnchorFileName))
+	if envdPayload != nil {
+		paths = append(paths, strings.TrimPrefix(constants.CubeEnvdInImagePath, "/"))
+	}
+	if len(caPEM) > 0 {
+		paths = append(paths, cube_egress_ca.BundleFiles()...)
+		dirs = cube_egress_ca.AnchorDirs()
+		for _, d := range dirs {
+			paths = append(paths, path.Join(d, cube_egress_ca.AnchorFileName))
+		}
 	}
 	return paths, dirs
 }

@@ -163,13 +163,14 @@ only the `CUBE_TEMPLATE_CENTER_*` names.
 For native-export builds, TC defaults to building the ext4 image in userspace by
 streaming the flattened OCI layers directly into `mke2fs -t ext4 -d -`
 (requiring `e2fsprogs >= 1.47.1` built with `libarchive`; no rootfs directory,
-loop device, or privileges). Set
-`CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` to disable this path.
-When `mke2fs` is older or an image uses features `mke2fs -d -` cannot preserve
-(non-`security.capability` xattrs, non-regular held hook targets or non-directory
-ancestors, unresolvable cross-layer hard links, or scan-budget overflow), TC
-falls back automatically to the loop-mount or rootfs-directory build. Those
-fallbacks need root, so in an unprivileged (`CapEff=0`) pod such a build fails.
+loop device, or privileges). The TC runtime image (`ubuntu:26.04`) ships this
+toolchain; set `CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` to
+disable the fast path. When `mke2fs` lacks tar support, image size cannot be
+estimated from the manifest, or an image uses features `mke2fs -d -` cannot
+reproduce losslessly (see `layerstream.go` for exact rules), TC falls back
+automatically to the rootfs-directory build (or loop-mount first when
+`CUBEMASTER_LOOP_MOUNT_EXT4_ENABLED=true`). Those fallbacks need root, so in
+an unprivileged (`CapEff=0`) pod such a build fails.
 
 ## 6. Security
 

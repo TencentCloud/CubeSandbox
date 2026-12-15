@@ -160,13 +160,8 @@ func TestArtifactPresignedURLDisabledWhenS3Off(t *testing.T) {
 // touched file is declared in postExportHeldPaths(), and that envdPayload stays
 // reusable across a fallback re-injection before ReleaseData().
 func TestPostExportHeldPathsCoversHookTargets(t *testing.T) {
-	paths, dirs := postExportHeldPaths()
-	pathSet, dirSet := make(map[string]bool, len(paths)), make(map[string]bool, len(dirs))
-	for _, p := range paths {
-		pathSet[p] = true
-	}
-	for _, d := range dirs {
-		dirSet[d] = true
+	if emptyPaths, emptyDirs := postExportHeldPaths(nil, nil, nil); len(emptyPaths) != 0 || len(emptyDirs) != 0 {
+		t.Fatalf("postExportHeldPaths(nil, nil, nil) = (%v, %v), want empty", emptyPaths, emptyDirs)
 	}
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -190,6 +185,20 @@ func TestPostExportHeldPathsCoversHookTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer payload.ReleaseData()
+
+	req := &types.CreateTemplateFromImageReq{
+		ContainerOverrides: &types.ContainerOverrides{
+			SecurityContext: &types.ContainerSecurityContext{RunAsUsername: "sandbox"},
+		},
+	}
+	paths, dirs := postExportHeldPaths(req, payload, caPEM)
+	pathSet, dirSet := make(map[string]bool, len(paths)), make(map[string]bool, len(dirs))
+	for _, p := range paths {
+		pathSet[p] = true
+	}
+	for _, d := range dirs {
+		dirSet[d] = true
+	}
 
 	assertAllFilesHeld := func(root string) {
 		t.Helper()
@@ -229,11 +238,6 @@ func TestPostExportHeldPathsCoversHookTargets(t *testing.T) {
 		if !dirSet[rel] {
 			t.Errorf("postExportHeldPaths missing anchor dir %q", rel)
 		}
-	}
-	req := &types.CreateTemplateFromImageReq{
-		ContainerOverrides: &types.ContainerOverrides{
-			SecurityContext: &types.ContainerSecurityContext{RunAsUsername: "sandbox"},
-		},
 	}
 	if resolved, err := templatecenter.ResolveTemplateUserFromRootfs(rootfs, req); err != nil || resolved == nil || resolved.UID != 1000 {
 		t.Fatalf("ResolveTemplateUserFromRootfs = (%+v, %v), want uid 1000", resolved, err)

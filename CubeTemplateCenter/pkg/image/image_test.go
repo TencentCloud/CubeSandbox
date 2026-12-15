@@ -1174,6 +1174,8 @@ func TestBuildExt4LayerStreamDispatch(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		opts           BuildOptions
+		envVal         string
+		mke2fsOK       bool
 		loopEnabled    bool
 		estimateErr    error
 		streamErr      error
@@ -1184,14 +1186,29 @@ func TestBuildExt4LayerStreamDispatch(t *testing.T) {
 	}{
 		{
 			name:           "success_skips_fallbacks",
-			opts:           BuildOptions{ArtifactID: "ls-ok", HeldPaths: []string{"etc/passwd"}},
+			opts:           BuildOptions{ArtifactID: "ls-ok", HeldPaths: []string{"etc/passwd"}, HeldDirs: []string{"etc/pki/ca-trust/source/anchors"}},
+			mke2fsOK:       true,
 			loopEnabled:    true,
 			wantStreamCall: true,
 			wantPath:       "layer-stream",
 		},
 		{
+			name:     "disabled_by_env_skips",
+			opts:     BuildOptions{ArtifactID: "ls-disabled", HeldPaths: []string{"etc/passwd"}},
+			envVal:   "false",
+			mke2fsOK: true,
+			wantPath: "phase-1",
+		},
+		{
+			name:     "old_mke2fs_skips",
+			opts:     BuildOptions{ArtifactID: "ls-oldmke2fs", HeldPaths: []string{"etc/passwd"}},
+			mke2fsOK: false,
+			wantPath: "phase-1",
+		},
+		{
 			name:           "unsupported_falls_back_to_loop",
 			opts:           BuildOptions{ArtifactID: "ls-fb", HeldPaths: []string{"etc/passwd"}},
+			mke2fsOK:       true,
 			loopEnabled:    true,
 			streamErr:      errLayerStreamUnsupported,
 			wantStreamCall: true,
@@ -1200,6 +1217,7 @@ func TestBuildExt4LayerStreamDispatch(t *testing.T) {
 		{
 			name:           "unexpected_error_falls_back",
 			opts:           BuildOptions{ArtifactID: "ls-unexp", HeldPaths: []string{"etc/passwd"}},
+			mke2fsOK:       true,
 			streamErr:      errors.New("mke2fs exited 1"),
 			wantStreamCall: true,
 			wantPath:       "phase-1",
@@ -1210,25 +1228,38 @@ func TestBuildExt4LayerStreamDispatch(t *testing.T) {
 				ArtifactID:       "ls-noheld",
 				PostRootfsExport: func(context.Context, string) error { return nil },
 			},
+			mke2fsOK: true,
 			wantPath: "phase-1",
 		},
 		{
 			name:        "estimate_error_falls_back",
 			opts:        BuildOptions{ArtifactID: "ls-noest"},
+			mke2fsOK:    true,
 			estimateErr: errors.New("missing compressed size"),
 			wantPath:    "phase-1",
 		},
 		{
 			name:           "permanent_error_aborts",
 			opts:           BuildOptions{ArtifactID: "ls-perm", HeldPaths: []string{"etc/passwd"}},
+			mke2fsOK:       true,
 			loopEnabled:    true,
 			streamErr:      permErr,
 			wantStreamCall: true,
 			wantErr:        ErrPostExportPermanent,
 		},
 		{
+			name:           "disk_space_error_aborts",
+			opts:           BuildOptions{ArtifactID: "ls-disk", HeldPaths: []string{"etc/passwd"}},
+			mke2fsOK:       true,
+			loopEnabled:    true,
+			streamErr:      errors.Join(errLayerStreamDiskSpace, errors.New("no space")),
+			wantStreamCall: true,
+			wantErr:        errLayerStreamDiskSpace,
+		},
+		{
 			name:           "context_canceled_aborts",
 			opts:           BuildOptions{ArtifactID: "ls-cancel", HeldPaths: []string{"etc/passwd"}},
+			mke2fsOK:       true,
 			loopEnabled:    true,
 			streamErr:      context.Canceled,
 			cancelCtx:      true,
@@ -1240,8 +1271,8 @@ func TestBuildExt4LayerStreamDispatch(t *testing.T) {
 			workRoot, storeRoot := t.TempDir(), t.TempDir()
 			t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_DIR", workRoot)
 			t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR", storeRoot)
-			t.Setenv(tcconfig.EnvLayerStreamExt4, "")
-			withMke2fsReadsTar(t, func() bool { return true })
+			t.Setenv(tcconfig.EnvLayerStreamExt4, tc.envVal)
+			withMke2fsReadsTar(t, func() bool { return tc.mke2fsOK })
 
 			patches := gomonkey.NewPatches()
 			defer patches.Reset()
@@ -1257,8 +1288,11 @@ func TestBuildExt4LayerStreamDispatch(t *testing.T) {
 			})
 			var streamCalled bool
 			var gotPath string
-			patches.ApplyFunc(createExt4FromLayers, func(_ context.Context, _ *PreparedSource, workDir, ext4Path string, _ int64, _, _ []string, _ func(context.Context, string) error) error {
+			var gotHeldPaths, gotHeldDirs []string
+			patches.ApplyFunc(createExt4FromLayers, func(_ context.Context, _ *PreparedSource, workDir, ext4Path string, _ int64, heldPaths, heldDirs []string, _ func(context.Context, string) error) error {
 				streamCalled = true
+				gotHeldPaths = append([]string(nil), heldPaths...)
+				gotHeldDirs = append([]string(nil), heldDirs...)
 				_ = os.MkdirAll(workDir, 0o755)
 				_ = os.MkdirAll(filepath.Dir(ext4Path), 0o755)
 				_ = os.WriteFile(ext4Path, []byte("layer-stream"), 0o644)
@@ -1307,6 +1341,9 @@ func TestBuildExt4LayerStreamDispatch(t *testing.T) {
 			}
 			if streamCalled != tc.wantStreamCall || gotPath != tc.wantPath || res.SHA256 != "sha-"+tc.wantPath {
 				t.Fatalf("streamCalled=%v gotPath=%q sha=%q; want %v %q", streamCalled, gotPath, res.SHA256, tc.wantStreamCall, tc.wantPath)
+			}
+			if streamCalled && (strings.Join(gotHeldPaths, ",") != strings.Join(tc.opts.HeldPaths, ",") || strings.Join(gotHeldDirs, ",") != strings.Join(tc.opts.HeldDirs, ",")) {
+				t.Fatalf("held args mismatch: got (%v, %v), want (%v, %v)", gotHeldPaths, gotHeldDirs, tc.opts.HeldPaths, tc.opts.HeldDirs)
 			}
 			if tc.wantPath == "layer-stream" {
 				if _, err := os.Stat(filepath.Join(workRoot, tc.opts.ArtifactID)); !os.IsNotExist(err) {

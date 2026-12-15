@@ -21,9 +21,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
-	"github.com/containerd/containerd/archive/compression"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/tcconfig"
 	"golang.org/x/sync/errgroup"
@@ -35,18 +37,23 @@ const (
 	// minLayerStreamImageBytes keeps tiny images above mke2fs's minimum ext4 size;
 	// the file is sparse and resize2fs -M shrinks it back down.
 	minLayerStreamImageBytes = 64 << 20
-	// maxLayerStreamScanEntries and maxLayerStreamScanBytes bound pass-1 memory
-	// so a pathological compressed layer with millions of entries falls back
-	// instead of OOMing TemplateCenter.
+	// maxLayerStreamScanEntries and maxLayerStreamScanBytes cap entry count and a
+	// rough metadata estimate so pathological layers fall back instead of OOMing.
 	maxLayerStreamScanEntries = 2_000_000
 	maxLayerStreamScanBytes   = 256 << 20
-	// mke2fs -d keeps only this extended attribute when it reads a tarball.
+	// We rely on mke2fs -d - preserving only security.capability;
+	// TestLayerStreamMke2fsParity pins this assumption.
 	keptXattr = "SCHILY.xattr.security.capability"
 )
 
 // errLayerStreamUnsupported marks layer content this path cannot reproduce;
 // BuildExt4 falls back to the other build paths.
 var errLayerStreamUnsupported = errors.New("unsupported by the layer-stream ext4 build")
+
+// errLayerStreamDiskSpace marks genuine disk-space exhaustion detected after
+// pass-1 sizing; BuildExt4 aborts instead of falling back to a path that needs
+// even more disk space.
+var errLayerStreamDiskSpace = errors.New("insufficient disk space for layer-stream ext4 build")
 
 func layerStreamEnabled() bool {
 	v := strings.TrimSpace(os.Getenv(tcconfig.EnvLayerStreamExt4))
@@ -60,14 +67,46 @@ func layerStreamEnabled() bool {
 var (
 	mke2fsVersion = regexp.MustCompile(`mke2fs (\d+)\.(\d+)(?:\.(\d+))?`)
 	// mke2fsReadsTar is a var so tests can stub the probe cleanly.
-	mke2fsReadsTar = probeMke2fsReadsTar
+	mke2fsReadsTar     = probeMke2fsReadsTar
+	mke2fsReadsTarOnce sync.Once
+	mke2fsReadsTarOK   bool
 )
 
-// probeMke2fsReadsTar reports whether mke2fs accepts a tarball for -d, which
-// e2fsprogs supports since 1.47.1.
+// probeMke2fsReadsTar reports whether mke2fs accepts a tarball for -d (requires
+// e2fsprogs >= 1.47.1 built with libarchive). The result is cached for the
+// lifetime of the process after a real smoke test with a minimal empty tar.
 func probeMke2fsReadsTar() bool {
-	out, _ := exec.Command("mke2fs", "-V").CombinedOutput()
-	return mke2fsVersionReadsTar(string(out))
+	mke2fsReadsTarOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		out, _ := exec.CommandContext(ctx, "mke2fs", "-V").CombinedOutput()
+		if !mke2fsVersionReadsTar(string(out)) {
+			return
+		}
+		mke2fsReadsTarOK = smokeTestMke2fsReadsTar(ctx)
+		if !mke2fsReadsTarOK {
+			log.G(ctx).Warnf("mke2fs reports >= 1.47.1 but failed -d - tar smoke test; layer-stream ext4 build disabled")
+		}
+	})
+	return mke2fsReadsTarOK
+}
+
+func smokeTestMke2fsReadsTar(ctx context.Context) bool {
+	f, err := os.CreateTemp("", "mke2fs-tar-probe-*.ext4")
+	if err != nil {
+		return false
+	}
+	probePath := f.Name()
+	defer os.Remove(probePath)
+	if err := f.Truncate(2 << 20); err != nil {
+		_ = f.Close()
+		return false
+	}
+	_ = f.Close()
+	cmd := exec.CommandContext(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-b", "4096", "-O", "^has_journal,^flex_bg", "-d", "-", probePath)
+	// Two 512-byte zero blocks form a valid empty tar archive.
+	cmd.Stdin = bytes.NewReader(make([]byte, 1024))
+	return cmd.Run() == nil
 }
 
 func mke2fsVersionReadsTar(versionOutput string) bool {
@@ -97,8 +136,9 @@ const (
 type scanEntry struct {
 	path   string
 	kind   entryKind
-	hdr    *tar.Header // directories only: the metadata to emit
-	target string      // hard links only
+	hdr    *tar.Header // directories only: slimmed metadata to emit
+	target string      // hard links (normalized) and symlinks (raw linkname)
+	size   int64       // regular files only: uncompressed byte size
 	// lossy is set when mke2fs -d would drop some of the entry's metadata.
 	lossy bool
 }
@@ -127,8 +167,10 @@ func (b *scanBudget) consume(approxBytes int64) error {
 // layerPlan is the flattened view of all layers: which layer provides each
 // surviving path.
 type layerPlan struct {
-	owner  map[string]int
-	dirHdr map[string]*tar.Header
+	owner         map[string]int
+	dirHdr        map[string]*tar.Header
+	effectiveHold map[string]bool
+	dataBytes     int64
 	// unsupported names the first surviving entry this path cannot reproduce.
 	unsupported string
 }
@@ -175,6 +217,29 @@ func lossyHeader(hdr *tar.Header) bool {
 	return false
 }
 
+// slimDirHeader copies only the directory metadata fields that mke2fs -d -
+// uses, dropping arbitrary PAXRecords so pathological layers cannot bypass
+// scanBudget with oversized extended headers.
+func slimDirHeader(hdr *tar.Header) (*tar.Header, int64) {
+	h := &tar.Header{
+		Typeflag:   tar.TypeDir,
+		Mode:       hdr.Mode,
+		Uid:        hdr.Uid,
+		Gid:        hdr.Gid,
+		Uname:      hdr.Uname,
+		Gname:      hdr.Gname,
+		ModTime:    hdr.ModTime,
+		AccessTime: hdr.AccessTime,
+		ChangeTime: hdr.ChangeTime,
+	}
+	extra := int64(256 + len(hdr.Uname) + len(hdr.Gname))
+	if capVal, ok := hdr.PAXRecords[keptXattr]; ok {
+		h.PAXRecords = map[string]string{keptXattr: capVal}
+		extra += int64(len(keptXattr) + len(capVal) + 64)
+	}
+	return h, extra
+}
+
 func scanLayer(r io.Reader, budget *scanBudget) ([]scanEntry, error) {
 	tr := tar.NewReader(r)
 	var out []scanEntry
@@ -185,6 +250,9 @@ func scanLayer(r io.Reader, budget *scanBudget) ([]scanEntry, error) {
 		}
 		if err != nil {
 			return nil, err
+		}
+		if hdr.Typeflag == tar.TypeXGlobalHeader {
+			continue
 		}
 		p := normalizeEntryName(hdr.Name)
 		if p == "" {
@@ -200,13 +268,17 @@ func scanLayer(r io.Reader, budget *scanBudget) ([]scanEntry, error) {
 		case strings.HasPrefix(base, whiteoutPrefix):
 			e = scanEntry{path: path.Join(dir, base[len(whiteoutPrefix):]), kind: kindWhiteout}
 		case hdr.Typeflag == tar.TypeDir:
-			h := *hdr
-			e.kind, e.hdr = kindDir, &h
-			approxBytes += 256
+			h, extra := slimDirHeader(hdr)
+			e.kind, e.hdr = kindDir, h
+			approxBytes += extra
 		case isRegularTypeflag(hdr.Typeflag):
 			e.kind = kindReg
+			if hdr.Size > 0 {
+				e.size = hdr.Size
+			}
 		case hdr.Typeflag == tar.TypeSymlink:
-			e.kind = kindSymlink
+			e.kind, e.target = kindSymlink, hdr.Linkname
+			approxBytes += int64(len(e.target))
 		case hdr.Typeflag == tar.TypeLink:
 			e.kind, e.target = kindLink, normalizeEntryName(hdr.Linkname)
 			approxBytes += int64(len(e.target))
@@ -218,25 +290,66 @@ func scanLayer(r io.Reader, budget *scanBudget) ([]scanEntry, error) {
 	}
 }
 
+// resolveInImage resolves p inside the image root by following symlinks in
+// symlinks (up to 16 hops). It reports the canonical root-relative path,
+// whether any symlink component was traversed, and whether resolution succeeded
+// without hitting a symlink loop.
+func resolveInImage(p string, symlinks map[string]string) (resolved string, traversed bool, ok bool) {
+	const maxSymlinkHops = 16
+	parts := strings.Split(p, "/")
+	var cur []string
+	hops := 0
+	for len(parts) > 0 {
+		comp := parts[0]
+		parts = parts[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			if len(cur) > 0 {
+				cur = cur[:len(cur)-1]
+			}
+			continue
+		}
+		cur = append(cur, comp)
+		joined := strings.Join(cur, "/")
+		target, isSym := symlinks[joined]
+		if !isSym {
+			continue
+		}
+		traversed = true
+		hops++
+		if hops > maxSymlinkHops {
+			return "", true, false
+		}
+		var next string
+		if strings.HasPrefix(target, "/") {
+			next = normalizeEntryName(target)
+		} else {
+			parent := ""
+			if len(cur) > 1 {
+				parent = strings.Join(cur[:len(cur)-1], "/")
+			}
+			next = normalizeEntryName(path.Join(parent, target))
+		}
+		cur = nil
+		if next != "" {
+			parts = append(strings.Split(next, "/"), parts...)
+		}
+	}
+	return strings.Join(cur, "/"), traversed, true
+}
+
 // resolveLayers walks the layers top-down and assigns each visible path to the
 // topmost layer that provides it, honoring whiteouts, opaque directories and
 // directories replaced by non-directories.
 func resolveLayers(scans [][]scanEntry, heldPaths, heldDirs []string) *layerPlan {
-	plan := &layerPlan{owner: map[string]int{}, dirHdr: map[string]*tar.Header{}}
+	plan := &layerPlan{
+		owner:         map[string]int{},
+		dirHdr:        map[string]*tar.Header{},
+		effectiveHold: map[string]bool{},
+	}
 	hold := normalizePathSet(heldPaths)
-	mustBeDir := map[string]bool{}
-	addAncestors := func(p string) {
-		for i := strings.LastIndexByte(p, '/'); i > 0; i = strings.LastIndexByte(p[:i], '/') {
-			mustBeDir[p[:i]] = true
-		}
-	}
-	for p := range hold {
-		addAncestors(p)
-	}
-	for _, d := range normalizeDirList(heldDirs) {
-		mustBeDir[d] = true
-		addAncestors(d)
-	}
 
 	whiteoutAt := map[string]int{}
 	opaqueAt := map[string]int{}
@@ -262,6 +375,8 @@ func resolveLayers(scans [][]scanEntry, heldPaths, heldDirs []string) *layerPlan
 			a = a[:i]
 		}
 	}
+	survivingKind := map[string]entryKind{}
+	symlinks := map[string]string{}
 	var links []scanEntry
 	linkLayer := map[string]int{}
 	for layer := len(scans) - 1; layer >= 0; layer-- {
@@ -279,24 +394,25 @@ func resolveLayers(scans [][]scanEntry, heldPaths, heldDirs []string) *layerPlan
 				continue
 			}
 			plan.owner[e.path] = layer
+			survivingKind[e.path] = e.kind
 			switch e.kind {
 			case kindDir:
 				plan.dirHdr[e.path] = e.hdr
+				plan.dataBytes += 4096
+			case kindReg:
+				// Round up to ext4 4 KiB blocks so file-dense layers with tiny
+				// files do not underestimate real disk allocation.
+				if e.size > 0 {
+					plan.dataBytes += ((e.size + 4095) / 4096) * 4096
+				}
+			case kindSymlink:
+				symlinks[e.path] = e.target
 			case kindLink:
 				links = append(links, e)
 				linkLayer[e.path] = layer
 			}
-			if plan.unsupported == "" {
-				switch {
-				case e.lossy:
-					plan.unsupported = e.path + ": extended attributes other than security.capability"
-				case hold[e.path] && e.kind != kindReg:
-					// A symlink or hard link on a held path cannot be resolved reliably
-					// inside the scratch rootfs without materializing its target tree.
-					plan.unsupported = e.path + ": held path is not a regular file"
-				case mustBeDir[e.path] && e.kind != kindDir:
-					plan.unsupported = e.path + ": ancestor of held path is not a directory"
-				}
+			if plan.unsupported == "" && e.lossy {
+				plan.unsupported = e.path + ": extended attributes other than security.capability"
 			}
 		}
 		for _, e := range scans[layer] {
@@ -316,13 +432,80 @@ func resolveLayers(scans [][]scanEntry, heldPaths, heldDirs []string) *layerPlan
 			}
 		}
 	}
+
+	// Reject any surviving entry whose ancestor is a surviving non-directory
+	// (e.g. usrmerge symlink `bin -> usr/bin` paired with `bin/foo` in another
+	// layer, or same-layer child + symlink). mke2fs -d - either fails or
+	// silently drops the child instead of following symlinks like archive.Apply.
+	if plan.unsupported == "" {
+		for p := range plan.owner {
+			for i := strings.LastIndexByte(p, '/'); i > 0; i = strings.LastIndexByte(p[:i], '/') {
+				a := p[:i]
+				if k, ok := survivingKind[a]; ok && k != kindDir {
+					plan.unsupported = a + ": ancestor is not a directory"
+					break
+				}
+			}
+			if plan.unsupported != "" {
+				break
+			}
+		}
+	}
+
+	// Validate held paths and held dirs against the resolved image tree.
+	// A held path that traverses a symlink (e.g. RHEL/TencentOS CA bundle
+	// symlinks `/etc/pki/tls/certs/ca-bundle.crt` and `/etc/ssl/certs/...`
+	// pointing to `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`) is
+	// supported when its canonical target is itself a surviving held regular
+	// file: the symlink streams normally while the hook updates the target.
+	if plan.unsupported == "" {
+		checkAncestorsDir := func(p string) {
+			for i := strings.LastIndexByte(p, '/'); i > 0; i = strings.LastIndexByte(p[:i], '/') {
+				a := p[:i]
+				if k, ok := survivingKind[a]; ok && k != kindDir {
+					plan.unsupported = a + ": ancestor of held path is not a directory"
+					return
+				}
+			}
+		}
+		for p := range hold {
+			resolved, traversed, ok := resolveInImage(p, symlinks)
+			if traversed {
+				if ok && hold[resolved] && survivingKind[resolved] == kindReg {
+					continue
+				}
+				plan.unsupported = p + ": held path resolves through symlink"
+				break
+			}
+			if k, exists := survivingKind[p]; exists && k != kindReg {
+				plan.unsupported = p + ": held path is not a regular file"
+				break
+			}
+			checkAncestorsDir(p)
+			if plan.unsupported != "" {
+				break
+			}
+			plan.effectiveHold[p] = true
+		}
+		for _, d := range normalizeDirList(heldDirs) {
+			if plan.unsupported != "" {
+				break
+			}
+			if k, exists := survivingKind[d]; exists && k != kindDir {
+				plan.unsupported = d + ": held directory is not a directory"
+				break
+			}
+			checkAncestorsDir(d)
+		}
+	}
+
 	// Pass 2 emits layers bottom-up, so a hard link whose target survives in
 	// the same or a lower layer is already emitted when the link is written.
 	// Reject only links whose target disappeared, was replaced by an upper
 	// layer, or is held back for the post-export hook.
 	for _, l := range links {
 		owner, ok := plan.owner[l.target]
-		if (!ok || owner > linkLayer[l.path] || hold[l.target]) && plan.unsupported == "" {
+		if (!ok || owner > linkLayer[l.path] || plan.effectiveHold[l.target]) && plan.unsupported == "" {
 			plan.unsupported = l.path + ": hard link to " + l.target + " cannot be resolved in stream"
 		}
 	}
@@ -387,6 +570,9 @@ func (s *flatStream) copyLayer(layer int, r io.Reader) error {
 		if err != nil {
 			return err
 		}
+		if hdr.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
 		p := normalizeEntryName(hdr.Name)
 		if p == "" || strings.HasPrefix(path.Base(p), whiteoutPrefix) {
 			continue
@@ -395,9 +581,6 @@ func (s *flatStream) copyLayer(layer int, r io.Reader) error {
 			continue
 		}
 		if s.hold[p] {
-			if !isRegularTypeflag(hdr.Typeflag) {
-				return fmt.Errorf("%w: held path %s has type %c", errLayerStreamUnsupported, p, hdr.Typeflag)
-			}
 			if err := s.writeHeld(p, tr); err != nil {
 				return err
 			}
@@ -490,6 +673,9 @@ func (s *flatStream) runHeldThroughHook(ctx context.Context, postExport func(con
 		if d.IsDir() {
 			return s.emitDir(p)
 		}
+		if s.emitted[p] && s.held[p] == nil {
+			return fmt.Errorf("%w: hook output %s conflicts with streamed entry", errLayerStreamUnsupported, p)
+		}
 		info, err := os.Lstat(full)
 		if err != nil {
 			return err
@@ -502,6 +688,7 @@ func (s *flatStream) runHeldThroughHook(ctx context.Context, postExport func(con
 		}
 		h.Name, h.Format, h.Mode = p, tar.FormatUnknown, h.Mode&0o7777
 		switch {
+		// Symlink and default branches are defensive for future hooks.
 		case info.Mode()&fs.ModeSymlink != 0:
 			if h.Linkname, err = os.Readlink(full); err != nil {
 				return err
@@ -526,19 +713,6 @@ func (s *flatStream) runHeldThroughHook(ctx context.Context, postExport func(con
 	})
 }
 
-func openLayer(name string) (io.ReadCloser, func(), error) {
-	f, err := os.Open(name)
-	if err != nil {
-		return nil, nil, err
-	}
-	rc, err := compression.DecompressStream(bufio.NewReaderSize(f, nativeCopyBufferSize))
-	if err != nil {
-		f.Close()
-		return nil, nil, err
-	}
-	return rc, func() { rc.Close(); f.Close() }, nil
-}
-
 // createExt4FromLayers builds the ext4 straight from the layer blobs without a
 // rootfs directory, a loop mount or any privilege: the layers are flattened
 // into one tar stream that mke2fs -d - writes into the image.
@@ -554,11 +728,21 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return err
 	}
-	prefetchDir, err := os.MkdirTemp(workDir, "prefetch-*")
-	if err != nil {
+	storeDir := filepath.Dir(ext4Path)
+	if err := os.MkdirAll(storeDir, 0o700); err != nil {
 		return err
 	}
-	defer os.RemoveAll(prefetchDir)
+	// Keep prefetched blobs under storeDir (covered by checkDiskSpace and
+	// MarkArtifactBuildInProgress) and attach to source so a pass-1 fallback
+	// to StreamRegistryToDir reuses them without re-downloading.
+	prefetchDir := source.prefetchedDir
+	if prefetchDir == "" {
+		prefetchDir, err = os.MkdirTemp(storeDir, "layerstream-prefetch-*")
+		if err != nil {
+			return err
+		}
+		source.prefetchedDir = prefetchDir
+	}
 
 	// Pass 1: scan each layer's headers as soon as it is downloaded.
 	eg, egCtx := errgroup.WithContext(ctx)
@@ -582,7 +766,7 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 				return egCtx.Err()
 			}
 			defer func() { <-scanSem }()
-			rc, closeLayer, err := openLayer(fetches[i].path)
+			rc, _, closeLayer, err := openLayerWithBuf(fetches[i].path, nil)
 			if err != nil {
 				return fmt.Errorf("open layer %d: %w", i, err)
 			}
@@ -602,17 +786,19 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 		return fmt.Errorf("%w: %s", errLayerStreamUnsupported, plan.unsupported)
 	}
 
-	imageSize := layerStreamImageSize(estimatedSizeBytes, len(plan.owner))
-	if imageSize > estimatedSizeBytes {
-		if err := checkDiskSpace(ctx, filepath.Dir(ext4Path), imageSize); err != nil {
-			return fmt.Errorf("%w: %w", errLayerStreamUnsupported, err)
+	allocatedBytes := layerStreamAllocatedBytes(plan.dataBytes, len(plan.owner))
+	if allocatedBytes > estimatedSizeBytes {
+		if err := checkDiskSpace(ctx, storeDir, allocatedBytes); err != nil {
+			return fmt.Errorf("%w: %w", errLayerStreamDiskSpace, err)
 		}
 	}
+	imageSize := layerStreamImageSize(plan.dataBytes, len(plan.owner))
 	scratch, err := os.MkdirTemp(workDir, "hook-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(scratch)
+	buildstep.Report(ctx, StepMkfs, "", 0, 0)
 	sink, wait, err := startMke2fs(ctx, ext4Path, imageSize)
 	if err != nil {
 		return err
@@ -621,7 +807,7 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 		tw:       tar.NewWriter(sink),
 		plan:     plan,
 		emitted:  map[string]bool{},
-		hold:     normalizePathSet(heldPaths),
+		hold:     plan.effectiveHold,
 		holdDirs: normalizeDirList(heldDirs),
 		held:     map[string]*tar.Header{},
 		scratch:  scratch,
@@ -630,8 +816,11 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 	// Pass 2: emit the survivors bottom-up, then the hook output.
 	streamErr := func() error {
 		buildstep.Report(ctx, StepApplyLayers, buildstep.UnitLayers, 0, int64(len(layers)))
+		var br *bufio.Reader
 		for i := range layers {
-			rc, closeLayer, err := openLayer(fetches[i].path)
+			var rc io.ReadCloser
+			var closeLayer func()
+			rc, br, closeLayer, err = openLayerWithBuf(fetches[i].path, br)
 			if err != nil {
 				return fmt.Errorf("open layer %d: %w", i, err)
 			}
@@ -660,16 +849,26 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 	if err := wait(); err != nil {
 		return err
 	}
+	_ = os.RemoveAll(prefetchDir)
+	source.prefetchedDir = ""
 	return shrinkAndAlign(ctx, ext4Path)
 }
 
-// layerStreamImageSize sizes the sparse image with a floor for tiny images and
-// enough room so mke2fs's default of one inode per 16 KiB covers every entry
-// twice over (leaving headroom for implicit parent directories and hook
-// output). Raising -N instead would lower the inode density and keep
-// resize2fs -M from shrinking the image.
-func layerStreamImageSize(estimatedSizeBytes int64, entries int) int64 {
-	return max(minLayerStreamImageBytes, estimatedSizeBytes, int64(entries)*32<<10)
+// layerStreamAllocatedBytes estimates actual on-disk bytes needed by the ext4
+// image (surviving regular file data + inode/metadata overhead), separate from
+// the sparse apparent size passed to truncate.
+func layerStreamAllocatedBytes(dataBytes int64, entries int) int64 {
+	overhead := dataBytes/10 + int64(entries)*512 + (64 << 20)
+	return dataBytes + overhead
+}
+
+// layerStreamImageSize sizes the sparse image from pass-1 block-rounded data
+// bytes (with a 64 MiB floor for tiny images) and entries*32KiB so the default
+// 16 KiB/inode ratio leaves two inodes per entry while still letting
+// resize2fs -M reclaim the tail (-N would block shrinking).
+func layerStreamImageSize(dataBytes int64, entries int) int64 {
+	dataSized := dataBytes + dataBytes/5 + minLayerStreamImageBytes
+	return max(dataSized, int64(entries)*32<<10)
 }
 
 // startMke2fs creates the image at sizeBytes and starts mke2fs reading a tar

@@ -1560,17 +1560,26 @@ cache_base_images() {
 	fi
 
 	echo -e "  ${YELLOW}⚠ docker.io unreachable, pulling base images from TCR...${NC}"
-	local _img _src _dst
+	local _img _src _dst _cached=0 _total=0
 	for _img in \
 		"cube-sandbox-image.tencentcloudcr.com/opensource/alpine:3.21>alpine:3.21" \
 		"cube-sandbox-image.tencentcloudcr.com/opensource/ubuntu:24.04>ubuntu:24.04" \
 		"cube-sandbox-image.tencentcloudcr.com/opensource/ubuntu:26.04>ubuntu:26.04" \
 		"cube-sandbox-image.tencentcloudcr.com/opensource/rust:1.85-alpine>rust:1.85-alpine"; do
 		_src="${_img%%>*}" _dst="${_img##*>}"
-		"${js_ssh[@]}" root@"${js_pub_ip}" \
-			"docker pull ${_src} 2>&1 && docker tag ${_src} ${_dst} 2>&1" 2>&1 || true
+		_total=$((_total + 1))
+		if "${js_ssh[@]}" root@"${js_pub_ip}" \
+			"docker pull ${_src} 2>&1 && docker tag ${_src} ${_dst} 2>&1" 2>&1; then
+			_cached=$((_cached + 1))
+		else
+			echo -e "  ${YELLOW}⚠ failed to pre-pull ${_src}; docker build may fail if docker.io is unreachable${NC}"
+		fi
 	done
-	echo -e "  ${GREEN}✓ base images cached${NC}"
+	if [[ "${_cached}" -eq "${_total}" ]]; then
+		echo -e "  ${GREEN}✓ base images cached (${_cached}/${_total})${NC}"
+	else
+		echo -e "  ${YELLOW}⚠ base images partially cached (${_cached}/${_total})${NC}"
+	fi
 	echo ""
 }
 

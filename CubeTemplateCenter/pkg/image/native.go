@@ -145,12 +145,16 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 	}
 
 	// Step 1: Concurrently prefetch layers to disk to maximize network throughput.
-	// Temp directory is created in destDir's workspace to utilize the same fast disk.
-	prefetchDir, err := os.MkdirTemp(filepath.Dir(destDir), "native-prefetch-*")
-	if err != nil {
-		return fmt.Errorf("native export failed to create prefetch dir: %w", err)
+	// Reuse prefetched blobs when BuildExt4 already downloaded them on an earlier
+	// layer-stream attempt; otherwise create a temp dir in destDir's workspace.
+	prefetchDir := source.prefetchedDir
+	if prefetchDir == "" {
+		prefetchDir, err = os.MkdirTemp(filepath.Dir(destDir), "native-prefetch-*")
+		if err != nil {
+			return fmt.Errorf("native export failed to create prefetch dir: %w", err)
+		}
+		defer os.RemoveAll(prefetchDir)
 	}
-	defer os.RemoveAll(prefetchDir)
 
 	eg, egCtx := errgroup.WithContext(ctx)
 	fetches := startLayerPrefetch(egCtx, eg, source, layers, prefetchDir)
@@ -172,28 +176,16 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 			}
 
 			path := fetches[i].path
-			f, err := os.Open(path)
+			var decompressed io.ReadCloser
+			var closeLayer func()
+			decompressed, br, closeLayer, err = openLayerWithBuf(path, br)
 			if err != nil {
-				return fmt.Errorf("native export failed to open prefetched layer %d: %w", i, err)
-			}
-
-			// Reuse the same large buffer across all layers since extraction is strictly sequential.
-			if br == nil {
-				br = bufio.NewReaderSize(f, nativeCopyBufferSize)
-			} else {
-				br.Reset(f)
-			}
-
-			decompressed, err := compression.DecompressStream(br)
-			if err != nil {
-				_ = f.Close()
-				return fmt.Errorf("native export failed to decompress layer %d: %w", i, err)
+				return fmt.Errorf("native export failed to open layer %d: %w", i, err)
 			}
 			// WithNoSameOwner,it squashes all uid/gid to the
 			// unpacking user (root), breaking images with non-root-owned files.
 			_, applyErr := archive.Apply(egCtx, destDir, decompressed)
-			_ = decompressed.Close()
-			_ = f.Close() // safe to double close, ensures FD is freed immediately
+			closeLayer()
 
 			if applyErr != nil {
 				return fmt.Errorf("native export failed to apply layer %d to %q (Hint: this might require root privileges, CAP_MKNOD, or a destination filesystem that supports xattrs/capabilities): %w", i, destDir, applyErr)
@@ -208,6 +200,27 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 	})
 
 	return eg.Wait()
+}
+
+// openLayerWithBuf opens a prefetched layer blob and wraps it in a
+// decompression stream. When br is non-nil it is reset and reused across
+// sequential reads; callers doing concurrent reads pass nil.
+func openLayerWithBuf(name string, br *bufio.Reader) (io.ReadCloser, *bufio.Reader, func(), error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, br, nil, err
+	}
+	if br == nil {
+		br = bufio.NewReaderSize(f, nativeCopyBufferSize)
+	} else {
+		br.Reset(f)
+	}
+	rc, err := compression.DecompressStream(br)
+	if err != nil {
+		_ = f.Close()
+		return nil, br, nil, err
+	}
+	return rc, br, func() { _ = rc.Close(); _ = f.Close() }, nil
 }
 
 type layerFetch struct {
@@ -298,6 +311,16 @@ func startLayerPrefetch(egCtx context.Context, eg *errgroup.Group, source *Prepa
 		layer := l
 
 		eg.Go(func() error {
+			dstPath := filepath.Join(prefetchDir, fmt.Sprintf("layer-%03d.tar", layerIdx))
+			if info, err := os.Stat(dstPath); err == nil && info.Mode().IsRegular() {
+				atomic.AddInt64(&downloadedBytes, info.Size())
+				atomic.AddInt32(&completedLayers, 1)
+				reportProgress(true)
+				fetches[layerIdx].path = dstPath
+				close(fetches[layerIdx].done)
+				return nil
+			}
+
 			select {
 			case sem <- struct{}{}:
 			case <-egCtx.Done():
@@ -344,14 +367,14 @@ func startLayerPrefetch(egCtx context.Context, eg *errgroup.Group, source *Prepa
 			stopWatch := context.AfterFunc(egCtx, closeSrc)
 			defer stopWatch()
 
-			f, err := os.CreateTemp(prefetchDir, fmt.Sprintf("layer-%03d-*.tar", layerIdx))
+			tmpPath := dstPath + ".tmp"
+			f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 			if err != nil {
 				err = fmt.Errorf("failed to create temp file for layer %d: %w", layerIdx, err)
 				fetches[layerIdx].err = err
 				close(fetches[layerIdx].done)
 				return err
 			}
-			path := f.Name()
 
 			buf := nativeCopyBufferPool.Get().([]byte)
 			defer nativeCopyBufferPool.Put(buf)
@@ -378,6 +401,7 @@ func startLayerPrefetch(egCtx context.Context, eg *errgroup.Group, source *Prepa
 
 			if _, err := io.CopyBuffer(dest, pr, buf); err != nil {
 				_ = f.Close()
+				_ = os.Remove(tmpPath)
 				if cacheWriter != nil {
 					cacheWriter.Abort()
 				}
@@ -392,10 +416,22 @@ func startLayerPrefetch(egCtx context.Context, eg *errgroup.Group, source *Prepa
 			}
 
 			if err := f.Close(); err != nil {
+				_ = os.Remove(tmpPath)
 				if cacheWriter != nil {
 					cacheWriter.Abort()
 				}
 				err = fmt.Errorf("failed to close temp file for layer %d: %w", layerIdx, err)
+				fetches[layerIdx].err = err
+				close(fetches[layerIdx].done)
+				return err
+			}
+
+			if err := os.Rename(tmpPath, dstPath); err != nil {
+				_ = os.Remove(tmpPath)
+				if cacheWriter != nil {
+					cacheWriter.Abort()
+				}
+				err = fmt.Errorf("failed to publish temp file for layer %d: %w", layerIdx, err)
 				fetches[layerIdx].err = err
 				close(fetches[layerIdx].done)
 				return err
@@ -412,7 +448,7 @@ func startLayerPrefetch(egCtx context.Context, eg *errgroup.Group, source *Prepa
 			atomic.AddInt32(&completedLayers, 1)
 			reportProgress(true)
 
-			fetches[layerIdx].path = path
+			fetches[layerIdx].path = dstPath
 			close(fetches[layerIdx].done)
 			return nil
 		})

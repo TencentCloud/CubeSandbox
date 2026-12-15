@@ -26,21 +26,25 @@ type SourceSpec struct {
 type BuildOptions struct {
 	ArtifactID string
 	// PostRootfsExport is invoked after the image rootfs has been exported to
-	// the working directory but before mkfs.ext4 runs, so callers can mutate
-	// the rootfs (e.g. bake the CubeEgress root CA into the trust store). The
-	// callback receives the rootfs directory path that mkfs.ext4 will consume.
-	// A non-nil error aborts the build.
+	// the working directory (or held files materialized in a scratch dir for
+	// the layer-stream path) and before mkfs runs, so callers can mutate the
+	// rootfs (e.g. bake the CubeEgress root CA into the trust store).
+	// Because BuildExt4 may fall back from layer-stream or loop-mount to
+	// rootfs-directory, the callback may be invoked more than once for a single
+	// build and must remain idempotent / reusable across retries.
+	// A non-nil error aborts the build (or triggers fallback unless wrapped
+	// with ErrPostExportPermanent).
 	PostRootfsExport func(ctx context.Context, rootfsDir string) error
 	// SkipSHA256 leaves BuildResult.SHA256 empty. Set it when the caller
 	// uploads the ext4 right away: the store hashes the bytes while uploading,
 	// so hashing here would read the whole image a second time.
 	SkipSHA256 bool
-	// HeldPaths and HeldDirs declare the rootfs-relative file paths and
-	// directories that PostRootfsExport reads or mutates. The layer-stream
-	// build holds these entries out of the tar stream so PostRootfsExport can
-	// run against a scratch directory without unpacking the full rootfs.
-	// When PostRootfsExport is set and both slices are empty, BuildExt4 skips
-	// the layer-stream path.
+	// HeldPaths and HeldDirs declare every rootfs-relative file path and
+	// directory that PostRootfsExport reads or mutates. The layer-stream build
+	// holds these entries out of the tar stream so PostRootfsExport can run
+	// against a scratch directory without unpacking the full rootfs; any path
+	// not listed here appears absent inside scratch. When PostRootfsExport is
+	// set and both slices are empty, BuildExt4 skips the layer-stream path.
 	HeldPaths []string
 	HeldDirs  []string
 }
@@ -110,6 +114,11 @@ type PreparedSource struct {
 	// nativeImage caches the prepared go-containerregistry image so export can
 	// reuse the same remote resolution instead of resolving the reference twice.
 	nativeImage v1.Image
+
+	// prefetchedDir, populated by createExt4FromLayers and cleaned up by
+	// BuildExt4, holds already-downloaded layer blobs under storeDir so a
+	// pass-1 fallback to StreamRegistryToDir reuses them without re-downloading.
+	prefetchedDir string
 
 	Cleanup func(context.Context)
 	// OnPullProgress is propagated from SourceSpec so that the export phase
