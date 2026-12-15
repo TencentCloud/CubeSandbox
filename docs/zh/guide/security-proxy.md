@@ -6,11 +6,16 @@ Cube Sandbox 在每台宿主机上部署一个透明出网代理 —— **CubeEg
 ::: warning 全局出网策略优先
 CubeVS 先检查 `global_allow_out`。命中的流量直连目标，不经过 CubeEgress
 的过滤、审计日志记录或凭证注入。否则，若命中已启用的 `global_deny_out`，
-即使沙箱策略放行，流量也会被拒绝。下文示例假设目标连接未被全局策略
-放行或拒绝，且沙箱能访问 DNS 服务器。默认拒绝出网时，平台 DNS 通常依赖
-全局放行 TCP/UDP 53。显式配置的自定义 IPv4 DNS 服务器会自动获得沙箱级
-TCP/UDP 53 放行，但仍受[全局策略](./network-policy.md)约束。
+即使沙箱策略放行，流量也会被拒绝。
+
+如果业务依赖 CubeEgress 注入 `Authorization` 请求头，请确保目标不在全局白名单覆盖范围内，
+包括从旧版 `operator_allow_out` 迁移的网段。关闭 `deny_enabled` 不会关闭白名单。
+详见[平台全局出网策略](./network-policy.md#平台全局出网策略)。
 :::
+
+下文示例假设全局策略未对目标连接作出判定，且沙箱能访问 DNS 服务器。One-click 和 Helm
+首次初始化全局策略时会自动放行平台 IPv4 DNS 的 TCP/UDP 53。显式配置的自定义 IPv4 DNS
+服务器会自动获得沙箱级 TCP/UDP 53 放行，但仍受全局策略约束。
 
 代理提供三类核心能力，全部由"创建沙箱时携带的同一份规则列表"驱动：
 

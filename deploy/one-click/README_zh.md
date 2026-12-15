@@ -189,7 +189,7 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 - `cubeproxy/` -> `/usr/local/services/cubetoolbox/cubeproxy/`
 - `webui/` -> `/usr/local/services/cubetoolbox/webui/`
 
-其中 `Cubelet` 直接使用仓库内现成的 `dynamicconf/conf.yaml`，其内置 network runtime 直接读取 `Cubelet/config/config.toml` 中的网络插件配置；`cube-api` 和 `cubeops` 都从 `.one-click.env` 读环境变量。CubeOps 仓库相关项是 `CUBE_OPS_WAREHOUSE_*`（超时、GitHub/CNB 白名单和 token）以及 `CUBE_OPS_S3_*`；默认复用 Volume 的 MinIO/S3 连接、用独立的 `cube-ops` 桶，不需要额外配置。`CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` 用于控制全新安装时初始化的集群默认 `paused_resource_release_ratio`（留空为自动模式：开启 `ONE_CLICK_ENABLE_CUBESTOR=1` 或 `ONE_CLICK_ENABLE_JFS=1` 时为 `1`，否则为 `0`；旧版升级默认保持 `0`，可通过 `.env` 或进程环境变量显式覆盖）。一键安装不写 CubeOps YAML。`cube-api` 默认监听 `0.0.0.0:3000` 并转发到本机 `cubemaster`。MySQL/Redis 固定部署到 `/usr/local/services/cubetoolbox/support`，以 Docker 容器运行并由专用 systemd service 管理；`cube proxy` 固定部署到 `/usr/local/services/cubetoolbox/cubeproxy`，从发布包内 build context 本地构建镜像，并由 systemd 管理。WebUI 固定部署到 `/usr/local/services/cubetoolbox/webui`，默认监听 `12088`，通过标准 nginx 容器托管发布包里的 `webui/dist`，并通过 Docker `host-gateway` 把 `/cubeapi` 反代到宿主机 CubeAPI；其生命周期同样由 systemd 托管。
+其中 `Cubelet` 从 `dynamicconf/conf.yaml` 读取安装时选定的沙箱 DNS，其内置 network runtime 直接读取 `Cubelet/config/config.toml` 中的网络插件配置；`cube-api` 和 `cubeops` 都从 `.one-click.env` 读环境变量。CubeOps 仓库相关项是 `CUBE_OPS_WAREHOUSE_*`（超时、GitHub/CNB 白名单和 token）以及 `CUBE_OPS_S3_*`；默认复用 Volume 的 MinIO/S3 连接、用独立的 `cube-ops` 桶，不需要额外配置。`CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` 用于控制全新安装时初始化的集群默认 `paused_resource_release_ratio`（留空为自动模式：开启 `ONE_CLICK_ENABLE_CUBESTOR=1` 或 `ONE_CLICK_ENABLE_JFS=1` 时为 `1`，否则为 `0`；旧版升级默认保持 `0`，可通过 `.env` 或进程环境变量显式覆盖）。一键安装不写 CubeOps YAML。`cube-api` 默认监听 `0.0.0.0:3000` 并转发到本机 `cubemaster`。MySQL/Redis 固定部署到 `/usr/local/services/cubetoolbox/support`，以 Docker 容器运行并由专用 systemd service 管理；`cube proxy` 固定部署到 `/usr/local/services/cubetoolbox/cubeproxy`，从发布包内 build context 本地构建镜像，并由 systemd 管理。WebUI 固定部署到 `/usr/local/services/cubetoolbox/webui`，默认监听 `12088`，通过标准 nginx 容器托管发布包里的 `webui/dist`，并通过 Docker `host-gateway` 把 `/cubeapi` 反代到宿主机 CubeAPI；其生命周期同样由 systemd 托管。
 
 若 COS/OBS 端点要求虚拟主机寻址，在 `.env` 中设置
 `CUBE_S3_ADDRESSING_STYLE=virtual`。CubeMaster 和 CubeTemplateCenter 使用此共享配置。
@@ -333,16 +333,40 @@ http://<target-host>:12088
 
 CubeOps **仅在数据库中尚无策略记录时**使用这些配置创建初始策略，每次启动仍会校验布尔值格式。`.env` 中的 `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false` 表示默认不开启全局拒绝。`CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` 未设置或留空时预置 14 条特殊用途 IPv4 网段，填 `[]` 表示空列表，也可填写以逗号分隔的 CIDR 列表替换默认值。
 
+首次安装前，可在 `.env` 中配置平台 DNS 和自定义黑白名单。请按实际环境替换示例地址和网段。自定义黑名单会**替换全部 14 条默认网段**。示例先关闭黑名单，按下文步骤核对黑白名单后再开启。
+
+```dotenv
+CUBE_SANDBOX_DNS_SERVERS=10.0.0.53
+CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false
+CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16
+CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT=10.0.0.123:123:udp,10.0.0.80:443:tcp
+```
+
+`CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` 指定额外放行项，用逗号分隔，即使黑名单关闭也对**所有沙箱**生效。安装脚本将其与平台 DNS 放行项、迁移的旧运维 CIDR 合并去重。未设置或留空表示不额外放行。上例中，指定主机上的 NTP（UDP 123）、HTTPS（TCP 443）和 DNS（TCP/UDP 53）放行规则优先于 `10.0.0.0/8` 的拒绝规则。
+
+若改用安装命令指定 DNS，请从 `.env` 中省略 `CUBE_SANDBOX_DNS_SERVERS`。多个 IP 用逗号分隔：
+
+```bash
+CUBE_SANDBOX_DNS_SERVERS=183.60.83.19,183.60.82.98 bash install.sh
+```
+
+请使用沙箱可达的 DNS。安装脚本依次选用本次 `.env`、进程环境变量、升级前 Cubelet 的 `common.default_dns_servers`、安装包默认值。地址按原顺序去重；显式空值、空列表项或非法 IP 会在停服前报错。最终列表写入安装工作目录的 Cubelet YAML，同时记录到 `.one-click.env`。运行时以 YAML 为准。仅 IPv4 DNS 会自动加入全局白名单。
+
 单机升级请使用 `--mode=upgrade`。安装脚本在停止服务前调用安装包内的 `cubeopscli` 离线解析旧 `Cubelet/dynamicconf/conf.yaml`，将 `common.operator_allow_out` 的 IPv4 CIDR 原样写入 `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT`。无效 CIDR 会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
 
-旧配置和新安装包中 `common.default_dns_servers` 的每个 IPv4 地址仅添加 `:53:udp` 和 `:53:tcp` 两条规则。全新安装使用安装包内的默认 DNS。DNS 自动探测失败只告警，不阻塞安装；请核对备份并手动补齐规则。
+首次初始化时，为选定的每个 IPv4 DNS 添加 `:53:udp` 和 `:53:tcp` 两条规则。升级迁移时也保留旧 DNS 的这两条规则，不额外放行未使用的安装包默认 DNS。
 
-控制节点与计算节点分属不同物理机时，安装脚本不自动汇总计算节点的规则。请逐台核对备份和沙箱实际使用的 DNS，在控制节点手动合并。合并后的放行项对所有节点生效，不再限于原主机。数据库中已有策略时，重装或修改 `.env` 不会覆盖该策略，请用 CLI 或 CubeOps API 更新。`--allow` 和 `--deny` 分别替换对应的完整列表，需为每条要保留的规则（包括 DNS）重复指定参数。确认策略正确且各节点同步完成后再开启全局拒绝：
+控制节点与计算节点分属不同物理机时，安装脚本不自动汇总计算节点的规则。请逐台核对备份和沙箱实际使用的 DNS，在控制节点手动合并。合并后的放行项对所有节点生效，不再限于原主机。数据库中已有策略时，重装或修改 `.env` 不会覆盖该策略，请用 CLI 或 CubeOps API 更新。`--allow` 和 `--deny` 分别替换对应的完整列表，需为每条要保留的规则（包括 DNS）重复指定参数。
+
+请确认黑名单覆盖宿主机和管控服务。白名单优先于黑名单和沙箱策略，命中后直接转发，不经过 CubeEgress 的 L7 过滤、审计或凭证注入。请检查迁移的网段，仅为所有沙箱都需要访问的 DNS、NTP、软件源等通用服务保留必要的放行项。**强烈建议核对两个列表、确认各节点同步并验证必需服务可达后，设置 `deny_enabled=true` 开启黑名单保护。**
 
 ```bash
 cubeopscli cluster global-egress get
 cubeopscli cluster global-egress set --deny-enabled=true
+cubeopscli cluster global-egress get
 ```
+
+[更换平台 DNS](../../docs/zh/guide/network-policy.md#更换平台-dns) 时，先在全局白名单中同时放行新旧 DNS 的 TCP/UDP 53，再更新 `common.default_dns_servers` 并重建使用旧平台 DNS 的内存快照模板。确认旧模板和存量沙箱不再依赖旧 DNS 后，才能撤销旧地址的放行项。
 
 完整 `policy.yaml` 示例、收敛校验和回滚步骤见[平台全局出网策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。从 `master` 升级前，请核对[存量沙箱的自定义 DNS 和 HostPort 会话超时后的重连要求](../../docs/zh/guide/network-policy.md#升级兼容性)。
 

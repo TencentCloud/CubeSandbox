@@ -52,6 +52,7 @@ var globalEgressCommand = cli.Command{
 	Aliases: []string{"globalegress"},
 	Usage:   "inspect and manage the cluster-wide platform global egress policy",
 	Subcommands: []cli.Command{
+		configureDNSCommand,
 		{
 			Name:   "initial-allow-out",
 			Hidden: true,
@@ -111,16 +112,7 @@ func initialAllowOut(defaults, legacy, previous string) (string, error) {
 		if path == "" {
 			continue
 		}
-		var cfg struct {
-			Common struct {
-				Operator []string `yaml:"operator_allow_out"`
-				DNS      []string `yaml:"default_dns_servers"`
-			} `yaml:"common"`
-		}
-		data, err := os.ReadFile(path)
-		if err == nil {
-			err = yaml.Unmarshal(data, &cfg)
-		}
+		cfg, err := readCubeletPolicy(path)
 		if err != nil {
 			if path == legacy && !errors.Is(err, os.ErrNotExist) {
 				return "", fmt.Errorf("read legacy Cubelet policy %s: %w", path, err)

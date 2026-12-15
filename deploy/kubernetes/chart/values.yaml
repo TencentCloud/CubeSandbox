@@ -885,6 +885,9 @@ cubeNode:
       # null: 14 built-in special-use IPv4 CIDRs; []: no initial deny rules.
       # A non-empty list replaces the built-in CIDRs.
       initialDenyOut: null
+      # Additional grants for ALL sandboxes, merged with platform DNS and
+      # migrated operator CIDRs. Examples: "10.0.0.123:123:udp", "10.0.0.80:443:tcp".
+      initialAllowOut: []
 
   dns:
     clusterDomain: cluster.local

@@ -19,6 +19,99 @@ import (
 	"github.com/urfave/cli"
 )
 
+func TestConfigureDNSAndBootstrap(t *testing.T) {
+	const staged = `common:
+  # Platform resolvers
+  default_dns_servers:
+    - 119.29.29.29
+  # Keep searches
+  default_dns_searches: [svc.cluster.local]
+host:
+  scheduler_label: custom
+`
+	const installed = `common:
+  default_dns_servers: [10.0.0.2, " ", 10.0.0.2]
+  operator_allow_out: [10.1.0.0/16]
+`
+	for _, tc := range []struct {
+		name     string
+		upgrade  bool
+		override []string
+		want     []string
+		grants   string
+	}{
+		{"package defaults", false, nil, []string{"119.29.29.29"}, "119.29.29.29:53:tcp,119.29.29.29:53:udp"},
+		{"explicit", false, []string{" 9.9.9.9 ", "1.1.1.1", "9.9.9.9"}, []string{"9.9.9.9", "1.1.1.1"},
+			"1.1.1.1:53:tcp,1.1.1.1:53:udp,9.9.9.9:53:tcp,9.9.9.9:53:udp"},
+		{"preserve master", true, nil, []string{"10.0.0.2"}, "10.0.0.2:53:tcp,10.0.0.2:53:udp,10.1.0.0/16"},
+		{"change on upgrade", true, []string{"1.1.1.1"}, []string{"1.1.1.1"},
+			"1.1.1.1:53:tcp,1.1.1.1:53:udp,10.0.0.2:53:tcp,10.0.0.2:53:udp,10.1.0.0/16"},
+		{"IPv6 only", false, []string{"2001:db8::1"}, []string{"2001:db8::1"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			defaults := filepath.Join(dir, "new.yaml")
+			require.NoError(t, os.WriteFile(defaults, []byte(staged), 0600))
+			var legacy string
+			if tc.upgrade {
+				legacy = filepath.Join(dir, "old.yaml")
+				require.NoError(t, os.WriteFile(legacy, []byte(installed), 0600))
+			}
+			got, err := configureDNS(defaults, legacy, tc.override)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+			cfg, err := readCubeletPolicy(defaults)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.Common.DNS)
+			data, err := os.ReadFile(defaults)
+			require.NoError(t, err)
+			for _, kept := range []string{"# Platform resolvers", "# Keep searches", "svc.cluster.local", "scheduler_label: custom"} {
+				require.Contains(t, string(data), kept)
+			}
+			if tc.upgrade {
+				old, err := os.ReadFile(legacy)
+				require.NoError(t, err)
+				require.Equal(t, installed, string(old))
+			}
+			grants, err := initialAllowOut(defaults, legacy, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.grants, grants)
+		})
+	}
+}
+
+func TestConfigureDNSMissingAndEmptyLegacyList(t *testing.T) {
+	dir := t.TempDir()
+	defaults, legacy := filepath.Join(dir, "new.yaml"), filepath.Join(dir, "old.yaml")
+	require.NoError(t, os.WriteFile(defaults, []byte("common:\n  default_dns_servers: [1.1.1.1]\n"), 0600))
+	got, err := configureDNS(defaults, legacy, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"1.1.1.1"}, got)
+
+	require.NoError(t, os.WriteFile(legacy, []byte("common:\n  default_dns_servers: []\n"), 0600))
+	got, err = configureDNS(defaults, legacy, nil)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	grants, err := initialAllowOut(defaults, legacy, "")
+	require.NoError(t, err)
+	require.Empty(t, grants)
+}
+
+func TestConfigureDNSRejectsInvalidOverrideBeforeWriting(t *testing.T) {
+	defaults := filepath.Join(t.TempDir(), "new.yaml")
+	const original = "common:\n  default_dns_servers: [1.1.1.1]\n"
+	require.NoError(t, os.WriteFile(defaults, []byte(original), 0600))
+	for _, raw := range []string{"", " ", "dns.example.org", "1.1.1.1:53", "10.0.0.0/8", "1.1.1.1,,8.8.8.8", "fe80::1%eth0"} {
+		app := cli.NewApp()
+		app.Commands = []cli.Command{configureDNSCommand}
+		err := app.Run([]string{"cubeopscli", "configure-dns", "--defaults", defaults, "--servers=" + raw})
+		require.ErrorContains(t, err, "CUBE_SANDBOX_DNS_SERVERS", raw)
+	}
+	data, err := os.ReadFile(defaults)
+	require.NoError(t, err)
+	require.Equal(t, original, string(data))
+}
+
 func TestInitialAllowOut(t *testing.T) {
 	dir := t.TempDir()
 	defaults, legacy := filepath.Join(dir, "new.yaml"), filepath.Join(dir, "old.yaml")
@@ -44,9 +137,13 @@ host:
 	fresh, err := initialAllowOut(defaults, "", "")
 	require.NoError(t, err)
 	require.Equal(t, "1.1.1.1:53:tcp,1.1.1.1:53:udp", fresh)
-	upgrade, err := initialAllowOut(defaults, legacy, "192.0.2.1/32")
+	custom := "10.0.0.123:123:udp,1.1.1.1/32:53:TCP,10.0.0.80:443:tcp"
+	withCustom, err := initialAllowOut(defaults, "", custom)
 	require.NoError(t, err)
-	require.Equal(t, fresh+",10.1.0.0/16,10.2.2.2/32,10.96.0.10:53:tcp,10.96.0.10:53:udp,192.0.2.1/32", upgrade)
+	require.Equal(t, fresh+",10.0.0.123:123:udp,10.0.0.80:443:tcp", withCustom)
+	upgrade, err := initialAllowOut(defaults, legacy, custom+",10.1.0.0/16,192.0.2.1/32")
+	require.NoError(t, err)
+	require.Equal(t, withCustom+",10.1.0.0/16,10.2.2.2/32,10.96.0.10:53:tcp,10.96.0.10:53:udp,192.0.2.1/32", upgrade)
 	retry, err := initialAllowOut(defaults, legacy, upgrade)
 	require.NoError(t, err)
 	require.Equal(t, upgrade, retry)

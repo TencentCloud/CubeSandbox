@@ -924,6 +924,22 @@ apply_one_click_ops_ratio_intent() {
   return 0
 }
 
+# Capture after loading .env but before merging the old runtime. An absent
+# option inherits the installed YAML; an explicit empty value must fail.
+snapshot_one_click_dns_intent() {
+  ONE_CLICK_DNS_ARGS=()
+  if [[ -v CUBE_SANDBOX_DNS_SERVERS ]]; then
+    ONE_CLICK_DNS_ARGS=("--servers=${CUBE_SANDBOX_DNS_SERVERS}")
+  fi
+}
+
+configure_sandbox_dns() {
+  local legacy="$1" package="$2" config="Cubelet/dynamicconf/conf.yaml"
+  "${package}/CubeOps/bin/cubeopscli" cluster global-egress configure-dns \
+    --defaults "${package}/${config}" --legacy "${legacy:+${legacy}/${config}}" \
+    "${ONE_CLICK_DNS_ARGS[@]}"
+}
+
 # Use the bundled offline YAML reader before replacing the old Cubelet config.
 # A compute-only host has no CubeOps and must never publish node-local rules.
 one_click_initial_allow_out() {

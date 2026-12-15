@@ -8,12 +8,18 @@ either allowing, denying, or rewriting them on the fly.
 CubeVS checks `global_allow_out` first. Matching traffic goes directly
 to its destination without CubeEgress filtering, audit logging, or
 credential injection. Otherwise, an enabled `global_deny_out` match
-blocks traffic even if the sandbox allows it. The examples below assume
-neither global rule decides the connection and the guest can reach its
-DNS resolver. Under default deny, platform DNS normally needs global
-TCP/UDP 53 grants. Explicit custom IPv4 resolvers get sandbox exceptions
-on TCP/UDP 53, subject to [global policy](./network-policy.md).
+blocks traffic even if the sandbox allows it.
+
+If a service relies on CubeEgress to inject an `Authorization` header, keep it
+outside the global allowlist, including ranges migrated from `operator_allow_out`.
+Setting `deny_enabled=false` does not disable the allowlist.
+See [platform global egress policy](./network-policy.md#platform-global-egress-policy).
 :::
+
+The examples below assume neither global rule decides the connection and the
+guest can reach its DNS resolver. One-click and Helm automatically grant TCP/UDP
+53 for platform IPv4 resolvers at first bootstrap. Explicit custom IPv4 resolvers
+get sandbox exceptions on TCP/UDP 53, subject to global policy.
 
 The proxy gives you three primary controls, all driven by the same
 rule list attached at sandbox-creation time:

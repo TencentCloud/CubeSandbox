@@ -78,6 +78,7 @@ if [[ -f "${ENV_FILE}" ]]; then
     *) die "unsupported --mode: ${ONE_CLICK_MODE} (expected install|upgrade|auto)" ;;
   esac
 fi
+snapshot_one_click_dns_intent
 
 DEPLOY_ROLE="$(one_click_deploy_role)"
 
@@ -2399,6 +2400,11 @@ legacy_root=""
 if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
   legacy_root="${INSTALL_PREFIX}"
 fi
+CUBE_SANDBOX_DNS_SERVERS="$(configure_sandbox_dns "${legacy_root}" "${PKG_ROOT}")"
+log "sandbox DNS servers: ${CUBE_SANDBOX_DNS_SERVERS:-none}"
+if [[ -n "${legacy_root}" && ${#ONE_CLICK_DNS_ARGS[@]} -gt 0 ]]; then
+  warn "Existing global policies are not updated. Verify TCP/UDP 53 grants for both old and new DNS servers and rebuild affected memory snapshot templates."
+fi
 CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT="$(one_click_initial_allow_out "${DEPLOY_ROLE}" "${legacy_root}" "${PKG_ROOT}")"
 
 # CubeS3lvol is staged and upgraded first, in place, before anything else is
@@ -2710,6 +2716,7 @@ elif [[ -n "${ONE_CLICK_CONTROL_PLANE_IP:-}" ]]; then
 elif [[ -n "${ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR" "${ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR%%:*}:3010"
 fi
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_DNS_SERVERS" "${CUBE_SANDBOX_DNS_SERVERS}"
 if [[ -n "${CUBE_SANDBOX_NETWORK_CIDR:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_NETWORK_CIDR" "${CUBE_SANDBOX_NETWORK_CIDR}"
   if [[ -n "${CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK:-}" ]]; then

@@ -83,6 +83,23 @@ expect INITIAL_ALLOW_FOLLOW_DNS true
 render --set "${policy}.initialDenyOut={0.0.0.0/0,255.255.255.255/32}"
 expect INITIAL_DENY_OUT "0.0.0.0/0,255.255.255.255/32"
 
+# Custom grants work with both discovered and explicit DNS. Legacy grants
+# only apply on upgrade, and overlapping entries are emitted once.
+render --set-json "${policy}.initialAllowOut=[\"10.0.0.1/32:1:TCP\",\"10.0.0.2:65535:udp\",\"10.0.0.3:icmp\",\"10.1.0.0/16\"]"
+expect INITIAL_ALLOW_OUT "10.0.0.1/32:1:TCP,10.0.0.2:65535:udp,10.0.0.3:icmp,10.1.0.0/16"
+expect INITIAL_ALLOW_FOLLOW_DNS true
+
+grants=(
+  --set "${policy}.initialAllowOut={10.0.0.123:123:udp,10.96.0.10:53:tcp,10.0.0.123:123:udp,10.1.0.0/16}"
+  --set 'cubeNode.operatorAllowOut={10.1.0.0/16,10.2.2.2/32}'
+  --set 'cubeNode.dns.sandbox.nameservers={10.96.0.10}'
+)
+render "${grants[@]}"
+expect INITIAL_ALLOW_OUT "10.0.0.123:123:udp,10.96.0.10:53:tcp,10.1.0.0/16,10.96.0.10:53:udp"
+expect INITIAL_ALLOW_FOLLOW_DNS false
+render --is-upgrade "${grants[@]}"
+expect INITIAL_ALLOW_OUT "10.0.0.123:123:udp,10.96.0.10:53:tcp,10.1.0.0/16,10.2.2.2/32,10.96.0.10:53:udp"
+
 expect_invalid nameservers --is-upgrade --set 'cubeNode.dns.sandbox.nameservers={10.96.0.10,999.1.2.3}'
 expect_invalid nameservers --set 'cubeNode.dns.sandbox.nameservers={2001:db8:::1}'
 expect_invalid nameservers --set-json 'cubeNode.dns.sandbox.nameservers=[""]'
@@ -90,6 +107,16 @@ expect_invalid followNodeDns --set cubeNode.dns.sandbox.followNodeDns=invalid
 expect_invalid denyEnabled --set "${policy}.denyEnabled=invalid"
 for invalid in '[""]' '[" "]' '["10.0.0.0/33"]' '["999.0.0.0/8"]' '["10.0.0.1"]' '"10.0.0.0/8"'; do
   expect_invalid initialDenyOut --set-json "${policy}.initialDenyOut=${invalid}"
+  expect_invalid initialAllowOut --set-json "${policy}.initialAllowOut=${invalid}"
 done
+for invalid in '10.0.0.0/24:53:udp' '10.0.0.1:0:tcp' '10.0.0.1:65536:tcp' '10.0.0.1:053:udp' \
+  '10.0.0.1:53:icmp' '10.0.0.1:53' 'example.com:443:tcp' '10.0.0.1:icmp,10.0.0.2:icmp'; do
+  expect_invalid initialAllowOut --is-upgrade --set-json "${policy}.initialAllowOut=[\"${invalid}\"]"
+done
+
+# DNS counts towards CubeOps' 512-entry limit.
+many="$(printf '10.0.0.1:%d:tcp,' {1..511})"
+expect_invalid initialAllowOut --set "${policy}.initialAllowOut={${many%,}}" \
+  --set 'cubeNode.dns.sandbox.nameservers={10.96.0.10}'
 
 echo "PASS: ops globalEgressPolicy guard tests OK"

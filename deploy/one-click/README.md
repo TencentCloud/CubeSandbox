@@ -198,7 +198,7 @@ One-click does not create an extra global `configs/` layer on the target machine
 - `cubeproxy/` → `/usr/local/services/cubetoolbox/cubeproxy/`
 - `webui/` → `/usr/local/services/cubetoolbox/webui/`
 
-`Cubelet` uses the existing `dynamicconf/conf.yaml` from the repository as-is, and its embedded network runtime reads the network plugin configuration from `Cubelet/config/config.toml` directly. `cube-api` and `cubeops` read environment variables from `.one-click.env` on startup. CubeOps warehouse knobs are `CUBE_OPS_WAREHOUSE_*` (timeouts, GitHub/CNB allow-lists and tokens) plus `CUBE_OPS_S3_*`; by default the warehouse reuses the volume MinIO/S3 connection with a dedicated `cube-ops` bucket, so no extra S3 setup is needed. `CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` controls the cluster default `paused_resource_release_ratio` seeded on fresh installs (empty = auto: `1` when `ONE_CLICK_ENABLE_CUBESTOR=1` or `ONE_CLICK_ENABLE_JFS=1`, `0` otherwise; upgrades from older releases preserve `0` unless explicitly overridden in `.env` or process environment). There is no CubeOps YAML file in the one-click layout. `cube-api` listens on `0.0.0.0:3000` by default and forwards to the local `cubemaster`. MySQL/Redis are always deployed to `/usr/local/services/cubetoolbox/support` and run in Docker containers managed by dedicated systemd services on the target machine. `cube proxy` is always deployed to `/usr/local/services/cubetoolbox/cubeproxy`, built locally from the bundled build context, and managed by systemd. WebUI is deployed to `/usr/local/services/cubetoolbox/webui`, listens on `12088` by default, serves the packaged `webui/dist` directory through a standard nginx container, and proxies `/cubeapi` to CubeAPI through Docker `host-gateway` under systemd management.
+`Cubelet` reads `dynamicconf/conf.yaml` with the sandbox DNS settings selected at installation. Its embedded network runtime reads the network plugin configuration from `Cubelet/config/config.toml` directly. `cube-api` and `cubeops` read environment variables from `.one-click.env` on startup. CubeOps warehouse knobs are `CUBE_OPS_WAREHOUSE_*` (timeouts, GitHub/CNB allow-lists and tokens) plus `CUBE_OPS_S3_*`; by default the warehouse reuses the volume MinIO/S3 connection with a dedicated `cube-ops` bucket, so no extra S3 setup is needed. `CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` controls the cluster default `paused_resource_release_ratio` seeded on fresh installs (empty = auto: `1` when `ONE_CLICK_ENABLE_CUBESTOR=1` or `ONE_CLICK_ENABLE_JFS=1`, `0` otherwise; upgrades from older releases preserve `0` unless explicitly overridden in `.env` or process environment). There is no CubeOps YAML file in the one-click layout. `cube-api` listens on `0.0.0.0:3000` by default and forwards to the local `cubemaster`. MySQL/Redis are always deployed to `/usr/local/services/cubetoolbox/support` and run in Docker containers managed by dedicated systemd services on the target machine. `cube proxy` is always deployed to `/usr/local/services/cubetoolbox/cubeproxy`, built locally from the bundled build context, and managed by systemd. WebUI is deployed to `/usr/local/services/cubetoolbox/webui`, listens on `12088` by default, serves the packaged `webui/dist` directory through a standard nginx container, and proxies `/cubeapi` to CubeAPI through Docker `host-gateway` under systemd management.
 
 For COS/OBS endpoints that require virtual-hosted addressing, set
 `CUBE_S3_ADDRESSING_STYLE=virtual` in `.env`. CubeMaster and CubeTemplateCenter use
@@ -354,16 +354,46 @@ off. Leave `CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` unset or empty for the 14
 special-use IPv4 CIDRs, set it to `[]` for none, or supply a comma-separated
 replacement list.
 
+For example, add these settings to `.env` before the first install. Replace
+the sample resolver, services and networks with your own. The custom denylist
+**replaces all 14 defaults**. Leave deny rules off until you verify both lists.
+
+```dotenv
+CUBE_SANDBOX_DNS_SERVERS=10.0.0.53
+CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false
+CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16
+CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT=10.0.0.123:123:udp,10.0.0.80:443:tcp
+```
+
+`CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` adds comma-separated grants for
+**all sandboxes**, even with deny rules off. The installer merges and deduplicates
+them with platform DNS grants and migrated operator CIDRs. Leave it unset or
+empty for no extra grants. In this example, NTP (UDP 123), HTTPS (TCP 443)
+and DNS (TCP/UDP 53) on their respective hosts take precedence over the deny
+for `10.0.0.0/8`.
+
+To pass DNS on the command line instead, omit `CUBE_SANDBOX_DNS_SERVERS` from `.env`:
+
+```bash
+CUBE_SANDBOX_DNS_SERVERS=183.60.83.19,183.60.82.98 bash install.sh
+```
+
+Choose resolvers reachable from your sandboxes. The installer checks `.env`
+first, then the process environment, then the installed Cubelet's
+`common.default_dns_servers` on upgrade, then the package defaults. It removes
+duplicates in order and rejects empty entries, non-IP values and explicit
+empty settings before stopping services. It writes the list to the staged
+Cubelet YAML and records it in `.one-click.env`. The YAML remains authoritative
+at runtime. Only IPv4 resolvers receive automatic global grants.
+
 On a single host, use `--mode=upgrade` to preserve the previous configuration.
 Before replacing `Cubelet/dynamicconf/conf.yaml`, the installer saves it under
 `<install-root>/.backup/upgrade-<timestamp>/Cubelet/dynamicconf/conf.yaml`.
 Before stopping services, the installer uses the bundled `cubeopscli` offline
 to validate and copy legacy `common.operator_allow_out` IPv4 CIDRs into
 `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` and adds only `:53:udp` and `:53:tcp`
-for IPv4 `common.default_dns_servers` from the old installation and new package.
-Invalid legacy CIDRs stop the upgrade. A fresh install uses the package's DNS
-defaults. If DNS discovery fails, installation
-continues with a warning; review the backup and add missing entries manually.
+for the selected IPv4 resolvers and any previous ones during migration.
+Unused package defaults are not added. Invalid legacy CIDRs stop the upgrade.
 
 On separate control and compute hosts, no rules are collected from compute
 hosts. Review each host's backup and actual guest DNS, then merge the required
@@ -371,13 +401,27 @@ entries manually on the control host. Each grant now applies to every node,
 not just the original host. For an existing policy, use the CLI
 or CubeOps API: reinstalling or editing `.env` never changes the stored policy.
 `--allow` and `--deny` each replace a whole list; repeat the flag for every
-entry to keep, including DNS. Verify the policy and node convergence before
-enabling deny rules:
+entry to keep, including DNS.
+
+Check that the denylist covers sandbox hosts and control plane services.
+Global grants override both global denies and sandbox policy. Matching traffic
+bypasses CubeEgress L7 filtering, auditing and credential injection. Review
+migrated ranges and keep only the grants needed for shared services such as
+DNS, NTP and package repositories that every sandbox may access.
+**We strongly recommend setting `deny_enabled=true` after reviewing both lists,
+confirming node convergence and testing essential services.**
 
 ```bash
 cubeopscli cluster global-egress get
 cubeopscli cluster global-egress set --deny-enabled=true
+cubeopscli cluster global-egress get
 ```
+
+When [changing platform DNS](../../docs/guide/network-policy.md#changing-platform-dns),
+allow TCP/UDP 53 globally for both old and new resolvers before updating
+`common.default_dns_servers`. Rebuild memory snapshot templates that inherited
+the old settings. Keep both sets of grants until the old templates are out of
+use and no existing sandbox needs the old resolvers.
 
 See [global egress policy](../../docs/guide/network-policy.md#platform-global-egress-policy) for a complete `policy.yaml` example, convergence checks and rollback. Before upgrading from `master`, review [custom DNS in existing sandboxes and HostPort reconnection after idle expiry](../../docs/guide/network-policy.md#upgrade-compatibility).
 

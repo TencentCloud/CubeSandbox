@@ -62,7 +62,7 @@ CubeVS 的基础 IP 策略优先级是：
 4. **都不命中时默认允许**：除非 `allow_internet_access=false` 已经通过 `deny_out` 安装了 `0.0.0.0/0`。
 
 ::: warning 全局放行对离线沙箱同样生效
-`deny_enabled` 默认 `false`：预置的 14 个拒绝网段仅保存，不拦截流量。全局放行始终生效。例如，全局允许访问解析器的 TCP/UDP 53 后，即使 `allow_internet_access=false` 也能使用 DNS。全局 `allow_out` 允许配置 `0.0.0.0/0`，但这会放行**全部 IPv4 出网流量**，跳过沙箱拒绝、L7 过滤、审计和注入。需要隔离时请先核对[平台全局出网策略](#平台全局出网策略)。
+全局白名单始终生效，即使 `allow_internet_access=false`，沙箱仍能访问白名单中的服务，包括首次初始化时自动放行的平台 DNS。将 `0.0.0.0/0` 加入全局白名单会放行**全部 IPv4 出网流量**，跳过全局黑名单、沙箱拒绝规则和 CubeEgress 的 L7 处理。需要隔离时请先核对[平台全局出网策略](#平台全局出网策略)。
 :::
 
 ## 数量上限
@@ -844,6 +844,19 @@ sudo systemctl restart cube-sandbox-compute.target
 
 ## 平台全局出网策略
 
+全局出网策略由平台管理员统一配置，适用于所有沙箱。**全局白名单优先于已启用的全局黑名单，两者都优先于沙箱网络策略。** 命中白名单就直接转发，未命中白名单但命中已启用的黑名单就拒绝。沙箱不能改变这两种结果。只有全局策略未作判定时，才执行沙箱网络策略。
+
+- **全局黑名单（`deny_out`）** 用于保护平台网络，阻止沙箱访问宿主机、沙箱管控服务等基础设施。请核对预置的 14 个特殊用途 IPv4 网段是否覆盖实际地址，并补齐缺失的网段或单个地址（`/32`）。系统不会自动将宿主机地址加入黑名单。
+- **全局白名单（`allow_out`）** 只用于少量允许所有沙箱访问的通用服务，例如 DNS、NTP 和软件源。尽量只放行必要的 IP、端口和协议，例如 DNS 的 TCP/UDP 53 和 NTP 的 UDP 123，避免放行整个服务网段。
+
+白名单流量**不经过 CubeEgress**。即使匹配沙箱的 HTTP/HTTPS 规则，也不会执行 L7 过滤、审计或请求头及凭证注入。依赖这些能力的服务不应加入全局白名单。放行 DNS 解析器仍保留域名学习，不会自动放行解析出的业务地址。
+
+One-click 和 Helm 首次初始化全局策略时，会自动将配置或探测到的平台 IPv4 DNS 服务器加入白名单，仅放行 TCP 和 UDP 的 53 端口。探测失败时请根据告警手动补齐。后续修改 `common.default_dns_servers` 不会更新已有策略，删除的放行项也不会自动补回。切换解析器前请参阅[更换平台 DNS](#更换平台-dns)。
+
+::: warning 强烈建议核验后开启全局黑名单保护
+`deny_enabled` 默认为 `false`，此时黑名单只保存、不拦截，白名单仍然生效。请先核对两个列表，确认各节点均为 `synced`，并验证 DNS 和必需服务可达。**强烈建议随后设置 `deny_enabled=true`**，再检查各节点是否同步到新版本，并验证沙箱无法访问受保护的目标。
+:::
+
 平台管理员无需重启 Cubelet，即可通过 `cubeopscli cluster global-egress` 或 CubeOps API（`/api/v1/cluster/network/global-egress-policy`）动态调整全集群的 `global_allow_out` 与 `global_deny_out`：
 
 ```bash
@@ -918,7 +931,7 @@ cubeopscli cluster global-egress get --json | jq '.spec' > backup-spec.json
 # 3. 携带当前 revision 乐观锁下发新策略
 cubeopscli cluster global-egress set --file policy.yaml --revision 1
 
-# 4. 等待约 15s（OpsAgent 10s 拉取 + Cubelet 5s 对账）后核对各节点收敛状态
+# 4. 按实际拉取间隔核对各节点收敛状态（默认 OpsAgent 10s 拉取 + Cubelet 5s 对账）
 cubeopscli cluster global-egress get
 ```
 
@@ -937,24 +950,56 @@ cubeopscli cluster global-egress set --file backup-spec.json --revision 2
 
 回滚与正向更新走完全相同的拉取对账链路（默认 OpsAgent `10s` 拉取 + Cubelet `5s` 对账），执行后同样通过 `cubeopscli cluster global-egress get` 确认所有节点收敛到新 revision 的 `synced`。
 
+### 调整 OpsAgent 拉取间隔（可选）
+
+通常保留默认的 `10s` 即可。若要改为 15 秒，在 OpsAgent 配置文件顶层设置 `global_egress_reconcile_interval: 15s`，或设置下方的进程环境变量，然后重启 OpsAgent。有效的环境变量优先于 YAML；值必须是带单位的正时长，如 `5s` 或 `1m`。此设置不改变 Cubelet 的 5 秒检查周期。
+
+**一键部署**会重新生成 `ops-agent/conf/config.yaml`，且 OpsAgent 服务不读取 `.one-click.env`。要持久化设置，在每台运行 OpsAgent 的节点上执行 `sudo systemctl edit cube-sandbox-ops-agent.service`，在编辑器顶部添加以下 systemd 覆盖配置：
+
+```ini
+[Service]
+Environment="OPS_AGENT_GLOBAL_EGRESS_RECONCILE_INTERVAL=15s"
+```
+
+保存后重启服务并核对生效的环境变量：
+
+```bash
+sudo systemctl restart cube-sandbox-ops-agent.service
+sudo systemctl show cube-sandbox-ops-agent.service -p Environment
+```
+
 ### 首次初始化与升级
+
+**一键安装**时，在 `.env` 或安装进程环境中设置 `CUBE_SANDBOX_DNS_SERVERS`，例如 `CUBE_SANDBOX_DNS_SERVERS=183.60.83.19 bash install.sh`。多个 IP 用逗号分隔。省略该变量时，升级保留原 Cubelet DNS，全新安装使用安装包默认值。单机首次迁移会同时为新旧 IPv4 DNS 放行 TCP/UDP 53。独立计算节点的 DNS 不会自动汇总到控制面。
+
+**Helm 从 `master` 首次升级**时，建议先保留原 DNS，完成初始化后再[更换平台 DNS](#更换平台-dns)。Helm 只读取合并后的 `cubeNode.dns.sandbox.nameservers`，后传入的列表会替换旧列表。若必须同时切换，请在 `cubeNode.network.globalEgressPolicy.initialAllowOut` 中为每个旧 IPv4 DNS 显式添加 `<旧IP>:53:udp` 和 `<旧IP>:53:tcp`，并保留其他放行项。
 
 CubeOps **仅在数据库中尚无策略时**使用以下配置初始化 revision `1`。重启、Helm 升级和节点配置变更都不会覆盖已有策略；后续修改请使用 CLI 或 API。基本配置校验仍会执行，例如即使已有策略，布尔值格式错误也可能导致 CubeOps 启动失败。初始 CSV 列表仅在初始化策略时解析。
 
 - `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED`：布尔值，默认 `false`（Helm `cubeNode.network.globalEgressPolicy.denyEnabled`）。
 - `CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT`：逗号分隔的 IPv4 CIDR。空字符串或未设置使用上面的 14 个网段；字面值 `[]` 表示空列表。Helm `cubeNode.network.globalEgressPolicy.initialDenyOut` 使用 `null` 表示默认值，`[]` 表示空列表，也可传入替换列表。
-- `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT`：逗号分隔的放行项。迁移时原样保留旧版运维 CIDR，另为平台 DNS 添加 `<ip>:53:tcp` 和 `<ip>:53:udp`。升级前请检查过宽的网段，特别是 `/0`。
+- `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT`：对所有沙箱生效的额外放行项。一键安装用逗号分隔，例如 `10.0.0.123:123:udp,10.0.0.80:443:tcp`。Helm 使用 `cubeNode.network.globalEgressPolicy.initialAllowOut`，每个列表项填写一条规则。省略环境变量或在 Helm 中设置 `[]` 表示不额外放行。初始化时与平台 DNS（TCP/UDP 53）及迁移的旧运维 CIDR 合并去重，512 条上限包含这些自动放行项。升级前请检查过宽的网段，特别是 `/0`。
 - `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS`：为 `true` 时，CubeOps 从自身 Pod 的解析器配置中获取备用 DNS 放行项。Helm 优先使用 `cubeNode.dns.sandbox.nameservers`，列表为空时才看 `followNodeDns`。若发现失败，请检查警告，通过 CLI 手工补充沙箱实际使用的 DNS，并保留原有放行项。
+
+### 更换平台 DNS
+
+**使用旧平台 DNS 构建的内存快照模板需要重建。** 从旧快照恢复时，沙箱会沿用快照中的 `/etc/resolv.conf`。即使 Cubelet 已加载新的默认 DNS，用旧模板新建沙箱仍会使用旧地址。修改全局白名单只改变访问权限，不会改写沙箱的 DNS 配置。
+
+1. **先同时放行新旧 DNS。** 用 `cubeopscli cluster global-egress get` 核对当前策略，在全局 `allow_out` 中为新旧每个 IPv4 解析器保留 `<ip>:53:udp` 和 `<ip>:53:tcp`。`set --allow` 会替换整张白名单，提交时也要保留其他放行项。等所有节点显示 `synced` 后再切换。
+2. **更新默认 DNS 并重建模板。** 修改各计算节点的 `common.default_dns_servers`，或更新 Helm 的 `cubeNode.dns.sandbox.nameservers`。确认新配置生效后，重建依赖旧平台 DNS 的内存快照模板。要继续继承平台 DNS，构建时不要指定 `--dns`。
+3. **验证并切换业务。** 用新模板创建沙箱，检查 `/etc/resolv.conf` 并实际解析业务域名。验证通过后，将业务切换到新模板，逐步替换仍使用旧 DNS 的沙箱。
+4. **最后撤销旧 DNS 放行项。** 过渡期间保持新旧 DNS 服务可用并保留两组白名单。确认不再使用旧模板，且运行中或暂停后可能恢复的沙箱均不再依赖旧 DNS，再移除旧地址的两条放行项，复核节点同步状态和域名解析。
 
 ### 从 `master` 滚动升级检查清单
 
-1. **核对初始放行项。** 备份旧运维列表和沙箱实际使用的解析器配置。自动导入仅覆盖**复用原 release 配置**（`cubeNode.operatorAllowOut` 和 DNS 设置）的 Helm 升级及单机一键升级。控制面和计算面分离时，请在控制机上手工汇总各节点的 `common.operator_allow_out` 和 `common.default_dns_servers`，为新旧解析器都添加 UDP 和 TCP 53 放行项。保持 `deny_enabled=false`；全局放行在已升级节点上立即生效。
+1. **核对初始放行项。** 备份旧运维列表和沙箱实际使用的解析器配置。Helm 升级时复用原 release 的 `cubeNode.operatorAllowOut`，并按[首次初始化与升级](#首次初始化与升级)核对新旧 DNS。控制面和计算面分离时，请在控制机上手工汇总各节点的 `common.operator_allow_out` 和 `common.default_dns_servers`，为新旧解析器都添加 UDP 和 TCP 53 放行项。保持 `deny_enabled=false`；全局放行在已升级节点上立即生效。
 2. **先升级 CubeOps。** 若设置了 `CUBE_AUTO_MIGRATION=false`，请由有权限的账号在**启动首个新版 CubeOps 实例前**手工应用待执行的 CubeDB 迁移，包括对应数据库的 `pkgs/cubedb/migrate/migrations/{mysql,postgres}/20261212150000_create_global_egress_policy.sql` 中的 `Up` DDL。CubeOps 启动时依赖 `t_cube_cluster_global_egress_policy` 表。所有副本升级完成后，用 `cubeopscli cluster global-egress get` 核对已存策略，缺失的放行项通过 `set` 补齐。
 3. **分批升级 OpsAgent 和 Cubelet。** 尽量先让新版 OpsAgent 写入 `dynamicconf/global-egress.json`，再重启 Cubelet。旧版 Cubelet 仍使用旧策略，不执行全局规则，可能显示为 `unknown`。新版 Cubelet 不再合并运维列表，也不自动添加节点本地网段。存量沙箱的残留条目需单独核查。
 4. **检查重启恢复和就绪状态。** Cubelet 重启时可应用有效缓存，即使版本落后。若缓存缺失或无效，存量沙箱恢复和心跳不受阻，但节点 Ready 和新沙箱网络创建要等到首次成功应用策略。若首次成功后文件丢失或损坏，Cubelet 保留已生效的 map 并上报错误，不撤销就绪状态。确认 OpsAgent 已恢复文件且 Cubelet 已同步。
-5. **核验后再开启全局拒绝。** 通过 `cubeopscli node list --json` 确认所有预期节点均为 `ReportedReady=true` 和 `Healthy=true`，再用 `cubeopscli cluster global-egress get` 确认各节点已在当前 revision 上达到 `synced`。先处理缺失、`unknown` 或 `drifted` 的节点，测试 DNS 和必需服务，再按需执行 `cubeopscli cluster global-egress set --deny-enabled=true --revision <current>`，并在新 revision 上重复核验。
+5. **核验后开启全局黑名单保护。** 通过 `cubeopscli node list --json` 确认所有预期节点均为 `ReportedReady=true` 和 `Healthy=true`，再用 `cubeopscli cluster global-egress get` 确认各节点已在当前 revision 上达到 `synced`。先处理缺失、`unknown` 或 `drifted` 的节点，测试 DNS 和必需服务，再执行 `cubeopscli cluster global-egress set --deny-enabled=true --revision <current>`，并在新 revision 上重复核验。
 
 ### 升级兼容性
 
+- **旧运维白名单与 L7 规则**：`master` 将 `operator_allow_out` 合并到沙箱放行列表，更精确的 L7 规则仍可将流量送入 CubeEgress。迁移到全局白名单后，匹配的流量直接转发，即使 `deny_enabled=false` 也一样。升级前请检查旧网段是否覆盖依赖 CubeEgress 的业务，收窄放行范围，避免中断凭证注入或审计。
 - **存量沙箱的自定义 DNS**：升级恢复时会原样回放已保存的网络策略。`master` 没有区分自定义 DNS 和平台默认 DNS，因此从第一次替换策略开始，Cubelet 不会自动补回旧的 DNS 放行项。若仍需访问未获全局放行的自定义解析器，请在每次替换时将 `<ip>:53:udp` 和 `<ip>:53:tcp` 一并写入沙箱 `allow_out`，或使用原自定义 DNS 配置重建沙箱。沙箱放行项仍受全局拒绝约束。
 - **HostPort 长连接**：`master` 可以在收到后续流量时重建已超时回收的端口映射会话。新版要求客户端重新建立 TCP 连接，即使全局黑白名单均为空也一样。需要长时间保持空闲连接时，请将 TCP keepalive 的首次探测时间和探测间隔设为小于 3 小时，并确保客户端能够断线重连。

@@ -62,7 +62,7 @@ CubeVS evaluates the base IP policy in this order:
 4. **Default allow if neither matches**: unless `allow_internet_access=false` installed `0.0.0.0/0` in `deny_out`.
 
 ::: warning Global grants apply even to offline sandboxes
-`deny_enabled` defaults to `false`: the 14 default deny ranges are stored but inactive. Global allows are always active. For example, a global grant for a resolver on TCP/UDP 53 permits DNS even with `allow_internet_access=false`. A global `0.0.0.0/0` is valid but allows **all IPv4 egress**, bypassing sandbox denials, L7 filtering, audit and injection. Review the [platform policy](#platform-global-egress-policy) before relying on isolation.
+The global allowlist is always active. Even with `allow_internet_access=false`, a sandbox can reach globally allowed services, including platform DNS resolvers added at bootstrap. Adding `0.0.0.0/0` to the global allowlist permits **all IPv4 egress**, bypassing global denies, sandbox denials and CubeEgress L7 processing. Review the [platform policy](#platform-global-egress-policy) before relying on isolation.
 :::
 
 ## Entry limits
@@ -844,6 +844,19 @@ sudo systemctl restart cube-sandbox-compute.target
 
 ## Platform global egress policy
 
+The platform policy applies to every sandbox. **The global allowlist takes precedence over the enabled global denylist, and both take precedence over sandbox network policy.** CubeVS forwards allowlisted traffic directly. Otherwise, it blocks traffic that matches an enabled global deny. A sandbox cannot override either decision. Only traffic that neither list decides reaches sandbox policy.
+
+- **Global denylist (`deny_out`):** Protect platform infrastructure, including sandbox hosts and control plane services, from sandbox access. Check whether the 14 default special-use IPv4 ranges cover your actual infrastructure. Add missing ranges or individual addresses (`/32`). Host addresses are not added automatically.
+- **Global allowlist (`allow_out`):** Reserve this for the few shared services that every sandbox may access, such as DNS, NTP and package repositories. Grant only the necessary IP addresses, ports and protocols, such as TCP/UDP 53 for DNS and UDP 123 for NTP, rather than an entire service subnet.
+
+Allowlisted traffic **bypasses CubeEgress**. Even if a sandbox HTTP/HTTPS rule matches, CubeEgress does not filter or audit the request, inject headers or supply credentials. Keep services that depend on these features off the global allowlist. A resolver grant preserves DNS learning but does not itself grant access to the addresses returned by DNS.
+
+When one-click or Helm initializes the global policy for the first time, it automatically adds configured or discovered platform IPv4 DNS resolvers to the allowlist on TCP and UDP port 53 only. If discovery fails, follow the warning and add missing grants manually. Later changes to `common.default_dns_servers` do not update the stored policy, and removed grants are not restored automatically. Before switching resolvers, see [Changing platform DNS](#changing-platform-dns).
+
+::: warning Enable global deny protection after verification
+`deny_enabled` defaults to `false`: the denylist is stored but not enforced, while the allowlist remains active. Review both lists, confirm that all nodes report `synced` and test DNS and essential services. **We strongly recommend setting `deny_enabled=true` once these checks pass.** Verify that all nodes have applied the new revision and that sandboxes cannot reach protected destinations.
+:::
+
 Platform operators can manage the cluster-wide `global_allow_out` and `global_deny_out` policy live — without restarting Cubelet — using `cubeopscli cluster global-egress` or the CubeOps API (`/api/v1/cluster/network/global-egress-policy`):
 
 ```bash
@@ -918,7 +931,7 @@ cubeopscli cluster global-egress get --json | jq '.spec' > backup-spec.json
 # 3. Apply a new spec with optimistic concurrency (--revision must match current revision)
 cubeopscli cluster global-egress set --file policy.yaml --revision 1
 
-# 4. Verify node convergence (~10s OpsAgent pull + ~5s Cubelet reconcile)
+# 4. Verify convergence using your configured intervals (defaults: 10s OpsAgent pull + 5s Cubelet check)
 cubeopscli cluster global-egress get
 ```
 
@@ -937,24 +950,56 @@ cubeopscli cluster global-egress set --file backup-spec.json --revision 2
 
 Rollback uses the same pull-and-reconcile pipeline as forward updates (default `10s` OpsAgent pull + `5s` Cubelet reconcile); verify that all nodes reach `synced` at the new revision.
 
+### Adjusting the OpsAgent polling interval (optional)
+
+The `10s` default works for most deployments. To poll every 15 seconds, set `global_egress_reconcile_interval: 15s` at the top level of the OpsAgent YAML file or set the process environment variable below, then restart OpsAgent. A valid environment value takes precedence over YAML. Use a positive duration with a unit, such as `5s` or `1m`. This does not change Cubelet's 5-second check interval.
+
+**One-click deployments** regenerate `ops-agent/conf/config.yaml`, and the OpsAgent service does not read `.one-click.env`. To persist the setting, run `sudo systemctl edit cube-sandbox-ops-agent.service` on each host running OpsAgent. Add this systemd drop-in at the top of the editor:
+
+```ini
+[Service]
+Environment="OPS_AGENT_GLOBAL_EGRESS_RECONCILE_INTERVAL=15s"
+```
+
+Save the file, restart the service and verify its environment:
+
+```bash
+sudo systemctl restart cube-sandbox-ops-agent.service
+sudo systemctl show cube-sandbox-ops-agent.service -p Environment
+```
+
 ### First bootstrap and upgrades
+
+For **one-click installs**, set `CUBE_SANDBOX_DNS_SERVERS` in `.env` or the installer environment (for example, `CUBE_SANDBOX_DNS_SERVERS=183.60.83.19 bash install.sh`). Use comma-separated IP addresses. Omit the variable to preserve the installed Cubelet DNS on upgrade or use the package defaults on a fresh install. The first migration on a single host grants TCP/UDP 53 for both old and new IPv4 resolvers. The control plane does not collect DNS settings from separate compute nodes.
+
+For **the first Helm upgrade from `master`**, keep DNS unchanged during bootstrap if possible, then follow [changing platform DNS](#changing-platform-dns). Helm sees only the final `cubeNode.dns.sandbox.nameservers` list. A later list replaces the previous one. If you must switch at bootstrap, add `<old-ip>:53:udp` and `<old-ip>:53:tcp` for each old IPv4 resolver to `cubeNode.network.globalEgressPolicy.initialAllowOut`, keeping any other grants.
 
 CubeOps uses these inputs to seed revision `1` **only when there is no policy in the database**. Restarts, Helm upgrades and node configuration changes never overwrite the stored policy; use the CLI or API to change it. Basic configuration validation still runs: for example, an invalid boolean can prevent CubeOps from starting even with an existing policy. CubeOps parses the initial CSV lists only when seeding.
 
 - `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED`: boolean, default `false` (Helm `cubeNode.network.globalEgressPolicy.denyEnabled`).
 - `CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT`: comma-separated IPv4 CIDRs. Empty or unset selects the 14 ranges above; literal `[]` selects none. Helm `cubeNode.network.globalEgressPolicy.initialDenyOut` uses `null` for defaults, `[]` for none or a replacement list.
-- `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT`: comma-separated grants. Migration copies legacy operator CIDRs verbatim and adds `<ip>:53:tcp` and `<ip>:53:udp` for platform DNS. Review broad CIDRs, especially `/0`, before upgrading.
+- `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT`: extra grants for all sandboxes, comma-separated in one-click (for example, `10.0.0.123:123:udp,10.0.0.80:443:tcp`). In Helm, use `cubeNode.network.globalEgressPolicy.initialAllowOut` with one grant per list item. Omit the variable or use `[]` in Helm for no extra grants. Bootstrap merges and deduplicates these grants with platform DNS (TCP/UDP 53) and migrated operator CIDRs. The 512-entry limit includes these automatic grants. Review broad CIDRs, especially `/0`, before upgrading.
 - `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS`: when true, CubeOps uses its Pod resolver configuration as a fallback for DNS grants. Helm uses `cubeNode.dns.sandbox.nameservers` first, then `followNodeDns` when the list is empty. If discovery fails, check the warning and add the actual sandbox resolvers manually via the CLI, preserving existing grants.
+
+### Changing platform DNS
+
+**Rebuild memory snapshot templates that inherited the old platform DNS settings.** Restoring a snapshot preserves its `/etc/resolv.conf`. Even after Cubelet loads the new defaults, new sandboxes created from an old template still use the old resolvers. The global allowlist controls access; it does not change the guest's DNS configuration.
+
+1. **Allow both old and new resolvers first.** Check `cubeopscli cluster global-egress get`. Include `<ip>:53:udp` and `<ip>:53:tcp` in the global `allow_out` for each old and new IPv4 resolver. `set --allow` replaces the entire list, so include all other grants you want to keep. Wait for all nodes to report `synced` before switching.
+2. **Update the defaults and rebuild templates.** Change `common.default_dns_servers` on each compute node or update `cubeNode.dns.sandbox.nameservers` in Helm. Once the new settings take effect, rebuild affected memory snapshot templates. Omit `--dns` to continue inheriting platform DNS.
+3. **Verify and migrate workloads.** Create a sandbox from the new template, inspect `/etc/resolv.conf` and resolve a hostname used by the workload. Once verified, switch workloads to the new template and replace sandboxes still using the old resolvers.
+4. **Remove old grants last.** Keep both sets of resolvers available and allowlisted throughout the transition. Once the old templates are out of use and no running or paused sandbox needs the old resolvers, remove both grants for each retired address. Verify node convergence and DNS resolution again.
 
 ### Rolling upgrade checklist from `master`
 
-1. **Review the initial grants.** Back up the old operator lists and actual sandbox resolvers. Automatic import covers Helm upgrades **reusing the previous release values** (`cubeNode.operatorAllowOut` and DNS settings) and single-host one-click upgrades. On separate control and compute hosts, manually combine each host's `common.operator_allow_out` and `common.default_dns_servers` into the initial grants on the control host. Include both DNS protocols for old and new resolvers. Keep `deny_enabled=false`; grants take effect immediately on upgraded nodes.
+1. **Review the initial grants.** Back up the old operator lists and actual sandbox resolvers. For Helm upgrades, reuse the previous release's `cubeNode.operatorAllowOut` and check both old and new resolvers as described in [first bootstrap and upgrades](#first-bootstrap-and-upgrades). On separate control and compute hosts, manually combine each host's `common.operator_allow_out` and `common.default_dns_servers` into the initial grants on the control host. Include both DNS protocols for old and new resolvers. Keep `deny_enabled=false`; grants take effect immediately on upgraded nodes.
 2. **Upgrade CubeOps first.** With `CUBE_AUTO_MIGRATION=false`, have a privileged account apply the pending CubeDB migrations **before starting the first upgraded CubeOps replica**, including the `Up` DDL in `pkgs/cubedb/migrate/migrations/{mysql,postgres}/20261212150000_create_global_egress_policy.sql` for your database. CubeOps needs `t_cube_cluster_global_egress_policy` at startup. Finish rolling all replicas, then use `cubeopscli cluster global-egress get` to verify the stored policy and correct missing grants via `set`.
 3. **Roll OpsAgent and Cubelet in batches.** Where possible, let the upgraded OpsAgent populate `dynamicconf/global-egress.json` before restarting Cubelet. Old Cubelets still use legacy policy, do not enforce global rules and can appear as `unknown`. Upgraded Cubelets no longer merge operator lists or add node-local ranges. Review residual entries in existing sandboxes separately.
 4. **Check recovery and readiness.** On restart, Cubelet can apply a valid cached revision even if stale. Without a usable cache, recovery and heartbeats continue, but Ready and new sandbox networking wait for the first successful apply. If the file is lost or corrupted **after** that, Cubelet keeps the last applied maps and reports an error without clearing readiness. Check that OpsAgent restores the file and Cubelet catches up.
-5. **Verify before enabling denies.** Check `cubeopscli node list --json` for `ReportedReady=true` and `Healthy=true` and `cubeopscli cluster global-egress get` for `synced` at the current revision on every expected node. Resolve missing, `unknown` or `drifted` nodes and test DNS and required services. Only then, if needed, run `cubeopscli cluster global-egress set --deny-enabled=true --revision <current>` and repeat the checks at the new revision.
+5. **Enable global deny protection after verification.** Check `cubeopscli node list --json` for `ReportedReady=true` and `Healthy=true` and `cubeopscli cluster global-egress get` for `synced` at the current revision on every expected node. Resolve missing, `unknown` or `drifted` nodes and test DNS and required services. Then run `cubeopscli cluster global-egress set --deny-enabled=true --revision <current>` and repeat the checks at the new revision.
 
 ### Upgrade compatibility
 
+- **Legacy operator grants and L7 rules:** On `master`, `operator_allow_out` entries were merged into sandbox allowlists, so more specific L7 rules could still route traffic through CubeEgress. After migration to the global allowlist, matching traffic goes directly to its destination even with `deny_enabled=false`. Before upgrading, narrow any legacy grants that cover services relying on CubeEgress to avoid losing credential injection or auditing.
 - **Custom DNS in existing sandboxes:** Cubelet restores the saved network policy unchanged. Because `master` did not distinguish custom resolvers from platform defaults, Cubelet does not add the old DNS grants back when you first replace the policy or on subsequent replacements. If a custom resolver lacks a global grant, include `<ip>:53:udp` and `<ip>:53:tcp` in the sandbox `allow_out` on every replacement, or recreate the sandbox with its original custom DNS settings. Global denies still apply to sandbox grants.
 - **Long-lived HostPort connections:** On `master`, later traffic could rebuild a port-mapping session after idle expiry. The client must now open a new TCP connection, even with both global lists empty. For long idle periods, set the TCP keepalive idle time and probe interval below three hours and make sure the client can reconnect.
