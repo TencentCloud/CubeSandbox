@@ -296,9 +296,9 @@ func FinishResume(ctx context.Context, id, snap, marker string) error {
 }
 
 // Complete marks the pause snapshot READY and records the node + plugin volumes.
-// S3 requires export_uuids; JFS tracks writeback readiness without UUIDs
-// because its namespace is shared. CubeMaster does not query Cubelet here.
-func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instanceType string, pluginVolumeIDs []string, exportUUIDs string) error {
+// JFS and cubestor track writeback readiness without UUIDs because their
+// namespace is shared. CubeMaster does not query Cubelet here.
+func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instanceType string, pluginVolumeIDs []string) error {
 	client := getDB()
 	if client == nil {
 		return ErrNotReady
@@ -328,16 +328,8 @@ func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instan
 		return err
 	}
 	if constants.IsRemoteTrackedBackend(existing.Backend) {
-		if constants.IsJFSBackend(existing.Backend) || constants.IsCubestorBackend(existing.Backend) {
-			updates["export_uuids"] = ""
-			updates["remote_status"] = constants.RemoteStatusInProgress
-		} else if raw := strings.TrimSpace(exportUUIDs); raw != "" {
-			updates["export_uuids"] = raw
-			updates["remote_status"] = constants.RemoteStatusInProgress
-		} else {
-			updates["export_uuids"] = ""
-			updates["remote_status"] = constants.RemoteStatusFailed
-		}
+		updates["export_uuids"] = ""
+		updates["remote_status"] = constants.RemoteStatusInProgress
 	}
 	res := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
 		Where("snapshot_id = ? AND sandbox_id = ? AND status IN ?", snapshotID, sandboxID, []string{statusCreating, statusFailed, statusReady}).

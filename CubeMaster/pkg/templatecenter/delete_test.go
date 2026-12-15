@@ -541,11 +541,17 @@ func TestCleanupTemplateReplicasWithLocatorsForwardsPinnedBackend(t *testing.T) 
 		}, nil
 	}
 
-	if err := cleanupTemplateReplicasWithLocators(context.Background(), "tpl-s3", []templateCleanupLocator{{NodeIP: "10.0.0.8"}}, "s3"); err != nil {
+	if err := cleanupTemplateReplicasWithLocators(context.Background(), "tpl-jfs", []templateCleanupLocator{{NodeIP: "10.0.0.8"}}, "jfs"); err != nil {
 		t.Fatalf("cleanup: %v", err)
 	}
-	if gotBackend != "s3" {
-		t.Fatalf("cleanup backend=%q, want s3", gotBackend)
+	if gotBackend != "jfs" {
+		t.Fatalf("cleanup backend=%q, want jfs", gotBackend)
+	}
+	if err := cleanupTemplateReplicasWithLocators(context.Background(), "tpl-s3", []templateCleanupLocator{{NodeIP: "10.0.0.8"}}, "s3"); err != nil {
+		t.Fatalf("removed s3 cleanup: %v", err)
+	}
+	if gotBackend != "" {
+		t.Fatalf("removed s3 backend must stay empty on cleanup, got %q", gotBackend)
 	}
 	if err := cleanupTemplateReplicasWithLocators(context.Background(), "tpl-legacy", []templateCleanupLocator{{NodeIP: "10.0.0.8"}}, "cubecow"); err != nil {
 		t.Fatalf("legacy cleanup: %v", err)

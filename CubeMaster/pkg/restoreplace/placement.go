@@ -113,8 +113,8 @@ func CrossNodeBlockedReason(in Input) string {
 	return ""
 }
 
-// CanCrossNode is §3.1 steps 1–3: only s3 / jfs snapshots whose sync
-// finished (remote_status=ready) may leave the origin.
+// CanCrossNode is §3.1 steps 1–3: only jfs / cubestor snapshots whose
+// sync finished (remote_status=ready) may leave the origin.
 func CanCrossNode(backend, remoteStatus string) bool {
 	if !constants.IsRemoteTrackedBackend(backend) {
 		return false

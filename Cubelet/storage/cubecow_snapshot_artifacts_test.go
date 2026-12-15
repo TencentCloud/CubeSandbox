@@ -18,9 +18,8 @@ func useTestCowStorage(t *testing.T, engine *fakeCowEngine) {
 	t.Helper()
 	previousLocalStorage := localStorage
 	localStorage = &local{
-		config:       &Config{StorageBackend: "cubecow"},
-		cowManager:   &XfsCow{engine: engine},
-		s3CowManager: &S3Cow{engine: engine},
+		config:     &Config{StorageBackend: "cubecow"},
+		cowManager: &XfsCow{engine: engine},
 	}
 	t.Cleanup(func() {
 		localStorage = previousLocalStorage
@@ -54,10 +53,9 @@ func TestCleanupObjectsStopsWhenRootfsSurvives(t *testing.T) {
 
 	// Memory listed first on purpose: the sweep must reorder, not trust the
 	// caller, or a rootfs that refused to go still loses its package.
-	err := CleanupObjectsFor(context.Background(), "s3", []CowObjectRef{
+	err := CleanupObjectsFor(context.Background(), "xfs", []CowObjectRef{
 		{Name: "tpl-2-memory", Kind: CowKindVolume, Role: "memory"},
 		{Name: "tpl-2-rootfs", Kind: CowKindSnapshot, Role: "rootfs"},
-		{Name: "s3-meta-tpl-2-snap", Kind: CowKindSnapshot, Role: "metadata"},
 	})
 	require.Error(t, err)
 	assert.Equal(t, []string{"tpl-2-rootfs"}, engine.deletedSnapshots)
@@ -67,17 +65,16 @@ func TestCleanupObjectsStopsWhenRootfsSurvives(t *testing.T) {
 func TestCleanupObjectsKeepsPackageOnUnacceptedBusySnapshot(t *testing.T) {
 	engine := &fakeCowEngine{
 		deleteErrByName: map[string]error{
-			"tpl-3-rootfs": s3BusyDeleteError(),
+			"tpl-3-rootfs": busyDeleteError(),
 		},
 	}
 	useTestCowStorage(t, engine)
 
 	// Only a successful deferred response proves that the backend accepted
 	// cleanup. A plain busy error must preserve the package for retry.
-	err := CleanupObjectsFor(context.Background(), "s3", []CowObjectRef{
+	err := CleanupObjectsFor(context.Background(), "xfs", []CowObjectRef{
 		{Name: "tpl-3-memory", Kind: CowKindVolume, Role: "memory"},
 		{Name: "tpl-3-rootfs", Kind: CowKindSnapshot, Role: "rootfs"},
-		{Name: "s3-meta-tpl-3-snap", Kind: CowKindSnapshot, Role: "metadata"},
 	})
 	require.Error(t, err)
 	assert.Empty(t, engine.deletedVolumes)
@@ -87,13 +84,13 @@ func TestCleanupObjectsKeepsPackageOnUnacceptedBusySnapshot(t *testing.T) {
 func TestCleanupObjectsKeepsPackageOnBusyRootfsVolume(t *testing.T) {
 	engine := &fakeCowEngine{
 		deleteErrByName: map[string]error{
-			"sb-4-rootfs-gen0": s3BusyDeleteError(),
+			"sb-4-rootfs-gen0": busyDeleteError(),
 		},
 	}
 	useTestCowStorage(t, engine)
 
 	// A volume error is not an accepted deferred delete either.
-	err := CleanupObjectsFor(context.Background(), "s3", []CowObjectRef{
+	err := CleanupObjectsFor(context.Background(), "xfs", []CowObjectRef{
 		{Name: "sb-4-rootfs-gen0", Kind: CowKindVolume, Role: "rootfs"},
 		{Name: "sb-4-memory", Kind: CowKindVolume, Role: "memory"},
 	})
@@ -102,11 +99,11 @@ func TestCleanupObjectsKeepsPackageOnBusyRootfsVolume(t *testing.T) {
 	assert.NotContains(t, engine.deletedVolumes, "sb-4-memory")
 }
 
-func s3BusyDeleteError() error {
+func busyDeleteError() error {
 	return &cubecow.CowError{
 		Code:    cubecow.SemPreconditionFailed,
 		RawRC:   int32(cubecow.SemPreconditionFailed),
-		Message: "precondition failed: s3lvol rpc: Device or resource busy",
+		Message: "precondition failed: Device or resource busy",
 	}
 }
 
@@ -118,28 +115,13 @@ func TestCleanupObjectsDeactivatesActivatedMemorySnap(t *testing.T) {
 	}
 	useTestCowStorage(t, engine)
 
-	err := CleanupObjectsFor(context.Background(), "s3", []CowObjectRef{
+	err := CleanupObjectsFor(context.Background(), "xfs", []CowObjectRef{
 		{Name: "tpl-x-memory-snap", Role: "memory"},
 	})
 	require.NoError(t, err)
 	require.Contains(t, engine.deactivatedVolumes, "tpl-x-memory-snap")
 	require.Contains(t, engine.deletedSnapshots, "tpl-x-memory-snap")
 	require.Empty(t, engine.volumeInfos["tpl-x-memory-snap"].DevicePath)
-}
-
-func TestAppendS3SealedPackageCleanupRefsAddsMemorySnap(t *testing.T) {
-	refs := AppendS3SealedPackageCleanupRefs("tpl-abc", []CowObjectRef{
-		{Name: "custom-rootfs", Kind: CowKindSnapshot, Role: "rootfs"},
-		{Name: "custom-mem", Kind: CowKindVolume, Role: "memory"},
-	})
-	names := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		names = append(names, ref.Name)
-	}
-	assert.Contains(t, names, "custom-rootfs")
-	assert.Contains(t, names, "custom-mem")
-	assert.Contains(t, names, "tpl-tpl-abc-memory-snap")
-	assert.Contains(t, names, "s3-meta-tpl-abc-snap")
 }
 
 func TestInspectObjectsReportsExistingAndMissing(t *testing.T) {

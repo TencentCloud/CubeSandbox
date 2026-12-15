@@ -208,61 +208,10 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			} else if err := storage.EnsureShimSpecDirLink(paths.Base, paths.ResDir); err != nil {
 				return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
 			}
-			if flowOpts.IsPauseResume() {
-				// Same-node S3: clone package metadata onto s3-meta-<sandbox>
-				// under the sandbox home so CleanupTemplate can drop the pause
-				// package. XFS still reads the package directory in place;
-				// Master deletes that package after Create returns.
-				childID := strings.TrimSpace(flowOpts.GetSandboxID())
-				if childID == "" && flowOpts.ReqInfo != nil {
-					childID = strings.TrimSpace(flowOpts.ReqInfo.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID])
-				}
-				if childID == "" {
-					return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, "pause resume requires sandbox id to clone metadata off the package")
-				}
-				metaMount := filepath.Join(paths.Base, storage.SnapshotMetadataDir)
-				if isS3CatalogCreateBackend(backend) {
-					sandboxHome := storage.SnapshotHome(backend, storage.SnapshotKindNormal, childID)
-					metaMount = filepath.Join(sandboxHome, storage.SnapshotMetadataDir)
-				}
-				mounted, err := mountRestoreMetadata(ctx, flowOpts, backend, templateID, metaMount)
-				if err != nil {
-					return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
-				}
-				snapBasePath, snapSpecPath = restorePathsFromMetadataMount(mounted, paths)
-				if isS3CatalogCreateBackend(backend) && snapBasePath != paths.Base {
-					if err := storage.EnsureShimSpecDirLink(snapBasePath, paths.ResDir); err != nil {
-						return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
-					}
-				}
-			} else {
-				// Create from template／snapshot: private metadata volume
-				// mounted under the sandbox-owned package path — never on
-				// the parent template metadata/ mount.
-				childID := strings.TrimSpace(flowOpts.GetSandboxID())
-				if childID == "" {
-					childID = templateID
-				}
-				snapBasePath = paths.Base
-				snapSpecPath = paths.Spec
-				if isS3CatalogCreateBackend(backend) {
-					sandboxHome := storage.SnapshotHome(backend, storage.SnapshotKindNormal, childID)
-					metaMount := filepath.Join(sandboxHome, storage.SnapshotMetadataDir)
-					mounted, err := mountRestoreMetadata(ctx, flowOpts, backend, templateID, metaMount)
-					if err != nil {
-						return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
-					}
-					snapBasePath, snapSpecPath = restorePathsFromMetadataMount(mounted, paths)
-					if err := storage.EnsureShimSpecDirLink(snapBasePath, paths.ResDir); err != nil {
-						return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
-					}
-				} else {
-					metaMount := filepath.Join(paths.Base, storage.SnapshotMetadataDir)
-					if err := storage.CloneS3MetadataFromParent(ctx, backend, templateID, childID, metaMount); err != nil {
-						return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
-					}
-				}
-			}
+			// Reads the package directory in place; Master deletes a pause
+			// package after Create returns.
+			snapBasePath = paths.Base
+			snapSpecPath = paths.Spec
 
 			kernelPath, imagePath, err := e.resolveSnapshotRuntimeArtifacts(snapSpecPath, flowOpts.LocalRunTemplate)
 			if err != nil {
@@ -652,12 +601,6 @@ func snapshotRestoreRawPath(ctx context.Context, flowOpts *workflow.CreateContex
 	if flowOpts == nil || !flowOpts.IsPauseResume() {
 		return raw
 	}
-	// Cross-node there is no package to look up, and the run template was
-	// recovered from the sandbox's own imported metadata, so raw already
-	// points at it.
-	if storage.CrossNodeSandboxImport(flowOpts.ReqInfo.GetAnnotations()) != nil {
-		return raw
-	}
 	snapID, ok := flowOpts.GetSnapshotTemplateID()
 	if !ok {
 		return raw
@@ -694,65 +637,9 @@ func restoreStorageBackend(flowOpts *workflow.CreateContext) string {
 	return b
 }
 
-func isS3CatalogCreateBackend(backend string) bool {
-	normalized, err := cow.NormalizeBackend(backend)
-	return err == nil && normalized == cow.BackendS3
-}
-
-// restorePathsFromMetadataMount turns the directory mountRestoreMetadata
-// returned (the metadata mount) into the snapshot home + spec paths the
-// hypervisor annotations use. Cross-node that directory is the sandbox's
-// imported copy, not the template package.
-func restorePathsFromMetadataMount(mounted string, paths *snapshotPaths) (base, spec string) {
-	if paths == nil {
-		return "", ""
-	}
-	mounted = strings.TrimSpace(mounted)
-	if mounted == "" {
-		return paths.Base, paths.Spec
-	}
-	base = filepath.Clean(filepath.Dir(mounted))
-	if base == "" || base == "." || base == string(filepath.Separator) {
-		return paths.Base, paths.Spec
-	}
-	spec = paths.Spec
-	if paths.ResDir != "" {
-		spec = filepath.Join(base, paths.ResDir)
-	}
-	return base, spec
-}
-
-// mountRestoreMetadata puts the metadata disk this sandbox reads its
-// description from in place, and reports where it landed.
-//
-// Cross-node it is the sandbox's own imported copy, mounted under the sandbox
-// home by whichever step first knew the sandbox id — the Create entry for a
-// Resume, this call for a create from a template or snapshot. Same-node
-// Resume and create-from-snapshot both clone the parent into a private
-// volume so the pause／template package can be dropped afterwards.
-func mountRestoreMetadata(ctx context.Context, flowOpts *workflow.CreateContext,
-	backend, packageID, mountPath string) (string, error) {
-	if imp := storage.CrossNodeSandboxImport(flowOpts.ReqInfo.GetAnnotations()); imp != nil {
-		return imp.EnsureMetadata(ctx)
-	}
-	sandboxID := strings.TrimSpace(flowOpts.GetSandboxID())
-	if sandboxID == "" && flowOpts.ReqInfo != nil {
-		sandboxID = strings.TrimSpace(flowOpts.ReqInfo.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID])
-	}
-	if sandboxID == "" {
-		if flowOpts.IsPauseResume() {
-			return "", fmt.Errorf("pause resume requires sandbox id to clone metadata off the package")
-		}
-		sandboxID = packageID
-	}
-	// Pause resume and create-from-snapshot both clone into a sandbox-owned
-	// volume. XFS CloneS3MetadataFromParent is a no-op (plain package dir).
-	return mountPath, storage.CloneS3MetadataFromParent(ctx, backend, packageID, sandboxID, mountPath)
-}
-
 func pauseCatalogMetaDir(ctx context.Context, snapID, preferred string) string {
 	seen := map[string]struct{}{}
-	for _, backend := range []string{preferred, cow.BackendXFS, cow.BackendS3, cow.BackendJFS, cow.BackendCubestor} {
+	for _, backend := range []string{preferred, cow.BackendXFS, cow.BackendJFS, cow.BackendCubestor} {
 		backend = strings.TrimSpace(backend)
 		if backend == "" {
 			continue

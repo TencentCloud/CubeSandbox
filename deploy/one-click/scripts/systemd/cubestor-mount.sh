@@ -48,8 +48,8 @@ EXTRA_OPTS="${CUBE_CUBESTOR_MOUNT_OPTS:---writeback=false}"
 FRONTEND_TYPE="${CUBE_CUBESTOR_FRONTEND:-nvme}"
 NVME_IO_QUEUES="${CUBE_CUBESTOR_NVME_IO_QUEUES:-4}"
 # Frontend ports. Both frontends listen on loopback only; the port is
-# configurable because 4420 collides with CubeS3lvol's NVMe target and 10809
-# can clash with other NBD users on the same host.
+# configurable because another NVMe target can also use 4420 and 10809 can
+# clash with other NBD users on the same host.
 NVME_PORT="${CUBE_CUBESTOR_NVME_PORT:-4420}"
 NBD_PORT="${CUBE_CUBESTOR_NBD_PORT:-10809}"
 CONTROL_SOCKET="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"

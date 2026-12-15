@@ -185,7 +185,7 @@ can set it to `false`.
 - runtime tools are available through `/usr/local/bin/containerd-shim-cube-rs`, `/usr/local/bin/cube-runtime`, `/usr/local/bin/cubecli`, and `/usr/local/bin/cubevsmapdump`;
 - `cubeNode.network.autoDetectEthName=true` detects the primary NIC of the Big Pod and sets Cubelet `eth_name`.
 - To use the node IP, set `cubeNode.hostNetwork: true` with `pause-resume`. Switching an existing release requires [draining and retiring the old workloads](../../../docs/guide/kubernetes/upgrade.md#switching-the-big-pod-network-mode).
-- `hostPaths.devShm` (default `/dev/shm`) is mounted at cubelet's `/dev/shm`. That host per-boot tmpfs holds network recovery state (`/dev/shm/cubelet/network-runtime/state`), CubeVS policy snapshots, and ivshmem segments. It survives Pod recreation and is cleared on node reboot. Do not point it at `/dev/shm/cube-s3lvol`. The first upgrade that adds this mount recreates the Big Pod while the previous state is still in the old container's private tmpfs — drain before that upgrade.
+- `hostPaths.devShm` (default `/dev/shm`) is mounted at cubelet's `/dev/shm`. That host per-boot tmpfs holds network recovery state (`/dev/shm/cubelet/network-runtime/state`), CubeVS policy snapshots, and ivshmem segments. It survives Pod recreation and is cleared on node reboot. The first upgrade that adds this mount recreates the Big Pod while the previous state is still in the old container's private tmpfs — drain before that upgrade.
 - `cubeNode.network.cidr` patches Cubelet cubevs/sandbox CIDR (default `172.16.0.0/18`, chosen to avoid common cluster Service CIDR `192.168.0.0/16` while keeping a /18 pool). A Helm `pre-install`/`pre-upgrade` Hook fails fast when this range overlaps the cluster Service CIDR or existing ClusterIPs; set `cubeNode.network.cidrSkipConflictCheck=true` only if you accept that risk. On a cluster whose Service CIDR is `172.16.0.0/16` (e.g. TKE) layer the provider preset, such as `values-tke.yaml`.
 - `cubeNode.network.mtu` patches Cubelet `mvm_mtu`, the MTU the sandbox tap is created with and, via `VIRTIO_NET_F_MTU`, the MTU the guest configures. It must not exceed the MTU of the interface the traffic leaves through — the CNI interface, which encapsulates below 1500 (Flannel VXLAN is 1450; Calico's documented IPIP default is 1480). A guest on a 1500 tap emits frames the CNI drops, and it cannot recover on its own, because inbound ICMP fragmentation-needed is not forwarded into it, so connections stall rather than fail. The default `auto` lowers `mvm_mtu` to the detected NIC's MTU and never raises it, so it is a no-op wherever the CNI interface is already >= the packaged value; set an integer in `1280`..`65535` to pin it, or `0` to keep the packaged Cubelet `config.toml` value.
 - `cubeNode.hostNetworkChangeAck` is only for one-time migration from drained legacy DaemonSets, not ordinary StatefulSet upgrades.
@@ -779,7 +779,7 @@ Chart MinIO is a single StatefulSet. For warehouse HA, set `cubeOps.s3.endpoint`
 
 When no cubeOps.s3 / volumeS3 / MinIO endpoint is set, Helm still renders; CubeOps starts and returns `501 warehouse_disabled` on warehouse routes. Helm fails when an endpoint is set without CubeOps credentials.
 
-Template artifacts and the CubeOps warehouse default to S3. For disk/PVC instead, set `controlPlane.artifactStore.backend: fs` and `cubeOps.store.backend: fs` (see `values.yaml`). S3 volumes and CubeS3lvol still need a real S3 API.
+Template artifacts and the CubeOps warehouse default to S3. For disk/PVC instead, set `controlPlane.artifactStore.backend: fs` and `cubeOps.store.backend: fs` (see `values.yaml`). S3 volumes still need a real S3 API.
 
 CubeAPI serves external E2B-compatible SDK clients.
 
@@ -840,45 +840,15 @@ Do not rotate the CubeEgress CA casually: templates baked with the old CA and sa
 
 ## CubeS3lvol
 
-> **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**
-> `cubeS3lvol` (`backend=s3`) is deprecated. For cross-node snapshots and
-> pause/resume, use the JuiceFS backend (`cubeJuiceFS.enabled=true`,
-> `backend=jfs`). S3 Volume plugins (`volumeS3`) and S3-backed template artifact
-> storage (`controlPlane.artifactStore.s3Backed`) are unaffected.
-
-`cubeS3lvol.enabled=false` by default, same as one-click. Enabling it injects a `cube-s3lvol` sidecar into the Cube Node Big Pod and **recreates that Pod** — budget about 2 CPU, 23 GiB RAM, and a 512 GiB sparse WAL per compute node (x86_64 needs AVX2).
-
-When enabled, the sidecar:
-
-- runs in its own `cube-s3lvol` image next to cubelet;
-- shares a Unix socket (`/var/run/s3lvol/s3lvol.sock`) with cubelet over an in-memory emptyDir, and writes cubelet's `[cow.s3] enable = true` + `socket_path` (a socket path alone does not opt in);
-- keeps WAL and logs on the existing `data-cubelet` / `data-log` hostPaths and
-  mounts the fixed host path `/dev/shm/cube-s3lvol` at `/dev/shm`,
-  so a Pod recreate on the same node can replay acknowledged writes that have
-  not reached S3;
-- reads S3 config from a chart Secret mounted at `/etc/s3lvol/s3.cfg`; an `existingSecret` must contain that key in s3lvol format (not `volume-s3.conf`);
-- reuses chart MinIO or `volumeS3` endpoint and credentials by default. The bucket is `cube-s3lvol` and must not be the volume plugin's `cube-volumes` (Helm fails on a shared bucket);
-- identifies the node by hashing the full Kubernetes node name (`spec.nodeName`) to `rcow-<8hex>`, so a Pod recreate is not a new machine and IP / dotted node names stay unique. `cubeS3lvol.lvsName` pins the same name on every node — do not set it when more than one node runs the sidecar;
-- uses the last two allowed CPUs by default; set `cubeS3lvol.cpuMask` when cores are isolated.
-- reserves 1024 whole-object RAM-cache slots (1 GiB at the default chunk size)
-  per lvstore; set `cubeS3lvol.cacheHotBufs: 0` for disk-only caching.
-- uses the host's memory-backed `/dev/shm` for the default 4 GiB write-back
-  ring. The sidecar refuses to start if that mount is not tmpfs or lacks room.
-  The host path survives Pod recreation but is cleared by a node reboot; writes
-  that have not reached S3 can therefore still be lost on node reboot.
-
-```yaml
-cubeS3lvol:
-  enabled: true
-  cacheHotBufs: 1024
-  # Optional: explicit S3 (otherwise chart MinIO or volumeS3 is reused).
-  # s3:
-  #   existingSecret: my-s3lvol-cfg   # key must be s3.cfg
-  #   endpoint: https://s3.example.com
-  #   accessKeyId: ...
-  #   secretAccessKey: ...
-  #   bucket: cube-s3lvol
-```
+CubeS3lvol (`cubeS3lvol.enabled=true`, `backend=s3`) was removed in v1.0.0.
+Setting `cubeS3lvol.enabled=true` now fails `helm template`/`helm upgrade`.
+On upgrade, the chart refuses to proceed while the release still runs
+`cube-s3lvol` sidecars or keeps its Secret; drain or migrate those sandboxes
+and snapshots, then rerun with `--set migration.s3lvolRemovalAck=true` to
+confirm. That switch also sets `CUBE_CONFIRM_S3LVOL_REMOVAL=1` on CubeMaster so
+it can start with confirmed historical DB rows. Use
+`cubeCubestor.enabled=true` (`backend=cubestor`) or
+`cubeJuiceFS.enabled=true` (`backend=jfs`) for cross-node workloads.
 
 ## Render and lint
 

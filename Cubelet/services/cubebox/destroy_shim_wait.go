@@ -534,8 +534,8 @@ func readPidFile(path string) int {
 
 // waitSandboxRuntimeGone blocks until every captured runtime process has
 // exited. The following workflow step returns the tap/IP to the pool and
-// deletes S3 volumes; doing that while the shim is alive hands a live IP to
-// the next sandbox and produces host I/O after delete_lvol.
+// deletes the sandbox volumes; doing that while the shim is alive hands a live
+// IP to the next sandbox and produces host I/O after the delete.
 //
 // Waiting comes first, before any verdict is reported. The evidence is a
 // snapshot, and the identities in it are the part time alone can settle, so a

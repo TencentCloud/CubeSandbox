@@ -67,7 +67,6 @@
 
 - `dnsmasq`：宿主机没有 `systemd-resolved` / `resolvectl` 时**必装**，否则安装器的 DNS 兜底逻辑会尝试联网安装它。
 - `s3fs` + `jq`：S3 Volume 挂载依赖。安装器会尝试自动补装但失败时仅告警不中断，为避免后续挂载卷报错，离线环境务必提前装好。
-- `python3`、`nvme-cli`、`libaio`、`libnuma`、`libuuid`：仅当开启 CubeS3lvol（`ONE_CLICK_ENABLE_S3LVOL=1`）时需要。
 - `logrotate`：若最小化系统镜像未自带，建议提前补装。
 
 :::

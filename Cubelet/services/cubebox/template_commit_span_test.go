@@ -115,21 +115,3 @@ func TestEndCommitPhaseFinalizesOnPanic(t *testing.T) {
 	assert.Equal(t, codes.Error, spans[1].Status().Code, "phase error is reported")
 	assert.Equal(t, codes.Error, spans[2].Status().Code, "panicking phase is reported")
 }
-
-func TestS3ExportIncomplete(t *testing.T) {
-	cases := []struct {
-		backend string
-		raw     string
-		want    bool
-	}{
-		{"s3", "", true},
-		{"s3", "uuid-1", false},
-		{"xfs", "", false},
-		{"", "", false},
-		{"cubecow", "", false},
-		{"bogus", "", false},
-	}
-	for _, tc := range cases {
-		assert.Equal(t, tc.want, s3ExportIncomplete(tc.backend, tc.raw), "backend=%q raw=%q", tc.backend, tc.raw)
-	}
-}

@@ -43,14 +43,14 @@ func TestReconcileOncePromotesInProgressOnly(t *testing.T) {
 	requireNoErr(t, db.Create(&models.SnapshotRecord{
 		SnapshotID:   "snap-up",
 		OriginNodeIP: "10.0.0.1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusInProgress,
 		Status:       "READY",
 	}).Error)
 	requireNoErr(t, db.Create(&models.SnapshotRecord{
 		SnapshotID:   "snap-ready",
 		OriginNodeIP: "10.0.0.1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusReady,
 		Status:       "READY",
 	}).Error)
@@ -58,7 +58,7 @@ func TestReconcileOncePromotesInProgressOnly(t *testing.T) {
 		SnapshotID:   "pause-up",
 		SandboxID:    "sb-1",
 		NodeIP:       "10.0.0.2",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusInProgress,
 		Status:       "READY",
 	}).Error)
@@ -66,7 +66,7 @@ func TestReconcileOncePromotesInProgressOnly(t *testing.T) {
 		SnapshotID:   "pause-pending",
 		SandboxID:    "sb-2",
 		NodeIP:       "10.0.0.2",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusPending,
 		Status:       "CREATING",
 	}).Error)
@@ -143,7 +143,7 @@ func TestReconcileOnceLeavesInProgressWhenCubeletNotReady(t *testing.T) {
 	requireNoErr(t, db.Create(&models.SnapshotRecord{
 		SnapshotID:   "snap-wait",
 		OriginNodeIP: "10.0.0.1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusInProgress,
 	}).Error)
 	prevQuery := queryStatus
@@ -166,7 +166,7 @@ func TestReconcileOnceDoesNotOverwriteAfterPeerUpdate(t *testing.T) {
 	requireNoErr(t, db.Create(&models.SnapshotRecord{
 		SnapshotID:   "snap-race",
 		OriginNodeIP: "10.0.0.1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusInProgress,
 	}).Error)
 	prevQuery := queryStatus
@@ -193,7 +193,7 @@ func TestReconcileOnceSkipsQueryError(t *testing.T) {
 		SnapshotID:   "pause-err",
 		SandboxID:    "sb-err",
 		NodeIP:       "10.0.0.9",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusInProgress,
 	}).Error)
 	prevQuery := queryStatus
@@ -318,9 +318,9 @@ func TestWatchPauseSettlesWithoutWaitingForTheLoop(t *testing.T) {
 func TestWatchSnapshotStopsOnceSettledElsewhere(t *testing.T) {
 	db := setupReconcilerDB(t)
 	requireNoErr(t, db.Create(&models.SnapshotRecord{
-		SnapshotID:   "snap-s3",
+		SnapshotID:   "snap-jfs",
 		OriginNodeIP: "10.0.0.1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusReady,
 		Status:       "READY",
 	}).Error)
@@ -330,12 +330,12 @@ func TestWatchSnapshotStopsOnceSettledElsewhere(t *testing.T) {
 		return &snapshotv1.StatusResponse{State: constants.RemoteStatusFailed}
 	})
 
-	WatchSnapshot(context.Background(), "snap-s3", "", "10.0.0.1", constants.SnapshotBackendS3, `{"rootfs":"r1","memory":"m1"}`, snapshotmode.Full)
+	WatchSnapshot(context.Background(), "snap-jfs", "", "10.0.0.1", constants.SnapshotBackendJFS, "", snapshotmode.Full)
 	time.Sleep(3 * watchRetryGap)
 	if calls.Load() != 1 {
 		t.Fatalf("queries=%d", calls.Load())
 	}
-	waitRemoteStatus(t, db, constants.SnapshotTableName, "snap-s3", constants.RemoteStatusReady)
+	waitRemoteStatus(t, db, constants.SnapshotTableName, "snap-jfs", constants.RemoteStatusReady)
 }
 
 // The mode guard must work on the first settle pass, not only for rows the

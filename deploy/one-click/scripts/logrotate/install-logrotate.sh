@@ -109,17 +109,6 @@ cleanup_work_dir() {
   return 0
 }
 
-# Report a storage policy that could not be refreshed. The host policy and the
-# shared timer are handled independently: a storage-side problem never costs
-# CubeShim and VMM their rotation.
-skip_storage_policy() {
-  if [[ -e "${S3LVOL_DST}" ]]; then
-    log "WARNING: $*; live storage policy left untouched: ${S3LVOL_DST}"
-  else
-    log "WARNING: $*; storage log rotation is not installed"
-  fi
-}
-
 main() {
   POLICY_SRC="${CUBE_SANDBOX_LOGROTATE_POLICY_SRC:-${SCRIPT_DIR}/cubesandbox}"
   SERVICE_SRC="${CUBE_SANDBOX_LOGROTATE_SERVICE_SRC:-${SCRIPT_DIR}/cube-sandbox-logrotate.service}"
@@ -127,34 +116,18 @@ main() {
   POLICY_DST="${CUBE_SANDBOX_LOGROTATE_POLICY_DST:-/etc/cube-sandbox/logrotate.d/cubesandbox}"
   LEGACY_DST="${CUBE_SANDBOX_LOGROTATE_LEGACY_DST:-/etc/logrotate.d/cubesandbox}"
   UNIT_DIR="${ONE_CLICK_SYSTEMD_UNIT_INSTALL_DIR:-/etc/systemd/system}"
-  S3LVOL_DST="$(dirname "${POLICY_DST}")/s3lvol"
   require_root
   [[ -f "${POLICY_SRC}" && -f "${SERVICE_SRC}" && -f "${TIMER_SRC}" ]] \
     || die "logrotate sources missing under ${SCRIPT_DIR}"
 
-  # Storage policy action: "install" a validated candidate, "keep" whatever is
-  # live (enabled but the candidate is unusable), or "remove" (disabled).
-  local s3_candidate="" s3_action="remove"
   LOGROTATE_WORK_DIR="$(mktemp -d)"
   trap cleanup_work_dir EXIT
-  if [[ "${ONE_CLICK_ENABLE_S3LVOL:-0}" == "1" ]]; then
-    s3_candidate="${LOGROTATE_WORK_DIR}/s3lvol"
-    s3_action="install"
-    if ! python3 "${SCRIPT_DIR}/s3lvol_policy.py" render "${SCRIPT_DIR}/s3lvol" >"${s3_candidate}"; then
-      skip_storage_policy "could not render storage log policy"
-      s3_action="keep"
-    fi
-  fi
 
   if ! ensure_logrotate; then
     install -d -m 0755 "$(dirname "${POLICY_DST}")"
     # Stage first-install policies only. An unvalidated upgrade must not
     # overwrite policies still used by an existing timer.
     [[ -e "${POLICY_DST}" ]] || install -m 0644 "${POLICY_SRC}" "${POLICY_DST}"
-    case "${s3_action}" in
-      install) [[ -e "${S3LVOL_DST}" ]] || install -m 0644 "${s3_candidate}" "${S3LVOL_DST}" ;;
-      remove) rm -f "${S3LVOL_DST}" ;;
-    esac
     log "WARNING: logrotate missing; policies staged but timer not installed or enabled"
     log "         install logrotate, then re-run: bash ${SCRIPT_DIR}/install-logrotate.sh"
     warn_existing_timer "it cannot run without logrotate; disable it with: systemctl disable --now cube-sandbox-logrotate.timer"
@@ -171,21 +144,9 @@ main() {
     fi
     return 0
   fi
-  if [[ "${s3_action}" == "install" ]] && ! validate_policy "${s3_candidate}" "${S3LVOL_DST}"; then
-    skip_storage_policy "storage log policy rejected"
-    s3_action="keep"
-  fi
-
   install -d -m 0755 "$(dirname "${POLICY_DST}")"
   install -m 0644 "${POLICY_SRC}" "${POLICY_DST}"
   log "installed ${POLICY_DST}"
-  case "${s3_action}" in
-    install)
-      install -m 0644 "${s3_candidate}" "${S3LVOL_DST}"
-      log "installed ${S3LVOL_DST}"
-      ;;
-    remove) rm -f "${S3LVOL_DST}" ;;
-  esac
   install -d -m 0755 "${UNIT_DIR}"
   render_service "${SERVICE_SRC}" "${UNIT_DIR}/cube-sandbox-logrotate.service" \
     "${LOGROTATE_BIN}" "$(dirname "${POLICY_DST}")"

@@ -5,9 +5,7 @@
 // `cubecow::Engine` trait.
 //
 // This binary is intentionally hand-rolled (no clap dependency) so it
-// stays consistent with `examples/s3_rpc_smoke` — the whole point of
-// the CLI is to be a small, deployable script surface, not another
-// library.
+// stays a small, deployable script surface rather than another library.
 //
 // Every subcommand maps 1:1 onto an `Engine` method:
 //
@@ -25,8 +23,6 @@
 //     list_snapshots                      | list-snapshots
 //     activate_volume                     | activate-volume
 //     deactivate_volume                   | deactivate-volume
-//     export_snapshot                     | export-snapshot
-//     import_lvol                         | import-lvol
 //     reset_node_storage                  | reset-node-storage
 //     metrics                             | metrics
 //
@@ -108,8 +104,6 @@ fn print_usage() {
              list-snapshots               <VOLUME_NAME> [--page-size N] [--page-token TOKEN]\n    \
              activate-volume              <NAME>\n    \
              deactivate-volume            <NAME>\n    \
-             export-snapshot              <SNAPSHOT_NAME>\n    \
-             import-lvol                  <LVOL_NAME> <EXPORT_UUID>\n    \
              reset-node-storage           (destructive; wipes every volume + snapshot managed by cubecow)\n    \
              metrics\n    \
              help                         Print this help\n"
@@ -273,9 +267,6 @@ fn volume_to_json(v: &Volume) -> Value {
         "device_path":    v.device_path,
         "snapshot_count": v.snapshot_count,
         "created_at":     v.created_at,
-        "export_uuid":    v.export_uuid,
-        "export_status":  v.export_status,
-        "deletable":      v.deletable,
     })
 }
 
@@ -286,9 +277,6 @@ fn snapshot_to_json(s: &Snapshot) -> Value {
         "device_path":   s.device_path,
         "origin_volume": s.origin_volume,
         "created_at":    s.created_at,
-        "export_uuid":   s.export_uuid,
-        "export_status": s.export_status,
-        "deletable":     s.deletable,
     })
 }
 
@@ -310,12 +298,6 @@ fn print_volume(v: &Volume) {
     println!("    device_path:     {}", v.device_path);
     println!("    snapshot_count:  {}", v.snapshot_count);
     println!("    created_at:      {}", v.created_at);
-    println!("    export_uuid:     {}", v.export_uuid);
-    println!("    export_status:   {}", v.export_status);
-    match v.deletable {
-        Some(b) => println!("    deletable:       {b}"),
-        None => println!("    deletable:       <n/a>"),
-    }
 }
 
 fn print_snapshot(s: &Snapshot) {
@@ -325,12 +307,6 @@ fn print_snapshot(s: &Snapshot) {
     println!("    device_path:     {}", s.device_path);
     println!("    origin_volume:   {}", s.origin_volume);
     println!("    created_at:      {}", s.created_at);
-    println!("    export_uuid:     {}", s.export_uuid);
-    println!("    export_status:   {}", s.export_status);
-    match s.deletable {
-        Some(b) => println!("    deletable:       {b}"),
-        None => println!("    deletable:       <n/a>"),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -516,30 +492,6 @@ fn run_subcommand(
                 println!("{}", json!({ "deactivated": name }));
             } else {
                 println!("'{name}' deactivated");
-            }
-        }
-
-        // ---- cross-node export / import (S3 backend only) --------------
-        "export-snapshot" => {
-            let name = arg_required(0, args, "SNAPSHOT_NAME")?;
-            let uuid = engine.export_snapshot(&name).map_err(|e| e.to_string())?;
-            if json_output {
-                println!("{}", json!({ "export_uuid": uuid }));
-            } else {
-                println!("export_uuid: {uuid}");
-            }
-        }
-
-        "import-lvol" => {
-            let name = arg_required(0, args, "LVOL_NAME")?;
-            let uuid = arg_required(1, args, "EXPORT_UUID")?;
-            let v = engine
-                .import_lvol(&name, &uuid)
-                .map_err(|e| e.to_string())?;
-            if json_output {
-                println!("{}", volume_to_json(&v));
-            } else {
-                print_volume(&v);
             }
         }
 

@@ -206,11 +206,6 @@ type fakeCowCommitMemoryCall struct {
 	sizeBytes  uint64
 }
 
-type fakeCowCloneMemoryCall struct {
-	sandboxID  string
-	sourceName string
-}
-
 type fakeCowResolveCall struct {
 	name string
 	kind string
@@ -236,9 +231,7 @@ type fakeCowVolumeManager struct {
 	commitRootfsCalls   []fakeCowCommitTemplateRootfsCall
 	createMemoryCalls   []fakeCowCreateMemoryCall
 	commitMemoryCalls   []fakeCowCommitMemoryCall
-	cloneMemoryCalls    []fakeCowCloneMemoryCall
 	commitMemoryErr     error
-	cloneMemoryErr      error
 	resolveCalls        []fakeCowResolveCall
 	deleteCalls         []fakeCowDeleteCall
 	deactivateCalls     []fakeCowDeleteCall
@@ -249,11 +242,9 @@ type fakeCowVolumeManager struct {
 func (m *fakeCowVolumeManager) Name() string { return "xfscow" }
 
 func TestEvacuationDefaultMediumVolumeSurvivesSourceReclaim(t *testing.T) {
-	for _, backend := range []string{cow.BackendJFS, cow.BackendS3} {
-		t.Run(backend, func(t *testing.T) {
-			testEvacuationDefaultMediumReclaim(t, backend)
-		})
-	}
+	t.Run(cow.BackendJFS, func(t *testing.T) {
+		testEvacuationDefaultMediumReclaim(t, cow.BackendJFS)
+	})
 }
 
 func testEvacuationDefaultMediumReclaim(t *testing.T, backend string) {
@@ -265,14 +256,8 @@ func testEvacuationDefaultMediumReclaim(t *testing.T, backend string) {
 	engine := &fakeCowEngine{createVolumePath: sourcePath}
 	config := &Config{StorageBackend: "cubecow"}
 	source, target := &local{config: config}, &local{config: config}
-	var store cow.Store
-	if backend == cow.BackendJFS {
-		store = &XfsCow{engine: engine}
-		source.jfsCowManager, target.jfsCowManager = store, store
-	} else {
-		store = &S3Cow{engine: engine}
-		source.s3CowManager, target.s3CowManager = store, store
-	}
+	var store cow.Store = &XfsCow{engine: engine}
+	source.jfsCowManager, target.jfsCowManager = store, store
 	var formatted []string
 	stubInitDefaultMediumDevice(t, func(path string) error {
 		formatted = append(formatted, path)
@@ -413,24 +398,6 @@ func (m *fakeCowVolumeManager) CommitTemplateMemory(ctx context.Context, sourceN
 		}
 	}
 	return &cowVolume{VolumeName: name, Kind: cowKindSnapshot, Gen: 0, FilePath: path}, nil
-}
-
-func (m *fakeCowVolumeManager) CloneSandboxMemory(ctx context.Context, sandboxID, sourceName string) (*cowVolume, error) {
-	_ = ctx
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.cloneMemoryCalls = append(m.cloneMemoryCalls, fakeCowCloneMemoryCall{sandboxID: sandboxID, sourceName: sourceName})
-	if m.cloneMemoryErr != nil {
-		return nil, m.cloneMemoryErr
-	}
-	name := SandboxMemoryName(sandboxID)
-	path := fmt.Sprintf("/dev/mapper/%s", name)
-	if m.resolvePaths != nil {
-		if v, ok := m.resolvePaths[name]; ok {
-			path = v
-		}
-	}
-	return &cowVolume{VolumeName: name, Kind: cowKindVolume, Gen: 0, FilePath: path}, nil
 }
 
 func (m *fakeCowVolumeManager) DeleteByKind(ctx context.Context, name, kind string) error {
@@ -912,7 +879,6 @@ func TestInitSkipsPoolSetupWhenStorageBackendIsCow(t *testing.T) {
 func TestInitResetsCowStorageAndReinitializesEngine(t *testing.T) {
 	cfg := makeTestConfig(t)
 	cfg.StorageBackend = "cubecow"
-	cfg.Cow.S3.Enable = true
 	// cubelet derives reflink root_dir from data_path, so put data_path
 	// somewhere we can also pre-seed stale state in.
 	rootDir := defaultReflinkAutoRootDir(cfg.DataPath)
@@ -929,19 +895,13 @@ func TestInitResetsCowStorageAndReinitializesEngine(t *testing.T) {
 
 	oldReset := cowResetNodeStorage
 	oldInit := initCowEngine
-	oldS3Init := initS3CowEngine
-	oldMeta := ensureS3MetadataReadyFn
 	t.Cleanup(func() {
 		cowResetNodeStorage = oldReset
 		initCowEngine = oldInit
-		initS3CowEngine = oldS3Init
-		ensureS3MetadataReadyFn = oldMeta
-		s.stopS3CowInitLoop()
 	})
 
 	resetCalls := 0
 	newEngine := &cubecow.Engine{}
-	newS3Engine := &cubecow.Engine{}
 	cowResetNodeStorage = func(engine *cubecow.Engine) error {
 		resetCalls++
 		assert.Same(t, oldEngine, engine)
@@ -951,20 +911,10 @@ func TestInitResetsCowStorageAndReinitializesEngine(t *testing.T) {
 		assert.Same(t, cfg, got)
 		return newEngine, "test-config", nil
 	}
-	initS3CowEngine = func(got *Config) (*cubecow.Engine, string, error) {
-		assert.Same(t, cfg, got)
-		return newS3Engine, "test-s3-config", nil
-	}
-	ensureS3MetadataReadyFn = func(context.Context) error { return nil }
-
 	require.NoError(t, s.Init(context.Background(), nil))
 	assert.Equal(t, 1, resetCalls)
 	assert.Same(t, newEngine, s.cowEngine)
 	assert.NotNil(t, s.cowManager)
-
-	require.Eventually(t, func() bool {
-		return s.s3CowEngine == newS3Engine && s.s3CowManager != nil
-	}, 2*time.Second, 20*time.Millisecond)
 
 	_, err := os.Stat(staleVolumes)
 	assert.True(t, os.IsNotExist(err))
@@ -1978,38 +1928,6 @@ func TestRecoverStorageStateRefreshesAndPersistsCowPaths(t *testing.T) {
 	require.Equal(t, "/dev/mapper/refreshed", loaded.Volumes["test"].FilePath)
 }
 
-func TestRecoverStorageStateSkipsS3Entries(t *testing.T) {
-	cfg := makeTestConfig(t)
-	cfg.StorageBackend = "cubecow"
-	s := &local{config: cfg, cowManager: &fakeCowVolumeManager{}}
-	assert.NoError(t, s.init(&plugin.InitContext{Context: context.Background()}))
-
-	ctx := namespaces.WithNamespace(context.Background(), namespaces.Default)
-	info := &StorageInfo{
-		Namespace: "default",
-		SandboxID: "s3-recover-test",
-		Backend:   cow.BackendS3,
-		Volumes: map[string]*BackendFileInfo{
-			"test": {
-				Name:       "test",
-				FilePath:   "/dev/mapper/stale",
-				VolumeName: "sb-s3-recover-test",
-				Kind:       cowKindVolume,
-			},
-		},
-	}
-	require.NoError(t, s.writeBackendFileInfo(ctx, "s3-recover-test", info))
-
-	// Boot does nothing for an S3 sandbox: it neither talks to s3lvol (the
-	// handle is published asynchronously and may not exist yet) nor rewrites
-	// the entry. The recorded device path is dropped when the entry is read.
-	require.NoError(t, s.RecoverStorageState(ctx))
-
-	loaded, err := s.readBackendFileInfoRaw(ctx, "s3-recover-test")
-	require.NoError(t, err)
-	require.Equal(t, "/dev/mapper/stale", loaded.Volumes["test"].FilePath)
-}
-
 func TestRecoverStorageStateSkipsCubestorEntries(t *testing.T) {
 	cfg := makeTestConfig(t)
 	cfg.StorageBackend = "cubecow"
@@ -2252,47 +2170,16 @@ func TestValidateCowStartupDepsReportsMissingCommands(t *testing.T) {
 	assert.Contains(t, err.Error(), "losetup")
 }
 
-func TestBuildS3CowInitJSONUsesS3Kind(t *testing.T) {
-	cfg := &Config{
-		DataPath: "/var/lib/cubelet/io.cubelet.internal.v1.storage",
-		Cow: CowInlineConfig{
-			Log: CowLogConfig{Level: stringPtr("debug")},
-			S3: CowS3UserConfig{
-				SocketPath: stringPtr("/tmp/s3lvol.sock"),
-			},
-		},
-	}
-
-	raw, err := cfg.BuildS3CowInitJSON()
-	require.NoError(t, err)
-
-	var payload map[string]any
-	require.NoError(t, json.Unmarshal(raw, &payload))
-	backendCfg, ok := payload["backend"].(map[string]any)
-	require.True(t, ok)
-	assert.Equal(t, cowBackendS3, backendCfg["kind"])
-	s3Cfg, ok := backendCfg["s3"].(map[string]any)
-	require.True(t, ok)
-	assert.Equal(t, "/tmp/s3lvol.sock", s3Cfg["socket_path"])
-	assert.Equal(t, "/var/lib/cubelet/s3", s3Cfg["state_dir"])
-}
-
-func TestEnsureCowManagerBindsSeparateHandles(t *testing.T) {
+func TestEnsureCowManagerBindsXfsHandle(t *testing.T) {
 	xfsEng := &cubecow.Engine{}
-	s3Eng := &cubecow.Engine{}
 	s := &local{
-		config:      &Config{StorageBackend: StorageBackendCow},
-		cowEngine:   xfsEng,
-		s3CowEngine: s3Eng,
+		config:    &Config{StorageBackend: StorageBackendCow},
+		cowEngine: xfsEng,
 	}
 	require.NoError(t, s.ensureCowManager())
 	xfs, ok := s.cowManager.(*XfsCow)
 	require.True(t, ok)
 	assert.Same(t, xfsEng, xfs.engine)
-	s3, ok := s.s3CowManager.(*S3Cow)
-	require.True(t, ok)
-	assert.Same(t, s3Eng, s3.engine)
-	assert.NotSame(t, xfs.engine, s3.engine)
 }
 
 func TestPrepareCowInlineConfigStampsBackendDefaults(t *testing.T) {
@@ -2312,57 +2199,59 @@ func TestDefaultReflinkAutoRootDirUsesXfsObjects(t *testing.T) {
 	assert.Equal(t, filepath.Join(work, "xfs", SnapshotObjectsDir), got)
 }
 
-func TestCreateDestroyDefaultMediumUsesS3Store(t *testing.T) {
+func TestCreateDestroyDefaultMediumUsesCubestorStore(t *testing.T) {
 	cfg := makeTestConfig(t)
 	cfg.StorageBackend = "cubecow"
+	cfg.Cow.Cubestor.Enable = true
 	xfs := &fakeCowVolumeManager{}
-	s3 := &fakeCowVolumeManager{}
+	cubestor := &fakeCowVolumeManager{}
 
-	s := &local{config: cfg, cowManager: xfs, s3CowManager: s3}
+	s := &local{config: cfg, cowManager: xfs, cubestorManager: cubestor}
 	assert.NoError(t, s.init(&plugin.InitContext{Context: context.Background()}))
 
 	ctx := namespaces.WithNamespace(context.Background(), namespaces.Default)
 	req := &cubebox.RunCubeSandboxRequest{
-		Backend: cow.BackendS3,
+		Backend: cow.BackendCubestor,
 		Volumes: []*cubebox.Volume{{
 			Name:         "data",
 			VolumeSource: &cubebox.VolumeSource{EmptyDir: &cubebox.EmptyDirVolumeSource{SizeLimit: "1Mi"}},
 		}},
 	}
 	opts := &workflow.CreateContext{
-		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "s3-data"},
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "cubestor-data"},
 		ReqInfo:          req,
 	}
 
 	require.NoError(t, s.Create(ctx, opts))
 	res := opts.StorageInfo.(*StorageInfo)
-	assert.Equal(t, cow.BackendS3, res.Backend)
-	require.Len(t, s3.createDefaultCalls, 1)
-	assert.Equal(t, "s3-data", s3.createDefaultCalls[0].sandboxID)
-	assert.Equal(t, "data", s3.createDefaultCalls[0].volumeName)
+	assert.Equal(t, cow.BackendCubestor, res.Backend)
+	require.Len(t, cubestor.createDefaultCalls, 1)
+	assert.Equal(t, "cubestor-data", cubestor.createDefaultCalls[0].sandboxID)
+	assert.Equal(t, "data", cubestor.createDefaultCalls[0].volumeName)
 	assert.Empty(t, xfs.createDefaultCalls)
 
 	require.NoError(t, s.Destroy(ctx, &workflow.DestroyContext{
-		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "s3-data"},
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "cubestor-data"},
 	}))
-	require.Len(t, s3.deleteCalls, 1)
-	assert.Equal(t, fakeCowDeleteCall{name: "sb-s3-data-data", kind: cowKindVolume}, s3.deleteCalls[0])
+	require.Len(t, cubestor.deleteCalls, 1)
+	assert.Equal(t, fakeCowDeleteCall{name: "sb-cubestor-data-data", kind: cowKindVolume}, cubestor.deleteCalls[0])
 	assert.Empty(t, xfs.deleteCalls)
 }
 
-func TestCreateSnapshotBuildRootfsUsesS3Store(t *testing.T) {
+func TestCreateSnapshotBuildRootfsUsesCubestorStore(t *testing.T) {
 	cfg := makeTestConfig(t)
 	cfg.StorageBackend = "cubecow"
+	cfg.Cow.Cubestor.Enable = true
 	xfs := &fakeCowVolumeManager{}
-	s3 := &fakeCowVolumeManager{}
+	cubestor := &fakeCowVolumeManager{}
 
-	s := &local{config: cfg, cowManager: xfs, s3CowManager: s3}
+	s := &local{config: cfg, cowManager: xfs, cubestorManager: cubestor}
 	assert.NoError(t, s.init(&plugin.InitContext{Context: context.Background()}))
 
 	templateID := "tpl-" + uuid.NewString()
 	ctx := namespaces.WithNamespace(context.Background(), namespaces.Default)
 	req := &cubebox.RunCubeSandboxRequest{
-		Backend: cow.BackendS3,
+		Backend: cow.BackendCubestor,
 		Volumes: []*cubebox.Volume{{
 			Name:         "cube_rootfs_rw",
 			VolumeSource: &cubebox.VolumeSource{EmptyDir: &cubebox.EmptyDirVolumeSource{SizeLimit: "1Mi"}},
@@ -2381,105 +2270,67 @@ func TestCreateSnapshotBuildRootfsUsesS3Store(t *testing.T) {
 
 	require.NoError(t, s.Create(ctx, opts))
 	res := opts.StorageInfo.(*StorageInfo)
-	assert.Equal(t, cow.BackendS3, res.Backend)
-	require.Len(t, s3.createBuildCalls, 1)
-	assert.Equal(t, templateID, s3.createBuildCalls[0].templateID)
+	assert.Equal(t, cow.BackendCubestor, res.Backend)
+	require.Len(t, cubestor.createBuildCalls, 1)
+	assert.Equal(t, templateID, cubestor.createBuildCalls[0].templateID)
 	assert.Empty(t, xfs.createBuildCalls)
 }
 
 func TestDestroyUsesAnnotationBackendWhenStorageInfoBackendEmpty(t *testing.T) {
 	cfg := makeTestConfig(t)
 	cfg.StorageBackend = "cubecow"
+	cfg.Cow.Cubestor.Enable = true
 	xfs := &fakeCowVolumeManager{}
-	s3 := &fakeCowVolumeManager{}
+	cubestor := &fakeCowVolumeManager{}
 
-	s := &local{config: cfg, cowManager: xfs, s3CowManager: s3}
+	s := &local{config: cfg, cowManager: xfs, cubestorManager: cubestor}
 	assert.NoError(t, s.init(&plugin.InitContext{Context: context.Background()}))
 
 	ctx := namespaces.WithNamespace(context.Background(), namespaces.Default)
 	info := &StorageInfo{
 		Namespace: "default",
-		SandboxID: "legacy-s3",
+		SandboxID: "legacy-cubestor",
 		Volumes: map[string]*BackendFileInfo{
-			"data": {Name: "data", VolumeName: "sb-legacy-s3-data", Kind: cowKindVolume},
+			"data": {Name: "data", VolumeName: "sb-legacy-cubestor-data", Kind: cowKindVolume},
 		},
 	}
-	require.NoError(t, s.writeBackendFileInfo(ctx, "legacy-s3", info))
+	require.NoError(t, s.writeBackendFileInfo(ctx, "legacy-cubestor", info))
 
 	require.NoError(t, s.Destroy(ctx, &workflow.DestroyContext{
-		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "legacy-s3"},
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "legacy-cubestor"},
 		DestroyInfo: &cubebox.DestroyCubeSandboxRequest{
-			SandboxID: "legacy-s3",
+			SandboxID: "legacy-cubestor",
 			Annotations: map[string]string{
-				constants.MasterAnnotationStorageBackend: cow.BackendS3,
+				constants.MasterAnnotationStorageBackend: cow.BackendCubestor,
 			},
 		},
 	}))
-	require.Len(t, s3.deleteCalls, 1)
-	assert.Equal(t, fakeCowDeleteCall{name: "sb-legacy-s3-data", kind: cowKindVolume}, s3.deleteCalls[0])
+	require.Len(t, cubestor.deleteCalls, 1)
+	assert.Equal(t, fakeCowDeleteCall{name: "sb-legacy-cubestor-data", kind: cowKindVolume}, cubestor.deleteCalls[0])
 	assert.Empty(t, xfs.deleteCalls)
 }
 
-func TestRefreshCowPathsDropsRecordedS3DevPath(t *testing.T) {
+func TestRefreshCowPathsDropsRecordedCubestorDevPath(t *testing.T) {
 	cfg := makeTestConfig(t)
 	cfg.StorageBackend = "cubecow"
-	xfs := &fakeCowVolumeManager{resolvePaths: map[string]string{"sb-s3-vol": "/dev/mapper/xfs"}}
-	s3 := &fakeCowVolumeManager{resolvePaths: map[string]string{"sb-s3-vol": "/dev/mapper/s3"}}
+	cfg.Cow.Cubestor.Enable = true
+	xfs := &fakeCowVolumeManager{resolvePaths: map[string]string{"sb-cubestor-vol": "/dev/mapper/xfs"}}
+	cubestor := &fakeCowVolumeManager{resolvePaths: map[string]string{"sb-cubestor-vol": "/dev/mapper/cubestor"}}
 
-	s := &local{config: cfg, cowManager: xfs, s3CowManager: s3}
+	s := &local{config: cfg, cowManager: xfs, cubestorManager: cubestor}
 	info := &StorageInfo{
-		Backend: cow.BackendS3,
+		Backend: cow.BackendCubestor,
 		Volumes: map[string]*BackendFileInfo{
-			"data": {Name: "data", VolumeName: "sb-s3-vol", Kind: cowKindVolume, FilePath: "/dev/mapper/stale"},
+			"data": {Name: "data", VolumeName: "sb-cubestor-vol", Kind: cowKindVolume, FilePath: "/dev/mapper/stale"},
 		},
 	}
-	// s3lvol hands out a different device on every activate, so a recorded
+	// cubestord hands out a different device on every activate, so a recorded
 	// path is not just stale but pointing at somebody else's disk. Resolving
 	// one here would attach the volume outside any request.
 	require.NoError(t, s.refreshCowPaths(info))
 	assert.Empty(t, info.Volumes["data"].FilePath)
-	assert.Empty(t, s3.resolveCalls)
+	assert.Empty(t, cubestor.resolveCalls)
 	assert.Empty(t, xfs.resolveCalls)
-}
-
-func TestPrefetchMemoryVolURLUsesS3Store(t *testing.T) {
-	cfg := makeTestConfig(t)
-	cfg.StorageBackend = "cubecow"
-	xfs := &fakeCowVolumeManager{resolvePaths: map[string]string{"tpl-memory": "/dev/mapper/xfs-mem"}}
-	s3 := &fakeCowVolumeManager{resolvePaths: map[string]string{"tpl-memory": "/dev/mapper/s3-mem"}}
-
-	s := &local{config: cfg, cowManager: xfs, s3CowManager: s3}
-	assert.NoError(t, s.init(&plugin.InitContext{Context: context.Background()}))
-
-	templateID := "tpl-" + uuid.NewString()
-	seedTestSnapshotCatalogFor(t, cow.BackendS3, templateID, "tpl-memory", CowKindVolume)
-
-	ctx := namespaces.WithNamespace(context.Background(), namespaces.Default)
-	req := &cubebox.RunCubeSandboxRequest{
-		Backend: cow.BackendS3,
-		Volumes: []*cubebox.Volume{{
-			Name:         "cube_rootfs_rw",
-			VolumeSource: &cubebox.VolumeSource{EmptyDir: &cubebox.EmptyDirVolumeSource{SizeLimit: "1Mi"}},
-		}},
-		Annotations: map[string]string{
-			constants.MasterAnnotationAppSnapshotTemplateID: templateID,
-			constants.MasterAnnotationAppSnapshotVersion:    "v2",
-		},
-		InstanceType: cubebox.InstanceType_cubebox.String(),
-	}
-	opts := &workflow.CreateContext{
-		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "s3-restore-sb"},
-		ReqInfo:          req,
-	}
-
-	require.NoError(t, s.Create(ctx, opts))
-	res := opts.StorageInfo.(*StorageInfo)
-	assert.Equal(t, "file:///dev/mapper/s3-mem", res.RestoreMemoryVolURL)
-	require.Len(t, s3.resolveCalls, 1)
-	assert.Equal(t, fakeCowResolveCall{name: "tpl-memory", kind: CowKindVolume}, s3.resolveCalls[0])
-	assert.Empty(t, xfs.resolveCalls)
-	require.Len(t, s3.createSnapshotCalls, 1)
-	assert.Empty(t, xfs.createSnapshotCalls)
 }
 
 func seedTestSnapshotCatalogFor(t *testing.T, backend, id, memoryVol, memoryKind string) {

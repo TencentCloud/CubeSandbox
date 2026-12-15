@@ -305,11 +305,9 @@ func TestCreateDefaultMediumVolumeSkipsFormatForExistingVolume(t *testing.T) {
 		name   string
 		gen    uint32
 		volume string
-		s3     bool
 	}{
 		{name: "legacy", volume: "sb-sb1-data"},
 		{name: "same generation XFS", gen: 23, volume: "sb-sb1-data-gen23"},
-		{name: "same generation S3", gen: 23, volume: "sb-sb1-data-gen23", s3: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const path = "/dev/mapper/existing"
@@ -318,9 +316,6 @@ func TestCreateDefaultMediumVolumeSkipsFormatForExistingVolume(t *testing.T) {
 				activatePaths: map[string]string{tc.volume: path},
 			}
 			var store cow.Store = &XfsCow{engine: engine}
-			if tc.s3 {
-				store = &S3Cow{engine: engine}
-			}
 			stubInitDefaultMediumDevice(t, func(string) error {
 				t.Error("retry must not format an existing volume")
 				return nil
@@ -343,18 +338,13 @@ func TestCreateDefaultMediumVolumeCleansUpWhenFormatFails(t *testing.T) {
 		name   string
 		gen    uint32
 		volume string
-		s3     bool
 	}{
 		{name: "legacy", volume: "sb-sb1-data"},
 		{name: "generation XFS", gen: 23, volume: "sb-sb1-data-gen23"},
-		{name: "generation S3", gen: 23, volume: "sb-sb1-data-gen23", s3: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			engine := &fakeCowEngine{createVolumePath: "/dev/mapper/" + tc.volume}
 			var store cow.Store = &XfsCow{engine: engine}
-			if tc.s3 {
-				store = &S3Cow{engine: engine}
-			}
 			stubInitDefaultMediumDevice(t, func(string) error { return errors.New("format failed") })
 			volume, err := store.CreateDefaultMediumVolume(t.Context(), "sb1", "data", tc.gen, 1024)
 			require.Nil(t, volume)
@@ -478,63 +468,6 @@ func TestCreateMemoryVolumeUsesVolumeKind(t *testing.T) {
 	assert.Equal(t, "tpl-snap-memory", volume.VolumeName)
 	assert.Equal(t, cowKindVolume, volume.Kind)
 	assert.Equal(t, "/dev/mapper/tpl-snap-memory", volume.FilePath)
-}
-
-func TestCloneSandboxMemory(t *testing.T) {
-	source := "tpl-snap-pause-memory-snap"
-	dest := SandboxMemoryName("sb1")
-	stores := []struct {
-		name string
-		new  func(*fakeCowEngine) cow.Store
-	}{
-		{"xfs", func(e *fakeCowEngine) cow.Store { return &XfsCow{engine: e} }},
-		{"s3", func(e *fakeCowEngine) cow.Store { return &S3Cow{engine: e} }},
-	}
-	for _, tc := range stores {
-		t.Run(tc.name, func(t *testing.T) {
-			engine := &fakeCowEngine{}
-			store := tc.new(engine)
-			volume, err := store.CloneSandboxMemory(context.Background(), "sb1", source)
-			require.NoError(t, err)
-			require.NotNil(t, volume)
-			assert.Equal(t, dest, volume.VolumeName)
-			assert.Equal(t, cowKindVolume, volume.Kind)
-			assert.Equal(t, [][2]string{{source, dest}}, engine.createVolumeFromSnapshots)
-			assert.NotEmpty(t, volume.FilePath)
-		})
-		t.Run(tc.name+"/already exists", func(t *testing.T) {
-			engine := &fakeCowEngine{
-				createVolumeFromSnapshotErr: &cubecow.CowError{Code: cubecow.SemAlreadyExists, RawRC: int32(cubecow.SemAlreadyExists)},
-				volumeInfos:                 map[string]*cubecow.Volume{dest: {}},
-				activatePaths:               map[string]string{dest: "/dev/mapper/" + dest},
-			}
-			store := tc.new(engine)
-			volume, err := store.CloneSandboxMemory(context.Background(), "sb1", source)
-			require.NoError(t, err)
-			require.Equal(t, dest, volume.VolumeName)
-			assert.Equal(t, cowKindVolume, volume.Kind)
-			assert.Equal(t, "/dev/mapper/"+dest, volume.FilePath)
-		})
-		t.Run(tc.name+"/empty ids", func(t *testing.T) {
-			store := tc.new(&fakeCowEngine{})
-			_, err := store.CloneSandboxMemory(context.Background(), "", source)
-			require.Error(t, err)
-			_, err = store.CloneSandboxMemory(context.Background(), "sb1", "")
-			require.Error(t, err)
-		})
-		t.Run(tc.name+"/volume source", func(t *testing.T) {
-			volSrc := "tpl-snap-pause-memory"
-			engine := &fakeCowEngine{}
-			store := tc.new(engine)
-			volume, err := store.CloneSandboxMemory(context.Background(), "sb1", volSrc)
-			require.NoError(t, err)
-			require.Equal(t, dest, volume.VolumeName)
-			assert.Equal(t, cowKindVolume, volume.Kind)
-			assert.Equal(t, [][2]string{{volSrc, dest}}, engine.createVolumeFromSnapshots)
-			assert.Empty(t, engine.createSnapshots)
-			assert.Empty(t, engine.deletedSnapshots)
-		})
-	}
 }
 
 func TestTemplateArtifactsRejectAlreadyExists(t *testing.T) {
@@ -818,24 +751,6 @@ func TestRollbackDeriveNewGenRejectsExistingDifferentOrigin(t *testing.T) {
 }
 
 func TestResolveDynamicVolumePathsFillsEmptyDevicePath(t *testing.T) {
-	t.Run("s3", func(t *testing.T) {
-		engine := &fakeCowEngine{activatePaths: map[string]string{
-			"sb-1-rootfs-gen0": "/dev/nvme1n1",
-		}}
-		s := &local{s3CowManager: &S3Cow{engine: engine}}
-		info := &StorageInfo{
-			Backend: cow.BackendS3,
-			Volumes: map[string]*BackendFileInfo{
-				"root": {VolumeName: "sb-1-rootfs-gen0", Kind: cowKindVolume},
-				"keep": {VolumeName: "already", Kind: cowKindVolume, FilePath: "/dev/nvme0n1"},
-			},
-		}
-		require.NoError(t, s.resolveDynamicVolumePaths(context.Background(), info))
-		require.Equal(t, "/dev/nvme1n1", info.Volumes["root"].FilePath)
-		require.Equal(t, "/dev/nvme0n1", info.Volumes["keep"].FilePath)
-		require.Equal(t, []string{"sb-1-rootfs-gen0"}, engine.activatedVolumes)
-	})
-
 	t.Run("cubestor", func(t *testing.T) {
 		cubestor := &fakeCowVolumeManager{resolvePaths: map[string]string{
 			"sb-2-rootfs-gen0": "/dev/nvme2n1",

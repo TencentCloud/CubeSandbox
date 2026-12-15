@@ -201,7 +201,7 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 `.env` 优先于安装器进程环境，显式空值会清除旧配置，省略的键保留旧值。
 `CUBE_OPS_S3_ADDRESSING_STYLE` 为空时继承共享值。
 原有升级合并流程需要 `python3`。仓库仍使用独立的 `cube-ops` 存储桶，
-新的寻址方式不作用于 S3 Volume 插件和 S3lvol；它们的连接信息仍来自 `CUBE_S3_*`。
+新的寻址方式不作用于 S3 Volume 插件；其连接信息仍来自 `CUBE_S3_*`。
 
 ### OpenTelemetry 链路追踪（可选）
 
@@ -307,21 +307,16 @@ sudo ./down.sh
 sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
 
-### CubeS3lvol 的停止与升级语义
+### CubeS3lvol 移除说明
 
-> **即将废弃（自 v0.9.0 起，计划在 v1.0.0 移除）：**
-> CubeS3lvol（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）即将废弃，跨机快照与暂停恢复请改用 JuiceFS（`ONE_CLICK_ENABLE_JFS=1`、`backend=jfs`）。S3 Volume 插件与 S3 制品存储不受影响。
-
-CubeS3lvol（s3lvol）作为 `cube-sandbox-*` 角色 target 的 `Wants=` 成员被统一管理：
-
-- **停止（`down.sh` / `systemctl stop cube-sandbox-{control,compute}.target`）**：s3lvol 单元会走 `cube-s3lvol-stop.sh` 的**条件卸载**——target 进程存活时完整执行 `rcow_stop.sh`（断开 initiator → 卸载 lvstore/回刷 → 终止 target），target 已崩溃时只清理 target 侧残留、绝不断开 NVMf initiator。`down.sh` 只停止服务，**不删除任何数据**（`/data/cubelet/rcow/wal_bdev.img` 与 bstore 元数据保留），再次启动走 attach/replay 恢复。
-- **升级（`install.sh` 升级模式）**：组件安装到**版本化目录**（`CubeS3lvol-<version>/`），裸名 `CubeS3lvol` 是指向它的软链；被替换的版本保留在旁边，更旧的会被清理。
-  - **首次升级**（旧装、或 target 过旧无法自述盘上格式、或脚本早于改名 `rcow_upgrade.sh`）：target 走**停止再启动**，仅这一次有中断。具体原因由 `install.sh` 说明。
-  - **此后每次升级都是原地热升级**：在线 checkpoint、直接 kill，替换进程重建同一套 NQN/(subsys, nsid)/UUID 网格，因此 host 重连到同一个 `/dev/nvmeXnY`，sandbox 的 I/O 只是暂停（约 8s）。initiator 全程不断开，lvstore 从不卸载。checkpoint 没能推上去的数据在共享内存 write-back 环里，不在磁盘 WAL 中，由同一节点上的替换进程 replay 这个环。节点重启会丢掉还没进入 S3 的记录。kill 前的 flush 默认被跳过（`RCOW_HOT_FLUSH_MS=0`）。新进程已经在服务，或已经 attach 了 lvstore 之后，脚本拒绝回滚到旧二进制。该步骤在 `install.sh` 停掉其它组件**之前**运行，因为 prepare 与 layout 快照都需要活着的 target 和 S3 端点。
-  - 若替换后布局未能完整恢复，只有新进程既没有开始服务、也没有 attach lvstore 时才会**回滚**到上一版本。已经服务或已经 attach 的，脚本让新版本继续跑。`install.sh` 仍会把其余部分装完，然后以非零退出。发生回滚时节点是完整的，但 s3lvol 仍是旧版本。
-  - `wal_bdev.img` **永不覆盖**（仅首次安装创建，其尺寸固定 journal/WAL 布局），`.one-click.env` 中 `RCOW_*` 配置经升级合并保留。热升级的两个旋钮 `RCOW_HOT_FLUSH_MS`（默认 `0`，跳过 kill 前 flush）与 `RCOW_HOT_PREPARE_SUSPEND_MS`（默认 `60000`，单次 flusher hold 的上限）也会写入 `.one-click.env`，可直接按常规 `.env` 方式调整。
-- **启停开关**：推荐 `ONE_CLICK_ENABLE_S3LVOL=0|1 ./install.sh`（upgrade 同样生效）。或在包内 `.env` **只写这一项** 再重跑 `install.sh`。不要整份 `cp env.example .env` 再 upgrade，否则这个开关会被重置成 `0`。不必再手改 `.one-click.env`。也可以直接 `systemctl enable/disable cube-sandbox-s3lvol.service`。`CUBE_PVM_ENABLE` 遵循同样规则：出现在 `.env` 或进程环境中即视为显式设置（整份 `cp` 同样会把它重置为 `0`）。
-- **S3 后端**：启用后 `install.sh` 用 `CUBE_S3_*` 自动写出 `/data/cubelet/s3.cfg`（默认对接内置 MinIO；配了外部 S3 就跟外部走）。s3lvol 使用独立桶 `CUBE_S3LVOL_BUCKET`（默认 `cube-s3lvol`），与 volume 插件的 `cube-volumes` 分开。supervisor 启动前会用 stdlib SigV4 工具幂等建桶，不依赖 awscli。手写且不含 one-click sentinel 的 `s3.cfg` 不会被覆盖。开发机上旧的 `/data/cubelet/cos.cfg` **不会回落**，请改名为 `s3.cfg` 并换成新字段名。
+CubeS3lvol（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）已在 v1.0.0 移除。
+设置 `ONE_CLICK_ENABLE_S3LVOL=1` 现在会直接报错退出。升级时若仍存在宿主机残留
+（旧服务、`/data/cubelet/s3.cfg`、`/data/cubelet/rcow/wal_bdev.img`、
+`/data/cubelet/storage/s3`）或数据库中 `backend='s3'` 的记录，一键安装会阻止升级。
+可在交互式终端确认，或设置 `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`；确认后会移除旧服务
+与 logrotate 策略，但保留本地 WAL、配置、存储目录和 `cube-s3lvol` 桶，由运维手动清理。
+跨机场景请改用 `ONE_CLICK_ENABLE_JFS=1`（`backend=jfs`）或
+`ONE_CLICK_ENABLE_CUBESTOR=1`（`backend=cubestor`）。
 
 控制节点安装完成后，可以打开 Dashboard：
 
@@ -600,8 +595,6 @@ export E2B_API_KEY=e2b_000000
 - 若启用 `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` 且 `/etc/docker/daemon.json` 已存在，需要 `python3`
 - 若打包内 `Cubelet/config/config.toml` 启用了 `storage_backend = "cubecow"`，还会额外检查：
   `mkfs.ext4`、`mount`、`umount`、`losetup`
-- 若 `ONE_CLICK_ENABLE_S3LVOL=1` 且包内存在 `CubeS3lvol/bin/s3lvol_tgt`，还会额外检查：
-  `nvme`（nvme-cli）、`python3`、`truncate`，`s3lvol_tgt` 剩余的共享库（`ldd`；OpenSSL 已静态链入），以及（x86_64）`/proc/cpuinfo` 里的 `avx2`。发布包按 Haswell/AVX2 编，不是打包机的 `native`。缺 `nvme` 时 `install.sh` 会通过系统包管理器自动安装 `nvme-cli`。系统 `python3` 必须能跑通 `CubeS3lvol/scripts/rpc.py --help`（3.8 即可；发布包里的启动器会补上 SPDK 客户端所需的 3.9 `argparse` 接口）。
 
 推荐安装包（覆盖上述 `cubecow` 依赖）：
 
@@ -617,17 +610,6 @@ sudo apt-get install -y e2fsprogs util-linux
 # OpenCloudOS / RHEL / CentOS
 sudo dnf install -y e2fsprogs util-linux || \
 sudo yum install -y e2fsprogs util-linux
-```
-
-启用 `ONE_CLICK_ENABLE_S3LVOL=1` 时额外安装包（库依赖；`nvme-cli` 由 `install.sh` 自动安装）：
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y python3 libaio1 libnuma1 uuid-runtime
-
-# OpenCloudOS / RHEL / CentOS
-sudo dnf install -y python3 libaio libnuma libuuid || \
-sudo yum install -y python3 libaio libnuma libuuid
 ```
 
 ### control 角色（`install.sh`，默认）
@@ -658,8 +640,6 @@ sudo yum install -y python3 libaio libnuma libuuid
 - 若启用 `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` 且 `/etc/docker/daemon.json` 已存在，需要 `python3`
 - 若打包内 `Cubelet/config/config.toml` 启用了 `storage_backend = "cubecow"`，还会额外检查：
   `mkfs.ext4`、`mount`、`umount`、`losetup`
-- 若 `ONE_CLICK_ENABLE_S3LVOL=1` 且包内存在 `CubeS3lvol/bin/s3lvol_tgt`，还会额外检查：
-  `nvme`（nvme-cli）、`python3`、`truncate`，`s3lvol_tgt` 剩余的共享库（`ldd`；OpenSSL 已静态链入），以及（x86_64）`/proc/cpuinfo` 里的 `avx2`。发布包按 Haswell/AVX2 编，不是打包机的 `native`。缺 `nvme` 时 `install.sh` 会通过系统包管理器自动安装 `nvme-cli`。系统 `python3` 必须能跑通 `CubeS3lvol/scripts/rpc.py --help`（3.8 即可；发布包里的启动器会补上 SPDK 客户端所需的 3.9 `argparse` 接口）。
 
 推荐安装包（覆盖上述 `cubecow` 依赖）：
 
@@ -675,17 +655,6 @@ sudo apt-get install -y e2fsprogs util-linux
 # OpenCloudOS / RHEL / CentOS
 sudo dnf install -y e2fsprogs util-linux || \
 sudo yum install -y e2fsprogs util-linux
-```
-
-启用 `ONE_CLICK_ENABLE_S3LVOL=1` 时额外安装包（库依赖；`nvme-cli` 由 `install.sh` 自动安装）：
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y python3 libaio1 libnuma1 uuid-runtime
-
-# OpenCloudOS / RHEL / CentOS
-sudo dnf install -y python3 libaio libnuma libuuid || \
-sudo yum install -y python3 libaio libnuma libuuid
 ```
 
 ## 前置条件

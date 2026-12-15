@@ -25,7 +25,6 @@ AGENT_EXT4_CONTAINER_DIR := /workspace/$(patsubst $(ROOT_DIR)/%,%,$(abspath $(AG
 MANUAL_DEPLOY_SCRIPT ?= $(ROOT_DIR)/deploy/one-click/deploy-manual.sh
 WEB_DIR ?= $(ROOT_DIR)/web
 CUBECOW_DIR ?= $(ROOT_DIR)/cubecow
-CUBES3LVOL_DIR ?= $(ROOT_DIR)/CubeS3lvol
 CUBELET_COW_THIRD_PARTY_DIR ?= $(ROOT_DIR)/Cubelet/third_party/cubecow
 COW_STATICLIB ?= $(CUBELET_COW_THIRD_PARTY_DIR)/lib/libcubecow.a
 COW_HEADER ?= $(CUBELET_COW_THIRD_PARTY_DIR)/include/cubecow.h
@@ -143,8 +142,6 @@ help:
 	@printf "  cubelet       Build cubelet and cubecli in Docker\n"
 	@printf "  cubevsmapdump Build CubeVS eBPF business map dump tool in Docker\n"
 	@printf "  cubecow-sdk   Build cubecow static library for Cubelet\n"
-	@printf "  cube-s3lvol   Build CubeS3lvol (s3lvol) release in Docker\n"
-	@printf "  cube-s3lvol-test Run CubeS3lvol offline integration tests in Docker\n"
 	@printf "  cubecow-smoke Build cubecow smoke test CLI in Docker\n"
 	@printf "  cubecow-test-native Build SDK artifacts and run native tests in Docker\n"
 	@printf "  cube-volume-s3 Build the S3-compatible Volume plugin in Docker\n"
@@ -211,32 +208,20 @@ help:
 	@printf "  - Run 'make builder-image' first if image %s is missing\n" "$(BUILDER_IMAGE)"
 
 .PHONY: builder-image
-# Context is the repo root (Dockerfile COPYs CubeS3lvol/setup_dep.sh + patches/).
-# Rebuilds when the image's s3lvol SPDK/AWS stamps no longer match the current
-# pin + patches (toolchain layers stay cached). BUILDER_FORCE_REBUILD=1 forces it.
+# Context is the repo root (the Dockerfile COPYs in-tree sources).
+# Rebuilds only when the image is missing or BUILDER_FORCE_REBUILD=1; existing
+# toolchain layers stay cached.
 builder-image:
-	@expected_spdk="$$($(CUBES3LVOL_DIR)/setup_dep.sh --print-stamp spdk)"; \
-	expected_aws="$$($(CUBES3LVOL_DIR)/setup_dep.sh --print-stamp aws)"; \
-	need_build=0; \
+	@need_build=0; \
 	if [ -n "$(BUILDER_FORCE_REBUILD)" ]; then \
 		need_build=1; \
 	elif ! docker image inspect $(BUILDER_IMAGE) >/dev/null 2>&1; then \
 		need_build=1; \
-	else \
-		actual_spdk="$$(docker image inspect -f '{{index .Config.Labels "org.cubesandbox.s3lvol.spdk-stamp"}}' $(BUILDER_IMAGE) 2>/dev/null || true)"; \
-		actual_aws="$$(docker image inspect -f '{{index .Config.Labels "org.cubesandbox.s3lvol.aws-stamp"}}' $(BUILDER_IMAGE) 2>/dev/null || true)"; \
-		if [ "$$actual_spdk" != "$$expected_spdk" ] || [ "$$actual_aws" != "$$expected_aws" ]; then \
-			printf 'Builder image %s s3lvol stamps stale (spdk %s -> %s, aws %s -> %s), rebuilding\n' \
-				"$(BUILDER_IMAGE)" "$${actual_spdk:-none}" "$$expected_spdk" "$${actual_aws:-none}" "$$expected_aws"; \
-			need_build=1; \
-		fi; \
 	fi; \
 	if [ "$$need_build" -eq 0 ]; then \
-		printf 'Builder image %s already present and s3lvol stamps match, skipping build (set BUILDER_FORCE_REBUILD=1 to rebuild)\n' "$(BUILDER_IMAGE)"; \
+		printf 'Builder image %s already present, skipping build (set BUILDER_FORCE_REBUILD=1 to rebuild)\n' "$(BUILDER_IMAGE)"; \
 	else \
 		docker build $(if $(filter-out 0,$(BUILDER_FORCE_REBUILD)),--no-cache) $(BUILDER_BUILD_ARGS) \
-			--build-arg S3LVOL_SPDK_STAMP="$$expected_spdk" \
-			--build-arg S3LVOL_AWS_STAMP="$$expected_aws" \
 			-t $(BUILDER_IMAGE) -f $(BUILDER_DOCKERFILE) .; \
 	fi
 
@@ -306,47 +291,6 @@ ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
 else
 	$(MAKE) builder-image
 	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk'
-endif
-
-# cube-s3lvol: build the CubeS3lvol release in Docker, mirroring track_s3lvol.
-# setup_dep.sh reuses /opt/s3lvol-* from the builder when stamps match.
-.PHONY: cube-s3lvol
-cube-s3lvol:
-ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
-	@mkdir -p "$(OUTPUT_DIR)/CubeS3lvol"
-	cd "$(CUBES3LVOL_DIR)" && AWS_BUILD_TYPE=RelWithDebInfo ./setup_dep.sh --jobs "$$(nproc)"
-	cd "$(CUBES3LVOL_DIR)" && AWS_BUILD_TYPE=RelWithDebInfo make S3LVOL_BUILD_TYPE=release -j"$$(nproc)"
-	cd "$(CUBES3LVOL_DIR)" && AWS_BUILD_TYPE=RelWithDebInfo ./make_release.sh --no-tar --skip-smoke --version "$(CUBE_VERSION)" --outdir "$(OUTPUT_DIR)/CubeS3lvol"
-	@printf 'CubeS3lvol release: %s/CubeS3lvol/s3lvol-*/ (bin/s3lvol_tgt + scripts/ + VERSION)\n' "$(OUTPUT_DIR)"
-else
-	$(MAKE) builder-image
-	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cube-s3lvol'
-endif
-
-# cube-s3lvol-test: the CI gate (check-rules + debug make + check-offline).
-# Journal/wal/cache/local_dev tests write aio files under /data; tmpfs keeps
-# that off the host. The DPDK EAL tests (--no-huge) still need locked memory,
-# /sys cgroup/cpu topology, and a writable runtime dir; a non-root docker
-# process cannot initialise the EAL (spdk_env_init -> exit 77). Same privileged
-# root pattern as cubevs-test. Incremental setup_dep.sh / make do not rewrite
-# existing 1000-owned deps. setup_dep.sh is incremental.
-.PHONY: cube-s3lvol-test
-cube-s3lvol-test:
-ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
-	cd "$(CUBES3LVOL_DIR)" && ./setup_dep.sh --jobs "$$(nproc)"
-	cd "$(CUBES3LVOL_DIR)" && make check-rules
-	cd "$(CUBES3LVOL_DIR)" && make -j"$$(nproc)"
-	cd "$(CUBES3LVOL_DIR)" && mkdir -p /tmp/s3lvol-dpdk && \
-		RTE_RUNTIME_DIR=/tmp/s3lvol-dpdk make check-offline
-	cd "$(CUBES3LVOL_DIR)" && rm -f test/integration/s3_dynamic_json_test && \
-		$(MAKE) -C test/integration S3LVOL_ASAN=1 s3_dynamic_json_test && \
-		ASAN_OPTIONS=detect_leaks=1 ./test/integration/s3_dynamic_json_test
-else
-	$(MAKE) builder-image
-	$(MAKE) builder-run \
-		BUILDER_USER=0:0 \
-		BUILDER_RUN_EXTRA_MOUNTS='--privileged --tmpfs /data:rw,mode=1777 --ulimit memlock=-1' \
-		BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cube-s3lvol-test'
 endif
 
 .PHONY: cubecow-clean

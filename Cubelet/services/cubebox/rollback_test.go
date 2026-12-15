@@ -69,7 +69,7 @@ func TestSnapshotStateDirUsesSnapshotSubdir(t *testing.T) {
 
 func TestDeactivateRollbackPackageObjectsHandlesNil(t *testing.T) {
 	require.NotPanics(t, func() {
-		deactivateRollbackPackageObjects(context.Background(), "s3", nil, false)
+		deactivateRollbackPackageObjects(context.Background(), "xfs", nil, false)
 	})
 }
 
@@ -85,8 +85,6 @@ func TestDeactivateRollbackPackageObjectsKeepsMemoryAfterRestore(t *testing.T) {
 		restored bool
 		want     []string
 	}{
-		{name: "s3 restore succeeded keeps memory attached", backend: "s3", restored: true, want: []string{"tpl-snap-1-rootfs"}},
-		{name: "s3 restore failed releases both", backend: "s3", restored: false, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
 		{name: "cubestor restore succeeded keeps memory attached", backend: "cubestor", restored: true, want: []string{"tpl-snap-1-rootfs"}},
 		{name: "cubestor restore failed releases both", backend: "cubestor", restored: false, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
 		{name: "xfs releases both as before", backend: "xfs", restored: true, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},

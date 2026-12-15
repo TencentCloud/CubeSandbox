@@ -37,7 +37,6 @@ assert_contains "${enable}" '[[ "${role}" != "compute" ]]'
 assert_contains "${enable}" 'bash "${SCRIPT_DIR}/mount.sh"'
 assert_contains "${enable}" 'minio-postcheck.sh'
 assert_contains "${enable}" 'cubestor_env.sh'
-assert_contains "${helper}" 'collides with CubeS3lvol'
 assert_contains "${install}" 'initializing Cubestor JuiceFS volume (control node)'
 assert_contains "${install}" 'DEPLOY_ROLE}" != "compute"'
 assert_contains "${install}" 'minio-postcheck.sh'
@@ -110,17 +109,6 @@ if cubestor_url_has_password "${CUBE_CUBESTOR_META_URL}"; then
 fi
 
 die() { printf '%s\n' "$*" >&2; exit 7; }
-cubestor_kernel_module_ready() { return 0; }
-ONE_CLICK_ENABLE_S3LVOL=1
-CUBE_CUBESTOR_NVME_PORT=4420
-RCOW_LISTEN_PORT=4420
-set +e
-( cubestor_check_kernel_and_ports nvme >/dev/null ) 2>"${TMP_DIR}/port.err"
-port_rc=$?
-set -e
-[[ "${port_rc}" -eq 7 ]] || fail "port collision must fail (rc=${port_rc})"
-grep -q 'collides with CubeS3lvol' "${TMP_DIR}/port.err" || fail "port collision error is missing"
-
 # Explicit 0 is operator intent, so the v0.8 hint must not be selected.
 dotenv="${TMP_DIR}/explicit-off.env"
 printf 'ONE_CLICK_ENABLE_CUBESTOR=0\n' > "${dotenv}"
@@ -283,11 +271,11 @@ EOF
 chmod 0755 "${pc_bin}/docker" "${pc_bin}/curl" "${pc_bin}/python3"
 PC_LOG="${TMP_DIR}/pc.log"
 : > "${PC_LOG}"
-mkdir -p "${TMP_DIR}/pc-root/CubeS3lvol/scripts" "${TMP_DIR}/pc-root/scripts/systemd" "${TMP_DIR}/pc-root/scripts/common"
-: > "${TMP_DIR}/pc-root/CubeS3lvol/scripts/s3_bucket.py"
+mkdir -p "${TMP_DIR}/pc-root/scripts/systemd" "${TMP_DIR}/pc-root/scripts/common"
 sed "s|^TOOLBOX_ROOT=.*|TOOLBOX_ROOT=\"${TMP_DIR}/pc-root\"|" \
   "${ONE_CLICK_DIR}/scripts/systemd/common.sh" > "${TMP_DIR}/pc-root/scripts/systemd/common.sh"
 cp "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" "${TMP_DIR}/pc-root/scripts/systemd/minio-postcheck.sh"
+cp "${ONE_CLICK_DIR}/scripts/systemd/s3_bucket.py" "${TMP_DIR}/pc-root/scripts/systemd/s3_bucket.py"
 cp "${ONE_CLICK_DIR}/scripts/common/"*.sh "${TMP_DIR}/pc-root/scripts/common/"
 env -i PATH="${pc_bin}:/usr/bin:/bin" \
   ONE_CLICK_RUNTIME_ENV_FILE="${postcheck_env}" \

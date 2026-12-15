@@ -10,10 +10,10 @@ option go_package = "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/sna
 
 // Snapshot is Cubelet's snapshot control-plane service.
 // Status is the upload query CubeMaster polls for remote_status.
-// State comes from cubecow_get_volume_info export_status
-// (NONE→pending, INPROGRESS→running, DONE→ready).
-// BatchStatus is for ops tooling (e.g. cubemastercli --s3 list) to query
-// many snapshot packages on one node in a single RPC.
+// State reports the backend's own publish readiness
+// (pending / running / ready / failed).
+// BatchStatus is for ops tooling to query many snapshot packages on one node
+// in a single RPC.
 service Snapshot {
   rpc Status(StatusRequest) returns (StatusResponse);
   rpc BatchStatus(BatchStatusRequest) returns (BatchStatusResponse);
@@ -22,7 +22,7 @@ service Snapshot {
 message StatusRequest {
   string request_id = 1;
   string snapshot_id = 2;
-  // xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs.
+  // xfs｜jfs｜cubestor; empty defaults to xfs.
   string backend = 3;
   // When > 0, hold the reply until the upload state is ready or failed, or
   // this many milliseconds pass, so the caller learns of it at once instead
@@ -45,7 +45,7 @@ message StatusResponse {
 
 message StatusQuery {
   string snapshot_id = 1;
-  // xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs.
+  // xfs｜jfs｜cubestor; empty defaults to xfs.
   string backend = 2;
 }
 

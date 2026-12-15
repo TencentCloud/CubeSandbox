@@ -12,7 +12,7 @@ publish = false
 # on stdout, not on the cubecow lib itself. The smoke test therefore
 # builds standalone with a very slim dependency tree and, if desired,
 # can be cross-compiled to musl for a "scp and run" workflow just like
-# `examples/s3_rpc_smoke`.
+# separate example crate.
 [workspace]
 
 [[bin]]

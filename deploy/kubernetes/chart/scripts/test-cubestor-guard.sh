@@ -351,15 +351,26 @@ expect_fail cs-jfs-meta-overlap "must not share the same JuiceFS metadata URL" \
   --set cubeCubestor.enabled=true \
   --set-string cubeJuiceFS.metadata.url=redis://redis.example:6379/0 \
   --set-string cubeCubestor.metadata.url=redis://redis.example:6379/0
+expect_fail cs-removed-s3lvol "cubeS3lvol.enabled=true" \
+  --set cubeS3lvol.enabled=true
+# Old values may still carry cubeS3lvol.enabled=false (--reuse-values); that
+# must render, and the acknowledgement must reach CubeMaster.
+helm template cs-s3lvol-off "$CHART_DIR" $COMMON_SETS \
+  --set cubeS3lvol.enabled=false > "$TMP_DIR/s3lvol-off.yaml"
+helm template cs-s3lvol-ack "$CHART_DIR" $COMMON_SETS \
+  --set migration.s3lvolRemovalAck=true > "$TMP_DIR/s3lvol-ack.yaml"
+grep -A1 -q 'name: CUBE_CONFIRM_S3LVOL_REMOVAL' "$TMP_DIR/s3lvol-ack.yaml" \
+  || { echo "migration.s3lvolRemovalAck=true must set CUBE_CONFIRM_S3LVOL_REMOVAL" >&2; exit 1; }
+grep -A1 'name: CUBE_CONFIRM_S3LVOL_REMOVAL' "$TMP_DIR/s3lvol-ack.yaml" | grep -q 'value: "1"' \
+  || { echo "migration.s3lvolRemovalAck=true must set CUBE_CONFIRM_S3LVOL_REMOVAL=1" >&2; exit 1; }
+# The upgrade-only residue lookups must render even when no cluster is reachable.
+helm template cs-upgrade "$CHART_DIR" $COMMON_SETS --is-upgrade > "$TMP_DIR/upgrade.yaml"
 expect_fail cs-bad-rundir "dedicated clean absolute path" \
   --set cubeCubestor.enabled=true \
   --set-string cubeCubestor.runDir=/run
 expect_fail cs-bad-frontend "must be nvme or nbd" \
   --set cubeCubestor.enabled=true \
   --set-string cubeCubestor.frontend.type=iscsi
-expect_fail cs-s3lvol-port "collides with cubeS3lvol.listenPort" \
-  --set cubeCubestor.enabled=true \
-  --set cubeS3lvol.enabled=true
 expect_fail cs-no-minio "storage.bucket is required" \
   --set cubeCubestor.enabled=true \
   --set minio.enabled=false \

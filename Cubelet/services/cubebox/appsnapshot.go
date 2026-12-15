@@ -176,13 +176,6 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	})
 
 	stepLog.Info("Step 1: Creating cubebox...")
-	ctx, releaseMetadataWrite, err := storage.BeginS3PackageWrite(ctx, backend, templateID)
-	if err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
-		rsp.Ret.RetMsg = err.Error()
-		return rsp, nil
-	}
-	defer releaseMetadataWrite()
 	createRsp, err := s.Create(ctx, createReq)
 	if err != nil {
 		stepLog.Errorf("Failed to create cubebox: %v", err)
@@ -310,7 +303,6 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	snapshotPath := layout.Home
 	rsp.SnapshotPath = snapshotPath
 	cleanupSnapshotObjectsOn := func(c context.Context) {
-		layout.releaseMetadata(c)
 		cleanupCowSnapshotObjectsOn(c, stepLog, backend, memoryObject, rootfsObject)
 		layout.discardTmpDir()
 	}
@@ -481,12 +473,6 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	envdVersion := templateEnvdVersion(createReq, s.collectEnvdVersion(ctx, sandboxID), envdHash)
 
 	stepLog.Infof("Step 5: Destroying temporary cubebox (templateID=%s)...", templateID)
-	if err := storage.ValidateStagedPackage(backend, layout.MetaWork, true); err != nil {
-		cleanupSnapshotObjects()
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = fmt.Sprintf("invalid snapshot metadata: %v", err)
-		return rsp, nil
-	}
 	destroyCtx, destroyCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer destroyCancel()
 	destroyCtx = inheritIncomingMetadata(destroyCtx, ctx)
@@ -626,15 +612,6 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		// operators notice drift between master and cubelet local view.
 		stepLog.Warnf("failed to persist snapshot catalog for %s: %v", templateID, catalogErr)
 	}
-	if err := finalizePublishedPackage(
-		ctx, stepLog, backend, templateID, snapshotPath, catalogErr == nil,
-		cleanupSnapshotObjectsOn, nil,
-	); err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = err.Error()
-		return rsp, nil
-	}
-
 	// JFS templates become eligible for cross-node use when this call succeeds.
 	// The builder must drain its writeback cache before Master publishes READY.
 	if err := waitJFSTemplateUpload(ctx, backend, templateID); err != nil {
@@ -1059,7 +1036,7 @@ func deactivateCowSnapshotObjects(ctx context.Context, stepLog *log.CubeWrapperL
 func deactivateCowSnapshotObjectsOn(ctx context.Context, stepLog *log.CubeWrapperLogEntry, backend string, memoryObject, rootfsObject *storage.CowSnapshotObject) error {
 	// Reflink objects are ordinary files and have no activation lifecycle.
 	// They were just created successfully, so calling Deactivate would only
-	// revalidate each file. S3 must still flush and release its active lvols.
+	// revalidate each file.
 	if cow.IsReflinkBackend(backend) {
 		return nil
 	}

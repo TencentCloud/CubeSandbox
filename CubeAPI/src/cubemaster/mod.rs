@@ -866,7 +866,7 @@ pub struct CreateSandboxRequest {
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub auto_resume: bool,
 
-    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted keeps the historical Cubelet default.
+    /// CoW backend (xfs | jfs | cubestor). Omitted keeps the historical Cubelet default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
@@ -2569,7 +2569,7 @@ pub struct CreateTemplateFromImageReq {
     /// Configure application CA environment defaults (server default: true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_cube_ca_env: Option<bool>,
-    /// CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs"); empty means historical xfs path.
+    /// CoW backend ("xfs" | "jfs" | "cubestor"); empty means historical xfs path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

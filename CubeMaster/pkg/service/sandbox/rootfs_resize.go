@@ -226,7 +226,6 @@ func ResolveRootfsResizePlan(
 	baseReq *types.CreateCubeSandboxReq,
 	rawTarget string,
 	snapshotRootfsBytes uint64,
-	backend string,
 ) (RootfsResizePlan, error) {
 	trimmed := strings.TrimSpace(rawTarget)
 	if trimmed == "" {
@@ -285,10 +284,6 @@ func ResolveRootfsResizePlan(
 		return RootfsResizePlan{}, fmt.Errorf("requested rootfs_size (%s) must be a multiple of 512Mi", targetQ.String())
 	}
 
-	if constants.IsS3Backend(backend) {
-		return RootfsResizePlan{}, fmt.Errorf("rootfs resize is not supported on s3 backend")
-	}
-
 	return RootfsResizePlan{
 		resize:  true,
 		targetQ: targetQ,
@@ -337,9 +332,8 @@ func ApplyRootfsResize(
 	baseReq, reqInOut *types.CreateCubeSandboxReq,
 	rawTarget string,
 	snapshotRootfsBytes uint64,
-	backend string,
 ) error {
-	plan, err := ResolveRootfsResizePlan(baseReq, rawTarget, snapshotRootfsBytes, backend)
+	plan, err := ResolveRootfsResizePlan(baseReq, rawTarget, snapshotRootfsBytes)
 	if err != nil {
 		return err
 	}

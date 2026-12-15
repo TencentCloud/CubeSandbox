@@ -78,7 +78,6 @@ The target lists its child services via `Wants=`; each service declares membersh
 | `cube-sandbox-cube-egress-net.service` | oneshot (no daemon) | — (TPROXY + ip rule) | control / compute | cubelet |
 | `cube-sandbox-cube-egress.service` | Docker container (host network) | `8080` HTTP / `8443` HTTPS / `9091` admin (loopback) | control / compute | docker, cubelet, cube-egress-net |
 | `cube-sandbox-jfs.service` | Docker container (FUSE mount) | — (FUSE mount, no TCP) | control / compute (optional, `ONE_CLICK_ENABLE_JFS`) | docker |
-| `cube-sandbox-s3lvol.service` | Host process (SPDK target) | Unix socket `/var/run/s3lvol.sock` | control / compute (optional, `ONE_CLICK_ENABLE_S3LVOL`) | minio |
 
 ### Startup dependency map (control node)
 
@@ -98,8 +97,7 @@ network-online.target
       └─ ops-agent.service (After=cubelet)
 
 optional / gated (not in target Wants=, enabled explicitly):
-   ├─ jfs.service (ONE_CLICK_ENABLE_JFS, FUSE mount, Before=cubelet)
-   └─ s3lvol.service (ONE_CLICK_ENABLE_S3LVOL, After=minio, Unix socket)
+   └─ jfs.service (ONE_CLICK_ENABLE_JFS, FUSE mount, Before=cubelet)
 ```
 
 Dependencies only express **startup ordering** via `After=` / `Wants=`. If an upstream service crashes at runtime, downstreams are **not** automatically restarted — cubelet won't be cycled just because cube-api died, and vice versa.
@@ -372,51 +370,11 @@ offset and leave leading holes). The path is configured via `log-file` in
 when `ONE_CLICK_ENABLE_CUBESTOR=1`, and any manual change to `log-file` must be
 mirrored in the logrotate policy.
 
-### Rotating S3lvol logs
+### Forcing an initial rotation
 
-When `ONE_CLICK_ENABLE_S3LVOL=1`, the same installer adds
-`/etc/cube-sandbox/logrotate.d/s3lvol` to the shared timer. It rotates the resolved
-`RCOW_LOG` (default `/data/log/rcow/s3lvol_tgt.log`) at 256 MiB, retains eight
-archives and uses `copytruncate` with delayed compression. The service reads
-the policy directory with the private state file
-`/var/lib/cube-sandbox-logrotate/status`; the distro daily job does not read it.
-Disabling S3lvol and re-running the installer removes only its policy. The timer
-is host-level, survives role shutdown/upgrades, and is removed by uninstall.
-
-The installer validates each candidate policy before replacing its live copy.
-A rejected candidate is saved outside the policy directory and leaves that live
-policy untouched. The two policies are independent: if the storage policy
-cannot be rendered (for example a relative `RCOW_LOG`) or is rejected, only it
-is skipped, and the CubeShim/VMM policy and the timer are still installed. A
-rejected CubeShim/VMM policy leaves the existing timer untouched.
-`ONE_CLICK_LOGROTATE_BIN` may select a custom executable; if it is missing,
-discovery falls back to PATH, `/usr/sbin/logrotate`, then `/usr/bin/logrotate`.
-
-The storage `firstaction` hook requires room for a full copy, delayed compression
-of the previous archive, and a reserve of at least 1 GiB when sharing the source
-filesystem or 512 MiB on a separate archive filesystem. `firstaction` runs
-before logrotate renames or compresses any archive, so insufficient space skips
-that entry and leaves both its log and its existing archives unchanged.
-`RCOW_LOG_RESERVE_BYTES` raises the reserve; it cannot lower the floor. This is
-a check, not a reservation against concurrent writes. `copytruncate` can lose
-log lines written while the active log is copied and truncated, which for a
-large log on a busy disk can take seconds; it does not modify WAL or volume
-contents.
-
-Set `RCOW_LOG_ARCHIVE_DIR` to choose the archive base. A per-source subdirectory
-keeps different logs separate and is recreated if it is removed. Paths and
-reserve settings are captured during installation and written to
-`.one-click.env`, so the policy and the storage service agree on the log path;
-re-run `install.sh` after editing them. `RCOW_LOG_RESTART_RETAIN` is different:
-it is read by `rcow_start.sh` when archiving a previous run, and keeps the
-newest N timestamped restart logs (one-click default 8). Every start writes one,
-including each crash restart, so a crash-looping target adds one every few
-seconds. An explicit empty value keeps all of them. Periodic rotation never
-scans or removes restart archives.
-
-For an existing oversized log, schedule the initial copy when disk IO is
-acceptable. Stop the shared timer, wait for an in-progress rotation to finish,
-then force only the storage policy with the same state and space guard:
+An oversized log can be rotated without waiting for the next hourly timer run.
+Stop the shared timer, wait for an in-progress rotation to finish, then force
+the installed policy:
 
 ```bash
 sudo systemctl stop cube-sandbox-logrotate.timer
@@ -426,31 +384,19 @@ done
 sudo install -d -m 0755 /var/lib/cube-sandbox-logrotate
 sudo /usr/sbin/logrotate --force \
     --state /var/lib/cube-sandbox-logrotate/status \
-    /etc/cube-sandbox/logrotate.d/s3lvol
+    /etc/cube-sandbox/logrotate.d/cubesandbox
 ```
 
 If `ONE_CLICK_LOGROTATE_BIN` selected another executable, use the path shown by
 `systemctl cat cube-sandbox-logrotate.service` instead of `/usr/sbin/logrotate`.
-Check the command's exit status and inspect the new `.1` archive in the policy's
-`olddir` directory before restarting the timer. On a space refusal, free space
-or select a larger archive filesystem and re-run the installer; do not truncate
-the source by hand. Restart the timer after the copy succeeds:
+Check the command's exit status and the new `.1` archive next to the source log,
+then restart the timer:
 
 ```bash
 sudo systemctl start cube-sandbox-logrotate.timer
 sudo systemctl list-timers cube-sandbox-logrotate.timer
 sudo journalctl -u cube-sandbox-logrotate.service -n 30
 ```
-
-There is no legacy-size refusal loop, bootstrap acceptance file, or fixed copy
-timeout. Without a manual initial rotation, the next scheduled size check uses
-the same guarded policy, including for an oversized log. Storage continues
-running throughout; the shared timer is paused only during the operator step.
-
-Kubernetes host-managed deployments can reuse `scripts/logrotate/s3lvol` and
-`s3lvol_policy.py` from the one-click bundle with their resolved host log path.
-They must install the helper and policy and arrange host scheduling explicitly;
-this change does not add Kubernetes scheduling.
 
 ### `journalctl` startup logs
 
@@ -630,7 +576,7 @@ sudo ss -lntp 'sport = :3000'
 | `cubelet` | ✅ | ✅ |
 | `cube-egress` / `cube-egress-net` | ✅ | ✅ |
 | `ops-agent` | ✅ | ✅ |
-| `jfs` / `s3lvol` (optional, gated) | ✅ | ✅ |
+| `jfs` (optional, gated) | ✅ | ✅ |
 
 ### See also
 

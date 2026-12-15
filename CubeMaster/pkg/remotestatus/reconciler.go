@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Package remotestatus writes the terminal remote_status of S3 / jfs rows
+// Package remotestatus writes the terminal remote_status of jfs / cubestor rows
 // that are still uploading (remote_status=inprogress). Watch settles a row
 // as soon as its Cubelet reports the upload done, by holding a
 // Snapshot.Status call open; the reconcile loop polls every row left over,
@@ -98,7 +98,7 @@ func Start(ctx context.Context, db *gorm.DB) {
 	})
 }
 
-// ReconcileOnce lists inprogress S3 rows on both snapshot tables, queries
+// ReconcileOnce lists inprogress shared-backend rows on both snapshot tables, queries
 // Cubelet Status, and writes ready／failed only while the row is still
 // inprogress.
 func ReconcileOnce(ctx context.Context, db *gorm.DB) {

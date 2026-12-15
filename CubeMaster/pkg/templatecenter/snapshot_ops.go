@@ -637,24 +637,11 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	}
 	exportUUIDs := ""
 	if constants.IsRemoteTrackedBackend(commitBackend) {
-		raw := strings.TrimSpace(commitRsp.GetRemoteUuids())
-		if constants.IsJFSBackend(commitBackend) || constants.IsCubestorBackend(commitBackend) {
-			// JFS readiness tracks writeback drain, not a set of paths that
-			// another node must import. The shared namespace needs no UUIDs.
-			// Cubestor merges its local overlay into the same shared namespace in
-			// the background, so it settles the same way.
-			snapUpdates["export_uuids"] = ""
-			snapUpdates["remote_status"] = constants.RemoteStatusInProgress
-		} else if raw != "" {
-			exportUUIDs = raw
-			snapUpdates["export_uuids"] = raw
-			snapUpdates["remote_status"] = constants.RemoteStatusInProgress
-		} else {
-			// Commit succeeded for the customer; export failed or returned
-			// empty — same-node restore still works, cross-node does not.
-			snapUpdates["export_uuids"] = ""
-			snapUpdates["remote_status"] = constants.RemoteStatusFailed
-		}
+		// JFS readiness tracks writeback drain and cubestor merges its local
+		// overlay into the same shared namespace in the background; neither
+		// needs a set of object paths another node must import.
+		snapUpdates["export_uuids"] = ""
+		snapUpdates["remote_status"] = constants.RemoteStatusInProgress
 	}
 	// Persist the version in the same completion transaction as READY rather
 	// than a second read-modify-write transaction after exposing the snapshot.
@@ -1059,18 +1046,14 @@ func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, n
 // has not finished yet.
 //
 // Only backends whose delete depends on the shared image are checked: XFS keeps
-// everything locally, and S3 delete removes its own uploaded objects without
-// coordinating with the uploader. For jfs/cubestor the shared image IS the
-// package, so deleting while a merge is still writing would either fail on the
-// local lock or leave a half-published image behind.
+// everything locally. For jfs/cubestor the shared image IS the package, so
+// deleting while a merge is still writing would either fail on the local lock
+// or leave a half-published image behind.
 func ensureSnapshotRemoteSettled(rec *models.SnapshotRecord, snapshotID string) error {
 	if rec == nil {
 		return nil
 	}
-	switch {
-	case constants.IsS3Backend(rec.Backend):
-		return nil
-	case !constants.IsRemoteTrackedBackend(rec.Backend):
+	if !constants.IsRemoteTrackedBackend(rec.Backend) {
 		return nil
 	}
 	switch strings.ToLower(strings.TrimSpace(rec.RemoteStatus)) {

@@ -261,7 +261,6 @@ pub async fn create_sandbox(
         )
         .await;
 
-    let requested_backend = body.backend.clone();
     let created = state.services.sandboxes.create_sandbox(body).await?;
     let sandbox_id = created.sandbox_id.clone();
 
@@ -275,14 +274,7 @@ pub async fn create_sandbox(
         )
         .await;
 
-    let mut headers = HeaderMap::new();
-    super::warn_and_attach_s3_deprecation(
-        "POST /sandboxes",
-        requested_backend.as_deref(),
-        &mut headers,
-    );
-
-    Ok((StatusCode::CREATED, headers, Json(created)))
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 // ─── POST /v2/sandboxes ────────────────────────────────────────────────────────

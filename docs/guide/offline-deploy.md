@@ -67,7 +67,6 @@ When no internal mirror is available (or it lacks the packages below), download 
 
 - `dnsmasq`: **mandatory** when the host does not run `systemd-resolved` / `resolvectl`; otherwise the DNS fallback attempts to install it online.
 - `s3fs` + `jq`: dependencies for S3 volume mounts. The installer attempts best-effort installation and only logs a warning on failure, so pre-install them in offline environments to avoid volume attach errors later.
-- `python3`, `nvme-cli`, `libaio`, `libnuma`, `libuuid`: only required when enabling CubeS3lvol (`ONE_CLICK_ENABLE_S3LVOL=1`).
 - `logrotate`: install if omitted from a minimal OS image.
 
 :::

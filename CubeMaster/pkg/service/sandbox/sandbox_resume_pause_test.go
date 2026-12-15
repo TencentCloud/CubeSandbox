@@ -214,7 +214,7 @@ func TestResumePeerAdoptionFailureRevertsResuming(t *testing.T) {
 	t.Cleanup(func() { pausesnap.Init(nil) })
 
 	const id, snap = "sb-adopt-fail", "snap-adopt-fail"
-	require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{SandboxID: id, SnapshotID: snap, Status: pausesnap.StatusReady, NodeID: "node-a", NodeIP: "10.0.0.1", Backend: "s3", RemoteStatus: "ready"}).Error)
+	require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{SandboxID: id, SnapshotID: snap, Status: pausesnap.StatusReady, NodeID: "node-a", NodeIP: "10.0.0.1", Backend: "jfs", RemoteStatus: "ready"}).Error)
 
 	p := gomonkey.NewPatches()
 	defer p.Reset()
@@ -252,7 +252,7 @@ func TestResumeFromPauseReservesSharedPluginVolume(t *testing.T) {
 	})
 	patches.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool { return true })
 	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
-		return &pausesnap.Record{SnapshotID: "snap-shared", Status: "READY", NodeIP: "127.0.0.1", Backend: "s3", RemoteStatus: "ready"}, nil
+		return &pausesnap.Record{SnapshotID: "snap-shared", Status: "READY", NodeIP: "127.0.0.1", Backend: "jfs", RemoteStatus: "ready"}, nil
 	})
 	patches.ApplyFuncReturn(pausesnap.BeginResume, "reserved", nil)
 	patches.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
@@ -433,7 +433,7 @@ func TestPauseNeedsRemoteStatusWatch(t *testing.T) {
 	require.True(t, pauseNeedsRemoteStatusWatch("jfs"))
 	require.True(t, pauseNeedsRemoteStatusWatch("juicefs"))
 	require.True(t, pauseNeedsRemoteStatusWatch("cubestor"))
-	require.True(t, pauseNeedsRemoteStatusWatch("s3"))
+	require.False(t, pauseNeedsRemoteStatusWatch("s3"), "removed backend is no longer polled")
 	require.False(t, pauseNeedsRemoteStatusWatch("xfs"))
 	require.False(t, pauseNeedsRemoteStatusWatch(""))
 }
@@ -447,7 +447,6 @@ func TestPausePackageNodes(t *testing.T) {
 		{"same node after IP change", "node-1", "10.0.0.1", "node-1", "10.0.0.2", "xfs", "", "10.0.0.2"},
 		{"blank origin", "", " ", "", "10.0.0.1", "jfs", "", "10.0.0.1"},
 		{"cross node xfs", "node-2", " 10.0.0.2 ", "node-1", "10.0.0.1", "xfs", "10.0.0.2", "10.0.0.2"},
-		{"cross node s3", "node-2", "10.0.0.2", "node-1", "10.0.0.1", "s3", "10.0.0.2", "10.0.0.2"},
 		{"cross node jfs", "node-2", "10.0.0.2", "node-1", "10.0.0.1", "jfs", "10.0.0.2", "10.0.0.1"},
 		{"cross node juicefs", "node-2", "10.0.0.2", "node-1", "10.0.0.1", "juicefs", "10.0.0.2", "10.0.0.1"},
 		{"cross node cubestor", "node-2", "10.0.0.2", "node-1", "10.0.0.1", "cubestor", "10.0.0.2", "10.0.0.1"},
@@ -650,7 +649,7 @@ func TestPauseResumePlacementInputPinsHostMount(t *testing.T) {
 	t.Parallel()
 	rec := &pausesnap.Record{
 		SnapshotID:   "snap-1",
-		Backend:      "s3",
+		Backend:      "jfs",
 		RemoteStatus: "ready",
 		NodeID:       "node-a",
 		NodeIP:       "10.0.0.1",
@@ -749,7 +748,7 @@ func TestResumePlacementHomesWhenCannotCrossNode(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, restoreplace.ErrScopeUnsatisfiable)
 
-	rec.Backend = "s3"
+	rec.Backend = "jfs"
 	rec.RemoteStatus = "inprogress"
 	got, err = resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", nil, nil))
 	require.NoError(t, err)
@@ -787,7 +786,7 @@ func TestResumePlacementCallsDecideWhenS3Ready(t *testing.T) {
 
 	got, err := resumePlacement(context.Background(), pauseResumePlacementInput(&pausesnap.Record{
 		SnapshotID:   "snap-1",
-		Backend:      "s3",
+		Backend:      "jfs",
 		RemoteStatus: "ready",
 		NodeID:       "node-a",
 		NodeIP:       "10.0.0.1",

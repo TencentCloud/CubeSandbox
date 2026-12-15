@@ -2135,15 +2135,6 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 			},
 		},
 		{
-			name:         "clone sandbox memory passes follow true",
-			source:       "tpl-snap-src-memory",
-			wantContains: "clone --follow true --priority 0 tpl-snap-src-memory sb-sb2-memory",
-			invoke: func(s *HybridStore) error {
-				_, err := s.CloneSandboxMemory(ctx, "sb2", "tpl-snap-src-memory")
-				return err
-			},
-		},
-		{
 			name:         "template build rootfs omits follow because legacy capture resumes build VM",
 			source:       "tpl-tpl1-build-rootfs",
 			wantContains: "clone --priority 30 tpl-tpl1-build-rootfs tpl-tpl1-rootfs",

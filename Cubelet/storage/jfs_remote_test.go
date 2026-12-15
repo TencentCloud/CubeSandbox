@@ -351,7 +351,7 @@ func TestDeleteSnapshotCatalogForClearsOnlyJFSUploadTracker(t *testing.T) {
 	jfsUploadTrackers.Store(id, tracker)
 	t.Cleanup(func() { jfsUploadTrackers.Delete(id) })
 
-	DeleteSnapshotCatalogFor(cow.BackendS3, id)
+	DeleteSnapshotCatalogFor(cow.BackendXFS, id)
 	actual, ok := jfsUploadTrackers.Load(id)
 	require.True(t, ok)
 	require.Same(t, tracker, actual)

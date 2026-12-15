@@ -100,7 +100,7 @@ func TestResumeDispatchCAS(t *testing.T) {
 	require.Equal(t, marker, r.LastError)
 	_, err = BeginResume(ctx, "s", "snap", "other", "127.0.0.3", "r2")
 	require.ErrorIs(t, err, ErrNotFound)
-	require.ErrorIs(t, Complete(ctx, "s", "snap", "source", "127.0.0.1", "cubebox", nil, ""), ErrNotFound)
+	require.ErrorIs(t, Complete(ctx, "s", "snap", "source", "127.0.0.1", "cubebox", nil), ErrNotFound)
 	MarkDeleteFailed(ctx, "s", "snap", "late delete failure")
 	require.ErrorIs(t, FinishResume(ctx, "s", "snap", "wrong"), ErrNotFound)
 	require.Error(t, Delete(ctx, "snap"), "a stale generic cleanup must not erase an active reservation")

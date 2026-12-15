@@ -79,7 +79,7 @@ func resolvePersistedCreateBackend(req *sandboxtypes.CreateCubeSandboxReq) (stri
 
 func isPinnedSnapshotBackend(raw string) bool {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case constants.SnapshotBackendXFS, constants.SnapshotBackendS3,
+	case constants.SnapshotBackendXFS,
 		constants.SnapshotBackendJFS, constants.SnapshotBackendCubestor:
 		return true
 	default:

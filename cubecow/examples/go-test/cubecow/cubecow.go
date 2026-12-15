@@ -96,19 +96,12 @@ type Engine struct {
 }
 
 // Volume holds volume information returned by the engine.
-//
-// ExportUUID/ExportStatus/Deletable are populated only when the entry
-// is an exported snapshot; see the S3 backend design doc §2.8 for the
-// underlying rcow_get_snapshot_status contract.
 type Volume struct {
 	Name          string `json:"name"`
 	SizeBytes     uint64 `json:"size_bytes"`
 	DevicePath    string `json:"device_path"`
 	SnapshotCount int32  `json:"snapshot_count"`
 	CreatedAt     string `json:"created_at"`
-	ExportUUID    string `json:"export_uuid"`
-	ExportStatus  string `json:"export_status"`
-	Deletable     *bool  `json:"deletable"`
 }
 
 // Snapshot holds snapshot information returned by the engine.
@@ -248,8 +241,7 @@ func (e *Engine) ResizeVolume(name string, newSizeBytes uint64) (uint64, uint64,
 // GetVolumeInfo retrieves volume/snapshot information by name.
 //
 // The FFI layer returns a single JSON object; see cubecow.h /
-// cubecow_get_volume_info for the exact schema, including the S3
-// export_uuid / export_status / deletable fields.
+// cubecow_get_volume_info for the exact schema.
 func (e *Engine) GetVolumeInfo(name string) (*Volume, error) {
 	cName := C.CString(name)
 	defer C.free(unsafe.Pointer(cName))
