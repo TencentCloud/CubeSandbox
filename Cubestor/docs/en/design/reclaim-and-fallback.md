@@ -40,6 +40,9 @@ Both reclaim and fallback respond to low local disk space, with different roles:
 
 **Fallback** acts on the device write path: when local free space drops to or below `shared-fallback-low` (default 2048 MiB), new device writes go to the shared baseline instead of the local layer, the local map entry clears to `ABSENT`, and `FALLBACK` is set. Writes return to the local layer once free space recovers to `shared-fallback-high` (default 4096 MiB). This is a single-node emergency escape hatch, not a multi-writer protocol — concurrent fallback writes from multiple nodes to the same baseline would overwrite each other.
 
+- Non-remap volumes merge the loaded local `alloc_bitmap` prefix into shared on fallback entry so shared never allocates a block already claimed locally.
+- Volumes with `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` isolate the shared bitmap in a lazily initialized `SharedAllocTrack`: local `alloc_bitmap` is never merged into shared, local `alloc_loaded` is preserved, and moving a page to shared releases its old local `lblk` bit so repeated fallback cycles never leak local block slots. Level 2 reclaim still skips remap volumes while `FALLBACK` or `UNSYNCED`, and can safely reclaim them once `SYNCED`.
+
 Because fallback puts the hot path onto shared storage, performance and stability drop sharply. Monitor local capacity in production and treat fallback strictly as a last resort.
 
 `shared-fallback-high = 0` resumes local writes as soon as free space exceeds `low`. Setting `shared-fallback-low = 0` (with `high` omitted or `0`) disables fallback; `low = 0` with a positive `high` is rejected.

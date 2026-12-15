@@ -168,7 +168,10 @@ Local flags:
 - `DELTA` (`0x2`): cloned from a `FULL` baseline. Sync publishes only delta blocks set after the clone.
 - `FALLBACK` (`0x4`): device writes temporarily use the shared file because local space is low.
 
-Unknown local compatible bits are ignored. Unknown local incompatible bits reject the image. An update of an existing local header preserves unknown flag bits. A published local layer cannot be synced again until a new clone is made.
+Local incompatible features (`local incompat_features`):
+- `BLOCK_REMAP` (`0x1`): local physical block numbers and `alloc_bitmap` are independent of the shared baseline; `sync` translates dirty local blocks back to shared by logical page. This bit exists only in the local header (the shared image format is unchanged, so nodes with remap on/off can share one baseline); older binaries without `0x1` support safely refuse to open, `sync`, or `check --fix` remap local files.
+
+Unknown local compatible bits are ignored. Unknown local incompatible bits reject the image (and `check --fix` refuses to rebuild it). An update of an existing local header preserves unknown flag bits. A published local layer cannot be synced again until a new clone is made.
 
 ## Data verify (CRC)
 

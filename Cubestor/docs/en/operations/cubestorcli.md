@@ -117,9 +117,9 @@ Marks already-mapped local data blocks with `FROM_SHARED`. Reads still come from
 
 ### prepare
 
-`cubestorcli prepare --name NAME`
+`cubestorcli prepare --name NAME [--local-block-remap[=BOOL]]`
 
-On `overlay`, creates a local layer from the shared baseline header without copying data blocks. `--name` may be repeated. On `local`, there is no second file so it succeeds immediately.
+On `overlay`, creates a local layer from the shared baseline header without copying data blocks. `--name` may be repeated. `--local-block-remap` overrides `local-block-remap` from `--config` when creating a new local image (an existing valid local file keeps its stored feature bit). **Compatibility**: enabling `--local-block-remap=true` sets `local_incompat_features = 0x1` on the local file only (the shared baseline format is unchanged); older `cubestord` / `cubestorcli` versions safely refuse to open, `sync`, or `check --fix` that local file. On `local`, there is no second file so it succeeds immediately.
 
 ### info
 

@@ -59,6 +59,7 @@ Zero disables a limit.
 | `shared-cache` | `all` | Cache shared reads locally; `off` disables it |
 | `shared-cache-max-io` | `256K` | Maximum read length eligible for cache fill; 0 means unlimited |
 | `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential local allocations plus lazy 512 KiB banded metadata materialization; 0 (or values `< 2 * block_size`) disables both |
+| `local-block-remap` | `true` | Default policy for newly prepared sparse local images: decouple local physical block numbers and `alloc_bitmap` from shared (`CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`). **Compatibility**: shared format is unchanged (nodes with remap on/off can share the same baseline), but older `cubestord`/`cubestorcli` binaries that do not know bit `0x1` refuse to open, `sync`, or `check --fix` remap local images — set `local-block-remap = false` during mixed-version rollouts or before downgrading |
 | `shared-fallback-low` | 2048 MiB | Start fallback writes at or below this free space |
 | `shared-fallback-high` | 4096 MiB | Resume local writes at this free space |
 | `reclaim` | 2 | Reclaim level 0, 1, or 2 |

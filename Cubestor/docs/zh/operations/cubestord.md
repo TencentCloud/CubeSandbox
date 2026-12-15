@@ -60,6 +60,7 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 --shared-cache off|all
 --shared-cache-max-io SIZE
 --local-prealloc-window SIZE
+--local-block-remap[=BOOL]
 --reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC
 ```
 

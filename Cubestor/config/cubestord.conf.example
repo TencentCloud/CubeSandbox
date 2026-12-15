@@ -62,6 +62,14 @@ follow = true
 # local block allocation, plus lazy 512 KiB banded metadata materialization.
 # 0 disables both.
 # local-prealloc-window = 8M
+# Decouple local physical block numbers and alloc_bitmap from shared on newly
+# prepared sparse overlay local images so random overwrites and read copy-ups
+# allocate sequentially. Existing local images keep their header feature bit.
+# Compatibility: shared image format is unchanged, so nodes with remap on/off
+# can share the same baseline; however, older cubestord/cubestorcli binaries
+# refuse to open, sync, or check --fix local images carrying bit 0x1. Set
+# local-block-remap = false if you need to roll back to an older binary.
+# local-block-remap = true
 # shared-fallback-low = 0
 # shared-fallback-high = 0
 # Process-wide storage limits for this daemon. 0, the default, does not limit.

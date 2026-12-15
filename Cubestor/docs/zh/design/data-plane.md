@@ -110,6 +110,7 @@
 
 1. **数据区顺序前沿预分配**：只有当顺序新分配块（`fresh == true`）推进超过该段当前预分配水位时，`cubestord` 才在卷写锁外调用 `fallocate(FALLOC_FL_KEEP_SIZE)` 预留最多 `local-prealloc-window` 字节（上限截断在当前分配位图页末尾，4 KiB 块下为 128 MiB）。覆写已有块以及复用共享块号的 overlay 覆写不触发预分配。在卷关闭、优雅退出排空或进入共享回退时，按常驻分配位图回收已预分配窗口内未使用的末尾块（`FALLOC_FL_PUNCH_HOLE`），确保不误伤已分配块。
 2. **元数据区按段惰性写实**：`local_map`、`alloc_bitmap`、`delta_bitmap` 通过 `MAP_SHARED` `mmap` 按随机偏移更新，若仅做 unwritten `fallocate` 反而会在每个 4 KiB 页写入时切分 extent。因此当写入首次命中某个 512 KiB 段（不超过 `local-prealloc-window`）时，`cubestord` 先用 `FS_IOC_FIEMAP`（不支持时回退 `SEEK_DATA`/`SEEK_HOLE`）探测：老卷重启重新打开时已写实的私有连续段直接跳过、零写放大；稀疏洞或 reflink 共享段则先调用 `fallocate(FALLOC_FL_KEEP_SIZE)` 预留底层块（遇到 `ENOSPC` 时优雅跳过，避免 `mmap` 缺页触发 `SIGBUS`），再逐 4 KiB 页做无损原子原地 touch，让 XFS 在刷盘时将整段合并为单条连续 written extent。未写到的段保持稀疏；同时 `clone` 将 `delta_bitmap` 按 4 KiB 对齐打洞清零，保证克隆极速且零额外占盘。
+3. **Local Block Remap（`local-block-remap`）**：当 `overlay` 后端以 `local-block-remap = true` 执行 `prepare` / `attach` 创建稀疏本地层时，本地头写入 `local_incompat_features` 特性位 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`（`0x1`）。本地物理块号空间及 `alloc_bitmap` 与共享基线彻底解耦（从全 0 独立位图顺序分配），使随机覆盖写已有共享块与 `shared-cache` 读缓存 copy-up 均按顺序分配（`fresh == true`）并复用滑动预分配窗口，即使共享基线 100% 满盘也不会退化或 `ENOSPC`。未映射共享页的 `WRITE_ZEROES` 直接记本地 `CUBESTOR_ZERO`、不占本地物理块。`cubestorcli sync` 按逻辑页回源：覆盖写直接原地写回 `shared[sblk]`（不改 `shared_map` 和 `shared_alloc`），新增页基于 `shared_map` 存活集顺序分配新 `sblk`（先按 `lblk` 排序实现本地读与远端写双向顺序化），`CUBESTOR_FROM_SHARED` 干净缓存跳过，`CUBESTOR_ZERO` 对已有 `shared[sblk]` 原位打洞。`shared_fallback` 期间通过独立懒加载的 `SharedAllocTrack` 隔离两套位图，并在直写 `shared` 后同步回收本地旧槽位，避免反复进出 fallback 泄漏本地块号。
 
 ## 刷盘与崩溃语义
 
