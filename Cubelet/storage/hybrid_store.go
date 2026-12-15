@@ -331,7 +331,44 @@ func validateCubestorKind(kind string) error {
 	}
 }
 
-func (s *HybridStore) create(ctx context.Context, name string, sizeBytes uint64, kind string) (*cowVolume, error) {
+// Cubestor reclaim priorities passed to `cubestorcli create/clone --priority`.
+// Higher values are evicted later by cubestord level-2 reclaim; spacing by 10
+// leaves room to insert intermediate tiers without renumbering existing images.
+const (
+	CubestorPriorityTemporary     uint32 = 0
+	CubestorPriorityUserSnapshot  uint32 = 10
+	CubestorPriorityPauseSnapshot uint32 = 20
+	CubestorPriorityTemplate      uint32 = 30
+)
+
+type cubestorPriorityKey struct{}
+
+// WithCubestorPriority attaches a Cubestor reclaim priority to ctx so shared
+// storage helpers (such as CreateMemoryVolumeFor and CommitMemoryFromBaseFor)
+// can propagate reclaim priority without widening the cow.Store interface.
+func WithCubestorPriority(ctx context.Context, priority uint32) context.Context {
+	return context.WithValue(ctx, cubestorPriorityKey{}, priority)
+}
+
+// CubestorPriorityFromContext returns the Cubestor reclaim priority attached to
+// ctx and reports whether a priority was explicitly set.
+func CubestorPriorityFromContext(ctx context.Context) (uint32, bool) {
+	if ctx != nil {
+		if v, ok := ctx.Value(cubestorPriorityKey{}).(uint32); ok {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func cubestorPriorityFromContext(ctx context.Context, fallback uint32) uint32 {
+	if v, ok := CubestorPriorityFromContext(ctx); ok {
+		return v
+	}
+	return fallback
+}
+
+func (s *HybridStore) createWithPriority(ctx context.Context, name string, sizeBytes uint64, kind string, priority uint32) (*cowVolume, error) {
 	if err := validateCubestorName(name); err != nil {
 		return nil, err
 	}
@@ -356,7 +393,12 @@ func (s *HybridStore) create(ctx context.Context, name string, sizeBytes uint64,
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("stat cubestor object %s: %w", name, err)
 	}
-	createArgs := []string{"create", "--size", strconv.FormatUint(sizeBytes, 10), "--name", name}
+	createArgs := []string{
+		"create",
+		"--size", strconv.FormatUint(sizeBytes, 10),
+		"--name", name,
+		"--priority", strconv.FormatUint(uint64(priority), 10),
+	}
 	if s.verifyCRC {
 		createArgs = append(createArgs, "--verify")
 	}
@@ -374,14 +416,6 @@ func (s *HybridStore) create(ctx context.Context, name string, sizeBytes uint64,
 	return newCowVolumeWithSize(name, kind, 0, dev, sizeBytes), nil
 }
 
-// clone copies source into destination with `--follow true` so unmodified
-// reads reuse source's OS page cache. Use cloneWithFollow(..., false) only
-// when source will continue being written after the clone (live-sandbox
-// snapshot rootfs).
-func (s *HybridStore) clone(ctx context.Context, source, destination, kind string) (*cowVolume, error) {
-	return s.cloneWithFollow(ctx, source, destination, kind, true)
-}
-
 // cubestorImmutableCloneSource reports whether name is a committed read-only
 // template or snapshot image. Committed images have no active writer, so
 // cloning from them does not need an NBD device lookup or pre-clone flush.
@@ -392,7 +426,7 @@ func cubestorImmutableCloneSource(name string) bool {
 	return strings.HasSuffix(name, "-rootfs") || strings.HasSuffix(name, "-memory")
 }
 
-func (s *HybridStore) cloneWithFollow(ctx context.Context, source, destination, kind string, follow bool) (*cowVolume, error) {
+func (s *HybridStore) cloneWithOptions(ctx context.Context, source, destination, kind string, follow bool, priority uint32) (*cowVolume, error) {
 	if err := validateCubestorName(source); err != nil {
 		return nil, err
 	}
@@ -471,7 +505,7 @@ func (s *HybridStore) cloneWithFollow(ctx context.Context, source, destination, 
 	if follow {
 		cloneArgs = append(cloneArgs, "--follow", "true")
 	}
-	cloneArgs = append(cloneArgs, source, destination)
+	cloneArgs = append(cloneArgs, "--priority", strconv.FormatUint(uint64(priority), 10), source, destination)
 	if _, err := s.command(ctx, cloneArgs...); err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			return nil, fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, destination, kind)
@@ -501,7 +535,7 @@ func (s *HybridStore) cloneWithFollow(ctx context.Context, source, destination, 
 
 func (s *HybridStore) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*cowVolume, error) {
 	name := defaultMediumVolumeName(sandboxID, volumeName, gen)
-	volume, err := s.create(ctx, name, sizeBytes, cowKindVolume)
+	volume, err := s.createWithPriority(ctx, name, sizeBytes, cowKindVolume, CubestorPriorityTemporary)
 	if err != nil {
 		return nil, err
 	}
@@ -518,7 +552,7 @@ func (s *HybridStore) CreateSandboxRootfsFromTemplate(ctx context.Context, sandb
 
 func (s *HybridStore) RollbackDeriveNewGen(ctx context.Context, sandboxID, sourceName string, gen uint32, desiredSizeBytes uint64) (*cowVolume, error) {
 	name := fmt.Sprintf("sb-%s-rootfs-gen%d", sandboxID, gen)
-	volume, err := s.clone(ctx, sourceName, name, cowKindSnapshot)
+	volume, err := s.cloneWithOptions(ctx, sourceName, name, cowKindSnapshot, true, CubestorPriorityTemporary)
 	if err != nil {
 		return nil, err
 	}
@@ -569,7 +603,7 @@ func (s *HybridStore) CreateTemplateBuildRootfs(ctx context.Context, templateID 
 	if err := s.DeleteByKind(ctx, name, cowKindVolume); err != nil {
 		return nil, fmt.Errorf("clear stale cubestor build rootfs %s: %w", name, err)
 	}
-	volume, err := s.create(ctx, name, sizeBytes, cowKindVolume)
+	volume, err := s.createWithPriority(ctx, name, sizeBytes, cowKindVolume, CubestorPriorityTemporary)
 	if err != nil {
 		return nil, err
 	}
@@ -623,7 +657,7 @@ func (s *HybridStore) CommitTemplateRootfs(ctx context.Context, sourceName, temp
 	// Do not follow the ephemeral build rootfs: on legacy capture paths the
 	// build VM resumes before this commit runs, and the build rootfs is
 	// removed immediately after template creation anyway.
-	volume, err := s.cloneWithFollow(ctx, sourceName, destination, cowKindSnapshot, false)
+	volume, err := s.cloneWithOptions(ctx, sourceName, destination, cowKindSnapshot, false, CubestorPriorityTemplate)
 	if err != nil {
 		return nil, err
 	}
@@ -645,11 +679,17 @@ func (s *HybridStore) CommitTemplateRootfs(ctx context.Context, sourceName, temp
 // follow must be false when the source sandbox continues running after commit
 // (CommitSandbox), and true when the source is permanently paused (Pause).
 func (s *HybridStore) CommitSnapshotRootfs(ctx context.Context, sourceName, snapshotID string, follow bool) (*cowVolume, error) {
-	return s.cloneWithFollow(ctx, sourceName, cowTemplateRootfsName(snapshotID), cowKindSnapshot, follow)
+	defaultPriority := CubestorPriorityUserSnapshot
+	if follow {
+		defaultPriority = CubestorPriorityPauseSnapshot
+	}
+	priority := cubestorPriorityFromContext(ctx, defaultPriority)
+	return s.cloneWithOptions(ctx, sourceName, cowTemplateRootfsName(snapshotID), cowKindSnapshot, follow, priority)
 }
 
 func (s *HybridStore) CreateMemoryVolume(ctx context.Context, templateID string, sizeBytes uint64) (*cowVolume, error) {
-	return s.create(ctx, cowTemplateMemoryName(templateID), sizeBytes, cowKindVolume)
+	priority := cubestorPriorityFromContext(ctx, CubestorPriorityUserSnapshot)
+	return s.createWithPriority(ctx, cowTemplateMemoryName(templateID), sizeBytes, cowKindVolume, priority)
 }
 
 // CommitTemplateMemory clones sourceName into the canonical template memory
@@ -665,7 +705,8 @@ func (s *HybridStore) CreateMemoryVolume(ctx context.Context, templateID string,
 // [HybridStore.PublishTemplateMemory] instead, because nothing else will ever
 // publish it -- see the note there.
 func (s *HybridStore) CommitTemplateMemory(ctx context.Context, sourceName, templateID string, sizeBytes uint64) (*cowVolume, error) {
-	volume, err := s.clone(ctx, sourceName, cowTemplateMemoryName(templateID), cowKindSnapshot)
+	priority := cubestorPriorityFromContext(ctx, CubestorPriorityUserSnapshot)
+	volume, err := s.cloneWithOptions(ctx, sourceName, cowTemplateMemoryName(templateID), cowKindSnapshot, true, priority)
 	if err != nil {
 		return nil, err
 	}
@@ -723,7 +764,7 @@ func (s *HybridStore) CloneSandboxMemory(ctx context.Context, sandboxID, sourceN
 	// the source read-only without taking the exclusive lock, so cloning works
 	// on a live export -- and the clone is what the pause package restores from,
 	// so no publish of the source is needed here.
-	volume, err := s.clone(ctx, strings.TrimSpace(sourceName), name, cowKindVolume)
+	volume, err := s.cloneWithOptions(ctx, strings.TrimSpace(sourceName), name, cowKindVolume, true, CubestorPriorityTemporary)
 	if err != nil {
 		return nil, err
 	}

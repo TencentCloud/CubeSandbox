@@ -82,6 +82,7 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		rsp.Ret.RetMsg = "sandboxID is required"
 		return rsp, nil
 	}
+	ctx = storage.WithCubestorPriority(ctx, commitCubestorPriority(rsp.TemplateID))
 	defer s.holdProbes(rsp.SandboxID)()
 
 	rt := &CubeLog.RequestTrace{
