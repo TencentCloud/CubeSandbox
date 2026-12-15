@@ -101,6 +101,10 @@ After binding, a node restores only onto nodes with the same machine type and `c
 
 Pausing a sandbox remembers the origin node's machine type, so cross-node resume continues matching peers in that type even after the origin node is unbound or removed. If the origin node is rebound to another machine type while online, the new type applies.
 
+Warm JFS and Cubestor templates use the same grouping. A build selects one node per group and records its CPU, host kernel and machine type. A peer can use that package across kernel upgrades even after the builder is removed. The physical package ID keeps its `hf1` format. A redo checks the whole group for running sandboxes before removing the selected packages.
+
+If you bind a type after building a template, keep the builder in the node list until the template is rebuilt with that type recorded. For older packages without saved facts, a missing builder limits reuse to an exact physical ID match.
+
 A machine type that contains more than one CPU only produces a warning — those nodes still cannot restore onto each other. To see the CPU and kernel spread inside a type, use `cubeopscli machine-type get <name>`.
 
 Deleting a type that still has nodes bound requires unbinding them at the same time (CLI: `--unbind`).
