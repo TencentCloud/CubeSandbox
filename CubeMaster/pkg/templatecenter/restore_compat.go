@@ -111,7 +111,7 @@ func EvaluateSnapshotRestoreCompat(ctx context.Context, snapshotID, targetNode s
 
 	dims := hostFactDimensionsFor(
 		origin, target,
-		nodemeta.NodeMachineType(info.OriginNodeID, info.OriginNodeIP),
+		nodemeta.ResolveSourceMachineType(info.OriginNodeID, info.OriginNodeIP, info.OriginMachineType),
 		nodemeta.NodeMachineType(targetNode, ""),
 		!fsOnly,
 	)
@@ -421,7 +421,7 @@ func ListCompatibleNodesForSnapshot(ctx context.Context, snapshotID string, incl
 		origin = &nodemeta.HostFacts{}
 	}
 	nodes, err := listCompatibleNodesForMode(ctx, origin, includeAll, !fsOnly,
-		nodemeta.NodeMachineType(info.OriginNodeID, info.OriginNodeIP))
+		nodemeta.ResolveSourceMachineType(info.OriginNodeID, info.OriginNodeIP, info.OriginMachineType))
 	if err != nil {
 		return nil, err
 	}
