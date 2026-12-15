@@ -14,7 +14,7 @@
 
 - **仅在隔离测试集群运行。** 测试会替换全局策略（含 DNS 放行项），可能暂时放行或阻断所有沙箱的流量。设置 `GLOBAL_EGRESS_TEST_ALLOW_ALL=1` 还会测试覆盖全部沙箱出网限制的 `0.0.0.0/0`。
 - 已启动 CubeOps（`:3010`）与 CubeAPI（`:3000`）。默认 OpsAgent 每 10 秒拉取，Cubelet 每 5 秒检查 JSON 文件。收敛检查要求测试开始时的健康节点在验证时仍健康，且所有健康节点都已应用目标版本、无错误。
-- `CUBE_TEMPLATE_ID` 指向带 Python 3、使用平台 DNS、无预设网络规则的可用模板。DNS 测试需要解析 `dns.google` 并访问 TCP/443。L7 测试需要 CubeEgress。
+- `CUBE_TEMPLATE_ID` 指向带 Python 3、使用平台 DNS、无预设网络规则的可用模板。平台 DNS 用例在修改策略前先用联网沙箱解析 `dns.google`；若基线失败，请检查报错中的实际解析器、当前全局策略及 DNS 服务。域名放行测试还需访问 TCP/443，L7 测试需要 CubeEgress。
 - 本地流量测试需在计算节点运行，或将 `SDK_E2E_NODE_IP` 设为沙箱能访问的测试机 IPv4。允许沙箱访问测试机临时监听的 TCP/UDP 端口并允许 ICMP 回显。ICMP 用例需要沙箱内有支持 `-e` 的 `iputils ping`。存量 TCP 测试使用本地 HTTP/1.1 服务，不依赖外部服务。
 - `cubeopscli` 在 `PATH` 中（`test_cli.py` 需要）。
 - 每个写操作用例都会在 teardown 中自动恢复原始全局策略，**请勿使用 `-n` 对同一集群并发执行**。

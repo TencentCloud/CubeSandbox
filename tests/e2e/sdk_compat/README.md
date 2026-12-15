@@ -125,10 +125,11 @@ The suite still requires a ready `CUBE_TEMPLATE_ID` for preflight.
   does not override the expected sandbox verdict. Global allows bypass
   sandbox denies and L7 filtering, audit logging, and credential injection.
   Otherwise, enabled global denies override sandbox allows.
-- For protocol isolation, set `SDK_E2E_PORT_SCOPED_TARGET_IP` to a DNS server
-  that answers on both TCP and UDP 53 when unrestricted. Neither this target
-  nor `SDK_E2E_PORT_SCOPED_ICMP_TARGET_IP` (defaults to the same IP) should
-  have pre-existing global or custom DNS grants on port 53.
+- IP protocol isolation tests bind TCP and UDP to the same ephemeral port
+  on the test host, independent of DNS grants. Set `SDK_E2E_NODE_IP` to a
+  local address if the default route's source address is unsuitable. Allow
+  ephemeral ports and ICMP echo from the control sandbox. The tests verify
+  connectivity before creating a restricted sandbox and never change global policy.
 
 ## Quick Start
 

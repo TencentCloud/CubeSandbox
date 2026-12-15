@@ -14,7 +14,7 @@ End-to-end tests for the platform global egress policy across CubeOps API, `cube
 
 - **Use an isolated test cluster only.** Tests replace the shared policy, including DNS grants, and may temporarily permit or block traffic for every sandbox. `GLOBAL_EGRESS_TEST_ALLOW_ALL=1` additionally tests `0.0.0.0/0`, which overrides all sandbox egress controls.
 - Running CubeOps (`:3010`) and CubeAPI (`:3000`). By default OpsAgent pulls every 10s and Cubelet polls the JSON file every 5s. Convergence checks require the initially healthy nodes to be healthy at verification and all healthy nodes to report the exact target revision without errors.
-- `CUBE_TEMPLATE_ID`: READY template with Python 3, platform DNS and no template network rules. DNS tests need `dns.google` resolution and TCP/443 connectivity. Enable CubeEgress for L7 checks.
+- `CUBE_TEMPLATE_ID`: READY template with Python 3, platform DNS and no template network rules. Platform DNS cases first resolve `dns.google` in an internet-enabled sandbox before changing policy. If this baseline fails, check the reported resolvers, current global policy and DNS service. Domain allow tests also need TCP/443 connectivity. Enable CubeEgress for L7 checks.
 - For local traffic checks run on a compute node or set `SDK_E2E_NODE_IP` to the test host's sandbox-reachable IPv4 address. Allow TCP/UDP on ephemeral listener ports and ICMP echo to this host. The ICMP case requires `iputils ping` with `-e` in the sandbox. The TCP session tests use a local HTTP/1.1 listener, not an external service.
 - `cubeopscli` on `PATH` (for `test_cli.py`).
 - Every mutating live test snapshots and restores the cluster's global egress

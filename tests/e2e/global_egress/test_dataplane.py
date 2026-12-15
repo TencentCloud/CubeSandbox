@@ -182,8 +182,9 @@ def test_static_ip_update_grants_ninth_port(apply_policy, sandboxes, node_ip) ->
 
 
 def test_udp_and_tcp_grants_are_protocol_specific(apply_policy, sandboxes, node_ip):
+    # A connected UDP client rejects replies sourced from a different interface.
     # Reuse the source port so CubeVS sees the same UDP tuple across revisions.
-    with _local_tcp_listener() as port, _serve(socketserver.UDPServer(("0.0.0.0", port), _UdpEcho)):
+    with _local_tcp_listener() as port, _serve(socketserver.UDPServer((node_ip, port), _UdpEcho)):
         udp = f"""python3 - <<'PY'
 import socket
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -196,6 +197,11 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     except socket.timeout:
         print("timeout")
 PY"""
+        apply_policy()
+        control = sandboxes.create(allow_internet_access=True)
+        _assert_tcp_ok(control, node_ip, port)
+        assert _run_cmd(control, udp) == "egress", f"UDP echo baseline failed at {node_ip}:{port}"
+
         deny = [f"{node_ip}/32"]
         apply_policy(deny=deny, deny_enabled=True)
         sb = sandboxes.create(allow_internet_access=False)
@@ -368,16 +374,30 @@ def _resolvers(sb) -> list[str]:
     return servers
 
 
-def _resolve(sb) -> str:
+def _resolve(sb, servers, *, phase: str, blocked: bool = False) -> str:
     result = _run_cmd(
         sb,
         "RES_OPTIONS='attempts:1 timeout:2' python3 - <<'PY'\n"
         "import socket\n"
         "try: print(socket.gethostbyname('dns.google'))\n"
-        "except socket.gaierror: print('FAILED')\n"
+        "except socket.gaierror as exc: print(f'FAILED: {exc}')\n"
         "PY",
     )
-    return result if result == "FAILED" else str(ipaddress.IPv4Address(result))
+    detail = f"{phase}: dns.google via {servers}: {result}"
+    if blocked:
+        assert result.startswith("FAILED:"), f"expected DNS to be blocked; {detail}"
+        return result
+    assert not result.startswith("FAILED:"), f"expected DNS to resolve; {detail}"
+    return str(ipaddress.IPv4Address(result))
+
+
+@pytest.fixture
+def default_dns(sandboxes):
+    """Check the template's actual resolver before replacing the cluster policy."""
+    control = sandboxes.create(allow_internet_access=True)
+    servers = _resolvers(control)
+    _resolve(control, servers, phase="internet-enabled baseline before policy changes")
+    return servers
 
 
 def _udp_dns(sb, resolver: str) -> str:
@@ -400,25 +420,27 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
 PY""")
 
 
-def test_offline_default_dns_requires_grant_and_preserves_learning(apply_policy, sandboxes) -> None:
+def test_offline_default_dns_requires_grant_and_preserves_learning(
+    default_dns, apply_policy, sandboxes
+) -> None:
     apply_policy()
     sb = sandboxes.create(allow_internet_access=False)
     servers = _resolvers(sb)
-    assert _resolve(sb) == "FAILED"
+    assert servers == default_dns, "offline sandbox and DNS baseline use different resolvers"
+    _resolve(sb, servers, phase="no grant (check template has no explicit DNS)", blocked=True)
     sb.update_network({"allow_internet_access": False, "allow_out": ["dns.google"]})
-    assert _resolve(sb) == "FAILED"  # A domain must not auto-add the platform resolver.
+    _resolve(sb, servers, phase="domain rule without DNS grant", blocked=True)
     apply_policy(allow=[f"{ip}:53:{proto}" for ip in servers for proto in ("tcp", "udp")])
-    learned = _resolve(sb)
-    assert learned != "FAILED"
+    learned = _resolve(sb, servers, phase="global DNS grant")
     _assert_tcp_ok(sb, learned, 443)
     sb.update_network({"allow_internet_access": False})
-    assert _resolve(sb) != "FAILED"
+    _resolve(sb, servers, phase="domain rule removed, DNS still granted")
     _assert_tcp_blocked(sb, learned, 443)
     apply_policy()
-    assert _resolve(sb) == "FAILED"
+    _resolve(sb, servers, phase="global DNS grant withdrawn", blocked=True)
 
 
-def test_global_dns_grant_preserves_l7_domain_learning(apply_policy, sandboxes):
+def test_global_dns_grant_preserves_l7_domain_learning(default_dns, apply_policy, sandboxes):
     from cubesandbox import Action, Match, Rule
 
     rule = Rule(
@@ -426,15 +448,21 @@ def test_global_dns_grant_preserves_l7_domain_learning(apply_policy, sandboxes):
         action=Action(allow=False),
     )
     sb = sandboxes.create(allow_internet_access=False, network={"rules": [rule]})
-    apply_policy(allow=[f"{ip}:53:{proto}" for ip in _resolvers(sb) for proto in ("tcp", "udp")])
+    servers = _resolvers(sb)
+    assert servers == default_dns, "L7 sandbox and DNS baseline use different resolvers"
+    apply_policy(allow=[f"{ip}:53:{proto}" for ip in servers for proto in ("tcp", "udp")])
     # A DNS reply must still program the L7 path. Without learning the
     # sandbox's default deny would reject the TCP connection before HTTP.
-    assert _run_cmd(sb, """python3 - <<'PY'
-import http.client
+    status = _run_cmd(sb, """python3 - <<'PY'
+import http.client, socket
 c = http.client.HTTPConnection("dns.google", 80, timeout=5)
-c.request("GET", "/")
-print(c.getresponse().status)
-PY""") == "403"
+try:
+    c.request("GET", "/")
+    print(c.getresponse().status)
+except socket.gaierror as exc:
+    print(f"DNS lookup failed: {exc}")
+PY""")
+    assert status == "403", f"expected HTTP 403 for dns.google via {servers}, got {status!r}"
 
 
 @pytest.fixture
