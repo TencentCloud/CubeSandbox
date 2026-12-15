@@ -56,6 +56,24 @@ CUBE_PROXY_NODE_IP=21.130.247.183 \
 
 3.3 会读取运行机的内存数据，因此只适用于运行机本身就是 Cubelet 的单节点部署；多节点环境会跳过该项。完整环境变量和故障排查说明可执行 `help` 或查看 `cubebench.sh` 文件头部。
 
+### 第 5 章：逐操作生命周期耗时
+
+5.1–5.11 由 `cubebench_lifecycle.py` 采集，每个样本只计一次操作，并且操作后客户机命令通过（需要时还要校验操作前写入的数据）才计入统计；失败样本按原因列在 Excluded 列，原始样本写在报告旁的 `<report>.<section>.json`。选中第 5 章时，虚拟环境安装的是本仓库的 `sdk/python`。
+
+```bash
+# 全部第 5 章
+bash tests/perf/cubebench.sh run -y 5
+
+# 跨机行需要第二个节点和 jfs/cubestor 模板；节点本地数据经 ssh 读取
+CUBE_BENCH_NODE_A=10.0.0.12 CUBE_BENCH_NODE_B=10.0.0.13 \
+CUBE_BENCH_SHARED_TEMPLATE=<cubestor-template-id> \
+CUBE_BENCH_NODE_EXEC='ssh -o BatchMode=yes root@{host}' \
+CUBE_BENCH_PAUSE_TIMING_DIR=/data/log/Cubelet/pause-timing \
+  bash tests/perf/cubebench.sh run -y 5.3 5.4 5.5 5.11
+```
+
+以下列需要读取 Cubelet 节点本地文件：模板探针等待（`Cubelet-stat` 日志）、Pause 写出字节与增量比例（`VMM_LOG`）、Cubelet Pause 分阶段耗时（Cubelet 需以 `CUBE_PAUSE_TIMING_DIR` 启动，并把同一路径设给 `CUBE_BENCH_PAUSE_TIMING_DIR`）以及销毁后的可写盘残留检查。运行机就是该节点时直接读取，否则通过 `CUBE_BENCH_NODE_EXEC`；两者都不满足时报告会注明“未测量”。5.9 的直连路径需要运行机能访问沙箱端口，通常在 Cubelet 节点上执行。
+
 ## JuiceFS 生命周期性能测试
 
 ### 安装 Python SDK

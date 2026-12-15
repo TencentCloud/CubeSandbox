@@ -20,8 +20,19 @@
 #
 #     make -C examples/cube-bench
 #
-#   The 4.x sections instead need python3-venv plus network access, so the
-#   script can pip install the cubesandbox SDK into a throwaway venv.
+#   The 4.x and 5.x sections instead need python3-venv plus network access, so
+#   the script can pip install the cubesandbox SDK into a throwaway venv. When a
+#   5.x section is selected the venv gets this checkout's sdk/python, since the
+#   5.x sections rely on distribution_scope, lifecycle and volume APIs.
+#
+# PREREQUISITE 1b - node-local evidence for the 5.x sections (optional):
+#   Several 5.x columns are read on the Cubelet node itself: the template probe
+#   wait (Cubelet-stat log), bytes written by a pause (VMM log), Cubelet pause
+#   stage times and the "no writable disk left after destroy" check. They are
+#   read locally when the script runs on that node, otherwise through
+#   CUBE_BENCH_NODE_EXEC. Without either, those columns say "not measured".
+#   Cubelet only writes pause stage times when it runs with
+#   CUBE_PAUSE_TIMING_DIR set; point CUBE_BENCH_PAUSE_TIMING_DIR at the same path.
 #
 # PREREQUISITE 2 - raise the host quota on every Cubelet node:
 #   The benchmark creates hundreds of sandboxes per node. With the default
@@ -75,6 +86,7 @@
 #   bash cubebench.sh run 4.3               # run a single section
 #   bash cubebench.sh 4.1 4.3               # same, "run" may be omitted
 #   bash cubebench.sh run 4                 # run a whole chapter (all 4.x sections)
+#   bash cubebench.sh run 5.4 5.11          # per-operation lifecycle sections
 #   bash cubebench.sh run -y 4.3            # skip the destructive-run confirmation prompt
 #   bash cubebench.sh sections              # list the selectable sections
 #   bash cubebench.sh help
@@ -91,6 +103,22 @@
 #   4.4  Rollback
 #   4.5  Clone
 #   4.6  Pause / Resume
+#   5.1  Template Build             (image already local, probe wait split out)
+#   5.2  Create from Template       (same node, c=1 and target concurrency)
+#   5.3  Start from Snapshot        (same node / cross node)
+#   5.4  Pause                      (warm large block, then fragmented incremental)
+#   5.5  Resume                     (same node / cross node, data verified)
+#   5.6  Destroy                    (running / paused, writable disk residue check)
+#   5.7  Volume Hot-Plug
+#   5.8  Auto-Pause to Next Available
+#   5.9  Proxy Path Overhead
+#   5.10 Concurrent File Writes
+#   5.11 Concurrent Pause           (queued when the backend cannot export in parallel)
+#
+#   Every 5.x sample is one operation timed on its own and counts only when a
+#   guest command passes afterwards; failed samples are listed with a reason and
+#   never enter the statistics. Raw samples are written next to the report as
+#   <report>.<section>.json.
 #
 # Environment variables (run subcommand), all optional:
 #   CUBE_TEMPLATE_IMAGE   test image, default cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest
@@ -127,6 +155,42 @@
 #   CUBE_BENCH_MVM_MAX    hard cap on total sandboxes the memory-density sweep (3.3) will create,
 #                         default 2000; stops the sweep before the host OOMs even if creation only
 #                         trickles instead of cleanly stalling
+#
+# Environment variables for the 5.x sections, all optional:
+#   CUBE_BENCH_NODE_A / CUBE_BENCH_NODE_B  node id or host IP; A hosts same-node samples and is
+#                         the origin of cross-node ones, B is the cross-node target. Default A is
+#                         this host when it is a Cubelet node, else the first healthy node; B is
+#                         another healthy node (cross-node rows are skipped without one)
+#   CUBE_BENCH_PIN_NODES  auto (default), yes or no: pass distribution_scope on creates and
+#                         resumes. auto pins only on multi-node clusters, because a scoped create
+#                         also requires the node to report snapshot storage
+#   CUBE_BENCH_SHARED_TEMPLATE  jfs/cubestor template for the cross-node rows of 5.3 and 5.5;
+#                         defaults to the test template when its backend is jfs/cubestor
+#   CUBE_BENCH_NODE_EXEC  command prefix to run a shell on another node, "{host}" is replaced by
+#                         its IP and "bash -s" plus the script on stdin are appended, e.g.
+#                         "ssh -o BatchMode=yes root@{host}"
+#   CUBE_BENCH_SAMPLES    samples per row, default 20 (P95 needs at least 20)
+#   CUBE_BENCH_CROSS_SAMPLES  samples per cross-node row, default 10
+#   CUBE_BENCH_TPL_SAMPLES  template builds that count in 5.1, default 5
+#   CUBE_BENCH_TARGET_CONCURRENCY  target concurrency of 5.2, default 50
+#   CUBE_BENCH_READY_TIMEOUT  seconds a guest command may take to start passing, default 60
+#   CUBE_BENCH_PAUSE_TIMING_DIR  Cubelet's CUBE_PAUSE_TIMING_DIR, enables Cubelet pause stage times
+#   CUBE_BENCH_PAUSE_MEM_MB  5.4 round-1 block size, default 1024
+#   CUBE_BENCH_PAUSE_STRIDE_PAGES  5.4 round 2 dirties one page per this many, default 16
+#   CUBE_BENCH_FULL_REDUMP_RATIO  5.4 round-2 written/round-1 written at or above which the
+#                         pause counts as a full re-dump instead of incremental, default 0.8
+#   CUBE_BENCH_PAUSE_PARALLEL  auto (default), yes or no: whether the backend exports concurrent
+#                         pauses in parallel; auto detects it, "no" makes 5.11 queue pauses
+#   CUBE_BENCH_PAUSE_TIERS  5.11 concurrency tiers, default "1 5 10"
+#   CUBE_BENCH_VOLUME_DRIVER  5.7 volume plugin name (e.g. cos, nfs); default is CubeMaster's
+#                         first configured plugin
+#   CUBE_BENCH_AUTOPAUSE_TIMEOUT  5.8 sandbox timeout in seconds, default 30
+#   CUBE_BENCH_PROXY_SAMPLES  5.9 commands per path, default 200
+#   CUBE_BENCH_WRITE_WORKERS / CUBE_BENCH_WRITE_MB / CUBE_BENCH_WRITE_ROUNDS  5.10 writers,
+#                         MiB per file and measured rounds, default 4 / 128 / 5; the file size
+#                         is lowered so all files fit in 70% of the guest's free writable space
+#   CUBE_BENCH_WRITE_MIN_SCALING  5.10 required multi/single throughput ratio, default 1.2
+#   VMM_LOG               VMM log on the Cubelet node, default /data/log/CubeVmm/vmm.log
 #
 # Example:
 #   # full report on a single-host deployment, from the repository root
@@ -428,7 +492,7 @@ QUOTA_MIN_MVM=2000
 # ---------------------------------------------------------------------------
 # Section registry: every benchmark section can be selected individually
 # ---------------------------------------------------------------------------
-ALL_SECTIONS="3.2 3.3 4.1 4.2 4.3 4.4 4.5 4.6"
+ALL_SECTIONS="3.2 3.3 4.1 4.2 4.3 4.4 4.5 4.6 5.1 5.2 5.3 5.4 5.5 5.6 5.7 5.8 5.9 5.10 5.11"
 
 section_title() {
 	case "$1" in
@@ -440,6 +504,17 @@ section_title() {
 	4.4) echo "4.4 Rollback" ;;
 	4.5) echo "4.5 Clone" ;;
 	4.6) echo "4.6 Pause / Resume" ;;
+	5.1) echo "5.1 Template Build" ;;
+	5.2) echo "5.2 Create from Template" ;;
+	5.3) echo "5.3 Start from Snapshot" ;;
+	5.4) echo "5.4 Pause" ;;
+	5.5) echo "5.5 Resume" ;;
+	5.6) echo "5.6 Destroy" ;;
+	5.7) echo "5.7 Volume Hot-Plug" ;;
+	5.8) echo "5.8 Auto-Pause to Next Available" ;;
+	5.9) echo "5.9 Proxy Path Overhead" ;;
+	5.10) echo "5.10 Concurrent File Writes" ;;
+	5.11) echo "5.11 Concurrent Pause" ;;
 	esac
 }
 
@@ -453,6 +528,17 @@ section_summary() {
 	4.4) echo "time to roll back to a Snapshot." ;;
 	4.5) echo "time to clone a sandbox." ;;
 	4.6) echo "time to pause and resume a sandbox." ;;
+	5.1) echo "template build time once the image is local, with the probe wait split out; builds that pulled the image are dropped." ;;
+	5.2) echo "per-sandbox create time on one node at c=1 and the target concurrency, counted only when a guest command passes." ;;
+	5.3) echo "start from a snapshot on the same node and across nodes, control-plane return and guest-ready split." ;;
+	5.4) echo "pause of a large block on a warm template, then of fragmented dirty pages after resume, with bytes written and the incremental ratio." ;;
+	5.5) echo "resume on the same node and across nodes (including the proxy route update), with guest data verified." ;;
+	5.6) echo "destroy of running and of paused sandboxes, checking that no writable disk is left behind." ;;
+	5.7) echo "time from the hot-plug request until the guest path is writable; failed, rolled-back attaches are kept apart." ;;
+	5.8) echo "auto-paused sandbox to next available, data-plane wake-up and control-plane connect measured apart." ;;
+	5.9) echo "guest command latency through CubeProxy against the direct guest port." ;;
+	5.10) echo "guest write throughput to several unrelated files at once against a single file." ;;
+	5.11) echo "concurrent pause; queued and labelled as unsupported when the backend cannot export in parallel." ;;
 	esac
 }
 
@@ -494,6 +580,7 @@ run_section() {
 		4.4) section_4_4 ;;
 		4.5) section_4_5 ;;
 		4.6) section_4_6 ;;
+		5.*) section_lifecycle "$1" ;;
 		esac
 	} 2>&"${tee_fd:-2}" || rc=$?
 	if [ -n "$tee_fd" ]; then
@@ -542,7 +629,7 @@ parse_sections() {
 			fi
 		done
 		if [ "$matched" -eq 0 ]; then
-			color_echo "ERROR: unknown section: $tok (valid: ${ALL_SECTIONS}, or chapter 3 / 4)" >&2
+			color_echo "ERROR: unknown section: $tok (valid: ${ALL_SECTIONS}, or chapter 3 / 4 / 5)" >&2
 			return 1
 		fi
 	done
@@ -590,7 +677,11 @@ cmd_run() {
 
 	sections="$(parse_sections "$@")" || exit 1
 	case " $sections " in
-	*" 4."*) need_examples=1 ;;
+	*" 4."* | *" 5."*) need_examples=1 ;;
+	esac
+	NEED_REPO_SDK=0
+	case " $sections " in
+	*" 5."*) NEED_REPO_SDK=1 ;;
 	esac
 	case " $sections " in
 	*" 3."*) need_cube_bench=1 ;;
@@ -751,6 +842,7 @@ cmd_run() {
 	fi
 
 	CUBE_TEMPLATE_IMAGE="${CUBE_TEMPLATE_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest}"
+	export CUBE_TEMPLATE_IMAGE
 	CUBE_TEMPLATE_ID="$(create_tpl "${CUBE_TEMPLATE_IMAGE}")"
 	export CUBE_TEMPLATE_ID
 	if [ -z "$CUBE_TEMPLATE_ID" ] || [ "$CUBE_TEMPLATE_ID" = "null" ]; then
@@ -1063,6 +1155,25 @@ section_4_6() {
 		"|:---:|:----:|--------:|--------:|--------:|--------:|-------------:|--------:|--------:|--------:|--------:|--------------:|"
 }
 
+section_lifecycle() {
+	# Every 5.x section is one run of cubebench_lifecycle.py, which writes the
+	# section's markdown (or its skip reason) and the raw samples; the raw JSON
+	# lands next to the report so excluded samples can be audited afterwards.
+	local id="$1" md raw rc=0
+	prepare_snapshot_bench || return 1
+	env_reset || return 1
+	md="$WORK_DIR/lifecycle_${id//./_}.md"
+	raw="${OUTPUT_MD%.md}.${id}.json"
+	python "${REPO_ROOT}/tests/perf/cubebench_lifecycle.py" \
+		--section "$id" --md "$md" --json "$raw" >/dev/null || rc=$?
+	if [ ! -s "$md" ]; then
+		SECTION_FAIL_REASON="lifecycle collector exited ${rc} without a report, see the terminal output"
+		return 1
+	fi
+	tee -a "$OUTPUT_MD" <"$md"
+	color_echo "raw samples: $raw"
+}
+
 # ---------------------------------------------------------------------------
 # Helper functions used by the run subcommand
 # ---------------------------------------------------------------------------
@@ -1259,6 +1370,12 @@ prepare_snapshot_bench() {
 		# one place
 		if ! pip install -r "$EXAMPLES_DIR/requirements.txt" >"$log" 2>&1; then
 			snapshot_bench_failed "pip install -r ${EXAMPLES_DIR}/requirements.txt failed, set PIP_INDEX_URL to a reachable index if this host cannot use PyPI directly" "$log"
+			return 1
+		fi
+		# The 5.x sections call SDK APIs (distribution_scope, lifecycle, volumes)
+		# that must match this checkout, so install its SDK over the PyPI one.
+		if [ "${NEED_REPO_SDK:-0}" = "1" ] && ! pip install "${REPO_ROOT}/sdk/python" >"$log" 2>&1; then
+			snapshot_bench_failed "pip install ${REPO_ROOT}/sdk/python failed, set PIP_INDEX_URL to a reachable index if this host cannot use PyPI directly" "$log"
 			return 1
 		fi
 		# Record the concrete SDK version now that it is installed, so the report
