@@ -7,11 +7,13 @@ package build
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -200,9 +202,9 @@ func TestReportPropagatesMasterErrorBody(t *testing.T) {
 	}
 }
 
-func TestReportStopsOnCanceledContext(t *testing.T) {
-	// The build context is canceled when TC shuts down. Continuing to retry
-	// would keep the process alive past its deadline.
+func TestNonTerminalReportStopsOnCanceledContext(t *testing.T) {
+	// A progress report is worthless once the build is gone; retrying it
+	// would only delay shutdown.
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		atomic.AddInt32(&calls, 1)
@@ -213,22 +215,21 @@ func TestReportStopsOnCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := newTestReporter(t, srv)
 
-	// Cancel while the reporter is between attempts.
 	go func() {
 		time.Sleep(2 * time.Millisecond)
 		cancel()
 	}()
 
-	err := r.Report(ctx, "job-abc", map[string]any{"status": "BUILT"})
+	err := r.Report(ctx, "job-abc", map[string]any{"status": "RUNNING", "phase": "PULLING"})
 	if err == nil {
 		t.Fatalf("Report() returned nil, want an error once the context was canceled")
 	}
-	if got := atomic.LoadInt32(&calls); got >= terminalReportMaxAttempts {
+	if got := atomic.LoadInt32(&calls); got >= reportMaxAttempts {
 		t.Fatalf("server saw %d call(s); cancellation must cut the retry budget short", got)
 	}
 }
 
-func TestReportWithAlreadyCanceledContextDoesNotRetry(t *testing.T) {
+func TestNonTerminalReportWithAlreadyCanceledContextDoesNotRetry(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		atomic.AddInt32(&calls, 1)
@@ -240,12 +241,98 @@ func TestReportWithAlreadyCanceledContextDoesNotRetry(t *testing.T) {
 	cancel()
 
 	r := newTestReporter(t, srv)
-	if err := r.Report(ctx, "job-abc", map[string]any{"status": "BUILT"}); err == nil {
+	if err := r.Report(ctx, "job-abc", map[string]any{"status": "RUNNING", "phase": "PULLING"}); err == nil {
 		t.Fatalf("Report() returned nil, want an error for an already-canceled context")
 	}
-	// A dead context is a permanent condition, not a transient one.
 	if got := atomic.LoadInt32(&calls); got > 1 {
 		t.Fatalf("server saw %d call(s), want at most 1 for a dead context", got)
+	}
+}
+
+func TestTerminalReportIsDeliveredWithCanceledContext(t *testing.T) {
+	// TemplateCenter shutdown cancels the build context. The FAILED report
+	// sent on the way out must still reach CubeMaster, or the job stays
+	// RUNNING until the reconciler sweeps it.
+	var calls int32
+	var gotStatus atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotStatus.Store(body["status"])
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	r := newTestReporter(t, srv)
+	if err := r.Report(ctx, "job-abc", map[string]any{"status": "FAILED", "error_message": "aborted"}); err != nil {
+		t.Fatalf("Report() = %v, want the terminal report delivered despite the canceled context", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("server saw %d call(s), want 1", got)
+	}
+	if got, _ := gotStatus.Load().(string); got != "FAILED" {
+		t.Fatalf("server saw status %q, want FAILED", got)
+	}
+}
+
+func TestTerminalReportRetriesAreBoundedAfterCancel(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	origGrace, origMax := terminalReportCancelGrace, reportMaxBackoff
+	terminalReportCancelGrace = 50 * time.Millisecond
+	t.Cleanup(func() { terminalReportCancelGrace, reportMaxBackoff = origGrace, origMax })
+
+	r := newTestReporter(t, srv)
+	reportMaxBackoff = 30 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	err := r.Report(ctx, "job-abc", map[string]any{"status": "BUILT"})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("Report() returned nil against a master that always fails")
+	}
+	if atomic.LoadInt32(&calls) < 2 {
+		t.Fatalf("server saw %d call(s), want retries after the context was canceled", calls)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Report() took %s after cancellation, want it bounded by the %s grace", elapsed, terminalReportCancelGrace)
+	}
+}
+
+func TestReporterRecordsCurrentPhase(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	r := newTestReporter(t, srv)
+
+	if phase, _ := r.CurrentPhase(); phase != "" {
+		t.Fatalf("initial phase %q, want empty", phase)
+	}
+	for _, fields := range []map[string]any{
+		{"status": "RUNNING", "phase": "PULLING", "progress": 5},
+		{"status": "RUNNING", "phase": "UNPACKING", "progress": 20},
+		{"pull_downloaded_bytes": 10},
+		{"status": "FAILED", "phase": "BUILDING_EXT4", "progress": 100},
+	} {
+		if err := r.Report(context.Background(), "job-abc", fields); err != nil {
+			t.Fatal(err)
+		}
+	}
+	phase, progress := r.CurrentPhase()
+	if phase != "UNPACKING" || progress != 20 {
+		t.Fatalf("CurrentPhase() = %s/%d, want UNPACKING/20 (only RUNNING reports move it)", phase, progress)
 	}
 }
 
@@ -357,5 +444,209 @@ func TestNewReporterEndpointResolution(t *testing.T) {
 				t.Fatalf("NewReporter().masterURL = %q, want %q", r.masterURL, tc.want)
 			}
 		})
+	}
+}
+
+// statusLog is a fake CubeMaster that records "STATUS:PHASE" for every
+// request and fails the first failFirst of them with 503.
+type statusLog struct {
+	mu        sync.Mutex
+	failFirst int
+	seen      []string
+	accepted  []string
+}
+
+func (s *statusLog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	entry := fmt.Sprintf("%v:%v", body["status"], body["phase"])
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seen = append(s.seen, entry)
+	if len(s.seen) <= s.failFirst {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	s.accepted = append(s.accepted, entry)
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *statusLog) seenCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.seen)
+}
+
+func (s *statusLog) acceptedEntries() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.accepted...)
+}
+
+func TestHeartbeatSkipsAcknowledgedPhase(t *testing.T) {
+	master := &statusLog{}
+	srv := httptest.NewServer(master)
+	defer srv.Close()
+	r := newTestReporter(t, srv)
+
+	if err := r.Report(context.Background(), "job-hb", map[string]any{"status": "RUNNING", "phase": "PULLING", "progress": 5}); err != nil {
+		t.Fatal(err)
+	}
+	stop := r.StartHeartbeat(context.Background(), "job-hb", 2*time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
+	stop()
+
+	if got := master.seenCount(); got != 1 {
+		t.Fatalf("saw %d request(s) after an acknowledged phase report, want 1 (no redundant heartbeats)", got)
+	}
+}
+
+func TestHeartbeatRepairsLostPhaseReport(t *testing.T) {
+	// Every attempt of the UNPACKING report fails; only the heartbeat can
+	// get the phase to CubeMaster afterwards, and once delivered it stops.
+	master := &statusLog{failFirst: reportMaxAttempts}
+	srv := httptest.NewServer(master)
+	defer srv.Close()
+	r := newTestReporter(t, srv)
+
+	if err := r.Report(context.Background(), "job-hb", map[string]any{"status": "RUNNING", "phase": "UNPACKING", "progress": 20}); err == nil {
+		t.Fatal("the phase report was expected to exhaust its retries")
+	}
+	stop := r.StartHeartbeat(context.Background(), "job-hb", 5*time.Millisecond)
+	defer stop()
+
+	deadline := time.Now().Add(2 * time.Second)
+	repaired := false
+	for time.Now().Before(deadline) {
+		for _, e := range master.acceptedEntries() {
+			if e == "RUNNING:UNPACKING" {
+				repaired = true
+				break
+			}
+		}
+		if repaired {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !repaired {
+		t.Fatalf("heartbeat never delivered the lost phase; accepted=%v", master.acceptedEntries())
+	}
+	time.Sleep(25 * time.Millisecond)
+	stop()
+	if got := len(master.acceptedEntries()); got != 1 {
+		t.Fatalf("heartbeat kept sending after repairing the lost phase; accepted=%v", master.acceptedEntries())
+	}
+}
+
+func TestHeartbeatStopsAfterTerminalReport(t *testing.T) {
+	// Fail the initial phase report and several heartbeat attempts so heartbeats
+	// are actively retrying when BUILT is sent.
+	master := &statusLog{failFirst: reportMaxAttempts + 2}
+	srv := httptest.NewServer(master)
+	defer srv.Close()
+	r := newTestReporter(t, srv)
+
+	if err := r.Report(context.Background(), "job-hb", map[string]any{"status": "RUNNING", "phase": "BUILDING_EXT4", "progress": 40}); err == nil {
+		t.Fatal("expected initial phase report to fail so heartbeat stays active")
+	}
+	stop := r.StartHeartbeat(context.Background(), "job-hb", 2*time.Millisecond)
+	defer stop()
+
+	// Wait until at least one heartbeat attempt has fired.
+	deadline := time.Now().Add(2 * time.Second)
+	for master.seenCount() <= reportMaxAttempts && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if master.seenCount() <= reportMaxAttempts {
+		t.Fatal("expected heartbeat attempt before terminal report")
+	}
+
+	// Allow BUILT through regardless of how many heartbeats ran.
+	master.mu.Lock()
+	master.failFirst = 0
+	master.mu.Unlock()
+	if err := r.Report(context.Background(), "job-hb", map[string]any{"status": "BUILT", "phase": "READY", "progress": 100}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	stop()
+
+	entries := master.acceptedEntries()
+	if len(entries) == 0 || entries[len(entries)-1] != "BUILT:READY" {
+		t.Fatalf("terminal report must be the last accepted entry, got %v", entries)
+	}
+}
+
+func TestHeartbeatStopsAfterRepairWindow(t *testing.T) {
+	// Keep failing every attempt so phaseDirty stays true; heartbeats must
+	// still stop once heartbeatRepairWindow elapses.
+	master := &statusLog{failFirst: 1000}
+	srv := httptest.NewServer(master)
+	defer srv.Close()
+	r := newTestReporter(t, srv)
+	origWindow := heartbeatRepairWindow
+	heartbeatRepairWindow = 40 * time.Millisecond
+	t.Cleanup(func() { heartbeatRepairWindow = origWindow })
+
+	if err := r.Report(context.Background(), "job-hb", map[string]any{"status": "RUNNING", "phase": "BUILDING_EXT4", "progress": 40}); err == nil {
+		t.Fatal("expected initial phase report to fail")
+	}
+	stop := r.StartHeartbeat(context.Background(), "job-hb", 2*time.Millisecond)
+	defer stop()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for master.seenCount() <= reportMaxAttempts && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if master.seenCount() <= reportMaxAttempts {
+		t.Fatal("expected heartbeat attempts inside the repair window")
+	}
+	time.Sleep(80 * time.Millisecond)
+	settled := master.seenCount()
+	time.Sleep(40 * time.Millisecond)
+	if got := master.seenCount(); got != settled {
+		t.Fatalf("heartbeat kept re-sending a phase older than the repair window (%d -> %d requests); a stuck step would never go stale", settled, got)
+	}
+}
+
+func TestTerminalReportCanceledMidRetry(t *testing.T) {
+	var calls int32
+	firstAttempt := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			select {
+			case firstAttempt <- struct{}{}:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	origGrace, origMax := terminalReportCancelGrace, reportMaxBackoff
+	terminalReportCancelGrace = 40 * time.Millisecond
+	t.Cleanup(func() { terminalReportCancelGrace, reportMaxBackoff = origGrace, origMax })
+
+	r := newTestReporter(t, srv)
+	reportMaxBackoff = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		<-firstAttempt
+		cancel()
+	}()
+
+	start := time.Now()
+	err := r.Report(ctx, "job-mid-cancel", map[string]any{"status": "FAILED", "error_message": "boom"})
+	if err == nil {
+		t.Fatal("Report() returned nil against a 503 server")
+	}
+	if atomic.LoadInt32(&calls) < 2 {
+		t.Fatalf("server saw %d call(s), want retries during grace after mid-retry cancel", calls)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Report() took %s after mid-retry cancel, want it bounded by grace %s", elapsed, terminalReportCancelGrace)
 	}
 }

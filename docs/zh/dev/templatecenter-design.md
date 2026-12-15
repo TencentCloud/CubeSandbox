@@ -196,7 +196,7 @@ TC 侧 reconciler（`pkg/reconcile`）周期性扫描进度上报停止的 job�
 
 ### 7.3 被遗弃的构建
 
-TC 重启会丢失内存中的构建状态。reconciler 按停滞阈值清扫卡在 `RUNNING` 的 job（默认 10 分钟一轮，可通过 `CUBE_TEMPLATE_CENTER_RECONCILE_*` 调整）并置为 `FAILED`；客户端需要重试。若已经存在 `READY` artifact，redo 会优先复用。
+TC 优雅关闭（`SIGTERM`）时会取消进行中的构建，并通过独立上下文（最长 10s 宽限期）尽力向 CubeMaster 上报 `FAILED`，让 job 立即退出 `RUNNING`。若发生异常崩溃（`SIGKILL`/OOM）或回调丢失，reconciler 仍会按停滞阈值清扫卡在 `RUNNING` 的 job（默认 10 分钟一轮，可通过 `CUBE_TEMPLATE_CENTER_RECONCILE_*` 调整）并置为 `FAILED`；客户端需要重试。若已经存在 `READY` artifact，redo 会优先复用。
 
 该机制是强制的：没有它，一次崩溃的构建会借助不变量 I1 把模板永久卡死在“已有活跃 job”的状态里。
 
