@@ -104,7 +104,14 @@ func TestBindJFSTemplateVariant(t *testing.T) {
 			want, _, ok := hostcompat.TemplateVariantID("tpl-a", "sha256:cpu", "5.15.0")
 			assert.True(t, ok)
 			assert.Equal(t, want, c.cubeletReq.Annotations[constants.CubeAnnotationJFSTemplateVariantID])
+			assert.Equal(t, want, c.cubeletReq.Labels[constants.CubeAnnotationJFSTemplateVariantID])
 			assert.Equal(t, "tpl-a", c.cubeletReq.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
+
+			// A failed scheduling retry must not retain the previous package.
+			SetJFSTemplateVariantResolver(nil)
+			assert.Error(t, c.bindJFSTemplateVariant())
+			assert.Empty(t, c.cubeletReq.Labels[constants.CubeAnnotationJFSTemplateVariantID])
+			assert.Empty(t, c.cubeletReq.Annotations[constants.CubeAnnotationJFSTemplateVariantID])
 		})
 	}
 }
@@ -114,14 +121,17 @@ func TestBindJFSTemplateVariantLeavesLegacyTemplateLogical(t *testing.T) {
 	t.Cleanup(func() { SetJFSTemplateVariantResolver(nil) })
 	c := &createSandboxContext{
 		selectHost: &node.Node{InsID: "n1"},
-		cubeletReq: &cubeboxv1.RunCubeSandboxRequest{Annotations: map[string]string{
-			constants.CubeAnnotationStorageBackend:        "jfs",
-			constants.CubeAnnotationAppSnapshotTemplateID: "tpl-old",
-			constants.CubeAnnotationJFSTemplateVariantID:  "forged",
-		}},
+		cubeletReq: &cubeboxv1.RunCubeSandboxRequest{
+			Labels: map[string]string{constants.CubeAnnotationJFSTemplateVariantID: "stale"},
+			Annotations: map[string]string{
+				constants.CubeAnnotationStorageBackend:        "jfs",
+				constants.CubeAnnotationAppSnapshotTemplateID: "tpl-old",
+				constants.CubeAnnotationJFSTemplateVariantID:  "forged",
+			}},
 	}
 	assert.NoError(t, c.bindJFSTemplateVariant())
 	assert.Empty(t, c.cubeletReq.Annotations[constants.CubeAnnotationJFSTemplateVariantID])
+	assert.Empty(t, c.cubeletReq.Labels[constants.CubeAnnotationJFSTemplateVariantID])
 }
 
 func TestBindJFSTemplateVariantFailsClosedWithoutResolver(t *testing.T) {

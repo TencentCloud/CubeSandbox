@@ -410,6 +410,9 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 	if c == nil || c.cubeletReq == nil || c.selectHost == nil {
 		return nil
 	}
+	// The selected package is owned by Master. Drop caller input and any
+	// previous choice before a scheduling retry.
+	delete(c.cubeletReq.Labels, constants.CubeAnnotationJFSTemplateVariantID)
 	annotations := c.cubeletReq.GetAnnotations()
 	if annotations == nil {
 		return nil
@@ -437,6 +440,12 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 			"JFS template %s has no ready variant for node %s: %v", logicalID, c.selectHost.ID(), err)
 	}
 	annotations[constants.CubeAnnotationJFSTemplateVariantID] = resolved
+	// Cubelet List exposes labels, not the original create annotations.
+	// Keep the physical ID available even after the host changes type.
+	if c.cubeletReq.Labels == nil {
+		c.cubeletReq.Labels = make(map[string]string)
+	}
+	c.cubeletReq.Labels[constants.CubeAnnotationJFSTemplateVariantID] = resolved
 	return nil
 }
 

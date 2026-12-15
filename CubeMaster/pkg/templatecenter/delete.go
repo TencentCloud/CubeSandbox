@@ -772,8 +772,9 @@ func isTemplateInUseFailClosed(ctx context.Context, templateID, instanceType str
 
 // isTemplateInUseOnNodes reports whether templateID is referenced by any
 // sandbox on targets. An empty targets slice means no nodes are affected and
-// returns (false, nil).
-func isTemplateInUseOnNodes(ctx context.Context, templateID, instanceType string, targets []*node.Node) (bool, error) {
+// returns (false, nil). Optional variant IDs restrict the check to the packages
+// selected for cleanup and consumers whose physical ID is unknown.
+func isTemplateInUseOnNodes(ctx context.Context, templateID, instanceType string, targets []*node.Node, variantIDs ...string) (bool, error) {
 	if templateID == "" || len(targets) == 0 {
 		return false, nil
 	}
@@ -797,7 +798,16 @@ func isTemplateInUseOnNodes(ctx context.Context, templateID, instanceType string
 	if len(targetIDs) == 0 {
 		return false, nil
 	}
+	selected := make(map[string]bool, len(variantIDs))
+	for _, id := range variantIDs {
+		selected[id] = true
+	}
 	matchHost := func(item *sandboxtypes.SandboxBriefData) bool {
+		// Older Masters did not stamp the physical ID. A missing label
+		// cannot prove that the sandbox uses a different package.
+		if id := item.Labels[constants.CubeAnnotationJFSTemplateVariantID]; len(selected) > 0 && id != "" && !selected[id] {
+			return false
+		}
 		_, idOK := checkNodeIDs[strings.TrimSpace(item.HostID)]
 		_, ipOK := checkNodeIPs[strings.TrimSpace(item.HostIP)]
 		return idOK || ipOK

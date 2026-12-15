@@ -283,6 +283,40 @@ func deleteJFSRedoReplicaRows(ctx context.Context, templateID string, variantIDs
 		Delete(&models.TemplateReplica{}).Error
 }
 
+// A node can change machine type while a sandbox still uses the old package.
+// Before deleting a physical ID, include healthy peers with a matching or
+// unknown CPU even if their current labels would prevent a new restore.
+func checkSharedRedoConsumers(ctx context.Context, templateID, instanceType string, targets []*node.Node, ids []string) error {
+	cpus := make(map[string]bool)
+	for _, n := range targets {
+		if _, ok := sharedBuildGroup(n); !ok {
+			return ensureRedoTemplateNotInUse(ctx, templateID, instanceType, "", true, nil)
+		}
+		cpus[strings.TrimSpace(n.HostFacts.CPUIDHash)] = true
+	}
+	consumers := append([]*node.Node(nil), targets...)
+	for _, n := range healthyTemplateNodes(instanceType) {
+		if n == nil {
+			continue
+		}
+		var cpu string
+		if n.HostFacts != nil {
+			cpu = strings.TrimSpace(n.HostFacts.CPUIDHash)
+		}
+		if cpu == "" || cpus[cpu] {
+			consumers = append(consumers, n)
+		}
+	}
+	inUse, err := isTemplateInUseOnNodes(ctx, templateID, instanceType, consumers, ids...)
+	if err != nil {
+		return fmt.Errorf("check shared template consumers before redo: %w", err)
+	}
+	if inUse {
+		return ErrTemplateInUse
+	}
+	return nil
+}
+
 func prepareRedoTemplateReplicas(ctx context.Context, templateID, instanceType string, existingReplicas []models.TemplateReplica, targets []*node.Node, backend string) error {
 	backend = pinnedCleanupBackend(backend)
 	shared := constants.IsSharedRemoteBackend(backend)
@@ -291,14 +325,18 @@ func prepareRedoTemplateReplicas(ctx context.Context, templateID, instanceType s
 	if shared {
 		locators, clusterWide = planSharedRedoCleanup(templateID, existingReplicas, targets)
 	}
-	if err := ensureRedoTemplateNotInUse(ctx, templateID, instanceType, backend, clusterWide, targets); err != nil {
+	ids := make([]string, 0, len(locators))
+	for _, l := range locators {
+		ids = append(ids, l.TemplateVariantID)
+	}
+	if len(ids) > 0 && !clusterWide {
+		if err := checkSharedRedoConsumers(ctx, templateID, instanceType, targets, ids); err != nil {
+			return err
+		}
+	} else if err := ensureRedoTemplateNotInUse(ctx, templateID, instanceType, backend, clusterWide, targets); err != nil {
 		return err
 	}
 	if shared {
-		ids := make([]string, 0, len(locators))
-		for _, l := range locators {
-			ids = append(ids, l.TemplateVariantID)
-		}
 		if err := markJFSRedoReplicaRowsUnavailable(ctx, templateID, ids); err != nil {
 			return fmt.Errorf("mark old %s template variant replicas unavailable before redo: %w", backend, err)
 		}

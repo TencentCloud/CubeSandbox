@@ -28,6 +28,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -3416,6 +3417,53 @@ func TestNormalizeTemplateImageRequestCgroupMode(t *testing.T) {
 		v := bad
 		if _, err := normalizeTemplateImageRequest(base(&v)); err == nil {
 			t.Fatalf("NormalizeRequest(%q): expected error, got nil", bad)
+		}
+	}
+}
+
+func TestSharedRedoAfterConsumerRebind(t *testing.T) {
+	builder := sharedNode("builder", "6.6.1", "T")
+	peer := sharedNode("consumer", "6.6.2", "T")
+	builder.IP, peer.IP = "192.0.2.1", "192.0.2.2"
+	id, ok := jfsNodeVariantID("tpl", builder)
+	require.True(t, ok)
+	rows := []models.TemplateReplica{{
+		NodeID: builder.ID(), TemplateVariantID: id, OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(builder.HostFacts), OriginMachineType: "T",
+	}}
+	// The consumer restored the builder's package before its label changed.
+	key, _, valid := replicaRestoreKey("tpl", &rows[0])
+	require.True(t, valid)
+	group, ok := sharedRestoreGroup(peer)
+	require.True(t, ok)
+	require.Equal(t, key.group, group)
+	peer.NodeLabels[constants.LabelMachineType] = "U"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{builder, peer} })
+	reachedCleanup := errors.New("reached cleanup")
+	patches.ApplyFunc(markJFSRedoReplicaRowsUnavailable, func(context.Context, string, []string) error { return reachedCleanup })
+	original := listRedoTemplateSandboxes
+	t.Cleanup(func() { listRedoTemplateSandboxes = original })
+	for _, tc := range []struct {
+		name, variant string
+		want          error
+	}{
+		{"in use", id, ErrTemplateInUse},
+		{"legacy consumer", "", ErrTemplateInUse},
+		{"other physical package", id + "-00112233", reachedCleanup},
+	} {
+		for _, backend := range []string{"jfs", "cubestor"} {
+			t.Run(backend+"/"+tc.name, func(t *testing.T) {
+				listRedoTemplateSandboxes = func(_ context.Context, req *types.ListCubeSandboxReq) *types.ListCubeSandboxRes {
+					res := &types.ListCubeSandboxRes{Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_Success)}}
+					if req.HostID == peer.ID() || req.HostID == "" {
+						res.Data = []*types.SandboxBriefData{{HostID: peer.ID(), TemplateID: "tpl", Labels: map[string]string{constants.CubeAnnotationJFSTemplateVariantID: tc.variant}}}
+					}
+					return res
+				}
+				err := prepareRedoTemplateReplicas(context.Background(), "tpl", "cubebox", rows, []*node.Node{builder}, backend)
+				require.ErrorIs(t, err, tc.want)
+			})
 		}
 	}
 }
