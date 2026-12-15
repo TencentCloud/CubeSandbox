@@ -218,6 +218,8 @@ func TestFingerprintCreateTemplateRequestClassifiesAllFields(t *testing.T) {
 		"SourceImageRef":     true,
 		"ContainerOverrides": true,
 		"WithCubeCA":         true,
+		// Only "erofs" enters the payload, so ext4 fingerprints are unchanged.
+		"RootfsFormat": true,
 	}
 	notInFingerprint := map[string]bool{
 		"Request": true, "RegistryUsername": true, "RegistryPassword": true,

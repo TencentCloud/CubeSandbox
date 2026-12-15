@@ -73,23 +73,26 @@ const (
 	ErrorCode_HostDiskNotEnough                 ErrorCode = 130567
 	ErrorCode_PreConditionFailed                ErrorCode = 130568
 	ErrorCode_DestroyImageFailed                ErrorCode = 130569
-	ErrorCode_TaskPauseFailed                   ErrorCode = 130588
-	ErrorCode_TaskResumeFailed                  ErrorCode = 130589
-	ErrorCode_UpdateNetworkFailed               ErrorCode = 130590
-	ErrorCode_HostResourcesNotEnough            ErrorCode = 130591
-	ErrorCode_InitCommandPathError              ErrorCode = 130445
-	ErrorCode_ContainerStateExitedByUser        ErrorCode = 130451
-	ErrorCode_PullImageFailed                   ErrorCode = 130456
-	ErrorCode_PullImageTimeOut                  ErrorCode = 130457
-	ErrorCode_PortBindingFailed                 ErrorCode = 130459
-	ErrorCode_PullImageTokenAuthFailed          ErrorCode = 130460
-	ErrorCode_SquashfsMountFailed               ErrorCode = 130461
-	ErrorCode_LoadUserProcTimeout               ErrorCode = 130462
-	ErrorCode_ConcurrentLimited                 ErrorCode = 130480
-	ErrorCode_PreStopTimeOut                    ErrorCode = 130481
-	ErrorCode_PreStopFailed                     ErrorCode = 130482
-	ErrorCode_InvalidParamFormat                ErrorCode = 130483
-	ErrorCode_TaskStateInvalid                  ErrorCode = 130490
+	// The node could not prepare the sandbox rootfs (download, verification or
+	// disk space failed). Another node may succeed, so schedulers try the next.
+	ErrorCode_RootfsUnavailable          ErrorCode = 130570
+	ErrorCode_TaskPauseFailed            ErrorCode = 130588
+	ErrorCode_TaskResumeFailed           ErrorCode = 130589
+	ErrorCode_UpdateNetworkFailed        ErrorCode = 130590
+	ErrorCode_HostResourcesNotEnough     ErrorCode = 130591
+	ErrorCode_InitCommandPathError       ErrorCode = 130445
+	ErrorCode_ContainerStateExitedByUser ErrorCode = 130451
+	ErrorCode_PullImageFailed            ErrorCode = 130456
+	ErrorCode_PullImageTimeOut           ErrorCode = 130457
+	ErrorCode_PortBindingFailed          ErrorCode = 130459
+	ErrorCode_PullImageTokenAuthFailed   ErrorCode = 130460
+	ErrorCode_SquashfsMountFailed        ErrorCode = 130461
+	ErrorCode_LoadUserProcTimeout        ErrorCode = 130462
+	ErrorCode_ConcurrentLimited          ErrorCode = 130480
+	ErrorCode_PreStopTimeOut             ErrorCode = 130481
+	ErrorCode_PreStopFailed              ErrorCode = 130482
+	ErrorCode_InvalidParamFormat         ErrorCode = 130483
+	ErrorCode_TaskStateInvalid           ErrorCode = 130490
 	// 尝试在沙箱中执行命令失败
 	ErrorCode_ExecCommandInSandboxFailed ErrorCode = 130497
 	// 应用快照不存在
@@ -144,6 +147,7 @@ var (
 		130567: "HostDiskNotEnough",
 		130568: "PreConditionFailed",
 		130569: "DestroyImageFailed",
+		130570: "RootfsUnavailable",
 		130588: "TaskPauseFailed",
 		130589: "TaskResumeFailed",
 		130590: "UpdateNetworkFailed",
@@ -210,6 +214,7 @@ var (
 		"HostDiskNotEnough":                 130567,
 		"PreConditionFailed":                130568,
 		"DestroyImageFailed":                130569,
+		"RootfsUnavailable":                 130570,
 		"TaskPauseFailed":                   130588,
 		"TaskResumeFailed":                  130589,
 		"UpdateNetworkFailed":               130590,
@@ -318,7 +323,7 @@ const file_services_errorcode_v1_errorcode_proto_rawDesc = "" +
 	"%services/errorcode/v1/errorcode.proto\x12\x1dcubelet.services.errorcode.v1\"c\n" +
 	"\x03Ret\x12C\n" +
 	"\bret_code\x18\x01 \x01(\x0e2(.cubelet.services.errorcode.v1.ErrorCodeR\aretCode\x12\x17\n" +
-	"\aret_msg\x18\x02 \x01(\tR\x06retMsg*\x9d\r\n" +
+	"\aret_msg\x18\x02 \x01(\tR\x06retMsg*\xb6\r\n" +
 	"\tErrorCode\x12\x06\n" +
 	"\x02OK\x10\x00\x12\x14\n" +
 	"\aUnknown\x10\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x12\f\n" +
@@ -364,7 +369,8 @@ const file_services_errorcode_v1_errorcode_proto_rawDesc = "" +
 	"\x12CreateVolumeFailed\x10\x86\xfc\a\x12\x17\n" +
 	"\x11HostDiskNotEnough\x10\x87\xfc\a\x12\x18\n" +
 	"\x12PreConditionFailed\x10\x88\xfc\a\x12\x18\n" +
-	"\x12DestroyImageFailed\x10\x89\xfc\a\x12\x15\n" +
+	"\x12DestroyImageFailed\x10\x89\xfc\a\x12\x17\n" +
+	"\x11RootfsUnavailable\x10\x8a\xfc\a\x12\x15\n" +
 	"\x0fTaskPauseFailed\x10\x9c\xfc\a\x12\x16\n" +
 	"\x10TaskResumeFailed\x10\x9d\xfc\a\x12\x19\n" +
 	"\x13UpdateNetworkFailed\x10\x9e\xfc\a\x12\x1c\n" +

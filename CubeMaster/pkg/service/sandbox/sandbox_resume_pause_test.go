@@ -689,7 +689,7 @@ func TestResumePlacementHomesWhenCannotCrossNode(t *testing.T) {
 		NodeID:     "node-a",
 		NodeIP:     "10.0.0.1",
 	}
-	got, err := resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", nil, nil))
+	got, err := resumePlacement(context.Background(), resumePlacementInput(context.Background(), rec, "cubebox", nil, nil))
 	require.NoError(t, err)
 	require.Equal(t, "node-a", got.NodeID)
 	require.Equal(t, "10.0.0.1", got.NodeIP)
@@ -750,7 +750,7 @@ func TestResumePlacementHomesWhenCannotCrossNode(t *testing.T) {
 
 	rec.Backend = "jfs"
 	rec.RemoteStatus = "inprogress"
-	got, err = resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", nil, nil))
+	got, err = resumePlacement(context.Background(), resumePlacementInput(context.Background(), rec, "cubebox", nil, nil))
 	require.NoError(t, err)
 	require.Equal(t, "10.0.0.1", got.NodeIP)
 	require.False(t, got.CrossNode)
@@ -784,13 +784,14 @@ func TestResumePlacementCallsDecideWhenS3Ready(t *testing.T) {
 		return &restoreplace.Placement{NodeID: "node-b", NodeIP: "10.0.0.2", CrossNode: true}, nil
 	}
 
-	got, err := resumePlacement(context.Background(), pauseResumePlacementInput(&pausesnap.Record{
+	rec := &pausesnap.Record{
 		SnapshotID:   "snap-1",
 		Backend:      "jfs",
 		RemoteStatus: "ready",
 		NodeID:       "node-a",
 		NodeIP:       "10.0.0.1",
-	}, "cubebox", nil, []string{"node-b", "10.0.0.2"}))
+	}
+	got, err := resumePlacement(context.Background(), resumePlacementInput(context.Background(), rec, "cubebox", nil, []string{"node-b", "10.0.0.2"}))
 	require.NoError(t, err)
 	require.True(t, called)
 	require.Equal(t, []string{"node-b", "10.0.0.2"}, gotScope)

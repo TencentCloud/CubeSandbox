@@ -64,7 +64,7 @@ func TestArtifactBuiltCallbackSendsItsOwnSpanAsParent(t *testing.T) {
 	defer rootSpan.End()
 
 	result, source := builtReportArgs()
-	if err := reportArtifactBuilt(rootCtx, "job-cb", result, "rfs-1", "fp-1", source,
+	if err := reportArtifactBuilt(rootCtx, "job-cb", result, "rfs-1", "fp-1", "", source,
 		NewReporter(), cube_egress_ca.Result{}, "", false, nil, "", nil, log.G(rootCtx)); err != nil {
 		t.Fatalf("reportArtifactBuilt: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestArtifactBuiltReportTracesAttemptsAndBackoff(t *testing.T) {
 	defer rootSpan.End()
 
 	result, source := builtReportArgs()
-	if err := reportArtifactBuilt(rootCtx, "job-retry", result, "rfs-2", "fp-2", source,
+	if err := reportArtifactBuilt(rootCtx, "job-retry", result, "rfs-2", "fp-2", "", source,
 		NewReporter(), cube_egress_ca.Result{}, "", false, nil, "", nil, log.G(rootCtx)); err != nil {
 		t.Fatalf("reportArtifactBuilt: %v", err)
 	}

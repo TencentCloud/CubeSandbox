@@ -71,6 +71,8 @@ On a component’s detail page, click “Preinstall”, tick the nodes that don�
 
 Each card on the warehouse home has a “coverage” line: green = everything covered, yellow = N nodes missing, grey “coverage unavailable” = CubeOps cannot list nodes. **The inventory is not cleaned up automatically**; old versions accumulate. Before deleting, check the “bound version” column of the compat matrix and confirm no replica still binds that version. Deleting a version in the console removes only the central copy in the warehouse — the node-local copy is not removed.
 
+> **Layered EROFS templates and guest kernels**: a sandbox of a [layered EROFS template](./layered-erofs-rootfs.md) boots the `cube-kernel-scf` version its template is bound to, and that kernel must be verified for EROFS with DAX. Verify a new guest kernel and add it to `CUBELET_EROFS_EXTRA_KERNEL_DIGESTS` before rolling it out; see [Guest kernels](./layered-erofs-rootfs.md#guest-kernels).
+
 ## Troubleshooting
 
 | Error | What it means | What to do |

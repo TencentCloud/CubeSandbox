@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
@@ -106,12 +107,86 @@ type RemoteBuildResult struct {
 	// against the exported rootfs. Nil when no user was requested or when an
 	// older TC did not report it; the request is then used unchanged.
 	ResolvedUser *ResolvedTemplateUser
+	// RootfsFormat is the format TC actually built: "erofs", or empty / "ext4".
+	// It can differ from the request: TC builds ext4 for image sources it
+	// cannot convert layer by layer, and an older TC never reports a format
+	// and always builds ext4. The artifact is registered with this format.
+	RootfsFormat string
+	// RootfsManifest is the rootfs manifest JSON of an EROFS artifact. The
+	// Ext4* and ArtifactURL/ObjectKey fields are unused for EROFS: CubeMaster
+	// derives Ext4SizeBytes and Ext4SHA256 (a layout digest) from it.
+	RootfsManifest string
+	// ReusedDiffIDs lists the layers an EROFS build reused from stored blobs
+	// instead of uploading them; their blob rows must still exist.
+	ReusedDiffIDs []string
+}
+
+// RootfsManifestText returns the rootfs manifest of a BUILT report as JSON
+// text: TC sends it as a JSON string, but a JSON object is accepted too.
+func RootfsManifestText(v any) string {
+	switch m := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(m)
+	default:
+		b, err := json.Marshal(m)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+}
+
+// StringList converts a decoded JSON array to its non-empty string members.
+func StringList(v any) []string {
+	items, ok := v.([]any)
+	if !ok {
+		if strs, ok := v.([]string); ok {
+			items = make([]any, len(strs))
+			for i, s := range strs {
+				items[i] = s
+			}
+		}
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
+}
+
+// isEROFS reports whether TC reported a layered EROFS artifact.
+func (r *RemoteBuildResult) isEROFS() bool {
+	return r != nil && strings.EqualFold(strings.TrimSpace(r.RootfsFormat), RootfsFormatEROFS)
+}
+
+// builtRootfsFormat is the format the artifact is registered with.
+func (r *RemoteBuildResult) builtRootfsFormat() string {
+	if r.isEROFS() {
+		return RootfsFormatEROFS
+	}
+	return RootfsFormatExt4
+}
+
+// rootfsManifest parses the reported manifest of an EROFS result.
+func (r *RemoteBuildResult) rootfsManifest() (*rootfsmanifest.Manifest, error) {
+	m, err := rootfsmanifest.Parse([]byte(r.RootfsManifest))
+	if err != nil {
+		return nil, fmt.Errorf("remote build result rootfs_manifest: %w", err)
+	}
+	return m, nil
 }
 
 // Validate checks the fields the downstream distribution guard requires.
 // distributeRootfsArtifact refuses incomplete records (ext4_size_bytes=0 /
 // empty download_token), so catching it here yields a far clearer error.
 func (r *RemoteBuildResult) Validate() error {
+	if r.isEROFS() {
+		return r.validateEROFS()
+	}
 	var missing []string
 	if strings.TrimSpace(r.ArtifactID) == "" {
 		missing = append(missing, "artifact_id")
@@ -143,6 +218,30 @@ func (r *RemoteBuildResult) Validate() error {
 		return err
 	}
 	return nil
+}
+
+// validateEROFS checks an EROFS result: it has no ext4 image, but needs a
+// valid manifest, the download base URL and the object store it was written
+// to.
+func (r *RemoteBuildResult) validateEROFS() error {
+	var missing []string
+	if strings.TrimSpace(r.ArtifactID) == "" {
+		missing = append(missing, "artifact_id")
+	}
+	if strings.TrimSpace(r.RootfsManifest) == "" {
+		missing = append(missing, "rootfs_manifest")
+	}
+	if strings.TrimSpace(r.MasterNodeIP) == "" {
+		missing = append(missing, "master_node_ip")
+	}
+	if strings.TrimSpace(r.StorageBackend) == "" {
+		missing = append(missing, "storage_backend")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("remote build result is missing required field(s): %s", strings.Join(missing, ", "))
+	}
+	_, err := r.rootfsManifest()
+	return err
 }
 
 // validateExt4PathWithinStore rejects an ext4_path that escapes the controlled
@@ -253,6 +352,12 @@ type RemoteBuildContinuation struct {
 	adopted      bool
 }
 
+// ErrRemoteBuildResultRejected reports that a BUILT report can never be
+// registered: the job is FAILED, and replaying the report cannot change
+// that, so the BUILT callback answers 409 and CubeTemplateCenter stops
+// retrying it.
+var ErrRemoteBuildResultRejected = errors.New("remote build result rejected")
+
 type remoteArtifactRegistrar func(context.Context, *types.CreateTemplateFromImageReq, *RemoteBuildResult) (*models.RootfsArtifact, *types.CreateCubeSandboxReq, bool, error)
 
 // prepareTemplateImageJobAfterRemoteBuild validates the durable BUILT job,
@@ -273,7 +378,10 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 			"progress":      100,
 			"error_message": err.Error(),
 		})
-		return nil, err
+		abandonUnregisteredRootfsBlobs(ctx, result)
+		// Replaying the same report cannot make it valid: reject it for
+		// good so the BUILT callback answers 409 and TC stops retrying.
+		return nil, fmt.Errorf("%w: %w", ErrRemoteBuildResultRejected, err)
 	}
 
 	// Serialize registration attempts in this Master process. Cross-process
@@ -294,6 +402,9 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 		return nil, nil
 	default:
 		log.G(ctx).Warnf("resume remote-built template job: job_id=%s status=%s is not resumable, ignoring stale/duplicate BUILT report", jobID, job.Status)
+		// Objects of an artifact a replay already registered have rows and
+		// stay untouched; those of a build that never will be go to the GC.
+		abandonUnregisteredRootfsBlobs(ctx, result)
 		return nil, nil
 	}
 
@@ -326,6 +437,13 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 		"artifact_id": result.ArtifactID,
 		"build_mode":  "remote",
 	})
+	if requested, built := requestRootfsFormat(req), result.builtRootfsFormat(); requested != built {
+		// An older TC always builds ext4, and TC falls back to ext4 for image
+		// sources it cannot convert layer by layer. The artifact is what TC
+		// built; register it as such.
+		logger.Warnf("template build requested rootfs format %s but CubeTemplateCenter built %s; registering %s",
+			requested, built, built)
+	}
 	logger.Infof("resume step 1/3: register remote-built artifact")
 	registerCtx, registerSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageRegister,
 		trace.WithAttributes(
@@ -336,7 +454,10 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 	artifact, generatedReq, adopted, err := register(registerCtx, req, result)
 	telemetry.End(registerSpan, err)
 	if err != nil {
-		if leaveBuiltOnRegisterError || errors.Is(err, errArtifactRegisterRetryable) {
+		// A blob the artifact needs is gone or going: replaying this report
+		// can never register it, so it fails now on every path.
+		unavailable := errors.Is(err, errRootfsBlobUnavailable)
+		if !unavailable && (leaveBuiltOnRegisterError || errors.Is(err, errArtifactRegisterRetryable)) {
 			// The live callback returns 500 so TC retries while retaining the
 			// build lock. Reconcile-time contention likewise leaves the durable
 			// BUILT report available for the next pass.
@@ -353,7 +474,16 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 			"progress":        100,
 			"error_message":   failErr.Error(),
 		})
+		abandonUnregisteredRootfsBlobs(ctx, result)
+		if unavailable {
+			return nil, fmt.Errorf("%w: %w", ErrRemoteBuildResultRejected, failErr)
+		}
 		return nil, failErr
+	}
+	if adopted && artifact != nil && artifact.ArtifactID != result.ArtifactID {
+		// A peer registered the same fingerprint first; the objects this
+		// build stored for its own artifact id will never be linked.
+		abandonUnregisteredRootfsBlobs(ctx, result)
 	}
 
 	claimed, err := claimTemplateImageJobDistribution(ctx, jobID, map[string]any{
@@ -579,6 +709,13 @@ func registerRemoteBuiltArtifactOnSession(ctx context.Context, sess *gorm.DB, re
 		return nil
 	}()
 	if err != nil {
+		if isDeadlockError(err) && !errors.Is(err, errArtifactRegisterRetryable) {
+			// A deadlock or lock wait timeout rolled the transaction back;
+			// nothing was registered and the same report can try again. Two
+			// BUILT reports claiming rows concurrently can deadlock on MySQL
+			// gap locks, and a registration can deadlock with a blob lease.
+			err = fmt.Errorf("%w: %w", errArtifactRegisterRetryable, err)
+		}
 		return nil, nil, false, err
 	}
 
@@ -614,6 +751,9 @@ func finalizeRemoteArtifact(
 	result *RemoteBuildResult,
 	imageCfg DockerImageConfig,
 ) (*models.RootfsArtifact, *types.CreateCubeSandboxReq, error) {
+	if result.isEROFS() {
+		return finalizeRemoteEROFSArtifact(ctx, record, req, result, imageCfg)
+	}
 	record.SourceImageDigest = result.SourceImageDigest
 	record.MasterNodeIP = result.MasterNodeIP
 	record.Ext4Path = result.Ext4Path

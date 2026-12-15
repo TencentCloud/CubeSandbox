@@ -5,7 +5,7 @@ go 1.25.7
 // toolchain go1.22.9
 
 require (
-	github.com/agiledragon/gomonkey/v2 v2.9.0
+	github.com/agiledragon/gomonkey/v2 v2.14.5
 	github.com/alicebob/miniredis/v2 v2.35.0
 	github.com/charmbracelet/bubbles v1.0.0
 	github.com/charmbracelet/bubbletea v1.3.10
@@ -38,6 +38,7 @@ require (
 	github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/proto v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/redisx v0.0.0
+	github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart v0.0.0-00010101000000-000000000000
 	github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode v0.0.0
 	github.com/urfave/cli v1.22.15
@@ -211,6 +212,8 @@ replace github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline => ../pkgs/kernel
 replace github.com/tencentcloud/CubeSandbox/pkgs/proto => ../pkgs/proto
 
 replace github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart => ../pkgs/sandboxrestart
+
+replace github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest => ../pkgs/rootfsmanifest
 
 replace github.com/tencentcloud/CubeSandbox/pkgs/redisx => ../pkgs/redisx
 

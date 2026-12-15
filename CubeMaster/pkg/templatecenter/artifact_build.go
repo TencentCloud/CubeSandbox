@@ -15,6 +15,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -154,6 +155,17 @@ func validateReusableRootfsArtifact(record *models.RootfsArtifact, fingerprint, 
 func validateReusableRootfsArtifactFile(record *models.RootfsArtifact) error {
 	if record == nil {
 		return gorm.ErrRecordNotFound
+	}
+	if isEROFSArtifact(record) {
+		// No ext4 file: the row must carry its manifest, and distribution
+		// checks the objects before any node fetches them.
+		if _, err := rootfsmanifest.Parse([]byte(record.RootfsManifest)); err != nil {
+			return fmt.Errorf("rootfs artifact %s: %w", record.ArtifactID, err)
+		}
+		if !rootfsmanifest.IsLayoutDigest(record.Ext4SHA256) || strings.TrimSpace(record.RootfsManifestDigest) == "" {
+			return fmt.Errorf("rootfs artifact %s is an erofs artifact without its digests", record.ArtifactID)
+		}
+		return nil
 	}
 	if strings.TrimSpace(record.Ext4Path) == "" {
 		return fmt.Errorf("rootfs artifact %s ext4 path is empty", record.ArtifactID)

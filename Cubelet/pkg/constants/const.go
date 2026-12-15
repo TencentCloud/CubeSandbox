@@ -246,14 +246,16 @@ const (
 	// AppSnapshotVersionV2 selects the catalog-aware CoW snapshot format.
 	AppSnapshotVersionV2 = "v2"
 
-	MasterAnnotationAppSnapshotVersion        = "cube.master.appsnapshot.version"
-	MasterAnnotationRootfsArtifactID          = "cube.master.rootfs.artifact.id"
-	MasterAnnotationRootfsArtifactJobID       = "cube.master.rootfs.artifact.job_id"
-	MasterAnnotationRootfsArtifactURL         = "cube.master.rootfs.artifact.url"
-	MasterAnnotationRootfsArtifactToken       = "cube.master.rootfs.artifact.token"
-	MasterAnnotationRootfsArtifactDirectURL   = "cube.master.rootfs.artifact.direct_url"
-	MasterAnnotationRootfsArtifactSHA256      = "cube.master.rootfs.artifact.sha256"
-	MasterAnnotationRootfsArtifactSizeBytes   = "cube.master.rootfs.artifact.size_bytes"
+	MasterAnnotationAppSnapshotVersion      = "cube.master.appsnapshot.version"
+	MasterAnnotationRootfsArtifactID        = "cube.master.rootfs.artifact.id"
+	MasterAnnotationRootfsArtifactJobID     = "cube.master.rootfs.artifact.job_id"
+	MasterAnnotationRootfsArtifactURL       = "cube.master.rootfs.artifact.url"
+	MasterAnnotationRootfsArtifactToken     = "cube.master.rootfs.artifact.token"
+	MasterAnnotationRootfsArtifactDirectURL = "cube.master.rootfs.artifact.direct_url"
+	MasterAnnotationRootfsArtifactSHA256    = "cube.master.rootfs.artifact.sha256"
+	MasterAnnotationRootfsArtifactSizeBytes = "cube.master.rootfs.artifact.size_bytes"
+	// MasterAnnotationRootfsImageVolume names the cluster-shared cubestor
+	// volume carrying an ext4 rootfs image (img-<artifactID>).
 	MasterAnnotationRootfsImageVolume         = "cube.master.rootfs.image.volume"
 	MasterAnnotationRootfsImageDeactivateOnly = "cube.master.rootfs.image.deactivate_only"
 	DestroyImageCubestorNotConfiguredMsg      = "cubestor_not_configured"
@@ -263,6 +265,18 @@ const (
 	MasterAnnotationComponentEnvdVersion      = "cube.master.components.envd.version"
 	MasterAnnotationCreateTimeEnvVars         = "cube.master.internal.create_time_env_vars"
 	MasterAnnotationInstanceType              = "cube.master.instance.type"
+	// MasterAnnotationRootfsFormat is "erofs" for a layered EROFS artifact;
+	// absent or "ext4" for an ext4 image. An EROFS image spec carries no
+	// sha256 or direct_url annotation: its rootfs is prepared from the
+	// manifest, never through the ext4 download.
+	MasterAnnotationRootfsFormat = "cube.master.rootfs.format"
+	// MasterAnnotationRootfsManifestURL is the CubeMaster address of an EROFS
+	// artifact's rootfs manifest; object URLs derive from it
+	// (rootfsmanifest.ObjectURL).
+	MasterAnnotationRootfsManifestURL = "cube.master.rootfs.manifest.url"
+	// MasterAnnotationRootfsManifestDigest is the digest of the canonical
+	// rootfs manifest the node must find at the manifest URL.
+	MasterAnnotationRootfsManifestDigest = "cube.master.rootfs.manifest.digest"
 	// MasterAnnotationCgroupMode is the guest cgroup hierarchy selector for
 	// the template and every sandbox created from it: empty = default unified
 	// v2 hierarchy; "legacy" lets the guest mount cgroup v1 controllers itself

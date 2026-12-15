@@ -268,6 +268,13 @@ func newTestCleanupDB(t *testing.T) *gorm.DB {
 		&models.TemplateImageJob{},
 		&models.TemplateReplica{},
 		&models.SnapshotRecord{},
+		// countArtifactReferences also counts pause bindings that pin the
+		// artifact until their sandbox resumes or is deleted, and the blob
+		// registry releases an EROFS artifact's blob links in the same
+		// cleanup transaction.
+		&models.PauseSnapshotRecord{},
+		&models.RootfsArtifactBlob{},
+		&models.RootfsBlob{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

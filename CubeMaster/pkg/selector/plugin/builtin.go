@@ -38,6 +38,9 @@ func RegisterBuiltins(registry *Registry) error {
 		"thirtparty": func(context.Context, config.SchedulerProfilePluginConf) (filter.Selector, error) {
 			return filter.NewThirtpartyFilter(), nil
 		},
+		"rootfs_format": func(context.Context, config.SchedulerProfilePluginConf) (filter.Selector, error) {
+			return filter.NewRootfsFormatFilter(), nil
+		},
 	}
 	for name, factory := range filters {
 		if err := registry.RegisterFilter(TypeGo, name, factory); err != nil {

@@ -362,7 +362,8 @@ func createTemplate(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		switch {
 		case errors.Is(err, templatecenter.ErrTemplateIDRequired),
 			errors.Is(err, templatecenter.ErrDuplicateTemplate),
-			errors.Is(err, templatecenter.ErrNoTemplateNodes):
+			errors.Is(err, templatecenter.ErrNoTemplateNodes),
+			errors.Is(err, templatecenter.ErrNoRootfsFormatNodes):
 			code = int(errorcode.ErrorCode_MasterParamsError)
 		case errors.Is(err, templatecenter.ErrTemplateStoreNotInitialized):
 			code = int(errorcode.ErrorCode_DBError)

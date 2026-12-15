@@ -250,6 +250,7 @@ export default withMermaid(defineConfig({
                 { text: 'Environment Variables', link: '/guide/environment-variables' },
                 { text: 'Template Aliases', link: '/guide/template-aliases' },
                 { text: 'Dynamic CPU, Memory & Rootfs Resize', link: '/guide/dynamic-cpu-memory-resize' },
+                { text: 'Layered EROFS Rootfs', link: '/guide/layered-erofs-rootfs' },
                 { text: 'MCP in Sandboxes', link: '/guide/mcp-gateway' }
               ]
             },
@@ -385,6 +386,7 @@ export default withMermaid(defineConfig({
                 { text: 'Architecture Overview', link: '/architecture/overview' },
                 { text: 'JuiceFS Storage Architecture', link: '/architecture/juicefs-storage' },
                 { text: 'Cubestor Storage Architecture', link: '/architecture/cubestor-storage' },
+                { text: 'Layered EROFS Template Rootfs', link: '/architecture/layered-erofs-rootfs' },
                 { text: 'CubeVS Network Model', link: '/architecture/network' }
               ]
             }
@@ -511,6 +513,7 @@ export default withMermaid(defineConfig({
                 { text: '环境变量', link: '/zh/guide/environment-variables' },
                 { text: '模板别名', link: '/zh/guide/template-aliases' },
                 { text: '动态调整 CPU、内存与 Rootfs', link: '/zh/guide/dynamic-cpu-memory-resize' },
+                { text: '模板 rootfs 分层 EROFS', link: '/zh/guide/layered-erofs-rootfs' },
                 { text: '在沙箱中使用 MCP', link: '/zh/guide/mcp-gateway' }
               ]
             },
@@ -646,6 +649,7 @@ export default withMermaid(defineConfig({
                 { text: '架构概览 (Overview)', link: '/zh/architecture/overview' },
                 { text: 'JuiceFS 跨机存储架构', link: '/zh/architecture/juicefs-storage' },
                 { text: 'Cubestor 跨机存储架构', link: '/zh/architecture/cubestor-storage' },
+                { text: '模板 rootfs 分层 EROFS', link: '/zh/architecture/layered-erofs-rootfs' },
                 { text: 'CubeVS 网络模型', link: '/zh/architecture/network' }
               ]
             }

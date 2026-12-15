@@ -14,6 +14,8 @@
 !pkgs/proto/**
 !pkgs/sandboxrestart
 !pkgs/sandboxrestart/**
+!pkgs/rootfsmanifest
+!pkgs/rootfsmanifest/**
 !pkgs/snapshotmode
 !pkgs/snapshotmode/**
 !pkgs/kernelcmdline

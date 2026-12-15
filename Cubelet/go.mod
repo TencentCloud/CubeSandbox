@@ -19,6 +19,7 @@ require (
 	github.com/imdario/mergo v0.3.12
 	github.com/ipfs/go-cid v0.4.1
 	github.com/json-iterator/go v1.1.12
+	github.com/klauspost/compress v1.18.1
 	github.com/marspere/goencrypt v1.0.7
 	github.com/moby/sys/mountinfo v0.7.2
 	github.com/opencontainers/go-digest v1.0.0
@@ -38,6 +39,7 @@ require (
 	github.com/tencentcloud/CubeSandbox/pkgs/globalegress v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/proto v0.0.0
+	github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart v0.0.0-00010101000000-000000000000
 	github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode v0.0.0
 	github.com/vishvananda/netlink v1.3.1
@@ -105,7 +107,6 @@ require (
 	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/intel/goresctrl v0.10.0 // indirect
 	github.com/josharian/native v1.1.0 // indirect
-	github.com/klauspost/compress v1.18.1 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/mailru/easyjson v0.7.7 // indirect
@@ -227,6 +228,7 @@ replace (
 	github.com/tencentcloud/CubeSandbox/pkgs/globalegress => ../pkgs/globalegress
 	github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline => ../pkgs/kernelcmdline
 	github.com/tencentcloud/CubeSandbox/pkgs/proto => ../pkgs/proto
+	github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest => ../pkgs/rootfsmanifest
 	github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart => ../pkgs/sandboxrestart
 	google.golang.org/genproto => google.golang.org/genproto v0.0.0-20240123012728-ef4313101c80
 	google.golang.org/grpc => google.golang.org/grpc v1.67.1

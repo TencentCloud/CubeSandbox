@@ -6,6 +6,7 @@ package templatecenter
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"github.com/google/uuid"
@@ -123,6 +124,10 @@ func submitTemplateFromImage(ctx context.Context, req *types.CreateTemplateFromI
 	if err != nil {
 		return nil, nil, err
 	}
+	// Stamped here, on submit only: redecoding a persisted job request must
+	// keep the format it was submitted with, and CubeTemplateCenter compares
+	// the submitted payload with the persisted snapshot byte for byte.
+	applyRootfsFormat(ctx, normalized)
 	log.G(ctx).Infof(
 		"SubmitTemplateFromImage: template_id=%s image=%s network_type=%s cube_network_config=%s",
 		normalized.TemplateID,
@@ -188,7 +193,14 @@ func submitTemplateFromImage(ctx context.Context, req *types.CreateTemplateFromI
 		// minutes of image pulling and ext4 creation for an unreachable scope.
 		// Kept after active-job lookup so idempotent retries reuse an in-flight job
 		// even during transient node cache blips.
-		if _, err := resolveTemplateNodes(normalized.InstanceType, normalized.DistributionScope); err != nil {
+		scopeNodes, err := resolveTemplateNodes(normalized.InstanceType, normalized.DistributionScope)
+		if err != nil {
+			return err
+		}
+		// An EROFS build no node in scope can run would only fail at
+		// distribution. The format was turned on explicitly, so fail here
+		// rather than build it, or quietly build ext4 instead.
+		if _, err := filterTargetsForRootfsFormat(ctx, requestRootfsFormat(normalized), scopeNodes); err != nil {
 			return err
 		}
 
@@ -469,6 +481,17 @@ func GetRootfsArtifactInfo(ctx context.Context, artifactID string) (*types.Rootf
 	return artifactModelToInfo(record), nil
 }
 
+// artifactDownloadTokenValid reports whether token may download record. A row
+// without a token (written before tokens existed) accepts any request. The
+// comparison takes the same time wherever the first differing byte is, so a
+// caller cannot recover the token one byte at a time from response latency.
+func artifactDownloadTokenValid(record *models.RootfsArtifact, token string) bool {
+	if record.DownloadToken == "" {
+		return true
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(record.DownloadToken)) == 1
+}
+
 // GetRootfsArtifactForRedirect loads the artifact row and validates the
 // download token, but does NOT open the ext4 file. Used by the download
 // handler to decide whether to 302-redirect to the artifact's presigned S3
@@ -479,8 +502,11 @@ func GetRootfsArtifactForRedirect(ctx context.Context, artifactID, token string)
 	if err != nil {
 		return nil, err
 	}
-	if record.DownloadToken != "" && token != record.DownloadToken {
+	if !artifactDownloadTokenValid(record, token) {
 		return nil, fmt.Errorf("invalid artifact token")
+	}
+	if isEROFSArtifact(record) {
+		return nil, fmt.Errorf("%w: %s", errRootfsArtifactNotExt4, artifactID)
 	}
 	return record, nil
 }
@@ -490,8 +516,11 @@ func OpenRootfsArtifact(ctx context.Context, artifactID, token string) (*models.
 	if err != nil {
 		return nil, nil, err
 	}
-	if record.DownloadToken != "" && token != record.DownloadToken {
+	if !artifactDownloadTokenValid(record, token) {
 		return nil, nil, fmt.Errorf("invalid artifact token")
+	}
+	if isEROFSArtifact(record) {
+		return nil, nil, fmt.Errorf("%w: %s", errRootfsArtifactNotExt4, artifactID)
 	}
 	f, err := os.Open(record.Ext4Path)
 	if err != nil {

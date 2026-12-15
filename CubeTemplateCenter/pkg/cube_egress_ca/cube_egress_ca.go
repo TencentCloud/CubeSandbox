@@ -137,6 +137,30 @@ var anchorDirs = []string{
 // seed pass then creates it.
 const seedBundlePath = "etc/ssl/certs/ca-certificates.crt"
 
+// TargetPaths returns every rootfs path (relative, slash separated) Bake
+// reads or writes: each bundle file, the seeded bundle, and the anchor file
+// in each anchor directory. A layered rootfs build uses it to check that
+// these paths resolve the same way in the partial rootfs it bakes into as in
+// the whole image.
+func TargetPaths() []string {
+	out := make([]string, 0, len(bundleFiles)+len(anchorDirs)+1)
+	seen := map[string]bool{}
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, p := range bundleFiles {
+		add(p)
+	}
+	add(seedBundlePath)
+	for _, d := range anchorDirs {
+		add(d + "/" + AnchorFileName)
+	}
+	return out
+}
+
 // Bake runs against rootfsDir, applying caPEM to every bundle/anchor
 // location it finds. Returns the structured Result plus an error iff
 // the bake encountered a *hard* failure: i.e. either some target had a

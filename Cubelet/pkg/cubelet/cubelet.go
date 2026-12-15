@@ -36,6 +36,13 @@ const (
 	nodeStatusUpdateRetry = 5
 )
 
+// newNodeVersionCollector returns the collector behind register and
+// heartbeat. It also reports the template rootfs formats this node can run,
+// with the node probe the Create kernel gate shares.
+func newNodeVersionCollector() *versioninfo.Collector {
+	return versioninfo.NewCollector("").WithRootfsFormatProbe(versioninfo.NodeRootfsFormatProbe())
+}
+
 type KubeletConfig struct {
 	Insecurity     bool          `toml:"insecurity"`
 	ResyncInterval time.Duration `toml:"resync_interval,omitempty"`
@@ -163,7 +170,7 @@ func NewCubelet(
 		NodeLabels: nodeLabels,
 
 		clock:            clock.RealClock{},
-		versionCollector: versioninfo.NewCollector(""),
+		versionCollector: newNodeVersionCollector(),
 		closeCh:          make(chan struct{}),
 	}
 

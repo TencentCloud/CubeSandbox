@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import datetime
+import email.utils
 import json
+import math
 import shlex
 import threading
+import time
 import uuid
 from typing import Any, Callable, Dict
 from urllib.parse import quote
@@ -16,6 +20,7 @@ import requests
 from ._commands import ENVD_PORT, CommandResult, Commands
 from ._config import (
     PAUSE_RESUME_REQUEST_TIMEOUT_S,
+    RESUME_RETRY_BUDGET_S,
     SNAPSHOT_REQUEST_TIMEOUT_S,
     Config,
     _auth_headers,
@@ -84,6 +89,65 @@ class _CloneCleanup:
             Sandbox.delete_snapshot(self.snapshot_id, config=self.config)
         except Exception:  # noqa: BLE001 — best-effort snapshot cleanup
             return
+
+
+#: Delay used when ``Retry-After`` is missing or unusable, and its cap.
+_DEFAULT_RETRY_AFTER_S = 2.0
+_MAX_RETRY_AFTER_S = 60.0
+
+
+def _retry_after_seconds(resp: requests.Response, retry_accepted: bool = False) -> float | None:
+    """Seconds to wait before calling again, or ``None`` when ``resp`` is final.
+
+    CubeAPI asks for another call with 503 + ``Retry-After`` while a resume
+    continues on the server or another lifecycle operation holds the sandbox,
+    and with 202 when a resume outlasted the request (``retry_accepted``).
+    ``Retry-After`` may be seconds or an HTTP date; it is capped at 60s, and
+    a missing, invalid, negative or past value means 2s.
+    """
+    if not ((retry_accepted and resp.status_code == 202)
+            or (resp.status_code == 503 and "Retry-After" in resp.headers)):
+        return None
+    value = resp.headers.get("Retry-After", "").strip()
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            at = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return _DEFAULT_RETRY_AFTER_S
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=datetime.timezone.utc)
+        seconds = (at - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    if not math.isfinite(seconds) or seconds <= 0:
+        return _DEFAULT_RETRY_AFTER_S
+    return min(seconds, _MAX_RETRY_AFTER_S)
+
+
+def _post_until_settled(
+    send: Callable[[float], requests.Response],
+    request_timeout: float,
+    *,
+    retry_accepted: bool,
+) -> tuple[requests.Response, bool]:
+    """Call ``send(timeout)`` until CubeAPI's answer is final.
+
+    Retries the answers :func:`_retry_after_seconds` asks for, for up to
+    ``RESUME_RETRY_BUDGET_S`` in total; no request runs past that budget.
+    When the next wait would not fit, the last answer is returned as is.
+    Returns the final response and whether any answer was 202.
+    """
+    deadline = time.monotonic() + RESUME_RETRY_BUDGET_S
+    saw_accepted = False
+    while True:
+        remaining = deadline - time.monotonic()
+        resp = send(max(min(request_timeout, remaining), 0.1))
+        if resp.status_code == 202:
+            saw_accepted = True
+        wait = _retry_after_seconds(resp, retry_accepted)
+        if wait is None or time.monotonic() + wait >= deadline:
+            return resp, saw_accepted
+        time.sleep(wait)
 
 
 def _check_response(resp: requests.Response) -> None:
@@ -521,6 +585,10 @@ class Sandbox:
         Returns:
             A :class:`Sandbox` instance connected to the existing sandbox.
 
+        A resume that takes longer than one request continues on the server;
+        CubeAPI then answers 503 with ``Retry-After``, and ``connect`` keeps
+        calling for up to about 12 minutes before raising.
+
         Raises:
             SandboxNotFoundError: If the sandbox does not exist (HTTP 404).
             ApiError: If the timeout is ``0`` or below ``-1`` (HTTP 400), an
@@ -536,11 +604,15 @@ class Sandbox:
             body["timeout"] = timeout
         if distribution_scope:
             body["distributionScope"] = distribution_scope
-        resp = s.post(
-            f"{cfg.api_url}/sandboxes/{sandbox_id}/connect",
-            json=body,
-            headers={"Content-Type": "application/json", **_auth_headers(cfg)},
-            timeout=max(cfg.request_timeout, PAUSE_RESUME_REQUEST_TIMEOUT_S),
+        resp, _ = _post_until_settled(
+            lambda request_timeout: s.post(
+                f"{cfg.api_url}/sandboxes/{sandbox_id}/connect",
+                json=body,
+                headers={"Content-Type": "application/json", **_auth_headers(cfg)},
+                timeout=request_timeout,
+            ),
+            max(cfg.request_timeout, PAUSE_RESUME_REQUEST_TIMEOUT_S),
+            retry_accepted=False,
         )
         _check_response(resp)
         return cls(resp.json(), config=cfg)
@@ -811,19 +883,40 @@ class Sandbox:
             timeout: Sandbox TTL in seconds after resume (``None`` omits the field).
                 See ``docs/guide/lifecycle.md``.
 
+        A resume that takes longer than one request is answered 202 and
+        continues on the server; ``resume`` keeps calling (each call waits
+        for that resume) for up to about 12 minutes.
+
         Raises:
             SandboxNotFoundError: If the sandbox does not exist (HTTP 404).
-            ApiError: If the sandbox is already running (HTTP 409) or on
-                unexpected backend error (HTTP 500).
+            ApiError: If the sandbox is already running (HTTP 409), the
+                resume is still in progress when the retry budget runs out
+                (HTTP 202), or on unexpected backend error (HTTP 500).
         """
         body: dict = {}
         if timeout is not None:
             body["timeout"] = timeout
-        resp = self._session.post(
-            f"{self._config.api_url}/sandboxes/{self.sandbox_id}/resume",
-            json=body,
-            timeout=max(self._config.request_timeout, PAUSE_RESUME_REQUEST_TIMEOUT_S),
+        resp, saw_accepted = _post_until_settled(
+            lambda request_timeout: self._session.post(
+                f"{self._config.api_url}/sandboxes/{self.sandbox_id}/resume",
+                json=body,
+                timeout=request_timeout,
+            ),
+            max(self._config.request_timeout, PAUSE_RESUME_REQUEST_TIMEOUT_S),
+            retry_accepted=True,
         )
+        if resp.status_code == 202:
+            raise ApiError(f"sandbox {self.sandbox_id} is still resuming on the server", 202)
+        if resp.status_code == 409 and saw_accepted:
+            # After a 202, another caller may have collected the background
+            # result first, so this call sees "already running". 409 also
+            # means no capacity, so it only counts when the sandbox runs.
+            try:
+                running = self.get_info().get("state") == "running"
+            except CubeSandboxError:
+                running = False
+            if running:
+                return
         _check_response(resp)
 
     def attach_volume(self, volume, path: str, *, read_only: bool = False) -> None:

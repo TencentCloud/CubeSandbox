@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/rootfsmanifest"
 )
 
 func unmarshalTemplateImageJobRequest(payload string) (*types.CreateTemplateFromImageReq, error) {
@@ -93,6 +94,11 @@ func fingerprintUserIdentity(req *types.CreateTemplateFromImageReq) *fingerprint
 // build-affecting annotation (cube.master.inject_envd) being covered by
 // envd_binary_sha256 (template_from_image_multipart.go requires the payload
 // alongside it); any future build-time annotation must enter this payload.
+//
+// The rootfs format enters the payload only for EROFS, together with the
+// converter id: an EROFS artifact's bytes depend on the pinned converter, and
+// ext4 requests must keep exactly the fingerprints they had before formats
+// existed so their artifacts stay reusable.
 func buildTemplateSpecFingerprintWithEnvdSHA(req *types.CreateTemplateFromImageReq, sourceImageDigest, cubeEgressCAFingerprint, envdSHA string) string {
 	type fingerprintPayload struct {
 		SourceImageDigest       string                   `json:"source_image_digest"`
@@ -100,14 +106,21 @@ func buildTemplateSpecFingerprintWithEnvdSHA(req *types.CreateTemplateFromImageR
 		CubeEgressCAFingerprint string                   `json:"cube_egress_ca_fingerprint,omitempty"`
 		EnvdBinarySHA256        string                   `json:"envd_binary_sha256,omitempty"`
 		RuntimeCATrustVersion   string                   `json:"runtime_ca_trust_version,omitempty"`
+		RootfsFormat            string                   `json:"rootfs_format,omitempty"`
+		ConverterID             string                   `json:"converter_id,omitempty"`
 	}
-	payload, _ := json.Marshal(fingerprintPayload{
+	fp := fingerprintPayload{
 		SourceImageDigest:       sourceImageDigest,
 		User:                    fingerprintUserIdentity(req),
 		CubeEgressCAFingerprint: cubeEgressCAFingerprint,
 		EnvdBinarySHA256:        envdSHA,
 		RuntimeCATrustVersion:   runtimeCATrustVersion(cubeEgressCAFingerprint),
-	})
+	}
+	if requestRootfsFormat(req) == RootfsFormatEROFS {
+		fp.RootfsFormat = RootfsFormatEROFS
+		fp.ConverterID = rootfsmanifest.ConverterID()
+	}
+	payload, _ := json.Marshal(fp)
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
 }

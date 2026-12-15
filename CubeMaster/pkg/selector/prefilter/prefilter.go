@@ -15,6 +15,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 )
 
@@ -88,6 +89,12 @@ func nodeAdmitted(selCtx *selctx.SelectorCtx, sconf *config.WrapperSchedulerConf
 	}
 	if selCtx.Affinity.NodeSelector != nil && !selCtx.Affinity.NodeSelector.Match(n) {
 		log.G(selCtx.Ctx).Warnf("%s affinity_out", n.IP)
+		return false
+	}
+	// A node that cannot run the sandbox's rootfs format can only fail the
+	// create, so this is part of admission rather than an optional filter.
+	if format := selCtx.ReqRes.RequiredRootfsFormat(); !nodemeta.NodeSupportsRootfsFormat(n, format) {
+		log.G(selCtx.Ctx).Warnf("%s rootfs_format_out: does not report %s=%s", n.IP, nodemeta.ComponentCubeletRootfsFormats, format)
 		return false
 	}
 	if n.MvmNum >= localcache.RealMaxMvmLimit(n) {
