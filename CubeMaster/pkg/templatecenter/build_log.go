@@ -91,13 +91,19 @@ func recordBuildEvents(ctx context.Context, events []BuildEvent) {
 }
 
 func recordTransition(ctx context.Context, id, component string, values map[string]any) {
+	if event, ok := transitionEvent(id, component, values); ok {
+		recordBuildEvent(ctx, event)
+	}
+}
+
+func transitionEvent(id, component string, values map[string]any) (BuildEvent, bool) {
 	phase, _ := values["phase"].(string)
 	status, _ := values["status"].(string)
 	switch phase {
 	case JobPhasePulling, JobPhaseUnpacking, JobPhaseBuildingExt4, JobPhaseGeneratingJSON, JobPhaseDistributing, JobPhaseCreatingTemplate, JobPhaseSnapshotting, JobPhaseRegistering, JobPhaseReady:
 	default:
 		if status != JobStatusFailed && status != JobStatusReady && status != JobStatusBuilt {
-			return
+			return BuildEvent{}, false
 		}
 		phase = "BUILD"
 	}
@@ -111,7 +117,46 @@ func recordTransition(ctx context.Context, id, component string, values map[stri
 	case JobStatusBuilt:
 		e.Message = "Image build completed"
 	}
-	recordBuildEvent(ctx, e)
+	return e, true
+}
+
+// Follow clients stop on a terminal status. Publish its event in the same
+// transaction so the last page cannot race the insert. The job UPDATE already
+// holds the per-job lock used by recordBuildEvents.
+func writeJobTransition(ctx context.Context, id, component string, values map[string]any, update func(*gorm.DB) error) error {
+	db := store.db.WithContext(ctx)
+	status, _ := values["status"].(string)
+	if !templateJobTerminal(status) {
+		if err := update(db); err != nil {
+			return err
+		}
+		recordTransition(ctx, id, component, values)
+		return nil
+	}
+
+	event, _ := transitionEvent(id, component, values)
+	var insertErr error
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := update(tx); err != nil {
+			return err
+		}
+		bounded, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		insertErr = tx.WithContext(bounded).Create(&event).Error
+		return insertErr
+	})
+	if insertErr != nil {
+		// The transaction rolled back. Retry only the guarded status write
+		// when the optional log store is unavailable (e.g. during upgrade).
+		log.G(ctx).Warnf("cannot persist terminal build event for job %s: %v", id, insertErr)
+		return update(db)
+	}
+	return err
+}
+
+func recordDistributionStep(ctx context.Context, id, step string) {
+	recordBuildEvent(ctx, BuildEvent{JobID: id, Phase: JobPhaseDistributing, Component: "CubeMaster",
+		Step: step, Code: "step_completed", Level: "info", Message: "Completed " + step})
 }
 
 // RecordBuildStep accepts only step names defined in the shared progress API.

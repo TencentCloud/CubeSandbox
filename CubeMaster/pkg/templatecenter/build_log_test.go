@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -16,13 +17,20 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
 func buildLogFixture(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	return buildLogDB(t, ":memory:")
+}
+
+func buildLogDB(t *testing.T, dsn string) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	pool, err := db.DB()
 	require.NoError(t, err)
@@ -243,4 +251,120 @@ func TestBuildLogQueueDrainsInOrderWithoutBlockingRPC(t *testing.T) {
 	for i, id := range ids {
 		require.Equal(t, uint64(i+1), id)
 	}
+}
+
+func TestBuildLogDistributionDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		upload, partial bool
+		want            string
+	}{
+		{"cached image", false, false, "distribute"},
+		{"fresh image", true, false, "distribute"},
+		{"incomplete distribution", true, true, basetypes.BuildStepUpload},
+		{"incomplete cached distribution", false, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buildLogFixture(t)
+			ctx := context.Background()
+			if tc.upload {
+				require.True(t, RecordBuildStep(ctx, "job", basetypes.BuildStepUpload, true))
+			}
+			stubDistributeFanOut(t, func(ip string) (*imagev1.CreateImageRequestResponse, error) {
+				if tc.partial && ip == "10.0.0.2" {
+					return nil, context.DeadlineExceeded
+				}
+				return okCreateImage()
+			})
+			_, expected, ready, _, err := distributeRootfsArtifact(ctx, &types.CreateTemplateFromImageReq{InstanceType: "cubebox", Backend: "jfs"}, &types.CreateCubeSandboxReq{InstanceType: "cubebox"}, readyDistributeArtifact("rfs-log"), "tpl", "job")
+			require.EqualValues(t, 2, expected)
+			if tc.partial {
+				require.Error(t, err)
+				require.EqualValues(t, 1, ready)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, expected, ready)
+			}
+			require.NoError(t, updateTemplateImageJob(ctx, "job", map[string]any{"status": JobStatusFailed, "phase": JobPhaseCreatingTemplate, "error_message": "context deadline exceeded"}))
+			info, err := GetTemplateImageJobInfo(ctx, "job")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, info.Diagnostics.LastCompletedStep)
+			require.Equal(t, "AppSnapshot", info.Diagnostics.FailingStep)
+			if tc.want != "" {
+				require.Contains(t, info.ErrorMessage, "last completed: "+tc.want)
+			} else {
+				require.NotContains(t, info.ErrorMessage, "last completed:")
+			}
+		})
+	}
+}
+
+func TestBuildLogTerminalVisibility(t *testing.T) {
+	// Read from a separate connection at the exact point the final event is
+	// being inserted. A follower stops as soon as it sees a terminal status.
+	db := buildLogDB(t, filepath.Join(t.TempDir(), "jobs.db"))
+	pool, err := db.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(2)
+	ctx := context.Background()
+	var observed []string
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:observe_terminal", func(tx *gorm.DB) {
+		if tx.Statement.Table != (BuildEvent{}).TableName() {
+			return
+		}
+		page, err := ReadBuildLogs(ctx, "job", BuildLogQuery{})
+		require.NoError(t, err)
+		observed = append(observed, page.JobStatus)
+	}))
+	require.NoError(t, updateTemplateImageJob(ctx, "job", map[string]any{"status": JobStatusFailed, "phase": JobPhaseCreatingTemplate}))
+	require.Equal(t, []string{JobStatusRunning}, observed)
+	page, err := ReadBuildLogs(ctx, "job", BuildLogQuery{})
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, page.JobStatus)
+	require.Len(t, page.Events, 1)
+	require.Equal(t, "Build failed", page.Events[0].Message)
+}
+
+func TestBuildLogCallbackGuardAndStorageFailure(t *testing.T) {
+	db := buildLogFixture(t)
+	ctx := context.Background()
+	report := func(id, status string) error {
+		return UpdateTemplateImageJobIfTransitionAllowed(ctx, id, map[string]any{"status": status, "phase": JobPhaseBuildingExt4}, status)
+	}
+	require.NoError(t, report("job", JobStatusReady))
+	require.ErrorIs(t, report("job", JobStatusFailed), ErrTerminalJobStatusFlip)
+	page, err := ReadBuildLogs(ctx, "job", BuildLogQuery{})
+	require.NoError(t, err)
+	require.Equal(t, JobStatusReady, page.JobStatus)
+	require.Len(t, page.Events, 1)
+	require.Equal(t, "Build ready", page.Events[0].Message)
+	require.NoError(t, db.Migrator().DropTable(&BuildEvent{}))
+	require.NoError(t, report("other", JobStatusFailed))
+	require.ErrorIs(t, report("other", JobStatusReady), ErrTerminalJobStatusFlip)
+	info, err := GetTemplateImageJobInfo(ctx, "other")
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, info.Status)
+	require.Equal(t, "unavailable", info.Diagnostics.Availability)
+}
+
+func TestBuildLogSharedImagePreparation(t *testing.T) {
+	db := buildLogFixture(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&models.RootfsArtifact{}))
+	artifact := readyDistributeArtifact("rfs-shared-log")
+	require.NoError(t, db.Create(artifact).Error)
+	req := &types.CreateTemplateFromImageReq{Request: &types.Request{RequestID: "req"}, TemplateID: "tpl", InstanceType: "cubebox", WritableLayerSize: "2Gi", Backend: "cubestor"}
+	generated, err := generateTemplateCreateRequest(ctx, req, artifact, DockerImageConfig{}, "http://master")
+	require.NoError(t, err)
+	stubDistributeFanOut(t, func(string) (*imagev1.CreateImageRequestResponse, error) {
+		t.Error("shared image must skip CreateImage")
+		return okCreateImage()
+	})
+	_, _, _, _, err = distributeRootfsArtifact(ctx, req, generated, artifact, "tpl", "job")
+	require.NoError(t, err)
+	page, err := ReadBuildLogs(ctx, "job", BuildLogQuery{})
+	require.NoError(t, err)
+	require.Len(t, page.Events, 1)
+	require.Equal(t, "prepare_shared_image", page.Events[0].Step)
+	require.Equal(t, "step_completed", page.Events[0].Code)
 }

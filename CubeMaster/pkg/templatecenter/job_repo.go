@@ -267,11 +267,9 @@ func updateTemplateImageJob(ctx context.Context, jobID string, values map[string
 		}
 		withDeadlineDiagnostics(ctx, jobID, phase, values)
 	}
-	err := updateTemplateImageJobTx(store.db.WithContext(ctx), jobID, values)
-	if err == nil {
-		recordTransition(ctx, jobID, "CubeMaster", values)
-	}
-	return err
+	return writeJobTransition(ctx, jobID, "CubeMaster", values, func(tx *gorm.DB) error {
+		return updateTemplateImageJobTx(tx, jobID, values)
+	})
 }
 
 func updateTemplateImageJobTx(tx *gorm.DB, jobID string, values map[string]any) error {
@@ -291,11 +289,9 @@ func updateTemplateImageJobTx(tx *gorm.DB, jobID string, values map[string]any) 
 // status-callback handler used by the remote build mode (CubeTemplateCenter
 // reports job progress back to CubeMaster).
 func UpdateTemplateImageJob(ctx context.Context, jobID string, values map[string]any) error {
-	err := updateTemplateImageJobTx(store.db.WithContext(ctx), jobID, values)
-	if err == nil {
-		recordTransition(ctx, jobID, "CubeTemplateCenter", values)
-	}
-	return err
+	return writeJobTransition(ctx, jobID, "CubeTemplateCenter", values, func(tx *gorm.DB) error {
+		return updateTemplateImageJobTx(tx, jobID, values)
+	})
 }
 
 // UpdateTemplateImageJobIfTransitionAllowed applies a status-carrying
@@ -307,23 +303,18 @@ func UpdateTemplateImageJob(ctx context.Context, jobID string, values map[string
 // into an unguarded write. A refused write is read back once for a precise
 // error; that read failing is safe because nothing was written.
 func UpdateTemplateImageJobIfTransitionAllowed(ctx context.Context, jobID string, values map[string]any, newStatus string) error {
-	values["updated_at"] = time.Now()
-	tx := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
-		Where("job_id = ?", jobID).
-		Where("status NOT IN ? OR status = ?", []string{JobStatusReady, JobStatusFailed}, newStatus).
-		Updates(values)
-	if tx.Error != nil {
-		return tx.Error
+	err := writeJobTransition(ctx, jobID, "CubeTemplateCenter", values, func(tx *gorm.DB) error {
+		guarded := tx.Where("status NOT IN ? OR status = ?", []string{JobStatusReady, JobStatusFailed}, newStatus)
+		return updateTemplateImageJobTx(guarded, jobID, values)
+	})
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
 	}
-	if tx.RowsAffected == 0 {
-		job, err := getTemplateImageJobRecordByID(ctx, jobID)
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("%w: job %s is %s, cannot move to %s", ErrTerminalJobStatusFlip, jobID, job.Status, newStatus)
+	job, err := getTemplateImageJobRecordByID(ctx, jobID)
+	if err != nil {
+		return err
 	}
-	recordTransition(ctx, jobID, "CubeTemplateCenter", values)
-	return nil
+	return fmt.Errorf("%w: job %s is %s, cannot move to %s", ErrTerminalJobStatusFlip, jobID, job.Status, newStatus)
 }
 
 // ApplyTemplateImageJobBuiltReport persists a BUILT callback unless the job
