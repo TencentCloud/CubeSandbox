@@ -49,6 +49,12 @@ pub struct CubeMasterClient {
     base_url: String,
 }
 
+pub(crate) struct CreateIdempotency {
+    pub key: String,
+    pub scope: String,
+    pub path: &'static str,
+}
+
 impl CubeMasterClient {
     /// Create a client pointing at `base_url` (e.g. `"http://10.0.0.1:8080"`).
     pub fn new(base_url: impl Into<String>, http_client: reqwest::Client) -> Self {
@@ -60,22 +66,29 @@ impl CubeMasterClient {
 
     // ── Sandbox: existing APIs ─────────────────────────────────────────────
 
-    /// POST /cube/sandbox — create a new sandbox.
-    pub async fn create_sandbox(
+    pub(crate) async fn create_sandbox(
         &self,
         req: &CreateSandboxRequest,
+        idempotency: Option<&CreateIdempotency>,
     ) -> Result<CreateSandboxResponse, CubeMasterError> {
-        let url = format!("{}/cube/sandbox", self.base_url);
+        // A distinct route fails closed on older Masters, which would ignore
+        // idempotency on the legacy create endpoint.
+        let path = if idempotency.is_some() {
+            "/cube/sandbox/idempotent"
+        } else {
+            "/cube/sandbox"
+        };
+        let url = format!("{}{}", self.base_url, path);
         let mut headers = reqwest::header::HeaderMap::new();
         crate::telemetry::inject(&mut headers);
-        let resp = self
-            .inner
-            .post(&url)
-            .headers(headers)
-            .json(req)
-            .send()
-            .await
-            .map_err(CubeMasterError::Http)?;
+        let mut request = self.inner.post(&url).headers(headers).json(req);
+        if let Some(operation) = idempotency {
+            request = request
+                .header("Idempotency-Key", &operation.key)
+                .header("X-Cube-Idempotency-Scope", &operation.scope)
+                .header("X-Cube-Idempotency-Path", operation.path);
+        }
+        let resp = request.send().await.map_err(CubeMasterError::Http)?;
         parse_response(resp).await
     }
 

@@ -12,6 +12,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("sandbox create idempotency: {0:?}")]
+    CreateIdempotency(CreateIdempotencyError),
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -40,9 +42,68 @@ pub enum AppError {
     NotImplemented(String),
 }
 
+#[derive(Debug)]
+pub enum CreateIdempotencyError {
+    Mismatch,
+    InProgress,
+    Unknown,
+    Unavailable,
+    Unsupported,
+    RouteMissing,
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         match self {
+            AppError::CreateIdempotency(kind) => {
+                use CreateIdempotencyError::*;
+                let (status, code, message, retry) = match kind {
+                    Mismatch => (
+                        StatusCode::CONFLICT,
+                        "idempotency_request_mismatch",
+                        "Idempotency-Key belongs to a different sandbox create request",
+                        false,
+                    ),
+                    InProgress => (
+                        StatusCode::CONFLICT,
+                        "idempotency_in_progress",
+                        "The original sandbox create is in progress",
+                        true,
+                    ),
+                    Unknown => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "idempotency_outcome_unknown",
+                        "The original sandbox create result could not be confirmed",
+                        false,
+                    ),
+                    Unavailable => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "idempotency_unavailable",
+                        "Sandbox create result is temporarily unavailable. Retry with the same Idempotency-Key",
+                        true,
+                    ),
+                    RouteMissing => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "idempotency_replay_route_missing",
+                        "The private sandbox access route is missing. The create key remains reserved",
+                        false,
+                    ),
+                    Unsupported => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "idempotency_unavailable",
+                        "Sandbox create idempotency is unavailable on this deployment",
+                        false,
+                    ),
+                };
+                let mut error = ApiError::new(i32::from(status.as_u16()), message);
+                error.error_code = Some(code.into());
+                let mut response = (status, Json(error)).into_response();
+                response.headers_mut().insert(
+                    "should-retry",
+                    HeaderValue::from_static(if retry { "true" } else { "false" }),
+                );
+                response
+            }
             AppError::ServiceUnavailable {
                 message,
                 retry_after,
