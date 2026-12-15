@@ -922,6 +922,47 @@ apply_one_click_ops_ratio_intent() {
   return 0
 }
 
+# CUBE_IMAGE_BASE_PATH is only a commented example in env.example, so
+# merge_env_three_way treats a persisted runtime value as kept-extra and
+# re-appends it. Without this-run intent, a later upgrade that edits or
+# clears the key in .env (or via process env) keeps the old path.
+# Mirror observability: capture empty values too so clearing sticks.
+# Must run before any env file is sourced.
+snapshot_one_click_image_base_path_intent() {
+  local env_file="$1"
+  ONE_CLICK_IMAGE_BASE_PATH_ENV_SNAPSHOT=""
+  ONE_CLICK_IMAGE_BASE_PATH_DOTENV_SNAPSHOT=""
+  ONE_CLICK_IMAGE_BASE_PATH_DOTENV_PRESENT=0
+  ONE_CLICK_IMAGE_BASE_PATH_ENV_PRESENT=0
+  if [[ -n "${CUBE_IMAGE_BASE_PATH+x}" ]]; then
+    ONE_CLICK_IMAGE_BASE_PATH_ENV_PRESENT=1
+    ONE_CLICK_IMAGE_BASE_PATH_ENV_SNAPSHOT="${CUBE_IMAGE_BASE_PATH}"
+  fi
+  if [[ -f "${env_file}" ]] && grep -q "^CUBE_IMAGE_BASE_PATH=" "${env_file}"; then
+    ONE_CLICK_IMAGE_BASE_PATH_DOTENV_PRESENT=1
+  fi
+  return 0
+}
+
+# Run right after load_env_file of the bundle .env so quoted values are
+# shell-interpreted; empty is intentional (revert to toolbox default).
+capture_one_click_image_base_path_dotenv_value() {
+  if [[ "${ONE_CLICK_IMAGE_BASE_PATH_DOTENV_PRESENT:-0}" == "1" ]]; then
+    ONE_CLICK_IMAGE_BASE_PATH_DOTENV_SNAPSHOT="${CUBE_IMAGE_BASE_PATH-}"
+  fi
+  return 0
+}
+
+# Re-apply explicit .env or process-env intent after upgrade merge.
+apply_one_click_image_base_path_intent() {
+  if [[ "${ONE_CLICK_IMAGE_BASE_PATH_DOTENV_PRESENT:-0}" == "1" ]]; then
+    CUBE_IMAGE_BASE_PATH="${ONE_CLICK_IMAGE_BASE_PATH_DOTENV_SNAPSHOT}"
+  elif [[ "${ONE_CLICK_IMAGE_BASE_PATH_ENV_PRESENT:-0}" == "1" ]]; then
+    CUBE_IMAGE_BASE_PATH="${ONE_CLICK_IMAGE_BASE_PATH_ENV_SNAPSHOT}"
+  fi
+  return 0
+}
+
 # Database engine keys (and CUBE_EXTERNAL_REDIS_DB) are commented out of
 # env.example, so merge_env_three_way always re-appends the previous
 # .one-click.env markers as "preserved custom settings". Without a this-run
