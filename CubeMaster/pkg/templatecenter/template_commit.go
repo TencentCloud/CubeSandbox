@@ -16,6 +16,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
@@ -332,6 +333,9 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	commitBackend := storageBackendFromCreate(createReq)
 	commitCtx, commitCancel := context.WithTimeout(snapshotCtx, commitSandboxRPCTimeout)
 	defer commitCancel()
+	target := &node.Node{InsID: nodeID, IP: nodeIP}
+	commitCtx, flushLogs := observeBuildLogs(commitCtx, jobID, target, JobPhaseSnapshotting)
+	defer flushLogs()
 	commitRsp, err := cubelet.CommitSandbox(commitCtx, cubelet.GetCubeletAddr(nodeIP), &cubeboxv1.CommitSandboxRequest{
 		RequestID:   uuid.NewString(),
 		SandboxID:   sandboxID,
@@ -340,6 +344,16 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		Backend:     commitBackend,
 	})
 	commitCancel()
+	flushLogs()
+	event := BuildEvent{JobID: jobID, Component: "CubeMaster", NodeID: nodeID, NodeIP: nodeIP, Phase: JobPhaseSnapshotting, Level: "info", Message: "Snapshot committed", BudgetMS: commitSandboxRPCTimeout.Milliseconds()}
+	if err != nil || commitRsp.GetRet() == nil || int(commitRsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
+		event.Level = "error"
+		event.Message = "Snapshot commit failed"
+	}
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "deadline") {
+		event.Message = "Snapshot commit deadline exceeded"
+	}
+	recordBuildEvent(ctx, event)
 	if err != nil {
 		telemetry.End(snapshotSpan, err)
 		snapshotSpan = nil

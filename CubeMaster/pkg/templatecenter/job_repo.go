@@ -256,7 +256,22 @@ func getRootfsArtifactByFingerprintUnscoped(ctx context.Context, fingerprint str
 }
 
 func updateTemplateImageJob(ctx context.Context, jobID string, values map[string]any) error {
-	return updateTemplateImageJobTx(store.db.WithContext(ctx), jobID, values)
+	phase, _ := values["phase"].(string)
+	if values["status"] == JobStatusFailed && (phase == JobPhaseCreatingTemplate || phase == JobPhaseSnapshotting || phase == JobPhaseDistributing) {
+		// Failure bookkeeping must outlive the operation whose deadline fired.
+		// Do not detach ordinary progress writes or successful continuations.
+		if ctx.Err() != nil {
+			bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			ctx = bounded
+		}
+		withDeadlineDiagnostics(ctx, jobID, phase, values)
+	}
+	err := updateTemplateImageJobTx(store.db.WithContext(ctx), jobID, values)
+	if err == nil {
+		recordTransition(ctx, jobID, "CubeMaster", values)
+	}
+	return err
 }
 
 func updateTemplateImageJobTx(tx *gorm.DB, jobID string, values map[string]any) error {
@@ -276,7 +291,11 @@ func updateTemplateImageJobTx(tx *gorm.DB, jobID string, values map[string]any) 
 // status-callback handler used by the remote build mode (CubeTemplateCenter
 // reports job progress back to CubeMaster).
 func UpdateTemplateImageJob(ctx context.Context, jobID string, values map[string]any) error {
-	return updateTemplateImageJob(ctx, jobID, values)
+	err := updateTemplateImageJobTx(store.db.WithContext(ctx), jobID, values)
+	if err == nil {
+		recordTransition(ctx, jobID, "CubeTemplateCenter", values)
+	}
+	return err
 }
 
 // UpdateTemplateImageJobIfTransitionAllowed applies a status-carrying
@@ -303,6 +322,7 @@ func UpdateTemplateImageJobIfTransitionAllowed(ctx context.Context, jobID string
 		}
 		return fmt.Errorf("%w: job %s is %s, cannot move to %s", ErrTerminalJobStatusFlip, jobID, job.Status, newStatus)
 	}
+	recordTransition(ctx, jobID, "CubeTemplateCenter", values)
 	return nil
 }
 
@@ -321,6 +341,7 @@ func ApplyTemplateImageJobBuiltReport(ctx context.Context, jobID string, values 
 		return false, tx.Error
 	}
 	if tx.RowsAffected > 0 {
+		recordTransition(ctx, jobID, "CubeTemplateCenter", values)
 		return true, nil
 	}
 	job, err := getTemplateImageJobRecordByID(ctx, jobID)
@@ -344,6 +365,9 @@ func claimTemplateImageJobDistribution(ctx context.Context, jobID string, values
 		Updates(values)
 	if tx.Error != nil {
 		return false, tx.Error
+	}
+	if tx.RowsAffected > 0 {
+		recordTransition(ctx, jobID, "CubeMaster", values)
 	}
 	return tx.RowsAffected > 0, nil
 }

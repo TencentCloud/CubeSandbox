@@ -103,3 +103,24 @@ func TestTemplateJobBuiltCallbackRetryDoesNotStartSecondContinuation(t *testing.
 		t.Fatalf("prepare calls = %d, want 1", got)
 	}
 }
+
+func TestBuildStepCallbackRejectsMixedUpdatesAndUnrecognizedText(t *testing.T) {
+	t.Setenv(constants.TemplateCallbackTokenEnv, "test-only")
+	for _, body := range []string{
+		`{"build_step":"upload","step_complete":true,"status":"READY"}`,
+		`{"build_step":"upload","step_complete":"true"}`,
+		`{"step_complete":true,"status":"READY"}`,
+		`{"build_step":123,"status":"READY"}`,
+		`{"build_step":"untrusted","step_complete":false}`,
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/internal/template/jobs/job-1/status", strings.NewReader(body))
+		c.Request.Header.Set(constants.TemplateCallbackTokenHeader, "test-only")
+		c.Params = gin.Params{{Key: "job_id", Value: "job-1"}}
+		handleTemplateJobStatusCallback(c)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("got %d, want bad request", w.Code)
+		}
+	}
+}

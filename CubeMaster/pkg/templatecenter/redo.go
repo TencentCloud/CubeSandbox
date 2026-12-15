@@ -761,6 +761,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		stampCubestorDirectDownloadURL(ctx, generatedReq, artifact)
 	}
 	if _, err := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
+		logPhase:   JobPhaseSnapshotting,
 		ArtifactID: artifact.ArtifactID,
 		JobID:      jobID,
 	}); err != nil {

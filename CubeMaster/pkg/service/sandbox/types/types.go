@@ -867,7 +867,20 @@ type RootfsArtifactInfo struct {
 	LastError               string `json:"last_error,omitempty"`
 }
 
+type BuildDiagnostics struct {
+	Cause             string   `json:"cause,omitempty"`
+	Phase             string   `json:"phase"`
+	LastCompletedStep string   `json:"lastCompletedStep,omitempty"`
+	FailingStep       string   `json:"failingStep,omitempty"`
+	BudgetMS          int64    `json:"budgetMs,omitempty"`
+	Errors            []string `json:"errors,omitempty"`
+	Stderr            []string `json:"stderr,omitempty"`
+	Hint              string   `json:"hint,omitempty"`
+	Availability      string   `json:"availability"`
+}
+
 type TemplateImageJobInfo struct {
+	Diagnostics             *BuildDiagnostics   `json:"diagnostics,omitempty"`
 	JobID                   string              `json:"job_id,omitempty"`
 	TemplateID              string              `json:"template_id,omitempty"`
 	RequestID               string              `json:"request_id,omitempty"`

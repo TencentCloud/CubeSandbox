@@ -369,6 +369,7 @@ var TemplateCommand = cli.Command{
 		TemplateDeleteCommand,
 		TemplateSetAliasCommand,
 		TemplateStatusCommand,
+		TemplateLogsCommand,
 		TemplateWatchCommand,
 		TemplateBuildStatusCommand,
 		TemplateBuildWatchCommand,
@@ -1163,6 +1164,68 @@ var TemplateRedoCommand = cli.Command{
 	},
 }
 
+var TemplateLogsCommand = cli.Command{
+	Name:  "logs",
+	Usage: "read the build timeline for one job",
+	Flags: []cli.Flag{
+		cli.StringFlag{Name: "job-id", Required: true},
+		cli.BoolFlag{Name: "follow, f"},
+		cli.StringFlag{Name: "component"},
+		cli.StringFlag{Name: "level"},
+		cli.StringFlag{Name: "node"},
+		cli.Uint64Flag{Name: "since"},
+	},
+	Action: func(c *cli.Context) error {
+		id := strings.TrimSpace(c.String("job-id"))
+		if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\?#") {
+			return errors.New("invalid job-id")
+		}
+		hosts := getServerAddrs(c)
+		if len(hosts) == 0 {
+			return errors.New("no server addr")
+		}
+		endpoint := "http://" + net.JoinHostPort(hosts[0], c.GlobalString("port")) + "/cube/template/build/" + url.PathEscape(id) + "/logs"
+		query := url.Values{}
+		for _, k := range []string{"component", "node", "level"} {
+			if v := c.String(k); v != "" {
+				query.Set(k, v)
+			}
+		}
+		cursor := c.Uint64("since")
+		for {
+			query.Set("since", strconv.FormatUint(cursor, 10))
+			var rsp struct {
+				templatecenter.BuildLogPage
+				Ret    *types.Ret `json:"ret"`
+				Status string     `json:"status"`
+			}
+			if err := doHttpReq(c, endpoint+"?"+query.Encode(), http.MethodGet, uuid.NewString(), nil, &rsp); err != nil {
+				return err
+			}
+			if rsp.Ret == nil || rsp.Ret.RetCode != 200 {
+				return errors.New("build log query failed")
+			}
+			for _, line := range rsp.Lines {
+				fmt.Println(line)
+			}
+			if rsp.HasMore && rsp.NextCursor <= cursor {
+				return errors.New("non-advancing build cursor")
+			}
+			cursor = rsp.NextCursor
+			if rsp.HasMore {
+				continue
+			}
+			if !c.Bool("follow") || rsp.Status != "building" {
+				if rsp.Availability != "available" {
+					fmt.Fprintln(os.Stderr, "Build log history:", rsp.Availability)
+				}
+				return nil
+			}
+			time.Sleep(time.Second)
+		}
+	},
+}
+
 var TemplateStatusCommand = cli.Command{
 	Name:  "status",
 	Usage: "show template image/merge job status",
@@ -1566,6 +1629,25 @@ func printTemplateImageJob(job *types.TemplateImageJobInfo) {
 	}
 	if job.ErrorMessage != "" {
 		log.Printf("error: %s\n", job.ErrorMessage)
+	}
+	if d := job.Diagnostics; d != nil {
+		log.Printf("build diagnostics: %s phase=%s last_completed=%s failed_step=%s budget_ms=%d\n", d.Availability, d.Phase, d.LastCompletedStep, d.FailingStep, d.BudgetMS)
+		seen := make(map[string]bool)
+		if d.Cause != "" {
+			log.Println("first diagnostic:", d.Cause)
+			seen[d.Cause] = true
+		}
+		for _, lines := range [][]string{d.Errors, d.Stderr} {
+			for _, line := range lines {
+				if !seen[line] {
+					log.Println(line)
+					seen[line] = true
+				}
+			}
+		}
+		if d.Hint != "" {
+			log.Println("hint:", d.Hint)
+		}
 	}
 }
 

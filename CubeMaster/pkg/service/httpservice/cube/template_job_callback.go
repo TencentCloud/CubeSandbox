@@ -138,6 +138,22 @@ func handleTemplateJobStatusCallback(c *gin.Context) {
 		return
 	}
 
+	_, hasStep := payload["build_step"]
+	_, hasCompletion := payload["step_complete"]
+	if hasStep || hasCompletion {
+		step, validStep := payload["build_step"].(string)
+		complete, valid := payload["step_complete"].(bool)
+		if !validStep || !valid || len(payload) != 2 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "expected only build_step and step_complete"})
+			return
+		}
+		if !templatecenter.RecordBuildStep(c.Request.Context(), jobID, step, complete) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid build step"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+		return
+	}
 	values := make(map[string]any, len(payload))
 	for k, v := range payload {
 		if !templateJobStatusUpdatableColumns[k] {

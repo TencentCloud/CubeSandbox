@@ -468,6 +468,12 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 			} else {
 				telemetry.EndWithCode(rpcSpan, int(rsp.GetRet().GetRetCode()))
 			}
+			event := BuildEvent{JobID: jobID, Component: "CubeMaster", Phase: JobPhaseDistributing, Level: "info", NodeID: target.ID(), NodeIP: target.HostIP(), Message: "Image distributed"}
+			if err != nil || rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
+				event.Level = "error"
+				event.Message = "Image distribution failed"
+			}
+			recordBuildEvent(ctx, event)
 			lock.Lock()
 			defer lock.Unlock()
 			if err != nil {

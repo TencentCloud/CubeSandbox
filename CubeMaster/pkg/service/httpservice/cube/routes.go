@@ -124,6 +124,7 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	g.GET(TemplateAction, getTemplateGinHandler)
 	g.PUT(TemplateAction+"/:template_id/alias", setTemplateAliasGinHandler)
 	g.GET(TemplateBuildStatusAction+"/:build_id/status", handleTemplateBuildStatusAction)
+	g.GET(TemplateBuildStatusAction+"/:build_id/logs", handleTemplateBuildLogs)
 	g.GET(TemplateFromImageAction, getTemplateFromImageGinHandler)
 
 	g.GET(TemplateCompatAction, proxyToTemplateCenter)
@@ -175,6 +176,7 @@ func RegisterTemplateRoutes(g *gin.RouterGroup) {
 	g.GET(TemplateCompatAction, getTemplateCompatGinHandler)
 	g.POST(TemplateCompatAction, updateTemplateCompatGinHandler)
 	g.GET(TemplateBuildStatusAction+"/:build_id/status", handleTemplateBuildStatusAction)
+	g.GET(TemplateBuildStatusAction+"/:build_id/logs", handleTemplateBuildLogs)
 	g.GET(TemplateFromImageAction, getTemplateFromImageGinHandler)
 	g.GET(TemplateArtifactDownloadAction, downloadTemplateArtifactGinHandler)
 	g.HEAD(TemplateArtifactDownloadAction, headTemplateArtifactGinHandler)

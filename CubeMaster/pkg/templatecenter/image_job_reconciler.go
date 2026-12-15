@@ -135,6 +135,9 @@ func runImageJobReconcilePass(ctx context.Context) {
 	logger := log.G(ctx).WithFields(map[string]any{"component": "image_job_reconcile"})
 
 	if err := withImageJobReconcileLock(ctx, func() error {
+		if err := purgeBuildLogs(ctx); err != nil {
+			logger.Errorf("purge template build logs: %v", err)
+		}
 		if err := resumeStuckBuiltJobs(ctx); err != nil {
 			logger.Errorf("resume stuck BUILT jobs: %v", err)
 		}

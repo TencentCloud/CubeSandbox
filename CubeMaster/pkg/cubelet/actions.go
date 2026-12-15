@@ -81,7 +81,11 @@ func AppSnapshot(ctx context.Context, calleeEp string,
 	}
 	defer conn.Close()
 	c := cubebox.NewCubeboxMgrClient(conn.Value())
-	return c.AppSnapshot(telemetry.InjectGRPC(rpcCtx), req)
+	rpcCtx = telemetry.InjectGRPC(rpcCtx)
+	if observe, ok := ctx.Value(buildObserverKey{}).(func(string, string)); ok {
+		return snapshotWithObserver(rpcCtx, c, req, observe)
+	}
+	return c.AppSnapshot(rpcCtx, req)
 }
 
 func appSnapshotContext(ctx context.Context, timeoutInSec int) (context.Context, context.CancelFunc) {
@@ -96,7 +100,11 @@ func CommitSandbox(ctx context.Context, calleeEp string,
 	}
 	defer conn.Close()
 	c := cubebox.NewCubeboxMgrClient(conn.Value())
-	return c.CommitSandbox(telemetry.InjectGRPC(ctx), req)
+	rpcCtx := telemetry.InjectGRPC(ctx)
+	if observe, ok := ctx.Value(buildObserverKey{}).(func(string, string)); ok {
+		return commitWithObserver(rpcCtx, c, req, observe)
+	}
+	return c.CommitSandbox(rpcCtx, req)
 }
 
 func RollbackSandbox(ctx context.Context, calleeEp string,
