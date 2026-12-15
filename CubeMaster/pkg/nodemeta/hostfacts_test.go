@@ -9,6 +9,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 )
 
 func TestRestoreMatchFactsJSON_OnlyCPUIDAndKernel(t *testing.T) {
@@ -43,26 +44,94 @@ func TestRestoreMatchFactsJSON_Empty(t *testing.T) {
 // NodeMachineType is the cross-package protocol: restoreplace reads the same
 // label key, so a silent trim/empty-map regression here would drop resume back
 // to the strict HostFacts path without any error.
-func TestMachineTypeIfIdentityMatches(t *testing.T) {
+func TestNodeIdentityMatches(t *testing.T) {
 	labels := map[string]string{constants.LabelMachineType: "intel-k66"}
 	same := &node.Node{InsID: "node-1", NodeLabels: labels}
-	if got := machineTypeIfIdentityMatches("node-1", same); got != "intel-k66" {
-		t.Fatalf("same id = %q", got)
+	if !nodeIdentityMatches("node-1", same) {
+		t.Fatal("same id should match")
 	}
 	other := &node.Node{InsID: "node-2", NodeLabels: labels}
-	if got := machineTypeIfIdentityMatches("node-1", other); got != "" {
-		t.Fatalf("different id = %q, want empty", got)
+	if nodeIdentityMatches("node-1", other) {
+		t.Fatal("different id should not match")
 	}
-	if got := machineTypeIfIdentityMatches("", other); got != "intel-k66" {
-		t.Fatalf("ip-only lookup = %q", got)
+	if !nodeIdentityMatches("", other) {
+		t.Fatal("empty requested id should match")
 	}
 	unknown := &node.Node{NodeLabels: labels}
-	if got := machineTypeIfIdentityMatches("node-1", unknown); got != "intel-k66" {
-		t.Fatalf("empty cached id = %q", got)
+	if !nodeIdentityMatches("node-1", unknown) {
+		t.Fatal("empty cached id should match")
 	}
-	if machineTypeIfIdentityMatches("node-1", nil) != "" {
-		t.Fatal("nil node should be empty")
+	if nodeIdentityMatches("node-1", nil) {
+		t.Fatal("nil node should not match")
 	}
+}
+
+func TestResolveSourceMachineType(t *testing.T) {
+	t.Run("online node label wins", func(t *testing.T) {
+		restore := localcache.ResetNodeCacheForTest()
+		defer restore()
+		localcache.SetNodeForTest(&node.Node{
+			InsID:      "node-a",
+			IP:         "10.0.0.1",
+			NodeLabels: map[string]string{constants.LabelMachineType: "intel-k66"},
+		})
+		if got := ResolveSourceMachineType("node-a", "10.0.0.1", "mt-1"); got != "intel-k66" {
+			t.Fatalf("live label = %q, want intel-k66", got)
+		}
+		if got := ResolveSourceMachineType("node-a", "10.0.0.1", ""); got != "intel-k66" {
+			t.Fatalf("live label over empty frozen = %q, want intel-k66", got)
+		}
+		if got := ResolveSourceMachineType("", "10.0.0.1", "mt-1"); got != "intel-k66" {
+			t.Fatalf("ip-only live lookup = %q, want intel-k66", got)
+		}
+	})
+
+	t.Run("unhealthy online node still uses live label", func(t *testing.T) {
+		restore := localcache.ResetNodeCacheForTest()
+		defer restore()
+		localcache.SetNodeForTest(&node.Node{
+			InsID:      "node-a",
+			IP:         "10.0.0.1",
+			Healthy:    false,
+			NodeLabels: map[string]string{constants.LabelMachineType: "intel-k66"},
+		})
+		if got := ResolveSourceMachineType("node-a", "10.0.0.1", "mt-1"); got != "intel-k66" {
+			t.Fatalf("unhealthy live label = %q, want intel-k66", got)
+		}
+	})
+
+	t.Run("online unbind clears frozen", func(t *testing.T) {
+		restore := localcache.ResetNodeCacheForTest()
+		defer restore()
+		localcache.SetNodeForTest(&node.Node{InsID: "node-a", IP: "10.0.0.1"})
+		if got := ResolveSourceMachineType("node-a", "10.0.0.1", "intel-k66"); got != "" {
+			t.Fatalf("unbound online node = %q, want empty", got)
+		}
+	})
+
+	t.Run("offline falls back to frozen", func(t *testing.T) {
+		restore := localcache.ResetNodeCacheForTest()
+		defer restore()
+		if got := ResolveSourceMachineType("node-a", "10.0.0.1", "  intel-k66  "); got != "intel-k66" {
+			t.Fatalf("frozen fallback = %q, want intel-k66", got)
+		}
+		if got := ResolveSourceMachineType("node-a", "10.0.0.1", "   "); got != "" {
+			t.Fatalf("empty frozen = %q, want empty", got)
+		}
+	})
+
+	t.Run("reused ip by another node does not leak label", func(t *testing.T) {
+		restore := localcache.ResetNodeCacheForTest()
+		defer restore()
+		localcache.SetNodeForTest(&node.Node{
+			InsID:      "node-new",
+			IP:         "10.0.0.1",
+			NodeLabels: map[string]string{constants.LabelMachineType: "other-mt"},
+		})
+		if got := ResolveSourceMachineType("node-a", "10.0.0.1", "intel-k66"); got != "intel-k66" {
+			t.Fatalf("reused ip = %q, want frozen intel-k66", got)
+		}
+	})
 }
 
 func TestMachineTypeOf(t *testing.T) {

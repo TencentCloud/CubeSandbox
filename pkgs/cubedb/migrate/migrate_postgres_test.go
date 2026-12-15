@@ -175,7 +175,7 @@ func assertPGHeadSchema(t *testing.T, db *sql.DB) {
 			columns: []string{
 				"snapshot_id", "sandbox_id", "node_id", "node_ip",
 				"backend", "remote_status", "origin_host_facts_json",
-				"export_uuids",
+				"origin_machine_type", "export_uuids",
 			},
 			indexes: []string{
 				"uniq_pause_snapshot_id",

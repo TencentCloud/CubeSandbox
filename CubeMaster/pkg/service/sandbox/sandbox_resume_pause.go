@@ -1395,7 +1395,7 @@ func pauseResumePlacementInput(rec *pausesnap.Record, instanceType string, creat
 		in.OriginNodeID = rec.NodeID
 		in.OriginNodeIP = rec.NodeIP
 		in.OriginHostFactsJSON = rec.OriginHostFactsJSON
-		in.SourceMachineType = nodemeta.NodeMachineType(rec.NodeID, rec.NodeIP)
+		in.SourceMachineType = nodemeta.ResolveSourceMachineType(rec.NodeID, rec.NodeIP, rec.OriginMachineType)
 	}
 	if createReq != nil && config.GetConfig() != nil {
 		if reqRes, rerr := checkAndGetReqResource(createReq); rerr == nil {

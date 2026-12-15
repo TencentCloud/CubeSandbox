@@ -4,11 +4,47 @@
 package pausesnap
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 )
+
+func TestBeginFreezesOriginMachineType(t *testing.T) {
+	setupPauseDeleteTest(t)
+	restore := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restore)
+	localcache.SetNodeForTest(&node.Node{
+		InsID:      "node-mt",
+		IP:         "10.0.0.1",
+		NodeLabels: map[string]string{constants.LabelMachineType: "intel-k66"},
+	})
+	localcache.SetNodeForTest(&node.Node{InsID: "node-blank", IP: "10.0.0.2"})
+
+	ctx := context.Background()
+	snapID, err := Begin(ctx, "sb-mt", "node-mt", "10.0.0.1", "cubebox", "s3")
+	require.NoError(t, err)
+	bySandbox, err := GetBySandbox(ctx, "sb-mt")
+	require.NoError(t, err)
+	require.Equal(t, "intel-k66", bySandbox.OriginMachineType)
+	bySnap, err := GetBySnapshotID(ctx, snapID)
+	require.NoError(t, err)
+	require.Equal(t, "intel-k66", bySnap.OriginMachineType)
+	list, err := List(ctx, ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, "intel-k66", list[0].OriginMachineType)
+
+	_, err = Begin(ctx, "sb-blank", "node-blank", "10.0.0.2", "cubebox", "s3")
+	require.NoError(t, err)
+	blank, err := GetBySandbox(ctx, "sb-blank")
+	require.NoError(t, err)
+	require.Empty(t, blank.OriginMachineType)
+}
 
 func TestPluginVolumeIDsFromJSON(t *testing.T) {
 	t.Parallel()

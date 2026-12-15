@@ -204,38 +204,56 @@ func GetPersistedNodeHostFacts(ctx context.Context, nodeID string) (*HostFacts, 
 	return n.HostFacts, true
 }
 
-// NodeMachineType returns the persisted machine-type label of a node from the
-// local cache (CubeOps labels_json mirrored by the metadata sync). Works for
-// unhealthy nodes too.
-func NodeMachineType(nodeID, nodeIP string) string {
+func lookupNodeForMachineType(nodeID, nodeIP string) (*node.Node, bool) {
 	nodeID = strings.TrimSpace(nodeID)
 	nodeIP = strings.TrimSpace(nodeIP)
 	if nodeID != "" {
 		if n, ok := localcache.GetNode(nodeID); ok && n != nil {
-			return machineTypeOf(n.NodeLabels)
+			return n, true
 		}
 	}
 	if nodeIP != "" {
-		if n, ok := localcache.GetNodesByIp(nodeIP); ok && n != nil {
-			return machineTypeIfIdentityMatches(nodeID, n)
+		if n, ok := localcache.GetNodesByIp(nodeIP); ok && nodeIdentityMatches(nodeID, n) {
+			return n, true
 		}
+	}
+	return nil, false
+}
+
+// NodeMachineType returns the persisted machine-type label of a node from the
+// local cache (CubeOps labels_json mirrored by the metadata sync). Works for
+// unhealthy nodes too.
+func NodeMachineType(nodeID, nodeIP string) string {
+	if n, ok := lookupNodeForMachineType(nodeID, nodeIP); ok {
+		return machineTypeOf(n.NodeLabels)
 	}
 	return ""
 }
 
-// machineTypeIfIdentityMatches keeps an IP lookup from inheriting a machine
-// type that now belongs to a different node. An empty requested id or cached
-// id cannot contradict, and is accepted.
-func machineTypeIfIdentityMatches(requestedID string, n *node.Node) string {
+// ResolveSourceMachineType returns the machine-type label for a restore source.
+// Live node metadata wins while the origin node is still in the cluster view so
+// operator rebinds/unbinds take effect immediately; once the origin node is
+// gone, it falls back to the machine type frozen at capture time.
+func ResolveSourceMachineType(nodeID, nodeIP, frozen string) string {
+	if n, ok := lookupNodeForMachineType(nodeID, nodeIP); ok {
+		return machineTypeOf(n.NodeLabels)
+	}
+	return strings.TrimSpace(frozen)
+}
+
+// nodeIdentityMatches keeps an IP lookup from inheriting metadata that now
+// belongs to a different node. An empty requested id or cached id cannot
+// contradict, and is accepted.
+func nodeIdentityMatches(requestedID string, n *node.Node) bool {
 	if n == nil {
-		return ""
+		return false
 	}
 	if requestedID != "" {
 		if id := strings.TrimSpace(n.ID()); id != "" && id != requestedID {
-			return ""
+			return false
 		}
 	}
-	return machineTypeOf(n.NodeLabels)
+	return true
 }
 
 func machineTypeOf(labels map[string]string) string {
