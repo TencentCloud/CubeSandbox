@@ -124,7 +124,11 @@ func isCubestorHeaderInProgressError(err error) bool {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "invalid header") ||
+	return strings.Contains(msg, "byte order does not match") ||
+		strings.Contains(msg, "not a cubestor image") ||
+		strings.Contains(msg, "unsupported cubestor header size") ||
+		(strings.Contains(msg, "read header") && strings.Contains(msg, "input/output error")) ||
+		strings.Contains(msg, "invalid header") ||
 		strings.Contains(msg, "bad magic") ||
 		strings.Contains(msg, "short read") ||
 		strings.Contains(msg, "truncated") ||

@@ -118,8 +118,8 @@ func TestEnsureSharedImageVolumeWaitsForConcurrentPeerImport(t *testing.T) {
 		if len(bare) > 0 && bare[0] == "info" {
 			infoChecks++
 			if infoChecks == 2 {
-				// First poll sees incomplete header while peer is still streaming.
-				return []byte("invalid header"), errors.New("exit status 1")
+				// First poll sees an all-zero header while peer is still streaming.
+				return []byte("cubestor image byte order does not match this host"), errors.New("exit status 1")
 			}
 			if infoChecks >= 3 {
 				// Peer finishes streaming and writes FULL header.
@@ -256,7 +256,7 @@ func TestEnsureSharedImageVolumeFailsFastOnHardErrorsAndCleansDownload(t *testin
 			if len(bare) > 0 && bare[0] == "info" {
 				infoCalls++
 				if infoCalls == 1 {
-					return []byte("invalid header"), errors.New("exit status 1")
+					return []byte("read header /shared/img-rfs-vanish: Input/output error"), errors.New("exit status 1")
 				}
 				return []byte("info: img-rfs-vanish not found"), errors.New("exit status 1")
 			}
