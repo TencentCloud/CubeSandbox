@@ -169,6 +169,37 @@ cubemastercli tpl status --job-id <job_id>
 ```
 
 
+### 查看构建日志
+
+使用创建模板时返回的任务 ID。第一条命令会跟随构建直到结束，第二条命令只查看指定节点的容器错误。
+
+```bash
+cubemastercli tpl logs --job-id <job_id> -f
+cubemastercli tpl logs --job-id <job_id> --node <node_id_or_ip> --component container --level error
+```
+
+构建失败后，`tpl status --job-id <job_id>` 会展示已采集的诊断信息，包括最后完成的步骤、节点、超时预算和最近的 stderr 事件。若解释器错误中出现 `^M`，请先检查镜像中启动脚本的换行符，改为 LF 后再尝试构建。
+
+`GET /templates/{templateID}/builds/{buildID}/logs` 返回结构化事件 `events`、文本行 `lines`、游标 `nextCursor`、翻页标志 `hasMore` 和日志可用状态 `availability`。保持筛选条件不变，将上一页的 `nextCursor` 作为下一页的 `since`。默认每页 100 条，最多 500 条。传入 `follow=1` 可通过 SSE 持续读取，每个 `build` 事件包含一页。任务结束后仍需读完剩余页。
+
+```python
+from cubesandbox import Template
+
+page = Template.get_build_logs(template_id, build_id, component="container")
+while True:
+    for line in page["lines"]:
+        print(line)
+    if not page["hasMore"]:
+        break
+    page = Template.get_build_logs(
+        template_id, build_id, component="container", since=page["nextCursor"]
+    )
+```
+
+Cubelet 将能识别的启动信息和错误转换为诊断码，隐藏未知文本，合并重复消息，并标记轮转或截断。采集从本次操作开始，跳过之前的输出。旧版 Cubelet 仍使用原有 RPC 进行构建，无法提供实时容器诊断。
+
+升级服务前先执行数据库迁移。CubeMaster 保留运行中任务的事件，默认在任务结束且距离最后一次更新满七天后清理。可以在 CubeMaster 上设置 `CUBE_TEMPLATE_BUILD_LOG_RETENTION`，例如 `48h`。筛选结果为空时日志仍可能可用（`available`）。没有历史记录时会显示 `unavailable`，超过保留窗口后显示 `expired`。
+
 ## 第四步 — 使用模板
 
 `template_status: READY` 后，通过 `template_id` 使用 E2B SDK 创建沙箱：

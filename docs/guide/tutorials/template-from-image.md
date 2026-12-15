@@ -170,6 +170,37 @@ cubemastercli tpl status --job-id <job_id>
 ```
 
 
+### Inspect build logs
+
+Use the job ID returned by the build command. The first command follows the build until it finishes. The second reads errors from a single node.
+
+```bash
+cubemastercli tpl logs --job-id <job_id> -f
+cubemastercli tpl logs --job-id <job_id> --node <node_id_or_ip> --component container --level error
+```
+
+On failure, `tpl status --job-id <job_id>` also shows available diagnostics, including the last completed step, node, timeout budget and recent stderr events. For example, a bad interpreter containing `^M` usually means the entrypoint script needs LF line endings. Check the script in the image before increasing the timeout.
+
+`GET /templates/{templateID}/builds/{buildID}/logs` returns structured `events`, formatted `lines`, `nextCursor`, `hasMore` and `availability`. Pass `nextCursor` as `since` for the next page. Use the same filters across pages. The default page size is 100 and the maximum is 500. Use `follow=1` for server-sent events. Each `build` event carries one page. A terminal build can still have more pages.
+
+```python
+from cubesandbox import Template
+
+page = Template.get_build_logs(template_id, build_id, component="container")
+while True:
+    for line in page["lines"]:
+        print(line)
+    if not page["hasMore"]:
+        break
+    page = Template.get_build_logs(
+        template_id, build_id, component="container", since=page["nextCursor"]
+    )
+```
+
+Cubelet reports recognized startup and failure messages as diagnostic codes. It redacts unrecognized text, suppresses repeated messages and reports log rotation or truncation. Existing output from previous attempts is skipped. Older Cubelets keep building with the original RPC and cannot provide live container diagnostics.
+
+Run the database migrations before upgrading the services. CubeMaster keeps events while the job is active and for seven days after its last update by default. Set `CUBE_TEMPLATE_BUILD_LOG_RETENTION` on CubeMaster to a positive duration such as `48h`. An empty filtered result can still be `available`. A missing history is reported as `unavailable` or, after the retention window, `expired`.
+
 ## Step 4 — Use the Template
 
 Once `template_status: READY`, reference the `template_id` when creating
