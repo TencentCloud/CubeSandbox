@@ -35,7 +35,7 @@ use std::thread;
 use std::time::Duration;
 
 use cubestor::backend::overlay::format::{
-    alloc_page_count, alloc_page_for_block, alloc_set, alloc_test, apply_local_header,
+    align4096, alloc_page_count, alloc_page_for_block, alloc_set, alloc_test, apply_local_header,
     bitmap_bytes, chunk_alloc_bitmap_begin, chunk_crc_begin, chunk_data_begin,
     chunk_delta_bitmap_begin, chunk_map_begin, chunk_meta_begin, crc32c, crc32c_zero_page,
     crc_bytes, cubestor_block as block_index, cubestor_is_block as is_block,
@@ -2502,8 +2502,7 @@ impl CloneSide {
         info.local_clone_time = cloned_at;
         info.last_meta_write_time = cloned_at;
 
-        let bmap_len = bitmap_bytes(info.nentries);
-        let clear_delta = vec![0u8; bmap_len as usize];
+        let delta_len = align4096(bitmap_bytes(info.nentries));
         for chunk in 0..info.chunk_count.max(1) {
             let meta = chunk_meta_begin(
                 info.chunk_meta_offset,
@@ -2512,10 +2511,10 @@ impl CloneSide {
                 info.block_size,
                 chunk,
             );
-            pwrite_full(
+            punch_hole_or_zero(
                 dst_fd.as_raw_fd(),
-                &clear_delta,
                 chunk_delta_bitmap_begin(meta, info.nentries, info.block_size),
+                delta_len,
             )
             .map_err(|e| format!("clear delta bitmap {}: {e}", self.dst_path))?;
         }

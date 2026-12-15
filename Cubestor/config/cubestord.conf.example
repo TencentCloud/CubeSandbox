@@ -58,6 +58,10 @@ shared-dir = /var/lib/cubestor/shared
 # shared-plugin-so-config = /var/lib/cubestor/shared
 # shared-plugin-grpc = 127.0.0.1:50051
 follow = true
+# Sliding fallocate(FALLOC_FL_KEEP_SIZE) preallocation window for sequential
+# local block allocation, plus lazy 512 KiB banded metadata materialization.
+# 0 disables both.
+# local-prealloc-window = 8M
 # shared-fallback-low = 0
 # shared-fallback-high = 0
 # Process-wide storage limits for this daemon. 0, the default, does not limit.

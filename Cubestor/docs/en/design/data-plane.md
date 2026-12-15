@@ -100,9 +100,16 @@ Notes:
 1. The in-memory map entry is published only after `pwrite` succeeds. On write failure, uncommitted map changes and the delta bit roll back.
 2. Overwriting a `FROM_SHARED` block clears that bit and keeps the block number; the page now differs from the baseline and must be published later.
 3. FUA runs a flush after that page completes.
-4. `write_zeroes` also takes the page lock and makes an explicit-zero entry. `NO_HOLE` keeps allocation. `FAST_ZERO` requires block-aligned offset and length, or returns unsupported.
+4. `write_zeroes` also takes the page lock and makes an explicit-zero entry. Aligned multi-block ranges coalesce contiguous physical blocks into a single `FALLOC_FL_PUNCH_HOLE` call when `!NO_HOLE`; isolated single-block discards zero-fill in place only when the offset is already a private written local extent (avoiding splitting contiguous extents with 4 KiB holes), while sparse holes and reflink-shared extents still punch to stay sparse and avoid CoW splits. `NO_HOLE` keeps allocation and zero-fills in place. `FAST_ZERO` requires block-aligned offset and length, or returns unsupported.
 5. A published local layer rejects device writes; clone a new layer to keep changing data.
 6. Under low-space fallback, new data goes to the shared baseline and the local map returns to a hole (see [reclaim-and-fallback.md](reclaim-and-fallback.md)).
+
+### Local extent preallocation and metadata materialization
+
+To keep XFS extent counts low under frequent flushes and random-logical writes without causing space amplification on sparse clones or overlay overwrites, writable local images apply two coordinated mechanisms controlled by `local-prealloc-window` (default `8M`, `0` disables both):
+
+1. **Sequential data-frontier preallocation**: When a new physical block is allocated sequentially (`fresh == true`) past the chunk's high-water mark, `cubestord` runs `fallocate(FALLOC_FL_KEEP_SIZE)` outside the volume write lock for up to `local-prealloc-window` bytes (capped at the end of the current allocation-bitmap page, e.g., 128 MiB at 4 KiB blocks). Overwrites of existing blocks and overlay copy-ups that reuse shared block indices never trigger preallocation. On volume close, daemon drain, or shared-fallback entry, unused unallocated tail blocks inside recorded windows are reclaimed with `FALLOC_FL_PUNCH_HOLE` while checking the resident allocation bitmap so live blocks are never touched.
+2. **Lazy banded metadata materialization**: Because `local_map`, `alloc_bitmap`, and `delta_bitmap` are updated randomly via `MAP_SHARED` `mmap`, plain unwritten `fallocate` would split extents on every 4 KiB page write. Instead, on the first metadata write hitting a 512 KiB band (capped by `local-prealloc-window`), `cubestord` probes the band with `FS_IOC_FIEMAP` (falling back to `SEEK_DATA`/`SEEK_HOLE`). Already-materialized private written bands are skipped with zero extra writes on reopen. Sparse or reflink-shared bands first reserve backing blocks via `fallocate(FALLOC_FL_KEEP_SIZE)` (skipping cleanly on `ENOSPC` instead of risking `SIGBUS`), then perform a lossless atomic in-place touch across each 4 KiB page so XFS merges the entire band into one contiguous written extent on flush. Untouched bands stay sparse, and `clone` punches `delta_bitmap` as a 4 KiB-aligned hole so cloning remains fast with zero extra allocation.
 
 ## Flush and crash semantics
 

@@ -334,6 +334,77 @@ pub fn write_zeros(fd: RawFd, mut offset: u64, mut len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Preallocate physical extents for `[offset, offset + len)` without changing
+/// the file's logical size.
+pub fn fallocate_keep_size(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let off =
+        libc::off_t::try_from(offset).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let size =
+        libc::off_t::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    loop {
+        // SAFETY: Kernel validates `fd`, `mode`, `off`, and `size`.
+        let rc = unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, off, size) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Linux `FALLOC_FL_UNSHARE_RANGE` (kernel 4.9+, not always exported by older `libc`).
+const FALLOC_FL_UNSHARE_RANGE: libc::c_int = 0x40;
+
+/// Break reflink sharing across `[offset, offset + len)` without extending
+/// EOF, reserving private physical blocks up front so subsequent `MAP_SHARED`
+/// writes cannot fail with `SIGBUS` on `ENOSPC`.
+pub fn fallocate_unshare_keep_size(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let off =
+        libc::off_t::try_from(offset).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let size =
+        libc::off_t::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let mode = FALLOC_FL_UNSHARE_RANGE | libc::FALLOC_FL_KEEP_SIZE;
+    loop {
+        // SAFETY: Kernel validates `fd`, `mode`, `off`, and `size`.
+        let rc = unsafe { libc::fallocate(fd, mode, off, size) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Best-effort hole punch that never falls back to writing zeroes.
+pub fn punch_hole_best_effort(fd: RawFd, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let (Ok(off), Ok(size)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return;
+    };
+    let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    loop {
+        // SAFETY: Kernel validates `fd`, `mode`, `off`, and `size`.
+        if unsafe { libc::fallocate(fd, mode, off, size) } == 0 {
+            return;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
 /// Drop the byte range. A filesystem that cannot punch holes is rewritten with zeros.
 pub fn punch_hole_or_zero(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
     if len == 0 {
@@ -626,9 +697,161 @@ pub fn next_file_extent(
     }
 }
 
+/// Linux `FS_IOC_FIEMAP` (`_IOWR('f', 11, struct fiemap)` where `sizeof(struct fiemap) == 32`).
+const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
+const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x0800;
+const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FiemapExtent {
+    fe_logical: u64,
+    fe_physical: u64,
+    fe_length: u64,
+    fe_reserved64: [u64; 2],
+    fe_flags: u32,
+    fe_reserved: [u32; 3],
+}
+
+#[repr(C)]
+struct FiemapBatch {
+    fm_start: u64,
+    fm_length: u64,
+    fm_flags: u32,
+    fm_mapped_extents: u32,
+    fm_extent_count: u32,
+    fm_reserved: u32,
+    extents: [FiemapExtent; 8],
+}
+
+/// Extent-level summary for a byte range obtained via `FS_IOC_FIEMAP`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RangeExtents {
+    /// At least one byte in the range is a sparse hole (or could not be proved allocated).
+    pub has_hole: bool,
+    /// At least one covering extent carries `FIEMAP_EXTENT_SHARED` (reflink-shared).
+    pub has_shared: bool,
+    /// At least one covering extent carries `FIEMAP_EXTENT_UNWRITTEN`.
+    pub has_unwritten: bool,
+}
+
+impl RangeExtents {
+    /// Every byte is backed by private (non-reflink-shared), written extents.
+    #[inline]
+    pub fn is_private_written(self) -> bool {
+        !self.has_hole && !self.has_shared && !self.has_unwritten
+    }
+
+    /// Every byte is backed by private (non-reflink-shared) allocated extents,
+    /// including unwritten preallocated extents (`FIEMAP_EXTENT_UNWRITTEN`).
+    #[inline]
+    pub fn is_private_allocated(self) -> bool {
+        !self.has_hole && !self.has_shared
+    }
+}
+
+/// Probe `[offset, offset + len)` via `FS_IOC_FIEMAP` (without `FIEMAP_FLAG_SYNC`)
+/// to distinguish sparse holes, reflink-shared extents, unwritten preallocated
+/// extents, and already-written private extents.
+///
+/// Falls back to `SEEK_DATA`/`SEEK_HOLE` when `FIEMAP` is unavailable.
+pub fn probe_range_extents(fd: RawFd, offset: u64, len: u64) -> RangeExtents {
+    if len == 0 {
+        return RangeExtents::default();
+    }
+    let Some(end) = offset.checked_add(len) else {
+        return RangeExtents {
+            has_hole: true,
+            ..RangeExtents::default()
+        };
+    };
+    let mut out = RangeExtents::default();
+    let mut cursor = offset;
+    while cursor < end {
+        let mut req = FiemapBatch {
+            fm_start: cursor,
+            fm_length: end - cursor,
+            fm_flags: 0,
+            fm_mapped_extents: 0,
+            fm_extent_count: 8,
+            fm_reserved: 0,
+            extents: [FiemapExtent::default(); 8],
+        };
+        // SAFETY: `FiemapBatch` matches Linux's `struct fiemap` header followed
+        // by 8 `struct fiemap_extent` entries matching `fm_extent_count == 8`.
+        let rc = loop {
+            let rc = unsafe { libc::ioctl(fd, FS_IOC_FIEMAP as _, &mut req) };
+            if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break rc;
+        };
+        if rc != 0 {
+            let fully_data = matches!(
+                next_file_extent(fd, offset, end),
+                Ok(Some((FileExtentKind::Data, run_len))) if run_len >= len
+            );
+            return RangeExtents {
+                has_hole: !fully_data,
+                ..RangeExtents::default()
+            };
+        }
+        let n = (req.fm_mapped_extents as usize).min(req.extents.len());
+        if n == 0 {
+            out.has_hole = true;
+            break;
+        }
+        let mut advanced = false;
+        for ext in &req.extents[..n] {
+            let ext_end = ext.fe_logical.saturating_add(ext.fe_length);
+            if ext_end <= cursor {
+                continue;
+            }
+            if ext.fe_logical >= end {
+                out.has_hole = true;
+                cursor = end;
+                break;
+            }
+            if ext.fe_logical > cursor {
+                out.has_hole = true;
+            }
+            if (ext.fe_flags & FIEMAP_EXTENT_SHARED) != 0 {
+                out.has_shared = true;
+            }
+            if (ext.fe_flags & FIEMAP_EXTENT_UNWRITTEN) != 0 {
+                out.has_unwritten = true;
+            }
+            cursor = ext_end.min(end);
+            advanced = true;
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end && !advanced {
+            out.has_hole = true;
+            break;
+        }
+    }
+    if cursor < end {
+        out.has_hole = true;
+    }
+    out
+}
+
+/// Returns `true` when every byte in `[offset, offset + len)` is already backed
+/// by private (non-reflink-shared), written extents with no holes or unwritten
+/// extents.
+pub fn range_is_private_written(fd: RawFd, offset: u64, len: u64) -> bool {
+    probe_range_extents(fd, offset, len).is_private_written()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{next_file_extent, pwrite_full, FileExtentKind};
+    use super::{
+        fallocate_keep_size, fallocate_unshare_keep_size, fdatasync_fd, fstat_fd, next_file_extent,
+        pread_full, probe_range_extents, punch_hole_best_effort, pwrite_full,
+        range_is_private_written, FileExtentKind,
+    };
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
 
@@ -669,5 +892,134 @@ mod tests {
                 (FileExtentKind::Hole, 4096),
             ]
         );
+    }
+
+    #[test]
+    fn fallocate_keep_size_and_reclaim_preserve_written_data() {
+        let path = std::env::temp_dir().join(format!(
+            "cubestor-falloc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create sparse file");
+        let fd = file.as_raw_fd();
+        file.set_len(64 * 4096).expect("truncate");
+
+        if let Err(err) = fallocate_keep_size(fd, 0, 16 * 4096) {
+            let code = err.raw_os_error();
+            let _ = std::fs::remove_file(&path);
+            if matches!(code, Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+                return;
+            }
+            panic!("fallocate_keep_size failed unexpectedly: {err}");
+        }
+
+        let st_pre = fstat_fd(fd).expect("fstat after fallocate");
+        assert_eq!(st_pre.st_size, 64 * 4096);
+        assert!(
+            st_pre.st_blocks * 512 >= 16 * 4096,
+            "expected preallocated blocks, got {} bytes",
+            st_pre.st_blocks * 512
+        );
+
+        // Write the first block and reclaim the remaining unused preallocated blocks.
+        pwrite_full(fd, &[0x5a; 4096], 0).expect("write first block");
+        punch_hole_best_effort(fd, 4096, 15 * 4096);
+
+        let mut got = [0u8; 4096];
+        pread_full(fd, &mut got, 0).expect("read back first block");
+        assert_eq!(got, [0x5a; 4096]);
+
+        let st_post = fstat_fd(fd).expect("fstat after reclaim");
+        assert_eq!(st_post.st_size, 64 * 4096);
+        assert!(
+            st_post.st_blocks < st_pre.st_blocks,
+            "expected reclaim to drop blocks: before={} after={}",
+            st_pre.st_blocks,
+            st_post.st_blocks
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fiemap_distinguishes_sparse_unwritten_and_written_extents() {
+        let path = std::env::temp_dir().join(format!(
+            "cubestor-fiemap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create test file");
+        let fd = file.as_raw_fd();
+        let band = 64 * 1024u64;
+        file.set_len(band).expect("truncate");
+
+        // Pure sparse hole must report a hole and neither written nor allocated.
+        let sparse = probe_range_extents(fd, 0, band);
+        assert!(sparse.has_hole);
+        assert!(!sparse.is_private_written());
+        assert!(!sparse.is_private_allocated());
+        assert!(!range_is_private_written(fd, 0, band));
+
+        // Partial data leaves a hole inside the band.
+        pwrite_full(fd, &[0x11; 4096], 0).expect("write first page");
+        fdatasync_fd(fd).expect("fdatasync partial");
+        let partial = probe_range_extents(fd, 0, band);
+        assert!(partial.has_hole);
+        assert!(!partial.is_private_allocated());
+        assert!(!range_is_private_written(fd, 0, band));
+
+        // Unwritten preallocation via fallocate must report allocated (not a
+        // hole) so single-block discard zero-fills in place, while remaining
+        // non-written so metadata bands still materialize as written extents.
+        punch_hole_best_effort(fd, 0, band);
+        if fallocate_keep_size(fd, 0, band).is_ok() {
+            fdatasync_fd(fd).expect("fdatasync unwritten");
+            let unwritten = probe_range_extents(fd, 0, band);
+            assert!(!unwritten.has_hole);
+            assert!(!unwritten.has_shared);
+            assert!(unwritten.has_unwritten);
+            assert!(unwritten.is_private_allocated());
+            assert!(!unwritten.is_private_written());
+            assert!(!range_is_private_written(fd, 0, band));
+        }
+
+        // Contiguous written range reports private written and allocated.
+        let zeros = vec![0u8; band as usize];
+        pwrite_full(fd, &zeros, 0).expect("write full band");
+        fdatasync_fd(fd).expect("fdatasync written");
+        let written = probe_range_extents(fd, 0, band);
+        assert!(written.is_private_written());
+        assert!(written.is_private_allocated());
+        assert!(range_is_private_written(fd, 0, band));
+
+        // Unshare keep-size succeeds or returns an expected unsupported error on
+        // filesystems without reflink support.
+        if let Err(err) = fallocate_unshare_keep_size(fd, 0, band) {
+            assert!(matches!(
+                err.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+            ));
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 }

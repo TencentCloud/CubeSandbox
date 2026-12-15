@@ -58,6 +58,7 @@ Zero disables a limit.
 | `follow` | `true` | Read unchanged pages from a local parent |
 | `shared-cache` | `all` | Cache shared reads locally; `off` disables it |
 | `shared-cache-max-io` | `256K` | Maximum read length eligible for cache fill; 0 means unlimited |
+| `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential local allocations plus lazy 512 KiB banded metadata materialization; 0 (or values `< 2 * block_size`) disables both |
 | `shared-fallback-low` | 2048 MiB | Start fallback writes at or below this free space |
 | `shared-fallback-high` | 4096 MiB | Resume local writes at this free space |
 | `reclaim` | 2 | Reclaim level 0, 1, or 2 |
@@ -75,6 +76,7 @@ Zero disables a limit.
 | --- | --- | --- |
 | `dir` | required | Image directory |
 | `follow` | `true` | Read unchanged pages from a parent in the same directory |
+| `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential allocations plus lazy 512 KiB banded metadata materialization; 0 (or values `< 2 * block_size`) disables both |
 | `local-*` limits | 0 | Process-wide limits for all images in `dir` |
 
 Shared, fallback, cache, and reclaim keys are invalid for the local backend. When `type` is omitted, `local-dir` plus shared storage selects overlay, while `dir` selects local.

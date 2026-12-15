@@ -100,9 +100,16 @@
 1. 数据 `pwrite` 成功之后，才在内存里发布新的映射项。写失败时，还没提交的映射改动退回，变更位不提前置上。
 2. 覆盖「来自共享」的块：清掉该标记，块号不变；这块从此与基线不同，下次发布要带上它。
 3. 带 `FUA` 的写，在这一页完成后走刷盘。
-4. `write_zeroes` 同样先拿页锁，范围变成显式零。`NO_HOLE` 保留分配位。`FAST_ZERO` 要求偏移与长度都对齐到块大小，否则返回不支持。
+4. `write_zeroes` 同样先拿页锁，范围变成显式零。在 `!NO_HOLE` 模式下，对齐的多块写零会把相邻物理块合并为一次 `FALLOC_FL_PUNCH_HOLE` 打洞；孤立的单块写零仅在目标偏移已是本地私有已写实 extent 时改为原地写零（避免把连续 extent 切成 4 KiB 碎洞），而稀疏洞或 reflink 共享块仍走打洞以保持稀疏并避免 CoW 拆分。`NO_HOLE` 保留分配位并原地写零。`FAST_ZERO` 要求偏移与长度都对齐到块大小，否则返回不支持。
 5. 本地层已标记为已发布时，拒绝设备写；要继续改，先克隆新层。
 6. 空间不足回退时，新数据改写共享基线，本地映射改回空缺（见 [reclaim-and-fallback.md](reclaim-and-fallback.md)）。
+
+### 本地 extent 预分配与元数据按段惰性写实
+
+为了在频繁刷盘和随机逻辑写下压低 XFS extent 碎片，同时避免对稀疏克隆或 overlay 覆写造成空间放大，可写本地卷在 `local-prealloc-window > 0`（默认 `8M`，设为 `0` 同时关闭以下两项）时启用两套配合机制：
+
+1. **数据区顺序前沿预分配**：只有当顺序新分配块（`fresh == true`）推进超过该段当前预分配水位时，`cubestord` 才在卷写锁外调用 `fallocate(FALLOC_FL_KEEP_SIZE)` 预留最多 `local-prealloc-window` 字节（上限截断在当前分配位图页末尾，4 KiB 块下为 128 MiB）。覆写已有块以及复用共享块号的 overlay 覆写不触发预分配。在卷关闭、优雅退出排空或进入共享回退时，按常驻分配位图回收已预分配窗口内未使用的末尾块（`FALLOC_FL_PUNCH_HOLE`），确保不误伤已分配块。
+2. **元数据区按段惰性写实**：`local_map`、`alloc_bitmap`、`delta_bitmap` 通过 `MAP_SHARED` `mmap` 按随机偏移更新，若仅做 unwritten `fallocate` 反而会在每个 4 KiB 页写入时切分 extent。因此当写入首次命中某个 512 KiB 段（不超过 `local-prealloc-window`）时，`cubestord` 先用 `FS_IOC_FIEMAP`（不支持时回退 `SEEK_DATA`/`SEEK_HOLE`）探测：老卷重启重新打开时已写实的私有连续段直接跳过、零写放大；稀疏洞或 reflink 共享段则先调用 `fallocate(FALLOC_FL_KEEP_SIZE)` 预留底层块（遇到 `ENOSPC` 时优雅跳过，避免 `mmap` 缺页触发 `SIGBUS`），再逐 4 KiB 页做无损原子原地 touch，让 XFS 在刷盘时将整段合并为单条连续 written extent。未写到的段保持稀疏；同时 `clone` 将 `delta_bitmap` 按 4 KiB 对齐打洞清零，保证克隆极速且零额外占盘。
 
 ## 刷盘与崩溃语义
 

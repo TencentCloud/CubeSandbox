@@ -59,6 +59,7 @@ Backend flags:
 --shared-fallback-low MB --shared-fallback-high MB
 --shared-cache off|all
 --shared-cache-max-io SIZE
+--local-prealloc-window SIZE
 --reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC
 ```
 
