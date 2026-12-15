@@ -202,11 +202,69 @@ func TestCodeContextRejectsHTML(t *testing.T) {
 	}
 }
 
+func TestCodeContextRejectsStalledHTML(t *testing.T) {
+	// A text/html reply is rejected from its header. Execution has no request
+	// timeout, so reading a body the server never sends would hang here.
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	c := NewClient(Config{}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/html"}}, Body: pr}, nil
+	})}))
+	defer c.Close()
+	sb := &Sandbox{client: c, SandboxID: "sb"}
+	done := make(chan error, 1)
+	go func() {
+		_, err := sb.RunCodeInContext(context.Background(), "k", "1", RunCodeOptions{})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		var api *APIError
+		if !errors.As(err, &api) || !strings.Contains(api.Message, "received HTML instead of a code interpreter response") {
+			t.Errorf("want a routing diagnostic, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waited for the body of a text/html reply")
+	}
+}
+
+func TestCodeContextKeepsLongJSONErrorBehindHTMLLabel(t *testing.T) {
+	// A JSON error longer than the peek limit, mislabeled text/html, is still
+	// the server's error and not a routing page.
+	body := `{"detail":"context k not found","trace":"` + strings.Repeat("x", 8<<10) + `"}`
+	c := NewClient(Config{}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 404, Header: http.Header{"Content-Type": {"text/html"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}))
+	defer c.Close()
+	ctx := context.Background()
+	sb := &Sandbox{client: c, SandboxID: "sb"}
+	_, runErr := sb.RunCodeInContext(ctx, "k", "1", RunCodeOptions{})
+	for _, err := range []error{runErr, sb.RemoveCodeContext(ctx, "k")} {
+		var api *APIError
+		if !errors.As(err, &api) || api.StatusCode != 404 || api.Message != "context k not found" {
+			t.Errorf("want the server's 404 message, got %v", err)
+		}
+	}
+}
+
 func TestCodeContextStreamsBeforeBodyEnds(t *testing.T) {
-	// Looking for HTML must not hold back a streamed execution.
+	// Looking for HTML must not hold back a streamed execution. With no
+	// Content-Type the body is peeked, so that case covers the peek.
+	for _, contentType := range []string{"application/x-ndjson", ""} {
+		t.Run("content type "+contentType, func(t *testing.T) {
+			testStreamsBeforeBodyEnds(t, contentType)
+		})
+	}
+}
+
+func testStreamsBeforeBodyEnds(t *testing.T, contentType string) {
 	pr, pw := io.Pipe()
 	c := NewClient(Config{}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/x-ndjson"}}, Body: pr}, nil
+		h := http.Header{}
+		if contentType != "" {
+			h.Set("Content-Type", contentType)
+		}
+		return &http.Response{StatusCode: 200, Header: h, Body: pr}, nil
 	})}))
 	defer c.Close()
 	sb := &Sandbox{client: c, SandboxID: "sb"}

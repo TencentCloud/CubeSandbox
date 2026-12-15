@@ -137,17 +137,25 @@ func (s *Sandbox) doCodeContext(ctx context.Context, method, path string, body i
 }
 
 // checkCodeContextResponse rejects responses that did not come from the code
-// interpreter. HTML is recognised by its body as well as its Content-Type, since
-// a portal page may arrive as text/plain or with no header at all. The bytes it
-// peeks are put back into resp.Body, so callers must close the original body.
+// interpreter. A text/html Content-Type is enough on its own. A portal page may
+// also arrive as text/plain or with no header at all, so for those two the body
+// is checked too. The bytes it peeks are put back into resp.Body, so callers
+// must close the original body.
 func checkCodeContextResponse(resp *http.Response) error {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		start, err := peekBodyStart(resp)
-		if err != nil {
-			return err
-		}
-		if responseMediaType(resp) == "text/html" || hasHTMLPrefix(start) {
+		switch responseMediaType(resp) {
+		case "text/html":
+			// Decided by the header alone: execution has no request timeout,
+			// so waiting for a body that never comes would hang the caller.
 			return codeContextHTMLError(0, resp)
+		case "", "text/plain":
+			start, err := peekBodyStart(resp)
+			if err != nil {
+				return err
+			}
+			if hasHTMLPrefix(start) {
+				return codeContextHTMLError(0, resp)
+			}
 		}
 		return nil
 	}
@@ -156,7 +164,10 @@ func checkCodeContextResponse(resp *http.Response) error {
 	if resp.StatusCode == http.StatusNotFound {
 		peek, _ := io.ReadAll(io.LimitReader(resp.Body, maxRoutingPagePeekBytes))
 		trimmed := bytes.TrimSpace(peek)
-		if (responseMediaType(resp) == "text/html" || hasHTMLPrefix(trimmed)) && !looksLikeJSONErrorDocument(trimmed) {
+		// As in isRoutingPage, a JSON error cut off by the peek limit is not
+		// evidence of HTML, whatever the Content-Type says.
+		truncatedJSON := len(trimmed) > 0 && trimmed[0] == '{' && !json.Valid(trimmed)
+		if !truncatedJSON && (responseMediaType(resp) == "text/html" || hasHTMLPrefix(trimmed)) && !looksLikeJSONErrorDocument(trimmed) {
 			return codeContextHTMLError(resp.StatusCode, resp)
 		}
 		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), resp.Body))
