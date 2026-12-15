@@ -53,7 +53,7 @@ pub struct CommonConfig {
     pub control_socket: Option<ListenAddr>,
     /// Per-request iops, throughput, latency, and error counters. On by default.
     pub metrics: bool,
-    /// Optional HTTP /metrics listen address (defaults to 127.0.0.1:19092; "off" disables).
+    /// HTTP /metrics listen address (default 127.0.0.1:19092; empty or "off" disables).
     pub metrics_listen: Option<SocketAddr>,
     /// True when metrics-listen was explicitly set via config, CLI, or env.
     pub metrics_listen_explicit: bool,
@@ -666,12 +666,17 @@ fn assemble(
         .or(env_metrics_listen.as_deref());
     let metrics_listen_explicit = raw_metrics_listen.is_some();
     let metrics_listen = match raw_metrics_listen.map(str::trim) {
-        Some("" | "off" | "none" | "false") => None,
+        Some("") => None,
+        Some(v) if v.eq_ignore_ascii_case("off") => None,
         Some(v) => Some(
             v.parse::<SocketAddr>()
                 .map_err(|e| format!("invalid metrics-listen '{v}': {e}"))?,
         ),
-        None => Some("127.0.0.1:19092".parse().expect("valid default socket addr")),
+        None => Some(
+            "127.0.0.1:19092"
+                .parse()
+                .expect("valid default socket addr"),
+        ),
     };
     let multi_instance = match sections.common.get("multi-instance") {
         Some(v) => parse_bool(v)?,

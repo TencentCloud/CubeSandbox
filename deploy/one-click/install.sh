@@ -2701,7 +2701,18 @@ case "${ONE_CLICK_ENABLE_OBSERVABILITY}" in
 esac
 upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_ENABLE_OBSERVABILITY" "${ONE_CLICK_ENABLE_OBSERVABILITY}"
 
-CUBE_LOGS_ENABLED="${CUBE_LOGS_ENABLED:-0}"
+if [[ -z "${CUBE_LOGS_ENABLED:-}" ]]; then
+  if [[ -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" ||
+        -n "${CUBE_LOGS_ES_ENDPOINT:-}" ||
+        -n "${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}" ||
+        -f /etc/systemd/system/cube-sandbox-loki.service ||
+        -f /etc/systemd/system/cube-sandbox-elasticsearch.service ]]; then
+    CUBE_LOGS_ENABLED=1
+    log "WARNING: CUBE_LOGS_ENABLED was unset on an existing log-enabled host; preserving CUBE_LOGS_ENABLED=1 (set CUBE_LOGS_ENABLED=0 to disable logs)"
+  else
+    CUBE_LOGS_ENABLED=0
+  fi
+fi
 case "${CUBE_LOGS_ENABLED}" in
   0|1) ;;
   *) die "CUBE_LOGS_ENABLED must be 0 or 1 (got: '${CUBE_LOGS_ENABLED}')" ;;

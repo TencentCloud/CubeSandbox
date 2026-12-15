@@ -113,8 +113,41 @@ pub fn inc_upstream_error(kind: &'static str) {
     }
 }
 
+fn normalize_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        "CONNECT" => "CONNECT",
+        "TRACE" => "TRACE",
+        _ => "other",
+    }
+}
+
+pub async fn bind_metrics_listener(
+    bind: &str,
+    explicit: bool,
+) -> std::io::Result<Option<tokio::net::TcpListener>> {
+    let addr = bind.trim();
+    if addr.is_empty() || addr.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => Ok(Some(listener)),
+        Err(err) if !explicit => {
+            tracing::warn!(error = %err, bind = %addr, "cube-api default metrics bind skipped");
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub async fn http_metrics_layer(request: Request, next: Next) -> Response {
-    let method = request.method().as_str().to_string();
+    let method = normalize_method(request.method().as_str()).to_string();
     let route = request
         .extensions()
         .get::<MatchedPath>()
@@ -334,5 +367,24 @@ mod tests {
         assert!(body.contains("cube_api_auth_failures_total{reason=\"invalid\"}"));
         assert!(body.contains("cube_api_upstream_errors_total{kind=\"http\"}"));
         assert!(body.contains("process_start_time_seconds "));
+    }
+
+    #[test]
+    fn normalize_method_caps_cardinality() {
+        assert_eq!(normalize_method("GET"), "GET");
+        assert_eq!(normalize_method("DELETE"), "DELETE");
+        assert_eq!(normalize_method("PROPFIND"), "other");
+        assert_eq!(normalize_method("X-CUSTOM-123"), "other");
+    }
+
+    #[tokio::test]
+    async fn bind_metrics_listener_skips_occupied_default_but_fails_explicit() {
+        assert!(bind_metrics_listener("", false).await.unwrap().is_none());
+        assert!(bind_metrics_listener("OFF", true).await.unwrap().is_none());
+
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap().to_string();
+        assert!(bind_metrics_listener(&addr, false).await.unwrap().is_none());
+        assert!(bind_metrics_listener(&addr, true).await.is_err());
     }
 }

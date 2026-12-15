@@ -7,6 +7,10 @@
 # change Cubelet configuration.
 set -euo pipefail
 
+OTELCOL_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../common.sh
+source "${OTELCOL_SCRIPT_DIR}/../common.sh"
+
 OTELCOL_VERSION="0.162.0"
 TOOLBOX_ROOT="/usr/local/services/cubetoolbox"
 ENV_FILE="${ONE_CLICK_RUNTIME_ENV_FILE:-${TOOLBOX_ROOT}/.one-click.env}"
@@ -268,7 +272,7 @@ check_cubelet_metrics() {
   http_code="$(curl -sS --max-time 5 -o "${body}" -w '%{http_code}' "${CUBELET_METRICS_URL}" || true)"
   if [[ "${http_code}" != "200" ]]; then
     rm -f "${body}"
-    if is_toggle_enabled "${CUBE_METRICS_COMPONENTS_ENABLED:-1}" && [[ -n "$(component_metrics_targets)" ]]; then
+    if [[ "${ONE_CLICK_DEPLOY_ROLE:-control}" != "compute" ]] && is_toggle_enabled "${CUBE_METRICS_COMPONENTS_ENABLED:-1}" && [[ -n "$(component_metrics_targets)" ]]; then
       log "WARNING: Cubelet metrics endpoint ${CUBELET_METRICS_URL} returned ${http_code:-curl-failed}; continuing with control-plane component metrics"
       return 0
     fi
@@ -348,16 +352,6 @@ install_binary() {
 # "<component> <host:port>" for each component running on this node.
 # install-units.sh installs every cube-sandbox-*.service unit file on all roles,
 # so skip control-plane targets on compute nodes (ONE_CLICK_DEPLOY_ROLE=compute).
-normalize_local_target() {
-  local addr="$1"
-  local port="${addr##*:}"
-  local host="${addr%:"${port}"}"
-  case "${host,,}" in
-    ""|"0.0.0.0"|"[::]"|"::"|"localhost"|"127.0.0.1") printf '127.0.0.1:%s\n' "${port}" ;;
-    *) printf '%s\n' "${addr}" ;;
-  esac
-}
-
 component_metrics_targets() {
   local role="${ONE_CLICK_DEPLOY_ROLE:-control}"
   if [[ "${role,,}" != "compute" ]]; then
@@ -365,16 +359,16 @@ component_metrics_targets() {
     [[ -f "${UNIT_DIR}/cube-sandbox-cube-templatecenter.service" ]] && echo "cube-templatecenter 127.0.0.1:8090"
     local api_metrics="${CUBE_API_METRICS_BIND:-127.0.0.1:13000}"
     if [[ -f "${UNIT_DIR}/cube-sandbox-cube-api.service" && -n "${api_metrics}" && "${api_metrics,,}" != "off" ]]; then
-      echo "cube-api $(normalize_local_target "${api_metrics}")"
+      echo "cube-api $(obs_scrape_target "${api_metrics}" "127.0.0.1")"
     fi
     if [[ -f "${UNIT_DIR}/cube-sandbox-cubeops.service" ]]; then
-      echo "cube-ops $(normalize_local_target "${CUBE_OPS_BIND:-0.0.0.0:3010}")"
+      echo "cube-ops $(obs_scrape_target "${CUBE_OPS_BIND:-0.0.0.0:3010}" "127.0.0.1")"
     fi
     local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
     local proxy_enable="${CUBE_PROXY_METRICS_ENABLE:-1}"
     if [[ -f "${UNIT_DIR}/cube-sandbox-cube-proxy.service" ]]; then
       case "${proxy_enable,,}" in
-        1|true|on|yes) echo "cube-proxy $(normalize_local_target "${proxy_listen}")" ;;
+        1|true|on|yes) echo "cube-proxy $(obs_scrape_target "${proxy_listen}" "127.0.0.1")" ;;
       esac
     fi
   fi
@@ -411,12 +405,17 @@ write_otel_config() {
   es_tls_skip="${CUBE_LOGS_ES_TLS_INSECURE_SKIP_VERIFY:-false}"
   logs_enabled="false"
   logs_exporter_name=""
-  if [[ -n "${es_endpoint}" ]]; then
-    logs_enabled="true"
-    logs_exporter_name="elasticsearch/logs"
-  elif [[ -n "${logs_endpoint}" ]]; then
-    logs_enabled="true"
-    logs_exporter_name="otlp_http/logs"
+  if obs_logs_enabled; then
+    if [[ -n "${es_endpoint}" ]]; then
+      logs_enabled="true"
+      logs_exporter_name="elasticsearch/logs"
+    elif [[ -n "${logs_endpoint}" ]]; then
+      logs_enabled="true"
+      logs_exporter_name="otlp_http/logs"
+    fi
+  else
+    logs_endpoint=""
+    es_endpoint=""
   fi
   logs_auth="$(logs_authorization)"
   logs_tenant="${CUBE_LOGS_TENANT_ID:-}"

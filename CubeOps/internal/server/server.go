@@ -96,7 +96,16 @@ func (s *Server) Start() error {
 		return fmt.Errorf("bootstrap cluster global egress policy: %w", err)
 	}
 	s.nodeSvc = nodeSvc
-	metrics.SetNodeStatusProvider(func(ctx context.Context) (healthy, isolated, unhealthy int, ok bool) {
+	engine := s.buildRouter()
+
+	writeTimeout := s.cfg.Warehouse.UploadTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = 30 * time.Minute
+	}
+	impCtx, impCancel := context.WithCancel(context.Background())
+	s.cancel = impCancel
+	go s.importer.Run(impCtx)
+	metrics.StartNodeStatusPoller(impCtx, 30*time.Second, func(ctx context.Context) (healthy, isolated, unhealthy int, ok bool) {
 		nodes, err := nodeSvc.ListNodes(ctx)
 		if err != nil {
 			return 0, 0, 0, false
@@ -113,16 +122,6 @@ func (s *Server) Start() error {
 		}
 		return healthy, isolated, unhealthy, true
 	})
-
-	engine := s.buildRouter()
-
-	writeTimeout := s.cfg.Warehouse.UploadTimeout
-	if writeTimeout <= 0 {
-		writeTimeout = 30 * time.Minute
-	}
-	impCtx, impCancel := context.WithCancel(context.Background())
-	s.cancel = impCancel
-	go s.importer.Run(impCtx)
 
 	s.httpSrv = &http.Server{
 		Addr:              s.cfg.Bind,

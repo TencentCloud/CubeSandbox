@@ -51,7 +51,7 @@ flowchart LR
 | **组件指标** | CubeMaster（`:8089`）、CubeTemplateCenter（`:8090`）、CubeAPI（`:13000`）、CubeOps（`:3010`）、CubeProxy（`:18082`）、CubeEgress（`:9091`）、Cubestor（`:19092`，启用时）、Cubelet（`:9998/v1/metrics`）、宿主机指标（`hostmetrics`）及 OTel Collector 自身指标（`:8888/metrics`） | one-click：节点 Collector；Helm：控制面由 `component-otelcol` DaemonSet 抓取，计算节点由 `node-otelcol` 抓取节点侧/宿主机/自身指标 | 默认开启；附带 `component`、`node`、`cluster` 标签写入 Prometheus |
 | **组件日志** | one-click：`/data/log/<组件>/*.log`（含 CubeShim、CubeVmm、CubeEgress、Cubestor、cubecow、rcow、template）；Helm：`/var/log/pods` 中允许列表内的容器及节点侧 `/data/log/*` 日志文件 | one-click：节点 Collector；Helm：`component-otelcol`（控制面节点）与 `node-otelcol`（计算节点） | 默认关闭（需同时开启日志与 `observability.logs.components.enabled=true` / `CUBE_LOGS_COMPONENTS_ENABLED=1`）；从文件末尾开始采集，不回放历史日志。开启前请确认组件日志不含明文密钥 |
 
-组件可观测不会修改组件自身的配置或 Pod 定义，开关只影响 Collector。
+采集器侧的可观测性开关只影响 Collector；各组件自身的 `/metrics` 监听地址由对应组件配置或 Helm values 控制。
 
 每个计算节点上的 OTel Collector 通过独立管道分别上报指标和日志，并将文件读取游标与 OTLP 发送队列持久化到本机磁盘（systemd 为 `/var/lib/cube-sandbox/otelcol/storage`，Helm 为 `/var/lib/cube-sandbox/otelcol-k8s`），进程重启或后端短暂抖动时可续传。
 
@@ -114,8 +114,8 @@ flowchart LR
 | 计算节点 → 后端节点 | `9092` | Collector 上报指标到 Prometheus |
 | 计算节点 → 后端节点 | `3100`（Loki）或 `9200`（Elasticsearch） | Collector 上报日志到所选日志后端 |
 | 管理员 → 后端节点 | `3001` | 访问 Grafana Web 界面 |
-| 节点本机回环（`127.0.0.1`） | `9998`、`13133` | Collector 抓取本机 Cubelet 指标、本地健康检查 |
-| Collector → 同节点组件 | `8089`、`8090`、`18082` | 组件指标：CubeMaster、CubeTemplateCenter，以及开启指标时的 CubeProxy（one-click：控制节点上访问 `127.0.0.1`；Helm：`component-otelcol` 访问 Pod IP） |
+| 节点本机回环（`127.0.0.1`） | `9998`、`13133`、`8888`、`9091`、`19092` | Collector 抓取本机 Cubelet（`/v1/metrics*`）、健康检查（`13133`）、Collector 自身指标（`8888`）、CubeEgress（`9091`；Helm 下仅 `cubeNode.hostNetwork=true` 时抓取）以及 Cubestor（`19092`，启用时） |
+| Collector → 同节点组件 | `8089`、`8090`、`13000`、`3010`、`18082` | 控制面组件指标：CubeMaster、CubeTemplateCenter、CubeAPI、CubeOps 以及开启指标时的 CubeProxy（one-click：控制节点上访问 `127.0.0.1`；Helm：`component-otelcol` 访问 Pod IP） |
 
 ::: warning 安全提醒
 内置部署的 Prometheus、Loki 和 Elasticsearch **默认不自带服务端鉴权**。one-click 下 Prometheus 默认仅监听 `127.0.0.1:9092`（单机安全，且已禁用 `--web.enable-lifecycle`）；多节点部署需在控制面节点设置 `CUBE_PROMETHEUS_LISTEN_ADDRESS=<控制面内网IP>:9092`（本机 Grafana 与 OTel Collector 自动跟随），在防火墙/安全组中仅对计算节点内网放通 `9092`、`3100`、`9200`，并可选通过 `CUBE_PROMETHEUS_WEB_CONFIG_FILE` + `CUBE_METRICS_AUTHORIZATION` 启用 Prometheus Basic Auth。**切勿直接暴露到公网**；如需公网或跨网段访问，请前置认证网关/反向代理，或直接对接带鉴权的外部托管平台。
@@ -264,8 +264,13 @@ helm upgrade --install cube ./deploy/kubernetes/chart \
   -f /path/to/runtime-values.yaml \
   --set observability.enabled=true \
   --set observability.clusterId=k8s-prod \
+  --set observability.logs.enabled=true \
   --set observability.logs.backend=loki
 ```
+
+::: warning 从旧版本升级
+`observability.logs.enabled` 现已默认关闭（`false`）。已有 Helm Release 若依赖内置 Loki/Elasticsearch 或日志采集，升级时必须显式传入 `--set observability.logs.enabled=true`（Loki/ES 的 PVC 已加 `helm.sh/resource-policy: keep` 防止数据卷误删，但若保持 `false`，StatefulSet 与 Collector 日志管道将被移除）。
+:::
 
 - **获取 Grafana 密码**：Chart 默认生成 release 级随机密码 Secret 并在升级时复用，通过以下命令读取（生产环境建议提前创建 Secret 并配置 `observability.backend.grafana.existingSecret`）：
 
@@ -276,7 +281,7 @@ kubectl get secret -n cube-system \
 ```
 
 - **切换为 Elasticsearch**：将 `--set observability.logs.backend=loki` 改为 `--set observability.logs.backend=elasticsearch`。
-- **组件指标（默认开启）**：控制面 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取本节点上 `observability.metrics.components.targets` 中配置的组件 `/metrics`（默认包含 CubeMaster、CubeTemplateCenter；若 `cubeProxy.metrics.enabled=true` 且 `cubeProxy.metrics.listen` 为非回环地址如 `0.0.0.0:18082` 或 `:18082` 时自动加入 CubeProxy），与沙箱指标一起导出。可用 `--set observability.metrics.components.enabled=false` 关闭。
+- **组件指标（默认开启）**：控制面 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取本节点上 `observability.metrics.components.targets` 中配置的组件 `/metrics`（默认包含 `master`、`templatecenter`、`api`、`ops`；若 `cubeProxy.metrics.enabled=true` 且 `cubeProxy.metrics.listen` 为非回环地址如 `0.0.0.0:18082` 或 `:18082` 时自动加入 CubeProxy）；计算节点 `node-otelcol` 抓取 Cubelet `/v1/metrics`、Cubestor（`127.0.0.1:19092`，启用时）及 CubeEgress（`127.0.0.1:9091`，仅 `cubeNode.hostNetwork=true` 时）。可用 `--set observability.metrics.components.enabled=false` 关闭。
 - **开启组件日志采集（可选）**：追加 `--set observability.logs.enabled=true --set observability.logs.components.enabled=true`。控制面节点由 `component-otelcol`（统一按 `placement.controlPlane` 调度，已移除旧版 `observability.logs.components.{nodeSelector,affinity,tolerations}` 配置项）采集 `/var/log/pods` 中控制面容器（`cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cube-proxy`）及 CubeProxy 日志文件；计算节点由 `node-otelcol` 采集 `cubelet` 容器及节点侧组件日志文件（`cubelet`、`cube-egress`、`cubestord`、`CubeShim`、`CubeVmm`、`cubecow`、`rcow`、`template`），均从文件末尾开始。**Helm 限制说明**：CubeMaster、CubeTemplateCenter、CubeAPI、CubeOps 的业务日志均仅写入 Pod 本地文件而不输出到 stdout，因此 `/var/log/pods` 仅包含它们的启动输出；完整请求与模板构建业务日志当前仅在 one-click 部署下直接采集（Helm 控制面业务日志文件采集将作为后续项跟进）。开启前请确认组件日志不含明文密钥。
 - 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启（不包含 Alertmanager 告警规则）。
 
@@ -287,7 +292,7 @@ kubectl get secret -n cube-system \
 | `observability.enabled` | `false` | 可观测性总开关（默认关闭；设为 `true` 时默认开启指标） |
 | `observability.logs.enabled` | `false` | 按需开启日志采集与内置日志后端（Loki / ES） |
 | `observability.clusterId` | `cubesandbox` | 写入指标与日志的集群标签 |
-| `observability.backend.enabled` | `true` | 是否部署集群内 Prometheus、日志后端与 Grafana |
+| `observability.backend.enabled` | `true` | 是否部署集群内 Prometheus、Grafana 及（`logs.enabled=true` 时的）日志后端 |
 | `observability.otelCollector.scrapeInterval` | `15s` | Cubelet 资源指标与组件指标抓取周期（不得小于固定的 `10s` 超时；`cubesandbox-network` 固定为 `30s`） |
 | `observability.otelCollector.cubeletMetricsTarget` | `""` | 默认发现同节点 Cubelet Pod；可设置静态目标 |
 | `observability.otelCollector.stateHostPath` | `/var/lib/cube-sandbox/otelcol-k8s` | 节点持久状态目录（游标、队列、WAL） |
@@ -349,6 +354,7 @@ helm upgrade --install cube ./deploy/kubernetes/chart \
   --set observability.backend.enabled=false \
   --set observability.clusterId=k8s-prod \
   --set observability.metrics.otlpEndpoint="https://prometheus.example.com/api/v1/otlp" \
+  --set observability.logs.enabled=true \
   --set observability.logs.backend=loki \
   --set observability.logs.otlpEndpoint="https://loki.example.com/otlp"
 ```
@@ -392,9 +398,11 @@ observability:
 如果不想触动现有 CubeMaster / Cubelet 服务，可以直接使用独立脚本管理可观测性组件：
 
 ```bash
-# 1. 全栈节点（后端 + 本机 Collector）；如节点不运行沙箱，将末尾 all 改为 backend
+# 1. 全栈节点（后端 + 本机 Collector）；如节点不运行沙箱，将末尾 all 改为 backend。
+#    多节点部署时需额外设置 CUBE_PROMETHEUS_LISTEN_ADDRESS=<控制面内网IP>:9092。
 sudo env \
   CUBE_OBSERVABILITY_CLUSTER_ID=cube-prod \
+  CUBE_LOGS_ENABLED=1 \
   CUBE_LOGS_BACKEND=loki \
   CUBE_GRAFANA_ADMIN_PASSWORD='<随机且至少16字符的密码>' \
   ./deploy/one-click/observability/install.sh all

@@ -250,19 +250,21 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
     let app = routes::build_router(state);
 
     // ── Bind ──────────────────────────────────────────────────────────────
-    let metrics_handle = if !cfg.metrics_bind.trim().is_empty()
-        && !cfg.metrics_bind.trim().eq_ignore_ascii_case("off")
-    {
-        let metrics_listener = tokio::net::TcpListener::bind(cfg.metrics_bind.trim()).await?;
-        tracing::info!("cube-api metrics listening on {}", cfg.metrics_bind.trim());
-        Some(tokio::spawn(async move {
-            if let Err(err) = axum::serve(metrics_listener, metrics::metrics_router()).await {
-                tracing::error!(error = %err, "cube-api metrics server failed");
+    let metrics_bind_explicit = std::env::var_os("CUBE_API_METRICS_BIND").is_some()
+        || cfg.metrics_bind.trim() != "127.0.0.1:13000";
+    let metrics_handle =
+        match metrics::bind_metrics_listener(&cfg.metrics_bind, metrics_bind_explicit).await? {
+            Some(metrics_listener) => {
+                tracing::info!("cube-api metrics listening on {}", cfg.metrics_bind.trim());
+                Some(tokio::spawn(async move {
+                    if let Err(err) = axum::serve(metrics_listener, metrics::metrics_router()).await
+                    {
+                        tracing::error!(error = %err, "cube-api metrics server failed");
+                    }
+                }))
             }
-        }))
-    } else {
-        None
-    };
+            None => None,
+        };
 
     let listener = tokio::net::TcpListener::bind(&cfg.bind).await?;
     tracing::info!("cube-api listening on {}", cfg.bind);

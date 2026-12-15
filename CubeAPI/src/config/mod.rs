@@ -10,7 +10,7 @@ pub struct ServerConfig {
     #[serde(default = "default_bind")]
     pub bind: String,
 
-    /// Internal Prometheus metrics bind address. Env var: CUBE_API_METRICS_BIND (default "127.0.0.1:13000"; empty disables)
+    /// Prometheus metrics bind address. Env var: CUBE_API_METRICS_BIND (default "127.0.0.1:13000"; empty or "off" disables)
     #[serde(default = "default_metrics_bind")]
     pub metrics_bind: String,
 

@@ -26,19 +26,64 @@ var (
 
 type NodeStatusProvider func(ctx context.Context) (healthy, isolated, unhealthy int, ok bool)
 
+type nodeStatusSnapshot struct {
+	healthy   int
+	isolated  int
+	unhealthy int
+	ok        bool
+}
+
 var (
 	nodeMu       sync.RWMutex
-	nodeProvider NodeStatusProvider
+	nodeSnapshot nodeStatusSnapshot
 	registerOnce sync.Once
 )
 
-func SetNodeStatusProvider(fn NodeStatusProvider) {
+func refreshNodeStatus(fn NodeStatusProvider) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	healthy, isolated, unhealthy, ok := fn(ctx)
+	if !ok {
+		return
+	}
 	nodeMu.Lock()
-	nodeProvider = fn
+	nodeSnapshot = nodeStatusSnapshot{
+		healthy:   healthy,
+		isolated:  isolated,
+		unhealthy: unhealthy,
+		ok:        true,
+	}
 	nodeMu.Unlock()
 	registerOnce.Do(func() {
 		prometheus.MustRegister(nodeStatusCollector{})
 	})
+}
+
+// StartNodeStatusPoller periodically refreshes managed node counts in the
+// background so Prometheus scrapes never trigger full DB/Redis scans inline.
+func StartNodeStatusPoller(ctx context.Context, interval time.Duration, fn NodeStatusProvider) {
+	registerOnce.Do(func() {
+		prometheus.MustRegister(nodeStatusCollector{})
+	})
+	if fn == nil {
+		nodeMu.Lock()
+		nodeSnapshot = nodeStatusSnapshot{}
+		nodeMu.Unlock()
+		return
+	}
+	go func() {
+		refreshNodeStatus(fn)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				refreshNodeStatus(fn)
+			}
+		}
+	}()
 }
 
 type nodeStatusCollector struct{}
@@ -56,18 +101,12 @@ func (nodeStatusCollector) Describe(ch chan<- *prometheus.Desc) {
 
 func (nodeStatusCollector) Collect(ch chan<- prometheus.Metric) {
 	nodeMu.RLock()
-	fn := nodeProvider
+	snap := nodeSnapshot
 	nodeMu.RUnlock()
-	if fn == nil {
+	if !snap.ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	healthy, isolated, unhealthy, ok := fn(ctx)
-	if !ok {
-		return
-	}
-	ch <- prometheus.MustNewConstMetric(nodesDesc, prometheus.GaugeValue, float64(healthy), "healthy")
-	ch <- prometheus.MustNewConstMetric(nodesDesc, prometheus.GaugeValue, float64(isolated), "isolated")
-	ch <- prometheus.MustNewConstMetric(nodesDesc, prometheus.GaugeValue, float64(unhealthy), "unhealthy")
+	ch <- prometheus.MustNewConstMetric(nodesDesc, prometheus.GaugeValue, float64(snap.healthy), "healthy")
+	ch <- prometheus.MustNewConstMetric(nodesDesc, prometheus.GaugeValue, float64(snap.isolated), "isolated")
+	ch <- prometheus.MustNewConstMetric(nodesDesc, prometheus.GaugeValue, float64(snap.unhealthy), "unhealthy")
 }

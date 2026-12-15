@@ -8,6 +8,10 @@
 # Cubelet endpoints directly.
 set -euo pipefail
 
+PROM_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../common.sh
+source "${PROM_SCRIPT_DIR}/../common.sh"
+
 PROMETHEUS_VERSION="3.13.4"
 PROMETHEUS_USER="cube-prometheus"
 PROMETHEUS_GROUP="cube-prometheus"
@@ -74,7 +78,7 @@ node_ip() {
 }
 
 listen_address() {
-  printf '%s' "${CUBE_PROMETHEUS_LISTEN_ADDRESS:-${CUBE_PROMETHEUS_LISTEN_ADDR:-127.0.0.1:9092}}"
+  obs_prometheus_listen_address
 }
 
 listen_host() {
@@ -365,8 +369,8 @@ EOF
 emit_component_scrape_targets() {
   local node="$1"
   local api_bind="${CUBE_API_METRICS_BIND:-127.0.0.1:13000}"
-  local ops_bind="${CUBE_OPS_BIND:-0.0.0.0:3010}"
-  local ops_port="${ops_bind##*:}"
+  local ops_target
+  ops_target="$(obs_scrape_target "${CUBE_OPS_BIND:-0.0.0.0:3010}" "${node}")"
   cat <<EOF
       - targets: ["${node}:8089"]
         labels:
@@ -378,16 +382,17 @@ emit_component_scrape_targets() {
           cluster: $(yaml_dquote "${cluster}")
           node: $(yaml_dquote "${node}")
           component: "cube-templatecenter"
-      - targets: ["${node}:${ops_port}"]
+      - targets: ["${ops_target}"]
         labels:
           cluster: $(yaml_dquote "${cluster}")
           node: $(yaml_dquote "${node}")
           component: "cube-ops"
 EOF
   if [[ -n "${api_bind}" && "${api_bind,,}" != "off" ]]; then
-    local api_port="${api_bind##*:}"
+    local api_target
+    api_target="$(obs_scrape_target "${api_bind}" "${node}")"
     cat <<EOF
-      - targets: ["${node}:${api_port}"]
+      - targets: ["${api_target}"]
         labels:
           cluster: $(yaml_dquote "${cluster}")
           node: $(yaml_dquote "${node}")
@@ -396,10 +401,10 @@ EOF
   fi
   case "${CUBE_PROXY_METRICS_ENABLE:-1}" in
     1|true|on|yes)
-      local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-0.0.0.0:18082}"
-      local proxy_port="${proxy_listen##*:}"
+      local proxy_target
+      proxy_target="$(obs_scrape_target "${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}" "${node}")"
       cat <<EOF
-      - targets: ["${node}:${proxy_port}"]
+      - targets: ["${proxy_target}"]
         labels:
           cluster: $(yaml_dquote "${cluster}")
           node: $(yaml_dquote "${node}")
@@ -462,6 +467,9 @@ render_scrape_job() {
   local cluster="${CUBE_OBSERVABILITY_CLUSTER_ID:-${CUBE_METRICS_CLUSTER_ID:-cubesandbox}}"
   require_safe_label "CUBE_OBSERVABILITY_CLUSTER_ID" "${cluster}"
   if [[ -n "${CUBE_METRICS_NODE_LIST:-}" ]]; then
+    # Multi-node BYO Prometheus lists compute nodes only (Cubelet jobs).
+    # Run scrape-job on the control-plane host without CUBE_METRICS_NODE_LIST
+    # to emit the control-plane cubesandbox-components job.
     [[ -f "${CUBE_METRICS_NODE_LIST}" ]] || die "node list not found: ${CUBE_METRICS_NODE_LIST}"
     {
       printf 'scrape_configs:\n'

@@ -544,6 +544,8 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: {{ $lokiClaim }}
+  annotations:
+    "helm.sh/resource-policy": keep
   labels:
     {{- include "cube.labels" . | nindent 4 }}
     app.kubernetes.io/component: loki
@@ -564,6 +566,8 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: {{ $esClaim }}
+  annotations:
+    "helm.sh/resource-policy": keep
   labels:
     {{- include "cube.labels" . | nindent 4 }}
     app.kubernetes.io/component: elasticsearch

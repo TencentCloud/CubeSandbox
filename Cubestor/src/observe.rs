@@ -978,6 +978,7 @@ pub struct MetricsServer {
 impl MetricsServer {
     pub fn start(addr: std::net::SocketAddr) -> io::Result<Self> {
         let listener = std::net::TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
         let bound = listener.local_addr()?;
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let stop_flag = std::sync::Arc::clone(&stop);
@@ -985,13 +986,16 @@ impl MetricsServer {
             .name("cubestor-metrics".into())
             .spawn(move || {
                 use std::io::Read as _;
-                for stream in listener.incoming() {
-                    if stop_flag.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(mut stream) = stream else {
-                        continue;
+                while !stop_flag.load(Ordering::Acquire) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                        Err(_) => continue,
                     };
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let mut req = [0u8; 512];
@@ -1031,16 +1035,6 @@ impl MetricsServer {
 impl Drop for MetricsServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let wake_addr = match self.addr {
-            std::net::SocketAddr::V4(a) if a.ip().is_unspecified() => {
-                std::net::SocketAddr::from(([127, 0, 0, 1], a.port()))
-            }
-            std::net::SocketAddr::V6(a) if a.ip().is_unspecified() => {
-                std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], a.port()))
-            }
-            other => other,
-        };
-        let _ = std::net::TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200));
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

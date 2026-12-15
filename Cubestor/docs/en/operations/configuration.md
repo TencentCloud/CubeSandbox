@@ -20,7 +20,8 @@ Keys are case-insensitive and `_` and `-` are equivalent. Boolean values accept 
 | `log-level` | `info` | `error`, `warn`, `info`, or `debug` |
 | `log-file` | unset | Append logs to this file |
 | `stats-file` | unset | Prometheus text output |
-| `metrics` | `false` | Collect per-request counters and latency |
+| `metrics` | `true` | Collect per-request counters and latency |
+| `metrics-listen` | `127.0.0.1:19092` | HTTP `/metrics` listen address (`off` or empty disables; env `CUBESTOR_METRICS_LISTEN`) |
 | `multi-instance` | `false` | Allow more than one daemon instance |
 | `verify-policy` | `off` | Mismatch policy for `DATA_VERIFY` reads: `off`, `warn`, `error`, `abort`, or `fence` |
 | `control-socket` | unset | Path or loopback `ADDR:PORT` for stats (CLI flag: `--control`) |

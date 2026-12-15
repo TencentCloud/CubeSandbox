@@ -534,7 +534,10 @@ fn run() -> Result<i32, String> {
             } else {
                 match observe::MetricsServer::start(addr) {
                     Ok(srv) => {
-                        observe::info(format_args!("metrics HTTP listening on {}", srv.local_addr()));
+                        observe::info(format_args!(
+                            "metrics HTTP listening on {}",
+                            srv.local_addr()
+                        ));
                         Some(srv)
                     }
                     Err(err) if !common.metrics_listen_explicit => {

@@ -42,6 +42,10 @@ DaemonSet, Prometheus, and Grafana (metrics are on by default). Log collection
 and the bundled log backend remain opt-in: add
 `--set observability.logs.enabled=true` to also deploy Loki (default) or set
 `observability.logs.backend=elasticsearch` to use Elasticsearch instead.
+**Upgrading from earlier releases:** `observability.logs.enabled` now defaults
+to `false`; pass `--set observability.logs.enabled=true` to keep existing log
+collection and bundled Loki/Elasticsearch active (their PVCs carry
+`helm.sh/resource-policy: keep` to prevent accidental deletion).
 
 The compute-node Collector reads Cubelet sandbox CPU/memory/count metrics,
 Cubelet `/v1/metrics`, host metrics (`hostmetrics`), OTel Collector self-metrics,
@@ -51,7 +55,8 @@ and (when `observability.logs.enabled=true`) sandbox `stdout`/`stderr` logs. The
 `observability.metrics.components.targets` (on by default: CubeMaster `:8089`,
 CubeTemplateCenter `:8090`, CubeAPI `:13000`, CubeOps `:3010`, plus CubeProxy
 when `cubeProxy.metrics` is enabled on a non-loopback listen). `node-otelcol`
-also scrapes node-local CubeEgress (`127.0.0.1:9091`) and, when Cubestor is
+also scrapes node-local CubeEgress (`127.0.0.1:9091`, when
+`cubeNode.hostNetwork=true`) and, when Cubestor is
 enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=true` and
 `observability.logs.components.enabled=true` adds component logs:
 `component-otelcol` tails allowlisted control-plane containers under

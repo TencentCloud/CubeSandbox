@@ -63,10 +63,14 @@ grep -Fq 'job_name: cubesandbox-resource' "$TMP_DIR/default.yaml"
 grep -Fq 'job_name: cubesandbox-network' "$TMP_DIR/default.yaml"
 grep -Fq 'job_name: cubesandbox-cubelet' "$TMP_DIR/default.yaml"
 grep -Fq 'job_name: cubesandbox-otelcol' "$TMP_DIR/default.yaml"
-grep -Fq 'component: "cube-egress"' "$TMP_DIR/default.yaml"
-grep -Fq '127.0.0.1:9091' "$TMP_DIR/default.yaml"
-# Do not use the chart default. Current master defaults cubeCubestor.enabled
-# to true, so the off case has to be set explicitly.
+if grep -Fq 'component: "cube-egress"' "$TMP_DIR/default.yaml"; then
+  echo "cube-egress loopback scrape must stay off when cubeNode.hostNetwork=false" >&2
+  exit 1
+fi
+render --set cubeNode.hostNetwork=true > "$TMP_DIR/hostnet.yaml"
+grep -Fq 'component: "cube-egress"' "$TMP_DIR/hostnet.yaml"
+grep -Fq '127.0.0.1:9091' "$TMP_DIR/hostnet.yaml"
+# Set explicitly so the off case does not depend on the chart default.
 render --set cubeCubestor.enabled=false > "$TMP_DIR/cubestor-off.yaml"
 if grep -Fq 'component: "cubestor"' "$TMP_DIR/cubestor-off.yaml"; then
   echo "cubestor scrape target must stay off when cubeCubestor.enabled=false" >&2
@@ -162,6 +166,10 @@ yaml_doc() {
     END { if (doc ~ needle) printf "---\n%s", doc }
   ' "$1"
 }
+
+yaml_doc "$TMP_DIR/components.yaml" 'kind: PersistentVolumeClaim' | yaml_doc /dev/stdin 'app.kubernetes.io/component: loki' | grep -Fq '"helm.sh/resource-policy": keep'
+yaml_doc "$TMP_DIR/elasticsearch.yaml" 'kind: PersistentVolumeClaim' | yaml_doc /dev/stdin 'app.kubernetes.io/component: elasticsearch' | grep -Fq '"helm.sh/resource-policy": keep'
+echo "OK Loki and Elasticsearch PVCs carry helm.sh/resource-policy: keep"
 
 # kubelet probes must reach the address health_check listens on: loopback
 # for the hostNetwork node Collector, the Pod IP for the component Collector.

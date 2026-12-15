@@ -51,7 +51,7 @@ flowchart LR
 | **Component metrics** | `/metrics` of CubeMaster (`:8089`), CubeTemplateCenter (`:8090`), CubeAPI (`:13000`), CubeOps (`:3010`), CubeProxy (`:18082`), CubeEgress (`:9091`), Cubestor (`:19092`, when enabled), Cubelet (`:9998/v1/metrics`), host metrics (`hostmetrics`), and OTel Collector self-metrics (`:8888/metrics`) | one-click: node Collector; Helm: `component-otelcol` DaemonSet for control-plane Pods and `node-otelcol` for node-side/host/self metrics | On by default; scraped into Prometheus with `component`, `node`, `cluster` labels |
 | **Component logs** | one-click: `/data/log/<component>/*.log` (including CubeShim, CubeVmm, CubeEgress, Cubestor, cubecow, rcow, template); Helm: allowlisted containers under `/var/log/pods` plus node-side `/data/log/*` files | one-click: node Collector; Helm: `component-otelcol` (control-plane nodes) and `node-otelcol` (compute nodes) | Off by default (requires logs enabled + `observability.logs.components.enabled=true` / `CUBE_LOGS_COMPONENTS_ENABLED=1`); tails from file end without replaying history. Check that component logs carry no plaintext secrets before enabling |
 
-Component observability never changes a component's own configuration or Pod spec; turning it on or off only touches the Collector.
+Collector-side observability toggles only affect the Collector; each component's own `/metrics` listener is controlled by that component's configuration or Helm values.
 
 Each node's OTel Collector exports metrics and logs through independent pipelines and persists file offsets and OTLP sending queues to local disk (`/var/lib/cube-sandbox/otelcol/storage` for systemd; `/var/lib/cube-sandbox/otelcol-k8s` for Helm), surviving restarts and transient backend outages.
 
@@ -114,8 +114,8 @@ Only **one** log backend is enabled per deployment (logs are not dual-written):
 | Compute nodes → Backend node | `9092` | Collector metrics ingestion to Prometheus |
 | Compute nodes → Backend node | `3100` (Loki) or `9200` (Elasticsearch) | Collector logs ingestion to selected log backend |
 | Administrators → Backend node | `3001` | Grafana Web UI |
-| Node loopback (`127.0.0.1`) | `9998`, `13133` | Collector scraping local Cubelet metrics; local health check |
-| Collector → components on the same node | `8089`, `8090`, `18082` | Component metrics: CubeMaster, CubeTemplateCenter, and CubeProxy when its metrics are enabled (one-click: `127.0.0.1` on control nodes; Helm: `component-otelcol` to the Pod IP) |
+| Node loopback (`127.0.0.1`) | `9998`, `13133`, `8888`, `9091`, `19092` | Collector scraping local Cubelet (`/v1/metrics*`), Collector health check (`13133`), Collector self-metrics (`8888`), CubeEgress (`9091`; in Helm, only when `cubeNode.hostNetwork=true`), and Cubestor (`19092`, when enabled) |
+| Collector → components on the same node | `8089`, `8090`, `13000`, `3010`, `18082` | Control-plane component metrics: CubeMaster, CubeTemplateCenter, CubeAPI, CubeOps, and CubeProxy when enabled (one-click: `127.0.0.1` on control nodes; Helm: `component-otelcol` to the Pod IP) |
 
 ::: warning Security Notice
 Bundled Prometheus, Loki, and Elasticsearch **do not enable server-side authentication** by default. In one-click, Prometheus listens on `127.0.0.1:9092` by default (safe for single-node installs; `--web.enable-lifecycle` is disabled); for multi-node deployments, set `CUBE_PROMETHEUS_LISTEN_ADDRESS=<control-plane-ip>:9092` on the control node (local Grafana and OTel Collector follow it automatically), restrict `9092`, `3100`, and `9200` to private compute-node networks in your firewall or security group, and optionally enable Prometheus Basic Auth via `CUBE_PROMETHEUS_WEB_CONFIG_FILE` + `CUBE_METRICS_AUTHORIZATION`. **Never expose them directly to the public Internet**; for cross-network or public access, place an authentication proxy in front or use a managed backend.
@@ -264,8 +264,13 @@ helm upgrade --install cube ./deploy/kubernetes/chart \
   -f /path/to/runtime-values.yaml \
   --set observability.enabled=true \
   --set observability.clusterId=k8s-prod \
+  --set observability.logs.enabled=true \
   --set observability.logs.backend=loki
 ```
+
+::: warning Upgrading from earlier releases
+`observability.logs.enabled` now defaults to `false`. Existing Helm releases that rely on bundled Loki/Elasticsearch or log collection must pass `--set observability.logs.enabled=true` when upgrading (Loki/ES PVCs carry `helm.sh/resource-policy: keep` to prevent accidental volume deletion, but the StatefulSet and Collector log pipelines will be removed if `logs.enabled` is left at `false`).
+:::
 
 - **Retrieve the Grafana password:** the chart generates a release-scoped random Secret and reuses it across upgrades (in production, prefer `observability.backend.grafana.existingSecret`):
 
@@ -276,7 +281,7 @@ kubectl get secret -n cube-system \
 ```
 
 - **Use Elasticsearch instead of Loki:** change `--set observability.logs.backend=loki` to `--set observability.logs.backend=elasticsearch`.
-- **Component metrics (on by default):** the control-plane `component-otelcol` DaemonSet (`placement.controlPlane`) scrapes the Pod targets in `observability.metrics.components.targets` (default: CubeMaster and CubeTemplateCenter) on its own node, plus CubeProxy when `cubeProxy.metrics.enabled=true` and `cubeProxy.metrics.listen` is non-loopback (e.g. `0.0.0.0:18082` or `:18082`), and exports them with the sandbox metrics. Turn it off with `--set observability.metrics.components.enabled=false`.
+- **Component metrics (on by default):** the control-plane `component-otelcol` DaemonSet (`placement.controlPlane`) scrapes the Pod targets in `observability.metrics.components.targets` (default: `master`, `templatecenter`, `api`, `ops`) on its own node, plus CubeProxy when `cubeProxy.metrics.enabled=true` and `cubeProxy.metrics.listen` is non-loopback (e.g. `0.0.0.0:18082` or `:18082`), while `node-otelcol` scrapes Cubelet `/v1/metrics`, Cubestor (`127.0.0.1:19092`, when enabled), and CubeEgress (`127.0.0.1:9091`, when `cubeNode.hostNetwork=true`). Turn it off with `--set observability.metrics.components.enabled=false`.
 - **Collect component logs (optional):** add `--set observability.logs.enabled=true --set observability.logs.components.enabled=true`. `component-otelcol` (scheduled via `placement.controlPlane`; the legacy `observability.logs.components.{nodeSelector,affinity,tolerations}` keys were removed) tails control-plane containers (`cube-master`, `cube-api`, `cube-ops`, `cube-templatecenter`, `cube-proxy`) under `/var/log/pods` plus CubeProxy log files on control-plane nodes; `node-otelcol` tails the `cubelet` container and node-side component log files (`cubelet`, `cube-egress`, `cubestord`, `CubeShim`, `CubeVmm`, `cubecow`, `rcow`, `template`) on compute nodes, all starting from file end. **Helm limitation:** CubeMaster, CubeTemplateCenter, CubeAPI, and CubeOps write their business logs to Pod-local files rather than stdout, so their `/var/log/pods` streams contain startup output only; full request/template-build business logs are currently collected on one-click only (Helm control-plane file log collection is tracked as a follow-up). Verify component logs do not contain plaintext secrets before enabling.
 - All bundled monitoring Pods include readiness and liveness probes (no Alertmanager rules are installed).
 
@@ -287,7 +292,7 @@ kubectl get secret -n cube-system \
 | `observability.enabled` | `false` | Observability master switch (opt-in; when `true`, metrics are on by default) |
 | `observability.logs.enabled` | `false` | Opt-in log collection and bundled log backend (Loki/ES) |
 | `observability.clusterId` | `cubesandbox` | Cluster label written to metrics and logs |
-| `observability.backend.enabled` | `true` | Deploy in-cluster Prometheus, selected log backend, and Grafana |
+| `observability.backend.enabled` | `true` | Deploy in-cluster Prometheus, Grafana, and (when `logs.enabled=true`) the selected log backend |
 | `observability.otelCollector.scrapeInterval` | `15s` | Cubelet resource-metrics and component-metrics scrape interval (must not be shorter than the fixed `10s` timeout; `cubesandbox-network` stays fixed at `30s`) |
 | `observability.otelCollector.cubeletMetricsTarget` | `""` | Discovers the local Cubelet Pod by default; a static endpoint can be specified |
 | `observability.otelCollector.stateHostPath` | `/var/lib/cube-sandbox/otelcol-k8s` | Per-node persistent directory for offsets, queues, and WAL |
@@ -349,6 +354,7 @@ helm upgrade --install cube ./deploy/kubernetes/chart \
   --set observability.backend.enabled=false \
   --set observability.clusterId=k8s-prod \
   --set observability.metrics.otlpEndpoint="https://prometheus.example.com/api/v1/otlp" \
+  --set observability.logs.enabled=true \
   --set observability.logs.backend=loki \
   --set observability.logs.otlpEndpoint="https://loki.example.com/otlp"
 ```
@@ -392,9 +398,11 @@ observability:
 To install observability without touching CubeMaster or Cubelet services, invoke the standalone script directly:
 
 ```bash
-# 1. Full-stack node (backend + local Collector); use 'backend' instead of 'all' for a backend-only host
+# 1. Full-stack node (backend + local Collector); use 'backend' instead of 'all' for a backend-only host.
+#    For multi-node installs, also set CUBE_PROMETHEUS_LISTEN_ADDRESS=<control-plane-ip>:9092.
 sudo env \
   CUBE_OBSERVABILITY_CLUSTER_ID=cube-prod \
+  CUBE_LOGS_ENABLED=1 \
   CUBE_LOGS_BACKEND=loki \
   CUBE_GRAFANA_ADMIN_PASSWORD='<random-password-at-least-16-chars>' \
   ./deploy/one-click/observability/install.sh all

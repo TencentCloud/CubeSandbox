@@ -90,6 +90,9 @@ run_installer CUBE_SANDBOX_NODE_IP="192.0.2.11" \
 grep -Fq 'metrics_path: /v1/metrics/network' "${TMP_DIR}/scrape-node.yml" || fail "single-node scrape job file missing the network metrics path"
 grep -Fq 'job_name: cubesandbox-cubelet' "${TMP_DIR}/scrape-node.yml" || fail "single-node scrape job file missing cubesandbox-cubelet"
 grep -Fq 'job_name: cubesandbox-components' "${TMP_DIR}/scrape-node.yml" || fail "single-node scrape job file missing cubesandbox-components"
+grep -Fq 'targets: ["127.0.0.1:13000"]' "${TMP_DIR}/scrape-node.yml" || fail "loopback CubeAPI bind must emit 127.0.0.1:13000"
+grep -Fq 'targets: ["127.0.0.1:18082"]' "${TMP_DIR}/scrape-node.yml" || fail "loopback CubeProxy bind must emit 127.0.0.1:18082"
+grep -Fq 'targets: ["192.0.2.11:3010"]' "${TMP_DIR}/scrape-node.yml" || fail "wildcard CubeOps bind must emit node IP target"
 [[ "$(grep -c 'job_name:' "${TMP_DIR}/scrape-node.yml")" -eq 4 ]] || fail "single-node scrape job file must contain resource, network, cubelet, and components jobs"
 expect_cadence "${TMP_DIR}/scrape-node.yml" cubesandbox-resource 15s 10s
 expect_cadence "${TMP_DIR}/scrape-node.yml" cubesandbox-network 30s 10s

@@ -12,6 +12,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../common.sh
+source "${SCRIPT_DIR}/../common.sh"
 if [[ -n "${CUBE_OBSERVABILITY_DASHBOARD_DIR:-}" ]]; then
   DASHBOARD_DIR="${CUBE_OBSERVABILITY_DASHBOARD_DIR}"
 elif [[ -d "${SCRIPT_DIR}/../../CubeObservability/grafana/dashboards" ]]; then
@@ -162,14 +164,7 @@ prometheus_url() {
 }
 
 logs_enabled() {
-  case "${CUBE_LOGS_ENABLED:-}" in
-    1|true) return 0 ;;
-    0|false) return 1 ;;
-    "")
-      [[ -n "${CUBE_GRAFANA_LOKI_URL:-${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}}" || -n "${CUBE_GRAFANA_ES_URL:-${CUBE_LOGS_ES_ENDPOINT:-}}" ]]
-      ;;
-    *) die "CUBE_LOGS_ENABLED must be 0 or 1 (got: '${CUBE_LOGS_ENABLED}')" ;;
-  esac
+  obs_logs_enabled
 }
 
 generate_admin_password() {
@@ -563,6 +558,7 @@ EOF
     fi
   fi
   fi
+  chmod 0600 "${datasource_file}"
 
   cat > "${PROVISIONING_DIR}/dashboards/cubesandbox.yaml" <<EOF
 apiVersion: 1
@@ -690,13 +686,16 @@ upsert_datasource_api() {
 }
 
 import_dashboards_api() {
+  if [[ -z "${GRAFANA_API_KEY:-}" && -z "${GRAFANA_PASSWORD_AUTH:-}" ]]; then
+    ensure_admin_password reuse "${ADMIN_PASSWORD_FILE}"
+  fi
   require_config
 
   local target_url="${GRAFANA_URL:-$(health_url)}"
   target_url="${target_url%/}"
   require_http_url "Grafana API URL" "${target_url}"
   local auth_user="${GRAFANA_USER_AUTH:-${CUBE_GRAFANA_ADMIN_USER:-admin}}"
-  local auth_pass="${GRAFANA_PASSWORD_AUTH:-${CUBE_GRAFANA_ADMIN_PASSWORD:-admin}}"
+  local auth_pass="${GRAFANA_PASSWORD_AUTH:-${CUBE_GRAFANA_ADMIN_PASSWORD}}"
   require_single_line "Grafana API username" "${auth_user}"
   require_single_line "Grafana API password" "${auth_pass}"
   local -a auth_args=()

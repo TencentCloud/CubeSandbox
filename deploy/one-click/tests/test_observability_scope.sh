@@ -295,4 +295,23 @@ for ctrl_port in ':8089' ':8090' ':13000' ':3010' ':18082' ':19092'; do
   fi
 done
 grep -Fq '"127.0.0.1:9091"' "${compute_out}" || fail "compute node must scrape cube-egress loopback metrics"
+
+# Explicit CUBE_LOGS_ENABLED=0 must suppress log pipelines even when an external
+# endpoint is still present in .one-click.env.
+logs_off_env="${TMP_DIR}/logs-off.env"
+cat > "${logs_off_env}" <<'EOF'
+CUBE_LOGS_OTLP_HTTP_ENDPOINT=http://10.0.0.10:3100/otlp
+EOF
+logs_off_out="${TMP_DIR}/otel-logs-off.yaml"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE="${logs_off_env}" \
+  CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+  CUBE_SYSTEMD_UNIT_DIR="${TMP_DIR}/no-units" \
+  CUBE_OTEL_CONFIG_OUTPUT="${logs_off_out}" \
+  CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:9092/api/v1/otlp \
+  CUBE_LOGS_ENABLED=0 \
+  bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "logs-off render failed"
+if grep -Fq 'otlp_http/logs' "${logs_off_out}" || grep -Fq 'filelog/' "${logs_off_out}"; then
+  fail "CUBE_LOGS_ENABLED=0 must disable log pipelines even with persisted endpoints"
+fi
 echo "OK component metrics follow deploy role and installed units, and component logs are opt-in"

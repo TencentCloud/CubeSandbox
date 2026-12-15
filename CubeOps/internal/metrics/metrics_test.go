@@ -14,10 +14,14 @@ import (
 )
 
 func TestMetricsEndpointExposesCubeOpsSeries(t *testing.T) {
-	SetNodeStatusProvider(func(context.Context) (int, int, int, bool) {
+	refreshNodeStatus(func(context.Context) (int, int, int, bool) {
 		return 3, 1, 2, true
 	})
-	t.Cleanup(func() { SetNodeStatusProvider(nil) })
+	t.Cleanup(func() {
+		nodeMu.Lock()
+		nodeSnapshot = nodeStatusSnapshot{}
+		nodeMu.Unlock()
+	})
 
 	HeartbeatErrorsTotal.Inc()
 	WarehouseJobsTotal.WithLabelValues("succeeded").Inc()

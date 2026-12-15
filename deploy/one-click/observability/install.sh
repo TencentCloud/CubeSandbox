@@ -9,6 +9,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ONE_CLICK_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=common.sh
+source "${SCRIPT_DIR}/common.sh"
 
 OTELCOL_VERSION="0.162.0"
 PROMETHEUS_VERSION="3.13.4"
@@ -111,22 +113,20 @@ resolve_one_click_control_ip() {
 load_one_click_env_defaults
 
 local_prometheus_url() {
-  local addr="${CUBE_PROMETHEUS_LISTEN_ADDRESS:-${CUBE_PROMETHEUS_LISTEN_ADDR:-127.0.0.1:9092}}"
-  local host="${addr%:*}"
-  local port="${addr##*:}"
+  local addr host port
+  addr="$(obs_prometheus_listen_address)"
+  host="${addr%:*}"
+  port="${addr##*:}"
   [[ "${host}" == "0.0.0.0" || -z "${host}" ]] && host="127.0.0.1"
   printf 'http://%s:%s' "${host}" "${port}"
 }
 
 logs_enabled() {
-  case "${CUBE_LOGS_ENABLED:-}" in
-    1|true) return 0 ;;
-    0|false) return 1 ;;
-    "")
-      [[ -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${CUBE_LOGS_ES_ENDPOINT:-}" || -n "${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}" ]]
-      ;;
-    *) die "CUBE_LOGS_ENABLED must be 0 or 1 (got: '${CUBE_LOGS_ENABLED}')" ;;
-  esac
+  obs_logs_enabled
+}
+
+clear_logs_env() {
+  unset CUBE_LOGS_OTLP_HTTP_ENDPOINT CUBE_LOGS_ES_ENDPOINT CUBE_LOGS_ELASTICSEARCH_ENDPOINT
 }
 
 logs_backend() {
@@ -274,7 +274,7 @@ install_all() {
       export CUBE_LOGS_ES_ENDPOINT="${CUBE_LOGS_ES_ENDPOINT:-http://127.0.0.1:9200}"
     fi
   else
-    unset CUBE_LOGS_OTLP_HTTP_ENDPOINT CUBE_LOGS_ES_ENDPOINT CUBE_LOGS_ELASTICSEARCH_ENDPOINT
+    clear_logs_env
   fi
   "${SCRIPT_DIR}/otelcol/install.sh" install
 
@@ -303,7 +303,7 @@ install_cvm() {
       fi
     fi
   else
-    unset CUBE_LOGS_OTLP_HTTP_ENDPOINT CUBE_LOGS_ES_ENDPOINT CUBE_LOGS_ELASTICSEARCH_ENDPOINT
+    clear_logs_env
   fi
 
   "${SCRIPT_DIR}/otelcol/install.sh" "${sub_action}"
@@ -492,7 +492,7 @@ render_configs() {
           export CUBE_LOGS_ES_ENDPOINT="${CUBE_LOGS_ES_ENDPOINT:-http://127.0.0.1:9200}"
         fi
       else
-        unset CUBE_LOGS_OTLP_HTTP_ENDPOINT CUBE_LOGS_ES_ENDPOINT CUBE_LOGS_ELASTICSEARCH_ENDPOINT
+        clear_logs_env
       fi
       CUBE_METRICS_OTLP_HTTP_ENDPOINT="${metrics_otlp}" \
         "${SCRIPT_DIR}/otelcol/install.sh" render
