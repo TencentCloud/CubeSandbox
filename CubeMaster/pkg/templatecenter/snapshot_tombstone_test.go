@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/glebarez/sqlite"
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
@@ -86,6 +88,62 @@ func TestExpireSnapshotRecordKeepsUnexpiredSnapshot(t *testing.T) {
 
 	if err := expireSnapshotRecord(context.Background(), "snap-live", now); err != nil {
 		t.Fatalf("expireSnapshotRecord: %v", err)
+	}
+}
+
+func TestListSnapshotsFiltersBackendBeforePagination(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	oldDB := store.db
+	store.db = db
+	t.Cleanup(func() {
+		store.db = oldDB
+		sqlDB.Close()
+	})
+	require.NoError(t, db.AutoMigrate(&models.SnapshotRecord{}, &models.TemplateReplica{}, &models.SnapshotRuntimeActive{}))
+
+	// Newest first when listed. Interleave other backends and a tombstone
+	// so offsets into the unfiltered records cannot produce the same pages.
+	rows := []models.SnapshotRecord{
+		{SnapshotID: "legacy", Status: StatusReady},
+		{SnapshotID: "shared", Status: StatusReady, Backend: "jfs"},
+		{SnapshotID: "blank", Status: StatusReady, Backend: "  "},
+		{SnapshotID: "gone", Status: StatusDeleted},
+		{SnapshotID: "local", Status: StatusReady, Backend: "XFS"},
+		{SnapshotID: "future", Status: StatusReady, Backend: "unknown"},
+	}
+	require.NoError(t, db.Create(&rows).Error)
+
+	ctx := context.Background()
+	for _, backend := range []string{"xfs", " CubeCow ", "reflink", "cow", "xfscow"} {
+		opts := &ListSnapshotsOptions{Backend: backend, Limit: 2}
+		page, next, err := ListSnapshots(ctx, opts)
+		require.NoError(t, err)
+		require.Len(t, page, 2)
+		require.Equal(t, "local", page[0].SnapshotID)
+		require.Equal(t, "blank", page[1].SnapshotID)
+		require.Equal(t, "2", next)
+
+		opts.NextToken = next
+		page, next, err = ListSnapshots(ctx, opts)
+		require.NoError(t, err)
+		require.Len(t, page, 1)
+		require.Equal(t, "legacy", page[0].SnapshotID)
+		require.Empty(t, page[0].Backend, "filtering must not rewrite the record")
+		require.Empty(t, next)
+	}
+
+	page, _, err := ListSnapshots(ctx, &ListSnapshotsOptions{Backend: " JuiceFS "})
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, "shared", page[0].SnapshotID)
+	for _, backend := range []string{"", "   "} {
+		page, _, err := ListSnapshots(ctx, &ListSnapshotsOptions{Backend: backend})
+		require.NoError(t, err)
+		require.Len(t, page, 5, "an absent filter must preserve unknown backends")
 	}
 }
 

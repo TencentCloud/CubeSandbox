@@ -819,6 +819,9 @@ func snapshotErrorCode(err error) int {
 		return int(errorcode.ErrorCode_Success)
 	}
 	switch {
+	// Classify the filter before inspecting error text, which includes the rejected value.
+	case errors.Is(err, templatecenter.ErrInvalidSnapshotBackendFilter):
+		return int(errorcode.ErrorCode_MasterParamsError)
 	case isSnapshotConflictError(err):
 		return int(errorcode.ErrorCode_Conflict)
 	case errors.Is(err, templatecenter.ErrSnapshotNotFound),

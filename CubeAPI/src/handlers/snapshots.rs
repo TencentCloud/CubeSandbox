@@ -77,6 +77,7 @@ pub async fn create_snapshot(
     params(ListSnapshotsQuery),
     responses(
         (status = 200, description = "List of snapshots", body = [crate::models::SnapshotListItem]),
+        (status = 400, description = "Unsupported snapshot backend filter", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError)
     )
 )]
@@ -101,6 +102,7 @@ pub async fn list_snapshots(
             params.limit,
             params.next_token.as_deref(),
             params.name.as_deref(),
+            params.backend.as_deref(),
         )
         .await?;
 

@@ -7,6 +7,7 @@ package templatecenter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -19,6 +20,9 @@ import (
 var (
 	ErrSnapshotNotFound          = errors.New("snapshot not found")
 	ErrSnapshotOperationNotFound = errors.New("snapshot operation not found")
+	// ErrInvalidSnapshotBackendFilter identifies a bad list filter. CubeAPI
+	// uses its prefix to distinguish it from storage errors with the same code.
+	ErrInvalidSnapshotBackendFilter = errors.New("snapshot_backend_invalid")
 )
 
 type SnapshotInfo struct {
@@ -75,11 +79,14 @@ type ListSnapshotsOptions struct {
 }
 
 func ListSnapshots(ctx context.Context, opts *ListSnapshotsOptions) ([]SnapshotInfo, string, error) {
+	normalized, err := normalizeListSnapshotsOptions(opts)
+	if err != nil {
+		return nil, "", err
+	}
 	rows, err := listSnapshotRecords(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	normalized := normalizeListSnapshotsOptions(opts)
 	filtered := make([]SnapshotInfo, 0, len(rows))
 	for i := range rows {
 		rec := &rows[i]
@@ -311,18 +318,22 @@ func normalizeSnapshotOperationName(operation string) string {
 	}
 }
 
-func normalizeListSnapshotsOptions(opts *ListSnapshotsOptions) ListSnapshotsOptions {
+func normalizeListSnapshotsOptions(opts *ListSnapshotsOptions) (ListSnapshotsOptions, error) {
 	normalized := ListSnapshotsOptions{
 		Limit: 20,
 	}
 	if opts == nil {
-		return normalized
+		return normalized, nil
+	}
+	backend, _, err := constants.OptionalSnapshotBackend(opts.Backend)
+	if err != nil {
+		return normalized, fmt.Errorf("%w: %v", ErrInvalidSnapshotBackendFilter, err)
 	}
 	normalized.SnapshotID = strings.TrimSpace(opts.SnapshotID)
 	normalized.SandboxID = strings.TrimSpace(opts.SandboxID)
 	normalized.Name = strings.TrimSpace(opts.Name)
 	normalized.Status = strings.TrimSpace(opts.Status)
-	normalized.Backend = strings.TrimSpace(opts.Backend)
+	normalized.Backend = backend
 	normalized.NextToken = strings.TrimSpace(opts.NextToken)
 	if opts.Limit > 0 {
 		normalized.Limit = opts.Limit
@@ -330,7 +341,7 @@ func normalizeListSnapshotsOptions(opts *ListSnapshotsOptions) ListSnapshotsOpti
 	if normalized.Limit > 100 {
 		normalized.Limit = 100
 	}
-	return normalized
+	return normalized, nil
 }
 
 func matchesSnapshotRecordListOptions(rec *models.SnapshotRecord, opts ListSnapshotsOptions) bool {
@@ -349,8 +360,13 @@ func matchesSnapshotRecordListOptions(rec *models.SnapshotRecord, opts ListSnaps
 		!strings.EqualFold(strings.TrimSpace(rec.SnapshotID), opts.Name) {
 		return false
 	}
-	if opts.Backend != "" && !strings.EqualFold(strings.TrimSpace(rec.Backend), opts.Backend) {
-		return false
+	if opts.Backend != "" {
+		// Unlike an omitted filter, an empty legacy row means xfs. Compare
+		// canonical names without changing the stored or returned backend.
+		backend, err := constants.NormalizeSnapshotBackend(rec.Backend)
+		if err != nil || backend != opts.Backend {
+			return false
+		}
 	}
 	if opts.Status != "" {
 		return strings.EqualFold(strings.TrimSpace(rec.Status), opts.Status)

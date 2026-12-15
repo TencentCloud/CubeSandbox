@@ -353,7 +353,7 @@ uses these as its primary data path.
 - `GET /api/v1/sdk/v2/sandboxes/{id}/logs` — Sandbox logs (v2 format)
 
 **Snapshots**
-- `GET /api/v1/sdk/snapshots` — List snapshots
+- `GET /api/v1/sdk/snapshots` — Filter snapshots by `backend` before paging (blank: all; unknown: HTTP 400). Keep the same filter when passing `X-Next-Token` as `next_token`.
 - `GET /api/v1/sdk/snapshots/{id}` — Get snapshot detail
 - `DELETE /api/v1/sdk/snapshots/{id}` — Delete snapshot (409 while templates reference it)
 - `POST /api/v1/sdk/sandboxes/{id}/snapshots` — Create snapshot
