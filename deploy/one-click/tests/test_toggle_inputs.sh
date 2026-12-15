@@ -50,6 +50,8 @@ reset_toggle_vars() {
     CUBE_PVM_ENABLE \
     OTEL_EXPORTER_OTLP_ENDPOINT \
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
+    OTEL_TRACES_SAMPLER \
+    OTEL_TRACES_SAMPLER_ARG \
     CUBE_API_ALLOW_GET_HOST_PORT \
     CUBE_PROXY_OTEL_ENDPOINT \
     CUBE_PROXY_OTEL_SERVICE_NAME \
@@ -81,6 +83,8 @@ run_toggle_roundtrip() {
   CUBE_PVM_ENABLE="${MERGED_PVM:-}"
   OTEL_EXPORTER_OTLP_ENDPOINT="${MERGED_OTEL:-}"
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${MERGED_TRACES_OTEL:-}"
+  OTEL_TRACES_SAMPLER="${MERGED_TRACES_SAMPLER:-}"
+  OTEL_TRACES_SAMPLER_ARG="${MERGED_TRACES_SAMPLER_ARG:-}"
   CUBE_API_ALLOW_GET_HOST_PORT="${MERGED_ALLOW_GET_HOST_PORT:-}"
   CUBE_PROXY_OTEL_ENDPOINT="${MERGED_PROXY_OTEL:-}"
   CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false
@@ -99,6 +103,8 @@ test_toggle_keys_registry() {
     CUBE_PVM_ENABLE \
     OTEL_EXPORTER_OTLP_ENDPOINT \
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
+    OTEL_TRACES_SAMPLER \
+    OTEL_TRACES_SAMPLER_ARG \
     CUBE_API_ALLOW_GET_HOST_PORT \
     CUBE_PROXY_OTEL_ENDPOINT \
     CUBE_PROXY_OTEL_SERVICE_NAME \
@@ -443,6 +449,33 @@ test_traces_endpoint_dotenv_value_wins() {
     || fail "traces endpoint in .env must win over the merged value"
 }
 
+test_traces_sampler_dotenv_value_and_clear() {
+  local dotenv="${TMP_DIR}/traces-sampler.env"
+  cat > "${dotenv}" <<'EOF'
+OTEL_TRACES_SAMPLER=parentbased_traceidratio
+OTEL_TRACES_SAMPLER_ARG=0.1
+EOF
+  reset_toggle_vars
+  MERGED_TRACES_SAMPLER="always_on"
+  MERGED_TRACES_SAMPLER_ARG="1.0"
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${OTEL_TRACES_SAMPLER}" == "parentbased_traceidratio" ]] \
+    || fail "traces sampler in .env must win over the merged value"
+  [[ "${OTEL_TRACES_SAMPLER_ARG}" == "0.1" ]] \
+    || fail "traces sampler arg in .env must win over the merged value"
+
+  cat > "${dotenv}" <<'EOF'
+OTEL_TRACES_SAMPLER=
+OTEL_TRACES_SAMPLER_ARG=
+EOF
+  reset_toggle_vars
+  MERGED_TRACES_SAMPLER="parentbased_traceidratio"
+  MERGED_TRACES_SAMPLER_ARG="0.1"
+  run_toggle_roundtrip "${dotenv}"
+  [[ -z "${OTEL_TRACES_SAMPLER}" && -z "${OTEL_TRACES_SAMPLER_ARG}" ]] \
+    || fail "empty traces sampler keys must clear merged values on upgrade"
+}
+
 
 
 # Host-port endpoint lookup is a security-motivated switch: writing the
@@ -567,6 +600,7 @@ test_otel_endpoint_quoted_dotenv_is_unquoted
 test_otel_endpoint_quoted_variable_expansion
 test_traces_endpoint_can_be_cleared_on_upgrade
 test_traces_endpoint_dotenv_value_wins
+test_traces_sampler_dotenv_value_and_clear
 
 test_ops_ratio_process_env_beats_merged_zero() {
   local dotenv="${TMP_DIR}/ops-ratio-empty.env"

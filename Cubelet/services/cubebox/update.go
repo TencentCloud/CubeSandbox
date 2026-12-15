@@ -37,7 +37,6 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 	}
 	action := req.GetAnnotations()[constants.MasterAnnotationsUpdateAction]
-	ctx = telemetry.ExtractGRPC(ctx)
 	if action == constants.UpdateActionPause {
 		var span telemetry.Span
 		ctx, span = telemetry.StartGRPC(ctx, telemetry.SpanPause,

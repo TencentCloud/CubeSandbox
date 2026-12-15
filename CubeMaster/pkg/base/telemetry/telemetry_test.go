@@ -305,7 +305,7 @@ func TestInjectGRPCWritesTraceparentForDownstream(t *testing.T) {
 		t.Fatal("InjectGRPC wrote no traceparent")
 	}
 
-	childCtx := otel.GetTextMapPropagator().Extract(context.Background(), mdCarrier(md))
+	childCtx := ExtractGRPC(metadata.NewIncomingContext(context.Background(), md))
 	_, child := Start(childCtx, SpanRegisterRef)
 	child.End()
 

@@ -17,11 +17,23 @@ use opentelemetry::{
 };
 use opentelemetry_http::{HeaderExtractor, HeaderInjector};
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
-use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider, Resource};
+use opentelemetry_sdk::{
+    propagation::TraceContextPropagator,
+    trace::{BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracerProvider},
+    Resource,
+};
+use std::time::Duration;
 
 const ENV_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 const ENV_TRACES_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
 const ENV_SERVICE_NAME: &str = "OTEL_SERVICE_NAME";
+const ENV_TRACES_SAMPLER: &str = "OTEL_TRACES_SAMPLER";
+const ENV_TRACES_SAMPLER_ARG: &str = "OTEL_TRACES_SAMPLER_ARG";
+
+const DEFAULT_MAX_QUEUE_SIZE: usize = 2048;
+const DEFAULT_MAX_EXPORT_BATCH_SIZE: usize = 512;
+const DEFAULT_BATCH_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DEFAULT_SERVICE_NAME: &str = "cube-api";
 
@@ -109,6 +121,32 @@ fn select_endpoint<'a>(traces: &'a str, generic: &'a str) -> Option<&'a str> {
         .or_else(|| (!generic.is_empty()).then_some(generic))
 }
 
+fn parse_sampler(name: &str, arg: &str) -> Sampler {
+    let ratio = arg
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (0.0..=1.0).contains(v))
+        .unwrap_or(1.0);
+    match name.trim().to_ascii_lowercase().as_str() {
+        "always_on" => Sampler::AlwaysOn,
+        "always_off" => Sampler::AlwaysOff,
+        "traceidratio" => Sampler::TraceIdRatioBased(ratio),
+        "parentbased_always_off" => Sampler::ParentBased(Box::new(Sampler::AlwaysOff)),
+        "parentbased_traceidratio" => {
+            Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(ratio)))
+        }
+        "" | "parentbased_always_on" => Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
+        _ => Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
+    }
+}
+
+fn sampler_from_env() -> Sampler {
+    let name = std::env::var(ENV_TRACES_SAMPLER).unwrap_or_default();
+    let arg = std::env::var(ENV_TRACES_SAMPLER_ARG).unwrap_or_default();
+    parse_sampler(&name, &arg)
+}
+
 fn build_provider(
     endpoint: &str,
     service: &str,
@@ -116,16 +154,37 @@ fn build_provider(
     let exporter = SpanExporter::builder()
         .with_tonic()
         .with_endpoint(endpoint)
+        .with_timeout(DEFAULT_EXPORT_TIMEOUT)
         .build()?;
 
+    let batch_config = BatchConfigBuilder::default()
+        .with_max_queue_size(DEFAULT_MAX_QUEUE_SIZE)
+        .with_max_export_batch_size(DEFAULT_MAX_EXPORT_BATCH_SIZE)
+        .with_scheduled_delay(DEFAULT_BATCH_TIMEOUT)
+        .build();
+    let batch_processor = BatchSpanProcessor::builder(exporter)
+        .with_batch_config(batch_config)
+        .build();
+
     Ok(SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
+        .with_sampler(sampler_from_env())
+        .with_span_processor(batch_processor)
         .with_resource(
             Resource::builder()
                 .with_service_name(service.to_string())
                 .build(),
         )
         .build())
+}
+
+/// Returns `(trace_id, span_id)` for the active OpenTelemetry span in the
+/// current task context, or `None` when no valid span is active.
+pub fn current_trace_context() -> Option<(String, String)> {
+    let cx = Context::current();
+    let span = cx.span();
+    let sc = span.span_context();
+    sc.is_valid()
+        .then(|| (sc.trace_id().to_string(), sc.span_id().to_string()))
 }
 
 struct RequestSpanGuard(Context);
@@ -522,6 +581,69 @@ mod tests {
             finished.iter().filter(|s| s.name == CREATE_SPAN).count(),
             created.len() + 1,
             "dropping a pending request must export its entry span"
+        );
+    }
+
+    #[test]
+    fn parse_sampler_handles_standard_and_invalid_values() {
+        assert_eq!(
+            format!("{:?}", parse_sampler("", "")),
+            "ParentBased(AlwaysOn)"
+        );
+        assert_eq!(format!("{:?}", parse_sampler("always_on", "")), "AlwaysOn");
+        assert_eq!(
+            format!("{:?}", parse_sampler("always_off", "")),
+            "AlwaysOff"
+        );
+        assert_eq!(
+            format!("{:?}", parse_sampler("traceidratio", "0.25")),
+            "TraceIdRatioBased(0.25)"
+        );
+        assert_eq!(
+            format!("{:?}", parse_sampler("parentbased_traceidratio", "0.1")),
+            "ParentBased(TraceIdRatioBased(0.1))"
+        );
+        // Invalid ratio or unknown sampler safely falls back.
+        assert_eq!(
+            format!("{:?}", parse_sampler("traceidratio", "invalid")),
+            "TraceIdRatioBased(1.0)"
+        );
+        assert_eq!(
+            format!("{:?}", parse_sampler("unknown", "0.5")),
+            "ParentBased(AlwaysOn)"
+        );
+    }
+
+    #[tokio::test]
+    async fn log_event_inherits_active_trace_and_span_ids() {
+        use crate::logging::{LogEvent, LogLevel};
+        use opentelemetry::trace::Span as _;
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .build();
+        let tracer = opentelemetry::trace::TracerProvider::tracer(&provider, "test");
+
+        let untraced = LogEvent::new(LogLevel::Info, "test.untraced");
+        assert!(!untraced.fields.contains_key("trace_id"));
+        assert!(!untraced.fields.contains_key("span_id"));
+
+        let span = tracer.start("test.op");
+        let expected_trace_id = span.span_context().trace_id().to_string();
+        let expected_span_id = span.span_context().span_id().to_string();
+        let cx = Context::current_with_span(span);
+
+        let traced = async { LogEvent::new(LogLevel::Info, "test.traced") }
+            .with_context(cx)
+            .await;
+        assert_eq!(
+            traced.fields.get("trace_id").and_then(|v| v.as_str()),
+            Some(expected_trace_id.as_str())
+        );
+        assert_eq!(
+            traced.fields.get("span_id").and_then(|v| v.as_str()),
+            Some(expected_span_id.as_str())
         );
     }
 }

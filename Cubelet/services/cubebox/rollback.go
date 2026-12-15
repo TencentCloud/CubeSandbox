@@ -80,7 +80,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	ctx, rt := startRollbackTrace(ctx, req, rsp)
 	// Registered first so it runs last: closes the active stage and the root,
 	// marking both failed on a panic and re-raising the original value.
-	defer endRollbackTrace(&rt.stage, rt.root, rt.rsp)
+	defer rt.finish()
 
 	if err := validateRollbackSandboxRequest(req); err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
@@ -93,11 +93,11 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		return rsp, nil
 	}
 
-	rt.startLock()
+	rt.startLock(ctx)
 	unlock := s.sandboxLifecycleLocks.Lock(req.GetSandboxID())
 	defer unlock()
 	defer s.holdProbes(req.GetSandboxID())()
-	prepareCtx := rt.startPrepare()
+	prepareCtx := rt.startPrepare(ctx)
 
 	stepLog := log.G(ctx).WithFields(CubeLog.Fields{
 		"step":       "rollbackSandbox",
@@ -194,7 +194,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		return rsp, nil
 	}
 
-	restoreCtx := rt.startRestore(backend)
+	restoreCtx := rt.startRestore(ctx, backend)
 
 	rollbackTime := time.Now().UTC()
 	var rollbackTask containerd.Task
@@ -234,7 +234,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	cleanupNewRootfs = false
 	restored = true
 
-	finalizeCtx := rt.startFinalize()
+	finalizeCtx := rt.startFinalize(ctx)
 
 	// Scrub any "terminated" markers a concurrent path may have stamped
 	// onto the in-memory Status while shim's delete_vm + resume_vm_with_config

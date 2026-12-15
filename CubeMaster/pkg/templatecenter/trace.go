@@ -171,7 +171,14 @@ func (s *snapshotStage) end(err error) {
 
 // finish must be deferred directly so recover() observes an in-flight panic.
 func (s *snapshotStage) finish(errp *error) {
-	endSnapshotStageSpan(s.span, derefErr(errp), recover())
+	r := recover()
+	if s == nil {
+		if r != nil {
+			panic(r)
+		}
+		return
+	}
+	endSnapshotStageSpan(s.span, derefErr(errp), r)
 }
 
 func (s *snapshotStage) contextFor(ctx context.Context) context.Context {

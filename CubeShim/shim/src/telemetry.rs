@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::time::Duration;
 
 use opentelemetry::global::BoxedSpan;
 use opentelemetry::propagation::{Extractor, Injector};
@@ -13,10 +14,19 @@ use opentelemetry::{
     Context, KeyValue,
 };
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
-use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider, Resource};
+use opentelemetry_sdk::{
+    propagation::TraceContextPropagator,
+    trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider},
+    Resource,
+};
 
 const ENV_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 const ENV_TRACES_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
+
+const DEFAULT_MAX_QUEUE_SIZE: usize = 2048;
+const DEFAULT_MAX_EXPORT_BATCH_SIZE: usize = 512;
+const DEFAULT_BATCH_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 // The shim inherits Cubelet's environment, which may name the service "cubelet".
 const SERVICE_NAME: &str = "cube-shim";
@@ -107,10 +117,20 @@ fn build_provider(
     let exporter = SpanExporter::builder()
         .with_tonic()
         .with_endpoint(endpoint)
+        .with_timeout(DEFAULT_EXPORT_TIMEOUT)
         .build()?;
 
+    let batch_config = BatchConfigBuilder::default()
+        .with_max_queue_size(DEFAULT_MAX_QUEUE_SIZE)
+        .with_max_export_batch_size(DEFAULT_MAX_EXPORT_BATCH_SIZE)
+        .with_scheduled_delay(DEFAULT_BATCH_TIMEOUT)
+        .build();
+    let batch_processor = BatchSpanProcessor::builder(exporter)
+        .with_batch_config(batch_config)
+        .build();
+
     Ok(SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
+        .with_span_processor(batch_processor)
         .with_resource(resource())
         .build())
 }

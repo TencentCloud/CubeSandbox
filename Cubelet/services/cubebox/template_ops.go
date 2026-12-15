@@ -93,10 +93,10 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 	stepLog = stepLog.WithFields(CubeLog.Fields{"backend": backend})
 	ct.setBackend(backend)
 
-	ct.startLock()
+	ct.startLock(ctx)
 	unlock := s.sandboxLifecycleLocks.Lock(rsp.SandboxID)
 	defer unlock()
-	prepareCtx := ct.startPrepare()
+	prepareCtx := ct.startPrepare(ctx)
 
 	cb, err := s.cubeboxMgr.cubeboxManger.Get(prepareCtx, rsp.SandboxID)
 	if err != nil {
@@ -438,7 +438,7 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		return rsp, nil
 	}
 	rsp.RootfsCapture = capture.String()
-	publishPhaseCtx := ct.startPublish()
+	publishPhaseCtx := ct.startPublish(ctx)
 	markPublishIncomplete := ct.markPublishIncomplete
 	// Finalize snapshot volumes before returning. Cubestor keeps the captured
 	// memory device attached for warm local snapshot starts, and only pushes

@@ -11,8 +11,27 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+// ContextFieldExtractor returns extra structured log fields derived from ctx
+// (for example trace_id / span_id). Registered extractors must be safe for
+// concurrent use and return nil when no fields apply.
+type ContextFieldExtractor func(ctx context.Context) Fields
+
+type contextExtractorHolder struct {
+	fn ContextFieldExtractor
+}
+
+var contextFieldExtractor atomic.Value
+
+// SetContextFieldExtractor registers a process-wide extractor invoked by
+// Entry.WithContext to attach additional context-scoped fields without adding
+// tracing SDK dependencies to CubeLog. Passing nil clears the extractor.
+func SetContextFieldExtractor(fn ContextFieldExtractor) {
+	contextFieldExtractor.Store(contextExtractorHolder{fn: fn})
+}
 
 type Entry struct {
 	ctx    context.Context
@@ -112,6 +131,11 @@ func (entry *Entry) WithContext(ctx context.Context) *Entry {
 	}
 	for k, v := range builtinTag {
 		data[k] = v
+	}
+	if holder, ok := contextFieldExtractor.Load().(contextExtractorHolder); ok && holder.fn != nil && ctx != nil {
+		for k, v := range holder.fn(ctx) {
+			data[k] = v
+		}
 	}
 
 	return &Entry{ctx: ctx, logger: entry.logger, data: data, err: entry.err}

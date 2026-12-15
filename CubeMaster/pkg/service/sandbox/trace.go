@@ -78,16 +78,17 @@ func startUpdateStages(ctx context.Context, action string, attrs ...attribute.Ke
 	case "resume":
 		s.prepare, s.runtime, s.finalize = telemetry.SpanSandboxResumePrepare,
 			telemetry.SpanSandboxResumeRuntime, telemetry.SpanSandboxResumeFinalize
+	default:
+		return nil, ctx
 	}
 	return s, s.enter(ctx, s.prepare, attrs...)
 }
 
 func startUpdateTrace(ctx context.Context, req *types.UpdateRequest) (*updateStages, context.Context) {
-	stages, sctx := startUpdateStages(ctx, req.Action,
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrAction, req.Action))
+	return startUpdateStages(ctx, req.Action,
 		attribute.String(telemetry.AttrSandboxID, req.SandboxID),
 		attribute.String(telemetry.AttrRequestID, req.RequestID))
-	trace.SpanFromContext(stages.root).SetAttributes(attribute.String(telemetry.AttrAction, req.Action))
-	return stages, sctx
 }
 
 // finish must be deferred directly so recover() observes an in-flight panic.

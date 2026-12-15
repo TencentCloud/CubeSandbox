@@ -8,10 +8,6 @@ import (
 	"context"
 	"errors"
 
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
-
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
@@ -20,7 +16,7 @@ type pauseTrace struct {
 	rootCtx   context.Context
 	sandboxID string
 	rsp       *cubebox.UpdateCubeSandboxResponse
-	stageSpan trace.Span
+	stageSpan *telemetry.Span
 	stageCtx  context.Context
 }
 
@@ -32,15 +28,14 @@ func (t *pauseTrace) endStage(code int) {
 	if t.stageSpan == nil {
 		return
 	}
-	telemetry.EndWithCode(t.stageSpan, code)
+	t.stageSpan.EndCode(code)
 	t.stageSpan = nil
 }
 
 func (t *pauseTrace) startStage(name string) context.Context {
 	t.endStage(int(t.rsp.GetRet().GetRetCode()))
-	c, active := telemetry.StartIfTraced(t.rootCtx, name,
-		trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, t.sandboxID)))
-	t.stageSpan = active
+	c, active := telemetry.StartSpanIfTraced(t.rootCtx, name, telemetry.Str(telemetry.AttrSandboxID, t.sandboxID))
+	t.stageSpan = &active
 	t.stageCtx = c
 	return c
 }
@@ -49,7 +44,7 @@ func (t *pauseTrace) startStage(name string) context.Context {
 func (t *pauseTrace) finish() {
 	if r := recover(); r != nil {
 		if t.stageSpan != nil {
-			telemetry.End(t.stageSpan, errors.New("pause panicked"))
+			t.stageSpan.End(errors.New("pause panicked"))
 			t.stageSpan = nil
 		}
 		panic(r)
@@ -77,39 +72,21 @@ func (t *pauseTrace) detach(base context.Context) context.Context {
 	return telemetry.DetachTrace(base, t.stageCtx)
 }
 
-// endRollbackTrace must be deferred directly so recover() observes an in-flight panic.
-func endRollbackTrace(stage *trace.Span, root trace.Span, rsp *cubebox.RollbackSandboxResponse) {
-	code := int(rsp.GetRet().GetRetCode())
-	if r := recover(); r != nil {
-		panicked := errors.New("rollback panicked")
-		telemetry.End(*stage, panicked)
-		telemetry.End(root, panicked)
-		panic(r)
-	}
-	telemetry.EndWithCode(*stage, code)
-	telemetry.EndWithCode(root, code)
-}
-
 type rollbackTrace struct {
-	ctx        context.Context
 	sandboxID  string
 	snapshotID string
 	rsp        *cubebox.RollbackSandboxResponse
-	root       trace.Span
-	stage      trace.Span
+	root       telemetry.Span
+	stage      *telemetry.Span
 }
 
 func startRollbackTrace(ctx context.Context, req *cubebox.RollbackSandboxRequest, rsp *cubebox.RollbackSandboxResponse) (context.Context, *rollbackTrace) {
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, root := telemetry.Start(ctx, telemetry.SpanRollback,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-			attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
-			attribute.String(telemetry.AttrSnapshotID, req.GetSnapshotID()),
-		))
+	ctx, root := telemetry.StartGRPC(ctx, telemetry.SpanRollback,
+		telemetry.Str(telemetry.AttrRequestID, req.GetRequestID()),
+		telemetry.Str(telemetry.AttrSandboxID, req.GetSandboxID()),
+		telemetry.Str(telemetry.AttrSnapshotID, req.GetSnapshotID()),
+	)
 	return ctx, &rollbackTrace{
-		ctx:        ctx,
 		sandboxID:  req.GetSandboxID(),
 		snapshotID: req.GetSnapshotID(),
 		rsp:        rsp,
@@ -117,83 +94,97 @@ func startRollbackTrace(ctx context.Context, req *cubebox.RollbackSandboxRequest
 	}
 }
 
-func (t *rollbackTrace) startStage(name string, attrs ...attribute.KeyValue) context.Context {
+// finish must be deferred directly so recover() observes an in-flight panic.
+func (t *rollbackTrace) finish() {
+	code := int(t.rsp.GetRet().GetRetCode())
+	if r := recover(); r != nil {
+		panicked := errors.New("rollback panicked")
+		if t.stage != nil {
+			t.stage.End(panicked)
+			t.stage = nil
+		}
+		t.root.End(panicked)
+		panic(r)
+	}
 	if t.stage != nil {
-		telemetry.EndWithCode(t.stage, int(t.rsp.GetRet().GetRetCode()))
+		t.stage.EndCode(code)
 		t.stage = nil
 	}
-	stageCtx, active := telemetry.StartIfTraced(t.ctx, name, trace.WithAttributes(attrs...))
-	t.stage = active
+	t.root.EndCode(code)
+}
+
+func (t *rollbackTrace) startStage(ctx context.Context, name string, attrs ...telemetry.Attr) context.Context {
+	if t.stage != nil {
+		t.stage.EndCode(int(t.rsp.GetRet().GetRetCode()))
+		t.stage = nil
+	}
+	stageCtx, active := telemetry.StartSpanIfTraced(ctx, name, attrs...)
+	t.stage = &active
 	return stageCtx
 }
 
-func (t *rollbackTrace) startLock() {
-	t.startStage(telemetry.SpanRollbackLock,
-		attribute.String(telemetry.AttrSandboxID, t.sandboxID))
+func (t *rollbackTrace) startLock(ctx context.Context) {
+	t.startStage(ctx, telemetry.SpanRollbackLock,
+		telemetry.Str(telemetry.AttrSandboxID, t.sandboxID))
 }
 
-func (t *rollbackTrace) startPrepare() context.Context {
-	return t.startStage(telemetry.SpanRollbackPrepare,
-		attribute.String(telemetry.AttrSandboxID, t.sandboxID),
-		attribute.String(telemetry.AttrSnapshotID, t.snapshotID),
+func (t *rollbackTrace) startPrepare(ctx context.Context) context.Context {
+	return t.startStage(ctx, telemetry.SpanRollbackPrepare,
+		telemetry.Str(telemetry.AttrSandboxID, t.sandboxID),
+		telemetry.Str(telemetry.AttrSnapshotID, t.snapshotID),
 	)
 }
 
 func (t *rollbackTrace) setBackend(backend string) {
 	if t.stage != nil {
-		t.stage.SetAttributes(attribute.String(telemetry.AttrBackend, backend))
+		t.stage.SetAttrs(telemetry.Str(telemetry.AttrBackend, backend))
 	}
 }
 
-func (t *rollbackTrace) startRestore(backend string) context.Context {
-	return t.startStage(telemetry.SpanRollbackRestore,
-		attribute.String(telemetry.AttrSandboxID, t.sandboxID),
-		attribute.String(telemetry.AttrSnapshotID, t.snapshotID),
-		attribute.String(telemetry.AttrBackend, backend),
+func (t *rollbackTrace) startRestore(ctx context.Context, backend string) context.Context {
+	return t.startStage(ctx, telemetry.SpanRollbackRestore,
+		telemetry.Str(telemetry.AttrSandboxID, t.sandboxID),
+		telemetry.Str(telemetry.AttrSnapshotID, t.snapshotID),
+		telemetry.Str(telemetry.AttrBackend, backend),
 	)
 }
 
-func (t *rollbackTrace) startFinalize() context.Context {
-	return t.startStage(telemetry.SpanRollbackFinalize,
-		attribute.String(telemetry.AttrSandboxID, t.sandboxID),
-		attribute.String(telemetry.AttrSnapshotID, t.snapshotID),
+func (t *rollbackTrace) startFinalize(ctx context.Context) context.Context {
+	return t.startStage(ctx, telemetry.SpanRollbackFinalize,
+		telemetry.Str(telemetry.AttrSandboxID, t.sandboxID),
+		telemetry.Str(telemetry.AttrSnapshotID, t.snapshotID),
 	)
 }
 
 // endCommitPhase must be deferred directly so recover() observes an in-flight panic.
 // Re-panic after marking the phase so the existing recovery handles the response.
-func endCommitPhase(span trace.Span, errp *error) {
+func endCommitPhase(span telemetry.Span, errp *error) {
 	if r := recover(); r != nil {
-		telemetry.End(span, errors.New("commit phase panicked"))
+		span.End(errors.New("commit phase panicked"))
 		panic(r)
 	}
 	var err error
 	if errp != nil {
 		err = *errp
 	}
-	telemetry.End(span, err)
+	span.End(err)
 }
 
 type commitTrace struct {
-	ctx        context.Context
 	sandboxID  string
 	templateID string
 	rsp        *cubebox.CommitSandboxResponse
-	root       trace.Span
-	phase      trace.Span
+	root       telemetry.Span
+	phase      *telemetry.Span
 }
 
 func startCommitTrace(ctx context.Context, req *cubebox.CommitSandboxRequest, rsp *cubebox.CommitSandboxResponse) (context.Context, *commitTrace) {
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, root := telemetry.Start(ctx, telemetry.SpanTemplateCommit,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-			attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
-			attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),
-		))
+	ctx, root := telemetry.StartGRPC(ctx, telemetry.SpanTemplateCommit,
+		telemetry.Str(telemetry.AttrRequestID, req.GetRequestID()),
+		telemetry.Str(telemetry.AttrSandboxID, req.GetSandboxID()),
+		telemetry.Str(telemetry.AttrTemplateID, rsp.TemplateID),
+	)
 	return ctx, &commitTrace{
-		ctx:        ctx,
 		sandboxID:  rsp.SandboxID,
 		templateID: rsp.TemplateID,
 		rsp:        rsp,
@@ -202,61 +193,61 @@ func startCommitTrace(ctx context.Context, req *cubebox.CommitSandboxRequest, rs
 }
 
 func (t *commitTrace) finish() {
-	telemetry.EndWithCode(t.root, int(t.rsp.GetRet().GetRetCode()))
+	t.root.EndCode(int(t.rsp.GetRet().GetRetCode()))
 }
 
 func (t *commitTrace) endPhase() {
 	if t.phase != nil {
-		telemetry.EndWithCode(t.phase, int(t.rsp.GetRet().GetRetCode()))
+		t.phase.EndCode(int(t.rsp.GetRet().GetRetCode()))
 		t.phase = nil
 	}
 }
 
-func (t *commitTrace) startPhase(name string, attrs ...attribute.KeyValue) context.Context {
+func (t *commitTrace) startPhase(ctx context.Context, name string, attrs ...telemetry.Attr) context.Context {
 	t.endPhase()
-	phaseCtx, active := telemetry.StartIfTraced(t.ctx, name, trace.WithAttributes(attrs...))
-	t.phase = active
+	phaseCtx, active := telemetry.StartSpanIfTraced(ctx, name, attrs...)
+	t.phase = &active
 	return phaseCtx
 }
 
 func (t *commitTrace) setBackend(backend string) {
-	t.root.SetAttributes(attribute.String(telemetry.AttrBackend, backend))
+	t.root.SetAttrs(telemetry.Str(telemetry.AttrBackend, backend))
 }
 
 func (t *commitTrace) setSnapshotType(snapshotType string) {
-	t.root.SetAttributes(attribute.String(telemetry.AttrSnapshotType, snapshotType))
+	t.root.SetAttrs(telemetry.Str(telemetry.AttrSnapshotType, snapshotType))
 }
 
-func (t *commitTrace) startLock() {
-	t.startPhase(telemetry.SpanTemplateCommitLock,
-		attribute.String(telemetry.AttrSandboxID, t.sandboxID))
+func (t *commitTrace) startLock(ctx context.Context) {
+	t.startPhase(ctx, telemetry.SpanTemplateCommitLock,
+		telemetry.Str(telemetry.AttrSandboxID, t.sandboxID))
 }
 
-func (t *commitTrace) startPrepare() context.Context {
-	return t.startPhase(telemetry.SpanTemplateCommitPrepare,
-		attribute.String(telemetry.AttrSandboxID, t.sandboxID),
-		attribute.String(telemetry.AttrTemplateID, t.templateID),
+func (t *commitTrace) startPrepare(ctx context.Context) context.Context {
+	return t.startPhase(ctx, telemetry.SpanTemplateCommitPrepare,
+		telemetry.Str(telemetry.AttrSandboxID, t.sandboxID),
+		telemetry.Str(telemetry.AttrTemplateID, t.templateID),
 	)
 }
 
-func (t *commitTrace) startPublish() context.Context {
-	return t.startPhase(telemetry.SpanTemplateCommitPublish,
-		attribute.String(telemetry.AttrSandboxID, t.sandboxID),
-		attribute.String(telemetry.AttrTemplateID, t.templateID),
+func (t *commitTrace) startPublish(ctx context.Context) context.Context {
+	return t.startPhase(ctx, telemetry.SpanTemplateCommitPublish,
+		telemetry.Str(telemetry.AttrSandboxID, t.sandboxID),
+		telemetry.Str(telemetry.AttrTemplateID, t.templateID),
 	)
 }
 
 func (t *commitTrace) markPublishIncomplete() {
 	if t.phase != nil {
-		t.phase.SetStatus(codes.Error, "publish incomplete")
+		t.phase.SetError("publish incomplete")
 	}
 }
 
-func (t *commitTrace) startSubPhase(ctx context.Context, name string, extra ...attribute.KeyValue) (context.Context, trace.Span) {
-	attrs := []attribute.KeyValue{
-		attribute.String(telemetry.AttrSandboxID, t.sandboxID),
-		attribute.String(telemetry.AttrTemplateID, t.templateID),
+func (t *commitTrace) startSubPhase(ctx context.Context, name string, extra ...telemetry.Attr) (context.Context, telemetry.Span) {
+	attrs := []telemetry.Attr{
+		telemetry.Str(telemetry.AttrSandboxID, t.sandboxID),
+		telemetry.Str(telemetry.AttrTemplateID, t.templateID),
 	}
 	attrs = append(attrs, extra...)
-	return telemetry.StartIfTraced(ctx, name, trace.WithAttributes(attrs...))
+	return telemetry.StartSpanIfTraced(ctx, name, attrs...)
 }
