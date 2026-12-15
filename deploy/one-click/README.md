@@ -363,17 +363,21 @@ Upgrades from v0.8 keep Cubestor disabled. To enable it afterward, run on the co
 sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
 
-### CubeS3lvol removal
+<details>
+<summary>Upgrading from v0.9.x with the removed CubeS3lvol backend</summary>
 
-CubeS3lvol (`ONE_CLICK_ENABLE_S3LVOL=1`, `backend=s3`) was removed in v1.0.0.
-Setting `ONE_CLICK_ENABLE_S3LVOL=1` now fails fast. On upgrade, one-click
-refuses to continue while host residue (the old service, `/data/cubelet/s3.cfg`,
-`/data/cubelet/rcow/wal_bdev.img`, `/data/cubelet/storage/s3`) or database rows
-with `backend='s3'` remain. Run the upgrade interactively and confirm, or set
-`ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`; the old service and logrotate policy are
-then removed, while local WAL/config/storage and the `cube-s3lvol` bucket are
-kept for manual cleanup. Use `ONE_CLICK_ENABLE_JFS=1` (`backend=jfs`) or
-`ONE_CLICK_ENABLE_CUBESTOR=1` (`backend=cubestor`) for cross-node workloads.
+`CubeS3lvol` (`ONE_CLICK_ENABLE_S3LVOL=1`, `backend=s3`) was removed in v1.0.0. Existing `s3` templates, snapshots, and paused sandboxes cannot be restored or migrated in place — delete them and recreate on `cubestor` (`ONE_CLICK_ENABLE_CUBESTOR=1`) or `jfs` (`ONE_CLICK_ENABLE_JFS=1`).
+
+If an upgrade stops because old `s3` services, files, or database records are still present, confirm interactively by typing `yes` or re-run with `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`. The installer removes the old service and logrotate rule automatically; remove the leftover data files and bucket manually once you no longer need them:
+
+```bash
+sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
+sudo rm -rf /data/cubelet/storage/s3
+mc rb --force <ALIAS>/cube-s3lvol     # MinIO client
+aws s3 rb s3://cube-s3lvol --force    # or AWS CLI
+```
+
+</details>
 
 ### Digital Assistant Environment Variables
 

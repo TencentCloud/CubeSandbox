@@ -370,34 +370,6 @@ offset and leave leading holes). The path is configured via `log-file` in
 when `ONE_CLICK_ENABLE_CUBESTOR=1`, and any manual change to `log-file` must be
 mirrored in the logrotate policy.
 
-### Forcing an initial rotation
-
-An oversized log can be rotated without waiting for the next hourly timer run.
-Stop the shared timer, wait for an in-progress rotation to finish, then force
-the installed policy:
-
-```bash
-sudo systemctl stop cube-sandbox-logrotate.timer
-while sudo systemctl is-active --quiet cube-sandbox-logrotate.service; do
-    sleep 1
-done
-sudo install -d -m 0755 /var/lib/cube-sandbox-logrotate
-sudo /usr/sbin/logrotate --force \
-    --state /var/lib/cube-sandbox-logrotate/status \
-    /etc/cube-sandbox/logrotate.d/cubesandbox
-```
-
-If `ONE_CLICK_LOGROTATE_BIN` selected another executable, use the path shown by
-`systemctl cat cube-sandbox-logrotate.service` instead of `/usr/sbin/logrotate`.
-Check the command's exit status and the new `.1` archive next to the source log,
-then restart the timer:
-
-```bash
-sudo systemctl start cube-sandbox-logrotate.timer
-sudo systemctl list-timers cube-sandbox-logrotate.timer
-sudo journalctl -u cube-sandbox-logrotate.service -n 30
-```
-
 ### `journalctl` startup logs
 
 journalctl captures **stdout/stderr from when systemd starts the process until it stabilizes (or exits)**, useful for:

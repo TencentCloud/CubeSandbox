@@ -24,7 +24,7 @@
     "instanceType": "執行個體型別",
     "snapshotID": "快照 ID",
     "displayName": "名稱",
-    "remoteStatus": "S3 同步狀態",
+    "remoteStatus": "遠端同步狀態",
     "notSynced": "未同步",
     "lastError": "錯誤資訊",
     "node": "節點",

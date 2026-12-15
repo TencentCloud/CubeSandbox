@@ -212,18 +212,6 @@ test_compute_empty_s3_endpoint_warns
 test_compute_set_s3_endpoint_ok
 test_control_empty_s3_endpoint_ok
 test_warn_plain_when_not_tty
-s3cfg_get() {
-  local conf="$1" key="$2"
-  sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
-    "${conf}" | head -1 | tr -d '\r'
-}
-
-s3cfg_buckets() {
-  local conf="$1"
-  sed -n 's/^[[:space:]]*buckets[[:space:]]*=[[:space:]]*\[\(.*\)\].*/\1/p' \
-    "${conf}" | head -1 | tr ',' '\n' |
-    sed -n 's/^[[:space:]]*"\([^"]*\)".*/\1/p' | tr -d '\r'
-}
 
 
 

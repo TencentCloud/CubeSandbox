@@ -635,12 +635,10 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	if ttl > 0 {
 		snapUpdates["expires_at"] = time.Now().Add(time.Duration(ttl) * time.Second)
 	}
-	exportUUIDs := ""
 	if constants.IsRemoteTrackedBackend(commitBackend) {
 		// JFS readiness tracks writeback drain and cubestor merges its local
 		// overlay into the same shared namespace in the background; neither
 		// needs a set of object paths another node must import.
-		snapUpdates["export_uuids"] = ""
 		snapUpdates["remote_status"] = constants.RemoteStatusInProgress
 	}
 	// Persist the version in the same completion transaction as READY rather
@@ -696,7 +694,7 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		logger.Warnf("set snapshot request cache failed: %v", cacheErr)
 	}
 	if snapUpdates["remote_status"] == constants.RemoteStatusInProgress {
-		remotestatus.WatchSnapshot(ctx, snapshotID, nodeID, nodeIP, commitBackend, exportUUIDs, mode)
+		remotestatus.WatchSnapshot(ctx, snapshotID, nodeID, nodeIP, commitBackend)
 	}
 	success = true
 	publishCheckpoint(ctx)
@@ -1397,19 +1395,15 @@ func failSnapshotCreateJob(ctx context.Context, jobID, snapshotID, nodeIP, snaps
 			remoteStatus, watchInProgress = resolveUncertainRemoteStatus(cleanupCtx, snapshotID, nodeIP, backend)
 			snapFields["remote_status"] = remoteStatus
 		} else {
-			// Commit was explicitly rejected, or local cleanup succeeded (or
-			// backend is s3): settle remote_status out of pending so the failed
-			// row does not stay permanently undeletable.
+			// Commit was explicitly rejected, or local cleanup succeeded:
+			// settle remote_status out of pending so the failed row does not
+			// stay permanently undeletable.
 			snapFields["remote_status"] = constants.RemoteStatusFailed
 		}
 	}
 	defErr := updateSnapshotFields(cleanupCtx, snapshotID, snapFields)
 	if defErr == nil && watchInProgress {
-		mode := snapshotmode.Full
-		if commitRsp != nil {
-			mode = snapshotmode.Normalize(commitRsp.GetSnapshotMode())
-		}
-		remotestatus.WatchSnapshot(cleanupCtx, snapshotID, "", nodeIP, backend, "", mode)
+		remotestatus.WatchSnapshot(cleanupCtx, snapshotID, "", nodeIP, backend)
 	}
 	jobErr := updateTemplateImageJob(cleanupCtx, jobID, map[string]any{
 		"status":          JobStatusFailed,

@@ -77,12 +77,16 @@ cubes3lvol_db_residue_counts() {
   local user="${CUBE_SANDBOX_MYSQL_USER:-cube}"
   local pass="${CUBE_SANDBOX_MYSQL_PASSWORD:-cube_pass}"
   local q="SELECT \
-(SELECT COUNT(*) FROM t_cube_template_definition WHERE storage_backend='s3' AND deleted_at IS NULL), \
-(SELECT COUNT(*) FROM t_cube_snapshot WHERE backend='s3' AND deleted_at IS NULL), \
-(SELECT COUNT(*) FROM t_cube_pause_snapshot WHERE backend='s3'), \
-(SELECT COUNT(*) FROM t_cube_sandbox_spec WHERE backend='s3' AND deleted_at IS NULL);"
-  docker exec -e MYSQL_PWD="${pass}" "${container}" \
-    mysql -u"${user}" -N -B "${db}" -e "${q}" 2>/dev/null || true
+(SELECT COUNT(*) FROM t_cube_template_definition WHERE storage_backend IN ('s3','S3') AND deleted_at IS NULL AND status NOT IN ('DELETED','DELETING')), \
+(SELECT COUNT(*) FROM t_cube_snapshot WHERE backend IN ('s3','S3') AND deleted_at IS NULL AND status NOT IN ('DELETED','DELETING')), \
+(SELECT COUNT(*) FROM t_cube_pause_snapshot WHERE backend IN ('s3','S3')), \
+(SELECT COUNT(*) FROM t_cube_sandbox_spec WHERE backend IN ('s3','S3') AND deleted_at IS NULL);"
+  # A missing container is a fresh install (no rows to check). A container that
+  # exists but cannot be queried must fail the preflight instead of passing: the
+  # caller turns a non-zero return into a warning, and CubeMaster repeats the
+  # check at startup. MYSQL_PWD goes through a file so it never appears in argv.
+  docker exec --env-file <(printf 'MYSQL_PWD=%s\n' "${pass}") "${container}" \
+    mysql -u"${user}" -N -B "${db}" -e "${q}" 2>/dev/null
 }
 
 remove_obsolete_cubes3lvol_artifacts() {
@@ -119,7 +123,7 @@ check_cubes3lvol_removal_gate() {
   if systemctl is-enabled --quiet cube-sandbox-s3lvol.service 2>/dev/null; then
     residue+=("service: cube-sandbox-s3lvol.service is enabled")
   fi
-  # Cold files are kept after a confirmed upgrade (D3); see
+  # Cold files are kept after a confirmed upgrade; see
   # cubes3lvol_cold_files_matter for why they only gate the boundary upgrade.
   if cubes3lvol_cold_files_matter "$(read_version_field "${INSTALL_PREFIX}/VERSION.txt" release_version)"; then
     [[ -f /data/cubelet/s3.cfg ]] && residue+=("file: /data/cubelet/s3.cfg")
@@ -137,7 +141,10 @@ check_cubes3lvol_removal_gate() {
   fi
   local counts=""
   if [[ "${DEPLOY_ROLE}" != "compute" ]]; then
-    counts="$(cubes3lvol_db_residue_counts)"
+    if ! counts="$(cubes3lvol_db_residue_counts)"; then
+      log "WARNING: cannot query the database for backend='s3' rows; CubeMaster runs the same check at startup and requires CUBE_CONFIRM_S3LVOL_REMOVAL=1 if such rows exist"
+      counts=""
+    fi
   fi
   if [[ -n "${counts}" ]]; then
     local tmpl snap pause spec

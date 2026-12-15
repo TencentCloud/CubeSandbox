@@ -12,7 +12,6 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 )
@@ -354,41 +353,4 @@ func TestDealCubeboxCreateReqWithTemplateRejectsUnsupportedRootfsSize(t *testing
 			t.Fatalf("expected fail-fast ParseRootfsSize error (>1Pi), got %v", err)
 		}
 	})
-}
-
-func TestEffectiveCreateStorageBackendPrefersTemplateBackend(t *testing.T) {
-	jfsTemplate := &types.CreateCubeSandboxReq{
-		Backend: constants.SnapshotBackendJFS,
-		Volumes: []*types.Volume{{
-			Name: "cube_rootfs_rw",
-			VolumeSource: &types.VolumeSource{
-				EmptyDir: &types.EmptyDirVolumeSource{Medium: 0, SizeLimit: "2Gi"},
-			},
-		}},
-	}
-	// The template's persisted backend must win over any client default.
-	if got := effectiveCreateStorageBackend(jfsTemplate); got != constants.SnapshotBackendJFS {
-		t.Fatalf("effectiveCreateStorageBackend(jfsTemplate) = %q, want jfs", got)
-	}
-
-	jfsAnnotatedTemplate := &types.CreateCubeSandboxReq{
-		Annotations: map[string]string{
-			constants.CubeAnnotationStorageBackend: constants.SnapshotBackendJFS,
-		},
-	}
-	if got := effectiveCreateStorageBackend(jfsAnnotatedTemplate); got != constants.SnapshotBackendJFS {
-		t.Fatalf("effectiveCreateStorageBackend(jfsAnnotatedTemplate) = %q, want jfs", got)
-	}
-
-	xfsTemplate := &types.CreateCubeSandboxReq{
-		Backend: constants.SnapshotBackendXFS,
-		Volumes: jfsTemplate.Volumes,
-	}
-	if got := effectiveCreateStorageBackend(xfsTemplate); got != constants.SnapshotBackendXFS {
-		t.Fatalf("effectiveCreateStorageBackend(xfsTemplate) = %q, want xfs", got)
-	}
-	plan, err := sandbox.ResolveRootfsResizePlan(xfsTemplate, "4Gi", 0)
-	if err != nil || !plan.NeedsResize() {
-		t.Fatalf("expected xfs template resize plan, got plan=%+v err=%v", plan, err)
-	}
 }

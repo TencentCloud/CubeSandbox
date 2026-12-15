@@ -328,7 +328,6 @@ func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instan
 		return err
 	}
 	if constants.IsRemoteTrackedBackend(existing.Backend) {
-		updates["export_uuids"] = ""
 		updates["remote_status"] = constants.RemoteStatusInProgress
 	}
 	res := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).

@@ -39,7 +39,7 @@ message StatusResponse {
   // Human message; may include remote_uuids JSON when ready.
   string message = 5;
   bool remote_ready = 6;
-  // Rootfs snapshot cubecow deletable: "true" | "false" | "" (unknown / N/A).
+  // Reserved for wire compatibility; no current backend populates it.
   string rootfs_deletable = 7;
 }
 

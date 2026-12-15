@@ -26,7 +26,7 @@ func TestBeginFreezesOriginMachineType(t *testing.T) {
 	localcache.SetNodeForTest(&node.Node{InsID: "node-blank", IP: "10.0.0.2"})
 
 	ctx := context.Background()
-	snapID, err := Begin(ctx, "sb-mt", "node-mt", "10.0.0.1", "cubebox", "s3")
+	snapID, err := Begin(ctx, "sb-mt", "node-mt", "10.0.0.1", "cubebox", "cubestor")
 	require.NoError(t, err)
 	bySandbox, err := GetBySandbox(ctx, "sb-mt")
 	require.NoError(t, err)
@@ -42,13 +42,13 @@ func TestBeginFreezesOriginMachineType(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "intel-k66", bySandboxes["sb-mt"].OriginMachineType)
 
-	_, err = Begin(ctx, "sb-blank", "node-blank", "10.0.0.2", "cubebox", "s3")
+	_, err = Begin(ctx, "sb-blank", "node-blank", "10.0.0.2", "cubebox", "cubestor")
 	require.NoError(t, err)
 	blank, err := GetBySandbox(ctx, "sb-blank")
 	require.NoError(t, err)
 	require.Empty(t, blank.OriginMachineType)
 
-	_, err = Begin(ctx, "sb-absent", "node-absent", "10.0.0.3", "cubebox", "s3")
+	_, err = Begin(ctx, "sb-absent", "node-absent", "10.0.0.3", "cubebox", "cubestor")
 	require.NoError(t, err)
 	absent, err := GetBySandbox(ctx, "sb-absent")
 	require.NoError(t, err)

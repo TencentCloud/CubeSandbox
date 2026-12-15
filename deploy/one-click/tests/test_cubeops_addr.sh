@@ -95,37 +95,6 @@ test_up_compute_uses_shared_helper() {
   fi
 }
 
-write_sample_storage_config() {
-  local path="$1"
-  cat > "${path}" <<'EOF'
-    [plugins."io.cubelet.internal.v1.storage"]
-    storage_backend = "cubecow"
-    [plugins."io.cubelet.internal.v1.storage".cow.log]
-    level = "info"
-  [plugins."io.cubelet.internal.v1.images"]
-    runtime_type = "io.containerd.cube.v2"
-EOF
-}
-
-assert_s3_before_images() {
-  local path="$1"
-  local s3_line images_line
-  s3_line="$(grep -nE "$(cubelet_s3_header_re)" "${path}" | head -1 | cut -d: -f1)"
-  images_line="$(grep -nE '^[[:space:]]*\[plugins\."io\.cubelet\.internal\.v1\.images"\]' "${path}" | head -1 | cut -d: -f1)"
-  [[ -n "${s3_line}" ]] || fail "expected ${path} to contain a live cow.s3 header"
-  [[ -n "${images_line}" ]] || fail "expected ${path} to contain images"
-  (( s3_line < images_line )) || fail "cow.s3 must sit before images (s3=${s3_line} images=${images_line})"
-}
-
-
-
-count_s3_headers() {
-  count_live_cubelet_s3_headers "$1"
-}
-
-
-
-
 test_cubelet_start_restores_jfs_config() {
   local path="${ONE_CLICK_DIR}/scripts/systemd/cubelet-start.sh"
   assert_contains "${path}" "write_cubelet_jfs_config"

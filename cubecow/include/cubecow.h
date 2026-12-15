@@ -20,10 +20,12 @@
  *   - All functions are panic-safe (panics in Rust are caught and
  *     converted to COW_ERR_PANIC)
  *
- * NOTE: Function names retain the historical `cubecow_` prefix so
+ * NOTE: Function names retain the historical `cubecow_` prefix;
  * existing C/Go consumers do not need to rebuild against renamed
  * symbols. The product is now called cubecow, and the header has been
- * renamed accordingly; the ABI is unchanged.
+ * renamed accordingly. The S3 backend and its export/import entry
+ * points (cubecow_export_snapshot, cubecow_import_lvol) and their JSON
+ * fields were removed in v1.0.0, so the ABI changed in that release.
  */
 
 #ifndef CUBECOW_H

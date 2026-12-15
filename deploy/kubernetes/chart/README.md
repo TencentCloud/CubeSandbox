@@ -838,17 +838,14 @@ cubeEgress:
 
 Do not rotate the CubeEgress CA casually: templates baked with the old CA and sandboxes trusting the old CA must be considered during rotation.
 
-## CubeS3lvol
+<details>
+<summary>Upgrading from v0.9.x with the removed CubeS3lvol backend</summary>
 
-CubeS3lvol (`cubeS3lvol.enabled=true`, `backend=s3`) was removed in v1.0.0.
-Setting `cubeS3lvol.enabled=true` now fails `helm template`/`helm upgrade`.
-On upgrade, the chart refuses to proceed while the release still runs
-`cube-s3lvol` sidecars or keeps its Secret; drain or migrate those sandboxes
-and snapshots, then rerun with `--set migration.s3lvolRemovalAck=true` to
-confirm. That switch also sets `CUBE_CONFIRM_S3LVOL_REMOVAL=1` on CubeMaster so
-it can start with confirmed historical DB rows. Use
-`cubeCubestor.enabled=true` (`backend=cubestor`) or
-`cubeJuiceFS.enabled=true` (`backend=jfs`) for cross-node workloads.
+`CubeS3lvol` (`cubeS3lvol.enabled=true`, `backend=s3`) was removed in v1.0.0; use `cubeCubestor.enabled=true` (`backend=cubestor`) or `cubeJuiceFS.enabled=true` (`backend=jfs`) for cross-node workloads instead.
+
+If `helm upgrade` stops because `cube-s3lvol` sidecars or its Secret are still present, drain or delete existing `s3` sandboxes and snapshots (there is no in-place `s3` data migration), then re-run with `--set migration.s3lvolRemovalAck=true`. This flag also sets `CUBE_CONFIRM_S3LVOL_REMOVAL=1` on CubeMaster so it can start with the confirmed historical `s3` database records.
+
+</details>
 
 ## Render and lint
 

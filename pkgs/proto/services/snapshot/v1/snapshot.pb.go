@@ -107,7 +107,7 @@ type StatusResponse struct {
 	// Human message; may include remote_uuids JSON when ready.
 	Message     string `protobuf:"bytes,5,opt,name=message,proto3" json:"message,omitempty"`
 	RemoteReady bool   `protobuf:"varint,6,opt,name=remote_ready,json=remoteReady,proto3" json:"remote_ready,omitempty"`
-	// Rootfs snapshot cubecow deletable: "true" | "false" | "" (unknown / N/A).
+	// Reserved for wire compatibility; no current backend populates it.
 	RootfsDeletable string `protobuf:"bytes,7,opt,name=rootfs_deletable,json=rootfsDeletable,proto3" json:"rootfs_deletable,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache

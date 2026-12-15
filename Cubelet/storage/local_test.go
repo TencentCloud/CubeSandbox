@@ -1959,6 +1959,54 @@ func TestRecoverStorageStateSkipsCubestorEntries(t *testing.T) {
 	require.Equal(t, "/dev/nvme9n1", loaded.Volumes["test"].FilePath)
 }
 
+func TestRecoverStorageStateHandlesLegacyS3Entry(t *testing.T) {
+	cfg := makeTestConfig(t)
+	cfg.StorageBackend = "cubecow"
+	manager := &fakeCowVolumeManager{}
+	s := &local{config: cfg, cowManager: manager}
+	assert.NoError(t, s.init(&plugin.InitContext{Context: context.Background()}))
+
+	ctx := namespaces.WithNamespace(context.Background(), namespaces.Default)
+	legacy := &StorageInfo{
+		Namespace: "default",
+		SandboxID: "legacy-s3",
+		Backend:   "s3",
+		Volumes: map[string]*BackendFileInfo{
+			"cube_rootfs_rw": {
+				Name:       "cube_rootfs_rw",
+				FilePath:   "/dev/mapper/stale",
+				VolumeName: "sb-legacy-s3-rootfs-gen0",
+				Kind:       cowKindVolume,
+			},
+		},
+	}
+	normal := &StorageInfo{
+		Namespace: "default",
+		SandboxID: "normal-xfs",
+		Volumes: map[string]*BackendFileInfo{
+			"cube_rootfs_rw": {
+				Name:       "cube_rootfs_rw",
+				FilePath:   "/dev/mapper/stale",
+				VolumeName: "sb-normal-xfs-rootfs-gen0",
+				Kind:       cowKindVolume,
+			},
+		},
+	}
+	require.NoError(t, s.writeBackendFileInfo(ctx, "legacy-s3", legacy))
+	require.NoError(t, s.writeBackendFileInfo(ctx, "normal-xfs", normal))
+
+	require.NoError(t, s.RecoverStorageState(ctx))
+
+	loaded, err := s.readBackendFileInfoRaw(ctx, "legacy-s3")
+	require.NoError(t, err)
+	require.Equal(t, "s3", loaded.Backend)
+	require.Equal(t, "/dev/mapper/sb-legacy-s3-rootfs-gen0", loaded.Volumes["cube_rootfs_rw"].FilePath)
+	other, err := s.readBackendFileInfoRaw(ctx, "normal-xfs")
+	require.NoError(t, err)
+	require.Equal(t, "/dev/mapper/sb-normal-xfs-rootfs-gen0", other.Volumes["cube_rootfs_rw"].FilePath)
+	require.Len(t, manager.resolveCalls, 2)
+}
+
 func TestCreateRestartReusesCubestorResolvesDevicePath(t *testing.T) {
 	cfg := makeTestConfig(t)
 	cfg.StorageBackend = "cubecow"

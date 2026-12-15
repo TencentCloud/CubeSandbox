@@ -1393,6 +1393,8 @@ func storageBackendFromInfo(info *StorageInfo) string {
 	}
 	backend, err := cow.NormalizeBackend(info.Backend)
 	if err != nil {
+		CubeLog.Warnf("storage %s: unrecognized backend %q (%v); treating as xfs",
+			info.SandboxID, info.Backend, err)
 		return cow.BackendXFS
 	}
 	return backend
@@ -1438,6 +1440,8 @@ func optionalCreateContextBackend(opts *workflow.CreateContext) string {
 	if raw := strings.TrimSpace(opts.ReqInfo.GetBackend()); raw != "" {
 		if backend, err := cow.NormalizeBackend(raw); err == nil {
 			return backend
+		} else {
+			CubeLog.Warnf("create request: unrecognized backend %q (%v); using the default", raw, err)
 		}
 	}
 	raw := strings.TrimSpace(opts.ReqInfo.GetAnnotations()[constants.MasterAnnotationStorageBackend])
@@ -1446,6 +1450,7 @@ func optionalCreateContextBackend(opts *workflow.CreateContext) string {
 	}
 	backend, err := cow.NormalizeBackend(raw)
 	if err != nil {
+		CubeLog.Warnf("create request: unrecognized backend annotation %q (%v); using the default", raw, err)
 		return ""
 	}
 	return backend

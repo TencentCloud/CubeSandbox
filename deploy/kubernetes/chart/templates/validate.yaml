@@ -39,7 +39,7 @@ outlive its updated StatefulSet template. */}}
 {{- end }}
 {{- end }}
 {{- if and $legacyS3lvolFound (not (((.Values.migration).s3lvolRemovalAck) | default false)) }}
-{{- fail "this release still runs cube-s3lvol sidecars or keeps its Secret. CubeS3lvol (backend=s3) was removed in v1.0.0 and upgrading removes that sidecar, so existing s3 resources can no longer be restored. Drain or migrate those sandboxes/snapshots, then rerun with --set migration.s3lvolRemovalAck=true to confirm" }}
+{{- fail "this release still runs cube-s3lvol sidecars or keeps its Secret. CubeS3lvol (backend=s3) was removed in v1.0.0 and upgrading removes that sidecar, so existing s3 resources can no longer be restored. Drain or delete those sandboxes/snapshots (there is no in-place s3 data migration), then rerun with --set migration.s3lvolRemovalAck=true to confirm" }}
 {{- end }}
 {{- end }}
 {{- $proxy := eq (include "cube.proxyEnabled" .) "true" -}}

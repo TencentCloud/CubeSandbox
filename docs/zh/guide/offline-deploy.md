@@ -60,7 +60,7 @@
 
   > ⚠️ **严禁使用 Snap 版 Docker**（其沙箱限制无法读取 `/usr/local/services`，安装器会自动检测并中止）。请使用系统软件包方式安装 `docker-ce` 或 `docker.io`。
 
-- **基础命令工具**：`tar`、`ss`、`ip`（`iproute2`）、`bash`、`curl`、`grep`、`sed`、`pgrep`（`procps`）、`awk`、`date`、`openssl`
+- **基础命令工具**：`tar`、`ss`、`ip`（`iproute2`）、`bash`、`curl`、`grep`、`sed`、`pgrep`（`procps`）、`awk`、`date`、`openssl`、`python3`（用于内置 MinIO 建桶及升级时合并配置）
 - **存储依赖**：`e2fsprogs`、`util-linux`（默认 `cubecow` 存储后端依赖 `mkfs.ext4`、`mount`、`umount`、`losetup`）
 
 **按需安装：**

@@ -47,26 +47,6 @@ type fakeCowEngine struct {
 	resizedVolumes              map[string]uint64
 	metrics                     map[string]uint64
 	metricsErr                  error
-	exportSnapshots             []string
-	exportUUIDPrefix            string
-	exportErr                   error
-	importedLvols               [][2]string
-	importErr                   error
-}
-
-// ImportLvol makes the fake a cowVolumeImporter: cross-node create imports
-// each disk under the sandbox's own name.
-func (f *fakeCowEngine) ImportLvol(name, remoteUUID string) (string, error) {
-	f.importedLvols = append(f.importedLvols, [2]string{name, remoteUUID})
-	if f.importErr != nil {
-		return "", f.importErr
-	}
-	path := "/dev/mapper/" + name
-	if f.volumeInfos == nil {
-		f.volumeInfos = map[string]*cubecow.Volume{}
-	}
-	f.volumeInfos[name] = &cubecow.Volume{DevicePath: path, SizeBytes: 8 << 20}
-	return path, nil
 }
 
 func (f *fakeCowEngine) CreateVolume(name string, sizeBytes uint64) (string, error) {
@@ -258,18 +238,6 @@ func (f *fakeCowEngine) GetMetrics() (map[string]uint64, error) {
 		return map[string]uint64{}, nil
 	}
 	return f.metrics, nil
-}
-
-func (f *fakeCowEngine) ExportSnapshot(name string) (string, error) {
-	f.exportSnapshots = append(f.exportSnapshots, name)
-	if f.exportErr != nil {
-		return "", f.exportErr
-	}
-	prefix := f.exportUUIDPrefix
-	if prefix == "" {
-		prefix = "export-"
-	}
-	return prefix + name, nil
 }
 
 func stubInitDefaultMediumDevice(t *testing.T, fn func(string) error) {

@@ -723,7 +723,7 @@ func TestReclaimTimedOutSnapshotRecordSettlesPendingRemoteStatus(t *testing.T) {
 				snapFields = values
 				return nil
 			})
-			patches.ApplyFunc(remotestatus.WatchSnapshot, func(ctx context.Context, snapshotID, nodeID, nodeIP, backend, exportUUIDs string, mode snapshotmode.Mode) {
+			patches.ApplyFunc(remotestatus.WatchSnapshot, func(ctx context.Context, snapshotID, nodeID, nodeIP, backend string) {
 				watchCalled = true
 			})
 

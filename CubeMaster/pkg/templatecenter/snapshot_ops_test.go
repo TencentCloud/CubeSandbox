@@ -663,8 +663,8 @@ func TestRunSnapshotCreateJobPersistsSharedRemoteStatus(t *testing.T) {
 	if persisted == nil {
 		t.Fatal("expected updateSnapshotFields")
 	}
-	if persisted["export_uuids"] != "" {
-		t.Fatalf("export_uuids=%v, want empty for a shared backend", persisted["export_uuids"])
+	if _, ok := persisted["export_uuids"]; ok {
+		t.Fatalf("shared-backend snapshots must not write export_uuids, got %v", persisted["export_uuids"])
 	}
 	if persisted["remote_status"] != constants.RemoteStatusInProgress {
 		t.Fatalf("remote_status=%v", persisted["remote_status"])
@@ -1271,7 +1271,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 		wantRemoteStatus string
 		wantHasRemote    bool
 		wantWatch        bool
-		wantWatchMode    snapshotmode.Mode
 	}{
 		{
 			name:             "cubestor pre-commit failure with cleanup success settles failed",
@@ -1296,7 +1295,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			wantRemoteStatus: constants.RemoteStatusInProgress,
 			wantHasRemote:    true,
 			wantWatch:        true,
-			wantWatchMode:    snapshotmode.Full,
 		},
 		{
 			name:             "jfs lost commit response with cleanup failure and status query error hands off to remotestatus",
@@ -1307,7 +1305,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			wantRemoteStatus: constants.RemoteStatusInProgress,
 			wantHasRemote:    true,
 			wantWatch:        true,
-			wantWatchMode:    snapshotmode.Full,
 		},
 		{
 			name:             "jfs lost commit response with cleanup failure and ready writeback settles ready",
@@ -1349,7 +1346,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			wantRemoteStatus: constants.RemoteStatusInProgress,
 			wantHasRemote:    true,
 			wantWatch:        true,
-			wantWatchMode:    snapshotmode.FsOnly,
 		},
 		{
 			name:             "jfs post-commit failure with non-success cleanup queries cubelet and hands off to remotestatus",
@@ -1361,7 +1357,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			wantRemoteStatus: constants.RemoteStatusInProgress,
 			wantHasRemote:    true,
 			wantWatch:        true,
-			wantWatchMode:    snapshotmode.FsOnly,
 		},
 	}
 
@@ -1374,7 +1369,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			statusQueried := false
 			watchCalled := false
 			var watchedBackend string
-			var watchedMode snapshotmode.Mode
 
 			patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
 			patches.ApplyFunc(cubelet.CleanupTemplate, func(ctx context.Context, calleeEp string, req *cubeboxv1.CleanupTemplateRequest) (*cubeboxv1.CleanupTemplateResponse, error) {
@@ -1400,10 +1394,9 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			})
 			patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, fields map[string]any) error { return nil })
 			patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {})
-			patches.ApplyFunc(remotestatus.WatchSnapshot, func(ctx context.Context, snapshotID, nodeID, nodeIP, backend, exportUUIDs string, mode snapshotmode.Mode) {
+			patches.ApplyFunc(remotestatus.WatchSnapshot, func(ctx context.Context, snapshotID, nodeID, nodeIP, backend string) {
 				watchCalled = true
 				watchedBackend = backend
-				watchedMode = mode
 			})
 
 			err := failSnapshotCreateJob(context.Background(), "job-1", "snap-1", "10.0.0.1", "/data/snapshots/snap-1", tc.commitRsp, errors.New("boom"), tc.backend)
@@ -1429,9 +1422,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			if tc.wantWatch {
 				if watchedBackend != tc.backend {
 					t.Fatalf("watchedBackend=%q, want %q", watchedBackend, tc.backend)
-				}
-				if watchedMode != tc.wantWatchMode {
-					t.Fatalf("watchedMode=%q, want %q", watchedMode, tc.wantWatchMode)
 				}
 			}
 		})

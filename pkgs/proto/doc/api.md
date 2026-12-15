@@ -2610,7 +2610,7 @@ Service for handling image operations.
 | state | [string](#string) |  | pending | running | ready | failed (upload state) |
 | message | [string](#string) |  | Human message; may include remote_uuids JSON when ready. |
 | remote_ready | [bool](#bool) |  |  |
-| rootfs_deletable | [string](#string) |  | Rootfs snapshot cubecow deletable: &#34;true&#34; | &#34;false&#34; | &#34;&#34; (unknown / N/A). |
+| rootfs_deletable | [string](#string) |  | Reserved for wire compatibility; no current backend populates it. |
 
 
 

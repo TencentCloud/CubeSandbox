@@ -33,6 +33,8 @@ grep -q '^check_cubes3lvol_removal_gate()' "${TMP_DIR}/gate.sh" \
 systemctl_calls="${TMP_DIR}/systemctl.calls"
 rm_calls="${TMP_DIR}/rm.calls"
 docker_mode="absent"
+docker_exec_status=0
+docker_exec_calls_file="${TMP_DIR}/docker.exec.calls"
 service_state="absent"
 systemctl() {
   printf '%s\n' "$*" >> "${systemctl_calls}"
@@ -50,6 +52,8 @@ docker() {
     return 0
   fi
   if [[ "$1" == "exec" ]]; then
+    printf "exec\n" >> "${docker_exec_calls_file}"
+    [[ "${docker_exec_status}" == "0" ]] || return "${docker_exec_status}"
     printf "%s\n" "1	1	1	1"
     return 0
   fi
@@ -63,10 +67,17 @@ reset_case() {
   ONE_CLICK_ENABLE_S3LVOL=0
   ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=0
   ONE_CLICK_ASSUME_YES=0
+  command rm -rf "${INSTALL_PREFIX}"
+  mkdir -p "${INSTALL_PREFIX}"
   : > "${systemctl_calls}"
   : > "${rm_calls}"
   docker_mode="absent"
+  docker_exec_status=0
+  : > "${docker_exec_calls_file}"
   service_state="absent"
+  CUBE_DATABASE_DRIVER=""
+  CUBE_EXTERNAL_MYSQL_HOST=""
+  CUBE_EXTERNAL_POSTGRES_HOST=""
 }
 
 run_gate() {
@@ -141,6 +152,44 @@ grep -q 'CubeS3lvol' "${rm_calls}" || fail "retirement must remove the old progr
 if grep -q '/data/cubelet' "${rm_calls}"; then
   fail "retirement must keep local WAL/config/storage data"
 fi
+
+# 5b. A failing DB query warns instead of silently passing.
+reset_case
+docker_mode="present"
+docker_exec_status=1
+run_gate >"${TMP_DIR}/dbfail.out" 2>&1 || fail "a failed DB query must not block the gate on its own"
+grep -q 'WARNING: cannot query the database' "${TMP_DIR}/dbfail.out" \
+  || fail "a failed DB query must warn"
+[[ "$(wc -l < "${docker_exec_calls_file}")" -eq 1 ]] || fail "failed DB query must run exactly once"
+
+# 5c. External databases cannot be preflighted; the gate warns and lets
+#     CubeMaster enforce the same check at startup.
+reset_case
+docker_mode="present"
+CUBE_EXTERNAL_MYSQL_HOST="mysql.example"
+run_gate >"${TMP_DIR}/extdb.out" 2>&1 || fail "external DB must not block on preflight"
+grep -q 'external database' "${TMP_DIR}/extdb.out" || fail "external DB must warn"
+[[ ! -s "${docker_exec_calls_file}" ]] || fail "external DB must not query the bundled container"
+
+# 5d. Compute nodes do not own the database.
+reset_case
+DEPLOY_ROLE="compute"
+docker_mode="present"
+run_gate >/dev/null 2>&1 || fail "compute role must skip the DB query"
+[[ ! -s "${docker_exec_calls_file}" ]] || fail "compute role must not query the database"
+
+# 5e. A stale [cow.s3] enable=true config blocks; enable=false does not.
+reset_case
+mkdir -p "${INSTALL_PREFIX}/Cubelet/config"
+printf '[plugins."x".cow.s3]\nenable = true\n' > "${INSTALL_PREFIX}/Cubelet/config/config.toml"
+if run_gate >"${TMP_DIR}/cowcfg.out" 2>&1; then
+  fail "an enabled [cow.s3] block must block the upgrade"
+fi
+grep -q 'cow.s3' "${TMP_DIR}/cowcfg.out" || fail "cow.s3 residue must be listed"
+reset_case
+mkdir -p "${INSTALL_PREFIX}/Cubelet/config"
+printf '[plugins."x".cow.s3]\nenable = false\n' > "${INSTALL_PREFIX}/Cubelet/config/config.toml"
+run_gate >/dev/null 2>&1 || fail "a disabled [cow.s3] block must not block"
 
 # 8. Cold files only gate the removal-boundary upgrade, including the
 #    arch-suffixed release versions the packages actually ship.

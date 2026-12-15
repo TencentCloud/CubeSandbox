@@ -90,6 +90,23 @@ func TestNormalizeTemplateImageRequestRejectsUnknownBackend(t *testing.T) {
 	}
 }
 
+func TestNormalizeTemplateImageRequestRejectsRemovedS3Backend(t *testing.T) {
+	_, err := normalizeTemplateImageRequest(&types.CreateTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-1"},
+		SourceImageRef:    "docker.io/library/nginx:latest",
+		WritableLayerSize: "20Gi",
+		Backend:           "s3",
+	})
+	if err == nil {
+		t.Fatal("backend=s3 must be rejected")
+	}
+	for _, want := range []string{"removed in v1.0.0", "cubestor", "jfs", "xfs"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q", err, want)
+		}
+	}
+}
+
 func TestNormalizeTemplateImageRequestValidatesKernelCmdline(t *testing.T) {
 	base := func(raw string) *types.CreateTemplateFromImageReq {
 		return &types.CreateTemplateFromImageReq{

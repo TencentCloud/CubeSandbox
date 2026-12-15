@@ -330,29 +330,6 @@ Kubernetes / Helm 仍需手工安装：把下面的示例保存为 `/etc/logrota
 
 `cubestord` 的日志 `/data/log/cubestor/cubestord.log` 使用**同一个**策略文件和定时器（追加在上面的路径列表里），因此轮转周期、保留份数、`rename` + `create` 方式都与 CubeShim/VMM 一致。它虽然也长期持有 append 描述符，但和 VMM 不同，会每秒检查一次路径的 inode：宿主机完成 `rename` + `create` 后，下一次写入即落到新文件，因此不需要信号触发 reopen，同样**不能使用 `copytruncate`**（否则会从截断前的偏移继续写，留下前段空洞）。该路径由 `cubestor.conf` 的 `log-file` 决定；一键部署在 `ONE_CLICK_ENABLE_CUBESTOR=1` 时随其它组件一起创建目录，若手工改动 `log-file`，需要同步修改策略文件里的对应路径。
 
-### 手动强制执行一次轮转
-
-已经过大的日志不必等下一次按小时的 timer 触发。停掉共享 timer，等待正在进行的轮转结束，然后对已安装的策略强制执行一次：
-
-```bash
-sudo systemctl stop cube-sandbox-logrotate.timer
-while sudo systemctl is-active --quiet cube-sandbox-logrotate.service; do
-    sleep 1
-done
-sudo install -d -m 0755 /var/lib/cube-sandbox-logrotate
-sudo /usr/sbin/logrotate --force \
-    --state /var/lib/cube-sandbox-logrotate/status \
-    /etc/cube-sandbox/logrotate.d/cubesandbox
-```
-
-如果 `ONE_CLICK_LOGROTATE_BIN` 指定了其他可执行文件，请使用 `systemctl cat cube-sandbox-logrotate.service` 显示的路径，而不是 `/usr/sbin/logrotate`。检查命令的退出状态和源日志旁新生成的 `.1` 归档，然后重启 timer：
-
-```bash
-sudo systemctl start cube-sandbox-logrotate.timer
-sudo systemctl list-timers cube-sandbox-logrotate.timer
-sudo journalctl -u cube-sandbox-logrotate.service -n 30
-```
-
 ### `journalctl` 启动期日志
 
 journalctl 看的是**进程被 systemd 拉起到稳定运行（或失败退出）期间**的 stdout/stderr，主要用于：

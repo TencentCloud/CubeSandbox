@@ -307,16 +307,21 @@ sudo ./down.sh
 sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
 
-### CubeS3lvol 移除说明
+<details>
+<summary>从 v0.9.x 升级（旧版 CubeS3lvol 后端已移除）</summary>
 
-CubeS3lvol（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）已在 v1.0.0 移除。
-设置 `ONE_CLICK_ENABLE_S3LVOL=1` 现在会直接报错退出。升级时若仍存在宿主机残留
-（旧服务、`/data/cubelet/s3.cfg`、`/data/cubelet/rcow/wal_bdev.img`、
-`/data/cubelet/storage/s3`）或数据库中 `backend='s3'` 的记录，一键安装会阻止升级。
-可在交互式终端确认，或设置 `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`；确认后会移除旧服务
-与 logrotate 策略，但保留本地 WAL、配置、存储目录和 `cube-s3lvol` 桶，由运维手动清理。
-跨机场景请改用 `ONE_CLICK_ENABLE_JFS=1`（`backend=jfs`）或
-`ONE_CLICK_ENABLE_CUBESTOR=1`（`backend=cubestor`）。
+`CubeS3lvol`（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）已在 v1.0.0 移除。原有 `s3` 模板、快照与暂停沙箱无法恢复，也不支持原地迁移，请删除后改用 `cubestor`（`ONE_CLICK_ENABLE_CUBESTOR=1`）或 `jfs`（`ONE_CLICK_ENABLE_JFS=1`）重新创建。
+
+如果升级时因检测到旧版 `s3` 服务、文件或数据库记录而被拦截，可在交互终端输入 `yes` 确认，或设置 `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1` 后重新执行。安装器会自动移除旧服务与日志轮转配置；确认不再需要旧数据后，可手动清理本地文件与专用对象存储桶：
+
+```bash
+sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
+sudo rm -rf /data/cubelet/storage/s3
+mc rb --force <ALIAS>/cube-s3lvol     # MinIO 客户端
+aws s3 rb s3://cube-s3lvol --force    # 或 AWS CLI
+```
+
+</details>
 
 控制节点安装完成后，可以打开 Dashboard：
 

@@ -60,7 +60,7 @@ When no internal mirror is available (or it lacks the packages below), download 
 
   > ⚠️ **Snap Docker is rejected** (its confinement cannot read `/usr/local/services`, and the installer aborts if detected). Install `docker-ce` or `docker.io` from standard packages instead.
 
-- **Basic CLI tools**: `tar`, `ss`, `ip` (`iproute2`), `bash`, `curl`, `grep`, `sed`, `pgrep` (`procps`), `awk`, `date`, `openssl`
+- **Basic CLI tools**: `tar`, `ss`, `ip` (`iproute2`), `bash`, `curl`, `grep`, `sed`, `pgrep` (`procps`), `awk`, `date`, `openssl`, `python3` (used for bundled MinIO bucket setup and upgrade config merging)
 - **Storage dependencies**: `e2fsprogs`, `util-linux` (required by the default `cubecow` storage backend for `mkfs.ext4`, `mount`, `umount`, `losetup`)
 
 **Required only when applicable:**

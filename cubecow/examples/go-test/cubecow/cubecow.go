@@ -247,7 +247,7 @@ func (e *Engine) GetVolumeInfo(name string) (*Volume, error) {
 	defer C.free(unsafe.Pointer(cName))
 
 	var cJSON *C.char
-	rc := C.cubecow_get_volume_info(e.ptr, cName, &cJSON)
+	rc := C.cubecow_get_volume_info(C.CubecowEngineHandle(e.ptr), cName, &cJSON)
 	if rc != 0 {
 		return nil, makeError(rc)
 	}

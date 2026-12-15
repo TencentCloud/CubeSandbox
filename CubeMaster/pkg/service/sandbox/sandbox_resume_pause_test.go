@@ -623,7 +623,7 @@ func TestPauseResumePlacementUsesFrozenMachineTypeAfterOriginRemoved(t *testing.
 
 	rec := &pausesnap.Record{
 		SnapshotID:          "snap-1",
-		Backend:             constants.SnapshotBackendS3,
+		Backend:             constants.SnapshotBackendCubestor,
 		RemoteStatus:        constants.RemoteStatusReady,
 		NodeID:              "node-a",
 		NodeIP:              "10.0.0.1",
