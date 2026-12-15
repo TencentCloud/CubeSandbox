@@ -19,7 +19,6 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 UMOUNT_RETRY_SLEEP=0
 
 # Shared fake umount that strips the topmost matching entry from MOUNTINFO_FILE.
-# Set FAIL_TIMES > 0 in a subshell to simulate transient/persistent EBUSY.
 fake_umount() {
   local target="$1"
   if [[ "$target" == "--" ]]; then
@@ -51,13 +50,40 @@ assert_eq() {
   fi
 }
 
-# 1. Deepest-first unmount of managed self-bind mounts, stacked mounts,
-#    escaped spaces (\040), single quotes (no command injection), and sibling isolation.
+# 1. Default loopback XFS topology: /data/cubelet is loopback XFS (dev=7:0, root=/),
+#    so `mount --bind /data/cubelet/state /data/cubelet/state` reports root=/state
+#    instead of /data/cubelet/state. Both stacked /data/cubelet/state and /data/cubelet
+#    must unmount cleanly.
+(
+  MOUNTINFO_FILE="$TMP_DIR/mountinfo-loopback-xfs"
+  CALL_LOG="$TMP_DIR/calls-loopback-xfs.log"
+  cat >"$MOUNTINFO_FILE" <<'EOF'
+25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+100 25 7:0 / /data/cubelet rw,relatime shared:50 - xfs /dev/loop0 rw,prjquota
+101 100 7:0 /state /data/cubelet/state rw,relatime shared:51 - xfs /dev/loop0 rw,prjquota
+102 101 7:0 /state /data/cubelet/state rw,relatime shared:51 - xfs /dev/loop0 rw,prjquota
+EOF
+  : >"$CALL_LOG"
+  DRY_RUN=0
+  mountpoint() { return 1; }
+  umount() { fake_umount "$@"; }
+
+  unmount_managed_tree "/data/cubelet" "/data/shared" >/dev/null
+  expected="$(printf '%s\n' \
+    '/data/cubelet/state' \
+    '/data/cubelet/state' \
+    '/data/cubelet')"
+  assert_eq "loopback XFS nested self-bind unmount" "$expected" "$(cat "$CALL_LOG")"
+)
+
+# 2. Root-fs self-bind topology: deepest-first unmount, stacked mounts, escaped
+#    spaces (\040), single quotes (no command injection), and sibling isolation.
 (
   MOUNTINFO_FILE="$TMP_DIR/mountinfo-managed"
   CALL_LOG="$TMP_DIR/calls-managed.log"
   PWN_MARKER="$TMP_DIR/pwned-should-not-exist"
   cat >"$MOUNTINFO_FILE" <<EOF
+25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
 100 25 253:1 /data/cubelet /data/cubelet rw,relatime shared:50 - ext4 /dev/vda1 rw
 101 100 253:1 /data/cubelet/state /data/cubelet/state rw,relatime shared:51 - ext4 /dev/vda1 rw
 102 101 253:1 /data/cubelet/state /data/cubelet/state rw,relatime shared:51 - ext4 /dev/vda1 rw
@@ -91,28 +117,35 @@ EOF
   fi
 )
 
-# 2. Non-self-bind operator mounts beneath DATA_CUBELET must NEVER be unmounted;
-#    unmount_managed_tree returns non-zero so caller skips rm -rf without aborting.
+# 3. Non-self-bind operator mounts (NFS and cross-directory bind mount) beneath
+#    DATA_CUBELET must NEVER be unmounted; warning names offending mounts and
+#    unmount_managed_tree returns non-zero in both live mode and DRY_RUN=1.
 (
   MOUNTINFO_FILE="$TMP_DIR/mountinfo-operator"
   CALL_LOG="$TMP_DIR/calls-operator.log"
   cat >"$MOUNTINFO_FILE" <<'EOF'
-100 25 253:1 /data/cubelet /data/cubelet rw,relatime shared:50 - ext4 /dev/vda1 rw
-101 100 253:1 /data/cubelet/state /data/cubelet/state rw,relatime shared:51 - ext4 /dev/vda1 rw
+25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+100 25 7:0 / /data/cubelet rw,relatime shared:50 - xfs /dev/loop0 rw,prjquota
+101 100 7:0 /state /data/cubelet/state rw,relatime shared:51 - xfs /dev/loop0 rw,prjquota
 102 100 0:61 /export/team-data /data/cubelet/operator-nfs rw,relatime shared:52 - nfs4 10.0.0.1:/export/team-data rw
+103 100 253:1 /srv/other-data /data/cubelet/operator-bind rw,relatime shared:53 - ext4 /dev/vda1 rw
 EOF
   : >"$CALL_LOG"
   DRY_RUN=0
   mountpoint() { return 1; }
   umount() { fake_umount "$@"; }
 
-  if unmount_managed_tree "/data/cubelet" "/data/shared" >/dev/null; then
+  if live_out="$(unmount_managed_tree "/data/cubelet" "/data/shared")"; then
     echo "FAIL: unmount_managed_tree must return non-zero when operator mount remains" >&2
     exit 1
   fi
   assert_eq "only managed self-bind unmounted" "/data/cubelet/state" "$(cat "$CALL_LOG")"
-  if ! is_mounted "/data/cubelet/operator-nfs"; then
-    echo "FAIL: operator NFS mount must remain mounted" >&2
+  if [[ "$live_out" != *"/data/cubelet/operator-nfs"* || "$live_out" != *"/data/cubelet/operator-bind"* ]]; then
+    echo "FAIL: warning must identify offending mounts; got: $live_out" >&2
+    exit 1
+  fi
+  if ! is_mounted "/data/cubelet/operator-nfs" || ! is_mounted "/data/cubelet/operator-bind"; then
+    echo "FAIL: operator mounts must remain mounted" >&2
     exit 1
   fi
   if ! is_mounted "/data/cubelet"; then
@@ -120,23 +153,32 @@ EOF
     exit 1
   fi
 
-  # Same protection must apply in DRY_RUN=1.
+  # Same protection must apply in DRY_RUN=1: no DRY_RUN umount proposed for operator mounts or parent.
   DRY_RUN=1
   if dry_out="$(unmount_managed_tree "/data/cubelet" "/data/shared")"; then
     echo "FAIL: DRY_RUN unmount_managed_tree must return non-zero when operator mount exists" >&2
     exit 1
   fi
-  if [[ "$dry_out" == *"operator-nfs"* ]]; then
+  if printf '%s\n' "$dry_out" | grep -q 'DRY_RUN: umount -- /data/cubelet/operator-nfs'; then
     echo "FAIL: DRY_RUN must not propose unmounting operator-nfs" >&2
+    exit 1
+  fi
+  if printf '%s\n' "$dry_out" | grep -q 'DRY_RUN: umount -- /data/cubelet$'; then
+    echo "FAIL: DRY_RUN must not propose unmounting parent /data/cubelet" >&2
+    exit 1
+  fi
+  if [[ "$dry_out" != *"/data/cubelet/operator-nfs"* ]]; then
+    echo "FAIL: DRY_RUN warning must name offending mount; got: $dry_out" >&2
     exit 1
   fi
 )
 
-# 3. Ancestor DATA_CUBELET=/data must NOT bypass DATA_SHARED=/data/shared protection.
+# 4. Ancestor DATA_CUBELET=/data must NOT bypass DATA_SHARED=/data/shared protection.
 (
   MOUNTINFO_FILE="$TMP_DIR/mountinfo-ancestor"
   CALL_LOG="$TMP_DIR/calls-ancestor.log"
   cat >"$MOUNTINFO_FILE" <<'EOF'
+25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
 100 25 253:1 /data/shared /data/shared rw,relatime shared:55 - ext4 /dev/vda1 rw
 101 25 253:1 /data/state /data/state rw,relatime shared:56 - ext4 /dev/vda1 rw
 EOF
@@ -160,7 +202,7 @@ EOF
   fi
 )
 
-# 4. Retry behavior under set -e: transient EBUSY retries and succeeds; persistent
+# 5. Retry behavior under set -e: transient EBUSY retries and succeeds; persistent
 #    EBUSY exhausts 4 attempts and returns 1 without aborting the script.
 (
   MOUNTINFO_FILE="$TMP_DIR/mountinfo-retry"
@@ -178,7 +220,6 @@ EOF
   unmount_path "/data/cubelet/state" >/dev/null
   assert_eq "transient EBUSY retries 3 times then succeeds" "3" "$(wc -l <"$CALL_LOG" | tr -d ' ')"
 
-  # Persistent failure: fails all 4 attempts, returns 1 cleanly under set -e.
   cat >"$MOUNTINFO_FILE" <<'EOF'
 101 25 253:1 /data/cubelet/state /data/cubelet/state rw,relatime shared:51 - ext4 /dev/vda1 rw
 EOF
@@ -191,7 +232,7 @@ EOF
   assert_eq "persistent EBUSY attempts exactly 4 times" "4" "$(wc -l <"$CALL_LOG" | tr -d ' ')"
 )
 
-# 5. Unsafe path validation (covers /, ////, empty, relative, and .. before rm -rf).
+# 6. Unsafe path validation (covers /, ////, empty, relative, and .. before rm -rf).
 (
   for bad in "" "/" "////" "relative/path" "/data/../etc" "/data/./cubelet"; do
     norm="$(normalize_abs_path "$bad")"
@@ -204,29 +245,38 @@ EOF
   validate_cleanup_dir DATA_CUBELET "$(normalize_abs_path "/data///cubelet///")"
 )
 
-# 6. is_self_bind distinguishes operator NFS mounts from self-bind mounts (including escaped spaces).
+# 7. is_self_bind works on both separate /data partition and root-fs (including spaces),
+#    and rejects operator NFS mounts and cross-directory bind mounts.
 (
   MOUNTINFO_FILE="$TMP_DIR/mountinfo-bind"
   cat >"$MOUNTINFO_FILE" <<'EOF'
-106 25 0:61 /export/shared /data/shared rw,relatime shared:55 - nfs4 10.0.0.1:/export/shared rw
-107 25 253:1 /data/shared\040self /data/shared\040self rw,relatime shared:56 - ext4 /dev/vda1 rw
+25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+30 25 259:1 / /data rw,relatime shared:2 - ext4 /dev/nvme0n1 rw
+106 30 0:61 /export/shared /data/shared rw,relatime shared:55 - nfs4 10.0.0.1:/export/shared rw
+107 30 259:1 /shared\040self /data/shared\040self rw,relatime shared:56 - ext4 /dev/nvme0n1 rw
+108 30 259:1 /other /data/cross-bind rw,relatime shared:57 - ext4 /dev/nvme0n1 rw
 EOF
   if is_self_bind "/data/shared"; then
     echo "FAIL: operator NFS mount /data/shared must not be treated as self-bind" >&2
     exit 1
   fi
+  if is_self_bind "/data/cross-bind"; then
+    echo "FAIL: cross-directory bind mount /data/cross-bind must not be treated as self-bind" >&2
+    exit 1
+  fi
   if ! is_self_bind "/data/shared self///"; then
-    echo "FAIL: self-bind mount with escaped space must be detected" >&2
+    echo "FAIL: self-bind mount on separate /data partition with escaped space must be detected" >&2
     exit 1
   fi
 )
 
-# 7. DRY_RUN=1 on a normal managed tree emits deepest-first umount commands and returns 0.
+# 8. DRY_RUN=1 on default loopback XFS emits deepest-first umount commands and returns 0.
 (
   MOUNTINFO_FILE="$TMP_DIR/mountinfo-dry-ok"
   cat >"$MOUNTINFO_FILE" <<'EOF'
-100 25 253:1 /data/cubelet /data/cubelet rw,relatime shared:50 - ext4 /dev/vda1 rw
-101 100 253:1 /data/cubelet/state /data/cubelet/state rw,relatime shared:51 - ext4 /dev/vda1 rw
+25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+100 25 7:0 / /data/cubelet rw,relatime shared:50 - xfs /dev/loop0 rw,prjquota
+101 100 7:0 /state /data/cubelet/state rw,relatime shared:51 - xfs /dev/loop0 rw,prjquota
 EOF
   DRY_RUN=1
   mountpoint() { return 1; }
@@ -234,7 +284,34 @@ EOF
   expected="$(printf '%s\n' \
     "[cleanup-node-host] DRY_RUN: umount -- /data/cubelet/state" \
     "[cleanup-node-host] DRY_RUN: umount -- /data/cubelet")"
-  assert_eq "DRY_RUN managed tree" "$expected" "$out"
+  assert_eq "DRY_RUN loopback XFS managed tree" "$expected" "$out"
+)
+
+# 9. main() keeps /data/cubelet-xfs.img and returns non-zero when /data/cubelet is skipped.
+(
+  MOUNTINFO_FILE="$TMP_DIR/mountinfo-main-skip"
+  cat >"$MOUNTINFO_FILE" <<'EOF'
+25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+100 25 7:0 / /data/cubelet rw,relatime shared:50 - xfs /dev/loop0 rw,prjquota
+102 100 0:61 /export/team-data /data/cubelet/operator-nfs rw,relatime shared:52 - nfs4 10.0.0.1:/export/team-data rw
+EOF
+  DRY_RUN=1
+  id() { echo 0; }
+  mountpoint() { return 1; }
+  command() { return 1; }
+
+  if out="$(main 2>&1)"; then
+    echo "FAIL: main() must return non-zero when a managed directory is skipped" >&2
+    exit 1
+  fi
+  if printf '%s\n' "$out" | grep -q 'DRY_RUN: rm -rf -- /data/cubelet-xfs.img'; then
+    echo "FAIL: /data/cubelet-xfs.img must NOT be deleted when /data/cubelet was skipped" >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$out" | grep -q 'keeping /data/cubelet-xfs.img'; then
+    echo "FAIL: expected warning about keeping /data/cubelet-xfs.img; got: $out" >&2
+    exit 1
+  fi
 )
 
 echo "ok: cleanup-node-host.sh nested mount unmounting and safety checks passed"
