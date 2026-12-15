@@ -53,14 +53,14 @@ ONE_CLICK_ARCH="${ONE_CLICK_ARCH:-amd64}"
 # Explicit ONE_CLICK_URL / PVM_KERNEL_*_URL overrides still win.
 MIRROR="${MIRROR:-}"
 ONE_CLICK_ARTIFACT="${ONE_CLICK_ARTIFACT:-cube-sandbox-one-click-${VERSION}-${ONE_CLICK_ARCH}.tar.gz}"
-PVM_KERNEL_RPM_ARTIFACT="${PVM_KERNEL_RPM_ARTIFACT:-kernel-core-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm}"
+PVM_KERNEL_RPM_ARTIFACT="${PVM_KERNEL_RPM_ARTIFACT:-kernel-core-6.6.117-45.20.cubesandbox.oc9.x86_64.rpm}"
 # Empty companion names are derived from PVM_KERNEL_RPM_ARTIFACT so overriding
 # only the kernel-core filename cannot leave the other four packages behind.
 PVM_KERNEL_META_RPM_ARTIFACT="${PVM_KERNEL_META_RPM_ARTIFACT:-}"
 PVM_KERNEL_MODULES_RPM_ARTIFACT="${PVM_KERNEL_MODULES_RPM_ARTIFACT:-}"
 PVM_KERNEL_DEVEL_RPM_ARTIFACT="${PVM_KERNEL_DEVEL_RPM_ARTIFACT:-}"
 PVM_KERNEL_HEADERS_RPM_ARTIFACT="${PVM_KERNEL_HEADERS_RPM_ARTIFACT:-}"
-PVM_KERNEL_DEB_ARTIFACT="${PVM_KERNEL_DEB_ARTIFACT:-linux-image-6.6.117-opencloudos9.cubesandbox.pvm.host-gbc75224fca7e_6.6.117-gbc75224fca7e-1_amd64.deb}"
+PVM_KERNEL_DEB_ARTIFACT="${PVM_KERNEL_DEB_ARTIFACT:-linux-image-6.6.117-opencloudos9.cubesandbox.pvm.host-gbcbb3eb62d58_6.6.117-gbcbb3eb62d58-1_amd64.deb}"
 case "${MIRROR}" in
   cn|CN|cnb|CNB)
     RELEASE_DOWNLOAD_BASE="https://cnb.cool/CubeSandbox/CubeSandbox/-/releases/download/${VERSION}"

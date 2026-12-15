@@ -1544,7 +1544,7 @@ bootstrap:
     #   canary/batch rollouts.
     upgradePolicy: IfAbsent
     # Basic regular expression matching both the RPM build
-    # (e.g. 6.6.117-45.16.cubesandbox.oc9.x86_64) and the DEB build
+    # (e.g. 6.6.117-45.20.cubesandbox.oc9.x86_64) and the DEB build
     # (e.g. 6.6.117-opencloudos9.cubesandbox.pvm.host-g<sha>).
     desiredKernelPattern: 'cubesandbox\.\(oc9\|pvm\.host\)'
     # KPTI (Kernel Page-Table Isolation) is disabled here because kvm_pvm on the
