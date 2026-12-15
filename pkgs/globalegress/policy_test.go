@@ -5,14 +5,15 @@ package globalegress
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
 
 func TestDefaultSpec(t *testing.T) {
 	s := DefaultSpec()
-	if s.Enabled || !s.AutoAllowDefaultDNS || !s.AutoDenyNodeLocal {
-		t.Fatalf("unexpected default flags (enabled must default to false): %+v", s)
+	if s.DenyEnabled {
+		t.Fatalf("unexpected default flags (deny_enabled must default to false): %+v", s)
 	}
 	if len(s.DenyOut) != 14 {
 		t.Fatalf("expected 14 RFC 6890 CIDRs, got %d", len(s.DenyOut))
@@ -50,6 +51,7 @@ func TestValidateTargets(t *testing.T) {
 	}
 
 	goodAllow := map[string]string{
+		"10.0.0.1/0":           "0.0.0.0/0",
 		"10.20.0.5/24":         "10.20.0.0/24",
 		"10.96.0.10:53:UDP":    "10.96.0.10:53:udp",
 		"10.96.0.10/32:53:tcp": "10.96.0.10:53:tcp",
@@ -65,7 +67,6 @@ func TestValidateTargets(t *testing.T) {
 
 	badAllow := []string{
 		"",
-		"0.0.0.0/0",
 		"10.0.0.1",
 		"10.0.0.0/24:80:tcp",
 		"10.0.0.1:0:tcp",
@@ -81,13 +82,21 @@ func TestValidateTargets(t *testing.T) {
 			t.Errorf("ValidateAllowTarget(%q) err=%v, want ErrValidation", raw, err)
 		}
 	}
+}
 
-	ip, port, ok := ParseAllowTCPPort("10.96.0.10/32:443:TCP")
-	if !ok || ip != "10.96.0.10" || port != 443 {
-		t.Fatalf("ParseAllowTCPPort got (%q, %d, %v)", ip, port, ok)
+func TestPolicyListLimitsAreIndependent(t *testing.T) {
+	rules := make([]string, MaxUserEntries+1)
+	for i := range rules {
+		rules[i] = fmt.Sprintf("10.0.%d.%d/32", i/256, i%256)
 	}
-	if _, _, ok := ParseAllowTCPPort("10.96.0.10:53:udp"); ok {
-		t.Fatal("expected UDP target to return ok=false from ParseAllowTCPPort")
+	full := rules[:MaxUserEntries]
+	if _, err := NormalizeSpec(Spec{AllowOut: full, DenyOut: full}); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []Spec{{AllowOut: rules}, {DenyOut: rules}} {
+		if _, err := NormalizeSpec(spec); !errors.Is(err, ErrValidation) {
+			t.Fatalf("expected oversized list to fail, got %v", err)
+		}
 	}
 }
 
@@ -95,26 +104,28 @@ func TestPolicyFileRoundTripAndStrictDecode(t *testing.T) {
 	pf := PolicyFile{
 		Revision: 7,
 		Spec: Spec{
-			Enabled:             false,
-			DenyOut:             []string{"192.168.0.1/16", "10.0.0.1/8", "10.0.0.0/8"},
-			AllowOut:            []string{"10.96.0.10/32:53:UDP", "10.20.0.5/24"},
-			AutoAllowDefaultDNS: true,
-			AutoDenyNodeLocal:   false,
+			DenyEnabled: false,
+			DenyOut:     []string{"192.168.0.1/16", "10.0.0.1/8", "10.0.0.0/8"},
+			AllowOut:    []string{"10.96.0.10/32:53:UDP", "10.20.0.5/24"},
 		},
 	}
 
-	data, err := MarshalPolicyFile(pf)
+	normalized, err := NormalizePolicyFile(pf)
 	if err != nil {
-		t.Fatalf("MarshalPolicyFile: %v", err)
+		t.Fatal(err)
+	}
+	data, err := EncodePolicyFile(normalized)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if strings.Contains(string(data), "updated_at") {
-		t.Fatalf("MarshalPolicyFile unexpectedly serialized updated_at in spec:\n%s", data)
+		t.Fatalf("EncodePolicyFile unexpectedly serialized updated_at in spec:\n%s", data)
 	}
 	parsed, err := ParsePolicyFile(data)
 	if err != nil {
 		t.Fatalf("ParsePolicyFile: %v", err)
 	}
-	if parsed.Revision != 7 || parsed.Spec.Enabled != false {
+	if parsed.Revision != 7 || parsed.Spec.DenyEnabled {
 		t.Fatalf("unexpected parsed file: %+v", parsed)
 	}
 	if strings.Join(parsed.Spec.DenyOut, ",") != "10.0.0.0/8,192.168.0.0/16" {
@@ -123,27 +134,20 @@ func TestPolicyFileRoundTripAndStrictDecode(t *testing.T) {
 	if strings.Join(parsed.Spec.AllowOut, ",") != "10.20.0.0/24,10.96.0.10:53:udp" {
 		t.Fatalf("unexpected allow_out: %v", parsed.Spec.AllowOut)
 	}
-	if !EqualPolicyFile(parsed, PolicyFile{
-		Revision: 7,
-		Spec: Spec{
-			Enabled:             false,
-			DenyOut:             []string{"10.0.0.0/8", "192.168.0.0/16"},
-			AllowOut:            []string{"10.20.0.0/24", "10.96.0.10:53:udp"},
-			AutoAllowDefaultDNS: true,
-			AutoDenyNodeLocal:   false,
-		},
-	}) {
-		t.Fatalf("EqualPolicyFile mismatch: %+v", parsed)
+	if !EqualPolicyFile(parsed, normalized) {
+		t.Fatalf("round trip: got %+v, want %+v", parsed, normalized)
 	}
 
-	// Missing required fields must fail closed rather than defaulting Enabled=false.
+	// Missing required fields must fail closed rather than defaulting DenyEnabled=false.
 	badInputs := []string{
 		`{}`,
+		string(data) + `{}`,
+		`{"revision":0,"spec":{"deny_enabled":false,"deny_out":[],"allow_out":[]}}`,
 		`{"revision":1}`,
 		`{"revision":1,"spec":{}}`,
-		`{"revision":1,"spec":{"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`,
-		`{"revision":-1,"spec":{"enabled":true,"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}}`,
-		`{"revision":1,"spec":{"enabled":true,"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true,"unknown":1}}`,
+		`{"revision":1,"spec":{"deny_out":[],"allow_out":[]}}`,
+		`{"revision":-1,"spec":{"deny_enabled":true,"deny_out":[],"allow_out":[]}}`,
+		`{"revision":1,"spec":{"deny_enabled":true,"deny_out":[],"allow_out":[],"unknown":1}}`,
 	}
 	for _, raw := range badInputs {
 		if _, err := ParsePolicyFile([]byte(raw)); !errors.Is(err, ErrValidation) {

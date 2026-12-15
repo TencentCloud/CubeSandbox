@@ -994,49 +994,57 @@ current Operator. See [stalled rollout recovery](https://cubesandbox.com/guide/k
 
 Clean those items using the platform runbook for the target environment.
 
-### Operator-managed network allowlist & platform global egress policy
+### Platform global egress policy
 
-`cubeNode.operatorAllowOut` is an administrator-owned list of IPv4 CIDRs or
-port-scoped targets (`<ipv4>:<port>:tcp|udp`, `<ipv4>:icmp`).
-It defaults to `[]`, preserving existing sandbox policy behavior. For example:
+CubeOps uses these values to seed a policy **only when the database has none**.
+Helm still validates chart values on upgrade and CubeOps checks boolean settings
+on startup. Restarts and upgrades never replace an existing policy.
 
 ```yaml
 cubeNode:
-  operatorAllowOut:
-    - 10.204.0.10:53:udp # replace with your managed resolver address
-    - 10.204.0.10:53:tcp
   network:
     globalEgressPolicy:
-      enabled: false       # default false: configure allow_out/deny_out via cubeopscli before enabling
+      denyEnabled: false
+      initialDenyOut: null  # 14 special-use IPv4 CIDRs; [] for none, or supply a replacement list
 ```
 
-`cubeNode.operatorAllowOut` is written to `common.operator_allow_out` via
-`CUBE_SANDBOX_OPERATOR_ALLOW_OUT` (restart Cubelet after changing it). It is
-layered onto every sandbox's `allow_out` and automatically exempted from the
-platform global deny list, and sandbox callers cannot remove or override it.
+**Upgrading from master:** preserve the old release's values, including
+`cubeNode.operatorAllowOut`. For example, save `helm get values cube -n cube-system -o yaml`
+to a protected file and pass it as the first `-f` to `helm upgrade`, before new overrides.
+Discarding those values loses the migration input. Only an upgrade imports the old
+IPv4 CIDRs into `allow_out` unchanged; Cubelet no longer reads a local allowlist.
+Use `helm template --is-upgrade` to check this path offline.
 
-`cubeNode.network.globalEgressPolicy.enabled` controls only the initial
-`enabled` state seeded when no policy record exists in the database yet
-(default `false`, pre-populated with the 14 RFC 6890 non-public IPv4 CIDRs,
-`auto_allow_default_dns: true`, and `auto_deny_node_local: true`):
+Helm rejects invalid nameserver addresses and blank or invalid IPv4 CIDRs in
+`initialDenyOut`. IPv6 nameservers are valid for the guest but do not create global rules.
+Each IPv4 address in `cubeNode.dns.sandbox.nameservers` adds only `:53:udp` and
+`:53:tcp` to the initial allow list. With `followNodeDns: true` and no explicit
+nameservers, CubeOps reads its Pod's `/etc/resolv.conf` once. Discovery failure
+logs a warning and does not block startup. Verify the actual guest resolvers
+on every node and add missing entries manually; node-specific DNS and per-sandbox
+overrides are not collected or tracked.
+If both follow-node DNS and explicit nameservers are off, the chart seeds TCP/UDP
+53 for the packaged Cubelet default (`119.29.29.29`).
 
-- **Recommended rollout**: Keep `enabled: false` during installation, then
-  inspect and customize exemptions (`allow_out` / `deny_out`) before turning
-  enforcement on:
+Inspect the stored policy and node convergence before enabling deny rules.
+Use the CLI or CubeOps API for subsequent edits. `--allow` and `--deny` each
+replace the entire supplied list, so include all entries to keep, including DNS.
 
-  ```bash
-  cubeopscli cluster global-egress get
-  cubeopscli cluster global-egress set --allow 10.20.0.5:443:tcp --enabled=true
-  ```
+```bash
+cubeopscli cluster global-egress get
+cubeopscli cluster global-egress set --deny-enabled=true
+```
 
-- **Initial provisioning only**: Subsequent Helm upgrades leave the stored
-  policy untouched; manage ongoing changes via `cubeopscli cluster global-egress set`
-  or the CubeOps API. During rolling upgrades, verify node compatibility and
-  `synced` convergence before enabling enforcement.
-- **Exemptions**: Entries in `allow_out` only skip the platform deny list —
-  per-sandbox egress rules still apply.
-- **Hairpin**: When enabled with `auto_deny_node_local: true` (default),
-  same-host `nodeIP:hostPort` hairpin is blocked until the node IP is exempted.
-- **Operator walkthrough**: See the [Network Policy Operator Walkthrough](../../../docs/guide/network-policy.md#operator-walkthrough)
-  ([中文](../../../docs/zh/guide/network-policy.md#运维操作指南)) for a complete
-  `policy.yaml` example, backup/rollback steps, and upgrade checks.
+See [global egress policy](../../../docs/guide/network-policy.md#platform-global-egress-policy)
+and [upgrade compatibility](../../../docs/guide/network-policy.md#upgrade-compatibility)
+for custom DNS in existing sandboxes and HostPort connections after idle expiry.
+
+**从 master 升级：** 用 `helm get values cube -n cube-system -o yaml` 将旧配置保存到受保护的文件，
+升级时用第一个 `-f` 传入，保留原 `cubeNode.operatorAllowOut`。仅升级时会将旧 IPv4 CIDR 原样用于初始化。
+`denyEnabled` 默认 `false`；`initialDenyOut` 为 `null` 时使用 14 条内置特殊用途 IPv4 网段，`[]` 表示空列表。
+Helm 会拒绝非法 DNS 地址及 `initialDenyOut` 中的空白或非法 IPv4 CIDR。IPv6 DNS 可供沙箱使用，但不生成全局规则。
+显式配置的 IPv4 DNS 仅添加 UDP/TCP 53 端口。未指定 DNS 且 `followNodeDns: true` 时，CubeOps 从自身 Pod
+探测 DNS，失败只告警。未指定 DNS 且关闭跟随时，初始化放行 Cubelet 内置 DNS `119.29.29.29` 的 UDP/TCP 53。
+请逐台核对实际 DNS 并手动补齐。已有数据库策略不会被覆盖，后续用 CLI 或 API 修改；
+`--allow` 和 `--deny` 分别替换整个列表，注意保留 DNS。
+存量沙箱的自定义 DNS 和 HostPort 会话超时后的重连要求见[升级兼容性](../../../docs/zh/guide/network-policy.md#升级兼容性)。

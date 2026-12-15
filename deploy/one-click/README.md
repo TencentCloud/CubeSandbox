@@ -345,16 +345,41 @@ After a control-node installation, open the dashboard at:
 http://<target-host>:12088
 ```
 
-### Platform Global Egress Policy (post-install)
+### Platform global egress policy
 
-Fresh installations seed the cluster-wide platform global egress policy with `enabled: false` (`CUBE_OPS_GLOBAL_EGRESS_ENABLED=false` by default) and the 14 RFC 6890 non-public IPv4 CIDRs pre-populated in `deny_out` (`auto_allow_default_dns: true`, `auto_deny_node_local: true`). Configure any required internal allowlist/denylist rules after installation and then enable enforcement:
+CubeOps uses these settings to seed a policy **only when the database has none**.
+It still validates boolean settings on every startup.
+In `.env`, `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false` leaves deny rules
+off. Leave `CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` unset or empty for the 14
+special-use IPv4 CIDRs, set it to `[]` for none, or supply a comma-separated
+replacement list.
+
+On a single host, use `--mode=upgrade` to preserve the previous configuration.
+Before replacing `Cubelet/dynamicconf/conf.yaml`, the installer saves it under
+`<install-root>/.backup/upgrade-<timestamp>/Cubelet/dynamicconf/conf.yaml`.
+Before stopping services, the installer uses the bundled `cubeopscli` offline
+to validate and copy legacy `common.operator_allow_out` IPv4 CIDRs into
+`CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` and adds only `:53:udp` and `:53:tcp`
+for IPv4 `common.default_dns_servers` from the old installation and new package.
+Invalid legacy CIDRs stop the upgrade. A fresh install uses the package's DNS
+defaults. If DNS discovery fails, installation
+continues with a warning; review the backup and add missing entries manually.
+
+On separate control and compute hosts, no rules are collected from compute
+hosts. Review each host's backup and actual guest DNS, then merge the required
+entries manually on the control host. Each grant now applies to every node,
+not just the original host. For an existing policy, use the CLI
+or CubeOps API: reinstalling or editing `.env` never changes the stored policy.
+`--allow` and `--deny` each replace a whole list; repeat the flag for every
+entry to keep, including DNS. Verify the policy and node convergence before
+enabling deny rules:
 
 ```bash
 cubeopscli cluster global-egress get
-cubeopscli cluster global-egress set --allow <vpc-or-dns-target> --enabled=true
+cubeopscli cluster global-egress set --deny-enabled=true
 ```
 
-See [Network Policy · Operator Walkthrough](../../docs/guide/network-policy.md#operator-walkthrough) for a complete `policy.yaml` example, convergence checks, rollback steps, and rolling-upgrade notes.
+See [global egress policy](../../docs/guide/network-policy.md#platform-global-egress-policy) for a complete `policy.yaml` example, convergence checks and rollback. Before upgrading from `master`, review [custom DNS in existing sandboxes and HostPort reconnection after idle expiry](../../docs/guide/network-policy.md#upgrade-compatibility).
 
 Before installation, you can explicitly set the current node's internal IP in `.env`. If not set, `install.sh` will attempt to auto-detect the IPv4 address of `eth0`:
 

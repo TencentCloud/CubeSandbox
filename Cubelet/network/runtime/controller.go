@@ -93,14 +93,10 @@ type NetworkController struct {
 	// CubeEgressAdminURL is empty (dev / test setups). The push and
 	// delete sites tolerate nil; the dump endpoint exposes the current
 	// state regardless of whether an adapter is configured.
-	cubeEgressAdapter           CubeEgressAdapter
-	legacyStateDir              string
-	nodeLocalDenyCIDRs          []string
-	globalEgressSyncMu          sync.Mutex
-	globalEgressAppliedDigest   [32]byte
-	globalEgressHasApplied      bool
-	globalEgressAppliedRevision int64
-	globalEgressWatchInterval   time.Duration
+	cubeEgressAdapter CubeEgressAdapter
+	legacyStateDir    string
+	// Only the initial sync and then the single polling loop write this digest.
+	globalEgressAppliedDigest [32]byte
 }
 
 // mustNewTapPool is used only for default dependency construction. A failure
@@ -117,18 +113,17 @@ func mustNewTapPool() *TapPool {
 // networkControllerDeps collects test seams for kernel-facing dependencies.
 // Production construction fills these with real adapters in NewNetworkController.
 type networkControllerDeps struct {
-	store              *stateStore
-	allocator          *ipAllocator
-	ports              *PortBinder
-	device             *systemnet.HostDevice
-	cubeDev            *systemnet.CubeDev
-	cubeRouter         *systemnet.CubeRouter
-	tapAdapter         TapDeviceAdapter
-	cubevsAdapter      CubeVSAdapter
-	cubeEgressAdapter  CubeEgressAdapter
-	tapPool            *TapPool
-	locks              *SandboxLocks
-	nodeLocalDenyCIDRs []string
+	store             *stateStore
+	allocator         *ipAllocator
+	ports             *PortBinder
+	device            *systemnet.HostDevice
+	cubeDev           *systemnet.CubeDev
+	cubeRouter        *systemnet.CubeRouter
+	tapAdapter        TapDeviceAdapter
+	cubevsAdapter     CubeVSAdapter
+	cubeEgressAdapter CubeEgressAdapter
+	tapPool           *TapPool
+	locks             *SandboxLocks
 }
 
 // newNetworkControllerFromDeps validates dependencies and builds the in-memory
@@ -157,21 +152,20 @@ func newNetworkControllerFromDeps(cfg Config, deps networkControllerDeps) (*Netw
 		deps.locks = NewSandboxLocks()
 	}
 	return &NetworkController{
-		cfg:                cfg,
-		store:              deps.store,
-		allocator:          deps.allocator,
-		ports:              deps.ports,
-		device:             deps.device,
-		cubeDev:            deps.cubeDev,
-		cubeRouter:         deps.cubeRouter,
-		tapAdapter:         deps.tapAdapter,
-		cubevsAdapter:      deps.cubevsAdapter,
-		locks:              deps.locks,
-		states:             make(map[string]*managedState),
-		tapPool:            deps.tapPool,
-		cubeEgressAdapter:  deps.cubeEgressAdapter,
-		legacyStateDir:     defaultLegacyStateDir,
-		nodeLocalDenyCIDRs: append([]string(nil), deps.nodeLocalDenyCIDRs...),
+		cfg:               cfg,
+		store:             deps.store,
+		allocator:         deps.allocator,
+		ports:             deps.ports,
+		device:            deps.device,
+		cubeDev:           deps.cubeDev,
+		cubeRouter:        deps.cubeRouter,
+		tapAdapter:        deps.tapAdapter,
+		cubevsAdapter:     deps.cubevsAdapter,
+		locks:             deps.locks,
+		states:            make(map[string]*managedState),
+		tapPool:           deps.tapPool,
+		cubeEgressAdapter: deps.cubeEgressAdapter,
+		legacyStateDir:    defaultLegacyStateDir,
 	}, nil
 }
 
@@ -179,6 +173,9 @@ func newNetworkControllerFromDeps(cfg Config, deps networkControllerDeps) (*Netw
 // deliberate: host devices and cubevs are prepared first, then durable state and
 // legacy state are reconciled with live TAP/kernel inventory.
 func NewNetworkController(cfg Config) (NetworkRuntime, error) {
+	if cfg.GlobalEgressPolicyPath == "" {
+		cfg.GlobalEgressPolicyPath = cubeletconfig.GetGlobalEgressPolicyPath()
+	}
 	deps, err := newProductionControllerDeps(cfg)
 	if err != nil {
 		return nil, err
@@ -187,20 +184,14 @@ func NewNetworkController(cfg Config) (NetworkRuntime, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Register the config watcher before the initial sync so no hotswap event
-	// arriving between startup config load and watcher registration is lost.
-	// SyncGlobalEgressPolicy serializes concurrent calls.
-	cubeletconfig.AppendConfigWatcher(&globalEgressConfigWatcher{controller: controller})
-	// Sync global_allow_out and global_deny_out before recovering or admitting
-	// any sandbox. On a fresh cold start without dynamicconf/global-egress.json,
-	// this initializes empty maps (enabled=false, revision=0); if an existing
-	// local policy file is invalid or BPF map programming fails, startup fails.
-	if err := controller.SyncGlobalEgressPolicy(cubeletconfig.GetConfig()); err != nil {
-		return nil, fmt.Errorf("sync global egress policy failed: %w", err)
-	}
-	controller.startGlobalEgressPolicyWatcher(context.Background())
+	// Apply a cached policy before recovery when available. A missing/bad file
+	// gates new sandboxes, not recovery, heartbeats or subsequent retries.
+	controller.syncGlobalEgressPolicy()
 	if err := controller.startControllerRuntime(); err != nil {
 		return nil, err
+	}
+	if cfg.GlobalEgressPolicyPath != "" {
+		go controller.watchGlobalEgressPolicy(context.Background(), 5*time.Second)
 	}
 	return controller, nil
 }
@@ -240,16 +231,15 @@ func newProductionControllerDeps(cfg Config) (networkControllerDeps, error) {
 		return networkControllerDeps{}, err
 	}
 	return networkControllerDeps{
-		store:              store,
-		allocator:          allocator,
-		ports:              ports,
-		device:             device,
-		cubeDev:            cubeDev,
-		cubeRouter:         cubeRouter,
-		tapAdapter:         newRealTapDeviceAdapter(cfg.CIDR),
-		cubevsAdapter:      newRealCubeVSAdapter(),
-		cubeEgressAdapter:  newCubeEgressAdapterFromConfig(cfg),
-		nodeLocalDenyCIDRs: collectNodeLocalGlobalDenyCIDRs(cfg, device, cubeRouter),
+		store:             store,
+		allocator:         allocator,
+		ports:             ports,
+		device:            device,
+		cubeDev:           cubeDev,
+		cubeRouter:        cubeRouter,
+		tapAdapter:        newRealTapDeviceAdapter(cfg.CIDR),
+		cubevsAdapter:     newRealCubeVSAdapter(),
+		cubeEgressAdapter: newCubeEgressAdapterFromConfig(cfg),
 	}, nil
 }
 
@@ -569,6 +559,9 @@ func (s *NetworkController) EnsureNetwork(ctx context.Context, req *EnsureNetwor
 	}
 	s.mu.Unlock()
 	pre.inmemLookup = time.Since(stageStart)
+	if err := cubeletconfig.GlobalEgressReadiness(s.cfg.GlobalEgressPolicyPath); err != nil {
+		return nil, err
+	}
 	stageStart = time.Now()
 	for _, kind := range []StateFileKind{StateFileCreating, StateFileSuccess, StateFileDeleting} {
 		if s.store.Exists(req.SandboxID, kind) {
@@ -633,15 +626,7 @@ func (s *NetworkController) UpdateNetworkPolicy(ctx context.Context, req *Update
 		req.SandboxID, state.SandboxIP, formatCubeNetworkConfig(req.CubeNetworkConfig),
 	)
 
-	// A sandbox created before the runtime recorded its resolvers has them in
-	// its installed AllowOut but nowhere we can identify them, so fall back to
-	// the caller's list rather than silently revoking DNS. Persisting it below
-	// means each sandbox needs the fallback at most once.
-	resolverCIDRs := state.DNSAllowOutCIDRs
-	if len(resolverCIDRs) == 0 {
-		resolverCIDRs = req.DNSAllowOutCIDRs
-	}
-	cfg := withDNSResolverAllowOut(cloneCubeNetworkConfig(req.CubeNetworkConfig), resolverCIDRs)
+	cfg := WithDNSResolverAllowOut(req.CubeNetworkConfig, state.ExplicitDNSCIDRs)
 	if err := s.syncEgressPolicy(ctx, state, cfg); err != nil {
 		return fmt.Errorf("sync CubeEgress policy for sandbox %s: %w", req.SandboxID, err)
 	}
@@ -651,7 +636,6 @@ func (s *NetworkController) UpdateNetworkPolicy(ctx context.Context, req *Update
 
 	s.mu.Lock()
 	state.CubeNetworkConfig = cfg
-	state.DNSAllowOutCIDRs = resolverCIDRs
 	s.mu.Unlock()
 
 	if err := s.store.RewriteSuccess(&state.persistedState); err != nil {
@@ -717,7 +701,7 @@ func (s *NetworkController) createState(ctx context.Context, req *EnsureNetworkR
 			ARPNeighbors:      slices.Clone(req.ARPNeighbors),
 			PortMappings:      actualMappings,
 			CubeNetworkConfig: cloneCubeNetworkConfig(req.CubeNetworkConfig),
-			DNSAllowOutCIDRs:  slices.Clone(req.DNSAllowOutCIDRs),
+			ExplicitDNSCIDRs:  slices.Clone(req.DNSAllowOutCIDRs),
 			PersistMetadata:   s.persistMetadata(req.PersistMetadata, tap.Name, tap.IP.String()),
 		},
 		tap: tap,

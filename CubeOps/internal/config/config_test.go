@@ -475,7 +475,7 @@ default_paused_release_ratio: 1.5
 	}
 }
 
-func TestGlobalEgressEnabledEnvOverride(t *testing.T) {
+func TestGlobalEgressEnvOverride(t *testing.T) {
 	dir := t.TempDir()
 	yamlPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(yamlPath, []byte(`database_url: "mysql://root:pass@127.0.0.1:3306/testdb"
@@ -483,22 +483,36 @@ func TestGlobalEgressEnabledEnvOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CUBE_OPS_CONFIG", yamlPath)
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_ENABLED", "")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED", "")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT", "")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT", "")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS", "")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load default: %v", err)
 	}
-	if cfg.GlobalEgressEnabled {
-		t.Fatal("expected GlobalEgressEnabled default=false")
+	if cfg.GlobalEgress != (GlobalEgressConfig{}) {
+		t.Fatalf("unexpected defaults: %+v", cfg.GlobalEgress)
 	}
 
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_ENABLED", "true")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED", "true")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT", "[]")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT", "10.0.0.0/24,10.0.0.1:53:udp")
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS", "true")
 	cfg, err = Load()
 	if err != nil {
 		t.Fatalf("Load override: %v", err)
 	}
-	if !cfg.GlobalEgressEnabled {
-		t.Fatal("expected GlobalEgressEnabled=true from env override")
+	want := GlobalEgressConfig{
+		DenyOutEnabled: true, InitialDenyOut: "[]",
+		InitialAllowOut: "10.0.0.0/24,10.0.0.1:53:udp", InitialAllowFollowDNS: true,
+	}
+	if cfg.GlobalEgress != want {
+		t.Fatalf("unexpected overrides: %+v", cfg.GlobalEgress)
+	}
+	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS", "sometimes")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid boolean accepted")
 	}
 }

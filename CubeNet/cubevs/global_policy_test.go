@@ -2,17 +2,21 @@ package cubevs
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
 	"reflect"
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/miekg/dns"
 	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 	"golang.org/x/sys/unix"
 )
 
 func TestGlobalPolicyTargetValidation(t *testing.T) {
 	allowValid := map[string]string{
+		"0.0.0.0/0":            "0.0.0.0/0",
+		"10.20.0.1/0":          "0.0.0.0/0",
 		"10.20.0.0/24":         "10.20.0.0/24",
 		" 10.20.0.5/32 ":       "10.20.0.5/32",
 		"10.20.0.99/24":        "10.20.0.0/24",
@@ -33,7 +37,7 @@ func TestGlobalPolicyTargetValidation(t *testing.T) {
 	}
 
 	allowInvalid := []string{
-		"", "10.0.0.1", "0.0.0.0/0", "10.20.0.1/0",
+		"", "10.0.0.1",
 		"api.example.com", "10.20.0.0/24:443:tcp",
 		"10.20.0.5:0:tcp", "10.20.0.5:080:tcp", "10.20.0.5:65536:tcp",
 		"10.20.0.5:80:sctp", "::1/128",
@@ -186,13 +190,24 @@ func TestGlobalEgressDeniedBPF(t *testing.T) {
 	check("10.96.0.10", 53, unix.IPPROTO_UDP, false)
 	check("169.254.169.254", 80, unix.IPPROTO_TCP, false)
 
-	// Disabling global egress (enabled: true -> false) clears both maps cleanly.
-	if err := syncGlobalMaps(allowMap, denyMap, nil, nil); err != nil {
-		t.Fatalf("syncGlobalMaps empty: %v", err)
+	// Disabling deny leaves explicit global allows in place.
+	if err := syncGlobalMaps(allowMap, denyMap, allowDesired2, nil); err != nil {
+		t.Fatalf("syncGlobalMaps without deny: %v", err)
+	}
+	if got, err := dumpGlobalAllowMapEntries(allowMap); err != nil || !reflect.DeepEqual(got, []string{"10.96.0.10:53:udp"}) {
+		t.Fatalf("allow after disabling deny = %v, err=%v", got, err)
 	}
 	check("10.30.0.42", 8443, unix.IPPROTO_TCP, false)
 	check("10.96.0.10", 53, unix.IPPROTO_TCP, false)
 	check("10.96.0.10", 53, unix.IPPROTO_UDP, false)
+
+	// An invalid prefix forces the allow insertion to fail. The new deny
+	// must not have been installed before its exemption.
+	invalid := map[lpmKeyV3]uint32{{Prefixlen: 65}: 1}
+	if err := syncGlobalMaps(allowMap, denyMap, invalid, denyDesired2); err == nil {
+		t.Fatal("expected invalid global allow prefix to fail")
+	}
+	check("10.30.0.42", 8443, unix.IPPROTO_TCP, false)
 }
 
 func (env *portmapTestEnv) runFromCubeRaw(t *testing.T, pkt []byte) (uint32, portmapRedirectRecord) {
@@ -235,12 +250,6 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 	env.setMvmMeta(t, 7, hairpinVmAIP)
 	env.setSnatIPs(t, hairpinNodeIP, hairpinSnatPort)
 
-	globalAllow := env.coll.Maps["global_allow_out"]
-	globalDeny := env.coll.Maps["global_deny_out"]
-	if globalAllow == nil || globalDeny == nil {
-		t.Fatal("global_allow_out or global_deny_out map missing")
-	}
-
 	const privateTarget = "10.20.0.5"
 	const targetPort = uint16(8080)
 
@@ -266,12 +275,8 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 
 	// 1) Install global_deny_out = 10.0.0.0/8. Even though sandbox allow_out_v3
 	// has 10.20.0.5/32, global_deny_out MUST reject SYN with RST.
-	aMap, dMap, _ := compileGlobalEgressPolicy(GlobalEgressPolicyOptions{
-		DenyOut: []string{"10.0.0.0/8"},
-	})
-	if err := syncGlobalMaps(globalAllow, globalDeny, aMap, dMap); err != nil {
-		t.Fatalf("sync global deny: %v", err)
-	}
+	deny := []string{"10.0.0.0/8"}
+	env.setGlobalPolicy(t, nil, deny)
 	syn := buildTCPPacket(hairpinInnerIP, privateTarget, hairpinClientPort, targetPort, 1000, 0, tcpFlagSYN)
 	ret, out, rec := env.runFromCube(t, syn)
 	if ret != tcActRedirectRet || rec.Ifindex != env.ifindex || !out.rst {
@@ -281,15 +286,8 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 		t.Fatal("globally denied SYN unexpectedly created an egress session")
 	}
 
-	// 2) Add privateTarget:8080:tcp to global_allow_out -> skips global_deny_out,
-	// hits sandbox allow_out_v3 -> TCP SYN succeeds and opens session.
-	aMap, dMap, _ = compileGlobalEgressPolicy(GlobalEgressPolicyOptions{
-		AllowOut: []string{"10.20.0.5:8080:tcp", "10.20.0.5:5353:udp", "10.20.0.5:icmp"},
-		DenyOut:  []string{"10.0.0.0/8"},
-	})
-	if err := syncGlobalMaps(globalAllow, globalDeny, aMap, dMap); err != nil {
-		t.Fatalf("sync global allow: %v", err)
-	}
+	// 2) Global allow overrides global deny and skips the sandbox maps.
+	env.setGlobalPolicy(t, []string{"10.20.0.5:8080:tcp", "10.20.0.5:5353:udp", "10.20.0.5:icmp"}, deny)
 	ret, _, rec = env.runFromCube(t, syn)
 	if ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
 		t.Fatalf("SYN after global_allow_out: ret=%d rec=%+v, want redirect to node NIC", ret, rec)
@@ -310,12 +308,7 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 
 	// 3) Runtime revocation: remove from global_allow_out while sessions are live.
 	// Next packet on TCP/UDP/ICMP must be blocked immediately AND delete session.
-	aMap, dMap, _ = compileGlobalEgressPolicy(GlobalEgressPolicyOptions{
-		DenyOut: []string{"10.0.0.0/8"},
-	})
-	if err := syncGlobalMaps(globalAllow, globalDeny, aMap, dMap); err != nil {
-		t.Fatalf("revoke global allow: %v", err)
-	}
+	env.setGlobalPolicy(t, nil, deny)
 
 	ack := buildTCPPacket(hairpinInnerIP, privateTarget, hairpinClientPort, targetPort, 1001, 2001, tcpFlagACK)
 	ret, out, rec = env.runFromCube(t, ack)
@@ -369,21 +362,147 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 		t.Fatalf("UDP/53 DNS to globally denied IP: ret=%d rec=%+v, want TC_ACT_SHOT", ret, rec)
 	}
 
-	// 4) Global allow does NOT bypass sandbox deny_out (alwaysDeniedSandboxCIDRs):
-	// remove privateTarget from sandbox allow_out_v3 while keeping it in global_allow_out.
+	// 4) A global allow alone overrides the sandbox deny for all protocols.
 	if err := allowInner.Delete(&allowKey); err != nil {
 		t.Fatalf("delete sandbox allow: %v", err)
 	}
-	aMap, dMap, _ = compileGlobalEgressPolicy(GlobalEgressPolicyOptions{
-		AllowOut: []string{"10.20.0.5/32"},
-		DenyOut:  []string{"10.0.0.0/8"},
-	})
-	if err := syncGlobalMaps(globalAllow, globalDeny, aMap, dMap); err != nil {
-		t.Fatalf("re-add global allow: %v", err)
+	env.setGlobalPolicy(t, []string{"0.0.0.0/0"}, nil)
+	for _, pkt := range [][]byte{syn, udpPkt, icmpPkt} {
+		if ret, rec := env.runFromCubeRaw(t, pkt); ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
+			t.Fatalf("global allow proto=%d: ret=%d rec=%+v, want direct redirect", pkt[23], ret, rec)
+		}
 	}
-	ret, out, rec = env.runFromCube(t, syn)
+
+	// 5) No policy_version bump: all three must still fall back to sandbox deny.
+	env.setGlobalPolicy(t, nil, nil)
+	ret, out, rec = env.runFromCube(t, ack)
 	if ret != tcActRedirectRet || rec.Ifindex != env.ifindex || !out.rst {
-		t.Fatalf("global_allow_out bypassed sandbox deny_out: ret=%d rst=%v rec=%+v, want RST", ret, out.rst, rec)
+		t.Fatalf("sandbox fallback: ret=%d rst=%v rec=%+v, want RST", ret, out.rst, rec)
+	}
+	if _, ok := env.egressSession(t, hairpinVmAIP, privateTarget, hairpinClientPort, targetPort, 7); ok {
+		t.Fatal("TCP session survived sandbox deny")
+	}
+	for key, pkt := range map[portmapSessionKey][]byte{udpKey: udpPkt, icmpKey: icmpPkt} {
+		if ret, rec := env.runFromCubeRaw(t, pkt); ret != 2 || rec.Calls != 0 {
+			t.Fatalf("sandbox fallback proto=%d: ret=%d rec=%+v, want drop", key.Protocol, ret, rec)
+		}
+		if err := env.egress.Lookup(&key, &dummySess); !errors.Is(err, ebpf.ErrKeyNotExist) {
+			t.Fatalf("session proto=%d after sandbox deny: %v, want gone", key.Protocol, err)
+		}
+	}
+}
+
+func (env *portmapTestEnv) setGlobalPolicy(t *testing.T, allow, deny []string) {
+	t.Helper()
+	a, d, err := compileGlobalEgressPolicy(GlobalEgressPolicyOptions{AllowOut: allow, DenyOut: deny})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syncGlobalMaps(env.coll.Maps[MapNameGlobalAllowOut], env.coll.Maps[MapNameGlobalDenyOut], a, d); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGlobalAllowAdoptionAndL7PathChanges(t *testing.T) {
+	env := loadPortmapTestEnv(t)
+	env.setMvmMeta(t, 7, hairpinVmAIP)
+	env.setSnatIPs(t, hairpinNodeIP, hairpinSnatPort)
+	const port = 443
+	allow := []string{hairpinExternalIP + ":443:tcp"}
+	syn := buildTCPPacket(hairpinInnerIP, hairpinExternalIP, hairpinClientPort, port, 1000, 0, tcpFlagSYN)
+	ack := buildTCPPacket(hairpinInnerIP, hairpinExternalIP, hairpinClientPort, port, 1001, 2001, tcpFlagACK)
+	send := func(pkt []byte, dst uint32, global uint8) {
+		t.Helper()
+		ret, out, rec := env.runFromCube(t, pkt)
+		if ret != tcActRedirectRet || rec.Ifindex != dst || out.rst {
+			t.Fatalf("ret=%d rst=%v rec=%+v, want redirect to %d", ret, out.rst, rec, dst)
+		}
+		sess, ok := env.egressSession(t, hairpinVmAIP, hairpinExternalIP, hairpinClientPort, port, 7)
+		if !ok || sess.GlobalAllowed != global {
+			t.Fatalf("session=%+v exists=%v, want global_allowed=%d", sess, ok, global)
+		}
+	}
+	wantReset := func() {
+		t.Helper()
+		ret, out, rec := env.runFromCube(t, ack)
+		if ret != tcActRedirectRet || rec.Ifindex != env.ifindex || !out.rst {
+			t.Fatalf("path change ret=%d rst=%v rec=%+v, want reset", ret, out.rst, rec)
+		}
+		if _, ok := env.egressSession(t, hairpinVmAIP, hairpinExternalIP, hairpinClientPort, port, 7); ok {
+			t.Fatal("session survived path change")
+		}
+	}
+
+	// An existing direct session adopts global authorization and can fall
+	// back to a compatible sandbox decision without reconnecting.
+	send(syn, hairpinNodeIfindex, 0)
+	env.setGlobalPolicy(t, allow, nil)
+	send(ack, hairpinNodeIfindex, 1)
+	env.setGlobalPolicy(t, nil, nil)
+	send(ack, hairpinNodeIfindex, 0)
+
+	// A DNS-learned L7 row does not bump policy_version. Changing between
+	// proxy and direct paths still requires retirement in either direction.
+	env.setGlobalPolicy(t, allow, nil)
+	send(ack, hairpinNodeIfindex, 1)
+	inner := env.newInnerMap(t, env.allowInner, "allow_https")
+	key := lpmKeyV3{Prefixlen: 56, IP: ipToUint32(net.ParseIP(hairpinExternalIP)), Port: htons(port), Proto: ipprotoTCP}
+	value := netPolicyValueV3{KeyPrefixlen: 56, Flags: netPolicyFlagL7Required, Scheme: L7SchemeHTTPS}
+	if err := inner.Put(&key, &value); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.allowOut.Put(&env.ifindex, inner); err != nil {
+		t.Fatal(err)
+	}
+	env.setGlobalPolicy(t, nil, nil)
+	wantReset()
+	send(syn, hairpinGwIfindex, 0)
+	env.setGlobalPolicy(t, allow, nil)
+	wantReset()
+	send(syn, hairpinNodeIfindex, 1)
+}
+
+func TestGlobalAllowResolverStillTracksDNS(t *testing.T) {
+	env := loadPortmapTestEnv(t)
+	env.setSnatIPs(t, hairpinNodeIP, hairpinSnatPort)
+	env.denyAll(t)
+	env.setGlobalPolicy(t, []string{testSrvIP + ":53:udp"}, []string{"0.0.0.0/0"})
+	meta := mvmMetadata{IP: ipToUint32(net.ParseIP(hairpinVmAIP)), DNSPolicyFlags: dnsPolicyFlagLearningEnabled}
+	if err := env.mvmMeta.Put(&env.ifindex, &meta); err != nil {
+		t.Fatal(err)
+	}
+	inner, err := newInnerDNSAllowMap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inner.Close()
+	const name = "api.example.com"
+	key, value, err := makeDNSAllowRule(name, netPolicyFlagL7Required)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inner.Put(&key, &value); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.coll.Maps[MapNameDNSAllowV2].Put(&env.ifindex, inner); err != nil {
+		t.Fatal(err)
+	}
+
+	query := new(dns.Msg).SetQuestion(dns.Fqdn(name), dns.TypeA)
+	pkt := buildUDPPacket(hairpinInnerIP, testSrvIP, hairpinClientPort, 53)
+	pkt = append(pkt[:testDNSOff], packDNS(t, query)...)
+	binary.BigEndian.PutUint16(pkt[16:18], uint16(len(pkt)-testEthLen))
+	binary.BigEndian.PutUint16(pkt[38:40], uint16(len(pkt)-testEthLen-testIPLen))
+	if ret, rec := env.runFromCubeRaw(t, pkt); ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
+		t.Fatalf("DNS query: ret=%d rec=%+v, want direct redirect", ret, rec)
+	}
+	trackKey := dnsQueryTrackKey{
+		Ifindex: env.ifindex, ServerIP: ipToUint32(net.ParseIP(testSrvIP)),
+		SourcePort: htons(hairpinClientPort), DNSID: htons(query.Id), QnameHash: dnsWireQNameHash(name),
+	}
+	var track dnsQueryTrackValue
+	if err := env.coll.Maps[MapNameDNSQueryTrack].Lookup(&trackKey, &track); err != nil || track.Flags != netPolicyFlagL7Required {
+		t.Fatalf("expected pending L7 query for DNS learning, track=%+v err=%v", track, err)
 	}
 }
 
@@ -418,6 +537,7 @@ func TestPortMappingUnsolicitedNonSYNEgressBlocked(t *testing.T) {
 func TestGatewayTrafficHardening(t *testing.T) {
 	env := loadPortmapTestEnv(t)
 	env.setMvmMeta(t, 3, hairpinVmBIP)
+	env.setGlobalPolicy(t, nil, []string{"0.0.0.0/0"})
 
 	const mvmGatewayIP = "169.254.68.5"
 
@@ -483,19 +603,9 @@ func TestHairpinBlockedWhenNodeIPInGlobalDenyOut(t *testing.T) {
 	env.setRemoteMapping(t)
 	env.setSnatIPs(t, hairpinNodeIP, hairpinSnatPort)
 
-	globalAllow := env.coll.Maps["global_allow_out"]
-	globalDeny := env.coll.Maps["global_deny_out"]
-	aMap, dMap, err := compileGlobalEgressPolicy(GlobalEgressPolicyOptions{
-		DenyOut: []string{hairpinNodeIP + "/32"},
-	})
-	if err != nil {
-		t.Fatalf("compile global deny: %v", err)
-	}
-	if err := syncGlobalMaps(globalAllow, globalDeny, aMap, dMap); err != nil {
-		t.Fatalf("sync global deny: %v", err)
-	}
+	env.setGlobalPolicy(t, nil, []string{hairpinNodeIP + "/32"})
 
-	// With auto_deny_node_local (nodenic_ip/32 in global_deny_out), same-host
+	// With nodenic_ip/32 in global_deny_out, same-host
 	// nodeIP:hostPort hairpin is intentionally rejected unless explicitly
 	// exempted via global_allow_out.
 	syn := buildTCPPacket(hairpinInnerIP, hairpinNodeIP, hairpinClientPort, hairpinHostPort, 1000, 0, tcpFlagSYN)
@@ -616,13 +726,9 @@ func TestNodenicPortMappingRejectsUnsolicitedNonSYN(t *testing.T) {
 	}
 }
 
-// TestPortMappingReapedSessionNotRebuiltWhenGlobalEgressDisabled documents and
-// pins the intentional strict stateful HostPort behavior even when global
-// egress enforcement is disabled (both global BPF maps empty): once a
-// PORT_MAPPING_PACKET session is reaped (e.g. after the 3h tcpCTEstablished
-// idle timeout without keepalives), neither direction rebuilds or forwards
-// non-SYN packets statelessly.
-func TestPortMappingReapedSessionNotRebuiltWhenGlobalEgressDisabled(t *testing.T) {
+// HostPort remains stateful even with both global policy maps empty. After
+// session expiry, neither direction may rebuild a session from a non-SYN.
+func TestPortMappingReapedSessionNotRebuiltWithEmptyGlobalPolicy(t *testing.T) {
 	// Part 1: Inbound (nodenic from_world) — establish via SYN, reap session,
 	// then verify a resuming client non-SYN ACK gets RST and does not rebuild.
 	t.Run("inbound_nodenic_resets_after_reap", func(t *testing.T) {
@@ -671,29 +777,25 @@ func TestPortMappingReapedSessionNotRebuiltWhenGlobalEgressDisabled(t *testing.T
 		}
 	})
 
-	// Part 2: Outbound (mvmtap from_cube) with global_allow_out and
-	// global_deny_out both empty (enabled=false) — guest reply forwards while
-	// session exists, then drops once the session is reaped.
+	// Part 2: A guest reply forwards under deny-all while the session exists,
+	// then drops after reap even with both global maps empty.
 	t.Run("outbound_mvmtap_drops_after_reap_even_when_global_disabled", func(t *testing.T) {
 		env := loadPortmapTestEnv(t)
 		env.setMvmMeta(t, 3, hairpinVmBIP)
 		env.setLocalMapping(t)
 		env.setSnatIPs(t, hairpinNodeIP, hairpinSnatPort)
 
-		// Explicitly confirm global egress is disabled (empty maps).
-		if err := syncGlobalMaps(env.coll.Maps["global_allow_out"], env.coll.Maps["global_deny_out"], nil, nil); err != nil {
-			t.Fatalf("clear global maps: %v", err)
-		}
-
 		const clientPort = 54322
 		env.seedPortMappingSession(t, hairpinVmBIP, hairpinExternalIP, clientPort, hairpinListenPort, 3)
 
-		// While the session is active, guest reply ACK forwards normally.
+		// Replies are not new egress, even if global deny covers the client.
+		env.setGlobalPolicy(t, nil, []string{"0.0.0.0/0"})
 		reply := buildTCPPacket(hairpinInnerIP, hairpinExternalIP, hairpinListenPort, clientPort, 2001, 1001, tcpFlagACK)
 		ret, rec := env.runFromCubeRaw(t, reply)
 		if ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
 			t.Fatalf("active session reply: ret=%d rec=%+v, want redirect to nodenic", ret, rec)
 		}
+		env.setGlobalPolicy(t, nil, nil)
 
 		// Simulate the reaper expiring the idle session.
 		pmKey := portmapSessionKey{

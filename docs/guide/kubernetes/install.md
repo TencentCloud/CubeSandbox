@@ -435,7 +435,7 @@ More detail in the other docs in this directory:
 
 ## Next steps
 
-- **Configure & enable platform global egress policy**: Fresh installs seed the cluster global egress policy with `enabled: false` (`cubeNode.network.globalEgressPolicy.enabled: false`) and the 14 RFC 6890 non-public IPv4 CIDRs pre-populated in `deny_out`. After installation, configure any internal allowlist/denylist rules via `cubeopscli cluster global-egress set` and then enable enforcement with `--enabled=true` (see [Network Policy](../network-policy.md#platform-global-egress-policy)).
+- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: `cubeNode.network.globalEgressPolicy.denyEnabled` defaults to `false`; `initialDenyOut: null` seeds 14 special-use IPv4 CIDRs (`[]` seeds none). Helm validates values on upgrade, but CubeOps only initializes a missing policy. Check the always-active grants, especially TCP/UDP 53 for sandbox DNS, with `cubeopscli cluster global-egress get` before enabling denies via `set --deny-enabled=true`.
 - [Kubernetes Deployment Overview](./index.md)
 - [Architecture](./architecture.md)
 - [Upgrade](./upgrade.md)

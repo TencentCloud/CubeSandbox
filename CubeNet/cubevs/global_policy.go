@@ -21,7 +21,8 @@ const MaxGlobalPolicyEntries = globalegress.MaxKernelEntries
 type GlobalEgressPolicyOptions struct {
 	// AllowOut accepts IPv4 CIDRs (e.g. "10.20.0.0/24", "10.20.0.5/32") and
 	// port-scoped IPv4 targets ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp").
-	// A match skips global_deny_out only; sandbox-level policy still applies.
+	// A match permits direct egress regardless of DenyOut or sandbox policy,
+	// including L7 interception.
 	AllowOut []string
 	// DenyOut accepts IPv4 CIDRs. Evaluated per-packet before sandbox-level
 	// allow_out_v3 whenever global_allow_out does not match.
@@ -30,8 +31,8 @@ type GlobalEgressPolicyOptions struct {
 
 var globalPolicyMu sync.Mutex
 
-// ParseGlobalAllowTarget parses and validates a single global_allow_out /
-// operator_allow_out entry (IPv4 CIDR or IPv4 port-scoped target). Returns its
+// ParseGlobalAllowTarget parses and validates a single global_allow_out
+// entry (IPv4 CIDR or IPv4 port-scoped target). Returns its
 // canonical string form and BPF LPM key.
 func ParseGlobalAllowTarget(raw string) (lpmKeyV3, string, error) {
 	parsed, err := globalegress.ParseAllowTarget(raw)
@@ -122,12 +123,8 @@ func compileGlobalEgressPolicy(opts GlobalEgressPolicyOptions) (map[lpmKeyV3]uin
 	return allowDesired, denyDesired, nil
 }
 
-// syncGlobalMaps applies desired allow/deny LPM entries in 4 steps:
-//  1. Put newly denied CIDRs (fail-closed for tightening).
-//  2. Put newly allowed entries (new exemptions active before removals).
-//  3. Delete obsolete denied CIDRs (disabling/emptying deny_out never leaves a
-//     transient RST window while allow_out entries are removed).
-//  4. Delete obsolete allowed entries.
+// syncGlobalMaps installs allows before denies and removes denies before
+// allows, so a change to both maps cannot transiently deny an exempt flow.
 func syncGlobalMaps(allowMap, denyMap *ebpf.Map, allowDesired map[lpmKeyV3]uint32, denyDesired map[lpmKey]uint32) error {
 	denyToAdd, denyToDel, err := diffGlobalLPMMap(denyMap, MapNameGlobalDenyOut, denyDesired)
 	if err != nil {
@@ -138,10 +135,10 @@ func syncGlobalMaps(allowMap, denyMap *ebpf.Map, allowDesired map[lpmKeyV3]uint3
 		return err
 	}
 
-	if err := putGlobalLPMMap(denyMap, MapNameGlobalDenyOut, denyToAdd); err != nil {
+	if err := putGlobalLPMMap(allowMap, MapNameGlobalAllowOut, allowToAdd); err != nil {
 		return err
 	}
-	if err := putGlobalLPMMap(allowMap, MapNameGlobalAllowOut, allowToAdd); err != nil {
+	if err := putGlobalLPMMap(denyMap, MapNameGlobalDenyOut, denyToAdd); err != nil {
 		return err
 	}
 	if err := deleteGlobalLPMMap(denyMap, MapNameGlobalDenyOut, denyToDel); err != nil {

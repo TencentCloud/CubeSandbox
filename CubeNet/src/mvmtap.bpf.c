@@ -423,7 +423,7 @@ static __always_inline __u32 do_icmp_nat(struct __sk_buff *skb, struct mvm_meta 
 	__u64 flags;
 	__u64 now;
 	long err;
-	bool ok;
+	bool ok, global_allowed;
 
 	if (!__pull_headers_icmp(skb, &l2, &l3, &l4))
 		return 0;
@@ -447,7 +447,7 @@ static __always_inline __u32 do_icmp_nat(struct __sk_buff *skb, struct mvm_meta 
 	key.protocol = IPPROTO_ICMP;
 
 	sess = bpf_map_lookup_elem(&egress_sessions, &key);
-	if (global_egress_denied(key.dst_ip, 0, IPPROTO_ICMP)) {
+	if (global_egress_denied(key.dst_ip, 0, IPPROTO_ICMP, &global_allowed)) {
 		if (sess)
 			del_session(&key, sess);
 		return 0;
@@ -456,7 +456,7 @@ static __always_inline __u32 do_icmp_nat(struct __sk_buff *skb, struct mvm_meta 
 		/* revoked by a policy update: retire the pair and drop, since
 		 * there is nothing to reset on ICMP
 		 */
-		if (session_policy_revoked(sess, policy_version, ifindex,
+		if (session_policy_revoked(sess, policy_version, global_allowed, ifindex,
 					   key.dst_ip, key.dst_port, key.protocol)) {
 			del_session(&key, sess);
 			return 0;
@@ -466,8 +466,8 @@ static __always_inline __u32 do_icmp_nat(struct __sk_buff *skb, struct mvm_meta 
 	}
 
 	/* create new session */
-	if (classify_egress_flow(ifindex, key.dst_ip,
-				 key.dst_port, key.protocol) == FLOW_REJECT)
+	if (!global_allowed && classify_egress_flow(ifindex, key.dst_ip,
+						    key.dst_port, key.protocol) == FLOW_REJECT)
 		return 0;
 	if (key.dst_ip == nodenic_ip) {
 		/* Keep the sandbox address. A SNAT pool address is the node IP. */
@@ -486,7 +486,7 @@ static __always_inline __u32 do_icmp_nat(struct __sk_buff *skb, struct mvm_meta 
 		}
 	}
 	ok = create_icmp_sessions(skb, &key, now, ifindex, snat_ip, snat_id,
-				  policy_version);
+				  policy_version, global_allowed);
 	if (!ok)
 		return 0;
 	sess = bpf_map_lookup_elem(&egress_sessions, &key);
@@ -564,7 +564,7 @@ static __always_inline __u32 do_udp_nat_inline(struct __sk_buff *skb,
 	__u64 flags;
 	__u64 now;
 	long err;
-	bool ok;
+	bool ok, global_allowed;
 
 	if (!__pull_headers_udp(skb, &l2, &l3, &l4))
 		return 0;
@@ -580,7 +580,7 @@ static __always_inline __u32 do_udp_nat_inline(struct __sk_buff *skb,
 	key.protocol = IPPROTO_UDP;
 
 	sess = bpf_map_lookup_elem(&egress_sessions, &key);
-	if (global_egress_denied(key.dst_ip, key.dst_port, IPPROTO_UDP)) {
+	if (global_egress_denied(key.dst_ip, key.dst_port, IPPROTO_UDP, &global_allowed)) {
 		if (sess)
 			del_session(&key, sess);
 		return 0;
@@ -589,7 +589,7 @@ static __always_inline __u32 do_udp_nat_inline(struct __sk_buff *skb,
 		/* revoked by a policy update: retire the pair and drop, since
 		 * there is nothing to reset on UDP
 		 */
-		if (session_policy_revoked(sess, policy_version, ifindex,
+		if (session_policy_revoked(sess, policy_version, global_allowed, ifindex,
 					   key.dst_ip, key.dst_port, key.protocol)) {
 			del_session(&key, sess);
 			return 0;
@@ -599,8 +599,8 @@ static __always_inline __u32 do_udp_nat_inline(struct __sk_buff *skb,
 	}
 
 	/* create new session */
-	if (classify_egress_flow(ifindex, key.dst_ip,
-				 key.dst_port, key.protocol) == FLOW_REJECT)
+	if (!global_allowed && classify_egress_flow(ifindex, key.dst_ip,
+						    key.dst_port, key.protocol) == FLOW_REJECT)
 		return 0;
 	if (key.dst_ip == nodenic_ip) {
 		/* Keep the sandbox address. A SNAT pool address is the node IP. */
@@ -619,7 +619,7 @@ static __always_inline __u32 do_udp_nat_inline(struct __sk_buff *skb,
 		}
 	}
 	ok = create_udp_sessions(skb, &key, now, ifindex, snat_ip, snat_port,
-				 policy_version);
+				 policy_version, global_allowed);
 	if (!ok)
 		return 0;
 	sess = bpf_map_lookup_elem(&egress_sessions, &key);
@@ -769,7 +769,7 @@ static __always_inline __u64 do_tcp_nat(struct __sk_buff *skb, struct mvm_meta *
 	__u8 verdict = FLOW_SNAT;
 	bool create_snat = false;
 	long err;
-	bool ok;
+	bool ok, global_allowed;
 
 	if (!__pull_headers(skb, &l2, &l3, &l4))
 		return TCP_NAT_DROP;
@@ -788,7 +788,7 @@ static __always_inline __u64 do_tcp_nat(struct __sk_buff *skb, struct mvm_meta *
 	key.version = mvm_meta->version;
 	key.protocol = l3->protocol;
 
-	if (global_egress_denied(key.dst_ip, key.dst_port, IPPROTO_TCP)) {
+	if (global_egress_denied(key.dst_ip, key.dst_port, IPPROTO_TCP, &global_allowed)) {
 		sess = bpf_map_lookup_elem(&egress_sessions, &key);
 		if (sess)
 			del_session(&key, sess);
@@ -819,11 +819,10 @@ static __always_inline __u64 do_tcp_nat(struct __sk_buff *skb, struct mvm_meta *
 			goto do_update;
 		}
 do_create:
-	/* Classify the flow with the unified egress policy. The verdict is
-	 * cached in nat_session and reused for every later packet.
-	 */
-	verdict = classify_egress_flow(ifindex, key.dst_ip,
-				       key.dst_port, key.protocol);
+	/* Global allow keeps the direct path, even for sandbox L7 targets. */
+	if (!global_allowed)
+		verdict = classify_egress_flow(ifindex, key.dst_ip,
+					       key.dst_port, key.protocol);
 	switch (verdict) {
 	case FLOW_HTTP:
 	case FLOW_HTTPS:
@@ -873,7 +872,7 @@ do_create:
 create_session:
 	ok = create_new_sessions(skb, &key, now, ifindex,
 				 snat_ip, snat_port, packet_class, l7_scheme,
-				 policy_version);
+				 policy_version, global_allowed);
 	if (!ok)
 		return TCP_NAT_DROP;
 	sess = bpf_map_lookup_elem(&egress_sessions, &key);
@@ -906,7 +905,7 @@ do_update:
 	 * be retired is wasted work -- and a cold ARP miss would consume this packet
 	 * as a probe, deferring the revocation by one more packet.
 	 */
-	if (session_policy_revoked(sess, policy_version, ifindex,
+	if (session_policy_revoked(sess, policy_version, global_allowed, ifindex,
 				   key.dst_ip, key.dst_port, key.protocol)) {
 		del_session(&key, sess);
 		return rst ? TCP_NAT_DROP : TCP_NAT_RESET;
@@ -1387,9 +1386,10 @@ int from_cube(struct __sk_buff *skb)
 			return TC_ACT_SHOT;
 		}
 
+		/* A globally allowed resolver still participates in DNS learning. */
 		if (udp->dest == DNS_PORT && dns_policy_enabled(mvm_meta) &&
 		    dns_payload_offset(l3, udp, &dns_off) &&
-		    !global_egress_denied(daddr, DNS_PORT, IPPROTO_UDP)) {
+		    !global_egress_denied(daddr, DNS_PORT, IPPROTO_UDP, NULL)) {
 			ret = dns_handle_query(skb, dns_off, ifindex);
 			if (ret != CUBE_DNS_PASS) {
 				if (ret == TC_ACT_SHOT)

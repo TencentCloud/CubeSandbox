@@ -12,7 +12,7 @@ ops-agent 是 CubeSandbox 在每台节点上部署的本地常驻 Agent 守护�
 - **Pull**：每个 reconcile tick（默认 300s）拉取权威 spec 纠正漂移；文件未变则零写入，漂移（含手改或损坏）则重写并轮转备份。
 - 写入采用原子替换，避免写坏配置文件（tmp → fsync → rename，写后读回校验）。
 
-**global_egress 配置**：定时从 CubeOps（`GET /internal/v1/cluster/network/global-egress-policy`）拉取平台全局出网策略（纯 Pull 模式，默认每 `10s`，可通过 `global_egress_reconcile_interval` / `OPS_AGENT_GLOBAL_EGRESS_RECONCILE_INTERVAL` 调整），校验响应完整性后原子写入独立 JSON 文件 `/usr/local/services/cubetoolbox/Cubelet/dynamicconf/global-egress.json`，由 Cubelet 定时热重载生效；文件未变时零写入，本地缺失或损坏时自动自愈（独立文件原子替换，不走 `conf.yaml` 的备份轮转）。完整运维操作步骤见[网络策略 · 运维操作指南](../docs/zh/guide/network-policy.md#运维操作指南)。
+**global_egress 配置**：定时从 CubeOps（`GET /internal/v1/cluster/network/global-egress-policy`）拉取平台全局出网策略（纯 Pull 模式，默认每 `10s`，可通过 `global_egress_reconcile_interval` / `OPS_AGENT_GLOBAL_EGRESS_RECONCILE_INTERVAL` 调整），校验响应完整性后原子写入独立 JSON 文件 `/usr/local/services/cubetoolbox/Cubelet/dynamicconf/global-egress.json`，由 Cubelet 定时热重载生效；文件未变时零写入，本地缺失或损坏时自动自愈（独立文件原子替换，不走 `conf.yaml` 的备份轮转）。完整运维操作步骤见[平台全局出网策略](../docs/zh/guide/network-policy.md#平台全局出网策略)。
 
 ## 部署
 

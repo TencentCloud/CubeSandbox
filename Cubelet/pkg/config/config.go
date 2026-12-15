@@ -29,7 +29,6 @@ const (
 )
 
 var (
-	cfgMu           sync.RWMutex
 	cfg             *Config
 	dynamicConfPath string
 )
@@ -168,10 +167,6 @@ type CommonConf struct {
 
 	DisableHostNetfile bool `yaml:"disable_host_netfile"`
 
-	// OperatorAllowOut is an administrator-owned IPv4 CIDR or port-scoped
-	// (<ipv4>[/32]:<port>:tcp|udp, <ipv4>[/32]:icmp) allowlist layered onto
-	// every sandbox and folded into global_allow_out.
-	OperatorAllowOut   []string      `yaml:"operator_allow_out"`
 	DefaultDNSServers  []string      `yaml:"default_dns_servers"`
 	DefaultDNSSearches []string      `yaml:"default_dns_searches"`
 	DefaultDNSOptions  []string      `yaml:"default_dns_options"`
@@ -205,10 +200,8 @@ func Init(configPath string, useDefault bool) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("validate config fail:%v", err)
 	}
-	cfgMu.Lock()
 	cfg = newCfg
 	dynamicConfPath = configPath
-	cfgMu.Unlock()
 	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(newCfg))
 	return newCfg, nil
 }
@@ -217,9 +210,7 @@ func Init(configPath string, useDefault bool) (*Config, error) {
 // policy JSON file next to dynamicconf/conf.yaml, or "" when Cubelet was
 // initialized without a config file path.
 func GetGlobalEgressPolicyPath() string {
-	cfgMu.RLock()
 	p := dynamicConfPath
-	cfgMu.RUnlock()
 	if strings.TrimSpace(p) == "" {
 		return ""
 	}
@@ -272,18 +263,6 @@ func validate(cfg *Config) error {
 		}
 	}
 	if cfg.Common != nil {
-		for _, target := range cfg.Common.OperatorAllowOut {
-			// Preserve startup compatibility with legacy IPv4 CIDRs (including 0.0.0.0/0)
-			// while also accepting port-scoped allow targets. Strict global_allow_out
-			// constraints (no /0 CIDR and kernel map capacity) are enforced when global
-			// egress enforcement is enabled.
-			if ip, _, err := net.ParseCIDR(target); err == nil && ip.To4() != nil {
-				continue
-			}
-			if _, err := globalegress.ValidateAllowTarget(target); err != nil {
-				return fmt.Errorf("invalid common.operator_allow_out entry %q: %w", target, err)
-			}
-		}
 		for _, dns := range cfg.Common.DefaultDNSServers {
 			if net.ParseIP(dns) == nil {
 				return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
@@ -366,7 +345,6 @@ func preHandle(config *Config) (*Config, error) {
 	if config.Common.GetBDFByIfNameCmd == "" {
 		config.Common.GetBDFByIfNameCmd = "/usr/local/services/AdamPlugins-1.0/snhost_snic_sdk/cath/bm/tools/get_bdf_by_ifname"
 	}
-	config.Common.OperatorAllowOut = normalizeStringList(config.Common.OperatorAllowOut)
 	config.Common.DefaultDNSServers = normalizeStringList(config.Common.DefaultDNSServers)
 	config.Common.DefaultDNSSearches = normalizeStringList(config.Common.DefaultDNSSearches)
 	config.Common.DefaultDNSOptions = normalizeStringList(config.Common.DefaultDNSOptions)
@@ -430,15 +408,12 @@ func normalizeStringList(values []string) []string {
 
 //go:noinline
 func GetConfig() *Config {
-	cfgMu.RLock()
-	c := cfg
-	cfgMu.RUnlock()
-	return c
+	return cfg
 }
 
 //go:noinline
 func GetCommon() *CommonConf {
-	return GetConfig().Common
+	return cfg.Common
 }
 
 // DefaultLivenessProbeEnabled is true unless config turns the envd probe off.
@@ -499,11 +474,10 @@ func defaultHostConf() *HostConf {
 
 //go:noinline
 func GetHostConf() *HostConf {
-	c := GetConfig()
-	if c == nil || c.HostConf == nil {
+	if cfg == nil || cfg.HostConf == nil {
 		return defaultHostConf()
 	}
-	return c.HostConf
+	return cfg.HostConf
 }
 
 //go:noinline
@@ -529,18 +503,13 @@ func (l *listener) OnEvent(data interface{}) {
 		fmt.Printf("validate Config:%v fail:%v\n", data, err)
 		return
 	}
-	cfgMu.Lock()
 	cfg = conf
-	cfgMu.Unlock()
-	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(conf))
+	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(cfg))
 	notify(conf)
 }
 
 func notify(config *Config) {
-	listenerMutex.RLock()
-	snapshot := append([]Watcher(nil), listeners...)
-	listenerMutex.RUnlock()
-	for _, l := range snapshot {
+	for _, l := range listeners {
 		l.OnEvent(config)
 	}
 }
@@ -572,5 +541,5 @@ type TenantConf struct {
 
 func GetTenantNamespaceFromMap(annos map[string]string) string {
 	_ = annos
-	return GetConfig().Tenant.DefaultNS
+	return cfg.Tenant.DefaultNS
 }

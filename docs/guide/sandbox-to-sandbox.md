@@ -195,7 +195,7 @@ path. The Go / Node SDKs expose the same method as `GetExposedPortEndpoint`
 
 **Node version & global egress policy requirements**: same-node sandbox-to-sandbox access requires a hairpin-capable CubeVS (shipped in the same release as this API). Older nodes have no same-node access at all (neither hostPort nor tap-direct); upgrade the nodes to gain it — no caller-side changes needed.
 
-> **Hairpin with platform global egress policy enabled**: When the platform global egress policy is enabled, it blocks private and node-local addresses, so sandboxes cannot reach same-host `nodeIP:hostPort` or other private addresses until those destinations are exempted. Add the node address as an IPv4 CIDR in `allow_out` via `cubeopscli cluster global-egress set --allow <nodeIP>/32` (preserving any existing exemptions). A bare IP is rejected. Turning off `auto_deny_node_local` only stops adding the node's own addresses; a private node IP stays blocked by the default private ranges. The caller sandbox must also allow the address in `allow_out`.
+> **Hairpin and [global egress](./network-policy.md#platform-global-egress-policy)**: If `deny_enabled=true` and `deny_out` covers the node IP, a sandbox allow cannot restore access. A global `<nodeIP>:<hostPort>:tcp` grant allows that endpoint for **all sandboxes**, overriding sandbox rules even with global denies off. If neither global list decides, the caller's sandbox policy applies. Node addresses are not added automatically.
 
 HTTP fallback (CubeAPI forwards to CubeMaster):
 

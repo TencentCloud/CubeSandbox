@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -26,13 +25,11 @@ type Puller interface {
 	PullGlobalEgressPolicy(ctx context.Context) (*globalegress.PolicyFile, error)
 }
 
-// Domain implements the pull-only globalegress task domain.
+// Domain is pull-only. The agent runs startup and periodic reconciles serially.
 type Domain struct {
 	policyPath        string
 	reconcileInterval time.Duration
 	puller            Puller
-
-	mu sync.Mutex
 }
 
 // New creates the global egress task domain.
@@ -69,17 +66,11 @@ func (d *Domain) Reconcile(ctx context.Context) {
 	if !changed {
 		return
 	}
-	cubelog.Infof("globalegress: reconciled %s revision=%d enabled=%v deny=%d allow=%d",
-		d.policyPath, pf.Revision, pf.Spec.Enabled, len(pf.Spec.DenyOut), len(pf.Spec.AllowOut))
+	cubelog.Infof("globalegress: reconciled %s revision=%d deny_enabled=%v deny=%d allow=%d",
+		d.policyPath, pf.Revision, pf.Spec.DenyEnabled, len(pf.Spec.DenyOut), len(pf.Spec.AllowOut))
 }
 
 func (d *Domain) syncFile(pf globalegress.PolicyFile) (changed bool, err error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if pf.Revision <= 0 {
-		return false, fmt.Errorf("invalid global egress policy revision %d: must be positive", pf.Revision)
-	}
 	desired, err := globalegress.NormalizePolicyFile(pf)
 	if err != nil {
 		return false, err

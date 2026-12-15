@@ -72,8 +72,9 @@ Cube Node StatefulSets (one per compute node):
 {{- if .Values.cubeNode.hostNetworkChangeAck }}
   NOTE: Remove cubeNode.hostNetworkChangeAck after migrating from the legacy DaemonSets.
 {{- end }}
-{{- if .Values.cubeNode.dns.sandbox.followNodeDns }}
+{{- if eq (include "cube.followNodeDns" .) "true" }}
   Sandbox guest DNS: follow node / cluster DNS (nameservers + search + options)
+  Verify CubeOps and guest resolvers match; add missing DNS allow_out entries manually.
 {{- else if .Values.cubeNode.dns.sandbox.nameservers }}
   Sandbox guest DNS: explicit nameservers (follow-node search/options not applied)
 {{- end }}

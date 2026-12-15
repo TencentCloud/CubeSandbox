@@ -601,11 +601,14 @@ type sessionRecheckCase struct {
 	packetClass       uint8
 	l7Scheme          uint8
 	protocol          uint8
+	sessGlobalAllowed uint8
+	globalAllowed     uint8
 }
 
 type sessionRecheckResult struct {
 	revoked           bool
 	sessPolicyVersion uint32
+	sessGlobalAllowed uint8
 }
 
 func runSessionRecheckCase(t *testing.T, prog *ebpf.Program, tc sessionRecheckCase) sessionRecheckResult {
@@ -620,6 +623,8 @@ func runSessionRecheckCase(t *testing.T, prog *ebpf.Program, tc sessionRecheckCa
 	data[22] = tc.packetClass
 	data[23] = tc.l7Scheme
 	data[25] = tc.protocol
+	data[26] = tc.sessGlobalAllowed
+	data[27] = tc.globalAllowed
 
 	ret, out, err := prog.Test(data)
 	if err != nil {
@@ -637,6 +642,7 @@ func runSessionRecheckCase(t *testing.T, prog *ebpf.Program, tc sessionRecheckCa
 	return sessionRecheckResult{
 		revoked:           out[24] != 0,
 		sessPolicyVersion: binary.LittleEndian.Uint32(out[16:20]),
+		sessGlobalAllowed: out[26],
 	}
 }
 
@@ -704,7 +710,40 @@ func TestSessionPolicyRevoked(t *testing.T) {
 		tc          sessionRecheckCase
 		wantRevoked bool
 		wantVersion uint32
+		wantGlobal  uint8
 	}{
+		{
+			name: "global allow adopts direct session without stamping sandbox update",
+			tc: sessionRecheckCase{
+				ifindex: ifindex, daddr: denied.IP, dport: snatPort,
+				sessPolicyVersion: 5, metaPolicyVersion: 6, globalAllowed: 1,
+			},
+			wantVersion: 5, wantGlobal: 1,
+		},
+		{
+			name: "successful sandbox fallback clears global bit and stamps version",
+			tc: sessionRecheckCase{
+				ifindex: ifindex, daddr: allowed.IP, dport: snatPort,
+				sessPolicyVersion: 5, metaPolicyVersion: 6, sessGlobalAllowed: 1,
+			},
+			wantVersion: 6,
+		},
+		{
+			name: "denied sandbox fallback leaves session unchanged",
+			tc: sessionRecheckCase{
+				ifindex: ifindex, daddr: denied.IP, dport: snatPort,
+				sessPolicyVersion: 5, metaPolicyVersion: 6, sessGlobalAllowed: 1,
+			},
+			wantRevoked: true, wantVersion: 5, wantGlobal: 1,
+		},
+		{
+			name: "same generation global removal rechecks sandbox deny",
+			tc: sessionRecheckCase{
+				ifindex: ifindex, daddr: denied.IP, dport: snatPort,
+				sessPolicyVersion: 5, metaPolicyVersion: 5, sessGlobalAllowed: 1,
+			},
+			wantRevoked: true, wantVersion: 5, wantGlobal: 1,
+		},
 		{
 			// Denied by the current policy, but the generation matches, so the
 			// flow keeps running on its cached verdict.
@@ -838,6 +877,9 @@ func TestSessionPolicyRevoked(t *testing.T) {
 			}
 			if got.sessPolicyVersion != tt.wantVersion {
 				t.Errorf("session policy_version=%d, want %d", got.sessPolicyVersion, tt.wantVersion)
+			}
+			if got.sessGlobalAllowed != tt.wantGlobal {
+				t.Errorf("session global_allowed=%d, want %d", got.sessGlobalAllowed, tt.wantGlobal)
 			}
 		})
 	}

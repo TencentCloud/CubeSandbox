@@ -35,7 +35,7 @@ const (
 var ErrValidation = errors.New("global egress policy validation failed")
 
 // DefaultDenyOutCIDRs is the built-in platform-wide egress denylist covering
-// all 14 IANA RFC 6890 non-public IPv4 ranges (including RFC 5737).
+// 14 special-purpose IPv4 ranges.
 var DefaultDenyOutCIDRs = []string{
 	"0.0.0.0/8",
 	"10.0.0.0/8",
@@ -63,23 +63,20 @@ const (
 	ProtoUDP  Proto = 17
 )
 
-// Spec is the cluster-wide platform global egress policy specification.
+// Spec is the cluster-wide policy. AllowOut is always active and takes
+// precedence over DenyOut and sandbox policy. DenyEnabled gates DenyOut only.
 type Spec struct {
-	Enabled             bool     `json:"enabled"`
-	DenyOut             []string `json:"deny_out"`
-	AllowOut            []string `json:"allow_out"`
-	AutoAllowDefaultDNS bool     `json:"auto_allow_default_dns"`
-	AutoDenyNodeLocal   bool     `json:"auto_deny_node_local"`
+	DenyEnabled bool     `json:"deny_enabled"`
+	DenyOut     []string `json:"deny_out"`
+	AllowOut    []string `json:"allow_out"`
 }
 
 // SpecInput holds required pointer fields for strict JSON decoding (shared by
 // global-egress.json and CubeOps full-replace PUT).
 type SpecInput struct {
-	Enabled             *bool     `json:"enabled"`
-	DenyOut             *[]string `json:"deny_out"`
-	AllowOut            *[]string `json:"allow_out"`
-	AutoAllowDefaultDNS *bool     `json:"auto_allow_default_dns"`
-	AutoDenyNodeLocal   *bool     `json:"auto_deny_node_local"`
+	DenyEnabled *bool     `json:"deny_enabled"`
+	DenyOut     *[]string `json:"deny_out"`
+	AllowOut    *[]string `json:"allow_out"`
 }
 
 // ValidateAndNormalize checks all required fields are present and normalizes the spec.
@@ -87,8 +84,8 @@ func (in *SpecInput) ValidateAndNormalize() (Spec, error) {
 	if in == nil {
 		return Spec{}, fmt.Errorf("%w: missing spec", ErrValidation)
 	}
-	if in.Enabled == nil {
-		return Spec{}, fmt.Errorf("%w: enabled is required", ErrValidation)
+	if in.DenyEnabled == nil {
+		return Spec{}, fmt.Errorf("%w: deny_enabled is required", ErrValidation)
 	}
 	if in.DenyOut == nil {
 		return Spec{}, fmt.Errorf("%w: deny_out is required", ErrValidation)
@@ -96,18 +93,10 @@ func (in *SpecInput) ValidateAndNormalize() (Spec, error) {
 	if in.AllowOut == nil {
 		return Spec{}, fmt.Errorf("%w: allow_out is required", ErrValidation)
 	}
-	if in.AutoAllowDefaultDNS == nil {
-		return Spec{}, fmt.Errorf("%w: auto_allow_default_dns is required", ErrValidation)
-	}
-	if in.AutoDenyNodeLocal == nil {
-		return Spec{}, fmt.Errorf("%w: auto_deny_node_local is required", ErrValidation)
-	}
 	return NormalizeSpec(Spec{
-		Enabled:             *in.Enabled,
-		DenyOut:             *in.DenyOut,
-		AllowOut:            *in.AllowOut,
-		AutoAllowDefaultDNS: *in.AutoAllowDefaultDNS,
-		AutoDenyNodeLocal:   *in.AutoDenyNodeLocal,
+		DenyEnabled: *in.DenyEnabled,
+		DenyOut:     *in.DenyOut,
+		AllowOut:    *in.AllowOut,
 	})
 }
 
@@ -126,7 +115,7 @@ type ParsedDenyTarget struct {
 }
 
 // ParsedAllowTarget is a validated IPv4 CIDR or port-scoped entry for
-// global_allow_out / operator_allow_out.
+// global_allow_out.
 type ParsedAllowTarget struct {
 	Canonical  string
 	IP         [4]byte
@@ -137,17 +126,13 @@ type ParsedAllowTarget struct {
 }
 
 // DefaultSpec returns a fresh copy of the built-in default global egress spec.
-// Enforcement is disabled by default (Enabled: false) so fresh installs let
-// operators configure allow_out/deny_out exemptions before turning it on.
 func DefaultSpec() Spec {
 	deny := append([]string(nil), DefaultDenyOutCIDRs...)
 	sort.Strings(deny)
 	return Spec{
-		Enabled:             false,
-		DenyOut:             deny,
-		AllowOut:            []string{},
-		AutoAllowDefaultDNS: true,
-		AutoDenyNodeLocal:   true,
+		DenyEnabled: false,
+		DenyOut:     deny,
+		AllowOut:    []string{},
 	}
 }
 
@@ -180,8 +165,7 @@ func ValidateDenyTarget(raw string) (string, error) {
 	return parsed.Canonical, nil
 }
 
-// ParseAllowTarget parses and validates a global_allow_out / operator_allow_out
-// entry: either an IPv4 CIDR (excluding /0) or a port-scoped IPv4 target
+// ParseAllowTarget validates an IPv4 CIDR or a port-scoped IPv4 target
 // ("<ipv4>[/32]:<port>:tcp|udp" or "<ipv4>[/32]:icmp").
 func ParseAllowTarget(raw string) (ParsedAllowTarget, error) {
 	t := strings.TrimSpace(raw)
@@ -236,9 +220,6 @@ func ParseAllowTarget(raw string) (ParsedAllowTarget, error) {
 	if err != nil {
 		return ParsedAllowTarget{}, err
 	}
-	if deny.PrefixLen == 0 {
-		return ParsedAllowTarget{}, fmt.Errorf("%w: /0 CIDR is not allowed in global allow_out", ErrValidation)
-	}
 	return ParsedAllowTarget{
 		Canonical: deny.Canonical,
 		IP:        deny.IP,
@@ -247,7 +228,7 @@ func ParseAllowTarget(raw string) (ParsedAllowTarget, error) {
 	}, nil
 }
 
-// ValidateAllowTarget validates a global_allow_out / operator_allow_out entry
+// ValidateAllowTarget validates a global_allow_out entry
 // and returns its canonical string representation.
 func ValidateAllowTarget(raw string) (string, error) {
 	parsed, err := ParseAllowTarget(raw)
@@ -255,16 +236,6 @@ func ValidateAllowTarget(raw string) (string, error) {
 		return "", err
 	}
 	return parsed.Canonical, nil
-}
-
-// ParseAllowTCPPort reports whether raw is a port-scoped TCP target
-// ("<ipv4>[/32]:<port>:tcp") and returns its canonical IPv4 string and port.
-func ParseAllowTCPPort(raw string) (string, uint16, bool) {
-	parsed, err := ParseAllowTarget(raw)
-	if err != nil || !parsed.PortScoped || parsed.Proto != ProtoTCP {
-		return "", 0, false
-	}
-	return net.IPv4(parsed.IP[0], parsed.IP[1], parsed.IP[2], parsed.IP[3]).String(), parsed.Port, true
 }
 
 func parseHostIPv4(raw string) ([4]byte, string, error) {
@@ -337,18 +308,16 @@ func NormalizeSpec(in Spec) (Spec, error) {
 		return Spec{}, err
 	}
 	return Spec{
-		Enabled:             in.Enabled,
-		DenyOut:             deny,
-		AllowOut:            allow,
-		AutoAllowDefaultDNS: in.AutoAllowDefaultDNS,
-		AutoDenyNodeLocal:   in.AutoDenyNodeLocal,
+		DenyEnabled: in.DenyEnabled,
+		DenyOut:     deny,
+		AllowOut:    allow,
 	}, nil
 }
 
 // NormalizePolicyFile validates and normalizes a PolicyFile envelope.
 func NormalizePolicyFile(in PolicyFile) (PolicyFile, error) {
-	if in.Revision < 0 {
-		return PolicyFile{}, fmt.Errorf("%w: revision must be >= 0, got %d", ErrValidation, in.Revision)
+	if in.Revision <= 0 {
+		return PolicyFile{}, fmt.Errorf("%w: revision must be > 0, got %d", ErrValidation, in.Revision)
 	}
 	spec, err := NormalizeSpec(in.Spec)
 	if err != nil {
@@ -366,15 +335,6 @@ func EncodePolicyFile(norm PolicyFile) ([]byte, error) {
 	return append(raw, '\n'), nil
 }
 
-// MarshalPolicyFile normalizes pf and renders deterministic indented JSON.
-func MarshalPolicyFile(pf PolicyFile) ([]byte, error) {
-	norm, err := NormalizePolicyFile(pf)
-	if err != nil {
-		return nil, err
-	}
-	return EncodePolicyFile(norm)
-}
-
 // ParsePolicyFile strictly decodes and validates a global-egress.json file.
 func ParsePolicyFile(data []byte) (PolicyFile, error) {
 	var raw struct {
@@ -386,11 +346,14 @@ func ParsePolicyFile(data []byte) (PolicyFile, error) {
 	if err := dec.Decode(&raw); err != nil {
 		return PolicyFile{}, fmt.Errorf("%w: decode policy file: %v", ErrValidation, err)
 	}
+	if len(bytes.TrimSpace(data[dec.InputOffset():])) != 0 {
+		return PolicyFile{}, fmt.Errorf("%w: trailing data after policy", ErrValidation)
+	}
 	if raw.Revision == nil {
 		return PolicyFile{}, fmt.Errorf("%w: missing revision", ErrValidation)
 	}
-	if *raw.Revision < 0 {
-		return PolicyFile{}, fmt.Errorf("%w: revision must be >= 0, got %d", ErrValidation, *raw.Revision)
+	if *raw.Revision <= 0 {
+		return PolicyFile{}, fmt.Errorf("%w: revision must be > 0, got %d", ErrValidation, *raw.Revision)
 	}
 	spec, err := raw.Spec.ValidateAndNormalize()
 	if err != nil {
@@ -402,9 +365,7 @@ func ParsePolicyFile(data []byte) (PolicyFile, error) {
 // EqualSpec reports whether two normalized specs have identical enforcement
 // semantics.
 func EqualSpec(a, b Spec) bool {
-	return a.Enabled == b.Enabled &&
-		a.AutoAllowDefaultDNS == b.AutoAllowDefaultDNS &&
-		a.AutoDenyNodeLocal == b.AutoDenyNodeLocal &&
+	return a.DenyEnabled == b.DenyEnabled &&
 		slices.Equal(a.DenyOut, b.DenyOut) &&
 		slices.Equal(a.AllowOut, b.AllowOut)
 }

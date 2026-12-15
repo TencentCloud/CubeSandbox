@@ -6,14 +6,14 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
-
-from ops_client import canonical_allow_target, node_host_ip
+from ops_client import canonical_allow_target
 
 pytestmark = [pytest.mark.e2e, pytest.mark.global_egress]
 
@@ -22,10 +22,10 @@ def _online_node_ips(online: list[dict]) -> dict[str, str]:
     assert online, "expected at least one healthy node in cluster"
     out: dict[str, str] = {}
     for n in online:
-        node_id = str(n.get("nodeID") or n.get("node_id") or n.get("id") or "").strip()
-        host_ip = node_host_ip(n)
-        assert node_id, f"missing node_id in /api/v1/nodes entry: {n}"
-        assert host_ip, f"missing host_ip in /api/v1/nodes entry: {n}"
+        node_id = n["nodeID"].strip()
+        host_ip = n["hostIP"].strip()
+        assert node_id, f"empty nodeID in /api/v1/nodes entry: {n}"
+        assert host_ip, f"empty hostIP in /api/v1/nodes entry: {n}"
         out[node_id] = host_ip
     return out
 
@@ -72,16 +72,16 @@ def _cli(ops, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
-def test_cli_get_and_json_output(ops, e2e_config) -> None:
+def test_cli_get_and_json_output(ops, wait_converged) -> None:
     policy = ops.get_policy()
     expected_rev = int(policy["revision"])
-    converged_nodes = ops.wait_converged(expected_rev, timeout=e2e_config.converge_timeout)
+    converged_nodes = wait_converged(expected_rev)
     expected_nodes = _online_node_ips(converged_nodes)
 
     plain = _cli(ops, "get")
     assert plain.returncode == 0, plain.stderr
     assert "revision" in plain.stdout.lower()
-    assert "enabled" in plain.stdout.lower()
+    assert "deny_enabled" in plain.stdout.lower()
     assert "synced" in plain.stdout.lower()
     for nid, hip in expected_nodes.items():
         assert nid in plain.stdout, f"node_id {nid} missing from plain CLI output:\n{plain.stdout}"
@@ -90,30 +90,39 @@ def test_cli_get_and_json_output(ops, e2e_config) -> None:
     as_json = _cli(ops, "get", "--json")
     assert as_json.returncode == 0, as_json.stderr
     data = json.loads(as_json.stdout)
-    assert "spec" in data and "revision" in data and "enabled" in data["spec"]
+    assert data["spec"] == policy["spec"]
+    assert data["revision"] == expected_rev
     _assert_cli_nodes_converged(data, expected_rev, expected_nodes)
 
 
-def test_cli_set_inline_and_enabled_toggle_with_revision(
-    ops, e2e_config, restore_global_egress
+def test_cli_set_replaces_lists_and_toggles_deny_with_revision(
+    ops, wait_converged, restore_global_egress
 ) -> None:
     initial = ops.get_policy()
     rev = initial["revision"]
 
-    r1 = _cli(ops, "set", "--enabled=false", "--revision", str(rev), "--operator", "e2e-cli")
+    r1 = _cli(
+        ops, "set", "--deny-enabled=false", "--deny", "192.0.2.0/24",
+        "--allow", "192.0.2.1:53:udp", "--revision", str(rev), "--operator", "e2e-cli",
+    )
     assert r1.returncode == 0, r1.stderr
     v1 = ops.get_policy()
-    assert v1["spec"]["enabled"] is False
+    assert v1["spec"] == {
+        "deny_enabled": False, "deny_out": ["192.0.2.0/24"], "allow_out": ["192.0.2.1:53:udp"],
+    }
     assert v1["revision"] == rev + 1
 
     # Stale revision must fail with 409.
-    r_stale = _cli(ops, "set", "--enabled=true", "--revision", str(rev))
+    r_stale = _cli(ops, "set", "--deny-enabled=true", "--revision", str(rev))
     assert r_stale.returncode != 0
+    assert "http 409" in r_stale.stderr.lower(), r_stale.stderr
 
     r2 = _cli(
         ops,
         "set",
-        "--enabled=true",
+        "--deny-enabled=true",
+        "--deny",
+        "198.51.100.0/24",
         "--allow",
         "198.51.100.91/32:993:tcp",
         "--allow",
@@ -124,12 +133,13 @@ def test_cli_set_inline_and_enabled_toggle_with_revision(
         "e2e-cli",
     )
     assert r2.returncode == 0, r2.stderr
+    assert "DNS" in r2.stderr and "192.0.2.1:53:udp" in r2.stderr
     v2 = ops.get_policy()
-    assert v2["spec"]["enabled"] is True
-    assert canonical_allow_target("198.51.100.91/32:993:tcp") in v2["spec"]["allow_out"]
-    assert canonical_allow_target("198.51.100.92/32:icmp") in v2["spec"]["allow_out"]
+    assert v2["spec"]["deny_enabled"] is True
+    assert v2["spec"]["deny_out"] == ["198.51.100.0/24"]
+    assert sorted(v2["spec"]["allow_out"]) == ["198.51.100.91:993:tcp", "198.51.100.92:icmp"]
 
-    converged_nodes = ops.wait_converged(v2["revision"], timeout=e2e_config.converge_timeout)
+    converged_nodes = wait_converged(v2["revision"])
     expected_nodes = _online_node_ips(converged_nodes)
     after = _cli(ops, "get", "--json")
     assert after.returncode == 0, after.stderr
@@ -137,7 +147,8 @@ def test_cli_set_inline_and_enabled_toggle_with_revision(
     _assert_cli_nodes_converged(after_data, int(v2["revision"]), expected_nodes)
     for entry in after_data["nodes"]:
         if entry["node_id"] in expected_nodes:
-            assert entry["allow_count"] >= 2, f"expected allow_count >= 2 after set: {entry}"
+            assert entry["allow_count"] == 2
+            assert entry["deny_count"] == 1
 
 
 def test_cli_set_footgun_guards(
@@ -160,11 +171,9 @@ def test_cli_set_footgun_guards(
     good_file.write_text(
         json.dumps(
             {
-                "enabled": True,
+                "deny_enabled": True,
                 "deny_out": ["10.0.0.0/8", "169.254.0.0/16"],
                 "allow_out": ["10.96.0.10/32:53:udp"],
-                "auto_allow_default_dns": True,
-                "auto_deny_node_local": True,
             }
         ),
         encoding="utf-8",
@@ -180,6 +189,28 @@ def test_cli_set_footgun_guards(
     r_good = _cli(ops, "set", "--file", str(good_file), "--operator", "e2e-cli-set")
     assert r_good.returncode == 0, r_good.stderr
     spec = ops.get_policy()["spec"]
-    assert spec["enabled"] is True
+    assert spec["deny_enabled"] is True
     assert spec["deny_out"] == ["10.0.0.0/8", "169.254.0.0/16"]
     assert spec["allow_out"] == [canonical_allow_target("10.96.0.10/32:53:udp")]
+
+    for field in ("allow", "deny"):
+        cleared = _cli(ops, "set", f"--clear-{field}")
+        assert cleared.returncode == 0, cleared.stderr
+        spec[f"{field}_out"] = []
+        assert ops.get_policy()["spec"] == spec
+
+    backup = json.loads(wrapper.stdout)["spec"]
+    good_file.write_text(json.dumps(backup), encoding="utf-8")
+    restored = _cli(ops, "set", "--file", str(good_file))
+    assert restored.returncode == 0, restored.stderr
+    assert ops.get_policy()["spec"] == restore_global_egress["spec"]
+
+
+@pytest.mark.skipif(
+    os.environ.get("GLOBAL_EGRESS_TEST_ALLOW_ALL") != "1",
+    reason="allow-all requires an isolated, disposable cluster",
+)
+def test_cli_warns_on_allow_all(ops, restore_global_egress) -> None:
+    result = _cli(ops, "set", "--allow", "0.0.0.0/0")
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: allow_out contains 0.0.0.0/0" in result.stderr

@@ -9,6 +9,7 @@ hermetic (only ``test_framework.py`` executes).
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from dataclasses import dataclass
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+logger = logging.getLogger(__name__)
 
 
 def _find_sdk_path() -> Path | None:
@@ -66,8 +69,6 @@ class GlobalEgressE2EConfig:
     template_id: str
     converge_timeout: float
     probe_timeout: int
-    tcp_target_ip: str
-    established_target_port: int
 
 
 @pytest.fixture(scope="session")
@@ -80,10 +81,6 @@ def e2e_config() -> GlobalEgressE2EConfig:
         template_id=os.environ.get("CUBE_TEMPLATE_ID", "").strip(),
         converge_timeout=float(os.environ.get("GLOBAL_EGRESS_CONVERGE_TIMEOUT", "45")),
         probe_timeout=int(os.environ.get("GLOBAL_EGRESS_PROBE_TIMEOUT", "5")),
-        tcp_target_ip=os.environ.get("SDK_E2E_TCP_TARGET_IP", "8.8.8.8").strip(),
-        established_target_port=int(
-            os.environ.get("SDK_E2E_ESTABLISHED_TARGET_PORT", "443")
-        ),
     )
 
 
@@ -97,10 +94,20 @@ def ops(e2e_config: GlobalEgressE2EConfig):
         password=e2e_config.password,
     )
     client.login()
-    nodes = client.list_nodes()
-    if not nodes:
-        pytest.fail(f"CubeOps at {e2e_config.ops_url} reports no registered nodes")
     return client
+
+
+@pytest.fixture
+def wait_converged(ops, e2e_config):
+    baseline = {n["nodeID"] for n in ops.list_nodes() if n["healthy"]}
+    assert baseline, "expected at least one healthy node before the test"
+
+    def wait(revision):
+        return ops.wait_converged(
+            revision, expected_nodes=baseline, timeout=e2e_config.converge_timeout
+        )
+
+    return wait
 
 
 @pytest.fixture
@@ -124,16 +131,15 @@ class SandboxManager:
     def create(
         self,
         *,
+        template_id: str | None = None,
         allow_internet_access: bool = True,
         network: dict[str, Any] | None = None,
         timeout: int = 180,
     ):
         from cubesandbox import Sandbox
 
-        if not self.template_id:
-            pytest.skip("dataplane tests require CUBE_TEMPLATE_ID")
         kwargs: dict[str, Any] = {
-            "template": self.template_id,
+            "template": template_id or self.template_id,
             "timeout": timeout,
             "allow_internet_access": allow_internet_access,
             "config": self.config,
@@ -149,17 +155,20 @@ class SandboxManager:
             try:
                 sb.kill()
             except Exception:
-                pass
+                logger.exception("Could not remove test sandbox %s", sb.sandbox_id)
         self.created.clear()
 
 
 @pytest.fixture
 def sandboxes(e2e_config: GlobalEgressE2EConfig):
+    if not e2e_config.template_id:
+        pytest.skip("dataplane tests require CUBE_TEMPLATE_ID")
+
     from cubesandbox import Config
 
     cfg = Config(
         api_url=e2e_config.api_url,
-        template_id=e2e_config.template_id or None,
+        template_id=e2e_config.template_id,
         request_timeout=180.0,
     )
     mgr = SandboxManager(config=cfg, template_id=e2e_config.template_id, created=[])

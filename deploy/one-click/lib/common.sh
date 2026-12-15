@@ -600,7 +600,7 @@ load_env_file() {
 # process environment counts as explicit operator intent and is re-applied
 # after the merge (snapshot_one_click_toggles / apply_one_click_toggles).
 #
-# MinIO, the logs backend, observability, and Cubestor retain the merge's
+# MinIO, the logs backend, observability, global egress and Cubestor retain the merge's
 # template-default safeguard. Their defaults copied from env.example are not
 # intent; use the process environment to explicitly switch back to them.
 ONE_CLICK_TOGGLE_KEYS=(
@@ -619,6 +619,8 @@ ONE_CLICK_TOGGLE_KEYS=(
   CUBE_PROXY_OTEL_SERVICE_NAME
   CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS
   CUBE_PROXY_OTEL_TIMEOUT_MS
+  CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED
+  CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT
   "${ONE_CLICK_S3_ADDRESSING_KEYS[@]}"
 )
 
@@ -629,7 +631,7 @@ ONE_CLICK_TOGGLE_KEYS=(
 #   ONE_CLICK_TOGGLE_ENV_SNAPSHOT     key -> value from the process environment
 #   ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT  key -> value from the bundle .env
 # Most toggles accept presence as intent, including their default value.
-# MinIO, the logs backend, observability, and Cubestor only accept non-default dotenv values as intent.
+# For keys protected from copied template defaults, see the case below.
 snapshot_one_click_toggles() {
   local env_file="$1"
   local key value default_value
@@ -658,7 +660,7 @@ snapshot_one_click_toggles() {
     if [[ -f "${env_file}" ]] && grep -q "^${key}=" "${env_file}"; then
       value="$(read_env_key "${env_file}" "${key}")"
       case "${key}" in
-        CUBE_SANDBOX_MINIO_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_ENABLE_OBSERVABILITY|ONE_CLICK_ENABLE_CUBESTOR)
+        CUBE_SANDBOX_MINIO_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_ENABLE_OBSERVABILITY|ONE_CLICK_ENABLE_CUBESTOR|CUBE_OPS_GLOBAL_EGRESS_*)
           default_value="$(read_env_key "${template}" "${key}")"
           [[ "${value}" == "${default_value}" ]] && continue
           ;;
@@ -922,32 +924,18 @@ apply_one_click_ops_ratio_intent() {
   return 0
 }
 
-# Snapshot/capture/apply process-env and .env intent for CUBE_OPS_GLOBAL_EGRESS_ENABLED.
-snapshot_one_click_global_egress_intent() {
-  local env_file="$1"
-  ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT="${CUBE_OPS_GLOBAL_EGRESS_ENABLED:-}"
-  ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT=""
-  ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT=0
-  if [[ -f "${env_file}" ]] && grep -q "^CUBE_OPS_GLOBAL_EGRESS_ENABLED=" "${env_file}"; then
-    ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT=1
+# Use the bundled offline YAML reader before replacing the old Cubelet config.
+# A compute-only host has no CubeOps and must never publish node-local rules.
+one_click_initial_allow_out() {
+  local role="$1" legacy="$2" package="$3"
+  local config="Cubelet/dynamicconf/conf.yaml"
+  if [[ "${role}" == compute ]]; then
+    warn "Add this node's legacy CIDRs and DNS to global allow_out manually on the control node."
+    return 0
   fi
-  return 0
-}
-
-capture_one_click_global_egress_dotenv_values() {
-  if [[ "${ONE_CLICK_GLOBAL_EGRESS_DOTENV_PRESENT:-0}" == "1" && -n "${CUBE_OPS_GLOBAL_EGRESS_ENABLED:-}" ]]; then
-    ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT="${CUBE_OPS_GLOBAL_EGRESS_ENABLED}"
-  fi
-  return 0
-}
-
-apply_one_click_global_egress_intent() {
-  if [[ -n "${ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT:-}" ]]; then
-    CUBE_OPS_GLOBAL_EGRESS_ENABLED="${ONE_CLICK_GLOBAL_EGRESS_DOTENV_SNAPSHOT}"
-  elif [[ -n "${ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT:-}" ]]; then
-    CUBE_OPS_GLOBAL_EGRESS_ENABLED="${ONE_CLICK_GLOBAL_EGRESS_ENV_SNAPSHOT}"
-  fi
-  return 0
+  "${package}/CubeOps/bin/cubeopscli" cluster global-egress initial-allow-out \
+    --defaults "${package}/${config}" --legacy "${legacy:+${legacy}/${config}}" \
+    --allow "${CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT:-}"
 }
 
 # Database engine keys (and CUBE_EXTERNAL_REDIS_DB) are commented out of
@@ -2986,7 +2974,8 @@ backup_before_upgrade() {
 
   if [[ -d "${install_prefix}/Cubelet/dynamicconf" ]]; then
     mkdir -p "${backup_dir}/Cubelet"
-    cp -a "${install_prefix}/Cubelet/dynamicconf" "${backup_dir}/Cubelet/dynamicconf"
+    cp -a "${install_prefix}/Cubelet/dynamicconf" "${backup_dir}/Cubelet/dynamicconf" \
+      || die "could not back up Cubelet/dynamicconf before upgrade"
   fi
 
   log "backed up existing config to ${backup_dir}"

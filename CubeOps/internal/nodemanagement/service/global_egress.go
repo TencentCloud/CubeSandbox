@@ -8,8 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"os"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/config"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/logging"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/store"
@@ -25,15 +30,20 @@ var (
 // policy row at CubeOps startup when no record exists yet. Existing records are
 // never overwritten on restart or upgrade; subsequent updates go through the
 // CubeOps API / CLI.
-func (svc *NodeService) BootstrapClusterGlobalEgressPolicy(ctx context.Context, enabled bool) error {
+func (svc *NodeService) BootstrapClusterGlobalEgressPolicy(ctx context.Context, cfg config.GlobalEgressConfig) error {
 	if _, err := svc.store.GetClusterGlobalEgressPolicy(ctx); err == nil {
 		return nil
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("load cluster global egress policy: %w", err)
 	}
 
-	spec := globalegress.DefaultSpec()
-	spec.Enabled = enabled
+	spec, err := initialGlobalEgressSpec(ctx, cfg, "/etc/resolv.conf")
+	if err != nil {
+		return fmt.Errorf("invalid initial global egress policy: %w", err)
+	}
+	if slices.Contains(spec.AllowOut, "0.0.0.0/0") {
+		logging.G(ctx).Warnf("global allow_out 0.0.0.0/0 grants all sandboxes direct IPv4 egress, overriding global deny, sandbox restrictions and L7 proxy rules")
+	}
 	row, err := encodeGlobalEgressRow(spec, "bootstrap", 1)
 	if err != nil {
 		return err
@@ -41,9 +51,65 @@ func (svc *NodeService) BootstrapClusterGlobalEgressPolicy(ctx context.Context, 
 	if err := svc.store.CreateClusterGlobalEgressPolicyIfAbsent(ctx, row); err != nil {
 		return fmt.Errorf("create cluster global egress policy: %w", err)
 	}
-	logging.G(ctx).Infof("nodemgmt: bootstrapped cluster global egress policy enabled=%v deny=%d allow=%d",
-		spec.Enabled, len(spec.DenyOut), len(spec.AllowOut))
+	logging.G(ctx).Infof("nodemgmt: cluster global egress policy bootstrap complete")
 	return nil
+}
+
+func initialGlobalEgressSpec(ctx context.Context, cfg config.GlobalEgressConfig, resolvPath string) (globalegress.Spec, error) {
+	spec := globalegress.DefaultSpec()
+	spec.DenyEnabled = cfg.DenyOutEnabled
+	switch deny := strings.TrimSpace(cfg.InitialDenyOut); deny {
+	case "": // Keep the built-in deny list.
+	case "[]":
+		spec.DenyOut = []string{}
+	default:
+		spec.DenyOut = strings.Split(deny, ",")
+	}
+	if allow := strings.TrimSpace(cfg.InitialAllowOut); allow != "" {
+		spec.AllowOut = strings.Split(allow, ",")
+	}
+	spec, err := globalegress.NormalizeSpec(spec)
+	if err != nil || !cfg.InitialAllowFollowDNS {
+		return spec, err
+	}
+
+	ips, err := resolverIPv4s(resolvPath)
+	if err != nil {
+		logging.G(ctx).Warnf("nodemgmt: DNS discovery failed: %v; add DNS entries to global egress allow_out manually", err)
+		return spec, nil
+	}
+	for _, ip := range ips {
+		for _, target := range []string{ip + ":53:udp", ip + ":53:tcp"} {
+			if !slices.Contains(spec.AllowOut, target) {
+				spec.AllowOut = append(spec.AllowOut, target)
+			}
+		}
+	}
+	logging.G(ctx).Infof("nodemgmt: discovered CubeOps DNS servers %v; verify these match the DNS servers used on the nodes", ips)
+	return globalegress.NormalizeSpec(spec)
+}
+
+func resolverIPv4s(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var ips []string
+	for line := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "nameserver" {
+			continue
+		}
+		ip, err := netip.ParseAddr(fields[1])
+		// Match the node entrypoint's follow-node DNS selection.
+		if err == nil && ip.Is4() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !slices.Contains(ips, ip.String()) {
+			ips = append(ips, ip.String())
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IPv4 nameservers in %s", path)
+	}
+	return ips, nil
 }
 
 func encodeGlobalEgressRow(spec globalegress.Spec, updatedBy string, revision int64) (*store.ClusterGlobalEgressPolicy, error) {
@@ -78,12 +144,6 @@ func decodeGlobalEgressRow(row *store.ClusterGlobalEgressPolicy) (globalegress.S
 // GetGlobalEgressPolicy returns the cluster global egress policy configuration.
 func (svc *NodeService) GetGlobalEgressPolicy(ctx context.Context) (*model.GlobalEgressPolicy, error) {
 	row, err := svc.store.GetClusterGlobalEgressPolicy(ctx)
-	if errors.Is(err, store.ErrNotFound) {
-		if bErr := svc.BootstrapClusterGlobalEgressPolicy(ctx, false); bErr != nil {
-			return nil, bErr
-		}
-		row, err = svc.store.GetClusterGlobalEgressPolicy(ctx)
-	}
 	if err != nil {
 		return nil, err
 	}

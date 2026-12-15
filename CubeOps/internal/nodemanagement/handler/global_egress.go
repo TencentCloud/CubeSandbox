@@ -5,6 +5,7 @@ package handler
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 
@@ -61,6 +62,10 @@ func (h *GlobalEgressHandler) Replace(c *gin.Context) {
 	var req model.GlobalEgressReplaceRequest
 	if err := dec.Decode(&req); err != nil {
 		httputil.WriteError(c, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+	if dec.Decode(new(json.RawMessage)) != io.EOF {
+		httputil.WriteError(c, http.StatusBadRequest, "invalid body: expected a single JSON object")
 		return
 	}
 	op := h.operator(c)

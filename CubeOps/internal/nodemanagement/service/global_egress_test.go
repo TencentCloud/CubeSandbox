@@ -6,14 +6,25 @@ package service_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/config"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/service"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/store"
 	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 )
 
 func boolPtr(v bool) *bool { return &v }
+
+// Simulate a second instance whose initial read happened before the first insert.
+type staleBootstrapStore struct{ *fakeNodeStore }
+
+func (staleBootstrapStore) GetClusterGlobalEgressPolicy(context.Context) (*store.ClusterGlobalEgressPolicy, error) {
+	return nil, store.ErrNotFound
+}
 
 func fullReplaceReq(rev int64, spec globalegress.Spec) *model.GlobalEgressReplaceRequest {
 	deny := append([]string(nil), spec.DenyOut...)
@@ -21,11 +32,9 @@ func fullReplaceReq(rev int64, spec globalegress.Spec) *model.GlobalEgressReplac
 	return &model.GlobalEgressReplaceRequest{
 		Revision: int64Ptr(rev),
 		SpecInput: globalegress.SpecInput{
-			Enabled:             boolPtr(spec.Enabled),
-			DenyOut:             &deny,
-			AllowOut:            &allow,
-			AutoAllowDefaultDNS: boolPtr(spec.AutoAllowDefaultDNS),
-			AutoDenyNodeLocal:   boolPtr(spec.AutoDenyNodeLocal),
+			DenyEnabled: boolPtr(spec.DenyEnabled),
+			DenyOut:     &deny,
+			AllowOut:    &allow,
 		},
 	}
 }
@@ -34,46 +43,89 @@ func TestGlobalEgressBootstrapInitializesOnce(t *testing.T) {
 	ctx := context.Background()
 	svc, fs := newTestService(t)
 
-	// Fresh install seeds defaults (enabled=false) with rev=1 and 14 RFC 6890 CIDRs.
-	if err := svc.BootstrapClusterGlobalEgressPolicy(ctx, false); err != nil {
+	// GET must not race startup by inserting an unconfigured policy.
+	_, err := svc.GetGlobalEgressPolicy(ctx)
+	require.ErrorIs(t, err, store.ErrNotFound)
+	require.Nil(t, fs.globalEgressPolicy)
+
+	if err := svc.BootstrapClusterGlobalEgressPolicy(ctx, config.GlobalEgressConfig{}); err != nil {
 		t.Fatalf("bootstrap fresh: %v", err)
 	}
 	policy, err := svc.GetGlobalEgressPolicy(ctx)
 	if err != nil {
 		t.Fatalf("get policy: %v", err)
 	}
-	if policy.Spec.Enabled || policy.Revision != 1 {
-		t.Fatalf("unexpected initial policy: enabled=%v rev=%d", policy.Spec.Enabled, policy.Revision)
-	}
-	if len(policy.Spec.DenyOut) != len(globalegress.DefaultDenyOutCIDRs) {
-		t.Fatalf("expected default deny_out len=%d, got %d", len(globalegress.DefaultDenyOutCIDRs), len(policy.Spec.DenyOut))
-	}
+	require.Equal(t, int64(1), policy.Revision)
+	require.Equal(t, globalegress.DefaultSpec(), policy.Spec)
+	require.Len(t, policy.Spec.DenyOut, 14)
 
-	// Subsequent restarts/upgrades with enabled=true NEVER overwrite an existing row.
-	if err := svc.BootstrapClusterGlobalEgressPolicy(ctx, true); err != nil {
+	// Subsequent restarts ignore even malformed bootstrap lists.
+	cfg := config.GlobalEgressConfig{DenyOutEnabled: true, InitialDenyOut: "bad"}
+	if err := svc.BootstrapClusterGlobalEgressPolicy(ctx, cfg); err != nil {
 		t.Fatalf("bootstrap on existing row: %v", err)
 	}
 	after, err := svc.GetGlobalEgressPolicy(ctx)
 	if err != nil {
 		t.Fatalf("get policy after restart: %v", err)
 	}
-	if after.Revision != 1 || after.Spec.Enabled {
-		t.Fatalf("existing policy was overwritten by bootstrap: %+v", after)
-	}
+	require.Equal(t, policy, after)
 
 	// Runtime PUT replaces the entire spec and bumps revision.
 	nextSpec := globalegress.DefaultSpec()
-	nextSpec.Enabled = true
+	nextSpec.DenyEnabled = true
 	nextSpec.AllowOut = []string{"10.30.0.10:8080:tcp"}
 	updated, err := svc.ReplaceGlobalEgressPolicy(ctx, fullReplaceReq(1, nextSpec), "alice")
 	if err != nil {
 		t.Fatalf("replace runtime: %v", err)
 	}
-	if updated.Revision != 2 || !updated.Spec.Enabled || len(updated.Spec.AllowOut) != 1 {
+	if updated.Revision != 2 || !updated.Spec.DenyEnabled || len(updated.Spec.AllowOut) != 1 {
 		t.Fatalf("unexpected updated policy: %+v", updated)
 	}
 	if len(fs.ops) == 0 || fs.ops[len(fs.ops)-1].Type != model.OpSetGlobalEgress || fs.ops[len(fs.ops)-1].Operator != "alice" {
 		t.Fatalf("expected OpSetGlobalEgress audit record by alice, got %+v", fs.ops)
+	}
+	require.NoError(t, svc.BootstrapClusterGlobalEgressPolicy(ctx, config.GlobalEgressConfig{}))
+	second := service.NewNodeService(staleBootstrapStore{fs}, service.DeclaredVersionInfo{})
+	require.NoError(t, second.BootstrapClusterGlobalEgressPolicy(ctx, config.GlobalEgressConfig{}))
+	after, err = svc.GetGlobalEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.Equal(t, updated, after)
+}
+
+func TestGlobalEgressBootstrapOverrides(t *testing.T) {
+	ctx := context.Background()
+	for csv, want := range map[string][]string{
+		"[]":                                    {},
+		"10.1.2.3/8, 10.0.0.0/8,192.168.0.0/16": {"10.0.0.0/8", "192.168.0.0/16"},
+	} {
+		svc, _ := newTestService(t)
+		cfg := config.GlobalEgressConfig{
+			DenyOutEnabled: true, InitialDenyOut: csv,
+			InitialAllowOut: "10.0.0.2:53:udp, 10.0.0.2/32:53:UDP,10.1.0.0/16,10.0.0.2:53:tcp",
+		}
+		require.NoError(t, svc.BootstrapClusterGlobalEgressPolicy(ctx, cfg))
+		got, err := svc.GetGlobalEgressPolicy(ctx)
+		require.NoError(t, err)
+		require.True(t, got.Spec.DenyEnabled)
+		require.Equal(t, want, got.Spec.DenyOut)
+		require.Equal(t, []string{"10.0.0.2:53:tcp", "10.0.0.2:53:udp", "10.1.0.0/16"}, got.Spec.AllowOut)
+	}
+}
+
+func TestGlobalEgressBootstrapRejectsInvalidEntries(t *testing.T) {
+	tooMany := strings.Repeat("10.0.0.0/8,", globalegress.MaxUserEntries) + "10.0.0.0/8"
+	for _, cfg := range []config.GlobalEgressConfig{
+		{InitialDenyOut: "10.0.0.1"},
+		{InitialDenyOut: "10.0.0.0/8,"},
+		{InitialAllowOut: "10.0.0.1:53"},
+		{InitialAllowOut: "10.0.0.1:53:udp,,10.1.0.0/16"},
+		{InitialAllowOut: tooMany},
+		{InitialDenyOut: tooMany},
+	} {
+		svc, fs := newTestService(t)
+		err := svc.BootstrapClusterGlobalEgressPolicy(context.Background(), cfg)
+		require.ErrorIs(t, err, globalegress.ErrValidation)
+		require.Nil(t, fs.globalEgressPolicy)
 	}
 }
 
@@ -81,16 +133,18 @@ func TestGlobalEgressReplaceStrictValidationAndCAS(t *testing.T) {
 	ctx := context.Background()
 	svc, _ := newTestService(t)
 
-	if err := svc.BootstrapClusterGlobalEgressPolicy(ctx, false); err != nil {
+	if err := svc.BootstrapClusterGlobalEgressPolicy(ctx, config.GlobalEgressConfig{}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Missing required fields (partial PUT) is rejected with ErrGlobalEgressValidation (400).
 	partialCases := []*model.GlobalEgressReplaceRequest{
 		nil,
-		{SpecInput: globalegress.SpecInput{Enabled: boolPtr(true)}},
-		{Revision: int64Ptr(1), SpecInput: globalegress.SpecInput{Enabled: boolPtr(true)}},
-		{Revision: int64Ptr(0), SpecInput: globalegress.SpecInput{Enabled: boolPtr(true), DenyOut: &[]string{}, AllowOut: &[]string{}, AutoAllowDefaultDNS: boolPtr(true), AutoDenyNodeLocal: boolPtr(true)}},
+		{SpecInput: globalegress.SpecInput{DenyEnabled: boolPtr(true)}},
+		{Revision: int64Ptr(1), SpecInput: globalegress.SpecInput{DenyEnabled: boolPtr(true)}},
+		{Revision: int64Ptr(1), SpecInput: globalegress.SpecInput{DenyOut: &[]string{}, AllowOut: &[]string{}}},
+		fullReplaceReq(0, globalegress.DefaultSpec()),
+		fullReplaceReq(1, globalegress.Spec{AllowOut: []string{"10.1.0.1:53"}}),
 	}
 	for i, tc := range partialCases {
 		if _, err := svc.ReplaceGlobalEgressPolicy(ctx, tc, "ops-a"); !errors.Is(err, service.ErrGlobalEgressValidation) {
@@ -100,14 +154,15 @@ func TestGlobalEgressReplaceStrictValidationAndCAS(t *testing.T) {
 
 	// Full replace with matching revision succeeds and advances revision to 2.
 	enabledSpec := globalegress.DefaultSpec()
-	enabledSpec.Enabled = true
+	enabledSpec.DenyEnabled = true
+	enabledSpec.AllowOut = []string{"10.1.2.3/0"}
 	v2, err := svc.ReplaceGlobalEgressPolicy(ctx, fullReplaceReq(1, enabledSpec), "ops-a")
 	if err != nil {
 		t.Fatalf("replace rev 1: %v", err)
 	}
-	if v2.Revision != 2 || !v2.Spec.Enabled {
-		t.Fatalf("expected rev=2 enabled=true, got rev=%d enabled=%v", v2.Revision, v2.Spec.Enabled)
-	}
+	require.Equal(t, int64(2), v2.Revision)
+	require.True(t, v2.Spec.DenyEnabled)
+	require.Equal(t, []string{"0.0.0.0/0"}, v2.Spec.AllowOut)
 
 	// Stale revision 1 fails immediately with ErrGlobalEgressRevisionConflict (409).
 	disabledSpec := globalegress.DefaultSpec()
@@ -120,9 +175,8 @@ func TestGlobalEgressReplaceStrictValidationAndCAS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replace rev 2: %v", err)
 	}
-	if v3.Revision != 3 || v3.Spec.Enabled || len(v3.Spec.DenyOut) != len(globalegress.DefaultDenyOutCIDRs) {
-		t.Fatalf("unexpected v3: %+v", v3)
-	}
+	require.Equal(t, int64(3), v3.Revision)
+	require.Equal(t, disabledSpec, v3.Spec)
 }
 
 func TestGlobalEgressHeartbeatInMemorySnapshot(t *testing.T) {

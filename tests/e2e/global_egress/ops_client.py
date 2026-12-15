@@ -27,29 +27,9 @@ def canonical_allow_target(raw: str) -> str:
     text = raw.strip()
     host, sep, rest = text.partition(":")
     if sep:
-        if host.endswith("/32"):
-            host = host[:-3]
+        host = host.removesuffix("/32")
         return f"{host}:{rest.lower()}"
     return text
-
-
-def node_global_egress(node: dict[str, Any]) -> dict[str, Any]:
-    """Extract normalized per-node global egress status from a /api/v1/nodes entry."""
-    ge = node.get("globalEgress") or node.get("global_egress") or {}
-    if not isinstance(ge, dict):
-        return {}
-    return {
-        "applied_revision": int(
-            ge.get("appliedRevision", ge.get("applied_revision", 0)) or 0
-        ),
-        "deny_count": int(ge.get("denyCount", ge.get("deny_count", 0)) or 0),
-        "allow_count": int(ge.get("allowCount", ge.get("allow_count", 0)) or 0),
-        "last_error": str(ge.get("lastError", ge.get("last_error", "")) or ""),
-    }
-
-
-def node_host_ip(node: dict[str, Any]) -> str:
-    return str(node.get("hostIP") or node.get("host_ip") or "").strip()
 
 
 DEFAULT_RFC6890_CIDRS: tuple[str, ...] = (
@@ -97,16 +77,10 @@ class GlobalEgressOpsClient:
         path: str,
         body: Any | None = None,
         *,
-        raw_body: bytes | None = None,
         auth: bool = True,
     ) -> tuple[int, Any]:
         url = f"{self.base_url}{path}"
-        if raw_body is not None:
-            data = raw_body
-        elif body is not None:
-            data = json.dumps(body).encode("utf-8")
-        else:
-            data = None
+        data = json.dumps(body).encode("utf-8") if body is not None else None
         req = Request(url, data=data, method=method)
         if data is not None:
             req.add_header("Content-Type", "application/json")
@@ -126,16 +100,13 @@ class GlobalEgressOpsClient:
         method: str,
         path: str,
         body: Any | None = None,
-        *,
-        raw_body: bytes | None = None,
-        auth: bool = True,
     ) -> tuple[int, Any]:
         try:
-            return self._send(method, path, body, raw_body=raw_body, auth=auth)
+            return self._send(method, path, body)
         except OpsError as exc:
-            if exc.status == 401 and auth and self._token:
+            if exc.status == 401 and self._token:
                 self.login()
-                return self._send(method, path, body, raw_body=raw_body, auth=auth)
+                return self._send(method, path, body)
             raise
 
     def login(self) -> None:
@@ -162,33 +133,27 @@ class GlobalEgressOpsClient:
         self,
         *,
         revision: int | None = None,
-        enabled: bool | None = None,
+        deny_enabled: bool | None = None,
         deny_out: list[str] | None = None,
         allow_out: list[str] | None = None,
-        auto_allow_default_dns: bool | None = None,
-        auto_deny_node_local: bool | None = None,
         operator: str = "",
     ) -> dict[str, Any]:
         """PUT /cluster/network/global-egress-policy and return GlobalEgressPolicy."""
         body: dict[str, Any] = {}
         if revision is not None:
             body["revision"] = revision
-        if enabled is not None:
-            body["enabled"] = enabled
+        if deny_enabled is not None:
+            body["deny_enabled"] = deny_enabled
         if deny_out is not None:
             body["deny_out"] = list(deny_out)
         if allow_out is not None:
             body["allow_out"] = list(allow_out)
-        if auto_allow_default_dns is not None:
-            body["auto_allow_default_dns"] = auto_allow_default_dns
-        if auto_deny_node_local is not None:
-            body["auto_deny_node_local"] = auto_deny_node_local
         path = (
             f"{POLICY_PATH}?operator={quote(operator, safe='')}"
             if operator
             else POLICY_PATH
         )
-        _, payload = self._request("PUT", path, body, auth=True)
+        _, payload = self._request("PUT", path, body)
         return payload or {}
 
     def update_policy(
@@ -209,12 +174,8 @@ class GlobalEgressOpsClient:
             try:
                 return self.replace_policy(
                     revision=int(current["revision"]),
-                    enabled=spec["enabled"],
-                    deny_out=spec["deny_out"],
-                    allow_out=spec["allow_out"],
-                    auto_allow_default_dns=spec["auto_allow_default_dns"],
-                    auto_deny_node_local=spec["auto_deny_node_local"],
                     operator=operator,
+                    **spec,
                 )
             except OpsError as exc:
                 attempt += 1
@@ -223,31 +184,6 @@ class GlobalEgressOpsClient:
                     continue
                 raise
 
-    def apply_defaults(
-        self,
-        *,
-        operator: str = "e2e-defaults",
-    ) -> dict[str, Any]:
-        """Replace policy with built-in RFC 6890 defaults (enabled=True)."""
-        def _set_defaults(spec: dict[str, Any]) -> None:
-            spec["enabled"] = True
-            spec["deny_out"] = list(DEFAULT_RFC6890_CIDRS)
-            spec["allow_out"] = []
-            spec["auto_allow_default_dns"] = True
-            spec["auto_deny_node_local"] = True
-
-        return self.update_policy(_set_defaults, operator=operator)
-
-    def send_raw(
-        self,
-        method: str,
-        path: str,
-        raw_body: bytes | None = None,
-        *,
-        auth: bool = True,
-    ) -> tuple[int, Any]:
-        return self._request(method, path, raw_body=raw_body, auth=auth)
-
     def wait_converged(
         self,
         expected_revision: int | None = None,
@@ -255,36 +191,32 @@ class GlobalEgressOpsClient:
         timeout: float = 45.0,
         interval: float = 1.0,
         require_nodes: bool = True,
+        expected_nodes: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Poll GET /api/v1/nodes until every healthy node reports >= expected_revision without error."""
+        """Require the baseline nodes to stay healthy and all healthy nodes to sync."""
         desired_rev = (
             expected_revision
             if expected_revision is not None
             else int(self.get_policy().get("revision") or 0)
         )
+        if desired_rev <= 0:
+            raise ValueError("expected a positive global egress revision")
         deadline = time.monotonic() + timeout
         while True:
             nodes = self.list_nodes()
-            online_nodes = [
-                n for n in nodes if n.get("healthy", n.get("online", True))
-            ]
-            if require_nodes and not online_nodes:
-                if time.monotonic() >= deadline:
-                    raise AssertionError(
-                        f"no healthy nodes reported convergence within {timeout}s: {nodes}"
-                    )
-                time.sleep(interval)
-                continue
-            if all(
-                (ge := node_global_egress(n)).get("applied_revision", 0) >= desired_rev
-                and not ge.get("last_error")
+            online_nodes = [n for n in nodes if n["healthy"]]
+            missing = (expected_nodes or set()) - {n["nodeID"] for n in online_nodes}
+            # A node may not have sent its first policy report yet.
+            if not missing and (online_nodes or not require_nodes) and all(
+                (ge := n.get("globalEgress") or {}).get("appliedRevision") == desired_rev
+                and not ge.get("lastError")
                 for n in online_nodes
             ):
                 return online_nodes
             if time.monotonic() >= deadline:
                 raise AssertionError(
                     f"global egress policy did not converge to revision={desired_rev} "
-                    f"within {timeout}s: nodes={online_nodes!r}"
+                    f"within {timeout}s: missing or unhealthy={sorted(missing)}, nodes={nodes!r}"
                 )
             time.sleep(interval)
 
@@ -321,12 +253,8 @@ class GlobalEgressOpsClient:
             try:
                 updated = self.replace_policy(
                     revision=int(current["revision"]),
-                    enabled=target["enabled"],
-                    deny_out=target["deny_out"],
-                    allow_out=target["allow_out"],
-                    auto_allow_default_dns=target["auto_allow_default_dns"],
-                    auto_deny_node_local=target["auto_deny_node_local"],
                     operator=operator,
+                    **target,
                 )
             except OpsError as exc:
                 attempt += 1
@@ -342,26 +270,20 @@ class GlobalEgressOpsClient:
             return updated
 
 
-_REQUIRED_SPEC_FIELDS = (
-    "enabled",
-    "deny_out",
-    "allow_out",
-    "auto_allow_default_dns",
-    "auto_deny_node_local",
-)
+_REQUIRED_SPEC_FIELDS = ("deny_enabled", "deny_out", "allow_out")
 
 
 def _extract_spec(policy: dict[str, Any]) -> dict[str, Any]:
-    spec = policy.get("spec")
-    if not isinstance(spec, dict):
+    if "spec" not in policy:
         raise ValueError(f"policy missing spec object: {policy!r}")
+    spec = policy["spec"]
+    if not isinstance(spec, dict):
+        raise TypeError("policy spec must be an object")
     missing = [k for k in _REQUIRED_SPEC_FIELDS if k not in spec or spec[k] is None]
     if missing:
         raise ValueError(f"policy spec missing required fields {missing}: {spec!r}")
     return {
-        "enabled": bool(spec["enabled"]),
+        "deny_enabled": bool(spec["deny_enabled"]),
         "deny_out": list(spec["deny_out"]),
         "allow_out": list(spec["allow_out"]),
-        "auto_allow_default_dns": bool(spec["auto_allow_default_dns"]),
-        "auto_deny_node_local": bool(spec["auto_deny_node_local"]),
     }

@@ -90,7 +90,7 @@ func (s *Server) Start() error {
 	if err := nodeSvc.BootstrapClusterPausedRatio(nodeCtx, s.cfg.DefaultPausedReleaseRatio); err != nil {
 		return fmt.Errorf("bootstrap cluster paused release ratio: %w", err)
 	}
-	if err := nodeSvc.BootstrapClusterGlobalEgressPolicy(nodeCtx, s.cfg.GlobalEgressEnabled); err != nil {
+	if err := nodeSvc.BootstrapClusterGlobalEgressPolicy(nodeCtx, s.cfg.GlobalEgress); err != nil {
 		return fmt.Errorf("bootstrap cluster global egress policy: %w", err)
 	}
 	s.nodeSvc = nodeSvc

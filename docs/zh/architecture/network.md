@@ -47,6 +47,7 @@ CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序�
 | NAT 会话 | `egress_sessions`、`ingress_sessions` | 双向五元组会话跟踪（见 §3） |
 | SNAT 池 | `snat_iplist` | SNAT IP 及每个 IP 的源端口水位线 |
 | 端口映射 | `remote_port_mapping`、`local_port_mapping` | 沙箱对外暴露服务的静态 NAT 规则（见 §7） |
+| 全局策略 | `global_allow_out`、`global_deny_out` | 集群放行和可选的拒绝规则，先于沙箱规则检查（见 §5） |
 | L3/L4 策略 | `allow_out_v3`、`deny_out` | 每沙箱的 CIDR 允许/拒绝列表（见 §5） |
 | L7 / 域名策略 | `dns_allow`、`dns_query_track` | 每沙箱的域名规则与 DNS 查询待响应状态（见 §6） |
 
@@ -192,16 +193,14 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 
 ### 5.2 评估顺序
 
-对于每个出站报文：
+处理内部网关流量和映射端口回包后，CubeVS 对每个出站报文依次检查：
 
-1. 若目标为沙箱网关（`169.254.68.5`）：放行（内部流量）。
-2. 若 `allow_out_v3` 中有匹配条目：放行。
-3. 若 `deny_out` 中有匹配条目：丢弃。
-4. 否则：放行。
+1. `global_allow_out`：命中后直接走 NAT，跳过全局拒绝和包括 L7 在内的沙箱规则，保留 DNS 学习。
+2. `global_deny_out`：`deny_enabled=true` 时拒绝匹配流量，默认 `false`。
+3. 沙箱 `allow_out_v3`：按匹配条目标记放行或重定向至 CubeEgress。
+4. 沙箱 `deny_out`：命中则拒绝，否则默认放行。
 
-优先级为 **允许 > 拒绝 > 默认放行**，因此运维人员可以设置宽泛的拒绝规则（例如 `0.0.0.0/0` 阻止所有互联网访问），然后通过允许规则开放特定白名单。
-
-无论策略如何配置，CubeVS 始终拒绝以下私有和链路本地地址段，以避免沙箱探测宿主机内部网络或其他沙箱：`10.0.0.0/8`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.168.0.0/16`。
+新增或撤销全局放行对存量连接的下一个出站包生效。若改为拒绝或在直接 NAT 和 L7 之间切换，旧会话即作废。私网段并非无条件拒绝，详见[平台全局出网策略](../guide/network-policy.md#平台全局出网策略)。
 
 ### 5.3 策略配置
 
@@ -281,7 +280,7 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 
 使用 hairpin 的注意点：
 
-- **出网策略照常生效**。启用平台全局出网策略后，全局策略先于沙箱策略生效并拦截私网和节点本地网段，因此同机 hairpin 在把母机地址写成 IPv4 CIDR（例如 `<nodeIP>/32`）放行之前一直关闭。关闭 `auto_deny_node_local` 不会去掉这些私网段。沙箱侧仍需在 `allow_out` 中放行。
+- **出网策略照常生效**。若生效的全局拒绝覆盖节点 IP，只有 `<nodeIP>:<hostPort>:tcp` 等全局放行项可以覆盖它。全局策略未作判定时，按发起方沙箱策略处理。系统不会自动添加节点本地地址。
 - **不支持对母机 IP 配置 L7 域名规则**：hairpin 报文若被判定为 L7 代理流量会被直接 RST（L7 代理解析的是外部服务，从宿主协议栈无法触达 hostPort）。
 - SNAT 临时端口段（`30000` 起）与 hostPort 段（`20000`--`29999`）不重叠，回包在主网卡 ingress 上不会误命中 `remote_port_mapping`。
 - 每条 hairpin 连接会建立一对常规 SNAT 会话（egress + ingress），由现有会话回收器按超时清理；沙箱回滚的 generation 语义与普通出口连接一致。
@@ -294,7 +293,7 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 
 每个沙箱获得一个专用的 TAP 设备，作为其在宿主侧的唯一网络接口。CubeVS 管理这些设备的完整生命周期。
 
-**注册。** 沙箱运行时创建新沙箱时调用 `AddTAPDevice(ifindex, ip, id, version, options)`，将沙箱元数据写入 `ifindex_to_mvmmeta` 与 `mvmip_to_ifindex`，并根据 `options` 初始化每沙箱的策略 Map（CIDR 与域名规则）。§5.2 中的始终拒绝 CIDR 先安装，然后是调用方指定的规则。
+**注册。** 沙箱运行时创建新沙箱时调用 `AddTAPDevice(ifindex, ip, id, version, options)`，将沙箱元数据写入 `ifindex_to_mvmmeta` 与 `mvmip_to_ifindex`，并根据 `options` 初始化每沙箱的策略 Map（CIDR 与域名规则）。全局规则独立维护。
 
 **过滤器挂载。** TAP 设备在操作系统层面创建后，`AttachFilter(ifindex)` 在其上创建 clsact qdisc 并挂载 `from_cube` TC 过滤器。从此刻起，沙箱发送的每个报文都会被拦截。
 

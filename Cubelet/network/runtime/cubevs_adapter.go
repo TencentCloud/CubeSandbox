@@ -142,7 +142,7 @@ func (realCubeVSAdapter) SyncGlobalEgressPolicy(opts cubevs.GlobalEgressPolicyOp
 // registerCubeVSTap writes the complete TAP metadata and policy options into
 // CubeVS for a newly-created sandbox.
 func (s *NetworkController) registerCubeVSTap(ifindex int, ip net.IP, sandboxID string, cfg *CubeNetworkConfig) (err error) {
-	opts, err := cubeVSTapRegistration(withOperatorAllowOut(cfg, s.getOperatorAllowOut()))
+	opts, err := cubeVSTapRegistration(cfg)
 	if err != nil {
 		return err
 	}
@@ -175,7 +175,7 @@ func (s *NetworkController) registerCubeVSTap(ifindex int, ip net.IP, sandboxID 
 // register/replace it neither touches TAP metadata nor flushes the policy maps,
 // because the sandbox is live and must not lose its policy mid-update.
 func (s *NetworkController) updateCubeVSTapPolicy(ifindex int, sandboxID string, cfg *CubeNetworkConfig) error {
-	opts, err := cubeVSTapRegistration(withOperatorAllowOut(cfg, s.getOperatorAllowOut()))
+	opts, err := cubeVSTapRegistration(cfg)
 	if err != nil {
 		return err
 	}
@@ -190,7 +190,7 @@ func (s *NetworkController) updateCubeVSTapPolicy(ifindex int, sandboxID string,
 // Legacy recovery uses this to avoid carrying old allow/deny/DNS residue into
 // the recovered Active sandbox.
 func (s *NetworkController) replaceCubeVSTap(ifindex int, ip net.IP, sandboxID string, cfg *CubeNetworkConfig) error {
-	opts, err := cubeVSTapRegistration(withOperatorAllowOut(cfg, s.getOperatorAllowOut()))
+	opts, err := cubeVSTapRegistration(cfg)
 	if err != nil {
 		return err
 	}

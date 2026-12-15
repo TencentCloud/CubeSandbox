@@ -12,24 +12,20 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-
 from ops_client import (
     DEFAULT_RFC6890_CIDRS,
     GlobalEgressOpsClient,
     OpsError,
     canonical_allow_target,
-    node_global_egress,
 )
 
 pytestmark = [pytest.mark.framework, pytest.mark.global_egress]
 
 _REQUIRED_PUT_FIELDS = (
     "revision",
-    "enabled",
+    "deny_enabled",
     "deny_out",
     "allow_out",
-    "auto_allow_default_dns",
-    "auto_deny_node_local",
 )
 
 
@@ -37,11 +33,9 @@ class _FakeCubeOps:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.spec: dict[str, Any] = {
-            "enabled": True,
+            "deny_enabled": False,
             "deny_out": list(DEFAULT_RFC6890_CIDRS),
             "allow_out": [],
-            "auto_allow_default_dns": True,
-            "auto_deny_node_local": True,
         }
         self.revision = 1
         self.updated_by = "bootstrap"
@@ -68,8 +62,8 @@ class _FakeCubeOps:
                 "healthy": True,
                 "globalEgress": {
                     "appliedRevision": self.revision if synced else max(0, self.revision - 1),
-                    "denyCount": len(self.spec["deny_out"]) if self.spec["enabled"] else 0,
-                    "allowCount": len(self.spec["allow_out"]) if self.spec["enabled"] else 0,
+                    "denyCount": len(self.spec["deny_out"]) if self.spec["deny_enabled"] else 0,
+                    "allowCount": len(self.spec["allow_out"]),
                     "lastError": "",
                 },
             }
@@ -91,14 +85,14 @@ def _serve(state: _FakeCubeOps):
             raw = self.rfile.read(length) if length else b""
             return json.loads(raw.decode("utf-8")) if raw else {}
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             parsed = urlsplit(self.path)
             if parsed.path == "/api/v1/auth/login":
                 self._send(200, {"accessToken": "test-jwt"})
                 return
             self._send(404, {"error": "not found"})
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             parsed = urlsplit(self.path)
             with state.lock:
                 if parsed.path.endswith("/global-egress-policy"):
@@ -109,17 +103,16 @@ def _serve(state: _FakeCubeOps):
                     return
             self._send(404, {"error": "not found"})
 
-        def do_PUT(self) -> None:  # noqa: N802
+        def do_PUT(self) -> None:
             parsed = urlsplit(self.path)
             if not parsed.path.endswith("/global-egress-policy"):
                 self._send(404, {"error": "not found"})
                 return
             payload = self._read_json()
             op = parse_qs(parsed.query).get("operator", ["admin"])[0]
-            for field in _REQUIRED_PUT_FIELDS:
-                if field not in payload or payload[field] is None:
-                    self._send(400, {"error": f"{field} is required"})
-                    return
+            if set(payload) != set(_REQUIRED_PUT_FIELDS) or None in payload.values():
+                self._send(400, {"error": "expected revision and complete three-field spec"})
+                return
             with state.lock:
                 state.put_count += 1
                 if state.put_conflicts_remaining > 0:
@@ -131,7 +124,7 @@ def _serve(state: _FakeCubeOps):
                 if payload["revision"] != state.revision:
                     self._send(409, {"error": "revision mismatch"})
                     return
-                for field in ("enabled", "deny_out", "allow_out", "auto_allow_default_dns", "auto_deny_node_local"):
+                for field in state.spec:
                     state.spec[field] = payload[field]
                 state.revision += 1
                 state.updated_by = op
@@ -153,9 +146,53 @@ def test_wait_converged_polls_nodes_until_synced() -> None:
     try:
         client = GlobalEgressOpsClient(f"http://127.0.0.1:{server.server_port}")
         client.login()
+        with pytest.raises(ValueError, match="positive"):
+            client.wait_converged(0)
         nodes = client.wait_converged(1, timeout=5.0, interval=0.05)
         assert len(nodes) == 1
-        assert node_global_egress(nodes[0])["applied_revision"] == 1
+        assert nodes[0]["globalEgress"]["appliedRevision"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_convergence_requires_original_nodes_and_error_free_reports(monkeypatch) -> None:
+    client = GlobalEgressOpsClient("http://127.0.0.1:1")
+    synced = {"healthy": True, "globalEgress": {"appliedRevision": 2}}
+    nodes = [{"nodeID": "a", **synced}]
+    monkeypatch.setattr(client, "list_nodes", lambda: nodes)
+    baseline = {"a", "b"}
+    for status in (
+        None,
+        {"healthy": False},
+        {"healthy": True},
+        {"healthy": True, "globalEgress": {"appliedRevision": 2, "lastError": "apply failed"}},
+    ):
+        nodes[1:] = [{"nodeID": "b", **status}] if status else []
+        with pytest.raises(AssertionError, match="did not converge"):
+            client.wait_converged(2, expected_nodes=baseline, timeout=0)
+    nodes[1:] = [{"nodeID": "b", **synced}]
+    assert client.wait_converged(2, expected_nodes=baseline, timeout=0) == nodes
+    nodes.clear()
+    assert client.wait_converged(2, require_nodes=False, timeout=0) == []
+
+
+def test_deny_toggle_preserves_global_allows_and_stored_denies() -> None:
+    state = _FakeCubeOps()
+    server = _serve(state)
+    try:
+        client = GlobalEgressOpsClient(f"http://127.0.0.1:{server.server_port}")
+        initial = client.get_policy()
+        assert initial["spec"]["deny_enabled"] is False
+        assert len(initial["spec"]["deny_out"]) == 14
+        allow = ["10.96.0.10:53:udp", "10.96.0.10:53:tcp"]
+        for enabled in (True, False):
+            policy = client.update_policy(lambda s, flag=enabled: s.update(deny_enabled=flag, allow_out=allow))
+            assert policy["spec"] == {**initial["spec"], "deny_enabled": enabled, "allow_out": allow}
+            (node,) = client.wait_converged(policy["revision"])
+            status = node["globalEgress"]
+            assert status["allowCount"] == 2
+            assert status["denyCount"] == (14 if enabled else 0)
     finally:
         server.shutdown()
         server.server_close()
@@ -178,7 +215,7 @@ def test_restore_snapshot_retries_on_409_conflict() -> None:
         state.put_conflicts_remaining = 2
         restored = client.restore_snapshot(before, operator="e2e-restore", converge_timeout=5.0)
         assert restored["spec"]["allow_out"] == []
-        assert restored["spec"]["enabled"] is True
+        assert restored["spec"] == before["spec"]
         assert state.put_conflicts_remaining == 0
         assert restored["updated_by"] == "e2e-restore"
     finally:
@@ -256,7 +293,7 @@ def test_restore_snapshot_skips_second_put_if_concurrent_writer_already_restored
 def test_restore_snapshot_and_update_policy_reject_incomplete_spec_and_bad_retries() -> None:
     client = GlobalEgressOpsClient("http://127.0.0.1:1")
     with pytest.raises(ValueError, match="missing required fields"):
-        client.restore_snapshot({"revision": 1, "spec": {"enabled": False}})
+        client.restore_snapshot({"revision": 1, "spec": {"deny_enabled": False}})
     with pytest.raises(ValueError, match="missing spec"):
         client.restore_snapshot({"revision": 1})
     with pytest.raises(ValueError, match="retries"):
@@ -266,11 +303,9 @@ def test_restore_snapshot_and_update_policy_reject_incomplete_spec_and_bad_retri
             {
                 "revision": 1,
                 "spec": {
-                    "enabled": False,
+                    "deny_enabled": False,
                     "deny_out": [],
                     "allow_out": [],
-                    "auto_allow_default_dns": True,
-                    "auto_deny_node_local": True,
                 },
             },
             retries=0,
@@ -292,17 +327,15 @@ def test_ops_error_captures_http_status_on_stale_revision_and_partial_put() -> N
         client = GlobalEgressOpsClient(f"http://127.0.0.1:{server.server_port}")
         client.login()
         with pytest.raises(OpsError) as exc_partial:
-            client.replace_policy(revision=1, enabled=False)
+            client.replace_policy(revision=1, deny_enabled=False)
         assert exc_partial.value.status == 400
 
         with pytest.raises(OpsError) as exc_stale:
             client.replace_policy(
                 revision=99,
-                enabled=True,
+                deny_enabled=True,
                 deny_out=[],
                 allow_out=[],
-                auto_allow_default_dns=True,
-                auto_deny_node_local=True,
             )
         assert exc_stale.value.status == 409
     finally:

@@ -19,22 +19,67 @@ import (
 	"github.com/urfave/cli"
 )
 
+func TestInitialAllowOut(t *testing.T) {
+	dir := t.TempDir()
+	defaults, legacy := filepath.Join(dir, "new.yaml"), filepath.Join(dir, "old.yaml")
+	require.NoError(t, os.WriteFile(defaults, []byte(`
+common:
+  default_dns_servers: [1.1.1.1]
+  operator_allow_out: [10.3.0.0/16]
+`), 0600))
+	require.NoError(t, os.WriteFile(legacy, []byte(`
+common:
+  operator_allow_out: [
+    "10.1.0.0/16", # do not expand this range
+    '10.2.2.2/32'
+  ]
+  default_dns_servers:
+    - 10.96.0.10
+    - 2001:db8::1
+    - 10.96.0.10
+host:
+  operator_allow_out: [10.4.0.0/16]
+`), 0600))
+
+	fresh, err := initialAllowOut(defaults, "", "")
+	require.NoError(t, err)
+	require.Equal(t, "1.1.1.1:53:tcp,1.1.1.1:53:udp", fresh)
+	upgrade, err := initialAllowOut(defaults, legacy, "192.0.2.1/32")
+	require.NoError(t, err)
+	require.Equal(t, fresh+",10.1.0.0/16,10.2.2.2/32,10.96.0.10:53:tcp,10.96.0.10:53:udp,192.0.2.1/32", upgrade)
+	retry, err := initialAllowOut(defaults, legacy, upgrade)
+	require.NoError(t, err)
+	require.Equal(t, upgrade, retry)
+
+	require.NoError(t, os.WriteFile(legacy, []byte("common:\n  operator_allow_out:\n    - 10.1.0.0/16\n"), 0600))
+	noDNS, err := initialAllowOut(filepath.Join(dir, "missing"), legacy, "")
+	require.NoError(t, err)
+	require.Equal(t, "10.1.0.0/16", noDNS)
+	require.NoError(t, os.WriteFile(legacy, []byte("common:\n  operator_allow_out: [10.1.0.0/16, invalid]\n"), 0600))
+	_, err = initialAllowOut(defaults, legacy, "")
+	require.ErrorContains(t, err, "operator_allow_out")
+}
+
+func globalEgressSetFlags(t *testing.T) []cli.Flag {
+	t.Helper()
+	for _, sc := range globalEgressCommand.Subcommands {
+		if sc.Name == "set" {
+			return sc.Flags
+		}
+	}
+	t.Fatal("missing global-egress set command")
+	return nil
+}
+
 func runBuildSetRequest(t *testing.T, args []string) (model.GlobalEgressReplaceRequest, error) {
 	t.Helper()
 	var got model.GlobalEgressReplaceRequest
 	var gotErr error
-	var setCmd cli.Command
-	for _, sc := range globalEgressCommand.Subcommands {
-		if sc.Name == "set" {
-			setCmd = sc
-			break
-		}
-	}
 	app := cli.NewApp()
 	app.Commands = []cli.Command{
 		{
 			Name:  "set",
-			Flags: setCmd.Flags,
+			Flags: globalEgressSetFlags(t),
 			Action: func(c *cli.Context) error {
 				got, gotErr = buildGlobalEgressSetRequest(c)
 				return nil
@@ -54,8 +99,8 @@ func TestBuildGlobalEgressSetRequestAndClientRMW(t *testing.T) {
 		}
 	})
 
-	t.Run("toggles enabled and merges full PUT payload client-side", func(t *testing.T) {
-		overrides, err := runBuildSetRequest(t, []string{"--enabled=true", "--revision", "3"})
+	t.Run("toggles deny_enabled and merges full PUT payload client-side", func(t *testing.T) {
+		overrides, err := runBuildSetRequest(t, []string{"--deny-enabled=true", "--revision", "3"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -67,13 +112,13 @@ func TestBuildGlobalEgressSetRequestAndClientRMW(t *testing.T) {
 		if merged.Revision == nil || *merged.Revision != 3 {
 			t.Fatalf("Revision = %v, want 3", merged.Revision)
 		}
-		if merged.Enabled == nil || !*merged.Enabled {
-			t.Fatalf("Enabled = %v, want true", merged.Enabled)
+		if merged.DenyEnabled == nil || !*merged.DenyEnabled {
+			t.Fatalf("DenyEnabled = %v, want true", merged.DenyEnabled)
 		}
 		if merged.DenyOut == nil || len(*merged.DenyOut) != len(globalegress.DefaultDenyOutCIDRs) {
 			t.Fatalf("expected merged DenyOut to keep current list, got %v", merged.DenyOut)
 		}
-		if merged.AllowOut == nil || merged.AutoAllowDefaultDNS == nil || merged.AutoDenyNodeLocal == nil {
+		if merged.AllowOut == nil {
 			t.Fatalf("expected all fields populated in full PUT request: %+v", merged)
 		}
 	})
@@ -117,15 +162,15 @@ func TestBuildGlobalEgressSetRequestAndClientRMW(t *testing.T) {
 
 	t.Run("accepts valid YAML spec file with --revision override", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "spec.yaml")
-		if err := os.WriteFile(path, []byte("enabled: true\ndeny_out:\n  - 10.0.0.0/8\nallow_out:\n  - 10.0.0.5:443:tcp\n"), 0o644); err != nil {
+		if err := os.WriteFile(path, []byte("deny_enabled: true\ndeny_out:\n  - 10.0.0.0/8\nallow_out:\n  - 10.0.0.5:443:tcp\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		req, err := runBuildSetRequest(t, []string{"--file", path, "--revision", "7"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if req.Enabled == nil || !*req.Enabled {
-			t.Fatalf("Enabled = %v, want true", req.Enabled)
+		if req.DenyEnabled == nil || !*req.DenyEnabled {
+			t.Fatalf("DenyEnabled = %v, want true", req.DenyEnabled)
 		}
 		if req.DenyOut == nil || len(*req.DenyOut) != 1 || (*req.DenyOut)[0] != "10.0.0.0/8" {
 			t.Fatalf("DenyOut = %v", req.DenyOut)
@@ -140,10 +185,74 @@ func TestBuildGlobalEgressSetRequestAndClientRMW(t *testing.T) {
 		if err := os.WriteFile(path, []byte(`{"deny_out":["10.0.0.0/8"]}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := runBuildSetRequest(t, []string{"--file", path, "--enabled=false"}); err == nil {
-			t.Fatal("expected error when combining --file and --enabled")
+		if _, err := runBuildSetRequest(t, []string{"--file", path, "--deny-enabled=false"}); err == nil {
+			t.Fatal("expected error when combining --file and --deny-enabled")
 		}
 	})
+}
+
+func TestGlobalEgressSetWarnsOnStderr(t *testing.T) {
+	current := model.GlobalEgressPolicy{
+		Revision: 5,
+		Spec: globalegress.Spec{
+			DenyEnabled: true, DenyOut: []string{"10.0.0.0/8"},
+			AllowOut: []string{"10.0.0.1:53:udp", "10.0.0.1:53:tcp", "10.0.0.2:443:tcp"},
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeJSONBody(t, w, current)
+			return
+		}
+		assert.Equal(t, http.MethodPut, r.Method)
+		var body model.GlobalEgressReplaceRequest
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.Equal(t, &current.Revision, body.Revision)
+		spec, err := body.SpecInput.ValidateAndNormalize()
+		assert.NoError(t, err)
+		assert.True(t, spec.DenyEnabled)
+		assert.Equal(t, current.Spec.DenyOut, spec.DenyOut)
+		writeJSONBody(t, w, model.GlobalEgressPolicy{Spec: spec, Revision: 6})
+	}))
+	defer srv.Close()
+	host, port := hostPort(t, srv)
+	path := filepath.Join(t.TempDir(), "spec.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"allow_out":["10.0.0.1/32:53:UDP","192.168.1.1/0"]}`), 0o600))
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"file", []string{"--file", path}, []string{"0.0.0.0/0", "DNS", "10.0.0.1:53:tcp"}},
+		{"inline", []string{"--allow", "0.0.0.0/0"}, []string{"0.0.0.0/0", "DNS", "10.0.0.1:53:tcp", "10.0.0.1:53:udp"}},
+		{"clear", []string{"--clear-allow"}, []string{"DNS", "10.0.0.1:53:tcp", "10.0.0.1:53:udp"}},
+		{"unchanged", []string{"--deny-enabled=true"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newContext(t, globalEgressSetFlags(t), host, port, append(tc.args, "--json"))
+			stderr, err := os.CreateTemp(t.TempDir(), "stderr")
+			require.NoError(t, err)
+			old := os.Stderr
+			os.Stderr = stderr
+			defer func() { os.Stderr = old }()
+			out := captureStdout(t, func() { err = globalEgressSetAction(ctx) })
+			require.NoError(t, err)
+			require.NoError(t, stderr.Close())
+			require.True(t, json.Valid([]byte(out)), out)
+			warnings, err := os.ReadFile(stderr.Name())
+			require.NoError(t, err)
+			for _, text := range tc.want {
+				assert.Contains(t, string(warnings), text)
+			}
+			assert.NotContains(t, string(warnings), "10.0.0.2:443:tcp")
+			if tc.name == "file" {
+				assert.NotContains(t, string(warnings), "10.0.0.1:53:udp")
+			}
+			if tc.name == "unchanged" {
+				assert.Empty(t, warnings)
+			}
+		})
+	}
 }
 
 func TestBuildGlobalEgressGetViewComputesConvergence(t *testing.T) {
@@ -256,6 +365,7 @@ func TestGlobalEgressGetAction_DecodesSchedulerNodesFromInternalEndpoint(t *test
 	var tableErr error
 	tableOut := captureStdout(t, func() { tableErr = globalEgressGetAction(tableCtx) })
 	require.NoError(t, tableErr)
+	assert.Contains(t, tableOut, "deny_enabled: false")
 	assert.Contains(t, tableOut, "nodes: synced=1 drifted=1 unknown=1")
 	assert.Contains(t, tableOut, "node-a")
 	assert.Contains(t, tableOut, "10.0.0.11")

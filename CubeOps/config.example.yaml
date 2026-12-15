@@ -119,9 +119,16 @@ warehouse:
 # unless configured via cubeopscli cluster quota-defaults set).
 # default_paused_release_ratio: 1.0
 
-# --- Platform-wide global egress policy initial switch (optional) ---
-# Env: CUBE_OPS_GLOBAL_EGRESS_ENABLED (default false).
-# Applied only once when no policy record exists in DB yet. By default the
-# policy is seeded with the 14 RFC 6890 deny CIDRs and enabled=false so
-# operators can configure allow_out/deny_out via cubeopscli before enabling.
-# global_egress_enabled: false
+# --- Global egress policy (only when the DB has no policy yet) ---
+# Use cubeopscli cluster global-egress set for later changes.
+global_egress:
+  deny_out_enabled: false          # CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED
+  # CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT: empty uses all 14 default CIDRs;
+  # "[]" clears them; a CSV such as "10.0.0.0/8,192.168.0.0/16" replaces them.
+  initial_deny_out: ""
+  # CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT: CSV of IPv4 CIDRs and targets,
+  # e.g. "10.20.0.0/24,10.96.0.10:53:udp,10.96.0.10:53:tcp".
+  initial_allow_out: ""
+  # CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS: append UDP/TCP port 53
+  # for CubeOps' IPv4 nameservers once. Verify they match the nodes' DNS.
+  initial_allow_follow_dns: false

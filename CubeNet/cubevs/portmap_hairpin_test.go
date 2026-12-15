@@ -89,6 +89,9 @@ func loadPortmapTestEnvWithEgressIfindex(t *testing.T, ifindex uint32) *portmapT
 	for _, mapSpec := range spec.Maps {
 		mapSpec.Pinning = ebpf.PinNone
 	}
+	if err := populateDNSTailCalls(spec); err != nil {
+		t.Fatalf("populate DNS tail calls: %v", err)
+	}
 
 	coll, err := ebpf.NewCollection(spec)
 	if err != nil {

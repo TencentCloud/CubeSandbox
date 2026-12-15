@@ -115,6 +115,21 @@ requests hit the proxy via `CUBE_PROXY_NODE_IP=127.0.0.1`). Override the image
 with `SDK_E2E_MASK_HOST_TEMPLATE_IMAGE` or `CUBE_TEMPLATE_E2E_IMAGE` if needed.
 The suite still requires a ready `CUBE_TEMPLATE_ID` for preflight.
 
+### Network policy prerequisites
+
+- For domain tests, the guest must reach its resolver on TCP/UDP 53 even
+  under default deny. Platform DNS normally relies on global grants. Explicit
+  custom IPv4 resolvers get sandbox exceptions for both protocols, subject to
+  global policy.
+- Choose probe destinations (including resolved IPs) where global policy
+  does not override the expected sandbox verdict. Global allows bypass
+  sandbox denies and L7 filtering, audit logging, and credential injection.
+  Otherwise, enabled global denies override sandbox allows.
+- For protocol isolation, set `SDK_E2E_PORT_SCOPED_TARGET_IP` to a DNS server
+  that answers on both TCP and UDP 53 when unrestricted. Neither this target
+  nor `SDK_E2E_PORT_SCOPED_ICMP_TARGET_IP` (defaults to the same IP) should
+  have pre-existing global or custom DNS grants on port 53.
+
 ## Quick Start
 
 ```bash

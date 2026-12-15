@@ -47,6 +47,7 @@ The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. The
 | NAT sessions | `egress_sessions`, `ingress_sessions` | Bidirectional 5-tuple session tracking (see §3) |
 | SNAT pool | `snat_iplist` | SNAT IPs and per-IP source-port waterlines |
 | Port mappings | `remote_port_mapping`, `local_port_mapping` | Static NAT rules for services the sandbox exposes (see §7) |
+| Global policy | `global_allow_out`, `global_deny_out` | Cluster grants and optional denies, checked before sandbox rules (see §5) |
 | L3/L4 policy | `allow_out_v3`, `deny_out` | Per-sandbox CIDR allow/deny lists (see §5) |
 | L7 / domain policy | `dns_allow`, `dns_query_track` | Per-sandbox domain rules and pending DNS query state (see §6) |
 
@@ -192,16 +193,14 @@ Both are implemented as hash-of-maps keyed by TAP ifindex, so policy updates for
 
 ### 5.2 Evaluation Order
 
-For each outbound packet:
+After handling internal gateway traffic and mapped-port replies, CubeVS checks each outbound packet:
 
-1. If the destination is the sandbox gateway (`169.254.68.5`): allow (internal traffic).
-2. If `allow_out_v3` has a matching entry: allow.
-3. If `deny_out` has a matching entry: drop.
-4. Otherwise: allow.
+1. `global_allow_out`: allow direct NAT, skipping global denies and sandbox rules including L7. DNS learning still runs.
+2. `global_deny_out`: reject matching traffic if `deny_enabled=true` (default `false`).
+3. Sandbox `allow_out_v3`: allow or redirect to CubeEgress according to the matched flags.
+4. Sandbox `deny_out`: reject matches; otherwise allow by default.
 
-The priority is **allow > deny > default-allow**, so an operator can install a broad deny rule (`0.0.0.0/0`, blocking all internet access) and then punch specific holes with allow rules.
-
-Regardless of policy configuration, CubeVS always denies the following private and link-local ranges so that a sandbox cannot probe the host's internal network or other sandboxes: `10.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`.
+Global grants and withdrawals apply to established flows on the next outgoing packet. A denial or change between direct NAT and L7 retires the session. Private ranges are not unconditionally blocked; see [Global egress policy](../guide/network-policy.md#platform-global-egress-policy).
 
 ### 5.3 Policy Configuration
 
@@ -281,7 +280,7 @@ The port-mapping DNAT lives only on the host's primary NIC ingress (`from_world`
 
 Caveats when using hairpin:
 
-- **Egress policies still apply.** When the platform global egress policy is enabled, it runs before the sandbox policy and blocks private and node-local ranges, so same-host hairpin stays off until the node address is exempted as an IPv4 CIDR such as `<nodeIP>/32`. Turning off `auto_deny_node_local` does not remove those private ranges. The sandbox must also allow the node IP in `allow_out`.
+- **Egress policies still apply.** If an active global deny covers the node IP, only a global grant such as `<nodeIP>:<hostPort>:tcp` can override it. Without a global verdict, the caller's sandbox policy applies. Node-local addresses are not added automatically.
 - **L7 domain rules on the node IP are not supported**: a hairpin packet classified as L7-proxied traffic is reset directly (the L7 proxy resolves external services; the host stack cannot reach hostPort).
 - The SNAT ephemeral port range (starting at `30000`) does not overlap the hostPort range (`20000`--`29999`), so replies on the primary NIC ingress never false-match `remote_port_mapping`.
 - Each hairpin connection creates a regular SNAT session pair (egress + ingress), reclaimed by the existing session reaper on timeout; the generation semantics on sandbox rollback match ordinary egress connections.
@@ -295,7 +294,7 @@ For the user-facing access options and operational steps, see the
 
 Each sandbox gets a dedicated TAP device that serves as its sole network interface on the host side. CubeVS manages the full lifecycle of these devices.
 
-**Registration.** When the sandbox runtime creates a new sandbox, it calls `AddTAPDevice(ifindex, ip, id, version, options)`, which writes the sandbox's metadata into `ifindex_to_mvmmeta` and `mvmip_to_ifindex`, and initializes the per-sandbox policy maps (CIDR and domain rules) from `options`. The always-denied CIDRs from §5.2 are installed first, then any caller-specified rules.
+**Registration.** When the sandbox runtime creates a new sandbox, it calls `AddTAPDevice(ifindex, ip, id, version, options)`, which writes the sandbox's metadata into `ifindex_to_mvmmeta` and `mvmip_to_ifindex`, and initializes the per-sandbox policy maps (CIDR and domain rules) from `options`. Global rules are maintained separately.
 
 **Filter attachment.** Once the TAP device exists at the OS level, `AttachFilter(ifindex)` creates a clsact qdisc on it and attaches the `from_cube` TC filter. From this point on, every packet the sandbox sends is intercepted.
 

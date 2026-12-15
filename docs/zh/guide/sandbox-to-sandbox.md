@@ -175,7 +175,7 @@ Go / Node SDK 同样有 `GetExposedPortEndpoint` / `getExposedPortEndpoint`。
 
 **节点版本与平台全局策略要求**：同节点沙箱互访依赖含 hairpin 的 CubeVS（与本 API 同版本发布）。旧节点没有同节点访问能力（既无 hostPort 也无 tap 直连），升级节点即可获得，调用方无需改代码。
 
-> **启用平台全局出网策略时的 hairpin 说明**：启用平台全局出网策略后，全局策略会拦截私网和宿主机本地地址，沙箱在放行之前无法访问同机 `nodeIP:hostPort` 或其他私网地址。请把节点地址写成 IPv4 CIDR 加入 `allow_out`，例如 `cubeopscli cluster global-egress set --allow <nodeIP>/32`（注意保留已有放行项）。单独一个 IP 会被拒绝。关闭 `auto_deny_node_local` 只会停止追加节点自身地址，私网节点 IP 仍会被默认私网段拦住。发起方沙箱的 `allow_out` 也要允许该地址。
+> **hairpin 与[平台全局出网策略](./network-policy.md#平台全局出网策略)**：若 `deny_enabled=true` 且 `deny_out` 覆盖节点 IP，仅在沙箱侧放行无法恢复访问。全局放行 `<nodeIP>:<hostPort>:tcp` 会允许**所有沙箱**访问该端点，即使全局拒绝关闭，也会覆盖沙箱规则。全局规则均未作判定时才按发起方沙箱策略处理。系统不会自动添加节点地址。
 
 HTTP 兜底（CubeAPI 转发到 CubeMaster）：
 

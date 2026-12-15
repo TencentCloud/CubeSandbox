@@ -141,10 +141,9 @@ struct {
 	});
 } allow_out_v3 SEC(".maps");
 
-/* Platform-wide global egress allowlist (evaluated per-packet before
- * global_deny_out). A match skips global_deny_out only; sandbox-level
- * allow_out_v3 / deny_out rules still apply. Supports IPv4 CIDRs (/1-/32;
- * /0 is rejected in userspace) and exact (ip, port, proto)/56 rows.
+/* Platform-wide direct egress allowlist. A match overrides global_deny_out
+ * and sandbox policy, including L7. Supports IPv4 CIDRs (/0-/32) and
+ * exact (ip, port, proto)/56 rows.
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);

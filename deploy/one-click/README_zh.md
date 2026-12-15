@@ -329,16 +329,22 @@ CubeS3lvol（s3lvol）作为 `cube-sandbox-*` 角色 target 的 `Wants=` 成员�
 http://<target-host>:12088
 ```
 
-### 平台全局出网策略（安装后配置）
+### 平台全局出网策略
 
-全新安装默认以 `enabled: false`（`CUBE_OPS_GLOBAL_EGRESS_ENABLED=false`）初始化全集群平台全局出网策略，同时预置 14 条 RFC 6890 非公网 IPv4 `deny_out` 网段、`auto_allow_default_dns: true` 与 `auto_deny_node_local: true`。请在安装完成后先通过 `cubeopscli` 配好所需的黑白名单豁免规则，再开启拦截：
+CubeOps **仅在数据库中尚无策略记录时**使用这些配置创建初始策略，每次启动仍会校验布尔值格式。`.env` 中的 `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false` 表示默认不开启全局拒绝。`CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` 未设置或留空时预置 14 条特殊用途 IPv4 网段，填 `[]` 表示空列表，也可填写以逗号分隔的 CIDR 列表替换默认值。
+
+单机升级请使用 `--mode=upgrade`。安装脚本在停止服务前调用安装包内的 `cubeopscli` 离线解析旧 `Cubelet/dynamicconf/conf.yaml`，将 `common.operator_allow_out` 的 IPv4 CIDR 原样写入 `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT`。无效 CIDR 会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
+
+旧配置和新安装包中 `common.default_dns_servers` 的每个 IPv4 地址仅添加 `:53:udp` 和 `:53:tcp` 两条规则。全新安装使用安装包内的默认 DNS。DNS 自动探测失败只告警，不阻塞安装；请核对备份并手动补齐规则。
+
+控制节点与计算节点分属不同物理机时，安装脚本不自动汇总计算节点的规则。请逐台核对备份和沙箱实际使用的 DNS，在控制节点手动合并。合并后的放行项对所有节点生效，不再限于原主机。数据库中已有策略时，重装或修改 `.env` 不会覆盖该策略，请用 CLI 或 CubeOps API 更新。`--allow` 和 `--deny` 分别替换对应的完整列表，需为每条要保留的规则（包括 DNS）重复指定参数。确认策略正确且各节点同步完成后再开启全局拒绝：
 
 ```bash
 cubeopscli cluster global-egress get
-cubeopscli cluster global-egress set --allow <内网服务或私有DNS目标> --enabled=true
+cubeopscli cluster global-egress set --deny-enabled=true
 ```
 
-完整 `policy.yaml` 示例、收敛校验、回滚与滚动升级步骤见[网络策略 · 运维操作指南](../../docs/zh/guide/network-policy.md#运维操作指南)。
+完整 `policy.yaml` 示例、收敛校验和回滚步骤见[平台全局出网策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。从 `master` 升级前，请核对[存量沙箱的自定义 DNS 和 HostPort 会话超时后的重连要求](../../docs/zh/guide/network-policy.md#升级兼容性)。
 
 安装前可以在 `.env` 里显式设置当前节点内网 IP；如果不设置，`install.sh` 会尝试自动探测 `eth0` 的 IPv4：
 

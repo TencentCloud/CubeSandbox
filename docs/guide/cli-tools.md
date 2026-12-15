@@ -85,7 +85,10 @@ cubeopscli --address <cubeops-host> --port 3010 node isolate <node-id>
 cubeopscli --address <cubeops-host> --port 3010 node unisolate <node-id>
 cubeopscli --address <cubeops-host> --port 3010 node delete <node-id>
 cubeopscli --address <cubeops-host> --port 3010 cluster global-egress get
+# Replace the entire allow list; include every grant to keep, including DNS.
 cubeopscli --address <cubeops-host> --port 3010 cluster global-egress set --allow 10.96.0.10:53:udp --allow 10.96.0.10:53:tcp
+# Toggle only deny_out; global grants always override sandbox policy.
+cubeopscli --address <cubeops-host> --port 3010 cluster global-egress set --deny-enabled=true
 cubeopscli --version
 cubeopscli version
 cubeopscli version --versiononly

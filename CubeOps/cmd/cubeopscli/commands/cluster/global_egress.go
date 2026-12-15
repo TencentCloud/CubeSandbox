@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,6 +53,23 @@ var globalEgressCommand = cli.Command{
 	Usage:   "inspect and manage the cluster-wide platform global egress policy",
 	Subcommands: []cli.Command{
 		{
+			Name:   "initial-allow-out",
+			Hidden: true,
+			Usage:  "render the one-click installer's initial allow list offline",
+			Flags: []cli.Flag{
+				cli.StringFlag{Name: "defaults", Required: true},
+				cli.StringFlag{Name: "legacy"},
+				cli.StringFlag{Name: "allow"},
+			},
+			Action: func(c *cli.Context) error {
+				allow, err := initialAllowOut(c.String("defaults"), c.String("legacy"), c.String("allow"))
+				if err == nil {
+					fmt.Println(allow)
+				}
+				return err
+			},
+		},
+		{
 			Name:   "get",
 			Usage:  "show the desired global egress policy and per-node convergence status",
 			Flags:  []cli.Flag{cli.BoolFlag{Name: "json", Usage: "print raw json response"}},
@@ -58,16 +77,14 @@ var globalEgressCommand = cli.Command{
 		},
 		{
 			Name:  "set",
-			Usage: "update the global egress policy via read-modify-write PUT (from --file or inline flags)",
+			Usage: "update global egress; each supplied list replaces the entire list, omitted fields are preserved",
 			Flags: []cli.Flag{
-				cli.StringFlag{Name: "file, f", Usage: "path to JSON or YAML spec file"},
-				cli.StringFlag{Name: "enabled", Usage: "enable or disable global egress enforcement (true|false)"},
-				cli.StringSliceFlag{Name: "deny", Usage: "replace deny_out CIDR list (repeatable)"},
+				cli.StringFlag{Name: "file, f", Usage: "JSON or YAML spec file; supplied lists replace existing lists"},
+				cli.StringFlag{Name: "deny-enabled", Usage: "enable or disable global egress deny rules (true|false)"},
+				cli.StringSliceFlag{Name: "deny", Usage: "replace all deny_out CIDRs (repeat for each entry to keep)"},
 				cli.BoolFlag{Name: "clear-deny", Usage: "explicitly replace deny_out with an empty list"},
-				cli.StringSliceFlag{Name: "allow", Usage: "replace allow_out target list (repeatable)"},
+				cli.StringSliceFlag{Name: "allow", Usage: "replace all allow_out targets, including DNS (repeat for each entry to keep)"},
 				cli.BoolFlag{Name: "clear-allow", Usage: "explicitly replace allow_out with an empty list"},
-				cli.StringFlag{Name: "auto-allow-default-dns", Usage: "true|false"},
-				cli.StringFlag{Name: "auto-deny-node-local", Usage: "true|false"},
 				cli.StringFlag{Name: "revision", Usage: "expected current revision for optimistic concurrency check (409 on mismatch)"},
 				cli.StringFlag{Name: "operator", Value: "cli", Usage: "operator recorded in audit history"},
 				cli.BoolFlag{Name: "json", Usage: "print raw json response"},
@@ -75,6 +92,71 @@ var globalEgressCommand = cli.Command{
 			Action: globalEgressSetAction,
 		},
 	},
+}
+
+// initialAllowOut reads local Cubelet YAML before stopping the previous install.
+// Only the old file can contribute operator CIDRs. DNS can come from either
+// file: existing guests and newly created guests may use different resolvers.
+func initialAllowOut(defaults, legacy, previous string) (string, error) {
+	var allow []string
+	add := func(target string) {
+		if target = strings.TrimSpace(target); target != "" && !slices.Contains(allow, target) {
+			allow = append(allow, target)
+		}
+	}
+	for _, target := range strings.Split(previous, ",") {
+		add(target)
+	}
+	for _, path := range []string{legacy, defaults} {
+		if path == "" {
+			continue
+		}
+		var cfg struct {
+			Common struct {
+				Operator []string `yaml:"operator_allow_out"`
+				DNS      []string `yaml:"default_dns_servers"`
+			} `yaml:"common"`
+		}
+		data, err := os.ReadFile(path)
+		if err == nil {
+			err = yaml.Unmarshal(data, &cfg)
+		}
+		if err != nil {
+			if path == legacy && !errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("read legacy Cubelet policy %s: %w", path, err)
+			}
+			fmt.Fprintf(os.Stderr, "WARNING: %v; check global allow_out manually\n", err)
+			continue
+		}
+		if path == legacy {
+			for _, cidr := range cfg.Common.Operator {
+				if strings.TrimSpace(cidr) == "" {
+					continue
+				}
+				if _, err := globalegress.ValidateDenyTarget(cidr); err != nil {
+					return "", fmt.Errorf("invalid legacy common.operator_allow_out %q: %w", cidr, err)
+				}
+				add(cidr)
+			}
+		}
+		foundDNS := false
+		for _, server := range cfg.Common.DNS {
+			ip, err := netip.ParseAddr(strings.TrimSpace(server))
+			if err == nil && ip.Is4() {
+				foundDNS = true
+				add(ip.String() + ":53:udp")
+				add(ip.String() + ":53:tcp")
+			}
+		}
+		if !foundDNS {
+			fmt.Fprintf(os.Stderr, "WARNING: no IPv4 DNS servers in %s; check global allow_out manually\n", path)
+		}
+	}
+	spec, err := globalegress.NormalizeSpec(globalegress.Spec{AllowOut: allow})
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(spec.AllowOut, ","), nil
 }
 
 func globalEgressGetAction(c *cli.Context) error {
@@ -109,6 +191,11 @@ func globalEgressSetAction(c *cli.Context) error {
 		return err
 	}
 	fullReq := mergeGlobalEgressReplaceRequest(&current, overrides)
+	next, err := fullReq.SpecInput.ValidateAndNormalize()
+	if err != nil {
+		return err
+	}
+	warnGlobalEgressChanges(current.Spec, next)
 
 	data, _ := json.Marshal(fullReq)
 	q := url.Values{}
@@ -120,6 +207,25 @@ func globalEgressSetAction(c *cli.Context) error {
 		return err
 	}
 	return renderGlobalEgress(c, &updated, nil)
+}
+
+func warnGlobalEgressChanges(current, next globalegress.Spec) {
+	if slices.Contains(next.AllowOut, "0.0.0.0/0") {
+		fmt.Fprintln(os.Stderr, "WARNING: allow_out contains 0.0.0.0/0; all sandboxes can reach all IPv4 destinations regardless of global deny, allow_internet_access=false, sandbox deny_out or L7 proxy rules.")
+	}
+	if slices.Contains(next.DenyOut, "0.0.0.0/0") {
+		fmt.Fprintln(os.Stderr, "WARNING: deny_out contains 0.0.0.0/0; when enabled, it denies all IPv4 destinations except exemptions.")
+	}
+	var removed []string
+	for _, raw := range current.AllowOut {
+		target, err := globalegress.ParseAllowTarget(raw)
+		if err == nil && target.Port == 53 && !slices.Contains(next.AllowOut, target.Canonical) {
+			removed = append(removed, target.Canonical)
+		}
+	}
+	if len(removed) != 0 {
+		fmt.Fprintf(os.Stderr, "WARNING: replacing the entire allow_out list removes DNS entries: %s. DNS resolution may fail.\n", strings.Join(removed, ", "))
+	}
 }
 
 func buildGlobalEgressGetView(policy *model.GlobalEgressPolicy, nodes []*model.SchedulerNode) *globalEgressGetView {
@@ -165,9 +271,9 @@ func mergeGlobalEgressReplaceRequest(current *model.GlobalEgressPolicy, override
 	if overrides.Revision != nil {
 		rev = *overrides.Revision
 	}
-	enabled := current.Spec.Enabled
-	if overrides.Enabled != nil {
-		enabled = *overrides.Enabled
+	enabled := current.Spec.DenyEnabled
+	if overrides.DenyEnabled != nil {
+		enabled = *overrides.DenyEnabled
 	}
 	deny := append([]string{}, current.Spec.DenyOut...)
 	if overrides.DenyOut != nil {
@@ -177,22 +283,12 @@ func mergeGlobalEgressReplaceRequest(current *model.GlobalEgressPolicy, override
 	if overrides.AllowOut != nil {
 		allow = append([]string{}, (*overrides.AllowOut)...)
 	}
-	autoDNS := current.Spec.AutoAllowDefaultDNS
-	if overrides.AutoAllowDefaultDNS != nil {
-		autoDNS = *overrides.AutoAllowDefaultDNS
-	}
-	autoNodeLocal := current.Spec.AutoDenyNodeLocal
-	if overrides.AutoDenyNodeLocal != nil {
-		autoNodeLocal = *overrides.AutoDenyNodeLocal
-	}
 	return model.GlobalEgressReplaceRequest{
 		Revision: &rev,
 		SpecInput: globalegress.SpecInput{
-			Enabled:             &enabled,
-			DenyOut:             &deny,
-			AllowOut:            &allow,
-			AutoAllowDefaultDNS: &autoDNS,
-			AutoDenyNodeLocal:   &autoNodeLocal,
+			DenyEnabled: &enabled,
+			DenyOut:     &deny,
+			AllowOut:    &allow,
 		},
 	}
 }
@@ -213,13 +309,11 @@ func parseSpecFile(raw []byte) (model.GlobalEgressReplaceRequest, error) {
 
 func buildGlobalEgressSetRequest(c *cli.Context) (model.GlobalEgressReplaceRequest, error) {
 	path := strings.TrimSpace(c.String("file"))
-	hasInline := strings.TrimSpace(c.String("enabled")) != "" ||
+	hasInline := c.IsSet("deny-enabled") ||
 		len(c.StringSlice("deny")) > 0 ||
 		c.Bool("clear-deny") ||
 		len(c.StringSlice("allow")) > 0 ||
-		c.Bool("clear-allow") ||
-		strings.TrimSpace(c.String("auto-allow-default-dns")) != "" ||
-		strings.TrimSpace(c.String("auto-deny-node-local")) != ""
+		c.Bool("clear-allow")
 
 	var req model.GlobalEgressReplaceRequest
 	if path != "" {
@@ -233,6 +327,9 @@ func buildGlobalEgressSetRequest(c *cli.Context) (model.GlobalEgressReplaceReque
 		req, err = parseSpecFile(raw)
 		if err != nil {
 			return req, fmt.Errorf("parse spec file %s: %w", path, err)
+		}
+		if req.DenyEnabled == nil && req.DenyOut == nil && req.AllowOut == nil {
+			return req, errors.New("spec file requires deny_enabled, deny_out or allow_out")
 		}
 	} else {
 		if !hasInline {
@@ -258,21 +355,13 @@ func buildGlobalEgressSetRequest(c *cli.Context) (model.GlobalEgressReplaceReque
 			req.AllowOut = &cp
 		}
 
-		for _, flag := range []struct {
-			name string
-			dst  **bool
-		}{
-			{"enabled", &req.Enabled},
-			{"auto-allow-default-dns", &req.AutoAllowDefaultDNS},
-			{"auto-deny-node-local", &req.AutoDenyNodeLocal},
-		} {
-			if v := strings.TrimSpace(c.String(flag.name)); v != "" {
-				b, err := strconv.ParseBool(v)
-				if err != nil {
-					return req, fmt.Errorf("invalid --%s %q: %w", flag.name, v, err)
-				}
-				*flag.dst = &b
+		if c.IsSet("deny-enabled") {
+			v := strings.TrimSpace(c.String("deny-enabled"))
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return req, fmt.Errorf("invalid --deny-enabled %q: %w", v, err)
 			}
+			req.DenyEnabled = &b
 		}
 	}
 
@@ -295,8 +384,7 @@ func renderGlobalEgress(c *cli.Context, policy *model.GlobalEgressPolicy, view *
 		}
 		return enc.Encode(policy)
 	}
-	fmt.Printf("enabled: %t  revision: %d  updated_by: %s\n", policy.Spec.Enabled, policy.Revision, policy.UpdatedBy)
-	fmt.Printf("auto_allow_default_dns: %t  auto_deny_node_local: %t\n", policy.Spec.AutoAllowDefaultDNS, policy.Spec.AutoDenyNodeLocal)
+	fmt.Printf("deny_enabled: %t  revision: %d  updated_by: %s\n", policy.Spec.DenyEnabled, policy.Revision, policy.UpdatedBy)
 	fmt.Printf("deny_out (%d): %s\n", len(policy.Spec.DenyOut), strings.Join(policy.Spec.DenyOut, ", "))
 	fmt.Printf("allow_out (%d): %s\n", len(policy.Spec.AllowOut), strings.Join(policy.Spec.AllowOut, ", "))
 	if view != nil {

@@ -103,6 +103,18 @@ cubemastercli tpl create-from-image \
 可用 `SDK_E2E_MASK_HOST_TEMPLATE_IMAGE` 或 `CUBE_TEMPLATE_E2E_IMAGE` 覆盖镜像。
 整套 suite 的 preflight 仍需要一个已 READY 的 `CUBE_TEMPLATE_ID`。
 
+### 网络策略测试前提
+
+- 域名测试要求沙箱在默认拒绝出网时仍能通过 TCP/UDP 53 访问 DNS 服务器。
+  平台 DNS 通常依赖全局放行。显式配置的自定义 IPv4 DNS 服务器会自动获得
+  沙箱级 TCP/UDP 53 放行，但仍受全局策略约束。
+- 选择探测目标（包括域名解析出的 IP）时，确保全局策略不会改变预期的沙箱
+  策略结果。全局放行会跳过沙箱拒绝规则、L7 过滤、审计日志记录和凭证注入。
+  未命中全局放行时，已启用的全局拒绝规则优先于沙箱放行。
+- 测试协议隔离时，将 `SDK_E2E_PORT_SCOPED_TARGET_IP` 设为在不受限时能响应
+  TCP 和 UDP 53 请求的 DNS 服务器。该地址和 `SDK_E2E_PORT_SCOPED_ICMP_TARGET_IP`
+  （默认使用同一地址）的 53 端口都不能已被全局策略或自定义 DNS 例外放行。
+
 ## 快速开始
 
 ```bash

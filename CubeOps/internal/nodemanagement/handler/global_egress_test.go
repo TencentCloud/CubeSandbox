@@ -56,12 +56,12 @@ func TestGlobalEgressHandlerRoutes(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &policy); err != nil {
 		t.Fatalf("decode GET: %v", err)
 	}
-	if policy.Revision != 3 || policy.Spec.Enabled {
+	if policy.Revision != 3 || policy.Spec.DenyEnabled {
 		t.Fatalf("unexpected GET policy: %+v", policy)
 	}
 
 	// PUT succeeds and returns GlobalEgressPolicy directly.
-	fullBody := `{"revision":3,"enabled":false,"deny_out":["10.0.0.0/8"],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}`
+	fullBody := `{"revision":3,"deny_enabled":false,"deny_out":["10.0.0.0/8"],"allow_out":[]}`
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy?operator=alice",
 		bytes.NewBufferString(fullBody))
@@ -70,7 +70,7 @@ func TestGlobalEgressHandlerRoutes(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("PUT status = %d, want 200: %s", w.Code, w.Body.String())
 	}
-	if gotOp != "alice" || gotReq == nil || gotReq.Enabled == nil || *gotReq.Enabled {
+	if gotOp != "alice" || gotReq == nil || gotReq.DenyEnabled == nil || *gotReq.DenyEnabled {
 		t.Fatalf("unexpected PUT capture: op=%q req=%+v", gotOp, gotReq)
 	}
 	var putPolicy model.GlobalEgressPolicy
@@ -81,40 +81,25 @@ func TestGlobalEgressHandlerRoutes(t *testing.T) {
 		t.Fatalf("PUT policy revision = %d, want 4", putPolicy.Revision)
 	}
 
-	// Unknown JSON fields are rejected with 400.
-	w = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy",
-		bytes.NewBufferString(`{"revision":3,"enabled":true,"unknown_field":1}`))
-	req.Header.Set("Content-Type", "application/json")
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("unknown field PUT status = %d, want 400: %s", w.Code, w.Body.String())
+	for _, body := range []string{
+		`{"revision":3,"deny_enabled":false,"deny_out":[],"allow_out":[],"unknown_field":true}`,
+		fullBody + `{}`,
+	} {
+		w = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy", bytes.NewBufferString(body))
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("PUT %s status = %d, want 400: %s", body, w.Code, w.Body.String())
+		}
 	}
 
 	// PUT with stale revision returns 409 Conflict.
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy",
-		bytes.NewBufferString(`{"revision":1,"enabled":true,"deny_out":[],"allow_out":[],"auto_allow_default_dns":true,"auto_deny_node_local":true}`))
+		bytes.NewBufferString(`{"revision":1,"deny_enabled":true,"deny_out":[],"allow_out":[]}`))
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("stale PUT status = %d, want 409: %s", w.Code, w.Body.String())
-	}
-
-	// Removed routes return 404/405.
-	for _, tc := range []struct {
-		method string
-		path   string
-	}{
-		{http.MethodPatch, "/internal/v1/cluster/network/global-egress-policy"},
-		{http.MethodPost, "/internal/v1/cluster/network/global-egress-policy/reset-defaults"},
-		{http.MethodGet, "/internal/v1/cluster/network/global-egress-policy/history"},
-	} {
-		w = httptest.NewRecorder()
-		req = httptest.NewRequest(tc.method, tc.path, nil)
-		r.ServeHTTP(w, req)
-		if w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
-			t.Fatalf("%s %s status = %d, want 404/405", tc.method, tc.path, w.Code)
-		}
 	}
 }
