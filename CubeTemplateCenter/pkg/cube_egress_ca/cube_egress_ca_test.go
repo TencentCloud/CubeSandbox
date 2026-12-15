@@ -5,11 +5,14 @@
 package cube_egress_ca
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/pem"
 	"math/big"
 	"os"
@@ -402,5 +405,317 @@ func TestFingerprintOfIgnoresPEMWhitespace(t *testing.T) {
 	}
 	if fpA != fpB {
 		t.Fatalf("FingerprintOf differs on cosmetic re-encoding: %s vs %s", fpA, fpB)
+	}
+}
+
+// Test vectors generated with OpenSSL 3.x `openssl x509 -subject_hash_old`
+// (X509_NAME_hash_old, the MD5-based convention Android's trust stores
+// use; see OpenSSLSubjectHashOld). Subject shapes: single CN; O+CN
+// (multi RDN); C/ST/L/O/OU/CN (six RDNs). The SHA1-based
+// `openssl x509 -subject_hash` values for the same certs are
+// 0x43203952 / 0x3330afd4 / 0x101024f9 — Android does not read those.
+var subjectHashOldVectors = []struct {
+	name string
+	pem  string
+	hash uint32
+}{
+	{
+		name: "single CN",
+		pem: `-----BEGIN CERTIFICATE-----
+MIIDDjCCAfagAwIBAgITK01MJagyN/WtCMt79QuhqXg6vTANBgkqhkiG9w0BAQsF
+ADAXMRUwEwYDVQQDDAxUZXN0IFJvb3QgQ0EwHhcNMjYxMDE1MDg1OTU1WhcNMjYx
+MTE0MDg1OTU1WjAXMRUwEwYDVQQDDAxUZXN0IFJvb3QgQ0EwggEiMA0GCSqGSIb3
+DQEBAQUAA4IBDwAwggEKAoIBAQCZ0SrWe4jSxmBozUMYb9AgRb8E2/abxO/6gODS
+3wrIY8GrpNZ+cni5dSgJ57P+BVP3OLLc1Upyjp4JWoKrcQrNmauJboL/PKO7RFCE
+BgTWTWpjian9lUpz40GM45X2IBWzfCd0cTtR+/R6zKHyNjR0Vk6fJVmsHB6bzSEb
+AWjAHKBV2IaMxIO33YqtBJlJy85lL30lvLZGJtbQkkiywZQSw23XlCdVfc6yivHO
+aXGJ3kCVmqpBg8GgkbpeNm+oeWnWEXVeUZEXp8WFwe+vy+RwfSBq2rpkrmDEglWz
+8AMeaBsBVd1UhCVpPpGLdx1YG55DousBvm6MqLYcyrOhCBg3AgMBAAGjUzBRMB0G
+A1UdDgQWBBQ2sebnET8NCP+X13PKTEm7e+ewNjAfBgNVHSMEGDAWgBQ2sebnET8N
+CP+X13PKTEm7e+ewNjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IB
+AQB2winrAxjXIbtKQshnGk+vbP9/CWzh1rkHafhgciNd1XnP6ejvGxr4hNiC51L7
+rKt1JcmtX70KWIUX9EF5jis33535zMtPM9bWbtl/qXJwuqNsD//Yrb5tsFLNaQAG
+03W4JNHxiZCSMuzQNiCsvnlL8pG2Rj4ewPcao7hejhTgx/JXHBFWAQekGrXFLwJI
+N8Asf92BmH5N4AbZ+thShPdFO4w7sXnHmcQY/egNC5ZQw3VTZLPKGJSzo114R8tu
+RRyD7FUq3+SAU4PM1EpDN/Ah1HYS500Tc1QtOtl70y1+JURSJsbzU76iRDFEswDc
+yoKrYRyh/Zb6ZhLbsJtgT5v4
+-----END CERTIFICATE-----`,
+		hash: 0x13fbaf3f,
+	},
+	{
+		name: "O + CN",
+		pem: `-----BEGIN CERTIFICATE-----
+MIIDQTCCAimgAwIBAgIULizYQ2ti0rLac/14MXf1Pu5ZMmYwDQYJKoZIhvcNAQEL
+BQAwMDEVMBMGA1UECgwMVGVzdCBPcmcgTHRkMRcwFQYDVQQDDA5TZWNvbmQgUm9v
+dCBDQTAeFw0yNjEwMTUwOTI2MzlaFw0yNjExMTQwOTI2MzlaMDAxFTATBgNVBAoM
+DFRlc3QgT3JnIEx0ZDEXMBUGA1UEAwwOU2Vjb25kIFJvb3QgQ0EwggEiMA0GCSqG
+SIb3DQEBAQUAA4IBDwAwggEKAoIBAQCrhE0Eo0hV31KBDZB1hEZpJa+VcuzlCev7
+P3r6YQM4eAdOuhuSB3Xxe7IuG8qcRw4YzdSvLd1dTmhAMaDHH/6/Nw2IiPc2fyow
+kWVBRJ8hYRI7FSg3nlQP6zArO/D/LiPzlYGKU79YJiQ+mwftSWBe+vrCOkdy0Inx
+YRc0pbXWDvVEgY7IVbrQUosCf0Mf7EYU6Mo4c+BLgTW0Ypr04bHTFeZ3QaegKcDR
+bsyKOUm4lpdPBBGhdOR1qreDvrjvl1Mtrf8xdSnGWHE7UdfDDIr7qXz4UiCPqrGX
+R7XmYuqH5RvZX3XgHDzzD8SXJVGJGA1to2wWvh1/lhddsOe5hxNrAgMBAAGjUzBR
+MB0GA1UdDgQWBBTw4V3YL0eTMAhjdcB2Usccjuv7rjAfBgNVHSMEGDAWgBTw4V3Y
+L0eTMAhjdcB2Usccjuv7rjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA
+A4IBAQAdZO9NYMldZKtHgV3jRxc7gLIg9kPJ5mXPAHqbao20b5rXfL8mDTiRE/oA
+9NXHotr5mNSc8/5cXCz0abh+CRnufI2mEc/KwwtlLX04p9ZGX4jZb1tly3OOg5mQ
+hnTOcYvRqrLgsLkdLtEANYt8AYjuESL+W/SrfROAjehW7pUSYfoF+UBR0z2MYJkQ
+760wjO7VzbG4b3aoHKBgbvwQZZqbxGKlSBmDcCeYF3DqsanVuh5xaXkOufbS2RUV
+Wlz418iFkb9ZFqw9uzSZRR6VUPa+DBu5mMLhLrByCzLbQc5Z/w/cPwY7LcoGdh4h
+wGgoybf3zSGfzZaH0OHjb2SPZAPm
+-----END CERTIFICATE-----`,
+		hash: 0xf19be30c,
+	},
+	{
+		name: "C/ST/L/O/OU/CN",
+		pem: `-----BEGIN CERTIFICATE-----
+MIID0TCCArmgAwIBAgIUJADgX3+Xn6RhZIebftF2N1JzEOQwDQYJKoZIhvcNAQEL
+BQAweDELMAkGA1UEBhMCQ04xEjAQBgNVBAgMCUd1YW5nZG9uZzERMA8GA1UEBwwI
+U2hlbnpoZW4xEDAOBgNVBAoMB1RlbmNlbnQxFDASBgNVBAsMC0N1YmVTYW5kYm94
+MRowGAYDVQQDDBFNdWx0aSBSRE4gVGVzdCBDQTAeFw0yNjEwMTUwODU5NTVaFw0y
+NjExMTQwODU5NTVaMHgxCzAJBgNVBAYTAkNOMRIwEAYDVQQIDAlHdWFuZ2Rvbmcx
+ETAPBgNVBAcMCFNoZW56aGVuMRAwDgYDVQQKDAdUZW5jZW50MRQwEgYDVQQLDAtD
+dWJlU2FuZGJveDEaMBgGA1UEAwwRTXVsdGkgUkROIFRlc3QgQ0EwggEiMA0GCSqG
+SIb3DQEBAQUAA4IBDwAwggEKAoIBAQCR9a9wna5LAbfffhxXzhBzjxs8zYgOtNn3
+yM3pVWjnmJjdEmIvNp+dryrUeWrhMp1IOnnBS+GgbOJFLzyhU9V/Vrdp+nrOUd1b
+TJOBSmd7rWpEuABTL/uHgJe4w+r0TvNYsT4MAh9r3cE7M3e2xMiOPGxXcbKoPXoW
+9qPTh3Alm0wyUp7XGAee6zUrijt9k5G7bjzHX7AGFSh8dBJuD0FamuSt1eAJzylt
+GgGmeDnqrytFnJDKwSCYWkmfvVizSEl6B7p93SeNWKmZ0XRDgeVRJYiWWxGhKD5C
+g7lCKoYCD406QV00tyNuFxpIUUnCRmFl7BJVFyNAmfK/h3SUOjpbAgMBAAGjUzBR
+MB0GA1UdDgQWBBTmmDBkFqSL4Rfkc8ULEjod2rpI4zAfBgNVHSMEGDAWgBTmmDBk
+FqSL4Rfkc8ULEjod2rpI4zAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA
+A4IBAQCKUO83Qpv9In+4FrvnTZMFTp6TztjmPvQamIkzjFzo5X7raMNQz+3a5lgu
+LD+fMuCXjs6BZG/ZkGH7NbypZrvTKWOq2o+bc5l1obOSGPDGKh8BiXVInB1NBKr5
+yTSrK/P7yCtOP7GVtCBg7mPxwA3N2H0d2CX11OK6/v6pZbsDZ3aO8frMNqw8Xt8Y
+YCeo+bSB+skgJx0bkzDy/9Zt+es6LPX5oLDmx+YIXWeYXeSxVSrM7jZlRMm++BSl
+7PlcW6rgBYNUZLhNgO7+P+FmgpklUxxjGCFvrpP/u5P2rFCBcrbCqEBAC4tJ2SCc
+atzG+Xu+JPNiwGGsLfkNFxpunyXJ
+-----END CERTIFICATE-----`,
+		hash: 0xadd262b0,
+	},
+}
+
+func TestOpenSSLSubjectHashOldVectors(t *testing.T) {
+	for _, tc := range subjectHashOldVectors {
+		t.Run(tc.name, func(t *testing.T) {
+			block, _ := pem.Decode([]byte(tc.pem))
+			if block == nil {
+				t.Fatalf("vector PEM does not decode")
+			}
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				t.Fatalf("vector PEM does not parse: %v", err)
+			}
+			got := OpenSSLSubjectHashOld(cert)
+			if got != tc.hash {
+				t.Fatalf("subject hash = %08x, want %08x (openssl x509 -subject_hash_old)", got, tc.hash)
+			}
+		})
+	}
+}
+
+// TestOpenSSLSubjectHashOldHashesRawDER pins that the function hashes the
+// raw DER subject bytes, not a canonicalized re-encoding. Two subjects
+// with the same CN text but different string encodings (PrintableString
+// vs UTF8String) produce different raw DER and therefore different
+// hashes; a regression to hashing a canonicalized form (which would
+// decode both to the same string and re-encode identically) would
+// collapse them to the same value and fail this test.
+func TestOpenSSLSubjectHashOldHashesRawDER(t *testing.T) {
+	// A Name with a single RDN containing a single AttributeTypeAndValue:
+	// SEQUENCE { SET { SEQUENCE { OID(2.5.4.3), <string> } } }
+	// The only difference between the two encodings is the string tag:
+	// 0x13 (PrintableString) vs 0x0C (UTF8String).
+	cnBytes := []byte("Test Printable CA!!")
+
+	printableSubject := append([]byte{
+		0x30, byte(11 + len(cnBytes)), // SEQUENCE: SET header(2) + SET content
+		0x31, byte(9 + len(cnBytes)), // SET: ATV header(2) + ATV content
+		0x30, byte(7 + len(cnBytes)), // SEQUENCE (ATV): OID(5) + string header(2) + content
+		0x06, 0x03, 0x55, 0x04, 0x03, // OID 2.5.4.3 (commonName)
+		0x13, byte(len(cnBytes)), // PrintableString
+	}, cnBytes...)
+
+	utf8Subject := append([]byte{
+		0x30, byte(11 + len(cnBytes)),
+		0x31, byte(9 + len(cnBytes)),
+		0x30, byte(7 + len(cnBytes)),
+		0x06, 0x03, 0x55, 0x04, 0x03,
+		0x0c, byte(len(cnBytes)), // UTF8String
+	}, cnBytes...)
+
+	// The two encodings must hash differently.
+	printableHash := md5.Sum(printableSubject)
+	utf8Hash := md5.Sum(utf8Subject)
+	printableWant := binary.LittleEndian.Uint32(printableHash[:4])
+	utf8Want := binary.LittleEndian.Uint32(utf8Hash[:4])
+	if printableWant == utf8Want {
+		t.Fatal("PrintableString and UTF8String encodings of the same text must hash differently")
+	}
+
+	// The function must hash the raw DER, matching the direct MD5.
+	certPrintable := &x509.Certificate{RawSubject: printableSubject}
+	if got := OpenSSLSubjectHashOld(certPrintable); got != printableWant {
+		t.Fatalf("PrintableString hash = %08x, want %08x (MD5 of raw DER)", got, printableWant)
+	}
+	certUTF8 := &x509.Certificate{RawSubject: utf8Subject}
+	if got := OpenSSLSubjectHashOld(certUTF8); got != utf8Want {
+		t.Fatalf("UTF8String hash = %08x, want %08x (MD5 of raw DER)", got, utf8Want)
+	}
+}
+
+func TestBakeAndroidAnchorUsesSubjectHashOldName(t *testing.T) {
+	root := t.TempDir()
+	mustMkdir(t, root, "system/etc/security/cacerts")
+	mustMkdir(t, root, "system/apex/com.android.conscrypt/cacerts")
+
+	vector := subjectHashOldVectors[0] // CN=Test Root CA, hash_old 13fbaf3f
+	res, err := Bake(root, []byte(vector.pem))
+	if err != nil {
+		t.Fatalf("Bake: %v", err)
+	}
+	if !res.Baked {
+		t.Fatalf("expected Baked=true, got %+v", res)
+	}
+	// Both Android store locations must carry the anchor under the
+	// X509_NAME_hash_old name: the conscrypt APEX copy is what
+	// Android 14+ reads, the classic path serves older releases and
+	// legacy tooling.
+	for _, dir := range []string{
+		"system/etc/security/cacerts",
+		"system/apex/com.android.conscrypt/cacerts",
+	} {
+		wantName := filepath.Join(root, dir, "13fbaf3f.0")
+		if _, err := os.Stat(wantName); err != nil {
+			t.Fatalf("Android anchor must be written as <subject_hash_old>.0 in %s: %v", dir, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, dir, AnchorFileName)); err == nil {
+			t.Fatalf("Android trust store %s must not carry the generic %s name", dir, AnchorFileName)
+		}
+	}
+}
+
+func TestBakeAndroidAnchorCollisionFindsFreeSlot(t *testing.T) {
+	// A preinstalled CA whose subject hashes to the same value occupies
+	// <hash>.0. The bake must NOT overwrite it — it finds the first free
+	// slot (<hash>.1) instead, preserving the image's own CA.
+	root := t.TempDir()
+	mustMkdir(t, root, "system/etc/security/cacerts")
+	mustMkdir(t, root, "system/apex/com.android.conscrypt/cacerts")
+
+	// Pre-place a different cert at the expected <hash>.0 slot.
+	otherPEM, _ := makeCA(t, "Colliding CA")
+	vector := subjectHashOldVectors[0] // CN=Test Root CA, hash_old 13fbaf3f
+	preinstalled := filepath.Join(root, "system/etc/security/cacerts", "13fbaf3f.0")
+	if err := os.WriteFile(preinstalled, otherPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Bake(root, []byte(vector.pem))
+	if err != nil {
+		t.Fatalf("Bake must succeed despite the collision: %v", err)
+	}
+	if !res.Baked {
+		t.Fatalf("expected Baked=true, got %+v", res)
+	}
+
+	// The preinstalled cert must be untouched at .0.
+	got0, err := os.ReadFile(preinstalled)
+	if err != nil {
+		t.Fatalf("preinstalled cert at <hash>.0 was removed: %v", err)
+	}
+	if !bytes.Equal(got0, otherPEM) {
+		t.Fatal("preinstalled cert at <hash>.0 was overwritten")
+	}
+
+	// Our cert must be at .1, not .0.
+	slot1 := filepath.Join(root, "system/etc/security/cacerts", "13fbaf3f.1")
+	if _, err := os.Stat(slot1); err != nil {
+		t.Fatalf("our CA must land at <hash>.1 when .0 is occupied: %v", err)
+	}
+}
+
+// androidAnchorNames returns the sorted file names of an Android trust store
+// directory inside the rootfs.
+func androidAnchorNames(t *testing.T, root, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(root, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestBakeAndroidAnchorRebakeIsIdempotent(t *testing.T) {
+	// A second bake of the same rootfs must take the "present" path of the
+	// slot scan for both Android stores: nothing is rewritten and no
+	// further slot is occupied.
+	root := t.TempDir()
+	for _, dir := range androidCacertsDirs {
+		mustMkdir(t, root, dir)
+	}
+	vector := subjectHashOldVectors[0] // CN=Test Root CA, hash_old 13fbaf3f
+
+	if _, err := Bake(root, []byte(vector.pem)); err != nil {
+		t.Fatalf("first bake: %v", err)
+	}
+	second, err := Bake(root, []byte(vector.pem))
+	if err != nil {
+		t.Fatalf("second bake: %v", err)
+	}
+	present := map[string]bool{}
+	for _, reason := range second.SkippedReasons {
+		for _, dir := range androidCacertsDirs {
+			if strings.HasPrefix(reason, dir+": present") {
+				present[dir] = true
+			}
+		}
+	}
+	for _, dir := range androidCacertsDirs {
+		if names := androidAnchorNames(t, root, dir); len(names) != 1 || names[0] != "13fbaf3f.0" {
+			t.Fatalf("a re-bake must not add anchor slots in %s, got %v", dir, names)
+		}
+		if !present[dir] {
+			t.Fatalf("the re-bake must report %s as present, got %v", dir, second.SkippedReasons)
+		}
+	}
+}
+
+func TestBakeAndroidAnchorRebakeFindsSlotAfterCollision(t *testing.T) {
+	// With <hash>.0 occupied by a preinstalled CA the first bake lands at
+	// <hash>.1. A re-bake must recognise that copy instead of moving on to
+	// <hash>.2, and must leave the preinstalled CA alone.
+	root := t.TempDir()
+	otherPEM, _ := makeCA(t, "Colliding CA")
+	vector := subjectHashOldVectors[0] // CN=Test Root CA, hash_old 13fbaf3f
+	for _, dir := range androidCacertsDirs {
+		mustMkdir(t, root, dir)
+		if err := os.WriteFile(filepath.Join(root, dir, "13fbaf3f.0"), otherPEM, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := Bake(root, []byte(vector.pem)); err != nil {
+		t.Fatalf("first bake: %v", err)
+	}
+	slot1 := filepath.Join(root, androidCacertsDirs[0], "13fbaf3f.1")
+	first, err := os.ReadFile(slot1)
+	if err != nil {
+		t.Fatalf("our CA must land at <hash>.1 when .0 is occupied: %v", err)
+	}
+	if _, err := Bake(root, []byte(vector.pem)); err != nil {
+		t.Fatalf("second bake: %v", err)
+	}
+	for _, dir := range androidCacertsDirs {
+		if names := androidAnchorNames(t, root, dir); len(names) != 2 || names[0] != "13fbaf3f.0" || names[1] != "13fbaf3f.1" {
+			t.Fatalf("a re-bake must keep exactly the two slots in %s, got %v", dir, names)
+		}
+		if got, _ := os.ReadFile(filepath.Join(root, dir, "13fbaf3f.1")); !bytes.Equal(got, first) {
+			t.Fatalf("the re-bake rewrote our anchor in %s", dir)
+		}
 	}
 }
