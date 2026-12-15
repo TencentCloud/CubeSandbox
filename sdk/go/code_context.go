@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -135,16 +136,30 @@ func (s *Sandbox) doCodeContext(ctx context.Context, method, path string, body i
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
+// checkCodeContextResponse rejects responses that did not come from the code
+// interpreter. HTML is recognised by its body as well as its Content-Type, since
+// a portal page may arrive as text/plain or with no header at all. The bytes it
+// peeks are put back into resp.Body, so callers must close the original body.
 func checkCodeContextResponse(resp *http.Response) error {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if responseMediaType(resp) == "text/html" {
-			return errors.New("received HTML instead of a code interpreter response")
+		start, err := peekBodyStart(resp)
+		if err != nil {
+			return err
+		}
+		if responseMediaType(resp) == "text/html" || hasHTMLPrefix(start) {
+			return codeContextHTMLError(0, resp)
 		}
 		return nil
 	}
 	// An interpreter 404 can mean a removed kernel or an unsupported
 	// /contexts route. Neither proves that the sandbox has disappeared.
 	if resp.StatusCode == http.StatusNotFound {
+		peek, _ := io.ReadAll(io.LimitReader(resp.Body, maxRoutingPagePeekBytes))
+		trimmed := bytes.TrimSpace(peek)
+		if (responseMediaType(resp) == "text/html" || hasHTMLPrefix(trimmed)) && !looksLikeJSONErrorDocument(trimmed) {
+			return codeContextHTMLError(resp.StatusCode, resp)
+		}
+		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), resp.Body))
 		msg := readErrorMessage(resp)
 		if msg == "" {
 			msg = "code context or interpreter endpoint not found"
@@ -152,4 +167,35 @@ func checkCodeContextResponse(resp *http.Response) error {
 		return &APIError{StatusCode: resp.StatusCode, Kind: apiErrorKindAPI, Message: msg}
 	}
 	return apiErrorFromResponse(resp)
+}
+
+// peekBodyStart reads the first non-space bytes of resp.Body, enough to tell
+// whether it starts like an HTML page, and puts them back. It stops at the
+// first non-space byte that cannot begin an HTML tag, so a streamed execution
+// is not held back waiting for a larger prefix.
+func peekBodyStart(resp *http.Response) ([]byte, error) {
+	var buf []byte
+	chunk := make([]byte, 512)
+	for len(buf) < maxRoutingPagePeekBytes {
+		n, err := resp.Body.Read(chunk)
+		buf = append(buf, chunk[:n]...)
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		trimmed := bytes.TrimSpace(buf)
+		if err == io.EOF || len(trimmed) >= len("<!doctype") || (len(trimmed) > 0 && trimmed[0] != '<') {
+			break
+		}
+	}
+	resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf), resp.Body))
+	return bytes.TrimSpace(buf), nil
+}
+
+func codeContextHTMLError(statusCode int, resp *http.Response) *APIError {
+	return &APIError{
+		StatusCode: statusCode,
+		Kind:       apiErrorKindAPI,
+		Message: fmt.Sprintf("received HTML instead of a code interpreter response (content-type %q); check whether CUBE_PROXY_NODE_IP is configured or if the data-plane endpoint points to a web service",
+			resp.Header.Get("Content-Type")),
+	}
 }

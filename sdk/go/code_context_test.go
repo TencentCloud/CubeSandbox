@@ -167,17 +167,69 @@ func TestCodeContextErrors(t *testing.T) {
 }
 
 func TestCodeContextRejectsHTML(t *testing.T) {
+	// A portal page must not pass for an interpreter reply whatever its
+	// Content-Type says: parseStream would skip every line and report an empty
+	// execution as a success.
+	const page = "\n  <!DOCTYPE html><html><body>portal</body></html>"
+	for _, tc := range []struct {
+		name, contentType, body string
+		status                  int
+	}{
+		{"labeled html", "text/html; charset=utf-8", "<html>portal</html>", 200},
+		{"labeled text/plain", "text/plain", page, 200},
+		{"no content type", "", page, 200},
+		{"html 404", "text/plain", page + strings.Repeat("x", 8<<10), 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient(Config{}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				h := http.Header{}
+				if tc.contentType != "" {
+					h.Set("Content-Type", tc.contentType)
+				}
+				return &http.Response{StatusCode: tc.status, Header: h, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})}))
+			defer c.Close()
+			ctx := context.Background()
+			sb := &Sandbox{client: c, SandboxID: "sb"}
+			_, runErr := sb.RunCodeInContext(ctx, "k", "1", RunCodeOptions{})
+			for _, err := range []error{runErr, sb.RemoveCodeContext(ctx, "k")} {
+				var api *APIError
+				if !errors.As(err, &api) || !strings.Contains(api.Message, "received HTML instead of a code interpreter response") || strings.Contains(api.Message, "portal") {
+					t.Errorf("want a routing diagnostic, got %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestCodeContextStreamsBeforeBodyEnds(t *testing.T) {
+	// Looking for HTML must not hold back a streamed execution.
+	pr, pw := io.Pipe()
 	c := NewClient(Config{}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/html; charset=utf-8"}}, Body: io.NopCloser(strings.NewReader("<html>portal</html>"))}, nil
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/x-ndjson"}}, Body: pr}, nil
 	})}))
 	defer c.Close()
-	ctx := context.Background()
 	sb := &Sandbox{client: c, SandboxID: "sb"}
-	if _, err := sb.RunCodeInContext(ctx, "k", "1", RunCodeOptions{}); err == nil {
-		t.Error("accepted HTML as a successful execution")
+	got := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		_, err := sb.RunCodeInContext(context.Background(), "k", "1", RunCodeOptions{OnStdout: func(m OutputMessage) { got <- m.Text }})
+		done <- err
+	}()
+	if _, err := io.WriteString(pw, `{"type":"stdout","text":"early"}`+"\n"); err != nil {
+		t.Fatal(err)
 	}
-	if err := sb.RemoveCodeContext(ctx, "k"); err == nil {
-		t.Error("accepted HTML as a successful removal")
+	select {
+	case line := <-got:
+		if line != "early" {
+			t.Errorf("stdout = %q", line)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first line was held back until the body ended")
+	}
+	pw.Close()
+	if err := <-done; err != nil {
+		t.Error(err)
 	}
 }
 
