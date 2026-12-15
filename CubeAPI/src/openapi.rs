@@ -197,6 +197,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn template_envd_version_matches_checked_in_contract() {
+        let generated = serde_json::to_value(build_openapi()).unwrap();
+        let checked_in: serde_json::Value =
+            serde_norway::from_str(include_str!("../../openapi.yml")).unwrap();
+        let pointer = "/components/schemas/TemplateDetail/properties/envdVersion";
+        let field = generated
+            .pointer(pointer)
+            .expect("template envdVersion schema");
+        assert_eq!(field["type"], serde_json::json!(["string", "null"]));
+        assert_eq!(checked_in.pointer(pointer), Some(field));
+        for doc in [&generated, &checked_in] {
+            let schema = &doc["components"]["schemas"]["TemplateDetail"];
+            assert!(!schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("envdVersion")));
+        }
+    }
+
+    #[test]
     fn runtime_ca_option_matches_checked_in_contract() {
         let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
         let checked_in: serde_json::Value =

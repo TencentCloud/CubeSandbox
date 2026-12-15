@@ -3697,6 +3697,11 @@ components:
           type:
           - string
           - 'null'
+        envdVersion:
+          type:
+          - string
+          - 'null'
+          description: Collected envd version, omitted when unknown. No fallback version is supplied.
         instanceType:
           type:
           - string

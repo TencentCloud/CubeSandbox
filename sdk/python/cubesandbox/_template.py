@@ -86,6 +86,7 @@ class TemplateInfo:
     network_type: str | None = None
     allow_internet_access: bool | None = None
     builds: list[TemplateBuild] = field(default_factory=list)
+    envd_version: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "TemplateInfo":
@@ -96,6 +97,7 @@ class TemplateInfo:
             name=aliases[0] if aliases else "",
             instance_type=data.get("instanceType") or data.get("instance_type", ""),
             version=data.get("version") or "",
+            envd_version=data.get("envdVersion"),
             status=data.get("status") or "",
             last_error=data.get("lastError") or data.get("last_error", ""),
             created_at=data.get("createdAt") or data.get("created_at", ""),

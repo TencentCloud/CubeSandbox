@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use super::{
-    normalize_l7_rule_target, validate_network_targets, validate_port_scoped_l7_conflicts,
-    L7RulePort,
+    envd_version_from_annotation, normalize_l7_rule_target, validate_network_targets,
+    validate_port_scoped_l7_conflicts, L7RulePort,
 };
 use crate::{
     constants::{ENVD_VERSION_ANNOTATION, ENVD_VERSION_FALLBACK, TEMPLATE_ALIAS_ANNOTATION},
@@ -1646,11 +1646,7 @@ fn ensure_update_result(
 /// falling back to the conservative default when the annotation is absent or
 /// blank (e.g. legacy templates created before version collection existed).
 pub(crate) fn envd_version_from_annotations(annotations: &HashMap<String, String>) -> String {
-    annotations
-        .get(ENVD_VERSION_ANNOTATION)
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
-        .map(|v| v.to_string())
+    envd_version_from_annotation(annotations.get(ENVD_VERSION_ANNOTATION).map(String::as_str))
         .unwrap_or_else(|| ENVD_VERSION_FALLBACK.to_string())
 }
 
@@ -2450,6 +2446,22 @@ fn to_liveness_probe(p: &LivenessProbe) -> CubeLivenessProbe {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sandbox_envd_version_keeps_legacy_fallback() {
+        use super::*;
+        for (value, expected) in [
+            (None, ENVD_VERSION_FALLBACK),
+            (Some(" \t"), ENVD_VERSION_FALLBACK),
+            (Some(" 0.5.11 "), "0.5.11"),
+        ] {
+            let annotations = value
+                .map(|v| (ENVD_VERSION_ANNOTATION.to_string(), v.to_string()))
+                .into_iter()
+                .collect();
+            assert_eq!(envd_version_from_annotations(&annotations), expected);
+        }
+    }
+
     use std::collections::HashMap;
     use std::sync::Arc;
 
