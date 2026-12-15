@@ -46,14 +46,14 @@
 // by mid-flight crashes (empty directories, zero-byte snapshot files
 // whose FICLONE never landed, etc.).
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -100,7 +100,30 @@ const FICLONE: libc::c_ulong = 0x40049409;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NameKind {
     Volume,
-    Snapshot { origin_volume: String },
+    Snapshot {
+        origin_volume: String,
+    },
+    /// A snapshot whose file is being removed. The name stays in the index
+    /// until the removal is over, so nothing can be created under it and
+    /// callers after that snapshot wait instead of finding it half gone.
+    /// Only the deletion that claimed the name (see `claim_snapshot_deletion`)
+    /// completes it.
+    SnapshotDeletion {
+        origin_volume: String,
+    },
+}
+
+impl NameKind {
+    /// The origin directory a snapshot entry lives in, whether it is a live
+    /// snapshot or one being deleted.
+    fn snapshot_origin(&self) -> Option<&str> {
+        match self {
+            NameKind::Volume => None,
+            NameKind::Snapshot { origin_volume } | NameKind::SnapshotDeletion { origin_volume } => {
+                Some(origin_volume)
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +146,10 @@ pub struct ReflinkEngine {
     /// `initialize`; mutated under a single writer lock thereafter.
     /// Read paths take a shared lock for `O(1)` lookups.
     name_index: RwLock<HashMap<String, NameKind>>,
+    /// Snapshot names whose deletion is in flight, i.e. whose file is being
+    /// unlinked outside the `name_index` lock, with a wakeup for callers
+    /// that found the name they want in that state.
+    snapshot_deletions: (Mutex<HashSet<String>>, Condvar),
     /// Metrics collector — same surface as the dm-thin backend so
     /// downstream consumers (`/metrics` exporters, FFI callers) see a
     /// uniform set of keys regardless of which backend is in use.
@@ -198,7 +225,9 @@ impl ReflinkEngine {
         for kind in name_index.values() {
             match kind {
                 NameKind::Volume => volume_count += 1,
-                NameKind::Snapshot { .. } => snapshot_count += 1,
+                NameKind::Snapshot { .. } | NameKind::SnapshotDeletion { .. } => {
+                    snapshot_count += 1
+                }
             }
         }
         metrics.set(METRIC_VOLUME_COUNT, volume_count);
@@ -216,6 +245,7 @@ impl ReflinkEngine {
             volumes_dir,
             clone_method,
             name_index: RwLock::new(name_index),
+            snapshot_deletions: (Mutex::new(HashSet::new()), Condvar::new()),
             metrics,
         })
     }
@@ -231,13 +261,7 @@ impl ReflinkEngine {
     /// lifecycle. The filesystem remains the source of truth; this map is only
     /// a per-process acceleration structure.
     fn lookup_existing_name(&self, name: &str) -> CubecowResult<Option<NameKind>> {
-        let cached = {
-            let index = self
-                .name_index
-                .read()
-                .expect("reflink name_index lock poisoned");
-            index.get(name).cloned()
-        };
+        let cached = self.indexed_kind(name);
         if self.clone_method == CloneMethod::Ficlone {
             return Ok(cached);
         }
@@ -253,13 +277,7 @@ impl ReflinkEngine {
         &self,
         name: &str,
     ) -> CubecowResult<Option<(NameKind, Metadata)>> {
-        let cached = {
-            let index = self
-                .name_index
-                .read()
-                .expect("reflink name_index lock poisoned");
-            index.get(name).cloned()
-        };
+        let cached = self.indexed_kind(name);
         if self.clone_method != CloneMethod::Ficlone {
             return self.lookup_shared_name_with_metadata(name, cached);
         }
@@ -303,14 +321,87 @@ impl ReflinkEngine {
                 .write()
                 .expect("reflink name_index lock poisoned");
             if let Entry::Vacant(entry) = index.entry(name.to_string()) {
-                match &kind {
-                    NameKind::Volume => self.metrics.inc(METRIC_VOLUME_COUNT),
-                    NameKind::Snapshot { .. } => self.metrics.inc(METRIC_SNAPSHOT_COUNT),
+                if kind.snapshot_origin().is_some() {
+                    self.metrics.inc(METRIC_SNAPSHOT_COUNT)
+                } else {
+                    self.metrics.inc(METRIC_VOLUME_COUNT)
                 }
                 entry.insert(kind.clone());
             }
         }
         Ok(discovered)
+    }
+
+    /// The kind the index holds for `name`, after waiting out a snapshot
+    /// deletion that has the name. `None` when the name is not in the index.
+    fn indexed_kind(&self, name: &str) -> Option<NameKind> {
+        loop {
+            let cached = {
+                let index = self
+                    .name_index
+                    .read()
+                    .expect("reflink name_index lock poisoned");
+                index.get(name).cloned()
+            };
+            if matches!(cached, Some(NameKind::SnapshotDeletion { .. })) {
+                self.wait_for_snapshot_deletion(name);
+                continue;
+            }
+            return cached;
+        }
+    }
+
+    /// Block until no snapshot deletion has `name` any more.
+    fn wait_for_snapshot_deletion(&self, name: &str) {
+        let (held, wakeup) = &self.snapshot_deletions;
+        let mut held = held
+            .lock()
+            .expect("reflink snapshot_deletions lock poisoned");
+        while held.contains(name) {
+            test_hooks::announce_wait(Waiting::DeletionOfName, name);
+            held = wakeup
+                .wait(held)
+                .expect("reflink snapshot_deletions lock poisoned");
+        }
+    }
+
+    /// Claim `name` for a snapshot deletion, after any earlier deletion of the
+    /// same name has ended. Every claim is released with
+    /// [`Self::release_snapshot_deletion`].
+    fn claim_snapshot_deletion(&self, name: &str) {
+        let (held, wakeup) = &self.snapshot_deletions;
+        let mut held = held
+            .lock()
+            .expect("reflink snapshot_deletions lock poisoned");
+        while held.contains(name) {
+            test_hooks::announce_wait(Waiting::ClaimOfName, name);
+            held = wakeup
+                .wait(held)
+                .expect("reflink snapshot_deletions lock poisoned");
+        }
+        held.insert(name.to_string());
+    }
+
+    /// End the claim `name` was given by [`Self::claim_snapshot_deletion`]
+    /// and wake the callers waiting for it. The index entry of `name` is no
+    /// longer in deletion by then: the deletion settled it first, or never
+    /// marked it.
+    fn release_snapshot_deletion(&self, name: &str) {
+        #[cfg(debug_assertions)]
+        if let Ok(index) = self.name_index.read() {
+            debug_assert!(
+                !matches!(index.get(name), Some(NameKind::SnapshotDeletion { .. })),
+                "a snapshot deletion released its name before settling its entry"
+            );
+        }
+        let (held, wakeup) = &self.snapshot_deletions;
+        // Also reached while a panic is being unwound: a poisoned lock is not
+        // panicked about here either.
+        if let Ok(mut held) = held.lock() {
+            held.remove(name);
+            drop(held);
+            wakeup.notify_all();
+        }
     }
 
     /// Reserve a globally unique destination name without scanning the shared
@@ -323,21 +414,33 @@ impl ReflinkEngine {
                 .name_index
                 .write()
                 .expect("reflink name_index lock poisoned");
-            let Some(cached) = index.get(name).cloned() else {
-                index.insert(name.to_string(), kind);
-                return Ok(());
-            };
-            if self.clone_method == CloneMethod::Ficlone
-                || self
-                    .name_kind_exists_on_disk(name, &cached)
-                    .map_err(CubecowError::IoError)?
-            {
-                return Err(CubecowError::AlreadyExists(format!(
-                    "name '{name}' already exists in reflink namespace"
-                )));
+            match index.get(name).cloned() {
+                None => {
+                    index.insert(name.to_string(), kind);
+                    return Ok(());
+                }
+                // Still taken by a deletion in flight: it frees the name or
+                // gives the snapshot back, and the next round sees which.
+                Some(NameKind::SnapshotDeletion { .. }) => {
+                    // the name is being deleted: wait for that, as a caller of the name does
+                }
+                Some(cached) => {
+                    if self.clone_method == CloneMethod::Ficlone
+                        || self
+                            .name_kind_exists_on_disk(name, &cached)
+                            .map_err(CubecowError::IoError)?
+                    {
+                        return Err(CubecowError::AlreadyExists(format!(
+                            "name '{name}' already exists in reflink namespace"
+                        )));
+                    }
+                    index.remove(name);
+                    self.dec_name_metric(&cached);
+                    continue;
+                }
             }
-            index.remove(name);
-            self.dec_name_metric(&cached);
+            drop(index);
+            self.wait_for_snapshot_deletion(name);
         }
     }
 
@@ -352,14 +455,17 @@ impl ReflinkEngine {
     fn path_for_name_kind(&self, name: &str, kind: &NameKind) -> PathBuf {
         match kind {
             NameKind::Volume => self.vol_main_file(name),
-            NameKind::Snapshot { origin_volume } => self.snap_file(origin_volume, name),
+            NameKind::Snapshot { origin_volume } | NameKind::SnapshotDeletion { origin_volume } => {
+                self.snap_file(origin_volume, name)
+            }
         }
     }
 
     fn dec_name_metric(&self, kind: &NameKind) {
-        match kind {
-            NameKind::Volume => self.metrics.dec(METRIC_VOLUME_COUNT),
-            NameKind::Snapshot { .. } => self.metrics.dec(METRIC_SNAPSHOT_COUNT),
+        if kind.snapshot_origin().is_some() {
+            self.metrics.dec(METRIC_SNAPSHOT_COUNT)
+        } else {
+            self.metrics.dec(METRIC_VOLUME_COUNT)
         }
     }
 
@@ -470,7 +576,9 @@ impl ReflinkEngine {
                         "snapshot '{snapshot_name}' (a volume with that name exists)"
                     )));
                 }
-                None => {
+                // Not listed while it is being removed; a failed removal
+                // puts it back.
+                Some(NameKind::SnapshotDeletion { .. }) | None => {
                     return Err(CubecowError::NotFound(format!(
                         "snapshot '{snapshot_name}'"
                     )));
@@ -518,12 +626,10 @@ impl ReflinkEngine {
                 "volume or snapshot '{name}'"
             )));
         };
-        match kind {
-            NameKind::Volume => {
-                self.project_volume_with_metadata(name, meta, include_snapshot_count)
-            }
-            NameKind::Snapshot { origin_volume } => {
-                let snap = self.project_snapshot_with_metadata(name, &origin_volume, meta);
+        match kind.snapshot_origin() {
+            None => self.project_volume_with_metadata(name, meta, include_snapshot_count),
+            Some(origin_volume) => {
+                let snap = self.project_snapshot_with_metadata(name, origin_volume, meta);
                 Ok(Volume {
                     name: snap.name,
                     size_bytes: snap.size_bytes,
@@ -695,10 +801,21 @@ impl Engine for ReflinkEngine {
             .name_index
             .write()
             .expect("reflink name_index lock poisoned");
+        // A snapshot deletion may have claimed the name after the lookup
+        // above. Wait for it to end and look again, as one writer lock over
+        // everything used to make this call wait.
+        while matches!(idx.get(name), Some(NameKind::SnapshotDeletion { .. })) {
+            drop(idx);
+            let _ = self.lookup_existing_name(name)?;
+            idx = self
+                .name_index
+                .write()
+                .expect("reflink name_index lock poisoned");
+        }
 
         match idx.get(name) {
             Some(NameKind::Volume) => {}
-            Some(NameKind::Snapshot { .. }) => {
+            Some(NameKind::Snapshot { .. } | NameKind::SnapshotDeletion { .. }) => {
                 return Err(CubecowError::InvalidArg(format!(
                     "'{name}' is a snapshot; use delete_snapshot instead"
                 )));
@@ -723,10 +840,12 @@ impl Engine for ReflinkEngine {
         // unlinks only its main file. XFS keeps its original index-only
         // decision; shared JuiceFS must decide from the directory itself
         // because another engine's snapshots need not be in this index.
-        let indexed_live_snapshots = idx.iter().any(|(_, kind)| match kind {
-            NameKind::Snapshot { origin_volume } => origin_volume == name,
-            _ => false,
-        });
+        // A snapshot being deleted still counts: its file may be in the
+        // directory until its own deletion removes it, and that deletion
+        // reaps the directory afterwards.
+        let indexed_live_snapshots = idx
+            .iter()
+            .any(|(_, kind)| kind.snapshot_origin() == Some(name));
         let main = self.vol_main_file(name);
         let dir = self.vol_dir(name);
         match std::fs::remove_file(&main) {
@@ -773,13 +892,22 @@ impl Engine for ReflinkEngine {
         // their old size — same observable behaviour as taking a
         // dm-thin snapshot before an origin resize.
         let _ = self.lookup_existing_name(name)?;
-        let _guard = self
+        let mut guard = self
             .name_index
             .read()
             .expect("reflink name_index lock poisoned");
-        match _guard.get(name) {
+        // See `delete_volume`: wait out a deletion that claimed the name in between.
+        while matches!(guard.get(name), Some(NameKind::SnapshotDeletion { .. })) {
+            drop(guard);
+            let _ = self.lookup_existing_name(name)?;
+            guard = self
+                .name_index
+                .read()
+                .expect("reflink name_index lock poisoned");
+        }
+        match guard.get(name) {
             Some(NameKind::Volume) => {}
-            Some(NameKind::Snapshot { .. }) => {
+            Some(NameKind::Snapshot { .. } | NameKind::SnapshotDeletion { .. }) => {
                 return Err(CubecowError::InvalidArg(format!(
                     "'{name}' is a snapshot; cannot resize"
                 )));
@@ -907,24 +1035,15 @@ impl Engine for ReflinkEngine {
         // Resolve source: it may be either a volume (FICLONE the main
         // file) or another snapshot (FICLONE the snapshot file, but
         // place the result under the ultimate origin directory).
-        let (source_path, ultimate_origin) = {
-            let idx = self
-                .name_index
-                .read()
-                .expect("reflink name_index lock poisoned");
-            match idx.get(source_name) {
-                Some(NameKind::Volume) => {
-                    (self.vol_main_file(source_name), source_name.to_string())
-                }
-                Some(NameKind::Snapshot { origin_volume }) => (
-                    self.snap_file(origin_volume, source_name),
-                    origin_volume.clone(),
-                ),
-                None => {
-                    return Err(CubecowError::NotFound(format!(
-                        "source '{source_name}' for snapshot"
-                    )));
-                }
+        let (source_path, ultimate_origin) = match self.indexed_kind(source_name) {
+            Some(NameKind::Volume) => (self.vol_main_file(source_name), source_name.to_string()),
+            Some(NameKind::Snapshot { origin_volume }) => {
+                (self.snap_file(&origin_volume, source_name), origin_volume)
+            }
+            Some(NameKind::SnapshotDeletion { .. }) | None => {
+                return Err(CubecowError::NotFound(format!(
+                    "source '{source_name}' for snapshot"
+                )));
             }
         };
 
@@ -997,21 +1116,15 @@ impl Engine for ReflinkEngine {
 
         // XFS: volume and snapshot are both independent FICLONE files.
         // Clone from either. (S3 keeps a real snapshot vs volume split.)
-        let source_path = {
-            let idx = self
-                .name_index
-                .read()
-                .expect("reflink name_index lock poisoned");
-            match idx.get(source_snapshot) {
-                Some(NameKind::Snapshot { origin_volume }) => {
-                    self.snap_file(origin_volume, source_snapshot)
-                }
-                Some(NameKind::Volume) => self.vol_main_file(source_snapshot),
-                None => {
-                    return Err(CubecowError::NotFound(format!(
-                        "snapshot '{source_snapshot}'"
-                    )));
-                }
+        let source_path = match self.indexed_kind(source_snapshot) {
+            Some(NameKind::Snapshot { origin_volume }) => {
+                self.snap_file(&origin_volume, source_snapshot)
+            }
+            Some(NameKind::Volume) => self.vol_main_file(source_snapshot),
+            Some(NameKind::SnapshotDeletion { .. }) | None => {
+                return Err(CubecowError::NotFound(format!(
+                    "snapshot '{source_snapshot}'"
+                )));
             }
         };
         self.clone_into_new_volume(volume_name, &source_path)?;
@@ -1023,69 +1136,7 @@ impl Engine for ReflinkEngine {
     }
 
     fn delete_snapshot(&self, snapshot_name: &str) -> CubecowResult<()> {
-        let _ = self.lookup_existing_name(snapshot_name)?;
-        let mut idx = self
-            .name_index
-            .write()
-            .expect("reflink name_index lock poisoned");
-        let origin = match idx.get(snapshot_name) {
-            Some(NameKind::Snapshot { origin_volume }) => origin_volume.clone(),
-            Some(NameKind::Volume) => {
-                return Err(CubecowError::InvalidArg(format!(
-                    "'{snapshot_name}' is a volume; use delete_volume instead"
-                )));
-            }
-            None => {
-                return Err(CubecowError::NotFound(format!(
-                    "snapshot '{snapshot_name}'"
-                )));
-            }
-        };
-
-        let path = self.snap_file(&origin, snapshot_name);
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(CubecowError::IoError(e)),
-        }
-        let _ = fsync_dir(&self.vol_dir(&origin));
-
-        idx.remove(snapshot_name);
-        self.metrics.dec(METRIC_SNAPSHOT_COUNT);
-
-        let should_try_reap = if self.clone_method == CloneMethod::Ficlone {
-            let origin_alive = idx.contains_key(&origin);
-            let still_has_siblings = idx.iter().any(|(_, kind)| match kind {
-                NameKind::Snapshot { origin_volume } => origin_volume == &origin,
-                _ => false,
-            });
-            !origin_alive && !still_has_siblings
-        } else {
-            true
-        };
-        if should_try_reap {
-            // In shared mode, remove_dir is the authoritative empty check.
-            let dir = self.vol_dir(&origin);
-            match std::fs::remove_dir(&dir) {
-                Ok(()) => {
-                    let _ = fsync_dir(&self.volumes_dir);
-                }
-                Err(e)
-                    if e.kind() == ErrorKind::NotFound
-                        || (self.clone_method != CloneMethod::Ficlone
-                            && e.kind() == ErrorKind::DirectoryNotEmpty) => {}
-                Err(e) => {
-                    warn!(
-                        origin_volume = %origin,
-                        error = %e,
-                        "reflink: failed to reap origin dir after snapshot delete",
-                    );
-                }
-            }
-        }
-
-        info!(snapshot = snapshot_name, origin_volume = %origin, "reflink snapshot deleted");
-        Ok(())
+        self.delete_snapshot_with(snapshot_name, |path| std::fs::remove_file(path))
     }
 
     fn list_snapshots(
@@ -1156,10 +1207,21 @@ impl Engine for ReflinkEngine {
         // down. We still validate the name so callers receive a
         // consistent NotFound error if they pass garbage.
         let _ = self.lookup_existing_name(name)?;
-        let idx = self
+        let mut idx = self
             .name_index
             .read()
             .expect("reflink name_index lock poisoned");
+        // See `delete_volume`: wait out a deletion that claimed the name in
+        // between, so that an object on its way out is reported missing as
+        // one writer lock over everything used to do.
+        while matches!(idx.get(name), Some(NameKind::SnapshotDeletion { .. })) {
+            drop(idx);
+            let _ = self.lookup_existing_name(name)?;
+            idx = self
+                .name_index
+                .read()
+                .expect("reflink name_index lock poisoned");
+        }
         if idx.get(name).is_some() {
             debug!(name, "reflink deactivate_volume is a no-op");
             Ok(())
@@ -1257,6 +1319,248 @@ impl Engine for ReflinkEngine {
         self.metrics.set(METRIC_TOTAL_BYTES, total);
         self.metrics.set(METRIC_USED_BYTES, used);
         self.metrics.snapshot()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot deletion
+//
+// The unlink and the directory fsync are the slow part of a deletion, so they
+// run without the `name_index` lock and no other name waits for them. What
+// keeps the exclusion the lock used to give is the name itself: under the
+// lock its entry becomes `SnapshotDeletion` and stays until the deletion is
+// over, so nothing can be created under that name meanwhile, and a caller
+// after that very snapshot waits on `snapshot_deletions` and then finds it
+// gone, or back after a failed removal.
+//
+// What a caller can see while a deletion is under way: `list_snapshots`
+// leaves the snapshot out at once, while a volume's `snapshot_count`
+// (counted from the directory) still includes its file until the unlink;
+// the snapshot count metric drops between the unlink and the settle. The
+// three agree again when the deletion is over.
+// ---------------------------------------------------------------------------
+
+/// A claimed snapshot deletion while its file is being removed. Dropped, it
+/// releases the claim. A deletion that did not get to settle its entry — it
+/// was abandoned by a panic, which the FFI layer catches while the engine
+/// stays in use — is settled by the drop with what was done, so the name is
+/// neither left claimed (callers would wait for good) nor lost.
+///
+/// Two facts belong together and are kept so by `unlink_snapshot` and by this
+/// drop: an index entry is `SnapshotDeletion` only while the name is claimed,
+/// and a claimed name has its entry settled before the claim is released. A
+/// reader that found a `SnapshotDeletion` entry waits for the claim to go; an
+/// entry in deletion without a claim would have it wait for nothing.
+struct SnapshotRemoval<'a> {
+    engine: &'a ReflinkEngine,
+    name: &'a str,
+    /// The origin directory, recorded before the index entry is marked.
+    origin: Option<String>,
+    /// Whether the file is gone.
+    removed: bool,
+    /// Whether the index entry still has to be settled.
+    pending: bool,
+}
+
+impl Drop for SnapshotRemoval<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            if let Some(origin) = &self.origin {
+                // The removal may have taken the file and then panicked: the
+                // tree decides, and only a missing file counts as removed.
+                let gone = match std::fs::symlink_metadata(self.engine.snap_file(origin, self.name))
+                {
+                    Ok(_) => false,
+                    Err(e) => e.kind() == ErrorKind::NotFound,
+                };
+                let removed = self.removed || gone;
+                self.engine
+                    .settle_snapshot_deletion_unwinding(self.name, origin, removed);
+            }
+        }
+        self.engine.release_snapshot_deletion(self.name);
+    }
+}
+
+impl ReflinkEngine {
+    /// Delete a snapshot with `remove` as the unlink. [`Engine::delete_snapshot`]
+    /// passes `std::fs::remove_file`; tests pass a closure that holds the
+    /// deletion at that point or fails it.
+    fn delete_snapshot_with(
+        &self,
+        snapshot_name: &str,
+        remove: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> CubecowResult<()> {
+        self.claim_snapshot_deletion(snapshot_name);
+        let mut removal = SnapshotRemoval {
+            engine: self,
+            name: snapshot_name,
+            origin: None,
+            removed: false,
+            pending: true,
+        };
+        let result = self.unlink_snapshot(&mut removal, remove);
+        removal.pending = false;
+        result
+        // `removal` is dropped here and releases the claim.
+    }
+
+    /// The claimed deletion `removal`: mark the entry, unlink the file
+    /// outside the lock, then settle the entry.
+    fn unlink_snapshot(
+        &self,
+        removal: &mut SnapshotRemoval<'_>,
+        remove: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> CubecowResult<()> {
+        let snapshot_name = removal.name;
+        let _ = self.lookup_existing_name(snapshot_name)?;
+        let origin = {
+            let mut idx = self
+                .name_index
+                .write()
+                .expect("reflink name_index lock poisoned");
+            match idx.get(snapshot_name) {
+                Some(NameKind::Snapshot { origin_volume }) => {
+                    let origin = origin_volume.clone();
+                    // Recorded before the entry is marked, in the same critical
+                    // section: an entry in deletion always has a deletion that
+                    // knows its origin and settles it (see `SnapshotRemoval`).
+                    removal.origin = Some(origin.clone());
+                    idx.insert(
+                        snapshot_name.to_string(),
+                        NameKind::SnapshotDeletion {
+                            origin_volume: origin.clone(),
+                        },
+                    );
+                    origin
+                }
+                Some(NameKind::Volume) => {
+                    return Err(CubecowError::InvalidArg(format!(
+                        "'{snapshot_name}' is a volume; use delete_volume instead"
+                    )));
+                }
+                // This deletion owns the name, so an entry in deletion would
+                // be its own, and it has not marked one yet.
+                Some(NameKind::SnapshotDeletion { .. }) | None => {
+                    return Err(CubecowError::NotFound(format!(
+                        "snapshot '{snapshot_name}'"
+                    )));
+                }
+            }
+        };
+
+        let path = self.snap_file(&origin, snapshot_name);
+        match remove(&path) {
+            Ok(()) => removal.removed = true,
+            Err(e) if e.kind() == ErrorKind::NotFound => removal.removed = true,
+            Err(e) => {
+                // The file is still there and keeps its name: the retry finds it.
+                self.settle_snapshot_deletion(snapshot_name, &origin, false);
+                return Err(CubecowError::IoError(e));
+            }
+        }
+        let _ = fsync_dir(&self.vol_dir(&origin));
+        self.settle_snapshot_deletion(snapshot_name, &origin, true);
+        info!(snapshot = snapshot_name, origin_volume = %origin, "reflink snapshot deleted");
+        Ok(())
+    }
+
+    /// Settle the index entry of the deletion of `snapshot_name`, which lives
+    /// under `origin`. A deletion that removed its file releases the name and
+    /// reaps the origin directory when nothing is left under it; one that did
+    /// not puts the snapshot back. Settling twice has no effect.
+    fn settle_snapshot_deletion(&self, snapshot_name: &str, origin: &str, removed: bool) {
+        // the write lock covers the index change only, never the fsync
+        let reaped = {
+            let mut idx = self
+                .name_index
+                .write()
+                .expect("reflink name_index lock poisoned");
+            self.settle_indexed_deletion(&mut idx, snapshot_name, origin, removed)
+        };
+        if reaped {
+            let _ = fsync_dir(&self.volumes_dir);
+        }
+    }
+
+    /// [`Self::settle_snapshot_deletion`] for a deletion abandoned by a panic.
+    /// It runs while that panic is being unwound, so it does not panic in its
+    /// turn: an index poisoned by another thread is left as it is (every
+    /// later call on it fails the way it would have anyway) instead of
+    /// turning the caught panic into an abort.
+    fn settle_snapshot_deletion_unwinding(&self, snapshot_name: &str, origin: &str, removed: bool) {
+        let reaped = match self.name_index.write() {
+            Ok(mut idx) => self.settle_indexed_deletion(&mut idx, snapshot_name, origin, removed),
+            Err(_) => return,
+        };
+        if reaped {
+            let _ = fsync_dir(&self.volumes_dir);
+        }
+    }
+
+    /// The part of the settle that runs under the writer lock. Returns whether
+    /// the origin directory was reaped.
+    fn settle_indexed_deletion(
+        &self,
+        idx: &mut HashMap<String, NameKind>,
+        snapshot_name: &str,
+        origin: &str,
+        removed: bool,
+    ) -> bool {
+        if !matches!(
+            idx.get(snapshot_name),
+            Some(NameKind::SnapshotDeletion { origin_volume }) if origin_volume == origin
+        ) {
+            return false;
+        }
+        if !removed {
+            // the origin the entry was created with, not the caller's copy
+            let origin = match idx.get(snapshot_name) {
+                Some(NameKind::SnapshotDeletion { origin_volume }) => origin_volume.clone(),
+                _ => origin.to_string(),
+            };
+            idx.insert(
+                snapshot_name.to_string(),
+                NameKind::Snapshot {
+                    origin_volume: origin,
+                },
+            );
+            return false;
+        }
+        idx.remove(snapshot_name);
+        self.metrics.dec(METRIC_SNAPSHOT_COUNT);
+
+        let should_try_reap = if self.clone_method == CloneMethod::Ficlone {
+            let origin_alive = idx.contains_key(origin);
+            let still_has_siblings = idx
+                .values()
+                .any(|kind| kind.snapshot_origin() == Some(origin));
+            !origin_alive && !still_has_siblings
+        } else {
+            // In shared mode, remove_dir is the authoritative empty check.
+            true
+        };
+        // Under the lock: a volume created under the dead origin's name
+        // must not lose its directory between its own reservation and
+        // its first file.
+        let mut reaped = false;
+        if should_try_reap {
+            match std::fs::remove_dir(self.vol_dir(origin)) {
+                Ok(()) => reaped = true,
+                Err(e)
+                    if e.kind() == ErrorKind::NotFound
+                        || (self.clone_method != CloneMethod::Ficlone
+                            && e.kind() == ErrorKind::DirectoryNotEmpty) => {}
+                Err(e) => {
+                    warn!(
+                        origin_volume = %origin,
+                        error = %e,
+                        "reflink: failed to reap origin dir after snapshot delete",
+                    );
+                }
+            }
+        }
+        reaped
     }
 }
 
@@ -1420,9 +1724,107 @@ fn describe_ficlone_errno(errno: i32) -> String {
 /// error, not a data-loss event, so we surface it but don't corrupt
 /// the operation result.
 fn fsync_dir(path: &Path) -> std::io::Result<()> {
-    let dir = File::open(path)?;
-    dir.sync_all()
+    #[cfg(test)]
+    return crate::engine::reflink::test_hooks::fsync_hook(path);
+    #[cfg(not(test))]
+    crate::engine::reflink::test_hooks::fsync_hook(path)
 }
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::sync::mpsc;
+
+    /// What a caller of the engine is doing, while it is doing it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Waiting {
+        /// Waiting for the deletion of a name to end.
+        DeletionOfName,
+        /// Waiting to claim a name for a deletion, after an earlier one.
+        ClaimOfName,
+    }
+
+    /// What a test installs in front of the directory fsync.
+    pub type FsyncHook = fn(&Path) -> std::io::Result<()>;
+
+    thread_local! {
+        /// The calling thread's fsync hook, when a test installed one.
+        static FSYNC: RefCell<Option<FsyncHook>> = const { RefCell::new(None) };
+        /// Where the calling thread announces the wait it is about to block in.
+        static WAITER: RefCell<Option<mpsc::Sender<(Waiting, String)>>> = const { RefCell::new(None) };
+    }
+
+    /// Announces `about` for `name` to the test that installed a receiver on
+    /// this thread, just before the caller blocks.
+    pub fn announce_wait(about: Waiting, name: &str) {
+        WAITER.with(|slot| {
+            if let Some(sender) = slot.borrow().as_ref() {
+                let _ = sender.send((about, name.to_string()));
+            }
+        });
+    }
+
+    /// A test's receiver for the waits of the threads it starts: the guard
+    /// installs `sender` on the calling thread for as long as it lives.
+    pub struct WaitInbox(#[allow(dead_code)] mpsc::Sender<(Waiting, String)>);
+
+    impl Drop for WaitInbox {
+        fn drop(&mut self) {
+            WAITER.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// See [`WaitInbox`].
+    pub fn wait_inbox(sender: mpsc::Sender<(Waiting, String)>) -> WaitInbox {
+        WAITER.with(|slot| *slot.borrow_mut() = Some(sender.clone()));
+        WaitInbox(sender)
+    }
+
+    /// The directory fsync: the calling thread's hook when a test installed
+    /// one, otherwise the plain `sync_all`. Exactly one of the two runs.
+    pub fn fsync_hook(path: &Path) -> std::io::Result<()> {
+        match FSYNC.with(|slot| *slot.borrow_mut()) {
+            Some(hook) => hook(path),
+            None => std::fs::File::open(path)?.sync_all(),
+        }
+    }
+
+    /// Make the calling thread's directory fsyncs fail with `result` until
+    /// `clear_fsync_failure` is called.
+    pub fn fail_fsync(result: FsyncHook) {
+        FSYNC.with(|slot| *slot.borrow_mut() = Some(result));
+    }
+
+    /// Stop the calling thread's fsync hook.
+    pub fn clear_fsync_failure() {
+        FSYNC.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+use test_hooks::Waiting;
+
+/// In a release build the hooks are not compiled: the waits are plain waits.
+#[cfg(not(test))]
+mod test_hooks {
+    use std::path::Path;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Waiting {
+        DeletionOfName,
+        ClaimOfName,
+    }
+
+    pub fn announce_wait(_: Waiting, _: &str) {}
+
+    pub fn fsync_hook(path: &Path) -> std::io::Result<()> {
+        std::fs::File::open(path)?.sync_all()
+    }
+}
+
+#[cfg(not(test))]
+use test_hooks::Waiting;
 
 /// Convert an mtime SystemTime into an RFC3339 string so it matches
 /// the format produced by the dm-thin backend.
@@ -1692,12 +2094,12 @@ fn read_dir_count_non_dotfiles(dir: &Path) -> std::io::Result<usize> {
 mod tests {
     use super::*;
 
-    fn fs_supports_ficlone(dir: &Path) -> bool {
+    pub(super) fn fs_supports_ficlone(dir: &Path) -> bool {
         std::fs::create_dir_all(dir).unwrap();
         probe_reflink_support(dir).is_ok()
     }
 
-    fn unique_root(label: &str) -> PathBuf {
+    pub(super) fn unique_root(label: &str) -> PathBuf {
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1706,13 +2108,14 @@ mod tests {
         std::env::temp_dir().join(format!("cubecow-reflink-test-{label}-{pid}-{nanos}"))
     }
 
-    fn make_engine(root: &Path) -> ReflinkEngine {
+    pub(super) fn make_engine(root: &Path) -> ReflinkEngine {
         let volumes_dir = root.join("volumes");
         std::fs::create_dir_all(&volumes_dir).unwrap();
         ReflinkEngine {
             volumes_dir,
             clone_method: CloneMethod::Ficlone,
             name_index: RwLock::new(HashMap::new()),
+            snapshot_deletions: (Mutex::new(HashSet::new()), Condvar::new()),
             metrics: Arc::new(MetricsCollector::new()),
         }
     }
@@ -2354,3 +2757,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "reflink_deletion_tests.rs"]
+mod deletion_tests;
