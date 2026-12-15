@@ -58,7 +58,7 @@ CUBE_PROXY_NODE_IP=21.130.247.183 \
 
 ### 第 5 章：逐操作生命周期耗时
 
-5.1–5.11 由 `cubebench_lifecycle.py` 采集，每个样本只计一次操作，并在校验通过后才计入统计（运行/恢复类操作校验客户机命令及操作前数据，5.1 校验无镜像下载且状态为 READY，5.6 校验 CubeMaster 已移除且节点无残留，5.11 校验进入 paused 状态）；失败样本按原因列在 Excluded 列，原始样本写在报告旁的 `<report-stem>.<section>.json`（例如 `cubebench_<timestamp>.5.4.json`）。选中第 5 章时，虚拟环境直接安装本仓库的 `sdk/python`。
+5.1–5.11 由 `cubebench_lifecycle.py` 采集，每个样本只计一次操作，并在校验通过后才计入统计（运行/恢复类操作校验客户机命令及操作前数据，5.1 校验无镜像下载且状态为 READY，5.6 校验 CubeMaster 已移除且节点无残留，5.11 校验进入 paused 状态）；失败样本按原因列在 Excluded 列。Markdown 报告使用脱敏标签（`node A`、`node B`、`direct guest port`）且不输出节点地址、主机自定义路径或原始异常文本；具体节点 ID/IP、直连地址与失败详情保留在报告旁权限为 `0600` 的 `<report-stem>.<section>.json`（例如 `cubebench_<timestamp>.5.4.json`）供排障。选中第 5 章时，虚拟环境直接安装本仓库的 `sdk/python`。
 
 ```bash
 # 全部第 5 章
@@ -280,7 +280,7 @@ python3 tests/perf/cubebench_cubestor_cross_node.py --help
 
 ## 结果说明
 
-`cubebench.sh` 生成 Markdown 报告（5.x 同时在报告旁生成 `<report-stem>.<section>.json` 保存原始样本与排除原因）。JuiceFS 与 Cubestor 生命周期脚本均生成 JSON，其中：
+`cubebench.sh` 生成 Markdown 报告（5.x 的 Markdown 报告已脱敏，同时在报告旁生成权限为 `0600` 的 `<report-stem>.<section>.json` 保存节点/端点元数据、原始样本与失败详情）。JuiceFS 与 Cubestor 生命周期脚本均生成 JSON，其中：
 
 - `rows` 保存正式样本，`warmups` 保存预热数据；
 - `summary.valid=true` 表示样本数完整，且测试与清理均未报错；

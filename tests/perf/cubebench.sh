@@ -125,8 +125,11 @@
 #   for running/resumed sandboxes, READY with zero image download for 5.1,
 #   unlisting plus node residue checks for 5.6, and paused-state completion for
 #   5.11. Failed samples are listed with a reason and never enter the
-#   statistics. Raw samples are written next to the report as
-#   <report-stem>.<section>.json (e.g. cubebench_<timestamp>.5.4.json).
+#   statistics. Rendered markdown uses stable labels (node A, node B, direct
+#   guest port) with no node addresses or raw exception payloads; concrete node
+#   IDs/IPs, endpoints and failure details are retained in the private (0600)
+#   raw JSON written next to the report as <report-stem>.<section>.json
+#   (e.g. cubebench_<timestamp>.5.4.json).
 #
 # Environment variables (run subcommand), all optional:
 #   CUBE_TEMPLATE_IMAGE   test image, default cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest

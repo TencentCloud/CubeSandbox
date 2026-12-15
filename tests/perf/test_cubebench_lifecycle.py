@@ -1173,6 +1173,125 @@ class SectionTests(unittest.TestCase):
         self.assertFalse(c.sandboxes)
 
 
+class AnonymityTests(unittest.TestCase):
+    IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+    IPV6_RE = re.compile(r"\bfd00:[0-9a-f:]+\b", re.IGNORECASE)
+
+    def _assert_clean_markdown(self, md, forbidden, context):
+        self.assertIsNone(self.IPV4_RE.search(md), f"{context} leaked IPv4:\n{md}")
+        self.assertIsNone(self.IPV6_RE.search(md), f"{context} leaked IPv6:\n{md}")
+        for tok in forbidden:
+            self.assertNotIn(tok, md, f"{context} leaked {tok!r}:\n{md}")
+
+    def test_report_shows_no_addresses_or_hostnames_and_json_retains_metadata(self):
+        nodes = [lc.Node("gz-gpu-01.internal", "10.9.8.7"),
+                 lc.Node("gz-gpu-02.internal", "10.9.8.8")]
+        endpoint = "192.168.0.9:49983"
+        forbidden = ["gz-gpu-01.internal", "gz-gpu-02.internal", "10.9.8.7", "10.9.8.8",
+                     "192.168.0.9", endpoint]
+        for section in lc.SECTIONS:
+            rep, _ = run(section, FakeCluster(nodes=nodes, direct_endpoint=endpoint),
+                         local_ips={"10.9.8.7", "127.0.0.1"})
+            self._assert_clean_markdown(rep.markdown(), forbidden, section)
+            raw = rep.to_json()
+            self.assertEqual(raw["metadata"]["nodes"]["node_a"],
+                             {"id": "gz-gpu-01.internal", "ip": "10.9.8.7"})
+            self.assertEqual(raw["metadata"]["nodes"]["node_b"],
+                             {"id": "gz-gpu-02.internal", "ip": "10.9.8.8"})
+            self.assertTrue(all("node_ip" in s for s in raw["samples"]), section)
+        rep53, _ = run("5.3", FakeCluster(nodes=nodes), local_ips={"10.9.8.7", "127.0.0.1"})
+        self.assertIn("same node (node A)", rep53.markdown())
+        rep59, _ = run("5.9", FakeCluster(nodes=nodes, direct_endpoint=endpoint),
+                       local_ips={"10.9.8.7", "127.0.0.1"})
+        self.assertEqual(rep59.to_json()["metadata"]["direct_endpoint"], endpoint)
+        self.assertEqual(rep59.to_json()["samples"][0]["endpoint"], endpoint)
+
+    def test_ipv6_and_custom_endpoint_anonymized(self):
+        nodes = [lc.Node("v6-node-a.corp", "fd00:1::10"),
+                 lc.Node("v6-node-b.corp", "fd00:1::11")]
+        endpoint = "direct.corp.local:49983"
+        forbidden = ["v6-node-a.corp", "v6-node-b.corp", "fd00:1::10", "fd00:1::11",
+                     "direct.corp.local", endpoint]
+        for section in ("5.2", "5.3", "5.5", "5.9"):
+            rep, _ = run(section, FakeCluster(nodes=nodes, direct_endpoint=endpoint),
+                         local_ips={"fd00:1::10", "127.0.0.1"})
+            self._assert_clean_markdown(rep.markdown(), forbidden, section)
+
+    def test_error_skip_note_and_custom_path_paths_anonymized(self):
+        nodes = [lc.Node("gz-gpu-01.internal", "10.9.8.7"),
+                 lc.Node("gz-gpu-02.internal", "10.9.8.8")]
+        custom_env = {
+            "CUBE_BENCH_CUBELET_LOG_DIR": "/secret/cubelet/logs",
+            "VMM_LOG": "/secret/vmm/vmm.log",
+            "CUBE_BENCH_RESIDUE_ROOTS": "/secret/cubelet/data",
+        }
+        forbidden = ["gz-gpu-01.internal", "gz-gpu-02.internal", "10.9.8.7", "10.9.8.8",
+                     "192.168.0.9", "10.0.0.5", "/secret/cubelet/logs",
+                     "/secret/vmm/vmm.log", "/secret/cubelet/data"]
+
+        # 5.9 unreachable direct guest port (exception contains endpoint IP:port)
+        rep, _ = run("5.9", FakeCluster(nodes=nodes, direct_fails=True),
+                     local_ips={"10.9.8.7", "127.0.0.1"})
+        self._assert_clean_markdown(rep.markdown(), forbidden, "5.9 direct_fails")
+        self.assertIn("192.168.0.9:49983", rep.to_json()["skipped_detail"])
+
+        # 5.7 volume_create failure (exception contains CubeAPI URL/IP)
+        rep, _ = run("5.7", FakeCluster(nodes=nodes, volume_create_fails=True),
+                     local_ips={"10.9.8.7", "127.0.0.1"})
+        self._assert_clean_markdown(rep.markdown(), forbidden, "5.7 volume_create_fails")
+        self.assertIn("10.0.0.5", rep.to_json()["skipped_detail"])
+
+        # 5.1 template_delete failure + unreadable probe log with custom dir
+        with redirect_stderr(io.StringIO()):
+            rep, _ = run("5.1", FakeCluster(nodes=nodes, tpl_delete_fails=True, probe_missing=True),
+                         env=custom_env, local_ips={"10.9.8.7", "127.0.0.1"})
+        self._assert_clean_markdown(rep.markdown(), forbidden, "5.1 delete+probe")
+
+        # 5.3 template_info failure (exception contains cubemastercli IP)
+        with redirect_stderr(io.StringIO()):
+            rep, _ = run("5.3", FakeCluster(nodes=nodes, template_info_fails=True),
+                         local_ips={"10.9.8.7", "127.0.0.1"})
+        self._assert_clean_markdown(rep.markdown(), forbidden, "5.3 template_info_fails")
+
+        # 5.4 unreadable custom VMM_LOG
+        rep, _ = run("5.4", FakeCluster(nodes=nodes, vmm_unreadable=True),
+                     env=custom_env, local_ips={"10.9.8.7", "127.0.0.1"})
+        self._assert_clean_markdown(rep.markdown(), forbidden, "5.4 vmm_unreadable")
+
+        # 5.6 custom residue roots and off-node note
+        rep, _ = run("5.6", FakeCluster(nodes=nodes),
+                     env=custom_env, local_ips={"10.9.8.7", "127.0.0.1"})
+        self._assert_clean_markdown(rep.markdown(), forbidden, "5.6 custom roots")
+        rep, _ = run("5.6", FakeCluster(nodes=nodes),
+                     env=dict(custom_env, CUBE_BENCH_NODE_A="10.9.8.8"),
+                     local_ips={"10.9.8.7", "127.0.0.1"})
+        self._assert_clean_markdown(rep.markdown(), forbidden, "5.6 off-node")
+
+        # main() uncaught collector error containing IP/URL must stay out of markdown
+        with tempfile.TemporaryDirectory() as d, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            md, raw = os.path.join(d, "o.md"), os.path.join(d, "o.json")
+            rc = lc.main(["--section", "5.1", "--md", md, "--json", raw],
+                         lambda: (_ for _ in ()).throw(RuntimeError("connect http://10.9.8.7:8089 failed")))
+            self.assertEqual(rc, 1)
+            self._assert_clean_markdown(Path(md).read_text(), forbidden, "main collector error")
+            self.assertIn("10.9.8.7:8089", json.loads(Path(raw).read_text())["skipped_detail"])
+
+    def test_third_local_node_and_single_node_cluster_labels(self):
+        nodes3 = [lc.Node("n1", "10.0.0.1"), lc.Node("n2", "10.0.0.2"), lc.Node("n3", "10.0.0.3")]
+        rep, _ = run("5.9", FakeCluster(nodes=nodes3),
+                     env={"CUBE_BENCH_NODE_A": "10.0.0.1", "CUBE_BENCH_NODE_B": "10.0.0.2"},
+                     local_ips={"10.0.0.3", "127.0.0.1"})
+        self.assertIn("Guest command latency on the local Cubelet node", rep.markdown())
+        self._assert_clean_markdown(rep.markdown(), ["n1", "n2", "n3", "10.0.0.3"], "5.9 3rd node")
+
+        single = [lc.Node("only-node", "10.0.0.1")]
+        for section in ("5.3", "5.5"):
+            rep, _ = run(section, FakeCluster(nodes=single), local_ips={"10.0.0.1", "127.0.0.1"})
+            self.assertIn("no node B (single-node cluster)", rep.markdown())
+            self._assert_clean_markdown(rep.markdown(), ["only-node", "10.0.0.1"], f"{section} single")
+
+
 class MainTests(unittest.TestCase):
     def test_main_writes_markdown_and_private_json(self):
         cluster = FakeCluster()
