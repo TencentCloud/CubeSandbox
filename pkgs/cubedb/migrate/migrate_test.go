@@ -70,6 +70,21 @@ func TestRun_Fresh(t *testing.T) {
 	assertHeadSchema(t, db)
 	assertSandboxSpecSupplementaryRoundTrip(ctx, t, db)
 	assertLegacyPauseSnapshotInsert(ctx, t, db)
+	assertLegacyReplicaInsert(ctx, t, db)
+}
+
+func assertLegacyReplicaInsert(ctx context.Context, t *testing.T, db *sql.DB) {
+	t.Helper()
+	if _, err := db.ExecContext(ctx, "INSERT INTO t_cube_template_replica (template_id,node_id) VALUES ('tpl-legacy-writer','node-a')"); err != nil {
+		t.Fatal(err)
+	}
+	var facts, mt string
+	if err := db.QueryRowContext(ctx, "SELECT origin_host_facts_json,origin_machine_type FROM t_cube_template_replica WHERE template_id='tpl-legacy-writer'").Scan(&facts, &mt); err != nil {
+		t.Fatal(err)
+	}
+	if facts != "" || mt != "" {
+		t.Fatalf("unexpected defaults for legacy writer: %q %q", facts, mt)
+	}
 }
 
 // assertLegacyPauseSnapshotInsert simulates an old CubeMaster replica during a
@@ -404,7 +419,8 @@ func assertHeadSchema(t *testing.T, db *sql.DB) {
 			},
 		},
 		{
-			table: "t_cube_template_replica",
+			table:   "t_cube_template_replica",
+			columns: []string{"origin_host_facts_json", "origin_machine_type"},
 			absent: []string{
 				"snapshot_path", "rootfs_vol", "memory_vol",
 				"rootfs_kind", "memory_kind", "rootfs_dev",
