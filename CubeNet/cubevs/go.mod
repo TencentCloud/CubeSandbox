@@ -6,8 +6,11 @@ require (
 	github.com/cilium/ebpf v0.17.3
 	github.com/florianl/go-tc v0.4.1
 	github.com/miekg/dns v1.1.62
+	github.com/tencentcloud/CubeSandbox/pkgs/globalegress v0.0.0
 	golang.org/x/sys v0.38.0
 )
+
+replace github.com/tencentcloud/CubeSandbox/pkgs/globalegress => ../../pkgs/globalegress
 
 require (
 	github.com/google/go-cmp v0.6.0 // indirect

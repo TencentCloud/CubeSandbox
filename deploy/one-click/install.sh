@@ -213,6 +213,7 @@ if [[ -f "${ENV_FILE}" ]]; then
     *) die "unsupported --mode: ${ONE_CLICK_MODE} (expected install|upgrade|auto)" ;;
   esac
 fi
+snapshot_one_click_dns_intent
 
 DEPLOY_ROLE="$(one_click_deploy_role)"
 # Capture the removed switch before the upgrade env merge can overwrite it with
@@ -2282,6 +2283,18 @@ fi
 # the swap would leave the node half-upgraded and everything else stopped.
 assert_safe_install_prefix "${INSTALL_PREFIX}"
 
+# Validate the migration input before swapping binaries or stopping services.
+legacy_root=""
+if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
+  legacy_root="${INSTALL_PREFIX}"
+fi
+CUBE_SANDBOX_DNS_SERVERS="$(configure_sandbox_dns "${legacy_root}" "${PKG_ROOT}")"
+log "sandbox DNS servers: ${CUBE_SANDBOX_DNS_SERVERS:-none}"
+if [[ -n "${legacy_root}" && ${#ONE_CLICK_DNS_ARGS[@]} -gt 0 ]]; then
+  warn "Existing global policies are not updated. Verify TCP/UDP 53 grants for both old and new DNS servers and rebuild affected memory snapshot templates."
+fi
+CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT="$(one_click_initial_allow_out "${DEPLOY_ROLE}" "${legacy_root}" "${PKG_ROOT}")"
+
 stop_existing_systemd_deployment
 stop_existing_legacy_deployment "${installed_role}"
 
@@ -2531,6 +2544,7 @@ elif [[ -n "${ONE_CLICK_CONTROL_PLANE_IP:-}" ]]; then
 elif [[ -n "${ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR" "${ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR%%:*}:3010"
 fi
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_DNS_SERVERS" "${CUBE_SANDBOX_DNS_SERVERS}"
 if [[ -n "${CUBE_SANDBOX_NETWORK_CIDR:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_NETWORK_CIDR" "${CUBE_SANDBOX_NETWORK_CIDR}"
   if [[ -n "${CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK:-}" ]]; then
@@ -2665,6 +2679,11 @@ remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_OVERLAY_PLUGIN_PATH"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_BLOCK_SIZE" "${CUBE_CUBESTOR_BLOCK_SIZE}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_COMPRESS" "${CUBE_CUBESTOR_COMPRESS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO" "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"
+if [[ "${DEPLOY_ROLE}" == control ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED" "${CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED:-false}"
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT" "${CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT:-}"
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT" "${CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT}"
+fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_S3_BUCKET" "${CUBE_OPS_S3_BUCKET:-cube-ops}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_ARTIFACT_STORE_BACKEND" "${CUBE_ARTIFACT_STORE_BACKEND:-s3}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_STORE_BACKEND" "${CUBE_OPS_STORE_BACKEND:-s3}"

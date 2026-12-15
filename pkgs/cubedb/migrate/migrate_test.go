@@ -460,6 +460,11 @@ func assertHeadSchema(t *testing.T, db *sql.DB) {
 			},
 		},
 		{
+			table:   "t_cube_cluster_global_egress_policy",
+			columns: []string{"scope", "revision", "spec_json", "updated_by"},
+			indexes: []string{"uniq_global_egress_scope"},
+		},
+		{
 			table:   "t_cube_snapshot_runtime_ref",
 			columns: []string{"snapshot_id", "binding_type", "sandbox_gen"},
 		},

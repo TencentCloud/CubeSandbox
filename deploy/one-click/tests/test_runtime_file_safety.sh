@@ -1529,4 +1529,87 @@ test_ops_default_paused_ratio_wiring() {
 
 test_ops_default_paused_ratio_wiring
 
+test_ops_global_egress_wiring() {
+  local install_sh="${ONE_CLICK_DIR}/install.sh"
+  local start_sh="${ONE_CLICK_DIR}/scripts/systemd/cubeops-start.sh"
+  local env_example="${ONE_CLICK_DIR}/env.example"
+  assert_contains "${env_example}" "CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false"
+  assert_contains "${env_example}" "CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT="
+  assert_contains "${env_example}" "# CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT="
+  assert_contains "${env_example}" "# CUBE_SANDBOX_DNS_SERVERS="
+  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_DNS_SERVERS" "${CUBE_SANDBOX_DNS_SERVERS}"'
+  local key
+  for key in DENY_OUT_ENABLED INITIAL_DENY_OUT INITIAL_ALLOW_OUT; do
+    assert_contains "${install_sh}" "upsert_env_kv \"\${RUNTIME_ENV_FILE}\" \"CUBE_OPS_GLOBAL_EGRESS_${key}\""
+    assert_contains "${start_sh}" "export CUBE_OPS_GLOBAL_EGRESS_${key}"
+  done
+}
+
+test_sandbox_dns_intent() (
+  local package="${TMP_DIR}/dns-package" old="${TMP_DIR}/dns-old" result
+  local config=Cubelet/dynamicconf/conf.yaml
+  mkdir -p "${package}/CubeOps/bin"
+  cat > "${package}/CubeOps/bin/cubeopscli" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ "$1 $2 $3" == "cluster global-egress configure-dns" ]]
+[[ "$4 $6" == "--defaults --legacy" ]]
+[[ "${8-}" != "--servers=" ]] || exit 1
+printf '%s|%s|%s' "$5" "$7" "${8-unset}"
+EOF
+  chmod +x "${package}/CubeOps/bin/cubeopscli"
+
+  unset CUBE_SANDBOX_DNS_SERVERS
+  snapshot_one_click_dns_intent
+  CUBE_SANDBOX_DNS_SERVERS=192.0.2.1 # old runtime env loaded by the upgrade merge
+  result="$(configure_sandbox_dns "${old}" "${package}")"
+  [[ "${result}" == "${package}/${config}|${old}/${config}|unset" ]] || fail "stale DNS override: ${result}"
+
+  CUBE_SANDBOX_DNS_SERVERS=10.0.0.1
+  snapshot_one_click_dns_intent
+  result="$(configure_sandbox_dns "" "${package}")"
+  [[ "${result}" == "${package}/${config}||--servers=10.0.0.1" ]] || fail "process DNS: ${result}"
+
+  printf 'CUBE_SANDBOX_DNS_SERVERS="10.0.0.2, 10.0.0.3"\n' > "${TMP_DIR}/dns.env"
+  load_env_file "${TMP_DIR}/dns.env"
+  snapshot_one_click_dns_intent
+  CUBE_SANDBOX_DNS_SERVERS=192.0.2.1
+  result="$(configure_sandbox_dns "${old}" "${package}")"
+  [[ "${result}" == "${package}/${config}|${old}/${config}|--servers=10.0.0.2, 10.0.0.3" ]] || fail "dotenv DNS: ${result}"
+
+  CUBE_SANDBOX_DNS_SERVERS=""
+  snapshot_one_click_dns_intent
+  if configure_sandbox_dns "" "${package}"; then
+    fail "explicit empty DNS override was ignored"
+  fi
+)
+
+test_ops_global_egress_bootstrap() {
+  local old="${TMP_DIR}/old" package="${TMP_DIR}/package" backup result
+  local config=Cubelet/dynamicconf/conf.yaml
+  local CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT=""
+  mkdir -p "${old}/Cubelet/dynamicconf" "${package}/CubeOps/bin"
+  printf 'common:\n  operator_allow_out: [10.1.0.0/16]\n' > "${old}/${config}"
+  cat > "${package}/CubeOps/bin/cubeopscli" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ "$1 $2 $3" == "cluster global-egress initial-allow-out" ]]
+[[ "$4 $6 $8" == "--defaults --legacy --allow" ]]
+printf '%s|%s|%s' "$5" "$7" "$9"
+EOF
+  chmod +x "${package}/CubeOps/bin/cubeopscli"
+  result="$(one_click_initial_allow_out control "" "${package}")"
+  [[ "${result}" == "${package}/${config}||" ]] || fail "fresh DNS: ${result}"
+  CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT="10.2.2.2/32"
+  result="$(one_click_initial_allow_out control "${old}" "${package}")"
+  [[ "${result}" == "${package}/${config}|${old}/${config}|10.2.2.2/32" ]] || fail "upgrade inputs: ${result}"
+  backup="$(backup_before_upgrade "${old}")"
+  assert_contains "${backup}/${config}" "10.1.0.0/16"
+  [[ -z "$(one_click_initial_allow_out compute "${old}" "${package}")" ]] || fail "compute published local rules"
+}
+
+test_ops_global_egress_wiring
+test_sandbox_dns_intent
+test_ops_global_egress_bootstrap
+
 echo "runtime file safety tests OK"

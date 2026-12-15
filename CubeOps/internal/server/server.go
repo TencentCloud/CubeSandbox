@@ -90,6 +90,9 @@ func (s *Server) Start() error {
 	if err := nodeSvc.BootstrapClusterPausedRatio(nodeCtx, s.cfg.DefaultPausedReleaseRatio); err != nil {
 		return fmt.Errorf("bootstrap cluster paused release ratio: %w", err)
 	}
+	if err := nodeSvc.BootstrapClusterGlobalEgressPolicy(nodeCtx, s.cfg.GlobalEgress); err != nil {
+		return fmt.Errorf("bootstrap cluster global egress policy: %w", err)
+	}
 	s.nodeSvc = nodeSvc
 
 	engine := s.buildRouter()
@@ -168,6 +171,7 @@ func (s *Server) buildRouter() *gin.Engine {
 	internalH := nmhandler.NewInternalHandler(s.nodeSvc)
 	agentH := nmhandler.NewAgentHandler(s.nodeSvc)
 	quotaH := nmhandler.NewQuotaHandler(s.nodeSvc)
+	globalEgressH := nmhandler.NewGlobalEgressHandler(s.nodeSvc)
 	opsAgentH := nmhandler.NewOpsAgentHandler(s.nodeSvc)
 
 	// Public (no auth) routes — login + refresh.
@@ -185,6 +189,7 @@ func (s *Server) buildRouter() *gin.Engine {
 	storeH.Register(authed)
 	agenthubH.Register(authed)
 	quotaH.Register(authed)
+	globalEgressH.Register(authed)
 
 	warehouseH := handler.NewWarehouseHandler(s.store, s.blobs, s.importer, s.nodeSvc, s.cfg.Warehouse.PresignTTL, s.cfg.Warehouse.UploadMaxBytes)
 	if a, ok := s.blobs.(*warehouse.Adapter); ok && a.Signer() != nil {
@@ -194,7 +199,9 @@ func (s *Server) buildRouter() *gin.Engine {
 
 	// Internal routes — no auth. These endpoints must not be exposed through
 	// nginx or a public Bind address. Callers: CubeMaster, cubeopscli.
-	internalH.Register(r.Group("/internal/v1"))
+	internalGroup := r.Group("/internal/v1")
+	internalH.Register(internalGroup)
+	globalEgressH.Register(internalGroup)
 
 	// Internal routes — no auth. These endpoints must not be exposed through
 	// nginx or a public Bind address. Callers: Cubelet (register + heartbeat).

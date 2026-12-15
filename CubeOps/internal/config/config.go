@@ -97,6 +97,17 @@ type Config struct {
 	// bootstrap and leaves nodes unmanaged at 0; use cubeopscli cluster
 	// quota-defaults set 0 to persist an explicit 0 sentinel in DB).
 	DefaultPausedReleaseRatio *float64 `yaml:"default_paused_release_ratio"`
+
+	GlobalEgress GlobalEgressConfig `yaml:"global_egress"`
+}
+
+// GlobalEgressConfig seeds the policy only when the database has no row.
+// Keep CSV inputs intact until bootstrap so existing clusters ignore them.
+type GlobalEgressConfig struct {
+	DenyOutEnabled        bool   `yaml:"deny_out_enabled"`
+	InitialDenyOut        string `yaml:"initial_deny_out"`
+	InitialAllowOut       string `yaml:"initial_allow_out"`
+	InitialAllowFollowDNS bool   `yaml:"initial_allow_follow_dns"`
 }
 
 // OpsAgentConfig configures the CubeOps → ops-agent push channel;
@@ -660,6 +671,24 @@ func overrideFromEnv(cfg *Config) error {
 			}
 			cfg.DefaultPausedReleaseRatio = &v
 		}
+	}
+	for key, dst := range map[string]*bool{
+		"CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED":         &cfg.GlobalEgress.DenyOutEnabled,
+		"CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS": &cfg.GlobalEgress.InitialAllowFollowDNS,
+	} {
+		if v := os.Getenv(key); v != "" {
+			p := parseEnvBool(v)
+			if p == nil {
+				return fmt.Errorf("%s must be a boolean, got %q", key, v)
+			}
+			*dst = *p
+		}
+	}
+	if v, ok := os.LookupEnv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT"); ok {
+		cfg.GlobalEgress.InitialDenyOut = v
+	}
+	if v, ok := os.LookupEnv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT"); ok {
+		cfg.GlobalEgress.InitialAllowOut = v
 	}
 	overrideStoreFromEnv(&cfg.Store)
 	return nil

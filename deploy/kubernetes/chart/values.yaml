@@ -818,9 +818,6 @@ nodeRollout:
       limits: {cpu: 200m, memory: 256Mi}
 
 cubeNode:
-  # Operator-owned IPv4 CIDRs, all ports. Empty preserves existing policy.
-  # Restart Cubelet after changes; sandbox callers cannot modify this list.
-  operatorAllowOut: []
   enabled: true
   podAnnotations:
     # kubectl exec/logs without -c should enter the node-local Cubelet runtime.
@@ -876,6 +873,16 @@ cubeNode:
     # integer in 1280..65535 to pin it, or 0 to keep the packaged Cubelet
     # config.toml value.
     mtu: "auto"
+    # CubeOps seeds the policy only when the database has no record.
+    # Manage an existing policy with `cubeopscli cluster global-egress set`.
+    globalEgressPolicy:
+      denyEnabled: false
+      # null: 14 built-in special-use IPv4 CIDRs; []: no initial deny rules.
+      # A non-empty list replaces the built-in CIDRs.
+      initialDenyOut: null
+      # Additional grants for ALL sandboxes, merged with platform DNS and
+      # migrated operator CIDRs. Examples: "10.0.0.123:123:udp", "10.0.0.80:443:tcp".
+      initialAllowOut: []
 
   dns:
     clusterDomain: cluster.local

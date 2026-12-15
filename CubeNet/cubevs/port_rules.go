@@ -45,9 +45,9 @@ import (
 // NET_POLICY_FLAG_PORT_RULE in src/cubevs.h.
 const netPolicyFlagPortRule = 1 << 2
 
-// maxPortRulesPerHost bounds the port rules one target can carry, the same
-// limit an L7 host has for its (port, scheme) tuples.
-const maxPortRulesPerHost = maxL7PortsPerHost
+// Only DNS-learned targets need a per-domain limit. Static IP port rules
+// count directly against the allow_out_v3 map budget.
+const maxPortRulesPerDomain = maxL7PortsPerHost
 
 // portRule is one (port, protocol) a port-scoped target allows. port is host
 // order and 0 for ICMP.
@@ -212,10 +212,10 @@ func buildPortRulePlan(targets []portTarget) ([]allowOutPortEntry, []dnsPortRule
 			continue
 		}
 		seen[host][t.rule] = struct{}{}
-		if len(seen[host]) > maxPortRulesPerHost {
-			return nil, nil, fmt.Errorf("allow_out host %s has more than %d port rules", host, maxPortRulesPerHost) //nolint:err113
-		}
 		if t.domain != "" {
+			if len(seen[host]) > maxPortRulesPerDomain {
+				return nil, nil, fmt.Errorf("allow_out host %s has more than %d port rules", host, maxPortRulesPerDomain) //nolint:err113
+			}
 			idx, ok := domainIndex[t.domain]
 			if !ok {
 				idx = len(domainRules)

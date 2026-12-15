@@ -161,6 +161,7 @@ func (svc *NodeService) RegisterNode(ctx context.Context, req *model.RegisterNod
 		// Use the persisted value so the response matches the DB, preserving the previous ratio for nil or non-reporting cubelets.
 		PausedReleaseRatio:  reg.PausedReleaseRatio,
 		HostFacts:           cloneHostFacts(mergedFacts),
+		GlobalEgress:        cloneGlobalEgressReport(req.GlobalEgress),
 		HeartbeatTime:       now,
 		HeartbeatReceivedAt: now,
 	}
@@ -274,6 +275,9 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 
 	if req.Quota != nil && !req.Quota.IsZero() {
 		svc.applyHeartbeatQuota(ctx, nodeID, req.Quota, snap)
+	}
+	if !req.GlobalEgress.IsZero() {
+		snap.GlobalEgress = cloneGlobalEgressReport(req.GlobalEgress)
 	}
 
 	svc.persistVersions(ctx, nodeID, req.Versions, req.InventoryIncomplete, snap)
