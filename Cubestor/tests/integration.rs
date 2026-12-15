@@ -1063,11 +1063,11 @@ fn test_priority_type_reclaim_and_prepare() {
 
     let (rc, _, err) = create("source", &["--type", "snapshot"]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.local.join("source")).priority, 1);
+    assert_eq!(image_header(&env.local.join("source")).priority, 10);
     assert_eq!(image_header(&env.shared.join("source")).priority, 0);
     let (rc, _, err) = sync("source");
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.shared.join("source")).priority, 1);
+    assert_eq!(image_header(&env.shared.join("source")).priority, 10);
 
     let (rc, _, err) = run_cli(&[
         "clone",
@@ -1081,11 +1081,11 @@ fn test_priority_type_reclaim_and_prepare() {
         "clonevol",
     ]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.local.join("clonevol")).priority, 3);
-    assert_eq!(image_header(&env.shared.join("clonevol")).priority, 1);
+    assert_eq!(image_header(&env.local.join("clonevol")).priority, 30);
+    assert_eq!(image_header(&env.shared.join("clonevol")).priority, 10);
     let (rc, _, err) = sync("clonevol");
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.shared.join("clonevol")).priority, 3);
+    assert_eq!(image_header(&env.shared.join("clonevol")).priority, 30);
 
     let raw = env.root.join("raw.img");
     fs::write(&raw, vec![7u8; 4096]).unwrap();
@@ -1103,8 +1103,8 @@ fn test_priority_type_reclaim_and_prepare() {
         "checkpoint",
     ]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.local.join("imported")).priority, 2);
-    assert_eq!(image_header(&env.shared.join("imported")).priority, 2);
+    assert_eq!(image_header(&env.local.join("imported")).priority, 20);
+    assert_eq!(image_header(&env.shared.join("imported")).priority, 20);
     fs::remove_file(env.local.join("imported")).unwrap();
     let (rc, _, err) = run_cli(&[
         "prepare",
@@ -1116,7 +1116,7 @@ fn test_priority_type_reclaim_and_prepare() {
         "imported",
     ]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.local.join("imported")).priority, 2);
+    assert_eq!(image_header(&env.local.join("imported")).priority, 20);
 
     let (rc, _, err) = create("badvol", &["--priority", "1", "--type", "template"]);
     assert_ne!(rc, 0);
@@ -1193,7 +1193,7 @@ fn test_priority_type_reclaim_and_prepare() {
         "source",
     ]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.local.join("source")).priority, 1);
+    assert_eq!(image_header(&env.local.join("source")).priority, 10);
 }
 
 #[test]
@@ -1346,7 +1346,7 @@ fn test_local_backend_priority_and_reclaim_rejected() {
         "--config", cfg, "create", "--name", "filevol", "--size", "4096", "--type", "template",
     ]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&dir.join("filevol")).priority, 3);
+    assert_eq!(image_header(&dir.join("filevol")).priority, 30);
     let (rc, _, err) = run_cli(&[
         "--config",
         cfg,

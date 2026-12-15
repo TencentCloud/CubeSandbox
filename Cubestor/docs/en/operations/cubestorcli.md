@@ -40,7 +40,7 @@ Creates a volume according to the active backend. `overlay` creates both the sha
 | `--dir` / `--shared-dir` | configured shared or local dir | Shared directory (overlay) or volume directory (local) |
 | `--local-dir` | configured local dir | Overlay only |
 | `--priority` | 0 | Stored in the header; higher values are reclaimed later |
-| `--type` | unset | `temporary`, `snapshot`, `checkpoint`, `template`, `image` (priority 0–4). Mutually exclusive with `--priority` |
+| `--type` | unset | `temporary`, `snapshot`, `checkpoint`, `template`, `image` (priority 0 / 10 / 20 / 30 / 40). Mutually exclusive with `--priority` |
 | `--block-size` | 4096 | Power of two, 512 B to 1 MiB |
 | `--journal-size` | 0 | Overlay only. Reserves journal space and sets the journal flag (journal itself is not implemented) |
 | `--verify` | false | Reserves per-chunk CRC32C table and sets `DATA_VERIFY` |

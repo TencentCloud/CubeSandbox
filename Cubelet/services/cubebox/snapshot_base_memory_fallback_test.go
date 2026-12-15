@@ -494,7 +494,7 @@ func TestPrepareCommitAndPauseFallbackUseSparseFullAcrossBackends(t *testing.T) 
 	}
 }
 
-func TestPrepareMemoryArtifactCubestorPriorities(t *testing.T) {
+func TestPrepareMemoryArtifactCubestorVolumeTypes(t *testing.T) {
 	t.Run("create_paths", func(t *testing.T) {
 		installCommitMemoryTestHooks(t)
 		cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-cubestor-create"}}
@@ -512,23 +512,23 @@ func TestPrepareMemoryArtifactCubestorPriorities(t *testing.T) {
 			return nil, nil
 		}
 
-		var prioritiesSeen []uint32
+		var volumeTypesSeen []string
 		createMemoryVolumeFor = func(gotCtx context.Context, gotBackend, id string, _ uint64) (*storage.CowSnapshotObject, error) {
 			assert.Equal(t, cow.BackendCubestor, gotBackend)
-			priority, ok := storage.CubestorPriorityFromContext(gotCtx)
-			require.True(t, ok, "expected cubestor priority in context for %s", id)
-			prioritiesSeen = append(prioritiesSeen, priority)
+			volumeType, ok := storage.CubestorVolumeTypeFromContext(gotCtx)
+			require.True(t, ok, "expected cubestor volume type in context for %s", id)
+			volumeTypesSeen = append(volumeTypesSeen, volumeType)
 			return &storage.CowSnapshotObject{Name: "empty-" + id, Kind: storage.CowKindVolume}, nil
 		}
 
 		_, _, err := prepareCommitMemoryArtifact(
-			storage.WithCubestorPriority(context.Background(), storage.CubestorPriorityUserSnapshot),
+			storage.WithCubestorVolumeType(context.Background(), storage.CubestorVolumeTypeSnapshot),
 			log.G(context.Background()), cb, "snap-commit", 4096, cow.BackendCubestor,
 		)
 		require.NoError(t, err)
 
 		_, _, err = prepareCommitMemoryArtifact(
-			storage.WithCubestorPriority(context.Background(), storage.CubestorPriorityTemplate),
+			storage.WithCubestorVolumeType(context.Background(), storage.CubestorVolumeTypeTemplate),
 			log.G(context.Background()), cb, "tpl-commit", 4096, cow.BackendCubestor,
 		)
 		require.NoError(t, err)
@@ -543,12 +543,12 @@ func TestPrepareMemoryArtifactCubestorPriorities(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		assert.Equal(t, []uint32{
-			storage.CubestorPriorityUserSnapshot,
-			storage.CubestorPriorityTemplate,
-			storage.CubestorPriorityPauseSnapshot,
-			storage.CubestorPriorityTemplate,
-		}, prioritiesSeen)
+		assert.Equal(t, []string{
+			storage.CubestorVolumeTypeSnapshot,
+			storage.CubestorVolumeTypeTemplate,
+			storage.CubestorVolumeTypeCheckpoint,
+			storage.CubestorVolumeTypeTemplate,
+		}, volumeTypesSeen)
 	})
 
 	t.Run("incremental_clone_paths", func(t *testing.T) {
@@ -567,23 +567,23 @@ func TestPrepareMemoryArtifactCubestorPriorities(t *testing.T) {
 			return nil, nil
 		}
 
-		var prioritiesSeen []uint32
+		var volumeTypesSeen []string
 		commitMemoryFromBaseFor = func(gotCtx context.Context, gotBackend string, _ *storage.CowSnapshotObject, id string, _ uint64) (*storage.CowSnapshotObject, error) {
 			assert.Equal(t, cow.BackendCubestor, gotBackend)
-			priority, ok := storage.CubestorPriorityFromContext(gotCtx)
-			require.True(t, ok, "expected cubestor priority in context for %s", id)
-			prioritiesSeen = append(prioritiesSeen, priority)
+			volumeType, ok := storage.CubestorVolumeTypeFromContext(gotCtx)
+			require.True(t, ok, "expected cubestor volume type in context for %s", id)
+			volumeTypesSeen = append(volumeTypesSeen, volumeType)
 			return &storage.CowSnapshotObject{Name: "cloned-" + id, Kind: storage.CowKindSnapshot}, nil
 		}
 
 		_, _, err := prepareCommitMemoryArtifact(
-			storage.WithCubestorPriority(context.Background(), storage.CubestorPriorityUserSnapshot),
+			storage.WithCubestorVolumeType(context.Background(), storage.CubestorVolumeTypeSnapshot),
 			log.G(context.Background()), cb, "snap-commit-inc", 4096, cow.BackendCubestor,
 		)
 		require.NoError(t, err)
 
 		_, _, err = prepareCommitMemoryArtifact(
-			storage.WithCubestorPriority(context.Background(), storage.CubestorPriorityTemplate),
+			storage.WithCubestorVolumeType(context.Background(), storage.CubestorVolumeTypeTemplate),
 			log.G(context.Background()), cb, "tpl-commit-inc", 4096, cow.BackendCubestor,
 		)
 		require.NoError(t, err)
@@ -593,25 +593,25 @@ func TestPrepareMemoryArtifactCubestorPriorities(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		assert.Equal(t, []uint32{
-			storage.CubestorPriorityUserSnapshot,
-			storage.CubestorPriorityTemplate,
-			storage.CubestorPriorityPauseSnapshot,
-		}, prioritiesSeen)
+		assert.Equal(t, []string{
+			storage.CubestorVolumeTypeSnapshot,
+			storage.CubestorVolumeTypeTemplate,
+			storage.CubestorVolumeTypeCheckpoint,
+		}, volumeTypesSeen)
 	})
 }
 
-func TestCommitCubestorPriority(t *testing.T) {
+func TestCommitCubestorVolumeType(t *testing.T) {
 	cases := []struct {
 		templateID string
-		want       uint32
+		want       string
 	}{
-		{"tpl-abc", storage.CubestorPriorityTemplate},
-		{"  tpl-trimmed  ", storage.CubestorPriorityTemplate},
-		{"snap-123", storage.CubestorPriorityUserSnapshot},
-		{"", storage.CubestorPriorityUserSnapshot},
+		{"tpl-abc", storage.CubestorVolumeTypeTemplate},
+		{"  tpl-trimmed  ", storage.CubestorVolumeTypeTemplate},
+		{"snap-123", storage.CubestorVolumeTypeSnapshot},
+		{"", storage.CubestorVolumeTypeSnapshot},
 	}
 	for _, tc := range cases {
-		assert.Equal(t, tc.want, commitCubestorPriority(tc.templateID), "templateID=%q", tc.templateID)
+		assert.Equal(t, tc.want, commitCubestorVolumeType(tc.templateID), "templateID=%q", tc.templateID)
 	}
 }
