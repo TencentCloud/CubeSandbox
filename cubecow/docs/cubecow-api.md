@@ -25,7 +25,7 @@ cubecow exposes only two kinds of objects to callers: **Volume** and **Snapshot*
 - Every Snapshot also has a `name` (sharing the same namespace with Volumes; duplicate names are not allowed).
 - Every Snapshot carries an `origin_volume` field recording which Volume it was taken from.
 - **Snapshots are flat (flatten semantics):** even when the caller asks to "take a snapshot of a snapshot", cubecow internally flattens the request into "another snapshot taken from the same original Volume"; `origin_volume` always points to the initial Volume, never to another Snapshot.
-- Snapshots are **read-only**—`write` on a Snapshot is not allowed. If the caller needs a writable copy, use the cross-node `import_lvol` path (the current API layer does not directly expose an in-node "derive Volume from Snapshot" primitive).
+- Snapshots are **read-only**—`write` on a Snapshot is not allowed. If the caller needs a writable copy, use `create_volume_from_snapshot` to derive an independent writable Volume.
 - A Snapshot can be deleted independently without affecting its source Volume. Conversely, whether deleting a Volume that still has snapshot references is allowed is decided by the backend implementation.
 - A Snapshot has an "activated" state: when activated, `device_path` is non-empty and it can be read by callers; when not activated, only the metadata exists and `device_path` is empty. Callers toggle the state on demand via `activate_volume` / `deactivate_volume`.
 
@@ -38,7 +38,7 @@ cubecow exposes only two kinds of objects to callers: **Volume** and **Snapshot*
 
 | State | Meaning | Entry / Exit |
 |---|---|---|
-| Non-existent | The namespace has no such name | Enter via `create_volume` / `create_snapshot_from_volume` / `import_lvol`; leave via `delete_volume` / `delete_snapshot` |
+| Non-existent | The namespace has no such name | Enter via `create_volume` / `create_snapshot_from_volume` / `create_volume_from_snapshot`; leave via `delete_volume` / `delete_snapshot` |
 | Activated | Metadata exists + `device_path` is non-empty and IO-ready | Reached directly from "non-existent" via `create_volume`; reached from "not activated" via `activate_volume` |
 | Not activated | Metadata exists + `device_path` is empty | Reached from "activated" via `deactivate_volume`; entered on Snapshot creation when `activate=false` |
 
@@ -72,11 +72,6 @@ Invariants:
 | `device_path` | string | Host block device path; empty string when not activated |
 | `origin_volume` | string | Always points to the initial Volume after flatten |
 | `created_at` | string | RFC3339 timestamp |
-| `export_uuid` | string | UUID after cross-node export; empty when not exported or the backend does not support export |
-| `export_status` | string | Enum values: `""` / `"NONE"` / `"INPROGRESS"` / `"DONE"`; always empty when not exported or the backend does not support export |
-| `deletable` | nullable boolean | Whether an exported snapshot can be safely deleted; empty when not exported or not applicable |
-
-Note: `export_uuid` / `export_status` / `deletable` are meaningful only for Snapshots; Volumes do not have these three fields (`export_snapshot` only accepts a Snapshot as input).
 
 ### 2.3 VolumeBlockInfo fields
 
@@ -98,10 +93,10 @@ Every API is invoked by the caller in the form "pass in a `name` plus parameters
 | `create_volume` | `name`, `size_bytes` | Newly created Volume | Creates and immediately activates a Volume. `size_bytes` is the logical upper bound; the backend may round it up to its own minimum allocation unit. A name conflict returns `AlreadyExists`. The returned Volume's `device_path` is guaranteed to be non-empty. |
 | `delete_volume` | `name` | None | Deletes a Volume. If it is currently activated, the device is torn down automatically first. If the Volume still has snapshot references, some backends reject with `PreconditionFailed`. Returns success for a non-existent name (idempotent). |
 | `resize_volume` | `name`, `new_size_bytes` | `(old_size, new_size)` | Grow only. `new < old` returns `InvalidArg`; `new == old` is a no-op and returns directly. Calling on a Snapshot returns `PreconditionFailed`. |
-| `get_volume_info` | `name` | Volume or Snapshot object | Queries the metadata of a Volume or a Snapshot (same method, disambiguated by `name`; returns the appropriate field set depending on the actual object kind). When `name` refers to a previously exported Snapshot and the backend supports cross-node export, `export_status` / `deletable` are refreshed in-line once; on refresh failure they degrade to empty and the method itself still succeeds. |
-| `get_object_info` | `name` | Volume-shaped path and size metadata | Lightweight lookup for data-path callers. Backends may omit management-only work such as counting snapshots or refreshing remote export status. |
+| `get_volume_info` | `name` | Volume or Snapshot object | Queries the metadata of a Volume or a Snapshot (same method, disambiguated by `name`; returns the appropriate field set depending on the actual object kind). |
+| `get_object_info` | `name` | Volume-shaped path and size metadata | Lightweight lookup for data-path callers. Backends may omit management-only work such as counting snapshots. |
 | `get_volume_block_info` | `name` | VolumeBlockInfo | Returns `num_blocks` and `block_size`. |
-| `list_volumes` | `page_size`, `page_token` (empty on first call) | List of Volumes + next-page token + total count | Paginates all Volumes (Snapshots not included). An empty next-page token indicates the last page. **Does not refresh** exported fields. |
+| `list_volumes` | `page_size`, `page_token` (empty on first call) | List of Volumes + next-page token + total count | Paginates all Volumes (Snapshots not included). An empty next-page token indicates the last page. |
 
 ### 3.2 Snapshot operations
 
@@ -118,16 +113,7 @@ Every API is invoked by the caller in the form "pass in a `name` plus parameters
 | `activate_volume` | `name` | Volume object | Activates the block device node of a Volume or Snapshot. Idempotent: repeated calls return the same `device_path`. The returned object's `device_path` is guaranteed to be non-empty. |
 | `deactivate_volume` | `name` | None | Tears down the block device node while preserving the metadata. Idempotent: returns success even for a name that is not currently activated. |
 
-### 3.4 Cross-node export / import (optional capability)
-
-Cross-node export / import is an optional capability that each backend decides whether to implement; backends that do not support it uniformly return `PreconditionFailed`.
-
-| Method | Inputs | Output | Semantics |
-|---|---|---|---|
-| `export_snapshot` | `snapshot_name` | `export_uuid` string | Publishes a Snapshot as a cross-node recoverable object and returns an opaque `export_uuid`. Exporting the same Snapshot repeatedly returns the same UUID. Publishing is generally asynchronous; upload progress can be observed via a follow-up `get_volume_info` looking at `export_status`. |
-| `import_lvol` | `lvol_name`, `export_uuid` | Newly created Volume | Materializes a new **writable Volume** (not a snapshot) on the local node from a given `export_uuid`; `lvol_name` is the name of the new local volume. The returned Volume is immediately usable and its `device_path` is non-empty. |
-
-### 3.5 Node-level operations
+### 3.4 Node-level operations
 
 | Method | Inputs | Output | Semantics |
 |---|---|---|---|
@@ -158,7 +144,6 @@ Idempotency summary:
 | `activate_volume` | Repeated calls return the same `device_path` |
 | `deactivate_volume` | Returns success for a name that is not activated |
 | `resize_volume` (equal size) | `new == old` is a no-op and returns directly |
-| `export_snapshot` | Repeated calls on the same Snapshot return the same `export_uuid` |
 
 ---
 
@@ -194,7 +179,7 @@ For C ABI calls that "return an object or a list", the output is uniformly a JSO
 
 - **Single object output** (`get_volume_info`): a JSON object; when `name` refers to a Volume the fields correspond to §2.1, when it refers to a Snapshot the fields correspond to §2.2.
 - **Volume list output** (`list_volumes`): a JSON array whose elements correspond to §2.1.
-- **Snapshot list output** (`list_snapshots`): a JSON array whose elements only contain `name` / `size_bytes` / `device_path` / `origin_volume` / `created_at` and **do not include** the exported-series fields (call `get_volume_info` on the specific name to obtain the full field set).
+- **Snapshot list output** (`list_snapshots`): a JSON array whose elements contain `name` / `size_bytes` / `device_path` / `origin_volume` / `created_at`.
 - **Metrics output**: a JSON object whose keys are metric names and whose values are 64-bit unsigned integer counters.
 
 ### 5.4 Pagination

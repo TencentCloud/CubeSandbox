@@ -129,4 +129,4 @@ Set `CUBE_S3_ADDRESSING_STYLE=virtual` alongside the existing `CUBE_S3_*`
 connection settings in **both** CubeMaster and CubeTemplateCenter when their
 template artifacts use the same kind of endpoint. These settings control
 the shared blobstore for component packages and template artifacts; the S3
-Volume plugin and S3lvol/SPDK storage have separate configurations.
+Volume plugin storage has its own configuration.

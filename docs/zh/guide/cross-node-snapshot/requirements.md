@@ -202,3 +202,25 @@ curl -H "X-API-Key: <api-key>" \
   "pauseRemoteStatus": "ready"
 }
 ```
+
+::: details 从 v0.9.x 升级（CubeS3lvol 已移除）
+
+v1.0.0 已移除旧版 `CubeS3lvol` 后端（`backend=s3`）。原有 `s3` 模板、快照与暂停沙箱无法恢复，也不支持原地迁移，请删除后改用 `cubestor` 或 `jfs`（单机场景使用默认 `xfs`）重新创建。
+
+如果升级时因检测到旧版 `s3` 服务、文件或数据库记录而被拦截，请按部署方式显式确认后再继续：
+
+- **一键部署**：在交互终端输入 `yes` 确认，或通过环境变量 `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1` 放行（`ONE_CLICK_ASSUME_YES=1` 不会跳过此确认）。
+- **Helm**：重新执行升级并传入 `--set migration.s3lvolRemovalAck=true`（同时允许 CubeMaster 带着已确认的历史 `s3` 记录启动）。
+- **独立启动 CubeMaster**：设置环境变量 `CUBE_CONFIRM_S3LVOL_REMOVAL=1`。
+
+确认升级后，旧服务与日志轮转配置会自动清理；本地数据文件和专用对象存储桶会保留，确认不再需要后可手动删除以回收空间：
+
+```bash
+sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
+sudo rm -rf /data/cubelet/storage/s3
+# 删除专用对象存储桶（按实际工具二选一）：
+mc rb --force <ALIAS>/cube-s3lvol
+aws s3 rb s3://cube-s3lvol --force
+```
+
+:::

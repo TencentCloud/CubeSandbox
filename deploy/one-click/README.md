@@ -215,7 +215,7 @@ clears a previous setting. Omitted keys retain their previous runtime value.
 An empty `CUBE_OPS_S3_ADDRESSING_STYLE` inherits the shared style.
 The existing upgrade merge requires `python3`. The warehouse keeps its separate
 `cube-ops` bucket. The addressing style does not configure the S3 volume
-plugin or S3lvol. Their connection settings still come from `CUBE_S3_*`.
+plugin. Its connection settings still come from `CUBE_S3_*`.
 
 ### OpenTelemetry tracing (optional)
 
@@ -363,90 +363,21 @@ Upgrades from v0.8 keep Cubestor disabled. To enable it afterward, run on the co
 sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
 
-### CubeS3lvol stop/upgrade semantics
+<details>
+<summary>Upgrading from v0.9.x with the removed CubeS3lvol backend</summary>
 
-> **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**
-> CubeS3lvol (`ONE_CLICK_ENABLE_S3LVOL=1`, `backend=s3`) is deprecated. Use
-> JuiceFS (`ONE_CLICK_ENABLE_JFS=1`, `backend=jfs`) for cross-node snapshots and
-> pause/resume. S3 Volume plugins and S3 artifact storage are unaffected.
+`CubeS3lvol` (`ONE_CLICK_ENABLE_S3LVOL=1`, `backend=s3`) was removed in v1.0.0. Existing `s3` templates, snapshots, and paused sandboxes cannot be restored or migrated in place — delete them and recreate on `cubestor` (`ONE_CLICK_ENABLE_CUBESTOR=1`) or `jfs` (`ONE_CLICK_ENABLE_JFS=1`).
 
-CubeS3lvol (s3lvol) is a `Wants=` member of the `cube-sandbox-*` role target. It
-is deliberately **not** `PartOf=` it (see the unit): stopping a role target does
-not stop s3lvol, because a stop here is a full teardown and an upgrade must not
-inherit one.
+If an upgrade stops because old `s3` services, files, or database records are still present, confirm interactively by typing `yes` or re-run with `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`. The installer removes the old service and logrotate rule automatically; remove the leftover data files and bucket manually once you no longer need them:
 
-- **Stopping** (`down.sh`): `down.sh` stops the role target and then stops
-  s3lvol explicitly. That goes through `cube-s3lvol-stop.sh`'s **conditional
-  unload** — when the target process is alive it runs the full `rcow_stop.sh`
-  (disconnect initiators -> flush/unload lvstore -> stop the target); when the
-  target has already crashed it only clears target-side residue and **never
-  disconnects the NVMf initiators**. `down.sh` only stops services, it does
-  **not delete any data** (`/data/cubelet/rcow/wal_bdev.img` and the bstore
-  metadata are kept); the next start recovers via attach/replay.
-- **Upgrading** (`install.sh --mode=upgrade`): nothing to configure and nothing
-  to remember between releases. The component is installed into a **versioned
-  directory** (`CubeS3lvol-<version>/`) with the bare name `CubeS3lvol` as a
-  symlink to it; the version just replaced is kept beside it and older ones are
-  pruned.
-  - **The first upgrade of an install from before this**, or of a target too old
-    to describe its own on-disk formats, or one whose scripts predate the rename
-    to `rcow_upgrade.sh`: the target is **stopped and started** — an
-    interruption, for that one upgrade only. `install.sh` says why.
-  - **Every upgrade after that** is done **in place**: the target is
-    checkpointed online, killed outright, and the replacement rebuilds the same
-    NQN/(subsys, nsid)/UUID grid, so the host reconnects to the same
-    `/dev/nvmeXnY` and a sandbox's I/O only pauses (about 8s). The initiator is
-    never disconnected and the lvstore never unloaded. Anything the checkpoint
-    could not push is in the shared-memory write-back ring, not the disk WAL,
-    and the replacement replays that ring. A node reboot loses records that
-    have not reached S3. The pre-kill flush is skipped by default
-    (`RCOW_HOT_FLUSH_MS=0`). Once the new process is serving, or has attached
-    the lvstore, the script refuses to roll back onto the previous binary.
-    This runs
-    `cube-s3lvol-hot-upgrade.sh` **before** the rest of the install stops
-    anything, because the prepare and the layout snapshot both need the running
-    target and the S3 endpoint.
-  - A swap that does not come back with the layout intact is **rolled back** to
-    the previous version only when the new process never started serving and
-    never attached the lvstore. After either of those, the script leaves the
-    new build running. `install.sh` still finishes the rest and then exits
-    non-zero. When a rollback did run, the node is complete but on the old
-    s3lvol.
-  - `wal_bdev.img` is **never overwritten** (created only on first install; its
-    size fixes the journal/WAL layout), and the `RCOW_*` settings in
-    `.one-click.env` are merged and kept across the upgrade.
-- **If a stop is refused** — a live target the stop script will not touch — the
-  unit ends stopped while the target keeps running and serving. Nothing was
-  disconnected and the lvstore is still loaded, and the marker is kept, so the
-  next upgrade picks the same target up and stops it in place: with no unit
-  running there is none to be asked, and the upgrade drives that stop itself.
-  `rcow_stop.sh` by hand is the **planned** stop instead — it disconnects the
-  initiator and unloads the lvstore — so it is only for when that outage is what
-  is wanted. The one refusal that asks for operator work is a marker naming a
-  target this host cannot confirm: the stop script says so, and that marker has
-  to be resolved before anything will start.
-- **Enable/disable**: preferred `ONE_CLICK_ENABLE_S3LVOL=0|1 ./install.sh`
-  (honored on upgrade as well). Or put only that key in the bundle `.env`
-  and re-run `install.sh`. Do not `cp env.example .env` as a full copy
-  before upgrade — that resets this switch to `0`. Hand-editing
-  `.one-click.env` is no longer required. `systemctl enable/disable
-  cube-sandbox-s3lvol.service` still works as a direct systemd toggle.
-  `CUBE_PVM_ENABLE` follows the same rule: appearing in `.env` or the
-  process environment always counts as an explicit choice (so a full
-  `cp env.example .env` before an upgrade also resets it to `0`).
-- **S3 backend**: when enabled, `install.sh` writes `/data/cubelet/s3.cfg`
-  from `CUBE_S3_*` (bundled MinIO fill, or the operator's external store).
-  s3lvol uses its own bucket (`CUBE_S3LVOL_BUCKET`, default `cube-s3lvol`)
-  so it never shares prefixes with the volume plugin's `cube-volumes`.
-  The supervisor idempotently creates that bucket with a stdlib SigV4
-  tool — no awscli. A hand-written `s3.cfg` without the one-click sentinel
-  is left alone. There is **no fallback** from the old `/data/cubelet/cos.cfg`;
-  rename it and switch to the new field names.
-- **Shared-memory sizing**: `RCOW_WRITEBACK_MB` controls the payload ring
-  reserved in `/dev/shm` for the lvstore (default 4096 MiB, range 64–4096).
-  `S3LVOL_WRITEBACK_TOTAL_MB` is the target-wide cap (default 8192 MiB).
-  The installer persists both values and startup refuses before launching the
-  target when tmpfs cannot reserve the requested ring.
+```bash
+sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
+sudo rm -rf /data/cubelet/storage/s3
+mc rb --force <ALIAS>/cube-s3lvol     # MinIO client
+aws s3 rb s3://cube-s3lvol --force    # or AWS CLI
+```
+
+</details>
 
 ### Digital Assistant Environment Variables
 
@@ -747,8 +678,6 @@ Conditional commands:
 - If `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` is enabled and `/etc/docker/daemon.json` already exists, `python3` is required.
 - If the packaged `Cubelet/config/config.toml` enables `storage_backend = "cubecow"`, one-click also checks:
   `mkfs.ext4`, `mount`, `umount`, `losetup`
-- If `ONE_CLICK_ENABLE_S3LVOL=1` and the package ships `CubeS3lvol/bin/s3lvol_tgt`, one-click also checks:
-  `nvme` (nvme-cli), `python3`, `truncate`, remaining `s3lvol_tgt` shared libraries (`ldd`; OpenSSL is static), and (x86_64) `avx2` in `/proc/cpuinfo`. Release `s3lvol_tgt` is built for Haswell/AVX2, not the packager's native CPU. `install.sh` installs `nvme-cli` via the system package manager when `nvme` is missing. `python3` must be able to run `CubeS3lvol/scripts/rpc.py --help` (Python 3.8 is enough; the packaged launcher supplies the 3.9 `argparse` bits SPDK's client needs).
 
 Recommended packages to satisfy the cubecow command set:
 
@@ -765,17 +694,6 @@ sudo apt-get install -y e2fsprogs util-linux
 # OpenCloudOS / RHEL / CentOS
 sudo dnf install -y e2fsprogs util-linux || \
 sudo yum install -y e2fsprogs util-linux
-```
-
-Additional packages for `ONE_CLICK_ENABLE_S3LVOL=1` (libraries only; `nvme-cli` is installed by `install.sh`):
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y python3 libaio1 libnuma1 uuid-runtime
-
-# OpenCloudOS / RHEL / CentOS
-sudo dnf install -y python3 libaio libnuma libuuid || \
-sudo yum install -y python3 libaio libnuma libuuid
 ```
 
 ### Control Role (`install.sh`, default)
@@ -806,8 +724,6 @@ Conditional commands:
 - If `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` is enabled and `/etc/docker/daemon.json` already exists, `python3` is required.
 - If the packaged `Cubelet/config/config.toml` enables `storage_backend = "cubecow"`, one-click also checks:
   `mkfs.ext4`, `mount`, `umount`, `losetup`
-- If `ONE_CLICK_ENABLE_S3LVOL=1` and the package ships `CubeS3lvol/bin/s3lvol_tgt`, one-click also checks:
-  `nvme` (nvme-cli), `python3`, `truncate`, remaining `s3lvol_tgt` shared libraries (`ldd`; OpenSSL is static), and (x86_64) `avx2` in `/proc/cpuinfo`. Release `s3lvol_tgt` is built for Haswell/AVX2, not the packager's native CPU. `install.sh` installs `nvme-cli` via the system package manager when `nvme` is missing. `python3` must be able to run `CubeS3lvol/scripts/rpc.py --help` (Python 3.8 is enough; the packaged launcher supplies the 3.9 `argparse` bits SPDK's client needs).
 
 Recommended packages to satisfy the cubecow command set:
 
@@ -824,17 +740,6 @@ sudo apt-get install -y e2fsprogs util-linux
 # OpenCloudOS / RHEL / CentOS
 sudo dnf install -y e2fsprogs util-linux || \
 sudo yum install -y e2fsprogs util-linux
-```
-
-Additional packages for `ONE_CLICK_ENABLE_S3LVOL=1` (libraries only; `nvme-cli` is installed by `install.sh`):
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y python3 libaio1 libnuma1 uuid-runtime
-
-# OpenCloudOS / RHEL / CentOS
-sudo dnf install -y python3 libaio libnuma libuuid || \
-sudo yum install -y python3 libaio libnuma libuuid
 ```
 
 ## Prerequisites

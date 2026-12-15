@@ -406,25 +406,3 @@ func TestSnapshotRestoreRawPathPauseResumeUsesCatalogMetaDir(t *testing.T) {
 		t.Fatalf("non-pause snapshotRestoreRawPath=%q want template path %q", got, tplPath)
 	}
 }
-
-func TestRestorePathsFromMetadataMountUsesReturnedDir(t *testing.T) {
-	t.Parallel()
-	paths := &snapshotPaths{
-		Base:   "/data/cubelet/storage/s3/snapshots/tpl-parent",
-		Spec:   "/data/cubelet/storage/s3/snapshots/tpl-parent/2C2048M",
-		ResDir: "2C2048M",
-	}
-	mounted := "/data/cubelet/storage/s3/snapshots/sb-child/metadata"
-	base, spec := restorePathsFromMetadataMount(mounted, paths)
-	if base != "/data/cubelet/storage/s3/snapshots/sb-child" {
-		t.Fatalf("base=%q", base)
-	}
-	if spec != "/data/cubelet/storage/s3/snapshots/sb-child/2C2048M" {
-		t.Fatalf("spec=%q", spec)
-	}
-
-	fallbackBase, fallbackSpec := restorePathsFromMetadataMount("", paths)
-	if fallbackBase != paths.Base || fallbackSpec != paths.Spec {
-		t.Fatalf("empty mount must keep template paths, got %q %q", fallbackBase, fallbackSpec)
-	}
-}

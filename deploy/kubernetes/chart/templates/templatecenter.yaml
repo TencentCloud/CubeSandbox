@@ -148,7 +148,7 @@ spec:
                   name: {{ include "cube.secretName" . }}
                   key: cube-template-callback-token
             # S3/MinIO artifact storage. TC reads the SAME CUBE_S3_* variables
-            # that Cubelet / s3lvol / volume plugins use, so S3 is configured
+            # that Cubelet / volume plugins use, so S3 is configured
             # once for the whole deployment. cube.artifactS3Env injects the
             # s3Backed set from volumeS3.* / builtin MinIO when global.env does
             # not carry it; placed before global.env so an operator entry still

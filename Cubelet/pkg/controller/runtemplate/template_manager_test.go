@@ -14,7 +14,6 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
 
 func TestRecoveredLocalTemplateFromSnapshotPath(t *testing.T) {
@@ -304,7 +303,7 @@ func newLocalRunTemplateForPath(templateID, snapshotPath string) *templatetypes.
 
 func TestRecoveredMetadataHome(t *testing.T) {
 	baseDir := t.TempDir()
-	home := filepath.Join(baseDir, "tpl-s3")
+	home := filepath.Join(baseDir, "tpl-xfs")
 	metaDir := filepath.Join(home, "metadata")
 	configPath := filepath.Join(metaDir, "snapshot", "config.json")
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
@@ -313,11 +312,11 @@ func TestRecoveredMetadataHome(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(`{}`), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	template := recoveredS3LocalTemplate(home, metaDir)
+	template := recoveredLocalTemplate(home, metaDir)
 	if template == nil {
 		t.Fatal("expected recovered template")
 	}
-	if template.TemplateID != "tpl-s3" {
+	if template.TemplateID != "tpl-xfs" {
 		t.Fatalf("id=%q", template.TemplateID)
 	}
 	if template.Snapshot.Snapshot.Path != metaDir {
@@ -325,62 +324,9 @@ func TestRecoveredMetadataHome(t *testing.T) {
 	}
 }
 
-func TestS3RecoveryDoesNotPublishActiveWriter(t *testing.T) {
-	manager := newReadyTemplateManager(t)
-	root := t.TempDir()
-	id := "tpl-building"
-	home := filepath.Join(root, id)
-	configPath := metadataHomeConfigPath(home)
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(configPath, []byte(`{}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_, release, err := storage.BeginS3PackageWrite(context.Background(), cow.BackendS3, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(release)
-	if err := manager.recoverMetadataHomes(context.Background(), root, "s3", id, true); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := manager.store.ListGeneric()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 0 {
-		t.Fatal("heartbeat published a package while its writer was active")
-	}
-	release()
-	if err := manager.recoverMetadataHomes(context.Background(), root, "s3", id, true); err != nil {
-		t.Fatal(err)
-	}
-	rows, err = manager.store.ListGeneric()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("published package missing after writer completed: %d", len(rows))
-	}
-	// A rebuild must also hide the previous cached inventory entry.
-	_, release, err = storage.BeginS3PackageWrite(context.Background(), cow.BackendS3, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(release)
-	listed, err := manager.ListLocalTemplates(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := listed[id]; exists {
-		t.Fatal("heartbeat reported a cached entry during its rebuild")
-	}
-}
-
 // A pause package is a run template as far as recovery is concerned: it is
-// what a cross-node Resume has locally when the original tpl-* was never
-// built on this node.
+// what a Resume has locally when the original tpl-* was never built on this
+// node.
 func TestRecoveredMetadataHomeAcceptsPausePackage(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "snap-pause-1")
 	metaDir := filepath.Join(home, "metadata")
@@ -390,57 +336,13 @@ func TestRecoveredMetadataHomeAcceptsPausePackage(t *testing.T) {
 	if err := os.WriteFile(metadataHomeConfigPath(home), []byte(`{}`), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	template := recoveredS3LocalTemplate(home, metaDir)
+	template := recoveredLocalTemplate(home, metaDir)
 	if template == nil {
 		t.Fatal("expected recovered template")
 	}
 	if template.TemplateID != "snap-pause-1" {
 		t.Fatalf("id=%q, want snap-pause-1", template.TemplateID)
 	}
-}
-
-func TestS3RecoveryIDsListsPackageHomesWhenIDUnknown(t *testing.T) {
-	root := t.TempDir()
-	snapshots := filepath.Join(root, "snapshots")
-	pause := filepath.Join(root, "pause-snapshots")
-	for _, dir := range []string{
-		filepath.Join(snapshots, "tpl-b"),
-		filepath.Join(snapshots, "tpl-a"),
-		filepath.Join(snapshots, "tpl-tmp.tmp"),
-		filepath.Join(snapshots, "deadbeefdeadbeefdeadbeef"),
-		filepath.Join(pause, "tpl-b"),
-		filepath.Join(pause, "snap-pause-1"),
-	} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", dir, err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(snapshots, "not-a-package"), []byte("x"), 0o644); err != nil {
-		t.Fatalf("write file: %v", err)
-	}
-
-	got := s3RecoveryIDs(context.Background(), "", []string{snapshots, pause, filepath.Join(root, "missing")})
-	want := []string{"snap-pause-1", "tpl-a", "tpl-b"}
-	if len(got) != len(want) {
-		t.Fatalf("ids=%v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("ids=%v, want %v", got, want)
-		}
-	}
-
-	one := s3RecoveryIDs(context.Background(), " tpl-only ", []string{snapshots})
-	if len(one) != 1 || one[0] != "tpl-only" {
-		t.Fatalf("specific id=%v, want [tpl-only]", one)
-	}
-}
-
-// An unmounted or absent package must not blow up the recovery attempt; the
-// caller treats it as a plain miss.
-func TestMountS3PackageMetadataForRecoveryTolerAtesMissingPackage(t *testing.T) {
-	mountS3PackageMetadataForRecovery(context.Background(), "")
-	mountS3PackageMetadataForRecovery(context.Background(), "snap-does-not-exist")
 }
 
 // A backend lookup must stay inside that backend's registered package root.

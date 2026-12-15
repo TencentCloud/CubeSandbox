@@ -661,7 +661,7 @@ func TestNewHybridStoreRequiresOptIn(t *testing.T) {
 // Enabling [cow.cubestor] without running cubestor/mount.sh leaves no
 // cubestor.conf behind. That is the normal pre-mount window, not a
 // misconfiguration: it must surface as ErrCubestorNotReady so Cubelet keeps
-// booting and xfs/s3/jfs requests keep working.
+// booting and xfs/jfs/cubestor requests keep working.
 func TestNewCubestorStoreMissingConfigIsNotReady(t *testing.T) {
 	root := t.TempDir()
 	executable, err := os.Executable()
@@ -2131,15 +2131,6 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 			wantContains: "clone --follow true --priority 0 tpl-snap-src-rootfs sb-sb1-rootfs-gen0",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CreateSandboxRootfsFromTemplate(ctx, "sb1", "snap-src", 0, 8192)
-				return err
-			},
-		},
-		{
-			name:         "clone sandbox memory passes follow true",
-			source:       "tpl-snap-src-memory",
-			wantContains: "clone --follow true --priority 0 tpl-snap-src-memory sb-sb2-memory",
-			invoke: func(s *HybridStore) error {
-				_, err := s.CloneSandboxMemory(ctx, "sb2", "tpl-snap-src-memory")
 				return err
 			},
 		},

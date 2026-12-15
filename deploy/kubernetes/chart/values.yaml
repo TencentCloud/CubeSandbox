@@ -114,11 +114,6 @@ images:
     tag: v0.9.0
     pullPolicy: IfNotPresent
 
-  cubeS3lvol:
-    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-s3lvol
-    tag: v0.9.0
-    pullPolicy: IfNotPresent
-
   # Cubestor data-plane daemon (cubestord) and CLI (cubestorcli) image used by
   # the per-node Cubestor StatefulSet.
   cubestord:
@@ -1242,74 +1237,6 @@ cubeEgress:
     limits:
       memory: "128Mi"
 
-# DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):
-# cubeS3lvol (backend=s3) is deprecated. For cross-node snapshots and
-# pause/resume, use the JuiceFS backend (cubeJuiceFS.enabled=true, backend=jfs).
-# S3 Volume plugins (volumeS3) and S3-backed template artifacts
-# (controlPlane.artifactStore.s3Backed) are unaffected.
-#
-# Optional CubeS3lvol NVMe/TCP target sidecar (S3-backed cross-node snapshots)
-# in the cube-node Big Pod. Off by default, same as one-click. Enabling it
-# recreates the Big Pod and adds ~2 CPU
-# + 23 GiB RAM plus a ~512 GiB sparse WAL per compute node; x86_64 needs AVX2.
-# The 23 GiB request is 16 GiB tgtMemMB, the default 1 GiB RAM cache, a 4 GiB
-# process-shared write-back ring, and process overhead.
-cubeS3lvol:
-  enabled: false
-  # Optional cluster-wide pin. Empty: the sidecar hashes the full Kubernetes
-  # node name (spec.nodeName) to rcow-<8hex>. Do not set this on a multi-node
-  # cluster — every node would share one S3 prefix.
-  lvsName: ""
-  socketPath: /var/run/s3lvol/s3lvol.sock
-  # Empty: last two CPUs from Cpus_allowed_list (keeps CPU0 free when the
-  # set is 0..N-1). Set a hex mask when the container is pinned to isolated cores.
-  cpuMask: ""
-  tgtMemMB: 16384
-  # Whole-object RAM cache slots per lvstore. With 1 MiB chunks, 1024 is
-  # 1 GiB of resident memory; set 0 to keep only the disk cache.
-  cacheHotBufs: 1024
-  # The write-back ring defaults to 4 GiB per lvstore. The sidecar verifies
-  # that its host-backed /dev/shm mount is tmpfs and has enough free space.
-  journalMB: 1024
-  walMB: 32768
-  cacheMB: 490496
-  listenAddr: "127.0.0.1"
-  listenPort: 4420
-  # rcow_stop needs disconnect + unload; Big Pod default 30s is too short.
-  terminationGracePeriodSeconds: 180
-  s3:
-    # Existing Secret must contain key s3.cfg (s3lvol format, not volume-s3.conf).
-    existingSecret: ""
-    secretName: ""
-    # Explicit override; otherwise chart MinIO or volumeS3 is reused.
-    endpoint: ""
-    accessKeyId: ""
-    secretAccessKey: ""
-    bucket: cube-s3lvol
-    region: ""
-    # Default: true only when filling from chart MinIO; external path-style
-    # endpoints must set pathStyle: true.
-    # pathStyle: true
-  probes:
-    startup:
-      enabled: true
-      # Probe RPC uses --timeout 5; kubelet default timeoutSeconds is 1.
-      timeoutSeconds: 8
-      periodSeconds: 10
-      failureThreshold: 30
-    readiness:
-      enabled: true
-      timeoutSeconds: 8
-      initialDelaySeconds: 5
-      periodSeconds: 10
-      failureThreshold: 12
-  resources:
-    requests:
-      cpu: "2"
-      memory: "23Gi"
-    limits:
-      memory: "24Gi"
-
 # Optional shared JuiceFS CoW backend for cross-node templates, snapshots, and
 # pause/resume. The chart formats the volume idempotently and mounts the same
 # filesystem on every Cube compute node. Off by default.
@@ -1433,7 +1360,7 @@ cubeCubestor:
     # nvme-tcp reconnect across cubestord restarts) or "nbd".
     type: nvme
     # Loopback TCP port bound by cubestord on host netns. Empty defaults to
-    # 4420 (nvme) or 10809 (nbd). Override if 4420 collides with cubeS3lvol.
+    # 4420 (nvme) or 10809 (nbd). Override if 4420 is already in use on the host.
     port: ""
     ioQueues: 4
     # Kernel module parameters for NBD mode (applied on first modprobe nbd).
@@ -1633,7 +1560,7 @@ security:
 hostPaths:
   root: /
   dev: /dev
-  # Host /dev/shm for cubelet. Not /dev/shm/cube-s3lvol.
+  # Host /dev/shm for cubelet.
   devShm: /dev/shm
   sys: /sys
   libModules: /lib/modules
@@ -1882,3 +1809,11 @@ observability:
         size: 5Gi
         accessModes:
           - ReadWriteOnce
+
+migration:
+  # One-way switch for clusters that still carry the removed CubeS3lvol
+  # backend (backend=s3): acknowledges the upgrade gate that looks for
+  # leftover cube-s3lvol sidecars/Secret and lets CubeMaster accept historical
+  # backend='s3' rows at startup. Leave false unless the upgrade message asks
+  # for it.
+  s3lvolRemovalAck: false

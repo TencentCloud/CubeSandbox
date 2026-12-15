@@ -635,26 +635,11 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	if ttl > 0 {
 		snapUpdates["expires_at"] = time.Now().Add(time.Duration(ttl) * time.Second)
 	}
-	exportUUIDs := ""
 	if constants.IsRemoteTrackedBackend(commitBackend) {
-		raw := strings.TrimSpace(commitRsp.GetRemoteUuids())
-		if constants.IsJFSBackend(commitBackend) || constants.IsCubestorBackend(commitBackend) {
-			// JFS readiness tracks writeback drain, not a set of paths that
-			// another node must import. The shared namespace needs no UUIDs.
-			// Cubestor merges its local overlay into the same shared namespace in
-			// the background, so it settles the same way.
-			snapUpdates["export_uuids"] = ""
-			snapUpdates["remote_status"] = constants.RemoteStatusInProgress
-		} else if raw != "" {
-			exportUUIDs = raw
-			snapUpdates["export_uuids"] = raw
-			snapUpdates["remote_status"] = constants.RemoteStatusInProgress
-		} else {
-			// Commit succeeded for the customer; export failed or returned
-			// empty — same-node restore still works, cross-node does not.
-			snapUpdates["export_uuids"] = ""
-			snapUpdates["remote_status"] = constants.RemoteStatusFailed
-		}
+		// JFS readiness tracks writeback drain and cubestor merges its local
+		// overlay into the same shared namespace in the background; neither
+		// needs a set of object paths another node must import.
+		snapUpdates["remote_status"] = constants.RemoteStatusInProgress
 	}
 	// Persist the version in the same completion transaction as READY rather
 	// than a second read-modify-write transaction after exposing the snapshot.
@@ -709,7 +694,7 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		logger.Warnf("set snapshot request cache failed: %v", cacheErr)
 	}
 	if snapUpdates["remote_status"] == constants.RemoteStatusInProgress {
-		remotestatus.WatchSnapshot(ctx, snapshotID, nodeID, nodeIP, commitBackend, exportUUIDs, mode)
+		remotestatus.WatchSnapshot(ctx, snapshotID, nodeID, nodeIP, commitBackend)
 	}
 	success = true
 	publishCheckpoint(ctx)
@@ -1059,18 +1044,14 @@ func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, n
 // has not finished yet.
 //
 // Only backends whose delete depends on the shared image are checked: XFS keeps
-// everything locally, and S3 delete removes its own uploaded objects without
-// coordinating with the uploader. For jfs/cubestor the shared image IS the
-// package, so deleting while a merge is still writing would either fail on the
-// local lock or leave a half-published image behind.
+// everything locally. For jfs/cubestor the shared image IS the package, so
+// deleting while a merge is still writing would either fail on the local lock
+// or leave a half-published image behind.
 func ensureSnapshotRemoteSettled(rec *models.SnapshotRecord, snapshotID string) error {
 	if rec == nil {
 		return nil
 	}
-	switch {
-	case constants.IsS3Backend(rec.Backend):
-		return nil
-	case !constants.IsRemoteTrackedBackend(rec.Backend):
+	if !constants.IsRemoteTrackedBackend(rec.Backend) {
 		return nil
 	}
 	switch strings.ToLower(strings.TrimSpace(rec.RemoteStatus)) {
@@ -1414,19 +1395,15 @@ func failSnapshotCreateJob(ctx context.Context, jobID, snapshotID, nodeIP, snaps
 			remoteStatus, watchInProgress = resolveUncertainRemoteStatus(cleanupCtx, snapshotID, nodeIP, backend)
 			snapFields["remote_status"] = remoteStatus
 		} else {
-			// Commit was explicitly rejected, or local cleanup succeeded (or
-			// backend is s3): settle remote_status out of pending so the failed
-			// row does not stay permanently undeletable.
+			// Commit was explicitly rejected, or local cleanup succeeded:
+			// settle remote_status out of pending so the failed row does not
+			// stay permanently undeletable.
 			snapFields["remote_status"] = constants.RemoteStatusFailed
 		}
 	}
 	defErr := updateSnapshotFields(cleanupCtx, snapshotID, snapFields)
 	if defErr == nil && watchInProgress {
-		mode := snapshotmode.Full
-		if commitRsp != nil {
-			mode = snapshotmode.Normalize(commitRsp.GetSnapshotMode())
-		}
-		remotestatus.WatchSnapshot(cleanupCtx, snapshotID, "", nodeIP, backend, "", mode)
+		remotestatus.WatchSnapshot(cleanupCtx, snapshotID, "", nodeIP, backend)
 	}
 	jobErr := updateTemplateImageJob(cleanupCtx, jobID, map[string]any{
 		"status":          JobStatusFailed,

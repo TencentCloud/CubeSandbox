@@ -431,15 +431,6 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			req.Annotations[constants.MasterAnnotationStorageBackend] = b
 		}
 	}
-	// Cross-node restore: the disk describing what to run is not on this
-	// node yet, and the reads below expect it.
-	preparedCtx, prepareErr := prepareCrossNodeRestore(ctx, req)
-	if prepareErr != nil {
-		rsp.Ret.RetMsg = prepareErr.Error()
-		rsp.Ret.RetCode = errorcode.ErrorCode_CreateStorageFailed
-		return rsp, nil
-	}
-	ctx = preparedCtx
 	// Pause Resume: Master sends a thin Create (ids only); expand containers /
 	// volumes / annotations from sandbox_spec.json packed in the pause snap.
 	expandPauseSnapshot := expandPauseSnapshotPackage

@@ -43,7 +43,7 @@ var (
 	// ErrCubestorNotReady means the backend is enabled but its data plane is not
 	// up yet: cubestor.conf is missing because cubestor/init.sh and
 	// mount.sh have not run on this node. Enabling the backend in config.toml
-	// must not keep Cubelet from booting -- xfs/s3/jfs requests have to keep
+	// must not keep Cubelet from booting -- xfs/jfs requests have to keep
 	// working, and cubestor requests fail with this sentinel until the mount
 	// lands and Cubelet is restarted.
 	ErrCubestorNotReady = errors.New("cubestor storage is not ready; run cubestor/init.sh then mount.sh and restart Cubelet")
@@ -755,26 +755,6 @@ func (s *HybridStore) markShared(ctx context.Context, name string) error {
 		return nil
 	}
 	return err
-}
-
-func (s *HybridStore) CloneSandboxMemory(ctx context.Context, sandboxID, sourceName string) (*cowVolume, error) {
-	name := SandboxMemoryName(strings.TrimSpace(sandboxID))
-	// The source is a RUNNING sandbox's memory disk: detaching it to publish
-	// would make the guest fail its next memory access. cubestorcli clone opens
-	// the source read-only without taking the exclusive lock, so cloning works
-	// on a live export -- and the clone is what the pause package restores from,
-	// so no publish of the source is needed here.
-	volume, err := s.cloneWithOptions(ctx, strings.TrimSpace(sourceName), name, cowKindVolume, true, CubestorPriorityTemporary)
-	if err != nil {
-		return nil, err
-	}
-	dev, err := s.ResolveDevPath(ctx, name, cowKindVolume)
-	if err != nil {
-		cleanupErr := s.DeleteByKind(context.Background(), name, cowKindVolume)
-		return nil, errors.Join(err, cleanupErr)
-	}
-	volume.FilePath = dev
-	return volume, nil
 }
 
 func (s *HybridStore) findDevice(ctx context.Context, name string) (string, error) {

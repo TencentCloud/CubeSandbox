@@ -159,12 +159,6 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     file = "/data/log/cubecow/cubecow.log"
     rotation = "daily"
 
-    [plugins."io.cubelet.internal.v1.storage".cow.s3]
-    # CubeS3lvol opt-in. Default false: cubelet does not probe s3lvol.
-    # One-click flips this from ONE_CLICK_ENABLE_S3LVOL.
-    enable = false
-    socket_path = "/var/run/s3lvol.sock"
-
     [plugins."io.cubelet.internal.v1.storage".cow.jfs]
     # backend=jfs: the reflink Store on a JuiceFS mount (cube-sandbox-jfs.service).
     # Every node shares <mount_path>/{objects,snapshots,pause-snapshots}.

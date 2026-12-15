@@ -477,7 +477,7 @@ func TestFailSnapshotCreateJobCleanupPanicEndsCleanupSpanAndRepanics(t *testing.
 	rootCtx, root := telemetry.Start(context.Background(), "test.root")
 	recovered := recoverSnapshotStagePanic(t, func() {
 		_ = failSnapshotCreateJob(rootCtx, "job-1", "snap-1", "10.0.0.1", "/data/snap/snap-1", nil,
-			errors.New("commit sandbox failed"), "s3")
+			errors.New("commit sandbox failed"), "xfs")
 	})
 	root.End()
 	flush()

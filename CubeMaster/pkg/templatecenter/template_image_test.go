@@ -63,18 +63,18 @@ func TestNormalizeTemplateImageRequestDefaults(t *testing.T) {
 	}
 }
 
-func TestNormalizeTemplateImageRequestBackendS3(t *testing.T) {
+func TestNormalizeTemplateImageRequestBackendJFS(t *testing.T) {
 	req, err := normalizeTemplateImageRequest(&types.CreateTemplateFromImageReq{
 		Request:           &types.Request{RequestID: "req-1"},
 		SourceImageRef:    "docker.io/library/nginx:latest",
 		WritableLayerSize: "20Gi",
-		Backend:           "S3",
+		Backend:           "JFS",
 	})
 	if err != nil {
 		t.Fatalf("normalizeTemplateImageRequest failed: %v", err)
 	}
-	if req.Backend != "s3" {
-		t.Fatalf("Backend=%q, want s3", req.Backend)
+	if req.Backend != "jfs" {
+		t.Fatalf("Backend=%q, want jfs", req.Backend)
 	}
 }
 
@@ -87,6 +87,23 @@ func TestNormalizeTemplateImageRequestRejectsUnknownBackend(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected unsupported backend error")
+	}
+}
+
+func TestNormalizeTemplateImageRequestRejectsRemovedS3Backend(t *testing.T) {
+	_, err := normalizeTemplateImageRequest(&types.CreateTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-1"},
+		SourceImageRef:    "docker.io/library/nginx:latest",
+		WritableLayerSize: "20Gi",
+		Backend:           "s3",
+	})
+	if err == nil {
+		t.Fatal("backend=s3 must be rejected")
+	}
+	for _, want := range []string{"removed in v1.0.0", "cubestor", "jfs", "xfs"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q", err, want)
+		}
 	}
 }
 
@@ -1767,7 +1784,7 @@ func TestEnsureRedoTemplateNotInUseScopesNonJFSToTargetNodes(t *testing.T) {
 
 	// HostIP-only sandbox match still blocks target node.
 	sandboxes[0] = &types.SandboxBriefData{SandboxID: "sb-a-ip", TemplateID: "tpl-1", HostIP: "10.0.0.1"}
-	err = ensureRedoTemplateNotInUse(context.Background(), "tpl-1", "cubebox", "s3", false, []*node.Node{nodeA})
+	err = ensureRedoTemplateNotInUse(context.Background(), "tpl-1", "cubebox", "xfs", false, []*node.Node{nodeA})
 	require.ErrorIs(t, err, ErrTemplateInUse)
 
 	// Non-JFS redo that needs a full rebuild checks cluster-wide (HostID == "") even when targeting node-b.

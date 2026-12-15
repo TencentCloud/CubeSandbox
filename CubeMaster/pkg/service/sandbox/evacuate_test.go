@@ -50,7 +50,7 @@ func TestEvacuationEligibility(t *testing.T) {
 	require.True(t, crossNodeBackend("jfs"))
 	require.True(t, crossNodeBackend("cubestor"))
 	require.True(t, crossNodeBackend("CUBESTOR"))
-	require.True(t, crossNodeBackend("S3"))
+	require.False(t, crossNodeBackend("S3"), "removed backend must not be cross-node eligible")
 	require.False(t, crossNodeBackend("xfs"))
 	require.False(t, crossNodeBackend(""))
 }
@@ -94,8 +94,6 @@ func TestBuildEvacuationRequestStripsBindings(t *testing.T) {
 			constants.CubeAnnotationAppSnapshotTemplateID:     "tpl-keep",
 			constants.CubeAnnotationRuntimeSnapshotID:         "snap-1",
 			constants.CubeAnnotationRuntimeSnapshotAttachedAt: "2026-05-01T00:00:00Z",
-			constants.CubeAnnotationSnapshotRemoteUUIDs:       "uuid:1",
-			constants.CubeAnnotationSnapshotCrossNode:         "true",
 			constants.CubeAnnotationPauseSnapshotID:           "pause-1",
 			constants.CubeAnnotationDesiredSandboxID:          "old",
 			constants.CubeAnnotationRootfsGeneration:          "3",
@@ -122,8 +120,6 @@ func TestBuildEvacuationRequestStripsBindings(t *testing.T) {
 	for _, k := range []string{
 		constants.CubeAnnotationRuntimeSnapshotID,
 		constants.CubeAnnotationRuntimeSnapshotAttachedAt,
-		constants.CubeAnnotationSnapshotRemoteUUIDs,
-		constants.CubeAnnotationSnapshotCrossNode,
 		constants.CubeAnnotationPauseSnapshotID,
 		constants.CubeAnnotationJFSTemplateVariantID,
 	} {

@@ -6,11 +6,7 @@
 //
 // The runtime type lives in package storage as [storage.XfsCow] (wired when
 // storage_backend=cubecow). This package holds the canonical backend name and
-// is the home for future xfscow-only helpers without pulling S3 concerns into
-// the storage facade.
-//
-// The S3 Store ([storage.S3Cow]) coexists in the same storage package and is
-// selected by request backend type.
+// is the home for future xfscow-only helpers.
 package xfscow
 
 import "github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"

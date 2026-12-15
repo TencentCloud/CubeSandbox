@@ -32,21 +32,14 @@ import (
 
 var cowLookPath = exec.LookPath
 var initCowEngine = initCowEngineWithConfig
-var initS3CowEngine = initS3CowEngineWithConfig
 
 // StorageBackendCow is the canonical value of `storage_backend` for the
 // cubecow (reflink-only copy-on-write) backend. cubelet refuses to boot
 // when `storage_backend` is set to anything else under this build.
 const StorageBackendCow = "cubecow"
 
-// cubecow backend.kind values. Cubelet starts one handle per kind
-// (xfs=reflink, s3=s3). Each handle gets its own JSON; cubecow selects
-// the engine from that handle's config. The S3 engine itself lives in
-// cubecow (someone else's PR); Cubelet only wraps two handles.
-const (
-	cowBackendReflink = "reflink"
-	cowBackendS3      = "s3"
-)
+// cowBackendReflink is the cubecow backend.kind Cubelet starts.
+const cowBackendReflink = "reflink"
 
 // defaultVolumePluginBaseDir is the fallback parent directory that
 // plugin_volume Attach must mount volumes under when Config.VolumePluginBaseDir
@@ -130,15 +123,21 @@ type Config struct {
 }
 
 // CowInlineConfig mirrors the cubecow `AppConfig` schema. Cubelet owns
-// the cubecow init payload and starts one handle per backend.kind.
-// Users may tune `[log]` and `[cow.s3]` (s3lvol enable / socket); reflink
-// `root_dir` and s3 `state_dir` are derived from `data_path`.
+// the cubecow init payload. Users may tune `[log]`; reflink `root_dir` is
+// derived from `data_path`.
 type CowInlineConfig struct {
 	Log      CowLogConfig          `toml:"log"`
 	Backend  CowBackendConfig      `toml:"-"`
-	S3       CowS3UserConfig       `toml:"s3"`
 	JFS      CowJFSUserConfig      `toml:"jfs"`
 	Cubestor CowCubestorUserConfig `toml:"cubestor"`
+	// LegacyS3 only detects a stale `[cow.s3]` block left by a pre-v1.0.0
+	// config so startup can reject the removed backend explicitly.
+	LegacyS3 LegacyCowS3Config `toml:"s3"`
+}
+
+// LegacyCowS3Config detects the removed CubeS3lvol opt-in.
+type LegacyCowS3Config struct {
+	Enable bool `toml:"enable"`
 }
 
 // CowCubestorUserConfig configures the cubestord local-overlay backend over a
@@ -178,16 +177,6 @@ type CowJFSUserConfig struct {
 	CacheDir string `toml:"cache_dir"`
 }
 
-// CowS3UserConfig is the operator-facing `[cow.s3]` block.
-type CowS3UserConfig struct {
-	Enable             bool    `toml:"enable"`
-	SocketPath         *string `toml:"socket_path"`
-	StateDir           *string `toml:"state_dir"`
-	RPCTimeoutMS       *uint64 `toml:"rpc_timeout_ms"`
-	RPCConnectBudgetMS *uint64 `toml:"rpc_connect_budget_ms"`
-	SizePolicy         *string `toml:"size_policy"`
-}
-
 type CowLogConfig struct {
 	Level    *string `toml:"level"`
 	Format   *string `toml:"format"`
@@ -200,17 +189,6 @@ type CowLogConfig struct {
 type CowBackendConfig struct {
 	Kind    string `toml:"-"`
 	Reflink CowReflinkBackendConfig
-	S3      CowS3BackendConfig
-}
-
-// CowS3BackendConfig is the `[backend.s3]` payload stamped onto the
-// S3 cubecow handle.
-type CowS3BackendConfig struct {
-	SocketPath         *string
-	StateDir           *string
-	RPCTimeoutMS       *uint64
-	RPCConnectBudgetMS *uint64
-	SizePolicy         *string
 }
 
 // CowReflinkBackendConfig is the `[backend.reflink]` payload.
@@ -227,13 +205,6 @@ func (c *Config) BuildCowInitJSON() ([]byte, error) {
 		return nil, fmt.Errorf("nil storage config")
 	}
 	return c.buildCowInitJSON(c.Cow.Backend)
-}
-
-func (c *Config) BuildS3CowInitJSON() ([]byte, error) {
-	if c == nil {
-		return nil, fmt.Errorf("nil storage config")
-	}
-	return c.buildCowInitJSON(c.s3BackendConfig())
 }
 
 func (c *Config) buildCowInitJSON(backend CowBackendConfig) ([]byte, error) {
@@ -316,66 +287,6 @@ func initCowEngineWithConfig(cfg *Config) (*cubecow.Engine, string, error) {
 	return engine, "inline storage.cow reflink handle", err
 }
 
-func initS3CowEngineWithConfig(cfg *Config) (*cubecow.Engine, string, error) {
-	if cfg == nil {
-		return nil, "", fmt.Errorf("nil storage config")
-	}
-	payload, err := cfg.BuildS3CowInitJSON()
-	if err != nil {
-		return nil, "", err
-	}
-	engine, err := cubecow.InitWithoutLoggingFromJSON(string(payload))
-	return engine, "inline storage.cow s3 handle", err
-}
-
-// s3lvolConfigured reports whether the operator opted into CubeS3lvol by
-// setting [cow.s3] enable = true. socket_path only names the RPC socket;
-// a default path in config.toml is not an opt-in.
-func (c *Config) s3lvolConfigured() bool {
-	return c != nil && c.Cow.S3.Enable
-}
-
-func (c *Config) s3BackendConfig() CowBackendConfig {
-	socket := defaultS3SocketPath
-	if c != nil && c.Cow.S3.SocketPath != nil && strings.TrimSpace(*c.Cow.S3.SocketPath) != "" {
-		socket = strings.TrimSpace(*c.Cow.S3.SocketPath)
-	}
-	stateDir := defaultS3AutoStateDir("")
-	if c != nil {
-		stateDir = defaultS3AutoStateDir(c.DataPath)
-		if c.Cow.S3.StateDir != nil && strings.TrimSpace(*c.Cow.S3.StateDir) != "" {
-			stateDir = strings.TrimSpace(*c.Cow.S3.StateDir)
-		}
-	}
-	out := CowBackendConfig{
-		Kind: cowBackendS3,
-		S3: CowS3BackendConfig{
-			SocketPath: &socket,
-			StateDir:   &stateDir,
-		},
-	}
-	if c != nil && c.Cow.S3.RPCTimeoutMS != nil {
-		out.S3.RPCTimeoutMS = c.Cow.S3.RPCTimeoutMS
-	}
-	if c != nil && c.Cow.S3.RPCConnectBudgetMS != nil {
-		out.S3.RPCConnectBudgetMS = c.Cow.S3.RPCConnectBudgetMS
-	}
-	if c != nil && c.Cow.S3.SizePolicy != nil && strings.TrimSpace(*c.Cow.S3.SizePolicy) != "" {
-		out.S3.SizePolicy = c.Cow.S3.SizePolicy
-	}
-	return out
-}
-
-const defaultS3SocketPath = "/var/run/s3lvol.sock"
-
-func defaultS3AutoStateDir(dataPath string) string {
-	work := stripStoragePluginDataDir(filepath.Clean(dataPath))
-	if work == "" || work == "." {
-		work = filepath.Join(constants.CubeConfigBasePath, "storage")
-	}
-	return filepath.Join(work, cow.BackendS3)
-}
-
 func (c CowLogConfig) toMap() map[string]any {
 	m := map[string]any{}
 	setIfNotNil(m, "level", c.Level)
@@ -393,19 +304,6 @@ func (c CowBackendConfig) toMap() map[string]any {
 	if sub := c.Reflink.toMap(); len(sub) > 0 {
 		m["reflink"] = sub
 	}
-	if sub := c.S3.toMap(); len(sub) > 0 {
-		m["s3"] = sub
-	}
-	return m
-}
-
-func (c CowS3BackendConfig) toMap() map[string]any {
-	m := map[string]any{}
-	setIfNotNil(m, "socket_path", c.SocketPath)
-	setIfNotNil(m, "state_dir", c.StateDir)
-	setIfNotNil(m, "rpc_timeout_ms", c.RPCTimeoutMS)
-	setIfNotNil(m, "rpc_connect_budget_ms", c.RPCConnectBudgetMS)
-	setIfNotNil(m, "size_policy", c.SizePolicy)
 	return m
 }
 
@@ -442,6 +340,9 @@ func init() {
 			} else {
 				localStorage.config.DataPath = filepath.Join(localStorage.config.DataPath,
 					fmt.Sprintf("%v.%v", constants.InternalPlugin, constants.StorageID))
+			}
+			if localStorage.config.Cow.LegacyS3.Enable {
+				return nil, fmt.Errorf(`storage config [cow.s3] enable = true: backend "s3" (CubeS3lvol) was removed in v1.0.0; use "cubestor" or "jfs" for cross-node workloads or "xfs" for single-node`)
 			}
 			if localStorage.config.PoolType == "" {
 				localStorage.config.PoolType = cp_type
@@ -482,11 +383,7 @@ func init() {
 			CubeLog.Debugf("%v init config:%+v",
 				fmt.Sprintf("%v.%v", constants.InternalPlugin, constants.StorageID), localStorage.config)
 
-			// Register catalog roots before storage init: init starts the S3
-			// retry loop, whose metadata step enumerates local packages and
-			// would silently find none with the roots still unset.
 			SetSnapshotCatalogRootsFor(cow.BackendXFS, catalogKindRoots(cow.BackendXFS)...)
-			SetSnapshotCatalogRootsFor(cow.BackendS3, catalogKindRoots(cow.BackendS3)...)
 			if localStorage.config.jfsConfigured() {
 				SetSnapshotCatalogRootsFor(cow.BackendJFS, catalogKindRoots(cow.BackendJFS)...)
 			}
@@ -501,7 +398,7 @@ func init() {
 				case errors.Is(err, ErrCubestorNotReady):
 					// Enabling the backend is a two-step rollout: cubestor.conf
 					// only appears once cubestor/init.sh and mount.sh have
-					// run. Until then xfs/s3/jfs must keep working, so this is a
+					// run. Until then xfs/jfs must keep working, so this is a
 					// warning rather than a boot failure. cubestor requests fail
 					// with ErrCubestorNotReady; mounting restarts Cubelet.
 					CubeLog.Warnf("cubestor storage enabled but not ready yet: %v", err)
@@ -521,12 +418,6 @@ func init() {
 				CubeLog.Errorf("volume plugin init fail: %v", err)
 				return nil, err
 			}
-
-			// S3 cubecow + metadata base: only when [cow.s3] enable is
-			// true. Background retry so cubelet does not depend on s3lvol
-			// being up at startup; S3 requests fail with ErrS3NotReady
-			// until the loop succeeds.
-			localStorage.startS3CowInitLoop(ic.Context)
 
 			return localStorage, nil
 		},

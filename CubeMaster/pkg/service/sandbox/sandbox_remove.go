@@ -297,7 +297,7 @@ func authoritativeDestroyHost(ctx context.Context, sandboxID, nodeID, callEp str
 }
 
 // stampDestroyStorageBackend copies the sandbox's persisted CoW backend onto
-// the Cubelet Destroy request so S3 sandboxes delete on the S3 Store.
+// the Cubelet Destroy request so each backend deletes from its own store.
 func stampDestroyStorageBackend(ctx context.Context, sandboxID string, req *cubebox.DestroyCubeSandboxRequest) {
 	if req == nil {
 		return
