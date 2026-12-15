@@ -71,14 +71,14 @@ func TestEnsureSharedImageVolumeImportsAlignsAndPassesVerify(t *testing.T) {
 	if _, err := os.Stat(fetchedPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("temp staging file %q was not removed: err=%v", fetchedPath, err)
 	}
-	var sawImportWithVerify bool
+	var sawImportWithVerifyAndType bool
 	for _, c := range *calls {
-		if strings.HasPrefix(c, "import ") && strings.Contains(c, "--verify") {
-			sawImportWithVerify = true
+		if strings.HasPrefix(c, "import ") && strings.Contains(c, "--verify") && strings.Contains(c, "--type image") {
+			sawImportWithVerifyAndType = true
 		}
 	}
-	if !sawImportWithVerify {
-		t.Fatalf("expected import call with --verify, got: %v", *calls)
+	if !sawImportWithVerifyAndType {
+		t.Fatalf("expected import call with --verify and --type image, got: %v", *calls)
 	}
 }
 
