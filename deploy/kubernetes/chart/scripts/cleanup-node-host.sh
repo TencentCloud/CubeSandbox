@@ -129,6 +129,19 @@ function is_entry_self_bind(id,    pid, pmp, rel, expected) {
   # Fallback for partial mountinfo fixtures without parent mount entries.
   return (m_root[id] == m_mp[id])
 }
+
+function parse_mountinfo_fstype(    i) {
+  for (i = 7; i <= NF; i++) {
+    if ($i == "-" && i + 1 <= NF) {
+      return $(i + 1)
+    }
+  }
+  return ""
+}
+
+function is_entry_managed_nested(id) {
+  return is_entry_self_bind(id) || m_fstype[id] == "fuse.juicefs"
+}
 '
 
 is_mounted() {
@@ -173,11 +186,13 @@ unmount_path() {
   return 0
 }
 
-# Lists unique nested self-bind mountpoints strictly beneath $1, deepest paths
+# Lists unique managed nested mountpoints (self-binds or Cube-managed
+# fuse.juicefs mounts such as ${DATA_CUBELET}/storage/jfs and
+# ${DATA_CUBELET}/storage/cubestor/share) strictly beneath $1, deepest paths
 # first, excluding $2 (DATA_SHARED) and anything beneath it.
-# Non-self-bind operator mounts (e.g. NFS, dedicated disks, or cross-directory
+# Non-managed operator mounts (e.g. NFS, dedicated disks, or cross-directory
 # bind mounts) are excluded so cleanup never unmounts or deletes operator data.
-list_nested_self_bind_mounts() {
+list_nested_managed_mounts() {
   local target protected
   target="$(normalize_abs_path "$1")"
   protected="$(normalize_abs_path "${2:-}")"
@@ -194,13 +209,14 @@ list_nested_self_bind_mounts() {
       m_dev[id] = $3
       m_root[id] = unescape_mountinfo($4)
       m_mp[id] = unescape_mountinfo($5)
+      m_fstype[id] = parse_mountinfo_fstype()
       last_id[m_mp[id]] = id
     }
     END {
       for (mp in last_id) {
         if (index(mp, p) != 1 || mp ~ /\n/) continue
         if (prot != "" && (mp == prot || (prot_prefix != "" && index(mp, prot_prefix) == 1))) continue
-        if (is_entry_self_bind(last_id[mp])) {
+        if (is_entry_managed_nested(last_id[mp])) {
           printf "%d\t%s\n", length(mp), mp
         }
       }
@@ -209,8 +225,8 @@ list_nested_self_bind_mounts() {
 }
 
 # Prints offending mountpoint(s) strictly beneath $1 that are outside managed
-# cleanup (non-self-bind operator mounts, $2 / descendants of $2, or newline
-# paths). Outputs nothing when all nested mounts are managed self-binds.
+# cleanup (non-managed operator mounts, $2 / descendants of $2, or newline
+# paths). Outputs nothing when all nested mounts are managed.
 list_unmanaged_nested_mounts() {
   local target protected
   target="$(normalize_abs_path "$1")"
@@ -228,6 +244,7 @@ list_unmanaged_nested_mounts() {
       m_dev[id] = $3
       m_root[id] = unescape_mountinfo($4)
       m_mp[id] = unescape_mountinfo($5)
+      m_fstype[id] = parse_mountinfo_fstype()
       last_id[m_mp[id]] = id
     }
     END {
@@ -237,7 +254,7 @@ list_unmanaged_nested_mounts() {
           print mp
           continue
         }
-        if (mp ~ /\n/ || !is_entry_self_bind(last_id[mp])) {
+        if (mp ~ /\n/ || !is_entry_managed_nested(last_id[mp])) {
           print mp
         }
       }
@@ -275,7 +292,7 @@ unmount_managed_tree() {
     if ! unmount_path "${sub}"; then
       rc=1
     fi
-  done < <(list_nested_self_bind_mounts "${target}" "${protected}")
+  done < <(list_nested_managed_mounts "${target}" "${protected}")
 
   unmanaged="$(list_unmanaged_nested_mounts "${target}" "${protected}")"
   if [[ -n "${unmanaged}" ]]; then
@@ -408,7 +425,7 @@ main() {
     run rm -rf -- "${ivshmem_paths[@]}"
   fi
   if [[ "${DRY_RUN}" == "1" ]] || ! is_mounted "${DATA_CUBELET}"; then
-    if ! has_cubelet_skip "${rm_dirs[@]+"${rm_dirs[@]}"}"; then
+    if cubelet_scheduled_for_removal "${rm_dirs[@]+"${rm_dirs[@]}"}"; then
       run rm -rf -- /data/cubelet-xfs.img || true
     else
       log "WARNING: ${DATA_CUBELET} cleanup was skipped; keeping /data/cubelet-xfs.img"
@@ -469,14 +486,16 @@ main() {
   log "  helm upgrade --install cube ./deploy/kubernetes/chart -n cube-system -f values-tke.yaml -f runtime-values.yaml"
 }
 
-has_cubelet_skip() {
+# Returns 0 when DATA_CUBELET is present in the removal list (i.e. it was
+# cleanly unmounted and not skipped).
+cubelet_scheduled_for_removal() {
   local d
   for d in "$@"; do
     if [[ "${d}" == "${DATA_CUBELET}" ]]; then
-      return 1
+      return 0
     fi
   done
-  return 0
+  return 1
 }
 
 if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then

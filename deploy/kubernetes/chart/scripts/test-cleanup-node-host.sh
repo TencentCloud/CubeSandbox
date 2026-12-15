@@ -50,10 +50,10 @@ assert_eq() {
   fi
 }
 
-# 1. Default loopback XFS topology: /data/cubelet is loopback XFS (dev=7:0, root=/),
-#    so `mount --bind /data/cubelet/state /data/cubelet/state` reports root=/state
-#    instead of /data/cubelet/state. Both stacked /data/cubelet/state and /data/cubelet
-#    must unmount cleanly.
+# 1. Default loopback XFS topology with nested self-bind (/data/cubelet/state,
+#    root=/state) AND leftover Cube-managed fuse.juicefs mounts (/data/cubelet/storage/jfs
+#    and /data/cubelet/storage/cubestor/share). All must unmount deepest-first before
+#    /data/cubelet itself.
 (
   MOUNTINFO_FILE="$TMP_DIR/mountinfo-loopback-xfs"
   CALL_LOG="$TMP_DIR/calls-loopback-xfs.log"
@@ -62,6 +62,8 @@ assert_eq() {
 100 25 7:0 / /data/cubelet rw,relatime shared:50 - xfs /dev/loop0 rw,prjquota
 101 100 7:0 /state /data/cubelet/state rw,relatime shared:51 - xfs /dev/loop0 rw,prjquota
 102 101 7:0 /state /data/cubelet/state rw,relatime shared:51 - xfs /dev/loop0 rw,prjquota
+103 100 0:60 / /data/cubelet/storage/jfs rw,relatime shared:52 - fuse.juicefs JuiceFS:cube rw
+104 100 0:62 / /data/cubelet/storage/cubestor/share rw,relatime shared:53 - fuse.juicefs JuiceFS:cubestor rw
 EOF
   : >"$CALL_LOG"
   DRY_RUN=0
@@ -70,10 +72,12 @@ EOF
 
   unmount_managed_tree "/data/cubelet" "/data/shared" >/dev/null
   expected="$(printf '%s\n' \
+    '/data/cubelet/storage/cubestor/share' \
+    '/data/cubelet/storage/jfs' \
     '/data/cubelet/state' \
     '/data/cubelet/state' \
     '/data/cubelet')"
-  assert_eq "loopback XFS nested self-bind unmount" "$expected" "$(cat "$CALL_LOG")"
+  assert_eq "loopback XFS + fuse.juicefs nested unmount" "$expected" "$(cat "$CALL_LOG")"
 )
 
 # 2. Root-fs self-bind topology: deepest-first unmount, stacked mounts, escaped
