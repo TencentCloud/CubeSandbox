@@ -29,7 +29,8 @@ type CreateCodeContextOptions struct {
 }
 
 // CreateCodeContext starts a kernel on an interpreter that supports /contexts.
-// Call RemoveCodeContext when the kernel is no longer needed.
+// Call RemoveCodeContext when the kernel is no longer needed. If the interpreter
+// returns an ID that fails validation, an error is returned and that kernel keeps running.
 func (s *Sandbox) CreateCodeContext(ctx context.Context, opts CreateCodeContextOptions) (*CodeContext, error) {
 	raw, err := json.Marshal(opts)
 	if err != nil {

@@ -182,21 +182,41 @@ func TestCodeContextRejectsHTML(t *testing.T) {
 }
 
 func TestCodeContextDeadlines(t *testing.T) {
-	c := NewClient(Config{RequestTimeout: 20 * time.Millisecond}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		select {
-		case <-req.Context().Done():
-			return nil, req.Context().Err()
-		case <-time.After(2 * time.Second):
-			return nil, errors.New("request has no deadline")
-		}
-	})}))
-	defer c.Close()
-	sb := &Sandbox{client: c, SandboxID: "sb"}
-	if _, err := sb.ListCodeContexts(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("list: %v", err)
+	// Management calls are bounded by Config.RequestTimeout, execution only by the caller's
+	// context and RunCodeOptions.Timeout. Each half sets the other bound far too long to fire.
+	replyAfter := func(delay time.Duration) *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			select {
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			case <-time.After(delay):
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(`{"type":"result","text":"1","is_main_result":true}`))}, nil
+			}
+		})}
 	}
-	if _, err := sb.RunCodeInContext(context.Background(), "k", "1", RunCodeOptions{Timeout: 20 * time.Millisecond}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("run: %v", err)
+
+	// A short RequestTimeout stops a management call but not an execution that outlasts it.
+	short := NewClient(Config{RequestTimeout: 20 * time.Millisecond}, WithHTTPClient(replyAfter(500*time.Millisecond)))
+	defer short.Close()
+	sb := &Sandbox{client: short, SandboxID: "sb"}
+	if _, err := sb.ListCodeContexts(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("list with short RequestTimeout: %v", err)
+	}
+	if res, err := sb.RunCodeInContext(context.Background(), "k", "1", RunCodeOptions{}); err != nil || res.Text != "1" {
+		t.Errorf("run is bounded by RequestTimeout: %+v, %v", res, err)
+	}
+
+	// With a long RequestTimeout, RunCodeOptions.Timeout alone stops the execution.
+	long := NewClient(Config{RequestTimeout: time.Minute}, WithHTTPClient(replyAfter(time.Minute)))
+	defer long.Close()
+	sb = &Sandbox{client: long, SandboxID: "sb"}
+	runCtx, cancelRun := context.WithTimeout(context.Background(), 10*time.Second) // keeps a regression from hanging
+	defer cancelRun()
+	start := time.Now()
+	_, err := sb.RunCodeInContext(runCtx, "k", "1", RunCodeOptions{Timeout: 20 * time.Millisecond})
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
+		t.Errorf("run with RunCodeOptions.Timeout: %v after %v", err, time.Since(start))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
