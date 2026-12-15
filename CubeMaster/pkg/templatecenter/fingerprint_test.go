@@ -63,6 +63,10 @@ func TestBuildTemplateSpecFingerprintIgnoresRuntimeOverrides(t *testing.T) {
 		{name: "empty-annotations", overrides: &types.ContainerOverrides{Annotations: map[string]string{}}},
 		{name: "annotations", overrides: &types.ContainerOverrides{Annotations: map[string]string{"k": "v"}}},
 		{name: "dns", overrides: &types.ContainerOverrides{DnsConfig: &types.DNSConfig{Servers: []string{"8.8.8.8"}}}},
+		{name: "host-aliases", overrides: &types.ContainerOverrides{HostAliases: []*types.HostAlias{{
+			Ip:        "10.0.0.8",
+			Hostnames: []string{"registry.internal"},
+		}}}},
 		{name: "resources-1c1g", overrides: &types.ContainerOverrides{Resources: &types.Resource{Cpu: "1000m", Mem: "1024Mi"}}},
 		{name: "resources-4c8g", overrides: &types.ContainerOverrides{Resources: &types.Resource{Cpu: "4000m", Mem: "8192Mi"}}},
 		{name: "sc-empty", overrides: &types.ContainerOverrides{SecurityContext: &types.ContainerSecurityContext{}}},

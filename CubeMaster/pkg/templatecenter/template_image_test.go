@@ -990,6 +990,12 @@ func TestGenerateTemplateCreateRequestAppliesHostAliases(t *testing.T) {
 			}},
 		},
 	}
+	// Host aliases are validated and normalized at submission, before the
+	// build job exists; the generated request only copies the result.
+	normalized, err := normalizeTemplateImageRequest(req)
+	if err != nil {
+		t.Fatalf("normalizeTemplateImageRequest failed: %v", err)
+	}
 	artifact := &models.RootfsArtifact{
 		ArtifactID:              "artifact-1",
 		TemplateSpecFingerprint: "fingerprint-1",
@@ -997,7 +1003,7 @@ func TestGenerateTemplateCreateRequestAppliesHostAliases(t *testing.T) {
 		Ext4SizeBytes:           1024,
 		DownloadToken:           "token-1",
 	}
-	got, err := generateTemplateCreateRequest(context.Background(), req, artifact, DockerImageConfig{}, "http://master.example")
+	got, err := generateTemplateCreateRequest(context.Background(), normalized, artifact, DockerImageConfig{}, "http://master.example")
 	if err != nil {
 		t.Fatalf("generateTemplateCreateRequest failed: %v", err)
 	}
@@ -1007,22 +1013,6 @@ func TestGenerateTemplateCreateRequestAppliesHostAliases(t *testing.T) {
 	}}
 	if !reflect.DeepEqual(got.Containers[0].HostAliases, want) {
 		t.Fatalf("HostAliases=%+v, want %+v", got.Containers[0].HostAliases, want)
-	}
-}
-
-func TestGenerateTemplateCreateRequestRejectsHostAlias(t *testing.T) {
-	req := &types.CreateTemplateFromImageReq{
-		Request:           &types.Request{RequestID: "req-1"},
-		SourceImageRef:    "docker.io/library/nginx:latest",
-		TemplateID:        "template-1",
-		WritableLayerSize: "20Gi",
-		ContainerOverrides: &types.ContainerOverrides{
-			HostAliases: []*types.HostAlias{{Ip: "not-an-ip", Hostnames: []string{"registry.internal"}}},
-		},
-	}
-	artifact := &models.RootfsArtifact{ArtifactID: "artifact-1", DownloadToken: "token-1"}
-	if _, err := generateTemplateCreateRequest(context.Background(), req, artifact, DockerImageConfig{}, "http://master.example"); err == nil {
-		t.Fatal("expected invalid host alias ip to fail")
 	}
 }
 

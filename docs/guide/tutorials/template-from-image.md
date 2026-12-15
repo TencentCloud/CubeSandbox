@@ -63,14 +63,14 @@ cubemastercli tpl create-from-image \
 
 The same field on `POST /templates` is `user`. The template build stays privileged so the guest can set up its devices; only the container process user changes.
 
-`--host` adds `/etc/hosts` entries for every sandbox created from the template. Repeat it to add names. Commas share one address, and IPv6 addresses use brackets. `POST /templates` sends the same list as `hosts`: `[{"ip":"10.0.0.8","hostnames":["registry.internal"]}]`. Cubelet writes the file when the sandbox starts. The names are not stored in the rootfs, and they do not change `template_spec_fingerprint`.
+`--host` adds `/etc/hosts` entries for every sandbox created from the template. Repeat it to add names. Commas share one address, and IPv6 addresses use brackets — quote them so the shell keeps the brackets (unquoted `[...]` is a glob pattern in zsh and fails with `no matches found`). `POST /templates` sends the same list as `hosts`: `[{"ip":"10.0.0.8","hostnames":["registry.internal"]}]`. Cubelet writes the file when the sandbox starts. The names are not stored in the rootfs, and they do not change `template_spec_fingerprint`. Names may not contain spaces, tabs, `:`, `#` or control characters; those would change how `/etc/hosts` is parsed.
 
 ```bash
 cubemastercli tpl create-from-image \
   --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
   --writable-layer-size 1G \
   --host      registry.internal:10.0.0.8 \
-  --host      git.internal:[2001:db8::1]
+  --host      'git.internal:[2001:db8::1]'
 ```
 
 ::: warning `/etc/hosts` names are not domain `allow_out` entries

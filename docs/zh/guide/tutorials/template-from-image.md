@@ -63,14 +63,14 @@ cubemastercli tpl create-from-image \
 
 `POST /templates` 的字段名也是 `user`。模板构建仍然保持 privileged，构建过程才能准备设备；变的只是容器进程的用户。
 
-`--host` 给从这个模板创建的沙箱追加 `/etc/hosts`。可以重复传入。逗号表示多个名字共用一个地址，IPv6 地址用方括号。`POST /templates` 的字段是 `hosts`：`[{"ip":"10.0.0.8","hostnames":["registry.internal"]}]`。Cubelet 在沙箱启动时写入这个文件。这些名字不进 rootfs，也不改变 `template_spec_fingerprint`。
+`--host` 给从这个模板创建的沙箱追加 `/etc/hosts`。可以重复传入。逗号表示多个名字共用一个地址，IPv6 地址用方括号，并且要加引号，否则 shell 会把方括号当作通配符（默认 zsh 下会报 `no matches found`）。`POST /templates` 的字段是 `hosts`：`[{"ip":"10.0.0.8","hostnames":["registry.internal"]}]`。Cubelet 在沙箱启动时写入这个文件。这些名字不进 rootfs，也不改变 `template_spec_fingerprint`。名字里不能有空格、Tab、`:`、`#` 或控制字符，否则会改变 `/etc/hosts` 的解析结果。
 
 ```bash
 cubemastercli tpl create-from-image \
   --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
   --writable-layer-size 1G \
   --host      registry.internal:10.0.0.8 \
-  --host      git.internal:[2001:db8::1]
+  --host      'git.internal:[2001:db8::1]'
 ```
 
 ::: warning `/etc/hosts` 里的名字不能当作域名放进 `allow_out`

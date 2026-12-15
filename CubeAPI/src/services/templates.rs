@@ -626,7 +626,7 @@ fn build_template_container_overrides(
         servers: servers.to_vec(),
         searches: Vec::new(),
     });
-    let host_aliases = validate_template_hosts(body.hosts.as_deref())?;
+    let host_aliases = build_template_host_aliases(body.hosts.as_deref());
     let security_context = match body.user.as_deref() {
         Some(user) => Some(parse_template_user(user)?),
         None => None,
@@ -656,42 +656,32 @@ fn build_template_container_overrides(
     }))
 }
 
-fn validate_template_hosts(hosts: Option<&[TemplateHost]>) -> AppResult<Option<Vec<HostAlias>>> {
-    let Some(hosts) = hosts else {
-        return Ok(None);
-    };
+/// Map `hosts` onto CubeMaster's `host_aliases` wire shape: trim, drop
+/// duplicate names and omit the field entirely when nothing was sent.
+///
+/// Validation is CubeMaster's job. Every client (this service and
+/// `cubemastercli`) ends up in `normalizeTemplateImageRequest`, which owns the
+/// single host alias rule, so a second copy here could only drift from it.
+fn build_template_host_aliases(hosts: Option<&[TemplateHost]>) -> Option<Vec<HostAlias>> {
+    let hosts = hosts?;
     let mut out = Vec::new();
     for host in hosts {
-        let ip = host.ip.trim();
-        if ip.parse::<std::net::IpAddr>().is_err() {
-            return Err(AppError::BadRequest(format!("invalid host ip {ip:?}")));
-        }
         let mut names = Vec::new();
         for name in &host.hostnames {
             let name = name.trim();
-            if name.is_empty() || name.contains([' ', '\t', ':']) {
-                return Err(AppError::BadRequest(format!(
-                    "invalid host hostname {name:?}"
-                )));
-            }
             if !names.iter().any(|existing: &String| existing == name) {
                 names.push(name.to_string());
             }
         }
-        if names.is_empty() {
-            return Err(AppError::BadRequest(format!(
-                "host {ip} requires at least one hostname"
-            )));
-        }
         out.push(HostAlias {
-            ip: ip.to_string(),
+            ip: host.ip.trim().to_string(),
             hostnames: names,
         });
     }
     if out.is_empty() {
-        Ok(None)
+        None
     } else {
-        Ok(Some(out))
+        Some(out)
     }
 }
 
@@ -1065,12 +1055,36 @@ mod tests {
             aliases[0].hostnames,
             vec!["registry.internal".to_string(), "git.internal".to_string()]
         );
+    }
 
-        body.hosts = Some(vec![TemplateHost {
-            ip: "not-an-ip".to_string(),
-            hostnames: vec!["registry.internal".to_string()],
-        }]);
-        assert!(build_template_container_overrides(&body, None).is_err());
+    /// CubeAPI only maps `hosts` onto the wire shape; CubeMaster owns the
+    /// single validation rule, so an invalid entry must still be forwarded
+    /// instead of being rejected here.
+    #[test]
+    fn build_template_container_overrides_forwards_unvalidated_hosts() {
+        for (ip, hostnames) in [
+            ("not-an-ip", vec!["registry.internal"]),
+            (
+                "10.0.0.8",
+                vec!["registry.internal\n10.0.0.9 evil.internal"],
+            ),
+            ("10.0.0.8", vec!["registry.internal #comment"]),
+            ("10.0.0.8", vec![]),
+        ] {
+            let mut body = sample_request();
+            body.hosts = Some(vec![TemplateHost {
+                ip: ip.to_string(),
+                hostnames: hostnames.iter().map(|name| name.to_string()).collect(),
+            }]);
+            let aliases = build_template_container_overrides(&body, None)
+                .expect("overrides")
+                .expect("some")
+                .host_aliases
+                .expect("host aliases");
+            assert_eq!(aliases.len(), 1);
+            assert_eq!(aliases[0].ip, ip);
+            assert_eq!(aliases[0].hostnames, hostnames);
+        }
     }
 
     #[test]

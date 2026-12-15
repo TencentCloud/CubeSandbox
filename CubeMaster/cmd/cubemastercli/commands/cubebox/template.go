@@ -936,7 +936,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.StringSliceFlag{Name: "env", Usage: "set environment variable, KEY=VALUE format; repeat for multiple envs. Merged over the image ENV (same key overrides, like docker run -e)"},
 		cli.StringFlag{Name: "user", Usage: "container user for the template build and later sandboxes: uid, uid:gid, username, or username:gid (gid must be numeric). Omit to keep the default root user"},
 		cli.StringSliceFlag{Name: "dns", Usage: "set container DNS nameserver; repeat for multiple servers"},
-		cli.StringSliceFlag{Name: "host", Usage: "extra /etc/hosts entry as hostname:ip; repeat to add names. Several names can share one address with commas. IPv6 addresses use brackets, e.g. --host registry.internal:10.0.0.8 --host git.internal:[2001:db8::1]"},
+		cli.StringSliceFlag{Name: "host", Usage: "extra /etc/hosts entry as hostname:ip; repeat to add names. Several names can share one address with commas. Quote IPv6 addresses so the shell keeps the brackets, e.g. --host registry.internal:10.0.0.8 --host 'git.internal:[2001:db8::1]'"},
 		cli.IntFlag{Name: "probe", Usage: "enable HTTP GET probe on the specified port (e.g. --probe 9000); sets period_ms=100 and probe_timeout_ms=300, with timeout_ms taken from --probe-timeout"},
 		cli.StringFlag{Name: "probe-path", Value: "/health", Usage: "HTTP path for the readiness probe (default: /health); only effective when --probe is set"},
 		cli.DurationFlag{Name: "probe-timeout", Value: 30 * time.Second, Usage: "overall probe timeout as a duration (default: 30s, e.g. 90s or 2m); only effective when --probe is set; raise it for guests that need a long boot before the probe endpoint listens, e.g. Android starts adbd after 1-2 minutes"},
@@ -1810,6 +1810,9 @@ func parseHostAliasFlags(values []string) ([]*types.HostAlias, error) {
 	return out, nil
 }
 
+// splitHostAliasFlag only parses the flag syntax. Address and hostname rules
+// belong to CubeMaster, which every client reaches through
+// normalizeTemplateImageRequest; a second copy here could only drift from it.
 func splitHostAliasFlag(value string) ([]string, string, error) {
 	value = strings.TrimSpace(value)
 	var namesPart, ip string
@@ -1824,15 +1827,12 @@ func splitHostAliasFlag(value string) ([]string, string, error) {
 		namesPart = value[:idx]
 		ip = value[idx+1:]
 	}
-	if net.ParseIP(strings.TrimSpace(ip)) == nil {
-		return nil, "", fmt.Errorf("invalid host %q: expected hostname:ip", value)
-	}
 	ip = strings.TrimSpace(ip)
 	rawNames := strings.Split(namesPart, ",")
 	names := make([]string, 0, len(rawNames))
 	for _, name := range rawNames {
 		name = strings.TrimSpace(name)
-		if name == "" || strings.ContainsAny(name, " \t") || strings.Contains(name, ":") {
+		if name == "" {
 			return nil, "", fmt.Errorf("invalid host %q: expected hostname:ip", value)
 		}
 		names = append(names, name)
@@ -1856,6 +1856,10 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 	enableInjectEnvd := c.Bool("enable-inject-envd")
 	kernelCmdline := c.StringSlice("kernel-cmdline-append")
 	user := strings.TrimSpace(c.String("user"))
+
+	if len(cmds) == 0 && len(args) == 0 && len(rawEnvs) == 0 && len(dnsServers) == 0 && len(hostFlags) == 0 && probePort == 0 && !c.IsSet("cpu") && !c.IsSet("memory") && !enableInjectEnvd && len(kernelCmdline) == 0 && user == "" {
+		return nil, nil
+	}
 
 	overrides := &types.ContainerOverrides{}
 	if len(cmds) > 0 {
