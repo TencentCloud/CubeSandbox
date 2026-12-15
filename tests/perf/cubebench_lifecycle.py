@@ -333,6 +333,8 @@ class Node:
     def __init__(self, node_id, ip):
         self.id = node_id
         self.ip = ip
+        # Shown in the report instead of addresses; raw samples keep name/ip.
+        self.label = "node"
 
     @property
     def name(self):
@@ -605,6 +607,9 @@ class Ctx:
         self.node_a, self.node_b = pick_nodes(
             nodes, os.environ.get("CUBE_BENCH_NODE_A", ""),
             os.environ.get("CUBE_BENCH_NODE_B", ""), access.local_ips)
+        self.node_a.label = "node A"
+        if self.node_b is not None:
+            self.node_b.label = "node B"
         # A scoped create also demands snapshot storage on the node (CubeMaster
         # template_locality filter), which some deployments do not report; on a
         # single node pinning buys nothing, so only pin when there is a choice.
@@ -903,7 +908,7 @@ def section_template_build(ctx, rep):
                 except Exception as exc:  # noqa: BLE001
                     rep.note(f"could not delete benchmark template {tid}: {exc}")
     variants = [("full build (rootfs built)", "full"), ("artifact reused", "reused")]
-    rep.table(f"Template build on {node.name} (image already local)", variants, [
+    rep.table(f"Template build on {node.label} (image already local)", variants, [
         ("build_ms", "Build after image stage", "ms"),
         ("probe_ms", "Probe wait", "ms"),
         ("build_excl_probe_ms", "Build excluding probe wait", "ms"),
@@ -916,7 +921,7 @@ def section_template_build(ctx, rep):
              "\"artifact reused\" never showed UNPACKING/BUILDING_EXT4 and are reported apart.")
     if not probe_seen:
         rep.note(f"Probe wait not measured: no Cubelet-stat probe trace for the build sandbox in "
-                 f"{ctx.cubelet_log_dir} on {node.name} (run on the node or set CUBE_BENCH_NODE_EXEC).")
+                 f"{ctx.cubelet_log_dir} on {node.label} (run on the node or set CUBE_BENCH_NODE_EXEC).")
 
 
 # ---------------------------------------------------------------------------
@@ -946,12 +951,12 @@ def section_create_from_template(ctx, rep):
 
             parallel(c, work)
             kill_quiet(ctx, *handles)
-    rep.table(f"Create from template on {node.name}", [(f"c={c}", f"c={c}") for c in tiers], [
+    rep.table(f"Create from template on {node.label}", [(f"c={c}", f"c={c}") for c in tiers], [
         ("api_ms", "Control plane returned", "ms"),
         ("ready_ms", "Guest command passes", "ms"),
     ])
     rep.note(f"Target concurrency is CUBE_BENCH_TARGET_CONCURRENCY={ctx.target_c}. Every sample runs "
-             f"on {node.name}" + (" (pinned with distribution_scope)" if ctx.pin_nodes else "")
+             f"on {node.label}" + (" (pinned with distribution_scope)" if ctx.pin_nodes else "")
              + " and counts only once `true` runs in the guest.")
 
 
@@ -1021,8 +1026,8 @@ def section_start_from_snapshot(ctx, rep):
                 kill_quiet(ctx, h)
                 delete_snapshot_quiet(ctx, snap)
     rep.table("Start from snapshot", [
-        (f"same node ({a.name})", "same"),
-        (f"cross node ({a.name} -> {ctx.node_b.name if ctx.node_b else '-'}, cold)", "cross"),
+        ("same node (node A)", "same"),
+        ("cross node (node A -> node B, cold)", "cross"),
     ], [
         ("api_ms", "Control plane returned", "ms"),
         ("ready_ms", "Guest command passes and marker present", "ms"),
@@ -1173,7 +1178,7 @@ def section_pause(ctx, rep):
         r1 = rep.sample("r1", node=a.name)
         r2 = rep.sample("r2", node=a.name, expected_dirty_bytes=expected_bytes)
         kill_quiet(ctx, pause_sample(ctx, rep, r1, r2, a, mb, expected_bytes))
-    rep.table(f"Pause on {a.name}", [
+    rep.table(f"Pause on {a.label}", [
         (f"round 1: warm template, {mb} MiB block", "r1"),
         (f"round 2: after resume, 1 page dirty per {ctx.pause_stride}", "r2"),
     ], [
@@ -1198,7 +1203,7 @@ def section_pause(ctx, rep):
              "changed since the last restore. Round-2 mechanisms: "
              f"{', '.join(f'{k}={v}' for k, v in sorted(mechanisms.items())) or 'not measured'}.")
     if not any(s.get("written_bytes") is not None for s in rep.samples):
-        rep.note(f"Bytes written not measured: {ctx.vmm_log} is not readable on {a.name} "
+        rep.note(f"Bytes written not measured: {ctx.vmm_log} is not readable on {a.label} "
                  "(run on the node, or set CUBE_BENCH_NODE_EXEC / VMM_LOG); the incremental "
                  "check could not run.")
     if not ctx.pause_timing_dir:
@@ -1255,8 +1260,8 @@ def section_resume(ctx, rep):
             s = rep.sample("cross", node=f"{a.name}->{b.name}")
             kill_quiet(ctx, resume_sample(ctx, rep, s, shared, a, b, token, remote=True))
     rep.table("Resume", [
-        (f"same node ({a.name})", "same"),
-        (f"cross node ({a.name} -> {ctx.node_b.name if ctx.node_b else '-'})", "cross"),
+        ("same node (node A)", "same"),
+        ("cross node (node A -> node B)", "cross"),
     ], [
         ("api_ms", "connect returned", "ms"),
         ("ready_ms", "Guest command via proxy passes, data intact", "ms"),
@@ -1324,7 +1329,7 @@ def section_destroy(ctx, rep):
                     rep.exclude(s, "residue_unmeasured", "node residue read failed")
                 else:
                     rep.exclude(s, "residue", "; ".join(left[:5]))
-    rep.table(f"Destroy on {a.name}", [("running", "running"), ("paused", "paused")], [
+    rep.table(f"Destroy on {a.label}", [("running", "running"), ("paused", "paused")], [
         ("api_ms", "DELETE returned", "ms"),
         ("gone_ms", "CubeMaster no longer lists it", "ms"),
         ("residue_clear_ms", "No writable disk or mount left on node", "ms"),
@@ -1334,7 +1339,7 @@ def section_destroy(ctx, rep):
                  f"runtime dir or file under {ctx.residue_roots} on the node "
                  f"{ctx.residue_grace:.0f} s after deletion is excluded as residue.")
     else:
-        rep.note(f"Residue not checked: {a.name} is not this host and CUBE_BENCH_NODE_EXEC is not set.")
+        rep.note(f"Residue not checked: {a.label} is not this host and CUBE_BENCH_NODE_EXEC is not set.")
 
 
 # ---------------------------------------------------------------------------
@@ -1388,7 +1393,7 @@ def section_volume(ctx, rep):
                     ctx.cube.volume_destroy(vol)
             except Exception:  # noqa: BLE001 - cleanup only
                 pass
-    rep.table(f"Volume hot-plug on {a.name}", [("attach", "attach")], [
+    rep.table(f"Volume hot-plug on {a.label}", [("attach", "attach")], [
         ("api_ms", "Attach API returned", "ms"),
         ("writable_ms", "Guest path writable", "ms"),
     ])
@@ -1443,7 +1448,7 @@ def section_autopause(ctx, rep):
             guest_ready(ctx, rep, s, h, t0, cmd=f"cat {MARKER_PATH}", expect=token)
     finally:
         kill_quiet(ctx, *handles)
-    rep.table(f"Auto-pause to next available on {a.name}", [
+    rep.table(f"Auto-pause to next available on {a.label}", [
         ("data plane (request through proxy wakes it)", "data"),
         ("control plane (connect)", "control"),
     ], [
@@ -1462,6 +1467,7 @@ def section_autopause(ctx, rep):
 def section_proxy(ctx, rep):
     local_node = next((n for n in ctx.nodes if n.ip in ctx.access.local_ips), None)
     node = local_node or ctx.node_a
+    label = node.label if node.label != "node" else "the local Cubelet node"
     caller = node.ip if local_node else source_ip_towards(node.ip)
     h = create_ready(ctx, ctx.template, node)
     try:
@@ -1477,7 +1483,7 @@ def section_proxy(ctx, rep):
             if rc != 0:
                 raise RuntimeError(f"exit {rc}")
         except Exception as exc:  # noqa: BLE001
-            rep.skip(f"direct endpoint {endpoint} is not reachable from this host ({exc}); "
+            rep.skip(f"the direct guest port is not reachable from this host ({exc}); "
                      "run on a Cubelet node")
             return
         for mode in ("keepalive", "newconn"):
@@ -1499,11 +1505,11 @@ def section_proxy(ctx, rep):
                         rep.exclude(s, "command_failed", exc)
     finally:
         kill_quiet(ctx, h)
-    rep.table(f"Guest command latency on {node.name}", [
+    rep.table(f"Guest command latency on {label}", [
         ("via CubeProxy, keep-alive", "proxy-keepalive"),
-        (f"direct {endpoint}, keep-alive", "direct-keepalive"),
+        ("direct guest port, keep-alive", "direct-keepalive"),
         ("via CubeProxy, new connection", "proxy-newconn"),
-        (f"direct {endpoint}, new connection", "direct-newconn"),
+        ("direct guest port, new connection", "direct-newconn"),
     ], [("cmd_ms", "envd process.Start `true`", "ms")])
     rows = []
     for mode, label in (("keepalive", "keep-alive"), ("newconn", "new connection")):
@@ -1596,7 +1602,7 @@ def section_concurrent_write(ctx, rep):
                 rep.exclude(s, "warmup")
     finally:
         kill_quiet(ctx, h)
-    rep.table(f"Guest write throughput on {a.name} ({mb} MiB per file, {flag})", [
+    rep.table(f"Guest write throughput on {a.label} ({mb} MiB per file, {flag})", [
         ("1 writer, 1 file", "single"),
         (f"{n} writers, {n} separate files", "multi"),
     ], [("mbps", "Aggregate throughput", "MiB/s")])
@@ -1689,11 +1695,11 @@ def section_concurrent_pause(ctx, rep):
                 kill_quiet(ctx, *handles)
     tiers = [(f"c={c}", f"c={c}") for c in ctx.pause_tiers]
     if parallel_ok:
-        rep.table(f"Concurrent pause on {a.name} (backend {backend or 'n/a'}: parallel export)",
+        rep.table(f"Concurrent pause on {a.label} (backend {backend or 'n/a'}: parallel export)",
                   tiers, [("pause_ms", "Pause per sandbox (concurrent)", "ms")])
         rep.note(f"Parallel export detected by {method}; all pauses of a tier start together.")
     else:
-        rep.table(f"Concurrent pause on {a.name} (backend {backend or 'n/a'}: "
+        rep.table(f"Concurrent pause on {a.label} (backend {backend or 'n/a'}: "
                   "UNSUPPORTED PARALLEL EXPORT, queued)", tiers, [
                       ("pause_ms", "Pause service time (one at a time)", "ms"),
                       ("queue_ms", "Queued: unsupported parallel export", "ms"),
@@ -1726,8 +1732,8 @@ SECTIONS = {
 def run_section(section, ctx):
     title, fn = SECTIONS[section]
     rep = Report(section, title)
-    rep.note(f"Node A = {ctx.node_a.name} ({ctx.node_a.ip})"
-             + (f", node B = {ctx.node_b.name} ({ctx.node_b.ip})." if ctx.node_b else "."))
+    rep.note("Node A hosts the same-node samples" + (
+        "; node B is the cross-node target." if ctx.node_b else "; no node B (single-node cluster)."))
     fn(ctx, rep)
     return rep
 

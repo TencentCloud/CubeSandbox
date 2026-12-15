@@ -558,6 +558,15 @@ class SectionTests(unittest.TestCase):
         self.assertIn("decided by CUBE_BENCH_PAUSE_PARALLEL", rep.markdown())
 
 
+class AnonymityTests(unittest.TestCase):
+    def test_report_shows_no_addresses(self):
+        ip = re.compile(r"\b(\d{1,3}\.){3}\d{1,3}\b")
+        for section in lc.SECTIONS:
+            rep, _ = run(section)
+            self.assertIsNone(ip.search(rep.markdown()), f"{section}:\n{rep.markdown()}")
+        self.assertIn("same node (node A)", run("5.3")[0].markdown())
+
+
 class MainTests(unittest.TestCase):
     def test_main_writes_markdown_and_json(self):
         cluster = FakeCluster()
