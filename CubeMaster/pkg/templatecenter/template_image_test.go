@@ -1891,6 +1891,15 @@ func TestResolveRedoAffectedNodesAndJFSHostFactGroups(t *testing.T) {
 	require.True(t, scoped)
 	require.Equal(t, []*node.Node{nodeA2, nodeA1}, affected)
 
+	nodeA1.NodeLabels = map[string]string{constants.LabelMachineType: "T"}
+	nodeA2.NodeLabels = map[string]string{constants.LabelMachineType: "T"}
+	nodeA2.HostFacts.HostKernelRelease = "6.6.2"
+	affected, scoped = resolveRedoAffectedNodes("tpl-1", "cubebox", "cubestor", false, []*node.Node{nodeA2})
+	require.True(t, scoped)
+	require.ElementsMatch(t, []*node.Node{nodeA1, nodeA2}, affected)
+	nodeA1.NodeLabels, nodeA2.NodeLabels = nil, nil
+	nodeA2.HostFacts.HostKernelRelease = "5.15.0"
+
 	// JFS targeting a node without HostFacts falls back conservatively to cluster-wide (scoped=false).
 	affected, scoped = resolveRedoAffectedNodes("tpl-1", "cubebox", "jfs", false, []*node.Node{nodeNoFacts})
 	require.False(t, scoped)
@@ -2370,8 +2379,12 @@ func TestPrepareRedoTemplateReplicasScopedInUse(t *testing.T) {
 		cleanupCalls++
 		return nil
 	})
-	patches.ApplyFunc(markJFSRedoReplicaRowsUnavailable, func(context.Context, string, []*node.Node) error { return nil })
-	patches.ApplyFunc(deleteJFSRedoReplicaRows, func(context.Context, string, []*node.Node) error { return nil })
+	patches.ApplyFunc(cleanupSharedRedoLocators, func(context.Context, string, []models.TemplateReplica, []templateCleanupLocator, string) error {
+		cleanupCalls++
+		return nil
+	})
+	patches.ApplyFunc(markJFSRedoReplicaRowsUnavailable, func(context.Context, string, []string) error { return nil })
+	patches.ApplyFunc(deleteJFSRedoReplicaRows, func(context.Context, string, []string) error { return nil })
 
 	var mu sync.Mutex
 	var seenHostIDs []string
@@ -2432,6 +2445,18 @@ func TestPrepareRedoTemplateReplicasScopedInUse(t *testing.T) {
 	require.Contains(t, seenHostIDs, "node-a")
 	require.Subset(t, []string{"node-b", "node-a"}, seenHostIDs)
 	require.Equal(t, 2, cleanupCalls)
+
+	// A peer still using the old kernel must block destructive redo.
+	nodeA.NodeLabels = map[string]string{constants.LabelMachineType: "T"}
+	nodeB.NodeLabels = map[string]string{constants.LabelMachineType: "T"}
+	nodeB.HostFacts.HostKernelRelease = "6.6.2"
+	for _, backend := range []string{"jfs", "cubestor"} {
+		seenHostIDs = nil
+		err := prepareRedoTemplateReplicas(context.Background(), "tpl-prep", "cubebox", nil, []*node.Node{nodeB}, backend)
+		require.ErrorIs(t, err, ErrTemplateInUse)
+		require.Contains(t, seenHostIDs, "node-a")
+		require.Equal(t, 2, cleanupCalls)
+	}
 }
 
 func TestRunRedoTemplateImageJobBuildingExt4ChecksClusterWideInUseBeforeDestructivePrepare(t *testing.T) {

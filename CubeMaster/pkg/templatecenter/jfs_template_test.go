@@ -6,6 +6,7 @@ package templatecenter
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -18,6 +19,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
@@ -167,14 +170,14 @@ func TestJFSRedoReplicaRowsBecomeUnavailableBeforeDelete(t *testing.T) {
 		Status:            ReplicaStatusReady,
 	}).Error)
 
-	require.NoError(t, markJFSRedoReplicaRowsUnavailable(context.Background(), "tpl-a", []*node.Node{target}))
+	require.NoError(t, markJFSRedoReplicaRowsUnavailable(context.Background(), "tpl-a", []string{variantID}))
 	var marked models.TemplateReplica
 	require.NoError(t, db.Table(constants.TemplateReplicaTableName).
 		Where("template_id = ? AND template_variant_id = ?", "tpl-a", variantID).
 		First(&marked).Error)
 	require.Equal(t, ReplicaStatusFailed, marked.Status)
 
-	require.NoError(t, deleteJFSRedoReplicaRows(context.Background(), "tpl-a", []*node.Node{target}))
+	require.NoError(t, deleteJFSRedoReplicaRows(context.Background(), "tpl-a", []string{variantID}))
 	var count int64
 	require.NoError(t, db.Table(constants.TemplateReplicaTableName).
 		Where("template_id = ? AND template_variant_id = ?", "tpl-a", variantID).
@@ -412,4 +415,133 @@ func TestCubestorRedoCleanupExpandsSelectedVariantToHealthyNodes(t *testing.T) {
 		"10.0.0.2|" + variantA + "|cubestor",
 		"10.0.0.3|" + variantA + "|cubestor",
 	}, cleaned)
+}
+
+func sharedNode(id, kernel, mt string) *node.Node {
+	return &node.Node{InsID: id, Healthy: true, NodeLabels: map[string]string{constants.LabelMachineType: mt}, HostFacts: &node.HostFacts{CPUIDHash: "cpu", HostKernelRelease: kernel}}
+}
+
+func TestSharedVariantRollingUpgrade(t *testing.T) {
+	t.Cleanup(localcache.ResetNodeCacheForTest())
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { sqlDB.Close() })
+	require.NoError(t, db.AutoMigrate(&models.TemplateReplica{}))
+	old := store.db
+	store.db = db
+	t.Cleanup(func() { store.db = old })
+	a, b := sharedNode("a", "6.6.1", "T"), sharedNode("b", "6.6.2", "T")
+	idA, _ := jfsNodeVariantID("tpl", a)
+	idB, _ := jfsNodeVariantID("tpl", b)
+	r := replicaStatusToModel("tpl", "cubebox", ReplicaStatus{NodeID: a.ID(), TemplateVariantID: idA, OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(a.HostFacts), OriginMachineType: "T", Status: ReplicaStatusReady})
+	require.NoError(t, db.Create(r).Error)
+	check := func(target *node.Node, want string) {
+		t.Helper()
+		got, err := resolveReadyJFSTemplateVariant(context.Background(), "tpl", target)
+		if want == "" {
+			require.ErrorIs(t, err, ErrTemplateHasNoReadyReplica)
+		} else {
+			require.NoError(t, err)
+		}
+		require.Equal(t, want, got)
+	}
+	check(b, idA) // removed builder
+	peer := sharedNode("heartbeat", "", "T")
+	check(peer, idA)
+	require.Empty(t, templateBuildTargets("jfs", true, []*node.Node{peer}))
+	peer.HostFacts.CPUIDHash = ""
+	check(peer, "")
+	check(sharedNode("missing-kernel", "", ""), "")
+	rebound := sharedNode(a.ID(), "6.6.1", "rebound")
+	localcache.SetNodeForTest(rebound)
+	check(b, "")
+	check(sharedNode("peer", "6.6.2", "rebound"), idA)
+	localcache.SetNodeForTest(sharedNode(a.ID(), "6.6.1", ""))
+	check(sharedNode("c", "6.6.1", "other"), "")
+	check(sharedNode("d", "6.6.1", ""), "")
+	foreign := sharedNode("e", "6.6.2", "T")
+	foreign.HostFacts.CPUIDHash = "other"
+	check(foreign, "")
+	check(nil, idA)
+	require.NoError(t, db.Model(r).Update("origin_machine_type", "").Error)
+	check(b, "")
+	localcache.SetNodeForTest(a) // label bound after creation
+	check(b, idA)
+	require.NoError(t, db.Model(r).Update("origin_host_facts_json", "").Error)
+	check(b, idA) // legacy writer, live builder
+	exact := &models.TemplateReplica{TemplateID: "tpl", NodeID: b.ID(), TemplateVariantID: idB, Status: ReplicaStatusReady, OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(b.HostFacts), OriginMachineType: "T"}
+	require.NoError(t, db.Create(exact).Error)
+	check(b, idB)
+	require.NoError(t, db.Model(exact).Update("cleanup_required", true).Error)
+	check(b, idA)
+	require.NoError(t, db.Model(r).Update("status", ReplicaStatusFailed).Error)
+	check(b, "")
+}
+
+func TestSharedVariantBuildAndRedo(t *testing.T) {
+	t.Cleanup(localcache.ResetNodeCacheForTest())
+	a, b, c := sharedNode("a", "6.6.1", "T"), sharedNode("b", "6.6.2", "T"), sharedNode("c", "6.6.1", "other")
+	for _, backend := range []string{"jfs", "cubestor"} {
+		require.Len(t, templateBuildTargets(backend, true, []*node.Node{a, b}), 1)
+		require.Len(t, templateBuildTargets(backend, true, []*node.Node{a, b, c}), 2)
+	}
+	ids := planPhysicalVariants("tpl", []*node.Node{a, c}, nil)
+	require.NotEqual(t, ids[a], ids[c])
+	rows := []models.TemplateReplica{{NodeID: "a", TemplateVariantID: ids[a], OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(a.HostFacts), OriginMachineType: "T"}, {NodeID: "c", TemplateVariantID: ids[c], OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(c.HostFacts), OriginMachineType: "other"}}
+	locs := jfsRedoCleanupLocators("tpl", rows, []*node.Node{b})
+	require.Len(t, locs, 1)
+	require.Equal(t, ids[a], locs[0].TemplateVariantID)
+	require.Equal(t, b.ID(), locs[0].NodeID)
+	require.NotEqual(t, ids[a], planPhysicalVariants("tpl", []*node.Node{c}, rows)[c])
+}
+
+func TestSharedVariantLegacyLiveBuilderKeepsBindingBoundary(t *testing.T) {
+	t.Cleanup(localcache.ResetNodeCacheForTest())
+	old := sharedNode("builder", "6.6.1", "")
+	id, _ := jfsNodeVariantID("tpl", old)
+	row := models.TemplateReplica{NodeID: old.ID(), TemplateVariantID: id}
+	// The heartbeat has advanced since the build. Its kernel is no longer
+	// evidence about the package, but its unbound label is still authoritative.
+	localcache.SetNodeForTest(sharedNode("builder", "6.6.2", ""))
+	locs := jfsRedoCleanupLocators("tpl", []models.TemplateReplica{row}, []*node.Node{sharedNode("foreign", "6.6.1", "T")})
+	require.Empty(t, locs)
+	locs = jfsRedoCleanupLocators("tpl", []models.TemplateReplica{row}, []*node.Node{sharedNode("unbound", "6.6.1", "")})
+	require.Len(t, locs, 1)
+}
+
+func TestSharedVariantExactLegacyFallbackAfterRemoval(t *testing.T) {
+	t.Cleanup(localcache.ResetNodeCacheForTest())
+	old := sharedNode("builder", "6.6.1", "")
+	id, _ := jfsNodeVariantID("tpl", old)
+	rows := []models.TemplateReplica{{NodeID: old.ID(), TemplateVariantID: id}}
+	require.Len(t, jfsRedoCleanupLocators("tpl", rows, []*node.Node{sharedNode("peer", "6.6.1", "")}), 1)
+	require.Empty(t, jfsRedoCleanupLocators("tpl", rows, []*node.Node{sharedNode("peer", "6.6.2", "")}))
+	saved := redoTemplateInUse
+	t.Cleanup(func() { redoTemplateInUse = saved })
+	redoTemplateInUse = func(context.Context, string, string) (bool, error) { return true, nil }
+	for _, backend := range []string{"jfs", "cubestor"} {
+		err := prepareRedoTemplateReplicas(context.Background(), "tpl", "cubebox", rows, []*node.Node{sharedNode("peer", "6.6.1", "T")}, backend)
+		require.ErrorIs(t, err, ErrTemplateInUse)
+	}
+}
+
+func BenchmarkSharedVariantRedoSelection(b *testing.B) {
+	nodes := make([]*node.Node, 512)
+	rows := make([]models.TemplateReplica, len(nodes))
+	for i := range nodes {
+		mt := fmt.Sprintf("group-%d", i)
+		n := sharedNode(fmt.Sprintf("node-%d", i), "6.6.2", mt)
+		nodes[i] = n
+		rows[len(nodes)-1-i] = models.TemplateReplica{NodeID: n.ID(), TemplateVariantID: fmt.Sprintf("tpl-hf1-%016x", i), OriginMachineType: mt, OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(n.HostFacts)}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if len(jfsRedoCleanupLocators("tpl", rows, nodes)) != len(rows) {
+			b.Fatal("incomplete cleanup plan")
+		}
+	}
 }

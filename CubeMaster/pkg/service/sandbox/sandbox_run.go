@@ -54,10 +54,9 @@ var readEvacuationProxyRouteFn = localcache.ReadProxyRoute
 // publishSandboxRouteInvalidateFn broadcasts a cross-replica route expiry.
 var publishSandboxRouteInvalidateFn = localcache.PublishSandboxRouteInvalidate
 
-// JFSTemplateVariantResolver verifies that the variant selected for a
-// target host-fact class was built successfully. Templatecenter wires the DB
-// lookup during CubeMaster initialization.
-type JFSTemplateVariantResolver func(ctx context.Context, templateID, variantID string) (string, error)
+// JFSTemplateVariantResolver returns the physical package selected for the
+// scheduled node. A nil target is allowed only for a rootfs-only cold boot.
+type JFSTemplateVariantResolver func(ctx context.Context, templateID string, target *node.Node) (string, error)
 
 var jfsTemplateVariantResolver JFSTemplateVariantResolver
 
@@ -429,55 +428,15 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 			"JFS template variant resolver is not initialized")
 	}
 	rootfsOnly := strings.EqualFold(strings.TrimSpace(annotations[constants.CubeAnnotationRestoreRootfsOnly]), "true")
-	var variantID string
-	var hasHostFacts bool
-	if c.selectHost.HostFacts != nil {
-		variantID, _, hasHostFacts = hostcompat.TemplateVariantID(
-			logicalID,
-			c.selectHost.HostFacts.CPUIDHash,
-			c.selectHost.HostFacts.HostKernelRelease,
-		)
+	resolved, err := jfsTemplateVariantResolver(c.ctx, logicalID, c.selectHost)
+	if err != nil && rootfsOnly {
+		resolved, err = jfsTemplateVariantResolver(c.ctx, logicalID, nil)
 	}
-	if !hasHostFacts {
-		if !rootfsOnly {
-			if c.selectHost.HostFacts == nil {
-				return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-					"node %s has no host facts for JFS template %s", c.selectHost.ID(), logicalID)
-			}
-			return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-				"node %s has incomplete cpuid_hash/host_kernel_release for JFS template %s",
-				c.selectHost.ID(), logicalID)
-		}
-		// Rootfs-only cold boot does not restore guest memory, so any READY
-		// variant of the template shares the same rootfs image.
-		resolved, err := jfsTemplateVariantResolver(c.ctx, logicalID, "")
-		if err != nil || strings.TrimSpace(resolved) == "" {
-			return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-				"JFS template %s has no ready variant for rootfs-only boot on node %s: %v",
-				logicalID, c.selectHost.ID(), err)
-		}
-		annotations[constants.CubeAnnotationJFSTemplateVariantID] = strings.TrimSpace(resolved)
-		return nil
-	}
-	resolved, err := jfsTemplateVariantResolver(c.ctx, logicalID, variantID)
-	if err != nil {
-		if rootfsOnly {
-			resolved, err = jfsTemplateVariantResolver(c.ctx, logicalID, "")
-			if err == nil && strings.TrimSpace(resolved) != "" {
-				annotations[constants.CubeAnnotationJFSTemplateVariantID] = strings.TrimSpace(resolved)
-				return nil
-			}
-		}
+	if err != nil || strings.TrimSpace(resolved) == "" {
 		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-			"JFS template %s has no ready variant for node %s: %v",
-			logicalID, c.selectHost.ID(), err)
+			"JFS template %s has no ready variant for node %s: %v", logicalID, c.selectHost.ID(), err)
 	}
-	if strings.TrimSpace(resolved) != variantID {
-		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-			"JFS template %s variant mapping mismatch for node %s",
-			logicalID, c.selectHost.ID())
-	}
-	annotations[constants.CubeAnnotationJFSTemplateVariantID] = variantID
+	annotations[constants.CubeAnnotationJFSTemplateVariantID] = resolved
 	return nil
 }
 

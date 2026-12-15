@@ -93,10 +93,10 @@ func TestBindJFSTemplateVariant(t *testing.T) {
 					constants.CubeAnnotationJFSTemplateVariantPolicy: hostcompat.VariantPolicyV1,
 				}},
 			}
-			SetJFSTemplateVariantResolver(func(_ context.Context, logicalID, compatKey string) (string, error) {
+			SetJFSTemplateVariantResolver(func(_ context.Context, logicalID string, target *node.Node) (string, error) {
 				got, _, ok := hostcompat.TemplateVariantID(logicalID, "sha256:cpu", "5.15.0")
-				if !ok || compatKey == "" {
-					t.Fatalf("resolver received logical=%q compat=%q", logicalID, compatKey)
+				if !ok || target != host {
+					t.Fatalf("resolver received logical=%q target=%v", logicalID, target)
 				}
 				return got, nil
 			})
@@ -194,10 +194,10 @@ func TestBindTemplateReplicaComponentVersionsSharedRemoteAndSnapshot(t *testing.
 		SetTemplateReplicaComponentResolver(nil)
 	})
 
-	wantVariant, _, ok := hostcompat.TemplateVariantID("tpl-shared", "sha256:bm", "6.6.0")
+	wantVariant, _, ok := hostcompat.TemplateVariantID("tpl-shared", "sha256:bm", "6.6.1")
 	assert.True(t, ok)
-	SetJFSTemplateVariantResolver(func(_ context.Context, _, variantID string) (string, error) {
-		return variantID, nil
+	SetJFSTemplateVariantResolver(func(_ context.Context, id string, target *node.Node) (string, error) {
+		return wantVariant, nil
 	})
 	var gotVariant string
 	var gotAllowAny bool
@@ -207,11 +207,12 @@ func TestBindTemplateReplicaComponentVersionsSharedRemoteAndSnapshot(t *testing.
 	})
 
 	for _, backend := range []string{constants.SnapshotBackendJFS, constants.SnapshotBackendCubestor} {
-		// Shared-remote v1 uses the resolved variant without cross-variant fallback.
+		// The selected node has a newer kernel. Both the request and the
+		// component lookup must use the 6.6.1 builder's physical ID.
 		c := &createSandboxContext{
 			selectHost: &node.Node{
 				InsID:     "node-bm",
-				HostFacts: &node.HostFacts{CPUIDHash: "sha256:bm", HostKernelRelease: "6.6.0"},
+				HostFacts: &node.HostFacts{CPUIDHash: "sha256:bm", HostKernelRelease: "6.6.2"},
 			},
 			cubeletReq: &cubeboxv1.RunCubeSandboxRequest{Annotations: map[string]string{
 				constants.CubeAnnotationStorageBackend:           backend,
@@ -220,6 +221,8 @@ func TestBindTemplateReplicaComponentVersionsSharedRemoteAndSnapshot(t *testing.
 			}},
 		}
 		assert.NoError(t, c.bindJFSTemplateVariant())
+		assert.Equal(t, wantVariant, c.cubeletReq.Annotations[constants.CubeAnnotationJFSTemplateVariantID])
+		assert.Equal(t, "hf1", c.cubeletReq.Annotations[constants.CubeAnnotationJFSTemplateVariantPolicy])
 		c.bindTemplateReplicaComponentVersions()
 		assert.Equal(t, wantVariant, gotVariant, backend)
 		assert.False(t, gotAllowAny, backend)

@@ -83,7 +83,7 @@ func resolveRedoAffectedNodes(templateID, instanceType, backend string, needsFul
 	if len(targets) == 0 {
 		return nil, false
 	}
-	targetVariants := make(map[string]struct{}, len(targets))
+	targetGroups := make(map[string]struct{}, len(targets))
 	seenNodeIDs := make(map[string]struct{}, len(targets))
 	affected := make([]*node.Node, 0, len(targets))
 	appendUnique := func(n *node.Node) {
@@ -96,23 +96,21 @@ func resolveRedoAffectedNodes(templateID, instanceType, backend string, needsFul
 		affected = append(affected, n)
 	}
 	for _, target := range targets {
-		variantID, ok := jfsNodeVariantID(templateID, target)
+		group, ok := sharedBuildGroup(target)
 		if !ok {
 			return nil, false
 		}
-		targetVariants[variantID] = struct{}{}
+		targetGroups[group] = struct{}{}
 		appendUnique(target)
 	}
-	// Only peers sharing a target's JFS variant can read/execute the same
-	// shared rootfs files; candidates without HostFacts have no computable
-	// variant ID and cannot host that variant. (Target nodes themselves fail
-	// closed above if any lacks HostFacts.)
+	// Include every peer that could restore a package built by this group,
+	// even when the peer has already upgraded its kernel.
 	for _, candidate := range healthyTemplateNodes(instanceType) {
-		variantID, ok := jfsNodeVariantID(templateID, candidate)
+		group, ok := sharedRestoreGroup(candidate)
 		if !ok {
 			continue
 		}
-		if _, match := targetVariants[variantID]; !match {
+		if _, match := targetGroups[group]; !match {
 			continue
 		}
 		appendUnique(candidate)
@@ -263,25 +261,7 @@ func failedRedoScope(replicas []models.TemplateReplica) []string {
 	return failedScope
 }
 
-func jfsRedoVariantIDs(templateID string, targets []*node.Node) []string {
-	variantIDs := make([]string, 0, len(targets))
-	seen := make(map[string]struct{}, len(targets))
-	for _, target := range targets {
-		variantID, ok := jfsNodeVariantID(templateID, target)
-		if !ok {
-			continue
-		}
-		if _, exists := seen[variantID]; exists {
-			continue
-		}
-		seen[variantID] = struct{}{}
-		variantIDs = append(variantIDs, variantID)
-	}
-	return variantIDs
-}
-
-func markJFSRedoReplicaRowsUnavailable(ctx context.Context, templateID string, targets []*node.Node) error {
-	variantIDs := jfsRedoVariantIDs(templateID, targets)
+func markJFSRedoReplicaRowsUnavailable(ctx context.Context, templateID string, variantIDs []string) error {
 	if len(variantIDs) == 0 {
 		return nil
 	}
@@ -294,8 +274,7 @@ func markJFSRedoReplicaRowsUnavailable(ctx context.Context, templateID string, t
 		}).Error
 }
 
-func deleteJFSRedoReplicaRows(ctx context.Context, templateID string, targets []*node.Node) error {
-	variantIDs := jfsRedoVariantIDs(templateID, targets)
+func deleteJFSRedoReplicaRows(ctx context.Context, templateID string, variantIDs []string) error {
 	if len(variantIDs) == 0 {
 		return nil
 	}
@@ -305,22 +284,33 @@ func deleteJFSRedoReplicaRows(ctx context.Context, templateID string, targets []
 }
 
 func prepareRedoTemplateReplicas(ctx context.Context, templateID, instanceType string, existingReplicas []models.TemplateReplica, targets []*node.Node, backend string) error {
-	if err := ensureRedoTemplateNotInUse(ctx, templateID, instanceType, backend, false, targets); err != nil {
+	backend = pinnedCleanupBackend(backend)
+	shared := constants.IsSharedRemoteBackend(backend)
+	var locators []templateCleanupLocator
+	var clusterWide bool
+	if shared {
+		locators, clusterWide = planSharedRedoCleanup(templateID, existingReplicas, targets)
+	}
+	if err := ensureRedoTemplateNotInUse(ctx, templateID, instanceType, backend, clusterWide, targets); err != nil {
 		return err
 	}
-	backend = pinnedCleanupBackend(backend)
-	if constants.IsSharedRemoteBackend(backend) {
-		if err := markJFSRedoReplicaRowsUnavailable(ctx, templateID, targets); err != nil {
+	if shared {
+		ids := make([]string, 0, len(locators))
+		for _, l := range locators {
+			ids = append(ids, l.TemplateVariantID)
+		}
+		if err := markJFSRedoReplicaRowsUnavailable(ctx, templateID, ids); err != nil {
 			return fmt.Errorf("mark old %s template variant replicas unavailable before redo: %w", backend, err)
 		}
+		// Reuse one plan for the DB and physical cleanup. A label update during
+		// cleanup must never change the set of rows being deleted.
+		if err := cleanupSharedRedoLocators(ctx, templateID, existingReplicas, locators, backend); err != nil {
+			return fmt.Errorf("cleanup shared template replicas before redo: %w", err)
+		}
+		return deleteJFSRedoReplicaRows(ctx, templateID, ids)
 	}
 	if err := cleanupTemplateReplicasOnNodes(ctx, templateID, existingReplicas, targets, backend); err != nil {
 		return fmt.Errorf("cleanup template replicas before redo snapshot: %w", err)
-	}
-	if constants.IsSharedRemoteBackend(backend) {
-		if err := deleteJFSRedoReplicaRows(ctx, templateID, targets); err != nil {
-			return fmt.Errorf("delete old %s template variant replicas before redo: %w", backend, err)
-		}
 	}
 	return nil
 }
@@ -392,12 +382,21 @@ func resolveRedoTargets(instanceType string, req *types.RedoTemplateFromImageReq
 		return nil, ErrNoFailedTemplateReplicas
 	}
 	failedSet := make(map[string]struct{}, len(failedScope))
-	failedVariants := make(map[string]struct{}, len(replicas))
-	for _, replica := range replicas {
-		if replicaNeedsRedo(replica) {
-			if variantID := strings.TrimSpace(replica.TemplateVariantID); variantID != "" {
-				failedVariants[variantID] = struct{}{}
-			}
+	index := indexRestoreTargets(req.TemplateID, targets, hasLegacyVariants(replicas))
+	failedGroups := make(map[restoreKey]bool)
+	for i := range replicas {
+		r := &replicas[i]
+		if !replicaNeedsRedo(*r) || r.TemplateVariantID == "" {
+			continue
+		}
+		key, _, ok := replicaRestoreKey(req.TemplateID, r)
+		if ok {
+			failedGroups[key] = true
+		}
+	}
+	for key := range failedGroups {
+		for _, n := range index[key] {
+			failedSet[n.ID()] = struct{}{}
 		}
 	}
 	for _, item := range failedScope {
@@ -410,12 +409,6 @@ func resolveRedoTargets(instanceType string, req *types.RedoTemplateFromImageReq
 	for _, target := range targets {
 		if target == nil {
 			continue
-		}
-		if variantID, ok := jfsNodeVariantID(req.TemplateID, target); ok {
-			if _, failed := failedVariants[variantID]; failed {
-				filtered = append(filtered, target)
-				continue
-			}
 		}
 		if _, ok := failedSet[target.ID()]; ok {
 			filtered = append(filtered, target)

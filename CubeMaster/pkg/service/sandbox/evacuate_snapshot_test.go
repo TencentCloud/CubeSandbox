@@ -325,8 +325,8 @@ func TestBindJFSTemplateVariantFallsBackForRootfsOnly(t *testing.T) {
 	origResolver := jfsTemplateVariantResolver
 	t.Cleanup(func() { jfsTemplateVariantResolver = origResolver })
 
-	jfsTemplateVariantResolver = func(_ context.Context, templateID, variantID string) (string, error) {
-		if variantID == "" {
+	jfsTemplateVariantResolver = func(_ context.Context, templateID string, target *node.Node) (string, error) {
+		if target == nil {
 			return templateID + "-hf1-anyready", nil
 		}
 		return "", errors.New("no exact variant")

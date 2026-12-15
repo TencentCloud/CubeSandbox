@@ -15,7 +15,6 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline"
@@ -74,7 +73,7 @@ func resolveTemplateNodes(instanceType string, scope []string) ([]*node.Node, er
 // templateBuildTargets narrows the nodes a template is built on.
 //
 // Shared-remote backends (jfs, cubestor) keep template objects in a shared
-// remote tree that every node mounts and partition templates by CPU/kernel
+// remote tree that every node mounts and partition templates by
 // restore compatibility, so one representative of every known host-fact class
 // builds a physical variant.
 func templateBuildTargets(backend string, variants bool, nodes []*node.Node) []*node.Node {
@@ -86,7 +85,7 @@ func templateBuildTargets(backend string, variants bool, nodes []*node.Node) []*
 		if n == nil || n.HostFacts == nil {
 			continue
 		}
-		key, ok := hostcompat.VariantKey(n.HostFacts.CPUIDHash, n.HostFacts.HostKernelRelease)
+		key, ok := sharedBuildGroup(n)
 		if !ok {
 			continue
 		}
