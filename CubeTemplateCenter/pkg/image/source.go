@@ -93,7 +93,7 @@ func prepareNativeSource(ctx context.Context, spec SourceSpec) (*PreparedSource,
 	platOpt := remote.WithPlatform(defaultPlatform())
 	jobsOpt := remote.WithJobs(jobs)
 
-	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(auth), platOpt, jobsOpt)
+	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(registryTransport()), platOpt, jobsOpt)
 	if err != nil {
 		return nil, fmt.Errorf("native export failed to resolve image %q (if this is a multi-arch index, verify the requested platform exists): %w", spec.ImageRef, err)
 	}
