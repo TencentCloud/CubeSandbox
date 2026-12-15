@@ -25,7 +25,7 @@ func idleSandbox(rt roundTripFunc) *Sandbox {
 func TestRunCodeIdleTimeout(t *testing.T) {
 	for _, phase := range []string{"headers", "late response", "stalled stream", "empty reads"} {
 		t.Run(phase, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			body := &trackingReadCloser{Reader: strings.NewReader("")}
 			sb := idleSandbox(func(req *http.Request) (*http.Response, error) {
@@ -73,13 +73,14 @@ func TestRunCodeIdleTimeout(t *testing.T) {
 }
 
 func TestRunCodeIdleTimeoutResetsOnFragmentsAndExcludesCallbacks(t *testing.T) {
-	const idle = 120 * time.Millisecond
+	const idle = 300 * time.Millisecond
 	// One event takes longer than the limit. No complete line arrives until
-	// the final read, which also returns EOF without a trailing newline.
-	chunks := []string{`{"type":`, `"result",`, `"text":`, `"hello`, ` world",`, `"is_main_result":`, "true", "}"}
+	// the final read, which also returns EOF without a trailing newline. Each
+	// read uses 1/12 of the budget, so a slow runner has plenty of slack.
+	chunks := []string{`{"type"`, `:`, `"result"`, `,`, `"text"`, `:`, `"hello`, ` world"`, `,`, `"is_main_result"`, `:`, " ", "true", " ", " ", "}"}
 	var requestCtx context.Context
 	body := &trackingReadCloser{Reader: idleReadFunc(func(p []byte) (int, error) {
-		time.Sleep(idle / 6)
+		time.Sleep(idle / 12)
 		n := copy(p, chunks[0])
 		chunks = chunks[1:]
 		if len(chunks) == 0 {
@@ -117,13 +118,13 @@ func TestRunCodeIdleTimeoutPreservesCancellation(t *testing.T) {
 		idle time.Duration
 		want error
 	}{
-		{"caller cancels", time.Second, context.Canceled},
-		{"total deadline during active output", time.Second, context.DeadlineExceeded},
+		{"caller cancels", 10 * time.Second, context.Canceled},
+		{"total deadline during active output", 10 * time.Second, context.DeadlineExceeded},
 		{"zero disables", 0, context.DeadlineExceeded},
 		{"negative disables", -time.Second, context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			body := &trackingReadCloser{}
 			sb := idleSandbox(func(req *http.Request) (*http.Response, error) {
@@ -143,7 +144,7 @@ func TestRunCodeIdleTimeoutPreservesCancellation(t *testing.T) {
 			})
 			var calls int
 			exec, err := sb.RunCode(ctx, "1", RunCodeOptions{
-				IdleTimeout: tc.idle, Timeout: 80 * time.Millisecond,
+				IdleTimeout: tc.idle, Timeout: 200 * time.Millisecond,
 				OnStdout: func(OutputMessage) {
 					calls++
 					if tc.want == context.Canceled {

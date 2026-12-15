@@ -67,8 +67,10 @@ When `WithHTTPClient` is used with a shared `*http.Client`, `Client.Close` also 
 
 `RunCodeOptions.Timeout` limits the entire request. Set `IdleTimeout` to limit
 the wait for response headers and each subsequent wait for response bytes.
-Even a partial NDJSON line counts as progress. Parsing and synchronous callbacks
-do not use the idle budget. A callback must return before execution can finish.
+Even a partial NDJSON line counts as progress. Progress only restarts the idle
+budget: bytes that arrive as it runs out are not kept, and the call returns the
+idle timeout error. Parsing and synchronous callbacks do not use the idle budget.
+A callback must return before execution can finish.
 
 ```go
 exec, err := sb.RunCode(ctx, code, cubesandbox.RunCodeOptions{
