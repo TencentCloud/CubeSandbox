@@ -70,6 +70,7 @@ func TestPostgres_Run_Fresh(t *testing.T) {
 		t.Fatalf("migrate.Run (fresh postgres): %v", err)
 	}
 	assertPGHeadSchema(t, db)
+	assertLegacyPauseSnapshotInsert(ctx, t, db)
 }
 
 // TestPostgres_Run_Idempotent verifies re-running on an already-migrated DB is a no-op.

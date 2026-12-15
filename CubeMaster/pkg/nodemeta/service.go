@@ -204,39 +204,24 @@ func GetPersistedNodeHostFacts(ctx context.Context, nodeID string) (*HostFacts, 
 	return n.HostFacts, true
 }
 
-func lookupNodeForMachineType(nodeID, nodeIP string) (*node.Node, bool) {
-	nodeID = strings.TrimSpace(nodeID)
-	nodeIP = strings.TrimSpace(nodeIP)
-	if nodeID != "" {
-		if n, ok := localcache.GetNode(nodeID); ok && n != nil {
-			return n, true
-		}
-	}
-	if nodeIP != "" {
-		if n, ok := localcache.GetNodesByIp(nodeIP); ok && nodeIdentityMatches(nodeID, n) {
-			return n, true
-		}
-	}
-	return nil, false
-}
-
 // NodeMachineType returns the persisted machine-type label of a node from the
 // local cache (CubeOps labels_json mirrored by the metadata sync). Works for
 // unhealthy nodes too.
 func NodeMachineType(nodeID, nodeIP string) string {
-	if n, ok := lookupNodeForMachineType(nodeID, nodeIP); ok {
-		return machineTypeOf(n.NodeLabels)
+	trimmedID := strings.TrimSpace(nodeID)
+	n, ok := localcache.LookupNode(trimmedID, nodeIP)
+	if !ok || !nodeIdentityMatches(trimmedID, n) {
+		return ""
 	}
-	return ""
+	return machineTypeOf(n.NodeLabels)
 }
 
 // ResolveSourceMachineType returns the machine-type label for a restore source.
-// Live node metadata wins while the origin node is still in the cluster view so
-// operator rebinds/unbinds take effect immediately; once the origin node is
-// gone, it falls back to the machine type frozen at capture time.
+// A non-empty live label wins so operator rebinds take effect immediately;
+// otherwise the value frozen at pause is used.
 func ResolveSourceMachineType(nodeID, nodeIP, frozen string) string {
-	if n, ok := lookupNodeForMachineType(nodeID, nodeIP); ok {
-		return machineTypeOf(n.NodeLabels)
+	if live := NodeMachineType(nodeID, nodeIP); live != "" {
+		return live
 	}
 	return strings.TrimSpace(frozen)
 }

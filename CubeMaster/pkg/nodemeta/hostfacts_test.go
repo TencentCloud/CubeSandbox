@@ -41,9 +41,6 @@ func TestRestoreMatchFactsJSON_Empty(t *testing.T) {
 	}
 }
 
-// NodeMachineType is the cross-package protocol: restoreplace reads the same
-// label key, so a silent trim/empty-map regression here would drop resume back
-// to the strict HostFacts path without any error.
 func TestNodeIdentityMatches(t *testing.T) {
 	labels := map[string]string{constants.LabelMachineType: "intel-k66"}
 	same := &node.Node{InsID: "node-1", NodeLabels: labels}
@@ -63,6 +60,36 @@ func TestNodeIdentityMatches(t *testing.T) {
 	}
 	if nodeIdentityMatches("node-1", nil) {
 		t.Fatal("nil node should not match")
+	}
+}
+
+// NodeMachineType is the cross-package protocol: restoreplace reads the same
+// label key, so a silent trim/empty-map regression here would drop resume back
+// to the strict HostFacts path without any error.
+func TestNodeMachineType(t *testing.T) {
+	restore := localcache.ResetNodeCacheForTest()
+	defer restore()
+	localcache.SetNodeForTest(&node.Node{
+		InsID:      "node-1",
+		IP:         "10.0.0.1",
+		NodeLabels: map[string]string{constants.LabelMachineType: " intel-k66 "},
+	})
+	localcache.SetNodeForTest(&node.Node{InsID: "node-2", IP: "10.0.0.2"})
+
+	if got := NodeMachineType(" node-1 ", "10.0.0.1"); got != "intel-k66" {
+		t.Fatalf("by id = %q, want intel-k66", got)
+	}
+	if got := NodeMachineType("", "10.0.0.1"); got != "intel-k66" {
+		t.Fatalf("by ip = %q, want intel-k66", got)
+	}
+	if got := NodeMachineType("node-x", "10.0.0.1"); got != "" {
+		t.Fatalf("reused ip = %q, want empty", got)
+	}
+	if got := NodeMachineType("node-2", "10.0.0.2"); got != "" {
+		t.Fatalf("unlabeled node = %q, want empty", got)
+	}
+	if got := NodeMachineType("node-missing", "10.0.0.9"); got != "" {
+		t.Fatalf("offline node = %q, want empty", got)
 	}
 }
 
@@ -100,12 +127,12 @@ func TestResolveSourceMachineType(t *testing.T) {
 		}
 	})
 
-	t.Run("online unbind clears frozen", func(t *testing.T) {
+	t.Run("online empty label falls back to frozen", func(t *testing.T) {
 		restore := localcache.ResetNodeCacheForTest()
 		defer restore()
 		localcache.SetNodeForTest(&node.Node{InsID: "node-a", IP: "10.0.0.1"})
-		if got := ResolveSourceMachineType("node-a", "10.0.0.1", "intel-k66"); got != "" {
-			t.Fatalf("unbound online node = %q, want empty", got)
+		if got := ResolveSourceMachineType("node-a", "10.0.0.1", "intel-k66"); got != "intel-k66" {
+			t.Fatalf("unbound online node = %q, want frozen intel-k66", got)
 		}
 	})
 

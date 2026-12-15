@@ -6,7 +6,8 @@
 // shared by Pause Resume and from-snapshot Create: origin node first; leave
 // the origin only when staying would fail and the snapshot is S3
 // remote_ready. Cross-node memory restore requires the origin cpuid_hash; when
-// the origin declares a machine-type label the target must share it and the
+// a source machine type is recorded (live while the origin is in the node view,
+// frozen at capture once it is gone) the target must share it and the
 // host_kernel_release comparison is skipped, otherwise both cpuid_hash and
 // host_kernel_release must match.
 package restoreplace
@@ -61,9 +62,11 @@ type Input struct {
 	// Kind is MemoryRestore for pause/rollback/from-full-snapshot and
 	// FilesystemColdBoot for a create from a filesystem-only snapshot.
 	Kind Kind
-	// SourceMachineType is the source node's machine-type label value. When
-	// set, candidates must share this label and the source cpuid_hash; the
-	// host_kernel_release comparison is skipped.
+	// SourceMachineType is the recorded machine-type label of the restore source:
+	// the live value while the origin is in the node view and non-empty,
+	// otherwise the value frozen at capture. When set, candidates must share
+	// this label and the source cpuid_hash; the host_kernel_release comparison
+	// is skipped.
 	SourceMachineType string
 	// Nodes already rejected for this restore.
 	ExcludeNodes []string

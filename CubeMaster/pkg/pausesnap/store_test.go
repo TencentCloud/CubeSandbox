@@ -38,12 +38,21 @@ func TestBeginFreezesOriginMachineType(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.Equal(t, "intel-k66", list[0].OriginMachineType)
+	bySandboxes, err := ListBySandboxes(ctx, []string{"sb-mt"})
+	require.NoError(t, err)
+	require.Equal(t, "intel-k66", bySandboxes["sb-mt"].OriginMachineType)
 
 	_, err = Begin(ctx, "sb-blank", "node-blank", "10.0.0.2", "cubebox", "s3")
 	require.NoError(t, err)
 	blank, err := GetBySandbox(ctx, "sb-blank")
 	require.NoError(t, err)
 	require.Empty(t, blank.OriginMachineType)
+
+	_, err = Begin(ctx, "sb-absent", "node-absent", "10.0.0.3", "cubebox", "s3")
+	require.NoError(t, err)
+	absent, err := GetBySandbox(ctx, "sb-absent")
+	require.NoError(t, err)
+	require.Empty(t, absent.OriginMachineType)
 }
 
 func TestPluginVolumeIDsFromJSON(t *testing.T) {
