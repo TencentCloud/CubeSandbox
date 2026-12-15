@@ -131,18 +131,9 @@ func pauseSpecDir(entry *storage.SnapshotCatalogEntry) string {
 	return strings.TrimSpace(entry.SnapshotPath)
 }
 
-// pauseSpecDirFor is where this Resume reads sandbox_spec.json from, with the
-// disk holding it mounted.
-//
-// Same-node that is the pause package, found through the catalog and mounted
-// on demand because Finalize seals and unmounts it after Pause. Cross-node
-// there is no package to look up: the Create entry already imported a copy of
-// the very same disk under the sandbox's own name, so the spec is read from
-// there and the catalog is never consulted.
+// pauseSpecDirFor is where this Resume reads sandbox_spec.json from: the pause
+// package, found through the catalog.
 func pauseSpecDirFor(ctx context.Context, req *cubebox.RunCubeSandboxRequest, backend, snapID string) (string, error) {
-	if imp := storage.CrossNodeSandboxImport(req.GetAnnotations()); imp != nil {
-		return imp.EnsureMetadata(ctx)
-	}
 	entry, err := storage.GetLocalSnapshotFor(ctx, backend, snapID)
 	if err != nil {
 		return "", fmt.Errorf("load pause snapshot catalog %s: %w", snapID, err)
@@ -150,11 +141,7 @@ func pauseSpecDirFor(ctx context.Context, req *cubebox.RunCubeSandboxRequest, ba
 	if !strings.EqualFold(strings.TrimSpace(entry.Kind), storage.CatalogKindPauseSnapshot) {
 		return "", fmt.Errorf("snapshot %s kind=%q is not pause_snapshot", snapID, entry.Kind)
 	}
-	specDir := pauseSpecDir(entry)
-	if err := storage.MountS3MetadataAt(ctx, backend, snapID, specDir); err != nil {
-		return "", fmt.Errorf("mount pause metadata for sandbox_spec: %w", err)
-	}
-	return specDir, nil
+	return pauseSpecDir(entry), nil
 }
 
 func writePauseSandboxSpec(snapshotPath string, runReq *cubebox.RunCubeSandboxRequest) error {
@@ -195,10 +182,8 @@ type pauseRestoreBinding struct {
 	requestID          string
 	desiredSandboxID   string
 	attachedAt         string
-	remoteUUIDs        string
 	idlePolicyID       string
 	idleTimeoutSeconds string
-	crossNode          bool
 }
 
 func pauseRestoreBindingFrom(req *cubebox.RunCubeSandboxRequest, snapshotID, backend string) pauseRestoreBinding {
@@ -209,17 +194,12 @@ func pauseRestoreBindingFrom(req *cubebox.RunCubeSandboxRequest, snapshotID, bac
 		requestID:          req.GetRequestID(),
 		desiredSandboxID:   strings.TrimSpace(ann[constants.MasterAnnotationDesiredSandboxID]),
 		attachedAt:         strings.TrimSpace(ann[constants.MasterAnnotationRuntimeSnapshotAttachedAt]),
-		remoteUUIDs:        strings.TrimSpace(ann[constants.MasterAnnotationSnapshotRemoteUUIDs]),
 		idlePolicyID:       strings.TrimSpace(ann[idlePolicyKey]),
 		idleTimeoutSeconds: strings.TrimSpace(ann[idleTimeoutSecondsKey]),
-		crossNode:          isCrossNodeRestore(ann),
 	}
 }
 
 // applyTo stamps the binding back onto the request the packed spec replaced.
-// Losing remoteUUIDs here sends the rootfs path down the clone branch instead
-// of using the volume imported from S3, and on a node that never held the
-// package there is no snapshot to clone from.
 func (b pauseRestoreBinding) applyTo(req *cubebox.RunCubeSandboxRequest) {
 	if req.Annotations == nil {
 		req.Annotations = map[string]string{}
@@ -242,12 +222,6 @@ func (b pauseRestoreBinding) applyTo(req *cubebox.RunCubeSandboxRequest) {
 	req.Annotations[constants.MasterAnnotationAppSnapshotVersion] = constants.AppSnapshotVersionV2
 	if strings.TrimSpace(req.GetBackend()) == "" {
 		req.Backend = b.backend
-	}
-	if b.remoteUUIDs != "" {
-		req.Annotations[constants.MasterAnnotationSnapshotRemoteUUIDs] = b.remoteUUIDs
-	}
-	if b.crossNode {
-		req.Annotations[constants.MasterAnnotationSnapshotCrossNode] = "true"
 	}
 	// Never inherit stale pre-pause idle policy annotations from the packed
 	// Create spec; apply only the values carried by this Resume request.

@@ -24,7 +24,7 @@ func storageBackendFromCreate(req *sandboxtypes.CreateCubeSandboxReq) string {
 	return strings.TrimSpace(req.Annotations[constants.CubeAnnotationStorageBackend])
 }
 
-// stampCreateRequestBackend writes a normalized xfs|s3|jfs|cubestor backend onto the
+// stampCreateRequestBackend writes a normalized xfs|jfs|cubestor backend onto the
 // create request and the Master→Cubelet annotation. Empty input is a no-op
 // so callers that omit backend keep the historical request shape.
 func stampCreateRequestBackend(req *sandboxtypes.CreateCubeSandboxReq, backend string) error {
@@ -79,7 +79,7 @@ func resolvePersistedCreateBackend(req *sandboxtypes.CreateCubeSandboxReq) (stri
 
 func isPinnedSnapshotBackend(raw string) bool {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case constants.SnapshotBackendXFS, constants.SnapshotBackendS3,
+	case constants.SnapshotBackendXFS,
 		constants.SnapshotBackendJFS, constants.SnapshotBackendCubestor:
 		return true
 	default:

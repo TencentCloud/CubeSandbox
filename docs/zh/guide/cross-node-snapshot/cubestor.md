@@ -263,7 +263,7 @@ cubeCubestor:
 
 - **本地盘配额**：默认 `cubeCubestor.localQuota: "1024G"`，要求宿主机 `/data/cubelet` 所在 XFS 文件系统以 `prjquota` 挂载（未挂载时自动跳过配额并打印告警，不影响启动；设为 `"0"` 可显式关闭）。
 - **文件描述符上限**：`cubestord` 与同 Pod 的 JuiceFS 客户端继承容器运行时的 `RLIMIT_NOFILE`。高密度节点请将 containerd / kubelet 默认 nofile 设为不少于 `524288`，避免打开大量 overlay 时报 `EMFILE`。
-- **前端与端口**：生产保持默认 `cubeCubestor.frontend.type: nvme`（重启后内核可自动重连；`nbd` 不会自动重连）。若同时启用 `cubeS3lvol`，须将 `cubeCubestor.frontend.port` 改为与 `4420` 不同的端口。
+- **前端与端口**：生产保持默认 `cubeCubestor.frontend.type: nvme`（重启后内核可自动重连；`nbd` 不会自动重连）。
 - **修改内置 Redis 密码**：变更 `cubeCubestor.metadata.password` 会立即滚动专用 Redis，请在维护窗口排空计算节点后操作。
 - **首次格式化 Job 失败**：凭据或桶地址填错时，修正配置后删除失败的 Job 再重新执行 `helm upgrade`：
   ```bash

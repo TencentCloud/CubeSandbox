@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Tencent Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Local checkpoint and same-node restore on an explicitly selected XFS/S3 template."""
+"""Local checkpoint and same-node restore on an explicitly selected shared/local template."""
 from dataclasses import replace
 import os
 
@@ -19,8 +19,8 @@ def test_local_checkpoint_and_user_snapshot_restore(request, sdk_backend, sdk_e2
     backend = os.environ.get("WEBHOOK_TEST_STORAGE_BACKEND")
     log = os.environ.get("WEBHOOK_TEST_RECEIVER_LOG")
     subscription = os.environ.get("WEBHOOK_TEST_SUBSCRIPTION_ID")
-    if sdk_backend != "cubesandbox" or backend not in {"xfs", "s3"} or not log or not subscription:
-        pytest.skip("explicit XFS/S3 READY template, receiver and Master endpoint required")
+    if sdk_backend != "cubesandbox" or backend not in {"xfs", "jfs", "cubestor"} or not log or not subscription:
+        pytest.skip("explicit xfs/jfs/cubestor READY template, receiver and Master endpoint required")
     sandbox = request.getfixturevalue("sdk_sandbox")
     snapshot = restored = None
     session = requests.Session()

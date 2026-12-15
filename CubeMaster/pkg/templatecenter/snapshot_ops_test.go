@@ -7,7 +7,6 @@ package templatecenter
 import (
 	"context"
 	"errors"
-	"fmt"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	"strings"
 	"testing"
@@ -619,7 +618,7 @@ func TestRunSnapshotCreateJobWritesThinReplica(t *testing.T) {
 	}
 }
 
-func TestRunSnapshotCreateJobPersistsS3RemoteUUIDs(t *testing.T) {
+func TestRunSnapshotCreateJobPersistsSharedRemoteStatus(t *testing.T) {
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
@@ -632,7 +631,7 @@ func TestRunSnapshotCreateJobPersistsS3RemoteUUIDs(t *testing.T) {
 	})
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
 	patches.ApplyFunc(getSnapshotRecord, func(ctx context.Context, snapshotID string) (*models.SnapshotRecord, error) {
-		return &models.SnapshotRecord{SnapshotID: snapshotID, Backend: constants.SnapshotBackendS3}, nil
+		return &models.SnapshotRecord{SnapshotID: snapshotID, Backend: constants.SnapshotBackendJFS}, nil
 	})
 	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
 		return nil, gorm.ErrRecordNotFound
@@ -651,7 +650,7 @@ func TestRunSnapshotCreateJobPersistsS3RemoteUUIDs(t *testing.T) {
 	patches.ApplyFunc(registerTemplateReplicaForSnapshot, func(templateID, nodeID string, sizeBytes int64) {})
 
 	if err := runSnapshotCreateJob(context.Background(), "job-1", "sb-1", "node-a", "10.0.0.1", &sandboxtypes.CreateCubeSandboxReq{
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		InstanceType: "cubebox",
 		Annotations: map[string]string{
 			constants.CubeAnnotationAppSnapshotTemplateID: "snap-1",
@@ -664,73 +663,14 @@ func TestRunSnapshotCreateJobPersistsS3RemoteUUIDs(t *testing.T) {
 	if persisted == nil {
 		t.Fatal("expected updateSnapshotFields")
 	}
-	if persisted["export_uuids"] != `{"rootfs":"r1","memory":"m1"}` {
-		t.Fatalf("export_uuids=%v", persisted["export_uuids"])
+	if _, ok := persisted["export_uuids"]; ok {
+		t.Fatalf("shared-backend snapshots must not write export_uuids, got %v", persisted["export_uuids"])
 	}
 	if persisted["remote_status"] != constants.RemoteStatusInProgress {
 		t.Fatalf("remote_status=%v", persisted["remote_status"])
 	}
 }
 
-func TestRunSnapshotCreateJobEmptyRemoteUUIDsMarksFailedNotJobError(t *testing.T) {
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-
-	var persisted map[string]any
-	patches.ApplyFunc(cubelet.CommitSandbox, func(ctx context.Context, calleeEp string, req *cubeboxv1.CommitSandboxRequest) (*cubeboxv1.CommitSandboxResponse, error) {
-		return &cubeboxv1.CommitSandboxResponse{
-			Ret: &errorcodev1.Ret{RetCode: errorcodev1.ErrorCode_Success},
-		}, nil
-	})
-	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
-	patches.ApplyFunc(getSnapshotRecord, func(ctx context.Context, snapshotID string) (*models.SnapshotRecord, error) {
-		return &models.SnapshotRecord{SnapshotID: snapshotID, Backend: constants.SnapshotBackendS3}, nil
-	})
-	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
-		return nil, gorm.ErrRecordNotFound
-	})
-	patchSnapshotCompletionForTest(patches)
-	patches.ApplyFunc(UpsertReplica, func(ctx context.Context, templateID, instanceType string, replica ReplicaStatus) error {
-		return nil
-	})
-	patches.ApplyFunc(updateSnapshotFields, func(ctx context.Context, templateID string, fields map[string]any) error {
-		persisted = fields
-		return nil
-	})
-	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, fields map[string]any) error { return nil })
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
-	patches.ApplyFunc(setTemplateRequestCache, func(templateID string, req *sandboxtypes.CreateCubeSandboxReq) error { return nil })
-	patches.ApplyFunc(registerTemplateReplicaForSnapshot, func(templateID, nodeID string, sizeBytes int64) {})
-
-	if err := runSnapshotCreateJob(context.Background(), "job-1", "sb-1", "node-a", "10.0.0.1", &sandboxtypes.CreateCubeSandboxReq{
-		Backend:      constants.SnapshotBackendS3,
-		InstanceType: "cubebox",
-		Annotations: map[string]string{
-			constants.CubeAnnotationAppSnapshotTemplateID: "snap-1",
-		},
-	}, &sandboxtypes.CreateCubeSandboxReq{
-		Request: &sandboxtypes.Request{RequestID: "req-1"},
-	}); err != nil {
-		t.Fatalf("runSnapshotCreateJob returned error: %v", err)
-	}
-	if persisted == nil {
-		t.Fatal("expected updateSnapshotFields")
-	}
-	if persisted["status"] != StatusReady {
-		t.Fatalf("status=%v, want READY", persisted["status"])
-	}
-	if persisted["remote_status"] != constants.RemoteStatusFailed {
-		t.Fatalf("remote_status=%v, want failed", persisted["remote_status"])
-	}
-	if v, ok := persisted["export_uuids"]; ok && strings.TrimSpace(fmt.Sprint(v)) != "" {
-		t.Fatalf("export_uuids must be empty, got %v", v)
-	}
-}
-
-// A snapshot's TTL means "usable for N seconds": expires_at must anchor to
-// the CREATING→READY transition (here: the runSnapshotCreateJob finalize),
-// not to the request submission. A TTL shorter than the commit time would
-// otherwise hand back a snapshot that expires the moment it becomes READY.
 func TestRunSnapshotCreateJobAnchorsTTLExpiryAtReady(t *testing.T) {
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
@@ -824,7 +764,7 @@ func TestRunSnapshotCreateJobRejectsMismatchedModeFromCubelet(t *testing.T) {
 		return &cubeboxv1.CleanupTemplateResponse{Ret: &errorcodev1.Ret{RetCode: errorcodev1.ErrorCode_Success}}, nil
 	})
 	patches.ApplyFunc(getSnapshotRecord, func(ctx context.Context, snapshotID string) (*models.SnapshotRecord, error) {
-		return &models.SnapshotRecord{SnapshotID: snapshotID, Backend: constants.SnapshotBackendS3, Mode: string(snapshotmode.FsOnly)}, nil
+		return &models.SnapshotRecord{SnapshotID: snapshotID, Backend: constants.SnapshotBackendJFS, Mode: string(snapshotmode.FsOnly)}, nil
 	})
 	patches.ApplyFunc(deleteReplicasByTemplateID, func(ctx context.Context, templateID string) error { return nil })
 	patches.ApplyFunc(updateSnapshotFields, func(ctx context.Context, templateID string, fields map[string]any) error {
@@ -835,7 +775,7 @@ func TestRunSnapshotCreateJobRejectsMismatchedModeFromCubelet(t *testing.T) {
 	patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {})
 
 	if err := runSnapshotCreateJob(context.Background(), "job-1", "sb-1", "node-a", "10.0.0.1", &sandboxtypes.CreateCubeSandboxReq{
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		InstanceType: "cubebox",
 		Annotations: map[string]string{
 			constants.CubeAnnotationAppSnapshotTemplateID: "snap-1",
@@ -1331,7 +1271,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 		wantRemoteStatus string
 		wantHasRemote    bool
 		wantWatch        bool
-		wantWatchMode    snapshotmode.Mode
 	}{
 		{
 			name:             "cubestor pre-commit failure with cleanup success settles failed",
@@ -1356,7 +1295,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			wantRemoteStatus: constants.RemoteStatusInProgress,
 			wantHasRemote:    true,
 			wantWatch:        true,
-			wantWatchMode:    snapshotmode.Full,
 		},
 		{
 			name:             "jfs lost commit response with cleanup failure and status query error hands off to remotestatus",
@@ -1367,7 +1305,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			wantRemoteStatus: constants.RemoteStatusInProgress,
 			wantHasRemote:    true,
 			wantWatch:        true,
-			wantWatchMode:    snapshotmode.Full,
 		},
 		{
 			name:             "jfs lost commit response with cleanup failure and ready writeback settles ready",
@@ -1384,12 +1321,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			cleanupErr:       errors.New("cleanup timeout"),
 			statusRsp:        &snapshotv1.StatusResponse{State: constants.RemoteStatusFailed},
 			wantStatusQuery:  true,
-			wantRemoteStatus: constants.RemoteStatusFailed,
-			wantHasRemote:    true,
-		},
-		{
-			name:             "s3 pre-commit failure settles failed",
-			backend:          constants.SnapshotBackendS3,
 			wantRemoteStatus: constants.RemoteStatusFailed,
 			wantHasRemote:    true,
 		},
@@ -1415,7 +1346,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			wantRemoteStatus: constants.RemoteStatusInProgress,
 			wantHasRemote:    true,
 			wantWatch:        true,
-			wantWatchMode:    snapshotmode.FsOnly,
 		},
 		{
 			name:             "jfs post-commit failure with non-success cleanup queries cubelet and hands off to remotestatus",
@@ -1427,15 +1357,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			wantRemoteStatus: constants.RemoteStatusInProgress,
 			wantHasRemote:    true,
 			wantWatch:        true,
-			wantWatchMode:    snapshotmode.FsOnly,
-		},
-		{
-			name:             "s3 post-commit failure with failed cleanup still settles failed",
-			backend:          constants.SnapshotBackendS3,
-			commitRsp:        successCommitRsp,
-			cleanupErr:       errors.New("cleanup timeout"),
-			wantRemoteStatus: constants.RemoteStatusFailed,
-			wantHasRemote:    true,
 		},
 	}
 
@@ -1448,7 +1369,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			statusQueried := false
 			watchCalled := false
 			var watchedBackend string
-			var watchedMode snapshotmode.Mode
 
 			patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
 			patches.ApplyFunc(cubelet.CleanupTemplate, func(ctx context.Context, calleeEp string, req *cubeboxv1.CleanupTemplateRequest) (*cubeboxv1.CleanupTemplateResponse, error) {
@@ -1474,10 +1394,9 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			})
 			patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, fields map[string]any) error { return nil })
 			patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {})
-			patches.ApplyFunc(remotestatus.WatchSnapshot, func(ctx context.Context, snapshotID, nodeID, nodeIP, backend, exportUUIDs string, mode snapshotmode.Mode) {
+			patches.ApplyFunc(remotestatus.WatchSnapshot, func(ctx context.Context, snapshotID, nodeID, nodeIP, backend string) {
 				watchCalled = true
 				watchedBackend = backend
-				watchedMode = mode
 			})
 
 			err := failSnapshotCreateJob(context.Background(), "job-1", "snap-1", "10.0.0.1", "/data/snapshots/snap-1", tc.commitRsp, errors.New("boom"), tc.backend)
@@ -1503,9 +1422,6 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 			if tc.wantWatch {
 				if watchedBackend != tc.backend {
 					t.Fatalf("watchedBackend=%q, want %q", watchedBackend, tc.backend)
-				}
-				if watchedMode != tc.wantWatchMode {
-					t.Fatalf("watchedMode=%q, want %q", watchedMode, tc.wantWatchMode)
 				}
 			}
 		})

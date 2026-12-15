@@ -4,7 +4,7 @@
 
 // Package restoreplace implements the CubeMaster §3.1 restore placement tree
 // shared by Pause Resume and from-snapshot Create: origin node first; leave
-// the origin only when staying would fail and the snapshot is S3
+// the origin only when staying would fail and the shared-backend snapshot is
 // remote_ready. Cross-node memory restore requires the origin cpuid_hash; when
 // a source machine type is recorded (live while the origin is in the node view,
 // frozen at capture once it is gone) the target must share it and the
@@ -56,8 +56,8 @@ type Input struct {
 	InstanceType        string
 	ReqRes              *selctx.RequestResource
 	RequestedScope      []string
-	// PinToOrigin forbids cross-node restore even when the snapshot is S3
-	// remote_ready (e.g. host-mount is bound to the origin host path).
+	// PinToOrigin forbids cross-node restore even when the shared-backend
+	// snapshot is remote_ready (e.g. host-mount is bound to the origin host path).
 	PinToOrigin bool
 	// Kind is MemoryRestore for pause/rollback/from-full-snapshot and
 	// FilesystemColdBoot for a create from a filesystem-only snapshot.
@@ -113,8 +113,8 @@ func CrossNodeBlockedReason(in Input) string {
 	return ""
 }
 
-// CanCrossNode is §3.1 steps 1–3: only s3 / jfs snapshots whose sync
-// finished (remote_status=ready) may leave the origin.
+// CanCrossNode is §3.1 steps 1–3: only jfs / cubestor snapshots whose
+// sync finished (remote_status=ready) may leave the origin.
 func CanCrossNode(backend, remoteStatus string) bool {
 	if !constants.IsRemoteTrackedBackend(backend) {
 		return false

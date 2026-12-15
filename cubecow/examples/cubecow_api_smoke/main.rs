@@ -5,12 +5,9 @@
 // of `cubecow-cli` and thereby every public method of the
 // `cubecow::Engine` trait.
 //
-// This is the CLI counterpart to `examples/s3_rpc_smoke`:
-//   * `s3_rpc_smoke` speaks JSON-RPC over the s3lvol Unix socket and
-//     covers the 11 raw RPC methods.
-//   * `cubecow_api_smoke` shells out to the `cubecow-cli` binary and
-//     covers all 16 public Engine methods, using `--json` so responses
-//     stay machine-parseable.
+// `cubecow_api_smoke` shells out to the `cubecow-cli` binary and
+// covers every public Engine method, using `--json` so responses stay
+// machine-parseable.
 //
 // The test lifecycle mirrors the design doc §5 flow:
 //
@@ -25,10 +22,7 @@
 //   9.  deactivate-volume     (deactivate the snapshot)
 //  10.  activate-volume       (re-activate the snapshot — idempotency)
 //  11.  metrics               (dump backend metrics)
-//  12.  export-snapshot       (S3 backend only; skipped for reflink)
-//  13.  get-volume-info       (poll upload status once, if exported)
-//  14.  import-lvol           (S3 backend only; needs a live COS)
-//  15.  delete-snapshot / delete-volume via cleanup pass
+//  12.  delete-snapshot / delete-volume via cleanup pass
 //
 // Cleanup runs on both success and failure paths so a partial run does
 // not leak names into the backend.
@@ -46,12 +40,11 @@ use std::env;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
-use std::time::Duration;
 
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------
-// CLI parsing (hand-rolled to match the s3_rpc_smoke style)
+// CLI parsing (hand-rolled to stay dependency-free)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -65,9 +58,7 @@ struct Args {
     json_config: Option<PathBuf>,
     /// Inline JSON config forwarded verbatim to `cubecow-cli --json-config-inline`.
     json_config_inline: Option<String>,
-    /// Backend hint used only to decide whether to attempt the S3-only
-    /// export / import steps. When unset the smoke test defaults to
-    /// "reflink" and skips them.
+    /// Backend hint printed in the run banner.
     backend: String,
     /// Prefix for created objects. Randomised so re-runs cannot collide.
     prefix: String,
@@ -75,18 +66,9 @@ struct Args {
     size_bytes: u64,
     /// Target size for the resize-volume step. Must be >= size_bytes.
     resize_bytes: u64,
-    /// Skip the S3-only export step (auto-forced for reflink).
-    skip_export: bool,
-    /// Skip the S3-only import step but still exercise export /
-    /// get-volume-info against the export_uuid.
-    skip_import: bool,
     /// If set, do not delete artefacts on exit; print them so an
     /// operator can inspect and clean up manually.
     keep: bool,
-    /// How many seconds to poll `get-volume-info` waiting for
-    /// `export_status = DONE` on an exported snapshot before running
-    /// import-lvol. `0` disables the wait (single-shot sample only).
-    upload_timeout_secs: u64,
 }
 
 impl Args {
@@ -107,10 +89,7 @@ impl Args {
         let mut prefix = default_prefix;
         let mut size_bytes: u64 = 1024 * 1024 * 1024; // 1 GiB
         let mut resize_bytes: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
-        let mut skip_export = false;
-        let mut skip_import = false;
         let mut keep = false;
-        let mut upload_timeout_secs: u64 = 0;
 
         let mut it = env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -154,16 +133,7 @@ impl Args {
                         .parse()
                         .map_err(|e| format!("--resize-bytes: {e}"))?;
                 }
-                "--skip-export" => skip_export = true,
-                "--skip-import" => skip_import = true,
                 "--keep" => keep = true,
-                "--upload-timeout-secs" => {
-                    upload_timeout_secs = it
-                        .next()
-                        .ok_or("--upload-timeout-secs requires an integer")?
-                        .parse()
-                        .map_err(|e| format!("--upload-timeout-secs: {e}"))?;
-                }
                 other => return Err(format!("unknown argument: {other}")),
             }
         }
@@ -183,12 +153,6 @@ impl Args {
             );
         }
 
-        // Reflink is a purely local backend — the S3-only export / import
-        // steps are meaningless there, so silently force skip_export.
-        if backend.eq_ignore_ascii_case("reflink") {
-            skip_export = true;
-        }
-
         Ok(Self {
             cubecow_cli,
             config,
@@ -198,10 +162,7 @@ impl Args {
             prefix,
             size_bytes,
             resize_bytes,
-            skip_export,
-            skip_import,
             keep,
-            upload_timeout_secs,
         })
     }
 }
@@ -218,13 +179,10 @@ fn print_usage() {
              --config <PATH>              TOML config forwarded to cubecow-cli --config\n    \
              --json-config <PATH>         JSON config file forwarded to cubecow-cli --json-config\n    \
              --json-config-inline <STR>   Inline JSON config forwarded to cubecow-cli --json-config-inline\n    \
-             --backend <reflink|s3>       Hint: whether to run the S3-only export/import steps (default: reflink)\n    \
+             --backend <reflink>          Backend hint printed in the run banner (default: reflink)\n    \
              --prefix <STR>               Prefix for created objects (default: cbc-smoke-<pid>-<ts>)\n    \
              --size-bytes <N>             Initial volume size in bytes (default: 1073741824 = 1 GiB)\n    \
              --resize-bytes <N>           Target size for the resize step (default: 2147483648 = 2 GiB)\n    \
-             --skip-export                Skip the export/import/status steps (auto-forced for reflink)\n    \
-             --skip-import                Skip ONLY import-lvol; still run export-snapshot + get-volume-info\n    \
-             --upload-timeout-secs <N>    Poll get-volume-info for 'export_status = DONE' before importing\n                                    (default: 0 → single-shot; only used with S3 backend)\n    \
              --keep                       Do not delete created objects on exit\n    \
              -h, --help                   Print this help"
     );
@@ -405,7 +363,7 @@ fn dump_response(subcmd: &str, body: &Value) {
 // Main driver
 // ---------------------------------------------------------------------------
 
-const TOTAL_STEPS: usize = 15;
+const TOTAL_STEPS: usize = 12;
 
 fn main() -> ExitCode {
     let args = match Args::parse() {
@@ -434,15 +392,12 @@ fn main() -> ExitCode {
         "    volume size  : {} bytes (resize → {} bytes)",
         args.size_bytes, args.resize_bytes
     );
-    println!("    skip export  : {}", args.skip_export);
-    println!("    skip import  : {}", args.skip_import);
     println!("    keep artefacts on exit: {}", args.keep);
 
     // Names created during the run.
     let vol_name = format!("{}-vol", args.prefix);
     let snap_name = format!("{}-snap", args.prefix);
     let clone_name = format!("{}-clone", args.prefix);
-    let import_name = format!("{}-restore", args.prefix);
     let mut cleanup_snapshots: Vec<String> = Vec::new();
     let mut cleanup_volumes: Vec<String> = Vec::new();
 
@@ -803,156 +758,9 @@ fn main() -> ExitCode {
     }
 
     // ------------------------------------------------------------------
-    // 12. export-snapshot (S3-only)
+    // 12. delete-snapshot / delete-volume (via cleanup)
     // ------------------------------------------------------------------
-    let mut export_uuid: Option<String> = None;
-    if snapshot_ok && !args.skip_export {
-        banner(12, TOTAL_STEPS, "export-snapshot");
-        match runner.call("export-snapshot", &[&snap_name]) {
-            Ok(body) => {
-                dump_response("export-snapshot", &body);
-                let uuid = body
-                    .get("export_uuid")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                if uuid.is_empty() {
-                    reports.push(StepReport::err(
-                        "export-snapshot",
-                        "empty export_uuid returned",
-                    ));
-                } else {
-                    substep(&format!("export_uuid = {uuid}"));
-                    export_uuid = Some(uuid.clone());
-                    reports.push(StepReport::ok("export-snapshot", format!("uuid={uuid}")));
-                }
-            }
-            Err(e) => reports.push(StepReport::err("export-snapshot", e.to_string())),
-        }
-    } else if args.skip_export {
-        reports.push(StepReport::ok(
-            "export-snapshot",
-            "SKIPPED (--skip-export or reflink backend)",
-        ));
-    } else {
-        reports.push(StepReport::err(
-            "export-snapshot",
-            "skipped: no snapshot available",
-        ));
-    }
-
-    // ------------------------------------------------------------------
-    // 13. get-volume-info (poll upload status once when exported)
-    // ------------------------------------------------------------------
-    let mut saw_done = false;
-    if export_uuid.is_some() {
-        banner(13, TOTAL_STEPS, "get-volume-info (upload status)");
-        let deadline =
-            std::time::Instant::now() + Duration::from_secs(args.upload_timeout_secs.max(0));
-        let mut backoff = Duration::from_millis(500);
-        let max_backoff = Duration::from_secs(5);
-        let mut last: Option<Value> = None;
-        loop {
-            match runner.call("get-volume-info", &[&snap_name]) {
-                Ok(body) => {
-                    let status = body
-                        .get("export_status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    substep(&format!("export_status = {status}"));
-                    last = Some(body);
-                    if status.eq_ignore_ascii_case("DONE") {
-                        saw_done = true;
-                        break;
-                    }
-                    if args.upload_timeout_secs == 0 || std::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(backoff);
-                    backoff = (backoff * 2).min(max_backoff);
-                }
-                Err(e) => {
-                    reports.push(StepReport::err(
-                        "get-volume-info (upload status)",
-                        e.to_string(),
-                    ));
-                    break;
-                }
-            }
-        }
-        if let Some(body) = last {
-            dump_response("get-volume-info", &body);
-            if saw_done {
-                reports.push(StepReport::ok(
-                    "get-volume-info (upload status)",
-                    "export_status=DONE",
-                ));
-            } else if args.upload_timeout_secs == 0 {
-                reports.push(StepReport::warn(
-                    "get-volume-info (upload status)",
-                    "single-shot sample; export_status not DONE (pass --upload-timeout-secs to wait)",
-                ));
-            } else {
-                reports.push(StepReport::warn(
-                    "get-volume-info (upload status)",
-                    format!("did not reach DONE within {}s", args.upload_timeout_secs),
-                ));
-            }
-        }
-    } else if args.skip_export {
-        reports.push(StepReport::ok(
-            "get-volume-info (upload status)",
-            "SKIPPED (--skip-export or reflink backend)",
-        ));
-    }
-
-    // ------------------------------------------------------------------
-    // 14. import-lvol (S3-only)
-    // ------------------------------------------------------------------
-    if let Some(uuid) = export_uuid.clone() {
-        if args.skip_import {
-            banner(14, TOTAL_STEPS, "import-lvol");
-            substep("--skip-import set: skipping");
-            reports.push(StepReport::ok("import-lvol", "SKIPPED (--skip-import)"));
-        } else {
-            banner(14, TOTAL_STEPS, "import-lvol");
-            if !saw_done {
-                substep("warning: export upload not confirmed DONE; import may fail");
-            }
-            match runner.call("import-lvol", &[&import_name, &uuid]) {
-                Ok(body) => {
-                    dump_response("import-lvol", &body);
-                    let device_path = body
-                        .get("device_path")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    substep(&format!("imported as '{import_name}' at '{device_path}'"));
-                    cleanup_volumes.push(import_name.clone());
-                    reports.push(StepReport::ok(
-                        "import-lvol",
-                        format!("device_path={device_path}"),
-                    ));
-                }
-                Err(e) => reports.push(StepReport::err("import-lvol", e.to_string())),
-            }
-        }
-    } else if args.skip_export {
-        reports.push(StepReport::ok(
-            "import-lvol",
-            "SKIPPED (--skip-export or reflink backend)",
-        ));
-    } else {
-        reports.push(StepReport::err(
-            "import-lvol",
-            "skipped: no export_uuid available",
-        ));
-    }
-
-    // ------------------------------------------------------------------
-    // 15. delete-snapshot / delete-volume (via cleanup)
-    // ------------------------------------------------------------------
-    banner(15, TOTAL_STEPS, "delete-snapshot + delete-volume (cleanup)");
+    banner(12, TOTAL_STEPS, "delete-snapshot + delete-volume (cleanup)");
     if args.keep {
         substep("--keep set: skipping cleanup");
         reports.push(StepReport::ok("delete-snapshot", "SKIPPED (--keep)"));

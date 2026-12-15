@@ -153,7 +153,7 @@ func MaxConcurrentBuilds() int {
 
 // S3Config returns the S3/MinIO artifact storage configuration. Enabled is
 // false when any required field is missing. TC shares the same CUBE_S3_*
-// variables as Cubelet / s3lvol / volume plugins, so S3 is configured once
+// variables as Cubelet / volume plugins, so S3 is configured once
 // for the whole deployment.
 func S3Config() (enabled bool, endpoint, bucket, accessKey, secretKey, region string, usePathStyle, useSSL bool, artifactPrefix string) {
 	cfg := configenv.ParseArtifactS3()

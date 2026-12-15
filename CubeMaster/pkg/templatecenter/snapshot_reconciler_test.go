@@ -234,7 +234,7 @@ func stubReconcilerDB(t *testing.T, rec models.SnapshotRecord, replica models.Te
 
 // TestReconcileSnapshotReplicaPresenceSendsBackend pins the snapshot's backend
 // onto the catalog probe. Cubelet reads one backend namespace per call and
-// resolves an empty value to xfs, so an s3 snapshot probed without it comes
+// resolves an empty value to xfs, so a shared-backend snapshot probed without it comes
 // back PreConditionFailed: the reconciler then treats a healthy snapshot as an
 // orphan, stamps it FAILED and re-runs CleanupTemplate on every pass.
 func TestReconcileSnapshotReplicaPresenceSendsBackend(t *testing.T) {
@@ -296,12 +296,12 @@ func TestReconcileSnapshotReplicaPresenceSendsBackend(t *testing.T) {
 // TestReconcileSnapshotReplicaPresenceSkipsS3: S3 existence is remote_status,
 // not a per-node catalog probe. Probing (and CleanupTemplate) would treat a
 // normal Finalize unmount as an orphan and delete cluster-shared objects.
-func TestReconcileSnapshotReplicaPresenceSkipsS3(t *testing.T) {
+func TestReconcileSnapshotReplicaPresenceSkipsRemovedBackend(t *testing.T) {
 	updated := stubReconcilerDB(t,
 		models.SnapshotRecord{
 			SnapshotID:   "snap-s3",
 			Status:       StatusReady,
-			Backend:      constants.SnapshotBackendS3,
+			Backend:      "s3",
 			InstanceType: "cubebox",
 			OriginNodeID: "node-a",
 			OriginNodeIP: "10.0.0.8",
@@ -321,7 +321,7 @@ func TestReconcileSnapshotReplicaPresenceSkipsS3(t *testing.T) {
 	getLocalSnapshotOnCubelet = func(ctx context.Context, addr string,
 		req *cubeboxv1.GetLocalSnapshotRequest) (*cubeboxv1.GetLocalSnapshotResponse, error) {
 		probes++
-		t.Fatalf("S3 snapshot must not be catalog-probed, got backend=%q snapshot=%q", req.GetBackend(), req.GetSnapshotID())
+		t.Fatalf("removed-backend snapshot must not be catalog-probed, got backend=%q snapshot=%q", req.GetBackend(), req.GetSnapshotID())
 		return nil, nil
 	}
 
@@ -668,19 +668,6 @@ func TestReclaimTimedOutSnapshotRecordSettlesPendingRemoteStatus(t *testing.T) {
 			wantRemoteStatus: constants.RemoteStatusFailed,
 		},
 		{
-			name: "creating s3 pending settles failed directly",
-			rec: models.SnapshotRecord{
-				SnapshotID:   "snap-s3-pending",
-				OriginNodeIP: "10.0.0.1",
-				Status:       StatusCreating,
-				Backend:      constants.SnapshotBackendS3,
-				RemoteStatus: constants.RemoteStatusPending,
-			},
-			wantStatus:       StatusFailed,
-			wantHasRemote:    true,
-			wantRemoteStatus: constants.RemoteStatusFailed,
-		},
-		{
 			name: "creating xfs leaves remote_status unset",
 			rec: models.SnapshotRecord{
 				SnapshotID: "snap-xfs",
@@ -736,7 +723,7 @@ func TestReclaimTimedOutSnapshotRecordSettlesPendingRemoteStatus(t *testing.T) {
 				snapFields = values
 				return nil
 			})
-			patches.ApplyFunc(remotestatus.WatchSnapshot, func(ctx context.Context, snapshotID, nodeID, nodeIP, backend, exportUUIDs string, mode snapshotmode.Mode) {
+			patches.ApplyFunc(remotestatus.WatchSnapshot, func(ctx context.Context, snapshotID, nodeID, nodeIP, backend string) {
 				watchCalled = true
 			})
 

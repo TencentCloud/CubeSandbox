@@ -151,23 +151,23 @@ func TestStampDestroyStorageBackendFromSpec(t *testing.T) {
 	defer patches.Reset()
 	patches.ApplyFunc(sandboxspec.Get, func(_ context.Context, sandboxID string) (*types.CreateCubeSandboxReq, error) {
 		assert.Equal(t, "sb-s3", sandboxID)
-		return &types.CreateCubeSandboxReq{Backend: constants.SnapshotBackendS3}, nil
+		return &types.CreateCubeSandboxReq{Backend: constants.SnapshotBackendJFS}, nil
 	})
 
 	req := &cubebox.DestroyCubeSandboxRequest{SandboxID: "sb-s3"}
 	stampDestroyStorageBackend(context.Background(), "sb-s3", req)
-	assert.Equal(t, constants.SnapshotBackendS3, req.Annotations[constants.CubeAnnotationStorageBackend])
+	assert.Equal(t, constants.SnapshotBackendJFS, req.Annotations[constants.CubeAnnotationStorageBackend])
 }
 
 func TestStampDestroyStorageBackendKeepsExistingAnnotation(t *testing.T) {
 	req := &cubebox.DestroyCubeSandboxRequest{
 		SandboxID: "sb-s3",
 		Annotations: map[string]string{
-			constants.CubeAnnotationStorageBackend: constants.SnapshotBackendS3,
+			constants.CubeAnnotationStorageBackend: constants.SnapshotBackendJFS,
 		},
 	}
 	stampDestroyStorageBackend(context.Background(), "sb-s3", req)
-	assert.Equal(t, constants.SnapshotBackendS3, req.Annotations[constants.CubeAnnotationStorageBackend])
+	assert.Equal(t, constants.SnapshotBackendJFS, req.Annotations[constants.CubeAnnotationStorageBackend])
 }
 
 // TestCallCubeletReResolvesMovedRouteInsideLock covers a delete that resolved

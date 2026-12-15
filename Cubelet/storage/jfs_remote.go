@@ -51,8 +51,7 @@ type jfsControlFile interface {
 // every restore needs (catalog, guest metadata, VM config -- plus guest memory
 // for a full package).
 // Unlike a JuiceFS lookup or CLI failure this never becomes better on its own,
-// so the status poller must settle it as failed instead of retrying forever:
-// the S3 backend already fails such a package at export time.
+// so the status poller must settle it as failed instead of retrying forever.
 var errJFSPackageIncomplete = errors.New("jfs package is missing required restore files")
 
 var (

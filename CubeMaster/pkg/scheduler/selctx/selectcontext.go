@@ -116,8 +116,8 @@ type RequestResource struct {
 	TemplateNodeScope      []string
 	EnforceSnapshotStorage bool
 	// AllowNonLocalTemplate skips the "template／snapshot must already be
-	// local on the node" check. Used for S3 remote_ready cross-node restore
-	// where CubeCow loads objects on demand.
+	// local on the node" check. Used for shared-remote-ready cross-node
+	// restore, where Cubelet opens the shared package on demand.
 	AllowNonLocalTemplate bool
 }
 

@@ -457,8 +457,8 @@ func TestPauseCatalogBackendPrefersAnnotationThenLabel(t *testing.T) {
 	if got := pauseCatalogBackend(sb); got != "" {
 		t.Fatalf("empty backend=%q", got)
 	}
-	sb.AddLabels(map[string]string{constants.MasterAnnotationStorageBackend: "s3"})
-	if got := pauseCatalogBackend(sb); got != "s3" {
+	sb.AddLabels(map[string]string{constants.MasterAnnotationStorageBackend: "jfs"})
+	if got := pauseCatalogBackend(sb); got != "jfs" {
 		t.Fatalf("label backend=%q", got)
 	}
 	sb.AddAnnotations(map[string]string{constants.MasterAnnotationStorageBackend: "xfs"})
@@ -604,7 +604,7 @@ func TestShouldKeepLivePausePackageHonorLive(t *testing.T) {
 	boxes := []*cubeboxstore.CubeBox{running}
 
 	if !shouldKeepLivePausePackage(true, boxes, snap, "pause_snapshot") {
-		t.Fatal("Master Resume Cleanup of a live S3/XFS pause package must no-op")
+		t.Fatal("Master Resume Cleanup of a live pause package must no-op")
 	}
 	if shouldKeepLivePausePackage(false, boxes, snap, "pause_snapshot") {
 		t.Fatal("Cubelet next-Pause / Destroy GC must still delete")

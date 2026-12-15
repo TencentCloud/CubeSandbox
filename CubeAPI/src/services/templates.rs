@@ -891,7 +891,7 @@ mod tests {
             qos: None,
             with_cube_ca: Some(false),
             with_cube_ca_env: Some(false),
-            backend: Some("s3".to_string()),
+            backend: Some("jfs".to_string()),
             user: None,
         }
     }
@@ -1322,9 +1322,9 @@ mod tests {
             "cubebox".to_string(),
         );
 
-        // s3 backend must reach CubeMaster verbatim.
+        // jfs backend must reach CubeMaster verbatim.
         let mut req = sample_request();
-        req.backend = Some("s3".to_string());
+        req.backend = Some("jfs".to_string());
         service
             .create_template(req)
             .await
@@ -1335,7 +1335,7 @@ mod tests {
             .await
             .clone()
             .expect("request body should be captured");
-        assert_eq!(body["backend"], "s3");
+        assert_eq!(body["backend"], "jfs");
 
         // Omitted backend must be absent from the wire, not sent as null.
         let mut req = sample_request();
@@ -1362,8 +1362,8 @@ mod tests {
         assert_eq!(non_empty_option(Some("\t".to_string())), None);
         assert_eq!(non_empty_option(None), None);
         assert_eq!(
-            non_empty_option(Some("s3".to_string())),
-            Some("s3".to_string())
+            non_empty_option(Some("jfs".to_string())),
+            Some("jfs".to_string())
         );
     }
 

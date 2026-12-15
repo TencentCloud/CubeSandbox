@@ -406,7 +406,7 @@ func TestPrepareCommitMemoryArtifactTier2bIncremental(t *testing.T) {
 		return nil, errors.New("unexpected full")
 	}
 
-	obj, snapType, err := prepareCommitMemoryArtifact(context.Background(), log.G(context.Background()), cb, "snap-new", 4096, "s3")
+	obj, snapType, err := prepareCommitMemoryArtifact(context.Background(), log.G(context.Background()), cb, "snap-new", 4096, "xfs")
 	require.NoError(t, err)
 	assert.Equal(t, snapshotTypeIncremental, snapType)
 	assert.Equal(t, "sb-sb-commit-2b-memory", clonedFrom)
@@ -427,7 +427,7 @@ func TestPrepareCommitMemoryArtifactFullWhenImportedEmpty(t *testing.T) {
 		return &storage.CowSnapshotObject{Name: "empty-" + id, Kind: storage.CowKindVolume}, nil
 	}
 
-	obj, snapType, err := prepareCommitMemoryArtifact(context.Background(), log.G(context.Background()), cb, "snap-new", 4096, "s3")
+	obj, snapType, err := prepareCommitMemoryArtifact(context.Background(), log.G(context.Background()), cb, "snap-new", 4096, "xfs")
 	require.NoError(t, err)
 	assert.Equal(t, snapshotTypeSparseFull, snapType)
 	assert.Equal(t, "empty-snap-new", obj.Name)
@@ -446,14 +446,14 @@ func TestPrepareCommitMemoryArtifact2bCloneFailFallsToFull(t *testing.T) {
 		return &storage.CowSnapshotObject{Name: "empty-" + id, Kind: storage.CowKindVolume}, nil
 	}
 
-	obj, snapType, err := prepareCommitMemoryArtifact(context.Background(), log.G(context.Background()), cb, "snap-new", 4096, "s3")
+	obj, snapType, err := prepareCommitMemoryArtifact(context.Background(), log.G(context.Background()), cb, "snap-new", 4096, "xfs")
 	require.NoError(t, err)
 	assert.Equal(t, snapshotTypeSparseFull, snapType, "2b clone failure must fall through like Pause")
 	assert.Equal(t, "empty-snap-new", obj.Name)
 }
 
 func TestPrepareCommitAndPauseFallbackUseSparseFullAcrossBackends(t *testing.T) {
-	for _, backend := range []string{cow.BackendXFS, cow.BackendJFS, cow.BackendS3} {
+	for _, backend := range []string{cow.BackendXFS, cow.BackendJFS} {
 		t.Run(backend, func(t *testing.T) {
 			installCommitMemoryTestHooks(t)
 			cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-cold-" + backend}}

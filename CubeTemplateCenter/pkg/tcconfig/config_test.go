@@ -71,7 +71,7 @@ func TestLegacyNamesStillWork(t *testing.T) {
 }
 
 // The canonical S3 key names carry the _ID suffix shared with the volume
-// plugin, s3lvol and one-click's MinIO autofill; the suffix-less spellings are
+// plugin and one-click's MinIO autofill; the suffix-less spellings are
 // the legacy fallback.
 func TestS3ConfigCanonicalKeyNames(t *testing.T) {
 	clearEnv(t, EnvS3AccessKey, legacyEnvS3AccessKey, EnvS3SecretKey, legacyEnvS3SecretKey)

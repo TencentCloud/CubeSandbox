@@ -330,7 +330,6 @@ cubeopscli node unisolate <failed-node-id>
 
 8. **Cubestor 写入报 `EDQUOT` 或高密度报 `EMFILE`**
    - 磁盘明明还有空间却报 `EDQUOT`，说明命中了 `localQuota` 目录配额，请调大 `localQuota` 或执行 `cubestorcli reclaim --level 2`。
-   - 如果同时开启了旧版 `cubeS3lvol`，需把 `cubeCubestor.frontend.port` 改成非 `4420` 的端口避免冲突。
 
 ---
 
