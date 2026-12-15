@@ -14,8 +14,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -25,6 +28,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"golang.org/x/oauth2"
 )
@@ -784,5 +788,263 @@ func assertNotExists(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("expected %s to NOT exist", filepath.Base(path))
+	}
+}
+
+// --- Retry / circuit-breaker tests ---
+
+// scriptedLayer is a v1.Layer that returns a pre-scripted Compressed() result
+// on each call, so a test can make the first attempt fail and a later one
+// succeed. Calls counts invocations.
+type scriptedLayer struct {
+	v1.Layer
+	scripts []func() (io.ReadCloser, error)
+	calls   atomic.Int32
+}
+
+func (l *scriptedLayer) Compressed() (io.ReadCloser, error) {
+	n := int(l.calls.Add(1)) - 1
+	if n >= len(l.scripts) {
+		n = len(l.scripts) - 1
+	}
+	return l.scripts[n]()
+}
+
+func (l *scriptedLayer) Digest() (v1.Hash, error) {
+	return v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("c", 64)}, nil
+}
+
+// eofAfterReader returns its bytes followed by io.ErrUnexpectedEOF: a partial
+// (transiently failed) download.
+type eofAfterReader struct {
+	data []byte
+	sent bool
+}
+
+func (r *eofAfterReader) Read(p []byte) (int, error) {
+	if r.sent {
+		return 0, io.ErrUnexpectedEOF
+	}
+	r.sent = true
+	n := copy(p, r.data)
+	return n, io.ErrUnexpectedEOF
+}
+
+func (r *eofAfterReader) Close() error { return nil }
+
+// alwaysEOFReader always fails with io.ErrUnexpectedEOF.
+type alwaysEOFReader struct{}
+
+func (alwaysEOFReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (alwaysEOFReader) Close() error             { return nil }
+
+func makeLayerTar(t *testing.T, filename string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(withCurrentOwnership(&tar.Header{Name: filename, Size: 4, Mode: 0644})); err != nil {
+		t.Fatalf("tar header: %v", err)
+	}
+	_, _ = tw.Write([]byte("data"))
+	_ = tw.Close()
+	return buf.Bytes()
+}
+
+func TestStreamRegistryRetrySucceedsAfterTransientEof(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Setenv(nativeExportJobsEnv, "1")
+		full := makeLayerTar(t, "retried.txt")
+		layer := &scriptedLayer{scripts: []func() (io.ReadCloser, error){
+			func() (io.ReadCloser, error) {
+				return &eofAfterReader{data: full[:len(full)/2]}, nil
+			},
+			func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(full)), nil
+			},
+		}}
+
+		destDir := t.TempDir()
+		err := StreamRegistryToDir(context.Background(), &PreparedSource{
+			LocalRef: "test:latest", nativeImage: testImage{Image: empty.Image, layers: []v1.Layer{layer}},
+		}, destDir)
+		if err != nil {
+			t.Fatalf("StreamRegistryToDir: %v", err)
+		}
+		if got := layer.calls.Load(); got != 2 {
+			t.Fatalf("Compressed calls = %d, want 2 (one retry)", got)
+		}
+		if _, err := os.Stat(filepath.Join(destDir, "retried.txt")); err != nil {
+			t.Fatalf("expected retried.txt to be extracted: %v", err)
+		}
+	})
+}
+
+func TestStreamRegistryRetryExhaustionReturnsError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Setenv(nativeExportJobsEnv, "1")
+		layer := &scriptedLayer{scripts: []func() (io.ReadCloser, error){
+			func() (io.ReadCloser, error) { return alwaysEOFReader{}, nil },
+		}}
+
+		destDir := t.TempDir()
+		err := StreamRegistryToDir(context.Background(), &PreparedSource{
+			LocalRef: "test:latest", nativeImage: testImage{Image: empty.Image, layers: []v1.Layer{layer}},
+		}, destDir)
+		if err == nil {
+			t.Fatal("expected error after retry exhaustion")
+		}
+		// Initial attempt + layerDownloadMaxRetries retries.
+		if got, want := int(layer.calls.Load()), layerDownloadMaxRetries+1; got != want {
+			t.Fatalf("Compressed calls = %d, want %d", got, want)
+		}
+		if !strings.Contains(err.Error(), "after") || !strings.Contains(err.Error(), "attempts") {
+			t.Fatalf("error = %v, want retry-exhaustion message", err)
+		}
+	})
+}
+
+func TestStreamRegistryPermanentErrorNotRetried(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Setenv(nativeExportJobsEnv, "1")
+		layer := &scriptedLayer{scripts: []func() (io.ReadCloser, error){
+			func() (io.ReadCloser, error) { return nil, errors.New("unauthorized: access denied") },
+		}}
+
+		destDir := t.TempDir()
+		err := StreamRegistryToDir(context.Background(), &PreparedSource{
+			LocalRef: "test:latest", nativeImage: testImage{Image: empty.Image, layers: []v1.Layer{layer}},
+		}, destDir)
+		if err == nil {
+			t.Fatal("expected permanent error")
+		}
+		if !strings.Contains(err.Error(), "unauthorized") {
+			t.Fatalf("error = %v, want wrapped unauthorized", err)
+		}
+		if got := layer.calls.Load(); got != 1 {
+			t.Fatalf("Compressed calls = %d, want 1 (no retry on permanent error)", got)
+		}
+		if errors.Is(err, ErrCircuitTripped) {
+			t.Fatalf("permanent error must not be reported as circuit trip: %v", err)
+		}
+	})
+}
+
+func TestStreamRegistryCircuitBreakerTrips(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// jobs=4 -> threshold = max(4/2,2) = 2. Two always-failing layers are
+		// enough to trip the breaker while the other two are still in flight.
+		t.Setenv(nativeExportJobsEnv, "4")
+		newFailing := func() *scriptedLayer {
+			return &scriptedLayer{scripts: []func() (io.ReadCloser, error){
+				func() (io.ReadCloser, error) { return alwaysEOFReader{}, nil },
+			}}
+		}
+		layers := []v1.Layer{newFailing(), newFailing()}
+
+		destDir := t.TempDir()
+		err := StreamRegistryToDir(context.Background(), &PreparedSource{
+			LocalRef: "test:latest", nativeImage: testImage{Image: empty.Image, layers: layers},
+		}, destDir)
+		if err == nil {
+			t.Fatal("expected circuit breaker error")
+		}
+		if !errors.Is(err, ErrCircuitTripped) {
+			t.Fatalf("error = %v, want errors.Is(ErrCircuitTripped)", err)
+		}
+		// Root cause must be preserved via Unwrap.
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("error = %v, want wrapped io.ErrUnexpectedEOF root cause", err)
+		}
+		if !strings.Contains(err.Error(), "circuit breaker tripped") {
+			t.Fatalf("error = %v, want circuit breaker message", err)
+		}
+	})
+}
+
+func TestStreamRegistryCacheHitMaterializesFile(t *testing.T) {
+	// Regression: a cache hit must still produce a prefetch file for the apply
+	// stage. A hit that left path empty broke every cached build.
+	t.Setenv(nativeExportJobsEnv, "1")
+	content := makeLayerTar(t, "cached.txt")
+	digest := testDigest(content)
+
+	// Install a test cache as the process-wide singleton.
+	oldCache := sharedLayerCache
+	t.Cleanup(func() {
+		sharedLayerCache = oldCache
+		sharedLayerCacheOnce = sync.Once{}
+	})
+	sharedLayerCache = newTestCache(t, 1<<20)
+	sharedLayerCacheOnce = sync.Once{}
+	sharedLayerCacheOnce.Do(func() {}) // mark initialized so getLayerCache returns it
+	if _, err := sharedLayerCache.Put(context.Background(), digest, bytes.NewReader(content), int64(len(content))); err != nil {
+		t.Fatalf("seed cache: %v", err)
+	}
+
+	hash, err := v1.NewHash(digest)
+	if err != nil {
+		t.Fatalf("NewHash: %v", err)
+	}
+	layer := &cachedHitLayer{hash: hash}
+
+	destDir := t.TempDir()
+	if err := StreamRegistryToDir(context.Background(), &PreparedSource{
+		LocalRef: "test:latest", nativeImage: testImage{Image: empty.Image, layers: []v1.Layer{layer}},
+	}, destDir); err != nil {
+		t.Fatalf("StreamRegistryToDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(destDir, "cached.txt")); err != nil {
+		t.Fatalf("expected cached.txt to be extracted from cache: %v", err)
+	}
+}
+
+// cachedHitLayer's Digest returns a fixed hash and Compressed panics: a cache
+// hit must never touch the network.
+type cachedHitLayer struct {
+	v1.Layer
+	hash v1.Hash
+}
+
+func (l *cachedHitLayer) Digest() (v1.Hash, error) { return l.hash, nil }
+
+func (l *cachedHitLayer) Compressed() (io.ReadCloser, error) {
+	return nil, errors.New("Compressed must not be called on a cache hit")
+}
+
+func TestNativeExportTimeout(t *testing.T) {
+	// Unknown size -> floor.
+	if got := nativeExportTimeout(0); got != nativeExportWallClockTimeout {
+		t.Fatalf("timeout(0) = %v, want floor %v", got, nativeExportWallClockTimeout)
+	}
+	// Small image -> floor.
+	if got := nativeExportTimeout(1 << 20); got != nativeExportWallClockTimeout {
+		t.Fatalf("timeout(1MiB) = %v, want floor %v", got, nativeExportWallClockTimeout)
+	}
+	// Large image -> size-derived budget above the floor.
+	// 60 GiB at 1 MiB/s = 60 * 1024 s.
+	const size = int64(60) << 30
+	want := time.Duration(size/nativeExportFloorThroughputBytesPerSec) * time.Second
+	if got := nativeExportTimeout(size); got != want {
+		t.Fatalf("timeout(60GiB) = %v, want %v", got, want)
+	}
+	if nativeExportTimeout(size) <= nativeExportWallClockTimeout {
+		t.Fatalf("large image budget should exceed the floor")
+	}
+}
+
+func TestIsRetryableLayerErrorRegistryStatus(t *testing.T) {
+	// 429 and 5xx are transient (transport.Error.Temporary reports them).
+	for _, code := range []int{429, 500, 502, 503, 504} {
+		err := &transport.Error{StatusCode: code}
+		if !isRetryableLayerError(err) {
+			t.Fatalf("status %d should be retryable", code)
+		}
+	}
+	// 401/403/404 are permanent.
+	for _, code := range []int{401, 403, 404} {
+		err := &transport.Error{StatusCode: code}
+		if isRetryableLayerError(err) {
+			t.Fatalf("status %d should NOT be retryable", code)
+		}
 	}
 }
