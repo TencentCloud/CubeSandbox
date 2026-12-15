@@ -806,38 +806,52 @@ func sharedImageCleanupInfo(requestJSON string) (bool, string) {
 	return tagged, strings.TrimSpace(stored.InstanceType)
 }
 
-// markArtifactCubestorSharedImage persists a top-level marker on a reused
-// artifact's GeneratedRequestJSON (originally built for another backend) so
-// cleanupArtifactFully and artifact GC know to clean up img-<artifactID>.
-func markArtifactCubestorSharedImage(ctx context.Context, artifact *models.RootfsArtifact) {
-	if artifact == nil || store.db == nil || requestJSONUsesSharedImageVolume(artifact.GeneratedRequestJSON) {
-		return
+// markArtifactCubestorSharedImage persists the Cubestor shared image marker on
+// a reused artifact's GeneratedRequestJSON and records the cubestor:shared
+// sentinel placement row so TC's backstop never sweeps the artifact before the
+// shared volume is cleaned up or explicitly deferred.
+func markArtifactCubestorSharedImage(ctx context.Context, artifact *models.RootfsArtifact, instanceType string) error {
+	if artifact == nil || store.db == nil {
+		return nil
 	}
 	volName := cubestorSharedImageVolumeName(artifact.ArtifactID)
 	if volName == "" {
-		return
+		return nil
 	}
-	var stored sandboxtypes.CreateCubeSandboxReq
-	if strings.TrimSpace(artifact.GeneratedRequestJSON) != "" {
-		if err := json.Unmarshal([]byte(artifact.GeneratedRequestJSON), &stored); err != nil {
-			return
+	tagged, storedInstType := sharedImageCleanupInfo(artifact.GeneratedRequestJSON)
+	instType := strings.TrimSpace(instanceType)
+	if instType == "" {
+		instType = storedInstType
+	}
+	if !tagged {
+		var stored sandboxtypes.CreateCubeSandboxReq
+		if strings.TrimSpace(artifact.GeneratedRequestJSON) != "" {
+			if err := json.Unmarshal([]byte(artifact.GeneratedRequestJSON), &stored); err != nil {
+				return fmt.Errorf("unmarshal generated_request_json for artifact %s: %w", artifact.ArtifactID, err)
+			}
 		}
+		if stored.Annotations == nil {
+			stored.Annotations = map[string]string{}
+		}
+		stored.Annotations[constants.CubeAnnotationRootfsImageVolume] = volName
+		if strings.TrimSpace(stored.InstanceType) == "" && instType != "" {
+			stored.InstanceType = instType
+		}
+		raw, err := json.Marshal(&stored)
+		if err != nil {
+			return fmt.Errorf("marshal generated_request_json for artifact %s: %w", artifact.ArtifactID, err)
+		}
+		if err := updateRootfsArtifact(ctx, artifact.ArtifactID, map[string]any{
+			"generated_request_json": string(raw),
+		}); err != nil {
+			return fmt.Errorf("mark cubestor shared image on artifact %s: %w", artifact.ArtifactID, err)
+		}
+		artifact.GeneratedRequestJSON = string(raw)
 	}
-	if stored.Annotations == nil {
-		stored.Annotations = map[string]string{}
+	if err := upsertCubestorSharedImagePlacement(ctx, artifact.ArtifactID, instType); err != nil {
+		return fmt.Errorf("record cubestor shared placement for artifact %s: %w", artifact.ArtifactID, err)
 	}
-	stored.Annotations[constants.CubeAnnotationRootfsImageVolume] = volName
-	raw, err := json.Marshal(&stored)
-	if err != nil {
-		return
-	}
-	if err := updateRootfsArtifact(ctx, artifact.ArtifactID, map[string]any{
-		"generated_request_json": string(raw),
-	}); err != nil {
-		log.G(ctx).Warnf("mark cubestor shared image on artifact %s failed: %v", artifact.ArtifactID, err)
-		return
-	}
-	artifact.GeneratedRequestJSON = string(raw)
+	return nil
 }
 
 func requestJSONUsesSharedImageVolume(requestJSON string) bool {

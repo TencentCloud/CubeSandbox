@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	"gorm.io/gorm"
@@ -195,6 +196,12 @@ func TestBackfillSkipsCubestorSharedImageAndKeepsLegacyPmem(t *testing.T) {
 		f := newBackfillPrepareFixture(t, constants.SnapshotBackendCubestor)
 		f.nodes = []*node.Node{testNode("node-a", "10.0.0.1"), testNode("node-b", "10.0.0.2")}
 		f.stub(t)
+		origLatestJob := backfillLatestJob
+		t.Cleanup(func() { backfillLatestJob = origLatestJob })
+		backfillLatestJob = func(context.Context, string) (*models.TemplateImageJob, error) {
+			t.Fatal("backfillLatestJob must not be called for cubestor shared image templates")
+			return nil, nil
+		}
 
 		sharedReq, _ := json.Marshal(&types.CreateCubeSandboxReq{
 			InstanceType: "cubebox",
@@ -289,6 +296,9 @@ func seedCubestorCleanupArtifact(t *testing.T, db *gorm.DB, artifactID, volName 
 	}).Error; err != nil {
 		t.Fatalf("seed artifact %s: %v", artifactID, err)
 	}
+	if err := upsertCubestorSharedImagePlacement(context.Background(), artifactID, "cubebox"); err != nil {
+		t.Fatalf("seed sentinel placement %s: %v", artifactID, err)
+	}
 }
 
 func stubCubestorCleanupNodes(t *testing.T, fn func(string) []*node.Node) {
@@ -299,8 +309,8 @@ func stubCubestorCleanupNodes(t *testing.T, fn func(string) []*node.Node) {
 }
 
 // Verifies two-pass cleanup: Pass 1 deactivates all healthy nodes, Pass 2
-// deletes the shared volume once, even when invoked from artifact GC with
-// empty instanceType or after cross-backend XFS->Cubestor artifact reuse.
+// deletes on every healthy node (removing shared baseline and per-node local
+// overlays), removes the sentinel placement row, and notifies TC delete.
 func TestCleanupArtifactFullyTwoPassCubestorAndCrossBackendReuse(t *testing.T) {
 	db := newTestCleanupDB(t)
 
@@ -318,7 +328,16 @@ func TestCleanupArtifactFullyTwoPassCubestorAndCrossBackendReuse(t *testing.T) {
 	if err := db.Create(art).Error; err != nil {
 		t.Fatalf("seed artifact: %v", err)
 	}
-	markArtifactCubestorSharedImage(context.Background(), art)
+	if err := markArtifactCubestorSharedImage(context.Background(), art, "cubebox"); err != nil {
+		t.Fatalf("markArtifactCubestorSharedImage err=%v", err)
+	}
+	var sentinel models.ArtifactNodePlacement
+	if err := db.Where("artifact_id = ? AND node_id = ?", "rfs-gc", cubestorSharedPlacementNodeID).First(&sentinel).Error; err != nil {
+		t.Fatalf("expected cubestor:shared sentinel placement: %v", err)
+	}
+	if sentinel.DeferredAt != 0 {
+		t.Fatalf("sentinel deferred_at = %d, want 0", sentinel.DeferredAt)
+	}
 
 	stubCubestorCleanupNodes(t, func(instType string) []*node.Node {
 		if instType != "cubebox" {
@@ -335,9 +354,9 @@ func TestCleanupArtifactFullyTwoPassCubestorAndCrossBackendReuse(t *testing.T) {
 		deactivateOnly bool
 	}
 	var ops []op
-	patches.ApplyFunc(destroyCubestorImageOnNode, func(_ context.Context, _, _ string, target *node.Node, deactivateOnly bool) (bool, error) {
+	patches.ApplyFunc(destroyCubestorImageOnNode, func(_ context.Context, _, _ string, target *node.Node, deactivateOnly bool) (bool, bool, error) {
 		ops = append(ops, op{nodeID: target.ID(), deactivateOnly: deactivateOnly})
-		return false, nil
+		return false, true, nil
 	})
 	var notified string
 	patches.ApplyFunc(notifyTemplateCenterArtifactDelete, func(_ context.Context, artifactID string) {
@@ -351,6 +370,7 @@ func TestCleanupArtifactFullyTwoPassCubestorAndCrossBackendReuse(t *testing.T) {
 		{nodeID: "node-a", deactivateOnly: true},
 		{nodeID: "node-b", deactivateOnly: true},
 		{nodeID: "node-a", deactivateOnly: false},
+		{nodeID: "node-b", deactivateOnly: false},
 	}
 	if len(ops) != len(want) {
 		t.Fatalf("ops = %+v, want %+v", ops, want)
@@ -363,13 +383,23 @@ func TestCleanupArtifactFullyTwoPassCubestorAndCrossBackendReuse(t *testing.T) {
 	if notified != "rfs-gc" {
 		t.Fatalf("notifyTemplateCenterArtifactDelete got %q, want rfs-gc", notified)
 	}
+	var placementCount int64
+	if err := db.Model(&models.ArtifactNodePlacement{}).Where("artifact_id = ?", "rfs-gc").Count(&placementCount).Error; err != nil {
+		t.Fatalf("count placements: %v", err)
+	}
+	if placementCount != 0 {
+		t.Fatalf("placementCount = %d, want 0 after cleanup", placementCount)
+	}
 }
 
-// Verifies Pass 2 (shared volume deletion) is NEVER called if any node reports
-// inUse=true during Pass 1, and that cleanup defers (retaining the DB row for
-// GC retry) when no healthy cubestor nodes are available.
-func TestCleanupArtifactFullyDefersWhenInUseOrNoHealthyNodes(t *testing.T) {
-	t.Run("node_in_use", func(t *testing.T) {
+// Verifies:
+//   - inUse keeps CLEANUP_PENDING + sentinel deferred_at=0 (blocks TC backstop)
+//     and never runs Pass 2;
+//   - offline / non-Cubestor-only clusters defer the sentinel (deferred_at>0)
+//     so S3 reclaim proceeds, and reconcileDeferredArtifactPlacements finishes
+//     shared volume cleanup once a Cubestor node returns.
+func TestCleanupArtifactFullyDefersWhenInUseOrNoCubestorNodes(t *testing.T) {
+	t.Run("node_in_use_keeps_active_sentinel", func(t *testing.T) {
 		db := newTestCleanupDB(t)
 		seedCubestorCleanupArtifact(t, db, "rfs-live", "img-rfs-live")
 		stubCubestorCleanupNodes(t, func(string) []*node.Node {
@@ -378,11 +408,12 @@ func TestCleanupArtifactFullyDefersWhenInUseOrNoHealthyNodes(t *testing.T) {
 
 		patches := gomonkey.NewPatches()
 		defer patches.Reset()
-		patches.ApplyFunc(destroyCubestorImageOnNode, func(_ context.Context, _, _ string, target *node.Node, deactivateOnly bool) (bool, error) {
+		patches.ApplyFunc(destroyCubestorImageOnNode, func(_ context.Context, _, _ string, target *node.Node, deactivateOnly bool) (bool, bool, error) {
 			if !deactivateOnly {
 				t.Fatalf("shared delete must not run while node-busy is in use")
 			}
-			return target.ID() == "node-busy", nil
+			busy := target.ID() == "node-busy"
+			return busy, !busy, nil
 		})
 		patches.ApplyFunc(notifyTemplateCenterArtifactDelete, func(_ context.Context, artifactID string) {
 			t.Fatalf("must not finalize/notify TC delete for %s while a node is in use", artifactID)
@@ -391,28 +422,76 @@ func TestCleanupArtifactFullyDefersWhenInUseOrNoHealthyNodes(t *testing.T) {
 		if err := cleanupArtifactFully(context.Background(), "rfs-live", "cubebox", ""); err != nil {
 			t.Fatalf("cleanupArtifactFully err=%v", err)
 		}
+		var sentinel models.ArtifactNodePlacement
+		if err := db.Where("artifact_id = ? AND node_id = ?", "rfs-live", cubestorSharedPlacementNodeID).First(&sentinel).Error; err != nil {
+			t.Fatalf("sentinel placement missing: %v", err)
+		}
+		if sentinel.DeferredAt != 0 {
+			t.Fatalf("in-use sentinel deferred_at = %d, want 0 (must block TC backstop)", sentinel.DeferredAt)
+		}
 	})
 
-	t.Run("no_healthy_nodes", func(t *testing.T) {
-		db := newTestCleanupDB(t)
-		seedCubestorCleanupArtifact(t, db, "rfs-offline", "img-rfs-offline")
-		stubCubestorCleanupNodes(t, func(string) []*node.Node { return nil })
+	for _, tc := range []struct {
+		name       string
+		artifactID string
+		nodes      []*node.Node
+		executed   bool
+	}{
+		{name: "no_healthy_nodes", artifactID: "rfs-offline", nodes: nil, executed: false},
+		{name: "only_non_cubestor_nodes", artifactID: "rfs-mixed-off", nodes: []*node.Node{testNode("node-xfs", "10.0.0.9")}, executed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestCleanupDB(t)
+			seedCubestorCleanupArtifact(t, db, tc.artifactID, "img-"+tc.artifactID)
+			stubCubestorCleanupNodes(t, func(string) []*node.Node { return tc.nodes })
 
-		patches := gomonkey.NewPatches()
-		defer patches.Reset()
-		patches.ApplyFunc(notifyTemplateCenterArtifactDelete, func(_ context.Context, artifactID string) {
-			t.Fatalf("must not finalize/notify TC delete for %s when no healthy cubestor nodes exist", artifactID)
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			executed := tc.executed
+			var deletedOnReturn bool
+			patches.ApplyFunc(destroyCubestorImageOnNode, func(_ context.Context, _, _ string, target *node.Node, deactivateOnly bool) (bool, bool, error) {
+				if !deactivateOnly && executed && target.ID() == "node-cs-back" {
+					deletedOnReturn = true
+				}
+				return false, executed, nil
+			})
+			var notified string
+			patches.ApplyFunc(notifyTemplateCenterArtifactDelete, func(_ context.Context, artifactID string) {
+				notified = artifactID
+				// Simulate TC deleting the artifact row after S3 reclaim.
+				_ = db.Unscoped().Where("artifact_id = ?", artifactID).Delete(&models.RootfsArtifact{}).Error
+			})
+
+			if err := cleanupArtifactFully(context.Background(), tc.artifactID, "cubebox", ""); err != nil {
+				t.Fatalf("cleanupArtifactFully err=%v", err)
+			}
+			if notified != tc.artifactID {
+				t.Fatalf("notified = %q, want %q (S3 reclaim must not block on offline cubestor nodes)", notified, tc.artifactID)
+			}
+			var sentinel models.ArtifactNodePlacement
+			if err := db.Where("artifact_id = ? AND node_id = ?", tc.artifactID, cubestorSharedPlacementNodeID).First(&sentinel).Error; err != nil {
+				t.Fatalf("expected deferred sentinel placement: %v", err)
+			}
+			if sentinel.DeferredAt <= 0 {
+				t.Fatalf("sentinel deferred_at = %d, want > 0", sentinel.DeferredAt)
+			}
+
+			// When a Cubestor node returns, deferred GC reconciles and deletes the sentinel.
+			patches.ApplyFunc(localcache.NodeIDs, func() []string { return []string{"node-cs-back"} })
+			stubCubestorCleanupNodes(t, func(string) []*node.Node { return []*node.Node{testNode("node-cs-back", "10.0.0.5")} })
+			executed = true
+
+			reconcileDeferredArtifactPlacements(context.Background())
+			if !deletedOnReturn {
+				t.Fatalf("expected deferred GC to delete shared volume once cubestor node returned")
+			}
+			var count int64
+			if err := db.Model(&models.ArtifactNodePlacement{}).Where("artifact_id = ?", tc.artifactID).Count(&count).Error; err != nil {
+				t.Fatalf("count deferred placements: %v", err)
+			}
+			if count != 0 {
+				t.Fatalf("deferred sentinel count = %d, want 0 after convergence", count)
+			}
 		})
-
-		if err := cleanupArtifactFully(context.Background(), "rfs-offline", "cubebox", ""); err != nil {
-			t.Fatalf("cleanupArtifactFully err=%v", err)
-		}
-		var count int64
-		if err := db.Model(&models.RootfsArtifact{}).Where("artifact_id = ?", "rfs-offline").Count(&count).Error; err != nil {
-			t.Fatalf("count artifact: %v", err)
-		}
-		if count != 1 {
-			t.Fatalf("artifact row count = %d, want 1 (kept for GC retry)", count)
-		}
-	})
+	}
 }

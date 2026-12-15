@@ -84,7 +84,7 @@ func TestDestroyExt4ArtifactCubestorHooks(t *testing.T) {
 		require.Equal(t, errorcode.ErrorCode_Conflict, rsp.Ret.RetCode)
 	})
 
-	t.Run("ErrCubestorNotConfigured is ignored on non-cubestor nodes", func(t *testing.T) {
+	t.Run("ErrCubestorNotConfigured reports marker while returning Success", func(t *testing.T) {
 		storage.DeactivateCubestorImageVolume = func(context.Context, string) error {
 			return storage.ErrCubestorNotConfigured
 		}
@@ -98,5 +98,6 @@ func TestDestroyExt4ArtifactCubestorHooks(t *testing.T) {
 			},
 		}, newRsp())
 		require.Equal(t, errorcode.ErrorCode_Success, rsp.Ret.RetCode)
+		require.Equal(t, constants.DestroyImageCubestorNotConfiguredMsg, rsp.Ret.RetMsg)
 	})
 }

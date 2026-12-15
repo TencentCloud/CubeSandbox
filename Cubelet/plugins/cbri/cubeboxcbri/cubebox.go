@@ -180,7 +180,6 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 
 	appImageID := constants.GetAppImageID(ctx)
 	if appImageID == "" {
-		kernelPath = e.resolveSharedKernelPath()
 		if hasSharedImageVolume {
 			specOpts = append(specOpts, oci.WithRootFSPath(e.config.BasePath))
 		}
@@ -400,6 +399,10 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 		}
 		specOpts = append(specOpts, opts...)
+	}
+
+	if appImageID == "" && annotations[constants.AnnotationsVMKernelPath] == "" {
+		annotations[constants.AnnotationsVMKernelPath] = e.resolveSharedKernelPath()
 	}
 
 	if sandbox := cubeboxstore.GetCubeBox(ctx); sandbox != nil && sandbox.FirstContainer() != nil {

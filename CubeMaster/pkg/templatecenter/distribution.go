@@ -106,13 +106,14 @@ func cleanupArtifactOnNodes(ctx context.Context, artifactID, instanceType string
 // and the caller keeps the artifact for GC to retry. NotFound is treated as
 // success (idempotent). Any other failure is returned as an error.
 func destroyArtifactOnNode(ctx context.Context, artifactID, instanceType string, target *node.Node) (bool, error) {
-	return destroyArtifactOnNodeWithAnnotations(ctx, artifactID, instanceType, target, nil)
+	inUse, _, err := destroyArtifactOnNodeWithAnnotations(ctx, artifactID, instanceType, target, nil)
+	return inUse, err
 }
 
-func destroyCubestorImageOnNode(ctx context.Context, artifactID, instanceType string, target *node.Node, deactivateOnly bool) (bool, error) {
+func destroyCubestorImageOnNode(ctx context.Context, artifactID, instanceType string, target *node.Node, deactivateOnly bool) (inUse, executed bool, err error) {
 	volName := cubestorSharedImageVolumeName(artifactID)
 	if volName == "" {
-		return false, nil
+		return false, false, nil
 	}
 	ann := map[string]string{
 		constants.CubeAnnotationRootfsImageVolume: volName,
@@ -120,12 +121,16 @@ func destroyCubestorImageOnNode(ctx context.Context, artifactID, instanceType st
 	if deactivateOnly {
 		ann[constants.CubeAnnotationRootfsImageDeactivateOnly] = "true"
 	}
-	return destroyArtifactOnNodeWithAnnotations(ctx, artifactID, instanceType, target, ann)
+	inUse, retMsg, err := destroyArtifactOnNodeWithAnnotations(ctx, artifactID, instanceType, target, ann)
+	if err != nil || inUse {
+		return inUse, false, err
+	}
+	return false, !strings.EqualFold(strings.TrimSpace(retMsg), constants.DestroyImageCubestorNotConfiguredMsg), nil
 }
 
-func destroyArtifactOnNodeWithAnnotations(ctx context.Context, artifactID, instanceType string, target *node.Node, extraAnn map[string]string) (bool, error) {
+func destroyArtifactOnNodeWithAnnotations(ctx context.Context, artifactID, instanceType string, target *node.Node, extraAnn map[string]string) (bool, string, error) {
 	if target == nil {
-		return false, nil
+		return false, "", nil
 	}
 	instanceType = strings.TrimSpace(instanceType)
 	if instanceType == "" {
@@ -148,20 +153,20 @@ func destroyArtifactOnNodeWithAnnotations(ctx context.Context, artifactID, insta
 	})
 	if err != nil {
 		if isIgnorableArtifactDeleteError(err) {
-			return false, nil
+			return false, "", nil
 		}
-		return false, fmt.Errorf("delete artifact %s on node %s: %w", artifactID, target.ID(), err)
+		return false, "", fmt.Errorf("delete artifact %s on node %s: %w", artifactID, target.ID(), err)
 	}
 	if rsp.GetRet() != nil && int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
 		if int(rsp.GetRet().GetRetCode()) == int(errorcode.ErrorCode_Conflict) {
-			return true, nil // running sandbox still uses it; defer to GC
+			return true, "", nil // running sandbox still uses it; defer to GC
 		}
 		if isIgnorableArtifactDeleteMessage(rsp.GetRet().GetRetMsg()) {
-			return false, nil
+			return false, "", nil
 		}
-		return false, fmt.Errorf("delete artifact %s on node %s failed: %s", artifactID, target.ID(), rsp.GetRet().GetRetMsg())
+		return false, "", fmt.Errorf("delete artifact %s on node %s failed: %s", artifactID, target.ID(), rsp.GetRet().GetRetMsg())
 	}
-	return false, nil
+	return false, rsp.GetRet().GetRetMsg(), nil
 }
 
 func cleanupTemplateReplicasOnNodes(ctx context.Context, templateID string, replicas []models.TemplateReplica, targets []*node.Node, backend string) error {
@@ -277,7 +282,10 @@ func distributeRootfsArtifact(ctx context.Context, req *types.CreateTemplateFrom
 	// (img-<artifactID>): skip cluster-wide CreateImage distribution and let
 	// the selected AppSnapshot builder node pull and import it directly.
 	if constants.IsCubestorBackend(backend) && hasSharedImageVolume(generatedReq) {
-		markArtifactCubestorSharedImage(ctx, artifact)
+		if err := markArtifactCubestorSharedImage(ctx, artifact, generatedReq.InstanceType); err != nil {
+			count := int32(len(targets))
+			return nil, count, 0, count, err
+		}
 		stampCubestorDirectDownloadURL(ctx, generatedReq, artifact)
 		count := int32(len(targets))
 		return targets, count, count, 0, nil

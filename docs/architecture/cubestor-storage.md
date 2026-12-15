@@ -60,15 +60,7 @@ The sandbox root filesystem is served by an independently derived `rootfs` block
 2. **Baseline misses pass through on demand**: only when a baseline block that is neither rewritten nor cached locally is read (read miss) does `cubestord` pass through to `share` to fetch it.
 3. **No real-time writes to the shared layer**: every disk change during sandbox runtime stays in local `local` and is never written back to `share`.
 
-#### 4. Shared read-only ext4 OS image volumes (`virtio-pmem + DAX`)
-
-Templates built with `--backend cubestor` also store their immutable ext4 OS rootfs image as a single cluster-shared Cubestor volume (`img-<artifactID>`, 2 MiB-aligned) instead of distributing local `.ext4` / `.vm` copies to every node's `cubebox_os_image/` directory:
-
-- **Single import, zero per-node pre-download**: CubeMaster skips cluster-wide `CreateImage` distribution and replica backfill; the builder node imports `img-<artifactID>` into `share` once, and any node in the cluster attaches it on demand.
-- **Full `virtio-pmem + DAX` memory sharing**: Cubelet attaches `img-<artifactID>` as a host block device and maps it directly into `cube.pmem` (`discard_writes: true`, `r--p`). All sandboxes on the same node share 100% of the host block-device page cache with zero guest page-cache duplication and no `CubeShim` changes.
-- **Two-pass cluster GC**: when an artifact is deleted, CubeMaster first deactivates local attachments on all healthy nodes and only deletes the shared baseline once every node confirms no sandbox is still using it. (During rolling upgrades, upgrade `Cubelet` before `CubeMaster` so every node understands `cube.master.rootfs.image.volume`.)
-
-#### 5. Sync upload to share on pause / snapshot
+#### 4. Sync upload to share on pause / snapshot
 
 ![Sync upload to share on pause / snapshot](../assets/cubestor-overlay-sync.png)
 

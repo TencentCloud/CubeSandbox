@@ -99,6 +99,12 @@ func reconcileTemplateReplicaBackfill(ctx context.Context) error {
 // backfillTemplateReplicas distributes one template's artifact to the
 // healthy in-scope nodes that do not already hold a READY replica.
 func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error {
+	// Cubestor templates tagged with a shared image volume store the ext4
+	// image inside Cubestor's shared baseline rather than per-node local
+	// ext4 files, so non-builder nodes need no CreateImage backfill.
+	if requestJSONUsesSharedImageVolume(def.RequestJSON) {
+		return nil
+	}
 	job, err := backfillLatestJob(ctx, def.TemplateID)
 	if err != nil {
 		// No create/redo job: the definition predates job bookkeeping or the
@@ -136,12 +142,6 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 	// placement row per node, and only the in-scope nodes without one are
 	// pushed here.
 	if constants.IsSharedRemoteBackend(req.Backend) {
-		// Cubestor templates tagged with a shared image volume store the ext4
-		// image inside Cubestor's shared baseline rather than per-node local
-		// ext4 files, so non-builder nodes need no CreateImage backfill.
-		if constants.IsCubestorBackend(req.Backend) && requestJSONUsesSharedImageVolume(def.RequestJSON) {
-			return nil
-		}
 		if strings.TrimSpace(req.WritableLayerSize) == "" {
 			req.WritableLayerSize = artifact.WritableLayerSize
 		}

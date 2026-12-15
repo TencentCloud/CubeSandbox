@@ -754,6 +754,10 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		return
 	}
 	if !directURLStamped && hasSharedImageVolume(generatedReq) {
+		if err := markArtifactCubestorSharedImage(ctx, artifact, generatedReq.InstanceType); err != nil {
+			failRedoTemplateImageJob(ctx, jobID, JobPhaseSnapshotting, err.Error())
+			return
+		}
 		stampCubestorDirectDownloadURL(ctx, generatedReq, artifact)
 	}
 	if _, err := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{

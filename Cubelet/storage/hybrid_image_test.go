@@ -195,12 +195,121 @@ func TestAttachDeactivateAndDeleteSharedImageVolume(t *testing.T) {
 	}
 }
 
+func TestEnsureSharedImageVolumeFailsFastOnHardErrorsAndCleansDownload(t *testing.T) {
+	t.Run("hard info error fails fast without waiting", func(t *testing.T) {
+		store, _ := newFakeCubestorStore(t)
+		infoCalls := 0
+		store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if bare := cubestorTestArgs(args); len(bare) > 0 && bare[0] == "info" {
+				infoCalls++
+				return []byte("cubestorcli: permission denied"), errors.New("exit status 1")
+			}
+			return nil, nil
+		}
+		err := store.EnsureSharedImageVolume(context.Background(), "img-rfs-err", func(context.Context, string) error {
+			t.Fatal("fetcher must not be called on hard info error")
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "permission denied") {
+			t.Fatalf("expected permission denied error, got %v", err)
+		}
+		if infoCalls != 1 {
+			t.Fatalf("expected single info call (fail-fast), got %d", infoCalls)
+		}
+	})
+
+	t.Run("hard import error fails fast without waiting", func(t *testing.T) {
+		store, _ := newFakeCubestorStore(t)
+		origRun := store.run
+		infoCalls := 0
+		store.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			bare := cubestorTestArgs(args)
+			if len(bare) > 0 && bare[0] == "info" {
+				infoCalls++
+			}
+			if len(bare) > 0 && bare[0] == "import" {
+				return []byte("no space left on device"), errors.New("exit status 1")
+			}
+			return origRun(ctx, name, args...)
+		}
+		err := store.EnsureSharedImageVolume(context.Background(), "img-rfs-nospace", func(_ context.Context, dstPath string) error {
+			return os.WriteFile(dstPath, make([]byte, 8192), 0o600)
+		})
+		if err == nil || !strings.Contains(err.Error(), "no space left") {
+			t.Fatalf("expected no space error, got %v", err)
+		}
+		if infoCalls != 1 {
+			t.Fatalf("expected single pre-import info call (no wait), got %d", infoCalls)
+		}
+	})
+
+	t.Run("failed peer import vanishing is detected via infoOverlay without sharedDir", func(t *testing.T) {
+		store, _ := newFakeCubestorStore(t)
+		sharedDir := store.sharedDir
+		store.sharedDir = "" // plugin/config mode: no local POSIX sharedDir
+		store.configPath = "/etc/cubestor.conf"
+		origRun := store.run
+		infoCalls := 0
+		imported := false
+		store.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			bare := cubestorTestArgs(args)
+			if len(bare) > 0 && bare[0] == "info" {
+				infoCalls++
+				if infoCalls == 1 {
+					return []byte("invalid header"), errors.New("exit status 1")
+				}
+				return []byte("info: img-rfs-vanish not found"), errors.New("exit status 1")
+			}
+			if len(bare) > 0 && bare[0] == "import" {
+				imported = true
+				cubestorTestImages(t, "img-rfs-vanish", cubestorPmemAlignBytes, sharedDir, store.localDir)
+				return nil, nil
+			}
+			return origRun(ctx, name, args...)
+		}
+		err := store.EnsureSharedImageVolume(context.Background(), "img-rfs-vanish", func(_ context.Context, dstPath string) error {
+			return os.WriteFile(dstPath, make([]byte, 4096), 0o600)
+		})
+		if err != nil {
+			t.Fatalf("EnsureSharedImageVolume should recover after vanished peer import: %v", err)
+		}
+		if !imported {
+			t.Fatal("expected local import after peer import vanished")
+		}
+	})
+
+	t.Run("failed fetch cleans up partial .download file", func(t *testing.T) {
+		store, _ := newFakeCubestorStore(t)
+		var dlPath string
+		err := store.EnsureSharedImageVolume(context.Background(), "img-rfs-dl", func(_ context.Context, dstPath string) error {
+			dlPath = dstPath + ".download"
+			_ = os.WriteFile(dlPath, []byte("partial"), 0o600)
+			return errors.New("network reset")
+		})
+		if err == nil {
+			t.Fatal("expected fetch error")
+		}
+		if _, statErr := os.Stat(dlPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected partial .download %q to be removed, statErr=%v", dlPath, statErr)
+		}
+	})
+}
+
 func TestAttachSharedImageVolumeRejectsUnalignedSize(t *testing.T) {
-	store, _ := newFakeCubestorStore(t)
+	store, calls := newFakeCubestorStore(t)
 	cubestorTestImages(t, "img-rfs-unaligned", 8192, store.sharedDir)
 
 	if _, _, err := store.AttachSharedImageVolume(context.Background(), "img-rfs-unaligned"); err == nil || !strings.Contains(err.Error(), "2 MiB aligned") {
 		t.Fatalf("expected 2 MiB alignment error, got %v", err)
+	}
+	var sawDetach bool
+	for _, c := range *calls {
+		if strings.HasPrefix(c, "detach ") {
+			sawDetach = true
+		}
+	}
+	if !sawDetach {
+		t.Fatalf("expected best-effort detach after alignment failure, got calls=%v", *calls)
 	}
 }
 

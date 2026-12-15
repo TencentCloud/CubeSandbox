@@ -264,6 +264,7 @@ const (
 	MasterAnnotationRootfsArtifactSizeBytes   = "cube.master.rootfs.artifact.size_bytes"
 	MasterAnnotationRootfsImageVolume         = "cube.master.rootfs.image.volume"
 	MasterAnnotationRootfsImageDeactivateOnly = "cube.master.rootfs.image.deactivate_only"
+	DestroyImageCubestorNotConfiguredMsg      = "cubestor_not_configured"
 	MasterAnnotationWritableLayerSize         = "cube.master.rootfs.writable_layer_size"
 	MasterAnnotationTemplateSpecFingerprint   = "cube.master.template.spec_fingerprint"
 	MasterAnnotationInjectEnvd                = "cube.master.inject_envd"

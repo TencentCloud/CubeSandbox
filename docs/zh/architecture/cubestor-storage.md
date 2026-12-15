@@ -60,15 +60,7 @@ Cubestor 的整体架构可以分为**共享存储**与**本地读写**两个层
 2. **基线 Miss 按需穿透**：仅当读取本地既未改写、也未缓存的基线块（read miss）时，`cubestord` 才穿透 `share` 按需拉取对应数据块；
 3. **运行期不实时写共享层**：沙箱运行期间的所有磁盘变更都停留在本地 `local`，不会写回 `share`。
 
-#### 4. 只读 ext4 镜像共享卷（`virtio-pmem + DAX`）
-
-使用 `--backend cubestor` 构建的模板默认将不可变的 ext4 系统镜像作为全集群共享的 Cubestor 卷（`img-<artifactID>`，按 2 MiB 对齐）存储，不再向每个节点的 `cubebox_os_image/` 目录分发本地 `.ext4` 与 `.vm` 副本：
-
-- **单次导入、节点零预下载**：CubeMaster 跳过全集群 `CreateImage` 分发与新节点 backfill；由首个构建节点将 `img-<artifactID>` 导入 `share` 一次，其余计算节点调度时直接 `attach` 按需拉块。
-- **完整保留 `virtio-pmem + DAX` 物理页共享**：Cubelet 将 `img-<artifactID>` 挂接为本机只读块设备后直接接入既有 `cube.pmem`（`discard_writes: true`、`r--p` 映射）。同节点多沙箱 100% 共享宿主机块设备页缓存，Guest 内零重复 Page Cache，且无需改动 `CubeShim`。
-- **两阶段集群安全回收**：删除模板/制品时，CubeMaster 先在所有健康节点校验在用状态并执行本地 `deactivate`，确认无节点在用后才在共享层删除基线卷。（滚动升级时请先升级 `Cubelet` 再升级 `CubeMaster`，确保所有计算节点均已支持 `cube.master.rootfs.image.volume`。）
-
-#### 5. 暂停 / 制作快照时 Sync 上传到 Share
+#### 4. 暂停 / 制作快照时 Sync 上传到 Share
 
 ![暂停 / 制作快照时 Sync 上传到 Share](../../assets/cubestor-overlay-sync.png)
 
