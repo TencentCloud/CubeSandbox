@@ -70,6 +70,7 @@ func TestPostgres_Run_Fresh(t *testing.T) {
 		t.Fatalf("migrate.Run (fresh postgres): %v", err)
 	}
 	assertPGHeadSchema(t, db)
+	assertLegacyPauseSnapshotInsert(ctx, t, db)
 }
 
 // TestPostgres_Run_Idempotent verifies re-running on an already-migrated DB is a no-op.
@@ -175,7 +176,7 @@ func assertPGHeadSchema(t *testing.T, db *sql.DB) {
 			columns: []string{
 				"snapshot_id", "sandbox_id", "node_id", "node_ip",
 				"backend", "remote_status", "origin_host_facts_json",
-				"export_uuids",
+				"origin_machine_type", "export_uuids",
 			},
 			indexes: []string{
 				"uniq_pause_snapshot_id",

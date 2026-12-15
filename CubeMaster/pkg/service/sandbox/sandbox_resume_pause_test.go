@@ -20,9 +20,12 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/admission"
@@ -598,6 +601,49 @@ func TestUpdateRejectsBlankDistributionScope(t *testing.T) {
 	})
 	require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), rsp.Ret.RetCode)
 	require.Contains(t, rsp.Ret.RetMsg, "distribution_scope")
+}
+
+func TestPauseResumePlacementUsesFrozenMachineTypeAfterOriginRemoved(t *testing.T) {
+	restore := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restore)
+	localcache.SetNodeForTest(&node.Node{
+		InsID:      "node-b",
+		IP:         "10.0.0.2",
+		Healthy:    true,
+		NodeLabels: map[string]string{constants.LabelMachineType: "intel-k66"},
+		HostFacts: &nodemeta.HostFacts{
+			CPUIDHash:         "sha256:cpu",
+			HostKernelRelease: "6.6.2",
+		},
+	})
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(scheduler.Select, func(*selctx.SelectorCtx) (*node.Node, error) {
+		return &node.Node{InsID: "node-b", IP: "10.0.0.2", Healthy: true}, nil
+	})
+
+	rec := &pausesnap.Record{
+		SnapshotID:          "snap-1",
+		Backend:             constants.SnapshotBackendS3,
+		RemoteStatus:        constants.RemoteStatusReady,
+		NodeID:              "node-a",
+		NodeIP:              "10.0.0.1",
+		OriginHostFactsJSON: `{"cpuid_hash":"sha256:cpu","host_kernel_release":"6.6.1"}`,
+		OriginMachineType:   "intel-k66",
+	}
+	in := pauseResumePlacementInput(rec, "cubebox", nil, nil)
+	require.Equal(t, "intel-k66", in.SourceMachineType)
+	got, err := resumePlacement(context.Background(), in)
+	require.NoError(t, err)
+	require.True(t, got.CrossNode)
+	require.Equal(t, "node-b", got.NodeID)
+	require.Equal(t, "10.0.0.2", got.NodeIP)
+
+	// Without the frozen label the origin is gone and only the strict kernel
+	// match remains, so the newer-kernel peer must be rejected.
+	rec.OriginMachineType = ""
+	_, err = resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", nil, nil))
+	require.ErrorContains(t, err, "cpuid_hash/kernel match")
 }
 
 func TestPauseResumePlacementInputPinsHostMount(t *testing.T) {

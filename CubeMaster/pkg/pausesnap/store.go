@@ -98,6 +98,7 @@ type Record struct {
 	Backend             string
 	RemoteStatus        string
 	OriginHostFactsJSON string
+	OriginMachineType   string
 	ExportUUIDs         string
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
@@ -196,6 +197,7 @@ func Begin(ctx context.Context, sandboxID, nodeID, nodeIP, instanceType, backend
 		Backend:             normalized,
 		RemoteStatus:        constants.SnapshotRemoteStatus(normalized),
 		OriginHostFactsJSON: freezeOriginHostFacts(ctx, nodeID),
+		OriginMachineType:   nodemeta.NodeMachineType(nodeID, nodeIP),
 	}
 	if err := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).Create(row).Error; err != nil {
 		return "", err
@@ -543,6 +545,7 @@ func recordFromModel(row *models.PauseSnapshotRecord) *Record {
 		Backend:             row.Backend,
 		RemoteStatus:        row.RemoteStatus,
 		OriginHostFactsJSON: row.OriginHostFactsJSON,
+		OriginMachineType:   row.OriginMachineType,
 		ExportUUIDs:         row.ExportUUIDs,
 		CreatedAt:           row.CreatedAt,
 		UpdatedAt:           row.UpdatedAt,

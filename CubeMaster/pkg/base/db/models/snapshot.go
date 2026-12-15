@@ -61,6 +61,7 @@ type PauseSnapshotRecord struct {
 	Backend             string    `json:"backend" gorm:"column:backend"`
 	RemoteStatus        string    `json:"remote_status" gorm:"column:remote_status"`
 	OriginHostFactsJSON string    `json:"origin_host_facts_json" gorm:"column:origin_host_facts_json"`
+	OriginMachineType   string    `json:"origin_machine_type" gorm:"column:origin_machine_type"`
 	ExportUUIDs         string    `json:"export_uuids" gorm:"column:export_uuids"`
 }
 
