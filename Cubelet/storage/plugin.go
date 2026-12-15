@@ -139,11 +139,30 @@ type CowInlineConfig struct {
 	S3       CowS3UserConfig       `toml:"s3"`
 	JFS      CowJFSUserConfig      `toml:"jfs"`
 	Cubestor CowCubestorUserConfig `toml:"cubestor"`
+	XFS      CowXFSUserConfig      `toml:"xfs"`
+}
+
+// CowXFSUserConfig is the operator-facing `[cow.xfs]` block.
+type CowXFSUserConfig struct {
+	// WritableLayerCache selects how a private writable layer served by the
+	// xfs (reflink) backend is opened on the host: "direct" opens
+	// it with O_DIRECT so guest data is never buffered a second time, and
+	// "buffered" (default) keeps the host page cache in front of the device.
+	//
+	// The knob is per backend rather than per sandbox because the dirty-page
+	// backlog it controls is a node-wide externality: one sandbox choosing
+	// buffered shifts the writeback wait onto every other tenant on the node.
+	// It governs only the writable layer; read-only image disks keep their
+	// page cache.
+	WritableLayerCache string `toml:"writable_layer_cache"`
 }
 
 // CowCubestorUserConfig configures the cubestord local-overlay backend over a
 // shared POSIX directory. It is deliberately opt-in.
 type CowCubestorUserConfig struct {
+	// WritableLayerCache controls the VMM block device independently of cubestord's local file.
+	WritableLayerCache string `toml:"writable_layer_cache"`
+
 	Enable bool `toml:"enable"`
 	// ConfigPath is the cubestor.conf consumed by both cubestord and
 	// cubestorcli. It carries socket, local-dir and shared-dir, so Cubelet's
@@ -434,6 +453,9 @@ func init() {
 		InitFn: func(ic *plugin.InitContext) (interface{}, error) {
 
 			localStorage.config = ic.Config.(*Config)
+			if err := localStorage.config.validateWritableLayerCache(); err != nil {
+				return nil, err
+			}
 			if localStorage.config.RootPath == "" {
 				localStorage.config.RootPath = ic.Properties[plugins.PropertyStateDir]
 			}

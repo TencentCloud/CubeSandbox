@@ -71,7 +71,7 @@ use std::mem::zeroed;
 use std::num::Wrapping;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::result;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -2263,24 +2263,16 @@ impl DeviceManager {
                 vhost_user_block as Arc<Mutex<dyn Migratable>>,
             )
         } else {
-            let mut options = OpenOptions::new();
-            options.read(true);
-            options.write(!disk_cfg.readonly);
-            if disk_cfg.direct {
-                options.custom_flags(libc::O_DIRECT);
-            }
-            // Open block device path
-            let mut file: File = options
-                .open(
-                    disk_cfg
-                        .path
-                        .as_ref()
-                        .ok_or(DeviceManagerError::NoDiskPath)?
-                        .clone(),
-                )
-                .map_err(DeviceManagerError::Disk)?;
-            let image_type =
-                detect_image_type(&mut file).map_err(DeviceManagerError::DetectImageType)?;
+            let disk_path = disk_cfg
+                .path
+                .as_ref()
+                .ok_or(DeviceManagerError::NoDiskPath)?;
+            let (file, image_type, direct) = open_disk_file(
+                disk_path,
+                disk_cfg.direct,
+                disk_cfg.readonly,
+                detect_image_type,
+            )?;
 
             let image = match image_type {
                 ImageType::FixedVhd => {
@@ -2314,7 +2306,7 @@ impl DeviceManager {
                 ImageType::Qcow2 => {
                     info!("Using synchronous QCOW disk file");
                     Box::new(
-                        QcowDiskSync::new(file, disk_cfg.direct)
+                        QcowDiskSync::new(file, direct)
                             .map_err(DeviceManagerError::CreateQcowDiskSync)?,
                     ) as Box<dyn DiskFile>
                 }
@@ -5103,5 +5095,135 @@ impl Drop for DeviceManager {
         for handle in self.virtio_devices.drain(..) {
             handle.virtio_device.lock().unwrap().shutdown();
         }
+    }
+}
+
+/// A 4Kn device can accept O_DIRECT but reject the 512-byte image probes.
+/// Retry from a fresh descriptor so a failed footer probe cannot leave the
+/// next header read at the wrong offset. Return the effective mode for qcow.
+fn open_disk_file(
+    path: &Path,
+    direct: bool,
+    readonly: bool,
+    mut detect: impl FnMut(&mut File) -> io::Result<ImageType>,
+) -> Result<(File, ImageType, bool), DeviceManagerError> {
+    let mut open_and_detect = |direct: bool| {
+        let mut options = OpenOptions::new();
+        options.read(true).write(!readonly);
+        if direct {
+            options.custom_flags(libc::O_DIRECT);
+        }
+        let mut file = options.open(path).map_err(DeviceManagerError::Disk)?;
+        let kind = detect(&mut file).map_err(DeviceManagerError::DetectImageType)?;
+        Ok((file, kind, direct))
+    };
+
+    match open_and_detect(direct) {
+        Err(DeviceManagerError::Disk(e) | DeviceManagerError::DetectImageType(e))
+            if direct && e.raw_os_error() == Some(libc::EINVAL) =>
+        {
+            info!(
+                "O_DIRECT open or image probe failed on {}, falling back to buffered I/O",
+                path.display()
+            );
+            open_and_detect(false)
+        }
+        result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // tmpfs (as mounted on /dev/shm) rejects O_DIRECT with EINVAL, the same
+    // failure a writable layer on a FUSE mount produces. The test skips when
+    // the filesystem accepts O_DIRECT: then there is no EINVAL to exercise and
+    // a success assertion alone would prove nothing about the fallback branch.
+    #[test]
+    fn open_disk_file_falls_back_when_direct_is_rejected() {
+        let path = PathBuf::from(format!(
+            "/dev/shm/vmm-open-disk-file-test-{}.img",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"disk").unwrap();
+
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+        {
+            Ok(_) => {
+                std::fs::remove_file(&path).ok();
+                eprintln!("/dev/shm accepts O_DIRECT; skipping fallback assertion");
+                return;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(e) => panic!("unexpected O_DIRECT probe error: {e}"),
+        }
+
+        let (file, _, direct) = open_disk_file(&path, true, false, |_| Ok(ImageType::Raw))
+            .expect("must fall back to buffered");
+        assert!(!direct);
+
+        // The fallback must actually reopen the file without O_DIRECT; a bare
+        // Ok() would pass even if the flag were still set.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0, "fcntl(F_GETFL) failed: {flags}");
+        assert_eq!(
+            flags & libc::O_DIRECT,
+            0,
+            "fallback must clear O_DIRECT, got flags {flags:#x}"
+        );
+
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn open_disk_file_retries_unaligned_probe_once() {
+        let disk = vmm_sys_util::tempfile::TempFile::new().unwrap();
+        disk.as_file().set_len(4096).unwrap();
+        // Filesystems rejecting the open exercise the separate open fallback test.
+        if let Err(e) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(disk.as_path())
+        {
+            assert_eq!(e.raw_os_error(), Some(libc::EINVAL));
+            return;
+        }
+        let mut probes = 0;
+        let (file, kind, direct) = open_disk_file(disk.as_path(), true, true, |file| {
+            probes += 1;
+            if probes == 1 {
+                file.seek(SeekFrom::End(-512))?;
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            assert_eq!(file.stream_position()?, 0);
+            detect_image_type(file)
+        })
+        .unwrap();
+        assert_eq!(probes, 2);
+        assert!(matches!(kind, ImageType::Raw));
+        assert!(!direct);
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & (libc::O_DIRECT | libc::O_ACCMODE), libc::O_RDONLY);
+    }
+
+    #[test]
+    fn open_disk_file_propagates_other_errors() {
+        let err = open_disk_file(
+            Path::new("/nonexistent/disk.img"),
+            true,
+            false,
+            detect_image_type,
+        )
+        .err()
+        .expect("a missing path must fail");
+
+        assert!(matches!(err, DeviceManagerError::Disk(_)));
     }
 }

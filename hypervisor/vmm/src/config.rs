@@ -2277,7 +2277,7 @@ impl VmConfig {
 
     pub fn update_disks(&mut self, disk_cfgs: &Vec<DiskConfig>) {
         if let Some(disks) = &mut self.disks {
-            let mut devices: HashMap<String, PathBuf> = HashMap::default();
+            let mut devices: HashMap<String, (&PathBuf, bool)> = HashMap::default();
             let mut rate_limiter: HashMap<String, RateLimiterConfig> = HashMap::default();
             for disk_cfg in disk_cfgs.iter() {
                 if disk_cfg.id.is_none() {
@@ -2286,7 +2286,7 @@ impl VmConfig {
                 if disk_cfg.path.is_some() {
                     devices.insert(
                         disk_cfg.id.as_ref().unwrap().clone(),
-                        disk_cfg.path.as_ref().unwrap().clone(),
+                        (disk_cfg.path.as_ref().unwrap(), disk_cfg.direct),
                     );
                 }
                 if disk_cfg.rate_limiter_config.is_some() {
@@ -2299,8 +2299,9 @@ impl VmConfig {
 
             for disk in disks.iter_mut() {
                 if let Some(id) = &disk.id {
-                    if let Some(path) = devices.get(&id.clone()) {
-                        disk.path = Some(PathBuf::from(path));
+                    if let Some(&(path, direct)) = devices.get(id) {
+                        disk.path = Some(path.clone());
+                        disk.direct = direct;
                     }
                     if let Some(rate_limit) = rate_limiter.get(&id.clone()) {
                         disk.rate_limiter_config = Some(*rate_limit);
@@ -2907,6 +2908,34 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .remap_filter
+        );
+    }
+
+    #[test]
+    fn update_disks_preserves_direct_flag() {
+        let mut config = VmConfig {
+            disks: Some(vec![DiskConfig {
+                id: Some("rootfs".to_string()),
+                path: Some("/old.img".into()),
+                direct: false,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let restore_disks = vec![DiskConfig {
+            id: Some("rootfs".to_string()),
+            path: Some("/new.img".into()),
+            direct: true,
+            ..Default::default()
+        }];
+
+        config.update_disks(&restore_disks);
+
+        let disks = config.disks.unwrap();
+        assert_eq!(disks[0].path, Some("/new.img".into()));
+        assert!(
+            disks[0].direct,
+            "rollback must keep O_DIRECT on the private writable layer"
         );
     }
 

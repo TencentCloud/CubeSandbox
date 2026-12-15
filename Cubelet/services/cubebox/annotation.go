@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/containers"
@@ -25,6 +26,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cgroup"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
@@ -126,16 +128,41 @@ func (l *local) genVirtFsAnnotationOpt(ctx context.Context,
 func (l *local) genStorageMediumDefaultAnnotationOpt(ctx context.Context,
 	opts *workflow.CreateContext,
 	sandBox *cubeboxstore.CubeBox) ([]oci.SpecOpts, error) {
+	return storageMediumAnnotations(ctx, opts, sandBox, storage.WritableLayerCacheDirectForBackend)
+}
+
+func storageMediumAnnotations(ctx context.Context, opts *workflow.CreateContext,
+	sandBox *cubeboxstore.CubeBox, directForBackend func(string) bool) ([]oci.SpecOpts, error) {
 	var tmpSpecs []oci.SpecOpts
 	var annotationInfo []disk.CubeDiskConfig
 	limit, err := opts.GetQos(constants.MasterAnnotationsBlkQos)
 	if err != nil {
 		return tmpSpecs, err
 	}
+	// Host I/O policy for the private writable layer. It belongs to the
+	// backend that serves the layer, not to the sandbox: the dirty-page
+	// backlog it controls is node-wide, so a per-sandbox opt-out would only
+	// shift the writeback cost onto the other tenants on the node.
+	rawBackend := opts.ReqInfo.GetAnnotations()[constants.MasterAnnotationStorageBackend]
+	backend, err := cow.NormalizeBackend(rawBackend)
+	if err != nil {
+		return nil, ret.Errorf(errorcode.ErrorCode_InvalidParamFormat,
+			"invalid storage backend %q: %v", rawBackend, err)
+	}
+	directWritableLayer := directForBackend(backend)
 	if opts.StorageInfo != nil {
 		tmpInfo, ok := opts.StorageInfo.(*storage.StorageInfo)
 		if ok && len(tmpInfo.Volumes) > 0 {
+			rootVolumes := make(map[string]bool)
+			for _, container := range opts.ReqInfo.GetContainers() {
+				for _, mount := range container.GetVolumeMounts() {
+					if mount.GetContainerPath() == "/" && !mount.GetReadonly() {
+						rootVolumes[mount.GetName()] = true
+					}
+				}
+			}
 			for _, v := range tmpInfo.Volumes {
+				direct := directWritableLayer && rootVolumes[v.Name] && writableLayerMatchesBackend(backend, v.FilePath)
 				annotationInfo = append(annotationInfo, disk.CubeDiskConfig{
 					HostPath:         v.FilePath,
 					Type:             v.Type,
@@ -144,6 +171,7 @@ func (l *local) genStorageMediumDefaultAnnotationOpt(ctx context.Context,
 					FSQuota:          v.FSQuota,
 					RateLimiter:      limit,
 					VolumeSourceName: v.Name,
+					Direct:           direct,
 					NeedResize:       v.NeedResize,
 				})
 			}
@@ -278,4 +306,20 @@ func WithRootfsPropagation(rootfsPropagation string) oci.SpecOpts {
 		s.Linux.RootfsPropagation = rootfsPropagation
 		return nil
 	}
+}
+
+// Require an attached private file for XFS or a block device for Cubestor.
+func writableLayerMatchesBackend(backend, path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && writableLayerModeMatches(backend, info.Mode())
+}
+
+func writableLayerModeMatches(backend string, mode os.FileMode) bool {
+	switch backend {
+	case cow.BackendXFS:
+		return mode.IsRegular()
+	case cow.BackendCubestor:
+		return mode.Type() == os.ModeDevice
+	}
+	return false
 }

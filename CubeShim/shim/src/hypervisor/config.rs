@@ -344,6 +344,7 @@ impl VmConfig {
             let disk_conf = DiskConfig {
                 id: Some(format!("{}-{}", utils::DISK_DEVICE_ID_PRE, ds.len())),
                 path: Some(d.path.clone().into()),
+                direct: d.direct,
                 rate_limiter_config: d.rate_limiter_config,
                 ..Default::default()
             };
@@ -619,6 +620,7 @@ mod tests {
             source_dir: "/".to_string(),
             fs_type: "ext4".to_string(),
             size: 88,
+            direct: true,
             fs_quota: 88,
             rate_limiter_config: None,
             need_resize: false,
@@ -628,6 +630,7 @@ mod tests {
 
         let disks = config.disks.clone().unwrap();
         let disk = disks[disks.len() - 1].clone();
+        assert!(disk.direct);
         assert_eq!(disk.path, Some("ut_test".to_string().into()));
         assert_eq!(
             disk.id,

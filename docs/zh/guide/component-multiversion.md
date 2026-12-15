@@ -57,6 +57,21 @@ flowchart TD
 
 一句话：**缺版本不会拿当前工具箱凑合，而是去仓库下**。所以当前工具箱随便升，都不影响已经绑定老版本的副本——这就是稳定恢复（stable restore）。新模板会把四个组件的版本都绑上；只有从老版本迁过来的历史副本可能只绑了两件，不享受稳定恢复。
 
+## 可写层缓存策略
+
+在 Cubelet 存储插件中，可以分别为两个后端设置 `writable_layer_cache`。
+
+- `[plugins."io.cubelet.internal.v1.storage".cow.xfs]` 控制私有可写根磁盘文件。
+- `[plugins."io.cubelet.internal.v1.storage".cow.cubestor]` 控制私有可写根块设备。
+
+两项默认均为 `buffered`。选择 `direct` 后，VMM 会尝试以 `O_DIRECT` 打开根磁盘。
+这可以减少宿主缓存占用，但写入可能变慢。使用 Cubestor 时，存储服务仍可缓存本地镜像的写入。
+
+Cubelet 通过磁盘配置传递节点策略。请同步升级 Cubelet、shim 和 VMM，旧版本组件可能忽略该标志。
+如果使用 `O_DIRECT` 打开磁盘或探测镜像格式时返回 `EINVAL`，VMM 会以 buffered 模式重新打开磁盘并重试。
+创建和恢复沙箱后，可在 `/proc/<vmm-pid>/fdinfo/<fd>` 中检查根磁盘的 `O_DIRECT` 标志位（八进制 `040000`）。
+修改配置不会重新打开运行中沙箱的磁盘。
+
 ## 运维该干啥
 
 **1. 把版本导进仓库**（节点才有东西可下）
