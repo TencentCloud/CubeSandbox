@@ -50,6 +50,9 @@ service CubeboxMgr {
   rpc CleanupOrphanStorageFiles(CleanupOrphanStorageFilesRequest) returns (CleanupOrphanStorageFilesResponse);
   // GetSandboxEvents returns events from the Cubelet owning the sandbox.
   rpc GetSandboxEvents(GetSandboxEventsRequest) returns (GetSandboxEventsResponse);
+  // Server streams only classified build events, followed by a single result.
+  rpc AppSnapshotWithLogs(AppSnapshotRequest) returns (stream BuildLogFrame);
+  rpc CommitSandboxWithLogs(CommitSandboxRequest) returns (stream BuildLogFrame);
 }
 
 // SELinuxOption are the labels to be applied to the container.
@@ -1345,4 +1348,12 @@ message GetSandboxEventsResponse {
   bool hasMore = 5;
   // Last entry's index within its millisecond; pass back as cursorSeq.
   int64 nextCursorSeq = 6;
+}
+
+// code and stream are bounded diagnostic identifiers. Never send raw guest output.
+message BuildLogFrame {
+  string code = 1;
+  string stream = 2;
+  AppSnapshotResponse result = 3;
+  CommitSandboxResponse commit_result = 4;
 }
