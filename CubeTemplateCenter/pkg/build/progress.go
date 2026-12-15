@@ -112,6 +112,8 @@ func (s *pullProgressSink) onProgress(p image.PullProgress) {
 func (s *pullProgressSink) onBuildStep(p buildstep.Progress) {
 	now := progressNow()
 	s.mu.Lock()
+	complete := p.Total > 0 && p.Done >= p.Total
+	transition := p.Step != s.lastStep.Step || (complete && (s.lastStep.Total <= 0 || s.lastStep.Done < s.lastStep.Total))
 	due := p.Step != s.lastStep.Step || p.Unit != s.lastStep.Unit ||
 		(p.Total > 0 && p.Done >= p.Total) || now.Sub(s.lastStepAt) >= buildStepCacheInterval
 	s.lastStep = p
@@ -122,6 +124,12 @@ func (s *pullProgressSink) onBuildStep(p buildstep.Progress) {
 	s.mu.Unlock()
 	if due {
 		s.writeLive(pull, p, now)
+	}
+	if transition && p.Step != "" && s.reporter != nil {
+		// Progress events never change job state or block a build on retries.
+		ctx, cancel := context.WithTimeout(s.ctx, time.Second)
+		defer cancel()
+		s.reporter.reportBuildStep(ctx, s.jobID, p.Step, complete)
 	}
 }
 
