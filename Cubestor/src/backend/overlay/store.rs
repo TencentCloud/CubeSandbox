@@ -3977,12 +3977,35 @@ impl CubestorState {
             let mut cache = lock_unpoison(&self.cache);
             std::mem::take(&mut cache.images)
         };
-        for c in drained {
-            let mut img = write_unpoison(&c.entry.inner);
-            if img.writable {
-                let _ = img.flush_locked();
+        if drained.len() <= 1 {
+            for c in drained {
+                let mut img = write_unpoison(&c.entry.inner);
+                if img.writable {
+                    let _ = img.flush_locked();
+                }
             }
+            return;
         }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 32)
+            .min(drained.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(c) = drained.get(idx) else {
+                        break;
+                    };
+                    let mut img = write_unpoison(&c.entry.inner);
+                    if img.writable {
+                        let _ = img.flush_locked();
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -5070,6 +5093,13 @@ impl Session for ExportSession {
         self.measured(observe::BackendOp::Read, offset, n, || {
             ExportSession::pread(self, buf, offset)
         })
+    }
+
+    fn check_write_throttle(&self, bytes: u64) -> Result<()> {
+        if self.limit_write {
+            self.img.ratelimit.write.peek_defer(1, bytes)?;
+        }
+        Ok(())
     }
 
     fn pwrite(&self, buf: &[u8], offset: u64, flags: IoFlags) -> Result<()> {

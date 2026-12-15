@@ -24,7 +24,7 @@ node B (reader / remote)
 | Remote host, shared only | Peer already `sync`'d a baseline; local may be missing | `prepare` (or `attach` triggers it) builds a local shell, then attach; uncached reads hit shared |
 | Remote clone of a baseline | No local for the source; source exists only on shared | `clone` **copies shared only**, no target local; later `prepare` / `attach` |
 
-Cubestor does not expose NBD/NVMe on the network. Remote sharing is through the baseline, not the block protocol.
+Cubestor does not expose NBD/NVMe/ublk on the network. Remote sharing is through the baseline, not the block protocol.
 
 ## create
 

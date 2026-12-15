@@ -24,6 +24,7 @@ path = "src/bin/cubestorcli.rs"
 
 [dependencies]
 cubestor-shared-fs-grpc = { path = "plugins/shared-fs-grpc" }
+io-uring = "0.7"
 libc = "0.2"
 
 [profile.release]

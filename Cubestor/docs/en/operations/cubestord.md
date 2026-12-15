@@ -1,6 +1,6 @@
 # cubestord
 
-The daemon serves volume I/O over NBD or NVMe/TCP for volumes that already exist. Use `cubestorcli` to create, import, clone, or sync volumes into the configured directories first.
+The daemon serves volume I/O over NBD, NVMe/TCP, or Linux ublk for volumes that already exist. Use `cubestorcli` to create, import, clone, or sync volumes into the configured directories first.
 
 ## Starting
 
@@ -17,12 +17,17 @@ cubestord --frontend nvme --listen 127.0.0.1:4420 \
 cubestord --frontend nbd --listen 127.0.0.1:10809 \
   --backend local --dir /var/lib/cubestor/volumes
 
+cubestord --frontend ublk --listen 127.0.0.1:10810 \
+  --backend local --dir /var/lib/cubestor/volumes
+
 cubestord --config /etc/cubestor/cubestord.conf --daemon
 ```
 
 With `--daemon`, the parent waits until the child has bound the frontend listener, control channel, and instance record (and opened syslog) before exiting `0`. On startup failure the parent prints the error and exits `1`.
 
-`--listen 127.0.0.1:0` lets the kernel assign an ephemeral port. The actual bound port is logged (`listening nbd tcp` / `nvme listening`), recorded in `/run/cubestor/instances/<pid>`, and exported into the `--run` child environment.
+`--listen 127.0.0.1:0` lets the kernel assign an ephemeral port. The actual bound port is logged (`listening nbd tcp` / `nvme listening` / `ublk listening`), recorded in `/run/cubestor/instances/<pid>`, and exported into the `--run` child environment.
+
+With `--frontend ublk` (requires Linux >= 6.6 with `ublk_drv` loaded and `CAP_SYS_ADMIN`), startup also probes `/dev/ublk-control` features and recovers any `QUIESCED` `/dev/ublkbN` devices bound to the same `--listen` address in parallel before entering the main loop.
 
 ## Options
 
@@ -38,9 +43,10 @@ CLI flags largely correspond 1-to-1 with INI keys in [configuration.md](configur
 Frontend flags:
 
 ```
---frontend nbd|nvme
+--frontend nbd|nvme|ublk
 --listen ADDR:PORT
---io-queues N          NVMe only
+--io-queues N          NVMe and ublk
+--queue-depth N        ublk only (1..=1024, default 16)
 ```
 
 Backend flags:
@@ -73,7 +79,7 @@ Listeners are released when the process exits, so restarting on the same address
 
 | Signal | Action |
 | --- | --- |
-| `SIGINT` `SIGTERM` `SIGHUP` | Stop accepting new connections, flush open writable volumes, log final metrics snapshot, remove pidfile and control socket, exit `0` |
+| `SIGINT` `SIGTERM` `SIGHUP` | Stop accepting new connections, flush open writable volumes, log final metrics snapshot, remove pidfile and control socket, exit `0` (ublk devices transition to `QUIESCED` for `USER_RECOVERY` on restart) |
 | `SIGUSR1` | Write Prometheus metrics text to the log and refresh `--stats-file` without interrupting I/O |
 
 ## `--run`
@@ -87,8 +93,8 @@ cubestord --listen 127.0.0.1:0 --backend local --dir /tmp/volumes \
   --run 'cubestorcli local export --dir /tmp/volumes vol ./vol.raw'
 ```
 
-For NVMe, exported variables are `CUBESTOR_FRONTEND=nvme`, `nvme_addr`, `nvme_port`, and `uri=nvme://ADDR:PORT`. Attaching is typically done separately with `cubestorcli --config ... attach`.
+For NVMe, exported variables are `CUBESTOR_FRONTEND=nvme`, `nvme_addr`, `nvme_port`, and `uri=nvme://ADDR:PORT`. For ublk, exported variables are `CUBESTOR_FRONTEND=ublk`, `ublk_addr`, and `ublk_port`. Attaching is typically done separately with `cubestorcli --config ... attach`.
 
 ## Directory permissions
 
-The daemon user needs read/write access to `local-dir`, `shared-dir`, or `dir`. Parent directories for `pidfile`, `log-file`, `stats-file`, and `control-socket` must already exist.
+The daemon user needs read/write access to `local-dir`, `shared-dir`, or `dir`. Parent directories for `pidfile`, `log-file`, `stats-file`, and `control-socket` must already exist. `--frontend ublk` additionally requires access to `/dev/ublk-control` and `/dev/ublkcN` (`CAP_SYS_ADMIN`).

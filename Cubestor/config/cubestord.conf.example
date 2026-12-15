@@ -28,6 +28,12 @@ io-queues = 4
 # type = nbd
 # listen = 127.0.0.1:10809
 
+# ublk instead of NVMe (requires Linux >= 6.6 with ublk_drv and CAP_SYS_ADMIN):
+# type = ublk
+# listen = 127.0.0.1:10810
+# io-queues = 8
+# queue-depth = 16
+
 # Per-volume limits. 0, the default, does not limit. Each open volume has
 # its own buckets. Bandwidth is bytes/sec; K/M/G/T are powers of 1024.
 # vol-read-iops = 0

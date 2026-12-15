@@ -13,8 +13,8 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
-| `threads` | 在线 CPU 数乘 4，再限制在 16 到 256 之间 | 工作线程数，至少 1。NBD 和 NVMe 相同 |
-| `conn-batch` | 8 | 一次 epoll 唤醒最多连续处理的事件数，至少 1 |
+| `threads` | 在线 CPU 数乘 4，再限制在 16 到 256 之间 | 工作线程数，至少 1。NBD、NVMe 和 ublk 相同 |
+| `conn-batch` | 8 | 一次 epoll 唤醒最多连续处理的事件数，至少 1（用于 NBD / NVMe） |
 | `readonly` | false | 所有导出只读 |
 | `pidfile` | 不创建 | 启动时非阻塞排他 `flock`，进程退出前一直持有 |
 | `log-level` | `info` | `error`、`warn`、`info`、`debug` |
@@ -47,7 +47,18 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `listen` | `127.0.0.1:10809` | 本机回环 TCP。非回环地址被拒绝 |
 | `vol-*` | 0 | 与 NVMe 相同，按卷限流 |
 
-`io-queues` 出现在 NBD 段里会报错。
+`io-queues` 和 `queue-depth` 出现在 NBD 段里会报错；`queue-depth` 出现在 NVMe 段里也会报错。
+
+### `type = ublk`
+
+需要 Linux >= 6.6、已加载 `ublk_drv` 模块并具备 `CAP_SYS_ADMIN` 权限。
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `listen` | `127.0.0.1:10810` | 本机回环 TCP 控制地址（供 `cubestorcli attach/detach/devices` 使用）。非回环地址被拒绝 |
+| `io-queues` | 8 | 每块设备默认硬件队列数，至少 1（运行时上限为在线 CPU 数） |
+| `queue-depth` | 16 | 每个硬件队列默认深度，`1..=1024` |
+| `vol-*` | 0 | 与 NVMe 相同，按卷限流 |
 
 ## `[backend]`
 
@@ -123,4 +134,4 @@ shared-dir = /var/lib/cubestor/shared
 follow = true
 ```
 
-把 `[frontend] type` 改成 `nbd`、`listen` 改成 `127.0.0.1:10809` 就是 NBD 数据面。把 `[backend]` 改成 `type = local` 和 `dir = ...` 就是单目录。
+把 `[frontend] type` 改成 `nbd`、`listen` 改成 `127.0.0.1:10809` 就是 NBD 数据面；改成 `type = ublk`、`listen = 127.0.0.1:10810`（可选 `io-queues`、`queue-depth`）就是 ublk 前端。把 `[backend]` 改成 `type = local` 和 `dir = ...` 就是单目录。
