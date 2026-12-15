@@ -1,6 +1,6 @@
 # Data plane
 
-Frontends turn NBD / NVMe into the same operations: byte-range read, write, flush, write-zeroes, and extent query. The protocol layer does not interpret the volume format. The volume backend uses the block map to decide where data comes from and where writes go.
+Frontends turn NBD / NVMe / ublk into the same operations: byte-range read, write, flush, write-zeroes, and extent query. The protocol layer does not interpret the volume format. The volume backend uses the block map to decide where data comes from and where writes go.
 
 Data is persisted before the map points at it. The local backend has no shared baseline but can follow a parent in the same directory; after open it holds less state, and the flush order matches overlay.
 
@@ -13,7 +13,7 @@ client block request
   → open volume (overlay or local)
 ```
 
-Requests on one connection are handled serially by a worker (see `conn-batch` in the architecture doc). Different connections and volumes can run in parallel; locks below coordinate one volume.
+Requests on one connection (or one ublk hardware queue) are handled serially by a worker (see `conn-batch` and the ublk worker pool in the architecture doc). Different connections, queues, and volumes can run in parallel; locks below coordinate one volume.
 
 ## State after open
 

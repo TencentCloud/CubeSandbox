@@ -8,7 +8,7 @@ Run `cubestorcli --help` for the full command list and `cubestorcli <command> --
 Global: --debug  --quiet  --config FILE
 ```
 
-`--config` (alias `-c`) sets the default directories, selects `overlay` vs `local` for volume commands, and selects `nbd` vs `nvme` for `attach`. `--frontend nbd|nvme` is a global override that takes precedence over the config file (it is omitted from the short overview help). Without a config or `--frontend`, `attach` defaults to NVMe. `detach` detects NBD vs NVMe from the device path. The `CUBESTOR_FRONTEND` environment variable also accepts `nbd` or `nvme`.
+`--config` (alias `-c`) sets the default directories, selects `overlay` vs `local` for volume commands, and selects `nbd`, `nvme`, or `ublk` for `attach`. `--frontend nbd|nvme|ublk` is a global override that takes precedence over the config file (it is omitted from the short overview help). Without a config or `--frontend`, `attach` defaults to NVMe. `detach` detects NBD, NVMe, or ublk from the device path. The `CUBESTOR_FRONTEND` environment variable also accepts `nbd`, `nvme`, or `ublk`.
 
 `--debug` prints elapsed timings to stderr when a command finishes. `--quiet` suppresses success messages for `create`, `import`, `clone`, `prepare`, `sync`, `delete`, `mark-shared`, `export`, `flush`, and `detach`, and keeps only the final summary for `reclaim`. `resize` produces no output on success. Errors always go to stderr. `info`, `list`, `devices`, `stats`, `check`, `diff`, and `attach` print their output normally.
 
@@ -191,29 +191,41 @@ NVMe options:
 
 NVMe connects and disconnects directly via `/dev/nvme-fabrics` and `/sys/class/nvme` (requires `nvme_tcp` / `nvme_fabrics` kernel modules; does not depend on external `nvme-cli`). NBD's `--device` is rejected for NVMe.
 
+ublk options:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--listen` | configured ublk address (`127.0.0.1:10810`) | Daemon ublk loopback TCP control address |
+| `--device` | kernel-chosen free `/dev/ublkbN` | Explicit `/dev/ublkbN` device |
+| `--readonly` | writable | Attach read-only |
+| `--io-queues` | configured `io-queues` (default 8) | Number of hardware queues |
+| `--queue-depth` | configured `queue-depth` (default 16) | Queue depth per hardware queue (`1..=1024`) |
+
 On `overlay`, if both directories are configured, `attach` runs `prepare` first.
 
 ### detach
 
 `cubestorcli detach {--all | --device PATH | --name NAME}`
 
-Exactly one selector must be given. `--device` may be repeated. The device path determines the protocol (`/dev/nbdN` -> NBD, `/dev/nvmeXnY` -> NVMe) and both may be mixed in one command regardless of `--frontend`. `--name` and `--all` handle both protocols; adding `--listen` scopes to that NBD daemon. `--local-dir` is only a hint for finding daemon bindings. When configured for NVMe with no NBD address, `--name` and `--all` skip scanning unrelated NBD devices.
+Exactly one selector must be given. `--device` may be repeated. The device path determines the protocol (`/dev/nbdN` -> NBD, `/dev/nvmeXnY` -> NVMe, `/dev/ublkbN` -> ublk) and all three may be mixed in one command regardless of `--frontend`. `--name` and `--all` handle all active frontends; adding `--listen` scopes to that NBD or ublk daemon. `--local-dir` is only a hint for finding daemon bindings. When configured for NVMe with no NBD address, `--name` and `--all` skip scanning unrelated NBD devices.
 
-For NBD, `detach` calls `fsync` before disconnecting; `--light` flushes dirty pages via `sync_file_range` without sending a cache flush. NVMe disconnect does not `fsync` (`--light` is accepted as a no-op).
+For NBD and ublk, `detach` calls `fsync` before disconnecting; `--light` flushes dirty pages via `sync_file_range` without sending a cache flush. NVMe disconnect does not `fsync` (`--light` is accepted as a no-op).
 
-`--listen` defaults to the configured NBD address and cannot be combined with NVMe devices. `--export` is NBD-only and pairs with one `--device`. NVMe disconnects via sysfs `delete_controller`.
+If a ublk daemon is down, `detach` on a `/dev/ublkbN` device falls back to an offline escape hatch: it verifies the cubestor binding under `/run/cubestor/ublk/` and its `sysfs_ino`, refuses to force-detach a `LIVE` device owned by an alive process, and otherwise force-stops and deletes the `QUIESCED` kernel device via `/dev/ublk-control`.
+
+`--listen` defaults to the configured frontend listen address and cannot be combined with NVMe devices. `--export` is NBD-only and pairs with one `--device`. NVMe disconnects via sysfs `delete_controller`.
 
 ### devices
 
 `cubestorcli devices`
 
-Takes no arguments. Lists `/dev/nbdN` devices bound to this daemon and attached Cubestor NVMe namespaces. When configured for NVMe without an NBD address, only NVMe namespaces are listed.
+Takes no arguments. Lists `/dev/nbdN` devices bound to this daemon, attached Cubestor NVMe namespaces, and `/dev/ublkbN` devices for the configured ublk daemon (or recorded bindings). When configured for NVMe without an NBD address, unrelated NBD devices are skipped.
 
 ### flush
 
 `cubestorcli flush --device PATH [--light]`
 
-Flushes a block device under `/dev` (NBD, ublk, or NVMe). `--light` applies to NBD only and avoids sending a backend flush.
+Flushes a block device under `/dev` (NBD, ublk, or NVMe). With `--device`, `--light` writes dirty pages back with `sync_file_range` instead of `fsync`, avoiding a backend cache flush.
 
 Without `--device`, socket flush (`--listen` + `--name`) is only available with the NBD frontend (`NBD_CMD_FLUSH`).
 
@@ -221,7 +233,7 @@ Without `--device`, socket flush (`--listen` + `--name`) is only available with 
 
 `cubestorcli export NAME DEST`
 
-Reads image files directly and writes `DEST` without connecting to NBD/NVMe or reading `/dev`.
+Reads image files directly and writes `DEST` without connecting to NBD/NVMe/ublk or reading `/dev`.
 
 On `overlay`, reads follow the local map first, then the shared baseline, and the immutable local parent when follow is enabled and the block is unchanged.
 

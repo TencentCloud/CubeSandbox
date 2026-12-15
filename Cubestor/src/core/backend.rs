@@ -68,6 +68,13 @@ pub trait Session: Send + Sync + 'static {
     fn info(&self) -> SessionInfo;
     fn volume_stats(&self) -> &VolumeStats;
     fn pread(&self, buf: &mut [u8], offset: u64, flags: IoFlags) -> Result<()>;
+    /// Non-consuming write rate-limit precheck for frontends (such as ublk
+    /// `USER_COPY`) that must copy payload from the kernel before calling
+    /// [`Self::pwrite`]. Returns `Err(Error::throttle(_))` if a write of
+    /// `bytes` would currently be deferred, avoiding wasted payload copies.
+    fn check_write_throttle(&self, _bytes: u64) -> Result<()> {
+        Ok(())
+    }
     fn pwrite(&self, buf: &[u8], offset: u64, flags: IoFlags) -> Result<()>;
     fn flush(&self) -> Result<()>;
     /// Copy dirty metadata into the local file page cache. Does not `fdatasync`.

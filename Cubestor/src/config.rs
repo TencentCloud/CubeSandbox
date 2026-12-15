@@ -32,6 +32,10 @@ use crate::control::{self, ListenAddr};
 use crate::core::{Backend, Error, Frontend, Result};
 use crate::frontend::nbd::{NbdConfig as NbdListenConfig, NbdServer, DEFAULT_CONN_BATCH};
 use crate::frontend::nvme::{NvmeConfig as NvmeListenConfig, NvmeServer};
+use crate::frontend::ublk::{
+    UblkConfig as UblkListenConfig, UblkServer, BIND_DIR as UBLK_BIND_DIR, DEFAULT_UBLK_IO_QUEUES,
+    DEFAULT_UBLK_LISTEN, DEFAULT_UBLK_QUEUE_DEPTH,
+};
 use crate::ratelimit::RateSpec;
 
 const DEFAULT_SHARED_FALLBACK_LOW_MB: u64 = 2 * 1024;
@@ -73,9 +77,17 @@ pub struct NvmeConfig {
 }
 
 #[derive(Clone, Debug)]
+pub struct UblkConfig {
+    pub listen: SocketAddr,
+    pub io_queues: u16,
+    pub queue_depth: u16,
+}
+
+#[derive(Clone, Debug)]
 pub enum FrontendConfig {
     Nbd(NbdConfig),
     Nvme(NvmeConfig),
+    Ublk(UblkConfig),
 }
 
 #[derive(Clone, Debug)]
@@ -161,6 +173,7 @@ const FRONTEND_KEYS: &[&str] = &[
     "socket",
     "listen",
     "io-queues",
+    "queue-depth",
     "vol-read-iops",
     "vol-read-bandwidth",
     "vol-write-iops",
@@ -508,6 +521,16 @@ fn apply_flag(
             let v = take_val(args, i, inline, "--io-queues")?;
             insert(sections, "frontend", "io-queues".into(), v, "command line")?;
         }
+        "queue-depth" => {
+            let v = take_val(args, i, inline, "--queue-depth")?;
+            insert(
+                sections,
+                "frontend",
+                "queue-depth".into(),
+                v,
+                "command line",
+            )?;
+        }
         "frontend" => {
             let v = take_val(args, i, inline, "--frontend")?;
             insert(sections, "frontend", "type".into(), v, "command line")?;
@@ -655,7 +678,11 @@ fn assemble(
         .unwrap_or("nvme");
     let frontend = match frontend_type {
         "nbd" => {
-            reject_frontend_keys(&sections.frontend, &["io-queues", "socket"], "nbd")?;
+            reject_frontend_keys(
+                &sections.frontend,
+                &["io-queues", "queue-depth", "socket"],
+                "nbd",
+            )?;
             let listen = match sections.frontend.get("listen") {
                 Some(v) => parse_tcp_loopback(v)?,
                 None => parse_tcp_loopback(DEFAULT_NBD_LISTEN)?,
@@ -666,7 +693,7 @@ fn assemble(
             FrontendConfig::Nbd(NbdConfig { listen })
         }
         "nvme" => {
-            reject_frontend_keys(&sections.frontend, &["socket"], "nvme")?;
+            reject_frontend_keys(&sections.frontend, &["queue-depth", "socket"], "nvme")?;
             let listen_addr = match sections.frontend.get("listen") {
                 Some(v) => parse_tcp_loopback(v)?,
                 None => parse_tcp_loopback(DEFAULT_NVME_LISTEN)?,
@@ -686,6 +713,43 @@ fn assemble(
                 None => 4,
             };
             FrontendConfig::Nvme(NvmeConfig { listen, io_queues })
+        }
+        "ublk" => {
+            reject_frontend_keys(&sections.frontend, &["socket"], "ublk")?;
+            let listen = match sections.frontend.get("listen") {
+                Some(v) => parse_tcp_loopback(v)?,
+                None => parse_tcp_loopback(DEFAULT_UBLK_LISTEN)?,
+            };
+            if !listen.ip().is_loopback() {
+                return Err(format!("ublk listen {listen} must be loopback"));
+            }
+            let io_queues = match sections.frontend.get("io-queues") {
+                Some(v) => {
+                    let n: u16 = v.parse().map_err(|_| format!("invalid io-queues '{v}'"))?;
+                    if n < 1 {
+                        return Err("io-queues must be >= 1".into());
+                    }
+                    n
+                }
+                None => DEFAULT_UBLK_IO_QUEUES,
+            };
+            let queue_depth = match sections.frontend.get("queue-depth") {
+                Some(v) => {
+                    let n: u16 = v
+                        .parse()
+                        .map_err(|_| format!("invalid queue-depth '{v}'"))?;
+                    if !(1..=1024).contains(&n) {
+                        return Err("queue-depth must be in 1..=1024".into());
+                    }
+                    n
+                }
+                None => DEFAULT_UBLK_QUEUE_DEPTH,
+            };
+            FrontendConfig::Ublk(UblkConfig {
+                listen,
+                io_queues,
+                queue_depth,
+            })
         }
         other => return Err(format!("unknown frontend '{other}'")),
     };
@@ -1088,6 +1152,27 @@ pub fn start_frontend(
                     conn_batch: common.conn_batch,
                     readonly: common.readonly,
                     io_queues: nvme.io_queues,
+                },
+                backend,
+            )?;
+            Ok(Box::new(server))
+        }
+        FrontendConfig::Ublk(ublk) => {
+            let control_endpoint = common
+                .control_socket
+                .as_ref()
+                .map(|addr| addr.to_string_lossy())
+                .unwrap_or_default();
+            let server = UblkServer::start(
+                UblkListenConfig {
+                    listen: ublk.listen,
+                    threads: common.threads,
+                    readonly: common.readonly,
+                    io_queues: ublk.io_queues,
+                    queue_depth: ublk.queue_depth,
+                    bind_dir: PathBuf::from(UBLK_BIND_DIR),
+                    bindings_dir: PathBuf::from(crate::bindings::BINDINGS_DIR),
+                    control_endpoint,
                 },
                 backend,
             )?;
@@ -1734,5 +1819,69 @@ sync-bandwidth = 100M
         ];
         let err = super::load(&shared).unwrap_err();
         assert!(err.contains("shared-read-iops"), "{err}");
+    }
+
+    #[test]
+    fn ublk_defaults_and_options_parse_and_validate() {
+        let base = vec![
+            "cubestord".to_string(),
+            "--frontend".to_string(),
+            "ublk".to_string(),
+            "--backend".to_string(),
+            "local".to_string(),
+            "--dir".to_string(),
+            "/tmp/cubestor".to_string(),
+        ];
+        let (cfg, _) = super::load(&base).unwrap();
+        match cfg.frontend {
+            super::FrontendConfig::Ublk(ublk) => {
+                assert_eq!(ublk.listen.to_string(), "127.0.0.1:10810");
+                assert_eq!(ublk.io_queues, 8);
+                assert_eq!(ublk.queue_depth, 16);
+            }
+            other => panic!("expected ublk frontend, got {other:?}"),
+        }
+
+        let mut custom = base.clone();
+        custom.extend([
+            "--listen".into(),
+            "127.0.0.1:10820".into(),
+            "--io-queues".into(),
+            "4".into(),
+            "--queue-depth".into(),
+            "32".into(),
+        ]);
+        let (cfg, _) = super::load(&custom).unwrap();
+        match cfg.frontend {
+            super::FrontendConfig::Ublk(ublk) => {
+                assert_eq!(ublk.listen.to_string(), "127.0.0.1:10820");
+                assert_eq!(ublk.io_queues, 4);
+                assert_eq!(ublk.queue_depth, 32);
+            }
+            other => panic!("expected ublk frontend, got {other:?}"),
+        }
+
+        let mut non_loopback = base.clone();
+        non_loopback.extend(["--listen".into(), "10.0.0.1:10810".into()]);
+        assert!(super::load(&non_loopback).is_err());
+
+        let mut bad_depth = base;
+        bad_depth.extend(["--queue-depth".into(), "0".into()]);
+        assert!(super::load(&bad_depth).is_err());
+
+        let nvme_depth = vec![
+            "cubestord".to_string(),
+            "--frontend".to_string(),
+            "nvme".to_string(),
+            "--queue-depth".to_string(),
+            "16".to_string(),
+            "--backend".to_string(),
+            "local".to_string(),
+            "--dir".to_string(),
+            "/tmp/cubestor".to_string(),
+        ];
+        assert!(super::load(&nvme_depth)
+            .unwrap_err()
+            .contains("queue-depth"));
     }
 }
