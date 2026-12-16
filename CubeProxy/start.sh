@@ -357,11 +357,18 @@ render_worker_affinity() {
     *) die 'CUBE_PROXY_WORKER_AFFINITY must be auto, off or group'; return 1 ;;
   esac
   [[ ! -d "$conf.runtime" ]] || { die "$conf.runtime is a directory"; return 1; }
-  tmp="$(mktemp "$conf.XXXXXX")" || return 1
-  if ! build_worker_config "$mode" "$allowed" < "$conf" > "$tmp" ||
-      ! mv -f "$tmp" "$conf.runtime"; then
+  tmp="$(mktemp "$conf.XXXXXX")" || {
+    die "cannot configure worker affinity: the directory of $conf must be writable"
+    return 1
+  }
+  if ! build_worker_config "$mode" "$allowed" < "$conf" > "$tmp"; then
     rm -f "$tmp"
-    die "cannot configure worker affinity in $conf (expected stock worker directives)"
+    die "cannot configure worker affinity in $conf (expected the stock worker directives, an ascending list of CPU IDs 0-127 and at most 1024 workers)"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$conf.runtime"; then
+    rm -f "$tmp"
+    die "cannot configure worker affinity: the directory of $conf must be writable"
     return 1
   fi
 }
@@ -378,7 +385,9 @@ build_worker_config() {
           k = split(part[i], ends, "-")
           lo = ends[1] + 0
           hi = ends[k] + 0
-          if (lo > hi || hi >= 1024 || (n && lo <= cpu[n-1])) exit 1
+          # The shipped OpenResty image runs on musl, whose CPU set holds
+          # 128 bits: nginx refuses any mask with a bit for CPU 128 or above.
+          if (lo > hi || hi >= 128 || (n && lo <= cpu[n-1])) exit 1
           for (j = lo; j <= hi; j++) cpu[n++] = j
         }
       }

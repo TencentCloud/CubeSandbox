@@ -738,10 +738,17 @@ EOF
   assert_contains "$TMP_DIR/one" '1111111111'
   build_worker_config group '64' < "$conf" > "$TMP_DIR/high"
   grep -Eq '^    10{64}$' "$TMP_DIR/high" || fail "truncated CPU 64"
+  # The shipped nginx accepts masks of up to 128 bits.
+  printf 'worker_processes 2;\nworker_cpu_affinity auto;\n' > "$conf"
+  build_worker_config group '127' < "$conf" > "$TMP_DIR/edge"
+  grep -Eq '^    10{127}$' "$TMP_DIR/edge" || fail "truncated CPU 127"
+  for cpus in '128' '0-127,200' '1,1024'; do
+    if build_worker_config group "$cpus" < "$conf" >/dev/null; then fail "accepted CPU list beyond the 128-bit mask: $cpus"; fi
+  done
   printf 'worker_processes 1025;\nworker_cpu_affinity auto;\n' > "$conf"
   if build_worker_config group '0-3' < "$conf" >/dev/null; then fail "accepted too many workers"; fi
   printf 'worker_processes 2;\nworker_cpu_affinity auto;\n' > "$conf"
-  for cpus in '' '1-' '7-3' '0,0' '0-4,3' '1,1024' '1;2'; do
+  for cpus in '' '1-' '7-3' '0,0' '0-4,3' '1;2'; do
     if build_worker_config group "$cpus" < "$conf" >/dev/null; then fail "accepted bad CPU list $cpus"; fi
   done
   if render_worker_affinity "$conf" 'auto; other' 2>/dev/null; then fail "accepted invalid mode"; fi
@@ -752,6 +759,10 @@ EOF
   : > "$conf"
   if render_worker_affinity "$conf" off 2>/dev/null; then fail "accepted missing affinity"; fi
   assert_contains "$conf.runtime" 'include mime.types;'
+  # An unwritable configuration directory is reported, not returned silently.
+  local message
+  message="$(render_worker_affinity "$TMP_DIR/missing/nginx.conf" off 2>&1)" && fail "accepted an unwritable directory"
+  grep -Fq 'must be writable' <<<"$message" || fail "unwritable directory was not reported: $message"
 )
 test_worker_affinity
 

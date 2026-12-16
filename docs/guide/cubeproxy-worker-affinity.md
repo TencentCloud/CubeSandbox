@@ -47,7 +47,7 @@ The entrypoint reads `Cpus_allowed_list` from `/proc/self/status`. It partitions
 
 In group mode, `auto` resolves to the number of allowed logical CPUs. This can change the worker count in a restricted container. Explicit worker counts are preserved. Grouping uses CPU numbers and does not track load, SMT siblings or NUMA topology. A whole group can still be busy.
 
-Both opt-in policies expect exactly one stock `worker_cpu_affinity auto;` line. For `group`, put a single `worker_processes` line before it. Use `auto` or a count from 1 to 1024. CPU IDs must be in the range 0–1023. If the entrypoint rejects a custom configuration, leave the variable unset to use the original file.
+Both opt-in policies expect exactly one stock `worker_cpu_affinity auto;` line. For `group`, put a single `worker_processes` line before it. Use `auto` or a count from 1 to 1024. CPU IDs must be in the range 0–127: the shipped OpenResty image accepts affinity masks of up to 128 bits. If the entrypoint rejects a custom configuration, leave the variable unset to use the original file.
 
 ## Example measurements
 
