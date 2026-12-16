@@ -3,7 +3,7 @@
 `tests/perf` 包含三组测试：
 
 - `cubebench.sh`：通用性能测试，覆盖冷启动、部署密度、快照、回滚、克隆、暂停和恢复，生成 Markdown 报告。
-- `cubebench.sh search`：根据 3.2、4.3 的创建 P95 或 4.6 的恢复 P95，搜索满足 P95 ≤ 100 ms 的并发上限。
+- `cubebench.sh search`：根据 3.2、4.3 的创建 P95 或 4.6 的恢复 P95，搜索满足延迟目标的并发上限。
 - `cubebench_jfs_local.py` / `cubebench_jfs_cross_node.py` / `cubebench_jfs_report.py`：在控制节点本机执行 JuiceFS 本地与跨节点生命周期测试，并将 JSON 渲染为 Markdown 表格。
 - `cubebench_cubestor_local.py` / `cubebench_cubestor_cross_node.py` / `cubebench_cubestor_report.py`：在控制节点本机执行 Cubestor 本地与跨节点生命周期测试，并将 JSON 渲染为 Markdown 表格。
 
@@ -59,7 +59,9 @@ CUBE_PROXY_NODE_IP=21.130.247.183 \
 
 ### 按 P95 延迟目标搜索并发
 
-从仓库根目录运行 `cubebench.sh search`，搜索满足 P95 ≤ 100 ms 的并发上限。默认参考最近一次完整搜索中同一章节的记录。首次运行或最近一次没有该章节时，从并发 16 开始。
+从仓库根目录运行 `cubebench.sh search`，默认搜索满足 P95 ≤ 100 ms 的并发上限。用 `--p95-limit-ms` 为本次搜索的所有章节指定阈值，单位为毫秒，必须是有限正数，可含小数。比较两次搜索的并发上限时，请使用相同的章节和阈值。
+
+默认参考最近一次完整搜索中同一章节的记录。首次运行或最近一次没有该章节时，从并发 16 开始。
 
 | 章节 | 判定指标 | 并发方式 |
 |---|---|---|
@@ -67,7 +69,7 @@ CUBE_PROXY_NODE_IP=21.130.247.183 \
 | 4.3 从快照创建 | 创建 P95 | 同步波次。等整波完成后再发下一波。 |
 | 4.6 暂停后恢复 | 恢复 P95 | 同步波次。同一波先完成暂停，再执行恢复。两种操作都必须成功。 |
 
-每轮用 500 个样本计算 P95。4.3 和 4.6 的最后一波也按指定并发数执行。补齐的操作计入错误和吞吐统计，延迟统计只取前 500 个样本。比较优化前后的结果时，请对照同一章节。
+每轮用 500 个样本计算 P95。4.3 和 4.6 的最后一波也按指定并发数执行。补齐的操作计入错误和吞吐统计，延迟统计只取前 500 个样本。
 
 同一章节的两轮之间默认等待 5 秒。可用 `--settle` 指定秒数，也可通过 `CUBE_BENCH_SLO_SETTLE` 设置默认值。集群实际补池所需的时间取决于负载。
 
@@ -95,6 +97,9 @@ export CUBE_SNAPSHOT_ID=snap-example
 
 # 搜索全部三个场景，执行前交互确认清理集群沙箱
 bash tests/perf/cubebench.sh search
+
+# 将全部三个场景的延迟目标改为 P95 ≤ 180 ms
+bash tests/perf/cubebench.sh search --p95-limit-ms 180
 
 # 仅搜索 3.2，并查看最近完成的默认报告（Linux）
 bash tests/perf/cubebench.sh search 3.2
@@ -129,11 +134,11 @@ CUBE_PROXY_NODE_IP=192.0.2.11 \
   bash tests/perf/cubebench.sh search 3.2 4
 ```
 
-如需接入外部测量系统，可单独调用规划器。例如 `echo '[]' | python3 tests/perf/cubebench_slo_search.py` 只给出首个测点；已有本轮记录时将数组从标准输入传入。
+如需接入外部测量系统，可单独调用规划器。例如 `echo '[]' | python3 tests/perf/cubebench_slo_search.py --p95-limit-ms 180` 给出目标为 180 ms 时的首个测点。后续调用请保持阈值一致，将本次搜索已有的测量记录数组从标准输入传入。
 
-规划器按并发取历史 P95 的中位数，通过单调回归平滑曲线，估算与 100 ms 的交点。历史只用于选点。规划器根据本轮读数修正预测，在已测通过与失败点之间做线性插值；区间收窄过慢时改用二分。
+规划器按并发取历史 P95 的中位数，通过单调回归平滑曲线，估算与本次阈值的交点。即使上次搜索的阈值不同，也可以复用同一配置下的历史延迟。历史只用于选点。规划器根据本轮读数修正预测，在已测通过与失败点之间做线性插值；区间收窄过慢时改用二分。
 
-当 `next_case` 为 `null` 时，查看 `results[0].status`。在达标并发构成连续区间的假设下，报告 `confirmed_boundary` 需要对相邻的两个并发各测至少三轮。较低并发的各轮 P95 中位数须 ≤ 100 ms，较高并发的中位数须 > 100 ms。并发 1 确认超限时，报告最低并发仍超限。并发 500 确认达标时，只能得出上限至少为 500。若已测结果不满足单调性，查看 `unstable_or_non_monotonic`。每章最多 48 轮，预算耗尽仍未确认时，报告 `case_budget_exhausted`。
+当 `next_case` 为 `null` 时，查看 `results[0].status`。在达标并发构成连续区间的假设下，报告 `confirmed_boundary` 需要对相邻的两个并发各测至少三轮。较低并发的各轮 P95 中位数须小于或等于阈值，较高并发的中位数须大于阈值。并发 1 确认超限时，报告最低并发仍超限。并发 500 确认达标时，只能得出上限至少为 500。若已测结果不满足单调性，查看 `unstable_or_non_monotonic`。每章最多 48 轮，预算耗尽仍未确认时，报告 `case_budget_exhausted`。
 
 ## JuiceFS 生命周期性能测试
 

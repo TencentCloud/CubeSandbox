@@ -77,6 +77,7 @@
 #   bash cubebench.sh run 4                 # run a whole chapter (all 4.x sections)
 #   bash cubebench.sh run -y 4.3            # skip the destructive-run confirmation prompt
 #   bash cubebench.sh search                # search all three P95 concurrency boundaries
+#   bash cubebench.sh search --p95-limit-ms 180  # require P95 <= 180 ms (default 100 ms)
 #   bash cubebench.sh search 4.3            # search one section, using its latest history if available
 #   bash cubebench.sh search --history DIR 4 # use prior readings for 4.3 and 4.6
 #   bash cubebench.sh search --preview      # print first probes without running measurements

@@ -220,6 +220,15 @@ printf 'PASS: missing sysfs lscpu fallback report\n'
 )
 printf 'PASS: SLO template image lookup\n'
 
+# Preview exercises the search CLI without contacting the cluster.
+preview="$(main search --preview --no-history 3.2)"
+jq -e '.p95_limit_ms == 100' <<<"${preview#* }" >/dev/null
+preview="$(main search --preview --no-history 3.2 --p95-limit-ms 180)"
+jq -e '.p95_limit_ms == 180' <<<"${preview#* }" >/dev/null
+if main search --preview --no-history --p95-limit-ms 0 2>"$report"; then exit 1; fi
+grep -q -- '--p95-limit-ms' "$report"
+printf 'PASS: SLO search P95 limit\n'
+
 # Check search-round validation and dispatch without a cluster.
 (
 	tmp=$(mktemp -d)

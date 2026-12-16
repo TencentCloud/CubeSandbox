@@ -78,8 +78,18 @@ class SearchTest(unittest.TestCase):
 
     def test_latency_limit_is_inclusive(self):
         verdict, = plan([reading(16, 100), reading(17, 100.01)])["results"]
+        self.assertEqual(verdict["p95_limit_ms"], 100)
         self.assertEqual(verdict["passing_concurrency"], 16)
         self.assertEqual(verdict["failing_concurrency"], 17)
+
+    def test_custom_limit_guides_predictions_and_refinement(self):
+        history = [reading(20, 140), reading(60, 220)]
+        for rows, expected in [([], 40), ([reading(40, 190)], 35),
+                               ([reading(20, 140), reading(30, 160)], 40), (history, 40)]:
+            with self.subTest(rows=rows):
+                case = plan(rows, history, p95_limit_ms=180)["next_case"]
+                self.assertEqual(case["concurrency"], expected)
+                self.assertEqual(case["p95_limit_ms"], 180)
 
     def test_successful_measurement_requires_p95(self):
         with self.assertRaisesRegex(KeyError, "p95_ms"):
@@ -201,10 +211,26 @@ class SearchCommandTest(unittest.TestCase):
 
     def test_planner_cli_accepts_stdin_and_history(self):
         directory = Path(self.history("3.2", [(20, 80), (40, 120)]))
-        command = [sys.executable, str(PERF / SEARCH)]
-        result = self.invoke(command, "--history", str(directory / "3.2" / "history.json"), stdin="[]")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["next_case"]["concurrency"], 30)
+        command = [sys.executable, str(PERF / SEARCH), "--history", str(directory / "3.2" / "history.json")]
+        for options, target, expected in [((), 100, 30), (("--p95-limit-ms", "110.5"), 110.5, 35)]:
+            with self.subTest(options=options):
+                result = self.invoke(command, *options, stdin="[]")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                decision = json.loads(result.stdout)
+                self.assertEqual(decision["next_case"]["concurrency"], expected)
+                self.assertEqual(decision["results"][0]["p95_limit_ms"], target)
+
+    def test_invalid_limit_rejected_before_measurement(self):
+        self.env["CUBE_TEMPLATE_ID"] = "tpl-test"
+        for command in ([sys.executable, str(PERF / SEARCH)], [*self.mock_executor(), "-y", "3.2"]):
+            for value in ("0", "-1", "nan", "inf", "invalid"):
+                with self.subTest(command=command, value=value):
+                    result = self.invoke(command, "--p95-limit-ms", value)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("--p95-limit-ms", result.stderr.splitlines()[-1])
+                    self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse((self.root / "calls").exists())
+        self.assertFalse(Path(self.env["OUTPUT_MD"]).exists())
 
     def test_preview_with_history(self):
         prior = self.history("3.2", [(20, 80), (40, 120)])
@@ -312,7 +338,24 @@ class SearchCommandTest(unittest.TestCase):
                          [[number, c, 100 if c == 1 else 110] for number, c in enumerate(rounds, 1)])
         verdict = json.loads(measured.with_name("verdict.json").read_text())
         self.assertEqual((verdict["status"], verdict["confirmed_concurrency"]), ("confirmed_boundary", 1))
-        self.assertIn("3.2", Path(self.env["OUTPUT_MD"]).read_text())
+        report = Path(self.env["OUTPUT_MD"]).read_text()
+        self.assertIn("3.2", report)
+        self.assertIn("P95 ≤ 100 ms", report)
+
+    def test_custom_limit_applies_to_every_round_and_report(self):
+        runner = self.mock_executor()
+        self.env["CUBE_TEMPLATE_ID"] = "tpl-test"
+        prior = self.history("3.2", [(1, 100), (3, 260)])
+        self.create_raw(2, 180)
+        self.create_raw(3, 180.01)
+        result = self.invoke(runner, "-y", "--history", prior, "--p95-limit-ms", "180", "3.2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        directory = self.root / "cubebench-search-latest" / "3.2"
+        verdict = json.loads((directory / "verdict.json").read_text())
+        self.assertEqual(verdict["p95_limit_ms"], 180)
+        self.assertEqual((verdict["confirmed_concurrency"], verdict["failing_concurrency"]), (2, 3))
+        self.assertIn("P95 ≤ 180 ms", result.stdout)
+        self.assertIn("P95 ≤ 180 ms", Path(self.env["OUTPUT_MD"]).read_text())
 
     def create_chapter_four_fixtures(self):
         def operation(p95):

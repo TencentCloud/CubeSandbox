@@ -29,7 +29,7 @@ import time
 
 REQUESTS = 500
 START = 16
-LIMIT_MS = 100
+DEFAULT_P95_LIMIT_MS = 100
 CONFIRMATIONS = 3
 CASE_BUDGET = 48
 SECTIONS = ("3.2", "4.3", "4.6")
@@ -92,15 +92,15 @@ def crossing(points, target):
     return math.floor(min(REQUESTS, max(1, estimate)))
 
 
-def next_level(latencies, lower, upper, history, measurements):
+def next_level(latencies, lower, upper, history, measurements, p95_limit_ms):
     if lower is not None and upper is not None:
         lo, hi = latencies[lower], latencies[upper]
-        proposal = crossing([(lower, lo), (upper, hi)], LIMIT_MS)
+        proposal = crossing([(lower, lo), (upper, hi)], p95_limit_ms)
         # Safeguard regula falsi: bisect if the last probe barely reduced the bracket.
         last = measurements[-1]["concurrency"]
         other = [c for c in latencies if c != last]
-        old_lower = max((c for c in other if latencies[c] <= LIMIT_MS), default=None)
-        old_upper = min((c for c in other if latencies[c] > LIMIT_MS), default=None)
+        old_lower = max((c for c in other if latencies[c] <= p95_limit_ms), default=None)
+        old_upper = min((c for c in other if latencies[c] > p95_limit_ms), default=None)
         if old_lower is not None and old_upper is not None:
             if (upper - lower) * 4 > (old_upper - old_lower) * 3:
                 proposal = (lower + upper) // 2
@@ -108,7 +108,7 @@ def next_level(latencies, lower, upper, history, measurements):
 
     curve = prior_curve(history)
     if not latencies:
-        estimate = crossing(curve, LIMIT_MS)
+        estimate = crossing(curve, p95_limit_ms)
         if estimate is None:
             return START, "coarse"
         return min(2 * curve[-1][0], max(curve[0][0] // 2, estimate)), "prediction"
@@ -124,14 +124,14 @@ def next_level(latencies, lower, upper, history, measurements):
         if x2 != anchor:
             x1, y1 = curve[right - 1]
             old_y = y1 + (y2 - y1) * ((anchor - x1) / (x2 - x1))
-        estimate = crossing(curve, LIMIT_MS - (latencies[anchor] - old_y))
+        estimate = crossing(curve, p95_limit_ms - (latencies[anchor] - old_y))
     # Once two live levels are available, use the local live slope.
     if len(latencies) >= 2:
         levels = sorted(latencies)
         x1, x2 = levels[-2:] if lower is not None else levels[:2]
         y1, y2 = latencies[x1], latencies[x2]
         if y2 > y1:
-            estimate = crossing([(x1, y1), (x2, y2)], LIMIT_MS)
+            estimate = crossing([(x1, y1), (x2, y2)], p95_limit_ms)
     if lower is not None:
         if estimate is not None and estimate >= lower and len(latencies) == 1:
             return min(REQUESTS, 2 * lower, max(lower + 1, estimate)), "prediction"
@@ -145,15 +145,22 @@ def next_level(latencies, lower, upper, history, measurements):
     return max(1, upper // 2), "coarse"
 
 
-def plan(measurements, history=None):
+def checked_p95_limit(value):
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError("expected a finite, positive number of milliseconds")
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+def plan(measurements, history=None, p95_limit_ms=DEFAULT_P95_LIMIT_MS):
+    p95_limit_ms = checked_p95_limit(p95_limit_ms)
     readings, operation_error = collect(measurements)
     priors, _ = collect([] if history is None else history)
     # Keep the exploratory reading until confirmation finishes. Reclassifying
     # after just two samples can skip the third round when the second is noisy.
     latencies = {c: median(rows) if len(rows) >= CONFIRMATIONS else rows[0]
                  for c, rows in readings.items()}
-    lower = max((c for c, ms in latencies.items() if ms <= LIMIT_MS), default=None)
-    upper = min((c for c, ms in latencies.items() if ms > LIMIT_MS), default=None)
+    lower = max((c for c, ms in latencies.items() if ms <= p95_limit_ms), default=None)
+    upper = min((c for c, ms in latencies.items() if ms > p95_limit_ms), default=None)
 
     outcome = None
     endpoints = ()
@@ -180,9 +187,9 @@ def plan(measurements, history=None):
         if pending is not None:
             concurrency, phase = pending, "confirmation"
         else:
-            concurrency, phase = next_level(latencies, lower, upper, priors, measurements)
-        candidate = dict(concurrency=concurrency, phase=phase, p95_limit_ms=LIMIT_MS, requests=REQUESTS)
-    result = dict(status=status, p95_limit_ms=LIMIT_MS, passing_concurrency=lower,
+            concurrency, phase = next_level(latencies, lower, upper, priors, measurements, p95_limit_ms)
+        candidate = dict(concurrency=concurrency, phase=phase, p95_limit_ms=p95_limit_ms, requests=REQUESTS)
+    result = dict(status=status, p95_limit_ms=p95_limit_ms, passing_concurrency=lower,
                   failing_concurrency=upper, passing_p95_ms=readings.get(lower, []),
                   failing_p95_ms=readings.get(upper, []),
                   confirmed_concurrency=lower if status in ("confirmed_boundary", "lower_bound_at_cap") else None)
@@ -308,7 +315,7 @@ def search_section(section, history, decision, work, report, settle):
             writer.writerow((number, concurrency, row["p95_ms"]))
             report.write(f"| {number} | {phase} | {concurrency} | {row['p95_ms']:.3f} |\n")
             print(f"  P95 {row['p95_ms']:.3f} ms", flush=True)
-            decision = plan(fresh, history)
+            decision = plan(fresh, history, candidate["p95_limit_ms"])
     verdict = decision["results"][0]
     write_json(directory / "verdict.json", verdict)
     status = verdict["status"]
@@ -354,7 +361,8 @@ def publish_latest(link, work):
         staged.unlink(missing_ok=True)
 
 
-def search_sections(sections, history_root, use_latest, settle, work=None, report=None, snapshot_error=None):
+def search_sections(sections, history_root, use_latest, settle, p95_limit_ms,
+                    work=None, report=None, snapshot_error=None):
     failed = 0
     for section in sections:
         try:
@@ -368,7 +376,7 @@ def search_sections(sections, history_root, use_latest, settle, work=None, repor
                 history = json.loads(path.read_text())
                 if not isinstance(history, list):
                     raise ValueError(f"{path}: expected a JSON array")
-            first_plan = plan([], history)
+            first_plan = plan([], history, p95_limit_ms)
             if report is None:
                 print(section, json.dumps(first_plan["next_case"]))
                 continue
@@ -392,7 +400,7 @@ def run(args):
     # Pin one completed run so concurrent publication cannot mix its sections.
     history_root = latest_target(latest) if use_latest else args.history
     if args.preview:
-        search_sections(sections, history_root, use_latest, args.settle)
+        search_sections(sections, history_root, use_latest, args.settle, args.p95_limit_ms)
         return
 
     if not os.environ.get("CUBE_TEMPLATE_ID"):
@@ -417,15 +425,17 @@ def run(args):
     latest_target(latest)  # Detect name collisions before measuring.
     work = create_results_directory()
     report_path = Path(os.environ.get("OUTPUT_MD") or work / "search.md").resolve()
-    print(f"Search results: {work}\nReport: {report_path}", flush=True)
+    target = f"Target: P95 ≤ {args.p95_limit_ms} ms."
+    print(f"{target}\nSearch results: {work}\nReport: {report_path}", flush=True)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     with report_path.open("w", encoding="utf-8", buffering=1) as report:
-        report.write(f"# Cubebench P95 concurrency search\n\nTarget: P95 ≤ {LIMIT_MS} ms. "
+        report.write(f"# Cubebench P95 concurrency search\n\n{target} "
                      f"Latency samples per round: {REQUESTS}. "
                      f"Boundary confirmation uses the median P95 of {CONFIRMATIONS} rounds at each adjacent "
                      f"concurrency level.\n\nResults: {work}\n")
         try:
-            search_sections(sections, history_root, use_latest, args.settle, work, report, snapshot_error=snapshot_error)
+            search_sections(sections, history_root, use_latest, args.settle, args.p95_limit_ms,
+                            work, report, snapshot_error=snapshot_error)
         except (KeyboardInterrupt, SystemExit):
             report.write("\nSearch stopped before completion. See the round logs in the results directory.\n")
             raise
@@ -433,11 +443,23 @@ def run(args):
     print(f"Latest search: {latest} -> {work.name}", flush=True)
 
 
+def add_p95_limit_argument(parser):
+    def parse_ms(text):
+        try:
+            return checked_p95_limit(float(text))
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    parser.add_argument("--p95-limit-ms", type=parse_ms, default=DEFAULT_P95_LIMIT_MS, metavar="MS",
+                        help="inclusive P95 latency limit in milliseconds (positive, default %(default)s)")
+
+
 def run_search(argv):
     parser = argparse.ArgumentParser(
         prog="cubebench.sh search",
         description="Run a P95 concurrency search with fresh Cubebench measurements.",
     )
+    add_p95_limit_argument(parser)
     prior = parser.add_mutually_exclusive_group()
     prior.add_argument("--history", type=Path, metavar="DIR",
                        help="read prior rounds from DIR/<section>/history.json. Omit this option or use the "
@@ -466,12 +488,13 @@ def main():
         return
 
     parser = argparse.ArgumentParser(description=__doc__)
+    add_p95_limit_argument(parser)
     parser.add_argument("--history", type=argparse.FileType("r"),
                         help="JSON array of prior measurements from the same scenario and configuration")
     args = parser.parse_args()
     try:
         history = json.load(args.history) if args.history else None
-        result = plan(json.load(sys.stdin), history)
+        result = plan(json.load(sys.stdin), history, args.p95_limit_ms)
     except (KeyError, TypeError, ValueError, OverflowError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))
