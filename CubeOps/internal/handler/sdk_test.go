@@ -868,6 +868,25 @@ func TestR13_CreateSandbox_ForwardsAliasAsLabel(t *testing.T) {
 	if labels["alias"] != "my-sandbox" {
 		t.Errorf("labels[alias] = %v, want \"my-sandbox\" (R13: forward alias as label)", labels["alias"])
 	}
+
+	// alias and metadata together: metadata labels must merge with, not
+	// replace, the alias label, and the explicit alias field wins over
+	// metadata["alias"].
+	code, _ = doJSON(t, r, "POST", "/api/v1/sdk/sandboxes",
+		`{"templateID": "tpl-x", "alias": "my-sandbox", "metadata": {"team": "a", "alias": "from-metadata"}}`)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	labels, ok = capturedBody["labels"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("labels = %T, want map", capturedBody["labels"])
+	}
+	if labels["alias"] != "my-sandbox" {
+		t.Errorf("labels[alias] = %v, want \"my-sandbox\" (explicit alias must survive metadata merge)", labels["alias"])
+	}
+	if labels["team"] != "a" {
+		t.Errorf("labels[team] = %v, want \"a\" (metadata label must be forwarded)", labels["team"])
+	}
 }
 
 // TestR13_CreateSandbox_TimeoutForwarded verifies that a positive timeout
