@@ -1,6 +1,6 @@
 # cubestord
 
-守护进程做卷的 IO 读写：监听 NBD / NVMe，服务已有卷。创建、导入、发布用 `cubestorcli`，先把卷放入配置指定的目录。
+守护进程做卷的 IO 读写：监听 NBD / NVMe / ublk，服务已有卷。创建、导入、发布用 `cubestorcli`，先把卷放入配置指定的目录。
 
 ## 启动
 
@@ -17,12 +17,17 @@ cubestord --frontend nvme --listen 127.0.0.1:4420 \
 cubestord --frontend nbd --listen 127.0.0.1:10809 \
   --backend local --dir /var/lib/cubestor/volumes
 
+cubestord --frontend ublk --listen 127.0.0.1:10810 \
+  --backend local --dir /var/lib/cubestor/volumes
+
 cubestord --config /etc/cubestor/cubestord.conf --daemon
 ```
 
 `--daemon` 在子进程完成监听、控制通道和实例记录之后，父进程才返回，并打开 syslog。启动失败时父进程打印错误，退出码为 1，不会先返回成功。
 
-`--listen 127.0.0.1:0` 让内核分配端口。实际端口打在日志 `listening nbd tcp` 或 NVMe 对应的监听日志里，写进 `/run/cubestor/instances/<pid>`，`--run` 时也写进环境变量。
+`--listen 127.0.0.1:0` 让内核分配端口。实际端口打在日志 `listening nbd tcp`、`nvme listening` 或 `ublk listening` 里，写进 `/run/cubestor/instances/<pid>`，`--run` 时也写进环境变量。
+
+使用 `--frontend ublk`（需要 Linux >= 6.6、已加载 `ublk_drv` 模块并具备 `CAP_SYS_ADMIN`）时，启动还会探测 `/dev/ublk-control` 特性位，并在进入主循环前并行恢复绑定到同一 `--listen` 地址的 `QUIESCED` `/dev/ublkbN` 设备。
 
 ## 参数
 
@@ -38,9 +43,10 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 前端：
 
 ```
---frontend nbd|nvme
+--frontend nbd|nvme|ublk
 --listen ADDR:PORT
---io-queues N          仅 nvme
+--io-queues N          nvme 和 ublk
+--queue-depth N        仅 ublk（1..=1024，默认 16）
 ```
 
 后端：
@@ -73,7 +79,7 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 
 | 信号 | 作用 |
 | --- | --- |
-| `SIGINT` `SIGTERM` `SIGHUP` | 停止接收，刷完已打开的可写卷，写指标快照，删除 pidfile 和控制套接字文件，退出码 0 |
+| `SIGINT` `SIGTERM` `SIGHUP` | 停止接收，刷完已打开的可写卷，写指标快照，删除 pidfile 和控制套接字文件，退出码 0（ublk 设备切入 `QUIESCED`，供重启后通过 `USER_RECOVERY` 接管） |
 | `SIGUSR1` | 把 Prometheus 文本写入日志，并刷新 `--stats-file`。不打断 I/O |
 
 ## `--run`
@@ -85,8 +91,8 @@ cubestord --listen 127.0.0.1:0 --backend local --dir /tmp/volumes \
   --run 'cubestorcli local export --dir /tmp/volumes vol ./vol.raw'
 ```
 
-NVMe 的变量是 `CUBESTOR_FRONTEND=nvme`、`nvme_addr`、`nvme_port`、`uri=nvme://ADDR:PORT`。挂载更常见的做法是另起 `cubestorcli --config ... attach`。
+NVMe 的变量是 `CUBESTOR_FRONTEND=nvme`、`nvme_addr`、`nvme_port`、`uri=nvme://ADDR:PORT`。ublk 的变量是 `CUBESTOR_FRONTEND=ublk`、`ublk_addr`、`ublk_port`。挂载更常见的做法是另起 `cubestorcli --config ... attach`。
 
 ## 目录权限
 
-`local-dir`、`shared-dir` 或 `dir` 需要守护进程的用户能读写镜像文件。`pidfile`、`log-file`、`stats-file`、`control-socket` 的父目录要事先存在。
+`local-dir`、`shared-dir` 或 `dir` 需要守护进程的用户能读写镜像文件。`pidfile`、`log-file`、`stats-file`、`control-socket` 的父目录要事先存在。使用 `--frontend ublk` 时还需要访问 `/dev/ublk-control` 和 `/dev/ublkcN` 的权限（`CAP_SYS_ADMIN`）。

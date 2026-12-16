@@ -178,6 +178,9 @@ func coreInit(ctx context.Context, cfg *config.Config) error {
 	if err := initDatabaseSchema(ctx, cfg); err != nil {
 		return fmt.Errorf("dao migrate: %w", err)
 	}
+	if err := checkRemovedS3BackendRows(ctx, dao.Default()); err != nil {
+		return fmt.Errorf("removed CubeS3lvol backend rows: %w", err)
+	}
 
 	// Launch the scheduled tombstone purger (issue #973): hard-purges
 	// soft-deleted rows older than the configured retention. Registered

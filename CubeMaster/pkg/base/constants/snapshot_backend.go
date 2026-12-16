@@ -12,8 +12,6 @@ import (
 const (
 	// SnapshotBackendXFS is the default local CoW backend.
 	SnapshotBackendXFS = "xfs"
-	// SnapshotBackendS3 is the cluster-shared S3 backend.
-	SnapshotBackendS3 = "s3"
 	// SnapshotBackendJFS keeps volumes and snapshots directly on a JuiceFS
 	// volume every node mounts. Another node restores a package straight
 	// from the origin's tree once JuiceFS has uploaded its blocks.
@@ -24,7 +22,7 @@ const (
 	SnapshotBackendCubestor = "cubestor"
 
 	// RemoteStatus* are remote publish states on snapshot / pause-snapshot
-	// rows (s3 upload, jfs, cubestor). Empty on xfs. Create starts pending;
+	// rows (jfs, cubestor). Empty on xfs. Create starts pending;
 	// after Pause/Commit persist uuids the row becomes inprogress; a
 	// background loop queries Cubelet Status and writes ready/failed.
 	RemoteStatusPending    = "pending"
@@ -35,21 +33,22 @@ const (
 )
 
 // NormalizeSnapshotBackend maps create/pause backend input onto
-// xfs | s3 | jfs | cubestor.
-// Empty and historical cubecow aliases become xfs.
+// xfs | jfs | cubestor. Empty and historical cubecow aliases become xfs.
+// The removed CubeS3lvol backend ("s3") is rejected explicitly.
 func NormalizeSnapshotBackend(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", SnapshotBackendXFS, "cow", "cubecow", "reflink", "xfscow":
 		return SnapshotBackendXFS, nil
-	case SnapshotBackendS3:
-		return SnapshotBackendS3, nil
+	case "s3":
+		return "", fmt.Errorf(`backend "s3" (CubeS3lvol) was removed in v1.0.0; use %q or %q for cross-node workloads or %q for single-node`,
+			SnapshotBackendCubestor, SnapshotBackendJFS, SnapshotBackendXFS)
 	case SnapshotBackendJFS, "juicefs":
 		return SnapshotBackendJFS, nil
 	case SnapshotBackendCubestor:
 		return SnapshotBackendCubestor, nil
 	default:
-		return "", fmt.Errorf("unsupported backend %q (want %q, %q, %q or %q)", raw,
-			SnapshotBackendXFS, SnapshotBackendS3, SnapshotBackendJFS, SnapshotBackendCubestor)
+		return "", fmt.Errorf("unsupported backend %q (want %q, %q or %q)", raw,
+			SnapshotBackendXFS, SnapshotBackendJFS, SnapshotBackendCubestor)
 	}
 }
 
@@ -79,13 +78,6 @@ func OptionalSnapshotBackend(values ...string) (string, bool, error) {
 	return "", false, nil
 }
 
-// IsS3Backend reports whether backend is the cluster-shared S3 store.
-// Empty / cubecow aliases are xfs and return false.
-func IsS3Backend(backend string) bool {
-	normalized, err := NormalizeSnapshotBackend(backend)
-	return err == nil && normalized == SnapshotBackendS3
-}
-
 // IsJFSBackend reports whether backend is the reflink store on JuiceFS.
 func IsJFSBackend(backend string) bool {
 	normalized, err := NormalizeSnapshotBackend(backend)
@@ -110,19 +102,18 @@ func IsSharedRemoteBackend(backend string) bool {
 }
 
 // IsRemoteTrackedBackend reports whether rows of backend carry
-// remote_status / export_uuids (s3 export, jfs shared volume, cubestor
-// publish).
+// remote_status (jfs shared volume, cubestor publish).
 func IsRemoteTrackedBackend(backend string) bool {
-	return IsS3Backend(backend) || IsJFSBackend(backend) || IsCubestorBackend(backend)
+	return IsJFSBackend(backend) || IsCubestorBackend(backend)
 }
 
 // RemoteTrackedBackends lists the backends the remote_status poller scans.
 func RemoteTrackedBackends() []string {
-	return []string{SnapshotBackendS3, SnapshotBackendJFS, SnapshotBackendCubestor}
+	return []string{SnapshotBackendJFS, SnapshotBackendCubestor}
 }
 
 // SnapshotRemoteStatus returns the default remote_status for a normalized
-// backend. s3, jfs and cubestor start pending; xfs leaves the column empty.
+// backend. jfs and cubestor start pending; xfs leaves the column empty.
 func SnapshotRemoteStatus(backend string) string {
 	if IsRemoteTrackedBackend(backend) {
 		return RemoteStatusPending

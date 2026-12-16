@@ -212,7 +212,9 @@ CPU 和内存上限仅在 cgroup 配置了有限值时导出。未配置上限�
 | `cubesandbox_host_sandbox_cpu_periods_total`           | Counter | 累计 CPU 调度周期数。                                |
 | `cubesandbox_host_sandbox_cpu_throttled_periods_total` | Counter | 累计发生限流的 CPU 调度周期数。                      |
 | `cubesandbox_host_sandbox_cpu_limit_cores`             | Gauge   | 宿主机沙箱 cgroup 的有限 CPU 上限，单位为 CPU 核数。 |
-| `cubesandbox_host_sandbox_memory_current_bytes`        | Gauge   | 当前计入宿主机沙箱 cgroup 的内存字节数。             |
+| `cubesandbox_host_sandbox_memory_current_bytes`        | Gauge   | 当前计入宿主机沙箱 cgroup 的内存字节数，包含 page cache。 |
+| `cubesandbox_host_sandbox_memory_anon_bytes`           | Gauge   | 计入宿主机沙箱 cgroup 的匿名内存字节数。             |
+| `cubesandbox_host_sandbox_memory_file_bytes`           | Gauge   | 计入宿主机沙箱 cgroup 的页缓存字节数，包含 tmpfs 和共享内存。 |
 | `cubesandbox_host_sandbox_memory_limit_bytes`          | Gauge   | 宿主机沙箱 cgroup 的有限内存上限，单位为字节。       |
 | `cubesandbox_host_sandbox_memory_failures_total`       | Counter | 当前沙箱占用该 cgroup 期间发生的内存限制失败次数。   |
 
@@ -266,12 +268,31 @@ cubesandbox_host_sandbox_cpu_limit_cores
 ### 宿主机侧内存记账值
 
 ```promql
+# 宿主机 cgroup 的总记账，包含 page cache
 cubesandbox_host_sandbox_memory_current_bytes
+
+# 匿名（私有、宿主机不可回收）内存
+cubesandbox_host_sandbox_memory_anon_bytes
+
+# 文件页缓存，包含 shmem
+cubesandbox_host_sandbox_memory_file_bytes
 ```
 
-该值适合观察宿主机 cgroup 当前记到沙箱上的内存，不应解释为沙箱内的逻辑工作集。
+`cubesandbox_host_sandbox_memory_current_bytes` 来自 cgroup 的 `memory.current`，包含匿名内存、page cache 和内核内存，因此 `current ≈ anon + file + kernel`。内核内存不导出，所以 `current - anon` 不是精确的 `file`。
 
-共享快照页可能使该值低于 `guest_workload` 的当前内存值；VMM、CubeShim 和私有 COW 页等宿主机侧开销也可能使该值更高。
+模板内存配额限制的是 guest 工作负载，而宿主机沙箱 cgroup 通常是 `memory.max=max`，启用 `disable_host_cgroup` 时尤其如此。不要用 `current` 与模板配额比较：写入 writable layer 或宿主机挂载点的 page cache 可回收，且可能合理地超过该配额。内存告警应使用 `anon`；在没有 swap 时，它是宿主机无法回收的部分。注意：guest 内部的 page cache 位于 guest RAM 映射中，写入后在宿主机侧计入 `anon`（受 guest 配额约束）；而 `file` 统计的是宿主机侧的 page cache（writable layer、宿主机挂载点、模板/快照文件页）。
+
+`file` 是 `memory.stat.file`，内核定义为用于缓存文件系统数据的内存，**包含 tmpfs 和共享内存**。因此它比"磁盘页缓存"更宽：`shmem`（tmpfs、`shm` 段、共享匿名映射）是 `file` 的子集，Cubelet 没有单独导出。
+
+`file` 的可回收性并不统一：干净的 page cache 可免费回收，脏页要先回写，而 `shmem` 是 swap-backed，没有 swap 时无法回收。因为 `shmem` 未单独导出，仅看 `file` 无法区分磁盘页缓存和 `shmem`。
+
+当 `memory.reparent_file=1` 时，page cache 可能记到父 cgroup 而不是沙箱的 leaf cgroup，此时 leaf 的 `file` 为 `0` 是预期行为。
+
+节点级容量问题应看 `MemAvailable` 或 PSI，不要只看单个沙箱的宿主机 cgroup 总量。
+
+cgroup v1 没有 `anon` 和 `file`，Cubelet 在该版本读取 `total_rss` 与 `total_cache` 作为近似值；cgroup v2 的字段是精确的。
+
+宿主机侧的值不应解释为沙箱内的逻辑工作集。共享快照页可能使 `current` 低于 `guest_workload` 的当前内存值；VMM、CubeShim 和私有 COW 页等宿主机侧开销也可能使该值更高。
 
 ### 宿主机侧内存使用率
 
@@ -282,7 +303,9 @@ cubesandbox_host_sandbox_memory_current_bytes
 cubesandbox_host_sandbox_memory_limit_bytes
 ```
 
-当宿主机沙箱 cgroup 未设置有限内存上限时，Cubelet 不会导出 `cubesandbox_host_sandbox_memory_limit_bytes`，因此无法计算基于上限的内存使用率。
+该百分比是相对宿主机沙箱 cgroup 有限上限的使用率。当该上限为 `max` 时，Cubelet 不会导出 `cubesandbox_host_sandbox_memory_limit_bytes`，该查询没有结果。
+
+它不是配额使用率，因为宿主机 cgroup 上限和模板配额是两个不同的限制。要针对配额压力告警，应把 `cubesandbox_host_sandbox_memory_anon_bytes` 与该沙箱的模板配额比较，而不是使用 `memory_current_bytes`。
 
 ### 工作负载 CPU 使用核数
 

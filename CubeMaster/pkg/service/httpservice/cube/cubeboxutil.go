@@ -585,7 +585,6 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 			templateReq,
 			reqInOut.RootfsSize,
 			0,
-			effectiveCreateStorageBackend(templateReq),
 		)
 		if err != nil {
 			return err
@@ -983,15 +982,10 @@ func bindSnapshotCreateReplicaWithPlan(ctx context.Context, snapshotID string, r
 		if src.Mode.IsFsOnly() {
 			pinToOrigin = false
 		}
-		backend := strings.TrimSpace(src.Backend)
-		if backend == "" {
-			backend = effectiveCreateStorageBackend(templateReq)
-		}
 		resizePlan, err := sandbox.ResolveRootfsResizePlan(
 			templateReq,
 			reqInOut.RootfsSize,
 			src.RootfsSizeBytesAtSnapshot,
-			backend,
 		)
 		if err != nil {
 			return nil, sandbox.RootfsResizePlan{}, err
@@ -1011,7 +1005,6 @@ func bindSnapshotCreateReplicaWithPlan(ctx context.Context, snapshotID string, r
 		templateReq,
 		reqInOut.RootfsSize,
 		0,
-		effectiveCreateStorageBackend(templateReq),
 	)
 	if err != nil {
 		return nil, sandbox.RootfsResizePlan{}, err
@@ -1020,10 +1013,10 @@ func bindSnapshotCreateReplicaWithPlan(ctx context.Context, snapshotID string, r
 }
 
 // fromSnapshotPlacement pins FromSnap to the snapshot origin unless the
-// package is S3 remote-ready and may leave that node. XFS / not-ready S3
-// must not call Decide: after a Master restart the heartbeat cache is
-// empty and Decide would fail even though the snapshot row already has
-// OriginNodeIP.
+// package is shared-remote-ready and may leave that node. XFS and not-ready
+// shared backends must not call Decide: after a Master restart the heartbeat
+// cache is empty and Decide would fail even though the snapshot row already
+// has OriginNodeIP.
 func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *types.CreateCubeSandboxReq, src *templatecenter.RestoreSource, instanceType string, reqRes *selctx.RequestResource, pinToOrigin bool) (*restoreplace.Placement, error) {
 	if src == nil {
 		return nil, fmt.Errorf("snapshot %s: restore source is nil", snapshotID)
@@ -1100,17 +1093,8 @@ func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID stri
 	if b := strings.TrimSpace(src.Backend); b != "" {
 		reqInOut.Annotations[constants.CubeAnnotationStorageBackend] = b
 	}
-	if constants.IsS3Backend(src.Backend) {
-		if raw := strings.TrimSpace(src.ExportUUIDs); raw != "" {
-			reqInOut.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs] = raw
-		}
-	}
-
 	if placement.CrossNode {
 		reqInOut.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal] = "true"
-		if constants.IsS3Backend(src.Backend) {
-			reqInOut.Annotations[constants.CubeAnnotationSnapshotCrossNode] = "true"
-		}
 		if resolved := templateResolveResultFromContext(ctx); resolved != nil {
 			resolved.ChosenReplica = templatecenter.ReplicaStatus{
 				NodeID:       placement.NodeID,

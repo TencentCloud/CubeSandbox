@@ -16,8 +16,7 @@ import (
 const pauseSandboxSpecFileName = "sandbox_spec.json"
 
 // LoadPauseSandboxSpec reads sandbox_spec.json from a pause snapshot directory.
-// For S3 packages the file lives under metadata/; callers may pass either the
-// metadata dir or the snapshot home.
+// Callers may pass either the metadata dir or the snapshot home.
 func LoadPauseSandboxSpec(snapshotPath string) (*cubebox.RunCubeSandboxRequest, error) {
 	snapshotPath = filepath.Clean(strings.TrimSpace(snapshotPath))
 	candidates := []string{filepath.Join(snapshotPath, pauseSandboxSpecFileName)}

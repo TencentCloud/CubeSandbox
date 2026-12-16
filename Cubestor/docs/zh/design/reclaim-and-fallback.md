@@ -24,7 +24,7 @@
 
 回收锁是本地目录里的 `.reclaim.lock`。发布与回收共用这把锁，避免一边发布一边把源文件删掉。
 
-priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint` / `template` 只是创建时把 priority 写成 0 / 1 / 2 / 3。
+priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint` / `template` / `image` 只是创建时把 priority 写成 0 / 10 / 20 / 30 / 40。
 
 ## 水位
 

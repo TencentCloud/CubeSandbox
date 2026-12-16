@@ -417,6 +417,52 @@ pub fn record_nbd(
     }
 }
 
+/// Record one non-NBD frontend request (e.g. ublk) against per-volume stats.
+/// `op_slot` indexes `stats::FRONTEND_OPS`: 0=read, 1=write, 2=flush, 3=zero, 4=other.
+pub fn record_frontend(
+    frontend: &'static str,
+    volume: &VolumeStats,
+    op_slot: usize,
+    offset: u64,
+    len: u32,
+    elapsed: Duration,
+    errno: i32,
+) {
+    if !metrics_enabled() {
+        return;
+    }
+    let slot = op_slot.min(stats::FRONTEND_OPS.len() - 1);
+    let lat = bucket(elapsed);
+    volume.frontend_ops[slot].fetch_add(1, Ordering::Relaxed);
+    volume.frontend_latency[lat].fetch_add(1, Ordering::Relaxed);
+    if slot == 0 && errno == 0 {
+        volume
+            .frontend_read_bytes
+            .fetch_add(len as u64, Ordering::Relaxed);
+    } else if slot == 1 && errno == 0 {
+        volume
+            .frontend_written_bytes
+            .fetch_add(len as u64, Ordering::Relaxed);
+    }
+    if errno != 0 {
+        volume.frontend_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    let export = volume.name.as_str();
+    let op_name = stats::FRONTEND_OPS[slot];
+    if elapsed >= SLOW {
+        volume.frontend_slow.fetch_add(1, Ordering::Relaxed);
+        warn(format_args!(
+            "slow {frontend} {op_name} export {export} offset {offset} len {len} {}us errno {errno}",
+            elapsed.as_micros()
+        ));
+    } else {
+        debug(format_args!(
+            "{frontend} {op_name} export {export} offset {offset} len {len} {}us errno {errno}",
+            elapsed.as_micros()
+        ));
+    }
+}
+
 pub fn record_backend(
     volume: &VolumeStats,
     op: BackendOp,

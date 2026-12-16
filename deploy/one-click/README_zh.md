@@ -189,7 +189,7 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 - `cubeproxy/` -> `/usr/local/services/cubetoolbox/cubeproxy/`
 - `webui/` -> `/usr/local/services/cubetoolbox/webui/`
 
-其中 `Cubelet` 直接使用仓库内现成的 `dynamicconf/conf.yaml`，其内置 network runtime 直接读取 `Cubelet/config/config.toml` 中的网络插件配置；`cube-api` 和 `cubeops` 都从 `.one-click.env` 读环境变量。CubeOps 仓库相关项是 `CUBE_OPS_WAREHOUSE_*`（超时、GitHub/CNB 白名单和 token）以及 `CUBE_OPS_S3_*`；默认复用 Volume 的 MinIO/S3 连接、用独立的 `cube-ops` 桶，不需要额外配置。`CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` 用于控制全新安装时初始化的集群默认 `paused_resource_release_ratio`（留空为自动模式：开启 `ONE_CLICK_ENABLE_CUBESTOR=1` 或 `ONE_CLICK_ENABLE_JFS=1` 时为 `1`，否则为 `0`；旧版升级默认保持 `0`，可通过 `.env` 或进程环境变量显式覆盖）。一键安装不写 CubeOps YAML。`cube-api` 默认监听 `0.0.0.0:3000` 并转发到本机 `cubemaster`。MySQL/Redis 固定部署到 `/usr/local/services/cubetoolbox/support`，以 Docker 容器运行并由专用 systemd service 管理；`cube proxy` 固定部署到 `/usr/local/services/cubetoolbox/cubeproxy`，从发布包内 build context 本地构建镜像，并由 systemd 管理。WebUI 固定部署到 `/usr/local/services/cubetoolbox/webui`，默认监听 `12088`，通过标准 nginx 容器托管发布包里的 `webui/dist`，并通过 Docker `host-gateway` 把 `/cubeapi` 反代到宿主机 CubeAPI；其生命周期同样由 systemd 托管。
+其中 `Cubelet` 从 `dynamicconf/conf.yaml` 读取安装时选定的沙箱 DNS，其内置 network runtime 直接读取 `Cubelet/config/config.toml` 中的网络插件配置；`cube-api` 和 `cubeops` 都从 `.one-click.env` 读环境变量。CubeOps 仓库相关项是 `CUBE_OPS_WAREHOUSE_*`（超时、GitHub/CNB 白名单和 token）以及 `CUBE_OPS_S3_*`；默认复用 Volume 的 MinIO/S3 连接、用独立的 `cube-ops` 桶，不需要额外配置。`CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` 用于控制全新安装时初始化的集群默认 `paused_resource_release_ratio`（留空为自动模式：开启 `ONE_CLICK_ENABLE_CUBESTOR=1` 或 `ONE_CLICK_ENABLE_JFS=1` 时为 `1`，否则为 `0`；旧版升级默认保持 `0`，可通过 `.env` 或进程环境变量显式覆盖）。一键安装不写 CubeOps YAML。`cube-api` 默认监听 `0.0.0.0:3000` 并转发到本机 `cubemaster`。MySQL/Redis 固定部署到 `/usr/local/services/cubetoolbox/support`，以 Docker 容器运行并由专用 systemd service 管理；`cube proxy` 固定部署到 `/usr/local/services/cubetoolbox/cubeproxy`，从发布包内 build context 本地构建镜像，并由 systemd 管理。WebUI 固定部署到 `/usr/local/services/cubetoolbox/webui`，默认监听 `12088`，通过标准 nginx 容器托管发布包里的 `webui/dist`，并通过 Docker `host-gateway` 把 `/cubeapi` 反代到宿主机 CubeAPI；其生命周期同样由 systemd 托管。
 
 若 COS/OBS 端点要求虚拟主机寻址，在 `.env` 中设置
 `CUBE_S3_ADDRESSING_STYLE=virtual`。CubeMaster 和 CubeTemplateCenter 使用此共享配置。
@@ -201,7 +201,7 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 `.env` 优先于安装器进程环境，显式空值会清除旧配置，省略的键保留旧值。
 `CUBE_OPS_S3_ADDRESSING_STYLE` 为空时继承共享值。
 原有升级合并流程需要 `python3`。仓库仍使用独立的 `cube-ops` 存储桶，
-新的寻址方式不作用于 S3 Volume 插件和 S3lvol；它们的连接信息仍来自 `CUBE_S3_*`。
+新的寻址方式不作用于 S3 Volume 插件；其连接信息仍来自 `CUBE_S3_*`。
 
 ### OpenTelemetry 链路追踪（可选）
 
@@ -307,27 +307,68 @@ sudo ./down.sh
 sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
 
-### CubeS3lvol 的停止与升级语义
+<details>
+<summary>从 v0.9.x 升级（旧版 CubeS3lvol 后端已移除）</summary>
 
-> **即将废弃（自 v0.9.0 起，计划在 v1.0.0 移除）：**
-> CubeS3lvol（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）即将废弃，跨机快照与暂停恢复请改用 JuiceFS（`ONE_CLICK_ENABLE_JFS=1`、`backend=jfs`）。S3 Volume 插件与 S3 制品存储不受影响。
+`CubeS3lvol`（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）已在 v1.0.0 移除。原有 `s3` 模板、快照与暂停沙箱无法恢复，也不支持原地迁移，请删除后改用 `cubestor`（`ONE_CLICK_ENABLE_CUBESTOR=1`）或 `jfs`（`ONE_CLICK_ENABLE_JFS=1`）重新创建。
 
-CubeS3lvol（s3lvol）作为 `cube-sandbox-*` 角色 target 的 `Wants=` 成员被统一管理：
+如果升级时因检测到旧版 `s3` 服务、文件或数据库记录而被拦截，可在交互终端输入 `yes` 确认，或设置 `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1` 后重新执行。安装器会自动移除旧服务与日志轮转配置；确认不再需要旧数据后，可手动清理本地文件与专用对象存储桶：
 
-- **停止（`down.sh` / `systemctl stop cube-sandbox-{control,compute}.target`）**：s3lvol 单元会走 `cube-s3lvol-stop.sh` 的**条件卸载**——target 进程存活时完整执行 `rcow_stop.sh`（断开 initiator → 卸载 lvstore/回刷 → 终止 target），target 已崩溃时只清理 target 侧残留、绝不断开 NVMf initiator。`down.sh` 只停止服务，**不删除任何数据**（`/data/cubelet/rcow/wal_bdev.img` 与 bstore 元数据保留），再次启动走 attach/replay 恢复。
-- **升级（`install.sh` 升级模式）**：组件安装到**版本化目录**（`CubeS3lvol-<version>/`），裸名 `CubeS3lvol` 是指向它的软链；被替换的版本保留在旁边，更旧的会被清理。
-  - **首次升级**（旧装、或 target 过旧无法自述盘上格式、或脚本早于改名 `rcow_upgrade.sh`）：target 走**停止再启动**，仅这一次有中断。具体原因由 `install.sh` 说明。
-  - **此后每次升级都是原地热升级**：在线 checkpoint、直接 kill，替换进程重建同一套 NQN/(subsys, nsid)/UUID 网格，因此 host 重连到同一个 `/dev/nvmeXnY`，sandbox 的 I/O 只是暂停（约 8s）。initiator 全程不断开，lvstore 从不卸载。checkpoint 没能推上去的数据在共享内存 write-back 环里，不在磁盘 WAL 中，由同一节点上的替换进程 replay 这个环。节点重启会丢掉还没进入 S3 的记录。kill 前的 flush 默认被跳过（`RCOW_HOT_FLUSH_MS=0`）。新进程已经在服务，或已经 attach 了 lvstore 之后，脚本拒绝回滚到旧二进制。该步骤在 `install.sh` 停掉其它组件**之前**运行，因为 prepare 与 layout 快照都需要活着的 target 和 S3 端点。
-  - 若替换后布局未能完整恢复，只有新进程既没有开始服务、也没有 attach lvstore 时才会**回滚**到上一版本。已经服务或已经 attach 的，脚本让新版本继续跑。`install.sh` 仍会把其余部分装完，然后以非零退出。发生回滚时节点是完整的，但 s3lvol 仍是旧版本。
-  - `wal_bdev.img` **永不覆盖**（仅首次安装创建，其尺寸固定 journal/WAL 布局），`.one-click.env` 中 `RCOW_*` 配置经升级合并保留。热升级的两个旋钮 `RCOW_HOT_FLUSH_MS`（默认 `0`，跳过 kill 前 flush）与 `RCOW_HOT_PREPARE_SUSPEND_MS`（默认 `60000`，单次 flusher hold 的上限）也会写入 `.one-click.env`，可直接按常规 `.env` 方式调整。
-- **启停开关**：推荐 `ONE_CLICK_ENABLE_S3LVOL=0|1 ./install.sh`（upgrade 同样生效）。或在包内 `.env` **只写这一项** 再重跑 `install.sh`。不要整份 `cp env.example .env` 再 upgrade，否则这个开关会被重置成 `0`。不必再手改 `.one-click.env`。也可以直接 `systemctl enable/disable cube-sandbox-s3lvol.service`。`CUBE_PVM_ENABLE` 遵循同样规则：出现在 `.env` 或进程环境中即视为显式设置（整份 `cp` 同样会把它重置为 `0`）。
-- **S3 后端**：启用后 `install.sh` 用 `CUBE_S3_*` 自动写出 `/data/cubelet/s3.cfg`（默认对接内置 MinIO；配了外部 S3 就跟外部走）。s3lvol 使用独立桶 `CUBE_S3LVOL_BUCKET`（默认 `cube-s3lvol`），与 volume 插件的 `cube-volumes` 分开。supervisor 启动前会用 stdlib SigV4 工具幂等建桶，不依赖 awscli。手写且不含 one-click sentinel 的 `s3.cfg` 不会被覆盖。开发机上旧的 `/data/cubelet/cos.cfg` **不会回落**，请改名为 `s3.cfg` 并换成新字段名。
+```bash
+sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
+sudo rm -rf /data/cubelet/storage/s3
+mc rb --force <ALIAS>/cube-s3lvol     # MinIO 客户端
+aws s3 rb s3://cube-s3lvol --force    # 或 AWS CLI
+```
+
+</details>
 
 控制节点安装完成后，可以打开 Dashboard：
 
 ```bash
 http://<target-host>:12088
 ```
+
+### 平台全局出网策略
+
+CubeOps **仅在数据库中尚无策略记录时**使用这些配置创建初始策略，每次启动仍会校验布尔值格式。`.env` 中的 `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false` 表示默认不开启全局拒绝。`CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` 未设置或留空时预置 14 条特殊用途 IPv4 网段，填 `[]` 表示空列表，也可填写以逗号分隔的 CIDR 列表替换默认值。
+
+首次安装前，可在 `.env` 中配置平台 DNS 和自定义黑白名单。请按实际环境替换示例地址和网段。自定义黑名单会**替换全部 14 条默认网段**。示例先关闭黑名单，按下文步骤核对黑白名单后再开启。
+
+```dotenv
+CUBE_SANDBOX_DNS_SERVERS=10.0.0.53
+CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false
+CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16
+CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT=10.0.0.123:123:udp,10.0.0.80:443:tcp
+```
+
+`CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` 指定额外放行项，用逗号分隔，即使黑名单关闭也对**所有沙箱**生效。安装脚本将其与平台 DNS 放行项、迁移的旧运维 CIDR 合并去重。未设置或留空表示不额外放行。上例中，指定主机上的 NTP（UDP 123）、HTTPS（TCP 443）和 DNS（TCP/UDP 53）放行规则优先于 `10.0.0.0/8` 的拒绝规则。
+
+若改用安装命令指定 DNS，请从 `.env` 中省略 `CUBE_SANDBOX_DNS_SERVERS`。多个 IP 用逗号分隔：
+
+```bash
+CUBE_SANDBOX_DNS_SERVERS=183.60.83.19,183.60.82.98 bash install.sh
+```
+
+请使用沙箱可达的 DNS。安装脚本依次选用本次 `.env`、进程环境变量、升级前 Cubelet 的 `common.default_dns_servers`、安装包默认值。地址按原顺序去重；显式空值、空列表项或非法 IP 会在停服前报错。最终列表写入安装工作目录的 Cubelet YAML，同时记录到 `.one-click.env`。运行时以 YAML 为准。仅 IPv4 DNS 会自动加入全局白名单。
+
+单机升级请使用 `--mode=upgrade`。安装脚本在停止服务前调用安装包内的 `cubeopscli` 离线解析旧 `Cubelet/dynamicconf/conf.yaml`，将 `common.operator_allow_out` 的 IPv4 CIDR 原样写入 `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT`。无效 CIDR 会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
+
+首次初始化时，为选定的每个 IPv4 DNS 添加 `:53:udp` 和 `:53:tcp` 两条规则。升级迁移时也保留旧 DNS 的这两条规则，不额外放行未使用的安装包默认 DNS。
+
+控制节点与计算节点分属不同物理机时，安装脚本不自动汇总计算节点的规则。请逐台核对备份和沙箱实际使用的 DNS，在控制节点手动合并。合并后的放行项对所有节点生效，不再限于原主机。数据库中已有策略时，重装或修改 `.env` 不会覆盖该策略，请用 CLI 或 CubeOps API 更新。`--allow` 和 `--deny` 分别替换对应的完整列表，需为每条要保留的规则（包括 DNS）重复指定参数。
+
+请确认黑名单覆盖宿主机和管控服务。白名单优先于黑名单和沙箱策略，命中后直接转发，不经过 CubeEgress 的 L7 过滤、审计或凭证注入。请检查迁移的网段，仅为所有沙箱都需要访问的 DNS、NTP、软件源等通用服务保留必要的放行项。**强烈建议核对两个列表、确认各节点同步并验证必需服务可达后，设置 `deny_enabled=true` 开启黑名单保护。**
+
+```bash
+cubeopscli cluster global-egress get
+cubeopscli cluster global-egress set --deny-enabled=true
+cubeopscli cluster global-egress get
+```
+
+[更换平台 DNS](../../docs/zh/guide/network-policy.md#更换平台-dns) 时，先在全局白名单中同时放行新旧 DNS 的 TCP/UDP 53，再更新 `common.default_dns_servers` 并重建使用旧平台 DNS 的内存快照模板。确认旧模板和存量沙箱不再依赖旧 DNS 后，才能撤销旧地址的放行项。
+
+完整 `policy.yaml` 示例、收敛校验和回滚步骤见[平台全局出网策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。从 `master` 升级前，请核对[存量沙箱的自定义 DNS 和 HostPort 会话超时后的重连要求](../../docs/zh/guide/network-policy.md#升级兼容性)。
 
 安装前可以在 `.env` 里显式设置当前节点内网 IP；如果不设置，`install.sh` 会尝试自动探测 `eth0` 的 IPv4：
 
@@ -600,8 +641,6 @@ export E2B_API_KEY=e2b_000000
 - 若启用 `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` 且 `/etc/docker/daemon.json` 已存在，需要 `python3`
 - 若打包内 `Cubelet/config/config.toml` 启用了 `storage_backend = "cubecow"`，还会额外检查：
   `mkfs.ext4`、`mount`、`umount`、`losetup`
-- 若 `ONE_CLICK_ENABLE_S3LVOL=1` 且包内存在 `CubeS3lvol/bin/s3lvol_tgt`，还会额外检查：
-  `nvme`（nvme-cli）、`python3`、`truncate`，`s3lvol_tgt` 剩余的共享库（`ldd`；OpenSSL 已静态链入），以及（x86_64）`/proc/cpuinfo` 里的 `avx2`。发布包按 Haswell/AVX2 编，不是打包机的 `native`。缺 `nvme` 时 `install.sh` 会通过系统包管理器自动安装 `nvme-cli`。系统 `python3` 必须能跑通 `CubeS3lvol/scripts/rpc.py --help`（3.8 即可；发布包里的启动器会补上 SPDK 客户端所需的 3.9 `argparse` 接口）。
 
 推荐安装包（覆盖上述 `cubecow` 依赖）：
 
@@ -617,17 +656,6 @@ sudo apt-get install -y e2fsprogs util-linux
 # OpenCloudOS / RHEL / CentOS
 sudo dnf install -y e2fsprogs util-linux || \
 sudo yum install -y e2fsprogs util-linux
-```
-
-启用 `ONE_CLICK_ENABLE_S3LVOL=1` 时额外安装包（库依赖；`nvme-cli` 由 `install.sh` 自动安装）：
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y python3 libaio1 libnuma1 uuid-runtime
-
-# OpenCloudOS / RHEL / CentOS
-sudo dnf install -y python3 libaio libnuma libuuid || \
-sudo yum install -y python3 libaio libnuma libuuid
 ```
 
 ### control 角色（`install.sh`，默认）
@@ -655,11 +683,10 @@ sudo yum install -y python3 libaio libnuma libuuid
 
 条件命令：
 
+- 说明（无需用户操作）：当 `mke2fs` 支持 tar 输入（带 libarchive 的 `e2fsprogs >= 1.47.1`）时，CubeTemplateCenter 会自动启用无特权层流式 ext4 构建（可通过 `CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` 关闭）；更老的宿主机自动回退到 rootfs 目录构建（若启用了 loop-mount 则优先 loop-mount）。
 - 若启用 `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` 且 `/etc/docker/daemon.json` 已存在，需要 `python3`
 - 若打包内 `Cubelet/config/config.toml` 启用了 `storage_backend = "cubecow"`，还会额外检查：
   `mkfs.ext4`、`mount`、`umount`、`losetup`
-- 若 `ONE_CLICK_ENABLE_S3LVOL=1` 且包内存在 `CubeS3lvol/bin/s3lvol_tgt`，还会额外检查：
-  `nvme`（nvme-cli）、`python3`、`truncate`，`s3lvol_tgt` 剩余的共享库（`ldd`；OpenSSL 已静态链入），以及（x86_64）`/proc/cpuinfo` 里的 `avx2`。发布包按 Haswell/AVX2 编，不是打包机的 `native`。缺 `nvme` 时 `install.sh` 会通过系统包管理器自动安装 `nvme-cli`。系统 `python3` 必须能跑通 `CubeS3lvol/scripts/rpc.py --help`（3.8 即可；发布包里的启动器会补上 SPDK 客户端所需的 3.9 `argparse` 接口）。
 
 推荐安装包（覆盖上述 `cubecow` 依赖）：
 
@@ -675,17 +702,6 @@ sudo apt-get install -y e2fsprogs util-linux
 # OpenCloudOS / RHEL / CentOS
 sudo dnf install -y e2fsprogs util-linux || \
 sudo yum install -y e2fsprogs util-linux
-```
-
-启用 `ONE_CLICK_ENABLE_S3LVOL=1` 时额外安装包（库依赖；`nvme-cli` 由 `install.sh` 自动安装）：
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y python3 libaio1 libnuma1 uuid-runtime
-
-# OpenCloudOS / RHEL / CentOS
-sudo dnf install -y python3 libaio libnuma libuuid || \
-sudo yum install -y python3 libaio libnuma libuuid
 ```
 
 ## 前置条件

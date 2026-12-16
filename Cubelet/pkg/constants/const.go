@@ -204,6 +204,7 @@ const (
 	// still tracking "anon pages dirtied since the last restore", which
 	// matches the memory file recorded here.
 	MasterAnnotationRuntimeRestoreSnapshotID         = "cube.master.runtime.restore.snapshot.id"
+	MasterAnnotationRuntimeRestoreSnapshotGen        = "cube.master.runtime.restore.snapshot.gen"
 	MasterAnnotationRuntimeRestoreSnapshotAttachedAt = "cube.master.runtime.restore.snapshot.attached_at"
 	// MasterAnnotationPauseSnapshotID is the Master-allocated pause snapshot
 	// id (same snap-* format as normal Commit snapshots). Cubelet only stores
@@ -220,17 +221,8 @@ const (
 	// Create-from-template). Resume and Commit must not overwrite it.
 	MasterAnnotationLaunchMemorySnapshotID = "cube.master.launch.memory.snapshot.id"
 	// MasterAnnotationStorageBackend is the CoW backend Master passes on
-	// Pause / Commit (xfs/s3). Empty means xfs.
+	// Pause / Commit (xfs/jfs/cubestor). Empty means xfs.
 	MasterAnnotationStorageBackend = "cube.master.storage.backend"
-	// MasterAnnotationSnapshotRemoteUUIDs is the JSON blob of remote
-	// volume uuids (rootfs/memory/metadata) for cubecow_import_lvol.
-	MasterAnnotationSnapshotRemoteUUIDs = "cube.master.snapshot.remote_uuids"
-	// MasterAnnotationSnapshotCrossNode says placement landed this restore on
-	// a node that holds no replica of the package, so it has to be imported
-	// from S3 first. Value is the literal "true". Master is the only one that
-	// can know this, so Cubelet takes it as fact and refuses a restore it
-	// cannot satisfy instead of failing later on an unexplained catalog miss.
-	MasterAnnotationSnapshotCrossNode = "cube.master.snapshot.cross_node"
 	// MasterAnnotationRootfsGeneration selects the on-disk rootfs generation
 	// for a cross-node rebuild.
 	MasterAnnotationRootfsGeneration = "cube.master.rootfs.gen"
@@ -254,20 +246,23 @@ const (
 	// AppSnapshotVersionV2 selects the catalog-aware CoW snapshot format.
 	AppSnapshotVersionV2 = "v2"
 
-	MasterAnnotationAppSnapshotVersion      = "cube.master.appsnapshot.version"
-	MasterAnnotationRootfsArtifactID        = "cube.master.rootfs.artifact.id"
-	MasterAnnotationRootfsArtifactJobID     = "cube.master.rootfs.artifact.job_id"
-	MasterAnnotationRootfsArtifactURL       = "cube.master.rootfs.artifact.url"
-	MasterAnnotationRootfsArtifactToken     = "cube.master.rootfs.artifact.token"
-	MasterAnnotationRootfsArtifactDirectURL = "cube.master.rootfs.artifact.direct_url"
-	MasterAnnotationRootfsArtifactSHA256    = "cube.master.rootfs.artifact.sha256"
-	MasterAnnotationRootfsArtifactSizeBytes = "cube.master.rootfs.artifact.size_bytes"
-	MasterAnnotationWritableLayerSize       = "cube.master.rootfs.writable_layer_size"
-	MasterAnnotationTemplateSpecFingerprint = "cube.master.template.spec_fingerprint"
-	MasterAnnotationInjectEnvd              = "cube.master.inject_envd"
-	MasterAnnotationComponentEnvdVersion    = "cube.master.components.envd.version"
-	MasterAnnotationCreateTimeEnvVars       = "cube.master.internal.create_time_env_vars"
-	MasterAnnotationInstanceType            = "cube.master.instance.type"
+	MasterAnnotationAppSnapshotVersion        = "cube.master.appsnapshot.version"
+	MasterAnnotationRootfsArtifactID          = "cube.master.rootfs.artifact.id"
+	MasterAnnotationRootfsArtifactJobID       = "cube.master.rootfs.artifact.job_id"
+	MasterAnnotationRootfsArtifactURL         = "cube.master.rootfs.artifact.url"
+	MasterAnnotationRootfsArtifactToken       = "cube.master.rootfs.artifact.token"
+	MasterAnnotationRootfsArtifactDirectURL   = "cube.master.rootfs.artifact.direct_url"
+	MasterAnnotationRootfsArtifactSHA256      = "cube.master.rootfs.artifact.sha256"
+	MasterAnnotationRootfsArtifactSizeBytes   = "cube.master.rootfs.artifact.size_bytes"
+	MasterAnnotationRootfsImageVolume         = "cube.master.rootfs.image.volume"
+	MasterAnnotationRootfsImageDeactivateOnly = "cube.master.rootfs.image.deactivate_only"
+	DestroyImageCubestorNotConfiguredMsg      = "cubestor_not_configured"
+	MasterAnnotationWritableLayerSize         = "cube.master.rootfs.writable_layer_size"
+	MasterAnnotationTemplateSpecFingerprint   = "cube.master.template.spec_fingerprint"
+	MasterAnnotationInjectEnvd                = "cube.master.inject_envd"
+	MasterAnnotationComponentEnvdVersion      = "cube.master.components.envd.version"
+	MasterAnnotationCreateTimeEnvVars         = "cube.master.internal.create_time_env_vars"
+	MasterAnnotationInstanceType              = "cube.master.instance.type"
 	// MasterAnnotationCgroupMode is the guest cgroup hierarchy selector for
 	// the template and every sandbox created from it: empty = default unified
 	// v2 hierarchy; "legacy" lets the guest mount cgroup v1 controllers itself

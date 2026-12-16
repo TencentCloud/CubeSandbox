@@ -35,7 +35,9 @@ var (
 	hostCPUPeriods          = prometheus.NewDesc("cubesandbox_host_sandbox_cpu_periods_total", "CPU scheduling periods for the current sandbox since its host cgroup assignment baseline.", hostLabels, nil)
 	hostCPUThrottledPeriods = prometheus.NewDesc("cubesandbox_host_sandbox_cpu_throttled_periods_total", "Throttled CPU periods for the current sandbox since its host cgroup assignment baseline.", hostLabels, nil)
 	hostCPULimit            = prometheus.NewDesc("cubesandbox_host_sandbox_cpu_limit_cores", "Configured CPU limit for the host sandbox cgroup in cores.", hostLabels, nil)
-	hostMemoryCurrent       = prometheus.NewDesc("cubesandbox_host_sandbox_memory_current_bytes", "Current memory charged to the host sandbox cgroup.", hostLabels, nil)
+	hostMemoryCurrent       = prometheus.NewDesc("cubesandbox_host_sandbox_memory_current_bytes", "Current memory charged to the host sandbox cgroup, including page cache.", hostLabels, nil)
+	hostMemoryAnon          = prometheus.NewDesc("cubesandbox_host_sandbox_memory_anon_bytes", "Anonymous memory charged to the host sandbox cgroup.", hostLabels, nil)
+	hostMemoryFile          = prometheus.NewDesc("cubesandbox_host_sandbox_memory_file_bytes", "Page cache charged to the host sandbox cgroup, including tmpfs and shared memory.", hostLabels, nil)
 	hostMemoryLimit         = prometheus.NewDesc("cubesandbox_host_sandbox_memory_limit_bytes", "Configured memory limit for the host sandbox cgroup.", hostLabels, nil)
 	hostMemoryFailures      = prometheus.NewDesc("cubesandbox_host_sandbox_memory_failures_total", "Host cgroup memory limit failures for the current sandbox since its assignment baseline.", hostLabels, nil)
 
@@ -66,7 +68,7 @@ func (c *prometheusCollector) Describe(ch chan<- *prometheus.Desc) {
 		guestEpoch, guestEpochStarted,
 		hostCPUUsage, hostCPUUser, hostCPUSystem, hostCPUThrottled,
 		hostCPUPeriods, hostCPUThrottledPeriods, hostCPULimit,
-		hostMemoryCurrent, hostMemoryLimit, hostMemoryFailures,
+		hostMemoryCurrent, hostMemoryAnon, hostMemoryFile, hostMemoryLimit, hostMemoryFailures,
 		nodeSandboxCount, nodeSandboxAvailableCount,
 	} {
 		ch <- desc
@@ -148,6 +150,8 @@ func collectHostPrometheus(ch chan<- prometheus.Metric, latest HostSandboxLatest
 		ch <- prometheus.MustNewConstMetric(hostCPULimit, prometheus.GaugeValue, float64(snapshot.CPULimitQuotaUS)/float64(snapshot.CPULimitPeriodUS), labels...)
 	}
 	ch <- prometheus.MustNewConstMetric(hostMemoryCurrent, prometheus.GaugeValue, float64(snapshot.MemoryCurrentBytes), labels...)
+	ch <- prometheus.MustNewConstMetric(hostMemoryAnon, prometheus.GaugeValue, float64(snapshot.MemoryAnonBytes), labels...)
+	ch <- prometheus.MustNewConstMetric(hostMemoryFile, prometheus.GaugeValue, float64(snapshot.MemoryFileBytes), labels...)
 	if !snapshot.MemoryLimitUnlimited {
 		ch <- prometheus.MustNewConstMetric(hostMemoryLimit, prometheus.GaugeValue, float64(snapshot.MemoryLimitBytes), labels...)
 	}

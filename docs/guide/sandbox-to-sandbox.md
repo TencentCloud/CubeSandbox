@@ -193,10 +193,9 @@ instead — host-local traffic does not traverse the from_world/hairpin DNAT
 path. The Go / Node SDKs expose the same method as `GetExposedPortEndpoint`
 / `getExposedPortEndpoint`.
 
-**Node version requirement**: same-node sandbox-to-sandbox access requires a
-hairpin-capable CubeVS (shipped in the same release as this API). Older nodes
-have no same-node access at all (neither hostPort nor tap-direct); upgrade
-the nodes to gain it — no caller-side changes needed.
+**Node version & global egress policy requirements**: same-node sandbox-to-sandbox access requires a hairpin-capable CubeVS (shipped in the same release as this API). Older nodes have no same-node access at all (neither hostPort nor tap-direct); upgrade the nodes to gain it — no caller-side changes needed.
+
+> **Hairpin and [global egress](./network-policy.md#platform-global-egress-policy)**: If `deny_enabled=true` and `deny_out` covers the node IP, a sandbox allow cannot restore access. A global `<nodeIP>:<hostPort>:tcp` grant allows that endpoint for **all sandboxes**, overriding sandbox rules even with global denies off. If neither global list decides, the caller's sandbox policy applies. Node addresses are not added automatically.
 
 HTTP fallback (CubeAPI forwards to CubeMaster):
 

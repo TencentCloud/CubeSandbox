@@ -2,20 +2,20 @@
 
 Cubestor fully separates the control plane from the data plane: `cubestorcli` creates and publishes volumes; `cubestord` performs volume I/O. New writes stay on the node; unchanged data is read from the shared baseline or a parent volume; changed blocks are published when other nodes need them.
 
-Pluggability is the other half of that split: protocol frontend, volume backend, and shared baseline each swap independently. The hot path talks only through shared interfaces. Changing NBD / NVMe, overlay / local, or directory / in-process plugin / gRPC does not change the volume format or the other layers.
+Pluggability is the other half of that split: protocol frontend, volume backend, and shared baseline each swap independently. The hot path talks only through shared interfaces. Changing NBD / NVMe / ublk, overlay / local, or directory / in-process plugin / gRPC does not change the volume format or the other layers.
 
 ## Two binaries
 
 | Binary | Responsibility |
 | --- | --- |
-| `cubestord` | Listen on NBD / NVMe and perform volume I/O |
+| `cubestord` | Serve NBD / NVMe / ublk and perform volume I/O |
 | `cubestorcli` | Create, import, clone, sync, check, delete, resize, attach |
 
 This split keeps lifecycle work off the hot path. A daemon crash does not leave a half-created volume. CLI header edits do not race a live session rewriting the same page.
 
 ```
 guest / host process
-        ↓  NBD or NVMe over TCP
+        ↓  NBD, NVMe over TCP, or ublk
      cubestord
         ├── local layer
         │     └── parent volume (follow unchanged blocks)
@@ -37,7 +37,7 @@ client / guest
         ▼
 ┌───────────────────────────────┐
 │  protocol frontend (pluggable)│
-│    NBD  ·  NVMe               │
+│    NBD  ·  NVMe  ·  ublk      │
 └───────────────┬───────────────┘
                 │  Session
                 │  pread / pwrite / flush / write_zeroes / extents
@@ -56,7 +56,7 @@ client / guest
 
 | Layer | Provided today | When you swap it |
 | --- | --- | --- |
-| Protocol frontend | NBD, NVMe | Different block protocol; volume format and backend stay |
+| Protocol frontend | NBD, NVMe, ublk | Different block protocol; volume format and backend stay |
 | Volume backend | `overlay`, `local` | Different layout / publish semantics; frontend and shared adapters stay |
 | Shared baseline | `shared-dir` / `shared-plugin-so` / `shared-plugin-grpc` | Different data store; headers, maps, publish / reclaim stay in the main program |
 
@@ -73,7 +73,7 @@ One daemon instance has one frontend and one backend. Change either by starting 
 
 ## Read / write path
 
-NBD and NVMe collapse to the same operations: byte-range read, write, flush, write-zeroes, and extent query. The protocol layer does not interpret the volume format.
+NBD, NVMe, and ublk collapse to the same operations: byte-range read, write, flush, write-zeroes, and extent query. The protocol layer does not interpret the volume format.
 
 ```
 client block request
@@ -119,8 +119,8 @@ The same signals apply during `--run`; stop signals finish the child first.
 
 ## Threads
 
-When `threads` is omitted, NBD and NVMe default to online CPUs × 4, clamped to 16–256.
+When `threads` is omitted, NBD, NVMe, and ublk default to online CPUs × 4, clamped to 16–256.
 
-`conn-batch` defaults to 8: the maximum events handled per wake. NBD uses `EPOLLONESHOT`: one worker owns a connection at a time, so requests on that connection do not run in parallel and write / flush order stays stable. A connection stalled on a rate limit is not re-armed into epoll until a timer wakes it; other connections keep running. NVMe uses the same thread count and batch limit; admin and I/O commands on one connection run on that connection's own queues.
+`conn-batch` defaults to 8: the maximum events handled per epoll wake (NBD and NVMe). NBD uses `EPOLLONESHOT`: one worker owns a connection at a time, so requests on that connection do not run in parallel and write / flush order stays stable. A connection stalled on a rate limit is not re-armed into epoll until a timer wakes it; other connections keep running. NVMe uses the same thread count and batch limit; admin and I/O commands on one connection run on that connection's own queues. ublk uses a sharded inline `io_uring` worker pool: each worker owns one `io_uring`, one reusable user-copy buffer, and a local timer heap for deferred rate-limit retries, multiplexing hardware queues from many `/dev/ublkbN` devices without sleeping on a shared thread.
 
 See [constraints.md](constraints.md) for design assumptions and explicit limits.

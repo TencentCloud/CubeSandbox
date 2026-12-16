@@ -137,15 +137,17 @@ fn drain_signals(sig_read: &OwnedFd) -> bool {
 fn print_usage() {
     eprintln!(
         "Usage:\n\
-         \x20 cubestord --config FILE [--frontend nvme|nbd] [--backend overlay|local] [overrides]\n\
+         \x20 cubestord --config FILE [--frontend nvme|nbd|ublk] [--backend overlay|local] [overrides]\n\
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend overlay --local-dir DIR --shared-dir DIR\n\
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
-         \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\n\
+         \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\
+         \x20 cubestord --frontend ublk --listen ADDR:PORT --backend local --dir DIR\n\n\
          Common: --threads N --conn-batch N --metrics --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
          \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
          \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
          Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N]\n\
          Frontend nbd: --listen ADDR:PORT (default 127.0.0.1:10809)\n\
+         Frontend ublk: --listen ADDR:PORT (default 127.0.0.1:10810) [--io-queues N] [--queue-depth N]\n\
          Backend overlay: --local-dir DIR --shared-dir DIR [--follow[=BOOL]]\n\
          \x20        [--shared-fallback-low MB] [--shared-fallback-high MB]\n\
          \x20        [--shared-cache off|all]  (default all)\n\
@@ -260,6 +262,7 @@ fn daemon_endpoint(cfg: &AppConfig) -> Option<String> {
     match &cfg.frontend {
         config::FrontendConfig::Nbd(nbd) => Some(nbd.listen.to_string()),
         config::FrontendConfig::Nvme(nvme) => Some(nvme.listen.clone()),
+        config::FrontendConfig::Ublk(ublk) => Some(ublk.listen.to_string()),
     }
 }
 
@@ -446,6 +449,11 @@ fn run() -> Result<i32, String> {
     let _singleton_lock = acquire_singleton_guard(cfg.common.multi_instance)?;
     if matches!(cfg.frontend, config::FrontendConfig::Nbd(_)) {
         cubestor::frontend::nbd::cleanup_stale_bindings(daemon_endpoint(&cfg).as_deref());
+    } else if matches!(cfg.frontend, config::FrontendConfig::Ublk(_)) {
+        cubestor::frontend::ublk::cleanup_stale_bindings(
+            std::path::Path::new(cubestor::frontend::ublk::BIND_DIR),
+            daemon_endpoint(&cfg).as_deref(),
+        );
     }
     if let Some(path) = &cfg.common.log_file {
         observe::open_log_file(path)?;
@@ -512,6 +520,13 @@ fn run() -> Result<i32, String> {
         },
         None => None,
     };
+    let control_bound = control
+        .as_ref()
+        .map(|c| c.bound().to_string_lossy())
+        .unwrap_or_default();
+    if !control_bound.is_empty() {
+        server.set_control_endpoint(&control_bound);
+    }
     let endpoint = server.bound_endpoint().unwrap_or_default();
     let _instance_guard = match register_instance(&endpoint) {
         Ok(guard) => guard,
@@ -521,6 +536,13 @@ fn run() -> Result<i32, String> {
             return fail_startup(&mut notify, err);
         }
     };
+    cubestor::bindings::reconcile_for_instance_with_owner(
+        std::path::Path::new(cubestor::bindings::BINDINGS_DIR),
+        &endpoint,
+        &control_bound,
+        process::id(),
+        |dev| server.owns_binding(dev),
+    );
     if let Some(pipe) = notify.take() {
         pipe.ready();
     }

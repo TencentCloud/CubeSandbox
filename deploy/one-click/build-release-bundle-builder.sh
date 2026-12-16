@@ -419,27 +419,6 @@ track_cubestor() {
   install -m 0755 /workspace/Cubestor/target/release/cubestorcli "${PREBUILT_DIR}/cubestorcli"
 }
 
-track_s3lvol() {
-  # CubeS3lvol: NVMe/TCP target over S3/COS, statically linked against
-  # SPDK/DPDK/AWS CRT. setup_dep.sh reuses /opt/s3lvol-* from the builder when
-  # stamps match, else populates deps/.
-  # --skip-smoke defers the DPDK EAL runtime check to deployment (the EAL needs
-  # a real CPU affinity mask the builder cannot guarantee); the static
-  # verify_binary gate (readelf/ldd) still runs.
-  local s3lvol_jobs="${ONE_CLICK_S3LVOL_JOBS:-$(nproc)}"
-  local stage="${PREBUILT_DIR}/s3lvol-stage"
-  ( cd /workspace/CubeS3lvol && AWS_BUILD_TYPE=RelWithDebInfo ./setup_dep.sh --jobs "${s3lvol_jobs}" ) >&2
-  ( cd /workspace/CubeS3lvol && AWS_BUILD_TYPE=RelWithDebInfo make S3LVOL_BUILD_TYPE=release -j"${s3lvol_jobs}" ) >&2
-  rm -rf "${stage}" "${PREBUILT_DIR}/s3lvol"
-  ( cd /workspace/CubeS3lvol && AWS_BUILD_TYPE=RelWithDebInfo ./make_release.sh --no-tar --skip-smoke --version "${CUBE_VERSION}" --outdir "${stage}" ) >&2
-  mv "${stage}"/s3lvol-* "${PREBUILT_DIR}/s3lvol"
-  rm -rf "${stage}"
-  [[ -x "${PREBUILT_DIR}/s3lvol/bin/s3lvol_tgt" ]] || {
-    echo "[one-click] CubeS3lvol release missing bin/s3lvol_tgt" >&2
-    exit 1
-  }
-}
-
 # Serial pre-launch step: build cubemastercli with the client-supplied envd
 # payload when present. The envd payload must be embedded into the
 # cubemastercli binary before packaging, but that build cannot safely share the
@@ -465,7 +444,6 @@ echo "[one-click] building one-click components in parallel tracks" >&2
 # Queue order matters under a low concurrency cap: front-load the slowest,
 # LTO-heavy tracks (cube-api fat-LTO, shim, cube-agent) so they start first and
 # overlap the lighter Go tracks instead of tailing the build.
-queue_track s3lvol     track_s3lvol
 queue_track cube-api   track_cube_api
 queue_track shim       track_shim
 queue_track cubestor   track_cubestor
@@ -514,11 +492,6 @@ do
   ensure_file "${PREBUILT_DIR}/${artifact}"
 done
 
-# CubeS3lvol produces a release *directory* (bin/ + scripts/ + VERSION)
-# rather than a single binary, so verify it separately.
-ensure_dir "${PREBUILT_DIR}/s3lvol"
-ensure_file "${PREBUILT_DIR}/s3lvol/bin/s3lvol_tgt"
-
 log "packaging one-click release bundle on host with prebuilt artifacts"
 ONE_CLICK_CUBEMASTER_BIN="${PREBUILT_DIR}/cubemaster" \
 ONE_CLICK_CUBEMASTERCLI_BIN="${PREBUILT_DIR}/cubemastercli" \
@@ -535,6 +508,5 @@ ONE_CLICK_CUBE_INIT_BIN="${PREBUILT_DIR}/cube-init" \
 ONE_CLICK_CUBESHIM_BIN="${PREBUILT_DIR}/containerd-shim-cube-rs" \
 ONE_CLICK_CUBE_RUNTIME_BIN="${PREBUILT_DIR}/cube-runtime" \
 ONE_CLICK_VOLUME_S3_BIN="${PREBUILT_DIR}/cube-volume-s3" \
-ONE_CLICK_S3LVOL_DIR="${PREBUILT_DIR}/s3lvol" \
 ONE_CLICK_CUBESTORCLI_BIN="${PREBUILT_DIR}/cubestorcli" \
   "${SCRIPT_DIR}/build-release-bundle.sh" "$@"

@@ -25,7 +25,6 @@ AGENT_EXT4_CONTAINER_DIR := /workspace/$(patsubst $(ROOT_DIR)/%,%,$(abspath $(AG
 MANUAL_DEPLOY_SCRIPT ?= $(ROOT_DIR)/deploy/one-click/deploy-manual.sh
 WEB_DIR ?= $(ROOT_DIR)/web
 CUBECOW_DIR ?= $(ROOT_DIR)/cubecow
-CUBES3LVOL_DIR ?= $(ROOT_DIR)/CubeS3lvol
 CUBELET_COW_THIRD_PARTY_DIR ?= $(ROOT_DIR)/Cubelet/third_party/cubecow
 COW_STATICLIB ?= $(CUBELET_COW_THIRD_PARTY_DIR)/lib/libcubecow.a
 COW_HEADER ?= $(CUBELET_COW_THIRD_PARTY_DIR)/include/cubecow.h
@@ -143,8 +142,6 @@ help:
 	@printf "  cubelet       Build cubelet and cubecli in Docker\n"
 	@printf "  cubevsmapdump Build CubeVS eBPF business map dump tool in Docker\n"
 	@printf "  cubecow-sdk   Build cubecow static library for Cubelet\n"
-	@printf "  cube-s3lvol   Build CubeS3lvol (s3lvol) release in Docker\n"
-	@printf "  cube-s3lvol-test Run CubeS3lvol offline integration tests in Docker\n"
 	@printf "  cubecow-smoke Build cubecow smoke test CLI in Docker\n"
 	@printf "  cubecow-test-native Build SDK artifacts and run native tests in Docker\n"
 	@printf "  cube-volume-s3 Build the S3-compatible Volume plugin in Docker\n"
@@ -182,6 +179,7 @@ help:
 	@printf "  sandboxrestart-test Run pkgs/sandboxrestart unit tests on the host\n"
 	@printf "  snapshotmode-test Run pkgs/snapshotmode unit tests on the host\n"
 	@printf "  kernelcmdline-test Run pkgs/kernelcmdline unit tests on the host\n"
+	@printf "  globalegress-test Run pkgs/globalegress unit tests on the host\n"
 	@printf "  redisx-test   Run Redis Cluster unit tests on the host\n"
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
 	@printf "  cubebench-test Run CubeBench tests\n"
@@ -211,32 +209,20 @@ help:
 	@printf "  - Run 'make builder-image' first if image %s is missing\n" "$(BUILDER_IMAGE)"
 
 .PHONY: builder-image
-# Context is the repo root (Dockerfile COPYs CubeS3lvol/setup_dep.sh + patches/).
-# Rebuilds when the image's s3lvol SPDK/AWS stamps no longer match the current
-# pin + patches (toolchain layers stay cached). BUILDER_FORCE_REBUILD=1 forces it.
+# Context is the repo root (the Dockerfile COPYs in-tree sources).
+# Rebuilds only when the image is missing or BUILDER_FORCE_REBUILD=1; existing
+# toolchain layers stay cached.
 builder-image:
-	@expected_spdk="$$($(CUBES3LVOL_DIR)/setup_dep.sh --print-stamp spdk)"; \
-	expected_aws="$$($(CUBES3LVOL_DIR)/setup_dep.sh --print-stamp aws)"; \
-	need_build=0; \
+	@need_build=0; \
 	if [ -n "$(BUILDER_FORCE_REBUILD)" ]; then \
 		need_build=1; \
 	elif ! docker image inspect $(BUILDER_IMAGE) >/dev/null 2>&1; then \
 		need_build=1; \
-	else \
-		actual_spdk="$$(docker image inspect -f '{{index .Config.Labels "org.cubesandbox.s3lvol.spdk-stamp"}}' $(BUILDER_IMAGE) 2>/dev/null || true)"; \
-		actual_aws="$$(docker image inspect -f '{{index .Config.Labels "org.cubesandbox.s3lvol.aws-stamp"}}' $(BUILDER_IMAGE) 2>/dev/null || true)"; \
-		if [ "$$actual_spdk" != "$$expected_spdk" ] || [ "$$actual_aws" != "$$expected_aws" ]; then \
-			printf 'Builder image %s s3lvol stamps stale (spdk %s -> %s, aws %s -> %s), rebuilding\n' \
-				"$(BUILDER_IMAGE)" "$${actual_spdk:-none}" "$$expected_spdk" "$${actual_aws:-none}" "$$expected_aws"; \
-			need_build=1; \
-		fi; \
 	fi; \
 	if [ "$$need_build" -eq 0 ]; then \
-		printf 'Builder image %s already present and s3lvol stamps match, skipping build (set BUILDER_FORCE_REBUILD=1 to rebuild)\n' "$(BUILDER_IMAGE)"; \
+		printf 'Builder image %s already present, skipping build (set BUILDER_FORCE_REBUILD=1 to rebuild)\n' "$(BUILDER_IMAGE)"; \
 	else \
 		docker build $(if $(filter-out 0,$(BUILDER_FORCE_REBUILD)),--no-cache) $(BUILDER_BUILD_ARGS) \
-			--build-arg S3LVOL_SPDK_STAMP="$$expected_spdk" \
-			--build-arg S3LVOL_AWS_STAMP="$$expected_aws" \
 			-t $(BUILDER_IMAGE) -f $(BUILDER_DOCKERFILE) .; \
 	fi
 
@@ -308,47 +294,6 @@ else
 	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk'
 endif
 
-# cube-s3lvol: build the CubeS3lvol release in Docker, mirroring track_s3lvol.
-# setup_dep.sh reuses /opt/s3lvol-* from the builder when stamps match.
-.PHONY: cube-s3lvol
-cube-s3lvol:
-ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
-	@mkdir -p "$(OUTPUT_DIR)/CubeS3lvol"
-	cd "$(CUBES3LVOL_DIR)" && AWS_BUILD_TYPE=RelWithDebInfo ./setup_dep.sh --jobs "$$(nproc)"
-	cd "$(CUBES3LVOL_DIR)" && AWS_BUILD_TYPE=RelWithDebInfo make S3LVOL_BUILD_TYPE=release -j"$$(nproc)"
-	cd "$(CUBES3LVOL_DIR)" && AWS_BUILD_TYPE=RelWithDebInfo ./make_release.sh --no-tar --skip-smoke --version "$(CUBE_VERSION)" --outdir "$(OUTPUT_DIR)/CubeS3lvol"
-	@printf 'CubeS3lvol release: %s/CubeS3lvol/s3lvol-*/ (bin/s3lvol_tgt + scripts/ + VERSION)\n' "$(OUTPUT_DIR)"
-else
-	$(MAKE) builder-image
-	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cube-s3lvol'
-endif
-
-# cube-s3lvol-test: the CI gate (check-rules + debug make + check-offline).
-# Journal/wal/cache/local_dev tests write aio files under /data; tmpfs keeps
-# that off the host. The DPDK EAL tests (--no-huge) still need locked memory,
-# /sys cgroup/cpu topology, and a writable runtime dir; a non-root docker
-# process cannot initialise the EAL (spdk_env_init -> exit 77). Same privileged
-# root pattern as cubevs-test. Incremental setup_dep.sh / make do not rewrite
-# existing 1000-owned deps. setup_dep.sh is incremental.
-.PHONY: cube-s3lvol-test
-cube-s3lvol-test:
-ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
-	cd "$(CUBES3LVOL_DIR)" && ./setup_dep.sh --jobs "$$(nproc)"
-	cd "$(CUBES3LVOL_DIR)" && make check-rules
-	cd "$(CUBES3LVOL_DIR)" && make -j"$$(nproc)"
-	cd "$(CUBES3LVOL_DIR)" && mkdir -p /tmp/s3lvol-dpdk && \
-		RTE_RUNTIME_DIR=/tmp/s3lvol-dpdk make check-offline
-	cd "$(CUBES3LVOL_DIR)" && rm -f test/integration/s3_dynamic_json_test && \
-		$(MAKE) -C test/integration S3LVOL_ASAN=1 s3_dynamic_json_test && \
-		ASAN_OPTIONS=detect_leaks=1 ./test/integration/s3_dynamic_json_test
-else
-	$(MAKE) builder-image
-	$(MAKE) builder-run \
-		BUILDER_USER=0:0 \
-		BUILDER_RUN_EXTRA_MOUNTS='--privileged --tmpfs /data:rw,mode=1777 --ulimit memlock=-1' \
-		BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cube-s3lvol-test'
-endif
-
 .PHONY: cubecow-clean
 cubecow-clean:
 	rm -rf "$(CUBELET_COW_THIRD_PARTY_DIR)"
@@ -394,7 +339,7 @@ cubecow-smoke: builder-image
 # cubecow-sdk only builds the crate.
 .PHONY: cubecow-test-native
 cubecow-test-native: builder-image
-	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/cubecow && cargo test -p cubecow --lib && cd /workspace/Cubelet && go mod download && go test -a ./pkg/cubecow -run Test -count=1'
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/cubecow && cargo test -p cubecow --lib && make -C /workspace/cubecow/examples/go-test vet && cd /workspace/Cubelet && go mod download && go test -a ./pkg/cubecow -run Test -count=1'
 
 .PHONY: cubemaster
 cubemaster: builder-image
@@ -527,6 +472,12 @@ cubetemplatecenter-test: builder-image
 cubetemplatecenter-docker-test:
 	$(MAKE) -C CubeTemplateCenter test-docker
 
+# Exercises mke2fs -d - (e2fsprogs >= 1.47.1 + libarchive) inside an
+# unprivileged ubuntu:26.04 container, matching CI's CubeTemplateCenter LayerStream lane.
+.PHONY: cubetemplatecenter-layerstream-test
+cubetemplatecenter-layerstream-test:
+	$(MAKE) -C CubeTemplateCenter test-layerstream
+
 # cubecow-sdk (CGO) and cubevs's generated BPF code are build prerequisites
 # for several Cubelet packages.
 .PHONY: cubelet-test
@@ -593,6 +544,11 @@ snapshotmode-test:
 .PHONY: kernelcmdline-test
 kernelcmdline-test:
 	cd pkgs/kernelcmdline && go test ./...
+
+# pkgs/globalegress is stdlib-only shared global egress policy.
+.PHONY: globalegress-test
+globalegress-test:
+	cd pkgs/globalegress && go test ./...
 
 .PHONY: redisx-test
 redisx-test:
@@ -735,6 +691,8 @@ ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
 	@$(MAKE) -C pkgs/sandboxrestart fmt
 	@printf '  %-8s %s\n' "FMT" "kernelcmdline"
 	@$(MAKE) -C pkgs/kernelcmdline fmt
+	@printf '  %-8s %s\n' "FMT" "globalegress"
+	@$(MAKE) -C pkgs/globalegress fmt
 	@printf '  %-8s %s\n' "FMT" "CubeMaster"
 	@$(MAKE) -C CubeMaster fmt
 	@printf '  %-8s %s\n' "FMT" "CubeTemplateCenter"

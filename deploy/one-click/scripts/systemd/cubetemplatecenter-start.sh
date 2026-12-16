@@ -44,7 +44,7 @@ TC_MASTER_ADDR="${CUBE_MASTER_ADDR:-${CUBE_TEMPLATE_CENTER_MASTER_ENDPOINT:-${CU
 TC_NODE_IP="${CUBE_TEMPLATE_CENTER_NODE_IP:-${CUBE_SANDBOX_NODE_IP:-}}"
 
 # S3/MinIO artifact storage. TC reuses the SAME CUBE_S3_* variables that
-# Cubelet / s3lvol / volume plugins already read, so a deployment configures S3
+# Cubelet / volume plugins already read, so a deployment configures S3
 # once and every component picks it up. When CUBE_S3_ENDPOINT is absent or
 # incomplete TC falls back to local disk storage.
 #

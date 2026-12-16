@@ -144,6 +144,8 @@ cubemastercli tpl create-from-image \
 
 **The control node and all compute nodes must be configured with the same `CUBE_CUBESTOR_META_URL` and `CUBE_CUBESTOR_META_PASSWORD`.**
 
+> Cubestor's JuiceFS client and the standalone JuiceFS backend are independent clients. If their metadata and data are kept separate, do not use the same metadata URL for `CUBE_CUBESTOR_META_URL` and `CUBE_JFS_META_URL`. Use separate metadata databases (or Redis DB indexes) and object-store buckets or prefixes.
+
 ```bash
 CUBE_CUBESTOR_META_URL="mysql://user:@(10.0.0.20:3306)/cubestor"
 CUBE_CUBESTOR_META_PASSWORD="<password>"
@@ -254,13 +256,13 @@ cubeCubestor:
     secretRevision: initial               # bump after rotating the Secret to roll cube-cubestor
 ```
 
-> If `cubeJuiceFS` and `cubeCubestor` are both enabled, keep their `metadata.url` (or Redis DB index) and host paths separate; they must not share the same JuiceFS volume.
+> Cubestor's JuiceFS client and the standalone `cubeJuiceFS` client are independent. If their metadata and data are kept separate, do not give them the same `metadata.url`: use separate metadata databases (or Redis DB indexes), object-store buckets or prefixes, and host paths. They must not share the same JuiceFS volume.
 
 ### Production notes & troubleshooting
 
 - **Local disk quota**: `cubeCubestor.localQuota` defaults to `"1024G"` and requires `/data/cubelet` to be mounted with XFS `prjquota` (skipped with a warning if absent; set `"0"` to disable).
 - **Open-file limit**: `cubestord` and the JuiceFS client in the same Pod inherit the container runtime's `RLIMIT_NOFILE`. On dense nodes set the containerd/kubelet default nofile to at least `524288`, or opening many overlays will fail with `EMFILE`.
-- **Frontend & port**: Keep the default `cubeCubestor.frontend.type: nvme` in production (`nvme-tcp` reconnects after restarts; `nbd` does not). If `cubeS3lvol` is also enabled, set `cubeCubestor.frontend.port` to a port other than `4420`.
+- **Frontend & port**: Keep the default `cubeCubestor.frontend.type: nvme` in production (`nvme-tcp` reconnects after restarts; `nbd` does not).
 - **Built-in Redis password**: Changing `cubeCubestor.metadata.password` rolls the dedicated Redis immediately; do it in a maintenance window after draining compute nodes.
 - **Format Job fails on initial install**: Fix metadata or object-store credentials, delete the failed Job, and re-run `helm upgrade`:
   ```bash

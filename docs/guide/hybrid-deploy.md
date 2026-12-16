@@ -63,7 +63,7 @@ The most important requirement for hybrid deployment is **bidirectional L3 reach
 | --- | --- | --- | --- | --- | --- |
 | Data Plane -> Control Plane | Compute Node (Cubelet / ops-agent) | K8s `cube-ops` Service | `3010/tcp` (or NodePort) | Node registration, heartbeat, ops-agent quota pull, `fs`-backend warehouse blobs | **Private network only** |
 | Data Plane -> Control Plane | Compute Node (Cubelet / CubeEgress) | K8s `cube-master` Service | `8089/tcp` (or NodePort) | Pull CubeEgress MITM root CA (`/cube/ca/*`), download template rootfs artifacts, health check | **Private network only** |
-| Data Plane -> Object Store | Compute Node (Cubelet / s3fs) | External S3 / COS / MinIO | `443/tcp` or `9000/tcp` | S3 Volume mounts, S3 warehouse presigned GET (optional JuiceFS / CubeS3lvol) | **Private network / object-store endpoint** |
+| Data Plane -> Object Store | Compute Node (Cubelet / s3fs) | External S3 / COS / MinIO | `443/tcp` or `9000/tcp` | S3 Volume mounts, S3 warehouse presigned GET (optional JuiceFS / Cubestor) | **Private network / object-store endpoint** |
 | Control Plane -> Data Plane | K8s `cube-master` Pod | Compute Node (Cubelet gRPC) | `9999/tcp` | Sandbox create/destroy/pause/resume, template distribution, snapshots | **K8s Pod/Node CIDR only** |
 | Control Plane -> Data Plane | K8s `cube-proxy` Pod | Compute Node (CubeVS port mappings) | `20000-29999/tcp` | Forward sandbox HTTP / HTTPS / WebSocket / gRPC traffic | **K8s Pod/Node CIDR only** |
 | Control Plane -> Data Plane | K8s `cube-ops` Pod | Compute Node (`ops-agent`) | `8890/tcp` | Real-time quota config push (falls back to 300s pull reconcile if blocked) | **K8s Pod/Node CIDR only** |
@@ -1048,7 +1048,7 @@ Before starting, check the target release notes and pick the matching upgrade pa
 | New control plane is **incompatible** with old compute nodes, and a **maintenance window is acceptable** | **[Option C: Maintenance-Window In-Place Upgrade](#option-c-maintenance-window-upgrade)** | Downtime during window | Minutes |
 
 ::: warning Why you should not re-run `install-compute.sh` directly on live compute nodes
-Although `install-compute.sh --mode=upgrade` preserves your configuration and hot-upgrades `CubeS3lvol`, it still stops and restarts `cubelet`, `cube-egress`, `cube-egress-net`, and `juicefs`:
+Although `install-compute.sh --mode=upgrade` preserves your configuration, it still stops and restarts `cubelet`, `cube-egress`, `cube-egress-net`, and `juicefs`:
 - During restart, the node cannot handle create, pause, resume, or destroy requests;
 - Restarting `cube-egress` and tearing down TPROXY rules interrupts active L7 outbound connections;
 - If JuiceFS is enabled, restarting the mount container interrupts I/O for JFS-backed sandboxes on that node.
@@ -1237,7 +1237,6 @@ Core idea: **Deploy a second (green) control plane in a new Namespace inside the
    - Stop and clean up old CubeSandbox runtime state and the preserved toolbox directory on the host (**keep the `/data/cubelet` XFS mount, Docker, and host kernel intact**):
      ```bash
      sudo systemctl stop cube-sandbox-compute.target
-     sudo systemctl stop cube-sandbox-s3lvol.service || true
      # uninstall.sh requires interactive confirmation (no --yes flag yet).
      # Any "Operation not permitted" on /data/cube-shim/snapshot or "LEFTOVER data /data/cube-shim"
      # warning is expected and does not block rejoining the green cluster.
@@ -1290,14 +1289,14 @@ When to use: **New and old versions are incompatible, the cluster is small (e.g.
 #### Procedure
 
 1. Isolate all compute nodes (`cubeopscli node isolate ...`), wait at least 60 seconds, and drain or destroy all running sandboxes;
-2. Stop compute services on all hosts: `sudo systemctl stop cube-sandbox-compute.target` (and `sudo systemctl stop cube-sandbox-s3lvol.service` if enabled, only after all sandboxes are gone);
+2. Stop compute services on all hosts: `sudo systemctl stop cube-sandbox-compute.target` (only after all sandboxes are gone);
 3. Run `helm upgrade cube <new-chart-dir> -n cube-system -f ~/cube-deploy/hybrid-control-plane-values.yaml --wait --timeout 30m` on K8s and wait until all control-plane Pods are Ready;
 4. Run `sudo ./install-compute.sh --mode=upgrade --yes` and `sudo ./smoke.sh` on all compute nodes;
 5. Verify all nodes are healthy in `cubeopscli node list`, run `tpl redo` as needed, and run `cubeopscli node unisolate ...` to resume traffic.
 
 ### 7.5 Common Upgrade Pitfalls
 
-1. **Do not overwrite your config with `cp env.example .env`**: Default values for presence-based toggles in the new template (such as `CUBE_PVM_ENABLE=0`, `ONE_CLICK_ENABLE_S3LVOL=0`, or `ONE_CLICK_ENABLE_JFS=0`) are treated as explicit intent and overwrite existing runtime settings. Put only the keys you want to change into `.env` and let `--mode=upgrade` preserve the rest.
+1. **Do not overwrite your config with `cp env.example .env`**: Default values for presence-based toggles in the new template (such as `CUBE_PVM_ENABLE=0` or `ONE_CLICK_ENABLE_JFS=0`) are treated as explicit intent and overwrite existing runtime settings. Put only the keys you want to change into `.env` and let `--mode=upgrade` preserve the rest.
 2. **Nodes where observability Collector was added separately**: Add `ONE_CLICK_ENABLE_OBSERVABILITY=1` and your metrics/logs endpoints to `.env` before upgrading, or the installer will see the default `0` and uninstall `cube-sandbox-otelcol.service`.
 3. **Do not rely on command-line env vars alone for PVM nodes**: Persist `CUBE_PVM_ENABLE=1` in `.env` (or keep it in `.one-click.env`) so it is not overridden by `.env` defaults.
 4. **Run `tpl redo` before `node unisolate`**: Unisolating a node without pre-warmed templates can cause scheduling misses under `template_locality` or first-create timeouts.

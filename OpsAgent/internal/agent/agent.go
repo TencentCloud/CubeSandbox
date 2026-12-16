@@ -44,8 +44,14 @@ func (a *Agent) Run(ctx context.Context) error {
 		for pattern, h := range d.Routes() {
 			mux.HandleFunc(pattern, h)
 		}
-		go func(d tasks.TaskDomain) {
-			ticker := time.NewTicker(a.cfg.ReconcileInterval)
+		interval := a.cfg.ReconcileInterval
+		if p, ok := d.(tasks.ReconcileIntervalProvider); ok {
+			if custom := p.ReconcileInterval(); custom > 0 {
+				interval = custom
+			}
+		}
+		go func(d tasks.TaskDomain, interval time.Duration) {
+			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			d.Reconcile(ctx) // reconcile once promptly at startup
 			for {
@@ -56,7 +62,7 @@ func (a *Agent) Run(ctx context.Context) error {
 					d.Reconcile(ctx)
 				}
 			}
-		}(d)
+		}(d, interval)
 	}
 
 	srv := &http.Server{

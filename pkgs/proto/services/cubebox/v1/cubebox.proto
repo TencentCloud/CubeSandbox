@@ -614,7 +614,7 @@ message RunCubeSandboxRequest {
 
   // Egress network policy for the sandbox template/runtime.
   optional CubeNetworkConfig cube_network_config = 16;
-  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
+  // CoW backend from Master (xfs｜jfs｜cubestor). Empty means xfs.
   // Used when Create restores from a snapshot / pause-snap.
   string backend = 17;
 
@@ -841,8 +841,9 @@ message UpdateCubeSandboxResponse {
   // Same shape as DestroyCubeSandboxResponse.ext_info. Pause returns volume
   // ref-count events after in-process keep_tombstone cleanup.
   map<string, bytes> ext_info = 3;
-  // S3 Pause: cubecow_export_snapshot uuids JSON (rootfs/memory/metadata).
-  // Filled before this RPC returns. Empty on xfs.
+  // Remote package locators JSON (rootfs/memory/metadata) reported by
+  // backends that publish asynchronously. Filled before this RPC returns.
+  // Empty on xfs.
   string remote_uuids = 4;
 }
 
@@ -899,7 +900,7 @@ message AppSnapshotRequest {
 
   // Custom snapshot directory path. If empty, uses default path.
   string snapshot_dir = 2;
-  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
+  // CoW backend from Master (xfs｜jfs｜cubestor). Empty means xfs.
   string backend = 3;
 }
 
@@ -935,8 +936,9 @@ message AppSnapshotResponse {
   string envd_version = 14;
   // cube-shim (and sibling cube-runtime) version bound when this snapshot was created.
   string shim_version = 15;
-  // S3: cubecow_export_snapshot uuids JSON (rootfs/memory/metadata).
-  // Filled before this RPC returns. Empty on xfs.
+  // Remote package locators JSON (rootfs/memory/metadata) reported by
+  // backends that publish asynchronously. Filled before this RPC returns.
+  // Empty on xfs.
   string remote_uuids = 16;
 }
 
@@ -949,7 +951,7 @@ message CommitSandboxRequest {
   string templateID = 3;
   // Custom snapshot directory path. If empty, uses default path.
   string snapshot_dir = 4;
-  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
+  // CoW backend from Master (xfs｜jfs｜cubestor). Empty means xfs.
   string backend = 5;
   // Snapshot artifact mode: "full" or "fs-only". Empty means full.
   string snapshot_mode = 6;
@@ -990,8 +992,9 @@ message CommitSandboxResponse {
   string envd_version = 16;
   // cube-shim (and sibling cube-runtime) version bound when this snapshot was created.
   string shim_version = 17;
-  // S3: cubecow_export_snapshot uuids JSON (rootfs/memory/metadata).
-  // Filled before this RPC returns. Empty on xfs.
+  // Remote package locators JSON (rootfs/memory/metadata) reported by
+  // backends that publish asynchronously. Filled before this RPC returns.
+  // Empty on xfs.
   string remote_uuids = 18;
   // Canonical mode this commit actually produced: "full" or "fs-only".
   string snapshot_mode = 19;
@@ -1021,7 +1024,7 @@ message RollbackSandboxRequest {
   uint32 new_gen = 7;
   // Minimum rootfs size after deriving the new generation.
   uint64 desired_size = 8;
-  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means: use catalog, else xfs.
+  // CoW backend from Master (xfs｜jfs｜cubestor). Empty means: use catalog, else xfs.
   string backend = 9;
 }
 
@@ -1074,7 +1077,7 @@ message CleanupTemplateRequest {
   // cubelet derives objects from local catalog; legacy masters may still
   // populate this for backward compatibility but new masters MUST send empty.
   repeated CowObjectRef objects = 4;
-  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
+  // CoW backend from Master (xfs｜jfs｜cubestor). Empty means xfs.
   string backend = 5;
 }
 
@@ -1099,7 +1102,7 @@ message ListSandboxSnapshotsRequest {
   repeated CowObjectRef objects = 3;
   // Snapshot metadata directory that must remain restorable.
   string meta_dir = 4;
-  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
+  // CoW backend from Master (xfs｜jfs｜cubestor). Empty means xfs.
   string backend = 5;
 }
 
@@ -1177,7 +1180,7 @@ message LocalSnapshotInfo {
   // Catalog entry kind: "template" (AppSnapshot) or "runtime_snapshot"
   // (CommitSandbox). Empty for pre-v4 legacy entries.
   string kind = 14;
-  // CoW backend that produced this snapshot (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
+  // CoW backend that produced this snapshot (xfs｜jfs｜cubestor). Empty means xfs.
   string backend = 15;
 }
 
@@ -1211,7 +1214,7 @@ message GetLocalSnapshotResponse {
 message GetStorageMetricsRequest {
   // requestID reqID
   string requestID = 1;
-  // CoW backend to read metrics from (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
+  // CoW backend to read metrics from (xfs｜jfs｜cubestor). Empty means xfs.
   string backend = 2;
 }
 

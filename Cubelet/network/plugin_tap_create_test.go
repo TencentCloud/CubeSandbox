@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +23,7 @@ import (
 	networkstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/network"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakeNetworkRuntime struct {
@@ -364,58 +367,6 @@ func TestGetTapFileForShimGetsFreshRuntimeFDForEveryRequest(t *testing.T) {
 	}
 }
 
-func TestTapCreateWithNetworkRuntimeAddsDNSAllowOutCIDRsForDomainAllow(t *testing.T) {
-	fakeClient := &fakeNetworkRuntime{}
-	block := false
-	l := &local{
-		Config: &Config{
-			MVMMacAddr:  "20:90:6f:fc:fc:fc",
-			MvmMtu:      1500,
-			MvmGwDestIP: "169.254.68.5",
-			MVMInnerIP:  "169.254.68.6",
-			MvmMask:     30,
-		},
-
-		networkRuntime: fakeClient,
-	}
-
-	req := &cubebox.RunCubeSandboxRequest{
-		RequestID: "req-dns",
-		Containers: []*cubebox.ContainerConfig{
-			{
-				Name:      "app",
-				DnsConfig: &cubebox.DNSConfig{Servers: []string{"1.1.1.1", "8.8.8.8"}},
-			},
-		},
-		CubeNetworkConfig: &cubebox.CubeNetworkConfig{
-			AllowInternetAccess: &block,
-			AllowOut:            []string{"172.67.0.0/16", "api.example.com"},
-		},
-		InstanceType: cubebox.InstanceType_cubebox.String(),
-	}
-	opts := &workflow.CreateContext{
-		BaseWorkflowInfo: workflow.BaseWorkflowInfo{
-			SandboxID: "sandbox-dns",
-		},
-		ReqInfo: req,
-	}
-
-	err := l.Create(context.Background(), opts)
-	if err != nil {
-		t.Fatalf("Create returned error: %v", err)
-	}
-	if fakeClient.getTapFileCalls != 0 {
-		t.Fatalf("Create called GetTapFile %d times, want lazy shim fd handoff", fakeClient.getTapFileCalls)
-	}
-	if fakeClient.lastEnsureRequest == nil || fakeClient.lastEnsureRequest.CubeNetworkConfig == nil {
-		t.Fatal("EnsureNetwork request missing CubeNetworkConfig")
-	}
-	wantAllowOut := []string{"172.67.0.0/16", "api.example.com", "1.1.1.1:53:udp", "1.1.1.1:53:tcp", "8.8.8.8:53:udp", "8.8.8.8:53:tcp"}
-	if strings.Join(fakeClient.lastEnsureRequest.CubeNetworkConfig.AllowOut, ",") != strings.Join(wantAllowOut, ",") {
-		t.Fatalf("AllowOut=%v, want %v", fakeClient.lastEnsureRequest.CubeNetworkConfig.AllowOut, wantAllowOut)
-	}
-}
-
 func TestTapCreateWithNetworkRuntimeForwardsQosToShim(t *testing.T) {
 	fakeClient := &fakeNetworkRuntime{}
 	l := &local{
@@ -715,241 +666,108 @@ func TestNetworkRuntimeConfigFromPluginConfigAllowsCubeEgressDisable(t *testing.
 	}
 }
 
-func TestShouldAppendDNSAllowOut(t *testing.T) {
-	block := false
-	allow := true
-	host := "api.example.com:443"
-	sni := "*.example.com"
-	catchAll := "*"
-
-	tests := []struct {
-		name string
-		cfg  *networkruntime.CubeNetworkConfig
-		want bool
-	}{
-		{
-			name: "nil config",
-			want: false,
-		},
-		{
-			name: "allow_out domain with disabled internet access",
-			cfg: &networkruntime.CubeNetworkConfig{
-				AllowInternetAccess: &block,
-				AllowOut:            []string{"172.67.0.0/16", "api.example.com"},
-			},
-			want: true,
-		},
-		{
-			name: "allow_out domain with open internet access",
-			cfg: &networkruntime.CubeNetworkConfig{
-				AllowInternetAccess: &allow,
-				AllowOut:            []string{"api.example.com"},
-			},
-			want: true,
-		},
-		{
-			name: "allow_out domain with default internet access",
-			cfg: &networkruntime.CubeNetworkConfig{
-				AllowOut: []string{"api.example.com"},
-			},
-			want: true,
-		},
-		{
-			name: "l7 host domain with disabled internet access",
-			cfg: &networkruntime.CubeNetworkConfig{
-				AllowInternetAccess: &block,
-				Rules: []*networkruntime.EgressRule{
-					{Match: &networkruntime.EgressRuleMatch{Host: &host}},
-				},
-			},
-			want: true,
-		},
-		{
-			name: "l7 sni wildcard domain with disabled internet access",
-			cfg: &networkruntime.CubeNetworkConfig{
-				AllowInternetAccess: &block,
-				Rules: []*networkruntime.EgressRule{
-					{Match: &networkruntime.EgressRuleMatch{SNI: &sni}},
-				},
-			},
-			want: true,
-		},
-		{
-			name: "l7 host domain with default internet access",
-			cfg: &networkruntime.CubeNetworkConfig{
-				Rules: []*networkruntime.EgressRule{
-					{Match: &networkruntime.EgressRuleMatch{Host: &host}},
-				},
-			},
-			want: true,
-		},
-		{
-			name: "l7 catch-all host",
-			cfg: &networkruntime.CubeNetworkConfig{
-				AllowInternetAccess: &block,
-				Rules: []*networkruntime.EgressRule{
-					{Match: &networkruntime.EgressRuleMatch{Host: &catchAll}},
-				},
-			},
-			want: true,
-		},
-		{
-			name: "disabled internet access without domain target",
-			cfg: &networkruntime.CubeNetworkConfig{
-				AllowInternetAccess: &block,
-				AllowOut:            []string{"172.67.0.0/16"},
-			},
-			want: false,
-		},
-		{
-			name: "default internet access without domain target",
-			cfg: &networkruntime.CubeNetworkConfig{
-				AllowOut: []string{"172.67.0.0/16"},
-			},
-			want: false,
-		},
-		{
-			name: "open internet without domain target",
-			cfg: &networkruntime.CubeNetworkConfig{
-				AllowInternetAccess: &allow,
-			},
-			want: false,
-		},
+func TestExplicitDNSPreservesIndependentCredentialBindings(t *testing.T) {
+	binding := &cubebox.AgentCredential{
+		Name: "API_KEY", Placeholder: "cube_ph_" + strings.Repeat("a", 64),
+		AllowedHosts: []string{"api.example.com"}, Secret: "fixture", Header: true,
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := shouldAppendDNSAllowOut(tt.cfg); got != tt.want {
-				t.Fatalf("shouldAppendDNSAllowOut()=%v, want %v", got, tt.want)
-			}
-		})
+	want := proto.CloneOf(binding)
+	mapped := mapRunRequestCubeNetworkConfig(&cubebox.CubeNetworkConfig{
+		Credentials: []*cubebox.AgentCredential{binding},
+	})
+	binding.Secret = "caller-change"
+	merged, _ := mergeDNSAllowOutCIDRs(context.Background(), mapped, []string{"192.0.2.53"})
+	if !slices.Equal(merged.AllowOut, []string{"192.0.2.53:53:udp", "192.0.2.53:53:tcp"}) {
+		t.Fatalf("unexpected resolver grants: %v", merged.AllowOut)
+	}
+	if len(mapped.Credentials) != 1 || len(merged.Credentials) != 1 {
+		t.Fatal("lost credential while mapping the request or adding DNS")
+	}
+	mapped.Credentials[0].AllowedHosts[0] = "changed.example.com"
+	if !proto.Equal(merged.Credentials[0], want) {
+		t.Fatal("DNS policy lost or shared a credential binding")
 	}
 }
 
-func TestMergeDNSAllowOutCIDRsForAllowOutDomain(t *testing.T) {
-	block := false
-	cfg := &networkruntime.CubeNetworkConfig{
-		AllowInternetAccess: &block,
-		AllowOut:            []string{"172.67.0.0/16", "api.example.com"},
-	}
-
-	got, dnsCIDRs := mergeDNSAllowOutCIDRs(context.Background(), cfg, []string{"1.1.1.1", "2001:4860:4860::8888", "1.1.1.1"})
-	if got == nil {
-		t.Fatal("mergeDNSAllowOutCIDRs returned nil config")
-	}
-	if len(dnsCIDRs) != 2 {
-		t.Fatalf("dnsCIDRs=%v, want duplicate-preserving IPv4 cidrs for logging", dnsCIDRs)
-	}
-	wantAllowOut := []string{"172.67.0.0/16", "api.example.com", "1.1.1.1:53:udp", "1.1.1.1:53:tcp"}
-	if strings.Join(got.AllowOut, ",") != strings.Join(wantAllowOut, ",") {
-		t.Fatalf("AllowOut=%v, want %v", got.AllowOut, wantAllowOut)
-	}
-}
-
-func TestMergeDNSAllowOutCIDRsSkipsWithoutDomainAllow(t *testing.T) {
-	block := false
-	cfg := &networkruntime.CubeNetworkConfig{
-		AllowInternetAccess: &block,
-		DenyOut:             []string{"0.0.0.0/0"},
-	}
-
-	got, dnsCIDRs := mergeDNSAllowOutCIDRs(context.Background(), cfg, []string{"1.1.1.1"})
-	if got != cfg {
-		t.Fatal("expected original config to be reused when no domain is allowed")
-	}
-	if len(dnsCIDRs) != 0 {
-		t.Fatalf("dnsCIDRs=%v, want empty", dnsCIDRs)
-	}
-	if len(got.AllowOut) != 0 {
-		t.Fatalf("AllowOut=%v, want empty", got.AllowOut)
-	}
-}
-
-func TestMergeDNSAllowOutCIDRsForL7DomainRule(t *testing.T) {
-	block := false
-	host := "api.example.com:443"
-	cfg := &networkruntime.CubeNetworkConfig{
+func TestTapCreateDNSAllowOutUsesOnlyExplicitServers(t *testing.T) {
+	block, allow := false, true
+	host, wildcard, sni := "api.example.com", "*.example.org", "*.example.com"
+	domain := &cubebox.CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: []string{"api.example.com:443:tcp"}}
+	deny := &cubebox.CubeNetworkConfig{AllowInternetAccess: &allow, DenyOut: []string{"0.0.0.0/0"}}
+	l7 := &cubebox.CubeNetworkConfig{
 		AllowInternetAccess: &block,
 		AllowOut:            []string{"172.67.0.0/16"},
-		Rules: []*networkruntime.EgressRule{
-			{Match: &networkruntime.EgressRuleMatch{Host: &host}},
+		Rules: []*cubebox.EgressRule{
+			{Name: "api", Match: &cubebox.EgressRuleMatch{Host: &host}, Action: &cubebox.EgressRuleAction{Allow: true}},
+			{Match: &cubebox.EgressRuleMatch{Host: &wildcard}},
+			{Match: &cubebox.EgressRuleMatch{Sni: &sni}},
 		},
 	}
-
-	got, dnsCIDRs := mergeDNSAllowOutCIDRs(context.Background(), cfg, []string{"8.8.8.8"})
-	if got == nil {
-		t.Fatal("mergeDNSAllowOutCIDRs returned nil config")
-	}
-	if len(dnsCIDRs) != 1 || dnsCIDRs[0] != "8.8.8.8/32" {
-		t.Fatalf("dnsCIDRs=%v, want [8.8.8.8/32]", dnsCIDRs)
-	}
-	wantAllowOut := []string{"172.67.0.0/16", "8.8.8.8:53:udp", "8.8.8.8:53:tcp"}
-	if strings.Join(got.AllowOut, ",") != strings.Join(wantAllowOut, ",") {
-		t.Fatalf("AllowOut=%v, want %v", got.AllowOut, wantAllowOut)
-	}
-}
-
-func TestMergeDNSAllowOutCIDRsForL7WildcardRules(t *testing.T) {
-	block := false
-	host := "*.moonshot.cn"
-	sni := "*.example.com"
-	cfg := &networkruntime.CubeNetworkConfig{
-		AllowInternetAccess: &block,
-		Rules: []*networkruntime.EgressRule{
-			{Match: &networkruntime.EgressRuleMatch{Host: &host}},
-			{Match: &networkruntime.EgressRuleMatch{SNI: &sni}},
+	explicit := &cubebox.DNSConfig{Servers: []string{" 119.29.29.29 ", "119.29.29.29", "2001:db8::1"}}
+	wantIPv4 := []string{"119.29.29.29"}
+	for _, tt := range []struct {
+		name    string
+		cfg     *cubebox.CubeNetworkConfig
+		dns     *cubebox.DNSConfig
+		wantDNS []string
+	}{
+		{"no policy or DNS", nil, nil, nil},
+		{"deny with defaults", deny, nil, nil},
+		{"domain with defaults", domain, nil, nil},
+		{"L7 with defaults", l7, nil, nil},
+		{"search only", domain, &cubebox.DNSConfig{Searches: []string{"example.com"}}, nil},
+		{"options and blank server", l7, &cubebox.DNSConfig{Servers: []string{" "}, Options: []string{"ndots:2"}}, nil},
+		{"IPv6 only", domain, &cubebox.DNSConfig{Servers: []string{"2001:db8::1"}}, nil},
+		{"explicit default without policy", nil, explicit, wantIPv4},
+		{"explicit with blocked internet", &cubebox.CubeNetworkConfig{AllowInternetAccess: &block}, explicit, wantIPv4},
+		{"explicit with deny-all", deny, explicit, wantIPv4},
+		{"explicit with IP only", &cubebox.CubeNetworkConfig{AllowOut: []string{"203.0.113.10:993:tcp"}}, explicit, wantIPv4},
+		{"explicit with port-scoped domain", domain, explicit, wantIPv4},
+		{"explicit with L7 and wildcards", l7, explicit, wantIPv4},
+		{
+			"multiple resolvers with CIDR and domain",
+			&cubebox.CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: []string{"172.67.0.0/16", "api.example.com"}},
+			&cubebox.DNSConfig{Servers: []string{"1.1.1.1", "8.8.8.8"}},
+			[]string{"1.1.1.1", "8.8.8.8"},
 		},
-	}
-
-	got, dnsCIDRs := mergeDNSAllowOutCIDRs(context.Background(), cfg, []string{"119.29.29.29"})
-	if got == nil {
-		t.Fatal("mergeDNSAllowOutCIDRs returned nil config")
-	}
-	if len(dnsCIDRs) != 1 || dnsCIDRs[0] != "119.29.29.29/32" {
-		t.Fatalf("dnsCIDRs=%v, want [119.29.29.29/32]", dnsCIDRs)
-	}
-	wantAllowOut := []string{"119.29.29.29:53:udp", "119.29.29.29:53:tcp"}
-	if strings.Join(got.AllowOut, ",") != strings.Join(wantAllowOut, ",") {
-		t.Fatalf("AllowOut=%v, want %v", got.AllowOut, wantAllowOut)
-	}
-}
-
-// TestMergeDNSAllowOutCIDRsForPortScopedDomain: a port-scoped domain entry
-// needs DNS learning too, so the resolver is folded in for it.
-func TestMergeDNSAllowOutCIDRsForPortScopedDomain(t *testing.T) {
-	block := false
-	cfg := &networkruntime.CubeNetworkConfig{
-		AllowInternetAccess: &block,
-		AllowOut:            []string{"imap.example.com:993:tcp"},
-	}
-	got, dnsCIDRs := mergeDNSAllowOutCIDRs(context.Background(), cfg, []string{"8.8.8.8"})
-	if len(dnsCIDRs) != 1 || dnsCIDRs[0] != "8.8.8.8/32" {
-		t.Fatalf("dnsCIDRs=%v, want [8.8.8.8/32]", dnsCIDRs)
-	}
-	wantAllowOut := []string{"imap.example.com:993:tcp", "8.8.8.8:53:udp", "8.8.8.8:53:tcp"}
-	if strings.Join(got.AllowOut, ",") != strings.Join(wantAllowOut, ",") {
-		t.Fatalf("AllowOut=%v, want %v", got.AllowOut, wantAllowOut)
-	}
-
-	ipOnly := &networkruntime.CubeNetworkConfig{
-		AllowInternetAccess: &block,
-		AllowOut:            []string{"203.0.113.10:993:tcp"},
-	}
-	if _, dnsCIDRs := mergeDNSAllowOutCIDRs(context.Background(), ipOnly, []string{"8.8.8.8"}); len(dnsCIDRs) != 0 {
-		t.Fatalf("an IP port rule needs no resolver, got %v", dnsCIDRs)
-	}
-}
-
-func TestMergeDNSAllowOutCIDRsSkipsOpenInternetContext(t *testing.T) {
-	allow := true
-	cfg := &networkruntime.CubeNetworkConfig{AllowInternetAccess: &allow}
-
-	got, dnsCIDRs := mergeDNSAllowOutCIDRs(context.Background(), cfg, []string{"1.1.1.1"})
-	if got != cfg {
-		t.Fatal("expected original config to be reused for open internet access")
-	}
-	if len(dnsCIDRs) != 0 {
-		t.Fatalf("dnsCIDRs=%v, want empty", dnsCIDRs)
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			want := mapRunRequestCubeNetworkConfig(tt.cfg)
+			var wantCIDRs []string
+			for _, ip := range tt.wantDNS {
+				if want == nil {
+					want = &networkruntime.CubeNetworkConfig{}
+				}
+				want.AllowOut = append(want.AllowOut, ip+":53:udp", ip+":53:tcp")
+				wantCIDRs = append(wantCIDRs, ip+"/32")
+			}
+			client := &fakeNetworkRuntime{}
+			l := &local{Config: &Config{}, networkRuntime: client}
+			req := &cubebox.RunCubeSandboxRequest{
+				Containers:        []*cubebox.ContainerConfig{{}, {DnsConfig: tt.dns}},
+				CubeNetworkConfig: proto.CloneOf(tt.cfg),
+			}
+			err := l.Create(context.Background(), &workflow.CreateContext{
+				BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "sandbox-dns"},
+				ReqInfo:          req,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(req.CubeNetworkConfig, tt.cfg) {
+				t.Fatalf("Create modified the caller's policy: got %v, want %v", req.CubeNetworkConfig, tt.cfg)
+			}
+			if client.getTapFileCalls != 0 {
+				t.Fatalf("Create called GetTapFile %d times, want lazy shim fd handoff", client.getTapFileCalls)
+			}
+			got := client.lastEnsureRequest
+			if got == nil {
+				t.Fatal("missing EnsureNetwork request")
+			}
+			if !reflect.DeepEqual(got.CubeNetworkConfig, want) || !slices.Equal(got.DNSAllowOutCIDRs, wantCIDRs) {
+				t.Fatalf("policy=%+v DNS=%v, want policy=%+v DNS=%v", got.CubeNetworkConfig, got.DNSAllowOutCIDRs, want, wantCIDRs)
+			}
+		})
 	}
 }
 

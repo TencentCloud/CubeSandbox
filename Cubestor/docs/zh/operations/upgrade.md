@@ -1,6 +1,6 @@
 # 版本升级
 
-成对替换二进制；停机期间 NVMe 可自动重连，NBD 不能。
+成对替换二进制；停机期间 NVMe 可自动重连，ublk 可通过 `USER_RECOVERY` 自动接管，NBD 不能。
 
 ## 替换二进制
 
@@ -12,14 +12,15 @@
 
 ## 停机期间的设备 I/O
 
-守护进程短暂停机再起来时，前端行为不一样：
+守护进程短暂停机再起来时，三个前端的行为不一样：
 
 | 前端 | 停机期间 | 起来之后 |
 | --- | --- | --- |
+| ublk | 关闭 `/dev/ublkcN` 后 `/dev/ublkbN` 切入 `QUIESCED`（`UBLK_F_USER_RECOVERY_REISSUE`）；挂载保持不变，在途和新 I/O 挂起等待而非报错 | 用同一 `--listen` 地址启动新 `cubestord` 后，自动并行恢复全部 `QUIESCED` 设备；无需重新 `attach` 或重新挂载 |
 | NVMe | 内核侧连接可按 `reconnect_delay` / `ctrl_loss_tmo` / `keep_alive_tmo` 等待并重连 | 在超时窗口内，命名空间上的 I/O 可以自动恢复，一般不用再 `attach` |
 | NBD | 与守护进程的那条连接断了就断了 | **不会**自动恢复。需要先 `detach`（或确认设备已松开），再 `attach` |
 
-因此滚动替换时，NVMe 挂载更省事；NBD 挂载要把重新挂载算进操作步骤。
+因此滚动替换时，ublk 和 NVMe 挂载更省事；NBD 挂载要把重新挂载算进操作步骤。如果 ublk 守护进程停机后不打算重启，可用 `cubestorcli detach` 离线逃生通道清理 `QUIESCED` 设备。
 
 ## 卷格式兼容性
 

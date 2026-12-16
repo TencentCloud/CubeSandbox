@@ -72,8 +72,9 @@ Cube Node StatefulSets (one per compute node):
 {{- if .Values.cubeNode.hostNetworkChangeAck }}
   NOTE: Remove cubeNode.hostNetworkChangeAck after migrating from the legacy DaemonSets.
 {{- end }}
-{{- if .Values.cubeNode.dns.sandbox.followNodeDns }}
+{{- if eq (include "cube.followNodeDns" .) "true" }}
   Sandbox guest DNS: follow node / cluster DNS (nameservers + search + options)
+  Verify CubeOps and guest resolvers match; add missing DNS allow_out entries manually.
 {{- else if .Values.cubeNode.dns.sandbox.nameservers }}
   Sandbox guest DNS: explicit nameservers (follow-node search/options not applied)
 {{- end }}
@@ -111,13 +112,6 @@ Status:
 {{- else }}
   Cubestor: control-plane metadata Redis and volume format enabled (no per-node cubestord because cubeNode is off). For compute nodes outside this cluster, expose Redis via cubeCubestor.metadata.redis.service.type or configure external metadata.url and a reachable storage.bucket.
 {{- end }}
-{{- end }}
-{{- if .Values.cubeS3lvol.enabled }}
-
-WARNING (DEPRECATED):
-  cubeS3lvol (backend=s3) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0.
-  For cross-node snapshots and pause/resume, migrate to JuiceFS (cubeJuiceFS.enabled=true, backend=jfs) or Cubestor (cubeCubestor.enabled=true, backend=cubestor).
-  (S3 Volume plugins, S3-backed template artifacts, and CubeOps S3 warehouse are unaffected.)
 {{- end }}
 {{- if .Values.bootstrap.pvmHostKernel.enabled }}
 

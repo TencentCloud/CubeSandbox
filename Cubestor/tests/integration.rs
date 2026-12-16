@@ -1063,11 +1063,11 @@ fn test_priority_type_reclaim_and_prepare() {
 
     let (rc, _, err) = create("source", &["--type", "snapshot"]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.local.join("source")).priority, 1);
+    assert_eq!(image_header(&env.local.join("source")).priority, 10);
     assert_eq!(image_header(&env.shared.join("source")).priority, 0);
     let (rc, _, err) = sync("source");
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.shared.join("source")).priority, 1);
+    assert_eq!(image_header(&env.shared.join("source")).priority, 10);
 
     let (rc, _, err) = run_cli(&[
         "clone",
@@ -1081,11 +1081,11 @@ fn test_priority_type_reclaim_and_prepare() {
         "clonevol",
     ]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.local.join("clonevol")).priority, 3);
-    assert_eq!(image_header(&env.shared.join("clonevol")).priority, 1);
+    assert_eq!(image_header(&env.local.join("clonevol")).priority, 30);
+    assert_eq!(image_header(&env.shared.join("clonevol")).priority, 10);
     let (rc, _, err) = sync("clonevol");
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.shared.join("clonevol")).priority, 3);
+    assert_eq!(image_header(&env.shared.join("clonevol")).priority, 30);
 
     let raw = env.root.join("raw.img");
     fs::write(&raw, vec![7u8; 4096]).unwrap();
@@ -1103,8 +1103,8 @@ fn test_priority_type_reclaim_and_prepare() {
         "checkpoint",
     ]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.local.join("imported")).priority, 2);
-    assert_eq!(image_header(&env.shared.join("imported")).priority, 2);
+    assert_eq!(image_header(&env.local.join("imported")).priority, 20);
+    assert_eq!(image_header(&env.shared.join("imported")).priority, 20);
     fs::remove_file(env.local.join("imported")).unwrap();
     let (rc, _, err) = run_cli(&[
         "prepare",
@@ -1116,7 +1116,7 @@ fn test_priority_type_reclaim_and_prepare() {
         "imported",
     ]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.local.join("imported")).priority, 2);
+    assert_eq!(image_header(&env.local.join("imported")).priority, 20);
 
     let (rc, _, err) = create("badvol", &["--priority", "1", "--type", "template"]);
     assert_ne!(rc, 0);
@@ -1193,7 +1193,7 @@ fn test_priority_type_reclaim_and_prepare() {
         "source",
     ]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&env.local.join("source")).priority, 1);
+    assert_eq!(image_header(&env.local.join("source")).priority, 10);
 }
 
 #[test]
@@ -1346,7 +1346,7 @@ fn test_local_backend_priority_and_reclaim_rejected() {
         "--config", cfg, "create", "--name", "filevol", "--size", "4096", "--type", "template",
     ]);
     assert_eq!(rc, 0, "{err}");
-    assert_eq!(image_header(&dir.join("filevol")).priority, 3);
+    assert_eq!(image_header(&dir.join("filevol")).priority, 30);
     let (rc, _, err) = run_cli(&[
         "--config",
         cfg,
@@ -4853,7 +4853,7 @@ fn test_detach_routes_nvme_device_without_frontend() {
     let (rc, _, err) = run_cli(&["detach", "--device", "/dev/sda"]);
     assert_ne!(rc, 0);
     assert!(
-        err.contains("detach device must be /dev/nbdN or /dev/nvmeXnY"),
+        err.contains("detach device must be /dev/nbdN, /dev/nvmeXnY, or /dev/ublkbN"),
         "{err}"
     );
 
@@ -4865,11 +4865,556 @@ fn test_detach_routes_nvme_device_without_frontend() {
         "127.0.0.1:1",
     ]);
     assert_ne!(rc, 0);
-    assert!(err.contains("--listen is an nbd detach option"), "{err}");
+    assert!(
+        err.contains("--listen is not an nvme detach option"),
+        "{err}"
+    );
 
     let (rc, _, err) = run_cli(&["detach", "--device", "/dev/nvme0n1", "--export", "vol"]);
     assert_ne!(rc, 0);
     assert!(err.contains("--export is an nbd detach option"), "{err}");
+
+    let (rc, _, err) = run_cli(&["detach", "--device", "/dev/ublkb999", "--export", "vol"]);
+    assert_ne!(rc, 0);
+    assert!(err.contains("--export is an nbd detach option"), "{err}");
+}
+
+#[test]
+fn test_detach_listen_does_not_probe_non_ublk_endpoint() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let accepted_bg = Arc::clone(&accepted);
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if listener.accept().is_ok() {
+                accepted_bg.store(true, Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    // Under the default (nvme) frontend, passing `--listen` for a non-ublk TCP
+    // endpoint must NOT blindly connect and send ublk `"LIST\n"` to that port.
+    let (rc, _, err) = run_cli(&["detach", "--listen", &addr, "--all"]);
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        !accepted.load(Ordering::Acquire),
+        "detach --listen blindly connected to non-ublk endpoint {addr}"
+    );
+}
+
+static UBLK_CLI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn can_run_ublk_cli_test() -> bool {
+    // SAFETY: `geteuid` has no preconditions.
+    let is_root = unsafe { libc::geteuid() == 0 };
+    is_root && cubestor::frontend::ublk::ctrl::UblkControl::open().is_ok()
+}
+
+fn free_loopback_addr() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+fn wait_ublk_rpc_ready(listen: &str, child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if cubestor::frontend::ublk::rpc_list(listen).is_ok() {
+            return;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("ublk cubestord exited prematurely with {status}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("ublk cubestord did not become ready on {listen}");
+}
+
+fn stop_child_sigterm(child: &mut Child) {
+    // SAFETY: valid child PID from `Command::spawn`.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct UblkCliCleanup {
+    listen: String,
+    child: Option<Child>,
+    dev_ids: Vec<u32>,
+}
+
+impl Drop for UblkCliCleanup {
+    fn drop(&mut self) {
+        if let Some(ref mut child) = self.child {
+            stop_child_sigterm(child);
+        }
+        for &dev_id in &self.dev_ids {
+            let _ = cubestor::frontend::ublk::force_detach_kernel_device(dev_id);
+            cubestor::frontend::ublk::remove_binding(
+                Path::new(cubestor::frontend::ublk::BIND_DIR),
+                dev_id,
+            );
+            let dev_path = PathBuf::from(format!("/dev/ublkb{dev_id}"));
+            if let Ok((major, minor)) = cubestor::bindings::device_major_minor(&dev_path) {
+                cubestor::bindings::remove_by_major_minor(
+                    Path::new(cubestor::bindings::BINDINGS_DIR),
+                    major,
+                    minor,
+                );
+            }
+        }
+        // Also remove any unified bindings left for our test listen endpoint.
+        let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
+        for b in cubestor::bindings::list_bindings(bindings_dir) {
+            if b.frontend == "ublk" && b.instance == self.listen {
+                cubestor::bindings::remove_by_major_minor(bindings_dir, b.major, b.minor);
+            }
+        }
+    }
+}
+
+fn parse_attached_ublk_dev(out: &str) -> (String, u32) {
+    let dev = out
+        .lines()
+        .find_map(|line| line.strip_prefix("device "))
+        .expect("attach output missing device line")
+        .trim()
+        .to_string();
+    let dev_id = cubestor::frontend::ublk::parse_ublk_dev_id(&dev)
+        .unwrap_or_else(|| panic!("unexpected ublk device path: {dev}"));
+    (dev, dev_id)
+}
+
+#[test]
+fn test_ublk_quiesced_blocks_mutating_cli_commands() {
+    if !can_run_ublk_cli_test() {
+        return;
+    }
+    let _serial = UBLK_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = TestEnv::new("ublk-quiesced-guards");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+    let local_only_dir = env.root.join("local-backend");
+    fs::create_dir_all(&local_only_dir).unwrap();
+    let local_only = local_only_dir.to_str().unwrap();
+    let pid = std::process::id();
+
+    // --- Part 1: Overlay backend ---
+    let ovl_name = format!("qovl_{pid}");
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "8M",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        &ovl_name,
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let listen_ovl = free_loopback_addr();
+    let mut guard_ovl = UblkCliCleanup {
+        listen: listen_ovl.clone(),
+        child: None,
+        dev_ids: Vec::new(),
+    };
+    let mut daemon = Command::new(srv_bin())
+        .args([
+            "--backend",
+            "overlay",
+            "--frontend",
+            "ublk",
+            "--listen",
+            &listen_ovl,
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--io-queues",
+            "1",
+            "--threads",
+            "1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn overlay ublk cubestord");
+    wait_ublk_rpc_ready(&listen_ovl, &mut daemon);
+    guard_ovl.child = Some(daemon);
+
+    let (rc, out, err) = run_cli(&[
+        "attach",
+        "--frontend",
+        "ublk",
+        "--listen",
+        &listen_ovl,
+        "--name",
+        &ovl_name,
+    ]);
+    assert_eq!(rc, 0, "attach overlay: {err}");
+    let (ovl_dev, ovl_dev_id) = parse_attached_ublk_dev(&out);
+    guard_ovl.dev_ids.push(ovl_dev_id);
+
+    // Stop daemon so the ublk device enters QUIESCED (flock released, binding kept).
+    stop_child_sigterm(guard_ovl.child.as_mut().unwrap());
+    guard_ovl.child = None;
+
+    let ovl_local_file = env.local.join(&ovl_name);
+    let ovl_local_file_s = ovl_local_file.to_str().unwrap();
+    let ovl_cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "overlay resize",
+            vec![
+                "resize",
+                "--local-dir",
+                local,
+                "--shared-dir",
+                shared,
+                "--name",
+                &ovl_name,
+                "--size",
+                "16M",
+            ],
+        ),
+        (
+            "overlay delete",
+            vec![
+                "delete",
+                "--dir",
+                shared,
+                "--local-dir",
+                local,
+                "--name",
+                &ovl_name,
+            ],
+        ),
+        (
+            "overlay mark-shared --dir --name",
+            vec![
+                "overlay",
+                "mark-shared",
+                "--dir",
+                local,
+                "--name",
+                &ovl_name,
+            ],
+        ),
+        (
+            "overlay mark-shared --file",
+            vec!["overlay", "mark-shared", "--file", ovl_local_file_s],
+        ),
+        (
+            "overlay check --fix --name",
+            vec![
+                "check",
+                "--fix",
+                "--local-dir",
+                local,
+                "--shared-dir",
+                shared,
+                "--name",
+                &ovl_name,
+            ],
+        ),
+        (
+            "overlay check --fix --file",
+            vec!["check", "--fix", "--file", ovl_local_file_s],
+        ),
+    ];
+    for (label, args) in ovl_cases {
+        let (rc, _, err) = run_cli(&args);
+        assert_ne!(rc, 0, "{label} unexpectedly succeeded while QUIESCED");
+        assert!(
+            err.contains("is mapped"),
+            "{label} expected 'is mapped' error, got: {err}"
+        );
+    }
+    assert!(ovl_local_file.exists());
+    assert_eq!(image_header(&ovl_local_file).virtual_size, 8 * 1024 * 1024);
+
+    // Offline detach QUIESCED device, then resize + delete must succeed.
+    let (rc, _, err) = run_cli(&["detach", "--device", &ovl_dev, "--listen", &listen_ovl]);
+    assert_eq!(rc, 0, "detach overlay QUIESCED: {err}");
+    guard_ovl.dev_ids.clear();
+
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        &ovl_name,
+        "--size",
+        "16M",
+    ]);
+    assert_eq!(rc, 0, "overlay resize after detach: {err}");
+    assert_eq!(image_header(&ovl_local_file).virtual_size, 16 * 1024 * 1024);
+    let (rc, _, err) = run_cli(&[
+        "delete",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        &ovl_name,
+    ]);
+    assert_eq!(rc, 0, "overlay delete after detach: {err}");
+    drop(guard_ovl);
+
+    // --- Part 2: Local backend ---
+    let loc_name = format!("qloc_{pid}");
+    let (rc, _, err) = run_cli(&[
+        "local", "create", "--dir", local_only, "--name", &loc_name, "--size", "8M",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let listen_loc = free_loopback_addr();
+    let mut guard_loc = UblkCliCleanup {
+        listen: listen_loc.clone(),
+        child: None,
+        dev_ids: Vec::new(),
+    };
+    let mut daemon = Command::new(srv_bin())
+        .args([
+            "--backend",
+            "local",
+            "--frontend",
+            "ublk",
+            "--listen",
+            &listen_loc,
+            "--dir",
+            local_only,
+            "--io-queues",
+            "1",
+            "--threads",
+            "1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn local ublk cubestord");
+    wait_ublk_rpc_ready(&listen_loc, &mut daemon);
+    guard_loc.child = Some(daemon);
+
+    let (rc, out, err) = run_cli(&[
+        "attach",
+        "--frontend",
+        "ublk",
+        "--listen",
+        &listen_loc,
+        "--name",
+        &loc_name,
+    ]);
+    assert_eq!(rc, 0, "attach local: {err}");
+    let (loc_dev, loc_dev_id) = parse_attached_ublk_dev(&out);
+    guard_loc.dev_ids.push(loc_dev_id);
+
+    stop_child_sigterm(guard_loc.child.as_mut().unwrap());
+    guard_loc.child = None;
+
+    let loc_file = local_only_dir.join(&loc_name);
+    let loc_file_s = loc_file.to_str().unwrap();
+    let loc_cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "local resize",
+            vec![
+                "local", "resize", "--dir", local_only, "--name", &loc_name, "--size", "16M",
+            ],
+        ),
+        (
+            "local delete",
+            vec!["local", "delete", "--dir", local_only, "--name", &loc_name],
+        ),
+        (
+            "local check --fix --dir --name",
+            vec!["check", "--fix", "--dir", local_only, "--name", &loc_name],
+        ),
+        (
+            "local check --fix --file",
+            vec!["check", "--fix", "--file", loc_file_s],
+        ),
+    ];
+    for (label, args) in loc_cases {
+        let (rc, _, err) = run_cli(&args);
+        assert_ne!(rc, 0, "{label} unexpectedly succeeded while QUIESCED");
+        assert!(
+            err.contains("is mapped"),
+            "{label} expected 'is mapped' error, got: {err}"
+        );
+    }
+    assert!(loc_file.exists());
+    assert_eq!(image_header(&loc_file).virtual_size, 8 * 1024 * 1024);
+
+    let (rc, _, err) = run_cli(&["detach", "--device", &loc_dev, "--listen", &listen_loc]);
+    assert_eq!(rc, 0, "detach local QUIESCED: {err}");
+    guard_loc.dev_ids.clear();
+
+    let (rc, _, err) = run_cli(&[
+        "local", "resize", "--dir", local_only, "--name", &loc_name, "--size", "16M",
+    ]);
+    assert_eq!(rc, 0, "local resize after detach: {err}");
+    assert_eq!(image_header(&loc_file).virtual_size, 16 * 1024 * 1024);
+    let (rc, _, err) = run_cli(&["local", "delete", "--dir", local_only, "--name", &loc_name]);
+    assert_eq!(rc, 0, "local delete after detach: {err}");
+    assert!(!loc_file.exists());
+}
+
+#[test]
+fn test_ublk_live_daemon_quiesced_orphan_detach_paths() {
+    if !can_run_ublk_cli_test() {
+        return;
+    }
+    let _serial = UBLK_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = TestEnv::new("ublk-live-orphans");
+    let vol_dir = env.root.join("vols");
+    fs::create_dir_all(&vol_dir).unwrap();
+    let vol_dir_s = vol_dir.to_str().unwrap();
+    let pid = std::process::id();
+
+    let n_dev = format!("odev_{pid}");
+    let n_name = format!("oname_{pid}");
+    let n_all = format!("oall_{pid}");
+    let n_keep = format!("keep_{pid}");
+    for name in [&n_dev, &n_name, &n_all, &n_keep] {
+        let (rc, _, err) = run_cli(&[
+            "local", "create", "--dir", vol_dir_s, "--name", name, "--size", "8M",
+        ]);
+        assert_eq!(rc, 0, "create {name}: {err}");
+    }
+
+    let listen = free_loopback_addr();
+    let mut guard = UblkCliCleanup {
+        listen: listen.clone(),
+        child: None,
+        dev_ids: Vec::new(),
+    };
+    let spawn_daemon = || {
+        let mut child = Command::new(srv_bin())
+            .args([
+                "--backend",
+                "local",
+                "--frontend",
+                "ublk",
+                "--listen",
+                &listen,
+                "--dir",
+                vol_dir_s,
+                "--io-queues",
+                "1",
+                "--threads",
+                "1",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ublk cubestord");
+        wait_ublk_rpc_ready(&listen, &mut child);
+        child
+    };
+
+    guard.child = Some(spawn_daemon());
+
+    let mut attach_one = |name: &str| -> (String, u32) {
+        let (rc, out, err) = run_cli(&[
+            "attach",
+            "--frontend",
+            "ublk",
+            "--listen",
+            &listen,
+            "--name",
+            name,
+        ]);
+        assert_eq!(rc, 0, "attach {name}: {err}");
+        let (dev, id) = parse_attached_ublk_dev(&out);
+        guard.dev_ids.push(id);
+        (dev, id)
+    };
+    let (dev_orphan, id_orphan_dev) = attach_one(&n_dev);
+    let (_dev_name, id_orphan_name) = attach_one(&n_name);
+    let (_dev_all, _id_orphan_all) = attach_one(&n_all);
+    let (_dev_keep, _id_keep) = attach_one(&n_keep);
+
+    // Stop daemon, remove the 3 orphan backing files so only `keeper` recovers,
+    // then restart daemon so 3 QUIESCED orphans coexist with a live daemon.
+    stop_child_sigterm(guard.child.as_mut().unwrap());
+    guard.child = None;
+    for name in [&n_dev, &n_name, &n_all] {
+        fs::remove_file(vol_dir.join(name)).unwrap();
+    }
+    guard.child = Some(spawn_daemon());
+
+    let cfg_path = env.root.join("ublk.conf");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[frontend]\ntype = ublk\nlisten = {listen}\n\n[backend]\ntype = local\ndir = {vol_dir_s}\n"
+        ),
+    )
+    .unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    // `devices` must show both the live recovered device and all 3 QUIESCED orphans.
+    let (rc, out, err) = run_cli(&["--config", cfg_s, "devices"]);
+    assert_eq!(rc, 0, "devices: {err}");
+    for name in [&n_dev, &n_name, &n_all, &n_keep] {
+        assert!(out.contains(name), "devices missing {name}:\n{out}");
+    }
+
+    // 1) Detach QUIESCED orphan by --device while daemon is live (must NOT hang in fsync).
+    let (rc, _, err) = run_cli(&["detach", "--device", &dev_orphan, "--listen", &listen]);
+    assert_eq!(rc, 0, "detach --device orphan: {err}");
+    guard.dev_ids.retain(|&id| id != id_orphan_dev);
+
+    // 2) Detach QUIESCED orphan by --name while daemon is live.
+    let (rc, _, err) = run_cli(&["detach", "--name", &n_name, "--listen", &listen]);
+    assert_eq!(rc, 0, "detach --name orphan: {err}");
+    guard.dev_ids.retain(|&id| id != id_orphan_name);
+
+    // `keeper` must still be live and managed by the daemon.
+    assert!(
+        cubestor::frontend::ublk::rpc_lookup(&listen, &n_keep)
+            .unwrap()
+            .is_some(),
+        "keeper should remain live after detaching orphans"
+    );
+
+    // 3) Detach --listen --all (WITHOUT --frontend ublk) must clean both live keeper and remaining orphan.
+    let (rc, _, err) = run_cli(&["detach", "--listen", &listen, "--all"]);
+    assert_eq!(rc, 0, "detach --listen --all: {err}");
+    guard.dev_ids.clear();
+
+    let (rc, out, err) = run_cli(&["--config", cfg_s, "devices"]);
+    assert_eq!(rc, 0, "devices after --all: {err}");
+    assert!(
+        out.trim().is_empty(),
+        "expected no devices left after detach --all, got:\n{out}"
+    );
 }
 
 #[test]

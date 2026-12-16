@@ -145,6 +145,8 @@ cubemastercli tpl create-from-image \
 
 **控制节点和所有计算节点都要配置同一个 `CUBE_CUBESTOR_META_URL` 与 `CUBE_CUBESTOR_META_PASSWORD`**
 
+> Cubestor 使用的 JuiceFS 客户端与独立的 JuiceFS 存储后端是两个独立客户端。如果两者的元数据和数据需要相互独立，请勿将 `CUBE_CUBESTOR_META_URL` 与 `CUBE_JFS_META_URL` 配置为相同的元数据 URL；应分别使用不同的元数据库（或 Redis DB 编号）以及对象存储桶或前缀。
+
 ```bash
 CUBE_CUBESTOR_META_URL="mysql://user:@(10.0.0.20:3306)/cubestor"
 CUBE_CUBESTOR_META_PASSWORD="<password>"
@@ -255,13 +257,13 @@ cubeCubestor:
     secretRevision: initial               # 轮换 Secret 后更新此值以滚动 cube-cubestor
 ```
 
-> 若同时启用 `cubeJuiceFS` 与 `cubeCubestor`，两者的 `metadata.url`（或 Redis DB 编号）以及宿主机目录须保持独立，不可共用同一个 JuiceFS 卷。
+> Cubestor 使用的 JuiceFS 客户端与独立的 `cubeJuiceFS` 客户端是两个独立客户端。如果两者的元数据和数据需要相互独立，请勿配置相同的 `metadata.url`；应分别使用不同的元数据库（或 Redis DB 编号）、对象存储桶或前缀以及宿主机目录，不可共用同一个 JuiceFS 卷。
 
 ### 生产注意事项与排障
 
 - **本地盘配额**：默认 `cubeCubestor.localQuota: "1024G"`，要求宿主机 `/data/cubelet` 所在 XFS 文件系统以 `prjquota` 挂载（未挂载时自动跳过配额并打印告警，不影响启动；设为 `"0"` 可显式关闭）。
 - **文件描述符上限**：`cubestord` 与同 Pod 的 JuiceFS 客户端继承容器运行时的 `RLIMIT_NOFILE`。高密度节点请将 containerd / kubelet 默认 nofile 设为不少于 `524288`，避免打开大量 overlay 时报 `EMFILE`。
-- **前端与端口**：生产保持默认 `cubeCubestor.frontend.type: nvme`（重启后内核可自动重连；`nbd` 不会自动重连）。若同时启用 `cubeS3lvol`，须将 `cubeCubestor.frontend.port` 改为与 `4420` 不同的端口。
+- **前端与端口**：生产保持默认 `cubeCubestor.frontend.type: nvme`（重启后内核可自动重连；`nbd` 不会自动重连）。
 - **修改内置 Redis 密码**：变更 `cubeCubestor.metadata.password` 会立即滚动专用 Redis，请在维护窗口排空计算节点后操作。
 - **首次格式化 Job 失败**：凭据或桶地址填错时，修正配置后删除失败的 Job 再重新执行 `helm upgrade`：
   ```bash

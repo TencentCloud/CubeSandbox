@@ -364,6 +364,7 @@ func TestResolveEffectiveDNSConfig(t *testing.T) {
 			Containers: []*cubebox.ContainerConfig{{}},
 		})
 		assert.NoError(t, err)
+		assert.False(t, got.ServersFromRequest)
 		assert.Equal(t, []string{"10.96.0.10"}, got.Servers)
 		assert.Equal(t, []string{"default.svc.cluster.local", "svc.cluster.local"}, got.Searches)
 		assert.Equal(t, []string{"ndots:5"}, got.Options)
@@ -374,17 +375,31 @@ func TestResolveEffectiveDNSConfig(t *testing.T) {
 		}, got.AnnotationLines())
 	})
 
-	t.Run("explicit servers override whole DNS config without default search/options", func(t *testing.T) {
+	t.Run("explicit server matching default is still requested", func(t *testing.T) {
 		got, err := ResolveEffectiveDNSConfig(&cubebox.RunCubeSandboxRequest{
 			Containers: []*cubebox.ContainerConfig{
-				{DnsConfig: &cubebox.DNSConfig{Servers: []string{"8.8.8.8"}}},
+				{},
+				{DnsConfig: &cubebox.DNSConfig{Servers: []string{" 10.96.0.10 "}}},
 			},
 		})
 		assert.NoError(t, err)
-		assert.Equal(t, []string{"8.8.8.8"}, got.Servers)
+		assert.True(t, got.ServersFromRequest)
+		assert.Equal(t, []string{"10.96.0.10"}, got.AnnotationLines())
+	})
+
+	t.Run("explicit servers override whole DNS config without default search/options", func(t *testing.T) {
+		got, err := ResolveEffectiveDNSConfig(&cubebox.RunCubeSandboxRequest{
+			Containers: []*cubebox.ContainerConfig{
+				{DnsConfig: &cubebox.DNSConfig{Servers: []string{"8.8.8.8", " 1.1.1.1 "}}},
+				{DnsConfig: &cubebox.DNSConfig{Servers: []string{"1.1.1.1"}}},
+			},
+		})
+		assert.NoError(t, err)
+		assert.True(t, got.ServersFromRequest)
+		assert.Equal(t, []string{"1.1.1.1", "8.8.8.8"}, got.Servers)
 		assert.Empty(t, got.Searches)
 		assert.Empty(t, got.Options)
-		assert.Equal(t, []string{"8.8.8.8"}, got.AnnotationLines())
+		assert.Equal(t, got.Servers, got.AnnotationLines())
 	})
 
 	t.Run("explicit servers with request search/options", func(t *testing.T) {
@@ -410,6 +425,7 @@ func TestResolveEffectiveDNSConfig(t *testing.T) {
 			},
 		})
 		assert.NoError(t, err)
+		assert.False(t, got.ServersFromRequest)
 		assert.Equal(t, []string{"10.96.0.10"}, got.Servers)
 		assert.Equal(t, []string{"custom.local"}, got.Searches)
 		assert.Equal(t, []string{"ndots:5"}, got.Options)
@@ -447,63 +463,31 @@ func TestResolveEffectiveDNSConfig(t *testing.T) {
 		})
 		assert.Error(t, err)
 	})
-}
 
-func TestResolveEffectiveDNSServers(t *testing.T) {
-	tests := []struct {
-		name    string
-		cfgYAML string
-		req     *cubebox.RunCubeSandboxRequest
-		want    []string
-		wantErr bool
-	}{
-		{
-			name:    "prefer request dns servers",
-			cfgYAML: "common:\n  default_dns_servers:\n    - 119.29.29.29\n",
-			req: &cubebox.RunCubeSandboxRequest{
-				Containers: []*cubebox.ContainerConfig{
-					{DnsConfig: &cubebox.DNSConfig{Servers: []string{"8.8.8.8", " 1.1.1.1 "}}},
-					{DnsConfig: &cubebox.DNSConfig{Servers: []string{"1.1.1.1"}}},
-				},
+	t.Run("reject invalid request DNS server", func(t *testing.T) {
+		_, err := ResolveEffectiveDNSConfig(&cubebox.RunCubeSandboxRequest{
+			Containers: []*cubebox.ContainerConfig{
+				{DnsConfig: &cubebox.DNSConfig{Servers: []string{"invalid-ip"}}},
 			},
-			want: []string{"1.1.1.1", "8.8.8.8"},
-		},
-		{
-			name:    "fallback to cubelet default dns servers",
-			cfgYAML: "common:\n  default_dns_servers:\n    - 9.9.9.9\n    - 1.1.1.1\n",
-			req:     &cubebox.RunCubeSandboxRequest{},
-			want:    []string{"1.1.1.1", "9.9.9.9"},
-		},
-		{
-			name:    "fallback to hardcoded dns server",
-			cfgYAML: "common: {}\n",
-			req:     &cubebox.RunCubeSandboxRequest{},
-			want:    []string{"119.29.29.29"},
-		},
-		{
-			name:    "reject invalid request dns server",
-			cfgYAML: "common: {}\n",
-			req: &cubebox.RunCubeSandboxRequest{
-				Containers: []*cubebox.ContainerConfig{
-					{DnsConfig: &cubebox.DNSConfig{Servers: []string{"invalid-ip"}}},
-				},
-			},
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			loadNetfileTestConfig(t, tt.cfgYAML)
-			got, err := ResolveEffectiveDNSServers(tt.req)
-			if tt.wantErr {
-				assert.Error(t, err)
-				return
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, tt.want, got)
 		})
-	}
+		assert.Error(t, err)
+	})
+
+	t.Run("sort Cubelet default servers", func(t *testing.T) {
+		loadNetfileTestConfig(t, "common:\n  default_dns_servers: [9.9.9.9, 1.1.1.1]\n")
+		got, err := ResolveEffectiveDNSConfig(&cubebox.RunCubeSandboxRequest{})
+		require.NoError(t, err)
+		assert.False(t, got.ServersFromRequest)
+		assert.Equal(t, []string{"1.1.1.1", "9.9.9.9"}, got.Servers)
+	})
+
+	t.Run("fall back to built-in DNS server", func(t *testing.T) {
+		loadNetfileTestConfig(t, "common: {}\n")
+		got, err := ResolveEffectiveDNSConfig(&cubebox.RunCubeSandboxRequest{})
+		require.NoError(t, err)
+		assert.False(t, got.ServersFromRequest)
+		assert.Equal(t, []string{"119.29.29.29"}, got.Servers)
+	})
 }
 
 func TestFileContent_EmptyContent(t *testing.T) {

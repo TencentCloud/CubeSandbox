@@ -28,3 +28,7 @@ Autonomously-by: AGENT_NAME:MODEL_VERSION
 Where:
 - `AGENT_NAME` is the name of the AI tool or framework
 - `MODEL_VERSION` is the specific model version used
+
+Do NOT add `Co-authored-by:` trailers for AI tools — GitHub treats them as
+co-authors and adds the AI product to the contributors graph. The
+`AI Attribution Check` CI job rejects them.

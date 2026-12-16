@@ -151,29 +151,22 @@ func TestExpandPausePackageLeavesOrdinaryCreateUnchanged(t *testing.T) {
 	require.True(t, proto.Equal(before, req), "ordinary Create must keep its original format")
 }
 
-func TestS3PauseRestoreBindingSelectsCurrentRestoreFormat(t *testing.T) {
-	for _, mode := range []string{"same-node", "cross-node"} {
-		for _, version := range []string{"", "v1", "v2"} {
-			t.Run(mode+"/packed version "+version, func(t *testing.T) {
-				thin := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
-					constants.MasterAnnotationSnapshotRemoteUUIDs: `{"metadata":"meta1"}`,
-				}}
-				if mode == "cross-node" {
-					thin.Annotations[constants.MasterAnnotationSnapshotCrossNode] = "true"
-				}
-				packed := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
-					constants.MasterAnnotationAppSnapshotVersion: version,
-				}}
-				pauseRestoreBindingFrom(thin, "snap-s3-format", cow.BackendS3).applyTo(packed)
+func TestPauseRestoreBindingSelectsCurrentRestoreFormat(t *testing.T) {
+	for _, version := range []string{"", "v1", "v2"} {
+		t.Run("packed version "+version, func(t *testing.T) {
+			thin := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
+				constants.MasterAnnotationDesiredSandboxID: "sb-1",
+			}}
+			packed := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
+				constants.MasterAnnotationAppSnapshotVersion: version,
+			}}
+			pauseRestoreBindingFrom(thin, "snap-format", cow.BackendXFS).applyTo(packed)
 
-				flow := &workflow.CreateContext{ReqInfo: packed}
-				assert.True(t, flow.IsCubeboxV2())
-				assert.Equal(t, thin.Annotations[constants.MasterAnnotationSnapshotCrossNode],
-					packed.Annotations[constants.MasterAnnotationSnapshotCrossNode])
-				assert.Equal(t, thin.Annotations[constants.MasterAnnotationSnapshotRemoteUUIDs],
-					packed.Annotations[constants.MasterAnnotationSnapshotRemoteUUIDs])
-			})
-		}
+			flow := &workflow.CreateContext{ReqInfo: packed}
+			assert.True(t, flow.IsCubeboxV2())
+			assert.Equal(t, "sb-1", packed.Annotations[constants.MasterAnnotationDesiredSandboxID])
+			assert.Equal(t, cow.BackendXFS, packed.Annotations[constants.MasterAnnotationStorageBackend])
+		})
 	}
 }
 
@@ -251,20 +244,16 @@ func TestBuildPauseSandboxSpecIncludesNetworkRecreateFields(t *testing.T) {
 }
 
 // Expanding a Resume replaces the whole request with the packed spec, which
-// knows nothing about where this restore reads its storage from. Losing
-// remote_uuids sends the rootfs path down the clone branch, and cross-node
-// there is no snapshot on this node to clone from.
+// knows nothing about where this restore reads its storage from.
 func TestPauseRestoreBindingSurvivesPackedSpecSwap(t *testing.T) {
 	thin := &cubebox.RunCubeSandboxRequest{
 		RequestID: "req-1",
-		Backend:   "s3",
+		Backend:   cow.BackendJFS,
 		Annotations: map[string]string{
-			constants.MasterAnnotationDesiredSandboxID:    "sb-1",
-			constants.MasterAnnotationSnapshotRemoteUUIDs: `{"rootfs":"r1","memory":"m1","metadata":"d1"}`,
-			constants.MasterAnnotationSnapshotCrossNode:   "true",
+			constants.MasterAnnotationDesiredSandboxID: "sb-1",
 		},
 	}
-	binding := pauseRestoreBindingFrom(thin, "snap-1", "s3")
+	binding := pauseRestoreBindingFrom(thin, "snap-1", cow.BackendJFS)
 
 	packed := &cubebox.RunCubeSandboxRequest{
 		Containers: []*cubebox.ContainerConfig{{Id: "c1", Name: "main"}},
@@ -282,26 +271,10 @@ func TestPauseRestoreBindingSurvivesPackedSpecSwap(t *testing.T) {
 	assert.Equal(t, "sb-1", req.Annotations[constants.MasterAnnotationDesiredSandboxID])
 	assert.Equal(t, "snap-1", req.Annotations[constants.MasterAnnotationPauseSnapshotID])
 	assert.Equal(t, "snap-1", req.Annotations[constants.MasterAnnotationRuntimeSnapshotID])
-	assert.Equal(t, "s3", req.Annotations[constants.MasterAnnotationStorageBackend])
-	assert.Equal(t, "s3", req.Backend)
-	assert.Equal(t, `{"rootfs":"r1","memory":"m1","metadata":"d1"}`,
-		req.Annotations[constants.MasterAnnotationSnapshotRemoteUUIDs])
-	assert.Equal(t, "true", req.Annotations[constants.MasterAnnotationSnapshotCrossNode])
+	assert.Equal(t, cow.BackendJFS, req.Annotations[constants.MasterAnnotationStorageBackend])
+	assert.Equal(t, cow.BackendJFS, req.Backend)
 	assert.Equal(t, "tpl-T", req.Annotations[constants.MasterAnnotationLaunchMemorySnapshotID])
 	assert.NotEmpty(t, req.Annotations[constants.MasterAnnotationRuntimeSnapshotAttachedAt])
-}
-
-// A same-node Resume must not come out looking cross-node, or the rootfs
-// path would attach the package instead of cloning it.
-func TestPauseRestoreBindingKeepsSameNodeResumeLocal(t *testing.T) {
-	thin := &cubebox.RunCubeSandboxRequest{
-		Annotations: map[string]string{
-			constants.MasterAnnotationSnapshotRemoteUUIDs: `{"rootfs":"r1"}`,
-		},
-	}
-	req := &cubebox.RunCubeSandboxRequest{}
-	pauseRestoreBindingFrom(thin, "snap-1", "s3").applyTo(req)
-	assert.Empty(t, req.Annotations[constants.MasterAnnotationSnapshotCrossNode])
 }
 
 func TestPauseRestoreRequiresFreshSourcesForAllPluginVolumes(t *testing.T) {

@@ -4,7 +4,10 @@
 
 package cow
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalizeBackend(t *testing.T) {
 	t.Parallel()
@@ -18,8 +21,8 @@ func TestNormalizeBackend(t *testing.T) {
 		{"XFS", BackendXFS, false},
 		{"xfscow", BackendXFS, false},
 		{"cubecow", BackendXFS, false},
-		{"s3", BackendS3, false},
-		{"S3", BackendS3, false},
+		{"s3", "", true},
+		{"S3", "", true},
 		{"jfs", BackendJFS, false},
 		{"JuiceFS", BackendJFS, false},
 		{"cubestor", BackendCubestor, false},
@@ -54,6 +57,19 @@ func TestIsReflinkBackend(t *testing.T) {
 	for _, b := range []string{"s3", "cos"} {
 		if IsReflinkBackend(b) {
 			t.Fatalf("IsReflinkBackend(%q)=true, want false", b)
+		}
+	}
+}
+
+func TestNormalizeBackendRejectsRemovedS3(t *testing.T) {
+	t.Parallel()
+	_, err := NormalizeBackend("s3")
+	if err == nil {
+		t.Fatal(`NormalizeBackend("s3") err=nil, want removed-backend error`)
+	}
+	for _, want := range []string{"removed in v1.0.0", "cubestor", "jfs", "xfs"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q", err, want)
 		}
 	}
 }

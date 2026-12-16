@@ -24,7 +24,7 @@
     "instanceType": "Instance type",
     "snapshotID": "Snapshot ID",
     "displayName": "Name",
-    "remoteStatus": "S3 sync status",
+    "remoteStatus": "Remote sync status",
     "notSynced": "Not synced",
     "lastError": "Last error",
     "node": "Node",

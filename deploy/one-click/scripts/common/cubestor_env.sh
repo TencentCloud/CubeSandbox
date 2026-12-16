@@ -178,8 +178,4 @@ cubestor_check_kernel_and_ports() {
       die "CUBE_CUBESTOR_FRONTEND must be nvme or nbd (got: '${frontend}')"
       ;;
   esac
-  if [[ "${ONE_CLICK_ENABLE_S3LVOL:-0}" == "1" && "${frontend}" == "nvme" \
-        && "${CUBE_CUBESTOR_NVME_PORT:-4420}" == "${RCOW_LISTEN_PORT:-4420}" ]]; then
-    die "CUBE_CUBESTOR_NVME_PORT (${CUBE_CUBESTOR_NVME_PORT:-4420}) collides with CubeS3lvol RCOW_LISTEN_PORT (${RCOW_LISTEN_PORT:-4420}). Set a different CUBE_CUBESTOR_NVME_PORT, or turn off ONE_CLICK_ENABLE_S3LVOL or ONE_CLICK_ENABLE_CUBESTOR."
-  fi
 }

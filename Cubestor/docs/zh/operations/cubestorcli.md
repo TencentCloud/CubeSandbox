@@ -8,7 +8,7 @@
 Global: --debug  --quiet  --config FILE
 ```
 
-`--config`（别名 `-c`）决定默认目录，也决定卷命令使用 `overlay` 还是 `local`、`attach` 使用 NBD 还是 NVMe。`--frontend nbd|nvme` 是全局覆盖项，用于覆盖配置中的前端；帮助总览不会单独列出它。不指定配置和 `--frontend` 时，`attach` 默认使用 NVMe。`detach` 会根据设备路径判断使用 NBD 还是 NVMe；环境变量 `CUBESTOR_FRONTEND` 也接受 `nbd` 或 `nvme`。
+`--config`（别名 `-c`）决定默认目录，也决定卷命令使用 `overlay` 还是 `local`、`attach` 使用 NBD、NVMe 还是 ublk。`--frontend nbd|nvme|ublk` 是全局覆盖项，用于覆盖配置中的前端；帮助总览不会单独列出它。不指定配置和 `--frontend` 时，`attach` 默认使用 NVMe。`detach` 会根据设备路径判断使用 NBD、NVMe 还是 ublk；环境变量 `CUBESTOR_FRONTEND` 也接受 `nbd`、`nvme` 或 `ublk`。
 
 `--debug` 在命令结束时把耗时打到标准错误。`--quiet` 隐藏 create、import、clone、prepare、sync、delete、mark-shared、export、flush、detach 的成功提示，reclaim 只保留最后的 summary。`resize` 成功时本来就没有提示。错误仍走标准错误。`info`、`list`、`devices`、`stats`、`check`、`diff` 和 `attach` 的结果照常输出。
 
@@ -40,7 +40,7 @@ cubestorcli --config cubestord.conf local list volume
 | `--dir` / `--shared-dir` | 配置里的 shared 或 local 后端目录 | 共享目录（overlay），或 local 后端目录（`local` 仅用 `--dir`） |
 | `--local-dir` | 配置里的 local | 仅 overlay |
 | `--priority` | 0 | 写进镜像，回收时越大越晚淘汰 |
-| `--type` | 不写 | `temporary` `snapshot` `checkpoint` `template`，对应 priority 0 到 3。不能和 `--priority` 一起用 |
+| `--type` | 不写 | `temporary` `snapshot` `checkpoint` `template` `image`，对应 priority 0 / 10 / 20 / 30 / 40。不能和 `--priority` 一起用 |
 | `--block-size` | 4096 | 2 的幂，至少 512，至多 1 MiB |
 | `--journal-size` | 0 | 仅 overlay。预留 journal 空间并置上 journal flag；journal 本身未实现 |
 | `--verify` | false | 预留每段 CRC32C 校验表并置上 `DATA_VERIFY` |
@@ -191,29 +191,41 @@ NVMe：
 
 NVMe 直接通过内核 `/dev/nvme-fabrics` 和 `/sys/class/nvme` 连接与断开（需要加载 `nvme_tcp` / `nvme_fabrics` 内核模块，不依赖外部 `nvme-cli`）。NBD 的 `--device` 不能用在 NVMe 上。
 
+ublk：
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--listen` | 配置里的 ublk 地址（`127.0.0.1:10810`） | 守护进程 ublk 本机回环 TCP 控制地址 |
+| `--device` | 内核自选空闲 `/dev/ublkbN` | 指定 `/dev/ublkbN` 设备 |
+| `--readonly` | 可写 | 只读挂载 |
+| `--io-queues` | 配置里的 `io-queues`（默认 8） | 硬件队列数 |
+| `--queue-depth` | 配置里的 `queue-depth`（默认 16） | 每个硬件队列深度（`1..=1024`） |
+
 overlay 上如果配置了两个目录，attach 会先做一次 prepare。
 
 ### detach
 
 `cubestorcli detach {--all | --device PATH | --name NAME}`
 
-三者只能选一个。`--device` 可以重复指定多个设备。设备路径自己决定处理方式：`/dev/nbdN` 走 NBD，`/dev/nvmeXnY` 走 NVMe，一次可以混着写。不依赖 `--frontend`。`--name` 和 `--all` 同时处理两边；加上 `--listen` 就只处理那个 NBD 守护进程。`--local-dir` 仅作为查找守护进程绑定信息的提示。配置成 NVMe 且没有 NBD 地址时，`--name` 和 `--all` 不扫描本机全部 NBD 设备。
+三者只能选一个。`--device` 可以重复指定多个设备。设备路径自己决定处理方式：`/dev/nbdN` 走 NBD，`/dev/nvmeXnY` 走 NVMe，`/dev/ublkbN` 走 ublk，一次可以混着写，不依赖 `--frontend`。`--name` 和 `--all` 覆盖全部活动前端；加上 `--listen` 就只限定到那个 NBD 或 ublk 守护进程。`--local-dir` 仅作为查找守护进程绑定信息的提示。配置成 NVMe 且没有 NBD 地址时，`--name` 和 `--all` 不扫描本机全部 NBD 设备。
 
-NBD 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 写回脏页，不发 cache flush。NVMe 的断开本身不 `fsync`，`--light` 可以写，但不改变行为。
+NBD 和 ublk 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 写回脏页，不发 cache flush。NVMe 的断开本身不 `fsync`，`--light` 可以写，但不改变行为。
 
-`--listen` 默认取配置里的 NBD 地址，不能和 NVMe 设备一起用。`--export` 仅 NBD，并且配一个 `--device`。NVMe 通过 sysfs `delete_controller` 断开对应控制器。
+如果 ublk 守护进程已停机，对 `/dev/ublkbN` 执行 `detach` 会进入离线逃生路径：校验 `/run/cubestor/ublk/` 下的绑定记录与 `sysfs_ino`，拒绝强拆仍由存活进程持有的 `LIVE` 设备，对 `QUIESCED` 设备则通过 `/dev/ublk-control` 强制停止并删除。
+
+`--listen` 默认取配置里的前端监听地址，不能和 NVMe 设备一起用。`--export` 仅 NBD，并且配一个 `--device`。NVMe 通过 sysfs `delete_controller` 断开对应控制器。
 
 ### devices
 
 `cubestorcli devices`
 
-没有参数。同时列出这个守护进程绑定的 `/dev/nbdN`，以及已经连上的 cubestor NVMe namespace。配置成 NVMe 且没有 NBD 地址时，只列 NVMe，避免把机器上无关的 NBD 设备都打出来。
+没有参数。列出这个守护进程绑定的 `/dev/nbdN`、已经连上的 cubestor NVMe namespace，以及当前 ublk 守护进程（或本机绑定记录）对应的 `/dev/ublkbN`。配置成 NVMe 且没有 NBD 地址时，会跳过无关的 NBD 设备。
 
 ### flush
 
 `cubestorcli flush --device PATH [--light]`
 
-对 `/dev` 下的块设备做 flush，NBD、ublk、NVMe 设备都可以。`--light` 只对 NBD 有意义，不把 flush 发到后端。
+对 `/dev` 下的块设备做 flush，NBD、ublk、NVMe 设备都可以。带 `--device` 时，`--light` 使用 `sync_file_range` 写回脏页而不是 `fsync`，避免把 cache flush 发到后端。
 
 不带 `--device` 时，只能对 NBD 用 `--listen` 加 `--name`，直接发 `NBD_CMD_FLUSH`。
 
@@ -221,7 +233,7 @@ NBD 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 写回脏
 
 `cubestorcli export NAME DEST`
 
-直接读镜像文件写出。不连接 NBD 或 NVMe，也不读 `/dev` 设备。
+直接读镜像文件写出。不连接 NBD、NVMe 或 ublk，也不读 `/dev` 设备。
 
 overlay 先读本地层的映射。没有映射时读共享基线。卷打开了跟随，并且这一块还没在本地改过时，读父卷对应的数据块。
 

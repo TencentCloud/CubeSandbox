@@ -28,13 +28,18 @@ class DashboardTests(unittest.TestCase):
     def test_all_exported_metrics_in_each_level(self):
         source = (ROOT / "Cubelet/plugins/cube/internals/resourcemetrics/prometheus.go").read_text()
         metrics = set(re.findall(r'NewDesc\("(cubesandbox_[^"]+)"', source))
-        self.assertEqual(len(metrics), 24)
+        self.assertEqual(len(metrics), 26)
         for level in LEVELS:
             with self.subTest(level=level):
                 doc = json.loads((SOURCE / f"cubesandbox-{level}.json").read_text())
                 all_panels = list(iter_panels(doc["panels"]))
                 expressions = "\n".join(target["expr"] for panel in all_panels for target in panel.get("targets", []))
                 self.assertTrue(metrics.issubset(set(re.findall(r"cubesandbox_[a-z_]+", expressions))))
+                host_mem_panels = [p for p in all_panels if p["title"] == "Memory current / anon / file / exported finite limit"]
+                self.assertEqual(len(host_mem_panels), 1)
+                host_mem_exprs = "\n".join(t["expr"] for t in host_mem_panels[0].get("targets", []))
+                self.assertIn("cubesandbox_host_sandbox_memory_anon_bytes", host_mem_exprs)
+                self.assertIn("cubesandbox_host_sandbox_memory_file_bytes", host_mem_exprs)
                 self.assertNotIn("clamp_min", expressions)
                 self.assertNotIn("or vector(0)", expressions)
                 self.assertNotIn("or on() vector(0)", expressions)

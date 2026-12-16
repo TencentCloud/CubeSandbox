@@ -30,7 +30,16 @@ type UsageSnapshot struct {
 	CPUThrottledPeriodsTotal uint64
 	CPULimit                 CPULimit
 
-	MemoryCurrentBytes  uint64
+	MemoryCurrentBytes uint64
+	// MemoryAnonBytes is anonymous memory (guest RAM, heap, stack, private
+	// mappings). Without swap the host cannot reclaim it, so it is the value to
+	// compare against a memory quota. On cgroup v1 it maps to total_rss.
+	MemoryAnonBytes uint64
+	// MemoryFileBytes is file-backed page cache, including shmem/tmpfs. The host
+	// can reclaim it, though dirty pages need writeback first. It is not RSS, and
+	// it is not the difference between current and anon, which also includes
+	// kernel memory. On cgroup v1 it maps to total_cache.
+	MemoryFileBytes     uint64
 	MemoryLimit         ResourceLimit
 	MemoryFailuresTotal uint64
 }

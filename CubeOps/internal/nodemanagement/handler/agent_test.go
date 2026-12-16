@@ -40,6 +40,8 @@ type fakeNodeService struct {
 	getOpsAgentSpec           func(ctx context.Context, nodeID string) (*model.OpsAgentSpecResponse, error)
 	getClusterQuotaDefaults   func(ctx context.Context) (*model.ClusterQuotaDefaults, error)
 	setClusterQuotaDefaults   func(ctx context.Context, ratio *float64, operator string) (*model.ClusterQuotaDefaults, *model.QuotaPropagation, error)
+	getGlobalEgressPolicy     func(ctx context.Context) (*model.GlobalEgressPolicy, error)
+	replaceGlobalEgressPolicy func(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressPolicy, error)
 }
 
 func (f *fakeNodeService) RegisterNode(ctx context.Context, req *model.RegisterNodeRequest) (*model.NodeSnapshot, error) {
@@ -121,6 +123,19 @@ func (f *fakeNodeService) SetClusterQuotaDefaults(ctx context.Context, ratio *fl
 		return &model.ClusterQuotaDefaults{PausedReleaseRatio: ratio}, &model.QuotaPropagation{}, nil
 	}
 	return f.setClusterQuotaDefaults(ctx, ratio, operator)
+}
+
+func (f *fakeNodeService) GetGlobalEgressPolicy(ctx context.Context) (*model.GlobalEgressPolicy, error) {
+	if f.getGlobalEgressPolicy != nil {
+		return f.getGlobalEgressPolicy(ctx)
+	}
+	return nil, errors.New("not implemented")
+}
+func (f *fakeNodeService) ReplaceGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressPolicy, error) {
+	if f.replaceGlobalEgressPolicy != nil {
+		return f.replaceGlobalEgressPolicy(ctx, req, operator)
+	}
+	return nil, errors.New("not implemented")
 }
 
 func (f *fakeNodeService) CreateMachineType(context.Context, *model.CreateMachineTypeRequest, string) (*model.MachineTypeView, error) {

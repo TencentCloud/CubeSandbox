@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
@@ -55,6 +56,9 @@ func (c *CubeImageService) EnsureImage(ctx context.Context, ref, username, passw
 
 	cubeSpec := constants.GetImageSpec(ctx)
 	if cubeSpec != nil && cubeSpec.GetStorageMedia() == cubeimages.ImageStorageMediaType_ext4.String() {
+		if strings.TrimSpace(cubeSpec.GetAnnotations()[constants.MasterAnnotationRootfsImageVolume]) != "" {
+			return nil, nil
+		}
 		instanceType := resolveExt4InstanceType(ctx, cubeSpec)
 		if instanceType == "" {
 			return nil, fmt.Errorf("create req is nil")
@@ -165,6 +169,9 @@ func (c *CubeImageService) PullImage(ctx context.Context, name string, credentia
 		mediaType := cubeSpec.StorageMedia
 		switch mediaType {
 		case cubeimages.ImageStorageMediaType_ext4.String():
+			if strings.TrimSpace(cubeSpec.GetAnnotations()[constants.MasterAnnotationRootfsImageVolume]) != "" {
+				return name, ErrSkip
+			}
 			instanceType := resolveExt4InstanceType(ctx, cubeSpec)
 			if instanceType == "" {
 				return "", fmt.Errorf("create req is nil")

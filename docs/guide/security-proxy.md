@@ -1,11 +1,25 @@
 # Egress Proxy (Filtering & Secrets)
 
 Cube Sandbox includes a per-host transparent egress proxy — **CubeEgress** —
-that intercepts every outbound HTTP/HTTPS request a sandbox makes,
-matches it against operator-supplied L7 rules, and either lets it
-through, denies it, or rewrites it on the fly. The data plane lives
-between the sandbox's TAP device and the public internet; the
-sandbox itself can't bypass it without leaving the host.
+that applies L7 rules to outbound HTTP/HTTPS requests routed through it,
+either allowing, denying, or rewriting them on the fly.
+
+::: warning Global egress policy takes precedence
+CubeVS checks `global_allow_out` first. Matching traffic goes directly
+to its destination without CubeEgress filtering, audit logging, or
+credential injection. Otherwise, an enabled `global_deny_out` match
+blocks traffic even if the sandbox allows it.
+
+If a service relies on CubeEgress to inject an `Authorization` header, keep it
+outside the global allowlist, including ranges migrated from `operator_allow_out`.
+Setting `deny_enabled=false` does not disable the allowlist.
+See [platform global egress policy](./network-policy.md#platform-global-egress-policy).
+:::
+
+The examples below assume neither global rule decides the connection and the
+guest can reach its DNS resolver. One-click and Helm automatically grant TCP/UDP
+53 for platform IPv4 resolvers at first bootstrap. Explicit custom IPv4 resolvers
+get sandbox exceptions on TCP/UDP 53, subject to global policy.
 
 The proxy gives you three primary controls, all driven by the same
 rule list attached at sandbox-creation time:
@@ -15,8 +29,8 @@ rule list attached at sandbox-creation time:
 - **Credential injection** — append static headers (typically
   `Authorization: Bearer …`) so the workload never sees the raw
   secret.
-- **Access auditing** — every decision (allow / deny / inject /
-  TLS handshake outcome) is written to a per-host JSONL audit log.
+- **Access auditing** — record proxy decisions and TLS handshake
+  failures in a per-host JSONL audit log.
 
 Upstream `proxy_read_timeout` / `proxy_send_timeout` are 2h (same
 order as CubeProxy). `proxy_connect_timeout` stays 10s.
@@ -203,9 +217,8 @@ depth. To allow only single-level subdomains (e.g. `www`,
 nested cases you don't want.
 :::
 
-A deny action returns HTTP 403 from CubeEgress without ever
-contacting the upstream — the sandbox sees the rejection
-immediately, no DNS leak, no TCP handshake.
+A deny action returns HTTP 403 from CubeEgress without contacting the
+upstream. The sandbox may already have resolved the destination via DNS.
 
 ## Credential injection
 
@@ -345,7 +358,7 @@ credential as well.
 
 ## Access auditing
 
-Every request goes through one of three audit levels, controlled
+Each proxied request uses one of three audit levels, controlled
 per rule via `action.audit`:
 
 | Level | What gets logged |
@@ -509,6 +522,8 @@ and Java truststores may still require application-specific configuration.
 A few edge cases skip CubeEgress entirely; they're worth knowing
 about:
 
+- **Global allows** — a matching global grant skips the proxy even
+  when a sandbox L7 rule covers the same destination and port.
 - **Internal `cube-dev` traffic** — sandbox-to-sandbox traffic and
   traffic to in-cluster services (Cube API, etc.) doesn't enter the
   TPROXY chain, so rules don't apply.

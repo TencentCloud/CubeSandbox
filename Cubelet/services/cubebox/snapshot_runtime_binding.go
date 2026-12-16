@@ -7,10 +7,30 @@ package cubebox
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
+
+// Unknown status is not proof that the VM stopped using its memory device.
+func mayHaveLiveMemory(cb *cubeboxstore.CubeBox) bool {
+	switch cb.CurrentState() {
+	case cubebox.ContainerState_CONTAINER_EXITED, cubebox.ContainerState_CONTAINER_PAUSED:
+		return false
+	}
+	return true
+}
+
+// Inventory reports only the confirmed restore, never a prepared target.
+func liveMemorySnapshot(cb *cubeboxstore.CubeBox) cubeboxstore.MemoryBase {
+	base := cb.RestoreBase()
+	if !strings.HasPrefix(base.SnapshotID, "snap-") || !mayHaveLiveMemory(cb) {
+		return cubeboxstore.MemoryBase{}
+	}
+	return base
+}
 
 type runtimeSnapshotBindingSyncer interface {
 	SyncByID(context.Context, string, ...cubes.UpdateCubeboxOpt) error

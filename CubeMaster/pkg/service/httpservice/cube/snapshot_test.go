@@ -800,18 +800,17 @@ func TestBindSnapshotCreateReplicaCrossNodeWhenOriginCannotSchedule(t *testing.T
 	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
 			SnapshotID:          snapshotID,
-			Backend:             constants.SnapshotBackendS3,
+			Backend:             constants.SnapshotBackendJFS,
 			RemoteStatus:        constants.RemoteStatusReady,
 			OriginNodeID:        "node-a",
 			OriginNodeIP:        "10.0.0.1",
 			OriginHostFactsJSON: `{"cpuid_hash":"sha256:cpu","host_kernel_release":"5.15.0"}`,
 			InstanceType:        "cubebox",
-			ExportUUIDs:         `{"rootfs":"r1","memory":"m1"}`,
 		}, nil
 	}
 	decideRestorePlacementFn = func(ctx context.Context, in restoreplace.Input) (*restoreplace.Placement, error) {
 		assert.Equal(t, "snap-1", in.SnapshotID)
-		assert.Equal(t, constants.SnapshotBackendS3, in.Backend)
+		assert.Equal(t, constants.SnapshotBackendJFS, in.Backend)
 		assert.Equal(t, constants.RemoteStatusReady, in.RemoteStatus)
 		return &restoreplace.Placement{NodeID: "node-b", NodeIP: "10.0.0.2", CrossNode: true}, nil
 	}
@@ -827,8 +826,7 @@ func TestBindSnapshotCreateReplicaCrossNodeWhenOriginCannotSchedule(t *testing.T
 	assert.NotContains(t, req.Annotations, constants.CubeAnnotationComponentCubeShimVersion)
 	assert.Equal(t, []string{"node-b"}, req.DistributionScope)
 	assert.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
-	assert.Equal(t, constants.SnapshotBackendS3, req.Annotations[constants.CubeAnnotationStorageBackend])
-	assert.Equal(t, `{"rootfs":"r1","memory":"m1"}`, req.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs])
+	assert.Equal(t, constants.SnapshotBackendJFS, req.Annotations[constants.CubeAnnotationStorageBackend])
 	assert.Equal(t, "snap-1", req.Annotations[constants.CubeAnnotationRuntimeSnapshotID])
 }
 
@@ -844,7 +842,7 @@ func TestBindSnapshotCreateReplicaPinsRawHostMountToOrigin(t *testing.T) {
 	})
 	getSnapshotRestoreSourceFn = func(context.Context, string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
-			SnapshotID: "snap-1", Backend: constants.SnapshotBackendS3,
+			SnapshotID: "snap-1", Backend: constants.SnapshotBackendJFS,
 			RemoteStatus: constants.RemoteStatusReady, OriginNodeID: "node-a", OriginNodeIP: "10.0.0.1",
 		}, nil
 	}
@@ -874,7 +872,7 @@ func TestBindSnapshotCreateReplicaAllowsPluginVolumeCrossNode(t *testing.T) {
 	})
 	getSnapshotRestoreSourceFn = func(context.Context, string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
-			SnapshotID: "snap-1", Backend: constants.SnapshotBackendS3,
+			SnapshotID: "snap-1", Backend: constants.SnapshotBackendJFS,
 			RemoteStatus: constants.RemoteStatusReady, OriginNodeID: "node-a", OriginNodeIP: "10.0.0.1",
 		}, nil
 	}
@@ -892,7 +890,6 @@ func TestBindSnapshotCreateReplicaAllowsPluginVolumeCrossNode(t *testing.T) {
 	require.NoError(t, bindSnapshotCreateReplica(context.Background(), "snap-1", req))
 	assert.Equal(t, []string{"node-b"}, req.DistributionScope)
 	assert.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
-	assert.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotCrossNode])
 }
 
 // A filesystem-only package carries no external mount and cold boot mounts none,
@@ -910,7 +907,7 @@ func TestBindFilesystemOnlySnapshotDoesNotPinToOrigin(t *testing.T) {
 	})
 	getSnapshotRestoreSourceFn = func(context.Context, string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
-			SnapshotID: "snap-1", Backend: constants.SnapshotBackendS3,
+			SnapshotID: "snap-1", Backend: constants.SnapshotBackendJFS,
 			RemoteStatus: constants.RemoteStatusReady, OriginNodeID: "node-a", OriginNodeIP: "10.0.0.1",
 			Mode: snapshotmode.FsOnly,
 		}, nil
@@ -958,7 +955,7 @@ func TestBindFilesystemOnlySnapshotAcceptsCallerExternalMounts(t *testing.T) {
 			})
 			getSnapshotRestoreSourceFn = func(context.Context, string) (*templatecenter.RestoreSource, error) {
 				return &templatecenter.RestoreSource{
-					SnapshotID: "snap-1", Backend: constants.SnapshotBackendS3,
+					SnapshotID: "snap-1", Backend: constants.SnapshotBackendJFS,
 					RemoteStatus: constants.RemoteStatusReady, OriginNodeID: "node-a", OriginNodeIP: "10.0.0.1",
 					Mode: snapshotmode.FsOnly,
 				}, nil
@@ -1221,7 +1218,7 @@ func TestBindSnapshotCreateReplicaKeepsOriginWhenPlacementSaysOrigin(t *testing.
 	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
 			SnapshotID:   snapshotID,
-			Backend:      constants.SnapshotBackendS3,
+			Backend:      constants.SnapshotBackendJFS,
 			RemoteStatus: constants.RemoteStatusReady,
 			OriginNodeID: "node-a",
 			OriginNodeIP: "10.0.0.1",
@@ -1242,43 +1239,6 @@ func TestBindSnapshotCreateReplicaKeepsOriginWhenPlacementSaysOrigin(t *testing.
 		t.Fatalf("bindSnapshotCreateReplica failed: %v", err)
 	}
 	assert.Equal(t, []string{"node-a"}, req.DistributionScope)
-	assert.Empty(t, req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
-	assert.Equal(t, `{"rootfs":"r1"}`, req.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs])
-}
-
-func TestBindSnapshotCreateReplicaXFSIgnoresExportUUIDs(t *testing.T) {
-	stubSnapshotReadyForNewUse(t)
-	origSource := getSnapshotRestoreSourceFn
-	origDecide := decideRestorePlacementFn
-	origReplica := resolveSnapshotReadyReplicaFn
-	t.Cleanup(func() {
-		getSnapshotRestoreSourceFn = origSource
-		decideRestorePlacementFn = origDecide
-		resolveSnapshotReadyReplicaFn = origReplica
-	})
-	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
-		return &templatecenter.RestoreSource{
-			SnapshotID:   snapshotID,
-			Backend:      constants.SnapshotBackendXFS,
-			OriginNodeID: "node-a",
-			OriginNodeIP: "10.0.0.1",
-			ExportUUIDs:  `{"rootfs":"should-not-propagate"}`,
-		}, nil
-	}
-	decideRestorePlacementFn = func(ctx context.Context, in restoreplace.Input) (*restoreplace.Placement, error) {
-		t.Fatal("XFS FromSnap must not call Decide")
-		return nil, fmt.Errorf("Decide must not run")
-	}
-	resolveSnapshotReadyReplicaFn = func(ctx context.Context, snapshotID, preferredNodeID string) (templatecenter.ReplicaStatus, error) {
-		return templatecenter.ReplicaStatus{NodeID: "node-a"}, nil
-	}
-
-	req := &types.CreateCubeSandboxReq{Annotations: map[string]string{}}
-	if err := bindSnapshotCreateReplica(context.Background(), "snap-1", req); err != nil {
-		t.Fatalf("bindSnapshotCreateReplica failed: %v", err)
-	}
-	assert.Equal(t, []string{"node-a"}, req.DistributionScope)
-	assert.Empty(t, req.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs])
 	assert.Empty(t, req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
 }
 
@@ -1522,13 +1482,12 @@ func TestBindSnapshotCreateReplicaEvaluatesEffectiveResizedResourcesForCrossNode
 	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
 			SnapshotID:          snapshotID,
-			Backend:             constants.SnapshotBackendS3,
+			Backend:             constants.SnapshotBackendJFS,
 			RemoteStatus:        constants.RemoteStatusReady,
 			OriginNodeID:        "node-small-origin",
 			OriginNodeIP:        "10.0.0.1",
 			OriginHostFactsJSON: `{"cpuid_hash":"sha256:cpu","host_kernel_release":"5.15.0"}`,
 			InstanceType:        "cubebox",
-			ExportUUIDs:         `{"rootfs":"r1","memory":"m1"}`,
 		}, nil
 	}
 

@@ -6,12 +6,12 @@
 //
 // [Store] is the base interface; concrete backends are subclasses:
 //   - [NameXfsCow] ("xfscow"): local XFS/reflink via cubecow
-//   - [NameS3] ("s3"): S3 scheme Store (cubecow kind=s3; export/fetch/status
-//     for cross-node)
+//   - jfs: the XFS data plane moved onto a JuiceFS mount
+//   - cubestor: a node-local overlay over a shared baseline
 //
-// XFS and S3 Stores coexist in one Cubelet process. Callers pick a backend via
-// request `type` / [NormalizeBackend] (see storage.StoreFor). Legacy helpers
-// that omit a backend keep defaulting to XFS.
+// Stores coexist in one Cubelet process. Callers pick a backend via request
+// `type` / [NormalizeBackend] (see storage.StoreFor). Legacy helpers that omit
+// a backend keep defaulting to XFS.
 package cow
 
 import (
@@ -21,10 +21,9 @@ import (
 )
 
 // Backend names. Config still uses storage_backend=cubecow for the XFS path;
-// Store.Name() reports the logical subclass name (xfscow / s3 / cubestor).
+// Store.Name() reports the logical subclass name (xfscow / cubestor).
 const (
 	NameXfsCow   = "xfscow"
-	NameS3       = "s3"
 	NameCubestor = "cubestor"
 )
 
@@ -47,10 +46,10 @@ type Object struct {
 }
 
 // Store is the CoW object storage abstraction (base class).
-// Concrete backends (xfscow today, s3 later) encapsulate create/clone/delete
-// and device-path resolution behind these methods.
+// Concrete backends encapsulate create/clone/delete and device-path resolution
+// behind these methods.
 type Store interface {
-	// Name returns the backend subclass id (NameXfsCow / NameS3).
+	// Name returns the backend subclass id (NameXfsCow / NameCubestor).
 	Name() string
 
 	// CreateDefaultMediumVolume creates a default-medium volume.
@@ -64,11 +63,6 @@ type Store interface {
 	CommitTemplateRootfs(ctx context.Context, sourceName, templateID string) (*Object, error)
 	CreateMemoryVolume(ctx context.Context, templateID string, sizeBytes uint64) (*Object, error)
 	CommitTemplateMemory(ctx context.Context, sourceName, templateID string, sizeBytes uint64) (*Object, error)
-	// CloneSandboxMemory copies package memory into sb-<id>-memory.
-	// Same-node S3 pause resume uses this so the pause package can be
-	// dropped afterwards. XFS restore (template / resume / FromSnap)
-	// does not: CH mmap's the original snapshot MAP_PRIVATE.
-	CloneSandboxMemory(ctx context.Context, sandboxID, sourceName string) (*Object, error)
 	DeleteByKind(ctx context.Context, name, kind string) error
 	DeactivateByKind(ctx context.Context, name, kind string) error
 	ResolveDevPath(ctx context.Context, name, kind string) (string, error)

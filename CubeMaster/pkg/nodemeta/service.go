@@ -208,34 +208,37 @@ func GetPersistedNodeHostFacts(ctx context.Context, nodeID string) (*HostFacts, 
 // local cache (CubeOps labels_json mirrored by the metadata sync). Works for
 // unhealthy nodes too.
 func NodeMachineType(nodeID, nodeIP string) string {
-	nodeID = strings.TrimSpace(nodeID)
-	nodeIP = strings.TrimSpace(nodeIP)
-	if nodeID != "" {
-		if n, ok := localcache.GetNode(nodeID); ok && n != nil {
-			return machineTypeOf(n.NodeLabels)
-		}
+	trimmedID := strings.TrimSpace(nodeID)
+	n, ok := localcache.LookupNode(trimmedID, nodeIP)
+	if !ok || !nodeIdentityMatches(trimmedID, n) {
+		return ""
 	}
-	if nodeIP != "" {
-		if n, ok := localcache.GetNodesByIp(nodeIP); ok && n != nil {
-			return machineTypeIfIdentityMatches(nodeID, n)
-		}
-	}
-	return ""
+	return machineTypeOf(n.NodeLabels)
 }
 
-// machineTypeIfIdentityMatches keeps an IP lookup from inheriting a machine
-// type that now belongs to a different node. An empty requested id or cached
-// id cannot contradict, and is accepted.
-func machineTypeIfIdentityMatches(requestedID string, n *node.Node) string {
+// ResolveSourceMachineType returns the machine-type label for a restore source.
+// A non-empty live label wins so operator rebinds take effect immediately;
+// otherwise the value frozen at pause is used.
+func ResolveSourceMachineType(nodeID, nodeIP, frozen string) string {
+	if live := NodeMachineType(nodeID, nodeIP); live != "" {
+		return live
+	}
+	return strings.TrimSpace(frozen)
+}
+
+// nodeIdentityMatches keeps an IP lookup from inheriting metadata that now
+// belongs to a different node. An empty requested id or cached id cannot
+// contradict, and is accepted.
+func nodeIdentityMatches(requestedID string, n *node.Node) bool {
 	if n == nil {
-		return ""
+		return false
 	}
 	if requestedID != "" {
 		if id := strings.TrimSpace(n.ID()); id != "" && id != requestedID {
-			return ""
+			return false
 		}
 	}
-	return machineTypeOf(n.NodeLabels)
+	return true
 }
 
 func machineTypeOf(labels map[string]string) string {

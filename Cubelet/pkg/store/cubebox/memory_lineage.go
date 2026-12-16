@@ -5,6 +5,7 @@
 package cubebox
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -12,6 +13,8 @@ import (
 // a nil *MemoryBase means "no base".
 type MemoryBase struct {
 	SnapshotID string `json:"snapshot_id"`
+	// Master-allocated rollback generation. Zero for legacy and launch bases.
+	SandboxGen uint32 `json:"sandbox_gen,omitempty"`
 }
 
 // MemoryLineage is the sandbox's memory-snapshot ancestry. It is the only
@@ -25,6 +28,9 @@ type MemoryLineage struct {
 	Runtime  *MemoryBase `json:"runtime,omitempty"`
 	Restore  *MemoryBase `json:"restore,omitempty"`
 	Ancestor *MemoryBase `json:"ancestor,omitempty"`
+	// An interrupted rollback may leave either image in use. These IDs
+	// block cleanup only. They are never capture bases or inventory labels.
+	RollbackGuards []string `json:"rollback_guards,omitempty"`
 }
 
 func (l *MemoryLineage) DeepCopy() *MemoryLineage {
@@ -35,6 +41,7 @@ func (l *MemoryLineage) DeepCopy() *MemoryLineage {
 	copied.Runtime = l.Runtime.DeepCopy()
 	copied.Restore = l.Restore.DeepCopy()
 	copied.Ancestor = l.Ancestor.DeepCopy()
+	copied.RollbackGuards = slices.Clone(l.RollbackGuards)
 	return &copied
 }
 
@@ -73,7 +80,23 @@ func (cb *CubeBox) RuntimeBaseID() string {
 // RestoreBaseID is the snapshot the running VM was last restored from.
 // Commit does not advance it. Empty means pagemap_anon has no base.
 func (cb *CubeBox) RestoreBaseID() string {
-	return memoryBaseID(cb, func(l *MemoryLineage) *MemoryBase { return l.Restore })
+	return cb.RestoreBase().SnapshotID
+}
+
+// RestoreBase reads the identity and generation under one lock so a List
+// racing rollback cannot report the old snapshot with the new generation.
+func (cb *CubeBox) RestoreBase() MemoryBase {
+	if cb == nil {
+		return MemoryBase{}
+	}
+	cb.memoryLineageLock.RLock()
+	defer cb.memoryLineageLock.RUnlock()
+	if cb.MemoryLineage == nil || cb.MemoryLineage.Restore == nil {
+		return MemoryBase{}
+	}
+	base := *cb.MemoryLineage.Restore
+	base.SnapshotID = strings.TrimSpace(base.SnapshotID)
+	return base
 }
 
 // LaunchAncestorID is the template or customer snapshot this sandbox was
@@ -112,6 +135,48 @@ func (cb *CubeBox) BindRuntimeBase(snapshotID string) {
 func (cb *CubeBox) BindRestoreBase(snapshotID string) {
 	cb.bindMemoryBase(snapshotID, func(l *MemoryLineage, base *MemoryBase) {
 		l.Restore = base
+		l.RollbackGuards = nil
+	})
+}
+
+// GuardRollbackTarget records the target before dispatch. Keep earlier
+// candidates if another rollback starts before the outcome is known.
+func (cb *CubeBox) GuardRollbackTarget(snapshotID string) {
+	if cb == nil {
+		return
+	}
+	cb.memoryLineageLock.Lock()
+	defer cb.memoryLineageLock.Unlock()
+	cb.ensureMemoryLineageLocked().guardSnapshot(snapshotID)
+}
+
+func (l *MemoryLineage) guardSnapshot(snapshotID string) {
+	snapshotID = strings.TrimSpace(snapshotID)
+	if snapshotID != "" && !slices.Contains(l.RollbackGuards, snapshotID) {
+		l.RollbackGuards = append(l.RollbackGuards, snapshotID)
+	}
+}
+
+// MayUseMemorySnapshot checks the confirmed restore and rollback candidates
+// under the same lock so cleanup cannot miss a target during activation.
+func (cb *CubeBox) MayUseMemorySnapshot(snapshotID string) bool {
+	if cb == nil || snapshotID == "" {
+		return false
+	}
+	cb.memoryLineageLock.RLock()
+	defer cb.memoryLineageLock.RUnlock()
+	l := cb.MemoryLineage
+	return l != nil && ((l.Restore != nil && strings.TrimSpace(l.Restore.SnapshotID) == snapshotID) ||
+		slices.Contains(l.RollbackGuards, snapshotID))
+}
+
+// BindRollbackBase advances both bases when the VM actually changes.
+// Later commits advance only Runtime, never Restore or its generation.
+func (cb *CubeBox) BindRollbackBase(snapshotID string, sandboxGen uint32) {
+	cb.bindMemoryBase(snapshotID, func(l *MemoryLineage, base *MemoryBase) {
+		l.Runtime = base
+		l.Restore = &MemoryBase{SnapshotID: base.SnapshotID, SandboxGen: sandboxGen}
+		l.RollbackGuards = nil
 	})
 }
 
@@ -132,9 +197,8 @@ func (cb *CubeBox) BindLaunchAncestorOnce(snapshotID string) {
 	l.Ancestor = &MemoryBase{SnapshotID: snapshotID}
 }
 
-// ClearRuntimeBase drops only the commit incremental base. The restore base
-// stays, so a failed publish after a cleared soft-dirty bitmap forces the
-// next commit to a full capture without forgetting the last restore.
+// ClearRuntimeBase disables soft-dirty commits without losing the last
+// restore. A capture may still use pagemap_anon against that image.
 func (cb *CubeBox) ClearRuntimeBase() {
 	if cb == nil {
 		return
@@ -166,14 +230,17 @@ func (cb *CubeBox) ReconcileRecoveredMemoryLineage(legacyRestoreLabel string) {
 	if cb == nil {
 		return
 	}
-	// A rollback that reached "prepared" but never activated leaves the durable
-	// lineage pointing at the pre-rollback image while the guest may already be
-	// running the rollback target. The durable row cannot tell those cases
-	// apart, so the base is untrusted. Keeping Ancestor is safe: with Restore
-	// empty, launchAncestorIsLastRestore is always false, so neither capture
-	// path can treat it as an incremental base.
+	// Prepared cannot tell whether the shim switched images. Protect both
+	// candidates from cleanup without trusting either for capture or List.
 	if cb.recoveredRollbackOutcomeUnknown() {
-		cb.ClearRuntimeLineage()
+		cb.memoryLineageLock.Lock()
+		defer cb.memoryLineageLock.Unlock()
+		l := cb.ensureMemoryLineageLocked()
+		if l.Restore != nil {
+			l.guardSnapshot(l.Restore.SnapshotID)
+		}
+		l.Runtime = nil
+		l.Restore = nil
 		return
 	}
 	// A row that already carries a lineage was written by a build that knows
@@ -217,6 +284,7 @@ func (cb *CubeBox) ClearRuntimeLineage() {
 	l := cb.ensureMemoryLineageLocked()
 	l.Runtime = nil
 	l.Restore = nil
+	l.RollbackGuards = nil
 }
 
 func (cb *CubeBox) bindMemoryBase(snapshotID string, assign func(*MemoryLineage, *MemoryBase)) {

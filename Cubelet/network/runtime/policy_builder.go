@@ -121,26 +121,14 @@ func formatCubeNetworkConfig(in *CubeNetworkConfig) string {
 	return fmt.Sprintf("allow_internet_access=%s allow_out=%v deny_out=%v rules=%d", allowInternetAccess, in.AllowOut, in.DenyOut, len(in.Rules))
 }
 
-// cubeVSTapRegistration translates a CubeNetworkConfig into the cubevs MVM
-// options consumed by the eBPF datapath. cubevs enforces L3/L4
-// allow_internet_access / allow_out / deny_out, and it also receives network
-// targets extracted from L7 rules as L7 allow targets. The complete L7 rules
-// are still pushed to CubeEgress separately.
-// withDNSResolverAllowOut folds the sandbox's resolver CIDRs back into cfg.
-//
-// An update request carries only user-authored targets, but the create path
-// appended the resolver /32s so domain rules could be resolved at all. Without
-// this the first update of a domain-based policy would revoke DNS itself and
-// black-hole every domain rule it just installed.
-//
-// Same condition as the create path: only a policy that still names a domain
-// keeps the resolver exception, so an update that drops every domain also drops
-// the implicit DNS access.
-func withDNSResolverAllowOut(cfg *CubeNetworkConfig, resolverCIDRs []string) *CubeNetworkConfig {
-	if cfg == nil || len(resolverCIDRs) == 0 || !needsDNSResolution(cfg) {
-		return cfg
-	}
+// WithDNSResolverAllowOut copies the request and grants the sandbox's explicit
+// DNS servers, including when an update clears the rest of the policy.
+func WithDNSResolverAllowOut(request *CubeNetworkConfig, resolverCIDRs []string) *CubeNetworkConfig {
+	cfg := cloneCubeNetworkConfig(request)
 	for _, target := range ResolverAllowOutTargets(resolverCIDRs) {
+		if cfg == nil {
+			cfg = &CubeNetworkConfig{}
+		}
 		if !slices.Contains(cfg.AllowOut, target) {
 			cfg.AllowOut = append(cfg.AllowOut, target)
 		}
@@ -148,18 +136,13 @@ func withDNSResolverAllowOut(cfg *CubeNetworkConfig, resolverCIDRs []string) *Cu
 	return cfg
 }
 
-// ResolverAllowOutTargets turns the sandbox's resolver CIDRs into the
-// allow_out entries that keep them reachable: UDP and TCP port 53 only, so
-// the DNS exception a domain policy needs does not open every port on the
-// resolver. Resolver CIDRs are recorded as single-address /32s; anything else
-// (never produced today) cannot carry a port and keeps the any-port entry.
+// ResolverAllowOutTargets grants only UDP and TCP port 53 on each IPv4 resolver.
 func ResolverAllowOutTargets(resolverCIDRs []string) []string {
 	out := make([]string, 0, 2*len(resolverCIDRs))
 	for _, cidr := range resolverCIDRs {
 		addr := strings.TrimSuffix(strings.TrimSpace(cidr), "/32")
 		ip := net.ParseIP(addr)
 		if ip == nil || ip.To4() == nil {
-			out = append(out, cidr)
 			continue
 		}
 		out = append(out, ip.To4().String()+":53:udp", ip.To4().String()+":53:tcp")
@@ -167,33 +150,11 @@ func ResolverAllowOutTargets(resolverCIDRs []string) []string {
 	return out
 }
 
-// needsDNSResolution reports whether any allow_out target or L7 rule host is a
-// domain. It asks the predicate that mirrors where cubevs actually installs a
-// target, so a bare IPv4 literal does not read as a domain -- a name-shape check
-// accepts "10.0.0.1" because digits are valid DNS label characters, and folding
-// the resolver in for an IP-only policy would grant access nobody asked for.
-func needsDNSResolution(cfg *CubeNetworkConfig) bool {
-	if slices.ContainsFunc(cfg.AllowOut, cubevs.IsAllowOutDomainTarget) {
-		return true
-	}
-	catchAll, err := catchAllFromRules(cfg.Rules)
-	if err != nil || catchAll != nil {
-		// A catch-all rule learns every name, so the resolver must stay reachable.
-		// Malformed rules are rejected later; assume DNS is needed so a bad
-		// request cannot silently strip that access.
-		return true
-	}
-	targets, err := extractL7AllowOutTargetsFromRules(cfg.Rules)
-	if err != nil {
-		// Malformed rules are rejected later with a precise error. Assume DNS is
-		// needed so a bad request cannot silently strip resolver access.
-		return true
-	}
-	return slices.ContainsFunc(targets, func(t cubevs.L7Target) bool {
-		return cubevs.IsAllowOutDomainTarget(t.Host)
-	})
-}
-
+// cubeVSTapRegistration translates a CubeNetworkConfig into the cubevs MVM
+// options consumed by the eBPF datapath. cubevs enforces L3/L4
+// allow_internet_access / allow_out / deny_out, and it also receives network
+// targets extracted from L7 rules as L7 allow targets. The complete L7 rules
+// are still pushed to CubeEgress separately.
 func cubeVSTapRegistration(cfg *CubeNetworkConfig) (cubevs.MVMOptions, error) {
 	if cfg == nil {
 		allowInternetAccess := true
@@ -530,24 +491,6 @@ func cloneStringMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
 		out[k] = v
-	}
-	return out
-}
-
-// withOperatorAllowOut composes deployment policy at installation time. Keep
-// platform grants out of persisted caller policy so a restart can revoke them.
-func withOperatorAllowOut(cfg *CubeNetworkConfig, cidrs []string) *CubeNetworkConfig {
-	if len(cidrs) == 0 {
-		return cfg
-	}
-	out := cloneCubeNetworkConfig(cfg)
-	if out == nil {
-		out = &CubeNetworkConfig{}
-	}
-	for _, cidr := range cidrs {
-		if !slices.Contains(out.AllowOut, cidr) {
-			out.AllowOut = append(out.AllowOut, cidr)
-		}
 	}
 	return out
 }

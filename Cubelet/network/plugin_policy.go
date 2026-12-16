@@ -11,9 +11,7 @@ import (
 	"net"
 	"strings"
 
-	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 	networkruntime "github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/netfile"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
@@ -135,37 +133,9 @@ func formatNetworkRuntimeCubeNetworkConfig(cfg *networkruntime.CubeNetworkConfig
 	)
 }
 
-// mergeDNSAllowOutCIDRs appends resolver /32 CIDRs when a policy contains domain
-// targets. Without this compatibility step, a sandbox with AllowInternetAccess=false
-// could be allowed to reach a domain by policy but still fail DNS resolution.
+// mergeDNSAllowOutCIDRs grants explicit IPv4 resolvers UDP/TCP 53 independently
+// of the sandbox policy and returns the same resolvers for later updates.
 func mergeDNSAllowOutCIDRs(ctx context.Context, cfg *networkruntime.CubeNetworkConfig, dnsServers []string) (*networkruntime.CubeNetworkConfig, []string) {
-	if !shouldAppendDNSAllowOut(cfg) || len(dnsServers) == 0 {
-		return cfg, nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	out := cloneNetworkRuntimeCubeNetworkConfig(cfg)
-	if out == nil {
-		out = &networkruntime.CubeNetworkConfig{}
-	}
-	dnsAllowOutCIDRs := dnsServersToAllowOutCIDRs(ctx, dnsServers)
-	// The resolvers keep domain-based allow rules functional even when
-	// AllowInternetAccess=false. They are allowed on UDP/TCP port 53 only; the
-	// /32 list itself is returned and recorded so a later policy update can
-	// fold the same entries back in.
-	out.AllowOut = appendUniqueString(out.AllowOut, networkruntime.ResolverAllowOutTargets(dnsAllowOutCIDRs))
-	return out, dnsAllowOutCIDRs
-}
-
-// dnsServersToAllowOutCIDRs converts resolved DNS server addresses into
-// allow_out CIDRs, dropping the ones CubeVS cannot express.
-//
-// Kept separate from mergeDNSAllowOutCIDRs because the two questions are
-// different: whether to *merge* these into the policy depends on the policy
-// naming a domain, but the list itself is a property of the sandbox and is
-// recorded unconditionally so a later policy update can fold it back in.
-func dnsServersToAllowOutCIDRs(ctx context.Context, dnsServers []string) []string {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -180,167 +150,10 @@ func dnsServersToAllowOutCIDRs(ctx context.Context, dnsServers []string) []strin
 		}
 		cidrs = append(cidrs, cidr)
 	}
-	return cidrs
-}
-
-// shouldAppendDNSAllowOut keeps the resolver exception narrow: pure IP/CIDR
-// policies do not need DNS, but domain and L7 host/SNI rules do.
-func shouldAppendDNSAllowOut(cfg *networkruntime.CubeNetworkConfig) bool {
-	if cfg == nil {
-		return false
+	if len(cidrs) == 0 {
+		return cfg, nil
 	}
-
-	for _, target := range cfg.AllowOut {
-		if isAllowOutDomainTarget(target) {
-			return true
-		}
-	}
-	return hasL7DomainRuleTarget(cfg.Rules)
-}
-
-func isAllowOutDomainTarget(raw string) bool {
-	target := strings.TrimSpace(raw)
-	if target == "" {
-		return false
-	}
-	if strings.Contains(target, ":") {
-		// Port-scoped entries ("<domain>:<port>:tcp") and IPv6 literals: ask
-		// the predicate that mirrors what CubeVS installs.
-		return cubevs.IsAllowOutDomainTarget(target)
-	}
-	if isIPv4NetworkTarget(target) {
-		return false
-	}
-	if strings.Contains(target, "/") {
-		return false
-	}
-	if net.ParseIP(target) != nil || isDottedDecimalLikeTarget(target) {
-		return false
-	}
-	return isDNSAllowDomainTarget(target)
-}
-
-func hasL7DomainRuleTarget(rules []*networkruntime.EgressRule) bool {
-	for _, rule := range rules {
-		if rule == nil || rule.Match == nil {
-			continue
-		}
-		if rule.Match.SNI != nil && (isCatchAllMatchToken(*rule.Match.SNI) || isL7DomainTarget(*rule.Match.SNI)) {
-			return true
-		}
-		if rule.Match.Host != nil && (isCatchAllMatchToken(*rule.Match.Host) || isL7HostDomainTarget(*rule.Match.Host)) {
-			return true
-		}
-	}
-	return false
-}
-
-func isCatchAllMatchToken(raw string) bool {
-	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), ".")) == "*"
-}
-
-func isL7HostDomainTarget(raw string) bool {
-	target := strings.TrimSpace(raw)
-	if target == "" {
-		return false
-	}
-	if host, _, err := net.SplitHostPort(target); err == nil {
-		target = host
-	}
-	if net.ParseIP(target) != nil {
-		return false
-	}
-	if strings.Contains(target, "/") {
-		return false
-	}
-	if isDottedDecimalLikeTarget(target) {
-		return false
-	}
-	return isL7DomainTarget(target)
-}
-
-func isL7DomainTarget(raw string) bool {
-	domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
-	if isDottedDecimalLikeTarget(domain) {
-		return false
-	}
-	return isValidDNSDomainTarget(domain)
-}
-
-func isIPv4NetworkTarget(target string) bool {
-	if strings.Contains(target, "/") {
-		ip, _, err := net.ParseCIDR(target)
-		return err == nil && ip.To4() != nil
-	}
-	ip := net.ParseIP(target)
-	return ip != nil && ip.To4() != nil
-}
-
-func isDottedDecimalLikeTarget(target string) bool {
-	parts := strings.Split(strings.TrimSuffix(target, "."), ".")
-	if len(parts) != net.IPv4len {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" {
-			return false
-		}
-		for _, ch := range part {
-			if ch < '0' || ch > '9' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func isDNSAllowDomainTarget(target string) bool {
-	domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(target), "."))
-	return isValidDNSDomainTarget(domain)
-}
-
-func isValidDNSDomainTarget(domain string) bool {
-	if domain == "" || len(domain) >= 254 {
-		return false
-	}
-	if strings.HasPrefix(domain, "*.") {
-		domain = domain[2:]
-	} else if strings.Contains(domain, "*") {
-		return false
-	}
-	labels := strings.Split(domain, ".")
-	for _, label := range labels {
-		if label == "" || len(label) > 63 {
-			return false
-		}
-		for i, ch := range label {
-			isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
-			if !isAlphaNum && ch != '-' {
-				return false
-			}
-			if ch == '-' && (i == 0 || i == len(label)-1) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func cloneNetworkRuntimeCubeNetworkConfig(cfg *networkruntime.CubeNetworkConfig) *networkruntime.CubeNetworkConfig {
-	if cfg == nil {
-		return nil
-	}
-	out := &networkruntime.CubeNetworkConfig{
-		AllowOut:    append([]string(nil), cfg.AllowOut...),
-		DenyOut:     append([]string(nil), cfg.DenyOut...),
-		Rules:       cfg.Rules,
-		Credentials: cubebox.CloneCredentials(cfg.Credentials),
-	}
-	if cfg.AllowInternetAccess != nil {
-		v := *cfg.AllowInternetAccess
-		out.AllowInternetAccess = &v
-	}
-	return out
+	return networkruntime.WithDNSResolverAllowOut(cfg, cidrs), cidrs
 }
 
 func dnsServerToCIDR(ip string) (string, bool) {
@@ -359,28 +172,6 @@ func isIPv6DNSServer(ip string) bool {
 	return parsedIP != nil && parsedIP.To4() == nil
 }
 
-func appendUniqueString(base []string, extra []string) []string {
-	if len(extra) == 0 {
-		return append([]string(nil), base...)
-	}
-	seen := make(map[string]struct{}, len(base)+len(extra))
-	out := append([]string(nil), base...)
-	for _, item := range base {
-		seen[item] = struct{}{}
-	}
-	for _, item := range extra {
-		if item == "" {
-			continue
-		}
-		if _, ok := seen[item]; ok {
-			continue
-		}
-		seen[item] = struct{}{}
-		out = append(out, item)
-	}
-	return out
-}
-
 // ErrSandboxNetworkNotActive reports that the sandbox has no active network, so
 // its policy cannot be updated. Callers map it to a client-visible conflict
 // rather than an internal failure.
@@ -389,7 +180,7 @@ var ErrSandboxNetworkNotActive = networkruntime.ErrNetworkNotActive
 // UpdateSandboxNetworkPolicy replaces a running sandbox's egress policy.
 //
 // cfg is the complete desired state as authored by the user; the runtime folds
-// the sandbox's DNS resolver CIDRs back in, so callers pass exactly what the
+// the sandbox's explicit DNS resolver CIDRs back in, so callers pass exactly what the
 // API received.
 func UpdateSandboxNetworkPolicy(ctx context.Context, sandboxID string, cfg *cubebox.CubeNetworkConfig) error {
 	if dnm == nil || dnm.tapPlugin == nil || dnm.tapPlugin.networkRuntime == nil {
@@ -401,28 +192,7 @@ func UpdateSandboxNetworkPolicy(ctx context.Context, sandboxID string, cfg *cube
 	return dnm.tapPlugin.networkRuntime.UpdateNetworkPolicy(ctx, &networkruntime.UpdateNetworkPolicyRequest{
 		SandboxID:         sandboxID,
 		CubeNetworkConfig: mapRunRequestCubeNetworkConfig(cfg),
-		DNSAllowOutCIDRs:  hostDNSAllowOutCIDRs(ctx),
 	})
-}
-
-// hostDNSAllowOutCIDRs resolves the node's default DNS servers as allow-out
-// CIDRs. The runtime only needs this for sandboxes created before it started
-// recording its own resolver list; those it recorded win. Per-container DNS
-// overrides are not recoverable here, so such a legacy sandbox falls back to
-// the node defaults — still better than losing DNS outright.
-func hostDNSAllowOutCIDRs(ctx context.Context) []string {
-	servers, err := netfile.ResolveEffectiveDNSServers(nil)
-	if err != nil {
-		log.G(ctx).Warnf("update network policy: resolve host dns servers failed: %v", err)
-		return nil
-	}
-	cidrs := make([]string, 0, len(servers))
-	for _, server := range servers {
-		if cidr, ok := dnsServerToCIDR(server); ok {
-			cidrs = append(cidrs, cidr)
-		}
-	}
-	return cidrs
 }
 
 // ReadSandboxActivity returns the active TAP ifindex and kernel monotonic

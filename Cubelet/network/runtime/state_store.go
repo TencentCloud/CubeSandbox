@@ -32,12 +32,8 @@ type persistedState struct {
 	ARPNeighbors      []ARPNeighbor      `json:"arpNeighbors"`
 	PortMappings      []PortMapping      `json:"portMappings"`
 	CubeNetworkConfig *CubeNetworkConfig `json:"-"`
-	// DNSAllowOutCIDRs are the resolver /32s already folded into
-	// CubeNetworkConfig.AllowOut so domain rules can be resolved at all. They
-	// are kept separately because a policy update replaces AllowOut wholesale
-	// and has to fold the same resolvers back in — the caller only knows the
-	// user-authored targets.
-	DNSAllowOutCIDRs []string          `json:"dnsAllowOutCIDRs,omitempty"`
+	// ExplicitDNSCIDRs records only container-requested resolvers for policy updates.
+	ExplicitDNSCIDRs []string          `json:"explicitDNSCIDRs,omitempty"`
 	PersistMetadata  map[string]string `json:"persistMetadata"`
 }
 
@@ -56,7 +52,7 @@ type persistedStateOnDisk struct {
 	PortMappings        []PortMapping      `json:"portMappings"`
 	CubeNetworkConfig   *CubeNetworkConfig `json:"cubeNetworkConfig,omitempty"`
 	LegacyCubeVSContext *CubeNetworkConfig `json:"cubevsContext,omitempty"`
-	DNSAllowOutCIDRs    []string           `json:"dnsAllowOutCIDRs,omitempty"`
+	ExplicitDNSCIDRs    []string           `json:"explicitDNSCIDRs,omitempty"`
 	PersistMetadata     map[string]string  `json:"persistMetadata"`
 }
 
@@ -76,7 +72,7 @@ func (s *persistedState) MarshalJSON() ([]byte, error) {
 		PortMappings:        s.PortMappings,
 		CubeNetworkConfig:   s.CubeNetworkConfig,
 		LegacyCubeVSContext: s.CubeNetworkConfig,
-		DNSAllowOutCIDRs:    s.DNSAllowOutCIDRs,
+		ExplicitDNSCIDRs:    s.ExplicitDNSCIDRs,
 		PersistMetadata:     s.PersistMetadata,
 	}
 	return json.Marshal(&disk)
@@ -103,7 +99,9 @@ func (s *persistedState) UnmarshalJSON(data []byte) error {
 	} else {
 		s.CubeNetworkConfig = disk.LegacyCubeVSContext
 	}
-	s.DNSAllowOutCIDRs = disk.DNSAllowOutCIDRs
+	// Legacy dnsAllowOutCIDRs included defaults, even ones never granted.
+	// Replay the saved policy as-is, but don't infer grants for its replacement.
+	s.ExplicitDNSCIDRs = disk.ExplicitDNSCIDRs
 	s.PersistMetadata = disk.PersistMetadata
 	return nil
 }

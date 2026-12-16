@@ -59,6 +59,7 @@ type CubeRootfsInfo struct {
 	Overlay    *CubeRootfsOverlayInfo `json:"overlay_info,omitempty"`
 	Mounts     []CubeRootfsMount      `json:"mounts,omitempty"`
 	PmemFile   string                 `json:"pmem_file,omitempty"`
+	PmemSize   int64                  `json:"-"`
 	ErofsImage *ErofsImagePath        `json:"ero_image,omitempty"`
 }
 
