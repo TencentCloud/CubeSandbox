@@ -603,6 +603,11 @@ func (l *local) genSandboxOptions(ctx context.Context, realReq *cubebox.RunCubeS
 			constants.AnnotationsSandboxDNS: string(data),
 		}))
 	}
+	if value, ok := shimRPCTimeoutAnnotationValue(config.GetConfig()); ok {
+		additionalSandboxOpt = append(additionalSandboxOpt, oci.WithAnnotations(map[string]string{
+			constants.AnnotationsShimRPCTimeout: value,
+		}))
+	}
 	err = l.genImageReferenceForCubebox(ctx, flowOpts, sandBox)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate image reference for cubebox: %w", err)
@@ -616,6 +621,16 @@ func sandboxDNSLinesFromContainers(realReq *cubebox.RunCubeSandboxRequest) ([]st
 		return nil, err
 	}
 	return cfg.AnnotationLines(), nil
+}
+
+// shimRPCTimeoutAnnotationValue maps the shim_rpc_timeout_ms dynamicconf
+// knob to the cube.shim.rpc_timeout_ms annotation value. ok=false when the
+// knob is disabled (0 / config not loaded), keeping the shim defaults.
+func shimRPCTimeoutAnnotationValue(cfg *config.Config) (string, bool) {
+	if cfg == nil || cfg.Common == nil || cfg.Common.ShimRPCTimeoutMs <= 0 {
+		return "", false
+	}
+	return strconv.Itoa(cfg.Common.ShimRPCTimeoutMs), true
 }
 
 func (l *local) genImageReferenceForCubebox(ctx context.Context, flowOpts *workflow.CreateContext, sandBox *cubeboxstore.CubeBox) error {
