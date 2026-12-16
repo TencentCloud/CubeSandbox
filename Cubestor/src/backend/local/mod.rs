@@ -24,6 +24,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::backend::overlay::format::{unix_time, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
 use crate::backend::overlay::{
     align4096, bitmap_bytes, chunk_crc_begin, chunk_delta_bitmap_begin, chunk_meta_begin,
     crc32c_zero_page, crc_bytes, local_header_update, patch_u32, store_crc32c, volume_image_len,
@@ -230,6 +231,11 @@ pub fn resize(dir: &Path, name: &str, new_size: u64) -> Result<()> {
         return Err(Error::ebusy(format!("{name} is in use")));
     }
     let info = read_header(fd.as_raw_fd())?;
+    if (info.local_flags & CUBESTOR_L_F_READONLY) != 0 {
+        return Err(Error::erofs(format!(
+            "{name}: readonly volume cannot be resized"
+        )));
+    }
     let next = info.grown_to(new_size)?;
     let end = volume_image_len(
         next.chunk_meta_offset,
@@ -272,11 +278,29 @@ pub fn resize(dir: &Path, name: &str, new_size: u64) -> Result<()> {
     );
     pwrite_full(fd.as_raw_fd(), &raw, 0)
         .map_err(|e| Error::from_io(&format!("write header {name}"), e))?;
+    if info.local_header_present && (info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0 {
+        let mut updated = info;
+        updated.local_flags &= !CUBESTOR_L_F_RECLAIMABLE;
+        updated.last_meta_write_time = unix_time();
+        let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
+        pread_full(fd.as_raw_fd(), &mut local_raw, updated.local_header_begin)
+            .map_err(|e| Error::from_io(&format!("read local header {name}"), e))?;
+        local_header_update(&mut local_raw, &updated);
+        pwrite_full(fd.as_raw_fd(), &local_raw, updated.local_header_begin)
+            .map_err(|e| Error::from_io(&format!("write local header {name}"), e))?;
+    }
     fdatasync_fd(fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("sync {name}"), e))?;
     Ok(())
 }
 
-pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> Result<()> {
+pub fn clone(
+    dir: &Path,
+    src: &str,
+    dst: &str,
+    priority: u32,
+    follow: bool,
+    readonly: bool,
+) -> Result<()> {
     check_name(src)?;
     check_name(dst)?;
     if src == dst {
@@ -338,7 +362,11 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
     };
     info.base_uuid = base_hash;
     info.priority = priority;
-    info.local_flags = if follow { CUBESTOR_L_F_FOLLOW } else { 0 };
+    let mut local_flags = if follow { CUBESTOR_L_F_FOLLOW } else { 0 };
+    if readonly {
+        local_flags |= CUBESTOR_L_F_READONLY;
+    }
+    info.local_flags = local_flags;
     info.sync_state = crate::backend::overlay::format::CUBESTOR_SYNC_SYNCED;
     for chunk in 0..info.chunk_count {
         let delta_begin = chunk_delta_bitmap_begin(

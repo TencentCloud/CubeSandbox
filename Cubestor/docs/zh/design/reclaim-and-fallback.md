@@ -12,11 +12,11 @@
 | --- | --- |
 | 0 | 不删。命令行上是试运行，只列出级别 1 / 2 会删的候选 |
 | 1 | 删除共享基线里已经没有同名文件的本地层。基线不在了，这份本地层不能再给其他节点用，也没有另一份数据可对照 |
-| 2 | 先做级别 1，再按 priority 从低到高删除已发布的本地层，直到空闲空间达到 high。已发布数据在基线上还有一份，本地层以后可用 `prepare` 再做出来。这是默认 |
+| 2 | 先做级别 1，再按 priority 从低到高删除带 `SYNCED` 或 `RECLAIMABLE` 标志（且共享基线为 `FULL`）的本地层，直到空闲空间达到 high。基线上已有完整副本，本地层以后可用 `prepare` 再做出来。这是默认 |
 
 不会在级别 2 里被删的：
 
-- 还没发布的本地层（上面的写入还没进共享基线）
+- 还没发布且不带 `RECLAIMABLE` 标志的本地层（上面的写入还没进共享基线）
 - 带 `FALLBACK` 的卷（正在把新写入接到基线上）
 - 正被设备打开的卷
 
@@ -25,6 +25,26 @@
 回收锁是本地目录里的 `.reclaim.lock`。发布与回收共用这把锁，避免一边发布一边把源文件删掉。
 
 priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint` / `template` / `image` 只是创建时把 priority 写成 0 / 10 / 20 / 30 / 40。
+
+## `RECLAIMABLE` 与 `READONLY` 本地策略标记
+
+级别 2 回收判定本地层可释放的条件为：`sync_state == SYNCED` **或** `local_flags` 同时置有 `CUBESTOR_L_F_RECLAIMABLE`（`0x8`）与 `CUBESTOR_L_F_READONLY`（`0x10`），且同名共享基线存在、带有 `CUBESTOR_G_F_FULL` 并通过全部安全校验（几何兼容、无 `FALLBACK`、无 `follow` 环、成功拿到排他锁；带 `follow` 子卷的父卷会按 `dynamic_priority` 排在子卷之后回收）。**可写卷不允许携带 `RECLAIMABLE`**。
+
+`CUBESTOR_L_F_READONLY`（`0x10`）提供卷级只读保护：数据面在 `device_writes_closed()` 拒绝所有设备写入（返回 `EROFS`），并通过 `Session::info().writable = false` 让 NBD / NVMe / ublk 前端对外通告只读，同时**保持 `shared -> local` 的 `shared-cache` 读缓存 copy-up 正常工作**。
+
+典型分工与生命周期：
+
+1. **自动置位（`sync` / overlay `import`）**：发布完成后，源节点本地层同时获得 `SYNCED`、`CUBESTOR_L_F_RECLAIMABLE` 与 `CUBESTOR_L_F_READONLY`（`SYNCED` 自身仍保持已发布不可写语义；同时置 `READONLY` 使源节点与跨节点只读缓存呈现一致的策略标记）。
+2. **控制面显式打标（`prepare` / `clone` / `set-local-flags` / `clear-local-flags`）**：普通 `prepare` / `clone` 默认不自动打 `RECLAIMABLE` 或 `READONLY`；控制面在物化跨节点只读缓存（如共享 OS `image`、跨节点只读 `template`/`snapshot`/`checkpoint` 父卷与内存卷）时必须同时传 `--readonly --reclaimable`（单独传 `--reclaimable` 会被拒绝；若卷仍带 `RECLAIMABLE`，单独执行 `clear-local-flags --readonly` 也会被拒绝，需一并传 `--reclaimable`）。`set-local-flags` / `clear-local-flags` 仅开放 `--readonly` / `--reclaimable`，不暴露内部位 `follow`/`delta`/`fallback`。
+3. **读操作与 `shared-cache` copy-up 保持不变**：缓存共享基线的干净数据块到本地层（`CUBESTOR_FROM_SHARED`）不产生未发布写入，不会清除 `RECLAIMABLE` 或 `READONLY`。
+4. **发生未发布本地变更时自动清除 `RECLAIMABLE`**：
+   - **首次设备写**（`pwrite` / `write_zeroes`）：对未标 `READONLY` 的可写卷，`stamp_device_write()` 会立刻清除内存与本地头映射中的 `RECLAIMABLE` 并置 `flags_dirty` 刷盘落盘。
+   - **进入 `shared_fallback`**：`enter_shared_fallback()` 显式清除 `RECLAIMABLE`。
+   - **扩容（`cubestorcli resize`）**：拒绝带 `READONLY` 的卷；对可写卷扩容后自动清除 `RECLAIMABLE`。
+   - **离线修复（`cubestorcli check --fix`）**：`note_metadata_changed()` 在把 `SYNCED` 降级回 `UNSYNCED` 的同时清除 `RECLAIMABLE`，保护修复后的本地层在重新 `sync` 前不被回收。
+5. **`clone` 不继承**：新克隆出来的子卷仅按 `FOLLOW`/`DELTA`（及本次显式传入的策略标记）重建 `local_flags`，不继承父卷的 `RECLAIMABLE` 或 `READONLY`。
+
+日志字段向后兼容：若 `sync_state == SYNCED` 仍输出 `reason=synced`；仅凭 `CUBESTOR_L_F_RECLAIMABLE` 满足条件时输出 `reason=reclaimable`。`0x8` 与 `0x10` 均属于本地兼容标志位，旧版本二进制会安全忽略。
 
 ## 水位
 
@@ -41,7 +61,7 @@ priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint
 **回退**发生在设备写路径上：本地可用空间降到 `shared-fallback-low`（默认 2048 MiB）及以下时，这一卷新的设备写入不再进本地层，改写到共享基线对应块；本地映射清成「没有这一块」，并打上 `FALLBACK`。空间涨回 `shared-fallback-high`（默认 4096 MiB）后，再恢复写本地。这是单节点磁盘告急时的退路，不是多写者协议——多个节点若同时因空间不足写同一份基线，会互相覆盖。
 
 - 非 remap 卷进入回退前会将本地已加载的 `alloc_bitmap` 前缀合并到共享基线，防止基线分配出已被本地占用的块号。
-- 带 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` 的卷使用独立懒加载的 `SharedAllocTrack` 跟踪共享基线位图，**不会**合并本地位图给共享基线，也**不会**清零本地 `alloc_loaded`；直写共享基线并清掉 `local_map[page]` 时会同步释放本地位图中对应的旧 `lblk` 槽位，避免反复进出回退造成本地块号泄漏。级别 2 回收同样会跳过带 `FALLBACK` 或 `UNSYNCED` 的 remap 卷，并在 `sync` 完成后可安全回收。
+- 带 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` 的卷使用独立懒加载的 `SharedAllocTrack` 跟踪共享基线位图，**不会**合并本地位图给共享基线，也**不会**清零本地 `alloc_loaded`；直写共享基线并清掉 `local_map[page]` 时会同步释放本地位图中对应的旧 `lblk` 槽位，避免反复进出回退造成本地块号泄漏。级别 2 回收同样会跳过带 `FALLBACK` 或无 `RECLAIMABLE` 标记的 `UNSYNCED` remap 卷，并在 `SYNCED` 或标记 `RECLAIMABLE`（且共享基线 `FULL`）时安全回收。
 
 回退期间热路径打到共享存储，性能和稳定性都会大幅下降。生产环境要做好本地容量监控和管理，尽量不要进入回退；回退只当最后手段，不能当常态。
 

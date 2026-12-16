@@ -115,11 +115,18 @@ Overlay only. Default level is 2. Level 0 lists candidates without deleting. Lev
 
 Marks already-mapped local data blocks with `FROM_SHARED`. Reads still come from the local file, while the next `sync` skips those blocks. `--name` may be repeated.
 
+### set-local-flags / clear-local-flags
+
+`cubestorcli set-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+`cubestorcli clear-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+
+Sets or clears user-controllable local header policy flags (`--readonly`, `--reclaimable`) on an offline local image. At least one flag must be specified explicitly; internal consistency flags (`follow`, `delta`, `fallback`) cannot be modified manually. Writable volumes cannot carry `RECLAIMABLE`: setting `--reclaimable` requires `READONLY` (overlay only), and clearing `--readonly` while `RECLAIMABLE` is set requires also passing `--reclaimable`. `--name` may be repeated with `--local-dir` (or `--dir`).
+
 ### prepare
 
-`cubestorcli prepare --name NAME [--local-block-remap[=BOOL]]`
+`cubestorcli prepare --name NAME [--readonly] [--reclaimable] [--local-block-remap[=BOOL]]`
 
-On `overlay`, creates a local layer from the shared baseline header without copying data blocks. `--name` may be repeated. `--local-block-remap` overrides `local-block-remap` from `--config` when creating a new local image (an existing valid local file keeps its stored feature bit). **Compatibility**: enabling `--local-block-remap=true` sets `local_incompat_features = 0x1` on the local file only (the shared baseline format is unchanged); older `cubestord` / `cubestorcli` versions safely refuse to open, `sync`, or `check --fix` that local file. On `local`, there is no second file so it succeeds immediately.
+On `overlay`, creates a local layer from the shared baseline header without copying data blocks. `--name` may be repeated. `--readonly` / `--reclaimable` tag newly materialized local images with policy flags (the fast path leaves an already-present local file untouched; use `set-local-flags` / `clear-local-flags` to modify existing files offline). `clone` also accepts `--readonly` / `--reclaimable` when creating a local clone. `--local-block-remap` overrides `local-block-remap` from `--config` when creating a new local image (an existing valid local file keeps its stored feature bit). **Compatibility**: enabling `--local-block-remap=true` sets `local_incompat_features = 0x1` on the local file only (the shared baseline format is unchanged); older `cubestord` / `cubestorcli` versions safely refuse to open, `sync`, or `check --fix` that local file. On `local`, there is no second file so it succeeds immediately.
 
 ### info
 

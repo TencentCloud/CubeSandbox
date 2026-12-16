@@ -115,11 +115,18 @@ overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映�
 
 给已经映射的数据块置上“来自共享”。之后的读仍读本地文件，但下一次发布会跳过这些块。`--name` 可以重复。
 
+### set-local-flags / clear-local-flags
+
+`cubestorcli set-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+`cubestorcli clear-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+
+在离线本地镜像头上设置或清除用户策略类 local flags（`--readonly`、`--reclaimable`），至少需显式指定一个标记位；系统内部位（`follow`、`delta`、`fallback`）不可手动修改。可写卷不允许携带 `RECLAIMABLE`：设置 `--reclaimable` 要求目标卷同时具备 `READONLY`（仅 overlay 支持），清除 `--readonly` 时若卷上仍有 `RECLAIMABLE` 需一并传 `--reclaimable`。`--name` 可配合 `--local-dir`（或 `--dir`）重复指定。
+
 ### prepare
 
-`cubestorcli prepare --name NAME [--local-block-remap[=BOOL]]`
+`cubestorcli prepare --name NAME [--readonly] [--reclaimable] [--local-block-remap[=BOOL]]`
 
-overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 可以重复。新建稀疏本地层时，`--local-block-remap` 可覆盖 `--config` 中的 `local-block-remap`（已存在的有效本地层保持原特性位不变）。**兼容性提示**：开启 `--local-block-remap=true` 仅在本地头置 `local_incompat_features = 0x1`（共享基线格式不变），旧版本 `cubestord` / `cubestorcli` 会安全拒绝打开、`sync` 或 `check --fix` 该本地文件。local 后端没有第二份文件，直接成功。
+overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 可以重复。`--readonly` / `--reclaimable` 用于在新建本地层时写入策略标记（已存在有效本地层的快路径保持原标记不变，修改存量文件请用 `set-local-flags` / `clear-local-flags`）。`clone` 同样支持 `--readonly` / `--reclaimable` 为新克隆的本地层打标。新建稀疏本地层时，`--local-block-remap` 可覆盖 `--config` 中的 `local-block-remap`（已存在的有效本地层保持原特性位不变）。**兼容性提示**：开启 `--local-block-remap=true` 仅在本地头置 `local_incompat_features = 0x1`（共享基线格式不变），旧版本 `cubestord` / `cubestorcli` 会安全拒绝打开、`sync` 或 `check --fix` 该本地文件。local 后端没有第二份文件，直接成功。
 
 ### info
 

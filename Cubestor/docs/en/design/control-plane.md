@@ -108,7 +108,7 @@ On the local backend, `sync` accepts rate-limit flags and copies no data (there 
 - With plugin / gRPC shared: remove via the plugin control plane; local files are removed on this host.
 - **local backend**: deletes the single file under `--dir`.
 
-Unlike reclaim: `delete` is an explicit user remove; `reclaim` drops local layers by policy after sync or when shared is gone. See [reclaim-and-fallback.md](reclaim-and-fallback.md).
+Unlike reclaim: `delete` is an explicit user remove; `reclaim` drops local layers by policy when synced, marked `RECLAIMABLE` (with a `FULL` shared baseline), or when shared is gone. See [reclaim-and-fallback.md](reclaim-and-fallback.md).
 
 ## Typical remote sequence
 
