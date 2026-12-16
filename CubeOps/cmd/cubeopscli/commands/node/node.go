@@ -69,7 +69,7 @@ var NodeCommand = cli.Command{
 			Usage:     "delete isolated, empty node(s)",
 			ArgsUsage: "<node-id> [node-id ...]",
 			Flags: []cli.Flag{
-				cli.BoolFlag{Name: "force", Usage: "delete without verifying sandbox inventory"},
+				cli.BoolFlag{Name: "force", Usage: "skip deletion checks and force-clean residual control-plane records and volume references (isolation still required)"},
 				cli.BoolFlag{Name: "json", Usage: "print raw json response"},
 			},
 			Action: deleteAction,

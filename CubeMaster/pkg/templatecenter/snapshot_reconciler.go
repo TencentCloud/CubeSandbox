@@ -597,67 +597,61 @@ func evictSnapshotStorageState(nodeID, nodeIP string) {
 	nodeID = strings.TrimSpace(nodeID)
 	nodeIP = strings.TrimSpace(nodeIP)
 	owned := func(state snapshotStorageState) bool {
-		if nodeID == "" {
-			return nodeIP != "" && (state.NodeIP == nodeIP || state.NodeID == "")
+		if nodeID != "" {
+			if state.NodeID != "" {
+				return state.NodeID == nodeID
+			}
+			return nodeIP != "" && state.NodeIP == nodeIP
 		}
-		return state.NodeID == "" || state.NodeID == nodeID
+		if nodeIP == "" {
+			return false
+		}
+		return state.NodeID == "" && state.NodeIP == nodeIP
 	}
-	found := make([][2]string, 0, 2)
-	visited := make(map[string]struct{}, 4)
+	deleted := make(map[string][2]string, 2)
 	snapshotStorageCache.Lock()
-	var visit func(key string)
-	visit = func(key string) {
-		if key == "" {
-			return
-		}
-		if _, seen := visited[key]; seen {
-			return
-		}
-		visited[key] = struct{}{}
-		state, ok := snapshotStorageCache.byNode[key]
-		if !ok || !owned(state) {
-			return
-		}
-		found = append(found, [2]string{state.NodeID, state.NodeIP})
-		visit(state.NodeID)
-		visit(state.NodeIP)
-	}
-	visit(nodeID)
-	visit(nodeIP)
-	if nodeID != "" {
-		visited[nodeID] = struct{}{}
-	}
-	for key := range visited {
-		if state, ok := snapshotStorageCache.byNode[key]; ok && !owned(state) {
+	for key, state := range snapshotStorageCache.byNode {
+		if !owned(state) {
 			continue
 		}
 		delete(snapshotStorageCache.byNode, key)
+		if state.NodeID != "" || state.NodeIP != "" {
+			deleted[state.NodeID+"|"+state.NodeIP] = [2]string{state.NodeID, state.NodeIP}
+		}
 	}
 	snapshotStorageCache.Unlock()
-	localcache.DeleteSnapshotStorageState(nodeID, nodeIP)
-	metricSeen := make(map[string]struct{}, len(found)+1)
-	for _, pair := range append(found, [2]string{nodeID, nodeIP}) {
+	if nodeID != "" || nodeIP != "" {
+		deleted[nodeID+"|"+nodeIP] = [2]string{nodeID, nodeIP}
+	}
+	for _, pair := range deleted {
 		if pair[0] == "" && pair[1] == "" {
 			continue
 		}
-		key := pair[0] + "|" + pair[1]
-		if _, dup := metricSeen[key]; dup {
-			continue
-		}
-		metricSeen[key] = struct{}{}
 		deleteSnapshotStorageModeMetric(pair[0], pair[1])
 	}
 }
 
 func cacheSnapshotStorageState(nodeID, nodeIP string, state snapshotStorageState) {
+	// An in-flight metrics refresh must not resurrect a node that has already
+	// left the loaded cluster view.
+	if localcache.IsNodeViewReady() && !nodeInClusterView(nodeID, nodeIP) {
+		return
+	}
 	snapshotStorageCache.Lock()
-	defer snapshotStorageCache.Unlock()
+	if state.NodeID != "" {
+		for key, existing := range snapshotStorageCache.byNode {
+			if existing.NodeID == state.NodeID && key != state.NodeID && key != state.NodeIP {
+				delete(snapshotStorageCache.byNode, key)
+			}
+		}
+	}
 	if nodeID != "" {
 		snapshotStorageCache.byNode[nodeID] = state
 	}
 	if nodeIP != "" {
 		snapshotStorageCache.byNode[nodeIP] = state
 	}
+	snapshotStorageCache.Unlock()
 	localcache.SetSnapshotStorageState(localcache.SnapshotStorageState{
 		NodeID:        firstNonEmpty(state.NodeID, nodeID),
 		NodeIP:        firstNonEmpty(state.NodeIP, nodeIP),

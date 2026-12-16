@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -115,26 +116,27 @@ func (svc *NodeService) DeleteNode(ctx context.Context, nodeID string, force boo
 		detail = "force=true"
 	}
 	if client != nil {
-		summary, err := cleanupDeletedNodeWithRetry(ctx, client, nodeID, nodeIP, force)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		summary, err := cleanupDeletedNodeWithRetry(cleanupCtx, client, nodeID, nodeIP, force)
+		cleanupCancel()
 		if err != nil {
 			detail += " cleanup=failed"
-			if recErr := svc.recordOperation(ctx, nodeID, model.OpDelete, "internal", truncateOperationDetail(detail)); recErr != nil {
-				logging.G(ctx).Warnf("nodemgmt: delete record operation failed: node=%s: %v", nodeID, recErr)
-			}
+			svc.recordDeleteOperation(ctx, nodeID, detail)
 			logging.G(ctx).Errorf("nodemgmt: CubeMaster cleanup failed after node removal from CubeOps: node=%s: %v", nodeID, err)
-			return before, fmt.Errorf("%w: node %s was removed from CubeOps but CubeMaster cleanup failed: %v; retry CubeMaster internal API POST /internal/v1/nodes/%s/cleanup (force=%t)",
-				ErrNodeCleanupFailed, nodeID, err, nodeID, force)
+			body := cleanupRetryBody(nodeIP, force)
+			return before, fmt.Errorf("%w: node %s was removed from CubeOps but CubeMaster cleanup failed: %v; retry CubeMaster internal API POST /internal/v1/nodes/%s/cleanup with body %s",
+				ErrNodeCleanupFailed, nodeID, err, nodeID, body)
 		}
-		detail += fmt.Sprintf(" cleanup=ok replicas=%d templates=%d placements=%d jobs=%d snapshots=%d force_sandboxes=%d",
+		detail += fmt.Sprintf(" cleanup=ok replicas=%d templates=%d placements=%d jobs=%d snapshots=%d force_sandboxes=%d force_pause_bindings=%d",
 			summary.ReplicasDeleted, summary.TemplatesRefreshed, summary.PlacementsDeleted,
-			summary.JobsFailed, summary.LocalSnapshotsFailed, summary.ForceSandboxesDestroyed)
-		logging.G(ctx).Infof("nodemgmt: CubeMaster node cleanup done: node=%s replicas=%d templates=%d placements=%d jobs=%d snapshots=%d force_sandboxes=%d",
+			summary.JobsFailed, summary.LocalSnapshotsFailed, summary.ForceSandboxesDestroyed,
+			summary.ForcePauseBindingsDeleted)
+		logging.G(ctx).Infof("nodemgmt: CubeMaster node cleanup done: node=%s replicas=%d templates=%d placements=%d jobs=%d snapshots=%d force_sandboxes=%d force_pause_bindings=%d",
 			nodeID, summary.ReplicasDeleted, summary.TemplatesRefreshed, summary.PlacementsDeleted,
-			summary.JobsFailed, summary.LocalSnapshotsFailed, summary.ForceSandboxesDestroyed)
+			summary.JobsFailed, summary.LocalSnapshotsFailed, summary.ForceSandboxesDestroyed,
+			summary.ForcePauseBindingsDeleted)
 	}
-	if err := svc.recordOperation(ctx, nodeID, model.OpDelete, "internal", truncateOperationDetail(detail)); err != nil {
-		logging.G(ctx).Warnf("nodemgmt: delete record operation failed: node=%s: %v", nodeID, err)
-	}
+	svc.recordDeleteOperation(ctx, nodeID, detail)
 
 	logging.G(ctx).Infof("nodemgmt: node deleted: node=%s force=%t", nodeID, force)
 	return before, nil
@@ -160,19 +162,33 @@ func cleanupDeletedNodeWithRetry(ctx context.Context, client NodeLifecycleClient
 	return nil, lastErr
 }
 
+func (svc *NodeService) recordDeleteOperation(ctx context.Context, nodeID, detail string) {
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := svc.recordOperation(opCtx, nodeID, model.OpDelete, "internal", truncateOperationDetail(detail)); err != nil {
+		logging.G(ctx).Warnf("nodemgmt: delete record operation failed: node=%s: %v", nodeID, err)
+	}
+}
+
+func cleanupRetryBody(nodeIP string, force bool) string {
+	raw, err := json.Marshal(struct {
+		HostIP string `json:"host_ip"`
+		Force  bool   `json:"force"`
+	}{HostIP: nodeIP, Force: force})
+	if err != nil {
+		return fmt.Sprintf(`{"host_ip":%q,"force":%t}`, nodeIP, force)
+	}
+	return string(raw)
+}
+
 func schedulingDisabledFromLabels(labels map[string]string) bool {
 	return labels[model.LabelSchedulingDisabled] == model.LabelSchedulingDisabledValue
 }
-
-var defaultLifecycleClient NodeLifecycleClient
 
 func (svc *NodeService) SetNodeLifecycleClient(client NodeLifecycleClient) {
 	svc.lifecycleClientFn = client
 }
 
 func (svc *NodeService) lifecycleClient() NodeLifecycleClient {
-	if svc.lifecycleClientFn != nil {
-		return svc.lifecycleClientFn
-	}
-	return defaultLifecycleClient
+	return svc.lifecycleClientFn
 }

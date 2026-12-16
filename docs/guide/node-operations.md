@@ -336,13 +336,11 @@ Batch deletion attempts every node; a single failure does not stop the rest, and
 - **Online node**: verifies both live sandboxes on the host and control-plane records (running sandboxes, paused sandboxes, and snapshot references).
 - **Stopped, unreachable, or `mark-down` node**: skips host connectivity checks and verifies only that control-plane records are clear.
 
-In an emergency, you can skip sandbox checks with forced deletion (the node must still be isolated):
+In an emergency, forced deletion skips sandbox checks (isolation is still required) and clears residual control-plane sandbox records and volume references:
 
 ```bash
 cubeopscli node rm --force <node_id>
 ```
-
-`--force` clears residual control-plane sandbox records and releases volume references for the node.
 
 ### Delete with the internal API
 
@@ -357,7 +355,7 @@ Common failures:
 
 - `404 Not Found`: the node does not exist.
 - `409 Conflict`: the node is not isolated or still has remaining sandbox records (the error message includes the specific counts).
-- `502 Bad Gateway`: control-plane verification or cleanup failed; follow the error message to restore connectivity and retry, or use `--force` if appropriate.
+- `502 Bad Gateway`: CubeMaster verification or cleanup failed. Retry `DELETE` after restoring connectivity if verification failed; if the error states the node was already removed and cleanup failed, retry the cleanup request shown in the error before restarting Cubelet.
 
 Deletion is not a permanent ban. If Cubelet restarts on that host later, it can register again under the same node ID.
 

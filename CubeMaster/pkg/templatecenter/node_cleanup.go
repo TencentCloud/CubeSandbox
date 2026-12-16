@@ -113,7 +113,7 @@ func ReleaseSnapshotRuntimeRefsByNode(ctx context.Context, nodeID, reason string
 // CleanupDeletedNode removes node-bound replica metadata, artifact placements,
 // in-flight build jobs and origin-local snapshots, then recomputes affected
 // template statuses. Shared-storage package metadata rows are preserved (and
-// re-anchored to a live compatible node when possible). It is idempotent.
+// re-anchored to a live compatible node when possible). Safe to retry.
 func CleanupDeletedNode(ctx context.Context, nodeID string) (*NodeCleanupResult, error) {
 	if !isReady() {
 		return nil, ErrTemplateStoreNotInitialized
@@ -132,7 +132,7 @@ func CleanupDeletedNode(ctx context.Context, nodeID string) (*NodeCleanupResult,
 		return res, err
 	}
 
-	affectedTemplates := make(map[string]struct{})
+	var cleanupErr error
 	for i := range rows {
 		row := rows[i]
 		templateID := strings.TrimSpace(row.TemplateID)
@@ -191,18 +191,18 @@ func CleanupDeletedNode(ctx context.Context, nodeID string) (*NodeCleanupResult,
 				return res, err
 			}
 			if moved {
-				affectedTemplates[templateID] = struct{}{}
+				if err := refreshTemplateAfterNodeRemoval(ctx, templateID, res); err != nil {
+					cleanupErr = errors.Join(cleanupErr, err)
+				}
 			}
 			continue
 		}
 
-		deleted, err := deleteNodeCleanupReplicaRow(ctx, row.ID)
-		if err != nil {
+		// Delete the replica row and refresh the template status atomically so a
+		// later placement/job/snapshot failure cannot strand the template READY
+		// with zero replicas.
+		if err := deleteTemplateReplicaAndRefresh(ctx, nodeID, templateID, row.ID, res); err != nil {
 			return res, err
-		}
-		if deleted {
-			res.ReplicasDeleted++
-			affectedTemplates[templateID] = struct{}{}
 		}
 	}
 
@@ -232,13 +232,81 @@ func CleanupDeletedNode(ctx context.Context, nodeID string) (*NodeCleanupResult,
 	}
 	res.LocalSnapshotsFailed = failedSnapshots
 
-	var cleanupErr error
-	for templateID := range affectedTemplates {
-		if err := refreshTemplateAfterNodeRemoval(ctx, templateID, res); err != nil {
-			cleanupErr = errors.Join(cleanupErr, err)
-		}
-	}
 	return res, cleanupErr
+}
+
+// deleteTemplateReplicaAndRefresh hard-deletes the node's replica row and
+// converges the template definition status in one transaction.
+func deleteTemplateReplicaAndRefresh(ctx context.Context, nodeID, templateID string, rowID uint, res *NodeCleanupResult) error {
+	var remaining []ReplicaStatus
+	var refreshed bool
+	var deleted int64
+	err := withTemplateWriteLock(templateID, func() error {
+		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			del := tx.Unscoped().Table(constants.TemplateReplicaTableName).
+				Where("id = ? AND node_id = ? AND template_id = ?", rowID, nodeID, templateID).
+				Delete(&models.TemplateReplica{})
+			if del.Error != nil {
+				return del.Error
+			}
+			if del.RowsAffected > 0 {
+				deleted = del.RowsAffected
+			}
+
+			def, err := lockTemplateDefinitionTx(tx, templateID)
+			if err != nil {
+				if errors.Is(err, ErrTemplateNotFound) {
+					return nil
+				}
+				return err
+			}
+			if def.Status != StatusReady && def.Status != StatusPartiallyReady {
+				return nil
+			}
+
+			var rows []models.TemplateReplica
+			if err := tx.Table(constants.TemplateReplicaTableName).
+				Where("template_id = ? AND deleted_at IS NULL", templateID).
+				Order("node_id asc").
+				Find(&rows).Error; err != nil {
+				return err
+			}
+			remaining = make([]ReplicaStatus, 0, len(rows))
+			for _, row := range rows {
+				remaining = append(remaining, replicaModelToStatus(row))
+			}
+			status, lastError := summarizeStatus(remaining)
+			if len(remaining) == 0 {
+				status = StatusFailed
+				lastError = "no ready replicas remaining after node removal"
+			}
+			update := tx.Table(constants.TemplateDefinitionTableName).
+				Where("template_id = ? AND deleted_at IS NULL", templateID).
+				Updates(map[string]any{
+					"status":     status,
+					"last_error": lastError,
+					"updated_at": time.Now(),
+				})
+			if update.Error != nil {
+				return update.Error
+			}
+			refreshed = true
+			return nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	res.ReplicasDeleted += deleted
+	invalidateTemplateCaches(templateID)
+	if len(remaining) > 0 {
+		setTemplateLocalityCache(templateID, remaining)
+		registerReadyTemplateReplicas(templateID, remaining)
+	}
+	if refreshed {
+		res.TemplatesRefreshed++
+	}
+	return nil
 }
 
 func deleteNodeCleanupReplicaRow(ctx context.Context, id uint) (bool, error) {
@@ -252,11 +320,12 @@ func deleteNodeCleanupReplicaRow(ctx context.Context, id uint) (bool, error) {
 }
 
 // keepSnapshotReplicaRow reports whether a snapshot replica row on the deleted
-// node must be preserved as shared package metadata. Only cross-node restorable
-// snapshots retain metadata; a failed/tombstone row is always removed, and when
-// another READY row already carries the snapshot metadata the old row can go.
+// node must be preserved as shared package metadata. Only a READY snapshot
+// that is cross-node restorable keeps one metadata anchor row; failed/tombstone
+// snapshots and duplicate rows are always removed.
 func keepSnapshotReplicaRow(ctx context.Context, rec *models.SnapshotRecord, row models.TemplateReplica) (bool, error) {
-	if rec == nil || row.Status != ReplicaStatusReady || row.CleanupRequired {
+	if rec == nil || !strings.EqualFold(strings.TrimSpace(rec.Status), StatusReady) ||
+		row.Status != ReplicaStatusReady || row.CleanupRequired {
 		return false, nil
 	}
 	if !restoreplace.CanCrossNode(rec.Backend, rec.RemoteStatus) {
@@ -401,14 +470,18 @@ func failSnapshotsLosingOriginNode(ctx context.Context, nodeID string) (int64, e
 		if restoreplace.CanCrossNode(rec.Backend, rec.RemoteStatus) {
 			continue
 		}
+		values := map[string]any{
+			"status":     StatusFailed,
+			"last_error": "origin node deleted",
+			"updated_at": time.Now(),
+		}
+		if constants.IsRemoteTrackedBackend(rec.Backend) {
+			values["remote_status"] = constants.RemoteStatusFailed
+		}
 		update := store.db.WithContext(ctx).Table(constants.SnapshotTableName).
 			Where("snapshot_id = ? AND status IN ? AND deleted_at IS NULL",
 				rec.SnapshotID, []string{StatusReady, StatusCreating}).
-			Updates(map[string]any{
-				"status":     StatusFailed,
-				"last_error": "origin node deleted",
-				"updated_at": time.Now(),
-			})
+			Updates(values)
 		if update.Error != nil {
 			return failed, update.Error
 		}
@@ -441,20 +514,18 @@ func refreshTemplateAfterNodeRemoval(ctx context.Context, templateID string, res
 		}
 		touched := false
 		if len(remaining) == 0 {
-			if !constants.IsSharedRemoteBackend(def.StorageBackend) {
-				update := store.db.WithContext(ctx).Table(constants.TemplateDefinitionTableName).
-					Where("template_id = ? AND deleted_at IS NULL AND status IN ?",
-						templateID, []string{StatusReady, StatusPartiallyReady}).
-					Updates(map[string]any{
-						"status":     StatusFailed,
-						"last_error": "no ready replicas remaining after node removal",
-						"updated_at": time.Now(),
-					})
-				if update.Error != nil {
-					return update.Error
-				}
-				touched = update.RowsAffected > 0
+			update := store.db.WithContext(ctx).Table(constants.TemplateDefinitionTableName).
+				Where("template_id = ? AND deleted_at IS NULL AND status IN ?",
+					templateID, []string{StatusReady, StatusPartiallyReady}).
+				Updates(map[string]any{
+					"status":     StatusFailed,
+					"last_error": "no ready replicas remaining after node removal",
+					"updated_at": time.Now(),
+				})
+			if update.Error != nil {
+				return update.Error
 			}
+			touched = update.RowsAffected > 0
 		} else {
 			_, err := refreshTemplateReplicaSummary(ctx, templateID, "")
 			if err != nil && !errors.Is(err, ErrTemplateNotFound) {

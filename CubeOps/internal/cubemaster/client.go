@@ -507,45 +507,6 @@ func setTraceHeaders(req *http.Request, rid string) {
 	}
 }
 
-// CountNodeSandboxes returns how many sandboxes CubeMaster reports on hostID.
-// Uses /cube/sandbox/inventory which surfaces cubelet list failures as a
-// non-success ret_code (fail-closed) — see service.ErrSandboxCheckFailed.
-func (c *Client) CountNodeSandboxes(ctx context.Context, hostID string) (int, error) {
-	if hostID == "" {
-		return 0, errors.New("CountNodeSandboxes: host_id is required")
-	}
-	raw, err := c.getWithQuery(ctx, "/cube/sandbox/inventory", map[string]string{
-		"host_id":   hostID,
-		"start_idx": "1",
-		"size":      "1",
-	})
-	if err != nil {
-		return 0, err
-	}
-	var env struct {
-		Ret struct {
-			RetCode int    `json:"ret_code"`
-			RetMsg  string `json:"ret_msg"`
-		} `json:"ret"`
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return 0, fmt.Errorf("count node sandboxes: unmarshal envelope: %w", err)
-	}
-	if env.Ret.RetCode != 0 && env.Ret.RetCode != 200 {
-		return 0, &CMError{RetCode: env.Ret.RetCode, RetMsg: env.Ret.RetMsg}
-	}
-	trimmed := bytes.TrimSpace(env.Data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return 0, errors.New("count node sandboxes: data missing or null (cubelet may be unreachable)")
-	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(env.Data, &items); err != nil {
-		return 0, fmt.Errorf("count node sandboxes: unexpected data shape: %s", string(env.Data))
-	}
-	return len(items), nil
-}
-
 // EvacuateNode rebuilds a lost node's restartable sandboxes elsewhere.
 func (c *Client) EvacuateNode(ctx context.Context, nodeID string, body interface{}) (json.RawMessage, error) {
 	return c.post(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/evacuate", body)

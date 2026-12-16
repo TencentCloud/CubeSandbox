@@ -5,6 +5,7 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -511,6 +512,16 @@ func TestNodeStore_DeleteNode_CleansComponentWarehouseRows(t *testing.T) {
 		if id == "job-1" && errMsg != "node deleted" {
 			t.Fatalf("job-1 error = %q, want node deleted", errMsg)
 		}
+	}
+	if err := env.store.AckPreinstallJob(ctx, "job-1", "node-1", "succeeded", ""); err != sql.ErrNoRows {
+		t.Fatalf("late ack of cancelled preinstall job err = %v, want sql.ErrNoRows", err)
+	}
+	var jobStatus string
+	if err := db.Raw(`SELECT status FROM t_component_preinstall_job WHERE id = ?`, "job-1").Row().Scan(&jobStatus); err != nil {
+		t.Fatalf("read cancelled job: %v", err)
+	}
+	if jobStatus != "cancelled" {
+		t.Fatalf("late ack overwrote cancelled job status to %q", jobStatus)
 	}
 }
 

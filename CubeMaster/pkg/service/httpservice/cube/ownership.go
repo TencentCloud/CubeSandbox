@@ -41,9 +41,10 @@ var (
 	cleanupDeletedNodeFn             = templatecenter.CleanupDeletedNode
 )
 
-// RegisterInternalOwnershipRoutes mounts the node-facing ownership and
-// evacuation routes. They sit outside HMAC for the same reason as the status
-// report: Cubelet cannot sign them and both ends are on the internal network.
+// RegisterInternalOwnershipRoutes mounts the internal ownership, evacuation
+// and node-deletion routes. They sit outside HMAC because they are internal
+// network endpoints reached by Cubelet and CubeOps; the node deletion routes
+// are called by CubeOps only.
 func RegisterInternalOwnershipRoutes(g *gin.RouterGroup) {
 	g.POST("/internal/v1/sandbox-ownership/batch", handleOwnershipBatch)
 	g.POST("/internal/v1/nodes/:node_id/sandboxes/destroy", handleNodeDestroySandboxes)
@@ -341,8 +342,6 @@ func handleNodeDeleteCheck(c *gin.Context) {
 			RequestID:         uuid.NewString(),
 			HostID:            nodeID,
 			InstanceType:      cubebox.InstanceType_cubebox.String(),
-			StartIdx:          1,
-			Size:              1,
 			SkipPauseBindings: true,
 		})
 		if rsp == nil || rsp.Ret == nil || rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
@@ -388,11 +387,17 @@ type nodeCleanupRequest struct {
 }
 
 // handleNodeCleanup removes a deleted node's control-plane metadata. It is
-// idempotent and does not require the node to still be in localcache.
+// idempotent and does not require the node to still be in localcache, but it
+// refuses to clean a node that is still active and schedulable.
 func handleNodeCleanup(c *gin.Context) {
 	nodeID := strings.TrimSpace(c.Param("node_id"))
 	if nodeID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "node_id is required"})
+		return
+	}
+	if n, ok := localcache.GetNode(nodeID); ok && n != nil &&
+		!n.IsMarkedDown() && n.SchedulingAllowed() {
+		c.JSON(http.StatusConflict, gin.H{"error": "refusing cleanup of an active schedulable node"})
 		return
 	}
 	var body nodeCleanupRequest

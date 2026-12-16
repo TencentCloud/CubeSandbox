@@ -24,14 +24,15 @@ import (
 type fakeLifecycleClient struct {
 	mu sync.Mutex
 
-	check      *cubemaster.NodeDeleteCheckResult
-	checkErr   error
-	checkLive  []bool
-	cleanup    *cubemaster.NodeCleanupResult
-	cleanupErr error
-	cleanups   int
-	force      bool
-	nodeIP     string
+	check         *cubemaster.NodeDeleteCheckResult
+	checkErr      error
+	checkLive     []bool
+	cleanup       *cubemaster.NodeCleanupResult
+	cleanupErr    error
+	cleanups      int
+	force         bool
+	nodeIP        string
+	cleanupCtxErr error
 }
 
 func (f *fakeLifecycleClient) CheckNodeDelete(_ context.Context, nodeID string, checkLive bool) (*cubemaster.NodeDeleteCheckResult, error) {
@@ -48,12 +49,13 @@ func (f *fakeLifecycleClient) CheckNodeDelete(_ context.Context, nodeID string, 
 	return &cubemaster.NodeDeleteCheckResult{NodeID: nodeID, CanDelete: true}, nil
 }
 
-func (f *fakeLifecycleClient) CleanupDeletedNode(_ context.Context, nodeID, hostIP string, force bool) (*cubemaster.NodeCleanupResult, error) {
+func (f *fakeLifecycleClient) CleanupDeletedNode(ctx context.Context, nodeID, hostIP string, force bool) (*cubemaster.NodeCleanupResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cleanups++
 	f.force = force
 	f.nodeIP = hostIP
+	f.cleanupCtxErr = ctx.Err()
 	if f.cleanupErr != nil {
 		return nil, f.cleanupErr
 	}
@@ -597,8 +599,8 @@ func TestDeleteNode_CleanupFailureReportsRetryableState(t *testing.T) {
 	_, err := svc.DeleteNode(ctx, "node-1", false)
 	if !errors.Is(err, service.ErrNodeCleanupFailed) ||
 		!strings.Contains(err.Error(), "removed from CubeOps but CubeMaster cleanup failed") ||
-		!strings.Contains(err.Error(), "CubeMaster internal API POST /internal/v1/nodes/node-1/cleanup") {
-		t.Fatalf("expected retryable cleanup error, got %v", err)
+		!strings.Contains(err.Error(), `POST /internal/v1/nodes/node-1/cleanup with body {"host_ip":"node-1","force":false}`) {
+		t.Fatalf("expected retryable cleanup error with retry body, got %v", err)
 	}
 	if client.cleanupCount() != 3 {
 		t.Fatalf("cleanup attempts = %d, want 3", client.cleanupCount())
@@ -678,5 +680,34 @@ func TestUpdateNodeStatus_SteadyHeartbeatSingleRegistrationLookup(t *testing.T) 
 	fs.mu.Unlock()
 	if calls != 1 {
 		t.Fatalf("steady heartbeat GetRegistration calls = %d, want 1", calls)
+	}
+}
+
+func TestDeleteNode_CleanupDetachedContextAndAudit(t *testing.T) {
+	svc, fs := newTestService(t)
+	registerAndIsolate(t, svc, "node-1")
+
+	client := &fakeLifecycleClient{cleanup: &cubemaster.NodeCleanupResult{
+		NodeID: "node-1", ReplicasDeleted: 1, TemplatesRefreshed: 2, ForcePauseBindingsDeleted: 3,
+	}}
+	svc.SetNodeLifecycleClient(client)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := svc.DeleteNode(ctx, "node-1", false); err != nil {
+		t.Fatalf("delete with cancelled request context: %v", err)
+	}
+	client.mu.Lock()
+	cleanupErr := client.cleanupCtxErr
+	client.mu.Unlock()
+	if cleanupErr != nil {
+		t.Fatalf("cleanup context must be detached from client cancellation, got %v", cleanupErr)
+	}
+	ops, err := fs.ListOperations(context.Background(), "node-1", 10)
+	if err != nil {
+		t.Fatalf("list operations: %v", err)
+	}
+	if len(ops) == 0 || !strings.Contains(ops[len(ops)-1].Detail, "force_pause_bindings=3") {
+		t.Fatalf("delete audit detail must include force_pause_bindings, got %+v", ops)
 	}
 }

@@ -297,9 +297,8 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 	} else if wroteVersions {
 		slowPathDBWrite = true
 	}
-	// Only a heartbeat that actually wrote registration-bound state can race
-	// DeleteNode past the UpsertStatus SHARE check; steady heartbeats skip the
-	// extra existence query.
+	// Re-check after a slow-path DB write; steady heartbeats skip the extra
+	// query. DB row locks only serialize DB writes, Redis updates are best-effort.
 	if slowPathDBWrite {
 		if _, err := svc.store.GetRegistration(ctx, nodeID); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -848,9 +847,6 @@ func (svc *NodeService) persistVersions(ctx context.Context, nodeID string, vers
 		return false, nil
 	}
 	if err := svc.store.WriteComponentVersions(ctx, nodeID, versions, inventoryIncomplete); err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
-			logging.G(ctx).Warnf("nodemgmt: persist versions failed: node=%s: %v", nodeID, err)
-		}
 		return false, err
 	}
 	if inventoryIncomplete {

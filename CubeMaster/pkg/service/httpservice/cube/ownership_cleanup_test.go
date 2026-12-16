@@ -363,3 +363,42 @@ func TestHandleNodeCleanup_ForcePreservesCrossNodeResumingPause(t *testing.T) {
 	require.Len(t, pauses, 1)
 	require.Equal(t, "sb-resuming", pauses[0].SandboxID)
 }
+
+func TestHandleNodeCleanup_RefusesActiveSchedulableNode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	_ = newCleanupTestStores(t)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-active", IP: "10.0.0.1", Healthy: true})
+
+	origCleanup := cleanupDeletedNodeFn
+	t.Cleanup(func() { cleanupDeletedNodeFn = origCleanup })
+	called := false
+	cleanupDeletedNodeFn = func(_ context.Context, nodeID string) (*templatecenter.NodeCleanupResult, error) {
+		called = true
+		return &templatecenter.NodeCleanupResult{NodeID: nodeID}, nil
+	}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/internal/v1/nodes/node-active/cleanup", nil)
+	c.Params = gin.Params{{Key: "node_id", Value: "node-active"}}
+	handleNodeCleanup(c)
+	require.Equal(t, http.StatusConflict, w.Code)
+	require.False(t, called)
+	require.Contains(t, w.Body.String(), "active schedulable node")
+
+	// An isolated node is no longer schedulable and may be cleaned up.
+	active, ok := localcache.GetNode("node-active")
+	require.True(t, ok)
+	require.NotNil(t, active)
+	active.SetSchedulingDisabled(true)
+	localcache.UpsertNode(active)
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/internal/v1/nodes/node-active/cleanup", nil)
+	c.Params = gin.Params{{Key: "node_id", Value: "node-active"}}
+	handleNodeCleanup(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.True(t, called)
+	_ = ctx
+}

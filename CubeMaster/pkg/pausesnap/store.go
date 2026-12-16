@@ -235,7 +235,7 @@ func IsResumingOnLiveTarget(rec *Record, lostNodeID, lostNodeIP string) bool {
 		return false
 	}
 	dispatch, ok := ParseResumeMarker(rec.LastError)
-	if !ok || (dispatch.NodeID == "" && dispatch.NodeIP == "") {
+	if !ok {
 		return false
 	}
 	lostNodeID = strings.TrimSpace(lostNodeID)
@@ -245,24 +245,7 @@ func IsResumingOnLiveTarget(rec *Record, lostNodeID, lostNodeIP string) bool {
 	if sameLost {
 		return false
 	}
-	return !dispatchTargetMarkedDown(dispatch.NodeID, dispatch.NodeIP)
-}
-
-func dispatchTargetMarkedDown(nodeID, nodeIP string) bool {
-	nodeID = strings.TrimSpace(nodeID)
-	nodeIP = strings.TrimSpace(nodeIP)
-	if nodeID != "" {
-		if n, ok := localcache.GetNode(nodeID); ok && n != nil {
-			return n.IsMarkedDown()
-		}
-		return false
-	}
-	if nodeIP != "" {
-		if n, ok := localcache.GetNodesByIp(nodeIP); ok && n != nil {
-			return n.IsMarkedDown()
-		}
-	}
-	return false
+	return !localcache.IsNodeMarkedDown(dispatch.NodeID, dispatch.NodeIP)
 }
 
 // BeginResume reserves this READY generation for one specific Create. Preserve

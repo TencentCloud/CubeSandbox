@@ -39,8 +39,8 @@ func (s *gormNodeStore) UpsertStatus(ctx context.Context, status *NodeStatus) er
 	digest := hex.EncodeToString(sum[:])
 
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Serialize with DeleteNode: if the registration is already gone, the
-		// heartbeat must not recreate status rows or later write Redis keys.
+		// Serialize with DeleteNode: a heartbeat must not upsert status for a
+		// deleted node.
 		var reg NodeRegistration
 		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
 			Where("node_id = ?", status.NodeID).Take(&reg).Error; err != nil {

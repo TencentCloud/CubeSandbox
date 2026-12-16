@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet/grpcconn"
@@ -180,5 +181,24 @@ func TestEvictNodeRespectsReusedIP(t *testing.T) {
 	}
 	if _, ok := GetNode("node-new"); !ok {
 		t.Fatal("new node sharing the IP must remain in the node cache")
+	}
+}
+
+func TestIsNodeMarkedDownFallsBackToIP(t *testing.T) {
+	restore := ResetNodeCacheForTest()
+	t.Cleanup(restore)
+
+	SetNodeForTest(&node.Node{
+		InsID: "node-down", IP: "10.0.0.9", Healthy: true,
+		NodeLabels: map[string]string{constants.NodeDispositionLabel: constants.NodeDispositionDown},
+	})
+	if !IsNodeMarkedDown("node-down", "") {
+		t.Fatal("ID lookup must report marked-down node")
+	}
+	if !IsNodeMarkedDown("missing-id", "10.0.0.9") {
+		t.Fatal("IP fallback must report marked-down node")
+	}
+	if IsNodeMarkedDown("missing-id", "10.0.0.99") {
+		t.Fatal("unknown node must not be marked down")
 	}
 }

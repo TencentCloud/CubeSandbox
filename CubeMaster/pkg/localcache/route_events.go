@@ -140,7 +140,7 @@ func (l *local) runSandboxRouteEventsPublisher(ctx context.Context) {
 			recov.WithRecover(func() {
 				if err := publishSandboxRouteEventOnce(ctx, ev); err != nil {
 					recordRouteEventPublish("error")
-					log.G(ctx).Errorf("sandbox route event publish failed, sandbox=%s: %v", ev.SandboxID, err)
+					log.G(ctx).Errorf("route event publish failed, sandbox=%s node=%s: %v", ev.SandboxID, ev.NodeID, err)
 					return
 				}
 				recordRouteEventPublish("ok")

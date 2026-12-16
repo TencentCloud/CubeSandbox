@@ -6,7 +6,9 @@ package templatecenter
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -243,8 +245,6 @@ func TestEvictSnapshotStorageStateClearsCaches(t *testing.T) {
 	snapshotStorageCache.RUnlock()
 	require.False(t, byID)
 	require.False(t, byIP)
-	_, ok := localcache.GetSnapshotStorageState("node-1", "10.0.0.1")
-	require.False(t, ok)
 }
 
 func TestWarmReadyTemplateLocalitySkipsRemovedNode(t *testing.T) {
@@ -421,8 +421,6 @@ func TestEvictSnapshotStorageStateClearsOldIPAndRespectsReuse(t *testing.T) {
 	snapshotStorageCache.RUnlock()
 	require.False(t, oldByID)
 	require.False(t, oldByIP)
-	_, ok := localcache.GetSnapshotStorageState("node-1", "10.0.0.9")
-	require.False(t, ok)
 
 	// A new node reusing the old IP must keep its cached state.
 	cacheSnapshotStorageState("node-new", "10.0.0.9", snapshotStorageState{
@@ -435,7 +433,7 @@ func TestEvictSnapshotStorageStateClearsOldIPAndRespectsReuse(t *testing.T) {
 	snapshotStorageCache.RUnlock()
 	require.True(t, newByID)
 	require.True(t, newByIP)
-	_, ok = localcache.GetSnapshotStorageState("node-new", "10.0.0.9")
+	_, ok := localcache.GetSnapshotStorageState("node-new", "10.0.0.9")
 	require.True(t, ok)
 }
 
@@ -550,5 +548,189 @@ func TestCleanupDeletedNodeInvalidatesFailedSnapshotCaches(t *testing.T) {
 	}
 	if _, ok := templateListCache.Get(templateListCacheKey); ok {
 		t.Fatal("templateListCache entry must be invalidated")
+	}
+}
+
+func TestCleanupDeletedNodeConvergesTemplateBeforePlacementFailure(t *testing.T) {
+	db := newNodeCleanupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.Create(&models.TemplateDefinition{
+		TemplateID: "tpl-retry", Status: StatusReady, InstanceType: "cubebox",
+	}).Error)
+	require.NoError(t, db.Create(&models.TemplateReplica{
+		TemplateID: "tpl-retry", NodeID: "node-a", NodeIP: "10.0.0.1", Status: ReplicaStatusReady,
+	}).Error)
+	require.NoError(t, db.Create(&models.ArtifactNodePlacement{
+		ArtifactID: "art-1", NodeID: "node-a", NodeIP: "10.0.0.1",
+	}).Error)
+	t.Cleanup(func() { invalidateTemplateCaches("tpl-retry") })
+
+	var inject atomic.Bool
+	inject.Store(true)
+	require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register("test:fail_placement", func(tx *gorm.DB) {
+		if inject.Load() && tx.Statement.Table == constants.ArtifactNodePlacementTableName {
+			tx.AddError(errors.New("injected placement failure"))
+		}
+	}))
+	t.Cleanup(func() { _ = db.Callback().Delete().Remove("test:fail_placement") })
+
+	_, err := CleanupDeletedNode(ctx, "node-a")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "injected placement failure")
+
+	var def models.TemplateDefinition
+	require.NoError(t, db.Where("template_id = ?", "tpl-retry").First(&def).Error)
+	require.Equal(t, StatusFailed, def.Status, "template status must converge in the replica transaction")
+	var replicaCount int64
+	require.NoError(t, db.Table(constants.TemplateReplicaTableName).Where("template_id = ?", "tpl-retry").Count(&replicaCount).Error)
+	require.Zero(t, replicaCount)
+
+	inject.Store(false)
+	_, err = CleanupDeletedNode(ctx, "node-a")
+	require.NoError(t, err)
+	var placementCount int64
+	require.NoError(t, db.Table(constants.ArtifactNodePlacementTableName).Where("node_id = ?", "node-a").Count(&placementCount).Error)
+	require.Zero(t, placementCount)
+}
+
+func TestCleanupDeletedNodeRollsBackReplicaDeleteOnStatusFailure(t *testing.T) {
+	db := newNodeCleanupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.Create(&models.TemplateDefinition{
+		TemplateID: "tpl-rollback", Status: StatusReady, InstanceType: "cubebox",
+	}).Error)
+	require.NoError(t, db.Create(&models.TemplateReplica{
+		TemplateID: "tpl-rollback", NodeID: "node-a", NodeIP: "10.0.0.1", Status: ReplicaStatusReady,
+	}).Error)
+	t.Cleanup(func() { invalidateTemplateCaches("tpl-rollback") })
+
+	var inject atomic.Bool
+	inject.Store(true)
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail_template_status", func(tx *gorm.DB) {
+		if inject.Load() && tx.Statement.Table == constants.TemplateDefinitionTableName {
+			tx.AddError(errors.New("injected status failure"))
+		}
+	}))
+	t.Cleanup(func() { _ = db.Callback().Update().Remove("test:fail_template_status") })
+
+	res, err := CleanupDeletedNode(ctx, "node-a")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "injected status failure")
+	require.Zero(t, res.ReplicasDeleted, "rolled-back delete must not be counted")
+
+	var replicaCount int64
+	require.NoError(t, db.Table(constants.TemplateReplicaTableName).Where("node_id = ?", "node-a").Count(&replicaCount).Error)
+	require.Equal(t, int64(1), replicaCount, "replica delete must roll back with the failed status update")
+
+	inject.Store(false)
+	_, err = CleanupDeletedNode(ctx, "node-a")
+	require.NoError(t, err)
+	require.NoError(t, db.Table(constants.TemplateReplicaTableName).Where("node_id = ?", "node-a").Count(&replicaCount).Error)
+	require.Zero(t, replicaCount)
+	var def models.TemplateDefinition
+	require.NoError(t, db.Where("template_id = ?", "tpl-rollback").First(&def).Error)
+	require.Equal(t, StatusFailed, def.Status)
+}
+
+func TestCleanupDeletedNodeRemovesSnapshotReplicaForTombstonedSnapshot(t *testing.T) {
+	for _, status := range []string{StatusDeleted, StatusDeleting, StatusFailed} {
+		t.Run(status, func(t *testing.T) {
+			db := newNodeCleanupTestDB(t)
+			ctx := context.Background()
+			require.NoError(t, db.Create(&models.SnapshotRecord{
+				SnapshotID: "snap-tomb", OriginNodeID: "node-a", Backend: constants.SnapshotBackendCubestor,
+				RemoteStatus: constants.RemoteStatusReady, Status: status,
+			}).Error)
+			require.NoError(t, db.Create(&models.TemplateReplica{
+				TemplateID: "snap-tomb", NodeID: "node-a", Status: ReplicaStatusReady,
+			}).Error)
+
+			_, err := CleanupDeletedNode(ctx, "node-a")
+			require.NoError(t, err)
+			var left int64
+			require.NoError(t, db.Table(constants.TemplateReplicaTableName).Where("template_id = ?", "snap-tomb").Count(&left).Error)
+			require.Zero(t, left)
+		})
+	}
+}
+
+func TestCleanupDeletedNodeFailsSharedTemplateWithNoReplicas(t *testing.T) {
+	db := newNodeCleanupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.Create(&models.TemplateDefinition{
+		TemplateID: "tpl-shared-zero", Status: StatusReady, StorageBackend: constants.SnapshotBackendCubestor,
+	}).Error)
+	require.NoError(t, db.Create(&models.TemplateReplica{
+		TemplateID: "tpl-shared-zero", NodeID: "node-a", NodeIP: "10.0.0.1",
+		Status: ReplicaStatusFailed, CleanupRequired: true,
+	}).Error)
+	t.Cleanup(func() { invalidateTemplateCaches("tpl-shared-zero") })
+
+	_, err := CleanupDeletedNode(ctx, "node-a")
+	require.NoError(t, err)
+	var def models.TemplateDefinition
+	require.NoError(t, db.Where("template_id = ?", "tpl-shared-zero").First(&def).Error)
+	require.Equal(t, StatusFailed, def.Status)
+}
+
+func TestCleanupDeletedNodeConvergesSharedSnapshotRemoteStatus(t *testing.T) {
+	for _, tc := range []struct {
+		backend, remoteStatus string
+	}{
+		{constants.SnapshotBackendJFS, constants.RemoteStatusInProgress},
+		{constants.SnapshotBackendCubestor, constants.RemoteStatusPending},
+	} {
+		t.Run(tc.backend+"-"+tc.remoteStatus, func(t *testing.T) {
+			db := newNodeCleanupTestDB(t)
+			ctx := context.Background()
+			require.NoError(t, db.Create(&models.SnapshotRecord{
+				SnapshotID: "snap-shared", OriginNodeID: "node-a", Backend: tc.backend,
+				RemoteStatus: tc.remoteStatus, Status: StatusReady,
+			}).Error)
+			t.Cleanup(func() { invalidateTemplateCaches("snap-shared") })
+
+			_, err := CleanupDeletedNode(ctx, "node-a")
+			require.NoError(t, err)
+			rec, err := getSnapshotRecord(ctx, "snap-shared")
+			require.NoError(t, err)
+			require.Equal(t, StatusFailed, rec.Status)
+			require.Equal(t, constants.RemoteStatusFailed, rec.RemoteStatus)
+			require.NoError(t, ensureSnapshotRemoteSettled(rec, rec.SnapshotID))
+		})
+	}
+}
+
+func TestCacheSnapshotStorageStateDropsOldIPAndSkipsRemovedNode(t *testing.T) {
+	resetSnapshotStorageCachesForTest(t)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-x", IP: "10.0.0.1", Healthy: true})
+
+	cacheSnapshotStorageState("node-x", "10.0.0.1", snapshotStorageState{
+		NodeID: "node-x", NodeIP: "10.0.0.1", Mode: snapshotStorageModeHealthy, LastUpdatedAt: time.Now(),
+	})
+	cacheSnapshotStorageState("node-x", "10.0.0.2", snapshotStorageState{
+		NodeID: "node-x", NodeIP: "10.0.0.2", Mode: snapshotStorageModeHealthy, LastUpdatedAt: time.Now(),
+	})
+	snapshotStorageCache.RLock()
+	_, oldIPKey := snapshotStorageCache.byNode["10.0.0.1"]
+	_, newIPKey := snapshotStorageCache.byNode["10.0.0.2"]
+	snapshotStorageCache.RUnlock()
+	require.False(t, oldIPKey)
+	require.True(t, newIPKey)
+	if _, ok := localcache.GetSnapshotStorageState("", "10.0.0.1"); ok {
+		t.Fatal("localcache must drop stale IP alias")
+	}
+
+	// node-gone is not in the ready localcache view: in-flight refresh must not resurrect it.
+	cacheSnapshotStorageState("node-gone", "10.0.0.9", snapshotStorageState{
+		NodeID: "node-gone", NodeIP: "10.0.0.9", Mode: snapshotStorageModeHealthy, LastUpdatedAt: time.Now(),
+	})
+	snapshotStorageCache.RLock()
+	_, goneByID := snapshotStorageCache.byNode["node-gone"]
+	_, goneByIP := snapshotStorageCache.byNode["10.0.0.9"]
+	snapshotStorageCache.RUnlock()
+	require.False(t, goneByID)
+	require.False(t, goneByIP)
+	if _, ok := localcache.GetSnapshotStorageState("node-gone", "10.0.0.9"); ok {
+		t.Fatal("removed node must not be cached by snapshot storage refresh")
 	}
 }

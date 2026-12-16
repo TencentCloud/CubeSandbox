@@ -28,7 +28,14 @@ var snapshotStorageStateCache = struct {
 func SetSnapshotStorageState(state SnapshotStorageState) {
 	snapshotStorageStateCache.Lock()
 	defer snapshotStorageStateCache.Unlock()
+	// A node ID owns at most one current IP record; drop keys left over from
+	// an earlier IP before indexing the new state.
 	if state.NodeID != "" {
+		for key, existing := range snapshotStorageStateCache.byNode {
+			if existing.NodeID == state.NodeID && key != state.NodeID && key != state.NodeIP {
+				delete(snapshotStorageStateCache.byNode, key)
+			}
+		}
 		snapshotStorageStateCache.byNode[state.NodeID] = state
 	}
 	if state.NodeIP != "" {
@@ -52,40 +59,29 @@ func GetSnapshotStorageState(nodeID, nodeIP string) (SnapshotStorageState, bool)
 	return SnapshotStorageState{}, false
 }
 
-// DeleteSnapshotStorageState drops entries owned by nodeID. When nodeIP is
-// provided it is only removed if it still belongs to this node, so a newly
-// joined node reusing the same IP keeps its cached state.
+// DeleteSnapshotStorageState drops every entry owned by nodeID (or nodeIP when
+// nodeID is empty), scanning the whole map so stale IP aliases left by earlier
+// IP changes are removed too. Entries owned by another node reusing the same IP
+// are preserved.
 func DeleteSnapshotStorageState(nodeID, nodeIP string) {
 	snapshotStorageStateCache.Lock()
 	defer snapshotStorageStateCache.Unlock()
-	owned := func(state SnapshotStorageState) bool {
-		if nodeID == "" {
-			return nodeIP != "" && (state.NodeIP == nodeIP || state.NodeID == "")
-		}
-		return state.NodeID == "" || state.NodeID == nodeID
-	}
-	keys := make(map[string]struct{}, 2)
-	if nodeID != "" {
-		keys[nodeID] = struct{}{}
-		if state, ok := snapshotStorageStateCache.byNode[nodeID]; ok && owned(state) {
-			if state.NodeIP != "" {
-				keys[state.NodeIP] = struct{}{}
-			}
-		}
-	}
-	if nodeIP != "" {
-		if state, ok := snapshotStorageStateCache.byNode[nodeIP]; ok && owned(state) {
+	owned := func(state SnapshotStorageState, key string) bool {
+		if nodeID != "" {
 			if state.NodeID != "" {
-				keys[state.NodeID] = struct{}{}
+				return state.NodeID == nodeID
 			}
-			keys[nodeIP] = struct{}{}
+			return key == nodeID || (nodeIP != "" && (state.NodeIP == nodeIP || key == nodeIP))
 		}
+		if nodeIP == "" {
+			return false
+		}
+		return state.NodeID == "" && (state.NodeIP == nodeIP || key == nodeIP)
 	}
-	for key := range keys {
-		if state, ok := snapshotStorageStateCache.byNode[key]; ok && !owned(state) {
-			continue
+	for key, state := range snapshotStorageStateCache.byNode {
+		if owned(state, key) {
+			delete(snapshotStorageStateCache.byNode, key)
 		}
-		delete(snapshotStorageStateCache.byNode, key)
 	}
 }
 
