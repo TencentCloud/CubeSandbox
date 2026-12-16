@@ -71,6 +71,12 @@ func setSnapshotStorageModeMetric(state snapshotStorageState) {
 	}
 }
 
+func deleteSnapshotStorageModeMetric(nodeID, nodeIP string) {
+	for _, mode := range snapshotStorageModes {
+		snapshotStorageModeGauge.DeleteLabelValues(nodeID, nodeIP, string(mode))
+	}
+}
+
 func snapshotMetricResult(success bool) string {
 	if success {
 		return "success"

@@ -52,6 +52,43 @@ func GetSnapshotStorageState(nodeID, nodeIP string) (SnapshotStorageState, bool)
 	return SnapshotStorageState{}, false
 }
 
+// DeleteSnapshotStorageState drops entries owned by nodeID. When nodeIP is
+// provided it is only removed if it still belongs to this node, so a newly
+// joined node reusing the same IP keeps its cached state.
+func DeleteSnapshotStorageState(nodeID, nodeIP string) {
+	snapshotStorageStateCache.Lock()
+	defer snapshotStorageStateCache.Unlock()
+	owned := func(state SnapshotStorageState) bool {
+		if nodeID == "" {
+			return nodeIP != "" && (state.NodeIP == nodeIP || state.NodeID == "")
+		}
+		return state.NodeID == "" || state.NodeID == nodeID
+	}
+	keys := make(map[string]struct{}, 2)
+	if nodeID != "" {
+		keys[nodeID] = struct{}{}
+		if state, ok := snapshotStorageStateCache.byNode[nodeID]; ok && owned(state) {
+			if state.NodeIP != "" {
+				keys[state.NodeIP] = struct{}{}
+			}
+		}
+	}
+	if nodeIP != "" {
+		if state, ok := snapshotStorageStateCache.byNode[nodeIP]; ok && owned(state) {
+			if state.NodeID != "" {
+				keys[state.NodeID] = struct{}{}
+			}
+			keys[nodeIP] = struct{}{}
+		}
+	}
+	for key := range keys {
+		if state, ok := snapshotStorageStateCache.byNode[key]; ok && !owned(state) {
+			continue
+		}
+		delete(snapshotStorageStateCache.byNode, key)
+	}
+}
+
 // ResetSnapshotStorageStateCacheForTest clears the in-process snapshot
 // storage state cache. It is exported solely so cross-package tests (for
 // example, templatecenter) can isolate cache state between cases. Production

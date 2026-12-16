@@ -85,8 +85,8 @@ func MapNodeError(c *gin.Context, err error) {
 	case errors.Is(err, service.ErrNodeHasSandboxes):
 		// 409 Conflict: the node still holds workloads.
 		httputil.WriteError(c, http.StatusConflict, err.Error())
-	case errors.Is(err, service.ErrSandboxCheckFailed):
-		// 502: CubeMaster unreachable; cannot verify the inventory safely.
+	case errors.Is(err, service.ErrSandboxCheckFailed), errors.Is(err, service.ErrNodeCleanupFailed):
+		// 502: CubeMaster unreachable or failed to finish the cleanup.
 		httputil.WriteError(c, http.StatusBadGateway, err.Error())
 	case errors.Is(err, service.ErrReservedLabel):
 		httputil.WriteError(c, http.StatusForbidden, err.Error())

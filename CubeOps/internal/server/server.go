@@ -78,8 +78,8 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("init node management service: %w", err)
 	}
-	// Enable sandbox verification on node deletion via CubeMaster.
-	nodeSvc.SetSandboxInventoryChecker(nodemanagement.SandboxInventoryChecker(s.cm))
+	// Enable node deletion check and metadata cleanup via CubeMaster.
+	nodeSvc.SetNodeLifecycleClient(nodemanagement.NodeLifecycleClient(s.cm))
 	nodeSvc.SetMasterDispositionClient(s.cm)
 	// Wire the ops-agent push channel when configured; without a port the
 	// spec is still persisted and served via pull reconcile.

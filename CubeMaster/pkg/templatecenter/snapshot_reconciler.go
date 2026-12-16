@@ -383,6 +383,9 @@ func reconcileSnapshotReplicaPresence(ctx context.Context) error {
 		}
 		for _, model := range replicas {
 			replica := replicaModelToStatus(model)
+			if !nodeInClusterView(replica.NodeID, replica.NodeIP) {
+				continue
+			}
 			hostIP := resolveNodeIP(replica.NodeID, replica.NodeIP)
 			if hostIP == "" {
 				err := fmt.Errorf("snapshot %s replica on node %s has no reachable node address", rec.SnapshotID, firstNonEmpty(replica.NodeID, replica.NodeIP))
@@ -588,6 +591,62 @@ func validateSnapshotMetrics(metrics map[string]uint64) error {
 		}
 	}
 	return nil
+}
+
+func evictSnapshotStorageState(nodeID, nodeIP string) {
+	nodeID = strings.TrimSpace(nodeID)
+	nodeIP = strings.TrimSpace(nodeIP)
+	owned := func(state snapshotStorageState) bool {
+		if nodeID == "" {
+			return nodeIP != "" && (state.NodeIP == nodeIP || state.NodeID == "")
+		}
+		return state.NodeID == "" || state.NodeID == nodeID
+	}
+	found := make([][2]string, 0, 2)
+	visited := make(map[string]struct{}, 4)
+	snapshotStorageCache.Lock()
+	var visit func(key string)
+	visit = func(key string) {
+		if key == "" {
+			return
+		}
+		if _, seen := visited[key]; seen {
+			return
+		}
+		visited[key] = struct{}{}
+		state, ok := snapshotStorageCache.byNode[key]
+		if !ok || !owned(state) {
+			return
+		}
+		found = append(found, [2]string{state.NodeID, state.NodeIP})
+		visit(state.NodeID)
+		visit(state.NodeIP)
+	}
+	visit(nodeID)
+	visit(nodeIP)
+	if nodeID != "" {
+		visited[nodeID] = struct{}{}
+	}
+	for key := range visited {
+		if state, ok := snapshotStorageCache.byNode[key]; ok && !owned(state) {
+			continue
+		}
+		delete(snapshotStorageCache.byNode, key)
+	}
+	snapshotStorageCache.Unlock()
+	localcache.DeleteSnapshotStorageState(nodeID, nodeIP)
+	metricSeen := make(map[string]struct{}, len(found)+1)
+	for _, pair := range append(found, [2]string{nodeID, nodeIP}) {
+		if pair[0] == "" && pair[1] == "" {
+			continue
+		}
+		key := pair[0] + "|" + pair[1]
+		if _, dup := metricSeen[key]; dup {
+			continue
+		}
+		metricSeen[key] = struct{}{}
+		deleteSnapshotStorageModeMetric(pair[0], pair[1])
+	}
 }
 
 func cacheSnapshotStorageState(nodeID, nodeIP string, state snapshotStorageState) {

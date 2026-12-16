@@ -306,20 +306,27 @@ Evacuation **cold-boots** eligible sandboxes on healthy, schedulable peer nodes 
 
 ## Delete a node
 
-Deleting a node removes its registration, status, component-version metadata, and cached metrics from CubeOps. It does not stop processes, destroy sandboxes, remove disks, delete Kubernetes Node objects, or release shared Cubestor/JFS artifacts left by a down node.
+Deleting a node removes its control-plane records and node-local template/snapshot metadata (shared-storage templates remain available). It does not touch host processes, disks, or Kubernetes Node objects.
 
 ::: warning Isolate and empty the node first
-CubeOps only deletes a node that is isolated and has no sandboxes. Deletion does not isolate the node or destroy its workloads.
+CubeOps only allows deleting a node that is isolated and has no remaining sandboxes. A normal delete neither isolates the node nor destroys running workloads.
 :::
 
 ### Recommended sequence
 
-1. Isolate the node.
-2. Wait at least 60 seconds for in-flight scheduling to finish.
-3. Destroy every sandbox on the node.
-4. Stop or retire Cubelet so it cannot immediately register again.
-5. Delete the node record.
-6. Confirm that the node is absent from the list.
+**Online node:**
+
+1. Isolate the node: `cubeopscli node isolate <node_id>`.
+2. Wait at least 60 seconds for in-flight scheduling to finish, then destroy all sandboxes on the node (including paused sandboxes).
+3. While the node is still healthy, run `cubeopscli node rm <node_id>`.
+4. Stop Cubelet on the host and power off as needed so it does not register again on restart.
+5. Verify with `cubeopscli node list` that the node is gone.
+
+**Stopped or down node:**
+
+1. Follow [Handle a down node](#handle-a-down-node) to mark the node down (`cubeopscli node mark-down <node_id>`) and evacuate or destroy its sandboxes (`evacuate` / `destroy-sandboxes`).
+2. Run a normal delete: `cubeopscli node rm <node_id>` (`--force` is not required).
+3. Verify with `cubeopscli node list` that the node is gone.
 
 ### Delete with cubeopscli
 
@@ -333,30 +340,36 @@ cubeopscli node delete <node_id_1> <node_id_2>
 
 Batch deletion attempts every node even if an earlier node fails, then returns an error listing the failures.
 
-If the compute node is unreachable and CubeOps cannot verify its sandbox inventory, use forced deletion:
+- **Healthy node**: verifies both live sandboxes on the node and control-plane records (running sandboxes, paused sandboxes, and active snapshot references).
+- **Node marked down (`mark-down`)**: skips live node reachability checks and verifies only that control-plane records are clear.
+- **Unreachable node not marked down**: rejected; restore connectivity, or mark the node down and clean up its sandboxes first.
+
+Use forced deletion only for emergencies:
 
 ```bash
 cubeopscli node rm --force <node_id>
 ```
 
-`--force` bypasses only sandbox inventory verification. The node must still be isolated.
+`--force` still requires the node to be isolated. It skips sandbox pre-checks and clears residual control-plane sandbox records and volume references for the node, without contacting the host to stop processes.
 
 ### Delete with the internal API
 
 ```bash
 curl -X DELETE "http://127.0.0.1:3010/internal/v1/nodes/<node_id>"
 
-# Bypass inventory verification when the node is unreachable
+# Emergency forced deletion
 curl -X DELETE "http://127.0.0.1:3010/internal/v1/nodes/<node_id>?force=true"
 ```
 
-Common failures are:
+Common failures:
 
 - `404 Not Found`: the node does not exist.
-- `409 Conflict`: the node is not isolated or still has sandboxes.
-- `502 Bad Gateway`: CubeMaster could not verify the sandbox inventory; restore connectivity or explicitly retry with force.
+- `409 Conflict`: the node is not isolated or still has remaining sandboxes/control-plane records (the error message includes the specific counts).
+- `502 Bad Gateway`: CubeMaster could not complete the verification or cleanup; follow the error message to restore connectivity and retry, or use forced deletion if appropriate.
 
-Deletion is not a permanent ban. If Cubelet is still running or starts again, it can register the same node ID as a new node record.
+Deletion is not a permanent ban. If Cubelet restarts on that host later, it can register again under the same node ID.
+
+> **Upgrade note**: When rolling out a control-plane upgrade, upgrade CubeMaster before CubeOps.
 
 ## Related documentation
 

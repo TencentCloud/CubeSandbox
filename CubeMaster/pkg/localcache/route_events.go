@@ -26,6 +26,11 @@ const (
 	// upgrades.
 	routeEventsFieldSandboxID = "sandbox_id"
 	routeEventsFieldOrigin    = "origin"
+	routeEventsFieldEventType = "event_type"
+	routeEventsFieldNodeID    = "node_id"
+	routeEventsFieldNodeIP    = "node_ip"
+
+	routeEventTypeNodeDeleted = "node_deleted"
 
 	// routeEventsMaxLen bounds stream growth on Redis.
 	routeEventsMaxLen = 100000
@@ -65,6 +70,9 @@ var (
 type routeEvent struct {
 	SandboxID string
 	Origin    string
+	EventType string
+	NodeID    string
+	NodeIP    string
 }
 
 // routeEventQueue coalesces bursts by dropping when full.
@@ -83,6 +91,28 @@ func PublishSandboxRouteInvalidate(ctx context.Context, sandboxID string) {
 		recordRouteEventPublish("queue_full")
 		if dropped, ok := takeRouteEventDropLog(time.Now()); ok {
 			log.G(ctx).Errorf("sandbox route event queue full, dropped %d hints, latest sandbox=%s", dropped, sandboxID)
+		}
+	}
+}
+
+// PublishNodeDeleted evicts the node locally and broadcasts the removal to
+// every other replica on the existing route-event stream.
+func PublishNodeDeleted(ctx context.Context, nodeID, nodeIP string) {
+	if nodeID == "" {
+		return
+	}
+	l.evictNode(ctx, nodeID, nodeIP, true)
+	select {
+	case routeEventQueue <- routeEvent{
+		EventType: routeEventTypeNodeDeleted,
+		NodeID:    nodeID,
+		NodeIP:    nodeIP,
+		Origin:    routeEventReplicaID,
+	}:
+	default:
+		recordRouteEventPublish("queue_full")
+		if dropped, ok := takeRouteEventDropLog(time.Now()); ok {
+			log.G(ctx).Errorf("sandbox route event queue full, dropped %d hints, latest node=%s", dropped, nodeID)
 		}
 	}
 }
@@ -126,7 +156,17 @@ func publishSandboxRouteEventOnce(ctx context.Context, ev routeEvent) error {
 	args := []interface{}{
 		rediskey.SandboxRouteEvents(),
 		"MAXLEN", "~", strconv.Itoa(routeEventsMaxLen), "*",
-		routeEventsFieldSandboxID, ev.SandboxID,
+	}
+	if ev.EventType == routeEventTypeNodeDeleted {
+		args = append(args,
+			routeEventsFieldEventType, ev.EventType,
+			routeEventsFieldNodeID, ev.NodeID,
+		)
+		if ev.NodeIP != "" {
+			args = append(args, routeEventsFieldNodeIP, ev.NodeIP)
+		}
+	} else {
+		args = append(args, routeEventsFieldSandboxID, ev.SandboxID)
 	}
 	if ev.Origin != "" {
 		args = append(args, routeEventsFieldOrigin, ev.Origin)
@@ -201,6 +241,19 @@ func consumeSandboxRouteEvents(ctx context.Context, cursor *string) {
 
 // applySandboxRouteEvent applies one hint locally.
 func applySandboxRouteEvent(ev routeEvent) {
+	if ev.EventType == routeEventTypeNodeDeleted {
+		if ev.NodeID == "" {
+			recordRouteEventConsume("invalid")
+			return
+		}
+		if ev.Origin == routeEventReplicaID {
+			recordRouteEventConsume("self_skipped")
+			return
+		}
+		l.evictNode(context.Background(), ev.NodeID, ev.NodeIP, true)
+		recordRouteEventConsume("applied")
+		return
+	}
 	if ev.SandboxID == "" {
 		recordRouteEventConsume("invalid")
 		return
@@ -250,6 +303,17 @@ func readSandboxRouteEvents(cursor string, block time.Duration) ([]routeEvent, s
 			}
 			// Advance past a malformed entry so it cannot wedge the loop.
 			next = id
+			if fields[routeEventsFieldEventType] == routeEventTypeNodeDeleted {
+				if nodeID := fields[routeEventsFieldNodeID]; nodeID != "" {
+					events = append(events, routeEvent{
+						EventType: routeEventTypeNodeDeleted,
+						NodeID:    nodeID,
+						NodeIP:    fields[routeEventsFieldNodeIP],
+						Origin:    fields[routeEventsFieldOrigin],
+					})
+				}
+				continue
+			}
 			sandboxID := fields[routeEventsFieldSandboxID]
 			if sandboxID == "" {
 				continue

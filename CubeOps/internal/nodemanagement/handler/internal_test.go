@@ -6,6 +6,7 @@ package handler_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -275,5 +276,23 @@ func TestInternal_DeleteNode_EmptyNodeID(t *testing.T) {
 
 	if w.Code != http.StatusNotFound && w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 404 or 400 for empty nodeID", w.Code)
+	}
+}
+
+func TestInternal_DeleteNode_CleanupFailed(t *testing.T) {
+	svc := &fakeNodeService{
+		deleteNode: func(_ context.Context, _ string, _ bool) (*model.NodeSnapshot, error) {
+			return nil, fmt.Errorf("%w: cleanup retry", service.ErrNodeCleanupFailed)
+		},
+	}
+	r := gin.New()
+	handler.NewInternalHandler(svc).Register(r.Group("/internal/v1"))
+
+	req := httptest.NewRequest(http.MethodDelete, "/internal/v1/nodes/n-1", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
 	}
 }
