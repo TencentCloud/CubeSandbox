@@ -1,0 +1,234 @@
+package cubevs
+
+import (
+	"fmt"
+	"net"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/cilium/ebpf"
+	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
+	"golang.org/x/sys/unix"
+)
+
+// MaxGlobalPolicyEntries is the kernel map capacity for both global_allow_out
+// and global_deny_out (kept in sync with MAX_GLOBAL_POLICY_ENTRIES in cubevs.h).
+const MaxGlobalPolicyEntries = globalegress.MaxKernelEntries
+
+// GlobalEgressPolicyOptions holds the desired node-wide global egress allowlist
+// and denylist entries.
+type GlobalEgressPolicyOptions struct {
+	// AllowOut accepts IPv4 CIDRs (e.g. "10.20.0.0/24", "10.20.0.5/32") and
+	// port-scoped IPv4 targets ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp").
+	// A match permits direct egress regardless of DenyOut or sandbox policy,
+	// including L7 interception.
+	AllowOut []string
+	// DenyOut accepts IPv4 CIDRs. Evaluated per-packet before sandbox-level
+	// allow_out_v3 whenever global_allow_out does not match.
+	DenyOut []string
+}
+
+var globalPolicyMu sync.Mutex
+
+// ParseGlobalAllowTarget parses and validates a single global_allow_out
+// entry (IPv4 CIDR or IPv4 port-scoped target). Returns its
+// canonical string form and BPF LPM key.
+func ParseGlobalAllowTarget(raw string) (lpmKeyV3, string, error) {
+	parsed, err := globalegress.ParseAllowTarget(raw)
+	if err != nil {
+		return lpmKeyV3{}, "", err
+	}
+	ip := ipToUint32(net.IP(parsed.IP[:]))
+	if parsed.PortScoped {
+		return lpmKeyV3{
+			Prefixlen: 56,
+			IP:        ip,
+			Port:      htons(parsed.Port),
+			Proto:     uint8(parsed.Proto),
+		}, parsed.Canonical, nil
+	}
+	return lpmKeyV3{Prefixlen: uint32(parsed.PrefixLen), IP: ip}, parsed.Canonical, nil
+}
+
+// ParseGlobalDenyTarget parses and validates a single global_deny_out entry
+// (strict IPv4 CIDR).
+func ParseGlobalDenyTarget(raw string) (lpmKey, string, error) {
+	parsed, err := globalegress.ParseDenyTarget(raw)
+	if err != nil {
+		return lpmKey{}, "", err
+	}
+	return lpmKey{
+		Prefixlen: uint32(parsed.PrefixLen),
+		IP:        ipToUint32(net.IP(parsed.IP[:])),
+	}, parsed.Canonical, nil
+}
+
+// SyncGlobalEgressPolicy replaces the contents of the pinned global_allow_out
+// and global_deny_out BPF LPM maps via minimal diffs.
+func SyncGlobalEgressPolicy(opts GlobalEgressPolicyOptions) error {
+	globalPolicyMu.Lock()
+	defer globalPolicyMu.Unlock()
+
+	allowDesired, denyDesired, err := compileGlobalEgressPolicy(opts)
+	if err != nil {
+		return err
+	}
+
+	allowMap, err := loadPinnedMap(MapNameGlobalAllowOut)
+	if err != nil {
+		return err
+	}
+	defer allowMap.Close()
+
+	denyMap, err := loadPinnedMap(MapNameGlobalDenyOut)
+	if err != nil {
+		return err
+	}
+	defer denyMap.Close()
+
+	return syncGlobalMaps(allowMap, denyMap, allowDesired, denyDesired)
+}
+
+func compileGlobalEgressPolicy(opts GlobalEgressPolicyOptions) (map[lpmKeyV3]uint32, map[lpmKey]uint32, error) {
+	allowDesired := make(map[lpmKeyV3]uint32, len(opts.AllowOut))
+	for _, raw := range opts.AllowOut {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		key, _, err := ParseGlobalAllowTarget(raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		allowDesired[key] = 1
+	}
+	if len(allowDesired) > MaxGlobalPolicyEntries {
+		return nil, nil, fmt.Errorf("global allow_out exceeds maximum entries: got %d, max %d", len(allowDesired), MaxGlobalPolicyEntries) //nolint:err113
+	}
+
+	denyDesired := make(map[lpmKey]uint32, len(opts.DenyOut))
+	for _, raw := range opts.DenyOut {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		key, _, err := ParseGlobalDenyTarget(raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		denyDesired[key] = 1
+	}
+	if len(denyDesired) > MaxGlobalPolicyEntries {
+		return nil, nil, fmt.Errorf("global deny_out exceeds maximum entries: got %d, max %d", len(denyDesired), MaxGlobalPolicyEntries) //nolint:err113
+	}
+	return allowDesired, denyDesired, nil
+}
+
+// syncGlobalMaps installs allows before denies and removes denies before
+// allows, so a change to both maps cannot transiently deny an exempt flow.
+func syncGlobalMaps(allowMap, denyMap *ebpf.Map, allowDesired map[lpmKeyV3]uint32, denyDesired map[lpmKey]uint32) error {
+	denyToAdd, denyToDel, err := diffGlobalLPMMap(denyMap, MapNameGlobalDenyOut, denyDesired)
+	if err != nil {
+		return err
+	}
+	allowToAdd, allowToDel, err := diffGlobalLPMMap(allowMap, MapNameGlobalAllowOut, allowDesired)
+	if err != nil {
+		return err
+	}
+
+	if err := putGlobalLPMMap(allowMap, MapNameGlobalAllowOut, allowToAdd); err != nil {
+		return err
+	}
+	if err := putGlobalLPMMap(denyMap, MapNameGlobalDenyOut, denyToAdd); err != nil {
+		return err
+	}
+	if err := deleteGlobalLPMMap(denyMap, MapNameGlobalDenyOut, denyToDel); err != nil {
+		return err
+	}
+	return deleteGlobalLPMMap(allowMap, MapNameGlobalAllowOut, allowToDel)
+}
+
+func diffGlobalLPMMap[K comparable](m *ebpf.Map, mapName string, desired map[K]uint32) (toAdd map[K]uint32, toDel []K, err error) {
+	existing := make(map[K]struct{})
+	var key K
+	var val uint32
+	iter := m.Iterate()
+	for iter.Next(&key, &val) {
+		existing[key] = struct{}{}
+	}
+	if err := iter.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate %s failed: %w", mapName, err)
+	}
+	toAdd = make(map[K]uint32)
+	for k, v := range desired {
+		if _, present := existing[k]; !present {
+			toAdd[k] = v
+		}
+	}
+	for k := range existing {
+		if _, keep := desired[k]; !keep {
+			toDel = append(toDel, k)
+		}
+	}
+	return toAdd, toDel, nil
+}
+
+func putGlobalLPMMap[K comparable](m *ebpf.Map, mapName string, entries map[K]uint32) error {
+	for k, v := range entries {
+		key, val := k, v
+		if err := m.Put(&key, &val); err != nil {
+			return fmt.Errorf("put into %s failed: %w", mapName, err)
+		}
+	}
+	return nil
+}
+
+func deleteGlobalLPMMap[K comparable](m *ebpf.Map, mapName string, keys []K) error {
+	for _, k := range keys {
+		key := k
+		if err := m.Delete(&key); err != nil {
+			return fmt.Errorf("delete from %s failed: %w", mapName, err)
+		}
+	}
+	return nil
+}
+
+func dumpGlobalAllowMapEntries(m *ebpf.Map) ([]string, error) {
+	out := make([]string, 0)
+	var key lpmKeyV3
+	var val uint32
+	iter := m.Iterate()
+	for iter.Next(&key, &val) {
+		out = append(out, formatGlobalAllowKey(key))
+	}
+	if err := iter.Err(); err != nil {
+		return nil, wrapIterErr(err, MapNameGlobalAllowOut)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func dumpGlobalDenyMapEntries(m *ebpf.Map) ([]string, error) {
+	out := make([]string, 0)
+	var key lpmKey
+	var val uint32
+	iter := m.Iterate()
+	for iter.Next(&key, &val) {
+		out = append(out, dumpLPMCIDR(key))
+	}
+	if err := iter.Err(); err != nil {
+		return nil, wrapIterErr(err, MapNameGlobalDenyOut)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func formatGlobalAllowKey(key lpmKeyV3) string {
+	if key.Prefixlen == 56 {
+		ipStr := uint32ToIP(key.IP).String()
+		if key.Proto == unix.IPPROTO_ICMP {
+			return ipStr + ":icmp"
+		}
+		return fmt.Sprintf("%s:%d:%s", ipStr, ntohs(key.Port), protocolName(key.Proto))
+	}
+	return dumpLPMCIDR(lpmKey{Prefixlen: key.Prefixlen, IP: key.IP})
+}

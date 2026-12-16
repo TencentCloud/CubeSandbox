@@ -24,7 +24,7 @@ The daemon runs a pass every `reclaim-interval` seconds (default 60, must be > 0
 
 `local-dir/.reclaim.lock` serializes `sync` and `reclaim` so reclaim never deletes a volume while `sync` is publishing it.
 
-Higher `priority` values are evicted later at level 2. `--type temporary|snapshot|checkpoint|template` simply sets priority to 0 / 1 / 2 / 3 at creation time.
+Higher `priority` values are evicted later at level 2. `--type temporary|snapshot|checkpoint|template|image` simply sets priority to 0 / 10 / 20 / 30 / 40 at creation time.
 
 ## Watermarks
 

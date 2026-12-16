@@ -645,13 +645,24 @@ export class Sandbox {
   /** POST /sandboxes/:id/connect — connect (auto-resumes if paused). */
   static async connect(
     sandboxId: string,
-    options: { config?: Config | ConfigOptions } = {},
+    options: {
+      timeout?: number;
+      distributionScope?: string[];
+      config?: Config | ConfigOptions;
+    } = {},
   ): Promise<Sandbox> {
     const cfg = resolveConfig(options.config);
+    const body: Record<string, unknown> = {};
+    if (options.timeout !== undefined) {
+      body.timeout = options.timeout;
+    }
+    if (options.distributionScope && options.distributionScope.length > 0) {
+      body.distributionScope = options.distributionScope;
+    }
     const resp = await controlFetch(cfg, `${cfg.apiUrl}/sandboxes/${sandboxId}/connect`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
+      body: JSON.stringify(body),
     });
     await checkControlResponse(resp);
     return new Sandbox((await resp.json()) as Record<string, any>, cfg);

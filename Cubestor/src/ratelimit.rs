@@ -32,6 +32,7 @@ use crate::core::{Error, Result};
 
 thread_local! {
     static DEFER: Cell<bool> = const { Cell::new(false) };
+    static FORCE_CHARGE: Cell<bool> = const { Cell::new(false) };
     static BUDGET_DEPTH: Cell<u32> = const { Cell::new(0) };
     static IO_STARTED: Cell<bool> = const { Cell::new(false) };
 }
@@ -56,6 +57,28 @@ impl Drop for DeferGuard {
 
 fn deferring() -> bool {
     DEFER.with(|flag| flag.get())
+}
+
+/// While this guard is alive, `reserve` accounts tokens via `force_charge`
+/// without sleeping or returning throttle. Used when draining a stopping
+/// device on a shared worker thread so other devices are never stalled.
+pub struct ForceChargeGuard;
+
+impl ForceChargeGuard {
+    pub fn enter() -> Self {
+        FORCE_CHARGE.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for ForceChargeGuard {
+    fn drop(&mut self) {
+        FORCE_CHARGE.with(|flag| flag.set(false));
+    }
+}
+
+fn force_charging() -> bool {
+    FORCE_CHARGE.with(|flag| flag.get())
 }
 
 /// One session request. The first storage charge may wait or return throttle.
@@ -215,6 +238,10 @@ impl DirectionLimit {
         if !self.enabled {
             return Ok(());
         }
+        if force_charging() {
+            self.force_charge(ops, bytes);
+            return Ok(());
+        }
         if !self.fits(ops, bytes) {
             if deferring() {
                 return self.reserve_oversized_defer(ops, bytes);
@@ -244,6 +271,44 @@ impl DirectionLimit {
         match self.try_take(ops, bytes) {
             Ok(()) => Ok(()),
             Err(wait) => Err(Error::throttle(wait)),
+        }
+    }
+
+    /// Non-consuming check used by deferring callers (such as ublk `USER_COPY`
+    /// writes) to avoid copying payload bytes when the bucket is already empty.
+    /// Does not sleep and never subtracts tokens.
+    #[inline(always)]
+    pub fn peek_defer(&self, ops: u64, bytes: u64) -> Result<()> {
+        if !self.enabled || force_charging() || !deferring() {
+            return Ok(());
+        }
+        let need_iops = self.iops_cost(ops);
+        let need_bytes = self.byte_cost(bytes);
+        if need_iops == 0 && need_bytes == 0 {
+            return Ok(());
+        }
+        let mut bucket = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        bucket.refill(self.iops, self.iops_cap, self.bandwidth, self.bw_cap);
+        if !self.fits(ops, bytes) {
+            let in_debt = (self.iops != 0 && bucket.iops_tokens < 0)
+                || (self.bandwidth != 0 && bucket.bw_tokens < 0);
+            if in_debt {
+                let wait = bucket.wait_until_solvent(self.iops, self.bandwidth);
+                return Err(Error::throttle(Duration::from_nanos(wait)));
+            }
+            return Ok(());
+        }
+        let iops_ok = need_iops == 0 || bucket.iops_tokens >= need_iops;
+        let bw_ok = need_bytes == 0 || bucket.bw_tokens >= need_bytes;
+        if iops_ok && bw_ok {
+            Ok(())
+        } else {
+            Err(Error::throttle(Duration::from_nanos(bucket.wait_ns(
+                self.iops,
+                self.bandwidth,
+                need_iops,
+                need_bytes,
+            ))))
         }
     }
 
@@ -711,5 +776,62 @@ mod tests {
             wait > Duration::from_secs(2),
             "the next request must wait out the debt, wait {wait:?}"
         );
+    }
+
+    #[test]
+    fn force_charge_guard_never_sleeps_or_throttles() {
+        let limit = DirectionLimit::new(2, 0);
+        for _ in 0..2 {
+            limit.acquire(1, 0);
+        }
+        let started = Instant::now();
+        {
+            let _guard = ForceChargeGuard::enter();
+            for _ in 0..10 {
+                limit.reserve(1, 0).unwrap();
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "force charge must not sleep, elapsed {:?}",
+            started.elapsed()
+        );
+        let _defer = DeferGuard::enter();
+        assert!(limit.reserve(1, 0).unwrap_err().is_throttle());
+    }
+
+    #[test]
+    fn peek_defer_checks_without_consuming_tokens() {
+        let limit = DirectionLimit::new(2, 8192);
+        // Outside DeferGuard, peek_defer is a no-op.
+        limit.peek_defer(1, 4096).unwrap();
+
+        let _defer = DeferGuard::enter();
+        // Repeated peeks must not consume tokens.
+        for _ in 0..10 {
+            limit.peek_defer(1, 4096).unwrap();
+        }
+        // Full 2-IOPS / 8192-byte budget is still available to reserve.
+        limit.reserve(1, 4096).unwrap();
+        limit.reserve(1, 4096).unwrap();
+        // Now empty: peek_defer reports throttle without sleeping.
+        let wait = limit
+            .peek_defer(1, 4096)
+            .unwrap_err()
+            .throttle_wait()
+            .unwrap();
+        assert!(wait > Duration::ZERO);
+
+        // Under ForceChargeGuard (detach drain), peek_defer never throttles.
+        {
+            let _force = ForceChargeGuard::enter();
+            limit.peek_defer(1, 4096).unwrap();
+        }
+
+        // Oversized request: solvent bucket allows peek; indebted bucket throttles.
+        let oversized = DirectionLimit::new(0, 1024);
+        oversized.peek_defer(1, 4096).unwrap();
+        oversized.reserve(1, 4096).unwrap();
+        assert!(oversized.peek_defer(1, 4096).unwrap_err().is_throttle());
     }
 }

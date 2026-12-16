@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/hotswap"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
@@ -26,7 +28,10 @@ const (
 	maxHostMemOvercommitFactor = 3.0
 )
 
-var cfg *Config
+var (
+	cfg             *Config
+	dynamicConfPath string
+)
 
 type MetaServerConfig struct {
 	MetaServerEndpoint  string `yaml:"meta_server_endpoint,omitempty"`
@@ -162,8 +167,6 @@ type CommonConf struct {
 
 	DisableHostNetfile bool `yaml:"disable_host_netfile"`
 
-	// OperatorAllowOut is an administrator-owned IPv4 CIDR allowlist. Restart Cubelet after changes.
-	OperatorAllowOut   []string      `yaml:"operator_allow_out"`
 	DefaultDNSServers  []string      `yaml:"default_dns_servers"`
 	DefaultDNSSearches []string      `yaml:"default_dns_searches"`
 	DefaultDNSOptions  []string      `yaml:"default_dns_options"`
@@ -198,8 +201,20 @@ func Init(configPath string, useDefault bool) (*Config, error) {
 		return nil, fmt.Errorf("validate config fail:%v", err)
 	}
 	cfg = newCfg
-	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(cfg))
+	dynamicConfPath = configPath
+	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(newCfg))
 	return newCfg, nil
+}
+
+// GetGlobalEgressPolicyPath returns the path of the dedicated global egress
+// policy JSON file next to dynamicconf/conf.yaml, or "" when Cubelet was
+// initialized without a config file path.
+func GetGlobalEgressPolicyPath() string {
+	p := dynamicConfPath
+	if strings.TrimSpace(p) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(p), globalegress.PolicyFileName)
 }
 
 // validateHostOvercommitFactor accepts 0 ("use default") and rejects NaN/Inf,
@@ -248,12 +263,6 @@ func validate(cfg *Config) error {
 		}
 	}
 	if cfg.Common != nil {
-		for _, cidr := range cfg.Common.OperatorAllowOut {
-			ip, _, err := net.ParseCIDR(cidr)
-			if err != nil || ip.To4() == nil {
-				return fmt.Errorf("invalid common.operator_allow_out IPv4 CIDR: %q", cidr)
-			}
-		}
 		for _, dns := range cfg.Common.DefaultDNSServers {
 			if net.ParseIP(dns) == nil {
 				return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
@@ -336,7 +345,6 @@ func preHandle(config *Config) (*Config, error) {
 	if config.Common.GetBDFByIfNameCmd == "" {
 		config.Common.GetBDFByIfNameCmd = "/usr/local/services/AdamPlugins-1.0/snhost_snic_sdk/cath/bm/tools/get_bdf_by_ifname"
 	}
-	config.Common.OperatorAllowOut = normalizeStringList(config.Common.OperatorAllowOut)
 	config.Common.DefaultDNSServers = normalizeStringList(config.Common.DefaultDNSServers)
 	config.Common.DefaultDNSSearches = normalizeStringList(config.Common.DefaultDNSSearches)
 	config.Common.DefaultDNSOptions = normalizeStringList(config.Common.DefaultDNSOptions)

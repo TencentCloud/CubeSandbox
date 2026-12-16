@@ -256,13 +256,7 @@ class Bench:
                 row["error"] = repr(exc)
 
         try:
-            # Legacy S3 tables used serial pause + parallel resume. Explicitly
-            # label that mode; never report those pause times as concurrent.
-            if self.a.backend == "s3" and self.a.s3_serial_pause:
-                for i in range(concurrency):
-                    pause_ready(i)
-            else:
-                parallel(concurrency, pause_ready)
+            parallel(concurrency, pause_ready)
             with (
                 target_only(self.a.target, self.a.allow_node_isolation)
                 if cross
@@ -279,7 +273,6 @@ class Bench:
             "rows": [],
             "warmups": [],
             "expected": self.a.samples,
-            "s3_serial_pause": self.a.backend == "s3" and self.a.s3_serial_pause,
         }
         result["cells"][f"{section}_c{concurrency}"] = cell
         source, setup = None, {}
@@ -418,11 +411,6 @@ def main(profile="local"):
         help="random gap seconds, e.g. 0.5 5.5 for readiness A/B",
     )
     parser.add_argument("--allow-node-isolation", action="store_true")
-    parser.add_argument(
-        "--s3-serial-pause",
-        action="store_true",
-        help="legacy S3: serial pause preparation, parallel resume",
-    )
     parser.add_argument(
         "--label", default="", help="record deployment/version/object-store description"
     )

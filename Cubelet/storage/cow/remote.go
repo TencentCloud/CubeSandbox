@@ -18,28 +18,6 @@ const (
 	RemoteStateFailed  = "failed"
 )
 
-// cubecow_get_volume_info export_status values (s3-support).
-const (
-	ExportStatusNone       = "NONE"
-	ExportStatusInProgress = "INPROGRESS"
-	ExportStatusDone       = "DONE"
-	// s3lvol may report these when an export has actually failed.
-	ExportStatusFailed = "FAILED"
-	ExportStatusError  = "ERROR"
-)
-
-// ExportStatusIsFailed reports whether cubecow/s3lvol marked the export as
-// a terminal failure. Anything else (empty, NONE, INPROGRESS, lookup errors)
-// is not a failure.
-func ExportStatusIsFailed(status string) bool {
-	switch strings.ToUpper(strings.TrimSpace(status)) {
-	case ExportStatusFailed, ExportStatusError, "FAIL":
-		return true
-	default:
-		return false
-	}
-}
-
 // RemoteUUIDs is the JSON blob Master stores so another node can Fetch.
 // One cubecow uuid per disk that exists today: rootfs / memory / metadata.
 type RemoteUUIDs struct {
@@ -91,26 +69,17 @@ type VolumeRemoteInfo struct {
 }
 
 // RemoteStatus is upload progress plus local volume info.
-// State comes from cubecow export_status (NONE/empty/INPROGRESS/DONE).
 type RemoteStatus struct {
-	SnapshotID      string             `json:"snapshot_id"`
-	State           string             `json:"state"`
-	Message         string             `json:"message,omitempty"`
-	RemoteUUIDs     *RemoteUUIDs       `json:"remote_uuids,omitempty"`
-	LocalVolumes    []VolumeRemoteInfo `json:"local_volumes,omitempty"`
-	RootfsDeletable *bool              `json:"rootfs_deletable,omitempty"`
+	SnapshotID   string             `json:"snapshot_id"`
+	State        string             `json:"state"`
+	Message      string             `json:"message,omitempty"`
+	RemoteUUIDs  *RemoteUUIDs       `json:"remote_uuids,omitempty"`
+	LocalVolumes []VolumeRemoteInfo `json:"local_volumes,omitempty"`
 }
 
-// Uploader publishes local snapshot volumes to the remote store
-// (cubecow_export_snapshot). XFS Stores do not implement it.
+// Uploader publishes local snapshot volumes to the remote store. XFS Stores do
+// not implement it.
 type Uploader interface {
 	Upload(ctx context.Context, snapshotID string) (*RemoteUUIDs, error)
 	UploadStatus(ctx context.Context, snapshotID string) (*RemoteStatus, error)
-}
-
-// Activator opens a snapshot that already exists on this node
-// (cubecow_activate_volume). Snapshot-created volumes are inactive by
-// default; ordinary volumes already have a device path.
-type Activator interface {
-	Activate(ctx context.Context, snapshotID string) error
 }

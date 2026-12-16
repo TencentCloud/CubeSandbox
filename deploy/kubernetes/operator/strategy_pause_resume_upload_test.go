@@ -20,8 +20,8 @@ func TestEvaluateUploads(t *testing.T) {
 		{name: "cubestor waits for cubestor", policy: "local", backend: "cubestor", remote: "inprogress", stopping: []string{"cubestor"}, pending: true},
 		{name: "local storage blocks user pause with unknown upload status", policy: "local", backend: "jfs", pause: "READY", remote: "unknown", status: sandboxPaused, stopping: []string{"jfs"}, blocked: true},
 		{name: "local compute ignores user pause with unknown upload status", policy: "local", backend: "jfs", pause: "READY", remote: "unknown", status: sandboxPaused},
-		{name: "unaffected storage", policy: "local", backend: "s3", remote: "inprogress", stopping: []string{"jfs"}},
-		{name: "upload includes other storage", policy: "upload", backend: "s3", remote: "running", stopping: []string{"jfs"}, pending: true},
+		{name: "unaffected storage", policy: "local", backend: "cubestor", remote: "inprogress", stopping: []string{"jfs"}},
+		{name: "upload includes other storage", policy: "upload", backend: "cubestor", remote: "running", stopping: []string{"jfs"}, pending: true},
 		{name: "upload with legacy missing backend", policy: "upload", remote: "pending", pending: true},
 		{name: "xfs is local", policy: "upload", backend: "reflink", status: sandboxPaused, paused: true},
 		{name: "ready", policy: "upload", backend: "jfs", pause: "READY", remote: "ready", paused: true},
@@ -51,7 +51,7 @@ func TestEvaluateUploadsStopsEveryListedBackend(t *testing.T) {
 		{ID: "juice", Backend: "JuiceFS", RemoteStatus: "inprogress"},
 		{ID: "cube", Backend: "cubestor", RemoteStatus: "pending"},
 		{ID: "local", Backend: "xfs", RemoteStatus: "inprogress"},
-		{ID: "other", Backend: "s3", RemoteStatus: "running"},
+		{ID: "other", Backend: "nfs", RemoteStatus: "running"},
 	}, nil, uploadPolicyLocal, []string{"jfs", "cubestor"})
 	if err != nil || !slices.Equal(pending, []string{"cube", "juice"}) {
 		t.Fatalf("pending=%v err=%v", pending, err)

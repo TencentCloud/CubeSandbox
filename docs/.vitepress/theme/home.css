@@ -573,9 +573,6 @@
   .grid-span-4 {
     grid-column: span 6;
   }
-  .cell--density {
-    grid-column: span 12;
-  }
   .grid-span-3 {
     grid-column: span 6;
   }
@@ -608,8 +605,7 @@
   .grid-span-7,
   .grid-span-5,
   .grid-span-4,
-  .grid-span-3,
-  .cell--density {
+  .grid-span-3 {
     grid-column: span 1;
   }
   .cell-panel,

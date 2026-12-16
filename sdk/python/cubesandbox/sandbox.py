@@ -499,6 +499,7 @@ class Sandbox:
         sandbox_id: str,
         timeout: int | None = None,
         *,
+        distribution_scope: list[str] | None = None,
         config: Config | None = None,
     ) -> "Sandbox":
         """POST /sandboxes/:sandboxID/connect - Connect to an existing sandbox.
@@ -512,6 +513,9 @@ class Sandbox:
                 positive value ensures at least that much remaining lifetime
                 (running and paused sandboxes are never shortened). ``0`` and
                 values below ``-1`` are rejected.
+            distribution_scope: Compute node IDs or host IPs eligible to host
+                the sandbox when resuming a paused sandbox (ignored if the
+                sandbox is already running).
             config: SDK config. Uses default (env-based) config if omitted.
 
         Returns:
@@ -527,9 +531,11 @@ class Sandbox:
         """
         cfg = config or Config()
         s = requests.Session()
-        body: dict[str, int] = {}
+        body: dict[str, object] = {}
         if timeout is not None:
             body["timeout"] = timeout
+        if distribution_scope:
+            body["distributionScope"] = distribution_scope
         resp = s.post(
             f"{cfg.api_url}/sandboxes/{sandbox_id}/connect",
             json=body,

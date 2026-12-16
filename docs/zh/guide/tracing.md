@@ -22,7 +22,7 @@ lang: zh-CN
 | 回滚 | `POST /sandboxes/:sandboxID/rollback` | 准备、恢复、注册 |
 | 暂停 / 恢复 | `POST /sandboxes/:sandboxID/pause`、`.../resume` | 准备、抓取或运行时、收尾 |
 
-Span 来自五个上报服务：
+以下服务会在各自追踪功能启用时上报 Span：
 
 | 服务 | 在 trace 中的角色 |
 |---|---|
@@ -31,24 +31,25 @@ Span 来自五个上报服务：
 | `cubetemplatecenter` | 模板镜像构建与产物处理 |
 | `cubelet` | 单节点运行时工作流与生命周期锁 |
 | `cube-shim` | 单沙箱 VMM 启动、引导或恢复、容器启动 |
+| `cube-proxy` | 携带已采样上下文的 HTTP 数据面请求 |
 
 containerd 插桩还会记录 Task、RPC 和传输等 span，并使用调用方服务的身份上报。
 
 有几点边界值得了解：
 
 - 绕过 CubeAPI 时，trace 可以从 CubeMaster 开始；此时入口 span 是 CubeMaster 自己的 HTTP `POST /cube/...` span，未必带有具名的 `cubemaster.*` 业务名称。
-- 传播协议是 W3C Trace Context。未传播上下文的 SDK 发来的请求仍会在服务端被追踪——你拿到的是服务端 trace，只是缺少客户端自身的 span。
+- 传播协议是 W3C Trace Context。未传播上下文的 SDK 发来的控制面 API 请求仍会在服务端被追踪——你拿到的是服务端 trace，只是缺少客户端自身的 span。
 - 克隆等由 SDK 组合的多种操作不会合并成同一条 trace。启用 Guest 追踪后，支持的 Guest RPC 会在相应的 `cube-shim` span 下显示。
 
 ## 启用追踪
 
-追踪默认关闭。把各组件各自的 `OTEL_EXPORTER_OTLP_ENDPOINT` 指向外部自备的 OTLP/**gRPC** 接收端——OpenTelemetry Collector 或 Tempo 的 OTLP/gRPC 接收端——取值为 `http://<receiver-host>:<OTLP-gRPC-port>`。
+追踪默认关闭。把生命周期组件各自的 `OTEL_EXPORTER_OTLP_ENDPOINT` 指向外部自备的 OTLP/**gRPC** 接收端——OpenTelemetry Collector 或 Tempo 的 OTLP/gRPC 接收端——取值为 `http://<receiver-host>:<OTLP-gRPC-port>`。
 
 也可以设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`；同时设置时 traces 专用地址优先。仅当两个值都为空时关闭追踪。
 
-启用追踪后，本次集成使用 SDK 默认的基于父级、始终采样的策略：根请求和本地启动的生命周期 Trace 以 100% 采样，已采样的父级会跨服务继续采样。本 PR 尚不支持配置采样率，请据此规划 Collector 和后端容量。试点中的一次沙箱创建产生了 52 个 Span；按相似流程估算，1,000 次创建约产生 52,000 个 Span，尚未计入暂停、恢复、快照和模板流量。实际数量取决于流程与部署。当前若需降低流量，可关闭相关组件的追踪；调整采样策略需要另行实现并完成跨服务验证。
+启用追踪后，本次集成使用 SDK 默认的基于父级、始终采样的策略：根请求和本地启动的生命周期 Trace 以 100% 采样，已采样的父级会跨服务继续采样。生命周期追踪没有独立的采样率配置，请据此规划 Collector 和后端容量。试点中的一次沙箱创建产生了 52 个 Span；按相似流程估算，1,000 次创建约产生 52,000 个 Span，尚未计入暂停、恢复、快照和模板流量。实际数量取决于流程与部署。当前若需降低流量，可关闭相关组件的追踪；调整采样策略需要另行实现并完成跨服务验证。
 
-接收端和查询后端需要单独部署。各组件以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此不要设置共享的 `OTEL_SERVICE_NAME`。
+接收端和查询后端需要单独部署。生命周期组件以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此不要设置共享的 `OTEL_SERVICE_NAME`。
 
 配置走环境变量，随安装方式而异：
 
@@ -66,6 +67,39 @@ Guest RPC 追踪默认关闭。要启用，请在 CubeShim 继承的工作节点
 CubeShim 通过现有 ttrpc 连接拉取 span，再通过宿主机的 OTLP/gRPC 连接上报。默认每 15 秒轮询一次。在同一工作节点环境中设置 `CUBE_GUEST_TRACE_POLL_INTERVAL_SECS` 可调整间隔，取值为 5 到 300 的整数，单位为秒。无效值回退到 15 秒。没有待拉取的 Guest span 或业务客户端正忙时，CubeShim 跳过本轮请求。Guest 最多缓存 256 条，每批最多返回 32 条。沙箱初始化、容器创建和启动这三种 RPC 在收到已采样的 Shim 父上下文时生成 `cube-agent` span。Span 仅包含追踪标识、操作名称、时间和由 Shim 附加的沙箱 ID。
 
 使用包含新版 Cube Agent 的模板。旧版 Agent 不支持拉取接口时，CubeShim 会停止轮询。Guest Span 采用尽力上报，沙箱在下一次轮询前退出时，缓存中的 span 可能丢失。
+
+### CubeProxy 数据面追踪
+
+CubeProxy 只为常规 HTTP(S) 入口上携带有效、已采样 W3C `traceparent`
+的请求创建 Span，并向沙箱传递子上下文。客户端需要主动注入该请求头。
+专用 gRPC 入口（默认 `9090`）继续转发请求，当前不创建 CubeProxy Span。
+
+设置独立的 OTLP/HTTP JSON 接收地址以启用追踪，默认关闭。
+一键部署时，在 `install.sh` 同目录的 `.env` 中设置：
+
+```dotenv
+CUBE_PROXY_OTEL_ENDPOINT=http://192.0.2.10:4318/v1/traces
+```
+
+将示例 IP 换成 CubeProxy 可达的 Collector IP 或完整域名。升级时显式设置
+`CUBE_PROXY_OTEL_ENDPOINT=` 即可关闭。省略配置项会保留已安装的值。
+
+Helm 部署时，设置 `cubeProxy.tracing.endpoint`，例如：
+
+```yaml
+cubeProxy:
+  tracing:
+    endpoint: http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces
+```
+
+地址只支持明文 HTTP。Collector 必须开启 OTLP/HTTP（通常是 `4318`）并接受
+JSON。随一键部署安装的可观测性 Collector 未配置 Trace 接收。域名需要
+Nginx resolver，Kubernetes Service 请使用到集群域名的完整名称。
+自定义部署可在启动 CubeProxy 时直接传入上述环境变量。
+
+可选配置包括 `CUBE_PROXY_OTEL_SERVICE_NAME`（默认 `cube-proxy`）、
+`CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS` 和 `CUBE_PROXY_OTEL_TIMEOUT_MS`（均默认 `2000`）。
+对应的 Helm 字段为 `cubeProxy.tracing.serviceName`、`flushIntervalMs` 和 `timeoutMs`。
 
 ### Rust envd REST 追踪
 

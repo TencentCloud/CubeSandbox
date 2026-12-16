@@ -31,4 +31,17 @@ pub trait Frontend: Send {
     fn listen_path(&self) -> Option<PathBuf> {
         None
     }
+
+    /// Notify the frontend of the bound daemon control socket address (if any)
+    /// so published device bindings can include it.
+    fn set_control_endpoint(&self, _endpoint: &str) {}
+
+    /// Optional ownership check for `/run/cubestor/bindings` startup
+    /// reconciliation. Returning `Some(false)` tells reconciliation that this
+    /// daemon does not actively manage `dev` (e.g. a ublk device that failed
+    /// `USER_RECOVERY` and remained `QUIESCED`), so its `pid` is not
+    /// overwritten with ours.
+    fn owns_binding(&self, _dev: &str) -> Option<bool> {
+        None
+    }
 }

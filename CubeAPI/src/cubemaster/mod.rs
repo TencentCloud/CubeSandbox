@@ -866,7 +866,7 @@ pub struct CreateSandboxRequest {
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub auto_resume: bool,
 
-    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted keeps the historical Cubelet default.
+    /// CoW backend (xfs | jfs | cubestor). Omitted keeps the historical Cubelet default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
@@ -1815,6 +1815,9 @@ pub struct SandboxUpdateRequest {
     /// Connect requests a minimum window; a direct resume may shorten it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub minimum_remaining: bool,
+    /// Optional compute node IDs or host IPs eligible to host the sandbox when resuming.
+    #[serde(rename = "distribution_scope", skip_serializing_if = "Option::is_none")]
+    pub distribution_scope: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2573,7 +2576,7 @@ pub struct CreateTemplateFromImageReq {
     /// Configure application CA environment defaults (server default: true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_cube_ca_env: Option<bool>,
-    /// CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs"); empty means historical xfs path.
+    /// CoW backend ("xfs" | "jfs" | "cubestor"); empty means historical xfs path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3339,6 +3342,7 @@ mod tests {
             action: "pause".to_string(),
             timeout: None,
             minimum_remaining: false,
+            distribution_scope: None,
         };
         let call = client.update_sandbox(&update_request);
         let _ = tokio::time::timeout(
@@ -3395,6 +3399,7 @@ mod tests {
             action: "resume".to_string(),
             timeout: None,
             minimum_remaining: false,
+            distribution_scope: None,
         };
         let _ = tokio::time::timeout(
             Duration::from_secs(5),

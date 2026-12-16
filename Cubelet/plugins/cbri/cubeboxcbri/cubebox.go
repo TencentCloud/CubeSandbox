@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/pmem"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/virtiofs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/versioninfo"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
@@ -147,10 +148,29 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 	specOpts = append(specOpts, replaceDevMounts()...)
 	realReq := flowOpts.ReqInfo
 
+	sandbox := cubeboxstore.GetCubeBox(ctx)
+	hasSharedImageVolume := false
 	for _, c := range realReq.Containers {
-		if c.GetImage().GetStorageMedia() == cubeimages.ImageStorageMediaType_ext4.String() {
-			specOpts = append(specOpts, e.genPmemOpt(ctx, c.GetImage().GetImage()))
+		if c.GetImage().GetStorageMedia() != cubeimages.ImageStorageMediaType_ext4.String() {
+			continue
 		}
+		if strings.TrimSpace(c.GetImage().GetAnnotations()[constants.MasterAnnotationRootfsImageVolume]) != "" {
+			hasSharedImageVolume = true
+			var devPath string
+			var devSize int64
+			if sandbox != nil {
+				if ci, err := sandbox.Get(c.GetId()); err == nil && ci != nil && ci.CubeRootfsInfo != nil {
+					devPath = ci.CubeRootfsInfo.PmemFile
+					devSize = ci.CubeRootfsInfo.PmemSize
+				}
+			}
+			if devPath == "" || devSize <= 0 {
+				return nil, ret.Errorf(errorcode.ErrorCode_PullImageFailed, "shared image volume for container %s is not attached", c.GetId())
+			}
+			specOpts = append(specOpts, genPmemOpt(devPath, devSize))
+			continue
+		}
+		specOpts = append(specOpts, e.genPmemOpt(ctx, c.GetImage().GetImage()))
 	}
 
 	var (
@@ -160,7 +180,9 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 
 	appImageID := constants.GetAppImageID(ctx)
 	if appImageID == "" {
-		kernelPath = e.artifactPaths.SharedKernelPath
+		if hasSharedImageVolume {
+			specOpts = append(specOpts, oci.WithRootFSPath(e.config.BasePath))
+		}
 	} else {
 		if flowOpts.IsCreateSnapshot() {
 			if err := e.syncLatestKernelForImage(ctx, appImageID); err != nil {
@@ -208,61 +230,10 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			} else if err := storage.EnsureShimSpecDirLink(paths.Base, paths.ResDir); err != nil {
 				return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
 			}
-			if flowOpts.IsPauseResume() {
-				// Same-node S3: clone package metadata onto s3-meta-<sandbox>
-				// under the sandbox home so CleanupTemplate can drop the pause
-				// package. XFS still reads the package directory in place;
-				// Master deletes that package after Create returns.
-				childID := strings.TrimSpace(flowOpts.GetSandboxID())
-				if childID == "" && flowOpts.ReqInfo != nil {
-					childID = strings.TrimSpace(flowOpts.ReqInfo.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID])
-				}
-				if childID == "" {
-					return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, "pause resume requires sandbox id to clone metadata off the package")
-				}
-				metaMount := filepath.Join(paths.Base, storage.SnapshotMetadataDir)
-				if isS3CatalogCreateBackend(backend) {
-					sandboxHome := storage.SnapshotHome(backend, storage.SnapshotKindNormal, childID)
-					metaMount = filepath.Join(sandboxHome, storage.SnapshotMetadataDir)
-				}
-				mounted, err := mountRestoreMetadata(ctx, flowOpts, backend, templateID, metaMount)
-				if err != nil {
-					return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
-				}
-				snapBasePath, snapSpecPath = restorePathsFromMetadataMount(mounted, paths)
-				if isS3CatalogCreateBackend(backend) && snapBasePath != paths.Base {
-					if err := storage.EnsureShimSpecDirLink(snapBasePath, paths.ResDir); err != nil {
-						return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
-					}
-				}
-			} else {
-				// Create from template／snapshot: private metadata volume
-				// mounted under the sandbox-owned package path — never on
-				// the parent template metadata/ mount.
-				childID := strings.TrimSpace(flowOpts.GetSandboxID())
-				if childID == "" {
-					childID = templateID
-				}
-				snapBasePath = paths.Base
-				snapSpecPath = paths.Spec
-				if isS3CatalogCreateBackend(backend) {
-					sandboxHome := storage.SnapshotHome(backend, storage.SnapshotKindNormal, childID)
-					metaMount := filepath.Join(sandboxHome, storage.SnapshotMetadataDir)
-					mounted, err := mountRestoreMetadata(ctx, flowOpts, backend, templateID, metaMount)
-					if err != nil {
-						return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
-					}
-					snapBasePath, snapSpecPath = restorePathsFromMetadataMount(mounted, paths)
-					if err := storage.EnsureShimSpecDirLink(snapBasePath, paths.ResDir); err != nil {
-						return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
-					}
-				} else {
-					metaMount := filepath.Join(paths.Base, storage.SnapshotMetadataDir)
-					if err := storage.CloneS3MetadataFromParent(ctx, backend, templateID, childID, metaMount); err != nil {
-						return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
-					}
-				}
-			}
+			// Reads the package directory in place; Master deletes a pause
+			// package after Create returns.
+			snapBasePath = paths.Base
+			snapSpecPath = paths.Spec
 
 			kernelPath, imagePath, err := e.resolveSnapshotRuntimeArtifacts(snapSpecPath, flowOpts.LocalRunTemplate)
 			if err != nil {
@@ -379,6 +350,10 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 		specOpts = append(specOpts, opts...)
 	}
 
+	if appImageID == "" && annotations[constants.AnnotationsVMKernelPath] == "" {
+		annotations[constants.AnnotationsVMKernelPath] = e.resolveSharedKernelPath()
+	}
+
 	if sandbox := cubeboxstore.GetCubeBox(ctx); sandbox != nil && sandbox.FirstContainer() != nil {
 		opts, err := virtiofsSpecOpts(ctx, flowOpts, sandbox.FirstContainer().Config)
 		if err != nil {
@@ -417,6 +392,10 @@ func (e *cubeboxInstancePlugin) CreateContainer(ctx context.Context, cubeBox *cu
 	specOpts = append(specOpts, replaceDevMounts()...)
 	if constants.GetAppImageID(ctx) != "" {
 		specOpts = append(specOpts, oci.WithRootFSPath(filepath.Join(e.artifactPaths.ImageDir(e.config.instanceType), constants.GetAppImageID(ctx))))
+	} else if c != nil && c.Config != nil &&
+		c.Config.GetImage().GetStorageMedia() == cubeimages.ImageStorageMediaType_ext4.String() &&
+		strings.TrimSpace(c.Config.GetImage().GetAnnotations()[constants.MasterAnnotationRootfsImageVolume]) != "" {
+		specOpts = append(specOpts, oci.WithRootFSPath(e.config.BasePath))
 	}
 	flowOpts := workflow.GetCreateContext(ctx)
 	if flowOpts != nil {
@@ -490,6 +469,15 @@ func (e *cubeboxInstancePlugin) DestroySandbox(ctx context.Context, sandboxID st
 }
 
 func (e *cubeboxInstancePlugin) genPmemOpt(ctx context.Context, imageID string) oci.SpecOpts {
+	filePath := e.getImageFilePath(imageID)
+	var fileSize int64
+	if fileInfo, _ := os.Stat(filePath); fileInfo != nil {
+		fileSize = fileInfo.Size()
+	}
+	return genPmemOpt(filePath, fileSize)
+}
+
+func genPmemOpt(filePath string, fileSize int64) oci.SpecOpts {
 	return func(ctx context.Context, client oci.Client, ctr *containers.Container, spec *oci.Spec) error {
 		var oldPmems []pmem.CubePmem
 
@@ -503,18 +491,10 @@ func (e *cubeboxInstancePlugin) genPmemOpt(ctx context.Context, imageID string) 
 			}
 		}
 		id := 0
-		for _, pmem := range oldPmems {
-
-			if strings.HasPrefix(pmem.ID, constants.AnnotationPmemCubeBoxImageIDPrefix) {
+		for _, p := range oldPmems {
+			if strings.HasPrefix(p.ID, constants.AnnotationPmemCubeBoxImageIDPrefix) {
 				id++
 			}
-		}
-
-		filePath := e.getImageFilePath(imageID)
-		var fileSize int64
-		fileInfo, _ := os.Stat(filePath)
-		if fileInfo != nil {
-			fileSize = fileInfo.Size()
 		}
 
 		oldPmems = append(oldPmems, pmem.CubePmem{
@@ -605,6 +585,42 @@ func (e *cubeboxInstancePlugin) resolveSnapshotRuntimeArtifacts(
 	return kernelPath, imagePath, nil
 }
 
+// resolveSharedKernelPath returns the content-addressed inventory kernel path
+// matching the active toolbox kernel variant (e.g. PVM vmlinux-pvm), falling
+// back to e.artifactPaths.SharedKernelPath when inventory is absent.
+//
+// On PVM hosts, cube-kernel-scf/vmlinux points to vmlinux-pvm while the sibling
+// cube-kernel-scf/version file still holds the BM digest; CubeShim reads that
+// sibling file when writing snapshot metadata, whereas restore resolves the
+// inventory path whose sibling version matches vmlinux-pvm.
+func (e *cubeboxInstancePlugin) resolveSharedKernelPath() string {
+	baseDir := e.versionedBaseDir
+	if baseDir == "" {
+		baseDir = templatetypes.DefaultVersionedBaseDir
+	}
+	for _, item := range versioninfo.NewCollector(e.config.BasePath).Collect() {
+		if item.Component != versioninfo.ComponentKernel {
+			continue
+		}
+		key := templatetypes.InventoryVersionKey(item.Version)
+		if key == "" {
+			break
+		}
+		candidate := templatetypes.VersionedLocalPath(
+			baseDir,
+			string(templatetypes.CubeComponentCubeKernel),
+			key,
+			templatetypes.RelativePathCubeKernel,
+		)
+		if regularFileExists(candidate) &&
+			templatetypes.InventoryVersionKey(componentVersionFromPath(candidate)) == key {
+			return candidate
+		}
+		break
+	}
+	return e.artifactPaths.SharedKernelPath
+}
+
 // applyPinnedGuestArtifacts repoints the guest artifact annotations at the
 // pinned inventory paths. Unpinned components keep the caller's toolbox default.
 func (e *cubeboxInstancePlugin) applyPinnedGuestArtifacts(
@@ -652,12 +668,6 @@ func snapshotRestoreRawPath(ctx context.Context, flowOpts *workflow.CreateContex
 	if flowOpts == nil || !flowOpts.IsPauseResume() {
 		return raw
 	}
-	// Cross-node there is no package to look up, and the run template was
-	// recovered from the sandbox's own imported metadata, so raw already
-	// points at it.
-	if storage.CrossNodeSandboxImport(flowOpts.ReqInfo.GetAnnotations()) != nil {
-		return raw
-	}
 	snapID, ok := flowOpts.GetSnapshotTemplateID()
 	if !ok {
 		return raw
@@ -694,65 +704,9 @@ func restoreStorageBackend(flowOpts *workflow.CreateContext) string {
 	return b
 }
 
-func isS3CatalogCreateBackend(backend string) bool {
-	normalized, err := cow.NormalizeBackend(backend)
-	return err == nil && normalized == cow.BackendS3
-}
-
-// restorePathsFromMetadataMount turns the directory mountRestoreMetadata
-// returned (the metadata mount) into the snapshot home + spec paths the
-// hypervisor annotations use. Cross-node that directory is the sandbox's
-// imported copy, not the template package.
-func restorePathsFromMetadataMount(mounted string, paths *snapshotPaths) (base, spec string) {
-	if paths == nil {
-		return "", ""
-	}
-	mounted = strings.TrimSpace(mounted)
-	if mounted == "" {
-		return paths.Base, paths.Spec
-	}
-	base = filepath.Clean(filepath.Dir(mounted))
-	if base == "" || base == "." || base == string(filepath.Separator) {
-		return paths.Base, paths.Spec
-	}
-	spec = paths.Spec
-	if paths.ResDir != "" {
-		spec = filepath.Join(base, paths.ResDir)
-	}
-	return base, spec
-}
-
-// mountRestoreMetadata puts the metadata disk this sandbox reads its
-// description from in place, and reports where it landed.
-//
-// Cross-node it is the sandbox's own imported copy, mounted under the sandbox
-// home by whichever step first knew the sandbox id — the Create entry for a
-// Resume, this call for a create from a template or snapshot. Same-node
-// Resume and create-from-snapshot both clone the parent into a private
-// volume so the pause／template package can be dropped afterwards.
-func mountRestoreMetadata(ctx context.Context, flowOpts *workflow.CreateContext,
-	backend, packageID, mountPath string) (string, error) {
-	if imp := storage.CrossNodeSandboxImport(flowOpts.ReqInfo.GetAnnotations()); imp != nil {
-		return imp.EnsureMetadata(ctx)
-	}
-	sandboxID := strings.TrimSpace(flowOpts.GetSandboxID())
-	if sandboxID == "" && flowOpts.ReqInfo != nil {
-		sandboxID = strings.TrimSpace(flowOpts.ReqInfo.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID])
-	}
-	if sandboxID == "" {
-		if flowOpts.IsPauseResume() {
-			return "", fmt.Errorf("pause resume requires sandbox id to clone metadata off the package")
-		}
-		sandboxID = packageID
-	}
-	// Pause resume and create-from-snapshot both clone into a sandbox-owned
-	// volume. XFS CloneS3MetadataFromParent is a no-op (plain package dir).
-	return mountPath, storage.CloneS3MetadataFromParent(ctx, backend, packageID, sandboxID, mountPath)
-}
-
 func pauseCatalogMetaDir(ctx context.Context, snapID, preferred string) string {
 	seen := map[string]struct{}{}
-	for _, backend := range []string{preferred, cow.BackendXFS, cow.BackendS3, cow.BackendJFS, cow.BackendCubestor} {
+	for _, backend := range []string{preferred, cow.BackendXFS, cow.BackendJFS, cow.BackendCubestor} {
 		backend = strings.TrimSpace(backend)
 		if backend == "" {
 			continue

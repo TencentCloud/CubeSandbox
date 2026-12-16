@@ -6,7 +6,7 @@
 
 `--log-file` 在启动时打开一次，之后一直追加。重新打开只发生在确实要写日志的时候，不会在每个请求上开关文件。`SIGUSR1` 把当前 Prometheus 文本打进日志。
 
-前端还会打一行监听地址，例如 `listening nbd tcp 127.0.0.1:10809`。端口配成 0 时，这行里的端口才是内核实际分配的端口。
+前端还会打一行监听地址，例如 `listening nbd tcp 127.0.0.1:10809`、`nvme listening 127.0.0.1:4420` 或 `ublk listening 127.0.0.1:10810 ...`。端口配成 0 时，这行里的端口才是内核实际分配的端口。
 
 ## 指标
 
@@ -16,12 +16,15 @@
 
 ## 统计通道
 
-`control-socket` 或 `--control` 是一条独立监听，可以是路径，也可以是本机回环的 `地址:端口`。不配置就没有这条通道。它不从数据面的 `--listen` 推导，也不是 NBD 或 NVMe 协议。读写走数据监听，统计走这条通道，避免把管理查询和块请求混在同一个协议里。
+`control-socket` 或 `--control` 是一条独立监听，可以是路径，也可以是本机回环的 `地址:端口`。不配置就没有这条通道。它不从数据面的 `--listen` 推导，也不是 NBD、NVMe 或 ublk 协议。读写走数据监听，统计走这条通道，避免把管理查询和块请求混在同一个协议里。
 
 `cubestorcli stats` 连上之后，按前端、后端和 NBD 输出对齐的表。一次运行打累计值。`--interval` 先打累计，再按间隔打速率。`--export` 只留一个卷。`--source` 取 `all`（默认）/ `frontend` / `backend` / `nbd`。
 
 当前这条通道只有统计，没有列出卷的控制命令。列卷用 `cubestorcli list volume`，它扫描目录，不连接守护进程 — 守护进程没启动时也能看到目录里有哪些卷。
 
-## 实例记录
+## 实例与设备绑定记录
 
-每个守护进程在 `/run/cubestor/instances/<pid>` 写下自己的数据监听地址，并持有一把锁。进程退出时删掉该文件。启动时会清掉 pid 已经不在的记录。NBD 设备绑定记在 `/run/cubestor/nbd/nbdN`，`devices` 与 `detach --name` 读它，用来知道哪块 `/dev/nbdN` 对应哪个卷。
+- `/run/cubestor/instances/<pid>`：每个守护进程写下自己的前端监听地址并持锁，进程退出时删除；启动时会清理 pid 已不存在的旧记录。
+- `/run/cubestor/nbd/nbdN`：NBD 设备绑定记录，`devices` 与 `detach --name` 读它定位哪块 `/dev/nbdN` 对应哪个卷。
+- `/run/cubestor/ublk/ublkbN`：ublk 设备绑定记录（含 `sysfs_ino`、队列参数和 `pid`），供重启时 `USER_RECOVERY`、`devices` 以及离线 `detach` 使用。
+- `/run/cubestor/bindings/<major>:<minor>`：前端无关的统一设备绑定注册表，每块已挂载的 NBD、NVMe、ublk 设备都会原子写入一条 `key=value` 记录，包含 `version`、`frontend`、`dev`、`sysfs_ino`、`export`、`instance`、可选 `control`、`pid` 以及单调递增的 `gen`。外部控制面或 cgroup/eBPF 代理可直接把内核 `<major>:<minor>` 映射到 Cubestor 卷名，并对照 `/sys/dev/block/<major>:<minor>` 的 `sysfs_ino` 防止内核设备号复用。守护进程启动时会按监听地址对账（已恢复设备保留 `gen` 并刷新 `pid` 与 `control`，失效记录被清理）。

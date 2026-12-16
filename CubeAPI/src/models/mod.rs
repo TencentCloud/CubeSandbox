@@ -539,7 +539,7 @@ pub struct NewSandbox {
     #[serde(rename = "volumeMounts", skip_serializing_if = "Option::is_none")]
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
 
-    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs.
+    /// CoW backend (xfs | jfs | cubestor). Omitted = inherit from the template, else xfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
@@ -945,7 +945,7 @@ pub struct ListedSandbox {
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
     #[serde(rename = "restartStatus", skip_serializing_if = "Option::is_none")]
     pub restart_status: Option<RestartStatus>,
-    /// CoW storage backend (xfs | cubestor | jfs | s3). Omitted when unreported.
+    /// CoW storage backend (xfs | jfs | cubestor). Omitted when unreported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Active pause snapshot ID when the sandbox is paused.
@@ -1023,7 +1023,7 @@ pub struct SandboxDetail {
     pub restart_status: Option<RestartStatus>,
     #[serde(rename = "configuredQos", skip_serializing_if = "Option::is_none")]
     pub configured_qos: Option<QosConfig>,
-    /// CoW storage backend (xfs | cubestor | jfs | s3). Omitted when unreported.
+    /// CoW storage backend (xfs | jfs | cubestor). Omitted when unreported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Active pause snapshot ID when the sandbox is paused.
@@ -1061,6 +1061,15 @@ pub struct ConnectSandbox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(custom(function = "validate_connect_timeout_value"))]
     pub timeout: Option<i32>,
+    /// Compute node IDs or host IPs eligible to host the sandbox when resuming
+    /// a paused sandbox (ignored if the sandbox is already running).
+    #[serde(
+        rename = "distributionScope",
+        alias = "distribution_scope",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub distribution_scope: Option<Vec<String>>,
 }
 
 /// Request body for POST /sandboxes/{id}/snapshots.
@@ -1070,7 +1079,7 @@ pub struct CreateSnapshotRequest {
     /// Lifetime from READY in seconds; omitted or zero means no expiration.
     #[serde(default, rename = "ttlSeconds", alias = "ttl_seconds")]
     pub ttl_seconds: Option<i64>,
-    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs.
+    /// CoW backend (xfs | jfs | cubestor). Empty means xfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Snapshot artifact mode: full | fs-only | filesystem (E2B alias).
@@ -1096,7 +1105,7 @@ pub struct SnapshotInfo {
     pub names: Vec<String>,
     #[serde(rename = "expiresAt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
-    /// CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+    /// CoW backend that produced this snapshot (xfs | jfs | cubestor).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
@@ -1120,7 +1129,7 @@ pub struct ListSnapshotsQuery {
     pub next_token: Option<String>,
     /// Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0)
     pub name: Option<String>,
-    /// Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+    /// Filter by CoW backend (xfs | jfs | cubestor).
     pub backend: Option<String>,
 }
 
@@ -1139,7 +1148,7 @@ pub struct SnapshotListItem {
     pub created_at: Option<DateTime<Utc>>,
     #[serde(rename = "updatedAt", skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
-    /// CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+    /// CoW backend that produced this snapshot (xfs | jfs | cubestor).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
@@ -1154,7 +1163,7 @@ pub struct SnapshotListItem {
 pub struct RollbackRequest {
     #[serde(rename = "snapshotID")]
     pub snapshot_id: String,
-    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
+    /// CoW backend (xfs | jfs | cubestor). Empty means Cubelet uses the snapshot catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 }
@@ -1777,9 +1786,12 @@ mod tests {
     #[test]
     fn resume_and_connect_accept_omitted_never_and_positive_timeouts() {
         for timeout in [None, Some(-1), Some(60)] {
-            ConnectSandbox { timeout }
-                .validate()
-                .unwrap_or_else(|e| panic!("connect timeout={timeout:?} should be valid: {e}"));
+            ConnectSandbox {
+                timeout,
+                distribution_scope: None,
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("connect timeout={timeout:?} should be valid: {e}"));
             ResumedSandbox {
                 timeout,
                 auto_pause: false,
@@ -1797,7 +1809,8 @@ mod tests {
 
         for timeout in [0, -2] {
             assert!(ConnectSandbox {
-                timeout: Some(timeout)
+                timeout: Some(timeout),
+                distribution_scope: None,
             }
             .validate()
             .is_err());
@@ -2017,12 +2030,27 @@ mod tests {
     fn connect_sandbox_v2_flatten_preserves_timeout_and_memory() {
         let req: ConnectSandboxV2 = serde_json::from_value(serde_json::json!({
             "timeout": 300,
-            "memory": true
+            "memory": true,
+            "distributionScope": ["node-a", "10.0.0.2"]
         }))
         .expect("v2 connect request should deserialize through flatten");
 
         assert_eq!(req.memory, Some(true));
         assert_eq!(req.base.timeout, Some(300));
+        assert_eq!(
+            req.base.distribution_scope,
+            Some(vec!["node-a".to_string(), "10.0.0.2".to_string()])
+        );
+    }
+
+    #[test]
+    fn connect_sandbox_accepts_snake_case_distribution_scope() {
+        let req: ConnectSandbox = serde_json::from_value(serde_json::json!({
+            "distribution_scope": ["node-b"]
+        }))
+        .expect("connect request should accept snake_case distribution_scope");
+
+        assert_eq!(req.distribution_scope, Some(vec!["node-b".to_string()]));
     }
 
     #[test]
@@ -2369,7 +2397,7 @@ pub struct CreateTemplateRequest {
     /// False keeps CA baking without automatic runtime environment variables.
     #[serde(rename = "with_cube_ca_env", default)]
     pub with_cube_ca_env: Option<bool>,
-    /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
+    /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "cubestor").
     /// Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
     #[serde(rename = "backend", default)]
     pub backend: Option<String>,

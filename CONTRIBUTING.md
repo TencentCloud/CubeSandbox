@@ -132,6 +132,28 @@ Signed-off-by: Your Name <your.email@example.com>
 
 Commits without a valid `Signed-off-by` line will not be accepted.
 
+### AI Attribution
+
+Do not add `Co-authored-by:` trailers for AI tools or vendors. GitHub parses
+that trailer and adds the AI product to the contributors graph, which pollutes
+the project's contributor list. The `AI Attribution Check` CI job rejects
+vendor co-author trailers such as:
+
+```
+Co-Authored-By: Claude <noreply@anthropic.com>
+Co-authored-by: Cursor <cursoragent@cursor.com>
+Made-with: Cursor
+```
+
+Describe AI assistance only with the trailers defined in [AGENTS.md](AGENTS.md):
+
+```
+Assisted-by: AGENT_NAME:MODEL_VERSION
+Autonomously-by: AGENT_NAME:MODEL_VERSION
+```
+
+These are plain-text trailers; do not add an email address or `<...>` to them.
+
 ### Code Style
 
 - **Go** — follow standard `gofmt` formatting and project conventions.

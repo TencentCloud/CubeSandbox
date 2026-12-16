@@ -33,10 +33,10 @@ const (
 //
 // Snapshot is Cubelet's snapshot control-plane service.
 // Status is the upload query CubeMaster polls for remote_status.
-// State comes from cubecow_get_volume_info export_status
-// (NONE→pending, INPROGRESS→running, DONE→ready).
-// BatchStatus is for ops tooling (e.g. cubemastercli --s3 list) to query
-// many snapshot packages on one node in a single RPC.
+// State reports the backend's own publish readiness
+// (pending / running / ready / failed).
+// BatchStatus is for ops tooling to query many snapshot packages on one node
+// in a single RPC.
 type SnapshotClient interface {
 	Status(ctx context.Context, in *StatusRequest, opts ...grpc.CallOption) (*StatusResponse, error)
 	BatchStatus(ctx context.Context, in *BatchStatusRequest, opts ...grpc.CallOption) (*BatchStatusResponse, error)
@@ -76,10 +76,10 @@ func (c *snapshotClient) BatchStatus(ctx context.Context, in *BatchStatusRequest
 //
 // Snapshot is Cubelet's snapshot control-plane service.
 // Status is the upload query CubeMaster polls for remote_status.
-// State comes from cubecow_get_volume_info export_status
-// (NONE→pending, INPROGRESS→running, DONE→ready).
-// BatchStatus is for ops tooling (e.g. cubemastercli --s3 list) to query
-// many snapshot packages on one node in a single RPC.
+// State reports the backend's own publish readiness
+// (pending / running / ready / failed).
+// BatchStatus is for ops tooling to query many snapshot packages on one node
+// in a single RPC.
 type SnapshotServer interface {
 	Status(context.Context, *StatusRequest) (*StatusResponse, error)
 	BatchStatus(context.Context, *BatchStatusRequest) (*BatchStatusResponse, error)

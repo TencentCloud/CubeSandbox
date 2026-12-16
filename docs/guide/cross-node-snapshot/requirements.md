@@ -200,3 +200,25 @@ Key response fields:
   "pauseRemoteStatus": "ready"
 }
 ```
+
+::: details Upgrading from v0.9.x (CubeS3lvol removed)
+
+`CubeS3lvol` (`backend=s3`) was removed in v1.0.0. Old `s3` templates, snapshots, and paused sandboxes cannot be restored or migrated in place — delete them and recreate on `cubestor` or `jfs` (or `xfs` for single-node).
+
+If an upgrade stops because old `s3` services, files, or database records are still present:
+
+- **One-click**: confirm interactively by typing `yes`, or re-run with `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1` (`ONE_CLICK_ASSUME_YES=1` does not skip this prompt).
+- **Helm**: re-run with `--set migration.s3lvolRemovalAck=true` (this also allows CubeMaster to start with the confirmed historical `s3` records).
+- **Standalone CubeMaster**: set `CUBE_CONFIRM_S3LVOL_REMOVAL=1`.
+
+The upgrade automatically removes the old service and logrotate rule. To reclaim disk and object-store space afterward, manually remove the leftover data once you no longer need it:
+
+```bash
+sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
+sudo rm -rf /data/cubelet/storage/s3
+# Remove the dedicated object-store bucket (choose either CLI):
+mc rb --force <ALIAS>/cube-s3lvol
+aws s3 rb s3://cube-s3lvol --force
+```
+
+:::

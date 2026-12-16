@@ -1,6 +1,6 @@
 # Upgrades
 
-Replace both binaries as a pair. During a short daemon outage, NVMe I/O can reconnect; NBD cannot.
+Replace both binaries as a pair. During a short daemon outage, NVMe can reconnect and ublk recovers via `USER_RECOVERY`; NBD cannot.
 
 ## Replace binaries
 
@@ -12,14 +12,15 @@ After `SIGKILL`, the port is free again and the same `--listen` address can be r
 
 ## Device I/O during the outage
 
-The two frontends behave differently while the daemon is briefly down:
+The three frontends behave differently while the daemon is briefly down:
 
 | Frontend | During the outage | After restart |
 | --- | --- | --- |
+| ublk | Closing `/dev/ublkcN` transitions `/dev/ublkbN` to `QUIESCED` (`UBLK_F_USER_RECOVERY_REISSUE`); mounts stay intact and I/O waits instead of failing | Starting `cubestord` on the same `--listen` address automatically recovers all `QUIESCED` devices in parallel; no re-`attach` or remount is needed |
 | NVMe | The kernel connection can wait and reconnect using `reconnect_delay` / `ctrl_loss_tmo` / `keep_alive_tmo` | Within those timeouts, I/O on the namespace can resume automatically; another `attach` is usually unnecessary |
 | NBD | The connection to the daemon is gone | It does **not** recover by itself. `detach` (or otherwise release the device), then `attach` again |
 
-Plan NBD rollouts with an explicit re-attach step. NVMe mounts are usually simpler for short replacements.
+Plan NBD rollouts with an explicit re-attach step. ublk and NVMe mounts are simpler for short daemon replacements; if a ublk daemon will not be restarted, use `cubestorcli detach` as the offline escape hatch to remove `QUIESCED` devices.
 
 ## Volume format compatibility
 

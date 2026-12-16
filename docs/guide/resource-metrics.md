@@ -205,7 +205,9 @@ Cumulative metrics contain usage from the current sandbox's assignment to the ho
 | `cubesandbox_host_sandbox_cpu_periods_total` | Counter | Total CPU scheduling periods. |
 | `cubesandbox_host_sandbox_cpu_throttled_periods_total` | Counter | Total throttled CPU scheduling periods. |
 | `cubesandbox_host_sandbox_cpu_limit_cores` | Gauge | Finite host sandbox cgroup CPU limit in cores. |
-| `cubesandbox_host_sandbox_memory_current_bytes` | Gauge | Current bytes charged to the host sandbox cgroup. |
+| `cubesandbox_host_sandbox_memory_current_bytes` | Gauge | Memory currently charged to the host sandbox cgroup, including page cache. |
+| `cubesandbox_host_sandbox_memory_anon_bytes` | Gauge | Anonymous memory charged to the host sandbox cgroup. |
+| `cubesandbox_host_sandbox_memory_file_bytes` | Gauge | Page cache charged to the host sandbox cgroup, including tmpfs and shared memory. |
 | `cubesandbox_host_sandbox_memory_limit_bytes` | Gauge | Finite host sandbox cgroup memory limit in bytes. |
 | `cubesandbox_host_sandbox_memory_failures_total` | Counter | Memory-limit failures during the current sandbox's cgroup assignment. |
 
@@ -259,12 +261,31 @@ Without a finite CPU limit, CPU cores used remain available but there is no well
 ### Host-side memory charge
 
 ```promql
+# Total memory charged to the host cgroup, including page cache
 cubesandbox_host_sandbox_memory_current_bytes
+
+# Anonymous (private, host-unreclaimable) memory
+cubesandbox_host_sandbox_memory_anon_bytes
+
+# File-backed page cache, including shmem
+cubesandbox_host_sandbox_memory_file_bytes
 ```
 
-This value shows the memory currently charged to the sandbox's host cgroup. It must not be interpreted as the guest's logical working set.
+`cubesandbox_host_sandbox_memory_current_bytes` is the cgroup total from `memory.current`. It includes anonymous memory, page cache, and kernel memory, so `current ≈ anon + file + kernel`. Kernel memory is not exported, which means `current - anon` is not an exact `file` value.
 
-Shared snapshot pages can make it lower than `guest_workload` current memory, while VMM, CubeShim, and private COW pages can make it higher.
+The template memory quota limits the guest workload, while the host sandbox cgroup usually has `memory.max` set to `max`, especially when `disable_host_cgroup` is enabled. Do not compare `current` with the template quota: page cache written to the writable layer or to host mounts is reclaimable, and it can legitimately exceed that quota. Alert on `anon` instead; without swap it is the memory the host cannot reclaim. Note that guest-internal page cache lives inside guest RAM and is charged to host `anon` once written (bounded by the guest quota), whereas `file` reflects host-side page cache (writable layer, host mounts, template/snapshot files).
+
+`file` is `memory.stat.file`, which the kernel defines as memory used to cache filesystem data, **including tmpfs and shared memory**. It is therefore broader than disk-backed page cache: `shmem` (tmpfs, `shm` segments, shared anonymous mappings) is a subset of `file`, and Cubelet does not export it separately.
+
+Reclaimability of `file` is not uniform: clean page cache is reclaimed for free, dirty pages must be written back first, and `shmem` is swap-backed, so without swap it cannot be reclaimed. Because `shmem` is not exported separately, `file` alone cannot distinguish disk-backed page cache from `shmem`.
+
+When `memory.reparent_file=1` is set, page cache can be charged to the parent cgroup rather than the sandbox's leaf cgroup, so a leaf `file` of `0` is expected.
+
+For node-level capacity, use `MemAvailable` or PSI rather than a single sandbox's host cgroup total.
+
+cgroup v1 has no `anon` and `file`; Cubelet reads `total_rss` and `total_cache` as approximations there. cgroup v2 values are exact.
+
+The host-side values must not be interpreted as the guest's logical working set. Shared snapshot pages can make `current` lower than the `guest_workload` current memory, while VMM, CubeShim, and private COW pages can make it higher.
 
 ### Host-side memory utilization
 
@@ -275,7 +296,9 @@ cubesandbox_host_sandbox_memory_current_bytes
 cubesandbox_host_sandbox_memory_limit_bytes
 ```
 
-When the host sandbox cgroup has no finite memory limit, Cubelet omits `cubesandbox_host_sandbox_memory_limit_bytes` and a limit-relative percentage cannot be calculated.
+This percentage is relative to a finite host sandbox cgroup limit. When that limit is `max`, Cubelet omits `cubesandbox_host_sandbox_memory_limit_bytes` and this query produces no result.
+
+It is not a quota utilization, because the host cgroup limit and the template quota are different limits. To alert on quota pressure, compare `cubesandbox_host_sandbox_memory_anon_bytes` with the template quota for that sandbox instead of using `memory_current_bytes`.
 
 ### Workload CPU cores used
 

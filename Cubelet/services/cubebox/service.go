@@ -431,15 +431,6 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			req.Annotations[constants.MasterAnnotationStorageBackend] = b
 		}
 	}
-	// Cross-node restore: the disk describing what to run is not on this
-	// node yet, and the reads below expect it.
-	preparedCtx, prepareErr := prepareCrossNodeRestore(ctx, req)
-	if prepareErr != nil {
-		rsp.Ret.RetMsg = prepareErr.Error()
-		rsp.Ret.RetCode = errorcode.ErrorCode_CreateStorageFailed
-		return rsp, nil
-	}
-	ctx = preparedCtx
 	// Pause Resume: Master sends a thin Create (ids only); expand containers /
 	// volumes / annotations from sandbox_spec.json packed in the pause snap.
 	expandPauseSnapshot := expandPauseSnapshotPackage
@@ -1344,6 +1335,21 @@ func toGRPCCubeBox(box *cubeboxstore.CubeBox, opt *cubebox.ListCubeSandboxOption
 			cb.PausedAt = stored.PausingAt
 		case cubebox.ContainerState_CONTAINER_PAUSED:
 			cb.PausedAt = stored.PausedAt
+		}
+	}
+
+	// List is the inventory used to reconcile memory backing. Publish the
+	// last restore, never the commit base or a label left by an older build.
+	// Templates and pause packages have separate lifecycles.
+	delete(cb.Labels, constants.MasterAnnotationRuntimeRestoreSnapshotID)
+	delete(cb.Labels, constants.MasterAnnotationRuntimeRestoreSnapshotGen)
+	if base := liveMemorySnapshot(box); base.SnapshotID != "" && base.SnapshotID != cb.Labels[constants.MasterAnnotationPauseSnapshotID] {
+		if cb.Labels == nil {
+			cb.Labels = make(map[string]string)
+		}
+		cb.Labels[constants.MasterAnnotationRuntimeRestoreSnapshotID] = base.SnapshotID
+		if base.SandboxGen != 0 {
+			cb.Labels[constants.MasterAnnotationRuntimeRestoreSnapshotGen] = strconv.FormatUint(uint64(base.SandboxGen), 10)
 		}
 	}
 

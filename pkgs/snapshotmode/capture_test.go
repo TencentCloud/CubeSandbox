@@ -56,10 +56,6 @@ func TestCaptureColdBootSafeOn(t *testing.T) {
 		{CaptureVMPaused, "cubestor", true},
 		{CaptureLive, "cubestor", false},
 		{"", "cubestor", false},
-		{CaptureFsFrozen, "s3", true},
-		{CaptureVMPaused, "s3", true},
-		{CaptureLive, "s3", true},
-		{"", "s3", true},
 		{CaptureVMPaused, "xfs", false},
 		{CaptureVMPaused, "", false},
 	}

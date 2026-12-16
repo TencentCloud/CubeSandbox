@@ -34,10 +34,12 @@ type SnapshotRecord struct {
 	// RootfsCapture is how the committed rootfs was produced
 	// (fs_frozen / vm_paused / live). Empty means the snapshot predates the
 	// field and its capture is unknown.
-	RootfsCapture string     `json:"rootfs_capture" gorm:"column:rootfs_capture"`
-	RemoteStatus  string     `json:"remote_status" gorm:"column:remote_status"`
-	ExportUUIDs   string     `json:"export_uuids" gorm:"column:export_uuids"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty" gorm:"column:expires_at;index:idx_cube_snapshot_expires_at"`
+	RootfsCapture string `json:"rootfs_capture" gorm:"column:rootfs_capture"`
+	RemoteStatus  string `json:"remote_status" gorm:"column:remote_status"`
+	// ExportUUIDs is a historical compatibility column. jfs/cubestor publish
+	// into the shared namespace and leave it empty.
+	ExportUUIDs string     `json:"export_uuids" gorm:"column:export_uuids"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty" gorm:"column:expires_at;index:idx_cube_snapshot_expires_at"`
 }
 
 func (SnapshotRecord) TableName() string {
@@ -61,7 +63,10 @@ type PauseSnapshotRecord struct {
 	Backend             string    `json:"backend" gorm:"column:backend"`
 	RemoteStatus        string    `json:"remote_status" gorm:"column:remote_status"`
 	OriginHostFactsJSON string    `json:"origin_host_facts_json" gorm:"column:origin_host_facts_json"`
-	ExportUUIDs         string    `json:"export_uuids" gorm:"column:export_uuids"`
+	OriginMachineType   string    `json:"origin_machine_type" gorm:"column:origin_machine_type"`
+	// ExportUUIDs is a historical compatibility column; pause packages publish
+	// into the shared namespace and leave it empty.
+	ExportUUIDs string `json:"export_uuids" gorm:"column:export_uuids"`
 }
 
 func (PauseSnapshotRecord) TableName() string {

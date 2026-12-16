@@ -201,21 +201,3 @@ func effectiveRequestForSnapshotPlacement(templateReq, reqInOut *types.CreateCub
 	resizePlan.ApplyTo(&preview)
 	return &preview, nil
 }
-
-// effectiveCreateStorageBackend returns the authoritative backend persisted on
-// templateReq, ignoring any client-supplied backend (which
-// InheritCreateBackendFromTemplate discards later in the create flow).
-func effectiveCreateStorageBackend(templateReq *types.CreateCubeSandboxReq) string {
-	if templateReq == nil {
-		return ""
-	}
-	if b := strings.TrimSpace(templateReq.Backend); b != "" {
-		return b
-	}
-	if templateReq.Annotations != nil {
-		if b := strings.TrimSpace(templateReq.Annotations[constants.CubeAnnotationStorageBackend]); b != "" {
-			return b
-		}
-	}
-	return ""
-}

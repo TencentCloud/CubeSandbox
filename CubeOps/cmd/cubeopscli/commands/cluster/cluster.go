@@ -45,6 +45,7 @@ var Command = cli.Command{
 				},
 			},
 		},
+		globalEgressCommand,
 	},
 }
 

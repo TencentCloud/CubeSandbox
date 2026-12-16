@@ -21,7 +21,6 @@ PATTERN="^${CUBELET_BIN} --config"
 ensure_executable "${CUBELET_BIN}"
 ensure_file "${CUBELET_CONFIG}"
 ensure_file "${CUBELET_DYNAMICCONF}"
-write_cubelet_s3lvol_enable "${CUBELET_CONFIG}" "${ONE_CLICK_ENABLE_S3LVOL:-0}"
 write_cubelet_jfs_config \
   "${CUBELET_CONFIG}" \
   "${CUBE_JFS_MOUNT_PATH:-/data/cubelet/storage/jfs}" \

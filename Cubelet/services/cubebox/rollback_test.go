@@ -36,6 +36,23 @@ func TestRollbackDisksFromSnapshotSpecReplacesCurrentRootfs(t *testing.T) {
 	assert.NotEmpty(t, disks[0].RateLimiterConfig)
 }
 
+func TestRollbackPmemsFromSnapshotSpecRemapsSharedImagePmem(t *testing.T) {
+	spec := &CubeboxSnapshotSpec{
+		Pmem: json.RawMessage(`[{"file":"/dev/nbd9","discard_writes":true,"source_dir":"/","fs_type":"ext4","size":2147483648,"id":"pmem-cubebox-image-0"}]`),
+	}
+	pmems, err := rollbackPmemsFromSnapshotSpec(spec)
+	require.NoError(t, err)
+	require.Len(t, pmems, 1)
+	assert.Equal(t, "/dev/nbd9", pmems[0].File)
+	assert.Equal(t, "pmem-cubebox-image-0", pmems[0].ID)
+	assert.Equal(t, uint64(2<<30), pmems[0].Size)
+	assert.True(t, pmems[0].DiscardWrites)
+
+	empty, err := rollbackPmemsFromSnapshotSpec(&CubeboxSnapshotSpec{})
+	require.NoError(t, err)
+	assert.Nil(t, empty)
+}
+
 func TestRollbackDisksFromSnapshotSpecRejectsMissingRootfs(t *testing.T) {
 	spec := &CubeboxSnapshotSpec{
 		Disk: json.RawMessage(`[{"path":"/dev/mapper/data"}]`),
@@ -69,7 +86,7 @@ func TestSnapshotStateDirUsesSnapshotSubdir(t *testing.T) {
 
 func TestDeactivateRollbackPackageObjectsHandlesNil(t *testing.T) {
 	require.NotPanics(t, func() {
-		deactivateRollbackPackageObjects(context.Background(), "s3", nil, false)
+		deactivateRollbackPackageObjects(context.Background(), "xfs", nil, false)
 	})
 }
 
@@ -85,8 +102,6 @@ func TestDeactivateRollbackPackageObjectsKeepsMemoryAfterRestore(t *testing.T) {
 		restored bool
 		want     []string
 	}{
-		{name: "s3 restore succeeded keeps memory attached", backend: "s3", restored: true, want: []string{"tpl-snap-1-rootfs"}},
-		{name: "s3 restore failed releases both", backend: "s3", restored: false, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
 		{name: "cubestor restore succeeded keeps memory attached", backend: "cubestor", restored: true, want: []string{"tpl-snap-1-rootfs"}},
 		{name: "cubestor restore failed releases both", backend: "cubestor", restored: false, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
 		{name: "xfs releases both as before", backend: "xfs", restored: true, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},

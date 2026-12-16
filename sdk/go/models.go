@@ -112,6 +112,15 @@ type CreateOptions struct {
 	Extra      map[string]any
 }
 
+// ConnectOptions configures Client.Connect.
+type ConnectOptions struct {
+	// Optional minimum remaining idle TTL; nil omits the field.
+	Timeout *time.Duration
+	// DistributionScope restricts resume placement to specific compute node IDs
+	// or host IPs when resuming a paused sandbox (ignored if already running).
+	DistributionScope []string
+}
+
 // UpdateNetworkOptions is the desired egress policy for Sandbox.UpdateNetwork.
 //
 // It embeds NetworkOptions and carries AllowInternetAccess alongside it rather

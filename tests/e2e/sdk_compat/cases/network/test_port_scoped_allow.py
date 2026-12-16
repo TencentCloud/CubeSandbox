@@ -11,10 +11,11 @@ entry does the same for each address DNS learning resolves it to.
 from __future__ import annotations
 
 import os
+import socket
+from contextlib import contextmanager
 
 import pytest
-
-from adapters import create_adapter
+from adapters import create_adapter, create_adapter_with_capacity_retry
 from framework.assertions import assert_command_ok
 from framework.capabilities import NETWORK_DNS_ALLOW, NETWORK_PORT_SCOPED
 from framework.cleanup import safe_kill
@@ -22,18 +23,12 @@ from framework.network_probe import (
     ALTERNATE_TCP_TARGET_IP,
     assert_tcp_blocked,
     assert_tcp_reachable,
+    node_ipv4,
     tcp_probe_command,
+    udp_echo_server,
+    udp_probe_command,
 )
 
-# A DNS server reachable over both UDP/53 and TCP/53 without any policy. The
-# TCP and UDP cases both target it, so each can show the other protocol stays
-# denied.
-TARGET_IP = os.environ.get("SDK_E2E_PORT_SCOPED_TARGET_IP", "183.60.83.19")
-# Another port on TARGET_IP, used to show a port-scoped entry does not open the
-# host's other ports.
-OTHER_TCP_PORT = int(os.environ.get("SDK_E2E_PORT_SCOPED_OTHER_TCP_PORT", "443"))
-# A host that answers ICMP echo without any policy.
-ICMP_TARGET_IP = os.environ.get("SDK_E2E_PORT_SCOPED_ICMP_TARGET_IP", TARGET_IP)
 DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
 DOMAIN_TCP_PORT = int(os.environ.get("SDK_E2E_DNS_ALLOW_TCP_PORT", "443"))
 DOMAIN_OTHER_TCP_PORT = int(os.environ.get("SDK_E2E_PORT_SCOPED_DOMAIN_OTHER_PORT", "80"))
@@ -43,31 +38,22 @@ pytestmark = [
     pytest.mark.sdk_compat,
     pytest.mark.network,
     pytest.mark.p1,
-    pytest.mark.requires_internet,
     pytest.mark.requires_capability(NETWORK_PORT_SCOPED),
 ]
 
 
-def _udp_dns_probe_command(server: str, timeout: int) -> str:
-    """Send one DNS A query for example.com over UDP and report whether a reply came back."""
-    return (
-        "python3 - <<'PY'\n"
-        "import socket, struct\n"
-        "q = struct.pack('>HHHHHH', 0x1234, 0x0100, 1, 0, 0, 0)\n"
-        "q += b''.join(bytes([len(p)]) + p.encode() for p in 'example.com'.split('.')) + b'\\0'\n"
-        "q += struct.pack('>HH', 1, 1)\n"
-        "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
-        f"s.settimeout({timeout!r})\n"
-        "try:\n"
-        f"    s.sendto(q, ({server!r}, 53))\n"
-        "    data, _ = s.recvfrom(512)\n"
-        "    print('OK' if data[:2] == q[:2] else 'ERROR:mismatch')\n"
-        "except Exception as exc:\n"
-        "    print(f'ERROR:{type(exc).__name__}:{exc}')\n"
-        "finally:\n"
-        "    s.close()\n"
-        "PY"
+@contextmanager
+def _restricted(backend, config, *targets):
+    sb = create_adapter_with_capacity_retry(
+        backend,
+        config,
+        metadata={"test_suite": "sdk_compat", "test_backend": backend, "test_case": "port_scoped"},
+        create_options={"network": {"allow_out": list(targets), "deny_out": ["0.0.0.0/0"]}},
     )
+    try:
+        yield sb
+    finally:
+        safe_kill(sb, config)
 
 
 def _icmp_echo_probe_command(host: str, timeout: int) -> str:
@@ -109,8 +95,8 @@ def _icmp_echo_probe_command(host: str, timeout: int) -> str:
         "        if addr[0] == host and typ == 0 and rid == ident:\n"
         "            print('OK')\n"
         "            break\n"
-        "except Exception as exc:\n"
-        "    print(f'ERROR:{type(exc).__name__}:{exc}')\n"
+        "except socket.timeout:\n"
+        "    print('timeout')\n"
         "finally:\n"
         "    s.close()\n"
         "PY"
@@ -124,7 +110,7 @@ def _assert_icmp(result, host: str, *, reachable: bool) -> None:
     if reachable:
         assert out == "OK", f"ICMP echo to {host} should be answered; stdout={result.stdout!r}"
     else:
-        assert out != "OK", f"ICMP echo to {host} should be blocked; stdout={result.stdout!r}"
+        assert out == "timeout", f"ICMP echo to {host} should be blocked; stdout={result.stdout!r}"
 
 
 def _run(sandbox, config, command: str):
@@ -144,101 +130,82 @@ def _resolve_command(host: str) -> str:
     )
 
 
-@pytest.mark.sandbox_create_options(
-    network={
+def _tcp(sb, config, host, port):
+    return _run(sb, config, tcp_probe_command(host, port, config.network_probe_timeout))
+
+
+def _assert_udp(sb, config, host, port, *, reachable: bool):
+    cmd = udp_probe_command(host, port, "egress", config.network_probe_timeout)
+    result = _run(sb, config, cmd)
+    assert_command_ok(result)
+    expected = "egress" if reachable else "timeout"
+    assert result.stdout.strip() == expected, (
+        f"UDP {host}:{port} expected {expected!r}, got {result.stdout!r}"
+    )
+
+
+@pytest.fixture
+def port_target(sdk_sandbox, sdk_e2e_config):
+    """Use a known-live TCP/UDP pair independent of any resolver grants."""
+    host = node_ipv4()
+    with socket.create_server((host, 0)) as tcp:
+        port = tcp.getsockname()[1]
+        with udp_echo_server(host, port, "egress"):
+            assert_tcp_reachable(_tcp(sdk_sandbox, sdk_e2e_config, host, port), host, port)
+            _assert_udp(sdk_sandbox, sdk_e2e_config, host, port, reachable=True)
+            yield host, port
+
+
+def test_ip_tcp_port_entry_opens_only_that_port(
+    port_target, sdk_sandbox, sdk_backend, sdk_e2e_config
+):
+    host, port = port_target
+    config = sdk_e2e_config
+    icmp = _icmp_echo_probe_command(host, config.network_probe_timeout)
+    _assert_icmp(_run(sdk_sandbox, config, icmp), host, reachable=True)
+    with socket.create_server((host, 0)) as other:
+        other_port = other.getsockname()[1]
+        assert_tcp_reachable(_tcp(sdk_sandbox, config, host, other_port), host, other_port)
         # The /32 form names the same single address as the bare IP.
-        "allow_out": [f"{TARGET_IP}/32:53:tcp"],
-        "deny_out": ["0.0.0.0/0"],
-    },
-)
-def test_ip_tcp_port_entry_opens_only_that_port(sdk_sandbox, sdk_e2e_config):
-    timeout = sdk_e2e_config.network_probe_timeout
-
-    assert_tcp_reachable(
-        _run(
-            sdk_sandbox, sdk_e2e_config, tcp_probe_command(host=TARGET_IP, port=53, timeout=timeout)
-        ),
-        TARGET_IP,
-        53,
-    )
-    assert_tcp_blocked(
-        _run(
-            sdk_sandbox,
-            sdk_e2e_config,
-            tcp_probe_command(host=TARGET_IP, port=OTHER_TCP_PORT, timeout=timeout),
-        ),
-        TARGET_IP,
-        OTHER_TCP_PORT,
-    )
-    assert_tcp_blocked(
-        _run(
-            sdk_sandbox,
-            sdk_e2e_config,
-            tcp_probe_command(host=ALTERNATE_TCP_TARGET_IP, timeout=timeout),
-        ),
-        ALTERNATE_TCP_TARGET_IP,
-    )
-    _assert_icmp(
-        _run(sdk_sandbox, sdk_e2e_config, _icmp_echo_probe_command(TARGET_IP, timeout)),
-        TARGET_IP,
-        reachable=False,
-    )
-    udp = _run(sdk_sandbox, sdk_e2e_config, _udp_dns_probe_command(TARGET_IP, timeout))
-    assert_command_ok(udp)
-    assert udp.stdout.strip() != "OK", (
-        f"UDP to {TARGET_IP}:53 should stay denied by a tcp-only entry; stdout={udp.stdout!r}"
-    )
+        with _restricted(sdk_backend, config, f"{host}/32:{port}:tcp") as sb:
+            assert_tcp_reachable(_tcp(sb, config, host, port), host, port)
+            assert_tcp_blocked(_tcp(sb, config, host, other_port), host, other_port)
+            _assert_icmp(_run(sb, config, icmp), host, reachable=False)
+            _assert_udp(sb, config, host, port, reachable=False)
 
 
-@pytest.mark.sandbox_create_options(
-    network={
-        "allow_out": [f"{TARGET_IP}:53:udp"],
-        "deny_out": ["0.0.0.0/0"],
-    },
-)
-def test_ip_udp_port_entry_opens_udp_only(sdk_sandbox, sdk_e2e_config):
-    timeout = sdk_e2e_config.network_probe_timeout
-
-    udp = _run(sdk_sandbox, sdk_e2e_config, _udp_dns_probe_command(TARGET_IP, timeout))
-    assert_command_ok(udp)
-    assert udp.stdout.strip() == "OK", (
-        f"UDP {TARGET_IP}:53 should be allowed; stdout={udp.stdout!r} stderr={udp.stderr!r}"
-    )
-    tcp = _run(
-        sdk_sandbox, sdk_e2e_config, tcp_probe_command(host=TARGET_IP, port=53, timeout=timeout)
-    )
-    assert_tcp_blocked(tcp, TARGET_IP, 53)
+def test_ip_udp_port_entry_opens_udp_only(port_target, sdk_backend, sdk_e2e_config):
+    host, port = port_target
+    with _restricted(sdk_backend, sdk_e2e_config, f"{host}:{port}:udp") as sb:
+        _assert_udp(sb, sdk_e2e_config, host, port, reachable=True)
+        assert_tcp_blocked(_tcp(sb, sdk_e2e_config, host, port), host, port)
 
 
-@pytest.mark.sandbox_create_options(
-    network={
-        "allow_out": [f"{ICMP_TARGET_IP}:icmp"],
-        "deny_out": ["0.0.0.0/0"],
-    },
-)
-def test_ip_icmp_entry_opens_icmp_only(sdk_sandbox, sdk_e2e_config):
-    timeout = sdk_e2e_config.network_probe_timeout
-
-    _assert_icmp(
-        _run(sdk_sandbox, sdk_e2e_config, _icmp_echo_probe_command(ICMP_TARGET_IP, timeout)),
-        ICMP_TARGET_IP,
-        reachable=True,
-    )
-    _assert_icmp(
-        _run(
-            sdk_sandbox, sdk_e2e_config, _icmp_echo_probe_command(ALTERNATE_TCP_TARGET_IP, timeout)
-        ),
-        ALTERNATE_TCP_TARGET_IP,
-        reachable=False,
-    )
-    tcp = _run(
-        sdk_sandbox,
-        sdk_e2e_config,
-        tcp_probe_command(host=ICMP_TARGET_IP, port=53, timeout=timeout),
-    )
-    assert_tcp_blocked(tcp, ICMP_TARGET_IP, 53)
+def test_ip_icmp_entry_opens_icmp_only(port_target, sdk_backend, sdk_e2e_config):
+    host, port = port_target
+    with _restricted(sdk_backend, sdk_e2e_config, f"{host}:icmp") as sb:
+        icmp = _icmp_echo_probe_command(host, sdk_e2e_config.network_probe_timeout)
+        _assert_icmp(_run(sb, sdk_e2e_config, icmp), host, reachable=True)
+        assert_tcp_blocked(_tcp(sb, sdk_e2e_config, host, port), host, port)
+        _assert_udp(sb, sdk_e2e_config, host, port, reachable=False)
 
 
+def test_ip_entries_do_not_grant_another_host(
+    port_target, sdk_sandbox, sdk_backend, sdk_e2e_config
+):
+    # Grant a different IP, then probe the known-live host, never a public server.
+    host, port = port_target
+    other = ALTERNATE_TCP_TARGET_IP
+    assert other != host, "SDK_E2E_ALTERNATE_TCP_TARGET_IP must differ from SDK_E2E_NODE_IP"
+    config = sdk_e2e_config
+    icmp = _icmp_echo_probe_command(host, config.network_probe_timeout)
+    _assert_icmp(_run(sdk_sandbox, config, icmp), host, reachable=True)
+    with _restricted(sdk_backend, config, f"{other}:{port}:tcp", f"{other}:icmp") as sb:
+        assert_tcp_blocked(_tcp(sb, config, host, port), host, port)
+        _assert_icmp(_run(sb, config, icmp), host, reachable=False)
+
+
+@pytest.mark.requires_internet
 @pytest.mark.requires_capability(NETWORK_DNS_ALLOW)
 @pytest.mark.sandbox_create_options(
     allow_internet_access=False,

@@ -717,6 +717,11 @@ func normalizeStoredTemplateRequest(req *sandboxtypes.CreateCubeSandboxReq, enab
 	} else {
 		delete(cloned.Annotations, constants.CubeAnnotationJFSTemplateVariantPolicy)
 	}
+	for _, c := range cloned.Containers {
+		if c != nil && c.Image != nil && c.Image.Annotations != nil {
+			delete(c.Image.Annotations, constants.CubeAnnotationRootfsArtifactDirectURL)
+		}
+	}
 	return cloned, nil
 }
 
@@ -776,6 +781,84 @@ func CreateTemplate(ctx context.Context, req *sandboxtypes.CreateCubeSandboxReq)
 	return info, finalizeErr
 }
 
+func hasSharedImageVolume(req *sandboxtypes.CreateCubeSandboxReq) bool {
+	if req == nil {
+		return false
+	}
+	for _, c := range req.Containers {
+		if c != nil && c.Image != nil && strings.TrimSpace(c.Image.Annotations[constants.CubeAnnotationRootfsImageVolume]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func sharedImageCleanupInfo(requestJSON string) (bool, string) {
+	if strings.TrimSpace(requestJSON) == "" {
+		return false, ""
+	}
+	var stored sandboxtypes.CreateCubeSandboxReq
+	if err := json.Unmarshal([]byte(requestJSON), &stored); err != nil {
+		return false, ""
+	}
+	tagged := hasSharedImageVolume(&stored) ||
+		strings.TrimSpace(stored.Annotations[constants.CubeAnnotationRootfsImageVolume]) != ""
+	return tagged, strings.TrimSpace(stored.InstanceType)
+}
+
+// markArtifactCubestorSharedImage persists the Cubestor shared image marker on
+// a reused artifact's GeneratedRequestJSON and records the cubestor:shared
+// sentinel placement row so TC's backstop never sweeps the artifact before the
+// shared volume is cleaned up or explicitly deferred.
+func markArtifactCubestorSharedImage(ctx context.Context, artifact *models.RootfsArtifact, instanceType string) error {
+	if artifact == nil || store.db == nil {
+		return nil
+	}
+	volName := cubestorSharedImageVolumeName(artifact.ArtifactID)
+	if volName == "" {
+		return nil
+	}
+	tagged, storedInstType := sharedImageCleanupInfo(artifact.GeneratedRequestJSON)
+	instType := strings.TrimSpace(instanceType)
+	if instType == "" {
+		instType = storedInstType
+	}
+	if !tagged {
+		var stored sandboxtypes.CreateCubeSandboxReq
+		if strings.TrimSpace(artifact.GeneratedRequestJSON) != "" {
+			if err := json.Unmarshal([]byte(artifact.GeneratedRequestJSON), &stored); err != nil {
+				return fmt.Errorf("unmarshal generated_request_json for artifact %s: %w", artifact.ArtifactID, err)
+			}
+		}
+		if stored.Annotations == nil {
+			stored.Annotations = map[string]string{}
+		}
+		stored.Annotations[constants.CubeAnnotationRootfsImageVolume] = volName
+		if strings.TrimSpace(stored.InstanceType) == "" && instType != "" {
+			stored.InstanceType = instType
+		}
+		raw, err := json.Marshal(&stored)
+		if err != nil {
+			return fmt.Errorf("marshal generated_request_json for artifact %s: %w", artifact.ArtifactID, err)
+		}
+		if err := updateRootfsArtifact(ctx, artifact.ArtifactID, map[string]any{
+			"generated_request_json": string(raw),
+		}); err != nil {
+			return fmt.Errorf("mark cubestor shared image on artifact %s: %w", artifact.ArtifactID, err)
+		}
+		artifact.GeneratedRequestJSON = string(raw)
+	}
+	if err := upsertCubestorSharedImagePlacement(ctx, artifact.ArtifactID, instType); err != nil {
+		return fmt.Errorf("record cubestor shared placement for artifact %s: %w", artifact.ArtifactID, err)
+	}
+	return nil
+}
+
+func requestJSONUsesSharedImageVolume(requestJSON string) bool {
+	ok, _ := sharedImageCleanupInfo(requestJSON)
+	return ok
+}
+
 func healthyTemplateNodes(instanceType string) []*node.Node {
 	nodes := localcache.GetHealthyNodesByInstanceType(-1, instanceType)
 	out := make([]*node.Node, 0, nodes.Len())
@@ -794,7 +877,8 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 	variantBuild := strings.EqualFold(
 		strings.TrimSpace(req.Annotations[constants.CubeAnnotationsAppSnapshotCreate]), "true",
 	)
-	targets = templateBuildTargets(storageBackendFromCreate(req), variantBuild, targets)
+	backend := storageBackendFromCreate(req)
+	targets = templateBuildTargets(backend, variantBuild, targets)
 	replicas := make([]ReplicaStatus, 0, len(targets))
 	envdVersions := make([]nodeEnvdVersion, 0, len(targets))
 	var lock sync.Mutex
@@ -805,6 +889,9 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 	var wg sync.WaitGroup
 	defer func() { telemetry.End(span, spanErr) }()
 
+	// On multi-variant Cubestor builds, finish the first node so it imports
+	// img-<artifactID> once and remaining variants reuse the shared baseline.
+	serializeFirst := len(targets) > 1 && constants.IsCubestorBackend(backend) && hasSharedImageVolume(req)
 	for _, target := range targets {
 		target := target
 		if target == nil {
@@ -843,7 +930,7 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 							NodeIP:            target.HostIP(),
 							TemplateVariantID: replica.TemplateVariantID,
 						}},
-						storageBackendFromCreate(req),
+						backend,
 					)
 					cancel()
 					if cleanupErr != nil {
@@ -857,6 +944,10 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 				log.G(ctx).Errorf("upsert template replica fail, template=%s node=%s err=%v", templateID, target.ID(), upsertErr)
 			}
 		}()
+		if serializeFirst {
+			wg.Wait()
+			serializeFirst = false
+		}
 	}
 	wg.Wait()
 	spanErr = persistErr

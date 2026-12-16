@@ -457,8 +457,8 @@ func TestPauseCatalogBackendPrefersAnnotationThenLabel(t *testing.T) {
 	if got := pauseCatalogBackend(sb); got != "" {
 		t.Fatalf("empty backend=%q", got)
 	}
-	sb.AddLabels(map[string]string{constants.MasterAnnotationStorageBackend: "s3"})
-	if got := pauseCatalogBackend(sb); got != "s3" {
+	sb.AddLabels(map[string]string{constants.MasterAnnotationStorageBackend: "jfs"})
+	if got := pauseCatalogBackend(sb); got != "jfs" {
 		t.Fatalf("label backend=%q", got)
 	}
 	sb.AddAnnotations(map[string]string{constants.MasterAnnotationStorageBackend: "xfs"})
@@ -552,9 +552,10 @@ func TestKeepLivePausePackage(t *testing.T) {
 func TestStripUserCubeMasterLabels(t *testing.T) {
 	t.Parallel()
 	got := stripUserCubeMasterLabels(map[string]string{
-		constants.MasterAnnotationPauseSnapshotID:          "snap-forged",
-		constants.MasterAnnotationPauseAbortedSnapshotID:   "snap-aborted",
-		constants.MasterAnnotationRuntimeRestoreSnapshotID: "snap-restore",
+		constants.MasterAnnotationPauseSnapshotID:           "snap-forged",
+		constants.MasterAnnotationPauseAbortedSnapshotID:    "snap-aborted",
+		constants.MasterAnnotationRuntimeRestoreSnapshotID:  "snap-restore",
+		constants.MasterAnnotationRuntimeRestoreSnapshotGen: "42",
 		"app": "ok",
 	})
 	if _, ok := got[constants.MasterAnnotationPauseSnapshotID]; ok {
@@ -565,6 +566,9 @@ func TestStripUserCubeMasterLabels(t *testing.T) {
 	}
 	if _, ok := got[constants.MasterAnnotationRuntimeRestoreSnapshotID]; ok {
 		t.Fatal("forged restore-base must be stripped from Create Labels")
+	}
+	if _, ok := got[constants.MasterAnnotationRuntimeRestoreSnapshotGen]; ok {
+		t.Fatal("forged restore generation must be stripped from Create Labels")
 	}
 	if got["app"] != "ok" {
 		t.Fatalf("ordinary labels must pass through, got %#v", got)
@@ -600,7 +604,7 @@ func TestShouldKeepLivePausePackageHonorLive(t *testing.T) {
 	boxes := []*cubeboxstore.CubeBox{running}
 
 	if !shouldKeepLivePausePackage(true, boxes, snap, "pause_snapshot") {
-		t.Fatal("Master Resume Cleanup of a live S3/XFS pause package must no-op")
+		t.Fatal("Master Resume Cleanup of a live pause package must no-op")
 	}
 	if shouldKeepLivePausePackage(false, boxes, snap, "pause_snapshot") {
 		t.Fatal("Cubelet next-Pause / Destroy GC must still delete")

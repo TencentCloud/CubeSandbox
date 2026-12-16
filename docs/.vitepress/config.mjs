@@ -233,8 +233,7 @@ export default withMermaid(defineConfig({
                     { text: 'Migration Overview', link: '/guide/cross-node-snapshot/requirements' },
                     { text: 'Cubestor Service', link: '/guide/cross-node-snapshot/cubestor' },
                     { text: 'Cubestor Shared Backend Plugins', link: '/guide/cross-node-snapshot/cubestor-plugins' },
-                    { text: 'JuiceFS Service', link: '/guide/cross-node-snapshot/juicefs' },
-                    { text: 'CubeS3lvol Service (Deprecated)', link: '/guide/cross-node-snapshot/cubes3lvol' }
+                    { text: 'JuiceFS Service', link: '/guide/cross-node-snapshot/juicefs' }
                   ]
                 }
               ]
@@ -296,6 +295,13 @@ export default withMermaid(defineConfig({
                 { text: 'Soft-delete Purge', link: '/guide/soft-delete-purge' },
                 { text: 'Component multi-version', link: '/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/guide/redis-cluster' }
+              ]
+            },
+            {
+              text: 'High Availability',
+              items: [
+                { text: 'Control Plane High Availability', link: '/guide/high-availability/control-plane' },
+                { text: 'Data Plane High Availability', link: '/guide/high-availability/data-plane' }
               ]
             },
             {
@@ -488,8 +494,7 @@ export default withMermaid(defineConfig({
                     { text: '跨机迁移说明', link: '/zh/guide/cross-node-snapshot/requirements' },
                     { text: 'Cubestor 服务配置', link: '/zh/guide/cross-node-snapshot/cubestor' },
                     { text: 'Cubestor 共享后端插件', link: '/zh/guide/cross-node-snapshot/cubestor-plugins' },
-                    { text: 'JuiceFS 服务配置', link: '/zh/guide/cross-node-snapshot/juicefs' },
-                    { text: 'CubeS3lvol 服务配置（即将废弃）', link: '/zh/guide/cross-node-snapshot/cubes3lvol' }
+                    { text: 'JuiceFS 服务配置', link: '/zh/guide/cross-node-snapshot/juicefs' }
                   ]
                 }
               ]
@@ -551,6 +556,13 @@ export default withMermaid(defineConfig({
                 { text: '软删除数据清理', link: '/zh/guide/soft-delete-purge' },
                 { text: '组件多版本', link: '/zh/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/zh/guide/redis-cluster' }
+              ]
+            },
+            {
+              text: '高可用',
+              items: [
+                { text: '控制面高可用', link: '/zh/guide/high-availability/control-plane' },
+                { text: '数据面高可用', link: '/zh/guide/high-availability/data-plane' }
               ]
             },
             {

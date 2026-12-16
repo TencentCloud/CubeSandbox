@@ -47,6 +47,7 @@ The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. The
 | NAT sessions | `egress_sessions`, `ingress_sessions` | Bidirectional 5-tuple session tracking (see §3) |
 | SNAT pool | `snat_iplist` | SNAT IPs and per-IP source-port waterlines |
 | Port mappings | `remote_port_mapping`, `local_port_mapping` | Static NAT rules for services the sandbox exposes (see §7) |
+| Global policy | `global_allow_out`, `global_deny_out` | Cluster grants and optional denies, checked before sandbox rules (see §5) |
 | L3/L4 policy | `allow_out_v3`, `deny_out` | Per-sandbox CIDR allow/deny lists (see §5) |
 | L7 / domain policy | `dns_allow`, `dns_query_track` | Per-sandbox domain rules and pending DNS query state (see §6) |
 
@@ -192,16 +193,14 @@ Both are implemented as hash-of-maps keyed by TAP ifindex, so policy updates for
 
 ### 5.2 Evaluation Order
 
-For each outbound packet:
+After handling internal gateway traffic and mapped-port replies, CubeVS checks each outbound packet:
 
-1. If the destination is the sandbox gateway (`169.254.68.5`): allow (internal traffic).
-2. If `allow_out_v3` has a matching entry: allow.
-3. If `deny_out` has a matching entry: drop.
-4. Otherwise: allow.
+1. `global_allow_out`: allow direct NAT, skipping global denies and sandbox rules including L7. DNS learning still runs.
+2. `global_deny_out`: reject matching traffic if `deny_enabled=true` (default `false`).
+3. Sandbox `allow_out_v3`: allow or redirect to CubeEgress according to the matched flags.
+4. Sandbox `deny_out`: reject matches; otherwise allow by default.
 
-The priority is **allow > deny > default-allow**, so an operator can install a broad deny rule (`0.0.0.0/0`, blocking all internet access) and then punch specific holes with allow rules.
-
-Regardless of policy configuration, CubeVS always denies the following private and link-local ranges so that a sandbox cannot probe the host's internal network or other sandboxes: `10.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`.
+Global grants and withdrawals apply to established flows on the next outgoing packet. A denial or change between direct NAT and L7 retires the session. Private ranges are not unconditionally blocked; see [Global egress policy](../guide/network-policy.md#platform-global-egress-policy).
 
 ### 5.3 Policy Configuration
 
@@ -246,7 +245,7 @@ Sandboxes are not directly reachable from outside the host. When a sandbox needs
 Two BPF maps support port mapping:
 
 - **`remote_port_mapping`** maps a host port to a (TAP ifindex, sandbox listen port) pair. Used by `from_world` to route inbound connections to the right sandbox.
-- **`local_port_mapping`** maps (TAP ifindex, sandbox listen port) back to the host port. Used by `from_cube` as an optimization: when a sandbox sends a packet from a mapped listen port, the filter can skip full session creation and directly SNAT to the node IP with the correct port.
+- **`local_port_mapping`** maps (TAP ifindex, sandbox listen port) back to the host port. Used by `from_cube` to SNAT replies from a mapped listen port when an active inbound port-mapping session exists; unsolicited non-SYN packets without a session are dropped.
 
 ### 7.2 Inbound Flow
 
@@ -277,11 +276,11 @@ Cubelet's embedded network runtime allocates host ports for sandbox port mapping
 The port-mapping DNAT lives only on the host's primary NIC ingress (`from_world` consults `remote_port_mapping` only for packets arriving from the primary NIC), so it naturally covers clients outside the host. Sandboxes on the same host have two paths to reach each other:
 
 - **Recommended: direct connection.** A same-host caller uses `peerSandboxIP:containerPort`, delivered straight through `from_envoy` on cube-dev egress. Both CubeProxy and CubeMaster's port-mapping endpoint APIs special-case same-host callers this way.
-- **Hairpin: same-host access to `nodeIP:hostPort`.** For clients that cannot (or do not want to) distinguish same-host from cross-host peers, the data plane in `from_cube` recognizes TCP packets destined to `nodenic_ip` whose `remote_port_mapping[dport]` lookup hits, SNATs them through the normal egress flow (source rewritten to `snat_ip:ephemeralPort`, still subject to the `classify_egress_flow` policy check), then loops them back into the primary NIC ingress (`BPF_F_INGRESS`) where `from_world` applies the DNAT. Replies are disambiguated in `from_cube`'s `local_port_mapping` fast path by whether the peer address is one of this node's own SNAT addresses (`nodenic_ip` or an address in `snat_iplist`): same-host replies loop back into the primary NIC ingress for `tcp_nat_session` reverse NAT, while external replies egress the wire as before. The whole path does not rely on switch hairpinning.
+- **Hairpin: same-host access to `nodeIP:hostPort`.** For clients that cannot (or do not want to) distinguish same-host from cross-host peers, the data plane in `from_cube` recognizes TCP packets destined to `nodenic_ip` whose `remote_port_mapping[dport]` lookup hits, SNATs them through the normal egress flow (source rewritten to `snat_ip:ephemeralPort`). The platform global egress check runs first and can reset the connection before `classify_egress_flow`. Packets that pass are looped back into the primary NIC ingress (`BPF_F_INGRESS`) where `from_world` applies the DNAT. Replies are disambiguated in `from_cube`'s `local_port_mapping` fast path by whether the peer address is one of this node's own SNAT addresses (`nodenic_ip` or an address in `snat_iplist`): same-host replies loop back into the primary NIC ingress for `tcp_nat_session` reverse NAT, while external replies egress the wire as before. The whole path does not rely on switch hairpinning.
 
 Caveats when using hairpin:
 
-- **Egress policy still applies.** Hairpin traffic is not exempt from the sandbox's egress policy. The always-denied private ranges preinstalled by default (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, etc.) will reject access to a private node IP -- configure `allowOut` for the node IP/subnet explicitly in the sandbox's network settings, or same-host hairpin access is rejected (fail-fast RST).
+- **Egress policies still apply.** If an active global deny covers the node IP, only a global grant such as `<nodeIP>:<hostPort>:tcp` can override it. Without a global verdict, the caller's sandbox policy applies. Node-local addresses are not added automatically.
 - **L7 domain rules on the node IP are not supported**: a hairpin packet classified as L7-proxied traffic is reset directly (the L7 proxy resolves external services; the host stack cannot reach hostPort).
 - The SNAT ephemeral port range (starting at `30000`) does not overlap the hostPort range (`20000`--`29999`), so replies on the primary NIC ingress never false-match `remote_port_mapping`.
 - Each hairpin connection creates a regular SNAT session pair (egress + ingress), reclaimed by the existing session reaper on timeout; the generation semantics on sandbox rollback match ordinary egress connections.
@@ -295,7 +294,7 @@ For the user-facing access options and operational steps, see the
 
 Each sandbox gets a dedicated TAP device that serves as its sole network interface on the host side. CubeVS manages the full lifecycle of these devices.
 
-**Registration.** When the sandbox runtime creates a new sandbox, it calls `AddTAPDevice(ifindex, ip, id, version, options)`, which writes the sandbox's metadata into `ifindex_to_mvmmeta` and `mvmip_to_ifindex`, and initializes the per-sandbox policy maps (CIDR and domain rules) from `options`. The always-denied CIDRs from §5.2 are installed first, then any caller-specified rules.
+**Registration.** When the sandbox runtime creates a new sandbox, it calls `AddTAPDevice(ifindex, ip, id, version, options)`, which writes the sandbox's metadata into `ifindex_to_mvmmeta` and `mvmip_to_ifindex`, and initializes the per-sandbox policy maps (CIDR and domain rules) from `options`. Global rules are maintained separately.
 
 **Filter attachment.** Once the TAP device exists at the OS level, `AttachFilter(ifindex)` creates a clsact qdisc on it and attaches the `from_cube` TC filter. From this point on, every packet the sandbox sends is intercepted.
 

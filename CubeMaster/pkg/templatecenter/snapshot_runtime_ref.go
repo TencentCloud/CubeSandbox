@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,6 +54,10 @@ type SnapshotRuntimeRefInfo struct {
 	ReleasedAt  *time.Time
 	LastSeenAt  *time.Time
 	LastError   string
+
+	// Only Cubelet's restore label identifies the live backing. Legacy
+	// runtime.snapshot.id and TemplateID are hints for missing bindings.
+	fromRestoreBase bool
 }
 
 func snapshotRuntimeRefModelToInfo(model models.SnapshotRuntimeRef) SnapshotRuntimeRefInfo {
@@ -225,6 +230,14 @@ func attachSnapshotRuntimeBindingTx(tx *gorm.DB, ref SnapshotRuntimeRefInfo, rea
 	}
 	var replacedSnapshotID string
 	if previous != nil {
+		// A delayed rollback response must not undo a newer List repair.
+		// The matching RPC may still fill in volumes omitted by List.
+		if ref.BindingType == SnapshotRuntimeBindingMemoryBacking && ref.SandboxGen != 0 &&
+			(ref.SandboxGen < previous.SandboxGen ||
+				(ref.SandboxGen == previous.SandboxGen && ref.SnapshotID != previous.SnapshotID)) {
+			return "", fmt.Errorf("stale rollback binding for sandbox %s: snapshot %s generation %d, current %s generation %d",
+				ref.SandboxID, ref.SnapshotID, ref.SandboxGen, previous.SnapshotID, previous.SandboxGen)
+		}
 		if prevID := strings.TrimSpace(previous.SnapshotID); prevID != "" && prevID != ref.SnapshotID {
 			replacedSnapshotID = prevID
 		}
@@ -264,7 +277,9 @@ func findSnapshotRuntimeActiveTx(tx *gorm.DB, sandboxID, bindingType string) (*m
 		bindingType = SnapshotRuntimeBindingMemoryBacking
 	}
 	record := &models.SnapshotRuntimeActive{}
+	// Serialize the generation check and replacement with rollback registration.
 	if err := tx.Table(constants.SnapshotRuntimeActiveTableName).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
 		Where("sandbox_id = ? AND binding_type = ?", sandboxID, bindingType).
 		First(record).Error; err != nil {
 		return nil, err
@@ -331,10 +346,8 @@ func attachObservedSnapshotRuntimeBindingTx(tx *gorm.DB, ref SnapshotRuntimeRefI
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
-	if current != nil {
-		if expected == nil || !snapshotRuntimeActiveSameVersion(*current, *expected) {
-			return nil
-		}
+	if (current == nil) != (expected == nil) || (current != nil && !snapshotRuntimeActiveSameVersion(*current, *expected)) {
+		return nil
 	}
 	lastSeen := now
 	_, err = attachSnapshotRuntimeBindingTx(tx, ref, "reconciled runtime ref", now, &lastSeen, now)
@@ -383,12 +396,10 @@ func snapshotRuntimeActiveVersionQuery(tx *gorm.DB, item models.SnapshotRuntimeA
 }
 
 func snapshotRuntimeActiveRefreshValues(ref SnapshotRuntimeRefInfo, lastSeen *time.Time, now time.Time) map[string]any {
+	// A heartbeat must not clear the volumes or generation registered by RPC.
 	return map[string]any{
 		"node_id":      ref.NodeID,
 		"node_ip":      ref.NodeIP,
-		"memory_vol":   ref.MemoryVol,
-		"rootfs_vol":   ref.RootfsVol,
-		"sandbox_gen":  ref.SandboxGen,
 		"last_seen_at": lastSeen,
 		"last_error":   "",
 		"updated_at":   now,
@@ -494,16 +505,22 @@ func RefreshSnapshotRuntimeRefsFromNode(ctx context.Context, nodeID, nodeIP stri
 				ref.NodeIP = nodeIP
 			}
 			lastSeen := now
-			if existingRef, ok := existingByKey[key]; ok && strings.EqualFold(existingRef.SnapshotID, ref.SnapshotID) {
-				result := snapshotRuntimeActiveVersionQuery(tx, existingRef).
-					Updates(snapshotRuntimeActiveRefreshValues(ref, &lastSeen, now))
-				if result.Error != nil {
-					return result.Error
-				}
-				continue
-			}
 			var expected *models.SnapshotRuntimeActive
 			if existingRef, ok := existingByKey[key]; ok {
+				// Repeated restores of the same snapshot also change generation.
+				// Use the replacement path so an old rootfs is not carried over.
+				if strings.EqualFold(existingRef.SnapshotID, ref.SnapshotID) &&
+					(ref.SandboxGen == 0 || ref.SandboxGen == existingRef.SandboxGen) {
+					result := snapshotRuntimeActiveVersionQuery(tx, existingRef).
+						Updates(snapshotRuntimeActiveRefreshValues(ref, &lastSeen, now))
+					if result.Error != nil {
+						return result.Error
+					}
+					continue
+				}
+				if !canReplaceObservedBinding(existingRef, ref) {
+					continue
+				}
 				copy := existingRef
 				expected = &copy
 			}
@@ -526,7 +543,7 @@ func RefreshSnapshotRuntimeRefsFromNode(ctx context.Context, nodeID, nodeIP stri
 					continue
 				}
 			}
-			if retainUnobservedTombstoneRuntimeRef(ctx, item) {
+			if retainUnobservedRuntimeRef(ctx, item) {
 				continue
 			}
 			if err := detachObservedSnapshotRuntimeBindingTx(tx, item, "runtime ref not observed on node", now); err != nil {
@@ -575,8 +592,45 @@ func SnapshotRuntimeRefFromSandboxBriefData(sandbox *sandboxtypes.SandboxBriefDa
 	if sandbox == nil {
 		return SnapshotRuntimeRefInfo{}, false
 	}
+	// The reserved restore label is stamped by Cubelet, never by Commit.
+	// Do not pair it with the incremental base's attachment timestamp.
+	if id := strings.TrimSpace(sandbox.Labels[constants.CubeAnnotationRuntimeRestoreSnapshotID]); strings.HasPrefix(id, "snap-") &&
+		id != sandbox.Labels[constants.CubeAnnotationPauseSnapshotID] {
+		var gen uint64
+		if raw, present := sandbox.Labels[constants.CubeAnnotationRuntimeRestoreSnapshotGen]; present {
+			var err error
+			gen, err = strconv.ParseUint(raw, 10, 32)
+			if err != nil || gen == 0 {
+				return SnapshotRuntimeRefInfo{}, false
+			}
+		}
+		return SnapshotRuntimeRefInfo{
+			SnapshotID:      id,
+			SandboxID:       sandbox.SandboxID,
+			NodeID:          sandbox.HostID,
+			NodeIP:          sandbox.HostIP,
+			BindingType:     SnapshotRuntimeBindingMemoryBacking,
+			SandboxGen:      uint32(gen),
+			fromRestoreBase: true,
+		}, true
+	}
 	ref := snapshotRuntimeRefFromAnnotationMap(sandbox.SandboxID, sandbox.HostID, sandbox.HostIP, sandbox.Annotations)
 	return ref, ref.SnapshotID != ""
+}
+
+// A newer restore can repair a missing rollback registration. Old nodes
+// without generation information can only repair inventory-only bindings.
+func canReplaceObservedBinding(current models.SnapshotRuntimeActive, next SnapshotRuntimeRefInfo) bool {
+	if current.BindingType != SnapshotRuntimeBindingMemoryBacking {
+		return true
+	}
+	if !next.fromRestoreBase {
+		return false
+	}
+	if next.SandboxGen != 0 {
+		return next.SandboxGen > current.SandboxGen
+	}
+	return current.SandboxGen == 0 && current.MemoryVol == ""
 }
 
 // snapshotRuntimeRefFromTemplateID observes a live sandbox as bound to a
@@ -602,10 +656,12 @@ func snapshotRuntimeRefFromTemplateID(ctx context.Context, sandbox *sandboxtypes
 	}, true
 }
 
-// retainUnobservedTombstoneRuntimeRef keeps an existing ref when the snapshot
-// is already retired and the sandbox still exists on master. Lost annotations
-// must not detach the last ref and trigger physical delete.
-func retainUnobservedTombstoneRuntimeRef(ctx context.Context, item models.SnapshotRuntimeActive) bool {
+// Losing the restore label before DELETE is just as dangerous as losing it
+// after DELETE: a READY snapshot with no bindings is deleted synchronously.
+func retainUnobservedRuntimeRef(ctx context.Context, item models.SnapshotRuntimeActive) bool {
+	if item.BindingType == SnapshotRuntimeBindingMemoryBacking {
+		return sandboxExistsOnMasterFn(ctx, item.SandboxID)
+	}
 	rec, err := getSnapshotRecord(ctx, item.SnapshotID)
 	if err != nil || rec == nil || !snapshotRejectsNewUse(rec.Status) {
 		return false
@@ -624,6 +680,9 @@ func snapshotRuntimeRefFromAnnotationMap(sandboxID, nodeID, nodeIP string, annot
 		SnapshotID:  strings.TrimSpace(annotations[constants.CubeAnnotationRuntimeSnapshotID]),
 		BindingType: SnapshotRuntimeBindingMemoryBacking,
 	})
+	if ref.SnapshotID == "invalid-runtime-restore-base" {
+		ref.SnapshotID = ""
+	}
 	if attachedAt, ok := parseSnapshotRuntimeRefTime(annotations[constants.CubeAnnotationRuntimeSnapshotAttachedAt]); ok {
 		ref.AttachedAt = attachedAt
 		ref.LastSeenAt = &attachedAt

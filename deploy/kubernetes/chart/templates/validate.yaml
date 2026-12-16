@@ -1,3 +1,7 @@
+{{- $legacyS3lvol := .Values.cubeS3lvol | default dict }}
+{{- if $legacyS3lvol.enabled }}
+{{- fail "cubeS3lvol.enabled=true: CubeS3lvol (backend=s3) was removed in v1.0.0. Use cubeCubestor.enabled=true (backend=cubestor) or cubeJuiceFS.enabled=true (backend=jfs) for cross-node workloads" }}
+{{- end }}
 {{- if .Release.IsUpgrade }}
 {{- /* Match the old chart's release/component labels, even if fullnameOverride
 changes. A zero replica count does not prove that terminating pods have exited. */}}
@@ -5,6 +9,37 @@ changes. A zero replica count does not prove that terminating pods have exited. 
 {{- $version := ternary "v1" "apps/v1" (eq $kind "Pod") }}
 {{- $objects := lookup $version $kind $.Release.Namespace "" }}
 {{- include "cube.requireLifecycleDrain" (dict "release" $.Release "kind" $kind "items" $objects.items) }}
+{{- end }}
+{{- /* The old chart ran cube-s3lvol as a sidecar of the operator-created
+per-node StatefulSet, so there is no single StatefulSet name to look up; list
+by release label instead. Pods are checked too because a terminating pod can
+outlive its updated StatefulSet template. */}}
+{{- $legacyS3lvolFound := false }}
+{{- range $sts := (lookup "apps/v1" "StatefulSet" .Release.Namespace "").items }}
+{{- if eq (index ($sts.metadata.labels | default dict) "app.kubernetes.io/instance") $.Release.Name }}
+{{- range $c := ((($sts.spec).template).spec).containers }}
+{{- if eq $c.name "cube-s3lvol" }}
+{{- $legacyS3lvolFound = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $pod := (lookup "v1" "Pod" .Release.Namespace "").items }}
+{{- if eq (index ($pod.metadata.labels | default dict) "app.kubernetes.io/instance") $.Release.Name }}
+{{- range $c := ($pod.spec).containers }}
+{{- if eq $c.name "cube-s3lvol" }}
+{{- $legacyS3lvolFound = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $secret := (lookup "v1" "Secret" .Release.Namespace "").items }}
+{{- if and (eq (index ($secret.metadata.labels | default dict) "app.kubernetes.io/instance") $.Release.Name) (eq (index ($secret.metadata.labels | default dict) "app.kubernetes.io/component") "cube-s3lvol") }}
+{{- $legacyS3lvolFound = true }}
+{{- end }}
+{{- end }}
+{{- if and $legacyS3lvolFound (not (((.Values.migration).s3lvolRemovalAck) | default false)) }}
+{{- fail "this release still runs cube-s3lvol sidecars or keeps its Secret. CubeS3lvol (backend=s3) was removed in v1.0.0 and upgrading removes that sidecar, so existing s3 resources can no longer be restored. Drain or delete those sandboxes/snapshots (there is no in-place s3 data migration), then rerun with --set migration.s3lvolRemovalAck=true to confirm" }}
 {{- end }}
 {{- end }}
 {{- $proxy := eq (include "cube.proxyEnabled" .) "true" -}}
@@ -20,6 +55,18 @@ changes. A zero replica count does not prove that terminating pods have exited. 
 {{- if hasPrefix "CUBE_IDLE_" .name }}
 {{- fail (printf "%s must not override %s" $source .name) }}
 {{- end }}
+{{- end }}
+{{- end }}
+{{- $proxyTraceEndpoint := .Values.cubeProxy.tracing.endpoint | default "" | trim -}}
+{{- if and $proxyTraceEndpoint (not (regexMatch "^http://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]+)?(/[^[:space:]#]*)?$" $proxyTraceEndpoint)) }}
+{{- fail "cubeProxy.tracing.endpoint must be empty or an http:// OTLP traces URL" }}
+{{- end }}
+{{- if $proxyTraceEndpoint }}
+{{- $authority := regexFind "^[^/]+" (trimPrefix "http://" $proxyTraceEndpoint) }}
+{{- $port := regexFind ":[0-9]+$" $authority }}
+{{- $portNumber := regexReplaceAll "^:0*" $port "" | int64 }}
+{{- if and $port (or (lt $portNumber (int64 1)) (gt $portNumber (int64 65535))) }}
+{{- fail "cubeProxy.tracing.endpoint port must be between 1 and 65535" }}
 {{- end }}
 {{- end }}
 {{- $computeSelector := .Values.placement.compute.nodeSelector -}}
@@ -310,12 +357,6 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "hostPaths.devShm must be a clean absolute path without empty, . or .. components" }}
 {{- end }}
 {{- end }}
-{{- if .Values.cubeS3lvol.enabled }}
-{{- $s3lvolShm := "/dev/shm/cube-s3lvol" }}
-{{- if or (eq $devShm $s3lvolShm) (hasPrefix (printf "%s/" $s3lvolShm) $devShm) }}
-{{- fail "hostPaths.devShm must not be /dev/shm/cube-s3lvol or a path inside it; cube-s3lvol mounts that directory as its own /dev/shm" }}
-{{- end }}
-{{- end }}
 {{- end }}
 {{- if hasKey (.Values.images | default dict) "pause" }}
 {{- fail "images.pause was removed; Big Pod placeholder slots (cube-slot-*) are gone. Remove images.pause from your values." }}
@@ -517,34 +558,6 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if and (eq (include "cube.minioBuiltinEnabled" .) "true") .Values.minio.rootPassword (lt (len (printf "%s" .Values.minio.rootPassword)) 8) }}
 {{- fail "minio.rootPassword must be at least 8 characters when set (leave empty to generate one)" }}
 {{- end }}
-{{- if eq (include "cube.s3lvolEnabled" .) "true" }}
-{{- if not ((.Values.images.cubeS3lvol).repository) }}
-{{- fail "cubeS3lvol.enabled=true requires images.cubeS3lvol.repository" }}
-{{- end }}
-{{- $s3lvolBucket := include "cube.s3lvolEffectiveBucket" . }}
-{{- if eq $s3lvolBucket "cube-volumes" }}
-{{- fail "cubeS3lvol must not share the S3 volume plugin bucket (cube-volumes); set cubeS3lvol.s3.bucket" }}
-{{- end }}
-{{- $volBucket := ((.Values.volumeS3).bucket) | default "" }}
-{{- if and (ne $volBucket "") (eq $s3lvolBucket $volBucket) }}
-{{- fail "cubeS3lvol.s3.bucket must not equal volumeS3.bucket; cube-s3lvol must use its own bucket" }}
-{{- end }}
-{{- $s3lvolS3 := default dict ((.Values.cubeS3lvol).s3) }}
-{{- if eq (($s3lvolS3.existingSecret) | default "") "" }}
-{{- if eq (include "cube.s3lvolEffectiveEndpoint" .) "" }}
-{{- fail "cubeS3lvol.enabled=true requires cubeS3lvol.s3.endpoint, volumeS3.endpoint, cubeS3lvol.s3.existingSecret, or chart MinIO" }}
-{{- end }}
-{{- if ne (include "cube.s3lvolHasResolvedCreds" .) "true" }}
-{{- fail "cubeS3lvol.enabled=true requires S3 credentials: cubeS3lvol.s3.existingSecret, cubeS3lvol.s3.accessKeyId+secretAccessKey, volumeS3.accessKeyId+secretAccessKey, or chart MinIO" }}
-{{- end }}
-{{- $s3lvolQuoteCheck := list ($s3lvolS3.accessKeyId | default "") ($s3lvolS3.secretAccessKey | default "") ($s3lvolS3.bucket | default "cube-s3lvol") }}
-{{- range $s3lvolQuoteCheck }}
-{{- if contains "\"" (. | toString) }}
-{{- fail "cubeS3lvol.s3 values must not contain double quotes (s3.cfg is double-quoted TOML)" }}
-{{- end }}
-{{- end }}
-{{- end }}
-{{- end }}
 {{- if eq (include "cube.juicefsEnabled" .) "true" }}
 {{- $jfs := .Values.cubeJuiceFS }}
 {{- $meta := default dict $jfs.metadata }}
@@ -737,12 +750,6 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- $fePort := $fePortStr | int }}
 {{- if or (lt $fePort 1) (gt $fePort 65535) }}
 {{- fail (printf "cubeCubestor.frontend.port must be in 1..65535 (got %d)" $fePort) }}
-{{- end }}
-{{- if eq (include "cube.s3lvolEnabled" .) "true" }}
-{{- $s3lvolPort := (((.Values.cubeS3lvol).listenPort) | default 4420) | int }}
-{{- if eq $fePort $s3lvolPort }}
-{{- fail (printf "cubeCubestor.frontend.port (%d) collides with cubeS3lvol.listenPort (%d). Set cubeCubestor.frontend.port to a different port, or set cubeS3lvol.enabled=false (deprecated) or cubeCubestor.enabled=false." $fePort $s3lvolPort) }}
-{{- end }}
 {{- end }}
 {{- $verifyPolicy := ($dm.verifyPolicy) | default "abort" }}
 {{- if not (has $verifyPolicy (list "off" "warn" "error" "abort" "fence")) }}

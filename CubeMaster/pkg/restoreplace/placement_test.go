@@ -6,6 +6,7 @@ package restoreplace
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -49,10 +50,10 @@ func hostFacts(cpuid, kernel string) *nodemeta.HostFacts {
 	return &nodemeta.HostFacts{CPUIDHash: cpuid, HostKernelRelease: kernel}
 }
 
-func s3ReadyInput(originID string) Input {
+func sharedReadyInput(originID string) Input {
 	return Input{
 		SnapshotID:          "snap-1",
-		Backend:             constants.SnapshotBackendS3,
+		Backend:             constants.SnapshotBackendJFS,
 		RemoteStatus:        constants.RemoteStatusReady,
 		OriginNodeID:        originID,
 		OriginHostFactsJSON: originFactsJSON(),
@@ -65,17 +66,17 @@ func TestCanCrossNode(t *testing.T) {
 	if CanCrossNode(constants.SnapshotBackendXFS, constants.RemoteStatusReady) {
 		t.Fatal("xfs must never cross")
 	}
-	if CanCrossNode(constants.SnapshotBackendS3, constants.RemoteStatusPending) {
-		t.Fatal("s3 pending must not cross")
+	if CanCrossNode(constants.SnapshotBackendJFS, constants.RemoteStatusPending) {
+		t.Fatal("jfs pending must not cross")
 	}
-	if CanCrossNode(constants.SnapshotBackendS3, "") {
-		t.Fatal("s3 empty remote_status must not cross")
+	if CanCrossNode(constants.SnapshotBackendJFS, "") {
+		t.Fatal("jfs empty remote_status must not cross")
 	}
-	if !CanCrossNode(constants.SnapshotBackendS3, constants.RemoteStatusReady) {
-		t.Fatal("s3 ready must allow cross")
+	if !CanCrossNode(constants.SnapshotBackendJFS, constants.RemoteStatusReady) {
+		t.Fatal("jfs ready must allow cross")
 	}
-	if !CanCrossNode("S3", "READY") {
-		t.Fatal("s3 ready must be case-insensitive")
+	if !CanCrossNode("JFS", "READY") {
+		t.Fatal("jfs ready must be case-insensitive")
 	}
 	if CanCrossNode(constants.SnapshotBackendJFS, constants.RemoteStatusInProgress) {
 		t.Fatal("jfs with blocks still staged must not cross")
@@ -100,7 +101,7 @@ func TestDecideSkipsExcludedOrigin(t *testing.T) {
 	selectNodeFn = func(ctx context.Context, instanceType string, reqRes *selctx.RequestResource, scope []string) (*node.Node, error) {
 		return peer, nil
 	}
-	in := s3ReadyInput("node-a")
+	in := sharedReadyInput("node-a")
 	in.ExcludeNodes = []string{"node-a"}
 	got, err := Decide(context.Background(), in)
 	if err != nil {
@@ -125,7 +126,7 @@ func TestDecidePrefersOriginWhenSchedulable(t *testing.T) {
 
 	got, err := Decide(context.Background(), Input{
 		SnapshotID:          "snap-1",
-		Backend:             constants.SnapshotBackendS3,
+		Backend:             constants.SnapshotBackendJFS,
 		RemoteStatus:        constants.RemoteStatusReady,
 		OriginNodeID:        "node-a",
 		OriginHostFactsJSON: originFactsJSON(),
@@ -153,7 +154,7 @@ func TestDecideHostMountDoesNotCross(t *testing.T) {
 
 	_, err := Decide(context.Background(), Input{
 		SnapshotID:          "snap-1",
-		Backend:             constants.SnapshotBackendS3,
+		Backend:             constants.SnapshotBackendJFS,
 		RemoteStatus:        constants.RemoteStatusReady,
 		OriginNodeID:        "node-a",
 		OriginHostFactsJSON: originFactsJSON(),
@@ -183,13 +184,13 @@ func TestDecideXFSDoesNotCrossWhenOriginFails(t *testing.T) {
 	}
 }
 
-func TestDecideS3PendingDoesNotCross(t *testing.T) {
+func TestDecideSharedPendingDoesNotCross(t *testing.T) {
 	resetPlacementSeams(t)
 	lookupNodeFn = func(nodeID, nodeIP string) *node.Node { return nil }
 
 	_, err := Decide(context.Background(), Input{
 		SnapshotID:   "snap-1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusPending,
 		OriginNodeID: "node-a",
 	})
@@ -198,7 +199,7 @@ func TestDecideS3PendingDoesNotCross(t *testing.T) {
 	}
 }
 
-func TestDecideS3InprogressDoesNotCross(t *testing.T) {
+func TestDecideSharedInprogressDoesNotCross(t *testing.T) {
 	resetPlacementSeams(t)
 	origin := isolatedOrigin("node-a", "10.0.0.1")
 	lookupNodeFn = func(nodeID, nodeIP string) *node.Node { return origin }
@@ -209,7 +210,7 @@ func TestDecideS3InprogressDoesNotCross(t *testing.T) {
 
 	_, err := Decide(context.Background(), Input{
 		SnapshotID:          "snap-1",
-		Backend:             constants.SnapshotBackendS3,
+		Backend:             constants.SnapshotBackendJFS,
 		RemoteStatus:        constants.RemoteStatusInProgress,
 		OriginNodeID:        "node-a",
 		OriginHostFactsJSON: originFactsJSON(),
@@ -254,7 +255,7 @@ func TestDecideCrossNodeWhenOriginCannotSchedule(t *testing.T) {
 
 	got, err := Decide(context.Background(), Input{
 		SnapshotID:          "snap-1",
-		Backend:             constants.SnapshotBackendS3,
+		Backend:             constants.SnapshotBackendJFS,
 		RemoteStatus:        constants.RemoteStatusReady,
 		OriginNodeID:        "node-a",
 		OriginHostFactsJSON: originFactsJSON(),
@@ -274,7 +275,7 @@ func TestDecideCrossNodeRequiresHostFacts(t *testing.T) {
 
 	_, err := Decide(context.Background(), Input{
 		SnapshotID:   "snap-1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusReady,
 		OriginNodeID: "node-a",
 	})
@@ -297,7 +298,7 @@ func TestDecideCrossNodeRejectsPickOutsideScope(t *testing.T) {
 
 	_, err := Decide(context.Background(), Input{
 		SnapshotID:          "snap-1",
-		Backend:             constants.SnapshotBackendS3,
+		Backend:             constants.SnapshotBackendJFS,
 		RemoteStatus:        constants.RemoteStatusReady,
 		OriginNodeID:        "node-a",
 		OriginHostFactsJSON: originFactsJSON(),
@@ -316,7 +317,7 @@ func TestDecideCrossNodeNoCompatiblePeer(t *testing.T) {
 
 	_, err := Decide(context.Background(), Input{
 		SnapshotID:          "snap-1",
-		Backend:             constants.SnapshotBackendS3,
+		Backend:             constants.SnapshotBackendJFS,
 		RemoteStatus:        constants.RemoteStatusReady,
 		OriginNodeID:        "node-a",
 		OriginHostFactsJSON: originFactsJSON(),
@@ -348,7 +349,7 @@ func TestDecideCrossNodeWhenOriginSelectFails(t *testing.T) {
 		return []compatibleCandidate{{NodeID: "node-b", NodeIP: "10.0.0.2"}}, nil
 	}
 
-	got, err := Decide(context.Background(), s3ReadyInput("node-a"))
+	got, err := Decide(context.Background(), sharedReadyInput("node-a"))
 	if err != nil {
 		t.Fatalf("Decide: %v", err)
 	}
@@ -377,7 +378,7 @@ func TestDecideCrossNodeWhenOriginIsolated(t *testing.T) {
 		return []compatibleCandidate{{NodeID: "node-b", NodeIP: "10.0.0.2"}}, nil
 	}
 
-	got, err := Decide(context.Background(), s3ReadyInput("node-a"))
+	got, err := Decide(context.Background(), sharedReadyInput("node-a"))
 	if err != nil {
 		t.Fatalf("Decide: %v", err)
 	}
@@ -386,7 +387,7 @@ func TestDecideCrossNodeWhenOriginIsolated(t *testing.T) {
 	}
 }
 
-func TestDecideIsolatedOriginDoesNotCrossUnlessS3Ready(t *testing.T) {
+func TestDecideIsolatedOriginDoesNotCrossUnlessSharedReady(t *testing.T) {
 	resetPlacementSeams(t)
 	origin := isolatedOrigin("node-a", "10.0.0.1")
 	lookupNodeFn = func(nodeID, nodeIP string) *node.Node { return origin }
@@ -400,7 +401,7 @@ func TestDecideIsolatedOriginDoesNotCrossUnlessS3Ready(t *testing.T) {
 
 	_, err := Decide(context.Background(), Input{
 		SnapshotID:          "snap-1",
-		Backend:             constants.SnapshotBackendS3,
+		Backend:             constants.SnapshotBackendJFS,
 		RemoteStatus:        constants.RemoteStatusPending,
 		OriginNodeID:        "node-a",
 		OriginHostFactsJSON: originFactsJSON(),
@@ -452,7 +453,7 @@ func TestDecideCrossNodeScopeFollowsHostFactQuery(t *testing.T) {
 		return peer, nil
 	}
 
-	got, err := Decide(context.Background(), s3ReadyInput("node-a"))
+	got, err := Decide(context.Background(), sharedReadyInput("node-a"))
 	if err != nil {
 		t.Fatalf("Decide: %v", err)
 	}
@@ -477,9 +478,19 @@ func TestDecideCrossNodeFailsWhenQueryHasNoMatchingPeer(t *testing.T) {
 		}, nil
 	}
 
-	_, err := Decide(context.Background(), s3ReadyInput("node-a"))
+	_, err := Decide(context.Background(), sharedReadyInput("node-a"))
 	if err == nil || !strings.Contains(err.Error(), "no compatible node") {
 		t.Fatalf("want no-compatible-node, got %v", err)
+	}
+	if errors.Is(err, ErrScopeUnsatisfiable) {
+		t.Fatalf("empty RequestedScope must not be classified as ErrScopeUnsatisfiable: %v", err)
+	}
+
+	scoped := sharedReadyInput("node-a")
+	scoped.RequestedScope = []string{"node-z"}
+	_, err = Decide(context.Background(), scoped)
+	if !errors.Is(err, ErrScopeUnsatisfiable) {
+		t.Fatalf("want ErrScopeUnsatisfiable when RequestedScope has no compatible peer, got %v", err)
 	}
 }
 
@@ -496,12 +507,15 @@ func TestDecideSkipsOriginOutsideRequestedScope(t *testing.T) {
 		return nil, nil
 	}
 
-	in := s3ReadyInput("node-a")
+	in := sharedReadyInput("node-a")
 	in.Backend = constants.SnapshotBackendXFS
 	in.RequestedScope = []string{"node-z"}
 	_, err := Decide(context.Background(), in)
 	if err == nil || !strings.Contains(err.Error(), "cannot restore cross-node") {
 		t.Fatalf("want origin-only failure, got %v", err)
+	}
+	if !errors.Is(err, ErrScopeUnsatisfiable) {
+		t.Fatalf("want ErrScopeUnsatisfiable when RequestedScope excludes pinned origin, got %v", err)
 	}
 }
 
@@ -523,7 +537,7 @@ func TestDecideFilesystemColdBootIgnoresHostFacts(t *testing.T) {
 
 	got, err := Decide(context.Background(), Input{
 		SnapshotID:   "snap-fs",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusReady,
 		OriginNodeID: "node-a",
 		Kind:         FilesystemColdBoot,
@@ -547,7 +561,7 @@ func TestDecideMemoryRestoreStillRequiresHostFacts(t *testing.T) {
 
 	_, err := Decide(context.Background(), Input{
 		SnapshotID:   "snap-full",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusReady,
 		OriginNodeID: "node-a",
 		Kind:         MemoryRestore,
@@ -579,7 +593,7 @@ func TestDecideMachineTypeSameCpuidDifferentKernelAllowed(t *testing.T) {
 		return nil, nil
 	}
 
-	in := s3ReadyInput("node-a")
+	in := sharedReadyInput("node-a")
 	in.SourceMachineType = "intel-k66"
 	got, err := Decide(context.Background(), in)
 	if err != nil {
@@ -601,7 +615,7 @@ func TestDecideMachineTypeNoCandidateDoesNotFallBack(t *testing.T) {
 		return nil, nil
 	}
 
-	in := s3ReadyInput("node-a")
+	in := sharedReadyInput("node-a")
 	in.SourceMachineType = "intel-k66"
 	_, err := Decide(context.Background(), in)
 	if err == nil || !strings.Contains(err.Error(), "machine type") {
@@ -613,7 +627,7 @@ func TestDecideMachineTypeRequiresOriginCpuid(t *testing.T) {
 	resetPlacementSeams(t)
 	lookupNodeFn = func(id, ip string) *node.Node { return nil }
 
-	in := s3ReadyInput("node-a")
+	in := sharedReadyInput("node-a")
 	in.OriginHostFactsJSON = `{"host_kernel_release":"5.15.0"}`
 	in.SourceMachineType = "intel-k66"
 	_, err := Decide(context.Background(), in)

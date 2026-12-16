@@ -405,6 +405,10 @@ func (h *handler) UsageSnapshot(ctx context.Context, group string) (handle.Usage
 	if err != nil {
 		return handle.UsageSnapshot{}, fmt.Errorf("read cgroup v2 usage for %q: %w", group, err)
 	}
+	memStatKV, err := handle.ReadKVFile(dir, "memory.stat")
+	if err != nil {
+		return handle.UsageSnapshot{}, fmt.Errorf("read cgroup v2 memory.stat for %q: %w", group, err)
+	}
 	memMax, err := handle.ReadUintFile(dir, "memory.max")
 	if err != nil {
 		return handle.UsageSnapshot{}, fmt.Errorf("read cgroup v2 usage for %q: %w", group, err)
@@ -416,7 +420,7 @@ func (h *handler) UsageSnapshot(ctx context.Context, group string) (handle.Usage
 	if err := ctx.Err(); err != nil {
 		return handle.UsageSnapshot{}, err
 	}
-	return usageSnapshotFromRaw(cpuKV, eventsKV, memCurrent, memMax, cpuLimit)
+	return usageSnapshotFromRaw(cpuKV, eventsKV, memStatKV, memCurrent, memMax, cpuLimit)
 }
 
 func (h *handler) readCPULimit(group string) (handle.CPULimit, error) {
@@ -442,7 +446,7 @@ func (h *handler) readCPULimit(group string) (handle.CPULimit, error) {
 	return handle.CPULimit{QuotaUS: quota, PeriodUS: period}, nil
 }
 
-func usageSnapshotFromRaw(cpuKV, eventsKV map[string]uint64, memCurrent, memMax uint64, cpuLimit handle.CPULimit) (handle.UsageSnapshot, error) {
+func usageSnapshotFromRaw(cpuKV, eventsKV, memStatKV map[string]uint64, memCurrent, memMax uint64, cpuLimit handle.CPULimit) (handle.UsageSnapshot, error) {
 	usage, err := microsecondsToNanoseconds(cpuKV["usage_usec"])
 	if err != nil {
 		return handle.UsageSnapshot{}, fmt.Errorf("convert cgroup v2 CPU usage: %w", err)
@@ -473,6 +477,8 @@ func usageSnapshotFromRaw(cpuKV, eventsKV map[string]uint64, memCurrent, memMax 
 		CPUThrottledPeriodsTotal: cpuKV["nr_throttled"],
 		CPULimit:                 cpuLimit,
 		MemoryCurrentBytes:       memCurrent,
+		MemoryAnonBytes:          memStatKV["anon"],
+		MemoryFileBytes:          memStatKV["file"],
 		MemoryLimit:              limit,
 		MemoryFailuresTotal:      eventsKV["max"],
 	}, nil

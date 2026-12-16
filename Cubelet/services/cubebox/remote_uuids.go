@@ -13,19 +13,17 @@ import (
 )
 
 // uploadRemoteUUIDs publishes a package another node can restore from, after
-// Pause / CommitSandbox has already sealed its disks to snapshots. S3 runs
-// cubecow_export_snapshot (via UploadSnapshot). JFS needs no export because
-// every node opens the same namespace; its writeback readiness is polled
-// separately through the snapshot status service.
+// Pause / CommitSandbox has already sealed its disks to snapshots. Hybrid
+// publishes asynchronously: its Uploader returns as soon as the background
+// merge starts. JFS needs no export because every node opens the same
+// namespace; its writeback readiness is polled separately through the snapshot
+// status service.
 func uploadRemoteUUIDs(ctx context.Context, backend, snapshotID string) string {
 	normalized, err := cow.NormalizeBackend(backend)
 	if err != nil {
 		return ""
 	}
-	// Hybrid publishes asynchronously: its Uploader returns as soon as the
-	// background merge starts, so this call must not be gated on the S3-only
-	// cross-node-import predicate.
-	if !storage.CrossNodeImportBackend(normalized) && normalized != cow.BackendCubestor {
+	if normalized != cow.BackendCubestor {
 		return ""
 	}
 	uuids, err := storage.UploadSnapshot(ctx, normalized, snapshotID)

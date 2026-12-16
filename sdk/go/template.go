@@ -7,17 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
-	"sync"
-)
-
-var (
-	s3DeprecatedWarnOnce sync.Once
-	s3DeprecatedLogf     = log.Printf
 )
 
 type TemplateBuildJob struct {
@@ -105,9 +98,9 @@ type BuildTemplateOptions struct {
 	// Hosts are extra /etc/hosts entries for sandboxes created from this
 	// template. Cubelet writes them at start; they are not stored in the image.
 	Hosts    []TemplateHost
-	AllowOut []string
-	DenyOut  []string
-	// Backend selects the CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
+	AllowOut            []string
+	DenyOut             []string
+	// Backend selects the CoW backend ("xfs" | "jfs" | "cubestor").
 	Backend string
 	// User is the container user for the template build and later sandboxes:
 	// uid, uid:gid, username, or username:gid. The group must be numeric.
@@ -277,15 +270,6 @@ func buildTemplatePayload(opts BuildTemplateOptions) (map[string]any, error) {
 		payload["denyOut"] = append([]string(nil), opts.DenyOut...)
 	}
 	if backend := strings.TrimSpace(opts.Backend); backend != "" {
-		if strings.EqualFold(backend, "s3") {
-			s3DeprecatedWarnOnce.Do(func() {
-				s3DeprecatedLogf(
-					"cubesandbox: WARNING: backend=%q (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to backend=%q",
-					backend,
-					"jfs",
-				)
-			})
-		}
 		payload["backend"] = backend
 	}
 	if user := strings.TrimSpace(opts.User); user != "" {

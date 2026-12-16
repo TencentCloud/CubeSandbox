@@ -2090,10 +2090,10 @@ func TestBuildTemplateForwardsCreateFromImageOptions(t *testing.T) {
 			IP:        "10.0.0.8",
 			Hostnames: []string{"registry.internal"},
 		}},
-		AllowOut: []string{"172.67.0.0/16"},
-		DenyOut:  []string{"10.0.0.0/8"},
-		Backend:  "s3",
-		User:     "1000:1000",
+		AllowOut:            []string{"172.67.0.0/16"},
+		DenyOut:             []string{"10.0.0.0/8"},
+		Backend:             "jfs",
+		User:                "1000:1000",
 	})
 	if err != nil {
 		t.Fatalf("BuildTemplate returned error: %v", err)
@@ -2102,7 +2102,7 @@ func TestBuildTemplateForwardsCreateFromImageOptions(t *testing.T) {
 	assertString(t, got, "image", "registry.example.com/app:latest")
 	assertString(t, got, "writableLayerSize", "20Gi")
 	assertString(t, got, "networkType", "tap")
-	assertString(t, got, "backend", "s3")
+	assertString(t, got, "backend", "jfs")
 	assertString(t, got, "user", "1000:1000")
 	assertString(t, got, "registryUsername", "pull-user")
 	assertString(t, got, "registryPassword", "pull-pass")
@@ -2167,52 +2167,6 @@ func TestBuildTemplateOmitsBackendWhenBlank(t *testing.T) {
 	}
 	if _, ok := got["user"]; ok {
 		t.Fatalf("empty user must be omitted, got %#v", got["user"])
-	}
-}
-
-func TestBuildTemplateWarnsOnceForDeprecatedS3Backend(t *testing.T) {
-	prevLogf := s3DeprecatedLogf
-	s3DeprecatedWarnOnce = sync.Once{}
-	var warnings []string
-	s3DeprecatedLogf = func(format string, args ...any) {
-		warnings = append(warnings, fmt.Sprintf(format, args...))
-	}
-	t.Cleanup(func() {
-		s3DeprecatedWarnOnce = sync.Once{}
-		s3DeprecatedLogf = prevLogf
-	})
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		fmt.Fprint(w, `{"jobID":"job-1","templateID":"tpl-1","status":"accepted"}`)
-	}))
-	defer server.Close()
-
-	client := NewClient(Config{APIURL: server.URL, Timeout: 300 * time.Second})
-	if _, err := client.BuildTemplate(context.Background(), BuildTemplateOptions{
-		Image:   "python:3.11-slim",
-		Backend: "jfs",
-	}); err != nil {
-		t.Fatalf("BuildTemplate jfs returned error: %v", err)
-	}
-	if len(warnings) != 0 {
-		t.Fatalf("jfs backend must not emit s3 deprecation warning, got %v", warnings)
-	}
-
-	for _, backend := range []string{" S3 ", "s3"} {
-		if _, err := client.BuildTemplate(context.Background(), BuildTemplateOptions{
-			Image:   "python:3.11-slim",
-			Backend: backend,
-		}); err != nil {
-			t.Fatalf("BuildTemplate %q returned error: %v", backend, err)
-		}
-	}
-	if len(warnings) != 1 {
-		t.Fatalf("expected exactly 1 deprecation warning across repeated s3 builds, got %d (%v)", len(warnings), warnings)
-	}
-	if !strings.Contains(warnings[0], "deprecated") || !strings.Contains(warnings[0], "v1.0.0") || !strings.Contains(warnings[0], "jfs") {
-		t.Fatalf("unexpected warning message: %q", warnings[0])
 	}
 }
 
@@ -2811,5 +2765,45 @@ func TestCreateAllowInternetAccessWireName(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConnectWithDistributionScope(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/sandboxes/"+testSandboxID+"/connect" {
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatalf("decode connect body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, sandboxJSON(testSandboxID, "tpl-test"))
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL, TemplateID: "tpl-test"})
+	timeout := 120 * time.Second
+	if _, err := client.Connect(context.Background(), testSandboxID, ConnectOptions{
+		Timeout:           &timeout,
+		DistributionScope: []string{"node-b", "10.0.0.3"},
+	}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if got["timeout"] != float64(120) {
+		t.Fatalf("timeout=%#v, want 120", got["timeout"])
+	}
+	scope, ok := got["distributionScope"].([]any)
+	if !ok || len(scope) != 2 || scope[0] != "node-b" || scope[1] != "10.0.0.3" {
+		t.Fatalf("distributionScope=%#v, want [node-b 10.0.0.3]", got["distributionScope"])
+	}
+
+	if _, err := client.Connect(
+		context.Background(),
+		testSandboxID,
+		ConnectOptions{Timeout: &timeout},
+		ConnectOptions{DistributionScope: []string{"node-b"}},
+	); err == nil {
+		t.Fatal("expected error when passing multiple ConnectOptions")
 	}
 }

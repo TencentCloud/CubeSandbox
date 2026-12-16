@@ -527,20 +527,9 @@ pub extern "C" fn cubecow_resize_volume(
 ///     "size_bytes": 0,
 ///     "device_path": "...",
 ///     "snapshot_count": 0,
-///     "created_at": "...",
-///     "export_uuid": "",
-///     "export_status": "",
-///     "deletable": null
+///     "created_at": "..."
 ///   }
 ///   ```
-///   - `export_uuid` is `""` when the entry is a plain volume or a
-///     snapshot that has never been exported.
-///   - `export_status` is one of `""`, `"NONE"`, `"INPROGRESS"`,
-///     `"DONE"`; empty when not applicable or when the backend RPC to
-///     refresh status transiently failed (see S3 backend design doc
-///     §2.8).
-///   - `deletable` is `null` when not applicable, otherwise `true` /
-///     `false`.
 ///
 /// `out_json` is optional (may be NULL, in which case the call still
 /// validates the entry exists but produces no payload).
@@ -567,9 +556,6 @@ pub extern "C" fn cubecow_get_volume_info(
                     "device_path": vol.device_path,
                     "snapshot_count": vol.snapshot_count,
                     "created_at": vol.created_at,
-                    "export_uuid": vol.export_uuid,
-                    "export_status": vol.export_status,
-                    "deletable": vol.deletable,
                 });
                 let json_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
 
@@ -618,9 +604,6 @@ pub extern "C" fn cubecow_get_object_info(
                     "device_path": vol.device_path,
                     "snapshot_count": vol.snapshot_count,
                     "created_at": vol.created_at,
-                    "export_uuid": vol.export_uuid,
-                    "export_status": vol.export_status,
-                    "deletable": vol.deletable,
                 });
                 let json_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
 
@@ -1054,100 +1037,6 @@ pub extern "C" fn cubecow_list_snapshots(
         Ok(Err(code)) => code,
         Err(_) => {
             set_last_error("panic during cubecow_list_snapshots");
-            COW_ERR_PANIC
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Cross-node export / import (backend-specific)
-// ---------------------------------------------------------------------------
-
-/// Publish a read-only snapshot for cross-node recovery.
-///
-/// On success writes the opaque `export_uuid` (owned C string, caller
-/// frees with `cubecow_free_string`) to `out_export_uuid`. Backends
-/// that do not support cross-node recovery return
-/// `COW_ERR_PRECONDITION_FAILED`.
-///
-/// # Returns
-/// 0 on success, negative error code on failure.
-#[no_mangle]
-pub extern "C" fn cubecow_export_snapshot(
-    engine: *mut std::ffi::c_void,
-    snapshot_name: *const c_char,
-    out_export_uuid: *mut *mut c_char,
-) -> i32 {
-    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        // SAFETY: `engine` was created by `cubecow_init` and is valid.
-        let eng = unsafe { engine_ref(engine) }?;
-        // SAFETY: `snapshot_name` is a valid C string provided by the caller.
-        let snap = unsafe { c_str_to_str(snapshot_name) }?;
-
-        match eng.export_snapshot(snap) {
-            Ok(uuid) => {
-                if !out_export_uuid.is_null() {
-                    // SAFETY: `out_export_uuid` is non-null and writable.
-                    unsafe { *out_export_uuid = rust_string_to_c(&uuid) };
-                }
-                Ok(COW_OK)
-            }
-            Err(e) => Err(handle_cow_error(&e)),
-        }
-    }));
-
-    match result {
-        Ok(Ok(code)) => code,
-        Ok(Err(code)) => code,
-        Err(_) => {
-            set_last_error("panic during cubecow_export_snapshot");
-            COW_ERR_PANIC
-        }
-    }
-}
-
-/// Instantiate a writable volume from an `export_uuid` produced by a
-/// remote node's `cubecow_export_snapshot`.
-///
-/// On success writes the newly-created volume's device path (owned
-/// C string, caller frees with `cubecow_free_string`) to
-/// `out_device_path`. Backends that do not support cross-node
-/// recovery return `COW_ERR_PRECONDITION_FAILED`.
-///
-/// # Returns
-/// 0 on success, negative error code on failure.
-#[no_mangle]
-pub extern "C" fn cubecow_import_lvol(
-    engine: *mut std::ffi::c_void,
-    lvol_name: *const c_char,
-    export_uuid: *const c_char,
-    out_device_path: *mut *mut c_char,
-) -> i32 {
-    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        // SAFETY: `engine` was created by `cubecow_init` and is valid.
-        let eng = unsafe { engine_ref(engine) }?;
-        // SAFETY: `lvol_name` is a valid C string provided by the caller.
-        let name = unsafe { c_str_to_str(lvol_name) }?;
-        // SAFETY: `export_uuid` is a valid C string provided by the caller.
-        let uuid = unsafe { c_str_to_str(export_uuid) }?;
-
-        match eng.import_lvol(name, uuid) {
-            Ok(vol) => {
-                if !out_device_path.is_null() {
-                    // SAFETY: `out_device_path` is non-null and writable.
-                    unsafe { *out_device_path = rust_string_to_c(&vol.device_path) };
-                }
-                Ok(COW_OK)
-            }
-            Err(e) => Err(handle_cow_error(&e)),
-        }
-    }));
-
-    match result {
-        Ok(Ok(code)) => code,
-        Ok(Err(code)) => code,
-        Err(_) => {
-            set_last_error("panic during cubecow_import_lvol");
             COW_ERR_PANIC
         }
     }

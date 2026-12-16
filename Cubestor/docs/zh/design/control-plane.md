@@ -24,7 +24,7 @@ overlay 下每个卷名对应「共享基线 + 本机本地层」。跨节点时
 | 跨机，只有 shared | 他机已 `sync` 出基线；本机可能还没有 local | 先 `prepare`（或 `attach` 触发 prepare）生成本地壳，再挂设备；读未缓存块走 shared |
 | 跨机克隆基线 | 本机没有源卷的 local，只有 shared 上的源 | `clone` **只复制 shared**，不建目标 local；之后再 `prepare` / `attach` |
 
-Cubestor 不把 NBD/NVMe 暴露到外网。跨机靠共享基线，不靠块协议连过去。
+Cubestor 不把 NBD/NVMe/ublk 暴露到外网。跨机靠共享基线，不靠块协议连过去。
 
 ## create
 

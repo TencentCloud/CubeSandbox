@@ -13,8 +13,8 @@ Keys are case-insensitive and `_` and `-` are equivalent. Boolean values accept 
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `threads` | 4 × online CPUs, clamped to 16–256 | Worker threads; must be at least 1 |
-| `conn-batch` | 8 | Maximum events handled per epoll wakeup |
+| `threads` | 4 × online CPUs, clamped to 16–256 | Worker threads; must be at least 1 (applies to NBD, NVMe, and ublk) |
+| `conn-batch` | 8 | Maximum events handled per epoll wakeup (NBD and NVMe) |
 | `readonly` | `false` | Export every volume read-only |
 | `pidfile` | unset | File held with a non-blocking exclusive lock |
 | `log-level` | `info` | `error`, `warn`, `info`, or `debug` |
@@ -33,9 +33,10 @@ Omitting `type` selects `nvme` with listen `127.0.0.1:4420`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `type` | `nvme` | `nvme` or `nbd` |
-| `listen` | `127.0.0.1:4420` for NVMe; `127.0.0.1:10809` for NBD | Loopback TCP listener |
-| `io-queues` | 4 for NVMe | Maximum NVMe I/O queues; NVMe only |
+| `type` | `nvme` | `nvme`, `nbd`, or `ublk` |
+| `listen` | `127.0.0.1:4420` for NVMe; `127.0.0.1:10809` for NBD; `127.0.0.1:10810` for ublk | Loopback TCP listener (data plane for NBD/NVMe; control endpoint for ublk) |
+| `io-queues` | 4 for NVMe; 8 for ublk | Maximum I/O queues (NVMe) or default hardware queues per device (ublk); invalid for NBD |
+| `queue-depth` | 16 for ublk | Default queue depth per hardware queue (`1..=1024`); ublk only |
 | `vol-read-iops` | 0 | Per-volume read IOPS limit |
 | `vol-read-bandwidth` | 0 | Per-volume read bytes/second limit |
 | `vol-write-iops` | 0 | Per-volume write IOPS limit |

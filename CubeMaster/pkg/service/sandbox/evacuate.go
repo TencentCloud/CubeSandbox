@@ -446,7 +446,7 @@ func hasSnapshotIDPrefix(id string) bool {
 }
 
 func crossNodeBackend(backend string) bool {
-	return constants.IsSharedRemoteBackend(backend) || constants.IsS3Backend(backend)
+	return constants.IsSharedRemoteBackend(backend)
 }
 
 func isPausedState(phase string) bool {
@@ -780,8 +780,6 @@ func buildEvacuationRequest(
 	for _, key := range []string{
 		constants.CubeAnnotationRuntimeSnapshotID,
 		constants.CubeAnnotationRuntimeSnapshotAttachedAt,
-		constants.CubeAnnotationSnapshotRemoteUUIDs,
-		constants.CubeAnnotationSnapshotCrossNode,
 		constants.CubeAnnotationSnapshotAllowNonLocal,
 		constants.CubeAnnotationPauseSnapshotID,
 		constants.CubeAnnotationPauseAbortedSnapshotID,
@@ -804,15 +802,9 @@ func buildEvacuationRequest(
 	if snap != nil {
 		applyEvacuationSnapshot(req, *snap)
 	} else if strings.TrimSpace(req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]) != "" {
-		// Template fallback cold-boots rootfs only; S3 templates keep locality.
+		// Template fallback cold-boots rootfs only.
 		req.Annotations[constants.CubeAnnotationRestoreRootfsOnly] = "true"
-		backend := strings.TrimSpace(req.Backend)
-		if backend == "" {
-			backend = strings.TrimSpace(req.Annotations[constants.CubeAnnotationStorageBackend])
-		}
-		if !constants.IsS3Backend(backend) {
-			req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal] = "true"
-		}
+		req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal] = "true"
 	}
 
 	if gen == 0 {
@@ -867,15 +859,6 @@ func applyEvacuationSnapshot(req *types.CreateCubeSandboxReq, snap snapshotsourc
 		// dead sandbox's processes.
 		req.Annotations[constants.CubeAnnotationRestoreRootfsOnly] = "true"
 	}
-	if constants.IsS3Backend(backend) {
-		// JFS artifacts are already visible on every node through the shared
-		// namespace; only S3 has to import them, and only that import needs
-		// the export uuids and Master's cross-node verdict.
-		req.Annotations[constants.CubeAnnotationSnapshotCrossNode] = "true"
-		if snap.ExportUUIDs != "" {
-			req.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs] = snap.ExportUUIDs
-		}
-	}
 }
 
 // filterSnapshotCandidates keeps the snapshots that can be cold booted on
@@ -914,11 +897,6 @@ func snapshotUnusableReason(snap snapshotsource.Snapshot, sandboxBackend string)
 	}
 	if !crossNodeBackend(backend) {
 		return "backend_not_shared"
-	}
-	// S3 always imports on the target, including an fs-only rootfs; without
-	// the remote uuids the create would fail after the plan advertised it.
-	if constants.IsS3Backend(backend) && snap.ExportUUIDs == "" {
-		return "export_uuids_missing"
 	}
 	if snap.Mode.IsFsOnly() {
 		return ""

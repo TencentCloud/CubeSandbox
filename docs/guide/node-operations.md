@@ -99,6 +99,8 @@ Restore compatibility then works as follows:
 
 After binding, a node restores only onto nodes with the same machine type and `cpuid_hash`; unbound nodes are excluded even when CPU and kernel match. When enabling a type for a group that could already restore between its members, bind the whole group.
 
+Pausing a sandbox remembers the origin node's machine type, so cross-node resume continues matching peers in that type even after the origin node is unbound or removed. If the origin node is rebound to another machine type while online, the new type applies.
+
 A machine type that contains more than one CPU only produces a warning — those nodes still cannot restore onto each other. To see the CPU and kernel spread inside a type, use `cubeopscli machine-type get <name>`.
 
 Deleting a type that still has nodes bound requires unbinding them at the same time (CLI: `--unbind`).

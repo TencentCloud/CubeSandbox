@@ -28,7 +28,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -64,18 +63,18 @@ func TestNormalizeTemplateImageRequestDefaults(t *testing.T) {
 	}
 }
 
-func TestNormalizeTemplateImageRequestBackendS3(t *testing.T) {
+func TestNormalizeTemplateImageRequestBackendJFS(t *testing.T) {
 	req, err := normalizeTemplateImageRequest(&types.CreateTemplateFromImageReq{
 		Request:           &types.Request{RequestID: "req-1"},
 		SourceImageRef:    "docker.io/library/nginx:latest",
 		WritableLayerSize: "20Gi",
-		Backend:           "S3",
+		Backend:           "JFS",
 	})
 	if err != nil {
 		t.Fatalf("normalizeTemplateImageRequest failed: %v", err)
 	}
-	if req.Backend != "s3" {
-		t.Fatalf("Backend=%q, want s3", req.Backend)
+	if req.Backend != "jfs" {
+		t.Fatalf("Backend=%q, want jfs", req.Backend)
 	}
 }
 
@@ -88,6 +87,23 @@ func TestNormalizeTemplateImageRequestRejectsUnknownBackend(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected unsupported backend error")
+	}
+}
+
+func TestNormalizeTemplateImageRequestRejectsRemovedS3Backend(t *testing.T) {
+	_, err := normalizeTemplateImageRequest(&types.CreateTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-1"},
+		SourceImageRef:    "docker.io/library/nginx:latest",
+		WritableLayerSize: "20Gi",
+		Backend:           "s3",
+	})
+	if err == nil {
+		t.Fatal("backend=s3 must be rejected")
+	}
+	for _, want := range []string{"removed in v1.0.0", "cubestor", "jfs", "xfs"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q", err, want)
+		}
 	}
 }
 
@@ -1752,8 +1768,8 @@ func TestEnsureRedoTemplateNotInUseScopesNonJFSToTargetNodes(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB, nodeC}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB, nodeC}
 	})
 
 	origList := listRedoTemplateSandboxes
@@ -1809,7 +1825,7 @@ func TestEnsureRedoTemplateNotInUseScopesNonJFSToTargetNodes(t *testing.T) {
 
 	// HostIP-only sandbox match still blocks target node.
 	sandboxes[0] = &types.SandboxBriefData{SandboxID: "sb-a-ip", TemplateID: "tpl-1", HostIP: "10.0.0.1"}
-	err = ensureRedoTemplateNotInUse(context.Background(), "tpl-1", "cubebox", "s3", false, []*node.Node{nodeA})
+	err = ensureRedoTemplateNotInUse(context.Background(), "tpl-1", "cubebox", "xfs", false, []*node.Node{nodeA})
 	require.ErrorIs(t, err, ErrTemplateInUse)
 
 	// Non-JFS redo that needs a full rebuild checks cluster-wide (HostID == "") even when targeting node-b.
@@ -1903,8 +1919,8 @@ func TestResolveRedoAffectedNodesAndJFSHostFactGroups(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA1, nodeA2, nodeB1}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA1, nodeA2, nodeB1}
 	})
 
 	// Non-JFS reuse affects only requested targets; empty targets means 0 nodes (scoped=true).
@@ -2006,7 +2022,6 @@ func TestSubmitRedoTemplateFromImageScopedInUseAndFullRebuild(t *testing.T) {
 	setupRedoCluster := func(t *testing.T, patches *gomonkey.Patches, nodes []*node.Node, listFn func(*types.ListCubeSandboxReq) *types.ListCubeSandboxRes) *[]string {
 		t.Helper()
 		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return nodes })
-		patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList { return nodes })
 		var mu sync.Mutex
 		var seenHostIDs []string
 		origList := listRedoTemplateSandboxes
@@ -2404,8 +2419,8 @@ func TestPrepareRedoTemplateReplicasScopedInUse(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB}
 	})
 
 	cleanupCalls := 0
@@ -2484,8 +2499,8 @@ func TestRunRedoTemplateImageJobBuildingExt4ChecksClusterWideInUseBeforeDestruct
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB}
 	})
 
 	var lastUpdate map[string]any
@@ -2579,8 +2594,8 @@ func TestTemplateInUseSeamsKeepDeleteFailOpenAndRedoFailClosed(t *testing.T) {
 	nodeA := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA}
 	})
 
 	origDeleteList := listTemplateSandboxes
@@ -2620,8 +2635,8 @@ func TestIsTemplateInUseOnNodesQueriesPeersInParallel(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList(nodes)
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return nodes
 	})
 
 	origRedoList := listRedoTemplateSandboxes
@@ -2677,8 +2692,8 @@ func TestRunRedoTemplateImageJobDistributingChecksInUseBeforeArtifactCleanup(t *
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB}
 	})
 
 	var lastUpdate map[string]any
@@ -2765,8 +2780,8 @@ func TestRedoInUseScopeCovers(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB, nodeC}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB, nodeC}
 	})
 
 	_, scopedA := newRedoInUseScope("tpl-scope", "cubebox", "xfs", false, []*node.Node{nodeA})
@@ -2803,8 +2818,8 @@ func TestListSandboxesForTemplateCheckFailsClosedOnCancelledContext(t *testing.T
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB}
 	})
 
 	origRedoList := listRedoTemplateSandboxes

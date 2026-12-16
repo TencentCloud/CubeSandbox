@@ -595,7 +595,7 @@
     },
     {
       "id": 13,
-      "title": "Memory current / exported finite limit",
+      "title": "Memory current / anon / file / exported finite limit",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
@@ -603,7 +603,7 @@
         "x": 0,
         "y": 40
       },
-      "description": "",
+      "description": "Current includes reclaimable host page cache. Use Anon for non-reclaimable memory; File is page cache (including shmem).",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -619,6 +619,22 @@
         },
         {
           "refId": "B",
+          "expr": "sum(cubesandbox_host_sandbox_memory_anon_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"})",
+          "legendFormat": "Anon",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(cubesandbox_host_sandbox_memory_file_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"})",
+          "legendFormat": "File (page cache)",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "D",
           "expr": "sum(cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"})",
           "legendFormat": "Finite limit",
           "range": true,
@@ -660,7 +676,7 @@
         "x": 12,
         "y": 40
       },
-      "description": "",
+      "description": "Anon excludes reclaimable host page cache; current includes page cache.",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -668,8 +684,16 @@
       "targets": [
         {
           "refId": "A",
+          "expr": "100 * sum((cubesandbox_host_sandbox_memory_anon_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"} and on (cluster,node,sandbox_id) (cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"} > 0))) / sum((cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"} > 0))",
+          "legendFormat": "Anon utilization",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
           "expr": "100 * sum((cubesandbox_host_sandbox_memory_current_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"} and on (cluster,node,sandbox_id) (cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"} > 0))) / sum((cubesandbox_host_sandbox_memory_limit_bytes{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"} > 0))",
-          "legendFormat": "Utilization",
+          "legendFormat": "Current utilization",
           "range": true,
           "instant": false,
           "format": "time_series"

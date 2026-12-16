@@ -25,6 +25,14 @@ import (
 	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 )
 
+func cubestorSharedImageVolumeName(artifactID string) string {
+	id := strings.TrimSpace(artifactID)
+	if id == "" {
+		return ""
+	}
+	return "img-" + id
+}
+
 func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplateFromImageReq, artifact *models.RootfsArtifact, imageCfg DockerImageConfig, downloadBaseURL string) (*types.CreateCubeSandboxReq, error) {
 	annotations := map[string]string{
 		constants.CubeAnnotationAppSnapshotTemplateID:      req.TemplateID,
@@ -92,6 +100,11 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 		constants.CubeAnnotationRootfsArtifactSizeBytes: strconv.FormatInt(artifact.Ext4SizeBytes, 10),
 		constants.CubeAnnotationWritableLayerSize:       req.WritableLayerSize,
 		constants.CubeAnnotationTemplateSpecFingerprint: artifact.TemplateSpecFingerprint,
+	}
+	if constants.IsCubestorBackend(req.Backend) {
+		if volName := cubestorSharedImageVolumeName(artifact.ArtifactID); volName != "" {
+			imageAnnotations[constants.CubeAnnotationRootfsImageVolume] = volName
+		}
 	}
 	command := imageCfg.Entrypoint
 	args := imageCfg.Cmd

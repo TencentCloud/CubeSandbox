@@ -112,6 +112,7 @@ enum StoredBackend {
 enum ConfiguredFrontend {
     Nbd,
     Nvme { listen: String },
+    Ublk { listen: String },
 }
 
 struct ToolConfig {
@@ -136,12 +137,14 @@ static CLI_FRONTEND: OnceLock<String> = OnceLock::new();
 enum FrontendKind {
     Nbd,
     Nvme,
+    Ublk,
 }
 
 fn parse_frontend_kind(value: &str) -> FrontendKind {
     match value {
         "nbd" => FrontendKind::Nbd,
         "nvme" => FrontendKind::Nvme,
+        "ublk" => FrontendKind::Ublk,
         other => die(format!("unknown frontend '{other}'")),
     }
 }
@@ -154,6 +157,7 @@ fn resolve_frontend() -> FrontendKind {
         return match &cfg.frontend {
             ConfiguredFrontend::Nbd => FrontendKind::Nbd,
             ConfiguredFrontend::Nvme { .. } => FrontendKind::Nvme,
+            ConfiguredFrontend::Ublk { .. } => FrontendKind::Ublk,
         };
     }
     match env::var("CUBESTOR_FRONTEND") {
@@ -163,7 +167,7 @@ fn resolve_frontend() -> FrontendKind {
 }
 
 fn include_nbd_kernel_devices(listen: Option<&str>) -> bool {
-    listen.is_some() || resolve_frontend() != FrontendKind::Nvme || default_socket().is_some()
+    listen.is_some() || resolve_frontend() == FrontendKind::Nbd || default_socket().is_some()
 }
 
 fn default_nvme_listen() -> Option<String> {
@@ -175,6 +179,22 @@ fn default_nvme_listen() -> Option<String> {
         }
     }
     match (env::var("nvme_addr"), env::var("nvme_port")) {
+        (Ok(addr), Ok(port)) if !addr.is_empty() && !port.is_empty() => {
+            Some(format!("{addr}:{port}"))
+        }
+        _ => None,
+    }
+}
+
+fn default_ublk_listen() -> Option<String> {
+    if let Some(cfg) = tool_config() {
+        if let ConfiguredFrontend::Ublk { listen } = &cfg.frontend {
+            if !listen.is_empty() {
+                return Some(listen.clone());
+            }
+        }
+    }
+    match (env::var("ublk_addr"), env::var("ublk_port")) {
         (Ok(addr), Ok(port)) if !addr.is_empty() && !port.is_empty() => {
             Some(format!("{addr}:{port}"))
         }
@@ -497,10 +517,11 @@ fn parse_priority(raw: &str) -> u32 {
 fn parse_volume_type(raw: &str) -> u32 {
     match raw.to_ascii_lowercase().as_str() {
         "temporary" => 0,
-        "snapshot" => 1,
-        "checkpoint" => 2,
-        "template" => 3,
-        _ => die("--type must be temporary, snapshot, checkpoint, or template"),
+        "snapshot" => 10,
+        "checkpoint" => 20,
+        "template" => 30,
+        "image" => 40,
+        _ => die("--type must be temporary, snapshot, checkpoint, template, or image"),
     }
 }
 
@@ -834,8 +855,47 @@ fn nvme_export_mapped(name: &str, listen: Option<&str>) -> bool {
     false
 }
 
+fn ublk_binding_matches_kernel(binding: &cubestor::frontend::ublk::UblkBinding) -> bool {
+    if !Path::new(&format!("/sys/block/ublkb{}", binding.dev_id)).exists() {
+        return false;
+    }
+    if binding.sysfs_ino != 0 {
+        return cubestor::frontend::ublk::ublk_block_sysfs_ino(binding.dev_id)
+            == Some(binding.sysfs_ino);
+    }
+    true
+}
+
+fn ublk_export_mapped(name: &str) -> bool {
+    let listen_filter = default_ublk_listen();
+    if let Some(ref listen) = listen_filter {
+        if let Ok(Some(_)) = cubestor::frontend::ublk::rpc_lookup(listen, name) {
+            return true;
+        }
+    }
+    for binding in
+        cubestor::frontend::ublk::list_bindings(Path::new(cubestor::frontend::ublk::BIND_DIR))
+    {
+        if binding.export != name {
+            continue;
+        }
+        if let Some(ref listen) = listen_filter {
+            if !recorded_endpoint_matches(&binding.listen, listen) {
+                continue;
+            }
+        }
+        if ublk_binding_matches_kernel(&binding) {
+            return true;
+        }
+    }
+    false
+}
+
 fn export_name_mapped(name: &str, dirs: &[&str]) -> bool {
     if nvme_export_mapped(name, default_nvme_listen().as_deref()) {
+        return true;
+    }
+    if ublk_export_mapped(name) {
         return true;
     }
     let owner = default_socket();
@@ -1241,6 +1301,13 @@ fn resize_overlay_image(
     name: &str,
     new_size: u64,
 ) -> Result<(), String> {
+    let mut mapped_dirs = vec![local_dir];
+    if let SharedEnd::Directory(dir) = shared {
+        mapped_dirs.push(dir.as_str());
+    }
+    if export_name_mapped(name, &mapped_dirs) {
+        return Err(format!("{name} is mapped to a device"));
+    }
     let local_path = Path::new(local_dir).join(name);
     let local_fd = open_path(&local_path, libc::O_RDWR | libc::O_CLOEXEC, 0)
         .map_err(|e| format!("open local {name}: {e}"))?;
@@ -1381,6 +1448,7 @@ fn cmd_resize(args: &[String]) {
     let (Some(name), Some(size)) = (name, size) else {
         die("resize needs --name and --size");
     };
+    check_valid_name(name);
     let bytes = parse_size(size).unwrap_or_else(|e| die(e.message));
     let shared = resolve_shared(shared_dir);
     let Some(shared) = shared else {
@@ -4005,6 +4073,13 @@ fn delta_count_sink(shared: &dyn SharedSink, info: &CubestorHeader) -> u32 {
 /// the local file, but `sync` skips it because the shared layer already owns the
 /// baseline. `ABSENT` and `ZERO` entries are not blocks and keep their meaning.
 fn mark_shared_one(path: &str) -> (u32, u32) {
+    let p = Path::new(path);
+    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+        let dirs: Vec<&str> = p.parent().and_then(|d| d.to_str()).into_iter().collect();
+        if export_name_mapped(name, &dirs) {
+            die(format!("{name} is mapped to a device"));
+        }
+    }
     let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)
         .unwrap_or_else(|e| die_io(format!("open {path}"), e));
     lock_nb_or_die(fd.as_raw_fd(), path);
@@ -4985,7 +5060,11 @@ fn cmd_check(args: &[String]) {
         die("check needs --local-dir, --shared-dir, and --name");
     };
     if fix {
-        if let Some(name) = name {
+        let check_name = name.or_else(|| match &selected {
+            Selected::Image { path, .. } => path.file_name().and_then(|n| n.to_str()),
+            Selected::Overlay { .. } => None,
+        });
+        if let Some(name) = check_name {
             let dirs = match &selected {
                 Selected::Image { path, .. } => path
                     .parent()
@@ -6773,6 +6852,7 @@ fn is_nvme_namespace(name: &str) -> bool {
 enum KernelDevice {
     Nbd,
     Nvme,
+    Ublk,
 }
 
 fn kernel_device_kind(dev: &str) -> Option<KernelDevice> {
@@ -6781,6 +6861,8 @@ fn kernel_device_kind(dev: &str) -> Option<KernelDevice> {
         Some(KernelDevice::Nbd)
     } else if is_nvme_namespace(name) {
         Some(KernelDevice::Nvme)
+    } else if cubestor::frontend::ublk::is_ublk_disk(name) {
+        Some(KernelDevice::Ublk)
     } else {
         None
     }
@@ -7297,6 +7379,19 @@ fn cmd_nvme_attach(args: &[String]) {
     if readonly {
         set_block_readonly(&ns.device);
     }
+    let daemon_pid = find_registered_server(&listen)
+        .map(|(pid, _)| pid as u32)
+        .unwrap_or(0);
+    let control = default_control().unwrap_or("");
+    let _ = cubestor::bindings::record_device(
+        Path::new(cubestor::bindings::BINDINGS_DIR),
+        Path::new(&ns.device),
+        "nvme",
+        name,
+        &listen,
+        control,
+        daemon_pid,
+    );
     println!("name {name}");
     println!("device {}", ns.device);
     println!("size {}", ns.size);
@@ -7323,20 +7418,559 @@ fn cmd_nvme_devices(args: &[String]) {
     }
 }
 
+struct UnifiedBindingSnap {
+    major: u32,
+    minor: u32,
+    ino: u64,
+    gen: Option<u64>,
+}
+
 fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&str>) {
+    let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
     let mut seen = std::collections::HashSet::with_capacity(selected.len());
-    let mut unique: Vec<&NvmeNamespace> = Vec::with_capacity(selected.len());
+    let mut unique: Vec<(&NvmeNamespace, Option<UnifiedBindingSnap>)> =
+        Vec::with_capacity(selected.len());
     for &ns in selected {
         if seen.insert(ns.controller.as_str()) {
+            let snap = cubestor::bindings::device_major_minor(Path::new(&ns.device))
+                .ok()
+                .map(|(major, minor)| {
+                    let ino = cubestor::bindings::sysfs_block_ino(major, minor).unwrap_or(0);
+                    let gen = cubestor::bindings::read_binding(bindings_dir, major, minor)
+                        .filter(|b| b.frontend == "nvme" && (ino == 0 || b.sysfs_ino == ino))
+                        .map(|b| b.gen);
+                    UnifiedBindingSnap {
+                        major,
+                        minor,
+                        ino,
+                        gen,
+                    }
+                });
             nvme_delete_controller(&ns.controller);
-            unique.push(ns);
+            unique.push((ns, snap));
         }
     }
-    for ns in unique {
+    for (ns, snap) in unique {
         wait_nvme_gone(&ns.controller, &ns.nqn, &ns.device);
+        if let Some(s) = snap {
+            if s.ino != 0 || s.gen.is_some() {
+                cubestor::bindings::remove_if_matches(bindings_dir, s.major, s.minor, s.ino, s.gen);
+            }
+        } else {
+            let dev_name = device_base(&ns.device);
+            for b in cubestor::bindings::list_bindings(bindings_dir) {
+                if b.frontend == "nvme"
+                    && b.dev == dev_name
+                    && b.export == ns.name
+                    && !cubestor::bindings::verify_binding(&b)
+                {
+                    cubestor::bindings::remove_if_matches(
+                        bindings_dir,
+                        b.major,
+                        b.minor,
+                        b.sysfs_ino,
+                        Some(b.gen),
+                    );
+                }
+            }
+        }
         fence_volume(local_dir, &ns.name);
         say!("detached {}", ns.device);
     }
+}
+
+fn ublk_listen_addr(given: Option<&str>) -> String {
+    let owned = match given {
+        Some(value) => value.to_string(),
+        None => default_ublk_listen()
+            .unwrap_or_else(|| cubestor::frontend::ublk::DEFAULT_UBLK_LISTEN.to_string()),
+    };
+    match cubestor::control::parse_endpoint(&owned) {
+        Ok(cubestor::control::ListenAddr::Tcp(addr)) => addr.to_string(),
+        Ok(cubestor::control::ListenAddr::Unix(_)) => die(format!(
+            "ublk listen '{owned}' must be a tcp loopback address"
+        )),
+        Err(err) => die(err),
+    }
+}
+
+fn parse_ublk_u16_opt(flag: &str, raw: &str, min: u16, max: u16) -> u16 {
+    let value: u16 = raw
+        .parse()
+        .unwrap_or_else(|_| die(format!("invalid {flag} '{raw}'")));
+    if value < min || value > max {
+        die(format!("{flag} must be in {min}..={max}"));
+    }
+    value
+}
+
+fn cmd_ublk_attach(args: &[String]) {
+    let mut listen = None;
+    let mut name = None;
+    let mut device: Option<&str> = None;
+    let mut readonly = false;
+    let mut io_queues = None;
+    let mut queue_depth = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" => listen = Some(need(args, &mut i)),
+            "--name" => name = Some(need(args, &mut i)),
+            "--device" => device = Some(need(args, &mut i)),
+            "--readonly" => readonly = true,
+            "--io-queues" | "--nr-io-queues" => io_queues = Some(need(args, &mut i)),
+            "--queue-depth" => queue_depth = Some(need(args, &mut i)),
+            "--unix" | "--timeout" | "--blocksize" => {
+                die(format!("{} is an nbd attach option", args[i]))
+            }
+            "--reconnect-delay" | "--ctrl-loss-tmo" | "--keep-alive-tmo" => {
+                die(format!("{} is an nvme attach option", args[i]))
+            }
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let Some(name) = name.filter(|value| !value.is_empty()) else {
+        die("attach needs --name");
+    };
+    let listen = ublk_listen_addr(listen);
+    let dev_id = device.map(|dev| {
+        cubestor::frontend::ublk::parse_ublk_dev_id(dev)
+            .unwrap_or_else(|| die(format!("device must be /dev/ublkbN, not '{dev}'")))
+    });
+    if let Some(local) = default_local() {
+        match resolve_shared(None) {
+            Some(SharedEnd::Directory(shared)) => materialize_local(local, &shared, name),
+            Some(SharedEnd::Store(store, label)) => {
+                prepare_store_export(local, store.as_ref(), &label, name);
+            }
+            None => {}
+        }
+    }
+    let req = cubestor::frontend::ublk::AttachRequest {
+        export: name,
+        dev_id,
+        readonly,
+        io_queues: io_queues.map(|v| parse_ublk_u16_opt("--io-queues", v, 1, 1024)),
+        queue_depth: queue_depth.map(|v| parse_ublk_u16_opt("--queue-depth", v, 1, 1024)),
+    };
+    let reply = cubestor::frontend::ublk::rpc_attach(&listen, &req)
+        .unwrap_or_else(|err| die(format!("ublk attach {name}: {err}")));
+    println!("name {}", reply.name);
+    println!("device {}", reply.device);
+    println!("size {}", reply.size);
+    println!("blocksize {}", reply.blocksize);
+    println!("pid {}", reply.pid);
+    println!("readonly {}", if reply.readonly { "yes" } else { "no" });
+}
+
+fn list_ublk_devices_for(listen: Option<&str>) -> Vec<(u32, u64, String)> {
+    let target = listen.map(str::to_string).or_else(default_ublk_listen);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(ref endpoint) = target {
+        if let Ok(items) = cubestor::frontend::ublk::rpc_list(endpoint) {
+            for d in items {
+                seen.insert(d.dev_id);
+                out.push((d.dev_id, d.size, d.name));
+            }
+        }
+    }
+    for binding in
+        cubestor::frontend::ublk::list_bindings(Path::new(cubestor::frontend::ublk::BIND_DIR))
+    {
+        if seen.contains(&binding.dev_id) {
+            continue;
+        }
+        if let Some(ref endpoint) = target {
+            if !endpoints_match(&binding.listen, endpoint) {
+                continue;
+            }
+        }
+        if ublk_binding_matches_kernel(&binding) {
+            seen.insert(binding.dev_id);
+            out.push((binding.dev_id, binding.size, binding.export));
+        }
+    }
+    out
+}
+
+fn cmd_ublk_devices(args: &[String]) {
+    if !args.is_empty() {
+        die("devices takes no options");
+    }
+    let plugin = default_plugin().unwrap_or("cubestor");
+    for (dev_id, size, name) in list_ublk_devices_for(None) {
+        println!("ublkb{dev_id} size {size} plugin {plugin} name {name}");
+    }
+}
+
+fn ini_frontend_type(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut section = "common".to_string();
+    let mut frontend_type = None;
+    for raw in text.lines() {
+        let mut quote = false;
+        let mut end = raw.len();
+        for (i, c) in raw.char_indices() {
+            if c == '"' {
+                quote = !quote;
+            } else if c == '#' && !quote {
+                end = i;
+                break;
+            }
+        }
+        let line = raw[..end].trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        if section != "frontend" {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim().replace('_', "-").eq_ignore_ascii_case("type") {
+            let v = v.trim();
+            let unquoted = if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+                &v[1..v.len() - 1]
+            } else {
+                v
+            };
+            frontend_type = Some(unquoted.to_ascii_lowercase());
+        }
+    }
+    frontend_type
+}
+
+fn daemon_argv_is_ublk(pid: i32, argv: &[String]) -> bool {
+    let mut cli_frontend: Option<String> = None;
+    let mut config_path: Option<String> = None;
+    let mut i = 1;
+    while i < argv.len() {
+        let arg = &argv[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--frontend" {
+            if let Some(val) = argv.get(i + 1) {
+                cli_frontend = Some(val.to_ascii_lowercase());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--frontend=") {
+            cli_frontend = Some(val.to_ascii_lowercase());
+        } else if arg == "--config" || arg == "-c" {
+            if let Some(val) = argv.get(i + 1) {
+                config_path = Some(val.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--config=") {
+            config_path = Some(val.to_string());
+        }
+        i += 1;
+    }
+    if let Some(fe) = cli_frontend {
+        return fe == "ublk";
+    }
+    if let Some(cfg) = config_path {
+        let p = Path::new(&cfg);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            PathBuf::from(format!("/proc/{pid}/cwd")).join(p)
+        };
+        return ini_frontend_type(&resolved).as_deref() == Some("ublk");
+    }
+    false
+}
+
+fn should_handle_ublk_listen(listen: Option<&str>) -> bool {
+    if resolve_frontend() == FrontendKind::Ublk || listen.is_none() {
+        return true;
+    }
+    let endpoint = listen.unwrap();
+    if cubestor::frontend::ublk::list_bindings(Path::new(cubestor::frontend::ublk::BIND_DIR))
+        .iter()
+        .any(|b| endpoints_match(&b.listen, endpoint))
+    {
+        return true;
+    }
+    if cubestor::bindings::list_bindings(Path::new(cubestor::bindings::BINDINGS_DIR))
+        .iter()
+        .any(|b| b.frontend == "ublk" && endpoints_match(&b.instance, endpoint))
+    {
+        return true;
+    }
+    find_registered_server(endpoint).is_some_and(|(pid, argv)| daemon_argv_is_ublk(pid, &argv))
+}
+
+fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, light: bool) {
+    let dev_id = cubestor::frontend::ublk::parse_ublk_dev_id(dev)
+        .unwrap_or_else(|| die(format!("device must be /dev/ublkbN, not '{dev}'")));
+    let bind_dir = Path::new(cubestor::frontend::ublk::BIND_DIR);
+    let binding = cubestor::frontend::ublk::read_binding(bind_dir, dev_id);
+    let endpoint = listen
+        .map(str::to_string)
+        .or_else(|| binding.as_ref().map(|b| b.listen.clone()))
+        .or_else(default_ublk_listen)
+        .unwrap_or_else(|| cubestor::frontend::ublk::DEFAULT_UBLK_LISTEN.to_string());
+    let path = format!("/dev/ublkb{dev_id}");
+
+    // Only flush and send RPC detach if the live daemon actually owns `dev_id`.
+    // Calling `fsync` on a QUIESCED orphan while the daemon is live (e.g. after
+    // recovery failed for that single volume) would block indefinitely in D state.
+    let (daemon_live, owned_by_daemon) =
+        match cubestor::frontend::ublk::rpc_lookup_dev(&endpoint, dev_id) {
+            Ok(Some(_)) => (true, true),
+            Ok(None) => (true, false),
+            Err(ref e) if e.contains("unknown command") => {
+                // Backwards-compatibility fallback when talking to an older cubestord.
+                match cubestor::frontend::ublk::rpc_list(&endpoint) {
+                    Ok(items) => (true, items.iter().any(|item| item.dev_id == dev_id)),
+                    Err(_) => (false, false),
+                }
+            }
+            Err(_) => (false, false),
+        };
+    if owned_by_daemon {
+        let mut flush_err: Option<io::Error> = None;
+        if Path::new(&path).exists() {
+            if let Err(err) = flush_device_try(&path, light) {
+                flush_err = Some(err);
+            }
+        }
+        match cubestor::frontend::ublk::rpc_detach_dev(&endpoint, dev_id) {
+            Ok(items) => {
+                for item in items {
+                    fence_volume(local_dir, &item.name);
+                    say!("detached {}", item.device);
+                }
+                if let Some(err) = flush_err {
+                    die_io(format!("detach {path}"), err);
+                }
+                return;
+            }
+            Err(err) => die(format!("detach {path}: {err}")),
+        }
+    }
+
+    // Offline / orphan escape hatch when `cubestord` is not running or does not
+    // manage `dev_id`: verify ownership and kernel state before force-stopping
+    // so we never destroy a live or non-cubestor ublk device without flushing.
+    let Some(b) = binding else {
+        if daemon_live {
+            die(format!(
+                "detach {path}: ublkb{dev_id} is not attached on daemon {endpoint} and no cubestor ublk binding exists"
+            ));
+        }
+        die(format!(
+            "detach {path}: daemon at {endpoint} is unreachable and no cubestor ublk binding exists for ublkb{dev_id}"
+        ));
+    };
+    let live_ino = cubestor::frontend::ublk::ublk_block_sysfs_ino(dev_id).unwrap_or(0);
+    if b.sysfs_ino != 0 && live_ino != 0 && live_ino != b.sysfs_ino {
+        cubestor::frontend::ublk::remove_binding_if_matches(bind_dir, dev_id, b.sysfs_ino);
+        die(format!(
+            "detach {path}: kernel device identity does not match cubestor binding (stale ublkb{dev_id})"
+        ));
+    }
+    let unified_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
+    let dev_info = match cubestor::frontend::ublk::probe_kernel_device(dev_id) {
+        Ok(Some(info)) => info,
+        Ok(None) => {
+            cubestor::frontend::ublk::remove_binding_if_matches(bind_dir, dev_id, b.sysfs_ino);
+            for ub in cubestor::bindings::list_bindings(unified_dir) {
+                if ub.frontend == "ublk"
+                    && ub.dev == format!("ublkb{dev_id}")
+                    && endpoints_match(&ub.instance, &b.listen)
+                    && !cubestor::bindings::verify_binding(&ub)
+                {
+                    cubestor::bindings::remove_if_matches(
+                        unified_dir,
+                        ub.major,
+                        ub.minor,
+                        ub.sysfs_ino,
+                        Some(ub.gen),
+                    );
+                }
+            }
+            say!("detached {path}");
+            return;
+        }
+        Err(err) => die_io(format!("detach {path}"), err),
+    };
+    if dev_info.state == cubestor::frontend::ublk::uapi::UBLK_S_DEV_LIVE
+        && dev_info.ublksrv_pid > 0
+        && Path::new(&format!("/proc/{}", dev_info.ublksrv_pid)).exists()
+    {
+        die(format!(
+            "detach {path}: device is still LIVE under pid {} and not managed by control endpoint {endpoint}; pass the owning daemon's --listen address",
+            dev_info.ublksrv_pid
+        ));
+    }
+
+    let ino = if b.sysfs_ino != 0 {
+        b.sysfs_ino
+    } else {
+        live_ino
+    };
+    let unified_snap = cubestor::bindings::device_major_minor(Path::new(&path))
+        .ok()
+        .map(|(major, minor)| {
+            let gen = cubestor::bindings::read_binding(unified_dir, major, minor)
+                .filter(|ub| ub.frontend == "ublk" && (ino == 0 || ub.sysfs_ino == ino))
+                .map(|ub| ub.gen);
+            (major, minor, gen)
+        });
+    if let Err(err) = cubestor::frontend::ublk::force_detach_kernel_device(dev_id) {
+        die_io(format!("detach {path}"), err);
+    }
+    cubestor::frontend::ublk::remove_binding_if_matches(bind_dir, dev_id, ino);
+    if let Some((major, minor, gen)) = unified_snap {
+        if ino != 0 || gen.is_some() {
+            cubestor::bindings::remove_if_matches(unified_dir, major, minor, ino, gen);
+        }
+    } else {
+        for ub in cubestor::bindings::list_bindings(unified_dir) {
+            if ub.frontend == "ublk"
+                && ub.dev == format!("ublkb{dev_id}")
+                && endpoints_match(&ub.instance, &b.listen)
+                && !cubestor::bindings::verify_binding(&ub)
+            {
+                cubestor::bindings::remove_if_matches(
+                    unified_dir,
+                    ub.major,
+                    ub.minor,
+                    ub.sysfs_ino,
+                    Some(ub.gen),
+                );
+            }
+        }
+    }
+    fence_volume(local_dir, &b.export);
+    say!("detached {path}");
+}
+
+fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
+    let target = listen.map(str::to_string).or_else(default_ublk_listen);
+    let mut flush_err: Option<(String, io::Error)> = None;
+    let mut detached_ids = std::collections::HashSet::new();
+    if let Some(ref endpoint) = target {
+        if let Ok(items) = cubestor::frontend::ublk::rpc_list(endpoint) {
+            if !items.is_empty() {
+                for item in &items {
+                    let path = format!("/dev/ublkb{}", item.dev_id);
+                    if Path::new(&path).exists() {
+                        if let Err(err) = flush_device_try(&path, light) {
+                            if flush_err.is_none() {
+                                flush_err = Some((path, err));
+                            }
+                        }
+                    }
+                }
+                match cubestor::frontend::ublk::rpc_detach_all(endpoint) {
+                    Ok(detached) => {
+                        for item in detached {
+                            detached_ids.insert(item.dev_id);
+                            fence_volume(local_dir, &item.name);
+                            say!("detached {}", item.device);
+                        }
+                    }
+                    Err(err) => die(format!("detach ublk all: {err}")),
+                }
+            }
+        }
+    }
+    let bind_dir = Path::new(cubestor::frontend::ublk::BIND_DIR);
+    for binding in cubestor::frontend::ublk::list_bindings(bind_dir) {
+        if let Some(ref endpoint) = target {
+            if !endpoints_match(&binding.listen, endpoint) {
+                continue;
+            }
+        }
+        if detached_ids.contains(&binding.dev_id) {
+            continue;
+        }
+        if !ublk_binding_matches_kernel(&binding) {
+            cubestor::frontend::ublk::remove_binding_if_matches(
+                bind_dir,
+                binding.dev_id,
+                binding.sysfs_ino,
+            );
+            continue;
+        }
+        detach_ublk_dev(
+            &format!("/dev/ublkb{}", binding.dev_id),
+            Some(&binding.listen),
+            local_dir,
+            light,
+        );
+    }
+    if let Some((path, err)) = flush_err {
+        die_io(format!("detach {path}"), err);
+    }
+}
+
+fn detach_ublk_by_name(
+    want: &str,
+    listen: Option<&str>,
+    local_dir: Option<&str>,
+    light: bool,
+) -> bool {
+    let target = listen.map(str::to_string).or_else(default_ublk_listen);
+    if let Some(ref endpoint) = target {
+        if let Ok(Some(dev_id)) = cubestor::frontend::ublk::rpc_lookup(endpoint, want) {
+            let path = format!("/dev/ublkb{dev_id}");
+            let mut flush_err: Option<io::Error> = None;
+            if Path::new(&path).exists() {
+                if let Err(err) = flush_device_try(&path, light) {
+                    flush_err = Some(err);
+                }
+            }
+            match cubestor::frontend::ublk::rpc_detach_name(endpoint, want) {
+                Ok(items) => {
+                    for item in items {
+                        fence_volume(local_dir, &item.name);
+                        say!("detached {}", item.device);
+                    }
+                    if let Some(err) = flush_err {
+                        die_io(format!("detach {path}"), err);
+                    }
+                    return true;
+                }
+                Err(err) => die(format!("detach {want}: {err}")),
+            }
+        }
+    }
+    let bind_dir = Path::new(cubestor::frontend::ublk::BIND_DIR);
+    let mut matched = false;
+    for binding in cubestor::frontend::ublk::list_bindings(bind_dir) {
+        if binding.export != want {
+            continue;
+        }
+        if let Some(ref endpoint) = target {
+            if !endpoints_match(&binding.listen, endpoint) {
+                continue;
+            }
+        }
+        if !ublk_binding_matches_kernel(&binding) {
+            continue;
+        }
+        detach_ublk_dev(
+            &format!("/dev/ublkb{}", binding.dev_id),
+            Some(&binding.listen),
+            local_dir,
+            light,
+        );
+        matched = true;
+    }
+    matched
 }
 
 fn cmd_attach(args: &[String]) {
@@ -7417,6 +8051,16 @@ fn cmd_attach(args: &[String]) {
     }
     let binding = attach_binding(listen, export);
     write_binding(&nbd_name, &binding);
+    let control = default_control().unwrap_or("");
+    let _ = cubestor::bindings::record_device(
+        Path::new(cubestor::bindings::BINDINGS_DIR),
+        Path::new(&path),
+        "nbd",
+        export,
+        listen,
+        control,
+        binding.pid,
+    );
     if readonly {
         let fd = open_path(Path::new(&path), libc::O_RDWR | libc::O_CLOEXEC, 0)
             .unwrap_or_else(|err| die_io(format!("open {path}"), err));
@@ -7511,7 +8155,9 @@ fn config_info(path: &str) -> Option<(String, String, String)> {
     let (cfg, _) = cubestor::config::load(&argv).ok()?;
     let socket = match cfg.frontend {
         cubestor::config::FrontendConfig::Nbd(nbd) => nbd_config_endpoint(&nbd),
-        cubestor::config::FrontendConfig::Nvme(_) => String::new(),
+        cubestor::config::FrontendConfig::Nvme(_) | cubestor::config::FrontendConfig::Ublk(_) => {
+            String::new()
+        }
     };
     let (plugin, data_dir) = match cfg.backend {
         cubestor::config::BackendConfig::Overlay { local_dir, .. } => (
@@ -8291,6 +8937,15 @@ fn detach_path(path: &str, hints: &DetachHints<'_>) {
         }
     }
 
+    let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
+    let unified_snap = cubestor::bindings::device_major_minor(Path::new(path))
+        .ok()
+        .and_then(|(major, minor)| {
+            cubestor::bindings::read_binding(bindings_dir, major, minor)
+                .filter(|b| b.frontend == "nbd")
+                .map(|b| (major, minor, b.sysfs_ino, b.gen))
+        });
+
     match nbd_netlink_disconnect(nbd_index(nbd)) {
         Ok(()) => {}
         Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENODEV)) => {}
@@ -8303,6 +8958,9 @@ fn detach_path(path: &str, hints: &DetachHints<'_>) {
         );
     }
     remove_binding(nbd);
+    if let Some((major, minor, ino, gen)) = unified_snap {
+        cubestor::bindings::remove_if_matches(bindings_dir, major, minor, ino, Some(gen));
+    }
 
     let mut fence_err: Option<io::Error> = None;
     if let Some(ref ffd) = fence.fd {
@@ -8377,7 +9035,10 @@ fn cmd_detach(args: &[String]) {
             let selected: Vec<&NvmeNamespace> = namespaces.iter().collect();
             disconnect_nvme_namespaces(&selected, local_dir);
         }
-        if include_nbd_kernel_devices(unix) {
+        if should_handle_ublk_listen(unix) {
+            detach_ublk_all(unix, local_dir, light);
+        }
+        if include_nbd_kernel_devices(unix) && resolve_frontend() != FrontendKind::Ublk {
             let owner = match hints.unix {
                 Some(unix) => Some(unix),
                 None => default_socket(),
@@ -8400,19 +9061,21 @@ fn cmd_detach(args: &[String]) {
     if !devices.is_empty() {
         let mut nbd_devs = Vec::new();
         let mut nvme_devs = Vec::new();
+        let mut ublk_devs = Vec::new();
         for dev in devices {
             match kernel_device_kind(dev) {
                 Some(KernelDevice::Nbd) => nbd_devs.push(dev),
                 Some(KernelDevice::Nvme) => nvme_devs.push(dev),
+                Some(KernelDevice::Ublk) => ublk_devs.push(dev),
                 None => die(format!(
-                    "detach device must be /dev/nbdN or /dev/nvmeXnY, not '{dev}'"
+                    "detach device must be /dev/nbdN, /dev/nvmeXnY, or /dev/ublkbN, not '{dev}'"
                 )),
             }
         }
         if unix.is_some() && !nvme_devs.is_empty() {
-            die("--listen is an nbd detach option");
+            die("--listen is not an nvme detach option");
         }
-        if export.is_some() && !nvme_devs.is_empty() {
+        if export.is_some() && (!nvme_devs.is_empty() || !ublk_devs.is_empty()) {
             die("--export is an nbd detach option");
         }
         if !nvme_devs.is_empty() {
@@ -8447,6 +9110,9 @@ fn cmd_detach(args: &[String]) {
                 disconnect_nvme_namespaces(&selected, local_dir);
             }
         }
+        for dev in ublk_devs {
+            detach_ublk_dev(dev, unix, local_dir, light);
+        }
         for dev in nbd_devs {
             detach_path(&normalize_device_path(dev), &hints);
         }
@@ -8455,7 +9121,7 @@ fn cmd_detach(args: &[String]) {
 
     let want = name.unwrap();
     let mut paths = Vec::new();
-    if include_nbd_kernel_devices(unix) {
+    if include_nbd_kernel_devices(unix) && resolve_frontend() != FrontendKind::Ublk {
         let owner = match hints.unix {
             Some(unix) => Some(unix),
             None => default_socket(),
@@ -8479,7 +9145,12 @@ fn cmd_detach(args: &[String]) {
     } else {
         Vec::new()
     };
-    if paths.is_empty() && selected.is_empty() {
+    let ublk_detached = if should_handle_ublk_listen(unix) {
+        detach_ublk_by_name(want, unix, local_dir, light)
+    } else {
+        false
+    };
+    if paths.is_empty() && selected.is_empty() && !ublk_detached {
         die(format!("no attached device for export '{want}'"));
     }
     disconnect_nvme_namespaces(&selected, local_dir);
@@ -8584,8 +9255,8 @@ With a local config this writes one image in --dir.
   --dir DIR             Shared directory, or the local-backend directory.
   --local-dir DIR       Overlay local directory.
   --priority N          Priority stored in the image. Default 0.
-  --type TYPE           temporary (0), snapshot (1), checkpoint (2), or
-                        template (3). Cannot be combined with --priority.
+  --type TYPE           temporary (0), snapshot (10), checkpoint (20),
+                        template (30), or image (40). Cannot be combined with --priority.
   --block-size BYTES    Power of two, at least 512. Default 4096.
   --journal-size BYTES  Overlay only. Reserves space and sets the journal flag.
   --verify              Store per-page CRC32C checksums (overlay and local).
@@ -8610,8 +9281,8 @@ also creates the local image.
   --dir DIR             Shared directory, or the local-backend directory.
   --local-dir DIR       Overlay local directory.
   --priority N          Priority stored in the image. Default 0.
-  --type TYPE           temporary (0), snapshot (1), checkpoint (2), or
-                        template (3). Cannot be combined with --priority.
+  --type TYPE           temporary (0), snapshot (10), checkpoint (20),
+                        template (30), or image (40). Cannot be combined with --priority.
   --block-size BYTES    Power of two, at least 512. Default 4096 for raw
                         sources, or the Cubestor source block size.
   --journal-size BYTES  Overlay only. Reserves space and sets the journal flag.
@@ -8631,8 +9302,8 @@ Names may be flags or the two trailing arguments.
   --local-dir DIR       Overlay local directory.
   --shared-dir DIR      Overlay shared directory.
   --priority N          Priority stored in the clone. Default 0.
-  --type TYPE           temporary (0), snapshot (1), checkpoint (2), or
-                        template (3). Cannot be combined with --priority.
+  --type TYPE           temporary (0), snapshot (10), checkpoint (20),
+                        template (30), or image (40). Cannot be combined with --priority.
   --follow true|false   Let the clone read unmodified pages from its parent.
 ";
 
@@ -8782,6 +9453,14 @@ NVMe:
   --ctrl-loss-tmo SEC
   --keep-alive-tmo SEC
   --io-queues N         --nr-io-queues is the same flag.
+
+ublk:
+  --name NAME           Export name.
+  --listen ADDR:PORT    Daemon ublk control address (default 127.0.0.1:10810).
+  --device PATH         /dev/ublkbN. Omitted lets the kernel pick a free device id.
+  --readonly            Attach read-only.
+  --io-queues N         Number of hardware queues (default 8).
+  --queue-depth N       Queue depth per hardware queue (default 16).
 ";
 
 const DETACH_HELP: &str = "\
@@ -8789,16 +9468,17 @@ Usage: cubestorcli detach {--all | --device PATH | --name NAME} [--light]
 
 Disconnect a kernel device and wait until the daemon releases it.
 A device path selects the handler: /dev/nbdN uses NBD, /dev/nvmeXnY uses
-NVMe. --name and --all cover both unless --listen pins an NBD daemon.
-NBD fsyncs the device before disconnect. --light writes dirty
+NVMe, and /dev/ublkbN uses ublk. --name and --all cover all active frontends
+unless --listen pins a specific daemon.
+NBD and ublk fsync the device before disconnect. --light writes dirty
 pages back with sync_file_range and does not call fsync. NVMe disconnect
 does not fsync; --light is accepted and changes nothing.
 
-  --all                 Detach matching NBD devices and cubestor NVMe namespaces.
-  --device PATH         One NBD or NVMe device. May be repeated.
+  --all                 Detach matching NBD, NVMe, and ublk devices.
+  --device PATH         One NBD, NVMe, or ublk device. May be repeated.
   --name NAME           Export or namespace name.
   --local-dir DIR       Hint used while finding the daemon.
-  --listen ADDR:PORT    NBD daemon address. Default is the listen address in --config.
+  --listen ADDR:PORT    Daemon address. Default is the listen address in --config.
   --export NAME         NBD only, with one --device.
   --light               Do not fsync the device before disconnect.
 ";
@@ -8948,7 +9628,11 @@ fn cmd_local_resize(args: &[String]) {
     let (Some(dir), Some(name), Some(size)) = (dir, name, size) else {
         die("local resize needs --dir, --name, and --size");
     };
+    check_valid_name(name);
     let bytes = parse_size(size).unwrap_or_else(|e| die(e.message));
+    if export_name_mapped(name, &[dir]) {
+        die(format!("{name} is mapped to a device"));
+    }
     cubestor::backend::local::resize(Path::new(dir), name, bytes)
         .unwrap_or_else(|e| die(e.message));
 }
@@ -9043,6 +9727,10 @@ fn cmd_local_delete(args: &[String]) {
     let (Some(dir), Some(name)) = (dir, name) else {
         die("local delete needs --dir and --name");
     };
+    check_valid_name(name);
+    if export_name_mapped(name, &[dir]) {
+        die(format!("{name} is mapped to a device"));
+    }
     cubestor::backend::local::delete(Path::new(dir), name).unwrap_or_else(|e| die(e.message));
 }
 
@@ -9503,6 +10191,7 @@ fn cmd_devices_unified(args: &[String]) {
         cmd_devices(&[]);
     }
     cmd_nvme_devices(&[]);
+    cmd_ublk_devices(&[]);
 }
 
 fn dispatch_unified(cmd: &str, args: &[String]) {
@@ -9510,13 +10199,14 @@ fn dispatch_unified(cmd: &str, args: &[String]) {
         "attach" => match resolve_frontend() {
             FrontendKind::Nbd => cmd_attach(args),
             FrontendKind::Nvme => cmd_nvme_attach(args),
+            FrontendKind::Ublk => cmd_ublk_attach(args),
         },
         "detach" => cmd_detach(args),
         "devices" => cmd_devices_unified(args),
         "flush" => {
             let protocol = args.iter().any(|arg| arg == "--listen");
-            if protocol && resolve_frontend() == FrontendKind::Nvme {
-                die("nvme flush uses --device; socket flush is only available with the nbd frontend");
+            if protocol && resolve_frontend() != FrontendKind::Nbd {
+                die("flush uses --device; socket flush is only available with the nbd frontend");
             }
             cmd_flush(args);
         }
@@ -9571,7 +10261,7 @@ fn main() {
         } else if arg == "--frontend" {
             let value = match args.next() {
                 Some(value) if !value.is_empty() => value,
-                _ => die("--frontend requires nbd or nvme"),
+                _ => die("--frontend requires nbd, nvme, or ublk"),
             };
             if frontend_arg.is_some() {
                 die("--frontend was given twice");
@@ -9579,7 +10269,7 @@ fn main() {
             frontend_arg = Some(value);
         } else if let Some(value) = arg.strip_prefix("--frontend=") {
             if value.is_empty() {
-                die("--frontend requires nbd or nvme");
+                die("--frontend requires nbd, nvme, or ublk");
             }
             if frontend_arg.is_some() {
                 die("--frontend was given twice");
@@ -9616,6 +10306,12 @@ fn main() {
                 String::new(),
                 ConfiguredFrontend::Nvme {
                     listen: nvme.listen,
+                },
+            ),
+            cubestor::config::FrontendConfig::Ublk(ublk) => (
+                String::new(),
+                ConfiguredFrontend::Ublk {
+                    listen: ublk.listen.to_string(),
                 },
             ),
         };
@@ -10089,12 +10785,14 @@ end
     #[test]
     fn volume_types_map_to_priority_values() {
         assert_eq!(parse_volume_type("temporary"), 0);
-        assert_eq!(parse_volume_type("snapshot"), 1);
-        assert_eq!(parse_volume_type("checkpoint"), 2);
-        assert_eq!(parse_volume_type("template"), 3);
+        assert_eq!(parse_volume_type("snapshot"), 10);
+        assert_eq!(parse_volume_type("checkpoint"), 20);
+        assert_eq!(parse_volume_type("template"), 30);
+        assert_eq!(parse_volume_type("image"), 40);
         assert_eq!(resolve_volume_priority(None, None), 0);
         assert_eq!(resolve_volume_priority(Some(9), None), 9);
-        assert_eq!(resolve_volume_priority(None, Some("template")), 3);
+        assert_eq!(resolve_volume_priority(None, Some("template")), 30);
+        assert_eq!(resolve_volume_priority(None, Some("image")), 40);
     }
 
     #[test]

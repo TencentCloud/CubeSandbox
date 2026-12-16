@@ -108,8 +108,8 @@ func (s *service) BatchStatus(ctx context.Context, req *api.BatchStatusRequest) 
 func (s *service) statusOne(ctx context.Context, requestID, snapshotID, rawBackend string) *api.StatusResponse {
 	backend, err := normalizeStatusBackend(rawBackend)
 	if err != nil {
-		// Unknown backend is not an s3lvol export failure; leave State unset
-		// so Master keeps remote_status=inprogress.
+		// Unknown backend leaves State unset so Master keeps
+		// remote_status=inprogress.
 		return unsetStatus(requestID, snapshotID, strings.TrimSpace(rawBackend), err.Error())
 	}
 	rsp := &api.StatusResponse{
@@ -141,13 +141,6 @@ func (s *service) statusOne(ctx context.Context, requestID, snapshotID, rawBacke
 		rsp.Message = st.RemoteUUIDs.JSON()
 	}
 	rsp.RemoteReady = rsp.State == cow.RemoteStateReady
-	if st.RootfsDeletable != nil {
-		if *st.RootfsDeletable {
-			rsp.RootfsDeletable = "true"
-		} else {
-			rsp.RootfsDeletable = "false"
-		}
-	}
 	return rsp
 }
 
