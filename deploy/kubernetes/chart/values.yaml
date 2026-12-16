@@ -840,6 +840,41 @@ cubeNode:
   pvmGuestKernel:
     enabled: true
 
+  # Persistent overrides for cubelet dynamicconf (dynamicconf/conf.yaml).
+  # Each entry is a dot-separated path into the staged conf.yaml; the value
+  # must be a YAML scalar (string / number / bool). At Pod start the cubelet
+  # entrypoint anchors each path by indentation and rewrites only the leaf
+  # value line, so unrelated lines and comments are preserved. A path that
+  # does not exist in the staged file fails the Pod on purpose: a typo'd key
+  # must not degrade into another silently-reset knob. Values survive Pod
+  # recreation (helm upgrade, drain, eviction) because the entrypoint re-applies
+  # them after every staging, unlike manual host-side sed edits.
+  # Lists and maps are rejected at render time; list-valued keys already have
+  # dedicated knobs (e.g. cubeNode.dns.sandbox.*). Overrides are applied AFTER
+  # the entrypoint's endpoint injection, so an explicit meta_server_config.*
+  # override wins over the chart-generated endpoint.
+  #
+  # Quota keys (host.quota.*) are special: the entrypoint writes them at Pod
+  # start, but ops-agent runs in the same Pod and re-heals the quota domain it
+  # manages (Managed nodes) promptly at startup and every reconcile_interval,
+  # so the platform value overrides these baselines within seconds of Pod
+  # start. Tune managed quota via cubeOps.defaultPausedReleaseRatio /
+  # `cubeopscli node quota set` instead; non-quota keys persist exactly as
+  # described above.
+  # Values are written to conf.yaml as YAML scalars: bools and integers render
+  # bare, strings render JSON-quoted, EXCEPT numeric-looking strings ("0.5",
+  # ".5", "+0.5", "1e-3" — what `helm --set` delivers for floats, since helm
+  # does not type them) render bare so numeric quota keys unmarshal into
+  # cubelet's float64 fields. Leading-zero numerics ("010") are rejected at
+  # render time: YAML would resolve them as legacy octal.
+  # Example:
+  #   dynamicconf:
+  #     overrides:
+  #       host.quota.paused_resource_release_ratio: 0.5
+  #       host.quota.mem_limit: "2Gi"
+  dynamicconf:
+    overrides: {}
+
   network:
     # Auto-detect the primary Pod interface.
     autoDetectEthName: true
