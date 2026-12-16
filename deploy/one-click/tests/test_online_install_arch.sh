@@ -157,7 +157,23 @@ test_cn_mirror_legacy_backcompat() {
   [[ "${rc}" -ne 0 ]] || fail "select_cn_mirror_url(arm64) accepted a legacy latest.json pointing at amd64"
   grep -q "v0.9.0-amd64.tar.gz" <<<"${out}" || fail "error does not name the served bundle: ${out}"
   grep -q "arm64" <<<"${out}" || fail "error does not name the needed arch: ${out}"
-  echo "PASS: select_cn_mirror_url back-compat accepts amd64 legacy entry and rejects it on arm64"
+  echo "PASS: select_cn_mirror_url back-compat accepts a suffix-bearing amd64 legacy entry and rejects it on arm64"
+
+  # the historically documented legacy shape carries no arch suffix at all;
+  # it must keep installing on amd64 (pre-PR behavior) and be refused on arm64
+  json='{"url": "https://mirror/cube-sandbox-one-click-v0.9.0.tar.gz"}'
+
+  got="$(select_cn_mirror_url amd64 "${json}")" \
+    || fail "select_cn_mirror_url(amd64) rejected the suffix-free legacy latest.json shape"
+  [[ "${got}" == "https://mirror/cube-sandbox-one-click-v0.9.0.tar.gz" ]] \
+    || fail "select_cn_mirror_url(amd64) picked '${got}' from the suffix-free legacy shape"
+
+  out="$(select_cn_mirror_url arm64 "${json}" 2>&1)" && rc=0 || rc=$?
+  [[ "${rc}" -ne 0 ]] || fail "select_cn_mirror_url(arm64) accepted a suffix-free legacy latest.json"
+  grep -q "cube-sandbox-one-click-v0.9.0.tar.gz" <<<"${out}" || fail "error does not name the served bundle: ${out}"
+  grep -q "amd64-only" <<<"${out}" || fail "error does not explain the legacy entry is amd64-only: ${out}"
+  grep -q "arm64" <<<"${out}" || fail "error does not name the needed arch: ${out}"
+  echo "PASS: select_cn_mirror_url back-compat accepts the suffix-free legacy entry on amd64 and rejects it on arm64"
 }
 
 # ---------------------------------------------------------------------------

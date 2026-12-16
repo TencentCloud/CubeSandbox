@@ -40,14 +40,14 @@ curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-cl
 
 ### ARM64 (aarch64) Hosts
 
-Run as root — the installer detects the host architecture and downloads the matching `arm64` bundle automatically:
+Run as root — the installer detects the host architecture and downloads the matching `arm64` bundle automatically from GitHub Releases:
 
 ```bash
-curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-click/online-install.sh | MIRROR=cn bash
+curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-click/online-install.sh | bash
 ```
 
-::: note The CN mirror may not carry the arm64 bundle yet
-The `MIRROR=cn` `latest.json` currently points at the `amd64` one-click bundle. On an ARM64 host the installer refuses that entry and explains how to proceed: either drop `MIRROR=cn` to resolve the bundle from GitHub Releases, or pass the `arm64` bundle URL directly with `--url=<download-url>`.
+::: warning The CN mirror may not carry the arm64 bundle yet
+Do not add `MIRROR=cn` on an ARM64 host for now: the mirror's `latest.json` currently points at the `amd64` one-click bundle, so the installer refuses that entry and explains how to proceed — resolve the bundle from GitHub Releases (the command above), or pass the `arm64` bundle URL directly with `--url=<download-url>`.
 :::
 
 The manual steps below remain a fully supported alternative (offline installs, pinned versions, or restricted networks).

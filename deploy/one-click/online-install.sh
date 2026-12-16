@@ -406,7 +406,6 @@ except ValueError:
     sys.exit(2)
 
 version = r"(?:[0-9a-f]+|v[0-9A-Za-z][0-9A-Za-z._-]*)"
-match_re = re.compile(r"^cube-sandbox-one-click-" + version + "-" + re.escape(arch) + r"\.tar\.gz$")
 any_re = re.compile(r"^cube-sandbox-one-click-" + version + r"-([A-Za-z0-9]+)\.tar\.gz$")
 
 seen_arches = set()
@@ -437,15 +436,18 @@ sys.exit(1)
 
 # Resolve the bundle URL from the CN mirror latest.json. The mirror is
 # migrating to a per-architecture schema; until it does, a legacy single
-# "url" entry is accepted only when its filename matches this host
-# architecture (today it points at the amd64 bundle, which must not be
-# installed on an aarch64 host).
+# "url" entry is accepted as follows:
+#   - a basename without an arch suffix is the historically documented shape
+#     (amd64-only era), so it keeps working on amd64 and is refused elsewhere
+#     (today it points at the amd64 bundle, which must not be installed on an
+#     aarch64 host);
+#   - a basename that names an arch is accepted only on that arch.
 #   new:      {"amd64": {"url": "...-amd64.tar.gz"}, "arm64": {"url": "...-arm64.tar.gz"}}
-#   legacy:   {"url": "...-amd64.tar.gz"}
+#   legacy:   {"url": "...-amd64.tar.gz"}  (or the older "...-<version>.tar.gz")
 select_cn_mirror_url() {
   local arch="$1" latest_json="$2"
   python3 - "${arch}" "${latest_json}" <<'PY'
-import json, sys
+import json, re, sys
 
 arch = sys.argv[1]
 data = json.loads(sys.argv[2])
@@ -459,13 +461,22 @@ if isinstance(entry, str) and entry:
     sys.exit(0)
 
 url = data.get("url", "")
-if url and url.endswith("-" + arch + ".tar.gz"):
+basename = url.rsplit("/", 1)[-1] if url else ""
+suffix_re = re.compile(r"-([A-Za-z0-9]+)\.tar\.gz$")
+named = suffix_re.search(basename) if url else None
+if url and ((named and named.group(1) == arch) or (not named and arch == "amd64")):
     print(url)
     sys.exit(0)
 
 if url:
-    sys.stderr.write("[online-install] The CN mirror latest.json carries only '" + url.rsplit("/", 1)[-1]
-                     + "', which is not a " + arch + " bundle.\n")
+    if named:
+        sys.stderr.write("[online-install] The CN mirror latest.json carries only '" + basename
+                         + "', which is not a " + arch + " bundle.\n")
+    else:
+        sys.stderr.write("[online-install] The CN mirror latest.json carries only the legacy '" + basename
+                         + "' (no arch suffix in the name; the legacy entry predates multi-arch\n")
+        sys.stderr.write("[online-install] bundles and is amd64-only), which cannot be installed on a "
+                         + arch + " host.\n")
     sys.stderr.write("[online-install] Install from GitHub instead (drop MIRROR=cn), or pass the "
                      + arch + " bundle URL directly with --url=<...>.\n")
 else:

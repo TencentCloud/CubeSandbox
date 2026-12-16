@@ -40,14 +40,14 @@ curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-cl
 
 ### ARM64（aarch64）主机
 
-以 root 身份执行——安装脚本会自动检测主机架构并下载对应的 `arm64` 发布包：
+以 root 身份执行——安装脚本会自动检测主机架构并从 GitHub Releases 下载对应的 `arm64` 发布包：
 
 ```bash
-curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-click/online-install.sh | MIRROR=cn bash
+curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-click/online-install.sh | bash
 ```
 
-::: note 国内镜像可能尚未提供 arm64 包
-`MIRROR=cn` 的 `latest.json` 目前指向 `amd64` 一键安装包。在 ARM64 主机上，安装脚本会拒绝该条目并给出后续指引：去掉 `MIRROR=cn` 改从 GitHub Releases 解析发布包，或用 `--url=<下载地址>` 直接传入 `arm64` 包的 URL。
+::: warning 国内镜像可能尚未提供 arm64 包
+ARM64 主机暂时不要加 `MIRROR=cn`：镜像的 `latest.json` 目前指向 `amd64` 一键安装包，安装脚本会拒绝该条目并给出后续指引——保持上方命令默认（从 GitHub Releases 解析发布包），或用 `--url=<下载地址>` 直接传入 `arm64` 包的 URL。
 :::
 
 下方手动步骤仍是完整支持的备选方式（离线安装、固定版本或受限网络环境）。

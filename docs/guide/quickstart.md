@@ -182,7 +182,7 @@ curl -sL https://github.com/tencentcloud/CubeSandbox/raw/master/deploy/one-click
 ```
 
 ::: tip ARM64 (aarch64) hosts
-The installer detects the host architecture and downloads the matching bundle (`amd64` on x86_64, `arm64` on aarch64). On ARM64 hosts run the same command **without** `CUBE_PVM_ENABLE`: PVM is x86_64-only, and ARM64 hosts need bare metal with native KVM (`/dev/kvm`) instead — see [bare-metal deployment](./bare-metal-deploy.md#arm64-aarch64-hosts).
+The installer detects the host architecture and downloads the matching bundle (`amd64` on x86_64, `arm64` on aarch64). On ARM64 hosts run the same command **without** `CUBE_PVM_ENABLE` **and without** `MIRROR=cn` (the mirror's `latest.json` does not carry an `arm64` bundle yet, so the installer refuses that entry): PVM is x86_64-only, and ARM64 hosts need bare metal with native KVM (`/dev/kvm`) instead — see [bare-metal deployment](./bare-metal-deploy.md#arm64-aarch64-hosts).
 :::
 
 ::: tip Skipping Pre-download Preflight Checks
