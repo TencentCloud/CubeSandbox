@@ -20,7 +20,8 @@ import (
 // The artifact store directory is shared state with no single owner:
 //
 //	<store>/<artifactID>/rootfs                 the rootfs being extracted
-//	<store>/<artifactID>/native-prefetch-*      layer tarballs being downloaded
+//	<store>/<artifactID>/native-prefetch-*      layer tarballs (native export)
+//	<store>/<artifactID>/layerstream-prefetch-* layer tarballs (layer-stream build)
 //	<store>/<artifactID>/<artifactID>.ext4      the finished image
 //
 // The native exporter puts its prefetch temp dir next to `rootfs` (same fast

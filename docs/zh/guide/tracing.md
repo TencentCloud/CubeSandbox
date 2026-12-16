@@ -47,15 +47,24 @@ containerd 插桩还会记录 Task、RPC 和传输等 span，并使用调用方�
 
 也可以设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`；同时设置时 traces 专用地址优先。仅当两个值都为空时关闭追踪。
 
-启用追踪后，默认采样策略为 `parentbased_always_on`：根请求和本地启动的生命周期 Trace 以 100% 采样，已采样的父级会跨服务继续采样。如需控制采集量，可通过标准 OpenTelemetry 头部采样环境变量 `OTEL_TRACES_SAMPLER`（支持 `always_on`、`always_off`、`traceidratio`、`parentbased_always_on`、`parentbased_always_off`、`parentbased_traceidratio`）和 `OTEL_TRACES_SAMPLER_ARG`（`[0, 1]` 区间浮点数，例如 `OTEL_TRACES_SAMPLER=parentbased_traceidratio`、`OTEL_TRACES_SAMPLER_ARG=0.1` 表示 10% 根采样且下游跨服务保持一致）进行调节；非法值会安全回退到 `parentbased_always_on`。请据此规划 Collector 和后端容量：试点中的一次沙箱创建产生了 52 个 Span，按 100% 采样估算，1,000 次创建约产生 52,000 个 Span，尚未计入暂停、恢复、快照和模板流量，实际数量取决于流程与部署。
+启用追踪后，默认策略 `parentbased_always_on` 会采集所有新根请求，并遵循父级的采样或不采样决定。若只需采集约 10% 的新根请求，可在 one-click 的 `.env` 或 Helm 各组件的 `env` 数组中，与 endpoint 一起配置：
 
-开启追踪且请求上下文存在活跃 Span 时，CubeAPI、CubeMaster 和 Cubelet 会自动在结构化日志中注入 `trace_id` 和 `span_id` 字段，便于日志与链路关联排查。
+```dotenv
+OTEL_TRACES_SAMPLER=parentbased_traceidratio
+OTEL_TRACES_SAMPLER_ARG=0.1
+```
+
+`parentbased_always_on`、`parentbased_always_off` 和 `parentbased_traceidratio` 遵循上游采样决定；`always_on`、`always_off` 和 `traceidratio` 则独立决定是否采样。未知策略回退到默认策略。比例缺失或无效（不是 `[0, 1]` 内的有限数）时，按 `1.0` 处理，不改变所选策略。策略名请用小写，Helm 中的数值请写成字符串，例如 `"0.1"`。
+
+请据此规划采集容量：全量采样时，试点中的一次沙箱创建产生了 52 个 Span，1,000 次类似创建约产生 52,000 个 Span。Go 服务沿用 SDK 的 `OTEL_BSP_*` 批处理配置和 OTLP 导出超时配置。
+
+当上下文中有有效的 Span 标识时，CubeAPI、CubeMaster、CubeTemplateCenter 和 Cubelet 的结构化日志可包含 `trace_id` 和 `span_id`。未采样请求也可能包含这些标识，日志中有 ID 不代表后端一定有对应链路。
 
 接收端和查询后端需要单独部署。生命周期组件以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此不要设置共享的 `OTEL_SERVICE_NAME`。
 
 配置走环境变量，随安装方式而异：
 
-- **裸金属 / one-click**：安装或升级前，在 `install.sh` 同级 `.env` 中设置 `OTEL_EXPORTER_OTLP_ENDPOINT=http://<receiver-host>:<OTLP-gRPC-port>`（关闭时置空 `OTEL_EXPORTER_OTLP_ENDPOINT=` 并重跑安装脚本），详见 [one-click README · OpenTelemetry tracing](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#opentelemetry-tracing-optional)。
+- **裸金属 / one-click**：安装或升级前，在 `install.sh` 同级 `.env` 中设置接收端地址。关闭时显式清空两个 endpoint 并重跑安装脚本，详见 [one-click README · OpenTelemetry tracing](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#opentelemetry-tracing-optional)。
 - **Kubernetes**：加到各组件的 `env` 数组中，参见 [Helm 安装 · 链路追踪配置](./kubernetes/install.md)中的「8.4 链路追踪配置」。
 
 Cubelet 为每个沙箱启动一个全新的 CubeShim 进程；该进程在启动时继承 Cubelet 的环境变量，因此已在运行的 shim 会保留旧设置。
@@ -68,7 +77,7 @@ Guest RPC 追踪默认关闭。要启用，请在 CubeShim 继承的工作节点
 
 CubeShim 通过现有 ttrpc 连接拉取 span，再通过宿主机的 OTLP/gRPC 连接上报。默认每 15 秒轮询一次。在同一工作节点环境中设置 `CUBE_GUEST_TRACE_POLL_INTERVAL_SECS` 可调整间隔，取值为 5 到 300 的整数，单位为秒。无效值回退到 15 秒。没有待拉取的 Guest span 或业务客户端正忙时，CubeShim 跳过本轮请求。Guest 最多缓存 256 条，每批最多返回 32 条。沙箱初始化、容器创建和启动这三种 RPC 在收到已采样的 Shim 父上下文时生成 `cube-agent` span。Span 仅包含追踪标识、操作名称、时间和由 Shim 附加的沙箱 ID。
 
-使用包含新版 Cube Agent 的模板。旧版 Agent 不支持拉取接口时，CubeShim 会停止轮询。沙箱销毁时 CubeShim 会执行有界尽力刷盘（flush）后再停止拉取，但异常强杀场景下队列中的 span 仍可能丢失。
+使用包含新版 Cube Agent 的模板。旧版 Agent 不支持拉取接口时，CubeShim 会停止轮询。销毁沙箱时，CubeShim 为最后一次 Guest 拉取预留最多 50 毫秒，不等待 OTLP 导出。暂停和回滚时直接停止轮询。Guest Span 采用尽力上报，Guest 繁忙、超时或进程退出都可能导致 Span 丢失。
 
 ### CubeProxy 数据面追踪
 

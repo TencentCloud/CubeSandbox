@@ -8,36 +8,92 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/metadata"
 )
 
-func TestParseSampler(t *testing.T) {
+func TestSamplerDecisions(t *testing.T) {
 	tests := []struct {
-		name string
-		arg  string
-		want string
+		name, arg                          string
+		root, sampledParent, droppedParent bool
 	}{
-		{"", "", "ParentBased{root:AlwaysOnSampler"},
-		{"always_on", "", "AlwaysOnSampler"},
-		{"always_off", "", "AlwaysOffSampler"},
-		{"traceidratio", "0.25", "TraceIDRatioBased{0.25}"},
-		{"parentbased_traceidratio", "0.1", "ParentBased{root:TraceIDRatioBased{0.1}"},
-		{"parentbased_always_off", "", "ParentBased{root:AlwaysOffSampler"},
-		// Invalid ratio or unknown sampler safely falls back to AlwaysOn instead of failing.
-		{"traceidratio", "not-a-number", "AlwaysOnSampler"},
-		{"traceidratio", "1.5", "AlwaysOnSampler"},
-		{"traceidratio", "-0.1", "AlwaysOnSampler"},
-		{"unknown_sampler", "0.5", "ParentBased{root:AlwaysOnSampler"},
+		{"", "", true, true, false},
+		{"always_on", "", true, true, true},
+		{"always_off", "", false, false, false},
+		{"traceidratio", "0", false, false, false},
+		{"traceidratio", "NaN", true, true, true},
+		{"traceidratio", "invalid", true, true, true},
+		{"parentbased_traceidratio", "0", false, true, false},
+		{"parentbased_traceidratio", "NaN", true, true, false},
+		{"parentbased_traceidratio", "1.5", true, true, false},
+		{"parentbased_traceidratio", "-0.1", true, true, false},
+		{"parentbased_always_off", "", false, true, false},
+		{"unknown_sampler", "0.5", true, true, false},
 	}
-
+	parent := trace.NewSpanContext(trace.SpanContextConfig{TraceID: trace.TraceID{1}, SpanID: trace.SpanID{1}})
 	for _, tc := range tests {
-		s := ParseSampler(tc.name, tc.arg)
-		if got := s.Description(); len(got) < len(tc.want) || got[:len(tc.want)] != tc.want {
-			t.Errorf("ParseSampler(%q, %q) = %q, want prefix %q", tc.name, tc.arg, got, tc.want)
+		t.Run(tc.name+"/"+tc.arg, func(t *testing.T) {
+			t.Setenv(EnvTracesSampler, tc.name)
+			t.Setenv(EnvTracesSamplerArg, tc.arg)
+			shutdown, err := SetupWithExporter(tracetest.NewInMemoryExporter(), Config{Service: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer shutdown(context.Background())
+			check := func(ctx context.Context, name string, want bool) {
+				_, span := Start(ctx, "test", name)
+				defer span.End()
+				if got := span.SpanContext().IsSampled(); got != want {
+					t.Errorf("%s sampled = %v, want %v", name, got, want)
+				}
+			}
+			ctx := context.Background()
+			check(ctx, "root", tc.root)
+			check(trace.ContextWithRemoteSpanContext(ctx, parent.WithTraceFlags(trace.FlagsSampled)), "sampled", tc.sampledParent)
+			check(trace.ContextWithRemoteSpanContext(ctx, parent), "dropped", tc.droppedParent)
+		})
+	}
+}
+
+type batchProbe struct {
+	tracetest.InMemoryExporter
+	exported chan string
+}
+
+func (p *batchProbe) ExportSpans(_ context.Context, spans []sdktrace.ReadOnlySpan) error {
+	name, _ := spans[0].Resource().Set().Value("service.name")
+	p.exported <- name.AsString()
+	return nil
+}
+
+func TestExporterRespectsBatchSizeAndExplicitService(t *testing.T) {
+	t.Setenv(EnvServiceName, "environment")
+	t.Setenv(EnvTracesSampler, "always_on")
+	t.Setenv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "1")
+	t.Setenv("OTEL_BSP_SCHEDULE_DELAY", "60000")
+	cfg := Config{Service: "explicit"}
+	if ResolveServiceName(cfg) != "environment" {
+		t.Fatal("Setup must respect OTEL_SERVICE_NAME")
+	}
+	exp := &batchProbe{exported: make(chan string, 1)}
+	shutdown, err := SetupWithExporter(exp, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdown(context.Background())
+	_, span := Start(context.Background(), "test", "one")
+	span.End()
+	select {
+	case got := <-exp.exported:
+		if got != "explicit" {
+			t.Fatalf("service.name = %q", got)
 		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a batch of one should export before the scheduled flush")
 	}
 }
 
@@ -71,7 +127,7 @@ func TestLogContextFields(t *testing.T) {
 	}
 }
 
-func TestHTTPAndGRPCPaginationRoundTrip(t *testing.T) {
+func TestHTTPAndGRPCPropagationRoundTrip(t *testing.T) {
 	exp := tracetest.NewInMemoryExporter()
 	shutdown, err := SetupWithExporter(exp, Config{Service: "test-svc"})
 	if err != nil {

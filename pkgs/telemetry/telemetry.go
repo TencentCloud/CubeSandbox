@@ -8,11 +8,11 @@ package telemetry
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -33,15 +33,6 @@ const (
 	EnvTracesSamplerArg = "OTEL_TRACES_SAMPLER_ARG"
 
 	AttrRetCode = "cube.ret_code"
-)
-
-// Bounded batch-exporter defaults keep tracing non-blocking when the local
-// collector is slow or temporarily unreachable.
-const (
-	DefaultMaxQueueSize       = 2048
-	DefaultMaxExportBatchSize = 512
-	DefaultBatchTimeout       = 5 * time.Second
-	DefaultExportTimeout      = 5 * time.Second
 )
 
 // Error text can include credentials, so spans record only a generic status.
@@ -75,65 +66,25 @@ func ResolveServiceName(cfg Config) string {
 	return service
 }
 
-// SamplerFromEnv builds a trace sampler from OTEL_TRACES_SAMPLER and
-// OTEL_TRACES_SAMPLER_ARG, falling back safely to ParentBased(AlwaysSample).
-func SamplerFromEnv() sdktrace.Sampler {
-	return ParseSampler(os.Getenv(EnvTracesSampler), os.Getenv(EnvTracesSamplerArg))
-}
-
-// ParseSampler parses standard OpenTelemetry sampler settings without failing
-// startup on malformed values.
-func ParseSampler(name, arg string) sdktrace.Sampler {
-	ratio := parseRatio(arg)
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "always_on":
-		return sdktrace.AlwaysSample()
-	case "always_off":
-		return sdktrace.NeverSample()
-	case "traceidratio":
-		return sdktrace.TraceIDRatioBased(ratio)
-	case "parentbased_always_off":
-		return sdktrace.ParentBased(sdktrace.NeverSample())
-	case "parentbased_traceidratio":
-		return sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))
-	case "", "parentbased_always_on":
-		return sdktrace.ParentBased(sdktrace.AlwaysSample())
-	default:
-		return sdktrace.ParentBased(sdktrace.AlwaysSample())
-	}
-}
-
-func parseRatio(raw string) float64 {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 1.0
-	}
-	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || v < 0.0 || v > 1.0 {
-		return 1.0
-	}
-	return v
-}
-
 // Setup initializes OTLP/gRPC tracing when an endpoint is configured.
 func Setup(ctx context.Context, cfg Config) (Shutdown, error) {
 	if !Enabled() {
 		return noopShutdown, nil
 	}
 	// The exporter reads both endpoint variables and gives the traces-specific one precedence.
-	exp, err := otlptracegrpc.New(ctx, otlptracegrpc.WithTimeout(DefaultExportTimeout))
+	exp, err := otlptracegrpc.New(ctx)
 	if err != nil {
 		return nil, err
 	}
+	cfg.Service = ResolveServiceName(cfg)
 	return SetupWithExporter(exp, cfg)
 }
 
-// SetupWithExporter installs a TracerProvider backed by exp using CubeSandbox's
-// bounded batcher, sampler, and resource conventions.
+// SetupWithExporter preserves the caller's explicit service name. Only Setup
+// applies OTEL_SERVICE_NAME to the environment-configured exporter.
 func SetupWithExporter(exp sdktrace.SpanExporter, cfg Config) (Shutdown, error) {
-	service := ResolveServiceName(cfg)
 	attrs := []attribute.KeyValue{
-		attribute.String("service.name", service),
+		attribute.String("service.name", cfg.Service),
 	}
 	if v := strings.TrimSpace(cfg.Version); v != "" {
 		attrs = append(attrs, attribute.String("service.version", v))
@@ -142,17 +93,22 @@ func SetupWithExporter(exp sdktrace.SpanExporter, cfg Config) (Shutdown, error) 
 		attrs = append(attrs, attribute.String("host.name", strings.TrimSpace(host)))
 	}
 
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithSampler(SamplerFromEnv()),
-		sdktrace.WithBatcher(
-			exp,
-			sdktrace.WithMaxQueueSize(DefaultMaxQueueSize),
-			sdktrace.WithMaxExportBatchSize(DefaultMaxExportBatchSize),
-			sdktrace.WithBatchTimeout(DefaultBatchTimeout),
-			sdktrace.WithExportTimeout(DefaultExportTimeout),
-		),
+	// Keep the SDK's bounded, non-blocking queue and OTEL_BSP_* overrides.
+	opts := []sdktrace.TracerProviderOption{
+		sdktrace.WithBatcher(exp),
 		sdktrace.WithResource(resource.NewSchemaless(attrs...)),
-	)
+	}
+	// SDK v1.38 accepts NaN because both range comparisons are false. Match
+	// its fallback ratio of 1 for other invalid inputs, retaining parent rules.
+	if ratio, _ := strconv.ParseFloat(strings.TrimSpace(os.Getenv(EnvTracesSamplerArg)), 64); math.IsNaN(ratio) {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvTracesSampler))) {
+		case "traceidratio":
+			opts = append(opts, sdktrace.WithSampler(sdktrace.AlwaysSample()))
+		case "parentbased_traceidratio":
+			opts = append(opts, sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.AlwaysSample())))
+		}
+	}
+	tp := sdktrace.NewTracerProvider(opts...)
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 	return tp.Shutdown, nil

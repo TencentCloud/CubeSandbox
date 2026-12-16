@@ -64,13 +64,12 @@ type updateStages struct {
 	runtime  string
 	finalize string
 	active   trace.Span
-	cur      context.Context
 }
 
 type updateStagesKey struct{}
 
 func startUpdateStages(ctx context.Context, action string, attrs ...attribute.KeyValue) (*updateStages, context.Context) {
-	s := &updateStages{root: ctx, cur: ctx}
+	s := &updateStages{root: ctx}
 	switch action {
 	case "pause":
 		s.prepare, s.runtime, s.finalize = telemetry.SpanSandboxPausePrepare,
@@ -111,7 +110,6 @@ func (s *updateStages) enter(base context.Context, name string, attrs ...attribu
 	stageCtx, span := telemetry.StartIfTraced(telemetry.DetachTrace(base, s.root), name,
 		trace.WithAttributes(attrs...))
 	s.active = span
-	s.cur = stageCtx
 	return context.WithValue(stageCtx, updateStagesKey{}, s)
 }
 
@@ -133,13 +131,6 @@ func (s *updateStages) annotate(attrs ...attribute.KeyValue) {
 func updateStagesFrom(ctx context.Context) *updateStages {
 	s, _ := ctx.Value(updateStagesKey{}).(*updateStages)
 	return s
-}
-
-func currentStageCtx(ctx context.Context) context.Context {
-	if s := updateStagesFrom(ctx); s != nil && s.cur != nil {
-		return s.cur
-	}
-	return ctx
 }
 
 func pauseStageAttrs(sandboxID, snapID, nodeID, hostIP, backend string) []attribute.KeyValue {

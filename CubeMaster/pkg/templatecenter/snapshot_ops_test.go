@@ -13,10 +13,12 @@ import (
 	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -71,6 +73,71 @@ func TestSubmitSandboxSnapshotRejectsReservedPrefixName(t *testing.T) {
 	_, err := SubmitSandboxSnapshot(context.Background(), "req-1", "sb-1", "node-1", "10.0.0.1", "snap-backup", "", snapshotmode.Full)
 	if !errors.Is(err, ErrInvalidSnapshotName) {
 		t.Fatalf("err = %v, want ErrInvalidSnapshotName", err)
+	}
+}
+
+func TestSubmitSandboxSnapshotFreezesOriginMachineType(t *testing.T) {
+	db := newMigrateSharedStoreTestDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&models.SnapshotRecord{},
+		&models.TemplateImageJob{},
+		&models.TemplateReplica{},
+		&models.SnapshotRuntimeActive{},
+	))
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+	resetSnapshotStorageCachesForTest(t)
+	cacheSnapshotStorageState("node-mt", "10.0.0.1", snapshotStorageState{
+		NodeID: "node-mt", NodeIP: "10.0.0.1", Mode: snapshotStorageModeHealthy, LastUpdatedAt: time.Now(),
+	})
+	cacheSnapshotStorageState("node-blank", "10.0.0.2", snapshotStorageState{
+		NodeID: "node-blank", NodeIP: "10.0.0.2", Mode: snapshotStorageModeHealthy, LastUpdatedAt: time.Now(),
+	})
+	localcache.SetNodeForTest(&node.Node{
+		InsID:      "node-mt",
+		IP:         "10.0.0.1",
+		NodeLabels: map[string]string{constants.LabelMachineType: "intel-k66"},
+	})
+	localcache.SetNodeForTest(&node.Node{InsID: "node-blank", IP: "10.0.0.2"})
+
+	origLoad := loadSandboxCreateRequestFn
+	t.Cleanup(func() { loadSandboxCreateRequestFn = origLoad })
+	loadSandboxCreateRequestFn = func(context.Context, string) (*sandboxtypes.CreateCubeSandboxReq, error) {
+		return &sandboxtypes.CreateCubeSandboxReq{InstanceType: "cubebox", Annotations: map[string]string{}}, nil
+	}
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(executeSnapshotCreateJob, func(_ context.Context, info *sandboxtypes.TemplateImageJobInfo, _ *sandboxtypes.CreateCubeSandboxReq, _, _, _, _ string) (*sandboxtypes.TemplateImageJobInfo, error) {
+		return info, nil
+	})
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		sandboxID, nodeID, nodeIP, want string
+	}{
+		{"sb-mt", "node-mt", "10.0.0.1", "intel-k66"},
+		{"sb-blank", "node-blank", "10.0.0.2", ""},
+	} {
+		t.Run(tc.sandboxID, func(t *testing.T) {
+			info, err := SubmitSandboxSnapshot(ctx, "req-"+tc.sandboxID, tc.sandboxID, tc.nodeID, tc.nodeIP, "snap", "", snapshotmode.Full)
+			if err != nil {
+				t.Fatalf("SubmitSandboxSnapshot: %v", err)
+			}
+			got, err := GetSnapshotInfo(ctx, info.TemplateID, false)
+			if err != nil {
+				t.Fatalf("GetSnapshotInfo: %v", err)
+			}
+			if got.OriginMachineType != tc.want {
+				t.Fatalf("GetSnapshotInfo OriginMachineType = %q, want %q", got.OriginMachineType, tc.want)
+			}
+			src, err := GetSnapshotRestoreSource(ctx, info.TemplateID)
+			if err != nil {
+				t.Fatalf("GetSnapshotRestoreSource: %v", err)
+			}
+			if src.OriginMachineType != tc.want {
+				t.Fatalf("GetSnapshotRestoreSource OriginMachineType = %q, want %q", src.OriginMachineType, tc.want)
+			}
+		})
 	}
 }
 

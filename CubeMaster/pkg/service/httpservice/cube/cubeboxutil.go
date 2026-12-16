@@ -1011,7 +1011,7 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 		kind = restoreplace.FilesystemColdBoot
 	}
 	return decideRestorePlacementFn(ctx, restoreplace.Input{
-		SourceMachineType:   nodemeta.NodeMachineType(src.OriginNodeID, src.OriginNodeIP),
+		SourceMachineType:   nodemeta.ResolveSourceMachineType(src.OriginNodeID, src.OriginNodeIP, src.OriginMachineType),
 		SnapshotID:          src.SnapshotID,
 		Backend:             src.Backend,
 		RemoteStatus:        src.RemoteStatus,

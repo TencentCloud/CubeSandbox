@@ -38,9 +38,9 @@ if ! matrix="$(printf '%s\n' "${components}" | jq -R -s -c -f "${JQ_FILTER}")"; 
 fi
 [[ -n "${matrix}" ]] || fail "matrix is empty"
 
-assert_jq "64 matrix entries" 'length == 64'
+assert_jq "66 matrix entries" 'length == 66'
 assert_jq "34 builder entries" '[.[] | select(.requires_builder == true)] | length == 34'
-assert_jq "30 host entries" '[.[] | select(.requires_builder == false)] | length == 30'
+assert_jq "32 host entries" '[.[] | select(.requires_builder == false)] | length == 32'
 assert_jq "entry keys" 'all(.[]; (keys | sort) == ["arch", "component", "display_name", "make_target", "requires_builder", "run_mode", "runner"])'
 assert_jq "non-empty fields" 'all(.[]; ((.component | type) == "string") and ((.component | length) > 0) and ((.display_name | type) == "string") and ((.display_name | length) > 0) and ((.make_target | type) == "string") and ((.make_target | length) > 0) and ((.runner | type) == "string") and ((.runner | length) > 0) and ((.requires_builder | type) == "boolean"))'
 assert_jq "arch and runner match" 'all(.[]; (((.arch == "amd64") and (.runner == "ubuntu-latest")) or ((.arch == "arm64") and (.runner == "ubuntu-24.04-arm"))))'
@@ -55,10 +55,12 @@ echo "ok matrix components match --all"
 assert_jq "CubeMaster race variant" 'any(.[]; (.component == "CubeMaster") and (.display_name == "CubeMaster Race (amd64)") and (.make_target == "test-race") and (.run_mode == "cubemaster_builder") and (.requires_builder == true))'
 assert_jq "CubeMaster docker variant" 'any(.[]; (.component == "CubeMaster") and (.display_name == "CubeMaster Docker (arm64)") and (.make_target == "test-docker") and (.run_mode == "cubemaster_host") and (.requires_builder == false))'
 assert_jq "CubeTemplateCenter docker variant" 'any(.[]; (.component == "CubeTemplateCenter") and (.display_name == "CubeTemplateCenter Docker (amd64)") and (.make_target == "test-docker") and (.run_mode == "cubetemplatecenter_host") and (.requires_builder == false))'
+assert_jq "CubeTemplateCenter layerstream variant" 'any(.[]; (.component == "CubeTemplateCenter") and (.display_name == "CubeTemplateCenter LayerStream (amd64)") and (.make_target == "test-layerstream") and (.run_mode == "cubetemplatecenter_host") and (.requires_builder == false))'
 assert_jq "Cubelet admission race variant" 'any(.[]; (.component == "cubelet") and (.display_name == "Cubelet Admission Race (amd64)") and (.make_target == "cubelet-admission-race-test") and (.run_mode == "root_make") and (.requires_builder == true))'
 assert_jq "Cubelet mount variant" 'any(.[]; (.component == "cubelet") and (.display_name == "Cubelet Mount (amd64)") and (.make_target == "cubelet-mount-test") and (.run_mode == "root_make") and (.requires_builder == true))'
 assert_jq "kernelcmdline is host-only" 'any(.[]; (.component == "kernelcmdline") and (.make_target == "kernelcmdline-test") and (.requires_builder == false))'
 assert_jq "globalegress is host-only" 'any(.[]; (.component == "globalegress") and (.make_target == "globalegress-test") and (.requires_builder == false))'
+assert_jq "telemetry runs on both hosts" '[.[] | select(.component == "telemetry" and .make_target == "telemetry-test" and .requires_builder == false) | .arch] | sort == ["amd64", "arm64"]'
 
 while IFS= read -r target; do
 	[[ -n "${target}" ]] || continue
@@ -74,6 +76,9 @@ while IFS= read -r target; do
 			! grep -Eq '^test-docker:' "${ROOT}/CubeTemplateCenter/Makefile"; then
 			fail "missing make target ${target}"
 		fi
+		;;
+	test-layerstream)
+		grep -Eq '^test-layerstream:' "${ROOT}/CubeTemplateCenter/Makefile" || fail "missing make target ${target}"
 		;;
 	*)
 		fail "missing make target ${target}"

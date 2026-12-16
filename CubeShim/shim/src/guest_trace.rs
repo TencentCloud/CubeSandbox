@@ -14,13 +14,15 @@ use opentelemetry_otlp::{SpanExporter, WithExportConfig};
 use opentelemetry_sdk::trace::{SpanData, SpanExporter as _};
 use opentelemetry_sdk::Resource;
 use protoc::{agent, agent_ttrpc::AgentServiceClient, empty::Empty};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use ttrpc::context;
 
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 15;
 const POLL_TIMEOUT: Duration = Duration::from_millis(250);
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(3);
-const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(400);
+// Destruction may wait for one local guest RPC, never for the OTLP backend.
+const FINAL_POLL_BUDGET: Duration = Duration::from_millis(50);
 const MAX_BATCH: usize = 32;
 const MAX_PENDING: usize = 256;
 struct PendingSpan {
@@ -79,34 +81,31 @@ fn poll_interval(setting: &str) -> Duration {
     Duration::from_secs(seconds)
 }
 
-async fn poll_and_export_once(
+async fn poll_once(
     client: &Arc<tokio::sync::Mutex<AgentServiceClient>>,
-    exporter: &mut SpanExporter,
     sandbox_id: &str,
     interval: Duration,
-    export_timeout: Duration,
-) -> bool {
+    timeout: Duration,
+) -> Option<Vec<SpanData>> {
     if !PENDING.try_lock().is_ok_and(|mut pending| {
         // Stop polling idle guests whose lifecycle RPCs yielded no span.
         pending.retain(|entry| entry.registered_at.elapsed() <= interval * 3);
         !pending.is_empty()
     }) {
-        return true;
+        return Some(Vec::new());
     }
     let poll_client = match client.try_lock() {
         Ok(client) => client.clone(),
-        Err(_) => return true,
+        Err(_) => return Some(Vec::new()),
     };
     let empty = Empty::new();
-    let request = poll_client.poll_guest_spans(
-        context::with_timeout(POLL_TIMEOUT.as_nanos() as i64),
-        &empty,
-    );
-    let batch = match tokio::time::timeout(POLL_TIMEOUT, request).await {
+    let request =
+        poll_client.poll_guest_spans(context::with_timeout(timeout.as_nanos() as i64), &empty);
+    let batch = match tokio::time::timeout(timeout, request).await {
         Ok(Ok(batch)) => batch,
         // Stop on old guests and failed connections. The ttrpc
         // client retains timed-out requests until a response arrives.
-        _ => return false,
+        _ => return None,
     };
     let spans = batch
         .spans
@@ -121,15 +120,24 @@ async fn poll_and_export_once(
             )
         })
         .collect::<Vec<_>>();
-    if !spans.is_empty() {
-        let _ = tokio::time::timeout(export_timeout, exporter.export(spans)).await;
-    }
-    true
+    Some(spans)
 }
 
 pub(crate) struct TracePuller {
     handle: JoinHandle<()>,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+// Normal polling serializes exports. On shutdown the bounded export finishes
+// independently; its task owns no guest client or lifecycle locks.
+async fn wait_for_export<T>(
+    export: JoinHandle<T>,
+    shutdown: &mut oneshot::Receiver<()>,
+) -> Option<T> {
+    tokio::select! {
+        _ = shutdown => None,
+        result = export => result.ok(),
+    }
 }
 
 impl TracePuller {
@@ -144,7 +152,7 @@ impl TracePuller {
         let interval = poll_interval(
             &std::env::var("CUBE_GUEST_TRACE_POLL_INTERVAL_SECS").unwrap_or_default(),
         );
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         // The request uses a clone of the existing client handle, so the
         // lifecycle mutex is never held while waiting for a trace response.
         let handle = tokio::spawn(async move {
@@ -166,29 +174,30 @@ impl TracePuller {
                     .build(),
             );
             loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(interval) => {
-                        if !poll_and_export_once(
-                            &client,
-                            &mut exporter,
-                            &sandbox_id,
-                            interval,
-                            EXPORT_TIMEOUT,
-                        ).await {
-                            break;
-                        }
-                    }
-                    _ = &mut shutdown_rx => {
-                        let _ = poll_and_export_once(
-                            &client,
-                            &mut exporter,
-                            &sandbox_id,
-                            interval,
-                            SHUTDOWN_FLUSH_TIMEOUT,
-                        ).await;
+                let (stopping, timeout) = tokio::select! {
+                    _ = tokio::time::sleep(interval) => (false, POLL_TIMEOUT),
+                    _ = &mut shutdown_rx => (true, FINAL_POLL_BUDGET),
+                };
+                let Some(spans) = poll_once(&client, &sandbox_id, interval, timeout).await else {
+                    break;
+                };
+                if spans.is_empty() {
+                    if stopping {
                         break;
                     }
+                    continue;
                 }
+                let export = tokio::spawn(async move {
+                    let _ = tokio::time::timeout(EXPORT_TIMEOUT, exporter.export(spans)).await;
+                    exporter
+                });
+                if stopping {
+                    break;
+                }
+                let Some(ready) = wait_for_export(export, &mut shutdown_rx).await else {
+                    break;
+                };
+                exporter = ready;
             }
         });
         Some(Self {
@@ -197,13 +206,12 @@ impl TracePuller {
         })
     }
 
-    /// Trigger one final bounded poll/export before teardown so short-lived
-    /// sandboxes do not lose buffered guest spans.
+    /// A single budget covers waking the task and any in-flight guest poll.
     pub(crate) async fn flush_and_stop(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let _ = tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, &mut self.handle).await;
+        let _ = tokio::time::timeout(FINAL_POLL_BUDGET, &mut self.handle).await;
         // Drop aborts self.handle if the timeout elapsed.
     }
 }
@@ -258,6 +266,47 @@ fn decode_span(span: &agent::GuestTraceSpan, sandbox_id: &str) -> Option<SpanDat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_a_stalled_export() {
+        let (shutdown, mut rx) = oneshot::channel();
+        let (release, blocked) = oneshot::channel::<()>();
+        let (finished, done) = oneshot::channel();
+        let export = tokio::spawn(async move {
+            blocked.await.unwrap();
+            let _ = finished.send(());
+        });
+        shutdown.send(()).unwrap();
+        let result = tokio::time::timeout(FINAL_POLL_BUDGET, wait_for_export(export, &mut rx))
+            .await
+            .expect("shutdown should not wait for OTLP");
+        assert!(result.is_none());
+        release.send(()).unwrap();
+        done.await
+            .expect("the in-flight export should not be aborted");
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_a_stuck_guest_poll() {
+        let (shutdown, rx) = oneshot::channel();
+        let (held, released) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _guard = held;
+            let _ = rx.await;
+            std::future::pending::<()>().await;
+        });
+        let puller = TracePuller {
+            handle,
+            shutdown_tx: Some(shutdown),
+        };
+        tokio::time::timeout(POLL_TIMEOUT, puller.flush_and_stop())
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(POLL_TIMEOUT, released)
+            .await
+            .unwrap()
+            .is_err());
+    }
 
     #[test]
     fn poll_interval_falls_back_to_the_default_for_invalid_values() {

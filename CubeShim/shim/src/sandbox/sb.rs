@@ -454,9 +454,7 @@ impl SandBox {
     /// disconnect (rollback): whatever holds a clone of the agent client must
     /// be stopped before the connection is dealt with.
     async fn stop_watchers(&mut self) {
-        if let Some(puller) = self.trace_puller.lock().await.take() {
-            puller.flush_and_stop().await;
-        }
+        self.trace_puller.lock().await.take();
         //stop monitor
         if let Some(tx) = self.tx_monitor_exited.as_ref() {
             let _ = tx.try_send(());
@@ -867,7 +865,8 @@ impl SandBox {
     }
 
     pub async fn destroy_sandbox(&mut self) -> CResult<()> {
-        if let Some(puller) = self.trace_puller.lock().await.take() {
+        let puller = self.trace_puller.lock().await.take();
+        if let Some(puller) = puller {
             puller.flush_and_stop().await;
         }
         self.destroy_guest_and_vm().await

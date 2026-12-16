@@ -50,8 +50,13 @@ const (
 	maxResumePlacementAttempts = 3
 )
 
+func resumeRollbackPending(rsp *cubebox.RunCubeSandboxResponse) bool {
+	return rsp.GetRet().GetRetCode() == cubeleterrorcode.ErrorCode_ResumeRollbackPending ||
+		string(rsp.GetExtInfo()[cubebox.ExtResumeRollbackPending]) == "true"
+}
+
 func resumeCapacityRejected(rsp *cubebox.RunCubeSandboxResponse) bool {
-	return string(rsp.GetExtInfo()[cubebox.ExtResumeCapacityRejected]) == "true"
+	return string(rsp.GetExtInfo()[cubebox.ExtResumeCapacityRejected]) == "true" && !resumeRollbackPending(rsp)
 }
 
 func resumeCreateRequest(req *types.UpdateRequest, rec *pausesnap.Record, instanceType, snapID string) *cubebox.RunCubeSandboxRequest {
@@ -258,7 +263,7 @@ func probeCubeletSandboxItem(ctx context.Context, hostIP, sandboxID string) (*cu
 		Id: &sandboxID,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, unwrapCubeletListError(err)
 	}
 	if listRsp == nil {
 		return nil, nil, errors.New("empty Cubelet response")
@@ -535,6 +540,9 @@ func existingCrossNodeResumeTarget(
 	for _, candidate := range candidates {
 		running, probeErr := probeCubeletRunning(ctx, candidate.hostIP, rec.SandboxID)
 		if probeErr != nil {
+			if rollbackPendingStatus(probeErr) != nil {
+				return "", "", false, probeErr
+			}
 			if nodeInViewHealthy(candidate.hostID, candidate.hostIP) {
 				return "", "", false, fmt.Errorf(
 					"resume: sandbox %s may run on %s but liveness is unknown: %w",
@@ -639,6 +647,9 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	// An older Master could publish the peer route before recording the move.
 	// Adopt only that published, running peer; never replay a reserved Create.
 	if nodeID, nodeIP, ok, perr := existingCrossNodeResumeTarget(ctx, rec, createReq, hostIP); perr != nil {
+		if setRollbackPending(rsp.Ret, perr) {
+			return rsp
+		}
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
 		rsp.Ret.RetMsg = perr.Error()
 		return rsp
@@ -840,6 +851,11 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	rsp.Ret.RetCode = int(cubeRsp.GetRet().GetRetCode())
 	rsp.Ret.RetMsg = cubeRsp.GetRet().GetRetMsg()
 	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
+		// Even a failed Create without a sandbox ID can still own resources.
+		// Keep its target until reconciliation confirms cleanup has finished.
+		if resumeRollbackPending(cubeRsp) {
+			return rsp
+		}
 		// Roll RESUMING back to READY only when Create did not leave an
 		// uncleaned instance behind (no createdSandboxID or cleanup confirmed).
 		if marker != "" && (!guarded || result.createdSandboxID == "" || cleanedUp) {
@@ -901,6 +917,9 @@ func reconcileResuming(ctx context.Context, rsp *types.Res, req *types.UpdateReq
 	probeIP := localcache.ResolveNodeIP(dispatch.NodeID, dispatch.NodeIP)
 	item, container, probeErr := probeCubeletSandboxItem(ctx, probeIP, req.SandboxID)
 	if probeErr != nil {
+		if setRollbackPending(rsp.Ret, probeErr) {
+			return rsp, false
+		}
 		return nil, false
 	}
 	sameHost, _ := samePauseHost(rec.NodeID, rec.NodeIP, dispatch.NodeID, probeIP)

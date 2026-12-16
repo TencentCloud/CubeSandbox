@@ -37,13 +37,8 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 	}
 	action := req.GetAnnotations()[constants.MasterAnnotationsUpdateAction]
+	ctx, span := startUpdateTrace(ctx, req, action)
 	if action == constants.UpdateActionPause {
-		var span telemetry.Span
-		ctx, span = telemetry.StartGRPC(ctx, telemetry.SpanPause,
-			telemetry.Str(telemetry.AttrRequestID, req.GetRequestID()),
-			telemetry.Str(telemetry.AttrSandboxID, req.GetSandboxID()),
-			telemetry.Str(telemetry.AttrAction, action),
-		)
 		// Registered before the logging defer so it ends last, once rsp is final.
 		defer func() { span.EndCode(int(rsp.GetRet().GetRetCode())) }()
 	}

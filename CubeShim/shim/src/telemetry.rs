@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::time::Duration;
 
 use opentelemetry::global::BoxedSpan;
 use opentelemetry::propagation::{Extractor, Injector};
@@ -16,17 +15,12 @@ use opentelemetry::{
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
 use opentelemetry_sdk::{
     propagation::TraceContextPropagator,
-    trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider},
+    trace::{Sampler, SdkTracerProvider},
     Resource,
 };
 
 const ENV_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 const ENV_TRACES_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
-
-const DEFAULT_MAX_QUEUE_SIZE: usize = 2048;
-const DEFAULT_MAX_EXPORT_BATCH_SIZE: usize = 512;
-const DEFAULT_BATCH_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 // The shim inherits Cubelet's environment, which may name the service "cubelet".
 const SERVICE_NAME: &str = "cube-shim";
@@ -111,26 +105,41 @@ fn select_endpoint<'a>(traces: &'a str, generic: &'a str) -> Option<&'a str> {
         .or_else(|| (!generic.is_empty()).then_some(generic))
 }
 
+// SDK 0.28 accepts non-finite and out-of-range ratios. Match the Go and
+// CubeAPI fallback without replacing the SDK's other samplers.
+fn ratio_sampler(name: &str, arg: &str) -> Option<Sampler> {
+    let ratio = arg
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (0.0..=1.0).contains(v))
+        .unwrap_or(1.0);
+    match name.trim().to_ascii_lowercase().as_str() {
+        "traceidratio" => Some(Sampler::TraceIdRatioBased(ratio)),
+        "parentbased_traceidratio" => Some(Sampler::ParentBased(Box::new(
+            Sampler::TraceIdRatioBased(ratio),
+        ))),
+        _ => None,
+    }
+}
+
 fn build_provider(
     endpoint: &str,
 ) -> Result<SdkTracerProvider, Box<dyn std::error::Error + Send + Sync>> {
     let exporter = SpanExporter::builder()
         .with_tonic()
         .with_endpoint(endpoint)
-        .with_timeout(DEFAULT_EXPORT_TIMEOUT)
         .build()?;
 
-    let batch_config = BatchConfigBuilder::default()
-        .with_max_queue_size(DEFAULT_MAX_QUEUE_SIZE)
-        .with_max_export_batch_size(DEFAULT_MAX_EXPORT_BATCH_SIZE)
-        .with_scheduled_delay(DEFAULT_BATCH_TIMEOUT)
-        .build();
-    let batch_processor = BatchSpanProcessor::builder(exporter)
-        .with_batch_config(batch_config)
-        .build();
-
-    Ok(SdkTracerProvider::builder()
-        .with_span_processor(batch_processor)
+    let mut builder = SdkTracerProvider::builder();
+    if let Some(sampler) = ratio_sampler(
+        &std::env::var("OTEL_TRACES_SAMPLER").unwrap_or_default(),
+        &std::env::var("OTEL_TRACES_SAMPLER_ARG").unwrap_or_default(),
+    ) {
+        builder = builder.with_sampler(sampler);
+    }
+    Ok(builder
+        .with_batch_exporter(exporter)
         .with_resource(resource())
         .build())
 }
@@ -346,6 +355,23 @@ mod tests {
         stage.inject(&mut metadata);
         assert!(metadata.is_empty());
         assert!(exporter.finished().is_empty());
+    }
+
+    #[test]
+    fn ratio_override_preserves_parent_policy() {
+        assert!(ratio_sampler("always_off", "").is_none());
+        assert!(
+            matches!(ratio_sampler("traceidratio", "0.1"), Some(Sampler::TraceIdRatioBased(r)) if r == 0.1)
+        );
+        for arg in ["NaN", "-0.1", "1.5", "invalid"] {
+            assert!(matches!(
+                ratio_sampler("parentbased_traceidratio", arg),
+                Some(Sampler::ParentBased(_))
+            ));
+            assert!(
+                matches!(ratio_sampler("traceidratio", arg), Some(Sampler::TraceIdRatioBased(r)) if r == 1.0)
+            );
+        }
     }
 
     #[test]

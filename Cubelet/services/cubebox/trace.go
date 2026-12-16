@@ -8,9 +8,22 @@ import (
 	"context"
 	"errors"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
+
+// All updates propagate the incoming context, but only Pause opens a server span.
+func startUpdateTrace(ctx context.Context, req *cubebox.UpdateCubeSandboxRequest, action string) (context.Context, telemetry.Span) {
+	if action != constants.UpdateActionPause {
+		return telemetry.ExtractGRPC(ctx), telemetry.Span{}
+	}
+	return telemetry.StartGRPC(ctx, telemetry.SpanPause,
+		telemetry.Str(telemetry.AttrRequestID, req.GetRequestID()),
+		telemetry.Str(telemetry.AttrSandboxID, req.GetSandboxID()),
+		telemetry.Str(telemetry.AttrAction, action),
+	)
+}
 
 type pauseTrace struct {
 	rootCtx   context.Context

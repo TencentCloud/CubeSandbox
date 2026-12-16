@@ -3,7 +3,7 @@
 # build-pvm-host-kernel-pkg.sh
 #
 # Build the pvm-host kernel installation package:
-#   - Clone https://cnb.cool/CubeSandbox/OpenCloudOS-Kernel.git (tag: 6.6.117-45.16.cubesandbox)
+#   - Clone https://cnb.cool/CubeSandbox/OpenCloudOS-Kernel.git (tag: 6.6.117-45.20.cubesandbox)
 #   - Build an RPM or DEB package depending on the host distribution family:
 #       RPM: `make dist-rpm CONFIG=generic-release`, using the kernel config
 #            maintained in the source tree's dist/configs
@@ -37,7 +37,7 @@ PVM_CONFIG_NAME="pvm_host"
 PVM_TARGET_DESC="target host"
 
 REPO_URL="${REPO_URL:-https://cnb.cool/CubeSandbox/OpenCloudOS-Kernel.git}"
-BRANCH="${BRANCH:-6.6.117-45.16.cubesandbox}"
+BRANCH="${BRANCH:-6.6.117-45.20.cubesandbox}"
 CONFIG_URL="${CONFIG_URL:-https://raw.githubusercontent.com/virt-pvm/misc/refs/heads/main/pvm-host-6.12.33.config}"
 CONFIG_SHA256="${CONFIG_SHA256:-edc1965a48fbe972ee6eb3d1be96de3d0fd00c1edfe665974330dea819545e00}"
 

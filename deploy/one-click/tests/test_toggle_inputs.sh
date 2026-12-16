@@ -451,6 +451,12 @@ test_traces_endpoint_dotenv_value_wins() {
 
 test_traces_sampler_dotenv_value_and_clear() {
   local dotenv="${TMP_DIR}/traces-sampler.env"
+  local MERGED_TRACES_SAMPLER="parentbased_traceidratio" MERGED_TRACES_SAMPLER_ARG="0.05"
+  reset_toggle_vars
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${OTEL_TRACES_SAMPLER}" == "parentbased_traceidratio" && "${OTEL_TRACES_SAMPLER_ARG}" == "0.05" ]] \
+    || fail "omitting sampler keys must preserve installed values"
+
   cat > "${dotenv}" <<'EOF'
 OTEL_TRACES_SAMPLER=parentbased_traceidratio
 OTEL_TRACES_SAMPLER_ARG=0.1

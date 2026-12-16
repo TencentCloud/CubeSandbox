@@ -119,9 +119,11 @@ When building `cubelet`, it also exports `Cubelet/`, `CubeNet/`, `pkgs/CubeLog/`
 When building `cube-ops`, it also exports the trees that Dockerfile COPYs
 (not present on older release tags such as `v0.5.1` — use
 `SOURCE_REF=""` for worktree builds).
-The cubelog module path is probed on `${SOURCE_REF}`: tags at or after this
-move export `pkgs/CubeLog/`; older tags including the default `${VERSION}`
-(`v0.7.0`) still have `cubelog/` and matching `COPY cubelog/` Dockerfiles.
+The script probes `${SOURCE_REF}` for sibling Go modules. For example,
+`cube-master`, `cubemastercli`, `cube-templatecenter` and `cubelet` include
+`pkgs/telemetry/` when present and skip it on older tags.
+Newer refs export `pkgs/CubeLog/`; older tags such as `v0.7.0` still have
+`cubelog/` and matching `COPY cubelog/` Dockerfiles.
 The CubeDB module path is probed the same way: current trees export
 `pkgs/cubedb/`; older tags still have `CubeDB/` and matching `COPY CubeDB/`
 Dockerfiles.

@@ -60,13 +60,12 @@ RUN set -eux; \
       ./cmd/templatecenter
 
 # ── Runtime stage ──────────────────────────────────────────────────────────────
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
-# skopeo + umoci are MANDATORY here, not diagnostic conveniences: this process is
-# the one that actually pulls the source image and unpacks its layers before
-# mkfs. e2fsprogs provides mkfs.ext4, and mount/losetup (util-linux) back the
-# loop-device path. A missing tool surfaces late, as a failed build reported over
-# the status callback, so they are pinned in the image rather than assumed.
+# skopeo + umoci are MANDATORY for the dockerless path. e2fsprogs >= 1.47.1
+# (built with libarchive) lets the unprivileged build feed a tar stream to
+# `mke2fs -d -`; util-linux provides mount/losetup for the loop path. A missing
+# tool surfaces late as a failed build, so they are pinned and smoke-tested here.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -76,6 +75,7 @@ RUN apt-get update \
         gawk \
         iproute2 \
         iputils-ping \
+        libarchive13t64 \
         netcat-openbsd \
         skopeo \
         tzdata \
@@ -85,7 +85,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone \
-    && update-ca-certificates
+    && update-ca-certificates \
+    && mke2fs -V && skopeo --version && umoci --version \
+    && truncate -s 2M /tmp/mke2fs-smoke.ext4 \
+    && dd if=/dev/zero bs=512 count=2 2>/dev/null | mke2fs -q -t ext4 -F -b 4096 -O ^has_journal,^flex_bg -d - /tmp/mke2fs-smoke.ext4 \
+    && rm -f /tmp/mke2fs-smoke.ext4
 
 # Layout matches the one-click install prefix:
 #   /usr/local/services/cubetoolbox/CubeTemplateCenter/{bin,conf.yaml}
