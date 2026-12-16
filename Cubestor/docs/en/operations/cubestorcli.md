@@ -178,11 +178,18 @@ Reclaim removes local overrides but leaves the shared template intact. The next 
 
 Marks already-mapped local data blocks with `FROM_SHARED`. Reads still come from the local file, while the next `sync` skips those blocks. `--name` may be repeated.
 
+### set-local-flags / clear-local-flags
+
+`cubestorcli set-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+`cubestorcli clear-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+
+Sets or clears user-controllable local header policy flags (`--readonly`, `--reclaimable`) on an offline local image. At least one flag must be specified explicitly; internal consistency flags (`follow`, `delta`, `fallback`) cannot be modified manually. Writable volumes cannot carry `RECLAIMABLE`: setting `--reclaimable` requires `READONLY` (overlay only), and clearing `--readonly` while `RECLAIMABLE` is set requires also passing `--reclaimable`. `--name` may be repeated with `--local-dir` (or `--dir`).
+
 ### prepare
 
-`cubestorcli prepare --name NAME [--local-block-remap[=BOOL]] [--local-cache-policy POLICY] [--local-cache-writebehind-threshold 0|SIZE]`
+`cubestorcli prepare --name NAME [--readonly] [--reclaimable] [--local-block-remap[=BOOL]] [--local-cache-policy POLICY] [--local-cache-writebehind-threshold 0|SIZE]`
 
-When creating a local layer, `overlay prepare` copies each omitted [cache setting](#per-volume-cache-settings) from the shared template. Explicit options affect only the Local Header: `inherit` or `0` selects the daemon default for that field even if the template is nonzero.
+When creating a local layer, `overlay prepare` copies each omitted [cache setting](#per-volume-cache-settings) from the shared template. Explicit options affect only the Local Header: `inherit` or `0` selects the daemon default for that field even if the template is nonzero. `--readonly` / `--reclaimable` tag newly materialized local images with policy flags (`--reclaimable` requires `--readonly`; the fast path leaves an already-present local file untouched — use `set-local-flags` / `clear-local-flags` to modify existing files offline). `clone` also accepts `--readonly` / `--reclaimable` when creating a local clone.
 
 If a valid local layer already exists, `prepare` succeeds when the options are omitted or each supplied value matches its **stored local** field. Any conflict fails, including an explicit `inherit` or `0` against a nonzero field. The error shows the requested and stored values (thresholds in bytes). Neither outcome changes the existing header.
 

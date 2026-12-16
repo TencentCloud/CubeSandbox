@@ -1887,6 +1887,13 @@ fn test_priority_type_reclaim_and_prepare() {
     assert_eq!(rc, 0, "{err}");
     assert_eq!(image_header(&env.local.join("imported")).priority, 20);
     assert_eq!(image_header(&env.shared.join("imported")).priority, 20);
+    // Overlay import sets CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY on the local layer.
+    assert_eq!(
+        image_header(&env.local.join("imported")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE
+            | cubestor::backend::overlay::format::CUBESTOR_L_F_READONLY
+    );
     fs::remove_file(env.local.join("imported")).unwrap();
     let (rc, _, err) = run_cli(&[
         "prepare",
@@ -1899,6 +1906,418 @@ fn test_priority_type_reclaim_and_prepare() {
     ]);
     assert_eq!(rc, 0, "{err}");
     assert_eq!(image_header(&env.local.join("imported")).priority, 20);
+    // Plain prepare does NOT set CUBESTOR_L_F_RECLAIMABLE or CUBESTOR_L_F_READONLY.
+    assert_eq!(
+        image_header(&env.local.join("imported")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        0
+    );
+
+    // Preparing from a non-FULL shared volume does NOT set CUBESTOR_L_F_RECLAIMABLE.
+    let (rc, _, err) = create("nonfull", &["--type", "image"]);
+    assert_eq!(rc, 0, "{err}");
+    fs::remove_file(env.local.join("nonfull")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "nonfull",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        image_header(&env.local.join("nonfull")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE,
+        0
+    );
+
+    // Sync sets CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY on the published
+    // local image; plain clone does not inherit them on the new writable child,
+    // while `clone --readonly --reclaimable` explicitly sets both policy flags.
+    assert_eq!(
+        image_header(&env.local.join("source")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE
+            | cubestor::backend::overlay::format::CUBESTOR_L_F_READONLY
+    );
+    assert_eq!(
+        image_header(&env.local.join("clonevol")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE
+            | cubestor::backend::overlay::format::CUBESTOR_L_F_READONLY
+    );
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "clonevol",
+        "child-writable",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        image_header(&env.local.join("child-writable")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        0
+    );
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--readonly",
+        "--reclaimable",
+        "clonevol",
+        "child-ro-cache",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        image_header(&env.local.join("child-ro-cache")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        cubestor::backend::overlay::format::CUBESTOR_L_F_READONLY
+            | cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE
+    );
+    // Clean up child-ro-cache so only expected volumes remain for reclaim checks below.
+    let (rc, _, err) = run_cli(&[
+        "delete",
+        "--local-dir",
+        local,
+        "--dir",
+        shared,
+        "--name",
+        "child-ro-cache",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Writable volumes cannot carry RECLAIMABLE: `--reclaimable` without `--readonly`
+    // is rejected on `clone`, `prepare`, and `set-local-flags`, and clearing `--readonly`
+    // while `RECLAIMABLE` remains set is also rejected.
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--reclaimable",
+        "clonevol",
+        "child-bad-reclaim",
+    ]);
+    assert_ne!(rc, 0, "clone --reclaimable without --readonly must fail");
+    assert!(err.contains("--reclaimable requires --readonly"), "{err}");
+
+    let (rc, _, err) = run_cli(&[
+        "set-local-flags",
+        "--local-dir",
+        local,
+        "--name",
+        "imported",
+        "--reclaimable",
+    ]);
+    assert_ne!(
+        rc, 0,
+        "set-local-flags --reclaimable on a writable volume must fail"
+    );
+    assert!(err.contains("--reclaimable requires READONLY"), "{err}");
+
+    let (rc, _, err) = run_cli(&[
+        "set-local-flags",
+        "--local-dir",
+        local,
+        "--name",
+        "imported",
+        "--readonly",
+        "--reclaimable",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        image_header(&env.local.join("imported")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        cubestor::backend::overlay::format::CUBESTOR_L_F_READONLY
+            | cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE
+    );
+    let (rc, _, err) = run_cli(&[
+        "clear-local-flags",
+        "--local-dir",
+        local,
+        "--name",
+        "imported",
+        "--readonly",
+    ]);
+    assert_ne!(
+        rc, 0,
+        "clear-local-flags --readonly while RECLAIMABLE is set must fail"
+    );
+    assert!(
+        err.contains("cannot clear --readonly while RECLAIMABLE is set"),
+        "{err}"
+    );
+    let (rc, _, err) = run_cli(&[
+        "clear-local-flags",
+        "--local-dir",
+        local,
+        "--name",
+        "imported",
+        "--reclaimable",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        image_header(&env.local.join("imported")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        cubestor::backend::overlay::format::CUBESTOR_L_F_READONLY
+    );
+    let (rc, _, err) = run_cli(&[
+        "set-local-flags",
+        "--local-dir",
+        local,
+        "--name",
+        "imported",
+        "--reclaimable",
+    ]);
+    assert_eq!(
+        rc, 0,
+        "set-local-flags --reclaimable succeeds when volume already has READONLY: {err}"
+    );
+    let (rc, _, err) = run_cli(&[
+        "clear-local-flags",
+        "--local-dir",
+        local,
+        "--name",
+        "imported",
+        "--readonly",
+        "--reclaimable",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        image_header(&env.local.join("imported")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        0
+    );
+    let (rc, _, err) = run_cli(&[
+        "clear-local-flags",
+        "--local-dir",
+        local,
+        "--name",
+        "imported",
+    ]);
+    assert_ne!(rc, 0, "clear-local-flags must require at least one flag");
+    assert!(
+        err.contains("--readonly or --reclaimable"),
+        "unexpected error: {err}"
+    );
+    let (rc, _, err) = run_cli(&[
+        "set-local-flags",
+        "--local-dir",
+        local,
+        "--name",
+        "imported",
+        "--follow",
+    ]);
+    assert_ne!(
+        rc, 0,
+        "set-local-flags must reject internal flag '--follow'"
+    );
+    assert!(err.contains("unknown option"), "{err}");
+
+    // Image-typed volumes carry CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY
+    // after import; when re-prepared on another node with `--readonly --reclaimable`,
+    // the local cache rejects writes (EROFS), reports writable=false to frontends,
+    // keeps shared-cache copy-up active, and is eligible for level-2 reclaim even
+    // while UNSYNCED.
+    let (rc, _, err) = run_cli(&[
+        "import",
+        "--file",
+        raw.to_str().unwrap(),
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "osimage",
+        "--type",
+        "image",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(image_header(&env.local.join("osimage")).priority, 40);
+    assert_eq!(
+        image_header(&env.local.join("osimage")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE
+            | cubestor::backend::overlay::format::CUBESTOR_L_F_READONLY
+    );
+    fs::remove_file(env.local.join("osimage")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "osimage",
+        "--reclaimable",
+    ]);
+    assert_ne!(rc, 0, "prepare --reclaimable without --readonly must fail");
+    assert!(err.contains("--reclaimable requires --readonly"), "{err}");
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "osimage",
+        "--readonly",
+        "--reclaimable",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let prepared_img = image_header(&env.local.join("osimage"));
+    assert_eq!(prepared_img.priority, 40);
+    assert_eq!(
+        prepared_img.sync_state,
+        cubestor::backend::overlay::format::CUBESTOR_SYNC_UNSYNCED
+    );
+    assert_eq!(
+        prepared_img.local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        cubestor::backend::overlay::format::CUBESTOR_L_F_READONLY
+            | cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE
+    );
+    let (rc, info_out, err) = run_cli(&["info", "--dir", local, "--name", "osimage"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        info_out.contains("local_flags delta reclaimable readonly"),
+        "expected reclaimable readonly flags in info output:\n{info_out}"
+    );
+
+    // On a READONLY + RECLAIMABLE volume opened with force_readonly=false:
+    // - shared-cache read copy-up runs and preserves READONLY | RECLAIMABLE;
+    // - device writes (pwrite / write_zeroes) are rejected with EROFS.
+    // On a writable RECLAIMABLE volume (`imported`), the first device write
+    // clears CUBESTOR_L_F_RECLAIMABLE so unpublished writes are never reclaimed.
+    {
+        use cubestor::core::IoFlags;
+        use cubestor::Backend as _;
+        let backend = cubestor::backend::overlay::OverlayBackend::open_with_fallback(
+            &env.local,
+            &env.shared,
+            false,
+            0,
+            0,
+            true,
+        )
+        .unwrap();
+        let ro_cache_session = backend.open("osimage", false).unwrap();
+        assert!(
+            !ro_cache_session.info().writable,
+            "READONLY volume must report writable=false to frontends while keeping shared-cache active"
+        );
+        let mut buf = [0u8; 4096];
+        ro_cache_session
+            .pread(&mut buf, 0, IoFlags::default())
+            .unwrap();
+        assert_eq!(buf, [7u8; 4096]);
+        let write_err = ro_cache_session
+            .pwrite(&[0xAAu8; 4096], 0, IoFlags::default())
+            .expect_err("readonly volume must reject pwrite");
+        assert_eq!(write_err.errno, libc::EROFS, "{write_err:?}");
+        let zero_err = ro_cache_session
+            .write_zeroes(0, 4096, IoFlags::default())
+            .expect_err("readonly volume must reject write_zeroes");
+        assert_eq!(zero_err.errno, libc::EROFS, "{zero_err:?}");
+        ro_cache_session.flush().unwrap();
+        drop(ro_cache_session);
+
+        let rw_session = backend.open("imported", false).unwrap();
+        let data = [0x5Au8; 4096];
+        rw_session.pwrite(&data, 0, IoFlags::default()).unwrap();
+        rw_session.flush().unwrap();
+        drop(rw_session);
+    }
+    let osimage_after_read = image_header(&env.local.join("osimage"));
+    assert!(
+        osimage_after_read.last_copyup_time > 0,
+        "shared-cache read copy-up must run on readonly volume"
+    );
+    assert_eq!(
+        osimage_after_read.local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        cubestor::backend::overlay::format::CUBESTOR_L_F_READONLY
+            | cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE,
+        "shared-cache read copy-up must preserve READONLY | RECLAIMABLE"
+    );
+    assert_eq!(
+        image_header(&env.local.join("imported")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE,
+        0,
+        "first device write must clear CUBESTOR_L_F_RECLAIMABLE"
+    );
+
+    // `resize` rejects READONLY volumes and succeeds on writable volumes.
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "osimage",
+        "--size",
+        "8M",
+    ]);
+    assert_ne!(rc, 0, "resize must reject READONLY volume");
+    assert!(
+        err.contains("readonly volume cannot be resized"),
+        "unexpected resize error: {err}"
+    );
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "child-writable",
+        "--size",
+        "8M",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let resized_child = image_header(&env.local.join("child-writable"));
+    assert_eq!(resized_child.virtual_size, 8 * 1024 * 1024);
+    assert_eq!(
+        resized_child.local_flags & cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE,
+        0,
+        "writable resized volume must not carry CUBESTOR_L_F_RECLAIMABLE"
+    );
+
+    let (rc, dry_out, err) = run_cli(&[
+        "reclaim",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--level",
+        "0",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        dry_out.contains("name=osimage") && dry_out.contains("reason=reclaimable"),
+        "prepared image should be a level-2 reclaim candidate:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("name=imported "),
+        "written prepared volume must not be reclaimed after RECLAIMABLE is cleared:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("name=nonfull "),
+        "prepared non-FULL volume must not be reclaimed:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("name=child-writable "),
+        "writable clone without reclaim/sync must not be reclaimed:\n{dry_out}"
+    );
 
     let (rc, _, err) = create("badvol", &["--priority", "1", "--type", "template"]);
     assert_ne!(rc, 0);
@@ -1963,8 +2382,14 @@ fn test_priority_type_reclaim_and_prepare() {
     ]);
     assert_eq!(rc, 0, "{err}");
     assert!(out.contains("name=source"), "{out}");
+    assert!(out.contains("name=osimage"), "{out}");
     assert!(!env.local.join("source").exists());
     assert!(env.shared.join("source").exists());
+    assert!(!env.local.join("osimage").exists());
+    assert!(env.shared.join("osimage").exists());
+    assert!(env.local.join("imported").exists());
+    assert!(env.local.join("nonfull").exists());
+    assert!(env.local.join("child-writable").exists());
     let (rc, _, err) = run_cli(&[
         "prepare",
         "--local-dir",
@@ -1977,6 +2402,11 @@ fn test_priority_type_reclaim_and_prepare() {
     assert_eq!(rc, 0, "{err}");
     assert_eq!(image_header(&env.local.join("source")).priority, 10);
     assert_cache_header(&env.local.join("source"), template, Some(template));
+    assert_eq!(
+        image_header(&env.local.join("source")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        0
+    );
 }
 
 #[test]
@@ -2147,6 +2577,61 @@ fn test_local_backend_priority_and_reclaim_rejected() {
         err.contains("only supported by the overlay backend"),
         "{err}"
     );
+
+    // Local backend supports `--readonly` on clone/set/clear-local-flags and
+    // rejects `--reclaimable` because local volumes cannot be reclaimed.
+    let (rc, _, err) = run_cli(&["--config", cfg, "clone", "filevol", "filero", "--readonly"]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        image_header(&dir.join("filero")).local_flags
+            & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
+        cubestor::backend::overlay::format::CUBESTOR_L_F_READONLY
+    );
+    let (rc, _, err) = run_cli(&[
+        "--config",
+        cfg,
+        "clone",
+        "filevol",
+        "filereclaim",
+        "--reclaimable",
+    ]);
+    assert_ne!(rc, 0);
+    assert!(
+        err.contains("reclaimable is only supported by the overlay backend"),
+        "{err}"
+    );
+    let (rc, _, err) = run_cli(&[
+        "--config",
+        cfg,
+        "set-local-flags",
+        "--name",
+        "filevol",
+        "--reclaimable",
+    ]);
+    assert_ne!(rc, 0);
+    assert!(
+        err.contains("reclaimable is only supported by the overlay backend"),
+        "{err}"
+    );
+    let (rc, _, err) = run_cli(&[
+        "--config", cfg, "resize", "--name", "filero", "--size", "8192",
+    ]);
+    assert_ne!(rc, 0);
+    assert!(err.contains("readonly volume cannot be resized"), "{err}");
+    let (rc, _, err) = run_cli(&[
+        "--config",
+        cfg,
+        "clear-local-flags",
+        "--name",
+        "filero",
+        "--readonly",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let (rc, _, err) = run_cli(&[
+        "--config", cfg, "resize", "--name", "filero", "--size", "8192",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(image_header(&dir.join("filero")).virtual_size, 8192);
     assert!(dir.join("filevol").exists());
 }
 
@@ -6935,6 +7420,17 @@ fn test_export_absent_does_not_follow_parent() {
     // Grow both parent and child into chunk 1, then write to parent's chunk 1
     // page (child's chunk 1 page remains ABSENT) and overwrite parent's page 0
     // directly in place to prove mapped page 0 follows parent.
+    // `sync` marks `parent` READONLY | RECLAIMABLE; clear both first so this fixture can grow `parent`.
+    let (rc, _, err) = run_cli(&[
+        "clear-local-flags",
+        "--local-dir",
+        local,
+        "--name",
+        "parent",
+        "--readonly",
+        "--reclaimable",
+    ]);
+    assert_eq!(rc, 0, "{err}");
     let (rc, _, err) = run_cli(&[
         "resize",
         "--local-dir",

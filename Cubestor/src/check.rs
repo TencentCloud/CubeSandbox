@@ -33,8 +33,8 @@ use crate::backend::overlay::format::{
     volume_image_len, CubestorInfo, CUBESTOR_ABSENT, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE,
     CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES, CUBESTOR_LOCAL_OFF_HEADER_SIZE,
     CUBESTOR_LOCAL_OFF_INCOMPAT, CUBESTOR_LOCAL_OFF_VERSION, CUBESTOR_L_F_DELTA,
-    CUBESTOR_MIN_VERSION, CUBESTOR_OFF_CHUNK_BLOCKS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
-    CUBESTOR_ZERO,
+    CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_MIN_VERSION,
+    CUBESTOR_OFF_CHUNK_BLOCKS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO,
 };
 use crate::core::{Error, Result};
 use crate::io_util::{
@@ -900,6 +900,20 @@ fn repair_header_fields(image: &mut ImageFix, result: &mut CheckResult) -> Resul
             true,
         ));
         image.info.alloc_loaded_pages = pages;
+        image.local_dirty = true;
+    }
+    if (image.info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0
+        && (image.role == Role::File || (image.info.local_flags & CUBESTOR_L_F_READONLY) == 0)
+    {
+        let reason = if image.role == Role::File {
+            "local_flags: RECLAIMABLE is invalid on local-backend image -> clear"
+        } else {
+            "local_flags: RECLAIMABLE without READONLY -> clear"
+        };
+        result
+            .issues
+            .push(issue(&image.label, reason.to_string(), false, true));
+        image.info.local_flags &= !CUBESTOR_L_F_RECLAIMABLE;
         image.local_dirty = true;
     }
     Ok(())
@@ -2006,6 +2020,149 @@ mod tests {
             recheck.issues.is_empty(),
             "expected clean recheck after single fix pass, got: {}",
             recheck.render()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_fix_preserves_valid_reclaim_flags_and_clears_inconsistent_reclaim_flag() {
+        use crate::backend::overlay::format::{
+            chunk_alloc_bitmap_begin, chunk_meta_begin, header_store, local_header_store,
+            volume_image_len, CUBESTOR_L_F_DELTA, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+        };
+        use crate::io_util::{ftruncate_fd, pwrite_full};
+
+        let dir = scratch("check-reclaim-flags");
+        let shared_path = dir.join("shared");
+        let local_valid_path = dir.join("local-valid");
+        let local_inconsistent_path = dir.join("local-inconsistent");
+        let block_size = 4096u32;
+
+        let mut shared_info =
+            CubestorInfo::with_block_size(4096 * 4, "vol", "", block_size).unwrap();
+        shared_info.uuid = new_volume_uuid().unwrap();
+        shared_info.global_flags = CUBESTOR_G_F_FULL;
+        let len = volume_image_len(
+            shared_info.chunk_meta_offset,
+            shared_info.chunk_meta_bytes,
+            shared_info.chunk_blocks,
+            shared_info.block_size,
+            shared_info.chunk_count,
+        );
+        {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&shared_path)
+                .unwrap();
+            ftruncate_fd(f.as_raw_fd(), len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &shared_info);
+            pwrite_full(f.as_raw_fd(), &raw, 0).unwrap();
+        }
+
+        let write_local = |path: &Path, sync_state: u32, local_flags: u64, orphan_alloc: bool| {
+            let mut local_info = shared_info.clone();
+            local_info.global_flags &= !CUBESTOR_G_F_FULL;
+            local_info.local_header_present = true;
+            local_info.sync_state = sync_state;
+            local_info.local_flags = local_flags;
+            local_info.alloc_loaded_pages = 1;
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let fd = f.as_raw_fd();
+            ftruncate_fd(fd, len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &local_info);
+            pwrite_full(fd, &raw, 0).unwrap();
+            let mut lraw = [0u8; CUBESTOR_HEADER_SIZE];
+            local_header_store(&mut lraw, &local_info);
+            pwrite_full(fd, &lraw, local_info.local_header_begin).unwrap();
+            if orphan_alloc {
+                let c0_meta = chunk_meta_begin(
+                    local_info.chunk_meta_offset,
+                    local_info.chunk_meta_bytes,
+                    local_info.chunk_blocks,
+                    local_info.block_size,
+                    0,
+                );
+                let c0_alloc = chunk_alloc_bitmap_begin(
+                    c0_meta,
+                    local_info.chunk_blocks,
+                    local_info.block_size,
+                );
+                pwrite_full(fd, &[1u8], c0_alloc).unwrap();
+            }
+        };
+
+        // 1. Valid READONLY | RECLAIMABLE cache with an orphan alloc bit:
+        //    check --fix repairs the alloc bit and preserves READONLY | RECLAIMABLE.
+        write_local(
+            &local_valid_path,
+            CUBESTOR_SYNC_SYNCED,
+            CUBESTOR_L_F_DELTA | CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+            true,
+        );
+        let fixed = check(
+            Target::Overlay {
+                local: &local_valid_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(fixed.status_code(), 0, "{}", fixed.render());
+        let repaired_valid = crate::io_util::read_header(
+            open_path(&local_valid_path, libc::O_RDONLY | libc::O_CLOEXEC, 0)
+                .unwrap()
+                .as_raw_fd(),
+        )
+        .unwrap();
+        assert_eq!(repaired_valid.sync_state, CUBESTOR_SYNC_UNSYNCED);
+        assert_eq!(
+            repaired_valid.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+            CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+            "check --fix must preserve valid READONLY | RECLAIMABLE flags so read-only caches remain reclaimable"
+        );
+
+        // 2. Inconsistent writable volume carrying RECLAIMABLE without READONLY:
+        //    check --fix detects the inconsistency and clears RECLAIMABLE.
+        write_local(
+            &local_inconsistent_path,
+            CUBESTOR_SYNC_UNSYNCED,
+            CUBESTOR_L_F_DELTA | CUBESTOR_L_F_RECLAIMABLE,
+            false,
+        );
+        let fixed = check(
+            Target::Overlay {
+                local: &local_inconsistent_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(fixed.status_code(), 0, "{}", fixed.render());
+        let repaired_bad = crate::io_util::read_header(
+            open_path(
+                &local_inconsistent_path,
+                libc::O_RDONLY | libc::O_CLOEXEC,
+                0,
+            )
+            .unwrap()
+            .as_raw_fd(),
+        )
+        .unwrap();
+        assert_eq!(
+            repaired_bad.local_flags & CUBESTOR_L_F_RECLAIMABLE,
+            0,
+            "check --fix must clear inconsistent RECLAIMABLE without READONLY"
         );
         let _ = fs::remove_dir_all(&dir);
     }

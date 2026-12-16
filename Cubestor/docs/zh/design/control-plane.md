@@ -112,7 +112,7 @@ local 后端的 `sync` 只接受限速参数，不复制数据（没有 shared�
 - shared 走插件 / gRPC 时：经插件控制面删共享对象，并删本机 local 文件。
 - **local 后端**：只删目录里那一份。
 
-与 reclaim 不同：`delete` 是用户点名删除；`reclaim` 按水位与规则清已 sync 或失去 shared 的 local。详见 [reclaim-and-fallback.md](reclaim-and-fallback.md)。
+与 reclaim 不同：`delete` 是用户点名删除；`reclaim` 按水位与规则清已 `SYNCED`、带 `RECLAIMABLE` 标记（且 shared 为 `FULL`）或失去 shared 的 local。详见 [reclaim-and-fallback.md](reclaim-and-fallback.md)。
 
 ## 典型跨机节奏
 

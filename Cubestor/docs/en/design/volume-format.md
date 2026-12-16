@@ -181,6 +181,8 @@ Local flags:
 - `FOLLOW` (`0x1`): an unchanged page may be read from the local parent.
 - `DELTA` (`0x2`): cloned from a `FULL` baseline. Sync publishes only delta blocks set after the clone.
 - `FALLBACK` (`0x4`): device writes temporarily use the shared file because local space is low.
+- `RECLAIMABLE` (`0x8`): local layer holds no unpublished private writes and is eligible for level-2 reclaim when its shared baseline is `FULL` (requires `READONLY`; writable volumes cannot carry `RECLAIMABLE`; automatically set together with `READONLY` on `sync` and overlay `import`, and explicitly controllable via `prepare` / `clone` / `set-local-flags` and `clear-local-flags`; normal `check --fix` preserves valid `READONLY | RECLAIMABLE` flags and clears `RECLAIMABLE` only when inconsistent, such as without `READONLY` or on a local-backend image, while `shared-cache` read copy-ups preserve it).
+- `READONLY` (`0x10`): volume-level read-only policy marker that advertises the export read-only to frontends, rejects device writes (`EROFS`) and `resize`, while keeping `shared -> local` `shared-cache` read copy-up active (automatically set on `sync` and overlay `import`, and explicitly controllable on `UNSYNCED` volumes via `prepare` / `clone` / `set-local-flags` and `clear-local-flags`).
 
 Local incompatible features (`local incompat_features`):
 - `BLOCK_REMAP` (`0x1`): local physical block numbers and `alloc_bitmap` are independent of the shared baseline; `sync` translates dirty local blocks back to shared by logical page. This bit exists only in the local header (the shared image format is unchanged, so nodes with remap on/off can share one baseline); older binaries without `0x1` support safely refuse to open, `sync`, or `check --fix` remap local files.

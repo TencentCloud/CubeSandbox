@@ -14,11 +14,11 @@ The daemon and `cubestorcli reclaim` share the exact same rules. Before deleting
 | --- | --- |
 | 0 | Delete nothing; on CLI, dry-run that lists level 1 / 2 candidates |
 | 1 | Delete local layers whose matching shared baseline no longer exists (orphans) |
-| 2 | Run level 1 first, then delete `SYNCED` local layers from lowest `priority` to highest until free space reaches `reclaim-high` (default) |
+| 2 | Run level 1 first, then delete local layers marked `SYNCED` or `RECLAIMABLE` (with a matching `FULL` shared baseline) from lowest `priority` to highest until free space reaches `reclaim-high` (default) |
 
 Never deleted at level 2:
 
-- Unsynced local layers (writes not yet published to the shared baseline)
+- Unsynced local layers without the `RECLAIMABLE` local flag (writes not yet published to the shared baseline)
 - Volumes with `FALLBACK` active (currently redirecting writes to the baseline)
 - Volumes currently open by a daemon / device
 
@@ -27,6 +27,26 @@ The daemon runs a pass every `reclaim-interval` seconds (default 60, must be > 0
 `local-dir/.reclaim.lock` serializes `sync` and `reclaim` so reclaim never deletes a volume while `sync` is publishing it.
 
 Higher `priority` values are evicted later at level 2. `--type temporary|snapshot|checkpoint|template|image` simply sets priority to 0 / 10 / 20 / 30 / 40 at creation time.
+
+## `RECLAIMABLE` and `READONLY` local policy flags
+
+Level-2 reclaim treats a local layer as disposable whenever **either** `sync_state == SYNCED` **or** `local_flags` carries **both** `CUBESTOR_L_F_RECLAIMABLE` (`0x8`) and `CUBESTOR_L_F_READONLY` (`0x10`), provided the matching shared baseline exists, carries `CUBESTOR_G_F_FULL`, and passes all safety checks (compatible geometry, no `FALLBACK`, no `follow` cycle, and exclusive lock acquired; follow children are ordered before their parent via `dynamic_priority`). **Writable volumes cannot carry `RECLAIMABLE`.**
+
+`CUBESTOR_L_F_READONLY` (`0x10`) provides volume-level write protection: `device_writes_closed()` rejects all device writes with `EROFS` and `Session::info()` reports `writable = false` so NBD / NVMe / ublk frontends advertise the device read-only, while **keeping `shared -> local` `shared-cache` read copy-up active**.
+
+Lifecycle and control-plane usage:
+
+1. **Automatically set on publication (`sync` / overlay `import`)**: On the origin node, `sync` and overlay `import` mark the local layer `SYNCED` along with both `CUBESTOR_L_F_RECLAIMABLE` and `CUBESTOR_L_F_READONLY` (`SYNCED` itself still enforces published immutability, and setting `READONLY` aligns origin-node caches with cross-node read-only caches).
+2. **Explicitly tagged by the control plane (`prepare` / `clone` / `set-local-flags` / `clear-local-flags`)**: Plain `prepare` and `clone` do not set `RECLAIMABLE` or `READONLY` automatically. When materializing cross-node read-only caches (such as shared OS `image` volumes, cross-node `template`/`snapshot`/`checkpoint` rootfs parents, and snapshot memory volumes), the control plane passes `--readonly --reclaimable` (`--reclaimable` without `READONLY` is rejected; similarly, `clear-local-flags --readonly` is rejected while `RECLAIMABLE` remains set unless `--reclaimable` is also cleared). Offline flag updates use `cubestorcli set-local-flags` and `cubestorcli clear-local-flags` (exposing only `--readonly` and `--reclaimable`; internal flags `follow`, `delta`, and `fallback` cannot be modified manually).
+3. **Preserved on reads and `shared-cache` copy-up**: Caching clean baseline pages into the local layer (`CUBESTOR_FROM_SHARED`) creates no unpublished writes and preserves both `RECLAIMABLE` and `READONLY`.
+4. **Automatically clearing `RECLAIMABLE` on unpublished local changes**:
+   - **First device write** (`pwrite` / `write_zeroes`): On writable volumes without `READONLY`, `stamp_device_write()` clears `RECLAIMABLE` in memory and in the mapped local header and marks `flags_dirty` so flush persists it.
+   - **Entering `shared_fallback`**: `enter_shared_fallback()` explicitly clears `RECLAIMABLE`.
+   - **Resizing (`cubestorcli resize`)**: Rejects volumes carrying `READONLY`; clears `RECLAIMABLE` when growing a writable volume.
+   - **Offline repair (`cubestorcli check --fix`)**: Regular metadata repair leaves valid `READONLY | RECLAIMABLE` flags intact (so repaired read-only caches remain reclaimable); `check --fix` clears `RECLAIMABLE` only when it detects an inconsistent flag combination (e.g., `RECLAIMABLE` without `READONLY` or on a local-backend image).
+5. **Never inherited by `clone`**: A newly cloned child rebuilds `local_flags` from `FOLLOW`/`DELTA` (plus any explicitly requested policy flags) and does not inherit `RECLAIMABLE` or `READONLY` from its parent.
+
+Log reporting preserves backward compatibility: level-2 candidates report `reason=synced` when `sync_state == SYNCED`, and `reason=reclaimable` when eligible solely via `CUBESTOR_L_F_RECLAIMABLE`. Both `0x8` and `0x10` are compatible local flags safely ignored by older binaries.
 
 ## Watermarks
 
@@ -43,7 +63,7 @@ Both reclaim and fallback respond to low local disk space, with different roles:
 **Fallback** acts on the device write path: when local free space drops to or below `shared-fallback-low` (default 2048 MiB), new device writes go to the shared baseline instead of the local layer, the local map entry clears to `ABSENT`, and `FALLBACK` is set. Writes return to the local layer once free space recovers to `shared-fallback-high` (default 4096 MiB). This is a single-node emergency escape hatch, not a multi-writer protocol — concurrent fallback writes from multiple nodes to the same baseline would overwrite each other.
 
 - Non-remap volumes merge the loaded local `alloc_bitmap` prefix into shared on fallback entry so shared never allocates a block already claimed locally.
-- Volumes with `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` isolate the shared bitmap in a lazily initialized `SharedAllocTrack`: local `alloc_bitmap` is never merged into shared, local `alloc_loaded` is preserved, and moving a page to shared releases its old local `lblk` bit so repeated fallback cycles never leak local block slots. Level 2 reclaim still skips remap volumes while `FALLBACK` or `UNSYNCED`, and can safely reclaim them once `SYNCED`.
+- Volumes with `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` isolate the shared bitmap in a lazily initialized `SharedAllocTrack`: local `alloc_bitmap` is never merged into shared, local `alloc_loaded` is preserved, and moving a page to shared releases its old local `lblk` bit so repeated fallback cycles never leak local block slots. Level 2 reclaim still skips remap volumes while `FALLBACK` or `UNSYNCED` without `RECLAIMABLE`, and can safely reclaim them once `SYNCED` or marked `RECLAIMABLE` (with a `FULL` shared baseline).
 
 Because fallback puts the hot path onto shared storage, performance and stability drop sharply. Monitor local capacity in production and treat fallback strictly as a last resort.
 
