@@ -204,7 +204,7 @@ func TestRolloutStatusBlocksInPlacePVM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	current.Status.NodeInfo.KernelVersion = "6.6.117-45.16.cubesandbox.oc9.x86_64"
+	current.Status.NodeInfo.KernelVersion = "6.6.117-45.20.cubesandbox.oc9.x86_64"
 	if _, err := client.CoreV1().Nodes().Update(ctx, current, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}

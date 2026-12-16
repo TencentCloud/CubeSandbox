@@ -139,7 +139,7 @@ reboot
 # 确认内核版本
 uname -r
 # 期望输出包含：cubesandbox
-# （RPM 例如 6.6.117-45.16.cubesandbox.oc9.x86_64；DEB 为 *-opencloudos9.cubesandbox.pvm.host*）
+# （RPM 例如 6.6.117-45.20.cubesandbox.oc9.x86_64；DEB 为 *-opencloudos9.cubesandbox.pvm.host*）
 
 # 加载 PVM KVM 模块
 modprobe kvm_pvm

@@ -139,7 +139,7 @@ After rebooting, confirm you are running the PVM kernel and that the KVM module 
 # Confirm the kernel version
 uname -r
 # Expected output contains: cubesandbox
-# (RPM: e.g. 6.6.117-45.16.cubesandbox.oc9.x86_64; DEB: *-opencloudos9.cubesandbox.pvm.host*)
+# (RPM: e.g. 6.6.117-45.20.cubesandbox.oc9.x86_64; DEB: *-opencloudos9.cubesandbox.pvm.host*)
 
 # Load the PVM KVM module
 modprobe kvm_pvm
