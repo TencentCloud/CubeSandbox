@@ -25,6 +25,12 @@ assert_report_line() {
 	fi
 }
 
+# This path must work without the SDK or a running deployment.
+preview="$(main delete-bench --preview --population 50 --rounds 1)"
+[[ "$preview" == *"timed deletes 86"* ]]
+printf 'PASS: SDK deletion preview\n'
+"$PYTHON_BIN" -B -m unittest discover -s "$SCRIPT_DIR" -p 'test_cubebench_delete.py'
+
 tmp_root="$(mktemp -d)"
 trap 'rm -rf "$tmp_root"' EXIT
 

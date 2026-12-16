@@ -1,7 +1,8 @@
 # 性能测试
 
-`tests/perf` 包含三组测试：
+`tests/perf` 提供以下性能测试。
 
+- `cubebench.sh delete-bench` 使用 Python SDK 测量固定存量下的并发删除性能。
 - `cubebench.sh`：通用性能测试，覆盖冷启动、部署密度、快照、回滚、克隆、暂停和恢复，生成 Markdown 报告。
 - `cubebench_jfs_local.py` / `cubebench_jfs_cross_node.py` / `cubebench_jfs_report.py`：在控制节点本机执行 JuiceFS 本地与跨节点生命周期测试，并将 JSON 渲染为 Markdown 表格。
 - `cubebench_cubestor_local.py` / `cubebench_cubestor_cross_node.py` / `cubebench_cubestor_report.py`：在控制节点本机执行 Cubestor 本地与跨节点生命周期测试，并将 JSON 渲染为 Markdown 表格。
@@ -23,6 +24,37 @@ make -C examples/cube-bench
 测试会创建大量沙箱。应按 `cubebench.sh` 文件开头的说明提高各 Cubelet 节点的 `host.quota`，否则结果可能受调度配额限制。
 
 > **警告：** `run` 会在每项测试前删除集群所有节点上的全部现有沙箱，但不会删除模板。脚本默认要求交互确认；仅应在确认可清空的测试集群使用 `-y` 或 `CUBE_BENCH_YES=1`。
+
+### SDK 并发删除
+
+`delete-bench` 单独执行，不加入 `run`。它只删除本次创建并取得 ID 的沙箱，不调用集群清空命令。请在专用集群上使用已就绪的模板，先检查配额和内存余量。
+
+```bash
+# 预览执行计划，无需安装 SDK 或连接集群
+bash tests/perf/cubebench.sh delete-bench --population 250 --preview
+
+# 在虚拟环境中安装当前仓库的 SDK
+python3 -m pip install -e ./sdk/python
+export CUBE_API_URL=http://127.0.0.1:3000
+export CUBE_TEMPLATE_ID='<ready-template-id>'
+# 如部署需要认证，请在环境中设置 CUBE_API_KEY
+bash tests/perf/cubebench.sh delete-bench --population 250 \
+  --levels 1,5,10,20,50 --rounds 3 --output ./delete-250
+```
+
+`--population` 指定每批开始时本次测试中处于 `running` 状态的沙箱数。默认按 1、5、10、20、50 的顺序各执行一批，共 3 轮，合计 258 个计时请求。并发数不得超过存量。每批前补足存量并逐个核实状态，创建和核验耗时不计入删除延迟。可用 `--create-workers` 控制准备和清理的并发数，默认为 8。
+
+输出目录须为新目录。省略 `--output` 时会创建临时目录并打印路径。`summary.json` 保存参数、逐请求记录、错误和未确认清理的 ID，`report.md` 每批一行。
+
+| 指标 | 测量口径 |
+|---|---|
+| SDK P50 / P95 | 同一批中单个 `Sandbox.kill()` 调用的耗时，按 nearest rank 计算。并发为 1 时只有一个样本 |
+| Last response | 从同步发起删除到最后一个 SDK 调用返回 |
+| All absent | 从同步发起删除到所有目标的 `get_info()` 都返回 404。查询在全部删除调用返回后开始，包含轮询开销，不能证明底层资源已全部释放 |
+
+确认阶段默认每 0.1 秒重查一次，最多等待 30 秒，可通过 `--poll-interval` 和 `--confirm-timeout` 调整。进行中的 SDK 请求受自身 HTTP 超时限制。删除请求返回 404 也计为错误。出现错误时停止后续批次、尝试清理并以非零状态退出。
+
+沙箱的空闲超时 `--ttl` 默认为 1800 秒，应覆盖整次运行。若创建响应丢失或进程被强制终止，请根据启动时打印的 `cubebench_run` 元数据标记核对残留沙箱。脚本不会按名称或模板推断归属。
 
 ### 常用命令
 
@@ -279,5 +311,6 @@ python3 tests/perf/cubebench_cubestor_cross_node.py --help
 离线单元测试不会连接真实集群：
 
 ```bash
+make cubebench-test
 python3 -m unittest discover -s tests/perf -p 'test_*_bench.py'
 ```
