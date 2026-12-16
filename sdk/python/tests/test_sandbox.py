@@ -2556,6 +2556,55 @@ class TestFilesystem:
                 with pytest.raises(IOError, match="path not found"):
                     list(watcher)
 
+    def test_watch_dir_truncated_header_raises(self):
+        """A stream cut off mid-frame-header raises instead of ending silently."""
+        sb = make_sandbox()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=httpx.ByteStream(b"\x00\x00\x00"))
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            with sb.files.watch_dir("/tmp/test") as watcher:
+                with pytest.raises(IOError, match="partial message"):
+                    list(watcher)
+
+    def test_watch_dir_truncated_payload_raises(self):
+        """A stream cut off mid-frame-payload raises instead of ending silently."""
+        sb = make_sandbox()
+        payload = b'{"filesystem":{"name":"a.txt","type":"EVENT_TYPE_CREATE"}}'
+        body = struct.pack(">bI", 0, len(payload)) + payload[: len(payload) // 2]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=httpx.ByteStream(body))
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            with sb.files.watch_dir("/tmp/test") as watcher:
+                with pytest.raises(IOError, match="partial message"):
+                    list(watcher)
+
+    def test_watch_dir_transport_error_raises(self):
+        """A transport error mid-stream propagates instead of ending silently."""
+        sb = make_sandbox()
+
+        class BrokenStream(httpx.SyncByteStream):
+            def __iter__(self):
+                raw = b'{"filesystem":{"name":"a.txt","type":"EVENT_TYPE_CREATE"}}'
+                yield struct.pack(">bI", 0, len(raw)) + raw
+                raise httpx.ReadError("connection reset")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=BrokenStream())
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            with sb.files.watch_dir("/tmp/test") as watcher:
+                iterator = iter(watcher)
+                assert next(iterator)["name"] == "a.txt"
+                with pytest.raises(httpx.ReadError):
+                    next(iterator)
+
     def test_watch_dir_http_error(self):
         sb = make_sandbox()
 
