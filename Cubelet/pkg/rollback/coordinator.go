@@ -197,8 +197,8 @@ func (c *Coordinator) lockID(id string) func() {
 	return mu.Unlock
 }
 
-// Prepare commits the resume intent and any caller-owned recovery data before
-// resource allocation can remove the original metadata. Allocation has not started.
+// Prepare reserves the ID in memory. Until BeginAllocation persists the intent
+// and recovery data, a crash leaves no new resources to roll back.
 func (c *Coordinator) Prepare(id, namespace, requestID string, recovery json.RawMessage) (*Task, error) {
 	if id == "" {
 		return nil, errors.New("empty rollback sandbox ID")
@@ -209,9 +209,6 @@ func (c *Coordinator) Prepare(id, namespace, requestID string, recovery json.Raw
 		return nil, fmt.Errorf("rollback for %s is pending", id)
 	}
 	r := Record{Version: 1, ID: id, Namespace: namespace, RequestID: requestID, Preparing: true, Recovery: slices.Clone(recovery)}
-	if err := c.store.save(r); err != nil {
-		return nil, persistErr(err)
-	}
 	t := &Task{id: r.ID, owner: c, record: r}
 	t.preparing.Store(true)
 	c.mu.Lock()

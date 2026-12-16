@@ -143,11 +143,13 @@ func (j *journal) save(r Record) error {
 	return nil
 }
 
+// Only completed records are removed. If an unsynced unlink is lost on
+// restart, recovery sees Completed and skips resource cleanup.
 func (j *journal) remove(id string) error {
 	if err := os.Remove(j.path(id)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	return j.syncDir()
+	return nil
 }
 
 func (j *journal) syncDir() error {
