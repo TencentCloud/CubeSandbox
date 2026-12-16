@@ -236,14 +236,14 @@ EOF
     exit 1
   fi
 
-  # (b) Plain-dir DATA_SHARED under DATA_CUBELET=/data in main()
+  # (b) Plain-dir DATA_SHARED under DATA_CUBELET=/data/cube in main()
   MOUNTINFO_FILE="${TMP_DIR}/mountinfo-ancestor"
   cat >"${MOUNTINFO_FILE}" <<'EOF'
 25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
-100 25 259:1 / /data rw,relatime shared:50 - ext4 /dev/nvme0n1 rw
+100 25 259:1 / /data/cube rw,relatime shared:50 - ext4 /dev/nvme0n1 rw
 EOF
-  DATA_CUBELET="/data"
-  DATA_SHARED="/data/shared"
+  DATA_CUBELET="/data/cube"
+  DATA_SHARED="/data/cube/shared"
   LOOPBACK_IMAGE_PATH="/mnt/custom-xfs.img"
   DRY_RUN=1
   id() { echo 0; }
@@ -252,7 +252,7 @@ EOF
     echo "FAIL: main() must return non-zero when DATA_CUBELET is ancestor of DATA_SHARED" >&2
     exit 1
   fi
-  if printf '%s\n' "${out}" | grep -q 'DRY_RUN: umount -- /data'; then
+  if printf '%s\n' "${out}" | grep -q 'DRY_RUN: umount -- /data/cube'; then
     echo "FAIL: main() must skip DATA_CUBELET BEFORE unmounting when it contains DATA_SHARED; got: ${out}" >&2
     exit 1
   fi
@@ -304,9 +304,9 @@ EOF
   assert_eq "retries 4 times then stops without unmounting parent" "${expected}" "$(cat "${TMP_DIR}/umount-7.log")"
 )
 
-# 8. Pure-bash normalize_abs_path and validate_cleanup_dir reject unsafe paths.
+# 8. Pure-bash normalize_abs_path and validate_cleanup_dir reject unsafe and top-level paths.
 (
-  for bad in "" "/" "////" "relative/path" "/data/../etc" "/data/./cubelet"; do
+  for bad in "" "/" "////" "/data" "/usr" "/var" "/tmp" "relative/path" "/data/../etc" "/data/./cubelet"; do
     norm="$(normalize_abs_path "${bad}")"
     if validate_cleanup_dir DATA_CUBELET "${norm}" 2>/dev/null; then
       echo "FAIL: unsafe path '${bad}' (normalized '${norm}') must be rejected" >&2
@@ -359,6 +359,62 @@ EOF
   out="$(main 2>&1)"
   if ! printf '%s\n' "${out}" | grep -q 'DRY_RUN: rm -rf -- /mnt/custom-cubelet-xfs.img'; then
     echo "FAIL: expected custom LOOPBACK_IMAGE_PATH removal; got: ${out}" >&2
+    exit 1
+  fi
+)
+
+# 11. Symlinked ancestor (e.g. /data -> /mnt/ssd/data): mountinfo records the
+#     canonicalized path, so query_mountinfo/is_mounted/unmount_managed_tree
+#     must resolve symlinks and unmount nested JuiceFS + loopback XFS cleanly.
+(
+  real_base="${TMP_DIR}/real-ssd/data"
+  link_base="${TMP_DIR}/data-link"
+  mkdir -p "${real_base}/cubelet/storage/cubestor/share"
+  ln -s "${real_base}" "${link_base}"
+  canon_cubelet="$(resolve_mount_path "${link_base}/cubelet")"
+  MOUNTINFO_FILE="${TMP_DIR}/mountinfo-symlink"
+  cat >"${MOUNTINFO_FILE}" <<EOF
+25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+100 25 7:0 / ${canon_cubelet} rw,relatime shared:50 - xfs /dev/loop0 rw,prjquota
+101 100 0:60 / ${canon_cubelet}/storage/cubestor/share rw,relatime shared:51 - fuse.juicefs JuiceFS:cubestor rw
+EOF
+  DATA_CUBELET="${link_base}/cubelet"
+  DRY_RUN=0
+  install_fake_umount "${TMP_DIR}/umount-11.log"
+  if ! is_mounted "${DATA_CUBELET}"; then
+    echo "FAIL: is_mounted must detect mount through symlinked ancestor" >&2
+    exit 1
+  fi
+  unmount_managed_tree "${DATA_CUBELET}" "${TMP_DIR}/shared" >/dev/null
+  expected="$(printf '%s\n' \
+    "${canon_cubelet}/storage/cubestor/share" \
+    "${canon_cubelet}")"
+  assert_eq "unmounts nested JuiceFS and parent through symlinked ancestor" "${expected}" "$(cat "${TMP_DIR}/umount-11.log")"
+  if is_mounted "${DATA_CUBELET}"; then
+    echo "FAIL: symlinked DATA_CUBELET must be unmounted" >&2
+    exit 1
+  fi
+)
+
+# 12. Target-level stacked mount: a self-bind stacked over an operator NFS mount
+#     on DATA_CUBE_SHIM peels ONLY the top self-bind, leaves the operator NFS
+#     mount intact, and returns non-zero so the directory is not removed.
+(
+  MOUNTINFO_FILE="${TMP_DIR}/mountinfo-target-stacked"
+  cat >"${MOUNTINFO_FILE}" <<'EOF'
+25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+100 25 0:80 /export/shim /data/cube-shim rw,relatime shared:50 - nfs4 10.0.0.1:/export/shim rw
+101 100 0:80 /export/shim /data/cube-shim rw,relatime shared:51 - nfs4 10.0.0.1:/export/shim rw
+EOF
+  DRY_RUN=0
+  install_fake_umount "${TMP_DIR}/umount-12.log"
+  if unmount_managed_tree "/data/cube-shim" "/data/shared" >/dev/null 2>&1; then
+    echo "FAIL: target-level self-bind over operator NFS must return non-zero" >&2
+    exit 1
+  fi
+  assert_eq "peels only the top self-bind on target" "/data/cube-shim" "$(cat "${TMP_DIR}/umount-12.log")"
+  if ! is_mounted "/data/cube-shim"; then
+    echo "FAIL: underlying operator NFS mount at /data/cube-shim must remain mounted" >&2
     exit 1
   fi
 )

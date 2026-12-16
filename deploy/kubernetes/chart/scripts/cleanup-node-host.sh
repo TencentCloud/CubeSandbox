@@ -53,10 +53,32 @@ normalize_abs_path() {
   printf '%s\n' "${p}"
 }
 
+# Resolves symlinks along an existing path (or its deepest existing ancestor)
+# so mountinfo lookups match Linux's canonicalized mountpoint entries (e.g.
+# /data -> /mnt/ssd/data). Falls back to the normalized literal path when the
+# path does not exist on this host (such as synthetic mountinfo test fixtures).
+resolve_mount_path() {
+  local p="$1" resolved=""
+  [[ -n "${p}" ]] || return 0
+  if command -v realpath >/dev/null 2>&1; then
+    resolved="$(realpath -m -- "${p}" 2>/dev/null || true)"
+  fi
+  if [[ -z "${resolved}" ]] && command -v readlink >/dev/null 2>&1; then
+    resolved="$(readlink -f -- "${p}" 2>/dev/null || true)"
+  fi
+  if [[ -n "${resolved}" ]]; then
+    normalize_abs_path "${resolved}"
+  else
+    printf '%s\n' "${p}"
+  fi
+}
+
 validate_cleanup_dir() {
   local name="$1"
   local val="$2"
-  if [[ -z "${val}" || "${val}" != /* || "${val}" == "/" || "/${val}/" == *"/../"* || "/${val}/" == *"/./"* ]]; then
+  # Require an absolute path at least two components deep (rejects /, /data,
+  # /usr, /var, /tmp, etc.) with no . or .. segments.
+  if [[ -z "${val}" || "${val}" != /*/* || "/${val}/" == *"/../"* || "/${val}/" == *"/./"* ]]; then
     echo "refusing unsafe ${name} path: '${val}'" >&2
     return 1
   fi
@@ -80,14 +102,16 @@ is_same_or_ancestor() {
 #                   unmanaged - any other mount (operator disks/NFS/binds/etc.)
 query_mountinfo() {
   local mode="$1"
-  local target="$2"
-  local protected="${3:-}"
+  local target protected cubelet
+  target="$(resolve_mount_path "$2")"
+  protected="$(resolve_mount_path "${3:-}")"
+  cubelet="$(resolve_mount_path "${DATA_CUBELET}")"
   [[ -n "${target}" && "${target}" != "/" && -r "${MOUNTINFO_FILE}" ]] || return 1
 
   MODE="${mode}" \
   TARGET_PATH="${target}" \
   PROTECTED_PATH="${protected}" \
-  CUBELET_ROOT="${DATA_CUBELET}" \
+  CUBELET_ROOT="${cubelet}" \
   awk '
     function unescape_mountinfo(s,    out, i, len, c, oct, val) {
       out = ""
@@ -313,26 +337,34 @@ unmount_managed_tree() {
   fi
 
   # Unmount the target directory itself (peeling any stacked self-bind layers first).
+  local resolved_target
+  resolved_target="$(resolve_mount_path "${target}")"
   if [[ "${DRY_RUN}" == "1" ]]; then
-    if is_mounted "${target}"; then
-      unmount_once "${target}"
+    if is_mounted "${resolved_target}"; then
+      unmount_once "${resolved_target}"
     fi
     return 0
   fi
   pass=0
-  while (( pass < max_passes )) && info="$(query_mountinfo exact "${target}")"; do
+  while (( pass < max_passes )) && info="$(query_mountinfo exact "${resolved_target}")"; do
     pass=$((pass + 1))
-    if ! unmount_once "${target}" "${info#*$'\t'}"; then
-      return 1
+    local is_sb="${info%%$'\t'*}"
+    local fs="${info#*$'\t'}"
+    if [[ "${is_sb}" != "1" ]]; then
+      # Only unmount a non-self-bind target mount when it is Cubelet's XFS
+      # mount (e.g. loopback XFS at DATA_CUBELET); never unmount an unexpected
+      # underlying operator mount (such as NFS or ext4).
+      if [[ "${target}" == "${DATA_CUBELET}" && "${fs}" == "xfs" ]]; then
+        unmount_once "${resolved_target}" "${fs}" || return 1
+      fi
+      break
     fi
-    # Stop after peeling a non-self-bind mount (e.g. loopback XFS) so we never
-    # touch an unexpected underlying mount on the same directory.
-    [[ "${info%%$'\t'*}" == "1" ]] || break
+    unmount_once "${resolved_target}" "${fs}" || return 1
   done
-  if ! [[ -r "${MOUNTINFO_FILE}" ]] && is_mounted "${target}"; then
-    unmount_once "${target}" || return 1
+  if ! [[ -r "${MOUNTINFO_FILE}" ]] && is_mounted "${resolved_target}"; then
+    unmount_once "${resolved_target}" || return 1
   fi
-  if is_mounted "${target}"; then
+  if is_mounted "${resolved_target}"; then
     log "WARNING: ${target} is still mounted; skipping removal"
     return 1
   fi
@@ -386,8 +418,10 @@ main() {
   run rm -rf -- "${BOOTSTRAP_STATE}"
 
   log "unmounting dataplane host mounts created for Big Pod"
+  local resolved_shared
+  resolved_shared="$(resolve_mount_path "${DATA_SHARED}")"
   for dir in "${DATA_CUBELET}" "${DATA_CUBE_SHIM}" "${DATA_CUBE_SHARED}" "${TMP_CUBE}"; do
-    if is_same_or_ancestor "${dir}" "${DATA_SHARED}"; then
+    if is_same_or_ancestor "${dir}" "${DATA_SHARED}" || is_same_or_ancestor "$(resolve_mount_path "${dir}")" "${resolved_shared}"; then
       log "WARNING: ${dir} contains DATA_SHARED (${DATA_SHARED}); skipping unmount and removal of ${dir}"
       cleanup_failed=1
       continue
