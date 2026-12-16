@@ -1906,10 +1906,9 @@ func isDuplicateAliasError(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
-// isDeadlockError reports transient lock errors worth one retry in the alias
-// release+claim transaction: InnoDB deadlock (1213) / lock-wait-timeout (1205),
-// and the PostgreSQL equivalents 40P01 (deadlock_detected) / 55P03
-// (lock_not_available).
+// isDeadlockError reports transient lock errors worth one transaction retry:
+// InnoDB deadlock (1213) / lock-wait-timeout (1205), and the PostgreSQL
+// equivalents 40P01 (deadlock_detected) / 55P03 (lock_not_available).
 func isDeadlockError(err error) bool {
 	var mysqlErr *mysql.MySQLError
 	if errors.As(err, &mysqlErr) && (mysqlErr.Number == 1205 || mysqlErr.Number == 1213) {
