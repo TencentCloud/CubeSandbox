@@ -237,6 +237,27 @@ Configuration rules:
 
 Restart CubeMaster and every updated Cubelet node for the new registration to take effect.
 
+### 3.4 Volume Performance Tuning
+
+Edit Cubelet's `config.toml` on each compute node and restart Cubelet. The defaults are:
+
+```toml
+[plugins."io.cubelet.internal.v1.storage"]
+  virtiofs_thread_pool_size = 0
+  virtiofs_cache            = "auto"  # auto | always | none
+  virtiofs_readdirplus      = true
+  virtiofs_writeback        = false
+  virtiofs_xattr            = false   # Enable only if the backend supports xattrs and the app needs them
+```
+
+- **Concurrent I/O on network storage**: Try `virtiofs_thread_pool_size = 4` to process independent requests in parallel with four workers per queue. At low concurrency, keep `0` (serial) to avoid scheduling overhead.
+- **Frequent directory scans or attribute lookups**: Keep `"auto"` and `virtiofs_readdirplus = true`. Directory listings fetch file attributes, and the guest caches entries and attributes for one second, reducing subsequent `stat` requests.
+- **Writes shared across sandboxes**: Set `virtiofs_cache = "none"` to see external changes immediately. Under `"auto"`, already-open file descriptors may keep reading cached pages after external writes or a memory snapshot rollback; `"none"` disables `readdirplus` and `writeback` and increases backend requests.
+- **Frequent small writes**: A single writer can use `virtiofs_writeback = true` to batch writes. Leave it off if you might roll back a memory snapshot after external changes to the files.
+- **Extended attributes (upgrade note)**: Volumes now default to `virtiofs_xattr = false` (previously enabled implicitly) to avoid unnecessary `getxattr` overhead. Set `virtiofs_xattr = true` if workloads rely on `user.*` xattrs, `setcap`, or SELinux labels on volumes or host mounts.
+
+On resume or creation from a memory snapshot, matching volumes use the destination node's pool size (including `0`) and retain the snapshot's cache policy. Running devices do not resize their pools. Older devices that negotiated `VIRTIO_F_IN_ORDER` stay serial. Upgrade Cubelet and CubeShim together so hotplug mounts and thread pool settings take effect.
+
 ---
 
 ## 4. Using Volumes

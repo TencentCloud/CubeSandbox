@@ -98,9 +98,54 @@ func TestVirtiofsSpecOptsSameDevicesForEveryStart(t *testing.T) {
 			require.Equal(t, tt.wantRemap, devices[1].VirtioBackendFsConfig.RemapFilter)
 			require.Equal(t, []virtiofs.VirtioFsMount{{ContainerPath: "/mnt/ro", ReadOnly: true}}, devices[0].Mounts)
 			require.Equal(t, []virtiofs.VirtioFsMount{{ContainerPath: "/mnt/rw"}}, devices[1].Mounts)
+			require.NotNil(t, devices[0].VirtioBackendFsConfig.Xattr)
+			require.False(t, *devices[0].VirtioBackendFsConfig.Xattr)
+			require.NotNil(t, devices[0].VirtioBackendFsConfig.KillprivV2)
+			require.False(t, *devices[0].VirtioBackendFsConfig.KillprivV2)
+			require.Equal(t, constants.VirtiofsCacheAuto, devices[0].VirtioBackendFsConfig.Cache)
+			require.False(t, devices[0].VirtioBackendFsConfig.Writeback)
+			require.False(t, devices[1].VirtioBackendFsConfig.Writeback)
+			require.NotNil(t, devices[0].VirtioBackendFsConfig.NoReaddirplus)
+			require.False(t, *devices[0].VirtioBackendFsConfig.NoReaddirplus)
+			require.Zero(t, devices[0].VirtioBackendFsConfig.ThreadPoolSize)
 			require.Nil(t, devices[0].RateLimiter)
 		})
 	}
+}
+
+func TestVirtiofsSpecOptsAppliesVirtiofsConfig(t *testing.T) {
+	t.Parallel()
+
+	flowOpts := &workflow.CreateContext{
+		ReqInfo:     &cubebox.RunCubeSandboxRequest{InstanceType: cubebox.InstanceType_cubebox.String()},
+		StorageInfo: hostDirStorage(),
+	}
+	opts, err := virtiofsSpecOptsWithConfig(context.Background(), flowOpts, hostDirContainer(), storage.VirtiofsOptions{
+		ThreadPoolSize: 2,
+		Cache:          constants.VirtiofsCacheNone,
+		CacheName:      "none",
+		Writeback:      true,
+		NoReaddirplus:  true,
+		Xattr:          true,
+	})
+	require.NoError(t, err)
+	spec := applySpecOpts(t, context.Background(), opts)
+	var devices []virtiofs.VirtiofsConfig
+	require.NoError(t, json.Unmarshal([]byte(spec.Annotations[constants.AnnotationVirtiofsVolumes]), &devices))
+	require.Len(t, devices, 2)
+
+	// readonly device: writeback stays false, xattr+killpriv_v2 both true.
+	require.True(t, *devices[0].VirtioBackendFsConfig.Xattr)
+	require.True(t, *devices[0].VirtioBackendFsConfig.KillprivV2)
+	require.False(t, devices[0].VirtioBackendFsConfig.Writeback)
+	require.True(t, *devices[0].VirtioBackendFsConfig.NoReaddirplus)
+	require.Equal(t, constants.VirtiofsCacheNone, devices[0].VirtioBackendFsConfig.Cache)
+	require.Equal(t, 2, devices[0].VirtioBackendFsConfig.ThreadPoolSize)
+
+	// writable device: writeback is propagated, xattr+killpriv_v2 both true.
+	require.True(t, *devices[1].VirtioBackendFsConfig.Xattr)
+	require.True(t, *devices[1].VirtioBackendFsConfig.KillprivV2)
+	require.True(t, devices[1].VirtioBackendFsConfig.Writeback)
 }
 
 func TestVirtiofsSpecOptsOrdersParentBeforeNestedChild(t *testing.T) {

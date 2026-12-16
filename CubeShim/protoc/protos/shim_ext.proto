@@ -41,6 +41,16 @@ message HotplugVirtioFsRequest {
 	string mount_path = 4;
 	// Mount the share read-only in the guest and in the container.
 	bool read_only = 5;
+	// Enable virtiofs extended attributes (also enables killpriv_v2).
+	bool xattr = 6;
+	// Worker thread pool size for the virtiofs request queue (0 = serial).
+	uint32 thread_pool_size = 7;
+	// Cache policy: "" or "auto" (default), "always", "none".
+	string cache = 8;
+	// Enable writeback caching (ignored when read_only or cache is none).
+	bool writeback = 9;
+	// Disable FUSE READDIRPLUS.
+	bool no_readdirplus = 10;
 }
 
 message HotplugVirtioFsResponse {
