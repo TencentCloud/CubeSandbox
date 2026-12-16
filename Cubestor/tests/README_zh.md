@@ -103,6 +103,8 @@ cubestor-verify <regression|special|perf|soak|all|cleanup> [选项]
 | `reg.backend_conformance.local` | local 后端 |
 | `reg.nbd_protocol` | 导出列表、structured reply、block status、fast zero、畸形连接、流水线断开 |
 | `reg.overlay_lifecycle` | 创建、flush、sync、克隆、在线删 base、diff、check、export，以及 `--follow false` 重启后继续读 |
+| `reg.data_correctness_matrix` | 覆盖写、RMW、写零、flush、sync、clone、prepare、delete 的逐字节影子树校验 |
+| `reg.local_block_remap` | `local-block-remap` 稀疏本地层覆盖写、读缓存、RMW、写零、sync 回源、follow 克隆、check 与冷读校验 |
 | `reg.local_lifecycle` | local 的创建、在线克隆、flush、list、delete |
 | `reg.kernel_io_fs_mmap.<backend>` | 挂载、`devices`、libaio 双遍校验、ext4 挂载和 mmap、detach 栅栏 |
 | `ctl.*` | 已实现的 cubestorcli 成功路径和缺参数、重名、非法名字、未知命令 |

@@ -49,13 +49,13 @@ Cubestor 不把 NBD/NVMe/ublk 暴露到外网。跨机靠共享基线，不靠�
 2. 在 `local-dir` 建本地文件：复制全局头，清掉 `FULL`，`last_sync_time` 置 0。
 3. 复制第一段元数据之前的前缀（本地头空位、日志预留、对齐空洞）。
 4. **不**复制各段映射、位图和数据。本地映射为空，读时再去共享基线取。
-5. 写上本节点本地头（名字、uuid 等）。
+5. 写上本节点本地头（名字、uuid 等）。若配置启用了 `local-block-remap = true`（或命令行传入 `--local-block-remap=true`），同步在本地头 `local_incompat_features` 置 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`（`0x1`）。
 
-`attach` 在 overlay 且配置了两个目录时，若本地层缺失，会先做一次 prepare。
+`attach` 在 overlay 且配置了两个目录时，若本地层缺失，会先做一次 prepare（同样继承配置或运行中 `cubestord` 的 `local-block-remap` 策略）。
 
 local 后端没有第二份文件，`prepare` 直接成功。
 
-同机若 local 已存在，一般不必再 prepare；重复准备会按实现拒绝或跳过已有文件（以命令报错为准）。
+同机若已存在有效的本地层，重复 `prepare` 直接复用原文件并保持其原有的 `local_incompat_features` 标记不变；需要切换 `local-block-remap` 标记时须先删除该本地层再重新 `prepare`。
 
 ## clone
 
@@ -66,7 +66,7 @@ local 后端没有第二份文件，`prepare` 直接成功。
 ### 同机：源卷 local 在
 
 1. **整份复制** local 源 → local 目标，shared 源 → shared 目标（若 overlay）。
-2. 只改目标 **local** 上需要变的字段：priority、名字、uuid、`base_name` / `base_uuid`、克隆时间、`FOLLOW` 等。不清整页重写全局头。
+2. 只改目标 **local** 上需要变的字段：priority、名字、uuid、`base_name` / `base_uuid`、克隆时间、`FOLLOW` 等。不清整页重写全局头，并保留父卷原有的 `local_incompat_features`（例如 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`）。
 3. shared 目标先原样复制；其 `priority` 等留给后续 `sync` 再改。
 4. 源已发布且基线带 `FULL` 时，子卷带 `DELTA`：之后子卷 `sync` 只交变更位为 1 的块。
 5. 默认 `--follow false`；传入 `--follow true` 时在本地头写入 `FOLLOW`，未改写块可读同目录不可变父卷（见 [overlay-backend.md](overlay-backend.md) 跟随一节）。
@@ -90,7 +90,7 @@ local 后端没有第二份文件，`prepare` 直接成功。
 
 1. 锁：挡住同机 reclaim；在线时守护进程已占 local 排他锁，则按在线发布路径，不再抢 shared 排他锁那一套细节见 [storage-plugin.md](storage-plugin.md) / [reclaim-and-fallback.md](reclaim-and-fallback.md)。
 2. 选出要交的块：带 `DELTA` 时跳过变更位仍为 0 的块；映射带「来自共享」的块也跳过；显式零写成基线显式零。
-3. 在基线分配位图里占住物理块号，再写数据与映射。**分配位图先于块映射**落到基线，避免别人克隆时看到「映射已指向、位图未占用」。
+3. 在基线分配位图里占住物理块号，再写数据与映射。**分配位图先于块映射**落到基线，避免别人克隆时看到「映射已指向、位图未占用」。对于带 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` 的卷，不再把本地 `alloc_bitmap` 合并给基线，而是按逻辑页转换回源：覆盖写原位写回 `shared[sblk]`（不改 `shared_map` / `shared.alloc`），新增页由 `shared_map` 存活集顺序分配新 `sblk`（先按 `lblk` 排序实现本地读与远端写双向顺序化），`CUBESTOR_ZERO` 对已有 `shared[sblk]` 原位打洞。
 4. 成功后：shared 置 `FULL`、更新 `last_sync_time`；local 的 `sync_state` 变为已发布。
 5. 已发布的 local **不能再 sync**；要继续改，先 `clone` 出新层再写、再 sync。
 

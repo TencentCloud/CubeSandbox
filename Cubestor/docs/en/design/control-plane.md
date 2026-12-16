@@ -49,11 +49,13 @@ Used when this host has **no** local layer yet but the shared baseline exists (t
 2. Create the local file: copy the global header, clear `FULL`, set `last_sync_time` to 0.
 3. Copy the prefix before the first chunk metadata (local-header hole, journal reservation, alignment gap).
 4. **Do not** copy per-chunk maps, bitmaps, or data. The local map starts empty; reads pull from shared.
-5. Write this node's local header (name, uuid, …).
+5. Write this node's local header (name, uuid, …). When `local-block-remap = true` is configured (or `--local-block-remap=true` is passed), also set `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` (`0x1`) in `local_incompat_features`.
 
-On overlay with both directories configured, `attach` runs prepare first if the local layer is missing.
+On overlay with both directories configured, `attach` runs prepare first if the local layer is missing (inheriting `local-block-remap` from `--config` or the running `cubestord` command line).
 
 On the local backend there is no second file; prepare succeeds immediately.
+
+Re-running `prepare` when a valid local file already exists keeps that file and its stored `local_incompat_features` intact; remove the local file and re-run `prepare` to change the policy.
 
 ## clone
 
@@ -64,7 +66,7 @@ Two paths, depending on whether this host has a local layer for the source:
 ### Same host: source local present
 
 1. **Full-file copy** local→local and, on overlay, shared→shared.
-2. Patch only the fields that must change on the **local** target: priority, name, uuid, `base_*`, clone time, `FOLLOW`, etc. Do not rewrite the whole global header page.
+2. Patch only the fields that must change on the **local** target: priority, name, uuid, `base_*`, clone time, `FOLLOW`, etc. Do not rewrite the whole global header page, and preserve the parent's `local_incompat_features` (such as `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`).
 3. The shared target is a byte copy first; its `priority` waits for a later `sync`.
 4. If the source is published and the baseline has `FULL`, the child gets `DELTA` so later child `sync` publishes only pages with delta bit set.
 5. Default `--follow false`; passing `--follow true` sets `FOLLOW` so unchanged pages may read the immutable parent in the same directory (see follow in [overlay-backend.md](overlay-backend.md)).
@@ -88,7 +90,7 @@ Publishes what this host's **local** layer must submit into the **shared baselin
 
 1. Locking: serializes with reclaim on the host; details in [storage-plugin.md](storage-plugin.md) / [reclaim-and-fallback.md](reclaim-and-fallback.md).
 2. Choose blocks: with `DELTA`, skip pages whose delta bit is still 0; also skip `FROM_SHARED` map entries; write explicit zeroes as explicit zeroes on the baseline.
-3. Claim physical block numbers in the shared allocation bitmap, then write data and maps. **Allocation bitmap before map** on the baseline so a concurrent clone never sees a map pointing at an unclaimed block.
+3. Claim physical block numbers in the shared allocation bitmap, then write data and maps. **Allocation bitmap before map** on the baseline so a concurrent clone never sees a map pointing at an unclaimed block. For volumes with `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`, local `alloc_bitmap` is never merged into shared; instead `sync` translates by logical page — overwrites update `shared[sblk]` in place without modifying `shared_map` or `shared.alloc`, brand-new pages allocate sequential `sblk`s from `shared_map`'s live set (sorted by `lblk` for sequential local reads and shared writes), and `CUBESTOR_ZERO` discards existing `shared[sblk]` in place.
 4. On success: shared sets `FULL` and `last_sync_time`; local `sync_state` becomes published.
 5. A published local **cannot sync again**; clone a new layer, write, then sync.
 

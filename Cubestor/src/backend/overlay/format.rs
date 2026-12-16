@@ -52,9 +52,13 @@ pub const CUBESTOR_KNOWN_COMPAT_FEATURES: u64 = 0;
 pub const CUBESTOR_KNOWN_INCOMPAT_FEATURES: u64 = 0;
 /// Local header. Unknown bits may be ignored. No local compatible feature is defined yet.
 pub const CUBESTOR_KNOWN_LOCAL_COMPAT_FEATURES: u64 = 0;
+/// Local incompatible feature: local physical block numbers and `alloc_bitmap`
+/// are decoupled from the shared layer. `sync` maps logical pages back to
+/// shared block indices.
+pub const CUBESTOR_L_INCOMPAT_BLOCK_REMAP: u64 = 0x1;
 /// Local header. Unknown bits refuse the open. v1 always demand-loads the
 /// allocation bitmap, so that behavior is not a feature bit.
-pub const CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES: u64 = 0;
+pub const CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES: u64 = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
 
 pub const CUBESTOR_ABSENT: u32 = 0x0000_0000;
 pub const CUBESTOR_ZERO: u32 = 0xffff_ffff;
@@ -372,6 +376,11 @@ impl CubestorInfo {
     #[inline]
     pub fn data_verify(&self) -> bool {
         (self.global_flags & CUBESTOR_G_F_DATA_VERIFY) != 0
+    }
+
+    #[inline]
+    pub fn block_remap(&self) -> bool {
+        (self.local_incompat_features & CUBESTOR_L_INCOMPAT_BLOCK_REMAP) != 0
     }
 
     /// Return the header state after a grow-only resize. Existing chunk
@@ -911,6 +920,49 @@ pub fn alloc_clear(bitmap: &mut [u8], blk: u32) {
     }
 }
 
+/// First clear bit in `[start, end)`, as a 0-based index. Bitmap bit 0 is the
+/// low bit of byte 0 on every endian, so words are decoded little-endian.
+pub fn first_free_bit(bitmap: &[u8], start: u32, end: u32) -> Option<u32> {
+    let mut bit = start;
+    while bit < end {
+        if bit % 64 == 0 {
+            let next = bit.saturating_add(64);
+            if next <= end {
+                let byte = (bit as usize) / 8;
+                if byte + 8 <= bitmap.len() {
+                    let word = u64::from_le_bytes(bitmap[byte..byte + 8].try_into().unwrap());
+                    if word != u64::MAX {
+                        return Some(bit + (!word).trailing_zeros());
+                    }
+                    bit = next;
+                    continue;
+                }
+            }
+        }
+        if bit % 8 == 0 {
+            let next = bit.saturating_add(8);
+            if next <= end {
+                let byte = (bit as usize) / 8;
+                if byte < bitmap.len() {
+                    let value = bitmap[byte];
+                    if value == 0xff {
+                        bit = next;
+                        continue;
+                    }
+                    return Some(bit + (!value).trailing_zeros());
+                }
+            }
+        }
+        let byte = (bit as usize) / 8;
+        let free = byte >= bitmap.len() || (bitmap[byte] & (1u8 << (bit % 8))) == 0;
+        if free {
+            return Some(bit);
+        }
+        bit += 1;
+    }
+    None
+}
+
 /// Whether device writes should use the shared file.
 /// `low == 0` keeps the caller off this function. `high == 0` exits once
 /// available bytes are above `low`. A positive `high` must be greater than `low`
@@ -1120,8 +1172,10 @@ pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
         ("delta", CUBESTOR_L_F_DELTA),
         ("fallback", CUBESTOR_L_F_FALLBACK),
     ];
+    let local_incompat_names: &[(&str, u64)] = &[("block-remap", CUBESTOR_L_INCOMPAT_BLOCK_REMAP)];
     let global_flags = named_flags(info.global_flags, global_names);
     let local_flags = named_flags(info.local_flags, local_names);
+    let local_incompat_features = named_flags(info.local_incompat_features, local_incompat_names);
     // Global and local flags reuse the same bit numbers, so they cannot be ORed.
     let flags = [global_flags.as_str(), local_flags.as_str()]
         .into_iter()
@@ -1184,10 +1238,7 @@ pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
             "local_compat_features",
             info.local_compat_features.to_string(),
         ),
-        (
-            "local_incompat_features",
-            info.local_incompat_features.to_string(),
-        ),
+        ("local_incompat_features", local_incompat_features),
         (
             "last_dev_write_time",
             format_unix_time(info.last_dev_write_time),
@@ -2060,7 +2111,23 @@ mod tests {
         assert_eq!(loaded.compat_features, 0);
         assert_eq!(loaded.local_compat_features, 1u64 << 41);
 
-        store_u64(&mut local[CUBESTOR_LOCAL_OFF_INCOMPAT..], 1);
+        store_u64(
+            &mut local[CUBESTOR_LOCAL_OFF_INCOMPAT..],
+            CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+        );
+        assert!(apply_local_header(&mut loaded, &local).is_ok());
+        assert!(loaded.block_remap());
+        assert_eq!(
+            loaded.local_incompat_features,
+            CUBESTOR_L_INCOMPAT_BLOCK_REMAP
+        );
+        let mut updated = [0u8; CUBESTOR_HEADER_SIZE];
+        loaded.store_local(&mut updated);
+        let mut reloaded = header_load(&raw).unwrap();
+        apply_local_header(&mut reloaded, &updated).unwrap();
+        assert!(reloaded.block_remap());
+
+        store_u64(&mut local[CUBESTOR_LOCAL_OFF_INCOMPAT..], 1u64 << 42);
         assert!(apply_local_header(&mut loaded, &local).is_err());
         assert_eq!(loaded.incompat_features, 0);
     }
@@ -2314,6 +2381,7 @@ mod tests {
         info.alloc_loaded_pages = 3;
         info.compat_features = 4;
         info.local_compat_features = 5;
+        info.local_incompat_features = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
         info.last_sync_time = 86_400;
         let lines = stored_info_lines(&info);
         let keys: Vec<_> = lines.iter().map(|(key, _)| *key).collect();
@@ -2337,11 +2405,13 @@ mod tests {
         assert_eq!(value("base_name"), "base");
         assert_eq!(value("compat_features"), "4");
         assert_eq!(value("local_compat_features"), "5");
+        assert_eq!(value("local_incompat_features"), "block-remap");
         assert_eq!(value("last_sync_time"), "1970-01-02 00:00:00 UTC");
 
         info.local_header_present = false;
         info.global_flags = 0;
         info.local_flags = 0;
+        info.local_incompat_features = 0;
         info.sync_state = CUBESTOR_SYNC_UNSYNCED;
         info.last_sync_time = 0;
         let lines = stored_info_lines(&info);
@@ -2357,6 +2427,7 @@ mod tests {
         assert_eq!(value("flags"), "0");
         assert_eq!(value("global_flags"), "0");
         assert_eq!(value("local_flags"), "0");
+        assert_eq!(value("local_incompat_features"), "0");
         assert_eq!(value("sync_state"), "unsynced");
         assert_eq!(value("last_sync_time"), "never");
     }

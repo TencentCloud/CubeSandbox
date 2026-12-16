@@ -76,6 +76,8 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `follow` | true | 未改写的页是否读本地父卷 |
 | `shared-cache` | `all` | `all` 把读到的共享数据写入本地层，并标成来自共享。`off` 不缓存 |
 | `shared-cache-max-io` | `256K` | 只有不超过这个长度的读才缓存到本地。0 表示不限长度 |
+| `local-prealloc-window` | `8M` | 本地顺序新分配块的 `fallocate(FALLOC_FL_KEEP_SIZE)` 滑动预分配窗口，同时启用元数据区 512 KiB 按段惰性写实；0（或小于 `2 * block_size` 的值）表示全部关闭，卷关闭时自动回收数据区末尾未用块 |
+| `local-block-remap` | `true` | 新建稀疏本地 overlay 卷（`prepare`/`attach`）的默认策略：将本地物理块号及 `alloc_bitmap` 与共享层解耦（写 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`），使随机覆盖写和读缓存均顺序分配。**兼容性提示**：共享基线格式零变化（集群内开/关节点可混用同一共享存储），但旧版本 `cubestord`/`cubestorcli` 不认识本地 incompat 位 `0x1`，会直接拒绝打开、`sync` 或 `check --fix`；如需兼容旧版本或准备回滚，显式配置 `local-block-remap = false`（并在回滚前 `sync` 并清理本机已生成的 remap 本地文件） |
 | `shared-fallback-low` | 2048 | MiB。可用空间降到这里及以下时，新的设备写入改到共享基线 |
 | `shared-fallback-high` | 4096 | MiB。要涨回这里才恢复写 local。0 表示一超过 low 就恢复。low 显式为 0 且 high 省略或也为 0 时关闭。low 为 0 同时把 high 写成正数会被拒绝 |
 | `reclaim` | 2 | 0 关闭，1 只删失去 shared 的 local，2 再按水位删已 sync 的 local |
@@ -95,6 +97,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | --- | --- | --- |
 | `dir` | 必填 | 镜像目录 |
 | `follow` | true | 同目录父卷 |
+| `local-prealloc-window` | `8M` | 顺序新分配块的 `fallocate(FALLOC_FL_KEEP_SIZE)` 滑动预分配窗口，同时启用元数据区 512 KiB 按段惰性写实；0（或小于 `2 * block_size` 的值）表示全部关闭 |
 | `local-read-*` / `local-write-*` | 0 | 这个目录上全部卷合计 |
 
 `reclaim` 只删除 local 文件。插件或 gRPC 模式下，它通过对应的 shared store 检查卷是否存在并读取 header，不删除 shared 数据。store 如果没有声明 shared fallback，把 `shared-fallback-low` 设为 0，并且不要把 `shared-fallback-high` 写成正数。省略 high 会和 low 一起关掉。

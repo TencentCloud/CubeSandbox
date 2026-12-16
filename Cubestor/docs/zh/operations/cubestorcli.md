@@ -117,9 +117,9 @@ overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映�
 
 ### prepare
 
-`cubestorcli prepare --name NAME`
+`cubestorcli prepare --name NAME [--local-block-remap[=BOOL]]`
 
-overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 可以重复。local 后端没有第二份文件，直接成功。
+overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 可以重复。新建稀疏本地层时，`--local-block-remap` 可覆盖 `--config` 中的 `local-block-remap`（已存在的有效本地层保持原特性位不变）。**兼容性提示**：开启 `--local-block-remap=true` 仅在本地头置 `local_incompat_features = 0x1`（共享基线格式不变），旧版本 `cubestord` / `cubestorcli` 会安全拒绝打开、`sync` 或 `check --fix` 该本地文件。local 后端没有第二份文件，直接成功。
 
 ### info
 

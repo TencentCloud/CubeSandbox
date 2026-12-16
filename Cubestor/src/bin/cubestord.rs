@@ -153,8 +153,10 @@ fn print_usage() {
          \x20        [--shared-cache off|all]  (default all)\n\
          \x20        [--shared-cache-max-io SIZE]  (default 256K, 0 = unlimited)\n\
          \x20        [--shared-meta-cache SIZE]    (default 256M, 0 = disabled)\n\
+         \x20        [--local-prealloc-window SIZE] (default 8M, 0 = disabled)\n\
+         \x20        [--local-block-remap[=BOOL]]   (default true)\n\
          \x20        [--reclaim 0|1|2] [--reclaim-low MB] [--reclaim-high MB] [--reclaim-interval SEC]\n\
-         Backend local: --dir DIR [--follow[=BOOL]]\n\
+         Backend local: --dir DIR [--follow[=BOOL]] [--local-prealloc-window SIZE]\n\
          Rate limit 0 = unlimited. Bandwidth accepts K/M/G (1024-based).\n\
          \x20        --vol-read-iops N --vol-read-bandwidth BYTES\n\
          \x20        --vol-write-iops N --vol-write-bandwidth BYTES\n\

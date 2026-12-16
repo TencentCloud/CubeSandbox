@@ -35,4 +35,10 @@
 
 因此：同属 v1、且不引入本程序不认识的 incompat 位时，不同二进制可以继续打开彼此写过的卷。一旦某版置上了另一程序不认识的 incompat，对方会拒绝打开，而不是误解析。
 
+例如本版本默认开启 `local-block-remap = true`，新建的稀疏本地层会在 `local_incompat_features` 置 `0x1`（`CUBESTOR_L_INCOMPAT_BLOCK_REMAP`），但共享基线格式保持零变化：
+
+- 集群内不同节点可以混用开/关 `local-block-remap` 配置并读写同一份共享基线；
+- 本节点的 `cubestord` 与 `cubestorcli` 须成对升级到支持 `0x1` 的版本；旧版本遇到带 `0x1` 的本地层会安全拒绝打开、`sync` 或 `check --fix`（不会误将其重建为普通卷）；
+- 若灰度期间希望新建的本地层仍可被旧版本直接打开，可临时配置 `local-block-remap = false`；若已生成 remap 本地层后需要回滚到旧版本，先对本机未发布的 remap 卷执行 `sync`，再清理本机带 `block-remap` 的本地层，切回旧版本后重新 `prepare` 即可。
+
 更细的字段与刷盘语义见[卷格式](../design/volume-format.md)和[数据面流程](../design/data-plane.md)。

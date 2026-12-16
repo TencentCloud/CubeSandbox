@@ -100,6 +100,7 @@ Functional regression suite (~5–10 s):
 | `reg.nbd_protocol` | export listing, structured replies, block status, `FAST_ZERO`, malformed clients, pipeline drain |
 | `reg.overlay_lifecycle` | create, flush, sync, clone, live base delete, diff, check, export, `--follow false` restart |
 | `reg.data_correctness_matrix` | byte-exact DAG verification across write/RMW/write-zeroes/flush/sync/clone/prepare/delete |
+| `reg.local_block_remap` | `local-block-remap` sparse local overwrites, shared-cache, RMW, write-zeroes, sync translation, follow clone, check, and cold read |
 | `reg.local_lifecycle` | local create, sync, clone, list, delete |
 | `reg.kernel_io_fs_mmap.<backend>` | kernel NBD attach, `devices`, libaio verification, ext4 mount/mmap, detach fence |
 | `ctl.*` | CLI happy paths and argument/error validation |
