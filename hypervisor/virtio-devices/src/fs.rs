@@ -19,22 +19,25 @@ use rate_limiter::{BucketReduction, RateLimiter, TokenType};
 use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use serde_with::{serde_as, Bytes};
+use std::collections::{HashMap, VecDeque};
+use std::convert::TryInto;
 use std::fs;
 use std::io;
 use std::num::Wrapping;
 use std::os::unix::io::{AsRawFd, RawFd};
+use std::panic::{self, AssertUnwindSafe};
 use std::result;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{mpsc, Arc, Barrier, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
-use std::{collections::HashMap, convert::TryInto};
 use thiserror::Error;
 use virtio_queue::{DescriptorChain, Queue, QueueOwnedT, QueueT};
 use virtiofsd::{
     descriptor_utils::{Error as VufDescriptorError, Reader, Writer},
     filesystem::SerializableFileSystem,
     fs_cache_req_handler::FsCacheReqHandler,
-    fuse::{InHeader, OutHeader, RemovemappingOne},
+    fuse::{InHeader, Opcode, OutHeader, ReadIn, RemovemappingOne},
     limits,
     passthrough::{
         self, read_only::PassthroughFsRo, xattrmap::XattrMap, CachePolicy, MigrationOnError,
@@ -120,15 +123,40 @@ impl Default for VirtioFsConfig {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct FsCounters {
     total_bytes: Arc<AtomicU64>,
     total_ops: Arc<AtomicU64>,
+    total_latency: Arc<AtomicU64>,
     min_latency: Arc<AtomicU64>,
     max_latency: Arc<AtomicU64>,
-    avg_latency: Arc<AtomicU64>,
     limit_by_bytes: Arc<AtomicU64>,
     limit_by_ops: Arc<AtomicU64>,
+}
+
+impl Default for FsCounters {
+    fn default() -> Self {
+        Self {
+            total_bytes: Arc::new(AtomicU64::new(0)),
+            total_ops: Arc::new(AtomicU64::new(0)),
+            total_latency: Arc::new(AtomicU64::new(0)),
+            min_latency: Arc::new(AtomicU64::new(u64::MAX)),
+            max_latency: Arc::new(AtomicU64::new(0)),
+            limit_by_bytes: Arc::new(AtomicU64::new(0)),
+            limit_by_ops: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl FsCounters {
+    fn record_op(&self, bytes: u64, latency_us: u64) {
+        self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.total_latency.fetch_add(latency_us, Ordering::Relaxed);
+        self.min_latency.fetch_min(latency_us, Ordering::Relaxed);
+        self.max_latency.fetch_max(latency_us, Ordering::Relaxed);
+        // Publish after min/max/total so Acquire readers never see total_ops > 0 with min_latency == u64::MAX.
+        self.total_ops.fetch_add(1, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
@@ -238,78 +266,33 @@ impl FsCacheReqHandler for CacheHandler {
     }
 }
 
-struct FsEpollHandler {
-    queue_index: u16,
-    queue_evt: EventFd,
-    queue: Queue,
-    mem: GuestMemoryAtomic<GuestMemoryMmap>,
-    interrupt_cb: Arc<dyn VirtioInterrupt>,
-    kill_evt: EventFd,
-    pause_evt: EventFd,
-    server: Arc<ServerType>,
-    cache_handler: Option<CacheHandler>,
-    dev_evt: EventFd,
-    pending_dev_message: Arc<Mutex<Vec<FsEvent>>>,
-    rate_limiter: Option<RateLimiter>,
-    counters: FsCounters,
-    rate_limited: std::sync::Once,
-    id: String,
-    /// Whether this worker needs per-thread CWD isolation.
-    /// True when xattr, security_label, or xattrmap is enabled — those paths
-    /// call fchdir through the proc-fd route, so each worker must have its own
-    /// filesystem context via unshare(CLONE_FS).
-    needs_cwd_isolation: bool,
+struct RequestPeek {
+    unique: u64,
+    read_size: Option<u32>,
 }
 
-// New descriptors are pending on the virtio queue.
-const QUEUE_AVAIL_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
-// New 'wake up' event from the rate limiter
-const RATE_LIMITER_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 3;
-// New event to backend device.
-const DEVICE_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 4;
+enum RateLimitAction {
+    Allow,
+    AllowAndStop,
+    Throttle,
+}
 
-// latency scale, for reduce precision loss in calculate.
-const LATENCY_SCALE: u64 = 10000;
+struct FsJob {
+    desc_chain: DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap>>,
+    unique: u64,
+}
 
-impl FsEpollHandler {
-    fn run(
-        &mut self,
-        paused: Arc<AtomicBool>,
-        paused_sync: Arc<Barrier>,
-    ) -> result::Result<(), EpollHelperError> {
-        // Passthrough xattr operations temporarily change CWD through procfs.
-        // Give each worker its own filesystem state, as standalone virtiofsd does.
-        // Safe because unshare does not access userspace memory.
-        // Only required when xattr, security_label, or xattrmap is enabled —
-        // those paths call fchdir through the proc-fd route.
-        if self.needs_cwd_isolation && unsafe { libc::unshare(libc::CLONE_FS) } < 0 {
-            let os_err = std::io::Error::last_os_error();
-            error!(
-                "{} unshare(CLONE_FS) failed; the host container must allow \
-                 this syscall for xattr support: {}",
-                self.id, os_err
-            );
-            return Err(EpollHelperError::IoError(os_err));
-        }
+#[derive(Clone)]
+struct FsWorkContext {
+    queue: Arc<Mutex<Queue>>,
+    queue_index: u16,
+    interrupt_cb: Arc<dyn VirtioInterrupt>,
+    server: Arc<ServerType>,
+    cache_handler: Option<CacheHandler>,
+    counters: FsCounters,
+}
 
-        let mut helper = EpollHelper::new(&self.kill_evt, &self.pause_evt)?;
-
-        helper.add_event(self.queue_evt.as_raw_fd(), QUEUE_AVAIL_EVENT)?;
-        if let Some(rate_limiter) = &self.rate_limiter {
-            helper.add_event(rate_limiter.as_raw_fd(), RATE_LIMITER_EVENT)?;
-        }
-        // There always multi queue support for virtiofs, we only
-        // need one thread to listen the DEVICE_EVENT.
-        // Here we just add DEVICE_EVENT to queue which index is 0,
-        // because this queue is always exist.
-        if self.queue_index == 0 {
-            helper.add_event(self.dev_evt.as_raw_fd(), DEVICE_EVENT)?;
-        }
-        helper.run(paused, paused_sync, self)?;
-
-        Ok(())
-    }
-
+impl FsWorkContext {
     fn signal_used_queue(&self) -> result::Result<(), DeviceError> {
         self.interrupt_cb
             .trigger(VirtioInterruptType::Queue(self.queue_index))
@@ -320,64 +303,23 @@ impl FsEpollHandler {
     }
 
     fn return_descriptor(queue: &mut Queue, mem: &GuestMemoryMmap, head_index: u16, len: usize) {
-        // In FUSE, a single response should never reach 4 GiB; if it ever does
-        // (most likely a bug or a malformed request) we report 0 bytes used
-        // and log a warning instead of panicking. Reporting 0 is safer than
-        // saturating to u32::MAX because the Guest virtio-ring layer rejects
-        // any used_len that exceeds the descriptor chain's writable capacity;
-        // a 0-length reply makes the Guest FUSE driver fall back to its
-        // short-reply / unmatched-reply path and complete the request with
-        // -EIO, while the worker thread keeps serving the rest of the queue.
-        let used_len: u32 = u32::try_from(len).unwrap_or_else(|_| {
-            warn!(
-                "virtio-fs: response length {} exceeds u32::MAX, reporting 0 used bytes; \
-                 Guest will see a short reply and fail the request with -EIO",
-                len
-            );
+        let used_len = u32::try_from(len).unwrap_or_else(|_| {
+            warn!("virtio-fs: response length {len} exceeds u32::MAX, reporting 0");
             0
         });
-
         if queue.add_used(mem, head_index, used_len).is_err() {
             warn!("Couldn't return used descriptors to the ring");
         }
     }
 
-    /// Try to peek the FUSE InHeader from a fresh Reader built on a clone of
-    /// `desc_chain`, returning the request's `unique` id. The original reader
-    /// used by the FUSE server is unaffected (Reader keeps its own cursor).
-    ///
-    /// On any failure (descriptor chain too short, guest memory error, etc.)
-    /// returns `None`.
-    fn peek_in_header_unique(
-        mem: &GuestMemoryMmap,
-        desc_chain: DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap>>,
-    ) -> Option<u64> {
-        let mut peek_reader = Reader::new(mem, desc_chain).ok()?;
-        let in_header: InHeader = peek_reader.read_obj().ok()?;
-        Some(in_header.unique)
-    }
-
-    /// Try to write a minimal FUSE error reply (`OutHeader { len: 16,
-    /// error: -EIO, unique }`) into a freshly built Writer over `desc_chain`,
-    /// returning the number of bytes actually written (always 16 on success,
-    /// 0 on failure).
-    ///
-    /// This is used as a best-effort recovery path when reader/writer
-    /// construction or `Server::handle_message` fails: instead of letting the
-    /// worker thread die, we try to surface a clean `-EIO` to the Guest so
-    /// the in-flight FUSE request is woken up immediately.
     fn try_write_fuse_eio(
         mem: &GuestMemoryMmap,
         desc_chain: DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap>>,
         unique: u64,
     ) -> usize {
-        let mut writer = match Writer::new(mem, desc_chain) {
-            Ok(w) => w,
-            Err(_) => return 0,
+        let Ok(mut writer) = Writer::new(mem, desc_chain) else {
+            return 0;
         };
-        // Bail out early when the descriptor chain has no room for a full
-        // OutHeader, otherwise write_obj would partially succeed and report
-        // a misleading bytes_written back to the Guest.
         if writer.available_bytes() < std::mem::size_of::<OutHeader>() {
             return 0;
         }
@@ -391,175 +333,453 @@ impl FsEpollHandler {
             .map_or(0, |_| writer.bytes_written())
     }
 
-    fn process_queue_serial(&mut self) -> Result<bool> {
-        let queue = &mut self.queue;
+    fn execute(
+        &self,
+        desc_chain: &DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap>>,
+        unique: u64,
+    ) -> usize {
+        let mem = desc_chain.memory();
+        let reader = match Reader::new(mem, desc_chain.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("virtio-fs: failed to build Reader (unique={unique}): {e:?}; replying -EIO");
+                return Self::try_write_fuse_eio(mem, desc_chain.clone(), unique);
+            }
+        };
+        let writer = match Writer::new(mem, desc_chain.clone()) {
+            Ok(w) => w,
+            Err(e) => {
+                warn!(
+                    "virtio-fs: failed to build Writer (unique={unique}): {e:?}; returning len=0"
+                );
+                return 0;
+            }
+        };
+
         let mut cache_handler = self.cache_handler.clone();
+        let mut rl_res = BucketReduction::Success;
+        let mut rl_type = TokenType::Ops;
+        let start = Instant::now();
+        let len = match self.server.handle_message(
+            reader,
+            writer,
+            cache_handler.as_mut(),
+            &mut None,
+            &mut rl_res,
+            &mut rl_type,
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                warn!("virtio-fs: handle_message failed (unique={unique}): {e:?}; replying -EIO");
+                return Self::try_write_fuse_eio(mem, desc_chain.clone(), unique);
+            }
+        };
+
+        let latency = start.elapsed().as_micros() as u64;
+        self.counters.record_op(len as u64, latency);
+        if latency > 20_000 {
+            warn!("Virtio-fs IO latency too long {latency}");
+        }
+        len
+    }
+
+    fn execute_or_eio(
+        &self,
+        desc_chain: &DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap>>,
+        unique: u64,
+    ) -> usize {
+        match panic::catch_unwind(AssertUnwindSafe(|| self.execute(desc_chain, unique))) {
+            Ok(len) => len,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("<non-string panic>");
+                error!(
+                    "virtio-fs: panicked while handling request (unique={unique}): {msg}; replying -EIO"
+                );
+                Self::try_write_fuse_eio(desc_chain.memory(), desc_chain.clone(), unique)
+            }
+        }
+    }
+
+    fn complete_job(&self, job: FsJob) {
+        let head = job.desc_chain.head_index();
+        let len = self.execute_or_eio(&job.desc_chain, job.unique);
+        {
+            let mut queue = self.queue.lock().unwrap();
+            Self::return_descriptor(&mut queue, job.desc_chain.memory(), head, len);
+        }
+        let _ = self.signal_used_queue();
+    }
+}
+
+struct PoolQueue<T> {
+    jobs: VecDeque<T>,
+    inflight: usize,
+    shutdown: bool,
+}
+
+struct PoolState<T> {
+    mu: Mutex<PoolQueue<T>>,
+    work_cv: Condvar,
+    idle_cv: Condvar,
+}
+
+struct InflightGuard<'a, T>(&'a PoolState<T>);
+
+impl<T> Drop for InflightGuard<'_, T> {
+    fn drop(&mut self) {
+        let mut st = self.0.mu.lock().unwrap();
+        st.inflight -= 1;
+        if st.inflight == 0 {
+            self.0.idle_cv.notify_all();
+        }
+    }
+}
+
+struct WorkerPool<T: Send + 'static> {
+    state: Arc<PoolState<T>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> WorkerPool<T> {
+    fn new_with<I, F>(name_prefix: &str, size: usize, init: I, run_job: F) -> io::Result<Self>
+    where
+        I: Fn() -> io::Result<()> + Send + Clone + 'static,
+        F: Fn(T) + Send + Clone + 'static,
+    {
+        // Construct Self before spawning so Drop always shuts down and joins
+        // already-spawned workers if a later spawn or init fails.
+        let mut pool = Self {
+            state: Arc::new(PoolState {
+                mu: Mutex::new(PoolQueue {
+                    jobs: VecDeque::new(),
+                    inflight: 0,
+                    shutdown: false,
+                }),
+                work_cv: Condvar::new(),
+                idle_cv: Condvar::new(),
+            }),
+            workers: Vec::with_capacity(size),
+        };
+
+        for idx in 0..size {
+            let state = pool.state.clone();
+            let init = init.clone();
+            let run_job = run_job.clone();
+            let name = format!("{name_prefix}_w{idx}");
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+            let handle = thread::Builder::new().name(name.clone()).spawn(move || {
+                if let Err(err) = init() {
+                    error!("{name} init failed: {err}");
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(()));
+
+                loop {
+                    let job = {
+                        let mut st = state.mu.lock().unwrap();
+                        while st.jobs.is_empty() && !st.shutdown {
+                            st = state.work_cv.wait(st).unwrap();
+                        }
+                        match st.jobs.pop_front() {
+                            Some(j) => j,
+                            None => break,
+                        }
+                    };
+                    let _guard = InflightGuard(&state);
+                    run_job(job);
+                }
+            })?;
+            pool.workers.push(handle);
+            ready_rx.recv().map_err(|_| {
+                io::Error::other(format!("{name_prefix}_w{idx} exited during init"))
+            })??;
+        }
+        Ok(pool)
+    }
+
+    fn submit(&self, job: T) {
+        let mut st = self.state.mu.lock().unwrap();
+        st.inflight += 1;
+        st.jobs.push_back(job);
+        self.state.work_cv.notify_one();
+    }
+
+    fn drain(&self) {
+        let mut st = self.state.mu.lock().unwrap();
+        while st.inflight > 0 {
+            st = self.state.idle_cv.wait(st).unwrap();
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for WorkerPool<T> {
+    fn drop(&mut self) {
+        {
+            let mut st = self.state.mu.lock().unwrap();
+            st.shutdown = true;
+            let dropped = st.jobs.len();
+            st.jobs.clear();
+            st.inflight -= dropped;
+            self.state.work_cv.notify_all();
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+type FsWorkerPool = WorkerPool<FsJob>;
+
+impl FsWorkerPool {
+    fn new(
+        name_prefix: &str,
+        size: usize,
+        needs_cwd_isolation: bool,
+        ctx: FsWorkContext,
+    ) -> io::Result<Self> {
+        Self::new_with(
+            name_prefix,
+            size,
+            move || {
+                if needs_cwd_isolation && unsafe { libc::unshare(libc::CLONE_FS) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            },
+            move |job| ctx.complete_job(job),
+        )
+    }
+}
+
+struct FsEpollHandler {
+    queue_evt: EventFd,
+    mem: GuestMemoryAtomic<GuestMemoryMmap>,
+    kill_evt: EventFd,
+    pause_evt: EventFd,
+    dev_evt: EventFd,
+    pending_dev_message: Arc<Mutex<Vec<FsEvent>>>,
+    rate_limiter: Option<RateLimiter>,
+    rate_limited: std::sync::Once,
+    id: String,
+    // xattr / security_label / xattrmap use fchdir via procfs, so each worker needs CLONE_FS.
+    needs_cwd_isolation: bool,
+    thread_pool_size: usize,
+    ctx: FsWorkContext,
+    pool: Option<FsWorkerPool>,
+}
+
+// New descriptors are pending on the virtio queue.
+const QUEUE_AVAIL_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
+// New 'wake up' event from the rate limiter
+const RATE_LIMITER_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 3;
+// New event to backend device.
+const DEVICE_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 4;
+
+impl FsEpollHandler {
+    fn init_epoll(
+        &mut self,
+        initial_paused: bool,
+    ) -> result::Result<EpollHelper, EpollHelperError> {
+        if self.needs_cwd_isolation && unsafe { libc::unshare(libc::CLONE_FS) } < 0 {
+            let os_err = io::Error::last_os_error();
+            error!("{} unshare(CLONE_FS) failed: {}", self.id, os_err);
+            return Err(EpollHelperError::IoError(os_err));
+        }
+
+        if self.thread_pool_size > 0 {
+            let prefix = format!("{}_q{}", self.id, self.ctx.queue_index);
+            self.pool = Some(
+                FsWorkerPool::new(
+                    &prefix,
+                    self.thread_pool_size,
+                    self.needs_cwd_isolation,
+                    self.ctx.clone(),
+                )
+                .map_err(EpollHelperError::IoError)?,
+            );
+        }
+
+        let mut helper = EpollHelper::new(&self.kill_evt, &self.pause_evt)?;
+        helper.set_initial_paused(initial_paused);
+        helper.add_event(self.queue_evt.as_raw_fd(), QUEUE_AVAIL_EVENT)?;
+        if let Some(rate_limiter) = &self.rate_limiter {
+            helper.add_event(rate_limiter.as_raw_fd(), RATE_LIMITER_EVENT)?;
+        }
+        // Only queue 0 listens for DEVICE_EVENT.
+        if self.ctx.queue_index == 0 {
+            helper.add_event(self.dev_evt.as_raw_fd(), DEVICE_EVENT)?;
+        }
+        Ok(helper)
+    }
+
+    fn run(
+        &mut self,
+        paused: Arc<AtomicBool>,
+        paused_sync: Arc<Barrier>,
+        initial_paused: bool,
+        ready_tx: mpsc::SyncSender<result::Result<(), String>>,
+    ) -> result::Result<(), EpollHelperError> {
+        let mut helper = match self.init_epoll(initial_paused) {
+            Ok(helper) => {
+                let _ = ready_tx.send(Ok(()));
+                helper
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(err.to_string()));
+                return Ok(());
+            }
+        };
+        helper.run(paused, paused_sync, self)
+    }
+
+    fn peek_request(
+        mem: &GuestMemoryMmap,
+        desc_chain: DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap>>,
+        parse_read: bool,
+    ) -> RequestPeek {
+        let Ok(mut reader) = Reader::new(mem, desc_chain) else {
+            return RequestPeek {
+                unique: 0,
+                read_size: None,
+            };
+        };
+        let Ok(in_header) = reader.read_obj::<InHeader>() else {
+            return RequestPeek {
+                unique: 0,
+                read_size: None,
+            };
+        };
+        let read_size = if parse_read && in_header.opcode == Opcode::Read as u32 {
+            reader.read_obj::<ReadIn>().ok().map(|r| r.size)
+        } else {
+            None
+        };
+        RequestPeek {
+            unique: in_header.unique,
+            read_size,
+        }
+    }
+
+    fn record_rate_limit(&self, token: TokenType) {
+        match token {
+            TokenType::Ops => {
+                self.ctx
+                    .counters
+                    .limit_by_ops
+                    .fetch_add(1, Ordering::AcqRel);
+                self.rate_limited
+                    .call_once(|| info!("{} fs ops ratelimit fired", self.id));
+            }
+            TokenType::Bytes => {
+                self.ctx
+                    .counters
+                    .limit_by_bytes
+                    .fetch_add(1, Ordering::AcqRel);
+                self.rate_limited
+                    .call_once(|| info!("{} fs bw ratelimit fired", self.id));
+            }
+        }
+    }
+
+    fn consume_read_rate_limit(&mut self, read_size: Option<u32>) -> RateLimitAction {
+        let (Some(rl), Some(size)) = (self.rate_limiter.as_mut(), read_size) else {
+            return RateLimitAction::Allow;
+        };
+        let ops_res = rl.consume(1, TokenType::Ops);
+        if ops_res == BucketReduction::Failure {
+            self.record_rate_limit(TokenType::Ops);
+            return RateLimitAction::Throttle;
+        }
+        let bytes_res = rl.consume(size as u64, TokenType::Bytes);
+        if bytes_res == BucketReduction::Failure {
+            rl.manual_replenish(1, TokenType::Ops);
+            self.record_rate_limit(TokenType::Bytes);
+            return RateLimitAction::Throttle;
+        }
+        if ops_res != BucketReduction::Success {
+            self.record_rate_limit(TokenType::Ops);
+            return RateLimitAction::AllowAndStop;
+        }
+        if bytes_res != BucketReduction::Success {
+            self.record_rate_limit(TokenType::Bytes);
+            return RateLimitAction::AllowAndStop;
+        }
+        RateLimitAction::Allow
+    }
+
+    fn process_queue(&mut self) -> Result<bool> {
         let mut used_descs = false;
-        let mut total_ops = Wrapping(0);
-        let mut total_bytes = Wrapping(0);
-        let ops_last = self.counters.total_ops.load(Ordering::Relaxed) as i64;
-        let mut avg_latency = self.counters.avg_latency.load(Ordering::Relaxed) as i64;
-        let mut limit_by_ops = Wrapping(0);
-        let mut limit_by_bytes = Wrapping(0);
+        let has_rl = self.rate_limiter.is_some();
 
-        while let Some(desc_chain) = queue.pop_descriptor_chain(self.mem.memory()) {
-            let head_index = desc_chain.head_index();
-            let mem_ref = desc_chain.memory();
-
-            // Best-effort: peek the FUSE in_header.unique from a separate
-            // Reader built on a clone of desc_chain, so we can produce a
-            // matching FUSE error reply if anything below fails. If even the
-            // peek fails (bad descriptor chain), fall back to unique=0; the
-            // Guest driver will then fall back to its short-reply / unmatched
-            // reply path and complete the request with -EIO.
-            let peek_unique = Self::peek_in_header_unique(mem_ref, desc_chain.clone()).unwrap_or(0);
-
-            let reader = match Reader::new(mem_ref, desc_chain.clone()) {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!(
-                        "virtio-fs: failed to build Reader for request (unique={}): {:?}; \
-                         replying -EIO and continuing",
-                        peek_unique, e
-                    );
-                    let written =
-                        Self::try_write_fuse_eio(mem_ref, desc_chain.clone(), peek_unique);
-                    Self::return_descriptor(queue, mem_ref, head_index, written);
-                    used_descs = true;
-                    continue;
-                }
+        loop {
+            let Some(desc_chain) = self
+                .ctx
+                .queue
+                .lock()
+                .unwrap()
+                .pop_descriptor_chain(self.mem.memory())
+            else {
+                break;
             };
-            let writer = match Writer::new(mem_ref, desc_chain.clone()) {
-                Ok(w) => w,
-                Err(e) => {
-                    // Without a working Writer there is no way to deliver any
-                    // reply at all; just hand the descriptor back with len=0
-                    // and let the Guest's FUSE layer recover (modern kernels
-                    // turn a short reply into -EIO).
-                    warn!(
-                        "virtio-fs: failed to build Writer for request (unique={}): {:?}; \
-                         returning descriptor with len=0",
-                        peek_unique, e
-                    );
-                    Self::return_descriptor(queue, mem_ref, head_index, 0);
-                    used_descs = true;
-                    continue;
-                }
-            };
-
-            let mut rate_limited = BucketReduction::Success;
-            let mut rate_limited_type = TokenType::Ops;
-            let req_start = Instant::now();
-            let len = match self.server.handle_message(
-                reader,
-                writer,
-                cache_handler.as_mut(),
-                &mut self.rate_limiter,
-                &mut rate_limited,
-                &mut rate_limited_type,
-            ) {
-                Ok(n) => n,
-                Err(e) => {
-                    // The FUSE server failed mid-way; the original writer may
-                    // contain a partially-written reply with a stale `len`
-                    // field. Build a fresh Writer from a clone of desc_chain
-                    // (which always starts at the writable region's offset 0)
-                    // and write a minimal -EIO header there. This overwrites
-                    // whatever the server may have left behind, so the Guest
-                    // sees a single, well-formed FUSE error reply.
-                    warn!(
-                        "virtio-fs: handle_message failed (unique={}): {:?}; replying -EIO",
-                        peek_unique, e
-                    );
-                    let written =
-                        Self::try_write_fuse_eio(mem_ref, desc_chain.clone(), peek_unique);
-                    Self::return_descriptor(queue, mem_ref, head_index, written);
-                    used_descs = true;
-                    continue;
-                }
-            };
-
-            if rate_limited != BucketReduction::Success {
-                match rate_limited_type {
-                    TokenType::Ops => {
-                        limit_by_ops += Wrapping(1);
-                        self.rate_limited
-                            .call_once(|| info!("{} fs ops ratelimit fired", self.id));
-                    }
-                    TokenType::Bytes => {
-                        limit_by_bytes += Wrapping(1);
-                        self.rate_limited
-                            .call_once(|| info!("{} fs bw ratelimit fired", self.id));
-                    }
-                }
-
-                // Stop processing the queue and return this descriptor chain to the
-                // avail ring, for later processing.
-                if rate_limited == BucketReduction::Failure {
-                    queue.go_to_previous_position();
+            let peek = Self::peek_request(desc_chain.memory(), desc_chain.clone(), has_rl);
+            let stop_after = match self.consume_read_rate_limit(peek.read_size) {
+                RateLimitAction::Allow => false,
+                RateLimitAction::AllowAndStop => true,
+                RateLimitAction::Throttle => {
+                    self.ctx.queue.lock().unwrap().go_to_previous_position();
                     break;
                 }
+            };
+
+            if let Some(pool) = &self.pool {
+                pool.submit(FsJob {
+                    desc_chain,
+                    unique: peek.unique,
+                });
+            } else {
+                let head = desc_chain.head_index();
+                let len = self.ctx.execute_or_eio(&desc_chain, peek.unique);
+                let mut queue = self.ctx.queue.lock().unwrap();
+                FsWorkContext::return_descriptor(&mut queue, desc_chain.memory(), head, len);
+                used_descs = true;
             }
 
-            let latency = req_start.elapsed().as_micros() as u64;
-            total_bytes += Wrapping(len as u64);
-            total_ops += Wrapping(1);
-            if (ops_last == 0) || (latency < self.counters.min_latency.load(Ordering::Relaxed)) {
-                self.counters.min_latency.store(latency, Ordering::Relaxed);
-            }
-            if latency > self.counters.max_latency.load(Ordering::Relaxed) {
-                self.counters.max_latency.store(latency, Ordering::Relaxed);
-            }
-            if latency > 20_000 {
-                warn!("Virtio-fs IO latency too long {}", latency);
-            }
-            avg_latency = avg_latency
-                + ((latency * LATENCY_SCALE) as i64 - avg_latency)
-                    / (ops_last + total_ops.0 as i64);
-            Self::return_descriptor(queue, desc_chain.memory(), head_index, len);
-            used_descs = true;
-
-            // Proces BucketReduction::OverConsumption.
-            if let BucketReduction::OverConsumption(_) = rate_limited {
+            if stop_after {
                 break;
             }
         }
-
-        self.counters
-            .total_bytes
-            .fetch_add(total_bytes.0, Ordering::AcqRel);
-        self.counters
-            .total_ops
-            .fetch_add(total_ops.0, Ordering::AcqRel);
-        self.counters
-            .avg_latency
-            .store(avg_latency as u64, Ordering::Relaxed);
-        self.counters
-            .limit_by_bytes
-            .fetch_add(limit_by_bytes.0, Ordering::AcqRel);
-        self.counters
-            .limit_by_ops
-            .fetch_add(limit_by_ops.0, Ordering::AcqRel);
 
         Ok(used_descs)
     }
 
     fn handle_event_impl(&mut self) -> result::Result<(), EpollHelperError> {
-        let needs_notification = self.process_queue_serial().map_err(|e| {
+        let needs_notification = self.process_queue().map_err(|e| {
             EpollHelperError::HandleEvent(anyhow!("Failed to process queue (submit): {:?}", e))
         })?;
 
         if needs_notification {
-            self.signal_used_queue().map_err(|e| {
+            self.ctx.signal_used_queue().map_err(|e| {
                 EpollHelperError::HandleEvent(anyhow!("Failed to signal used queue: {:?}", e))
-            })?
-        };
+            })?;
+        }
 
         Ok(())
     }
 }
 
 impl EpollHelperHandler for FsEpollHandler {
+    fn before_pause(&mut self, _helper: &mut EpollHelper) -> result::Result<(), EpollHelperError> {
+        if let Some(pool) = &self.pool {
+            pool.drain();
+        }
+        Ok(())
+    }
+
     fn handle_event(
         &mut self,
         _helper: &mut EpollHelper,
@@ -581,8 +801,6 @@ impl EpollHelperHandler for FsEpollHandler {
             }
             RATE_LIMITER_EVENT => {
                 if let Some(rate_limiter) = &mut self.rate_limiter {
-                    // Upon rate limiter event, call the rate limiter handler
-                    // and restart processing the queue.
                     rate_limiter.event_handler().map_err(|e| {
                         EpollHelperError::HandleEvent(anyhow!(
                             "Failed to process rate limiter event: {:?}",
@@ -607,6 +825,7 @@ impl EpollHelperHandler for FsEpollHandler {
                         event.backendfs_config
                     );
                     let ret = self
+                        .ctx
                         .server
                         .update_filter(&event.backendfs_config.allowed_dirs)
                         .map_or_else(
@@ -853,10 +1072,9 @@ impl Fs {
                 true,
             )
         } else {
-            // Filling device and vring features VMM supports.
+            // Do not promise IN_ORDER: serial execution is a host policy, not a device guarantee.
             let mut avail_features: u64 = 1 << VIRTIO_F_RING_INDIRECT_DESC
                 | 1 << VIRTIO_F_VERSION_1
-                | 1 << VIRTIO_F_IN_ORDER
                 | 1 << VIRTIO_F_ORDER_PLATFORM
                 | 1 << VIRTIO_F_NOTIFICATION_DATA;
 
@@ -937,11 +1155,9 @@ impl Fs {
                 ))))
             }
         };
-        let readdirplus = match cache {
-            CachePolicy::Never => false,
-            CachePolicy::None => false,
-            _ => !backendfs_config.no_readdirplus,
-        };
+        let cache_enabled = matches!(cache, CachePolicy::Auto | CachePolicy::Always);
+        let readdirplus = cache_enabled && !backendfs_config.no_readdirplus;
+        let writeback = cache_enabled && !backendfs_config.read_only && backendfs_config.writeback;
 
         limits::setup_rlimit_nofile(Some(backendfs_config.rlimit_nofile))
             .map_err(|error| io::Error::other(format!("setup rlimit nofile error {:?}", error)))
@@ -957,7 +1173,7 @@ impl Fs {
             proc_mountinfo_rawfd: None,
             announce_submounts: backendfs_config.announce_submounts,
             readdirplus,
-            writeback: backendfs_config.writeback,
+            writeback,
             allow_direct_io: backendfs_config.allow_direct_io,
             killpriv_v2: backendfs_config.killpriv_v2,
             security_label: backendfs_config.security_label,
@@ -1079,6 +1295,12 @@ impl VirtioDevice for Fs {
             self.restore = false;
         }
         self.server = Some(server.clone());
+        // Fall back to serial when a restored guest already negotiated IN_ORDER.
+        let in_order = (self.common.acked_features & (1 << VIRTIO_F_IN_ORDER)) != 0;
+        let needs_cwd_isolation = self.backendfs_config.xattr
+            || self.backendfs_config.security_label
+            || self.backendfs_config.xattrmap.is_some();
+        let initial_paused = self.common.paused.load(Ordering::SeqCst);
         let mut epoll_threads = Vec::new();
         for i in 0..queues.len() {
             let (_, queue, queue_evt) = queues.remove(0);
@@ -1090,48 +1312,68 @@ impl VirtioDevice for Fs {
                 .transpose()
                 .map_err(ActivateError::CreateRateLimiter)?;
 
-            let cache_handler = if let Some(cache) = self.cache.as_ref() {
-                let handler = CacheHandler {
-                    cache_size: cache.0.len,
-                    mmap_cache_addr: cache.0.host_addr,
-                };
-
-                Some(handler)
+            let cache_handler = self.cache.as_ref().map(|cache| CacheHandler {
+                cache_size: cache.0.len,
+                mmap_cache_addr: cache.0.host_addr,
+            });
+            // Only request queues (index >= 1) use the pool; queue 0 is hiprio.
+            let thread_pool_size = if i > 0 && !in_order {
+                self.backendfs_config.thread_pool_size
             } else {
-                None
+                0
             };
             let mut handler = FsEpollHandler {
-                queue_index: i as u16,
                 queue_evt,
-                queue,
                 mem: mem.clone(),
-                interrupt_cb: interrupt_cb.clone(),
                 kill_evt,
                 pause_evt,
-                server: server.clone(),
-                cache_handler,
                 dev_evt: self.dev_evt.try_clone().unwrap(),
                 pending_dev_message: self.pending_dev_message.clone(),
                 rate_limiter,
-                counters: self.counters.clone(),
                 rate_limited: std::sync::Once::new(),
                 id: self.id.clone(),
-                needs_cwd_isolation: self.backendfs_config.xattr
-                    || self.backendfs_config.security_label
-                    || self.backendfs_config.xattrmap.is_some(),
+                needs_cwd_isolation,
+                thread_pool_size,
+                ctx: FsWorkContext {
+                    queue: Arc::new(Mutex::new(queue)),
+                    queue_index: i as u16,
+                    interrupt_cb: interrupt_cb.clone(),
+                    server: server.clone(),
+                    cache_handler,
+                    counters: self.counters.clone(),
+                },
+                pool: None,
             };
 
             let paused = self.common.paused.clone();
             let paused_sync = self.common.paused_sync.clone();
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<result::Result<(), String>>(1);
 
-            spawn_virtio_thread(
+            let init_res = spawn_virtio_thread(
                 &format!("{}_q{}", self.id.clone(), i),
                 &self.seccomp_action,
                 Thread::VirtioFs,
                 &mut epoll_threads,
                 &self.exit_evt,
-                move || handler.run(paused, paused_sync.unwrap()),
-            )?;
+                move || handler.run(paused, paused_sync.unwrap(), initial_paused, ready_tx),
+            )
+            .and_then(|()| {
+                ready_rx
+                    .recv()
+                    .map_err(|_| {
+                        ActivateError::ActivateVirtioFs(io::Error::other(format!(
+                            "{}_q{} exited during init",
+                            self.id, i
+                        )))
+                    })?
+                    .map_err(|e| ActivateError::ActivateVirtioFs(io::Error::other(e)))
+            });
+
+            if let Err(err) = init_res {
+                self.common.epoll_threads = Some(epoll_threads);
+                self.common.reset();
+                return Err(err);
+            }
         }
 
         self.common.epoll_threads = Some(epoll_threads);
@@ -1141,20 +1383,9 @@ impl VirtioDevice for Fs {
     }
 
     fn reset(&mut self) -> Option<Arc<dyn VirtioInterrupt>> {
-        // We first must resume the virtio thread if it was paused.
-        if self.common.pause_evt.take().is_some() {
-            self.common.resume().ok()?;
-        }
-
-        if let Some(kill_evt) = self.common.kill_evt.take() {
-            // Ignore the result because there is nothing we can do about it.
-            let _ = kill_evt.write(1);
-        }
-
+        let result = self.common.reset();
         event!("virtio-device", "reset", "id", &self.id);
-
-        // Return the interrupt
-        Some(self.common.interrupt_cb.take().unwrap())
+        result
     }
 
     fn get_shm_regions(&self) -> Option<VirtioSharedMemoryList> {
@@ -1190,27 +1421,27 @@ impl VirtioDevice for Fs {
 
     fn counters(&self) -> Option<HashMap<&'static str, Wrapping<u64>>> {
         let mut counters = HashMap::new();
+        let ops = self.counters.total_ops.load(Ordering::Acquire);
+        let (min_latency, avg_latency) = if ops > 0 {
+            (
+                self.counters.min_latency.load(Ordering::Acquire),
+                self.counters.total_latency.load(Ordering::Acquire) / ops,
+            )
+        } else {
+            (0, 0)
+        };
 
         counters.insert(
             "total_bytes",
             Wrapping(self.counters.total_bytes.load(Ordering::Acquire)),
         );
-        counters.insert(
-            "total_ops",
-            Wrapping(self.counters.total_ops.load(Ordering::Acquire)),
-        );
-        counters.insert(
-            "min_latency",
-            Wrapping(self.counters.min_latency.load(Ordering::Acquire)),
-        );
+        counters.insert("total_ops", Wrapping(ops));
+        counters.insert("min_latency", Wrapping(min_latency));
         counters.insert(
             "max_latency",
             Wrapping(self.counters.max_latency.load(Ordering::Acquire)),
         );
-        counters.insert(
-            "avg_latency",
-            Wrapping(self.counters.avg_latency.load(Ordering::Acquire) / LATENCY_SCALE),
-        );
+        counters.insert("avg_latency", Wrapping(avg_latency));
         counters.insert(
             "limit_by_bytes",
             Wrapping(self.counters.limit_by_bytes.load(Ordering::Acquire)),
@@ -1325,11 +1556,12 @@ mod tests {
         assert!(!pre_serialization.load(Ordering::Acquire));
     }
 
-    fn new_test_fs(root: &Path) -> Fs {
+    fn new_test_fs_with_pool(root: &Path, thread_pool_size: usize) -> Fs {
         let backendfs_config = BackendFsConfig {
             shared_dir: root.to_string_lossy().into_owned(),
             read_only: false,
             cache: BACKEND_FS_CACHE_NONE,
+            thread_pool_size,
             ..Default::default()
         };
         let mut fs = Fs::new(
@@ -1361,6 +1593,99 @@ mod tests {
         fs
     }
 
+    fn new_test_fs(root: &Path) -> Fs {
+        new_test_fs_with_pool(root, 0)
+    }
+
+    #[test]
+    fn new_devices_do_not_offer_in_order() {
+        let root = TestDir::new("in-order-feature");
+        for size in [0, 4] {
+            let fs = new_test_fs_with_pool(root.path(), size);
+            assert_eq!(fs.features() & (1 << VIRTIO_F_IN_ORDER), 0);
+        }
+    }
+
+    #[test]
+    fn counters_compute_min_max_avg() {
+        let root = TestDir::new("counters");
+        let fs = new_test_fs(root.path());
+
+        let empty = fs.counters().unwrap();
+        assert_eq!(empty["total_ops"].0, 0);
+        assert_eq!(empty["min_latency"].0, 0);
+        assert_eq!(empty["avg_latency"].0, 0);
+
+        fs.counters.record_op(100, 30);
+        fs.counters.record_op(200, 10);
+        fs.counters.record_op(300, 50);
+
+        let snap = fs.counters().unwrap();
+        assert_eq!(snap["total_ops"].0, 3);
+        assert_eq!(snap["total_bytes"].0, 600);
+        assert_eq!(snap["min_latency"].0, 10);
+        assert_eq!(snap["max_latency"].0, 50);
+        assert_eq!(snap["avg_latency"].0, 30);
+    }
+
+    #[test]
+    fn consume_read_rate_limit_handles_allow_overconsume_and_throttle() {
+        let root = TestDir::new("ratelimit");
+        let fs = new_test_fs(root.path());
+        struct NoopInterrupt;
+        impl VirtioInterrupt for NoopInterrupt {
+            fn trigger(&self, _: VirtioInterruptType) -> result::Result<(), io::Error> {
+                Ok(())
+            }
+        }
+        // Bytes: 100 B/s (100 B burst), Ops: 10/s (10 burst).
+        let rl = RateLimiter::new(100, 0, 1000, 10, 0, 1000).unwrap();
+        let mem = GuestMemoryAtomic::new(GuestMemoryMmap::new());
+        let mut handler = FsEpollHandler {
+            queue_evt: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            mem,
+            kill_evt: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            pause_evt: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            dev_evt: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            pending_dev_message: Arc::new(Mutex::new(Vec::new())),
+            rate_limiter: Some(rl),
+            rate_limited: std::sync::Once::new(),
+            id: "testfs".to_string(),
+            needs_cwd_isolation: false,
+            thread_pool_size: 0,
+            ctx: FsWorkContext {
+                queue: Arc::new(Mutex::new(Queue::new(16).unwrap())),
+                queue_index: 1,
+                interrupt_cb: Arc::new(NoopInterrupt),
+                server: fs.server.clone().unwrap(),
+                cache_handler: None,
+                counters: fs.counters.clone(),
+            },
+            pool: None,
+        };
+
+        assert!(matches!(
+            handler.consume_read_rate_limit(None),
+            RateLimitAction::Allow
+        ));
+        assert!(matches!(
+            handler.consume_read_rate_limit(Some(60)),
+            RateLimitAction::Allow
+        ));
+        // Requesting > bucket size (150 > 100) triggers OverConsumption -> AllowAndStop.
+        assert!(matches!(
+            handler.consume_read_rate_limit(Some(150)),
+            RateLimitAction::AllowAndStop
+        ));
+        // Timer is now active -> next read throttles immediately.
+        assert!(matches!(
+            handler.consume_read_rate_limit(Some(10)),
+            RateLimitAction::Throttle
+        ));
+        assert_eq!(fs.counters.limit_by_bytes.load(Ordering::Acquire), 1);
+        assert_eq!(fs.counters.limit_by_ops.load(Ordering::Acquire), 1);
+    }
+
     #[test]
     fn snapshot_prepares_backend_serialization_when_needed() {
         let root = TestDir::new("snapshot-prepare");
@@ -1386,5 +1711,97 @@ mod tests {
 
         assert!(!state.back_state.is_empty());
         assert!(!fs.pre_serialization.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn worker_pool_panic_does_not_leak_inflight_or_hang_drain() {
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completed_job = completed.clone();
+        let pool = WorkerPool::new_with(
+            "test_panic",
+            2,
+            || Ok(()),
+            move |should_panic: bool| {
+                if should_panic {
+                    panic!("simulated guest-triggered virtiofsd panic");
+                }
+                completed_job.fetch_add(1, Ordering::AcqRel);
+            },
+        )
+        .unwrap();
+
+        pool.submit(true);
+        pool.submit(false);
+        pool.drain();
+        assert_eq!(completed.load(Ordering::Acquire), 1);
+
+        // Surviving worker continues processing subsequent jobs cleanly.
+        pool.submit(false);
+        pool.drain();
+        assert_eq!(completed.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn worker_pool_init_failure_returns_err_and_cleans_up_workers() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_init = attempts.clone();
+        let res = WorkerPool::<()>::new_with(
+            "test_init_fail",
+            4,
+            move || {
+                if attempts_init.fetch_add(1, Ordering::AcqRel) == 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "mock unshare(CLONE_FS) failed",
+                    ));
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+        let err = match res {
+            Ok(_) => panic!("expected WorkerPool::new_with to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts.load(Ordering::Acquire), 3);
+        // Drop must have shut down and joined all already-spawned workers.
+        assert_eq!(Arc::strong_count(&attempts), 1);
+    }
+
+    #[test]
+    fn activate_immediate_pause_resume_and_reset_with_pool() {
+        struct NoopInterrupt;
+        impl VirtioInterrupt for NoopInterrupt {
+            fn trigger(&self, _: VirtioInterruptType) -> result::Result<(), io::Error> {
+                Ok(())
+            }
+        }
+
+        let root = TestDir::new("activate-pause-reset");
+        let mut fs = new_test_fs_with_pool(root.path(), 4);
+        fs.backendfs_config.xattr = false;
+        fs.backendfs_config.security_label = false;
+        fs.backendfs_config.xattrmap = None;
+        let mem = GuestMemoryAtomic::new(GuestMemoryMmap::new());
+        let queues = vec![
+            (
+                0,
+                Queue::new(16).unwrap(),
+                EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            ),
+            (
+                1,
+                Queue::new(16).unwrap(),
+                EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            ),
+        ];
+
+        fs.activate(mem, Arc::new(NoopInterrupt), queues).unwrap();
+        // Immediate pause right after activate must not deadlock with pool startup.
+        fs.pause().unwrap();
+        fs.resume().unwrap();
+        assert!(fs.reset().is_some());
+        assert!(fs.common.epoll_threads.is_none());
     }
 }

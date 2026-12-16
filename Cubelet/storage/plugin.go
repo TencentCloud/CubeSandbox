@@ -120,6 +120,77 @@ type Config struct {
 	// attach whose returned host_path is not located inside it. Defaults to
 	// defaultVolumePluginBaseDir ("/data/cube-shared/volume") when empty.
 	VolumePluginBaseDir string `toml:"volume_plugin_base_dir"`
+
+	// VirtiofsThreadPoolSize sets worker threads per volume virtiofs request queue.
+	// Zero (the default) processes requests serially.
+	VirtiofsThreadPoolSize int `toml:"virtiofs_thread_pool_size"`
+
+	// Volume virtiofs cache/writeback/readdirplus/xattr tuning. Defaults optimize
+	// throughput while preserving snapshot-restore compatibility:
+	// cache="auto" (1s dentry/attr cache + page cache), readdirplus=true,
+	// writeback=false, xattr=false (linked with killpriv_v2). Set cache="none"
+	// for strict real-time cross-sandbox consistency, writeback=true for
+	// write-heavy single-writer volumes without memory-snapshot rollback over
+	// externally mutated files, or xattr=true when workloads require extended
+	// attributes (ACLs, file capabilities, SELinux labels).
+	VirtiofsCache       string `toml:"virtiofs_cache"`
+	VirtiofsWriteback   *bool  `toml:"virtiofs_writeback"`
+	VirtiofsReaddirplus *bool  `toml:"virtiofs_readdirplus"`
+	VirtiofsXattr       *bool  `toml:"virtiofs_xattr"`
+}
+
+// VirtiofsOptions holds the resolved virtiofs settings for volume devices.
+type VirtiofsOptions struct {
+	ThreadPoolSize int
+	Cache          int
+	CacheName      string
+	Writeback      bool
+	NoReaddirplus  bool
+	Xattr          bool
+}
+
+func parseVirtiofsCache(mode string) (int, string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "auto":
+		return constants.VirtiofsCacheAuto, "auto", nil
+	case "always":
+		return constants.VirtiofsCacheAlways, "always", nil
+	case "none":
+		return constants.VirtiofsCacheNone, "none", nil
+	default:
+		return 0, "", fmt.Errorf("invalid virtiofs_cache %q (want auto|always|none)", mode)
+	}
+}
+
+// VirtiofsConfig returns the effective volume virtiofs options.
+func VirtiofsConfig() VirtiofsOptions {
+	opts := VirtiofsOptions{
+		ThreadPoolSize: 0,
+		Cache:          constants.VirtiofsCacheAuto,
+		CacheName:      "auto",
+		Writeback:      false,
+		NoReaddirplus:  false,
+		Xattr:          false,
+	}
+	if localStorage == nil || localStorage.config == nil {
+		return opts
+	}
+	cfg := localStorage.config
+	opts.ThreadPoolSize = cfg.VirtiofsThreadPoolSize
+	if cache, name, err := parseVirtiofsCache(cfg.VirtiofsCache); err == nil {
+		opts.Cache = cache
+		opts.CacheName = name
+	}
+	if cfg.VirtiofsWriteback != nil {
+		opts.Writeback = *cfg.VirtiofsWriteback
+	}
+	if cfg.VirtiofsReaddirplus != nil {
+		opts.NoReaddirplus = !*cfg.VirtiofsReaddirplus
+	}
+	if cfg.VirtiofsXattr != nil {
+		opts.Xattr = *cfg.VirtiofsXattr
+	}
+	return opts
 }
 
 // CowInlineConfig mirrors the cubecow `AppConfig` schema. Cubelet owns
@@ -349,6 +420,12 @@ func init() {
 			}
 			if localStorage.config.VolumePluginBaseDir == "" {
 				localStorage.config.VolumePluginBaseDir = defaultVolumePluginBaseDir
+			}
+			if size := localStorage.config.VirtiofsThreadPoolSize; size < 0 {
+				return nil, fmt.Errorf("virtiofs_thread_pool_size must be non-negative, got %d", size)
+			}
+			if _, _, err := parseVirtiofsCache(localStorage.config.VirtiofsCache); err != nil {
+				return nil, err
 			}
 			if localStorage.config.CmdTimeout == 0 {
 				localStorage.config.CmdTimeout = tomlext.FromStdTime(defaultCmdTimeout)

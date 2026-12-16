@@ -28,7 +28,7 @@ from framework.capabilities import (
     capabilities_for_backend,
 )
 from framework.cleanup import delete_snapshot_after_runtime_release, safe_kill
-from framework.volume import managed_volume
+from framework.volume import managed_volume, wait_external_file_content
 
 pytestmark = [
     pytest.mark.e2e,
@@ -129,7 +129,13 @@ def test_snapshot_restore_accepts_identical_volume_mounts(sdk_backend, sdk_e2e_c
                 role="snapshot_resend_restore",
             )
             assert restored.read_file(rootfs_path) == "rootfs-at-snapshot"
-            assert restored.read_file(volume_path) == "volume-after-snapshot"
+            wait_external_file_content(
+                restored,
+                volume_path,
+                "volume-after-snapshot",
+                command_timeout=timeout,
+                via_file_api=True,
+            )
             _run_ok(
                 restored,
                 f"rm -f -- {shlex.quote(volume_path)} && "

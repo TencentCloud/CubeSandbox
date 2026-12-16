@@ -1676,6 +1676,8 @@ impl SandBox {
             ));
         }
 
+        let backend = Self::hotplug_backend_config(req)?;
+
         // Short critical section #1: check sandbox state and existing virtiofs
         // table, then clone the VMM/agent handles and drop `sandbox` before I/O.
         let (existing_bdf, ch, client, log) = {
@@ -1713,11 +1715,6 @@ impl SandBox {
         let pci_addr = match existing_bdf {
             Some(bdf) => bdf,
             None => {
-                let backend = BackendFsConfig {
-                    shared_dir: req.shared_dir.clone(),
-                    read_only: req.read_only,
-                    ..Default::default()
-                };
                 let fs_config = FsConfig {
                     id: Some(tag.clone()),
                     tag: tag.clone(),
@@ -1792,6 +1789,33 @@ impl SandBox {
         }
 
         Ok(Utils::virtiofs_guest_base(tag))
+    }
+
+    fn hotplug_backend_config(
+        req: &protoc::shim_ext::HotplugVirtioFsRequest,
+    ) -> CResult<BackendFsConfig> {
+        let cache = match req.cache.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => 0, // BACKEND_FS_CACHE_AUTO
+            "always" => 1,    // BACKEND_FS_CACHE_ALWAYS
+            "none" => 3,      // BACKEND_FS_CACHE_NONE
+            other => {
+                return Err(capabilities::coded_hotplug(
+                    capabilities::ERR_HOTPLUG_INVALID_ARGUMENT,
+                    format!("invalid cache {:?} (want auto|always|none)", other),
+                ));
+            }
+        };
+        Ok(BackendFsConfig {
+            shared_dir: req.shared_dir.clone(),
+            read_only: req.read_only,
+            cache,
+            writeback: req.writeback && !req.read_only,
+            no_readdirplus: req.no_readdirplus,
+            xattr: req.xattr,
+            killpriv_v2: req.xattr,
+            thread_pool_size: req.thread_pool_size as usize,
+            ..Default::default()
+        })
     }
 
     async fn check_hotplug_virtiofs_ready(
@@ -3501,6 +3525,56 @@ mod tests {
             .await
             .unwrap_err()
             .contains("frozen for snapshot"));
+    }
+
+    #[test]
+    fn hotplug_backend_config_links_xattr_and_killpriv_v2() {
+        let req = protoc::shim_ext::HotplugVirtioFsRequest {
+            shared_dir: "/host/vol".to_string(),
+            read_only: true,
+            cache: "none".to_string(),
+            writeback: true,
+            no_readdirplus: true,
+            ..Default::default()
+        };
+        let cfg = SandBox::hotplug_backend_config(&req).unwrap();
+        assert_eq!(cfg.shared_dir, "/host/vol");
+        assert!(cfg.read_only);
+        assert_eq!(cfg.cache, 3);
+        assert!(!cfg.writeback);
+        assert!(cfg.no_readdirplus);
+        assert!(!cfg.xattr);
+        assert!(!cfg.killpriv_v2);
+        assert_eq!(cfg.thread_pool_size, 0);
+
+        let req_xattr = protoc::shim_ext::HotplugVirtioFsRequest {
+            shared_dir: "/host/vol".to_string(),
+            xattr: true,
+            thread_pool_size: 4,
+            writeback: true,
+            ..Default::default()
+        };
+        let cfg_xattr = SandBox::hotplug_backend_config(&req_xattr).unwrap();
+        assert_eq!(cfg_xattr.cache, 0);
+        assert!(cfg_xattr.writeback);
+        assert!(!cfg_xattr.no_readdirplus);
+        assert!(cfg_xattr.xattr);
+        assert!(cfg_xattr.killpriv_v2);
+        assert_eq!(cfg_xattr.thread_pool_size, 4);
+
+        let req_never = protoc::shim_ext::HotplugVirtioFsRequest {
+            shared_dir: "/host/vol".to_string(),
+            cache: "never".to_string(),
+            ..Default::default()
+        };
+        assert!(SandBox::hotplug_backend_config(&req_never).is_err());
+
+        let req_invalid = protoc::shim_ext::HotplugVirtioFsRequest {
+            shared_dir: "/host/vol".to_string(),
+            cache: "bogus".to_string(),
+            ..Default::default()
+        };
+        assert!(SandBox::hotplug_backend_config(&req_invalid).is_err());
     }
 
     #[test]

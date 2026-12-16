@@ -142,6 +142,13 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     # Parent directory for volume plugin host_path mounts (Attach --volume-base-dir).
     volume_plugin_base_dir = "/data/cube-shared/volume"
 
+    # Volume virtiofs tuning (set virtiofs_cache = "none" for strict real-time consistency).
+    virtiofs_thread_pool_size = 0   # 0 = serial; set a positive worker count per request queue (e.g. 4)
+    virtiofs_cache = "auto"         # auto | always | none
+    virtiofs_readdirplus = true     # auto-disabled when cache is none
+    virtiofs_writeback = false      # opt-in for write-heavy single-writer volumes without snapshot rollback over mutated files
+    virtiofs_xattr = false          # opt-in for extended attributes (also enables killpriv_v2)
+
     [[plugins."io.cubelet.internal.v1.storage".volume_plugins]]
       name        = "s3"
       type        = "binary"

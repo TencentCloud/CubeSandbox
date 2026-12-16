@@ -237,6 +237,27 @@ volume_plugins:
 
 修改配置后重启 CubeMaster 与各计算节点的 Cubelet 使注册生效。
 
+### 3.4 Volume 性能调优
+
+在计算节点修改 Cubelet 的 `config.toml`，重启 Cubelet 后生效。默认配置如下：
+
+```toml
+[plugins."io.cubelet.internal.v1.storage"]
+  virtiofs_thread_pool_size = 0
+  virtiofs_cache            = "auto"  # auto | always | none
+  virtiofs_readdirplus      = true
+  virtiofs_writeback        = false
+  virtiofs_xattr            = false   # 仅在后端支持且应用需要扩展属性时开启
+```
+
+- **网络存储并发读写**：可从 `virtiofs_thread_pool_size = 4`（每个请求队列 4 个工作线程）开始压测。低并发建议保持 `0`（串行），避免线程调度开销。
+- **频繁遍历目录或查询属性**：保留 `"auto"` 和 `virtiofs_readdirplus = true`。列目录时一并获取文件属性，目录项和属性缓存 1 秒，减少后续 `stat` 请求。
+- **多沙箱共享写入**：如需更快看到其他沙箱的修改，设置 `virtiofs_cache = "none"`。`"auto"` 模式下，外部修改文件后（含内存快照回滚），持续持有的已打开 fd 仍可能读到旧页缓存；切到 `"none"` 会自动关闭 `readdirplus` 和 `writeback`，增加后端请求。
+- **频繁小块写入**：只有一个写入方时，可设置 `virtiofs_writeback = true` 合并写入。若外部修改卷文件后还需回滚到之前的内存快照，请保持关闭。
+- **扩展属性（升级注意）**：Volume 默认改为 `virtiofs_xattr = false`（旧版本隐式开启），可减少无意义的 `getxattr` 开销。如业务在卷或 host-mount 上依赖 `user.*`、`setcap` 或 SELinux 标签，请显式设置为 `true`。
+
+暂停恢复或从内存快照创建沙箱时，匹配的卷采用目标节点的线程池大小（包括 `0`），缓存策略沿用快照。运行中的设备不会动态调整线程数；已协商 `VIRTIO_F_IN_ORDER` 的旧设备仍串行处理。升级时请同步更新 Cubelet 和 CubeShim，以确保新配置对热插卷和线程池生效。
+
 ---
 
 ## 四、如何使用 Volume

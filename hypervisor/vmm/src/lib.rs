@@ -807,7 +807,7 @@ impl Vmm {
                 vm_config.update_vsock(vsock);
             }
             if let Some(fses) = &restore_cfg.fs {
-                vm_config.update_fses(fses);
+                vm_config.restore_fses(fses);
             }
             if let Some(pmems) = &restore_cfg.pmem {
                 vm_config.update_pmem(pmems);
@@ -1207,11 +1207,9 @@ impl Vmm {
     }
 
     fn vm_set_fs(&mut self, fs_cfg: FsConfig) -> result::Result<(), VmError> {
-        self.vm_config.as_ref().ok_or(VmError::VmNotCreated)?;
-
-        let fses = vec![fs_cfg.clone()];
-        let mut config = self.vm_config.as_ref().unwrap().lock().unwrap();
-        config.update_fses(&fses);
+        let config = self.vm_config.as_ref().ok_or(VmError::VmNotCreated)?;
+        let mut config = config.lock().unwrap();
+        config.update_fses(std::slice::from_ref(&fs_cfg));
 
         if let Some(ref mut vm) = self.vm {
             vm.fs_device_update(fs_cfg)
