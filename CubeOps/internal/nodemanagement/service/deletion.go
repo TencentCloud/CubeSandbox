@@ -77,15 +77,11 @@ func (svc *NodeService) DeleteNode(ctx context.Context, nodeID string, force boo
 
 	client := svc.lifecycleClient()
 	if !force {
-		checkLive := true
 		markedDown := strings.EqualFold(strings.TrimSpace(labels[model.LabelDisposition]), DispositionStateDown)
-		if !before.Healthy {
-			if !markedDown {
-				logging.G(ctx).Warnf("nodemgmt: delete refused for unhealthy node not marked down: node=%s", nodeID)
-				return nil, fmt.Errorf("%w: node %s is unreachable and not marked down; restore Cubelet connectivity, or run mark-down and clean up sandboxes first, or retry with force=true", ErrSandboxCheckFailed, nodeID)
-			}
-			checkLive = false
-		}
+		// Healthy nodes run both the live Cubelet scan and control-plane checks.
+		// Already-stopped/unreachable (or marked-down) nodes skip the live scan
+		// and are still gated by control-plane sandbox/pause/snapshot-ref counts.
+		checkLive := before.Healthy && !markedDown
 		if client != nil {
 			check, err := client.CheckNodeDelete(ctx, nodeID, checkLive)
 			if err != nil {

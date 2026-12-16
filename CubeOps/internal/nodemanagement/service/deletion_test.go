@@ -188,11 +188,11 @@ func TestDeleteNode_SandboxCheckFails(t *testing.T) {
 	}
 }
 
-func TestDeleteNode_UnhealthyNodeRefused(t *testing.T) {
-	svc, _ := newTestService(t)
+func TestDeleteNode_UnhealthyNodeSkipsLiveCheck(t *testing.T) {
+	svc, fs := newTestService(t)
 	ctx := context.Background()
 	// Register but do NOT send a heartbeat, so the node stays unhealthy.
-	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: "node-1", HostIP: "node-1"}); err != nil {
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: "node-1", HostIP: "10.0.0.9"}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
 	if _, err := svc.SetNodeSchedulingDisabled(ctx, "node-1", true, "test", ""); err != nil {
@@ -202,17 +202,49 @@ func TestDeleteNode_UnhealthyNodeRefused(t *testing.T) {
 	client := &fakeLifecycleClient{}
 	svc.SetNodeLifecycleClient(client)
 
+	if _, err := svc.DeleteNode(ctx, "node-1", false); err != nil {
+		t.Fatalf("delete unhealthy isolated node: %v", err)
+	}
+	if calls := client.checkCalls(); len(calls) != 1 || calls[0] {
+		t.Fatalf("expected one non-live check, got %v", calls)
+	}
+	if client.cleanupCount() != 1 || client.force {
+		t.Fatalf("expected non-forced cleanup, count=%d force=%t", client.cleanupCount(), client.force)
+	}
+	if client.nodeIP != "10.0.0.9" {
+		t.Fatalf("cleanup host ip = %q, want 10.0.0.9", client.nodeIP)
+	}
+	if _, err := fs.GetRegistration(ctx, "node-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("registration should be gone, got %v", err)
+	}
+}
+
+func TestDeleteNode_UnhealthyNodeBlockedByControlPlaneRefuses(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: "node-1"}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if _, err := svc.SetNodeSchedulingDisabled(ctx, "node-1", true, "test", ""); err != nil {
+		t.Fatalf("isolate: %v", err)
+	}
+	client := &fakeLifecycleClient{check: &cubemaster.NodeDeleteCheckResult{
+		NodeID: "node-1", CanDelete: false, SandboxSpecs: 1,
+	}}
+	svc.SetNodeLifecycleClient(client)
+
 	_, err := svc.DeleteNode(ctx, "node-1", false)
-	if !errors.Is(err, service.ErrSandboxCheckFailed) {
-		t.Fatalf("expected ErrSandboxCheckFailed for unhealthy node, got %v", err)
+	if !errors.Is(err, service.ErrNodeHasSandboxes) {
+		t.Fatalf("expected ErrNodeHasSandboxes, got %v", err)
 	}
-	// The delete-check must not be consulted when the node is not marked down.
-	if len(client.checkCalls()) != 0 {
-		t.Fatalf("expected no check call for unhealthy node, got %v", client.checkCalls())
+	if calls := client.checkCalls(); len(calls) != 1 || calls[0] {
+		t.Fatalf("expected one non-live check, got %v", calls)
 	}
-	// Node should still exist (fail closed).
 	if _, err := svc.GetNode(ctx, "node-1"); err != nil {
 		t.Fatalf("node should still exist after refused delete: %v", err)
+	}
+	if client.cleanupCount() != 0 {
+		t.Fatalf("cleanup must not run when control-plane check rejects")
 	}
 }
 

@@ -7,7 +7,7 @@ lang: en-US
 
 For day-to-day node management, use the `cubeopscli` CLI on the control node, or the WebUI node detail page (port 12088).
 
-This page covers the main compute-node operations in a CubeSandbox cluster: inspecting node compatibility, managing machine types and node labels, and adding, isolating, or deleting nodes.
+This page covers the main compute-node operations in a CubeSandbox cluster: inspecting node compatibility, managing machine types and node labels, and adding, isolating, handling failures for, or deleting nodes.
 
 > `cubeopscli` reaches the CubeOps service at `127.0.0.1:3010` by default. For split deployments such as the Terraform cluster edition, point it at the control-plane address with `--address` and `--port`.
 
@@ -309,24 +309,17 @@ Evacuation **cold-boots** eligible sandboxes on healthy, schedulable peer nodes 
 Deleting a node removes its control-plane records and node-local template/snapshot metadata (shared-storage templates remain available). It does not touch host processes, disks, or Kubernetes Node objects.
 
 ::: warning Isolate and empty the node first
-CubeOps only allows deleting a node that is isolated and has no remaining sandboxes. A normal delete neither isolates the node nor destroys running workloads.
+Only isolated nodes with no remaining sandboxes can be deleted. A normal delete neither isolates the node nor destroys running sandboxes.
 :::
 
 ### Recommended sequence
 
-**Online node:**
-
 1. Isolate the node: `cubeopscli node isolate <node_id>`.
 2. Wait at least 60 seconds for in-flight scheduling to finish, then destroy all sandboxes on the node (including paused sandboxes).
-3. While the node is still healthy, run `cubeopscli node rm <node_id>`.
-4. Stop Cubelet on the host and power off as needed so it does not register again on restart.
-5. Verify with `cubeopscli node list` that the node is gone.
+3. Stop and disable Cubelet on the host (or remove the compute-node label in Kubernetes and wait for the Pod to stop and its heartbeat to expire) so it cannot register again on restart.
+4. Run `cubeopscli node rm <node_id>`, then verify with `cubeopscli node list` that the node is gone.
 
-**Stopped or down node:**
-
-1. Follow [Handle a down node](#handle-a-down-node) to mark the node down (`cubeopscli node mark-down <node_id>`) and evacuate or destroy its sandboxes (`evacuate` / `destroy-sandboxes`).
-2. Run a normal delete: `cubeopscli node rm <node_id>` (`--force` is not required).
-3. Verify with `cubeopscli node list` that the node is gone.
+> If the node is still online and already empty, you can also run `node rm` before stopping Cubelet. If a node fails while still hosting sandboxes, follow [Handle a down node](#handle-a-down-node) to mark it down and evacuate or destroy its sandboxes first, then run a normal `node rm` (`--force` is not required).
 
 ### Delete with cubeopscli
 
@@ -338,19 +331,18 @@ cubeopscli node rm <node_id>
 cubeopscli node delete <node_id_1> <node_id_2>
 ```
 
-Batch deletion attempts every node even if an earlier node fails, then returns an error listing the failures.
+Batch deletion attempts every node; a single failure does not stop the rest, and errors are summarized at the end.
 
-- **Healthy node**: verifies both live sandboxes on the node and control-plane records (running sandboxes, paused sandboxes, and active snapshot references).
-- **Node marked down (`mark-down`)**: skips live node reachability checks and verifies only that control-plane records are clear.
-- **Unreachable node not marked down**: rejected; restore connectivity, or mark the node down and clean up its sandboxes first.
+- **Online node**: verifies both live sandboxes on the host and control-plane records (running sandboxes, paused sandboxes, and snapshot references).
+- **Stopped, unreachable, or `mark-down` node**: skips host connectivity checks and verifies only that control-plane records are clear.
 
-Use forced deletion only for emergencies:
+In an emergency, you can skip sandbox checks with forced deletion (the node must still be isolated):
 
 ```bash
 cubeopscli node rm --force <node_id>
 ```
 
-`--force` still requires the node to be isolated. It skips sandbox pre-checks and clears residual control-plane sandbox records and volume references for the node, without contacting the host to stop processes.
+`--force` clears residual control-plane sandbox records and releases volume references for the node.
 
 ### Delete with the internal API
 
@@ -364,12 +356,10 @@ curl -X DELETE "http://127.0.0.1:3010/internal/v1/nodes/<node_id>?force=true"
 Common failures:
 
 - `404 Not Found`: the node does not exist.
-- `409 Conflict`: the node is not isolated or still has remaining sandboxes/control-plane records (the error message includes the specific counts).
-- `502 Bad Gateway`: CubeMaster could not complete the verification or cleanup; follow the error message to restore connectivity and retry, or use forced deletion if appropriate.
+- `409 Conflict`: the node is not isolated or still has remaining sandbox records (the error message includes the specific counts).
+- `502 Bad Gateway`: control-plane verification or cleanup failed; follow the error message to restore connectivity and retry, or use `--force` if appropriate.
 
 Deletion is not a permanent ban. If Cubelet restarts on that host later, it can register again under the same node ID.
-
-> **Upgrade note**: When rolling out a control-plane upgrade, upgrade CubeMaster before CubeOps.
 
 ## Related documentation
 
