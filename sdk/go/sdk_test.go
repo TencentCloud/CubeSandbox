@@ -2090,10 +2090,10 @@ func TestBuildTemplateForwardsCreateFromImageOptions(t *testing.T) {
 			IP:        "10.0.0.8",
 			Hostnames: []string{"registry.internal"},
 		}},
-		AllowOut:            []string{"172.67.0.0/16"},
-		DenyOut:             []string{"10.0.0.0/8"},
-		Backend:             "jfs",
-		User:                "1000:1000",
+		AllowOut: []string{"172.67.0.0/16"},
+		DenyOut:  []string{"10.0.0.0/8"},
+		Backend:  "jfs",
+		User:     "1000:1000",
 	})
 	if err != nil {
 		t.Fatalf("BuildTemplate returned error: %v", err)

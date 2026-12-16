@@ -98,8 +98,8 @@ type BuildTemplateOptions struct {
 	// Hosts are extra /etc/hosts entries for sandboxes created from this
 	// template. Cubelet writes them at start; they are not stored in the image.
 	Hosts    []TemplateHost
-	AllowOut            []string
-	DenyOut             []string
+	AllowOut []string
+	DenyOut  []string
 	// Backend selects the CoW backend ("xfs" | "jfs" | "cubestor").
 	Backend string
 	// User is the container user for the template build and later sandboxes:
