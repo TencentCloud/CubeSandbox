@@ -316,6 +316,35 @@ EOF
     echo "FAIL: expected warning about keeping /data/cubelet-xfs.img; got: $out" >&2
     exit 1
   fi
+  if ! printf '%s\n' "$out" | grep -q 'umount -- /data/cubelet/operator-nfs'; then
+    echo "FAIL: expected manual umount hint for unmanaged mount; got: $out" >&2
+    exit 1
+  fi
+)
+
+# 10. Nested Cube tmpfs scratch mounts (shimlog, cleanup, root/tmpmounts/*) are
+#     treated as Cube-managed and unmounted deepest-first before /data/cubelet.
+(
+  MOUNTINFO_FILE="$TMP_DIR/mountinfo-tmpfs"
+  cat >"$MOUNTINFO_FILE" <<'EOF'
+25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+100 25 7:0 / /data/cubelet rw,relatime shared:50 - xfs /dev/loop0 rw,prjquota
+101 100 7:0 /state /data/cubelet/state rw,relatime shared:51 - xfs /dev/loop0 rw,prjquota
+102 100 0:70 / /data/cubelet/shimlog rw,relatime shared:52 - tmpfs none rw,size=102400k
+103 100 0:71 / /data/cubelet/cleanup rw,relatime shared:53 - tmpfs none rw,size=102400k
+104 100 0:72 / /data/cubelet/root/tmpmounts/run1 rw,relatime shared:54 - tmpfs none rw
+EOF
+  DRY_RUN=1
+  mountpoint() { return 1; }
+  assert_eq "no unmanaged mounts for tmpfs scratch mounts" "" "$(list_unmanaged_nested_mounts "/data/cubelet" "/data/shared")"
+  out="$(unmount_managed_tree "/data/cubelet" "/data/shared")"
+  expected="$(printf '%s\n' \
+    "[cleanup-node-host] DRY_RUN: umount -- /data/cubelet/root/tmpmounts/run1" \
+    "[cleanup-node-host] DRY_RUN: umount -- /data/cubelet/shimlog" \
+    "[cleanup-node-host] DRY_RUN: umount -- /data/cubelet/cleanup" \
+    "[cleanup-node-host] DRY_RUN: umount -- /data/cubelet/state" \
+    "[cleanup-node-host] DRY_RUN: umount -- /data/cubelet")"
+  assert_eq "DRY_RUN tmpfs scratch mounts unmounted deepest-first" "$expected" "$out"
 )
 
 echo "ok: cleanup-node-host.sh nested mount unmounting and safety checks passed"

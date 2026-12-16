@@ -140,7 +140,7 @@ function parse_mountinfo_fstype(    i) {
 }
 
 function is_entry_managed_nested(id) {
-  return is_entry_self_bind(id) || m_fstype[id] == "fuse.juicefs"
+  return is_entry_self_bind(id) || m_fstype[id] == "fuse.juicefs" || m_fstype[id] == "tmpfs"
 }
 '
 
@@ -186,10 +186,12 @@ unmount_path() {
   return 0
 }
 
-# Lists unique managed nested mountpoints (self-binds or Cube-managed
+# Lists unique managed nested mountpoints (self-binds, Cube-managed
 # fuse.juicefs mounts such as ${DATA_CUBELET}/storage/jfs and
-# ${DATA_CUBELET}/storage/cubestor/share) strictly beneath $1, deepest paths
-# first, excluding $2 (DATA_SHARED) and anything beneath it.
+# ${DATA_CUBELET}/storage/cubestor/share, or volatile tmpfs scratch mounts
+# such as ${DATA_CUBELET}/shimlog, ${DATA_CUBELET}/cleanup, and
+# ${DATA_CUBELET}/root/tmpmounts/*) strictly beneath $1, deepest paths first,
+# excluding $2 (DATA_SHARED) and anything beneath it.
 # Non-managed operator mounts (e.g. NFS, dedicated disks, or cross-directory
 # bind mounts) are excluded so cleanup never unmounts or deletes operator data.
 list_nested_managed_mounts() {
@@ -276,13 +278,13 @@ list_remaining_nested_mounts() {
   ' "${MOUNTINFO_FILE}" 2>/dev/null | sort
 }
 
-# Unmounts managed self-bind nested mounts (such as ${DATA_CUBELET}/state created
-# by component-entrypoint.sh) before unmounting $1 itself. If any non-self-bind,
-# protected (DATA_SHARED), or busy nested mount remains beneath $1, skips
-# unmounting $1 and returns 1 so the caller skips rm -rf on $1 without aborting
-# the rest of cleanup.
+# Unmounts managed nested mounts (self-binds such as ${DATA_CUBELET}/state,
+# Cube-managed fuse.juicefs mounts, and volatile tmpfs scratch mounts) before
+# unmounting $1 itself. If any unmanaged, protected (DATA_SHARED), or busy
+# nested mount remains beneath $1, skips unmounting $1 and returns 1 so the
+# caller skips rm -rf on $1 without aborting the rest of cleanup.
 unmount_managed_tree() {
-  local target protected sub unmanaged remaining rc=0
+  local target protected sub unmanaged remaining mp rc=0
   target="$(normalize_abs_path "$1")"
   protected="$(normalize_abs_path "${2:-${DATA_SHARED}}")"
   [[ -n "${target}" && "${target}" != "/" ]] || return 1
@@ -297,6 +299,10 @@ unmount_managed_tree() {
   unmanaged="$(list_unmanaged_nested_mounts "${target}" "${protected}")"
   if [[ -n "${unmanaged}" ]]; then
     log "WARNING: unmanaged or protected mount(s) present beneath ${target} (${unmanaged//$'\n'/, }); skipping unmount and removal of ${target}"
+    while IFS= read -r mp; do
+      [[ -n "${mp}" ]] || continue
+      log "WARNING: inspect and manually unmount if safe: umount -- ${mp}"
+    done < <(printf '%s\n' "${unmanaged}" | awk '{ printf "%d\t%s\n", length($0), $0 }' | sort -t $'\t' -k1,1nr -k2,2r | cut -f2-)
     return 1
   fi
   if [[ "${DRY_RUN}" != "1" ]]; then
