@@ -708,6 +708,83 @@ test_cube_proxy_start_metrics_include_does_not_modify_nginx_conf() {
   assert_contains "${nginx_conf}" 'include metrics_server.inc;'
 }
 
+test_worker_affinity() (
+  source "$CUBE_PROXY_START_SH"
+  local conf="$TMP_DIR/affinity.conf" cpus
+  printf 'worker_processes auto;\nworker_cpu_affinity auto;\ninclude mime.types;\n' > "$conf"
+  render_worker_affinity "$conf" off
+  [[ "$(cat "$conf.runtime")" == $'worker_processes auto;\ninclude mime.types;' ]] || fail "off should omit binding"
+  assert_contains "$conf" 'worker_cpu_affinity auto;'
+
+  # A sparse cpuset with five CPUs must not leave a single-CPU tail.
+  build_worker_config group '0-1,4,6-7' < "$conf" > "$TMP_DIR/group"
+  local expected
+  expected="$(cat <<'EOF'
+worker_processes 5;
+worker_cpu_affinity
+    00010011
+    00010011
+    00010011
+    11000000
+    11000000
+;
+include mime.types;
+EOF
+)"
+  [[ "$(cat "$TMP_DIR/group")" == "$expected" ]] || fail "unexpected sparse masks"
+
+  printf 'worker_processes 1;\nworker_cpu_affinity auto;\n' > "$conf"
+  build_worker_config group '0-9' < "$conf" > "$TMP_DIR/one"
+  assert_contains "$TMP_DIR/one" '1111111111'
+  build_worker_config group '64' < "$conf" > "$TMP_DIR/high"
+  grep -Eq '^    10{64}$' "$TMP_DIR/high" || fail "truncated CPU 64"
+  printf 'worker_processes 1025;\nworker_cpu_affinity auto;\n' > "$conf"
+  if build_worker_config group '0-3' < "$conf" >/dev/null; then fail "accepted too many workers"; fi
+  printf 'worker_processes 2;\nworker_cpu_affinity auto;\n' > "$conf"
+  for cpus in '' '1-' '7-3' '0,0' '0-4,3' '1,1024' '1;2'; do
+    if build_worker_config group "$cpus" < "$conf" >/dev/null; then fail "accepted bad CPU list $cpus"; fi
+  done
+  if render_worker_affinity "$conf" 'auto; other' 2>/dev/null; then fail "accepted invalid mode"; fi
+  printf 'worker_cpu_affinity 01 10;\n' > "$conf"
+  if render_worker_affinity "$conf" off 2>/dev/null; then fail "overrode custom affinity"; fi
+  printf 'worker_cpu_affinity auto;\nworker_cpu_affinity auto;\n' > "$conf"
+  if render_worker_affinity "$conf" off 2>/dev/null; then fail "accepted duplicate affinity"; fi
+  : > "$conf"
+  if render_worker_affinity "$conf" off 2>/dev/null; then fail "accepted missing affinity"; fi
+  assert_contains "$conf.runtime" 'include mime.types;'
+)
+test_worker_affinity
+
+# Check every bit for both the one-click template and the image default.
+test_worker_affinity_full_masks() (
+  source "$CUBE_PROXY_START_SH"
+  local spec workers width per_group
+  for spec in auto 12; do
+    if [[ "$spec" == auto ]]; then
+      workers=96 width=4 per_group=4
+    else
+      workers=12 width=8 per_group=1
+    fi
+    printf 'worker_processes %s;\nworker_cpu_affinity auto;\n' "$spec" |
+      build_worker_config group '0-95' > "$TMP_DIR/full-masks"
+    awk -v workers="$workers" -v width="$width" -v per_group="$per_group" '
+      NR == 1 { if ($0 != "worker_processes " workers ";") exit 1; next }
+      NR == 2 { if ($0 != "worker_cpu_affinity") exit 1; next }
+      NR == workers + 3 { if ($0 != ";") exit 1; next }
+      {
+        if (NF != 1 || length($1) != 96) exit 1
+        first = int((NR - 3) / per_group) * width
+        for (cpu = 0; cpu < 96; cpu++) {
+          bit = (cpu >= first && cpu < first + width) ? "1" : "0"
+          if (substr($1, 96 - cpu, 1) != bit) exit 1
+        }
+      }
+      END { if (NR != workers + 3) exit 1 }
+    ' "$TMP_DIR/full-masks" || fail "incorrect 96-CPU affinity masks for $spec"
+  done
+)
+test_worker_affinity_full_masks
+
 test_master_wake_env() (
   source "$CUBE_PROXY_START_SH"
   local CUBE_IDLE_MASTER_ADDR=master.example:9080

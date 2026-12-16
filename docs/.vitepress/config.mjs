@@ -309,6 +309,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: 'Sandbox Observability Deployment', link: '/guide/observability' },
                 { text: 'CubeProxy Request Metrics', link: '/guide/cubeproxy-metrics' },
+                { text: 'CubeProxy Worker CPU Affinity', link: '/guide/cubeproxy-worker-affinity' },
                 { text: 'Sandbox Resource Metrics', link: '/guide/resource-metrics' },
                 { text: 'Sandbox Network Metrics', link: '/guide/network-metrics' },
                 { text: 'Sandbox Logs', link: '/guide/sandbox-logs' },
@@ -570,6 +571,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: '沙箱可观测性部署', link: '/zh/guide/observability' },
                 { text: 'CubeProxy 请求指标', link: '/zh/guide/cubeproxy-metrics' },
+                { text: 'CubeProxy 工作进程的 CPU 亲和性', link: '/zh/guide/cubeproxy-worker-affinity' },
                 { text: '沙箱资源指标', link: '/zh/guide/resource-metrics' },
                 { text: '沙箱网络指标', link: '/zh/guide/network-metrics' },
                 { text: '沙箱日志', link: '/zh/guide/sandbox-logs' },
