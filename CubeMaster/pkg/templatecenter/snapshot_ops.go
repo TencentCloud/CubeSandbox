@@ -912,7 +912,7 @@ func createSnapshotRollbackJob(ctx context.Context, snapshotID string, record *m
 	// insert their pending jobs. The server has rolled the transaction back
 	// before returning 1213, so retry the complete transaction rather than
 	// exposing a transient admission failure to the caller.
-	return retryOnceOnDeadlock(func() error {
+	return retryTransientLockError(ctx, func() error {
 		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			current, err := lockSnapshotRecordTx(tx, snapshotID)
 			if err != nil {

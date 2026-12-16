@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"regexp"
 	"strings"
 	"sync"
@@ -1615,7 +1616,7 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 	claimWarning = ""
 	var claimErr error
 	run := func() error {
-		return retryOnceOnDeadlock(func() error {
+		return retryTransientLockError(ctx, func() error {
 			alias = ""
 			claimantJobRowID = 0
 			expectedStatus = ""
@@ -1710,7 +1711,7 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 }
 
 func publishTemplateStatusWithoutAlias(ctx context.Context, templateID, expectedStatus, status, lastError string) error {
-	return retryOnceOnDeadlock(func() error {
+	return retryTransientLockError(ctx, func() error {
 		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			target, err := lockTemplateDefinitionTx(tx, templateID)
 			if err != nil {
@@ -1906,10 +1907,10 @@ func isDuplicateAliasError(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
-// isDeadlockError reports transient lock errors worth one transaction retry:
-// InnoDB deadlock (1213) / lock-wait-timeout (1205), and the PostgreSQL
-// equivalents 40P01 (deadlock_detected) / 55P03 (lock_not_available).
-func isDeadlockError(err error) bool {
+// isTransientLockError reports transient lock errors worth retrying within the
+// budgets below: InnoDB deadlock (1213) / lock-wait-timeout (1205), and the
+// PostgreSQL equivalents 40P01 (deadlock_detected) / 55P03 (lock_not_available).
+func isTransientLockError(err error) bool {
 	var mysqlErr *mysql.MySQLError
 	if errors.As(err, &mysqlErr) && (mysqlErr.Number == 1205 || mysqlErr.Number == 1213) {
 		return true
@@ -1921,14 +1922,52 @@ func isDeadlockError(err error) bool {
 	return pgErr.Code == "40P01" || pgErr.Code == "55P03"
 }
 
-func retryOnceOnDeadlock(run func() error) error {
-	if err := run(); err != nil {
-		if isDeadlockError(err) {
-			return run()
-		}
-		return err
+const (
+	transientLockRetryAttempts   = 6
+	lockWaitTimeoutRetryAttempts = 2
+	transientLockRetryBaseWait   = 5 * time.Millisecond
+)
+
+func transientLockRetryLimit(err error) int {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1205 {
+		// A lock-wait timeout may already have blocked for innodb_lock_wait_timeout
+		// (50 seconds by default), so preserve the former single retry rather than
+		// applying the larger deadlock budget.
+		return lockWaitTimeoutRetryAttempts
 	}
-	return nil
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+		// PostgreSQL lock_not_available can likewise represent an expired
+		// lock_timeout, so keep it within the smaller lock-wait budget.
+		return lockWaitTimeoutRetryAttempts
+	}
+	return transientLockRetryAttempts
+}
+
+func retryTransientLockError(ctx context.Context, run func() error) error {
+	var err error
+	for attempt := 0; attempt < transientLockRetryAttempts; attempt++ {
+		if err = run(); err == nil || !isTransientLockError(err) {
+			return err
+		}
+		if attempt+1 >= transientLockRetryLimit(err) {
+			return err
+		}
+		// A short randomized delay prevents concurrent victims from immediately
+		// rebuilding the same wait-for graph on their next transaction.
+		base := transientLockRetryBaseWait << attempt
+		timer := time.NewTimer(base + time.Duration(rand.Int64N(int64(base)+1)))
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return errors.Join(ctx.Err(), err)
+		case <-timer.C:
+		}
+	}
+	return err
 }
 
 // IsDuplicateAliasError is the exported wrapper around isDuplicateAliasError
@@ -1996,7 +2035,7 @@ func setTemplateAliasLocked(ctx context.Context, templateID, alias string) error
 		return ErrTemplateStoreNotInitialized
 	}
 	oldHolderToInvalidate := ""
-	err := retryOnceOnDeadlock(func() error {
+	err := retryTransientLockError(ctx, func() error {
 		oldHolderToInvalidate = ""
 		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			def, err := lockTemplateDefinitionTx(tx, templateID)

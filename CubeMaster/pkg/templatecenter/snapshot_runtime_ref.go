@@ -182,7 +182,7 @@ func AttachSnapshotRuntimeBinding(ctx context.Context, ref SnapshotRuntimeRefInf
 		lastSeenAt = &now
 	}
 	var replacedSnapshotID string
-	if err := retryOnceOnDeadlock(func() error {
+	if err := retryTransientLockError(ctx, func() error {
 		// Reset output from an aborted attempt before rerunning the transaction.
 		replacedSnapshotID = ""
 		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
