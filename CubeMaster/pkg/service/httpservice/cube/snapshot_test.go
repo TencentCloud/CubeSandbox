@@ -1658,7 +1658,7 @@ func TestFromSnapshotPlacementUsesFrozenSourceMachineType(t *testing.T) {
 
 	src := &templatecenter.RestoreSource{
 		SnapshotID:          "snap-1",
-		Backend:             constants.SnapshotBackendS3,
+		Backend:             constants.SnapshotBackendJFS,
 		RemoteStatus:        constants.RemoteStatusReady,
 		OriginNodeID:        "node-a",
 		OriginNodeIP:        "10.0.0.1",
@@ -1671,6 +1671,15 @@ func TestFromSnapshotPlacementUsesFrozenSourceMachineType(t *testing.T) {
 	require.True(t, got.CrossNode)
 	require.Equal(t, "node-b", got.NodeID)
 	require.Equal(t, "10.0.0.2", got.NodeIP)
+
+	// Source node still online and unbound: placement keeps using the frozen type.
+	origin := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
+	origin.SetSchedulingDisabled(true)
+	localcache.SetNodeForTest(origin)
+	got, err = fromSnapshotPlacement(context.Background(), "snap-1", nil, src, "cubebox", nil, false)
+	require.NoError(t, err)
+	require.True(t, got.CrossNode)
+	require.Equal(t, "node-b", got.NodeID)
 
 	src.OriginMachineType = ""
 	_, err = fromSnapshotPlacement(context.Background(), "snap-1", nil, src, "cubebox", nil, false)
