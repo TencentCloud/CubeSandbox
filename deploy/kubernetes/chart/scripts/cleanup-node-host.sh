@@ -12,6 +12,7 @@ set -euo pipefail
 
 TOOLBOX_ROOT="${TOOLBOX_ROOT:-/usr/local/services/cubetoolbox}"
 DATA_CUBELET="${DATA_CUBELET:-/data/cubelet}"
+LOOPBACK_IMAGE_PATH="${LOOPBACK_IMAGE_PATH:-/data/cubelet-xfs.img}"
 DEV_SHM="${DEV_SHM:-/dev/shm}"
 DATA_CUBE_SHIM="${DATA_CUBE_SHIM:-/data/cube-shim}"
 DATA_CUBE_SHARED="${DATA_CUBE_SHARED:-/data/cube-shared}"
@@ -45,14 +46,11 @@ run() {
 
 # Collapse repeated slashes and strip trailing slashes (preserving "/" only for root).
 normalize_abs_path() {
-  local raw="$1"
-  [[ -n "${raw}" ]] || return 0
-  RAW_PATH="${raw}" awk 'BEGIN {
-    p = ENVIRON["RAW_PATH"]
-    gsub(/\/+/, "/", p)
-    if (length(p) > 1) sub(/\/$/, "", p)
-    printf "%s\n", p
-  }'
+  local p="$1"
+  [[ -n "${p}" ]] || return 0
+  while [[ "${p}" == *"//"* ]]; do p="${p//\/\///}"; done
+  while [[ "${#p}" -gt 1 && "${p}" == */ ]]; do p="${p%/}"; done
+  printf '%s\n' "${p}"
 }
 
 validate_cleanup_dir() {
@@ -71,273 +69,274 @@ is_same_or_ancestor() {
   [[ "${child}" == "${dir}" || "${child}" == "${dir}/"* ]]
 }
 
-# Shared awk helpers for /proc/self/mountinfo parsing:
-# - unescape_mountinfo decodes Linux octal escapes (\040, \011, \134, ...).
-# - is_entry_self_bind identifies a true self-bind mount on ANY underlying
-#   filesystem (root ext4, separate /data partition, or loopback XFS at
-#   /data/cubelet) by comparing backing device ($3) and root ($4) against the
-#   parent mount ($2). For example, when /data/cubelet is a loopback XFS mount
-#   (dev=7:0, root=/, mp=/data/cubelet), `mount --bind /data/cubelet/state
-#   /data/cubelet/state` has dev=7:0, root=/state, mp=/data/cubelet/state, which
-#   matches parent_root + relative_path ("/" + "state" == "/state").
-#   Non-self-bind operator mounts (different superblock such as NFS/block disk,
-#   or cross-directory bind mounts such as /srv/data -> /data/cubelet/op) fail
-#   this check and are never unmounted.
-MOUNTINFO_AWK_LIB='
-function unescape_mountinfo(s,    out, i, len, c, oct, val) {
-  out = ""
-  len = length(s)
-  for (i = 1; i <= len; i++) {
-    c = substr(s, i, 1)
-    if (c == "\\" && i + 3 <= len) {
-      oct = substr(s, i + 1, 3)
-      if (oct ~ /^[0-7][0-7][0-7]$/) {
-        val = (substr(oct, 1, 1) + 0) * 64 + (substr(oct, 2, 1) + 0) * 8 + (substr(oct, 3, 1) + 0)
-        out = out sprintf("%c", val)
-        i += 3
-        continue
+# Single /proc/self/mountinfo parser supporting two modes:
+#   MODE=exact  : prints "<is_self_bind>\t<fstype>" for the topmost mount at TARGET_PATH
+#                 (exits 1 if TARGET_PATH is not mounted).
+#   MODE=nested : prints "<class>\t<fstype>\t<mountpoint>" for every unique topmost
+#                 mount strictly beneath TARGET_PATH, deepest paths first, where class is:
+#                   managed   - true self-bind, fuse.juicefs under DATA_CUBELET/,
+#                               or temp mounts under DATA_CUBELET/root/tmpmounts/
+#                   protected - PROTECTED_PATH or any descendant of it
+#                   unmanaged - any other mount (operator disks/NFS/binds/etc.)
+query_mountinfo() {
+  local mode="$1"
+  local target="$2"
+  local protected="${3:-}"
+  [[ -n "${target}" && "${target}" != "/" && -r "${MOUNTINFO_FILE}" ]] || return 1
+
+  MODE="${mode}" \
+  TARGET_PATH="${target}" \
+  PROTECTED_PATH="${protected}" \
+  CUBELET_ROOT="${DATA_CUBELET}" \
+  awk '
+    function unescape_mountinfo(s,    out, i, len, c, oct, val) {
+      out = ""
+      len = length(s)
+      for (i = 1; i <= len; i++) {
+        c = substr(s, i, 1)
+        if (c == "\\" && i + 3 <= len) {
+          oct = substr(s, i + 1, 3)
+          if (oct ~ /^[0-7][0-7][0-7]$/) {
+            val = (substr(oct, 1, 1) + 0) * 64 + (substr(oct, 2, 1) + 0) * 8 + (substr(oct, 3, 1) + 0)
+            out = out sprintf("%c", val)
+            i += 3
+            continue
+          }
+        }
+        out = out c
+      }
+      return out
+    }
+    function join_fs_root(base_root, rel) {
+      if (rel == "") return base_root
+      if (base_root == "/") return "/" rel
+      return base_root "/" rel
+    }
+    function parse_fstype(    i) {
+      for (i = 7; i <= NF; i++) {
+        if ($i == "-" && i + 1 <= NF) return $(i + 1)
+      }
+      return ""
+    }
+    function is_entry_self_bind(id,    pid, pmp, rel) {
+      pid = m_parent[id]
+      if (!(pid in m_mp) || m_dev[id] != m_dev[pid]) return 0
+      pmp = m_mp[pid]
+      if (m_mp[id] == pmp) {
+        rel = ""
+      } else if (pmp == "/") {
+        rel = substr(m_mp[id], 2)
+      } else if (index(m_mp[id], pmp "/") == 1) {
+        rel = substr(m_mp[id], length(pmp) + 2)
+      } else {
+        return 0
+      }
+      return (m_root[id] == join_fs_root(m_root[pid], rel))
+    }
+    function is_entry_managed_nested(id,    mp, fstype) {
+      if (is_entry_self_bind(id)) return 1
+      mp = m_mp[id]
+      fstype = m_fstype[id]
+      if (cubelet_prefix != "" && index(mp, cubelet_prefix) == 1) {
+        if (fstype == "fuse.juicefs") return 1
+        if (tmpmounts_prefix != "" && index(mp, tmpmounts_prefix) == 1) return 1
+      }
+      return 0
+    }
+    BEGIN {
+      mode = ENVIRON["MODE"]
+      target = ENVIRON["TARGET_PATH"]
+      target_prefix = target "/"
+      prot = ENVIRON["PROTECTED_PATH"]
+      prot_prefix = (prot != "" && prot != "/") ? prot "/" : ""
+      cubelet = ENVIRON["CUBELET_ROOT"]
+      cubelet_prefix = (cubelet != "" && cubelet != "/") ? cubelet "/" : ""
+      tmpmounts_prefix = (cubelet_prefix != "") ? cubelet_prefix "root/tmpmounts/" : ""
+    }
+    {
+      id = $1
+      m_parent[id] = $2
+      m_dev[id] = $3
+      m_root[id] = unescape_mountinfo($4)
+      m_mp[id] = unescape_mountinfo($5)
+      m_fstype[id] = parse_fstype()
+      last_id[m_mp[id]] = id
+    }
+    END {
+      if (mode == "exact") {
+        if (!(target in last_id)) exit 1
+        tid = last_id[target]
+        printf "%d\t%s\n", is_entry_self_bind(tid), m_fstype[tid]
+        exit 0
+      }
+      for (mp in last_id) {
+        if (index(mp, target_prefix) != 1) continue
+        tid = last_id[mp]
+        if (prot != "" && (mp == prot || (prot_prefix != "" && index(mp, prot_prefix) == 1))) {
+          cls = "protected"
+        } else if (mp ~ /\n/ || !is_entry_managed_nested(tid)) {
+          cls = "unmanaged"
+        } else {
+          cls = "managed"
+        }
+        disp = mp
+        gsub(/\n/, "\\012", disp)
+        printf "%d\t%s\t%s\t%s\n", length(mp), cls, m_fstype[tid], disp
       }
     }
-    out = out c
-  }
-  return out
+  ' "${MOUNTINFO_FILE}" 2>/dev/null
 }
-
-function join_fs_root(base_root, rel) {
-  if (rel == "") return base_root
-  if (base_root == "/") return "/" rel
-  return base_root "/" rel
-}
-
-function is_entry_self_bind(id,    pid, pmp, rel, expected) {
-  pid = m_parent[id]
-  if (pid in m_mp) {
-    if (m_dev[id] != m_dev[pid]) return 0
-    pmp = m_mp[pid]
-    if (m_mp[id] == pmp) {
-      rel = ""
-    } else if (pmp == "/") {
-      rel = substr(m_mp[id], 2)
-    } else if (index(m_mp[id], pmp "/") == 1) {
-      rel = substr(m_mp[id], length(pmp) + 2)
-    } else {
-      return 0
-    }
-    expected = join_fs_root(m_root[pid], rel)
-    return (m_root[id] == expected)
-  }
-  # Fallback for partial mountinfo fixtures without parent mount entries.
-  return (m_root[id] == m_mp[id])
-}
-
-function parse_mountinfo_fstype(    i) {
-  for (i = 7; i <= NF; i++) {
-    if ($i == "-" && i + 1 <= NF) {
-      return $(i + 1)
-    }
-  }
-  return ""
-}
-
-function is_entry_managed_nested(id) {
-  return is_entry_self_bind(id) || m_fstype[id] == "fuse.juicefs" || m_fstype[id] == "tmpfs"
-}
-'
 
 is_mounted() {
-  local target
-  target="$(normalize_abs_path "$1")"
-  [[ -n "${target}" && "${target}" != "/" ]] || return 1
   if [[ -r "${MOUNTINFO_FILE}" ]]; then
-    TARGET_PATH="${target}" awk "${MOUNTINFO_AWK_LIB}"'
-      BEGIN { p = ENVIRON["TARGET_PATH"] }
-      unescape_mountinfo($5) == p { found = 1; exit }
-      END { exit !found }
-    ' "${MOUNTINFO_FILE}" 2>/dev/null && return 0
+    query_mountinfo exact "$1" >/dev/null
+  else
+    mountpoint -q -- "$1" 2>/dev/null
   fi
-  mountpoint -q -- "${target}" 2>/dev/null
 }
 
-# Unmounts $1 with up to 4 retries. Returns 0 if unmounted (or DRY_RUN=1),
-# non-zero if still mounted after retries (never aborts under set -e when checked).
-unmount_path() {
-  local target
-  target="$(normalize_abs_path "$1")"
+# Returns 0 only when the topmost mount at $1 is a true self-bind, avoiding
+# unmounting a dedicated operator disk/NFS filesystem mounted on DATA_SHARED.
+is_self_bind() {
+  local info
+  info="$(query_mountinfo exact "$1")" || return 1
+  [[ "${info%%$'\t'*}" == "1" ]]
+}
+
+# Peels a single mount layer at $1, retrying only on umount failure so stacked
+# mounts beneath a managed layer are never unmounted without re-checking mountinfo.
+# For stale fuse.juicefs mounts (e.g. ENOTCONN after daemon exit), falls back to
+# fusermount -uz / umount -l on failure.
+unmount_once() {
+  local target="$1"
+  local fstype="${2:-}"
   local attempt
   [[ -n "${target}" && "${target}" != "/" ]] || return 0
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    run umount -- "${target}"
+    return 0
+  fi
   for attempt in 1 2 3 4; do
-    if ! is_mounted "${target}"; then
+    if run umount -- "${target}"; then
       return 0
     fi
-    if [[ "${DRY_RUN}" == "1" ]]; then
-      run umount -- "${target}"
-      return 0
-    fi
-    if ! run umount -- "${target}"; then
-      if [[ "${attempt}" -lt 4 ]]; then
-        sleep "${UMOUNT_RETRY_SLEEP}" 2>/dev/null || sleep 1
-      fi
+    if [[ "${attempt}" -lt 4 ]]; then
+      sleep "${UMOUNT_RETRY_SLEEP}" 2>/dev/null || sleep 1
     fi
   done
+  if [[ "${fstype}" == "fuse.juicefs" ]]; then
+    if command -v fusermount >/dev/null 2>&1 && run fusermount -uz -- "${target}"; then
+      return 0
+    fi
+    if run umount -l -- "${target}"; then
+      return 0
+    fi
+  fi
+  log "WARNING: failed to unmount ${target} after 4 attempts"
+  return 1
+}
+
+# Unmounts Cube-managed nested mounts beneath $1 (deepest first), re-reading
+# mountinfo between layers so a managed mount stacked above an operator mount
+# can never peel the underlying operator mount. If any protected, unmanaged, or
+# busy nested mount remains, skips unmounting $1 and returns 1.
+unmount_managed_tree() {
+  local target="$1"
+  local protected="${2:-${DATA_SHARED}}"
+  local pass=0 max_passes=32
+  local cls fstype mp info peel_failed=0
+  local -a managed_mps=() managed_fs=() unmanaged_mps=() protected_mps=()
+  [[ -n "${target}" && "${target}" != "/" ]] || return 1
+
+  while (( pass < max_passes )); do
+    pass=$((pass + 1))
+    managed_mps=()
+    managed_fs=()
+    unmanaged_mps=()
+    protected_mps=()
+
+    while IFS=$'\t' read -r _len cls fstype mp; do
+      [[ -n "${mp}" ]] || continue
+      case "${cls}" in
+        managed)
+          managed_mps+=("${mp}")
+          managed_fs+=("${fstype}")
+          ;;
+        protected)
+          protected_mps+=("${mp}")
+          ;;
+        *)
+          unmanaged_mps+=("${mp}")
+          ;;
+      esac
+    done < <(query_mountinfo nested "${target}" "${protected}" | sort -t $'\t' -k1,1nr -k4,4r)
+
+    if [[ "${#managed_mps[@]}" -eq 0 ]]; then
+      break
+    fi
+
+    if [[ "${DRY_RUN}" == "1" ]]; then
+      local i
+      for (( i = 0; i < ${#managed_mps[@]}; i++ )); do
+        unmount_once "${managed_mps[i]}" "${managed_fs[i]}"
+      done
+      break
+    fi
+
+    # Peel only the single deepest managed layer, then re-read mountinfo so a
+    # managed layer stacked above an operator mount can never peel the operator
+    # mount or attempt its parent before the stack is re-checked.
+    if ! unmount_once "${managed_mps[0]}" "${managed_fs[0]}"; then
+      peel_failed=1
+      break
+    fi
+  done
+
+  if [[ "${#protected_mps[@]}" -gt 0 ]]; then
+    log "WARNING: protected mount(s) present beneath ${target} ($(IFS=', '; printf '%s' "${protected_mps[*]}")); skipping unmount and removal of ${target}"
+    return 1
+  fi
+  if [[ "${#unmanaged_mps[@]}" -gt 0 ]]; then
+    log "WARNING: unmanaged mount(s) present beneath ${target} ($(IFS=', '; printf '%s' "${unmanaged_mps[*]}")); skipping unmount and removal of ${target}"
+    for mp in "${unmanaged_mps[@]}"; do
+      log "WARNING: inspect and manually unmount if safe: umount -- ${mp}"
+    done
+    return 1
+  fi
+  if [[ "${peel_failed}" -ne 0 ]]; then
+    log "WARNING: mount(s) still present beneath ${target}; skipping unmount and removal of ${target}"
+    return 1
+  fi
+  if [[ "${DRY_RUN}" != "1" ]] && [[ -n "$(query_mountinfo nested "${target}" "${protected}")" ]]; then
+    log "WARNING: mount(s) still present beneath ${target} after ${max_passes} passes; skipping unmount and removal of ${target}"
+    return 1
+  fi
+
+  # Unmount the target directory itself (peeling any stacked self-bind layers first).
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    if is_mounted "${target}"; then
+      unmount_once "${target}"
+    fi
+    return 0
+  fi
+  pass=0
+  while (( pass < max_passes )) && info="$(query_mountinfo exact "${target}")"; do
+    pass=$((pass + 1))
+    if ! unmount_once "${target}" "${info#*$'\t'}"; then
+      return 1
+    fi
+    # Stop after peeling a non-self-bind mount (e.g. loopback XFS) so we never
+    # touch an unexpected underlying mount on the same directory.
+    [[ "${info%%$'\t'*}" == "1" ]] || break
+  done
+  if ! [[ -r "${MOUNTINFO_FILE}" ]] && is_mounted "${target}"; then
+    unmount_once "${target}" || return 1
+  fi
   if is_mounted "${target}"; then
-    log "WARNING: failed to unmount ${target} after 4 attempts"
+    log "WARNING: ${target} is still mounted; skipping removal"
     return 1
   fi
   return 0
-}
-
-# Lists unique managed nested mountpoints (self-binds, Cube-managed
-# fuse.juicefs mounts such as ${DATA_CUBELET}/storage/jfs and
-# ${DATA_CUBELET}/storage/cubestor/share, or volatile tmpfs scratch mounts
-# such as ${DATA_CUBELET}/shimlog, ${DATA_CUBELET}/cleanup, and
-# ${DATA_CUBELET}/root/tmpmounts/*) strictly beneath $1, deepest paths first,
-# excluding $2 (DATA_SHARED) and anything beneath it.
-# Non-managed operator mounts (e.g. NFS, dedicated disks, or cross-directory
-# bind mounts) are excluded so cleanup never unmounts or deletes operator data.
-list_nested_managed_mounts() {
-  local target protected
-  target="$(normalize_abs_path "$1")"
-  protected="$(normalize_abs_path "${2:-}")"
-  [[ -n "${target}" && "${target}" != "/" && -r "${MOUNTINFO_FILE}" ]] || return 0
-  TARGET_PREFIX="${target}/" PROTECTED_PATH="${protected}" awk "${MOUNTINFO_AWK_LIB}"'
-    BEGIN {
-      p = ENVIRON["TARGET_PREFIX"]
-      prot = ENVIRON["PROTECTED_PATH"]
-      prot_prefix = (prot != "" && prot != "/") ? prot "/" : ""
-    }
-    {
-      id = $1
-      m_parent[id] = $2
-      m_dev[id] = $3
-      m_root[id] = unescape_mountinfo($4)
-      m_mp[id] = unescape_mountinfo($5)
-      m_fstype[id] = parse_mountinfo_fstype()
-      last_id[m_mp[id]] = id
-    }
-    END {
-      for (mp in last_id) {
-        if (index(mp, p) != 1 || mp ~ /\n/) continue
-        if (prot != "" && (mp == prot || (prot_prefix != "" && index(mp, prot_prefix) == 1))) continue
-        if (is_entry_managed_nested(last_id[mp])) {
-          printf "%d\t%s\n", length(mp), mp
-        }
-      }
-    }
-  ' "${MOUNTINFO_FILE}" 2>/dev/null | sort -t $'\t' -k1,1nr -k2,2r | cut -f2-
-}
-
-# Prints offending mountpoint(s) strictly beneath $1 that are outside managed
-# cleanup (non-managed operator mounts, $2 / descendants of $2, or newline
-# paths). Outputs nothing when all nested mounts are managed.
-list_unmanaged_nested_mounts() {
-  local target protected
-  target="$(normalize_abs_path "$1")"
-  protected="$(normalize_abs_path "${2:-}")"
-  [[ -n "${target}" && "${target}" != "/" && -r "${MOUNTINFO_FILE}" ]] || return 0
-  TARGET_PREFIX="${target}/" PROTECTED_PATH="${protected}" awk "${MOUNTINFO_AWK_LIB}"'
-    BEGIN {
-      p = ENVIRON["TARGET_PREFIX"]
-      prot = ENVIRON["PROTECTED_PATH"]
-      prot_prefix = (prot != "" && prot != "/") ? prot "/" : ""
-    }
-    {
-      id = $1
-      m_parent[id] = $2
-      m_dev[id] = $3
-      m_root[id] = unescape_mountinfo($4)
-      m_mp[id] = unescape_mountinfo($5)
-      m_fstype[id] = parse_mountinfo_fstype()
-      last_id[m_mp[id]] = id
-    }
-    END {
-      for (mp in last_id) {
-        if (index(mp, p) != 1) continue
-        if (prot != "" && (mp == prot || (prot_prefix != "" && index(mp, prot_prefix) == 1))) {
-          print mp
-          continue
-        }
-        if (mp ~ /\n/ || !is_entry_managed_nested(last_id[mp])) {
-          print mp
-        }
-      }
-    }
-  ' "${MOUNTINFO_FILE}" 2>/dev/null | sort
-}
-
-# Prints any mountpoint(s) still present strictly beneath $1.
-list_remaining_nested_mounts() {
-  local target
-  target="$(normalize_abs_path "$1")"
-  [[ -n "${target}" && "${target}" != "/" && -r "${MOUNTINFO_FILE}" ]] || return 0
-  TARGET_PREFIX="${target}/" awk "${MOUNTINFO_AWK_LIB}"'
-    BEGIN { p = ENVIRON["TARGET_PREFIX"] }
-    {
-      mp = unescape_mountinfo($5)
-      if (index(mp, p) == 1 && !seen[mp]++) print mp
-    }
-  ' "${MOUNTINFO_FILE}" 2>/dev/null | sort
-}
-
-# Unmounts managed nested mounts (self-binds such as ${DATA_CUBELET}/state,
-# Cube-managed fuse.juicefs mounts, and volatile tmpfs scratch mounts) before
-# unmounting $1 itself. If any unmanaged, protected (DATA_SHARED), or busy
-# nested mount remains beneath $1, skips unmounting $1 and returns 1 so the
-# caller skips rm -rf on $1 without aborting the rest of cleanup.
-unmount_managed_tree() {
-  local target protected sub unmanaged remaining mp rc=0
-  target="$(normalize_abs_path "$1")"
-  protected="$(normalize_abs_path "${2:-${DATA_SHARED}}")"
-  [[ -n "${target}" && "${target}" != "/" ]] || return 1
-
-  while IFS= read -r sub; do
-    [[ -n "${sub}" ]] || continue
-    if ! unmount_path "${sub}"; then
-      rc=1
-    fi
-  done < <(list_nested_managed_mounts "${target}" "${protected}")
-
-  unmanaged="$(list_unmanaged_nested_mounts "${target}" "${protected}")"
-  if [[ -n "${unmanaged}" ]]; then
-    log "WARNING: unmanaged or protected mount(s) present beneath ${target} (${unmanaged//$'\n'/, }); skipping unmount and removal of ${target}"
-    while IFS= read -r mp; do
-      [[ -n "${mp}" ]] || continue
-      log "WARNING: inspect and manually unmount if safe: umount -- ${mp}"
-    done < <(printf '%s\n' "${unmanaged}" | awk '{ printf "%d\t%s\n", length($0), $0 }' | sort -t $'\t' -k1,1nr -k2,2r | cut -f2-)
-    return 1
-  fi
-  if [[ "${DRY_RUN}" != "1" ]]; then
-    remaining="$(list_remaining_nested_mounts "${target}")"
-    if [[ -n "${remaining}" ]]; then
-      log "WARNING: mount(s) still present beneath ${target} (${remaining//$'\n'/, }); skipping unmount and removal of ${target}"
-      return 1
-    fi
-  fi
-
-  if ! unmount_path "${target}"; then
-    rc=1
-  fi
-  return "${rc}"
-}
-
-# Returns 0 only when the topmost mount at $1 is a self-bind, such as the
-# shared peer mountpoints created by cube-mntns-init. Avoids unmounting a
-# dedicated operator disk/NFS filesystem mounted on DATA_SHARED.
-is_self_bind() {
-  local target
-  target="$(normalize_abs_path "$1")"
-  [[ -n "${target}" && "${target}" != "/" && -r "${MOUNTINFO_FILE}" ]] || return 1
-  TARGET_PATH="${target}" awk "${MOUNTINFO_AWK_LIB}"'
-    BEGIN { p = ENVIRON["TARGET_PATH"] }
-    {
-      id = $1
-      m_parent[id] = $2
-      m_dev[id] = $3
-      m_root[id] = unescape_mountinfo($4)
-      m_mp[id] = unescape_mountinfo($5)
-      if (m_mp[id] == p) target_id = id
-    }
-    END { exit !(target_id != "" && is_entry_self_bind(target_id)) }
-  ' "${MOUNTINFO_FILE}" 2>/dev/null
 }
 
 ipv4_number() {
@@ -350,33 +349,17 @@ ipv4_number() {
 }
 
 main() {
-  local network_address network_bits host_bits dir dev ifc tap_address tool chain pin
-  local cleanup_failed=0
+  local network_address network_bits host_bits var dir dev ifc tap_address tool chain pin
+  local cleanup_failed=0 cubelet_cleaned=0 anchor_ok=1
   local -a rm_dirs=() ivshmem_paths=()
 
   [[ "$(id -u)" -eq 0 ]] || { echo "must run as root" >&2; exit 1; }
 
-  TOOLBOX_ROOT="$(normalize_abs_path "${TOOLBOX_ROOT}")"
-  DATA_CUBELET="$(normalize_abs_path "${DATA_CUBELET}")"
-  DEV_SHM="$(normalize_abs_path "${DEV_SHM}")"
-  DATA_CUBE_SHIM="$(normalize_abs_path "${DATA_CUBE_SHIM}")"
-  DATA_CUBE_SHARED="$(normalize_abs_path "${DATA_CUBE_SHARED}")"
-  DATA_SHARED="$(normalize_abs_path "${DATA_SHARED}")"
-  TMP_CUBE="$(normalize_abs_path "${TMP_CUBE}")"
-  BOOTSTRAP_STATE="$(normalize_abs_path "${BOOTSTRAP_STATE}")"
-  ANCHOR_PIN_DIR="$(normalize_abs_path "${ANCHOR_PIN_DIR}")"
-  ANCHOR_PIN_FILE="$(normalize_abs_path "${ANCHOR_PIN_FILE}")"
-
-  validate_cleanup_dir TOOLBOX_ROOT "${TOOLBOX_ROOT}" || exit 1
-  validate_cleanup_dir DATA_CUBELET "${DATA_CUBELET}" || exit 1
-  validate_cleanup_dir DEV_SHM "${DEV_SHM}" || exit 1
-  validate_cleanup_dir DATA_CUBE_SHIM "${DATA_CUBE_SHIM}" || exit 1
-  validate_cleanup_dir DATA_CUBE_SHARED "${DATA_CUBE_SHARED}" || exit 1
-  validate_cleanup_dir DATA_SHARED "${DATA_SHARED}" || exit 1
-  validate_cleanup_dir TMP_CUBE "${TMP_CUBE}" || exit 1
-  validate_cleanup_dir BOOTSTRAP_STATE "${BOOTSTRAP_STATE}" || exit 1
-  validate_cleanup_dir ANCHOR_PIN_DIR "${ANCHOR_PIN_DIR}" || exit 1
-  validate_cleanup_dir ANCHOR_PIN_FILE "${ANCHOR_PIN_FILE}" || exit 1
+  for var in TOOLBOX_ROOT DATA_CUBELET LOOPBACK_IMAGE_PATH DEV_SHM DATA_CUBE_SHIM \
+    DATA_CUBE_SHARED DATA_SHARED TMP_CUBE BOOTSTRAP_STATE ANCHOR_PIN_DIR ANCHOR_PIN_FILE; do
+    printf -v "${var}" '%s' "$(normalize_abs_path "${!var}")"
+    validate_cleanup_dir "${var}" "${!var}" || exit 1
+  done
 
   network_address="$(ipv4_number "${CUBE_NETWORK_CIDR%/*}")" || { echo 'invalid CUBE_NETWORK_CIDR' >&2; exit 1; }
   network_bits="${CUBE_NETWORK_CIDR#*/}"
@@ -384,7 +367,12 @@ main() {
   host_bits=$((32 - network_bits))
 
   log "unmounting Big Pod anchor mount namespace ${ANCHOR_PIN_DIR}"
-  if unmount_path "${ANCHOR_PIN_FILE}" && unmount_path "${ANCHOR_PIN_DIR}"; then
+  for dir in "${ANCHOR_PIN_FILE}" "${ANCHOR_PIN_DIR}"; do
+    if is_mounted "${dir}" && ! unmount_once "${dir}"; then
+      anchor_ok=0
+    fi
+  done
+  if [[ "${anchor_ok}" -eq 1 ]]; then
     run rm -rf -- "${ANCHOR_PIN_DIR}"
   else
     log "WARNING: skipping removal of ${ANCHOR_PIN_DIR} because anchor mount(s) remain"
@@ -399,19 +387,22 @@ main() {
 
   log "unmounting dataplane host mounts created for Big Pod"
   for dir in "${DATA_CUBELET}" "${DATA_CUBE_SHIM}" "${DATA_CUBE_SHARED}" "${TMP_CUBE}"; do
+    if is_same_or_ancestor "${dir}" "${DATA_SHARED}"; then
+      log "WARNING: ${dir} contains DATA_SHARED (${DATA_SHARED}); skipping unmount and removal of ${dir}"
+      cleanup_failed=1
+      continue
+    fi
     if unmount_managed_tree "${dir}" "${DATA_SHARED}"; then
-      if is_same_or_ancestor "${dir}" "${DATA_SHARED}"; then
-        log "WARNING: ${dir} contains DATA_SHARED (${DATA_SHARED}); skipping rm -rf of ${dir}"
-        cleanup_failed=1
-      else
-        rm_dirs+=("${dir}")
+      rm_dirs+=("${dir}")
+      if [[ "${dir}" == "${DATA_CUBELET}" ]]; then
+        cubelet_cleaned=1
       fi
     else
       cleanup_failed=1
     fi
   done
   if is_self_bind "${DATA_SHARED}"; then
-    if ! unmount_path "${DATA_SHARED}"; then
+    if ! unmount_once "${DATA_SHARED}"; then
       cleanup_failed=1
     fi
   fi
@@ -430,14 +421,10 @@ main() {
   if [[ "${#ivshmem_paths[@]}" -gt 0 ]]; then
     run rm -rf -- "${ivshmem_paths[@]}"
   fi
-  if [[ "${DRY_RUN}" == "1" ]] || ! is_mounted "${DATA_CUBELET}"; then
-    if cubelet_scheduled_for_removal "${rm_dirs[@]+"${rm_dirs[@]}"}"; then
-      run rm -rf -- /data/cubelet-xfs.img || true
-    else
-      log "WARNING: ${DATA_CUBELET} cleanup was skipped; keeping /data/cubelet-xfs.img"
-    fi
+  if [[ "${cubelet_cleaned}" -eq 1 ]] && { [[ "${DRY_RUN}" == "1" ]] || ! is_mounted "${DATA_CUBELET}"; }; then
+    run rm -rf -- "${LOOPBACK_IMAGE_PATH}" || true
   else
-    log "WARNING: ${DATA_CUBELET} is still mounted; keeping /data/cubelet-xfs.img"
+    log "WARNING: ${DATA_CUBELET} cleanup was skipped or remains mounted; keeping ${LOOPBACK_IMAGE_PATH}"
   fi
   run rm -rf -- /data/log/Cubelet /data/log/CubeShim /data/log/CubeVmm /data/snapshot_pack || true
 
@@ -490,18 +477,6 @@ main() {
 
   log "done. Reinstall with:"
   log "  helm upgrade --install cube ./deploy/kubernetes/chart -n cube-system -f values-tke.yaml -f runtime-values.yaml"
-}
-
-# Returns 0 when DATA_CUBELET is present in the removal list (i.e. it was
-# cleanly unmounted and not skipped).
-cubelet_scheduled_for_removal() {
-  local d
-  for d in "$@"; do
-    if [[ "${d}" == "${DATA_CUBELET}" ]]; then
-      return 0
-    fi
-  done
-  return 1
 }
 
 if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
