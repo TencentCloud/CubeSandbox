@@ -173,10 +173,21 @@ fn tap_pool_error(body: &[u8], if_name: &str, sandbox_id: &str) -> Error {
     }
 }
 
+const TAP_POOL_RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn request_file_from_pool<T: Read + Write + ScmSocket>(
     sock: &mut T,
     if_name: &str,
     sandbox_id: String,
+) -> Result<File> {
+    request_file_from_pool_with_timeout(sock, if_name, sandbox_id, TAP_POOL_RECV_TIMEOUT)
+}
+
+fn request_file_from_pool_with_timeout<T: Read + Write + ScmSocket>(
+    sock: &mut T,
+    if_name: &str,
+    sandbox_id: String,
+    timeout: Duration,
 ) -> Result<File> {
     let mut buf = vec![0u8; 512];
     let request = TapRequest {
@@ -202,6 +213,12 @@ fn request_file_from_pool<T: Read + Write + ScmSocket>(
             match sock.recv_with_fds(&mut iovecs, &mut fds) {
                 Ok((n, fd_count)) => break (n, fd_count),
                 Err(ref err) if err.errno() == libc::EAGAIN => {
+                    if start.elapsed() >= timeout {
+                        return Err(Error::TapPoolNoResponse {
+                            if_name: if_name.to_string(),
+                            sandbox_id: sandbox_id.clone(),
+                        });
+                    }
                     std::thread::sleep(Duration::from_millis(1));
                     cnt += 1;
                     continue;
@@ -977,6 +994,7 @@ mod tests {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn tap_pool_error_classifies_response_bodies() {
@@ -998,5 +1016,31 @@ mod pool_tests {
             tap_pool_error(b"broken-body", "tap-x", "sb-1"),
             Error::TapPoolDenied { err_msg, .. } if err_msg == "broken-body"
         ));
+    }
+
+    #[test]
+    fn silent_tap_provider_times_out_without_fd() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let _ = server.read(&mut buf);
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let err = request_file_from_pool_with_timeout(
+            &mut client,
+            "tap-x",
+            "sb-1".to_string(),
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        done_tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(
+            matches!(err, Error::TapPoolNoResponse { ref if_name, ref sandbox_id }
+                if if_name == "tap-x" && sandbox_id == "sb-1"),
+            "{err:?}"
+        );
     }
 }

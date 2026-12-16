@@ -85,6 +85,17 @@ fn freeze_rpc_context() -> Context {
 /// above [`FREEZE_RPC_TIMEOUT`], which is the timer that normally ends the call.
 const FREEZE_CALL_BACKSTOP: Duration = Duration::from_secs(FREEZE_RPC_TIMEOUT.as_secs() + 2);
 
+#[derive(serde::Deserialize)]
+struct SnapshotDisks {
+    #[serde(default)]
+    disks: Vec<SnapshotDiskId>,
+}
+
+#[derive(serde::Deserialize)]
+struct SnapshotDiskId {
+    id: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SandBoxState {
     Normal,
@@ -884,12 +895,17 @@ impl SandBox {
         }
         let mut ch = self.ch.as_mut().unwrap().lock().await;
         //In the context of this 'ch' lock, check whether the VmShutdown event has been received
-        {
-            let state = self.state.lock().await;
-            if *state == SandBoxState::Exited {
-                infof!(self.log, "vm has exited");
-                return Ok(());
+        let exited = *self.state.lock().await == SandBoxState::Exited;
+        if exited {
+            infof!(self.log, "vm has exited");
+            if let Err(e) = ch.delete_vm().await {
+                warnf!(
+                    self.log,
+                    "best-effort delete_vm on exited sandbox failed: {}",
+                    e
+                );
             }
+            return Ok(());
         }
         if self.client.is_none() {
             infof!(self.log, "client is None");
@@ -1225,6 +1241,18 @@ impl SandBox {
                 "rollback restore_config.disks entry requires non-empty id and path".to_string(),
             );
         }
+        if disks.iter().any(|disk| {
+            disk.id
+                .as_deref()
+                .and_then(|id| id.trim().strip_prefix("disk-"))
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .map_or(true, |idx| idx >= self.conf.disk.len())
+        }) {
+            return Err(format!(
+                "rollback restore_config.disks id must be disk-<0..{}>",
+                self.conf.disk.len()
+            ));
+        }
         if caller
             .memory_vol_url
             .as_deref()
@@ -1249,7 +1277,7 @@ impl SandBox {
         Ok(base)
     }
 
-    /// Read-only existence check for the snapshot the VMM will consume.
+    /// Read-only check of the snapshot the VMM will consume.
     fn validate_rollback_snapshot(config: &RestoreConfig) -> CResult<()> {
         let source_url = config
             .source_url
@@ -1274,37 +1302,36 @@ impl SandBox {
                 ));
             }
         }
+        let config_path = snapshot_dir.join("config.json");
+        let bytes = stdfs::read(&config_path).map_err(|e| {
+            format!(
+                "read rollback snapshot config {}: {}",
+                config_path.display(),
+                e
+            )
+        })?;
+        let snapshot: SnapshotDisks = serde_json::from_slice(&bytes).map_err(|e| {
+            format!(
+                "parse rollback snapshot config {}: {}",
+                config_path.display(),
+                e
+            )
+        })?;
+        let target_ids: HashSet<&str> = snapshot
+            .disks
+            .iter()
+            .filter_map(|disk| disk.id.as_deref())
+            .collect();
+        for disk in config.disks.iter().flatten() {
+            let id = disk.id.as_deref().unwrap_or_default();
+            if !target_ids.contains(id) {
+                return Err(format!(
+                    "rollback disk id {} is not present in snapshot config",
+                    id
+                ));
+            }
+        }
         Ok(())
-    }
-
-    /// Update the live disk bindings after a successful rollback so later
-    /// snapshots resolve the new rootfs path.
-    fn sync_disks_after_rollback(&mut self, applied_disks: &[DiskConfig]) {
-        for disk in applied_disks {
-            let Some(id) = disk.id.as_deref() else {
-                continue;
-            };
-            let Some(idx) = id
-                .strip_prefix("disk-")
-                .and_then(|raw| raw.parse::<usize>().ok())
-            else {
-                continue;
-            };
-            let Some(target) = self.conf.disk.get_mut(idx) else {
-                continue;
-            };
-            if let Some(path) = disk.path.as_ref() {
-                target.path = path.to_string_lossy().into_owned();
-            }
-            if disk.rate_limiter_config.is_some() {
-                target.rate_limiter_config = disk.rate_limiter_config;
-            }
-        }
-        let mut disk_path_map = HashMap::new();
-        for (i, disk) in self.conf.disk.iter().enumerate() {
-            disk_path_map.insert(disk.path.clone(), i as u32);
-        }
-        self.conf.disk_path_map = disk_path_map;
     }
 
     /// Destroy any VM first: `destroy_guest_and_vm` skips cleanup for `Exited`,
@@ -2813,6 +2840,7 @@ impl SandBox {
             self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
             return Err(e);
         }
+        self.conf.apply_restored_disks(&applied_disks);
 
         let reconnect_result: CResult<()> = trace
             .start(telemetry::SPAN_ROLLBACK_RECONNECT)
@@ -2841,7 +2869,6 @@ impl SandBox {
             return Err(e);
         }
 
-        self.sync_disks_after_rollback(&applied_disks);
         {
             let mut state = self.state.lock().await;
             *state = SandBoxState::Normal;
@@ -3987,6 +4014,15 @@ mod tests {
                 .unwrap_err()
                 .contains("non-empty id and path"));
         }
+        for bad_id in ["rootfs", "disk-99"] {
+            assert!(sb
+                .merge_rollback_restore_config(caller(Some(vec![rollback_disk(
+                    bad_id,
+                    "/dev/gen1"
+                )])))
+                .unwrap_err()
+                .contains("disks id must be disk-"));
+        }
     }
 
     #[tokio::test]
@@ -4002,37 +4038,21 @@ mod tests {
             assert!(sb.exit_info().await.is_none());
             let _ = std::fs::remove_dir_all(dir);
         }
-    }
-
-    #[test]
-    fn rollback_syncs_disk_path_map_preserving_metadata() {
-        let mut sb = host_device_sandbox();
-        sb.sync_disks_after_rollback(&[
-            rollback_disk("disk-0", "/dev/gen1-root"),
-            rollback_disk("disk-99", "/dev/missing"),
-        ]);
-        let disk = &sb.conf.disk[0];
-        assert_eq!(disk.path, "/dev/gen1-root");
-        assert_eq!(
-            (
-                disk.fs_type.as_str(),
-                disk.size,
-                disk.fs_quota,
-                disk.need_resize
-            ),
-            ("ext4", 1024, 512, true)
-        );
-        assert_eq!(sb.conf.disk_path_map.get("/dev/gen1-root"), Some(&0));
-        assert!(!sb.conf.disk_path_map.contains_key("/dev/gen0-root"));
-        assert_eq!(
-            sb.rootfs_guest_mount_point(Some("/dev/gen1-root")).unwrap(),
-            super::Disk::guest_mount_point(0)
-        );
+        let dir = snapshot_dir_for_test(Some(r#"{"disks":[{"id":"disk-1"}]}"#), Some("{}"));
+        let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
+        let err = sb.rollback_vm(cfg, &trace).await.unwrap_err();
+        assert!(err.contains("not present in snapshot config"), "{err}");
+        std::fs::write(dir.join("config.json"), "not-json").unwrap();
+        let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
+        let err = sb.rollback_vm(cfg, &trace).await.unwrap_err();
+        assert!(err.contains("parse rollback snapshot config"), "{err}");
+        assert_eq!(*sb.state.lock().await, SandBoxState::Normal);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn rollback_restore_failure_converges_to_exited() {
-        let dir = snapshot_dir_for_test(Some("{}"), Some("{}"));
+        let dir = snapshot_dir_for_test(Some(r#"{"disks":[{"id":"disk-0"}]}"#), Some("{}"));
         let mut sb = host_device_sandbox();
         let trace = Trace::extract(&HashMap::new(), crate::telemetry::testutil::SANDBOX_ID);
         let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);

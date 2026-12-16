@@ -8,12 +8,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	eventtypes "github.com/containerd/containerd/api/events"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -498,4 +500,38 @@ func TestValidateRollbackSandboxStateRejectsNonRunning(t *testing.T) {
 			require.Error(t, validateRollbackSandboxState(cb))
 		})
 	}
+}
+
+func TestNotifyRollbackFailureExitAfterReleasingProbeHold(t *testing.T) {
+	now := time.Now()
+	cb := newCubeboxWithStatusForTest("sb-hold", cubeboxstore.Status{
+		StartedAt:  now.Add(-time.Minute).UnixNano(),
+		FinishedAt: now.UnixNano(),
+		ExitCode:   255,
+		Reason:     "Error",
+	})
+	mgr := &fakeCubeboxAPI{cb: cb}
+	restarts := newRestartMgr(mgr)
+	svc := &service{cubeboxMgr: &local{cubeboxManger: mgr}, restarts: restarts}
+	t.Cleanup(func() { restarts.Stop(cb.ID) })
+	restarts.Start(cb.ID, &cubebox.RunCubeSandboxRequest{RestartPolicy: restartpolicy.OnFailure})
+
+	releaseProbes := sync.OnceFunc(svc.holdProbes(cb.ID))
+	defer releaseProbes()
+	restarts.mu.Lock()
+	require.True(t, restarts.runs[cb.ID] != nil && restarts.runs[cb.ID].suspended)
+	restarts.mu.Unlock()
+
+	svc.notifyRollbackFailureExit(cb, releaseProbes, 255, restartpolicy.ReasonError)
+
+	restarts.mu.Lock()
+	restarting := restarts.runs[cb.ID] != nil && restarts.runs[cb.ID].restarting && !restarts.runs[cb.ID].suspended
+	restarts.mu.Unlock()
+	require.True(t, restarting, "OnExit must schedule a restart after the probe hold is released")
+
+	releaseProbes()
+	restarts.mu.Lock()
+	stillRestarting := restarts.runs[cb.ID] != nil && restarts.runs[cb.ID].restarting
+	restarts.mu.Unlock()
+	require.True(t, stillRestarting, "deferred release must not reset the restart")
 }

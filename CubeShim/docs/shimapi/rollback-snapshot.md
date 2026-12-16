@@ -285,5 +285,6 @@ cube-runtime snapshot \
 | `sandbox pause forbidding, terminate exec tasks first` | There are active exec tasks blocking the pause |
 | `rollback restore_config.disks is required and must be non-empty` | `disks` is missing or empty |
 | `rollback restore_config.disks entry requires non-empty id and path` | A disk entry has no id or path |
-| `rollback snapshot file is missing: ...` | Preflight could not find the snapshot metadata directory or its `config.json`/`state.json`; VM is untouched |
+| `rollback snapshot file is missing: ...` / `parse rollback snapshot config ...` | Preflight could not find or parse the snapshot metadata directory's `config.json`/`state.json`; VM is untouched |
+| `rollback disk id ... is not present in snapshot config` | A requested disk id does not exist in the snapshot's `config.json`; VM is untouched |
 | `rollback snapshot failed: ...` | Shim log line for any error returned by `rollback_vm`; the caller-visible ttrpc error is `update sandbox failed:<e>`. Preflight errors leave the VM running; failures after `VmDelete` leave the sandbox `Exited` |
