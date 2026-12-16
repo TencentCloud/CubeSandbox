@@ -4,6 +4,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, wait
+import errno
 import json
 import math
 import os
@@ -24,7 +25,8 @@ def arguments(argv):
     parser.add_argument("--template", default=os.getenv("CUBE_TEMPLATE_ID"), help="ready template ID or alias")
     parser.add_argument("--create-workers", type=int, default=8, help="parallelism for setup and cleanup")
     parser.add_argument("--ttl", type=int, default=1800, help="sandbox idle timeout in seconds")
-    parser.add_argument("--confirm-timeout", type=float, default=30, help="seconds to confirm deletion after responses")
+    parser.add_argument("--confirm-timeout", type=float, default=30,
+                        help="seconds after the last response to start confirmation polls (default 30)")
     parser.add_argument("--poll-interval", type=float, default=0.1, help="seconds between confirmation polls")
     parser.add_argument("--output", type=Path, help="new directory for summary.json and report.md")
     parser.add_argument("--preview", action="store_true", help="print the plan without contacting CubeAPI")
@@ -45,9 +47,21 @@ def arguments(argv):
 
 
 def error_label(exc):
-    # SDK messages may include server response bodies. Keep reports shareable.
+    # Keep response bodies, URLs and local paths out of shareable reports.
+    name = type(exc).__name__
     status = getattr(exc, "status_code", None)
-    return type(exc).__name__ + (f" (HTTP {status})" if status else "")
+    if isinstance(status, int):
+        hint = ", no more resource" if "no more resource" in str(exc).lower() else ""
+        return f"{name} (HTTP {status}{hint})"
+
+    # The SDK's HTTP client can wrap a socket error in several exceptions.
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, OSError) and exc.errno in errno.errorcode:
+            return f"{name} ({errno.errorcode[exc.errno]}: {os.strerror(exc.errno)})"
+        exc = exc.__cause__ or exc.__context__
+    return name
 
 
 def start_workers(pool, count):
@@ -73,16 +87,14 @@ def kill(box):
 
 
 def confirm_absence(box, args, not_found, deadline):
-    """Only an explicit per-ID 404 confirms absence. Retry transient lookup failures."""
-    last = "still present"
+    """The deadline bounds poll starts. Record the actual completion time of an in-flight 404."""
+    last = "no lookup started"
     while time.monotonic() < deadline:
         try:
             box.get_info()
+            last = "still present"
         except not_found:
-            now = time.monotonic()
-            if now <= deadline:
-                return now, None
-            break
+            return time.monotonic(), None
         except Exception as exc:
             last = error_label(exc)
         time.sleep(max(0, min(args.poll_interval, deadline - time.monotonic())))

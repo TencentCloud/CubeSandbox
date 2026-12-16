@@ -3,6 +3,7 @@
 """Offline checks for SDK deletion measurements and cleanup."""
 
 import contextlib
+import errno
 import io
 import json
 from pathlib import Path
@@ -155,6 +156,45 @@ class DeleteBenchTests(unittest.TestCase):
         batch, = summary["batches"]
         self.assertIsNone(batch["absent_ms"])
         self.assertEqual(batch["errors"], 1)
+        self.assertIn("still present", batch["requests"][0]["confirmation_error"])
+        self.assertEqual(summary["cleanup_pending"], ["owned-1"])
+
+    def test_in_flight_lookup_can_confirm_absence_after_deadline(self):
+        with patch.object(bench, "time") as clock:
+            clock.monotonic.side_effect = [9.9, 10.1]
+            box = SimpleNamespace(get_info=lambda: self.cluster.info("gone"))
+            seen, error = bench.confirm_absence(box, SimpleNamespace(poll_interval=0.1), NotFound, 10)
+        self.assertIsNone(error)
+        self.assertEqual(seen, 10.1)
+        self.assertEqual(self.cluster.absent_checks, 1)
+
+    def test_expired_budget_starts_no_lookup(self):
+        with patch.object(bench, "time") as clock:
+            clock.monotonic.return_value = 10
+            box = SimpleNamespace(get_info=lambda: self.fail("unexpected lookup"))
+            seen, error = bench.confirm_absence(box, SimpleNamespace(poll_interval=0.1), NotFound, 10)
+        self.assertIsNone(seen)
+        self.assertIn("no lookup started", error)
+
+    def test_wrapped_file_limit_error_keeps_errno_without_paths(self):
+        cause = OSError(errno.EMFILE, "private error", "/private/file")
+        error = ConnectionError("private URL")
+        error.__cause__ = cause
+        with patch.object(self.cluster, "create", side_effect=error):
+            self.assertEqual(self.invoke(1, "1"), 1)
+        label = self.summary()["error"]
+        self.assertIn("EMFILE", label)
+        self.assertNotIn("private", label)
+
+    def test_quota_error_keeps_hint_without_response_body(self):
+        error = RuntimeError("NO MORE RESOURCE for private tenant")
+        error.status_code = 400
+        with patch.object(self.cluster, "create", side_effect=error):
+            self.assertEqual(self.invoke(1, "1"), 1)
+        self.assertIn("HTTP 400", self.summary()["error"])
+        self.assertIn("no more resource", self.summary()["error"])
+        for name in ("summary.json", "report.md"):
+            self.assertNotIn("private tenant", (self.output / name).read_text())
 
     def test_partial_setup_failure_cleans_up_successful_creates(self):
         self.cluster.fail_create = 2

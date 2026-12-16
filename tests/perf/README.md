@@ -52,7 +52,9 @@ bash tests/perf/cubebench.sh delete-bench --population 250 \
 | Last response | 从同步发起删除到最后一个 SDK 调用返回 |
 | All absent | 从同步发起删除到所有目标的 `get_info()` 都返回 404。查询在全部删除调用返回后开始，包含轮询开销，不能证明底层资源已全部释放 |
 
-确认阶段默认每 0.1 秒重查一次，最多等待 30 秒，可通过 `--poll-interval` 和 `--confirm-timeout` 调整。进行中的 SDK 请求受自身 HTTP 超时限制。删除请求返回 404 也计为错误。出现错误时停止后续批次、尝试清理并以非零状态退出。
+最后一个删除请求返回后，脚本默认每 0.1 秒查询一次（`--poll-interval`），30 秒后停止发起新查询（`--confirm-timeout`）。已发出的查询仍受 SDK 的 HTTP 超时限制。若它在截止后返回 404，脚本确认该沙箱已消失，并按实际返回时间计算 All absent。
+
+删除请求本身返回 404 仍算失败。删除失败或未能确认目标消失时，脚本停止后续批次、尝试清理并以非零状态退出。报告保留 HTTP 状态码、已识别的资源不足提示和系统错误码，不写入原始响应正文。遇到 `EMFILE` 时检查客户端文件描述符上限，遇到 `no more resource` 时检查集群余量和 `host.quota`。
 
 沙箱的空闲超时 `--ttl` 默认为 1800 秒，应覆盖整次运行。若创建响应丢失或进程被强制终止，请根据启动时打印的 `cubebench_run` 元数据标记核对残留沙箱。脚本不会按名称或模板推断归属。
 
@@ -308,7 +310,7 @@ python3 tests/perf/cubebench_cubestor_cross_node.py --help
 
 ## 脚本自测
 
-离线单元测试不会连接真实集群：
+以下两条命令均可离线执行。`make cubebench-test` 运行 CubeBench Shell 检查和 SDK 并发删除单元测试。`unittest discover` 运行 SDK 并发删除、JuiceFS 和 Cubestor 的 Python 单元测试。
 
 ```bash
 make cubebench-test
