@@ -2256,6 +2256,7 @@ Service for handling cubesandbox
 | TaskResumeFailed | 130589 |  |
 | UpdateNetworkFailed | 130590 |  |
 | HostResourcesNotEnough | 130591 |  |
+| ResumeRollbackPending | 130600 |  |
 | InitCommandPathError | 130445 |  |
 | ContainerStateExitedByUser | 130451 |  |
 | PullImageFailed | 130456 |  |

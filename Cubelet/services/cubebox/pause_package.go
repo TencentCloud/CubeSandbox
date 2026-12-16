@@ -15,9 +15,11 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -363,4 +365,19 @@ func resumeFromPauseSandboxID(req *cubebox.RunCubeSandboxRequest) string {
 		return ""
 	}
 	return strings.TrimSpace(ann[constants.MasterAnnotationDesiredSandboxID])
+}
+
+// Validate the resume ID before taking its lifecycle lock or writing its journal.
+func resolveResumeSandboxID(req *cubebox.RunCubeSandboxRequest) (string, error) {
+	if strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID]) == "" {
+		return "", nil
+	}
+	id := resumeFromPauseSandboxID(req)
+	if id == "" {
+		return "", ret.Err(errorcode.ErrorCode_PreConditionFailed, "pause-snapshot resume requires a desired sandbox id")
+	}
+	if err := pathutil.ValidateSafeID(id); err != nil {
+		return "", ret.Err(errorcode.ErrorCode_InvalidParamFormat, "invalid desired sandbox id")
+	}
+	return id, nil
 }

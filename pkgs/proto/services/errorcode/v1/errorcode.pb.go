@@ -77,6 +77,7 @@ const (
 	ErrorCode_TaskResumeFailed                  ErrorCode = 130589
 	ErrorCode_UpdateNetworkFailed               ErrorCode = 130590
 	ErrorCode_HostResourcesNotEnough            ErrorCode = 130591
+	ErrorCode_ResumeRollbackPending             ErrorCode = 130600
 	ErrorCode_InitCommandPathError              ErrorCode = 130445
 	ErrorCode_ContainerStateExitedByUser        ErrorCode = 130451
 	ErrorCode_PullImageFailed                   ErrorCode = 130456
@@ -148,6 +149,7 @@ var (
 		130589: "TaskResumeFailed",
 		130590: "UpdateNetworkFailed",
 		130591: "HostResourcesNotEnough",
+		130600: "ResumeRollbackPending",
 		130445: "InitCommandPathError",
 		130451: "ContainerStateExitedByUser",
 		130456: "PullImageFailed",
@@ -214,6 +216,7 @@ var (
 		"TaskResumeFailed":                  130589,
 		"UpdateNetworkFailed":               130590,
 		"HostResourcesNotEnough":            130591,
+		"ResumeRollbackPending":             130600,
 		"InitCommandPathError":              130445,
 		"ContainerStateExitedByUser":        130451,
 		"PullImageFailed":                   130456,
@@ -318,7 +321,7 @@ const file_services_errorcode_v1_errorcode_proto_rawDesc = "" +
 	"%services/errorcode/v1/errorcode.proto\x12\x1dcubelet.services.errorcode.v1\"c\n" +
 	"\x03Ret\x12C\n" +
 	"\bret_code\x18\x01 \x01(\x0e2(.cubelet.services.errorcode.v1.ErrorCodeR\aretCode\x12\x17\n" +
-	"\aret_msg\x18\x02 \x01(\tR\x06retMsg*\x9d\r\n" +
+	"\aret_msg\x18\x02 \x01(\tR\x06retMsg*\xba\r\n" +
 	"\tErrorCode\x12\x06\n" +
 	"\x02OK\x10\x00\x12\x14\n" +
 	"\aUnknown\x10\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x12\f\n" +
@@ -368,7 +371,8 @@ const file_services_errorcode_v1_errorcode_proto_rawDesc = "" +
 	"\x0fTaskPauseFailed\x10\x9c\xfc\a\x12\x16\n" +
 	"\x10TaskResumeFailed\x10\x9d\xfc\a\x12\x19\n" +
 	"\x13UpdateNetworkFailed\x10\x9e\xfc\a\x12\x1c\n" +
-	"\x16HostResourcesNotEnough\x10\x9f\xfc\a\x12\x1a\n" +
+	"\x16HostResourcesNotEnough\x10\x9f\xfc\a\x12\x1b\n" +
+	"\x15ResumeRollbackPending\x10\xa8\xfc\a\x12\x1a\n" +
 	"\x14InitCommandPathError\x10\x8d\xfb\a\x12 \n" +
 	"\x1aContainerStateExitedByUser\x10\x93\xfb\a\x12\x15\n" +
 	"\x0fPullImageFailed\x10\x98\xfb\a\x12\x16\n" +
