@@ -38,7 +38,12 @@ cubemastercli tpl create-from-image \
   --backend jfs
 ```
 
-> 已创建的模板不支持在 `xfs`、`cubestor` 与 `jfs` 之间原地转换。
+> 已创建的模板和快照不支持原地修改后端，但可以将现有的 `xfs` 或 `jfs` 模板/快照转换为新的 `cubestor` 副本（原对象及其别名/名称保持不变）：
+
+```bash
+cubemastercli tpl convert --template-id <template-id-or-alias> --backend cubestor
+cubemastercli snapshot convert --snapshot-id <snapshot-id-or-name> --backend cubestor
+```
 
 ### 源节点不可调度
 

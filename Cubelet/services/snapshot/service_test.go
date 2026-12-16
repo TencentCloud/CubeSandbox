@@ -6,11 +6,15 @@ package snapshot
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	api "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestStatusXFSHasNoRemoteUpload(t *testing.T) {
@@ -165,5 +169,67 @@ func TestStatusWithoutWaitAnswersAtOnce(t *testing.T) {
 	}
 	if rsp.GetState() != cow.RemoteStatePending || *calls != 1 {
 		t.Fatalf("xfs state=%q calls=%d", rsp.GetState(), *calls)
+	}
+}
+
+func TestConvertEnsuresSharedImageVolumeDuringConvert(t *testing.T) {
+	origConvert := convertPackage
+	origEnsure := convertEnsureSharedImage
+	t.Cleanup(func() {
+		convertPackage = origConvert
+		convertEnsureSharedImage = origEnsure
+	})
+
+	var steps []string
+	convertPackage = func(_ context.Context, srcBackend, srcID, dstBackend, dstID string) (*storage.SnapshotCatalogEntry, error) {
+		steps = append(steps, "package:"+srcBackend+":"+srcID+"->"+dstBackend+":"+dstID)
+		return &storage.SnapshotCatalogEntry{
+			SnapshotID:      dstID,
+			Backend:         dstBackend,
+			RootfsSizeBytes: 4096,
+			RootfsVol:       "tpl-" + dstID + "-rootfs",
+		}, nil
+	}
+	var gotVol string
+	var gotURL string
+	convertEnsureSharedImage = func(_ context.Context, volName string, ann map[string]string) error {
+		steps = append(steps, "image:"+volName)
+		gotVol = volName
+		gotURL = ann["cube.master.rootfs.artifact.url"]
+		return nil
+	}
+
+	s := &service{}
+	rsp, err := s.Convert(context.Background(), &api.ConvertRequest{
+		RequestId:              "req-1",
+		SourceId:               "tpl-src",
+		SourceBackend:          "xfs",
+		TargetId:               "tpl-dst",
+		TargetBackend:          "cubestor",
+		SharedImageVolume:      "img-rfs-1",
+		SharedImageAnnotations: map[string]string{"cube.master.rootfs.artifact.url": "http://master/rfs-1"},
+	})
+	if err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	if rsp.GetTargetId() != "tpl-dst" || gotVol != "img-rfs-1" || gotURL != "http://master/rfs-1" {
+		t.Fatalf("unexpected result rsp=%+v gotVol=%q gotURL=%q", rsp, gotVol, gotURL)
+	}
+	if len(steps) != 2 || steps[0] != "package:xfs:tpl-src->cubestor:tpl-dst" || steps[1] != "image:img-rfs-1" {
+		t.Fatalf("unexpected call order: %v", steps)
+	}
+
+	convertEnsureSharedImage = func(context.Context, string, map[string]string) error {
+		return errors.New("download failed")
+	}
+	_, err = s.Convert(context.Background(), &api.ConvertRequest{
+		SourceId:          "tpl-src",
+		SourceBackend:     "xfs",
+		TargetId:          "tpl-dst",
+		TargetBackend:     "cubestor",
+		SharedImageVolume: "img-rfs-1",
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("err=%v, want FailedPrecondition", err)
 	}
 }

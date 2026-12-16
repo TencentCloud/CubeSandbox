@@ -1538,3 +1538,24 @@ func TestFormatTemplateImageJobCompletionSummaryPartial(t *testing.T) {
 		t.Errorf("partial build reported as %q", got)
 	}
 }
+
+// #76: the CLI rejects a missing or unsupported target backend before any
+// request is sent, and accepts only cubestor.
+func TestRequireCubestorTargetValidation(t *testing.T) {
+	for _, ok := range []string{"cubestor", "  CubeStor  "} {
+		if err := requireCubestorTarget(ok); err != nil {
+			t.Fatalf("requireCubestorTarget(%q) = %v, want nil", ok, err)
+		}
+	}
+
+	if err := requireCubestorTarget(""); err == nil || !strings.Contains(err.Error(), "backend is required") {
+		t.Fatalf("requireCubestorTarget(\"\") = %v, want 'backend is required'", err)
+	}
+
+	for _, backend := range []string{"xfs", "jfs", "s3", "cow"} {
+		err := requireCubestorTarget(backend)
+		if err == nil || !strings.Contains(err.Error(), "must be cubestor") {
+			t.Fatalf("requireCubestorTarget(%q) = %v, want 'must be cubestor'", backend, err)
+		}
+	}
+}

@@ -435,6 +435,41 @@ func (s *HybridStore) createWithType(ctx context.Context, name string, sizeBytes
 	return newCowVolumeWithSize(name, kind, 0, dev, sizeBytes), nil
 }
 
+// ImportVolume imports a regular file (such as an XFS/JFS reflink rootfs or
+// memory snapshot) directly into a published Cubestor volume via
+// `cubestorcli import`. Zero pages are skipped automatically and the resulting
+// shared + local images are marked FULL and SYNCED without attaching a block
+// device.
+func (s *HybridStore) ImportVolume(ctx context.Context, srcPath, name, volumeType string) error {
+	srcPath = strings.TrimSpace(srcPath)
+	if srcPath == "" {
+		return errors.New("cubestor import source path is required")
+	}
+	if err := validateCubestorName(name); err != nil {
+		return err
+	}
+	volumeType = strings.TrimSpace(volumeType)
+	if volumeType == "" {
+		volumeType = CubestorVolumeTypeTemporary
+	}
+	unlock := s.nameLocks.lock(name)
+	defer unlock()
+	importArgs := []string{"import", "--file", srcPath, "--name", name, "--type", volumeType}
+	if s.verifyCRC {
+		importArgs = append(importArgs, "--verify")
+	}
+	if s.configPath == "" {
+		importArgs = append(importArgs, "--dir", s.sharedDir, "--local-dir", s.localDir)
+	}
+	if _, err := s.command(ctx, importArgs...); err != nil {
+		if strings.Contains(err.Error(), "already exists") {
+			return fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, name, cowKindVolume)
+		}
+		return err
+	}
+	return nil
+}
+
 // cubestorImmutableCloneSource reports whether name is a committed read-only
 // template or snapshot image. Committed images have no active writer, so
 // cloning from them does not need an NBD device lookup or pre-clone flush.

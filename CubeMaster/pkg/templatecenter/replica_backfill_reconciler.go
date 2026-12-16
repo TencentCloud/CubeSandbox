@@ -17,6 +17,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"gorm.io/gorm"
 )
 
 // Template replica backfill sweep.
@@ -45,6 +46,7 @@ import (
 type backfillDefinition struct {
 	TemplateID       string `gorm:"column:template_id"`
 	InstanceType     string `gorm:"column:instance_type"`
+	StorageBackend   string `gorm:"column:storage_backend"`
 	RootfsArtifactID string `gorm:"column:rootfs_artifact_id"`
 	RequestJSON      string `gorm:"column:request_json"`
 }
@@ -55,7 +57,7 @@ var (
 		var defs []backfillDefinition
 		err := store.db.WithContext(ctx).
 			Table(constants.TemplateDefinitionTableName).
-			Select("template_id, instance_type, rootfs_artifact_id, request_json").
+			Select("template_id, instance_type, storage_backend, rootfs_artifact_id, request_json").
 			Where("status = ? AND (origin_sandbox_id = '' OR origin_sandbox_id IS NULL)", StatusReady).
 			Limit(limit).
 			Find(&defs).Error
@@ -107,6 +109,12 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 	}
 	job, err := backfillLatestJob(ctx, def.TemplateID)
 	if err != nil {
+		// Converted cubestor templates without a shared-image ext4 request
+		// have no create/redo job row to reconstruct from; skip instead of
+		// failing every backfill sweep.
+		if errors.Is(err, gorm.ErrRecordNotFound) && constants.IsCubestorBackend(def.StorageBackend) {
+			return nil
+		}
 		// No create/redo job: the definition predates job bookkeeping or the
 		// job rows were cleaned. Nothing to derive the original request from,
 		// so there is no safe way to reconstruct the distribution input.

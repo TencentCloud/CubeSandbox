@@ -470,7 +470,10 @@ func TestGetSnapshotListSupportsFiltersAndPagination(t *testing.T) {
 		assert.Equal(t, "READY", opts.Status)
 		assert.Equal(t, 1, opts.Limit)
 		assert.Equal(t, "1", opts.NextToken)
-		return []templatecenter.SnapshotInfo{{SnapshotID: "snap-1", OriginSandboxID: "sb-1", Status: "READY"}}, "2", nil
+		return []templatecenter.SnapshotInfo{{
+			SnapshotID: "snap-1", OriginSandboxID: "sb-1", Status: "READY",
+			OriginMachineType: "amd-k66", Mode: "fs-only",
+		}}, "2", nil
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/cube/snapshot?snapshot_id=snap-1&sandbox_id=sb-1&name=prod&status=READY&limit=1&next_token=1&request_id=req-list", nil)
@@ -483,6 +486,8 @@ func TestGetSnapshotListSupportsFiltersAndPagination(t *testing.T) {
 	assert.Equal(t, "2", got.NextToken)
 	if assert.Len(t, got.Data, 1) {
 		assert.Equal(t, "snap-1", got.Data[0].SnapshotID)
+		assert.Equal(t, "amd-k66", got.Data[0].OriginMachineType)
+		assert.Equal(t, "fs-only", got.Data[0].Mode)
 	}
 }
 
