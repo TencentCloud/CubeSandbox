@@ -13,8 +13,9 @@ control plane. TC takes over the data-plane half of that work.
 
 The split exists for three reasons:
 
-- **Privilege isolation.** Building needs root (`umoci unpack` preserving
-  uid/gid, `mkfs.ext4`, loop devices). Keeping that out of the process that
+- **Privilege isolation.** The loop-mount and rootfs-directory builds need root
+  (`umoci unpack` preserving uid/gid, loop devices); only the layer-stream
+  build (§5.4) runs unprivileged. Keeping that out of the process that
   answers public API calls shrinks the blast radius.
 - **Resource isolation.** A build spikes CPU/IO; the control plane's latency
   SLO should not depend on how many builds are running.
@@ -156,6 +157,20 @@ as fallbacks and log a deprecation notice (retrievable via
 not updated in lockstep would otherwise silently write artifacts to the wrong
 directory, surfacing much later as download 404s. New deployments should use
 only the `CUBE_TEMPLATE_CENTER_*` names.
+
+### 5.4 Layer-stream ext4 build
+
+For native-export builds, TC defaults to building the ext4 image in userspace by
+streaming the flattened OCI layers directly into `mke2fs -t ext4 -d -`
+(requiring `e2fsprogs >= 1.47.1` built with `libarchive`; no rootfs directory,
+loop device, or privileges). The TC runtime image (`ubuntu:26.04`) ships this
+toolchain; set `CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` to
+disable the fast path. When `mke2fs` lacks tar support, image size cannot be
+estimated from the manifest, or an image uses features `mke2fs -d -` cannot
+reproduce losslessly (see `layerstream.go` for exact rules), TC falls back
+automatically to the rootfs-directory build (or loop-mount first when
+`CUBEMASTER_LOOP_MOUNT_EXT4_ENABLED=true`). Those fallbacks need root, so in
+an unprivileged (`CapEff=0`) pod such a build fails.
 
 ## 6. Security
 

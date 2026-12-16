@@ -108,9 +108,9 @@ spec:
           args:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          # mkfs.ext4 + losetup + `umoci unpack` (which must preserve the image
-          # layers' original uid/gid) all need privileges. Same requirement that
-          # makes the systemd unit run as root.
+          # Fallback paths (`umoci unpack`, rootfs-directory chown/mknod, and
+          # loop-mount) still need privileges; layer-stream builds run unprivileged
+          # when the image can be flattened losslessly. Same reason systemd runs as root.
           securityContext:
             privileged: true
           env:

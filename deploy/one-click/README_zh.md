@@ -683,6 +683,7 @@ sudo yum install -y e2fsprogs util-linux
 
 条件命令：
 
+- 说明（无需用户操作）：当 `mke2fs` 支持 tar 输入（带 libarchive 的 `e2fsprogs >= 1.47.1`）时，CubeTemplateCenter 会自动启用无特权层流式 ext4 构建（可通过 `CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` 关闭）；更老的宿主机自动回退到 rootfs 目录构建（若启用了 loop-mount 则优先 loop-mount）。
 - 若启用 `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` 且 `/etc/docker/daemon.json` 已存在，需要 `python3`
 - 若打包内 `Cubelet/config/config.toml` 启用了 `storage_backend = "cubecow"`，还会额外检查：
   `mkfs.ext4`、`mount`、`umount`、`losetup`

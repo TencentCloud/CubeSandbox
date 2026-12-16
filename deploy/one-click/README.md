@@ -801,6 +801,7 @@ One-of-two commands:
 
 Conditional commands:
 
+- Note (no user action required): CubeTemplateCenter automatically uses the unprivileged layer-stream ext4 build when `mke2fs` supports tar input (`e2fsprogs >= 1.47.1` built with libarchive; set `CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` to disable). Older hosts automatically fall back to loop-mount (when enabled) or the rootfs-directory build.
 - If `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` is enabled and `/etc/docker/daemon.json` already exists, `python3` is required.
 - If the packaged `Cubelet/config/config.toml` enables `storage_backend = "cubecow"`, one-click also checks:
   `mkfs.ext4`, `mount`, `umount`, `losetup`
