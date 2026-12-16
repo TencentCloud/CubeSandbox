@@ -991,6 +991,47 @@ func TestGenerateTemplateCreateRequestAppliesDNSConfigOverride(t *testing.T) {
 	}
 }
 
+func TestGenerateTemplateCreateRequestAppliesHostAliases(t *testing.T) {
+	req := &types.CreateTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-1"},
+		SourceImageRef:    "docker.io/library/nginx:latest",
+		TemplateID:        "template-1",
+		WritableLayerSize: "20Gi",
+		InstanceType:      cubeboxv1.InstanceType_cubebox.String(),
+		NetworkType:       cubeboxv1.NetworkType_tap.String(),
+		ContainerOverrides: &types.ContainerOverrides{
+			HostAliases: []*types.HostAlias{{
+				Ip:        " 10.0.0.8 ",
+				Hostnames: []string{" registry.internal ", "registry.internal", "git.internal"},
+			}},
+		},
+	}
+	// Host aliases are validated and normalized at submission, before the
+	// build job exists; the generated request only copies the result.
+	normalized, err := normalizeTemplateImageRequest(req)
+	if err != nil {
+		t.Fatalf("normalizeTemplateImageRequest failed: %v", err)
+	}
+	artifact := &models.RootfsArtifact{
+		ArtifactID:              "artifact-1",
+		TemplateSpecFingerprint: "fingerprint-1",
+		Ext4SHA256:              "sha256-1",
+		Ext4SizeBytes:           1024,
+		DownloadToken:           "token-1",
+	}
+	got, err := generateTemplateCreateRequest(context.Background(), normalized, artifact, DockerImageConfig{}, "http://master.example")
+	if err != nil {
+		t.Fatalf("generateTemplateCreateRequest failed: %v", err)
+	}
+	want := []*types.HostAlias{{
+		Ip:        "10.0.0.8",
+		Hostnames: []string{"registry.internal", "git.internal"},
+	}}
+	if !reflect.DeepEqual(got.Containers[0].HostAliases, want) {
+		t.Fatalf("HostAliases=%+v, want %+v", got.Containers[0].HostAliases, want)
+	}
+}
+
 func TestGenerateTemplateCreateRequestClonesCubeNetworkRules(t *testing.T) {
 	allowInternetAccess := false
 	sni := "sni.example.com"

@@ -633,6 +633,102 @@ func TestParseContainerOverridesDNS(t *testing.T) {
 	}
 }
 
+func TestParseContainerOverridesHost(t *testing.T) {
+	ctx := newCreateFromImageContext(t, []string{
+		"--host", "registry.internal,git.internal:10.0.0.8",
+		"--host", "registry.internal:10.0.0.8",
+		"--host", "v6.internal:[2001:db8::1]",
+	})
+	overrides, err := parseContainerOverrides(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if overrides == nil || len(overrides.HostAliases) != 2 {
+		t.Fatalf("HostAliases=%+v", overrides)
+	}
+	if overrides.HostAliases[0].Ip != "10.0.0.8" {
+		t.Fatalf("ip=%q", overrides.HostAliases[0].Ip)
+	}
+	if !reflect.DeepEqual(overrides.HostAliases[0].Hostnames, []string{"registry.internal", "git.internal"}) {
+		t.Fatalf("hostnames=%v", overrides.HostAliases[0].Hostnames)
+	}
+	if overrides.HostAliases[1].Ip != "2001:db8::1" || overrides.HostAliases[1].Hostnames[0] != "v6.internal" {
+		t.Fatalf("ipv6 alias=%+v", overrides.HostAliases[1])
+	}
+}
+
+func TestParseContainerOverridesRejectsMalformedHostFlag(t *testing.T) {
+	// Only flag syntax is parsed here; the address and hostname rules belong
+	// to CubeMaster, which owns the single validation point.
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{name: "missing address", value: "registry.internal"},
+		{name: "empty address", value: "registry.internal:"},
+		{name: "empty name", value: ":10.0.0.8"},
+		{name: "blank name in list", value: "registry.internal, :10.0.0.8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newCreateFromImageContext(t, []string{"--host", tc.value})
+			overrides, err := parseContainerOverrides(ctx)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if overrides != nil {
+				t.Fatalf("expected overrides to be nil on malformed host, got %+v", overrides)
+			}
+		})
+	}
+}
+
+// CubeMaster owns the host alias rule, so the CLI forwards an address or name
+// it does not validate itself instead of duplicating the check.
+func TestParseContainerOverridesForwardsUnvalidatedHost(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		ip    string
+		names []string
+	}{
+		{
+			name:  "invalid address",
+			value: "registry.internal:not-an-ip",
+			ip:    "not-an-ip",
+			names: []string{"registry.internal"},
+		},
+		{
+			name:  "embedded newline",
+			value: "registry.internal\n10.0.0.9:10.0.0.8",
+			ip:    "10.0.0.8",
+			names: []string{"registry.internal\n10.0.0.9"},
+		},
+		{
+			name:  "comment marker",
+			value: "registry.internal #comment:10.0.0.8",
+			ip:    "10.0.0.8",
+			names: []string{"registry.internal #comment"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newCreateFromImageContext(t, []string{"--host", tc.value})
+			overrides, err := parseContainerOverrides(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if overrides == nil || len(overrides.HostAliases) != 1 {
+				t.Fatalf("HostAliases=%+v", overrides)
+			}
+			if overrides.HostAliases[0].Ip != tc.ip {
+				t.Fatalf("ip=%q, want %q", overrides.HostAliases[0].Ip, tc.ip)
+			}
+			if !reflect.DeepEqual(overrides.HostAliases[0].Hostnames, tc.names) {
+				t.Fatalf("hostnames=%v, want %v", overrides.HostAliases[0].Hostnames, tc.names)
+			}
+		})
+	}
+}
+
 func TestParseContainerOverridesRejectsInvalidDNS(t *testing.T) {
 	ctx := newCreateFromImageContext(t, []string{"--dns", "not-an-ip"})
 	overrides, err := parseContainerOverrides(ctx)

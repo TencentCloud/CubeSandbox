@@ -9,7 +9,7 @@ use crate::{
     cubemaster::{
         CreateTemplateContainerOverrides, CreateTemplateCubeNetworkConfig, CreateTemplateEnv,
         CreateTemplateFromImageReq, CreateTemplateResources, CubeMasterClient, CubeMasterError,
-        CubeQosConfig, DnsConfig, HttpGetAction, Probe, ProbeHandler, RedoTemplateReq,
+        CubeQosConfig, DnsConfig, HostAlias, HttpGetAction, Probe, ProbeHandler, RedoTemplateReq,
         TemplateCompatAdoptRequest, TemplateDeleteRequest, TemplateInt64Value, TemplateJob,
         TemplateJobResponse, TemplateLifecycleCommands, TemplateSecurityContext,
     },
@@ -17,8 +17,8 @@ use crate::{
     models::{
         CreateTemplateRequest, RebuildTemplateRequest, TemplateAliasLookupResponse,
         TemplateBuildJob, TemplateBuildStatus, TemplateCompatMatrixView, TemplateCompatRowView,
-        TemplateCompatSummaryView, TemplateDetail, TemplateLifecycle, TemplateLifecycleHook,
-        TemplateNodeCompatView, TemplateSummary,
+        TemplateCompatSummaryView, TemplateDetail, TemplateHost, TemplateLifecycle,
+        TemplateLifecycleHook, TemplateNodeCompatView, TemplateSummary,
     },
 };
 
@@ -626,6 +626,7 @@ fn build_template_container_overrides(
         servers: servers.to_vec(),
         searches: Vec::new(),
     });
+    let host_aliases = build_template_host_aliases(body.hosts.as_deref());
     let security_context = match body.user.as_deref() {
         Some(user) => Some(parse_template_user(user)?),
         None => None,
@@ -637,6 +638,7 @@ fn build_template_container_overrides(
         && resources.is_none()
         && envs.is_none()
         && dns_config.is_none()
+        && host_aliases.is_none()
         && security_context.is_none()
     {
         return Ok(None);
@@ -649,8 +651,38 @@ fn build_template_container_overrides(
         resources,
         envs,
         dns_config,
+        host_aliases,
         security_context,
     }))
+}
+
+/// Map `hosts` onto CubeMaster's `host_aliases` wire shape: trim, drop
+/// duplicate names and omit the field entirely when nothing was sent.
+///
+/// Validation is CubeMaster's job. Every client (this service and
+/// `cubemastercli`) ends up in `normalizeTemplateImageRequest`, which owns the
+/// single host alias rule, so a second copy here could only drift from it.
+fn build_template_host_aliases(hosts: Option<&[TemplateHost]>) -> Option<Vec<HostAlias>> {
+    let hosts = hosts?;
+    let mut out = Vec::new();
+    for host in hosts {
+        let mut names = Vec::new();
+        for name in &host.hostnames {
+            let name = name.trim();
+            if !names.iter().any(|existing: &String| existing == name) {
+                names.push(name.to_string());
+            }
+        }
+        out.push(HostAlias {
+            ip: host.ip.trim().to_string(),
+            hostnames: names,
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 fn build_template_lifecycle(
@@ -885,6 +917,7 @@ mod tests {
             args: Some(vec!["sleep infinity".to_string()]),
             lifecycle: None,
             dns: Some(vec!["8.8.8.8".to_string(), "1.1.1.1".to_string()]),
+            hosts: None,
             allow_out: Some(vec!["172.67.0.0/16".to_string()]),
             deny_out: Some(vec!["10.0.0.0/8".to_string()]),
             enable_ivshmem: Some(true),
@@ -997,6 +1030,61 @@ mod tests {
         assert!(overrides.resources.is_some());
         assert_eq!(overrides.envs.as_ref().map(|envs| envs.len()), Some(1));
         assert!(overrides.security_context.is_none());
+        assert!(overrides.host_aliases.is_none());
+    }
+
+    #[test]
+    fn build_template_container_overrides_maps_hosts() {
+        let mut body = sample_request();
+        body.hosts = Some(vec![TemplateHost {
+            ip: " 10.0.0.8 ".to_string(),
+            hostnames: vec![
+                " registry.internal ".to_string(),
+                "registry.internal".to_string(),
+                "git.internal".to_string(),
+            ],
+        }]);
+        let aliases = build_template_container_overrides(&body, None)
+            .expect("overrides")
+            .expect("some")
+            .host_aliases
+            .expect("host aliases");
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].ip, "10.0.0.8");
+        assert_eq!(
+            aliases[0].hostnames,
+            vec!["registry.internal".to_string(), "git.internal".to_string()]
+        );
+    }
+
+    /// CubeAPI only maps `hosts` onto the wire shape; CubeMaster owns the
+    /// single validation rule, so an invalid entry must still be forwarded
+    /// instead of being rejected here.
+    #[test]
+    fn build_template_container_overrides_forwards_unvalidated_hosts() {
+        for (ip, hostnames) in [
+            ("not-an-ip", vec!["registry.internal"]),
+            (
+                "10.0.0.8",
+                vec!["registry.internal\n10.0.0.9 evil.internal"],
+            ),
+            ("10.0.0.8", vec!["registry.internal #comment"]),
+            ("10.0.0.8", vec![]),
+        ] {
+            let mut body = sample_request();
+            body.hosts = Some(vec![TemplateHost {
+                ip: ip.to_string(),
+                hostnames: hostnames.iter().map(|name| name.to_string()).collect(),
+            }]);
+            let aliases = build_template_container_overrides(&body, None)
+                .expect("overrides")
+                .expect("some")
+                .host_aliases
+                .expect("host aliases");
+            assert_eq!(aliases.len(), 1);
+            assert_eq!(aliases[0].ip, ip);
+            assert_eq!(aliases[0].hostnames, hostnames);
+        }
     }
 
     #[test]
