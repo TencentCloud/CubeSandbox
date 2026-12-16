@@ -213,7 +213,12 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 
 ```bash
 OTEL_EXPORTER_OTLP_ENDPOINT=http://10.0.0.5:4317
+# 可选：按 10% 对根请求采样，同时保持跨服务父级采样决策一致
+# OTEL_TRACES_SAMPLER=parentbased_traceidratio
+# OTEL_TRACES_SAMPLER_ARG=0.1
 ```
+
+`OTEL_TRACES_SAMPLER` 为空时默认使用 `parentbased_always_on`。`OTEL_TRACES_SAMPLER` 与 `OTEL_TRACES_SAMPLER_ARG` 同样作为开关式配置持久化到 `.one-click.env`（在 `.env` 中置空并重跑 `install.sh` 可恢复默认全量采样）。
 
 Span 来自沙箱生命周期各服务——CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet，以及由 Cubelet 启动的 CubeShim。各服务以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置共享的 `OTEL_SERVICE_NAME`。
 

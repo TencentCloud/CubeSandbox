@@ -236,7 +236,12 @@ example:
 
 ```bash
 OTEL_EXPORTER_OTLP_ENDPOINT=http://10.0.0.5:4317
+# Optional: sample 10% of root traces while preserving cross-service parent decisions
+# OTEL_TRACES_SAMPLER=parentbased_traceidratio
+# OTEL_TRACES_SAMPLER_ARG=0.1
 ```
+
+Sampling defaults to `parentbased_always_on` when `OTEL_TRACES_SAMPLER` is empty. Both `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` are toggle-style keys persisted into `.one-click.env` (set them empty in `.env` and re-run `install.sh` to reset to the default).
 
 Spans come from the sandbox lifecycle services — CubeAPI, CubeMaster,
 CubeTemplateCenter, Cubelet, and the CubeShim that Cubelet launches. Each exports

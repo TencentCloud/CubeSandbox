@@ -47,7 +47,9 @@ Tracing is off by default. For lifecycle tracing, point each component's `OTEL_E
 
 Alternatively set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`; it takes precedence when both are set. Tracing is off only when both are empty.
 
-When tracing is enabled, this integration currently uses the SDK default parent-based, always-on sampler. Root requests and locally started lifecycle traces are sampled at 100%, and sampled parents remain sampled across services. Lifecycle tracing has no separate sampling-rate setting. Plan collector and backend capacity accordingly: a canary sandbox creation produced 52 spans, so 1,000 similar creations would produce roughly 52,000 spans before pause, resume, snapshot, and template traffic. Actual counts depend on the workflow and deployment. To reduce volume today, disable tracing on the relevant components; changing the sampling policy requires a separate implementation and cross-service validation.
+When tracing is enabled, the default sampler is `parentbased_always_on`: root requests and locally started lifecycle traces are sampled at 100%, and sampled parents remain sampled across services. To reduce volume, configure standard OpenTelemetry head sampling via `OTEL_TRACES_SAMPLER` (`always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio`) and `OTEL_TRACES_SAMPLER_ARG` (a float in `[0, 1]`, e.g. `OTEL_TRACES_SAMPLER=parentbased_traceidratio` with `OTEL_TRACES_SAMPLER_ARG=0.1` for 10% root sampling while keeping downstream spans consistent across services). Invalid values fall back safely to `parentbased_always_on`. Plan collector and backend capacity accordingly: a canary sandbox creation produced 52 spans, so 1,000 similar creations at 100% sampling produce roughly 52,000 spans before pause, resume, snapshot, and template traffic. Actual counts depend on the workflow and deployment.
+
+When an active span is present in the request context, CubeAPI, CubeMaster, and Cubelet automatically attach `trace_id` and `span_id` fields to structured logs for log-trace correlation.
 
 Deploy the receiver and query backend separately. Each lifecycle component exports under its own service name (`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do not set a shared `OTEL_SERVICE_NAME`.
 
@@ -66,7 +68,7 @@ Guest RPC tracing is off by default. To enable it, set `CUBE_GUEST_TRACE=1` in t
 
 CubeShim pulls spans over the existing guest ttrpc connection and exports them over the host's OTLP/gRPC connection. The default poll interval is 15 seconds. Set `CUBE_GUEST_TRACE_POLL_INTERVAL_SECS` in the same worker environment to an integer from 5 to 300. Invalid values fall back to 15 seconds. CubeShim skips the poll when it has no pending guest spans or when the lifecycle client is busy. The guest holds up to 256 spans and returns up to 32 per batch. Sandbox initialization, container creation, and container startup each produce a `cube-agent` span when the Shim parent is sampled. Guest spans contain trace identifiers, the operation name, timing, and the sandbox ID supplied by Shim.
 
-Use a template with the updated Cube Agent. CubeShim stops polling if the guest agent does not support the pull RPC. Guest collection is best effort, so queued spans may be lost when a sandbox exits before the next poll.
+Use a template with the updated Cube Agent. CubeShim stops polling if the guest agent does not support the pull RPC. CubeShim performs a bounded best-effort flush during sandbox teardown before stopping the puller, though queued spans may still be lost on abrupt termination.
 
 ### CubeProxy data-plane tracing
 
