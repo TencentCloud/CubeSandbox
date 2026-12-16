@@ -21,6 +21,8 @@ use opentelemetry_sdk::{
 
 const ENV_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 const ENV_TRACES_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
+const ENV_TRACES_SAMPLER: &str = "OTEL_TRACES_SAMPLER";
+const ENV_TRACES_SAMPLER_ARG: &str = "OTEL_TRACES_SAMPLER_ARG";
 
 // The shim inherits Cubelet's environment, which may name the service "cubelet".
 const SERVICE_NAME: &str = "cube-shim";
@@ -105,9 +107,7 @@ fn select_endpoint<'a>(traces: &'a str, generic: &'a str) -> Option<&'a str> {
         .or_else(|| (!generic.is_empty()).then_some(generic))
 }
 
-// SDK 0.28 accepts non-finite and out-of-range ratios. Match the Go and
-// CubeAPI fallback without replacing the SDK's other samplers.
-fn ratio_sampler(name: &str, arg: &str) -> Option<Sampler> {
+fn parse_sampler(name: &str, arg: &str) -> Sampler {
     let ratio = arg
         .trim()
         .parse::<f64>()
@@ -115,12 +115,22 @@ fn ratio_sampler(name: &str, arg: &str) -> Option<Sampler> {
         .filter(|v| (0.0..=1.0).contains(v))
         .unwrap_or(1.0);
     match name.trim().to_ascii_lowercase().as_str() {
-        "traceidratio" => Some(Sampler::TraceIdRatioBased(ratio)),
-        "parentbased_traceidratio" => Some(Sampler::ParentBased(Box::new(
-            Sampler::TraceIdRatioBased(ratio),
-        ))),
-        _ => None,
+        "always_on" => Sampler::AlwaysOn,
+        "always_off" => Sampler::AlwaysOff,
+        "traceidratio" => Sampler::TraceIdRatioBased(ratio),
+        "parentbased_always_off" => Sampler::ParentBased(Box::new(Sampler::AlwaysOff)),
+        "parentbased_traceidratio" => {
+            Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(ratio)))
+        }
+        "" | "parentbased_always_on" => Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
+        _ => Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
     }
+}
+
+fn sampler_from_env() -> Sampler {
+    let name = std::env::var(ENV_TRACES_SAMPLER).unwrap_or_default();
+    let arg = std::env::var(ENV_TRACES_SAMPLER_ARG).unwrap_or_default();
+    parse_sampler(&name, &arg)
 }
 
 fn build_provider(
@@ -131,14 +141,8 @@ fn build_provider(
         .with_endpoint(endpoint)
         .build()?;
 
-    let mut builder = SdkTracerProvider::builder();
-    if let Some(sampler) = ratio_sampler(
-        &std::env::var("OTEL_TRACES_SAMPLER").unwrap_or_default(),
-        &std::env::var("OTEL_TRACES_SAMPLER_ARG").unwrap_or_default(),
-    ) {
-        builder = builder.with_sampler(sampler);
-    }
-    Ok(builder
+    Ok(SdkTracerProvider::builder()
+        .with_sampler(sampler_from_env())
         .with_batch_exporter(exporter)
         .with_resource(resource())
         .build())
@@ -358,20 +362,41 @@ mod tests {
     }
 
     #[test]
-    fn ratio_override_preserves_parent_policy() {
-        assert!(ratio_sampler("always_off", "").is_none());
-        assert!(
-            matches!(ratio_sampler("traceidratio", "0.1"), Some(Sampler::TraceIdRatioBased(r)) if r == 0.1)
+    fn parse_sampler_handles_standard_and_invalid_values() {
+        assert_eq!(
+            format!("{:?}", parse_sampler("", "")),
+            "ParentBased(AlwaysOn)"
         );
-        for arg in ["NaN", "-0.1", "1.5", "invalid"] {
-            assert!(matches!(
-                ratio_sampler("parentbased_traceidratio", arg),
-                Some(Sampler::ParentBased(_))
-            ));
+        assert_eq!(format!("{:?}", parse_sampler("always_on", "")), "AlwaysOn");
+        assert_eq!(
+            format!("{:?}", parse_sampler("always_off", "")),
+            "AlwaysOff"
+        );
+        assert_eq!(
+            format!("{:?}", parse_sampler("parentbased_always_off", "")),
+            "ParentBased(AlwaysOff)"
+        );
+        assert_eq!(
+            format!("{:?}", parse_sampler("traceidratio", "0.1")),
+            "TraceIdRatioBased(0.1)"
+        );
+        assert_eq!(
+            format!("{:?}", parse_sampler("parentbased_traceidratio", "0.1")),
+            "ParentBased(TraceIdRatioBased(0.1))"
+        );
+        for arg in ["NaN", "inf", "-0.1", "1.5", "invalid"] {
             assert!(
-                matches!(ratio_sampler("traceidratio", arg), Some(Sampler::TraceIdRatioBased(r)) if r == 1.0)
+                matches!(parse_sampler("traceidratio", arg), Sampler::TraceIdRatioBased(r) if r == 1.0)
+            );
+            assert_eq!(
+                format!("{:?}", parse_sampler("parentbased_traceidratio", arg)),
+                "ParentBased(TraceIdRatioBased(1.0))"
             );
         }
+        assert_eq!(
+            format!("{:?}", parse_sampler("unknown", "0.5")),
+            "ParentBased(AlwaysOn)"
+        );
     }
 
     #[test]
