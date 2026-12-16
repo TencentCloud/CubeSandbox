@@ -56,6 +56,58 @@ cargo test --test device_cli -- --ignored
 | `conformance_local` | local backend contract |
 | `tests/device_cli.rs` (`#[ignore]`) | kernel NVMe/TCP attach/detach, overlay clone, daemon restart recovery |
 
+## Local cache regression and performance
+
+Run from `Cubestor/`. Set `TMPDIR` to a writable directory on the device
+under test, not tmpfs. Use a filesystem with `O_DIRECT` for writearound.
+
+```bash
+export TMPDIR=/path/on/test/disk
+cargo test --lib -- local_cache global_cache cache_fields writebehind
+cargo test --test integration --test backend_conformance -- local_cache test_priority_type_reclaim_and_prepare
+cargo build --release --example bench_cache_policy
+bench=target/release/examples/bench_cache_policy
+$bench writeback hot
+$bench writebehind hot --volume-policy=inherit --volume-threshold=0
+$bench writeback hot --volume-policy=writebehind --volume-threshold=4M
+$bench writebehind streams --local-cache-writebehind-threads-max=1
+$bench writebehind streams
+$bench writearound seq
+$bench writebehind tails
+```
+
+The tests cover directory and gRPC materialization, actual level-2 reclaim,
+per-field inheritance, and the backend contract (including FUA) with a
+volume override. For the [cache template design change](../docs/en/operations/cubestorcli.md#per-volume-cache-settings),
+compare the Global and Local Header fields separately: a local `prepare`
+override must not propagate through `sync` or `clone`. Rebuilding after
+reclaim without options must restore the template, not the old override.
+The runtime matrix covers 60 policy combinations (3 daemon defaults × 4
+templates × 5 local choices, including omission and explicit inheritance)
+and 24 threshold cases. The ignored kernel NBD test also verifies that
+`attach` materializes the template without an explicit `prepare`.
+
+The first benchmark argument sets the daemon policy.
+`--volume-policy=inherit` and `--volume-threshold=0` inherit the corresponding
+daemon defaults independently, just like omitting each option **in this
+benchmark**. In `cubestorcli clone` and `overlay prepare`, omission copies
+the template field while an explicit reset bypasses it. Compare the
+last two `hot` commands to check the cost of volume overrides.
+`hot`/`multi` overwrite a 16 MiB working set per volume in 4 KiB requests
+(one/four volumes, flush every 2048 writes). `seq`/`streams` write 64 KiB
+sequentially (one/four volumes, flush every 16/64 MiB per volume).
+Rotate the order for at least three rounds on an idle disk and compare
+medians. Throughput includes flushes, `p99_us`/`p999_us` measure writes
+only; check `avg_flush_ms` separately. This measures the local backend
+directly, not a frontend or a guest.
+
+`tail`/`tails` write 512 KiB to one/64 volumes, below the default threshold.
+Linux `cachestat` (6.5+) samples dirty + writeback pages at 0, 250 and
+1000 ms before an explicit flush. Check that idle batches drain; a clean
+page is not proof of durability. After 100 ms a batch is eligible for a
+hint, not guaranteed to complete. Under load the queue can drop hints;
+kernel writeback still applies.
+
 ## cubestor-verify
 
 ```bash

@@ -26,8 +26,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::backend::overlay::{
-    VerifyPolicy, DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES, DEFAULT_SHARED_CACHE_MAX_IO_BYTES,
-    DEFAULT_SHARED_META_CACHE_BYTES,
+    LocalCachePolicy, VerifyPolicy, WriteBehindConfig, DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
+    DEFAULT_SHARED_CACHE_MAX_IO_BYTES, DEFAULT_SHARED_META_CACHE_BYTES,
 };
 use crate::control::{self, ListenAddr};
 use crate::core::{Backend, Error, Frontend, Result};
@@ -116,6 +116,9 @@ pub enum BackendConfig {
         /// Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for newly allocated
         /// sequential blocks in local writable images. `0` disables preallocation.
         local_prealloc_window_bytes: u64,
+        /// Host page-cache policy for local image data-region writes.
+        local_cache_policy: LocalCachePolicy,
+        writebehind: WriteBehindConfig,
         /// Default policy for newly prepared sparse local overlay images:
         /// decouple local physical block numbers and `alloc_bitmap` from shared.
         local_block_remap: bool,
@@ -127,6 +130,8 @@ pub enum BackendConfig {
         dir: PathBuf,
         follow_enabled: bool,
         local_prealloc_window_bytes: u64,
+        local_cache_policy: LocalCachePolicy,
+        writebehind: WriteBehindConfig,
         local_ratelimit: RateSpec,
     },
 }
@@ -201,6 +206,9 @@ const OVERLAY_KEYS: &[&str] = &[
     "shared-cache-max-io",
     "shared-meta-cache",
     "local-prealloc-window",
+    "local-cache-policy",
+    "local-cache-writebehind-threads-max",
+    "local-cache-writebehind-threshold",
     "local-block-remap",
     "reclaim",
     "reclaim-low",
@@ -220,6 +228,9 @@ const FILE_KEYS: &[&str] = &[
     "dir",
     "follow",
     "local-prealloc-window",
+    "local-cache-policy",
+    "local-cache-writebehind-threads-max",
+    "local-cache-writebehind-threshold",
     "local-read-iops",
     "local-read-bandwidth",
     "local-write-iops",
@@ -575,6 +586,12 @@ fn apply_flag(
             let v = take_val(args, i, inline, "--local-prealloc-window")?;
             insert(sections, "backend", name, v, "command line")?;
         }
+        "local-cache-policy"
+        | "local-cache-writebehind-threads-max"
+        | "local-cache-writebehind-threshold" => {
+            let v = take_val(args, i, inline, &format!("--{name}"))?;
+            insert(sections, "backend", name, v, "command line")?;
+        }
         "local-block-remap" => {
             let v = match inline {
                 Some(v) => v,
@@ -862,6 +879,7 @@ fn assemble(
                 Some(v) => parse_size_key("local-prealloc-window", v)?,
                 None => DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
             };
+            let (local_cache_policy, writebehind) = parse_local_cache(&sections.backend)?;
             let local_block_remap = match sections.backend.get("local-block-remap") {
                 Some(v) => parse_bool(v)?,
                 None => true,
@@ -882,6 +900,8 @@ fn assemble(
                 cache_shared_max_io_bytes,
                 shared_meta_cache_bytes,
                 local_prealloc_window_bytes,
+                local_cache_policy,
+                writebehind,
                 local_block_remap,
                 local_ratelimit,
                 shared_ratelimit,
@@ -926,11 +946,14 @@ fn assemble(
                 Some(v) => parse_size_key("local-prealloc-window", v)?,
                 None => DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
             };
+            let (local_cache_policy, writebehind) = parse_local_cache(&sections.backend)?;
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             BackendConfig::Local {
                 dir: PathBuf::from(dir),
                 follow_enabled: follow,
                 local_prealloc_window_bytes,
+                local_cache_policy,
+                writebehind,
                 local_ratelimit,
             }
         }
@@ -1051,6 +1074,30 @@ fn parse_shared_cache(value: &str) -> std::result::Result<bool, String> {
         "all" => Ok(true),
         _ => Err(format!("shared-cache must be off or all, not '{value}'")),
     }
+}
+
+fn parse_local_cache(
+    map: &Map,
+) -> std::result::Result<(LocalCachePolicy, WriteBehindConfig), String> {
+    let policy = match map.get("local-cache-policy") {
+        Some(value) => LocalCachePolicy::parse(value)?,
+        None => LocalCachePolicy::WriteBack,
+    };
+    let defaults = WriteBehindConfig::default();
+    let max_threads = match map.get("local-cache-writebehind-threads-max") {
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|_| format!("invalid local-cache-writebehind-threads-max '{value}'"))?,
+        None => defaults.max_threads,
+    };
+    let threshold_bytes = match map.get("local-cache-writebehind-threshold") {
+        Some(value) => parse_size_key("local-cache-writebehind-threshold", value)?,
+        None => defaults.threshold_bytes,
+    };
+    Ok((
+        policy,
+        WriteBehindConfig::new(max_threads, threshold_bytes)?,
+    ))
 }
 
 fn parse_size_key(name: &str, value: &str) -> std::result::Result<u64, String> {
@@ -1251,13 +1298,15 @@ pub fn build_backend_with_verify(
             cache_shared_max_io_bytes,
             shared_meta_cache_bytes,
             local_prealloc_window_bytes,
+            local_cache_policy,
+            writebehind,
             local_block_remap: _,
             local_ratelimit,
             shared_ratelimit,
             reclaim,
         } => {
-            if let Some(plugin) = shared_plugin_so {
-                let backend = crate::backend::overlay::OverlayBackend::open_plugin(
+            let backend = if let Some(plugin) = shared_plugin_so {
+                crate::backend::overlay::OverlayBackend::open_plugin(
                     local_dir,
                     plugin,
                     shared_plugin_so_config,
@@ -1272,14 +1321,9 @@ pub fn build_backend_with_verify(
                     local_ratelimit.to_limit(),
                     shared_ratelimit.to_limit(),
                 )?
-                .enable_reclaim(reclaim.clone())?;
-                backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
-                backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
-                backend.set_verify_policy(verify_policy);
-                return Ok(std::sync::Arc::new(backend));
-            }
-            if !shared_plugin_grpc.is_empty() {
-                let backend = crate::backend::overlay::OverlayBackend::open_grpc(
+                .enable_reclaim(reclaim.clone())?
+            } else if !shared_plugin_grpc.is_empty() {
+                crate::backend::overlay::OverlayBackend::open_grpc(
                     local_dir,
                     shared_plugin_grpc,
                     *follow_enabled,
@@ -1293,13 +1337,8 @@ pub fn build_backend_with_verify(
                     local_ratelimit.to_limit(),
                     shared_ratelimit.to_limit(),
                 )?
-                .enable_reclaim(reclaim.clone())?;
-                backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
-                backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
-                backend.set_verify_policy(verify_policy);
-                return Ok(std::sync::Arc::new(backend));
-            }
-            let backend =
+                .enable_reclaim(reclaim.clone())?
+            } else {
                 crate::backend::overlay::OverlayBackend::open_with_reclaim_and_cache_limit(
                     local_dir,
                     shared_dir,
@@ -1312,9 +1351,11 @@ pub fn build_backend_with_verify(
                     local_ratelimit.to_limit(),
                     shared_ratelimit.to_limit(),
                     reclaim.clone(),
-                )?;
+                )?
+            };
             backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
+            backend.configure_local_cache(*local_cache_policy, *writebehind)?;
             backend.set_verify_policy(verify_policy);
             Ok(std::sync::Arc::new(backend))
         }
@@ -1322,6 +1363,8 @@ pub fn build_backend_with_verify(
             dir,
             follow_enabled,
             local_prealloc_window_bytes,
+            local_cache_policy,
+            writebehind,
             local_ratelimit,
         } => {
             let backend = crate::backend::local::LocalBackend::open_with_limits(
@@ -1331,6 +1374,7 @@ pub fn build_backend_with_verify(
                 local_ratelimit.to_limit(),
             )?;
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
+            backend.configure_local_cache(*local_cache_policy, *writebehind)?;
             backend.set_verify_policy(verify_policy);
             Ok(std::sync::Arc::new(backend))
         }
@@ -2079,5 +2123,120 @@ sync-bandwidth = 100M
         ];
         let err = super::load(&local).unwrap_err();
         assert!(err.contains("local-block-remap"), "{err}");
+    }
+
+    fn local_cache_settings(args: &[String]) -> (super::LocalCachePolicy, usize, u64) {
+        let (cfg, _) = super::load(args).unwrap();
+        match cfg.backend {
+            super::BackendConfig::Local {
+                local_cache_policy,
+                writebehind,
+                ..
+            }
+            | super::BackendConfig::Overlay {
+                local_cache_policy,
+                writebehind,
+                ..
+            } => (
+                local_cache_policy,
+                writebehind.max_threads,
+                writebehind.threshold_bytes,
+            ),
+        }
+    }
+
+    #[test]
+    fn local_cache_policy_parses_modes_and_both_backends() {
+        use super::LocalCachePolicy::{WriteAround, WriteBack, WriteBehind};
+
+        for backend in [
+            vec!["--dir=/tmp/local"],
+            vec!["--local-dir=/tmp/local", "--shared-dir=/tmp/shared"],
+            vec![
+                "--local-dir=/tmp/local",
+                "--shared-plugin-so=/tmp/shared.so",
+            ],
+            vec![
+                "--local-dir=/tmp/local",
+                "--shared-plugin-grpc=localhost:9000",
+            ],
+        ] {
+            let mut base = vec!["cubestord".to_string()];
+            base.extend(backend.into_iter().map(str::to_string));
+            assert_eq!(local_cache_settings(&base), (WriteBack, 4, 4 << 20));
+            for (raw, expected) in [
+                ("writeback", WriteBack),
+                ("writebehind", WriteBehind),
+                ("writearound", WriteAround),
+            ] {
+                let mut args = base.clone();
+                args.extend([
+                    "--local-cache-policy".into(),
+                    raw.into(),
+                    "--local-cache-writebehind-threads-max=1".into(),
+                    "--local-cache-writebehind-threshold=4K".into(),
+                ]);
+                assert_eq!(local_cache_settings(&args), (expected, 1, 4096));
+            }
+        }
+    }
+
+    #[test]
+    fn local_cache_cli_overrides_backend_config() {
+        use super::LocalCachePolicy::{WriteAround, WriteBehind};
+
+        let path =
+            std::env::temp_dir().join(format!("cubestor-local-cache-{}.conf", std::process::id()));
+        std::fs::write(
+            &path,
+            "[backend]\ntype = local\ndir = /tmp/local\n\
+             local-cache-policy = writearound\n\
+             local-cache-writebehind-threads-max = 2\n\
+             local-cache-writebehind-threshold = 12K\n",
+        )
+        .unwrap();
+        let mut args = vec![
+            "cubestord".into(),
+            "--config".into(),
+            path.display().to_string(),
+        ];
+        assert_eq!(local_cache_settings(&args), (WriteAround, 2, 12 << 10));
+        args.extend([
+            "--local-cache-policy=writebehind".into(),
+            "--local-cache-writebehind-threads-max".into(),
+            "64".into(),
+            "--local-cache-writebehind-threshold".into(),
+            "8M".into(),
+        ]);
+        assert_eq!(local_cache_settings(&args), (WriteBehind, 64, 8 << 20));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_cache_rejects_invalid_daemon_settings() {
+        for (key, values) in [
+            (
+                "local-cache-policy",
+                &["direct", "inherit", "writethrough"][..],
+            ),
+            (
+                "local-cache-writebehind-threads-max",
+                &["0", "65", "-1", "many"][..],
+            ),
+            (
+                "local-cache-writebehind-threshold",
+                &["0", "2K", "4097", "9M", "-4K", "bad"][..],
+            ),
+        ] {
+            for value in values {
+                let args = [
+                    "cubestord".into(),
+                    "--dir=/tmp/local".into(),
+                    format!("--{key}={value}"),
+                ];
+                let err = super::load(&args).unwrap_err();
+                assert!(err.contains(key), "{err}");
+            }
+        }
     }
 }

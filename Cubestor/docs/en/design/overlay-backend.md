@@ -129,11 +129,13 @@ See [control-plane.md](control-plane.md) for complete single-node and cross-node
 
 ### prepare
 
-Creates a local layer from the shared baseline global header when no local file exists yet (common after moving a sandbox to another node): copies the global header with `FULL` cleared and copies the prefix before chunk 0 metadata without copying chunk maps, bitmaps, or data, then writes the local header. On the `local` backend, `prepare` is a no-op that succeeds immediately.
+When no local file exists, `prepare` copies the shared global header with `FULL` cleared and the prefix before chunk 0 metadata. It skips chunk maps, bitmaps, and data. The new local header takes each omitted cache field from the shared template. Explicit `inherit` or `0` selects the daemon default for that field on this copy only. Automatic preparation by `attach` copies both fields from the template.
+
+For a valid existing layer, `prepare` checks only the supplied cache options against the stored local fields and fails on a mismatch without rewriting the header. On the `local` backend, `prepare` is a no-op and rejects cache options.
 
 ### clone
 
-When the source local layer exists on this host, copies both local and shared files and patches only destination local identity (`uuid`, `base_*`, `FOLLOW`, `DELTA`, `priority`). When only the shared source exists locally, copies only the shared file without creating a local layer (materialized later by `prepare` / `attach`).
+When the source local layer exists on this host, `clone` copies both files and updates the local target (`uuid`, `base_*`, `FOLLOW`, `DELTA`, `priority`). A shared-only clone copies just the baseline. Both paths derive the [child cache template](../operations/cubestorcli.md#clone) from the parent's global header and any explicit options, ignoring the parent's local overrides. The child template initializes the local copy, whether created now or later.
 
 ### sync
 

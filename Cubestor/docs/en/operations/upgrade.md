@@ -35,7 +35,13 @@ The on-disk version is currently **1**. Open / reject decisions use the header v
 
 So v1 images without unknown incompat bits stay openable across binaries that share this ruleset. Once a build sets an incompat bit another binary does not know, that binary refuses the image instead of mis-parsing it.
 
-For example, this version enables `local-block-remap = true` by default, setting `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` (`0x1`) in `local_incompat_features` on newly prepared sparse local layers while leaving the shared baseline format unchanged:
+**Design change: cache templates.** The [Global Header](../design/volume-format.md#global-header) now stores the template for clones and new local copies. This uses unused v1 bytes without a migration, version bump, or new feature bit. Upgrading does not copy existing Local Header overrides into the template, and neither does `sync`. A zero template means new copies inherit daemon defaults; an existing local copy keeps its settings.
+
+Before rollback, record the template and local overrides separately with the current `cubestorcli info`. Older tools may ignore the template or clear its fields when rewriting the Global Header. Versions without local cache support also ignore local overrides and may clear them when `check --fix` rebuilds a Local Header. For those versions, remove `local-cache-policy`, `local-cache-writebehind-threshold`, and `local-cache-writebehind-threads-max` from the configuration and the corresponding daemon and CLI flags.
+
+After upgrading again, compare `info` with the saved values. If the template was lost, set it explicitly on a [new clone](cubestorcli.md#clone). To restore host-specific overrides on a replacement overlay layer, pass them to [prepare](cubestorcli.md#prepare) before `attach`. Neither command changes an existing layer in place.
+
+**Block remapping** has a separate compatibility requirement. This version enables `local-block-remap = true` by default, setting `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` (`0x1`) in `local_incompat_features` on newly prepared sparse local layers while leaving the shared baseline format unchanged:
 
 - Nodes with `local-block-remap` enabled and disabled can freely share the same baseline storage;
 - Always upgrade `cubestord` and `cubestorcli` together on a node; older binaries safely refuse to open, `sync`, or `check --fix` a local image carrying `0x1` instead of mis-parsing or rebuilding it;

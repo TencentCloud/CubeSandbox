@@ -35,7 +35,13 @@
 
 因此：同属 v1、且不引入本程序不认识的 incompat 位时，不同二进制可以继续打开彼此写过的卷。一旦某版置上了另一程序不认识的 incompat，对方会拒绝打开，而不是误解析。
 
-例如本版本默认开启 `local-block-remap = true`，新建的稀疏本地层会在 `local_incompat_features` 置 `0x1`（`CUBESTOR_L_INCOMPAT_BLOCK_REMAP`），但共享基线格式保持零变化：
+**设计变更：缓存模板。** [全局头](../design/volume-format.md#全局头)现在保存克隆和新建本地副本使用的缓存模板。模板使用 v1 原先未用的字节，无需迁移数据、升级格式版本或新增特性位。升级和 `sync` 都不会把已有本地头的覆盖值写入模板。模板为零时，新副本继承守护进程默认值，已有本地副本保留原设置。
+
+回滚前，用当前版本的 `cubestorcli info` 分别记录模板和本地覆盖值。旧版工具可能忽略模板，或在重写全局头时将模板字段清零。不支持本地缓存设置的版本还会忽略本地覆盖值，`check --fix` 重建本地头时也可能将其清零。回滚到这些版本前，从配置文件中移除 `local-cache-policy`、`local-cache-writebehind-threshold` 和 `local-cache-writebehind-threads-max`，并从守护进程和 CLI 命令中移除对应参数。
+
+重新升级后，用 `info` 核对之前记录的值。若模板丢失，可在[克隆新卷](cubestorcli.md#clone)时显式指定模板。若需在重建的 overlay 本地层上恢复本机覆盖值，请在 `attach` 前将参数传给 [`prepare`](cubestorcli.md#prepare)。这两个命令都不会就地修改已有本地层。
+
+**本地块重映射**有独立的兼容性要求。本版本默认开启 `local-block-remap = true`，新建的稀疏本地层会在 `local_incompat_features` 置 `0x1`（`CUBESTOR_L_INCOMPAT_BLOCK_REMAP`），但共享基线格式保持零变化：
 
 - 集群内不同节点可以混用开/关 `local-block-remap` 配置并读写同一份共享基线；
 - 本节点的 `cubestord` 与 `cubestorcli` 须成对升级到支持 `0x1` 的版本；旧版本遇到带 `0x1` 的本地层会安全拒绝打开、`sync` 或 `check --fix`（不会误将其重建为普通卷）；

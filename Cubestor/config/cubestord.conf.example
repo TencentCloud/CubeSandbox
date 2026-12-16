@@ -62,6 +62,26 @@ follow = true
 # local block allocation, plus lazy 512 KiB banded metadata materialization.
 # 0 disables both.
 # local-prealloc-window = 8M
+# Daemon defaults for local data writes (overlay and local). At first open,
+# each Local Header field falls back directly to its daemon default.
+# cubestorcli create/import set a Global Header template (omitted fields
+# are zero); clone starts from the parent's template, not local overrides.
+# New local copies use the template. Explicit prepare options affect only
+# that copy. "inherit" and 0 are CLI resets, not daemon settings.
+# writeback: buffered writes with kernel writeback (default).
+# writebehind: best-effort background hints. Kernel writeback and flush/FUA
+# still apply. Full queues can drop hints without blocking foreground writes.
+# writearound: O_DIRECT data writes (4 KiB-aligned block_size >= 4096).
+# Writable opens require O_DIRECT and POSIX_FADV_RANDOM to succeed.
+# Reads and metadata stay buffered in all modes.
+# local-cache-policy = writeback
+# Daemon-wide limit (1-64). Each shard starts a worker on demand.
+# Each shard tracks 64 MiB / max threads in whole 4 KiB units, minimum 8 MiB.
+# local-cache-writebehind-threads-max = 4
+# Count each distinct 4 KiB unit touched per 8 MiB region once per batch,
+# even for partial writes (4K-8M in 4K steps). A region also becomes
+# eligible 100 ms after its first write.
+# local-cache-writebehind-threshold = 4M
 # Decouple local physical block numbers and alloc_bitmap from shared on newly
 # prepared sparse overlay local images so random overwrites and read copy-ups
 # allocate sequentially. Existing local images keep their header feature bit.

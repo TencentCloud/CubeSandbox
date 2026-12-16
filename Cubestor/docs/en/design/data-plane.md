@@ -112,28 +112,30 @@ To keep XFS extent counts low under frequent flushes and random-logical writes w
 2. **Lazy banded metadata materialization**: Because `local_map`, `alloc_bitmap`, and `delta_bitmap` are updated randomly via `MAP_SHARED` `mmap`, plain unwritten `fallocate` would split extents on every 4 KiB page write. Instead, on the first metadata write hitting a 512 KiB band (capped by `local-prealloc-window`), `cubestord` probes the band with `FS_IOC_FIEMAP` (falling back to `SEEK_DATA`/`SEEK_HOLE`). Already-materialized private written bands are skipped with zero extra writes on reopen. Sparse or reflink-shared bands first reserve backing blocks via `fallocate(FALLOC_FL_KEEP_SIZE)` (skipping cleanly on `ENOSPC` instead of risking `SIGBUS`), then perform a lossless atomic in-place touch across each 4 KiB page so XFS merges the entire band into one contiguous written extent on flush. Untouched bands stay sparse, and `clone` punches `delta_bitmap` as a 4 KiB-aligned hole so cloning remains fast with zero extra allocation.
 3. **Local Block Remap (`local-block-remap`)**: For sparse overlay local images created via `prepare` / `attach` with `local-block-remap = true`, Cubestor records `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` (`0x1`) in `local_incompat_features`. Local physical block indices and `alloc_bitmap` are decoupled from the shared layer (starting from an independent zero bitmap), so random overwrites of existing shared blocks and `shared-cache` copy-ups allocate sequentially (`fresh == true`) and benefit from the sliding preallocation window even when the shared baseline is 100% full. `WRITE_ZEROES` on unmapped shared pages records `CUBESTOR_ZERO` locally without allocating a local block. During `cubestorcli sync`, dirty local blocks map back by logical page: overwrites update `shared[sblk]` in place without touching `shared_map` or `shared_alloc`, brand-new pages allocate sequential `sblk`s from `shared_map`'s live set (sorted by `lblk` so both local reads and shared writes are sequential), `CUBESTOR_FROM_SHARED` cached pages are skipped, and `CUBESTOR_ZERO` discards `shared[sblk]` in place. Under `shared_fallback`, local and shared allocation bitmaps stay isolated via a lazily initialized `SharedAllocTrack`, and moving a page to shared releases its local block slot to prevent leaks across repeated fallback transitions.
 
+### Local page-cache policy (`local-cache-policy`)
+
+On dense hosts, guests already cache data, and dirty host pages can stall writeback or memory reclaim. Both `overlay` and `local` resolve the Local Header's policy and threshold independently against [daemon defaults](../operations/configuration.md#local-cache-defaults) once per open volume, not per connection. The Global Header template is only for initialization; it is never a runtime fallback. Settings stay fixed until the last close.
+
+The policy affects local data writes (`>= data_begin`); `MAP_SHARED` metadata and data reads stay buffered in every mode:
+
+- **`writeback`** (default): Standard buffered `pread`/`pwrite` on `local_fd`.
+- **`writebehind`**: Buffered writes request background writeback without evicting clean pages or guaranteeing durability on write completion. Each volume tracks 8 MiB regions relative to the start of each chunk's data area. Within a batch, each distinct 4 KiB unit touched counts once, even for partial writes. A region becomes eligible at the volume's resolved `local-cache-writebehind-threshold` (default `4M`, or 1024 units) or 100 ms after the first write. Rewrites do not extend the deadline. Shared fallback expedites pending regions.
+
+  Writable `writebehind` images share up to `local-cache-writebehind-threads-max` shards (default 4). The ID assigned at open modulo the shard count selects one shard for all connections to that image. Each shard starts one thread on first use, separate from frontend I/O workers. Images sharing a worker keep independent thresholds, timers and batches. Idle threads sleep, remain available after the last image closes and exit when the backend is dropped.
+
+  After taking an eligible batch, the worker releases the queue lock and issues `sync_file_range(SYNC_FILE_RANGE_WRITE)` over the span from the first to the last touched byte in the region without holding image or page locks. Concurrent writes start a new batch. Closing an image unregisters pending work; an in-flight call keeps a reference to the original descriptor so it cannot target a reused descriptor number.
+
+  Each shard budgets `64 MiB / local-cache-writebehind-threads-max` for queued and in-flight hints, rounded down to whole 4 KiB units with a minimum of 8 MiB (16 MiB by default). The budget counts units touched, not kernel dirty pages or disk I/O. When the queue fills, the worker expedites pending hints. Foreground writes do not wait for space; excess hints may be dropped. Kernel writeback still applies. Unsupported hints log a warning and disable further hints for that image. Flush/FUA and close still use `fdatasync`; a successful sync clears queued hints only if no new write was recorded in the meantime.
+
+- **`writearound`**: Writable opens attach a second `O_WRONLY | O_DIRECT` descriptor (`local_write_fd`, verified against the flocked `local_fd`'s `(st_dev, st_ino)` and requiring 4 KiB-aligned `block_size >= 4096`) for all local data-region writes, including copy-up and in-place zero-fills. The `ublk` worker reuses a 4 KiB-aligned `AlignedBuf` so hot-path writes are zero-copy, while unaligned callers bounce through a thread-local 4 KiB-aligned buffer. To prevent stale page-cache reads when an `O_DIRECT` write overlaps a buffered `pread`, `local_fd` must disable cross-page kernel readahead with `POSIX_FADV_RANDOM`. If `fadvise_random` fails, the writable open fails. `pread` takes shared `RwLock` page-stripe read locks before `inner` (dropping them before `cache_shared_pages`). Read-only opens skip `local_write_fd` and stay purely buffered.
+
 ## Flush and crash semantics
 
-The flush gate allows only one real flush per volume at a time. If the volume is already clean, later flushes return immediately. Writers that join an in-flight round wait for it to finish.
+The flush gate allows one explicit flush at a time per volume. Concurrent flushes wait for that round and return if the image is clean, or flush again if it is dirty. FUA writes and FUA zeroes use this same synchronization path after the write. They do not rely on background writeback hints for durability.
 
-Data blocks are already written on the write path. Flush pushes dirty metadata to stable storage in a fixed order:
+The local write path writes data blocks and then updates `MAP_SHARED` metadata (allocation and delta bitmaps, optional CRC table, map and header fields) under the image lock. Subsequent reads see the update immediately. Flush snapshots dirty state under the lock, then uses one `fdatasync` outside the lock to persist both local data and metadata. It never rewrites an old snapshot over concurrent changes. A failed local sync restores dirty state and returns an error. Dirty shared data from shared fallback is synchronized separately.
 
-```text
-1. data blocks already written on the write path
-  → 2. allocation + delta bitmaps (+ optional CRC table), then fdatasync
-  → 3. block map last, then fdatasync
-```
-
-If the process dies in the middle:
-
-- Old map: readers see pre-crash content. New data may sit in the file with no map entry pointing at it.
-- New map: the data and bitmaps it depends on were already synced. The map does not become durable before the data or the allocation bitmap.
-
-The allocation bitmap precedes the map so a reader that sees a new map entry also sees the physical block claimed, and will not hand that block number out again.
-
-`check --fix` repairs metadata that these rules can infer (for example map vs bitmap mismatch). It does not rebuild user data inside blocks.
-
-Within one process, the in-memory map updates as soon as the data write finishes, so later reads see new data without waiting for flush. The two crash outcomes above describe what a reopen sees after a mid-flush death.
+**Visibility is not durability.** If power is lost before flush/FUA succeeds, do not assume that data, bitmaps and maps reached storage in program order or that the update was atomic. `check --fix` can repair errors inferable from existing metadata, such as a map/bitmap mismatch. It cannot reconstruct user data.
 
 ## Close
 

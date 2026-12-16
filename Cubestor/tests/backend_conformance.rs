@@ -27,9 +27,9 @@ use std::sync::Arc;
 
 use cubestor::backend::local::{self, LocalBackend};
 use cubestor::backend::overlay::format::{CubestorInfo, CUBESTOR_HEADER_SIZE};
-use cubestor::backend::overlay::OverlayBackend;
+use cubestor::backend::overlay::{LocalCacheOptions, LocalCachePolicy, OverlayBackend};
 use cubestor::core::{Backend, Extent, IoFlags};
-use cubestor::io_util::{fsync_fd, lock_file_try, open_path, pwrite_full};
+use cubestor::io_util::{fsync_fd, lock_file_try, open_path, pwrite_full, read_header};
 
 static SEQ: AtomicU32 = AtomicU32::new(1);
 
@@ -42,8 +42,7 @@ impl TempDir {
             "tmp-cubestor-conf-{}-{tag}-{id}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
+        fs::create_dir(&p).unwrap();
         Self(p)
     }
 }
@@ -265,4 +264,31 @@ fn conformance_local() {
     local::create(&td.0, "disk.raw", size, 0, 4096).unwrap();
     let backend = Arc::new(LocalBackend::open(&td.0, true).unwrap());
     run_conformance_suite("local", backend, "disk.raw", &td.0.join("disk.raw"), size);
+}
+
+#[test]
+fn conformance_local_cache_writebehind_override() {
+    // Exercise FUA, partial writes, zeroes and last-close under a volume
+    // override while the backend default remains writeback.
+    let td = TempDir::new("writebehind");
+    let size = 64 * 1024;
+    let cache = LocalCacheOptions {
+        policy: Some(LocalCachePolicy::WriteBehind as u32),
+        writebehind_threshold: Some(4096),
+    };
+    local::create_with_cache(&td.0, "vol", size, 0, 4096, true, cache).unwrap();
+    let path = td.0.join("vol");
+    let assert_override = || {
+        let file = fs::File::open(&path).unwrap();
+        let info = read_header(file.as_raw_fd()).unwrap();
+        assert_eq!(
+            info.local_cache_policy,
+            LocalCachePolicy::WriteBehind as u32
+        );
+        assert_eq!(info.local_cache_writebehind_threshold, 4096);
+    };
+    assert_override();
+    let backend = Arc::new(LocalBackend::open(&td.0, false).unwrap());
+    run_conformance_suite("local-writebehind", backend, "vol", &path, size);
+    assert_override();
 }

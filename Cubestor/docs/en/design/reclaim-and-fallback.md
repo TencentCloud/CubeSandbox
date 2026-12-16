@@ -4,6 +4,8 @@ When local disk space gets tight: delete disposable local layers, or redirect ne
 
 Reclaim deletes only `overlay` local layers. Shared baseline data, allocation bits, and physical blocks are never reclaimed because other nodes' maps may still reference them. The `local` backend has no reclaim path and rejects `reclaim*` config keys.
 
+Reclaim also drops that copy's local cache overrides. `sync` never writes them into the shared cache template. When the baseline remains, [prepare](../operations/cubestorcli.md#prepare) or automatic `attach` rebuilds the local layer from the original template by default. Pass host-specific options to `prepare` before attaching to restore them.
+
 The daemon and `cubestorcli reclaim` share the exact same rules. Before deleting a file, reclaim reopens it with `O_NOFOLLOW`, takes an exclusive lock, verifies the inode and header identity, and re-checks the shared baseline. Any mismatch skips the file — preferring to leave a file behind rather than ever deleting a local layer with unpublished writes.
 
 ## Levels
