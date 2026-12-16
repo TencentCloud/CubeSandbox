@@ -7,16 +7,7 @@ location = /_master_wake {
     internal;
     set_by_lua_block $idle_wake_size { return #(ngx.req.get_body_data() or "") }
     set_by_lua_block $idle_master_addr { return os.getenv("CUBE_IDLE_MASTER_ADDR") or "" }
-    set_by_lua_block $idle_master_auth {
-        local raw = os.getenv("CUBE_CONTROL_PLANE_TOKEN") or ""
-        for part in raw:gmatch("[^,]+") do
-            local tok = part:match("^%s*(.-)%s*$")
-            if tok ~= "" then
-                return "Bearer " .. tok
-            end
-        end
-        return ""
-    }
+    set_by_lua_block $idle_master_auth { return require("internal_auth").control_plane_auth() }
     proxy_http_version 1.1;
     proxy_pass_request_headers off;
     proxy_set_header Connection "";

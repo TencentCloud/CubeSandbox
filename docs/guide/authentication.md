@@ -230,12 +230,15 @@ Because `v0.9.0` components do not send Bearer tokens, follow this two-stage rol
    - **CLIs & custom scripts:** use the caller's role from the table above. Upgrade One-Click compute scripts before enforcing CA download authentication. All-in-one local CA generation and Kubernetes Secret mounts are unchanged.
 2. **Stage 2 — Verify & switch to `enforce`:**
    - Each verifier logs `internalauth:` warnings at most once per minute. Exercise all callers and observe CubeMaster, CubeTemplateCenter, CubeOps, OpsAgent and Cubelet for more than a minute and at least one full reporting cycle before switching.
-   - Set `CUBE_INTERNAL_AUTH_MODE=enforce` (in `.one-click.env` or Helm `internalAuth.mode: "enforce"`) and restart/roll the services.
+   - Switch to `enforce`: in Helm, set `internalAuth.mode: "enforce"` (updates the ConfigMap and hot-reloads in ~30–120s with **no Pod rebuild**); in One-Click, atomically update `.internal-auth/mode` (hot-reloads within ~30s without restarting services) and keep `.one-click.env` in sync.
 
-### Staged token rotation
+### Staged token rotation (hot-reload)
 
-Clients send the first non-empty comma-separated token. Servers accept all non-empty entries. For each phase below, update every affected service and wait for the rollout to finish before proceeding. Secret changes alone do not refresh environment variables: explicitly roll the affected Pods, including operator-managed CubeNode Pods, or restart the affected One-Click services. Refresh CLI environments too. A single-instance restart may interrupt service.
+Clients send the first non-empty comma-separated token; servers accept all non-empty entries.
 
-1. Set `TOKEN=<old>,<new>` and rolling-restart servers so all servers accept both `<old>` and `<new>` while clients continue sending `<old>`.
-2. Set `TOKEN=<new>,<old>` and rolling-restart callers/servers so clients switch to sending `<new>` while `<old>` remains accepted during rollout.
-3. Set `TOKEN=<new>` and rolling-restart to revoke `<old>`.
+- **Hot-reloaded without restart:** all services (`CubeMaster`, `CubeTemplateCenter`, `CubeOps`, `CubeAPI`, `CubeProxy`, `Cubelet`, `OpsAgent`, `cube-node-operator`, and CLIs) read `*_FILE` paths from mounted volumes (Kubernetes) or `.internal-auth/*` (One-Click) with a 30s cache. Switching `mode` or rotating either token requires **no Pod rebuild or service restart**.
+- Because file sync/polling is asynchronous (Kubernetes kubelet ~30–120s; One-Click ~30s), wait for all nodes to pick up each step before moving on:
+
+1. Set `TOKEN=<old>,<new>` and wait for servers to hot-reload so all servers accept both `<old>` and `<new>` while clients still send `<old>`.
+2. Set `TOKEN=<new>,<old>` and wait for clients to switch to `<new>` while `<old>` stays accepted during propagation.
+3. Set `TOKEN=<new>` to revoke `<old>`.

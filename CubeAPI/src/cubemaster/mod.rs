@@ -36,16 +36,113 @@ use chrono::{DateTime, Utc};
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 const TEMPLATE_ID_LABEL_KEY: &str = "cube.master.appsnapshot.template.id";
+const AUTH_RELOAD_TTL: Duration = Duration::from_secs(30);
 
 // ─── Client ────────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct AuthTokenCache {
+    header: Option<reqwest::header::HeaderValue>,
+    file_ok: bool,
+    at: Option<Instant>,
+}
+
+/// Wraps `reqwest::Client` to attach hot-reloaded `CUBE_CONTROL_PLANE_TOKEN`.
+#[derive(Clone)]
+struct AuthedClient {
+    client: reqwest::Client,
+    cache: Arc<RwLock<AuthTokenCache>>,
+}
+
+impl AuthedClient {
+    fn new(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            cache: Arc::new(RwLock::new(AuthTokenCache::default())),
+        }
+    }
+
+    fn get<U: reqwest::IntoUrl>(&self, url: U) -> reqwest::RequestBuilder {
+        self.with_auth(self.client.get(url))
+    }
+    fn post<U: reqwest::IntoUrl>(&self, url: U) -> reqwest::RequestBuilder {
+        self.with_auth(self.client.post(url))
+    }
+    fn put<U: reqwest::IntoUrl>(&self, url: U) -> reqwest::RequestBuilder {
+        self.with_auth(self.client.put(url))
+    }
+    fn delete<U: reqwest::IntoUrl>(&self, url: U) -> reqwest::RequestBuilder {
+        self.with_auth(self.client.delete(url))
+    }
+
+    fn with_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.bearer_header(AUTH_RELOAD_TTL) {
+            Some(val) => req.header(reqwest::header::AUTHORIZATION, val),
+            None => req,
+        }
+    }
+
+    fn bearer_header(&self, ttl: Duration) -> Option<reqwest::header::HeaderValue> {
+        let path = std::env::var("CUBE_CONTROL_PLANE_TOKEN_FILE").unwrap_or_default();
+        let env_raw = std::env::var("CUBE_CONTROL_PLANE_TOKEN").unwrap_or_default();
+        self.bearer_header_from(ttl, path.trim(), &env_raw)
+    }
+
+    fn bearer_header_from(
+        &self,
+        ttl: Duration,
+        path: &str,
+        env_raw: &str,
+    ) -> Option<reqwest::header::HeaderValue> {
+        if !ttl.is_zero() {
+            let guard = self.cache.read().unwrap();
+            if guard.at.is_some_and(|t| t.elapsed() < ttl) {
+                return guard.header.clone();
+            }
+        }
+        let mut guard = self.cache.write().unwrap();
+        if !ttl.is_zero() && guard.at.is_some_and(|t| t.elapsed() < ttl) {
+            return guard.header.clone();
+        }
+        let now = Instant::now();
+        if !path.is_empty() {
+            match std::fs::read_to_string(path) {
+                Ok(raw) => {
+                    guard.header = parse_bearer_header(&raw);
+                    guard.file_ok = true;
+                    guard.at = Some(now);
+                    return guard.header.clone();
+                }
+                Err(_) if guard.file_ok => {
+                    // Keep last-known header on transient read error.
+                    guard.at = Some(now);
+                    return guard.header.clone();
+                }
+                Err(_) => {}
+            }
+        }
+        guard.header = parse_bearer_header(env_raw);
+        guard.at = Some(now);
+        guard.header.clone()
+    }
+}
+
+fn parse_bearer_header(raw: &str) -> Option<reqwest::header::HeaderValue> {
+    let tok = raw.split(',').map(str::trim).find(|s| !s.is_empty())?;
+    let mut val = reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}")).ok()?;
+    val.set_sensitive(true);
+    Some(val)
+}
 
 /// Lightweight wrapper around a shared `reqwest::Client`.
 /// Clone is O(1) — the inner client holds an `Arc` to the connection pool.
 #[derive(Clone)]
 pub struct CubeMasterClient {
-    inner: reqwest::Client,
+    inner: AuthedClient,
     base_url: String,
 }
 
@@ -53,7 +150,7 @@ impl CubeMasterClient {
     /// Create a client pointing at `base_url` (e.g. `"http://10.0.0.1:8080"`).
     pub fn new(base_url: impl Into<String>, http_client: reqwest::Client) -> Self {
         Self {
-            inner: http_client,
+            inner: AuthedClient::new(http_client),
             base_url: base_url.into().trim_end_matches('/').to_string(),
         }
     }
@@ -2784,6 +2881,41 @@ mod tests {
     // CubeMaster answers a sandbox with no log entries with `"logs": null`.
     // That has to decode to an empty list, not fail the whole response, or
     // GET /sandboxes/{id}/logs and /v2/sandboxes/{id}/logs return 500.
+    #[test]
+    fn authed_client_hot_reloads_token_file_with_cache() {
+        let dir = std::env::temp_dir().join(format!("cubeapi-auth-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("token");
+        let path = file.to_str().unwrap();
+        let client = super::AuthedClient::new(reqwest::Client::new());
+
+        // Missing file falls back to env and is cached within TTL.
+        let hdr = client
+            .bearer_header_from(std::time::Duration::from_secs(30), path, "env-tok")
+            .unwrap();
+        assert_eq!(hdr.to_str().unwrap(), "Bearer env-tok");
+
+        std::fs::write(&file, "new-tok,old-tok\n").unwrap();
+        let cached = client
+            .bearer_header_from(std::time::Duration::from_secs(30), path, "env-tok")
+            .unwrap();
+        assert_eq!(cached.to_str().unwrap(), "Bearer env-tok");
+
+        // After TTL expires, file token takes over.
+        let reloaded = client
+            .bearer_header_from(std::time::Duration::ZERO, path, "env-tok")
+            .unwrap();
+        assert_eq!(reloaded.to_str().unwrap(), "Bearer new-tok");
+
+        // Deleting file keeps last-known value (no fail-open/fallback flap).
+        std::fs::remove_file(&file).unwrap();
+        let kept = client
+            .bearer_header_from(std::time::Duration::ZERO, path, "env-tok")
+            .unwrap();
+        assert_eq!(kept.to_str().unwrap(), "Bearer new-tok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sandbox_logs_response_accepts_null_logs() {
         let body = r#"{"ret":{"ret_code":0,"ret_msg":""},"logs":null,"hasMore":false}"#;

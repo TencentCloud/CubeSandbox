@@ -23,3 +23,17 @@ func TestBearerCredentials(t *testing.T) {
 		t.Fatalf("authorization = %q, want Bearer tok-123", got)
 	}
 }
+
+func TestDynamicBearerCredentials(t *testing.T) {
+	creds := internalauth.DynamicBearerCredentials(internalauth.EnvNodeToken)
+	t.Setenv(internalauth.EnvNodeToken, "")
+	md, err := creds.GetRequestMetadata(context.Background())
+	if err != nil || len(md) != 0 {
+		t.Fatalf("empty token: got %v, %v", md, err)
+	}
+	t.Setenv(internalauth.EnvNodeToken, "rot-1,old")
+	md, err = creds.GetRequestMetadata(context.Background())
+	if err != nil || md["authorization"] != "Bearer rot-1" {
+		t.Fatalf("authorization = %v, %v, want Bearer rot-1", md, err)
+	}
+}

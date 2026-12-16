@@ -787,7 +787,7 @@ test_internal_auth_curl() {
         printf 'no header'
       fi
     }
-    unset CUBE_NODE_TOKEN
+    unset CUBE_NODE_TOKEN CUBE_NODE_TOKEN_FILE
     [[ "$(internal_auth_curl CUBE_NODE_TOKEN -fsS)" == 'no header' ]] || fail "unset token"
     CUBE_NODE_TOKEN=' , a"b\c ,old'
     local out
@@ -796,6 +796,10 @@ test_internal_auth_curl() {
     if grep -Eq 'Bearer|old' "${TMP_DIR}/auth-trace"; then
       fail "credential in curl trace"
     fi
+    printf 'file-new,file-old\n' > "${TMP_DIR}/node-tok"
+    CUBE_NODE_TOKEN_FILE="${TMP_DIR}/node-tok"
+    [[ "$(internal_auth_curl CUBE_NODE_TOKEN -fsS)" == 'header = "Authorization: Bearer file-new"' ]] || fail "file token ignored"
+    unset CUBE_NODE_TOKEN_FILE
     CUBE_NODE_TOKEN=$'invalid\nheader'
     if internal_auth_curl CUBE_NODE_TOKEN -fsS; then
       fail "multiline header accepted"

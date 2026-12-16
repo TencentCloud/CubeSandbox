@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -60,13 +61,62 @@ func (status *masterStatus) Error() string {
 	return fmt.Sprintf("CubeMaster returned %d: %s", status.Code, status.Message)
 }
 
-func controlPlaneToken() string {
-	for _, part := range strings.Split(os.Getenv("CUBE_CONTROL_PLANE_TOKEN"), ",") {
+type cachedToken struct {
+	path string
+	val  string
+	ok   bool
+	at   time.Time
+}
+
+var (
+	cpTokenTTL   = 30 * time.Second
+	cpTokenMu    sync.RWMutex
+	cpTokenCache cachedToken
+)
+
+func firstToken(raw string) string {
+	for _, part := range strings.Split(raw, ",") {
 		if tok := strings.TrimSpace(part); tok != "" {
 			return tok
 		}
 	}
 	return ""
+}
+
+func resolveToken(c cachedToken) string {
+	if c.ok {
+		return firstToken(c.val)
+	}
+	return firstToken(os.Getenv("CUBE_CONTROL_PLANE_TOKEN"))
+}
+
+func controlPlaneToken() string {
+	path := strings.TrimSpace(os.Getenv("CUBE_CONTROL_PLANE_TOKEN_FILE"))
+	if path == "" {
+		return firstToken(os.Getenv("CUBE_CONTROL_PLANE_TOKEN"))
+	}
+	if cpTokenTTL > 0 {
+		cpTokenMu.RLock()
+		c := cpTokenCache
+		cpTokenMu.RUnlock()
+		if c.path == path && time.Since(c.at) < cpTokenTTL {
+			return resolveToken(c)
+		}
+	}
+	cpTokenMu.Lock()
+	defer cpTokenMu.Unlock()
+	if cpTokenTTL > 0 && cpTokenCache.path == path && time.Since(cpTokenCache.at) < cpTokenTTL {
+		return resolveToken(cpTokenCache)
+	}
+	now := time.Now()
+	if data, err := os.ReadFile(path); err == nil {
+		cpTokenCache = cachedToken{path: path, val: strings.TrimSpace(string(data)), ok: true, at: now}
+	} else if cpTokenCache.path != path {
+		cpTokenCache = cachedToken{path: path, at: now}
+	} else {
+		cpTokenCache.at = now
+	}
+	return resolveToken(cpTokenCache)
 }
 
 func (api upgradeAPI) request(ctx context.Context, method, endpoint string, payload, result any) error {

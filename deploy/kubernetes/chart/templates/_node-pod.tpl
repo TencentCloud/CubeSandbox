@@ -124,7 +124,7 @@
               value: {{ ternary "true" "false" (((.Values.cubeCubestor.daemon).verifyCrc) | default false) | quote }}
             {{- end }}
             {{- include "cube.internalAuthModeEnv" . | nindent 12 }}
-            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_NODE_TOKEN" "key" "cube-node-token") | nindent 12 }}
+            {{- include "cube.internalAuthTokenFileEnv" (dict "env" "CUBE_NODE_TOKEN" "key" "cube-node-token") | nindent 12 }}
           ports:
             - name: cubelet-grpc
               containerPort: 9999
@@ -182,6 +182,7 @@
                     {{- include "cube.requestDrain" . | nindent 20 }}
                     touch /run/cube-shutdown/drained
           volumeMounts:
+            {{- include "cube.internalAuthVolumeMounts" . | nindent 12 }}
             {{- include "cube.shutdownTokenMount" . | nindent 12 }}
             {{- include "cube.shutdownMarkerMount" . | nindent 12 }}
             {{- include "cube.nodeDataplaneVolumeMounts" . | nindent 12 }}
@@ -342,6 +343,7 @@
         {{- include "cube.shutdownTokenVolume" . | nindent 8 }}
         - name: shutdown-marker
           emptyDir: {}
+        {{- include "cube.internalAuthVolumes" (dict "context" . "nodeOnly" true) | nindent 8 }}
         - name: host-root
           hostPath:
             path: {{ .Values.hostPaths.root }}

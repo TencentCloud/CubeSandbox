@@ -195,7 +195,9 @@ spec:
                   fieldPath: metadata.name
             - name: TEMPLATE_NAME
               value: {{ $template }}
-            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
+            {{- include "cube.internalAuthTokenFileEnv" (dict "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
+          volumeMounts:
+            {{- include "cube.internalAuthControlPlaneMount" . | nindent 12 }}
           securityContext:
             runAsNonRoot: true
             readOnlyRootFilesystem: true
@@ -204,4 +206,6 @@ spec:
               drop: ["ALL"]
           resources:
             {{- toYaml $sts.operator.resources | nindent 12 }}
+      volumes:
+        {{- include "cube.internalAuthControlPlaneVolume" . | nindent 8 }}
 {{- end }}

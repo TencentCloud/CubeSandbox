@@ -2060,8 +2060,16 @@ ensure_internal_auth_tokens() {
   done
 }
 
+write_one_click_auth_file() {
+  local path="$1" value="$2" tmp
+  tmp="$(mktemp "${path}.tmp.XXXXXX")"
+  chmod 0600 "${tmp}"
+  printf '%s\n' "${value}" > "${tmp}"
+  mv -f "${tmp}" "${path}"
+}
+
 persist_one_click_auth() {
-  local file="$1" key
+  local file="$1" key auth_dir
   for key in "${ONE_CLICK_AUTH_KEYS[@]}"; do
     if one_click_auth_is_set "${key}"; then
       upsert_env_kv "${file}" "${key}" "${!key}"
@@ -2069,6 +2077,28 @@ persist_one_click_auth() {
       remove_env_kv "${file}" "${key}"
     fi
   done
+
+  auth_dir="$(dirname "${file}")/.internal-auth"
+  mkdir -p "${auth_dir}"
+  chmod 0700 "${auth_dir}"
+
+  write_one_click_auth_file "${auth_dir}/mode" "${CUBE_INTERNAL_AUTH_MODE:-warn}"
+  upsert_env_kv "${file}" CUBE_INTERNAL_AUTH_MODE_FILE "${auth_dir}/mode"
+
+  if one_click_auth_is_set CUBE_NODE_TOKEN; then
+    write_one_click_auth_file "${auth_dir}/cube-node-token" "${CUBE_NODE_TOKEN}"
+  else
+    rm -f "${auth_dir}/cube-node-token"
+  fi
+  upsert_env_kv "${file}" CUBE_NODE_TOKEN_FILE "${auth_dir}/cube-node-token"
+
+  if one_click_auth_is_set CUBE_CONTROL_PLANE_TOKEN; then
+    write_one_click_auth_file "${auth_dir}/cube-control-plane-token" "${CUBE_CONTROL_PLANE_TOKEN}"
+    upsert_env_kv "${file}" CUBE_CONTROL_PLANE_TOKEN_FILE "${auth_dir}/cube-control-plane-token"
+  else
+    rm -f "${auth_dir}/cube-control-plane-token"
+    remove_env_kv "${file}" CUBE_CONTROL_PLANE_TOKEN_FILE
+  fi
 }
 
 patch_cubelet_config_template() {

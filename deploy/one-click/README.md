@@ -1157,8 +1157,9 @@ control-plane management).
   and `deploy-manual.sh`) does not break unupgraded nodes or scripts mid-rollout.
 - **Security warning:** `warn` mode only logs `internalauth:` warnings and does
   **not** block unauthorized internal requests. For fresh production deployments
-  — and immediately after finishing a `v0.9.0` upgrade — set
-  `CUBE_INTERNAL_AUTH_MODE=enforce` in `.one-click.env` and restart the services.
+  — and immediately after finishing a `v0.9.0` upgrade — switch to `enforce` by
+  atomically updating `.internal-auth/mode` (hot-reloads within ~30s without restart)
+  and keeping `CUBE_INTERNAL_AUTH_MODE=enforce` in `.one-click.env`.
 - **Split deployments:** copy only `CUBE_NODE_TOKEN` from the control node to
   compute nodes — never copy `CUBE_CONTROL_PLANE_TOKEN` to compute nodes.
 - **Manual binary updates (`deploy-manual.sh`):** copy the tarball, `deploy-manual.sh`,
@@ -1167,7 +1168,8 @@ control-plane management).
   update CubeAPI, CubeProxy, OpsAgent, runtime scripts or systemd units.
   To migrate from `v0.9.0`, run the full `install.sh` upgrade with a matching
   CubeProxy image before enabling `enforce`.
-- **CLIs:** the `/usr/local/bin` wrappers load `CUBE_CONTROL_PLANE_TOKEN`
-  (`cubemastercli`, `cubeopscli`) or `CUBE_NODE_TOKEN` (`cubecli` over TCP)
-  from `.one-click.env` if readable. A non-empty environment variable takes
-  precedence. See `docs/guide/authentication.md` for staged rotation.
+- **CLIs:** the `/usr/local/bin` wrappers prefer `.internal-auth/*` via `*_FILE`
+  (falling back to `.one-click.env`) for `CUBE_CONTROL_PLANE_TOKEN`
+  (`cubemastercli`, `cubeopscli`) or `CUBE_NODE_TOKEN` (`cubecli` over TCP). A
+  non-empty environment variable takes precedence. See `docs/guide/authentication.md`
+  for hot-reload staged rotation.

@@ -19,9 +19,14 @@ fi
 # Pass the variable name, not its value, so xtrace and curl argv stay token-free.
 internal_auth_curl() (
   set +x
-  local key="$1" token
+  local key="$1" file_key="${1}_FILE" raw token
   shift
-  token="$(awk -v RS=, '{gsub(/^[[:space:]]+|[[:space:]]+$/, "")} length {print; exit}' <<< "${!key:-}")"
+  if [[ -n "${!file_key:-}" && -r "${!file_key}" ]]; then
+    raw="$(<"${!file_key}")"
+  else
+    raw="${!key:-}"
+  fi
+  token="$(awk -v RS=, '{gsub(/^[[:space:]]+|[[:space:]]+$/, "")} length {print; exit}' <<< "${raw}")"
   if [[ -z "${token}" ]]; then
     curl "$@"
     return

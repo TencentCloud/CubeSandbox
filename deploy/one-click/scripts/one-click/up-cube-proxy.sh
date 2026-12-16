@@ -204,11 +204,16 @@ escape_compose_value() {
   escape_sed "${value}" '#'
 }
 
+INTERNAL_AUTH_DIR="${TOOLBOX_ROOT}/.internal-auth"
+mkdir -p "${INTERNAL_AUTH_DIR}"
+chmod 0700 "${INTERNAL_AUTH_DIR}"
+
 render_template_atomic \
   "${COMPOSE_TEMPLATE}" \
   "${COMPOSE_FILE}" \
   -e "s#__CUBE_PROXY_IMAGE__#$(escape_sed "${CUBE_PROXY_IMAGE}" '#')#g" \
   -e "s#__CUBE_PROXY_CONTAINER_NAME__#$(escape_sed "${CUBE_PROXY_CONTAINER_NAME}" '#')#g" \
+  -e "s#__CUBE_PROXY_INTERNAL_AUTH_DIR__#$(escape_sed "${INTERNAL_AUTH_DIR}" '#')#g" \
   -e "s#__CUBE_PROXY_CERT_DIR__#$(escape_sed "${CERT_DIR}" '#')#g" \
   -e "s#__CUBE_PROXY_GLOBAL_CONF__#$(escape_sed "${GLOBAL_CONF}" '#')#g" \
   -e "s#__CUBE_PROXY_NGINX_CONF__#$(escape_sed "${NGINX_CONF}" '#')#g" \

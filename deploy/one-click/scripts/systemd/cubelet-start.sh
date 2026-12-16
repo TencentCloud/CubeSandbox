@@ -64,7 +64,7 @@ if [[ -f "${PID_FILE}" ]]; then
 fi
 
 # Compute-plane process must not inherit the control-plane token on all-in-one hosts.
-unset CUBE_CONTROL_PLANE_TOKEN
+unset CUBE_CONTROL_PLANE_TOKEN CUBE_CONTROL_PLANE_TOKEN_FILE
 
 if [[ -n "${CUBE_SANDBOX_NODE_IP:-}" ]]; then
   (

@@ -84,9 +84,7 @@ func Dial(ua, address string) (*grpc.ClientConn, error) {
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(MaxSendMsgSize)),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxRecvMsgSize)),
 		grpc.WithUserAgent("cubemaster-" + ua),
-	}
-	if tok := internalauth.TokenFromEnv(internalauth.EnvNodeToken); tok != "" {
-		opts = append(opts, grpc.WithPerRPCCredentials(internalauth.BearerCredentials(tok)))
+		grpc.WithPerRPCCredentials(internalauth.DynamicBearerCredentials(internalauth.EnvNodeToken)),
 	}
 	return grpc.DialContext(ctx, address, opts...)
 }

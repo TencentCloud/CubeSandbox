@@ -287,17 +287,17 @@ start_with_pidfile() {
   local -a keys=()
   case "${name}" in
     cubemaster)
-      keys=(CUBE_INTERNAL_AUTH_MODE CUBE_NODE_TOKEN CUBE_CONTROL_PLANE_TOKEN)
+      keys=(CUBE_INTERNAL_AUTH_MODE CUBE_INTERNAL_AUTH_MODE_FILE CUBE_NODE_TOKEN CUBE_NODE_TOKEN_FILE CUBE_CONTROL_PLANE_TOKEN CUBE_CONTROL_PLANE_TOKEN_FILE)
       local role_init
       printf -v role_init 'source %q; load_idle_role_env %q; ' \
         "${ONE_CLICK_RUNTIME_SCRIPT_DIR}/../common/validation.sh" "${name}"
       cmd="${role_init}${cmd}"
       ;;
     cubelet)
-      keys=(CUBE_SANDBOX_NODE_ID CUBE_INTERNAL_AUTH_MODE CUBE_NODE_TOKEN)
+      keys=(CUBE_SANDBOX_NODE_ID CUBE_INTERNAL_AUTH_MODE CUBE_INTERNAL_AUTH_MODE_FILE CUBE_NODE_TOKEN CUBE_NODE_TOKEN_FILE)
       ;;
     cube-api)
-      keys=(CUBE_CONTROL_PLANE_TOKEN)
+      keys=(CUBE_CONTROL_PLANE_TOKEN CUBE_CONTROL_PLANE_TOKEN_FILE)
       ;;
   esac
   # Feed the clean shell over stdin so role credentials never appear in argv.

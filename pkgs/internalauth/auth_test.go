@@ -5,9 +5,11 @@ package internalauth
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -159,5 +161,84 @@ func TestFromEnvsAndStartupLog(t *testing.T) {
 	}
 	if got := v.VerifyHeader("Bearer wrong"); got != StatusUnauthorized {
 		t.Fatalf("wrong token: got %v, want StatusUnauthorized", got)
+	}
+}
+
+func TestFileHotReloadModeAndTokens(t *testing.T) {
+	origInterval := reloadInterval
+	reloadInterval = 0
+	t.Cleanup(func() { reloadInterval = origInterval })
+
+	dir := t.TempDir()
+	modeFile := dir + "/mode"
+	tokenFile := dir + "/token"
+	if err := os.WriteFile(modeFile, []byte("warn\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokenFile, []byte("old-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAuthMode+"_FILE", modeFile)
+	t.Setenv(EnvNodeToken+"_FILE", tokenFile)
+
+	v := FromEnv(EnvNodeToken)
+	if got := TokenFromEnv(EnvNodeToken); got != "old-tok" {
+		t.Fatalf("initial TokenFromEnv = %q, want old-tok", got)
+	}
+	if got := v.VerifyHeader("Bearer wrong"); got != StatusOK {
+		t.Fatalf("warn mode should allow wrong token, got %v", got)
+	}
+
+	// Hot-switch mode to enforce and rotate token without recreating Verifier.
+	if err := os.WriteFile(modeFile, []byte("enforce\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokenFile, []byte("new-tok,old-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := TokenFromEnv(EnvNodeToken); got != "new-tok" {
+		t.Fatalf("reloaded TokenFromEnv = %q, want new-tok", got)
+	}
+	if got := v.VerifyHeader("Bearer wrong"); got != StatusUnauthorized {
+		t.Fatalf("enforce mode should reject wrong token, got %v", got)
+	}
+	for _, hdr := range []string{"Bearer new-tok", "Bearer old-tok"} {
+		if got := v.VerifyHeader(hdr); got != StatusOK {
+			t.Fatalf("rotated header %q: got %v, want StatusOK", hdr, got)
+		}
+	}
+
+	// DynamicBearerCredentials reflects rotated file token per RPC.
+	creds := DynamicBearerCredentials(EnvNodeToken)
+	md, err := creds.GetRequestMetadata(context.Background())
+	if err != nil || md["authorization"] != "Bearer new-tok" {
+		t.Fatalf("DynamicBearerCredentials = %v, %v, want Bearer new-tok", md, err)
+	}
+
+	// Removing the file keeps last-known enforce config (no fail-open flap).
+	if err := os.Remove(modeFile); err != nil {
+		t.Fatal(err)
+	}
+	if got := v.VerifyHeader("Bearer wrong"); got != StatusUnauthorized {
+		t.Fatalf("missing mode file after read should stay enforce, got %v", got)
+	}
+
+	// Missing file is negative-cached and falls back to env until reloadInterval elapses.
+	reloadInterval = time.Minute
+	missing := dir + "/absent"
+	t.Setenv(EnvControlPlaneToken+"_FILE", missing)
+	t.Setenv(EnvControlPlaneToken, "env-fallback")
+	if got := TokenFromEnv(EnvControlPlaneToken); got != "env-fallback" {
+		t.Fatalf("missing file fallback = %q, want env-fallback", got)
+	}
+	if err := os.WriteFile(missing, []byte("created-later\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := TokenFromEnv(EnvControlPlaneToken); got != "env-fallback" {
+		t.Fatalf("negative cache should hold within interval, got %q", got)
+	}
+	reloadInterval = 0
+	if got := TokenFromEnv(EnvControlPlaneToken); got != "created-later" {
+		t.Fatalf("expired negative cache should load new file, got %q", got)
 	}
 }

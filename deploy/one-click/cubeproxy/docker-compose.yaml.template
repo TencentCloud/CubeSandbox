@@ -9,6 +9,7 @@ services:
       CUBE_PROXY_ADMIN_TOKEN: "${CUBE_PROXY_ADMIN_TOKEN:-}"
       CUBE_IDLE_MASTER_ADDR: "${CUBE_IDLE_MASTER_ADDR:-}"
       CUBE_CONTROL_PLANE_TOKEN: "${CUBE_CONTROL_PLANE_TOKEN:-}"
+      CUBE_CONTROL_PLANE_TOKEN_FILE: "/etc/cube/internal-auth/cube-control-plane-token"
       # Prometheus request metrics (opt-in; LISTEN honored only when enabled).
       CUBE_PROXY_METRICS_ENABLE: "__CUBE_PROXY_METRICS_ENABLE__"
       CUBE_PROXY_METRICS_LISTEN: "__CUBE_PROXY_METRICS_LISTEN__"
@@ -35,6 +36,7 @@ services:
       CUBE_PROXY_REGISTRY_REDIS_SENTINEL_PASSWORD: "__CUBE_PROXY_REGISTRY_REDIS_SENTINEL_PASSWORD__"
     volumes:
       - /data/log/cube-proxy:/data/log/cube-proxy
+      - __CUBE_PROXY_INTERNAL_AUTH_DIR__:/etc/cube/internal-auth:ro
       - __CUBE_PROXY_CERT_DIR__:/usr/local/openresty/nginx/certs:ro
       - __CUBE_PROXY_GLOBAL_CONF__:/usr/local/openresty/nginx/conf/global/global.conf:ro
       - __CUBE_PROXY_NGINX_CONF__:/usr/local/openresty/nginx/conf/nginx.conf:ro

@@ -43,6 +43,6 @@ else
   export CUBE_SANDBOX_MYSQL_DB="${CUBE_SANDBOX_MYSQL_DB:-cube_mvp}"
 fi
 
-unset CUBE_NODE_TOKEN
+unset CUBE_NODE_TOKEN CUBE_NODE_TOKEN_FILE
 
 exec "${CUBE_API_BIN}"

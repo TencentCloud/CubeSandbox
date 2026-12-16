@@ -340,10 +340,38 @@ docs = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
 tc = [d for d in docs if re.search(r"^kind: Deployment$", d, re.M) and re.search(r"^    app\.kubernetes\.io/component: templatecenter$", d, re.M)]
 if len(tc) != 1:
     sys.exit(f"expected 1 templatecenter Deployment, got {len(tc)}")
-for needle in ("name: CUBE_INTERNAL_AUTH_MODE", "name: CUBE_CONTROL_PLANE_TOKEN", "key: cube-control-plane-token",
-               "name: CUBE_NODE_TOKEN", "key: cube-node-token"):
+for needle in ("name: CUBE_INTERNAL_AUTH_MODE_FILE", "name: CUBE_CONTROL_PLANE_TOKEN_FILE", "key: cube-control-plane-token",
+               "name: CUBE_NODE_TOKEN_FILE", "key: cube-node-token"):
     if needle not in tc[0]:
         sys.exit(f"templatecenter Deployment missing {needle!r}")
+cm = [d for d in docs if re.search(r"^kind: ConfigMap$", d, re.M) and re.search(r"^  name: helm-guard-cube-internal-auth-mode$", d, re.M)]
+if len(cm) != 1 or 'mode: "warn"' not in cm[0]:
+    sys.exit("expected internal-auth-mode ConfigMap with mode: warn")
+node_cm = [d for d in docs if re.search(r"^kind: ConfigMap$", d, re.M) and re.search(r"^  name: helm-guard-cube-node-template$", d, re.M)]
+if len(node_cm) != 1 or "cube-control-plane-token" in node_cm[0]:
+    sys.exit("cube-node template must not reference cube-control-plane-token")
+PY
+
+# Switching internalAuth.mode between warn and enforce must NOT change any Pod template.
+render "$TMP_DIR/enforce.yaml" --set internalAuth.mode=enforce
+python3 - "$TMP_DIR/default.yaml" "$TMP_DIR/enforce.yaml" <<'PY'
+import pathlib, re, sys
+def pod_templates(path):
+    out = {}
+    for d in pathlib.Path(path).read_text().split("\n---\n"):
+        m_kind = re.search(r"^kind: (\S+)$", d, re.M)
+        m_name = re.search(r"^  name: (\S+)$", d, re.M)
+        if not (m_kind and m_name):
+            continue
+        k, n = m_kind.group(1), m_name.group(1)
+        if k == "Deployment" or n.endswith("-node-template"):
+            # Offline helm template regenerates random adminToken per render.
+            out[(k, n)] = re.sub(r"checksum/admin-token:.*", "", d)
+    return out
+a, b = pod_templates(sys.argv[1]), pod_templates(sys.argv[2])
+if a != b:
+    diff = [k for k in set(a) | set(b) if a.get(k) != b.get(k)]
+    sys.exit(f"internalAuth.mode change modified Pod templates: {diff}")
 PY
 
 render "$TMP_DIR/control-only.yaml" --set cubeNode.enabled=false
@@ -413,10 +441,10 @@ render_cli_only "$TMP_DIR/inline.yaml" \
 grep -Fq 'cube-control-plane-token: ", , new ,old"' "$TMP_DIR/inline.yaml"
 render_cli_only "$TMP_DIR/cli-only.yaml"
 grep -q '^  name: helm-guard-cube-internal-auth$' "$TMP_DIR/cli-only.yaml"
-grep -q '^    *name: "helm-guard-cube-internal-auth"$' "$TMP_DIR/cli-only.yaml"
+grep -q '^    *secretName: "helm-guard-cube-internal-auth"$' "$TMP_DIR/cli-only.yaml"
 grep -q 'key: cube-control-plane-token' "$TMP_DIR/cli-only.yaml"
 render_cli_only "$TMP_DIR/cli-existing.yaml" --set-string internalAuth.existingSecret=false
-grep -q 'name: "false"$' "$TMP_DIR/cli-existing.yaml"
+grep -q 'secretName: "false"$' "$TMP_DIR/cli-existing.yaml"
 if grep -q 'helm-guard-cube-internal-auth' "$TMP_DIR/cli-existing.yaml"; then
   echo "CLI must reuse the configured internal auth Secret" >&2
   exit 1

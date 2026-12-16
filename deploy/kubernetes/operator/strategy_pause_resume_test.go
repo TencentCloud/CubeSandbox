@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -575,5 +576,36 @@ func TestEmptyUpgradeStateIDs(t *testing.T) {
 	}
 	if ids, err := decodeSandboxIDs(encoded); len(ids) != 0 || err != nil {
 		t.Fatalf("empty gzip must not yield a sandbox ID: %v, %v", ids, err)
+	}
+}
+
+func TestControlPlaneTokenFileHotReload(t *testing.T) {
+	origTTL := cpTokenTTL
+	cpTokenTTL = 0
+	t.Cleanup(func() {
+		cpTokenTTL = origTTL
+		cpTokenMu.Lock()
+		cpTokenCache = cachedToken{}
+		cpTokenMu.Unlock()
+	})
+
+	file := t.TempDir() + "/token"
+	t.Setenv("CUBE_CONTROL_PLANE_TOKEN_FILE", file)
+	t.Setenv("CUBE_CONTROL_PLANE_TOKEN", "env-tok")
+
+	if got := controlPlaneToken(); got != "env-tok" {
+		t.Fatalf("missing file fallback = %q, want env-tok", got)
+	}
+	if err := os.WriteFile(file, []byte("rot-new,rot-old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := controlPlaneToken(); got != "rot-new" {
+		t.Fatalf("file token = %q, want rot-new", got)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if got := controlPlaneToken(); got != "rot-new" {
+		t.Fatalf("deleted file should keep last-known token, got %q", got)
 	}
 }

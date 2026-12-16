@@ -572,10 +572,60 @@ fresh-install double generation.
       key: {{ .key }}
 {{- end -}}
 
+{{- define "cube.internalAuthConfigMapName" -}}
+{{- printf "%s-internal-auth-mode" (include "cube.fullname" .) -}}
+{{- end -}}
+
 {{- define "cube.internalAuthModeEnv" -}}
-{{- $ia := default dict .Values.internalAuth -}}
-- name: CUBE_INTERNAL_AUTH_MODE
-  value: {{ ($ia.mode | default "warn") | quote }}
+- name: CUBE_INTERNAL_AUTH_MODE_FILE
+  value: "/etc/cube/internal-auth/mode/mode"
+{{- end -}}
+
+{{- define "cube.internalAuthTokenFileEnv" -}}
+- name: {{ .env }}_FILE
+  value: "/etc/cube/internal-auth/tokens/{{ .key }}"
+{{- end -}}
+
+{{- define "cube.internalAuthVolumeMounts" -}}
+- name: internal-auth-mode
+  mountPath: /etc/cube/internal-auth/mode
+  readOnly: true
+- name: internal-auth-tokens
+  mountPath: /etc/cube/internal-auth/tokens
+  readOnly: true
+{{- end -}}
+
+{{- define "cube.internalAuthVolumes" -}}
+- name: internal-auth-mode
+  configMap:
+    name: {{ include "cube.internalAuthConfigMapName" .context | quote }}
+- name: internal-auth-tokens
+  secret:
+    secretName: {{ include "cube.internalAuthSecretName" .context | quote }}
+    defaultMode: 0400
+    items:
+      - key: cube-node-token
+        path: cube-node-token
+      {{- if not .nodeOnly }}
+      - key: cube-control-plane-token
+        path: cube-control-plane-token
+      {{- end }}
+{{- end -}}
+
+{{- define "cube.internalAuthControlPlaneMount" -}}
+- name: internal-auth-tokens
+  mountPath: /etc/cube/internal-auth/tokens
+  readOnly: true
+{{- end -}}
+
+{{- define "cube.internalAuthControlPlaneVolume" -}}
+- name: internal-auth-tokens
+  secret:
+    secretName: {{ include "cube.internalAuthSecretName" . | quote }}
+    defaultMode: 0444
+    items:
+      - key: cube-control-plane-token
+        path: cube-control-plane-token
 {{- end -}}
 
 {{- define "cube.masterStoragePVCName" -}}

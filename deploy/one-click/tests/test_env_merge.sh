@@ -423,6 +423,10 @@ EOF
   assert_value "${out}" CUBE_INTERNAL_AUTH_MODE enforce
   assert_value "${out}" CUBE_NODE_TOKEN new,process
   assert_value "${out}" CUBE_CONTROL_PLANE_TOKEN control
+  [[ "$(<"${TMP_DIR}/.internal-auth/mode")" == enforce &&
+     "$(<"${TMP_DIR}/.internal-auth/cube-node-token")" == new,process &&
+     "$(<"${TMP_DIR}/.internal-auth/cube-control-plane-token")" == control ]] ||
+    fail "control hot-reload auth files did not match persisted env"
   assert_not_contains "${out}.diff" "new,process"
   assert_not_contains "${out}.diff" "old-node"
 
@@ -462,6 +466,9 @@ test_internal_auth_compute_runtime() (
   assert_not_contains "${out}" CUBE_CONTROL_PLANE_TOKEN
   assert_not_contains "${out}" 'export CUBE_NODE_TOKEN'
   assert_value "${out}" CUBE_NODE_TOKEN worker
+  [[ ! -e "${TMP_DIR}/.internal-auth/cube-control-plane-token" &&
+     "$(<"${TMP_DIR}/.internal-auth/cube-node-token")" == worker ]] ||
+    fail "compute hot-reload auth files leaked control-plane token or missed node token"
   CUBE_NODE_TOKEN=rotated run_auth_install compute "" "${out}" "${out}.next"
   load_env_file "${out}.next"
   [[ "${CUBE_NODE_TOKEN}" == rotated ]] ||

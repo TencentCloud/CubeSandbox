@@ -931,7 +931,7 @@ CubeAPI、CubeProxy、CubeMaster、CubeOps、OpsAgent 与 Cubelet 之间的内�
 
 - **升级优先级**：对每项内部鉴权配置，`install.sh` 依次取 `.env`（支持 `export KEY=value`）、进程环境变量、旧 `.one-click.env` 中的第一个非空值。空占位不会清除旧值。只有控制节点会自动生成缺失的 Token。
 - **默认模式（`CUBE_INTERNAL_AUTH_MODE=warn`）**：本版本默认采用 `warn` 模式，确保从 `v0.9.0` 升级（含控制面/计算面分离升级与 `deploy-manual.sh`）过程中，未升级的节点或脚本不会中断业务。
-- **安全提醒**：`warn` 模式仅输出 `internalauth:` 告警日志，**不会拦截**未鉴权的内部请求。全新生产部署以及从 `v0.9.0` 完成全量升级且确认日志无告警后，强烈建议在 `.one-click.env` 中设置 `CUBE_INTERNAL_AUTH_MODE=enforce` 并重启各服务。
+- **安全提醒**：`warn` 模式仅输出 `internalauth:` 告警日志，**不会拦截**未鉴权的内部请求。全新生产部署以及从 `v0.9.0` 完成全量升级且确认日志无告警后，建议原子更新 `.internal-auth/mode` 为 `enforce`（约 30 秒内热加载、免重启）并同步更新 `.one-click.env`。
 - **分离部署**：仅将控制节点的 `CUBE_NODE_TOKEN` 同步到计算节点，**切勿**将 `CUBE_CONTROL_PLANE_TOKEN` 下发至计算节点。
 - **手动二进制升级（`deploy-manual.sh`）**：将同一次 `make manual-release` 生成的压缩包、`deploy-manual.sh`、`lib/` 和 `scripts/` 一起复制到目标机器，保留目录结构。补丁包不更新 CubeAPI、CubeProxy、OpsAgent、运行脚本和 systemd unit。从 `v0.9.0` 迁移时，请使用匹配的 CubeProxy 镜像并通过 `install.sh` 完整升级后再开启 `enforce`。
-- **CLI 工具**：当前用户可读 `.one-click.env` 时，`/usr/local/bin` 下的包装脚本会自动加载 `CUBE_CONTROL_PLANE_TOKEN`（`cubemastercli` / `cubeopscli`）或 `CUBE_NODE_TOKEN`（`cubecli` 通过 TCP 访问时使用）。已设置的非空环境变量优先。鉴权范围与分阶段轮转步骤见 `docs/zh/guide/authentication.md`。
+- **CLI 工具**：`/usr/local/bin` 下的包装脚本优先通过 `*_FILE` 读取 `.internal-auth/*`（不可读时回退 `.one-click.env`），按需加载 `CUBE_CONTROL_PLANE_TOKEN`（`cubemastercli` / `cubeopscli`）或 `CUBE_NODE_TOKEN`（`cubecli` 通过 TCP 访问时使用）。已设置的非空环境变量优先。鉴权范围与热更新轮转步骤见 `docs/zh/guide/authentication.md`。

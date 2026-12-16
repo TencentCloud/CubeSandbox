@@ -228,12 +228,15 @@ Cube API Server 只向回调转发 Header（`Authorization` / `X-API-Key`、`X-R
    - **CLI 与自研运维脚本**：按上表中的调用角色配置对应 Token。开启强制校验前，先升级 One-Click 计算节点的 CA 下载脚本。单机本地生成 CA 和 Kubernetes 挂载 Secret 的方式不变。
 2. **阶段二：确认无告警后切换至 `enforce`**
    - 每个校验器每分钟最多记录一次 `internalauth:` 告警。切换前让所有调用方实际发起请求，检查 CubeMaster、CubeTemplateCenter、CubeOps、OpsAgent、Cubelet 日志，观察时间需超过一分钟并覆盖至少一个完整上报周期。
-   - 将 `CUBE_INTERNAL_AUTH_MODE=enforce` 写入 `.one-click.env`（或 Helm 设置 `internalAuth.mode: "enforce"`）并重启/滚动各服务生效。
+   - 切换为 `enforce`：Helm 更新 `internalAuth.mode: "enforce"`（仅更新 ConfigMap，约 30~120 秒自动热加载，**不重建任何 Pod**）；One-Click 原子更新 `.internal-auth/mode`（约 30 秒内热加载、无需重启服务）并同步写入 `.one-click.env`。
 
-### 分阶段轮转 Token
+### 分阶段轮转 Token（热更新）
 
-客户端发送英文逗号分隔列表中的第一个非空值，服务端接受所有非空值。每一步都要更新所有受影响的服务，确认生效后再进入下一步。仅更新 Secret 不会刷新环境变量，需手动滚动重启相关 Pod（包括 Operator 管理的 CubeNode Pod），或重启对应的 One-Click 服务，并同步更新 CLI 环境。单实例服务重启时可能短暂中断。
+客户端发送英文逗号分隔列表中的第一个非空值，服务端接受所有非空值。
 
-1. 配置 `TOKEN=<旧>,<新>` 并滚动重启服务端：服务端开始同时接受旧/新 Token，客户端仍发送 `<旧>`。
-2. 配置 `TOKEN=<新>,<旧>` 并滚动重启调用方与服务端：客户端切换发送 `<新>`，滚动期间仍兼容未重启实例发来的 `<旧>`。
-3. 配置 `TOKEN=<新>` 并滚动重启，彻底吊销 `<旧>` Token。
+- **全组件免重启热加载**：所有服务（`CubeMaster`、`CubeTemplateCenter`、`CubeOps`、`CubeAPI`、`CubeProxy`、`Cubelet`、`OpsAgent`、`cube-node-operator` 及 CLI）均通过 `*_FILE` 按 30 秒缓存读取挂载卷（K8s）或 `.internal-auth/*`（One-Click）。切换 `mode` 或轮转任一 Token **均无需重建 Pod 或重启服务**。
+- 由于文件同步/轮询存在异步窗口（K8s kubelet 约 30~120 秒，One-Click 约 30 秒），每步完成后需等待全节点生效再进入下一步：
+
+1. 配置 `TOKEN=<旧>,<新>`，等待所有服务端热加载完成，同时接受 `<旧>` 与 `<新>`（客户端仍发送 `<旧>`）。
+2. 配置 `TOKEN=<新>,<旧>`，等待所有客户端切换发送 `<新>`（同步窗口内仍兼容 `<旧>`）。
+3. 配置 `TOKEN=<新>` 吊销 `<旧>`。

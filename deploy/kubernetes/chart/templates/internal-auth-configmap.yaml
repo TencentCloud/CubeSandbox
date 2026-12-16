@@ -1,0 +1,11 @@
+{{- $ia := default dict .Values.internalAuth -}}
+{{- if or .Values.controlPlane.enabled .Values.cubeNode.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cube.internalAuthConfigMapName" . }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+data:
+  mode: {{ ($ia.mode | default "warn") | quote }}
+{{- end }}

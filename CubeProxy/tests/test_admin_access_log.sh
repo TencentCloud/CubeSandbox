@@ -18,7 +18,9 @@ assert_contains() {
 
 assert_contains "${NGINX_CONF}" 'env CUBE_PROXY_ADMIN_TOKEN;'
 assert_contains "${NGINX_CONF}" 'env CUBE_CONTROL_PLANE_TOKEN;'
+assert_contains "${NGINX_CONF}" 'env CUBE_CONTROL_PLANE_TOKEN_FILE;'
 assert_contains "${CUBE_PROXY_DIR}/conf/includes/master_wake.inc" 'proxy_set_header Authorization $idle_master_auth;'
+assert_contains "${CUBE_PROXY_DIR}/conf/includes/master_wake.inc" 'require("internal_auth").control_plane_auth()'
 assert_contains "${NGINX_CONF}" 'access_log /data/log/cube-proxy/access.log access;'
 assert_contains "${NGINX_CONF}" "log_format access '\$access_time||\$host||"
 assert_contains "${NGINX_CONF}" "\$http_x_cube_request_id||\$http_x_cube_instance_id||\$backend_ip';"

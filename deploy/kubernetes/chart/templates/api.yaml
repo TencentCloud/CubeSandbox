@@ -70,7 +70,7 @@ spec:
               value: {{ .Values.controlPlane.api.sandboxDomain | quote }}
             - name: CUBE_API_ALLOW_GET_HOST_PORT
               value: {{ .Values.controlPlane.api.allowGetHostPort | default false | quote }}
-            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
+            {{- include "cube.internalAuthTokenFileEnv" (dict "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
             {{- with .Values.controlPlane.api.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -96,6 +96,7 @@ spec:
             failureThreshold: {{ .Values.controlPlane.api.probes.liveness.failureThreshold }}
           {{- end }}
           volumeMounts:
+            {{- include "cube.internalAuthControlPlaneMount" . | nindent 12 }}
             - name: cube-egress-ca
               mountPath: /etc/cube/ca
               readOnly: true
@@ -104,6 +105,7 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
+        {{- include "cube.internalAuthControlPlaneVolume" . | nindent 8 }}
         - name: cube-egress-ca
           secret:
             secretName: {{ include "cube.egressCASecretName" . }}

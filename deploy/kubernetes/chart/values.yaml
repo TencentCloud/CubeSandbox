@@ -27,8 +27,9 @@ global:
 # value must contain at least one token, not just commas and whitespace.
 # With externalControlPlane and enforce, supply existingSecret or both
 # inline values matching the control plane. Prefer existingSecret for GitOps.
-# For staged rotation use "old,new", then "new,old", then "new". Restart
-# all consumers after each change; Secret updates alone do not refresh env.
+# Mode and tokens are hot-reloaded (30s cache) from mounted ConfigMap/Secret
+# files across all components (no Pod rebuild on mode toggle or rotation).
+# Still use staged rotation ("old,new" -> "new,old" -> "new") for kubelet sync.
 # Escape commas on the CLI: --set-string 'internalAuth.nodeToken=old\,new'
 # Defaults to "warn" for smooth v0.9.0 rolling upgrades; set to "enforce"
 # for new deployments and once all control-plane/compute nodes are upgraded.

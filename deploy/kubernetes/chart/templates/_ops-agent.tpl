@@ -19,7 +19,7 @@
             - name: OPS_AGENT_DYNAMICCONF_PATH
               value: /usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml
             {{- include "cube.internalAuthModeEnv" . | nindent 12 }}
-            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_NODE_TOKEN" "key" "cube-node-token") | nindent 12 }}
+            {{- include "cube.internalAuthTokenFileEnv" (dict "env" "CUBE_NODE_TOKEN" "key" "cube-node-token") | nindent 12 }}
             {{- with .Values.opsAgent.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -28,6 +28,7 @@
               containerPort: {{ .Values.opsAgent.port }}
               protocol: TCP
           volumeMounts:
+            {{- include "cube.internalAuthVolumeMounts" . | nindent 12 }}
             - name: toolbox
               mountPath: /usr/local/services/cubetoolbox
             - name: data-log

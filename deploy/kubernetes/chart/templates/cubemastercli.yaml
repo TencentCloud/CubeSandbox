@@ -61,7 +61,7 @@ spec:
             - name: CUBEOPSCLI_PORT
               value: {{ include "cube.cubeopscliOpsPort" . | quote }}
             {{- end }}
-            {{- include "cube.internalAuthEnvRef" (dict "context" . "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
+            {{- include "cube.internalAuthTokenFileEnv" (dict "env" "CUBE_CONTROL_PLANE_TOKEN" "key" "cube-control-plane-token") | nindent 12 }}
             {{- with (dig "env" list $cubemastercli) }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -86,8 +86,12 @@ spec:
             periodSeconds: {{ dig "probes" "liveness" "periodSeconds" 20 $cubemastercli }}
             failureThreshold: {{ dig "probes" "liveness" "failureThreshold" 6 $cubemastercli }}
           {{- end }}
+          volumeMounts:
+            {{- include "cube.internalAuthControlPlaneMount" . | nindent 12 }}
           {{- with (dig "resources" dict $cubemastercli) }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+      volumes:
+        {{- include "cube.internalAuthControlPlaneVolume" . | nindent 8 }}
 {{- end }}
