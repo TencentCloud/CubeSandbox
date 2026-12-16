@@ -12,7 +12,7 @@ CubeProxy stores the metrics in an in-memory Nginx shared dictionary. A CubeProx
 
 ## Enabling and disabling metrics
 
-Request metrics are **opt-in and disabled by default**. To turn the feature on, set the `CUBE_PROXY_METRICS_ENABLE` environment variable to a truthy value (`1`, `on`, `true`, or `yes`):
+In standalone CubeProxy, request metrics are controlled by the `CUBE_PROXY_METRICS_ENABLE` environment variable (`1`, `on`, `true`, or `yes` enables them; leaving it unset disables them):
 
 ```text
 CUBE_PROXY_METRICS_ENABLE=1
@@ -22,11 +22,11 @@ Any other value, an empty value, or leaving the variable unset keeps metrics dis
 
 ### Deployment
 
-Each deployment path exposes the toggle as a configuration knob (all default to off):
+Each deployment path exposes the toggle as a configuration knob:
 
-- **one-click (docker compose):** set `CUBE_PROXY_METRICS_ENABLE=1` (and optionally `CUBE_PROXY_METRICS_LISTEN`) in your `.env` before running the installer.
-- **Helm chart:** set `cubeProxy.metrics.enabled=true` (and optionally `cubeProxy.metrics.listen`) in your values.
-- **Terraform (TKE):** set `cube_proxy_metrics_enabled = true` (and optionally `cube_proxy_metrics_listen`) in your tfvars.
+- **one-click (docker compose):** defaults to enabled (`CUBE_PROXY_METRICS_ENABLE=1`) on `127.0.0.1:18082` in `.env` (set `CUBE_PROXY_METRICS_ENABLE=0` to disable, or override `CUBE_PROXY_METRICS_LISTEN`).
+- **Helm chart:** defaults to enabled (`cubeProxy.metrics.enabled=true`) on `0.0.0.0:18082` so `component-otelcol` can scrape the Pod IP (set `cubeProxy.metrics.enabled=false` to disable, and restrict `:18082` via NetworkPolicy / security group).
+- **Terraform (TKE):** defaults to off (`cube_proxy_metrics_enabled = false`); set `cube_proxy_metrics_enabled = true` (and optionally `cube_proxy_metrics_listen`) in your tfvars to enable.
 
 ## Metrics listener
 

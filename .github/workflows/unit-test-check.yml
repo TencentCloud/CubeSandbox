@@ -372,7 +372,7 @@ jobs:
           echo "image=${image}" >> "${GITHUB_OUTPUT}"
 
       - name: Install Lua interpreter
-        if: matrix.component == 'CubeProxy' || matrix.component == 'CubeEgress'
+        if: matrix.component == 'CubeProxy' || matrix.component == 'cubeegress'
         run: sudo apt-get update && sudo apt-get install -y luajit
 
       - name: Run ${{ matrix.display_name }} unit tests

@@ -11,14 +11,35 @@ obs_logs_enabled() {
     "")
       [[ -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || \
          -n "${CUBE_LOGS_ES_ENDPOINT:-}" || \
-         -n "${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}" || \
-         -n "${CUBE_GRAFANA_LOKI_URL:-}" || \
-         -n "${CUBE_GRAFANA_ES_URL:-}" ]]
+         -n "${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}" ]]
       ;;
     *)
       die "CUBE_LOGS_ENABLED must be 0 or 1 (got: '${CUBE_LOGS_ENABLED}')"
       ;;
   esac
+}
+
+obs_is_private_ipv4() {
+  local ip="${1:-}" o1 o2 o3 o4
+  [[ "${ip}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  o1="${BASH_REMATCH[1]}"
+  o2="${BASH_REMATCH[2]}"
+  o3="${BASH_REMATCH[3]}"
+  o4="${BASH_REMATCH[4]}"
+  (( 10#${o1} <= 255 && 10#${o2} <= 255 && 10#${o3} <= 255 && 10#${o4} <= 255 )) || return 1
+  if (( 10#${o1} == 10 )); then
+    return 0
+  fi
+  if (( 10#${o1} == 172 && 10#${o2} >= 16 && 10#${o2} <= 31 )); then
+    return 0
+  fi
+  if (( 10#${o1} == 192 && 10#${o2} == 168 )); then
+    return 0
+  fi
+  if (( 10#${o1} == 100 && 10#${o2} >= 64 && 10#${o2} <= 127 )); then
+    return 0
+  fi
+  return 1
 }
 
 obs_prometheus_listen_address() {
@@ -30,7 +51,7 @@ obs_prometheus_listen_address() {
     printf '%s' "${CUBE_PROMETHEUS_LISTEN_ADDR}"
     return
   fi
-  if [[ "${ONE_CLICK_OBSERVABILITY_ROLE:-}" == "backend" && -n "${CUBE_SANDBOX_NODE_IP:-}" ]]; then
+  if obs_is_private_ipv4 "${CUBE_SANDBOX_NODE_IP:-}"; then
     printf '%s:9092' "${CUBE_SANDBOX_NODE_IP}"
     return
   fi

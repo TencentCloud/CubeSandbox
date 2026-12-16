@@ -14,7 +14,8 @@ import (
 )
 
 func TestMetricsEndpointExposesCubeOpsSeries(t *testing.T) {
-	refreshNodeStatus(func(context.Context) (int, int, int, bool) {
+	ensureRegistered()
+	refreshNodeStatus(context.Background(), func(context.Context) (int, int, int, bool) {
 		return 3, 1, 2, true
 	})
 	t.Cleanup(func() {
@@ -43,5 +44,15 @@ func TestMetricsEndpointExposesCubeOpsSeries(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("missing %q in /metrics output", want)
 		}
+	}
+
+	// Failed refresh must clear stale node counts rather than exporting outdated values.
+	refreshNodeStatus(context.Background(), func(context.Context) (int, int, int, bool) {
+		return 0, 0, 0, false
+	})
+	rec = httptest.NewRecorder()
+	promhttp.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if strings.Contains(rec.Body.String(), "cube_ops_nodes_total") {
+		t.Errorf("expected stale cube_ops_nodes_total series to be omitted after failed refresh")
 	}
 }

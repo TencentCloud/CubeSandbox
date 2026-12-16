@@ -530,6 +530,9 @@ fn run() -> Result<i32, String> {
     let metrics_server = if common.collect_metrics(runtime.debug) {
         if let Some(addr) = common.metrics_listen {
             if common.multi_instance && !common.metrics_listen_explicit {
+                observe::info(format_args!(
+                    "metrics HTTP listen skipped in multi-instance mode (set metrics-listen explicitly to enable)"
+                ));
                 None
             } else {
                 match observe::MetricsServer::start(addr) {

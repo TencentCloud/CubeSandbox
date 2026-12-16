@@ -316,9 +316,10 @@ installs, pass it through `sudo env` as shown above. Enabling
 and network metrics, Cubelet `/v1/metrics`, host metrics, component `/metrics`
 for CubeMaster `:8089`, CubeTemplateCenter `:8090`, CubeAPI `:13000`, CubeOps
 `:3010`, CubeProxy `:18082`, CubeEgress `:9091`, and Cubestor `:19092` when
-enabled, Prometheus, and Grafana); for multi-node deployments, set
-`CUBE_PROMETHEUS_LISTEN_ADDRESS=<control-plane-ip>:9092` on the control node so
-compute nodes can push metrics to Prometheus.
+enabled, Prometheus, and Grafana); Prometheus defaults to
+`<CUBE_SANDBOX_NODE_IP>:9092` when the node IP is private IPv4 (so compute nodes
+can push metrics over the private network without extra config) and falls back
+to `127.0.0.1:9092` otherwise (override with `CUBE_PROMETHEUS_LISTEN_ADDRESS`).
 
 Log collection and the bundled log backend remain opt-in (`CUBE_LOGS_ENABLED=1`
 to enable sandbox `stdout`/`stderr` logs and Loki/ES; add

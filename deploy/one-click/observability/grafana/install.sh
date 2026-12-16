@@ -31,7 +31,7 @@ GRAFANA_GROUP="cube-grafana"
 INSTALL_DIR="/usr/local/services/cube-grafana"
 CONFIG_DIR="/etc/cube-sandbox/grafana"
 PROVISIONING_DIR="${CONFIG_DIR}/provisioning"
-ADMIN_PASSWORD_FILE="${CONFIG_DIR}/admin_password"
+ADMIN_PASSWORD_FILE="${CUBE_GRAFANA_ADMIN_PASSWORD_FILE:-${CONFIG_DIR}/admin_password}"
 STATE_DIR="/var/lib/cube-sandbox/grafana"
 PROVISIONED_DASHBOARDS_DIR="${STATE_DIR}/dashboards"
 LOG_DIR="/var/log/cube-sandbox/grafana"
@@ -164,6 +164,9 @@ prometheus_url() {
 }
 
 logs_enabled() {
+  if [[ -z "${CUBE_LOGS_ENABLED:-}" && ( -n "${CUBE_GRAFANA_LOKI_URL:-}" || -n "${CUBE_GRAFANA_ES_URL:-}" ) ]]; then
+    return 0
+  fi
   obs_logs_enabled
 }
 
@@ -306,20 +309,23 @@ append_http_header_values_yaml() {
 }
 
 require_config() {
+  local require_admin_password="${1:-1}"
   local address port
   address="$(listen_address)"
   require_single_line "CUBE_GRAFANA_LISTEN_ADDRESS" "${address}"
   require_single_line "CUBE_GRAFANA_ADMIN_USER" "${CUBE_GRAFANA_ADMIN_USER:-admin}"
-  require_single_line "CUBE_GRAFANA_ADMIN_PASSWORD" "${CUBE_GRAFANA_ADMIN_PASSWORD:-}"
   [[ "${CUBE_GRAFANA_ADMIN_USER:-admin}" =~ ^[A-Za-z0-9._@-]+$ ]] || \
     die "CUBE_GRAFANA_ADMIN_USER may contain only letters, digits, '.', '_', '@' and '-'"
-  [[ -n "${CUBE_GRAFANA_ADMIN_PASSWORD:-}" ]] || \
-    die "set CUBE_GRAFANA_ADMIN_PASSWORD to a random value of at least 16 characters before installing Grafana"
-  [[ "${CUBE_GRAFANA_ADMIN_PASSWORD}" != "admin" && ${#CUBE_GRAFANA_ADMIN_PASSWORD} -ge 16 ]] || \
-    die "CUBE_GRAFANA_ADMIN_PASSWORD must be a non-default value of at least 16 characters"
-  # Grafana's $__file{} expander trims surrounding whitespace.
-  [[ "${CUBE_GRAFANA_ADMIN_PASSWORD}" != [[:space:]]* && "${CUBE_GRAFANA_ADMIN_PASSWORD}" != *[[:space:]] ]] || \
-    die "CUBE_GRAFANA_ADMIN_PASSWORD must not start or end with whitespace"
+  if [[ "${require_admin_password}" == "1" ]]; then
+    require_single_line "CUBE_GRAFANA_ADMIN_PASSWORD" "${CUBE_GRAFANA_ADMIN_PASSWORD:-}"
+    [[ -n "${CUBE_GRAFANA_ADMIN_PASSWORD:-}" ]] || \
+      die "set CUBE_GRAFANA_ADMIN_PASSWORD to a random value of at least 16 characters before installing Grafana"
+    [[ "${CUBE_GRAFANA_ADMIN_PASSWORD}" != "admin" && ${#CUBE_GRAFANA_ADMIN_PASSWORD} -ge 16 ]] || \
+      die "CUBE_GRAFANA_ADMIN_PASSWORD must be a non-default value of at least 16 characters"
+    # Grafana's $__file{} expander trims surrounding whitespace.
+    [[ "${CUBE_GRAFANA_ADMIN_PASSWORD}" != [[:space:]]* && "${CUBE_GRAFANA_ADMIN_PASSWORD}" != *[[:space:]] ]] || \
+      die "CUBE_GRAFANA_ADMIN_PASSWORD must not start or end with whitespace"
+  fi
   [[ "${address}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+$ ]] || \
     die "CUBE_GRAFANA_LISTEN_ADDRESS must be an IPv4 address and port (e.g. 0.0.0.0:3001)"
   port="${address##*:}"
@@ -686,16 +692,26 @@ upsert_datasource_api() {
 }
 
 import_dashboards_api() {
-  if [[ -z "${GRAFANA_API_KEY:-}" && -z "${GRAFANA_PASSWORD_AUTH:-}" ]]; then
-    ensure_admin_password reuse "${ADMIN_PASSWORD_FILE}"
+  if [[ -z "${GRAFANA_API_KEY:-}" && -z "${GRAFANA_PASSWORD_AUTH:-}" && -z "${CUBE_GRAFANA_ADMIN_PASSWORD:-}" ]]; then
+    if [[ -r "${ADMIN_PASSWORD_FILE}" ]]; then
+      local existing
+      existing="$(cat "${ADMIN_PASSWORD_FILE}")"
+      if [[ ${#existing} -ge 16 ]]; then
+        CUBE_GRAFANA_ADMIN_PASSWORD="${existing}"
+        export CUBE_GRAFANA_ADMIN_PASSWORD
+        log "reusing existing Grafana admin password from ${ADMIN_PASSWORD_FILE}"
+      fi
+    fi
+    [[ -n "${CUBE_GRAFANA_ADMIN_PASSWORD:-}" ]] || \
+      die "set GRAFANA_API_KEY, GRAFANA_PASSWORD_AUTH, or CUBE_GRAFANA_ADMIN_PASSWORD (or ensure ${ADMIN_PASSWORD_FILE} is readable) before importing dashboards"
   fi
-  require_config
+  require_config 0
 
   local target_url="${GRAFANA_URL:-$(health_url)}"
   target_url="${target_url%/}"
   require_http_url "Grafana API URL" "${target_url}"
   local auth_user="${GRAFANA_USER_AUTH:-${CUBE_GRAFANA_ADMIN_USER:-admin}}"
-  local auth_pass="${GRAFANA_PASSWORD_AUTH:-${CUBE_GRAFANA_ADMIN_PASSWORD}}"
+  local auth_pass="${GRAFANA_PASSWORD_AUTH:-${CUBE_GRAFANA_ADMIN_PASSWORD:-}}"
   require_single_line "Grafana API username" "${auth_user}"
   require_single_line "Grafana API password" "${auth_pass}"
   local -a auth_args=()

@@ -43,9 +43,13 @@ and the bundled log backend remain opt-in: add
 `--set observability.logs.enabled=true` to also deploy Loki (default) or set
 `observability.logs.backend=elasticsearch` to use Elasticsearch instead.
 **Upgrading from earlier releases:** `observability.logs.enabled` now defaults
-to `false`; pass `--set observability.logs.enabled=true` to keep existing log
-collection and bundled Loki/Elasticsearch active (their PVCs carry
-`helm.sh/resource-policy: keep` to prevent accidental deletion).
+to `false`; existing releases that use bundled Loki/Elasticsearch or log
+collection must pass `--set observability.logs.enabled=true` when upgrading.
+Leaving it at `false` removes the Loki/Elasticsearch Deployment and Collector
+log pipelines, and PVCs created by earlier chart versions do not yet carry
+`helm.sh/resource-policy: keep` (only newly rendered PVCs do), so annotate
+existing PVCs or upgrade once with `observability.logs.enabled=true` before
+turning logs off.
 
 The compute-node Collector reads Cubelet sandbox CPU/memory/count metrics,
 Cubelet `/v1/metrics`, host metrics (`hostmetrics`), OTel Collector self-metrics,

@@ -250,10 +250,9 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
     let app = routes::build_router(state);
 
     // ── Bind ──────────────────────────────────────────────────────────────
-    let metrics_bind_explicit = std::env::var_os("CUBE_API_METRICS_BIND").is_some()
-        || cfg.metrics_bind.trim() != "127.0.0.1:13000";
+    metrics::init();
     let metrics_handle =
-        match metrics::bind_metrics_listener(&cfg.metrics_bind, metrics_bind_explicit).await? {
+        match metrics::bind_metrics_listener(&cfg.metrics_bind, cfg.metrics_bind_explicit).await? {
             Some(metrics_listener) => {
                 tracing::info!("cube-api metrics listening on {}", cfg.metrics_bind.trim());
                 Some(tokio::spawn(async move {

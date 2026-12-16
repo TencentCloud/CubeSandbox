@@ -6,8 +6,10 @@ threads = 16
 readonly = false
 pidfile = /run/cubestord.pid
 log-level = info
-# Count iops, throughput, latency, and error counters. Off by default. --debug still enables it.
-metrics = false
+# Count iops, throughput, latency, and error counters. Enabled by default.
+metrics = true
+# Prometheus /metrics HTTP listener (default 127.0.0.1:19092; set to "off" to disable).
+# metrics-listen = 127.0.0.1:19092
 # A second cubestord refuses to start while one without this option is running.
 # Either mode records its pid, so a later start can drop bindings whose process has exited.
 # multi-instance = false

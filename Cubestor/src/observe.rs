@@ -993,7 +993,10 @@ impl MetricsServer {
                             std::thread::sleep(Duration::from_millis(50));
                             continue;
                         }
-                        Err(_) => continue,
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
                     };
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));

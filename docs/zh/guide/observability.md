@@ -118,7 +118,7 @@ flowchart LR
 | Collector → 同节点组件 | `8089`、`8090`、`13000`、`3010`、`18082` | 控制面组件指标：CubeMaster、CubeTemplateCenter、CubeAPI、CubeOps 以及开启指标时的 CubeProxy（one-click：控制节点上访问 `127.0.0.1`；Helm：`component-otelcol` 访问 Pod IP） |
 
 ::: warning 安全提醒
-内置部署的 Prometheus、Loki 和 Elasticsearch **默认不自带服务端鉴权**。one-click 下 Prometheus 默认仅监听 `127.0.0.1:9092`（单机安全，且已禁用 `--web.enable-lifecycle`）；多节点部署需在控制面节点设置 `CUBE_PROMETHEUS_LISTEN_ADDRESS=<控制面内网IP>:9092`（本机 Grafana 与 OTel Collector 自动跟随），在防火墙/安全组中仅对计算节点内网放通 `9092`、`3100`、`9200`，并可选通过 `CUBE_PROMETHEUS_WEB_CONFIG_FILE` + `CUBE_METRICS_AUTHORIZATION` 启用 Prometheus Basic Auth。**切勿直接暴露到公网**；如需公网或跨网段访问，请前置认证网关/反向代理，或直接对接带鉴权的外部托管平台。
+内置部署的 Prometheus、Loki 和 Elasticsearch **默认不自带服务端鉴权**。one-click 下 Prometheus 已禁用 `--web.enable-lifecycle`，当控制面 `CUBE_SANDBOX_NODE_IP` 为私网 IPv4 时默认监听 `<CUBE_SANDBOX_NODE_IP>:9092`（未设置或为公网 IP 时自动回退 `127.0.0.1:9092`，可通过 `CUBE_PROMETHEUS_LISTEN_ADDRESS` 显式覆盖，本机 Grafana 与 OTel Collector 自动跟随）。请在防火墙/安全组中仅对计算节点内网放通 `9092`、`3100`、`9200`，并可选通过 `CUBE_PROMETHEUS_WEB_CONFIG_FILE` + `CUBE_METRICS_AUTHORIZATION` 启用 Prometheus Basic Auth。**切勿直接暴露到公网**；如需公网或跨网段访问，请前置认证网关/反向代理，或直接对接带鉴权的外部托管平台。
 :::
 
 ### 安装前自检（已有 Cubelet 节点）
@@ -269,7 +269,7 @@ helm upgrade --install cube ./deploy/kubernetes/chart \
 ```
 
 ::: warning 从旧版本升级
-`observability.logs.enabled` 现已默认关闭（`false`）。已有 Helm Release 若依赖内置 Loki/Elasticsearch 或日志采集，升级时必须显式传入 `--set observability.logs.enabled=true`（Loki/ES 的 PVC 已加 `helm.sh/resource-policy: keep` 防止数据卷误删，但若保持 `false`，StatefulSet 与 Collector 日志管道将被移除）。
+`observability.logs.enabled` 现已默认关闭（`false`）。已有 Helm Release 若依赖内置 Loki/Elasticsearch 或日志采集，升级时必须显式传入 `--set observability.logs.enabled=true`：若保持 `false`，Loki/ES 的 Deployment 与 Collector 日志管道将被移除，且旧版 Chart 创建的 PVC 尚未带有 `helm.sh/resource-policy: keep` 注解（仅新版渲染的 PVC 会携带该注解），可能导致旧 PVC 被删除。如需关闭日志，请先带 `logs.enabled=true` 升级一次或手动给存量 PVC 打上 `keep` 注解后再关闭。
 :::
 
 - **获取 Grafana 密码**：Chart 默认生成 release 级随机密码 Secret 并在升级时复用，通过以下命令读取（生产环境建议提前创建 Secret 并配置 `observability.backend.grafana.existingSecret`）：
@@ -399,7 +399,7 @@ observability:
 
 ```bash
 # 1. 全栈节点（后端 + 本机 Collector）；如节点不运行沙箱，将末尾 all 改为 backend。
-#    多节点部署时需额外设置 CUBE_PROMETHEUS_LISTEN_ADDRESS=<控制面内网IP>:9092。
+#    Prometheus 会在 CUBE_SANDBOX_NODE_IP 为私网 IPv4 时自动监听 <节点IP>:9092（未设置或公网时回退 127.0.0.1:9092），按需可用 CUBE_PROMETHEUS_LISTEN_ADDRESS 覆盖。
 sudo env \
   CUBE_OBSERVABILITY_CLUSTER_ID=cube-prod \
   CUBE_LOGS_ENABLED=1 \
@@ -541,7 +541,7 @@ one-click 用户可直接在 `deploy/one-click/env.example` 的 `Observability` 
 | --- | --- | --- | --- |
 | **基础开关** | `ONE_CLICK_ENABLE_OBSERVABILITY` | `0` | 可观测性总开关（设为 `1` 开启后默认启用指标；日志仍按需开启） |
 | | `CUBE_LOGS_ENABLED` | `0` | 按需开启日志采集与内置日志后端（设为 `1` 开启） |
-| | `CUBE_PROMETHEUS_LISTEN_ADDRESS` | `127.0.0.1:9092` | Prometheus 监听地址（单机默认仅监听回环；多节点部署需在控制面显式设为 `<控制面内网IP>:9092`，本机 Grafana 与 OTel Collector 会自动跟随，同时通过安全组仅放行计算节点或配合 `CUBE_PROMETHEUS_WEB_CONFIG_FILE` + `CUBE_METRICS_AUTHORIZATION` 启用 Basic Auth） |
+| | `CUBE_PROMETHEUS_LISTEN_ADDRESS` | `<私网节点IP>:9092`（否则 `127.0.0.1:9092`） | Prometheus 监听地址（控制面 `CUBE_SANDBOX_NODE_IP` 为私网 IPv4 时默认监听 `<节点IP>:9092` 以便多节点内网推送，未设置或为公网 IP 时自动回退 `127.0.0.1:9092`；本机 Grafana 与 OTel Collector 自动跟随，请通过安全组仅放行计算节点或配合 `CUBE_PROMETHEUS_WEB_CONFIG_FILE` + `CUBE_METRICS_AUTHORIZATION` 启用 Basic Auth） |
 | | `ONE_CLICK_OBSERVABILITY_ROLE` | `auto` | 角色覆盖：`auto` / `all` / `backend` / `cvm` |
 | | `CUBE_OBSERVABILITY_CLUSTER_ID` | `cubesandbox` | 写入指标与日志的集群标签 |
 | | `CUBE_SANDBOX_NODE_IP` | 自动探测 | 节点标签及第一台节点地址 |

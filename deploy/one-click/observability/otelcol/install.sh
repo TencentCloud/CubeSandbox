@@ -272,7 +272,8 @@ check_cubelet_metrics() {
   http_code="$(curl -sS --max-time 5 -o "${body}" -w '%{http_code}' "${CUBELET_METRICS_URL}" || true)"
   if [[ "${http_code}" != "200" ]]; then
     rm -f "${body}"
-    if [[ "${ONE_CLICK_DEPLOY_ROLE:-control}" != "compute" ]] && is_toggle_enabled "${CUBE_METRICS_COMPONENTS_ENABLED:-1}" && [[ -n "$(component_metrics_targets)" ]]; then
+    local role="${ONE_CLICK_DEPLOY_ROLE:-control}"
+    if [[ "${role,,}" != "compute" ]] && is_toggle_enabled "${CUBE_METRICS_COMPONENTS_ENABLED:-1}" && [[ -n "$(component_metrics_targets)" ]]; then
       log "WARNING: Cubelet metrics endpoint ${CUBELET_METRICS_URL} returned ${http_code:-curl-failed}; continuing with control-plane component metrics"
       return 0
     fi

@@ -39,40 +39,42 @@ var (
 	registerOnce sync.Once
 )
 
-func refreshNodeStatus(fn NodeStatusProvider) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	healthy, isolated, unhealthy, ok := fn(ctx)
-	if !ok {
-		return
-	}
-	nodeMu.Lock()
-	nodeSnapshot = nodeStatusSnapshot{
-		healthy:   healthy,
-		isolated:  isolated,
-		unhealthy: unhealthy,
-		ok:        true,
-	}
-	nodeMu.Unlock()
+func ensureRegistered() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(nodeStatusCollector{})
 	})
 }
 
+func refreshNodeStatus(parent context.Context, fn NodeStatusProvider) {
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	healthy, isolated, unhealthy, ok := fn(ctx)
+	nodeMu.Lock()
+	if !ok {
+		nodeSnapshot = nodeStatusSnapshot{}
+	} else {
+		nodeSnapshot = nodeStatusSnapshot{
+			healthy:   healthy,
+			isolated:  isolated,
+			unhealthy: unhealthy,
+			ok:        true,
+		}
+	}
+	nodeMu.Unlock()
+}
+
 // StartNodeStatusPoller periodically refreshes managed node counts in the
 // background so Prometheus scrapes never trigger full DB/Redis scans inline.
 func StartNodeStatusPoller(ctx context.Context, interval time.Duration, fn NodeStatusProvider) {
-	registerOnce.Do(func() {
-		prometheus.MustRegister(nodeStatusCollector{})
-	})
+	ensureRegistered()
 	if fn == nil {
-		nodeMu.Lock()
-		nodeSnapshot = nodeStatusSnapshot{}
-		nodeMu.Unlock()
 		return
 	}
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
 	go func() {
-		refreshNodeStatus(fn)
+		refreshNodeStatus(ctx, fn)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -80,7 +82,7 @@ func StartNodeStatusPoller(ctx context.Context, interval time.Duration, fn NodeS
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				refreshNodeStatus(fn)
+				refreshNodeStatus(ctx, fn)
 			}
 		}
 	}()

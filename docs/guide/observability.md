@@ -118,7 +118,7 @@ Only **one** log backend is enabled per deployment (logs are not dual-written):
 | Collector → components on the same node | `8089`, `8090`, `13000`, `3010`, `18082` | Control-plane component metrics: CubeMaster, CubeTemplateCenter, CubeAPI, CubeOps, and CubeProxy when enabled (one-click: `127.0.0.1` on control nodes; Helm: `component-otelcol` to the Pod IP) |
 
 ::: warning Security Notice
-Bundled Prometheus, Loki, and Elasticsearch **do not enable server-side authentication** by default. In one-click, Prometheus listens on `127.0.0.1:9092` by default (safe for single-node installs; `--web.enable-lifecycle` is disabled); for multi-node deployments, set `CUBE_PROMETHEUS_LISTEN_ADDRESS=<control-plane-ip>:9092` on the control node (local Grafana and OTel Collector follow it automatically), restrict `9092`, `3100`, and `9200` to private compute-node networks in your firewall or security group, and optionally enable Prometheus Basic Auth via `CUBE_PROMETHEUS_WEB_CONFIG_FILE` + `CUBE_METRICS_AUTHORIZATION`. **Never expose them directly to the public Internet**; for cross-network or public access, place an authentication proxy in front or use a managed backend.
+Bundled Prometheus, Loki, and Elasticsearch **do not enable server-side authentication** by default. In one-click, Prometheus disables `--web.enable-lifecycle` and binds `<CUBE_SANDBOX_NODE_IP>:9092` when the control node IP is private IPv4 (falling back to `127.0.0.1:9092` if unset or public; override with `CUBE_PROMETHEUS_LISTEN_ADDRESS`, and local Grafana and OTel Collector follow it automatically). Restrict `9092`, `3100`, and `9200` to private compute-node networks in your firewall or security group, and optionally enable Prometheus Basic Auth via `CUBE_PROMETHEUS_WEB_CONFIG_FILE` + `CUBE_METRICS_AUTHORIZATION`. **Never expose them directly to the public Internet**; for cross-network or public access, place an authentication proxy in front or use a managed backend.
 :::
 
 ### Preflight Check (Existing Cubelet Nodes)
@@ -269,7 +269,7 @@ helm upgrade --install cube ./deploy/kubernetes/chart \
 ```
 
 ::: warning Upgrading from earlier releases
-`observability.logs.enabled` now defaults to `false`. Existing Helm releases that rely on bundled Loki/Elasticsearch or log collection must pass `--set observability.logs.enabled=true` when upgrading (Loki/ES PVCs carry `helm.sh/resource-policy: keep` to prevent accidental volume deletion, but the StatefulSet and Collector log pipelines will be removed if `logs.enabled` is left at `false`).
+`observability.logs.enabled` now defaults to `false`. Existing Helm releases that rely on bundled Loki/Elasticsearch or log collection must pass `--set observability.logs.enabled=true` when upgrading: leaving it at `false` removes the Loki/ES Deployment and Collector log pipelines, and PVCs created by earlier chart versions do not yet carry `helm.sh/resource-policy: keep` (only PVCs rendered by this chart do), so upgrade with `logs.enabled=true` first or annotate existing PVCs before disabling logs.
 :::
 
 - **Retrieve the Grafana password:** the chart generates a release-scoped random Secret and reuses it across upgrades (in production, prefer `observability.backend.grafana.existingSecret`):
@@ -399,7 +399,7 @@ To install observability without touching CubeMaster or Cubelet services, invoke
 
 ```bash
 # 1. Full-stack node (backend + local Collector); use 'backend' instead of 'all' for a backend-only host.
-#    For multi-node installs, also set CUBE_PROMETHEUS_LISTEN_ADDRESS=<control-plane-ip>:9092.
+#    Prometheus binds private CUBE_SANDBOX_NODE_IP:9092 automatically (or 127.0.0.1:9092 if unset/public); override via CUBE_PROMETHEUS_LISTEN_ADDRESS if needed.
 sudo env \
   CUBE_OBSERVABILITY_CLUSTER_ID=cube-prod \
   CUBE_LOGS_ENABLED=1 \
@@ -542,7 +542,7 @@ one-click users can uncomment settings in the `Observability` section of `deploy
 | --- | --- | --- | --- |
 | **Core** | `ONE_CLICK_ENABLE_OBSERVABILITY` | `0` | Observability master switch (`1` enables metrics by default; logs remain opt-in) |
 | | `CUBE_LOGS_ENABLED` | `0` | Opt-in log collection and bundled log backend (`1` to enable) |
-| | `CUBE_PROMETHEUS_LISTEN_ADDRESS` | `127.0.0.1:9092` | Prometheus listen address (loopback by default for single-node security; for multi-node, set `<control-plane-ip>:9092` on the control node — local Grafana & OTel Collector follow it automatically — and restrict `:9092` via security group or `CUBE_PROMETHEUS_WEB_CONFIG_FILE` + `CUBE_METRICS_AUTHORIZATION`) |
+| | `CUBE_PROMETHEUS_LISTEN_ADDRESS` | `<private-node-ip>:9092` (else `127.0.0.1:9092`) | Prometheus listen address (binds private `CUBE_SANDBOX_NODE_IP:9092` by default so compute nodes can push over the VPC, or `127.0.0.1:9092` when unset/public; local Grafana & OTel Collector follow it automatically — restrict `:9092` via security group or `CUBE_PROMETHEUS_WEB_CONFIG_FILE` + `CUBE_METRICS_AUTHORIZATION`) |
 | | `ONE_CLICK_OBSERVABILITY_ROLE` | `auto` | Role override: `auto`, `all`, `backend`, or `cvm` |
 | | `CUBE_OBSERVABILITY_CLUSTER_ID` | `cubesandbox` | Cluster label written to metrics and logs |
 | | `CUBE_SANDBOX_NODE_IP` | auto-detected | Node label and first-node IP |

@@ -314,4 +314,71 @@ env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
 if grep -Fq 'otlp_http/logs' "${logs_off_out}" || grep -Fq 'filelog/' "${logs_off_out}"; then
   fail "CUBE_LOGS_ENABLED=0 must disable log pipelines even with persisted endpoints"
 fi
+
+# Prometheus default listen address binds private CUBE_SANDBOX_NODE_IP:9092
+# (so multi-node control installs work under role=auto) and falls back to
+# 127.0.0.1:9092 when CUBE_SANDBOX_NODE_IP is unset or a public IP.
+OBS_COMMON="${REPO_ROOT}/deploy/one-click/observability/common.sh"
+PROM_INSTALLER="${REPO_ROOT}/deploy/one-click/observability/prometheus/install.sh"
+assert_prom_listen() {
+  local expected="$1"
+  shift
+  local actual
+  actual="$(env -i PATH="${PATH}" "$@" bash -c 'source "$1"; obs_prometheus_listen_address' _ "${OBS_COMMON}")"
+  [[ "${actual}" == "${expected}" ]] || fail "expected prometheus listen ${expected}, got ${actual} (env: $*)"
+}
+assert_prom_listen "10.0.0.10:9092" ONE_CLICK_OBSERVABILITY_ROLE=auto CUBE_SANDBOX_NODE_IP=10.0.0.10
+assert_prom_listen "172.16.5.4:9092" CUBE_SANDBOX_NODE_IP=172.16.5.4
+assert_prom_listen "192.168.1.20:9092" CUBE_SANDBOX_NODE_IP=192.168.1.20
+assert_prom_listen "100.64.0.10:9092" CUBE_SANDBOX_NODE_IP=100.64.0.10
+assert_prom_listen "127.0.0.1:9092" CUBE_SANDBOX_NODE_IP=198.51.100.10
+assert_prom_listen "127.0.0.1:9092" CUBE_SANDBOX_NODE_IP=172.32.0.1
+assert_prom_listen "127.0.0.1:9092"
+assert_prom_listen "127.0.0.1:19092" CUBE_SANDBOX_NODE_IP=10.0.0.10 CUBE_PROMETHEUS_LISTEN_ADDRESS=127.0.0.1:19092
+
+prom_env_file="${TMP_DIR}/prom-public.env"
+cat > "${prom_env_file}" <<'EOF'
+CUBE_SANDBOX_NODE_IP=198.51.100.10
+EOF
+prom_render_log="${TMP_DIR}/prom-render.log"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE="${prom_env_file}" \
+  CUBE_PROMETHEUS_CONFIG_OUTPUT="${TMP_DIR}/prom.yml" \
+  bash "${PROM_INSTALLER}" render 2>"${prom_render_log}" || fail "prometheus render with public node IP failed"
+grep -Fq 'binding Prometheus to 127.0.0.1:9092' "${prom_render_log}" || \
+  fail "prometheus render must note loopback fallback for non-private CUBE_SANDBOX_NODE_IP"
+
+# Grafana datasource URLs alone must not flip obs_logs_enabled on (so
+# observability/install.sh does not deploy a log backend unexpectedly).
+if env -i PATH="${PATH}" CUBE_GRAFANA_LOKI_URL=http://loki:3100 \
+  bash -c 'source "$1"; obs_logs_enabled' _ "${OBS_COMMON}"; then
+  fail "CUBE_GRAFANA_LOKI_URL alone must not enable obs_logs_enabled"
+fi
+
+# Grafana dashboards subcommand must fail clearly without auth rather than
+# generating an unsaved random password, and must accept GRAFANA_API_KEY
+# without requiring CUBE_GRAFANA_ADMIN_PASSWORD.
+GRAFANA_INSTALLER="${REPO_ROOT}/deploy/one-click/observability/grafana/install.sh"
+graf_dash_err="${TMP_DIR}/graf-dash.err"
+if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_ADMIN_PASSWORD_FILE="${TMP_DIR}/no-admin-password" \
+  bash "${GRAFANA_INSTALLER}" dashboards 2>"${graf_dash_err}"; then
+  fail "grafana dashboards must fail when no auth is provided"
+fi
+grep -Fq 'set GRAFANA_API_KEY, GRAFANA_PASSWORD_AUTH, or CUBE_GRAFANA_ADMIN_PASSWORD' "${graf_dash_err}" || \
+  fail "grafana dashboards missing clear auth error"
+if grep -Fq 'generated random Grafana admin password' "${graf_dash_err}"; then
+  fail "grafana dashboards must not generate an unsaved random password"
+fi
+
+graf_key_err="${TMP_DIR}/graf-key.err"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_ADMIN_PASSWORD_FILE="${TMP_DIR}/no-admin-password" \
+  GRAFANA_API_KEY="glsa_dummy_token_for_config_check" \
+  GRAFANA_URL="http://127.0.0.1:1" \
+  bash "${GRAFANA_INSTALLER}" dashboards 2>"${graf_key_err}" || true
+if grep -Fq 'CUBE_GRAFANA_ADMIN_PASSWORD' "${graf_key_err}"; then
+  fail "grafana dashboards with GRAFANA_API_KEY must not require CUBE_GRAFANA_ADMIN_PASSWORD"
+fi
+
 echo "OK component metrics follow deploy role and installed units, and component logs are opt-in"

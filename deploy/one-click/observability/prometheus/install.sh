@@ -59,10 +59,36 @@ require_safe_label() {
 
 load_one_click_env() {
   if [[ -f "${ONE_CLICK_ENV_FILE}" ]]; then
+    local -a caller_keys=() caller_values=()
+    local key
+    for key in \
+      CUBE_PROMETHEUS_LISTEN_ADDRESS \
+      CUBE_PROMETHEUS_LISTEN_ADDR \
+      CUBE_PROMETHEUS_RETENTION_TIME \
+      CUBE_PROMETHEUS_RETENTION_SIZE \
+      CUBE_PROMETHEUS_WEB_CONFIG_FILE \
+      CUBE_PROMETHEUS_HEALTH_AUTHORIZATION \
+      CUBE_SANDBOX_NODE_IP \
+      ONE_CLICK_DEPLOY_ROLE \
+      ONE_CLICK_OBSERVABILITY_ROLE \
+      CUBE_API_METRICS_BIND \
+      CUBE_OPS_BIND \
+      CUBE_PROXY_METRICS_ENABLE \
+      CUBE_PROXY_METRICS_LISTEN; do
+      if [[ -n "${!key+x}" ]]; then
+        caller_keys+=("${key}")
+        caller_values+=("${!key}")
+      fi
+    done
     # shellcheck disable=SC1090
     set -a
     source "${ONE_CLICK_ENV_FILE}"
     set +a
+    local i
+    for ((i = 0; i < ${#caller_keys[@]}; i++)); do
+      printf -v "${caller_keys[$i]}" '%s' "${caller_values[$i]}"
+      export "${caller_keys[$i]}"
+    done
     log "loaded ${ONE_CLICK_ENV_FILE}"
   fi
 }
@@ -119,6 +145,8 @@ require_config() {
   [[ "${port}" != "9090" ]] || die "port 9090 is reserved by cube-proxy; use port 9092"
   if [[ "${host}" == "0.0.0.0" ]]; then
     log "WARNING: Prometheus will listen on all interfaces; restrict access with a firewall and web authentication"
+  elif [[ -z "${CUBE_PROMETHEUS_LISTEN_ADDRESS:-}" && -z "${CUBE_PROMETHEUS_LISTEN_ADDR:-}" && -n "${CUBE_SANDBOX_NODE_IP:-}" ]] && ! obs_is_private_ipv4 "${CUBE_SANDBOX_NODE_IP}"; then
+    log "CUBE_SANDBOX_NODE_IP (${CUBE_SANDBOX_NODE_IP}) is not a private IPv4 address; binding Prometheus to 127.0.0.1:9092 (set CUBE_PROMETHEUS_LISTEN_ADDRESS explicitly for multi-node)"
   fi
 
   retention_time="${CUBE_PROMETHEUS_RETENTION_TIME:-15d}"
@@ -274,6 +302,7 @@ check_port_available() {
 
 install_service() {
   require_root
+  load_one_click_env
   require_config
   install_binaries
   ensure_user
@@ -320,6 +349,7 @@ install_service() {
 }
 
 render_config() {
+  load_one_click_env
   require_config
   local output="${CUBE_PROMETHEUS_CONFIG_OUTPUT:-${CUBE_PROMETHEUS_CONFIG:-${PWD}/cubesandbox-prometheus.yml}}"
   write_prometheus_config "${output}.tmp"

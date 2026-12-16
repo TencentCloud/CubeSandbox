@@ -29,11 +29,11 @@ local function status_class(status)
     return "other"
 end
 
-function _M.record_request(scheme, status)
+function _M.record_request(scheme, status, upstream_status)
     local sc = status_class(status)
     local sch = (scheme == "https") and "https" or "http"
     incr("req|" .. sch .. "|" .. sc)
-    if sc == "5xx" then
+    if upstream_status ~= nil and tostring(upstream_status):match("5%d%d") then
         incr("upstream_errors")
     end
 end

@@ -55,6 +55,10 @@ struct Registry {
     upstream_errors: DashMap<&'static str, AtomicU64>,
 }
 
+pub fn init() {
+    let _ = registry();
+}
+
 fn registry() -> &'static Registry {
     static REG: OnceLock<Registry> = OnceLock::new();
     REG.get_or_init(|| Registry {
