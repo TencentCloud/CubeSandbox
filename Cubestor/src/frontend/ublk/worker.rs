@@ -42,7 +42,7 @@ use super::uapi::{
     UBLK_IO_OP_WRITE_ZEROES, UBLK_U_IO_COMMIT_AND_FETCH_REQ, UBLK_U_IO_FETCH_REQ,
 };
 use crate::core::{IoFlags, Session};
-use crate::io_util::lock_unpoison;
+use crate::io_util::{lock_unpoison, AlignedBuf};
 use crate::observe;
 use crate::ratelimit::{DeferGuard, ForceChargeGuard};
 
@@ -756,7 +756,7 @@ fn worker_main(handle: Arc<WorkerHandle>, ready_tx: SyncSender<io::Result<()>>) 
     let _ = ready_tx.send(Ok(()));
 
     let mut slots = SlotTable::new();
-    let mut io_buf = vec![0u8; DEFAULT_BUF_CAP];
+    let mut io_buf = AlignedBuf::new(DEFAULT_BUF_CAP);
     let mut cqes: Vec<(u64, i32)> = Vec::with_capacity(256);
     let mut due_tokens: Vec<u64> = Vec::with_capacity(64);
 
@@ -908,7 +908,7 @@ fn process_mailbox(
     ring: &mut IoUring,
     slots: &mut SlotTable,
     timer: &mut LocalTimer,
-    io_buf: &mut Vec<u8>,
+    io_buf: &mut AlignedBuf,
     due_tokens: &mut Vec<u64>,
 ) {
     loop {
@@ -996,7 +996,7 @@ fn handle_io_cqe(
     ring: &mut IoUring,
     slots: &mut SlotTable,
     timer: &mut LocalTimer,
-    io_buf: &mut Vec<u8>,
+    io_buf: &mut AlignedBuf,
     token: u64,
     cqe_res: i32,
 ) {
@@ -1077,7 +1077,7 @@ fn retry_deferred_token(
     ring: &mut IoUring,
     slots: &mut SlotTable,
     timer: &mut LocalTimer,
-    io_buf: &mut Vec<u8>,
+    io_buf: &mut AlignedBuf,
     token: u64,
     allow_defer: bool,
 ) {
@@ -1146,7 +1146,7 @@ fn execute_desc(
     q_id: u16,
     tag: u16,
     desc: UblkIoDesc,
-    io_buf: &mut Vec<u8>,
+    io_buf: &mut AlignedBuf,
     allow_defer: bool,
 ) -> ExecOutcome {
     let op = desc.op();

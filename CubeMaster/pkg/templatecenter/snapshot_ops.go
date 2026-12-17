@@ -764,19 +764,7 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 				Progress:     0,
 				RequestJSON:  payload,
 			}
-			return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-				current, err := lockSnapshotRecordTx(tx, snapshotID)
-				if err != nil {
-					return err
-				}
-				if err := validateSnapshotNewUse(current, time.Now()); err != nil {
-					return err
-				}
-				if err := rejectActiveSnapshotJobTx(tx, snapshotID); err != nil {
-					return err
-				}
-				return tx.Table(constants.TemplateImageJobTableName).Create(record).Error
-			})
+			return createSnapshotRollbackJob(ctx, snapshotID, record)
 		})
 	}); err != nil {
 		return nil, err
@@ -793,6 +781,29 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 		return resumeSnapshotRollbackJob(ctx, info, existingRequest, replica)
 	}
 	return executeSnapshotRollbackJob(ctx, info, sandboxID, snapshotID, nodeID, nodeIP, replica, newGen, desiredSize, backend)
+}
+
+func createSnapshotRollbackJob(ctx context.Context, snapshotID string, record *models.TemplateImageJob) error {
+	// InnoDB can choose this transaction as a deadlock victim when many
+	// independent rollbacks simultaneously scan the active-job indexes and
+	// insert their pending jobs. The server has rolled the transaction back
+	// before returning 1213, so retry the complete transaction rather than
+	// exposing a transient admission failure to the caller.
+	return retryTransientLockError(ctx, func() error {
+		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			current, err := lockSnapshotRecordTx(tx, snapshotID)
+			if err != nil {
+				return err
+			}
+			if err := validateSnapshotNewUse(current, time.Now()); err != nil {
+				return err
+			}
+			if err := rejectActiveSnapshotJobTx(tx, snapshotID); err != nil {
+				return err
+			}
+			return tx.Table(constants.TemplateImageJobTableName).Create(record).Error
+		})
+	})
 }
 
 func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, nodeID, nodeIP string, replica ReplicaStatus, newGen uint32, desiredSize uint64, backend string) (err error) {

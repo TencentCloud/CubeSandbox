@@ -40,7 +40,17 @@ type HotplugVirtioFsRequest struct {
 	// Absolute path inside the container where the share is mounted.
 	MountPath string `protobuf:"bytes,4,opt,name=mount_path,json=mountPath,proto3" json:"mount_path,omitempty"`
 	// Mount the share read-only in the guest and in the container.
-	ReadOnly      bool `protobuf:"varint,5,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
+	ReadOnly bool `protobuf:"varint,5,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
+	// Enable virtiofs extended attributes (also enables killpriv_v2).
+	Xattr bool `protobuf:"varint,6,opt,name=xattr,proto3" json:"xattr,omitempty"`
+	// Worker thread pool size for the virtiofs request queue (0 = serial).
+	ThreadPoolSize uint32 `protobuf:"varint,7,opt,name=thread_pool_size,json=threadPoolSize,proto3" json:"thread_pool_size,omitempty"`
+	// Cache policy: "" or "auto" (default), "always", "none".
+	Cache string `protobuf:"bytes,8,opt,name=cache,proto3" json:"cache,omitempty"`
+	// Enable writeback caching (ignored when read_only or cache is none).
+	Writeback bool `protobuf:"varint,9,opt,name=writeback,proto3" json:"writeback,omitempty"`
+	// Disable FUSE READDIRPLUS.
+	NoReaddirplus bool `protobuf:"varint,10,opt,name=no_readdirplus,json=noReaddirplus,proto3" json:"no_readdirplus,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -110,6 +120,41 @@ func (x *HotplugVirtioFsRequest) GetReadOnly() bool {
 	return false
 }
 
+func (x *HotplugVirtioFsRequest) GetXattr() bool {
+	if x != nil {
+		return x.Xattr
+	}
+	return false
+}
+
+func (x *HotplugVirtioFsRequest) GetThreadPoolSize() uint32 {
+	if x != nil {
+		return x.ThreadPoolSize
+	}
+	return 0
+}
+
+func (x *HotplugVirtioFsRequest) GetCache() string {
+	if x != nil {
+		return x.Cache
+	}
+	return ""
+}
+
+func (x *HotplugVirtioFsRequest) GetWriteback() bool {
+	if x != nil {
+		return x.Writeback
+	}
+	return false
+}
+
+func (x *HotplugVirtioFsRequest) GetNoReaddirplus() bool {
+	if x != nil {
+		return x.NoReaddirplus
+	}
+	return false
+}
+
 type HotplugVirtioFsResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Guest path where the virtiofs is mounted before it is bound into
@@ -160,7 +205,7 @@ var File_shim_ext_proto protoreflect.FileDescriptor
 
 const file_shim_ext_proto_rawDesc = "" +
 	"\n" +
-	"\x0eshim_ext.proto\x12\x10cube.shim.ext.v1\"\xa8\x01\n" +
+	"\x0eshim_ext.proto\x12\x10cube.shim.ext.v1\"\xc3\x02\n" +
 	"\x16HotplugVirtioFsRequest\x12\x10\n" +
 	"\x03tag\x18\x01 \x01(\tR\x03tag\x12\x1d\n" +
 	"\n" +
@@ -168,7 +213,13 @@ const file_shim_ext_proto_rawDesc = "" +
 	"\fcontainer_id\x18\x03 \x01(\tR\vcontainerId\x12\x1d\n" +
 	"\n" +
 	"mount_path\x18\x04 \x01(\tR\tmountPath\x12\x1b\n" +
-	"\tread_only\x18\x05 \x01(\bR\breadOnly\"E\n" +
+	"\tread_only\x18\x05 \x01(\bR\breadOnly\x12\x14\n" +
+	"\x05xattr\x18\x06 \x01(\bR\x05xattr\x12(\n" +
+	"\x10thread_pool_size\x18\a \x01(\rR\x0ethreadPoolSize\x12\x14\n" +
+	"\x05cache\x18\b \x01(\tR\x05cache\x12\x1c\n" +
+	"\twriteback\x18\t \x01(\bR\twriteback\x12%\n" +
+	"\x0eno_readdirplus\x18\n" +
+	" \x01(\bR\rnoReaddirplus\"E\n" +
 	"\x17HotplugVirtioFsResponse\x12*\n" +
 	"\x11guest_mount_point\x18\x01 \x01(\tR\x0fguestMountPoint2x\n" +
 	"\x0eShimExtService\x12f\n" +

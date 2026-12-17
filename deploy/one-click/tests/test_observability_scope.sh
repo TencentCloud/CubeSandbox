@@ -54,14 +54,21 @@ fi
 echo "OK observability install paths are one-click/systemd and Helm only"
 
 grafana_output="${TMP_DIR}/grafana-config"
-if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${grafana_output}" \
   bash "${ONE_CLICK_DIR}/observability/grafana/install.sh" render \
-  >"${TMP_DIR}/grafana-default.out" 2>&1; then
-  fail "Grafana render must reject an unset admin password"
+  >"${TMP_DIR}/grafana-default.out" 2>&1 || \
+  fail "Grafana render must auto-generate an admin password when unset"
+[[ -s "${grafana_output}/admin_password" && $(wc -c < "${grafana_output}/admin_password") -ge 32 ]] || \
+  fail "auto-generated Grafana admin password must be at least 32 characters"
+if grep -Eq 'type: (loki|elasticsearch)' "${grafana_output}/provisioning/datasources/cubesandbox.yaml"; then
+  fail "logs datasource must be omitted by default when logs are disabled"
 fi
-grep -Fq 'set CUBE_GRAFANA_ADMIN_PASSWORD' "${TMP_DIR}/grafana-default.out" || \
-  fail "Grafana missing-password error was not clear"
+if [[ -e "${grafana_output}/dashboards/cubesandbox-logs.json" ]]; then
+  fail "logs dashboard must be omitted by default when logs are disabled"
+fi
+grep -Fq 'timeInterval: "15s"' "${grafana_output}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Prometheus datasource timeInterval must match 15s scrape cadence"
 
 if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   CUBE_GRAFANA_ADMIN_PASSWORD=short \
@@ -73,6 +80,7 @@ fi
 
 if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+  CUBE_LOGS_ENABLED=1 \
   CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${grafana_output}" \
   bash "${ONE_CLICK_DIR}/observability/grafana/install.sh" render \
   >"${TMP_DIR}/grafana-strong.out" 2>&1; then
@@ -80,13 +88,17 @@ if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
 else
   fail "Grafana render rejected a 16+ character password"
 fi
+grep -Fq 'type: loki' "${grafana_output}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Loki datasource must be provisioned when CUBE_LOGS_ENABLED=1"
+[[ -s "${grafana_output}/dashboards/cubesandbox-logs.json" ]] || \
+  fail "logs dashboard must be provisioned when CUBE_LOGS_ENABLED=1"
 if mode="$(stat -c '%a' "${grafana_output}/grafana.ini" 2>/dev/null)"; then
   :
 else
   mode="$(stat -f '%Lp' "${grafana_output}/grafana.ini")"
 fi
 [[ "${mode}" == "600" ]] || fail "rendered Grafana config mode is ${mode}, expected 600"
-echo "OK Grafana requires a long password and renders secret config privately"
+echo "OK Grafana auto-generates strong password, rejects weak ones, and makes logs opt-in"
 for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network; do
   [[ -s "${grafana_output}/dashboards/${dashboard}.json" ]] || fail "missing provisioned ${dashboard}"
 done
@@ -199,17 +211,33 @@ grep -Fq '"127.0.0.1:8089"' "${default_out}" || fail "installed CubeMaster is no
 if grep -Fq '"127.0.0.1:8090"' "${default_out}"; then
   fail "CubeTemplateCenter without a unit on this node must not be scraped"
 fi
-if grep -Fq '18082' "${default_out}"; then
-  fail "CubeProxy must not be scraped unless CUBE_PROXY_METRICS_ENABLE is set"
-fi
+grep -Fq '"127.0.0.1:18082"' "${default_out}" || \
+  fail "CubeProxy metrics must be scraped by default when its unit exists"
 if grep -Fq 'filelog/component_' "${default_out}"; then
   fail "component logs must be opt-in"
 fi
+render_components "${TMP_DIR}/proxy-off.yaml" CUBE_PROXY_METRICS_ENABLE=0 || fail "proxy-off render failed"
+if grep -Fq '18082' "${TMP_DIR}/proxy-off.yaml"; then
+  fail "CubeProxy must not be scraped when CUBE_PROXY_METRICS_ENABLE=0"
+fi
 render_components "${TMP_DIR}/components-on.yaml" \
-  CUBE_LOGS_COMPONENTS_ENABLED=1 CUBE_PROXY_METRICS_ENABLE=1 || fail "component logs render failed"
+  CUBE_LOGS_COMPONENTS_ENABLED=1 || fail "component logs render failed"
 grep -Fq '"127.0.0.1:18082"' "${TMP_DIR}/components-on.yaml" || fail "enabled CubeProxy metrics are not scraped"
-for dir in CubeMaster CubeTemplateCenter Cubelet CubeAPI CubeOps cube-proxy; do
-  grep -Fq "/data/log/${dir}/*.log" "${TMP_DIR}/components-on.yaml" || fail "component logs do not read /data/log/${dir}"
+for path in \
+  '/data/log/CubeMaster/*.log' \
+  '/data/log/CubeTemplateCenter/*.log' \
+  '/data/log/Cubelet/*.log' \
+  '/data/log/CubeAPI/*.log' \
+  '/data/log/CubeOps/*.log' \
+  '/data/log/cube-proxy/*.log' \
+  '/data/log/CubeShim/*.log' \
+  '/data/log/CubeVmm/*.log' \
+  '/data/log/cube-egress/access.jsonl' \
+  '/data/log/cubestor/*.log' \
+  '/data/log/cubecow/*.log' \
+  '/data/log/rcow/*.log' \
+  '/data/log/template/*/stdout'; do
+  grep -Fq "${path}" "${TMP_DIR}/components-on.yaml" || fail "component logs missing ${path}"
 done
 grep -Fq 'logs/components:' "${TMP_DIR}/components-on.yaml" || fail "component logs pipeline missing"
 render_components "${TMP_DIR}/components-on-compat.yaml" \
@@ -234,7 +262,22 @@ touch \
   "${full_units}/cube-sandbox-cube-proxy.service" \
   "${full_units}/cube-sandbox-cubelet.service" \
   "${full_units}/cube-sandbox-cube-api.service" \
-  "${full_units}/cube-sandbox-cubeops.service"
+  "${full_units}/cube-sandbox-cubeops.service" \
+  "${full_units}/cube-sandbox-cube-egress.service" \
+  "${full_units}/cube-sandbox-cubestor.service"
+control_full_out="${TMP_DIR}/components-control-full.yaml"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=control \
+  ONE_CLICK_ENABLE_CUBESTOR=1 \
+  CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+  CUBE_SYSTEMD_UNIT_DIR="${full_units}" \
+  CUBE_OTEL_CONFIG_OUTPUT="${control_full_out}" \
+  CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:9092/api/v1/otlp \
+  bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "control full component render failed"
+for target in '"127.0.0.1:8089"' '"127.0.0.1:8090"' '"127.0.0.1:13000"' '"127.0.0.1:3010"' '"127.0.0.1:18082"' '"127.0.0.1:9091"' '"127.0.0.1:19092"'; do
+  grep -Fq "${target}" "${control_full_out}" || fail "control full render missing ${target}"
+done
 compute_out="${TMP_DIR}/components-compute.yaml"
 env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
@@ -246,7 +289,99 @@ env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   CUBE_LOGS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:3100/otlp \
   CUBE_PROXY_METRICS_ENABLE=1 \
   bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "compute-node component render failed"
-if grep -Fq 'cubesandbox-components' "${compute_out}"; then
-  fail "compute node must not scrape control-plane component targets even when all unit files exist"
+for ctrl_port in ':8089' ':8090' ':13000' ':3010' ':18082' ':19092'; do
+  if grep -Fq "${ctrl_port}" "${compute_out}"; then
+    fail "compute node must not scrape ${ctrl_port} when control-only or cubestor disabled"
+  fi
+done
+grep -Fq '"127.0.0.1:9091"' "${compute_out}" || fail "compute node must scrape cube-egress loopback metrics"
+
+# Explicit CUBE_LOGS_ENABLED=0 must suppress log pipelines even when an external
+# endpoint is still present in .one-click.env.
+logs_off_env="${TMP_DIR}/logs-off.env"
+cat > "${logs_off_env}" <<'EOF'
+CUBE_LOGS_OTLP_HTTP_ENDPOINT=http://10.0.0.10:3100/otlp
+EOF
+logs_off_out="${TMP_DIR}/otel-logs-off.yaml"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE="${logs_off_env}" \
+  CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+  CUBE_SYSTEMD_UNIT_DIR="${TMP_DIR}/no-units" \
+  CUBE_OTEL_CONFIG_OUTPUT="${logs_off_out}" \
+  CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:9092/api/v1/otlp \
+  CUBE_LOGS_ENABLED=0 \
+  bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "logs-off render failed"
+if grep -Fq 'otlp_http/logs' "${logs_off_out}" || grep -Fq 'filelog/' "${logs_off_out}"; then
+  fail "CUBE_LOGS_ENABLED=0 must disable log pipelines even with persisted endpoints"
 fi
+
+# Prometheus default listen address binds private CUBE_SANDBOX_NODE_IP:9092
+# (so multi-node control installs work under role=auto) and falls back to
+# 127.0.0.1:9092 when CUBE_SANDBOX_NODE_IP is unset or a public IP.
+OBS_COMMON="${REPO_ROOT}/deploy/one-click/observability/common.sh"
+PROM_INSTALLER="${REPO_ROOT}/deploy/one-click/observability/prometheus/install.sh"
+assert_prom_listen() {
+  local expected="$1"
+  shift
+  local actual
+  actual="$(env -i PATH="${PATH}" "$@" bash -c 'source "$1"; obs_prometheus_listen_address' _ "${OBS_COMMON}")"
+  [[ "${actual}" == "${expected}" ]] || fail "expected prometheus listen ${expected}, got ${actual} (env: $*)"
+}
+assert_prom_listen "10.0.0.10:9092" ONE_CLICK_OBSERVABILITY_ROLE=auto CUBE_SANDBOX_NODE_IP=10.0.0.10
+assert_prom_listen "172.16.5.4:9092" CUBE_SANDBOX_NODE_IP=172.16.5.4
+assert_prom_listen "192.168.1.20:9092" CUBE_SANDBOX_NODE_IP=192.168.1.20
+assert_prom_listen "100.64.0.10:9092" CUBE_SANDBOX_NODE_IP=100.64.0.10
+assert_prom_listen "127.0.0.1:9092" CUBE_SANDBOX_NODE_IP=198.51.100.10
+assert_prom_listen "127.0.0.1:9092" CUBE_SANDBOX_NODE_IP=172.32.0.1
+assert_prom_listen "127.0.0.1:9092" CUBE_SANDBOX_NODE_IP=010.008.0.1
+assert_prom_listen "127.0.0.1:9092"
+assert_prom_listen "127.0.0.1:19092" CUBE_SANDBOX_NODE_IP=10.0.0.10 CUBE_PROMETHEUS_LISTEN_ADDRESS=127.0.0.1:19092
+
+prom_env_file="${TMP_DIR}/prom-public.env"
+cat > "${prom_env_file}" <<'EOF'
+CUBE_SANDBOX_NODE_IP=198.51.100.10
+CUBE_PROMETHEUS_CONFIG_OUTPUT=/tmp/should-not-win.yml
+EOF
+prom_render_log="${TMP_DIR}/prom-render.log"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE="${prom_env_file}" \
+  CUBE_PROMETHEUS_CONFIG_OUTPUT="${TMP_DIR}/prom.yml" \
+  bash "${PROM_INSTALLER}" render 2>"${prom_render_log}" || fail "prometheus render with public node IP failed"
+[[ -f "${TMP_DIR}/prom.yml" ]] || fail "caller CUBE_PROMETHEUS_CONFIG_OUTPUT must win over .one-click.env"
+grep -Fq 'binding Prometheus to 127.0.0.1:9092' "${prom_render_log}" || \
+  fail "prometheus render must note loopback fallback for non-private CUBE_SANDBOX_NODE_IP"
+
+# Grafana datasource URLs alone must not flip obs_logs_enabled on (so
+# observability/install.sh does not deploy a log backend unexpectedly).
+if env -i PATH="${PATH}" CUBE_GRAFANA_LOKI_URL=http://loki:3100 \
+  bash -c 'source "$1"; obs_logs_enabled' _ "${OBS_COMMON}"; then
+  fail "CUBE_GRAFANA_LOKI_URL alone must not enable obs_logs_enabled"
+fi
+
+# Grafana dashboards subcommand must fail clearly without auth rather than
+# generating an unsaved random password, and must accept GRAFANA_API_KEY
+# without requiring CUBE_GRAFANA_ADMIN_PASSWORD.
+GRAFANA_INSTALLER="${REPO_ROOT}/deploy/one-click/observability/grafana/install.sh"
+graf_dash_err="${TMP_DIR}/graf-dash.err"
+if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_CONFIG_DIR="${TMP_DIR}/no-grafana-dir" \
+  bash "${GRAFANA_INSTALLER}" dashboards 2>"${graf_dash_err}"; then
+  fail "grafana dashboards must fail when no auth is provided"
+fi
+grep -Fq 'set GRAFANA_API_KEY, GRAFANA_PASSWORD_AUTH, or CUBE_GRAFANA_ADMIN_PASSWORD' "${graf_dash_err}" || \
+  fail "grafana dashboards missing clear auth error"
+if grep -Fq 'generated random Grafana admin password' "${graf_dash_err}"; then
+  fail "grafana dashboards must not generate an unsaved random password"
+fi
+
+graf_key_err="${TMP_DIR}/graf-key.err"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_CONFIG_DIR="${TMP_DIR}/no-grafana-dir" \
+  GRAFANA_API_KEY="glsa_dummy_token_for_config_check" \
+  GRAFANA_URL="http://127.0.0.1:1" \
+  bash "${GRAFANA_INSTALLER}" dashboards 2>"${graf_key_err}" || true
+if grep -Fq 'CUBE_GRAFANA_ADMIN_PASSWORD' "${graf_key_err}"; then
+  fail "grafana dashboards with GRAFANA_API_KEY must not require CUBE_GRAFANA_ADMIN_PASSWORD"
+fi
+
 echo "OK component metrics follow deploy role and installed units, and component logs are opt-in"

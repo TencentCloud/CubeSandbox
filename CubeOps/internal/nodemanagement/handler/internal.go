@@ -37,6 +37,7 @@ func (h *InternalHandler) Register(r *gin.RouterGroup) {
 	r.DELETE("/nodes/:nodeID/labels", h.DeleteLabelByQuery)
 	r.DELETE("/nodes/:nodeID/labels/:key", h.DeleteLabel)
 	r.DELETE("/nodes/:nodeID", h.DeleteNode)
+	r.GET("/nodes/:nodeID/delete-check", h.DeleteCheck)
 
 	// Quota spec management for cubeopscli.
 	r.GET("/nodes/:nodeID/config/quota", h.GetNodeQuota)
@@ -258,6 +259,22 @@ func (h *InternalHandler) DeleteNode(c *gin.Context) {
 		return
 	}
 	httputil.WriteJSON(c, http.StatusOK, snap)
+}
+
+// DeleteCheck serves the read-only node deletion preflight.
+func (h *InternalHandler) DeleteCheck(c *gin.Context) {
+	nodeID := strings.TrimSpace(c.Param("nodeID"))
+	if nodeID == "" {
+		httputil.WriteError(c, http.StatusBadRequest, "nodeID is required")
+		return
+	}
+	view, err := h.svc.CheckDeleteNode(c.Request.Context(), nodeID)
+	if err != nil {
+		logging.G(c.Request.Context()).Errorf("nodemgmt-internal: delete-check failed: node=%s: %v", nodeID, err)
+		MapNodeError(c, err)
+		return
+	}
+	httputil.WriteJSON(c, http.StatusOK, view)
 }
 
 // GetNodeQuota serves the CLI quota view: spec vs actual vs drift.

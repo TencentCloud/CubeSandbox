@@ -38,9 +38,9 @@ type NodeService struct {
 	declaredVersions    map[string]string
 	declaredVersionSets map[string]map[string]struct{}
 
-	sandboxCheckerFn SandboxInventoryChecker
-	opsAgentPusher   OpsAgentPusher
-	masterDisp       MasterDispositionClient
+	lifecycleClientFn NodeLifecycleClient
+	opsAgentPusher    OpsAgentPusher
+	masterDisp        MasterDispositionClient
 }
 
 func NewNodeService(s store.NodeStore, declared DeclaredVersionInfo) *NodeService {
@@ -182,7 +182,9 @@ func (svc *NodeService) RegisterNode(ctx context.Context, req *model.RegisterNod
 			}()
 		}
 	}
-	svc.persistVersions(ctx, req.NodeID, req.Versions, req.InventoryIncomplete, snap)
+	if _, err := svc.persistVersions(ctx, req.NodeID, req.Versions, req.InventoryIncomplete, snap); err != nil {
+		logging.G(ctx).Warnf("nodemgmt: register persist versions failed: node=%s: %v", req.NodeID, err)
+	}
 	nodemetric.WriteNodeSnapshot(snap)
 	logging.G(ctx).Infof("nodemgmt: node registered: node=%s host=%s", req.NodeID, req.HostIP)
 	return cloneSnapshot(snap), nil
@@ -219,6 +221,9 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 		Healthy:               reportedReady,
 	}
 	if err := svc.store.UpsertStatus(ctx, status); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("%w: %s", ErrNodeNotFound, nodeID)
+		}
 		logging.G(ctx).Errorf("nodemgmt: heartbeat upsert failed: node=%s: %v", nodeID, err)
 		return nil, err
 	}
@@ -241,7 +246,7 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 	if metricTime.IsZero() {
 		metricTime = req.HeartbeatTime
 	}
-	fanOutResourceMetric(ctx, nodeID, req, metricTime)
+	slowPathDBWrite := false
 
 	if req.Allocated != nil || req.DiskUsage != nil {
 		snap.MetricUpdate = metricTime
@@ -265,6 +270,7 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 		snap.HostFacts = merged
 		// Diff-then-write on the persisted form.
 		if marshalHostFacts(merged) != marshalHostFacts(prev) {
+			slowPathDBWrite = true
 			reg := &store.NodeRegistration{NodeID: nodeID}
 			applyHostFactsToRegistration(reg, merged)
 			if err := svc.store.UpdateHostFacts(ctx, nodeID, reg.HostFactsJSON, reg.CPUIDHash, reg.HostKernelRelease, reg.CPUCount, reg.MemTotalMB); err != nil {
@@ -274,19 +280,40 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 	}
 
 	if req.Quota != nil && !req.Quota.IsZero() {
-		svc.applyHeartbeatQuota(ctx, nodeID, req.Quota, snap)
+		if svc.applyHeartbeatQuota(ctx, nodeID, req.Quota, snap) {
+			slowPathDBWrite = true
+		}
 	}
 	if !req.GlobalEgress.IsZero() {
 		snap.GlobalEgress = cloneGlobalEgressReport(req.GlobalEgress)
 	}
 
-	svc.persistVersions(ctx, nodeID, req.Versions, req.InventoryIncomplete, snap)
+	wroteVersions, err := svc.persistVersions(ctx, nodeID, req.Versions, req.InventoryIncomplete, snap)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("%w: %s", ErrNodeNotFound, nodeID)
+		}
+		logging.G(ctx).Warnf("nodemgmt: persist versions failed: node=%s: %v", nodeID, err)
+	} else if wroteVersions {
+		slowPathDBWrite = true
+	}
+	// Re-check after a slow-path DB write; steady heartbeats skip the extra
+	// query. DB row locks only serialize DB writes, Redis updates are best-effort.
+	if slowPathDBWrite {
+		if _, err := svc.store.GetRegistration(ctx, nodeID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, fmt.Errorf("%w: %s", ErrNodeNotFound, nodeID)
+			}
+			return nil, err
+		}
+	}
+	fanOutResourceMetric(ctx, nodeID, req, metricTime)
 	nodemetric.WriteNodeSnapshot(snap)
 	return cloneSnapshot(snap), nil
 }
 
 // applyHeartbeatQuota persists a heartbeat-reported quota change (diff-then-write).
-func (svc *NodeService) applyHeartbeatQuota(ctx context.Context, nodeID string, q *model.QuotaReport, snap *model.NodeSnapshot) {
+func (svc *NodeService) applyHeartbeatQuota(ctx context.Context, nodeID string, q *model.QuotaReport, snap *model.NodeSnapshot) bool {
 	// A 0 cpu/mem/mvm is a degenerate read (e.g. /proc/meminfo failure), not a
 	// valid value; keep the last good one. create_concurrent_num=0 stays valid.
 	if q.MilliCPU == 0 {
@@ -307,11 +334,11 @@ func (svc *NodeService) applyHeartbeatQuota(ctx context.Context, nodeID string, 
 	if snap.QuotaCPU == q.MilliCPU && snap.QuotaMemMB == q.MemMB &&
 		snap.MaxMvmNum == q.MaxMvmNum && snap.CreateConcurrentNum == q.CreateConcurrentNum &&
 		!ratioChanged && !capacityDrifted {
-		return
+		return false
 	}
 	if err := svc.store.UpdateQuota(ctx, nodeID, *q); err != nil {
 		logging.G(ctx).Errorf("nodemgmt: update quota failed: node=%s: %v", nodeID, err)
-		return
+		return false
 	}
 	logging.G(ctx).Infof("nodemgmt: node quota updated by heartbeat: node=%s cpu=%d memMB=%d mvm=%d createConcurrent=%d ratio=%s",
 		nodeID, q.MilliCPU, q.MemMB, q.MaxMvmNum, q.CreateConcurrentNum, formatRatioPtr(q.PausedReleaseRatio))
@@ -326,6 +353,7 @@ func (svc *NodeService) applyHeartbeatQuota(ctx context.Context, nodeID string, 
 	if q.PausedReleaseRatio != nil {
 		snap.PausedReleaseRatio = q.PausedReleaseRatio
 	}
+	return true
 }
 
 func fanOutResourceMetric(ctx context.Context, nodeID string, req *model.UpdateNodeStatusRequest, metricTime time.Time) {
@@ -799,9 +827,9 @@ func operationsToModel(rows []store.NodeOperation) []model.NodeOperation {
 	return out
 }
 
-func (svc *NodeService) persistVersions(ctx context.Context, nodeID string, versions []model.ComponentVersion, inventoryIncomplete bool, snap *model.NodeSnapshot) {
+func (svc *NodeService) persistVersions(ctx context.Context, nodeID string, versions []model.ComponentVersion, inventoryIncomplete bool, snap *model.NodeSnapshot) (bool, error) {
 	if len(versions) == 0 {
-		return
+		return false, nil
 	}
 	prevVersions := append([]model.ComponentVersion(nil), snap.Versions...)
 	prevHash := snap.VersionsHash
@@ -816,11 +844,10 @@ func (svc *NodeService) persistVersions(ctx context.Context, nodeID string, vers
 		h = VersionsHash(versions)
 	}
 	if prevHash == h {
-		return
+		return false, nil
 	}
 	if err := svc.store.WriteComponentVersions(ctx, nodeID, versions, inventoryIncomplete); err != nil {
-		logging.G(ctx).Warnf("nodemgmt: persist versions failed: node=%s: %v", nodeID, err)
-		return
+		return false, err
 	}
 	if inventoryIncomplete {
 		snap.Versions = merged
@@ -834,6 +861,7 @@ func (svc *NodeService) persistVersions(ctx context.Context, nodeID string, vers
 			go fn(nodeID)
 		}
 	}
+	return true, nil
 }
 
 // GuestAgentVersionChanged is a hook for template compatibility management.

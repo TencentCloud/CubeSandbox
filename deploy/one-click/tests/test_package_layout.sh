@@ -134,6 +134,7 @@ test_component_build_inputs_exist() {
   # dashboard variants together so online/compute installs cannot be partial.
   local observability_file deployment_copy_count asset_copy_count
   for observability_file in \
+    common.sh \
     install.sh \
     otelcol/install.sh \
     prometheus/install.sh \

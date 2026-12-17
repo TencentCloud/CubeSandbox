@@ -601,6 +601,16 @@ test_run_with_timeout_if_available() {
   assert_contains "${direct_log}" "-h 127.0.0.1 -p 6389 ping"
 }
 
+test_memory_probe_wiring() {
+  local awk_probe="awk '/^MemTotal:/ {print \$2; exit}' /proc/meminfo"
+  local normalization='[[ "${mem_total_kb}" =~ ^[0-9]+$ ]] || mem_total_kb=0'
+
+  assert_contains "${ONE_CLICK_DIR}/install.sh" "${awk_probe}"
+  assert_contains "${ONE_CLICK_DIR}/install.sh" "${normalization}"
+  assert_contains "${ONE_CLICK_DIR}/online-install.sh" "${awk_probe}"
+  assert_contains "${ONE_CLICK_DIR}/online-install.sh" "${normalization}"
+}
+
 test_install_sh_wires_upgrade_flow() {
   local f="${ONE_CLICK_DIR}/install.sh"
   assert_contains "${f}" "resolve_install_mode"
@@ -665,6 +675,7 @@ test_upgrade_preflight_and_backup
 test_validation_library_fallback_die
 test_redis_cli_help_supports_flag
 test_run_with_timeout_if_available
+test_memory_probe_wiring
 test_install_sh_wires_upgrade_flow
 
 echo "install mode tests OK"

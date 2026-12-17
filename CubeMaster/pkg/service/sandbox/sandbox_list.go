@@ -123,7 +123,9 @@ func listSandbox(ctx context.Context, req *types.ListCubeSandboxReq, failOnCubel
 	}
 
 	enrichSandboxList(ctx, rsp.Data)
-	mergePauseBindings(ctx, req, rsp)
+	if !req.SkipPauseBindings {
+		mergePauseBindings(ctx, req, rsp)
+	}
 	enrichSandboxListEndAts(ctx, rsp.Data)
 	enrichSandboxListRestart(ctx, rsp.Data)
 	types.SortSandboxList(rsp.Data)

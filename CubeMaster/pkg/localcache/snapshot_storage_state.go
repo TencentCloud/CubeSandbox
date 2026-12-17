@@ -28,7 +28,14 @@ var snapshotStorageStateCache = struct {
 func SetSnapshotStorageState(state SnapshotStorageState) {
 	snapshotStorageStateCache.Lock()
 	defer snapshotStorageStateCache.Unlock()
+	// A node ID owns at most one current IP record; drop keys left over from
+	// an earlier IP before indexing the new state.
 	if state.NodeID != "" {
+		for key, existing := range snapshotStorageStateCache.byNode {
+			if existing.NodeID == state.NodeID && key != state.NodeID && key != state.NodeIP {
+				delete(snapshotStorageStateCache.byNode, key)
+			}
+		}
 		snapshotStorageStateCache.byNode[state.NodeID] = state
 	}
 	if state.NodeIP != "" {
@@ -50,6 +57,32 @@ func GetSnapshotStorageState(nodeID, nodeIP string) (SnapshotStorageState, bool)
 		}
 	}
 	return SnapshotStorageState{}, false
+}
+
+// DeleteSnapshotStorageState drops every entry owned by nodeID (or nodeIP when
+// nodeID is empty), scanning the whole map so stale IP aliases left by earlier
+// IP changes are removed too. Entries owned by another node reusing the same IP
+// are preserved.
+func DeleteSnapshotStorageState(nodeID, nodeIP string) {
+	snapshotStorageStateCache.Lock()
+	defer snapshotStorageStateCache.Unlock()
+	owned := func(state SnapshotStorageState, key string) bool {
+		if nodeID != "" {
+			if state.NodeID != "" {
+				return state.NodeID == nodeID
+			}
+			return key == nodeID || (nodeIP != "" && (state.NodeIP == nodeIP || key == nodeIP))
+		}
+		if nodeIP == "" {
+			return false
+		}
+		return state.NodeID == "" && (state.NodeIP == nodeIP || key == nodeIP)
+	}
+	for key, state := range snapshotStorageStateCache.byNode {
+		if owned(state, key) {
+			delete(snapshotStorageStateCache.byNode, key)
+		}
+	}
 }
 
 // ResetSnapshotStorageStateCacheForTest clears the in-process snapshot

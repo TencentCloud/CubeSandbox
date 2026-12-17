@@ -8,6 +8,10 @@
 # Cubelet endpoints directly.
 set -euo pipefail
 
+PROM_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../common.sh
+source "${PROM_SCRIPT_DIR}/../common.sh"
+
 PROMETHEUS_VERSION="3.13.4"
 PROMETHEUS_USER="cube-prometheus"
 PROMETHEUS_GROUP="cube-prometheus"
@@ -55,10 +59,28 @@ require_safe_label() {
 
 load_one_click_env() {
   if [[ -f "${ONE_CLICK_ENV_FILE}" ]]; then
+    local -a caller_keys=() caller_values=()
+    local key i had_nounset=0 had_allexport=0
+    while IFS= read -r key; do
+      caller_keys+=("${key}")
+      caller_values+=("${!key}")
+    done < <(compgen -A variable CUBE_; compgen -A variable ONE_CLICK_)
     # shellcheck disable=SC1090
+    [[ $- == *u* ]] && had_nounset=1
+    [[ $- == *a* ]] && had_allexport=1
+    set +u
     set -a
     source "${ONE_CLICK_ENV_FILE}"
-    set +a
+    if [[ "${had_allexport}" == "0" ]]; then
+      set +a
+    fi
+    if [[ "${had_nounset}" == "1" ]]; then
+      set -u
+    fi
+    for i in "${!caller_keys[@]}"; do
+      printf -v "${caller_keys[$i]}" '%s' "${caller_values[$i]}"
+      export "${caller_keys[$i]}"
+    done
     log "loaded ${ONE_CLICK_ENV_FILE}"
   fi
 }
@@ -74,7 +96,7 @@ node_ip() {
 }
 
 listen_address() {
-  printf '%s' "${CUBE_PROMETHEUS_LISTEN_ADDRESS:-${CUBE_PROMETHEUS_LISTEN_ADDR:-0.0.0.0:9092}}"
+  obs_prometheus_listen_address
 }
 
 listen_host() {
@@ -115,6 +137,8 @@ require_config() {
   [[ "${port}" != "9090" ]] || die "port 9090 is reserved by cube-proxy; use port 9092"
   if [[ "${host}" == "0.0.0.0" ]]; then
     log "WARNING: Prometheus will listen on all interfaces; restrict access with a firewall and web authentication"
+  elif [[ -z "${CUBE_PROMETHEUS_LISTEN_ADDRESS:-}" && -z "${CUBE_PROMETHEUS_LISTEN_ADDR:-}" && -n "${CUBE_SANDBOX_NODE_IP:-}" ]] && ! obs_is_private_ipv4 "${CUBE_SANDBOX_NODE_IP}"; then
+    log "CUBE_SANDBOX_NODE_IP (${CUBE_SANDBOX_NODE_IP}) is not a private IPv4 address; binding Prometheus to 127.0.0.1:9092 (set CUBE_PROMETHEUS_LISTEN_ADDRESS explicitly for multi-node)"
   fi
 
   retention_time="${CUBE_PROMETHEUS_RETENTION_TIME:-15d}"
@@ -241,8 +265,7 @@ ExecStart=${BIN_PATH} \\
   --storage.tsdb.retention.size=${CUBE_PROMETHEUS_RETENTION_SIZE:-40GB} \\
   --web.listen-address=$(listen_address) \\
   --web.enable-otlp-receiver \\
-  --web.enable-remote-write-receiver \\
-  --web.enable-lifecycle${web_config_arg}
+  --web.enable-remote-write-receiver${web_config_arg}
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=5s
@@ -271,6 +294,7 @@ check_port_available() {
 
 install_service() {
   require_root
+  load_one_click_env
   require_config
   install_binaries
   ensure_user
@@ -317,6 +341,7 @@ install_service() {
 }
 
 render_config() {
+  load_one_click_env
   require_config
   local output="${CUBE_PROMETHEUS_CONFIG_OUTPUT:-${CUBE_PROMETHEUS_CONFIG:-${PWD}/cubesandbox-prometheus.yml}}"
   write_prometheus_config "${output}.tmp"
@@ -338,13 +363,24 @@ uninstall_service() {
 # 'render', which renders the configuration of the Prometheus server installed
 # by this script.
 emit_job_header() {
-  local path="$1" interval="5s" timeout="3s"
-  if [[ "${path}" == /v1/metrics/network ]]; then
-    interval="30s"
-    timeout="10s"
-  fi
+  local path="$1" job_name interval="15s" timeout="10s"
+  case "${path}" in
+    /v1/metrics/network)
+      job_name="cubesandbox-network"
+      interval="30s"
+      timeout="10s"
+      ;;
+    /v1/metrics)
+      job_name="cubesandbox-cubelet"
+      interval="15s"
+      timeout="5s"
+      ;;
+    *)
+      job_name="cubesandbox-${path##*/metrics/}"
+      ;;
+  esac
   cat <<EOF
-  - job_name: cubesandbox-${path##*/metrics/}
+  - job_name: ${job_name}
     scrape_interval: ${interval}
     scrape_timeout: ${timeout}
     metrics_path: ${path}
@@ -352,10 +388,58 @@ emit_job_header() {
 EOF
 }
 
+emit_component_scrape_targets() {
+  local node="$1"
+  local api_bind="${CUBE_API_METRICS_BIND:-127.0.0.1:13000}"
+  local ops_target
+  ops_target="$(obs_scrape_target "${CUBE_OPS_BIND:-0.0.0.0:3010}" "${node}")"
+  cat <<EOF
+      - targets: ["${node}:8089"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-master"
+      - targets: ["${node}:8090"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-templatecenter"
+      - targets: ["${ops_target}"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-ops"
+EOF
+  if [[ -n "${api_bind}" && "${api_bind,,}" != "off" ]]; then
+    local api_target
+    api_target="$(obs_scrape_target "${api_bind}" "${node}")"
+    cat <<EOF
+      - targets: ["${api_target}"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-api"
+EOF
+  fi
+  case "${CUBE_PROXY_METRICS_ENABLE:-1}" in
+    1|true|on|yes)
+      local proxy_target
+      proxy_target="$(obs_scrape_target "${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}" "${node}")"
+      cat <<EOF
+      - targets: ["${proxy_target}"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-proxy"
+EOF
+      ;;
+  esac
+}
+
 emit_cubelet_scrape_job() {
   local node="$1" path
   printf 'scrape_configs:\n'
-  for path in /v1/metrics/resource /v1/metrics/network; do
+  for path in /v1/metrics/resource /v1/metrics/network /v1/metrics; do
     emit_job_header "${path}"
     cat <<EOF
       - targets: ["${node}:9998"]
@@ -363,14 +447,26 @@ emit_cubelet_scrape_job() {
           cluster: $(yaml_dquote "${cluster}")
           node: $(yaml_dquote "${node}")
 EOF
+    if [[ "${path}" == /v1/metrics ]]; then
+      printf '          component: "cubelet"\n'
+    fi
   done
+  if [[ "${ONE_CLICK_DEPLOY_ROLE:-control}" != "compute" ]]; then
+    cat <<EOF
+  - job_name: cubesandbox-components
+    scrape_interval: 15s
+    scrape_timeout: 5s
+    static_configs:
+EOF
+    emit_component_scrape_targets "${node}"
+  fi
 }
 
-# Same job pair for a node list read from a file (read per pass: a single
-# stdin stream cannot feed both jobs' target lists).
+# Same jobs for a node list read from a file (read per pass: a single
+# stdin stream cannot feed multiple jobs' target lists).
 emit_cubelet_scrape_jobs() {
   local list_file="$1" path node
-  for path in /v1/metrics/resource /v1/metrics/network; do
+  for path in /v1/metrics/resource /v1/metrics/network /v1/metrics; do
     emit_job_header "${path}"
     while IFS= read -r node || [[ -n "${node}" ]]; do
       [[ -z "${node}" || "${node}" == \#* ]] && continue
@@ -381,6 +477,9 @@ emit_cubelet_scrape_jobs() {
           cluster: $(yaml_dquote "${cluster}")
           node: $(yaml_dquote "${node}")
 EOF
+      if [[ "${path}" == /v1/metrics ]]; then
+        printf '          component: "cubelet"\n'
+      fi
     done < "${list_file}"
   done
 }
@@ -390,6 +489,9 @@ render_scrape_job() {
   local cluster="${CUBE_OBSERVABILITY_CLUSTER_ID:-${CUBE_METRICS_CLUSTER_ID:-cubesandbox}}"
   require_safe_label "CUBE_OBSERVABILITY_CLUSTER_ID" "${cluster}"
   if [[ -n "${CUBE_METRICS_NODE_LIST:-}" ]]; then
+    # Multi-node BYO Prometheus lists compute nodes only (Cubelet jobs).
+    # Run scrape-job on the control-plane host without CUBE_METRICS_NODE_LIST
+    # to emit the control-plane cubesandbox-components job.
     [[ -f "${CUBE_METRICS_NODE_LIST}" ]] || die "node list not found: ${CUBE_METRICS_NODE_LIST}"
     {
       printf 'scrape_configs:\n'
@@ -404,7 +506,7 @@ render_scrape_job() {
     emit_cubelet_scrape_job "${node}" > "${output}.tmp"
   fi
   mv "${output}.tmp" "${output}"
-  log "wrote ${output} (cubesandbox-resource every 5s, cubesandbox-network every 30s)"
+  log "wrote ${output} (cubesandbox-resource every 15s, cubesandbox-network every 30s)"
   log "merge these jobs into the existing Prometheus"
   log "this file is regenerated on every run; keep custom jobs in a separate scrape config file"
   log "Cubelet listens on all addresses. Allow only the Prometheus server to reach port 9998"

@@ -360,6 +360,14 @@ func (s *gormNodeStore) WriteComponentVersions(ctx context.Context, nodeID strin
 		keep = append(keep, v.Component)
 	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var reg NodeRegistration
+		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
+			Select("node_id").Where("node_id = ?", nodeID).Take(&reg).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
 		if len(rows) > 0 {
 			if err := tx.Clauses(clause.OnConflict{
 				Columns: []clause.Column{{Name: "node_id"}, {Name: "component"}},
@@ -530,6 +538,12 @@ func (s *gormNodeStore) DeleteNode(ctx context.Context, nodeID string) error {
 		// row keeps the deleted node in cluster-quota fan-out (inflating
 		// push_failed) and is silently inherited on node-id reuse.
 		if err := tx.Unscoped().Where("node_id = ?", nodeID).Delete(&NodeQuotaSpec{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("DELETE FROM t_component_node_install WHERE node_id = ?", nodeID).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("UPDATE t_component_preinstall_job SET status = 'cancelled', error = 'node deleted', updated_at = ? WHERE node_id = ? AND status IN ('pending', 'running')", time.Now(), nodeID).Error; err != nil {
 			return err
 		}
 		return tx.Unscoped().Where("node_id = ?", nodeID).Delete(&NodeRegistration{}).Error

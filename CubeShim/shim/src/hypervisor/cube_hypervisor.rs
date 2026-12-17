@@ -326,7 +326,10 @@ impl CubeHypervisor {
     /// After this call the hypervisor process is still alive and can host a new VM
     /// (e.g. restored from a snapshot via `resume_vm_cube_with_config`).
     pub async fn delete_vm(&self) -> CResult<()> {
-        let ch = self.ch.as_ref().unwrap().lock().await;
+        let Some(ch) = self.ch.as_ref() else {
+            return Ok(());
+        };
+        let ch = ch.lock().await;
         let _ = ch
             .send_request(ApiRequest::VmDelete)
             .map_err(|e| self.status_err(format!("Delete vm failed:{}", e)))?
@@ -417,7 +420,12 @@ impl CubeHypervisor {
 
     pub async fn resume_vm_cube_with_config(&self, config: RestoreConfig) -> CResult<()> {
         let restore_config = Arc::new(config);
-        let ch = self.ch.as_ref().unwrap().lock().await;
+        let Some(ch) = self.ch.as_ref() else {
+            return Err(
+                self.status_err("resume vm from snapshot failed: VMM not launched".to_string())
+            );
+        };
+        let ch = ch.lock().await;
         let _ = ch
             .send_request(ApiRequest::VmResumeFromSnapshot(restore_config))
             .map_err(|e| self.status_err(format!("resume vm from snapshot failed:{}", e)))?

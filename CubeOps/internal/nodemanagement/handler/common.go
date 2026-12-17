@@ -34,6 +34,7 @@ type NodeService interface {
 	// before the limit so the result is not silently truncated.
 	ListOperationsByTypes(ctx context.Context, nodeID string, types []string, limit int) ([]model.NodeOperation, error)
 	DeleteNode(ctx context.Context, nodeID string, force bool) (*model.NodeSnapshot, error)
+	CheckDeleteNode(ctx context.Context, nodeID string) (*service.NodeDeleteCheckView, error)
 
 	MarkNodeDown(ctx context.Context, nodeID, operator string) (*service.NodeDispositionState, error)
 	RecoverNode(ctx context.Context, nodeID, operator string) (*service.NodeDispositionState, error)
@@ -85,8 +86,8 @@ func MapNodeError(c *gin.Context, err error) {
 	case errors.Is(err, service.ErrNodeHasSandboxes):
 		// 409 Conflict: the node still holds workloads.
 		httputil.WriteError(c, http.StatusConflict, err.Error())
-	case errors.Is(err, service.ErrSandboxCheckFailed):
-		// 502: CubeMaster unreachable; cannot verify the inventory safely.
+	case errors.Is(err, service.ErrSandboxCheckFailed), errors.Is(err, service.ErrNodeCleanupFailed):
+		// 502: CubeMaster unreachable or failed to finish the cleanup.
 		httputil.WriteError(c, http.StatusBadGateway, err.Error())
 	case errors.Is(err, service.ErrReservedLabel):
 		httputil.WriteError(c, http.StatusForbidden, err.Error())

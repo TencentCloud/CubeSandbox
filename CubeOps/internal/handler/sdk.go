@@ -346,13 +346,17 @@ func (h *SDKHandler) CreateSandbox(c *gin.Context) {
 		delete(cmReq, "timeout")
 	}
 	if meta, ok := req["metadata"].(map[string]interface{}); ok && len(meta) > 0 {
-		labels := make(map[string]string, len(meta))
+		// Merge into the existing labels so the alias label above is not
+		// wiped; the explicit alias field wins over metadata["alias"].
+		labels := cmReq["labels"].(map[string]string)
 		for k, v := range meta {
 			if s, ok := v.(string); ok {
+				if _, exists := labels[k]; k == "alias" && exists {
+					continue
+				}
 				labels[k] = s
 			}
 		}
-		cmReq["labels"] = labels
 	}
 
 	raw, err := h.cm.CreateSandbox(c.Request.Context(), cmReq)

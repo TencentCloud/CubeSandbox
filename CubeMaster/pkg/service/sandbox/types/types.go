@@ -590,6 +590,10 @@ type ListCubeSandboxReq struct {
 
 	Filter       *CubeSandboxFilter `json:"filter,omitempty"`
 	InstanceType string             `json:"instance_type,omitempty"`
+
+	// SkipPauseBindings leaves out Master pause-binding rows synthesized on
+	// top of the Cubelet scan (used by the node deletion live inventory check).
+	SkipPauseBindings bool `json:"-"`
 }
 
 type ListCubeSandboxRes struct {
@@ -775,6 +779,7 @@ type ContainerOverrides struct {
 	WorkingDir      string                    `json:"working_dir,omitempty"`
 	Envs            []*KeyValue               `json:"envs,omitempty"`
 	DnsConfig       *DNSConfig                `json:"dns_config,omitempty"`
+	HostAliases     []*HostAlias              `json:"host_aliases,omitempty"`
 	Resources       *Resource                 `json:"resources,omitempty"`
 	SecurityContext *ContainerSecurityContext `json:"security_context,omitempty"`
 	Probe           *Probe                    `json:"probe,omitempty"`

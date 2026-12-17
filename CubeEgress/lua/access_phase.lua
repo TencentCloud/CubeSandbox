@@ -69,6 +69,7 @@
 
 local policy = require "policy"
 local port_scheme = require "port_scheme"
+local metrics = require "metrics"
 
 local _M = {}
 
@@ -329,6 +330,7 @@ local function deny(reason, decision)
     decision.reason = reason
     -- Stash for log_by_lua / audit.
     ngx.ctx.cube_decision = decision
+    metrics.inc_policy_denied(reason)
     -- Phase β minimal log line; kept even after Pε wires structured
     -- audit because deny is a low-volume event and a single-line ERR
     -- log is convenient for operators tailing /dev/stderr.
@@ -459,6 +461,7 @@ function _M.decide()
         decision.reason = "bootstrap_not_ready:" .. bootstrap_status
         decision.audit_level = "metadata"
         ngx.ctx.cube_decision = decision
+        metrics.inc_policy_denied("bootstrap_not_ready")
         -- Avoid log spam: only warn when this is a fresh worker. A
         -- shared_dict counter keeps it to one line per worker per status.
         if meta then

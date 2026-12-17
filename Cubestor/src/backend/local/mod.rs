@@ -25,9 +25,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::backend::overlay::{
-    bitmap_bytes, chunk_crc_begin, chunk_delta_bitmap_begin, chunk_meta_begin, crc32c_zero_page,
-    crc_bytes, local_header_update, patch_u32, store_crc32c, volume_image_len, CubestorInfo,
-    CubestorState, VerifyPolicy, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_L_F_FOLLOW,
+    align4096, bitmap_bytes, chunk_crc_begin, chunk_delta_bitmap_begin, chunk_meta_begin,
+    crc32c_zero_page, crc_bytes, local_header_update, patch_u32, store_crc32c, volume_image_len,
+    CubestorInfo, CubestorState, LocalCacheOptions, LocalCachePolicy, VerifyPolicy,
+    WriteBehindConfig, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_L_F_FOLLOW,
     CUBESTOR_OFF_PRIORITY, CUBESTOR_OFF_VIRTUAL_SIZE,
 };
 use crate::core::{Backend, Error, Result};
@@ -86,6 +87,22 @@ impl LocalBackend {
     pub fn set_verify_policy(&self, policy: VerifyPolicy) {
         self.state.set_verify_policy(policy);
     }
+
+    pub fn set_local_prealloc_window_bytes(&self, window_bytes: u64) {
+        self.state.set_local_prealloc_window_bytes(window_bytes);
+    }
+
+    pub fn set_local_cache_policy(&self, policy: LocalCachePolicy) {
+        self.state.set_local_cache_policy(policy);
+    }
+
+    pub(crate) fn configure_local_cache(
+        &self,
+        policy: LocalCachePolicy,
+        config: WriteBehindConfig,
+    ) -> Result<()> {
+        self.state.configure_local_cache(policy, config)
+    }
 }
 
 impl Backend for LocalBackend {
@@ -135,8 +152,31 @@ pub fn create_with_verify(
     block_size: u32,
     verify: bool,
 ) -> Result<()> {
+    create_with_cache(
+        dir,
+        name,
+        size,
+        priority,
+        block_size,
+        verify,
+        LocalCacheOptions::default(),
+    )
+}
+
+/// Create a local image with per-image cache settings.
+pub fn create_with_cache(
+    dir: &Path,
+    name: &str,
+    size: u64,
+    priority: u32,
+    block_size: u32,
+    verify: bool,
+    cache: LocalCacheOptions,
+) -> Result<()> {
     check_name(name)?;
     let mut info = CubestorInfo::with_journal_verify(size, name, "", block_size, 0, verify)?;
+    cache.validate_block_size(info.block_size, 0)?;
+    cache.resolve(&info).initialize_volume(&mut info);
     info.uuid = crate::backend::overlay::format::new_volume_uuid()
         .map_err(|e| Error::from_io(&format!("uuid {name}"), e))?;
     info.priority = priority;
@@ -273,6 +313,25 @@ pub fn resize(dir: &Path, name: &str, new_size: u64) -> Result<()> {
 }
 
 pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> Result<()> {
+    clone_with_cache(
+        dir,
+        src,
+        dst,
+        priority,
+        follow,
+        LocalCacheOptions::default(),
+    )
+}
+
+/// Clone a local image with optional overrides for its cache settings.
+pub fn clone_with_cache(
+    dir: &Path,
+    src: &str,
+    dst: &str,
+    priority: u32,
+    follow: bool,
+    cache: LocalCacheOptions,
+) -> Result<()> {
     check_name(src)?;
     check_name(dst)?;
     if src == dst {
@@ -283,6 +342,7 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
     let src_fd = openat_fd(dfd.as_raw_fd(), src, libc::O_RDONLY | libc::O_CLOEXEC, 0)
         .map_err(|e| Error::from_io(&format!("open {src}"), e))?;
     let src_info = read_header(src_fd.as_raw_fd())?;
+    cache.validate_block_size(src_info.block_size, src_info.global_cache_policy)?;
     let st =
         fstat_fd(src_fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("fstat {src}"), e))?;
     let base_name = src_info.name_str().to_string();
@@ -322,6 +382,8 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
     }
 
     let mut info = src_info;
+    let template = cache.resolve(&info);
+    template.initialize_volume(&mut info);
     let base_hash = info.uuid;
     crate::backend::overlay::set_name(&mut info.name, dst);
     crate::backend::overlay::set_name(&mut info.base_name, &base_name);
@@ -348,9 +410,11 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
             info.chunk_blocks,
             info.block_size,
         );
-        if let Err(e) =
-            punch_hole_or_zero(dst_fd.as_raw_fd(), delta_begin, bitmap_bytes(info.nentries))
-        {
+        if let Err(e) = punch_hole_or_zero(
+            dst_fd.as_raw_fd(),
+            delta_begin,
+            align4096(bitmap_bytes(info.nentries)),
+        ) {
             cleanup(dfd.as_raw_fd());
             return Err(Error::from_io(&format!("clear bitmap {dst}"), e));
         }
@@ -361,6 +425,7 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
         return Err(Error::from_io(&format!("read {dst}"), e));
     }
     patch_u32(&mut global, CUBESTOR_OFF_PRIORITY, priority);
+    template.patch_global(&mut global);
     if let Err(e) = pwrite_full(dst_fd.as_raw_fd(), &global, 0) {
         cleanup(dfd.as_raw_fd());
         return Err(Error::from_io(&format!("write {dst}"), e));

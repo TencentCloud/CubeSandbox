@@ -108,10 +108,25 @@ func (s *service) GetStorageMetrics(ctx context.Context, req *cubebox.GetStorage
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to collect storage metrics: %v", err)
 		return rsp, nil
 	}
+	metrics = attachJFSStagingBlocks(metrics)
 	rsp.NodeId = nodeID
 	rsp.TimestampUnixNano = time.Now().UnixNano()
 	rsp.Metrics = metrics
 	return rsp, nil
+}
+
+var jfsGlobalStagingBlocksFn = storage.JFSGlobalStagingBlocks
+
+func attachJFSStagingBlocks(metrics map[string]uint64) map[string]uint64 {
+	blocks, ok := jfsGlobalStagingBlocksFn()
+	if !ok {
+		return metrics
+	}
+	if metrics == nil {
+		metrics = make(map[string]uint64)
+	}
+	metrics["jfs_staging_blocks"] = blocks
+	return metrics
 }
 
 func cubecowObjectRefsForInspection(objects []*cubebox.CowObjectRef) ([]storage.CowObjectRef, error) {

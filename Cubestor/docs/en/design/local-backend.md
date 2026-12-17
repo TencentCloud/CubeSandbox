@@ -5,7 +5,7 @@ Each volume is a file in the directory, using the same layout as [volume format]
 | Capability | `local` | `overlay` |
 | --- | --- | --- |
 | Storage | One `--dir` | `--local-dir` plus shared storage |
-| `prepare` | Succeeds without copying | Builds local metadata from shared |
+| `prepare` | Rejects cache options; otherwise a no-op | Builds local metadata from shared; checks supplied cache options against an existing layer |
 | `sync` | Accepts rate limits and copies nothing | Publishes local changes |
 | `reclaim` | Rejected | Levels 0, 1, and 2 |
 | `follow` | Parent in the same directory | Parent in `local-dir` |
@@ -14,7 +14,9 @@ Each volume is a file in the directory, using the same layout as [volume format]
 | `info` | Prints the single volume | Prints both local and shared layers |
 | `list volume` | Scans `--dir` | Merges names from both directories (prefers local size) |
 
-Read, write, write-zeroes, flush, map semantics, and clone identity updates are shared with the single-file portion of overlay. Block numbers are chunk-local; see [volume-format.md](volume-format.md). Clone copies the file and updates identity fields without discarding unknown global flags.
+Read, write, write-zeroes, flush, map semantics, and clone identity updates are shared with the single-file portion of overlay. Block numbers are chunk-local; see [volume-format.md](volume-format.md). Clone copies the file and updates identity and priority without discarding unknown global flags.
+
+The single file contains both a [cache template](../operations/cubestorcli.md#per-volume-cache-settings) in the Global Header and the local settings in the Local Header. `create` and `import` set the template from CLI options (zero if omitted), never from the imported image. `clone` starts with the parent's template, not its local settings, and applies each explicit option. All three initialize the Local Header from the resulting template.
 
 `local resize` only grows that file. It rejects shrink, a misaligned size, and a file that is open. Capacity beyond the current chunks appends sparse chunks without moving existing data. Follow uses a parent in the same directory. Parent growth, and child growth that does not pass the parent, keep follow. A larger child or a different chunk geometry reads the child's own copy.
 

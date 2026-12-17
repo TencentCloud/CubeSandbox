@@ -15,7 +15,7 @@ use crate::interrupt::MsiInterruptManager;
 use crate::memory_manager::{Error as MemoryManagerError, MemoryManager, MEMORY_MANAGER_ACPI_SIZE};
 use crate::pci_segment::PciSegment;
 use crate::seccomp_filters::{get_seccomp_filter, Thread};
-use crate::serial_manager::{Error as SerialManagerError, SerialManager};
+use crate::serial_manager::{open_tty_input_fd, Error as SerialManagerError, SerialManager};
 use crate::sigwinch_listener::start_sigwinch_listener;
 use crate::vm_config::{
     ConsoleOutputMode, DeviceConfig, DiskConfig, FsConfig, IvshmemConfig, NetConfig, PmemConfig,
@@ -2017,32 +2017,8 @@ impl DeviceManager {
             }
             ConsoleOutputMode::Tty => {
                 // Duplicating the file descriptors like this is needed as otherwise
-                // they will be closed on a reboot and the numbers reused
-
-                // SAFETY: FFI call to dup. Trivially safe.
-                let stdout = unsafe { libc::dup(libc::STDOUT_FILENO) };
-                if stdout == -1 {
-                    return vmm_sys_util::errno::errno_result().map_err(DeviceManagerError::DupFd);
-                }
-                // SAFETY: stdout is valid and owned solely by us.
-                let stdout = unsafe { File::from_raw_fd(stdout) };
-
-                // If an interactive TTY then we can accept input
-                // SAFETY: FFI call. Trivially safe.
-                if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
-                    // SAFETY: FFI call to dup. Trivially safe.
-                    let stdin = unsafe { libc::dup(libc::STDIN_FILENO) };
-                    if stdin == -1 {
-                        return vmm_sys_util::errno::errno_result()
-                            .map_err(DeviceManagerError::DupFd);
-                    }
-                    // SAFETY: stdin is valid and owned solely by us.
-                    let stdin = unsafe { File::from_raw_fd(stdin) };
-
-                    Endpoint::FilePair(stdout, stdin)
-                } else {
-                    Endpoint::File(stdout)
-                }
+                // they will be closed on a reboot and the numbers reused.
+                tty_console_endpoint(libc::STDOUT_FILENO, libc::STDIN_FILENO)?
             }
             ConsoleOutputMode::Null => Endpoint::Null,
             ConsoleOutputMode::Off => return Ok(None),
@@ -5102,6 +5078,102 @@ impl Drop for DeviceManager {
 
         for handle in self.virtio_devices.drain(..) {
             handle.virtio_device.lock().unwrap().shutdown();
+        }
+    }
+}
+
+fn tty_console_endpoint(stdout_fd: RawFd, stdin_fd: RawFd) -> DeviceManagerResult<Endpoint> {
+    // Use F_DUPFD_CLOEXEC so duplicated host terminal descriptors are not
+    // leaked across exec.
+    // SAFETY: FFI call to fcntl(F_DUPFD_CLOEXEC); invalid fds return -1 (EBADF).
+    let stdout = unsafe { libc::fcntl(stdout_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if stdout == -1 {
+        return vmm_sys_util::errno::errno_result().map_err(DeviceManagerError::DupFd);
+    }
+    // SAFETY: `stdout` was just allocated by fcntl(F_DUPFD_CLOEXEC) and is
+    // owned exclusively here.
+    let stdout = unsafe { File::from_raw_fd(stdout) };
+
+    // Acquire optional host TTY input with an independent non-blocking,
+    // CLOEXEC, NOCTTY open file description so reads cannot block the
+    // virtio-console epoll worker or mutate stdout's shared flags. Non-TTY,
+    // closed, or non-reopenable stdin falls back to output-only Endpoint::File.
+    match open_tty_input_fd(stdin_fd).map_err(DeviceManagerError::CreateVirtioConsole)? {
+        Some(stdin) => Ok(Endpoint::TtyPair(stdout, stdin)),
+        None => Ok(Endpoint::File(stdout)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{create_pty, tty_console_endpoint};
+    use std::fs::File;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::os::unix::net::UnixStream;
+    use virtio_devices::Endpoint;
+
+    #[test]
+    fn tty_console_endpoint_falls_back_to_output_only_for_non_tty_or_closed_stdin() {
+        let out_src = File::create("/dev/null").unwrap();
+        let null_in = File::open("/dev/null").unwrap();
+        let (socket_in, _peer) = UnixStream::pair().unwrap();
+        let mut pipe_fds = [-1; 2];
+        // SAFETY: `pipe_fds` points to a valid 2-element array for `pipe2`.
+        let pipe_ret =
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        assert_eq!(pipe_ret, 0);
+        // SAFETY: `pipe2` returned two valid owned descriptors.
+        let (pipe_in, _pipe_out) = unsafe {
+            (
+                File::from_raw_fd(pipe_fds[0]),
+                File::from_raw_fd(pipe_fds[1]),
+            )
+        };
+
+        for stdin_fd in [
+            -1,
+            null_in.as_raw_fd(),
+            socket_in.as_raw_fd(),
+            pipe_in.as_raw_fd(),
+        ] {
+            let endpoint = tty_console_endpoint(out_src.as_raw_fd(), stdin_fd).unwrap();
+            match endpoint {
+                Endpoint::File(out_file) => {
+                    // SAFETY: FFI call with a valid owned descriptor.
+                    let fd_flags = unsafe { libc::fcntl(out_file.as_raw_fd(), libc::F_GETFD) };
+                    assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+                }
+                _ => panic!("expected output-only Endpoint::File for stdin fd {stdin_fd}"),
+            }
+        }
+    }
+
+    #[test]
+    fn tty_console_endpoint_uses_nonblocking_cloexec_tty_input() {
+        let out_src = File::create("/dev/null").unwrap();
+        let (_main, sub, _path) = create_pty().unwrap();
+        // SAFETY: FFI call with a valid owned descriptor.
+        let original_flags = unsafe { libc::fcntl(sub.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(original_flags & libc::O_NONBLOCK, 0);
+
+        let endpoint = tty_console_endpoint(out_src.as_raw_fd(), sub.as_raw_fd()).unwrap();
+        match endpoint {
+            Endpoint::TtyPair(out_file, in_file) => {
+                // SAFETY: FFI call with a valid owned descriptor.
+                let out_fd_flags = unsafe { libc::fcntl(out_file.as_raw_fd(), libc::F_GETFD) };
+                // SAFETY: FFI call with a valid owned descriptor.
+                let in_fd_flags = unsafe { libc::fcntl(in_file.as_raw_fd(), libc::F_GETFD) };
+                // SAFETY: FFI call with a valid owned descriptor.
+                let in_flags = unsafe { libc::fcntl(in_file.as_raw_fd(), libc::F_GETFL) };
+                // SAFETY: FFI call with a valid owned descriptor.
+                let sub_flags_after = unsafe { libc::fcntl(sub.as_raw_fd(), libc::F_GETFL) };
+
+                assert_ne!(out_fd_flags & libc::FD_CLOEXEC, 0);
+                assert_ne!(in_fd_flags & libc::FD_CLOEXEC, 0);
+                assert_ne!(in_flags & libc::O_NONBLOCK, 0);
+                assert_eq!(sub_flags_after & libc::O_NONBLOCK, 0);
+            }
+            _ => panic!("expected Endpoint::TtyPair for PTY subordinate stdin"),
         }
     }
 }

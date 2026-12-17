@@ -146,6 +146,8 @@ CUBE_METRICS_PROM_CONFIG=./cubesandbox-prometheus-scrape.yml \
   ./deploy/one-click/observability/install.sh prometheus scrape-job
 ```
 
+注意：`CUBE_METRICS_NODE_LIST` 只生成各计算节点的 Cubelet 抓取任务（`cubesandbox-resource`、`cubesandbox-network`、`cubesandbox-cubelet`）。多节点部署如需抓取控制面组件，请在控制面主机上不带 `CUBE_METRICS_NODE_LIST` 再运行一次 `scrape-job` 以生成 `cubesandbox-components` 任务。
+
 使用独立抓取任务后，可以单独调整资源指标的抓取间隔、超时时间和 `metric_relabel_configs`，而不会影响 Cubelet 通用指标。
 
 资源指标端点最多同时处理两个抓取请求。超过该上限的请求会返回 HTTP 503，以避免多个大响应同时占用 Cubelet 的 CPU 和内存。正常的单个 Prometheus 抓取任务不会触发该限制；如果出现 503，应检查是否有多个 Prometheus 实例或手工请求同时抓取同一节点。

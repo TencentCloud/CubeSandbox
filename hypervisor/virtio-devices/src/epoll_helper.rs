@@ -19,6 +19,7 @@ use vmm_sys_util::eventfd::EventFd;
 pub struct EpollHelper {
     pause_evt: EventFd,
     epoll_file: File,
+    initial_paused: bool,
 }
 
 #[derive(Error, Debug)]
@@ -104,11 +105,16 @@ impl EpollHelper {
         let mut helper = Self {
             pause_evt: pause_evt.try_clone().unwrap(),
             epoll_file,
+            initial_paused: true,
         };
 
         helper.add_event(kill_evt.as_raw_fd(), EPOLL_HELPER_EVENT_KILL)?;
         helper.add_event(pause_evt.as_raw_fd(), EPOLL_HELPER_EVENT_PAUSE)?;
         Ok(helper)
+    }
+
+    pub fn set_initial_paused(&mut self, initial_paused: bool) {
+        self.initial_paused = initial_paused;
     }
 
     pub fn add_event(&mut self, fd: RawFd, id: u16) -> std::result::Result<(), EpollHelperError> {
@@ -185,8 +191,10 @@ impl EpollHelper {
         // to be in a paused state. This is helpful for the restore code path
         // as the device thread should not start processing anything before the
         // device has been resumed.
-        while paused.load(Ordering::SeqCst) {
-            thread::park();
+        if self.initial_paused {
+            while paused.load(Ordering::SeqCst) {
+                thread::park();
+            }
         }
 
         loop {

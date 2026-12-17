@@ -26,7 +26,7 @@
       "title": "Cluster metrics",
       "type": "link",
       "url": "/d/cubesandbox-cluster",
-      "includeVars": true,
+      "includeVars": false,
       "keepTime": true,
       "targetBlank": false
     },
@@ -34,7 +34,7 @@
       "title": "Node metrics",
       "type": "link",
       "url": "/d/cubesandbox-node",
-      "includeVars": true,
+      "includeVars": false,
       "keepTime": true,
       "targetBlank": false
     },
@@ -42,7 +42,7 @@
       "title": "Sandbox metrics",
       "type": "link",
       "url": "/d/cubesandbox-sandbox",
-      "includeVars": true,
+      "includeVars": false,
       "keepTime": true,
       "targetBlank": false
     },
@@ -109,10 +109,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values(cubesandbox_network_exporter_up{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\"}, node)",
+          "query": "label_values(cubesandbox_network_exporter_up{job=\"cubesandbox-network\",cluster=~\"${cluster}\"}, node)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values(cubesandbox_network_exporter_up{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\"}, node)",
+        "definition": "label_values(cubesandbox_network_exporter_up{job=\"cubesandbox-network\",cluster=~\"${cluster}\"}, node)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -131,10 +131,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values(cubesandbox_network_sandbox_egress_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}, sandbox_ip)",
+          "query": "label_values(cubesandbox_network_sandbox_egress_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\"}, sandbox_ip)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values(cubesandbox_network_sandbox_egress_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}, sandbox_ip)",
+        "definition": "label_values(cubesandbox_network_sandbox_egress_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\"}, sandbox_ip)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -157,10 +157,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values(cubesandbox_network_snat_ports_capacity{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}, snat_ip)",
+          "query": "label_values(cubesandbox_network_snat_ports_capacity{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\"}, snat_ip)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values(cubesandbox_network_snat_ports_capacity{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}, snat_ip)",
+        "definition": "label_values(cubesandbox_network_snat_ports_capacity{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\"}, snat_ip)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -179,45 +179,29 @@
   "panels": [
     {
       "id": 1,
-      "title": "About",
-      "type": "text",
-      "gridPos": {
-        "h": 5,
-        "w": 24,
-        "x": 0,
-        "y": 0
-      },
-      "description": "### CubeSandbox network metrics\nCollected from Cubelet `/v1/metrics/network` as `job=\"cubesandbox-network\"`. Sandbox series are keyed by `sandbox_ip`, not `sandbox_id`. Forwarded traffic and drops are separate counters; do not add SNAT allocation failures to the drop counters. SNAT unused/capacity is node-IP-wide physical source-port occupancy, not destination-specific headroom. `exporter_up` is one series per source (`sandbox`, `session`, `snat`): 0 means that source was unreadable. No sample is not zero.",
-      "options": {
-        "mode": "markdown",
-        "content": "### CubeSandbox network metrics\nCollected from Cubelet `/v1/metrics/network` as `job=\"cubesandbox-network\"`. Sandbox series are keyed by `sandbox_ip`, not `sandbox_id`. Forwarded traffic and drops are separate counters; do not add SNAT allocation failures to the drop counters. SNAT unused/capacity is node-IP-wide physical source-port occupancy, not destination-specific headroom. `exporter_up` is one series per source (`sandbox`, `session`, `snat`): 0 means that source was unreadable. No sample is not zero."
-      }
-    },
-    {
-      "id": 2,
-      "title": "Exporter health",
+      "title": "Network health & traffic",
       "type": "row",
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 5
+        "y": 0
       },
       "description": "",
       "collapsed": false,
       "panels": []
     },
     {
-      "id": 3,
-      "title": "Source readable",
+      "id": 2,
+      "title": "Exporter health",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 6
+        "y": 1
       },
-      "description": "1 means that source was read on the last scrape. A 0 does not zero the other families.",
+      "description": "1 means that network metric source was readable on the last scrape.",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -225,7 +209,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "min by (source) (cubesandbox_network_exporter_up{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "expr": "min by (source) (cubesandbox_network_exporter_up{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\"})",
           "legendFormat": "{{source}}",
           "range": true,
           "instant": false,
@@ -257,28 +241,14 @@
       }
     },
     {
-      "id": 4,
-      "title": "Sandbox traffic",
-      "type": "row",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 14
-      },
-      "description": "",
-      "collapsed": false,
-      "panels": []
-    },
-    {
-      "id": 5,
+      "id": 3,
       "title": "Forwarded throughput",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
-        "y": 15
+        "x": 12,
+        "y": 1
       },
       "description": "",
       "interval": "2m",
@@ -289,7 +259,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "8 * sum(rate(cubesandbox_network_sandbox_ingress_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))",
+          "expr": "8 * sum(rate(cubesandbox_network_sandbox_ingress_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval]))",
           "legendFormat": "Ingress",
           "range": true,
           "instant": false,
@@ -297,7 +267,7 @@
         },
         {
           "refId": "B",
-          "expr": "8 * sum(rate(cubesandbox_network_sandbox_egress_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))",
+          "expr": "8 * sum(rate(cubesandbox_network_sandbox_egress_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval]))",
           "legendFormat": "Egress",
           "range": true,
           "instant": false,
@@ -329,72 +299,14 @@
       }
     },
     {
-      "id": 6,
-      "title": "Forwarded packets",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 15
-      },
-      "description": "",
-      "interval": "2m",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum(rate(cubesandbox_network_sandbox_ingress_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))",
-          "legendFormat": "Ingress",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "sum(rate(cubesandbox_network_sandbox_egress_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))",
-          "legendFormat": "Egress",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "pps",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 7,
+      "id": 4,
       "title": "Dropped packets",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 23
+        "y": 9
       },
       "description": "",
       "interval": "2m",
@@ -405,7 +317,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(cubesandbox_network_sandbox_ingress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))",
+          "expr": "sum(rate(cubesandbox_network_sandbox_ingress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval]))",
           "legendFormat": "Ingress drops",
           "range": true,
           "instant": false,
@@ -413,7 +325,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(rate(cubesandbox_network_sandbox_egress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))",
+          "expr": "sum(rate(cubesandbox_network_sandbox_egress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval]))",
           "legendFormat": "Egress drops",
           "range": true,
           "instant": false,
@@ -445,14 +357,14 @@
       }
     },
     {
-      "id": 8,
-      "title": "Dropped bytes",
+      "id": 5,
+      "title": "Drop ratio",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 23
+        "y": 9
       },
       "description": "",
       "interval": "2m",
@@ -463,7 +375,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "8 * sum(rate(cubesandbox_network_sandbox_ingress_drop_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))",
+          "expr": "100 * sum(rate(cubesandbox_network_sandbox_ingress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval])) / ((sum(rate(cubesandbox_network_sandbox_ingress_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval])) + sum(rate(cubesandbox_network_sandbox_ingress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval]))) > 0)",
           "legendFormat": "Ingress",
           "range": true,
           "instant": false,
@@ -471,65 +383,7 @@
         },
         {
           "refId": "B",
-          "expr": "8 * sum(rate(cubesandbox_network_sandbox_egress_drop_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))",
-          "legendFormat": "Egress",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bps",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 9,
-      "title": "Drop ratio",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 31
-      },
-      "description": "Drops divided by forwarded plus dropped packets.",
-      "interval": "2m",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "100 * sum(rate(cubesandbox_network_sandbox_ingress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval])) / ((sum(rate(cubesandbox_network_sandbox_ingress_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval])) + sum(rate(cubesandbox_network_sandbox_ingress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))) > 0)",
-          "legendFormat": "Ingress",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "100 * sum(rate(cubesandbox_network_sandbox_egress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval])) / ((sum(rate(cubesandbox_network_sandbox_egress_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval])) + sum(rate(cubesandbox_network_sandbox_egress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))) > 0)",
+          "expr": "100 * sum(rate(cubesandbox_network_sandbox_egress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval])) / ((sum(rate(cubesandbox_network_sandbox_egress_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval])) + sum(rate(cubesandbox_network_sandbox_egress_drop_packets_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval]))) > 0)",
           "legendFormat": "Egress",
           "range": true,
           "instant": false,
@@ -561,121 +415,16 @@
       }
     },
     {
-      "id": 10,
-      "title": "SNAT allocation failures",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 31
-      },
-      "description": "A reason-specific subset of egress drops. Do not add this rate to the drop rate.",
-      "interval": "2m",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum(rate(cubesandbox_network_sandbox_snat_alloc_failures_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))",
-          "legendFormat": "Failures/s",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 11,
-      "title": "Egress throughput by sandbox",
-      "type": "table",
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 39
-      },
-      "description": "",
-      "interval": "2m",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum by (cluster, node, sandbox_ip) (8 * rate(cubesandbox_network_sandbox_egress_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"}[$__rate_interval]))",
-          "legendFormat": "Egress",
-          "range": false,
-          "instant": true,
-          "format": "table"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bps",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "showHeader": true,
-        "cellHeight": "sm"
-      }
-    },
-    {
-      "id": 12,
-      "title": "Sessions",
-      "type": "row",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 47
-      },
-      "description": "",
-      "collapsed": false,
-      "panels": []
-    },
-    {
-      "id": 13,
+      "id": 6,
       "title": "Sessions in use",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 48
+        "y": 17
       },
-      "description": "Surviving sessions. Classes are snat, l7_proxy, port_mapping, and hairpin.",
+      "description": "",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -683,7 +432,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (packet_class) (cubesandbox_network_sessions_in_use{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",sandbox_ip=~\"${sandbox_ip:regex}\"})",
+          "expr": "sum by (packet_class) (cubesandbox_network_sessions_in_use{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"})",
           "legendFormat": "{{packet_class}}",
           "range": true,
           "instant": false,
@@ -715,87 +464,16 @@
       }
     },
     {
-      "id": 14,
-      "title": "SNAT ports",
-      "type": "row",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 56
-      },
-      "description": "",
-      "collapsed": false,
-      "panels": []
-    },
-    {
-      "id": 15,
-      "title": "Unused ports / capacity",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 57
-      },
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "cubesandbox_network_snat_ports_unused{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",snat_ip=~\"${snat_ip:regex}\"}",
-          "legendFormat": "{{node}} {{snat_ip}} unused",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        },
-        {
-          "refId": "B",
-          "expr": "cubesandbox_network_snat_ports_capacity{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",snat_ip=~\"${snat_ip:regex}\"}",
-          "legendFormat": "{{node}} {{snat_ip}} capacity",
-          "range": true,
-          "instant": false,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "noValue": "No sample / not exported",
-          "color": {
-            "mode": "palette-classic"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 16,
-      "title": "Port occupancy",
+      "id": 7,
+      "title": "SNAT port occupancy",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 57
+        "y": 17
       },
-      "description": "Node-IP-wide physical source-port occupancy. One port number can be reused for different destinations. Alert on allocation failures.",
+      "description": "",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -803,7 +481,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * (1 - cubesandbox_network_snat_ports_unused{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",snat_ip=~\"${snat_ip:regex}\"} / (cubesandbox_network_snat_ports_capacity{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",snat_ip=~\"${snat_ip:regex}\"} > 0))",
+          "expr": "100 * (1 - cubesandbox_network_snat_ports_unused{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",snat_ip=~\"${snat_ip}\"} / (cubesandbox_network_snat_ports_capacity{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",snat_ip=~\"${snat_ip}\"} > 0))",
           "legendFormat": "{{node}} {{snat_ip}}",
           "range": true,
           "instant": false,
@@ -832,6 +510,97 @@
           "mode": "multi",
           "sort": "desc"
         }
+      }
+    },
+    {
+      "id": 8,
+      "title": "SNAT allocation failures",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 25
+      },
+      "description": "",
+      "interval": "2m",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(cubesandbox_network_sandbox_snat_alloc_failures_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval]))",
+          "legendFormat": "Failures/s",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "title": "Egress throughput by sandbox",
+      "type": "table",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 33
+      },
+      "description": "",
+      "interval": "2m",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (cluster, node, sandbox_ip) (8 * rate(cubesandbox_network_sandbox_egress_bytes_total{job=\"cubesandbox-network\",cluster=~\"${cluster}\",node=~\"${node}\",sandbox_ip=~\"${sandbox_ip}\"}[$__rate_interval]))",
+          "legendFormat": "Egress",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bps",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
       }
     }
   ]

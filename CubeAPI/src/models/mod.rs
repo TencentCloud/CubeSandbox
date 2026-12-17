@@ -2281,6 +2281,15 @@ pub struct TemplateDetail {
     pub aliases: Vec<String>,
 }
 
+/// One extra /etc/hosts entry supplied when creating a template.
+#[derive(Debug, Deserialize, ToSchema, Clone)]
+pub struct TemplateHost {
+    /// Address written into /etc/hosts.
+    pub ip: String,
+    /// Names that resolve to `ip`.
+    pub hostnames: Vec<String>,
+}
+
 /// Body for POST /templates (create from image).
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct CreateTemplateRequest {
@@ -2357,6 +2366,11 @@ pub struct CreateTemplateRequest {
     /// Container DNS nameservers.
     #[serde(default)]
     pub dns: Option<Vec<String>>,
+    /// Extra /etc/hosts entries for sandboxes created from this template.
+    /// Each entry is an address plus the names that resolve to it. Cubelet
+    /// writes them at start; they are not stored in the rootfs image.
+    #[serde(default)]
+    pub hosts: Option<Vec<TemplateHost>>,
     /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
     /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
     /// domain limited to one port and protocol (`host:port:tcp`,

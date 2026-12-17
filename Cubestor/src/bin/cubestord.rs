@@ -142,19 +142,27 @@ fn print_usage() {
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend ublk --listen ADDR:PORT --backend local --dir DIR\n\n\
-         Common: --threads N --conn-batch N --metrics --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
+         Common: --threads N --conn-batch N --metrics --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
          \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
          \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
          Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N]\n\
          Frontend nbd: --listen ADDR:PORT (default 127.0.0.1:10809)\n\
          Frontend ublk: --listen ADDR:PORT (default 127.0.0.1:10810) [--io-queues N] [--queue-depth N]\n\
-         Backend overlay: --local-dir DIR --shared-dir DIR [--follow[=BOOL]]\n\
+         Backend overlay: --local-dir DIR [--follow[=BOOL]] and one of:\n\
+         \x20        --shared-dir DIR | --shared-plugin-so FILE [--shared-plugin-so-config CONFIG] | --shared-plugin-grpc ENDPOINT\n\
          \x20        [--shared-fallback-low MB] [--shared-fallback-high MB]\n\
          \x20        [--shared-cache off|all]  (default all)\n\
          \x20        [--shared-cache-max-io SIZE]  (default 256K, 0 = unlimited)\n\
          \x20        [--shared-meta-cache SIZE]    (default 256M, 0 = disabled)\n\
+         \x20        [--local-prealloc-window SIZE] (default 8M, 0 = disabled)\n\
+         \x20        [--local-block-remap[=BOOL]]   (default true)\n\
          \x20        [--reclaim 0|1|2] [--reclaim-low MB] [--reclaim-high MB] [--reclaim-interval SEC]\n\
-         Backend local: --dir DIR [--follow[=BOOL]]\n\
+         Backend local: --dir DIR [--follow[=BOOL]] [--local-prealloc-window SIZE]\n\
+         Local cache (overlay and local):\n\
+         \x20        [--local-cache-policy writeback|writebehind|writearound] (default writeback)\n\
+         \x20        writebehind requests asynchronous writeback, not durability on write.\n\
+         \x20        [--local-cache-writebehind-threads-max N] (1 to 64, default 4)\n\
+         \x20        [--local-cache-writebehind-threshold SIZE] (4K to 8M in multiples of 4K, default 4M)\n\
          Rate limit 0 = unlimited. Bandwidth accepts K/M/G (1024-based).\n\
          \x20        --vol-read-iops N --vol-read-bandwidth BYTES\n\
          \x20        --vol-write-iops N --vol-write-bandwidth BYTES\n\
@@ -527,6 +535,42 @@ fn run() -> Result<i32, String> {
     if !control_bound.is_empty() {
         server.set_control_endpoint(&control_bound);
     }
+    let metrics_server = if common.collect_metrics(runtime.debug) {
+        if let Some(addr) = common.metrics_listen {
+            if common.multi_instance && !common.metrics_listen_explicit {
+                observe::info(format_args!(
+                    "metrics HTTP listen skipped in multi-instance mode (set metrics-listen explicitly to enable)"
+                ));
+                None
+            } else {
+                match observe::MetricsServer::start(addr) {
+                    Ok(srv) => {
+                        observe::info(format_args!(
+                            "metrics HTTP listening on {}",
+                            srv.local_addr()
+                        ));
+                        Some(srv)
+                    }
+                    Err(err) if !common.metrics_listen_explicit => {
+                        observe::warn(format_args!("metrics HTTP listen {addr} skipped: {err}"));
+                        None
+                    }
+                    Err(err) => {
+                        drop(control);
+                        server.shutdown();
+                        return fail_startup(
+                            &mut notify,
+                            format!("metrics HTTP listen {addr}: {err}"),
+                        );
+                    }
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let endpoint = server.bound_endpoint().unwrap_or_default();
     let _instance_guard = match register_instance(&endpoint) {
         Ok(guard) => guard,
@@ -556,6 +600,7 @@ fn run() -> Result<i32, String> {
 
     observe::info(format_args!("cubestord stopping"));
     observe::log_snapshot();
+    drop(metrics_server);
     drop(control);
     server.shutdown();
     if let Some(ref pf) = common.pidfile {

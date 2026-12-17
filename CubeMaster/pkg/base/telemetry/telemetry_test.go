@@ -193,9 +193,12 @@ func TestGinMiddlewareTracesSandboxDelete(t *testing.T) {
 	r := gin.New()
 	r.Use(GinMiddleware())
 	r.DELETE("/cube/sandbox", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	// The :sandbox_id variant is a separate tracedRoutes key; registering it
+	// here catches a key/path mismatch that would silently drop its spans.
+	r.DELETE("/cube/sandbox/:sandbox_id", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	r.DELETE("/cube/template", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 
-	for _, path := range []string{"/cube/sandbox", "/cube/template"} {
+	for _, path := range []string{"/cube/sandbox", "/cube/sandbox/sbx-1", "/cube/template"} {
 		req := httptest.NewRequest(http.MethodDelete, path, nil)
 		req.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
 		r.ServeHTTP(httptest.NewRecorder(), req)
@@ -203,18 +206,32 @@ func TestGinMiddlewareTracesSandboxDelete(t *testing.T) {
 	flush()
 
 	spans := exp.snapshot()
-	if len(spans) != 1 {
-		t.Fatalf("want one sandbox delete span, got %d", len(spans))
+	if len(spans) != 2 {
+		t.Fatalf("want the two sandbox delete spans, got %d", len(spans))
 	}
-	span := spans[0]
-	if span.Name() != "DELETE /cube/sandbox" || span.SpanKind() != trace.SpanKindServer {
-		t.Fatalf("unexpected span %q (%v)", span.Name(), span.SpanKind())
+	byName := make(map[string]sdktrace.ReadOnlySpan, len(spans))
+	for _, span := range spans {
+		byName[span.Name()] = span
 	}
-	if got := span.Parent().SpanID().String(); got != "00f067aa0ba902b7" {
-		t.Errorf("parent span ID = %q, want incoming traceparent span ID", got)
-	}
-	if got := attr(t, span, "http.response.status_code").AsInt64(); got != http.StatusNoContent {
-		t.Errorf("HTTP response status = %d, want %d", got, http.StatusNoContent)
+
+	for _, name := range []string{"DELETE /cube/sandbox", "DELETE /cube/sandbox/:sandbox_id"} {
+		span, ok := byName[name]
+		if !ok {
+			names := make([]string, 0, len(spans))
+			for _, span := range spans {
+				names = append(names, span.Name())
+			}
+			t.Fatalf("missing span %q, got %v", name, names)
+		}
+		if span.SpanKind() != trace.SpanKindServer {
+			t.Errorf("%s: span kind = %v, want server", name, span.SpanKind())
+		}
+		if id := span.Parent().SpanID().String(); id != "00f067aa0ba902b7" {
+			t.Errorf("%s: parent span ID = %q, want incoming traceparent span ID", name, id)
+		}
+		if status := attr(t, span, "http.response.status_code").AsInt64(); status != http.StatusNoContent {
+			t.Errorf("%s: HTTP response status = %d, want %d", name, status, http.StatusNoContent)
+		}
 	}
 }
 

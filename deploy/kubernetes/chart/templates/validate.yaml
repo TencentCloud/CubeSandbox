@@ -958,3 +958,16 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if and .Release.IsUpgrade (.Values.observability).enabled (not ((.Values.observability).logs).enabled) }}
+{{- $obsFullname := include "cube.fullname" . }}
+{{- range $claim := list (printf "%s-loki-data" $obsFullname) (printf "%s-elasticsearch-data" $obsFullname) }}
+{{- $livePVC := lookup "v1" "PersistentVolumeClaim" $.Release.Namespace $claim }}
+{{- if $livePVC }}
+{{- $ownerRelease := dig "metadata" "annotations" "meta.helm.sh/release-name" "" $livePVC }}
+{{- $policy := dig "metadata" "annotations" "helm.sh/resource-policy" "" $livePVC }}
+{{- if and (eq $ownerRelease $.Release.Name) (ne $policy "keep") }}
+{{- fail (printf "observability.logs.enabled defaults to false, which would delete existing log PVC %q because it does not carry helm.sh/resource-policy: keep. Pass --set observability.logs.enabled=true to keep logs active, or annotate the PVC (kubectl -n %s annotate pvc %s helm.sh/resource-policy=keep) before disabling logs." $claim $.Release.Namespace $claim) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -509,6 +509,9 @@ Optional:
   `SDK_E2E_VOLUME_PLUGIN_BIN` (default
   `/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-s3`) and
   `SDK_E2E_VOLUME_BASE_DIR` (default `/data/cube-shared/volume`).
+  If Cubelet's `state` directory differs from `/data/cubelet/state`, set
+  `SDK_E2E_CUBELET_STATE_DIR` to match it. The simulated reboot temporarily
+  overlays its `.boot_id` in Cubelet's mount namespace to preserve live tasks.
 - `SDK_E2E_RESTART_POLICY_WAIT`: seconds to wait for one restart-status
   transition. Defaults to `300`.
 

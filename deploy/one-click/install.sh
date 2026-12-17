@@ -1181,8 +1181,9 @@ check_hardware_preflight() {
   fi
 
   local mem_total_kb
-  mem_total_kb="$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
-  
+  mem_total_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+  [[ "${mem_total_kb}" =~ ^[0-9]+$ ]] || mem_total_kb=0
+
   local min_mem_kb=7500000
   if [[ -n "${CUBE_MIN_MEMORY_KB:-}" ]]; then
     if [[ "${CUBE_MIN_MEMORY_KB}" =~ ^[0-9]+$ ]] && [[ "${CUBE_MIN_MEMORY_KB}" -gt 0 ]]; then
@@ -2696,13 +2697,32 @@ if [[ "${CUBE_OPS_STORE_BACKEND}" == "fs" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_STORE_FS_SIGNING_KEY" "${CUBE_OPS_STORE_FS_SIGNING_KEY}"
 fi
 
-# Observability runtime env (OTel Collector / Prometheus / Loki or Elasticsearch / Grafana).
+# Observability runtime env (OTel Collector / Prometheus / optional Loki or Elasticsearch / Grafana).
 ONE_CLICK_ENABLE_OBSERVABILITY="${ONE_CLICK_ENABLE_OBSERVABILITY:-0}"
 case "${ONE_CLICK_ENABLE_OBSERVABILITY}" in
   0|1) ;;
   *) die "ONE_CLICK_ENABLE_OBSERVABILITY must be 0 or 1 (got: '${ONE_CLICK_ENABLE_OBSERVABILITY}')" ;;
 esac
 upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_ENABLE_OBSERVABILITY" "${ONE_CLICK_ENABLE_OBSERVABILITY}"
+
+if [[ -z "${CUBE_LOGS_ENABLED:-}" ]]; then
+  if [[ -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" ||
+        -n "${CUBE_LOGS_ES_ENDPOINT:-}" ||
+        -n "${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}" ||
+        -f /etc/systemd/system/cube-sandbox-loki.service ||
+        -f /etc/systemd/system/cube-sandbox-elasticsearch.service ]] || \
+     grep -Eq 'otlp_http/logs|elasticsearch/logs' /etc/cube-sandbox/otelcol/otelcol.yaml /etc/cube-sandbox/otelcol.yaml 2>/dev/null; then
+    CUBE_LOGS_ENABLED=1
+    log "WARNING: CUBE_LOGS_ENABLED was unset on an existing log-enabled host; preserving CUBE_LOGS_ENABLED=1 (set CUBE_LOGS_ENABLED=0 to disable logs)"
+  else
+    CUBE_LOGS_ENABLED=0
+  fi
+fi
+case "${CUBE_LOGS_ENABLED}" in
+  0|1) ;;
+  *) die "CUBE_LOGS_ENABLED must be 0 or 1 (got: '${CUBE_LOGS_ENABLED}')" ;;
+esac
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_LOGS_ENABLED" "${CUBE_LOGS_ENABLED}"
 
 _logs_backend_explicit=0
 if [[ -n "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[CUBE_LOGS_BACKEND]+x}" ||
@@ -2753,7 +2773,7 @@ elif one_click_observability_intent_declared ONE_CLICK_OBSERVABILITY_ROLE; then
 fi
 for _obs_key in "${ONE_CLICK_OBSERVABILITY_INTENT_KEYS[@]}"; do
   case "${_obs_key}" in
-    CUBE_LOGS_BACKEND|ONE_CLICK_OBSERVABILITY_ROLE) continue ;;
+    CUBE_LOGS_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_OBSERVABILITY_ROLE) continue ;;
   esac
   if [[ -n "${!_obs_key:-}" ]]; then
     upsert_env_kv "${RUNTIME_ENV_FILE}" "${_obs_key}" "${!_obs_key}"

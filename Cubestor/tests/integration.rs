@@ -31,8 +31,8 @@ use cubestor::backend::overlay::format::{
     cubestor_is_block, volume_image_len, CubestorInfo as CubestorHeader, CUBESTOR_ABSENT,
     CUBESTOR_BLOCK_SIZE, CUBESTOR_DATA_ALIGNMENT, CUBESTOR_FROM_SHARED, CUBESTOR_G_F_FULL,
     CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE, CUBESTOR_L_F_DELTA, CUBESTOR_L_F_FALLBACK,
-    CUBESTOR_L_F_FOLLOW, CUBESTOR_METADATA_ALIGNMENT, CUBESTOR_OFF_ENDIAN, CUBESTOR_OFF_MAGIC,
-    CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
+    CUBESTOR_L_F_FOLLOW, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_METADATA_ALIGNMENT,
+    CUBESTOR_OFF_ENDIAN, CUBESTOR_OFF_MAGIC, CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
 };
 use cubestor::backend::overlay::OverlayBackend;
 use cubestor::config;
@@ -1029,6 +1029,761 @@ fn test_clone_from_shared_without_local_then_prepare() {
     assert_eq!(rc, 0, "prepared clone sync failed: {err}");
 }
 
+fn local_cache_config(env: &TestEnv, backend: &str) -> PathBuf {
+    let dirs = match backend {
+        "local" => format!("dir = {}", env.local.display()),
+        "overlay" => format!(
+            "local-dir = {}\nshared-dir = {}",
+            env.local.display(),
+            env.shared.display()
+        ),
+        "grpc" => format!(
+            "local-dir = {}\nshared-plugin-grpc = {}",
+            env.local.display(),
+            cubestor_shared_fs_grpc::spawn(&env.shared).unwrap()
+        ),
+        _ => unreachable!(),
+    };
+    let backend = if backend == "grpc" {
+        "overlay"
+    } else {
+        backend
+    };
+    let path = env.root.join("cubestord.conf");
+    fs::write(
+        &path,
+        format!(
+            "[backend]\ntype = {backend}\n{dirs}\n\
+             local-cache-policy = writearound\nlocal-cache-writebehind-threshold = 512K\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn cache_cli_ok(conf: &str, args: &[&str]) -> String {
+    let mut cmd = vec!["--config", conf];
+    cmd.extend_from_slice(args);
+    let (rc, out, err) = run_cli(&cmd);
+    assert_eq!(rc, 0, "{cmd:?}: {err}");
+    out
+}
+
+fn cache_cli_err(conf: &str, args: &[&str], expected: &str) {
+    let mut cmd = vec!["--config", conf];
+    cmd.extend_from_slice(args);
+    let (rc, _, err) = run_cli(&cmd);
+    assert_ne!(rc, 0, "{cmd:?}");
+    assert!(err.contains(expected), "{cmd:?}: {err}");
+}
+
+// A shared image has no local header at all, distinct from a local (inherit, 0).
+fn assert_cache_header(path: &Path, global: (u32, u32), local: Option<(u32, u32)>) {
+    let info = image_header(path);
+    assert_eq!(
+        (
+            info.global_cache_policy,
+            info.global_cache_writebehind_threshold
+        ),
+        global,
+        "global cache: {path:?}"
+    );
+    assert_eq!(info.local_header_present, local.is_some(), "{path:?}");
+    assert_eq!(
+        (
+            info.local_cache_policy,
+            info.local_cache_writebehind_threshold
+        ),
+        local.unwrap_or_default(),
+        "local cache: {path:?}"
+    );
+}
+
+fn assert_cache_info(section: &str, global: (u32, u32), local: (u32, u32)) {
+    for (prefix, (policy, threshold)) in [("global", global), ("local", local)] {
+        let mode = ["inherit", "writeback", "writebehind", "writearound"][policy as usize];
+        for line in [
+            format!("{prefix}_cache_policy {mode}"),
+            format!("{prefix}_cache_writebehind_threshold {threshold}"),
+        ] {
+            assert!(
+                section.lines().any(|s| s == line),
+                "missing {line}: {section}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_local_cache_create_import_clone_and_info() {
+    for backend in ["overlay", "grpc", "local"] {
+        let env = TestEnv::new("cache-create");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        let ok = |args: &[&str]| cache_cli_ok(conf, args);
+        let check = |name: &str, policy: u32, threshold: u32| {
+            let template = (policy, threshold);
+            assert_cache_header(&env.local.join(name), template, Some(template));
+            let out = ok(&["info", "--name", name]);
+            let local = if backend != "local" {
+                assert_cache_header(&env.shared.join(name), template, None);
+                let (local, shared) = out.split_once("layer shared\n").unwrap();
+                assert_cache_info(shared, template, (0, 0));
+                local
+            } else {
+                out.as_str()
+            };
+            assert_cache_info(local, template, template);
+        };
+
+        // Daemon defaults are not volume overrides, even with --config.
+        ok(&["create", "--size", "4K", "--name", "plain"]);
+        check("plain", 0, 0);
+        ok(&["clone", "plain", "plaincopy"]);
+        check("plaincopy", 0, 0);
+        ok(&[
+            "create",
+            "--size",
+            "4K",
+            "--name",
+            "base",
+            "--local-cache-policy",
+            "writebehind",
+            "--local-cache-writebehind-threshold=4K",
+        ]);
+        check("base", 2, 4096);
+        ok(&["resize", "--name", "base", "--size", "8K"]);
+        check("base", 2, 4096);
+        // Even a FULL Cubestor import creates a new image, not a clone.
+        let source = env.local.join("base");
+        assert_ne!(image_header(&source).global_flags & CUBESTOR_G_F_FULL, 0);
+        ok(&[
+            "import",
+            "--file",
+            source.to_str().unwrap(),
+            "--name",
+            "fresh",
+        ]);
+        check("fresh", 0, 0);
+        ok(&[
+            "import",
+            "--file",
+            source.to_str().unwrap(),
+            "--name",
+            "freshpolicy",
+            "--local-cache-policy=writeback",
+        ]);
+        check("freshpolicy", 1, 0);
+
+        let raw = env.root.join("disk.raw");
+        fs::write(&raw, [7u8; 4096]).unwrap();
+        let raw = raw.to_str().unwrap();
+        ok(&["import", "--file", raw, "--name", "plainimport"]);
+        check("plainimport", 0, 0);
+        ok(&[
+            "import",
+            "--file",
+            raw,
+            "--name",
+            "imported",
+            "--local-cache-policy=writeback",
+            "--local-cache-writebehind-threshold",
+            "8M",
+        ]);
+        check("imported", 1, 8 * 1024 * 1024);
+
+        // Omission copies each stored field; explicit inherit or zero clears only that field.
+        ok(&["clone", "base", "copy"]);
+        check("copy", 2, 4096);
+        ok(&["clone", "base", "policy", "--local-cache-policy=inherit"]);
+        check("policy", 0, 4096);
+        ok(&[
+            "clone",
+            "base",
+            "threshold",
+            "--local-cache-writebehind-threshold",
+            "0",
+        ]);
+        check("threshold", 2, 0);
+        ok(&[
+            "clone",
+            "base",
+            "both",
+            "--local-cache-policy",
+            "writearound",
+            "--local-cache-writebehind-threshold=12K",
+        ]);
+        check("both", 3, 12288);
+        check("base", 2, 4096);
+    }
+}
+
+#[test]
+fn test_local_cache_shared_only_import_then_prepare() {
+    let env = TestEnv::new("cache-shared-import");
+    let raw = env.root.join("disk.raw");
+    fs::write(&raw, [7u8; 4096]).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "import",
+        "--file",
+        raw.to_str().unwrap(),
+        "--dir",
+        env.shared.to_str().unwrap(),
+        "--name",
+        "imported",
+        "--local-cache-policy=writebehind",
+        "--local-cache-writebehind-threshold=32K",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let template = (2, 32768);
+    let local = env.local.join("imported");
+    assert!(!local.exists());
+    assert_cache_header(&env.shared.join("imported"), template, None);
+    let conf = local_cache_config(&env, "overlay");
+    cache_cli_ok(conf.to_str().unwrap(), &["prepare", "--name", "imported"]);
+    assert_cache_header(&local, template, Some(template));
+
+    // A second node can select its own daemon policy without changing the
+    // first node's copy or the shared template. The threshold stays independent.
+    let other = env.root.join("other-node");
+    fs::create_dir(&other).unwrap();
+    let other_conf = env.root.join("other.conf");
+    fs::write(&other_conf, format!(
+        "[backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\nlocal-cache-policy = writeback\n",
+        other.display(), env.shared.display()
+    )).unwrap();
+    cache_cli_ok(
+        other_conf.to_str().unwrap(),
+        &[
+            "prepare",
+            "--name",
+            "imported",
+            "--local-cache-policy=inherit",
+        ],
+    );
+    assert_cache_header(&other.join("imported"), template, Some((0, 32768)));
+    assert_cache_header(&local, template, Some(template));
+    assert_cache_header(&env.shared.join("imported"), template, None);
+}
+
+#[test]
+fn test_local_cache_overlay_sync_shared_only_clone_and_prepare() {
+    let env = TestEnv::new("cache-prepare");
+    let conf = local_cache_config(&env, "overlay");
+    check_cache_materialization(&env, conf.to_str().unwrap());
+}
+
+#[test]
+fn test_local_cache_plugin_sync_shared_only_clone_and_prepare() {
+    // Exercise the SharedStore clone and staged prepare paths via gRPC.
+    let env = TestEnv::new("cache-prepare-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    check_cache_materialization(&env, conf.to_str().unwrap());
+}
+
+fn check_cache_materialization(env: &TestEnv, conf: &str) {
+    let ok = |args: &[&str]| cache_cli_ok(conf, args);
+    ok(&[
+        "create",
+        "--size",
+        "4K",
+        "--name",
+        "source",
+        "--local-cache-policy=writebehind",
+        "--local-cache-writebehind-threshold",
+        "16K",
+    ]);
+    ok(&["sync", "--name", "source"]);
+    let template = (2, 16384);
+    assert_cache_header(&env.local.join("source"), template, Some(template));
+    assert_cache_header(&env.shared.join("source"), template, None);
+    ok(&[
+        "clone",
+        "source",
+        "withlocal",
+        "--follow",
+        "true",
+        "--local-cache-policy=inherit",
+    ]);
+    assert_cache_header(&env.local.join("withlocal"), (0, 16384), Some((0, 16384)));
+    assert_cache_header(&env.shared.join("withlocal"), (0, 16384), None);
+    fs::remove_file(env.local.join("source")).unwrap();
+
+    // A shared-only clone stores its own template before any local image exists.
+    for (name, flag, expected) in [
+        ("policy", "--local-cache-policy=writeback", (1, 16384)),
+        (
+            "threshold",
+            "--local-cache-writebehind-threshold=4K",
+            (2, 4096),
+        ),
+        ("inherit", "--local-cache-policy=inherit", (0, 16384)),
+        ("zero", "--local-cache-writebehind-threshold=0", (2, 0)),
+    ] {
+        ok(&["clone", "source", name, flag]);
+        let local = env.local.join(name);
+        assert!(!local.exists());
+        assert_cache_header(&env.shared.join(name), expected, None);
+        ok(&["prepare", "--name", name]);
+        assert_cache_header(&local, expected, Some(expected));
+    }
+    let child = env.local.join("child");
+    ok(&["clone", "source", "child"]);
+    assert!(!env.local.join("source").exists());
+    assert!(!child.exists());
+    assert_cache_header(&env.shared.join("child"), template, None);
+    // Only omitted fields fall back to Global, including when the other field
+    // explicitly requests the daemon default.
+    for (flag, expected) in [
+        ("--local-cache-policy=inherit", (0, 16384)),
+        ("--local-cache-writebehind-threshold=0", (2, 0)),
+        ("--local-cache-policy=writeback", (1, 16384)),
+        ("--local-cache-writebehind-threshold=4K", (2, 4096)),
+    ] {
+        ok(&["prepare", "--name", "child", flag]);
+        assert_cache_header(&child, template, Some(expected));
+        fs::remove_file(&child).unwrap();
+    }
+    ok(&[
+        "prepare",
+        "--name",
+        "child",
+        "--local-cache-policy",
+        "writeback",
+        "--local-cache-writebehind-threshold=64K",
+    ]);
+    assert_cache_header(&child, template, Some((1, 65536)));
+    let out = ok(&["info", "--name", "child"]);
+    let (local, shared) = out.split_once("layer shared\n").unwrap();
+    assert_cache_info(local, template, (1, 65536));
+    assert_cache_info(shared, template, (0, 0));
+    let original = fs::read(&child).unwrap();
+    ok(&["prepare", "--name", "child"]);
+    ok(&[
+        "prepare",
+        "--name",
+        "child",
+        "--local-cache-policy=writeback",
+    ]);
+    ok(&[
+        "prepare",
+        "--name",
+        "child",
+        "--local-cache-writebehind-threshold=65536",
+    ]);
+    for (flag, requested, stored) in [
+        (
+            "--local-cache-policy=writearound",
+            "writearound",
+            "writeback",
+        ),
+        ("--local-cache-writebehind-threshold=4K", "4096", "65536"),
+        (
+            "--local-cache-policy=writebehind",
+            "writebehind",
+            "writeback",
+        ),
+        ("--local-cache-writebehind-threshold=16K", "16384", "65536"),
+        ("--local-cache-policy=inherit", "inherit", "writeback"),
+        ("--local-cache-writebehind-threshold=0", "0", "65536"),
+    ] {
+        let (rc, _, err) = run_cli(&["--config", conf, "prepare", "--name", "child", flag]);
+        assert_ne!(rc, 0, "{flag}");
+        assert!(
+            err.contains(flag.split_once('=').unwrap().0)
+                && err.contains(&format!("requested {requested}, stored {stored}")),
+            "{err}"
+        );
+        assert_eq!(fs::read(&child).unwrap(), original);
+    }
+    ok(&["sync", "--name", "child"]);
+    assert_cache_header(&child, template, Some((1, 65536)));
+    assert_cache_header(&env.shared.join("child"), template, None);
+
+    // A parent's node-specific overrides must not follow its descendants.
+    ok(&["clone", "child", "grandchild"]);
+    assert_cache_header(&env.local.join("grandchild"), template, Some(template));
+    assert_cache_header(&env.shared.join("grandchild"), template, None);
+    ok(&["clone", "child", "partial", "--local-cache-policy=inherit"]);
+    assert_cache_header(&env.local.join("partial"), (0, 16384), Some((0, 16384)));
+    assert_cache_header(&env.shared.join("partial"), (0, 16384), None);
+
+    fs::remove_file(&child).unwrap();
+    ok(&["prepare", "--name", "child"]);
+    assert_cache_header(&child, template, Some(template));
+    fs::remove_file(&child).unwrap();
+    ok(&[
+        "prepare",
+        "--name",
+        "child",
+        "--local-cache-policy=inherit",
+        "--local-cache-writebehind-threshold=0",
+    ]);
+    // Matching daemon defaults are not a match for stored inheritance.
+    for flag in [
+        "--local-cache-policy=writearound",
+        "--local-cache-writebehind-threshold=512K",
+    ] {
+        cache_cli_err(conf, &["prepare", "--name", "child", flag], "stored");
+    }
+    assert_cache_header(&child, template, Some((0, 0)));
+    ok(&[
+        "prepare",
+        "--name",
+        "source",
+        "--local-cache-policy=writearound",
+        "--local-cache-writebehind-threshold",
+        "8192",
+    ]);
+    let source = env.local.join("source");
+    assert_cache_header(&source, template, Some((3, 8192)));
+
+    // A published image with a short local header must not be replaced by
+    // prepare, even when a complete shared baseline is available.
+    let offset = image_header(&source).local_header_begin as usize;
+    let mut bytes = fs::read(&source).unwrap();
+    let truncated = &bytes[..offset + CUBESTOR_HEADER_SIZE - 1];
+    assert!(cubestor::backend::overlay::format::load_image_bytes(truncated).is_err());
+    fs::write(&source, truncated).unwrap();
+    cache_cli_err(conf, &["prepare", "--name", "source"], "read local header");
+    assert_eq!(fs::read(&source).unwrap(), truncated);
+
+    // A fully readable zero page, in contrast, is an absent local header.
+    bytes[offset..offset + CUBESTOR_HEADER_SIZE].fill(0);
+    fs::write(&source, bytes).unwrap();
+    ok(&["prepare", "--name", "source"]);
+    assert_cache_header(&source, template, Some(template));
+}
+
+#[test]
+fn test_local_cache_local_prepare_distinguishes_values_from_options() {
+    let env = TestEnv::new("cache-local-prepare");
+    let conf = local_cache_config(&env, "local");
+    let conf = conf.to_str().unwrap();
+    cache_cli_ok(conf, &["prepare", "--name", "--local-cache-test"]);
+    for flag in [
+        "--local-block-remap",
+        "--local-block-remap=true",
+        "--local-block-remap=false",
+    ] {
+        cache_cli_ok(conf, &["prepare", "--name", "vol", flag]);
+        cache_cli_ok(conf, &["local", "prepare", flag, "--name", "vol"]);
+    }
+    cache_cli_ok(
+        conf,
+        &["prepare", "--local-block-remap", "false", "--name", "vol"],
+    );
+    assert!(!env.local.join("vol").exists());
+    cache_cli_err(
+        conf,
+        &["prepare", "--local-block-remap=bad"],
+        "invalid boolean",
+    );
+    for flag in [
+        "--local-cache-policy=writebehind",
+        "--local-cache-policy=inherit",
+        "--local-cache-writebehind-threshold=0",
+    ] {
+        cache_cli_err(
+            conf,
+            &[
+                "prepare",
+                "--name",
+                "--local-cache-test",
+                "--local-block-remap",
+                flag,
+            ],
+            "local-cache",
+        );
+    }
+    cache_cli_err(
+        conf,
+        &["prepare", "--name", "vol", "--unknown"],
+        "unknown option",
+    );
+    cache_cli_err(conf, &["prepare", "--name"], "needs a value");
+}
+
+#[test]
+fn test_local_cache_invalid_options_leave_no_images() {
+    for backend in ["overlay", "local"] {
+        let env = TestEnv::new("cache-invalid");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        let reject = |args: &[&str]| {
+            cache_cli_err(conf, args, "local-cache");
+            assert!(!env.local.join("bad").exists());
+            assert!(!env.shared.join("bad").exists());
+        };
+        for flag in [
+            "--local-cache-policy=invalid",
+            "--local-cache-policy=writethrough",
+            "--local-cache-writebehind-threshold=1K",
+            "--local-cache-writebehind-threshold=4097",
+            "--local-cache-writebehind-threshold=9M",
+            "--local-cache-writebehind-threshold=4G",
+        ] {
+            reject(&["create", "--size", "4K", "--name", "bad", flag]);
+        }
+        let raw = env.root.join("disk.raw");
+        fs::write(&raw, [7u8; 4096]).unwrap();
+        reject(&[
+            "import",
+            "--file",
+            raw.to_str().unwrap(),
+            "--name",
+            "bad",
+            "--local-cache-policy",
+            "invalid",
+        ]);
+        cache_cli_ok(conf, &["create", "--size", "4K", "--name", "base"]);
+        let misaligned = "--local-cache-writebehind-threshold=5K";
+        reject(&["clone", "base", "bad", misaligned]);
+        assert_cache_header(&env.local.join("base"), (0, 0), Some((0, 0)));
+        if backend == "overlay" {
+            cache_cli_ok(conf, &["sync", "--name", "base"]);
+            fs::remove_file(env.local.join("base")).unwrap();
+            reject(&["prepare", "--name", "base", misaligned]);
+            assert!(!env.local.join("base").exists());
+            assert_cache_header(&env.shared.join("base"), (0, 0), None);
+        }
+    }
+    for flag in [
+        "--local-cache-policy=writeback",
+        "--local-cache-writebehind-threshold=4K",
+    ] {
+        let (rc, _, err) = run_cli(&["--frontend", "nbd", "attach", flag]);
+        assert_ne!(rc, 0);
+        assert!(
+            err.contains("unknown option") && err.contains(flag),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn test_local_cache_writearound_rejects_small_blocks_before_creation() {
+    use cubestor::backend::overlay::format::{
+        CUBESTOR_LOCAL_OFF_CACHE_POLICY, CUBESTOR_OFF_CACHE_POLICY,
+    };
+
+    for backend in ["local", "overlay", "grpc"] {
+        let env = TestEnv::new("cache-small-blocks");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        let ok = |args: &[&str]| cache_cli_ok(conf, args);
+        let reject = |args: &[&str]| {
+            cache_cli_err(conf, args, "writearound requires");
+            assert!(!env.local.join("bad").exists());
+            assert!(!env.shared.join("bad").exists());
+        };
+        let around = "--local-cache-policy=writearound";
+        reject(&[
+            "create",
+            "--name",
+            "bad",
+            "--size",
+            "4K",
+            "--block-size",
+            "512",
+            around,
+        ]);
+
+        // The configured daemon default is writearound, but inheritance stays unresolved.
+        ok(&[
+            "create",
+            "--name",
+            "base",
+            "--size",
+            "4K",
+            "--block-size",
+            "512",
+        ]);
+        let base = env.local.join("base");
+        assert_cache_header(&base, (0, 0), Some((0, 0)));
+        reject(&[
+            "import",
+            "--file",
+            base.to_str().unwrap(),
+            "--name",
+            "bad",
+            around,
+        ]);
+        reject(&["clone", "base", "bad", around]);
+
+        // Only Global supplies the clone default, even if Local is compatible.
+        let patch_global = |path: &Path| {
+            let mut image = fs::read(path).unwrap();
+            image[CUBESTOR_OFF_CACHE_POLICY..CUBESTOR_OFF_CACHE_POLICY + 4]
+                .copy_from_slice(&3u32.to_ne_bytes());
+            fs::write(path, image).unwrap();
+        };
+        patch_global(&base);
+        if backend != "local" {
+            patch_global(&env.shared.join("base"));
+        }
+        reject(&["clone", "base", "bad"]);
+        ok(&["clone", "base", "reset", "--local-cache-policy=inherit"]);
+        assert_cache_header(&env.local.join("reset"), (0, 0), Some((0, 0)));
+        if backend == "local" {
+            continue;
+        }
+
+        // A ready layer still validates its own stored policy.
+        let mut image = fs::read(&base).unwrap();
+        let policy =
+            image_header(&base).local_header_begin as usize + CUBESTOR_LOCAL_OFF_CACHE_POLICY;
+        image[policy..policy + 4].copy_from_slice(&3u32.to_ne_bytes());
+        fs::write(&base, &image).unwrap();
+        reject(&["prepare", "--name", "base"]);
+        assert_eq!(fs::read(&base).unwrap(), image);
+        fs::remove_file(&base).unwrap();
+
+        // With no local parent the same invalid template must fail before publication.
+        reject(&["clone", "base", "bad"]);
+        reject(&["prepare", "--name", "base"]);
+        assert!(!base.exists());
+        fs::write(&base, [0u8; CUBESTOR_HEADER_SIZE]).unwrap();
+        reject(&["prepare", "--name", "base", around]);
+        assert_eq!(fs::read(&base).unwrap(), [0u8; CUBESTOR_HEADER_SIZE]);
+        ok(&["prepare", "--name", "base", "--local-cache-policy=inherit"]);
+        assert_cache_header(&base, (3, 0), Some((0, 0)));
+        ok(&["prepare", "--name", "base"]);
+    }
+}
+
+#[test]
+fn test_local_cache_sync_rejects_short_shared_header_before_publish() {
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("cache-sync-short");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        cache_cli_ok(
+            conf,
+            &[
+                "create",
+                "--name",
+                "base",
+                "--size",
+                "4K",
+                "--local-cache-policy=writebehind",
+            ],
+        );
+        let local = env.local.join("base");
+        let shared = env.shared.join("base");
+        let end = image_header(&shared).local_header_begin + CUBESTOR_HEADER_SIZE as u64;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&shared)
+            .unwrap()
+            .set_len(end - 1)
+            .unwrap();
+        let before = (fs::read(&local).unwrap(), fs::read(&shared).unwrap());
+        cache_cli_err(conf, &["sync", "--name", "base"], "read local header");
+        assert_eq!(fs::read(&local).unwrap(), before.0);
+        assert_eq!(fs::read(&shared).unwrap(), before.1);
+    }
+}
+
+#[test]
+fn test_local_cache_plugin_publishes_repairs_only_after_successful_check() {
+    let env = TestEnv::new("cache-fix-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    let conf = conf.to_str().unwrap();
+    cache_cli_ok(conf, &["create", "--name", "base", "--size", "4K"]);
+    let shared = env.shared.join("base");
+    let local = env.local.join("base");
+    let original = fs::read(&shared).unwrap();
+    let mut local_bytes = fs::read(&local).unwrap();
+    // A valid but misplaced local page is repairable on the shared side.
+    let off = image_header(&shared).local_header_begin as usize;
+    let page = off..off + CUBESTOR_HEADER_SIZE;
+    let mut misplaced = original.clone();
+    misplaced[page.clone()].copy_from_slice(&local_bytes[page]);
+    fs::write(&shared, &misplaced).unwrap();
+
+    local_bytes[CUBESTOR_OFF_MAGIC] ^= 1;
+    fs::write(&local, &local_bytes).unwrap();
+    let (rc, out, err) = run_cli(&["--config", conf, "check", "--fix", "--name", "base"]);
+    assert_eq!(rc, 2, "{out} {err}");
+    assert_eq!(fs::read(&shared).unwrap(), misplaced);
+
+    local_bytes[CUBESTOR_OFF_MAGIC] ^= 1;
+    fs::write(&local, local_bytes).unwrap();
+    cache_cli_ok(conf, &["check", "--fix", "--name", "base"]);
+    assert_eq!(fs::read(&shared).unwrap(), original);
+}
+
+#[test]
+fn test_local_cache_plugin_rejects_invalid_shared_layout_before_staging() {
+    let env = TestEnv::new("cache-invalid-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    let conf = conf.to_str().unwrap();
+    cache_cli_ok(conf, &["create", "--name", "base", "--size", "4K"]);
+    let path = env.shared.join("base");
+    let dest = env.root.join("export.raw");
+    let offset = image_header(&path).local_header_begin as usize;
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[offset] = 1; // Nonempty local page with an invalid header size.
+    fs::write(&path, &bytes).unwrap();
+    let reason = "unsupported cubestor local header size";
+    for args in [
+        &["diff", "--layer", "base"][..],
+        &["export", "base", dest.to_str().unwrap()],
+    ] {
+        cache_cli_err(conf, args, reason);
+    }
+    assert!(!dest.exists());
+    for args in [
+        &["check", "--name", "base"][..],
+        &["check", "--fix", "--name", "base"],
+    ] {
+        let mut cmd = vec!["--config", conf];
+        cmd.extend_from_slice(args);
+        let (rc, out, err) = run_cli(&cmd);
+        assert_eq!(rc, 2, "{cmd:?}: {out} {err}");
+        assert!(out.contains(reason), "{out}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    fs::remove_file(env.local.join("base")).unwrap();
+    cache_cli_err(conf, &["prepare", "--name", "base"], reason);
+    assert!(!env.local.join("base").exists());
+}
+
+#[test]
+fn test_local_cache_short_shared_header_is_not_an_absent_header() {
+    let env = TestEnv::new("cache-short-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    let conf = conf.to_str().unwrap();
+    cache_cli_ok(conf, &["create", "--name", "base", "--size", "4K"]);
+    fs::remove_file(env.local.join("base")).unwrap();
+    let path = env.shared.join("base");
+    let info = image_header(&path);
+    // A sparse but fully readable zero page is valid.
+    cache_cli_ok(conf, &["info", "--name", "base"]);
+    let len = info.local_header_begin + CUBESTOR_HEADER_SIZE as u64 - 1;
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+    let file = path.to_str().unwrap();
+    for args in [
+        &["info", "--name", "base"][..],
+        &["info", "--size", "--name", "base"],
+        &["clone", "base", "copy"],
+        &["prepare", "--name", "base"],
+        &["check", "--fix", "--file", file],
+        &["diff", file, file],
+    ] {
+        cache_cli_err(conf, args, "read local header");
+    }
+    assert_eq!(fs::metadata(&path).unwrap().len(), len);
+    assert!(!env.local.join("base").exists());
+    assert!(!env.shared.join("copy").exists());
+}
+
 #[test]
 fn test_priority_type_reclaim_and_prepare() {
     let env = TestEnv::new("priority-reclaim");
@@ -1061,13 +1816,40 @@ fn test_priority_type_reclaim_and_prepare() {
         ])
     };
 
-    let (rc, _, err) = create("source", &["--type", "snapshot"]);
+    let (rc, _, err) = create(
+        "source",
+        &[
+            "--type",
+            "snapshot",
+            "--local-cache-policy",
+            "writebehind",
+            "--local-cache-writebehind-threshold",
+            "256K",
+        ],
+    );
     assert_eq!(rc, 0, "{err}");
     assert_eq!(image_header(&env.local.join("source")).priority, 10);
     assert_eq!(image_header(&env.shared.join("source")).priority, 0);
     let (rc, _, err) = sync("source");
     assert_eq!(rc, 0, "{err}");
     assert_eq!(image_header(&env.shared.join("source")).priority, 10);
+    let template = (2, 256 * 1024);
+    fs::remove_file(env.local.join("source")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "source",
+        "--local-cache-policy=writeback",
+        "--local-cache-writebehind-threshold=0",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let (rc, _, err) = sync("source");
+    assert_eq!(rc, 0, "{err}");
+    assert_cache_header(&env.shared.join("source"), template, None);
 
     let (rc, _, err) = run_cli(&[
         "clone",
@@ -1160,7 +1942,7 @@ fn test_priority_type_reclaim_and_prepare() {
     assert!(out.contains("action=delete"), "{out}");
     assert!(!env.local.join("orphanlow").exists());
     assert!(!env.local.join("orphanhigh").exists());
-    assert!(env.local.join("source").exists());
+    assert_cache_header(&env.local.join("source"), template, Some((1, 0)));
 
     let available =
         cubestor::backend::overlay::reclaim::filesystem_available_bytes(&env.local).unwrap();
@@ -1194,6 +1976,7 @@ fn test_priority_type_reclaim_and_prepare() {
     ]);
     assert_eq!(rc, 0, "{err}");
     assert_eq!(image_header(&env.local.join("source")).priority, 10);
+    assert_cache_header(&env.local.join("source"), template, Some(template));
 }
 
 #[test]
@@ -1478,18 +2261,27 @@ fn test_high_concurrency_pipelined_rw_and_malformed_clients() {
 #[ignore = "requires root and free kernel /dev/nbd200..500"]
 fn test_kernel_nbd_attach_mmap_devices_and_detach_fence() {
     let env = TestEnv::new("kattach");
-    let (rc, _, err) = run_cli(&[
-        "create",
-        "--size",
-        "2M",
-        "--dir",
-        env.shared.to_str().unwrap(),
-        "--local-dir",
-        env.local.to_str().unwrap(),
-        "--name",
-        "kvol",
-    ]);
-    assert_eq!(rc, 0, "{err}");
+    let config = env.root.join("attach.conf");
+    fs::write(&config, format!(
+        "[frontend]\ntype = nbd\nlisten = {}\n[backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\n",
+        env.listen(), env.local.display(), env.shared.display()
+    )).unwrap();
+    let conf = config.to_str().unwrap();
+    cache_cli_ok(
+        conf,
+        &[
+            "create",
+            "--size",
+            "2M",
+            "--name",
+            "kvol",
+            "--local-cache-policy=writebehind",
+            "--local-cache-writebehind-threshold=16K",
+        ],
+    );
+    cache_cli_ok(conf, &["sync", "--name", "kvol"]);
+    // Force attach to materialize the published template, without a manual prepare.
+    fs::remove_file(env.local.join("kvol")).unwrap();
 
     let mut child = Command::new(srv_bin())
         .args([
@@ -1537,6 +2329,8 @@ fn test_kernel_nbd_attach_mmap_devices_and_detach_fence() {
     let dev = chosen_dev.expect("find free /dev/nbdN in 200..500");
 
     let (rc, out, err) = run_cli(&[
+        "--config",
+        conf,
         "--frontend",
         "nbd",
         "attach",
@@ -1615,6 +2409,7 @@ fn test_kernel_nbd_attach_mmap_devices_and_detach_fence() {
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     let status = child.wait().unwrap();
     assert!(status.success());
+    assert_cache_header(&env.local.join("kvol"), (2, 16384), Some((2, 16384)));
 }
 
 #[test]
@@ -2469,7 +3264,10 @@ fn test_regression_prepare_crash_and_corrupt_header() {
     assert_eq!(map_entry(&prepared, &info, 0), 0);
     assert_eq!(info.incompat_features, 0);
     assert_eq!(info.local_compat_features, 0);
-    assert_eq!(info.local_incompat_features, 0);
+    assert_eq!(
+        info.local_incompat_features,
+        CUBESTOR_L_INCOMPAT_BLOCK_REMAP
+    );
     assert_eq!(info.alloc_loaded_pages, 0);
     assert!(
         prepared[info.alloc_bitmap_begin as usize..info.bitmap_begin as usize]
@@ -3720,6 +4518,7 @@ fn test_combinational_write_sync_clone_matrix() {
         l512,
         "--shared-dir",
         s512,
+        "--local-block-remap=false",
         "--name",
         "cold1",
     ]);
@@ -6359,4 +7158,2363 @@ fn test_prepare_copies_journal_prefix() {
         &prepared[prefix_from..prefix_from + 16],
         b"CUBESTOR-PREFIX!"
     );
+}
+
+#[test]
+fn test_local_block_remap_lifecycle_overwrites_cache_zeroes_clone_and_sync() {
+    let env = TestEnv::new("remap-lifecycle");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // 1. `create` does NOT enable local-block-remap even when config enables it.
+    let conf_path = env.root.join("cubestord.conf");
+    fs::write(
+        &conf_path,
+        format!(
+            "[frontend]\ntype = nbd\nlisten = {}\n\n[backend]\ntype = overlay\nlocal-dir = {local}\nshared-dir = {shared}\nlocal-block-remap = true\n",
+            env.listen()
+        ),
+    )
+    .unwrap();
+    let conf = conf_path.to_str().unwrap();
+
+    let (rc, _, err) = run_cli(&["--config", conf, "create", "--size", "1M", "--name", "base"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(!image_header(&env.local.join("base")).block_remap());
+
+    // Populate 95% of `base` (244 of 256 pages) in scrambled order so shared physical
+    // block numbers are scattered and almost full, leaving 12 pages ABSENT for new writes.
+    let pages = 256usize;
+    let mut oracle = vec![[0u8; 4096]; pages];
+    {
+        let srv = env.start_server(false, false);
+        let mut c = NbdTestClient::connect(&env.listen(), "base", false);
+        for step in 0..244usize {
+            let p = (step * 73) % pages;
+            let mut blk = [0u8; 4096];
+            blk.fill(((p + 1) & 0xff) as u8);
+            blk[0] = (step & 0xff) as u8;
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            oracle[p] = blk;
+        }
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+    let (rc, _, err) = run_cli(&["--config", conf, "sync", "--name", "base"]);
+    assert_eq!(rc, 0, "{err}");
+
+    // 2. Remove local and `prepare` via config (`local-block-remap = true`): must set bit.
+    fs::remove_file(env.local.join("base")).unwrap();
+    let (rc, _, err) = run_cli(&["--config", conf, "prepare", "--name", "base"]);
+    assert_eq!(rc, 0, "{err}");
+    let prepared_hdr = image_header(&env.local.join("base"));
+    assert!(prepared_hdr.block_remap());
+    assert_eq!(
+        prepared_hdr.local_incompat_features,
+        CUBESTOR_L_INCOMPAT_BLOCK_REMAP
+    );
+
+    // `info` must display `local_incompat_features block-remap`.
+    let (rc, info_out, err) = run_cli(&["--config", conf, "info", "--name", "base"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        info_out.contains("local_incompat_features block-remap"),
+        "{info_out}"
+    );
+
+    // Repeated `prepare --local-block-remap=false` on an existing local must keep the bit.
+    let (rc, _, err) = run_cli(&[
+        "--config",
+        conf,
+        "prepare",
+        "--local-block-remap=false",
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(image_header(&env.local.join("base")).block_remap());
+
+    // 3. Clone from local parent -> child inherits `block_remap`; clone from shared-only -> target prepare decides.
+    let (rc, _, err) = run_cli(&[
+        "--config", conf, "clone", "--follow", "true", "--src", "base", "--dst", "child",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(image_header(&env.local.join("child")).block_remap());
+
+    let shared_before_map: Vec<u32> = {
+        let raw = fs::read(env.shared.join("child")).unwrap();
+        let hdr = image_header(&env.shared.join("child"));
+        (0..pages)
+            .map(|p| map_entry(&raw, &hdr, p as u32))
+            .collect()
+    };
+
+    // 4. Open `child` with `cache_shared = true`, exercise:
+    //    - random reads (copy-up with CUBESTOR_FROM_SHARED -> sequential lblks 1,2,3...)
+    //    - random overwrites of existing shared pages (including a cached page & 2nd round overwrites)
+    //    - brand-new writes on previously ABSENT shared pages
+    //    - WRITE_ZEROES on unmapped shared pages (-> CUBESTOR_ZERO) and multi-block WRITE_ZEROES on local pages
+    let absent_pages: Vec<usize> = (0..pages)
+        .filter(|&p| shared_before_map[p] == CUBESTOR_ABSENT)
+        .collect();
+    assert_eq!(absent_pages.len(), 12);
+    let present_pages: Vec<usize> = (0..pages)
+        .filter(|&p| cubestor_is_block(shared_before_map[p]))
+        .collect();
+    let cached_keep = present_pages[0];
+    let cached_then_overwrite = present_pages[1];
+    let overwrite_pages: Vec<usize> = present_pages[2..42].to_vec();
+    let zero_unmapped_shared: Vec<usize> = present_pages[42..46].to_vec();
+    let zero_local_multi: Vec<usize> = present_pages[46..50].to_vec();
+
+    {
+        let backend = OverlayBackend::open_with_fallback(&env.local, &env.shared, true, 0, 0, true)
+            .expect("open overlay");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(4),
+                conn_batch: 4,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "child", false);
+
+        // Random reads -> cached in local sequentially.
+        for &p in &[cached_keep, cached_then_overwrite] {
+            let data = c.pread((p * 4096) as u64, 4096).unwrap();
+            assert_eq!(data.as_slice(), &oracle[p]);
+        }
+
+        // Overwrite cached page + 40 scattered shared pages, then overwrite a subset a second time.
+        for (i, &p) in std::iter::once(&cached_then_overwrite)
+            .chain(overwrite_pages.iter())
+            .enumerate()
+        {
+            let mut blk = [0u8; 4096];
+            blk.fill((0x80 + (i % 60)) as u8);
+            blk[1] = (p & 0xff) as u8;
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            oracle[p] = blk;
+        }
+        for (i, &p) in overwrite_pages.iter().take(10).enumerate() {
+            let mut blk = [0u8; 4096];
+            blk.fill((0xC0 + i) as u8);
+            blk[2] = (p & 0xff) as u8;
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            oracle[p] = blk;
+        }
+
+        // Brand-new writes on previously ABSENT shared pages (all 12 -> shared becomes 100% full!).
+        for (i, &p) in absent_pages.iter().enumerate() {
+            let mut blk = [0u8; 4096];
+            blk.fill((0xE0 + i) as u8);
+            blk[3] = (p & 0xff) as u8;
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            oracle[p] = blk;
+        }
+
+        // WRITE_ZEROES on unmapped shared pages -> CUBESTOR_ZERO without local block allocation.
+        for &p in &zero_unmapped_shared {
+            assert_eq!(
+                c.cmd_nodata(NBD_CMD_WRITE_ZEROES, (p * 4096) as u64, 4096, 0),
+                0
+            );
+            oracle[p] = [0u8; 4096];
+        }
+
+        // Write locally then multi-block WRITE_ZEROES to punch holes in local blocks.
+        for &p in &zero_local_multi {
+            assert_eq!(c.pwrite((p * 4096) as u64, &[0x99u8; 4096], 0), 0);
+        }
+        let first_z = zero_local_multi[0];
+        let contiguous = zero_local_multi.windows(2).all(|w| w[1] == w[0] + 1);
+        if contiguous {
+            assert_eq!(
+                c.cmd_nodata(
+                    NBD_CMD_WRITE_ZEROES,
+                    (first_z * 4096) as u64,
+                    (zero_local_multi.len() * 4096) as u32,
+                    0,
+                ),
+                0
+            );
+        } else {
+            for &p in &zero_local_multi {
+                assert_eq!(
+                    c.cmd_nodata(NBD_CMD_WRITE_ZEROES, (p * 4096) as u64, 4096, 0),
+                    0
+                );
+            }
+        }
+        for &p in &zero_local_multi {
+            oracle[p] = [0u8; 4096];
+        }
+
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    // Verify local_map properties before sync:
+    {
+        let raw = fs::read(env.local.join("child")).unwrap();
+        let hdr = image_header(&env.local.join("child"));
+        let keep_ent = map_entry(&raw, &hdr, cached_keep as u32);
+        assert_ne!(
+            keep_ent & CUBESTOR_FROM_SHARED,
+            0,
+            "cached_keep must retain FROM_SHARED"
+        );
+        assert_eq!(cubestor_block(keep_ent), 1);
+        assert_eq!(map_entry(&raw, &hdr, cached_then_overwrite as u32), 2);
+        for &p in &zero_unmapped_shared {
+            assert_eq!(map_entry(&raw, &hdr, p as u32), CUBESTOR_ZERO);
+        }
+    }
+
+    // 5. `check` must be clean before sync.
+    let (rc, out, err) = run_cli(&["--config", conf, "check", "--name", "child"]);
+    assert_eq!(rc, 0, "check before sync: out={out} err={err}");
+
+    // 6. `sync` child -> shared.
+    let (rc, out, err) = run_cli(&["--config", conf, "sync", "--name", "child"]);
+    assert_eq!(rc, 0, "sync failed: out={out} err={err}");
+
+    // Overwritten & zeroed existing shared pages MUST keep their exact original `sblk`!
+    {
+        let raw = fs::read(env.shared.join("child")).unwrap();
+        let hdr = image_header(&env.shared.join("child"));
+        for &p in overwrite_pages
+            .iter()
+            .chain(zero_unmapped_shared.iter())
+            .chain(zero_local_multi.iter())
+            .chain(std::iter::once(&cached_then_overwrite))
+            .chain(std::iter::once(&cached_keep))
+        {
+            assert_eq!(
+                map_entry(&raw, &hdr, p as u32),
+                shared_before_map[p],
+                "shared_map[{p}] must keep original sblk"
+            );
+        }
+        // All 12 previously absent pages now have valid unique sblks in shared.
+        for &p in &absent_pages {
+            assert!(cubestor_is_block(map_entry(&raw, &hdr, p as u32)));
+        }
+    }
+
+    // `diff` and `check` must both be clean after sync!
+    let (rc, out, err) = run_cli(&["--config", conf, "diff", "--name", "child"]);
+    assert_eq!(rc, 0, "diff after sync: out={out} err={err}");
+    let (rc, out, err) = run_cli(&["--config", conf, "check", "--name", "child"]);
+    assert_eq!(rc, 0, "check after sync: out={out} err={err}");
+
+    // 7. Cold `prepare` into a fresh local dir and verify every single page matches oracle byte-for-byte!
+    fs::remove_file(env.local.join("child")).unwrap();
+    let (rc, _, err) = run_cli(&["--config", conf, "prepare", "--name", "child"]);
+    assert_eq!(rc, 0, "{err}");
+    {
+        let srv = env.start_server(false, true);
+        let mut c = NbdTestClient::connect(&env.listen(), "child", true);
+        for (p, expected) in oracle.iter().enumerate() {
+            let got = c.pread((p * 4096) as u64, 4096).unwrap();
+            assert_eq!(got.as_slice(), expected, "cold read mismatch on page {p}");
+        }
+        c.disconnect();
+        srv.shutdown();
+    }
+}
+
+#[test]
+fn test_local_block_remap_sync_crash_retry_at_every_stage() {
+    let crash_points = [
+        "sync-after-data",
+        "sync-after-alloc",
+        "sync-after-map",
+        "sync-after-shared-header",
+    ];
+    for point in crash_points {
+        let env = TestEnv::new(&format!("remap-crash-{point}"));
+        let local = env.local.to_str().unwrap();
+        let shared = env.shared.to_str().unwrap();
+
+        let (rc, _, err) = run_cli(&[
+            "create",
+            "--size",
+            "1M",
+            "--dir",
+            shared,
+            "--local-dir",
+            local,
+            "--name",
+            "vol",
+        ]);
+        assert_eq!(rc, 0, "{err}");
+
+        // Seed 64 pages in baseline and sync.
+        let pages = 256usize;
+        let mut oracle = vec![[0u8; 4096]; pages];
+        {
+            let srv = env.start_server(false, false);
+            let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+            for (p, slot) in oracle.iter_mut().enumerate().take(64) {
+                let mut blk = [0u8; 4096];
+                blk.fill((0x10 + (p & 0x3f)) as u8);
+                assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+                *slot = blk;
+            }
+            assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+            c.disconnect();
+            srv.shutdown();
+        }
+        let (rc, _, err) = run_cli(&[
+            "sync",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol",
+        ]);
+        assert_eq!(rc, 0, "{err}");
+
+        // Re-prepare with --local-block-remap=true.
+        fs::remove_file(env.local.join("vol")).unwrap();
+        let (rc, _, err) = run_cli(&[
+            "prepare",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--local-block-remap=true",
+            "--name",
+            "vol",
+        ]);
+        assert_eq!(rc, 0, "{err}");
+
+        // Overwrite 20 existing pages, write 30 brand-new pages, zero 5 existing pages.
+        {
+            let srv = env.start_server(false, false);
+            let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+            for (p, slot) in oracle.iter_mut().enumerate().take(20) {
+                let mut blk = [0u8; 4096];
+                blk.fill((0xA0 + p) as u8);
+                assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+                *slot = blk;
+            }
+            for (p, slot) in oracle.iter_mut().enumerate().take(130).skip(100) {
+                let mut blk = [0u8; 4096];
+                blk.fill((0x50 + (p - 100)) as u8);
+                assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+                *slot = blk;
+            }
+            for (p, slot) in oracle.iter_mut().enumerate().take(25).skip(20) {
+                assert_eq!(
+                    c.cmd_nodata(NBD_CMD_WRITE_ZEROES, (p * 4096) as u64, 4096, 0),
+                    0
+                );
+                *slot = [0u8; 4096];
+            }
+            assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+            c.disconnect();
+            srv.shutdown();
+        }
+
+        // First sync crashes at `point` with exit code 99.
+        let crashed = Command::new(cli_bin())
+            .env("CUBESTOR_CRASH_AT", point)
+            .args([
+                "sync",
+                "--local-dir",
+                local,
+                "--shared-dir",
+                shared,
+                "--name",
+                "vol",
+            ])
+            .output()
+            .expect("spawn crashed sync");
+        assert_eq!(
+            crashed.status.code(),
+            Some(99),
+            "crash point {point} should exit 99: {}",
+            String::from_utf8_lossy(&crashed.stderr)
+        );
+
+        // Retry sync cleanly without crash injection.
+        let (rc, out, err) = run_cli(&[
+            "sync",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol",
+        ]);
+        assert_eq!(rc, 0, "retry after {point} failed: out={out} err={err}");
+
+        // `check` must report ZERO issues (proving zero leaked blocks in shared.alloc!).
+        let (rc, out, err) = run_cli(&[
+            "check",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol",
+        ]);
+        assert_eq!(rc, 0, "check after {point}: out={out} err={err}");
+
+        // Cold read from shared must match oracle byte-for-byte.
+        fs::remove_file(env.local.join("vol")).unwrap();
+        let (rc, _, err) = run_cli(&[
+            "prepare",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--local-block-remap=true",
+            "--name",
+            "vol",
+        ]);
+        assert_eq!(rc, 0, "{err}");
+        let srv = env.start_server(false, true);
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", true);
+        for (p, expected) in oracle.iter().enumerate() {
+            let got = c.pread((p * 4096) as u64, 4096).unwrap();
+            assert_eq!(got.as_slice(), expected, "crash {point} mismatch page {p}");
+        }
+        c.disconnect();
+        srv.shutdown();
+    }
+}
+
+#[test]
+fn test_local_block_remap_shared_fallback_sync_and_check() {
+    use std::os::unix::fs::MetadataExt;
+
+    let env = TestEnv::new("remap-fallback-e2e");
+    let shm = PathBuf::from(format!("/dev/shm/cubestor-remap-fb-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&shm);
+    fs::create_dir_all(&shm).unwrap();
+    let local = env.local.to_str().unwrap();
+    let shared = shm.to_str().unwrap();
+    assert_ne!(
+        fs::metadata(local).unwrap().dev(),
+        fs::metadata(shared).unwrap().dev(),
+        "fallback test needs local and shared on different filesystems"
+    );
+
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let pages = 256usize;
+    let mut oracle = vec![[0u8; 4096]; pages];
+    // Seed 32 pages on baseline and sync.
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).expect("open overlay");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        for (p, slot) in oracle.iter_mut().enumerate().take(32) {
+            let blk = [(0x10 + p) as u8; 4096];
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            *slot = blk;
+        }
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("vol"));
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Prepare with local-block-remap.
+    fs::remove_file(env.local.join("vol")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Step A: normal local writes on pages 0..10 (overwrite shared) and 100..110 (local-only).
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).expect("open overlay");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        for (p, slot) in oracle.iter_mut().enumerate().take(10) {
+            let blk = [(0x30 + p) as u8; 4096];
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            *slot = blk;
+        }
+        for (p, slot) in oracle.iter_mut().enumerate().take(110).skip(100) {
+            let blk = [(0x50 + (p - 100)) as u8; 4096];
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            *slot = blk;
+        }
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("vol"));
+    }
+
+    // Step B: open in forced shared_fallback, overwrite local+shared, local-only, and brand-new pages, plus write_zeroes.
+    {
+        let backend =
+            OverlayBackend::open_with_fallback(&env.local, &shm, false, u64::MAX / 4, 0, true)
+                .expect("open fallback");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .expect("start fallback server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        for p in [0usize, 1, 100, 101, 200, 201] {
+            let blk = [(0x70 + (p & 0x1f)) as u8; 4096];
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            oracle[p] = blk;
+        }
+        // Unaligned RMW during fallback on a locally-held page (102) and shared-held page (15).
+        assert_eq!(c.pwrite(102 * 4096 + 512, &[0xCCu8; 512], 0), 0);
+        oracle[102][512..1024].fill(0xCC);
+        assert_eq!(c.pwrite(15 * 4096 + 1024, &[0xDDu8; 512], 0), 0);
+        oracle[15][1024..1536].fill(0xDD);
+        // Zero during fallback on local-only (103) and shared-backed (20).
+        assert_eq!(c.cmd_nodata(NBD_CMD_WRITE_ZEROES, 103 * 4096, 4096, 0), 0);
+        oracle[103] = [0u8; 4096];
+        assert_eq!(c.cmd_nodata(NBD_CMD_WRITE_ZEROES, 20 * 4096, 4096, 0), 0);
+        oracle[20] = [0u8; 4096];
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("vol"));
+    }
+
+    assert_ne!(
+        image_header(&env.local.join("vol")).local_flags & CUBESTOR_L_F_FALLBACK,
+        0
+    );
+
+    // Step C: exit fallback (low = 0) and write again locally (reusing reclaimed slots).
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).expect("reopen normal");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        for p in [0usize, 100, 210] {
+            let blk = [(0x90 + (p & 0x0f)) as u8; 4096];
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            oracle[p] = blk;
+        }
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("vol"));
+    }
+
+    // Step D: `check` clean -> `sync` -> `check` clean -> cold read matches oracle!
+    let (rc, out, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "check before sync: out={out} err={err}");
+
+    let (rc, out, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "sync failed: out={out} err={err}");
+
+    let (rc, out, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "check after sync: out={out} err={err}");
+
+    fs::remove_file(env.local.join("vol")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).expect("open cold");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: true,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", true);
+        for (p, expected) in oracle.iter().enumerate() {
+            let got = c.pread((p * 4096) as u64, 4096).unwrap();
+            assert_eq!(got.as_slice(), expected, "fallback cold mismatch page {p}");
+        }
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    let _ = fs::remove_dir_all(&shm);
+}
+
+#[test]
+fn test_local_block_remap_multichunk_and_verify() {
+    let env = TestEnv::new("remap-multichunk-verify");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // 1 MiB (256 blocks/chunk) with --verify, then resize to 3 chunks (3 MiB).
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--verify",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "mcv",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let chunk_bytes = 256u64 * 4096;
+    let total_bytes = chunk_bytes * 3;
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "mcv",
+        "--size",
+        &total_bytes.to_string(),
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(image_header(&env.shared.join("mcv")).chunk_count, 3);
+
+    // Seed baseline data across all 3 chunks and sync.
+    {
+        let backend = OverlayBackend::open(&env.local, &env.shared, false).expect("open");
+        backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(4),
+                conn_batch: 4,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "mcv", false);
+        assert_eq!(c.pwrite(0, &[0x11; 4096], 0), 0);
+        assert_eq!(c.pwrite(chunk_bytes, &[0x22; 4096], 0), 0);
+        assert_eq!(c.pwrite(chunk_bytes * 2 + 8192, &[0x33; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "mcv",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Prepare with local-block-remap, then overwrite + new write + zero across all 3 chunks.
+    fs::remove_file(env.local.join("mcv")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "mcv",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    {
+        let backend = OverlayBackend::open(&env.local, &env.shared, false).expect("open");
+        backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(4),
+                conn_batch: 4,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "mcv", false);
+        // Chunk 0: overwrite page 0, new write page 5.
+        assert_eq!(c.pwrite(0, &[0xA1; 4096], 0), 0);
+        assert_eq!(c.pwrite(5 * 4096, &[0xA5; 4096], 0), 0);
+        // Chunk 1: zero existing page 0, new write page 10.
+        assert_eq!(c.cmd_nodata(NBD_CMD_WRITE_ZEROES, chunk_bytes, 4096, 0), 0);
+        assert_eq!(c.pwrite(chunk_bytes + 10 * 4096, &[0xB2; 4096], 0), 0);
+        // Chunk 2: overwrite page 2, new write page 0.
+        assert_eq!(c.pwrite(chunk_bytes * 2 + 8192, &[0xC3; 4096], 0), 0);
+        assert_eq!(c.pwrite(chunk_bytes * 2, &[0xC0; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "mcv",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let (rc, out, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "mcv",
+    ]);
+    assert_eq!(rc, 0, "check multichunk: out={out} err={err}");
+
+    // Cold prepare and verify every chunk under VerifyPolicy::Error (proves CRCs match!).
+    fs::remove_file(env.local.join("mcv")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "mcv",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    {
+        let backend = OverlayBackend::open(&env.local, &env.shared, false).expect("open cold");
+        backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(4),
+                conn_batch: 4,
+                readonly: true,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "mcv", true);
+        assert_eq!(c.pread(0, 4096).unwrap(), vec![0xA1; 4096]);
+        assert_eq!(c.pread(5 * 4096, 4096).unwrap(), vec![0xA5; 4096]);
+        assert_eq!(c.pread(chunk_bytes, 4096).unwrap(), vec![0u8; 4096]);
+        assert_eq!(
+            c.pread(chunk_bytes + 10 * 4096, 4096).unwrap(),
+            vec![0xB2; 4096]
+        );
+        assert_eq!(
+            c.pread(chunk_bytes * 2 + 8192, 4096).unwrap(),
+            vec![0xC3; 4096]
+        );
+        assert_eq!(c.pread(chunk_bytes * 2, 4096).unwrap(), vec![0xC0; 4096]);
+        c.disconnect();
+        srv.shutdown();
+    }
+}
+
+#[test]
+fn test_local_block_remap_randomized_matrix_clone_export_diff_and_reclaim() {
+    let env = TestEnv::new("remap-rand-matrix");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // Deterministic LCG PRNG for reproducible stress testing.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn usize(&mut self, bound: usize) -> usize {
+            (self.next() >> 16) as usize % bound
+        }
+    }
+    let mut rng = Rng(0xC0BE_5704_CAFE_BABEu64);
+
+    let pages = 512usize; // 2 MiB volume
+    let vol_bytes = pages * 4096;
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        &vol_bytes.to_string(),
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "v0",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Seed v0 with 90% scattered pages and sync to shared.
+    let mut oracle_v0 = vec![0u8; vol_bytes];
+    {
+        let srv = env.start_server(false, false);
+        let mut c = NbdTestClient::connect(&env.listen(), "v0", false);
+        for step in 0..460usize {
+            let p = (step * 197 + 13) % pages;
+            let val = ((step.wrapping_mul(31) ^ p) & 0xff) as u8;
+            let buf = vec![val; 4096];
+            assert_eq!(c.pwrite((p * 4096) as u64, &buf, 0), 0);
+            oracle_v0[p * 4096..(p + 1) * 4096].copy_from_slice(&buf);
+        }
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "v0",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Remove local v0 -> clone shared-only v0 -> v1 -> prepare v1 with local-block-remap=true.
+    fs::remove_file(env.local.join("v0")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--src",
+        "v0",
+        "--dst",
+        "v1",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(!env.local.join("v1").exists());
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "v1",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(image_header(&env.local.join("v1")).block_remap());
+
+    // Hammer v1 with 300 mixed ops: random reads (cache_shared=all), aligned writes,
+    // multi-page writes, unaligned RMW writes, WRITE_ZEROES (punch & NO_HOLE).
+    let mut oracle_v1 = oracle_v0.clone();
+    {
+        let backend = OverlayBackend::open_with_fallback(&env.local, &env.shared, true, 0, 0, true)
+            .expect("open overlay");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(4),
+                conn_batch: 4,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "v1", false);
+        for op in 0..300usize {
+            match rng.usize(5) {
+                0 => {
+                    // Random read (1..=4 pages) triggering shared-cache copy-up.
+                    let start = rng.usize(pages);
+                    let cnt = (rng.usize(4) + 1).min(pages - start);
+                    let off = (start * 4096) as u64;
+                    let got = c.pread(off, (cnt * 4096) as u32).unwrap();
+                    assert_eq!(
+                        got.as_slice(),
+                        &oracle_v1[start * 4096..(start + cnt) * 4096]
+                    );
+                }
+                1 => {
+                    // Single 4 KiB random overwrite or new write.
+                    let p = rng.usize(pages);
+                    let mut buf = vec![((op * 17 + p) & 0xff) as u8; 4096];
+                    buf[0] = (op & 0xff) as u8;
+                    assert_eq!(c.pwrite((p * 4096) as u64, &buf, 0), 0);
+                    oracle_v1[p * 4096..(p + 1) * 4096].copy_from_slice(&buf);
+                }
+                2 => {
+                    // Multi-page write (2..=6 pages).
+                    let start = rng.usize(pages - 1);
+                    let cnt = (rng.usize(5) + 2).min(pages - start);
+                    let buf = vec![((op + 0x41) & 0xff) as u8; cnt * 4096];
+                    assert_eq!(c.pwrite((start * 4096) as u64, &buf, 0), 0);
+                    oracle_v1[start * 4096..(start + cnt) * 4096].copy_from_slice(&buf);
+                }
+                3 => {
+                    // Unaligned RMW write spanning 1 or 2 pages.
+                    let off = rng.usize(vol_bytes - 6000);
+                    let len = 512 + rng.usize(5000);
+                    let buf = vec![((op + 0x91) & 0xff) as u8; len];
+                    assert_eq!(c.pwrite(off as u64, &buf, 0), 0);
+                    oracle_v1[off..off + len].copy_from_slice(&buf);
+                }
+                _ => {
+                    // WRITE_ZEROES (1..=4 pages, half with NO_HOLE).
+                    let start = rng.usize(pages);
+                    let cnt = (rng.usize(4) + 1).min(pages - start);
+                    let flags = if op % 2 == 0 { NBD_CMD_FLAG_NO_HOLE } else { 0 };
+                    assert_eq!(
+                        c.cmd_nodata(
+                            NBD_CMD_WRITE_ZEROES,
+                            (start * 4096) as u64,
+                            (cnt * 4096) as u32,
+                            flags,
+                        ),
+                        0
+                    );
+                    oracle_v1[start * 4096..(start + cnt) * 4096].fill(0);
+                }
+            }
+        }
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    // Clone unsynced v1 -> v1_unsynced (must inherit block_remap and drop DELTA), then sync v1!
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--follow",
+        "true",
+        "--src",
+        "v1",
+        "--dst",
+        "v1_unsynced",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(image_header(&env.local.join("v1_unsynced")).block_remap());
+    assert_eq!(
+        image_header(&env.local.join("v1_unsynced")).local_flags & CUBESTOR_L_F_DELTA,
+        0
+    );
+
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "v1",
+    ]);
+    assert_eq!(rc, 0, "sync v1: {err}");
+
+    // Clone synced v1 -> v2 (must inherit block_remap AND set DELTA), mutate 40 pages on v2, sync v2.
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--follow",
+        "true",
+        "--src",
+        "v1",
+        "--dst",
+        "v2",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(image_header(&env.local.join("v2")).block_remap());
+    assert_ne!(
+        image_header(&env.local.join("v2")).local_flags & CUBESTOR_L_F_DELTA,
+        0
+    );
+
+    let mut oracle_v2 = oracle_v1.clone();
+    {
+        let srv = env.start_server(true, false);
+        let mut c = NbdTestClient::connect(&env.listen(), "v2", false);
+        for step in 0..40usize {
+            let p = rng.usize(pages);
+            let buf = vec![((0xD0 + step) & 0xff) as u8; 4096];
+            assert_eq!(c.pwrite((p * 4096) as u64, &buf, 0), 0);
+            oracle_v2[p * 4096..(p + 1) * 4096].copy_from_slice(&buf);
+        }
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    // Export v2 raw BEFORE sync (tests follow + remap export path) and verify byte-exact oracle!
+    let raw_export = env.root.join("v2.raw");
+    let (rc, _, err) = run_cli(&[
+        "export",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "v2",
+        "--format",
+        "raw",
+        raw_export.to_str().unwrap(),
+    ]);
+    assert_eq!(rc, 0, "export v2: {err}");
+    assert_eq!(fs::read(&raw_export).unwrap(), oracle_v2);
+
+    // Sync v2 and v1_unsynced, check all volumes, and verify cold shared images match oracles.
+    for (name, oracle) in [("v2", &oracle_v2), ("v1_unsynced", &oracle_v1)] {
+        let (rc, _, err) = run_cli(&[
+            "sync",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            name,
+        ]);
+        assert_eq!(rc, 0, "sync {name}: {err}");
+        let (rc, out, err) = run_cli(&[
+            "check",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            name,
+        ]);
+        assert_eq!(rc, 0, "check {name}: out={out} err={err}");
+        let (rc, out, err) = run_cli(&[
+            "diff",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            name,
+        ]);
+        assert_eq!(rc, 0, "diff {name}: out={out} err={err}");
+
+        fs::remove_file(env.local.join(name)).unwrap();
+        let (rc, _, err) = run_cli(&[
+            "prepare",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--local-block-remap=true",
+            "--name",
+            name,
+        ]);
+        assert_eq!(rc, 0, "cold prepare {name}: {err}");
+        let srv = env.start_server(false, true);
+        let mut c = NbdTestClient::connect(&env.listen(), name, true);
+        let got = c.pread(0, vol_bytes as u32).unwrap();
+        assert_eq!(&got, oracle, "cold read {name} mismatch");
+        c.disconnect();
+        srv.shutdown();
+    }
+}
+
+#[test]
+fn test_local_block_remap_abnormal_incompat_headers_and_cli_rejection() {
+    use cubestor::backend::overlay::format::{store_u64, CUBESTOR_LOCAL_OFF_INCOMPAT};
+
+    let env = TestEnv::new("remap-abnormal-headers");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // 1. Create baseline volume, write data, sync.
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    {
+        let srv = env.start_server(false, false);
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        assert_eq!(c.pwrite(0, &[0x42u8; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // 2. Interrupted prepare (`prepare-before-header`) followed by retry with --local-block-remap=true.
+    fs::remove_file(env.local.join("vol")).unwrap();
+    let crashed = Command::new(cli_bin())
+        .env("CUBESTOR_CRASH_AT", "prepare-before-header")
+        .args([
+            "prepare",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--local-block-remap=false",
+            "--name",
+            "vol",
+        ])
+        .output()
+        .expect("spawn prepare crash");
+    assert_eq!(crashed.status.code(), Some(99));
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "retry prepare after crash failed: {err}");
+    assert!(image_header(&env.local.join("vol")).block_remap());
+
+    // 3. Repeated prepare in BOTH directions preserves existing valid local header feature bit.
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=false",
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(image_header(&env.local.join("vol")).block_remap());
+
+    fs::remove_file(env.local.join("vol")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=false",
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(!image_header(&env.local.join("vol")).block_remap());
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        !image_header(&env.local.join("vol")).block_remap(),
+        "repeated prepare must preserve existing non-remap image"
+    );
+
+    // Re-prepare cleanly as remap for live-sync & post-sync rejection checks.
+    fs::remove_file(env.local.join("vol")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // 4. Local backend must reject opening a block-remap image and reject the config key.
+    {
+        let lb = cubestor::backend::local::LocalBackend::open(&env.local, false).unwrap();
+        let err = cubestor::core::Backend::open(&lb, "vol", false)
+            .err()
+            .expect("local backend must refuse block-remap volume");
+        assert!(err.message.contains("local-block-remap"), "{err}");
+    }
+    let bad_conf = env.root.join("bad_local.conf");
+    fs::write(
+        &bad_conf,
+        format!("[backend]\ntype = local\ndir = {local}\nlocal-block-remap = true\n"),
+    )
+    .unwrap();
+    let (rc, _, err) = run_cli(&["--config", bad_conf.to_str().unwrap(), "list"]);
+    assert_ne!(rc, 0);
+    assert!(err.contains("local-block-remap"), "{err}");
+
+    // 5. Live sync on an open remap session: post-sync writes & write_zeroes must fail (EROFS),
+    //    reads keep working, and second sync fails with `already synced`.
+    {
+        let srv = env.start_server(false, false);
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        assert_eq!(c.pwrite(0, &[0x77u8; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+
+        let (rc, _, err) = run_cli(&[
+            "sync",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol",
+        ]);
+        assert_eq!(rc, 0, "live sync failed: {err}");
+
+        assert_ne!(
+            c.pwrite(0, &[0x88u8; 4096], 0),
+            0,
+            "write after live sync must fail"
+        );
+        assert_ne!(
+            c.cmd_nodata(NBD_CMD_WRITE_ZEROES, 0, 4096, 0),
+            0,
+            "write_zeroes after live sync must fail"
+        );
+        assert_eq!(c.pread(0, 4096).unwrap(), vec![0x77u8; 4096]);
+        c.disconnect();
+        srv.shutdown();
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_ne!(rc, 0);
+    assert!(err.contains("already synced"), "{err}");
+
+    // 6. Unknown `local_incompat_features` bit (1 << 42) must be rejected by open, info, sync,
+    //    clone, and `check --fix` (fatal exit code 2, on-disk header untouched!).
+    let local_path = env.local.join("vol");
+    let info = image_header(&local_path);
+    {
+        let mut bytes = fs::read(&local_path).unwrap();
+        let off = info.local_header_begin as usize + CUBESTOR_LOCAL_OFF_INCOMPAT;
+        store_u64(
+            &mut bytes[off..off + 8],
+            CUBESTOR_L_INCOMPAT_BLOCK_REMAP | (1u64 << 42),
+        );
+        fs::write(&local_path, &bytes).unwrap();
+    }
+    let snapshot_before = fs::read(&local_path).unwrap();
+
+    // Backend open rejects unknown bit.
+    {
+        let ob = OverlayBackend::open(&env.local, &env.shared, false).unwrap();
+        assert!(cubestor::core::Backend::open(&ob, "vol", true).is_err());
+    }
+    // `info`, `sync`, `clone` all reject unknown bit.
+    let (rc, _, err) = run_cli(&["info", "--dir", local, "--name", "vol"]);
+    assert_ne!(rc, 0, "info should reject unknown local_incompat_features");
+    assert!(err.contains("incompatible feature"), "{err}");
+
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_ne!(rc, 0, "sync should reject unknown local_incompat_features");
+    assert!(err.contains("incompatible feature"), "{err}");
+
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--src",
+        "vol",
+        "--dst",
+        "vol_clone",
+    ]);
+    assert_ne!(rc, 0, "clone should reject unknown local_incompat_features");
+    assert!(err.contains("incompatible feature"), "{err}");
+
+    // `check --fix` MUST report fatal (exit 2) and MUST NOT overwrite/rebuild the file!
+    let (rc, out, err) = run_cli(&[
+        "check",
+        "--fix",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(
+        rc, 2,
+        "check --fix must exit 2 (fatal): out={out} err={err}"
+    );
+    assert!(out.contains("unrecoverable"), "{out}");
+    assert_eq!(
+        fs::read(&local_path).unwrap(),
+        snapshot_before,
+        "check --fix must not modify image with unknown local_incompat_features"
+    );
+}
+
+#[test]
+fn test_local_block_remap_corrupt_maps_and_check_fix_all_damages() {
+    use cubestor::backend::overlay::format::{
+        alloc_set, store_u32, CUBESTOR_LOCAL_OFF_ALLOC_LOADED,
+    };
+
+    let env = TestEnv::new("remap-corrupt-check");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // 2-chunk volume (2 MiB, 256 blocks/chunk) to exercise multi-chunk repair too.
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let chunk_bytes = 256u64 * 4096;
+    let total_bytes = chunk_bytes * 2;
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+        "--size",
+        &total_bytes.to_string(),
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Seed baseline pages in both chunks (pages 0..10 in chunk 0, page 256 in chunk 1) and sync.
+    {
+        let srv = env.start_server(false, false);
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        for p in 0..10u64 {
+            assert_eq!(c.pwrite(p * 4096, &[(0x10 + p) as u8; 4096], 0), 0);
+        }
+        assert_eq!(c.pwrite(chunk_bytes, &[0x21u8; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Re-prepare with local-block-remap=true, write dirty pages in both chunks.
+    fs::remove_file(env.local.join("vol")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    {
+        let srv = env.start_server(false, false);
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        assert_eq!(c.pwrite(0, &[0xAAu8; 4096], 0), 0);
+        assert_eq!(c.pwrite(4096, &[0xBBu8; 4096], 0), 0);
+        assert_eq!(c.pwrite(chunk_bytes + 4096, &[0xCCu8; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    let local_path = env.local.join("vol");
+    let shared_path = env.shared.join("vol");
+    let clean_local = fs::read(&local_path).unwrap();
+    let clean_shared = fs::read(&shared_path).unwrap();
+    let hdr = image_header(&local_path);
+    let c0_meta = chunk_meta_begin(
+        hdr.chunk_meta_offset,
+        hdr.chunk_meta_bytes,
+        hdr.chunk_blocks,
+        hdr.block_size,
+        0,
+    ) as usize;
+    let c1_meta = chunk_meta_begin(
+        hdr.chunk_meta_offset,
+        hdr.chunk_meta_bytes,
+        hdr.chunk_blocks,
+        hdr.block_size,
+        1,
+    ) as usize;
+
+    // Part A: `sync` must reject corrupt out-of-range lblk, out-of-range sblk, and duplicate sblk!
+    {
+        // A1: out-of-range lblk in local_map on a dirty page (page 0 has delta bit set)
+        let mut bad = clean_local.clone();
+        store_u32(&mut bad[c0_meta..], hdr.block_count + 5);
+        fs::write(&local_path, &bad).unwrap();
+        let (rc, _, err) = run_cli(&[
+            "sync",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol",
+        ]);
+        assert_ne!(rc, 0, "sync must fail on out-of-range lblk");
+        assert!(err.contains("out of range"), "{err}");
+        fs::write(&local_path, &clean_local).unwrap();
+
+        // A2: out-of-range sblk in shared_map
+        let mut bad_s = clean_shared.clone();
+        store_u32(&mut bad_s[c0_meta..], hdr.block_count + 9);
+        fs::write(&shared_path, &bad_s).unwrap();
+        let (rc, _, err) = run_cli(&[
+            "sync",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol",
+        ]);
+        assert_ne!(rc, 0, "sync must fail on out-of-range sblk");
+        assert!(err.contains("out of range"), "{err}");
+
+        // A3: duplicate target sblk across two dirty pages in shared_map
+        let mut dup_s = clean_shared.clone();
+        store_u32(&mut dup_s[c0_meta..], 1);
+        store_u32(&mut dup_s[c0_meta + 4..], 1);
+        fs::write(&shared_path, &dup_s).unwrap();
+        let (rc, _, err) = run_cli(&[
+            "sync",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol",
+        ]);
+        assert_ne!(rc, 0, "sync must fail on duplicate target sblk");
+        assert!(err.contains("duplicate target block"), "{err}");
+        fs::write(&shared_path, &clean_shared).unwrap();
+    }
+
+    // Part B: Inject 5 simultaneous damages into remap local image and verify `check --fix`:
+    //   1) duplicate lblk (page 0 and page 1 both point to lblk 1)
+    //   2) stale FROM_SHARED on page 20 (shared_map[20] == ABSENT) pointing to lblk 3
+    //   3) out-of-range lblk on page 21
+    //   4) wiped local alloc_loaded_pages = 0 + missing bits + orphan bit 8 (which IS set in shared.alloc!)
+    //   5) truncated file length (by 4096 bytes)
+    {
+        let mut bad = clean_local.clone();
+        // Write recognizable data into lblk 3 for page 20.
+        let c0_data = chunk_data_begin(
+            hdr.chunk_meta_offset,
+            hdr.chunk_meta_bytes,
+            hdr.chunk_blocks,
+            hdr.block_size,
+            0,
+        ) as usize;
+        bad[c0_data + 2 * 4096..c0_data + 3 * 4096].fill(0x5E);
+        store_u32(&mut bad[c0_meta + 4..], 1); // duplicate lblk 1 on page 1
+        store_u32(&mut bad[c0_meta + 20 * 4..], 3 | CUBESTOR_FROM_SHARED); // stale cached
+        store_u32(&mut bad[c0_meta + 21 * 4..], hdr.block_count + 1); // out of range
+                                                                      // Clear chunk 0 alloc bitmap and inject orphan bit 8 (shared.alloc has 1..=10 set!).
+        let c0_alloc =
+            chunk_alloc_bitmap_begin(c0_meta as u64, hdr.chunk_blocks, hdr.block_size) as usize;
+        let blen = cubestor::backend::overlay::format::bitmap_bytes(hdr.nentries) as usize;
+        bad[c0_alloc..c0_alloc + blen].fill(0);
+        alloc_set(&mut bad[c0_alloc..c0_alloc + blen], 8);
+        // Clear chunk 1 alloc bitmap too and reset alloc_loaded_pages to 0.
+        let c1_alloc =
+            chunk_alloc_bitmap_begin(c1_meta as u64, hdr.chunk_blocks, hdr.block_size) as usize;
+        bad[c1_alloc..c1_alloc + blen].fill(0);
+        store_u32(
+            &mut bad[hdr.local_header_begin as usize + CUBESTOR_LOCAL_OFF_ALLOC_LOADED..],
+            0,
+        );
+        // Truncate tail by 4096 bytes.
+        bad.truncate(bad.len() - 4096);
+        fs::write(&local_path, &bad).unwrap();
+    }
+
+    // Dry-run check must report status 1 (dirty, repairable).
+    let (rc, out, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 1, "dry check should report dirty: out={out} err={err}");
+
+    // `check --fix` must repair everything cleanly (status 0) and preserve block_remap!
+    let (rc, out, err) = run_cli(&[
+        "check",
+        "--fix",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "check --fix failed: out={out} err={err}");
+    let repaired_hdr = image_header(&local_path);
+    assert!(repaired_hdr.block_remap());
+    assert!(repaired_hdr.alloc_loaded_pages >= 2);
+
+    // Verify orphan bit 8 (present in shared.alloc!) was cleared in local.alloc,
+    // stale FROM_SHARED on page 20 was cleared to plain lblk 3, and page 0 & 1 have distinct lblks.
+    {
+        let raw = fs::read(&local_path).unwrap();
+        let p0 = map_entry(&raw, &repaired_hdr, 0);
+        let p1 = map_entry(&raw, &repaired_hdr, 1);
+        let p20 = map_entry(&raw, &repaired_hdr, 20);
+        let p21 = map_entry(&raw, &repaired_hdr, 21);
+        assert_eq!(p0, 1);
+        assert!(cubestor_is_block(p1) && cubestor_block(p1) != 1);
+        assert_eq!(p20, 3);
+        assert_eq!(p21, CUBESTOR_ABSENT);
+
+        let c0_alloc =
+            chunk_alloc_bitmap_begin(c0_meta as u64, hdr.chunk_blocks, hdr.block_size) as usize;
+        let blen = cubestor::backend::overlay::format::bitmap_bytes(hdr.nentries) as usize;
+        let lalloc = &raw[c0_alloc..c0_alloc + blen];
+        assert!(
+            !cubestor::backend::overlay::format::alloc_test(lalloc, 8),
+            "orphan bit 8 must be cleared even though shared.alloc has bit 8 set"
+        );
+    }
+
+    // Post-fix sync + cold read must succeed cleanly!
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "sync after check --fix failed: {err}");
+
+    fs::remove_file(&local_path).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    {
+        let srv = env.start_server(false, true);
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", true);
+        assert_eq!(c.pread(0, 4096).unwrap(), vec![0xAAu8; 4096]);
+        assert_eq!(c.pread(4096, 4096).unwrap(), vec![0xAAu8; 4096]); // duplicated from lblk 1
+        assert_eq!(c.pread(20 * 4096, 4096).unwrap(), vec![0x5Eu8; 4096]);
+        assert_eq!(
+            c.pread(chunk_bytes + 4096, 4096).unwrap(),
+            vec![0xCCu8; 4096]
+        );
+        c.disconnect();
+        srv.shutdown();
+    }
+}
+
+#[test]
+fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim() {
+    use std::os::unix::fs::MetadataExt;
+
+    let env = TestEnv::new("remap-fb-cycles-reclaim");
+    let shm = PathBuf::from(format!(
+        "/dev/shm/cubestor-remap-fb-cyc-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&shm);
+    fs::create_dir_all(&shm).unwrap();
+    let local = env.local.to_str().unwrap();
+    let shared = shm.to_str().unwrap();
+    assert_ne!(
+        fs::metadata(local).unwrap().dev(),
+        fs::metadata(shared).unwrap().dev(),
+        "fallback test needs local and shared on different filesystems"
+    );
+
+    // 1 MiB (256 pages) volume with `--verify` enabled!
+    let pages = 256usize;
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--verify",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let mut oracle = vec![[0u8; 4096]; pages];
+    // Seed 64 pages in baseline and sync.
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).expect("open");
+        backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        for (p, slot) in oracle.iter_mut().enumerate().take(64) {
+            let blk = [(0x10 + (p & 0x3f)) as u8; 4096];
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            *slot = blk;
+        }
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("vol"));
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    fs::remove_file(env.local.join("vol")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Fill 100% of local pages (all 256 pages) first.
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).expect("open");
+        backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        for (p, slot) in oracle.iter_mut().enumerate() {
+            let blk = [((p ^ 0x33) & 0xff) as u8; 4096];
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            *slot = blk;
+        }
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("vol"));
+    }
+
+    // Run 5 consecutive fallback-enter -> crash/reopen-in-fallback -> exit-fallback -> local-refill cycles!
+    for cycle in 0..5usize {
+        let base_p = (cycle * 16) % (pages - 16);
+        // Enter fallback (forced low = u64::MAX / 4), write shared-backed + local-only + NO_HOLE & punch zeroes.
+        {
+            let backend =
+                OverlayBackend::open_with_fallback(&env.local, &shm, false, u64::MAX / 4, 0, true)
+                    .expect("open fallback");
+            backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+            let srv = NbdServer::start(
+                NbdConfig {
+                    listen: env.listen().parse().unwrap(),
+                    threads: Some(2),
+                    conn_batch: 1,
+                    readonly: false,
+                },
+                Arc::new(backend),
+            )
+            .expect("start fallback");
+            let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+            for offset_p in 0..8usize {
+                let p = base_p + offset_p;
+                let blk = [((0x60 + cycle * 10 + offset_p) & 0xff) as u8; 4096];
+                assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+                oracle[p] = blk;
+            }
+            // Punch zero & NO_HOLE zero during fallback.
+            assert_eq!(
+                c.cmd_nodata(NBD_CMD_WRITE_ZEROES, ((base_p + 8) * 4096) as u64, 4096, 0),
+                0
+            );
+            oracle[base_p + 8] = [0u8; 4096];
+            assert_eq!(
+                c.cmd_nodata(
+                    NBD_CMD_WRITE_ZEROES,
+                    ((base_p + 9) * 4096) as u64,
+                    4096,
+                    NBD_CMD_FLAG_NO_HOLE,
+                ),
+                0
+            );
+            oracle[base_p + 9] = [0u8; 4096];
+            assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+            c.disconnect();
+            srv.shutdown();
+            wait_local_released(&env.local.join("vol"));
+        }
+
+        // Reopen STILL in fallback (simulating crash-restart while disk space remains low):
+        // must preserve local alloc_loaded > 0 and continue writing to shared cleanly.
+        assert_ne!(
+            image_header(&env.local.join("vol")).local_flags & CUBESTOR_L_F_FALLBACK,
+            0
+        );
+        assert!(image_header(&env.local.join("vol")).alloc_loaded_pages >= 1);
+        {
+            let backend =
+                OverlayBackend::open_with_fallback(&env.local, &shm, false, u64::MAX / 4, 0, true)
+                    .expect("reopen fallback");
+            backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+            let srv = NbdServer::start(
+                NbdConfig {
+                    listen: env.listen().parse().unwrap(),
+                    threads: Some(2),
+                    conn_batch: 1,
+                    readonly: false,
+                },
+                Arc::new(backend),
+            )
+            .expect("restart fallback");
+            let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+            let p = base_p + 10;
+            let blk = [((0xA0 + cycle) & 0xff) as u8; 4096];
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            oracle[p] = blk;
+            assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+            c.disconnect();
+            srv.shutdown();
+            wait_local_released(&env.local.join("vol"));
+        }
+
+        // Reclaim L2 MUST skip while FALLBACK is set!
+        let (rc, _, err) = run_cli(&[
+            "reclaim",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--level",
+            "2",
+            "--reclaim-low",
+            "999999999",
+            "--reclaim-high",
+            "1999999999",
+        ]);
+        assert_eq!(rc, 0, "reclaim while fallback failed: {err}");
+        assert!(
+            env.local.join("vol").exists(),
+            "reclaim L2 must never delete a FALLBACK remap volume"
+        );
+
+        // Exit fallback (low = 0) and rewrite all 11 moved pages locally -> zero ENOSPC!
+        {
+            let backend = OverlayBackend::open(&env.local, &shm, false).expect("exit fallback");
+            backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+            let srv = NbdServer::start(
+                NbdConfig {
+                    listen: env.listen().parse().unwrap(),
+                    threads: Some(2),
+                    conn_batch: 1,
+                    readonly: false,
+                },
+                Arc::new(backend),
+            )
+            .expect("start normal");
+            let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+            for offset_p in 0..11usize {
+                let p = base_p + offset_p;
+                let blk = [((0xC0 + cycle * 7 + offset_p) & 0xff) as u8; 4096];
+                assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+                oracle[p] = blk;
+            }
+            assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+            c.disconnect();
+            srv.shutdown();
+            wait_local_released(&env.local.join("vol"));
+        }
+    }
+
+    // Reclaim L2 MUST still skip while UNSYNCED.
+    let (rc, _, err) = run_cli(&[
+        "reclaim",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--level",
+        "2",
+        "--reclaim-low",
+        "999999999",
+        "--reclaim-high",
+        "1999999999",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(env.local.join("vol").exists());
+
+    // `check` clean -> `sync` -> `check` clean -> reclaim L2 deletes synced remap local!
+    let (rc, out, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "check before sync: out={out} err={err}");
+
+    let (rc, out, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "sync failed: out={out} err={err}");
+
+    let (rc, out, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "check after sync: out={out} err={err}");
+
+    let (rc, out, err) = run_cli(&[
+        "reclaim",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--level",
+        "2",
+        "--reclaim-low",
+        "999999999",
+        "--reclaim-high",
+        "1999999999",
+    ]);
+    assert_eq!(rc, 0, "reclaim after sync: out={out} err={err}");
+    assert!(
+        !env.local.join("vol").exists(),
+        "reclaim L2 should reclaim synced remap local file: {out}"
+    );
+
+    // Re-prepare and verify every page under VerifyPolicy::Error!
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).expect("open cold");
+        backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: true,
+            },
+            Arc::new(backend),
+        )
+        .expect("start cold");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", true);
+        for (p, expected) in oracle.iter().enumerate() {
+            let got = c.pread((p * 4096) as u64, 4096).unwrap();
+            assert_eq!(got.as_slice(), expected, "mismatch page {p}");
+        }
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    let _ = fs::remove_dir_all(&shm);
+}
+
+#[test]
+fn test_local_block_remap_concurrent_clients_follow_chain_and_resize() {
+    let env = TestEnv::new("remap-conc-follow-resize");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // 4 MiB (1024 pages) baseline with 100% scattered pages.
+    let pages = 1024usize;
+    let vol_bytes = pages * 4096;
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        &vol_bytes.to_string(),
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "gp",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let mut oracle = vec![[0u8; 4096]; pages];
+    {
+        let srv = env.start_server(false, false);
+        let mut c = NbdTestClient::connect(&env.listen(), "gp", false);
+        for step in 0..pages {
+            let p = (step * 331 + 7) % pages;
+            let blk = [(p & 0xff) as u8; 4096];
+            assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+            oracle[p] = blk;
+        }
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "gp",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Re-prepare `gp` with local-block-remap=true, hammer concurrently with 4 NBD clients.
+    fs::remove_file(env.local.join("gp")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "gp",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    {
+        let backend = OverlayBackend::open_with_fallback(&env.local, &env.shared, true, 0, 0, true)
+            .expect("open overlay");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(8),
+                conn_batch: 4,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let listen = env.listen();
+        let stripes: Vec<Vec<(usize, [u8; 4096])>> = thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for worker in 0..4usize {
+                let listen = listen.clone();
+                handles.push(scope.spawn(move || {
+                    let mut c = NbdTestClient::connect(&listen, "gp", false);
+                    let mut updates = Vec::new();
+                    let start = worker * 256;
+                    // Read 64 pages (triggers concurrent shared-cache copy-ups).
+                    for i in 0..64usize {
+                        let p = start + i * 4;
+                        let got = c.pread((p * 4096) as u64, 4096).unwrap();
+                        assert_eq!(got, vec![(p & 0xff) as u8; 4096]);
+                    }
+                    // Overwrite 128 pages + 16 WRITE_ZEROES + 16 unaligned RMW writes.
+                    for i in 0..128usize {
+                        let p = start + i * 2;
+                        let blk = [((0x40 + worker * 32 + (i & 0x1f)) & 0xff) as u8; 4096];
+                        assert_eq!(c.pwrite((p * 4096) as u64, &blk, 0), 0);
+                        updates.push((p, blk));
+                    }
+                    for i in 0..16usize {
+                        let p = start + 1 + i * 4;
+                        assert_eq!(
+                            c.cmd_nodata(NBD_CMD_WRITE_ZEROES, (p * 4096) as u64, 4096, 0),
+                            0
+                        );
+                        updates.push((p, [0u8; 4096]));
+                    }
+                    for i in 0..16usize {
+                        let p = start + 3 + i * 4;
+                        let mut blk = [(p & 0xff) as u8; 4096];
+                        blk[1000..1500].fill((0xE0 + worker) as u8);
+                        assert_eq!(
+                            c.pwrite((p * 4096 + 1000) as u64, &[(0xE0 + worker) as u8; 500], 0),
+                            0
+                        );
+                        updates.push((p, blk));
+                    }
+                    assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+                    c.disconnect();
+                    updates
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for updates in stripes {
+            for (p, blk) in updates {
+                oracle[p] = blk;
+            }
+        }
+        srv.shutdown();
+    }
+
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "gp",
+    ]);
+    assert_eq!(rc, 0, "sync gp: {err}");
+
+    // Build 3-level follow chain: gp -> p -> c (all inherit block-remap), then delete `p` online while `c` reads!
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--follow",
+        "true",
+        "--src",
+        "gp",
+        "--dst",
+        "p",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(image_header(&env.local.join("p")).block_remap());
+    {
+        let srv = env.start_server(true, false);
+        let mut c = NbdTestClient::connect(&env.listen(), "p", false);
+        assert_eq!(c.pwrite(0, &[0xF1u8; 4096], 0), 0);
+        oracle[0] = [0xF1u8; 4096];
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "p",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--follow",
+        "true",
+        "--src",
+        "p",
+        "--dst",
+        "c",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(image_header(&env.local.join("c")).block_remap());
+
+    // Open `c`, read across >4096 follow reads while unlinking parent `p` online!
+    {
+        let srv = env.start_server(true, false);
+        let mut client = NbdTestClient::connect(&env.listen(), "c", false);
+        assert_eq!(client.pread(0, 4096).unwrap(), oracle[0]);
+        // Delete parent `p` while `c` is live.
+        let (rc, _, err) = run_cli(&[
+            "delete",
+            "--local-dir",
+            local,
+            "--dir",
+            shared,
+            "--name",
+            "p",
+        ]);
+        assert_eq!(rc, 0, "online delete parent p: {err}");
+        // Read all 1024 pages x 5 rounds (>5000 reads triggers periodic st_nlink check & parent detach).
+        for _round in 0..5 {
+            for (pg, expected) in oracle.iter().enumerate() {
+                let got = client.pread((pg * 4096) as u64, 4096).unwrap();
+                assert_eq!(got.as_slice(), expected, "follow-detach mismatch page {pg}");
+            }
+        }
+        client.disconnect();
+        srv.shutdown();
+    }
+
+    // Grow remap volume `c` from 4 MiB (1 chunk) to 8 MiB (2 chunks), write into chunk 1, sync, check!
+    let grown_bytes = (vol_bytes * 2) as u64;
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "c",
+        "--size",
+        &grown_bytes.to_string(),
+    ]);
+    assert_eq!(rc, 0, "resize remap c: {err}");
+    assert!(image_header(&env.local.join("c")).block_remap());
+    assert_eq!(image_header(&env.local.join("c")).chunk_count, 2);
+
+    {
+        let srv = env.start_server(true, false);
+        let mut client = NbdTestClient::connect(&env.listen(), "c", false);
+        assert_eq!(
+            client.pwrite(vol_bytes as u64 + 8192, &[0xF9u8; 4096], 0),
+            0
+        );
+        assert_eq!(client.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        client.disconnect();
+        srv.shutdown();
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "c",
+    ]);
+    assert_eq!(rc, 0, "sync grown remap c: {err}");
+    let (rc, out, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "c",
+    ]);
+    assert_eq!(rc, 0, "check grown remap c: out={out} err={err}");
+
+    fs::remove_file(env.local.join("c")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "c",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    {
+        let srv = env.start_server(false, true);
+        let mut client = NbdTestClient::connect(&env.listen(), "c", true);
+        assert_eq!(client.pread(0, 4096).unwrap(), oracle[0]);
+        assert_eq!(
+            client.pread(vol_bytes as u64 + 8192, 4096).unwrap(),
+            vec![0xF9u8; 4096]
+        );
+        client.disconnect();
+        srv.shutdown();
+    }
 }

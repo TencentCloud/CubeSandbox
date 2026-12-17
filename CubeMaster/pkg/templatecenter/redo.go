@@ -529,6 +529,16 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		"job_id":      jobID,
 		"template_id": req.TemplateID,
 	})
+	def, defErr := GetDefinition(ctx, req.TemplateID)
+	if defErr == nil && isCommittedTemplateDefinition(def) {
+		runRedoCommitTemplateJob(ctx, jobID, req, def)
+		return
+	}
+	if defErr != nil && !errors.Is(defErr, ErrTemplateNotFound) && !errors.Is(defErr, ErrTemplateStoreNotInitialized) {
+		logger.Errorf("lookup template definition for redo fail: %v", defErr)
+		failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, fmt.Sprintf("load template definition fail: %v", defErr))
+		return
+	}
 	jobRecord, err := getTemplateImageJobRecordByID(ctx, jobID)
 	if err != nil {
 		logger.Errorf("lookup redo job fail: %v", err)

@@ -33,6 +33,7 @@ from framework.capabilities import (
     FILESYSTEM_ONLY_SNAPSHOT,
     HOST_MOUNT,
     RESTART_POLICY,
+    ROLLBACK_CLONE,
     VOLUME_PLUGIN,
 )
 from framework.cleanup import delete_snapshot_after_runtime_release, safe_kill
@@ -504,6 +505,215 @@ def test_full_snapshot_from_fs_only_cold_boot_rolls_back(
             [child] if child else [],
             sdk_sandbox,
             ([fs_snapshot_id] if fs_snapshot_id else []) + full_snapshot_ids,
+        )
+    assert not cleanup_errors, f"cleanup failed: {cleanup_errors!r}"
+
+
+@pytest.mark.requires_capability(ROLLBACK_CLONE)
+def test_fs_only_snapshot_after_rollback_captures_restored_state(
+    sdk_backend,
+    sdk_sandbox,
+    sdk_e2e_config,
+):
+    """Taking an fs-only snapshot after an in-place rollback must succeed (issue #2735).
+
+    Rollback replaces the sandbox's backing rootfs device with a new CoW
+    generation. CubeShim must refresh its host->guest disk map so a subsequent
+    fs-only capture locates and freezes the active rootfs mount instead of
+    rejecting the post-rollback path as unsupported.
+    """
+    state_path, pid_path = _guest_paths(sdk_sandbox)
+    post_rollback_path = f"/tmp/sdk-compat-fs-only-post-rollback-{sdk_sandbox.sandbox_id}.txt"
+    sdk_sandbox.write_file(state_path, "before-rollback-point")
+    _start_marker_process(
+        sdk_sandbox,
+        timeout=sdk_e2e_config.command_timeout,
+        pid_path=pid_path,
+    )
+
+    api = ApiClient(sdk_e2e_config)
+    snapshot_ids: list[str] = []
+    child = None
+    cleanup_errors: list[str] = []
+    try:
+        full = _create_snapshot(api, sdk_sandbox.sandbox_id)
+        full_snapshot_id = full["snapshotID"]
+        snapshot_ids.append(full_snapshot_id)
+        _assert_snapshot_mode(full, FULL)
+
+        sdk_sandbox.write_file(state_path, "mutated-after-full-snapshot")
+        sdk_sandbox.write_file(post_rollback_path, "discarded-by-rollback")
+        _stop_marker_process(
+            sdk_sandbox,
+            timeout=sdk_e2e_config.command_timeout,
+            pid_path=pid_path,
+        )
+        wait_until(
+            lambda: not _marker_alive(
+                sdk_sandbox,
+                timeout=sdk_e2e_config.command_timeout,
+                pid_path=pid_path,
+            ),
+            timeout=sdk_e2e_config.default_timeout,
+            description="marker process to exit before rollback",
+        )
+
+        response = sdk_sandbox.rollback(full_snapshot_id)
+        assert response.get("sandboxID") == sdk_sandbox.sandbox_id, (
+            f"rollback moved the sandbox: {response!r}"
+        )
+        assert response.get("snapshotID") == full_snapshot_id, (
+            f"rollback used an unexpected snapshot: {response!r}"
+        )
+        assert sdk_sandbox.read_file(state_path) == "before-rollback-point"
+        discarded = sdk_sandbox.run_command(
+            f"test -e {post_rollback_path}",
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert discarded.exit_code != 0, (
+            "rollback did not discard files written after the full snapshot"
+        )
+        assert _marker_alive(
+            sdk_sandbox,
+            timeout=sdk_e2e_config.command_timeout,
+            pid_path=pid_path,
+        ), "rollback to a full snapshot must restore guest memory"
+
+        # Issue #2735: fs-only capture on the rolled-back sandbox must resolve
+        # the new rootfs device path in CubeShim's disk_path_map.
+        fs_only = _create_snapshot(api, sdk_sandbox.sandbox_id, mode=FS_ONLY)
+        fs_snapshot_id = fs_only["snapshotID"]
+        snapshot_ids.append(fs_snapshot_id)
+        _assert_snapshot_mode(fs_only, FS_ONLY)
+
+        # The rolled-back source remains running, keeps its process, and is
+        # writable again after the fs-only capture.
+        assert sdk_sandbox.info().state == "running"
+        assert _marker_alive(
+            sdk_sandbox,
+            timeout=sdk_e2e_config.command_timeout,
+            pid_path=pid_path,
+        ), "source sandbox lost its detached process across post-rollback fs-only snapshot"
+        sdk_sandbox.write_file(post_rollback_path, "written-after-fs-only-snapshot")
+        assert sdk_sandbox.read_file(post_rollback_path) == "written-after-fs-only-snapshot"
+
+        child = _create_from_snapshot(
+            sdk_backend,
+            sdk_e2e_config,
+            fs_snapshot_id,
+            role="fs_only_after_rollback_child",
+        )
+        assert child.read_file(state_path) == "before-rollback-point", (
+            "cold boot from post-rollback fs-only snapshot lost pre-rollback files"
+        )
+        leaked = child.run_command(
+            f"test -e {post_rollback_path}",
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert leaked.exit_code != 0, (
+            "cold boot from post-rollback fs-only snapshot included writes after capture"
+        )
+        assert not _marker_alive(
+            child,
+            timeout=sdk_e2e_config.command_timeout,
+            pid_path=pid_path,
+        ), "sandbox booted from post-rollback fs-only snapshot inherited a process"
+    finally:
+        api.close()
+        # Rollback attaches the full snapshot as sdk_sandbox's active runtime
+        # base; kill sdk_sandbox before deleting snapshots so the reference is
+        # released. Delete newest snapshot first.
+        cleanup_errors = _release(
+            sdk_e2e_config,
+            [sb for sb in (child, sdk_sandbox) if sb is not None],
+            sdk_sandbox,
+            list(reversed(snapshot_ids)),
+        )
+    assert not cleanup_errors, f"cleanup failed: {cleanup_errors!r}"
+
+
+@pytest.mark.requires_capability(ROLLBACK_CLONE)
+def test_fs_only_snapshot_after_consecutive_rollbacks_captures_latest_target(
+    sdk_backend,
+    sdk_sandbox,
+    sdk_e2e_config,
+):
+    """Consecutive rollbacks keep CubeShim's rootfs map synced for fs-only capture.
+
+    Each rollback derives a new rootfs generation path. Rolling back twice and
+    then taking an fs-only snapshot via the SDK ensures stale paths are evicted
+    and the latest generation resolves cleanly.
+    """
+    state_path, _ = _guest_paths(sdk_sandbox)
+    v2_only_path = f"/tmp/sdk-compat-fs-only-v2-{sdk_sandbox.sandbox_id}.txt"
+    post_second_path = f"/tmp/sdk-compat-fs-only-post-r2-{sdk_sandbox.sandbox_id}.txt"
+
+    api = ApiClient(sdk_e2e_config)
+    snapshot_ids: list[str] = []
+    child = None
+    cleanup_errors: list[str] = []
+    try:
+        sdk_sandbox.write_file(state_path, "gen-v1")
+        snap_v1 = _create_snapshot(api, sdk_sandbox.sandbox_id)
+        snap_v1_id = snap_v1["snapshotID"]
+        snapshot_ids.append(snap_v1_id)
+        _assert_snapshot_mode(snap_v1, FULL)
+
+        sdk_sandbox.write_file(state_path, "gen-v2")
+        sdk_sandbox.write_file(v2_only_path, "only-in-v2")
+        snap_v2 = _create_snapshot(api, sdk_sandbox.sandbox_id)
+        snap_v2_id = snap_v2["snapshotID"]
+        snapshot_ids.append(snap_v2_id)
+        _assert_snapshot_mode(snap_v2, FULL)
+
+        sdk_sandbox.write_file(state_path, "gen-dirty")
+
+        # First rollback -> v1
+        r1 = sdk_sandbox.rollback(snap_v1_id)
+        assert r1.get("snapshotID") == snap_v1_id
+        assert sdk_sandbox.read_file(state_path) == "gen-v1"
+        absent_in_v1 = sdk_sandbox.run_command(
+            f"test -e {v2_only_path}",
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert absent_in_v1.exit_code != 0
+
+        # Second consecutive rollback -> v2
+        r2 = sdk_sandbox.rollback(snap_v2_id)
+        assert r2.get("snapshotID") == snap_v2_id
+        assert sdk_sandbox.read_file(state_path) == "gen-v2"
+        assert sdk_sandbox.read_file(v2_only_path) == "only-in-v2"
+
+        # Write after second rollback and capture via the SDK fs-only path.
+        sdk_sandbox.write_file(post_second_path, "after-second-rollback")
+        fs_snapshot_id = sdk_sandbox.create_snapshot(mode=FS_ONLY)
+        assert fs_snapshot_id, "SDK created no fs-only snapshot after consecutive rollbacks"
+        snapshot_ids.append(fs_snapshot_id)
+
+        recorded = {
+            item["snapshotID"]: item for item in api.list_snapshots(sdk_sandbox.sandbox_id)
+        }
+        assert fs_snapshot_id in recorded, (
+            f"snapshot {fs_snapshot_id} is not listed for its sandbox: {recorded!r}"
+        )
+        _assert_snapshot_mode(recorded[fs_snapshot_id], FS_ONLY)
+
+        child = _create_from_snapshot(
+            sdk_backend,
+            sdk_e2e_config,
+            fs_snapshot_id,
+            role="fs_only_after_consecutive_rollbacks_child",
+        )
+        assert child.read_file(state_path) == "gen-v2"
+        assert child.read_file(v2_only_path) == "only-in-v2"
+        assert child.read_file(post_second_path) == "after-second-rollback"
+    finally:
+        api.close()
+        cleanup_errors = _release(
+            sdk_e2e_config,
+            [sb for sb in (child, sdk_sandbox) if sb is not None],
+            sdk_sandbox,
+            list(reversed(snapshot_ids)),
         )
     assert not cleanup_errors, f"cleanup failed: {cleanup_errors!r}"
 
