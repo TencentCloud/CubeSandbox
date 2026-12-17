@@ -56,7 +56,7 @@ The installer points every component at the local OTel Collector: `127.0.0.1:431
 
 ### Direct export without the Collector
 
-A component can still export straight to an OTLP/**gRPC** receiver by setting `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, which takes precedence) to `http://<receiver-host>:<OTLP-gRPC-port>`. An endpoint set this way is never overwritten by the switches above. Spans exported directly do not reach the bundled dashboard.
+A component can still export straight to an OTLP/**gRPC** receiver by setting `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, which takes precedence) to `http://<receiver-host>:<OTLP-gRPC-port>`. An endpoint set this way is never overwritten by the switches above. Spans exported directly do not reach the bundled dashboard; query them in Grafana **Explore** (against your Tempo data source) or your trace backend's UI using the TraceQL examples in [Querying and interpreting durations](#querying-and-interpreting-durations).
 
 With tracing enabled, the default `parentbased_always_on` samples every new root and honors both sampled and unsampled parents. To sample about 10% of new roots, use these settings alongside the endpoint in one-click `.env` or the corresponding Helm component `env` arrays:
 

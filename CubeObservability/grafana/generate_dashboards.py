@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "CubeObservability/grafana/dashboards"
@@ -417,6 +418,22 @@ SPAN_CALLS = "traces_span_metrics_calls_total"
 SPAN_DURATION = "traces_span_metrics_duration_milliseconds_bucket"
 
 
+def tempo_explore_url(query, with_range=True):
+    pane = {
+        "datasource": "__TEMPO__",
+        "queries": [{"refId": "A", "datasource": {"type": "tempo", "uid": "__TEMPO__"},
+                     "queryType": "traceql", "query": query}],
+    }
+    if with_range:
+        pane["range"] = {"from": "__FROM__", "to": "__TO__"}
+    panes = quote(json.dumps({"a": pane}, separators=(",", ":")), safe="")
+    return ("/explore?schemaVersion=1&panes=" + panes
+            .replace("__TEMPO__", "${tempo:percentencode}")
+            .replace("__TRACE_ID__", "${__value.raw:percentencode}")
+            .replace("__FROM__", "${__from}")
+            .replace("__TO__", "${__to}"))
+
+
 def traces_dashboard():
     scope = 'cluster=~"${cluster}",service_name=~"${service}"'
 
@@ -427,25 +444,29 @@ def traces_dashboard():
                   variable("service", "Service", f'label_values({SPAN_CALLS}{{cluster=~"${{cluster}}"}}, service_name)', True),
                   {"name": "sandbox_id", "label": "Sandbox ID", "type": "textbox", "query": "", "hide": 0,
                    "current": {"text": "", "value": ""}, "options": [], "skipUrlSync": False}]
-    panels, add = panel_builder()
+    trace_links = [{"matcher": {"id": "byRegexp", "options": "^[Tt]race[ _]?[Ii][Dd]$"},
+                    "properties": [{"id": "links", "value": [
+                        {"title": "Open trace in Explore", "url": tempo_explore_url("__TRACE_ID__"), "targetBlank": True}]}]}]
+    panels, add = panel_builder(trace_links)
     add("About", kind="text", height=4,
         description="### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; "
                     "trace lists query Tempo. Panels show data once traced traffic arrives. "
                     "Enable with ONE_CLICK_ENABLE_OBSERVABILITY=1 and CUBE_TRACES_ENABLED=1 (one-click) "
                     "or observability.enabled=true and observability.traces.enabled=true (Helm). "
-                    "Enter a sandbox ID to list its traces.")
+                    "Enter a sandbox ID to list its traces, and select any Trace ID to open its waterfall in Explore.")
     add("Spans per second by service", [(f"sum by (service_name) (rate({SPAN_CALLS}{{{scope}}}[$__rate_interval]))", "{{service_name}}")], "ops")
     add("Error spans per second by service", [(f'sum by (service_name) (rate({SPAN_CALLS}{{{scope},status_code="STATUS_CODE_ERROR"}}[$__rate_interval]))', "{{service_name}}")], "ops")
     add("P95 server span duration", [(f'histogram_quantile(0.95, sum by (le, service_name, span_name) (rate({SPAN_DURATION}{{{scope},span_kind="SPAN_KIND_SERVER"}}[$__rate_interval]))) >= 0', "{{service_name}} {{span_name}}")], "ms", full=True)
     cluster_match = 'resource.cubesandbox.cluster.id = "${cluster}"'
     for title, query in (("Recent traces", '{ %s && resource.service.name =~ "${service:pipe}" }' % cluster_match),
-                         ("Traces for sandbox ID", '{ %s && span.cube.sandbox_id = "${sandbox_id:doublequote}" }' % cluster_match)):
+                         ("Traces for sandbox ID", '{ %s && span.cube.sandbox_id = ${sandbox_id:doublequote} }' % cluster_match)):
         panel = add(title, [("", "")], kind="table", height=10)
         panel["datasource"] = TEMPO_DS
         panel["targets"] = [{"refId": "A", "datasource": TEMPO_DS, "queryType": "traceql", "query": query,
                              "limit": 20, "tableType": "traces"}]
     links = [{"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components", "includeVars": False, "keepTime": True, "targetBlank": False},
-             {"title": "Logs", "type": "link", "url": "/d/cubesandbox-logs", "includeVars": False, "keepTime": True, "targetBlank": False}]
+             {"title": "Logs", "type": "link", "url": "/d/cubesandbox-logs", "includeVars": False, "keepTime": True, "targetBlank": False},
+             {"title": "Explore traces", "type": "link", "url": tempo_explore_url("", with_range=False), "includeVars": False, "keepTime": True, "targetBlank": True}]
     return {"id": None, "uid": "cubesandbox-traces", "title": "CubeSandbox · Traces",
             "schemaVersion": 39, "version": 1, "editable": True, "style": "dark", "timezone": "browser",
             "tags": ["cubesandbox", "traces"], "refresh": "30s", "time": {"from": "now-1h", "to": "now"},

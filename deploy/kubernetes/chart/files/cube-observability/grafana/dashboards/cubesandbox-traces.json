@@ -36,6 +36,14 @@
       "includeVars": false,
       "keepTime": true,
       "targetBlank": false
+    },
+    {
+      "title": "Explore traces",
+      "type": "link",
+      "url": "/explore?schemaVersion=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22${tempo:percentencode}%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22${tempo:percentencode}%22%7D%2C%22queryType%22%3A%22traceql%22%2C%22query%22%3A%22%22%7D%5D%7D%7D",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": true
     }
   ],
   "templating": {
@@ -140,10 +148,10 @@
         "x": 0,
         "y": 0
       },
-      "description": "### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; trace lists query Tempo. Panels show data once traced traffic arrives. Enable with ONE_CLICK_ENABLE_OBSERVABILITY=1 and CUBE_TRACES_ENABLED=1 (one-click) or observability.enabled=true and observability.traces.enabled=true (Helm). Enter a sandbox ID to list its traces.",
+      "description": "### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; trace lists query Tempo. Panels show data once traced traffic arrives. Enable with ONE_CLICK_ENABLE_OBSERVABILITY=1 and CUBE_TRACES_ENABLED=1 (one-click) or observability.enabled=true and observability.traces.enabled=true (Helm). Enter a sandbox ID to list its traces, and select any Trace ID to open its waterfall in Explore.",
       "options": {
         "mode": "markdown",
-        "content": "### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; trace lists query Tempo. Panels show data once traced traffic arrives. Enable with ONE_CLICK_ENABLE_OBSERVABILITY=1 and CUBE_TRACES_ENABLED=1 (one-click) or observability.enabled=true and observability.traces.enabled=true (Helm). Enter a sandbox ID to list its traces."
+        "content": "### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; trace lists query Tempo. Panels show data once traced traffic arrives. Enable with ONE_CLICK_ENABLE_OBSERVABILITY=1 and CUBE_TRACES_ENABLED=1 (one-click) or observability.enabled=true and observability.traces.enabled=true (Helm). Enter a sandbox ID to list its traces, and select any Trace ID to open its waterfall in Explore."
       }
     },
     {
@@ -329,7 +337,26 @@
             "mode": "palette-classic"
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^[Tt]race[ _]?[Ii][Dd]$"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open trace in Explore",
+                    "url": "/explore?schemaVersion=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22${tempo:percentencode}%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22${tempo:percentencode}%22%7D%2C%22queryType%22%3A%22traceql%22%2C%22query%22%3A%22${__value.raw:percentencode}%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22${__from}%22%2C%22to%22%3A%22${__to}%22%7D%7D%7D",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "showHeader": true,
@@ -359,7 +386,7 @@
             "uid": "${tempo}"
           },
           "queryType": "traceql",
-          "query": "{ resource.cubesandbox.cluster.id = \"${cluster}\" && span.cube.sandbox_id = \"${sandbox_id:doublequote}\" }",
+          "query": "{ resource.cubesandbox.cluster.id = \"${cluster}\" && span.cube.sandbox_id = ${sandbox_id:doublequote} }",
           "limit": 20,
           "tableType": "traces"
         }
@@ -372,7 +399,26 @@
             "mode": "palette-classic"
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^[Tt]race[ _]?[Ii][Dd]$"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open trace in Explore",
+                    "url": "/explore?schemaVersion=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22${tempo:percentencode}%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22${tempo:percentencode}%22%7D%2C%22queryType%22%3A%22traceql%22%2C%22query%22%3A%22${__value.raw:percentencode}%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22${__from}%22%2C%22to%22%3A%22${__to}%22%7D%7D%7D",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "showHeader": true,

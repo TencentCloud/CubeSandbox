@@ -56,7 +56,7 @@ containerd 插桩还会记录 Task、RPC 和传输等 span，并使用调用方�
 
 ### 不经 Collector 直接导出
 
-组件仍可通过设置 `OTEL_EXPORTER_OTLP_ENDPOINT`（或优先级更高的 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`）为 `http://<receiver-host>:<OTLP-gRPC-port>`，直接导出到 OTLP/**gRPC** 接收端。这样设置的地址不会被上述开关覆盖；直接导出的 span 不会进入内置看板。
+组件仍可通过设置 `OTEL_EXPORTER_OTLP_ENDPOINT`（或优先级更高的 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`）为 `http://<receiver-host>:<OTLP-gRPC-port>`，直接导出到 OTLP/**gRPC** 接收端。这样设置的地址不会被上述开关覆盖；直接导出的 span 不会进入内置看板，可在 Grafana **Explore**（选择外部 Tempo 数据源）或对应后端的查询界面中，使用下文[查询与解读耗时](#查询与解读耗时)里的 TraceQL 示例检索并查看瀑布图。
 
 启用追踪后，默认策略 `parentbased_always_on` 会采集所有新根请求，并遵循父级的采样或不采样决定。若只需采集约 10% 的新根请求，可在 one-click 的 `.env` 或 Helm 各组件的 `env` 数组中，与 endpoint 一起配置：
 
