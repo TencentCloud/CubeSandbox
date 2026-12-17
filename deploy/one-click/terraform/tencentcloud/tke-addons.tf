@@ -270,7 +270,8 @@ resource "kubernetes_secret" "cubemaster_conf" {
         enable_check_com_net_id_param      = false
         # Negative disables natural expiry; positive values below 1s clamp to 1s.
         sandbox_cache_ttl = "1m"
-        # Per-call max concurrency for rootfs artifact distribution. Default 4.
+        # Max nodes one template job works on at once (artifact distribution and
+        # per-node AppSnapshot). Default 4.
         # distribution_workers = 4
         # CubeMaster no longer has a templatecenter_enabled switch: every
         # template-from-image build is forwarded to CubeTemplateCenter.

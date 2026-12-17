@@ -130,8 +130,9 @@ type CommonConf struct {
 	// method on Config. Access via Config.TemplateCenterAddr() which handles the
 	// env > yaml priority.
 	TemplateCenterAddrValue string `yaml:"template_center_addr"`
-	// DistributionWorkers is the max concurrency of one rootfs artifact
-	// distribution call. Default 4.
+	// DistributionWorkers is the max number of nodes one template job works on
+	// at once, both when pushing the rootfs artifact and when creating the
+	// per-node AppSnapshot replicas. Default 4.
 	DistributionWorkers             int             `yaml:"distribution_workers"`
 	CollectSandboxMemoryWhitelist   []string        `yaml:"collect_sandbox_memory_whitelist"`
 	EnableAllCollectSandboxMemory   bool            `yaml:"enable_all_collect_sandbox_memory"`
@@ -749,10 +750,11 @@ type SoftDeletePurgeConf struct {
 // to start).
 const DefaultCubeEgressCAPath = "/etc/cube/ca/cube-root-ca.crt"
 
-// DefaultDistributionWorkers is the default max concurrency for pushing a
-// rootfs artifact to cubelet nodes (common.distribution_workers), matching
-// the historical hardcoded behavior. Exported so templatecenter can derive
-// its own fallback from this single source of truth.
+// DefaultDistributionWorkers is the default max number of nodes one template
+// job works on at once — both artifact distribution and per-node AppSnapshot
+// (common.distribution_workers) — matching the historical hardcoded behavior.
+// Exported so templatecenter can derive its own fallback from this single
+// source of truth.
 const DefaultDistributionWorkers = 4
 
 type AppHookConfig struct {

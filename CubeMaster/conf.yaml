@@ -19,7 +19,8 @@ common:
   # CUBE_TEMPLATE_CENTER_ADDR env (env wins). Uncomment and adjust for your
   # deployment; one-click defaults to http://127.0.0.1:8090.
   # template_center_addr: "http://127.0.0.1:8090"
-  # Per-call max concurrency for rootfs artifact distribution. Default 4.
+  # Max nodes one template job works on at once (artifact distribution and
+  # per-node AppSnapshot). Default 4.
   # distribution_workers: 4
   # Optional GOMAXPROCS cap for abnormally high-core hosts; 0 = default.
   # max_procs: 32
