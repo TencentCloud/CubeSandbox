@@ -185,8 +185,9 @@ type CommandOptions struct {
 	// User authenticates the envd process call (Basic auth). Empty defaults to
 	// "root" to match the Python SDK and avoid old-envd "no user specified".
 	User string
-	// Stdin enables stdin on the started process so Commands.SendStdin and
-	// Commands.CloseStdin can write to it.
+	// Stdin enables stdin on processes launched with Commands.Start so
+	// Commands.SendStdin and Commands.CloseStdin can write to them.
+	// Ignored by Commands.Run, which does not return a handle.
 	Stdin bool
 
 	// OnStdout and OnStderr receive decoded output chunks while Run or Start is

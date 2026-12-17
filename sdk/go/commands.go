@@ -35,7 +35,7 @@ func (c *Commands) Run(ctx context.Context, cmd string, opts CommandOptions) (*C
 	if envs == nil {
 		envs = map[string]string{}
 	}
-	stdin := opts.Stdin
+	stdin := false
 	process, err := c.starter.startProcess(ctx, processStartRequest{
 		Process: processConfig{
 			Cmd:  "/bin/bash",
