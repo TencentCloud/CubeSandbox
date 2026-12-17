@@ -14,6 +14,7 @@ require (
 	github.com/modern-go/reflect2 v1.0.2 // indirect
 	github.com/pkg/errors v0.8.1 // indirect
 	github.com/tebeka/strftime v0.1.5 // indirect
+	golang.org/x/sys v0.30.0
 )
 
 go 1.21
