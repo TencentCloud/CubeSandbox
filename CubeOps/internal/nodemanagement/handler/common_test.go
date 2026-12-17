@@ -47,6 +47,29 @@ func TestToNodeView_LabelsAreACopy(t *testing.T) {
 	}
 }
 
+func TestToNodeView_GlobalEgressIncludesDenyEnabled(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		view := handler.ToNodeView(&model.NodeSnapshot{
+			NodeID:       "n-1",
+			GlobalEgress: &model.GlobalEgressReport{AppliedRevision: 3, DenyEnabled: enabled, AllowCount: 2},
+		}, nil)
+		raw, err := json.Marshal(view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded struct {
+			GlobalEgress map[string]any `json:"globalEgress"`
+		}
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		ge := decoded.GlobalEgress
+		if ge["denyEnabled"] != enabled || ge["appliedRevision"] != 3.0 || ge["denyCount"] != 0.0 || ge["allowCount"] != 2.0 {
+			t.Fatalf("unexpected globalEgress view: %+v", ge)
+		}
+	}
+}
+
 func TestMapNodeError_LabelErrors(t *testing.T) {
 	cases := []struct {
 		name string

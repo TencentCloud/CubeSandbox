@@ -75,7 +75,7 @@ func TestPullSpecBadJSON(t *testing.T) {
 }
 
 func TestPullGlobalEgressPolicy(t *testing.T) {
-	body := `{"revision":4,"spec":{"deny_enabled":true,"deny_out":["10.0.0.0/8"],"allow_out":["10.96.0.10:53:udp"]},"updated_by":"admin"}`
+	body := `{"revision":4,"spec":{"deny_out":["10.0.0.0/8"],"allow_out":["10.96.0.10:53:udp"]},"updated_by":"admin"}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/internal/v1/cluster/network/global-egress-policy" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
@@ -89,7 +89,7 @@ func TestPullGlobalEgressPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PullGlobalEgressPolicy: %v", err)
 	}
-	if pf.Revision != 4 || !pf.Spec.DenyEnabled || len(pf.Spec.DenyOut) != 1 {
+	if pf.Revision != 4 || len(pf.Spec.DenyOut) != 1 {
 		t.Fatalf("unexpected response: %+v", pf)
 	}
 
@@ -106,13 +106,12 @@ func TestPullGlobalEgressPolicyRejectsIncompletePayloads(t *testing.T) {
 		body string
 	}{
 		{name: "empty object", body: `{}`},
-		{name: "zero revision", body: `{"revision":0,"spec":{"deny_enabled":true,"deny_out":[],"allow_out":[]}}`},
-		{name: "negative revision", body: `{"revision":-1,"spec":{"deny_enabled":true,"deny_out":[],"allow_out":[]}}`},
+		{name: "zero revision", body: `{"revision":0,"spec":{"deny_out":[],"allow_out":[]}}`},
+		{name: "negative revision", body: `{"revision":-1,"spec":{"deny_out":[],"allow_out":[]}}`},
 		{name: "missing spec", body: `{"revision":2}`},
-		{name: "missing deny_enabled", body: `{"revision":2,"spec":{"deny_out":[],"allow_out":[]}}`},
-		{name: "missing deny_out", body: `{"revision":2,"spec":{"deny_enabled":true,"allow_out":[]}}`},
-		{name: "missing allow_out", body: `{"revision":2,"spec":{"deny_enabled":true,"deny_out":[]}}`},
-		{name: "invalid cidr", body: `{"revision":2,"spec":{"deny_enabled":true,"deny_out":["bad"],"allow_out":[]}}`},
+		{name: "missing deny_out", body: `{"revision":2,"spec":{"allow_out":[]}}`},
+		{name: "missing allow_out", body: `{"revision":2,"spec":{"deny_out":[]}}`},
+		{name: "invalid cidr", body: `{"revision":2,"spec":{"deny_out":["bad"],"allow_out":[]}}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

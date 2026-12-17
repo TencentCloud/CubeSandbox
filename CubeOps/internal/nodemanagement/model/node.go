@@ -125,6 +125,7 @@ type UpdateNodeStatusRequest struct {
 // egress policy status reported by Cubelet on register and heartbeat.
 type GlobalEgressReport struct {
 	AppliedRevision int64  `json:"applied_revision,omitempty"`
+	DenyEnabled     bool   `json:"deny_enabled,omitempty"`
 	DenyCount       int    `json:"deny_count,omitempty"`
 	AllowCount      int    `json:"allow_count,omitempty"`
 	LastError       string `json:"last_error,omitempty"`

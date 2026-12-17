@@ -43,9 +43,9 @@ host:
 		{"package defaults", false, nil, []string{"119.29.29.29"}, "119.29.29.29:53:tcp,119.29.29.29:53:udp"},
 		{"explicit", false, []string{" 9.9.9.9 ", "1.1.1.1", "9.9.9.9"}, []string{"9.9.9.9", "1.1.1.1"},
 			"1.1.1.1:53:tcp,1.1.1.1:53:udp,9.9.9.9:53:tcp,9.9.9.9:53:udp"},
-		{"preserve master", true, nil, []string{"10.0.0.2"}, "10.0.0.2:53:tcp,10.0.0.2:53:udp,10.1.0.0/16"},
+		{"preserve master", true, nil, []string{"10.0.0.2"}, "10.0.0.2:53:tcp,10.0.0.2:53:udp"},
 		{"change on upgrade", true, []string{"1.1.1.1"}, []string{"1.1.1.1"},
-			"1.1.1.1:53:tcp,1.1.1.1:53:udp,10.0.0.2:53:tcp,10.0.0.2:53:udp,10.1.0.0/16"},
+			"1.1.1.1:53:tcp,1.1.1.1:53:udp,10.0.0.2:53:tcp,10.0.0.2:53:udp"},
 		{"IPv6 only", false, []string{"2001:db8::1"}, []string{"2001:db8::1"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -112,6 +112,62 @@ func TestConfigureDNSRejectsInvalidOverrideBeforeWriting(t *testing.T) {
 	require.Equal(t, original, string(data))
 }
 
+func TestConfigureDeny(t *testing.T) {
+	const staged = `common:
+  # Keep comment
+  global_egress_deny_enabled: false
+host:
+  scheduler_label: custom
+`
+	const installedTrue = "common:\n  global_egress_deny_enabled: true\n"
+	const installedAbsent = "common:\n  default_dns_servers: [10.0.0.2]\n"
+	boolPtr := func(v bool) *bool { return &v }
+
+	for _, tc := range []struct {
+		name      string
+		legacyDoc string
+		override  *bool
+		want      bool
+	}{
+		{"fresh default false", "", nil, false},
+		{"fresh explicit true", "", boolPtr(true), true},
+		{"upgrade preserves legacy true", installedTrue, nil, true},
+		{"upgrade without legacy key keeps false", installedAbsent, nil, false},
+		{"upgrade explicit false wins", installedTrue, boolPtr(false), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			defaults := filepath.Join(dir, "new.yaml")
+			require.NoError(t, os.WriteFile(defaults, []byte(staged), 0600))
+			var legacy string
+			if tc.legacyDoc != "" {
+				legacy = filepath.Join(dir, "old.yaml")
+				require.NoError(t, os.WriteFile(legacy, []byte(tc.legacyDoc), 0600))
+			}
+			got, err := configureDeny(defaults, legacy, tc.override)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+			cfg, err := readCubeletPolicy(defaults)
+			require.NoError(t, err)
+			require.NotNil(t, cfg.Common.GlobalEgressDenyEnabled)
+			require.Equal(t, tc.want, *cfg.Common.GlobalEgressDenyEnabled)
+			data, err := os.ReadFile(defaults)
+			require.NoError(t, err)
+			require.Contains(t, string(data), "# Keep comment")
+			require.Contains(t, string(data), "scheduler_label: custom")
+		})
+	}
+
+	defaults := filepath.Join(t.TempDir(), "new.yaml")
+	require.NoError(t, os.WriteFile(defaults, []byte(staged), 0600))
+	for _, raw := range []string{"", " ", "1", "yes", "invalid"} {
+		app := cli.NewApp()
+		app.Commands = []cli.Command{configureDenyCommand}
+		err := app.Run([]string{"cubeopscli", "configure-deny", "--defaults", defaults, "--enabled=" + raw})
+		require.ErrorContains(t, err, "CUBELET_GLOBAL_EGRESS_DENY_ENABLED", raw)
+	}
+}
+
 func TestInitialAllowOut(t *testing.T) {
 	dir := t.TempDir()
 	defaults, legacy := filepath.Join(dir, "new.yaml"), filepath.Join(dir, "old.yaml")
@@ -143,18 +199,106 @@ host:
 	require.Equal(t, fresh+",10.0.0.123:123:udp,10.0.0.80:443:tcp", withCustom)
 	upgrade, err := initialAllowOut(defaults, legacy, custom+",10.1.0.0/16,192.0.2.1/32")
 	require.NoError(t, err)
-	require.Equal(t, withCustom+",10.1.0.0/16,10.2.2.2/32,10.96.0.10:53:tcp,10.96.0.10:53:udp,192.0.2.1/32", upgrade)
+	require.Equal(t, withCustom+",10.1.0.0/16,10.96.0.10:53:tcp,10.96.0.10:53:udp,192.0.2.1/32", upgrade)
 	retry, err := initialAllowOut(defaults, legacy, upgrade)
 	require.NoError(t, err)
 	require.Equal(t, upgrade, retry)
 
+	// Legacy operator_allow_out stays node-local; it is not auto-imported into global allow_out.
 	require.NoError(t, os.WriteFile(legacy, []byte("common:\n  operator_allow_out:\n    - 10.1.0.0/16\n"), 0600))
 	noDNS, err := initialAllowOut(filepath.Join(dir, "missing"), legacy, "")
 	require.NoError(t, err)
-	require.Equal(t, "10.1.0.0/16", noDNS)
+	require.Empty(t, noDNS)
+}
+
+func TestConfigureOperatorAllowOut(t *testing.T) {
+	const staged = `common:
+  # Keep comment
+  default_dns_servers:
+    - 119.29.29.29
+host:
+  scheduler_label: custom
+`
+	dir := t.TempDir()
+	defaults := filepath.Join(dir, "new.yaml")
+	legacy := filepath.Join(dir, "old.yaml")
+	require.NoError(t, os.WriteFile(defaults, []byte(staged), 0600))
+
+	// Fresh install does not add operator_allow_out to staged conf.yaml.
+	got, err := configureOperatorAllowOut(defaults, "")
+	require.NoError(t, err)
+	require.Empty(t, got)
+	data, err := os.ReadFile(defaults)
+	require.NoError(t, err)
+	require.Equal(t, staged, string(data))
+
+	// Upgrade with empty legacy operator_allow_out also leaves staged conf.yaml clean.
+	require.NoError(t, os.WriteFile(legacy, []byte("common:\n  operator_allow_out: []\n"), 0600))
+	got, err = configureOperatorAllowOut(defaults, legacy)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	data, err = os.ReadFile(defaults)
+	require.NoError(t, err)
+	require.Equal(t, staged, string(data))
+
+	// Upgrade preserves and canonicalizes legacy CIDRs under common: while keeping comments.
+	require.NoError(t, os.WriteFile(legacy, []byte(`
+common:
+  operator_allow_out: [
+    " 10.1.0.5/16 ", # normalized to network CIDR
+    '10.2.2.2/32',
+    "",
+    10.1.0.0/16
+  ]
+host:
+  operator_allow_out: [10.4.0.0/16]
+`), 0600))
+	got, err = configureOperatorAllowOut(defaults, legacy)
+	require.NoError(t, err)
+	require.Equal(t, []string{"10.1.0.0/16", "10.2.2.2/32"}, got)
+	cfg, err := readCubeletPolicy(defaults)
+	require.NoError(t, err)
+	require.Equal(t, []string{"10.1.0.0/16", "10.2.2.2/32"}, cfg.Common.Operator)
+	data, err = os.ReadFile(defaults)
+	require.NoError(t, err)
+	require.Contains(t, string(data), "# Keep comment")
+	require.Contains(t, string(data), "scheduler_label: custom")
+
+	// Invalid legacy CIDR fails before touching the staged config.
+	require.NoError(t, os.WriteFile(defaults, []byte(staged), 0600))
 	require.NoError(t, os.WriteFile(legacy, []byte("common:\n  operator_allow_out: [10.1.0.0/16, invalid]\n"), 0600))
-	_, err = initialAllowOut(defaults, legacy, "")
+	_, err = configureOperatorAllowOut(defaults, legacy)
 	require.ErrorContains(t, err, "operator_allow_out")
+	data, err = os.ReadFile(defaults)
+	require.NoError(t, err)
+	require.Equal(t, staged, string(data))
+
+	// All three offline staged-config commands must compose cleanly on the real Cubelet conf.yaml,
+	// and the packaged conf.yaml must not ship operator_allow_out by default.
+	realRaw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "..", "Cubelet", "dynamicconf", "conf.yaml"))
+	require.NoError(t, err)
+	require.NotContains(t, string(realRaw), "operator_allow_out")
+	realStaged := filepath.Join(dir, "real-conf.yaml")
+	require.NoError(t, os.WriteFile(realStaged, realRaw, 0600))
+	require.NoError(t, os.WriteFile(legacy, []byte("common:\n  operator_allow_out: [10.1.0.5/16]\n  default_dns_servers: [10.96.0.10]\n  global_egress_deny_enabled: true\n"), 0600))
+	servers, err := configureDNS(realStaged, legacy, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"10.96.0.10"}, servers)
+	enabled, err := configureDeny(realStaged, legacy, nil)
+	require.NoError(t, err)
+	require.True(t, enabled)
+	opCIDRs, err := configureOperatorAllowOut(realStaged, legacy)
+	require.NoError(t, err)
+	require.Equal(t, []string{"10.1.0.0/16"}, opCIDRs)
+	parsed, err := readCubeletPolicy(realStaged)
+	require.NoError(t, err)
+	require.Equal(t, []string{"10.96.0.10"}, parsed.Common.DNS)
+	require.NotNil(t, parsed.Common.GlobalEgressDenyEnabled)
+	require.True(t, *parsed.Common.GlobalEgressDenyEnabled)
+	require.Equal(t, []string{"10.1.0.0/16"}, parsed.Common.Operator)
+	outRaw, err := os.ReadFile(realStaged)
+	require.NoError(t, err)
+	require.Contains(t, string(outRaw), "meta_server_config:")
 }
 
 func globalEgressSetFlags(t *testing.T) []cli.Flag {
@@ -196,8 +340,8 @@ func TestBuildGlobalEgressSetRequestAndClientRMW(t *testing.T) {
 		}
 	})
 
-	t.Run("toggles deny_enabled and merges full PUT payload client-side", func(t *testing.T) {
-		overrides, err := runBuildSetRequest(t, []string{"--deny-enabled=true", "--revision", "3"})
+	t.Run("replaces allow_out and merges full PUT payload client-side", func(t *testing.T) {
+		overrides, err := runBuildSetRequest(t, []string{"--allow", "10.0.0.5:443:tcp", "--revision", "3"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -209,14 +353,11 @@ func TestBuildGlobalEgressSetRequestAndClientRMW(t *testing.T) {
 		if merged.Revision == nil || *merged.Revision != 3 {
 			t.Fatalf("Revision = %v, want 3", merged.Revision)
 		}
-		if merged.DenyEnabled == nil || !*merged.DenyEnabled {
-			t.Fatalf("DenyEnabled = %v, want true", merged.DenyEnabled)
-		}
 		if merged.DenyOut == nil || len(*merged.DenyOut) != len(globalegress.DefaultDenyOutCIDRs) {
 			t.Fatalf("expected merged DenyOut to keep current list, got %v", merged.DenyOut)
 		}
-		if merged.AllowOut == nil {
-			t.Fatalf("expected all fields populated in full PUT request: %+v", merged)
+		if merged.AllowOut == nil || len(*merged.AllowOut) != 1 || (*merged.AllowOut)[0] != "10.0.0.5:443:tcp" {
+			t.Fatalf("expected merged AllowOut populated in full PUT request: %+v", merged)
 		}
 	})
 
@@ -259,15 +400,12 @@ func TestBuildGlobalEgressSetRequestAndClientRMW(t *testing.T) {
 
 	t.Run("accepts valid YAML spec file with --revision override", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "spec.yaml")
-		if err := os.WriteFile(path, []byte("deny_enabled: true\ndeny_out:\n  - 10.0.0.0/8\nallow_out:\n  - 10.0.0.5:443:tcp\n"), 0o644); err != nil {
+		if err := os.WriteFile(path, []byte("deny_out:\n  - 10.0.0.0/8\nallow_out:\n  - 10.0.0.5:443:tcp\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		req, err := runBuildSetRequest(t, []string{"--file", path, "--revision", "7"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
-		}
-		if req.DenyEnabled == nil || !*req.DenyEnabled {
-			t.Fatalf("DenyEnabled = %v, want true", req.DenyEnabled)
 		}
 		if req.DenyOut == nil || len(*req.DenyOut) != 1 || (*req.DenyOut)[0] != "10.0.0.0/8" {
 			t.Fatalf("DenyOut = %v", req.DenyOut)
@@ -282,8 +420,8 @@ func TestBuildGlobalEgressSetRequestAndClientRMW(t *testing.T) {
 		if err := os.WriteFile(path, []byte(`{"deny_out":["10.0.0.0/8"]}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := runBuildSetRequest(t, []string{"--file", path, "--deny-enabled=false"}); err == nil {
-			t.Fatal("expected error when combining --file and --deny-enabled")
+		if _, err := runBuildSetRequest(t, []string{"--file", path, "--clear-deny"}); err == nil {
+			t.Fatal("expected error when combining --file and --clear-deny")
 		}
 	})
 }
@@ -292,7 +430,7 @@ func TestGlobalEgressSetWarnsOnStderr(t *testing.T) {
 	current := model.GlobalEgressPolicy{
 		Revision: 5,
 		Spec: globalegress.Spec{
-			DenyEnabled: true, DenyOut: []string{"10.0.0.0/8"},
+			DenyOut:  []string{"10.0.0.0/8"},
 			AllowOut: []string{"10.0.0.1:53:udp", "10.0.0.1:53:tcp", "10.0.0.2:443:tcp"},
 		},
 	}
@@ -307,7 +445,6 @@ func TestGlobalEgressSetWarnsOnStderr(t *testing.T) {
 		assert.Equal(t, &current.Revision, body.Revision)
 		spec, err := body.SpecInput.ValidateAndNormalize()
 		assert.NoError(t, err)
-		assert.True(t, spec.DenyEnabled)
 		assert.Equal(t, current.Spec.DenyOut, spec.DenyOut)
 		writeJSONBody(t, w, model.GlobalEgressPolicy{Spec: spec, Revision: 6})
 	}))
@@ -323,7 +460,7 @@ func TestGlobalEgressSetWarnsOnStderr(t *testing.T) {
 		{"file", []string{"--file", path}, []string{"0.0.0.0/0", "DNS", "10.0.0.1:53:tcp"}},
 		{"inline", []string{"--allow", "0.0.0.0/0"}, []string{"0.0.0.0/0", "DNS", "10.0.0.1:53:tcp", "10.0.0.1:53:udp"}},
 		{"clear", []string{"--clear-allow"}, []string{"DNS", "10.0.0.1:53:tcp", "10.0.0.1:53:udp"}},
-		{"unchanged", []string{"--deny-enabled=true"}, nil},
+		{"unchanged", []string{"--deny", "10.0.0.0/8"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := newContext(t, globalEgressSetFlags(t), host, port, append(tc.args, "--json"))
@@ -392,6 +529,7 @@ func TestGlobalEgressGetAction_DecodesSchedulerNodesFromInternalEndpoint(t *test
 			HostIP: "10.0.0.11",
 			GlobalEgress: &model.GlobalEgressReport{
 				AppliedRevision: 5,
+				DenyEnabled:     true,
 				DenyCount:       16,
 				AllowCount:      3,
 			},
@@ -440,6 +578,7 @@ func TestGlobalEgressGetAction_DecodesSchedulerNodesFromInternalEndpoint(t *test
 		HostIP:          "10.0.0.11",
 		Status:          "synced",
 		AppliedRevision: 5,
+		DenyEnabled:     true,
 		DenyCount:       16,
 		AllowCount:      3,
 	}, got.Nodes[0])
@@ -448,6 +587,7 @@ func TestGlobalEgressGetAction_DecodesSchedulerNodesFromInternalEndpoint(t *test
 		HostIP:          "10.0.0.12",
 		Status:          "drifted",
 		AppliedRevision: 4,
+		DenyEnabled:     false,
 		DenyCount:       14,
 		AllowCount:      2,
 	}, got.Nodes[1])
@@ -462,7 +602,8 @@ func TestGlobalEgressGetAction_DecodesSchedulerNodesFromInternalEndpoint(t *test
 	var tableErr error
 	tableOut := captureStdout(t, func() { tableErr = globalEgressGetAction(tableCtx) })
 	require.NoError(t, tableErr)
-	assert.Contains(t, tableOut, "deny_enabled: false")
+	assert.Contains(t, tableOut, "revision: 5  updated_by: ops-admin")
+	assert.Contains(t, tableOut, "DENY_ENABLED")
 	assert.Contains(t, tableOut, "nodes: synced=1 drifted=1 unknown=1")
 	assert.Contains(t, tableOut, "node-a")
 	assert.Contains(t, tableOut, "10.0.0.11")

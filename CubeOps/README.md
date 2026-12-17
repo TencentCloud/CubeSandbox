@@ -145,7 +145,6 @@ defaults.
 | `CUBE_OPS_WAREHOUSE_CNB_REPOS` | `CubeSandbox/CubeSandbox` | Comma-separated CNB owner/repo allow-list (`warehouse.cnb_repos`) |
 | `CUBE_OPS_WAREHOUSE_GITHUB_TOKEN` | *(optional)* | Token for private GitHub release downloads (`warehouse.github_token`) |
 | `CUBE_OPS_WAREHOUSE_CNB_TOKEN` | *(optional)* | Token for private CNB release downloads (`warehouse.cnb_token`) |
-| `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED` | `false` | Initial `deny_enabled` value for global deny enforcement. |
 | `CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` | empty | Empty uses the 14 built-in IPv4 deny CIDRs. Literal `[]` clears them; a CSV replaces them. |
 | `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` | empty | CSV of IPv4 CIDRs and targets, e.g. `10.20.0.0/24,10.96.0.10:53:udp,10.96.0.10:53:tcp`. |
 | `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS` | `false` | Append UDP/TCP port 53 for IPv4 nameservers in CubeOps' `/etc/resolv.conf` once. Verify these match the nodes' DNS; add entries manually if discovery fails. |
@@ -153,8 +152,9 @@ defaults.
 CubeOps seeds global egress only when the database has no policy. Basic
 configuration checks, including boolean parsing, still run on restart. For later
 changes, use `cubeopscli cluster global-egress get` and `set`. Each supplied
-list replaces the entire list (up to 512 entries), including any DNS entries.
-Omitted lists are preserved, e.g. `cubeopscli cluster global-egress set --deny-enabled=true`.
+list replaces the entire list (up to 512 entries), including any DNS entries;
+omitted lists are preserved. Denylist enforcement is enabled per node via
+Cubelet's `common.global_egress_deny_enabled` (default `false`).
 See [Platform global egress policy](../docs/guide/network-policy.md#platform-global-egress-policy).
 
 Warehouse blobs use the CubeOps S3 bucket (`cube-ops`):
@@ -256,7 +256,7 @@ RBAC is reserved for future use — currently any valid JWT grants full access.
 - `GET /api/v1/cluster/overview` — Cluster capacity overview
 - `GET /api/v1/cluster/versions` — Component version matrix
 - `GET /api/v1/cluster/network/global-egress-policy` — Current global egress `spec`, `revision` and update metadata
-- `PUT /api/v1/cluster/network/global-egress-policy` — Replace the policy with top-level `revision`, `deny_enabled`, `deny_out` and `allow_out` (`409` on a stale revision)
+- `PUT /api/v1/cluster/network/global-egress-policy` — Replace the policy with top-level `revision`, `deny_out` and `allow_out` (`409` on a stale revision)
 - `GET /internal/v1/cluster/network/global-egress-policy` — Internal policy read for OpsAgent and `cubeopscli`
 - `PUT /internal/v1/cluster/network/global-egress-policy` — Internal policy replacement for `cubeopscli`, same revision check
 - `GET /api/v1/nodes` — Node list, including reported `globalEgress` status

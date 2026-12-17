@@ -8,14 +8,11 @@ CubeVS 先检查 `global_allow_out`。命中的流量直连目标，不经过 Cu
 的过滤、审计日志记录或凭证注入。否则，若命中已启用的 `global_deny_out`，
 即使沙箱策略放行，流量也会被拒绝。
 
-如果业务依赖 CubeEgress 注入 `Authorization` 请求头，请确保目标不在全局白名单覆盖范围内，
-包括从旧版 `operator_allow_out` 迁移的网段。关闭 `deny_enabled` 不会关闭白名单。
+如果业务依赖 CubeEgress 注入 `Authorization` 请求头，请确保目标不在全局白名单覆盖范围内（节点本地 `operator_allow_out` 仍并入沙箱级 `allow_out`、不绕过 L7；若需写入全局白名单，请按端口收窄）。即使节点关闭全局黑名单（`common.global_egress_deny_enabled: false`），白名单仍然生效。
 详见[平台全局出网策略](./network-policy.md#平台全局出网策略)。
 :::
 
-下文示例假设全局策略未对目标连接作出判定，且沙箱能访问 DNS 服务器。One-click 和 Helm
-首次初始化全局策略时会自动放行平台 IPv4 DNS 的 TCP/UDP 53。显式配置的自定义 IPv4 DNS
-服务器会自动获得沙箱级 TCP/UDP 53 放行，但仍受全局策略约束。
+下文示例假设全局策略未对目标连接作出判定，且沙箱能访问 DNS 服务器。Cubelet 会将每个沙箱实际生效的 IPv4 DNS（含平台默认与显式自定义）追加到沙箱级 `allow_out` 的 TCP/UDP 53；节点启用全局黑名单后，命中 `global_deny_out` 的私网 DNS 仍需在集群 `global_allow_out` 中显式放行（One-click 和 Helm 首次初始化时会自动放行平台 IPv4 DNS 的 TCP/UDP 53）。
 
 代理提供三类核心能力，全部由"创建沙箱时携带的同一份规则列表"驱动：
 

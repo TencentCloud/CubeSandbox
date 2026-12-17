@@ -31,6 +31,7 @@ type globalEgressNodeConvergence struct {
 	HostIP          string `json:"host_ip"`
 	Status          string `json:"status"` // synced | drifted | unknown
 	AppliedRevision int64  `json:"applied_revision"`
+	DenyEnabled     bool   `json:"deny_enabled"`
 	DenyCount       int    `json:"deny_count"`
 	AllowCount      int    `json:"allow_count"`
 	LastError       string `json:"last_error,omitempty"`
@@ -53,6 +54,8 @@ var globalEgressCommand = cli.Command{
 	Usage:   "inspect and manage the cluster-wide platform global egress policy",
 	Subcommands: []cli.Command{
 		configureDNSCommand,
+		configureDenyCommand,
+		configureOperatorAllowOutCommand,
 		{
 			Name:   "initial-allow-out",
 			Hidden: true,
@@ -78,10 +81,9 @@ var globalEgressCommand = cli.Command{
 		},
 		{
 			Name:  "set",
-			Usage: "update global egress; each supplied list replaces the entire list, omitted fields are preserved",
+			Usage: "update global egress; each supplied list replaces the entire list, omitted list is preserved",
 			Flags: []cli.Flag{
 				cli.StringFlag{Name: "file, f", Usage: "JSON or YAML spec file; supplied lists replace existing lists"},
-				cli.StringFlag{Name: "deny-enabled", Usage: "enable or disable global egress deny rules (true|false)"},
 				cli.StringSliceFlag{Name: "deny", Usage: "replace all deny_out CIDRs (repeat for each entry to keep)"},
 				cli.BoolFlag{Name: "clear-deny", Usage: "explicitly replace deny_out with an empty list"},
 				cli.StringSliceFlag{Name: "allow", Usage: "replace all allow_out targets, including DNS (repeat for each entry to keep)"},
@@ -96,8 +98,9 @@ var globalEgressCommand = cli.Command{
 }
 
 // initialAllowOut reads local Cubelet YAML before stopping the previous install.
-// Only the old file can contribute operator CIDRs. DNS can come from either
-// file: existing guests and newly created guests may use different resolvers.
+// DNS can come from either file: existing guests and newly created guests may
+// use different resolvers. Legacy operator_allow_out stays in node-local
+// Cubelet config and is merged into sandbox-level allow_out instead.
 func initialAllowOut(defaults, legacy, previous string) (string, error) {
 	var allow []string
 	add := func(target string) {
@@ -119,17 +122,6 @@ func initialAllowOut(defaults, legacy, previous string) (string, error) {
 			}
 			fmt.Fprintf(os.Stderr, "WARNING: %v; check global allow_out manually\n", err)
 			continue
-		}
-		if path == legacy {
-			for _, cidr := range cfg.Common.Operator {
-				if strings.TrimSpace(cidr) == "" {
-					continue
-				}
-				if _, err := globalegress.ValidateDenyTarget(cidr); err != nil {
-					return "", fmt.Errorf("invalid legacy common.operator_allow_out %q: %w", cidr, err)
-				}
-				add(cidr)
-			}
 		}
 		foundDNS := false
 		for _, server := range cfg.Common.DNS {
@@ -240,6 +232,7 @@ func buildGlobalEgressGetView(policy *model.GlobalEgressPolicy, nodes []*model.S
 		st := globalEgressNodeConvergence{NodeID: n.ID(), HostIP: n.HostIP(), Status: "unknown"}
 		if !n.GlobalEgress.IsZero() {
 			st.AppliedRevision = n.GlobalEgress.AppliedRevision
+			st.DenyEnabled = n.GlobalEgress.DenyEnabled
 			st.DenyCount = n.GlobalEgress.DenyCount
 			st.AllowCount = n.GlobalEgress.AllowCount
 			st.LastError = n.GlobalEgress.LastError
@@ -263,10 +256,6 @@ func mergeGlobalEgressReplaceRequest(current *model.GlobalEgressPolicy, override
 	if overrides.Revision != nil {
 		rev = *overrides.Revision
 	}
-	enabled := current.Spec.DenyEnabled
-	if overrides.DenyEnabled != nil {
-		enabled = *overrides.DenyEnabled
-	}
 	deny := append([]string{}, current.Spec.DenyOut...)
 	if overrides.DenyOut != nil {
 		deny = append([]string{}, (*overrides.DenyOut)...)
@@ -278,9 +267,8 @@ func mergeGlobalEgressReplaceRequest(current *model.GlobalEgressPolicy, override
 	return model.GlobalEgressReplaceRequest{
 		Revision: &rev,
 		SpecInput: globalegress.SpecInput{
-			DenyEnabled: &enabled,
-			DenyOut:     &deny,
-			AllowOut:    &allow,
+			DenyOut:  &deny,
+			AllowOut: &allow,
 		},
 	}
 }
@@ -301,8 +289,7 @@ func parseSpecFile(raw []byte) (model.GlobalEgressReplaceRequest, error) {
 
 func buildGlobalEgressSetRequest(c *cli.Context) (model.GlobalEgressReplaceRequest, error) {
 	path := strings.TrimSpace(c.String("file"))
-	hasInline := c.IsSet("deny-enabled") ||
-		len(c.StringSlice("deny")) > 0 ||
+	hasInline := len(c.StringSlice("deny")) > 0 ||
 		c.Bool("clear-deny") ||
 		len(c.StringSlice("allow")) > 0 ||
 		c.Bool("clear-allow")
@@ -320,8 +307,8 @@ func buildGlobalEgressSetRequest(c *cli.Context) (model.GlobalEgressReplaceReque
 		if err != nil {
 			return req, fmt.Errorf("parse spec file %s: %w", path, err)
 		}
-		if req.DenyEnabled == nil && req.DenyOut == nil && req.AllowOut == nil {
-			return req, errors.New("spec file requires deny_enabled, deny_out or allow_out")
+		if req.DenyOut == nil && req.AllowOut == nil {
+			return req, errors.New("spec file requires deny_out or allow_out")
 		}
 	} else {
 		if !hasInline {
@@ -346,15 +333,6 @@ func buildGlobalEgressSetRequest(c *cli.Context) (model.GlobalEgressReplaceReque
 			cp := append([]string(nil), allow...)
 			req.AllowOut = &cp
 		}
-
-		if c.IsSet("deny-enabled") {
-			v := strings.TrimSpace(c.String("deny-enabled"))
-			b, err := strconv.ParseBool(v)
-			if err != nil {
-				return req, fmt.Errorf("invalid --deny-enabled %q: %w", v, err)
-			}
-			req.DenyEnabled = &b
-		}
 	}
 
 	if v := strings.TrimSpace(c.String("revision")); v != "" {
@@ -376,17 +354,17 @@ func renderGlobalEgress(c *cli.Context, policy *model.GlobalEgressPolicy, view *
 		}
 		return enc.Encode(policy)
 	}
-	fmt.Printf("deny_enabled: %t  revision: %d  updated_by: %s\n", policy.Spec.DenyEnabled, policy.Revision, policy.UpdatedBy)
+	fmt.Printf("revision: %d  updated_by: %s\n", policy.Revision, policy.UpdatedBy)
 	fmt.Printf("deny_out (%d): %s\n", len(policy.Spec.DenyOut), strings.Join(policy.Spec.DenyOut, ", "))
 	fmt.Printf("allow_out (%d): %s\n", len(policy.Spec.AllowOut), strings.Join(policy.Spec.AllowOut, ", "))
 	if view != nil {
 		fmt.Printf("nodes: synced=%d drifted=%d unknown=%d\n", view.SyncedCount, view.DriftedCount, view.UnknownCount)
 		if len(view.Nodes) > 0 {
 			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-			fmt.Fprintln(w, "NODE\tIP\tSTATUS\tREV\tDENY\tALLOW\tERROR")
+			fmt.Fprintln(w, "NODE\tIP\tSTATUS\tREV\tDENY_ENABLED\tDENY\tALLOW\tERROR")
 			for _, n := range view.Nodes {
-				fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%d\t%s\n",
-					n.NodeID, n.HostIP, n.Status, n.AppliedRevision, n.DenyCount, n.AllowCount, n.LastError)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%t\t%d\t%d\t%s\n",
+					n.NodeID, n.HostIP, n.Status, n.AppliedRevision, n.DenyEnabled, n.DenyCount, n.AllowCount, n.LastError)
 			}
 			_ = w.Flush()
 		}

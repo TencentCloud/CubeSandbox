@@ -58,7 +58,6 @@ reset_toggle_vars() {
     CUBE_PROXY_OTEL_SERVICE_NAME \
     CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS \
     CUBE_PROXY_OTEL_TIMEOUT_MS \
-    CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED \
     CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT \
     CUBE_S3_ADDRESSING_STYLE \
     CUBE_OPS_S3_ADDRESSING_STYLE
@@ -88,7 +87,6 @@ run_toggle_roundtrip() {
   OTEL_TRACES_SAMPLER_ARG="${MERGED_TRACES_SAMPLER_ARG:-}"
   CUBE_API_ALLOW_GET_HOST_PORT="${MERGED_ALLOW_GET_HOST_PORT:-}"
   CUBE_PROXY_OTEL_ENDPOINT="${MERGED_PROXY_OTEL:-}"
-  CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false
   CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT=
   apply_one_click_toggles 2>/dev/null
 }
@@ -112,7 +110,6 @@ test_toggle_keys_registry() {
     CUBE_PROXY_OTEL_SERVICE_NAME \
     CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS \
     CUBE_PROXY_OTEL_TIMEOUT_MS \
-    CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED \
     CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT \
     CUBE_S3_ADDRESSING_STYLE \
     CUBE_OPS_S3_ADDRESSING_STYLE
@@ -120,11 +117,9 @@ test_toggle_keys_registry() {
 
 test_global_egress_inputs() {
   reset_toggle_vars
-  CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=true
   CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT=10.0.0.0/8
   printf "CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT='[]'\n" > "${TMP_DIR}/egress.env"
   run_toggle_roundtrip "${TMP_DIR}/egress.env"
-  [[ "${CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED}" == true ]] || fail "lost process deny switch"
   [[ "${CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT}" == '[]' ]] || fail "lost explicit empty deny list"
 }
 test_global_egress_inputs

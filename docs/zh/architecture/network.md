@@ -196,7 +196,7 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 处理内部网关流量和映射端口回包后，CubeVS 对每个出站报文依次检查：
 
 1. `global_allow_out`：命中后直接走 NAT，跳过全局拒绝和包括 L7 在内的沙箱规则，保留 DNS 学习。
-2. `global_deny_out`：`deny_enabled=true` 时拒绝匹配流量，默认 `false`。
+2. `global_deny_out`：节点启用 `common.global_egress_deny_enabled: true` 时拒绝匹配流量，默认 `false`。
 3. 沙箱 `allow_out_v3`：按匹配条目标记放行或重定向至 CubeEgress。
 4. 沙箱 `deny_out`：命中则拒绝，否则默认放行。
 

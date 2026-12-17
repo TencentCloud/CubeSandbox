@@ -1531,6 +1531,10 @@ Bootstrap: host mutation mounts for pvm / node-init.
   value: {{ if kindIs "invalid" .Values.cubeNode.network.mtu }}"auto"{{ else }}{{ .Values.cubeNode.network.mtu | toString | quote }}{{ end }}
 - name: CUBE_EGRESS_ADMIN_PORT
   value: {{ .Values.cubeEgress.adminPort | quote }}
+{{- if and .Release.IsUpgrade .Values.cubeNode.operatorAllowOut }}
+- name: CUBE_SANDBOX_OPERATOR_ALLOW_OUT
+  value: {{ join "," .Values.cubeNode.operatorAllowOut | quote }}
+{{- end }}
 - name: CUBE_SANDBOX_DNS_SERVERS
   {{- if .Values.cubeNode.dns.sandbox.nameservers }}
   value: {{ join "," .Values.cubeNode.dns.sandbox.nameservers | quote }}
@@ -1539,6 +1543,8 @@ Bootstrap: host mutation mounts for pvm / node-init.
   {{- end }}
 - name: CUBE_SANDBOX_DNS_FOLLOW_NODE
   value: {{ include "cube.followNodeDns" . | quote }}
+- name: CUBELET_GLOBAL_EGRESS_DENY_ENABLED
+  value: {{ .Values.cubeNode.network.globalEgressDenyEnabled | default false | quote }}
 {{- end -}}
 
 {{/*

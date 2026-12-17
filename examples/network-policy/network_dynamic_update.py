@@ -16,7 +16,7 @@ How it works:
     object carrying `allow_internet_access` alongside the rest, matching E2B's
     update_network; creation keeps the flag as a separate argument because E2B's
     create does too. Like creation it is a replacement rather than a patch — a
-    key you leave out is cleared. Global rules and explicit custom DNS grants
+    key you leave out is cleared. Global rules and sandbox DNS grants
     remain in effect. Choose targets outside those grants and global denies:
     global allows bypass L7 filtering, audit logging, and header injection.
 

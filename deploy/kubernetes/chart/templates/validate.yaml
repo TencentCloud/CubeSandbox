@@ -368,6 +368,9 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if hasKey (.Values.cubeNode | default dict) "placeholderSlots" }}
 {{- fail "cubeNode.placeholderSlots was removed; Big Pod no longer reserves cube-slot-1..6. Remove cubeNode.placeholderSlots from your values." }}
 {{- end }}
+{{- if and .Release.IsInstall .Values.cubeNode.operatorAllowOut }}
+{{- fail "cubeNode.operatorAllowOut is no longer supported for new installations (kept on upgrade only to preserve existing node config); use cubeNode.network.globalEgressPolicy or `cubeopscli cluster global-egress set` instead." }}
+{{- end }}
 {{- if hasKey .Values.security "hostNetwork" }}
 {{- fail "security.hostNetwork was removed; use cubeNode.hostNetwork instead." }}
 {{- end }}

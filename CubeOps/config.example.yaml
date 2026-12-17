@@ -123,7 +123,6 @@ warehouse:
 # --- Global egress policy (only when the DB has no policy yet) ---
 # Use cubeopscli cluster global-egress set for later changes.
 global_egress:
-  deny_out_enabled: false          # CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED
   # CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT: empty uses all 14 default CIDRs;
   # "[]" clears them; a CSV such as "10.0.0.0/8,192.168.0.0/16" replaces them.
   initial_deny_out: ""

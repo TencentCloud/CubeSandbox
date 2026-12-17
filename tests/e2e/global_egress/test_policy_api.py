@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from ops_client import (
     DEFAULT_RFC6890_CIDRS,
+    POLICY_PATH,
     OpsError,
     canonical_allow_target,
 )
@@ -17,18 +18,19 @@ from ops_client import (
 pytestmark = [pytest.mark.e2e, pytest.mark.global_egress]
 
 
-def test_get_policy_and_nodes_status(ops) -> None:
+def test_get_policy_and_nodes_status(ops, wait_converged) -> None:
     policy = ops.get_policy()
     assert isinstance(policy.get("spec"), dict)
-    assert set(policy["spec"]) == {"deny_enabled", "deny_out", "allow_out"}
-    assert isinstance(policy["spec"]["deny_enabled"], bool)
+    assert set(policy["spec"]) == {"deny_out", "allow_out"}
     assert isinstance(policy.get("revision"), int) and policy["revision"] >= 1
     assert "nodes" not in policy
-    nodes = ops.list_nodes()
-    assert nodes, "expected at least one registered node from /api/v1/nodes"
+    for node in wait_converged(policy["revision"]):
+        ge = node["globalEgress"]
+        assert ge["allowCount"] == len(policy["spec"]["allow_out"]), node
+        assert ge["denyCount"] == (len(policy["spec"]["deny_out"]) if ge["denyEnabled"] else 0), node
 
 
-def test_put_deny_toggle_preserves_active_allows(
+def test_put_lists_and_verify_node_counts(
     ops, wait_converged, restore_global_egress
 ) -> None:
     before_rev = restore_global_egress["revision"]
@@ -37,25 +39,19 @@ def test_put_deny_toggle_preserves_active_allows(
 
     policy = ops.replace_policy(
         revision=before_rev,
-        deny_enabled=True,
         deny_out=list(DEFAULT_RFC6890_CIDRS),
         allow_out=[test_allow, test_icmp],
     )
     assert policy["revision"] == before_rev + 1
-    assert policy["spec"]["deny_enabled"] is True
     assert canonical_allow_target(test_allow) in policy["spec"]["allow_out"]
     assert canonical_allow_target(test_icmp) in policy["spec"]["allow_out"]
 
-    original = policy["spec"]
-    for enabled in (True, False, True):
-        if policy["spec"]["deny_enabled"] != enabled:
-            policy = ops.update_policy(lambda s, flag=enabled: s.update(deny_enabled=flag))
-        assert policy["spec"] == {**original, "deny_enabled": enabled}
-        nodes = wait_converged(policy["revision"])
-        for node in nodes:
-            ge = node["globalEgress"]
-            assert ge["allowCount"] == 2, node
-            assert ge["denyCount"] == (14 if enabled else 0), node
+    nodes = wait_converged(policy["revision"])
+    for node in nodes:
+        ge = node["globalEgress"]
+        assert ge["allowCount"] == 2, node
+        expected_deny = 14 if ge["denyEnabled"] else 0
+        assert ge["denyCount"] == expected_deny, node
 
 
 @pytest.mark.parametrize(
@@ -75,7 +71,6 @@ def test_validation_rejects_malformed_allow_out(
     with pytest.raises(OpsError) as exc_info:
         ops.replace_policy(
             revision=current["revision"],
-            deny_enabled=spec["deny_enabled"],
             deny_out=spec["deny_out"],
             allow_out=bad_allow,
         )
@@ -88,8 +83,22 @@ def test_validation_requires_full_put_and_limits_both_lists(
     current = ops.get_policy()
     # Partial PUT (missing required fields) is rejected with 400.
     with pytest.raises(OpsError) as partial_exc:
-        ops.replace_policy(revision=current["revision"], deny_enabled=False)
+        ops.replace_policy(revision=current["revision"], deny_out=[])
     assert partial_exc.value.status == 400
+
+    # Removed cluster-wide deny_enabled field must be rejected by strict decoding (400).
+    with pytest.raises(OpsError) as unknown_exc:
+        ops._request(
+            "PUT",
+            POLICY_PATH,
+            body={
+                "revision": current["revision"],
+                "deny_enabled": True,
+                "deny_out": [],
+                "allow_out": [],
+            },
+        )
+    assert unknown_exc.value.status == 400
 
     too_many = [f"10.{(i >> 8) & 0xff}.{i & 0xff}.1/32" for i in range(513)]
     for field in ("allow_out", "deny_out"):
@@ -98,13 +107,14 @@ def test_validation_requires_full_put_and_limits_both_lists(
         assert exc_info.value.status == 400
 
     at_limit = ops.replace_policy(
-        revision=current["revision"], deny_enabled=True,
+        revision=current["revision"],
         deny_out=too_many[:512], allow_out=too_many[:512],
     )
     assert len(at_limit["spec"]["deny_out"]) == len(at_limit["spec"]["allow_out"]) == 512
     for node in wait_converged(at_limit["revision"]):
         status = node["globalEgress"]
-        assert status["allowCount"] == status["denyCount"] == 512, node
+        assert status["allowCount"] == 512, node
+        assert status["denyCount"] == (512 if status["denyEnabled"] else 0), node
 
 
 def test_concurrent_puts_with_same_revision_enforce_optimistic_lock(
@@ -120,7 +130,6 @@ def test_concurrent_puts_with_same_revision_enforce_optimistic_lock(
         try:
             ops.replace_policy(
                 revision=base_rev,
-                deny_enabled=base_spec["deny_enabled"],
                 deny_out=base_spec["deny_out"],
                 allow_out=[target],
             )

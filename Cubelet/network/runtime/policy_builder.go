@@ -119,8 +119,8 @@ func formatCubeNetworkConfig(in *CubeNetworkConfig) string {
 	return fmt.Sprintf("allow_internet_access=%s allow_out=%v deny_out=%v rules=%d", allowInternetAccess, in.AllowOut, in.DenyOut, len(in.Rules))
 }
 
-// WithDNSResolverAllowOut copies the request and grants the sandbox's explicit
-// DNS servers, including when an update clears the rest of the policy.
+// WithDNSResolverAllowOut copies the request and grants the sandbox's effective
+// IPv4 DNS servers, including when an update clears the rest of the policy.
 func WithDNSResolverAllowOut(request *CubeNetworkConfig, resolverCIDRs []string) *CubeNetworkConfig {
 	cfg := cloneCubeNetworkConfig(request)
 	for _, target := range ResolverAllowOutTargets(resolverCIDRs) {
@@ -489,6 +489,25 @@ func cloneStringMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
 		out[k] = v
+	}
+	return out
+}
+
+// withOperatorAllowOut composes legacy node-local IPv4 CIDR grants onto each
+// sandbox policy at installation time. Keep these grants out of persisted
+// caller policy so a restart can revoke them.
+func withOperatorAllowOut(cfg *CubeNetworkConfig, cidrs []string) *CubeNetworkConfig {
+	if len(cidrs) == 0 {
+		return cfg
+	}
+	out := cloneCubeNetworkConfig(cfg)
+	if out == nil {
+		out = &CubeNetworkConfig{}
+	}
+	for _, cidr := range cidrs {
+		if !slices.Contains(out.AllowOut, cidr) {
+			out.AllowOut = append(out.AllowOut, cidr)
+		}
 	}
 	return out
 }

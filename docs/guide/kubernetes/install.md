@@ -171,11 +171,11 @@ The operator deploys one `cube-node` StatefulSet per compute node. **Pod network
 
 **Platform global egress policy**
 
-Set these fields under `cubeNode.network.globalEgressPolicy` in `runtime-values.yaml`:
+Set these fields under `cubeNode.network` in `runtime-values.yaml`:
 
-- `denyEnabled: false` disables the denylist by default. The allowlist always applies.
-- `initialDenyOut: null` uses 14 built-in special-use IPv4 CIDRs. Use `[]` for none or supply a replacement list.
-- `initialAllowOut: []` adds no extra grants by default. Use one rule per item, for example `10.0.0.123:123:udp`. Bootstrap merges and deduplicates these rules with platform IPv4 DNS grants (TCP/UDP 53) and operator CIDRs imported on upgrade. It does not replace them.
+- `globalEgressDenyEnabled: false` controls per-node global denylist enforcement on Cubelet (`common.global_egress_deny_enabled`), disabled by default. The allowlist always applies.
+- `globalEgressPolicy.initialDenyOut: null` uses 14 built-in special-use IPv4 CIDRs. Use `[]` for none or supply a replacement list.
+- `globalEgressPolicy.initialAllowOut: []` adds no extra grants by default. Use one rule per item, for example `10.0.0.123:123:udp`. Bootstrap merges and deduplicates these rules with platform IPv4 DNS grants (TCP/UDP 53). It does not replace them.
 
 Helm validates values on upgrade, but CubeOps only initializes a missing policy. See the [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy) for complete examples. If you also change DNS during an upgrade, [check grants for the old resolvers](../network-policy.md#first-bootstrap-and-upgrades) first.
 
@@ -399,7 +399,7 @@ More detail in the other docs in this directory:
 
 ## Next steps
 
-- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: Use `cubeopscli cluster global-egress get` to check that the denylist covers sandbox hosts and control plane services and that the allowlist includes the platform IPv4 resolvers actually used on each node (TCP/UDP 53) and any expected extra grants. **We strongly recommend running `cubeopscli cluster global-egress set --deny-enabled=true` after reviewing both lists, confirming node convergence and testing essential services.**
+- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: Use `cubeopscli cluster global-egress get` to check that the denylist covers sandbox hosts and control plane services and that the allowlist includes the platform IPv4 resolvers actually used on each node (TCP/UDP 53) and any expected extra grants. **We strongly recommend enabling `cubeNode.network.globalEgressDenyEnabled=true` (starting with a canary node) after reviewing both lists, confirming node convergence and testing essential services.**
 - [Kubernetes Deployment Overview](./index.md)
 - [Architecture](./architecture.md)
 - [Upgrade](./upgrade.md)

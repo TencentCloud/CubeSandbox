@@ -5,8 +5,8 @@ End-to-end tests for the platform global egress policy across CubeOps API, `cube
 ## Test Files
 
 - `test_framework.py` — Local unit tests for the test client (no cluster required).
-- `test_policy_api.py` — Three-field GET/PUT, `deny_enabled` toggle, 512-entry limits, revision conflicts (`409`) and exact applied counts.
-- `test_cli.py` — `cubeopscli cluster global-egress get|set`, deny toggle, list replacement/clearing, `.spec` restore, conflicts and warnings.
+- `test_policy_api.py` — Two-list GET/PUT, 512-entry limits, revision conflicts (`409`) and exact applied counts.
+- `test_cli.py` — `cubeopscli cluster global-egress get|set`, list replacement/clearing, `.spec` restore, conflicts and warnings.
 - `test_dataplane.py` — Allow precedence over both denies and L7, TCP survival/reset on the same socket, UDP/TCP isolation, ICMP echo, DNS grants, withdrawal and domain learning (including L7), static IP updates beyond eight ports and custom DNS alongside eight ports.
 - `test_port_limits.py` — Eight port rules accepted and nine rejected for domains and L7 hosts.
 
@@ -48,4 +48,4 @@ Optional cases, enabled separately in the same environment:
 - `GLOBAL_EGRESS_DNS_CONTROL_PORT`: a known listening TCP port other than 53 on that resolver. The test verifies reachability with a global grant before checking that custom DNS alone does not authorize it.
 - `GLOBAL_EGRESS_TEST_ALLOW_ALL=1`: **disposable cluster only**. Checks the CLI warning and actual IPv4 access before, during and after a global `/0` grant.
 
-> `tests/e2e/sdk_compat` does not change the global policy. Check the cluster's DNS grants and avoid global allows covering sandbox-deny or L7 test targets, even when `deny_enabled=false`.
+> `tests/e2e/sdk_compat` does not change the global policy. Check the cluster's DNS grants and avoid global allows covering sandbox-deny or L7 test targets, even when node-local `common.global_egress_deny_enabled` is `false`. Dataplane deny cases in `test_dataplane.py` require `common.global_egress_deny_enabled: true` on the test nodes.

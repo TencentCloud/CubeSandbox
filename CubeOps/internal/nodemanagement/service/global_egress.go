@@ -57,7 +57,6 @@ func (svc *NodeService) BootstrapClusterGlobalEgressPolicy(ctx context.Context, 
 
 func initialGlobalEgressSpec(ctx context.Context, cfg config.GlobalEgressConfig, resolvPath string) (globalegress.Spec, error) {
 	spec := globalegress.DefaultSpec()
-	spec.DenyEnabled = cfg.DenyOutEnabled
 	switch deny := strings.TrimSpace(cfg.InitialDenyOut); deny {
 	case "": // Keep the built-in deny list.
 	case "[]":

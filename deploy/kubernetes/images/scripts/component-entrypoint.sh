@@ -14,6 +14,7 @@ set -euo pipefail
 
 IMAGE_ROOT="${IMAGE_ROOT:-/opt/cube-image}"
 TOOLBOX_ROOT="${TOOLBOX_ROOT:-/usr/local/services/cubetoolbox}"
+CUBELET_DYNAMICCONF="${CUBELET_DYNAMICCONF:-${TOOLBOX_ROOT}/Cubelet/dynamicconf/conf.yaml}"
 COMPONENT_VERSIONS_ROOT="${COMPONENT_VERSIONS_ROOT:-/data/cubelet/root/component_versions}"
 CUBE_COMPONENT="${CUBE_COMPONENT:-}"
 CUBE_ROLE="${CUBE_ROLE:-install}"
@@ -1062,8 +1063,6 @@ select_guest_kernel() {
 patch_common_yaml_list() {
   local key="$1"
   local raw_values="$2"
-  local conf="${TOOLBOX_ROOT}/Cubelet/dynamicconf/conf.yaml"
-  [[ -f "${conf}" ]] || return 0
   [[ -n "${raw_values//[[:space:],;]/}" ]] || return 0
   local tmp_file
   tmp_file="$(mktemp)"
@@ -1075,25 +1074,41 @@ patch_common_yaml_list() {
         if (raw[i] != "") values[++value_count] = raw[i]
       }
     }
-    function emit(indent,    i) {
+    function emit(indent,    i, item) {
       print indent key ":"
-      for (i = 1; i <= value_count; i++) print indent "  - " values[i]
+      for (i = 1; i <= value_count; i++) {
+        item = values[i]
+        gsub(/"/, "\\\"", item)
+        print indent "  - \"" item "\""
+      }
+      emitted = 1
     }
-    {
-      if ($0 ~ ("^[[:space:]]*" key ":")) {
-        match($0, /^[[:space:]]*/)
-        emit(substr($0, 1, RLENGTH))
-        in_block = 1
-        next
-      }
-      if (in_block) {
-        if ($0 ~ /^[[:space:]]+- /) next
-        in_block = 0
-      }
+    /^common:[[:space:]]*(#.*)?$/ {
+      in_common = 1
       print
+      next
     }
-  ' "${conf}" > "${tmp_file}"
-  mv -f "${tmp_file}" "${conf}"
+    in_common && /^[^[:space:]#][^:]*:/ {
+      if (!emitted) emit("  ")
+      in_common = 0
+    }
+    in_common && $0 ~ "^[[:space:]]*" key ":[[:space:]]*.*$" {
+      indent = substr($0, 1, match($0, /[^[:space:]]/) - 1)
+      emit(indent)
+      skipping = 1
+      next
+    }
+    skipping {
+      if ($0 ~ /^[[:space:]]*-[[:space:]]/) next
+      skipping = 0
+    }
+    { print }
+    END {
+      if (in_common && !emitted) emit("  ")
+    }
+  ' "${CUBELET_DYNAMICCONF}" > "${tmp_file}"
+  cat "${tmp_file}" > "${CUBELET_DYNAMICCONF}"
+  rm -f "${tmp_file}"
 }
 
 configure_sandbox_dns() {
@@ -1149,9 +1164,34 @@ configure_sandbox_dns() {
       log "sandbox DNS follow-node options: ${CUBE_SANDBOX_DNS_OPTIONS:-<empty>}"
     fi
   fi
+  patch_common_yaml_list operator_allow_out "${CUBE_SANDBOX_OPERATOR_ALLOW_OUT:-}"
   patch_common_yaml_list default_dns_servers "${CUBE_SANDBOX_DNS_SERVERS:-}"
   patch_common_yaml_list default_dns_searches "${CUBE_SANDBOX_DNS_SEARCHES:-}"
   patch_common_yaml_list default_dns_options "${CUBE_SANDBOX_DNS_OPTIONS:-}"
+}
+
+configure_global_egress_deny() {
+  local val="${CUBELET_GLOBAL_EGRESS_DENY_ENABLED:-}"
+  case "${val,,}" in
+    "") return 0 ;;
+    true|false) val="${val,,}" ;;
+    *) fail "invalid CUBELET_GLOBAL_EGRESS_DENY_ENABLED: ${val} (expected true or false)" ;;
+  esac
+  local tmp
+  tmp="$(mktemp)"
+  awk -v val="${val}" '
+    function emit() { print (indent ? indent : "  ") "global_egress_deny_enabled: " val; done = 1 }
+    /^[^[:space:]#]/ {
+      if (common && !done) emit()
+      common = /^common:[[:space:]]*(#.*)?$/
+    }
+    common && !indent && match($0, /^ +[^ #]/) { indent = substr($0, 1, RLENGTH - 1) }
+    common && $0 ~ ("^" indent "global_egress_deny_enabled:") { emit(); next }
+    { print }
+    END { if (common && !done) emit(); if (!done) exit 1 }
+  ' "${CUBELET_DYNAMICCONF}" > "${tmp}" || fail "cannot patch common in ${CUBELET_DYNAMICCONF}"
+  cat "${tmp}" > "${CUBELET_DYNAMICCONF}"
+  rm -f "${tmp}"
 }
 
 write_pidfile() {
@@ -1221,7 +1261,7 @@ supervise_cubelet() {
 run_cubelet() {
   local bin="${TOOLBOX_ROOT}/Cubelet/bin/cubelet"
   local cfg="${TOOLBOX_ROOT}/Cubelet/config/config.toml"
-  local dyn="${CUBELET_DYNAMICCONF:-${TOOLBOX_ROOT}/Cubelet/dynamicconf/conf.yaml}"
+  local dyn="${CUBELET_DYNAMICCONF}"
 
   # Self-stage (no separate cubelet-install container). CubeVS tools are bundled
   # with the cubelet image so cube-node-installer does not need an extra
@@ -1262,6 +1302,7 @@ run_cubelet() {
     sed -i -e "/node_status_update_frequency/a\\    cubeops_addr = \"${cubeops_addr_esc}\"" "${cfg}"
   fi
   configure_sandbox_dns
+  configure_global_egress_deny
 
   if [[ -z "${CUBE_SANDBOX_ETH_NAME:-}" && "${CUBE_SANDBOX_AUTO_DETECT_ETH:-true}" == "true" ]]; then
     CUBE_SANDBOX_ETH_NAME="$(detect_primary_interface || true)"

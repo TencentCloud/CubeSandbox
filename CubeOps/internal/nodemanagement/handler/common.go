@@ -160,6 +160,7 @@ type NodeView struct {
 // NodeGlobalEgressView is the per-node global egress status exposed on /api/v1/nodes.
 type NodeGlobalEgressView struct {
 	AppliedRevision int64  `json:"appliedRevision"`
+	DenyEnabled     bool   `json:"denyEnabled"`
 	DenyCount       int    `json:"denyCount"`
 	AllowCount      int    `json:"allowCount"`
 	LastError       string `json:"lastError,omitempty"`
@@ -273,6 +274,7 @@ func globalEgressNodeView(r *model.GlobalEgressReport) *NodeGlobalEgressView {
 	}
 	return &NodeGlobalEgressView{
 		AppliedRevision: r.AppliedRevision,
+		DenyEnabled:     r.DenyEnabled,
 		DenyCount:       r.DenyCount,
 		AllowCount:      r.AllowCount,
 		LastError:       r.LastError,

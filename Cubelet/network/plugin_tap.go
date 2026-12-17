@@ -16,6 +16,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/tomlext"
 	networkruntime "github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime"
 	. "github.com/tencentcloud/CubeSandbox/Cubelet/network/types"
+	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	localnetfile "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/netfile"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
@@ -185,6 +186,9 @@ var selectTierForHost = pooltier.SelectForHost
 
 func networkRuntimeConfigFromPluginConfig(config *Config, tapInitNum int) networkruntime.Config {
 	cfg := networkruntime.DefaultConfig()
+	if current := cubeletconfig.GetConfig(); current != nil && current.Common != nil {
+		cfg.OperatorAllowOut = append([]string(nil), current.Common.OperatorAllowOut...)
+	}
 	cfg.EthName = config.EthName
 	cfg.ObjectDir = config.ObjectDir
 	cfg.CIDR = config.CIDR
@@ -296,10 +300,6 @@ func buildRuntimePolicy(ctx context.Context, request *cubebox.RunCubeSandboxRequ
 	dns, err := localnetfile.ResolveEffectiveDNSConfig(request)
 	if err != nil {
 		return nil, nil, nil, nil, ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "resolve effective dns servers failed: %v", err)
-	}
-	// Guest defaults belong to platform policy, never to sandbox allow_out.
-	if !dns.ServersFromRequest {
-		return beforeDNS, beforeDNS, dns.Servers, nil, nil
 	}
 	policy, dnsAllowOutCIDRs := mergeDNSAllowOutCIDRs(ctx, beforeDNS, dns.Servers)
 	return beforeDNS, policy, dns.Servers, dnsAllowOutCIDRs, nil

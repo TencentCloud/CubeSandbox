@@ -17,8 +17,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 )
 
-func boolPtr(v bool) *bool { return &v }
-
 // Simulate a second instance whose initial read happened before the first insert.
 type staleBootstrapStore struct{ *fakeNodeStore }
 
@@ -32,9 +30,8 @@ func fullReplaceReq(rev int64, spec globalegress.Spec) *model.GlobalEgressReplac
 	return &model.GlobalEgressReplaceRequest{
 		Revision: int64Ptr(rev),
 		SpecInput: globalegress.SpecInput{
-			DenyEnabled: boolPtr(spec.DenyEnabled),
-			DenyOut:     &deny,
-			AllowOut:    &allow,
+			DenyOut:  &deny,
+			AllowOut: &allow,
 		},
 	}
 }
@@ -60,7 +57,7 @@ func TestGlobalEgressBootstrapInitializesOnce(t *testing.T) {
 	require.Len(t, policy.Spec.DenyOut, 14)
 
 	// Subsequent restarts ignore even malformed bootstrap lists.
-	cfg := config.GlobalEgressConfig{DenyOutEnabled: true, InitialDenyOut: "bad"}
+	cfg := config.GlobalEgressConfig{InitialDenyOut: "bad"}
 	if err := svc.BootstrapClusterGlobalEgressPolicy(ctx, cfg); err != nil {
 		t.Fatalf("bootstrap on existing row: %v", err)
 	}
@@ -72,13 +69,12 @@ func TestGlobalEgressBootstrapInitializesOnce(t *testing.T) {
 
 	// Runtime PUT replaces the entire spec and bumps revision.
 	nextSpec := globalegress.DefaultSpec()
-	nextSpec.DenyEnabled = true
 	nextSpec.AllowOut = []string{"10.30.0.10:8080:tcp"}
 	updated, err := svc.ReplaceGlobalEgressPolicy(ctx, fullReplaceReq(1, nextSpec), "alice")
 	if err != nil {
 		t.Fatalf("replace runtime: %v", err)
 	}
-	if updated.Revision != 2 || !updated.Spec.DenyEnabled || len(updated.Spec.AllowOut) != 1 {
+	if updated.Revision != 2 || len(updated.Spec.AllowOut) != 1 {
 		t.Fatalf("unexpected updated policy: %+v", updated)
 	}
 	if len(fs.ops) == 0 || fs.ops[len(fs.ops)-1].Type != model.OpSetGlobalEgress || fs.ops[len(fs.ops)-1].Operator != "alice" {
@@ -100,13 +96,12 @@ func TestGlobalEgressBootstrapOverrides(t *testing.T) {
 	} {
 		svc, _ := newTestService(t)
 		cfg := config.GlobalEgressConfig{
-			DenyOutEnabled: true, InitialDenyOut: csv,
+			InitialDenyOut:  csv,
 			InitialAllowOut: "10.0.0.2:53:udp, 10.0.0.2/32:53:UDP,10.1.0.0/16,10.0.0.2:53:tcp",
 		}
 		require.NoError(t, svc.BootstrapClusterGlobalEgressPolicy(ctx, cfg))
 		got, err := svc.GetGlobalEgressPolicy(ctx)
 		require.NoError(t, err)
-		require.True(t, got.Spec.DenyEnabled)
 		require.Equal(t, want, got.Spec.DenyOut)
 		require.Equal(t, []string{"10.0.0.2:53:tcp", "10.0.0.2:53:udp", "10.1.0.0/16"}, got.Spec.AllowOut)
 	}
@@ -140,9 +135,9 @@ func TestGlobalEgressReplaceStrictValidationAndCAS(t *testing.T) {
 	// Missing required fields (partial PUT) is rejected with ErrGlobalEgressValidation (400).
 	partialCases := []*model.GlobalEgressReplaceRequest{
 		nil,
-		{SpecInput: globalegress.SpecInput{DenyEnabled: boolPtr(true)}},
-		{Revision: int64Ptr(1), SpecInput: globalegress.SpecInput{DenyEnabled: boolPtr(true)}},
-		{Revision: int64Ptr(1), SpecInput: globalegress.SpecInput{DenyOut: &[]string{}, AllowOut: &[]string{}}},
+		{SpecInput: globalegress.SpecInput{DenyOut: &[]string{}}},
+		{Revision: int64Ptr(1), SpecInput: globalegress.SpecInput{DenyOut: &[]string{}}},
+		{Revision: int64Ptr(1), SpecInput: globalegress.SpecInput{AllowOut: &[]string{}}},
 		fullReplaceReq(0, globalegress.DefaultSpec()),
 		fullReplaceReq(1, globalegress.Spec{AllowOut: []string{"10.1.0.1:53"}}),
 	}
@@ -153,30 +148,28 @@ func TestGlobalEgressReplaceStrictValidationAndCAS(t *testing.T) {
 	}
 
 	// Full replace with matching revision succeeds and advances revision to 2.
-	enabledSpec := globalegress.DefaultSpec()
-	enabledSpec.DenyEnabled = true
-	enabledSpec.AllowOut = []string{"10.1.2.3/0"}
-	v2, err := svc.ReplaceGlobalEgressPolicy(ctx, fullReplaceReq(1, enabledSpec), "ops-a")
+	allowAllSpec := globalegress.DefaultSpec()
+	allowAllSpec.AllowOut = []string{"10.1.2.3/0"}
+	v2, err := svc.ReplaceGlobalEgressPolicy(ctx, fullReplaceReq(1, allowAllSpec), "ops-a")
 	if err != nil {
 		t.Fatalf("replace rev 1: %v", err)
 	}
 	require.Equal(t, int64(2), v2.Revision)
-	require.True(t, v2.Spec.DenyEnabled)
 	require.Equal(t, []string{"0.0.0.0/0"}, v2.Spec.AllowOut)
 
 	// Stale revision 1 fails immediately with ErrGlobalEgressRevisionConflict (409).
-	disabledSpec := globalegress.DefaultSpec()
-	if _, err := svc.ReplaceGlobalEgressPolicy(ctx, fullReplaceReq(1, disabledSpec), "ops-b"); !errors.Is(err, service.ErrGlobalEgressRevisionConflict) {
+	defaultSpec := globalegress.DefaultSpec()
+	if _, err := svc.ReplaceGlobalEgressPolicy(ctx, fullReplaceReq(1, defaultSpec), "ops-b"); !errors.Is(err, service.ErrGlobalEgressRevisionConflict) {
 		t.Fatalf("expected ErrGlobalEgressRevisionConflict, got %v", err)
 	}
 
 	// Updated revision 2 succeeds and advances revision to 3.
-	v3, err := svc.ReplaceGlobalEgressPolicy(ctx, fullReplaceReq(2, disabledSpec), "ops-b")
+	v3, err := svc.ReplaceGlobalEgressPolicy(ctx, fullReplaceReq(2, defaultSpec), "ops-b")
 	if err != nil {
 		t.Fatalf("replace rev 2: %v", err)
 	}
 	require.Equal(t, int64(3), v3.Revision)
-	require.Equal(t, disabledSpec, v3.Spec)
+	require.Equal(t, defaultSpec, v3.Spec)
 }
 
 func TestGlobalEgressHeartbeatInMemorySnapshot(t *testing.T) {
@@ -188,6 +181,7 @@ func TestGlobalEgressHeartbeatInMemorySnapshot(t *testing.T) {
 		HostIP: "10.0.0.1",
 		GlobalEgress: &model.GlobalEgressReport{
 			AppliedRevision: 2,
+			DenyEnabled:     true,
 			DenyCount:       16,
 			AllowCount:      2,
 		},
@@ -195,22 +189,23 @@ func TestGlobalEgressHeartbeatInMemorySnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if regSnap.GlobalEgress == nil || regSnap.GlobalEgress.AppliedRevision != 2 || regSnap.GlobalEgress.LastError != "" {
+	if regSnap.GlobalEgress == nil || regSnap.GlobalEgress.AppliedRevision != 2 || !regSnap.GlobalEgress.DenyEnabled || regSnap.GlobalEgress.LastError != "" {
 		t.Fatalf("unexpected register snapshot global egress: %+v", regSnap.GlobalEgress)
 	}
 
-	// Heartbeat with last_error updates the returned snapshot in memory.
+	// Heartbeat with last_error and toggled deny_enabled updates the snapshot in memory.
 	hbSnap, err := svc.UpdateNodeStatus(ctx, "node-1", &model.UpdateNodeStatusRequest{
 		GlobalEgress: &model.GlobalEgressReport{
 			AppliedRevision: 2,
-			DenyCount:       16,
+			DenyEnabled:     false,
+			DenyCount:       0,
 			LastError:       "bpf map full",
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hbSnap.GlobalEgress == nil || hbSnap.GlobalEgress.LastError != "bpf map full" {
-		t.Fatalf("expected last_error on heartbeat snapshot, got %+v", hbSnap.GlobalEgress)
+	if hbSnap.GlobalEgress == nil || hbSnap.GlobalEgress.DenyEnabled || hbSnap.GlobalEgress.LastError != "bpf map full" {
+		t.Fatalf("expected updated deny_enabled and last_error on heartbeat snapshot, got %+v", hbSnap.GlobalEgress)
 	}
 }

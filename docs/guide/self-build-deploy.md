@@ -366,14 +366,14 @@ Build-performance knobs (all optional):
 | `CUBE_SANDBOX_NETWORK_CIDR` | `192.168.0.0/18` | cubevs local network CIDR for sandbox IP allocation. IPv4 CIDR format (e.g., `10.100.0.0/18`), mask range /16–/24. Conflicts with host interfaces, routes, or resolver nameservers abort installation during preflight. Uses the fixed default when unset. |
 | `CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK` | `0` | Set to `1` to skip CIDR conflict detection for the default or custom sandbox CIDR (not recommended). |
 | `CUBE_SANDBOX_DNS_SERVERS` | Package defaults on install; existing settings on upgrade | Default sandbox DNS on this node. Separate IPs with commas, for example `10.0.0.53,10.0.0.54`. Omit the variable to use the default; do not set it to an empty string. |
-| `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED` | `false` | Enable the global denylist without affecting the allowlist. Review the policy and verify node convergence before enabling it. |
+| `CUBELET_GLOBAL_EGRESS_DENY_ENABLED` | `false` | Enable global denylist enforcement on this compute node (writes Cubelet `common.global_egress_deny_enabled`; does not affect the allowlist). Preserves the live `conf.yaml` value on upgrade when unset. |
 | `CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` | empty | Empty uses 14 built-in IPv4 ranges. Use `[]` for none or a comma-separated list of IPv4 CIDRs to replace the defaults. |
-| `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` | empty | Comma-separated extra grants, for example `10.0.0.123:123:udp,10.0.0.80:443:tcp`. Empty adds no extra grants but still includes platform IPv4 DNS (TCP/UDP 53) and migrated operator CIDRs. |
+| `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` | empty | Comma-separated extra grants, for example `10.0.0.123:123:udp,10.0.0.80:443:tcp`. Empty adds no extra grants but still includes platform IPv4 DNS (TCP/UDP 53). |
 | `ONE_CLICK_RUN_QUICKCHECK` | `1` | Run health check after installation |
 | `ONE_CLICK_RUNTIME_DIR` | `/var/run/cube-sandbox-one-click` | PID and runtime files directory |
 | `ONE_CLICK_LOG_DIR` | `/var/log/cube-sandbox-one-click` | Process stdout/stderr log directory |
 
-The control node uses the three `CUBE_OPS_GLOBAL_EGRESS_*` settings only to [initialize the global policy](./network-policy.md#first-bootstrap-and-upgrades). They do not overwrite a stored policy. DNS settings from separate compute nodes are not collected automatically. Update an existing policy through the CLI or API and allow both old and new resolvers before [changing platform DNS](./network-policy.md#changing-platform-dns).
+The control node uses the two `CUBE_OPS_GLOBAL_EGRESS_*` settings only to [initialize the global policy](./network-policy.md#first-bootstrap-and-upgrades). They do not overwrite a stored policy. DNS settings from separate compute nodes are not collected automatically. Update an existing policy through the CLI or API and allow both old and new resolvers before [changing platform DNS](./network-policy.md#changing-platform-dns). Per-node denylist enforcement is controlled via `CUBELET_GLOBAL_EGRESS_DENY_ENABLED` (or by hot-editing `common.global_egress_deny_enabled` in `Cubelet/dynamicconf/conf.yaml`).
 
 ### Database and Cache
 

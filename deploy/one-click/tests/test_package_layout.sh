@@ -66,6 +66,9 @@ test_component_build_inputs_exist() {
   if ! grep -q -F 'build_or_copy_go_binary' "${BUNDLE_SH}"; then
     fail "build-release-bundle.sh must build Go binaries via build_or_copy_go_binary"
   fi
+  if ! grep -q -F 'make -C "${ROOT_DIR}/CubeNet/cubevs" gen' "${BUNDLE_SH}"; then
+    fail "build-release-bundle.sh must regenerate CubeNet/cubevs bpf2go outputs before local cubelet/cubevsmapdump builds"
+  fi
   if ! grep -q -F './cmd/cube-volume-s3' "${BUNDLE_SH}"; then
     fail "build-release-bundle.sh must compile ./cmd/cube-volume-s3"
   fi

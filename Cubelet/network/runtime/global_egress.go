@@ -24,19 +24,19 @@ func (s *NetworkController) watchGlobalEgressPolicy(ctx context.Context, interva
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.syncGlobalEgressPolicy()
+			s.syncGlobalEgressPolicy(cubeletconfig.GetGlobalEgressDenyEnabled())
 		}
 	}
 }
 
 // The initial load and subsequent polls share the same retry path. Never
 // synthesize an empty policy: pinned maps may still serve running sandboxes.
-func (s *NetworkController) syncGlobalEgressPolicy() {
+func (s *NetworkController) syncGlobalEgressPolicy(denyEnabled bool) {
 	path := s.cfg.GlobalEgressPolicyPath
 	if path == "" {
 		return
 	}
-	if err := s.applyGlobalEgressPolicy(path); err != nil {
+	if err := s.applyGlobalEgressPolicy(path, denyEnabled); err != nil {
 		// A partial map update must be reconciled even if the file reverts.
 		s.globalEgressAppliedDigest = [32]byte{}
 		if cubeletconfig.GetGlobalEgressAppliedStatus().LastError != err.Error() {
@@ -46,13 +46,13 @@ func (s *NetworkController) syncGlobalEgressPolicy() {
 	}
 }
 
-func (s *NetworkController) applyGlobalEgressPolicy(path string) error {
+func (s *NetworkController) applyGlobalEgressPolicy(path string, denyEnabled bool) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 	digest := sha256.Sum256(raw)
-	if digest == s.globalEgressAppliedDigest {
+	if digest == s.globalEgressAppliedDigest && denyEnabled == s.globalEgressAppliedDenyEnabled {
 		return nil
 	}
 	pf, err := globalegress.ParsePolicyFile(raw)
@@ -60,19 +60,21 @@ func (s *NetworkController) applyGlobalEgressPolicy(path string) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	opts := cubevs.GlobalEgressPolicyOptions{AllowOut: pf.Spec.AllowOut}
-	if pf.Spec.DenyEnabled {
+	if denyEnabled {
 		opts.DenyOut = pf.Spec.DenyOut
 	}
 	if err := s.cubevsAdapter.SyncGlobalEgressPolicy(opts); err != nil {
 		return fmt.Errorf("apply global egress revision %d: %w", pf.Revision, err)
 	}
 	s.globalEgressAppliedDigest = digest
+	s.globalEgressAppliedDenyEnabled = denyEnabled
 	cubeletconfig.SetGlobalEgressAppliedStatus(cubeletconfig.GlobalEgressAppliedStatus{
 		AppliedRevision: pf.Revision,
+		DenyEnabled:     denyEnabled,
 		DenyCount:       len(opts.DenyOut),
 		AllowCount:      len(opts.AllowOut),
 	})
 	CubeLog.WithContext(context.Background()).Infof("global egress applied: revision=%d deny_enabled=%v deny=%d allow=%d",
-		pf.Revision, pf.Spec.DenyEnabled, len(opts.DenyOut), len(opts.AllowOut))
+		pf.Revision, denyEnabled, len(opts.DenyOut), len(opts.AllowOut))
 	return nil
 }

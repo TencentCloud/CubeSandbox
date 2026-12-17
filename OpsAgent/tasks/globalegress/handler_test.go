@@ -42,9 +42,8 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 	dir := t.TempDir()
 	confPath := filepath.Join(dir, "conf.yaml")
 	spec := globalegress.Spec{
-		DenyEnabled: true,
-		DenyOut:     []string{"10.0.0.1/8", "169.254.169.254/32"},
-		AllowOut:    []string{"10.96.0.10:53:UDP"},
+		DenyOut:  []string{"10.0.0.1/8", "169.254.169.254/32"},
+		AllowOut: []string{"10.96.0.10:53:UDP"},
 	}
 	puller := &fakePuller{
 		pf: &globalegress.PolicyFile{Revision: 2, Spec: spec},
@@ -61,7 +60,7 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse written policy file: %v", err)
 	}
-	if pf.Revision != 2 || !pf.Spec.DenyEnabled || pf.Spec.DenyOut[0] != "10.0.0.0/8" || pf.Spec.AllowOut[0] != "10.96.0.10:53:udp" {
+	if pf.Revision != 2 || pf.Spec.DenyOut[0] != "10.0.0.0/8" || pf.Spec.AllowOut[0] != "10.96.0.10:53:udp" {
 		t.Fatalf("unexpected written policy file: %+v", pf)
 	}
 
@@ -79,10 +78,12 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 		t.Fatalf("expected no disk write on idempotent reconcile; mtime changed from %v to %v", past, info.ModTime())
 	}
 
-	// 3. DenyEnabled=false toggle updates the file cleanly while preserving rules.
-	disabled := spec
-	disabled.DenyEnabled = false
-	puller.pf = &globalegress.PolicyFile{Revision: 3, Spec: disabled}
+	// 3. Revision update writes the new lists cleanly.
+	updated := globalegress.Spec{
+		DenyOut:  spec.DenyOut,
+		AllowOut: []string{"10.96.0.10:53:udp", "10.96.0.10:53:tcp"},
+	}
+	puller.pf = &globalegress.PolicyFile{Revision: 3, Spec: updated}
 	d.Reconcile(context.Background())
 	raw, err = os.ReadFile(d.policyPath)
 	if err != nil {
@@ -92,8 +93,8 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pf.Revision != 3 || pf.Spec.DenyEnabled || len(pf.Spec.DenyOut) != 2 {
-		t.Fatalf("expected rev=3 deny_enabled=false with preserved deny_out, got %+v", pf)
+	if pf.Revision != 3 || len(pf.Spec.DenyOut) != 2 || len(pf.Spec.AllowOut) != 2 {
+		t.Fatalf("expected rev=3 with updated allow_out and preserved deny_out, got %+v", pf)
 	}
 
 	// 4. Local file corruption is self-healed on next reconcile.
@@ -113,7 +114,7 @@ func TestReconcileWriteIdempotentSelfHealAndRejectInvalid(t *testing.T) {
 	// 5. Invalid upstream spec is rejected and preserves last good file.
 	puller.pf = &globalegress.PolicyFile{
 		Revision: 4,
-		Spec:     globalegress.Spec{DenyEnabled: true, DenyOut: []string{"not-a-cidr"}},
+		Spec:     globalegress.Spec{DenyOut: []string{"not-a-cidr"}},
 	}
 	d.Reconcile(context.Background())
 	raw, err = os.ReadFile(d.policyPath)

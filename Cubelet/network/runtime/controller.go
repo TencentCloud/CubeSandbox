@@ -95,8 +95,9 @@ type NetworkController struct {
 	// state regardless of whether an adapter is configured.
 	cubeEgressAdapter CubeEgressAdapter
 	legacyStateDir    string
-	// Only the initial sync and then the single polling loop write this digest.
-	globalEgressAppliedDigest [32]byte
+	// Only the initial sync and then the single polling loop write these fields.
+	globalEgressAppliedDigest      [32]byte
+	globalEgressAppliedDenyEnabled bool
 }
 
 // mustNewTapPool is used only for default dependency construction. A failure
@@ -186,7 +187,7 @@ func NewNetworkController(cfg Config) (NetworkRuntime, error) {
 	}
 	// Apply a cached policy before recovery when available. A missing/bad file
 	// gates new sandboxes, not recovery, heartbeats or subsequent retries.
-	controller.syncGlobalEgressPolicy()
+	controller.syncGlobalEgressPolicy(cubeletconfig.GetGlobalEgressDenyEnabled())
 	if err := controller.startControllerRuntime(); err != nil {
 		return nil, err
 	}
@@ -626,7 +627,7 @@ func (s *NetworkController) UpdateNetworkPolicy(ctx context.Context, req *Update
 		req.SandboxID, state.SandboxIP, formatCubeNetworkConfig(req.CubeNetworkConfig),
 	)
 
-	cfg := WithDNSResolverAllowOut(req.CubeNetworkConfig, state.ExplicitDNSCIDRs)
+	cfg := WithDNSResolverAllowOut(req.CubeNetworkConfig, state.DNSAllowOutCIDRs)
 	if err := s.syncEgressPolicy(ctx, state, cfg); err != nil {
 		return fmt.Errorf("sync CubeEgress policy for sandbox %s: %w", req.SandboxID, err)
 	}
@@ -701,7 +702,7 @@ func (s *NetworkController) createState(ctx context.Context, req *EnsureNetworkR
 			ARPNeighbors:      slices.Clone(req.ARPNeighbors),
 			PortMappings:      actualMappings,
 			CubeNetworkConfig: cloneCubeNetworkConfig(req.CubeNetworkConfig),
-			ExplicitDNSCIDRs:  slices.Clone(req.DNSAllowOutCIDRs),
+			DNSAllowOutCIDRs:  slices.Clone(req.DNSAllowOutCIDRs),
 			PersistMetadata:   s.persistMetadata(req.PersistMetadata, tap.Name, tap.IP.String()),
 		},
 		tap: tap,

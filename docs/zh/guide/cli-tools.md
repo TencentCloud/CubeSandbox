@@ -99,8 +99,6 @@ cubeopscli --address <cubeops-host> --port 3010 node delete <node-id>
 cubeopscli --address <cubeops-host> --port 3010 cluster global-egress get
 # 整表替换，须列出全部需保留的放行项，包括 DNS。
 cubeopscli --address <cubeops-host> --port 3010 cluster global-egress set --allow 10.96.0.10:53:udp --allow 10.96.0.10:53:tcp
-# 只开关 deny_out；全局放行始终优先于沙箱策略。
-cubeopscli --address <cubeops-host> --port 3010 cluster global-egress set --deny-enabled=true
 cubeopscli --version
 cubeopscli version
 cubeopscli version --versiononly

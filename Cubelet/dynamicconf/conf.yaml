@@ -20,6 +20,9 @@ common:
   # Default search domains / options for guest resolv.conf (e.g. followNodeDns).
   default_dns_searches: []
   default_dns_options: []
+  # Enable node-local enforcement of the cluster global egress deny_out list.
+  # Global allow_out is always active; set true after verifying allow_out on this node.
+  global_egress_deny_enabled: false
 
 host:
   scheduler_label: "default-cluster"

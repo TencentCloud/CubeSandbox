@@ -11,6 +11,7 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 | 仅升级 shim / kernel / guest 等工具链产物 | 更新对应 Installer 镜像 tag（可配合 `nodeRollout` 分批灰度） | **无影响**（不重建 Big Pod，仅作用于后续新创建的沙箱） |
 
 ::: tip 升级前确认
+- **从 `v0.9.0` 及更早版本升级**：引入集群级 `global_allow_out` / `global_deny_out`。新装不再提供 `operator_allow_out` 配置项；存量节点升级时自动保留已配置的 `operator_allow_out` 并继续并入沙箱级 `allow_out`（避免升级断网且不绕过 L7）。Cubelet 首次应用全局策略后才能就绪。沙箱会为默认和自定义 IPv4 解析器放行 UDP/TCP 53。开启节点黑名单（默认关闭）前，请在全局白名单中放行黑名单网段内的解析器及所需私网目标。详见[升级方案](../network-policy.md#upgrade-from-v0-9-0)。
 - **从 `v0.8.0` 及更早版本升级到 `v0.9.0`**：计算节点工作负载已由旧 DaemonSet 改为每节点 StatefulSet，无法保留旧节点存量沙箱，请先阅读[从旧 DaemonSet 迁移（v0.8.0 → v0.9.0）](#从旧-daemonset-迁移)。
 - 若本次跨版本升级涉及数据库表结构变更（尤其是从 `v0.8.0` 及更早版本升级且使用 PostgreSQL），请先阅读文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 建议每次升级只修改 `runtime-values.yaml` 中需要变更的镜像 `tag`，各镜像对应哪条工作负载见[工作负载分工与重建边界](#工作负载分工与重建边界)。

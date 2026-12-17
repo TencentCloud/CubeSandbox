@@ -510,7 +510,6 @@ func TestGlobalEgressEnvOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CUBE_OPS_CONFIG", yamlPath)
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED", "")
 	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT", "")
 	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT", "")
 	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS", "")
@@ -523,7 +522,6 @@ func TestGlobalEgressEnvOverride(t *testing.T) {
 		t.Fatalf("unexpected defaults: %+v", cfg.GlobalEgress)
 	}
 
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED", "true")
 	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT", "[]")
 	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT", "10.0.0.0/24,10.0.0.1:53:udp")
 	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS", "true")
@@ -532,7 +530,7 @@ func TestGlobalEgressEnvOverride(t *testing.T) {
 		t.Fatalf("Load override: %v", err)
 	}
 	want := GlobalEgressConfig{
-		DenyOutEnabled: true, InitialDenyOut: "[]",
+		InitialDenyOut:  "[]",
 		InitialAllowOut: "10.0.0.0/24,10.0.0.1:53:udp", InitialAllowFollowDNS: true,
 	}
 	if cfg.GlobalEgress != want {

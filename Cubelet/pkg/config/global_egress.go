@@ -13,6 +13,7 @@ import (
 // result on this node, published to CubeOps on registration and heartbeats.
 type GlobalEgressAppliedStatus struct {
 	AppliedRevision int64
+	DenyEnabled     bool
 	DenyCount       int
 	AllowCount      int
 	LastError       string

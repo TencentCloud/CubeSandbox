@@ -233,7 +233,7 @@ def test_update_preserves_still_allowed_established_connection(
 def test_update_keeps_dns_working_for_domain_policy(sdk_sandbox, sdk_e2e_config):
     """Replacing sandbox domain rules must preserve existing DNS access.
 
-    Platform DNS relies on global grants. Explicit custom resolvers retain
+    Both platform and custom IPv4 resolvers retain
     their sandbox TCP/UDP 53 grants, subject to global policy.
     """
     sdk_sandbox.update_network(

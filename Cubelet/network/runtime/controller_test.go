@@ -867,7 +867,7 @@ func registerActiveSandbox(t *testing.T, c *NetworkController, sandboxID string,
 		TapIfIndex:        77,
 		SandboxIP:         "10.30.0.7",
 		CubeNetworkConfig: cfg,
-		ExplicitDNSCIDRs:  dnsCIDRs,
+		DNSAllowOutCIDRs:  dnsCIDRs,
 	}}
 	if err := c.store.WriteTmp(&state.persistedState); err != nil {
 		t.Fatalf("WriteTmp: %v", err)
@@ -918,7 +918,7 @@ func TestUpdateNetworkPolicyAppliesAndPersists(t *testing.T) {
 	}
 }
 
-func TestUpdateNetworkPolicyKeepsExplicitDNSAfterRestart(t *testing.T) {
+func TestUpdateNetworkPolicyKeepsDNSAfterRestart(t *testing.T) {
 	const id = "sb-dns"
 	resolvers := []string{"169.254.0.53/32"}
 	ports := []string{"169.254.0.53:53:udp", "169.254.0.53:53:tcp"}
@@ -960,15 +960,16 @@ func TestUpdateNetworkPolicyKeepsExplicitDNSAfterRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(saved.ExplicitDNSCIDRs, resolvers) || saved.CubeNetworkConfig == nil || !slices.Equal(saved.CubeNetworkConfig.AllowOut, want) {
-			t.Fatalf("update %d: saved DNS=%v policy=%+v, want DNS=%v allow_out=%v", i, saved.ExplicitDNSCIDRs, saved.CubeNetworkConfig, resolvers, want)
+		if !slices.Equal(saved.DNSAllowOutCIDRs, resolvers) || saved.CubeNetworkConfig == nil || !slices.Equal(saved.CubeNetworkConfig.AllowOut, want) {
+			t.Fatalf("update %d: saved DNS=%v policy=%+v, want DNS=%v allow_out=%v", i, saved.DNSAllowOutCIDRs, saved.CubeNetworkConfig, resolvers, want)
 		}
 	}
 }
 
-func TestUpdateNetworkPolicyDoesNotPromoteLegacyDNS(t *testing.T) {
-	// The old resolver list did not distinguish default from requested servers.
-	// One resolver was installed, the other only recorded.
+func TestUpdateNetworkPolicyPreservesPersistedDNSAllowOutCIDRs(t *testing.T) {
+	// Pre-upgrade v0.9.0 state files recorded resolvers under dnsAllowOutCIDRs.
+	// Recovery replays the saved policy verbatim and subsequent policy updates
+	// preserve resolver UDP/TCP 53 access.
 	const legacy = `{
 		"sandboxID":"sb-legacy","networkHandle":"sb-legacy",
 		"tapName":"10.30.0.7","tapIfIndex":7,"sandboxIP":"10.30.0.7",
@@ -980,6 +981,10 @@ func TestUpdateNetworkPolicyDoesNotPromoteLegacyDNS(t *testing.T) {
 	if err := state.UnmarshalJSON([]byte(legacy)); err != nil {
 		t.Fatal(err)
 	}
+	wantResolvers := []string{"10.0.0.1/32", "10.0.0.2/32"}
+	if !slices.Equal(state.DNSAllowOutCIDRs, wantResolvers) {
+		t.Fatalf("unmarshaled DNSAllowOutCIDRs=%v, want %v", state.DNSAllowOutCIDRs, wantResolvers)
+	}
 	writeStateAs(t, c.store, &state, StateFileSuccess)
 	c.tapAdapter.(*fakeTapDeviceAdapter).listResult = map[string]*tapDevice{state.TapName: recoverTap(&state)}
 	if err := c.recover(); err != nil {
@@ -987,16 +992,28 @@ func TestUpdateNetworkPolicyDoesNotPromoteLegacyDNS(t *testing.T) {
 	}
 	got := c.states[state.SandboxID]
 	old := []string{"old.example.com", "10.0.0.1:53:udp", "10.0.0.1:53:tcp"}
-	if got == nil || got.CubeNetworkConfig == nil || !slices.Equal(got.CubeNetworkConfig.AllowOut, old) || len(got.ExplicitDNSCIDRs) != 0 {
-		t.Fatalf("legacy policy changed or resolvers promoted on recovery: %+v", got)
+	if got == nil || got.CubeNetworkConfig == nil || !slices.Equal(got.CubeNetworkConfig.AllowOut, old) || !slices.Equal(got.DNSAllowOutCIDRs, wantResolvers) {
+		t.Fatalf("legacy policy or resolvers unexpected on recovery: %+v", got)
 	}
 	cfg := &CubeNetworkConfig{AllowOut: []string{"new.example.com"}}
 	if err := c.UpdateNetworkPolicy(context.Background(), &UpdateNetworkPolicyRequest{SandboxID: state.SandboxID, CubeNetworkConfig: cfg}); err != nil {
 		t.Fatal(err)
 	}
+	wantAllow := []string{
+		"new.example.com",
+		"10.0.0.1:53:udp", "10.0.0.1:53:tcp",
+		"10.0.0.2:53:udp", "10.0.0.2:53:tcp",
+	}
 	allow := c.cubevsAdapter.(*fakeCubeVSAdapter).updatedPolicies[0].opts.AllowOut
-	if allow == nil || !slices.Equal(*allow, cfg.AllowOut) {
-		t.Fatalf("legacy replacement allow_out=%v, want only %v", allow, cfg.AllowOut)
+	if allow == nil || !slices.Equal(*allow, wantAllow) {
+		t.Fatalf("legacy replacement allow_out=%v, want %v", allow, wantAllow)
+	}
+	saved, err := c.store.Load(state.SandboxID, StateFileSuccess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(saved.DNSAllowOutCIDRs, wantResolvers) {
+		t.Fatalf("persisted DNSAllowOutCIDRs=%v, want %v", saved.DNSAllowOutCIDRs, wantResolvers)
 	}
 }
 

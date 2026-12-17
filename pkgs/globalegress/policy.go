@@ -64,28 +64,24 @@ const (
 )
 
 // Spec is the cluster-wide policy. AllowOut is always active and takes
-// precedence over DenyOut and sandbox policy. DenyEnabled gates DenyOut only.
+// precedence over DenyOut and sandbox policy. Each Cubelet node independently
+// gates DenyOut via its local common.global_egress_deny_enabled setting.
 type Spec struct {
-	DenyEnabled bool     `json:"deny_enabled"`
-	DenyOut     []string `json:"deny_out"`
-	AllowOut    []string `json:"allow_out"`
+	DenyOut  []string `json:"deny_out"`
+	AllowOut []string `json:"allow_out"`
 }
 
 // SpecInput holds required pointer fields for strict JSON decoding (shared by
 // global-egress.json and CubeOps full-replace PUT).
 type SpecInput struct {
-	DenyEnabled *bool     `json:"deny_enabled"`
-	DenyOut     *[]string `json:"deny_out"`
-	AllowOut    *[]string `json:"allow_out"`
+	DenyOut  *[]string `json:"deny_out"`
+	AllowOut *[]string `json:"allow_out"`
 }
 
 // ValidateAndNormalize checks all required fields are present and normalizes the spec.
 func (in *SpecInput) ValidateAndNormalize() (Spec, error) {
 	if in == nil {
 		return Spec{}, fmt.Errorf("%w: missing spec", ErrValidation)
-	}
-	if in.DenyEnabled == nil {
-		return Spec{}, fmt.Errorf("%w: deny_enabled is required", ErrValidation)
 	}
 	if in.DenyOut == nil {
 		return Spec{}, fmt.Errorf("%w: deny_out is required", ErrValidation)
@@ -94,9 +90,8 @@ func (in *SpecInput) ValidateAndNormalize() (Spec, error) {
 		return Spec{}, fmt.Errorf("%w: allow_out is required", ErrValidation)
 	}
 	return NormalizeSpec(Spec{
-		DenyEnabled: *in.DenyEnabled,
-		DenyOut:     *in.DenyOut,
-		AllowOut:    *in.AllowOut,
+		DenyOut:  *in.DenyOut,
+		AllowOut: *in.AllowOut,
 	})
 }
 
@@ -130,9 +125,8 @@ func DefaultSpec() Spec {
 	deny := append([]string(nil), DefaultDenyOutCIDRs...)
 	sort.Strings(deny)
 	return Spec{
-		DenyEnabled: false,
-		DenyOut:     deny,
-		AllowOut:    []string{},
+		DenyOut:  deny,
+		AllowOut: []string{},
 	}
 }
 
@@ -308,9 +302,8 @@ func NormalizeSpec(in Spec) (Spec, error) {
 		return Spec{}, err
 	}
 	return Spec{
-		DenyEnabled: in.DenyEnabled,
-		DenyOut:     deny,
-		AllowOut:    allow,
+		DenyOut:  deny,
+		AllowOut: allow,
 	}, nil
 }
 
@@ -365,8 +358,7 @@ func ParsePolicyFile(data []byte) (PolicyFile, error) {
 // EqualSpec reports whether two normalized specs have identical enforcement
 // semantics.
 func EqualSpec(a, b Spec) bool {
-	return a.DenyEnabled == b.DenyEnabled &&
-		slices.Equal(a.DenyOut, b.DenyOut) &&
+	return slices.Equal(a.DenyOut, b.DenyOut) &&
 		slices.Equal(a.AllowOut, b.AllowOut)
 }
 

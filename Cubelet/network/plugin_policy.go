@@ -132,8 +132,9 @@ func formatNetworkRuntimeCubeNetworkConfig(cfg *networkruntime.CubeNetworkConfig
 	)
 }
 
-// mergeDNSAllowOutCIDRs grants explicit IPv4 resolvers UDP/TCP 53 independently
-// of the sandbox policy and returns the same resolvers for later updates.
+// mergeDNSAllowOutCIDRs grants effective IPv4 resolvers (both platform default
+// and explicit request DNS servers) UDP/TCP 53 independently of the sandbox
+// policy and returns the same resolvers for later policy updates.
 func mergeDNSAllowOutCIDRs(ctx context.Context, cfg *networkruntime.CubeNetworkConfig, dnsServers []string) (*networkruntime.CubeNetworkConfig, []string) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -179,7 +180,7 @@ var ErrSandboxNetworkNotActive = networkruntime.ErrNetworkNotActive
 // UpdateSandboxNetworkPolicy replaces a running sandbox's egress policy.
 //
 // cfg is the complete desired state as authored by the user; the runtime folds
-// the sandbox's explicit DNS resolver CIDRs back in, so callers pass exactly what the
+// the sandbox's effective DNS resolver CIDRs back in, so callers pass exactly what the
 // API received.
 func UpdateSandboxNetworkPolicy(ctx context.Context, sandboxID string, cfg *cubebox.CubeNetworkConfig) error {
 	if dnm == nil || dnm.tapPlugin == nil || dnm.tapPlugin.networkRuntime == nil {

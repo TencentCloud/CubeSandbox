@@ -118,9 +118,8 @@ The suite still requires a ready `CUBE_TEMPLATE_ID` for preflight.
 ### Network policy prerequisites
 
 - For domain tests, the guest must reach its resolver on TCP/UDP 53 even
-  under default deny. Platform DNS normally relies on global grants. Explicit
-  custom IPv4 resolvers get sandbox exceptions for both protocols, subject to
-  global policy.
+  under default deny. Both default and custom IPv4 resolvers get sandbox
+  exceptions for both protocols, subject to global policy.
 - Choose probe destinations (including resolved IPs) where global policy
   does not override the expected sandbox verdict. Global allows bypass
   sandbox denies and L7 filtering, audit logging, and credential injection.

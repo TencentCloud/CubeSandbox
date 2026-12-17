@@ -666,7 +666,7 @@ func TestNetworkRuntimeConfigFromPluginConfigAllowsCubeEgressDisable(t *testing.
 	}
 }
 
-func TestTapCreateDNSAllowOutUsesOnlyExplicitServers(t *testing.T) {
+func TestTapCreateDNSAllowOutUsesEffectiveServers(t *testing.T) {
 	block, allow := false, true
 	host, wildcard, sni := "api.example.com", "*.example.org", "*.example.com"
 	domain := &cubebox.CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: []string{"api.example.com:443:tcp"}}
@@ -681,26 +681,26 @@ func TestTapCreateDNSAllowOutUsesOnlyExplicitServers(t *testing.T) {
 		},
 	}
 	explicit := &cubebox.DNSConfig{Servers: []string{" 119.29.29.29 ", "119.29.29.29", "2001:db8::1"}}
-	wantIPv4 := []string{"119.29.29.29"}
+	wantDefault := []string{"119.29.29.29"}
 	for _, tt := range []struct {
 		name    string
 		cfg     *cubebox.CubeNetworkConfig
 		dns     *cubebox.DNSConfig
 		wantDNS []string
 	}{
-		{"no policy or DNS", nil, nil, nil},
-		{"deny with defaults", deny, nil, nil},
-		{"domain with defaults", domain, nil, nil},
-		{"L7 with defaults", l7, nil, nil},
-		{"search only", domain, &cubebox.DNSConfig{Searches: []string{"example.com"}}, nil},
-		{"options and blank server", l7, &cubebox.DNSConfig{Servers: []string{" "}, Options: []string{"ndots:2"}}, nil},
-		{"IPv6 only", domain, &cubebox.DNSConfig{Servers: []string{"2001:db8::1"}}, nil},
-		{"explicit default without policy", nil, explicit, wantIPv4},
-		{"explicit with blocked internet", &cubebox.CubeNetworkConfig{AllowInternetAccess: &block}, explicit, wantIPv4},
-		{"explicit with deny-all", deny, explicit, wantIPv4},
-		{"explicit with IP only", &cubebox.CubeNetworkConfig{AllowOut: []string{"203.0.113.10:993:tcp"}}, explicit, wantIPv4},
-		{"explicit with port-scoped domain", domain, explicit, wantIPv4},
-		{"explicit with L7 and wildcards", l7, explicit, wantIPv4},
+		{"no policy or DNS uses platform default", nil, nil, wantDefault},
+		{"deny with defaults", deny, nil, wantDefault},
+		{"domain with defaults", domain, nil, wantDefault},
+		{"L7 with defaults", l7, nil, wantDefault},
+		{"search only falls back to platform default", domain, &cubebox.DNSConfig{Searches: []string{"example.com"}}, wantDefault},
+		{"options and blank server falls back to platform default", l7, &cubebox.DNSConfig{Servers: []string{" "}, Options: []string{"ndots:2"}}, wantDefault},
+		{"IPv6 only explicit skips IPv4 allow_out", domain, &cubebox.DNSConfig{Servers: []string{"2001:db8::1"}}, nil},
+		{"explicit default without policy", nil, explicit, wantDefault},
+		{"explicit with blocked internet", &cubebox.CubeNetworkConfig{AllowInternetAccess: &block}, explicit, wantDefault},
+		{"explicit with deny-all", deny, explicit, wantDefault},
+		{"explicit with IP only", &cubebox.CubeNetworkConfig{AllowOut: []string{"203.0.113.10:993:tcp"}}, explicit, wantDefault},
+		{"explicit with port-scoped domain", domain, explicit, wantDefault},
+		{"explicit with L7 and wildcards", l7, explicit, wantDefault},
 		{
 			"multiple resolvers with CIDR and domain",
 			&cubebox.CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: []string{"172.67.0.0/16", "api.example.com"}},

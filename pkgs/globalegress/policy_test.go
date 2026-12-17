@@ -12,9 +12,6 @@ import (
 
 func TestDefaultSpec(t *testing.T) {
 	s := DefaultSpec()
-	if s.DenyEnabled {
-		t.Fatalf("unexpected default flags (deny_enabled must default to false): %+v", s)
-	}
 	if len(s.DenyOut) != 14 {
 		t.Fatalf("expected 14 RFC 6890 CIDRs, got %d", len(s.DenyOut))
 	}
@@ -104,9 +101,8 @@ func TestPolicyFileRoundTripAndStrictDecode(t *testing.T) {
 	pf := PolicyFile{
 		Revision: 7,
 		Spec: Spec{
-			DenyEnabled: false,
-			DenyOut:     []string{"192.168.0.1/16", "10.0.0.1/8", "10.0.0.0/8"},
-			AllowOut:    []string{"10.96.0.10/32:53:UDP", "10.20.0.5/24"},
+			DenyOut:  []string{"192.168.0.1/16", "10.0.0.1/8", "10.0.0.0/8"},
+			AllowOut: []string{"10.96.0.10/32:53:UDP", "10.20.0.5/24"},
 		},
 	}
 
@@ -125,7 +121,7 @@ func TestPolicyFileRoundTripAndStrictDecode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePolicyFile: %v", err)
 	}
-	if parsed.Revision != 7 || parsed.Spec.DenyEnabled {
+	if parsed.Revision != 7 {
 		t.Fatalf("unexpected parsed file: %+v", parsed)
 	}
 	if strings.Join(parsed.Spec.DenyOut, ",") != "10.0.0.0/8,192.168.0.0/16" {
@@ -138,16 +134,18 @@ func TestPolicyFileRoundTripAndStrictDecode(t *testing.T) {
 		t.Fatalf("round trip: got %+v, want %+v", parsed, normalized)
 	}
 
-	// Missing required fields must fail closed rather than defaulting DenyEnabled=false.
+	// Missing required fields or unknown fields must fail closed.
 	badInputs := []string{
 		`{}`,
 		string(data) + `{}`,
-		`{"revision":0,"spec":{"deny_enabled":false,"deny_out":[],"allow_out":[]}}`,
+		`{"revision":0,"spec":{"deny_out":[],"allow_out":[]}}`,
 		`{"revision":1}`,
 		`{"revision":1,"spec":{}}`,
-		`{"revision":1,"spec":{"deny_out":[],"allow_out":[]}}`,
-		`{"revision":-1,"spec":{"deny_enabled":true,"deny_out":[],"allow_out":[]}}`,
-		`{"revision":1,"spec":{"deny_enabled":true,"deny_out":[],"allow_out":[],"unknown":1}}`,
+		`{"revision":1,"spec":{"deny_out":[]}}`,
+		`{"revision":1,"spec":{"allow_out":[]}}`,
+		`{"revision":-1,"spec":{"deny_out":[],"allow_out":[]}}`,
+		`{"revision":1,"spec":{"deny_enabled":true,"deny_out":[],"allow_out":[]}}`,
+		`{"revision":1,"spec":{"deny_out":[],"allow_out":[],"unknown":1}}`,
 	}
 	for _, raw := range badInputs {
 		if _, err := ParsePolicyFile([]byte(raw)); !errors.Is(err, ErrValidation) {

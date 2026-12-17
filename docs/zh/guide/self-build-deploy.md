@@ -362,14 +362,14 @@ sudo rm -rf /usr/local/services/cubetoolbox
 | `CUBE_SANDBOX_NETWORK_CIDR` | `192.168.0.0/18` | cubevs 本地网络 CIDR，用于沙箱 IP 分配。格式为 IPv4 CIDR（如 `10.100.0.0/18`），掩码范围 /16~/24。若与宿主机网卡、路由或 DNS 解析器地址冲突，安装前置检测会直接中止安装。未设置时使用固定默认值。 |
 | `CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK` | `0` | 设为 `1` 可跳过默认或自定义沙箱 CIDR 的冲突检测（不推荐）。 |
 | `CUBE_SANDBOX_DNS_SERVERS` | 新安装用安装包默认值，升级保留原配置 | 本节点的沙箱默认 DNS，多个 IP 用逗号分隔，例如 `10.0.0.53,10.0.0.54`。使用默认值时请省略此变量，不要留空。 |
-| `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED` | `false` | 是否启用全局黑名单，不影响白名单。建议核对策略和节点同步状态后再开启。 |
+| `CUBELET_GLOBAL_EGRESS_DENY_ENABLED` | `false` | 本计算节点是否执行集群全局黑名单（写入 Cubelet `common.global_egress_deny_enabled`，不影响白名单）。升级时若未显式设置，保留当前 `conf.yaml` 中的运行值。 |
 | `CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` | 空 | 留空使用 14 个内置 IPv4 网段，`[]` 表示空列表，逗号分隔的 IPv4 CIDR 列表替换默认值。 |
-| `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` | 空 | 额外放行项，用逗号分隔，例如 `10.0.0.123:123:udp,10.0.0.80:443:tcp`。留空表示不额外放行，仍会合并平台 IPv4 DNS（TCP/UDP 53）和迁移的旧运维 CIDR。 |
+| `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` | 空 | 额外放行项，用逗号分隔，例如 `10.0.0.123:123:udp,10.0.0.80:443:tcp`。留空表示不额外放行，仍会合并平台 IPv4 DNS（TCP/UDP 53）。 |
 | `ONE_CLICK_RUN_QUICKCHECK` | `1` | 安装后是否执行健康检查 |
 | `ONE_CLICK_RUNTIME_DIR` | `/var/run/cube-sandbox-one-click` | PID 和运行时文件目录 |
 | `ONE_CLICK_LOG_DIR` | `/var/log/cube-sandbox-one-click` | 进程标准输出/错误日志目录 |
 
-三个 `CUBE_OPS_GLOBAL_EGRESS_*` 参数仅供控制节点[首次初始化全局策略](./network-policy.md#首次初始化与升级)使用，不会覆盖数据库中的已有策略。各计算节点的 DNS 不会自动汇总。已有策略请通过 CLI 或 API 更新；[更换平台 DNS](./network-policy.md#更换平台-dns) 前先放行新旧地址。
+两个 `CUBE_OPS_GLOBAL_EGRESS_*` 参数仅供控制节点[首次初始化全局策略](./network-policy.md#首次初始化与升级)使用，不会覆盖数据库中的已有策略；各计算节点的 DNS 不会自动汇总。已有策略请通过 CLI 或 API 更新，[更换平台 DNS](./network-policy.md#更换平台-dns) 前先放行新旧地址。节点黑名单开关由各计算节点的 `CUBELET_GLOBAL_EGRESS_DENY_ENABLED`（或直接热改 `Cubelet/dynamicconf/conf.yaml` 的 `common.global_egress_deny_enabled`）按节点控制。
 
 ### 数据库与缓存
 

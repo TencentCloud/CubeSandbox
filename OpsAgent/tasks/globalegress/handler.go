@@ -66,8 +66,8 @@ func (d *Domain) Reconcile(ctx context.Context) {
 	if !changed {
 		return
 	}
-	cubelog.Infof("globalegress: reconciled %s revision=%d deny_enabled=%v deny=%d allow=%d",
-		d.policyPath, pf.Revision, pf.Spec.DenyEnabled, len(pf.Spec.DenyOut), len(pf.Spec.AllowOut))
+	cubelog.Infof("globalegress: reconciled %s revision=%d deny=%d allow=%d",
+		d.policyPath, pf.Revision, len(pf.Spec.DenyOut), len(pf.Spec.AllowOut))
 }
 
 func (d *Domain) syncFile(pf globalegress.PolicyFile) (changed bool, err error) {

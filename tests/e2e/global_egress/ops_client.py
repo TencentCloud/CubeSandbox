@@ -133,7 +133,6 @@ class GlobalEgressOpsClient:
         self,
         *,
         revision: int | None = None,
-        deny_enabled: bool | None = None,
         deny_out: list[str] | None = None,
         allow_out: list[str] | None = None,
         operator: str = "",
@@ -142,8 +141,6 @@ class GlobalEgressOpsClient:
         body: dict[str, Any] = {}
         if revision is not None:
             body["revision"] = revision
-        if deny_enabled is not None:
-            body["deny_enabled"] = deny_enabled
         if deny_out is not None:
             body["deny_out"] = list(deny_out)
         if allow_out is not None:
@@ -209,6 +206,7 @@ class GlobalEgressOpsClient:
             # A node may not have sent its first policy report yet.
             if not missing and (online_nodes or not require_nodes) and all(
                 (ge := n.get("globalEgress") or {}).get("appliedRevision") == desired_rev
+                and isinstance(ge.get("denyEnabled"), bool)
                 and not ge.get("lastError")
                 for n in online_nodes
             ):
@@ -270,7 +268,7 @@ class GlobalEgressOpsClient:
             return updated
 
 
-_REQUIRED_SPEC_FIELDS = ("deny_enabled", "deny_out", "allow_out")
+_REQUIRED_SPEC_FIELDS = ("deny_out", "allow_out")
 
 
 def _extract_spec(policy: dict[str, Any]) -> dict[str, Any]:
@@ -283,7 +281,6 @@ def _extract_spec(policy: dict[str, Any]) -> dict[str, Any]:
     if missing:
         raise ValueError(f"policy spec missing required fields {missing}: {spec!r}")
     return {
-        "deny_enabled": bool(spec["deny_enabled"]),
         "deny_out": list(spec["deny_out"]),
         "allow_out": list(spec["allow_out"]),
     }

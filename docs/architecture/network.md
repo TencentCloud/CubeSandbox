@@ -196,7 +196,7 @@ Both are implemented as hash-of-maps keyed by TAP ifindex, so policy updates for
 After handling internal gateway traffic and mapped-port replies, CubeVS checks each outbound packet:
 
 1. `global_allow_out`: allow direct NAT, skipping global denies and sandbox rules including L7. DNS learning still runs.
-2. `global_deny_out`: reject matching traffic if `deny_enabled=true` (default `false`).
+2. `global_deny_out`: reject matching traffic when the node sets `common.global_egress_deny_enabled: true` (default `false`).
 3. Sandbox `allow_out_v3`: allow or redirect to CubeEgress according to the matched flags.
 4. Sandbox `deny_out`: reject matches; otherwise allow by default.
 

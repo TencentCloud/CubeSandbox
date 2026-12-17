@@ -756,6 +756,14 @@ build_or_copy_go_binary \
   "templatecenter" "${TEMPLATECENTER_BIN_OVERRIDE}" \
   "${ROOT_DIR}/CubeTemplateCenter" "${CUBEMASTER_BUILD_MODE}" \
   "${CORE_BIN_DIR}/templatecenter" ./cmd/templatecenter "${CUBEMASTER_VERSION_PKG}"
+# Cubelet and cubevsmapdump embed gitignored bpf2go artifacts from CubeNet/cubevs.
+# Regenerate them whenever either binary is compiled locally (not overridden by
+# build-release-bundle-builder.sh) so stale *_bpfel.{go,o} cannot ship.
+if [[ -z "${CUBELET_BIN_OVERRIDE}" || -z "${CUBEVSMAPDUMP_BIN_OVERRIDE}" ]]; then
+  require_cmd make
+  log "generating CubeNet/cubevs bpf2go outputs"
+  make -C "${ROOT_DIR}/CubeNet/cubevs" gen >&2
+fi
 build_or_copy_go_binary \
   "cubelet" "${CUBELET_BIN_OVERRIDE}" \
   "${ROOT_DIR}/Cubelet" "${CUBELET_BUILD_MODE}" \

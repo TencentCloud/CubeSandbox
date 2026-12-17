@@ -10,7 +10,7 @@ Use case:
 
 How it works:
     Global allows and enabled global denies take precedence over sandbox policy.
-    Sandbox grants, including TCP/UDP 53 for explicit custom DNS, also take
+    Sandbox grants, including TCP/UDP 53 for effective IPv4 resolvers, also take
     precedence over network.deny_out.
 """
 

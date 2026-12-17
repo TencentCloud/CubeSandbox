@@ -56,12 +56,12 @@ func TestGlobalEgressHandlerRoutes(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &policy); err != nil {
 		t.Fatalf("decode GET: %v", err)
 	}
-	if policy.Revision != 3 || policy.Spec.DenyEnabled {
+	if policy.Revision != 3 || len(policy.Spec.DenyOut) != 14 {
 		t.Fatalf("unexpected GET policy: %+v", policy)
 	}
 
 	// PUT succeeds and returns GlobalEgressPolicy directly.
-	fullBody := `{"revision":3,"deny_enabled":false,"deny_out":["10.0.0.0/8"],"allow_out":[]}`
+	fullBody := `{"revision":3,"deny_out":["10.0.0.0/8"],"allow_out":[]}`
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy?operator=alice",
 		bytes.NewBufferString(fullBody))
@@ -70,7 +70,7 @@ func TestGlobalEgressHandlerRoutes(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("PUT status = %d, want 200: %s", w.Code, w.Body.String())
 	}
-	if gotOp != "alice" || gotReq == nil || gotReq.DenyEnabled == nil || *gotReq.DenyEnabled {
+	if gotOp != "alice" || gotReq == nil || gotReq.DenyOut == nil || len(*gotReq.DenyOut) != 1 {
 		t.Fatalf("unexpected PUT capture: op=%q req=%+v", gotOp, gotReq)
 	}
 	var putPolicy model.GlobalEgressPolicy
@@ -82,7 +82,8 @@ func TestGlobalEgressHandlerRoutes(t *testing.T) {
 	}
 
 	for _, body := range []string{
-		`{"revision":3,"deny_enabled":false,"deny_out":[],"allow_out":[],"unknown_field":true}`,
+		`{"revision":3,"deny_enabled":false,"deny_out":[],"allow_out":[]}`,
+		`{"revision":3,"deny_out":[],"allow_out":[],"unknown_field":true}`,
 		fullBody + `{}`,
 	} {
 		w = httptest.NewRecorder()
@@ -96,7 +97,7 @@ func TestGlobalEgressHandlerRoutes(t *testing.T) {
 	// PUT with stale revision returns 409 Conflict.
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPut, "/internal/v1/cluster/network/global-egress-policy",
-		bytes.NewBufferString(`{"revision":1,"deny_enabled":true,"deny_out":[],"allow_out":[]}`))
+		bytes.NewBufferString(`{"revision":1,"deny_out":[],"allow_out":[]}`))
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusConflict {

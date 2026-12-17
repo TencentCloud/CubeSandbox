@@ -10,8 +10,8 @@ Use case:
 
 How it works:
     allow_internet_access=False sets a sandbox default, not complete isolation.
-    Global grants (including platform DNS) still apply. Explicit custom DNS
-    gets sandbox TCP/UDP 53 exceptions, subject to global policy.
+    Global grants still apply. Both default and custom IPv4 resolvers get
+    sandbox TCP/UDP 53 exceptions, subject to global policy.
 """
 
 import os

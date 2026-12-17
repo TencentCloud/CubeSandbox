@@ -22,6 +22,10 @@ const (
 
 // Config keeps the embedded network runtime settings aligned with Cubelet.
 type Config struct {
+	// OperatorAllowOut is a legacy node-local IPv4 CIDR allowlist layered onto
+	// every installed sandbox policy, never persisted as caller state.
+	OperatorAllowOut []string
+
 	// GlobalEgressPolicyPath optionally overrides the dedicated JSON policy file
 	// path (defaults to <dynamicconf_dir>/global-egress.json).
 	GlobalEgressPolicyPath string

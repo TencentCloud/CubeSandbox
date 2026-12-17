@@ -169,11 +169,11 @@ Operator 为每个计算节点创建一个 `cube-node` StatefulSet，**默认并
 
 **平台全局出网策略**
 
-在 `runtime-values.yaml` 的 `cubeNode.network.globalEgressPolicy` 下配置：
+在 `runtime-values.yaml` 的 `cubeNode.network` 下配置：
 
-- `denyEnabled: false`：默认关闭黑名单，白名单始终生效。
-- `initialDenyOut: null`：使用 14 个内置特殊用途 IPv4 网段；`[]` 表示空列表，自定义列表替换默认值。
-- `initialAllowOut: []`：默认不额外放行。每项填写一条规则，例如 `10.0.0.123:123:udp`。初始化时与平台 IPv4 DNS（TCP/UDP 53）及升级导入的旧运维 CIDR 合并去重，不会替换它们。
+- `globalEgressDenyEnabled: false`：Cubelet 节点级黑名单开关（写入各计算节点 `common.global_egress_deny_enabled`），默认关闭；不影响白名单。
+- `globalEgressPolicy.initialDenyOut: null`：使用 14 个内置特殊用途 IPv4 网段；`[]` 表示空列表，自定义列表替换默认值。
+- `globalEgressPolicy.initialAllowOut: []`：默认不额外放行。每项填写一条规则，例如 `10.0.0.123:123:udp`。初始化时与平台 IPv4 DNS（TCP/UDP 53）合并去重，不会替换它们。
 
 Helm 升级时仍校验配置，但 CubeOps 仅在数据库中尚无策略时初始化。完整示例见 [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy)。若升级时同时更换 DNS，请先核对[旧 DNS 的放行项](../network-policy.md#首次初始化与升级)。
 
@@ -399,7 +399,7 @@ cubeCubestor:
 
 ## 下一步
 
-- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：用 `cubeopscli cluster global-egress get` 确认黑名单覆盖宿主机和管控服务，白名单包含各节点实际使用的平台 IPv4 DNS（TCP/UDP 53）及预期的额外放行项。**强烈建议核对两个列表、确认各节点同步并验证必需服务可达后，执行 `cubeopscli cluster global-egress set --deny-enabled=true` 开启黑名单保护。**
+- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：用 `cubeopscli cluster global-egress get` 确认黑名单覆盖宿主机和管控服务，白名单包含各节点实际使用的平台 IPv4 DNS（TCP/UDP 53）及预期的额外放行项。**强烈建议核对两个列表、确认各节点同步并验证必需服务可达后，通过 `cubeNode.network.globalEgressDenyEnabled=true`（建议先在灰度节点验证）开启节点黑名单保护。**
 - [Kubernetes 部署概览](./index.md)
 - [架构说明](./architecture.md)
 - [升级](./upgrade.md)

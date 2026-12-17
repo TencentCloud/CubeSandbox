@@ -1024,22 +1024,22 @@ on startup. Restarts and upgrades never replace an existing policy.
 ```yaml
 cubeNode:
   network:
+    globalEgressDenyEnabled: false  # node-local Cubelet switch (common.global_egress_deny_enabled)
     globalEgressPolicy:
-      denyEnabled: false
       initialDenyOut: null  # 14 special-use IPv4 CIDRs; [] for none, or supply a replacement list
-      initialAllowOut: []   # additional grants; does not disable DNS or migration grants
+      initialAllowOut: []   # additional grants; does not disable automatic DNS grants
 ```
 
 For a **first install** with reviewed network ranges and a verified DNS service,
 merge the following into your `values.yaml` instead of the defaults above.
-This enables enforcement immediately and **replaces all 14 default CIDRs**.
+This enables node-local denylist enforcement immediately and **replaces all 14 default CIDRs**.
 The automatic grants for `10.96.0.10` on TCP/UDP 53 take precedence over the
 deny for `10.0.0.0/8`. If you still need to verify the rules, leave
-`denyEnabled: false` and enable protection later with the CLI.
+`globalEgressDenyEnabled: false` and enable protection per node (or via Helm upgrade) later.
 
 **首次安装示例：** 确认网段和 DNS 服务后，将以下配置合并到 `values.yaml`，替换上面的默认配置。
-示例立即开启黑名单，并**替换全部 14 条默认网段**。`10.96.0.10` 的 TCP/UDP 53 自动放行规则优先于
-`10.0.0.0/8` 的拒绝规则。若尚未完成核对，请保留 `denyEnabled: false`，验证后用 CLI 开启保护。
+示例立即在计算节点开启黑名单，并**替换全部 14 条默认网段**。`10.96.0.10` 的 TCP/UDP 53 自动放行规则优先于
+`10.0.0.0/8` 的拒绝规则。若尚未完成核对，请保留 `globalEgressDenyEnabled: false`，验证后再按节点或通过 Helm 升级开启保护。
 
 ```yaml
 cubeNode:
@@ -1049,8 +1049,8 @@ cubeNode:
       nameservers:
         - "10.96.0.10"
   network:
+    globalEgressDenyEnabled: true
     globalEgressPolicy:
-      denyEnabled: true
       initialDenyOut:
         - "10.0.0.0/8"
         - "172.16.0.0/12"
@@ -1061,20 +1061,22 @@ cubeNode:
         - "10.0.0.80:443:tcp"
 ```
 
-`initialAllowOut` adds grants for **all sandboxes** even when `denyEnabled` is
+`initialAllowOut` adds grants for **all sandboxes** even when `globalEgressDenyEnabled` is
 false. Use one IPv4 CIDR (all ports), `IP:port:tcp`, `IP:port:udp` or `IP:icmp`
 per item. The example adds NTP and HTTPS alongside DNS. The initial allowlist
-combines these entries with platform DNS and migrated operator CIDRs, removes
+combines these entries with platform DNS, removes
 duplicates and is limited to 512 entries. `[]` adds no extra grants.
 
-**Upgrading from master:** preserve the old release's values, including
-`cubeNode.operatorAllowOut`. For example, save `helm get values cube -n cube-system -o yaml`
-to a protected file and pass it as the first `-f` to `helm upgrade`, before new overrides.
-Discarding those values loses the migration input. Only an upgrade imports the old
-IPv4 CIDRs into `allow_out` unchanged; Cubelet no longer reads a local allowlist.
-Use `helm template --is-upgrade` to check this path offline.
+**Upgrading from v0.9.0 and earlier:** new installations no longer support
+`cubeNode.operatorAllowOut`. On `helm upgrade`, preserve the old release's values
+(for example, save `helm get values cube -n cube-system -o yaml` to a protected
+file and pass it as the first `-f` before new overrides): the chart preserves
+already-configured `cubeNode.operatorAllowOut` into Cubelet's `common.operator_allow_out`
+(layered into sandbox-level `allow_out`, preserving L7 precedence and preventing upgrade
+outages, separate from cluster `global_allow_out`). Before enabling `globalEgressDenyEnabled=true`,
+add any required targets inside `global_deny_out` to `global_allow_out` via the CLI/API.
 
-**Changing DNS during the first upgrade from `master`:** Helm sees only the final
+**Changing DNS during the first upgrade from `v0.9.0` or earlier:** Helm sees only the final
 `nameservers` list. A later `-f` replaces the old list, even if you loaded the old
 release values first. Prefer upgrading with DNS unchanged, then follow
 [changing platform DNS](../../../docs/guide/network-policy.md#changing-platform-dns).
@@ -1082,7 +1084,7 @@ If you must switch during bootstrap, add both port 53 grants for each old IPv4
 resolver to `initialAllowOut`, keeping any other grants. For example, to switch
 from `10.96.0.10` to `10.96.0.11`, the chart adds the new resolver automatically:
 
-**从 `master` 首次升级时更换 DNS：** Helm 只读取最终的 `nameservers` 列表。即使先传入旧配置，
+**从 `v0.9.0` 及之前版本首次升级时更换 DNS：** Helm 只读取最终的 `nameservers` 列表。即使先传入旧配置，
 后续 `-f` 中的新列表也会替换旧列表。建议先保留原 DNS 完成升级，再按[更换平台 DNS](../../../docs/zh/guide/network-policy.md#更换平台-dns)操作。
 若必须在首次初始化时切换，请在 `initialAllowOut` 中保留其他放行项，并为每个旧 IPv4 DNS 补齐 TCP/UDP 53。
 以下示例从 `10.96.0.10` 切换到 `10.96.0.11`，新地址由 Chart 自动放行：
@@ -1114,15 +1116,13 @@ Check that the denylist covers sandbox hosts and control plane services.
 Global grants override both global denies and sandbox policy. Matching traffic
 bypasses CubeEgress L7 filtering, auditing and credential injection. Limit grants
 to shared services such as DNS, NTP and package repositories that every sandbox may access.
-**We strongly recommend setting `deny_enabled=true` after reviewing both lists,
+**We strongly recommend enabling `cubeNode.network.globalEgressDenyEnabled=true` (or `common.global_egress_deny_enabled: true` on canary nodes first) after reviewing both lists,
 confirming node convergence and testing essential services.**
 
-Use the CLI or CubeOps API for subsequent edits. `--allow` and `--deny` each
+Use the CLI or CubeOps API for subsequent list edits. `--allow` and `--deny` each
 replace the entire supplied list, so include all entries to keep, including DNS.
 
 ```bash
-cubeopscli cluster global-egress get
-cubeopscli cluster global-egress set --deny-enabled=true
 cubeopscli cluster global-egress get
 ```
 
@@ -1133,14 +1133,15 @@ of grants until the old templates are out of use and no sandbox needs the old re
 
 See [global egress policy](../../../docs/guide/network-policy.md#platform-global-egress-policy)
 and [upgrade compatibility](../../../docs/guide/network-policy.md#upgrade-compatibility)
-for custom DNS in existing sandboxes and HostPort connections after idle expiry.
+for DNS in existing sandboxes and HostPort connections after idle expiry.
 
-**从 master 升级：** 用 `helm get values cube -n cube-system -o yaml` 将旧配置保存到受保护的文件，
-升级时用第一个 `-f` 传入，保留原 `cubeNode.operatorAllowOut`。仅升级时会将旧 IPv4 CIDR 原样用于初始化。
-`denyEnabled` 默认 `false`；`initialDenyOut` 为 `null` 时使用 14 条内置特殊用途 IPv4 网段，`[]` 表示空列表。
+**从 v0.9.0 及之前版本升级：** 新版本全量安装不再提供 `cubeNode.operatorAllowOut` 配置项。
+升级时用 `helm get values cube -n cube-system -o yaml` 将旧配置保存到受保护的文件并用第一个 `-f` 传入：
+Chart 仅在 `helm upgrade` 路径下保留存量节点已配置的 `cubeNode.operatorAllowOut` 到计算节点的 `common.operator_allow_out`（并入沙箱级 `allow_out`，不绕过 L7，独立于集群 `global_allow_out`），避免升级断网；开启节点黑名单前，再按需将位于黑名单网段内的目标写入集群 `global_allow_out`。
+`cubeNode.network.globalEgressDenyEnabled` 默认 `false`，决定计算节点上的 Cubelet 是否执行全局黑名单；`initialDenyOut` 为 `null` 时使用 14 条内置特殊用途 IPv4 网段，`[]` 表示空列表。
 `initialAllowOut` 为**所有沙箱**添加放行项，即使黑名单关闭也生效。每项填写一个 IPv4 CIDR（全部端口）、
 `IP:端口:tcp`、`IP:端口:udp` 或 `IP:icmp`。上例在 DNS 之外放行 NTP 和 HTTPS。
-初始化时与平台 DNS 和迁移的旧运维 CIDR 合并去重，白名单上限为 512 条。`[]` 表示不额外放行。
+初始化时与平台 DNS 合并去重，白名单上限为 512 条。`[]` 表示不额外放行。
 Helm 会拒绝非法 DNS 地址、非法 `initialAllowOut` 规则及 `initialDenyOut` 中的空白或非法 IPv4 CIDR。IPv6 DNS 可供沙箱使用，但不生成全局规则。
 显式配置的 IPv4 DNS 仅添加 UDP/TCP 53 端口。未指定 DNS 且 `followNodeDns: true` 时，CubeOps 从自身 Pod
 探测 DNS，失败只告警。未指定 DNS 且关闭跟随时，初始化放行 Cubelet 内置 DNS `119.29.29.29` 的 UDP/TCP 53。
@@ -1151,5 +1152,5 @@ Helm 会拒绝非法 DNS 地址、非法 `initialAllowOut` 规则及 `initialDen
 
 请确认黑名单覆盖宿主机和管控服务。白名单优先于黑名单和沙箱策略，命中后直接转发，不经过 CubeEgress 的 L7 过滤、审计或凭证注入。
 仅为允许所有沙箱访问的 DNS、NTP、软件源等通用服务设置白名单。
-**强烈建议核对两个列表、确认各节点同步并验证必需服务可达后，设置 `deny_enabled=true` 开启黑名单保护。**
-旧运维白名单迁移对 L7 规则的影响、存量沙箱的自定义 DNS 和 HostPort 会话超时后的重连要求见[升级兼容性](../../../docs/zh/guide/network-policy.md#升级兼容性)。
+**强烈建议核对两个列表、确认各节点同步并验证必需服务可达后，通过 `cubeNode.network.globalEgressDenyEnabled=true`（或先在金丝雀节点修改 `common.global_egress_deny_enabled: true`）开启黑名单保护。**
+旧运维白名单与 L7 规则的兼容性、存量沙箱的 DNS 放行和 HostPort 会话超时后的重连要求见[升级兼容性](../../../docs/zh/guide/network-policy.md#升级兼容性)。

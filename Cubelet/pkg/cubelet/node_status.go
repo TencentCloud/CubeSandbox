@@ -552,6 +552,7 @@ func buildGlobalEgressReport() *masterclient.GlobalEgressReport {
 	}
 	return &masterclient.GlobalEgressReport{
 		AppliedRevision: st.AppliedRevision,
+		DenyEnabled:     st.DenyEnabled,
 		DenyCount:       st.DenyCount,
 		AllowCount:      st.AllowCount,
 		LastError:       st.LastError,

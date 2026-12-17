@@ -85,6 +85,7 @@ type RegisterNodeRequest struct {
 // global egress policy for CubeOps revision-based convergence tracking.
 type GlobalEgressReport struct {
 	AppliedRevision int64  `json:"applied_revision,omitempty"`
+	DenyEnabled     bool   `json:"deny_enabled,omitempty"`
 	DenyCount       int    `json:"deny_count,omitempty"`
 	AllowCount      int    `json:"allow_count,omitempty"`
 	LastError       string `json:"last_error,omitempty"`

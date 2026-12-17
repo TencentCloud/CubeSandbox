@@ -31,6 +31,24 @@ type GlobalEgressPolicyOptions struct {
 
 var globalPolicyMu sync.Mutex
 
+// Compile-time guard: fail the build if the gitignored bpf2go outputs
+// (*_bpfel.{go,o}) predate global egress policy (for example when `go build`
+// runs without `make -C CubeNet/cubevs gen` after pulling). Without this,
+// Cubelet compiles silently against stale BPF objects that never create or pin
+// global_allow_out / global_deny_out during Init.
+func _() {
+	var (
+		localgw localgwMapSpecs
+		mvmtap  mvmtapMapSpecs
+		nodenic nodenicMapSpecs
+		sess    mvmtapNatSession
+	)
+	_, _ = localgw.GlobalAllowOut, localgw.GlobalDenyOut
+	_, _ = mvmtap.GlobalAllowOut, mvmtap.GlobalDenyOut
+	_, _ = nodenic.GlobalAllowOut, nodenic.GlobalDenyOut
+	_ = sess.GlobalAllowed
+}
+
 // ParseGlobalAllowTarget parses and validates a single global_allow_out
 // entry (IPv4 CIDR or IPv4 port-scoped target). Returns its
 // canonical string form and BPF LPM key.

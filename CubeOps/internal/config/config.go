@@ -105,7 +105,6 @@ type Config struct {
 // GlobalEgressConfig seeds the policy only when the database has no row.
 // Keep CSV inputs intact until bootstrap so existing clusters ignore them.
 type GlobalEgressConfig struct {
-	DenyOutEnabled        bool   `yaml:"deny_out_enabled"`
 	InitialDenyOut        string `yaml:"initial_deny_out"`
 	InitialAllowOut       string `yaml:"initial_allow_out"`
 	InitialAllowFollowDNS bool   `yaml:"initial_allow_follow_dns"`
@@ -678,17 +677,12 @@ func overrideFromEnv(cfg *Config) error {
 			cfg.DefaultPausedReleaseRatio = &v
 		}
 	}
-	for key, dst := range map[string]*bool{
-		"CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED":         &cfg.GlobalEgress.DenyOutEnabled,
-		"CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS": &cfg.GlobalEgress.InitialAllowFollowDNS,
-	} {
-		if v := os.Getenv(key); v != "" {
-			p := parseEnvBool(v)
-			if p == nil {
-				return fmt.Errorf("%s must be a boolean, got %q", key, v)
-			}
-			*dst = *p
+	if v := os.Getenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS"); v != "" {
+		p := parseEnvBool(v)
+		if p == nil {
+			return fmt.Errorf("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS must be a boolean, got %q", v)
 		}
+		cfg.GlobalEgress.InitialAllowFollowDNS = *p
 	}
 	if v, ok := os.LookupEnv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT"); ok {
 		cfg.GlobalEgress.InitialDenyOut = v

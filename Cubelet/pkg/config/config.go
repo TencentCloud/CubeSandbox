@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
@@ -29,7 +30,7 @@ const (
 )
 
 var (
-	cfg             *Config
+	cfg             atomic.Pointer[Config]
 	dynamicConfPath string
 )
 
@@ -162,10 +163,18 @@ type CommonConf struct {
 
 	DisableHostNetfile bool `yaml:"disable_host_netfile"`
 
-	DefaultDNSServers  []string      `yaml:"default_dns_servers"`
-	DefaultDNSSearches []string      `yaml:"default_dns_searches"`
-	DefaultDNSOptions  []string      `yaml:"default_dns_options"`
-	ReconcileInterval  time.Duration `yaml:"reconcile_interval"`
+	// OperatorAllowOut is a legacy node-local IPv4 CIDR allowlist merged into
+	// each sandbox's allow_out (does not bypass L7 or global deny). Restart
+	// Cubelet after changes.
+	OperatorAllowOut   []string `yaml:"operator_allow_out"`
+	DefaultDNSServers  []string `yaml:"default_dns_servers"`
+	DefaultDNSSearches []string `yaml:"default_dns_searches"`
+	DefaultDNSOptions  []string `yaml:"default_dns_options"`
+	// GlobalEgressDenyEnabled enables enforcement of global_deny_out on this
+	// node. Defaults to false so nodes can adopt global egress denylists one
+	// by one without a cluster-wide cutover.
+	GlobalEgressDenyEnabled bool          `yaml:"global_egress_deny_enabled"`
+	ReconcileInterval       time.Duration `yaml:"reconcile_interval"`
 
 	DisableCubeBoxTemplateBaseFormatPoolOfNumberVer bool `yaml:"disable_cube_box_template_base_format_pool_of_number_ver"`
 }
@@ -195,7 +204,7 @@ func Init(configPath string, useDefault bool) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("validate config fail:%v", err)
 	}
-	cfg = newCfg
+	cfg.Store(newCfg)
 	dynamicConfPath = configPath
 	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(newCfg))
 	return newCfg, nil
@@ -210,6 +219,14 @@ func GetGlobalEgressPolicyPath() string {
 		return ""
 	}
 	return filepath.Join(filepath.Dir(p), globalegress.PolicyFileName)
+}
+
+// GetGlobalEgressDenyEnabled reports whether this node enforces global_deny_out.
+func GetGlobalEgressDenyEnabled() bool {
+	if c := GetConfig(); c != nil && c.Common != nil {
+		return c.Common.GlobalEgressDenyEnabled
+	}
+	return false
 }
 
 // validateHostOvercommitFactor accepts 0 ("use default") and rejects NaN/Inf,
@@ -258,6 +275,11 @@ func validate(cfg *Config) error {
 		}
 	}
 	if cfg.Common != nil {
+		for _, cidr := range cfg.Common.OperatorAllowOut {
+			if _, err := globalegress.ValidateDenyTarget(cidr); err != nil {
+				return fmt.Errorf("invalid common.operator_allow_out IPv4 CIDR: %q: %w", cidr, err)
+			}
+		}
 		for _, dns := range cfg.Common.DefaultDNSServers {
 			if net.ParseIP(dns) == nil {
 				return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
@@ -322,6 +344,7 @@ func preHandle(config *Config) (*Config, error) {
 		config.Common.SandboxExecCmdTimeOut = 1 * time.Second
 	}
 
+	config.Common.OperatorAllowOut = normalizeStringList(config.Common.OperatorAllowOut)
 	config.Common.DefaultDNSServers = normalizeStringList(config.Common.DefaultDNSServers)
 	config.Common.DefaultDNSSearches = normalizeStringList(config.Common.DefaultDNSSearches)
 	config.Common.DefaultDNSOptions = normalizeStringList(config.Common.DefaultDNSOptions)
@@ -385,12 +408,12 @@ func normalizeStringList(values []string) []string {
 
 //go:noinline
 func GetConfig() *Config {
-	return cfg
+	return cfg.Load()
 }
 
 //go:noinline
 func GetCommon() *CommonConf {
-	return cfg.Common
+	return GetConfig().Common
 }
 
 // DefaultLivenessProbeEnabled is true unless config turns the envd probe off.
@@ -451,6 +474,7 @@ func defaultHostConf() *HostConf {
 
 //go:noinline
 func GetHostConf() *HostConf {
+	cfg := GetConfig()
 	if cfg == nil || cfg.HostConf == nil {
 		return defaultHostConf()
 	}
@@ -480,8 +504,8 @@ func (l *listener) OnEvent(data interface{}) {
 		fmt.Printf("validate Config:%v fail:%v\n", data, err)
 		return
 	}
-	cfg = conf
-	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(cfg))
+	cfg.Store(conf)
+	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(conf))
 	notify(conf)
 }
 
@@ -518,5 +542,5 @@ type TenantConf struct {
 
 func GetTenantNamespaceFromMap(annos map[string]string) string {
 	_ = annos
-	return cfg.Tenant.DefaultNS
+	return GetConfig().Tenant.DefaultNS
 }

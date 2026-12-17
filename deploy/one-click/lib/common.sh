@@ -469,7 +469,6 @@ ONE_CLICK_TOGGLE_KEYS=(
   CUBE_PROXY_OTEL_SERVICE_NAME
   CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS
   CUBE_PROXY_OTEL_TIMEOUT_MS
-  CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED
   CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT
   "${ONE_CLICK_S3_ADDRESSING_KEYS[@]}"
 )
@@ -842,13 +841,37 @@ configure_sandbox_dns() {
     "${ONE_CLICK_DNS_ARGS[@]}"
 }
 
+# Capture after loading .env but before merging the old runtime. An absent
+# option preserves the installed YAML on upgrade (or package default false).
+snapshot_one_click_global_egress_deny_intent() {
+  ONE_CLICK_GLOBAL_EGRESS_DENY_ARGS=()
+  if [[ -v CUBELET_GLOBAL_EGRESS_DENY_ENABLED ]]; then
+    ONE_CLICK_GLOBAL_EGRESS_DENY_ARGS=("--enabled=${CUBELET_GLOBAL_EGRESS_DENY_ENABLED}")
+  fi
+}
+
+configure_cubelet_global_egress_deny() {
+  local legacy="$1" package="$2" config="Cubelet/dynamicconf/conf.yaml"
+  "${package}/CubeOps/bin/cubeopscli" cluster global-egress configure-deny \
+    --defaults "${package}/${config}" --legacy "${legacy:+${legacy}/${config}}" \
+    "${ONE_CLICK_GLOBAL_EGRESS_DENY_ARGS[@]}"
+}
+
+# Preserve legacy common.operator_allow_out into the staged Cubelet config on
+# upgrade (both control and compute nodes) so sandboxes keep node-local allow_out.
+configure_cubelet_operator_allow_out() {
+  local legacy="$1" package="$2" config="Cubelet/dynamicconf/conf.yaml"
+  "${package}/CubeOps/bin/cubeopscli" cluster global-egress configure-operator-allow-out \
+    --defaults "${package}/${config}" --legacy "${legacy:+${legacy}/${config}}"
+}
+
 # Use the bundled offline YAML reader before replacing the old Cubelet config.
 # A compute-only host has no CubeOps and must never publish node-local rules.
 one_click_initial_allow_out() {
   local role="$1" legacy="$2" package="$3"
   local config="Cubelet/dynamicconf/conf.yaml"
   if [[ "${role}" == compute ]]; then
-    warn "Add this node's legacy CIDRs and DNS to global allow_out manually on the control node."
+    warn "Before enabling global_egress_deny_enabled on this node, ensure its IPv4 DNS and any required CIDRs are allowed in global allow_out on the control node."
     return 0
   fi
   "${package}/CubeOps/bin/cubeopscli" cluster global-egress initial-allow-out \

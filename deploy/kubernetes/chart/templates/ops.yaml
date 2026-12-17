@@ -66,10 +66,6 @@ spec:
               {{- $servers = list "119.29.29.29" }}
             {{- end }}
             {{- $allow := $gep.initialAllowOut | default list }}
-            {{- if .Release.IsUpgrade }}
-              {{- /* Import the previous release's operator CIDRs unchanged, at bootstrap only. */}}
-              {{- $allow = concat $allow (.Values.cubeNode.operatorAllowOut | default list) }}
-            {{- end }}
             {{- /* The values schema validates both address families; global rules are IPv4 only. */}}
             {{- range $ip := $servers }}
               {{- if not (contains ":" $ip) }}
@@ -79,10 +75,8 @@ spec:
             {{- end }}
             {{- $allow = uniq $allow }}
             {{- if gt (len $allow) 512 }}
-              {{- fail "cubeNode.network.globalEgressPolicy.initialAllowOut exceeds 512 entries after merging DNS and legacy grants" }}
+              {{- fail "cubeNode.network.globalEgressPolicy.initialAllowOut exceeds 512 entries after merging DNS grants" }}
             {{- end }}
-            - name: CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED
-              value: {{ $gep.denyEnabled | default false | quote }}
             - name: CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT
               value: {{ $deny | quote }}
             - name: CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT

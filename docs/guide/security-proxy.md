@@ -11,15 +11,20 @@ credential injection. Otherwise, an enabled `global_deny_out` match
 blocks traffic even if the sandbox allows it.
 
 If a service relies on CubeEgress to inject an `Authorization` header, keep it
-outside the global allowlist, including ranges migrated from `operator_allow_out`.
-Setting `deny_enabled=false` does not disable the allowlist.
+outside the global allowlist (node-local `operator_allow_out` stays in
+sandbox-level `allow_out` and preserves L7 precedence; narrow any ranges you add
+to `global_allow_out`).
+Leaving global deny enforcement off on a node (`common.global_egress_deny_enabled: false`) does not disable the allowlist.
 See [platform global egress policy](./network-policy.md#platform-global-egress-policy).
 :::
 
 The examples below assume neither global rule decides the connection and the
-guest can reach its DNS resolver. One-click and Helm automatically grant TCP/UDP
-53 for platform IPv4 resolvers at first bootstrap. Explicit custom IPv4 resolvers
-get sandbox exceptions on TCP/UDP 53, subject to global policy.
+guest can reach its DNS resolver. Cubelet appends every sandbox's effective
+IPv4 resolvers (both platform defaults and explicit custom resolvers) to
+sandbox `allow_out` on TCP/UDP 53; once a node enables global denies, private
+resolvers inside `global_deny_out` still require explicit grants in cluster
+`global_allow_out` (one-click and Helm seed TCP/UDP 53 for platform IPv4
+resolvers at first bootstrap).
 
 The proxy gives you three primary controls, all driven by the same
 rule list attached at sandbox-creation time:

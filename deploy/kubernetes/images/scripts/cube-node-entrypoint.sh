@@ -95,12 +95,12 @@ patch_common_yaml_list() {
       }
       emitted = 1
     }
-    /^common:[[:space:]]*$/ {
+    /^common:[[:space:]]*(#.*)?$/ {
       in_common = 1
       print
       next
     }
-    in_common && /^[^[:space:]][^:]*:/ {
+    in_common && /^[^[:space:]#][^:]*:/ {
       if (!emitted) {
         emit("  ")
       }
@@ -185,9 +185,34 @@ configure_sandbox_dns() {
       log "sandbox DNS follow-node options: ${CUBE_SANDBOX_DNS_OPTIONS:-<empty>}"
     fi
   fi
+  patch_common_yaml_list operator_allow_out "${CUBE_SANDBOX_OPERATOR_ALLOW_OUT:-}"
   patch_common_yaml_list default_dns_servers "${CUBE_SANDBOX_DNS_SERVERS:-}"
   patch_common_yaml_list default_dns_searches "${CUBE_SANDBOX_DNS_SEARCHES:-}"
   patch_common_yaml_list default_dns_options "${CUBE_SANDBOX_DNS_OPTIONS:-}"
+}
+
+configure_global_egress_deny() {
+  local val="${CUBELET_GLOBAL_EGRESS_DENY_ENABLED:-}"
+  case "${val,,}" in
+    "") return 0 ;;
+    true|false) val="${val,,}" ;;
+    *) fail "invalid CUBELET_GLOBAL_EGRESS_DENY_ENABLED: ${val} (expected true or false)" ;;
+  esac
+  local tmp
+  tmp="$(mktemp)"
+  awk -v val="${val}" '
+    function emit() { print (indent ? indent : "  ") "global_egress_deny_enabled: " val; done = 1 }
+    /^[^[:space:]#]/ {
+      if (common && !done) emit()
+      common = /^common:[[:space:]]*(#.*)?$/
+    }
+    common && !indent && match($0, /^ +[^ #]/) { indent = substr($0, 1, RLENGTH - 1) }
+    common && $0 ~ ("^" indent "global_egress_deny_enabled:") { emit(); next }
+    { print }
+    END { if (common && !done) emit(); if (!done) exit 1 }
+  ' "${CUBELET_DYNAMICCONF}" > "${tmp}" || fail "cannot patch common in ${CUBELET_DYNAMICCONF}"
+  cat "${tmp}" > "${CUBELET_DYNAMICCONF}"
+  rm -f "${tmp}"
 }
 
 [[ -x "${CUBELET_BIN}" ]] || fail "missing executable: ${CUBELET_BIN}"
@@ -317,6 +342,7 @@ else
   sed -i -e "/node_status_update_frequency/a\\    cubeops_addr = \"${CUBE_OPS_ADDR_ESC}\"" "${CUBELET_CONFIG}"
 fi
 configure_sandbox_dns
+configure_global_egress_deny
 
 if [[ -z "${CUBE_SANDBOX_ETH_NAME:-}" && "${CUBE_SANDBOX_AUTO_DETECT_ETH}" == "true" ]]; then
   CUBE_SANDBOX_ETH_NAME="$(detect_primary_interface || true)"

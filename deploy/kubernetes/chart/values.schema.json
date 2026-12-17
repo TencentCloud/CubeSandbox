@@ -25,6 +25,10 @@
   "properties": {
     "cubeNode": {
       "properties": {
+        "operatorAllowOut": {
+          "type": ["array", "null"],
+          "items": { "$ref": "#/definitions/ipv4CIDR" }
+        },
         "dns": {
           "properties": {
             "sandbox": {
@@ -40,10 +44,11 @@
         },
         "network": {
           "properties": {
+            "globalEgressDenyEnabled": { "$ref": "#/definitions/booleanFlag" },
             "globalEgressPolicy": {
               "type": ["object", "null"],
+              "additionalProperties": false,
               "properties": {
-                "denyEnabled": { "$ref": "#/definitions/booleanFlag" },
                 "initialDenyOut": {
                   "type": ["array", "null"],
                   "maxItems": 512,

@@ -28,13 +28,12 @@ filtering, audit logging, and credential injection. Otherwise, an enabled
 `global_deny_out` match overrides sandbox allows. Only the remaining traffic
 uses the sandbox policy, where allows take precedence over denies.
 
-Platform DNS normally relies on global TCP/UDP 53 grants. Explicit custom
-IPv4 resolvers automatically get sandbox exceptions for TCP/UDP 53, subject
-to global policy. Adding a domain rule does not grant resolver access.
+Both platform and custom IPv4 resolvers get sandbox exceptions for TCP/UDP 53,
+even without domain rules. An enabled global deny still takes precedence.
 
 ### Mode 1 — No Internet (`network_no_internet.py`)
 
-The sandbox denies outbound traffic by default. Global grants and custom DNS
+The sandbox denies outbound traffic by default. Global grants and sandbox DNS
 exceptions still apply.
 
 ```python
@@ -95,7 +94,7 @@ Two things set this apart from the create-time modes:
 
 - **It is a replacement, not a patch.** A key you leave out is cleared, so
   `sandbox.update_network(network={"allow_internet_access": False})` clears
-  the sandbox allowlist but leaves global grants and custom DNS exceptions intact.
+  the sandbox allowlist but leaves global grants and sandbox DNS exceptions intact.
 - **It reaches connections that are already open.** A connection the new policy
   no longer permits is reset, rather than surviving until the peer closes it.
   This is what makes revocation take effect rather than merely apply to future
@@ -130,7 +129,7 @@ address to verify revocation, and make sure no other rule grants access to it.
 - A running Cube Sandbox deployment
 - Python 3.8+
 - A reachable guest resolver and probe destinations not covered by global
-  policy or custom DNS grants. For `network_dynamic_update.py`, override
+  policy or sandbox DNS grants. For `network_dynamic_update.py`, override
   `GRANTED_IP`, `OTHER_IP`, or `PROBE_PORT` if TCP/53 is already allowed.
 
 ```bash
@@ -228,7 +227,7 @@ device. CubeEgress handles L7 rules for traffic redirected to the proxy.
 | `Template not found` | Wrong template ID | Run `cubemastercli tpl list` |
 | `Connection refused` | CubeAPI not reachable | Check `E2B_API_URL` and port 3000 |
 | `update_network` returns 409 | Sandbox is paused or already gone | Resume it first; a paused sandbox has no live policy to update |
-| A domain does not resolve with `allow_internet_access=False` | A domain rule does not grant access to the DNS server | Check TCP/UDP 53 for the guest's resolver. Platform DNS normally uses global `allow_out`; explicit custom DNS gets sandbox grants subject to global deny rules. |
+| A domain does not resolve with `allow_internet_access=False` | The guest resolver may be unreachable or denied globally | Check TCP/UDP 53 for the guest's resolver. If an enabled global deny matches, add the required global grants. |
 
 ## 8. Directory Structure
 

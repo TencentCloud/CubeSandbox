@@ -394,6 +394,7 @@ if [[ -f "${ENV_FILE}" ]]; then
   esac
 fi
 snapshot_one_click_dns_intent
+snapshot_one_click_global_egress_deny_intent
 
 DEPLOY_ROLE="$(one_click_deploy_role)"
 # Capture the removed switch before the upgrade env merge can overwrite it with
@@ -2482,6 +2483,12 @@ log "sandbox DNS servers: ${CUBE_SANDBOX_DNS_SERVERS:-none}"
 if [[ -n "${legacy_root}" && ${#ONE_CLICK_DNS_ARGS[@]} -gt 0 ]]; then
   warn "Existing global policies are not updated. Verify TCP/UDP 53 grants for both old and new DNS servers and rebuild affected memory snapshot templates."
 fi
+CUBELET_GLOBAL_EGRESS_DENY_ENABLED="$(configure_cubelet_global_egress_deny "${legacy_root}" "${PKG_ROOT}")"
+log "cubelet global egress deny enabled: ${CUBELET_GLOBAL_EGRESS_DENY_ENABLED}"
+CUBELET_OPERATOR_ALLOW_OUT="$(configure_cubelet_operator_allow_out "${legacy_root}" "${PKG_ROOT}")"
+if [[ -n "${CUBELET_OPERATOR_ALLOW_OUT}" ]]; then
+  log "preserved legacy cubelet operator_allow_out: ${CUBELET_OPERATOR_ALLOW_OUT}"
+fi
 CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT="$(one_click_initial_allow_out "${DEPLOY_ROLE}" "${legacy_root}" "${PKG_ROOT}")"
 
 stop_existing_systemd_deployment
@@ -2731,6 +2738,7 @@ elif [[ -n "${ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR" "${ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR%%:*}:3010"
 fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_DNS_SERVERS" "${CUBE_SANDBOX_DNS_SERVERS}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBELET_GLOBAL_EGRESS_DENY_ENABLED" "${CUBELET_GLOBAL_EGRESS_DENY_ENABLED}"
 if [[ -n "${CUBE_SANDBOX_NETWORK_CIDR:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_NETWORK_CIDR" "${CUBE_SANDBOX_NETWORK_CIDR}"
   if [[ -n "${CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK:-}" ]]; then
@@ -2868,7 +2876,6 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_BLOCK_SIZE" "${CUBE_CUBESTOR_
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_COMPRESS" "${CUBE_CUBESTOR_COMPRESS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO" "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"
 if [[ "${DEPLOY_ROLE}" == control ]]; then
-  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED" "${CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED:-false}"
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT" "${CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT:-}"
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT" "${CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT}"
 fi

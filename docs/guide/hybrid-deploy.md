@@ -1063,7 +1063,7 @@ Although `install-compute.sh --mode=upgrade` preserves your configuration, it st
 
 ### 7.1 Common Preparation (Required for All Options)
 
-Complete these five checks before upgrading:
+Complete these six checks before upgrading:
 
 1. **Read the release notes**: Verify whether the target version allows the new control plane to coexist with old compute nodes, and whether any database migration requires draining old control-plane instances first (for example, PostgreSQL `ADD COLUMN` migrations when upgrading from `<= v0.8.0`; see the [Kubernetes Upgrade Guide](./kubernetes/upgrade.md)).
 2. **Back up the database and current config**:
@@ -1079,6 +1079,8 @@ Complete these five checks before upgrading:
    - Import the new `one-click` tarball in the WebUI Component Warehouse so old and new versions of `cube-shim`, `cube-image`, `cube-agent`, and `cube-kernel-scf` coexist without breaking existing templates or snapshots.
 5. **Plan host kernel changes (only if upgrading the host kernel)**:
    - If you also upgrade the host kernel (including PVM host kernels), bind nodes with the same CPU to a shared machine type via `cubeopscli machine-type` beforehand so minor kernel version differences do not block cross-node snapshot restore.
+6. **Plan global egress grants when upgrading from `v0.9.0` or earlier**:
+   - The compute-node upgrade script preserves node-local `common.operator_allow_out` into sandbox-level `allow_out` to prevent upgrade outages, and does not push node-local `common.default_dns_servers` or `common.operator_allow_out` to the control plane. Before enabling per-node global denies, collect and apply the required grants centrally on the control plane; see [Upgrading from v0.9.0 and earlier (global egress impact and production upgrade plan)](./network-policy.md#upgrade-from-v0-9-0).
 
 <a id="option-a-in-cluster-blue-green"></a>
 

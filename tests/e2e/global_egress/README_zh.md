@@ -5,8 +5,8 @@
 ## 测试文件
 
 - `test_framework.py` — 不依赖集群的客户端本地单元测试（直接运行 `pytest` 即可）。
-- `test_policy_api.py` — 三字段 GET/PUT 接口、`deny_enabled` 开关、各 512 条上限、版本冲突（`409`）与节点实际生效条数。
-- `test_cli.py` — `cubeopscli cluster global-egress get|set`、拒绝开关、列表替换与清空、`.spec` 恢复、版本冲突和操作警告。
+- `test_policy_api.py` — 双列表 GET/PUT 接口、各 512 条上限、版本冲突（`409`）与节点实际生效条数。
+- `test_cli.py` — `cubeopscli cluster global-egress get|set`、列表替换与清空、`.spec` 恢复、版本冲突和操作警告。
 - `test_dataplane.py` — 全局放行覆盖两级拒绝及 L7、同一 TCP 连接的保留和重置、UDP/TCP 协议隔离、ICMP 回显、DNS 授权与撤销、域名学习（含 L7）、静态 IP 动态更新超过八个端口、八条端口规则与自定义 DNS 共存。
 - `test_port_limits.py` — 域名及 L7 主机的端口规则八条成功、九条失败。
 
@@ -47,4 +47,4 @@ python3 -m pytest --run-e2e -rs
 - `GLOBAL_EGRESS_DNS_CONTROL_PORT`：该 DNS 服务器上已监听的非 53 TCP 端口。先通过全局放行确认服务可达，再验证自定义 DNS 本身不会授权该端口。
 - `GLOBAL_EGRESS_TEST_ALLOW_ALL=1`：**仅限可销毁的隔离集群**。验证 CLI 警告和全局 `/0` 放行前、生效时、撤销后的实际 IPv4 流量。
 
-> `tests/e2e/sdk_compat` 不会修改全局策略。请先核对集群的 DNS 放行项，并避免全局放行覆盖沙箱拒绝或 L7 测试目标，即使 `deny_enabled=false` 也一样。
+> `tests/e2e/sdk_compat` 不会修改全局策略。请先核对集群的 DNS 放行项，并避免全局放行覆盖沙箱拒绝或 L7 测试目标，即使节点本地 `common.global_egress_deny_enabled` 为 `false` 也一样。`test_dataplane.py` 中的全局黑名单数据面用例要求测试节点开启 `common.global_egress_deny_enabled: true`。

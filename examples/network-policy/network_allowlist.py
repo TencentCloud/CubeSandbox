@@ -10,8 +10,8 @@ Use case:
 
 How it works:
     Global allows and enabled global denies take precedence over network.allow_out
-    and the sandbox default. Explicit custom DNS also gets sandbox TCP/UDP 53
-    exceptions, subject to global policy.
+    and the sandbox default. Both default and custom IPv4 resolvers get
+    sandbox TCP/UDP 53 exceptions, subject to global policy.
 """
 
 import os

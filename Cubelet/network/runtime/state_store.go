@@ -32,8 +32,9 @@ type persistedState struct {
 	ARPNeighbors      []ARPNeighbor      `json:"arpNeighbors"`
 	PortMappings      []PortMapping      `json:"portMappings"`
 	CubeNetworkConfig *CubeNetworkConfig `json:"-"`
-	// ExplicitDNSCIDRs records only container-requested resolvers for policy updates.
-	ExplicitDNSCIDRs []string          `json:"explicitDNSCIDRs,omitempty"`
+	// DNSAllowOutCIDRs records the sandbox's effective IPv4 resolver /32s so
+	// live policy updates keep UDP/TCP 53 access to those resolvers.
+	DNSAllowOutCIDRs []string          `json:"dnsAllowOutCIDRs,omitempty"`
 	PersistMetadata  map[string]string `json:"persistMetadata"`
 }
 
@@ -52,7 +53,7 @@ type persistedStateOnDisk struct {
 	PortMappings        []PortMapping      `json:"portMappings"`
 	CubeNetworkConfig   *CubeNetworkConfig `json:"cubeNetworkConfig,omitempty"`
 	LegacyCubeVSContext *CubeNetworkConfig `json:"cubevsContext,omitempty"`
-	ExplicitDNSCIDRs    []string           `json:"explicitDNSCIDRs,omitempty"`
+	DNSAllowOutCIDRs    []string           `json:"dnsAllowOutCIDRs,omitempty"`
 	PersistMetadata     map[string]string  `json:"persistMetadata"`
 }
 
@@ -72,7 +73,7 @@ func (s *persistedState) MarshalJSON() ([]byte, error) {
 		PortMappings:        s.PortMappings,
 		CubeNetworkConfig:   s.CubeNetworkConfig,
 		LegacyCubeVSContext: s.CubeNetworkConfig,
-		ExplicitDNSCIDRs:    s.ExplicitDNSCIDRs,
+		DNSAllowOutCIDRs:    s.DNSAllowOutCIDRs,
 		PersistMetadata:     s.PersistMetadata,
 	}
 	return json.Marshal(&disk)
@@ -99,9 +100,7 @@ func (s *persistedState) UnmarshalJSON(data []byte) error {
 	} else {
 		s.CubeNetworkConfig = disk.LegacyCubeVSContext
 	}
-	// Legacy dnsAllowOutCIDRs included defaults, even ones never granted.
-	// Replay the saved policy as-is, but don't infer grants for its replacement.
-	s.ExplicitDNSCIDRs = disk.ExplicitDNSCIDRs
+	s.DNSAllowOutCIDRs = disk.DNSAllowOutCIDRs
 	s.PersistMetadata = disk.PersistMetadata
 	return nil
 }

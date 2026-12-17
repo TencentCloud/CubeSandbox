@@ -1064,7 +1064,7 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
 
 ### 7.1 升级前通用准备（所有方案必做）
 
-动手之前，先确认以下 5 件事已完成：
+动手之前，先确认以下 6 件事已完成：
 
 1. **查看 Release Notes**：确认目标版本是否支持「新版控制面 + 旧版计算节点」混跑，以及是否包含需要停写迁移的数据库变更（例如 PostgreSQL 从 `<= v0.8.0` 升级且涉及 `ADD COLUMN`，见 [Kubernetes 升级指南](./kubernetes/upgrade.md)）。
 2. **备份数据库与当前配置**：
@@ -1080,6 +1080,8 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
    - 在 WebUI「组件仓库」导入新版 `one-click` 安装包，使新旧版本的 `cube-shim`、`cube-image`、`cube-agent`、`cube-kernel-scf` 能够共存，避免升级后老模板与老快照失效。
 5. **规划宿主机内核变更（仅涉及升级宿主机内核时需要）**：
    - 如果本次同步升级物理机/虚拟机内核（包括 PVM 宿主内核），先通过 `cubeopscli machine-type` 将同 CPU 的计算节点绑定到同一机型，防止跨机恢复因内核小版本不同被拦截。
+6. **从 `v0.9.0` 及之前版本升级时提前规划全局白名单**：
+   - 计算节点升级脚本会自动保留本机 `common.operator_allow_out` 并入沙箱级 `allow_out`（避免升级断网），但不会把本地 `common.default_dns_servers` 或 `common.operator_allow_out` 自动上报到控制面；开启节点黑名单前请先按[从 v0.9.0 及之前版本升级（全局黑白名单影响与生产升级方案）](./network-policy.md#upgrade-from-v0-9-0)集中汇总并在控制面写入 CubeOps。
 
 <a id="option-a-in-cluster-blue-green"></a>
 
