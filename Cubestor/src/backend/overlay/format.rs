@@ -84,11 +84,26 @@ pub const CUBESTOR_L_F_FOLLOW: u64 = 0x1;
 pub const CUBESTOR_L_F_DELTA: u64 = 0x2;
 /// Local header. Device writes are going to the shared file until space recovers.
 pub const CUBESTOR_L_F_FALLBACK: u64 = 0x4;
+/// Local header. Local file is eligible for level-2 reclaim when its shared
+/// baseline is `FULL` (automatically set on `sync` and overlay `import`, or
+/// explicitly set via `prepare` / `set-local-flags`).
+pub const CUBESTOR_L_F_RECLAIMABLE: u64 = 0x8;
+/// Local header. Volume-level read-only marker: rejects device writes with
+/// `EROFS` while keeping `shared -> local` read copy-up caching enabled
+/// (automatically set on `sync` and overlay `import`, or explicitly set on
+/// `UNSYNCED` volumes via `prepare` / `clone` / `set-local-flags`).
+pub const CUBESTOR_L_F_READONLY: u64 = 0x10;
+/// Local flags that callers may explicitly set or clear through CLI policy
+/// options (`--readonly`, `--reclaimable`, `set-local-flags`, `clear-local-flags`).
+pub const CUBESTOR_USER_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
 
 pub(crate) const CUBESTOR_GLOBAL_FLAG_MASK: u64 =
     CUBESTOR_G_F_FULL | CUBESTOR_G_F_JOURNAL | CUBESTOR_G_F_DATA_VERIFY;
-pub(crate) const CUBESTOR_LOCAL_FLAG_MASK: u64 =
-    CUBESTOR_L_F_FOLLOW | CUBESTOR_L_F_DELTA | CUBESTOR_L_F_FALLBACK;
+pub(crate) const CUBESTOR_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_FOLLOW
+    | CUBESTOR_L_F_DELTA
+    | CUBESTOR_L_F_FALLBACK
+    | CUBESTOR_L_F_RECLAIMABLE
+    | CUBESTOR_L_F_READONLY;
 
 pub const EXTENT_HOLE: u32 = 1 << 0;
 pub const EXTENT_ZERO: u32 = 1 << 1;
@@ -1323,6 +1338,8 @@ pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
         ("follow", CUBESTOR_L_F_FOLLOW),
         ("delta", CUBESTOR_L_F_DELTA),
         ("fallback", CUBESTOR_L_F_FALLBACK),
+        ("reclaimable", CUBESTOR_L_F_RECLAIMABLE),
+        ("readonly", CUBESTOR_L_F_READONLY),
     ];
     let local_incompat_names: &[(&str, u64)] = &[("block-remap", CUBESTOR_L_INCOMPAT_BLOCK_REMAP)];
     let global_flags = named_flags(info.global_flags, global_names);
@@ -2660,7 +2677,11 @@ mod tests {
         let mut info =
             CubestorInfo::with_journal(8192, "vol", "base", CUBESTOR_BLOCK_SIZE, 8192).unwrap();
         info.global_flags = CUBESTOR_G_F_FULL;
-        info.local_flags = CUBESTOR_L_F_FOLLOW | CUBESTOR_L_F_DELTA | CUBESTOR_L_F_FALLBACK;
+        info.local_flags = CUBESTOR_L_F_FOLLOW
+            | CUBESTOR_L_F_DELTA
+            | CUBESTOR_L_F_FALLBACK
+            | CUBESTOR_L_F_RECLAIMABLE
+            | CUBESTOR_L_F_READONLY;
         info.local_header_present = true;
         info.sync_state = CUBESTOR_SYNC_SYNCED;
         info.priority = 7;
@@ -2681,8 +2702,14 @@ mod tests {
                 .as_str()
         };
         assert_eq!(value("global_flags"), "full");
-        assert_eq!(value("local_flags"), "follow delta fallback");
-        assert_eq!(value("flags"), "full follow delta fallback");
+        assert_eq!(
+            value("local_flags"),
+            "follow delta fallback reclaimable readonly"
+        );
+        assert_eq!(
+            value("flags"),
+            "full follow delta fallback reclaimable readonly"
+        );
         assert_eq!(value("local_header"), "present");
         assert_eq!(value("sync_state"), "synced");
         assert_eq!(value("journal_size"), "8192");

@@ -38,8 +38,9 @@ use super::format::{
     CUBESTOR_ID_HASH_LEN, CUBESTOR_LOCAL_FLAG_MASK, CUBESTOR_LOCAL_OFF_ALLOC_LOADED,
     CUBESTOR_LOCAL_OFF_COPYUP_TIME, CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, CUBESTOR_LOCAL_OFF_FLAGS,
     CUBESTOR_LOCAL_OFF_META_WRITE_TIME, CUBESTOR_LOCAL_OFF_SYNC_STATE, CUBESTOR_L_F_DELTA,
-    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED,
-    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_UUID_SIZE, CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
+    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+    CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_UUID_SIZE,
+    CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
 };
 use super::shared::{
     read_volume_header, volume_read, volume_sync, volume_write, SharedStore, SharedVolume,
@@ -864,6 +865,11 @@ pub struct Image {
     pub follow: bool,
     /// Local-only marker for a clone from a synced FULL baseline.
     pub delta: bool,
+    /// Local-only marker indicating level-2 local reclaim eligibility.
+    pub reclaimable: bool,
+    /// Local-only read-only policy marker: rejects device writes while keeping
+    /// shared-cache read copy-ups active.
+    pub readonly: bool,
     /// Local incompatible feature: local physical block numbers and
     /// `alloc_bitmap` are decoupled from the shared layer.
     pub block_remap: bool,
@@ -1922,6 +1928,11 @@ impl Image {
     }
 
     fn stamp_device_write(&mut self) {
+        if self.reclaimable {
+            self.reclaimable = false;
+            self.flags_dirty = true;
+            let _ = self.mirror_local_flags();
+        }
         let now = unix_time();
         if now == 0 {
             return;
@@ -2043,6 +2054,7 @@ impl Image {
     /// backend image has no shared layer to publish.
     fn device_writes_closed(&self) -> bool {
         self.verify_fenced.load(Ordering::Acquire)
+            || self.readonly
             || (self.has_shared() && self.live_sync_state() != CUBESTOR_SYNC_UNSYNCED)
     }
 
@@ -2050,18 +2062,32 @@ impl Image {
         if self.verify_fenced.load(Ordering::Acquire) {
             return Error::eio(format!("{}: volume is verify-fenced", self.name));
         }
-        if self.live_sync_state() == CUBESTOR_SYNC_SYNCED {
-            Error::erofs(format!(
-                "{}: synced volume does not accept device writes",
-                self.name
-            ))
-        } else {
-            Error::erofs(format!(
-                "{}: sync state {} does not accept device writes",
-                self.name,
-                self.live_sync_state()
-            ))
+        if self.has_shared() {
+            let state = self.live_sync_state();
+            if state == CUBESTOR_SYNC_SYNCED {
+                return Error::erofs(format!(
+                    "{}: synced volume does not accept device writes",
+                    self.name
+                ));
+            }
+            if state != CUBESTOR_SYNC_UNSYNCED {
+                return Error::erofs(format!(
+                    "{}: sync state {} does not accept device writes",
+                    self.name, state
+                ));
+            }
         }
+        if self.readonly {
+            return Error::erofs(format!(
+                "{}: readonly volume does not accept device writes",
+                self.name
+            ));
+        }
+        Error::erofs(format!(
+            "{}: sync state {} does not accept device writes",
+            self.name,
+            self.live_sync_state()
+        ))
     }
 
     fn mirror_alloc_blk(&mut self, chunk: usize, blk: u32) -> Result<()> {
@@ -2374,12 +2400,12 @@ impl Image {
 
     fn mirror_local_flags(&mut self) -> Result<()> {
         let off = self.local_header_begin as usize + CUBESTOR_LOCAL_OFF_FLAGS;
-        let mut flags = self
+        let prev_flags = self
             .meta
             .as_ref()
             .and_then(|meta| meta.load_u64(off))
             .unwrap_or(0);
-        flags &= !CUBESTOR_LOCAL_FLAG_MASK;
+        let mut flags = prev_flags & !CUBESTOR_LOCAL_FLAG_MASK;
         if self.follow {
             flags |= CUBESTOR_L_F_FOLLOW;
         }
@@ -2388,6 +2414,18 @@ impl Image {
         }
         if self.shared_fallback {
             flags |= CUBESTOR_L_F_FALLBACK;
+        }
+        if self.reclaimable
+            || (self.live_sync_state() == CUBESTOR_SYNC_SYNCED
+                && (prev_flags & CUBESTOR_L_F_RECLAIMABLE) != 0)
+        {
+            flags |= CUBESTOR_L_F_RECLAIMABLE;
+        }
+        if self.readonly
+            || (self.live_sync_state() == CUBESTOR_SYNC_SYNCED
+                && (prev_flags & CUBESTOR_L_F_READONLY) != 0)
+        {
+            flags |= CUBESTOR_L_F_READONLY;
         }
         self.mirror_u64(off as u64, flags)
     }
@@ -2490,7 +2528,9 @@ impl Image {
         self.reclaim_unused_prealloc();
         self.full = false;
         self.mirror_global_flags()?;
+        self.reclaimable = false;
         self.shared_fallback = true;
+        self.flags_dirty = true;
         self.mirror_local_flags()?;
         if !self.block_remap && self.alloc_loaded > 0 {
             self.publish_alloc_prefix()?;
@@ -2520,6 +2560,7 @@ impl Image {
             return Ok(());
         }
         self.shared_fallback = false;
+        self.flags_dirty = true;
         self.mirror_local_flags()?;
         self.shared_alloc = None;
         if !self.block_remap {
@@ -4324,6 +4365,8 @@ impl CubestorState {
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
             follow: (linfo.local_flags & CUBESTOR_L_F_FOLLOW) != 0,
             delta: (linfo.local_flags & CUBESTOR_L_F_DELTA) != 0,
+            reclaimable: (linfo.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0,
+            readonly: (linfo.local_flags & CUBESTOR_L_F_READONLY) != 0,
             block_remap: false,
             flags_dirty: false,
             shared_fallback: false,
@@ -4556,6 +4599,8 @@ impl CubestorState {
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
             follow: (linfo.local_flags & CUBESTOR_L_F_FOLLOW) != 0,
             delta: (linfo.local_flags & CUBESTOR_L_F_DELTA) != 0,
+            reclaimable: (linfo.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0,
+            readonly: (linfo.local_flags & CUBESTOR_L_F_READONLY) != 0,
             block_remap: linfo.block_remap(),
             flags_dirty: false,
             shared_fallback: (linfo.local_flags & CUBESTOR_L_F_FALLBACK) != 0,
@@ -6280,11 +6325,12 @@ impl Session for ExportSession {
     }
 
     fn info(&self) -> SessionInfo {
-        let writable = self.writable;
+        let inner = read_unpoison(&self.img.inner);
+        let writable = self.writable && !inner.device_writes_closed();
         SessionInfo {
             virtual_size: self.virtual_size,
             min_block: 512,
-            preferred_block: read_unpoison(&self.img.inner).block_size,
+            preferred_block: inner.block_size,
             max_block: u32::MAX,
             writable,
             can_flush: writable,

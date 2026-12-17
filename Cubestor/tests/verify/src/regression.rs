@@ -574,6 +574,9 @@ fn case_overlay_lifecycle(ctx: &TestContext) -> Result<String, String> {
 
     // Lazy local creation + pre-flush vs post-flush disk map state
     let mut c = NbdClient::connect(&sbx.sock, "base", true)?;
+    if (c.eflags & NBD_FLAG_READ_ONLY) != 0 {
+        return Err("new overlay unexpectedly advertised READ_ONLY before sync".into());
+    }
     c.pwrite(0, &[0x41u8; 4096], 0)?;
     c.pwrite(4096, &[0x55u8; 4096], 0)?;
 
@@ -678,8 +681,8 @@ fn case_overlay_lifecycle(ctx: &TestContext) -> Result<String, String> {
 
     {
         let mut cro = NbdClient::connect(&sbx.sock, "base", true)?;
-        if (cro.eflags & NBD_FLAG_READ_ONLY) != 0 {
-            return Err("reopened export was read-only".into());
+        if (cro.eflags & NBD_FLAG_READ_ONLY) == 0 {
+            return Err("reopened synced export did not advertise READ_ONLY".into());
         }
         if cro.pwrite(8192, &[1, 2, 3, 4], 0)? != NBD_EPERM {
             return Err("reopened synced export did not reject a write".into());

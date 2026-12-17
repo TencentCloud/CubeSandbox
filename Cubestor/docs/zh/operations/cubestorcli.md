@@ -125,11 +125,14 @@ cubestorcli -c "$cfg" info --name remote-child
 | --- | --- |
 | `SRC DST`（overlay 也支持 `--src` / `--dst`） | 源和目标名字 |
 | `--follow true\|false` | 未改写的页是否读不可变父卷（默认 `false`） |
+| `--readonly` | 将克隆出的本地镜像设为只读，不会将其标记为可回收 |
 | `--priority` / `--type` | 与 create 相同，默认 priority 0 |
 | `--local-cache-policy` / `--local-cache-writebehind-threshold` | 分别覆盖[子卷模板](#按卷设置本地缓存)的对应字段，并按新值初始化本地副本（如有） |
 | `--dir` `--local-dir` `--shared-dir` | 覆盖配置目录 |
 
 源和目标不能同名。目标已存在则失败。local 和 shared 不能是同一目录。
+
+子卷可能包含从父卷复制的未发布写入，因此 `clone` 不接受 `--reclaimable`。在 overlay 后端，对子卷执行 `sync` 成功后会自动设置 `RECLAIMABLE` 和 `READONLY`。
 
 ### resize
 
@@ -178,15 +181,26 @@ overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映�
 
 给已经映射的数据块置上“来自共享”。之后的读仍读本地文件，但下一次发布会跳过这些块。`--name` 可以重复。
 
+### set-local-flags / clear-local-flags
+
+`cubestorcli set-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+`cubestorcli clear-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+
+在离线本地镜像头上设置或清除用户策略类 local flags（`--readonly`、`--reclaimable`），至少需显式指定一个标记位；系统内部位（`follow`、`delta`、`fallback`）不可手动修改。可写卷不允许携带 `RECLAIMABLE`：设置 `--reclaimable` 要求目标卷同时具备 `READONLY`（仅 overlay 支持），清除 `--readonly` 时若卷上仍有 `RECLAIMABLE` 需一并传 `--reclaimable`。`--name` 可配合 `--local-dir`（或 `--dir`）重复指定。
+
+设置 `--reclaimable` 时，必须通过 `--local-dir DIR --name NAME`、overlay 配置或 `overlay` 命令前缀明确指定后端。单独使用 `--file` 或 `--dir` 无法确认后端。例如：`cubestorcli overlay set-local-flags --file /path/to/local/vol --readonly --reclaimable`。
+
+清除两个标记**不会撤销发布**。对于 `SYNCED` 的 overlay 卷，设备写入仍返回 `EROFS`；满足其他安全条件时，级别 2 回收仍可选中该卷（`reason=synced`）。离线 `resize` 单独检查 `READONLY`，清除此标记后即解除这项扩容限制。
+
 ### prepare
 
-`cubestorcli prepare --name NAME [--local-block-remap[=BOOL]] [--local-cache-policy POLICY] [--local-cache-writebehind-threshold 0|SIZE]`
+`cubestorcli prepare --name NAME [--readonly] [--reclaimable] [--local-block-remap[=BOOL]] [--local-cache-policy POLICY] [--local-cache-writebehind-threshold 0|SIZE]`
 
-`overlay prepare` 新建本地层时，逐项从共享基线模板复制省略的[缓存设置](#按卷设置本地缓存)。显式参数只影响本地头：即使模板值非零，传入 `inherit` 或 `0` 也会让对应字段采用守护进程默认值。
+`overlay prepare` 新建本地层时，逐项从共享基线模板复制省略的[缓存设置](#按卷设置本地缓存)。显式参数只影响本地头：即使模板值非零，传入 `inherit` 或 `0` 也会让对应字段采用守护进程默认值。`prepare` 会在新建本地层时写入指定的策略标记，`--reclaimable` 须配合 `--readonly`。
 
-已有有效本地层时，省略缓存参数，或显式传入的每个值都与**本地头中保存的值**一致，`prepare` 即成功。任一字段不符就报错，包括对非零字段显式传入 `inherit` 或 `0`。错误信息列出请求值和已存值（阈值以字节为单位）。无论成功与否，都不会修改已有本地头。
+已有有效本地层时，`prepare` 要求显式指定的标记已置位，且显式传入的缓存值与**本地头中保存的值**一致。省略的选项不参与校验。例如，两个标记都已置位时，仅传 `--readonly` 可以成功；若只有 `READONLY`，传 `--readonly --reclaimable` 会报冲突。对非零缓存字段显式传入 `inherit` 或 `0` 也会报冲突。无论成功与否，都不会修改已有本地头。请用 `set-local-flags` / `clear-local-flags` 离线修改标记。
 
-在 `local` 后端，`prepare` 不创建或修改卷。为兼容已有脚本，它接受并忽略 `--local-block-remap[=BOOL]`，但不接受缓存参数。
+在 `local` 后端，`prepare` 不创建或修改卷。为兼容已有脚本，它接受并忽略 `--local-block-remap[=BOOL]`，但拒绝缓存参数、`--readonly` 和 `--reclaimable`。
 
 已发布的镜像必须能完整读出本地头。读到完整的全零页表示没有本地头，可以重新创建本地层；读取失败或本地头被截断时，`prepare`（包括 `attach` 触发的准备步骤）报错并保留原文件。
 
@@ -218,6 +232,8 @@ overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 
 `cubestorcli check [--fix] {--name NAME | --file FILE}`
 
 检查元数据。退出码 0 表示干净或已经修完，1 表示有报告，2 表示无法修复。`--fix` 拒绝仍被映射或锁住的卷。通常按字段修补；若因分配页计数损坏等原因需要重建本地头，且头部布局可信，则保留原始缓存策略和阈值。无法完整读取本地头时拒绝重建。
+
+`check --file FILE` 和 `check --dir DIR --name NAME` 无法仅凭镜像头区分 overlay 本地层与 local 后端镜像。除非使用 `local check` 或明确配置 local 后端，否则保留 `READONLY | RECLAIMABLE` 组合。任何后端上，缺少 `READONLY` 的 `RECLAIMABLE` 都是非法标记，`--fix` 会清除 `RECLAIMABLE`。
 
 ### list volume
 

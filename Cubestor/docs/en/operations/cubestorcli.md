@@ -125,11 +125,14 @@ Both policies are `writebehind`. The global threshold is `2097152` bytes and the
 | --- | --- |
 | `SRC DST` (`--src` / `--dst` on overlay) | Source and destination volume names |
 | `--follow true\|false` | Whether unchanged pages may read from the immutable local parent (default `false`) |
+| `--readonly` | Make the cloned local image read-only. This does not make it reclaimable. |
 | `--priority` / `--type` | Same as `create`; default priority 0 |
 | `--local-cache-policy` / `--local-cache-writebehind-threshold` | Replace the corresponding [child template field](#per-volume-cache-settings) and initialize it in any local copy |
 | `--dir` / `--shared-dir` / `--local-dir` | Override configured directories |
 
 Source and destination names must differ. Existing targets fail. Local and shared directories cannot be the same directory.
+
+`clone` rejects `--reclaimable` because the child may contain unpublished writes copied from its parent. On overlay, a successful `sync` of the child sets `RECLAIMABLE` and `READONLY`.
 
 ### resize
 
@@ -178,15 +181,26 @@ Reclaim removes local overrides but leaves the shared template intact. The next 
 
 Marks already-mapped local data blocks with `FROM_SHARED`. Reads still come from the local file, while the next `sync` skips those blocks. `--name` may be repeated.
 
+### set-local-flags / clear-local-flags
+
+`cubestorcli set-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+`cubestorcli clear-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+
+Sets or clears user-controllable local header policy flags (`--readonly`, `--reclaimable`) on an offline local image. At least one flag must be specified explicitly; internal consistency flags (`follow`, `delta`, `fallback`) cannot be modified manually. Writable volumes cannot carry `RECLAIMABLE`: setting `--reclaimable` requires `READONLY` (overlay only), and clearing `--readonly` while `RECLAIMABLE` is set requires also passing `--reclaimable`. `--name` may be repeated with `--local-dir` (or `--dir`).
+
+To set `--reclaimable`, identify the overlay backend with `--local-dir DIR --name NAME`, an overlay config, or the `overlay` prefix. A bare `--file` or `--dir` cannot identify the backend. For example: `cubestorcli overlay set-local-flags --file /path/to/local/vol --readonly --reclaimable`.
+
+Clearing both flags does **not** undo publication. On a `SYNCED` overlay, device writes still fail with `EROFS`, and level-2 reclaim can still select the image (`reason=synced`) if the other safety checks pass. Offline `resize` checks `READONLY` independently, so clearing it removes that restriction.
+
 ### prepare
 
-`cubestorcli prepare --name NAME [--local-block-remap[=BOOL]] [--local-cache-policy POLICY] [--local-cache-writebehind-threshold 0|SIZE]`
+`cubestorcli prepare --name NAME [--readonly] [--reclaimable] [--local-block-remap[=BOOL]] [--local-cache-policy POLICY] [--local-cache-writebehind-threshold 0|SIZE]`
 
-When creating a local layer, `overlay prepare` copies each omitted [cache setting](#per-volume-cache-settings) from the shared template. Explicit options affect only the Local Header: `inherit` or `0` selects the daemon default for that field even if the template is nonzero.
+When creating a local layer, `overlay prepare` copies each omitted [cache setting](#per-volume-cache-settings) from the shared template. Explicit options affect only the Local Header: `inherit` or `0` selects the daemon default for that field even if the template is nonzero. `prepare` sets the requested policy flags on new local images. `--reclaimable` requires `--readonly`.
 
-If a valid local layer already exists, `prepare` succeeds when the options are omitted or each supplied value matches its **stored local** field. Any conflict fails, including an explicit `inherit` or `0` against a nonzero field. The error shows the requested and stored values (thresholds in bytes). Neither outcome changes the existing header.
+If a valid local layer already exists, `prepare` requires each requested flag to be set and each explicit cache value to match its **stored local** field. Omitted options impose no requirements. For example, `--readonly` accepts a layer with both flags, but `--readonly --reclaimable` fails on a layer with only `READONLY`. An explicit `inherit` or `0` conflicts with a nonzero stored field. Neither success nor failure changes the existing header. Use `set-local-flags` / `clear-local-flags` to change flags offline.
 
-On `local`, `prepare` does nothing. It accepts and ignores `--local-block-remap[=BOOL]` for compatibility but rejects cache options.
+On `local`, `prepare` does nothing. It accepts and ignores `--local-block-remap[=BOOL]` for compatibility but rejects cache options, `--readonly` and `--reclaimable`.
 
 For a published image, a fully read, all-zero page means the local header is absent and the local layer can be recreated. On a read error or truncated local header, `prepare` (including preparation triggered by `attach`) fails and leaves the file in place.
 
@@ -218,6 +232,8 @@ Compares logical contents. Exit code `0` means identical, `1` means different. P
 `cubestorcli check [--fix] {--name NAME | --file FILE}`
 
 Verifies volume metadata. Exit codes: `0` = clean (or repaired), `1` = issues reported, `2` = unrepairable. `--fix` refuses mapped or locked volumes. It normally patches individual fields. When rebuilding a local header, for example after a corrupt allocation page count, it preserves the raw cache policy and threshold if the header layout is trustworthy. It refuses to rebuild a local header that cannot be read in full.
+
+`check --file FILE` and `check --dir DIR --name NAME` cannot distinguish an overlay local layer from a local-backend image by the header alone. They preserve `READONLY | RECLAIMABLE` unless `local check` or a local backend config identifies the file as local-only. `RECLAIMABLE` without `READONLY` is always invalid; `--fix` clears `RECLAIMABLE`.
 
 ### list volume
 

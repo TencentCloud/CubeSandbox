@@ -45,11 +45,11 @@ use cubestor::backend::overlay::format::{
     valid_export_name as valid_name, volume_image_len, CacheTemplate,
     CubestorInfo as CubestorHeader, CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED,
     CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN,
-    CUBESTOR_L_F_DELTA, CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW,
-    CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC, CUBESTOR_MAX_BLOCK_SIZE,
-    CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY, CUBESTOR_OFF_LAST_SYNC_TIME,
-    CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
-    CUBESTOR_ZERO,
+    CUBESTOR_L_F_DELTA, CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY,
+    CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
+    CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY,
+    CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED,
+    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO,
 };
 use cubestor::backend::overlay::shared::{
     read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
@@ -1361,6 +1361,9 @@ fn resize_overlay_image(
         return Err(format!("{name} is in use"));
     }
     let local_info = read_header(local_fd.as_raw_fd()).map_err(|e| e.message)?;
+    if (local_info.local_flags & CUBESTOR_L_F_READONLY) != 0 {
+        return Err(format!("{name}: readonly volume cannot be resized"));
+    }
     let next = local_info.grown_to(new_size).map_err(|e| e.message)?;
     let shared_volume: Box<dyn SharedVolume> = match shared {
         SharedEnd::Directory(dir) => {
@@ -1469,6 +1472,21 @@ fn resize_overlay_image(
     );
     pwrite_full(local_fd.as_raw_fd(), &raw, 0)
         .map_err(|e| format!("write local header {name}: {e}"))?;
+    if local_info.local_header_present && (local_info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0 {
+        let mut updated = local_info;
+        updated.local_flags &= !CUBESTOR_L_F_RECLAIMABLE;
+        updated.last_meta_write_time = unix_time();
+        let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
+        pread_full(
+            local_fd.as_raw_fd(),
+            &mut local_raw,
+            updated.local_header_begin,
+        )
+        .map_err(|e| format!("read local flags header {name}: {e}"))?;
+        local_header_update(&mut local_raw, &updated);
+        pwrite_full(local_fd.as_raw_fd(), &local_raw, updated.local_header_begin)
+            .map_err(|e| format!("write local flags header {name}: {e}"))?;
+    }
     fdatasync_fd(local_fd.as_raw_fd()).map_err(|e| format!("sync local {name}: {e}"))?;
     Ok(())
 }
@@ -2324,7 +2342,9 @@ fn cmd_import(args: &[String], overlay: bool) {
         }
     };
     if let Some(local) = local_dir {
-        let _local_guard = match write_imported_image(local, name, &info, &source, true) {
+        let mut local_info = info.clone();
+        local_info.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
+        let _local_guard = match write_imported_image(local, name, &local_info, &source, true) {
             Ok(result) => result.1,
             Err(e) => {
                 drop(_shared_guard);
@@ -2435,6 +2455,7 @@ struct CloneSide {
     /// Only the cloned local image uses this. An unsynced source stays
     /// non-delta so its next sync republishes the whole local image.
     delta: bool,
+    extra_local_flags: u64,
     dst_fd: Option<OwnedFd>,
 }
 
@@ -2459,6 +2480,7 @@ impl CloneSide {
         is_local: bool,
         follow: bool,
         delta: bool,
+        extra_local_flags: u64,
         cleanup_other: Option<&mut CloneSide>,
     ) -> Self {
         let fail_with = |cleanup: Option<&mut CloneSide>, msg: String| -> ! {
@@ -2513,6 +2535,7 @@ impl CloneSide {
             is_local,
             follow,
             delta,
+            extra_local_flags,
             dst_fd: Some(dst_fd),
         }
     }
@@ -2579,6 +2602,7 @@ impl CloneSide {
         if self.delta {
             local_flags |= CUBESTOR_L_F_DELTA;
         }
+        local_flags |= self.extra_local_flags;
         info.local_flags = local_flags;
         info.local_header_present = true;
         let cloned_at = unix_time();
@@ -2639,6 +2663,7 @@ fn clone_through_store(
     priority: u32,
     follow: bool,
     cache: LocalCacheOptions,
+    extra_local_flags: u64,
 ) {
     if shared_same_as_local(
         local_dir,
@@ -2660,6 +2685,9 @@ fn clone_through_store(
         Err(error) => die_io(format!("stat {local_src}"), error),
     };
     if !local_src_exists {
+        if extra_local_flags != 0 {
+            die("cannot set local flags on shared-only clone without local source");
+        }
         let template = clone_template(cache, &src_info);
         let patch = (template != src_info.cache_template()).then_some(template);
         let local_dst = path_join_str(local_dir, dst_name);
@@ -2707,6 +2735,7 @@ fn clone_through_store(
         true,
         follow,
         delta,
+        extra_local_flags,
         None,
     );
     let (lres, sres) = thread::scope(|s| {
@@ -2741,6 +2770,7 @@ fn cmd_clone(args: &[String]) {
     let mut type_arg: Option<&str> = None;
     let mut follow = false;
     let mut cache = LocalCacheOptions::default();
+    let mut extra_local_flags: u64 = 0;
 
     let mut i = 0;
     while i < args.len() {
@@ -2752,6 +2782,7 @@ fn cmd_clone(args: &[String]) {
             "--priority" => priority_arg = Some(parse_priority(need(args, &mut i))),
             "--type" => type_arg = Some(need(args, &mut i)),
             "--follow" => follow = parse_follow(need(args, &mut i)),
+            "--readonly" => extra_local_flags |= CUBESTOR_L_F_READONLY,
             _ if parse_cache_option(args, &mut i, &mut cache) => {}
             s if !s.starts_with('-') => {
                 if src_name.is_none() {
@@ -2784,7 +2815,15 @@ fn cmd_clone(args: &[String]) {
     }
     if let SharedEnd::Store(store, label) = &shared {
         clone_through_store(
-            local_dir, store, label, src_name, dst_name, priority, follow, cache,
+            local_dir,
+            store,
+            label,
+            src_name,
+            dst_name,
+            priority,
+            follow,
+            cache,
+            extra_local_flags,
         );
         return;
     }
@@ -2824,6 +2863,9 @@ fn cmd_clone(args: &[String]) {
     // it yet. In that case clone the shared baseline and let prepare/attach
     // create the destination local file on the node that will run it.
     let Some(parent_fd) = parent_fd else {
+        if extra_local_flags != 0 {
+            die("cannot set local flags on shared-only clone without local source");
+        }
         let template = clone_template(cache, &src_info);
         let patch = (template != src_info.cache_template()).then_some(template);
         let local_dst = path_join_str(local_dir, dst_name);
@@ -2847,6 +2889,7 @@ fn cmd_clone(args: &[String]) {
             false,
             follow,
             false,
+            0,
             None,
         );
         if let Err(e) = shared.copy_in_place(patch) {
@@ -2886,8 +2929,21 @@ fn cmd_clone(args: &[String]) {
         && (src_info.global_flags & CUBESTOR_G_F_FULL) != 0;
 
     let mut local = CloneSide::prepare(
-        local_dir, src_name, dst_name, parent_fd, local_size, dst_name, &base_name, uuid,
-        base_uuid, priority, true, follow, delta, None,
+        local_dir,
+        src_name,
+        dst_name,
+        parent_fd,
+        local_size,
+        dst_name,
+        &base_name,
+        uuid,
+        base_uuid,
+        priority,
+        true,
+        follow,
+        delta,
+        extra_local_flags,
+        None,
     );
     let shared = CloneSide::prepare(
         shared_dir,
@@ -2903,6 +2959,7 @@ fn cmd_clone(args: &[String]) {
         false,
         follow,
         false,
+        0,
         Some(&mut local),
     );
 
@@ -4191,6 +4248,7 @@ fn sync_images(
     let mut synced_local = local_info.clone();
     synced_local.sync_state = CUBESTOR_SYNC_SYNCED;
     synced_local.local_flags &= !CUBESTOR_L_F_FALLBACK;
+    synced_local.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
     synced_local.last_meta_write_time = published_at;
     let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
     if let Err(e) = pread_full(
@@ -4683,6 +4741,177 @@ fn cmd_mark_shared(args: &[String], family: DirFamily) {
     for name in names {
         let path = path_join_str(&dir, name);
         mark_shared_one(&path);
+    }
+}
+
+// ============================================================================
+// set-local-flags / clear-local-flags
+// ============================================================================
+
+fn format_local_flags(flags: u64) -> String {
+    let mut names = Vec::new();
+    for (name, bit) in [
+        ("follow", CUBESTOR_L_F_FOLLOW),
+        ("delta", CUBESTOR_L_F_DELTA),
+        ("fallback", CUBESTOR_L_F_FALLBACK),
+        ("reclaimable", CUBESTOR_L_F_RECLAIMABLE),
+        ("readonly", CUBESTOR_L_F_READONLY),
+    ] {
+        if (flags & bit) != 0 {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        "0".to_string()
+    } else {
+        names.join(" ")
+    }
+}
+
+fn set_local_flags_one(path: &str, mask: u64, clear: bool) {
+    let p = Path::new(path);
+    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+        let dirs: Vec<&str> = p.parent().and_then(|d| d.to_str()).into_iter().collect();
+        if export_name_mapped(name, &dirs) {
+            die(format!("{name} is mapped to a device"));
+        }
+    }
+    let fd = open_path(p, libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+    let st = fstat_fd(fd.as_raw_fd()).unwrap_or_else(|e| die_io(format!("fstat {path}"), e));
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        die(format!("{path} is not a regular file"));
+    }
+    lock_nb_or_die(fd.as_raw_fd(), path);
+
+    let mut info = load_info(fd.as_raw_fd(), path);
+    if !info.local_header_present {
+        die(format!("{path} has no local header"));
+    }
+    let old_flags = info.local_flags;
+    let new_flags = if clear {
+        old_flags & !mask
+    } else {
+        old_flags | mask
+    };
+    if (new_flags & CUBESTOR_L_F_RECLAIMABLE) != 0 && (new_flags & CUBESTOR_L_F_READONLY) == 0 {
+        if clear {
+            die(format!(
+                "{path}: cannot clear --readonly while RECLAIMABLE is set; pass --reclaimable as well"
+            ));
+        } else {
+            die(format!(
+                "{path}: --reclaimable requires READONLY; pass --readonly as well"
+            ));
+        }
+    }
+    if new_flags == old_flags {
+        say!(
+            "unchanged {path} local_flags {}",
+            format_local_flags(new_flags)
+        );
+        return;
+    }
+
+    info.local_flags = new_flags;
+    info.last_meta_write_time = unix_time();
+    let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+    if let Err(e) = pread_full(fd.as_raw_fd(), &mut local, info.local_header_begin) {
+        die_io(format!("read local header {path}"), e);
+    }
+    local_header_update(&mut local, &info);
+    if let Err(e) = pwrite_full(fd.as_raw_fd(), &local, info.local_header_begin) {
+        die_io(format!("write local header {path}"), e);
+    }
+    fsync_fd_timed(fd.as_raw_fd(), path);
+    say!(
+        "updated {path} local_flags {}",
+        format_local_flags(new_flags)
+    );
+}
+
+fn cmd_update_local_flags(args: &[String], backend: Option<&str>, clear: bool) {
+    let cmd = if clear {
+        "clear-local-flags"
+    } else {
+        "set-local-flags"
+    };
+    let mut file: Option<&str> = None;
+    let mut dir: Option<&str> = None;
+    let mut overlay_dir = false;
+    let mut names: Vec<&str> = Vec::new();
+    let mut mask: u64 = 0;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" => file = Some(need(args, &mut i)),
+            flag @ ("--local-dir" | "--dir") => {
+                overlay_dir = flag == "--local-dir";
+                dir = Some(need(args, &mut i));
+            }
+            "--name" => names.push(need(args, &mut i)),
+            "--readonly" => mask |= CUBESTOR_L_F_READONLY,
+            "--reclaimable" => mask |= CUBESTOR_L_F_RECLAIMABLE,
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    if mask == 0 {
+        die(format!(
+            "{cmd} needs at least one flag (--readonly or --reclaimable)"
+        ));
+    }
+    if !clear && (mask & CUBESTOR_L_F_RECLAIMABLE) != 0 {
+        if backend == Some("local") {
+            die("reclaimable is only supported by the overlay backend");
+        }
+        if backend != Some("overlay") && !overlay_dir {
+            die("set-local-flags: --reclaimable requires an explicit overlay backend; use 'overlay set-local-flags', an overlay config, or --local-dir with --name");
+        }
+    }
+
+    if let Some(file) = file {
+        if dir.is_some() || !names.is_empty() {
+            die(format!(
+                "{cmd} takes either --file or --local-dir/--dir with --name"
+            ));
+        }
+        if file.is_empty() {
+            die(format!(
+                "{cmd} needs --file or --local-dir/--dir with --name"
+            ));
+        }
+        set_local_flags_one(file, mask, clear);
+        return;
+    }
+
+    if names.is_empty() {
+        die(format!(
+            "{cmd} needs --file or --local-dir/--dir with --name"
+        ));
+    }
+    for &name in &names {
+        check_valid_name(name);
+    }
+    let dir = match dir {
+        Some(dir) => dir.to_string(),
+        None => {
+            let fallback = match backend {
+                Some("local") => default_local_backend_dir(),
+                _ => default_local(),
+            };
+            match fallback {
+                Some(dir) => dir.to_string(),
+                None => die(format!(
+                    "{cmd} needs --file or --local-dir/--dir with --name"
+                )),
+            }
+        }
+    };
+    for name in names {
+        let path = path_join_str(&dir, name);
+        set_local_flags_one(&path, mask, clear);
     }
 }
 
@@ -5485,7 +5714,7 @@ fn check_overlay_store(local_dir: &str, store: &dyn SharedStore, name: &str, fix
     process::exit(0);
 }
 
-fn cmd_check(args: &[String]) {
+fn cmd_check(args: &[String], backend: Option<&str>) {
     let mut fix = false;
     let mut file: Option<&str> = None;
     let mut dir: Option<&str> = None;
@@ -5525,11 +5754,12 @@ fn cmd_check(args: &[String]) {
             shared: PathBuf,
         },
     }
+    let image = |path: &str| Selected::Image {
+        path: PathBuf::from(path),
+        role: detect_image_role(path, backend == Some("local")),
+    };
     let selected = if let Some(file) = file {
-        Selected::Image {
-            path: PathBuf::from(file),
-            role: detect_image_role(file),
-        }
+        image(file)
     } else if local_dir.is_some() || shared_dir.is_some() {
         let local_dir = pick(local_dir, default_local());
         let Some(local_dir) = local_dir else {
@@ -5552,22 +5782,14 @@ fn cmd_check(args: &[String]) {
         let Some(name) = name else {
             die("check needs --name");
         };
-        let path = path_join_str(dir, name);
-        Selected::Image {
-            path: PathBuf::from(&path),
-            role: detect_image_role(&path),
-        }
+        image(&path_join_str(dir, name))
     } else if let Some(name) = name {
-        match configured_backend() {
+        match backend {
             Some("local") => {
                 let Some(dir) = default_local_backend_dir() else {
                     die("check needs --dir and --name");
                 };
-                let path = path_join_str(dir, name);
-                Selected::Image {
-                    path: PathBuf::from(&path),
-                    role: detect_image_role(&path),
-                }
+                image(&path_join_str(dir, name))
             }
             _ => {
                 let Some(local_dir) = default_local() else {
@@ -5627,24 +5849,30 @@ fn cmd_check(args: &[String]) {
     }
 }
 
-fn detect_image_role(path: &str) -> cubestor::check::Role {
+fn detect_image_role(path: &str, local_backend: bool) -> cubestor::check::Role {
+    use cubestor::check::Role;
+    let file_role = if local_backend {
+        Role::File
+    } else {
+        Role::Standalone
+    };
     let Ok(fd) = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0) else {
-        return cubestor::check::Role::File;
+        return file_role;
     };
     let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
     if pread_full(fd.as_raw_fd(), &mut raw, 0).is_err() {
-        return cubestor::check::Role::File;
+        return file_role;
     }
     let Ok(info) = header_load(&raw) else {
-        return cubestor::check::Role::File;
+        return file_role;
     };
     let mut local = [0u8; CUBESTOR_HEADER_SIZE];
     pread_full(fd.as_raw_fd(), &mut local, info.local_header_begin)
         .unwrap_or_else(|e| die_io(format!("read local header {path}"), e));
     if local_header_written(&local) {
-        cubestor::check::Role::File
+        file_role
     } else {
-        cubestor::check::Role::Shared
+        Role::Shared
     }
 }
 
@@ -7009,7 +7237,23 @@ fn ready_local_info(
     (info.local_header_present && info.name_str() == name).then_some(info)
 }
 
-fn check_prepared_cache(path: &str, info: &CubestorHeader, cache: LocalCacheOptions) {
+fn check_prepared_options(
+    path: &str,
+    info: &CubestorHeader,
+    cache: LocalCacheOptions,
+    requested_flags: u64,
+) {
+    // Flags are positive requirements, not a replacement for the stored mask.
+    for (option, bit) in [
+        ("--readonly", CUBESTOR_L_F_READONLY),
+        ("--reclaimable", CUBESTOR_L_F_RECLAIMABLE),
+    ] {
+        if requested_flags & bit != 0 && info.local_flags & bit == 0 {
+            die(format!(
+                "prepare: {option} conflict on {path}: requested set, stored unset; use set-local-flags offline"
+            ));
+        }
+    }
     if let Some(policy) = cache.policy.filter(|&v| v != info.local_cache_policy) {
         die(format!(
             "prepare: --local-cache-policy conflict on {path}: requested {}, stored {}",
@@ -7034,6 +7278,7 @@ fn materialize_local(
     name: &str,
     local_block_remap: bool,
     cache: LocalCacheOptions,
+    extra_local_flags: u64,
 ) {
     check_valid_name(name);
     if same_directory(local_dir, shared_dir) {
@@ -7055,7 +7300,7 @@ fn materialize_local(
             if let Some(local_info) =
                 ready_local_info(local_fd.as_raw_fd(), &local_path, name, &local_stat)
             {
-                check_prepared_cache(&local_path, &local_info, cache);
+                check_prepared_options(&local_path, &local_info, cache, extra_local_flags);
                 let shared_meta = fs::metadata(&shared_path)
                     .unwrap_or_else(|e| die_io(format!("open {shared_path}"), e));
                 if local_stat.st_dev == shared_meta.dev() && local_stat.st_ino == shared_meta.ino()
@@ -7117,7 +7362,7 @@ fn materialize_local(
                 .unwrap_or_else(|err| die_io(format!("open {local_path}"), err));
             let info = load_info(fd.as_raw_fd(), &local_path);
             if info.local_header_present && info.name_str() == name {
-                check_prepared_cache(&local_path, &info, cache);
+                check_prepared_options(&local_path, &info, cache, extra_local_flags);
                 advise_map_and_alloc(fd.as_raw_fd(), &info);
                 advise_map_and_alloc(shared_fd.as_raw_fd(), &shared_info);
                 return;
@@ -7257,6 +7502,7 @@ fn materialize_local(
     if (shared_info.global_flags & CUBESTOR_G_F_FULL) != 0 {
         local_info.local_flags |= CUBESTOR_L_F_DELTA;
     }
+    local_info.local_flags |= extra_local_flags;
     if local_block_remap {
         local_info.local_incompat_features |= CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
     }
@@ -7288,7 +7534,12 @@ fn materialize_local(
     say!("prepared {local_path} blocks {}", local_info.block_count);
 }
 
-fn advise_ready_local(local_dir: &str, name: &str, cache: LocalCacheOptions) -> bool {
+fn advise_ready_local(
+    local_dir: &str,
+    name: &str,
+    cache: LocalCacheOptions,
+    extra_local_flags: u64,
+) -> bool {
     let local_path = path_join_str(local_dir, name);
     let local_fd = match open_path(Path::new(&local_path), libc::O_RDWR | libc::O_CLOEXEC, 0) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
@@ -7301,7 +7552,7 @@ fn advise_ready_local(local_dir: &str, name: &str, cache: LocalCacheOptions) -> 
     else {
         return false;
     };
-    check_prepared_cache(&local_path, &local_info, cache);
+    check_prepared_options(&local_path, &local_info, cache, extra_local_flags);
     advise_map_and_alloc(local_fd.as_raw_fd(), &local_info);
     true
 }
@@ -7313,8 +7564,9 @@ fn prepare_store_export(
     name: &str,
     local_block_remap: bool,
     cache: LocalCacheOptions,
+    extra_local_flags: u64,
 ) {
-    if advise_ready_local(local_dir, name, cache) {
+    if advise_ready_local(local_dir, name, cache, extra_local_flags) {
         match store.open_volume(name, false) {
             Ok(_) => {}
             Err(error) if error.errno == libc::ENOENT => {
@@ -7329,7 +7581,14 @@ fn prepare_store_export(
         .dir
         .to_str()
         .unwrap_or_else(|| die("temporary path is not utf-8"));
-    materialize_local(local_dir, shared_dir, name, local_block_remap, cache);
+    materialize_local(
+        local_dir,
+        shared_dir,
+        name,
+        local_block_remap,
+        cache,
+        extra_local_flags,
+    );
 }
 
 fn cmd_prepare(args: &[String], overlay: bool) {
@@ -7337,6 +7596,7 @@ fn cmd_prepare(args: &[String], overlay: bool) {
     let mut shared_dir: Option<&str> = None;
     let mut local_block_remap: Option<bool> = None;
     let mut cache = LocalCacheOptions::default();
+    let mut extra_local_flags: u64 = 0;
     let mut names: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -7350,6 +7610,11 @@ fn cmd_prepare(args: &[String], overlay: bool) {
             flag if !overlay && flag.starts_with("--local-cache-") => {
                 die("local prepare does not support local-cache options");
             }
+            flag @ ("--readonly" | "--reclaimable") if !overlay => {
+                die(format!("local prepare does not support {flag}"));
+            }
+            "--readonly" => extra_local_flags |= CUBESTOR_L_F_READONLY,
+            "--reclaimable" => extra_local_flags |= CUBESTOR_L_F_RECLAIMABLE,
             "--local-block-remap" => {
                 let value = if let Some(Ok(v)) = args
                     .get(i + 1)
@@ -7384,11 +7649,23 @@ fn cmd_prepare(args: &[String], overlay: bool) {
     if names.is_empty() {
         die("prepare needs --local-dir, --shared-dir, and --name");
     }
+    if (extra_local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0
+        && (extra_local_flags & CUBESTOR_L_F_READONLY) == 0
+    {
+        die("prepare: --reclaimable requires --readonly (writable volumes cannot be reclaimable)");
+    }
     let local_block_remap = local_block_remap.unwrap_or_else(default_local_block_remap);
     match resolve_shared(shared_dir) {
         Some(SharedEnd::Directory(shared_dir)) => {
             for name in names {
-                materialize_local(local_dir, &shared_dir, name, local_block_remap, cache);
+                materialize_local(
+                    local_dir,
+                    &shared_dir,
+                    name,
+                    local_block_remap,
+                    cache,
+                    extra_local_flags,
+                );
             }
         }
         Some(SharedEnd::Store(store, label)) => {
@@ -7400,6 +7677,7 @@ fn cmd_prepare(args: &[String], overlay: bool) {
                     name,
                     local_block_remap,
                     cache,
+                    extra_local_flags,
                 );
             }
         }
@@ -7413,10 +7691,10 @@ fn prepare_configured_attach(name: &str) {
         let cache = LocalCacheOptions::default();
         match resolve_shared(None) {
             Some(SharedEnd::Directory(shared)) => {
-                materialize_local(local, &shared, name, remap, cache)
+                materialize_local(local, &shared, name, remap, cache, 0)
             }
             Some(SharedEnd::Store(store, label)) => {
-                prepare_store_export(local, store.as_ref(), &label, name, remap, cache);
+                prepare_store_export(local, store.as_ref(), &label, name, remap, cache, 0);
             }
             None => {}
         }
@@ -8660,13 +8938,13 @@ fn cmd_attach(args: &[String]) {
         let cache = LocalCacheOptions::default();
         if let Some((local_dir, shared_dir)) = daemon_volume_dirs(listen) {
             let remap = daemon_local_block_remap(listen);
-            materialize_local(&local_dir, &shared_dir, export, remap, cache);
+            materialize_local(&local_dir, &shared_dir, export, remap, cache, 0);
         } else if default_socket().is_none_or(|s| s == listen) {
             if let (Some(local_dir), Some(SharedEnd::Store(store, label))) =
                 (default_local(), resolve_shared(None))
             {
                 let remap = default_local_block_remap();
-                prepare_store_export(local_dir, store.as_ref(), &label, export, remap, cache);
+                prepare_store_export(local_dir, store.as_ref(), &label, export, remap, cache, 0);
             }
         }
     }
@@ -9838,6 +10116,8 @@ Global: --debug  --quiet  --config FILE  --version
   cubestorcli --config FILE delete
   cubestorcli --config FILE reclaim
   cubestorcli --config FILE mark-shared
+  cubestorcli --config FILE set-local-flags
+  cubestorcli --config FILE clear-local-flags
   cubestorcli --config FILE prepare
   cubestorcli --config FILE info
   cubestorcli --config FILE diff
@@ -9886,6 +10166,12 @@ fn help_text(argv: &[String]) -> &'static str {
         ["delete"] | ["overlay", "delete"] | ["local", "delete"] => DELETE_HELP,
         ["reclaim"] | ["overlay", "reclaim"] => RECLAIM_HELP,
         ["mark-shared"] | ["overlay", "mark-shared"] | ["local", "mark-shared"] => MARK_SHARED_HELP,
+        ["set-local-flags"] | ["overlay", "set-local-flags"] | ["local", "set-local-flags"] => {
+            SET_LOCAL_FLAGS_HELP
+        }
+        ["clear-local-flags"]
+        | ["overlay", "clear-local-flags"]
+        | ["local", "clear-local-flags"] => CLEAR_LOCAL_FLAGS_HELP,
         ["prepare"] | ["overlay", "prepare"] | ["local", "prepare"] => PREPARE_HELP,
         ["info"] | ["overlay", "info"] | ["local", "info"] => INFO_HELP,
         ["diff"] | ["overlay", "diff"] | ["local", "diff"] => DIFF_HELP,
@@ -9975,6 +10261,8 @@ Explicit options set the child's template, including on shared-only clones.
   --follow true|false   Let the clone read unmodified pages from its parent.
   --local-cache-policy inherit|writeback|writebehind|writearound
   --local-cache-writebehind-threshold 0|SIZE    Use 0 to inherit.
+  --readonly            Mark the cloned local image read-only (rejects device writes,
+                        keeps shared-cache read copy-up active).
 ";
 
 const RECLAIM_HELP: &str = "Usage: cubestorcli reclaim [--level 0|1|2]
@@ -10031,18 +10319,54 @@ Turn published local blocks into clean cache copies.
   --file FILE           One image path.
 ";
 
+const SET_LOCAL_FLAGS_HELP: &str = "\
+Usage: cubestorcli set-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]
+
+Set user local policy flags on an offline local image header.
+Only policy flags (--readonly, --reclaimable) are exposed; internal flags
+(follow, delta, fallback) cannot be modified manually.
+To set --reclaimable, use --local-dir with --name, the overlay prefix
+(cubestorcli overlay set-local-flags), or an overlay config.
+
+  --name NAME           Volume name. May be repeated with --local-dir/--dir.
+  --local-dir DIR       Overlay local directory (--dir is accepted as an alias).
+  --file FILE           One local image path.
+  --readonly            Set the READONLY local flag.
+  --reclaimable         Set the RECLAIMABLE local flag (requires READONLY; overlay only).
+";
+
+const CLEAR_LOCAL_FLAGS_HELP: &str = "\
+Usage: cubestorcli clear-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]
+
+Clear user local policy flags on an offline local image header.
+At least one flag (--readonly or --reclaimable) must be specified.
+Clearing --readonly while RECLAIMABLE is set requires also passing --reclaimable.
+Clearing both flags does not change SYNCED: device writes remain blocked
+and the overlay remains eligible for level-2 reclaim. Clearing READONLY
+removes the policy restriction on offline resize.
+
+  --name NAME           Volume name. May be repeated with --local-dir/--dir.
+  --local-dir DIR       Overlay local directory (--dir is accepted as an alias).
+  --file FILE           One local image path.
+  --readonly            Clear the READONLY local flag.
+  --reclaimable         Clear the RECLAIMABLE local flag.
+";
+
 const PREPARE_HELP: &str = "\
 Usage: cubestorcli prepare --name NAME
 
 Materialize an overlay local image from shared. Omitted cache options copy
 the global template. Explicit inherit or 0 uses the daemon for that field.
-On an existing local image, supplied cache options must match the stored
-values. Local backend prepare is a no-op: it accepts --local-block-remap
-for compatibility but rejects cache options.
+On an existing local image, supplied cache options must match and requested
+flags must already be set. A mismatch fails without changing the header.
+Local backend prepare accepts --local-block-remap for compatibility but
+rejects cache options, --readonly and --reclaimable.
 
   --name NAME                   Volume name. May be repeated.
   --local-dir DIR               Overlay local directory.
   --shared-dir DIR              Overlay shared directory.
+  --readonly                    Set READONLY on creation or require it on reuse.
+  --reclaimable                 Set or require RECLAIMABLE (requires --readonly).
   --local-block-remap[=BOOL]    Enable/disable local-block-remap on new local images (default true).
   --local-cache-policy inherit|writeback|writebehind|writearound
   --local-cache-writebehind-threshold 0|SIZE    Use 0 to inherit.
@@ -10078,6 +10402,8 @@ Usage: cubestorcli check [--fix] {--name NAME | --file FILE}
 Check image metadata. Exit 0 is clean or fully repaired, 1 is a report, and
 2 is unrecoverable. --fix rewrites only repairable damage and refuses a
 volume that is mapped or locked.
+Single-file checks preserve READONLY + RECLAIMABLE unless the local backend
+is explicit (local check or local config). RECLAIMABLE alone is invalid.
 
   --name NAME           Volume selected by the config or by the directory flags.
   --file FILE           One image path.
@@ -10233,8 +10559,10 @@ fn cmd_local(args: &[String]) {
         "sync" => cmd_local_sync(&args[1..]),
         "prepare" => cmd_prepare(&args[1..], false),
         "info" => cmd_info_one(&args[1..], DirFamily::Local),
-        "check" => cmd_check(&args[1..]),
+        "check" => cmd_check(&args[1..], Some("local")),
         "mark-shared" => cmd_mark_shared(&args[1..], DirFamily::Local),
+        "set-local-flags" => cmd_update_local_flags(&args[1..], Some("local"), false),
+        "clear-local-flags" => cmd_update_local_flags(&args[1..], Some("local"), true),
         "delete" => cmd_local_delete(&args[1..]),
         "export" => cmd_export(&args[1..], false),
         "list" => dispatch_list(&args[1..]),
@@ -10324,6 +10652,7 @@ fn cmd_local_clone(args: &[String]) {
     let mut type_arg: Option<&str> = None;
     let mut follow = false;
     let mut cache = LocalCacheOptions::default();
+    let mut readonly = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -10331,6 +10660,7 @@ fn cmd_local_clone(args: &[String]) {
             "--priority" => priority_arg = Some(parse_priority(need_flag(args, &mut i))),
             "--type" => type_arg = Some(need_flag(args, &mut i)),
             "--follow" => follow = parse_follow(need_flag(args, &mut i)),
+            "--readonly" => readonly = true,
             _ if parse_cache_option(args, &mut i, &mut cache) => {}
             s if !s.starts_with('-') => {
                 if src.is_none() {
@@ -10350,8 +10680,16 @@ fn cmd_local_clone(args: &[String]) {
     let (Some(dir), Some(src), Some(dst)) = (dir, src, dst) else {
         die("local clone needs --dir SRC DST");
     };
-    cubestor::backend::local::clone_with_cache(Path::new(dir), src, dst, priority, follow, cache)
-        .unwrap_or_else(|e| die(e.message));
+    cubestor::backend::local::clone_with_cache(
+        Path::new(dir),
+        src,
+        dst,
+        priority,
+        follow,
+        cache,
+        readonly,
+    )
+    .unwrap_or_else(|e| die(e.message));
 }
 
 fn cmd_local_sync(args: &[String]) {
@@ -10905,10 +11243,12 @@ fn dispatch(cmd: &str, args: &[String]) {
         "sync" => cmd_sync(args),
         "info" => dispatch_info(args),
         "mark-shared" => cmd_mark_shared(args, DirFamily::Image),
+        "set-local-flags" => cmd_update_local_flags(args, Some("overlay"), false),
+        "clear-local-flags" => cmd_update_local_flags(args, Some("overlay"), true),
         "delete" => cmd_delete(args),
         "reclaim" => cmd_reclaim(args),
         "diff" => cmd_diff(args),
-        "check" => cmd_check(args),
+        "check" => cmd_check(args, Some("overlay")),
         "prepare" => cmd_prepare(args, true),
         "list" => dispatch_list(args),
         "export" => cmd_export(args, true),
@@ -11094,10 +11434,12 @@ fn main() {
         "create" | "import" | "clone" | "sync" | "delete" | "mark-shared" | "resize" => {
             dispatch_volume(cmd, sub_args);
         }
+        "set-local-flags" => cmd_update_local_flags(sub_args, configured_backend(), false),
+        "clear-local-flags" => cmd_update_local_flags(sub_args, configured_backend(), true),
         "reclaim" => cmd_reclaim(sub_args),
         "info" => dispatch_info(sub_args),
         "diff" => dispatch(cmd, sub_args),
-        "check" => cmd_check(sub_args),
+        "check" => cmd_check(sub_args, configured_backend()),
         "prepare" => cmd_prepare(sub_args, configured_backend() != Some("local")),
         "list" => dispatch_list(sub_args),
         "export" => {
@@ -11407,6 +11749,25 @@ mod tests {
         assert_eq!(
             coalesce_usize_runs(&[0, 2, 5, 20], 8, 2),
             vec![(0, 6), (20, 1)]
+        );
+    }
+
+    #[test]
+    fn format_local_flags_renders_all_bits() {
+        assert_eq!(format_local_flags(0), "0");
+        assert_eq!(
+            format_local_flags(CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY),
+            "reclaimable readonly"
+        );
+        assert_eq!(
+            format_local_flags(
+                CUBESTOR_L_F_FOLLOW
+                    | CUBESTOR_L_F_DELTA
+                    | CUBESTOR_L_F_FALLBACK
+                    | CUBESTOR_L_F_RECLAIMABLE
+                    | CUBESTOR_L_F_READONLY
+            ),
+            "follow delta fallback reclaimable readonly"
         );
     }
 

@@ -34,7 +34,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::format::{
     valid_export_name, volume_image_len, CubestorInfo, CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL,
-    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_SYNC_SYNCED,
+    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+    CUBESTOR_SYNC_SYNCED,
 };
 use super::shared::{read_volume_header, DirectoryShared, SharedStore};
 use crate::io_util::{fstat_fd, fsync_dir, lock_file_try, open_path, openat_fd, read_header};
@@ -702,6 +703,13 @@ fn shared_state(shared: &DirectoryShared, name: &str, shared_dir: &Path) -> Shar
     }
 }
 
+#[inline]
+fn local_reclaimable(info: &CubestorInfo) -> bool {
+    info.sync_state == CUBESTOR_SYNC_SYNCED
+        || ((info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0
+            && (info.local_flags & CUBESTOR_L_F_READONLY) != 0)
+}
+
 fn build_candidates(
     records: &[LocalRecord],
     ranks: &HashMap<String, FollowRank>,
@@ -725,12 +733,17 @@ fn build_candidates(
             SharedState::Present { info, file_len } => {
                 if max_level < 2
                     || info.global_flags & CUBESTOR_G_F_FULL == 0
-                    || record.info.sync_state != CUBESTOR_SYNC_SYNCED
+                    || !local_reclaimable(&record.info)
                     || !compatible(&record.info, &info, file_len)
                 {
                     continue;
                 }
-                ("synced", 2)
+                let reason = if record.info.sync_state == CUBESTOR_SYNC_SYNCED {
+                    "synced"
+                } else {
+                    "reclaimable"
+                };
+                (reason, 2)
             }
             SharedState::Unavailable(_) => continue,
         };
@@ -859,9 +872,9 @@ fn validate_candidate(
             info: shared,
             file_len,
         } => {
-            if candidate.reason != "synced"
+            if candidate.target_level != 2
                 || shared.global_flags & CUBESTOR_G_F_FULL == 0
-                || info.sync_state != CUBESTOR_SYNC_SYNCED
+                || !local_reclaimable(&info)
                 || !compatible(&info, &shared, file_len)
             {
                 return Err("changed");
@@ -1667,6 +1680,147 @@ mod tests {
         assert!(dirs.local.join("fallback").exists());
         assert!(dirs.local.join("unsynced").exists());
         assert!(dirs.local.join("notfull").exists());
+    }
+
+    #[test]
+    fn reclaim_flag_enables_level_two_without_sync_state_and_respects_safety() {
+        let dirs = TestDirs::new("reclaim-flag");
+
+        // 1. Prepared image-like volume: UNSYNCED + RECLAIMABLE + READONLY + FULL shared (priority 40).
+        write_image(
+            &dirs.shared,
+            "imgvol",
+            "",
+            40,
+            1,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+        write_image(
+            &dirs.local,
+            "imgvol",
+            "",
+            40,
+            0,
+            0,
+            CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY,
+            true,
+        );
+
+        // 2. Legacy SYNCED volume without RECLAIMABLE flag (priority 30): must still be
+        // reclaimed and evicted before priority-40 image.
+        write_synced_pair(&dirs, "tplvol", 30);
+
+        // 3. UNSYNCED + RECLAIMABLE + READONLY + FALLBACK: must NOT be reclaimed.
+        write_image(
+            &dirs.shared,
+            "reclaim-fb",
+            "",
+            0,
+            1,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+        write_image(
+            &dirs.local,
+            "reclaim-fb",
+            "",
+            0,
+            0,
+            0,
+            CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY | CUBESTOR_L_F_FALLBACK,
+            true,
+        );
+
+        // 4. UNSYNCED + RECLAIMABLE + READONLY + non-FULL shared: must NOT be reclaimed.
+        write_image(&dirs.shared, "reclaim-notfull", "", 0, 0, 0, 0, false);
+        write_image(
+            &dirs.local,
+            "reclaim-notfull",
+            "",
+            0,
+            0,
+            0,
+            CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY,
+            true,
+        );
+
+        // 5. UNSYNCED + RECLAIMABLE without READONLY (writable): must NOT be reclaimed.
+        write_image(
+            &dirs.shared,
+            "reclaim-writable",
+            "",
+            0,
+            1,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+        write_image(
+            &dirs.local,
+            "reclaim-writable",
+            "",
+            0,
+            0,
+            0,
+            CUBESTOR_L_F_RECLAIMABLE,
+            true,
+        );
+
+        // 6. UNSYNCED + READONLY without RECLAIMABLE (pinned read-only): must NOT be reclaimed.
+        write_image(
+            &dirs.shared,
+            "readonly-pinned",
+            "",
+            0,
+            1,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+        write_image(
+            &dirs.local,
+            "readonly-pinned",
+            "",
+            0,
+            0,
+            0,
+            CUBESTOR_L_F_READONLY,
+            true,
+        );
+
+        // 7. Plain UNSYNCED without flags: must NOT be reclaimed.
+        write_image(
+            &dirs.shared,
+            "plain-unsynced",
+            "",
+            0,
+            1,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+        write_image(&dirs.local, "plain-unsynced", "", 0, 0, 0, 0, true);
+
+        let (report, events) = run(&dirs, 2, false, u64::MAX / 4, u64::MAX / 2);
+        assert_eq!(report.deleted, 2, "{events:?}");
+        assert!(!dirs.local.join("tplvol").exists());
+        assert!(!dirs.local.join("imgvol").exists());
+        assert!(dirs.local.join("reclaim-fb").exists());
+        assert!(dirs.local.join("reclaim-notfull").exists());
+        assert!(dirs.local.join("reclaim-writable").exists());
+        assert!(dirs.local.join("readonly-pinned").exists());
+        assert!(dirs.local.join("plain-unsynced").exists());
+
+        let deletes: Vec<&String> = events
+            .iter()
+            .filter(|line| line.contains("action=delete"))
+            .collect();
+        assert_eq!(deletes.len(), 2, "{events:?}");
+        assert!(deletes[0].contains("name=tplvol") && deletes[0].contains("reason=synced"));
+        assert!(deletes[1].contains("name=imgvol") && deletes[1].contains("reason=reclaimable"));
     }
 
     #[test]
