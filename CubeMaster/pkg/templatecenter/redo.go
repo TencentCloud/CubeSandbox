@@ -244,23 +244,6 @@ func replicaNeedsRedo(replica models.TemplateReplica) bool {
 	return replica.Status != ReplicaStatusReady || replica.CleanupRequired
 }
 
-func failedRedoScope(replicas []models.TemplateReplica) []string {
-	failedScope := make([]string, 0, len(replicas))
-	for _, replica := range replicas {
-		if !replicaNeedsRedo(replica) {
-			continue
-		}
-		if replica.NodeID != "" {
-			failedScope = append(failedScope, replica.NodeID)
-			continue
-		}
-		if replica.NodeIP != "" {
-			failedScope = append(failedScope, replica.NodeIP)
-		}
-	}
-	return failedScope
-}
-
 func markJFSRedoReplicaRowsUnavailable(ctx context.Context, templateID string, variantIDs []string) error {
 	if len(variantIDs) == 0 {
 		return nil
@@ -307,7 +290,11 @@ func checkSharedRedoConsumers(ctx context.Context, templateID, instanceType stri
 			consumers = append(consumers, n)
 		}
 	}
-	inUse, err := isTemplateInUseOnNodes(ctx, templateID, instanceType, consumers, ids...)
+	selected := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		selected[id] = true
+	}
+	inUse, err := templatePackagesInUseOnNodes(ctx, templateID, instanceType, consumers, selected)
 	if err != nil {
 		return fmt.Errorf("check shared template consumers before redo: %w", err)
 	}
@@ -415,33 +402,31 @@ func resolveRedoTargets(instanceType string, req *types.RedoTemplateFromImageReq
 	if !req.FailedOnly {
 		return targets, nil
 	}
-	failedScope := failedRedoScope(replicas)
-	if len(failedScope) == 0 {
-		return nil, ErrNoFailedTemplateReplicas
-	}
-	failedSet := make(map[string]struct{}, len(failedScope))
+	// A shared package belongs to its build group, not to whatever
+	// machine type happens to be assigned to its former builder now.
+	failedSet := make(map[string]struct{})
 	index := indexRestoreTargets(req.TemplateID, targets, hasLegacyVariants(replicas))
-	failedGroups := make(map[restoreKey]bool)
 	for i := range replicas {
 		r := &replicas[i]
-		if !replicaNeedsRedo(*r) || r.TemplateVariantID == "" {
+		if !replicaNeedsRedo(*r) {
+			continue
+		}
+		if r.TemplateVariantID == "" {
+			if r.NodeID != "" {
+				failedSet[r.NodeID] = struct{}{}
+			} else if r.NodeIP != "" {
+				failedSet[r.NodeIP] = struct{}{}
+			}
 			continue
 		}
 		key, _, ok := replicaRestoreKey(req.TemplateID, r)
-		if ok {
-			failedGroups[key] = true
+		if !ok {
+			continue
 		}
-	}
-	for key := range failedGroups {
 		for _, n := range index[key] {
 			failedSet[n.ID()] = struct{}{}
 		}
-	}
-	for _, item := range failedScope {
-		if strings.TrimSpace(item) == "" {
-			continue
-		}
-		failedSet[item] = struct{}{}
+		delete(index, key)
 	}
 	filtered := make([]*node.Node, 0, len(targets))
 	for _, target := range targets {

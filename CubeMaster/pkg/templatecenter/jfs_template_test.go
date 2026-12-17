@@ -457,8 +457,10 @@ func TestSharedVariantRollingUpgrade(t *testing.T) {
 	check(sharedNode("missing-kernel", "", ""), "")
 	rebound := sharedNode(a.ID(), "6.6.1", "rebound")
 	localcache.SetNodeForTest(rebound)
-	check(b, "")
-	check(sharedNode("peer", "6.6.2", "rebound"), idA)
+	// A rebind changes the builder, not the package it already wrote.
+	check(b, idA)
+	check(sharedNode("peer", "6.6.2", "rebound"), "")
+	check(rebound, "")
 	localcache.SetNodeForTest(sharedNode(a.ID(), "6.6.1", ""))
 	check(sharedNode("c", "6.6.1", "other"), "")
 	check(sharedNode("d", "6.6.1", ""), "")

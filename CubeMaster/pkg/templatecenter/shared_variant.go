@@ -61,8 +61,14 @@ func replicaRestoreKey(templateID string, r *models.TemplateReplica) (restoreKey
 	if r.TemplateVariantID == "" {
 		return restoreKey{}, "", false
 	}
-	mt := nodemeta.ResolveSourceMachineType(r.NodeID, r.NodeIP, r.OriginMachineType)
 	facts := parseFrozenHostFacts(r.OriginHostFactsJSON)
+	// A later rebind must not move a package out of its original group.
+	// Unbound builds can still acquire their first label while the builder
+	// is visible. Legacy rows also need the live node for compatibility.
+	mt := strings.TrimSpace(r.OriginMachineType)
+	if facts == nil || mt == "" {
+		mt = nodemeta.ResolveSourceMachineType(r.NodeID, r.NodeIP, mt)
+	}
 	if facts == nil {
 		if strings.TrimSpace(r.OriginHostFactsJSON) != "" {
 			return restoreKey{}, "", false

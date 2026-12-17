@@ -28,6 +28,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
@@ -3524,4 +3525,48 @@ func TestSharedRedoAfterConsumerRebind(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSharedRedoAfterBuilderRebind(t *testing.T) {
+	t.Cleanup(localcache.ResetNodeCacheForTest())
+	builder := sharedNode("builder", "6.6.1", "T")
+	peer := sharedNode("peer", "6.6.2", "T")
+	builder.IP, peer.IP = "192.0.2.1", "192.0.2.2"
+	id, ok := jfsNodeVariantID("tpl", builder)
+	require.True(t, ok)
+	rows := []models.TemplateReplica{{
+		NodeID: builder.ID(), TemplateVariantID: id, Status: ReplicaStatusFailed,
+		OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(builder.HostFacts), OriginMachineType: "T",
+	}}
+	builder.NodeLabels[constants.LabelMachineType] = "U"
+	localcache.SetNodeForTest(builder)
+	nodes := []*node.Node{builder, peer}
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return nodes })
+	t.Run("new group leaves the old package alone", func(t *testing.T) {
+		require.Empty(t, jfsRedoCleanupLocators("tpl", rows, []*node.Node{builder}))
+	})
+	t.Run("failed only selects the original group", func(t *testing.T) {
+		targets, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.NoError(t, err)
+		require.Equal(t, []*node.Node{peer}, targets)
+	})
+	t.Run("redo of both groups still protects live consumers", func(t *testing.T) {
+		locs := jfsRedoCleanupLocators("tpl", rows, nodes)
+		require.Len(t, locs, 1)
+		require.Equal(t, peer.ID(), locs[0].NodeID)
+		original := listRedoTemplateSandboxes
+		t.Cleanup(func() { listRedoTemplateSandboxes = original })
+		listRedoTemplateSandboxes = func(_ context.Context, req *types.ListCubeSandboxReq) *types.ListCubeSandboxRes {
+			res := &types.ListCubeSandboxRes{Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_Success)}}
+			if req.HostID == peer.ID() || req.HostID == "" {
+				res.Data = []*types.SandboxBriefData{{HostID: peer.ID(), TemplateID: "tpl"}}
+			}
+			return res
+		}
+		for _, backend := range []string{"jfs", "cubestor"} {
+			require.ErrorIs(t, prepareRedoTemplateReplicas(context.Background(), "tpl", "cubebox", rows, nodes, backend), ErrTemplateInUse)
+		}
+	})
 }

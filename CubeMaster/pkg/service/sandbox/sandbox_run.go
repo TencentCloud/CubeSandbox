@@ -58,6 +58,10 @@ var publishSandboxRouteInvalidateFn = localcache.PublishSandboxRouteInvalidate
 // scheduled node. A nil target is allowed only for a rootfs-only cold boot.
 type JFSTemplateVariantResolver func(ctx context.Context, templateID string, target *node.Node) (string, error)
 
+// ErrTemplateHasNoReadyReplica permits a rootfs-only retry without a node
+// constraint. A resolver failure must still reach the caller.
+var ErrTemplateHasNoReadyReplica = errors.New("template has no ready replica")
+
 var jfsTemplateVariantResolver JFSTemplateVariantResolver
 
 func SetJFSTemplateVariantResolver(resolver JFSTemplateVariantResolver) {
@@ -432,7 +436,7 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 	}
 	rootfsOnly := strings.EqualFold(strings.TrimSpace(annotations[constants.CubeAnnotationRestoreRootfsOnly]), "true")
 	resolved, err := jfsTemplateVariantResolver(c.ctx, logicalID, c.selectHost)
-	if err != nil && rootfsOnly {
+	if rootfsOnly && errors.Is(err, ErrTemplateHasNoReadyReplica) {
 		resolved, err = jfsTemplateVariantResolver(c.ctx, logicalID, nil)
 	}
 	if err != nil || strings.TrimSpace(resolved) == "" {

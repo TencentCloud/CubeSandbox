@@ -93,7 +93,7 @@ var (
 	// repository translates gorm.ErrRecordNotFound into this.
 	ErrTemplateImageJobNotFound  = errors.New("template image job not found")
 	ErrTemplateIDRequired        = errors.New("template id is required")
-	ErrTemplateHasNoReadyReplica = errors.New("template has no ready replica")
+	ErrTemplateHasNoReadyReplica = sandbox.ErrTemplateHasNoReadyReplica
 	ErrNoTemplateNodes           = errors.New("no healthy nodes available for template creation")
 	ErrDuplicateTemplate         = errors.New("template already exists")
 	ErrTemplateAttemptInProgress = errors.New("template attempt is already in progress")

@@ -183,7 +183,7 @@ func resolveCommitRedoPlan(
 	var resolved []*node.Node
 	if req.FailedOnly {
 		// Shared-remote commit templates only store the origin replica row in DB,
-		// so failedRedoScope(replicas) is always empty; instead target nodes
+		// so there are no failed replica rows; instead target nodes
 		// within scope that are missing the base rootfs artifact placement.
 		resolved, err = resolveTemplateNodes(def.InstanceType, effectiveReq.DistributionScope)
 		if err != nil {
