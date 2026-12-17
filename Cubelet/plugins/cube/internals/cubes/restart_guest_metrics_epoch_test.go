@@ -2,6 +2,7 @@ package cubes
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -288,4 +289,56 @@ func TestRecoveryConvergesNilLineageFromNonCubecowCreate(t *testing.T) {
 	require.Equal(t, "", got.RuntimeBaseID())
 	require.Equal(t, "", got.RestoreBaseID())
 	require.Equal(t, "", got.LaunchAncestorID())
+}
+
+func TestRecoverAllCubeboxFailureScoping(t *testing.T) {
+	t.Run("afterRecover_error_does_not_mark_recovery_incomplete", func(t *testing.T) {
+		basePath := t.TempDir()
+		db, err := utils.NewCubeStoreExt(basePath, "meta.db", 1, nil)
+		require.NoError(t, err)
+		cb := testRecoveryCubeBox(time.Date(2026, time.October, 25, 7, 0, 0, 0, time.UTC))
+		store := cubeboxstore.NewStore(db)
+		store.Add(cb)
+		require.NoError(t, store.Sync(cb.ID))
+		require.NoError(t, db.Close())
+
+		recoveredDB, err := utils.NewCubeStoreExt(basePath, "meta.db", 1, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, recoveredDB.Close()) })
+
+		recovered := &local{db: recoveredDB, cubeboxStore: cubeboxstore.NewStore(recoveredDB)}
+		require.NoError(t, recovered.RecoverAllCubebox(context.Background(), func(context.Context, *cubeboxstore.CubeBox) error {
+			return errors.New("post-recover hook failed")
+		}))
+		require.False(t, recovered.RecoveryStatus().Incomplete)
+		require.Empty(t, recovered.RecoveryStatus().UncertainSandboxes)
+		require.Len(t, recovered.List(), 1)
+	})
+
+	t.Run("unmarshal_error_marks_recovery_incomplete", func(t *testing.T) {
+		basePath := t.TempDir()
+		db, err := utils.NewCubeStoreExt(basePath, "meta.db", 1, nil)
+		require.NoError(t, err)
+		require.NoError(t, db.Set(cubeboxstore.DBBucketSandbox, "corrupt", []byte("{not-json")))
+		require.NoError(t, db.Close())
+
+		recoveredDB, err := utils.NewCubeStoreExt(basePath, "meta.db", 1, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, recoveredDB.Close()) })
+
+		recovered := &local{db: recoveredDB, cubeboxStore: cubeboxstore.NewStore(recoveredDB)}
+		require.NoError(t, recovered.RecoverAllCubebox(context.Background(), func(context.Context, *cubeboxstore.CubeBox) error { return nil }))
+		require.True(t, recovered.RecoveryStatus().Incomplete)
+	})
+
+	t.Run("recordUncertainSandbox_captures_lineage_without_global_incomplete", func(t *testing.T) {
+		cb := testRecoveryCubeBox(time.Date(2026, time.October, 25, 7, 0, 0, 0, time.UTC))
+		cb.BindRestoreBase("snap-restore")
+		cb.MemoryLineage.RollbackGuards = []string{"snap-guard"}
+
+		l := &local{}
+		l.recordUncertainSandbox(cb)
+		require.False(t, l.RecoveryStatus().Incomplete)
+		require.Equal(t, map[string][]string{"sandbox": {"snap-guard", "snap-restore"}}, l.RecoveryStatus().UncertainSandboxes)
+	})
 }

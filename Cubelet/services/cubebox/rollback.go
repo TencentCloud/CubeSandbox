@@ -203,14 +203,17 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	}
 	rsp.OldRootfsVol = currentRootfs.Name
 
-	refs, err := storage.ResolveRollbackRefsFor(prepareCtx, backend, rootfsVol, memoryVol, memoryKind)
+	refs, err := storage.ResolveRollbackRefsForSandbox(prepareCtx, backend, req.GetSandboxID(), req.GetSnapshotID(), rootfsVol, memoryVol, memoryKind)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to resolve snapshot objects: %v", err)
 		return rsp, nil
 	}
-	restored := false
-	defer func() { deactivateRollbackPackageObjects(ctx, backend, refs, restored) }()
+	var dispatched, restored bool
+	defer func() {
+		refs.FinishMemory(dispatched, restored)
+		deactivateRollbackPackageObjects(ctx, backend, refs, restored)
+	}()
 
 	if err := validateRollbackRootfsSize(req.GetDesiredSize(), currentRootfs, refs.Rootfs); err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
@@ -270,6 +273,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 			)
 		},
 		func() error {
+			dispatched = true
 			err := updateTaskForRollback(rollbackTaskContext, rollbackTask, restoreConfig)
 			if err != nil {
 				epoch := cb.GuestMetricsEpochCopy()

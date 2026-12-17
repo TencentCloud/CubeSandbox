@@ -231,7 +231,8 @@ type CowCubestorUserConfig struct {
 	SyncTimeoutMS uint64 `toml:"sync_timeout_ms"`
 	// VerifyCRC enables per-page CRC32C checksums by passing --verify to
 	// `cubestorcli create`. Defaults to false.
-	VerifyCRC bool `toml:"verify_crc"`
+	VerifyCRC           bool   `toml:"verify_crc"`
+	MemoryDeviceIdleTTL uint32 `toml:"memory_device_idle_ttl"`
 }
 
 // CowJFSUserConfig is the operator-facing `[cow.jfs]` block. backend=jfs

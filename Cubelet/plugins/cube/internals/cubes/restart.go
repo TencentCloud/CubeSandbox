@@ -23,6 +23,26 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
+// RecoveryStatus distinguishes unreadable rows from known owners whose
+// tasks could not be queried. A failed query is not evidence of VM exit.
+type RecoveryStatus struct {
+	Incomplete         bool
+	UncertainSandboxes map[string][]string // sandbox ID -> possible memory sources
+}
+
+func (l *local) RecoveryStatus() RecoveryStatus { return l.recovery }
+
+func (l *local) recordUncertainSandbox(cb *cubeboxstore.CubeBox) {
+	if cb == nil || cb.ID == "" {
+		l.recovery.Incomplete = true
+		return
+	}
+	if l.recovery.UncertainSandboxes == nil {
+		l.recovery.UncertainSandboxes = make(map[string][]string)
+	}
+	l.recovery.UncertainSandboxes[cb.ID] = cb.RecoveryMemorySources()
+}
+
 func (l *local) RecoverAllCubebox(ctx context.Context, afterRecover func(ctx context.Context, cb *cubeboxstore.CubeBox) error) error {
 	start := time.Now()
 	defer func() {
@@ -38,10 +58,12 @@ func (l *local) RecoverAllCubebox(ctx context.Context, afterRecover func(ctx con
 	if err != nil {
 		return fmt.Errorf("load from cubebox db: %w", err)
 	}
+	l.recovery = RecoveryStatus{}
 	for id, sandboxBytes := range all {
 		var cb = new(cubeboxstore.CubeBox)
 		if err := jsoniter.Unmarshal(sandboxBytes, &cb); err != nil {
 			log.G(ctx).Errorf("Unmarshal to cubebox %s from meta: %v", id, err)
+			l.recovery.Incomplete = true
 			continue
 		}
 		cb.ReconcileRecoveredMemoryLineage(legacyRestoreBaseLabel(cb))
@@ -54,6 +76,7 @@ func (l *local) RecoverAllCubebox(ctx context.Context, afterRecover func(ctx con
 
 		if err := RecoverPod(podCtx, l.client, cb); err != nil {
 			log.G(podCtx).Errorf("failed to recover pod, skip this pod: %v", err)
+			l.recordUncertainSandbox(cb)
 			continue
 		}
 		cb.ReconcileRecoveredWritableLayer(podCtx)
