@@ -130,8 +130,8 @@ func (s *service) prepareResumeRollback(ctx context.Context, id, requestID strin
 	if s.rollbacks == nil {
 		return nil, fmt.Errorf("resume rollback coordinator is unavailable")
 	}
-	// Do not claim cleanup ownership of an existing running sandbox. armPausedTombstone
-	// already sampled the local PAUSED row under the lifecycle lock when present.
+	// Do not claim cleanup ownership of an existing running sandbox. snapshot
+	// is the local PAUSED row sampled under the lifecycle lock, or nil to read it here.
 	if snapshot == nil {
 		sb, err := s.cubeboxMgr.cubeboxManger.Get(ctx, id)
 		if err != nil && !errors.Is(err, utils.ErrorKeyNotFound) && !errors.Is(err, utils.ErrorBucketNotFound) {
@@ -155,9 +155,11 @@ func (s *service) prepareResumeRollback(ctx context.Context, id, requestID strin
 	if snapshot == nil {
 		return s.rollbacks.Prepare(id, ns, requestID, nil)
 	}
-	return s.rollbacks.PrepareLazy(id, ns, requestID, func() (json.RawMessage, error) {
-		return json.Marshal(cleanPausedTombstone(snapshot))
-	})
+	recovery, err := json.Marshal(cleanPausedTombstone(snapshot))
+	if err != nil {
+		return nil, fmt.Errorf("encode paused rollback metadata: %w", err)
+	}
+	return s.rollbacks.Prepare(id, ns, requestID, recovery)
 }
 
 // finishResumeCreate is the single commit point for resume intents. Known
@@ -242,7 +244,7 @@ func (s *service) executeResumeRollback(ctx context.Context, task *rollback.Task
 	// Avoid service.Destroy: Master still owns the original pause package.
 	err = s.engine.Destroy(ctx, opts)
 	if err == nil && opts.RestorePausedTombstone != nil {
-		// local.Destroy's best-effort defer is not a durable completion proof.
+		// local.Destroy's best-effort defer is not a persisted completion proof.
 		err = s.cubeboxMgr.restorePausedTombstone(ctx, opts.RestorePausedTombstone, opts.PausedTombstoneGuard)
 	}
 	if ret.IsErrorCode(err, errorcode.ErrorCode_ConcurrentFailed) {

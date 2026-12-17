@@ -138,9 +138,12 @@ func TestRecoverSkipsResumeRollbackPending(t *testing.T) {
 		cubeboxstore.Status{StartedAt: time.Now().Add(-time.Hour).UnixNano()})
 	store := newMemBoxSet(cb)
 	s, _, _ := newDestroyLifecycleServiceForTest(nil)
-	c := testRollbackCoordinator(t, s, t.TempDir())
-	_, err := c.Prepare(cb.ID, namespaces.Default, "failed-resume", nil)
+	dir := t.TempDir()
+	c := testRollbackCoordinator(t, s, dir)
+	task, err := c.Prepare(cb.ID, namespaces.Default, "failed-resume", nil)
 	require.NoError(t, err)
+	require.NoError(t, task.BeginAllocation())
+	c = testRollbackCoordinator(t, s, dir)
 	m := newRestartMgr(store)
 	m.bind(s)
 	t.Cleanup(func() { m.Stop(cb.ID) })
@@ -321,17 +324,17 @@ func TestRecoveredRollbackPreservesUnknownSpawnIntentAge(t *testing.T) {
 	ev, err := localWithIntentTTL(time.Minute).collectRollbackEvidence(t.Context(), sb, task)
 	require.NoError(t, err)
 	require.NotNil(t, task.Snapshot().Evidence.SpawnIntent)
-	require.True(t, task.Snapshot().Evidence.SpawnIntent.IsZero(), "metadata backfill must not replace durable unknown age")
+	require.True(t, task.Snapshot().Evidence.SpawnIntent.IsZero(), "metadata backfill must not replace saved unknown age")
 	require.Error(t, waitSandboxRuntimeGone(t.Context(), sb.ID, ev))
 }
 
-// breakRollbackJournal makes the next store write or removal fail.
-func breakRollbackJournal(t *testing.T, dir string) {
+// breakRollbackStore makes the next store write or removal fail.
+func breakRollbackStore(t *testing.T, dir string) {
 	t.Helper()
 	st := rollbackStoreForDir(dir)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	err := errors.New("injected journal store failure")
+	err := errors.New("injected rollback store failure")
 	st.saveErr = err
 	st.removeErr = err
 }
@@ -345,12 +348,12 @@ func TestResumeRollbackEvidenceWriteFailureStopsTeardown(t *testing.T) {
 			if missing {
 				manager.getErr = utils.ErrorKeyNotFound
 			}
-			dir := filepath.Join(t.TempDir(), "journal")
+			dir := filepath.Join(t.TempDir(), "store")
 			c := testRollbackCoordinator(t, s, dir)
 			task, err := c.Prepare(id, namespaces.Default, "request", nil)
 			require.NoError(t, err)
 			require.NoError(t, task.BeginAllocation())
-			breakRollbackJournal(t, dir)
+			breakRollbackStore(t, dir)
 			opts := &workflow.DestroyContext{
 				BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: id, IsRollBack: true},
 				DestroyInfo:      &cubeboxpb.DestroyCubeSandboxRequest{SandboxID: id}, Rollback: task,
@@ -511,7 +514,7 @@ func (f *resumeRollbackTestFlow) Destroy(ctx context.Context, opts *workflow.Des
 	return ctx.Err()
 }
 
-func TestMissingPausedRowRollbackStillWaitsForJournalRuntime(t *testing.T) {
+func TestMissingPausedRowRollbackStillWaitsForSavedIntentRuntime(t *testing.T) {
 	identity := startSleeper(t)
 	withShimBundles(t, t.TempDir())
 	paused := resumableForCreateTest("sandbox-evidence-first", "1000m", "2Gi")
@@ -529,7 +532,7 @@ func TestMissingPausedRowRollbackStillWaitsForJournalRuntime(t *testing.T) {
 	manager.getErr = utils.ErrorKeyNotFound
 	coordinator = testRollbackCoordinator(t, s, dir)
 	require.Error(t, coordinator.Join(t.Context(), paused.ID))
-	require.Zero(t, flow.destroyCalls, "a missing metadata row must not let storage cleanup run while the journal's VM is alive")
+	require.Zero(t, flow.destroyCalls, "a missing metadata row must not let storage cleanup run while the saved intent's VM is alive")
 	require.True(t, coordinator.Pending(paused.ID))
 }
 
@@ -582,11 +585,11 @@ func TestPrepareRollbackDestroyIntentRetryBudget(t *testing.T) {
 }
 
 func TestFinishResumeCreatePreservesOriginalErrorOnCommitFailure(t *testing.T) {
-	for _, phase := range []string{"tombstone restore", "journal commit"} {
+	for _, phase := range []string{"tombstone restore", "intent removal"} {
 		for _, code := range []errorcode.ErrorCode{errorcode.ErrorCode_PreConditionFailed, errorcode.ErrorCode_ExecCommandInSandboxFailed} {
 			t.Run(phase+"/"+code.String(), func(t *testing.T) {
 				s, manager, _ := newDestroyLifecycleServiceForTest(nil)
-				dir := filepath.Join(t.TempDir(), "journal")
+				dir := filepath.Join(t.TempDir(), "store")
 				c := testRollbackCoordinator(t, s, dir)
 				task, err := c.Prepare("sandbox", namespaces.Default, "request", nil)
 				require.NoError(t, err)
@@ -596,7 +599,7 @@ func TestFinishResumeCreatePreservesOriginalErrorOnCommitFailure(t *testing.T) {
 					create.PausedTombstone = resumableForCreateTest("sandbox", "1000m", "2Gi")
 					manager.saveErr = errors.New("tombstone store unavailable")
 				} else {
-					breakRollbackJournal(t, dir)
+					breakRollbackStore(t, dir)
 				}
 				original := ret.Err(code, "original create failure")
 				require.Same(t, original, s.finishResumeCreate(t.Context(), create, original))
@@ -651,7 +654,7 @@ func TestCommitFailureDoesNotRunSynchronousDestroy(t *testing.T) {
 			if !sameNode {
 				manager.getErr = utils.ErrorKeyNotFound
 			}
-			dir := filepath.Join(t.TempDir(), "journal")
+			dir := filepath.Join(t.TempDir(), "store")
 			c := testRollbackCoordinator(t, s, dir)
 			task, err := s.prepareResumeRollback(t.Context(), sb.ID, "request", nil)
 			require.NoError(t, err)
@@ -660,7 +663,7 @@ func TestCommitFailureDoesNotRunSynchronousDestroy(t *testing.T) {
 			s.engine.AddFlow("destroy", &workflow.Workflow{Name: "destroy", Limiter: semaphore.NewLimiter(1),
 				Steps: []*workflow.Step{{Name: "release", Actions: []workflow.Flow{release}}}})
 			create := &workflow.CreateContext{RollbackTask: task, PluginVolumeIDs: []string{"vol-a"}}
-			breakRollbackJournal(t, dir)
+			breakRollbackStore(t, dir)
 			unlock := s.sandboxLifecycleLocks.Lock(sb.ID)
 			defer unlock()
 			status, ok := ret.FromError(s.finishResumeCreate(t.Context(), create, nil))
@@ -690,7 +693,7 @@ func TestAllocatedPreconditionFailureRetainsUnfinishedRollback(t *testing.T) {
 				}
 				rejected := ret.Err(errorcode.ErrorCode_PreConditionFailed, "late workflow rejection")
 				require.Same(t, rejected, s.finishResumeCreate(t.Context(), create, rejected))
-				require.Equal(t, !completed, c.Current(task), "partial allocations still need durable cleanup regardless of admission")
+				require.Equal(t, !completed, c.Current(task), "partial allocations still need persisted cleanup regardless of admission")
 			})
 		}
 	}

@@ -131,7 +131,7 @@ func TestRecoverPersistedIntentAndEvidence(t *testing.T) {
 	recovered := mustCoordinator(t, dir, Options{})
 	loaded := recovered.Task("sandbox")
 	if loaded == nil {
-		t.Fatal("durable intent was lost")
+		t.Fatal("persisted intent was lost")
 	}
 	r := loaded.Snapshot()
 	if !loaded.AllocationStarted() || !reflect.DeepEqual(e, r.Evidence) {
@@ -151,7 +151,7 @@ func TestRecoverPersistedIntentAndEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	if mustCoordinator(t, dir, Options{}).Pending("sandbox") {
-		t.Fatal("successful cleanup left a durable intent")
+		t.Fatal("successful cleanup left a persisted intent")
 	}
 }
 
@@ -332,7 +332,7 @@ func TestCompleteRemovesIntentAndRetiresTask(t *testing.T) {
 		t.Fatal("stale task mutated a retired intent")
 	}
 	if mustCoordinator(t, dir, Options{}).Pending(task.ID()) {
-		t.Fatal("completion left a durable intent")
+		t.Fatal("completion left a persisted intent")
 	}
 }
 
@@ -737,32 +737,39 @@ func TestLoadFailureFailsNew(t *testing.T) {
 }
 
 func TestBoltStoreRoundTripAndInvalidRecord(t *testing.T) {
-	dir := t.TempDir()
-	db := storeForDir(t, dir)
+	base := filepath.Join(t.TempDir(), "db")
+	db, err := utils.NewCubeStoreExt(base, "meta.db", 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
 	store := NewBoltStore(db)
 	r := Record{Version: 1, ID: "sandbox", Namespace: "default", RequestID: "req", Recovery: json.RawMessage(`{"k":"v"}`)}
 	if err := store.Save(r); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Set(IntentBucket, "corrupt", []byte("{")); err != nil {
-		t.Fatal(err)
+	invalid := map[string][]byte{
+		"corrupt":        []byte("{"),
+		"empty-id":       []byte(`{"version":1}`),
+		"mismatch":       []byte(`{"version":1,"sandbox_id":"other"}`),
+		"bad-identity":   []byte(`{"version":1,"sandbox_id":"bad-identity","evidence":{"identities":[{"pid":1,"start_time":1}]}}`),
+		"bad-unresolved": []byte(`{"version":1,"sandbox_id":"bad-unresolved","evidence":{"unresolved":[{"pid":100,"trusted":true,"identity":{"pid":999,"start_time":1}}]}}`),
 	}
-	if err := db.Set(IntentBucket, "empty-id", []byte(`{"version":1}`)); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Set(IntentBucket, "mismatch", []byte(`{"version":1,"sandbox_id":"other"}`)); err != nil {
-		t.Fatal(err)
+	for key, raw := range invalid {
+		if err := db.Set(IntentBucket, key, raw); err != nil {
+			t.Fatal(err)
+		}
 	}
 	loaded, err := store.LoadAll()
 	if err != nil || len(loaded) != 1 || loaded[0].ID != "sandbox" || string(loaded[0].Recovery) != `{"k":"v"}` {
 		t.Fatalf("loaded=%+v err=%v", loaded, err)
 	}
 
-	// Reopen the physical bbolt file to model a Cubelet restart.
+	// Reopen the physical 10-shard bbolt files to model a Cubelet restart.
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := utils.NewCubeStore(filepath.Join(dir, "meta.db"), nil)
+	reopened, err := utils.NewCubeStoreExt(base, "meta.db", 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -772,13 +779,21 @@ func TestBoltStoreRoundTripAndInvalidRecord(t *testing.T) {
 	if err != nil || len(loaded) != 1 || loaded[0].ID != "sandbox" || string(loaded[0].Recovery) != `{"k":"v"}` {
 		t.Fatalf("loaded after reopen=%+v err=%v", loaded, err)
 	}
-	for _, key := range []string{"corrupt", "empty-id", "mismatch"} {
+	for key := range invalid {
 		if err := reopened.Delete(IntentBucket, key); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := store.Save(Record{}); err == nil {
-		t.Fatal("saved a record without ID")
+	badRecords := []Record{
+		{},
+		{Version: 1, ID: "../evil"},
+		{Version: 1, ID: "bad-pid", Evidence: Evidence{Identities: []Identity{{PID: 1, StartTime: 1}}}},
+		{Version: 1, ID: "bad-unresolved", Evidence: Evidence{Unresolved: []Candidate{{PID: 100, Identity: &Identity{PID: 999, StartTime: 1}}}}},
+	}
+	for _, rec := range badRecords {
+		if err := store.Save(rec); err == nil {
+			t.Fatalf("Save accepted invalid record %+v", rec)
+		}
 	}
 	if err := store.Remove("missing"); err != nil {
 		t.Fatalf("removing a missing intent must be idempotent: %v", err)
@@ -789,6 +804,53 @@ func TestBoltStoreRoundTripAndInvalidRecord(t *testing.T) {
 	loaded, err = store.LoadAll()
 	if err != nil || len(loaded) != 0 {
 		t.Fatalf("remove left records: %+v, %v", loaded, err)
+	}
+}
+
+type removeOnceStore struct {
+	Store
+	fail atomic.Bool
+}
+
+func (s *removeOnceStore) Remove(id string) error {
+	if s.fail.CompareAndSwap(true, false) {
+		return errors.New("injected remove failure")
+	}
+	return s.Store.Remove(id)
+}
+
+func TestCleanupSuccessRetryOnlyRemovesIntent(t *testing.T) {
+	dir := t.TempDir()
+	var executes atomic.Int32
+	c := mustCoordinator(t, dir, Options{Execute: func(context.Context, *Task) error {
+		executes.Add(1)
+		return nil
+	}})
+	base := c.store
+	store := &removeOnceStore{Store: base}
+	store.fail.Store(true)
+	c.store = store
+	task := mustPrepare(t, c, "sandbox")
+	if err := task.BeginAllocation(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Activate(task.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Join(t.Context(), task.ID()); err == nil {
+		t.Fatal("expected injected remove failure")
+	}
+	if executes.Load() != 1 || !c.Pending(task.ID()) {
+		t.Fatalf("executes=%d pending=%v", executes.Load(), c.Pending(task.ID()))
+	}
+	if err := c.Join(t.Context(), task.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if executes.Load() != 1 {
+		t.Fatalf("cleanup re-executed after intent removal failed: executes=%d", executes.Load())
+	}
+	if c.Pending(task.ID()) {
+		t.Fatal("task remained pending after successful intent removal")
 	}
 }
 
@@ -806,40 +868,5 @@ func TestRememberRequiresAllocation(t *testing.T) {
 	}
 	if _, err := task.Remember(Evidence{Identities: []Identity{{PID: 42, StartTime: 123}}}); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestPrepareLazyDefersRecoverySerializationUntilAllocation(t *testing.T) {
-	c := mustCoordinator(t, t.TempDir(), Options{})
-	calls := 0
-	task, err := c.PrepareLazy("sandbox", "default", "request", func() (json.RawMessage, error) {
-		calls++
-		return json.RawMessage(`{"paused":"original"}`), nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if calls != 0 {
-		t.Fatalf("PrepareLazy serialized recovery eagerly: calls=%d", calls)
-	}
-	if err := c.Complete(task); err != nil {
-		t.Fatal(err)
-	}
-	if calls != 0 {
-		t.Fatalf("untouched task serialized recovery: calls=%d", calls)
-	}
-
-	task, err = c.PrepareLazy("sandbox", "default", "request", func() (json.RawMessage, error) {
-		calls++
-		return json.RawMessage(`{"paused":"original"}`), nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := task.BeginAllocation(); err != nil {
-		t.Fatal(err)
-	}
-	if calls != 1 || string(task.Snapshot().Recovery) != `{"paused":"original"}` {
-		t.Fatalf("calls=%d recovery=%s", calls, task.Snapshot().Recovery)
 	}
 }

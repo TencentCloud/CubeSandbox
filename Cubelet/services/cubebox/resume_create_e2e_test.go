@@ -362,7 +362,7 @@ func TestCreateFromPauseEarlyStepFailurePreservesPausedTombstone(t *testing.T) {
 func TestCreateFromPauseWithoutCoordinatorRetainsLegacyFailover(t *testing.T) {
 	paused := resumableForCreateTest("sb-legacy-resume", "1000m", "2Gi")
 	flow := &fakeCreateFlow{onCreate: func(opts *workflow.CreateContext) error {
-		require.Nil(t, opts.RollbackTask, "no durable owner must mean ordinary workflow failover")
+		require.Nil(t, opts.RollbackTask, "no persisted owner must mean ordinary workflow failover")
 		require.True(t, opts.Failover)
 		return nil
 	}}
@@ -429,7 +429,7 @@ func TestDurableResumeReportsSynchronousVolumeRollback(t *testing.T) {
 	require.Equal(t, "true", string(rsp.ExtInfo[cubeboxpb.ExtVolumeCreateRolledBack]))
 	require.Contains(t, string(rsp.ExtInfo[constants.CubeExtVolumeRefEvents]), "vol-a")
 	require.Equal(t, 1, release.calls)
-	require.False(t, coordinator.Pending(paused.ID), "successful synchronous cleanup must retire the durable intent")
+	require.False(t, coordinator.Pending(paused.ID), "successful synchronous cleanup must retire the persisted intent")
 }
 
 type resumeVolumeReceiptFlow struct {
@@ -440,7 +440,7 @@ type resumeVolumeReceiptFlow struct {
 func (f *resumeVolumeReceiptFlow) Destroy(_ context.Context, opts *workflow.DestroyContext) error {
 	f.calls++
 	if opts.CreateVolumeRollback == nil || opts.Rollback == nil {
-		return errors.New("missing volume receipt owner or durable runtime evidence")
+		return errors.New("missing volume receipt owner or persisted runtime evidence")
 	}
 	opts.CreateVolumeRollback.PluginVolumeRollback = []workflow.VolumeRefEvent{{VolumeID: "vol-a", Referenced: 0}}
 	return nil
@@ -449,7 +449,7 @@ func (f *resumeVolumeReceiptFlow) Destroy(_ context.Context, opts *workflow.Dest
 func TestDurableRollbackPreservesPausedAdmissionIncludingRestart(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		t.Run(map[bool]string{false: "early create failure", true: "crash before create"}[restart], func(t *testing.T) {
-			paused := resumableForCreateTest("sb-durable-paused", "1000m", "2Gi")
+			paused := resumableForCreateTest("sb-persisted-paused", "1000m", "2Gi")
 			rows := []*cubeboxstore.CubeBox{runningForCreateTest("run-1"), runningForCreateTest("run-2"), runningForCreateTest("run-3"), paused}
 			flow := &fakeCreateFlow{createErr: errors.New("storage step failed")}
 			s, view := resumeCreateService(t, paused, rows, flow, 1.0, 16000, "8Gi")

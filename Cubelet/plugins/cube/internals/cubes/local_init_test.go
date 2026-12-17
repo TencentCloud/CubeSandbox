@@ -27,8 +27,10 @@ func TestLocalInitAndRollbackStoreAreConcurrencySafe(t *testing.T) {
 	})
 
 	store := l.RollbackStore()
-	require.NoError(t, store.Save(rollback.Record{Version: 1, ID: "sandbox", RequestID: "req"}))
+	require.NoError(t, store.Save(rollback.Record{Version: 1, ID: "keep", RequestID: "req"}))
 
+	// Init is what InitHost calls to reopen the CubeStore; persisted intents
+	// must survive concurrent reinitialization and other writers.
 	var wg sync.WaitGroup
 	errs := make(chan error, 72)
 	for range 8 {
@@ -37,9 +39,9 @@ func TestLocalInitAndRollbackStoreAreConcurrencySafe(t *testing.T) {
 		})
 		for range 8 {
 			wg.Go(func() {
-				_ = store.Save(rollback.Record{Version: 1, ID: "sandbox", RequestID: "req"})
+				_ = store.Save(rollback.Record{Version: 1, ID: "churn", RequestID: "req"})
 				_, _ = store.LoadAll()
-				_ = store.Remove("sandbox")
+				_ = store.Remove("churn")
 			})
 		}
 	}
@@ -49,8 +51,10 @@ func TestLocalInitAndRollbackStoreAreConcurrencySafe(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	_, err := store.LoadAll()
+	records, err := store.LoadAll()
 	require.NoError(t, err)
+	require.Len(t, records, 1)
+	require.Equal(t, "keep", records[0].ID)
 }
 
 func TestLocalInitReturnsInitErrorAndLeavesStoreUnavailable(t *testing.T) {

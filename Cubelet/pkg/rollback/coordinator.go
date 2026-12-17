@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Tencent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package rollback coordinates durable, single-owner cleanup tasks. Callers
+// Package rollback coordinates single-owner resume cleanup tasks. Callers
 // supply the resource lock and cleanup operation; scheduling never releases
 // resources or forgets a task merely because its retry budget was exhausted.
 package rollback
@@ -72,7 +72,8 @@ type Options struct {
 	OnFailure    func(Record, error)
 }
 
-// Store persists the minimal set of in-flight resume intents.
+// Store persists in-flight resume intents. The production CubeStore bbolt is
+// NoSync: records survive process crashes but are not power-loss durable.
 type Store interface {
 	LoadAll() ([]Record, error)
 	Save(Record) error
@@ -105,16 +106,16 @@ type Coordinator struct {
 }
 
 type Task struct {
-	preparing  atomic.Bool // read-side phase; store I/O must not block List
-	id         string      // immutable task identity, independent of record updates
-	mu         sync.Mutex
-	owner      *Coordinator
-	record     Record
-	recoveryFn func() (json.RawMessage, error)
-	// allocated is true only after BeginAllocation persisted the intent (or the
-	// task was recovered from the store). It is never persisted as a field:
-	// a stored record already means allocation started.
+	preparing atomic.Bool // read-side phase; store I/O must not block List
+	id        string      // immutable task identity, independent of record updates
+	mu        sync.Mutex
+	owner     *Coordinator
+	record    Record
+	// allocated is true after BeginAllocation saved the intent or when the task
+	// was recovered from the store.
 	allocated bool
+	// cleaned marks Execute succeeded so retries only remove the intent.
+	cleaned atomic.Bool
 	// Keep scheduling and DELETE waiters independent of store I/O under mu.
 	attemptMu sync.Mutex
 	done      chan struct{}
@@ -155,9 +156,6 @@ func New(store Store, opts Options) (*Coordinator, error) {
 		return nil, err
 	}
 	for _, r := range records {
-		if r.ID == "" {
-			return nil, errors.New("rollback store returned a record without an ID")
-		}
 		c.tasks[r.ID] = &Task{id: r.ID, owner: c, record: r, allocated: true}
 	}
 	c.publishTasks()
@@ -174,17 +172,6 @@ func (c *Coordinator) lockID(id string) func() {
 // until BeginAllocation acquires the workflow limiter there is no side effect
 // to recover, and a crash during this window leaves the PAUSED row untouched.
 func (c *Coordinator) Prepare(id, namespace, requestID string, recovery json.RawMessage) (*Task, error) {
-	return c.prepare(id, namespace, requestID, slices.Clone(recovery), nil)
-}
-
-// PrepareLazy registers an intent whose recovery payload is serialized only
-// when BeginAllocation actually persists it. A limiter-rejected attempt never
-// pays for encoding the paused snapshot.
-func (c *Coordinator) PrepareLazy(id, namespace, requestID string, recovery func() (json.RawMessage, error)) (*Task, error) {
-	return c.prepare(id, namespace, requestID, nil, recovery)
-}
-
-func (c *Coordinator) prepare(id, namespace, requestID string, recovery json.RawMessage, recoveryFn func() (json.RawMessage, error)) (*Task, error) {
 	if id == "" {
 		return nil, errors.New("empty rollback sandbox ID")
 	}
@@ -193,8 +180,8 @@ func (c *Coordinator) prepare(id, namespace, requestID string, recovery json.Raw
 	if c.Pending(id) {
 		return nil, fmt.Errorf("rollback for %s is pending", id)
 	}
-	r := Record{Version: 1, ID: id, Namespace: namespace, RequestID: requestID, Recovery: recovery}
-	t := &Task{id: r.ID, owner: c, record: r, recoveryFn: recoveryFn}
+	r := Record{Version: 1, ID: id, Namespace: namespace, RequestID: requestID, Recovery: slices.Clone(recovery)}
+	t := &Task{id: r.ID, owner: c, record: r}
 	t.preparing.Store(true)
 	c.mu.Lock()
 	c.tasks[id] = t
@@ -317,8 +304,8 @@ func mergeIdentities(next, prev []Identity) []Identity {
 	return out
 }
 
-// BeginAllocation is the single hot-path write. It commits before the create
-// workflow can replace a row or acquire resources.
+// BeginAllocation is the single hot-path write. It saves the intent before
+// the create workflow can replace a row or acquire resources.
 func (t *Task) BeginAllocation() error {
 	unlock := t.owner.lockID(t.id)
 	defer unlock()
@@ -332,14 +319,6 @@ func (t *Task) BeginAllocation() error {
 	}
 	if t.allocated {
 		return nil
-	}
-	if t.recoveryFn != nil {
-		recovery, err := t.recoveryFn()
-		if err != nil {
-			return persistErr(err)
-		}
-		t.record.Recovery = recovery
-		t.recoveryFn = nil
 	}
 	if err := t.owner.store.Save(t.record); err != nil {
 		return persistErr(err)
@@ -504,8 +483,11 @@ func (c *Coordinator) execute(t *Task, done chan struct{}) {
 	}
 	ctx, cancel := context.WithTimeout(c.opts.Context, c.opts.Timeout)
 	defer cancel()
-	if t.AllocationStarted() {
+	if t.AllocationStarted() && !t.cleaned.Load() {
 		err = c.opts.Execute(ctx, t)
+		if err == nil {
+			t.cleaned.Store(true)
+		}
 	}
 	if err == nil {
 		err = c.Complete(t)

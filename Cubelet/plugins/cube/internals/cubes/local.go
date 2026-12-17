@@ -17,6 +17,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/api/services/multimetadb/v1"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cdp"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/rollback"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
@@ -129,8 +130,7 @@ func (k rollbackKV) Delete(bucket, key string) error {
 	return db.Delete(bucket, key)
 }
 
-// RollbackStore exposes the resume-intent bucket backed by the same sharded
-// CubeStore as sandbox/v1.
+// RollbackStore returns the CubeStore-backed rollback store.
 func (l *local) RollbackStore() rollback.Store {
 	return rollback.NewBoltStore(rollbackKV{l})
 }
@@ -291,6 +291,7 @@ func (l *local) FindContainerOfCubebox(ctx context.Context, id string) (cntr *cu
 func (l *local) List() []*cubeboxstore.CubeBox {
 	store, unlock, err := l.lockStore()
 	if err != nil {
+		log.G(context.Background()).Errorf("list cubeboxes: %v", err)
 		return nil
 	}
 	defer unlock()
