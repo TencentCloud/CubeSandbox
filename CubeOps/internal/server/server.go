@@ -255,8 +255,8 @@ func requestLogger() gin.HandlerFunc {
 		start := time.Now()
 		requestID := requestIDFromHeader(c)
 		caller := callerFromHeader(c)
-		// Only /health is a routed liveness endpoint; treating the unrouted
-		// /ready as a probe would silently drop its 404 from the logs.
+		// /health and /metrics are routed probe/scrape endpoints; treating the
+		// unrouted /ready as a probe would silently drop its 404 from the logs.
 		isProbe := c.Request.URL.Path == "/health" || c.Request.URL.Path == "/metrics"
 		if isProbe {
 			caller = "probe"

@@ -142,7 +142,7 @@ fn print_usage() {
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend ublk --listen ADDR:PORT --backend local --dir DIR\n\n\
-         Common: --threads N --conn-batch N --metrics --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
+         Common: --threads N --conn-batch N --metrics --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
          \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
          \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
          Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N]\n\

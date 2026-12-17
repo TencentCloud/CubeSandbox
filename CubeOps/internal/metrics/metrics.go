@@ -67,12 +67,6 @@ func refreshNodeStatus(parent context.Context, fn NodeStatusProvider) {
 // background so Prometheus scrapes never trigger full DB/Redis scans inline.
 func StartNodeStatusPoller(ctx context.Context, interval time.Duration, fn NodeStatusProvider) {
 	ensureRegistered()
-	if fn == nil {
-		return
-	}
-	if interval <= 0 {
-		interval = 30 * time.Second
-	}
 	go func() {
 		refreshNodeStatus(ctx, fn)
 		ticker := time.NewTicker(interval)

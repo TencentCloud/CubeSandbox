@@ -112,6 +112,14 @@ Requests that never reach a sandbox, such as errors CubeProxy returns itself, ar
 
 The histogram uses the `route`, `method`, and `result` labels. The current buckets range from `0.001` seconds through `8.192` seconds, plus `+Inf`.
 
+### `cube_proxy_route_cache_total`
+
+Counter of sandbox route-cache lookups labeled by `result` (`hit`, `miss`, `stale_hit`).
+
+### `cube_proxy_redis_errors_total`
+
+Counter of Redis metadata lookup errors encountered while resolving sandbox routes.
+
 ## Current collection scope
 
 The current implementation records only these normalized routes:

@@ -143,6 +143,8 @@ CUBE_METRICS_PROM_CONFIG=./cubesandbox-prometheus-scrape.yml \
   ./deploy/one-click/observability/install.sh prometheus scrape-job
 ```
 
+Note: `CUBE_METRICS_NODE_LIST` only emits per-node Cubelet (`cubesandbox-resource`, `cubesandbox-network`, `cubesandbox-cubelet`) jobs. On multi-node deployments, run `scrape-job` once more on the control-plane host without `CUBE_METRICS_NODE_LIST` to generate the `cubesandbox-components` job.
+
 A separate job allows scrape intervals, timeouts, and `metric_relabel_configs` to be tuned without changing Cubelet's generic metrics job.
 
 The resource endpoint processes at most two scrapes concurrently. Requests above this limit receive HTTP 503 so overlapping large responses cannot consume unbounded Cubelet CPU and memory. A normal single Prometheus scrape job does not hit this limit. If 503 responses occur, check for duplicate Prometheus jobs or concurrent manual scrapes of the same node.

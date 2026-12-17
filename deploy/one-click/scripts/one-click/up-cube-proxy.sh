@@ -241,13 +241,24 @@ fi
 compose_run down --remove-orphans >/dev/null 2>&1 || true
 docker_rm_if_exists "${CUBE_PROXY_CONTAINER_NAME}"
 
-# Host networking: HTTP/HTTPS/gRPC/admin must be free. Name the specific
-# override variable so a collision on 80 does not tell the operator to change
-# CUBE_PROXY_ADMIN_PORT.
-for entry in "${CUBE_PROXY_HTTP_PORT}:CUBE_PROXY_HTTP_PORT" \
-             "${CUBE_PROXY_HTTPS_PORT}:CUBE_PROXY_HTTPS_PORT" \
-             "${CUBE_PROXY_GRPC_PORT}:CUBE_PROXY_GRPC_PORT" \
-             "${CUBE_PROXY_ADMIN_PORT}:CUBE_PROXY_ADMIN_PORT"; do
+# Host networking: HTTP/HTTPS/gRPC/admin (and metrics when enabled) must be
+# free. Name the specific override variable so a collision on 80 does not tell
+# the operator to change CUBE_PROXY_ADMIN_PORT.
+proxy_ports=(
+  "${CUBE_PROXY_HTTP_PORT}:CUBE_PROXY_HTTP_PORT"
+  "${CUBE_PROXY_HTTPS_PORT}:CUBE_PROXY_HTTPS_PORT"
+  "${CUBE_PROXY_GRPC_PORT}:CUBE_PROXY_GRPC_PORT"
+  "${CUBE_PROXY_ADMIN_PORT}:CUBE_PROXY_ADMIN_PORT"
+)
+case "${CUBE_PROXY_METRICS_ENABLE,,}" in
+  1|on|true|yes)
+    metrics_port="${CUBE_PROXY_METRICS_LISTEN##*:}"
+    if [[ "${metrics_port}" =~ ^[0-9]+$ ]]; then
+      proxy_ports+=("${metrics_port}:CUBE_PROXY_METRICS_LISTEN")
+    fi
+    ;;
+esac
+for entry in "${proxy_ports[@]}"; do
   port="${entry%%:*}"
   override_var="${entry##*:}"
   if command_output_contains_fixed_string "LISTEN" ss -lnt "( sport = :${port} )"; then

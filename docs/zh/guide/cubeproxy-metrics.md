@@ -112,6 +112,14 @@ cube_proxy_upstream_response_seconds_count{...}
 
 该 Histogram 使用 `route`、`method` 和 `result` 标签。当前 bucket 的范围从 `0.001` 秒到 `8.192` 秒，并包含 `+Inf`。
 
+### `cube_proxy_route_cache_total`
+
+沙箱路由缓存查询计数器，按 `result`（`hit`、`miss`、`stale_hit`）区分。
+
+### `cube_proxy_redis_errors_total`
+
+解析沙箱路由元数据时的 Redis 错误计数器。
+
 ## 当前采集范围
 
 当前实现只记录以下归一化路由：

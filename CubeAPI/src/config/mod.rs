@@ -190,7 +190,6 @@ impl ServerConfig {
             .build()?
             .try_deserialize()?;
         cfg.metrics_bind_explicit = std::env::var_os("CUBE_API_METRICS_BIND").is_some()
-            || std::env::var_os("METRICS_BIND").is_some()
             || cfg.metrics_bind.trim() != DEFAULT_METRICS_BIND;
         Ok(cfg)
     }

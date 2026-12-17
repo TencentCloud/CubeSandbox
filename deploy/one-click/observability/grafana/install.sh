@@ -164,9 +164,6 @@ prometheus_url() {
 }
 
 logs_enabled() {
-  if [[ -z "${CUBE_LOGS_ENABLED:-}" && ( -n "${CUBE_GRAFANA_LOKI_URL:-}" || -n "${CUBE_GRAFANA_ES_URL:-}" ) ]]; then
-    return 0
-  fi
   obs_logs_enabled
 }
 
