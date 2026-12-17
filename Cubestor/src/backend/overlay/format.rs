@@ -86,7 +86,7 @@ pub const CUBESTOR_L_F_DELTA: u64 = 0x2;
 pub const CUBESTOR_L_F_FALLBACK: u64 = 0x4;
 /// Local header. Local file is eligible for level-2 reclaim when its shared
 /// baseline is `FULL` (automatically set on `sync` and overlay `import`, or
-/// explicitly set via `prepare` / `clone` / `set-local-flags`).
+/// explicitly set via `prepare` / `set-local-flags`).
 pub const CUBESTOR_L_F_RECLAIMABLE: u64 = 0x8;
 /// Local header. Volume-level read-only marker: rejects device writes with
 /// `EROFS` while keeping `shared -> local` read copy-up caching enabled

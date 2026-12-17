@@ -1456,6 +1456,183 @@ fn check_cache_materialization(env: &TestEnv, conf: &str) {
 }
 
 #[test]
+fn test_policy_flags_prepare_requires_requested_bits() {
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("flags-prepare");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        let ok = |args: &[&str]| cache_cli_ok(conf, args);
+        let path = env.local.join("vol");
+        ok(&["create", "--name", "vol", "--size", "64K"]);
+        ok(&["sync", "--name", "vol"]);
+        fs::remove_file(&path).unwrap();
+        ok(&["prepare", "--name", "vol"]);
+        let both = ["prepare", "--name", "vol", "--readonly", "--reclaimable"];
+        let ro = ["prepare", "--name", "vol", "--readonly"];
+        let original = fs::read(&path).unwrap();
+        cache_cli_err(conf, &ro, "--readonly conflict");
+        cache_cli_err(conf, &both, "--readonly conflict");
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        ok(&["set-local-flags", "--name", "vol", "--readonly"]);
+        let readonly = fs::read(&path).unwrap();
+        ok(&ro);
+        cache_cli_err(conf, &both, "--reclaimable conflict");
+        assert_eq!(fs::read(&path).unwrap(), readonly);
+        ok(&[
+            "set-local-flags",
+            "--file",
+            path.to_str().unwrap(),
+            "--reclaimable",
+        ]);
+        let tagged = fs::read(&path).unwrap();
+        ok(&both);
+        ok(&ro);
+        ok(&["prepare", "--name", "vol"]);
+        assert_eq!(fs::read(&path).unwrap(), tagged);
+    }
+}
+
+#[test]
+fn test_policy_flags_standalone_check_preserves_overlay() {
+    use cubestor::core::IoFlags;
+    use cubestor::Backend;
+
+    let env = TestEnv::new("flags-check");
+    let conf = local_cache_config(&env, "overlay");
+    let conf = conf.to_str().unwrap();
+    let ok = |args: &[&str]| cache_cli_ok(conf, args);
+    let raw = env.root.join("raw");
+    fs::write(&raw, [7; 4096]).unwrap();
+    ok(&[
+        "import",
+        "--file",
+        raw.to_str().unwrap(),
+        "--name",
+        "imported",
+    ]);
+    ok(&["create", "--size", "64K", "--name", "synced"]);
+    ok(&["sync", "--name", "synced"]);
+    ok(&["create", "--size", "64K", "--name", "cache"]);
+    ok(&["sync", "--name", "cache"]);
+    fs::remove_file(env.local.join("cache")).unwrap();
+    ok(&["prepare", "--name", "cache", "--readonly", "--reclaimable"]);
+    for name in ["imported", "synced", "cache"] {
+        let path = env.local.join(name);
+        let original = fs::read(&path).unwrap();
+        let file = path.to_str().unwrap();
+        let dir = env.local.to_str().unwrap();
+        for args in [
+            &["check", "--file", file][..],
+            &["check", "--dir", dir, "--name", name],
+            &["check", "--fix", "--file", file],
+            &["check", "--fix", "--dir", dir, "--name", name],
+        ] {
+            let (rc, out, err) = run_cli(args);
+            assert_eq!(rc, 0, "{args:?}: {out} {err}");
+            assert!(out.contains("status clean"), "{out}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    ok(&[
+        "clear-local-flags",
+        "--name",
+        "synced",
+        "--readonly",
+        "--reclaimable",
+    ]);
+    {
+        let backend = OverlayBackend::open(&env.local, &env.shared, false).unwrap();
+        let session = backend.open("synced", false).unwrap();
+        assert!(!session.info().writable);
+        let err = session
+            .pwrite(&[1; 4096], 0, IoFlags::default())
+            .unwrap_err();
+        assert_eq!(err.errno, libc::EROFS);
+    }
+    let report = ok(&["reclaim", "--level", "0"]);
+    for (name, reason) in [("synced", "synced"), ("cache", "reclaimable")] {
+        assert!(
+            report
+                .lines()
+                .any(|line| line.contains(&format!("name={name} "))
+                    && line.contains(&format!("reason={reason}"))),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn test_policy_flags_local_and_ambiguous_paths() {
+    use cubestor::backend::overlay::format::{
+        CUBESTOR_LOCAL_OFF_FLAGS, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+    };
+    let env = TestEnv::new("flags-local");
+    let conf = local_cache_config(&env, "local");
+    let conf = conf.to_str().unwrap();
+    let path = env.local.join("vol");
+    let file = path.to_str().unwrap();
+    cache_cli_ok(conf, &["create", "--name", "vol", "--size", "64K"]);
+    let original = fs::read(&path).unwrap();
+    for flag in ["--readonly", "--reclaimable"] {
+        cache_cli_err(conf, &["prepare", "--name", "vol", flag], "local prepare");
+        let (rc, _, err) = run_cli(&["local", "prepare", "--name", "vol", flag]);
+        assert_ne!(rc, 0, "{flag}");
+        assert!(err.contains(flag), "{err}");
+    }
+    let set = [
+        "set-local-flags",
+        "--file",
+        file,
+        "--readonly",
+        "--reclaimable",
+    ];
+    cache_cli_err(conf, &set, "overlay");
+    for args in [
+        &set[..],
+        &[
+            "set-local-flags",
+            "--dir",
+            env.local.to_str().unwrap(),
+            "--name",
+            "vol",
+            "--readonly",
+            "--reclaimable",
+        ],
+    ] {
+        let (rc, _, err) = run_cli(args);
+        assert_ne!(rc, 0);
+        assert!(err.contains("overlay"), "{err}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    // Even without backend context, RECLAIMABLE alone must be repaired.
+    let mut inconsistent = original.clone();
+    let off = image_header(&path).local_header_begin as usize + CUBESTOR_LOCAL_OFF_FLAGS;
+    inconsistent[off..off + 8].copy_from_slice(&CUBESTOR_L_F_RECLAIMABLE.to_le_bytes());
+    fs::write(&path, inconsistent).unwrap();
+    let (rc, out, err) = run_cli(&["check", "--fix", "--file", file]);
+    assert_eq!(rc, 0, "{out} {err}");
+    assert!(out.contains("RECLAIMABLE without READONLY"), "{out}");
+    assert_eq!(image_header(&path).local_flags, 0);
+
+    // The same local header can occur in either backend. Only an explicit
+    // local check may remove RECLAIMABLE from an otherwise valid pair.
+    for check in [&["local", "check"][..], &["--config", conf, "check"]] {
+        let (rc, _, err) = run_cli(&[&["overlay"][..], &set].concat());
+        assert_eq!(rc, 0, "{err}");
+        let flags = image_header(&path).local_flags;
+        assert_ne!(flags & CUBESTOR_L_F_RECLAIMABLE, 0);
+        let (rc, out, _) = run_cli(&[check, &["--file", file]].concat());
+        assert_eq!(rc, 1, "{out}");
+        assert!(out.contains("invalid on local-backend"), "{out}");
+        let (rc, out, err) = run_cli(&[check, &["--fix", "--file", file]].concat());
+        assert_eq!(rc, 0, "{out} {err}");
+        assert_eq!(image_header(&path).local_flags, CUBESTOR_L_F_READONLY);
+    }
+}
+
+#[test]
 fn test_local_cache_local_prepare_distinguishes_values_from_options() {
     let env = TestEnv::new("cache-local-prepare");
     let conf = local_cache_config(&env, "local");
@@ -1933,9 +2110,8 @@ fn test_priority_type_reclaim_and_prepare() {
         0
     );
 
-    // Sync sets CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY on the published
-    // local image; plain clone does not inherit them on the new writable child,
-    // while `clone --readonly --reclaimable` explicitly sets both policy flags.
+    // A clone never inherits the parent's policy flags. Even a read-only
+    // child may have private data until its own sync publishes it.
     assert_eq!(
         image_header(&env.local.join("source")).local_flags
             & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
@@ -1970,18 +2146,16 @@ fn test_priority_type_reclaim_and_prepare() {
         "--shared-dir",
         shared,
         "--readonly",
-        "--reclaimable",
         "clonevol",
-        "child-ro-cache",
+        "child-ro",
     ]);
     assert_eq!(rc, 0, "{err}");
     assert_eq!(
-        image_header(&env.local.join("child-ro-cache")).local_flags
+        image_header(&env.local.join("child-ro")).local_flags
             & cubestor::backend::overlay::format::CUBESTOR_USER_LOCAL_FLAG_MASK,
         cubestor::backend::overlay::format::CUBESTOR_L_F_READONLY
-            | cubestor::backend::overlay::format::CUBESTOR_L_F_RECLAIMABLE
     );
-    // Clean up child-ro-cache so only expected volumes remain for reclaim checks below.
+    // Clean up the child so only expected volumes remain for reclaim checks below.
     let (rc, _, err) = run_cli(&[
         "delete",
         "--local-dir",
@@ -1989,25 +2163,22 @@ fn test_priority_type_reclaim_and_prepare() {
         "--dir",
         shared,
         "--name",
-        "child-ro-cache",
+        "child-ro",
     ]);
     assert_eq!(rc, 0, "{err}");
 
-    // Writable volumes cannot carry RECLAIMABLE: `--reclaimable` without `--readonly`
-    // is rejected on `clone`, `prepare`, and `set-local-flags`, and clearing `--readonly`
-    // while `RECLAIMABLE` remains set is also rejected.
-    let (rc, _, err) = run_cli(&[
-        "clone",
-        "--local-dir",
-        local,
-        "--shared-dir",
-        shared,
-        "--reclaimable",
-        "clonevol",
-        "child-bad-reclaim",
-    ]);
-    assert_ne!(rc, 0, "clone --reclaimable without --readonly must fail");
-    assert!(err.contains("--reclaimable requires --readonly"), "{err}");
+    for readonly in [true, false] {
+        let mut args = vec!["clone", "--local-dir", local, "--shared-dir", shared];
+        if readonly {
+            args.push("--readonly");
+        }
+        args.extend(["--reclaimable", "clonevol", "child-bad-reclaim"]);
+        let (rc, _, err) = run_cli(&args);
+        assert_ne!(rc, 0, "{args:?} must fail");
+        assert!(err.contains("unknown option '--reclaimable'"), "{err}");
+        assert!(!env.local.join("child-bad-reclaim").exists());
+        assert!(!env.shared.join("child-bad-reclaim").exists());
+    }
 
     let (rc, _, err) = run_cli(&[
         "set-local-flags",
@@ -2596,10 +2767,7 @@ fn test_local_backend_priority_and_reclaim_rejected() {
         "--reclaimable",
     ]);
     assert_ne!(rc, 0);
-    assert!(
-        err.contains("reclaimable is only supported by the overlay backend"),
-        "{err}"
-    );
+    assert!(err.contains("unknown option '--reclaimable'"), "{err}");
     let (rc, _, err) = run_cli(&[
         "--config",
         cfg,

@@ -37,14 +37,14 @@ priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint
 典型分工与生命周期：
 
 1. **自动置位（`sync` / overlay `import`）**：发布完成后，源节点本地层同时获得 `SYNCED`、`CUBESTOR_L_F_RECLAIMABLE` 与 `CUBESTOR_L_F_READONLY`（`SYNCED` 自身仍保持已发布不可写语义；同时置 `READONLY` 使源节点与跨节点只读缓存呈现一致的策略标记）。
-2. **控制面显式打标（`prepare` / `clone` / `set-local-flags` / `clear-local-flags`）**：普通 `prepare` / `clone` 默认不自动打 `RECLAIMABLE` 或 `READONLY`；控制面在物化跨节点只读缓存（如共享 OS `image`、跨节点只读 `template`/`snapshot`/`checkpoint` 父卷与内存卷）时必须同时传 `--readonly --reclaimable`（单独传 `--reclaimable` 会被拒绝；若卷仍带 `RECLAIMABLE`，单独执行 `clear-local-flags --readonly` 也会被拒绝，需一并传 `--reclaimable`）。`set-local-flags` / `clear-local-flags` 仅开放 `--readonly` / `--reclaimable`，不暴露内部位 `follow`/`delta`/`fallback`。
+2. **控制面显式打标（`prepare` / `set-local-flags` / `clear-local-flags`）**：普通 `prepare` 默认不自动打 `RECLAIMABLE` 或 `READONLY`；控制面在物化跨节点只读缓存（如共享 OS `image`、跨节点只读 `template`/`snapshot`/`checkpoint` 父卷与内存卷）时必须同时传 `--readonly --reclaimable`（单独传 `--reclaimable` 会被拒绝；若卷仍带 `RECLAIMABLE`，单独执行 `clear-local-flags --readonly` 也会被拒绝，需一并传 `--reclaimable`）。`set-local-flags` / `clear-local-flags` 仅开放 `--readonly` / `--reclaimable`，不暴露内部位 `follow`/`delta`/`fallback`。
 3. **读操作与 `shared-cache` copy-up 保持不变**：缓存共享基线的干净数据块到本地层（`CUBESTOR_FROM_SHARED`）不产生未发布写入，不会清除 `RECLAIMABLE` 或 `READONLY`。
 4. **发生未发布本地变更时自动清除 `RECLAIMABLE`**：
    - **首次设备写**（`pwrite` / `write_zeroes`）：对未标 `READONLY` 的可写卷，`stamp_device_write()` 会立刻清除内存与本地头映射中的 `RECLAIMABLE` 并置 `flags_dirty` 刷盘落盘。
    - **进入 `shared_fallback`**：`enter_shared_fallback()` 显式清除 `RECLAIMABLE`。
    - **扩容（`cubestorcli resize`）**：拒绝带 `READONLY` 的卷；对可写卷扩容后自动清除 `RECLAIMABLE`。
    - **离线修复（`cubestorcli check --fix`）**：常规元数据修复不改动合法的 `READONLY | RECLAIMABLE`（避免只读缓存修完后永久无法回收）；仅在检测到非法标志位组合（如缺少 `READONLY` 或 local 后端带 `RECLAIMABLE`）时报告并清除 `RECLAIMABLE`。
-5. **`clone` 不继承**：新克隆出来的子卷仅按 `FOLLOW`/`DELTA`（及本次显式传入的策略标记）重建 `local_flags`，不继承父卷的 `RECLAIMABLE` 或 `READONLY`。
+5. **`clone` 不继承**：子卷不继承父卷的 `RECLAIMABLE` 或 `READONLY`。由于复制的本地层可能包含未发布的写入，`clone` 支持 `--readonly`，但不接受 `--reclaimable`。子卷自身 `sync` 成功后会自动设置这两个标记。
 
 日志字段向后兼容：若 `sync_state == SYNCED` 仍输出 `reason=synced`；仅凭 `CUBESTOR_L_F_RECLAIMABLE` 满足条件时输出 `reason=reclaimable`。`0x8` 与 `0x10` 均属于本地兼容标志位，旧版本二进制会安全忽略。
 

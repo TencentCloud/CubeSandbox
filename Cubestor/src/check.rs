@@ -46,8 +46,10 @@ const SHOW_ISSUES: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// Self-contained image. It has a local header and no shared peer.
+    /// Self-contained image explicitly identified as the local backend.
     File,
+    /// Single file with a local header, possibly an overlay without its peer.
+    Standalone,
     /// Overlay local file. Shared allocation and cache flags are checked too.
     Local,
     /// Shared baseline. Its local-header page stays empty.
@@ -830,7 +832,7 @@ fn repair_local_header(image: &mut ImageFix, result: &mut CheckResult) -> Result
 
 fn synthesize_local_header(image: &mut ImageFix) -> std::result::Result<(), String> {
     image.info.local_flags = 0;
-    if image.role == Role::File {
+    if matches!(image.role, Role::File | Role::Standalone) {
         image.info.global_flags |= CUBESTOR_G_F_FULL;
         image.info.sync_state = CUBESTOR_SYNC_SYNCED;
     } else {
@@ -902,6 +904,8 @@ fn repair_header_fields(image: &mut ImageFix, result: &mut CheckResult) -> Resul
         image.info.alloc_loaded_pages = pages;
         image.local_dirty = true;
     }
+    // A standalone local header cannot prove which backend owns the image.
+    // Only the missing READONLY bit is an error independent of the backend.
     if (image.info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0
         && (image.role == Role::File || (image.info.local_flags & CUBESTOR_L_F_READONLY) == 0)
     {
