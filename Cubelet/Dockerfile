@@ -165,5 +165,5 @@ RUN printf '{"schema_version":1,"components":{"cubelet":{"version":"%s"},"cubecl
     && "${IMAGE_ROOT}/Cubelet/bin/cubecli" --help >/dev/null \
     && "${IMAGE_ROOT}/cube-vs/network/bin/cubevsmapdump" --help >/dev/null
 
-EXPOSE 9999 9998 9966
+EXPOSE 9999 9998
 ENTRYPOINT ["/usr/local/bin/cube-mntns-init", "--", "/usr/bin/tini", "--", "/usr/local/bin/component-entrypoint.sh"]
