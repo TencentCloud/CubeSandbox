@@ -100,6 +100,30 @@ If a later stream error occurs, callbacks may already have received output even
 though `Run` returns an error. Callbacks do not change timeout, cancellation, or
 exit-code handling.
 
+To run a command in the background without blocking, use `Commands.Start` (returning a `*CommandHandle`) along with `List`, `Connect`, `SendStdin`, `CloseStdin`, and `Kill`:
+
+```go
+// Start a background service without blocking
+server, err := sb.Commands().Start(ctx, "python3 -m http.server 8000", cubesandbox.CommandOptions{})
+if err != nil {
+	panic(err)
+}
+procs, _ := sb.Commands().List(ctx)
+_ = procs
+
+// Detach and reattach later by PID, or stop it cleanly
+_ = server.Disconnect()
+reattached, _ := sb.Commands().Connect(ctx, server.PID(), cubesandbox.CommandConnectOptions{})
+_, _ = reattached.Kill(ctx)
+
+// Interactive process with stdin enabled
+proc, _ := sb.Commands().Start(ctx, "cat", cubesandbox.CommandOptions{Stdin: true})
+_ = proc.SendStdin(ctx, []byte("hello\n"))
+_ = proc.CloseStdin(ctx)
+res, _ := proc.Wait()
+fmt.Println(res.Stdout, res.ExitCode)
+```
+
 ## PTY (interactive terminal)
 
 `sb.Pty()` opens a real pseudo-terminal for interactive programs that need a TTY — shells/REPLs, full-screen tools (`vim`, `top`), or agent-driven terminals. It mirrors the Python/Node `sandbox.pty` surface.

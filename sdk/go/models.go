@@ -185,13 +185,41 @@ type CommandOptions struct {
 	// User authenticates the envd process call (Basic auth). Empty defaults to
 	// "root" to match the Python SDK and avoid old-envd "no user specified".
 	User string
+	// Stdin enables stdin on the started process so Commands.SendStdin and
+	// Commands.CloseStdin can write to it.
+	Stdin bool
 
-	// OnStdout and OnStderr receive decoded output chunks while Run is reading
-	// the command stream. They run synchronously, in stream order, before Run
-	// returns, so callbacks should not block. Chunks are not necessarily lines.
-	// Output is still collected in CommandResult when callbacks are set.
+	// OnStdout and OnStderr receive decoded output chunks while Run or Start is
+	// reading the command stream. They run synchronously, in stream order, so
+	// callbacks should not block. Chunks are not necessarily lines. Output is
+	// still collected in CommandResult when callbacks are set.
 	OnStdout func(string)
 	OnStderr func(string)
+}
+
+// CommandConnectOptions configures Commands.Connect.
+type CommandConnectOptions struct {
+	// Timeout is the optional idle/server-side deadline (Connect-Timeout-Ms).
+	// Non-positive disables both.
+	Timeout  time.Duration
+	OnStdout func(string)
+	OnStderr func(string)
+}
+
+// CommandOutput is an incremental stdout/stderr chunk delivered by CommandHandle.Output.
+type CommandOutput struct {
+	Stdout string
+	Stderr string
+}
+
+// ProcessInfo describes a running process returned by Commands.List.
+type ProcessInfo struct {
+	PID  int
+	Cmd  string
+	Args []string
+	Envs map[string]string
+	Cwd  string
+	Tag  string
 }
 
 type CommandResult struct {
