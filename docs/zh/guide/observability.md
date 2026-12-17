@@ -32,7 +32,7 @@ flowchart LR
     direction TB
     Prom["Prometheus (:9092)<br/>指标存储"]
     LogStore["Loki (:3100，默认)<br/>或 Elasticsearch (:9200)<br/>日志存储（二选一）"]
-    Grafana["Grafana (:3001)<br/>4 张指标看板 + 1 张日志看板"]
+    Grafana["Grafana (:3001)<br/>5 张指标看板 + 1 张日志看板"]
     Prom --> Grafana
     LogStore --> Grafana
   end

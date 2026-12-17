@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 import json
+import re
 import unittest
 
 from generate_dashboards import CHART, COMPONENT_JOBS, LEVELS, ROOT, SOURCE, components_dashboard, dashboard, network_dashboard
@@ -47,10 +48,15 @@ class DashboardTests(unittest.TestCase):
                 "cubesandbox_guest_workload_metrics_epoch",
             ),
         }
+        source = (ROOT / "Cubelet/plugins/cube/internals/resourcemetrics/prometheus.go").read_text()
+        exported_resource_metrics = set(re.findall(r'NewDesc\("(cubesandbox_[^"]+)"', source))
+        self.assertEqual(len(exported_resource_metrics), 26)
         for level, metrics in expected_metrics.items():
             with self.subTest(level=level):
                 doc = json.loads((SOURCE / f"cubesandbox-{level}.json").read_text())
                 expressions = "\n".join(t["expr"] for p in iter_panels(doc["panels"]) for t in p.get("targets", []))
+                referenced = set(re.findall(r"cubesandbox_[a-z_]+", expressions))
+                self.assertTrue(referenced.issubset(exported_resource_metrics), referenced - exported_resource_metrics)
                 for metric in metrics:
                     self.assertIn(metric, expressions)
                 self.assertNotIn("clamp_min", expressions)
@@ -135,9 +141,14 @@ class DashboardTests(unittest.TestCase):
             self.assertIn(metric, joined)
 
     def test_network_dashboard(self):
+        source = (ROOT / "Cubelet/network/plugin_metrics.go").read_text()
+        exported_network_metrics = set(re.findall(r'NewDesc\(\s*"(cubesandbox_network_[^"]+)"', source))
+        self.assertEqual(len(exported_network_metrics), 13)
         doc = json.loads((SOURCE / "cubesandbox-network.json").read_text())
         self.assertEqual(doc, network_dashboard())
         expressions = "\n".join(t["expr"] for p in doc["panels"] for t in p.get("targets", []))
+        referenced = set(re.findall(r"cubesandbox_network_[a-z_]+", expressions))
+        self.assertTrue(referenced.issubset(exported_network_metrics), referenced - exported_network_metrics)
         for metric in (
             "cubesandbox_network_exporter_up",
             "cubesandbox_network_sandbox_ingress_bytes_total", "cubesandbox_network_sandbox_egress_bytes_total",

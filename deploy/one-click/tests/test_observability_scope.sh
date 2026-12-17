@@ -333,18 +333,21 @@ assert_prom_listen "192.168.1.20:9092" CUBE_SANDBOX_NODE_IP=192.168.1.20
 assert_prom_listen "100.64.0.10:9092" CUBE_SANDBOX_NODE_IP=100.64.0.10
 assert_prom_listen "127.0.0.1:9092" CUBE_SANDBOX_NODE_IP=198.51.100.10
 assert_prom_listen "127.0.0.1:9092" CUBE_SANDBOX_NODE_IP=172.32.0.1
+assert_prom_listen "127.0.0.1:9092" CUBE_SANDBOX_NODE_IP=010.008.0.1
 assert_prom_listen "127.0.0.1:9092"
 assert_prom_listen "127.0.0.1:19092" CUBE_SANDBOX_NODE_IP=10.0.0.10 CUBE_PROMETHEUS_LISTEN_ADDRESS=127.0.0.1:19092
 
 prom_env_file="${TMP_DIR}/prom-public.env"
 cat > "${prom_env_file}" <<'EOF'
 CUBE_SANDBOX_NODE_IP=198.51.100.10
+CUBE_PROMETHEUS_CONFIG_OUTPUT=/tmp/should-not-win.yml
 EOF
 prom_render_log="${TMP_DIR}/prom-render.log"
 env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   ONE_CLICK_RUNTIME_ENV_FILE="${prom_env_file}" \
   CUBE_PROMETHEUS_CONFIG_OUTPUT="${TMP_DIR}/prom.yml" \
   bash "${PROM_INSTALLER}" render 2>"${prom_render_log}" || fail "prometheus render with public node IP failed"
+[[ -f "${TMP_DIR}/prom.yml" ]] || fail "caller CUBE_PROMETHEUS_CONFIG_OUTPUT must win over .one-click.env"
 grep -Fq 'binding Prometheus to 127.0.0.1:9092' "${prom_render_log}" || \
   fail "prometheus render must note loopback fallback for non-private CUBE_SANDBOX_NODE_IP"
 
@@ -361,7 +364,7 @@ fi
 GRAFANA_INSTALLER="${REPO_ROOT}/deploy/one-click/observability/grafana/install.sh"
 graf_dash_err="${TMP_DIR}/graf-dash.err"
 if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
-  CUBE_GRAFANA_ADMIN_PASSWORD_FILE="${TMP_DIR}/no-admin-password" \
+  CUBE_GRAFANA_CONFIG_DIR="${TMP_DIR}/no-grafana-dir" \
   bash "${GRAFANA_INSTALLER}" dashboards 2>"${graf_dash_err}"; then
   fail "grafana dashboards must fail when no auth is provided"
 fi
@@ -373,7 +376,7 @@ fi
 
 graf_key_err="${TMP_DIR}/graf-key.err"
 env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
-  CUBE_GRAFANA_ADMIN_PASSWORD_FILE="${TMP_DIR}/no-admin-password" \
+  CUBE_GRAFANA_CONFIG_DIR="${TMP_DIR}/no-grafana-dir" \
   GRAFANA_API_KEY="glsa_dummy_token_for_config_check" \
   GRAFANA_URL="http://127.0.0.1:1" \
   bash "${GRAFANA_INSTALLER}" dashboards 2>"${graf_key_err}" || true

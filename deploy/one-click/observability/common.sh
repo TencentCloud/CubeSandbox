@@ -20,12 +20,15 @@ obs_logs_enabled() {
 }
 
 obs_is_private_ipv4() {
-  local ip="${1:-}" o1 o2 o3 o4
+  local ip="${1:-}" o1 o2 o3 o4 o
   [[ "${ip}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
   o1="${BASH_REMATCH[1]}"
   o2="${BASH_REMATCH[2]}"
   o3="${BASH_REMATCH[3]}"
   o4="${BASH_REMATCH[4]}"
+  for o in "${o1}" "${o2}" "${o3}" "${o4}"; do
+    [[ "${o}" == "0" || "${o}" != 0* ]] || return 1
+  done
   (( 10#${o1} <= 255 && 10#${o2} <= 255 && 10#${o3} <= 255 && 10#${o4} <= 255 )) || return 1
   if (( 10#${o1} == 10 )); then
     return 0

@@ -60,32 +60,24 @@ require_safe_label() {
 load_one_click_env() {
   if [[ -f "${ONE_CLICK_ENV_FILE}" ]]; then
     local -a caller_keys=() caller_values=()
-    local key
-    for key in \
-      CUBE_PROMETHEUS_LISTEN_ADDRESS \
-      CUBE_PROMETHEUS_LISTEN_ADDR \
-      CUBE_PROMETHEUS_RETENTION_TIME \
-      CUBE_PROMETHEUS_RETENTION_SIZE \
-      CUBE_PROMETHEUS_WEB_CONFIG_FILE \
-      CUBE_PROMETHEUS_HEALTH_AUTHORIZATION \
-      CUBE_SANDBOX_NODE_IP \
-      ONE_CLICK_DEPLOY_ROLE \
-      ONE_CLICK_OBSERVABILITY_ROLE \
-      CUBE_API_METRICS_BIND \
-      CUBE_OPS_BIND \
-      CUBE_PROXY_METRICS_ENABLE \
-      CUBE_PROXY_METRICS_LISTEN; do
-      if [[ -n "${!key+x}" ]]; then
-        caller_keys+=("${key}")
-        caller_values+=("${!key}")
-      fi
-    done
+    local key i had_nounset=0 had_allexport=0
+    while IFS= read -r key; do
+      caller_keys+=("${key}")
+      caller_values+=("${!key}")
+    done < <(compgen -A variable CUBE_; compgen -A variable ONE_CLICK_)
     # shellcheck disable=SC1090
+    [[ $- == *u* ]] && had_nounset=1
+    [[ $- == *a* ]] && had_allexport=1
+    set +u
     set -a
     source "${ONE_CLICK_ENV_FILE}"
-    set +a
-    local i
-    for ((i = 0; i < ${#caller_keys[@]}; i++)); do
+    if [[ "${had_allexport}" == "0" ]]; then
+      set +a
+    fi
+    if [[ "${had_nounset}" == "1" ]]; then
+      set -u
+    fi
+    for i in "${!caller_keys[@]}"; do
       printf -v "${caller_keys[$i]}" '%s' "${caller_values[$i]}"
       export "${caller_keys[$i]}"
     done

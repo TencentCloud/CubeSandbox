@@ -32,7 +32,7 @@ flowchart LR
     direction TB
     Prom["Prometheus (:9092)<br/>Metrics storage"]
     LogStore["Loki (:3100, default)<br/>or Elasticsearch (:9200)<br/>Log storage (choose one)"]
-    Grafana["Grafana (:3001)<br/>4 metrics + 1 logs dashboards"]
+    Grafana["Grafana (:3001)<br/>5 metrics + 1 logs dashboards"]
     Prom --> Grafana
     LogStore --> Grafana
   end

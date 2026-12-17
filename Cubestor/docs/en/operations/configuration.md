@@ -96,7 +96,7 @@ Example overlay configuration:
 threads = 16
 pidfile = /run/cubestord.pid
 log-level = info
-metrics = false
+metrics = true
 control-socket = /run/cubestord.ctl
 
 [frontend]
