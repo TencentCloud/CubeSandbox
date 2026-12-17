@@ -234,13 +234,15 @@ traces_enabled() {
 }
 
 # Defaults to bundled Tempo when traces are on and no external OTLP endpoint is
-# set; empty when an external receiver is used without CUBE_GRAFANA_TEMPO_URL.
+# set; empty when traces are off or an external receiver is used without
+# CUBE_GRAFANA_TEMPO_URL.
 tempo_url() {
+  traces_enabled || return 0
   if [[ -n "${CUBE_GRAFANA_TEMPO_URL:-}" ]]; then
     printf '%s' "${CUBE_GRAFANA_TEMPO_URL}"
     return
   fi
-  if traces_enabled && [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]]; then
+  if [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]]; then
     printf 'http://127.0.0.1:3200'
   fi
 }

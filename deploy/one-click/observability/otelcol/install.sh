@@ -395,7 +395,7 @@ write_otel_config() {
   local logs_endpoint es_endpoint es_index es_user es_password es_api_key es_tls_skip
   local logs_enabled logs_exporter_name logs_auth logs_tenant sandbox_glob
   local file_start_at need_file_storage components_logs component_targets entry component directory target receivers
-  local traces_endpoint metrics_exporter_name metrics_processors
+  local traces_endpoint metrics_exporter_name
   cluster="$(cluster_id)"
   metrics_url="${CUBE_METRICS_REMOTE_WRITE_URL:-}"
   metrics_otlp_endpoint="${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}"
@@ -442,13 +442,10 @@ write_otel_config() {
     traces_endpoint="${CUBE_TRACES_OTLP_ENDPOINT%/}"
   fi
   metrics_exporter_name=""
-  metrics_processors=""
   if [[ -n "${metrics_url}" ]]; then
     metrics_exporter_name="prometheus_remote_write"
-    metrics_processors="memory_limiter, batch"
   elif [[ -n "${metrics_otlp_endpoint}" ]]; then
     metrics_exporter_name="otlp_http/metrics"
-    metrics_processors="memory_limiter, resource/metrics, batch"
   fi
   need_file_storage="false"
   if [[ "${logs_enabled}" == "true" || -n "${metrics_otlp_endpoint}" || -n "${traces_endpoint}" ]]; then
@@ -981,7 +978,7 @@ EOF
     fi
   fi
   if is_toggle_enabled "${CUBE_TRACES_ENABLED:-0}"; then
-    log "traces: receiving OTLP/gRPC on 127.0.0.1:4317 and exporting to ${CUBE_TRACES_OTLP_ENDPOINT%/} as node=${node}"
+    log "traces: receiving OTLP/gRPC on 127.0.0.1:4317 and OTLP/HTTP on 127.0.0.1:4318, exporting to ${CUBE_TRACES_OTLP_ENDPOINT%/} as node=${node}"
   fi
 }
 

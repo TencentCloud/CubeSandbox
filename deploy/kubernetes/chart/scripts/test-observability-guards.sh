@@ -326,8 +326,9 @@ render_components --set observability.traces.enabled=true > "$TMP_DIR/traces-on.
   echo "CubeAPI, CubeMaster, and CubeTemplateCenter must export traces to component-otelcol" >&2
   exit 1
 }
-grep -Fq 'value: "http://obs-cube-component-otelcol:4318/v1/traces"' "$TMP_DIR/traces-on.yaml"
+grep -Fq 'value: "http://obs-cube-component-otelcol.cube-system.svc.cluster.local:4318/v1/traces"' "$TMP_DIR/traces-on.yaml"
 grep -Fq 'port: 4318' "$TMP_DIR/traces-on.yaml"
+grep -Fq 'containerPort: 4318' "$TMP_DIR/traces-on.yaml"
 grep -Fq 'value: "http://$(CUBE_TRACES_HOST_IP):4317"' "$TMP_DIR/traces-on.yaml"
 grep -Fq 'endpoint: "${env:CUBE_HOST_IP}:4317"' "$TMP_DIR/traces-on.yaml"
 grep -Fq 'endpoint: "http://obs-cube-tempo:4317"' "$TMP_DIR/traces-on.yaml"
@@ -350,7 +351,7 @@ render_components --set observability.traces.enabled=true --set observability.tr
   --set 'cubeProxy.tracing.endpoint=http://proxy-direct.example:4318/v1/traces' > "$TMP_DIR/traces-guest.yaml"
 grep -Fq 'name: CUBE_GUEST_TRACE' "$TMP_DIR/traces-guest.yaml"
 grep -Fq 'value: "http://proxy-direct.example:4318/v1/traces"' "$TMP_DIR/traces-guest.yaml"
-if grep -Fq 'value: "http://obs-cube-component-otelcol:4318/v1/traces"' "$TMP_DIR/traces-guest.yaml"; then
+if grep -Fq 'value: "http://obs-cube-component-otelcol.cube-system.svc.cluster.local:4318/v1/traces"' "$TMP_DIR/traces-guest.yaml"; then
   echo "explicit cubeProxy.tracing.endpoint must override component-otelcol default" >&2
   exit 1
 fi

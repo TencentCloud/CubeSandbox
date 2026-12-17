@@ -253,7 +253,7 @@ spec:
             {{- $proxyExplicitOtel := .Values.cubeProxy.tracing.endpoint | default "" | trim }}
             {{- $proxyAutoOtel := "" }}
             {{- if and (eq $proxyExplicitOtel "") .Values.observability.enabled .Values.observability.traces.enabled }}
-            {{- $proxyAutoOtel = printf "http://%s:4318/v1/traces" (printf "%s-component-otelcol" (include "cube.fullname" .) | trunc 63 | trimSuffix "-") }}
+            {{- $proxyAutoOtel = printf "http://%s.%s.svc.%s:4318/v1/traces" (printf "%s-component-otelcol" (include "cube.fullname" .) | trunc 63 | trimSuffix "-") .Release.Namespace (include "cube.clusterDomain" .) }}
             {{- end }}
             {{- $proxyOtelEndpoint := $proxyExplicitOtel | default $proxyAutoOtel }}
             {{- if $proxyOtelEndpoint }}

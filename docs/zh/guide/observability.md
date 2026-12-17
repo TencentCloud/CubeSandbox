@@ -116,7 +116,7 @@ flowchart LR
 | 计算节点 → 后端节点 | `3100`（Loki）或 `9200`（Elasticsearch） | Collector 上报日志到所选日志后端 |
 | 计算节点 → 后端节点 | `4417` | Collector 上报链路追踪到内置 Tempo（one-click，开启追踪时） |
 | 管理员 → 后端节点 | `3001` | 访问 Grafana Web 界面 |
-| 节点本机回环（`127.0.0.1`） | `9998`、`13133`、`8888`、`9091`、`19092`、`4317`（one-click）、`3200`（one-click） | Collector 抓取本机 Cubelet（`/v1/metrics*`）、健康检查（`13133`）、Collector 自身指标（`8888`）、CubeEgress（`9091`；Helm 下仅 `cubeNode.hostNetwork=true` 时抓取）、Cubestor（`19092`，启用时）、组件导出 span（`4317`，one-click）以及 Grafana 查询 Tempo（`3200`，one-click） |
+| 节点本机回环（`127.0.0.1`） | `9998`、`13133`、`8888`、`9091`、`19092`、`4317` / `4318`（one-click）、`3200`（one-click） | Collector 抓取本机 Cubelet（`/v1/metrics*`）、健康检查（`13133`）、Collector 自身指标（`8888`）、CubeEgress（`9091`；Helm 下仅 `cubeNode.hostNetwork=true` 时抓取）、Cubestor（`19092`，启用时）、组件导出 span（one-click：`4317` OTLP/gRPC 与 CubeProxy 使用的 `4318` OTLP/HTTP）以及 Grafana 查询 Tempo（`3200`，one-click） |
 | 计算节点 IP（Helm `hostNetwork`） | `4317` | Helm `node-otelcol` 开启追踪时的 OTLP/gRPC 接收端口，用于接收 Cubelet/CubeShim span（无鉴权；若宿主机已有进程占用 4317，将连带导致该节点指标与日志采集无法启动） |
 | Collector → 同节点组件 | `8089`、`8090`、`13000`、`3010`、`18082` | 控制面组件指标：CubeMaster、CubeTemplateCenter、CubeAPI、CubeOps 以及开启指标时的 CubeProxy（one-click：控制节点上访问 `127.0.0.1`；Helm：`component-otelcol` 访问 Pod IP） |
 

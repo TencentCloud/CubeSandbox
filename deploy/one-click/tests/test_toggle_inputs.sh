@@ -551,16 +551,47 @@ test_trace_switches_map_to_component_env() {
     CUBE_PROXY_OTEL_ENDPOINT="http://127.0.0.1:4318/v1/traces"
     CUBE_GUEST_TRACE=1
     resolve_one_click_trace_env 2>/dev/null
-    printf "%s|%s|%s|%s|%s|%s\n" \
+    printf "%s|%s|%s|%s|%s|%s|%s|%s\n" \
       "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" \
       "${CUBE_PROXY_OTEL_ENDPOINT:-}" \
       "${CUBE_GUEST_TRACE:-}" \
       "${CUBE_TRACES_MANAGED_ENDPOINT:-}" \
       "${CUBE_TRACES_MANAGED_PROXY_ENDPOINT:-}" \
-      "${CUBE_TRACES_MANAGED_GUEST:-}"
+      "${CUBE_TRACES_MANAGED_GUEST:-}" \
+      "${CUBE_TRACES_ENABLED:-}" \
+      "${CUBE_TRACES_GUEST_ENABLED:-}"
   ' _ "${ONE_CLICK_DIR}")"
-  [[ "${inherited_off}" == "|||||" ]] \
+  [[ "${inherited_off}" == "||||||0|0" ]] \
     || fail "turning ONE_CLICK_ENABLE_OBSERVABILITY=0 on upgrade must cleanly disable inherited traces (got '${inherited_off}')"
+  # Turning CUBE_TRACES_ENABLED=0 must also clear inherited CUBE_TRACES_GUEST_ENABLED=1
+  # so it cannot silently re-enable on a later upgrade, while backend-only role
+  # must keep CUBE_TRACES_ENABLED=1 for Tempo/Grafana provisioning.
+  local inherited_guest_off
+  inherited_guest_off="$(env -i PATH="${PATH}" bash -c '
+    source "$1/lib/common.sh"
+    declare -gA ONE_CLICK_OBS_DOTENV_PRESENT=()
+    declare -gA ONE_CLICK_OBS_ENV_SNAPSHOT=()
+    ONE_CLICK_ENABLE_OBSERVABILITY=1
+    CUBE_TRACES_ENABLED=0
+    CUBE_TRACES_GUEST_ENABLED=1
+    CUBE_TRACES_MANAGED_GUEST=1
+    CUBE_GUEST_TRACE=1
+    resolve_one_click_trace_env 2>/dev/null
+    printf "%s|%s|%s\n" "${CUBE_GUEST_TRACE:-}" "${CUBE_TRACES_MANAGED_GUEST:-}" "${CUBE_TRACES_GUEST_ENABLED:-}"
+  ' _ "${ONE_CLICK_DIR}")"
+  [[ "${inherited_guest_off}" == "||0" ]] \
+    || fail "turning CUBE_TRACES_ENABLED=0 must clear inherited CUBE_TRACES_GUEST_ENABLED (got '${inherited_guest_off}')"
+  local backend_keeps_toggle
+  backend_keeps_toggle="$(env -i PATH="${PATH}" bash -c '
+    source "$1/lib/common.sh"
+    ONE_CLICK_ENABLE_OBSERVABILITY=1
+    ONE_CLICK_OBSERVABILITY_ROLE=backend
+    CUBE_TRACES_ENABLED=1
+    resolve_one_click_trace_env 2>/dev/null
+    printf "%s|%s\n" "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" "${CUBE_TRACES_ENABLED:-}"
+  ' _ "${ONE_CLICK_DIR}")"
+  [[ "${backend_keeps_toggle}" == "|1" ]] \
+    || fail "backend-only role must preserve CUBE_TRACES_ENABLED=1 while skipping local export (got '${backend_keeps_toggle}')"
 }
 
 

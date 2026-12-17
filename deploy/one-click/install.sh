@@ -2954,6 +2954,7 @@ if [[ -n "${ONE_CLICK_OBSERVABILITY_ROLE:-}" ]]; then
 elif one_click_observability_intent_declared ONE_CLICK_OBSERVABILITY_ROLE; then
   remove_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_OBSERVABILITY_ROLE"
 fi
+resolve_one_click_trace_env
 for _obs_key in "${ONE_CLICK_OBSERVABILITY_INTENT_KEYS[@]}"; do
   case "${_obs_key}" in
     CUBE_LOGS_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_OBSERVABILITY_ROLE) continue ;;
@@ -2965,7 +2966,6 @@ for _obs_key in "${ONE_CLICK_OBSERVABILITY_INTENT_KEYS[@]}"; do
   fi
 done
 
-resolve_one_click_trace_env
 upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_ENDPOINT" "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}"
 if [[ "${CUBE_TRACES_MANAGED_ENDPOINT:-0}" == "1" ]]; then

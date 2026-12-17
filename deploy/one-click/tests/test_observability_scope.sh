@@ -528,6 +528,17 @@ if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   bash "${GRAFANA_INSTALLER}" render >/dev/null 2>&1; then
   fail "grafana render must reject non-boolean CUBE_TRACES_ENABLED"
 fi
+graf_traces_off="${TMP_DIR}/grafana-traces-off-with-url"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+  CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${graf_traces_off}" \
+  CUBE_TRACES_ENABLED=0 \
+  CUBE_GRAFANA_TEMPO_URL=http://10.0.0.10:3200 \
+  bash "${GRAFANA_INSTALLER}" render >/dev/null 2>&1 || fail "grafana render with traces off and stale tempo URL failed"
+if grep -Fq 'type: tempo' "${graf_traces_off}/provisioning/datasources/cubesandbox.yaml" ||
+   [[ -e "${graf_traces_off}/dashboards/cubesandbox-traces.json" ]]; then
+  fail "traces disabled must not provision Tempo datasource or traces dashboard even if CUBE_GRAFANA_TEMPO_URL is set"
+fi
 
 # Remote-write mode spanmetrics must still attach resource/metrics (cluster label).
 rw_traces_out="${TMP_DIR}/traces-rw.yaml"

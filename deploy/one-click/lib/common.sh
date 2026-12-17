@@ -631,6 +631,8 @@ resolve_one_click_trace_env() {
     warn "ONE_CLICK_ENABLE_OBSERVABILITY=0 disables previously persisted CUBE_TRACES_ENABLED=1"
     enabled=0
     guest=0
+    CUBE_TRACES_ENABLED=0
+    CUBE_TRACES_GUEST_ENABLED=0
   fi
   if [[ "${guest}" == "1" && "${enabled}" != "1" ]]; then
     if one_click_obs_key_explicit CUBE_TRACES_GUEST_ENABLED; then
@@ -638,6 +640,7 @@ resolve_one_click_trace_env() {
     fi
     warn "CUBE_TRACES_ENABLED=0 disables previously persisted CUBE_TRACES_GUEST_ENABLED=1"
     guest=0
+    CUBE_TRACES_GUEST_ENABLED=0
   fi
   if [[ "${ONE_CLICK_OBSERVABILITY_ROLE:-auto}" == "backend" ]]; then
     enabled=0
