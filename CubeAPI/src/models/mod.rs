@@ -1429,8 +1429,37 @@ fn validate_connect_timeout_value(timeout: i32) -> Result<(), validator::Validat
 /// Request body for POST /sandboxes/{id}/refreshes
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct RefreshRequest {
-    #[validate(range(min = 0, max = 3600))]
+    #[validate(custom(function = "validate_refresh_duration"))]
+    #[schema(minimum = 1)]
     pub duration: Option<i32>,
+}
+
+/// Refresh extends the idle window by `duration` seconds, so the value must be
+/// positive. Zero means "extend by nothing", which CubeMaster rejects with
+/// `MasterParamsError`, so rejecting it here only saves the round trip and
+/// still answers 400.
+///
+/// An omitted duration is not covered: `custom` validators are wrapped in
+/// `if let Some(..)`, so `None` never reaches this function. The handler turns
+/// it into 0 and CubeMaster rejects that instead, so the caller gets the same
+/// 400 one hop later. Rejecting `None` at the edge would need a `required`
+/// rule, which would also change what an omitted duration means - left alone
+/// deliberately.
+///
+/// There is deliberately no upper bound. CubeMaster accepts any positive
+/// duration - `Refresh` only checks `Duration <= 0` - and `SetTimeoutRequest`,
+/// which CubeMaster documents as semantically identical, has no upper bound
+/// either. An earlier `range(min = 0, max = 3600)` annotation was never
+/// enforced because this handler did not validate at all; turning it on as-is
+/// would have started rejecting durations that used to succeed.
+fn validate_refresh_duration(duration: i32) -> Result<(), validator::ValidationError> {
+    if duration > 0 {
+        Ok(())
+    } else {
+        Err(validator::ValidationError::new(
+            "refresh_duration_must_be_positive",
+        ))
+    }
 }
 
 // ─── Sandbox — list query ──────────────────────────────────────────────────

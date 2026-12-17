@@ -2969,6 +2969,7 @@ components:
           - integer
           - 'null'
           format: int32
+          minimum: 1
     RestartBackoff:
       type: object
       description: Backoff between sandbox restarts. Zero fields use the node default.

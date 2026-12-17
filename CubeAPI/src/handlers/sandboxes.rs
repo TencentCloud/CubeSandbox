@@ -868,6 +868,9 @@ pub async fn refresh_sandbox(
     Path(sandbox_id): Path<String>,
     Json(body): Json<RefreshRequest>,
 ) -> AppResult<impl IntoResponse> {
+    body.validate()
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
     let duration = body.duration.unwrap_or(0);
     state
         .logger
@@ -895,4 +898,152 @@ pub async fn refresh_sandbox(
         )
         .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::ServerConfig,
+        logging::{arc, noop::NoopLogger},
+        models::ApiError,
+    };
+    use axum::{routing::post, Router};
+    use axum_test::TestServer;
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+
+    type Requests = Arc<Mutex<Vec<Value>>>;
+
+    // The refresh handler must reject a body that fails validation before the
+    // service layer runs, so the CubeMaster mock records every request it gets
+    // and the tests assert on whether it was reached at all.
+    async fn refresh_server() -> (TestServer, Requests) {
+        let requests = Requests::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let master = Router::new()
+            .route(
+                "/cube/sandbox/refresh",
+                post(
+                    |State(requests): State<Requests>, Json(body): Json<Value>| async move {
+                        requests.lock().unwrap().push(body.clone());
+                        // CubeMaster rejects a non-positive duration with
+                        // MasterParamsError (sandbox_timeout.go), which CubeAPI
+                        // maps to 400. Mirror that so the test does not assert
+                        // behaviour the real backend does not have.
+                        let duration = body.get("duration").and_then(Value::as_i64).unwrap_or(0);
+                        let ret = if duration <= 0 {
+                            let msg = "duration must be positive (seconds)";
+                            serde_json::json!({"ret_code": 130400, "ret_msg": msg})
+                        } else {
+                            serde_json::json!({"ret_code": 0, "ret_msg": "ok"})
+                        };
+                        Json(serde_json::json!({"RequestID": "req-1", "ret": ret}))
+                    },
+                ),
+            )
+            .with_state(requests.clone());
+        tokio::spawn(async move { axum::serve(listener, master).await.unwrap() });
+
+        // Clear the credentials explicitly: ServerConfig::default() reads
+        // CUBE_API_KEY from the environment, and a key set on the machine
+        // running the tests would turn on authentication and fail them.
+        let config = ServerConfig {
+            cubemaster_url: format!("http://{address}"),
+            cube_api_key: None,
+            auth_callback_url: None,
+            ..ServerConfig::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(crate::routes::build_router(state)).unwrap();
+        (server, requests)
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_a_non_positive_duration() {
+        let (server, requests) = refresh_server().await;
+
+        // Refresh extends the idle window, so the value must be positive.
+        // CubeMaster rejects anything <= 0, so these were always going to
+        // fail; rejecting them here saves the round trip.
+        for duration in [-1, 0, i32::MIN] {
+            let response = server
+                .post("/sandboxes/sb-1/refreshes")
+                .json(&serde_json::json!({"duration": duration}))
+                .await;
+
+            assert_eq!(
+                response.status_code(),
+                StatusCode::BAD_REQUEST,
+                "duration {duration} must be rejected"
+            );
+            let error: ApiError = response.json();
+            assert_eq!(error.code, 400, "duration {duration}");
+        }
+
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "a non-positive duration must be rejected before it reaches CubeMaster"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_accepts_a_positive_duration() {
+        let (server, requests) = refresh_server().await;
+
+        let response = server
+            .post("/sandboxes/sb-1/refreshes")
+            .json(&serde_json::json!({"duration": 3600}))
+            .await;
+
+        assert_eq!(response.status_code(), StatusCode::NO_CONTENT);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_cap_the_duration() {
+        let (server, requests) = refresh_server().await;
+
+        // Pins the contract this handler deliberately keeps: CubeMaster accepts
+        // any positive duration, and SetTimeout - which CubeMaster documents as
+        // semantically identical - has no upper bound. Adding one here would
+        // start rejecting durations that succeed today, so this test fails if
+        // an upper bound is ever introduced without that decision being made.
+        let response = server
+            .post("/sandboxes/sb-1/refreshes")
+            .json(&serde_json::json!({"duration": 86400}))
+            .await;
+
+        assert_eq!(response.status_code(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "a duration above 3600 must still reach CubeMaster"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_still_fails_an_omitted_duration_at_cubemaster() {
+        let (server, requests) = refresh_server().await;
+
+        // `custom` validators are wrapped in `if let Some(..)`, so an omitted
+        // duration is never shown to validate_refresh_duration. The handler
+        // then turns it into 0 and CubeMaster rejects that, so the caller still
+        // gets a 400 - one round trip later than an explicit 0. Pinning this
+        // keeps the asymmetry visible rather than implying the edge covers it.
+        let response = server
+            .post("/sandboxes/sb-1/refreshes")
+            .json(&serde_json::json!({}))
+            .await;
+
+        assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
+        let error: ApiError = response.json();
+        assert_eq!(error.code, 400);
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "an omitted duration is not caught at the edge: it reaches CubeMaster as 0"
+        );
+    }
 }
