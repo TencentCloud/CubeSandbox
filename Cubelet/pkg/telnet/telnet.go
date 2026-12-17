@@ -146,6 +146,8 @@ func probe(ctx context.Context, p *ProbeConfig, retCh chan error) {
 			if err != nil {
 				e := err
 				p.lastErr.Store(&e)
+			} else {
+				p.lastErr.Store(nil)
 			}
 			log.G(ctx).Tracef("probe result %v", err)
 

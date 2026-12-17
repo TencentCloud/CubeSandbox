@@ -114,10 +114,11 @@ func appSnapshotContextForRequest(ctx context.Context, timeoutInSec int, req *cu
 }
 
 // appSnapshotTimeout returns the configured AppSnapshot RPC timeout, extended
-// when the request's readiness probe budget plus headroom exceeds it.
+// when the combined readiness probe budgets across containers plus headroom
+// exceed it (Cubelet probes containers sequentially).
 func appSnapshotTimeout(timeoutInSec int, req *cubebox.AppSnapshotRequest) time.Duration {
 	base := time.Duration(timeoutInSec) * time.Second
-	var maxProbe time.Duration
+	var totalProbe time.Duration
 	for _, ctr := range req.GetCreateRequest().GetContainers() {
 		p := ctr.GetProbe()
 		if p == nil || p.GetProbeHandler() == nil || p.GetTimeoutMs() <= 0 {
@@ -127,12 +128,10 @@ func appSnapshotTimeout(timeoutInSec int, req *cubebox.AppSnapshotRequest) time.
 		if p.GetInitialDelayMs() > 0 {
 			budget += time.Duration(p.GetInitialDelayMs()) * time.Millisecond
 		}
-		if budget > maxProbe {
-			maxProbe = budget
-		}
+		totalProbe += budget
 	}
-	if maxProbe > 0 {
-		if needed := maxProbe + appSnapshotProbeHeadroom; needed > base {
+	if totalProbe > 0 {
+		if needed := totalProbe + appSnapshotProbeHeadroom; needed > base {
 			return needed
 		}
 	}
@@ -287,7 +286,11 @@ func CreateImage(ctx context.Context, calleeEp string,
 		time.Duration(config.GetConfig().CubeletConf.CreateImageTimeoutInSec)*time.Second)
 	defer cancel()
 
-	return c.CreateImage(telemetry.InjectGRPC(telemetry.DetachTrace(rpcCtx, ctx)), req)
+	detached := telemetry.DetachTrace(rpcCtx, ctx)
+	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+		detached = metadata.NewOutgoingContext(detached, md.Copy())
+	}
+	return c.CreateImage(telemetry.InjectGRPC(detached), req)
 }
 
 func DeleteImage(ctx context.Context, calleeEp string, req *imagesv1.DestroyImageRequest) (*imagesv1.DestroyImageResponse,

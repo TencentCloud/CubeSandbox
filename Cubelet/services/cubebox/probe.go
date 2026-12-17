@@ -266,10 +266,14 @@ func (l *local) doSnapshotReadinessProbe(ctx context.Context, c *cubebox.Contain
 	err = waitSnapshotReadinessProbe(ctx, telnet.Telnet(ctx, cfg))
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			reason := "timed out"
+			if errors.Is(err, context.Canceled) {
+				reason = "canceled"
+			}
 			if lastErr := cfg.LastError(); lastErr != nil {
-				err = ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "probe %s timed out (%v), last attempt: %v", cfg.Target(), err, lastErr)
+				err = ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "probe %s %s (%v), last attempt: %v", cfg.Target(), reason, err, lastErr)
 			} else if target := cfg.Target(); target != "" {
-				err = ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "probe %s timed out (%v)", target, err)
+				err = ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "probe %s %s (%v)", target, reason, err)
 			}
 		}
 		log.G(ctx).Errorf("probe [%s] (%s) snapshot readiness failed: %v", ci.IP, cfg.Target(), err)

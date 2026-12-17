@@ -73,6 +73,17 @@ func TestAppSnapshotTimeoutExtendsForProbeBudget(t *testing.T) {
 	if got := appSnapshotTimeout(60, tcpProbe(10_000, 90_000)); got != 130*time.Second {
 		t.Fatalf("probe+initialDelay+headroom > configured: got %v, want 130s", got)
 	}
+	multi := &cubebox.AppSnapshotRequest{
+		CreateRequest: &cubebox.RunCubeSandboxRequest{
+			Containers: []*cubebox.ContainerConfig{
+				{Probe: &cubebox.Probe{TimeoutMs: 150_000, ProbeHandler: &cubebox.ProbeHandler{TcpSocket: &cubebox.TCPSocketAction{Port: 8080}}}},
+				{Probe: &cubebox.Probe{TimeoutMs: 150_000, ProbeHandler: &cubebox.ProbeHandler{TcpSocket: &cubebox.TCPSocketAction{Port: 8081}}}},
+			},
+		},
+	}
+	if got := appSnapshotTimeout(300, multi); got != 330*time.Second {
+		t.Fatalf("multi-container sequential probe sum+headroom: got %v, want 330s", got)
+	}
 }
 
 func TestWithBuildJobID(t *testing.T) {
