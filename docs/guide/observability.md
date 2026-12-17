@@ -509,6 +509,25 @@ service_name:"cubesandbox-sandbox" AND log_iostream:"stderr"
 cubesandbox_sandbox_id:"<sandbox-id>"
 ```
 
+#### Built-in Alerting Rules
+
+Bundled Prometheus loads 12 baseline alerting rules (`CubeObservability/prometheus/alerts.yml`) by default—covering component/node availability, CubeAPI/scheduler/CubeProxy/TemplateCenter error rates and latency, SNAT port usage/failures, host sandbox memory failures, and OTel Collector export errors. Alertmanager itself is not bundled so you can reuse your existing notification stack:
+
+- **Inspect live rule/alert state:** open `http://<prometheus-host>:9092/alerts` (or run `curl -fsS http://127.0.0.1:9092/api/v1/alerts`) or view Prometheus rules in Grafana **Alerting**.
+- **one-click — forward to an existing Alertmanager (or extend rules):** set `CUBE_ALERTMANAGER_URL=http://<alertmanager-host>:9093` in `.env` and re-run the installer (set `CUBE_ALERTS_ENABLED=0` to disable built-in rules; drop custom `*.yml` files into `/etc/cube-sandbox/prometheus/rules/` to extend).
+- **Helm — forward to Alertmanager or integrate with `kube-prometheus-stack`:**
+
+```bash
+# Forward bundled Prometheus alerts to an existing Alertmanager
+helm upgrade cube ./deploy/kubernetes/chart --reuse-values \
+  --set observability.alerts.alertmanagerUrl=http://alertmanager.monitoring:9093
+
+# Or render a PrometheusRule CRD for an external Prometheus Operator
+helm upgrade cube ./deploy/kubernetes/chart --reuse-values \
+  --set observability.alerts.prometheusRule.enabled=true \
+  --set observability.alerts.prometheusRule.labels.release=kube-prometheus-stack
+```
+
 #### Suggested Alert Expressions (PromQL)
 
 The installer does not deploy Alertmanager. Bundled Prometheus loads the 12 built-in cluster/component alerting rules (`CubeObservability/prometheus/alerts.yml`) by default; use the PromQL expressions below as additional per-sandbox starting points (use `for: 5m` for CPU, throttling, memory ratio, and missing-sample checks; alert immediately on memory-limit failures; ratio queries apply only to sandboxes with finite limits):

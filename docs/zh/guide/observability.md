@@ -508,6 +508,25 @@ service_name:"cubesandbox-sandbox" AND log_iostream:"stderr"
 cubesandbox_sandbox_id:"<sandbox-id>"
 ```
 
+#### 内置告警规则（开箱即用）
+
+内置 Prometheus 默认加载 12 条基础告警规则（`CubeObservability/prometheus/alerts.yml`），覆盖组件/节点存活、CubeAPI/调度/CubeProxy/TemplateCenter 错误率与延迟、SNAT 端口水位与分配失败、宿主机沙箱内存异常以及 OTel Collector 导出失败。安装器不内置部署 Alertmanager，方便直接复用现有告警通道：
+
+- **查看实时告警状态**：访问 `http://<prometheus-host>:9092/alerts`（或执行 `curl -fsS http://127.0.0.1:9092/api/v1/alerts`），或在 Grafana **Alerting** 页面查看 Prometheus 规则。
+- **one-click 对接外部 Alertmanager（或扩展规则）**：在 `.env` 中设置 `CUBE_ALERTMANAGER_URL=http://<alertmanager-host>:9093` 后重跑安装器（设为 `CUBE_ALERTS_ENABLED=0` 可关闭内置规则；如需补充自定义规则，直接将 `*.yml` 放入 `/etc/cube-sandbox/prometheus/rules/` 即可）。
+- **Helm 对接 Alertmanager 或 `kube-prometheus-stack`**：
+
+```bash
+# 内置 Prometheus 推送告警到已有 Alertmanager
+helm upgrade cube ./deploy/kubernetes/chart --reuse-values \
+  --set observability.alerts.alertmanagerUrl=http://alertmanager.monitoring:9093
+
+# 或渲染 PrometheusRule CRD 供外部 Prometheus Operator 发现
+helm upgrade cube ./deploy/kubernetes/chart --reuse-values \
+  --set observability.alerts.prometheusRule.enabled=true \
+  --set observability.alerts.prometheusRule.labels.release=kube-prometheus-stack
+```
+
 #### 建议监控告警表达式（PromQL）
 
 安装器默认不部署 Alertmanager。内置 Prometheus 默认加载 12 条集群/组件基础告警规则（`CubeObservability/prometheus/alerts.yml`）；以下 PromQL 可作为补充的单沙箱粒度告警起点（CPU、节流、内存占比和采样不可用建议加 `for: 5m`；内存限制失败建议立即触发；占比类表达式仅适用于配置了有限配额的沙箱）：
