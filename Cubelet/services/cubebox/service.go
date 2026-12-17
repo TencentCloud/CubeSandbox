@@ -226,7 +226,7 @@ func init() {
 				},
 			}
 
-			s.rollbacks, err = newResumeRollbackCoordinator(ic.Context, s, rollbackJournalDir(s))
+			s.rollbacks, err = newResumeRollbackCoordinator(ic.Context, s)
 			if err != nil {
 				return nil, fmt.Errorf("recover resume rollback tasks: %w", err)
 			}
@@ -432,7 +432,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		return rsp, nil
 	}
 	if resumeID != "" {
-		// createid must allocate under the same canonical ID as the journal.
+		// createid must allocate under the same canonical ID as the intent.
 		req.Annotations[constants.MasterAnnotationDesiredSandboxID] = resumeID
 		// Stamp resume attributes before the rollback gate or any other early failure.
 		span.SetAttributes(
@@ -615,15 +615,15 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	// Services without a coordinator retain the original workflow failover.
 	// Production initialization requires a coordinator before serving requests.
 	if constants.IsCubeRuntime(ctx) && resumeID != "" && createInfo.Failover && s.rollbacks != nil {
-		createInfo.RollbackTask, createErr = s.prepareResumeRollback(ctx, resumeID, req.RequestID)
+		createInfo.RollbackTask, createErr = s.prepareResumeRollback(ctx, resumeID, req.RequestID, createInfo.PausedTombstone)
 		if createErr != nil {
 			log.G(ctx).Errorf("prepare resume rollback %s: %v", resumeID, createErr)
-			if status, ok := ret.FromError(createErr); ok && (status.Code() == errorcode.ErrorCode_PreConditionFailed || status.Code() == errorcode.ErrorCode_InvalidParamFormat) {
+			if status, ok := ret.FromError(createErr); ok {
 				rsp.Ret.RetCode = status.Code()
 				rsp.Ret.RetMsg = status.Message()
 			} else {
 				rsp.Ret.RetCode = errorcode.ErrorCode_CreateStorageFailed
-				rsp.Ret.RetMsg = "failed to persist resume rollback state"
+				rsp.Ret.RetMsg = "failed to prepare resume rollback state"
 			}
 			return rsp, nil
 		}

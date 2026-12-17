@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"time"
 
@@ -35,14 +34,17 @@ var rollbackPendingGauge = promauto.NewGauge(prometheus.GaugeOpts{
 	Name: "cubelet_resume_rollback_pending", Help: "Same-ID resume tasks whose cleanup is still unfinished.",
 })
 
-var rollbackQuarantinedGauge = promauto.NewGauge(prometheus.GaugeOpts{
-	Name: "cubelet_resume_rollback_quarantined", Help: "Quarantined rollback identities requiring operator recovery.",
-})
+type resumeRollbackStoreProvider interface {
+	RollbackStore() rollback.Store
+}
 
-func newResumeRollbackCoordinator(ctx context.Context, s *service, dir string) (*rollback.Coordinator, error) {
-	c, err := rollback.New(dir, rollback.Options{
-		QuarantineCorrupt: true,
-		Context:           ctx, Timeout: s.config.destroyDeadline, Execute: s.executeResumeRollback,
+func newResumeRollbackCoordinator(ctx context.Context, s *service) (*rollback.Coordinator, error) {
+	provider, ok := s.cubeboxMgr.cubeboxManger.(resumeRollbackStoreProvider)
+	if !ok {
+		return nil, fmt.Errorf("cubebox manager does not provide a resume rollback store")
+	}
+	return rollback.New(provider.RollbackStore(), rollback.Options{
+		Context: ctx, Timeout: s.config.destroyDeadline, Execute: s.executeResumeRollback,
 		OnPending: func(count int) { rollbackPendingGauge.Set(float64(count)) },
 		OnFailure: func(r rollback.Record, err error) {
 			if !r.NextRetry.IsZero() {
@@ -51,12 +53,7 @@ func newResumeRollbackCoordinator(ctx context.Context, s *service, dir string) (
 				log.G(ctx).Warnf("resume rollback for %s will retry after cleanup failure %d: %v", r.ID, r.Failures, err)
 			}
 		},
-		OnDriverError: func(err error) { log.G(ctx).Errorf("resume rollback coordinator: %v", err) },
 	})
-	if err == nil {
-		rollbackQuarantinedGauge.Set(float64(c.QuarantinedCount()))
-	}
-	return c, err
 }
 
 func (s *service) resumeRollbackPending(id string) bool {
@@ -73,7 +70,7 @@ func (s *service) resumeCleanupListError(id string) error {
 	if !s.resumeCleanupPending(id) {
 		return nil
 	}
-	// Keep this probe independent of task locks and stalled journal writes.
+	// Keep this probe independent of task locks and stalled store writes.
 	r := &errorcode.Ret{RetCode: errorcode.ErrorCode_ResumeRollbackPending, RetMsg: resumeRollbackPendingMessage}
 	st := status.New(codes.Unavailable, r.RetMsg)
 	withDetails, err := st.WithDetails(r)
@@ -95,10 +92,6 @@ func (s *service) setResumeRollbackPending(ret *errorcode.Ret, id string) {
 	ret.RetCode = errorcode.ErrorCode_ResumeRollbackPending
 	ret.RetMsg = resumeRollbackPendingMessage
 	if s.rollbacks == nil {
-		return
-	}
-	if s.rollbacks.Quarantined(id) {
-		ret.RetMsg = "quarantine: resume rollback journal is quarantined; operator recovery required"
 		return
 	}
 	if task := s.rollbacks.Task(id); task != nil {
@@ -128,26 +121,29 @@ func (s *service) joinResumeRollback(ctx context.Context, id string) error {
 	return s.rollbacks.Join(ctx, id)
 }
 
-// Store.Get also resolves unique prefixes. A journal owns only its exact row.
+// Store.Get also resolves unique prefixes. An intent owns only its exact row.
 func matchesRollbackID(sb *cubeboxstore.CubeBox, id string) bool {
 	return sb.ID == id && sandboxIdentity(sb) == id
 }
 
-func (s *service) prepareResumeRollback(ctx context.Context, id, requestID string) (*rollback.Task, error) {
+func (s *service) prepareResumeRollback(ctx context.Context, id, requestID string, snapshot *cubeboxstore.CubeBox) (*rollback.Task, error) {
 	if s.rollbacks == nil {
 		return nil, fmt.Errorf("resume rollback coordinator is unavailable")
 	}
-	// Do not claim cleanup ownership of an existing running sandbox. This
-	// check is under the lifecycle lock and precedes the durable create intent.
-	sb, err := s.cubeboxMgr.cubeboxManger.Get(ctx, id)
-	if err != nil && !errors.Is(err, utils.ErrorKeyNotFound) && !errors.Is(err, utils.ErrorBucketNotFound) {
-		return nil, err
+	// Do not claim cleanup ownership of an existing running sandbox. snapshot
+	// is the local PAUSED row sampled under the lifecycle lock, or nil to read it here.
+	if snapshot == nil {
+		sb, err := s.cubeboxMgr.cubeboxManger.Get(ctx, id)
+		if err != nil && !errors.Is(err, utils.ErrorKeyNotFound) && !errors.Is(err, utils.ErrorBucketNotFound) {
+			return nil, err
+		}
+		snapshot = sb
 	}
-	if sb != nil && !matchesRollbackID(sb, id) {
-		return nil, ret.Errorf(errorcode.ErrorCode_PreConditionFailed, "sandbox id %s must be an exact match", id)
-	}
-	if sb != nil {
-		status := sb.GetStatus()
+	if snapshot != nil {
+		if !matchesRollbackID(snapshot, id) {
+			return nil, ret.Errorf(errorcode.ErrorCode_PreConditionFailed, "sandbox id %s must be an exact match", id)
+		}
+		status := snapshot.GetStatus()
 		if status == nil || status.Get().State() != cubeboxpb.ContainerState_CONTAINER_PAUSED {
 			return nil, ret.Errorf(errorcode.ErrorCode_PreConditionFailed, "sandbox %s already exists and is not paused", id)
 		}
@@ -156,12 +152,12 @@ func (s *service) prepareResumeRollback(ctx context.Context, id, requestID strin
 	if ns == "" {
 		ns = namespaces.Default
 	}
-	var recovery json.RawMessage
-	if sb != nil {
-		recovery, err = json.Marshal(cleanPausedTombstone(sb))
-		if err != nil {
-			return nil, fmt.Errorf("encode paused rollback metadata: %w", err)
-		}
+	if snapshot == nil {
+		return s.rollbacks.Prepare(id, ns, requestID, nil)
+	}
+	recovery, err := json.Marshal(cleanPausedTombstone(snapshot))
+	if err != nil {
+		return nil, fmt.Errorf("encode paused rollback metadata: %w", err)
 	}
 	return s.rollbacks.Prepare(id, ns, requestID, recovery)
 }
@@ -191,7 +187,7 @@ func (s *service) finishResumeCreate(ctx context.Context, create *workflow.Creat
 		}
 		return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "failed to commit resume completion")
 	}
-	if createErr != nil && create.PausedTombstone != nil {
+	if createErr != nil && task.AllocationStarted() && create.PausedTombstone != nil {
 		if err := s.cubeboxMgr.restorePausedTombstone(ctx, create.PausedTombstone, create.PausedTombstoneGuard); err != nil {
 			return commitFailure(err)
 		}
@@ -248,7 +244,7 @@ func (s *service) executeResumeRollback(ctx context.Context, task *rollback.Task
 	// Avoid service.Destroy: Master still owns the original pause package.
 	err = s.engine.Destroy(ctx, opts)
 	if err == nil && opts.RestorePausedTombstone != nil {
-		// local.Destroy's best-effort defer is not a durable completion proof.
+		// local.Destroy's best-effort defer is not a persisted completion proof.
 		err = s.cubeboxMgr.restorePausedTombstone(ctx, opts.RestorePausedTombstone, opts.PausedTombstoneGuard)
 	}
 	if ret.IsErrorCode(err, errorcode.ErrorCode_ConcurrentFailed) {
@@ -321,10 +317,6 @@ func waitRollbackRuntimeGone(ctx context.Context, id string, ev sandboxRuntimeEv
 	return waitSandboxRuntimeGone(ctx, id, ev)
 }
 
-func rollbackJournalDir(s *service) string {
-	return filepath.Join(s.cubeboxMgr.config.RootPath, "resume-rollbacks")
-}
-
 // collectRollbackEvidence revalidates saved candidates, then durably saves all
 // evidence before teardown can delete its original source. It also works when
 // a prior partial cleanup has already removed the CubeBox row.
@@ -345,7 +337,7 @@ func (l *local) collectRollbackEvidence(ctx context.Context, sb *cubeboxstore.Cu
 	for _, p := range r.Evidence.Identities {
 		id := utils.ProcessIdentity{Pid: p.PID, StartTime: p.StartTime}
 		candidates = append(candidates, runtimePIDCandidate{
-			pid: p.PID, source: "the rollback journal", trusted: true, identity: &id, reapable: p.Reapable,
+			pid: p.PID, source: "saved rollback evidence", trusted: true, identity: &id, reapable: p.Reapable,
 		})
 	}
 	for _, p := range r.Evidence.Unresolved {
@@ -359,7 +351,7 @@ func (l *local) collectRollbackEvidence(ctx context.Context, sb *cubeboxstore.Cu
 	ev := l.collectSandboxRuntimeEvidence(ctx, sb, candidates...)
 	if r.Evidence.SpawnIntent != nil && sb.Endpoint.Pid <= 1 {
 		// Startup may backfill an intent timestamp in the CubeBox row. The
-		// journal's original age (including unknown/zero) remains authoritative.
+		// saved intent's original age (including unknown/zero) remains authoritative.
 		ev.unresolved = slices.DeleteFunc(ev.unresolved, func(u unresolvedEvidence) bool { return u.spawnIntent })
 		ev.markStaleIntent(*r.Evidence.SpawnIntent, "a shim was spawned but no pid was recorded")
 		ev.intentTTL = l.ShimIntentTTL()
