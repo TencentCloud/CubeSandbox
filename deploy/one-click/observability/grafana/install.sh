@@ -507,6 +507,20 @@ EOF
     append_http_header_values_yaml "${datasource_file}" "${metrics_auth}" "${metrics_tenant}"
   fi
 
+  local am_url="${CUBE_GRAFANA_ALERTMANAGER_URL:-${CUBE_ALERTMANAGER_URL:-}}"
+  if [[ -n "${am_url}" ]]; then
+    cat >> "${datasource_file}" <<EOF
+  - name: Alertmanager
+    type: alertmanager
+    uid: alertmanager
+    access: proxy
+    url: $(yaml_dquote "${am_url}")
+    editable: true
+    jsonData:
+      implementation: prometheus
+EOF
+  fi
+
   if logs_enabled; then
   if [[ "${backend}" == "loki" ]]; then
     cat >> "${datasource_file}" <<EOF

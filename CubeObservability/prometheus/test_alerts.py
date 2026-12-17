@@ -13,6 +13,7 @@ DASHBOARD_GENERATOR = ROOT / "CubeObservability/grafana/generate_dashboards.py"
 
 EXPECTED_ALERTS = {
     "CubeComponentDown",
+    "CubeTelemetryMissing",
     "CubeNoHealthyComputeNodes",
     "CubeNetworkExporterDown",
     "CubeAPIServerErrorRateHigh",

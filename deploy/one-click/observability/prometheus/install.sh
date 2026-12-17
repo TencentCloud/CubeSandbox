@@ -272,13 +272,11 @@ otlp:
 # here, which prevents duplicate ingestion of the same series.
 scrape_configs: []
 EOF
-  if alerts_enabled; then
-    cat >> "${destination}" <<EOF
+  cat >> "${destination}" <<EOF
 
 rule_files:
   - ${RULES_DIR}/*.yml
 EOF
-  fi
   if [[ -n "${CUBE_ALERTMANAGER_URL:-}" ]]; then
     local am_scheme am_rest am_target am_path=""
     am_scheme="${CUBE_ALERTMANAGER_URL%%://*}"

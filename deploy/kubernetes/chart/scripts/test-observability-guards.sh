@@ -335,8 +335,24 @@ fi
 grep -Fq '/etc/prometheus/*-alerts.yml' "$TMP_DIR/default.yaml"
 grep -Fq 'cubesandbox-alerts.yml:' "$TMP_DIR/default.yaml"
 grep -Fq 'CubeComponentDown' "$TMP_DIR/default.yaml"
+grep -Fq 'app.kubernetes.io/component: alertmanager' "$TMP_DIR/default.yaml"
+grep -Fq 'type: alertmanager' "$TMP_DIR/default.yaml"
+grep -Fq -- '-alertmanager:9093"' "$TMP_DIR/default.yaml"
 if grep -Fq 'kind: PrometheusRule' "$TMP_DIR/default.yaml"; then
   echo "PrometheusRule CRD must remain opt-in by default" >&2
+  exit 1
+fi
+render --set 'observability.alerts.webhookUrl=https://hooks.example.com/cube' > "$TMP_DIR/alerts-webhook.yaml"
+grep -Fq 'webhook_configs:' "$TMP_DIR/alerts-webhook.yaml"
+grep -Fq '"https://hooks.example.com/cube"' "$TMP_DIR/alerts-webhook.yaml"
+if render --set 'observability.alerts.webhookUrl=ftp://bad/hook' > "$TMP_DIR/alerts-bad-wh.yaml" 2> "$TMP_DIR/alerts-bad-wh.err"; then
+  echo "invalid webhookUrl must fail Helm rendering" >&2
+  exit 1
+fi
+grep -Fq 'observability.alerts.webhookUrl must be an http:// or https:// URL' "$TMP_DIR/alerts-bad-wh.err"
+render --set observability.backend.alertmanager.enabled=false > "$TMP_DIR/am-off.yaml"
+if grep -Fq 'app.kubernetes.io/component: alertmanager' "$TMP_DIR/am-off.yaml"; then
+  echo "bundled Alertmanager must be skipped when backend.alertmanager.enabled=false" >&2
   exit 1
 fi
 render --set observability.alerts.enabled=false > "$TMP_DIR/alerts-off.yaml"
@@ -348,6 +364,10 @@ render --set 'observability.alerts.alertmanagerUrl=https://am.example.com:9093/a
 grep -Fq 'scheme: https' "$TMP_DIR/alerts-am.yaml"
 grep -Fq 'path_prefix: "/alertmanager"' "$TMP_DIR/alerts-am.yaml"
 grep -Fq '"am.example.com:9093"' "$TMP_DIR/alerts-am.yaml"
+if grep -Fq 'app.kubernetes.io/component: alertmanager' "$TMP_DIR/alerts-am.yaml"; then
+  echo "bundled Alertmanager must be skipped when external alertmanagerUrl is set" >&2
+  exit 1
+fi
 if render --set 'observability.alerts.alertmanagerUrl=ftp://bad:9093' > "$TMP_DIR/alerts-bad-am.yaml" 2> "$TMP_DIR/alerts-bad-am.err"; then
   echo "invalid alertmanagerUrl must fail Helm rendering" >&2
   exit 1

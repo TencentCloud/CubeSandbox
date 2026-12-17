@@ -10,6 +10,15 @@ groups:
           summary: "CubeSandbox component {{ $labels.component }} is down on {{ $labels.node }}"
           description: "Scrape target {{ $labels.instance }} (component={{ $labels.component }}, job={{ $labels.job }}, cluster={{ $labels.cluster }}) has been unreachable for 2 minutes."
 
+      - alert: CubeTelemetryMissing
+        expr: absent_over_time(up{job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib"}[5m])
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CubeSandbox metric telemetry is missing"
+          description: "No CubeSandbox component or collector up metrics have been received in the last 5 minutes (collector or push pipeline may be down)."
+
       - alert: CubeNoHealthyComputeNodes
         expr: >-
           (max by (cluster) (scheduler_active_nodes{job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib",component="cube-master"})

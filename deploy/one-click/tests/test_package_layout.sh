@@ -138,6 +138,7 @@ test_component_build_inputs_exist() {
     install.sh \
     otelcol/install.sh \
     prometheus/install.sh \
+    alertmanager/install.sh \
     loki/install.sh \
     elasticsearch/install.sh \
     grafana/install.sh; do

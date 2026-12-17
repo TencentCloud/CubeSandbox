@@ -988,6 +988,7 @@ for _mf in \
   install.sh \
   otelcol/install.sh \
   prometheus/install.sh \
+  alertmanager/install.sh \
   loki/install.sh \
   elasticsearch/install.sh \
   grafana/install.sh; do
@@ -1084,6 +1085,7 @@ for _mf in \
   install.sh \
   otelcol/install.sh \
   prometheus/install.sh \
+  alertmanager/install.sh \
   loki/install.sh \
   elasticsearch/install.sh \
   grafana/install.sh; do

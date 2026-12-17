@@ -283,7 +283,7 @@ kubectl get secret -n cube-system \
 - **Use Elasticsearch instead of Loki:** change `--set observability.logs.backend=loki` to `--set observability.logs.backend=elasticsearch`.
 - **Component metrics (on by default):** the control-plane `component-otelcol` DaemonSet (`placement.controlPlane`) scrapes the Pod targets in `observability.metrics.components.targets` (default: `master`, `templatecenter`, `api`, `ops`) on its own node, plus CubeProxy when `cubeProxy.metrics.enabled=true` and `cubeProxy.metrics.listen` is non-loopback (e.g. `0.0.0.0:18082` or `:18082`), while `node-otelcol` scrapes Cubelet `/v1/metrics`, Cubestor (`127.0.0.1:19092`, when enabled), and CubeEgress (`127.0.0.1:9091`, when `cubeNode.hostNetwork=true`). Turn it off with `--set observability.metrics.components.enabled=false`.
 - **Collect component logs (optional):** add `--set observability.logs.enabled=true --set observability.logs.components.enabled=true`. `component-otelcol` (scheduled via `placement.controlPlane`; the legacy `observability.logs.components.{nodeSelector,affinity,tolerations}` keys were removed) tails control-plane containers (`cube-master`, `cube-api`, `cube-ops`, `cube-templatecenter`, `cube-proxy`) under `/var/log/pods` plus CubeProxy log files on control-plane nodes; `node-otelcol` tails the `cubelet` container and node-side component log files (`cubelet`, `cube-egress`, `cubestord`, `CubeShim`, `CubeVmm`, `cubecow`, `rcow`, `template`) on compute nodes, all starting from file end. **Helm limitation:** CubeMaster, CubeTemplateCenter, CubeAPI, and CubeOps write their business logs to Pod-local files rather than stdout, so their `/var/log/pods` streams contain startup output only; full request/template-build business logs are currently collected on one-click only (Helm control-plane file log collection is tracked as a follow-up). Verify component logs do not contain plaintext secrets before enabling.
-- All bundled monitoring Pods include readiness and liveness probes, and bundled Prometheus loads the 12 built-in alerting rules (`CubeObservability/prometheus/alerts.yml`) by default; Alertmanager itself is not bundled so you can point `observability.alerts.alertmanagerUrl` at your existing Alertmanager or enable `observability.alerts.prometheusRule.enabled=true` for Prometheus Operator (`kube-prometheus-stack`).
+- All bundled monitoring Pods include readiness and liveness probes. Bundled Prometheus loads the 13 built-in alerting rules (`CubeObservability/prometheus/alerts.yml`) and forwards alerts to the bundled Alertmanager (`:9093`, also wired into Grafana **Alerting**) by default. Set `observability.alerts.webhookUrl` for instant webhook notifications, `observability.alerts.alertmanagerUrl` to use an existing external Alertmanager (which skips the bundled instance), or `observability.alerts.prometheusRule.enabled=true` for Prometheus Operator (`kube-prometheus-stack`).
 
 #### Common Helm Values
 
@@ -302,8 +302,11 @@ kubectl get secret -n cube-system \
 | `observability.metrics.components.enabled` | `true` | Scrape component `/metrics` through the `component-otelcol` DaemonSet (`placement.controlPlane`) |
 | `observability.metrics.components.targets` | `master`, `templatecenter`, `api`, `ops` | List of `{component, portName}` control-plane Pod targets scraped by `component-otelcol` (CubeProxy is added automatically when `cubeProxy.metrics.enabled=true` on a non-loopback address) |
 | `observability.logs.components.enabled` | `false` | Collect component logs (`component-otelcol` for control-plane stdout/files and `node-otelcol` for compute-node components under `/data/log`) |
-| `observability.alerts.enabled` | `true` | Load the 12 built-in Prometheus alerting rules into bundled Prometheus |
-| `observability.alerts.alertmanagerUrl` | `""` | Optional external Alertmanager URL (`http://` or `https://`) for bundled Prometheus |
+| `observability.alerts.enabled` | `true` | Load the 13 built-in Prometheus alerting rules into bundled Prometheus |
+| `observability.alerts.webhookUrl` | `""` | Optional HTTP(S) webhook URL for bundled Alertmanager notifications (ignored when `alertmanagerUrl` is set) |
+| `observability.alerts.alertmanagerConfig` | `""` | Optional full `alertmanager.yml` YAML override for bundled Alertmanager |
+| `observability.alerts.alertmanagerUrl` | `""` | Optional external Alertmanager URL (`http://` or `https://`); skips bundled Alertmanager when set |
+| `observability.backend.alertmanager.enabled` | `true` | Deploy bundled Alertmanager (`:9093`, wired into Prometheus and Grafana) when `alertmanagerUrl` is empty |
 | `observability.alerts.prometheusRule.enabled` | `false` | Render a `monitoring.coreos.com/v1` `PrometheusRule` CRD (with optional `prometheusRule.labels`) for external Prometheus Operator / `kube-prometheus-stack` |
 | `observability.alerts.extraRules` | `[]` | Additional Prometheus rule groups appended to bundled Prometheus and `PrometheusRule` |
 | `observability.metrics.auth.existingSecret` / `observability.logs.auth.existingSecret` | `""` | Secret holding external backend Authorization and tenant headers |
@@ -509,16 +512,22 @@ service_name:"cubesandbox-sandbox" AND log_iostream:"stderr"
 cubesandbox_sandbox_id:"<sandbox-id>"
 ```
 
-#### Built-in Alerting Rules
+#### Built-in Alerting Rules & Alertmanager
 
-Bundled Prometheus loads 12 baseline alerting rules (`CubeObservability/prometheus/alerts.yml`) by default—covering component/node availability, CubeAPI/scheduler/CubeProxy/TemplateCenter error rates and latency, SNAT port usage/failures, host sandbox memory failures, and OTel Collector export errors. Alertmanager itself is not bundled so you can reuse your existing notification stack:
+Bundled Prometheus loads 13 baseline alerting rules (`CubeObservability/prometheus/alerts.yml`) and deploys a lightweight bundled Alertmanager (`:9093`, wired into Grafana as an Alertmanager datasource) by default—covering component/node availability (including missing push telemetry), CubeAPI/scheduler/CubeProxy/TemplateCenter error rates and latency, SNAT port usage/failures, host sandbox memory failures, and OTel Collector export errors:
 
-- **Inspect live rule/alert state:** open `http://<prometheus-host>:9092/alerts` (or run `curl -fsS http://127.0.0.1:9092/api/v1/alerts`) or view Prometheus rules in Grafana **Alerting**.
-- **one-click — forward to an existing Alertmanager (or extend rules):** set `CUBE_ALERTMANAGER_URL=http://<alertmanager-host>:9093` in `.env` and re-run the installer (set `CUBE_ALERTS_ENABLED=0` to disable built-in rules; drop custom `*.yml` files into `/etc/cube-sandbox/prometheus/rules/` to extend).
-- **Helm — forward to Alertmanager or integrate with `kube-prometheus-stack`:**
+- **Inspect alerts & create silences:** open Grafana **Alerting** (no separate Alertmanager port exposure needed) or `http://<prometheus-host>:9092/alerts`.
+- **one-click — receive webhook notifications or reuse an external Alertmanager:**
+  - Set `CUBE_ALERT_WEBHOOK_URL=https://hooks.example.com/cube` in `.env` (or `CUBE_ALERTMANAGER_CONFIG_FILE=/path/to/alertmanager.yml` for full routing) and re-run the installer.
+  - Or set `CUBE_ALERTMANAGER_URL=http://<alertmanager-host>:9093` to forward to an existing Alertmanager (the bundled instance is skipped automatically). Set `CUBE_ALERTS_ENABLED=0` to disable built-in rules (custom `*.yml` files in `/etc/cube-sandbox/prometheus/rules/` still load) or `CUBE_ALERTMANAGER_ENABLED=0` to disable bundled Alertmanager.
+- **Helm — webhook, external Alertmanager, or `kube-prometheus-stack`:**
 
 ```bash
-# Forward bundled Prometheus alerts to an existing Alertmanager
+# Send notifications from bundled Alertmanager to a webhook
+helm upgrade cube ./deploy/kubernetes/chart --reuse-values \
+  --set observability.alerts.webhookUrl=https://hooks.example.com/cube
+
+# Or forward to an existing Alertmanager (skips bundled Alertmanager)
 helm upgrade cube ./deploy/kubernetes/chart --reuse-values \
   --set observability.alerts.alertmanagerUrl=http://alertmanager.monitoring:9093
 
@@ -530,7 +539,7 @@ helm upgrade cube ./deploy/kubernetes/chart --reuse-values \
 
 #### Suggested Alert Expressions (PromQL)
 
-The installer does not deploy Alertmanager. Bundled Prometheus loads the 12 built-in cluster/component alerting rules (`CubeObservability/prometheus/alerts.yml`) by default; use the PromQL expressions below as additional per-sandbox starting points (use `for: 5m` for CPU, throttling, memory ratio, and missing-sample checks; alert immediately on memory-limit failures; ratio queries apply only to sandboxes with finite limits):
+Bundled Prometheus loads the 13 built-in cluster/component alerting rules (`CubeObservability/prometheus/alerts.yml`) and forwards them to Alertmanager by default; use the PromQL expressions below as additional per-sandbox starting points (use `for: 5m` for CPU, throttling, memory ratio, and missing-sample checks; alert immediately on memory-limit failures; ratio queries apply only to sandboxes with finite limits):
 
 ```promql
 # Sandbox CPU usage above 80% of a finite limit
@@ -585,8 +594,11 @@ one-click users can uncomment settings in the `Observability` section of `deploy
 | | `CUBE_LOGS_FILE_START_AT` | `beginning` | systemd only: initial file read position (`beginning` or `end`) |
 | **Components** | `CUBE_METRICS_COMPONENTS_ENABLED` | `1` | Scrape `/metrics` of control-plane components on `control` nodes (`ONE_CLICK_DEPLOY_ROLE=control`; skipped on `compute` nodes; `1`/`0`, also accepts `true`/`false`) |
 | | `CUBE_LOGS_COMPONENTS_ENABLED` | `0` | Ship new lines of `/data/log/<component>/*.log` (`1`/`0`; also accepts `true`/`false`) |
-| **Alerts** | `CUBE_ALERTS_ENABLED` | `1` | Load the built-in Prometheus alerting rules into `/etc/cube-sandbox/prometheus/rules/cubesandbox-alerts.yml` (drop custom `*.yml` files in the same directory to extend; `1`/`0`, also accepts `true`/`false`) |
-| | `CUBE_ALERTMANAGER_URL` | empty | Optional external Alertmanager URL (`http://` or `https://`) for bundled Prometheus |
+| **Alerts** | `CUBE_ALERTS_ENABLED` | `1` | Load the built-in Prometheus alerting rules into `/etc/cube-sandbox/prometheus/rules/cubesandbox-alerts.yml` (custom `*.yml` files in the same directory still load when `0`; `1`/`0`, also accepts `true`/`false`) |
+| | `CUBE_ALERTMANAGER_ENABLED` | `1` | Deploy bundled Alertmanager (`127.0.0.1:9093`, wired into Prometheus and Grafana) when `CUBE_ALERTMANAGER_URL` is unset |
+| | `CUBE_ALERT_WEBHOOK_URL` | empty | Optional HTTP(S) webhook URL for bundled Alertmanager notifications |
+| | `CUBE_ALERTMANAGER_CONFIG_FILE` | empty | Optional path to a custom `alertmanager.yml` file for bundled Alertmanager |
+| | `CUBE_ALERTMANAGER_URL` | empty | Optional external Alertmanager URL (`http://` or `https://`); skips bundled Alertmanager when set |
 | **Storage & sizing** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | Bundled Prometheus retention duration and size cap |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | Bundled Loki retention duration |
 | | `CUBE_ES_HEAP_SIZE` | `1g` | Bundled Elasticsearch JVM heap size (keep below 50% of available RAM) |

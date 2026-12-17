@@ -283,7 +283,7 @@ kubectl get secret -n cube-system \
 - **切换为 Elasticsearch**：将 `--set observability.logs.backend=loki` 改为 `--set observability.logs.backend=elasticsearch`。
 - **组件指标（默认开启）**：控制面 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取本节点上 `observability.metrics.components.targets` 中配置的组件 `/metrics`（默认包含 `master`、`templatecenter`、`api`、`ops`；若 `cubeProxy.metrics.enabled=true` 且 `cubeProxy.metrics.listen` 为非回环地址如 `0.0.0.0:18082` 或 `:18082` 时自动加入 CubeProxy）；计算节点 `node-otelcol` 抓取 Cubelet `/v1/metrics`、Cubestor（`127.0.0.1:19092`，启用时）及 CubeEgress（`127.0.0.1:9091`，仅 `cubeNode.hostNetwork=true` 时）。可用 `--set observability.metrics.components.enabled=false` 关闭。
 - **开启组件日志采集（可选）**：追加 `--set observability.logs.enabled=true --set observability.logs.components.enabled=true`。控制面节点由 `component-otelcol`（统一按 `placement.controlPlane` 调度，已移除旧版 `observability.logs.components.{nodeSelector,affinity,tolerations}` 配置项）采集 `/var/log/pods` 中控制面容器（`cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cube-proxy`）及 CubeProxy 日志文件；计算节点由 `node-otelcol` 采集 `cubelet` 容器及节点侧组件日志文件（`cubelet`、`cube-egress`、`cubestord`、`CubeShim`、`CubeVmm`、`cubecow`、`rcow`、`template`），均从文件末尾开始。**Helm 限制说明**：CubeMaster、CubeTemplateCenter、CubeAPI、CubeOps 的业务日志均仅写入 Pod 本地文件而不输出到 stdout，因此 `/var/log/pods` 仅包含它们的启动输出；完整请求与模板构建业务日志当前仅在 one-click 部署下直接采集（Helm 控制面业务日志文件采集将作为后续项跟进）。开启前请确认组件日志不含明文密钥。
-- 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启；内置 Prometheus 默认加载 12 条基础告警规则（`CubeObservability/prometheus/alerts.yml`），但不内置部署 Alertmanager，可按需通过 `observability.alerts.alertmanagerUrl` 对接外部 Alertmanager，或开启 `observability.alerts.prometheusRule.enabled=true` 对接 Prometheus Operator（`kube-prometheus-stack`）。
+- 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启；内置 Prometheus 默认加载 13 条基础告警规则（`CubeObservability/prometheus/alerts.yml`）并默认部署轻量 Alertmanager（`:9093`，自动挂载为 Grafana Alertmanager 数据源）。配置 `observability.alerts.webhookUrl` 即可开箱发送 Webhook 通知，配置 `observability.alerts.alertmanagerUrl` 可对接外部 Alertmanager（自动跳过内置实例），或开启 `observability.alerts.prometheusRule.enabled=true` 对接 Prometheus Operator（`kube-prometheus-stack`）。
 
 #### 常用 Helm Values 速查
 
@@ -302,8 +302,11 @@ kubectl get secret -n cube-system \
 | `observability.metrics.components.enabled` | `true` | 通过 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取组件 `/metrics` |
 | `observability.metrics.components.targets` | `master`、`templatecenter`、`api`、`ops` | `component-otelcol` 抓取的控制面 `{component, portName}` Pod 目标列表（开启非回环 `cubeProxy.metrics` 时自动追加 CubeProxy） |
 | `observability.logs.components.enabled` | `false` | 采集组件日志（控制面容器 stdout/文件由 `component-otelcol`、计算节点 `/data/log/*` 由 `node-otelcol` 采集） |
-| `observability.alerts.enabled` | `true` | 内置 Prometheus 加载 12 条基础告警规则 |
-| `observability.alerts.alertmanagerUrl` | `""` | 内置 Prometheus 可选对接的外部 Alertmanager 地址（`http://` 或 `https://`） |
+| `observability.alerts.enabled` | `true` | 内置 Prometheus 加载 13 条基础告警规则 |
+| `observability.alerts.webhookUrl` | `""` | 内置 Alertmanager 可选 Webhook 通知地址（配置 `alertmanagerUrl` 时忽略） |
+| `observability.alerts.alertmanagerConfig` | `""` | 内置 Alertmanager 可选的完整 `alertmanager.yml` 自定义配置 |
+| `observability.alerts.alertmanagerUrl` | `""` | 可选外部 Alertmanager 地址（`http://` 或 `https://`）；设置后自动跳过内置 Alertmanager |
+| `observability.backend.alertmanager.enabled` | `true` | 在未设置 `alertmanagerUrl` 时部署内置 Alertmanager（`:9093`，自动接入 Prometheus 和 Grafana） |
 | `observability.alerts.prometheusRule.enabled` | `false` | 渲染 `monitoring.coreos.com/v1` `PrometheusRule` CRD（可配 `prometheusRule.labels`）供外部 Prometheus Operator / `kube-prometheus-stack` 发现 |
 | `observability.alerts.extraRules` | `[]` | 追加到内置 Prometheus 与 `PrometheusRule` 的自定义告警规则组 |
 | `observability.metrics.auth.existingSecret` / `observability.logs.auth.existingSecret` | `""` | 外部后端鉴权与租户 Header 所在 Secret |
@@ -508,16 +511,22 @@ service_name:"cubesandbox-sandbox" AND log_iostream:"stderr"
 cubesandbox_sandbox_id:"<sandbox-id>"
 ```
 
-#### 内置告警规则（开箱即用）
+#### 内置告警规则与 Alertmanager（开箱即用）
 
-内置 Prometheus 默认加载 12 条基础告警规则（`CubeObservability/prometheus/alerts.yml`），覆盖组件/节点存活、CubeAPI/调度/CubeProxy/TemplateCenter 错误率与延迟、SNAT 端口水位与分配失败、宿主机沙箱内存异常以及 OTel Collector 导出失败。安装器不内置部署 Alertmanager，方便直接复用现有告警通道：
+内置 Prometheus 默认加载 13 条基础告警规则（`CubeObservability/prometheus/alerts.yml`），并默认部署轻量 Alertmanager（`:9093`，自动挂载为 Grafana Alertmanager 数据源），覆盖组件/节点存活（含 push 指标断流检测）、CubeAPI/调度/CubeProxy/TemplateCenter 错误率与延迟、SNAT 端口水位与分配失败、宿主机沙箱内存异常以及 OTel Collector 导出失败：
 
-- **查看实时告警状态**：访问 `http://<prometheus-host>:9092/alerts`（或执行 `curl -fsS http://127.0.0.1:9092/api/v1/alerts`），或在 Grafana **Alerting** 页面查看 Prometheus 规则。
-- **one-click 对接外部 Alertmanager（或扩展规则）**：在 `.env` 中设置 `CUBE_ALERTMANAGER_URL=http://<alertmanager-host>:9093` 后重跑安装器（设为 `CUBE_ALERTS_ENABLED=0` 可关闭内置规则；如需补充自定义规则，直接将 `*.yml` 放入 `/etc/cube-sandbox/prometheus/rules/` 即可）。
-- **Helm 对接 Alertmanager 或 `kube-prometheus-stack`**：
+- **查看实时告警与静默管理**：直接登录 Grafana **Alerting** 页面即可查看告警、创建静默（无需单独暴露 Alertmanager 端口），或访问 `http://<prometheus-host>:9092/alerts`。
+- **one-click 配置通知或对接外部 Alertmanager**：
+  - 在 `.env` 中设置 `CUBE_ALERT_WEBHOOK_URL=https://hooks.example.com/cube`（或通过 `CUBE_ALERTMANAGER_CONFIG_FILE=/path/to/alertmanager.yml` 提供完整自定义路由配置）后重跑安装器即可接收告警通知。
+  - 若已有 Alertmanager，设置 `CUBE_ALERTMANAGER_URL=http://<alertmanager-host>:9093` 即可自动跳过内置实例并直接转发。设为 `CUBE_ALERTS_ENABLED=0` 可仅关闭内置规则（`/etc/cube-sandbox/prometheus/rules/*.yml` 自定义规则仍会加载）；设为 `CUBE_ALERTMANAGER_ENABLED=0` 可关闭内置 Alertmanager。
+- **Helm 配置 Webhook、对接外部 Alertmanager 或 `kube-prometheus-stack`**：
 
 ```bash
-# 内置 Prometheus 推送告警到已有 Alertmanager
+# 通过内置 Alertmanager 发送 Webhook 通知
+helm upgrade cube ./deploy/kubernetes/chart --reuse-values \
+  --set observability.alerts.webhookUrl=https://hooks.example.com/cube
+
+# 或推送到已有外部 Alertmanager（自动跳过内置 Alertmanager）
 helm upgrade cube ./deploy/kubernetes/chart --reuse-values \
   --set observability.alerts.alertmanagerUrl=http://alertmanager.monitoring:9093
 
@@ -529,7 +538,7 @@ helm upgrade cube ./deploy/kubernetes/chart --reuse-values \
 
 #### 建议监控告警表达式（PromQL）
 
-安装器默认不部署 Alertmanager。内置 Prometheus 默认加载 12 条集群/组件基础告警规则（`CubeObservability/prometheus/alerts.yml`）；以下 PromQL 可作为补充的单沙箱粒度告警起点（CPU、节流、内存占比和采样不可用建议加 `for: 5m`；内存限制失败建议立即触发；占比类表达式仅适用于配置了有限配额的沙箱）：
+内置 Prometheus 默认加载 13 条集群/组件基础告警规则（`CubeObservability/prometheus/alerts.yml`）并推送至 Alertmanager；以下 PromQL 可作为补充的单沙箱粒度告警起点（CPU、节流、内存占比和采样不可用建议加 `for: 5m`；内存限制失败建议立即触发；占比类表达式仅适用于配置了有限配额的沙箱）：
 
 ```promql
 # 沙箱 CPU 使用率超过 80%
@@ -584,8 +593,11 @@ one-click 用户可直接在 `deploy/one-click/env.example` 的 `Observability` 
 | | `CUBE_LOGS_FILE_START_AT` | `beginning` | 仅 systemd：首次读取位置，可选 `beginning` 或 `end` |
 | **组件** | `CUBE_METRICS_COMPONENTS_ENABLED` | `1` | 在 `control` 节点（`ONE_CLICK_DEPLOY_ROLE=control`）抓取本机已安装控制面组件的 `/metrics`，`compute` 节点自动跳过（`1`/`0`，兼容 `true`/`false`） |
 | | `CUBE_LOGS_COMPONENTS_ENABLED` | `0` | 上报 `/data/log/<组件>/*.log` 的新增日志（`1`/`0`，兼容 `true`/`false`） |
-| **告警** | `CUBE_ALERTS_ENABLED` | `1` | 内置 Prometheus 加载 12 条基础告警规则至 `/etc/cube-sandbox/prometheus/rules/cubesandbox-alerts.yml`（可直接在同目录放入自定义 `*.yml` 扩展；`1`/`0`，兼容 `true`/`false`） |
-| | `CUBE_ALERTMANAGER_URL` | 空 | 内置 Prometheus 可选对接的外部 Alertmanager 地址（`http://` 或 `https://`） |
+| **告警** | `CUBE_ALERTS_ENABLED` | `1` | 内置 Prometheus 加载 13 条基础告警规则至 `/etc/cube-sandbox/prometheus/rules/cubesandbox-alerts.yml`（设为 `0` 时同目录自定义 `*.yml` 仍会加载；`1`/`0`，兼容 `true`/`false`） |
+| | `CUBE_ALERTMANAGER_ENABLED` | `1` | 未设置 `CUBE_ALERTMANAGER_URL` 时部署内置 Alertmanager（`127.0.0.1:9093`，自动接入 Prometheus 和 Grafana） |
+| | `CUBE_ALERT_WEBHOOK_URL` | 空 | 内置 Alertmanager 可选 HTTP(S) Webhook 通知地址 |
+| | `CUBE_ALERTMANAGER_CONFIG_FILE` | 空 | 内置 Alertmanager 可选自定义 `alertmanager.yml` 文件路径 |
+| | `CUBE_ALERTMANAGER_URL` | 空 | 可选外部 Alertmanager 地址（`http://` 或 `https://`）；设置后自动跳过内置 Alertmanager |
 | **存储与容量** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | 内置 Prometheus 数据保留时长与空间上限 |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | 内置 Loki 日志保留时长 |
 | | `CUBE_ES_HEAP_SIZE` | `1g` | 内置 Elasticsearch JVM 堆大小（建议不超过可用内存 50%） |
