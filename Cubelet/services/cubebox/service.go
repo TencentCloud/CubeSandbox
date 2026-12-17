@@ -23,8 +23,6 @@ import (
 	"github.com/containerd/plugin"
 	"github.com/containerd/plugin/registry"
 	jsoniter "github.com/json-iterator/go"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
@@ -389,15 +387,12 @@ func (s *service) gatePausedReplace(ctx context.Context, req *cubebox.RunCubeSan
 }
 
 func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, error) {
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, span := telemetry.Start(ctx, telemetry.SpanCreate,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-			attribute.String(telemetry.AttrInstanceType, req.GetInstanceType()),
-			attribute.String(telemetry.AttrTemplateID,
-				req.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
-		))
+	ctx, span := telemetry.StartGRPC(ctx, telemetry.SpanCreate,
+		telemetry.Str(telemetry.AttrRequestID, req.GetRequestID()),
+		telemetry.Str(telemetry.AttrInstanceType, req.GetInstanceType()),
+		telemetry.Str(telemetry.AttrTemplateID,
+			req.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
+	)
 	rsp := &cubebox.RunCubeSandboxResponse{
 		RequestID: req.RequestID,
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
@@ -420,8 +415,8 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	}()
 	// Registered first, so it runs after the defers below have filled rsp in.
 	defer func() {
-		span.SetAttributes(attribute.String(telemetry.AttrSandboxID, rsp.GetSandboxID()))
-		telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode()))
+		span.SetAttrs(telemetry.Str(telemetry.AttrSandboxID, rsp.GetSandboxID()))
+		span.EndCode(int(rsp.GetRet().GetRetCode()))
 	}()
 
 	resumeID, idErr := resolveResumeSandboxID(req)
@@ -435,18 +430,18 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		// createid must allocate under the same canonical ID as the intent.
 		req.Annotations[constants.MasterAnnotationDesiredSandboxID] = resumeID
 		// Stamp resume attributes before the rollback gate or any other early failure.
-		span.SetAttributes(
-			attribute.String(telemetry.AttrAction, "resume"),
-			attribute.String(telemetry.AttrSnapshotID,
+		span.SetAttrs(
+			telemetry.Str(telemetry.AttrAction, "resume"),
+			telemetry.Str(telemetry.AttrSnapshotID,
 				strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID])),
 		)
 		if s.rejectIfResumeRollbackPending(rsp.Ret, resumeID) {
 			return rsp, nil
 		}
-		lockCtx, lockSpan := telemetry.Start(ctx, telemetry.SpanCreateLock,
-			trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, resumeID)))
+		lockCtx, endLock := telemetry.Stage(ctx, telemetry.SpanCreateLock,
+			telemetry.Str(telemetry.AttrSandboxID, resumeID))
 		unlock, lockErr := s.sandboxLifecycleLocks.LockContext(lockCtx, resumeID)
-		lockSpan.End()
+		endLock(nil)
 		if lockErr != nil {
 			if s.rejectIfResumeRollbackPending(rsp.Ret, resumeID) {
 				return rsp, nil
@@ -873,9 +868,8 @@ func getAllocatedPort(createInfo *workflow.CreateContext) []*cubebox.PortMapping
 }
 
 func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
-	ctx, span := telemetry.StartIfTraced(telemetry.ExtractGRPC(ctx), telemetry.SpanDelete,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, req.GetSandboxID())))
+	ctx, span := telemetry.StartGRPCIfTraced(ctx, telemetry.SpanDelete,
+		telemetry.Str(telemetry.AttrSandboxID, req.GetSandboxID()))
 	if s.restarts != nil {
 		s.restarts.Stop(req.GetSandboxID())
 	}
@@ -885,7 +879,7 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 		ExtInfo:   map[string][]byte{},
 	}
-	defer func() { telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode())) }()
+	defer func() { span.EndCode(int(rsp.GetRet().GetRetCode())) }()
 	start := time.Now()
 	destroyInfo := &workflow.DestroyContext{
 		DestroyInfo: req,

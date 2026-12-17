@@ -235,7 +235,12 @@ example:
 
 ```bash
 OTEL_EXPORTER_OTLP_ENDPOINT=http://10.0.0.5:4317
+# Optional: sample 10% of root traces while preserving cross-service parent decisions
+# OTEL_TRACES_SAMPLER=parentbased_traceidratio
+# OTEL_TRACES_SAMPLER_ARG=0.1
 ```
+
+The installer persists the sampling settings in `.one-click.env`. On upgrade, omitting the keys preserves the installed values. To reset, explicitly clear both keys in `.env` and re-run `install.sh`. The default `parentbased_always_on` samples all new roots and respects upstream decisions, including unsampled parents.
 
 Spans come from the sandbox lifecycle services — CubeAPI, CubeMaster,
 CubeTemplateCenter, Cubelet, and the CubeShim that Cubelet launches. Each exports
@@ -258,7 +263,7 @@ Because both endpoints are toggle-style keys, to turn tracing back off set
 `.env` with `cp env.example .env`, which resets all optional switches back to
 their defaults.
 
-One-click never installs a collector.
+The optional one-click observability collector does not receive traces by default. Configure a trace receiver separately.
 
 To inspect a trace, look it up in your tracing backend by trace ID, or with
 TraceQL, e.g.

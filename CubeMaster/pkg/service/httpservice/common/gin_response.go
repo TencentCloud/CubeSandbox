@@ -10,9 +10,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // WriteAPI writes a standard API response onto a gin.Context: HTTP 200 with the JSON
@@ -37,11 +34,7 @@ func WriteAPI(c *gin.Context, data interface{}) {
 		}
 	}
 	if ret != nil {
-		span := trace.SpanFromContext(c.Request.Context())
-		span.SetAttributes(attribute.Int(telemetry.AttrRetCode, ret.RetCode))
-		if ret.RetCode != telemetry.SuccessCode {
-			span.SetStatus(codes.Error, "")
-		}
+		telemetry.RecordRetCode(c.Request.Context(), ret.RetCode)
 	}
 	WriteResponse(c.Writer, http.StatusOK, data)
 }

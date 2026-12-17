@@ -130,6 +130,10 @@ files=(pkgs/snapshotmode/mode.go)
 assert_set "snapshotmode consumers" \
 	CubeMaster CubeTemplateCenter cubelet snapshotmode
 
+files=(pkgs/telemetry/telemetry.go)
+assert_set "telemetry consumers" \
+	CubeMaster CubeTemplateCenter cubelet telemetry
+
 files=(pkgs/kernelcmdline/policy.go)
 assert_set "kernelcmdline consumers" \
 	CubeMaster CubeTemplateCenter cubelet kernelcmdline

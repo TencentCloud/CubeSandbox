@@ -540,6 +540,10 @@ sandboxrestart-test:
 snapshotmode-test:
 	cd pkgs/snapshotmode && go test ./...
 
+.PHONY: telemetry-test
+telemetry-test:
+	cd pkgs/telemetry && go test -race ./...
+
 # pkgs/kernelcmdline is stdlib-only shared security policy.
 .PHONY: kernelcmdline-test
 kernelcmdline-test:

@@ -212,7 +212,12 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 
 ```bash
 OTEL_EXPORTER_OTLP_ENDPOINT=http://10.0.0.5:4317
+# 可选：按 10% 对根请求采样，同时保持跨服务父级采样决策一致
+# OTEL_TRACES_SAMPLER=parentbased_traceidratio
+# OTEL_TRACES_SAMPLER_ARG=0.1
 ```
+
+安装器会把采样配置持久化到 `.one-click.env`。升级时省略这两个配置项会保留已安装的值。要恢复默认设置，请在 `.env` 中显式清空两项并重跑 `install.sh`。默认策略 `parentbased_always_on` 采集所有新根请求，并遵循上游的采样或不采样决定。
 
 Span 来自沙箱生命周期各服务——CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet，以及由 Cubelet 启动的 CubeShim。各服务以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置共享的 `OTEL_SERVICE_NAME`。
 
@@ -222,7 +227,7 @@ CubeShim 是例外：它是 Cubelet 为每个沙箱单独启动的进程，只�
 
 由于这两个 endpoint 是开关式配置项，若要关闭追踪，在 `.env` 中将 `OTEL_EXPORTER_OTLP_ENDPOINT=` 和 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=` 都设为空值并重新执行 `install.sh` 即可——请勿直接用 `cp env.example .env` 覆盖现有 `.env`，否则会把所有可选开关重置为默认值。
 
-one-click 不会安装任何接收端。
+one-click 可选安装的可观测性 Collector 默认不接收链路数据，请单独配置追踪接收端。
 
 要查看某个 trace，可在追踪后端按 trace ID 查询，或用 TraceQL，例如：
 

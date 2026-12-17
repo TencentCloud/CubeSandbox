@@ -50,6 +50,7 @@ add_all_components() {
 	add_component "cubeegress"
 	add_component "sandboxrestart"
 	add_component "snapshotmode"
+	add_component "telemetry"
 }
 
 add_shared_module_consumers() {
@@ -62,7 +63,7 @@ add_shared_module_consumers() {
 # Mirrors requires_builder in tests/unittest/unit-test-matrix.jq.
 component_needs_builder() {
 	case "$1" in
-	CubeProxy | cubelog | cubedb | blobstore | redisx | kernelcmdline | globalegress | proto | cubebench | cubeegress | sandboxrestart | snapshotmode)
+	CubeProxy | cubelog | cubedb | blobstore | redisx | kernelcmdline | globalegress | proto | cubebench | cubeegress | sandboxrestart | snapshotmode | telemetry)
 		return 1
 		;;
 	*)
@@ -190,6 +191,10 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		;;
 	pkgs/snapshotmode/*)
 		add_component "snapshotmode"
+		add_shared_module_consumers
+		;;
+	pkgs/telemetry/*)
+		add_component "telemetry"
 		add_shared_module_consumers
 		;;
 	pkgs/kernelcmdline/*)

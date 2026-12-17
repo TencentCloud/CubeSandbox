@@ -30,17 +30,17 @@ components="$(bash "${SELECTOR}" --all)"
 [[ -n "${components}" ]] || fail "selector --all produced no components"
 
 component_count="$(printf '%s\n' "${components}" | wc -l)"
-[[ "${component_count}" -eq 26 ]] || fail "--all has ${component_count} components, want 26"
-echo "ok --all has 26 components"
+[[ "${component_count}" -eq 27 ]] || fail "--all has ${component_count} components, want 27"
+echo "ok --all has 27 components"
 
 if ! matrix="$(printf '%s\n' "${components}" | jq -R -s -c -f "${JQ_FILTER}")"; then
 	fail "matrix filter failed"
 fi
 [[ -n "${matrix}" ]] || fail "matrix is empty"
 
-assert_jq "64 matrix entries" 'length == 64'
+assert_jq "66 matrix entries" 'length == 66'
 assert_jq "34 builder entries" '[.[] | select(.requires_builder == true)] | length == 34'
-assert_jq "30 host entries" '[.[] | select(.requires_builder == false)] | length == 30'
+assert_jq "32 host entries" '[.[] | select(.requires_builder == false)] | length == 32'
 assert_jq "entry keys" 'all(.[]; (keys | sort) == ["arch", "component", "display_name", "make_target", "requires_builder", "run_mode", "runner"])'
 assert_jq "non-empty fields" 'all(.[]; ((.component | type) == "string") and ((.component | length) > 0) and ((.display_name | type) == "string") and ((.display_name | length) > 0) and ((.make_target | type) == "string") and ((.make_target | length) > 0) and ((.runner | type) == "string") and ((.runner | length) > 0) and ((.requires_builder | type) == "boolean"))'
 assert_jq "arch and runner match" 'all(.[]; (((.arch == "amd64") and (.runner == "ubuntu-latest")) or ((.arch == "arm64") and (.runner == "ubuntu-24.04-arm"))))'
@@ -60,6 +60,7 @@ assert_jq "Cubelet admission race variant" 'any(.[]; (.component == "cubelet") a
 assert_jq "Cubelet mount variant" 'any(.[]; (.component == "cubelet") and (.display_name == "Cubelet Mount (amd64)") and (.make_target == "cubelet-mount-test") and (.run_mode == "root_make") and (.requires_builder == true))'
 assert_jq "kernelcmdline is host-only" 'any(.[]; (.component == "kernelcmdline") and (.make_target == "kernelcmdline-test") and (.requires_builder == false))'
 assert_jq "globalegress is host-only" 'any(.[]; (.component == "globalegress") and (.make_target == "globalegress-test") and (.requires_builder == false))'
+assert_jq "telemetry runs on both hosts" '[.[] | select(.component == "telemetry" and .make_target == "telemetry-test" and .requires_builder == false) | .arch] | sort == ["amd64", "arm64"]'
 
 while IFS= read -r target; do
 	[[ -n "${target}" ]] || continue

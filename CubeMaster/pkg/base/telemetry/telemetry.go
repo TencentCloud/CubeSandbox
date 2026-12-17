@@ -8,26 +8,22 @@ package telemetry
 import (
 	"context"
 	"net/http"
-	"os"
-	"strings"
 
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/grpc/metadata"
+
+	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	shared "github.com/tencentcloud/CubeSandbox/pkgs/telemetry"
 )
 
 const Scope = "github.com/tencentcloud/CubeSandbox/CubeMaster"
 
 const (
-	EnvEndpoint       = "OTEL_EXPORTER_OTLP_ENDPOINT"
-	EnvTracesEndpoint = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
-	EnvServiceName    = "OTEL_SERVICE_NAME"
+	EnvEndpoint         = shared.EnvEndpoint
+	EnvTracesEndpoint   = shared.EnvTracesEndpoint
+	EnvServiceName      = shared.EnvServiceName
+	EnvTracesSampler    = shared.EnvTracesSampler
+	EnvTracesSamplerArg = shared.EnvTracesSamplerArg
 
 	defaultServiceName = "cubemaster"
 )
@@ -114,7 +110,7 @@ const (
 	AttrNodeID          = "cube.node_id"
 	AttrNodeIP          = "cube.node_ip"
 	AttrInstanceType    = "cube.instance_type"
-	AttrRetCode         = "cube.ret_code"
+	AttrRetCode         = shared.AttrRetCode
 	AttrAttempt         = "cube.attempt"
 	AttrWaitMS          = "cube.wait_ms"
 	AttrCacheHit        = "cube.template.cache_hit"
@@ -134,120 +130,119 @@ const (
 	AttrCrossNode       = "cube.cross_node"
 )
 
-type Shutdown func(context.Context) error
+func init() {
+	registerLogCorrelation()
+}
+
+func registerLogCorrelation() {
+	CubeLog.SetContextFieldExtractor(func(ctx context.Context) CubeLog.Fields {
+		return CubeLog.Fields(shared.LogContextFields(ctx))
+	})
+}
+
+type Shutdown = shared.Shutdown
 
 func Setup(ctx context.Context, service string) (Shutdown, error) {
-	if strings.TrimSpace(os.Getenv(EnvEndpoint)) == "" && strings.TrimSpace(os.Getenv(EnvTracesEndpoint)) == "" {
-		return noopShutdown, nil
-	}
-	if service == "" {
-		service = defaultServiceName
-	}
-	if v := strings.TrimSpace(os.Getenv(EnvServiceName)); v != "" {
-		service = v
-	}
-	// The exporter reads both endpoint variables and gives the traces-specific one precedence.
-	exp, err := otlptracegrpc.New(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return SetupWithExporter(exp, service)
+	registerLogCorrelation()
+	return shared.Setup(ctx, shared.Config{
+		Service:        service,
+		DefaultService: defaultServiceName,
+	})
 }
 
 func SetupWithExporter(exp sdktrace.SpanExporter, service string) (Shutdown, error) {
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exp),
-		sdktrace.WithResource(resource.NewSchemaless(attribute.String("service.name", service))),
-	)
-	otel.SetTracerProvider(tp)
-	otel.SetTextMapPropagator(propagation.TraceContext{})
-	return tp.Shutdown, nil
+	registerLogCorrelation()
+	return shared.SetupWithExporter(exp, shared.Config{
+		Service:        service,
+		DefaultService: defaultServiceName,
+	})
 }
 
-func noopShutdown(context.Context) error { return nil }
-
-func Tracer() trace.Tracer { return otel.Tracer(Scope) }
+func Tracer() trace.Tracer { return shared.Tracer(Scope) }
 
 // Start starts a span; nil contexts use Background.
 func Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return Tracer().Start(ctx, name, opts...)
+	return shared.Start(ctx, Scope, name, opts...)
 }
 
 // StartIfTraced starts a span only inside an existing trace.
 func StartIfTraced(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
-	if !trace.SpanContextFromContext(ctx).IsValid() {
-		return ctx, trace.SpanFromContext(ctx)
-	}
-	return Start(ctx, name, opts...)
+	return shared.StartIfTraced(ctx, Scope, name, opts...)
 }
 
-// Error text can include credentials, so spans record only a generic status.
-const statusError = "error"
-
 func End(span trace.Span, err error) {
-	if span == nil {
-		return
-	}
-	if err != nil {
-		span.SetStatus(codes.Error, statusError)
-	}
-	span.End()
+	shared.End(span, err)
 }
 
 func EndWithCode(span trace.Span, code int) {
-	if span == nil {
-		return
-	}
-	span.SetAttributes(attribute.Int(AttrRetCode, code))
-	if code != SuccessCode {
-		span.SetStatus(codes.Error, statusError)
-	}
-	span.End()
+	shared.EndWithCode(span, code, SuccessCode)
 }
 
-// mdCarrier preserves the lower-case keys required by gRPC metadata.
-type mdCarrier metadata.MD
+// Attr is an OpenTelemetry span attribute so callers do not import otel/attribute directly.
+type Attr = shared.Attr
 
-func (c mdCarrier) Get(key string) string {
-	if vs := metadata.MD(c).Get(key); len(vs) > 0 {
-		return vs[0]
-	}
-	return ""
+func Str(k, v string) Attr         { return shared.Str(k, v) }
+func Int(k string, v int) Attr     { return shared.Int(k, v) }
+func Int64(k string, v int64) Attr { return shared.Int64(k, v) }
+func Bool(k string, v bool) Attr   { return shared.Bool(k, v) }
+
+// SetAttrs records attributes on the active span in ctx.
+func SetAttrs(ctx context.Context, attrs ...Attr) {
+	shared.SetAttrs(ctx, attrs...)
 }
 
-func (c mdCarrier) Set(key, value string) { metadata.MD(c).Set(key, value) }
+// RecordRetCode records a business return code on the active span in ctx without ending it.
+func RecordRetCode(ctx context.Context, code int) {
+	shared.RecordRetCode(ctx, code, SuccessCode)
+}
 
-func (c mdCarrier) Keys() []string {
-	keys := make([]string, 0, len(c))
-	for k := range c {
-		keys = append(keys, k)
-	}
-	return keys
+// Span wraps an active trace.Span without exposing go.opentelemetry.io/otel types to callers.
+type Span = shared.Span
+
+func StartSpan(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	return shared.StartSpan(ctx, Scope, name, SuccessCode, attrs...)
+}
+
+func StartSpanIfTraced(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	return shared.StartSpanIfTraced(ctx, Scope, name, SuccessCode, attrs...)
+}
+
+func StartClientSpan(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	return shared.StartClientSpan(ctx, Scope, name, SuccessCode, attrs...)
+}
+
+func StartClientSpanIfTraced(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	return shared.StartClientSpanIfTraced(ctx, Scope, name, SuccessCode, attrs...)
+}
+
+// Stage starts a span and returns a finish function that ends it with err.
+func Stage(ctx context.Context, name string, attrs ...Attr) (context.Context, func(error)) {
+	return shared.Stage(ctx, Scope, name, attrs...)
+}
+
+// StageIfTraced starts a span only inside an existing trace and returns a finish function.
+func StageIfTraced(ctx context.Context, name string, attrs ...Attr) (context.Context, func(error)) {
+	return shared.StageIfTraced(ctx, Scope, name, attrs...)
 }
 
 // InjectGRPC copies outgoing metadata before adding trace context.
 func InjectGRPC(ctx context.Context) context.Context {
-	if !trace.SpanContextFromContext(ctx).IsValid() {
-		return ctx
-	}
-	md, _ := metadata.FromOutgoingContext(ctx)
-	md = md.Copy()
-	otel.GetTextMapPropagator().Inject(ctx, mdCarrier(md))
-	return metadata.NewOutgoingContext(ctx, md)
+	return shared.InjectGRPC(ctx)
+}
+
+func ExtractGRPC(ctx context.Context) context.Context {
+	return shared.ExtractGRPC(ctx)
 }
 
 func ExtractHTTP(ctx context.Context, header http.Header) context.Context {
-	return otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(header))
+	return shared.ExtractHTTP(ctx, header)
 }
 
 func InjectHTTP(ctx context.Context, header http.Header) {
-	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(header))
+	shared.InjectHTTP(ctx, header)
 }
 
 // DetachTrace copies the trace parent while retaining base cancellation.
 func DetachTrace(base, traceFrom context.Context) context.Context {
-	return trace.ContextWithSpanContext(base, trace.SpanContextFromContext(traceFrom))
+	return shared.DetachTrace(base, traceFrom)
 }

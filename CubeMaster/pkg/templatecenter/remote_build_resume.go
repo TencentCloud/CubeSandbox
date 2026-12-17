@@ -20,8 +20,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 )
 
@@ -327,14 +325,13 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 		"build_mode":  "remote",
 	})
 	logger.Infof("resume step 1/3: register remote-built artifact")
-	registerCtx, registerSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageRegister,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrArtifactID, result.ArtifactID),
-			attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-		))
+	registerCtx, endRegister := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageRegister,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrArtifactID, result.ArtifactID),
+		telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+	)
 	artifact, generatedReq, adopted, err := register(registerCtx, req, result)
-	telemetry.End(registerSpan, err)
+	endRegister(err)
 	if err != nil {
 		if leaveBuiltOnRegisterError || errors.Is(err, errArtifactRegisterRetryable) {
 			// The live callback returns 500 so TC retries while retaining the
