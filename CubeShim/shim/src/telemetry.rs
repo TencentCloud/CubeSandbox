@@ -425,14 +425,7 @@ mod tests {
 
         let decide = |sampler: &Sampler, parent: Option<&Context>| {
             sampler
-                .should_sample(
-                    parent,
-                    trace_id,
-                    "test.op",
-                    &SpanKind::Internal,
-                    &[],
-                    &[],
-                )
+                .should_sample(parent, trace_id, "test.op", &SpanKind::Internal, &[], &[])
                 .decision
         };
 
