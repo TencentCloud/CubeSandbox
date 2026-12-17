@@ -6,6 +6,7 @@ package handler_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -275,5 +276,71 @@ func TestInternal_DeleteNode_EmptyNodeID(t *testing.T) {
 
 	if w.Code != http.StatusNotFound && w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 404 or 400 for empty nodeID", w.Code)
+	}
+}
+
+func TestInternal_DeleteNode_CleanupFailed(t *testing.T) {
+	svc := &fakeNodeService{
+		deleteNode: func(_ context.Context, _ string, _ bool) (*model.NodeSnapshot, error) {
+			return nil, fmt.Errorf("%w: cleanup retry", service.ErrNodeCleanupFailed)
+		},
+	}
+	r := gin.New()
+	handler.NewInternalHandler(svc).Register(r.Group("/internal/v1"))
+
+	req := httptest.NewRequest(http.MethodDelete, "/internal/v1/nodes/n-1", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestInternal_DeleteCheck_Success(t *testing.T) {
+	svc := &fakeNodeService{
+		checkDeleteNode: func(_ context.Context, nodeID string) (*service.NodeDeleteCheckView, error) {
+			return &service.NodeDeleteCheckView{
+				NodeID: nodeID, Isolated: true, CanDelete: false,
+				LiveSandboxes: 1, SandboxSpecs: 2, PauseSnapshots: 3,
+				SnapshotRuntimeRefs: 4, UploadingSnapshots: 5, JFSStagingBlocks: 6,
+			}, nil
+		},
+	}
+	r := gin.New()
+	handler.NewInternalHandler(svc).Register(r.Group("/internal/v1"))
+
+	req := httptest.NewRequest(http.MethodGet, "/internal/v1/nodes/n-1/delete-check", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+	var resp service.NodeDeleteCheckView
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.NodeID != "n-1" || !resp.Isolated || resp.CanDelete ||
+		resp.LiveSandboxes != 1 || resp.SandboxSpecs != 2 || resp.PauseSnapshots != 3 ||
+		resp.SnapshotRuntimeRefs != 4 || resp.UploadingSnapshots != 5 || resp.JFSStagingBlocks != 6 {
+		t.Fatalf("resp = %+v", resp)
+	}
+}
+
+func TestInternal_DeleteCheck_NotFound(t *testing.T) {
+	svc := &fakeNodeService{
+		checkDeleteNode: func(_ context.Context, _ string) (*service.NodeDeleteCheckView, error) {
+			return nil, service.ErrNodeNotFound
+		},
+	}
+	r := gin.New()
+	handler.NewInternalHandler(svc).Register(r.Group("/internal/v1"))
+
+	req := httptest.NewRequest(http.MethodGet, "/internal/v1/nodes/missing/delete-check", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
 	}
 }

@@ -383,6 +383,9 @@ func reconcileSnapshotReplicaPresence(ctx context.Context) error {
 		}
 		for _, model := range replicas {
 			replica := replicaModelToStatus(model)
+			if !nodeInClusterView(replica.NodeID, replica.NodeIP) {
+				continue
+			}
 			hostIP := resolveNodeIP(replica.NodeID, replica.NodeIP)
 			if hostIP == "" {
 				err := fmt.Errorf("snapshot %s replica on node %s has no reachable node address", rec.SnapshotID, firstNonEmpty(replica.NodeID, replica.NodeIP))
@@ -590,15 +593,65 @@ func validateSnapshotMetrics(metrics map[string]uint64) error {
 	return nil
 }
 
-func cacheSnapshotStorageState(nodeID, nodeIP string, state snapshotStorageState) {
+func evictSnapshotStorageState(nodeID, nodeIP string) {
+	nodeID = strings.TrimSpace(nodeID)
+	nodeIP = strings.TrimSpace(nodeIP)
+	owned := func(state snapshotStorageState) bool {
+		if nodeID != "" {
+			if state.NodeID != "" {
+				return state.NodeID == nodeID
+			}
+			return nodeIP != "" && state.NodeIP == nodeIP
+		}
+		if nodeIP == "" {
+			return false
+		}
+		return state.NodeID == "" && state.NodeIP == nodeIP
+	}
+	deleted := make(map[string][2]string, 2)
 	snapshotStorageCache.Lock()
-	defer snapshotStorageCache.Unlock()
+	for key, state := range snapshotStorageCache.byNode {
+		if !owned(state) {
+			continue
+		}
+		delete(snapshotStorageCache.byNode, key)
+		if state.NodeID != "" || state.NodeIP != "" {
+			deleted[state.NodeID+"|"+state.NodeIP] = [2]string{state.NodeID, state.NodeIP}
+		}
+	}
+	snapshotStorageCache.Unlock()
+	if nodeID != "" || nodeIP != "" {
+		deleted[nodeID+"|"+nodeIP] = [2]string{nodeID, nodeIP}
+	}
+	for _, pair := range deleted {
+		if pair[0] == "" && pair[1] == "" {
+			continue
+		}
+		deleteSnapshotStorageModeMetric(pair[0], pair[1])
+	}
+}
+
+func cacheSnapshotStorageState(nodeID, nodeIP string, state snapshotStorageState) {
+	// An in-flight metrics refresh must not resurrect a node that has already
+	// left the loaded cluster view.
+	if localcache.IsNodeViewReady() && !nodeInClusterView(nodeID, nodeIP) {
+		return
+	}
+	snapshotStorageCache.Lock()
+	if state.NodeID != "" {
+		for key, existing := range snapshotStorageCache.byNode {
+			if existing.NodeID == state.NodeID && key != state.NodeID && key != state.NodeIP {
+				delete(snapshotStorageCache.byNode, key)
+			}
+		}
+	}
 	if nodeID != "" {
 		snapshotStorageCache.byNode[nodeID] = state
 	}
 	if nodeIP != "" {
 		snapshotStorageCache.byNode[nodeIP] = state
 	}
+	snapshotStorageCache.Unlock()
 	localcache.SetSnapshotStorageState(localcache.SnapshotStorageState{
 		NodeID:        firstNonEmpty(state.NodeID, nodeID),
 		NodeIP:        firstNonEmpty(state.NodeIP, nodeIP),

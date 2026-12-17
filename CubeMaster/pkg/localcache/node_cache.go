@@ -68,6 +68,10 @@ var l = &local{
 // import cycle: localcache never imports templatecenter.
 var OnGuestAgentVersionChanged func(nodeID string)
 
+// OnNodeRemoved is registered by templatecenter to drop per-node snapshot
+// storage state and template caches. Called outside localcache locks.
+var OnNodeRemoved func(nodeID, nodeIP string)
+
 // compatVersionsChanged reports whether guest-image or cube-agent versions
 // changed between two heartbeats. Only these two components participate in
 // template compatibility; kernel/shim are stored but do not trigger a rescan.
@@ -224,7 +228,7 @@ func (l *local) checkDirty(ctx context.Context, allFromDb map[string]struct{}, q
 		if ok {
 			if _, ok := allFromDb[h.InsID]; !ok {
 				if !quiet {
-					CubeLog.WithContext(context.Background()).Errorf("node %s is dirty", h.InsID)
+					CubeLog.WithContext(context.Background()).Infof("node %s removed from cluster view", h.InsID)
 				}
 				l.delNodeCache(ctx, h)
 			}
@@ -255,18 +259,59 @@ func (l *local) delNodeCache(ctx context.Context, n *node.Node) {
 		CubeLog.WithContext(context.Background()).Warnf("node is nil")
 		return
 	}
+	l.evictNode(ctx, n.ID(), n.HostIP(), false)
+}
+
+// evictNode is the single exit for a node leaving the local view. permanent
+// nodes (explicitly deleted via CubeOps) also drop their absence record and
+// per-node caches; transient removals keep aging in the absence tracker.
+func (l *local) evictNode(ctx context.Context, nodeID, nodeIP string, permanent bool) {
+	if nodeID == "" && nodeIP == "" {
+		return
+	}
+	if nodeIP == "" {
+		if v, ok := l.cache.Get(nodeID); ok {
+			if n, ok := v.(*node.Node); ok && n != nil {
+				nodeIP = n.HostIP()
+			}
+		}
+	}
 	// Drop both heartbeat-reported and template-center assertions for this node.
 	// An empty heartbeat must not be reused here: it would leave registrations
 	// that the template center still considers local.
-	l.locality.removeNode(n.ID())
+	if nodeID != "" {
+		l.locality.removeNode(nodeID)
+	}
 	// Same atomicity requirement as addNodeCache: see the comment there.
 	l.absence.withLock(func() {
-		l.cache.Delete(n.ID())
-		l.absence.noteAbsentLocked(n.ID(), time.Now())
+		l.cache.Delete(nodeID)
+		if permanent {
+			l.absence.clearLocked(nodeID)
+		} else {
+			l.absence.noteAbsentLocked(nodeID, time.Now())
+		}
 	})
-	l.delSortedNodes(n)
+	l.delSortedNodesByID(nodeID)
+	DeleteSnapshotStorageState(nodeID, nodeIP)
+	if nodeIP != "" {
+		if _, inUse := GetNodesByIp(nodeIP); !inUse {
+			grpcconn.CloseWorkerConn(cubelet.GetCubeletAddr(nodeIP))
+		}
+	}
+	if OnNodeRemoved != nil {
+		OnNodeRemoved(nodeID, nodeIP)
+	}
+}
 
-	grpcconn.CloseWorkerConn(cubelet.GetCubeletAddr(n.HostIP()))
+func (l *local) delSortedNodesByID(nodeID string) {
+	if nodeID == "" {
+		return
+	}
+	l.lockSortedNodes.Lock()
+	defer l.lockSortedNodes.Unlock()
+	for product, ref := range l.sortedNodesByClusters {
+		l.sortedNodesByClusters[product] = filterOutByID(ref, nodeID)
+	}
 }
 
 func (l *local) downNodeCache(n *node.Node) {

@@ -5,6 +5,7 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -63,6 +64,9 @@ func TestNodeStore_StatusLifecycle(t *testing.T) {
 			defer env.teardown()
 			ctx := context.Background()
 			s := nmstore.NewNodeStore(env.store.DB())
+			if err := s.UpsertRegistration(ctx, &nmstore.NodeRegistration{NodeID: "node-1"}); err != nil {
+				t.Fatalf("registration: %v", err)
+			}
 			first := time.Now().Unix()
 
 			st := &nmstore.NodeStatus{
@@ -450,5 +454,122 @@ func TestNodeStore_QuotaSpecFollowersAndBump(t *testing.T) {
 	}
 	if len(all) != 3 {
 		t.Fatalf("specs = %d, want 3", len(all))
+	}
+}
+
+func TestNodeStore_DeleteNode_CleansComponentWarehouseRows(t *testing.T) {
+	env := newTestStore(t)
+	defer env.teardown()
+
+	ctx := context.Background()
+	db := env.store.DB()
+	s := nmstore.NewNodeStore(db)
+
+	if err := s.UpsertRegistration(ctx, &nmstore.NodeRegistration{NodeID: "node-1"}); err != nil {
+		t.Fatalf("upsert registration: %v", err)
+	}
+	if err := db.Exec(`INSERT INTO t_component_node_install (node_id, arch, component, version) VALUES (?, ?, ?, ?)`,
+		"node-1", "amd64", "cubelet", "v1.0").Error; err != nil {
+		t.Fatalf("seed install: %v", err)
+	}
+	if err := db.Exec(`INSERT INTO t_component_node_install (node_id, arch, component, version) VALUES (?, ?, ?, ?)`,
+		"node-2", "amd64", "cubelet", "v1.0").Error; err != nil {
+		t.Fatalf("seed other install: %v", err)
+	}
+	for id, status := range map[string]string{
+		"job-1": "pending",
+		"job-2": "running",
+		"job-3": "succeeded",
+	} {
+		if err := db.Exec(`INSERT INTO t_component_preinstall_job (id, node_id, arch, component, version, status) VALUES (?, ?, ?, ?, ?, ?)`,
+			id, "node-1", "amd64", "cubelet", "v1.0", status).Error; err != nil {
+			t.Fatalf("seed preinstall %s: %v", id, err)
+		}
+	}
+	if err := db.Exec(`INSERT INTO t_component_preinstall_job (id, node_id, arch, component, version, status) VALUES (?, ?, ?, ?, ?, ?)`,
+		"job-other", "node-2", "amd64", "cubelet", "v1.0", "pending").Error; err != nil {
+		t.Fatalf("seed other preinstall: %v", err)
+	}
+
+	if err := s.DeleteNode(ctx, "node-1"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+
+	var installs, otherInstalls int64
+	db.Table("t_component_node_install").Where("node_id = ?", "node-1").Count(&installs)
+	db.Table("t_component_node_install").Where("node_id = ?", "node-2").Count(&otherInstalls)
+	if installs != 0 || otherInstalls != 1 {
+		t.Fatalf("installs node-1=%d node-2=%d, want 0 and 1", installs, otherInstalls)
+	}
+	for id, want := range map[string]string{"job-1": "cancelled", "job-2": "cancelled", "job-3": "succeeded", "job-other": "pending"} {
+		var status, errMsg string
+		if err := db.Raw(`SELECT status, COALESCE(error, '') FROM t_component_preinstall_job WHERE id = ?`, id).Row().Scan(&status, &errMsg); err != nil {
+			t.Fatalf("read %s: %v", id, err)
+		}
+		if status != want {
+			t.Fatalf("%s status = %q, want %q", id, status, want)
+		}
+		if id == "job-1" && errMsg != "node deleted" {
+			t.Fatalf("job-1 error = %q, want node deleted", errMsg)
+		}
+	}
+	if err := env.store.AckPreinstallJob(ctx, "job-1", "node-1", "succeeded", ""); err != sql.ErrNoRows {
+		t.Fatalf("late ack of cancelled preinstall job err = %v, want sql.ErrNoRows", err)
+	}
+	var jobStatus string
+	if err := db.Raw(`SELECT status FROM t_component_preinstall_job WHERE id = ?`, "job-1").Row().Scan(&jobStatus); err != nil {
+		t.Fatalf("read cancelled job: %v", err)
+	}
+	if jobStatus != "cancelled" {
+		t.Fatalf("late ack overwrote cancelled job status to %q", jobStatus)
+	}
+}
+
+func TestNodeStore_UpsertStatus_AfterDeleteReturnsNotFound(t *testing.T) {
+	env := newTestStore(t)
+	defer env.teardown()
+
+	ctx := context.Background()
+	s := nmstore.NewNodeStore(env.store.DB())
+	if err := s.UpsertRegistration(ctx, &nmstore.NodeRegistration{NodeID: "node-1"}); err != nil {
+		t.Fatalf("upsert registration: %v", err)
+	}
+	if err := s.DeleteNode(ctx, "node-1"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	err := s.UpsertStatus(ctx, &nmstore.NodeStatus{NodeID: "node-1", HeartbeatUnix: 1, Healthy: true})
+	if !errors.Is(err, nmstore.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if _, err := s.GetStatus(ctx, "node-1"); !errors.Is(err, nmstore.ErrNotFound) {
+		t.Fatalf("status row should not be written, got %v", err)
+	}
+}
+
+func TestNodeStore_WriteComponentVersionsAfterDeleteReturnsNotFound(t *testing.T) {
+	env := newTestStore(t)
+	defer env.teardown()
+
+	ctx := context.Background()
+	s := nmstore.NewNodeStore(env.store.DB())
+	if err := s.UpsertRegistration(ctx, &nmstore.NodeRegistration{NodeID: "node-1"}); err != nil {
+		t.Fatalf("registration: %v", err)
+	}
+	if err := s.WriteComponentVersions(ctx, "node-1", []model.ComponentVersion{{Component: "cubelet", Version: "v1"}}, false); err != nil {
+		t.Fatalf("seed versions: %v", err)
+	}
+	if err := s.DeleteNode(ctx, "node-1"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	err := s.WriteComponentVersions(ctx, "node-1", []model.ComponentVersion{{Component: "cubelet", Version: "v2"}}, false)
+	if !errors.Is(err, nmstore.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	rows, err := s.ListComponentVersionsByNode(ctx, "node-1")
+	if err != nil {
+		t.Fatalf("list versions: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("expected no orphan version rows, got %+v", rows)
 	}
 }

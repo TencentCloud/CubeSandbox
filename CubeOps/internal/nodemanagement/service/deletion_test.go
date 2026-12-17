@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -19,42 +20,93 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/store"
 )
 
-// fakeSandboxChecker is a stub SandboxInventoryChecker for deletion tests.
-type fakeSandboxChecker struct {
-	count int
-	err   error
-	mu    sync.Mutex
-	calls int
+// fakeLifecycleClient stubs CubeMaster's node delete-check and cleanup.
+type fakeLifecycleClient struct {
+	mu sync.Mutex
+
+	check         *cubemaster.NodeDeleteCheckResult
+	checkErr      error
+	checkLive     []bool
+	cleanup       *cubemaster.NodeCleanupResult
+	cleanupErr    error
+	cleanups      int
+	force         bool
+	nodeIP        string
+	cleanupCtxErr error
 }
 
-func (f *fakeSandboxChecker) CountNodeSandboxes(_ context.Context, _ string) (int, error) {
+func (f *fakeLifecycleClient) CheckNodeDelete(_ context.Context, nodeID string, checkLive bool) (*cubemaster.NodeDeleteCheckResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls++
-	return f.count, f.err
+	f.checkLive = append(f.checkLive, checkLive)
+	if f.checkErr != nil {
+		return nil, f.checkErr
+	}
+	if f.check != nil {
+		out := *f.check
+		return &out, nil
+	}
+	return &cubemaster.NodeDeleteCheckResult{NodeID: nodeID, CanDelete: true}, nil
 }
 
-func (f *fakeSandboxChecker) callCount() int {
+func (f *fakeLifecycleClient) CleanupDeletedNode(ctx context.Context, nodeID, hostIP string, force bool) (*cubemaster.NodeCleanupResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.calls
+	f.cleanups++
+	f.force = force
+	f.nodeIP = hostIP
+	f.cleanupCtxErr = ctx.Err()
+	if f.cleanupErr != nil {
+		return nil, f.cleanupErr
+	}
+	if f.cleanup != nil {
+		out := *f.cleanup
+		return &out, nil
+	}
+	return &cubemaster.NodeCleanupResult{NodeID: nodeID}, nil
+}
+
+func (f *fakeLifecycleClient) checkCalls() []bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]bool(nil), f.checkLive...)
+}
+
+func (f *fakeLifecycleClient) cleanupCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cleanups
 }
 
 // registerAndIsolate creates a healthy node and isolates it. A heartbeat is
 // sent so the node counts as healthy for DeleteNode's sandbox verification.
 func registerAndIsolate(t *testing.T, svc *service.NodeService, nodeID string) {
 	t.Helper()
+	seedNodeForDeletion(t, svc, nodeID, nodeID, true, true, false)
+}
+
+func seedNodeForDeletion(t *testing.T, svc *service.NodeService, nodeID, hostIP string, healthy, isolated, markedDown bool) {
+	t.Helper()
 	ctx := context.Background()
-	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: nodeID, HostIP: nodeID}); err != nil {
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: nodeID, HostIP: hostIP}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	if _, err := svc.UpdateNodeStatus(ctx, nodeID, &model.UpdateNodeStatusRequest{
-		Conditions: []model.NodeCondition{{Type: "Ready", Status: "True"}},
-	}); err != nil {
-		t.Fatalf("heartbeat: %v", err)
+	if healthy {
+		if _, err := svc.UpdateNodeStatus(ctx, nodeID, &model.UpdateNodeStatusRequest{
+			Conditions: []model.NodeCondition{{Type: "Ready", Status: "True"}},
+		}); err != nil {
+			t.Fatalf("heartbeat: %v", err)
+		}
 	}
-	if _, err := svc.SetNodeSchedulingDisabled(ctx, nodeID, true, "test", ""); err != nil {
-		t.Fatalf("isolate: %v", err)
+	if isolated {
+		if _, err := svc.SetNodeSchedulingDisabled(ctx, nodeID, true, "test", ""); err != nil {
+			t.Fatalf("isolate: %v", err)
+		}
+	}
+	if markedDown {
+		if err := svc.UpdateControlPlaneLabel(ctx, nodeID, model.LabelDisposition, service.DispositionStateDown); err != nil {
+			t.Fatalf("mark down: %v", err)
+		}
 	}
 }
 
@@ -108,20 +160,29 @@ func TestDeleteNode_HasSandboxes(t *testing.T) {
 	ctx := context.Background()
 	registerAndIsolate(t, svc, "node-1")
 
-	checker := &fakeSandboxChecker{count: 3}
-	svc.SetSandboxInventoryChecker(checker)
+	client := &fakeLifecycleClient{check: &cubemaster.NodeDeleteCheckResult{
+		NodeID: "node-1", CanDelete: false, LiveSandboxes: 1, SandboxSpecs: 2, PauseSnapshots: 3, SnapshotRuntimeRefs: 4,
+		UploadingSnapshots: 5, JFSStagingBlocks: 6,
+	}}
+	svc.SetNodeLifecycleClient(client)
 
 	_, err := svc.DeleteNode(ctx, "node-1", false)
 	if !errors.Is(err, service.ErrNodeHasSandboxes) {
 		t.Fatalf("expected ErrNodeHasSandboxes, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "live=1, specs=2, paused=3, snapshot_refs=4, uploading_snapshots=5, jfs_staging_blocks=6") {
+		t.Fatalf("error should list the blocking counts: %v", err)
 	}
 
 	// Node should still exist.
 	if _, err := svc.GetNode(ctx, "node-1"); err != nil {
 		t.Fatalf("node should still exist after failed delete: %v", err)
 	}
-	if checker.callCount() != 1 {
-		t.Fatalf("expected 1 checker call, got %d", checker.callCount())
+	if calls := client.checkCalls(); len(calls) != 1 || !calls[0] {
+		t.Fatalf("expected one live check call, got %v", calls)
+	}
+	if client.cleanupCount() != 0 {
+		t.Fatalf("cleanup must not run when delete-check rejects")
 	}
 }
 
@@ -130,8 +191,8 @@ func TestDeleteNode_SandboxCheckFails(t *testing.T) {
 	ctx := context.Background()
 	registerAndIsolate(t, svc, "node-1")
 
-	checker := &fakeSandboxChecker{err: errors.New("cubemaster unreachable")}
-	svc.SetSandboxInventoryChecker(checker)
+	client := &fakeLifecycleClient{checkErr: errors.New("cubemaster unreachable")}
+	svc.SetNodeLifecycleClient(client)
 
 	_, err := svc.DeleteNode(ctx, "node-1", false)
 	if !errors.Is(err, service.ErrSandboxCheckFailed) {
@@ -144,31 +205,62 @@ func TestDeleteNode_SandboxCheckFails(t *testing.T) {
 	}
 }
 
-func TestDeleteNode_UnhealthyNodeRefused(t *testing.T) {
-	svc, _ := newTestService(t)
-	ctx := context.Background()
-	// Register but do NOT send a heartbeat, so the node stays unhealthy.
-	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: "node-1", HostIP: "node-1"}); err != nil {
-		t.Fatalf("register: %v", err)
-	}
-	if _, err := svc.SetNodeSchedulingDisabled(ctx, "node-1", true, "test", ""); err != nil {
-		t.Fatalf("isolate: %v", err)
+func TestDeleteNode_NonLiveAdmission(t *testing.T) {
+	cases := []struct {
+		name       string
+		markedDown bool
+		check      *cubemaster.NodeDeleteCheckResult
+		wantErr    error
+		wantSubstr string
+	}{
+		{name: "unhealthy_empty"},
+		{
+			name:    "unhealthy_blocked",
+			check:   &cubemaster.NodeDeleteCheckResult{NodeID: "node-1", CanDelete: false, SandboxSpecs: 1},
+			wantErr: service.ErrNodeHasSandboxes, wantSubstr: "specs=1",
+		},
+		{name: "marked_down_empty", markedDown: true},
+		{
+			name: "marked_down_blocked", markedDown: true,
+			check:   &cubemaster.NodeDeleteCheckResult{NodeID: "node-1", CanDelete: false, SandboxSpecs: 2, PauseSnapshots: 1},
+			wantErr: service.ErrNodeHasSandboxes, wantSubstr: "specs=2, paused=1",
+		},
 	}
 
-	checker := &fakeSandboxChecker{}
-	svc.SetSandboxInventoryChecker(checker)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, fs := newTestService(t)
+			ctx := context.Background()
+			seedNodeForDeletion(t, svc, "node-1", "10.0.0.9", false, true, tc.markedDown)
+			client := &fakeLifecycleClient{check: tc.check}
+			svc.SetNodeLifecycleClient(client)
 
-	_, err := svc.DeleteNode(ctx, "node-1", false)
-	if !errors.Is(err, service.ErrSandboxCheckFailed) {
-		t.Fatalf("expected ErrSandboxCheckFailed for unhealthy node, got %v", err)
-	}
-	// The inventory checker must not be consulted when the node is unhealthy.
-	if checker.callCount() != 0 {
-		t.Fatalf("expected no checker call for unhealthy node, got %d", checker.callCount())
-	}
-	// Node should still exist (fail closed).
-	if _, err := svc.GetNode(ctx, "node-1"); err != nil {
-		t.Fatalf("node should still exist after refused delete: %v", err)
+			_, err := svc.DeleteNode(ctx, "node-1", false)
+			if calls := client.checkCalls(); len(calls) != 1 || calls[0] {
+				t.Fatalf("expected one non-live check, got %v", calls)
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) || !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("err = %v, want %v containing %q", err, tc.wantErr, tc.wantSubstr)
+				}
+				if client.cleanupCount() != 0 {
+					t.Fatalf("cleanup must not run when check rejects")
+				}
+				if _, err := svc.GetNode(ctx, "node-1"); err != nil {
+					t.Fatalf("node should remain after refused delete: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected delete error: %v", err)
+			}
+			if client.cleanupCount() != 1 || client.force || client.nodeIP != "10.0.0.9" {
+				t.Fatalf("cleanup count=%d force=%t ip=%q", client.cleanupCount(), client.force, client.nodeIP)
+			}
+			if _, err := fs.GetRegistration(ctx, "node-1"); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("registration should be gone, got %v", err)
+			}
+		})
 	}
 }
 
@@ -177,16 +269,20 @@ func TestDeleteNode_ForceBypassesSandboxCheck(t *testing.T) {
 	ctx := context.Background()
 	registerAndIsolate(t, svc, "node-1")
 
-	// Checker reports sandboxes, but force=true should bypass it.
-	checker := &fakeSandboxChecker{count: 5}
-	svc.SetSandboxInventoryChecker(checker)
+	// Check would report sandboxes, but force=true should bypass it and pass
+	// force through to CubeMaster cleanup.
+	client := &fakeLifecycleClient{check: &cubemaster.NodeDeleteCheckResult{CanDelete: false, LiveSandboxes: 5}}
+	svc.SetNodeLifecycleClient(client)
 
 	_, err := svc.DeleteNode(ctx, "node-1", true)
 	if err != nil {
 		t.Fatalf("force delete: %v", err)
 	}
-	if checker.callCount() != 0 {
-		t.Fatalf("force should not call checker, got %d calls", checker.callCount())
+	if len(client.checkCalls()) != 0 {
+		t.Fatalf("force should not call delete-check, got %v", client.checkCalls())
+	}
+	if client.cleanupCount() != 1 || !client.force {
+		t.Fatalf("expected one forced cleanup, count=%d force=%t", client.cleanupCount(), client.force)
 	}
 }
 
@@ -389,34 +485,50 @@ func TestIsolateConcurrent(t *testing.T) {
 	_ = snap.SchedulingDisabled // just ensure no panic / corruption
 }
 
-// TestDeleteNode_ProductionPath_InventoryEmpty: empty inventory → delete succeeds.
+// TestDeleteNode_ProductionPath_InventoryEmpty: empty control plane → delete succeeds.
 func TestDeleteNode_ProductionPath_InventoryEmpty(t *testing.T) {
+	var cleaned bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"ret":{"ret_code":200,"ret_msg":"Success"},"data":[]}`)
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/delete-check"):
+			if r.URL.Query().Get("check_live") != "true" {
+				t.Errorf("check_live = %q, want true for a healthy node", r.URL.Query().Get("check_live"))
+			}
+			fmt.Fprint(w, `{"node_id":"node-1","can_delete":true,"live_sandboxes":0,"sandbox_specs":0,"pause_snapshots":0,"snapshot_runtime_refs":0}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cleanup"):
+			cleaned = true
+			fmt.Fprint(w, `{"node_id":"node-1","replicas_deleted":2,"templates_refreshed":1}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
 	}))
 	defer srv.Close()
 
 	svc, _ := newTestService(t)
 	ctx := context.Background()
 	registerAndIsolate(t, svc, "node-1")
-	svc.SetSandboxInventoryChecker(cubemaster.New(srv.URL))
+	svc.SetNodeLifecycleClient(cubemaster.New(srv.URL))
 
 	if _, err := svc.DeleteNode(ctx, "node-1", false); err != nil {
 		t.Fatalf("expected success with empty inventory, got %v", err)
 	}
+	if !cleaned {
+		t.Fatal("expected CubeMaster cleanup call")
+	}
 }
 
-// TestDeleteNode_ProductionPath_CubeletListFailed: inventory failure → delete refused.
+// TestDeleteNode_ProductionPath_CubeletListFailed: delete-check failure → delete refused.
 func TestDeleteNode_ProductionPath_CubeletListFailed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"ret":{"ret_code":130512,"ret_msg":"list sandbox failed: cubelet unreachable"}}`)
+		http.Error(w, `{"error":"list sandbox failed: cubelet unreachable"}`, http.StatusBadGateway)
 	}))
 	defer srv.Close()
 
 	svc, _ := newTestService(t)
 	ctx := context.Background()
 	registerAndIsolate(t, svc, "node-1")
-	svc.SetSandboxInventoryChecker(cubemaster.New(srv.URL))
+	svc.SetNodeLifecycleClient(cubemaster.New(srv.URL))
 
 	_, err := svc.DeleteNode(ctx, "node-1", false)
 	if !errors.Is(err, service.ErrSandboxCheckFailed) {
@@ -424,5 +536,189 @@ func TestDeleteNode_ProductionPath_CubeletListFailed(t *testing.T) {
 	}
 	if _, err := svc.GetNode(ctx, "node-1"); err != nil {
 		t.Fatalf("node should still exist after failed delete: %v", err)
+	}
+}
+
+// TestDeleteNode_CleanupFailureReportsRetryableState: the node is already
+// gone from CubeOps when CubeMaster cleanup fails, and the error says so.
+func TestDeleteNode_CleanupFailureReportsRetryableState(t *testing.T) {
+	svc, fs := newTestService(t)
+	ctx := context.Background()
+	registerAndIsolate(t, svc, "node-1")
+	client := &fakeLifecycleClient{cleanupErr: errors.New("cubemaster down")}
+	svc.SetNodeLifecycleClient(client)
+
+	_, err := svc.DeleteNode(ctx, "node-1", false)
+	if !errors.Is(err, service.ErrNodeCleanupFailed) ||
+		!strings.Contains(err.Error(), "removed from CubeOps but CubeMaster cleanup failed") ||
+		!strings.Contains(err.Error(), `POST /internal/v1/nodes/node-1/cleanup with body {"host_ip":"node-1","force":false}`) {
+		t.Fatalf("expected retryable cleanup error with retry body, got %v", err)
+	}
+	if client.cleanupCount() != 3 {
+		t.Fatalf("cleanup attempts = %d, want 3", client.cleanupCount())
+	}
+	if _, err := fs.GetRegistration(ctx, "node-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("registration should be gone, got %v", err)
+	}
+	ops, err := fs.ListOperations(ctx, "node-1", 10)
+	if err != nil {
+		t.Fatalf("list operations: %v", err)
+	}
+	if len(ops) == 0 || ops[len(ops)-1].Type != model.OpDelete || !strings.Contains(ops[len(ops)-1].Detail, "cleanup=failed") {
+		t.Fatalf("delete op should record cleanup failure, got %+v", ops)
+	}
+}
+
+// TestUpdateNodeStatus_AbortedWhenNodeDeletedMidHeartbeat verifies both that a
+// steady heartbeat performs a single registration lookup and that a slow-path
+// heartbeat whose node is deleted mid-flight does not rewrite Redis.
+func TestUpdateNodeStatus_AbortedWhenNodeDeletedMidHeartbeat(t *testing.T) {
+	ms := installMemSnapshots(t)
+	svc, fs := newTestService(t)
+	ctx := context.Background()
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: "node-1", HostIP: "10.0.0.1"}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	steadyReq := &model.UpdateNodeStatusRequest{
+		Conditions: []model.NodeCondition{{Type: "Ready", Status: "True"}},
+		Versions:   []model.ComponentVersion{{Component: "cubelet", Version: "v1"}},
+	}
+	if _, err := svc.UpdateNodeStatus(ctx, "node-1", steadyReq); err != nil {
+		t.Fatalf("first heartbeat: %v", err)
+	}
+
+	// Steady heartbeat (unchanged versions) must not issue an extra lookup.
+	fs.mu.Lock()
+	fs.getRegistrationCalls = 0
+	fs.mu.Unlock()
+	if _, err := svc.UpdateNodeStatus(ctx, "node-1", steadyReq); err != nil {
+		t.Fatalf("steady heartbeat: %v", err)
+	}
+	fs.mu.Lock()
+	calls := fs.getRegistrationCalls
+	fs.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("steady heartbeat GetRegistration calls = %d, want 1", calls)
+	}
+	before := ms.raw("node-1")
+	if len(before) == 0 {
+		t.Fatal("expected snapshot to be written by heartbeat")
+	}
+
+	fs.deleteRegistrationOnWriteVersions = true
+	_, err := svc.UpdateNodeStatus(ctx, "node-1", &model.UpdateNodeStatusRequest{
+		Conditions: []model.NodeCondition{{Type: "Ready", Status: "True"}},
+		Versions:   []model.ComponentVersion{{Component: "cubelet", Version: "v2"}},
+	})
+	if !errors.Is(err, service.ErrNodeNotFound) {
+		t.Fatalf("expected ErrNodeNotFound, got %v", err)
+	}
+	if got := ms.raw("node-1"); string(got) != string(before) {
+		t.Fatalf("heartbeat must not rewrite Redis after deletion: before=%s after=%s", before, got)
+	}
+}
+
+func TestDeleteNode_CleanupDetachedContextAndAudit(t *testing.T) {
+	svc, fs := newTestService(t)
+	registerAndIsolate(t, svc, "node-1")
+
+	client := &fakeLifecycleClient{cleanup: &cubemaster.NodeCleanupResult{
+		NodeID: "node-1", ReplicasDeleted: 1, TemplatesRefreshed: 2, ForcePauseBindingsDeleted: 3,
+	}}
+	svc.SetNodeLifecycleClient(client)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := svc.DeleteNode(ctx, "node-1", false); err != nil {
+		t.Fatalf("delete with cancelled request context: %v", err)
+	}
+	client.mu.Lock()
+	cleanupErr := client.cleanupCtxErr
+	client.mu.Unlock()
+	if cleanupErr != nil {
+		t.Fatalf("cleanup context must be detached from client cancellation, got %v", cleanupErr)
+	}
+	ops, err := fs.ListOperations(context.Background(), "node-1", 10)
+	if err != nil {
+		t.Fatalf("list operations: %v", err)
+	}
+	if len(ops) == 0 || !strings.Contains(ops[len(ops)-1].Detail, "force_pause_bindings=3") {
+		t.Fatalf("delete audit detail must include force_pause_bindings, got %+v", ops)
+	}
+}
+
+func TestCheckDeleteNode(t *testing.T) {
+	cases := []struct {
+		name          string
+		seed          bool
+		healthy       bool
+		isolated      bool
+		markedDown    bool
+		check         *cubemaster.NodeDeleteCheckResult
+		wantLiveCheck bool
+		wantIsolated  bool
+		wantCanDelete bool
+		wantErr       error
+	}{
+		{
+			name: "healthy_blocked_passes_all_counts", seed: true, healthy: true, isolated: true,
+			check: &cubemaster.NodeDeleteCheckResult{
+				NodeID: "node-1", CanDelete: false, LiveSandboxes: 1, SandboxSpecs: 2, PauseSnapshots: 3,
+				SnapshotRuntimeRefs: 4, UploadingSnapshots: 5, JFSStagingBlocks: 6, LiveCheckSkipped: true,
+			},
+			wantLiveCheck: true, wantIsolated: true, wantCanDelete: false,
+		},
+		{
+			name: "unisolated_unhealthy_cannot_delete", seed: true,
+			check:         &cubemaster.NodeDeleteCheckResult{NodeID: "node-1", CanDelete: true},
+			wantLiveCheck: false, wantIsolated: false, wantCanDelete: false,
+		},
+		{
+			name: "marked_down_skips_live_check", seed: true, healthy: true, isolated: true, markedDown: true,
+			check:         &cubemaster.NodeDeleteCheckResult{NodeID: "node-1", CanDelete: true},
+			wantLiveCheck: false, wantIsolated: true, wantCanDelete: true,
+		},
+		{
+			name: "not_found", wantErr: service.ErrNodeNotFound,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _ := newTestService(t)
+			ctx := context.Background()
+			if tc.seed {
+				seedNodeForDeletion(t, svc, "node-1", "10.0.0.9", tc.healthy, tc.isolated, tc.markedDown)
+			}
+			client := &fakeLifecycleClient{check: tc.check}
+			svc.SetNodeLifecycleClient(client)
+
+			view, err := svc.CheckDeleteNode(ctx, "node-1")
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("check delete: %v", err)
+			}
+			if view.Isolated != tc.wantIsolated || view.CanDelete != tc.wantCanDelete {
+				t.Fatalf("view = %+v, want isolated=%t can_delete=%t", view, tc.wantIsolated, tc.wantCanDelete)
+			}
+			if calls := client.checkCalls(); len(calls) != 1 || calls[0] != tc.wantLiveCheck {
+				t.Fatalf("check_live calls = %v, want [%t]", calls, tc.wantLiveCheck)
+			}
+			if tc.check.LiveSandboxes > 0 && (view.LiveSandboxes != 1 || view.SandboxSpecs != 2 || view.PauseSnapshots != 3 ||
+				view.SnapshotRuntimeRefs != 4 || view.UploadingSnapshots != 5 || view.JFSStagingBlocks != 6 || !view.LiveCheckSkipped) {
+				t.Fatalf("view counts = %+v", view)
+			}
+			if _, err := svc.GetNode(ctx, "node-1"); err != nil {
+				t.Fatalf("delete-check must be read-only: %v", err)
+			}
+			if client.cleanupCount() != 0 {
+				t.Fatalf("delete-check must not trigger cleanup")
+			}
+		})
 	}
 }

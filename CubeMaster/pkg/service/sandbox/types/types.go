@@ -590,6 +590,10 @@ type ListCubeSandboxReq struct {
 
 	Filter       *CubeSandboxFilter `json:"filter,omitempty"`
 	InstanceType string             `json:"instance_type,omitempty"`
+
+	// SkipPauseBindings leaves out Master pause-binding rows synthesized on
+	// top of the Cubelet scan (used by the node deletion live inventory check).
+	SkipPauseBindings bool `json:"-"`
 }
 
 type ListCubeSandboxRes struct {

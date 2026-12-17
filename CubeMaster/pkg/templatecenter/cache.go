@@ -231,6 +231,26 @@ func evictReplicaFromLocalityCache(templateID, nodeID string) {
 	templateLocalityReadyCache.Set(templateID, &templateLocalitySnapshot{ReadyReplicas: next}, templateCacheTTL())
 }
 
+// InvalidateCachesForDeletedNode drops per-node locality and the query caches
+// that may still embed the removed node's replicas.
+func InvalidateCachesForDeletedNode(nodeID string) {
+	if nodeID == "" {
+		return
+	}
+	for templateID, item := range templateLocalityReadyCache.Items() {
+		if snapshot, ok := item.Object.(*templateLocalitySnapshot); ok && snapshot != nil {
+			for _, replica := range snapshot.ReadyReplicas {
+				if replica.NodeID == nodeID {
+					evictReplicaFromLocalityCache(templateID, nodeID)
+					break
+				}
+			}
+		}
+	}
+	templateListCache.Delete(templateListCacheKey)
+	templateInfoCache.Flush()
+}
+
 func invalidateTemplateCaches(templateID string) {
 	if templateID == "" {
 		return

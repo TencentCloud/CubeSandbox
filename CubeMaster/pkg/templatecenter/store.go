@@ -452,6 +452,10 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			pausesnap.Init(store.db)
 		}
 		configureCompatHooks()
+		localcache.OnNodeRemoved = func(nodeID, nodeIP string) {
+			evictSnapshotStorageState(nodeID, nodeIP)
+			InvalidateCachesForDeletedNode(nodeID)
+		}
 		if warmErr := warmReadyTemplateLocality(ctx); warmErr != nil {
 			log.G(ctx).Warnf("warm ready template locality fail:%v", warmErr)
 		}
@@ -2715,6 +2719,9 @@ func warmReadyTemplateLocality(ctx context.Context) error {
 	}
 	replicasByTemplate := make(map[string][]ReplicaStatus)
 	for _, replica := range replicas {
+		if !nodeInClusterView(replica.NodeID, replica.NodeIP) {
+			continue
+		}
 		replicasByTemplate[replica.TemplateID] = append(replicasByTemplate[replica.TemplateID], replicaModelToStatus(replica))
 	}
 	for templateID, readyReplicas := range replicasByTemplate {

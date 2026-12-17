@@ -132,7 +132,7 @@ func (s *pauseResumeStrategy) Prepare(ctx context.Context, node *core.Node, set 
 	defer cancel()
 	if state.IsolatedAt.IsZero() {
 		if state.IsolatedByUpgrade {
-			if err := s.api.isolate(drainCtx, node.Name, true); err != nil {
+			if err := s.api.isolate(drainCtx, node.Name, true, isolateDetailUpgrade); err != nil {
 				return false, "isolating", err
 			}
 		}
@@ -282,7 +282,7 @@ func (s *pauseResumeStrategy) finish(ctx context.Context, set *apps.StatefulSet,
 		}
 	}
 	if state.IsolatedByUpgrade && state.UnisolatedAt.IsZero() {
-		if err := s.api.isolate(ctx, name, false); err != nil && !(retiring && err == apiStatus(http.StatusNotFound)) {
+		if err := s.api.isolate(ctx, name, false, isolateDetailUpgrade); err != nil && !(retiring && isAPIStatus(err, http.StatusNotFound)) {
 			return false, "unisolating", err
 		}
 		if retiring || len(state.paused) == 0 {

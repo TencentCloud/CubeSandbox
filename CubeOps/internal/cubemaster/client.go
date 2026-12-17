@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	"github.com/google/uuid"
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -506,45 +507,6 @@ func setTraceHeaders(req *http.Request, rid string) {
 	}
 }
 
-// CountNodeSandboxes returns how many sandboxes CubeMaster reports on hostID.
-// Uses /cube/sandbox/inventory which surfaces cubelet list failures as a
-// non-success ret_code (fail-closed) — see service.ErrSandboxCheckFailed.
-func (c *Client) CountNodeSandboxes(ctx context.Context, hostID string) (int, error) {
-	if hostID == "" {
-		return 0, errors.New("CountNodeSandboxes: host_id is required")
-	}
-	raw, err := c.getWithQuery(ctx, "/cube/sandbox/inventory", map[string]string{
-		"host_id":   hostID,
-		"start_idx": "1",
-		"size":      "1",
-	})
-	if err != nil {
-		return 0, err
-	}
-	var env struct {
-		Ret struct {
-			RetCode int    `json:"ret_code"`
-			RetMsg  string `json:"ret_msg"`
-		} `json:"ret"`
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return 0, fmt.Errorf("count node sandboxes: unmarshal envelope: %w", err)
-	}
-	if env.Ret.RetCode != 0 && env.Ret.RetCode != 200 {
-		return 0, &CMError{RetCode: env.Ret.RetCode, RetMsg: env.Ret.RetMsg}
-	}
-	trimmed := bytes.TrimSpace(env.Data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return 0, errors.New("count node sandboxes: data missing or null (cubelet may be unreachable)")
-	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(env.Data, &items); err != nil {
-		return 0, fmt.Errorf("count node sandboxes: unexpected data shape: %s", string(env.Data))
-	}
-	return len(items), nil
-}
-
 // EvacuateNode rebuilds a lost node's restartable sandboxes elsewhere.
 func (c *Client) EvacuateNode(ctx context.Context, nodeID string, body interface{}) (json.RawMessage, error) {
 	return c.post(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/evacuate", body)
@@ -553,4 +515,66 @@ func (c *Client) EvacuateNode(ctx context.Context, nodeID string, body interface
 // DestroyNodeSandboxes destroys sandboxes on a lost node without calling it.
 func (c *Client) DestroyNodeSandboxes(ctx context.Context, nodeID string, body interface{}) (json.RawMessage, error) {
 	return c.post(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/sandboxes/destroy", body)
+}
+
+// NodeDeleteCheckResult is CubeMaster's node deletion admission check.
+type NodeDeleteCheckResult struct {
+	NodeID              string `json:"node_id"`
+	CanDelete           bool   `json:"can_delete"`
+	LiveSandboxes       int    `json:"live_sandboxes"`
+	SandboxSpecs        int    `json:"sandbox_specs"`
+	PauseSnapshots      int    `json:"pause_snapshots"`
+	SnapshotRuntimeRefs int64  `json:"snapshot_runtime_refs"`
+	UploadingSnapshots  int64  `json:"uploading_snapshots"`
+	JFSStagingBlocks    uint64 `json:"jfs_staging_blocks"`
+	LiveCheckSkipped    bool   `json:"live_check_skipped,omitempty"`
+}
+
+// NodeCleanupResult summarizes CubeMaster's post-delete metadata cleanup.
+type NodeCleanupResult struct {
+	NodeID                    string `json:"node_id"`
+	ReplicasDeleted           int64  `json:"replicas_deleted"`
+	TemplatesRefreshed        int    `json:"templates_refreshed"`
+	PlacementsDeleted         int64  `json:"placements_deleted"`
+	JobsFailed                int64  `json:"jobs_failed"`
+	LocalSnapshotsFailed      int64  `json:"local_snapshots_failed"`
+	ForceSandboxesDestroyed   int    `json:"force_sandboxes_destroyed"`
+	ForcePauseBindingsDeleted int    `json:"force_pause_bindings_deleted"`
+}
+
+// CheckNodeDelete asks CubeMaster whether a node is free of sandbox state.
+func (c *Client) CheckNodeDelete(ctx context.Context, nodeID string, checkLive bool) (*NodeDeleteCheckResult, error) {
+	if nodeID == "" {
+		return nil, errors.New("CheckNodeDelete: nodeID is required")
+	}
+	raw, err := c.getWithQuery(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/delete-check", map[string]string{
+		"check_live": strconv.FormatBool(checkLive),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out NodeDeleteCheckResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("check node delete: decode response: %w", err)
+	}
+	return &out, nil
+}
+
+// CleanupDeletedNode asks CubeMaster to remove metadata tied to nodeID.
+func (c *Client) CleanupDeletedNode(ctx context.Context, nodeID, hostIP string, force bool) (*NodeCleanupResult, error) {
+	if nodeID == "" {
+		return nil, errors.New("CleanupDeletedNode: nodeID is required")
+	}
+	raw, err := c.post(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/cleanup", map[string]any{
+		"host_ip": hostIP,
+		"force":   force,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out NodeCleanupResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("cleanup deleted node: decode response: %w", err)
+	}
+	return &out, nil
 }
