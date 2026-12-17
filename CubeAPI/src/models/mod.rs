@@ -1429,8 +1429,27 @@ fn validate_connect_timeout_value(timeout: i32) -> Result<(), validator::Validat
 /// Request body for POST /sandboxes/{id}/refreshes
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct RefreshRequest {
-    #[validate(range(min = 0, max = 3600))]
+    #[validate(custom(function = "validate_refresh_duration"))]
     pub duration: Option<i32>,
+}
+
+/// Refresh extends the idle window by `duration` seconds, so a negative value
+/// is meaningless and is rejected here.
+///
+/// There is deliberately no upper bound. CubeMaster accepts any positive
+/// duration - `Refresh` only checks `Duration <= 0` - and `SetTimeoutRequest`,
+/// which CubeMaster documents as semantically identical, has no upper bound
+/// either. An earlier `range(min = 0, max = 3600)` annotation was never
+/// enforced because this handler did not validate at all; turning it on would
+/// have started rejecting durations that used to succeed.
+fn validate_refresh_duration(duration: i32) -> Result<(), validator::ValidationError> {
+    if duration < 0 {
+        Err(validator::ValidationError::new(
+            "refresh_duration_must_be_non_negative",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 // ─── Sandbox — list query ──────────────────────────────────────────────────
