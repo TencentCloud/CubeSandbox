@@ -21,6 +21,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `log-file` | 不写文件 | 启动时打开，之后追加 |
 | `stats-file` | 不写 | Prometheus 文本的输出路径 |
 | `metrics` | `true` | 打开每请求的 iops、带宽、延迟和错误计数。`--debug` 也会打开 |
+| `perf` | `false` | 打开按工作线程 × IO 阶段的延迟直方图统计（也可通过 `cubestorcli stats --perf-on\|--perf-off` 运行时动态开关） |
 | `metrics-listen` | `127.0.0.1:19092` | HTTP `/metrics` 监听地址（`off` 或空值关闭；环境变量 `CUBESTOR_METRICS_LISTEN`） |
 | `multi-instance` | false | false 时第二个 `cubestord` 因实例锁退出 |
 | `verify-policy` | `off` | `DATA_VERIFY` 卷读校验失败时的处理策略：`off`、`warn`、`error`、`abort`、`fence` |

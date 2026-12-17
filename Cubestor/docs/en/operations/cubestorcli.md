@@ -411,5 +411,11 @@ Queries the control channel (`control-socket`), not the data-plane listener. Use
 | `--count` | unlimited | Stop after N tables (values > 1 require `--interval`) |
 | `--source` | `all` | `all`, `frontend`, `backend`, `nbd` |
 | `--timestamp` | automatic in interval mode | Print local timestamp on single snapshots too |
+| `--perf` | false | Show per-worker × I/O stage `p50/p90/p99` latency breakdown (with stage legend and `ALL` summary row) |
+| `--perf-on` | false | Enable daemon stage-level perf collection at runtime |
+| `--perf-off` | false | Disable daemon stage-level perf collection at runtime |
+| `--perf-reset` | false | Reset daemon stage-level perf histograms |
+| `--op` | `all` | Filter `--perf` by op: `all`, `read`, `write`, `flush`, or `other` |
+| `--all-stages` | false | Always display all stage columns with `--perf` (including `throttle`) |
 
 `--unix` and `--listen` cannot be given together.

@@ -24,7 +24,7 @@
 //! inline on the worker thread with zero cross-thread handoff on the hot path.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::{self, NonNull};
@@ -306,7 +306,7 @@ impl WorkerPool {
             let h_clone = Arc::clone(&handle);
             let join = match thread::Builder::new()
                 .name(format!("cubestord-ublk-{i}"))
-                .spawn(move || worker_main(h_clone, ready_tx))
+                .spawn(move || worker_main(i, h_clone, ready_tx))
             {
                 Ok(j) => j,
                 Err(err) => {
@@ -518,6 +518,7 @@ struct LocalTimer {
     fd: OwnedFd,
     heap: BinaryHeap<Reverse<(u64, u64)>>,
     armed: u64,
+    perf: HashMap<u64, crate::perf::DeferredPerf>,
 }
 
 impl LocalTimer {
@@ -537,16 +538,24 @@ impl LocalTimer {
             fd: unsafe { OwnedFd::from_raw_fd(raw) },
             heap: BinaryHeap::new(),
             armed: 0,
+            perf: HashMap::new(),
         })
     }
 
-    fn schedule(&mut self, token: u64, wait: Duration) {
+    fn schedule(&mut self, token: u64, wait: Duration, perf: Option<crate::perf::DeferredPerf>) {
+        if let Some(p) = perf {
+            self.perf.insert(token, p);
+        }
         let deadline = mono_ns().saturating_add(wait.as_nanos() as u64).max(1);
         self.heap.push(Reverse((deadline, token)));
         if self.armed == 0 || deadline < self.armed {
             arm_timer(self.fd.as_raw_fd(), deadline);
             self.armed = deadline;
         }
+    }
+
+    fn take_perf(&mut self, token: u64) -> Option<crate::perf::DeferredPerf> {
+        self.perf.remove(&token)
     }
 
     fn expire(&mut self, out: &mut Vec<u64>) {
@@ -726,7 +735,8 @@ fn flush_ring_if_batch_full(ring: &mut IoUring) {
     }
 }
 
-fn worker_main(handle: Arc<WorkerHandle>, ready_tx: SyncSender<io::Result<()>>) {
+fn worker_main(worker_id: usize, handle: Arc<WorkerHandle>, ready_tx: SyncSender<io::Result<()>>) {
+    let _perf_worker = crate::perf::register_worker(format!("ublk-w{worker_id}"));
     let mut ring = match build_worker_ring() {
         Ok(ring) => ring,
         Err(err) => {
@@ -968,6 +978,9 @@ fn process_mailbox(
             WorkerCmd::ForceDropDevice { dev_id, reply } => {
                 due_tokens.clear();
                 timer.drain_device(slots, dev_id, due_tokens);
+                for &token in due_tokens.iter() {
+                    let _ = timer.take_perf(token);
+                }
                 let matching: Vec<usize> = slots
                     .slots
                     .iter()
@@ -1033,17 +1046,23 @@ fn handle_io_cqe(
                 flush_ring_if_nonempty(ring);
             }
             let allow_defer = !slot.dev.stopping.load(Ordering::Acquire);
+            let mut perf_req = crate::perf::begin_request(crate::perf::op_from_ublk(desc.op()));
             match execute_desc(&slot.dev, slot.q_id, tag, desc, io_buf, allow_defer) {
                 ExecOutcome::Done(result) => {
-                    if let Err(err) = submit_io_cmd(
-                        ring,
-                        slot.dev.char_fd.as_raw_fd(),
-                        UBLK_U_IO_COMMIT_AND_FETCH_REQ,
-                        slot.q_id,
-                        tag,
-                        result,
-                        token,
-                    ) {
+                    let commit_res = {
+                        let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+                        submit_io_cmd(
+                            ring,
+                            slot.dev.char_fd.as_raw_fd(),
+                            UBLK_U_IO_COMMIT_AND_FETCH_REQ,
+                            slot.q_id,
+                            tag,
+                            result,
+                            token,
+                        )
+                    };
+                    if let Err(err) = commit_res {
+                        perf_req.cancel();
                         observe::error(format_args!(
                             "ublk dev {} q {} tag {} commit failed: {err}",
                             slot.dev.dev_id, slot.q_id, tag
@@ -1051,16 +1070,20 @@ fn handle_io_cqe(
                         slot.in_flight = slot.in_flight.saturating_sub(1);
                         slot.in_flight == 0
                     } else {
-                        if is_sync_op {
-                            flush_ring_if_nonempty(ring);
-                        } else {
-                            flush_ring_if_batch_full(ring);
+                        {
+                            let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+                            if is_sync_op {
+                                flush_ring_if_nonempty(ring);
+                            } else {
+                                flush_ring_if_batch_full(ring);
+                            }
                         }
+                        perf_req.finish();
                         false
                     }
                 }
                 ExecOutcome::Throttle(wait) => {
-                    timer.schedule(token, wait);
+                    timer.schedule(token, wait, perf_req.suspend_for_throttle());
                     false
                 }
             }
@@ -1098,17 +1121,25 @@ fn retry_deferred_token(
             flush_ring_if_nonempty(ring);
         }
         let defer = allow_defer && !slot.dev.stopping.load(Ordering::Acquire);
+        let prior_perf = timer.take_perf(token);
+        let mut perf_req =
+            crate::perf::resume_request(crate::perf::op_from_ublk(desc.op()), prior_perf);
         match execute_desc(&slot.dev, slot.q_id, tag, desc, io_buf, defer) {
             ExecOutcome::Done(result) => {
-                if let Err(err) = submit_io_cmd(
-                    ring,
-                    slot.dev.char_fd.as_raw_fd(),
-                    UBLK_U_IO_COMMIT_AND_FETCH_REQ,
-                    slot.q_id,
-                    tag,
-                    result,
-                    token,
-                ) {
+                let commit_res = {
+                    let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+                    submit_io_cmd(
+                        ring,
+                        slot.dev.char_fd.as_raw_fd(),
+                        UBLK_U_IO_COMMIT_AND_FETCH_REQ,
+                        slot.q_id,
+                        tag,
+                        result,
+                        token,
+                    )
+                };
+                if let Err(err) = commit_res {
+                    perf_req.cancel();
                     observe::error(format_args!(
                         "ublk dev {} q {} tag {} deferred commit failed: {err}",
                         slot.dev.dev_id, slot.q_id, tag
@@ -1116,16 +1147,20 @@ fn retry_deferred_token(
                     slot.in_flight = slot.in_flight.saturating_sub(1);
                     slot.in_flight == 0
                 } else {
-                    if is_sync_op {
-                        flush_ring_if_nonempty(ring);
-                    } else {
-                        flush_ring_if_batch_full(ring);
+                    {
+                        let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+                        if is_sync_op {
+                            flush_ring_if_nonempty(ring);
+                        } else {
+                            flush_ring_if_batch_full(ring);
+                        }
                     }
+                    perf_req.finish();
                     false
                 }
             }
             ExecOutcome::Throttle(wait) => {
-                timer.schedule(token, wait);
+                timer.schedule(token, wait, perf_req.suspend_for_throttle());
                 false
             }
         }
@@ -1196,7 +1231,11 @@ fn execute_desc(
                 match dev.session.pread(&mut io_buf[..n], offset, flags) {
                     Ok(()) => {
                         let copy_off = user_copy_offset(q_id, tag, 0);
-                        match user_copy_write(dev.char_fd.as_raw_fd(), &io_buf[..n], copy_off) {
+                        let copy_res = {
+                            let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+                            user_copy_write(dev.char_fd.as_raw_fd(), &io_buf[..n], copy_off)
+                        };
+                        match copy_res {
                             Ok(()) => (0, Ok(len as i32)),
                             Err(err) => (
                                 0,
@@ -1226,7 +1265,11 @@ fn execute_desc(
                     io_buf.resize(n, 0);
                 }
                 let copy_off = user_copy_offset(q_id, tag, 0);
-                match user_copy_read(dev.char_fd.as_raw_fd(), &mut io_buf[..n], copy_off) {
+                let copy_res = {
+                    let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+                    user_copy_read(dev.char_fd.as_raw_fd(), &mut io_buf[..n], copy_off)
+                };
+                match copy_res {
                     Ok(()) => match dev.session.pwrite(&io_buf[..n], offset, flags) {
                         Ok(()) => (1, Ok(len as i32)),
                         Err(err) => (1, Err(err)),

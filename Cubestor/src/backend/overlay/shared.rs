@@ -112,16 +112,19 @@ pub trait SharedStore: Send + Sync {
 
 /// Read a shared volume. NBD and NVMe both enter through here.
 pub fn volume_read(volume: &dyn SharedVolume, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let _shared = crate::perf::enter_stage(crate::perf::Stage::Shared);
     volume.read_at(offset, buf)
 }
 
 /// Write a shared volume. NBD and NVMe both enter through here.
 pub fn volume_write(volume: &dyn SharedVolume, offset: u64, buf: &[u8]) -> io::Result<()> {
+    let _shared = crate::perf::enter_stage(crate::perf::Stage::Shared);
     volume.write_at(offset, buf)
 }
 
 /// Flush a shared volume.
 pub fn volume_sync(volume: &dyn SharedVolume) -> io::Result<()> {
+    let _shared = crate::perf::enter_stage(crate::perf::Stage::Shared);
     volume.sync_data()
 }
 

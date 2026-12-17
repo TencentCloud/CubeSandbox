@@ -54,6 +54,8 @@ pub struct CommonConfig {
     pub control_socket: Option<ListenAddr>,
     /// Per-request iops, throughput, latency, and error counters. On by default.
     pub metrics: bool,
+    /// Per-worker I/O stage latency profiling (HDR histograms). Off by default.
+    pub perf: bool,
     /// HTTP /metrics listen address (default 127.0.0.1:19092; empty or "off" disables).
     pub metrics_listen: Option<SocketAddr>,
     /// True when metrics-listen was explicitly set via config, CLI, or env.
@@ -182,6 +184,7 @@ const COMMON_KEYS: &[&str] = &[
     "stats-file",
     "control-socket",
     "metrics",
+    "perf",
     "metrics-listen",
     "multi-instance",
     "verify-policy",
@@ -480,6 +483,10 @@ fn apply_flag(
             let v = inline.unwrap_or_else(|| "true".into());
             insert(sections, "common", "metrics".into(), v, "command line")?;
         }
+        "perf" => {
+            let v = inline.unwrap_or_else(|| "true".into());
+            insert(sections, "common", "perf".into(), v, "command line")?;
+        }
         "metrics-listen" => {
             let v = take_val(args, i, inline, "--metrics-listen")?;
             insert(
@@ -710,6 +717,10 @@ fn assemble(
     let metrics = match sections.common.get("metrics") {
         Some(v) => parse_bool(v)?,
         None => true,
+    };
+    let perf = match sections.common.get("perf") {
+        Some(v) => parse_bool(v)?,
+        None => false,
     };
     let env_metrics_listen = std::env::var("CUBESTOR_METRICS_LISTEN").ok();
     let raw_metrics_listen = sections
@@ -1017,6 +1028,7 @@ fn assemble(
                 stats_file,
                 control_socket,
                 metrics,
+                perf,
                 metrics_listen,
                 metrics_listen_explicit,
                 multi_instance,
@@ -1883,10 +1895,16 @@ mod tests {
         let (cfg, _) = super::load(&flagged).unwrap();
         assert!(cfg.common.metrics);
 
-        let mut multi = base;
+        let mut multi = base.clone();
         multi.push("--multi-instance".into());
         let (cfg, _) = super::load(&multi).unwrap();
         assert!(cfg.common.multi_instance);
+        assert!(!cfg.common.perf);
+
+        let mut perf_on = base;
+        perf_on.push("--perf".into());
+        let (cfg, _) = super::load(&perf_on).unwrap();
+        assert!(cfg.common.perf);
 
         let debug = vec![
             "cubestord".to_string(),
