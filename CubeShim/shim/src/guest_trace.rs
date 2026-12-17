@@ -10,7 +10,6 @@ use opentelemetry::trace::{
     SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState,
 };
 use opentelemetry::{InstrumentationScope, KeyValue};
-use opentelemetry_otlp::{SpanExporter, WithExportConfig};
 use opentelemetry_sdk::trace::{SpanData, SpanExporter as _};
 use opentelemetry_sdk::Resource;
 use protoc::{agent, agent_ttrpc::AgentServiceClient, empty::Empty};
@@ -156,18 +155,14 @@ impl TracePuller {
         // The request uses a clone of the existing client handle, so the
         // lifecycle mutex is never held while waiting for a trace response.
         let handle = tokio::spawn(async move {
-            let mut exporter = match SpanExporter::builder()
-                .with_tonic()
-                .with_endpoint(endpoint)
-                .with_timeout(EXPORT_TIMEOUT)
-                .build()
-            {
-                Ok(exporter) => exporter,
-                Err(err) => {
-                    log::warn!("guest trace exporter unavailable: {err}");
-                    return;
-                }
-            };
+            let mut exporter =
+                match crate::telemetry::build_exporter(&endpoint, Some(EXPORT_TIMEOUT)) {
+                    Ok(exporter) => exporter,
+                    Err(err) => {
+                        log::warn!("guest trace exporter unavailable: {err}");
+                        return;
+                    }
+                };
             exporter.set_resource(
                 &Resource::builder_empty()
                     .with_service_name("cube-agent")
