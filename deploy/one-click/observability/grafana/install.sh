@@ -230,15 +230,23 @@ loki_url() {
 }
 
 traces_enabled() {
-  case "${CUBE_TRACES_ENABLED:-0}" in
-    1|true) return 0 ;;
-    *) return 1 ;;
-  esac
+  obs_traces_enabled
 }
 
-# Empty when traces go to an external receiver that Grafana cannot query here.
+# Defaults to bundled Tempo when traces are on and no external OTLP endpoint is
+# set; empty when an external receiver is used without CUBE_GRAFANA_TEMPO_URL.
 tempo_url() {
-  printf '%s' "${CUBE_GRAFANA_TEMPO_URL:-}"
+  if [[ -n "${CUBE_GRAFANA_TEMPO_URL:-}" ]]; then
+    printf '%s' "${CUBE_GRAFANA_TEMPO_URL}"
+    return
+  fi
+  if traces_enabled && [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]]; then
+    printf 'http://127.0.0.1:3200'
+  fi
+}
+
+traces_dashboard_enabled() {
+  traces_enabled && [[ -n "$(tempo_url)" ]]
 }
 
 logs_dashboard_file() {
@@ -629,7 +637,7 @@ EOF
   else
     rm -f "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-logs.json"
   fi
-  if traces_enabled; then
+  if traces_dashboard_enabled; then
     cp -f "${DASHBOARD_DIR}/cubesandbox-traces.json" "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-traces.json"
   else
     rm -f "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-traces.json"
@@ -702,7 +710,7 @@ install_service() {
   if logs_enabled; then
     log "Logs dashboard:    $(health_url)/d/cubesandbox-logs/cubesandbox-logs"
   fi
-  if traces_enabled; then
+  if traces_dashboard_enabled; then
     log "Traces dashboard:  $(health_url)/d/cubesandbox-traces"
   fi
 }
@@ -845,7 +853,7 @@ EOF
   if logs_enabled; then
     dash_files+=("$(logs_dashboard_file)")
   fi
-  if traces_enabled; then
+  if traces_dashboard_enabled; then
     dash_files+=("${DASHBOARD_DIR}/cubesandbox-traces.json")
   fi
   local dash_file payload
@@ -869,7 +877,7 @@ EOF
   if logs_enabled; then
     log "Logs dashboard:    ${target_url}/d/cubesandbox-logs/cubesandbox-logs"
   fi
-  if traces_enabled; then
+  if traces_dashboard_enabled; then
     log "Traces dashboard:  ${target_url}/d/cubesandbox-traces"
   fi
   rm -f "${datasource_payload}"

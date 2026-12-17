@@ -197,9 +197,12 @@ class DashboardTests(unittest.TestCase):
             for target in panel.get("targets", []):
                 if panel["datasource"]["type"] == "tempo":
                     self.assertEqual(target["queryType"], "traceql")
+                    if "sandbox_id" in target["query"]:
+                        self.assertIn("${sandbox_id:doublequote}", target["query"])
                 else:
                     self.assertIn("traces_span_metrics_", target["expr"])
-                    self.assertIn("or on() (label_replace(0 * sum(max by (cluster,node) (cubesandbox_node_sandbox_count{", target["expr"])
+                    self.assertNotIn('label_replace(', target["expr"])
+                    self.assertNotIn(':regex', target["expr"])
         self.assertTrue(any(p["datasource"]["type"] == "tempo" for p in doc["panels"] if p["type"] == "table"))
 
     def test_deployment_assets_are_wired(self):

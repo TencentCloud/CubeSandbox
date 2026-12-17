@@ -216,7 +216,7 @@ CUBE_TRACES_GUEST_ENABLED=1
 # OTEL_TRACES_SAMPLER_ARG=0.1
 ```
 
-安装器会把 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4317`（本机节点 Collector）写入 `.one-click.env`（各单元通过 `EnvironmentFile` 加载），并重启 CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet。Collector 把 span 转发到首节点上的内置 Tempo（`:4417`），并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。设置 `CUBE_TRACES_OTLP_ENDPOINT` 可改为发送到外部 OTLP/gRPC 接收端。将 `CUBE_TRACES_ENABLED=0` 后重跑 `install.sh` 即可关闭。
+安装器会把 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4317`（本机节点 Collector）写入 `.one-click.env`（各单元通过 `EnvironmentFile` 加载），并重启 CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet。Collector 把 span 转发到首节点上的内置 Tempo（`:4417`，当 `CUBE_SANDBOX_NODE_IP` 为私网 IPv4 时默认监听 `<CUBE_SANDBOX_NODE_IP>:4417`，否则为 `127.0.0.1:4417`，可通过 `CUBE_TEMPO_OTLP_LISTEN_ADDRESS` 覆盖），并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。设置 `CUBE_TRACES_OTLP_ENDPOINT` 可改为发送到外部 OTLP/gRPC 接收端（如需同时在 Grafana 中预置外部 Tempo 数据源与 `cubesandbox-traces` 看板，可额外设置 `CUBE_GRAFANA_TEMPO_URL`；未设置时两者均不预置）。将 `CUBE_TRACES_ENABLED=0` 后重跑 `install.sh` 即可关闭。
 
 安装器会把采样配置持久化到 `.one-click.env`。升级时省略这两个配置项会保留已安装的值。要恢复默认设置，请在 `.env` 中显式清空两项并重跑 `install.sh`。默认策略 `parentbased_always_on` 采集所有新根请求，并遵循上游的采样或不采样决定。
 

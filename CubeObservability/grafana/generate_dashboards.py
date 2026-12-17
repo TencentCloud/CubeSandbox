@@ -418,32 +418,28 @@ SPAN_DURATION = "traces_span_metrics_duration_milliseconds_bucket"
 
 
 def traces_dashboard():
-    scope = 'cluster=~"${cluster:regex}",service_name=~"${service:regex}"'
-    heartbeat = '0 * sum(max by (cluster,node) (cubesandbox_node_sandbox_count{job="cubesandbox-resource",cluster=~"${cluster:regex}"}))'
-
-    def zero(expr, label):
-        return f'({expr}) or on() (label_replace({heartbeat}, "{label}", "none", "", ""))'
+    scope = 'cluster=~"${cluster}",service_name=~"${service}"'
 
     templating = [variables("cluster")[0],
                   {"name": "tempo", "label": "Tempo", "type": "datasource", "query": "tempo", "refresh": 1,
                    "current": {}, "options": [], "hide": 0, "multi": False, "includeAll": False, "skipUrlSync": False},
-                  variable("cluster", "Cluster", 'label_values(cubesandbox_node_sandbox_count{job="cubesandbox-resource"}, cluster)'),
-                  variable("service", "Service", f'label_values({SPAN_CALLS}{{cluster=~"${{cluster:regex}}"}}, service_name)', True),
+                  variable("cluster", "Cluster", f'label_values({SPAN_CALLS}, cluster)'),
+                  variable("service", "Service", f'label_values({SPAN_CALLS}{{cluster=~"${{cluster}}"}}, service_name)', True),
                   {"name": "sandbox_id", "label": "Sandbox ID", "type": "textbox", "query": "", "hide": 0,
                    "current": {"text": "", "value": ""}, "options": [], "skipUrlSync": False}]
     panels, add = panel_builder()
     add("About", kind="text", height=4,
         description="### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; "
-                    "trace lists query Tempo. While node metrics are reporting, a service with no spans is drawn as 0. "
-                    "Enable with CUBE_TRACES_ENABLED=1 (one-click) or observability.traces.enabled=true (Helm). "
+                    "trace lists query Tempo. Panels show data once traced traffic arrives. "
+                    "Enable with ONE_CLICK_ENABLE_OBSERVABILITY=1 and CUBE_TRACES_ENABLED=1 (one-click) "
+                    "or observability.enabled=true and observability.traces.enabled=true (Helm). "
                     "Enter a sandbox ID to list its traces.")
-    add("Spans per second by service", [(zero(f"sum by (service_name) (rate({SPAN_CALLS}{{{scope}}}[$__rate_interval]))", "service_name"), "{{service_name}}")], "ops")
-    add("Error spans per second by service", [(zero(f'sum by (service_name) (rate({SPAN_CALLS}{{{scope},status_code="STATUS_CODE_ERROR"}}[$__rate_interval]))', "service_name"), "{{service_name}}")], "ops")
-    # Windows without new spans yield NaN; >= 0 drops them so the 0 fallback applies.
-    add("P95 server span duration", [(zero(f'histogram_quantile(0.95, sum by (le, service_name, span_name) (rate({SPAN_DURATION}{{{scope},span_kind="SPAN_KIND_SERVER"}}[$__rate_interval]))) >= 0', "service_name"), "{{service_name}} {{span_name}}")], "ms", full=True)
+    add("Spans per second by service", [(f"sum by (service_name) (rate({SPAN_CALLS}{{{scope}}}[$__rate_interval]))", "{{service_name}}")], "ops")
+    add("Error spans per second by service", [(f'sum by (service_name) (rate({SPAN_CALLS}{{{scope},status_code="STATUS_CODE_ERROR"}}[$__rate_interval]))', "{{service_name}}")], "ops")
+    add("P95 server span duration", [(f'histogram_quantile(0.95, sum by (le, service_name, span_name) (rate({SPAN_DURATION}{{{scope},span_kind="SPAN_KIND_SERVER"}}[$__rate_interval]))) >= 0', "{{service_name}} {{span_name}}")], "ms", full=True)
     cluster_match = 'resource.cubesandbox.cluster.id = "${cluster}"'
     for title, query in (("Recent traces", '{ %s && resource.service.name =~ "${service:pipe}" }' % cluster_match),
-                         ("Traces for sandbox ID", '{ %s && span.cube.sandbox_id = "${sandbox_id}" }' % cluster_match)):
+                         ("Traces for sandbox ID", '{ %s && span.cube.sandbox_id = "${sandbox_id:doublequote}" }' % cluster_match)):
         panel = add(title, [("", "")], kind="table", height=10)
         panel["datasource"] = TEMPO_DS
         panel["targets"] = [{"refId": "A", "datasource": TEMPO_DS, "queryType": "traceql", "query": query,

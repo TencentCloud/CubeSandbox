@@ -177,16 +177,39 @@ logs_backend() {
 }
 
 traces_enabled() {
-  case "${CUBE_TRACES_ENABLED:-0}" in
-    1|true) return 0 ;;
-    0|false) return 1 ;;
-    *) die "CUBE_TRACES_ENABLED must be 0 or 1 (also accepts true or false)" ;;
-  esac
+  obs_traces_enabled
 }
 
-# Tempo is bundled only when traces are on and no external receiver is set.
+local_tempo_otlp_url() {
+  local addr host port
+  addr="$(obs_tempo_otlp_listen_address)"
+  host="${addr%:*}"
+  port="${addr##*:}"
+  case "${host}" in
+    0.0.0.0) host="127.0.0.1" ;;
+  esac
+  printf 'http://%s:%s' "${host}" "${port}"
+}
+
+# Tempo is bundled when traces are on and no external receiver is set (empty or
+# pointing at the documented bundled Tempo address on this host / control IP).
 bundled_tempo() {
-  traces_enabled && [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]]
+  traces_enabled || return 1
+  local ep="${CUBE_TRACES_OTLP_ENDPOINT:-}"
+  ep="${ep%/}"
+  if [[ -z "${ep}" ]]; then
+    return 0
+  fi
+  local local_url control_ip
+  local_url="$(local_tempo_otlp_url)"
+  if [[ "${ep}" == "http://127.0.0.1:4417" || "${ep}" == "${local_url}" ]]; then
+    return 0
+  fi
+  control_ip="$(resolve_one_click_control_ip)"
+  if [[ -n "${control_ip}" && "${ep}" == "http://${control_ip}:4417" ]]; then
+    return 0
+  fi
+  return 1
 }
 
 usage() {
@@ -336,10 +359,12 @@ install_all() {
   else
     clear_logs_env
   fi
-  if traces_enabled; then
-    export CUBE_TRACES_OTLP_ENDPOINT="${CUBE_TRACES_OTLP_ENDPOINT:-http://127.0.0.1:4417}"
+  local traces_otlp="${CUBE_TRACES_OTLP_ENDPOINT:-}"
+  if traces_enabled && [[ -z "${traces_otlp}" ]]; then
+    traces_otlp="$(local_tempo_otlp_url)"
   fi
-  "${SCRIPT_DIR}/otelcol/install.sh" install
+  CUBE_TRACES_OTLP_ENDPOINT="${traces_otlp}" \
+    "${SCRIPT_DIR}/otelcol/install.sh" install
 
   log "=== Full observability stack installed successfully ==="
   check_status
@@ -347,6 +372,7 @@ install_all() {
 
 install_cvm() {
   local sub_action="${1:-install}"
+  local no_bundled_tempo="${2:-0}"
   local control_ip backend
   control_ip="$(resolve_one_click_control_ip)"
 
@@ -368,9 +394,14 @@ install_cvm() {
   else
     clear_logs_env
   fi
-  if traces_enabled && [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" && -n "${control_ip}" ]]; then
-    export CUBE_TRACES_OTLP_ENDPOINT="http://${control_ip}:4417"
-    log "auto-derived CUBE_TRACES_OTLP_ENDPOINT=${CUBE_TRACES_OTLP_ENDPOINT} from one-click control plane IP"
+  if traces_enabled && [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]]; then
+    if [[ "${no_bundled_tempo}" == "1" ]]; then
+      die "CUBE_TRACES_ENABLED=1 requires CUBE_TRACES_OTLP_ENDPOINT when external metrics/logs backends are configured (no bundled Tempo is deployed in this topology)"
+    fi
+    if [[ -n "${control_ip}" ]]; then
+      export CUBE_TRACES_OTLP_ENDPOINT="http://${control_ip}:4417"
+      log "auto-derived CUBE_TRACES_OTLP_ENDPOINT=${CUBE_TRACES_OTLP_ENDPOINT} from one-click control plane IP"
+    fi
   fi
 
   "${SCRIPT_DIR}/otelcol/install.sh" "${sub_action}"
@@ -407,7 +438,7 @@ install_auto() {
         install_cvm install
       elif [[ "${has_external_endpoints}" == "1" ]]; then
         log "one-click auto-detected external observability endpoints on control node -> installing OTel Collector"
-        install_cvm install
+        install_cvm install 1
       else
         if logs_enabled; then
           log "one-click auto-detected control/all-in-one node -> installing Prometheus + $(logs_backend) + Grafana + OTel Collector"
@@ -557,7 +588,7 @@ check_status() {
     if logs_enabled; then
       echo "        -> Logs Dashboard    : ${graf_url%/}/d/cubesandbox-logs/cubesandbox-logs"
     fi
-    if traces_enabled; then
+    if traces_enabled && (bundled_tempo || [[ -n "${CUBE_GRAFANA_TEMPO_URL:-}" ]]); then
       echo "        -> Traces Dashboard  : ${graf_url%/}/d/cubesandbox-traces"
     fi
   else
@@ -585,14 +616,16 @@ render_configs() {
       else
         clear_logs_env
       fi
+      local traces_otlp="${CUBE_TRACES_OTLP_ENDPOINT:-}"
       if bundled_tempo; then
         "${SCRIPT_DIR}/tempo/install.sh" render
         export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
       fi
-      if traces_enabled; then
-        export CUBE_TRACES_OTLP_ENDPOINT="${CUBE_TRACES_OTLP_ENDPOINT:-http://127.0.0.1:4417}"
+      if traces_enabled && [[ -z "${traces_otlp}" ]]; then
+        traces_otlp="$(local_tempo_otlp_url)"
       fi
       CUBE_METRICS_OTLP_HTTP_ENDPOINT="${metrics_otlp}" \
+        CUBE_TRACES_OTLP_ENDPOINT="${traces_otlp}" \
         "${SCRIPT_DIR}/otelcol/install.sh" render
       if bundled_alertmanager_enabled; then
         "${SCRIPT_DIR}/alertmanager/install.sh" render
@@ -631,6 +664,9 @@ render_configs() {
       "${SCRIPT_DIR}/tempo/install.sh" render
       ;;
     grafana)
+      if bundled_tempo; then
+        export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
+      fi
       "${SCRIPT_DIR}/grafana/install.sh" render
       ;;
     *)
@@ -718,9 +754,15 @@ case "${cmd}" in
     "${SCRIPT_DIR}/tempo/install.sh" "${1:-install}"
     ;;
   grafana)
+    if bundled_tempo; then
+      export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
+    fi
     "${SCRIPT_DIR}/grafana/install.sh" "${1:-install}"
     ;;
   dashboards|import-dashboards)
+    if bundled_tempo; then
+      export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
+    fi
     "${SCRIPT_DIR}/grafana/install.sh" dashboards
     ;;
   status|check)

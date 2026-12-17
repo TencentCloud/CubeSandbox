@@ -75,10 +75,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values(cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\"}, cluster)",
+          "query": "label_values(traces_span_metrics_calls_total, cluster)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values(cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\"}, cluster)",
+        "definition": "label_values(traces_span_metrics_calls_total, cluster)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -97,10 +97,10 @@
           "uid": "$datasource"
         },
         "query": {
-          "query": "label_values(traces_span_metrics_calls_total{cluster=~\"${cluster:regex}\"}, service_name)",
+          "query": "label_values(traces_span_metrics_calls_total{cluster=~\"${cluster}\"}, service_name)",
           "refId": "StandardVariableQuery"
         },
-        "definition": "label_values(traces_span_metrics_calls_total{cluster=~\"${cluster:regex}\"}, service_name)",
+        "definition": "label_values(traces_span_metrics_calls_total{cluster=~\"${cluster}\"}, service_name)",
         "refresh": 2,
         "sort": 1,
         "hide": 0,
@@ -140,10 +140,10 @@
         "x": 0,
         "y": 0
       },
-      "description": "### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; trace lists query Tempo. While node metrics are reporting, a service with no spans is drawn as 0. Enable with CUBE_TRACES_ENABLED=1 (one-click) or observability.traces.enabled=true (Helm). Enter a sandbox ID to list its traces.",
+      "description": "### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; trace lists query Tempo. Panels show data once traced traffic arrives. Enable with ONE_CLICK_ENABLE_OBSERVABILITY=1 and CUBE_TRACES_ENABLED=1 (one-click) or observability.enabled=true and observability.traces.enabled=true (Helm). Enter a sandbox ID to list its traces.",
       "options": {
         "mode": "markdown",
-        "content": "### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; trace lists query Tempo. While node metrics are reporting, a service with no spans is drawn as 0. Enable with CUBE_TRACES_ENABLED=1 (one-click) or observability.traces.enabled=true (Helm). Enter a sandbox ID to list its traces."
+        "content": "### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; trace lists query Tempo. Panels show data once traced traffic arrives. Enable with ONE_CLICK_ENABLE_OBSERVABILITY=1 and CUBE_TRACES_ENABLED=1 (one-click) or observability.enabled=true and observability.traces.enabled=true (Helm). Enter a sandbox ID to list its traces."
       }
     },
     {
@@ -164,7 +164,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum by (service_name) (rate(traces_span_metrics_calls_total{cluster=~\"${cluster:regex}\",service_name=~\"${service:regex}\"}[$__rate_interval]))) or on() (label_replace(0 * sum(max by (cluster,node) (cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"})), \"service_name\", \"none\", \"\", \"\"))",
+          "expr": "sum by (service_name) (rate(traces_span_metrics_calls_total{cluster=~\"${cluster}\",service_name=~\"${service}\"}[$__rate_interval]))",
           "legendFormat": "{{service_name}}",
           "range": true,
           "instant": false,
@@ -213,7 +213,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum by (service_name) (rate(traces_span_metrics_calls_total{cluster=~\"${cluster:regex}\",service_name=~\"${service:regex}\",status_code=\"STATUS_CODE_ERROR\"}[$__rate_interval]))) or on() (label_replace(0 * sum(max by (cluster,node) (cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"})), \"service_name\", \"none\", \"\", \"\"))",
+          "expr": "sum by (service_name) (rate(traces_span_metrics_calls_total{cluster=~\"${cluster}\",service_name=~\"${service}\",status_code=\"STATUS_CODE_ERROR\"}[$__rate_interval]))",
           "legendFormat": "{{service_name}}",
           "range": true,
           "instant": false,
@@ -262,7 +262,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(histogram_quantile(0.95, sum by (le, service_name, span_name) (rate(traces_span_metrics_duration_milliseconds_bucket{cluster=~\"${cluster:regex}\",service_name=~\"${service:regex}\",span_kind=\"SPAN_KIND_SERVER\"}[$__rate_interval]))) >= 0) or on() (label_replace(0 * sum(max by (cluster,node) (cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"})), \"service_name\", \"none\", \"\", \"\"))",
+          "expr": "histogram_quantile(0.95, sum by (le, service_name, span_name) (rate(traces_span_metrics_duration_milliseconds_bucket{cluster=~\"${cluster}\",service_name=~\"${service}\",span_kind=\"SPAN_KIND_SERVER\"}[$__rate_interval]))) >= 0",
           "legendFormat": "{{service_name}} {{span_name}}",
           "range": true,
           "instant": false,
@@ -359,7 +359,7 @@
             "uid": "${tempo}"
           },
           "queryType": "traceql",
-          "query": "{ resource.cubesandbox.cluster.id = \"${cluster}\" && span.cube.sandbox_id = \"${sandbox_id}\" }",
+          "query": "{ resource.cubesandbox.cluster.id = \"${cluster}\" && span.cube.sandbox_id = \"${sandbox_id:doublequote}\" }",
           "limit": 20,
           "tableType": "traces"
         }

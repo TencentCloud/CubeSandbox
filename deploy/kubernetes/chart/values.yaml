@@ -1841,7 +1841,15 @@ observability:
       image: "grafana/tempo:2.10.10"
       pullPolicy: IfNotPresent
       port: 3200
+      # Go duration accepted by Tempo block_retention (e.g. "360h", not "15d").
       retention: "360h"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: 1000m
+          memory: 1Gi
       persistence:
         enabled: true
         existingClaim: ""

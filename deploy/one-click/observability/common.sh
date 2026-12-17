@@ -45,6 +45,28 @@ obs_is_private_ipv4() {
   return 1
 }
 
+obs_traces_enabled() {
+  case "${CUBE_TRACES_ENABLED:-0}" in
+    1|true) return 0 ;;
+    0|false|"") return 1 ;;
+    *)
+      die "CUBE_TRACES_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_ENABLED}')"
+      ;;
+  esac
+}
+
+obs_tempo_otlp_listen_address() {
+  if [[ -n "${CUBE_TEMPO_OTLP_LISTEN_ADDRESS:-}" ]]; then
+    printf '%s' "${CUBE_TEMPO_OTLP_LISTEN_ADDRESS}"
+    return
+  fi
+  if obs_is_private_ipv4 "${CUBE_SANDBOX_NODE_IP:-}"; then
+    printf '%s:4417' "${CUBE_SANDBOX_NODE_IP}"
+    return
+  fi
+  printf '127.0.0.1:4417'
+}
+
 obs_prometheus_listen_address() {
   if [[ -n "${CUBE_PROMETHEUS_LISTEN_ADDRESS:-}" ]]; then
     printf '%s' "${CUBE_PROMETHEUS_LISTEN_ADDRESS}"

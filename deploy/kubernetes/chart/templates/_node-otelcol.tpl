@@ -460,6 +460,13 @@ already in .env is left to export directly. */}}
           - key: host.name
             value: "${env:CUBE_NODE_NAME}"
             action: upsert
+{{- if $tracesEnabled }}
+      resource/traces:
+        attributes:
+          - key: cubesandbox.cluster.id
+            value: {{ $obs.clusterId | default "cubesandbox" | quote }}
+            action: upsert
+{{- end }}
 {{- if and $logsEnabled (ne $logsEs "") }}
       transform/es_flat:
         error_mode: ignore
@@ -536,7 +543,7 @@ already in .env is left to export directly. */}}
 {{- if $tracesEnabled }}
         traces:
           receivers: [otlp]
-          processors: [memory_limiter, resource/common, batch]
+          processors: [memory_limiter, resource/common, resource/traces, batch]
           exporters: [otlp/traces, spanmetrics]
         metrics/spanmetrics:
           receivers: [spanmetrics]

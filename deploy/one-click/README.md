@@ -237,7 +237,12 @@ The installer writes `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4317`
 Cubelet. The Collector forwards spans to the bundled Tempo on the first node
 (`:4417`) and writes span metrics to Prometheus for the `cubesandbox-traces`
 Grafana dashboard. Set `CUBE_TRACES_OTLP_ENDPOINT` to send traces to an
-external OTLP/gRPC receiver instead. Set `CUBE_TRACES_ENABLED=0` and re-run
+external OTLP/gRPC receiver instead (and set `CUBE_GRAFANA_TEMPO_URL` if you
+want Grafana to provision a Tempo datasource and the `cubesandbox-traces`
+dashboard against an external Tempo query endpoint; otherwise neither is
+provisioned). Tempo's OTLP receiver binds `<CUBE_SANDBOX_NODE_IP>:4417` when
+private IPv4 (else `127.0.0.1:4417`; override with
+`CUBE_TEMPO_OTLP_LISTEN_ADDRESS`). Set `CUBE_TRACES_ENABLED=0` and re-run
 `install.sh` to turn tracing off.
 
 The installer persists the sampling settings in `.one-click.env`. On upgrade, omitting the keys preserves the installed values. To reset, explicitly clear both keys in `.env` and re-run `install.sh`. The default `parentbased_always_on` samples all new roots and respects upstream decisions, including unsampled parents.

@@ -7,6 +7,10 @@
 # Tempo over HTTP on the same host.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../common.sh
+source "${SCRIPT_DIR}/../common.sh"
+
 TEMPO_VERSION="${CUBE_TEMPO_VERSION:-2.10.10}"
 TEMPO_USER="cube-tempo"
 TEMPO_GROUP="cube-tempo"
@@ -19,10 +23,13 @@ UNIT_PATH="/etc/systemd/system/${UNIT_NAME}"
 # Grafana runs on the same host. The OTLP receiver uses 4417 so it does not
 # collide with the node Collector's 127.0.0.1:4317 on all-in-one hosts.
 HTTP_ADDRESS="127.0.0.1:3200"
-OTLP_ADDRESS="0.0.0.0:4417"
 
 log() { echo "[cube-tempo] $*" >&2; }
 die() { echo "[cube-tempo] ERROR: $*" >&2; exit 1; }
+
+otlp_listen_address() {
+  obs_tempo_otlp_listen_address
+}
 
 require_root() {
   [[ "$(id -u)" -eq 0 ]] || die "run as root"
@@ -43,6 +50,12 @@ retention_hours() {
 }
 
 require_config() {
+  local otlp_addr port
+  otlp_addr="$(otlp_listen_address)"
+  [[ "${otlp_addr}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+$ ]] || \
+    die "CUBE_TEMPO_OTLP_LISTEN_ADDRESS must be an IPv4 address and port (e.g. 127.0.0.1:4417)"
+  port="${otlp_addr##*:}"
+  [[ "${port}" -ge 1 && "${port}" -le 65535 ]] || die "Tempo OTLP port must be between 1 and 65535"
   retention_hours >/dev/null
   [[ "${STATE_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]] || \
     die "CUBE_TEMPO_DATA_DIR must be an absolute path containing only letters, digits, '.', '_', '-', and '/'"
@@ -112,7 +125,7 @@ distributor:
     otlp:
       protocols:
         grpc:
-          endpoint: ${OTLP_ADDRESS}
+          endpoint: $(otlp_listen_address)
 
 compactor:
   compaction:
@@ -183,7 +196,9 @@ install_service() {
   systemctl daemon-reload
   systemctl enable "${UNIT_NAME}"
   systemctl restart "${UNIT_NAME}"
-  log "WARNING: Tempo has no built-in authentication; restrict OTLP port ${OTLP_ADDRESS##*:} to trusted private networks"
+  local otlp_addr
+  otlp_addr="$(otlp_listen_address)"
+  log "WARNING: Tempo has no built-in authentication; restrict OTLP port ${otlp_addr##*:} to trusted private networks"
 
   log "waiting for Tempo to become ready at http://${HTTP_ADDRESS} ..."
   local ready="false"
@@ -195,7 +210,7 @@ install_service() {
     sleep 2
   done
   [[ "${ready}" == "true" ]] || die "Tempo failed to become ready; inspect journalctl -u ${UNIT_NAME}"
-  log "Tempo ${TEMPO_VERSION} is ready at http://${HTTP_ADDRESS} (OTLP/gRPC receiver: ${OTLP_ADDRESS})"
+  log "Tempo ${TEMPO_VERSION} is ready at http://${HTTP_ADDRESS} (OTLP/gRPC receiver: $(otlp_listen_address))"
 }
 
 render_config() {

@@ -602,7 +602,7 @@ processors:
     timeout: 2s
     send_batch_size: 1024
 EOF
-    if [[ -n "${metrics_otlp_endpoint}" ]]; then
+    if [[ -n "${metrics_otlp_endpoint}" || ( -n "${traces_endpoint}" && -n "${metrics_url}" ) ]]; then
       cat <<EOF
   resource/metrics:
     attributes:
@@ -913,7 +913,7 @@ EOF
         cat <<EOF
     metrics/spanmetrics:
       receivers: [spanmetrics]
-      processors: [${metrics_processors}]
+      processors: [memory_limiter, resource/metrics, batch]
       exporters: [${metrics_exporter_name}]
 EOF
       fi

@@ -2969,11 +2969,21 @@ done
 resolve_one_click_trace_env
 upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_ENDPOINT" "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}"
+if [[ "${CUBE_TRACES_MANAGED_ENDPOINT:-0}" == "1" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_TRACES_MANAGED_ENDPOINT" "1"
+else
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_TRACES_MANAGED_ENDPOINT"
+fi
 # An empty value here would override a CUBE_GUEST_TRACE set in a unit drop-in.
-if [[ "${CUBE_GUEST_TRACE}" == "1" ]]; then
-  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_GUEST_TRACE" "1"
+if [[ -n "${CUBE_GUEST_TRACE:-}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_GUEST_TRACE" "${CUBE_GUEST_TRACE}"
 else
   remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_GUEST_TRACE"
+fi
+if [[ "${CUBE_TRACES_MANAGED_GUEST:-0}" == "1" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_TRACES_MANAGED_GUEST" "1"
+else
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_TRACES_MANAGED_GUEST"
 fi
 
 chmod +x "${INSTALL_PREFIX}/Cubelet/bin/"*

@@ -333,6 +333,11 @@ grep -A4 'otlp/traces:' "$TMP_DIR/traces-on.yaml" | grep -Fq 'insecure: true'
 grep -Fq 'name: obs-cube-tempo' "$TMP_DIR/traces-on.yaml"
 grep -Fq 'url: "http://obs-cube-tempo:3200"' "$TMP_DIR/traces-on.yaml"
 grep -Fq 'cubesandbox-traces.json: |-' "$TMP_DIR/traces-on.yaml"
+# Tempo PVC must retain data on traces toggle-off / external switch.
+yaml_doc "$TMP_DIR/traces-on.yaml" 'name: obs-cube-tempo-data' | grep -Fq 'helm.sh/resource-policy: keep'
+# Node Collector traces pipeline must attach cubesandbox.cluster.id via resource/traces.
+awk '/^  config-node-otelcol.yaml: \|/{flag=1;next} flag && /^(  [^ ]|---)/{flag=0} flag{print}' "$TMP_DIR/traces-on.yaml" > "$TMP_DIR/traces-node-cm.yaml"
+awk '/resource\/traces:/,/batch:/' "$TMP_DIR/traces-node-cm.yaml" | grep -Fq 'cubesandbox.cluster.id'
 if grep -Fq 'CUBE_GUEST_TRACE' "$TMP_DIR/traces-on.yaml"; then
   echo "guest tracing must be a separate opt-in" >&2
   exit 1
@@ -345,6 +350,37 @@ grep -Fq 'name: CUBE_GUEST_TRACE' "$TMP_DIR/traces-guest.yaml"
   echo "a component env that sets an OTLP endpoint must keep its direct export" >&2
   exit 1
 }
+# External trace receiver with bundled backend must skip Tempo AND skip the
+# Tempo-dependent traces dashboard so Grafana never shows a broken datasource.
+render --set observability.traces.enabled=true \
+  --set observability.traces.otlpEndpoint=http://tempo.example:4317 > "$TMP_DIR/traces-ext-bundled-backend.yaml"
+if grep -Fq 'name: obs-cube-tempo' "$TMP_DIR/traces-ext-bundled-backend.yaml" ||
+   grep -Fq 'cubesandbox-traces.json: |-' "$TMP_DIR/traces-ext-bundled-backend.yaml"; then
+  echo "external trace receiver must not deploy Tempo or ship traces dashboard without a Tempo datasource" >&2
+  exit 1
+fi
+# Validation guards: bare endpoint, non-Go retention, guest without traces.
+if render --set observability.traces.enabled=true --set observability.traces.otlpEndpoint=10.0.0.5:4317 \
+  > "$TMP_DIR/traces-bad-ep.yaml" 2> "$TMP_DIR/traces-bad-ep.err"; then
+  echo "bare otlpEndpoint without http:// or https:// must fail" >&2
+  exit 1
+fi
+grep -Fq 'must start with http:// or https://' "$TMP_DIR/traces-bad-ep.err"
+if render --set observability.traces.enabled=true --set observability.backend.tempo.retention=15d \
+  > "$TMP_DIR/traces-bad-ret.yaml" 2> "$TMP_DIR/traces-bad-ret.err"; then
+  echo "day-suffixed tempo.retention must fail" >&2
+  exit 1
+fi
+grep -Fq 'must be a Go duration' "$TMP_DIR/traces-bad-ret.err"
+render --set observability.traces.enabled=true --set observability.backend.tempo.retention=1h30m \
+  > "$TMP_DIR/traces-compound-ret.yaml"
+grep -Fq 'block_retention: 1h30m' "$TMP_DIR/traces-compound-ret.yaml"
+if render --set observability.traces.enabled=false --set observability.traces.guest.enabled=true \
+  > "$TMP_DIR/traces-bad-guest.yaml" 2> "$TMP_DIR/traces-bad-guest.err"; then
+  echo "guest.enabled=true without traces.enabled=true must fail" >&2
+  exit 1
+fi
+grep -Fq 'requires observability.traces.enabled=true' "$TMP_DIR/traces-bad-guest.err"
 render --set observability.traces.enabled=true --set observability.backend.enabled=false \
   --set observability.metrics.otlpEndpoint=http://prom.example/api/v1/otlp \
   --set observability.logs.otlpEndpoint=http://loki.example/otlp \

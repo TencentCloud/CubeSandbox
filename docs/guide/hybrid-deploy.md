@@ -884,7 +884,7 @@ When deploying in an air-gapped environment (no public internet access) or when 
 | --- | --- | --- |
 | **Cube-owned control-plane images** (keeping `/cube-sandbox/<image>` path) | `global.imageRegistry` | **Host (and optional port) only**, e.g. `registry.internal.example.com` (no path or trailing `/`). Automatically rewrites the official registry host for `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-webui`, and `cubemastercli` |
 | **Cube-owned control-plane images** (custom project path) | `images.<component>.repository` (and `tag`) | If your private registry does not use `/cube-sandbox/`, override each component explicitly: `images.master`, `images.templateCenter`, `images.api`, `images.ops`, `images.proxy`, `images.webui`, `images.cubemastercli` |
-| **Non-Cube helper images** (**not** rewritten by `global.imageRegistry`; must override explicitly) | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` is used by the CoreDNS patch Job when `cubeProxy.configureClusterDNS: true`; `helmTest.*` are used by `helm test`. If you use the chart's built-in StatefulSets in a test setup instead of external DB/Redis, also override `mysql.image.repository` and `redis.image.repository`. Whenever `observability.enabled: true` is set (regardless of whether the built-in backend is enabled), you must override `observability.otelCollector.image`; when `observability.backend.enabled: true`, also override `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
+| **Non-Cube helper images** (**not** rewritten by `global.imageRegistry`; must override explicitly) | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` is used by the CoreDNS patch Job when `cubeProxy.configureClusterDNS: true`; `helmTest.*` are used by `helm test`. If you use the chart's built-in StatefulSets in a test setup instead of external DB/Redis, also override `mysql.image.repository` and `redis.image.repository`. Whenever `observability.enabled: true` is set (regardless of whether the built-in backend is enabled), you must override `observability.otelCollector.image`; when `observability.backend.enabled: true`, also override `observability.backend.{prometheus,loki,elasticsearch,tempo,grafana}.image` |
 | **Registry pull credentials** | `imagePullSecrets` | Top-level key (not under `global`). References the `docker-registry` Secret created in `cube-system`, e.g. `imagePullSecrets: [{ name: regcred }]` |
 | **Private / self-signed CA** (optional) | `trustedCACerts.enabled`<br/>`trustedCACerts.certs` or `existingConfigMap` | Enable when `cube-templatecenter` pulls OCI images from a private registry backed by an internal or self-signed CA |
 
@@ -938,6 +938,8 @@ helmTest:
 #       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.13.4"
 #     loki:
 #       image: "registry.internal.example.com/cube-sandbox/loki:3.7.9"
+#     tempo:
+#       image: "registry.internal.example.com/cube-sandbox/tempo:2.10.10"
 #     grafana:
 #       image: "registry.internal.example.com/cube-sandbox/grafana-oss:10.4.18"
 
@@ -1339,4 +1341,4 @@ kubectl delete namespace cube-system
 - [HTTPS & Domain Resolution](./https-and-domain.md) — production TLS certificates and wildcard DNS setup
 - [Authentication](./authentication.md) — protect CubeAPI with `AUTH_CALLBACK_URL`
 - [Sandbox Observability Deployment](./observability.md) — metric semantics, PromQL/LogQL queries, and retention tuning
-- [Distributed Tracing](./tracing.md) — enable `OTEL_EXPORTER_OTLP_ENDPOINT` end-to-end request tracing
+- [Distributed Tracing](./tracing.md) — enable `CUBE_TRACES_ENABLED=1` / `observability.traces.enabled=true` (or direct `OTEL_EXPORTER_OTLP_ENDPOINT`) end-to-end request tracing

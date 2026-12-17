@@ -142,10 +142,21 @@
 {{- end -}}
 {{- end -}}
 {{- $tracesEnabled := $outputs.tracesEnabled -}}
+{{- $tracesGuestEnabled := ($obs.traces.guest).enabled | default false -}}
 {{- $deployTempo := $outputs.deployTempo -}}
 {{- $tempoPort := int $outputs.tempoPort -}}
+{{- $tempoRetention := $obs.backend.tempo.retention | default "360h" -}}
+{{- if and $tracesGuestEnabled (not $tracesEnabled) -}}
+{{- fail "observability.traces.guest.enabled=true requires observability.traces.enabled=true" -}}
+{{- end -}}
 {{- if and $tracesEnabled (eq $outputs.tracesOtlp "") -}}
 {{- fail "observability.traces.enabled=true requires observability.traces.otlpEndpoint when the in-cluster backend is disabled" -}}
+{{- end -}}
+{{- if and (ne ($obs.traces.otlpEndpoint | default "") "") (not (or (hasPrefix "http://" $obs.traces.otlpEndpoint) (hasPrefix "https://" $obs.traces.otlpEndpoint))) -}}
+{{- fail (printf "observability.traces.otlpEndpoint must start with http:// or https:// (got %q)" $obs.traces.otlpEndpoint) -}}
+{{- end -}}
+{{- if and $deployTempo (not (regexMatch "^([0-9]+(ns|us|µs|ms|s|m|h))+$" $tempoRetention)) -}}
+{{- fail (printf "observability.backend.tempo.retention must be a Go duration such as 360h (got %q; Tempo does not accept day suffixes like 15d)" $tempoRetention) -}}
 {{- end -}}
 {{- $componentCollectorMetrics := or $componentMetricsEnabled $tracesEnabled -}}
 {{- $logsAuthSecret := $outputs.logsAuthSecret -}}
@@ -649,6 +660,8 @@ metadata:
   labels:
     {{- include "cube.labels" . | nindent 4 }}
     app.kubernetes.io/component: tempo
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   accessModes:
     {{- toYaml ($tempoPersistence.accessModes | default (list "ReadWriteOnce")) | nindent 4 }}
@@ -1294,6 +1307,10 @@ spec:
             initialDelaySeconds: 60
             periodSeconds: 20
             timeoutSeconds: 3
+          {{- with $obs.backend.tempo.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: config
               mountPath: /etc/tempo
@@ -1475,7 +1492,7 @@ data:
 {{ .Files.Get "files/cube-observability/grafana/dashboards/cubesandbox-logs-elasticsearch.json" | indent 4 }}
 {{- end }}
 {{- end }}
-{{- if $tracesEnabled }}
+{{- if $deployTempo }}
   cubesandbox-traces.json: |-
 {{ .Files.Get "files/cube-observability/grafana/dashboards/cubesandbox-traces.json" | indent 4 }}
 {{- end }}

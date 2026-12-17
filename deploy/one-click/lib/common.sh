@@ -463,6 +463,7 @@ ONE_CLICK_TOGGLE_KEYS=(
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
   OTEL_TRACES_SAMPLER
   OTEL_TRACES_SAMPLER_ARG
+  CUBE_GUEST_TRACE
   CUBE_API_ALLOW_GET_HOST_PORT
   CUBE_PROXY_OTEL_ENDPOINT
   CUBE_PROXY_OTEL_SERVICE_NAME
@@ -575,17 +576,44 @@ resolve_one_click_logs_backend_selection() {
   esac
 }
 
-# Component trace export address when tracing is on. Only this exact value is
-# treated as installer-managed; any other OTEL_EXPORTER_OTLP_* value is the
-# operator's direct export and is kept.
+# Component trace export address when tracing is on. Ownership is tracked via
+# CUBE_TRACES_MANAGED_ENDPOINT / CUBE_TRACES_MANAGED_GUEST so operator-owned
+# endpoints (including http://127.0.0.1:4317) and CUBE_GUEST_TRACE are never
+# overwritten or erased on install/upgrade.
 ONE_CLICK_TRACES_COLLECTOR_ENDPOINT="http://127.0.0.1:4317"
+
+one_click_toggle_explicit() {
+  local key="$1"
+  if [[ "$(declare -p ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT 2>/dev/null || true)" == "declare -A"* ]] &&
+     [[ -n "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[${key}]+x}" ]]; then
+    return 0
+  fi
+  if [[ "$(declare -p ONE_CLICK_TOGGLE_ENV_SNAPSHOT 2>/dev/null || true)" == "declare -A"* ]] &&
+     [[ -n "${ONE_CLICK_TOGGLE_ENV_SNAPSHOT[${key}]+x}" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+one_click_obs_snapshot_loaded() {
+  [[ "$(declare -p ONE_CLICK_OBS_DOTENV_PRESENT 2>/dev/null || true)" == "declare -A"* || \
+     "$(declare -p ONE_CLICK_OBS_ENV_SNAPSHOT 2>/dev/null || true)" == "declare -A"* ]]
+}
+
+one_click_obs_key_explicit() {
+  local key="$1"
+  if ! one_click_obs_snapshot_loaded; then
+    # Direct standalone call without snapshot: treat env values as explicit.
+    return 0
+  fi
+  one_click_observability_intent_declared "${key}"
+}
 
 # Map CUBE_TRACES_ENABLED / CUBE_TRACES_GUEST_ENABLED onto the variables the
 # components read: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and CUBE_GUEST_TRACE.
-# Tracing needs the local Collector, so it stays off without observability or
-# on a backend-only host.
 resolve_one_click_trace_env() {
   local enabled=0 guest=0
+  local explicit_endpoint=0 explicit_guest=0
   case "${CUBE_TRACES_ENABLED:-0}" in
     1|true) enabled=1 ;;
     0|false) ;;
@@ -596,19 +624,55 @@ resolve_one_click_trace_env() {
     0|false) ;;
     *) die "CUBE_TRACES_GUEST_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_GUEST_ENABLED}')" ;;
   esac
-  if [[ "${ONE_CLICK_ENABLE_OBSERVABILITY:-0}" != "1" ||
-        "${ONE_CLICK_OBSERVABILITY_ROLE:-auto}" == "backend" ]]; then
+  if [[ "${enabled}" == "1" && "${ONE_CLICK_ENABLE_OBSERVABILITY:-0}" != "1" ]]; then
+    if one_click_obs_key_explicit CUBE_TRACES_ENABLED; then
+      die "CUBE_TRACES_ENABLED=1 requires ONE_CLICK_ENABLE_OBSERVABILITY=1"
+    fi
+    warn "ONE_CLICK_ENABLE_OBSERVABILITY=0 disables previously persisted CUBE_TRACES_ENABLED=1"
     enabled=0
+    guest=0
   fi
-  if [[ "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" == "${ONE_CLICK_TRACES_COLLECTOR_ENDPOINT}" ]]; then
-    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=""
+  if [[ "${guest}" == "1" && "${enabled}" != "1" ]]; then
+    if one_click_obs_key_explicit CUBE_TRACES_GUEST_ENABLED; then
+      die "CUBE_TRACES_GUEST_ENABLED=1 requires CUBE_TRACES_ENABLED=1"
+    fi
+    warn "CUBE_TRACES_ENABLED=0 disables previously persisted CUBE_TRACES_GUEST_ENABLED=1"
+    guest=0
   fi
-  CUBE_GUEST_TRACE=""
+  if [[ "${ONE_CLICK_OBSERVABILITY_ROLE:-auto}" == "backend" ]]; then
+    enabled=0
+    guest=0
+  fi
+
+  if one_click_toggle_explicit OTEL_EXPORTER_OTLP_TRACES_ENDPOINT; then
+    explicit_endpoint=1
+    CUBE_TRACES_MANAGED_ENDPOINT=""
+  fi
+  if one_click_toggle_explicit CUBE_GUEST_TRACE; then
+    explicit_guest=1
+    CUBE_TRACES_MANAGED_GUEST=""
+  fi
+
+  if [[ "${CUBE_TRACES_MANAGED_ENDPOINT:-0}" == "1" && "${explicit_endpoint}" != "1" ]]; then
+    if [[ "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" == "${ONE_CLICK_TRACES_COLLECTOR_ENDPOINT}" ]]; then
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=""
+    fi
+    CUBE_TRACES_MANAGED_ENDPOINT=""
+  fi
+  if [[ "${CUBE_TRACES_MANAGED_GUEST:-0}" == "1" && "${explicit_guest}" != "1" ]]; then
+    CUBE_GUEST_TRACE=""
+    CUBE_TRACES_MANAGED_GUEST=""
+  fi
+
   if [[ "${enabled}" == "1" ]]; then
     if [[ -z "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ]]; then
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${ONE_CLICK_TRACES_COLLECTOR_ENDPOINT}"
+      CUBE_TRACES_MANAGED_ENDPOINT=1
     fi
-    [[ "${guest}" == "1" ]] && CUBE_GUEST_TRACE=1
+    if [[ "${guest}" == "1" && -z "${CUBE_GUEST_TRACE:-}" ]]; then
+      CUBE_GUEST_TRACE=1
+      CUBE_TRACES_MANAGED_GUEST=1
+    fi
   fi
   return 0
 }
@@ -650,6 +714,7 @@ ONE_CLICK_OBSERVABILITY_INTENT_KEYS=(
   CUBE_TRACES_ENABLED
   CUBE_TRACES_GUEST_ENABLED
   CUBE_TRACES_OTLP_ENDPOINT
+  CUBE_TEMPO_OTLP_LISTEN_ADDRESS
   CUBE_TEMPO_RETENTION_PERIOD
   CUBE_TEMPO_DATA_DIR
   CUBE_GRAFANA_TEMPO_URL
