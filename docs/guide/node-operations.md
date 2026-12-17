@@ -7,7 +7,7 @@ lang: en-US
 
 For day-to-day node management, use the `cubeopscli` CLI on the control node, or the WebUI node detail page (port 12088).
 
-This page covers the main compute-node operations in a CubeSandbox cluster: inspecting node compatibility, managing machine types and node labels, and adding, isolating, or deleting nodes.
+This page covers the main compute-node operations in a CubeSandbox cluster: inspecting node compatibility, managing machine types and node labels, and adding, isolating, handling failures for, or deleting nodes.
 
 > `cubeopscli` reaches the CubeOps service at `127.0.0.1:3010` by default. For split deployments such as the Terraform cluster edition, point it at the control-plane address with `--address` and `--port`.
 
@@ -99,7 +99,7 @@ Restore compatibility then works as follows:
 
 After binding, a node restores only onto nodes with the same machine type and `cpuid_hash`; unbound nodes are excluded even when CPU and kernel match. When enabling a type for a group that could already restore between its members, bind the whole group.
 
-Pausing a sandbox remembers the origin node's machine type, so cross-node resume continues matching peers in that type even after the origin node is unbound or removed. If the origin node is rebound to another machine type while online, the new type applies.
+Pausing a sandbox or creating a snapshot remembers the origin node's machine type, so it can still be restored onto other nodes in the same machine type even after the origin node is unbound or removed. If the origin node is rebound to another type while online, the new type applies.
 
 Warm JFS and Cubestor templates use the same grouping. A build selects one node per group and records its CPU, host kernel and machine type. A peer can use that package across kernel upgrades even after the builder is removed. The physical package ID keeps its `hf1` format. A redo checks the whole group for running sandboxes before removing the selected packages.
 
@@ -310,20 +310,21 @@ Evacuation **cold-boots** eligible sandboxes on healthy, schedulable peer nodes 
 
 ## Delete a node
 
-Deleting a node removes its registration, status, component-version metadata, and cached metrics from CubeOps. It does not stop processes, destroy sandboxes, remove disks, delete Kubernetes Node objects, or release shared Cubestor/JFS artifacts left by a down node.
+Deleting a node removes its control-plane records and node-local template/snapshot metadata (shared-storage templates remain available). It does not touch host processes, disks, or Kubernetes Node objects.
 
 ::: warning Isolate and empty the node first
-CubeOps only deletes a node that is isolated and has no sandboxes. Deletion does not isolate the node or destroy its workloads.
+Only isolated nodes with no remaining sandboxes can be deleted. A normal delete neither isolates the node nor destroys running sandboxes.
 :::
 
 ### Recommended sequence
 
-1. Isolate the node.
-2. Wait at least 60 seconds for in-flight scheduling to finish.
-3. Destroy every sandbox on the node.
-4. Stop or retire Cubelet so it cannot immediately register again.
-5. Delete the node record.
-6. Confirm that the node is absent from the list.
+1. Isolate the node: `cubeopscli node isolate <node_id>`.
+2. Wait at least 60 seconds for in-flight scheduling to finish, then destroy all sandboxes on the node (including paused sandboxes). You can run `cubeopscli node rm --dry-run <node_id>` to confirm no sandboxes or pending uploads remain.
+3. Stop and disable Cubelet on the host so it cannot register again on restart.
+4. Run `cubeopscli node rm <node_id>`, then verify with `cubeopscli node list` that the node is gone.
+
+> - **Kubernetes deployments**: Remove the compute label as described in [Retiring a compute node](./kubernetes/upgrade.md#retiring-a-compute-node); the Operator handles isolation, pre-checks, scale-down, and `node rm` automatically.
+> - **Online delete / failed node**: If the node is still online and already empty, you can run `node rm` before stopping Cubelet. If a node fails while hosting sandboxes, follow [Handle a down node](#handle-a-down-node) to mark it down and evacuate or destroy its sandboxes first, then run a normal `node rm` (`--force` is not required).
 
 ### Delete with cubeopscli
 
@@ -333,34 +334,39 @@ cubeopscli node rm <node_id>
 
 # `rm` is an alias for `delete`; multiple nodes are supported
 cubeopscli node delete <node_id_1> <node_id_2>
+
+# Read-only preflight: prints isolation state and every blocking count
+cubeopscli node rm --dry-run <node_id>
 ```
 
-Batch deletion attempts every node even if an earlier node fails, then returns an error listing the failures.
+Batch deletion attempts every node; a single failure does not stop the rest, and errors are summarized at the end.
 
-If the compute node is unreachable and CubeOps cannot verify its sandbox inventory, use forced deletion:
+- `--dry-run` prints isolation state, deletion readiness, and blocking counts without mutating state, exiting non-zero if any node cannot be deleted.
+- **Online node**: verifies live sandboxes on the host, control-plane records (sandboxes, paused snapshots, snapshot references, and uploading snapshots), and JuiceFS local staging blocks.
+- **Stopped, unreachable, or `mark-down` node**: skips host connectivity checks and verifies only the control-plane records above.
+
+In an emergency, forced deletion skips sandbox checks (isolation is still required) and clears residual control-plane sandbox records and volume references:
 
 ```bash
 cubeopscli node rm --force <node_id>
 ```
-
-`--force` bypasses only sandbox inventory verification. The node must still be isolated.
 
 ### Delete with the internal API
 
 ```bash
 curl -X DELETE "http://127.0.0.1:3010/internal/v1/nodes/<node_id>"
 
-# Bypass inventory verification when the node is unreachable
+# Emergency forced deletion
 curl -X DELETE "http://127.0.0.1:3010/internal/v1/nodes/<node_id>?force=true"
 ```
 
-Common failures are:
+Common failures:
 
 - `404 Not Found`: the node does not exist.
-- `409 Conflict`: the node is not isolated or still has sandboxes.
-- `502 Bad Gateway`: CubeMaster could not verify the sandbox inventory; restore connectivity or explicitly retry with force.
+- `409 Conflict`: the node is not isolated or still has remaining sandbox records (the error message includes the specific counts).
+- `502 Bad Gateway`: CubeMaster verification or cleanup failed. Retry `DELETE` after restoring connectivity if verification failed; if the error states the node was already removed and cleanup failed, retry the cleanup request shown in the error before restarting Cubelet.
 
-Deletion is not a permanent ban. If Cubelet is still running or starts again, it can register the same node ID as a new node record.
+Deletion is not a permanent ban. If Cubelet restarts on that host later, it can register again under the same node ID.
 
 ## Related documentation
 

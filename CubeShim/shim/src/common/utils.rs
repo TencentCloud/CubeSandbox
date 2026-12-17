@@ -461,7 +461,7 @@ impl Utils {
         disk_configs
     }
 
-    pub fn restore_pmems_config(pmems: &Vec<Pmem>) -> Vec<PmemConfig> {
+    pub fn restore_pmems_config(pmems: &[Pmem]) -> Vec<PmemConfig> {
         let mut pmem_configs = Vec::<PmemConfig>::new();
 
         for p in pmems {

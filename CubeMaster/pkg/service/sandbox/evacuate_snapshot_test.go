@@ -36,7 +36,7 @@ func candidate(mode snapshotmode.Mode, capture snapshotmode.Capture, backend str
 }
 
 // The qualification rules are the snapshot's own properties: a rootfs copied
-// while the guest kept writing may be torn on JFS, but S3 freezes the volume.
+// while the guest kept writing may be torn on a shared backend.
 func TestSnapshotUnusableReason(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -53,8 +53,6 @@ func TestSnapshotUnusableReason(t *testing.T) {
 		{"cubestor live", candidate(snapshotmode.Full, snapshotmode.CaptureLive, "cubestor"), "cubestor", "rootfs_capture_live"},
 		{"cubestor unknown", candidate(snapshotmode.Full, "", "cubestor"), "cubestor", "rootfs_capture_unknown"},
 		{"fs-only cubestor", candidate(snapshotmode.FsOnly, "", "cubestor"), "cubestor", ""},
-		{"s3 live", candidate(snapshotmode.Full, snapshotmode.CaptureLive, "s3"), "s3", ""},
-		{"s3 unknown", candidate(snapshotmode.Full, "", "s3"), "s3", ""},
 		{"fs-only jfs", candidate(snapshotmode.FsOnly, "", "jfs"), "jfs", ""},
 		{"not ready", func() snapshotsource.Snapshot {
 			s := candidate(snapshotmode.FsOnly, "", "jfs")
@@ -72,11 +70,6 @@ func TestSnapshotUnusableReason(t *testing.T) {
 			return s
 		}(), "jfs", "container_count_0"},
 		{"xfs", candidate(snapshotmode.FsOnly, "", "xfs"), "xfs", "backend_not_shared"},
-		{"s3 without uuids", func() snapshotsource.Snapshot {
-			s := candidate(snapshotmode.Full, snapshotmode.CaptureVMPaused, "s3")
-			s.ExportUUIDs = ""
-			return s
-		}(), "s3", "export_uuids_missing"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -102,17 +95,6 @@ func TestApplyEvacuationSnapshot(t *testing.T) {
 		require.Equal(t, "full", req.SnapshotMode)
 		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
 		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
-		require.NotContains(t, req.Annotations, constants.CubeAnnotationSnapshotCrossNode)
-		require.NotContains(t, req.Annotations, constants.CubeAnnotationSnapshotRemoteUUIDs)
-	})
-
-	t.Run("s3 full", func(t *testing.T) {
-		req := &types.CreateCubeSandboxReq{Annotations: map[string]string{}}
-		snap := candidate(snapshotmode.Full, snapshotmode.CaptureLive, "s3")
-		applyEvacuationSnapshot(req, snap)
-		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
-		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotCrossNode])
-		require.Equal(t, snap.ExportUUIDs, req.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs])
 	})
 
 	t.Run("fs-only", func(t *testing.T) {
@@ -142,9 +124,7 @@ func TestBuildEvacuationRequestWithSnapshot(t *testing.T) {
 		Annotations: map[string]string{
 			constants.CubeAnnotationAppSnapshotTemplateID:     "tpl-original",
 			constants.CubeAnnotationRuntimeSnapshotID:         "stale",
-			constants.CubeAnnotationSnapshotRemoteUUIDs:       "stale-uuids",
 			constants.CubeAnnotationRestoreRootfsOnly:         "true",
-			constants.CubeAnnotationSnapshotCrossNode:         "true",
 			constants.CubeAnnotationRuntimeSnapshotAttachedAt: "2026-05-01T00:00:00Z",
 		},
 	}
@@ -155,9 +135,6 @@ func TestBuildEvacuationRequestWithSnapshot(t *testing.T) {
 	require.Equal(t, snap.SnapshotID, req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 	require.Equal(t, "full", req.SnapshotMode)
 	require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
-	// JFS artifacts need no import, so the S3-only markers stay absent.
-	require.NotContains(t, req.Annotations, constants.CubeAnnotationSnapshotCrossNode)
-	require.NotContains(t, req.Annotations, constants.CubeAnnotationSnapshotRemoteUUIDs)
 	require.NotContains(t, req.Annotations, constants.CubeAnnotationRuntimeSnapshotAttachedAt)
 }
 
@@ -239,18 +216,18 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
 	})
 
-	t.Run("s3 template keeps locality", func(t *testing.T) {
+	t.Run("template fallback allows non-local", func(t *testing.T) {
 		orig := &types.CreateCubeSandboxReq{
 			RestartPolicy: "OnFailure",
-			Backend:       "s3",
+			Backend:       "xfs",
 			Annotations: map[string]string{
-				constants.CubeAnnotationAppSnapshotTemplateID: "tpl-s3",
+				constants.CubeAnnotationAppSnapshotTemplateID: "tpl-xfs",
 			},
 		}
 		req, err := buildEvacuationRequest(orig, "sb", 1, nil)
 		require.NoError(t, err)
 		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
-		require.NotContains(t, req.Annotations, constants.CubeAnnotationSnapshotAllowNonLocal)
+		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
 	})
 
 	t.Run("plain image sandbox does not set rootfs_only", func(t *testing.T) {

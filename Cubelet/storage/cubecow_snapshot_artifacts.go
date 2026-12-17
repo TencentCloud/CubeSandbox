@@ -63,20 +63,12 @@ func IsCowBackend() bool {
 
 // ActiveCowStore returns the default (XFS) CoW Store, or nil when storage is
 // not initialized / not using a CoW backend. Prefer [StoreFor] when the request
-// carries an explicit backend type (xfs｜s3).
+// carries an explicit backend type.
 func ActiveCowStore() cow.Store {
 	if localStorage == nil {
 		return nil
 	}
 	return localStorage.cowManager
-}
-
-// ActiveS3CowStore returns the S3 CoW Store, or nil when unset.
-func ActiveS3CowStore() cow.Store {
-	if localStorage == nil {
-		return nil
-	}
-	return localStorage.s3CowManager
 }
 
 // Compatibility aliases — prefer GetSandboxRootfs / CommitRootfs / CreateMemoryVolume /
@@ -109,54 +101,7 @@ func DefaultTemplateObjectRefs(templateID string) []CowObjectRef {
 		{Name: cowTemplateMemoryName(templateID), Kind: cowKindVolume, Role: "memory"},
 		{Name: cowTemplateMemoryName(templateID) + "-snap", Kind: cowKindSnapshot, Role: "memory"},
 		{Name: cowTemplateBuildRootfsName(templateID), Kind: cowKindVolume, Role: "build_rootfs"},
-		{Name: S3MetadataVolumeName(templateID), Kind: cowKindVolume, Role: "metadata"},
-		{Name: S3MetadataSnapshotName(templateID), Kind: cowKindSnapshot, Role: "metadata"},
 	}
-}
-
-// AppendS3SealedPackageCleanupRefs adds the sealed package names that
-// Finalize leaves behind (memory-snap, metadata work／snap). Catalog entries
-// often list only the live MemoryVol and miss the -snap after umount.
-func AppendS3SealedPackageCleanupRefs(templateID string, refs []CowObjectRef) []CowObjectRef {
-	templateID = strings.TrimSpace(templateID)
-	if templateID == "" {
-		return refs
-	}
-	seen := make(map[string]struct{}, len(refs)+4)
-	out := make([]CowObjectRef, 0, len(refs)+4)
-	for _, ref := range refs {
-		name := strings.TrimSpace(ref.Name)
-		if name == "" {
-			continue
-		}
-		if _, ok := seen[name]; ok {
-			continue
-		}
-		seen[name] = struct{}{}
-		out = append(out, ref)
-	}
-	for _, extra := range []CowObjectRef{
-		{Name: cowTemplateMemoryName(templateID) + "-snap", Kind: cowKindSnapshot, Role: "memory"},
-		{Name: cowTemplateMemoryName(templateID), Kind: cowKindVolume, Role: "memory"},
-		{Name: S3MetadataVolumeName(templateID), Kind: cowKindVolume, Role: "metadata"},
-		{Name: S3MetadataSnapshotName(templateID), Kind: cowKindSnapshot, Role: "metadata"},
-	} {
-		if _, ok := seen[extra.Name]; ok {
-			continue
-		}
-		seen[extra.Name] = struct{}{}
-		out = append(out, extra)
-	}
-	return out
-}
-
-// DiscardS3SealedPackage removes sealed and work objects created for an S3
-// package when finalization fails. Non-S3 backends are a no-op.
-func DiscardS3SealedPackage(ctx context.Context, backend, snapshotID string) error {
-	if !isS3CatalogBackend(backend) {
-		return nil
-	}
-	return CleanupObjectsFor(ctx, backend, AppendS3SealedPackageCleanupRefs(snapshotID, nil))
 }
 
 // TemplateBuildRootfsName returns the deterministic cubecow volume name used

@@ -25,6 +25,7 @@
 //! read a page at a time; the allocation bitmap is the free-space index.
 
 use crate::core::{Error, Result};
+use crate::io_util::DIRECT_IO_ALIGN;
 
 pub const CUBESTOR_MAGIC: &[u8; 8] = b"CUBESTOR";
 pub const CUBESTOR_MIN_VERSION: u32 = 1;
@@ -52,9 +53,13 @@ pub const CUBESTOR_KNOWN_COMPAT_FEATURES: u64 = 0;
 pub const CUBESTOR_KNOWN_INCOMPAT_FEATURES: u64 = 0;
 /// Local header. Unknown bits may be ignored. No local compatible feature is defined yet.
 pub const CUBESTOR_KNOWN_LOCAL_COMPAT_FEATURES: u64 = 0;
+/// Local incompatible feature: local physical block numbers and `alloc_bitmap`
+/// are decoupled from the shared layer. `sync` maps logical pages back to
+/// shared block indices.
+pub const CUBESTOR_L_INCOMPAT_BLOCK_REMAP: u64 = 0x1;
 /// Local header. Unknown bits refuse the open. v1 always demand-loads the
 /// allocation bitmap, so that behavior is not a feature bit.
-pub const CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES: u64 = 0;
+pub const CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES: u64 = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
 
 pub const CUBESTOR_ABSENT: u32 = 0x0000_0000;
 pub const CUBESTOR_ZERO: u32 = 0xffff_ffff;
@@ -130,6 +135,9 @@ pub const CUBESTOR_OFF_CHUNK_META_BYTES: usize = 108;
 pub const CUBESTOR_OFF_LOCAL_HEADER_OFFSET: usize = 116;
 /// Kept as a source compatibility alias for callers that use the old name.
 pub const CUBESTOR_OFF_LOCAL_HEADER_BEGIN: usize = CUBESTOR_OFF_LOCAL_HEADER_OFFSET;
+/// Volume template, copied into a new local header, never consulted by the I/O path.
+pub const CUBESTOR_OFF_CACHE_POLICY: usize = CUBESTOR_OFF_LOCAL_HEADER_OFFSET + 8;
+pub const CUBESTOR_OFF_WRITEBEHIND_THRESHOLD: usize = CUBESTOR_OFF_CACHE_POLICY + 4;
 /// Local header page. Byte order and image identity come from the global header.
 /// A page of all zeros means this image has no local header yet.
 pub const CUBESTOR_LOCAL_OFF_VERSION: usize = 0;
@@ -152,7 +160,122 @@ pub const CUBESTOR_LOCAL_OFF_META_WRITE_TIME: usize = CUBESTOR_LOCAL_OFF_DEV_WRI
 pub const CUBESTOR_LOCAL_OFF_COPYUP_TIME: usize = CUBESTOR_LOCAL_OFF_META_WRITE_TIME + 8;
 /// Local header. Unix seconds when this local file was cloned. `0` means it was not cloned.
 pub const CUBESTOR_LOCAL_OFF_CLONE_TIME: usize = CUBESTOR_LOCAL_OFF_COPYUP_TIME + 8;
+pub const CUBESTOR_LOCAL_OFF_CACHE_POLICY: usize = CUBESTOR_LOCAL_OFF_CLONE_TIME + 8;
+pub const CUBESTOR_LOCAL_OFF_WRITEBEHIND_THRESHOLD: usize = CUBESTOR_LOCAL_OFF_CACHE_POLICY + 4;
 pub const CUBESTOR_ENDIAN_MARK: u32 = 0x0102_0304;
+
+/// Resolved policy for local data writes. Zero is reserved for inheritance
+/// on disk and is never an I/O mode. Reads and metadata remain buffered.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalCachePolicy {
+    #[default]
+    WriteBack = 1,
+    WriteBehind = 2,
+    WriteAround = 3,
+}
+
+impl LocalCachePolicy {
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            1 => Some(Self::WriteBack),
+            2 => Some(Self::WriteBehind),
+            3 => Some(Self::WriteAround),
+            _ => None,
+        }
+    }
+
+    pub fn parse(value: &str) -> std::result::Result<Self, String> {
+        match value {
+            "writeback" => Ok(Self::WriteBack),
+            "writebehind" => Ok(Self::WriteBehind),
+            "writearound" => Ok(Self::WriteAround),
+            _ => Err(format!("invalid local-cache-policy '{value}': expected writeback, writebehind, or writearound")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WriteBack => "writeback",
+            Self::WriteBehind => "writebehind",
+            Self::WriteAround => "writearound",
+        }
+    }
+
+    pub(super) fn validate_block_size(self, block_size: u32) -> Result<()> {
+        if self == Self::WriteAround
+            && (block_size < DIRECT_IO_ALIGN as u32
+                || !block_size.is_multiple_of(DIRECT_IO_ALIGN as u32))
+        {
+            return Err(Error::einval(format!(
+                "local-cache-policy=writearound requires a 4 KiB-aligned block_size >= {DIRECT_IO_ALIGN} (got {block_size})"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Omitted fields take the volume template. Explicit zero selects the daemon,
+/// even if the template has a nonzero value.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct LocalCacheOptions {
+    pub policy: Option<u32>,
+    pub writebehind_threshold: Option<u32>,
+}
+
+impl LocalCacheOptions {
+    /// Validate the policy that will be stored, not the daemon's current default.
+    pub fn validate_block_size(self, block_size: u32, stored_policy: u32) -> Result<()> {
+        if let Some(policy) = LocalCachePolicy::from_code(self.policy.unwrap_or(stored_policy)) {
+            policy.validate_block_size(block_size)?;
+        }
+        Ok(())
+    }
+
+    pub fn resolve(self, info: &CubestorInfo) -> CacheTemplate {
+        CacheTemplate {
+            policy: self.policy.unwrap_or(info.global_cache_policy),
+            threshold: self
+                .writebehind_threshold
+                .unwrap_or(info.global_cache_writebehind_threshold),
+        }
+    }
+}
+
+/// Raw preferences, including unknown values. They only become an I/O policy
+/// when the daemon opens the local image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CacheTemplate {
+    pub policy: u32,
+    pub threshold: u32,
+}
+
+impl CacheTemplate {
+    /// Create, import and clone start a new volume with matching headers.
+    pub fn initialize_volume(self, info: &mut CubestorInfo) {
+        info.global_cache_policy = self.policy;
+        info.global_cache_writebehind_threshold = self.threshold;
+        self.initialize_local(info);
+    }
+
+    /// Prepare may override either field without changing the volume template.
+    pub fn initialize_local(self, info: &mut CubestorInfo) {
+        info.local_cache_policy = self.policy;
+        info.local_cache_writebehind_threshold = self.threshold;
+    }
+
+    pub fn bytes(self) -> [u8; 8] {
+        let mut bytes = [0; 8];
+        store_u32(&mut bytes, self.policy);
+        store_u32(&mut bytes[4..], self.threshold);
+        bytes
+    }
+
+    pub fn patch_global(self, raw: &mut [u8; CUBESTOR_HEADER_SIZE]) {
+        raw[CUBESTOR_OFF_CACHE_POLICY..CUBESTOR_OFF_WRITEBEHIND_THRESHOLD + 4]
+            .copy_from_slice(&self.bytes());
+    }
+}
 
 /// Image metadata. `cubestorcli info` prints every stored field through
 /// [`stored_info_lines`]. A new on-disk field belongs in the store/load path
@@ -218,6 +341,13 @@ pub struct CubestorInfo {
     pub last_copyup_time: u64,
     /// Local header. Unix seconds when clone created this local file. `0` means not cloned.
     pub local_clone_time: u64,
+    /// Global header: defaults for new local layers and child volumes.
+    pub global_cache_policy: u32,
+    pub global_cache_writebehind_threshold: u32,
+    /// Raw local preferences: preserve unrecognized values across metadata
+    /// updates. Zero inherits the corresponding daemon setting independently.
+    pub local_cache_policy: u32,
+    pub local_cache_writebehind_threshold: u32,
     /// `CUBESTOR_SYNC_UNSYNCED` or `CUBESTOR_SYNC_SYNCED`. Local header only.
     pub sync_state: u32,
     /// Set when a local header page was present and decoded.
@@ -265,6 +395,10 @@ impl Default for CubestorInfo {
             last_meta_write_time: 0,
             last_copyup_time: 0,
             local_clone_time: 0,
+            global_cache_policy: 0,
+            global_cache_writebehind_threshold: 0,
+            local_cache_policy: 0,
+            local_cache_writebehind_threshold: 0,
             sync_state: CUBESTOR_SYNC_UNSYNCED,
             local_header_present: false,
             alloc_loaded_pages: 0,
@@ -274,6 +408,10 @@ impl Default for CubestorInfo {
 }
 
 impl CubestorInfo {
+    pub fn cache_template(&self) -> CacheTemplate {
+        LocalCacheOptions::default().resolve(self)
+    }
+
     pub fn new_empty(virtual_size: u64, uuid_s: &str, base_uuid_s: &str) -> Result<Self> {
         Self::with_block_size(virtual_size, uuid_s, base_uuid_s, CUBESTOR_BLOCK_SIZE)
     }
@@ -359,6 +497,10 @@ impl CubestorInfo {
             last_meta_write_time: 0,
             last_copyup_time: 0,
             local_clone_time: 0,
+            global_cache_policy: 0,
+            global_cache_writebehind_threshold: 0,
+            local_cache_policy: 0,
+            local_cache_writebehind_threshold: 0,
             sync_state: CUBESTOR_SYNC_UNSYNCED,
             local_header_present: false,
             alloc_loaded_pages: 0,
@@ -372,6 +514,11 @@ impl CubestorInfo {
     #[inline]
     pub fn data_verify(&self) -> bool {
         (self.global_flags & CUBESTOR_G_F_DATA_VERIFY) != 0
+    }
+
+    #[inline]
+    pub fn block_remap(&self) -> bool {
+        (self.local_incompat_features & CUBESTOR_L_INCOMPAT_BLOCK_REMAP) != 0
     }
 
     /// Return the header state after a grow-only resize. Existing chunk
@@ -911,6 +1058,49 @@ pub fn alloc_clear(bitmap: &mut [u8], blk: u32) {
     }
 }
 
+/// First clear bit in `[start, end)`, as a 0-based index. Bitmap bit 0 is the
+/// low bit of byte 0 on every endian, so words are decoded little-endian.
+pub fn first_free_bit(bitmap: &[u8], start: u32, end: u32) -> Option<u32> {
+    let mut bit = start;
+    while bit < end {
+        if bit % 64 == 0 {
+            let next = bit.saturating_add(64);
+            if next <= end {
+                let byte = (bit as usize) / 8;
+                if byte + 8 <= bitmap.len() {
+                    let word = u64::from_le_bytes(bitmap[byte..byte + 8].try_into().unwrap());
+                    if word != u64::MAX {
+                        return Some(bit + (!word).trailing_zeros());
+                    }
+                    bit = next;
+                    continue;
+                }
+            }
+        }
+        if bit % 8 == 0 {
+            let next = bit.saturating_add(8);
+            if next <= end {
+                let byte = (bit as usize) / 8;
+                if byte < bitmap.len() {
+                    let value = bitmap[byte];
+                    if value == 0xff {
+                        bit = next;
+                        continue;
+                    }
+                    return Some(bit + (!value).trailing_zeros());
+                }
+            }
+        }
+        let byte = (bit as usize) / 8;
+        let free = byte >= bitmap.len() || (bitmap[byte] & (1u8 << (bit % 8))) == 0;
+        if free {
+            return Some(bit);
+        }
+        bit += 1;
+    }
+    None
+}
+
 /// Whether device writes should use the shared file.
 /// `low == 0` keeps the caller off this function. `high == 0` exits once
 /// available bytes are above `low`. A positive `high` must be greater than `low`
@@ -1045,6 +1235,8 @@ pub const STORED_INFO_KEYS: &[&str] = &[
     "compat_features",
     "incompat_features",
     "last_sync_time",
+    "global_cache_policy",
+    "global_cache_writebehind_threshold",
     "local_header",
     "flags",
     "local_flags",
@@ -1062,6 +1254,8 @@ pub const STORED_INFO_KEYS: &[&str] = &[
     "last_meta_write_time",
     "last_copyup_time",
     "local_clone_time",
+    "local_cache_policy",
+    "local_cache_writebehind_threshold",
 ];
 
 /// Shared images leave the local-header page as a hole. Any non-zero byte means
@@ -1108,6 +1302,16 @@ fn format_uuid(id: &[u8; CUBESTOR_ID_HASH_LEN]) -> String {
     out
 }
 
+/// Display a stored policy without resolving inheritance or unknown values.
+pub fn cache_policy_name(code: u32) -> String {
+    match code {
+        0 => "inherit".to_string(),
+        code => LocalCachePolicy::from_code(code)
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| format!("unknown({code})")),
+    }
+}
+
 /// One image's stored metadata, in [`STORED_INFO_KEYS`] order.
 pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
     let global_names: &[(&str, u64)] = &[
@@ -1120,8 +1324,10 @@ pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
         ("delta", CUBESTOR_L_F_DELTA),
         ("fallback", CUBESTOR_L_F_FALLBACK),
     ];
+    let local_incompat_names: &[(&str, u64)] = &[("block-remap", CUBESTOR_L_INCOMPAT_BLOCK_REMAP)];
     let global_flags = named_flags(info.global_flags, global_names);
     let local_flags = named_flags(info.local_flags, local_names);
+    let local_incompat_features = named_flags(info.local_incompat_features, local_incompat_names);
     // Global and local flags reuse the same bit numbers, so they cannot be ORed.
     let flags = [global_flags.as_str(), local_flags.as_str()]
         .into_iter()
@@ -1152,6 +1358,14 @@ pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
         ("compat_features", info.compat_features.to_string()),
         ("incompat_features", info.incompat_features.to_string()),
         ("last_sync_time", format_unix_time(info.last_sync_time)),
+        (
+            "global_cache_policy",
+            cache_policy_name(info.global_cache_policy),
+        ),
+        (
+            "global_cache_writebehind_threshold",
+            info.global_cache_writebehind_threshold.to_string(),
+        ),
         (
             "local_header",
             if info.local_header_present {
@@ -1184,10 +1398,7 @@ pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
             "local_compat_features",
             info.local_compat_features.to_string(),
         ),
-        (
-            "local_incompat_features",
-            info.local_incompat_features.to_string(),
-        ),
+        ("local_incompat_features", local_incompat_features),
         (
             "last_dev_write_time",
             format_unix_time(info.last_dev_write_time),
@@ -1198,6 +1409,14 @@ pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
         ),
         ("last_copyup_time", format_unix_time(info.last_copyup_time)),
         ("local_clone_time", format_unix_time(info.local_clone_time)),
+        (
+            "local_cache_policy",
+            cache_policy_name(info.local_cache_policy),
+        ),
+        (
+            "local_cache_writebehind_threshold",
+            info.local_cache_writebehind_threshold.to_string(),
+        ),
     ];
     debug_assert_eq!(
         lines.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
@@ -1312,6 +1531,7 @@ pub fn header_store(raw: &mut [u8; CUBESTOR_HEADER_SIZE], info: &CubestorInfo) {
         &mut raw[CUBESTOR_OFF_LOCAL_HEADER_OFFSET..],
         info.local_header_begin,
     );
+    info.cache_template().patch_global(raw);
 }
 
 /// Change one global flag bit and leave every other bit in that word alone.
@@ -1333,6 +1553,17 @@ pub fn patch_u32(raw: &mut [u8], off: usize, value: u32) {
 /// Write one host-endian 64-bit field without touching the rest of the page.
 pub fn patch_u64(raw: &mut [u8], off: usize, value: u64) {
     store_u64(&mut raw[off..], value);
+}
+
+fn store_cache_preferences(raw: &mut [u8; CUBESTOR_HEADER_SIZE], info: &CubestorInfo) {
+    store_u32(
+        &mut raw[CUBESTOR_LOCAL_OFF_CACHE_POLICY..],
+        info.local_cache_policy,
+    );
+    store_u32(
+        &mut raw[CUBESTOR_LOCAL_OFF_WRITEBEHIND_THRESHOLD..],
+        info.local_cache_writebehind_threshold,
+    );
 }
 
 pub fn local_header_store(raw: &mut [u8; CUBESTOR_HEADER_SIZE], info: &CubestorInfo) {
@@ -1376,6 +1607,7 @@ pub fn local_header_store(raw: &mut [u8; CUBESTOR_HEADER_SIZE], info: &CubestorI
         &mut raw[CUBESTOR_LOCAL_OFF_CLONE_TIME..],
         info.local_clone_time,
     );
+    store_cache_preferences(raw, info);
     raw[CUBESTOR_LOCAL_OFF_NAME..CUBESTOR_LOCAL_OFF_NAME + CUBESTOR_UUID_SIZE]
         .copy_from_slice(&info.name);
     raw[CUBESTOR_LOCAL_OFF_BASE_NAME..CUBESTOR_LOCAL_OFF_BASE_NAME + CUBESTOR_UUID_SIZE]
@@ -1438,6 +1670,7 @@ pub fn local_header_update(raw: &mut [u8; CUBESTOR_HEADER_SIZE], info: &Cubestor
         &mut raw[CUBESTOR_LOCAL_OFF_CLONE_TIME..],
         info.local_clone_time,
     );
+    store_cache_preferences(raw, info);
     raw[CUBESTOR_LOCAL_OFF_NAME..CUBESTOR_LOCAL_OFF_NAME + CUBESTOR_UUID_SIZE]
         .copy_from_slice(&info.name);
     raw[CUBESTOR_LOCAL_OFF_BASE_NAME..CUBESTOR_LOCAL_OFF_BASE_NAME + CUBESTOR_UUID_SIZE]
@@ -1607,6 +1840,10 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
         last_meta_write_time: 0,
         last_copyup_time: 0,
         local_clone_time: 0,
+        global_cache_policy: load_u32(&raw[CUBESTOR_OFF_CACHE_POLICY..]),
+        global_cache_writebehind_threshold: load_u32(&raw[CUBESTOR_OFF_WRITEBEHIND_THRESHOLD..]),
+        local_cache_policy: 0,
+        local_cache_writebehind_threshold: 0,
         sync_state: CUBESTOR_SYNC_UNSYNCED,
         local_header_present: false,
         alloc_loaded_pages: 0,
@@ -1614,7 +1851,10 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
     })
 }
 
-pub fn apply_local_header(info: &mut CubestorInfo, raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<()> {
+pub(crate) fn validate_local_header_layout(
+    info: &CubestorInfo,
+    raw: &[u8; CUBESTOR_HEADER_SIZE],
+) -> Result<()> {
     if !local_header_written(raw) {
         return Err(Error::einval("not a cubestor local header"));
     }
@@ -1636,6 +1876,18 @@ pub fn apply_local_header(info: &mut CubestorInfo, raw: &[u8; CUBESTOR_HEADER_SI
     if version < CUBESTOR_MIN_VERSION {
         return Err(Error::einval("unsupported cubestor local header version"));
     }
+    Ok(())
+}
+
+/// Preserve raw preferences, including codes unknown to this binary.
+pub(crate) fn load_cache_preferences(info: &mut CubestorInfo, raw: &[u8; CUBESTOR_HEADER_SIZE]) {
+    info.local_cache_policy = load_u32(&raw[CUBESTOR_LOCAL_OFF_CACHE_POLICY..]);
+    info.local_cache_writebehind_threshold =
+        load_u32(&raw[CUBESTOR_LOCAL_OFF_WRITEBEHIND_THRESHOLD..]);
+}
+
+pub fn apply_local_header(info: &mut CubestorInfo, raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<()> {
+    validate_local_header_layout(info, raw)?;
     let local_compat = load_u64(&raw[CUBESTOR_LOCAL_OFF_COMPAT..]);
     let local_incompat = load_u64(&raw[CUBESTOR_LOCAL_OFF_INCOMPAT..]);
     if local_incompat & !CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES != 0 {
@@ -1682,13 +1934,14 @@ pub fn apply_local_header(info: &mut CubestorInfo, raw: &[u8; CUBESTOR_HEADER_SI
     info.last_meta_write_time = load_u64(&raw[CUBESTOR_LOCAL_OFF_META_WRITE_TIME..]);
     info.last_copyup_time = load_u64(&raw[CUBESTOR_LOCAL_OFF_COPYUP_TIME..]);
     info.local_clone_time = load_u64(&raw[CUBESTOR_LOCAL_OFF_CLONE_TIME..]);
+    load_cache_preferences(info, raw);
     info.alloc_loaded_pages = alloc_loaded_pages;
     info.sync_state = sync_state;
     info.local_header_present = true;
     Ok(())
 }
 
-/// Decode a global header and, when the local header page is present, merge it.
+/// Decode both header pages. Only a complete zero page denotes a shared image.
 pub fn load_image_bytes(file: &[u8]) -> Result<CubestorInfo> {
     if file.len() < CUBESTOR_HEADER_SIZE {
         return Err(Error::einval(
@@ -1698,13 +1951,13 @@ pub fn load_image_bytes(file: &[u8]) -> Result<CubestorInfo> {
     let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
     raw.copy_from_slice(&file[..CUBESTOR_HEADER_SIZE]);
     let mut info = header_load(&raw)?;
-    let off = info.local_header_begin as usize;
-    if file.len() >= off + CUBESTOR_HEADER_SIZE {
-        let mut local = [0u8; CUBESTOR_HEADER_SIZE];
-        local.copy_from_slice(&file[off..off + CUBESTOR_HEADER_SIZE]);
-        if local_header_written(&local) {
-            apply_local_header(&mut info, &local)?;
-        }
+    let local = usize::try_from(info.local_header_begin)
+        .ok()
+        .and_then(|off| file.get(off..))
+        .and_then(|tail| tail.first_chunk::<CUBESTOR_HEADER_SIZE>())
+        .ok_or_else(|| Error::eio("read local header: short image"))?;
+    if local_header_written(local) {
+        apply_local_header(&mut info, local)?;
     }
     Ok(info)
 }
@@ -2060,7 +2313,23 @@ mod tests {
         assert_eq!(loaded.compat_features, 0);
         assert_eq!(loaded.local_compat_features, 1u64 << 41);
 
-        store_u64(&mut local[CUBESTOR_LOCAL_OFF_INCOMPAT..], 1);
+        store_u64(
+            &mut local[CUBESTOR_LOCAL_OFF_INCOMPAT..],
+            CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+        );
+        assert!(apply_local_header(&mut loaded, &local).is_ok());
+        assert!(loaded.block_remap());
+        assert_eq!(
+            loaded.local_incompat_features,
+            CUBESTOR_L_INCOMPAT_BLOCK_REMAP
+        );
+        let mut updated = [0u8; CUBESTOR_HEADER_SIZE];
+        loaded.store_local(&mut updated);
+        let mut reloaded = header_load(&raw).unwrap();
+        apply_local_header(&mut reloaded, &updated).unwrap();
+        assert!(reloaded.block_remap());
+
+        store_u64(&mut local[CUBESTOR_LOCAL_OFF_INCOMPAT..], 1u64 << 42);
         assert!(apply_local_header(&mut loaded, &local).is_err());
         assert_eq!(loaded.incompat_features, 0);
     }
@@ -2247,6 +2516,90 @@ mod tests {
     }
 
     #[test]
+    fn writearound_requires_whole_direct_io_blocks() {
+        let cache = LocalCacheOptions {
+            policy: Some(LocalCachePolicy::WriteAround as u32),
+            ..Default::default()
+        };
+        for block_size in [0, 512, 2048, 6144] {
+            assert_eq!(
+                cache.validate_block_size(block_size, 0).unwrap_err().errno,
+                libc::EINVAL
+            );
+        }
+        for block_size in [4096, 8192] {
+            cache.validate_block_size(block_size, 0).unwrap();
+        }
+    }
+
+    #[test]
+    fn global_cache_template_uses_reserved_words_and_does_not_imply_a_local_header() {
+        let mut info = CubestorInfo::new_empty(4096, "vol", "").unwrap();
+        let mut legacy = [0; CUBESTOR_HEADER_SIZE];
+        info.store(&mut legacy);
+        assert_eq!(&legacy[124..132], &[0; 8]);
+        let old = header_load(&legacy).unwrap();
+        assert_eq!(old.global_cache_policy, 0);
+        assert_eq!(old.global_cache_writebehind_threshold, 0);
+        for (policy, threshold) in [(2, 4096), (0x102, u32::MAX)] {
+            let template = CacheTemplate { policy, threshold };
+            template.initialize_volume(&mut info);
+            let mut global = [0; CUBESTOR_HEADER_SIZE];
+            info.store(&mut global);
+            assert_eq!(load_u32(&global[124..]), policy);
+            assert_eq!(load_u32(&global[128..]), threshold);
+            assert_eq!(&global[..124], &legacy[..124]);
+            assert_eq!(&global[132..], &legacy[132..]);
+            let mut loaded = header_load(&global).unwrap();
+            assert_eq!(loaded.cache_template(), template);
+            assert!(!loaded.local_header_present);
+            assert_eq!(loaded.local_cache_policy, 0);
+            assert_eq!(loaded.local_cache_writebehind_threshold, 0);
+            LocalCacheOptions::default()
+                .resolve(&loaded)
+                .initialize_local(&mut loaded);
+            assert_eq!(loaded.local_cache_policy, policy);
+            assert_eq!(loaded.local_cache_writebehind_threshold, threshold);
+        }
+    }
+
+    #[test]
+    fn local_cache_fields_preserve_unknown_values_without_changing_the_template() {
+        let mut info = CubestorInfo::new_empty(4096, "vol", "").unwrap();
+        info.global_cache_policy = 2;
+        info.global_cache_writebehind_threshold = 65536;
+        let mut global = [0; CUBESTOR_HEADER_SIZE];
+        let mut local = [0; CUBESTOR_HEADER_SIZE];
+        info.store(&mut global);
+        info.store_local(&mut local);
+        let legacy = local;
+        assert_eq!(&legacy[620..628], &[0; 8]);
+        let mut loaded = header_load(&global).unwrap();
+        for (policy, threshold) in [(1, 0), (2, 8192), (3, 4096), (0x102, u32::MAX)] {
+            info.local_cache_policy = policy;
+            info.local_cache_writebehind_threshold = threshold;
+            info.store_local(&mut local);
+            assert_eq!(&local[..620], &legacy[..620]);
+            assert_eq!(load_u32(&local[620..]), policy);
+            assert_eq!(load_u32(&local[624..]), threshold);
+            assert_eq!(&local[628..], &legacy[628..]);
+            let mut unchanged = [0; CUBESTOR_HEADER_SIZE];
+            info.store(&mut unchanged);
+            assert_eq!(unchanged, global);
+            apply_local_header(&mut loaded, &local).unwrap();
+            assert_eq!(loaded.cache_template(), info.cache_template());
+            assert_eq!(loaded.local_cache_policy, policy);
+            assert_eq!(loaded.local_cache_writebehind_threshold, threshold);
+            let mut updated = legacy;
+            local_header_update(&mut updated, &loaded);
+            assert_eq!(updated, local);
+        }
+        apply_local_header(&mut loaded, &legacy).unwrap();
+        assert_eq!(loaded.local_cache_policy, 0);
+        assert_eq!(loaded.local_cache_writebehind_threshold, 0);
+    }
+
+    #[test]
     fn volume_times_round_trip_and_format_as_utc() {
         assert_eq!(format_unix_time(0), "never");
         assert_eq!(format_unix_time(86_400), "1970-01-02 00:00:00 UTC");
@@ -2314,6 +2667,7 @@ mod tests {
         info.alloc_loaded_pages = 3;
         info.compat_features = 4;
         info.local_compat_features = 5;
+        info.local_incompat_features = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
         info.last_sync_time = 86_400;
         let lines = stored_info_lines(&info);
         let keys: Vec<_> = lines.iter().map(|(key, _)| *key).collect();
@@ -2337,11 +2691,13 @@ mod tests {
         assert_eq!(value("base_name"), "base");
         assert_eq!(value("compat_features"), "4");
         assert_eq!(value("local_compat_features"), "5");
+        assert_eq!(value("local_incompat_features"), "block-remap");
         assert_eq!(value("last_sync_time"), "1970-01-02 00:00:00 UTC");
 
         info.local_header_present = false;
         info.global_flags = 0;
         info.local_flags = 0;
+        info.local_incompat_features = 0;
         info.sync_state = CUBESTOR_SYNC_UNSYNCED;
         info.last_sync_time = 0;
         let lines = stored_info_lines(&info);
@@ -2357,6 +2713,7 @@ mod tests {
         assert_eq!(value("flags"), "0");
         assert_eq!(value("global_flags"), "0");
         assert_eq!(value("local_flags"), "0");
+        assert_eq!(value("local_incompat_features"), "0");
         assert_eq!(value("sync_state"), "unsynced");
         assert_eq!(value("last_sync_time"), "never");
     }

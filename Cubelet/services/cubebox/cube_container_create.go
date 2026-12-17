@@ -339,9 +339,8 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	if _, ok := flowOpts.GetSnapshotTemplateID(); ok && flowOpts.IsRetoreSnapshot() {
 		// Resume-from-pause stamps pause snapshot id. Master strips this
 		// key from user Create; only the thin Resume request carries it.
-		// Resume still needs that package (XFS mmap; S3 Snapshot
-		// last-restore catalog). CleanupTemplate no-ops while this
-		// label is live. Next Pause or Destroy GCs it.
+		// Resume still needs that package. CleanupTemplate no-ops while
+		// this label is live. Next Pause or Destroy GCs it.
 		if pauseID := strings.TrimSpace(realReq.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID]); pauseID != "" {
 			if sandBox.Labels == nil {
 				sandBox.Labels = map[string]string{}

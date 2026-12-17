@@ -48,7 +48,7 @@ func stubResumeReplay(t *testing.T, db *gorm.DB, sandboxID, recordNodeID string,
 	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 		return &pausesnap.Record{
 			SandboxID: sandboxID, SnapshotID: "snap-x", NodeID: recordNodeID, NodeIP: "origin-ip",
-			InstanceType: "cubebox", Status: "READY", Backend: "s3", RemoteStatus: "ready",
+			InstanceType: "cubebox", Status: "READY", Backend: "jfs", RemoteStatus: "ready",
 		}, nil
 	})
 	p.ApplyFunc(dao.Default, func() *gorm.DB { return db })
@@ -96,7 +96,7 @@ func TestResumeCapacityRejectionMovesToPeer(t *testing.T) {
 	t.Cleanup(localcache.ResetRouteBreakerForTest())
 	const sandboxID = "sb-move"
 	require.NoError(t, sandboxspec.Put(ctx, sandboxID, &types.CreateCubeSandboxReq{
-		InstanceType: "cubebox", RestartPolicy: "Never", Backend: "s3",
+		InstanceType: "cubebox", RestartPolicy: "Never", Backend: "jfs",
 	}, sandboxspec.PutOptions{HostID: "node-a"}))
 	require.NoError(t, sandboxstatus.UpdateHost(ctx, sandboxID, "node-a", "Never"))
 	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
@@ -107,7 +107,7 @@ func TestResumeCapacityRejectionMovesToPeer(t *testing.T) {
 	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 		return &pausesnap.Record{
 			SandboxID: sandboxID, SnapshotID: "snap-x", NodeID: "node-a", NodeIP: "origin-ip",
-			InstanceType: "cubebox", Status: "READY", Backend: "s3", RemoteStatus: "ready",
+			InstanceType: "cubebox", Status: "READY", Backend: "jfs", RemoteStatus: "ready",
 		}, nil
 	})
 	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
@@ -225,7 +225,7 @@ func TestResumeMetadataRejectionDoesNotMove(t *testing.T) {
 	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 		return &pausesnap.Record{
 			SandboxID: "sb", SnapshotID: "snap-x", NodeID: "node-a", NodeIP: "origin-ip",
-			InstanceType: "cubebox", Status: "READY", Backend: "s3", RemoteStatus: "ready",
+			InstanceType: "cubebox", Status: "READY", Backend: "jfs", RemoteStatus: "ready",
 		}, nil
 	})
 	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
@@ -286,7 +286,7 @@ func TestResumeAdoptsAlreadyRunningTarget(t *testing.T) {
 
 func TestExistingCrossNodeResumeTargetGating(t *testing.T) {
 	baseRec := func() *pausesnap.Record {
-		return &pausesnap.Record{SandboxID: "sb", NodeID: "node-a", NodeIP: "origin-ip", Backend: "s3", RemoteStatus: "ready"}
+		return &pausesnap.Record{SandboxID: "sb", NodeID: "node-a", NodeIP: "origin-ip", Backend: "jfs", RemoteStatus: "ready"}
 	}
 	hostMount := &types.CreateCubeSandboxReq{Annotations: map[string]string{
 		AnnotationHostDirMount: `[{"hostPath":"/data","mountPath":"/mnt"}]`,
@@ -369,7 +369,7 @@ func TestResumeAdoptsProxyMapTargetDespiteStaleLocalCache(t *testing.T) {
 	ctx := context.Background()
 	const sandboxID = "sb-cross-replica"
 	require.NoError(t, sandboxspec.Put(ctx, sandboxID, &types.CreateCubeSandboxReq{
-		InstanceType: "cubebox", RestartPolicy: "OnFailure", Backend: "s3",
+		InstanceType: "cubebox", RestartPolicy: "OnFailure", Backend: "jfs",
 	}, sandboxspec.PutOptions{HostID: "node-a"}))
 	require.NoError(t, sandboxstatus.UpdateHost(ctx, sandboxID, "node-a", "OnFailure"))
 	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
@@ -419,7 +419,7 @@ func TestExistingCrossNodeResumeTargetProbeErrorOnHealthyNodeIsInconclusive(t *t
 		return nil, errors.New("list timeout")
 	})
 
-	rec := &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "origin-ip", Backend: "s3", RemoteStatus: "ready"}
+	rec := &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "origin-ip", Backend: "jfs", RemoteStatus: "ready"}
 	_, _, ok, err := existingCrossNodeResumeTarget(context.Background(), rec, nil, "origin-ip")
 	require.False(t, ok)
 	require.ErrorContains(t, err, "liveness is unknown")
@@ -447,7 +447,7 @@ func TestExistingCrossNodeResumeTargetProbeErrorOnUnhealthyNodeFallsThrough(t *t
 		return nil, errors.New("list timeout")
 	})
 
-	rec := &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "origin-ip", Backend: "s3", RemoteStatus: "ready"}
+	rec := &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "origin-ip", Backend: "jfs", RemoteStatus: "ready"}
 	_, _, ok, err := existingCrossNodeResumeTarget(context.Background(), rec, nil, "origin-ip")
 	require.False(t, ok)
 	require.NoError(t, err)
@@ -484,7 +484,7 @@ func TestExistingCrossNodeResumeTargetStaleRouteRequiresLiveProbe(t *testing.T) 
 		}}}, nil
 	})
 
-	rec := &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "origin-ip", Backend: "s3", RemoteStatus: "ready"}
+	rec := &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "origin-ip", Backend: "jfs", RemoteStatus: "ready"}
 
 	// The request candidate is running: adopt it.
 	nodeID, nodeIP, ok, err := existingCrossNodeResumeTarget(context.Background(), rec, nil, "node-d-ip")

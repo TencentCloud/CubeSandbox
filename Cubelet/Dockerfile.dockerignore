@@ -18,6 +18,8 @@
 !pkgs/snapshotmode/**
 !pkgs/kernelcmdline
 !pkgs/kernelcmdline/**
+!pkgs/globalegress
+!pkgs/globalegress/**
 !cubecow
 !cubecow/**
 !CubeNet

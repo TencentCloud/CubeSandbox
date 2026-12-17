@@ -79,6 +79,9 @@ fi
 if [[ -n "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO:-}" ]]; then
   export CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
 fi
+export CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED
+export CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT
+export CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT
 
 # Shared MySQL (same instance as CubeMaster, database cube_mvp).
 if [[ -n "${DATABASE_URL:-}" ]]; then

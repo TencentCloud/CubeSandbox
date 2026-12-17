@@ -9,6 +9,7 @@ package tasks
 import (
 	"context"
 	"net/http"
+	"time"
 )
 
 // TaskDomain is one remotely driven node capability.
@@ -19,4 +20,10 @@ type TaskDomain interface {
 	Routes() map[string]http.HandlerFunc
 	// Reconcile runs once per tick; no-op for domains without a pull model.
 	Reconcile(ctx context.Context)
+}
+
+// ReconcileIntervalProvider is optionally implemented by a TaskDomain that
+// wants a domain-specific pull cadence instead of the global reconcile_interval.
+type ReconcileIntervalProvider interface {
+	ReconcileInterval() time.Duration
 }

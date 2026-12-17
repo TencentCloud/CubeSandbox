@@ -23,12 +23,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
 use super::protocol::{
-    finish_request, read_request, FinishStatus, NegotiatedExport, ParsedRequest,
-    ReadRequestOutcome, TransmissionState, NBD_CMD_WRITE,
+    finish_request, read_request_into, FinishStatus, NegotiatedExport, ParsedRequest,
+    ReadRequestOutcome, TransmissionState, NBD_CMD_READ, NBD_CMD_WRITE,
 };
 use crate::core::Extent;
 use crate::frontend::defer::TimerWheel;
-use crate::io_util::{lock_unpoison, read_unpoison, write_unpoison};
+use crate::io_util::{lock_unpoison, read_unpoison, write_unpoison, AlignedBuf};
 use crate::observe;
 use crate::ratelimit::DeferGuard;
 
@@ -479,10 +479,31 @@ fn socket_has_bytes(fd: RawFd) -> io::Result<bool> {
     }
 }
 
+/// A worker only needs the current request. Never copy an old payload when
+/// growing, and release oversized allocations at the end of a batch.
+struct Scratch(AlignedBuf);
+
+impl Scratch {
+    fn get(&mut self, len: usize) -> Option<&mut [u8]> {
+        if len > self.0.capacity() {
+            self.0 = AlignedBuf::try_new(len.max(SCRATCH_INITIAL_CAP))?;
+        } else if len > self.0.len() {
+            self.0.resize(len, 0);
+        }
+        Some(&mut self.0[..len])
+    }
+
+    fn trim(&mut self) {
+        if self.0.capacity() > SCRATCH_SHRINK_THRESHOLD {
+            self.0 = AlignedBuf::empty();
+        }
+    }
+}
+
 fn dispatch_slot(
     shared: &PoolShared,
     token: u64,
-    scratch: &mut Vec<u8>,
+    scratch: &mut Scratch,
     extents_buf: &mut Vec<Extent>,
     from_timer: bool,
 ) {
@@ -543,11 +564,12 @@ fn dispatch_slot(
                 }
             }
             let mut reader = FdIo(raw_fd);
-            let (outcome, req_opt) = read_request(&entry.state, &mut reader, scratch);
+            let (outcome, req_opt) =
+                read_request_into(&entry.state, &mut reader, |n| scratch.get(n));
             match outcome {
                 ReadRequestOutcome::Request => {
                     let req = req_opt.expect("Request outcome carries ParsedRequest");
-                    match run_request(shared, &entry, &req, scratch, extents_buf) {
+                    match run_request(shared, &entry, &req, &mut scratch.0, extents_buf) {
                         DeferredOutcome::Parked => {
                             parked = true;
                             break;
@@ -585,10 +607,7 @@ fn dispatch_slot(
         }
     }
 
-    if scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
-        scratch.clear();
-        scratch.shrink_to(SCRATCH_INITIAL_CAP);
-    }
+    scratch.trim();
 
     entry.release(shared);
     drop(entry);
@@ -641,23 +660,22 @@ fn run_request(
 fn run_deferred(
     shared: &PoolShared,
     entry: &ConnEntry,
-    pending: NbdDeferred,
-    scratch: &mut Vec<u8>,
+    mut pending: NbdDeferred,
+    scratch: &mut Scratch,
     extents_buf: &mut Vec<Extent>,
 ) -> DeferredOutcome {
-    let n = pending.req.count as usize;
-    if scratch.len() < n {
-        scratch.resize(n, 0);
+    if matches!(pending.req.cmd, NBD_CMD_READ | NBD_CMD_WRITE) {
+        match scratch.get(pending.req.count as usize) {
+            Some(buf) if pending.req.cmd == NBD_CMD_WRITE => buf.copy_from_slice(&pending.payload),
+            Some(_) => {}
+            None => pending.req.pre_error = libc::ENOMEM,
+        }
     }
-    if pending.req.cmd == NBD_CMD_WRITE {
-        let n = n.min(pending.payload.len());
-        scratch[..n].copy_from_slice(&pending.payload[..n]);
-    }
-    run_request(shared, entry, &pending.req, scratch, extents_buf)
+    run_request(shared, entry, &pending.req, &mut scratch.0, extents_buf)
 }
 
 fn pool_worker(shared: Arc<PoolShared>) {
-    let mut scratch = Vec::with_capacity(SCRATCH_INITIAL_CAP);
+    let mut scratch = Scratch(AlignedBuf::empty());
     let mut extents_buf = Vec::with_capacity(64);
     let mut event = libc::epoll_event { events: 0, u64: 0 };
 
@@ -706,5 +724,64 @@ fn pool_worker(shared: Arc<PoolShared>) {
             }
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::local::{self, LocalBackend};
+    use crate::core::Backend;
+    use crate::frontend::nbd::protocol::NBD_REQUEST_MAGIC;
+    use crate::io_util::DIRECT_IO_ALIGN;
+
+    #[test]
+    fn aligned_scratch_grows_reuses_and_releases_oversized_batches() {
+        let mut scratch = Scratch(AlignedBuf::empty());
+        let first = scratch.get(512).unwrap().as_ptr();
+        assert_eq!(first as usize % DIRECT_IO_ALIGN, 0);
+        assert_eq!(scratch.get(SCRATCH_INITIAL_CAP).unwrap().as_ptr(), first);
+        let large = scratch.get(SCRATCH_SHRINK_THRESHOLD).unwrap().as_ptr();
+        scratch.trim();
+        assert_eq!(scratch.get(4096).unwrap().as_ptr(), large);
+        let buf = scratch.get(SCRATCH_SHRINK_THRESHOLD + 1).unwrap();
+        assert_eq!(buf.as_ptr() as usize % DIRECT_IO_ALIGN, 0);
+        scratch.trim();
+        assert!(scratch.0.capacity() <= SCRATCH_INITIAL_CAP);
+        assert_eq!(
+            scratch.get(4096).unwrap().as_ptr() as usize % DIRECT_IO_ALIGN,
+            0
+        );
+    }
+
+    #[test]
+    fn failed_scratch_allocation_drains_only_the_rejected_write() {
+        let dir = std::env::temp_dir().join(format!("cubestor-nbd-scratch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        local::create(&dir, "vol", 8192, 0, 4096).unwrap();
+        let backend = LocalBackend::open(&dir, false).unwrap();
+        let state = TransmissionState::new(NegotiatedExport {
+            name: "vol".into(),
+            session: backend.open("vol", false).unwrap(),
+            size: 8192,
+            eflags: 0,
+            structured_replies: false,
+            meta_context_base_allocation: false,
+        });
+        let mut header = [0; 28];
+        header[..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        header[6..8].copy_from_slice(&NBD_CMD_WRITE.to_be_bytes());
+        header[24..].copy_from_slice(&4096u32.to_be_bytes());
+        let wire = [&header[..], &[1; 4096], &header, &[2; 4096]].concat();
+        let mut reader = &wire[..];
+        let (_, failed) = read_request_into(&state, &mut reader, |_| None);
+        assert_eq!(failed.unwrap().pre_error, libc::ENOMEM);
+        let mut scratch = Scratch(AlignedBuf::empty());
+        let (_, next) = read_request_into(&state, &mut reader, |n| scratch.get(n));
+        assert_eq!(next.unwrap().pre_error, 0);
+        assert_eq!(&scratch.0[..4096], &[2; 4096]);
+        assert!(reader.is_empty());
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

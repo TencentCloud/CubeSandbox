@@ -4,11 +4,21 @@
 
 use serde::Deserialize;
 
+pub const DEFAULT_METRICS_BIND: &str = "127.0.0.1:13000";
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct ServerConfig {
     /// Bind address, e.g. "0.0.0.0:3000". Env var: CUBE_API_BIND (default "0.0.0.0:3000")
     #[serde(default = "default_bind")]
     pub bind: String,
+
+    /// Prometheus metrics bind address. Env var: CUBE_API_METRICS_BIND (default "127.0.0.1:13000"; empty or "off" disables)
+    #[serde(default = "default_metrics_bind")]
+    pub metrics_bind: String,
+
+    /// True when metrics_bind was explicitly configured rather than defaulted.
+    #[serde(skip)]
+    pub metrics_bind_explicit: bool,
 
     /// Log level: trace | debug | info | warn | error
     #[serde(default = "default_log_level")]
@@ -109,6 +119,9 @@ pub struct ServerConfig {
 fn default_bind() -> String {
     std::env::var("CUBE_API_BIND").unwrap_or_else(|_| "0.0.0.0:3000".to_string())
 }
+fn default_metrics_bind() -> String {
+    std::env::var("CUBE_API_METRICS_BIND").unwrap_or_else(|_| DEFAULT_METRICS_BIND.to_string())
+}
 fn default_log_level() -> String {
     "info".to_string()
 }
@@ -172,10 +185,12 @@ fn is_unrecognized_bool_flag(value: &str) -> bool {
 impl ServerConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let _ = dotenvy::dotenv();
-        let cfg = config::Config::builder()
+        let mut cfg: Self = config::Config::builder()
             .add_source(config::Environment::default().separator("__"))
             .build()?
             .try_deserialize()?;
+        cfg.metrics_bind_explicit = std::env::var_os("CUBE_API_METRICS_BIND").is_some()
+            || cfg.metrics_bind.trim() != DEFAULT_METRICS_BIND;
         Ok(cfg)
     }
 }
@@ -184,6 +199,8 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             bind: default_bind(),
+            metrics_bind: default_metrics_bind(),
+            metrics_bind_explicit: false,
             log_level: default_log_level(),
             worker_threads: default_worker_threads(),
             rate_limit_per_sec: default_rate_limit(),

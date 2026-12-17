@@ -470,15 +470,15 @@ func TestNodeRunsPVMKernel(t *testing.T) {
 		pattern string
 		want    bool
 	}{
-		{name: "oc9 matches default", kernel: "6.6.117-45.16.cubesandbox.oc9.x86_64", pattern: defaultPattern, want: true},
+		{name: "oc9 matches default", kernel: "6.6.117-45.20.cubesandbox.oc9.x86_64", pattern: defaultPattern, want: true},
 		{name: "pvm.host matches default", kernel: "6.6.117-opencloudos9.cubesandbox.pvm.host-gold", pattern: defaultPattern, want: true},
 		{name: "stock kernel does not match default", kernel: "6.6.119-49.oc9.x86_64", pattern: defaultPattern, want: false},
-		{name: "oc9 still matches widened pattern", kernel: "6.6.117-45.16.cubesandbox.oc9.x86_64", pattern: widenedPattern, want: true},
+		{name: "oc9 still matches widened pattern", kernel: "6.6.117-45.20.cubesandbox.oc9.x86_64", pattern: widenedPattern, want: true},
 		{name: "oc10 matches widened pattern", kernel: "6.6.120-1.cubesandbox.oc10.x86_64", pattern: widenedPattern, want: true},
 		{name: "stock kernel does not match widened pattern", kernel: "6.6.119-49.oc9.x86_64", pattern: widenedPattern, want: false},
-		{name: "empty pattern", kernel: "6.6.117-45.16.cubesandbox.oc9.x86_64", pattern: "", want: false},
+		{name: "empty pattern", kernel: "6.6.117-45.20.cubesandbox.oc9.x86_64", pattern: "", want: false},
 		{name: "empty kernel", kernel: "", pattern: defaultPattern, want: false},
-		{name: "invalid pattern fails closed", kernel: "6.6.117-45.16.cubesandbox.oc9.x86_64", pattern: `cubesandbox\(`, want: false},
+		{name: "invalid pattern fails closed", kernel: "6.6.117-45.20.cubesandbox.oc9.x86_64", pattern: `cubesandbox\(`, want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -501,7 +501,7 @@ func TestPVMPreflightTargets(t *testing.T) {
 	green.Labels["pvm"] = "true"
 	green.Labels["ring"] = "green"
 	green.Status.Addresses = []core.NodeAddress{{Type: core.NodeInternalIP, Address: "192.0.2.1"}}
-	green.Status.NodeInfo.KernelVersion = "6.6.117-45.16.cubesandbox.oc9.x86_64"
+	green.Status.NodeInfo.KernelVersion = "6.6.117-45.20.cubesandbox.oc9.x86_64"
 	blue := green.DeepCopy()
 	blue.Name = "blue"
 	blue.Labels["ring"] = "blue"
@@ -870,7 +870,7 @@ func TestPVMInPlaceBlock(t *testing.T) {
 	}
 
 	// An existing node already running a PVM kernel self-heals normally (both scale-up and recreation).
-	updateNode(true, "6.6.117-45.16.cubesandbox.oc9.x86_64", nil)
+	updateNode(true, "6.6.117-45.20.cubesandbox.oc9.x86_64", nil)
 	reconcile()
 	gotPVM = lookup(pvmComponent)
 	if gotPVM == nil || gotPVM.Spec.Replicas == nil || *gotPVM.Spec.Replicas != 1 {

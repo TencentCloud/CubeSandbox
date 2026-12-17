@@ -20,6 +20,8 @@
 !pkgs/redisx/**
 !pkgs/kernelcmdline
 !pkgs/kernelcmdline/**
+!pkgs/globalegress
+!pkgs/globalegress/**
 !Cubelet
 !Cubelet/**
 !CubeOps

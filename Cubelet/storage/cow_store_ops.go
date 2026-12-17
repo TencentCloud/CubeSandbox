@@ -45,7 +45,7 @@ func requireCowStore() (cow.Store, error) {
 
 // requireCowStoreFor returns the [cow.Store] for the given backend type.
 // Only XFS needs the default cubecow manager; independently initialized
-// backends such as S3, JFS and cubestor must not be blocked on that handle.
+// backends such as JFS and cubestor must not be blocked on that handle.
 func requireCowStoreFor(backend string) (cow.Store, error) {
 	if localStorage == nil {
 		return nil, fmt.Errorf("storage is not initialized")
@@ -72,8 +72,8 @@ func requireCowStoreFor(backend string) (cow.Store, error) {
 	return store, nil
 }
 
-// UploadSnapshot publishes snapshot disks to the remote store
-// (cubecow_export_snapshot). XFS is a successful no-op (no remote upload).
+// UploadSnapshot publishes snapshot disks to the remote store.
+// XFS is a successful no-op (no remote upload).
 func UploadSnapshot(ctx context.Context, backend, snapshotID string) (*cow.RemoteUUIDs, error) {
 	uploader, err := requireCowUploader(backend)
 	if err != nil {
@@ -90,23 +90,6 @@ func SnapshotUploadStatus(ctx context.Context, backend, snapshotID string) (*cow
 		return nil, err
 	}
 	return uploader.UploadStatus(ctx, snapshotID)
-}
-
-// ActivateSnapshot opens a local snapshot's cubecow objects on the Store
-// for backend. Missing objects fail; this does not fetch from remote
-// (use FetchSnapshot for that). Does not start a sandbox. Callers decide
-// when to activate versus clone-to-volume first.
-func ActivateSnapshot(ctx context.Context, backend, snapshotID string) error {
-	activator, err := requireCowActivator(backend)
-	if err != nil {
-		return err
-	}
-	return activator.Activate(ctx, snapshotID)
-}
-
-// RestoreSnapshot is the previous name of [ActivateSnapshot].
-func RestoreSnapshot(ctx context.Context, backend, snapshotID string) error {
-	return ActivateSnapshot(ctx, backend, snapshotID)
 }
 
 type noopUploader struct{}
@@ -134,44 +117,12 @@ func requireCowUploader(backend string) (cow.Uploader, error) {
 	if normalized == cow.BackendCubestor {
 		return cubestorUploaderFor()
 	}
-	if normalized != cow.BackendS3 {
-		return noopUploader{}, nil
-	}
-	store, err := requireCowStoreFor(cow.BackendS3)
-	if err != nil {
-		return nil, err
-	}
-	uploader, ok := store.(cow.Uploader)
-	if !ok || uploader == nil {
-		return nil, fmt.Errorf("s3 cow store does not implement upload")
-	}
-	return uploader, nil
+	return noopUploader{}, nil
 }
 
-func requireCowActivator(backend string) (cow.Activator, error) {
-	store, err := requireCowStoreFor(backend)
-	if err != nil {
-		return nil, err
-	}
-	if activator, ok := store.(cow.Activator); ok && activator != nil {
-		return activator, nil
-	}
-	return storeActivator{store: store, backend: backend}, nil
-}
-
-type storeActivator struct {
-	store   cow.Store
-	backend string
-}
-
-func (a storeActivator) Activate(ctx context.Context, snapshotID string) error {
-	return activateStoreObjects(ctx, a.store, a.backend, snapshotID)
-}
-
-// StoreFor returns the live XFS or S3 [cow.Store] for backend (request `type`).
-// XFS is ready after plugin init; S3 returns [ErrS3NotConfigured] when
-// [cow.s3] enable is false, or [ErrS3NotReady] until the background
-// s3lvol init loop publishes the S3 handle.
+// StoreFor returns the live [cow.Store] for backend (request `type`).
+// XFS is ready after plugin init; jfs and cubestor report their own
+// not-configured/not-ready errors until their handles are available.
 func StoreFor(backend string) (cow.Store, error) {
 	if localStorage == nil {
 		return nil, fmt.Errorf("storage is not initialized")
@@ -207,9 +158,9 @@ func GetSandboxRootfsFor(ctx context.Context, backend, sandboxID, preferredVolum
 	return backendFileInfoToSnapshotObject(ctx, store, rootfs)
 }
 
-// GetImportedSandboxMemoryFor returns the sandbox-private memory disk Create
-// minted (cross-node import or same-node S3 pause-resume clone). Empty / missing
-// is not an error: XFS template start and XFS Resume never create one.
+// GetImportedSandboxMemoryFor returns a sandbox-private memory disk recorded by
+// an older release. Empty / missing is not an error: current XFS template start
+// and Resume never create one.
 func GetImportedSandboxMemoryFor(ctx context.Context, backend, sandboxID string) (*CowSnapshotObject, error) {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if localStorage == nil || sandboxID == "" {
@@ -664,45 +615,6 @@ func PersistSandboxRootfs(ctx context.Context, sandboxID string, rootfs *CowSnap
 	return localStorage.writeBackendFileInfo(ctx, sandboxID, info)
 }
 
-// refuseS3PackageObjectDelete reports whether a sandbox-lifecycle delete must
-// leave this object alone. On S3 a snapshot lives in s3lvol and is shared by
-// whoever restores from the package that owns it, so only the snapshot delete
-// flow may remove one; a sandbox operation deleting it would take the package
-// out from under other sandboxes.
-//
-// XFS is exempt on purpose: there a "snapshot" is a reflink file that the
-// sandbox itself owns, and the existing lifecycle is unchanged.
-func refuseS3PackageObjectDelete(backend, name, sandboxID string) bool {
-	if !isS3CatalogBackend(backend) {
-		return false
-	}
-	name = strings.TrimSpace(name)
-	sandboxID = strings.TrimSpace(sandboxID)
-	if name == "" || sandboxID == "" {
-		return false
-	}
-	return !sandboxOwnsS3Object(name, sandboxID)
-}
-
-// sandboxOwnsS3Object reports whether name is one of the disks this sandbox
-// mints for itself: its rootfs generations and imported memory
-// ([SandboxRootfsName] / [SandboxMemoryName]), its private metadata disk, and
-// the metadata copy a rollback reads. Anything else on an S3 node belongs to a
-// package.
-//
-// The cubecow kind cannot answer this — a sandbox rootfs generation is created
-// through create_snapshot and recorded as kind=snapshot — so ownership is read
-// off the name. It is an exact match against what the minting helpers produce
-// rather than a substring test, so an object that merely mentions the sandbox
-// id cannot pass for one of its own.
-func sandboxOwnsS3Object(name, sandboxID string) bool {
-	if strings.HasPrefix(name, SandboxObjectNamePrefix(sandboxID)) {
-		return true
-	}
-	return name == S3MetadataVolumeName(sandboxID) ||
-		name == S3MetadataVolumeName(RollbackMetadataOwnerID(sandboxID))
-}
-
 // ReleaseRollbackReplacedVolumes deletes the sandbox volumes rollback
 // replaced: the previous rootfs generation, and any imported memory disk a
 // cross-node restore left behind. Package snapshots are not touched — they
@@ -716,17 +628,9 @@ func ReleaseRollbackReplacedVolumes(ctx context.Context, backend, sandboxID stri
 			if kind == "" {
 				kind = cowKindVolume
 			}
-			if refuseS3PackageObjectDelete(backend, name, sandboxID) {
-				// The sandbox was running straight off a package object.
-				// Removing one is the snapshot delete flow's job, never a
-				// sandbox operation's, so report it instead of destroying
-				// something another sandbox may still restore from.
-				errs = errors.Join(errs, fmt.Errorf("refuse to delete replaced rootfs %s kind %s: not minted for sandbox %s", name, kind, sandboxID))
-			} else {
-				_ = DeactivateObjectFor(ctx, backend, name, kind)
-				if err := DeleteObjectFor(ctx, backend, name, kind); err != nil {
-					warnVolumeDeleteDeferred(ctx, name, kind, err)
-				}
+			_ = DeactivateObjectFor(ctx, backend, name, kind)
+			if err := DeleteObjectFor(ctx, backend, name, kind); err != nil {
+				warnVolumeDeleteDeferred(ctx, name, kind, err)
 			}
 		}
 	}

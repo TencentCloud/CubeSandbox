@@ -33,7 +33,7 @@ func TestDistributionReplicaWriteMode(t *testing.T) {
 			t.Fatalf("backend %q must not write replica rows during distribution, got %v", backend, got)
 		}
 	}
-	for _, backend := range []string{"xfs", "s3", "cubecow", ""} {
+	for _, backend := range []string{"xfs", "cubecow", ""} {
 		if got := jobReplicaWrite(backend); got != replicaWriteOwner {
 			t.Fatalf("backend %q must write owner replica rows during distribution, got %v", backend, got)
 		}

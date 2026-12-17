@@ -91,7 +91,6 @@ CUBE_OPS_CLI_BIN_OVERRIDE="${ONE_CLICK_CUBE_OPS_CLI_BIN:-}"
 OPS_AGENT_BIN_OVERRIDE="${ONE_CLICK_OPS_AGENT_BIN:-}"
 CUBEVSMAPDUMP_BIN_OVERRIDE="${ONE_CLICK_CUBEVSMAPDUMP_BIN:-}"
 VOLUME_S3_BIN_OVERRIDE="${ONE_CLICK_VOLUME_S3_BIN:-}"
-S3LVOL_DIR="${ONE_CLICK_S3LVOL_DIR:-}"
 CUBESTORCLI_BIN_OVERRIDE="${ONE_CLICK_CUBESTORCLI_BIN:-}"
 
 go_version_ldflags() {
@@ -297,17 +296,11 @@ PY
   # Shim + runtime binaries: already copied to RUNTIME_LAYOUT_DIR by build-vm-assets.sh.
   local shim_bin="${RUNTIME_LAYOUT_DIR}/cube-shim/bin/containerd-shim-cube-rs"
   local runtime_bin="${RUNTIME_LAYOUT_DIR}/cube-shim/bin/cube-runtime"
-  local s3lvol_bin=""
-  if [[ -n "${S3LVOL_DIR}" ]]; then
-    s3lvol_bin="${S3LVOL_DIR}/bin/s3lvol_tgt"
-  fi
-
   python3 - "${output}" "${release_version}" "${cube_version}" "${cube_commit}" "${cube_build_time}" \
       "${guest_image_version}" "${guest_agent_version}" "${kernel_version}" "${kernel_pvm_version}" \
       "${CORE_BIN_DIR}" \
       "${agent_artifact}" "${shim_bin}" "${runtime_bin}" \
-      "${guest_image_path}" "${kernel_vmlinux}" "${kernel_pvm_vmlinux}" \
-      "${s3lvol_bin}" <<'PY'
+      "${guest_image_path}" "${kernel_vmlinux}" "${kernel_pvm_vmlinux}" <<'PY'
 import json, os, sys, hashlib
 
 output_path       = sys.argv[1]
@@ -326,7 +319,6 @@ runtime_bin       = sys.argv[13]
 guest_image_path  = sys.argv[14]
 kernel_vmlinux    = sys.argv[15]
 kernel_pvm_vmlinux = sys.argv[16] if len(sys.argv) > 16 else ""
-s3lvol_bin        = sys.argv[17] if len(sys.argv) > 17 else ""
 
 def sha256_hex(path):
     """Return sha256:hexdigest for an existing file."""
@@ -421,16 +413,6 @@ components["cube-egress"] = {
     "commit": cube_commit,
     "build_time": cube_build_time,
 }
-
-# ── CubeS3lvol (s3lvol release directory; present only when the builder
-#    wrapper supplied ONE_CLICK_S3LVOL_DIR) ──
-if s3lvol_bin and os.path.isfile(s3lvol_bin):
-    components["s3lvol"] = {
-        "version": cube_version,
-        "commit": cube_commit,
-        "build_time": cube_build_time,
-        "digest_sha256": required_sha256(s3lvol_bin),
-    }
 
 # ── Guest image ──
 guest_image = {
@@ -780,7 +762,6 @@ mkdir -p \
   "${PACKAGE_ROOT}/systemd" \
   "${PACKAGE_ROOT}/cube-vs/network/bin" \
   "${PACKAGE_ROOT}/cube-snapshot" \
-  "${PACKAGE_ROOT}/CubeS3lvol" \
   "${PACKAGE_ROOT}/cubestor/bin" \
   "${PACKAGE_ROOT}/cubestor/lib" \
   "${PACKAGE_ROOT}/scripts/one-click" \
@@ -963,34 +944,6 @@ copy_file "${CUBE_EGRESS_SOURCE_DIR}/scripts/cube-egress-iptables-init.sh" \
 # declared-vs-actual comparison in CubeMaster's version matrix works.
 printf '%s\n' "${DIST_VERSION}" > "${PACKAGE_ROOT}/cube-egress/version"
 
-# CubeS3lvol (s3lvol) ships as a self-contained release directory
-# (bin/s3lvol_tgt statically linked against SPDK/DPDK/AWS CRT, scripts/,
-# VERSION) produced by track_s3lvol into .work/prebuilt/s3lvol. When the
-# prebuilt is absent (e.g. a direct build-release-bundle.sh invocation
-# without the builder wrapper), skip it with a warning instead of failing
-# the whole build -- mirroring how the optional *_BIN overrides behave.
-if [[ -n "${S3LVOL_DIR}" ]]; then
-  copy_dir_contents "${S3LVOL_DIR}" "${PACKAGE_ROOT}/CubeS3lvol"
-  ensure_file "${PACKAGE_ROOT}/CubeS3lvol/bin/s3lvol_tgt"
-  # Single source of truth: make_release's VERSION stanza. A missing stanza
-  # means the prebuilt tree is broken — fail the bundle instead of synthesizing
-  # DIST_VERSION (which can diverge from CUBE_VERSION).
-  s3lvol_version="$(sed -n 's/^version:[[:space:]]*//p' \
-    "${PACKAGE_ROOT}/CubeS3lvol/VERSION" 2>/dev/null | head -1 || true)"
-  s3lvol_version="$(printf '%s' "${s3lvol_version}" | tr -d '[:space:]')"
-  [[ -n "${s3lvol_version}" ]] ||
-    die "CubeS3lvol tree from ${S3LVOL_DIR} has no make_release VERSION stanza; rebuild it with make_release.sh"
-  if [[ -n "${CUBE_VERSION:-}" && "${s3lvol_version}" != "${CUBE_VERSION}" ]]; then
-    die "CubeS3lvol VERSION (${s3lvol_version}) does not match CUBE_VERSION (${CUBE_VERSION})"
-  fi
-  # Host-side version marker, same convention as cube-egress/version above.
-  # Distinct from uppercase VERSION; on case-insensitive filesystems these
-  # paths collide — release builds run on Linux where they stay separate.
-  printf '%s\n' "${DIST_VERSION}" > "${PACKAGE_ROOT}/CubeS3lvol/version"
-else
-  log "WARN: ONE_CLICK_S3LVOL_DIR not set; CubeS3lvol omitted from sandbox-package"
-fi
-
 copy_dir_contents "${SCRIPT_DIR}/terraform/tencentcloud" "${PACKAGE_ROOT}/terraform/tencentcloud"
 # Strip any developer-local terraform state / kubeconfig / SSH keys / TLS
 # material / saved credentials so they never ship inside sandbox-package either.
@@ -1031,6 +984,7 @@ done
 copy_dir_contents "${SCRIPT_DIR}/observability" "${PACKAGE_ROOT}/observability"
 copy_dir_contents "${ROOT_DIR}/CubeObservability" "${PACKAGE_ROOT}/CubeObservability"
 for _mf in \
+  common.sh \
   install.sh \
   otelcol/install.sh \
   prometheus/install.sh \
@@ -1125,6 +1079,7 @@ find "${DIST_ROOT}/terraform" -type f -name "*.sh" -exec chmod +x {} \;
 copy_dir_contents "${SCRIPT_DIR}/observability" "${DIST_ROOT}/observability"
 copy_dir_contents "${ROOT_DIR}/CubeObservability" "${DIST_ROOT}/CubeObservability"
 for _mf in \
+  common.sh \
   install.sh \
   otelcol/install.sh \
   prometheus/install.sh \

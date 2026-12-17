@@ -12,6 +12,7 @@ import (
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume/binary"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume/refcount"
@@ -213,4 +214,44 @@ func TestPluginVolumeAttachClassifiesProcessStart(t *testing.T) {
 			require.Equal(t, tc.existing, held)
 		})
 	}
+}
+
+func TestVirtiofsConfig(t *testing.T) {
+	prev := localStorage
+	t.Cleanup(func() { localStorage = prev })
+
+	localStorage = nil
+	opts := VirtiofsConfig()
+	require.Zero(t, opts.ThreadPoolSize)
+	require.Equal(t, constants.VirtiofsCacheAuto, opts.Cache)
+	require.Equal(t, "auto", opts.CacheName)
+	require.False(t, opts.Writeback)
+	require.False(t, opts.NoReaddirplus)
+	require.False(t, opts.Xattr)
+
+	localStorage = &local{config: &Config{}}
+	require.Zero(t, VirtiofsConfig().ThreadPoolSize)
+
+	tr := true
+	f := false
+	localStorage = &local{config: &Config{
+		VirtiofsThreadPoolSize: 4,
+		VirtiofsCache:          "none",
+		VirtiofsWriteback:      &tr,
+		VirtiofsReaddirplus:    &f,
+		VirtiofsXattr:          &tr,
+	}}
+	opts = VirtiofsConfig()
+	require.Equal(t, 4, opts.ThreadPoolSize)
+	require.Equal(t, constants.VirtiofsCacheNone, opts.Cache)
+	require.Equal(t, "none", opts.CacheName)
+	require.True(t, opts.Writeback)
+	require.True(t, opts.NoReaddirplus)
+	require.True(t, opts.Xattr)
+
+	_, _, err := parseVirtiofsCache("never")
+	require.Error(t, err)
+
+	_, _, err = parseVirtiofsCache("invalid")
+	require.Error(t, err)
 }

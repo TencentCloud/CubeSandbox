@@ -172,7 +172,8 @@ func isDeleteAutoResumeBusinessCode(code errorcode.ErrorCode) bool {
 	switch code {
 	case errorcode.ErrorCode_Conflict,
 		errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid),
-		errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskResumeFailed):
+		errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskResumeFailed),
+		errorcode.MasterCode(cubeleterrorcode.ErrorCode_ResumeRollbackPending):
 		return true
 	default:
 		return false
@@ -229,6 +230,9 @@ func callCubelet(ctx context.Context, nodeID, callEp string, req *cubebox.Destro
 		// Destroy any remnant before deleting the pause record so a failure can be retried.
 		if pauseRec != nil && strings.TrimSpace(pauseRec.SnapshotID) != "" {
 			if err := pausesnap.DestroyCrossNodeRemnant(ctx, req, pauseRec, authHostID, authHostIP); err != nil {
+				if st, ok := ret.FromError(err); ok && isDeleteAutoResumeBusinessCode(st.Code()) {
+					return err
+				}
 				log.G(ctx).Errorf("delete: cross-node resume remnant sandbox=%s: %v", sandboxID, err)
 				return ret.Errorf(errorcode.ErrorCode_MasterInternalError,
 					"cross-node resume remnant cleanup failed: %s", err.Error())
@@ -297,7 +301,7 @@ func authoritativeDestroyHost(ctx context.Context, sandboxID, nodeID, callEp str
 }
 
 // stampDestroyStorageBackend copies the sandbox's persisted CoW backend onto
-// the Cubelet Destroy request so S3 sandboxes delete on the S3 Store.
+// the Cubelet Destroy request so each backend deletes from its own store.
 func stampDestroyStorageBackend(ctx context.Context, sandboxID string, req *cubebox.DestroyCubeSandboxRequest) {
 	if req == nil {
 		return

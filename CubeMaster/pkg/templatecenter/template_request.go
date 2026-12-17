@@ -191,6 +191,7 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 		Envs:            envs,
 		VolumeMounts:    volumeMounts,
 		DnsConfig:       dnsConfigOrNil(req.ContainerOverrides),
+		HostAliases:     hostAliasesFromOverrides(req.ContainerOverrides),
 		RLimit:          defaultRLimit(req.ContainerOverrides),
 		Resources:       resources,
 		SecurityContext: securityContext,
@@ -235,6 +236,20 @@ func dnsConfigOrNil(overrides *types.ContainerOverrides) *types.DNSConfig {
 		return nil
 	}
 	return overrides.DnsConfig
+}
+
+// hostAliasesFromOverrides hands the template host aliases to the stored
+// sandbox spec. Cubelet renders them into /etc/hosts at every start; they are
+// not baked into the rootfs image. Validation and normalization already
+// happened at submission in normalizeTemplateHostAliases.
+//
+// The slice is shared with the caller's request, not copied: nothing mutates
+// it before serialization, and Cubelet sorts its own protobuf copy.
+func hostAliasesFromOverrides(overrides *types.ContainerOverrides) []*types.HostAlias {
+	if overrides == nil || len(overrides.HostAliases) == 0 {
+		return nil
+	}
+	return overrides.HostAliases
 }
 
 func envListToKeyValues(envs []string) []*types.KeyValue {

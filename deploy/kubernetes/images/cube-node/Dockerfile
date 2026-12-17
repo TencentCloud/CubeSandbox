@@ -52,5 +52,5 @@ RUN chmod +x \
       /data/snapshot_pack/disks \
       /tmp/cube
 
-EXPOSE 9999 9998 9966
+EXPOSE 9999 9998
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/cube-node-entrypoint.sh"]

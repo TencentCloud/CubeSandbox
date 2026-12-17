@@ -77,7 +77,6 @@ const (
 	PluginSandboxControllerCubeShim          = "cube-shim"
 	PluginVSocketManger                      = "vsocket-manager"
 	PluginManager                            = "manager"
-	SNHostID                        PluginId = "snhost"
 	PluginImage                     PluginId = "image"
 
 	NumaID PluginId = "numa"
@@ -221,17 +220,8 @@ const (
 	// Create-from-template). Resume and Commit must not overwrite it.
 	MasterAnnotationLaunchMemorySnapshotID = "cube.master.launch.memory.snapshot.id"
 	// MasterAnnotationStorageBackend is the CoW backend Master passes on
-	// Pause / Commit (xfs/s3). Empty means xfs.
+	// Pause / Commit (xfs/jfs/cubestor). Empty means xfs.
 	MasterAnnotationStorageBackend = "cube.master.storage.backend"
-	// MasterAnnotationSnapshotRemoteUUIDs is the JSON blob of remote
-	// volume uuids (rootfs/memory/metadata) for cubecow_import_lvol.
-	MasterAnnotationSnapshotRemoteUUIDs = "cube.master.snapshot.remote_uuids"
-	// MasterAnnotationSnapshotCrossNode says placement landed this restore on
-	// a node that holds no replica of the package, so it has to be imported
-	// from S3 first. Value is the literal "true". Master is the only one that
-	// can know this, so Cubelet takes it as fact and refuses a restore it
-	// cannot satisfy instead of failing later on an unexplained catalog miss.
-	MasterAnnotationSnapshotCrossNode = "cube.master.snapshot.cross_node"
 	// MasterAnnotationRootfsGeneration selects the on-disk rootfs generation
 	// for a cross-node rebuild.
 	MasterAnnotationRootfsGeneration = "cube.master.rootfs.gen"

@@ -218,19 +218,19 @@ test_assert_safe_install_prefix() {
     fail "assert_safe_install_prefix should reject a .backup symlink"
   fi
 
-  # A link that lands inside the root is the versioned-component pattern, spelled
-  # the way install_cubes3lvol_versioned spells it (a bare name pointing at the
-  # versioned directory beside it). Refusing it aborted every upgrade of a tree
-  # this installer built, and did so after the services had been stopped.
+  # A link that lands inside the root is the versioned-component pattern (a
+  # bare name pointing at the versioned directory beside it). Refusing it
+  # aborted every upgrade of a tree this installer built, and did so after the
+  # services had been stopped.
   local inside_prefix="${TMP_DIR}/inside-link-prefix"
-  mkdir -p "${inside_prefix}/CubeS3lvol-v1"
+  mkdir -p "${inside_prefix}/app-v1"
   : > "${inside_prefix}/.one-click.env"
-  ln -s "CubeS3lvol-v1" "${inside_prefix}/CubeS3lvol"
+  ln -s "app-v1" "${inside_prefix}/app"
   ( assert_safe_install_prefix "${inside_prefix}" ) >/dev/null 2>&1 \
     || fail "assert_safe_install_prefix should accept a top-level symlink that resolves inside the root"
 
   # The same, spelled with an absolute target.
-  ln -sfn "${inside_prefix}/CubeS3lvol-v1" "${inside_prefix}/CubeS3lvol"
+  ln -sfn "${inside_prefix}/app-v1" "${inside_prefix}/app"
   ( assert_safe_install_prefix "${inside_prefix}" ) >/dev/null 2>&1 \
     || fail "assert_safe_install_prefix should accept an absolute symlink that resolves inside the root"
 
@@ -601,6 +601,16 @@ test_run_with_timeout_if_available() {
   assert_contains "${direct_log}" "-h 127.0.0.1 -p 6389 ping"
 }
 
+test_memory_probe_wiring() {
+  local awk_probe="awk '/^MemTotal:/ {print \$2; exit}' /proc/meminfo"
+  local normalization='[[ "${mem_total_kb}" =~ ^[0-9]+$ ]] || mem_total_kb=0'
+
+  assert_contains "${ONE_CLICK_DIR}/install.sh" "${awk_probe}"
+  assert_contains "${ONE_CLICK_DIR}/install.sh" "${normalization}"
+  assert_contains "${ONE_CLICK_DIR}/online-install.sh" "${awk_probe}"
+  assert_contains "${ONE_CLICK_DIR}/online-install.sh" "${normalization}"
+}
+
 test_install_sh_wires_upgrade_flow() {
   local f="${ONE_CLICK_DIR}/install.sh"
   assert_contains "${f}" "resolve_install_mode"
@@ -643,22 +653,6 @@ test_install_sh_wires_upgrade_flow() {
   assert_contains "${f}" "snapshot_one_click_toggles"
   assert_contains "${f}" "apply_one_click_toggles"
   assert_contains "${f}" "ONE_CLICK_TOGGLE_KEYS"
-  # The s3lvol swap has to happen before anything else is stopped, so its online
-  # flush still has the running target and the S3 endpoint to write through.
-  # install.sh no longer stops the unit itself -- the upgrade orchestrator does,
-  # through the stop script, and the unit is deliberately not PartOf the role
-  # targets -- so what is checked is the ordering of the two, not a stop call.
-  # The invocation shape itself (the prefix travelling with it) is covered in
-  # test_s3lvol_hot_upgrade.sh.
-  local s3lvol_line stop_line
-  s3lvol_line="$(grep -nE '^[[:space:]]*(bash )?"[$][{]PKG_ROOT[}]/scripts/systemd/cube-s3lvol-hot-upgrade[.]sh"' \
-    "${f}" | head -1 | cut -d: -f1 || true)"
-  stop_line="$(grep -nE '^stop_existing_systemd_deployment$' "${f}" | head -1 | cut -d: -f1 || true)"
-  if [[ -z "${s3lvol_line}" || -z "${stop_line}" || "${s3lvol_line}" -ge "${stop_line}" ]]; then
-    fail "install.sh must upgrade s3lvol before stopping the deployment (s3lvol=${s3lvol_line:-missing}, stop=${stop_line:-missing})"
-  fi
-  # Disable must clear leftover failed state.
-  assert_contains "${f}" "systemctl reset-failed cube-sandbox-s3lvol.service"
 }
 
 test_explicit_install_mode
@@ -681,6 +675,7 @@ test_upgrade_preflight_and_backup
 test_validation_library_fallback_die
 test_redis_cli_help_supports_flag
 test_run_with_timeout_if_available
+test_memory_probe_wiring
 test_install_sh_wires_upgrade_flow
 
 echo "install mode tests OK"

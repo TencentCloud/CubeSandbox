@@ -52,11 +52,16 @@ const (
 	maxResumePlacementAttempts = 3
 )
 
-func resumeCapacityRejected(rsp *cubebox.RunCubeSandboxResponse) bool {
-	return string(rsp.GetExtInfo()[cubebox.ExtResumeCapacityRejected]) == "true"
+func resumeRollbackPending(rsp *cubebox.RunCubeSandboxResponse) bool {
+	return rsp.GetRet().GetRetCode() == cubeleterrorcode.ErrorCode_ResumeRollbackPending ||
+		string(rsp.GetExtInfo()[cubebox.ExtResumeRollbackPending]) == "true"
 }
 
-func resumeCreateRequest(req *types.UpdateRequest, rec *pausesnap.Record, instanceType, snapID string, crossNode bool) *cubebox.RunCubeSandboxRequest {
+func resumeCapacityRejected(rsp *cubebox.RunCubeSandboxResponse) bool {
+	return string(rsp.GetExtInfo()[cubebox.ExtResumeCapacityRejected]) == "true" && !resumeRollbackPending(rsp)
+}
+
+func resumeCreateRequest(req *types.UpdateRequest, rec *pausesnap.Record, instanceType, snapID string) *cubebox.RunCubeSandboxRequest {
 	// The dispatch reservation and receipt use an internal ID, never a caller-provided value.
 	cubeletReq := &cubebox.RunCubeSandboxRequest{
 		RequestID:    uuid.NewString(),
@@ -74,14 +79,6 @@ func resumeCreateRequest(req *types.UpdateRequest, rec *pausesnap.Record, instan
 	if b := strings.TrimSpace(rec.Backend); b != "" {
 		cubeletReq.Backend = b
 		cubeletReq.Annotations[constants.CubeAnnotationStorageBackend] = b
-	}
-	if constants.IsS3Backend(rec.Backend) {
-		if raw := strings.TrimSpace(rec.ExportUUIDs); raw != "" {
-			cubeletReq.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs] = raw
-		}
-		if crossNode {
-			cubeletReq.Annotations[constants.CubeAnnotationSnapshotCrossNode] = "true"
-		}
 	}
 	return cubeletReq
 }
@@ -194,16 +191,6 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	if raw := cubeRsp.GetExtInfo()[cubebox.ExtPausePluginVolumeIDs]; len(raw) == 0 || json.Unmarshal(raw, &volumeIDs) != nil {
 		volumeIDs = volrefcount.ReleasedVolumeIDs(cubeRsp.GetExtInfo())
 	}
-	exportUUIDs := ""
-	if constants.IsRemoteTrackedBackend(req.Backend) {
-		exportUUIDs = strings.TrimSpace(cubeRsp.GetRemoteUuids())
-		if exportUUIDs == "" {
-			exportUUIDs = remoteUUIDsFromExtInfo(cubeRsp.GetExtInfo())
-		}
-		// Empty uuids means export failed or still pending on Cubelet.
-		// Pause itself succeeded — same-node Resume does not need uuids;
-		// Complete records remote_status=failed when uuids are empty.
-	}
 	// Cubelet has released the host ports and sandbox IP, so stop routing to
 	// them now. Waiting for Complete would keep the route alive when the
 	// metadata write fails, and that FAILED sandbox cannot be resumed anyway.
@@ -211,7 +198,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	if s := updateStagesFrom(ctx); s != nil {
 		ctx = s.enter(ctx, s.finalize, pauseAttrs...)
 	}
-	if err := pausesnap.Complete(ctx, req.SandboxID, snapID, nodeID, hostIP, req.InstanceType, volumeIDs, exportUUIDs); err != nil {
+	if err := pausesnap.Complete(ctx, req.SandboxID, snapID, nodeID, hostIP, req.InstanceType, volumeIDs); err != nil {
 		pausesnap.MarkFailedWithVolumes(ctx, req.SandboxID, snapID, err.Error(), volumeIDs)
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		rsp.Ret.RetMsg = fmt.Sprintf("pause ok on cubelet but master meta failed: %v", err)
@@ -296,7 +283,7 @@ func probeCubeletSandboxItem(ctx context.Context, hostIP, sandboxID string) (*cu
 		Id: &sandboxID,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, unwrapCubeletListError(err)
 	}
 	if listRsp == nil {
 		return nil, nil, errors.New("empty Cubelet response")
@@ -394,7 +381,7 @@ func recoverTimedOutPauseForResume(ctx context.Context, req *types.UpdateRequest
 	log.G(ctx).Warnf("resume: healing timed-out pause binding sandbox=%s snap=%s host=%s (cubelet PAUSED; no ext_info)",
 		req.SandboxID, rec.SnapshotID, probeIP)
 	// No ApplyFromExtInfo: timeout means Master never saw volume events.
-	if err := pausesnap.Complete(ctx, req.SandboxID, rec.SnapshotID, nodeID, probeIP, req.InstanceType, nil, rec.ExportUUIDs); err != nil {
+	if err := pausesnap.Complete(ctx, req.SandboxID, rec.SnapshotID, nodeID, probeIP, req.InstanceType, nil); err != nil {
 		return nil, fmt.Errorf("cannot resume: pause timeout heal complete failed: %w", err)
 	}
 	healed, err := pausesnap.GetBySandbox(ctx, req.SandboxID)
@@ -573,6 +560,9 @@ func existingCrossNodeResumeTarget(
 	for _, candidate := range candidates {
 		running, probeErr := probeCubeletRunning(ctx, candidate.hostIP, rec.SandboxID)
 		if probeErr != nil {
+			if rollbackPendingStatus(probeErr) != nil {
+				return "", "", false, probeErr
+			}
 			if nodeInViewHealthy(candidate.hostID, candidate.hostIP) {
 				return "", "", false, fmt.Errorf(
 					"resume: sandbox %s may run on %s but liveness is unknown: %w",
@@ -677,6 +667,9 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	// An older Master could publish the peer route before recording the move.
 	// Adopt only that published, running peer; never replay a reserved Create.
 	if nodeID, nodeIP, ok, perr := existingCrossNodeResumeTarget(ctx, rec, createReq, hostIP); perr != nil {
+		if setRollbackPending(rsp.Ret, perr) {
+			return rsp
+		}
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
 		rsp.Ret.RetMsg = perr.Error()
 		return rsp
@@ -803,7 +796,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			return rsp
 		}
 		crossNode = placement != nil && placement.CrossNode
-		cubeletReq = resumeCreateRequest(req, rec, instanceType, snapID, crossNode)
+		cubeletReq = resumeCreateRequest(req, rec, instanceType, snapID)
 		if hasResumeTimeout {
 			cubeletReq.Annotations[idleAnnoPolicyID] = resumePolicyID
 			cubeletReq.Annotations[idleAnnoTimeoutSeconds] = strconv.Itoa(resumeTimeout)
@@ -892,6 +885,11 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	rsp.Ret.RetCode = int(cubeRsp.GetRet().GetRetCode())
 	rsp.Ret.RetMsg = cubeRsp.GetRet().GetRetMsg()
 	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
+		// Even a failed Create without a sandbox ID can still own resources.
+		// Keep its target until reconciliation confirms cleanup has finished.
+		if resumeRollbackPending(cubeRsp) {
+			return rsp
+		}
 		// Roll RESUMING back to READY only when Create did not leave an
 		// uncleaned instance behind (no createdSandboxID or cleanup confirmed).
 		if marker != "" && (!guarded || result.createdSandboxID == "" || cleanedUp) {
@@ -966,6 +964,9 @@ func reconcileResuming(ctx context.Context, rsp *types.Res, req *types.UpdateReq
 	probeIP := localcache.ResolveNodeIP(dispatch.NodeID, dispatch.NodeIP)
 	item, container, probeErr := probeCubeletSandboxItem(ctx, probeIP, req.SandboxID)
 	if probeErr != nil {
+		if setRollbackPending(rsp.Ret, probeErr) {
+			return rsp, false
+		}
 		return nil, false
 	}
 	sameHost, _ := samePauseHost(rec.NodeID, rec.NodeIP, dispatch.NodeID, probeIP)
@@ -1403,13 +1404,4 @@ func pauseResumePlacementInput(rec *pausesnap.Record, instanceType string, creat
 		}
 	}
 	return in
-}
-
-const extInfoRemoteUUIDs = "remote_uuids"
-
-func remoteUUIDsFromExtInfo(extInfo map[string][]byte) string {
-	if len(extInfo) == 0 {
-		return ""
-	}
-	return strings.TrimSpace(string(extInfo[extInfoRemoteUUIDs]))
 }

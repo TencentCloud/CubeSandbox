@@ -1140,7 +1140,7 @@ func splitAllowOutTargets(targets []string) ([]string, []string, []portTarget, e
 		if net.ParseIP(target) != nil || isDottedDecimalLikeTarget(target) {
 			return nil, nil, nil, fmt.Errorf("unsupported allow_out IP target: %s", target) //nolint:err113
 		}
-		if !IsAllowOutDomainTarget(target) {
+		if !isDNSAllowTarget(target) {
 			return nil, nil, nil, fmt.Errorf("invalid allow_out domain target: %s", target) //nolint:err113
 		}
 		domains = append(domains, target)
@@ -1173,32 +1173,6 @@ func isDottedDecimalLikeTarget(target string) bool {
 		}
 	}
 	return true
-}
-
-// IsAllowOutDomainTarget reports whether an allow_out target is installed as a
-// dns_allow_v2 domain rule rather than an allow_out_v3 CIDR.
-//
-// IP and CIDR literals take precedence, exactly as splitAllowOutTargets decides
-// it: isDNSAllowTarget() alone accepts an all-numeric name like "10.0.0.1"
-// because digits are valid DNS label characters, so asking it directly reports a
-// bare IPv4 literal as a domain. Callers outside this package need the install
-// decision, not the name-shape check, so this is the one they get.
-//
-// A port-scoped entry ("<domain>:<port>:tcp", "<domain>:icmp") is a domain
-// target too: it needs DNS learning to resolve its addresses.
-func IsAllowOutDomainTarget(target string) bool {
-	target = strings.TrimSpace(target)
-	if isPortScopedTarget(target) {
-		pt, err := parsePortScopedTarget(target)
-		return err == nil && pt.domain != ""
-	}
-	if target == "" || isIPv4Target(target) || strings.Contains(target, "/") {
-		return false
-	}
-	if net.ParseIP(target) != nil || isDottedDecimalLikeTarget(target) {
-		return false
-	}
-	return isDNSAllowTarget(target)
 }
 
 func isDNSAllowTarget(target string) bool {

@@ -393,7 +393,7 @@ func TestCreateSandboxRegistersSnapshotRefBeforeReturning(t *testing.T) {
 	}{
 		{name: "jfs_cross_node", backend: "jfs", kind: templatecenter.TemplateKindSnapshot, wantCalls: 1},
 		{name: "xfs", backend: "xfs", kind: templatecenter.TemplateKindSnapshot, wantCalls: 1},
-		{name: "s3", backend: "s3", kind: templatecenter.TemplateKindSnapshot, wantCalls: 1},
+		{name: "cubestor_cross_node", backend: "cubestor", kind: templatecenter.TemplateKindSnapshot, wantCalls: 1},
 		{name: "ordinary_template", backend: "jfs", kind: templatecenter.TemplateKindTemplate},
 		{name: "failed_create", backend: "jfs", kind: templatecenter.TemplateKindSnapshot, failed: true},
 		{name: "registration_error_keeps_created_sandbox", backend: "jfs", kind: templatecenter.TemplateKindSnapshot, registerErr: true, wantCalls: 1},

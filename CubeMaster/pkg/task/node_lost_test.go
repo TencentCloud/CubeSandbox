@@ -117,10 +117,6 @@ func TestReleaseNodeLostPauseBindingRespectsLiveResumeTarget(t *testing.T) {
 	_, err = pausesnap.BeginResume(ctx, "sb-same-lost", "snap-lost", "node-a", "10.0.0.1", "req-2")
 	require.NoError(t, err)
 
-	p := gomonkey.NewPatches()
-	defer p.Reset()
-	p.ApplyFunc(taskNodeMarkedDown, func(nodeID, _ string) bool { return nodeID == "node-a" })
-
 	require.True(t, releaseNodeLostPauseBinding(ctx, "sb-live-target", "node-a", "10.0.0.1"))
 	rec, err := pausesnap.GetBySandbox(ctx, "sb-live-target")
 	require.NoError(t, err)

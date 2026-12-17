@@ -51,6 +51,25 @@ PH_KEY="${CA_DIR}/placeholder.key"
 WORKER_UID="${CUBE_EGRESS_WORKER_UID:-8049}"
 WORKER_GID="${CUBE_EGRESS_WORKER_GID:-8049}"
 
+TEMP_FILES=()
+cleanup() {
+  if (( ${#TEMP_FILES[@]} > 0 )); then
+    rm -f -- "${TEMP_FILES[@]}"
+  fi
+}
+trap cleanup EXIT
+
+install_worker_key() {
+  local src="$1"
+  local dst="$2"
+
+  # uutils install rejects an unmapped numeric -g value. chown accepts the raw
+  # numeric GID, so set ownership before making the key group-readable.
+  chown "0:${WORKER_GID}" "${src}"
+  chmod 0640 "${src}"
+  mv -fT "${src}" "${dst}"
+}
+
 mkdir -p "${CA_DIR}"
 chmod 0755 "${CA_DIR}"
 
@@ -92,8 +111,9 @@ download_ca_from_master() {
 fetch_compute_ca_from_master() {
   local tmp_crt tmp_key cert_pubhash key_pubhash
   tmp_crt="$(mktemp -p "${CA_DIR}" ".cube-root-ca.crt.download.XXXXXX")"
+  TEMP_FILES+=("${tmp_crt}")
   tmp_key="$(mktemp -p "${CA_DIR}" ".cube-root-ca.key.download.XXXXXX")"
-  trap 'rm -f "${tmp_crt}" "${tmp_key}"' EXIT
+  TEMP_FILES+=("${tmp_key}")
 
   download_ca_from_master "cube-root-ca.crt" "${tmp_crt}"
   download_ca_from_master "cube-root-ca.key" "${tmp_key}"
@@ -117,9 +137,8 @@ fetch_compute_ca_from_master() {
   [[ "${cert_pubhash}" == "${key_pubhash}" ]] || die "downloaded CubeEgress CA cert and key do not match"
 
   install -m 0644 -o root -g root "${tmp_crt}" "${CA_CERT}"
-  install -m 0640 -o root -g "${WORKER_GID}" "${tmp_key}" "${CA_KEY}"
-  rm -f "${tmp_crt}" "${tmp_key}"
-  trap - EXIT
+  install_worker_key "${tmp_key}" "${CA_KEY}"
+  rm -f "${tmp_crt}"
 }
 
 if is_compute_role; then
@@ -136,9 +155,11 @@ else
   # cert as our MITM root in case it ever surfaces in error messages or
   # cert-store inspection inside a sandbox.
   tmp_key="$(mktemp -p "${CA_DIR}" .ca.key.XXXXXX)"
+  TEMP_FILES+=("${tmp_key}")
   tmp_crt="$(mktemp -p "${CA_DIR}" .ca.crt.XXXXXX)"
+  TEMP_FILES+=("${tmp_crt}")
   tmp_cnf="$(mktemp -p "${CA_DIR}" .ca.cnf.XXXXXX)"
-  trap 'rm -f "${tmp_key}" "${tmp_crt}" "${tmp_cnf}"' EXIT
+  TEMP_FILES+=("${tmp_cnf}")
 
   # Minimal config to suppress the system openssl.cnf's default x509v3
   # extensions (specifically [v3_ca]'s basicConstraints + subjectKeyIdentifier).
@@ -162,9 +183,8 @@ EOF
     -addext 'subjectKeyIdentifier=hash' \
     -out "${tmp_crt}"
   install -m 0644 -o root -g root "${tmp_crt}" "${CA_CERT}"
-  install -m 0640 -o root -g "${WORKER_GID}" "${tmp_key}" "${CA_KEY}"
-  rm -f "${tmp_key}" "${tmp_crt}" "${tmp_cnf}"
-  trap - EXIT
+  install_worker_key "${tmp_key}" "${CA_KEY}"
+  rm -f "${tmp_crt}" "${tmp_cnf}"
 fi
 
 if [[ -f "${PH_CERT}" && -f "${PH_KEY}" ]]; then
@@ -178,8 +198,9 @@ else
   # 100 years so the placeholder never expires while the deployment is
   # alive; CN labels it for triage.
   tmp_pkey="$(mktemp -p "${CA_DIR}" .ph.key.XXXXXX)"
+  TEMP_FILES+=("${tmp_pkey}")
   tmp_pcrt="$(mktemp -p "${CA_DIR}" .ph.crt.XXXXXX)"
-  trap 'rm -f "${tmp_pkey}" "${tmp_pcrt}"' EXIT
+  TEMP_FILES+=("${tmp_pcrt}")
   openssl req -x509 \
     -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -days 36500 -nodes -batch \
@@ -187,9 +208,8 @@ else
     -keyout "${tmp_pkey}" \
     -out "${tmp_pcrt}"
   install -m 0644 -o root -g root "${tmp_pcrt}" "${PH_CERT}"
-  install -m 0640 -o root -g "${WORKER_GID}" "${tmp_pkey}" "${PH_KEY}"
-  rm -f "${tmp_pkey}" "${tmp_pcrt}"
-  trap - EXIT
+  install_worker_key "${tmp_pkey}" "${PH_KEY}"
+  rm -f "${tmp_pcrt}"
 fi
 
 log "CubeEgress CA materials ready under ${CA_DIR}:"

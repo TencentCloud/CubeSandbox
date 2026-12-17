@@ -15,9 +15,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import os
 import re
-import socket
 import subprocess
 import threading
 import uuid
@@ -39,7 +37,10 @@ from framework.config import SdkE2EConfig
 from framework.network_probe import (
     TCP_TARGET_IP,
     assert_tcp_blocked,
+    node_ipv4,
     tcp_probe_command,
+    udp_echo_server,
+    udp_probe_command,
 )
 
 INJECT_HEADER = "X-Cube-Node-Local"
@@ -62,24 +63,6 @@ def _require(backend: str, *caps: str) -> None:
         )
 
 
-def _node_ipv4() -> str:
-    override = os.environ.get("SDK_E2E_NODE_IP", "").strip()
-    if override:
-        ipaddress.IPv4Address(override)
-        return override
-    try:
-        out = subprocess.check_output(
-            ["ip", "-4", "route", "get", "1.1.1.1"], text=True
-        )
-    except (OSError, subprocess.CalledProcessError) as exc:
-        pytest.skip(f"cannot determine node IP; set SDK_E2E_NODE_IP ({exc})")
-    match = re.search(r"\bsrc\s+(\S+)", out)
-    if not match:
-        pytest.skip(f"cannot parse node IP from {out!r}; set SDK_E2E_NODE_IP")
-    ipaddress.IPv4Address(match.group(1))
-    return match.group(1)
-
-
 def _cube_dev_network() -> ipaddress.IPv4Network:
     try:
         out = subprocess.check_output(
@@ -97,7 +80,7 @@ def _cube_dev_network() -> ipaddress.IPv4Network:
 
 
 class _EchoHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         payload = json.dumps(
             {
                 "peer": self.client_address[0],
@@ -129,38 +112,6 @@ def _http_server() -> Iterator[int]:
         server.server_close()
 
 
-@contextmanager
-def _udp_server() -> Iterator[int]:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.bind(("0.0.0.0", 0))
-    except OSError as exc:
-        sock.close()
-        pytest.skip(f"cannot bind the node-local UDP listener ({exc})")
-    stop = threading.Event()
-
-    def _serve() -> None:
-        sock.settimeout(0.5)
-        while not stop.is_set():
-            try:
-                data, addr = sock.recvfrom(1024)
-            except TimeoutError:
-                continue
-            except OSError:
-                return
-            if data:
-                sock.sendto(data, addr)
-
-    thread = threading.Thread(target=_serve, daemon=True)
-    thread.start()
-    try:
-        yield int(sock.getsockname()[1])
-    finally:
-        stop.set()
-        sock.close()
-        thread.join(timeout=2)
-
-
 def _http_get(url: str) -> str:
     return (
         "python3 - <<'PY'\n"
@@ -174,27 +125,6 @@ def _http_get(url: str) -> str:
         "    print(body)\n"
         "except Exception as exc:\n"
         "    print('ERROR:%s:%s' % (type(exc).__name__, exc))\n"
-        "PY"
-    )
-
-
-def _udp_probe(host: str, port: int, payload: str) -> str:
-    return (
-        "python3 - <<'PY'\n"
-        "import socket\n"
-        f"host = {host!r}\n"
-        f"port = {port}\n"
-        f"payload = {payload!r}.encode()\n"
-        "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
-        "s.settimeout(5)\n"
-        "try:\n"
-        "    s.sendto(payload, (host, port))\n"
-        "    data, _addr = s.recvfrom(1024)\n"
-        "    print(data.decode())\n"
-        "except Exception as exc:\n"
-        "    print('ERROR:%s:%s' % (type(exc).__name__, exc))\n"
-        "finally:\n"
-        "    s.close()\n"
         "PY"
     )
 
@@ -299,11 +229,11 @@ def test_node_local_direct_tcp_udp(
 ):
     """Plain access reaches the host service and keeps the sandbox source address."""
     _require(sdk_backend, NETWORK_NODE_LOCAL, NETWORK_ALLOW_DENY)
-    node_ip = _node_ipv4()
+    node_ip = node_ipv4()
     sandbox_net = _cube_dev_network()
     payload = f"cube-node-local-{uuid.uuid4().hex[:8]}"
 
-    with _http_server() as http_port, _udp_server() as udp_port:
+    with _http_server() as http_port, udp_echo_server(node_ip, 0, payload) as udp_port:
         adapter = None
         try:
             adapter = create_adapter(
@@ -335,7 +265,7 @@ def test_node_local_direct_tcp_udp(
             )
 
             udp = adapter.run_command(
-                _udp_probe(node_ip, udp_port, payload),
+                udp_probe_command(node_ip, udp_port, payload),
                 timeout=sdk_e2e_config.command_timeout,
             )
             assert_command_ok(udp)
@@ -362,7 +292,7 @@ def test_node_local_direct_icmp(
 ):
     """ICMP echo to the node IP is delivered locally. Skips if the node drops echo."""
     _require(sdk_backend, NETWORK_NODE_LOCAL, NETWORK_ALLOW_DENY)
-    node_ip = _node_ipv4()
+    node_ip = node_ipv4()
     _cube_dev_network()
     if not _node_answers_icmp(node_ip):
         pytest.skip(
@@ -405,7 +335,7 @@ def test_node_local_http_via_cubeegress(
 ):
     """An HTTP rule on the node IP is marked and injected by CubeEgress."""
     _require(sdk_backend, NETWORK_NODE_LOCAL, NETWORK_L7_CUSTOM_PORT)
-    node_ip = _node_ipv4()
+    node_ip = node_ipv4()
     _cube_dev_network()
 
     with _http_server() as http_port:

@@ -828,6 +828,21 @@ pub fn read_request<R: Read>(
     reader: &mut R,
     scratch: &mut Vec<u8>,
 ) -> (ReadRequestOutcome, Option<ParsedRequest>) {
+    read_request_into(state, reader, |needed| {
+        if scratch.len() < needed {
+            scratch.try_reserve(needed - scratch.len()).ok()?;
+            scratch.resize(needed, 0);
+        }
+        Some(&mut scratch[..needed])
+    })
+}
+
+/// The worker supplies aligned storage; keep the public Vec-based entry point.
+pub(super) fn read_request_into<'a, R: Read>(
+    state: &TransmissionState,
+    reader: &mut R,
+    scratch: impl FnOnce(usize) -> Option<&'a mut [u8]>,
+) -> (ReadRequestOutcome, Option<ParsedRequest>) {
     let Some(_guard) = lock_conn(&state.read_lock, state) else {
         return (ReadRequestOutcome::Dead, None);
     };
@@ -876,54 +891,20 @@ pub fn read_request<R: Read>(
     }
 
     let mut pre_error = state.validate_request(cmd, flags, offset, count);
-    if pre_error != 0 {
-        if cmd == NBD_CMD_WRITE && !skip_write_payload(reader, count as usize) {
-            state.mark_dead();
-            return (ReadRequestOutcome::Dead, None);
-        }
-        return (
-            ReadRequestOutcome::Request,
-            Some(ParsedRequest {
-                cookie,
-                cmd,
-                flags,
-                offset,
-                count,
-                pre_error,
-            }),
-        );
-    }
-
-    if cmd == NBD_CMD_READ || cmd == NBD_CMD_WRITE {
-        let needed = count as usize;
-        if scratch.len() < needed {
-            if scratch.try_reserve(needed - scratch.len()).is_err() {
-                pre_error = libc::ENOMEM;
-                if cmd == NBD_CMD_WRITE && !skip_write_payload(reader, needed) {
+    if pre_error == 0 && matches!(cmd, NBD_CMD_READ | NBD_CMD_WRITE) {
+        match scratch(count as usize) {
+            Some(buf) => {
+                if cmd == NBD_CMD_WRITE && !matches!(read_msg_or_eof(reader, buf), Ok(true)) {
                     state.mark_dead();
                     return (ReadRequestOutcome::Dead, None);
                 }
-                return (
-                    ReadRequestOutcome::Request,
-                    Some(ParsedRequest {
-                        cookie,
-                        cmd,
-                        flags,
-                        offset,
-                        count,
-                        pre_error,
-                    }),
-                );
             }
-            scratch.resize(needed, 0);
+            None => pre_error = libc::ENOMEM,
         }
-        if cmd == NBD_CMD_WRITE
-            && needed > 0
-            && !matches!(read_msg_or_eof(reader, &mut scratch[..needed]), Ok(true))
-        {
-            state.mark_dead();
-            return (ReadRequestOutcome::Dead, None);
-        }
+    }
+    if pre_error != 0 && cmd == NBD_CMD_WRITE && !skip_write_payload(reader, count as usize) {
+        state.mark_dead();
+        return (ReadRequestOutcome::Dead, None);
     }
 
     (
@@ -934,7 +915,7 @@ pub fn read_request<R: Read>(
             flags,
             offset,
             count,
-            pre_error: 0,
+            pre_error,
         }),
     )
 }
