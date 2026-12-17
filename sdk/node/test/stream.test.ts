@@ -150,6 +150,21 @@ describe("parseNdjsonStream", () => {
     expect(ex.logs.stdout).toEqual(["a\n", "b\n"]);
   });
 
+  it("skips non-object JSON lines but keeps valid ones", async () => {
+    const ex = new Execution();
+    const chunks = [
+      "null\n",
+      "42\n",
+      '"hello"\n',
+      "[1,2]\n",
+      '{"type":"stdout","text":"b\\n"}\n',
+    ];
+    await parseNdjsonStream(streamFromChunks(chunks), ex);
+    expect(ex.logs.stdout).toEqual(["b\n"]);
+    expect(ex.results).toEqual([]);
+    expect(ex.error).toBeNull();
+  });
+
   it("forwards callbacks while streaming", async () => {
     const ex = new Execution();
     const stdout: string[] = [];
