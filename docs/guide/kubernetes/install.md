@@ -359,8 +359,11 @@ CubeTemplateCenter (the `component-otelcol` Service) and on the cube-node Pod
 inherit), so the same `helm upgrade --install` rolls those Pods once. The
 Collectors add the cluster and node resource attributes, export to Tempo (or
 `observability.traces.otlpEndpoint`), and write span metrics to Prometheus for
-the `cubesandbox-traces` Grafana dashboard. Set `observability.traces.enabled=false`
-and re-apply to turn tracing off.
+the `cubesandbox-traces` Grafana dashboard. When `observability.traces.otlpEndpoint`
+is set to an external receiver, the chart skips deploying the in-cluster Tempo,
+its Grafana datasource, and the `cubesandbox-traces` dashboard (configure a
+Tempo datasource in Grafana if you want to query external traces there). Set
+`observability.traces.enabled=false` and re-apply to turn tracing off.
 
 To export straight to your own OTLP/**gRPC** receiver instead, add
 `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) with

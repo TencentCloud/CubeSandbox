@@ -212,6 +212,13 @@ bundled_tempo() {
   return 1
 }
 
+run_grafana() {
+  if bundled_tempo; then
+    export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
+  fi
+  "${SCRIPT_DIR}/grafana/install.sh" "$@"
+}
+
 usage() {
   cat <<'EOF'
 Usage: ./deploy/one-click/observability/install.sh <command> [sub-action]
@@ -312,7 +319,6 @@ install_backend() {
   if bundled_tempo; then
     log "=== Installing Tempo ${TEMPO_VERSION} (OTLP/gRPC :4417) for traces ==="
     "${SCRIPT_DIR}/tempo/install.sh" install
-    export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
   else
     "${SCRIPT_DIR}/tempo/install.sh" uninstall >/dev/null 2>&1 || true
   fi
@@ -330,7 +336,7 @@ install_backend() {
   else
     export CUBE_LOGS_ENABLED=0
   fi
-  "${SCRIPT_DIR}/grafana/install.sh" install
+  run_grafana install
 
   if logs_enabled; then
     if [[ "${backend}" == "loki" ]]; then
@@ -394,10 +400,10 @@ install_cvm() {
   else
     clear_logs_env
   fi
+  if [[ "${no_bundled_tempo}" == "1" ]] && bundled_tempo; then
+    die "CUBE_TRACES_ENABLED=1 requires an external CUBE_TRACES_OTLP_ENDPOINT when external metrics/logs backends are configured (no bundled Tempo is deployed in this topology)"
+  fi
   if traces_enabled && [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]]; then
-    if [[ "${no_bundled_tempo}" == "1" ]]; then
-      die "CUBE_TRACES_ENABLED=1 requires CUBE_TRACES_OTLP_ENDPOINT when external metrics/logs backends are configured (no bundled Tempo is deployed in this topology)"
-    fi
     if [[ -n "${control_ip}" ]]; then
       export CUBE_TRACES_OTLP_ENDPOINT="http://${control_ip}:4417"
       log "auto-derived CUBE_TRACES_OTLP_ENDPOINT=${CUBE_TRACES_OTLP_ENDPOINT} from one-click control plane IP"
@@ -619,7 +625,6 @@ render_configs() {
       local traces_otlp="${CUBE_TRACES_OTLP_ENDPOINT:-}"
       if bundled_tempo; then
         "${SCRIPT_DIR}/tempo/install.sh" render
-        export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
       fi
       if traces_enabled && [[ -z "${traces_otlp}" ]]; then
         traces_otlp="$(local_tempo_otlp_url)"
@@ -643,7 +648,7 @@ render_configs() {
       else
         export CUBE_LOGS_ENABLED=0
       fi
-      "${SCRIPT_DIR}/grafana/install.sh" render
+      run_grafana render
       ;;
     cvm|otelcol)
       "${SCRIPT_DIR}/otelcol/install.sh" render
@@ -664,10 +669,7 @@ render_configs() {
       "${SCRIPT_DIR}/tempo/install.sh" render
       ;;
     grafana)
-      if bundled_tempo; then
-        export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
-      fi
-      "${SCRIPT_DIR}/grafana/install.sh" render
+      run_grafana render
       ;;
     *)
       die "unknown render target: ${target} (expected all|cvm|prometheus|alertmanager|loki|es|tempo|grafana)"
@@ -754,16 +756,10 @@ case "${cmd}" in
     "${SCRIPT_DIR}/tempo/install.sh" "${1:-install}"
     ;;
   grafana)
-    if bundled_tempo; then
-      export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
-    fi
-    "${SCRIPT_DIR}/grafana/install.sh" "${1:-install}"
+    run_grafana "${1:-install}"
     ;;
   dashboards|import-dashboards)
-    if bundled_tempo; then
-      export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
-    fi
-    "${SCRIPT_DIR}/grafana/install.sh" dashboards
+    run_grafana dashboards
     ;;
   status|check)
     check_status

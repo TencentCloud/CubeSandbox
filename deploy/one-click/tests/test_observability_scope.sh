@@ -568,7 +568,8 @@ assert_tempo_listen "127.0.0.1:4417" CUBE_SANDBOX_NODE_IP=198.51.100.10
 assert_tempo_listen "127.0.0.1:4417"
 assert_tempo_listen "10.0.0.10:4517" CUBE_TEMPO_OTLP_LISTEN_ADDRESS=10.0.0.10:4517
 
-# Control-plane with external metrics/logs backend and no CUBE_TRACES_OTLP_ENDPOINT must fail loudly.
+# Control-plane with external metrics/logs backend and no external trace receiver must fail loudly
+# (both when CUBE_TRACES_OTLP_ENDPOINT is empty and when explicitly set to the bundled Tempo address).
 if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
   ONE_CLICK_DEPLOY_ROLE=control \
@@ -577,5 +578,15 @@ if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   CUBE_TRACES_ENABLED=1 \
   bash "${OBS_INSTALLER}" auto >/dev/null 2>&1; then
   fail "control node with external metrics backend and no CUBE_TRACES_OTLP_ENDPOINT must fail"
+fi
+if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=control \
+  ONE_CLICK_CONTROL_PLANE_IP=10.0.0.10 \
+  CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://10.0.0.20:9092/api/v1/otlp \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_TRACES_OTLP_ENDPOINT=http://10.0.0.10:4417 \
+  bash "${OBS_INSTALLER}" auto >/dev/null 2>&1; then
+  fail "control node with external metrics backend and bundled Tempo address must fail"
 fi
 echo "OK traces are opt-in, bundle Tempo, and provision the traces dashboard"

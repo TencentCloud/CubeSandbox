@@ -489,6 +489,7 @@ trace_env() {
     source "$1/lib/common.sh"
     shift
     export "$@"
+    snapshot_one_click_observability_intent /nonexistent
     resolve_one_click_trace_env
     printf "%s|%s|%s|%s|%s|%s\n" \
       "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" \

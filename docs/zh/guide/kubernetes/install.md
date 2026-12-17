@@ -351,7 +351,7 @@ observability:
     otlpEndpoint: ""
 ```
 
-chart 会为 CubeAPI、CubeMaster、CubeTemplateCenter（指向 `component-otelcol` Service）以及 cube-node Pod（指向节点 IP 上的 `node-otelcol`，Cubelet 及其启动的 CubeShim 继承该设置）设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`，因此同一条 `helm upgrade --install` 会滚动一次这些 Pod。Collector 补充集群与节点资源属性，导出到 Tempo（或 `observability.traces.otlpEndpoint`），并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。将 `observability.traces.enabled=false` 后重新应用即可关闭。
+chart 会为 CubeAPI、CubeMaster、CubeTemplateCenter（指向 `component-otelcol` Service）以及 cube-node Pod（指向节点 IP 上的 `node-otelcol`，Cubelet 及其启动的 CubeShim 继承该设置）设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`，因此同一条 `helm upgrade --install` 会滚动一次这些 Pod。Collector 补充集群与节点资源属性，导出到 Tempo（或 `observability.traces.otlpEndpoint`），并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。当显式配置外部 `observability.traces.otlpEndpoint` 时，chart 不再部署集群内 Tempo，也不会预置 Tempo 数据源与 `cubesandbox-traces` 看板（如需在 Grafana 中查询外部追踪，请自行配置外部 Tempo 数据源）。将 `observability.traces.enabled=false` 后重新应用即可关闭。
 
 若要直接导出到自备的 OTLP/**gRPC** 接收端，可在对应组件的 `env` 数组（`controlPlane.api.env`、`controlPlane.master.env`、`controlPlane.templateCenter.env`、`cubeNode.env`）中添加 `OTEL_EXPORTER_OTLP_ENDPOINT`（或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`），取值为 `http://<receiver-host>:<OTLP-gRPC-port>`，chart 不会再改动该组件的导出地址。组件的 `env` 数组会**替换** chart 默认值，请保留 chart 已为该组件设置的条目。
 

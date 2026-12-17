@@ -158,6 +158,9 @@ jobs:
           python3 CubeObservability/prometheus/test_alerts.py
           docker run --rm --entrypoint promtool -v "${PWD}:/work:ro" \
             prom/prometheus:v3.13.4 check rules /work/CubeObservability/prometheus/alerts.yml
+      - name: Run observability chart guards
+        shell: bash
+        run: bash deploy/kubernetes/chart/scripts/test-observability-guards.sh
       - name: Validate Helm Collector configs
         shell: bash
         run: |

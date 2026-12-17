@@ -595,20 +595,6 @@ one_click_toggle_explicit() {
   return 1
 }
 
-one_click_obs_snapshot_loaded() {
-  [[ "$(declare -p ONE_CLICK_OBS_DOTENV_PRESENT 2>/dev/null || true)" == "declare -A"* || \
-     "$(declare -p ONE_CLICK_OBS_ENV_SNAPSHOT 2>/dev/null || true)" == "declare -A"* ]]
-}
-
-one_click_obs_key_explicit() {
-  local key="$1"
-  if ! one_click_obs_snapshot_loaded; then
-    # Direct standalone call without snapshot: treat env values as explicit.
-    return 0
-  fi
-  one_click_observability_intent_declared "${key}"
-}
-
 # Map CUBE_TRACES_ENABLED / CUBE_TRACES_GUEST_ENABLED onto the variables the
 # components read: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and CUBE_GUEST_TRACE.
 resolve_one_click_trace_env() {
@@ -625,7 +611,7 @@ resolve_one_click_trace_env() {
     *) die "CUBE_TRACES_GUEST_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_GUEST_ENABLED}')" ;;
   esac
   if [[ "${enabled}" == "1" && "${ONE_CLICK_ENABLE_OBSERVABILITY:-0}" != "1" ]]; then
-    if one_click_obs_key_explicit CUBE_TRACES_ENABLED; then
+    if one_click_observability_intent_declared CUBE_TRACES_ENABLED; then
       die "CUBE_TRACES_ENABLED=1 requires ONE_CLICK_ENABLE_OBSERVABILITY=1"
     fi
     warn "ONE_CLICK_ENABLE_OBSERVABILITY=0 disables previously persisted CUBE_TRACES_ENABLED=1"
@@ -635,7 +621,7 @@ resolve_one_click_trace_env() {
     CUBE_TRACES_GUEST_ENABLED=0
   fi
   if [[ "${guest}" == "1" && "${enabled}" != "1" ]]; then
-    if one_click_obs_key_explicit CUBE_TRACES_GUEST_ENABLED; then
+    if one_click_observability_intent_declared CUBE_TRACES_GUEST_ENABLED; then
       die "CUBE_TRACES_GUEST_ENABLED=1 requires CUBE_TRACES_ENABLED=1"
     fi
     warn "CUBE_TRACES_ENABLED=0 disables previously persisted CUBE_TRACES_GUEST_ENABLED=1"

@@ -1127,7 +1127,9 @@ cubeProxy:
     listen: "0.0.0.0:18082"
   # Sandbox data-plane tracing via OTLP/HTTP JSON (opt-in).
   tracing:
-    # Set a plain HTTP OTLP/JSON URL to enable. Leave empty to disable.
+    # Explicit plain HTTP OTLP/JSON URL overrides observability.traces.enabled.
+    # When empty, follows observability.enabled + observability.traces.enabled
+    # (auto-wired to component-otelcol :4318/v1/traces); otherwise disabled.
     # Example: http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces.
     endpoint: ""
     serviceName: cube-proxy
