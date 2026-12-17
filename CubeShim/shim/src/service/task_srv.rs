@@ -387,10 +387,22 @@ impl Task for TaskService {
                 Error::Other(format!("Init sandbox config failed:{}", e))
             })?;
 
-            sb.create_sandbox(&trace).await.map_err(|e| {
-                errf!(self.log, "Create sandbox failed:{}", e.clone());
-                Error::Other(format!("Create sandbox failed:{}", e))
-            })?;
+            // Forward the caller's remaining budget (its ttrpc request
+            // timeout minus the time this handler already spent) to this
+            // create call only: the restore path's post-thaw agent reset
+            // widens its fixed 3 s window to that deadline, so a guest that
+            // settles slowly is not failed inside the shim while the
+            // caller's own create budget is still running. The budget is a
+            // call parameter and never stored on the sandbox, so later
+            // Update-driven rollbacks keep their fixed windows.
+            let restore_budget_ns = sb::remaining_budget_nanos(ctx.timeout_nano, &start);
+
+            sb.create_sandbox(&trace, restore_budget_ns)
+                .await
+                .map_err(|e| {
+                    errf!(self.log, "Create sandbox failed:{}", e.clone());
+                    Error::Other(format!("Create sandbox failed:{}", e))
+                })?;
         }
 
         infof!(

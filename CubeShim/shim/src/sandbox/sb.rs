@@ -63,7 +63,10 @@ const RECONNECT_BACKOFF_MS: u64 = 200;
 /// single attempt parks (connect_agent has no internal timeout). With the
 /// 3 s RPC timeout, a hung agent gets ~3 attempts rather than all 5.
 /// Fast-failing attempts exhaust RECONNECT_ATTEMPTS in ~1 s; this deadline
-/// only binds when an attempt hangs.
+/// only binds when an attempt hangs. Only the restore path widens it, to
+/// the Task.Create caller's remaining budget that the create passes down
+/// explicitly (see [`Self::connect_agent_with_retry`]); a cold boot keeps
+/// the fixed deadline.
 const RECONNECT_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How often the snapshot recovery task re-checks the lease and retries a
@@ -84,6 +87,52 @@ fn freeze_rpc_context() -> Context {
 /// Outer `tokio::time::timeout` backstop for the same calls; must sit strictly
 /// above [`FREEZE_RPC_TIMEOUT`], which is the timer that normally ends the call.
 const FREEZE_CALL_BACKSTOP: Duration = Duration::from_secs(FREEZE_RPC_TIMEOUT.as_secs() + 2);
+
+/// Widen a deadline to the caller's remaining budget (the ttrpc request
+/// timeout the shim's Task.Create receives and passes down explicitly for
+/// its own connect+reset sequence). A zero or negative budget means the
+/// caller set no deadline and keeps `base`; the result never shortens
+/// `base`, so paths without a budget behave exactly as before.
+fn widen_deadline(base: Duration, budget_ns: Option<i64>) -> Duration {
+    match budget_ns {
+        Some(ns) if ns > 0 => base.max(Duration::from_nanos(ns as u64)),
+        _ => base,
+    }
+}
+
+/// The caller's budget still left for this create: the ttrpc request
+/// timeout minus the time the Task.Create handler already spent. Clamped
+/// at zero; `None` means the caller set no deadline.
+pub(crate) fn remaining_budget_nanos(timeout_nano: i64, started: &Instant) -> Option<i64> {
+    if timeout_nano <= 0 {
+        return None;
+    }
+    Some((timeout_nano - started.elapsed().as_nanos() as i64).max(0))
+}
+
+/// Deadline for the connect+reset sequence. Only a restore widens the
+/// fixed [`RECONNECT_DEADLINE`] to the create's remaining caller budget:
+/// a cold boot (restore == false) keeps the fixed deadline no matter what
+/// budget the create carries, so a hung cold-start agent still fails in
+/// the same bounded window as before.
+fn reconnect_deadline(restore: bool, budget_ns: Option<i64>) -> Duration {
+    if restore {
+        widen_deadline(RECONNECT_DEADLINE, budget_ns)
+    } else {
+        RECONNECT_DEADLINE
+    }
+}
+
+/// Per-RPC window for the post-restore reset RPCs: the shim's fixed
+/// Context widened to the create's remaining caller budget (never
+/// shortened; without a budget the fixed window is kept).
+fn reset_rpc_timeout_nano(base_timeout_nano: i64, budget_ns: Option<i64>) -> i64 {
+    widen_deadline(
+        Duration::from_nanos(base_timeout_nano.max(0) as u64),
+        budget_ns,
+    )
+    .as_nanos() as i64
+}
 
 #[derive(PartialEq, Eq)]
 enum SandBoxState {
@@ -347,9 +396,18 @@ impl SandBox {
     /// transient surfaces both at the connect handshake and at the first
     /// RPC. What follows the first RPC is not retried: it is not idempotent,
     /// and reset_guest passing is the signal that the guest can serve again.
-    /// A restored guest whose agent is dead pays the full 10 s deadline
-    /// before the create or resume fails.
-    async fn connect_agent_with_retry(&mut self, restore: bool) -> CResult<()> {
+    /// A restored guest whose agent is dead pays the full deadline before
+    /// the create or resume fails: 10 s by default, or the Task.Create
+    /// caller's remaining budget when the caller passed one for this
+    /// create — the caller already reserved that time for the create. The
+    /// budget is scoped to this call via `budget_ns` and is never stored
+    /// on the sandbox, so later restore paths (e.g. the Update-driven
+    /// rollback) keep the fixed windows.
+    async fn connect_agent_with_retry(
+        &mut self,
+        restore: bool,
+        budget_ns: Option<i64>,
+    ) -> CResult<()> {
         // One stat for the whole sequence: a failed attempt that a later one
         // supersedes must not record an Err.
         let mut stat =
@@ -363,7 +421,7 @@ impl SandBox {
                 let res: CResult<()> = async {
                     self.connect_agent().await?;
                     if restore {
-                        self.reset_guest().await?;
+                        self.reset_guest(budget_ns).await?;
                     }
                     Ok(())
                 }
@@ -385,7 +443,13 @@ impl SandBox {
                 }
             }
         };
-        let res = match tokio::time::timeout(RECONNECT_DEADLINE, retry).await {
+        // On the restore path the deadline widens to this create's
+        // remaining caller budget: a guest that answers the first RPC
+        // after tens of seconds of settling succeeds where the fixed 10 s
+        // deadline would fail the create. A cold boot keeps the fixed
+        // deadline (see [`reconnect_deadline`]).
+        let deadline = reconnect_deadline(restore, budget_ns);
+        let res = match tokio::time::timeout(deadline, retry).await {
             Ok(res) => res,
             Err(_) => Err(format!(
                 "agent reconnect exceeded the deadline (last attempt: {})",
@@ -608,11 +672,18 @@ impl SandBox {
             .map(|entry| normalize_dns_for_agent(&entry))
             .collect()
     }
-    async fn reset_guest(&mut self) -> CResult<()> {
+    async fn reset_guest(&mut self, budget_ns: Option<i64>) -> CResult<()> {
         if self.client.is_none() {
             errf!(self.log, "client is None in reset_guest");
             return Err(format!("client is None"));
         }
+        // The first RPC lands while the guest is still settling after the
+        // thaw, which can take longer than the shim's fixed 3 s Context;
+        // widen to this create's remaining caller budget when one was
+        // passed (the budget lives only in the call parameters, so a later
+        // rollback keeps the fixed window).
+        let mut ctx = self.ctx.clone();
+        ctx.timeout_nano = reset_rpc_timeout_nano(self.ctx.timeout_nano, budget_ns);
         let client = self.client.as_ref().unwrap().lock().await;
         let tm = Utc::now();
 
@@ -623,7 +694,7 @@ impl SandBox {
         };
 
         client
-            .set_guest_date_time(self.ctx.clone(), &req)
+            .set_guest_date_time(ctx.clone(), &req)
             .await
             .map_err(|e| format!("reset guest time failed:{}", e))?;
 
@@ -634,13 +705,22 @@ impl SandBox {
         };
 
         client
-            .reseed_random_dev(self.ctx.clone(), &req)
+            .reseed_random_dev(ctx, &req)
             .await
             .map_err(|e| format!("reset reseed random dev failed:{}", e))?;
         Ok(())
     }
 
-    pub async fn create_sandbox(&mut self, trace: &Trace) -> CResult<()> {
+    /// Restore/connect the agent for this create. `restore_budget_ns` is
+    /// the Task.Create caller's remaining budget (its ttrpc request timeout
+    /// minus the handler's elapsed time); it applies only when this create
+    /// thaws a restored snapshot, is consumed by the connect+reset sequence
+    /// of this call, and is never stored on the sandbox.
+    pub async fn create_sandbox(
+        &mut self,
+        trace: &Trace,
+        restore_budget_ns: Option<i64>,
+    ) -> CResult<()> {
         self.conf.vm_res.validate_host_arch()?;
         let snapshot = self.start_vm(trace).await?;
 
@@ -653,7 +733,7 @@ impl SandBox {
 
         trace
             .start(telemetry::SPAN_AGENT_CONNECT)
-            .run(self.connect_agent_with_retry(snapshot))
+            .run(self.connect_agent_with_retry(snapshot, restore_budget_ns))
             .await?;
 
         infof!(self.log, "agent is ready");
@@ -2665,7 +2745,12 @@ impl SandBox {
         trace
             .start(telemetry::SPAN_ROLLBACK_RECONNECT)
             .run(async {
-                self.connect_agent_with_retry(true).await?;
+                // The rollback path keeps the fixed windows: it never
+                // inherits the Task.Create budget (that value is scoped to
+                // its own create call and is not stored on the sandbox).
+                // If the Update caller's own budget ever needs to apply
+                // here, pass it explicitly instead.
+                self.connect_agent_with_retry(true, None).await?;
 
                 let client = self.client.as_ref().ok_or("client is None")?;
 
@@ -2812,6 +2897,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::os::fd::IntoRawFd;
     use std::sync::Arc;
+    use std::time::Instant;
     use tokio::sync::mpsc::channel;
     use tokio::sync::Mutex;
 
@@ -2830,8 +2916,9 @@ mod tests {
     use super::SandBoxState;
     use super::Trace;
     use super::{
-        freeze_rpc_context, SnapshotFreezeState, SnapshotHold, SnapshotMode,
-        ERR_FREEZE_UNSUPPORTED, ERR_ROOTFS_UNSUPPORTED, FREEZE_CALL_BACKSTOP, FREEZE_RPC_TIMEOUT,
+        freeze_rpc_context, reconnect_deadline, remaining_budget_nanos, reset_rpc_timeout_nano,
+        widen_deadline, SnapshotFreezeState, SnapshotHold, SnapshotMode, ERR_FREEZE_UNSUPPORTED,
+        ERR_ROOTFS_UNSUPPORTED, FREEZE_CALL_BACKSTOP, FREEZE_RPC_TIMEOUT, RECONNECT_DEADLINE,
     };
     use crate::hypervisor::config::HypConfig;
     use crate::hypervisor::cube_hypervisor::CubeHypervisor;
@@ -2840,6 +2927,94 @@ mod tests {
     fn new_ut_sandbox() -> SandBox {
         let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
         SandBox::new("ut".to_string(), Log::default(), false, tx)
+    }
+
+    #[test]
+    fn reset_window_keeps_the_fixed_deadline_without_a_caller_budget() {
+        assert_eq!(widen_deadline(RECONNECT_DEADLINE, None), RECONNECT_DEADLINE);
+        assert_eq!(
+            widen_deadline(RECONNECT_DEADLINE, Some(0)),
+            RECONNECT_DEADLINE
+        );
+    }
+
+    #[test]
+    fn reset_window_widens_to_the_caller_budget_and_never_shortens() {
+        let budget = 90 * 1000 * 1000 * 1000; // 90 s, as containerd forwards it
+        assert_eq!(
+            widen_deadline(RECONNECT_DEADLINE, Some(budget)),
+            std::time::Duration::from_nanos(budget as u64)
+        );
+        // A smaller (or negative) budget must not tighten the fixed deadline.
+        assert_eq!(
+            widen_deadline(RECONNECT_DEADLINE, Some(500)),
+            RECONNECT_DEADLINE
+        );
+        assert_eq!(
+            widen_deadline(RECONNECT_DEADLINE, Some(-7)),
+            RECONNECT_DEADLINE
+        );
+    }
+
+    /// Regression: a restore path called without a budget — e.g. the
+    /// Update-driven rollback reconnect, which must never inherit the
+    /// Task.Create caller's budget — keeps the fixed 10 s reconnect
+    /// deadline and the fixed 3 s reset-RPC window.
+    #[test]
+    fn restore_path_without_a_budget_keeps_the_fixed_windows() {
+        assert_eq!(reconnect_deadline(true, None), RECONNECT_DEADLINE);
+        let base_rpc = 3 * 1000 * 1000 * 1000; // the shim's fixed 3 s window
+        assert_eq!(reset_rpc_timeout_nano(base_rpc, None), base_rpc);
+    }
+
+    /// Regression: the rollback reconnect carrying a small budget (the
+    /// Update caller's 2 s) must not tighten — and must not be able to
+    /// exceed — the fixed windows either.
+    #[test]
+    fn restore_path_with_a_small_budget_never_shortens_the_fixed_windows() {
+        let small = 2 * 1000 * 1000 * 1000; // 2 s, CubeMaster's Update budget
+        assert_eq!(reconnect_deadline(true, Some(small)), RECONNECT_DEADLINE);
+        let base_rpc = 3 * 1000 * 1000 * 1000;
+        assert_eq!(reset_rpc_timeout_nano(base_rpc, Some(small)), base_rpc);
+    }
+
+    #[test]
+    fn restore_path_widens_to_the_create_budget() {
+        let budget = 90 * 1000 * 1000 * 1000; // 90 s
+        assert_eq!(
+            reconnect_deadline(true, Some(budget)),
+            std::time::Duration::from_nanos(budget as u64)
+        );
+        let base_rpc = 3 * 1000 * 1000 * 1000;
+        assert_eq!(reset_rpc_timeout_nano(base_rpc, Some(budget)), budget);
+    }
+
+    /// Regression: a cold boot (restore == false) ignores the caller
+    /// budget entirely — the fixed 10 s reconnect deadline still applies,
+    /// so a hung cold-start agent fails in the same bounded window as
+    /// before.
+    #[test]
+    fn cold_start_ignores_the_create_budget() {
+        let budget = 600 * 1000 * 1000 * 1000; // 600 s, CubeMaster's default create budget
+        assert_eq!(reconnect_deadline(false, Some(budget)), RECONNECT_DEADLINE);
+        assert_eq!(reconnect_deadline(false, None), RECONNECT_DEADLINE);
+    }
+
+    #[test]
+    fn remaining_budget_is_the_timeout_minus_elapsed_time() {
+        assert_eq!(remaining_budget_nanos(0, &Instant::now()), None);
+        assert_eq!(remaining_budget_nanos(-5, &Instant::now()), None);
+
+        let started = Instant::now();
+        let budget = 120 * 1000 * 1000 * 1000;
+        let left = remaining_budget_nanos(budget, &started).expect("budget expected");
+        assert!(left > 0 && left <= budget);
+
+        // Already past the deadline clamps at zero instead of going
+        // negative (which widen_deadline would treat as "no budget").
+        let started = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(remaining_budget_nanos(1, &started), Some(0));
     }
 
     /// Drops the peer so every agent RPC on this client fails immediately.
