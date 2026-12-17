@@ -1001,7 +1001,8 @@ for _asset in \
   grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-network.json \
   grafana/dashboards/cubesandbox-logs.json \
-  grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
+  grafana/dashboards/cubesandbox-logs-elasticsearch.json \
+  prometheus/alerts.yml; do
   ensure_file "${PACKAGE_ROOT}/CubeObservability/${_asset}"
 done
 
@@ -1096,7 +1097,8 @@ for _asset in \
   grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-network.json \
   grafana/dashboards/cubesandbox-logs.json \
-  grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
+  grafana/dashboards/cubesandbox-logs-elasticsearch.json \
+  prometheus/alerts.yml; do
   ensure_file "${DIST_ROOT}/CubeObservability/${_asset}"
 done
 find "${DIST_ROOT}/observability" -type f -name "*.sh" -exec chmod +x {} \;

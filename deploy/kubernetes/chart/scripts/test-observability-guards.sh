@@ -323,3 +323,43 @@ grep -Fq '"title": "Component logs"' \
 grep -Fq '"title": "Component logs"' \
   "$CHART_DIR/files/cube-observability/grafana/dashboards/cubesandbox-logs-elasticsearch.json"
 echo "OK dashboards are valid JSON, in sync, and expose the component-log row"
+
+# Prometheus alerting rules: source/chart sync, default loading, opt-out,
+# Alertmanager wiring, and PrometheusRule CRD rendering.
+ALERTS_SRC="$REPO_ROOT/CubeObservability/prometheus/alerts.yml"
+ALERTS_CHART="$CHART_DIR/files/cube-observability/prometheus/alerts.yml"
+if ! cmp -s "$ALERTS_SRC" "$ALERTS_CHART"; then
+  echo "alert rules drift: $ALERTS_SRC and $ALERTS_CHART differ" >&2
+  exit 1
+fi
+grep -Fq '/etc/prometheus/*-alerts.yml' "$TMP_DIR/default.yaml"
+grep -Fq 'cubesandbox-alerts.yml:' "$TMP_DIR/default.yaml"
+grep -Fq 'CubeComponentDown' "$TMP_DIR/default.yaml"
+if grep -Fq 'kind: PrometheusRule' "$TMP_DIR/default.yaml"; then
+  echo "PrometheusRule CRD must remain opt-in by default" >&2
+  exit 1
+fi
+render --set observability.alerts.enabled=false > "$TMP_DIR/alerts-off.yaml"
+if grep -Fq 'cubesandbox-alerts.yml:' "$TMP_DIR/alerts-off.yaml"; then
+  echo "built-in alert rules must not mount when observability.alerts.enabled=false" >&2
+  exit 1
+fi
+render --set 'observability.alerts.alertmanagerUrl=https://am.example.com:9093/alertmanager/' > "$TMP_DIR/alerts-am.yaml"
+grep -Fq 'scheme: https' "$TMP_DIR/alerts-am.yaml"
+grep -Fq 'path_prefix: "/alertmanager"' "$TMP_DIR/alerts-am.yaml"
+grep -Fq '"am.example.com:9093"' "$TMP_DIR/alerts-am.yaml"
+if render --set 'observability.alerts.alertmanagerUrl=ftp://bad:9093' > "$TMP_DIR/alerts-bad-am.yaml" 2> "$TMP_DIR/alerts-bad-am.err"; then
+  echo "invalid alertmanagerUrl must fail Helm rendering" >&2
+  exit 1
+fi
+grep -Fq 'observability.alerts.alertmanagerUrl must be an http:// or https:// URL' "$TMP_DIR/alerts-bad-am.err"
+render \
+  --set observability.backend.enabled=false \
+  --set observability.metrics.otlpEndpoint=http://prom.example:9092/api/v1/otlp \
+  --set observability.alerts.prometheusRule.enabled=true \
+  --set observability.alerts.prometheusRule.labels.release=kube-prometheus-stack \
+  > "$TMP_DIR/prom-rule.yaml"
+grep -Fq 'kind: PrometheusRule' "$TMP_DIR/prom-rule.yaml"
+grep -Fq 'release: kube-prometheus-stack' "$TMP_DIR/prom-rule.yaml"
+grep -Fq 'CubeComponentDown' "$TMP_DIR/prom-rule.yaml"
+echo "OK Prometheus alert rules, Alertmanager URL, and PrometheusRule CRD verified"

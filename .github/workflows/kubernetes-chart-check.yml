@@ -151,6 +151,7 @@ jobs:
           done
           python3 CubeObservability/grafana/generate_dashboards.py --check
           python3 CubeObservability/grafana/test_dashboards.py
+          python3 CubeObservability/prometheus/test_alerts.py
       - name: Validate Helm Collector configs
         shell: bash
         run: |

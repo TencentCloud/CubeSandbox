@@ -350,6 +350,39 @@ env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
 [[ -f "${TMP_DIR}/prom.yml" ]] || fail "caller CUBE_PROMETHEUS_CONFIG_OUTPUT must win over .one-click.env"
 grep -Fq 'binding Prometheus to 127.0.0.1:9092' "${prom_render_log}" || \
   fail "prometheus render must note loopback fallback for non-private CUBE_SANDBOX_NODE_IP"
+grep -Fq 'rule_files:' "${TMP_DIR}/prom.yml" || \
+  fail "prometheus render must include rule_files by default"
+grep -Fq '/etc/cube-sandbox/prometheus/rules/*.yml' "${TMP_DIR}/prom.yml" || \
+  fail "prometheus render must point rule_files to /etc/cube-sandbox/prometheus/rules/*.yml"
+if grep -Fq 'alerting:' "${TMP_DIR}/prom.yml"; then
+  fail "prometheus render must omit alerting when CUBE_ALERTMANAGER_URL is unset"
+fi
+
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE="${prom_env_file}" \
+  CUBE_ALERTS_ENABLED=0 \
+  CUBE_PROMETHEUS_CONFIG_OUTPUT="${TMP_DIR}/prom-no-alerts.yml" \
+  bash "${PROM_INSTALLER}" render 2>/dev/null || fail "prometheus render with CUBE_ALERTS_ENABLED=0 failed"
+if grep -Fq 'rule_files:' "${TMP_DIR}/prom-no-alerts.yml"; then
+  fail "prometheus render must omit rule_files when CUBE_ALERTS_ENABLED=0"
+fi
+
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE="${prom_env_file}" \
+  CUBE_ALERTMANAGER_URL="https://am.example.com:9093/alertmanager/" \
+  CUBE_PROMETHEUS_CONFIG_OUTPUT="${TMP_DIR}/prom-am.yml" \
+  bash "${PROM_INSTALLER}" render 2>/dev/null || fail "prometheus render with CUBE_ALERTMANAGER_URL failed"
+grep -Fq 'scheme: https' "${TMP_DIR}/prom-am.yml" || fail "alertmanager scheme missing"
+grep -Fq 'path_prefix: "/alertmanager"' "${TMP_DIR}/prom-am.yml" || fail "alertmanager path_prefix missing"
+grep -Fq -- '- "am.example.com:9093"' "${TMP_DIR}/prom-am.yml" || fail "alertmanager target missing"
+
+if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE="${prom_env_file}" \
+  CUBE_ALERTMANAGER_URL="ftp://invalid:9093" \
+  CUBE_PROMETHEUS_CONFIG_OUTPUT="${TMP_DIR}/prom-bad-am.yml" \
+  bash "${PROM_INSTALLER}" render 2>/dev/null; then
+  fail "prometheus render must reject non-http(s) CUBE_ALERTMANAGER_URL"
+fi
 
 # Grafana datasource URLs alone must not flip obs_logs_enabled on (so
 # observability/install.sh does not deploy a log backend unexpectedly).

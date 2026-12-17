@@ -1757,6 +1757,20 @@ observability:
       existingSecret: ""
       authorizationKey: logs-authorization
       tenantIdKey: ""
+  alerts:
+    # Load built-in Prometheus alerting rules into the bundled Prometheus server.
+    enabled: true
+    # Optional external Alertmanager URL (e.g. http://alertmanager.monitoring:9093)
+    # used by the bundled Prometheus server.
+    alertmanagerUrl: ""
+    # Optional Prometheus Operator PrometheusRule CRD for clusters running an
+    # external kube-prometheus-stack (works even when backend.enabled=false).
+    prometheusRule:
+      enabled: false
+      labels: {}
+    # Optional list of additional Prometheus rule groups appended to the bundled
+    # Prometheus config and PrometheusRule CRD.
+    extraRules: []
   backend:
     # Deploy in-cluster Prometheus (:9092) + selected log backend + Grafana (:3001)
     # on control-plane nodes when observability.enabled=true. Set to false when

@@ -283,7 +283,7 @@ kubectl get secret -n cube-system \
 - **切换为 Elasticsearch**：将 `--set observability.logs.backend=loki` 改为 `--set observability.logs.backend=elasticsearch`。
 - **组件指标（默认开启）**：控制面 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取本节点上 `observability.metrics.components.targets` 中配置的组件 `/metrics`（默认包含 `master`、`templatecenter`、`api`、`ops`；若 `cubeProxy.metrics.enabled=true` 且 `cubeProxy.metrics.listen` 为非回环地址如 `0.0.0.0:18082` 或 `:18082` 时自动加入 CubeProxy）；计算节点 `node-otelcol` 抓取 Cubelet `/v1/metrics`、Cubestor（`127.0.0.1:19092`，启用时）及 CubeEgress（`127.0.0.1:9091`，仅 `cubeNode.hostNetwork=true` 时）。可用 `--set observability.metrics.components.enabled=false` 关闭。
 - **开启组件日志采集（可选）**：追加 `--set observability.logs.enabled=true --set observability.logs.components.enabled=true`。控制面节点由 `component-otelcol`（统一按 `placement.controlPlane` 调度，已移除旧版 `observability.logs.components.{nodeSelector,affinity,tolerations}` 配置项）采集 `/var/log/pods` 中控制面容器（`cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cube-proxy`）及 CubeProxy 日志文件；计算节点由 `node-otelcol` 采集 `cubelet` 容器及节点侧组件日志文件（`cubelet`、`cube-egress`、`cubestord`、`CubeShim`、`CubeVmm`、`cubecow`、`rcow`、`template`），均从文件末尾开始。**Helm 限制说明**：CubeMaster、CubeTemplateCenter、CubeAPI、CubeOps 的业务日志均仅写入 Pod 本地文件而不输出到 stdout，因此 `/var/log/pods` 仅包含它们的启动输出；完整请求与模板构建业务日志当前仅在 one-click 部署下直接采集（Helm 控制面业务日志文件采集将作为后续项跟进）。开启前请确认组件日志不含明文密钥。
-- 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启（不包含 Alertmanager 告警规则）。
+- 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启；内置 Prometheus 默认加载 12 条基础告警规则（`CubeObservability/prometheus/alerts.yml`），但不内置部署 Alertmanager，可按需通过 `observability.alerts.alertmanagerUrl` 对接外部 Alertmanager，或开启 `observability.alerts.prometheusRule.enabled=true` 对接 Prometheus Operator（`kube-prometheus-stack`）。
 
 #### 常用 Helm Values 速查
 
@@ -302,6 +302,10 @@ kubectl get secret -n cube-system \
 | `observability.metrics.components.enabled` | `true` | 通过 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取组件 `/metrics` |
 | `observability.metrics.components.targets` | `master`、`templatecenter`、`api`、`ops` | `component-otelcol` 抓取的控制面 `{component, portName}` Pod 目标列表（开启非回环 `cubeProxy.metrics` 时自动追加 CubeProxy） |
 | `observability.logs.components.enabled` | `false` | 采集组件日志（控制面容器 stdout/文件由 `component-otelcol`、计算节点 `/data/log/*` 由 `node-otelcol` 采集） |
+| `observability.alerts.enabled` | `true` | 内置 Prometheus 加载 12 条基础告警规则 |
+| `observability.alerts.alertmanagerUrl` | `""` | 内置 Prometheus 可选对接的外部 Alertmanager 地址（`http://` 或 `https://`） |
+| `observability.alerts.prometheusRule.enabled` | `false` | 渲染 `monitoring.coreos.com/v1` `PrometheusRule` CRD（可配 `prometheusRule.labels`）供外部 Prometheus Operator / `kube-prometheus-stack` 发现 |
+| `observability.alerts.extraRules` | `[]` | 追加到内置 Prometheus 与 `PrometheusRule` 的自定义告警规则组 |
 | `observability.metrics.auth.existingSecret` / `observability.logs.auth.existingSecret` | `""` | 外部后端鉴权与租户 Header 所在 Secret |
 | `observability.backend.<component>.persistence.*` | `enabled: true` | 配置内置组件的 PVC（`storageClassName`、`existingClaim`、`size`） |
 | `observability.backend.grafana.existingSecret` | `""` | 外部管理的 Grafana 管理员 Secret（`admin-user` / `admin-password`） |
@@ -561,6 +565,8 @@ one-click 用户可直接在 `deploy/one-click/env.example` 的 `Observability` 
 | | `CUBE_LOGS_FILE_START_AT` | `beginning` | 仅 systemd：首次读取位置，可选 `beginning` 或 `end` |
 | **组件** | `CUBE_METRICS_COMPONENTS_ENABLED` | `1` | 在 `control` 节点（`ONE_CLICK_DEPLOY_ROLE=control`）抓取本机已安装控制面组件的 `/metrics`，`compute` 节点自动跳过（`1`/`0`，兼容 `true`/`false`） |
 | | `CUBE_LOGS_COMPONENTS_ENABLED` | `0` | 上报 `/data/log/<组件>/*.log` 的新增日志（`1`/`0`，兼容 `true`/`false`） |
+| **告警** | `CUBE_ALERTS_ENABLED` | `1` | 内置 Prometheus 加载 12 条基础告警规则至 `/etc/cube-sandbox/prometheus/rules/cubesandbox-alerts.yml`（可直接在同目录放入自定义 `*.yml` 扩展；`1`/`0`，兼容 `true`/`false`） |
+| | `CUBE_ALERTMANAGER_URL` | 空 | 内置 Prometheus 可选对接的外部 Alertmanager 地址（`http://` 或 `https://`） |
 | **存储与容量** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | 内置 Prometheus 数据保留时长与空间上限 |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | 内置 Loki 日志保留时长 |
 | | `CUBE_ES_HEAP_SIZE` | `1g` | 内置 Elasticsearch JVM 堆大小（建议不超过可用内存 50%） |

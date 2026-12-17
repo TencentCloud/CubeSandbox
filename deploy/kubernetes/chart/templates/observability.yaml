@@ -2,6 +2,18 @@
 {{- $outputs := include "cube.observability.outputs" . | fromJson -}}
 {{- $fullname := include "cube.fullname" . -}}
 {{- $obs := .Values.observability -}}
+{{- $alerts := $obs.alerts | default dict -}}
+{{- $alertsEnabled := true -}}
+{{- if hasKey $alerts "enabled" -}}
+{{- $alertsEnabled = $alerts.enabled -}}
+{{- end -}}
+{{- $alertmanagerUrl := ($alerts.alertmanagerUrl | default "") | trim -}}
+{{- if and (ne $alertmanagerUrl "") (not (regexMatch "^https?://[^\\s/]+(/[^\\s]*)?$" $alertmanagerUrl)) -}}
+{{- fail "observability.alerts.alertmanagerUrl must be an http:// or https:// URL" -}}
+{{- end -}}
+{{- $promRule := $alerts.prometheusRule | default dict -}}
+{{- $promRuleEnabled := $promRule.enabled | default false -}}
+{{- $extraAlertRules := $alerts.extraRules | default (list) -}}
 {{- $backendEnabled := $outputs.backendEnabled -}}
 {{- $logsBackend := $outputs.logsBackend -}}
 {{- if not (has $logsBackend (list "loki" "elasticsearch")) -}}
@@ -625,6 +637,32 @@ data:
         - service.name
         - service.instance.id
     scrape_configs: []
+    {{- if $alertsEnabled }}
+    rule_files:
+      - /etc/prometheus/*-alerts.yml
+    {{- end }}
+    {{- if ne $alertmanagerUrl "" }}
+    {{- $amParsed := urlParse $alertmanagerUrl }}
+    alerting:
+      alertmanagers:
+        - scheme: {{ $amParsed.scheme }}
+          {{- $amPath := trimSuffix "/" ($amParsed.path | default "") }}
+          {{- if ne $amPath "" }}
+          path_prefix: {{ $amPath | quote }}
+          {{- end }}
+          static_configs:
+            - targets:
+                - {{ $amParsed.host | quote }}
+    {{- end }}
+{{- if $alertsEnabled }}
+  cubesandbox-alerts.yml: |
+{{ .Files.Get "files/cube-observability/prometheus/alerts.yml" | indent 4 }}
+  {{- if gt (len $extraAlertRules) 0 }}
+  extra-alerts.yml: |
+    groups:
+      {{- toYaml $extraAlertRules | nindent 6 }}
+  {{- end }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -1210,5 +1248,26 @@ spec:
     - name: http
       port: {{ $grafPort }}
       targetPort: {{ $grafPort }}
+{{- end }}
+{{- if $promRuleEnabled }}
+{{- $baseAlertDoc := .Files.Get "files/cube-observability/prometheus/alerts.yml" | fromYaml }}
+{{- $allAlertGroups := $baseAlertDoc.groups | default (list) }}
+{{- range $extraAlertRules }}
+{{- $allAlertGroups = append $allAlertGroups . }}
+{{- end }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $fullname }}-observability-alerts
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: prometheus-alerts
+    {{- with $promRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    {{- toYaml $allAlertGroups | nindent 4 }}
 {{- end }}
 {{- end }}
