@@ -197,7 +197,7 @@ cubemastercli tpl logs --job-id <job_id> --node <node_id_or_ip> --component cont
 
 On failure, `tpl status --job-id <job_id>` also shows available diagnostics, including the last completed step, node, timeout budget and recent stderr events. For example, a bad interpreter containing `^M` usually means the entrypoint script needs LF line endings. Check the script in the image before increasing the timeout.
 
-`GET /templates/{templateID}/builds/{buildID}/logs` returns structured `events`, formatted `lines`, `nextCursor`, `hasMore` and `availability`. Pass `nextCursor` as `since` for the next page. Use the same filters across pages. The default page size is 100 and the maximum is 500. Use `follow=1` for server-sent events. Each `build` event carries one page. A terminal build can still have more pages.
+`GET /templates/{templateID}/builds/{buildID}/logs` returns structured `events`, formatted `lines`, `nextCursor`, `hasMore` and `availability`. Pass `nextCursor` as `since` for the next page. Use the same filters across pages. The default page size is 100 and the maximum is 500. Use `follow=1` for server-sent events. Each `build` event carries one page. After draining available pages, the stream polls every two seconds. It closes after two minutes or when the last terminal page arrives. To continue following a running build, reconnect with the last `nextCursor` as `since`.
 
 ```python
 from cubesandbox import Template
@@ -215,7 +215,7 @@ while True:
 
 While the build runs, `live` contains a snapshot of the current phase, available build step and container output. Replace the previous snapshot on each poll. Only persisted `events` advance the cursor. Their timestamps describe when Master recorded the result, not when the container wrote each line.
 
-Cubelet reads only output written during this attempt, up to 8 KiB and 16 lines per stream, with a 512-byte limit per line. It masks request environment values and filters common credential and private key patterns. Avoid printing secrets. A query covers at most 16 active nodes. Use `node` to select a specific node.
+Cubelet reads only output written during this attempt, up to 8 KiB and 16 lines per stream, with a 512-byte limit per line. It masks values of credential-like environment variables at any length and other environment values of at least 8 bytes, except absolute paths and numbers. It also filters common credential and private key patterns. Avoid printing secrets. A query covers at most 16 active nodes. Use `node` to select a specific node.
 
 Master stores failure tails for up to 16 replicas in the existing job result. They expire with that record. Successful builds keep no permanent container output. Check `availability` for truncated, rotated, empty or unavailable output. Older Cubelets can still build and report `unsupported` for the log query.
 

@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/urfave/cli"
 )
 
@@ -1466,6 +1467,31 @@ func TestTemplateDeleteCommandForce(t *testing.T) {
 			}
 			if !reflect.DeepEqual(gotIDs, tt.wantIDs) {
 				t.Fatalf("deleted %v, want %v", gotIDs, tt.wantIDs)
+			}
+		})
+	}
+}
+
+func TestNewBuildLogLines(t *testing.T) {
+	event := func(node, stream, message string) templatecenter.BuildEvent {
+		return templatecenter.BuildEvent{NodeID: node, Component: "container", Stream: stream, Message: message}
+	}
+	a, b := event("one", "stdout", "a"), event("one", "stdout", "b")
+	errLine, other := event("one", "stderr", "b"), event("two", "stdout", "b")
+	for _, tc := range []struct {
+		name          string
+		before, after []templatecenter.BuildEvent
+		want          []string
+	}{
+		{"initial", nil, []templatecenter.BuildEvent{a, b}, []string{a.Line(), b.Line()}},
+		{"same", []templatecenter.BuildEvent{a, b}, []templatecenter.BuildEvent{a, b}, nil},
+		{"append", []templatecenter.BuildEvent{a, other}, []templatecenter.BuildEvent{a, b, other}, []string{b.Line()}},
+		{"rotate and repeat", []templatecenter.BuildEvent{a, b}, []templatecenter.BuildEvent{b, b}, []string{b.Line()}},
+		{"independent sources", []templatecenter.BuildEvent{b}, []templatecenter.BuildEvent{b, errLine, other}, []string{errLine.Line(), other.Line()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := newBuildLogLines(tc.before, tc.after); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
 	}

@@ -205,6 +205,7 @@ func templateInfoFromDefinition(def models.TemplateDefinition) TemplateInfo {
 type replicaRunOptions struct {
 	ArtifactID string
 	JobID      string
+	TrackBuild bool // only the active create/redo owner, never background repair
 }
 
 type definitionCreateOptions struct {
@@ -1134,19 +1135,21 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		}
 		cubeletReq.Annotations[constants.CubeAnnotationRuntimeCAEnv] = raw
 	}
-	if opts.JobID != "" {
-		// Make this attempt discoverable from any Master before the RPC.
-		// A best-effort progress write must not overwrite a healthy replica.
-		if err := upsertReplicaKeepingReady(rpcCtx, templateID, req.InstanceType, replica); err != nil {
+	trackBuild := opts.TrackBuild && opts.JobID != ""
+	if trackBuild {
+		// Redo has already cleaned the old snapshot, but local storage can
+		// still have a READY row. Publish the new owner before the RPC.
+		rpcCtx = buildContext(rpcCtx, opts.JobID)
+		if err := UpsertReplica(rpcCtx, templateID, req.InstanceType, replica); err != nil {
 			log.G(ctx).Warnf("cannot publish snapshot progress for job %s: %v", opts.JobID, err)
 		}
 	}
-	rsp, err := cubelet.AppSnapshot(buildContext(rpcCtx, opts.JobID), cubelet.GetCubeletAddr(target.HostIP()), &cubeboxv1.AppSnapshotRequest{
+	rsp, err := cubelet.AppSnapshot(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &cubeboxv1.AppSnapshotRequest{
 		CreateRequest: cubeletReq,
 		SnapshotDir:   req.SnapshotDir,
 		Backend:       storageBackendFromCreate(nodeReq),
 	})
-	if opts.JobID != "" && (err != nil || rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success)) {
+	if trackBuild && (err != nil || rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success)) {
 		// The diagnostic read has its own short budget after a snapshot timeout.
 		tail := readNodeTail(context.WithoutCancel(ctx), opts.JobID, replica.NodeID, replica.NodeIP)
 		replica.buildTail = &tail

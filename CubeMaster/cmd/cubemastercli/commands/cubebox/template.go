@@ -1165,6 +1165,36 @@ var TemplateRedoCommand = cli.Command{
 	},
 }
 
+// Each node and stream rotates independently. Match the longest old suffix
+// against the new prefix so repeated lines within a tail retain their count.
+func newBuildLogLines(previous, current []templatecenter.BuildEvent) []string {
+	type source struct{ node, ip, component, stream string }
+	key := func(e templatecenter.BuildEvent) source {
+		return source{e.NodeID, e.NodeIP, e.Component, e.Stream}
+	}
+	old := make(map[source][]string)
+	for _, e := range previous {
+		old[key(e)] = append(old[key(e)], e.Line())
+	}
+	var lines []string
+	for len(current) > 0 {
+		// Master emits each stream as a contiguous block.
+		k := key(current[0])
+		var block []string
+		for len(current) > 0 && key(current[0]) == k {
+			block = append(block, current[0].Line())
+			current = current[1:]
+		}
+		prev := old[k]
+		overlap := min(len(prev), len(block))
+		for overlap > 0 && !slices.Equal(prev[len(prev)-overlap:], block[:overlap]) {
+			overlap--
+		}
+		lines = append(lines, block[overlap:]...)
+	}
+	return lines
+}
+
 var TemplateLogsCommand = cli.Command{
 	Name:  "logs",
 	Usage: "read the build timeline for one job",
@@ -1193,7 +1223,7 @@ var TemplateLogsCommand = cli.Command{
 			}
 		}
 		cursor := c.Uint64("since")
-		var previous []string
+		var previous, pending []templatecenter.BuildEvent
 		for {
 			query.Set("since", strconv.FormatUint(cursor, 10))
 			var rsp struct {
@@ -1207,19 +1237,14 @@ var TemplateLogsCommand = cli.Command{
 			if rsp.Ret == nil || rsp.Ret.RetCode != 200 {
 				return errors.New("build log query failed")
 			}
-			for _, line := range rsp.Lines {
-				fmt.Println(line)
-			}
-			// A live tail is a snapshot, separate from the paged job history.
-			live := make([]string, 0, len(rsp.Live))
-			for _, e := range rsp.Live {
-				live = append(live, e.Line())
-			}
-			if !slices.Equal(previous, live) {
-				for _, line := range live {
+			if len(previous) == 0 {
+				for _, line := range rsp.Lines {
 					fmt.Println(line)
 				}
-				previous = live
+			} else {
+				// A frozen stream can straddle a page boundary. Drain the
+				// bounded history before matching it against the last live tail.
+				pending = append(pending, rsp.Events...)
 			}
 			if rsp.HasMore && rsp.NextCursor <= cursor {
 				return errors.New("non-advancing build cursor")
@@ -1228,13 +1253,17 @@ var TemplateLogsCommand = cli.Command{
 			if rsp.HasMore {
 				continue
 			}
+			for _, line := range newBuildLogLines(previous, append(pending, rsp.Live...)) {
+				fmt.Println(line)
+			}
+			previous, pending = rsp.Live, nil
 			if !c.Bool("follow") || rsp.Status != "building" {
 				if rsp.Availability != "available" {
 					fmt.Fprintln(os.Stderr, "Build log history:", rsp.Availability)
 				}
 				return nil
 			}
-			time.Sleep(time.Second)
+			time.Sleep(2 * time.Second)
 		}
 	},
 }

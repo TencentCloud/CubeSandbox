@@ -7,7 +7,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/glebarez/sqlite"
@@ -60,7 +64,7 @@ func TestBuildLogSnapshotTimeout(t *testing.T) {
 		require.Equal(t, ReplicaPhaseSnapshotting, active.Phase)
 		return &pb.GetTemplateBuildLogsResponse{Stderr: []string{"Traceback /app/server.py:13", "bash: /app/start.sh: /bin/bash^M: bad interpreter"}}, nil
 	})
-	replica, _ := createReplicaOnNode(ctx, target, "tpl", replicaReq(), replicaRunOptions{JobID: "job"})
+	replica, _ := createReplicaOnNode(ctx, target, "tpl", replicaReq(), replicaRunOptions{JobID: "job", TrackBuild: true})
 	require.Equal(t, 1, called)
 	require.Equal(t, ReplicaPhaseFailed, replica.Phase)
 	canceled, cancel := context.WithCancel(ctx)
@@ -159,4 +163,146 @@ func TestBuildLogScope(t *testing.T) {
 	require.NoError(t, db.Model(&models.TemplateImageJob{}).Where("job_id = ?", "job").Update("operation", JobOperationSnapshotDelete).Error)
 	_, err := ReadBuildLogs(ctx, "job", BuildLogQuery{})
 	require.ErrorIs(t, err, ErrTemplateImageJobNotFound)
+}
+
+func TestBuildLogNonRPCFailure(t *testing.T) {
+	patches := gomonkey.ApplyFunc(config.GetConfig, func() *config.Config {
+		return &config.Config{CubeletConf: &config.CubeletConf{AppSnapshotTimeoutInSec: 8}}
+	})
+	defer patches.Reset()
+	for _, phase := range []string{JobPhaseCreatingTemplate, JobPhaseSnapshotting} {
+		t.Run(phase, func(t *testing.T) {
+			buildLogFixture(t)
+			ctx := context.Background()
+			err := completeSnapshotJob(ctx, "job", []ReplicaStatus{{Status: ReplicaStatusReady}}, map[string]any{
+				"status": JobStatusFailed, "phase": phase, "error_message": "replica summary update failed",
+			})
+			require.NoError(t, err)
+			job, err := GetTemplateImageJobInfo(ctx, "job")
+			require.NoError(t, err)
+			require.NotNil(t, job.Diagnostics)
+			require.Equal(t, "FinalizeTemplate", job.Diagnostics.FailingStep)
+			require.Zero(t, job.Diagnostics.BudgetMS)
+		})
+	}
+}
+
+func TestBuildLogControlPlaneErrorWithFailedReplica(t *testing.T) {
+	buildLogFixture(t)
+	ctx := context.Background()
+	const cause = "bad interpreter ^M"
+	rows := []ReplicaStatus{{buildTail: &buildTail{Availability: "available", Stderr: []string{cause}}}}
+	err := completeReplicaJob(ctx, "job", rows, "PersistReplica", map[string]any{
+		"status": JobStatusFailed, "phase": JobPhaseCreatingTemplate, "error_message": "upsert failed",
+	})
+	require.NoError(t, err)
+	job, err := GetTemplateImageJobInfo(ctx, "job")
+	require.NoError(t, err)
+	require.Equal(t, "PersistReplica", job.Diagnostics.FailingStep)
+	require.Zero(t, job.Diagnostics.BudgetMS)
+	require.Empty(t, job.Diagnostics.Cause)
+	require.Empty(t, job.Diagnostics.Hint)
+	page, err := ReadBuildLogs(ctx, "job", BuildLogQuery{Component: "container"})
+	require.NoError(t, err)
+	require.Len(t, page.Events, 1)
+	require.Equal(t, cause, page.Events[0].Message)
+}
+
+func stubBuildLogReader(t *testing.T, read func(context.Context, string, *pb.GetTemplateBuildLogsRequest) (*pb.GetTemplateBuildLogsResponse, error)) {
+	t.Helper()
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(config.GetConfig, func() *config.Config {
+		return &config.Config{CubeletConf: &config.CubeletConf{Grpc: &config.GrpcConf{}}}
+	})
+	patches.ApplyFunc(cubelet.GetTemplateBuildLogs, read)
+}
+
+func TestBuildLogLocalRedoOverReady(t *testing.T) {
+	db := buildLogFixture(t)
+	ctx := context.Background()
+	target := &node.Node{InsID: "n1", IP: "192.0.2.1"}
+	require.NoError(t, db.Create(&models.TemplateReplica{
+		TemplateID: "tpl", NodeID: target.ID(), NodeIP: target.IP, LastJobID: "previous", Phase: ReplicaPhaseReady, Status: ReplicaStatusReady,
+	}).Error)
+	require.NoError(t, db.Model(&models.TemplateImageJob{}).Where("job_id = ?", "job").Updates(map[string]any{
+		"operation": JobOperationRedo, "phase": JobPhaseSnapshotting,
+	}).Error)
+	stubBuildLogReader(t, func(_ context.Context, addr string, req *pb.GetTemplateBuildLogsRequest) (*pb.GetTemplateBuildLogsResponse, error) {
+		return &pb.GetTemplateBuildLogsResponse{Stdout: []string{req.JobID + "@" + addr}}, nil
+	})
+	tracking := false
+	stubNodeRPCs(t, func(string) (*pb.AppSnapshotResponse, error) {
+		if !tracking {
+			// A background backfill can carry the same job ID but must not
+			// replace a healthy row or publish its own attempt.
+			var existing models.TemplateReplica
+			require.NoError(t, db.First(&existing).Error)
+			require.Equal(t, "previous", existing.LastJobID)
+			require.Equal(t, ReplicaPhaseReady, existing.Phase)
+			return okSnapshot(), nil
+		}
+		page, err := ReadBuildLogs(ctx, "job", BuildLogQuery{Component: "container"})
+		require.NoError(t, err)
+		require.Len(t, page.Live, 1)
+		require.Equal(t, "job@"+target.IP, page.Live[0].Message)
+		return okSnapshot(), nil
+	})
+	createReplicaOnNode(ctx, target, "tpl", replicaReq(), replicaRunOptions{JobID: "job"})
+	tracking = true
+	replica, _ := createReplicaOnNode(ctx, target, "tpl", replicaReq(), replicaRunOptions{JobID: "job", TrackBuild: true})
+	require.Equal(t, ReplicaStatusReady, replica.Status)
+}
+
+func TestBuildLogSharedLiveRead(t *testing.T) {
+	var calls atomic.Int32
+	stubBuildLogReader(t, func(_ context.Context, _ string, req *pb.GetTemplateBuildLogsRequest) (*pb.GetTemplateBuildLogsResponse, error) {
+		calls.Add(1)
+		return &pb.GetTemplateBuildLogsResponse{Stdout: []string{req.JobID}}, nil
+	})
+	patch := gomonkey.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	defer patch.Reset()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		job := &models.TemplateImageJob{Operation: JobOperationCommit, JobID: "shared", NodeID: "n", NodeIP: "192.0.2.2"}
+		var wg sync.WaitGroup
+		for range 32 {
+			wg.Go(func() {
+				tails, _ := activeTails(ctx, job, "")
+				if len(tails) != 1 || len(tails[0].Stdout) != 1 || tails[0].Stdout[0] != job.JobID {
+					t.Error("missing live output")
+				}
+			})
+		}
+		wg.Wait()
+		require.Equal(t, int32(1), calls.Load())
+		time.Sleep(1100 * time.Millisecond)
+		activeTails(ctx, job, "")
+		require.Equal(t, int32(2), calls.Load())
+		time.Sleep(1100 * time.Millisecond)
+	})
+}
+
+func TestBuildLogLineWithoutNode(t *testing.T) {
+	e := BuildEvent{Level: "info", Component: "CubeMaster", Phase: "READY", Message: "Build READY"}
+	require.Equal(t, "[info] [CubeMaster] [READY] Build READY", e.Line())
+}
+
+func TestBuildLogCommitPanic(t *testing.T) {
+	buildLogFixture(t)
+	writes := stubCommitJob(t, commitJobStubs{
+		commit: func(string) (*pb.CommitSandboxResponse, error) { panic("RPC interrupted") },
+	})
+	stubBuildLogReader(t, func(context.Context, string, *pb.GetTemplateBuildLogsRequest) (*pb.GetTemplateBuildLogsResponse, error) {
+		return &pb.GetTemplateBuildLogsResponse{Stderr: []string{"commit failure"}}, nil
+	})
+	create, stored := newCommitFixtureRequests()
+	runTemplateCommitJob(context.Background(), "job", "sb", "n", "192.0.2.1", create, stored)
+	last := writes.writes[len(writes.writes)-1]
+	require.Equal(t, JobStatusFailed, last["status"])
+	raw, _ := last["result_json"].(string)
+	report := reportForJob(&models.TemplateImageJob{ResultJSON: raw})
+	require.Equal(t, "CommitSandbox", report.Step)
+	require.Len(t, report.Tails, 1)
+	require.Equal(t, []string{"commit failure"}, report.Tails[0].Stderr)
 }

@@ -32,7 +32,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxRequest) (*cubebox.CommitSandboxResponse, error) {
+func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxRequest) (result *cubebox.CommitSandboxResponse, err error) {
 	rsp := &cubebox.CommitSandboxResponse{
 		RequestID:  req.GetRequestID(),
 		SandboxID:  req.GetSandboxID(),
@@ -101,8 +101,9 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 
 	defer recov.HandleCrash(func(panicError interface{}) {
 		stepLog.Fatalf("CommitSandbox panic info:%s, stack:%s", panicError, string(debug.Stack()))
-		rsp.Ret.RetMsg = string(debug.Stack())
+		rsp.Ret.RetMsg = "CommitSandbox failed unexpectedly"
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+		result, err = rsp, nil
 	})
 
 	if !storage.IsCowBackend() {
@@ -140,7 +141,11 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		}
 	}
 	finishLogs := s.buildLogs.begin(ctx, "/data/cubelet/log", rsp.SandboxID, configs)
-	defer func() { finishLogs(ctx.Err() != nil || rsp.GetRet().GetRetCode() != errorcode.ErrorCode_Success) }()
+	// Freeze before unlocking the sandbox. During panic unwinding the named
+	// result is still nil because HandleCrash has not run yet.
+	defer func() {
+		finishLogs(result == nil || ctx.Err() != nil || result.GetRet().GetRetCode() != errorcode.ErrorCode_Success)
+	}()
 
 	rootVolumeName, err := validateCommitSandboxTarget(cb)
 	if err != nil {

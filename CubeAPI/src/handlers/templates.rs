@@ -418,7 +418,7 @@ impl BuildLogsQuery {
         ("limit" = Option<u32>, Query, description = "Page size, 1 to 500"),
         ("offset" = Option<u32>, Query, description = "Initial offset, mutually exclusive with since"),
         ("component" = Option<String>, Query), ("node" = Option<String>, Query), ("level" = Option<String>, Query),
-        ("follow" = Option<u8>, Query, description = "1 streams pages as server-sent events")
+        ("follow" = Option<u8>, Query, description = "1 streams pages as server-sent events for up to 2 minutes")
     ),
     responses(
         (status = 200, description = "Build logs (JSON or SSE)"),
@@ -432,6 +432,12 @@ pub async fn get_template_build_logs(
     Query(query): Query<BuildLogsQuery>,
 ) -> AppResult<impl IntoResponse> {
     use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    const POLL_INTERVAL: Duration = Duration::from_secs(2);
+    const MAX_FOLLOW: Duration = Duration::from_secs(120);
+
     let service = state.services.templates;
     let first = service
         .get_template_build_logs(&template_id, &build_id, &query.params()?)
@@ -445,7 +451,7 @@ pub async fn get_template_build_logs(
         |state| async move {
             let (service, tid, bid, mut q, first, wait) = state?;
             if wait {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(POLL_INTERVAL).await;
             }
             let page = if let Some(page) = first {
                 page
@@ -482,7 +488,9 @@ pub async fn get_template_build_logs(
             let next_state = (!done).then_some((service, tid, bid, q, None, !more));
             Some((Ok(event), next_state))
         },
-    );
+    )
+    // Bound even a pending Master read. Clients can resume with the last cursor.
+    .take_until(tokio::time::sleep(MAX_FOLLOW));
     Ok(Sse::new(pages)
         .keep_alive(KeepAlive::default())
         .into_response())

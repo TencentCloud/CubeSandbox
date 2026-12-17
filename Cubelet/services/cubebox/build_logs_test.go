@@ -86,3 +86,29 @@ func TestTemplateBuildLogRotation(t *testing.T) {
 	_, err = s.GetTemplateBuildLogs(ctx, req)
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
+
+func TestTemplateBuildLogShortEnvValues(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "tpl_0")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(pb.BuildJobMetadata, "trace"))
+	s := new(service)
+	finish := s.buildLogs.begin(ctx, base, "tpl_0", []*pb.ContainerConfig{{Envs: []*pb.KeyValue{
+		{Key: "PYTHONUNBUFFERED", Value: "1"}, {Key: "LANG", Value: "C"}, {Key: "PWD", Value: "/"},
+		{Key: "PYTHONPATH", Value: "/usr/local/lib"}, {Key: "EPOCH", Value: "1234567890"},
+		{Key: "SERVICE_TOKEN", Value: "543210123"}, {Key: "AUTH_KEY", Value: "/x"},
+		{Key: "DB_PASSWORD", Value: "xy"}, {Key: "API_KEY", Value: "abc"}, {Key: "CUSTOM", Value: "hidden-value"},
+	}}})
+	const traceback = "CRITICAL /usr/local/lib/python3/site-packages/uvicorn/main.py:111 exit 1"
+	const path = "/app/scripts/start_for_sandbox_entrypoint: config 9876543210"
+	const stamp = "at 1234567890"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "stderr"), []byte(traceback+"\n"+path+"\n"+stamp+"\ninput xy abc hidden-value 543210123 /x\n"), 0600))
+	for _, final := range []bool{false, true} {
+		if final {
+			finish(true)
+		}
+		out, err := s.GetTemplateBuildLogs(ctx, &pb.GetTemplateBuildLogsRequest{JobID: "trace"})
+		require.NoError(t, err)
+		require.Equal(t, []string{traceback, path, stamp, "input [redacted] [redacted] [redacted] [redacted] [redacted]"}, out.Stderr)
+	}
+}

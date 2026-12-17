@@ -40,7 +40,11 @@ type BuildEvent struct {
 }
 
 func (e BuildEvent) Line() string {
-	return fmt.Sprintf("[%s] [%s] [%s] %s %s", e.Level, e.Component, e.Phase, strings.TrimSpace(e.NodeID+" "+e.NodeIP), e.Message)
+	node := strings.TrimSpace(e.NodeID + " " + e.NodeIP)
+	if node != "" {
+		node += " "
+	}
+	return fmt.Sprintf("[%s] [%s] [%s] %s%s", e.Level, e.Component, e.Phase, node, e.Message)
 }
 
 type BuildLogQuery struct {
@@ -123,13 +127,32 @@ func completeSnapshotJob(ctx context.Context, id string, replicas []ReplicaStatu
 	if values["status"] != JobStatusFailed && values["template_status"] != StatusPartiallyReady {
 		return updateTemplateImageJob(ctx, id, values)
 	}
-	report := buildReport{Step: "AppSnapshot"}
-	// Redo may resume directly at the snapshot step without redistribution.
+	// A failure tail is attached only after an attempted AppSnapshot RPC,
+	// even if an old Cubelet does not implement the log service.
+	step := "FinalizeTemplate"
+	for i := range replicas {
+		if replicas[i].buildTail != nil {
+			step = "AppSnapshot"
+			break
+		}
+		if replicas[i].Status == ReplicaStatusFailed {
+			step = "PrepareSnapshot"
+		}
+	}
+	return completeReplicaJob(ctx, id, replicas, step, values)
+}
+
+// A control-plane failure takes precedence over individual replica errors.
+// Keep their output in the logs without attributing the job to an RPC timeout.
+func completeReplicaJob(ctx context.Context, id string, replicas []ReplicaStatus, step string, values map[string]any) error {
+	report := buildReport{Step: step}
 	if values["phase"] == JobPhaseCreatingTemplate {
 		report.LastCompleted = "distribute"
 	}
-	if cfg := config.GetConfig(); cfg != nil && cfg.CubeletConf != nil {
-		report.BudgetMS = int64(cfg.CubeletConf.AppSnapshotTimeoutInSec) * 1000
+	if step == "AppSnapshot" {
+		if cfg := config.GetConfig(); cfg != nil && cfg.CubeletConf != nil {
+			report.BudgetMS = int64(cfg.CubeletConf.AppSnapshotTimeoutInSec) * 1000
+		}
 	}
 	for i := range replicas {
 		if tail := replicas[i].buildTail; tail != nil {
@@ -225,6 +248,9 @@ func (r buildReport) availability() string {
 func buildDiagnosticsForJob(job *models.TemplateImageJob) *types.BuildDiagnostics {
 	r := reportForJob(job)
 	d := &types.BuildDiagnostics{Phase: job.Phase, FailingStep: r.Step, LastCompletedStep: r.LastCompleted, BudgetMS: r.BudgetMS, Availability: r.availability()}
+	if r.Step != "AppSnapshot" && r.Step != "CommitSandbox" {
+		return d
+	}
 	for _, t := range r.Tails {
 		for _, e := range t.events(job.Phase, job.UpdatedAt) {
 			if e.Stream != "stderr" {
@@ -247,11 +273,41 @@ func buildDiagnosticsForJob(job *models.TemplateImageJob) *types.BuildDiagnostic
 	return d
 }
 
+// Followers share one immutable sample per job and node per second on this
+// Master. Terminal reads bypass this cache so the failure's last line wins.
+var liveSamples sync.Map
+
+func readLiveTail(ctx context.Context, jobID, nodeID, ip string) buildTail {
+	type sample struct {
+		done chan struct{}
+		tail buildTail
+	}
+	key := struct{ job, node, ip string }{jobID, nodeID, ip}
+	v, loaded := liveSamples.LoadOrStore(key, &sample{done: make(chan struct{})})
+	s := v.(*sample)
+	if !loaded {
+		go func() {
+			// One disconnected follower must not cancel everyone else's read.
+			// readNodeTail applies its own one-second RPC timeout.
+			expires := time.Now().Add(time.Second)
+			s.tail = readNodeTail(context.WithoutCancel(ctx), jobID, nodeID, ip)
+			close(s.done)
+			time.AfterFunc(time.Until(expires), func() { liveSamples.CompareAndDelete(key, s) })
+		}()
+	}
+	select {
+	case <-ctx.Done():
+		return buildTail{NodeID: nodeID, NodeIP: ip, Availability: "unavailable"}
+	case <-s.done:
+		return s.tail
+	}
+}
+
 // Live sources are selected from job-owned rows, never from caller input.
 // One bounded fan-out serves a poll, without holding a DB connection.
 func activeTails(ctx context.Context, job *models.TemplateImageJob, node string) ([]buildTail, bool) {
 	if job.Operation == JobOperationCommit {
-		return []buildTail{readNodeTail(ctx, job.JobID, job.NodeID, job.NodeIP)}, false
+		return []buildTail{readLiveTail(ctx, job.JobID, job.NodeID, job.NodeIP)}, false
 	}
 	var rows []models.TemplateReplica
 	query := store.db.WithContext(ctx).Select("node_id,node_ip").
@@ -266,7 +322,7 @@ func activeTails(ctx context.Context, job *models.TemplateImageJob, node string)
 	tails := make([]buildTail, min(len(rows), maxLogNodes))
 	var wg sync.WaitGroup
 	for i := range tails {
-		wg.Go(func() { tails[i] = readNodeTail(ctx, job.JobID, rows[i].NodeID, rows[i].NodeIP) })
+		wg.Go(func() { tails[i] = readLiveTail(ctx, job.JobID, rows[i].NodeID, rows[i].NodeIP) })
 	}
 	wg.Wait()
 	return tails, len(rows) > len(tails)

@@ -85,6 +85,8 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	//     marking the row CLEANUP_PENDING (see
 	//     templatecenter.requestTemplateCenterArtifactDelete). TC never
 	//     drives a template delete itself.
+	//   - build logs (GET /cube/template/build/:build_id/logs): reads live
+	//     output from the Cubelets running the current attempt.
 	//   - redo (POST /cube/template/redo): resuming at the DISTRIBUTING
 	//     phase re-pushes the artifact to nodes.
 	//
@@ -180,7 +182,6 @@ func RegisterTemplateRoutes(g *gin.RouterGroup) {
 	g.GET(TemplateCompatAction, getTemplateCompatGinHandler)
 	g.POST(TemplateCompatAction, updateTemplateCompatGinHandler)
 	g.GET(TemplateBuildStatusAction+"/:build_id/status", handleTemplateBuildStatusAction)
-	g.GET(TemplateBuildStatusAction+"/:build_id/logs", handleTemplateBuildLogs)
 	g.GET(TemplateFromImageAction, getTemplateFromImageGinHandler)
 	g.GET(TemplateArtifactDownloadAction, downloadTemplateArtifactGinHandler)
 	g.HEAD(TemplateArtifactDownloadAction, headTemplateArtifactGinHandler)

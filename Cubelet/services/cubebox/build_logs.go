@@ -55,9 +55,13 @@ func (logs *buildLogs) begin(ctx context.Context, base, id string, configs []*pb
 	var values []string
 	for _, c := range configs {
 		for _, kv := range c.GetEnvs() {
+			// Short flags, locale codes and path separators occur throughout
+			// ordinary tracebacks. Always mask credentials regardless of size.
+			sensitive := sensitiveEnvKey.MatchString(kv.GetKey())
 			for _, v := range strings.Split(kv.GetValue(), "\n") {
-				if strings.TrimSpace(v) != "" {
-					values = append(values, strings.TrimSpace(v))
+				v = strings.TrimSpace(v)
+				if v != "" && (sensitive || (len(v) >= 8 && !filepath.IsAbs(v) && !numericEnvValue.MatchString(v))) {
+					values = append(values, v)
 				}
 			}
 		}
@@ -212,6 +216,10 @@ func (w *logWindow) tail(root *os.Root, i int, name string, final bool, out *pb.
 	return lines
 }
 
+// PWD is a working directory. DB_PWD and similar credential names still match.
+var sensitiveEnvKey = regexp.MustCompile("(?i)pass(word|wd|phrase)?|_pwd|token|secret|key|auth|credential|cookie|bearer|(?:^|_)pin(?:$|_)")
+var numericEnvValue = regexp.MustCompile(`^[+-]?[0-9]+(?:[.][0-9]+)?$`)
+
 // Keep ordinary traceback and command lines. Drop whole credential-bearing
 // lines (including quoted values with spaces), URL userinfo and PEM chunks.
-var sensitiveLine = regexp.MustCompile("(?i)authorization|bearer\\s|(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|private[-_]?key|cookie|auth|credential)[\\w.-]*[\"']?\\s*[:= ]|://[^\\s/]+@|(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]{8,}|AKIA[A-Z0-9]{16}|[a-z0-9+/=_-]{40,}|-----.*KEY-----")
+var sensitiveLine = regexp.MustCompile("(?i)authorization|bearer\\s|(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|private[-_]?key|cookie|auth|credential)[\\w.-]*[\"']?\\s*[:= ]|://[^\\s/]+@|(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]{8,}|AKIA[A-Z0-9]{16}|(?:^|[\\s:\"'=])[a-z0-9+_=-]{40,}|-----.*KEY-----")
