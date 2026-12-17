@@ -75,3 +75,28 @@ func TestNilAndEmptyLineageResolveEmpty(t *testing.T) {
 		t.Fatal("empty lineage must resolve no bases")
 	}
 }
+
+func TestRecoveryMemorySourcesNormalizesAndDeduplicates(t *testing.T) {
+	cb := &CubeBox{
+		MemoryLineage: &MemoryLineage{
+			RollbackGuards: []string{" snap-a ", "", "snap-b", "snap-a", "   "},
+			Restore:        &MemoryBase{SnapshotID: " snap-b "},
+		},
+	}
+	got := cb.RecoveryMemorySources()
+	want := []string{"snap-a", "snap-b"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("RecoveryMemorySources() = %v, want %v", got, want)
+	}
+	// Original persisted slice must not be mutated.
+	if len(cb.MemoryLineage.RollbackGuards) != 5 || cb.MemoryLineage.RollbackGuards[0] != " snap-a " {
+		t.Fatalf("original RollbackGuards mutated: %v", cb.MemoryLineage.RollbackGuards)
+	}
+
+	cb.MemoryLineage.Restore = &MemoryBase{SnapshotID: " snap-c "}
+	got = cb.RecoveryMemorySources()
+	want = []string{"snap-a", "snap-b", "snap-c"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("RecoveryMemorySources() = %v, want %v", got, want)
+	}
+}

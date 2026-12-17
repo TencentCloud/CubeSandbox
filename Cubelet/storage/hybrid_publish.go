@@ -78,6 +78,16 @@ func (p *cubestorPublisher) Upload(ctx context.Context, snapshotID string) (*cow
 	}
 	uuids, err := cubestorPackageFiles(ctx, id)
 	if err != nil {
+		// Acquire the per-volume locks before p.mu so global publisher
+		// operations never wait on a slow attach/detach/sync, while still
+		// serializing the p.states[id] check with clearing publishing.
+		p.store.finishMemoryPublishWithGuard(cowTemplateMemoryName(id), func(release func()) {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if st := p.states[id]; st == nil || !st.finished.IsZero() {
+				release()
+			}
+		})
 		return nil, err
 	}
 	p.start(id)
@@ -108,7 +118,7 @@ func (p *cubestorPublisher) startLocked(id string) {
 			delete(p.states, oldID)
 		}
 	}
-	if _, ok := p.states[id]; ok {
+	if st, ok := p.states[id]; ok && st.finished.IsZero() {
 		return
 	}
 	state := &cubestorPublishState{done: make(chan struct{}), started: now}
@@ -124,20 +134,10 @@ func (p *cubestorPublisher) startLocked(id string) {
 		// mapping this package's memory) still holds its overlay lock, and
 		// there is nothing to do but wait for it. Keeping the state alive keeps
 		// remote_status in progress, which is what Master polls.
-		for {
-			err := p.publish(ctx, id)
-			if err == nil || !errors.Is(err, errCubestorPublishBusy) {
-				p.mu.Lock()
-				state.err = err
-				p.mu.Unlock()
-				if err != nil {
-					// Master only sees remote_status=failed with no reason. Log it
-					// here as well, otherwise a failed publication leaves no
-					// trace once the row is cleaned up.
-					log.G(ctx).WithFields(map[string]interface{}{
-						"snapshot_id": id,
-					}).Errorf("cubestor publish failed: %v", err)
-				}
+		names, err := cubestorPackageObjectNames(ctx, id)
+		for err == nil {
+			err = p.publish(ctx, id, names)
+			if !errors.Is(err, errCubestorPublishBusy) {
 				break
 			}
 			p.mu.Lock()
@@ -145,19 +145,20 @@ func (p *cubestorPublisher) startLocked(id string) {
 			p.mu.Unlock()
 			select {
 			case <-ctx.Done():
-				wrapped := fmt.Errorf("publish %s still busy after %s: %w", id, cubestorPublishTimeout, ctx.Err())
-				p.mu.Lock()
-				state.err = wrapped
-				p.mu.Unlock()
-				log.G(ctx).WithFields(map[string]interface{}{
-					"snapshot_id": id,
-				}).Errorf("cubestor publish failed: %v", wrapped)
-				goto done
+				err = fmt.Errorf("publish %s still busy after %s: %w", id, cubestorPublishTimeout, ctx.Err())
 			case <-time.After(cubestorPublishBusyRetry):
+				err = nil
 			}
 		}
-	done:
+		if err != nil {
+			log.G(ctx).WithFields(map[string]interface{}{"snapshot_id": id}).Errorf("cubestor publish failed: %v", err)
+		}
+		if len(names) == 0 {
+			names = []string{cowTemplateMemoryName(id)}
+		}
+		p.store.finishMemoryPublish(names)
 		p.mu.Lock()
+		state.err = err
 		state.finished = time.Now()
 		p.mu.Unlock()
 		close(state.done)
@@ -166,11 +167,7 @@ func (p *cubestorPublisher) startLocked(id string) {
 
 // publish merges every object of the package from the local overlay into the
 // shared image, in the order the package was assembled.
-func (p *cubestorPublisher) publish(ctx context.Context, snapshotID string) error {
-	names, err := cubestorPackageObjectNames(ctx, snapshotID)
-	if err != nil {
-		return err
-	}
+func (p *cubestorPublisher) publish(ctx context.Context, snapshotID string, names []string) error {
 	for _, name := range names {
 		if err := p.store.publishVolume(ctx, name); err != nil {
 			return fmt.Errorf("publish %s: %w", name, err)

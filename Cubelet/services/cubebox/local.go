@@ -235,6 +235,9 @@ func init() {
 				return nil, fmt.Errorf("cubebox manager not support recover")
 			}
 
+			if err := storage.RecoverCubestorMemory(); err != nil {
+				return nil, fmt.Errorf("recover cubestor memory: %w", err)
+			}
 			virtiofs.Init(config.StatePath)
 			runc.Init(config.RootPath)
 			taskio.Init(taskio.FIFODir(config.StatePath))
