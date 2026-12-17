@@ -128,8 +128,6 @@
               containerPort: 9999
             - name: cubelet-http
               containerPort: 9998
-            - name: cubelet-debug
-              containerPort: 9966
           {{- if .Values.cubeNode.probes.startup.enabled }}
           startupProbe:
             {{- if .Values.cubeNode.probes.startup.exec }}

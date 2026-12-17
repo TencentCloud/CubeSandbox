@@ -77,7 +77,6 @@ const (
 	PluginSandboxControllerCubeShim          = "cube-shim"
 	PluginVSocketManger                      = "vsocket-manager"
 	PluginManager                            = "manager"
-	SNHostID                        PluginId = "snhost"
 	PluginImage                     PluginId = "image"
 
 	NumaID PluginId = "numa"
