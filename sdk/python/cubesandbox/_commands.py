@@ -625,6 +625,8 @@ class Commands:
             user: Sandbox user for envd process auth. Defaults to ``"root"``
                 to keep old envd versions from rejecting requests with
                 ``"no user specified"``.
+            request_timeout: Optional client-side HTTP request timeout in
+                seconds.
         """
         process_envs = envs if envs is not None else (env or {})
         effective_user = user or DEFAULT_ENVD_USER
@@ -656,6 +658,7 @@ class Commands:
             stdin=bool(stdin),
             on_stdout=on_stdout,
             on_stderr=on_stderr,
+            request_timeout=request_timeout,
         )
 
     def list(self, request_timeout: float | None = None) -> list[ProcessInfo]:
@@ -844,6 +847,7 @@ class Commands:
         stdin: bool = False,
         on_stdout: Callable[[str], None] | None = None,
         on_stderr: Callable[[str], None] | None = None,
+        request_timeout: float | None = None,
     ) -> CommandResult:
         client = self._client()
 
@@ -882,12 +886,13 @@ class Commands:
             timeout=effective_timeout,
         )
 
+        stream_timeout = request_timeout if request_timeout is not None else effective_timeout
         with client.stream(
             "POST",
             self._url("Start"),
             content=_encode_connect_envelope(json.dumps(payload).encode("utf-8")),
             headers=headers,
-            timeout=effective_timeout,
+            timeout=stream_timeout,
         ) as resp:
             if resp.status_code >= 400:
                 detail = _stream_http_error_detail(resp)

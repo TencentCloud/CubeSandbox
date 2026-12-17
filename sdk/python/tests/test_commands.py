@@ -442,3 +442,31 @@ class TestCommandsBackground:
             res = handle.wait()
 
         assert res == CommandResult(stdout="ok\n", stderr="", exit_code=0)
+
+    def test_foreground_run_forwards_request_timeout(self):
+        sb = make_sandbox()
+        seen_timeouts: list[object] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return _stream_response(
+                _start_frame(10),
+                _data_frame(stdout=b"fg\n"),
+                _end_frame(exitCode=0, exited=True),
+                _eos_frame(),
+            )
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        orig_stream = client.stream
+
+        def spy_stream(*args, **kwargs):
+            seen_timeouts.append(kwargs.get("timeout"))
+            return orig_stream(*args, **kwargs)
+
+        with (
+            patch.object(sb, "_build_data_client", return_value=client),
+            patch.object(client, "stream", side_effect=spy_stream),
+        ):
+            res = sb.commands.run("echo fg", timeout=30, request_timeout=7.5)
+
+        assert res == CommandResult(stdout="fg\n", stderr="", exit_code=0)
+        assert seen_timeouts == [7.5]
