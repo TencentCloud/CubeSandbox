@@ -47,7 +47,10 @@ serde_json = "1.0.87"
 serial_buffer = { path = "../serial_buffer" }
 signal-hook = "0.3.14"
 thiserror = "1.0.37"
-tokio = { version = "=1.40.0", features = ["full"] }
+# Pinned: CubeShim shares this crate and needs tokio >= 1.53.3 (containerd-shim
+# 0.12), while the hypervisor CI toolchain stays on rustc 1.77; 1.53.3 is the
+# newest tokio compatible with that toolchain.
+tokio = { version = "=1.53.3", features = ["full"] }
 tracer = { path = "../tracer" }
 uuid = "1.2.1"
 vfio-ioctls = { git = "https://github.com/rust-vmm/vfio", rev = "64171f3", default-features = false }

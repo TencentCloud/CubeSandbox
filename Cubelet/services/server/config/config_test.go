@@ -317,3 +317,183 @@ func writeCubeletTOML(t *testing.T, contents string) string {
 	}
 	return path
 }
+
+// TestLoadConfigV3DerivesV4ServerPluginBlocks pins the v3 -> v4 server
+// property migration: containerd v2.3.x reads the shim-facing gRPC/TTRPC
+// addresses from the io.containerd.server.v1.{grpc,ttrpc} plugin blocks and
+// falls back to /run/containerd when they are absent. The blocks must be
+// derived from the final effective config — after flag overrides and TTRPC
+// defaulting in cmd/cubelet/main.go — not at LoadConfig time, where a skipped
+// config file or a later -a/--address override would leave a stale or missing
+// address. The derivation must be additive — the legacy [grpc]/[ttrpc]
+// sections stay populated because cmd/cubelet/main.go creates its own
+// listeners from them.
+func TestLoadConfigV3DerivesV4ServerPluginBlocks(t *testing.T) {
+	t.Parallel()
+
+	path := writeCubeletTOML(t, `
+version = 3
+[grpc]
+  address = "/data/cubelet/cubelet.sock"
+  uid = 0
+  gid = 0
+  max_recv_message_size = 16777216
+  max_send_message_size = 16777216
+  tcp_address = ":9999"
+[ttrpc]
+  address = "/data/cubelet/cubelet.sock.ttrpc"
+  uid = 0
+  gid = 0
+`)
+	out := newLoadTarget()
+	if err := LoadConfig(context.Background(), path, out); err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+
+	// The derivation is deferred to the final effective config in main.go;
+	// LoadConfig alone must not create the blocks.
+	if _, ok := out.Config.Plugins["io.containerd.server.v1.grpc"]; ok {
+		t.Fatal("io.containerd.server.v1.grpc block derived too early by LoadConfig")
+	}
+	PopulateV4ServerPluginBlocks(out.Config)
+
+	grpcRaw, ok := out.Config.Plugins["io.containerd.server.v1.grpc"]
+	if !ok {
+		t.Fatal("io.containerd.server.v1.grpc block not derived")
+	}
+	grpcBlock := grpcRaw.(map[string]interface{})
+	if grpcBlock["address"] != "/data/cubelet/cubelet.sock" {
+		t.Fatalf("grpc block address = %v, want /data/cubelet/cubelet.sock", grpcBlock["address"])
+	}
+	if grpcBlock["max_recv_message_size"] != 16777216 || grpcBlock["max_send_message_size"] != 16777216 {
+		t.Fatalf("grpc block message sizes = %v / %v, want 16777216 / 16777216",
+			grpcBlock["max_recv_message_size"], grpcBlock["max_send_message_size"])
+	}
+
+	ttrpcRaw, ok := out.Config.Plugins["io.containerd.server.v1.ttrpc"]
+	if !ok {
+		t.Fatal("io.containerd.server.v1.ttrpc block not derived")
+	}
+	ttrpcBlock := ttrpcRaw.(map[string]interface{})
+	if ttrpcBlock["address"] != "/data/cubelet/cubelet.sock.ttrpc" {
+		t.Fatalf("ttrpc block address = %v, want /data/cubelet/cubelet.sock.ttrpc", ttrpcBlock["address"])
+	}
+
+	// The legacy sections must survive for Cubelet's own listener setup.
+	if out.Config.GRPC.Address != "/data/cubelet/cubelet.sock" {
+		t.Fatalf("legacy grpc address = %q, want /data/cubelet/cubelet.sock", out.Config.GRPC.Address)
+	}
+	if out.Config.GRPC.TCPAddress != ":9999" {
+		t.Fatalf("legacy grpc tcp_address = %q, want :9999", out.Config.GRPC.TCPAddress)
+	}
+	if out.Config.TTRPC.Address != "/data/cubelet/cubelet.sock.ttrpc" {
+		t.Fatalf("legacy ttrpc address = %q, want /data/cubelet/cubelet.sock.ttrpc", out.Config.TTRPC.Address)
+	}
+	if out.Version != 3 {
+		t.Fatalf("version = %d, want 3 (file version is preserved)", out.Version)
+	}
+}
+
+// TestPopulateV4ServerPluginBlocksDerivesTTRPCFromGRPC covers the shipped
+// default path: no explicit [ttrpc] section, so the ttrpc block is derived
+// from the grpc address with uid/gid inherited, mirroring containerd's
+// serviceMigrate.
+func TestPopulateV4ServerPluginBlocksDerivesTTRPCFromGRPC(t *testing.T) {
+	t.Parallel()
+
+	c := &containerdconfig.Config{
+		Version: 3,
+		GRPC: containerdconfig.GRPCConfig{
+			Address:        "/data/cubelet/cubelet.sock",
+			UID:            1000,
+			GID:            1000,
+			MaxRecvMsgSize: 16777216,
+			MaxSendMsgSize: 16777216,
+		},
+	}
+
+	PopulateV4ServerPluginBlocks(c)
+
+	ttrpcRaw, ok := c.Plugins["io.containerd.server.v1.ttrpc"]
+	if !ok {
+		t.Fatal("io.containerd.server.v1.ttrpc block not derived from the grpc section")
+	}
+	ttrpcBlock := ttrpcRaw.(map[string]interface{})
+	if ttrpcBlock["address"] != "/data/cubelet/cubelet.sock.ttrpc" {
+		t.Fatalf("ttrpc address = %v, want /data/cubelet/cubelet.sock.ttrpc", ttrpcBlock["address"])
+	}
+	if ttrpcBlock["uid"] != 1000 || ttrpcBlock["gid"] != 1000 {
+		t.Fatalf("ttrpc uid/gid = %v / %v, want 1000 / 1000 (inherited)", ttrpcBlock["uid"], ttrpcBlock["gid"])
+	}
+
+	// Idempotent: existing blocks always win.
+	c.Plugins["io.containerd.server.v1.grpc"] = map[string]interface{}{"address": "/kept"}
+	PopulateV4ServerPluginBlocks(c)
+	if got := c.Plugins["io.containerd.server.v1.grpc"].(map[string]interface{})["address"]; got != "/kept" {
+		t.Fatalf("existing grpc block overwritten: address = %v, want /kept", got)
+	}
+}
+
+// TestPopulateV4ServerPluginBlocksUsesFlagOverriddenAddress covers the
+// -a/--address path: cmd/cubelet/main.go calls applyFlags after LoadConfig,
+// so the blocks must be derived from the overridden address, not the file's.
+func TestPopulateV4ServerPluginBlocksUsesFlagOverriddenAddress(t *testing.T) {
+	t.Parallel()
+
+	path := writeCubeletTOML(t, `
+version = 3
+[grpc]
+  address = "/data/cubelet/cubelet.sock"
+`)
+	out := newLoadTarget()
+	if err := LoadConfig(context.Background(), path, out); err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+
+	// applyFlags rewrites GRPC.Address in main.go; the derivation must see it.
+	out.Config.GRPC.Address = "/data/cubelet/override.sock"
+	PopulateV4ServerPluginBlocks(out.Config)
+
+	grpcBlock, ok := out.Config.Plugins["io.containerd.server.v1.grpc"].(map[string]interface{})
+	if !ok {
+		t.Fatal("io.containerd.server.v1.grpc block not derived after the flag override")
+	}
+	if grpcBlock["address"] != "/data/cubelet/override.sock" {
+		t.Fatalf("grpc block address = %v, want the flag-overridden /data/cubelet/override.sock", grpcBlock["address"])
+	}
+}
+
+// TestPopulateV4ServerPluginBlocksWithoutConfigFile covers the no-config-file
+// path: when the config file does not exist and --config is not set,
+// LoadConfig is skipped entirely and the blocks must still be derived from
+// the default config, after main.go's TTRPC defaulting.
+func TestPopulateV4ServerPluginBlocksWithoutConfigFile(t *testing.T) {
+	t.Parallel()
+
+	c := &containerdconfig.Config{
+		Version: 3,
+		GRPC: containerdconfig.GRPCConfig{
+			Address: "/data/cubelet/cubelet.sock",
+			UID:     0,
+			GID:     0,
+		},
+	}
+	// Mirror main.go's TTRPC defaulting for the no-config-file path.
+	if c.TTRPC.Address == "" {
+		c.TTRPC.Address = c.GRPC.Address + ".ttrpc"
+		c.TTRPC.UID = c.GRPC.UID
+		c.TTRPC.GID = c.GRPC.GID
+	}
+	PopulateV4ServerPluginBlocks(c)
+
+	grpcBlock, ok := c.Plugins["io.containerd.server.v1.grpc"].(map[string]interface{})
+	if !ok {
+		t.Fatal("io.containerd.server.v1.grpc block not derived for the no-config-file path")
+	}
+	if grpcBlock["address"] != "/data/cubelet/cubelet.sock" {
+		t.Fatalf("grpc block address = %v, want the default /data/cubelet/cubelet.sock", grpcBlock["address"])
+	}
+	if _, ok := c.Plugins["io.containerd.server.v1.ttrpc"]; !ok {
+		t.Fatal("io.containerd.server.v1.ttrpc block not derived for the no-config-file path")
+	}
+}
