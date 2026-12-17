@@ -8,10 +8,13 @@ import codecs
 import json
 import re
 import struct
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Generator, Iterable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, overload
 
 import httpx
+
+from ._exceptions import CubeSandboxError
 
 if TYPE_CHECKING:
     from .sandbox import Sandbox
@@ -24,6 +27,7 @@ CONNECT_END_STREAM_FLAG = 0x02
 CONNECT_COMPRESSED_FLAG = 0x01
 MAX_CONNECT_ENVELOPE_SIZE = 64 * 1024 * 1024
 DEFAULT_ENVD_USER = "root"
+_SIGNAL_SIGKILL = "SIGNAL_SIGKILL"
 _CONNECT_KNOWN_FLAGS = CONNECT_COMPRESSED_FLAG | CONNECT_END_STREAM_FLAG
 # Hints shared with the Go SDK (sdk/go/connect.go). The routing hint is for
 # HTML pages; a body that is not Connect-framed can also be a compressed
@@ -233,27 +237,390 @@ class CommandResult:
     exit_code: int
 
 
+class CommandOutput(NamedTuple):
+    """Incremental stdout/stderr chunk yielded while iterating a :class:`CommandHandle`."""
+
+    stdout: str | None = None
+    stderr: str | None = None
+
+
+@dataclass
+class ProcessInfo:
+    """Metadata for a running process returned by :meth:`Commands.list`."""
+
+    pid: int
+    cmd: str
+    args: list[str] = field(default_factory=list)
+    envs: dict[str, str] = field(default_factory=dict)
+    cwd: str | None = None
+    tag: str | None = None
+
+
+class CommandHandle:
+    """Handle to a running background or reattached command.
+
+    Mirrors :class:`cubesandbox.PtyHandle`: iterate over the handle to stream
+    :class:`CommandOutput` chunks, call :meth:`wait` to drain the stream and
+    receive a :class:`CommandResult`, or call :meth:`disconnect` to detach
+    without killing the process inside the sandbox.
+    """
+
+    def __init__(
+        self,
+        pid: int,
+        events: Generator[dict[str, Any], None, None],
+        handle_kill: Callable[[float | None], bool],
+        handle_send_stdin: Callable[[bytes, float | None], None],
+        handle_close_stdin: Callable[[float | None], None],
+        *,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+    ) -> None:
+        self._pid = pid
+        self._events = events
+        self._handle_kill = handle_kill
+        self._handle_send_stdin = handle_send_stdin
+        self._handle_close_stdin = handle_close_stdin
+        self._on_stdout = on_stdout
+        self._on_stderr = on_stderr
+        self._stdout_chunks: list[str] = []
+        self._stderr_chunks: list[str] = []
+        self._stdout_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._stderr_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._exit_code: int | None = None
+        self._error: str | None = None
+        self._exited: bool = False
+
+    @property
+    def pid(self) -> int:
+        """Process ID inside the sandbox."""
+        return self._pid
+
+    @property
+    def stdout(self) -> str:
+        """Collected stdout decoded so far."""
+        return "".join(self._stdout_chunks)
+
+    @property
+    def stderr(self) -> str:
+        """Collected stderr decoded so far."""
+        return "".join(self._stderr_chunks)
+
+    @property
+    def exit_code(self) -> int | None:
+        """Exit code once the process has finished, otherwise ``None``."""
+        return self._exit_code
+
+    @property
+    def error(self) -> str | None:
+        """Error message reported by envd for the process, if any."""
+        return self._error
+
+    def __iter__(self) -> Generator[CommandOutput, None, None]:
+        return self._handle_events()
+
+    def _emit_output(self, stdout_text: str, stderr_text: str) -> CommandOutput | None:
+        if stdout_text:
+            self._stdout_chunks.append(stdout_text)
+            if self._on_stdout is not None:
+                self._on_stdout(stdout_text)
+        if stderr_text:
+            self._stderr_chunks.append(stderr_text)
+            if self._on_stderr is not None:
+                self._on_stderr(stderr_text)
+        if stdout_text or stderr_text:
+            return CommandOutput(
+                stdout=stdout_text or None,
+                stderr=stderr_text or None,
+            )
+        return None
+
+    def _handle_events(self) -> Generator[CommandOutput, None, None]:
+        try:
+            for event in self._events:
+                data = event.get("data") or {}
+                stdout_text = ""
+                stderr_text = ""
+                if data.get("stdout"):
+                    stdout_text = self._stdout_decoder.decode(
+                        base64.b64decode(data["stdout"]), final=False
+                    )
+                if data.get("stderr"):
+                    stderr_text = self._stderr_decoder.decode(
+                        base64.b64decode(data["stderr"]), final=False
+                    )
+                chunk = self._emit_output(stdout_text, stderr_text)
+                if chunk is not None:
+                    yield chunk
+
+                end = event.get("end")
+                if end is not None:
+                    tail = self._emit_output(
+                        self._stdout_decoder.decode(b"", final=True),
+                        self._stderr_decoder.decode(b"", final=True),
+                    )
+                    if tail is not None:
+                        yield tail
+                    self._exit_code = _extract_exit_code(end)
+                    self._error = end.get("error") or None
+                    self._exited = True
+        finally:
+            try:
+                self._events.close()
+            except Exception:
+                pass
+
+    def wait(
+        self,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+    ) -> CommandResult:
+        """Block until the process exits and return its :class:`CommandResult`.
+
+        Matches existing :meth:`Commands.run` semantics: a non-zero exit code is
+        returned in :attr:`CommandResult.exit_code` rather than raising.
+        """
+        if not self._exited:
+            for chunk in self:
+                if chunk.stdout is not None and on_stdout is not None:
+                    on_stdout(chunk.stdout)
+                if chunk.stderr is not None and on_stderr is not None:
+                    on_stderr(chunk.stderr)
+
+        if not self._exited:
+            raise CubeSandboxError("process stream ended without EndEvent")
+        if self._exit_code is None:
+            if self._error:
+                raise CubeSandboxError(f"process failed: {self._error}")
+            raise CubeSandboxError("process EndEvent missing exit code")
+        return CommandResult(
+            stdout=self.stdout,
+            stderr=self.stderr,
+            exit_code=self._exit_code,
+        )
+
+    def disconnect(self) -> None:
+        """Stop receiving events without killing the process inside the sandbox."""
+        try:
+            self._events.close()
+        except Exception:
+            pass
+
+    def kill(self, request_timeout: float | None = None) -> bool:
+        """Send ``SIGKILL`` to the process. Returns ``False`` if already exited."""
+        return self._handle_kill(request_timeout)
+
+    def send_stdin(
+        self,
+        data: str | bytes,
+        request_timeout: float | None = None,
+    ) -> None:
+        """Write data to the process stdin (requires ``stdin=True`` on start)."""
+        raw = data.encode("utf-8") if isinstance(data, str) else data
+        self._handle_send_stdin(raw, request_timeout)
+
+    def close_stdin(self, request_timeout: float | None = None) -> None:
+        """Close the process stdin to signal EOF."""
+        self._handle_close_stdin(request_timeout)
+
+
 class Commands:
-    def __init__(self, sandbox: "Sandbox") -> None:
+    def __init__(self, sandbox: Sandbox) -> None:
         self._sandbox = sandbox
 
+    def _client(self) -> httpx.Client:
+        if self._sandbox._client is None:
+            self._sandbox._client = self._sandbox._build_data_client()
+        return self._sandbox._client
+
+    def _url(self, method: str) -> str:
+        return f"http://{self._sandbox.get_host(ENVD_PORT)}/process.Process/{method}"
+
+    def _build_headers(
+        self,
+        *,
+        streaming: bool,
+        user: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, str]:
+        if streaming:
+            headers = {
+                "Content-Type": CONNECT_CONTENT_TYPE,
+                "Connect-Protocol-Version": CONNECT_PROTOCOL_VERSION,
+                "Connect-Content-Encoding": "identity",
+            }
+        else:
+            headers = {
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": CONNECT_PROTOCOL_VERSION,
+            }
+        effective_timeout = _normalize_timeout(timeout)
+        if effective_timeout is not None:
+            headers["Connect-Timeout-Ms"] = str(int(effective_timeout * 1000))
+        access_token = self._sandbox._data.get("envdAccessToken")
+        if access_token:
+            headers["X-Access-Token"] = access_token
+        if user:
+            headers.update(_user_headers(user))
+        return headers
+
+    def _unary(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        *,
+        user: str | None = None,
+        request_timeout: float | None = None,
+        allow_not_found: bool = False,
+    ) -> dict[str, Any] | None:
+        client = self._client()
+        raw_timeout = (
+            self._sandbox._config.request_timeout
+            if request_timeout is None
+            else request_timeout
+        )
+        effective_timeout = _normalize_timeout(raw_timeout)
+        headers = self._build_headers(
+            streaming=False,
+            user=user,
+            timeout=effective_timeout,
+        )
+        with client.stream(
+            "POST",
+            self._url(method),
+            content=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            timeout=effective_timeout,
+        ) as resp:
+            if resp.status_code >= 400:
+                body_info = _read_error_body(resp)
+                raw_err = body_info[0] if body_info is not None else b""
+                complete = body_info[1] if body_info is not None else True
+                media_type = _media_type(resp)
+                peek = raw_err[:_MAX_ROUTING_PAGE_PEEK_BYTES]
+                if _is_routing_page(resp.status_code, media_type, peek):
+                    cut = not complete or len(raw_err) > len(peek)
+                    text = (
+                        _decode_prefix(peek) if cut else peek.decode("utf-8", "replace")
+                    ).strip()
+                    hint = _routing_page_hint(resp.status_code)
+                    detail = f"{_sanitize(_truncate_diagnostic(text))}; {hint}" if text else hint
+                    raise CubeSandboxError(
+                        f"{method} failed: HTTP {resp.status_code}: {detail}",
+                        resp.status_code,
+                    )
+                if allow_not_found and _is_connect_not_found_body(resp.status_code, raw_err):
+                    return None
+                if len(raw_err) > _MAX_ERROR_BODY_BYTES:
+                    detail = (
+                        _sanitize(_decode_prefix(raw_err[:_MAX_ERROR_BODY_BYTES]).strip())
+                        + " [truncated]"
+                    )
+                else:
+                    detail = _sanitize(_error_detail_from_body(raw_err))
+                suffix = f": {detail}" if detail else ""
+                raise CubeSandboxError(
+                    f"{method} failed: HTTP {resp.status_code}{suffix}",
+                    resp.status_code,
+                )
+
+            html_error = _html_response_error(resp)
+            if html_error:
+                raise CubeSandboxError(f"{method} failed: {html_error}")
+
+            raw = resp.read()
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise CubeSandboxError(f"{method}: invalid JSON response: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise CubeSandboxError(f"{method}: expected JSON object response")
+        return parsed
+
+    @overload
     def run(
         self,
         cmd: str,
         *,
+        background: Literal[False] = False,
+        stdin: bool = False,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
         timeout: float | None = None,
         cwd: str | None = None,
         envs: dict[str, str] | None = None,
         env: dict[str, str] | None = None,
         user: str | None = None,
-        **kwargs,
-    ) -> CommandResult:
+        request_timeout: float | None = None,
+        **kwargs: Any,
+    ) -> CommandResult: ...
+
+    @overload
+    def run(
+        self,
+        cmd: str,
+        *,
+        background: Literal[True],
+        stdin: bool = False,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+        envs: dict[str, str] | None = None,
+        env: dict[str, str] | None = None,
+        user: str | None = None,
+        request_timeout: float | None = None,
+        **kwargs: Any,
+    ) -> CommandHandle: ...
+
+    @overload
+    def run(
+        self,
+        cmd: str,
+        *,
+        background: bool,
+        stdin: bool = False,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+        envs: dict[str, str] | None = None,
+        env: dict[str, str] | None = None,
+        user: str | None = None,
+        request_timeout: float | None = None,
+        **kwargs: Any,
+    ) -> CommandResult | CommandHandle: ...
+
+    def run(
+        self,
+        cmd: str,
+        *,
+        background: bool = False,
+        stdin: bool = False,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+        envs: dict[str, str] | None = None,
+        env: dict[str, str] | None = None,
+        user: str | None = None,
+        request_timeout: float | None = None,
+        **kwargs: Any,
+    ) -> CommandResult | CommandHandle:
         """Run a shell command inside the sandbox through envd's process API.
 
         The SDK always uses envd's Connect RPC endpoint directly so it does
         not rely on optional external protobuf/runtime packages.
 
         Args:
+            background: When ``True``, return a :class:`CommandHandle` as soon
+                as the process starts instead of waiting for it to exit.
+            stdin: Enable stdin on the started process so :meth:`send_stdin`
+                and :meth:`close_stdin` can write to it.
+            on_stdout: Optional callback invoked with decoded stdout chunks.
+            on_stderr: Optional callback invoked with decoded stderr chunks.
             env: Alias for envs, matching the E2B SDK command API.
             user: Sandbox user for envd process auth. Defaults to ``"root"``
                 to keep old envd versions from rejecting requests with
@@ -261,12 +628,209 @@ class Commands:
         """
         process_envs = envs if envs is not None else (env or {})
         effective_user = user or DEFAULT_ENVD_USER
+        if background:
+            payload: dict[str, Any] = {
+                "process": {
+                    "cmd": "/bin/bash",
+                    "args": ["-l", "-c", cmd],
+                    "envs": process_envs,
+                    "cwd": cwd or "",
+                },
+                "stdin": bool(stdin),
+            }
+            return self._open_stream(
+                "Start",
+                payload,
+                user=effective_user,
+                timeout=timeout,
+                request_timeout=request_timeout,
+                on_stdout=on_stdout,
+                on_stderr=on_stderr,
+            )
         return self._run_with_connect_api(
             cmd,
             timeout=timeout,
             cwd=cwd,
             envs=process_envs,
             user=effective_user,
+            stdin=bool(stdin),
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
+        )
+
+    def list(self, request_timeout: float | None = None) -> list[ProcessInfo]:
+        """List currently running processes managed by envd."""
+        data = self._unary("List", {}, request_timeout=request_timeout) or {}
+        raw_processes = data.get("processes") or []
+        processes: list[ProcessInfo] = []
+        for item in raw_processes:
+            if not isinstance(item, dict) or "pid" not in item:
+                continue
+            cfg = item.get("config") or {}
+            if not isinstance(cfg, dict):
+                cfg = {}
+            raw_args = cfg.get("args") or []
+            raw_envs = cfg.get("envs") or {}
+            processes.append(
+                ProcessInfo(
+                    pid=int(item["pid"]),
+                    cmd=str(cfg.get("cmd") or ""),
+                    args=[str(a) for a in raw_args] if isinstance(raw_args, list) else [],
+                    envs=(
+                        {str(k): str(v) for k, v in raw_envs.items()}
+                        if isinstance(raw_envs, dict)
+                        else {}
+                    ),
+                    cwd=str(cfg["cwd"]) if cfg.get("cwd") else None,
+                    tag=str(item["tag"]) if item.get("tag") else None,
+                )
+            )
+        return processes
+
+    def connect(
+        self,
+        pid: int,
+        *,
+        timeout: float | None = None,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+        request_timeout: float | None = None,
+    ) -> CommandHandle:
+        """Reattach to a running process managed by envd."""
+        return self._open_stream(
+            "Connect",
+            {"process": {"pid": pid}},
+            timeout=timeout,
+            request_timeout=request_timeout,
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
+        )
+
+    def kill(self, pid: int, request_timeout: float | None = None) -> bool:
+        """Send ``SIGKILL`` to a process.
+
+        Returns ``True`` if the signal was delivered, or ``False`` if the
+        process was not found (e.g. already exited).
+        """
+        result = self._unary(
+            "SendSignal",
+            {
+                "process": {"pid": pid},
+                "signal": _SIGNAL_SIGKILL,
+            },
+            request_timeout=request_timeout,
+            allow_not_found=True,
+        )
+        return result is not None
+
+    def send_stdin(
+        self,
+        pid: int,
+        data: str | bytes,
+        request_timeout: float | None = None,
+    ) -> None:
+        """Send stdin data to a running process identified by *pid*."""
+        raw = data.encode("utf-8") if isinstance(data, str) else data
+        self._unary(
+            "SendInput",
+            {
+                "process": {"pid": pid},
+                "input": {"stdin": base64.b64encode(raw).decode("ascii")},
+            },
+            request_timeout=request_timeout,
+        )
+
+    def close_stdin(self, pid: int, request_timeout: float | None = None) -> None:
+        """Close stdin (send EOF) for a non-PTY process identified by *pid*."""
+        self._unary(
+            "CloseStdin",
+            {"process": {"pid": pid}},
+            request_timeout=request_timeout,
+        )
+
+    def _open_stream(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        *,
+        user: str | None = None,
+        timeout: float | None = None,
+        request_timeout: float | None = None,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+    ) -> CommandHandle:
+        client = self._client()
+        effective_timeout = _normalize_timeout(timeout)
+        effective_req_timeout = _normalize_timeout(request_timeout)
+        headers = self._build_headers(
+            streaming=True,
+            user=user,
+            timeout=effective_timeout,
+        )
+        body = _encode_connect_envelope(json.dumps(payload).encode("utf-8"))
+
+        httpx_timeout: float | httpx.Timeout | httpx._client.UseClientDefault
+        if effective_timeout is not None:
+            httpx_timeout = effective_timeout
+        elif effective_req_timeout is not None:
+            httpx_timeout = httpx.Timeout(
+                connect=effective_req_timeout,
+                read=None,
+                write=effective_req_timeout,
+                pool=effective_req_timeout,
+            )
+        else:
+            httpx_timeout = httpx.USE_CLIENT_DEFAULT
+
+        resp_ctx = client.stream(
+            "POST",
+            self._url(method),
+            content=body,
+            headers=headers,
+            timeout=httpx_timeout,
+        )
+        resp = resp_ctx.__enter__()
+        try:
+            if resp.status_code >= 400:
+                detail = _stream_http_error_detail(resp)
+                suffix = f": {detail}" if detail else ""
+                raise CubeSandboxError(
+                    f"{method} failed: HTTP {resp.status_code}{suffix}",
+                    resp.status_code,
+                )
+            html_error = _html_response_error(resp)
+            if html_error:
+                raise CubeSandboxError(f"{method} failed: {html_error}")
+
+            event_iter = _iter_connect_events(resp.iter_raw(), resp_ctx)
+            pid: int | None = None
+            for event in event_iter:
+                start = (event or {}).get("start")
+                if start and "pid" in start:
+                    pid = int(start["pid"])
+                    break
+                if isinstance(event, dict) and set(event.keys()) <= {"keepalive"}:
+                    continue
+                raise CubeSandboxError(
+                    f"{method}: expected start event, got {event!r}"
+                )
+            if pid is None:
+                raise CubeSandboxError(f"{method}: stream closed before start event")
+        except BaseException:
+            try:
+                resp_ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+            raise
+
+        return CommandHandle(
+            pid=pid,
+            events=event_iter,
+            handle_kill=lambda rt: self.kill(pid, request_timeout=rt),
+            handle_send_stdin=lambda raw, rt: self.send_stdin(pid, raw, request_timeout=rt),
+            handle_close_stdin=lambda rt: self.close_stdin(pid, request_timeout=rt),
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
         )
 
     def _run_with_connect_api(
@@ -277,25 +841,22 @@ class Commands:
         cwd: str | None,
         envs: dict[str, str],
         user: str | None,
+        stdin: bool = False,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
     ) -> CommandResult:
-        if self._sandbox._client is None:
-            self._sandbox._client = self._sandbox._build_data_client()
+        client = self._client()
 
-        payload: dict = {
+        payload: dict[str, Any] = {
             "process": {
                 "cmd": "/bin/bash",
                 "args": ["-l", "-c", cmd],
                 "envs": envs,
                 "cwd": cwd or "",
             },
-            "stdin": False,
+            "stdin": stdin,
         }
 
-        headers = {
-            "Content-Type": CONNECT_CONTENT_TYPE,
-            "Connect-Protocol-Version": CONNECT_PROTOCOL_VERSION,
-            "Connect-Content-Encoding": "identity",
-        }
         # The timeout has two readers that spell "no deadline" differently, so
         # it is normalised once here.
         #
@@ -314,18 +875,16 @@ class Commands:
         # Both non-positive values arrive in ordinary use: 0 is how the e2b SDK
         # spells "no deadline", and NEVER_TIMEOUT is how this one does. _pty.py
         # and the Go SDK already guard this way.
-        effective_timeout = timeout if timeout is not None and timeout > 0 else None
-        if effective_timeout is not None:
-            headers["Connect-Timeout-Ms"] = str(int(effective_timeout * 1000))
-        access_token = self._sandbox._data.get("envdAccessToken")
-        if access_token:
-            headers["X-Access-Token"] = access_token
-        headers.update(_user_headers(user))
+        effective_timeout = _normalize_timeout(timeout)
+        headers = self._build_headers(
+            streaming=True,
+            user=user,
+            timeout=effective_timeout,
+        )
 
-        url = f"http://{self._sandbox.get_host(ENVD_PORT)}/process.Process/Start"
-        with self._sandbox._client.stream(
+        with client.stream(
             "POST",
-            url,
+            self._url("Start"),
             content=_encode_connect_envelope(json.dumps(payload).encode("utf-8")),
             headers=headers,
             timeout=effective_timeout,
@@ -337,12 +896,102 @@ class Commands:
             html_error = _html_response_error(resp)
             if html_error:
                 raise RuntimeError(f"command failed: {html_error}")
-            return _parse_process_start_stream(resp.iter_raw())
+            return _parse_process_start_stream(
+                resp.iter_raw(),
+                on_stdout=on_stdout,
+                on_stderr=on_stderr,
+            )
 
 
-def _parse_process_start_stream(chunks) -> CommandResult:
-    stdout: bytearray = bytearray()
-    stderr: bytearray = bytearray()
+def _normalize_timeout(timeout: float | None) -> float | None:
+    return timeout if timeout is not None and timeout > 0 else None
+
+
+def _extract_exit_code(end: dict[str, Any]) -> int | None:
+    if "exitCode" in end:
+        return int(end["exitCode"])
+    if "exit_code" in end:
+        return int(end["exit_code"])
+    parsed = _exit_code_from_status(end.get("status"))
+    if parsed is not None:
+        return parsed
+    if end.get("exited"):
+        return 0
+    return None
+
+
+def _is_connect_not_found_body(status_code: int, raw: bytes) -> bool:
+    if status_code == 404:
+        return True
+    if not raw:
+        return False
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    if isinstance(body, dict):
+        code = body.get("code")
+        if isinstance(code, str) and code.lower() == "not_found":
+            return True
+    return False
+
+
+def _iter_connect_events(
+    chunks: Iterable[bytes],
+    resp_ctx: Any,
+) -> Generator[dict[str, Any], None, None]:
+    buffer = bytearray()
+    try:
+        for chunk in chunks:
+            if not chunk:
+                continue
+            buffer.extend(chunk)
+            while len(buffer) >= 5:
+                header_error = _connect_header_error(buffer)
+                if header_error:
+                    raise CubeSandboxError(header_error)
+                flags = buffer[0]
+                size = struct.unpack(">I", buffer[1:5])[0]
+                if size > MAX_CONNECT_ENVELOPE_SIZE:
+                    raise CubeSandboxError(
+                        f"Connect stream message too large: {size} bytes"
+                    )
+                if len(buffer) < 5 + size:
+                    break
+
+                raw = bytes(buffer[5 : 5 + size])
+                del buffer[: 5 + size]
+
+                if flags & CONNECT_COMPRESSED_FLAG:
+                    raise CubeSandboxError("unsupported compressed Connect stream message")
+                if flags & CONNECT_END_STREAM_FLAG:
+                    _raise_connect_end_stream(raw)
+                    return
+
+                message = json.loads(raw.decode("utf-8"))
+                event = message.get("event")
+                if event is not None:
+                    yield event
+
+        if buffer:
+            raise CubeSandboxError("Connect stream ended with a partial message")
+    finally:
+        try:
+            resp_ctx.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
+def _parse_process_start_stream(
+    chunks: Iterable[bytes],
+    *,
+    on_stdout: Callable[[str], None] | None = None,
+    on_stderr: Callable[[str], None] | None = None,
+) -> CommandResult:
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    stdout_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    stderr_decoder = codecs.getincrementaldecoder("utf-8")("replace")
     exit_code: int | None = None
     buffer = bytearray()
 
@@ -373,9 +1022,17 @@ def _parse_process_start_stream(chunks) -> CommandResult:
             event = json.loads(raw.decode("utf-8")).get("event") or {}
             data = event.get("data") or {}
             if data.get("stdout"):
-                stdout.extend(base64.b64decode(data["stdout"]))
+                text = stdout_decoder.decode(base64.b64decode(data["stdout"]), final=False)
+                if text:
+                    stdout_parts.append(text)
+                    if on_stdout is not None:
+                        on_stdout(text)
             if data.get("stderr"):
-                stderr.extend(base64.b64decode(data["stderr"]))
+                text = stderr_decoder.decode(base64.b64decode(data["stderr"]), final=False)
+                if text:
+                    stderr_parts.append(text)
+                    if on_stderr is not None:
+                        on_stderr(text)
             end = event.get("end")
             if end is not None:
                 if "exitCode" in end:
@@ -386,6 +1043,8 @@ def _parse_process_start_stream(chunks) -> CommandResult:
                     exit_code = _exit_code_from_status(end.get("status"))
                 elif end.get("error"):
                     raise RuntimeError(f"process failed: {end['error']}")
+                elif end.get("exited"):
+                    exit_code = 0
                 else:
                     raise RuntimeError("process EndEvent missing exit code")
 
@@ -394,9 +1053,20 @@ def _parse_process_start_stream(chunks) -> CommandResult:
     if exit_code is None:
         raise RuntimeError("process stream ended without EndEvent")
 
+    tail_out = stdout_decoder.decode(b"", final=True)
+    if tail_out:
+        stdout_parts.append(tail_out)
+        if on_stdout is not None:
+            on_stdout(tail_out)
+    tail_err = stderr_decoder.decode(b"", final=True)
+    if tail_err:
+        stderr_parts.append(tail_err)
+        if on_stderr is not None:
+            on_stderr(tail_err)
+
     return CommandResult(
-        stdout=stdout.decode("utf-8", "replace"),
-        stderr=stderr.decode("utf-8", "replace"),
+        stdout="".join(stdout_parts),
+        stderr="".join(stderr_parts),
         exit_code=exit_code,
     )
 
