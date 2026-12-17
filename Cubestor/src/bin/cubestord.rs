@@ -142,7 +142,7 @@ fn print_usage() {
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend ublk --listen ADDR:PORT --backend local --dir DIR\n\n\
-         Common: --threads N --conn-batch N --metrics --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
+         Common: --threads N --conn-batch N --metrics --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
          \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
          \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
          Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N]\n\
@@ -529,6 +529,42 @@ fn run() -> Result<i32, String> {
     if !control_bound.is_empty() {
         server.set_control_endpoint(&control_bound);
     }
+    let metrics_server = if common.collect_metrics(runtime.debug) {
+        if let Some(addr) = common.metrics_listen {
+            if common.multi_instance && !common.metrics_listen_explicit {
+                observe::info(format_args!(
+                    "metrics HTTP listen skipped in multi-instance mode (set metrics-listen explicitly to enable)"
+                ));
+                None
+            } else {
+                match observe::MetricsServer::start(addr) {
+                    Ok(srv) => {
+                        observe::info(format_args!(
+                            "metrics HTTP listening on {}",
+                            srv.local_addr()
+                        ));
+                        Some(srv)
+                    }
+                    Err(err) if !common.metrics_listen_explicit => {
+                        observe::warn(format_args!("metrics HTTP listen {addr} skipped: {err}"));
+                        None
+                    }
+                    Err(err) => {
+                        drop(control);
+                        server.shutdown();
+                        return fail_startup(
+                            &mut notify,
+                            format!("metrics HTTP listen {addr}: {err}"),
+                        );
+                    }
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let endpoint = server.bound_endpoint().unwrap_or_default();
     let _instance_guard = match register_instance(&endpoint) {
         Ok(guard) => guard,
@@ -558,6 +594,7 @@ fn run() -> Result<i32, String> {
 
     observe::info(format_args!("cubestord stopping"));
     observe::log_snapshot();
+    drop(metrics_server);
     drop(control);
     server.shutdown();
     if let Some(ref pf) = common.pidfile {

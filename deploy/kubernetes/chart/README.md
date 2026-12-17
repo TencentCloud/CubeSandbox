@@ -37,19 +37,36 @@ Official docs (source of truth; do not keep a parallel copy under this chart):
 
 Observability is disabled by default. Add
 `--set observability.enabled=true` to the normal Helm install or upgrade to
-deploy the compute-node Collector, Prometheus, Loki, and Grafana. Loki is the
-default and recommended log backend; set
+deploy the compute-node Collector (`node-otelcol`), `component-otelcol`
+DaemonSet, Prometheus, and Grafana (metrics are on by default). Log collection
+and the bundled log backend remain opt-in: add
+`--set observability.logs.enabled=true` to also deploy Loki (default) or set
 `observability.logs.backend=elasticsearch` to use Elasticsearch instead.
+**Upgrading from earlier releases:** `observability.logs.enabled` now defaults
+to `false`; existing releases that use bundled Loki/Elasticsearch or log
+collection must pass `--set observability.logs.enabled=true` when upgrading.
+Leaving it at `false` removes the Loki/Elasticsearch Deployment and Collector
+log pipelines, and PVCs created by earlier chart versions do not yet carry
+`helm.sh/resource-policy: keep` (only newly rendered PVCs do), so annotate
+existing PVCs or upgrade once with `observability.logs.enabled=true` before
+turning logs off.
 
-The compute-node Collector reads Cubelet sandbox CPU/memory/count metrics and
-sandbox `stdout`/`stderr` logs. The `component-otelcol` DaemonSet runs on
-control-plane nodes (`placement.controlPlane`) and scrapes component `/metrics`
-from `observability.metrics.components.targets` (on by default: CubeMaster
-`:8089`, CubeTemplateCenter `:8090`, plus CubeProxy when `cubeProxy.metrics` is
-enabled on a non-loopback listen). `observability.logs.components.enabled=true`
-adds component logs: `component-otelcol` tails allowlisted control-plane
-containers under `/var/log/pods` and the CubeProxy log files, and the
-compute-node Collector tails the Cubelet container and log files, all mounted
+The compute-node Collector reads Cubelet sandbox CPU/memory/count metrics,
+Cubelet `/v1/metrics`, host metrics (`hostmetrics`), OTel Collector self-metrics,
+and (when `observability.logs.enabled=true`) sandbox `stdout`/`stderr` logs. The
+`component-otelcol` DaemonSet runs on control-plane nodes
+(`placement.controlPlane`) and scrapes component `/metrics` from
+`observability.metrics.components.targets` (on by default: CubeMaster `:8089`,
+CubeTemplateCenter `:8090`, CubeAPI `:13000`, CubeOps `:3010`, plus CubeProxy
+when `cubeProxy.metrics` is enabled on a non-loopback listen). `node-otelcol`
+also scrapes node-local CubeEgress (`127.0.0.1:9091`, when
+`cubeNode.hostNetwork=true`) and, when Cubestor is
+enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=true` and
+`observability.logs.components.enabled=true` adds component logs:
+`component-otelcol` tails allowlisted control-plane containers under
+`/var/log/pods` and the CubeProxy log files, and `node-otelcol` tails the
+Cubelet container and node-side component log files (`cubelet`, `cube-egress`,
+`cubestord`, `CubeShim`, `CubeVmm`, `cubecow`, `rcow`, `template`), all mounted
 read-only. CubeMaster, CubeTemplateCenter, CubeAPI, and CubeOps write business
 logs to Pod-local files, so Helm collects only their container stdout. Collector
 and backend Pods carry readiness/liveness probes. The chart also generates a random Grafana admin password in a
