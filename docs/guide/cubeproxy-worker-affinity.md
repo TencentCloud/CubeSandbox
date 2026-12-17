@@ -16,7 +16,7 @@ An unset or empty value behaves like `auto`. Other values cause startup to fail.
 
 ## Configure and verify
 
-For Docker Compose, merge the following into the existing service or supply it as an override file when recreating the service. For Kubernetes, set the same variable in the proxy container's `env` list and roll out the updated pod template. The container must receive the variable. A host-side `.env` entry alone has no effect unless the deployment passes it through.
+None of the deployers in this repository passes the variable through, so add it where the environment of the CubeProxy container is defined. A host-side `.env` entry alone has no effect.
 
 ```yaml
 services:
@@ -24,6 +24,9 @@ services:
     environment:
       CUBE_PROXY_WORKER_AFFINITY: "group"
 ```
+
+- **One-click installation:** add the variable to the `environment` section of the `cube-proxy` service in `/usr/local/services/cubetoolbox/cubeproxy/docker-compose.yaml.template`, then restart the CubeProxy service. `up-cube-proxy.sh` regenerates `docker-compose.yaml` from this template on every start, so changes to the generated file and Compose override files are not picked up. Reapply the change after reinstalling or upgrading, which replaces the template.
+- **Helm chart:** add the variable to the `env` list of the proxy container in `templates/proxy.yaml`. The chart has no value for it.
 
 After startup, run this inside the Linux container to inspect the workers. Each line shows a PID and the logical CPUs on which it can run.
 
@@ -71,4 +74,4 @@ Burst p99 uses all 720 commands in a cell. The slow count, completions per secon
 
 For the busy-CPU scenario, the median paired reduction in burst completion time was **27.2%** for `group` and **24.6%** for `off` versus `auto`. For each block we took the median of the slowest command in each of three bursts, then computed the percentage reduction relative to `auto`. The 95% bootstrap intervals across blocks were 10.7–38.9% and 17.9–40.5%, respectively.
 
-The two opt-in policies had similar throughput. In the control, `group` raised burst p99 from 48.5 to 86.1 ms. These measurements do not establish a winner across hosts or cover the fixed 12-worker configuration. In the busy-CPU scenario `group` and `off` were indistinguishable: relative to `off`, `group` increased the median paired burst completion time by 1.3%, with a 95% interval of -5.0% to +6.2%. `off` varied no more than `group` between blocks in this test. Neither policy was measured on a host with several sockets or NUMA nodes, where limiting each worker to one group could matter. Compare both policies under your own load and check tail latency and CPU cost alongside throughput.
+The two opt-in policies had similar throughput. In the control, `group` raised burst p99 from 48.5 to 86.1 ms. These measurements do not establish a winner across hosts or cover the fixed 12-worker configuration. We found no clear difference in the paired metric between `group` and `off` in the busy-CPU scenario: relative to `off`, `group` increased the median paired burst completion time by 1.3%, with a 95% interval of -5.0% to +6.2%. The paired metric takes, for each block, the median of the slowest command of three bursts. The pooled p99 in the table uses all 720 commands of a cell instead, so it is more sensitive to a single delayed burst: with `off`, the 20 slowest commands of the cell all came from one burst, which raised its pooled p99 to 90.4 ms without changing the paired result much. `off` varied no more than `group` between blocks in this test. Neither policy was measured on a host with several sockets or NUMA nodes, where limiting each worker to one group could matter. Compare both policies under your own load and check tail latency and CPU cost alongside throughput.

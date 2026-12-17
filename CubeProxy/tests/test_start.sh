@@ -796,6 +796,166 @@ test_worker_affinity_full_masks() (
 )
 test_worker_affinity_full_masks
 
+# Expand a Cpus_allowed_list value such as "0", "4" or "0-1,4,6-7" into sorted CPU IDs.
+expand_cpu_list() {
+  local range out=""
+  for range in ${1//,/ }; do
+    if [[ "$range" == *-* ]]; then out+=" $(seq "${range%-*}" "${range#*-}")"; else out+=" $range"; fi
+  done
+  printf '%s\n' $out | sort -n | tr '\n' ' '
+}
+
+test_expand_cpu_list() (
+  local pair
+  for pair in '0:0 ' '4:4 ' '0-1,4,6-7:0 1 4 6 7 '; do
+    [[ "$(expand_cpu_list "${pair%%:*}")" == "${pair#*:}" ]] ||
+      fail "expand_cpu_list ${pair%%:*} -> [$(expand_cpu_list "${pair%%:*}")], want [${pair#*:}]"
+  done
+)
+test_expand_cpu_list
+
+# The CPUs covered by the masks passed in, and the width of the masks, as "<cpu> ... width <n> ".
+covered_cpus() {
+  awk '
+    { n = length($1); if (n > widest) widest = n; for (i = 1; i <= n; i++) if (substr($1, i, 1) == "1") seen[n - i] = 1 }
+    END { for (c = 0; c < widest; c++) if (c in seen) printf "%d ", c; printf "width %d\n", widest }' | tr '\n' ' '
+}
+
+# $1: the configuration file nginx is started with.
+assert_nginx_args() {
+  [[ "${#NGINX_ARGS[@]}" == 2 && "${NGINX_ARGS[0]-}" == -c && "${NGINX_ARGS[1]-}" == "$1" ]] ||
+    fail "nginx arguments are [${NGINX_ARGS[*]-}], want two elements: -c $1"
+}
+
+# $1: the runtime copy; $2: the configuration it was rendered from.
+# With affinity off, nginx starts workers without the stock directive and nothing else changes.
+assert_off_file() {
+  cmp -s <(grep -v '^[[:space:]]*worker_cpu_affinity[[:space:]]\+auto;' "$2") "$1" ||
+    fail "the off configuration differs from the source without the affinity line: $(cat "$1")"
+  if grep -q '^[[:space:]]*worker_cpu_affinity' "$1"; then fail "the off configuration still sets worker affinity"; fi
+}
+
+# $1: the runtime copy; $2: the CPU list it must group, expanded and ending with a space;
+# $3: the configuration it was rendered from.
+assert_group_file() {
+  local file="$1" want="$2" source="$3" highest masks workers
+  highest="${want% }"; highest="${highest##* }"
+  workers="$(wc -w <<<"$want")"
+  [[ "$(sed -n 1p "$file")" == "worker_processes $workers;" ]] ||
+    fail "worker_processes is [$(sed -n 1p "$file")], want [worker_processes $workers;]"
+  masks="$(sed -n '3,$p' "$file" | sed '/^;$/,$d')"
+  [[ "$(sed -n 2p "$file")" == "worker_cpu_affinity" && "$(sed -n "$((3 + $(wc -l <<<"$masks")))p" "$file")" == ";" ]] ||
+    fail "the group configuration does not list masks between worker_cpu_affinity and ;"
+  [[ "$(wc -l <<<"$masks")" == "$workers" ]] || fail "the group configuration has $(wc -l <<<"$masks") masks for $workers workers"
+  # Everything after the directive is kept as it is in the source.
+  cmp -s <(sed -n "$((4 + $(wc -l <<<"$masks"))),\$p" "$file") <(sed -n '3,$p' "$source") ||
+    fail "the group configuration changed lines other than the two worker directives"
+  [[ "$(covered_cpus <<<"$masks")" == "${want}width $((highest + 1)) " ]] ||
+    fail "group masks cover [$(covered_cpus <<<"$masks")], want [${want}width $((highest + 1)) ]"
+}
+
+# What the entrypoint does for the CPU list $2, or for the CPU list of this process when $2 is
+# empty: for each policy, the arguments nginx receives and, with a policy selected, the content
+# of the runtime copy. $3 is "render" when group must be rendered and "refuse" when it must be rejected.
+# $4 is the CPU list the runtime copy must represent, when it is not $2 itself.
+check_launcher_cpu_list() (
+  local conf="$1" cpus="$2" outcome="$3" want="" mode rc=0
+  local expected="${4-$2}"
+  source "$CUBE_PROXY_START_SH"
+  # An empty CPU list leaves the reader of the entrypoint in place, for the list of this process.
+  if [[ -n "$cpus" ]]; then container_cpu_list() { printf '%s\n' "$cpus"; }; fi
+  printf 'worker_processes auto;\nworker_cpu_affinity auto;\nevents {}\n' > "$conf"
+  [[ "$outcome" != render ]] || want="$(expand_cpu_list "$expected")"
+  for mode in auto off group; do
+    rm -f "$conf.runtime"
+    rc=0
+    CUBE_PROXY_WORKER_AFFINITY="$mode" prepare_nginx_args "$conf" 2>"$TMP_DIR/e2e.err" || rc=$?
+    case "$mode:$outcome" in
+      auto:render | auto:refuse)
+        [[ "$rc" == 0 && "${#NGINX_ARGS[@]}" == 0 && ! -e "$conf.runtime" ]] ||
+          fail "auto gave arguments [${NGINX_ARGS[*]-}] or a runtime copy for CPU list [$cpus]"
+        ;;
+      off:render | off:refuse)
+        [[ "$rc" == 0 ]] || fail "off failed for CPU list [$cpus]: $(cat "$TMP_DIR/e2e.err")"
+        assert_nginx_args "$conf.runtime"
+        assert_off_file "$conf.runtime" "$conf"
+        ;;
+      group:render)
+        [[ "$rc" == 0 ]] || fail "group failed for CPU list [$cpus]: $(cat "$TMP_DIR/e2e.err")"
+        assert_nginx_args "$conf.runtime"
+        assert_group_file "$conf.runtime" "$want" "$conf"
+        ;;
+      group:refuse)
+        # A CPU list that cannot be grouped is an error, not a reason to fall back to another policy.
+        [[ "$rc" != 0 && "${#NGINX_ARGS[@]}" == 0 ]] ||
+          fail "group was not refused for CPU list [$cpus]: arguments [${NGINX_ARGS[*]-}]"
+        [[ ! -e "$conf.runtime" && -z "$(ls "$conf".* 2>/dev/null)" ]] ||
+          fail "group left files behind after refusing CPU list [$cpus]"
+        grep -Fq 'CPU IDs 0-127' "$TMP_DIR/e2e.err" || fail "no reason given for refusing CPU list [$cpus]"
+        ;;
+    esac
+  done
+  rm -f "$conf.runtime"
+)
+
+test_worker_affinity_end_to_end() (
+  local conf="$TMP_DIR/e2e.conf" case highest
+  # The CPU list of the container, and whether group must be rendered from it or refused.
+  for case in '0:render' '4:render' '0-1,4,6-7:render' '0-127:render' \
+              '128:refuse' '0-127,128:refuse' '0,128:refuse' '100-200:refuse'; do
+    check_launcher_cpu_list "$conf" "${case%%:*}" "${case#*:}"
+  done
+
+  # With the CPU list of the test process, read by the entrypoint itself.
+  # Refusing needs a CPU ID above 127, which only some machines allow.
+  local own
+  own="$(awk '$1 == "Cpus_allowed_list:" {print $2}' /proc/self/status)"
+  highest="$(expand_cpu_list "$own")"
+  highest="${highest% }"; highest="${highest##* }"
+  if [[ "$highest" -lt 128 ]]; then
+    check_launcher_cpu_list "$conf" '' render "$own"
+  else
+    check_launcher_cpu_list "$conf" '' refuse "$own"
+  fi
+
+  source "$CUBE_PROXY_START_SH"
+  printf 'worker_processes auto;\nworker_cpu_affinity auto;\n' > "$conf"
+  if CUBE_PROXY_WORKER_AFFINITY=side-ways prepare_nginx_args "$conf" 2>/dev/null; then
+    fail "an invalid policy produced nginx arguments"
+  fi
+  [[ "${#NGINX_ARGS[@]}" == 0 ]] || fail "an invalid policy left nginx arguments behind"
+  [[ ! -e "$conf.runtime" ]] || fail "an invalid policy wrote a runtime copy"
+)
+test_worker_affinity_end_to_end
+
+test_worker_affinity_cpu_list_unreadable() (
+  source "$CUBE_PROXY_START_SH"
+  local conf="$TMP_DIR/unreadable.conf" mode
+  printf 'worker_processes auto;\nworker_cpu_affinity auto;\n' > "$conf"
+  # $1: the CPU list the entrypoint sees when the read fails, or nothing when it is empty.
+  assert_group_needs_cpu_list() {
+    rm -f "$conf.runtime"
+    if CUBE_PROXY_WORKER_AFFINITY=group prepare_nginx_args "$conf" 2>"$TMP_DIR/e2e.err"; then
+      fail "group succeeded although the CPU list was $1"
+    fi
+    grep -Fq 'Cpus_allowed_list' "$TMP_DIR/e2e.err" || fail "no reason given when the CPU list was $1"
+    [[ "${#NGINX_ARGS[@]}" == 0 && ! -e "$conf.runtime" && -z "$(ls "$conf".* 2>/dev/null)" ]] ||
+      fail "group left arguments or files behind when the CPU list was $1"
+  }
+  container_cpu_list() { return 1; }
+  assert_group_needs_cpu_list "not read"
+  container_cpu_list() { return 0; }
+  assert_group_needs_cpu_list "empty"
+  # The other policies do not need the CPU list.
+  container_cpu_list() { return 1; }
+  for mode in auto off; do
+    rm -f "$conf.runtime"
+    CUBE_PROXY_WORKER_AFFINITY="$mode" prepare_nginx_args "$conf" || fail "$mode failed although it does not need the CPU list"
+    [[ "$mode" != off ]] || assert_nginx_args "$conf.runtime"
+  done
+)
+test_worker_affinity_cpu_list_unreadable
+
 test_master_wake_env() (
   source "$CUBE_PROXY_START_SH"
   local CUBE_IDLE_MASTER_ADDR=master.example:9080

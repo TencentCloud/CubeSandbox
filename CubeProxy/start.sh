@@ -347,12 +347,21 @@ validate_master_wake_env() {
 # Restart after changing the CPU set or the source config in either opt-in mode.
 # The shipped config may be a read-only mount. Keep the runtime copy beside
 # it so relative includes (notably mime.types) resolve exactly as before.
+# The CPU list of the container, as seen by this process.
+container_cpu_list() {
+  awk '$1 == "Cpus_allowed_list:" {print $2}' /proc/self/status
+}
+
 render_worker_affinity() {
   local conf="$1" mode="$2" allowed="" tmp
   case "$mode" in
     off) ;;
     group)
-      allowed="$(awk '$1 == "Cpus_allowed_list:" {print $2}' /proc/self/status)" || return 1
+      allowed="$(container_cpu_list)" || {
+        die "cannot read Cpus_allowed_list from /proc/self/status"
+        return 1
+      }
+      [[ -n "$allowed" ]] || { die "Cpus_allowed_list is empty in /proc/self/status"; return 1; }
       ;;
     *) die 'CUBE_PROXY_WORKER_AFFINITY must be auto, off or group'; return 1 ;;
   esac
@@ -422,21 +431,25 @@ build_worker_config() {
   '
 }
 
+# prepare_nginx_args sets NGINX_ARGS for the main configuration file: nothing
+# by default, or -c with the rendered copy when a policy is selected.
+prepare_nginx_args() {
+  local conf="$1" mode="${CUBE_PROXY_WORKER_AFFINITY:-auto}"
+  NGINX_ARGS=()
+  [[ "$mode" != auto ]] || return 0
+  render_worker_affinity "$conf" "$mode" || return 1
+  NGINX_ARGS=(-c "$conf.runtime")
+}
+
 main() {
   validate_master_wake_env || exit 1
   prepare_resolver_include || exit 1
   render_metrics_include || exit 1
 
-  local conf=/usr/local/openresty/nginx/conf/nginx.conf
-  local mode="${CUBE_PROXY_WORKER_AFFINITY:-auto}"
-  set --
-  if [[ "$mode" != auto ]]; then
-    render_worker_affinity "$conf" "$mode" || exit 1
-    set -- -c "$conf.runtime"
-  fi
+  prepare_nginx_args /usr/local/openresty/nginx/conf/nginx.conf || exit 1
 
   /usr/sbin/crond
-  exec /usr/local/openresty/nginx/sbin/nginx "$@"
+  exec /usr/local/openresty/nginx/sbin/nginx ${NGINX_ARGS[@]+"${NGINX_ARGS[@]}"}
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
