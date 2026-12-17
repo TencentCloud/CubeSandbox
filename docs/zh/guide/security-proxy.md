@@ -3,16 +3,14 @@
 Cube Sandbox 在每台宿主机上部署一个透明出网代理 —— **CubeEgress** ——
 按 L7 规则对经过代理的出方向 HTTP/HTTPS 请求放行、拒绝或在转发前重写。
 
-::: warning 全局出网策略优先
-CubeVS 先检查 `global_allow_out`。命中的流量直连目标，不经过 CubeEgress
-的过滤、审计日志记录或凭证注入。否则，若命中已启用的 `global_deny_out`，
-即使沙箱策略放行，流量也会被拒绝。
-
-如果业务依赖 CubeEgress 注入 `Authorization` 请求头，请确保目标不在全局白名单覆盖范围内（节点本地 `operator_allow_out` 仍并入沙箱级 `allow_out`、不绕过 L7；若需写入全局白名单，请按端口收窄）。即使节点关闭全局黑名单（`common.global_egress_deny_enabled: false`），白名单仍然生效。
+::: warning 全局黑名单优先于 L7 策略
+CubeVS 会在沙箱策略（含 `operator_allow_out`、沙箱 `allow_out` 和 CubeEgress L7）之前检查 `global_deny_out`。
+当节点启用 `common.global_egress_policy.deny_enabled: true` 时，命中 `global_deny_out` 的流量会被直接拦截，即使沙箱策略或 L7 规则允许。
+节点本地 `common.operator_allow_out` 会合入沙箱级 `allow_out_v3`，不会绕过 CubeEgress L7 规则。
 详见[平台全局出网策略](./network-policy.md#平台全局出网策略)。
 :::
 
-下文示例假设全局策略未对目标连接作出判定，且沙箱能访问 DNS 服务器。Cubelet 会将每个沙箱实际生效的 IPv4 DNS（含平台默认与显式自定义）追加到沙箱级 `allow_out` 的 TCP/UDP 53；节点启用全局黑名单后，命中 `global_deny_out` 的私网 DNS 仍需在集群 `global_allow_out` 中显式放行（One-click 和 Helm 首次初始化时会自动放行平台 IPv4 DNS 的 TCP/UDP 53）。
+下文示例假设目标未被 `global_deny_out` 拦截，且沙箱能访问 DNS 服务器。当沙箱策略包含域名或 L7 域名规则时，Cubelet 会将沙箱实际生效的 IPv4 DNS（平台默认或显式自定义）追加到沙箱级 `allow_out_v3` 的 TCP/UDP 53；节点启用全局黑名单时，请确保 `global_deny_out` 不覆盖节点必需访问的 DNS 服务器。
 
 代理提供三类核心能力，全部由"创建沙箱时携带的同一份规则列表"驱动：
 
@@ -394,8 +392,6 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 
 少数情形不走 CubeEgress，需要清楚边界：
 
-- **全局放行** —— 即使沙箱 L7 规则覆盖了相同的目标和端口，命中全局
-  放行规则的流量也不经过代理。
 - **`cube-dev` 内部流量** —— 沙箱到沙箱、沙箱到集群内服务（Cube
   API 等）不进 TPROXY 链路，不受规则约束。
 - **没有被 L7 规则覆盖的 TCP/UDP** —— TPROXY 链路只重定向被 L7

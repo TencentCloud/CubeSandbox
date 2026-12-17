@@ -49,6 +49,34 @@ mkdir -p "${HOST_TOOLBOX_ROOT}"
 
 log "staging ${IMAGE_TOOLBOX_ROOT} -> ${HOST_TOOLBOX_ROOT} (selective overwrite, preserve runtime dirs)"
 
+# Stage Cubelet separately when the host already owns a policy. Validate the
+# merged config with the new binary before removing any installed files.
+cubelet="${HOST_TOOLBOX_ROOT}/Cubelet"
+if [[ ! -e "${cubelet}" && -d "${cubelet}.legacy" ]]; then
+  mv "${cubelet}.legacy" "${cubelet}"
+fi
+if [[ -f "${cubelet}/dynamicconf/conf.yaml" ]]; then
+  rm -rf "${cubelet}.new" "${cubelet}.legacy"
+  cp -a "${IMAGE_TOOLBOX_ROOT}/Cubelet" "${cubelet}.new"
+  chmod +x "${cubelet}.new/bin/cubecli" 2>/dev/null || true
+  if ! "${cubelet}.new/bin/cubecli" network stage-config \
+    --staged="${cubelet}.new/dynamicconf/conf.yaml" --installed="${cubelet}/dynamicconf/conf.yaml" >/dev/null; then
+    rm -rf "${cubelet}.new"
+    fail "cannot preserve Cubelet policy from ${cubelet}/dynamicconf/conf.yaml"
+  fi
+  if ! mv "${cubelet}" "${cubelet}.legacy"; then
+    rm -rf "${cubelet}.new"
+    fail "cannot move existing ${cubelet} aside"
+  fi
+  if ! mv "${cubelet}.new" "${cubelet}"; then
+    mv "${cubelet}.legacy" "${cubelet}" || true
+    rm -rf "${cubelet}.new"
+    fail "failed to promote staged Cubelet into ${cubelet}"
+  fi
+  rm -rf "${cubelet}.legacy"
+  PRESERVE_NAMES+=(Cubelet)
+fi
+
 # Remove only non-preserved top-level entries. Running shims that still
 # reference unlinked package inodes keep running; new cubelet uses the fresh copy.
 while IFS= read -r -d '' entry; do

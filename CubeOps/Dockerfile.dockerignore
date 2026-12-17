@@ -16,5 +16,3 @@
 !pkgs/cubedb/**
 !pkgs/redisx
 !pkgs/redisx/**
-!pkgs/globalegress
-!pkgs/globalegress/**

@@ -72,7 +72,7 @@ func (s *NetworkController) recover() error {
 	return nil
 }
 
-// runStaleNetPolicyMapGC deletes allow_out_v2 / deny_out / dns_allow outer keys
+// runStaleNetPolicyMapGC deletes allow_out_v3 / deny_out / dns_allow_v2 outer keys
 // for ifindexes that are not in the live TAP set / pool. Normal TAP teardown
 // removes these keys, so the healthy startup path only scans the three outer
 // maps and deletes nothing. Cleanup can be slow when failed/bypassed teardown

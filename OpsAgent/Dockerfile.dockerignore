@@ -10,5 +10,3 @@
 !pkgs
 !pkgs/CubeLog
 !pkgs/CubeLog/**
-!pkgs/globalegress
-!pkgs/globalegress/**

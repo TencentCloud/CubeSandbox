@@ -20,9 +20,34 @@ common:
   # Default search domains / options for guest resolv.conf (e.g. followNodeDns).
   default_dns_searches: []
   default_dns_options: []
-  # Enable node-local enforcement of the cluster global egress deny_out list.
-  # Global allow_out is always active; set true after verifying allow_out on this node.
-  global_egress_deny_enabled: false
+  # Node-local allowlist layered into every sandbox's allow_out_v3 policy.
+  # Accepts IPv4 CIDRs (e.g. "10.200.0.0/24") and port-scoped IPv4 targets
+  # ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp"). Preserves CubeEgress L7
+  # precedence and does NOT override global_egress_policy.deny_out.
+  # Restart Cubelet to load edits. Existing sandboxes retain their grants
+  # until their network policy is updated or reinstalled.
+  operator_allow_out: []
+  # Node-local global egress denylist enforced by CubeVS eBPF map global_deny_out (hot-reloaded).
+  # Evaluated per-packet before sandbox policy (including operator_allow_out, sandbox allow_out, and L7).
+  # - deny_enabled: enable global_deny_out enforcement on this node (default false; deny_out is inactive while false).
+  # - deny_out: explicit IPv4 CIDRs denied when deny_enabled is true; omitted, null, or [] denies nothing.
+  global_egress_policy:
+    deny_enabled: false
+    deny_out:
+      - "0.0.0.0/8"
+      - "10.0.0.0/8"
+      - "100.64.0.0/10"
+      - "127.0.0.0/8"
+      - "169.254.0.0/16"
+      - "172.16.0.0/12"
+      - "192.0.0.0/24"
+      - "192.0.2.0/24"
+      - "192.168.0.0/16"
+      - "198.18.0.0/15"
+      - "198.51.100.0/24"
+      - "203.0.113.0/24"
+      - "224.0.0.0/4"
+      - "240.0.0.0/4"
 
 host:
   scheduler_label: "default-cluster"

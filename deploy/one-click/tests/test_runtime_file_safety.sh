@@ -1529,145 +1529,57 @@ test_ops_default_paused_ratio_wiring() {
 
 test_ops_default_paused_ratio_wiring
 
-test_ops_global_egress_wiring() {
+test_cubelet_network_wiring() {
   local install_sh="${ONE_CLICK_DIR}/install.sh"
-  local start_sh="${ONE_CLICK_DIR}/scripts/systemd/cubeops-start.sh"
+  local common_sh="${ONE_CLICK_DIR}/lib/common.sh"
   local env_example="${ONE_CLICK_DIR}/env.example"
-  assert_contains "${env_example}" "# CUBELET_GLOBAL_EGRESS_DENY_ENABLED=false"
-  assert_contains "${env_example}" "CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT="
-  assert_contains "${env_example}" "# CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT="
-  assert_contains "${env_example}" "# CUBE_SANDBOX_DNS_SERVERS="
-  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_DNS_SERVERS" "${CUBE_SANDBOX_DNS_SERVERS}"'
-  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBELET_GLOBAL_EGRESS_DENY_ENABLED" "${CUBELET_GLOBAL_EGRESS_DENY_ENABLED}"'
-  assert_contains "${install_sh}" 'snapshot_one_click_global_egress_deny_intent'
-  assert_contains "${install_sh}" 'configure_cubelet_operator_allow_out'
-  if grep -q 'CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED' "${env_example}" "${install_sh}" "${start_sh}"; then
-    fail "removed CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED still referenced"
-  fi
-  local key
-  for key in INITIAL_DENY_OUT INITIAL_ALLOW_OUT; do
-    assert_contains "${install_sh}" "upsert_env_kv \"\${RUNTIME_ENV_FILE}\" \"CUBE_OPS_GLOBAL_EGRESS_${key}\""
-    assert_contains "${start_sh}" "export CUBE_OPS_GLOBAL_EGRESS_${key}"
-  done
+  assert_not_contains "${env_example}" "CUBE_SANDBOX_DNS_SERVERS"
+  assert_not_contains "${env_example}" "CUBE_SANDBOX_OPERATOR_ALLOW_OUT"
+  assert_not_contains "${install_sh}" "CUBE_SANDBOX_DNS_SERVERS"
+  assert_not_contains "${install_sh}" "CUBE_SANDBOX_OPERATOR_ALLOW_OUT"
+  assert_not_contains "${common_sh}" "CUBE_SANDBOX_DNS_SERVERS"
+  assert_not_contains "${common_sh}" "CUBE_SANDBOX_OPERATOR_ALLOW_OUT"
+  assert_not_contains "${common_sh}" "--inherit-dns-and-allow"
+  assert_contains "${install_sh}" 'configure_cubelet_network "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"'
 }
 
-test_cubelet_global_egress_deny_passthrough() (
-  local package="${TMP_DIR}/deny-pkg" old="${TMP_DIR}/deny-old" result
+# The command's Go tests exercise the real packaged YAML. Here verify that
+# one-click passes --installed only on upgrade (when an existing conf.yaml is
+# present), while install resets to the packaged defaults.
+test_cubelet_network_staging() (
+  local package="${TMP_DIR}/gep-pkg" old="${TMP_DIR}/gep-old"
   local config=Cubelet/dynamicconf/conf.yaml
-  mkdir -p "${package}/CubeOps/bin"
-  cat > "${package}/CubeOps/bin/cubeopscli" <<'EOF'
+  mkdir -p "${package}/Cubelet/bin" "${old}/Cubelet/dynamicconf"
+  printf 'common:\n  global_egress_policy:\n    deny_enabled: true\n' > "${old}/${config}"
+  cat > "${package}/Cubelet/bin/cubecli" <<'EOF'
 #!/usr/bin/env bash
 set -eu
-[[ "$1 $2 $3" == "cluster global-egress configure-deny" ]]
-[[ "$4 $6" == "--defaults --legacy" ]]
-[[ "${8-}" != "--enabled=" ]] || exit 1
-printf '%s|%s|%s' "$5" "$7" "${8-unset}"
-EOF
-  chmod +x "${package}/CubeOps/bin/cubeopscli"
-
-  unset CUBELET_GLOBAL_EGRESS_DENY_ENABLED
-  snapshot_one_click_global_egress_deny_intent
-  CUBELET_GLOBAL_EGRESS_DENY_ENABLED=true # stale value must be ignored
-  result="$(configure_cubelet_global_egress_deny "${old}" "${package}")"
-  [[ "${result}" == "${package}/${config}|${old}/${config}|unset" ]] || fail "stale deny override: ${result}"
-
-  CUBELET_GLOBAL_EGRESS_DENY_ENABLED=true
-  snapshot_one_click_global_egress_deny_intent
-  result="$(configure_cubelet_global_egress_deny "" "${package}")"
-  [[ "${result}" == "${package}/${config}||--enabled=true" ]] || fail "process deny override: ${result}"
-
-  printf 'CUBELET_GLOBAL_EGRESS_DENY_ENABLED="false"\n' > "${TMP_DIR}/deny.env"
-  load_env_file "${TMP_DIR}/deny.env"
-  snapshot_one_click_global_egress_deny_intent
-  CUBELET_GLOBAL_EGRESS_DENY_ENABLED=true
-  result="$(configure_cubelet_global_egress_deny "${old}" "${package}")"
-  [[ "${result}" == "${package}/${config}|${old}/${config}|--enabled=false" ]] || fail "dotenv deny override: ${result}"
-
-  CUBELET_GLOBAL_EGRESS_DENY_ENABLED=""
-  snapshot_one_click_global_egress_deny_intent
-  if configure_cubelet_global_egress_deny "" "${package}"; then
-    fail "explicit empty deny override was ignored"
-  fi
-)
-
-test_sandbox_dns_intent() (
-  local package="${TMP_DIR}/dns-package" old="${TMP_DIR}/dns-old" result
-  local config=Cubelet/dynamicconf/conf.yaml
-  mkdir -p "${package}/CubeOps/bin"
-  cat > "${package}/CubeOps/bin/cubeopscli" <<'EOF'
-#!/usr/bin/env bash
-set -eu
-[[ "$1 $2 $3" == "cluster global-egress configure-dns" ]]
-[[ "$4 $6" == "--defaults --legacy" ]]
-[[ "${8-}" != "--servers=" ]] || exit 1
-printf '%s|%s|%s' "$5" "$7" "${8-unset}"
-EOF
-  chmod +x "${package}/CubeOps/bin/cubeopscli"
-
-  unset CUBE_SANDBOX_DNS_SERVERS
-  snapshot_one_click_dns_intent
-  CUBE_SANDBOX_DNS_SERVERS=192.0.2.1 # old runtime env loaded by the upgrade merge
-  result="$(configure_sandbox_dns "${old}" "${package}")"
-  [[ "${result}" == "${package}/${config}|${old}/${config}|unset" ]] || fail "stale DNS override: ${result}"
-
-  CUBE_SANDBOX_DNS_SERVERS=10.0.0.1
-  snapshot_one_click_dns_intent
-  result="$(configure_sandbox_dns "" "${package}")"
-  [[ "${result}" == "${package}/${config}||--servers=10.0.0.1" ]] || fail "process DNS: ${result}"
-
-  printf 'CUBE_SANDBOX_DNS_SERVERS="10.0.0.2, 10.0.0.3"\n' > "${TMP_DIR}/dns.env"
-  load_env_file "${TMP_DIR}/dns.env"
-  snapshot_one_click_dns_intent
-  CUBE_SANDBOX_DNS_SERVERS=192.0.2.1
-  result="$(configure_sandbox_dns "${old}" "${package}")"
-  [[ "${result}" == "${package}/${config}|${old}/${config}|--servers=10.0.0.2, 10.0.0.3" ]] || fail "dotenv DNS: ${result}"
-
-  CUBE_SANDBOX_DNS_SERVERS=""
-  snapshot_one_click_dns_intent
-  if configure_sandbox_dns "" "${package}"; then
-    fail "explicit empty DNS override was ignored"
-  fi
-)
-
-test_ops_global_egress_bootstrap() {
-  local old="${TMP_DIR}/old" package="${TMP_DIR}/package" backup result
-  local config=Cubelet/dynamicconf/conf.yaml
-  local CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT=""
-  mkdir -p "${old}/Cubelet/dynamicconf" "${package}/CubeOps/bin"
-  printf 'common:\n  operator_allow_out: [10.1.0.0/16]\n' > "${old}/${config}"
-  cat > "${package}/CubeOps/bin/cubeopscli" <<'EOF'
-#!/usr/bin/env bash
-set -eu
-case "$1 $2 $3" in
-  "cluster global-egress initial-allow-out")
-    [[ "$4 $6 $8" == "--defaults --legacy --allow" ]]
-    printf '%s|%s|%s' "$5" "$7" "$9"
-    ;;
-  "cluster global-egress configure-operator-allow-out")
-    [[ "$4 $6" == "--defaults --legacy" ]]
-    printf '%s|%s' "$5" "$7"
-    ;;
+[[ "$1 $2" == "network stage-config" && "$3" == "--staged=${EXPECTED_STAGE}" ]] || exit 1
+shift 3
+case "$#" in
+  0) [[ "${EXPECT_INSTALLED}" == "0" ]] || exit 1 ;;
+  1) [[ "${EXPECT_INSTALLED}" == "1" && "$1" == "--installed=${EXPECTED_OLD}" ]] || exit 1 ;;
   *) exit 1 ;;
 esac
 EOF
-  chmod +x "${package}/CubeOps/bin/cubeopscli"
-  result="$(configure_cubelet_operator_allow_out "" "${package}")"
-  [[ "${result}" == "${package}/${config}|" ]] || fail "fresh operator allow: ${result}"
-  result="$(configure_cubelet_operator_allow_out "${old}" "${package}")"
-  [[ "${result}" == "${package}/${config}|${old}/${config}" ]] || fail "upgrade operator allow: ${result}"
-  result="$(one_click_initial_allow_out control "" "${package}")"
-  [[ "${result}" == "${package}/${config}||" ]] || fail "fresh DNS: ${result}"
-  CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT="10.2.2.2/32"
-  result="$(one_click_initial_allow_out control "${old}" "${package}")"
-  [[ "${result}" == "${package}/${config}|${old}/${config}|10.2.2.2/32" ]] || fail "upgrade inputs: ${result}"
-  backup="$(backup_before_upgrade "${old}")"
-  assert_contains "${backup}/${config}" "10.1.0.0/16"
-  [[ -z "$(one_click_initial_allow_out compute "${old}" "${package}")" ]] || fail "compute published local rules"
-}
+  chmod -x "${package}/Cubelet/bin/cubecli"
+  export EXPECTED_STAGE="${package}/${config}" EXPECTED_OLD="${old}/${config}"
 
-test_ops_global_egress_wiring
-test_cubelet_global_egress_deny_passthrough
-test_sandbox_dns_intent
-test_ops_global_egress_bootstrap
+  EXPECT_INSTALLED=0 configure_cubelet_network install "${TMP_DIR}/new" "${package}"
+  EXPECT_INSTALLED=0 configure_cubelet_network install "${old}" "${package}"
+  EXPECT_INSTALLED=0 configure_cubelet_network upgrade "${TMP_DIR}/new" "${package}"
+  EXPECT_INSTALLED=1 configure_cubelet_network upgrade "${old}" "${package}"
+
+  if EXPECT_INSTALLED=1 configure_cubelet_network install "${old}" "${package}"; then
+    fail "cubecli failure did not propagate"
+  fi
+
+  local backup
+  backup="$(backup_before_upgrade "${old}")"
+  assert_contains "${backup}/${config}" "deny_enabled: true"
+)
+
+test_cubelet_network_wiring
+test_cubelet_network_staging
 
 echo "runtime file safety tests OK"

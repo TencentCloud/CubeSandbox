@@ -11,7 +11,7 @@
       "type": "string",
       "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([0-9]|[12][0-9]|3[0-2])$"
     },
-    "globalAllowTarget": {
+    "operatorAllowTarget": {
       "type": "string",
       "description": "IPv4 CIDR or a single IPv4 host (optional /32) with :icmp or :<port>:tcp|udp, port 1..65535.",
       "anyOf": [
@@ -27,7 +27,8 @@
       "properties": {
         "operatorAllowOut": {
           "type": ["array", "null"],
-          "items": { "$ref": "#/definitions/ipv4CIDR" }
+          "maxItems": 512,
+          "items": { "$ref": "#/definitions/operatorAllowTarget" }
         },
         "dns": {
           "properties": {
@@ -37,27 +38,6 @@
                 "nameservers": {
                   "type": ["array", "null"],
                   "items": { "$ref": "#/definitions/nameserver" }
-                }
-              }
-            }
-          }
-        },
-        "network": {
-          "properties": {
-            "globalEgressDenyEnabled": { "$ref": "#/definitions/booleanFlag" },
-            "globalEgressPolicy": {
-              "type": ["object", "null"],
-              "additionalProperties": false,
-              "properties": {
-                "initialDenyOut": {
-                  "type": ["array", "null"],
-                  "maxItems": 512,
-                  "items": { "$ref": "#/definitions/ipv4CIDR" }
-                },
-                "initialAllowOut": {
-                  "type": ["array", "null"],
-                  "maxItems": 512,
-                  "items": { "$ref": "#/definitions/globalAllowTarget" }
                 }
               }
             }

@@ -6,19 +6,17 @@
 network_dynamic_update.py — Change a running sandbox's egress policy in place.
 
 Use case:
-    An agent starts with default deny and needs to be granted a destination partway
+    An agent starts locked down and needs to be granted a destination partway
     through a task, or has to lose one the moment a step finishes. Recreating
     the sandbox would throw away its filesystem and process state, so the
     policy has to change under a live VM.
 
 How it works:
-    sandbox.update_network() replaces the sandbox egress policy. It takes one
+    sandbox.update_network() replaces the whole egress policy. It takes one
     object carrying `allow_internet_access` alongside the rest, matching E2B's
     update_network; creation keeps the flag as a separate argument because E2B's
     create does too. Like creation it is a replacement rather than a patch — a
-    key you leave out is cleared. Global rules and sandbox DNS grants
-    remain in effect. Choose targets outside those grants and global denies:
-    global allows bypass L7 filtering, audit logging, and header injection.
+    key you leave out is cleared.
 
     What creation cannot do is re-evaluate connections that are already open. An
     update does: a connection the new policy no longer permits is reset instead
@@ -53,12 +51,14 @@ if not TEMPLATE_ID:
     sys.exit("CUBE_TEMPLATE_ID is required")
 
 # Two reachable IPs, so "granted" and "still blocked" can be told apart in the
-# same sandbox. Override if either is unreachable or already granted for DNS.
+# same sandbox. Override if these are not routable for you.
 GRANTED_IP = os.environ.get("GRANTED_IP", "8.8.8.8")
 OTHER_IP = os.environ.get("OTHER_IP", "1.1.1.1")
 PROBE_PORT = int(os.environ.get("PROBE_PORT", "53"))
 
-# Use HTTPS hosts with distinct addresses: domain allowlists learn IPs via DNS.
+# Two stable HTTPS hosts for the domain scenario. Domain filtering works off the
+# TLS SNI on 443, so the probe has to be a real request rather than a bare
+# connect to a resolved address.
 GRANTED_DOMAIN = os.environ.get("GRANTED_DOMAIN", "example.com")
 OTHER_DOMAIN = os.environ.get("OTHER_DOMAIN", "example.org")
 
@@ -193,13 +193,13 @@ def hold_across_update(sandbox: Sandbox, host: str, port: int, revoke) -> str:
 
 
 def main() -> None:
-    # Start with sandbox default deny and no user-supplied allow list.
+    # Start fully locked down: no allow list, no public egress.
     with Sandbox.create(
         template=TEMPLATE_ID,
         allow_internet_access=False,
         timeout=600,
     ) as sandbox:
-        print(f"sandbox {sandbox.sandbox_id} created with default-deny egress")
+        print(f"sandbox {sandbox.sandbox_id} created with no egress")
         print(f"  {GRANTED_IP} reachable: {tcp_reachable(sandbox, GRANTED_IP)}   (expect False)")
 
         # --- 1. IP allow list -------------------------------------------------
@@ -215,19 +215,19 @@ def main() -> None:
         # ClientHello tolerates that far longer than a DNS server tolerates an
         # idle TCP/53 connection. The policy allows the whole IP, so the port
         # makes no difference to what is being shown.
-        def revoke_ip():
+        def revoke_everything():
             sandbox.update_network(network={"allow_internet_access": False})
-            print(f"\nrevoked {GRANTED_IP} while a connection was open")
+            print("\nrevoked every destination while a connection was open")
 
-        outcome = hold_across_update(sandbox, GRANTED_IP, 443, revoke_ip)
+        outcome = hold_across_update(sandbox, GRANTED_IP, 443, revoke_everything)
         print(f"  held connection ended as: {outcome}   (expect RESET)")
         print(f"  {GRANTED_IP} reachable: {tcp_reachable(sandbox, GRANTED_IP)}   (expect False)")
 
         # --- 3. Domain allow list ---------------------------------------------
-        # Domain allow lists require a sandbox default-deny fallback.
-        # DNS access is independent of the domain list. This example assumes
-        # a globally allowed platform resolver or an explicit custom resolver
-        # that global policy permits on TCP/UDP 53.
+        # Domains need the default-deny that allow_internet_access=False gives,
+        # otherwise everything is reachable anyway and the allow list is moot.
+        # The resolver's own address is allowed automatically, so DNS keeps
+        # working without being named here.
         sandbox.update_network(
             network={"allow_out": [GRANTED_DOMAIN], "allow_internet_access": False}
         )
@@ -266,8 +266,9 @@ def main() -> None:
             print(f"  {learned_ip} reachable: {tcp_reachable(sandbox, learned_ip, 443)}   (expect False, immediately)")
 
         # --- 5. L7 rules ------------------------------------------------------
-        # Start intercepting HTTPS on TCP/443 mid-run. The proxy denies
-        # intercepted requests that do not match a rule.
+        # Start intercepting a host mid-run. A rule's host is allowed implicitly,
+        # and once any rule exists for it the host is L7 default-deny: only what
+        # a rule matches gets through, everything else is refused by the proxy.
         sandbox.update_network(
             network={
                 "allow_out": [L7_HOST],

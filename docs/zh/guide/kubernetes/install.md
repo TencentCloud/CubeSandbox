@@ -167,15 +167,15 @@ Operator 为每个计算节点创建一个 `cube-node` StatefulSet，**默认并
 
 :::
 
-**平台全局出网策略**
+**平台全局出网策略与节点级放行**
 
-在 `runtime-values.yaml` 的 `cubeNode.network` 下配置：
+全局黑名单不通过 Helm 下发。请在每个计算节点的 `Cubelet/dynamicconf/conf.yaml` 中配置 `common.global_egress_policy`。新节点默认关闭，预填 14 条 IPv4 网段。复用同一节点的 toolbox hostPath 时，已有策略完整保留。
 
-- `globalEgressDenyEnabled: false`：Cubelet 节点级黑名单开关（写入各计算节点 `common.global_egress_deny_enabled`），默认关闭；不影响白名单。
-- `globalEgressPolicy.initialDenyOut: null`：使用 14 个内置特殊用途 IPv4 网段；`[]` 表示空列表，自定义列表替换默认值。
-- `globalEgressPolicy.initialAllowOut: []`：默认不额外放行。每项填写一条规则，例如 `10.0.0.123:123:udp`。初始化时与平台 IPv4 DNS（TCP/UDP 53）合并去重，不会替换它们。
+在 `runtime-values.yaml` 的 `cubeNode` 下配置运维放行列表：
 
-Helm 升级时仍校验配置，但 CubeOps 仅在数据库中尚无策略时初始化。完整示例见 [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy)。若升级时同时更换 DNS，请先核对[旧 DNS 的放行项](../network-policy.md#首次初始化与升级)。
+- `operatorAllowOut: []`：计算节点级放行列表（写入 `common.operator_allow_out`），支持 IPv4 CIDR 及 `<ip>[/32]:<port>:tcp|udp`、`<ip>[/32]:icmp`，自动合入该节点每个沙箱的 `allow_out_v3`（不绕过 CubeEgress L7，不覆盖 `global_deny_out`）。
+
+Helm 在容器启动时写入运维放行列表。完整示例见 [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy-and-node-allowlist)。
 
 **链路追踪（可选）**
 
@@ -399,7 +399,7 @@ cubeCubestor:
 
 ## 下一步
 
-- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：用 `cubeopscli cluster global-egress get` 确认黑名单覆盖宿主机和管控服务，白名单包含各节点实际使用的平台 IPv4 DNS（TCP/UDP 53）及预期的额外放行项。**强烈建议核对两个列表、确认各节点同步并验证必需服务可达后，通过 `cubeNode.network.globalEgressDenyEnabled=true`（建议先在灰度节点验证）开启节点黑名单保护。**
+- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：核对各节点 `deny_out` 覆盖宿主机和管控服务，且不阻断所需 DNS 和共享服务。先在灰度节点将 `deny_enabled` 设为 `true`。新节点如需执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。
 - [Kubernetes 部署概览](./index.md)
 - [架构说明](./architecture.md)
 - [升级](./upgrade.md)

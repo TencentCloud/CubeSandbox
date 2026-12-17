@@ -136,10 +136,10 @@ func (kl *Cubelet) defaultNodeStatusFuncs() []func(context.Context, *cubeletnode
 func (kl *Cubelet) runtimeErrorsFunc() error { return nil }
 func (kl *Cubelet) storageErrorsFunc() error { return nil }
 
-func (kl *Cubelet) networkErrorsFunc() error {
-	return config.GlobalEgressReadiness(config.GetGlobalEgressPolicyPath())
-}
-
+// networkErrorsFunc no longer probes a standalone network-agent. Network setup is
+// owned by Cubelet's embedded network runtime, so runtime failures are surfaced on
+// create/release paths instead of node readiness checking an external daemon.
+func (kl *Cubelet) networkErrorsFunc() error                       { return nil }
 func (kl *Cubelet) nodeShutdownManagerErrorsFunc() error           { return nil }
 func (kl *Cubelet) recordEventFunc(eventType string, event string) {}
 
@@ -523,7 +523,6 @@ func (kl *Cubelet) buildRegisterRequest(node *cubeletnodemeta.Node, hostCfg *con
 	req.Versions = versions
 	req.InventoryIncomplete = incomplete
 	req.HostFacts = collectHostFactsReport(hostCfg)
-	req.GlobalEgress = buildGlobalEgressReport()
 	return req
 }
 
@@ -541,22 +540,7 @@ func (kl *Cubelet) buildStatusRequest(node *cubeletnodemeta.Node) *masterclient.
 	req.Versions = versions
 	req.InventoryIncomplete = incomplete
 	req.HostFacts = collectHostFactsReport(hostCfg)
-	req.GlobalEgress = buildGlobalEgressReport()
 	return req
-}
-
-func buildGlobalEgressReport() *masterclient.GlobalEgressReport {
-	st := config.GetGlobalEgressAppliedStatus()
-	if st.AppliedRevision == 0 && st.LastError == "" {
-		return nil
-	}
-	return &masterclient.GlobalEgressReport{
-		AppliedRevision: st.AppliedRevision,
-		DenyEnabled:     st.DenyEnabled,
-		DenyCount:       st.DenyCount,
-		AllowCount:      st.AllowCount,
-		LastError:       st.LastError,
-	}
 }
 
 // hostConfig returns the dynamic host config, or nil when unset.

@@ -829,6 +829,13 @@ nodeRollout:
       limits: {cpu: 200m, memory: 256Mi}
 
 cubeNode:
+  # Node-local allowlist written to common.operator_allow_out in
+  # Cubelet/dynamicconf/conf.yaml and layered into every sandbox's allow_out_v3.
+  # Accepts IPv4 CIDRs (e.g. "10.200.0.0/24") and port-scoped IPv4 targets
+  # ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp"). Preserves CubeEgress L7
+  # precedence and does NOT override global_deny_out.
+  # Keep the desired list in your upgrade values; [] clears it.
+  operatorAllowOut: []
   enabled: true
   podAnnotations:
     # kubectl exec/logs without -c should enter the node-local Cubelet runtime.
@@ -884,20 +891,6 @@ cubeNode:
     # integer in 1280..65535 to pin it, or 0 to keep the packaged Cubelet
     # config.toml value.
     mtu: "auto"
-    # Node-local Cubelet switch enabling enforcement of the cluster global
-    # egress deny_out list (written to common.global_egress_deny_enabled in
-    # Cubelet/dynamicconf/conf.yaml). Defaults to false so nodes can enable
-    # denylist enforcement gradually.
-    globalEgressDenyEnabled: false
-    # CubeOps seeds the policy only when the database has no record.
-    # Manage an existing policy with `cubeopscli cluster global-egress set`.
-    globalEgressPolicy:
-      # null: 14 built-in special-use IPv4 CIDRs; []: no initial deny rules.
-      # A non-empty list replaces the built-in CIDRs.
-      initialDenyOut: null
-      # Additional grants for ALL sandboxes, merged with platform DNS.
-      # Examples: "10.0.0.123:123:udp", "10.0.0.80:443:tcp".
-      initialAllowOut: []
 
   dns:
     clusterDomain: cluster.local

@@ -169,35 +169,21 @@ enum flow_verdict {
 };
 
 /**
- * global_egress_denied - platform-level per-packet egress check
- * @daddr:    destination IP address in network byte order
- * @dport:    destination port in network byte order (0 for ICMP)
- * @protocol: IPPROTO_* of the packet
- * @allowed:  optional output: a global allow requires direct forwarding
+ * global_egress_denied - platform-level per-packet egress deny check
+ * @daddr: destination IP address in network byte order
  *
- * Check global policy on every outbound flow packet, even for an
- * established session. A global allow overrides both global deny and
- * sandbox policy (including L7); only a miss on both defers to the sandbox.
+ * Check global_deny_out on every outbound flow packet, even for an
+ * established session. A match rejects the packet before sandbox policy
+ * (including operator_allow_out, sandbox allow_out, and L7).
  */
-static __always_inline bool global_egress_denied(__u32 daddr, __u16 dport,
-						 __u8 protocol, bool *allowed)
+static __always_inline bool global_egress_denied(__u32 daddr)
 {
-	struct lpm_key_v3 allow_key = {
-		.prefixlen = 56,
-		.ip = daddr,
-		.port = dport,
-		.proto = protocol,
-	};
 	struct lpm_key deny_key = {
 		.prefixlen = 32,
 		.ip = daddr,
 	};
 
-	bool match = bpf_map_lookup_elem(&global_allow_out, &allow_key) != NULL;
-
-	if (allowed)
-		*allowed = match;
-	return !match && bpf_map_lookup_elem(&global_deny_out, &deny_key);
+	return bpf_map_lookup_elem(&global_deny_out, &deny_key) != NULL;
 }
 
 /**
@@ -324,7 +310,6 @@ static __always_inline __u8 session_verdict(const struct nat_session *sess)
  * @sess:      pointer to the NAT session
  * @policy_version: policy generation this packet is judged under, read once by
  *                  the caller before any classification
- * @global_allowed: this packet matched global_allow_out
  * @ifindex:   TAP ifindex of the originating MVM
  * @daddr:     destination IP in network byte order
  * @dport:     destination port in network byte order (0 for ICMP)
@@ -357,29 +342,19 @@ static __always_inline __u8 session_verdict(const struct nat_session *sess)
  * re-check, which is the direction we want to err in.
  */
 static __always_inline bool session_policy_revoked(struct nat_session *sess,
-						   __u32 policy_version, bool global_allowed,
+						   __u32 policy_version,
 						   __u32 ifindex, __u32 daddr,
 						   __u16 dport, __u8 protocol)
 {
 	__u8 verdict;
 
-	if (global_allowed) {
-		if (sess->packet_class == L7PROXY_PACKET)
-			return true;
-		if (!sess->global_allowed)
-			sess->global_allowed = 1;
-		return false;
-	}
-
-	/* Global rules can disappear without a sandbox generation bump. */
-	if (!sess->global_allowed && sess->policy_version == policy_version)
+	if (sess->policy_version == policy_version)
 		return false;
 
 	verdict = classify_egress_flow(ifindex, daddr, dport, protocol);
 	if (verdict == FLOW_REJECT || verdict != session_verdict(sess))
 		return true;
 	sess->policy_version = policy_version;
-	sess->global_allowed = 0;
 	return false;
 }
 
@@ -395,7 +370,6 @@ static __always_inline bool session_policy_revoked(struct nat_session *sess,
  * @packet_class:  SNAT_PACKET or L7PROXY_PACKET
  * @l7_scheme:     L7_SCHEME_*; NONE for non-L7 sessions
  * @policy_version: generation the caller classified this flow under
- * @global_allowed: this session was authorized by global_allow_out
  *
  * packet_class and l7_scheme are initialized in the stack value before the
  * single BPF_NOEXIST insertion. This prevents another CPU from observing a
@@ -416,8 +390,7 @@ static __always_inline bool create_nat_session(struct __sk_buff *skb,
 					       __u64 now_ns, __u32 vm_ifindex,
 					       struct snat_ip *snat_ip, __u16 snat_port,
 					       __u8 initial_state, __u8 packet_class,
-					       __u8 l7_scheme, __u32 policy_version,
-					       bool global_allowed)
+					       __u8 l7_scheme, __u32 policy_version)
 {
 	struct nat_session sess = {};
 	struct session_key ikey = {};
@@ -446,8 +419,6 @@ static __always_inline bool create_nat_session(struct __sk_buff *skb,
 	sess.state = initial_state;
 	sess.packet_class = packet_class;
 	sess.l7_scheme = l7_scheme;
-	sess.global_allowed = global_allowed;
-	/* Ignored while global_allowed is set: fallback always reclassifies. */
 	sess.policy_version = policy_version;
 
 	/* Stamp the creation generation (the VM's current mvm_meta->version) so a

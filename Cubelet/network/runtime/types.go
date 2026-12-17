@@ -42,10 +42,15 @@ type ReleaseNetworkRequest struct {
 }
 
 // UpdateNetworkPolicyRequest replaces the egress policy of a running sandbox.
-// CubeNetworkConfig replaces user-authored policy, not the sandbox's DNS resolvers.
+// CubeNetworkConfig is the complete desired state, not a patch: an omitted or
+// empty field clears whatever is currently installed.
 type UpdateNetworkPolicyRequest struct {
 	SandboxID         string             `json:"sandboxID,omitempty"`
 	CubeNetworkConfig *CubeNetworkConfig `json:"cubeNetworkConfig,omitempty"`
+	// DNSAllowOutCIDRs is a fallback resolver list, used only for sandboxes
+	// created before the runtime started recording its own. See
+	// NetworkController.UpdateNetworkPolicy.
+	DNSAllowOutCIDRs []string `json:"dnsAllowOutCIDRs,omitempty"`
 }
 
 // ReleaseNetworkResponse confirms the release handoff and returns the metadata

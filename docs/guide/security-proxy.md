@@ -4,27 +4,21 @@ Cube Sandbox includes a per-host transparent egress proxy — **CubeEgress** —
 that applies L7 rules to outbound HTTP/HTTPS requests routed through it,
 either allowing, denying, or rewriting them on the fly.
 
-::: warning Global egress policy takes precedence
-CubeVS checks `global_allow_out` first. Matching traffic goes directly
-to its destination without CubeEgress filtering, audit logging, or
-credential injection. Otherwise, an enabled `global_deny_out` match
-blocks traffic even if the sandbox allows it.
-
-If a service relies on CubeEgress to inject an `Authorization` header, keep it
-outside the global allowlist (node-local `operator_allow_out` stays in
-sandbox-level `allow_out` and preserves L7 precedence; narrow any ranges you add
-to `global_allow_out`).
-Leaving global deny enforcement off on a node (`common.global_egress_deny_enabled: false`) does not disable the allowlist.
+::: warning Global denylist takes precedence
+CubeVS checks `global_deny_out` before sandbox rules (including `operator_allow_out`,
+sandbox `allow_out`, and CubeEgress L7). When `common.global_egress_policy.deny_enabled`
+is `true`, a `global_deny_out` match blocks traffic even if the sandbox or an L7 rule
+allows it. Node-local `common.operator_allow_out` entries are merged into sandbox
+`allow_out_v3` and preserve CubeEgress L7 precedence.
 See [platform global egress policy](./network-policy.md#platform-global-egress-policy).
 :::
 
-The examples below assume neither global rule decides the connection and the
-guest can reach its DNS resolver. Cubelet appends every sandbox's effective
-IPv4 resolvers (both platform defaults and explicit custom resolvers) to
-sandbox `allow_out` on TCP/UDP 53; once a node enables global denies, private
-resolvers inside `global_deny_out` still require explicit grants in cluster
-`global_allow_out` (one-click and Helm seed TCP/UDP 53 for platform IPv4
-resolvers at first bootstrap).
+The examples below assume the destination is not blocked by `global_deny_out` and the
+guest can reach its DNS resolver. When a sandbox policy includes domain or L7 domain
+rules, Cubelet appends the sandbox's effective IPv4 resolvers (platform defaults or
+explicit custom resolvers) to sandbox `allow_out_v3` on TCP/UDP 53; ensure
+`global_deny_out` does not cover the node's required DNS resolvers when
+`common.global_egress_policy.deny_enabled` is `true`.
 
 The proxy gives you three primary controls, all driven by the same
 rule list attached at sandbox-creation time:
@@ -462,8 +456,6 @@ and Java truststores may still require application-specific configuration.
 A few edge cases skip CubeEgress entirely; they're worth knowing
 about:
 
-- **Global allows** — a matching global grant skips the proxy even
-  when a sandbox L7 rule covers the same destination and port.
 - **Internal `cube-dev` traffic** — sandbox-to-sandbox traffic and
   traffic to in-cluster services (Cube API, etc.) doesn't enter the
   TPROXY chain, so rules don't apply.

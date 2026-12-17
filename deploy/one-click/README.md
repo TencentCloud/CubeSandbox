@@ -323,87 +323,34 @@ http://<target-host>:12088
 
 ### Platform global egress policy
 
-CubeOps uses `CUBE_OPS_GLOBAL_EGRESS_INITIAL_*` to seed a policy **only when the database has none**.
-In `.env`, `CUBELET_GLOBAL_EGRESS_DENY_ENABLED` (commented out by default in `env.example`) controls this node's
-Cubelet `common.global_egress_deny_enabled` setting: omitting it keeps `false` on fresh installs and preserves the live `conf.yaml` value on upgrades. Leave
-`CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` unset or empty for the 14
-special-use IPv4 CIDRs, set it to `[]` for none, or supply a comma-separated
-replacement list.
+Edit `common.global_egress_policy` only in `Cubelet/dynamicconf/conf.yaml` on
+each compute node. Neither `install.sh` nor `install-compute.sh` accepts a
+denylist override. `--mode=install` resets `Cubelet/dynamicconf/conf.yaml` to
+the packaged defaults (`deny_enabled: false`, 14 prefilled IPv4 CIDRs).
+`--mode=upgrade` preserves existing `common.global_egress_policy`,
+`common.default_dns_servers`, and `common.operator_allow_out` verbatim; only a
+missing field uses the package default. An omitted, `null` or empty `deny_out`
+in an existing policy denies nothing. Set `deny_enabled: false` to disable
+enforcement without losing the list.
 
-For example, add these settings to `.env` before the first install. Replace
-the sample resolver, services and networks with your own. The custom denylist
-**replaces all 14 defaults**. Leave node-local deny enforcement off until you verify both lists.
-
-```dotenv
-CUBE_SANDBOX_DNS_SERVERS=10.0.0.53
-CUBELET_GLOBAL_EGRESS_DENY_ENABLED=false
-CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16
-CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT=10.0.0.123:123:udp,10.0.0.80:443:tcp
-```
-
-`CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` adds comma-separated grants for
-**all sandboxes**, even with deny rules off. The installer merges and deduplicates
-them with platform DNS grants. Leave it unset or
-empty for no extra grants. In this example, NTP (UDP 123), HTTPS (TCP 443)
-and DNS (TCP/UDP 53) on their respective hosts take precedence over the deny
-for `10.0.0.0/8`.
-
-To pass DNS on the command line instead, omit `CUBE_SANDBOX_DNS_SERVERS` from `.env`:
-
-```bash
-CUBE_SANDBOX_DNS_SERVERS=183.60.83.19,183.60.82.98 bash install.sh
-```
-
-Choose resolvers reachable from your sandboxes. The installer checks `.env`
-first, then the process environment, then the installed Cubelet's
-`common.default_dns_servers` on upgrade, then the package defaults. It removes
-duplicates in order and rejects empty entries, non-IP values and explicit
-empty settings before stopping services. It writes the list to the staged
-Cubelet YAML and records it in `.one-click.env`. The YAML remains authoritative
-at runtime. Only IPv4 resolvers receive automatic global grants.
-
-Use `--mode=upgrade` to preserve the previous configuration on both single-host
-and compute-only upgrades. Before replacing `Cubelet/dynamicconf/conf.yaml`,
-the installer saves it under
+Use `--mode=upgrade` on both single-host and compute-only upgrades. Before
+replacing `Cubelet/dynamicconf/conf.yaml`, the installer saves it under
 `<install-root>/.backup/upgrade-<timestamp>/Cubelet/dynamicconf/conf.yaml`.
-Before stopping services, the installer uses the bundled `cubeopscli` offline
-to validate any existing `common.operator_allow_out` IPv4 CIDRs on upgrade and
-preserve them into the staged `Cubelet/dynamicconf/conf.yaml` only when
-non-empty (new installations no longer ship `operator_allow_out`; upgraded nodes
-keep layering existing entries into sandbox-level `allow_out` so upgrades do not
-lose connectivity or bypass L7), and adds only `:53:udp` and `:53:tcp` for the
-selected IPv4 resolvers and any previous ones to
-`CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` during bootstrap. Unused package
-defaults are not added. Invalid legacy CIDRs stop the upgrade.
+Before stopping services, the new bundle's `cubecli` validates the staged
+`common.global_egress_policy` and `common.operator_allow_out` (including
+inherited settings); invalid settings stop the upgrade.
 
-On separate control and compute hosts, each compute host preserves its own
-`common.operator_allow_out` locally and never publishes node rules to the
-control plane. Before enabling per-node global denies, review each host's
-private DNS and any required CIDRs inside `global_deny_out`, then add the
-vetted grants on the control host. For an existing policy, use the CLI
-or CubeOps API: reinstalling or editing `.env` never changes the stored policy.
-`--allow` and `--deny` each replace a whole list; repeat the flag for every
-entry to keep, including DNS.
+Check that `deny_out` covers sandbox hosts, cloud metadata, and control plane
+services while excluding required resolver/shared service IPs.
+Set `deny_enabled: true` on one node at a time. If enforcement is required
+from the first workload, verify `sudo cubevsmapdump --map global_deny_out`
+before allowing scheduling on a new node.
+Cubelet hot-reloads `common.global_egress_policy` in `Cubelet/dynamicconf/conf.yaml` automatically
+(no restart required). Restart Cubelet to load changes to `common.operator_allow_out`.
+New sandboxes use the new list; existing sandboxes retain their grants until
+their network policy is updated or reinstalled.
 
-Check that the denylist covers sandbox hosts and control plane services.
-Global grants override both global denies and sandbox policy. Matching traffic
-bypasses CubeEgress L7 filtering, auditing and credential injection. Limit grants
-to shared services such as DNS, NTP and package repositories that every sandbox may access.
-After reviewing both lists, confirming convergence and testing essential services, enable enforcement one compute node at a time.
-Cubelet hot-reloads `common.global_egress_deny_enabled: true` in `Cubelet/dynamicconf/conf.yaml`.
-Setting `CUBELET_GLOBAL_EGRESS_DENY_ENABLED=true` in `.env` takes effect only at install or upgrade.
-
-```bash
-cubeopscli cluster global-egress get
-```
-
-When [changing platform DNS](../../docs/guide/network-policy.md#changing-platform-dns),
-allow TCP/UDP 53 globally for both old and new resolvers before updating
-`common.default_dns_servers`. Rebuild memory snapshot templates that inherited
-the old settings. Keep both sets of grants until the old templates are out of
-use and no existing sandbox needs the old resolvers.
-
-See [global egress policy](../../docs/guide/network-policy.md#platform-global-egress-policy) for a complete `policy.yaml` example, convergence checks and rollback. Before upgrading from `v0.9.0` or earlier, review [DNS in existing sandboxes and HostPort reconnection after idle expiry](../../docs/guide/network-policy.md#upgrade-compatibility).
+See [global egress policy](../../docs/guide/network-policy.md#platform-global-egress-policy) for a complete `Cubelet/dynamicconf/conf.yaml` example and rollback instructions. Before upgrading from `v0.9.0` or earlier, review [DNS in existing sandboxes and HostPort reconnection after idle expiry](../../docs/guide/network-policy.md#upgrade-compatibility).
 
 Before installation, you can explicitly set the current node's internal IP in `.env`. If not set, `install.sh` will attempt to auto-detect the IPv4 address of `eth0`:
 

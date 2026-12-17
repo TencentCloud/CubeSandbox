@@ -10,18 +10,21 @@ import (
 	"math"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs/globalegress"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/hotswap"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
-	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
+
+// ReloadInterval is the fallback cadence for file checks and global policy
+// reconciliation. File notifications still trigger immediate updates.
+const ReloadInterval = 10 * time.Second
 
 // Keep in sync with CubeOps maxCPUOvercommit / maxMemOvercommit (quota.go).
 const (
@@ -30,8 +33,7 @@ const (
 )
 
 var (
-	cfg             atomic.Pointer[Config]
-	dynamicConfPath string
+	cfg atomic.Pointer[Config]
 )
 
 type MetaServerConfig struct {
@@ -163,25 +165,26 @@ type CommonConf struct {
 
 	DisableHostNetfile bool `yaml:"disable_host_netfile"`
 
-	// OperatorAllowOut is a legacy node-local IPv4 CIDR allowlist merged into
-	// each sandbox's allow_out (does not bypass L7 or global deny). Restart
-	// Cubelet after changes.
+	// OperatorAllowOut is a node-local allowlist (IPv4 CIDRs and port-scoped
+	// IPv4 targets "<ip>[/32]:<port>:tcp|udp" or "<ip>[/32]:icmp") merged into
+	// each sandbox's allow_out_v3 (preserves L7 precedence and does not
+	// override global_deny_out). Restart to load changes; existing sandbox
+	// policies retain their grants until updated or reinstalled.
 	OperatorAllowOut   []string `yaml:"operator_allow_out"`
 	DefaultDNSServers  []string `yaml:"default_dns_servers"`
 	DefaultDNSSearches []string `yaml:"default_dns_searches"`
 	DefaultDNSOptions  []string `yaml:"default_dns_options"`
-	// GlobalEgressDenyEnabled enables enforcement of global_deny_out on this
-	// node. Defaults to false so nodes can adopt global egress denylists one
-	// by one without a cluster-wide cutover.
-	GlobalEgressDenyEnabled bool          `yaml:"global_egress_deny_enabled"`
-	ReconcileInterval       time.Duration `yaml:"reconcile_interval"`
+	// GlobalEgressPolicy configures the node-local global egress denylist
+	// enforced by CubeVS eBPF map global_deny_out.
+	GlobalEgressPolicy *GlobalEgressPolicyConf `yaml:"global_egress_policy"`
+	ReconcileInterval  time.Duration           `yaml:"reconcile_interval"`
 
 	DisableCubeBoxTemplateBaseFormatPoolOfNumberVer bool `yaml:"disable_cube_box_template_base_format_pool_of_number_ver"`
 }
 
 func Init(configPath string, useDefault bool) (*Config, error) {
 	var data interface{}
-	watcher, err := hotswap.NewWatcher(configPath, 10, &Config{})
+	watcher, err := hotswap.NewWatcher(configPath, int(ReloadInterval/time.Second), &Config{})
 	if err != nil {
 		return nil, err
 	}
@@ -205,28 +208,8 @@ func Init(configPath string, useDefault bool) (*Config, error) {
 		return nil, fmt.Errorf("validate config fail:%v", err)
 	}
 	cfg.Store(newCfg)
-	dynamicConfPath = configPath
 	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(newCfg))
 	return newCfg, nil
-}
-
-// GetGlobalEgressPolicyPath returns the path of the dedicated global egress
-// policy JSON file next to dynamicconf/conf.yaml, or "" when Cubelet was
-// initialized without a config file path.
-func GetGlobalEgressPolicyPath() string {
-	p := dynamicConfPath
-	if strings.TrimSpace(p) == "" {
-		return ""
-	}
-	return filepath.Join(filepath.Dir(p), globalegress.PolicyFileName)
-}
-
-// GetGlobalEgressDenyEnabled reports whether this node enforces global_deny_out.
-func GetGlobalEgressDenyEnabled() bool {
-	if c := GetConfig(); c != nil && c.Common != nil {
-		return c.Common.GlobalEgressDenyEnabled
-	}
-	return false
 }
 
 // validateHostOvercommitFactor accepts 0 ("use default") and rejects NaN/Inf,
@@ -275,11 +258,6 @@ func validate(cfg *Config) error {
 		}
 	}
 	if cfg.Common != nil {
-		for _, cidr := range cfg.Common.OperatorAllowOut {
-			if _, err := globalegress.ValidateDenyTarget(cidr); err != nil {
-				return fmt.Errorf("invalid common.operator_allow_out IPv4 CIDR: %q: %w", cidr, err)
-			}
-		}
 		for _, dns := range cfg.Common.DefaultDNSServers {
 			if net.ParseIP(dns) == nil {
 				return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
@@ -294,6 +272,9 @@ func validate(cfg *Config) error {
 			if !validDNSConfigToken(option) {
 				return fmt.Errorf("invalid common.default_dns_options entry: %q", option)
 			}
+		}
+		if _, err := ResolveGlobalEgressPolicy(cfg.Common.GlobalEgressPolicy); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -344,7 +325,12 @@ func preHandle(config *Config) (*Config, error) {
 		config.Common.SandboxExecCmdTimeOut = 1 * time.Second
 	}
 
-	config.Common.OperatorAllowOut = normalizeStringList(config.Common.OperatorAllowOut)
+	// Preserve the existing YAML convention of ignoring blank entries.
+	allow, err := globalegress.NormalizeOperatorAllowOut(normalizeStringList(config.Common.OperatorAllowOut))
+	if err != nil {
+		return nil, fmt.Errorf("invalid common.operator_allow_out: %w", err)
+	}
+	config.Common.OperatorAllowOut = allow
 	config.Common.DefaultDNSServers = normalizeStringList(config.Common.DefaultDNSServers)
 	config.Common.DefaultDNSSearches = normalizeStringList(config.Common.DefaultDNSSearches)
 	config.Common.DefaultDNSOptions = normalizeStringList(config.Common.DefaultDNSOptions)
@@ -494,7 +480,12 @@ type listener struct {
 }
 
 func (l *listener) OnEvent(data interface{}) {
-	conf, err := preHandle(data.(*Config))
+	raw, ok := data.(*Config)
+	if !ok || raw == nil || raw.Common == nil {
+		fmt.Printf("reload Config ignored: missing top-level common mapping\n")
+		return
+	}
+	conf, err := preHandle(raw)
 	if err != nil {
 		fmt.Printf("preHandle Config:%v fail:%v\n", data, err)
 		return
@@ -510,7 +501,10 @@ func (l *listener) OnEvent(data interface{}) {
 }
 
 func notify(config *Config) {
-	for _, l := range listeners {
+	listenerMutex.RLock()
+	snapshot := append([]Watcher(nil), listeners...)
+	listenerMutex.RUnlock()
+	for _, l := range snapshot {
 		l.OnEvent(config)
 	}
 }

@@ -41,10 +41,6 @@ type NodeStore interface {
 	// UpdateQuota persists the effective quota reported by a cubelet
 	// heartbeat, mirroring it into capacity_json/allocatable_json too.
 	UpdateQuota(ctx context.Context, nodeID string, q model.QuotaReport) error
-	// Cluster global egress policy CRUD (singleton row scope="cluster").
-	GetClusterGlobalEgressPolicy(ctx context.Context) (*ClusterGlobalEgressPolicy, error)
-	CreateClusterGlobalEgressPolicyIfAbsent(ctx context.Context, policy *ClusterGlobalEgressPolicy) error
-	UpdateClusterGlobalEgressPolicyIfRevision(ctx context.Context, policy *ClusterGlobalEgressPolicy, expectedRevision int64) (bool, error)
 	// GetQuotaSpec returns the desired quota row; ErrNotFound when unset.
 	GetQuotaSpec(ctx context.Context, nodeID string) (*NodeQuotaSpec, error)
 	// UpsertQuotaSpec inserts a new quota row or replaces an existing one.
@@ -215,42 +211,6 @@ func (s *gormNodeStore) UpdateQuota(ctx context.Context, nodeID string, q model.
 		Where("node_id = ?", nodeID).
 		Updates(updates)
 	return res.Error
-}
-
-func (s *gormNodeStore) GetClusterGlobalEgressPolicy(ctx context.Context) (*ClusterGlobalEgressPolicy, error) {
-	var row ClusterGlobalEgressPolicy
-	if err := s.db.WithContext(ctx).Where("scope = ?", ClusterGlobalEgressPolicyScope).First(&row).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	return &row, nil
-}
-
-func (s *gormNodeStore) CreateClusterGlobalEgressPolicyIfAbsent(ctx context.Context, policy *ClusterGlobalEgressPolicy) error {
-	policy.Scope = ClusterGlobalEgressPolicyScope
-	res := s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "scope"}},
-		DoNothing: true,
-	}).Create(policy)
-	return res.Error
-}
-
-func (s *gormNodeStore) UpdateClusterGlobalEgressPolicyIfRevision(ctx context.Context, policy *ClusterGlobalEgressPolicy, expectedRevision int64) (bool, error) {
-	updatedAt := policy.UpdatedAt
-	if updatedAt.IsZero() {
-		updatedAt = time.Now().UTC()
-	}
-	res := s.db.WithContext(ctx).Model(&ClusterGlobalEgressPolicy{}).
-		Where("scope = ? AND revision = ?", ClusterGlobalEgressPolicyScope, expectedRevision).
-		Updates(map[string]any{
-			"spec_json":  policy.SpecJSON,
-			"revision":   gorm.Expr("revision + 1"),
-			"updated_by": policy.UpdatedBy,
-			"updated_at": updatedAt,
-		})
-	return res.RowsAffected > 0, res.Error
 }
 
 func (s *gormNodeStore) GetQuotaSpec(ctx context.Context, nodeID string) (*NodeQuotaSpec, error) {

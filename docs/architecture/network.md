@@ -47,9 +47,9 @@ The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. The
 | NAT sessions | `egress_sessions`, `ingress_sessions` | Bidirectional 5-tuple session tracking (see §3) |
 | SNAT pool | `snat_iplist` | SNAT IPs and per-IP source-port waterlines |
 | Port mappings | `remote_port_mapping`, `local_port_mapping` | Static NAT rules for services the sandbox exposes (see §7) |
-| Global policy | `global_allow_out`, `global_deny_out` | Cluster grants and optional denies, checked before sandbox rules (see §5) |
+| Global policy | `global_deny_out` | Node-local global denylist, checked before sandbox rules (see §5) |
 | L3/L4 policy | `allow_out_v3`, `deny_out` | Per-sandbox CIDR allow/deny lists (see §5) |
-| L7 / domain policy | `dns_allow`, `dns_query_track` | Per-sandbox domain rules and pending DNS query state (see §6) |
+| L7 / domain policy | `dns_allow_v2`, `dns_query_track` | Per-sandbox domain rules and pending DNS query state (see §6) |
 
 Entries in `allow_out_v3` carry an optional expiration, which lets DNS-learned rules share the map with statically configured ones.
 
@@ -195,12 +195,11 @@ Both are implemented as hash-of-maps keyed by TAP ifindex, so policy updates for
 
 After handling internal gateway traffic and mapped-port replies, CubeVS checks each outbound packet:
 
-1. `global_allow_out`: allow direct NAT, skipping global denies and sandbox rules including L7. DNS learning still runs.
-2. `global_deny_out`: reject matching traffic when the node sets `common.global_egress_deny_enabled: true` (default `false`).
-3. Sandbox `allow_out_v3`: allow or redirect to CubeEgress according to the matched flags.
-4. Sandbox `deny_out`: reject matches; otherwise allow by default.
+1. `global_deny_out`: reject matching traffic before sandbox rules (including `operator_allow_out`, sandbox `allow_out`, and L7) when the node sets `common.global_egress_policy.deny_enabled: true` (default `false`).
+2. Sandbox `allow_out_v3`: allow or redirect to CubeEgress according to the matched flags.
+3. Sandbox `deny_out`: reject matches; otherwise allow by default.
 
-Global grants and withdrawals apply to established flows on the next outgoing packet. A denial or change between direct NAT and L7 retires the session. Private ranges are not unconditionally blocked; see [Global egress policy](../guide/network-policy.md#platform-global-egress-policy).
+Changes to `global_deny_out` apply to established flows on the next outgoing packet. A denial or change between direct NAT and L7 retires the session. Private ranges are not unconditionally blocked; see [Global egress policy](../guide/network-policy.md#platform-global-egress-policy).
 
 ### 5.3 Policy Configuration
 
@@ -219,12 +218,12 @@ CIDR rules are not enough when a service's IPs are dynamic (CDNs, cloud APIs). C
 
 ### 6.1 How It Works
 
-Domain rules are stored per sandbox in `dns_allow`, an LPM trie keyed by reversed lower-case domain name. Two shapes are supported:
+Domain rules are stored per sandbox in `dns_allow_v2`, an LPM trie keyed by reversed lower-case domain name. Two shapes are supported:
 
 - Exact match, for example `qq.com` -- matches only `qq.com`.
 - Wildcard prefix, for example `*.qq.com` -- matches subdomains such as `a.qq.com` but not the apex.
 
-When the sandbox sends a DNS query, `from_cube` extracts the queried name and looks it up in `dns_allow`. If the name is allowed, the query id and source port are recorded in `dns_query_track`. When the response comes back, `from_world` matches it against `dns_query_track`. A learnable positive A reply is not forwarded to the sandbox: the kernel hands the frame to Cubelet, which inserts each resolved IP into the sandbox's `allow_out_v3` with an expiration derived from the DNS TTL and injects the frame onto the TAP. The DNS reaper sweeps expired entries in the same way the NAT session reaper sweeps stale connections.
+When the sandbox sends a DNS query, `from_cube` extracts the queried name and looks it up in `dns_allow_v2`. If the name is allowed, the query id and source port are recorded in `dns_query_track`. When the response comes back, `from_world` matches it against `dns_query_track`. A learnable positive A reply is not forwarded to the sandbox: the kernel hands the frame to Cubelet, which inserts each resolved IP into the sandbox's `allow_out_v3` with an expiration derived from the DNS TTL and injects the frame onto the TAP. The DNS reaper sweeps expired entries in the same way the NAT session reaper sweeps stale connections.
 
 Cubelet is on this delivery path. While it is stopped, DNS for names that match a domain rule is blocked. Names that match no rule, and negative or truncated replies, are still forwarded by the datapath. Addresses already learned stay in the kernel map until their TTL expires.
 
@@ -232,7 +231,7 @@ Because DNS-learned rules land in the same `allow_out_v3` map as static CIDRs, t
 
 ### 6.2 Zero Cost When Unused
 
-DNS interception is opt-in per sandbox. Both `from_cube` and `from_world` gate the entire DNS pipeline on a single flag in the sandbox's metadata (`dns_policy_flags`), which is set only when the caller configures domain rules. If it is not configured, DNS packets take the ordinary UDP path with no extra parsing, no `dns_query_track` bookkeeping, and no per-packet lookup into `dns_allow`. Sandboxes that only use CIDR policy pay nothing for the domain-policy machinery.
+DNS interception is opt-in per sandbox. Both `from_cube` and `from_world` gate the entire DNS pipeline on a single flag in the sandbox's metadata (`dns_policy_flags`), which is set only when the caller configures domain rules. If it is not configured, DNS packets take the ordinary UDP path with no extra parsing, no `dns_query_track` bookkeeping, and no per-packet lookup into `dns_allow_v2`. Sandboxes that only use CIDR policy pay nothing for the domain-policy machinery.
 
 ---
 
@@ -280,7 +279,7 @@ The port-mapping DNAT lives only on the host's primary NIC ingress (`from_world`
 
 Caveats when using hairpin:
 
-- **Egress policies still apply.** If an active global deny covers the node IP, only a global grant such as `<nodeIP>:<hostPort>:tcp` can override it. Without a global verdict, the caller's sandbox policy applies. Node-local addresses are not added automatically.
+- **Egress policies still apply.** If an active `global_deny_out` covers the node IP, hairpin access is blocked regardless of sandbox `allow_out` or `operator_allow_out`; exclude the node IP from `deny_out` if hairpin access is needed. Otherwise, the caller's sandbox policy applies. Node-local addresses are not added automatically.
 - **L7 domain rules on the node IP are not supported**: a hairpin packet classified as L7-proxied traffic is reset directly (the L7 proxy resolves external services; the host stack cannot reach hostPort).
 - The SNAT ephemeral port range (starting at `30000`) does not overlap the hostPort range (`20000`--`29999`), so replies on the primary NIC ingress never false-match `remote_port_mapping`.
 - Each hairpin connection creates a regular SNAT session pair (egress + ingress), reclaimed by the existing session reaper on timeout; the generation semantics on sandbox rollback match ordinary egress connections.

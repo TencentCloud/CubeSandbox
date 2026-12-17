@@ -130,8 +130,9 @@ running sandbox (`network_dynamic_update`, CubeSandbox only):
 - **leaving an established connection alone when the update still permits it** —
   the necessary counterpart, since a datapath that killed every session on any
   update would otherwise pass the case above;
-- keeping DNS working after a domain-policy update: both default and custom
-  IPv4 resolvers retain sandbox TCP/UDP 53 grants subject to global policy;
+- keeping DNS working after a domain-policy update, guarding the runtime's
+  on-demand resolver TCP/UDP 53 allowance (for domain rules, subject to global
+  policy) that the caller never authors and could silently lose;
 - **a clone inheriting the updated policy rather than the create-time one**, which
   also covers read-your-writes: clone snapshots immediately after the update
   returns, so it fails if the spec write lagged the response;

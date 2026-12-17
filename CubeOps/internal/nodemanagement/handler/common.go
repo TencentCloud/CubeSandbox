@@ -47,9 +47,6 @@ type NodeService interface {
 	GetClusterQuotaDefaults(ctx context.Context) (*model.ClusterQuotaDefaults, error)
 	SetClusterQuotaDefaults(ctx context.Context, ratio *float64, operator string) (*model.ClusterQuotaDefaults, *model.QuotaPropagation, error)
 
-	GetGlobalEgressPolicy(ctx context.Context) (*model.GlobalEgressPolicy, error)
-	ReplaceGlobalEgressPolicy(ctx context.Context, req *model.GlobalEgressReplaceRequest, operator string) (*model.GlobalEgressPolicy, error)
-
 	CreateMachineType(ctx context.Context, req *model.CreateMachineTypeRequest, operator string) (*model.MachineTypeView, error)
 	UpdateMachineType(ctx context.Context, name string, req *model.UpdateMachineTypeRequest, operator string) (*model.MachineTypeView, error)
 	DeleteMachineType(ctx context.Context, name string, unbind bool, operator string) error
@@ -77,10 +74,10 @@ func MapNodeError(c *gin.Context, err error) {
 	case errors.Is(err, service.ErrNodeNotIsolated):
 		// 409 Conflict: the node exists but is in the wrong state for deletion.
 		httputil.WriteError(c, http.StatusConflict, err.Error())
-	case errors.Is(err, service.ErrQuotaRevisionConflict), errors.Is(err, service.ErrGlobalEgressRevisionConflict):
+	case errors.Is(err, service.ErrQuotaRevisionConflict):
 		// 409 Conflict: CAS on the spec revision failed; re-read and retry.
 		httputil.WriteError(c, http.StatusConflict, err.Error())
-	case errors.Is(err, service.ErrQuotaValidation), errors.Is(err, service.ErrGlobalEgressValidation):
+	case errors.Is(err, service.ErrQuotaValidation):
 		// 400 Bad Request: operator input rejected by the guard rails.
 		httputil.WriteError(c, http.StatusBadRequest, err.Error())
 	case errors.Is(err, service.ErrNodeHasSandboxes):
@@ -153,17 +150,6 @@ type NodeView struct {
 	MachineType string `json:"machineType"`
 	// HostFacts is the restore-compatibility identity reported by Cubelet.
 	HostFacts *NodeHostFactsView `json:"hostFacts,omitempty"`
-	// GlobalEgress is the platform global egress policy sync status reported by Cubelet.
-	GlobalEgress *NodeGlobalEgressView `json:"globalEgress,omitempty"`
-}
-
-// NodeGlobalEgressView is the per-node global egress status exposed on /api/v1/nodes.
-type NodeGlobalEgressView struct {
-	AppliedRevision int64  `json:"appliedRevision"`
-	DenyEnabled     bool   `json:"denyEnabled"`
-	DenyCount       int    `json:"denyCount"`
-	AllowCount      int    `json:"allowCount"`
-	LastError       string `json:"lastError,omitempty"`
 }
 
 // NodeHostFactsView is the subset of host facts the console shows.
@@ -264,20 +250,6 @@ func ToNodeView(s *model.NodeSnapshot, usedMap map[string]struct{ CPUMilli, Memo
 		Labels:              cloneLabelsOrEmpty(s.Labels),
 		MachineType:         model.MachineTypeValue(s.Labels),
 		HostFacts:           hostFactsView(s.HostFacts),
-		GlobalEgress:        globalEgressNodeView(s.GlobalEgress),
-	}
-}
-
-func globalEgressNodeView(r *model.GlobalEgressReport) *NodeGlobalEgressView {
-	if r == nil || r.IsZero() {
-		return nil
-	}
-	return &NodeGlobalEgressView{
-		AppliedRevision: r.AppliedRevision,
-		DenyEnabled:     r.DenyEnabled,
-		DenyCount:       r.DenyCount,
-		AllowCount:      r.AllowCount,
-		LastError:       r.LastError,
 	}
 }
 

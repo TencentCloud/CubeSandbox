@@ -102,6 +102,21 @@ func TestParsePortScopedTarget(t *testing.T) {
 	}
 }
 
+func TestIsAllowOutDomainTargetPortScoped(t *testing.T) {
+	cases := map[string]bool{
+		"imap.qq.com:993:tcp": true,
+		"*.qq.com:icmp":       true,
+		"1.2.3.4:993:tcp":     false,
+		"imap.qq.com:993":     false,
+		"2001:db8::1":         false,
+	}
+	for in, want := range cases {
+		if got := IsAllowOutDomainTarget(in); got != want {
+			t.Errorf("IsAllowOutDomainTarget(%q)=%v, want %v", in, got, want)
+		}
+	}
+}
+
 func TestBuildNetPolicyPlanPortRules(t *testing.T) {
 	allow := []string{
 		"203.0.113.10:993:tcp",

@@ -5,63 +5,110 @@
 package config
 
 import (
-	"errors"
-	"sync"
+	"fmt"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs/globalegress"
 )
 
-// GlobalEgressAppliedStatus records the most recent global egress policy sync
-// result on this node, published to CubeOps on registration and heartbeats.
-type GlobalEgressAppliedStatus struct {
-	AppliedRevision int64
-	DenyEnabled     bool
-	DenyCount       int
-	AllowCount      int
-	LastError       string
+// GlobalEgressPolicyConf configures the node-local global egress denylist
+// under common.global_egress_policy in dynamicconf/conf.yaml.
+type GlobalEgressPolicyConf struct {
+	// DenyEnabled enables enforcement of global_deny_out on this node.
+	// When false, DenyOut is inactive.
+	DenyEnabled bool `yaml:"deny_enabled"`
+	// DenyOut lists the explicit IPv4 CIDRs enforced when DenyEnabled is true.
+	// Omitted, null, or [] means no CIDRs are denied.
+	DenyOut []string `yaml:"deny_out"`
 }
 
-var (
-	ErrGlobalEgressNotReady = errors.New("waiting for the first global egress policy to be applied")
-	globalEgressStatusMu    sync.RWMutex
-	globalEgressStatus      GlobalEgressAppliedStatus
-)
-
-// GlobalEgressReadiness gates scheduling and new networks, not recovery.
-// A later sync error is reported separately and does not reset readiness.
-func GlobalEgressReadiness(path string) error {
-	if path != "" && GetGlobalEgressAppliedStatus().AppliedRevision <= 0 {
-		return ErrGlobalEgressNotReady
+// UnmarshalYAML decodes common.global_egress_policy strictly so typos such as
+// "deny_enable" or "denyout" fail validation instead of silently falling back
+// to zero values and clearing enforcement.
+func (c *GlobalEgressPolicyConf) UnmarshalYAML(value *yaml.Node) error {
+	for value != nil && value.Kind == yaml.AliasNode {
+		value = value.Alias
 	}
+	if value == nil || (value.Kind == yaml.ScalarNode && value.Tag == "!!null") {
+		*c = GlobalEgressPolicyConf{}
+		return nil
+	}
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("common.global_egress_policy must be a YAML mapping")
+	}
+
+	var parsed GlobalEgressPolicyConf
+	seen := make(map[string]struct{}, 2)
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		keyNode := value.Content[i]
+		valNode := value.Content[i+1]
+		if keyNode.Kind != yaml.ScalarNode {
+			return fmt.Errorf("common.global_egress_policy contains non-scalar key")
+		}
+		key := keyNode.Value
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate field %q in common.global_egress_policy", key)
+		}
+		seen[key] = struct{}{}
+		switch key {
+		case "deny_enabled":
+			v := valNode
+			for v != nil && v.Kind == yaml.AliasNode {
+				v = v.Alias
+			}
+			if v == nil || v.Kind != yaml.ScalarNode || v.Tag != "!!bool" {
+				return fmt.Errorf("invalid common.global_egress_policy.deny_enabled: must be a boolean")
+			}
+			if err := v.Decode(&parsed.DenyEnabled); err != nil {
+				return fmt.Errorf("invalid common.global_egress_policy.deny_enabled: %w", err)
+			}
+		case "deny_out":
+			if err := valNode.Decode(&parsed.DenyOut); err != nil {
+				return fmt.Errorf("invalid common.global_egress_policy.deny_out: %w", err)
+			}
+		default:
+			return fmt.Errorf("unknown field %q in common.global_egress_policy (allowed: deny_enabled, deny_out)", key)
+		}
+	}
+	*c = parsed
 	return nil
 }
 
-// SetGlobalEgressAppliedStatus records the latest successful global egress sync status.
-func SetGlobalEgressAppliedStatus(status GlobalEgressAppliedStatus) {
-	globalEgressStatusMu.Lock()
-	globalEgressStatus = status
-	globalEgressStatusMu.Unlock()
+// ResolvedGlobalEgressPolicy is the validated, normalized policy ready to
+// apply to the CubeVS global_deny_out eBPF map.
+type ResolvedGlobalEgressPolicy struct {
+	DenyEnabled bool
+	Spec        globalegress.Spec
 }
 
-// RecordGlobalEgressError records a reload/validation/sync error without
-// clobbering the last successfully applied revision or entry counts.
-func RecordGlobalEgressError(err error) {
-	if err == nil {
-		return
+// ResolveGlobalEgressPolicy validates and normalizes a GlobalEgressPolicyConf.
+// Only explicitly configured deny_out CIDRs are returned; omitted, null, or []
+// resolves to an empty denylist.
+func ResolveGlobalEgressPolicy(conf *GlobalEgressPolicyConf) (ResolvedGlobalEgressPolicy, error) {
+	if conf == nil {
+		return ResolvedGlobalEgressPolicy{}, nil
 	}
-	globalEgressStatusMu.Lock()
-	globalEgressStatus.LastError = err.Error()
-	globalEgressStatusMu.Unlock()
+	spec, err := globalegress.NormalizeSpec(globalegress.Spec{
+		DenyOut: conf.DenyOut,
+	})
+	if err != nil {
+		return ResolvedGlobalEgressPolicy{}, fmt.Errorf("invalid common.global_egress_policy: %w", err)
+	}
+	return ResolvedGlobalEgressPolicy{
+		DenyEnabled: conf.DenyEnabled,
+		Spec:        spec,
+	}, nil
 }
 
-// ResetGlobalEgressAppliedStatus clears the recorded status (for tests).
-func ResetGlobalEgressAppliedStatus() {
-	globalEgressStatusMu.Lock()
-	globalEgressStatus = GlobalEgressAppliedStatus{}
-	globalEgressStatusMu.Unlock()
-}
-
-// GetGlobalEgressAppliedStatus returns a snapshot of the last sync status.
-func GetGlobalEgressAppliedStatus() GlobalEgressAppliedStatus {
-	globalEgressStatusMu.RLock()
-	defer globalEgressStatusMu.RUnlock()
-	return globalEgressStatus
+// GetGlobalEgressPolicy returns the active node-local global egress policy
+// from dynamicconf/conf.yaml, returning an empty disabled policy when config
+// has not been initialized.
+func GetGlobalEgressPolicy() ResolvedGlobalEgressPolicy {
+	if c := GetConfig(); c != nil && c.Common != nil {
+		if resolved, err := ResolveGlobalEgressPolicy(c.Common.GlobalEgressPolicy); err == nil {
+			return resolved
+		}
+	}
+	return ResolvedGlobalEgressPolicy{}
 }
