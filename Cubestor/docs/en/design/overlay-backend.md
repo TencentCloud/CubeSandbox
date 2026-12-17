@@ -92,9 +92,30 @@ Two watermarks provide hysteresis so writes do not flap at one threshold:
 - `high = 0`: writes return to local as soon as free space rises above `low`.
 - `low = 0` with `high` omitted or `0`: disables fallback. Setting `low = 0` with a positive `high` is rejected.
 
-During fallback, new writes go directly to the matching block on the shared baseline, while the local map entry clears back to `ABSENT` and its delta bit clears. Hot-path latency and stability degrade significantly, and concurrent fallback writes from multiple nodes to the same baseline would overwrite each other — this is a single-node disk-emergency escape hatch, not a multi-writer protocol. Monitor local capacity in production to avoid entering fallback.
+During fallback, new writes go directly to the target block on the shared baseline, while the local map entry clears back to `ABSENT` and its delta bit clears. On non-remap volumes, entering fallback first merges the loaded local `alloc_bitmap` prefix into shared so shared never allocates a block already claimed locally. On `local-block-remap` volumes, a lazily allocated `SharedAllocTrack` isolates the shared bitmap from `local.alloc` (never merging local bits into shared) and frees the old local `lblk` slot whenever a page moves to shared. Hot-path latency and stability degrade significantly, and concurrent fallback writes from multiple nodes to the same baseline would overwrite each other — this is a single-node disk-emergency escape hatch, not a multi-writer protocol. Monitor local capacity in production to avoid entering fallback.
 
 Default reclaim watermarks sit above the fallback band; see [reclaim-and-fallback.md](reclaim-and-fallback.md).
+
+## Local Block Remap (`local-block-remap`)
+
+In legacy overlay mode (`local-block-remap = false`), overwriting an existing shared block (or caching a shared read with `shared-cache = all`) on a sparse local layer reuses the shared block number `sblk`. Because `sblk` values are typically scattered across the shared baseline, writing them into a sparse local file creates many isolated 4 KiB extents and bypasses `local-prealloc-window`.
+
+`[backend]` `local-block-remap` (**enabled by default `true`**; disable with `local-block-remap = false` or `--local-block-remap=false`) decouples local physical block numbers and `alloc_bitmap` from the shared baseline on **newly prepared sparse local layers** (`prepare` / `attach`):
+
+- **Per-volume persistent feature bit**: Sets `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` (`0x1`) in the local header's `local_incompat_features`, leaving the shared image format unchanged. Runtime (`open` / `sync` / `check`) follows the stored header bit rather than later daemon config changes; re-running `prepare` on an existing valid local file keeps its stored bit. Older binaries safely refuse to open the volume, and `check --fix` refuses to rebuild unknown local incompatible features as fatal.
+- **Scope**: Applied by `prepare` / `attach` according to config/CLI; `create` stays off (new empty volumes already allocate sequentially); same-host `clone` inherits the local parent's bit; shared-only `clone` defers to the target host's later `prepare`; the `local` backend rejects both the config key and any image carrying the bit.
+- **Independent bitmap & sequential allocation**: Local `alloc_bitmap` starts at zero (`ensure_alloc_blk` never merges `shared.alloc`). Overwrites, new writes, and `shared-cache` copy-ups all allocate sequential `lblk = 1, 2, 3, ...` with `local-prealloc-window`, even when the shared baseline is 100% full. `CUBESTOR_FROM_SHARED` is preserved so clean read caches still skip `sync` and later overwrites clear the bit in place on `local[lblk]`.
+- **`WRITE_ZEROES` optimization**: Unmapped shared pages (`local_map == ABSENT`, `shared_map == sblk`) record `CUBESTOR_ZERO` locally without allocating a local block; `sync` discards `shared[sblk]` in place while keeping `sblk`.
+- **`sync` translation by logical page** (no extra on-disk mapping table; joins `local_map[page]` and `shared_map[page]`):
+
+| Case | `local_map[page]` | `shared_map[page]` | `sync` action |
+| --- | --- | --- | --- |
+| Read cache / unchanged `DELTA` | `lblk \| FROM_SHARED` or `delta == 0` | `sblk` | Skip upload (may bridge gaps up to 256 KiB via `(sblk -> lblk)`) |
+| Overwrite existing page | `lblk` | `sblk` | Read `local[lblk]` and overwrite `shared[sblk]` in place; leave `shared_map` & `shared.alloc` untouched |
+| Brand-new page | `lblk` | `ABSENT` / `ZERO` | Allocate sequential `sblk` from `shared_map`'s live set (sorted by `lblk` for sequential local reads and shared writes), write data + dirty `shared.alloc` pages, then update `shared_map` |
+| Explicit zero page | `CUBESTOR_ZERO` | `sblk` / `ABSENT` | Coalesce and `discard` `shared[sblk]` in place (keeping `sblk`), or set `shared_map[page] = CUBESTOR_ZERO` if absent |
+
+Dirty writes are sorted by target `sblk` and coalesced up to 4 MiB. Publishing strictly follows `data → CRC → shared.alloc → shared_map → shared header + fdatasync → local SYNCED`, so retrying after a crash at any stage is idempotent with zero block leaks.
 
 ## Prepare, clone, and sync
 

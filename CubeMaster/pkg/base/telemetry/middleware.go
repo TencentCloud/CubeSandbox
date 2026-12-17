@@ -16,6 +16,7 @@ import (
 
 var tracedRoutes = map[string]bool{
 	"DELETE /cube/sandbox":                    true,
+	"DELETE /cube/sandbox/:sandbox_id":        true,
 	"POST /cube/sandbox":                      true,
 	"POST /cube/sandbox/commit":               true,
 	"POST /cube/sandbox/rollback":             true,

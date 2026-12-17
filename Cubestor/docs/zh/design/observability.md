@@ -10,7 +10,7 @@
 
 ## 指标
 
-`metrics` 默认关闭。关闭时计数保持 0，`stats` 仍能连上，但表是空的。打开方式：配置 `metrics = true`，或命令行 `--metrics`。`--debug` 也会打开采集。
+`metrics` 默认开启（`metrics = true`），并通过 `metrics-listen`（默认 `127.0.0.1:19092`；设为 `metrics-listen = off` 或 `CUBESTOR_METRICS_LISTEN=off` 可关闭）以 HTTP `/metrics` 端点暴露。关闭采集时计数保持 0，`stats` 仍能连上，但表是空的。`--debug` 也会打开采集。
 
 `--stats-file` 指向一个文件。大约每 10 秒，以及收到 `SIGUSR1` 时，用原子替换写成 Prometheus 文本。内容包括 NBD 连接数、请求次数、字节、错误、延迟桶，以及后端的同类计数。原子替换是为了让读这个文件的人不会看到写了一半的文本。
 

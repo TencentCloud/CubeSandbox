@@ -619,6 +619,19 @@ func jfsStagedObjectKeys(keys, stagingRoots []string) (int, error) {
 	return staged, nil
 }
 
+// JFSGlobalStagingBlocks reports the local JuiceFS writeback staging-block
+// gauge. ok is false unless JuiceFS is enabled and .stats is readable.
+func JFSGlobalStagingBlocks() (uint64, bool) {
+	if localStorage == nil || !localStorage.config.jfsConfigured() {
+		return 0, false
+	}
+	blocks, ok := jfsGlobalStagingBlocks()
+	if !ok || blocks < 0 {
+		return 0, false
+	}
+	return uint64(blocks), true
+}
+
 // jfsGlobalStagingBlocks reads a local JuiceFS client gauge. Zero is a useful
 // sufficient condition: no package on this mount can still depend on a local
 // writeback block. Missing or malformed metrics simply disable the fast path.

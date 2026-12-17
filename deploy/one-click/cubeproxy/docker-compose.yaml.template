@@ -8,7 +8,7 @@ services:
     environment:
       CUBE_PROXY_ADMIN_TOKEN: "${CUBE_PROXY_ADMIN_TOKEN:-}"
       CUBE_IDLE_MASTER_ADDR: "${CUBE_IDLE_MASTER_ADDR:-}"
-      # Prometheus request metrics (opt-in; LISTEN honored only when enabled).
+      # Prometheus request metrics (LISTEN honored only when enabled).
       CUBE_PROXY_METRICS_ENABLE: "__CUBE_PROXY_METRICS_ENABLE__"
       CUBE_PROXY_METRICS_LISTEN: "__CUBE_PROXY_METRICS_LISTEN__"
       # Request tracing (opt-in). Compose reads the exported one-click .env.

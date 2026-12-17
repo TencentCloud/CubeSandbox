@@ -984,6 +984,7 @@ done
 copy_dir_contents "${SCRIPT_DIR}/observability" "${PACKAGE_ROOT}/observability"
 copy_dir_contents "${ROOT_DIR}/CubeObservability" "${PACKAGE_ROOT}/CubeObservability"
 for _mf in \
+  common.sh \
   install.sh \
   otelcol/install.sh \
   prometheus/install.sh \
@@ -1078,6 +1079,7 @@ find "${DIST_ROOT}/terraform" -type f -name "*.sh" -exec chmod +x {} \;
 copy_dir_contents "${SCRIPT_DIR}/observability" "${DIST_ROOT}/observability"
 copy_dir_contents "${ROOT_DIR}/CubeObservability" "${DIST_ROOT}/CubeObservability"
 for _mf in \
+  common.sh \
   install.sh \
   otelcol/install.sh \
   prometheus/install.sh \

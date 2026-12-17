@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 )
 
 // resolveShimBundles resolves the on-disk bundle of each shim belonging to a
@@ -27,6 +28,13 @@ import (
 // manager; production reads them from the shim manager, which is the only
 // authoritative mapping from a sandbox to the directory its shim runs in.
 var resolveShimBundles = (*local).shimBundlePaths
+
+// Tests can model transient /proc read failures without depending on host
+// permissions; liveness checks still use the captured process identity.
+var readRuntimeProcessIdentity = utils.ReadProcessIdentity
+
+// reapProcessIdentity is the only signal path for a rollback. Tests replace it.
+var reapProcessIdentity = utils.ReapProcessIdentity
 
 // runtimeReapWait bounds the wait after SIGKILL. The caller's context is
 // already canceled, so this cannot reuse it.
@@ -72,8 +80,9 @@ const (
 // the shim-intent TTL may age out; everything else means we found something we
 // could not interpret, and waiting never fixes that.
 type unresolvedEvidence struct {
-	message  string
-	intentAt time.Time
+	message     string
+	intentAt    time.Time
+	spawnIntent bool
 }
 
 func (u unresolvedEvidence) ageable() bool { return !u.intentAt.IsZero() }
@@ -146,11 +155,23 @@ func (e *shimIntentPendingError) RetryWithoutPenalty() bool { return true }
 type sandboxRuntimeEvidence struct {
 	identities []utils.ProcessIdentity
 	unresolved []unresolvedEvidence
+	// Keep the source and any captured identity so rollback retries can
+	// re-check unresolved processes even after their bundle has been removed.
+	unresolvedPIDs []runtimePIDCandidate
+	// reapable identities have verified provenance. Rollback persists them before
+	// signaling; fresh bare endpoint/status PIDs remain wait-only.
+	reapable    []utils.ProcessIdentity
+	spawnIntent *time.Time
 	// intentTTL is the window the spawn-intent record may still be inside,
 	// copied from the collecting local so the pending/really-stuck decision
 	// travels with the evidence instead of being re-derived by a caller that
 	// does not know the setting.
 	intentTTL time.Duration
+}
+
+func (e *sandboxRuntimeEvidence) markUnresolvedPID(c runtimePIDCandidate, format string, args ...interface{}) {
+	e.unresolvedPIDs = append(e.unresolvedPIDs, c)
+	e.markUnresolved(format, args...)
 }
 
 func (e *sandboxRuntimeEvidence) markUnresolved(format string, args ...interface{}) {
@@ -163,9 +184,11 @@ func (e *sandboxRuntimeEvidence) markUnresolved(format string, args ...interface
 // intent was written; a zero value means its age is unknown, and the intent
 // then never ages out.
 func (e *sandboxRuntimeEvidence) markStaleIntent(startedAt time.Time, format string, args ...interface{}) {
+	e.spawnIntent = &startedAt
 	e.unresolved = append(e.unresolved, unresolvedEvidence{
-		message:  fmt.Sprintf(format, args...),
-		intentAt: startedAt,
+		message:     fmt.Sprintf(format, args...),
+		intentAt:    startedAt,
+		spawnIntent: true,
 	})
 }
 
@@ -215,6 +238,7 @@ func (e *sandboxRuntimeEvidence) resolveStaleIntents(ctx context.Context, sandbo
 		"found for it (%s); treating the intent as stale and allowing resource cleanup",
 		sandboxID, ttl, strings.Join(e.unresolvedMessages(), "; "))
 	e.unresolved = nil
+	e.spawnIntent = nil
 }
 
 // runtimeEvidenceScope says which recorded sources of evidence a caller will
@@ -242,8 +266,8 @@ const (
 // shim.pid / vmm.pid. Call this BEFORE DeleteTask — containerd removes the
 // bundle on Delete, and TaskExit only means the task slot is gone, not that
 // the shim process has released its fds.
-func (l *local) collectSandboxRuntimeEvidence(ctx context.Context, sb *cubeboxstore.CubeBox) sandboxRuntimeEvidence {
-	return l.collectRuntimeEvidence(ctx, sb, evidenceEveryRecordedSource)
+func (l *local) collectSandboxRuntimeEvidence(ctx context.Context, sb *cubeboxstore.CubeBox, remembered ...runtimePIDCandidate) sandboxRuntimeEvidence {
+	return l.collectRuntimeEvidence(ctx, sb, evidenceEveryRecordedSource, remembered...)
 }
 
 // collectVerifiableRuntimeEvidence is the resume gate's view of the same state.
@@ -259,7 +283,7 @@ func (l *local) collectVerifiableRuntimeEvidence(ctx context.Context, sb *cubebo
 	return l.collectRuntimeEvidence(ctx, sb, evidenceVerifiableOnly)
 }
 
-func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.CubeBox, scope runtimeEvidenceScope) sandboxRuntimeEvidence {
+func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.CubeBox, scope runtimeEvidenceScope, remembered ...runtimePIDCandidate) sandboxRuntimeEvidence {
 	var ev sandboxRuntimeEvidence
 	if sb == nil {
 		return ev
@@ -269,8 +293,8 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 	// conclusively, the first entry seen for it is the one that decides it.
 	//
 	//   - the shim bundle's pid files are written by the shim about itself.
-	//     They carry no start time, but a live pid there really is this
-	//     sandbox's shim, so they are trusted;
+	//     They are sufficient to wait, but signaling also requires proof
+	//     that the current process belongs to the sandbox;
 	//   - the recorded endpoint is precise when it carries a start time;
 	//   - container and sandbox status records are the weakest claim, because
 	//     an older code path stored a bare pid there.
@@ -291,14 +315,20 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 				pid:     readPidFile(filepath.Join(bundle, shimPidFileName)),
 				source:  holderSourceBundle,
 				trusted: true,
+				bundle:  bundle,
 			},
 			runtimePIDCandidate{
 				pid:     readPidFile(filepath.Join(bundle, vmmPidFileName)),
 				source:  holderSourceBundle,
 				trusted: true,
+				bundle:  bundle,
 			},
 		)
 	}
+	// Bundle files may have disappeared during the previous teardown. Keep
+	// their unresolved candidates ahead of weaker endpoint/status records.
+	// Appending to the fresh slice leaves the remembered evidence untouched.
+	candidates = append(candidates, remembered...)
 	if ep := sb.Endpoint; ep.Pid > 1 {
 		c := runtimePIDCandidate{pid: int(ep.Pid), source: holderSourceEndpoint, trusted: trustBare}
 		if ep.PidStartTime != 0 {
@@ -307,6 +337,7 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 			// either direction and provenance no longer matters.
 			c.identity = &identity
 			c.trusted = true
+			c.reapable = true
 		}
 		candidates = append(candidates, c)
 	}
@@ -325,24 +356,27 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 	// otherwise win the dedup below. Without this the recorded start time is
 	// never consulted on the destroy path, and a number recycled onto an
 	// unrelated process is waited on as if it were ours.
-	conclusivePids := map[int]struct{}{}
+	conclusivePids := map[int]*utils.ProcessIdentity{}
 	for _, c := range candidates {
-		if c.identity != nil {
-			conclusivePids[c.pid] = struct{}{}
+		if c.identity != nil && conclusivePids[c.pid] == nil {
+			conclusivePids[c.pid] = c.identity
 		}
 	}
 
 	seen := map[int]struct{}{}
+	aliveStart := map[int]uint64{}
 	for _, c := range candidates {
 		if c.pid <= 1 || c.pid == os.Getpid() {
 			continue
 		}
-		if _, ok := seen[c.pid]; ok {
-			continue
-		}
 		if c.identity == nil {
-			if _, conclusive := conclusivePids[c.pid]; conclusive {
-				continue
+			if saved := conclusivePids[c.pid]; saved != nil {
+				if c.bundle == "" {
+					continue
+				}
+				// A current bundle can upgrade saved wait-only evidence, but
+				// must use the saved incarnation rather than adopt a reused PID.
+				c.identity = saved
 			}
 			if scope == evidenceVerifiableOnly && c.source != holderSourceBundle {
 				log.G(ctx).Warnf("sandbox %s: ignoring pid %d from %s while gating a resume: it "+
@@ -352,38 +386,71 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 				continue
 			}
 		}
-		seen[c.pid] = struct{}{}
 
 		identity := c.identity
 		if identity == nil {
-			id, err := utils.ReadProcessIdentity(c.pid)
+			id, err := readRuntimeProcessIdentity(c.pid)
 			if err != nil {
 				if os.IsNotExist(err) {
 					continue // already exited, nothing to wait for
 				}
-				ev.markUnresolved("pid %d recorded in %s is unreadable: %v", c.pid, c.source, err)
+				if _, ok := seen[c.pid]; ok {
+					continue
+				}
+				seen[c.pid] = struct{}{}
+				// No start time was captured. If the bundle disappears, a
+				// future bare-PID observation cannot grant signal permission.
+				c.reapable = false
+				ev.markUnresolvedPID(c, "pid %d recorded in %s is unreadable: %v", c.pid, c.source, err)
 				continue
 			}
 			if !c.trusted {
 				// A live process we cannot tie to this sandbox. The narrow
 				// TTL does not cover it either: we can see it, so releasing
 				// the sandbox's resources would hand them to a live holder.
-				ev.markUnresolved(
+				if _, ok := seen[c.pid]; ok {
+					continue
+				}
+				seen[c.pid] = struct{}{}
+				ev.markUnresolvedPID(c,
 					"pid %d recorded in %s has no start time, so it cannot be shown to be this sandbox's",
 					c.pid, c.source)
 				continue
 			}
 			identity = &id
 		}
+		if c.bundle != "" {
+			c.reapable = runtimeProcessOwnsBundle(*identity, sandboxIdentity(sb), c.bundle)
+		}
+		// Only bundle provenance or an already verified saved incarnation can
+		// authorize signaling, after rollback persists the captured identity.
+		reapable := c.reapable
 
 		switch identity.Status() {
 		case utils.LivenessGone:
-			// Provably finished — including the case where the pid number now
-			// belongs to someone else entirely.
+			// An exited record must not hide a later identity for the same number.
 		case utils.LivenessUnknown:
-			ev.markUnresolved("pid %d recorded in %s has no verifiable identity", c.pid, c.source)
+			if _, ok := seen[c.pid]; ok {
+				continue
+			}
+			seen[c.pid] = struct{}{}
+			// Preserve the incarnation we already read; a recycled PID must
+			// not be adopted as the original process on the next attempt.
+			c.identity = identity
+			ev.markUnresolvedPID(c, "pid %d recorded in %s has no verifiable identity", c.pid, c.source)
 		default:
+			if start, ok := aliveStart[c.pid]; ok {
+				if start == identity.StartTime && reapable {
+					appendReapable(&ev, *identity)
+				}
+				continue
+			}
+			aliveStart[c.pid] = identity.StartTime
+			seen[c.pid] = struct{}{}
 			ev.identities = append(ev.identities, *identity)
+			if reapable {
+				appendReapable(&ev, *identity)
+			}
 		}
 	}
 
@@ -412,6 +479,7 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 
 // runtimePIDCandidate is one record claiming a pid belongs to this sandbox.
 type runtimePIDCandidate struct {
+	bundle string // current bundle; never reconstructed from a remembered bare PID
 	pid    int
 	source string
 	// identity is set when the record itself carried a process start time, in
@@ -420,6 +488,45 @@ type runtimePIDCandidate struct {
 	// trusted means the record's provenance is enough to wait on this pid even
 	// when it carries no start time.
 	trusted bool
+	// reapable permits signaling the captured identity after journal persistence.
+	// Current shim-written bundle files qualify; bare endpoint/status PIDs do not.
+	reapable bool
+}
+
+// Capture the incarnation before examining ownership and recheck it afterwards.
+// A pidfd later protects the same incarnation during signaling.
+func runtimeProcessOwnsBundle(identity utils.ProcessIdentity, sandboxID, bundle string) bool {
+	bundle = filepath.Clean(bundle)
+	if !filepath.IsAbs(bundle) || bundle == "/" {
+		return false
+	}
+	proc := filepath.Join("/proc", strconv.Itoa(identity.Pid))
+	// Both CubeShim PID files name the shim itself. A diagnostic command
+	// inspecting a bundle may also have its path or ID in argv.
+	var shim orphanShim
+	if verifyShimProcess(proc, uint32(os.Geteuid()), &shim) != nil {
+		return false
+	}
+	cwd, err := os.Readlink(filepath.Join(proc, "cwd"))
+	owned := err == nil && filepath.Clean(strings.TrimSuffix(cwd, " (deleted)")) == bundle
+	if !owned && sandboxID != "" {
+		raw, err := os.ReadFile(filepath.Join(proc, "cmdline"))
+		if err != nil {
+			return false
+		}
+		_, err = parseShimServer(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"), sandboxID)
+		owned = err == nil
+	}
+	return owned && identity.Status() == utils.LivenessAlive
+}
+
+func appendReapable(ev *sandboxRuntimeEvidence, id utils.ProcessIdentity) {
+	for _, cur := range ev.reapable {
+		if cur.Pid == id.Pid && cur.StartTime == id.StartTime {
+			return
+		}
+	}
+	ev.reapable = append(ev.reapable, id)
 }
 
 func sandboxIdentity(sb *cubeboxstore.CubeBox) string {
@@ -608,14 +715,25 @@ func (l *local) waitReplacedSandboxGone(ctx context.Context, sb *cubeboxstore.Cu
 	return waitSandboxRuntimeGone(waitCtx, sb.SandboxID, evidence)
 }
 
+// Durable rollback can signal only previously verified and persisted identities.
+func reapVerifiedRollback(ctx context.Context, dc *workflow.DestroyContext) {
+	if dc == nil || dc.Rollback == nil {
+		return
+	}
+	for _, id := range dc.Rollback.Snapshot().Evidence.Identities {
+		if !id.Reapable {
+			continue
+		}
+		if err := reapProcessIdentity(ctx, utils.ProcessIdentity{Pid: id.PID, StartTime: id.StartTime}); err != nil {
+			log.G(ctx).Warnf("reap verified runtime pid %d: %v", id.PID, err)
+		}
+	}
+}
+
 // reapShimProcess SIGKILLs the shim and vmm recorded in the bundle.
 // Call it only after the shim has failed to accept a bounded Kill. Process
 // exit starts containerd's disconnect callback; the following tasks.Delete
 // waits for that callback, including bundle removal.
-//
-// The bundle pid files are written by the shim about itself. A live pid there
-// is the holder even though the file carries no start time, which is the same
-// trust master already gives those files when collecting evidence.
 func (l *local) reapShimProcess(ctx context.Context, id string) {
 	if l == nil || l.shims == nil || id == "" {
 		return

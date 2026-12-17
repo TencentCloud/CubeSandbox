@@ -74,6 +74,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(snapshot_long_router)
         .merge(fork_router)
         .with_state(state)
+        .layer(middleware::from_fn(crate::metrics::http_metrics_layer))
         .layer(middleware::from_fn(crate::telemetry::layer))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
 }
@@ -322,6 +323,7 @@ mod tests {
                     130589,
                     "failed to resume paused sandbox before delete: shim timeout; retry DELETE after 5 seconds",
                 ),
+                "sb-rollback" => (130600, "previous resume rollback is in progress"),
                 "sb-capacity" => (
                     130409,
                     "resume rejected by paused_resource_release_ratio policy: node is full",
@@ -364,6 +366,11 @@ mod tests {
                 "sb-resume-failed",
                 "5",
                 "failed to resume paused sandbox before delete: shim timeout; retry DELETE after 5 seconds",
+            ),
+            (
+                "sb-rollback",
+                "2",
+                "previous resume rollback is in progress",
             ),
         ] {
             let response = server.delete(&format!("/sandboxes/{sandbox_id}")).await;

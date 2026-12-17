@@ -117,6 +117,12 @@ network.dns_allow exceeds maximum entries: got 1025, max 1024
 
 即使策略含有域名，Cubelet 也不会把平台 DNS 自动加入沙箱放行列表。配置 deny-all 时，请确认集群已放行 `<resolver>:53:udp` 和 `<resolver>:53:tcp`，或在全局策略允许的前提下自行在沙箱中放行。对于**沙箱显式指定的自定义 IPv4 DNS**（例如模板的 `dns`），即使没有域名规则，Cubelet 也会在沙箱策略中自动放行这两个端口和协议组合，不额外开放其他端口，也不能覆盖全局拒绝。新版创建的沙箱在替换网络策略后仍保留这两项。旧沙箱请参阅[升级兼容性](#升级兼容性)。
 
+::: warning `/etc/hosts` 里的名字不能当作域名放进 `allow_out`
+模板的 `--host` 和 CubeAPI 的 `hosts` 写的是 `/etc/hosts`。沙箱在本地解析这些名字，不会发出 CubeVS 用来学习地址的 DNS A 查询。把主机名写进 `allow_out`、限定端口的域名条目，或 L7 的 `host` / `sni`，都不会放行到这个目标的流量。
+
+要放行就写地址本身：IPv4、CIDR，或限定端口的 IP，例如 `10.0.0.8:443:tcp`。上面的内置内部网段拒绝仍然生效，所以即使开着 `allow_internet_access`，私网地址也要按 IP 显式放行。
+:::
+
 #### 限定端口和协议的条目
 
 `allow_out` 条目可以把单个 IPv4 地址或域名限定到一个目的端口和协议：

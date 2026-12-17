@@ -14,11 +14,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/auth"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/config"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/cubemaster"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/logging"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/metrics"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement"
 	nmhandler "github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/nodemetric"
@@ -78,8 +80,8 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("init node management service: %w", err)
 	}
-	// Enable sandbox verification on node deletion via CubeMaster.
-	nodeSvc.SetSandboxInventoryChecker(nodemanagement.SandboxInventoryChecker(s.cm))
+	// Enable node deletion check and metadata cleanup via CubeMaster.
+	nodeSvc.SetNodeLifecycleClient(nodemanagement.NodeLifecycleClient(s.cm))
 	nodeSvc.SetMasterDispositionClient(s.cm)
 	// Wire the ops-agent push channel when configured; without a port the
 	// spec is still persisted and served via pull reconcile.
@@ -94,7 +96,6 @@ func (s *Server) Start() error {
 		return fmt.Errorf("bootstrap cluster global egress policy: %w", err)
 	}
 	s.nodeSvc = nodeSvc
-
 	engine := s.buildRouter()
 
 	writeTimeout := s.cfg.Warehouse.UploadTimeout
@@ -104,6 +105,23 @@ func (s *Server) Start() error {
 	impCtx, impCancel := context.WithCancel(context.Background())
 	s.cancel = impCancel
 	go s.importer.Run(impCtx)
+	metrics.StartNodeStatusPoller(impCtx, 30*time.Second, func(ctx context.Context) (healthy, isolated, unhealthy int, ok bool) {
+		nodes, err := nodeSvc.ListNodes(ctx)
+		if err != nil {
+			return 0, 0, 0, false
+		}
+		for _, n := range nodes {
+			switch {
+			case !n.Healthy:
+				unhealthy++
+			case n.SchedulingDisabled:
+				isolated++
+			default:
+				healthy++
+			}
+		}
+		return healthy, isolated, unhealthy, true
+	})
 
 	s.httpSrv = &http.Server{
 		Addr:              s.cfg.Bind,
@@ -156,6 +174,7 @@ func (s *Server) buildRouter() *gin.Engine {
 		}
 		c.String(http.StatusOK, "ok")
 	})
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
 	// Wire up service layer + handlers.
 	authSvc := service.NewAuthService(s.store, s.jm)
@@ -236,9 +255,9 @@ func requestLogger() gin.HandlerFunc {
 		start := time.Now()
 		requestID := requestIDFromHeader(c)
 		caller := callerFromHeader(c)
-		// Only /health is a routed liveness endpoint; treating the unrouted
-		// /ready as a probe would silently drop its 404 from the logs.
-		isProbe := c.Request.URL.Path == "/health"
+		// /health and /metrics are routed probe/scrape endpoints; treating the
+		// unrouted /ready as a probe would silently drop its 404 from the logs.
+		isProbe := c.Request.URL.Path == "/health" || c.Request.URL.Path == "/metrics"
 		if isProbe {
 			caller = "probe"
 		}

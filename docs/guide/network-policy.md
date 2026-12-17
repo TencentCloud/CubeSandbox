@@ -117,6 +117,12 @@ This is required because domain `allow_out` entries are learned into temporary I
 
 Cubelet never adds platform DNS servers to a sandbox allow list, even for a domain rule. Under deny-all, check that the cluster grants both `<resolver>:53:udp` and `<resolver>:53:tcp`, or explicitly allow them in the sandbox if global policy permits. A **custom IPv4 resolver explicitly configured for the sandbox** (for example, template `dns`) automatically gets both sandbox entries, even without domains. They do not open other ports or override a global deny. Sandboxes created on the new version retain both entries across policy replacements. For older sandboxes, see [upgrade compatibility](#upgrade-compatibility).
 
+::: warning `/etc/hosts` names are not domain `allow_out` entries
+Template `--host` entries and CubeAPI `hosts` are written to `/etc/hosts`. The sandbox resolves those names locally, so they never produce the DNS A query CubeVS uses to learn an address. Listing the hostname in `allow_out`, in a port-scoped domain entry, or as an L7 `host` / `sni` does not allow traffic to it.
+
+Allow the address itself: an IPv4 address, a CIDR, or a port-scoped IP such as `10.0.0.8:443:tcp`. The built-in internal CIDR denials above still apply, so a private address needs that explicit IP allow even when `allow_internet_access` is on.
+:::
+
 #### Port- and protocol-scoped entries
 
 An `allow_out` entry can limit a single IPv4 address or a domain to one destination port and protocol:

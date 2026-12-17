@@ -227,6 +227,27 @@ func ParseResumeMarker(raw string) (ResumeDispatch, bool) {
 	return d, true
 }
 
+// IsResumingOnLiveTarget reports whether rec is a RESUMING binding dispatched
+// to a node other than the lost one that is not marked down. Unknown targets
+// are treated as live (fail-safe) so an in-flight cross-node resume is kept.
+func IsResumingOnLiveTarget(rec *Record, lostNodeID, lostNodeIP string) bool {
+	if rec == nil || rec.Status != StatusResuming {
+		return false
+	}
+	dispatch, ok := ParseResumeMarker(rec.LastError)
+	if !ok {
+		return false
+	}
+	lostNodeID = strings.TrimSpace(lostNodeID)
+	lostNodeIP = strings.TrimSpace(lostNodeIP)
+	sameLost := (lostNodeID != "" && dispatch.NodeID != "" && dispatch.NodeID == lostNodeID) ||
+		(lostNodeIP != "" && dispatch.NodeIP != "" && dispatch.NodeIP == lostNodeIP)
+	if sameLost {
+		return false
+	}
+	return !localcache.IsNodeMarkedDown(dispatch.NodeID, dispatch.NodeIP)
+}
+
 // BeginResume reserves this READY generation for one specific Create. Preserve
 // the snapshot origin; the pending target and internal RPC ID are recorded
 // separately so operators or retries can reconcile a lost reply without redispatching.

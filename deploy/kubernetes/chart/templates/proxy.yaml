@@ -241,7 +241,7 @@ spec:
               value: {{ .Values.cubeProxy.resolver.timeout | quote }}
             - name: CUBE_PROXY_RESOLVER_IPV6
               value: {{ ternary "on" "off" .Values.cubeProxy.resolver.ipv6 | quote }}
-            # Prometheus request metrics (opt-in).
+            # Prometheus request metrics (enabled by default in values.yaml).
             - name: CUBE_PROXY_METRICS_ENABLE
               value: {{ ternary "1" "0" .Values.cubeProxy.metrics.enabled | quote }}
             {{- if .Values.cubeProxy.metrics.enabled }}

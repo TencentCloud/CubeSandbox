@@ -35,4 +35,10 @@ The on-disk version is currently **1**. Open / reject decisions use the header v
 
 So v1 images without unknown incompat bits stay openable across binaries that share this ruleset. Once a build sets an incompat bit another binary does not know, that binary refuses the image instead of mis-parsing it.
 
+For example, this version enables `local-block-remap = true` by default, setting `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` (`0x1`) in `local_incompat_features` on newly prepared sparse local layers while leaving the shared baseline format unchanged:
+
+- Nodes with `local-block-remap` enabled and disabled can freely share the same baseline storage;
+- Always upgrade `cubestord` and `cubestorcli` together on a node; older binaries safely refuse to open, `sync`, or `check --fix` a local image carrying `0x1` instead of mis-parsing or rebuilding it;
+- If newly prepared local layers must remain directly openable by an older binary during a rollout, explicitly set `local-block-remap = false`; to roll back a node after remap local files exist, first `sync` any unsynced remap local images, remove those local files, downgrade the binaries, and re-`prepare` from shared.
+
 Field-level detail lives in [volume format](../design/volume-format.md) and [data plane](../design/data-plane.md).

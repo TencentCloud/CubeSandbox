@@ -439,7 +439,7 @@
           "type": "loki",
           "uid": "$loki_datasource"
         },
-        "definition": "label_values({service_name=~\"cubesandbox-.+\", cubesandbox_cluster_id=~\"${cluster:regex}\"}, host_name)",
+        "definition": "label_values({service_name=~\"cubesandbox-.+\", cubesandbox_cluster_id=~\"${cluster}\"}, host_name)",
         "hide": 0,
         "includeAll": true,
         "label": "Node",
@@ -449,7 +449,7 @@
         "query": {
           "label": "host_name",
           "refId": "LokiVariableQueryEditor-Node",
-          "stream": "{service_name=~\"cubesandbox-.+\", cubesandbox_cluster_id=~\"${cluster:regex}\"}",
+          "stream": "{service_name=~\"cubesandbox-.+\", cubesandbox_cluster_id=~\"${cluster}\"}",
           "type": 1
         },
         "refresh": 2,

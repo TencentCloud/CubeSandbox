@@ -20,12 +20,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -1631,4 +1635,53 @@ func TestBindSnapshotCreateReplicaRejectsFsOnlyRootfsResize(t *testing.T) {
 	_, plan, err = bindSnapshotCreateReplicaWithPlan(context.Background(), "snap-fsonly", defaultReq, templateReq, false)
 	require.NoError(t, err)
 	assert.False(t, plan.NeedsResize())
+}
+
+func TestFromSnapshotPlacementUsesFrozenSourceMachineType(t *testing.T) {
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+	localcache.SetNodeForTest(&node.Node{
+		InsID:      "node-b",
+		IP:         "10.0.0.2",
+		Healthy:    true,
+		NodeLabels: map[string]string{constants.LabelMachineType: "intel-k66"},
+		HostFacts: &nodemeta.HostFacts{
+			CPUIDHash:         "sha256:cpu",
+			HostKernelRelease: "6.6.2",
+		},
+	})
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(scheduler.Select, func(*selctx.SelectorCtx) (*node.Node, error) {
+		return &node.Node{InsID: "node-b", IP: "10.0.0.2", Healthy: true}, nil
+	})
+
+	src := &templatecenter.RestoreSource{
+		SnapshotID:          "snap-1",
+		Backend:             constants.SnapshotBackendJFS,
+		RemoteStatus:        constants.RemoteStatusReady,
+		OriginNodeID:        "node-a",
+		OriginNodeIP:        "10.0.0.1",
+		OriginHostFactsJSON: `{"cpuid_hash":"sha256:cpu","host_kernel_release":"6.6.1"}`,
+		OriginMachineType:   "intel-k66",
+		InstanceType:        "cubebox",
+	}
+	got, err := fromSnapshotPlacement(context.Background(), "snap-1", nil, src, "cubebox", nil, false)
+	require.NoError(t, err)
+	require.True(t, got.CrossNode)
+	require.Equal(t, "node-b", got.NodeID)
+	require.Equal(t, "10.0.0.2", got.NodeIP)
+
+	// Source node still online and unbound: placement keeps using the frozen type.
+	origin := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
+	origin.SetSchedulingDisabled(true)
+	localcache.SetNodeForTest(origin)
+	got, err = fromSnapshotPlacement(context.Background(), "snap-1", nil, src, "cubebox", nil, false)
+	require.NoError(t, err)
+	require.True(t, got.CrossNode)
+	require.Equal(t, "node-b", got.NodeID)
+
+	src.OriginMachineType = ""
+	_, err = fromSnapshotPlacement(context.Background(), "snap-1", nil, src, "cubebox", nil, false)
+	require.ErrorContains(t, err, "cpuid_hash/kernel match")
 }

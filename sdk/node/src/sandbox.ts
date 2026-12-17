@@ -392,6 +392,7 @@ function resolveCreateConfig(options: CreateOptions): Config {
     options.config instanceof Config
       ? {
           apiUrl: options.config.apiUrl,
+          apiKey: options.config.apiKey,
           templateId: options.config.templateId,
           mcpTemplateId: options.config.mcpTemplateId,
           proxyNodeIp: options.config.proxyNodeIp,

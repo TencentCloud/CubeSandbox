@@ -113,6 +113,7 @@ func TestNodeInventoryLifecycle(t *testing.T) {
 
 		// A rollback must restore an offline node without waiting for a report.
 		report.ID = 0
+		require.NoError(t, nodes.UpsertRegistration(ctx, &nmstore.NodeRegistration{NodeID: report.NodeID}))
 		require.NoError(t, nodes.UpsertStatus(ctx, &report))
 		sqlDB, err := db.DB()
 		require.NoError(t, err)
@@ -185,6 +186,7 @@ func TestNodeInventoryOrderDoesNotWrite(t *testing.T) {
 func TestConcurrentNodeInventoryReports(t *testing.T) {
 	withWarehouseStores(t, func(t *testing.T, backend *store.Store) {
 		ctx := context.Background()
+		require.NoError(t, nmstore.NewNodeStore(backend.DB()).UpsertRegistration(ctx, &nmstore.NodeRegistration{NodeID: "node"}))
 		const n = 8
 		start := make(chan struct{})
 		errs := make(chan error, n)

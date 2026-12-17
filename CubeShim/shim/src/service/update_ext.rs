@@ -27,9 +27,10 @@ const ANNO_SNAPSHOT_ID: &str = "cube.shimapi.update.snapshot.id";
 ///
 /// Required fields:
 ///   `source_url`  — URL of the snapshot to restore from (e.g. `file:///data/snapshots/foo`)
+///   `disks`       — replacement disks carrying the derived rootfs generation
 ///
-/// Optional fields (replace backend devices after restore):
-///   `disks`, `net`, `fs`, `vsock`, `pmem`, `prefault`, `dirty_log`, `memory_vol_url`
+/// Optional fields (override current host bindings after restore):
+///   `net`, `fs`, `vsock`, `pmem`, `prefault`, `dirty_log`, `memory_vol_url`
 const ANNO_ROLLBACK_RESTORE_CONFIG: &str = "cube.shimapi.update.rollback.restore_config";
 
 /// (PauseToSnapshot) **Required.** JSON-encoded `PauseSnapshotConfig`.
@@ -47,7 +48,7 @@ struct RollbackRestoreConfig {
     /// URL of the snapshot to restore from (e.g. `file:///data/snapshots/foo`).
     pub source_url: String,
 
-    /// Replace block devices after restore.
+    /// Replacement block devices (required for rollback).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disks: Option<Vec<cube_hypervisor::vm_config::DiskConfig>>,
 

@@ -33,6 +33,8 @@ import (
 // and localcache.snapshotStorageStateCache so that adjacent tests do not pollute each other.
 func resetSnapshotStorageCachesForTest(t *testing.T) {
 	t.Helper()
+	restoreNodeCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreNodeCache)
 	snapshotStorageCache.Lock()
 	snapshotStorageCache.byNode = make(map[string]snapshotStorageState)
 	snapshotStorageCache.Unlock()

@@ -89,6 +89,9 @@ pub fn run_all(ctx: &TestContext) -> Vec<CaseOutcome> {
             cf,
             || case_data_correctness_matrix(ctx),
         ));
+        out.push(run_case("regression", "reg.local_block_remap", cf, || {
+            case_local_block_remap(ctx)
+        }));
     }
 
     if BackendKind::Local.matches_filter(ctx.backend_filter.as_deref()) {
@@ -1346,4 +1349,175 @@ fn case_data_correctness_matrix(ctx: &TestContext) -> Result<String, String> {
     daemon.graceful_stop()?;
     sbx.mark_passed();
     Ok("write/RMW/WZ/flush/sync/clone/prepare/delete byte-exact DAG verified".into())
+}
+
+fn case_local_block_remap(ctx: &TestContext) -> Result<String, String> {
+    let mut sbx = ctx.sandbox("reg-local-block-remap")?;
+    let local = sbx.local.clone();
+    let shared = sbx.shared.clone();
+    let ls = local.to_str().unwrap();
+    let ss = shared.to_str().unwrap();
+    let bs = 4096usize;
+    let pages = 128usize;
+    let vol_size = pages * bs;
+
+    // 1. Create baseline volume, populate 90% in scrambled order, sync to shared.
+    ctx.bins.cli_ok(&[
+        "create",
+        "--size",
+        &vol_size.to_string(),
+        "--dir",
+        ss,
+        "--local-dir",
+        ls,
+        "--name",
+        "rmp",
+    ])?;
+
+    let mut daemon = sbx.spawn_daemon_for_backend(
+        &ctx.bins,
+        BackendKind::Overlay { follow: true },
+        4,
+        false,
+        None,
+    )?;
+
+    let mut oracle = vec![0u8; vol_size];
+    {
+        let mut c = NbdClient::connect(&sbx.sock, "rmp", true)?;
+        for step in 0..115usize {
+            let p = (step * 47 + 5) % pages;
+            let buf = pattern_bytes(1, step as u32, p * bs, bs);
+            c.pwrite((p * bs) as u64, &buf, 0)?;
+            oracle[p * bs..(p + 1) * bs].copy_from_slice(&buf);
+        }
+        c.flush()?;
+        c.disconnect();
+    }
+    thread::sleep(Duration::from_millis(30));
+    ctx.bins.cli_ok(&[
+        "sync",
+        "--local-dir",
+        ls,
+        "--shared-dir",
+        ss,
+        "--name",
+        "rmp",
+    ])?;
+
+    // 2. Remove local and re-prepare with --local-block-remap=true.
+    fs::remove_file(local.join("rmp")).map_err(|e| format!("remove local rmp: {e}"))?;
+    ctx.bins.cli_ok(&[
+        "prepare",
+        "--local-dir",
+        ls,
+        "--shared-dir",
+        ss,
+        "--local-block-remap=true",
+        "--name",
+        "rmp",
+    ])?;
+    let info = parse_kv_lines(&ctx.bins.cli_ok(&["info", "--dir", ls, "--name", "rmp"])?);
+    if info.get("local_incompat_features").map(String::as_str) != Some("block-remap") {
+        return Err(format!(
+            "expected local_incompat_features=block-remap, got {info:?}"
+        ));
+    }
+
+    // 3. Random reads (shared-cache copy-up), random overwrites, new writes, RMW, WRITE_ZEROES.
+    {
+        let mut c = NbdClient::connect(&sbx.sock, "rmp", true)?;
+        for p in [0usize, 17, 63, 100] {
+            let got = c
+                .pread((p * bs) as u64, bs as u32)?
+                .map_err(|errno| format!("pread page {p} errno {errno}"))?;
+            if got.as_slice() != &oracle[p * bs..(p + 1) * bs] {
+                return Err(format!("initial read mismatch page {p}"));
+            }
+        }
+        for (i, p) in [17usize, 3, 29, 71, 118, 120, 125].into_iter().enumerate() {
+            let buf = pattern_bytes(2, i as u32, p * bs, bs);
+            c.pwrite((p * bs) as u64, &buf, 0)?;
+            oracle[p * bs..(p + 1) * bs].copy_from_slice(&buf);
+        }
+        // Unaligned RMW
+        let rmw = pattern_bytes(3, 9, 5 * bs + 512, 2048);
+        c.pwrite((5 * bs + 512) as u64, &rmw, 0)?;
+        oracle[5 * bs + 512..5 * bs + 2560].copy_from_slice(&rmw);
+        // WRITE_ZEROES on unmapped shared page + mapped local page
+        c.write_zeroes((63 * bs) as u64, bs as u32, 0)?;
+        oracle[63 * bs..64 * bs].fill(0);
+        c.write_zeroes((17 * bs) as u64, bs as u32, NBD_CMD_FLAG_FUA)?;
+        oracle[17 * bs..18 * bs].fill(0);
+        c.flush()?;
+        c.disconnect();
+    }
+    thread::sleep(Duration::from_millis(30));
+
+    // 4. Sync, verify check & diff clean, clone with follow, cold-prepare and verify byte-exact oracle.
+    ctx.bins.cli_ok(&[
+        "sync",
+        "--local-dir",
+        ls,
+        "--shared-dir",
+        ss,
+        "--name",
+        "rmp",
+    ])?;
+    ctx.bins.cli_ok(&[
+        "check",
+        "--local-dir",
+        ls,
+        "--shared-dir",
+        ss,
+        "--name",
+        "rmp",
+    ])?;
+    ctx.bins.cli_ok(&[
+        "diff",
+        "--local-dir",
+        ls,
+        "--shared-dir",
+        ss,
+        "--name",
+        "rmp",
+    ])?;
+
+    ctx.bins.cli_ok(&[
+        "clone",
+        "--local-dir",
+        ls,
+        "--shared-dir",
+        ss,
+        "--follow",
+        "true",
+        "--src",
+        "rmp",
+        "--dst",
+        "rmp_child",
+    ])?;
+    let cinfo = parse_kv_lines(
+        &ctx.bins
+            .cli_ok(&["info", "--dir", ls, "--name", "rmp_child"])?,
+    );
+    if cinfo.get("local_incompat_features").map(String::as_str) != Some("block-remap") {
+        return Err(format!("clone must inherit block-remap, got {cinfo:?}"));
+    }
+
+    fs::remove_file(local.join("rmp")).map_err(|e| format!("remove local rmp: {e}"))?;
+    ctx.bins.cli_ok(&[
+        "prepare",
+        "--local-dir",
+        ls,
+        "--shared-dir",
+        ss,
+        "--local-block-remap=true",
+        "--name",
+        "rmp",
+    ])?;
+    check_oracle_socket(ctx, &sbx.sock, &local, &shared, "rmp", &oracle)?;
+
+    daemon.graceful_stop()?;
+    sbx.mark_passed();
+    Ok("local-block-remap prepare/overwrite/cache/RMW/WZ/sync/clone/check verified".into())
 }

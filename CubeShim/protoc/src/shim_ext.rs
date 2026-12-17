@@ -35,6 +35,11 @@ pub struct HotplugVirtioFsRequest {
     pub container_id: ::std::string::String,
     pub mount_path: ::std::string::String,
     pub read_only: bool,
+    pub xattr: bool,
+    pub thread_pool_size: u32,
+    pub cache: ::std::string::String,
+    pub writeback: bool,
+    pub no_readdirplus: bool,
     // special fields
     #[cfg_attr(feature = "with-serde", serde(skip))]
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -171,6 +176,92 @@ impl HotplugVirtioFsRequest {
     pub fn set_read_only(&mut self, v: bool) {
         self.read_only = v;
     }
+
+    // bool xattr = 6;
+
+
+    pub fn get_xattr(&self) -> bool {
+        self.xattr
+    }
+    pub fn clear_xattr(&mut self) {
+        self.xattr = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_xattr(&mut self, v: bool) {
+        self.xattr = v;
+    }
+
+    // uint32 thread_pool_size = 7;
+
+
+    pub fn get_thread_pool_size(&self) -> u32 {
+        self.thread_pool_size
+    }
+    pub fn clear_thread_pool_size(&mut self) {
+        self.thread_pool_size = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_thread_pool_size(&mut self, v: u32) {
+        self.thread_pool_size = v;
+    }
+
+    // string cache = 8;
+
+
+    pub fn get_cache(&self) -> &str {
+        &self.cache
+    }
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_cache(&mut self, v: ::std::string::String) {
+        self.cache = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_cache(&mut self) -> &mut ::std::string::String {
+        &mut self.cache
+    }
+
+    // Take field
+    pub fn take_cache(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.cache, ::std::string::String::new())
+    }
+
+    // bool writeback = 9;
+
+
+    pub fn get_writeback(&self) -> bool {
+        self.writeback
+    }
+    pub fn clear_writeback(&mut self) {
+        self.writeback = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_writeback(&mut self, v: bool) {
+        self.writeback = v;
+    }
+
+    // bool no_readdirplus = 10;
+
+
+    pub fn get_no_readdirplus(&self) -> bool {
+        self.no_readdirplus
+    }
+    pub fn clear_no_readdirplus(&mut self) {
+        self.no_readdirplus = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_no_readdirplus(&mut self, v: bool) {
+        self.no_readdirplus = v;
+    }
 }
 
 impl ::protobuf::Message for HotplugVirtioFsRequest {
@@ -201,6 +292,37 @@ impl ::protobuf::Message for HotplugVirtioFsRequest {
                     let tmp = is.read_bool()?;
                     self.read_only = tmp;
                 },
+                6 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.xattr = tmp;
+                },
+                7 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.thread_pool_size = tmp;
+                },
+                8 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.cache)?;
+                },
+                9 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.writeback = tmp;
+                },
+                10 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.no_readdirplus = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -228,6 +350,21 @@ impl ::protobuf::Message for HotplugVirtioFsRequest {
         if self.read_only != false {
             my_size += 2;
         }
+        if self.xattr != false {
+            my_size += 2;
+        }
+        if self.thread_pool_size != 0 {
+            my_size += ::protobuf::rt::value_size(7, self.thread_pool_size, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if !self.cache.is_empty() {
+            my_size += ::protobuf::rt::string_size(8, &self.cache);
+        }
+        if self.writeback != false {
+            my_size += 2;
+        }
+        if self.no_readdirplus != false {
+            my_size += 2;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -248,6 +385,21 @@ impl ::protobuf::Message for HotplugVirtioFsRequest {
         }
         if self.read_only != false {
             os.write_bool(5, self.read_only)?;
+        }
+        if self.xattr != false {
+            os.write_bool(6, self.xattr)?;
+        }
+        if self.thread_pool_size != 0 {
+            os.write_uint32(7, self.thread_pool_size)?;
+        }
+        if !self.cache.is_empty() {
+            os.write_string(8, &self.cache)?;
+        }
+        if self.writeback != false {
+            os.write_bool(9, self.writeback)?;
+        }
+        if self.no_readdirplus != false {
+            os.write_bool(10, self.no_readdirplus)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -312,6 +464,31 @@ impl ::protobuf::Message for HotplugVirtioFsRequest {
                 |m: &HotplugVirtioFsRequest| { &m.read_only },
                 |m: &mut HotplugVirtioFsRequest| { &mut m.read_only },
             ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                "xattr",
+                |m: &HotplugVirtioFsRequest| { &m.xattr },
+                |m: &mut HotplugVirtioFsRequest| { &mut m.xattr },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                "thread_pool_size",
+                |m: &HotplugVirtioFsRequest| { &m.thread_pool_size },
+                |m: &mut HotplugVirtioFsRequest| { &mut m.thread_pool_size },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "cache",
+                |m: &HotplugVirtioFsRequest| { &m.cache },
+                |m: &mut HotplugVirtioFsRequest| { &mut m.cache },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                "writeback",
+                |m: &HotplugVirtioFsRequest| { &m.writeback },
+                |m: &mut HotplugVirtioFsRequest| { &mut m.writeback },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                "no_readdirplus",
+                |m: &HotplugVirtioFsRequest| { &m.no_readdirplus },
+                |m: &mut HotplugVirtioFsRequest| { &mut m.no_readdirplus },
+            ));
             ::protobuf::reflect::MessageDescriptor::new_pb_name::<HotplugVirtioFsRequest>(
                 "HotplugVirtioFsRequest",
                 fields,
@@ -333,6 +510,11 @@ impl ::protobuf::Clear for HotplugVirtioFsRequest {
         self.container_id.clear();
         self.mount_path.clear();
         self.read_only = false;
+        self.xattr = false;
+        self.thread_pool_size = 0;
+        self.cache.clear();
+        self.writeback = false;
+        self.no_readdirplus = false;
         self.unknown_fields.clear();
     }
 }
@@ -513,13 +695,17 @@ impl ::protobuf::reflect::ProtobufValue for HotplugVirtioFsResponse {
 }
 
 static file_descriptor_proto_data: &'static [u8] = b"\
-    \n\x0eshim_ext.proto\x12\x10cube.shim.ext.v1\"\xb4\x01\n\x16HotplugVirti\
+    \n\x0eshim_ext.proto\x12\x10cube.shim.ext.v1\"\xd9\x02\n\x16HotplugVirti\
     oFsRequest\x12\x12\n\x03tag\x18\x01\x20\x01(\tR\x03tagB\0\x12\x1f\n\nsha\
     red_dir\x18\x02\x20\x01(\tR\tsharedDirB\0\x12#\n\x0ccontainer_id\x18\x03\
     \x20\x01(\tR\x0bcontainerIdB\0\x12\x1f\n\nmount_path\x18\x04\x20\x01(\tR\
     \tmountPathB\0\x12\x1d\n\tread_only\x18\x05\x20\x01(\x08R\x08readOnlyB\0\
-    :\0\"I\n\x17HotplugVirtioFsResponse\x12,\n\x11guest_mount_point\x18\x01\
-    \x20\x01(\tR\x0fguestMountPointB\0:\0B\0b\x06proto3\
+    \x12\x16\n\x05xattr\x18\x06\x20\x01(\x08R\x05xattrB\0\x12*\n\x10thread_p\
+    ool_size\x18\x07\x20\x01(\rR\x0ethreadPoolSizeB\0\x12\x16\n\x05cache\x18\
+    \x08\x20\x01(\tR\x05cacheB\0\x12\x1e\n\twriteback\x18\t\x20\x01(\x08R\tw\
+    ritebackB\0\x12'\n\x0eno_readdirplus\x18\n\x20\x01(\x08R\rnoReaddirplusB\
+    \0:\0\"I\n\x17HotplugVirtioFsResponse\x12,\n\x11guest_mount_point\x18\
+    \x01\x20\x01(\tR\x0fguestMountPointB\0:\0B\0b\x06proto3\
 ";
 
 static file_descriptor_proto_lazy: ::protobuf::rt::LazyV2<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::rt::LazyV2::INIT;

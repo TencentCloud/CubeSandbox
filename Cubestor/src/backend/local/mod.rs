@@ -25,10 +25,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::backend::overlay::{
-    bitmap_bytes, chunk_crc_begin, chunk_delta_bitmap_begin, chunk_meta_begin, crc32c_zero_page,
-    crc_bytes, local_header_update, patch_u32, store_crc32c, volume_image_len, CubestorInfo,
-    CubestorState, VerifyPolicy, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_L_F_FOLLOW,
-    CUBESTOR_OFF_PRIORITY, CUBESTOR_OFF_VIRTUAL_SIZE,
+    align4096, bitmap_bytes, chunk_crc_begin, chunk_delta_bitmap_begin, chunk_meta_begin,
+    crc32c_zero_page, crc_bytes, local_header_update, patch_u32, store_crc32c, volume_image_len,
+    CubestorInfo, CubestorState, VerifyPolicy, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE,
+    CUBESTOR_L_F_FOLLOW, CUBESTOR_OFF_PRIORITY, CUBESTOR_OFF_VIRTUAL_SIZE,
 };
 use crate::core::{Backend, Error, Result};
 use crate::io_util::{
@@ -85,6 +85,10 @@ impl LocalBackend {
 
     pub fn set_verify_policy(&self, policy: VerifyPolicy) {
         self.state.set_verify_policy(policy);
+    }
+
+    pub fn set_local_prealloc_window_bytes(&self, window_bytes: u64) {
+        self.state.set_local_prealloc_window_bytes(window_bytes);
     }
 }
 
@@ -348,9 +352,11 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
             info.chunk_blocks,
             info.block_size,
         );
-        if let Err(e) =
-            punch_hole_or_zero(dst_fd.as_raw_fd(), delta_begin, bitmap_bytes(info.nentries))
-        {
+        if let Err(e) = punch_hole_or_zero(
+            dst_fd.as_raw_fd(),
+            delta_begin,
+            align4096(bitmap_bytes(info.nentries)),
+        ) {
             cleanup(dfd.as_raw_fd());
             return Err(Error::from_io(&format!("clear bitmap {dst}"), e));
         }

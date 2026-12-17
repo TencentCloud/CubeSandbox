@@ -97,12 +97,18 @@ func (s *service) attachVolume(ctx context.Context, req *cubebox.UpdateCubeSandb
 	// The guest agent names its container differently from the CubeBox row.
 	// An empty id selects the sandbox's only container.
 	log.G(ctx).Infof("hotplug volume %s sandboxContainer=%s", payload.VolumeID, ctr.ID)
+	vfs := storage.VirtiofsConfig()
 	hotplugErr := callHotplugVirtioFS(ctx, req.GetSandboxID(), &shimextv1.HotplugVirtioFsRequest{
-		Tag:         payload.VolumeID,
-		SharedDir:   prepared.BindPath,
-		ContainerId: "",
-		MountPath:   payload.ContainerPath,
-		ReadOnly:    payload.ReadOnly,
+		Tag:            payload.VolumeID,
+		SharedDir:      prepared.BindPath,
+		ContainerId:    "",
+		MountPath:      payload.ContainerPath,
+		ReadOnly:       payload.ReadOnly,
+		Xattr:          vfs.Xattr,
+		ThreadPoolSize: uint32(vfs.ThreadPoolSize),
+		Cache:          vfs.CacheName,
+		Writeback:      vfs.Writeback && !payload.ReadOnly,
+		NoReaddirplus:  vfs.NoReaddirplus,
 	})
 	if hotplugErr != nil {
 		if prepared.Added {

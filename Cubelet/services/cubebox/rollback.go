@@ -12,14 +12,17 @@ import (
 	"net"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -135,7 +138,8 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	startStage(telemetry.SpanRollbackLock, attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()))
 	unlock := s.sandboxLifecycleLocks.Lock(req.GetSandboxID())
 	defer unlock()
-	defer s.holdProbes(req.GetSandboxID())()
+	releaseProbes := sync.OnceFunc(s.holdProbes(req.GetSandboxID()))
+	defer releaseProbes()
 	prepareCtx := startStage(telemetry.SpanRollbackPrepare,
 		attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
 		attribute.String(telemetry.AttrSnapshotID, req.GetSnapshotID()),
@@ -154,9 +158,9 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		rsp.Ret.RetMsg = fmt.Sprintf("sandbox is not found: %v", err)
 		return rsp, nil
 	}
-	if cb.GetStatus() == nil || cb.GetStatus().IsTerminated() {
+	if err := validateRollbackSandboxState(cb); err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
-		rsp.Ret.RetMsg = "sandbox is not running"
+		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
 	}
 	prevRestoreBaseID := cb.RestoreBaseID()
@@ -247,6 +251,9 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	rollbackTime := time.Now().UTC()
 	var rollbackTask containerd.Task
 	var rollbackTaskContext context.Context
+	var terminated bool
+	var exitCode int32
+	var exitReason restartpolicy.Reason
 	if err := runRollbackWithPreparedGuestMetrics(
 		cb,
 		func() error {
@@ -274,7 +281,13 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 			}
 			return err
 		},
+		func() {
+			terminated, exitCode, exitReason = s.refreshSandboxStatusAfterRollbackFailure(ctx, cb, stepLog)
+		},
 	); err != nil {
+		if terminated {
+			s.notifyRollbackFailureExit(cb, releaseProbes, exitCode, exitReason)
+		}
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
@@ -345,19 +358,84 @@ func runRollbackWithPreparedGuestMetrics(
 	preflight func() error,
 	prepare func() error,
 	restore func() error,
+	onFailure ...func(),
 ) error {
 	setSandboxRollingBack(cb, true)
 	defer setSandboxRollingBack(cb, false)
+	fail := func(err error) error {
+		for _, fn := range onFailure {
+			fn()
+		}
+		return err
+	}
 	if err := preflight(); err != nil {
-		return fmt.Errorf("preflight sandbox runtime rollback: %w", err)
+		return fail(fmt.Errorf("preflight sandbox runtime rollback: %w", err))
 	}
 	if err := prepare(); err != nil {
-		return fmt.Errorf("prepare guest metrics epoch for rollback: %w", err)
+		return fail(fmt.Errorf("prepare guest metrics epoch for rollback: %w", err))
 	}
 	if err := restore(); err != nil {
-		return fmt.Errorf("restore sandbox runtime: %w", err)
+		return fail(fmt.Errorf("restore sandbox runtime: %w", err))
 	}
 	return nil
+}
+
+func validateRollbackSandboxState(cb *cubeboxstore.CubeBox) error {
+	if cb == nil || cb.GetStatus() == nil || cb.GetStatus().Get().State() != cubebox.ContainerState_CONTAINER_RUNNING {
+		return fmt.Errorf("sandbox is not running")
+	}
+	return nil
+}
+
+// refreshSandboxStatusAfterRollbackFailure pulls the task status through the
+// same recovery path as DeadGC. A terminal result is reported after the
+// rolling-back marker and the probe hold are released.
+func (s *service) refreshSandboxStatusAfterRollbackFailure(ctx context.Context, cb *cubeboxstore.CubeBox, stepLog *log.CubeWrapperLogEntry) (bool, int32, restartpolicy.Reason) {
+	if cb == nil || cb.FirstContainer() == nil || s.cubeboxMgr == nil || s.cubeboxMgr.client == nil {
+		return false, 0, ""
+	}
+	ns := cb.Namespace
+	if ns == "" {
+		ns = namespaces.Default
+	}
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	nsCtx := namespaces.WithNamespace(refreshCtx, ns)
+
+	cb.Lock()
+	ctr, err := cubes.RecoverContainer(nsCtx, s.cubeboxMgr.client, cb, cb.FirstContainer())
+	if err != nil {
+		cb.Unlock()
+		stepLog.Warnf("rollback failure status refresh: %v", err)
+		return false, 0, ""
+	}
+	if ctr == nil || ctr.Status == nil || !ctr.Status.IsTerminated() {
+		cb.Unlock()
+		return false, 0, ""
+	}
+	st := ctr.Status.Get()
+	syncErr := s.cubeboxMgr.cubeboxManger.SyncByID(nsCtx, cb.ID)
+	cb.Unlock()
+	if syncErr != nil {
+		stepLog.Warnf("rollback failure status persist: %v", syncErr)
+	}
+	reason := restartpolicy.Reason(st.Reason)
+	if reason == "" {
+		reason = restartpolicy.ReasonForExit(st.ExitCode)
+		if st.ExitCode == 0 {
+			reason = restartpolicy.ReasonSandboxCrashed
+		}
+	}
+	return true, st.ExitCode, reason
+}
+
+// notifyRollbackFailureExit releases the probe hold before reporting the exit;
+// OnExit drops exits while probes are suspended.
+func (s *service) notifyRollbackFailureExit(cb *cubeboxstore.CubeBox, releaseProbes func(), exitCode int32, reason restartpolicy.Reason) {
+	releaseProbes()
+	if s.restarts != nil {
+		s.restarts.OnExit(cb.ID, exitCode, reason)
+	}
 }
 
 func validateRollbackSandboxRequest(req *cubebox.RollbackSandboxRequest) error {

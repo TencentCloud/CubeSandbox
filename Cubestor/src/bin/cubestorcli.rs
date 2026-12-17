@@ -35,7 +35,7 @@ use std::thread;
 use std::time::Duration;
 
 use cubestor::backend::overlay::format::{
-    alloc_page_count, alloc_page_for_block, alloc_set, alloc_test, apply_local_header,
+    align4096, alloc_page_count, alloc_page_for_block, alloc_set, alloc_test, apply_local_header,
     bitmap_bytes, chunk_alloc_bitmap_begin, chunk_crc_begin, chunk_data_begin,
     chunk_delta_bitmap_begin, chunk_map_begin, chunk_meta_begin, crc32c, crc32c_zero_page,
     crc_bytes, cubestor_block as block_index, cubestor_is_block as is_block,
@@ -45,9 +45,10 @@ use cubestor::backend::overlay::format::{
     valid_export_name as valid_name, volume_image_len, CubestorInfo as CubestorHeader,
     CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED, CUBESTOR_G_F_FULL,
     CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN, CUBESTOR_L_F_DELTA,
-    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_MAGIC, CUBESTOR_MAX_BLOCK_SIZE,
-    CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC,
-    CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO,
+    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
+    CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_LAST_SYNC_TIME,
+    CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
+    CUBESTOR_ZERO,
 };
 use cubestor::backend::overlay::shared::{
     read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
@@ -128,6 +129,7 @@ struct ToolConfig {
     fallback_low_bytes: u64,
     fallback_high_bytes: u64,
     follow_enabled: bool,
+    local_block_remap: bool,
 }
 
 static TOOL_CONFIG: OnceLock<ToolConfig> = OnceLock::new();
@@ -246,6 +248,10 @@ fn default_shared() -> Option<&'static str> {
         StoredBackend::Overlay { shared, .. } if !shared.is_empty() => Some(shared.as_str()),
         _ => None,
     }
+}
+
+fn default_local_block_remap() -> bool {
+    tool_config().is_none_or(|cfg| cfg.local_block_remap)
 }
 
 fn configured_shared_plugin() -> Option<(&'static str, &'static str)> {
@@ -2503,8 +2509,7 @@ impl CloneSide {
         info.local_clone_time = cloned_at;
         info.last_meta_write_time = cloned_at;
 
-        let bmap_len = bitmap_bytes(info.nentries);
-        let clear_delta = vec![0u8; bmap_len as usize];
+        let delta_len = align4096(bitmap_bytes(info.nentries));
         for chunk in 0..info.chunk_count.max(1) {
             let meta = chunk_meta_begin(
                 info.chunk_meta_offset,
@@ -2513,10 +2518,10 @@ impl CloneSide {
                 info.block_size,
                 chunk,
             );
-            pwrite_full(
+            punch_hole_or_zero(
                 dst_fd.as_raw_fd(),
-                &clear_delta,
                 chunk_delta_bitmap_begin(meta, info.nentries, info.block_size),
+                delta_len,
             )
             .map_err(|e| format!("clear delta bitmap {}: {e}", self.dst_path))?;
         }
@@ -3320,6 +3325,389 @@ fn coalesce_usize_runs(
     runs
 }
 
+fn local_block_is_hole(local_fd: RawFd, off: u64, block_bytes: u64) -> bool {
+    match next_file_extent(local_fd, off, off + block_bytes) {
+        Ok(Some((FileExtentKind::Hole, n))) => n >= block_bytes,
+        _ => false,
+    }
+}
+
+/// Publish a `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` local image into `shared_io`.
+///
+/// Local and shared physical block numbers are independent:
+/// - `CUBESTOR_FROM_SHARED` and unchanged `DELTA` pages are skipped (and may
+///   bridge small gaps when their local copy matches `shared[sblk]`).
+/// - Overwrites (`shared_map[page] == sblk`) copy `local[lblk]` directly into
+///   `shared[sblk]` without touching `shared_map` or `shared_alloc`.
+/// - Brand-new pages (`shared_map[page] == ABSENT | ZERO`) allocate sequential
+///   `sblk`s from a bitmap derived from `shared_map`, sorted by `lblk` so both
+///   local reads and shared writes are sequential, and write only the modified
+///   `shared_alloc` pages before `shared_map`.
+/// - `CUBESTOR_ZERO` pages punch/zero `shared[sblk]` in place when `shared`
+///   already owns a block, or set `shared_map[page] = CUBESTOR_ZERO` otherwise.
+#[allow(clippy::too_many_arguments)]
+fn sync_remap_data(
+    local_fd: RawFd,
+    local_path: &str,
+    local_info: &CubestorHeader,
+    shared_path: &str,
+    shared_info: &CubestorHeader,
+    shared_io: &dyn SharedSink,
+    limiter: &DirectionLimit,
+    local_map: &[u32],
+    shared_map: &mut [u32],
+    delta: bool,
+    delta_bitmap: &[u8],
+    dirty_crc_pages: &mut Vec<usize>,
+    dirty_map_pages: &mut std::collections::BTreeSet<usize>,
+) -> Vec<(usize, Vec<u8>, std::collections::BTreeSet<usize>)> {
+    let block_bytes = local_info.block_size as usize;
+    let entries_per_page = block_bytes / 4;
+    let nentries = local_info.nentries as usize;
+    let chunk_count = shared_info.chunk_count.max(1) as usize;
+    let total_pages = (shared_info.virtual_size / u64::from(shared_info.block_size)) as usize;
+
+    // Per-chunk mapping of bridgeable `sblk -> lblk` where `local[lblk]` holds
+    // the exact unchanged baseline bytes already stored in `shared[sblk]`.
+    let mut bridgeable: Vec<std::collections::HashMap<u32, u32>> = (0..chunk_count)
+        .map(|_| std::collections::HashMap::new())
+        .collect();
+    // Dirty overwrites and newly allocated writes: `(chunk, sblk, lblk)`.
+    let mut dirty_writes: Vec<(usize, u32, u32)> = Vec::new();
+    // Brand-new pages needing sequential `sblk` allocation per chunk: `(page, lblk)`.
+    let mut new_pages_per_chunk: Vec<Vec<(usize, u32)>> =
+        (0..chunk_count).map(|_| Vec::new()).collect();
+    // Existing shared blocks to discard in place for `local_map[page] == CUBESTOR_ZERO`.
+    let mut discard_shared: Vec<(usize, u32)> = Vec::new();
+
+    for page in 0..total_pages {
+        let chunk = page / nentries;
+        let ent = local_map[page];
+        let unchanged_delta = delta && !delta_bit(delta_bitmap, page, local_info.nentries);
+        if unchanged_delta || is_cached(ent) {
+            if is_block(ent) {
+                let lblk = block_index(ent);
+                let sent = shared_map[page];
+                if lblk >= 1 && lblk <= local_info.block_count && is_block(sent) {
+                    let sblk = block_index(sent);
+                    if sblk >= 1 && sblk <= shared_info.block_count {
+                        bridgeable[chunk].insert(sblk, lblk);
+                    }
+                }
+            }
+            continue;
+        }
+        if ent == CUBESTOR_ABSENT {
+            continue;
+        }
+        if ent == CUBESTOR_ZERO {
+            if shared_info.data_verify() {
+                dirty_crc_pages.push(page);
+            }
+            let sent = shared_map[page];
+            if is_block(sent) {
+                let sblk = block_index(sent);
+                if sblk == 0 || sblk > shared_info.block_count {
+                    die(format!("{shared_path}: block {sblk} is out of range"));
+                }
+                discard_shared.push((chunk, sblk));
+            } else if sent != CUBESTOR_ZERO {
+                shared_map[page] = CUBESTOR_ZERO;
+                dirty_map_pages.insert(page / entries_per_page);
+            }
+            continue;
+        }
+        if !is_block(ent) {
+            die(format!("{local_path}: invalid map entry {ent}"));
+        }
+        let lblk = block_index(ent);
+        if lblk == 0 || lblk > local_info.block_count {
+            die(format!("{local_path}: block {lblk} is out of range"));
+        }
+        if shared_info.data_verify() {
+            dirty_crc_pages.push(page);
+        }
+        let sent = shared_map[page];
+        if is_block(sent) {
+            let sblk = block_index(sent);
+            if sblk == 0 || sblk > shared_info.block_count {
+                die(format!("{shared_path}: block {sblk} is out of range"));
+            }
+            dirty_writes.push((chunk, sblk, lblk));
+        } else {
+            new_pages_per_chunk[chunk].push((page, lblk));
+        }
+    }
+
+    // Allocate sequential `sblk`s for brand-new pages from `shared_map`'s live
+    // set. Sorting `new_pages` by `lblk` first makes both local reads and shared
+    // writes sequential.
+    let mut dirty_alloc_chunks: Vec<(usize, Vec<u8>, std::collections::BTreeSet<usize>)> =
+        Vec::new();
+    let bitmap_len = bitmap_bytes(shared_info.nentries) as usize;
+    for (chunk, mut new_pages) in new_pages_per_chunk.into_iter().enumerate() {
+        if new_pages.is_empty() {
+            continue;
+        }
+        let mut used_bitmap = vec![0u8; bitmap_len];
+        let map_start = chunk * nentries;
+        let map_end = (map_start + nentries).min(shared_map.len());
+        for &sent in &shared_map[map_start..map_end] {
+            if is_block(sent) {
+                let sblk = block_index(sent);
+                if sblk == 0 || sblk > shared_info.block_count {
+                    die(format!("{shared_path}: block {sblk} is out of range"));
+                }
+                alloc_set(&mut used_bitmap, sblk);
+            }
+        }
+        new_pages.sort_unstable_by_key(|&(page, lblk)| (lblk, page));
+        let mut cursor = 0u32;
+        let mut dirty_pages = std::collections::BTreeSet::new();
+        for (page, lblk) in new_pages {
+            let found = cubestor::backend::overlay::format::first_free_bit(
+                &used_bitmap,
+                cursor,
+                shared_info.block_count,
+            )
+            .or_else(|| {
+                cubestor::backend::overlay::format::first_free_bit(&used_bitmap, 0, cursor)
+            });
+            let Some(bit) = found else {
+                die(format!("{shared_path}: no free block"));
+            };
+            let sblk = bit + 1;
+            alloc_set(&mut used_bitmap, sblk);
+            cursor = sblk % shared_info.block_count;
+            dirty_pages.insert(alloc_page_for_block(sblk, shared_info.block_size));
+            shared_map[page] = sblk;
+            dirty_map_pages.insert(page / entries_per_page);
+            dirty_writes.push((chunk, sblk, lblk));
+        }
+        dirty_alloc_chunks.push((chunk, used_bitmap, dirty_pages));
+    }
+
+    let max_run_blocks = (SYNC_IO_CHUNK_BYTES / block_bytes).max(1);
+    let max_gap_blocks = (SYNC_MAX_BRIDGE_BYTES / block_bytes).max(1);
+
+    // Discard existing shared blocks for pages marked CUBESTOR_ZERO locally.
+    if !discard_shared.is_empty() {
+        discard_shared.sort_unstable();
+        discard_shared.dedup();
+        for chunk in 0..chunk_count {
+            let blocks: Vec<u32> = discard_shared
+                .iter()
+                .filter_map(|&(c, b)| (c == chunk).then_some(b))
+                .collect();
+            if blocks.is_empty() {
+                continue;
+            }
+            let runs = coalesce_u32_runs_bridged(&blocks, max_run_blocks, 0, |_| false);
+            let data_begin = chunk_data_begin(
+                shared_info.chunk_meta_offset,
+                shared_info.chunk_meta_bytes,
+                shared_info.chunk_blocks,
+                shared_info.block_size,
+                chunk as u32,
+            );
+            for (start_sblk, run_blocks) in runs {
+                let byte_len = (run_blocks as u64) * (block_bytes as u64);
+                limiter
+                    .reserve(1, byte_len)
+                    .unwrap_or_else(|err| die(err.message));
+                let off = data_begin + u64::from(start_sblk - 1) * (block_bytes as u64);
+                if let Err(e) = shared_io.discard(off, byte_len) {
+                    die_io(format!("discard {shared_path}"), e);
+                }
+            }
+        }
+    }
+
+    // Publish dirty data blocks sorted by target `sblk`, coalescing up to 4 MiB
+    // (bridging small verified-identical gaps via `bridgeable`).
+    if !dirty_writes.is_empty() {
+        dirty_writes.sort_unstable_by_key(|&(chunk, sblk, _)| (chunk, sblk));
+        for pair in dirty_writes.windows(2) {
+            if pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1 {
+                die(format!(
+                    "{shared_path}: duplicate target block {} in chunk {}",
+                    pair[0].1, pair[0].0
+                ));
+            }
+        }
+        let mut io_buf = vec![0u8; max_run_blocks * block_bytes];
+        let mut run_lblks = Vec::with_capacity(max_run_blocks);
+        let mut run_is_dirty = Vec::with_capacity(max_run_blocks);
+        let mut run_is_hole = Vec::with_capacity(max_run_blocks);
+
+        for (chunk, chunk_bridge) in bridgeable.iter().enumerate().take(chunk_count) {
+            let chunk_items: Vec<(u32, u32)> = dirty_writes
+                .iter()
+                .filter_map(|&(c, sblk, lblk)| (c == chunk).then_some((sblk, lblk)))
+                .collect();
+            if chunk_items.is_empty() {
+                continue;
+            }
+            let sblks: Vec<u32> = chunk_items.iter().map(|&(s, _)| s).collect();
+            let dirty_lookup: std::collections::HashMap<u32, u32> =
+                chunk_items.into_iter().collect();
+            let runs = coalesce_u32_runs_bridged(&sblks, max_run_blocks, max_gap_blocks, |b| {
+                chunk_bridge.contains_key(&b)
+            });
+            let local_data_begin = chunk_data_begin(
+                local_info.chunk_meta_offset,
+                local_info.chunk_meta_bytes,
+                local_info.chunk_blocks,
+                local_info.block_size,
+                chunk as u32,
+            );
+            let shared_data_begin = chunk_data_begin(
+                shared_info.chunk_meta_offset,
+                shared_info.chunk_meta_bytes,
+                shared_info.chunk_blocks,
+                shared_info.block_size,
+                chunk as u32,
+            );
+
+            for (start_sblk, run_blocks) in runs {
+                let byte_len = run_blocks * block_bytes;
+                limiter
+                    .reserve(1, byte_len as u64)
+                    .unwrap_or_else(|err| die(err.message));
+
+                run_lblks.clear();
+                run_is_dirty.clear();
+                for k in 0..run_blocks {
+                    let sblk = start_sblk + k as u32;
+                    if let Some(&lblk) = dirty_lookup.get(&sblk) {
+                        run_lblks.push(lblk);
+                        run_is_dirty.push(true);
+                    } else if let Some(&lblk) = chunk_bridge.get(&sblk) {
+                        run_lblks.push(lblk);
+                        run_is_dirty.push(false);
+                    } else {
+                        die(format!(
+                            "{shared_path}: missing local source for bridged block {sblk}"
+                        ));
+                    }
+                }
+
+                // Read local blocks into `io_buf`, coalescing contiguous `lblk` sub-runs.
+                let mut k = 0usize;
+                while k < run_blocks {
+                    let start_lblk = run_lblks[k];
+                    let mut sub = 1usize;
+                    while k + sub < run_blocks && run_lblks[k + sub] == start_lblk + sub as u32 {
+                        sub += 1;
+                    }
+                    let local_off =
+                        local_data_begin + u64::from(start_lblk - 1) * (block_bytes as u64);
+                    if let Err(e) = pread_full(
+                        local_fd,
+                        &mut io_buf[k * block_bytes..(k + sub) * block_bytes],
+                        local_off,
+                    ) {
+                        die_io(format!("read {local_path}"), e);
+                    }
+                    k += sub;
+                }
+
+                // Detect punched holes only on all-zero dirty blocks (zero lseek overhead
+                // for non-zero data). Bridged blocks are never discarded.
+                run_is_hole.clear();
+                let mut any_hole = false;
+                for k in 0..run_blocks {
+                    let hole = if run_is_dirty[k]
+                        && io_buf[k * block_bytes..(k + 1) * block_bytes]
+                            .iter()
+                            .all(|&b| b == 0)
+                    {
+                        let local_off =
+                            local_data_begin + u64::from(run_lblks[k] - 1) * (block_bytes as u64);
+                        local_block_is_hole(local_fd, local_off, block_bytes as u64)
+                    } else {
+                        false
+                    };
+                    any_hole |= hole;
+                    run_is_hole.push(hole);
+                }
+
+                let run_shared_off =
+                    shared_data_begin + u64::from(start_sblk - 1) * (block_bytes as u64);
+                if !any_hole {
+                    if let Err(e) = shared_io.write_exact(run_shared_off, &io_buf[..byte_len]) {
+                        die_io(format!("write {shared_path}"), e);
+                    }
+                } else {
+                    let mut k = 0usize;
+                    while k < run_blocks {
+                        let hole = run_is_hole[k];
+                        let mut sub = 1usize;
+                        while k + sub < run_blocks && run_is_hole[k + sub] == hole {
+                            sub += 1;
+                        }
+                        let sub_off = run_shared_off + (k * block_bytes) as u64;
+                        let sub_len = sub * block_bytes;
+                        if hole {
+                            if let Err(e) = shared_io.discard(sub_off, sub_len as u64) {
+                                die_io(format!("discard {shared_path}"), e);
+                            }
+                        } else if let Err(e) = shared_io.write_exact(
+                            sub_off,
+                            &io_buf[k * block_bytes..k * block_bytes + sub_len],
+                        ) {
+                            die_io(format!("write {shared_path}"), e);
+                        }
+                        k += sub;
+                    }
+                }
+            }
+        }
+    }
+
+    dirty_alloc_chunks
+}
+
+fn publish_remap_shared_alloc(
+    shared_io: &dyn SharedSink,
+    shared_info: &CubestorHeader,
+    shared_path: &str,
+    dirty_alloc_chunks: Vec<(usize, Vec<u8>, std::collections::BTreeSet<usize>)>,
+) {
+    if dirty_alloc_chunks.is_empty() {
+        return;
+    }
+    let block_bytes = shared_info.block_size as usize;
+    let max_run_pages = (SYNC_IO_CHUNK_BYTES / block_bytes).max(1);
+    let max_gap_pages = (256 * 1024 / block_bytes).max(1);
+    for (chunk, used_bitmap, dirty_pages) in dirty_alloc_chunks {
+        let sorted_pages: Vec<usize> = dirty_pages.into_iter().collect();
+        let runs = coalesce_usize_runs(&sorted_pages, max_run_pages, max_gap_pages);
+        let meta = chunk_meta_begin(
+            shared_info.chunk_meta_offset,
+            shared_info.chunk_meta_bytes,
+            shared_info.chunk_blocks,
+            shared_info.block_size,
+            chunk as u32,
+        );
+        let alloc_begin =
+            chunk_alloc_bitmap_begin(meta, shared_info.nentries, shared_info.block_size);
+        for (start_page, run_pages) in runs {
+            let start_byte = start_page * block_bytes;
+            let end_byte = ((start_page + run_pages) * block_bytes).min(used_bitmap.len());
+            if start_byte >= end_byte {
+                continue;
+            }
+            if let Err(e) = shared_io.write_exact(
+                alloc_begin + start_byte as u64,
+                &used_bitmap[start_byte..end_byte],
+            ) {
+                die_io(format!("write allocation bitmap {shared_path}"), e);
+            }
+        }
+    }
+}
+
 fn sync_one(local_dir: &str, shared_dir: &str, name: &str, limiter: &DirectionLimit) {
     check_valid_name(name);
     let local_path = path_join_str(local_dir, name);
@@ -3433,120 +3821,141 @@ fn sync_images(
         Vec::new()
     };
 
-    let mut dirty_blocks: Vec<(usize, u32)> = Vec::new();
     let mut dirty_crc_pages: Vec<usize> = Vec::new();
-    // Bitvec of physical blocks (1-based) where local_fd is guaranteed to hold
-    // the exact unchanged baseline bytes already stored in shared_fd. Used to
-    // bridge small gaps between dirty blocks into large sequential writes.
-    let mut bridgeable = vec![
-        0u8;
-        (local_info.block_count as usize).div_ceil(8)
-            * local_info.chunk_count.max(1) as usize
-    ];
-    for page in 0..(shared_info.virtual_size / u64::from(shared_info.block_size)) as usize {
-        let chunk = page / local_info.nentries as usize;
-        let ent = local_map[page];
-        let unchanged_delta = delta && !delta_bit(&delta_bitmap, page, local_info.nentries);
-        if unchanged_delta || is_cached(ent) {
-            if is_block(ent) {
-                let blk = block_index(ent);
-                if blk >= 1 && blk <= local_info.block_count && shared_map[page] == blk {
-                    let bit = chunk * (local_info.block_count as usize).div_ceil(8)
-                        + (blk - 1) as usize / 8;
-                    bridgeable[bit] |= 1u8 << ((blk - 1) % 8);
+    let remap_alloc_chunks = if local_info.block_remap() {
+        Some(sync_remap_data(
+            local_fd.as_raw_fd(),
+            local_path,
+            &local_info,
+            shared_path,
+            &shared_info,
+            shared_io,
+            limiter,
+            &local_map,
+            &mut shared_map,
+            delta,
+            &delta_bitmap,
+            &mut dirty_crc_pages,
+            &mut dirty_map_pages,
+        ))
+    } else {
+        let mut dirty_blocks: Vec<(usize, u32)> = Vec::new();
+        // Bitvec of physical blocks (1-based) where local_fd is guaranteed to hold
+        // the exact unchanged baseline bytes already stored in shared_fd. Used to
+        // bridge small gaps between dirty blocks into large sequential writes.
+        let mut bridgeable = vec![
+            0u8;
+            (local_info.block_count as usize).div_ceil(8)
+                * local_info.chunk_count.max(1) as usize
+        ];
+        for page in 0..(shared_info.virtual_size / u64::from(shared_info.block_size)) as usize {
+            let chunk = page / local_info.nentries as usize;
+            let ent = local_map[page];
+            let unchanged_delta = delta && !delta_bit(&delta_bitmap, page, local_info.nentries);
+            if unchanged_delta || is_cached(ent) {
+                if is_block(ent) {
+                    let blk = block_index(ent);
+                    if blk >= 1 && blk <= local_info.block_count && shared_map[page] == blk {
+                        let bit = chunk * (local_info.block_count as usize).div_ceil(8)
+                            + (blk - 1) as usize / 8;
+                        bridgeable[bit] |= 1u8 << ((blk - 1) % 8);
+                    }
                 }
+                continue;
             }
-            continue;
-        }
-        if ent == CUBESTOR_ABSENT {
-            continue;
-        }
-        if ent == CUBESTOR_ZERO {
+            if ent == CUBESTOR_ABSENT {
+                continue;
+            }
+            if ent == CUBESTOR_ZERO {
+                if shared_info.data_verify() {
+                    dirty_crc_pages.push(page);
+                }
+                if shared_map[page] != CUBESTOR_ZERO {
+                    shared_map[page] = CUBESTOR_ZERO;
+                    dirty_map_pages.insert(page / entries_per_page);
+                }
+                continue;
+            }
+            if !is_block(ent) {
+                die(format!("{local_path}: invalid map entry {ent}"));
+            }
+            let blk = block_index(ent);
+            if blk == 0 || blk > local_info.block_count {
+                die(format!("{local_path}: block {blk} is out of range"));
+            }
+            dirty_blocks.push((chunk, blk));
             if shared_info.data_verify() {
                 dirty_crc_pages.push(page);
             }
-            if shared_map[page] != CUBESTOR_ZERO {
-                shared_map[page] = CUBESTOR_ZERO;
+            if shared_map[page] != blk {
+                shared_map[page] = blk;
                 dirty_map_pages.insert(page / entries_per_page);
             }
-            continue;
         }
-        if !is_block(ent) {
-            die(format!("{local_path}: invalid map entry {ent}"));
-        }
-        let blk = block_index(ent);
-        if blk == 0 || blk > local_info.block_count {
-            die(format!("{local_path}: block {blk} is out of range"));
-        }
-        dirty_blocks.push((chunk, blk));
-        if shared_info.data_verify() {
-            dirty_crc_pages.push(page);
-        }
-        if shared_map[page] != blk {
-            shared_map[page] = blk;
-            dirty_map_pages.insert(page / entries_per_page);
-        }
-    }
 
-    // Copy dirty data blocks in physical block order, coalescing contiguous
-    // runs (and bridging small verified-identical gaps up to SYNC_MAX_BRIDGE_BYTES)
-    // up to SYNC_IO_CHUNK_BYTES (4 MiB). Writing in logical page order or with
-    // unbridged 4 KiB writes shatters shared object-store filesystems (such as
-    // JuiceFS) into tiny 4-16 KiB slices and triggers compaction storms.
-    if !dirty_blocks.is_empty() {
-        dirty_blocks.sort_unstable();
-        dirty_blocks.dedup();
-        let max_run_blocks = (SYNC_IO_CHUNK_BYTES / block_bytes).max(1);
-        let max_gap_blocks = (SYNC_MAX_BRIDGE_BYTES / block_bytes).max(1);
-        let mut runs = Vec::new();
-        for chunk in 0..local_info.chunk_count.max(1) as usize {
-            let blocks: Vec<u32> = dirty_blocks
-                .iter()
-                .filter_map(|&(c, b)| (c == chunk).then_some(b))
-                .collect();
-            let base = chunk * (local_info.block_count as usize).div_ceil(8);
-            let chunk_runs =
-                coalesce_u32_runs_bridged(&blocks, max_run_blocks, max_gap_blocks, |b| {
-                    let bit = base + (b - 1) as usize / 8;
-                    bit < bridgeable.len() && (bridgeable[bit] & (1u8 << ((b - 1) % 8))) != 0
-                });
-            runs.extend(
-                chunk_runs
-                    .into_iter()
-                    .map(|(start, len)| (chunk, start, len)),
-            );
+        // Copy dirty data blocks in physical block order, coalescing contiguous
+        // runs (and bridging small verified-identical gaps up to SYNC_MAX_BRIDGE_BYTES)
+        // up to SYNC_IO_CHUNK_BYTES (4 MiB). Writing in logical page order or with
+        // unbridged 4 KiB writes shatters shared object-store filesystems (such as
+        // JuiceFS) into tiny 4-16 KiB slices and triggers compaction storms.
+        if !dirty_blocks.is_empty() {
+            dirty_blocks.sort_unstable();
+            dirty_blocks.dedup();
+            let max_run_blocks = (SYNC_IO_CHUNK_BYTES / block_bytes).max(1);
+            let max_gap_blocks = (SYNC_MAX_BRIDGE_BYTES / block_bytes).max(1);
+            let mut runs = Vec::new();
+            for chunk in 0..local_info.chunk_count.max(1) as usize {
+                let blocks: Vec<u32> = dirty_blocks
+                    .iter()
+                    .filter_map(|&(c, b)| (c == chunk).then_some(b))
+                    .collect();
+                let base = chunk * (local_info.block_count as usize).div_ceil(8);
+                let chunk_runs =
+                    coalesce_u32_runs_bridged(&blocks, max_run_blocks, max_gap_blocks, |b| {
+                        let bit = base + (b - 1) as usize / 8;
+                        bit < bridgeable.len() && (bridgeable[bit] & (1u8 << ((b - 1) % 8))) != 0
+                    });
+                runs.extend(
+                    chunk_runs
+                        .into_iter()
+                        .map(|(start, len)| (chunk, start, len)),
+                );
+            }
+            let max_len = runs.iter().map(|&(_, _, len)| len).max().unwrap_or(1) * block_bytes;
+            let mut io_buf = vec![0u8; max_len];
+            for (chunk, start_blk, run_blocks) in runs {
+                let byte_len = run_blocks * block_bytes;
+                // One coalesced copy is one operation. Bandwidth still counts bytes.
+                limiter
+                    .reserve(1, byte_len as u64)
+                    .unwrap_or_else(|err| die(err.message));
+                let data = chunk_data_begin(
+                    shared_info.chunk_meta_offset,
+                    shared_info.chunk_meta_bytes,
+                    shared_info.chunk_blocks,
+                    shared_info.block_size,
+                    chunk as u32,
+                );
+                let off = data + ((start_blk - 1) as u64) * (block_bytes as u64);
+                let chunk_dirty_blocks: Vec<u32> = dirty_blocks
+                    .iter()
+                    .filter_map(|&(c, b)| (c == chunk).then_some(b))
+                    .collect();
+                let ctx = PublishCtx {
+                    local_fd: local_fd.as_raw_fd(),
+                    shared_fd: shared_io,
+                    local_path,
+                    shared_path,
+                    block_bytes: block_bytes as u64,
+                    dirty_blocks: &chunk_dirty_blocks,
+                };
+                publish_local_run(&ctx, off, byte_len, start_blk, &mut io_buf);
+            }
         }
-        let max_len = runs.iter().map(|&(_, _, len)| len).max().unwrap_or(1) * block_bytes;
-        let mut io_buf = vec![0u8; max_len];
-        for (chunk, start_blk, run_blocks) in runs {
-            let byte_len = run_blocks * block_bytes;
-            // One coalesced copy is one operation. Bandwidth still counts bytes.
-            limiter
-                .reserve(1, byte_len as u64)
-                .unwrap_or_else(|err| die(err.message));
-            let data = chunk_data_begin(
-                shared_info.chunk_meta_offset,
-                shared_info.chunk_meta_bytes,
-                shared_info.chunk_blocks,
-                shared_info.block_size,
-                chunk as u32,
-            );
-            let off = data + ((start_blk - 1) as u64) * (block_bytes as u64);
-            let chunk_dirty_blocks: Vec<u32> = dirty_blocks
-                .iter()
-                .filter_map(|&(c, b)| (c == chunk).then_some(b))
-                .collect();
-            let ctx = PublishCtx {
-                local_fd: local_fd.as_raw_fd(),
-                shared_fd: shared_io,
-                local_path,
-                shared_path,
-                block_bytes: block_bytes as u64,
-                dirty_blocks: &chunk_dirty_blocks,
-            };
-            publish_local_run(&ctx, off, byte_len, start_blk, &mut io_buf);
-        }
-    }
+        None
+    };
+
+    crash_at("sync-after-data");
 
     if shared_info.data_verify() && !dirty_crc_pages.is_empty() {
         let zero_crc = crc32c_zero_page(shared_info.block_size);
@@ -3591,39 +4000,44 @@ fn sync_images(
     // Publish allocation bits before the map. A concurrent clone can then
     // observe either the old map/old allocation state or the new map/new
     // allocation state, never a map entry referencing an unallocated block.
-    // v1 local images only own the loaded prefix; the rest stays on shared.
-    let pages = alloc_page_count(local_info.nentries, local_info.block_size);
-    let chunk_count = shared_info.chunk_count.max(1) as usize;
-    let loaded = local_info.alloc_loaded_pages as usize;
-    if loaded > pages.saturating_mul(chunk_count) {
-        die(format!(
-            "{local_path}: loaded allocation page count exceeds the bitmap"
-        ));
-    }
-    for chunk in 0..chunk_count {
-        let chunk_loaded =
-            cubestor::backend::overlay::format::alloc_prefix_pages(loaded, chunk, pages);
-        if chunk_loaded == 0 {
-            continue;
+    if let Some(dirty_alloc_chunks) = remap_alloc_chunks {
+        publish_remap_shared_alloc(shared_io, &shared_info, shared_path, dirty_alloc_chunks);
+    } else {
+        // v1 non-remap local images only own the loaded prefix; the rest stays on shared.
+        let pages = alloc_page_count(local_info.nentries, local_info.block_size);
+        let chunk_count = shared_info.chunk_count.max(1) as usize;
+        let loaded = local_info.alloc_loaded_pages as usize;
+        if loaded > pages.saturating_mul(chunk_count) {
+            die(format!(
+                "{local_path}: loaded allocation page count exceeds the bitmap"
+            ));
         }
-        let len = ((chunk_loaded as u64) * (local_info.block_size as u64))
-            .min(bitmap_bytes(local_info.nentries));
-        let meta = chunk_meta_begin(
-            shared_info.chunk_meta_offset,
-            shared_info.chunk_meta_bytes,
-            shared_info.chunk_blocks,
-            shared_info.block_size,
-            chunk as u32,
-        );
-        merge_alloc_bitmap_prefix(
-            local_fd.as_raw_fd(),
-            shared_io,
-            chunk_alloc_bitmap_begin(meta, shared_info.nentries, shared_info.block_size),
-            len,
-            local_path,
-            shared_path,
-        );
+        for chunk in 0..chunk_count {
+            let chunk_loaded =
+                cubestor::backend::overlay::format::alloc_prefix_pages(loaded, chunk, pages);
+            if chunk_loaded == 0 {
+                continue;
+            }
+            let len = ((chunk_loaded as u64) * (local_info.block_size as u64))
+                .min(bitmap_bytes(local_info.nentries));
+            let meta = chunk_meta_begin(
+                shared_info.chunk_meta_offset,
+                shared_info.chunk_meta_bytes,
+                shared_info.chunk_blocks,
+                shared_info.block_size,
+                chunk as u32,
+            );
+            merge_alloc_bitmap_prefix(
+                local_fd.as_raw_fd(),
+                shared_io,
+                chunk_alloc_bitmap_begin(meta, shared_info.nentries, shared_info.block_size),
+                len,
+                local_path,
+                shared_path,
+            );
+        }
     }
+    crash_at("sync-after-alloc");
     if !dirty_map_pages.is_empty() {
         let sorted_pages: Vec<usize> = dirty_map_pages.into_iter().collect();
         let max_run_pages = (SYNC_IO_CHUNK_BYTES / block_bytes).max(1);
@@ -3660,6 +4074,7 @@ fn sync_images(
             }
         }
     }
+    crash_at("sync-after-map");
     let published_at = unix_time();
     let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
     if let Err(e) = shared_io.read_exact(0, &mut raw) {
@@ -3674,6 +4089,7 @@ fn sync_images(
     if let Err(e) = shared_io.datasync() {
         die_io(format!("fdatasync {shared_path}"), e);
     }
+    crash_at("sync-after-shared-header");
     let mut synced_local = local_info.clone();
     synced_local.sync_state = CUBESTOR_SYNC_SYNCED;
     synced_local.local_flags &= !CUBESTOR_L_F_FALLBACK;
@@ -6426,6 +6842,19 @@ fn advise_willneed(fd: RawFd, offset: u64, len: u64) {
     };
 }
 
+fn advise_map_only(fd: RawFd, info: &CubestorHeader) {
+    for chunk in 0..info.chunk_count.max(1) {
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk,
+        );
+        advise_willneed(fd, meta, map_bytes(info.nentries));
+    }
+}
+
 fn advise_map_and_alloc(fd: RawFd, info: &CubestorHeader) {
     for chunk in 0..info.chunk_count.max(1) {
         let meta = chunk_meta_begin(
@@ -6444,7 +6873,7 @@ fn advise_map_and_alloc(fd: RawFd, info: &CubestorHeader) {
     }
 }
 
-fn materialize_local(local_dir: &str, shared_dir: &str, name: &str) {
+fn materialize_local(local_dir: &str, shared_dir: &str, name: &str, local_block_remap: bool) {
     check_valid_name(name);
     if same_directory(local_dir, shared_dir) {
         die("local-dir and shared-dir must be different directories");
@@ -6667,6 +7096,9 @@ fn materialize_local(local_dir: &str, shared_dir: &str, name: &str) {
     if (shared_info.global_flags & CUBESTOR_G_F_FULL) != 0 {
         local_info.local_flags |= CUBESTOR_L_F_DELTA;
     }
+    if local_block_remap {
+        local_info.local_incompat_features |= CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+    }
     local_info.local_header_present = true;
     local_info.last_sync_time = 0;
     local_info.last_meta_write_time = unix_time();
@@ -6685,10 +7117,13 @@ fn materialize_local(local_dir: &str, shared_dir: &str, name: &str) {
     }
     drop(local_fd);
     fsync_dir(Path::new(local_dir)).unwrap_or_else(|e| die_io(format!("fsync {local_dir}"), e));
-    // A new local leaves both regions as holes. The bytes the daemon will
-    // read are the shared block map and allocation bitmap. The two files
-    // share this layout, so the local header's offsets name the shared ranges.
-    advise_map_and_alloc(shared_fd.as_raw_fd(), &local_info);
+    // A new local leaves both regions as holes. With block-remap, the daemon
+    // never reads the shared allocation bitmap, only the shared block map.
+    if local_info.block_remap() {
+        advise_map_only(shared_fd.as_raw_fd(), &local_info);
+    } else {
+        advise_map_and_alloc(shared_fd.as_raw_fd(), &local_info);
+    }
     say!("prepared {local_path} blocks {}", local_info.block_count);
 }
 
@@ -6718,7 +7153,13 @@ fn advise_ready_local(local_dir: &str, name: &str) -> bool {
     true
 }
 
-fn prepare_store_export(local_dir: &str, store: &dyn SharedStore, label: &str, name: &str) {
+fn prepare_store_export(
+    local_dir: &str,
+    store: &dyn SharedStore,
+    label: &str,
+    name: &str,
+    local_block_remap: bool,
+) {
     if advise_ready_local(local_dir, name) {
         match store.open_volume(name, false) {
             Ok(_) => {}
@@ -6734,12 +7175,13 @@ fn prepare_store_export(local_dir: &str, store: &dyn SharedStore, label: &str, n
         .dir
         .to_str()
         .unwrap_or_else(|| die("temporary path is not utf-8"));
-    materialize_local(local_dir, shared_dir, name);
+    materialize_local(local_dir, shared_dir, name, local_block_remap);
 }
 
 fn cmd_prepare(args: &[String]) {
     let mut local_dir: Option<&str> = None;
     let mut shared_dir: Option<&str> = None;
+    let mut local_block_remap: Option<bool> = None;
     let mut names: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -6747,6 +7189,23 @@ fn cmd_prepare(args: &[String]) {
             "--local-dir" => local_dir = Some(need(args, &mut i)),
             "--shared-dir" => shared_dir = Some(need(args, &mut i)),
             "--name" => names.push(need(args, &mut i)),
+            "--local-block-remap" => {
+                let value = if let Some(Ok(v)) = args
+                    .get(i + 1)
+                    .map(|next| cubestor::config::parse_bool(next))
+                {
+                    i += 1;
+                    v
+                } else {
+                    true
+                };
+                local_block_remap = Some(value);
+            }
+            other if other.starts_with("--local-block-remap=") => {
+                let raw = &other["--local-block-remap=".len()..];
+                let value = cubestor::config::parse_bool(raw).unwrap_or_else(|e| die(e));
+                local_block_remap = Some(value);
+            }
             other => die(format!("unknown option '{other}'")),
         }
         i += 1;
@@ -6758,15 +7217,16 @@ fn cmd_prepare(args: &[String]) {
     if names.is_empty() {
         die("prepare needs --local-dir, --shared-dir, and --name");
     }
+    let local_block_remap = local_block_remap.unwrap_or_else(default_local_block_remap);
     match resolve_shared(shared_dir) {
         Some(SharedEnd::Directory(shared_dir)) => {
             for name in names {
-                materialize_local(local_dir, &shared_dir, name);
+                materialize_local(local_dir, &shared_dir, name, local_block_remap);
             }
         }
         Some(SharedEnd::Store(store, label)) => {
             for name in names {
-                prepare_store_export(local_dir, store.as_ref(), &label, name);
+                prepare_store_export(local_dir, store.as_ref(), &label, name, local_block_remap);
             }
         }
         None => die("prepare needs --local-dir, --shared-dir, and --name"),
@@ -6816,9 +7276,34 @@ fn find_server_volume_dirs(socket: &str) -> Option<(String, String)> {
     }
 }
 
+fn find_server_local_block_remap(socket: &str) -> bool {
+    let Some((_pid, argv)) = find_server_endpoint(socket) else {
+        return true;
+    };
+    let Ok((cfg, _)) = cubestor::config::load(&argv) else {
+        return true;
+    };
+    match cfg.backend {
+        cubestor::config::BackendConfig::Overlay {
+            local_block_remap, ..
+        } => local_block_remap,
+        cubestor::config::BackendConfig::Local { .. } => false,
+    }
+}
+
 fn daemon_volume_dirs(socket: &str) -> Option<(String, String)> {
     let cfg_dirs = default_local().zip(default_shared());
     resolve_attach_volume_dirs(socket, default_socket(), cfg_dirs, find_server_volume_dirs)
+}
+
+fn daemon_local_block_remap(socket: &str) -> bool {
+    if default_local().is_some()
+        && default_shared().is_some()
+        && (default_socket().is_none() || default_socket() == Some(socket))
+    {
+        return default_local_block_remap();
+    }
+    find_server_local_block_remap(socket)
 }
 
 struct NvmeNamespace {
@@ -7344,10 +7829,11 @@ fn cmd_nvme_attach(args: &[String]) {
     };
     let listen = nvme_listen_addr(listen);
     if let Some(local) = default_local() {
+        let remap = default_local_block_remap();
         match resolve_shared(None) {
-            Some(SharedEnd::Directory(shared)) => materialize_local(local, &shared, name),
+            Some(SharedEnd::Directory(shared)) => materialize_local(local, &shared, name, remap),
             Some(SharedEnd::Store(store, label)) => {
-                prepare_store_export(local, store.as_ref(), &label, name);
+                prepare_store_export(local, store.as_ref(), &label, name, remap);
             }
             None => {}
         }
@@ -7539,10 +8025,11 @@ fn cmd_ublk_attach(args: &[String]) {
             .unwrap_or_else(|| die(format!("device must be /dev/ublkbN, not '{dev}'")))
     });
     if let Some(local) = default_local() {
+        let remap = default_local_block_remap();
         match resolve_shared(None) {
-            Some(SharedEnd::Directory(shared)) => materialize_local(local, &shared, name),
+            Some(SharedEnd::Directory(shared)) => materialize_local(local, &shared, name, remap),
             Some(SharedEnd::Store(store, label)) => {
-                prepare_store_export(local, store.as_ref(), &label, name);
+                prepare_store_export(local, store.as_ref(), &label, name, remap);
             }
             None => {}
         }
@@ -8001,12 +8488,14 @@ fn cmd_attach(args: &[String]) {
 
     if !export.is_empty() {
         if let Some((local_dir, shared_dir)) = daemon_volume_dirs(listen) {
-            materialize_local(&local_dir, &shared_dir, export);
+            let remap = daemon_local_block_remap(listen);
+            materialize_local(&local_dir, &shared_dir, export, remap);
         } else if default_socket().is_none_or(|s| s == listen) {
             if let (Some(local_dir), Some(SharedEnd::Store(store, label))) =
                 (default_local(), resolve_shared(None))
             {
-                prepare_store_export(local_dir, store.as_ref(), &label, export);
+                let remap = default_local_block_remap();
+                prepare_store_export(local_dir, store.as_ref(), &label, export, remap);
             }
         }
     }
@@ -9367,9 +9856,10 @@ Usage: cubestorcli prepare --name NAME
 Materialize an overlay local image from shared. A local backend accepts the
 command and does nothing.
 
-  --name NAME           Volume name. May be repeated.
-  --local-dir DIR       Overlay local directory.
-  --shared-dir DIR      Overlay shared directory.
+  --name NAME                   Volume name. May be repeated.
+  --local-dir DIR               Overlay local directory.
+  --shared-dir DIR              Overlay shared directory.
+  --local-block-remap[=BOOL]    Enable/disable local-block-remap on new local images (default true).
 ";
 
 const INFO_HELP: &str = "\
@@ -10315,49 +10805,58 @@ fn main() {
                 },
             ),
         };
-        let (backend, reclaim, fallback_low_bytes, fallback_high_bytes, follow_enabled) =
-            match cfg.backend {
-                cubestor::config::BackendConfig::Overlay {
-                    local_dir,
-                    shared_dir,
-                    shared_plugin_so,
-                    shared_plugin_so_config,
-                    shared_plugin_grpc,
-                    fallback_low_bytes,
-                    fallback_high_bytes,
-                    reclaim,
-                    follow_enabled,
-                    ..
-                } => (
-                    StoredBackend::Overlay {
-                        local: local_dir.to_string_lossy().into_owned(),
-                        shared: shared_dir.to_string_lossy().into_owned(),
-                        plugin: shared_plugin_so
-                            .as_ref()
-                            .map(|path| path.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        plugin_config: shared_plugin_so_config.clone(),
-                        grpc: shared_plugin_grpc.clone(),
-                    },
-                    reclaim,
-                    fallback_low_bytes,
-                    fallback_high_bytes,
-                    follow_enabled,
-                ),
-                cubestor::config::BackendConfig::Local {
-                    dir,
-                    follow_enabled,
-                    ..
-                } => (
-                    StoredBackend::Local {
-                        dir: dir.to_string_lossy().into_owned(),
-                    },
-                    cubestor::backend::overlay::reclaim::ReclaimSettings::disabled(),
-                    0,
-                    0,
-                    follow_enabled,
-                ),
-            };
+        let (
+            backend,
+            reclaim,
+            fallback_low_bytes,
+            fallback_high_bytes,
+            follow_enabled,
+            local_block_remap,
+        ) = match cfg.backend {
+            cubestor::config::BackendConfig::Overlay {
+                local_dir,
+                shared_dir,
+                shared_plugin_so,
+                shared_plugin_so_config,
+                shared_plugin_grpc,
+                fallback_low_bytes,
+                fallback_high_bytes,
+                reclaim,
+                follow_enabled,
+                local_block_remap,
+                ..
+            } => (
+                StoredBackend::Overlay {
+                    local: local_dir.to_string_lossy().into_owned(),
+                    shared: shared_dir.to_string_lossy().into_owned(),
+                    plugin: shared_plugin_so
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    plugin_config: shared_plugin_so_config.clone(),
+                    grpc: shared_plugin_grpc.clone(),
+                },
+                reclaim,
+                fallback_low_bytes,
+                fallback_high_bytes,
+                follow_enabled,
+                local_block_remap,
+            ),
+            cubestor::config::BackendConfig::Local {
+                dir,
+                follow_enabled,
+                ..
+            } => (
+                StoredBackend::Local {
+                    dir: dir.to_string_lossy().into_owned(),
+                },
+                cubestor::backend::overlay::reclaim::ReclaimSettings::disabled(),
+                0,
+                0,
+                follow_enabled,
+                false,
+            ),
+        };
         let control = control_config_endpoint(&cfg.common.control_socket, &socket);
         let _ = TOOL_CONFIG.set(ToolConfig {
             config_path: path,
@@ -10371,6 +10870,7 @@ fn main() {
             fallback_low_bytes,
             fallback_high_bytes,
             follow_enabled,
+            local_block_remap,
         });
     }
 

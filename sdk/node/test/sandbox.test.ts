@@ -123,6 +123,44 @@ describe("Sandbox.create", () => {
     sb.close();
   });
 
+  it("sends the apiKey from a Config instance as a Bearer token", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    const cfg = new Config({
+      apiUrl: `http://127.0.0.1:${port}`,
+      apiKey: "explicit-key",
+      templateId: "tpl-test",
+      proxyNodeIp: "127.0.0.1",
+      proxyPort: port,
+      sandboxDomain: DOMAIN,
+    });
+    const sb = await Sandbox.create({ template: "tpl-test", config: cfg });
+    expect(requests[0].headers.authorization).toBe("Bearer explicit-key");
+    expect(sb.config.apiKey).toBe("explicit-key");
+    sb.close();
+  });
+
+  it("keeps an explicit null apiKey instead of resurrecting the env key", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    process.env.CUBE_API_KEY = "env-key";
+    try {
+      const cfg = new Config({
+        apiUrl: `http://127.0.0.1:${port}`,
+        apiKey: null,
+        templateId: "tpl-test",
+        proxyNodeIp: "127.0.0.1",
+        proxyPort: port,
+        sandboxDomain: DOMAIN,
+      });
+      expect(cfg.apiKey).toBeNull();
+      const sb = await Sandbox.create({ template: "tpl-test", config: cfg });
+      expect(requests[0].headers.authorization).toBeUndefined();
+      expect(sb.config.apiKey).toBeNull();
+      sb.close();
+    } finally {
+      delete process.env.CUBE_API_KEY;
+    }
+  });
+
   it("rejects when no template can be resolved", async () => {
     const cfg = makeConfig();
     cfg.templateId = null;

@@ -16,10 +16,12 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
@@ -210,7 +212,12 @@ func prepareTemplateCommitRequest(ctx context.Context, requestID, sandboxID, tem
 	}
 
 	source := base
-	if override != nil {
+	if override == nil {
+		// Do not inherit a single sandbox's node placement pin onto the
+		// committed template; callers that want a scoped template pass an
+		// explicit override with distribution_scope.
+		source.DistributionScope = nil
+	} else {
 		source, err = cloneCreateRequest(override)
 		if err != nil {
 			return nil, err
@@ -329,7 +336,23 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		"progress": 10,
 	})
 
-	commitBackend := storageBackendFromCreate(createReq)
+	rawCommitBackend := storageBackendFromCreate(createReq)
+	commitBackend, err := resolvePersistedCreateBackend(createReq)
+	if err != nil {
+		telemetry.End(snapshotSpan, err)
+		snapshotSpan = nil
+		errMsg := fmt.Sprintf("invalid storage backend for template commit: %v", err)
+		logger.Errorf("%s", errMsg)
+		jobErr = errors.New(errMsg)
+		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+			"status":          JobStatusFailed,
+			"phase":           JobPhaseSnapshotting,
+			"progress":        100,
+			"template_status": StatusFailed,
+			"error_message":   errMsg,
+		})
+		return
+	}
 	commitCtx, commitCancel := context.WithTimeout(snapshotCtx, commitSandboxRPCTimeout)
 	defer commitCancel()
 	commitRsp, err := cubelet.CommitSandbox(commitCtx, cubelet.GetCubeletAddr(nodeIP), &cubeboxv1.CommitSandboxRequest{
@@ -337,7 +360,7 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		SandboxID:   sandboxID,
 		TemplateID:  templateID,
 		SnapshotDir: createReq.SnapshotDir,
-		Backend:     commitBackend,
+		Backend:     rawCommitBackend,
 	})
 	commitCancel()
 	if err != nil {
@@ -421,12 +444,18 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		})
 		rpcCancel()
 		// A business Ret failure flags the span but is not folded into cause.
+		originCleaned := cleanupErr == nil && cleanupRsp != nil && int(cleanupRsp.GetRet().GetRetCode()) == int(errorcode.ErrorCode_Success)
 		spanErr = cleanupErr
-		if spanErr == nil && int(cleanupRsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
+		if spanErr == nil && !originCleaned {
 			spanErr = fmt.Errorf("cleanup template returned non-success: ret_code=%d", int(cleanupRsp.GetRet().GetRetCode()))
 		}
 		if cleanupErr != nil {
 			cause = errors.Join(cause, cleanupErr)
+		}
+		if definitionCreated && !originCleaned && isReady() {
+			if _, markErr := markReplicaCleanupRequired(cleanupCtx, templateID, templateCleanupLocator{NodeID: nodeID, NodeIP: nodeIP}); markErr != nil {
+				logger.Warnf("mark origin replica cleanup_required failed template=%s node=%s: %v", templateID, nodeID, markErr)
+			}
 		}
 		if definitionCreated {
 			if metaErr := cleanupTemplateMetadata(cleanupCtx, templateID); metaErr != nil {
@@ -448,14 +477,21 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		jobErr = cause
 	}
 
-	if constants.IsCubestorBackend(commitBackend) {
-		if err := waitForCubestorTemplatePublish(registerCtx, nodeIP, templateID); err != nil {
+	if constants.IsSharedRemoteBackend(commitBackend) {
+		if err := waitForSharedTemplatePublish(registerCtx, nodeIP, templateID, commitBackend); err != nil {
 			cleanupOnFailure(err)
 			return
 		}
 	}
 
-	if err := createDefinition(registerCtx, templateID, storedReq, createReq.InstanceType, constants.GetAppSnapshotVersion(createReq.Annotations)); err != nil {
+	originFactsJSON := originHostFactsJSON(registerCtx, nodeID)
+	if err := createDefinitionWithOptions(registerCtx, templateID, storedReq, createReq.InstanceType, constants.GetAppSnapshotVersion(createReq.Annotations), definitionCreateOptions{
+		OriginSandboxID:           sandboxID,
+		OriginNodeID:              nodeID,
+		OriginHostFactsJSON:       originFactsJSON,
+		StorageBackend:            commitBackend,
+		RootfsSizeBytesAtSnapshot: commitRsp.GetRootfsSizeBytes(),
+	}); err != nil {
 		cleanupOnFailure(err)
 		return
 	}
@@ -464,59 +500,80 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		logger.Warnf("set template request cache fail:%v", cacheErr)
 	}
 
-	replica := ReplicaStatus{
+	originReplica := ReplicaStatus{
 		NodeID:       nodeID,
 		NodeIP:       nodeIP,
 		InstanceType: createReq.InstanceType,
 		Spec:         calculateRequestSpec(createReq),
 		Status:       ReplicaStatusReady,
+		Phase:        ReplicaPhaseReady,
+		LastJobID:    jobID,
 	}
-	bindGuestVersionToReplica(&replica, commitRsp.GetGuestImageVersion(), commitRsp.GetAgentVersion(), commitRsp.GetKernelVersion(), commitRsp.GetShimVersion())
-	if err := UpsertReplica(registerCtx, templateID, createReq.InstanceType, replica); err != nil {
+	bindGuestVersionToReplica(&originReplica, commitRsp.GetGuestImageVersion(), commitRsp.GetAgentVersion(), commitRsp.GetKernelVersion(), commitRsp.GetShimVersion())
+	if err := UpsertReplica(registerCtx, templateID, createReq.InstanceType, originReplica); err != nil {
 		cleanupOnFailure(err)
 		return
 	}
-	setTemplateLocalityCache(templateID, []ReplicaStatus{replica})
 
+	allReplicas := []ReplicaStatus{originReplica}
 	templateStatus := StatusReady
-	expectedNodes := int32(localcache.GetHealthyNodesByInstanceType(-1, createReq.InstanceType).Len())
-	if expectedNodes > 1 {
-		templateStatus = StatusPartiallyReady
+	lastError := ""
+	expectedNodes := int32(1)
+	readyNodes := int32(1)
+	failedNodes := int32(0)
+
+	// Shared-remote backends (jfs, cubestor) publish the committed snapshot into
+	// shared storage so any host-compatible node in the cluster can restore from
+	// it without copying the snapshot. Local backends (xfs) keep the committed
+	// template pinned to the origin node only.
+	if constants.IsSharedRemoteBackend(commitBackend) {
+		allHealthy := filterCommitHealthyNodesByScope(healthyTemplateNodes(createReq.InstanceType), createReq.DistributionScope)
+		originMachineType := resolveOriginMachineTypeForCommit(nodeID, nodeIP, allHealthy)
+		compatibleTargets, incompatible := partitionCommitTargetNodes(nodeID, nodeIP, originFactsJSON, originMachineType, allHealthy)
+		var baseFailed map[string]error
+		if len(compatibleTargets) > 0 {
+			baseFailed = ensureCommitBaseArtifactOnNodes(registerCtx, storedReq, templateID, jobID, compatibleTargets)
+		}
+		expectedNodes = int32(1 + len(compatibleTargets) + len(incompatible))
+		failedNodes = int32(len(incompatible) + len(baseFailed))
+		readyNodes = max(expectedNodes-failedNodes, 0)
+		if failedNodes > 0 {
+			templateStatus = StatusPartiallyReady
+			lastError = firstCommitNodeError(incompatible, compatibleTargets, baseFailed)
+		}
 	}
-	if err := UpdateDefinitionStatus(registerCtx, templateID, templateStatus, ""); err != nil {
+
+	if err := UpdateDefinitionStatus(registerCtx, templateID, templateStatus, lastError); err != nil {
 		cleanupOnFailure(err)
 		return
 	}
-
-	localcache.RegisterTemplateReplica(templateID, nodeID, 1)
+	invalidateTemplateCaches(templateID)
+	setTemplateLocalityCache(templateID, allReplicas)
+	registerReadyTemplateReplicas(templateID, allReplicas)
 	if writeErr := updateTemplateImageJob(registerCtx, jobID, map[string]any{
 		"status":              JobStatusReady,
 		"phase":               JobPhaseRegistering,
 		"progress":            100,
 		"expected_node_count": expectedNodes,
-		"ready_node_count":    1,
-		"failed_node_count":   max(expectedNodes-1, 0),
+		"ready_node_count":    readyNodes,
+		"failed_node_count":   failedNodes,
 		"template_status":     templateStatus,
-		"error_message":       "",
+		"error_message":       lastError,
 	}); writeErr != nil {
 		jobErr = writeErr
 	}
-	logger.Infof("template commit job finished successfully")
+	logger.Infof("template commit job finished: template_status=%s expected=%d ready=%d failed=%d",
+		templateStatus, expectedNodes, readyNodes, failedNodes)
 }
 
-func max(a, b int32) int32 {
-	if a > b {
-		return a
+// waitForSharedTemplatePublish blocks until the origin node finishes
+// publishing a committed shared-remote template (cubestor or jfs) into the
+// shared tier.
+func waitForSharedTemplatePublish(ctx context.Context, nodeIP, templateID, backend string) error {
+	normalized, err := constants.NormalizeSnapshotBackend(backend)
+	if err != nil {
+		return err
 	}
-	return b
-}
-
-// waitForCubestorTemplatePublish blocks until the origin node finishes
-// publishing a committed cubestor template into the shared tier. Because
-// sharedJFSTemplate skips per-node locality checks for cubestor, announcing
-// READY before sync completes would allow peers to read an unpublished or
-// stale template image.
-func waitForCubestorTemplatePublish(ctx context.Context, nodeIP, templateID string) error {
 	deadline := time.Now().Add(cubestorCommitPublishTimeout)
 	var lastState, lastMsg string
 	var lastErr error
@@ -525,9 +582,9 @@ func waitForCubestorTemplatePublish(ctx context.Context, nodeIP, templateID stri
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			if lastErr != nil {
-				return fmt.Errorf("timed out waiting for cubestor template %s publish (last_error=%v)", templateID, lastErr)
+				return fmt.Errorf("timed out waiting for %s template %s publish (last_error=%v)", normalized, templateID, lastErr)
 			}
-			return fmt.Errorf("timed out waiting for cubestor template %s publish (last_state=%q msg=%q)", templateID, lastState, lastMsg)
+			return fmt.Errorf("timed out waiting for %s template %s publish (last_state=%q msg=%q)", normalized, templateID, lastState, lastMsg)
 		}
 
 		waitStep := cubestorCommitPublishWaitStep
@@ -543,7 +600,7 @@ func waitForCubestorTemplatePublish(ctx context.Context, nodeIP, templateID stri
 		st, err := cubelet.SnapshotStatus(rpcCtx, cubelet.GetCubeletAddr(nodeIP), &snapshotv1.StatusRequest{
 			RequestId:   uuid.NewString(),
 			SnapshotId:  templateID,
-			Backend:     constants.SnapshotBackendCubestor,
+			Backend:     normalized,
 			WaitReadyMs: int32(waitStep.Milliseconds()),
 		})
 		cancel()
@@ -564,7 +621,7 @@ func waitForCubestorTemplatePublish(ctx context.Context, nodeIP, templateID stri
 				if lastMsg == "" {
 					lastMsg = "unknown publish error"
 				}
-				return fmt.Errorf("cubestor publish failed for template %s: %s", templateID, lastMsg)
+				return fmt.Errorf("%s publish failed for template %s: %s", normalized, templateID, lastMsg)
 			}
 		}
 
@@ -659,4 +716,274 @@ func isDuplicateKeyError(err error) bool {
 		strings.Contains(msg, "duplicate entry") ||
 		strings.Contains(msg, "unique constraint") ||
 		strings.Contains(msg, "duplicate key")
+}
+
+func nodeMachineTypeForCommit(n *node.Node) string {
+	if n == nil {
+		return ""
+	}
+	if mt := strings.TrimSpace(n.NodeLabels[constants.LabelMachineType]); mt != "" {
+		return mt
+	}
+	return nodemeta.NodeMachineType(n.ID(), n.HostIP())
+}
+
+type commitIncompatibleNode struct {
+	node *node.Node
+	err  error
+}
+
+func commitNodeCompatibilityError(originFacts *nodemeta.HostFacts, originMachineType string, target *node.Node) error {
+	if originFacts == nil {
+		return nil
+	}
+	if target == nil || target.HostFacts == nil {
+		nodeID := ""
+		if target != nil {
+			nodeID = target.ID()
+		}
+		return fmt.Errorf("target node %s incompatible for warm snapshot restore: %s", nodeID, RestoreCompatReasonTargetNodeUnknown)
+	}
+	dims := hostFactDimensionsFor(originFacts, target.HostFacts, originMachineType, nodeMachineTypeForCommit(target), true)
+	if allRequiredDimensionsMatch(dims) {
+		return nil
+	}
+	reason := rejectionReason(dims, false)
+	if reason == "" {
+		reason = "incompatible host facts for warm snapshot restore"
+	}
+	return fmt.Errorf("target node %s incompatible for warm snapshot restore: %s", target.ID(), reason)
+}
+
+func filterCommitHealthyNodesByScope(healthy []*node.Node, scope []string) []*node.Node {
+	if len(scope) == 0 {
+		return healthy
+	}
+	allowed := make(map[string]struct{}, len(scope))
+	for _, item := range scope {
+		if item = strings.TrimSpace(item); item != "" {
+			allowed[item] = struct{}{}
+		}
+	}
+	if len(allowed) == 0 {
+		return healthy
+	}
+	filtered := make([]*node.Node, 0, len(healthy))
+	for _, n := range healthy {
+		if n == nil {
+			continue
+		}
+		if _, ok := allowed[strings.TrimSpace(n.ID())]; ok {
+			filtered = append(filtered, n)
+		} else if _, ok := allowed[strings.TrimSpace(n.HostIP())]; ok {
+			filtered = append(filtered, n)
+		}
+	}
+	return filtered
+}
+
+func firstCommitNodeError(incompatible []commitIncompatibleNode, compatible []*node.Node, baseFailed map[string]error) string {
+	if len(incompatible) > 0 {
+		return incompatible[0].err.Error()
+	}
+	for _, n := range compatible {
+		if n == nil {
+			continue
+		}
+		if err := baseFailed[n.ID()]; err != nil {
+			return err.Error()
+		}
+	}
+	return ""
+}
+
+func sameNodeRef(n *node.Node, nodeID, nodeIP string) bool {
+	if n == nil {
+		return false
+	}
+	if id := strings.TrimSpace(nodeID); id != "" && strings.TrimSpace(n.ID()) == id {
+		return true
+	}
+	if ip := strings.TrimSpace(nodeIP); ip != "" && strings.TrimSpace(n.HostIP()) == ip {
+		return true
+	}
+	return false
+}
+
+func resolveOriginMachineTypeForCommit(originNodeID, originNodeIP string, healthy []*node.Node) string {
+	for _, n := range healthy {
+		if sameNodeRef(n, originNodeID, originNodeIP) {
+			return nodeMachineTypeForCommit(n)
+		}
+	}
+	return nodemeta.NodeMachineType(originNodeID, originNodeIP)
+}
+
+func partitionCommitTargetNodes(originNodeID, originNodeIP, originFactsJSON, originMachineType string, targets []*node.Node) (compatible []*node.Node, incompatible []commitIncompatibleNode) {
+	originFacts := parseFrozenHostFacts(originFactsJSON)
+	if originMachineType == "" {
+		originMachineType = resolveOriginMachineTypeForCommit(originNodeID, originNodeIP, targets)
+	}
+	for _, n := range targets {
+		if n == nil || sameNodeRef(n, originNodeID, originNodeIP) {
+			continue
+		}
+		if err := commitNodeCompatibilityError(originFacts, originMachineType, n); err != nil {
+			incompatible = append(incompatible, commitIncompatibleNode{node: n, err: err})
+		} else {
+			compatible = append(compatible, n)
+		}
+	}
+	return compatible, incompatible
+}
+
+// ResolveSharedCommittedTemplateScope narrows scheduling scope for a committed
+// template on a shared-remote backend (cubestor/jfs) when heterogeneous nodes
+// are present in the cluster. Returns scoped=false when the template is not a
+// committed template, has no frozen OriginHostFactsJSON, or all candidate nodes
+// are host-compatible. Transient database errors are propagated instead of
+// failing open.
+func ResolveSharedCommittedTemplateScope(ctx context.Context, templateID, instanceType string, existingScope []string) ([]string, bool, error) {
+	templateID = strings.TrimSpace(templateID)
+	if templateID == "" {
+		return nil, false, nil
+	}
+	var meta templateCommitCompatMeta
+	if v, ok := templateCommitCompatCache.Get(templateID); ok {
+		meta, _ = v.(templateCommitCompatMeta)
+	} else {
+		def, err := GetDefinition(ctx, templateID)
+		if err != nil {
+			if errors.Is(err, ErrTemplateNotFound) || errors.Is(err, ErrTemplateStoreNotInitialized) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		meta = templateCommitCompatMeta{
+			committed:           isCommittedTemplateDefinition(def),
+			originNodeID:        strings.TrimSpace(def.OriginNodeID),
+			originHostFactsJSON: def.OriginHostFactsJSON,
+			instanceType:        strings.TrimSpace(def.InstanceType),
+		}
+		templateCommitCompatCache.Set(templateID, meta, templateCacheTTL())
+	}
+	if !meta.committed {
+		return nil, false, nil
+	}
+	originFacts := parseFrozenHostFacts(meta.originHostFactsJSON)
+	if originFacts == nil {
+		return nil, false, nil
+	}
+	it := strings.TrimSpace(instanceType)
+	if it == "" {
+		it = strings.TrimSpace(meta.instanceType)
+	}
+	allHealthy := healthyTemplateNodes(it)
+	candidates := filterCommitHealthyNodesByScope(allHealthy, existingScope)
+	if len(candidates) == 0 {
+		return nil, false, nil
+	}
+	originMachineType := resolveOriginMachineTypeForCommit(meta.originNodeID, "", allHealthy)
+	compatible := make([]*node.Node, 0, len(candidates))
+	hasIncompatible := false
+	for _, n := range candidates {
+		if n == nil {
+			continue
+		}
+		if err := commitNodeCompatibilityError(originFacts, originMachineType, n); err != nil {
+			hasIncompatible = true
+		} else {
+			compatible = append(compatible, n)
+		}
+	}
+	if !hasIncompatible {
+		return nil, false, nil
+	}
+	if len(compatible) == 0 {
+		return nil, false, fmt.Errorf("template %s has no healthy host-compatible nodes for warm snapshot restore", templateID)
+	}
+	return distributionScopeFromTargets(compatible), true, nil
+}
+
+// ensureCommitBaseArtifactOnNodes pre-caches the read-only ext4 base artifact
+// (if any) on compatible peer nodes for shared-remote committed templates,
+// returning target node IDs that failed to receive the artifact. Templates
+// backed by a Cubestor shared OS image volume (img-<artifactID>) already expose
+// the base image cluster-wide and skip local per-node downloads.
+func ensureCommitBaseArtifactOnNodes(ctx context.Context, storedReq *sandboxtypes.CreateCubeSandboxReq, templateID, jobID string, targets []*node.Node) map[string]error {
+	if !isReady() || storedReq == nil || len(targets) == 0 || hasSharedImageVolume(storedReq) {
+		return nil
+	}
+	artifactID := rootfsArtifactIDFromCreateRequest(storedReq)
+	if artifactID == "" {
+		return nil
+	}
+	artifact, err := getRootfsArtifactByID(ctx, artifactID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		log.G(ctx).Warnf("lookup commit base artifact %s for template %s failed: %v", artifactID, templateID, err)
+		failedByNode := make(map[string]error, len(targets))
+		for _, n := range targets {
+			if n != nil {
+				failedByNode[n.ID()] = fmt.Errorf("lookup base rootfs artifact %s failed: %w", artifactID, err)
+			}
+		}
+		return failedByNode
+	}
+	if artifact == nil {
+		return nil
+	}
+	missing := targets
+	if placements, err := listArtifactNodePlacements(ctx, artifact.ArtifactID); err == nil {
+		missing = nodesWithoutArtifactPlacement(placements, targets)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if err := ensureArtifactDistributable(ctx, artifact); err != nil {
+		log.G(ctx).Warnf("commit base artifact %s not distributable for template %s: %v", artifactID, templateID, err)
+		failedByNode := make(map[string]error, len(missing))
+		for _, n := range missing {
+			if n != nil {
+				failedByNode[n.ID()] = fmt.Errorf("base rootfs artifact %s unavailable: %w", artifactID, err)
+			}
+		}
+		return failedByNode
+	}
+	req := &sandboxtypes.CreateTemplateFromImageReq{
+		Request:           &sandboxtypes.Request{RequestID: uuid.NewString()},
+		TemplateID:        templateID,
+		InstanceType:      storedReq.InstanceType,
+		WritableLayerSize: artifact.WritableLayerSize,
+		Backend:           storageBackendFromCreate(storedReq),
+	}
+	readyTargets, _, ready, failed, distErr := distributeRootfsArtifactToNodes(ctx, req, storedReq, artifact, templateID, jobID, missing, replicaWriteNone)
+	log.G(ctx).Infof("commit base artifact %s pre-cache for template %s: targets=%d ready=%d failed=%d err=%v",
+		artifactID, templateID, len(missing), ready, failed, distErr)
+	if failed == 0 && len(readyTargets) == len(missing) {
+		return nil
+	}
+	readySet := make(map[string]struct{}, len(readyTargets))
+	for _, n := range readyTargets {
+		if n != nil {
+			readySet[n.ID()] = struct{}{}
+		}
+	}
+	failedByNode := make(map[string]error, len(missing))
+	for _, n := range missing {
+		if n == nil {
+			continue
+		}
+		if _, ok := readySet[n.ID()]; ok {
+			continue
+		}
+		if distErr != nil {
+			failedByNode[n.ID()] = fmt.Errorf("distribute base rootfs artifact %s failed: %w", artifactID, distErr)
+		} else {
+			failedByNode[n.ID()] = fmt.Errorf("distribute base rootfs artifact %s failed on node %s", artifactID, n.ID())
+		}
+	}
+	return failedByNode
 }

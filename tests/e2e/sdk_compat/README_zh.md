@@ -437,6 +437,9 @@ cp env.example .env
   `/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-s3`）和
   `SDK_E2E_VOLUME_BASE_DIR`（默认 `/data/cube-shared/volume`）覆盖 Cubelet
   systemd 单元、插件二进制和卷挂载根目录；
+  如果 Cubelet 的 `state` 目录不是 `/data/cubelet/state`，请将
+  `SDK_E2E_CUBELET_STATE_DIR` 设为实际目录。模拟重启时，用例在 Cubelet 的挂载
+  命名空间内临时覆盖该目录的 `.boot_id`，保留仍在运行的任务。
 - `SDK_E2E_RESTART_POLICY_WAIT`：每次等待重启状态变化的秒数，默认 `300`。
   用例随 `--run-e2e` 执行。模板需暴露 envd 49983，guest 里 root 可以写
   `/proc/sysrq-trigger`。

@@ -125,12 +125,17 @@ impl ShimExtService for ShimExt {
     ) -> ttrpc::Result<HotplugVirtioFsResponse> {
         infof!(
             self.log,
-            "hotplug virtiofs tag:{} dir:{} container:{} mount:{} ro:{}",
+            "hotplug virtiofs tag:{} dir:{} container:{} mount:{} ro:{} xattr:{} threads:{} cache:{} wb:{} no_rdp:{}",
             req.tag,
             req.shared_dir,
             req.container_id,
             req.mount_path,
-            req.read_only
+            req.read_only,
+            req.xattr,
+            req.thread_pool_size,
+            req.cache,
+            req.writeback,
+            req.no_readdirplus
         );
         let _lifecycle = self.lifecycle_lock.lock().await;
         match SandBox::hotplug_virtiofs(&self.sandbox, &req).await {

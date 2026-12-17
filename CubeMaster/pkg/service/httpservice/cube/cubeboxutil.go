@@ -37,12 +37,13 @@ import (
 )
 
 var (
-	resolveSnapshotReadyNodeScopeFn = templatecenter.ResolveSnapshotReadyNodeScope
-	resolveSnapshotReadyReplicaFn   = templatecenter.ResolveSnapshotReadyReplica
-	resolveTemplateReadyReplicaFn   = templatecenter.ResolveTemplateReadyReplica
-	getSnapshotRestoreSourceFn      = templatecenter.GetSnapshotRestoreSource
-	decideRestorePlacementFn        = restoreplace.Decide
-	ensureSnapshotReadyForNewUseFn  = templatecenter.EnsureSnapshotReadyForNewUse
+	resolveSnapshotReadyNodeScopeFn       = templatecenter.ResolveSnapshotReadyNodeScope
+	resolveSnapshotReadyReplicaFn         = templatecenter.ResolveSnapshotReadyReplica
+	resolveTemplateReadyReplicaFn         = templatecenter.ResolveTemplateReadyReplica
+	resolveSharedCommittedTemplateScopeFn = templatecenter.ResolveSharedCommittedTemplateScope
+	getSnapshotRestoreSourceFn            = templatecenter.GetSnapshotRestoreSource
+	decideRestorePlacementFn              = restoreplace.Decide
+	ensureSnapshotReadyForNewUseFn        = templatecenter.EnsureSnapshotReadyForNewUse
 )
 
 func getCubeboxReqTemplate() (*types.CreateCubeSandboxReq, error) {
@@ -1040,7 +1041,7 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 		kind = restoreplace.FilesystemColdBoot
 	}
 	return decideRestorePlacementFn(ctx, restoreplace.Input{
-		SourceMachineType:   nodemeta.NodeMachineType(src.OriginNodeID, src.OriginNodeIP),
+		SourceMachineType:   nodemeta.ResolveSourceMachineType(src.OriginNodeID, src.OriginNodeIP, src.OriginMachineType),
 		SnapshotID:          src.SnapshotID,
 		Backend:             src.Backend,
 		RemoteStatus:        src.RemoteStatus,
@@ -1172,6 +1173,13 @@ func bindAppSnapshotTemplateReplica(ctx context.Context, templateID string, reqI
 		reqInOut.Annotations = map[string]string{}
 	}
 	if shared {
+		compatibleScope, scoped, err := resolveSharedCommittedTemplateScopeFn(ctx, templateID, reqInOut.InstanceType, reqInOut.DistributionScope)
+		if err != nil {
+			return err
+		}
+		if scoped {
+			reqInOut.DistributionScope = compatibleScope
+		}
 		reqInOut.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal] = "true"
 	}
 	return nil

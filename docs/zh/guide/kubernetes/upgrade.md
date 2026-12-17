@@ -278,10 +278,12 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yam
 
 ### 下线计算节点
 
-1. 隔离节点并停止新沙箱调度：`cubeopscli node isolate <node>`，同步执行 `kubectl cordon <node>`。
-2. 排空该节点上的存量沙箱。如果启用了 JuiceFS 或 Cubestor，确认节点本地缓存中没有待上传数据。
+1. 隔离节点并停止调度：`cubeopscli node isolate <node>`、`kubectl cordon <node>`。
+2. 排空存量沙箱，可执行 `cubeopscli node rm --dry-run <node>` 确认无残留沙箱与未完成上传。
 3. 移除计算标签：`kubectl label nodes <node> cube.tencent.com/cube-node-`。
-4. 确认 Big Pod 消失（TKE 上同时确认 `VpcIPClaim` 已清理），再执行 `cubeopscli node rm <node>`。
+4. 等待 Big Pod 消失且 `cubeopscli node list` 中节点已移除（Operator 会自动完成隔离确认、上传等待、Pod 缩容、TKE `VpcIPClaim` 清理与 `node rm`）。
+
+> 应急跳过健康节点的排空检查时，可在目标 Kubernetes Node 上添加注解 `cube.tencent.com/force-retire=true`。
 
 ::: tip 将非 PVM 计算节点切换为 PVM
 不同模式的模板所用内核不同，不支持直接对运行中的非 PVM 计算节点就地开启 PVM。请先按上方步骤迁移沙箱并下线节点，重装系统后同时打上 `cube.tencent.com/cube-node=true` 与 `cube.tencent.com/allow-pvm-bootstrap=true` 重新加入集群，走 PVM bootstrap 初始化。

@@ -4,13 +4,20 @@ Roll back a running sandbox VM to a previously taken snapshot.
 
 ## Overview
 
-CubeShim marks the sandbox paused (a logical state transition, not a VMM-level pause),
-disconnects the guest agent, deletes the VM with `VmDelete`, then restores the
-caller-supplied snapshot. No temporary safety checkpoint is taken: if restore fails,
-teardown is terminal and the previous VM cannot be restored.
+CubeShim moves the sandbox into an internal `RollingBack` state, validates the request
+and target snapshot (read-only preflight), disconnects the guest agent, deletes the VM
+with `VmDelete`, restores the caller-supplied snapshot, and reconnects the agent.
+Host-side device bindings (`net`, `fs`, `pmem`, `vsock`, `ivshmem`, `disks`) are built
+from the shim's live configuration; request fields for `net`/`fs`/`vsock`/`pmem` are
+explicit overrides, while `disks` is required to supply the derived rootfs generation.
+
+No temporary safety checkpoint is taken. A preflight failure leaves the running VM
+untouched and returns the sandbox to `Normal`. Once the VM is deleted, a restore or
+reconnect failure destroys any restored VM and leaves the sandbox `Exited` (reported as
+`STOPPED`, never `Paused`).
 
 **Precondition:** the sandbox must be in `Normal` (running) state. The operation will
-fail if the sandbox is already paused, pausing, or has pending exec tasks.
+fail if the sandbox is already paused, pausing, rolling back, or has pending exec tasks.
 
 ## Trigger
 
@@ -40,6 +47,12 @@ caller  ──UpdateTaskRequest { id, annotations }──▶  CubeShim (ttrpc)
   // Supported schemes: file:// (e.g. "file:///data/snapshots/my-snap")
   "source_url": "file:///data/snapshots/my-snap",
 
+  // [Required] Replacement block devices. Every entry needs a non-empty id
+  // (e.g. "disk-0") and path; each id must exist in the snapshot config.json.
+  // Callers must pass the derived writable rootfs generation here; omitting
+  // disks is rejected instead of falling back to the live rootfs.
+  "disks": [ /* DiskConfig, see below */ ],
+
   // [Optional] Read memory range data from a separate existing memory blob
   // path instead of source_url. Other snapshot data (config, state JSON) is
   // still read from source_url. Bare /dev paths are preferred; file:// URLs
@@ -53,19 +66,16 @@ caller  ──UpdateTaskRequest { id, annotations }──▶  CubeShim (ttrpc)
   // [Optional] Enable dirty-log tracking after restore (default: false).
   "dirty_log": false,
 
-  // [Optional] Replace block devices after restore.
-  "disks": [ /* DiskConfig, see below */ ],
-
-  // [Optional] Replace network interfaces after restore.
+  // [Optional] Override the live network interfaces after restore.
   "net": [ /* NetConfig, see below */ ],
 
-  // [Optional] Replace virtio-fs mounts after restore.
+  // [Optional] Override the live virtio-fs mounts after restore.
   "fs": [ /* FsConfig, see below */ ],
 
-  // [Optional] Replace vsock device after restore.
+  // [Optional] Override the live vsock device after restore.
   "vsock": { /* VsockConfig, see below */ },
 
-  // [Optional] Replace persistent-memory devices after restore.
+  // [Optional] Override the live persistent-memory devices after restore.
   "pmem": [ /* PmemConfig, see below */ ]
 }
 ```
@@ -183,11 +193,17 @@ caller  ──UpdateTaskRequest { id, annotations }──▶  CubeShim (ttrpc)
 
 ## Examples
 
-### Minimal — restore from snapshot, no device replacement
+### Minimal — restore with a derived rootfs generation
 
 ```json
 {
-  "source_url": "file:///data/snapshots/my-snap"
+  "source_url": "file:///data/snapshots/my-snap",
+  "disks": [
+    {
+      "path": "/data/rootfs-gen1.img",
+      "id": "disk-0"
+    }
+  ]
 }
 ```
 
@@ -197,6 +213,12 @@ caller  ──UpdateTaskRequest { id, annotations }──▶  CubeShim (ttrpc)
 {
   "source_url": "file:///data/snapshots/my-snap",
   "memory_vol_url": "/dev/vdb",
+  "disks": [
+    {
+      "path": "/data/rootfs-gen1.img",
+      "id": "disk-0"
+    }
+  ],
   "prefault": true
 }
 ```
@@ -213,7 +235,7 @@ caller  ──UpdateTaskRequest { id, annotations }──▶  CubeShim (ttrpc)
     {
       "path": "/data/rootfs-new.qcow2",
       "readonly": false,
-      "id": "rootfs"
+      "id": "disk-0"
     }
   ],
   "net": [
@@ -261,4 +283,8 @@ cube-runtime snapshot \
 | `invalid cube.shimapi.update.rollback.restore_config: ...` | The annotation value is not valid JSON or missing required fields |
 | `sandbox not running, cannot rollback` | Sandbox is not in `Normal` state |
 | `sandbox pause forbidding, terminate exec tasks first` | There are active exec tasks blocking the pause |
-| `rollback snapshot failed: ...` | Shim log line for any error returned by `rollback_vm` (VM delete or restore); the caller-visible ttrpc error is `update sandbox failed:<e>` |
+| `rollback restore_config.disks is required and must be non-empty` | `disks` is missing or empty |
+| `rollback restore_config.disks entry requires non-empty id and path` | A disk entry has no id or path |
+| `rollback snapshot file is missing: ...` / `parse rollback snapshot config ...` | Preflight could not find or parse the snapshot metadata directory's `config.json`/`state.json`; VM is untouched |
+| `rollback disk id ... is not present in snapshot config` | A requested disk id does not exist in the snapshot's `config.json`; VM is untouched |
+| `rollback snapshot failed: ...` | Shim log line for any error returned by `rollback_vm`; the caller-visible ttrpc error is `update sandbox failed:<e>`. Preflight errors leave the VM running; failures after `VmDelete` leave the sandbox `Exited` |

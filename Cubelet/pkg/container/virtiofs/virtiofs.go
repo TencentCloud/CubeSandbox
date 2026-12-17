@@ -47,7 +47,12 @@ type VirtioBackendFsConfig struct {
 	Cache       int      `json:"cache"`
 	// RemapFilter makes restore-time allowed_dirs authoritative for serialized
 	// filter roots. It is enabled only when restoring guest mount state.
-	RemapFilter bool `json:"remap_filter,omitempty"`
+	RemapFilter    bool  `json:"remap_filter,omitempty"`
+	Xattr          *bool `json:"xattr,omitempty"`
+	KillprivV2     *bool `json:"killpriv_v2,omitempty"`
+	Writeback      bool  `json:"writeback,omitempty"`
+	NoReaddirplus  *bool `json:"no_readdirplus,omitempty"`
+	ThreadPoolSize int   `json:"thread_pool_size,omitempty"`
 }
 
 type ErofsImagePath struct {

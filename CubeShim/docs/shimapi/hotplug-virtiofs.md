@@ -54,6 +54,11 @@ Create; CubeMaster's attach API persists the mount automatically.
 | `container_id` | No | Target container. Empty selects the sandbox's only container. |
 | `mount_path` | Yes | Absolute path inside the container, below `/`. Created if missing. |
 | `read_only` | No | Mount read-only in the guest and in the container. |
+| `xattr` | No | Enable virtiofs extended attributes (also enables `killpriv_v2`). Defaults to `false`. |
+| `thread_pool_size` | No | Worker threads for the virtiofs request queue (`0` = serial). |
+| `cache` | No | Cache policy: `""` or `"auto"` (default), `"always"`, `"none"`. |
+| `writeback` | No | Enable writeback caching (ignored when `read_only` or `cache` is `none`). |
+| `no_readdirplus` | No | Disable FUSE `READDIRPLUS`. Defaults to `false`. |
 
 ## Errors
 
