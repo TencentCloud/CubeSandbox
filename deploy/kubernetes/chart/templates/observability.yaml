@@ -637,7 +637,7 @@ data:
         - service.name
         - service.instance.id
     scrape_configs: []
-    {{- if $alertsEnabled }}
+{{- if or $alertsEnabled (gt (len $extraAlertRules) 0) }}
     rule_files:
       - /etc/prometheus/*-alerts.yml
     {{- end }}
@@ -657,11 +657,11 @@ data:
 {{- if $alertsEnabled }}
   cubesandbox-alerts.yml: |
 {{ .Files.Get "files/cube-observability/prometheus/alerts.yml" | indent 4 }}
-  {{- if gt (len $extraAlertRules) 0 }}
+{{- end }}
+{{- if gt (len $extraAlertRules) 0 }}
   extra-alerts.yml: |
     groups:
       {{- toYaml $extraAlertRules | nindent 6 }}
-  {{- end }}
 {{- end }}
 ---
 apiVersion: apps/v1
@@ -684,6 +684,8 @@ spec:
       labels:
         {{- include "cube.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: prometheus
+      annotations:
+        checksum/prometheus-config: {{ printf "%s\n%s\n%s" (toJson $alerts) (toJson $obs.backend.prometheus) (.Files.Get "files/cube-observability/prometheus/alerts.yml") | sha256sum | quote }}
     spec:
       securityContext:
         fsGroup: 65534
@@ -1250,11 +1252,15 @@ spec:
       targetPort: {{ $grafPort }}
 {{- end }}
 {{- if $promRuleEnabled }}
+{{- $allAlertGroups := list }}
+{{- if $alertsEnabled }}
 {{- $baseAlertDoc := .Files.Get "files/cube-observability/prometheus/alerts.yml" | fromYaml }}
-{{- $allAlertGroups := $baseAlertDoc.groups | default (list) }}
+{{- $allAlertGroups = $baseAlertDoc.groups | default (list) }}
+{{- end }}
 {{- range $extraAlertRules }}
 {{- $allAlertGroups = append $allAlertGroups . }}
 {{- end }}
+{{- if gt (len $allAlertGroups) 0 }}
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -1269,5 +1275,6 @@ metadata:
 spec:
   groups:
     {{- toYaml $allAlertGroups | nindent 4 }}
+{{- end }}
 {{- end }}
 {{- end }}

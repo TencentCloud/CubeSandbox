@@ -510,7 +510,7 @@ cubesandbox_sandbox_id:"<sandbox-id>"
 
 #### 建议监控告警表达式（PromQL）
 
-安装器默认不部署 Alertmanager 或告警规则。以下 PromQL 可作为告警起点（CPU、节流、内存占比和采样不可用建议加 `for: 5m`；内存限制失败建议立即触发；占比类表达式仅适用于配置了有限配额的沙箱）：
+安装器默认不部署 Alertmanager。内置 Prometheus 默认加载 12 条集群/组件基础告警规则（`CubeObservability/prometheus/alerts.yml`）；以下 PromQL 可作为补充的单沙箱粒度告警起点（CPU、节流、内存占比和采样不可用建议加 `for: 5m`；内存限制失败建议立即触发；占比类表达式仅适用于配置了有限配额的沙箱）：
 
 ```promql
 # 沙箱 CPU 使用率超过 80%

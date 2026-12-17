@@ -511,7 +511,7 @@ cubesandbox_sandbox_id:"<sandbox-id>"
 
 #### Suggested Alert Expressions (PromQL)
 
-The installer does not deploy Alertmanager or alerting rules. Use these PromQL expressions as starting points (use `for: 5m` for CPU, throttling, memory ratio, and missing-sample checks; alert immediately on memory-limit failures; ratio queries apply only to sandboxes with finite limits):
+The installer does not deploy Alertmanager. Bundled Prometheus loads the 12 built-in cluster/component alerting rules (`CubeObservability/prometheus/alerts.yml`) by default; use the PromQL expressions below as additional per-sandbox starting points (use `for: 5m` for CPU, throttling, memory ratio, and missing-sample checks; alert immediately on memory-limit failures; ratio queries apply only to sandboxes with finite limits):
 
 ```promql
 # Sandbox CPU usage above 80% of a finite limit

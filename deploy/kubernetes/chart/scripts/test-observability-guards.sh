@@ -362,4 +362,18 @@ render \
 grep -Fq 'kind: PrometheusRule' "$TMP_DIR/prom-rule.yaml"
 grep -Fq 'release: kube-prometheus-stack' "$TMP_DIR/prom-rule.yaml"
 grep -Fq 'CubeComponentDown' "$TMP_DIR/prom-rule.yaml"
-echo "OK Prometheus alert rules, Alertmanager URL, and PrometheusRule CRD verified"
+prom_hash_default="$(grep 'checksum/prometheus-config:' "$TMP_DIR/default.yaml" | awk '{print $2}')"
+prom_hash_am="$(grep 'checksum/prometheus-config:' "$TMP_DIR/alerts-am.yaml" | awk '{print $2}')"
+if [ -z "$prom_hash_default" ] || [ "$prom_hash_default" = "$prom_hash_am" ]; then
+  echo "Prometheus Deployment checksum/prometheus-config must change when alertmanagerUrl changes" >&2
+  exit 1
+fi
+render \
+  --set observability.alerts.enabled=false \
+  --set observability.alerts.prometheusRule.enabled=true \
+  > "$TMP_DIR/prom-rule-off.yaml"
+if grep -Fq 'kind: PrometheusRule' "$TMP_DIR/prom-rule-off.yaml"; then
+  echo "PrometheusRule must not render empty groups when alerts.enabled=false and extraRules is empty" >&2
+  exit 1
+fi
+echo "OK Prometheus alert rules, Alertmanager URL, checksum reload, and PrometheusRule CRD verified"
