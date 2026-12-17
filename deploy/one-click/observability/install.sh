@@ -576,10 +576,15 @@ check_status() {
   fi
 
   if bundled_tempo; then
-    if curl -fsS --max-time 2 "http://127.0.0.1:3200/ready" >/dev/null 2>&1; then
-      echo " [OK]   Tempo Server             (127.0.0.1:3200/ready)"
+    local tempo_unit="${CUBE_SYSTEMD_UNIT_DIR:-/etc/systemd/system}/cube-sandbox-tempo.service"
+    if [[ -f "${tempo_unit}" ]]; then
+      if curl -fsS --max-time 2 "http://127.0.0.1:3200/ready" >/dev/null 2>&1; then
+        echo " [OK]   Tempo Server             (127.0.0.1:3200/ready)"
+      else
+        echo " [DOWN] Tempo Server             (127.0.0.1:3200/ready)"
+      fi
     else
-      echo " [DOWN] Tempo Server             (127.0.0.1:3200/ready)"
+      echo " [SKIP] Tempo Server             (not installed on this host)"
     fi
   fi
 

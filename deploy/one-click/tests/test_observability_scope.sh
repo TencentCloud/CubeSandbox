@@ -589,4 +589,18 @@ if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   bash "${OBS_INSTALLER}" auto >/dev/null 2>&1; then
   fail "control node with external metrics backend and bundled Tempo address must fail"
 fi
+
+# Status on a compute node (no local Tempo unit) must skip Tempo rather than reporting [DOWN].
+status_compute="$(env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=compute \
+  ONE_CLICK_CONTROL_PLANE_IP=10.0.0.10 \
+  CUBE_SYSTEMD_UNIT_DIR="${TMP_DIR}/no-units" \
+  CUBE_TRACES_ENABLED=1 \
+  bash "${OBS_INSTALLER}" status 2>/dev/null || true)"
+grep -Fq '[SKIP] Tempo Server' <<< "${status_compute}" || \
+  fail "compute-node status without local Tempo unit must skip Tempo (got: ${status_compute})"
+if grep -Fq '[DOWN] Tempo Server' <<< "${status_compute}"; then
+  fail "compute-node status must not report Tempo DOWN when Tempo is not installed locally"
+fi
 echo "OK traces are opt-in, bundle Tempo, and provision the traces dashboard"

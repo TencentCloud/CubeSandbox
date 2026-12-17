@@ -390,6 +390,34 @@ if render --set observability.traces.enabled=false --set observability.traces.gu
   exit 1
 fi
 grep -Fq 'requires observability.traces.enabled=true' "$TMP_DIR/traces-bad-guest.err"
+cp -a "$CHART_DIR" "$TMP_DIR/notes-chart"
+{ printf 'notes: |\n'; sed 's/^/  /' "$TMP_DIR/notes-chart/templates/NOTES.txt"; } \
+  > "$TMP_DIR/notes-chart/templates/notes-render.yaml"
+render_notes() {
+  helm template obs "$TMP_DIR/notes-chart" -n cube-system \
+    --set-string mysql.password=render-only --set-string mysql.rootPassword=render-only --set-string redis.password=render-only \
+    --show-only templates/notes-render.yaml "$@"
+}
+render_notes --set observability.enabled=false --set observability.traces.enabled=true \
+  > "$TMP_DIR/traces-parent-off-notes.txt"
+grep -Fq 'WARNING (observability.traces.* ignored while observability.enabled=false):' "$TMP_DIR/traces-parent-off-notes.txt"
+helm template obs "$CHART_DIR" -n cube-system \
+  --set-string mysql.password=render-only --set-string mysql.rootPassword=render-only --set-string redis.password=render-only \
+  --set observability.enabled=false --set observability.traces.enabled=true \
+  > "$TMP_DIR/traces-parent-off.yaml"
+if grep -Fq 'name: obs-cube-tempo' "$TMP_DIR/traces-parent-off.yaml" || grep -Fq 'OTEL_EXPORTER_OTLP_ENDPOINT' "$TMP_DIR/traces-parent-off.yaml"; then
+  echo "observability.enabled=false must keep tracing disabled even when traces.enabled=true" >&2
+  exit 1
+fi
+render_notes --set observability.enabled=false --set observability.traces.guest.enabled=true \
+  > "$TMP_DIR/traces-guest-parent-off-notes.txt"
+grep -Fq 'WARNING (observability.traces.* ignored while observability.enabled=false):' "$TMP_DIR/traces-guest-parent-off-notes.txt"
+render_notes --set observability.enabled=false \
+  > "$TMP_DIR/traces-off-notes.txt"
+if grep -Fq 'WARNING (observability.traces.* ignored' "$TMP_DIR/traces-off-notes.txt"; then
+  echo "default observability.enabled=false must not emit the traces-ignored warning" >&2
+  exit 1
+fi
 render --set observability.traces.enabled=true --set observability.backend.enabled=false \
   --set observability.metrics.otlpEndpoint=http://prom.example/api/v1/otlp \
   --set observability.logs.otlpEndpoint=http://loki.example/otlp \
