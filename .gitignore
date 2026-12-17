@@ -132,3 +132,7 @@ runtime-values.yaml
 /.tmp-ghcr/
 /.tmp-otel-024f2acfe949/
 /.tmp-otel-20261105-7eb4ae6f/
+
+# Local Terraform state/secrets left behind by the removed Tencent Cloud
+# deployer (deploy/one-click/terraform/): never commit these artifacts.
+deploy/one-click/terraform/

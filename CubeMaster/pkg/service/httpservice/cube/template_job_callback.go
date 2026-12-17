@@ -68,8 +68,8 @@ var callbackTokenWarnOnce sync.Once
 // set. When it is not, the endpoint fails CLOSED: this handler trusts the
 // BUILT payload wholesale (artifact_url / ext4_path / image config become
 // the rootfs every node boots from), so an anonymous caller could point
-// Cubelet at an attacker-controlled rootfs. The chart, one-click installer
-// and Terraform all generate the token on both sides, so an unset token is
+// Cubelet at an attacker-controlled rootfs. The chart and one-click installer
+// generate the token on both sides, so an unset token is
 // a misconfiguration, not a supported mode. The only accepted exception is
 // an explicit opt-in via constants.TemplateCallbackInsecureNoTokenEnv,
 // intended for single-binary local development.

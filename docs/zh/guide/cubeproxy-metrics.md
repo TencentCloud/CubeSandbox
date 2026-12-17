@@ -26,7 +26,6 @@ CUBE_PROXY_METRICS_ENABLE=1
 
 - **one-click（docker compose）**：默认开启（`CUBE_PROXY_METRICS_ENABLE=1`，监听 `127.0.0.1:18082`），可在 `.env` 中设为 `0` 关闭或调整 `CUBE_PROXY_METRICS_LISTEN`。
 - **Helm chart**：默认开启（`cubeProxy.metrics.enabled=true`，监听 `0.0.0.0:18082` 以便 `component-otelcol` 通过 Pod IP 抓取），可设为 `false` 关闭，并建议配合 NetworkPolicy / 安全组限制 `:18082` 访问。
-- **Terraform（TKE）**：默认关闭（`cube_proxy_metrics_enabled = false`），如需开启请在 tfvars 中设置 `cube_proxy_metrics_enabled = true`（可选 `cube_proxy_metrics_listen`）。
 
 ## 指标监听器
 
