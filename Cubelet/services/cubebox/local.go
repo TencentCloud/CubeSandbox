@@ -448,11 +448,7 @@ func (l *local) Init(ctx context.Context, opts *workflow.InitInfo) error {
 	time.Sleep(time.Second)
 
 	for _, d := range []string{l.config.RootPath, l.config.CubeHostSharedDir, l.config.NetfilePath} {
-		remove := os.RemoveAll
-		if d == l.config.RootPath {
-			remove = removeCubeboxRootKeepingRollback
-		}
-		if err := remove(d); err != nil {
+		if err := os.RemoveAll(d); err != nil {
 			return fmt.Errorf("%v  RemoveAll failed:%v", d, err.Error())
 		}
 	}
@@ -784,27 +780,4 @@ func (l *local) IsCubeboxExists(ctx context.Context, sandBoxID string) (bool, er
 		return false, err
 	}
 	return true, nil
-}
-
-// InitHost resets runtime files, but the coordinator and its durable cleanup
-// ownership outlive that reset. Never remove their journal directory. A pending
-// same-node task may restore its journaled PAUSED row once safe cleanup finishes;
-// this does not recreate a running VM or restore unrelated sandboxes.
-func removeCubeboxRootKeepingRollback(root string) error {
-	entries, err := os.ReadDir(root)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if entry.Name() == "resume-rollbacks" {
-			continue
-		}
-		if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
-			return err
-		}
-	}
-	return nil
 }

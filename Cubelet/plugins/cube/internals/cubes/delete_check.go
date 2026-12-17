@@ -102,7 +102,12 @@ func (t *templateDeleteHook) Name() string {
 }
 
 func (t *templateDeleteHook) PreDelete(ctx context.Context, opt *cdp.DeleteOption, opts ...interface{}) error {
-	cbs, err := t.l.cubeboxStore.GetCubeboxByTemplateID(opt.ID)
+	store, unlock, err := t.l.lockStore()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	cbs, err := store.GetCubeboxByTemplateID(opt.ID)
 	if err != nil {
 		return fmt.Errorf("failed to get cubebox by template id %s: %w", opt.ID, err)
 	}
@@ -131,7 +136,12 @@ func (b *baseBlockDeleteHook) PostDelete(ctx context.Context, opt *cdp.DeleteOpt
 }
 
 func (b *baseBlockDeleteHook) PreDelete(ctx context.Context, opt *cdp.DeleteOption, opts ...interface{}) error {
-	cbs, err := b.l.cubeboxStore.GetCubeboxByBaseBlockID(opt.ID)
+	store, unlock, err := b.l.lockStore()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	cbs, err := store.GetCubeboxByBaseBlockID(opt.ID)
 	if err != nil {
 		return fmt.Errorf("failed to get cubebox by base block id %s: %w", opt.ID, err)
 	}
@@ -157,7 +167,12 @@ func (i *cubeboxImageDeleteHook) PostDelete(ctx context.Context, opt *cdp.Delete
 }
 
 func (i *cubeboxImageDeleteHook) PreDelete(ctx context.Context, opt *cdp.DeleteOption, opts ...interface{}) error {
-	cbs, err := i.l.cubeboxStore.GetCubeboxByImageID(opt.ID)
+	store, unlock, err := i.l.lockStore()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	cbs, err := store.GetCubeboxByImageID(opt.ID)
 	if err != nil {
 		return fmt.Errorf("failed to get cubebox by image id %s: %w", opt.ID, err)
 	}

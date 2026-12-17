@@ -8,11 +8,10 @@ package rollback
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"maps"
 	"slices"
 	"sync"
@@ -44,46 +43,44 @@ type Evidence struct {
 	SpawnIntent *time.Time `json:"spawn_intent,omitempty"`
 }
 
+// Record is the persisted resume intent. Its presence means allocation may
+// have started; deleting it is the completion commit.
 type Record struct {
 	Version   int    `json:"version"`
 	ID        string `json:"sandbox_id"`
 	Namespace string `json:"namespace"`
 	RequestID string `json:"request_id"`
-	Preparing bool   `json:"preparing"`
-	// AllocationStarted is persisted before the create workflow can replace a
-	// row or acquire resources. A crash before this marker must not run Destroy.
-	AllocationStarted bool `json:"allocation_started,omitempty"`
 	// Recovery is opaque caller metadata needed after the original row is gone.
 	Recovery json.RawMessage `json:"recovery,omitempty"`
-	// Completed is durable before journal removal, so a failed unlink/fsync
-	// cannot turn a successful resume into cleanup after a restart.
-	Completed bool      `json:"completed,omitempty"`
-	Failures  int       `json:"failures"`
-	NextRetry time.Time `json:"next_retry,omitempty"`
-	LastError string    `json:"last_error,omitempty"`
-	Evidence  Evidence  `json:"evidence"`
+	// Evidence is populated only on the failure cleanup path.
+	Evidence Evidence `json:"evidence"`
+
+	// Scheduling state is process-local; restart retries immediately.
+	Failures  int       `json:"-"`
+	NextRetry time.Time `json:"-"`
+	LastError string    `json:"-"`
 }
 
 type Options struct {
-	Context           context.Context
-	QuarantineCorrupt bool
-	Interval          time.Duration
-	Timeout           time.Duration
-	FastAttempts      int
-	SlowInterval      time.Duration
-	Execute           func(context.Context, *Task) error
-	OnPending         func(int)
-	OnFailure         func(Record, error)
-	OnDriverError     func(error)
+	Context      context.Context
+	Interval     time.Duration
+	Timeout      time.Duration
+	FastAttempts int
+	SlowInterval time.Duration
+	Execute      func(context.Context, *Task) error
+	OnPending    func(int)
+	OnFailure    func(Record, error)
 }
 
-type journalStore interface {
-	save(Record) error
-	remove(string) error
+// Store persists the minimal set of in-flight resume intents.
+type Store interface {
+	LoadAll() ([]Record, error)
+	Save(Record) error
+	Remove(id string) error
 }
 
-// PersistError is a journal write failure safe to return to a client.
-// Error is a stable sentence; Unwrap retains the host path for node logs.
+// PersistError is a store write failure safe to return to a client.
+// Error is a stable sentence; Unwrap retains the host cause for node logs.
 type PersistError struct{ Err error }
 
 func (e *PersistError) Error() string { return "failed to persist resume rollback state" }
@@ -97,24 +94,28 @@ func persistErr(err error) error {
 }
 
 type Coordinator struct {
-	blocked map[[sha256.Size]byte]struct{} // immutable quarantined filename hashes
-	// Journal I/O is serialized by ID shard, independently of the task index.
+	// Store I/O is serialized by ID shard, independently of the task index.
 	shards [256]sync.Mutex
 	mu     sync.Mutex
 	tasks  map[string]*Task
-	// Immutable snapshots keep hot-path gate checks independent of journal I/O.
+	// Immutable snapshots keep hot-path gate checks independent of store I/O.
 	index atomic.Value // map[string]*Task; published under mu
-	store journalStore
+	store Store
 	opts  Options
 }
 
 type Task struct {
-	preparing atomic.Bool // read-side phase; journal I/O must not block List
-	id        string      // immutable task identity, independent of record updates
-	mu        sync.Mutex
-	owner     *Coordinator
-	record    Record
-	// Keep scheduling and DELETE waiters independent of journal I/O under mu.
+	preparing  atomic.Bool // read-side phase; store I/O must not block List
+	id         string      // immutable task identity, independent of record updates
+	mu         sync.Mutex
+	owner      *Coordinator
+	record     Record
+	recoveryFn func() (json.RawMessage, error)
+	// allocated is true only after BeginAllocation persisted the intent (or the
+	// task was recovered from the store). It is never persisted as a field:
+	// a stored record already means allocation started.
+	allocated bool
+	// Keep scheduling and DELETE waiters independent of store I/O under mu.
 	attemptMu sync.Mutex
 	done      chan struct{}
 	err       error
@@ -126,7 +127,10 @@ type deferred struct{ error }
 func (e deferred) Unwrap() error { return e.error }
 func Defer(err error) error      { return deferred{err} }
 
-func New(dir string, opts Options) (*Coordinator, error) {
+func New(store Store, opts Options) (*Coordinator, error) {
+	if store == nil {
+		return nil, errors.New("rollback store is required")
+	}
 	if opts.Execute == nil {
 		return nil, errors.New("rollback executor is required")
 	}
@@ -145,61 +149,42 @@ func New(dir string, opts Options) (*Coordinator, error) {
 	if opts.SlowInterval <= 0 {
 		opts.SlowInterval = 10 * time.Minute
 	}
-	c := &Coordinator{tasks: make(map[string]*Task), blocked: make(map[[sha256.Size]byte]struct{}), opts: opts}
-	var quarantine func(string, error)
-	if opts.QuarantineCorrupt {
-		quarantine = func(name string, err error) {
-			if hash, valid := journalFilenameHash(name); valid {
-				raw, decErr := hex.DecodeString(hash)
-				if decErr == nil && len(raw) == sha256.Size {
-					var key [sha256.Size]byte
-					copy(key[:], raw)
-					c.blocked[key] = struct{}{}
-				}
-			}
-			if opts.OnDriverError != nil {
-				opts.OnDriverError(err)
-			}
-		}
-	}
-	j, records, err := openJournal(dir, quarantine)
+	c := &Coordinator{tasks: make(map[string]*Task), opts: opts, store: store}
+	records, err := store.LoadAll()
 	if err != nil {
 		return nil, err
 	}
-	c.store = j
 	for _, r := range records {
-		if c.Quarantined(r.ID) {
-			continue
+		if r.ID == "" {
+			return nil, errors.New("rollback store returned a record without an ID")
 		}
-		if r.Completed {
-			// Removal is housekeeping once completion is durable. Never replay
-			// resource cleanup, even if the filesystem still refuses removal.
-			if err := j.remove(r.ID); err != nil && opts.OnDriverError != nil {
-				opts.OnDriverError(fmt.Errorf("remove completed rollback journal %s: %w", r.ID, err))
-			}
-			continue
-		}
-		// A crash may have interrupted create before failover was scheduled.
-		r.Preparing = false
-		if err := j.save(r); err != nil {
-			return nil, err
-		}
-		c.tasks[r.ID] = &Task{id: r.ID, owner: c, record: r}
+		c.tasks[r.ID] = &Task{id: r.ID, owner: c, record: r, allocated: true}
 	}
 	c.publishTasks()
 	return c, nil
 }
 
 func (c *Coordinator) lockID(id string) func() {
-	hash := sha256.Sum256([]byte(id))
-	mu := &c.shards[hash[0]]
+	mu := &c.shards[byte(crc32.ChecksumIEEE([]byte(id)))]
 	mu.Lock()
 	return mu.Unlock
 }
 
-// Prepare commits the resume intent and any caller-owned recovery data before
-// resource allocation can remove the original metadata. Allocation has not started.
+// Prepare registers an in-memory intent before allocation. It writes nothing:
+// until BeginAllocation acquires the workflow limiter there is no side effect
+// to recover, and a crash during this window leaves the PAUSED row untouched.
 func (c *Coordinator) Prepare(id, namespace, requestID string, recovery json.RawMessage) (*Task, error) {
+	return c.prepare(id, namespace, requestID, slices.Clone(recovery), nil)
+}
+
+// PrepareLazy registers an intent whose recovery payload is serialized only
+// when BeginAllocation actually persists it. A limiter-rejected attempt never
+// pays for encoding the paused snapshot.
+func (c *Coordinator) PrepareLazy(id, namespace, requestID string, recovery func() (json.RawMessage, error)) (*Task, error) {
+	return c.prepare(id, namespace, requestID, nil, recovery)
+}
+
+func (c *Coordinator) prepare(id, namespace, requestID string, recovery json.RawMessage, recoveryFn func() (json.RawMessage, error)) (*Task, error) {
 	if id == "" {
 		return nil, errors.New("empty rollback sandbox ID")
 	}
@@ -208,11 +193,8 @@ func (c *Coordinator) Prepare(id, namespace, requestID string, recovery json.Raw
 	if c.Pending(id) {
 		return nil, fmt.Errorf("rollback for %s is pending", id)
 	}
-	r := Record{Version: 1, ID: id, Namespace: namespace, RequestID: requestID, Preparing: true, Recovery: slices.Clone(recovery)}
-	if err := c.store.save(r); err != nil {
-		return nil, persistErr(err)
-	}
-	t := &Task{id: r.ID, owner: c, record: r}
+	r := Record{Version: 1, ID: id, Namespace: namespace, RequestID: requestID, Recovery: recovery}
+	t := &Task{id: r.ID, owner: c, record: r, recoveryFn: recoveryFn}
 	t.preparing.Store(true)
 	c.mu.Lock()
 	c.tasks[id] = t
@@ -221,23 +203,13 @@ func (c *Coordinator) Prepare(id, namespace, requestID string, recovery json.Raw
 	return t, nil
 }
 
-func (c *Coordinator) Quarantined(id string) bool {
-	if len(c.blocked) == 0 {
-		return false
-	}
-	_, ok := c.blocked[sha256.Sum256([]byte(id))]
-	return ok
-}
+func (c *Coordinator) Pending(id string) bool { return c.Task(id) != nil }
 
-func (c *Coordinator) QuarantinedCount() int { return len(c.blocked) }
-
-func (c *Coordinator) Pending(id string) bool { return c.Quarantined(id) || c.Task(id) != nil }
-
-// Cleaning distinguishes rollback from a normal, in-progress resume without
-// waiting for journal I/O.
+// Cleaning distinguishes rollback from an in-progress resume without waiting
+// for store I/O.
 func (c *Coordinator) Cleaning(id string) bool {
 	t := c.Task(id)
-	return c.Quarantined(id) || (t != nil && !t.Preparing())
+	return t != nil && !t.Preparing()
 }
 
 func (c *Coordinator) Task(id string) *Task {
@@ -249,7 +221,7 @@ func (c *Coordinator) Task(id string) *Task {
 
 func (c *Coordinator) Current(t *Task) bool { return t != nil && c.Task(t.id) == t }
 
-// ID is immutable, so reading it never needs to copy the journal record.
+// ID is immutable, so reading it never needs to copy the record.
 func (t *Task) ID() string { return t.id }
 
 // Preparing reports whether the create still owns the task.
@@ -261,7 +233,7 @@ func (t *Task) RetryStatus() (preparing bool, failures int, next time.Time) {
 		return t.Preparing(), 0, time.Time{}
 	}
 	defer t.mu.Unlock()
-	return t.record.Preparing, t.record.Failures, t.record.NextRetry
+	return t.Preparing(), t.record.Failures, t.record.NextRetry
 }
 
 func (t *Task) Snapshot() Record {
@@ -302,10 +274,15 @@ func (t *Task) Remember(e Evidence) (Evidence, error) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !t.allocated {
+		return Evidence{}, fmt.Errorf("rollback task for %s has not entered allocation", t.id)
+	}
 	e.Identities = mergeIdentities(e.Identities, t.record.Evidence.Identities)
 	t.record.Evidence = cloneEvidence(e)
-	err := t.owner.store.save(t.record)
-	return cloneEvidence(t.record.Evidence), err
+	if err := t.owner.store.Save(t.record); err != nil {
+		return cloneEvidence(t.record.Evidence), persistErr(err)
+	}
+	return cloneEvidence(t.record.Evidence), nil
 }
 
 // mergeIdentities unions by (PID, StartTime). Reapable is sticky: a trusted
@@ -340,8 +317,8 @@ func mergeIdentities(next, prev []Identity) []Identity {
 	return out
 }
 
-// BeginAllocation must commit before the create workflow can replace a row
-// or acquire resources. An interrupted, untouched intent needs no teardown.
+// BeginAllocation is the single hot-path write. It commits before the create
+// workflow can replace a row or acquire resources.
 func (t *Task) BeginAllocation() error {
 	unlock := t.owner.lockID(t.id)
 	defer unlock()
@@ -350,20 +327,29 @@ func (t *Task) BeginAllocation() error {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.record.Preparing {
+	if !t.Preparing() {
 		return fmt.Errorf("rollback task for %s has already entered cleanup", t.id)
 	}
-	r := t.record
-	r.AllocationStarted = true
-	if err := t.owner.store.save(r); err != nil {
+	if t.allocated {
+		return nil
+	}
+	if t.recoveryFn != nil {
+		recovery, err := t.recoveryFn()
+		if err != nil {
+			return persistErr(err)
+		}
+		t.record.Recovery = recovery
+		t.recoveryFn = nil
+	}
+	if err := t.owner.store.Save(t.record); err != nil {
 		return persistErr(err)
 	}
-	t.record = r
+	t.allocated = true
 	return nil
 }
 
-// Activate transfers a prepared create to cleanup. Even a failed write keeps
-// the in-memory gate; the earlier durable create intent covers restart recovery.
+// Activate transfers a prepared create to cleanup using only memory state:
+// a persisted intent already records that cleanup is required after restart.
 func (c *Coordinator) Activate(id string) error {
 	unlock := c.lockID(id)
 	t := c.Task(id)
@@ -371,83 +357,57 @@ func (c *Coordinator) Activate(id string) error {
 		unlock()
 		return fmt.Errorf("no prepared rollback for %s", id)
 	}
-	t.mu.Lock()
-	t.record.Preparing = false
 	t.preparing.Store(false)
-	err := c.store.save(t.record)
-	t.mu.Unlock()
 	unlock()
 	c.mu.Lock()
 	c.publishTasks()
 	c.mu.Unlock()
 	c.start(t, false)
-	return err
+	return nil
 }
 
 // AllocationStarted reports whether the create workflow was entered.
 func (t *Task) AllocationStarted() bool {
+	if t == nil {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.record.AllocationStarted
+	return t.allocated
 }
 
-// Complete publishes the synced completion record before removing the journal.
-// A failure before rename leaves the intent pending. After rename, directory
-// sync/removal failures are reported without reactivating resource cleanup.
-// The caller must hold the sandbox lifecycle lock for successful create.
+// Complete retires a successful or untouched create by deleting its intent.
+// The caller must hold the sandbox lifecycle lock.
 func (c *Coordinator) Complete(t *Task) error {
+	if t == nil {
+		return nil
+	}
 	unlock := c.lockID(t.id)
-	var housekeepingErr error
-	defer func() {
-		unlock()
-		if housekeepingErr != nil && c.opts.OnDriverError != nil {
-			c.opts.OnDriverError(housekeepingErr)
-		}
-	}()
-	id := t.id
+	defer unlock()
 	if !c.Current(t) {
 		return nil
 	}
-	t.mu.Lock()
-	completed := t.record
-	completed.Completed = true
-	completed.Preparing = false
-	if err := c.store.save(completed); err != nil {
-		var published *publishedRecordError
-		if !errors.As(err, &published) {
-			t.mu.Unlock()
+	if t.AllocationStarted() {
+		if err := c.store.Remove(t.id); err != nil {
 			return persistErr(err)
-		}
-		housekeepingErr = fmt.Errorf("sync published completion for %s: %w", id, err)
-	}
-	t.record = completed
-	t.mu.Unlock()
-	// Retain the completion file if its directory sync failed, rather than
-	// unlinking the only on-disk proof of success. Recovery can remove it later.
-	if housekeepingErr == nil {
-		if err := c.store.remove(id); err != nil {
-			housekeepingErr = fmt.Errorf("remove completed rollback journal %s: %w", id, err)
 		}
 	}
 	c.mu.Lock()
-	delete(c.tasks, id)
+	delete(c.tasks, t.id)
 	c.publishTasks()
 	c.mu.Unlock()
 	return nil
 }
 
-// Join lets DELETE wait for active cleanup or immediately retry a quarantined
+// Join lets DELETE wait for active cleanup or immediately retry a pending
 // task. Caller cancellation stops waiting, not the shared cleanup operation.
 func (c *Coordinator) Join(ctx context.Context, id string) error {
-	if c.Quarantined(id) {
-		return fmt.Errorf("rollback journal for %s is quarantined; operator recovery required", id)
-	}
 	t := c.Task(id)
 	if t == nil {
 		return nil
 	}
-	// Preparing is published independently of journal I/O. DELETE must not
-	// wait on a live create's journal write just to decline taking it over.
+	// Preparing is published independently of store I/O. DELETE must not wait
+	// on a live create's store write just to decline taking it over.
 	done := c.start(t, true)
 	if done == nil {
 		return Defer(fmt.Errorf("resume for %s is still preparing", id))
@@ -513,7 +473,7 @@ func (c *Coordinator) execute(t *Task, done chan struct{}) {
 		}
 		if err != nil && !IsDeferred(err) {
 			// Pin ownership across failure bookkeeping just as Remember does:
-			// a retired attempt must not recreate or overwrite a newer journal.
+			// a retired attempt must not recreate or overwrite a newer task.
 			unlock := c.lockID(t.id)
 			current := c.Current(t)
 			if current {
@@ -526,7 +486,6 @@ func (c *Coordinator) execute(t *Task, done chan struct{}) {
 				if t.record.Failures >= c.opts.FastAttempts {
 					t.record.NextRetry = time.Now().Add(c.opts.SlowInterval)
 				}
-				err = errors.Join(err, c.store.save(t.record))
 				t.mu.Unlock()
 			}
 			unlock()

@@ -464,8 +464,9 @@ func TestDurableRollbackPreservesPausedAdmissionIncludingRestart(t *testing.T) {
 			dir := t.TempDir()
 			coordinator := testRollbackCoordinator(t, s, dir)
 			if restart {
-				_, err := s.prepareResumeRollback(t.Context(), paused.ID, "interrupted")
+				task, err := s.prepareResumeRollback(t.Context(), paused.ID, "interrupted", nil)
 				require.NoError(t, err)
+				require.NoError(t, task.BeginAllocation())
 				// No Activate and no in-memory create context survive this crash.
 				coordinator = testRollbackCoordinator(t, s, dir)
 			} else {
@@ -475,6 +476,7 @@ func TestDurableRollbackPreservesPausedAdmissionIncludingRestart(t *testing.T) {
 			}
 			require.NoError(t, coordinator.Join(t.Context(), paused.ID))
 			require.False(t, coordinator.Pending(paused.ID))
+			require.NotZero(t, flow.destroyCalls, "rollback cleanup must execute before the intent retires")
 			row, err := store.Get(t.Context(), paused.ID)
 			require.NoError(t, err)
 			require.Equal(t, cubeboxpb.ContainerState_CONTAINER_PAUSED, row.GetStatus().Get().State())

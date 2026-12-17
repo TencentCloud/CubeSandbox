@@ -6,7 +6,6 @@ package workflow
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -19,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/rollback"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/semaphore"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	cubeboxpb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
@@ -218,15 +218,17 @@ func (f *allocationCheckingFlow) Create(_ context.Context, opts *CreateContext) 
 
 func TestCreatePersistsAllocationBeforeAnyWorkflowStep(t *testing.T) {
 	for _, broken := range []bool{false, true} {
-		t.Run(map[bool]string{false: "persisted", true: "journal failure"}[broken], func(t *testing.T) {
-			dir := filepath.Join(t.TempDir(), "journal")
-			c, err := rollback.New(dir, rollback.Options{Execute: func(context.Context, *rollback.Task) error { return nil }})
+		t.Run(map[bool]string{false: "persisted", true: "store failure"}[broken], func(t *testing.T) {
+			db, err := utils.NewCubeStore(filepath.Join(t.TempDir(), "meta.db"), nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			store := rollback.NewBoltStore(db)
+			c, err := rollback.New(store, rollback.Options{Execute: func(context.Context, *rollback.Task) error { return nil }})
 			require.NoError(t, err)
 			task, err := c.Prepare("sandbox", "default", "request", nil)
 			require.NoError(t, err)
 			if broken {
-				require.NoError(t, os.RemoveAll(dir))
-				require.NoError(t, os.WriteFile(dir, nil, 0600))
+				require.NoError(t, db.Close())
 			}
 			flow := &allocationCheckingFlow{stubFlow: stubFlow{id: "first allocation"}}
 			e := newScopeEngine(flow_create)
@@ -240,7 +242,7 @@ func TestCreatePersistsAllocationBeforeAnyWorkflowStep(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, 1, flow.calls)
 				var calls int
-				recovered, err := rollback.New(dir, rollback.Options{Execute: func(context.Context, *rollback.Task) error { calls++; return nil }})
+				recovered, err := rollback.New(store, rollback.Options{Execute: func(context.Context, *rollback.Task) error { calls++; return nil }})
 				require.NoError(t, err)
 				require.NoError(t, recovered.Join(t.Context(), "sandbox"))
 				require.Equal(t, 1, calls)
