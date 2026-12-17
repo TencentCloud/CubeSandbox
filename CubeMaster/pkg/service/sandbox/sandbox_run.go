@@ -676,11 +676,11 @@ func (c *createSandboxContext) dealSuccResult() {
 			c.redisCost = time.Since(redisStart)
 			return redisErr
 		})
-		g.Go(func() error {
+		g.Go(func() (err error) {
 			specStart := time.Now()
 			_, endSpec := telemetry.Stage(c.ctx, telemetry.SpanCreateSpec)
-			err := c.persistSandboxSpec()
-			endSpec(err)
+			defer func() { endSpec(err) }()
+			err = c.persistSandboxSpec()
 			c.specCost = time.Since(specStart)
 			return err
 		})

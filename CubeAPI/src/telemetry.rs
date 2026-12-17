@@ -603,6 +603,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_sampler_decisions_follow_parent_and_fallback_rules() {
+        use opentelemetry::trace::{
+            SamplingDecision, SpanContext, SpanId, SpanKind, TraceFlags, TraceId, TraceState,
+        };
+        use opentelemetry_sdk::trace::ShouldSample;
+
+        let trace_id = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+        let parent_span_id = SpanId::from_hex("00f067aa0ba902b7").unwrap();
+        let sampled_parent = Context::new().with_remote_span_context(SpanContext::new(
+            trace_id,
+            parent_span_id,
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::default(),
+        ));
+        let unsampled_parent = Context::new().with_remote_span_context(SpanContext::new(
+            trace_id,
+            parent_span_id,
+            TraceFlags::default(),
+            true,
+            TraceState::default(),
+        ));
+
+        let decide = |sampler: &Sampler, parent: Option<&Context>| {
+            sampler
+                .should_sample(
+                    parent,
+                    trace_id,
+                    "test.op",
+                    &SpanKind::Server,
+                    &[],
+                    &[],
+                )
+                .decision
+        };
+
+        let pb_zero = parse_sampler("parentbased_traceidratio", "0.0");
+        assert_eq!(decide(&pb_zero, None), SamplingDecision::Drop);
+        assert_eq!(
+            decide(&pb_zero, Some(&sampled_parent)),
+            SamplingDecision::RecordAndSample
+        );
+        assert_eq!(
+            decide(&pb_zero, Some(&unsampled_parent)),
+            SamplingDecision::Drop
+        );
+
+        let pb_invalid = parse_sampler("parentbased_traceidratio", "NaN");
+        assert_eq!(decide(&pb_invalid, None), SamplingDecision::RecordAndSample);
+        assert_eq!(
+            decide(&pb_invalid, Some(&unsampled_parent)),
+            SamplingDecision::Drop
+        );
+
+        let always_off = parse_sampler("always_off", "");
+        assert_eq!(
+            decide(&always_off, Some(&sampled_parent)),
+            SamplingDecision::Drop
+        );
+    }
+
     #[tokio::test]
     async fn log_event_inherits_active_trace_and_span_ids() {
         use crate::logging::{LogEvent, LogLevel};
