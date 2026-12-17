@@ -2707,7 +2707,7 @@ if [[ -z "${CUBE_LOGS_ENABLED:-}" ]]; then
         -n "${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}" ||
         -f /etc/systemd/system/cube-sandbox-loki.service ||
         -f /etc/systemd/system/cube-sandbox-elasticsearch.service ]] || \
-     grep -Eq 'otlp_http/logs|elasticsearch/logs' /etc/cube-sandbox/otelcol/config.yaml 2>/dev/null; then
+     grep -Eq 'otlp_http/logs|elasticsearch/logs' /etc/cube-sandbox/otelcol/otelcol.yaml /etc/cube-sandbox/otelcol.yaml 2>/dev/null; then
     CUBE_LOGS_ENABLED=1
     log "WARNING: CUBE_LOGS_ENABLED was unset on an existing log-enabled host; preserving CUBE_LOGS_ENABLED=1 (set CUBE_LOGS_ENABLED=0 to disable logs)"
   else
