@@ -187,6 +187,12 @@ require_install_config() {
     [[ -n "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]] || \
       die "CUBE_TRACES_ENABLED=1 requires CUBE_TRACES_OTLP_ENDPOINT (OTLP/gRPC, e.g. http://<tempo-ip>:4417)"
     require_http_url "CUBE_TRACES_OTLP_ENDPOINT" "${CUBE_TRACES_OTLP_ENDPOINT}"
+    if [[ -n "${CUBE_TRACES_AUTHORIZATION:-}" && -n "${CUBE_TRACES_TOKEN:-}" ]]; then
+      die "set only one of CUBE_TRACES_AUTHORIZATION and CUBE_TRACES_TOKEN"
+    fi
+    require_single_line "CUBE_TRACES_AUTHORIZATION" "${CUBE_TRACES_AUTHORIZATION:-}"
+    require_single_line "CUBE_TRACES_TOKEN" "${CUBE_TRACES_TOKEN:-}"
+    require_single_line "CUBE_TRACES_TENANT_ID" "${CUBE_TRACES_TENANT_ID:-}"
   fi
   [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" || -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" || -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]] || is_toggle_enabled "${CUBE_TRACES_ENABLED:-0}" || \
     die "set a metrics, logs, or traces exporter (CUBE_METRICS_OTLP_HTTP_ENDPOINT, CUBE_METRICS_REMOTE_WRITE_URL, CUBE_LOGS_ES_ENDPOINT, CUBE_LOGS_OTLP_HTTP_ENDPOINT, or CUBE_TRACES_ENABLED=1)"
@@ -265,6 +271,14 @@ logs_authorization() {
     printf '%s' "${CUBE_LOGS_AUTHORIZATION}"
   elif [[ -n "${CUBE_LOGS_TOKEN:-}" ]]; then
     printf 'Bearer %s' "${CUBE_LOGS_TOKEN}"
+  fi
+}
+
+traces_authorization() {
+  if [[ -n "${CUBE_TRACES_AUTHORIZATION:-}" ]]; then
+    printf '%s' "${CUBE_TRACES_AUTHORIZATION}"
+  elif [[ -n "${CUBE_TRACES_TOKEN:-}" ]]; then
+    printf 'Bearer %s' "${CUBE_TRACES_TOKEN}"
   fi
 }
 
@@ -695,6 +709,18 @@ EOF
     tls:
       insecure: true
 EOF
+      fi
+      local traces_auth traces_tenant
+      traces_auth="$(traces_authorization)"
+      traces_tenant="${CUBE_TRACES_TENANT_ID:-}"
+      if [[ -n "${traces_auth}" || -n "${traces_tenant}" ]]; then
+        printf '    headers:\n'
+        if [[ -n "${traces_auth}" ]]; then
+          printf '      Authorization: %s\n' "$(yaml_dquote "${traces_auth}")"
+        fi
+        if [[ -n "${traces_tenant}" ]]; then
+          printf '      X-Scope-OrgID: %s\n' "$(yaml_dquote "${traces_tenant}")"
+        fi
       fi
       cat <<EOF
     sending_queue:

@@ -131,6 +131,14 @@ logs_authorization() {
   fi
 }
 
+traces_authorization() {
+  if [[ -n "${CUBE_TRACES_AUTHORIZATION:-}" ]]; then
+    printf '%s' "${CUBE_TRACES_AUTHORIZATION}"
+  elif [[ -n "${CUBE_TRACES_TOKEN:-}" ]]; then
+    printf 'Bearer %s' "${CUBE_TRACES_TOKEN}"
+  fi
+}
+
 listen_address() {
   printf '%s' "${CUBE_GRAFANA_LISTEN_ADDRESS:-${CUBE_GRAFANA_LISTEN_ADDR:-0.0.0.0:3001}}"
 }
@@ -390,6 +398,15 @@ require_config() {
       die "set either generic logs authorization or Elasticsearch-specific credentials, not both"
     fi
   fi
+  if [[ -n "$(tempo_url)" ]]; then
+    require_http_url "Tempo datasource URL" "$(tempo_url)"
+    if [[ -n "${CUBE_TRACES_AUTHORIZATION:-}" && -n "${CUBE_TRACES_TOKEN:-}" ]]; then
+      die "set only one of CUBE_TRACES_AUTHORIZATION and CUBE_TRACES_TOKEN"
+    fi
+    require_single_line "CUBE_TRACES_AUTHORIZATION" "${CUBE_TRACES_AUTHORIZATION:-}"
+    require_single_line "CUBE_TRACES_TOKEN" "${CUBE_TRACES_TOKEN:-}"
+    require_single_line "CUBE_TRACES_TENANT_ID" "${CUBE_TRACES_TENANT_ID:-}"
+  fi
   local dashboard
   for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network cubesandbox-traces; do
     [[ -f "${DASHBOARD_DIR}/${dashboard}.json" ]] || die "missing ${DASHBOARD_DIR}/${dashboard}.json"
@@ -557,8 +574,18 @@ EOF
     url: $(yaml_dquote "${loki_query_url}")
     editable: true
     jsonData:
-      derivedFields: []
 EOF
+    if [[ -n "$(tempo_url)" ]]; then
+      cat >> "${datasource_file}" <<'EOF'
+      derivedFields:
+        - datasourceUid: tempo
+          matcherRegex: 'trace_id["=:\s]+([0-9a-fA-F]{32})'
+          name: TraceID
+          url: "$${__value.raw}"
+EOF
+    else
+      printf '      derivedFields: []\n' >> "${datasource_file}"
+    fi
     append_http_header_names_yaml "${datasource_file}" "${logs_auth}" "${logs_tenant}"
     if [[ -n "${logs_auth}" || -n "${logs_tenant}" ]]; then
       printf '    secureJsonData:\n' >> "${datasource_file}"
@@ -602,6 +629,9 @@ EOF
   fi
   fi
   if [[ -n "$(tempo_url)" ]]; then
+    local traces_auth traces_tenant
+    traces_auth="$(traces_authorization)"
+    traces_tenant="${CUBE_TRACES_TENANT_ID:-}"
     cat >> "${datasource_file}" <<EOF
   - name: Tempo
     type: tempo
@@ -609,7 +639,41 @@ EOF
     access: proxy
     url: $(yaml_dquote "$(tempo_url)")
     editable: true
+    jsonData:
+      serviceMap:
+        datasourceUid: prometheus
+      nodeGraph:
+        enabled: true
+      tracesToMetrics:
+        datasourceUid: prometheus
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        tags:
+          - key: service.name
+            value: service_name
+        queries:
+          - name: Span rate (req/s)
+            query: 'sum(rate(traces_span_metrics_calls_total{\$\$__tags}[5m]))'
+          - name: Span error rate (err/s)
+            query: 'sum(rate(traces_span_metrics_calls_total{\$\$__tags,status_code="STATUS_CODE_ERROR"}[5m]))'
 EOF
+    if logs_enabled && [[ "${backend}" == "loki" ]]; then
+      cat >> "${datasource_file}" <<'EOF'
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        filterByTraceID: false
+        filterBySpanID: false
+        customQuery: true
+        query: '{cluster=~".+"} |= "$${__trace.id}"'
+EOF
+    fi
+    append_http_header_names_yaml "${datasource_file}" "${traces_auth}" "${traces_tenant}"
+    if [[ -n "${traces_auth}" || -n "${traces_tenant}" ]]; then
+      printf '    secureJsonData:\n' >> "${datasource_file}"
+      append_http_header_values_yaml "${datasource_file}" "${traces_auth}" "${traces_tenant}"
+    fi
   fi
   chmod 0600 "${datasource_file}"
 
@@ -805,12 +869,15 @@ EOF
 
   if logs_enabled; then
   if [[ "$(logs_backend)" == "loki" ]]; then
-    local loki_query_url
+    local loki_query_url loki_derived_fields='[]'
     loki_query_url="$(loki_url)"
+    if [[ -n "$(tempo_url)" ]]; then
+      loki_derived_fields='[{"datasourceUid":"tempo","matcherRegex":"trace_id[\"=:\\s]+([0-9a-fA-F]{32})","name":"TraceID","url":"${__value.raw}"}]'
+    fi
     cat > "${datasource_payload}" <<EOF
 {"name":"Loki","type":"loki","uid":"loki","access":"proxy",
  "url":"$(json_escape "${loki_query_url}")",
- "jsonData":{"derivedFields":[]$(json_http_header_names "${logs_auth}" "${logs_tenant}")},
+ "jsonData":{"derivedFields":${loki_derived_fields}$(json_http_header_names "${logs_auth}" "${logs_tenant}")},
  "secureJsonData":{$(json_http_header_values "${logs_auth}" "${logs_tenant}")}}
 EOF
     upsert_datasource_api "${target_url}" "loki" "${datasource_payload}" "${auth_args[@]}"
@@ -839,8 +906,17 @@ EOF
   fi
   fi
   if [[ -n "$(tempo_url)" ]]; then
+    local traces_auth traces_tenant tempo_logs_json=""
+    traces_auth="$(traces_authorization)"
+    traces_tenant="${CUBE_TRACES_TENANT_ID:-}"
+    if logs_enabled && [[ "$(logs_backend)" == "loki" ]]; then
+      tempo_logs_json=',"tracesToLogsV2":{"datasourceUid":"loki","spanStartTimeShift":"-5m","spanEndTimeShift":"5m","filterByTraceID":false,"filterBySpanID":false,"customQuery":true,"query":"{cluster=~\".+\"} |= \"${__trace.id}\""}'
+    fi
     cat > "${datasource_payload}" <<EOF
-{"name":"Tempo","type":"tempo","uid":"tempo","access":"proxy","url":"$(json_escape "$(tempo_url)")"}
+{"name":"Tempo","type":"tempo","uid":"tempo","access":"proxy",
+ "url":"$(json_escape "$(tempo_url)")",
+ "jsonData":{"serviceMap":{"datasourceUid":"prometheus"},"nodeGraph":{"enabled":true},"tracesToMetrics":{"datasourceUid":"prometheus","spanStartTimeShift":"-5m","spanEndTimeShift":"5m","tags":[{"key":"service.name","value":"service_name"}],"queries":[{"name":"Span rate (req/s)","query":"sum(rate(traces_span_metrics_calls_total{\$__tags}[5m]))"},{"name":"Span error rate (err/s)","query":"sum(rate(traces_span_metrics_calls_total{\$__tags,status_code=\"STATUS_CODE_ERROR\"}[5m]))"}]}${tempo_logs_json}$(json_http_header_names "${traces_auth}" "${traces_tenant}")},
+ "secureJsonData":{$(json_http_header_values "${traces_auth}" "${traces_tenant}")}}
 EOF
     upsert_datasource_api "${target_url}" "tempo" "${datasource_payload}" "${auth_args[@]}"
   fi

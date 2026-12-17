@@ -537,3 +537,95 @@ if grep -Fq 'kind: PrometheusRule' "$TMP_DIR/prom-rule-off.yaml"; then
   exit 1
 fi
 echo "OK Prometheus alert rules, Alertmanager URL, checksum reload, and PrometheusRule CRD verified"
+
+# External trace auth headers, sampleRatio, and Grafana datasource correlation.
+helm template obs "$CHART_DIR" -n cube-system \
+  --set-string mysql.password=render-only \
+  --set-string mysql.rootPassword=render-only \
+  --set-string redis.password=render-only \
+  --set observability.enabled=true \
+  --set observability.traces.enabled=true \
+  --set observability.traces.otlpEndpoint=https://apm.example.com:4317 \
+  --set observability.traces.auth.existingSecret=trace-auth \
+  --set observability.traces.auth.authorizationKey=token \
+  --set observability.traces.auth.tenantIdKey=tenant \
+  --set observability.traces.sampleRatio=0.1 \
+  --set 'controlPlane.api.env[0].name=OTEL_TRACES_SAMPLER' \
+  --set 'controlPlane.api.env[0].value=always_on' \
+  > "$TMP_DIR/traces-auth-sample.yaml"
+grep -Fq 'Authorization: "${env:CUBE_TRACES_AUTHORIZATION}"' "$TMP_DIR/traces-auth-sample.yaml"
+grep -Fq 'X-Scope-OrgID: "${env:CUBE_TRACES_TENANT_ID}"' "$TMP_DIR/traces-auth-sample.yaml"
+grep -Fq 'name: CUBE_TRACES_AUTHORIZATION' "$TMP_DIR/traces-auth-sample.yaml"
+grep -Fq 'name: CUBE_TRACES_TENANT_ID' "$TMP_DIR/traces-auth-sample.yaml"
+grep -Fq 'checksum/traces-auth-secret:' "$TMP_DIR/traces-auth-sample.yaml"
+grep -Fq 'name: OTEL_TRACES_SAMPLER' "$TMP_DIR/traces-auth-sample.yaml"
+grep -Fq 'value: "parentbased_traceidratio"' "$TMP_DIR/traces-auth-sample.yaml"
+grep -Fq 'value: "0.1"' "$TMP_DIR/traces-auth-sample.yaml"
+grep -Fq 'value: always_on' "$TMP_DIR/traces-auth-sample.yaml"
+if command -v otelcol-contrib >/dev/null 2>&1; then
+  for key in otelcol.yaml config-node-otelcol.yaml; do
+    awk -v key="  $key: |" '$0 == key {flag=1; next} flag && /^(  [^ ]|---)/ {flag=0} flag {sub(/^    /, ""); print}' \
+      "$TMP_DIR/traces-auth-sample.yaml" > "$TMP_DIR/traces-auth-otel.yaml"
+    [ -s "$TMP_DIR/traces-auth-otel.yaml" ] || { echo "could not locate rendered $key" >&2; exit 1; }
+    POD_IP=127.0.0.1 CUBE_HOST_IP=127.0.0.1 CUBE_NODE_NAME=n1 \
+      CUBE_TRACES_AUTHORIZATION="Bearer test" CUBE_TRACES_TENANT_ID="t1" \
+      otelcol-contrib validate --config="file:$TMP_DIR/traces-auth-otel.yaml" >/dev/null
+  done
+fi
+
+# sampleRatio=0 must not be treated as empty, and out-of-range values must fail.
+helm template obs "$CHART_DIR" -n cube-system \
+  --set-string mysql.password=render-only \
+  --set-string mysql.rootPassword=render-only \
+  --set-string redis.password=render-only \
+  --set observability.enabled=true \
+  --set observability.traces.enabled=true \
+  --set observability.traces.sampleRatio=0 \
+  > "$TMP_DIR/traces-sample-zero.yaml"
+grep -Fq 'value: "parentbased_traceidratio"' "$TMP_DIR/traces-sample-zero.yaml"
+grep -Fq 'value: "0"' "$TMP_DIR/traces-sample-zero.yaml"
+if grep -Fq 'CUBE_TRACES_AUTHORIZATION' "$TMP_DIR/traces-sample-zero.yaml"; then
+  echo "default unauthenticated traces must not inject CUBE_TRACES_AUTHORIZATION" >&2
+  exit 1
+fi
+for bad_ratio in 1.5 -0.1 abc; do
+  if render \
+    --set observability.traces.enabled=true \
+    --set "observability.traces.sampleRatio=${bad_ratio}" >/dev/null 2>&1; then
+    echo "invalid sampleRatio ${bad_ratio} must be rejected" >&2
+    exit 1
+  fi
+done
+
+# Grafana datasource correlation: Loki <-> Tempo and Tempo -> Prometheus.
+render \
+  --set observability.logs.enabled=true \
+  --set observability.traces.enabled=true \
+  > "$TMP_DIR/traces-logs-corr.yaml"
+grep -Fq 'datasourceUid: tempo' "$TMP_DIR/traces-logs-corr.yaml"
+grep -Fq 'url: "$${__value.raw}"' "$TMP_DIR/traces-logs-corr.yaml"
+grep -Fq 'tracesToLogsV2:' "$TMP_DIR/traces-logs-corr.yaml"
+grep -Fq 'query: '\''{cluster=~".+"} |= "$${__trace.id}"'\''' "$TMP_DIR/traces-logs-corr.yaml"
+grep -Fq 'tracesToMetrics:' "$TMP_DIR/traces-logs-corr.yaml"
+grep -Fq 'traces_span_metrics_calls_total{$$__tags}' "$TMP_DIR/traces-logs-corr.yaml"
+
+render \
+  --set observability.logs.enabled=false \
+  --set observability.traces.enabled=true \
+  > "$TMP_DIR/traces-only-corr.yaml"
+grep -Fq 'tracesToMetrics:' "$TMP_DIR/traces-only-corr.yaml"
+if grep -Fq 'tracesToLogsV2:' "$TMP_DIR/traces-only-corr.yaml"; then
+  echo "Tempo datasource must omit tracesToLogsV2 when logs are disabled" >&2
+  exit 1
+fi
+
+render \
+  --set observability.logs.enabled=true \
+  --set observability.traces.enabled=false \
+  > "$TMP_DIR/logs-only-corr.yaml"
+grep -Fq 'derivedFields: []' "$TMP_DIR/logs-only-corr.yaml"
+if grep -Fq 'datasourceUid: tempo' "$TMP_DIR/logs-only-corr.yaml"; then
+  echo "Loki datasource must omit Tempo derivedFields when traces are disabled" >&2
+  exit 1
+fi
+echo "OK trace auth headers, sampleRatio, and Grafana datasource correlation validated"

@@ -604,3 +604,72 @@ if grep -Fq '[DOWN] Tempo Server' <<< "${status_compute}"; then
   fail "compute-node status must not report Tempo DOWN when Tempo is not installed locally"
 fi
 echo "OK traces are opt-in, bundle Tempo, and provision the traces dashboard"
+
+# External trace auth headers on otelcol and Grafana datasource correlation.
+render_components "${TMP_DIR}/traces-auth.yaml" \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_TRACES_OTLP_ENDPOINT=https://apm.example.com:4317 \
+  CUBE_TRACES_TOKEN=secret-tok \
+  CUBE_TRACES_TENANT_ID=tenant-a || fail "traces auth render failed"
+grep -Fq 'Authorization: "Bearer secret-tok"' "${TMP_DIR}/traces-auth.yaml" || \
+  fail "traces token must render Authorization header"
+grep -Fq 'X-Scope-OrgID: "tenant-a"' "${TMP_DIR}/traces-auth.yaml" || \
+  fail "traces tenant must render X-Scope-OrgID header"
+if command -v otelcol-contrib >/dev/null 2>&1; then
+  otelcol-contrib validate --config="file:${TMP_DIR}/traces-auth.yaml" >/dev/null || \
+    fail "authenticated traces Collector config is invalid"
+fi
+if render_components "${TMP_DIR}/traces-auth-conflict.yaml" \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_TRACES_OTLP_ENDPOINT=https://apm.example.com:4317 \
+  CUBE_TRACES_AUTHORIZATION="Bearer a" \
+  CUBE_TRACES_TOKEN="b"; then
+  fail "setting both CUBE_TRACES_AUTHORIZATION and CUBE_TRACES_TOKEN must fail"
+fi
+if grep -Fq 'headers:' "${TMP_DIR}/traces.yaml"; then
+  fail "unauthenticated traces render must not emit headers"
+fi
+
+graf_corr="${TMP_DIR}/grafana-corr"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+  CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${graf_corr}" \
+  CUBE_LOGS_ENABLED=1 \
+  CUBE_TRACES_ENABLED=1 \
+  bash "${GRAFANA_INSTALLER}" render >/dev/null 2>&1 || fail "grafana correlation render failed"
+grep -Fq 'datasourceUid: tempo' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Loki datasource must link to Tempo when both logs and traces are enabled"
+grep -Fq 'url: "$${__value.raw}"' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Loki derivedFields URL must escape dollar for Grafana provisioning"
+grep -Fq 'tracesToLogsV2:' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Tempo datasource must include tracesToLogsV2 when Loki is enabled"
+grep -Fq 'query: '\''{cluster=~".+"} |= "$${__trace.id}"'\''' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Tempo tracesToLogsV2 query must escape dollar for Grafana provisioning"
+grep -Fq 'tracesToMetrics:' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Tempo datasource must include tracesToMetrics"
+grep -Fq 'traces_span_metrics_calls_total{$$__tags}' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Tempo tracesToMetrics query must escape dollar for Grafana provisioning"
+
+graf_ext_tempo="${TMP_DIR}/grafana-ext-tempo"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+  CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${graf_ext_tempo}" \
+  CUBE_LOGS_ENABLED=0 \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_TRACES_OTLP_ENDPOINT=https://apm.example.com:4317 \
+  CUBE_GRAFANA_TEMPO_URL=https://tempo.example.com:3200 \
+  CUBE_TRACES_AUTHORIZATION="Bearer ext-token" \
+  CUBE_TRACES_TENANT_ID="tenant-b" \
+  bash "${GRAFANA_INSTALLER}" render >/dev/null 2>&1 || fail "grafana external Tempo auth render failed"
+grep -Fq 'httpHeaderName1: "Authorization"' "${graf_ext_tempo}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "external Tempo datasource must include Authorization header name"
+grep -Fq 'httpHeaderValue1: "Bearer ext-token"' "${graf_ext_tempo}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "external Tempo datasource must include Authorization header value"
+grep -Fq 'httpHeaderName2: "X-Scope-OrgID"' "${graf_ext_tempo}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "external Tempo datasource must include X-Scope-OrgID header name"
+grep -Fq 'httpHeaderValue2: "tenant-b"' "${graf_ext_tempo}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "external Tempo datasource must include X-Scope-OrgID header value"
+if grep -Fq 'tracesToLogsV2:' "${graf_ext_tempo}/provisioning/datasources/cubesandbox.yaml"; then
+  fail "Tempo datasource must omit tracesToLogsV2 when logs are disabled"
+fi
+echo "OK trace auth headers and Grafana datasource correlation validated"

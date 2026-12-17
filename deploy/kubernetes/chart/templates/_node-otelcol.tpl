@@ -33,6 +33,10 @@
 {{- $tempoPort := int ($obs.backend.tempo.port | default 3200) -}}
 {{- $deployTempo := and $backendEnabled $tracesEnabled (eq $configuredTracesOtlp "") -}}
 {{- $tracesOtlp := $configuredTracesOtlp | default (ternary (printf "http://%s-tempo:4317" $fullname) "" $deployTempo) -}}
+{{- $tracesAuth := $obs.traces.auth | default dict -}}
+{{- $tracesAuthSecret := $tracesAuth.existingSecret | default "" -}}
+{{- $tracesAuthorizationKey := $tracesAuth.authorizationKey | default "" -}}
+{{- $tracesTenantKey := $tracesAuth.tenantIdKey | default "" -}}
 {{- dict
   "backendEnabled" $backendEnabled "logsBackend" $logsBackend "useLoki" $useLoki "useElasticsearch" $useElasticsearch
   "promPort" $promPort "lokiPort" $lokiPort "esPort" $esPort "promSvcUrl" $promSvcUrl
@@ -41,6 +45,7 @@
   "metricsAuthSecret" $metricsAuthSecret "metricsAuthorizationKey" $metricsAuthorizationKey "metricsTenantKey" $metricsTenantKey
   "logsAuthSecret" $logsAuthSecret "logsAuthorizationKey" $logsAuthorizationKey "logsTenantKey" $logsTenantKey
   "tracesEnabled" $tracesEnabled "tracesOtlp" $tracesOtlp "deployTempo" $deployTempo "tempoPort" $tempoPort
+  "tracesAuthSecret" $tracesAuthSecret "tracesAuthorizationKey" $tracesAuthorizationKey "tracesTenantKey" $tracesTenantKey
   "tempoSvcUrl" (printf "http://%s-tempo:%d" $fullname $tempoPort)
   | toJson -}}
 {{- end -}}
@@ -48,12 +53,24 @@
 {{/* Traces exporter shared by the node and component Collectors. */}}
 {{- define "cube.observability.tracesExporter" -}}
 {{- $outputs := include "cube.observability.outputs" . | fromJson }}
+{{- $tracesAuthSecret := $outputs.tracesAuthSecret -}}
+{{- $tracesAuthorizationKey := $outputs.tracesAuthorizationKey -}}
+{{- $tracesTenantKey := $outputs.tracesTenantKey }}
       otlp/traces:
         endpoint: {{ $outputs.tracesOtlp | quote }}
 {{- if hasPrefix "http://" $outputs.tracesOtlp }}
         # The gRPC exporter negotiates TLS unless told otherwise, even for http://.
         tls:
           insecure: true
+{{- end }}
+{{- if and (ne $tracesAuthSecret "") (or (ne $tracesAuthorizationKey "") (ne $tracesTenantKey "")) }}
+        headers:
+{{- if ne $tracesAuthorizationKey "" }}
+          Authorization: "${env:CUBE_TRACES_AUTHORIZATION}"
+{{- end }}
+{{- if ne $tracesTenantKey "" }}
+          X-Scope-OrgID: "${env:CUBE_TRACES_TENANT_ID}"
+{{- end }}
 {{- end }}
         sending_queue:
           enabled: true
@@ -100,6 +117,17 @@ already in .env is left to export directly. */}}
 {{- if and (eq .collector "node") $obs.traces.guest.enabled (not (has "CUBE_GUEST_TRACE" $names)) }}
 - name: CUBE_GUEST_TRACE
   value: "1"
+{{- end }}
+{{- $rawSampleRatio := $obs.traces.sampleRatio -}}
+{{- $sampleRatio := "" -}}
+{{- if not (or (kindIs "invalid" $rawSampleRatio) (eq (printf "%v" $rawSampleRatio) "")) -}}
+{{- $sampleRatio = printf "%v" $rawSampleRatio -}}
+{{- end -}}
+{{- if and (ne $sampleRatio "") (not (or (has "OTEL_TRACES_SAMPLER" $names) (has "OTEL_TRACES_SAMPLER_ARG" $names))) }}
+- name: OTEL_TRACES_SAMPLER
+  value: "parentbased_traceidratio"
+- name: OTEL_TRACES_SAMPLER_ARG
+  value: {{ $sampleRatio | quote }}
 {{- end }}
 {{- end -}}
 {{- end -}}
@@ -246,6 +274,20 @@ already in .env is left to export directly. */}}
     secretKeyRef:
       name: {{ $outputs.logsAuthSecret | quote }}
       key: {{ $outputs.logsTenantKey | quote }}
+{{- end }}
+{{- if and .traces (ne $outputs.tracesAuthSecret "") (ne $outputs.tracesAuthorizationKey "") }}
+- name: CUBE_TRACES_AUTHORIZATION
+  valueFrom:
+    secretKeyRef:
+      name: {{ $outputs.tracesAuthSecret | quote }}
+      key: {{ $outputs.tracesAuthorizationKey | quote }}
+{{- end }}
+{{- if and .traces (ne $outputs.tracesAuthSecret "") (ne $outputs.tracesTenantKey "") }}
+- name: CUBE_TRACES_TENANT_ID
+  valueFrom:
+    secretKeyRef:
+      name: {{ $outputs.tracesAuthSecret | quote }}
+      key: {{ $outputs.tracesTenantKey | quote }}
 {{- end }}
 {{- end -}}
 
@@ -566,8 +608,10 @@ already in .env is left to export directly. */}}
 {{- $nodeComponentLogsEnabled := and $logsEnabled ($componentLogs.enabled | default false) (or (has "cubelet" $componentLogContainers) (has "cube-egress" $componentLogContainers) (has "cubestord" $componentLogContainers)) -}}
 {{- $dataLogDir := trimSuffix "/" .Values.hostPaths.dataLog -}}
 {{- $logsAuthSecret := $outputs.logsAuthSecret -}}
+{{- $tracesAuthSecret := $outputs.tracesAuthSecret -}}
 {{- $metricsAuthSecretData := dict -}}
 {{- $logsAuthSecretData := dict -}}
+{{- $tracesAuthSecretData := dict -}}
 {{- if ne $metricsAuthSecret "" -}}
   {{- $secret := lookup "v1" "Secret" .Release.Namespace $metricsAuthSecret -}}
   {{- if $secret -}}{{- $metricsAuthSecretData = ($secret.data | default dict) -}}{{- end -}}
@@ -575,6 +619,10 @@ already in .env is left to export directly. */}}
 {{- if ne $logsAuthSecret "" -}}
   {{- $secret := lookup "v1" "Secret" .Release.Namespace $logsAuthSecret -}}
   {{- if $secret -}}{{- $logsAuthSecretData = ($secret.data | default dict) -}}{{- end -}}
+{{- end -}}
+{{- if and $outputs.tracesEnabled (ne $tracesAuthSecret "") -}}
+  {{- $secret := lookup "v1" "Secret" .Release.Namespace $tracesAuthSecret -}}
+  {{- if $secret -}}{{- $tracesAuthSecretData = ($secret.data | default dict) -}}{{- end -}}
 {{- end }}
     metadata:
       labels:
@@ -586,6 +634,9 @@ already in .env is left to export directly. */}}
 {{- end }}
 {{- if ne $logsAuthSecret "" }}
         checksum/logs-auth-secret: {{ $logsAuthSecretData | toJson | sha256sum | quote }}
+{{- end }}
+{{- if and $outputs.tracesEnabled (ne $tracesAuthSecret "") }}
+        checksum/traces-auth-secret: {{ $tracesAuthSecretData | toJson | sha256sum | quote }}
 {{- end }}
     spec:
       serviceAccountName: {{ include "cube.nodeServiceAccountName" . }}
@@ -633,7 +684,7 @@ already in .env is left to export directly. */}}
                 fieldRef:
                   fieldPath: status.hostIP
 {{- end }}
-{{- with (include "cube.observability.authEnv" (dict "root" . "metrics" true "logs" $logsEnabled)) }}
+{{- with (include "cube.observability.authEnv" (dict "root" . "metrics" true "logs" $logsEnabled "traces" $outputs.tracesEnabled)) }}
 {{- . | nindent 12 }}
 {{- end }}
           {{- with $obs.otelCollector.resources }}

@@ -50,7 +50,9 @@ containerd 插桩还会记录 Task、RPC 和传输等 span，并使用调用方�
 | 可观测 | `ONE_CLICK_ENABLE_OBSERVABILITY` | `observability.enabled` | 关闭 |
 | 链路追踪 | `CUBE_TRACES_ENABLED` | `observability.traces.enabled` | 关闭 |
 | Guest span | `CUBE_TRACES_GUEST_ENABLED` | `observability.traces.guest.enabled` | 关闭 |
+| 根采样比例 | `OTEL_TRACES_SAMPLER` + `OTEL_TRACES_SAMPLER_ARG` | `observability.traces.sampleRatio` | 为空：`parentbased_always_on` |
 | 外部接收端 | `CUBE_TRACES_OTLP_ENDPOINT` | `observability.traces.otlpEndpoint` | 为空：内置 Tempo |
+| 外部接收端鉴权 | `CUBE_TRACES_AUTHORIZATION` / `CUBE_TRACES_TOKEN` / `CUBE_TRACES_TENANT_ID` | `observability.traces.auth.*` | 为空：无鉴权 |
 
 安装器会让各组件导出到本机 OTel Collector：one-click 为 `127.0.0.1:4317`；Helm 下控制面组件导出到 `component-otelcol` Service，Cubelet 与 CubeShim 导出到节点 IP 上的 `node-otelcol`。Collector 补充 `cubesandbox.cluster.id`、`host.name` 资源属性，导出到 Tempo 或外部 OTLP/gRPC 接收端，并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。进程只在启动时读取导出地址，因此开关追踪会重启一次 CubeAPI、CubeMaster、CubeTemplateCenter 和 Cubelet。安装步骤见[可观测部署](./observability.md)。
 
@@ -58,7 +60,7 @@ containerd 插桩还会记录 Task、RPC 和传输等 span，并使用调用方�
 
 组件仍可通过设置 `OTEL_EXPORTER_OTLP_ENDPOINT`（或优先级更高的 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`）为 `http://<receiver-host>:<OTLP-gRPC-port>`，直接导出到 OTLP/**gRPC** 接收端。这样设置的地址不会被上述开关覆盖；直接导出的 span 不会进入内置看板，可在 Grafana **Explore**（选择外部 Tempo 数据源）或对应后端的查询界面中，使用下文[查询与解读耗时](#查询与解读耗时)里的 TraceQL 示例检索并查看瀑布图。
 
-启用追踪后，默认策略 `parentbased_always_on` 会采集所有新根请求，并遵循父级的采样或不采样决定。若只需采集约 10% 的新根请求，可在 one-click 的 `.env` 或 Helm 各组件的 `env` 数组中，与 endpoint 一起配置：
+启用追踪后，默认策略 `parentbased_always_on` 会采集所有新根请求，并遵循父级的采样或不采样决定。若只需采集约 10% 的新根请求，在 Helm 中可直接设置 `observability.traces.sampleRatio="0.1"`（自动向各组件注入下方变量，单组件自定义优先），或在 one-click 的 `.env` / 单组件 `env` 中配置：
 
 ```dotenv
 OTEL_TRACES_SAMPLER=parentbased_traceidratio

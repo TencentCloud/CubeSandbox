@@ -50,7 +50,9 @@ Tracing is off by default. Turn it on as part of the bundled observability stack
 | Observability | `ONE_CLICK_ENABLE_OBSERVABILITY` | `observability.enabled` | off |
 | Traces | `CUBE_TRACES_ENABLED` | `observability.traces.enabled` | off |
 | Guest spans | `CUBE_TRACES_GUEST_ENABLED` | `observability.traces.guest.enabled` | off |
+| Root sample ratio | `OTEL_TRACES_SAMPLER` + `OTEL_TRACES_SAMPLER_ARG` | `observability.traces.sampleRatio` | empty: `parentbased_always_on` |
 | External receiver | `CUBE_TRACES_OTLP_ENDPOINT` | `observability.traces.otlpEndpoint` | empty: bundled Tempo |
+| External receiver auth | `CUBE_TRACES_AUTHORIZATION` / `CUBE_TRACES_TOKEN` / `CUBE_TRACES_TENANT_ID` | `observability.traces.auth.*` | empty: unauthenticated |
 
 The installer points every component at the local OTel Collector: `127.0.0.1:4317` for one-click, and for Helm the `component-otelcol` Service (control plane) or `node-otelcol` on the node IP (Cubelet and CubeShim). The Collector adds the `cubesandbox.cluster.id` and `host.name` resource attributes, exports to Tempo or the external OTLP/gRPC receiver, and writes span metrics to Prometheus for the `cubesandbox-traces` Grafana dashboard. A process reads the endpoint only at startup, so turning tracing on or off restarts CubeAPI, CubeMaster, CubeTemplateCenter, and Cubelet once. See [Observability](./observability.md) for installation.
 
@@ -58,7 +60,7 @@ The installer points every component at the local OTel Collector: `127.0.0.1:431
 
 A component can still export straight to an OTLP/**gRPC** receiver by setting `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, which takes precedence) to `http://<receiver-host>:<OTLP-gRPC-port>`. An endpoint set this way is never overwritten by the switches above. Spans exported directly do not reach the bundled dashboard; query them in Grafana **Explore** (against your Tempo data source) or your trace backend's UI using the TraceQL examples in [Querying and interpreting durations](#querying-and-interpreting-durations).
 
-With tracing enabled, the default `parentbased_always_on` samples every new root and honors both sampled and unsampled parents. To sample about 10% of new roots, use these settings alongside the endpoint in one-click `.env` or the corresponding Helm component `env` arrays:
+With tracing enabled, the default `parentbased_always_on` samples every new root and honors both sampled and unsampled parents. To sample about 10% of new roots, set `observability.traces.sampleRatio="0.1"` in Helm (which injects the variables below unless a component overrides them), or set these in one-click `.env` or per-component Helm `env` arrays:
 
 ```dotenv
 OTEL_TRACES_SAMPLER=parentbased_traceidratio

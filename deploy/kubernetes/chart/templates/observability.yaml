@@ -155,6 +155,14 @@
 {{- if and (ne ($obs.traces.otlpEndpoint | default "") "") (not (or (hasPrefix "http://" $obs.traces.otlpEndpoint) (hasPrefix "https://" $obs.traces.otlpEndpoint))) -}}
 {{- fail (printf "observability.traces.otlpEndpoint must start with http:// or https:// (got %q)" $obs.traces.otlpEndpoint) -}}
 {{- end -}}
+{{- $rawSampleRatio := $obs.traces.sampleRatio -}}
+{{- $sampleRatio := "" -}}
+{{- if not (or (kindIs "invalid" $rawSampleRatio) (eq (printf "%v" $rawSampleRatio) "")) -}}
+{{- $sampleRatio = printf "%v" $rawSampleRatio -}}
+{{- end -}}
+{{- if and (ne $sampleRatio "") (not (regexMatch "^(0(\\.[0-9]+)?|1(\\.0+)?)$" $sampleRatio)) -}}
+{{- fail (printf "observability.traces.sampleRatio must be a number in [0, 1] such as 0.1 (got %q)" $sampleRatio) -}}
+{{- end -}}
 {{- if and $deployTempo (not (regexMatch "^([0-9]+(ns|us|µs|ms|s|m|h))+$" $tempoRetention)) -}}
 {{- fail (printf "observability.backend.tempo.retention must be a Go duration such as 360h (got %q; Tempo does not accept day suffixes like 15d)" $tempoRetention) -}}
 {{- end -}}
@@ -163,6 +171,7 @@
 {{- $logsAuthorizationKey := $outputs.logsAuthorizationKey -}}
 {{- $logsTenantKey := $outputs.logsTenantKey -}}
 {{- $logsTenantSlot := ternary 2 1 (ne $logsAuthorizationKey "") -}}
+{{- $tracesAuthSecret := $outputs.tracesAuthSecret -}}
 {{- $grafanaSecret := $obs.backend.grafana.existingSecret | default "" -}}
 {{- $grafanaGeneratedSecretName := printf "%s-grafana-admin" $fullname | trunc 63 | trimSuffix "-" -}}
 {{- $componentOtelName := printf "%s-component-otelcol" $fullname | trunc 63 | trimSuffix "-" -}}
@@ -181,6 +190,7 @@
 {{- $grafanaClaim := $grafanaPersistence.existingClaim | default (printf "%s-grafana-data" $fullname) -}}
 {{- $metricsAuthSecretData := dict -}}
 {{- $logsAuthSecretData := dict -}}
+{{- $tracesAuthSecretData := dict -}}
 {{- $grafanaSecretData := dict -}}
 {{- if ne $metricsAuthSecret "" -}}
   {{- $secret := lookup "v1" "Secret" .Release.Namespace $metricsAuthSecret -}}
@@ -189,6 +199,10 @@
 {{- if ne $logsAuthSecret "" -}}
   {{- $secret := lookup "v1" "Secret" .Release.Namespace $logsAuthSecret -}}
   {{- if $secret -}}{{- $logsAuthSecretData = ($secret.data | default dict) -}}{{- end -}}
+{{- end -}}
+{{- if and $tracesEnabled (ne $tracesAuthSecret "") -}}
+  {{- $secret := lookup "v1" "Secret" .Release.Namespace $tracesAuthSecret -}}
+  {{- if $secret -}}{{- $tracesAuthSecretData = ($secret.data | default dict) -}}{{- end -}}
 {{- end -}}
 {{- if ne $grafanaSecret "" -}}
   {{- $secret := lookup "v1" "Secret" .Release.Namespace $grafanaSecret -}}
@@ -523,6 +537,9 @@ spec:
 {{- if and $componentCollectorMetrics (ne $metricsAuthSecret "") }}
         checksum/metrics-auth-secret: {{ $metricsAuthSecretData | toJson | sha256sum | quote }}
 {{- end }}
+{{- if and $tracesEnabled (ne $tracesAuthSecret "") }}
+        checksum/traces-auth-secret: {{ $tracesAuthSecretData | toJson | sha256sum | quote }}
+{{- end }}
     spec:
       serviceAccountName: {{ $componentOtelName }}
       automountServiceAccountToken: {{ $componentMetricsEnabled }}
@@ -564,7 +581,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-{{- with (include "cube.observability.authEnv" (dict "root" . "metrics" $componentCollectorMetrics "logs" $controlComponentLogsEnabled)) }}
+{{- with (include "cube.observability.authEnv" (dict "root" . "metrics" $componentCollectorMetrics "logs" $controlComponentLogsEnabled "traces" $tracesEnabled)) }}
 {{- . | nindent 12 }}
 {{- end }}
 {{- if $tracesEnabled }}
@@ -1411,7 +1428,15 @@ data:
         isDefault: false
         editable: true
         jsonData:
+{{- if $deployTempo }}
+          derivedFields:
+            - datasourceUid: tempo
+              matcherRegex: 'trace_id["=:\s]+([0-9a-fA-F]{32})'
+              name: TraceID
+              url: "$${__value.raw}"
+{{- else }}
           derivedFields: []
+{{- end }}
 {{- if and (ne $logsAuthSecret "") (or (ne $logsAuthorizationKey "") (ne $logsTenantKey "")) }}
 {{- if ne $logsAuthorizationKey "" }}
           httpHeaderName1: "Authorization"
@@ -1466,6 +1491,33 @@ data:
         url: {{ $outputs.tempoSvcUrl | quote }}
         isDefault: false
         editable: true
+        jsonData:
+          serviceMap:
+            datasourceUid: prometheus
+          nodeGraph:
+            enabled: true
+          tracesToMetrics:
+            datasourceUid: prometheus
+            spanStartTimeShift: "-5m"
+            spanEndTimeShift: "5m"
+            tags:
+              - key: service.name
+                value: service_name
+            queries:
+              - name: Span rate (req/s)
+                query: 'sum(rate(traces_span_metrics_calls_total{$$__tags}[5m]))'
+              - name: Span error rate (err/s)
+                query: 'sum(rate(traces_span_metrics_calls_total{$$__tags,status_code="STATUS_CODE_ERROR"}[5m]))'
+{{- if and $obs.logs.enabled $useLoki }}
+          tracesToLogsV2:
+            datasourceUid: loki
+            spanStartTimeShift: "-5m"
+            spanEndTimeShift: "5m"
+            filterByTraceID: false
+            filterBySpanID: false
+            customQuery: true
+            query: '{cluster=~".+"} |= "$${__trace.id}"'
+{{- end }}
 {{- end }}
   dashboards.yaml: |
     apiVersion: 1

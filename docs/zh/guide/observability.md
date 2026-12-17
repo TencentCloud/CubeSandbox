@@ -315,8 +315,9 @@ kubectl get secret -n cube-system \
 | `observability.alerts.extraRules` | `[]` | 追加到内置 Prometheus 与 `PrometheusRule` 的自定义告警规则组 |
 | `observability.traces.enabled` | `false` | 通过 Collector 导出组件链路追踪（会滚动 CubeAPI、CubeMaster、CubeTemplateCenter 与 cube-node Pod） |
 | `observability.traces.guest.enabled` | `false` | 同时拉取沙箱内 `cube-agent` 的 span，需先开启 `observability.traces.enabled` |
+| `observability.traces.sampleRatio` | `""` | 可选根采样比例（`[0, 1]`，如 `0.1`）；为空时保持 SDK 默认全量采样（`parentbased_always_on`） |
 | `observability.traces.otlpEndpoint` | `""` | 外部 OTLP/gRPC 追踪接收端；为空时使用集群内 Tempo |
-| `observability.metrics.auth.existingSecret` / `observability.logs.auth.existingSecret` | `""` | 外部后端鉴权与租户 Header 所在 Secret |
+| `observability.{metrics,logs,traces}.auth.existingSecret` | `""` | 外部后端 `Authorization` 与 `X-Scope-OrgID` 租户头所在 Secret |
 | `observability.backend.<component>.persistence.*` | `enabled: true` | 配置内置组件的 PVC（`storageClassName`、`existingClaim`、`size`） |
 | `observability.backend.grafana.existingSecret` | `""` | 外部管理的 Grafana 管理员 Secret（`admin-user` / `admin-password`） |
 
@@ -609,6 +610,8 @@ one-click 用户可直接在 `deploy/one-click/env.example` 的 `Observability` 
 | **链路追踪** | `CUBE_TRACES_ENABLED` | `0` | 通过本机 Collector 导出组件链路追踪（`1`/`0`，兼容 `true`/`false`）；切换时会重启一次组件 |
 | | `CUBE_TRACES_GUEST_ENABLED` | `0` | 对之后新建的沙箱同时拉取 `cube-agent` span，需先开启 `CUBE_TRACES_ENABLED=1` |
 | | `CUBE_TRACES_OTLP_ENDPOINT` | 自动推导 | 外部 OTLP/gRPC 接收端；为空时使用内置 Tempo（`http://<控制面IP>:4417`） |
+| | `CUBE_TRACES_AUTHORIZATION` / `CUBE_TRACES_TOKEN` | 空 | 外部追踪接收端与 `CUBE_GRAFANA_TEMPO_URL` 的可选 `Authorization` 鉴权头（完整值或 Bearer Token，二选一） |
+| | `CUBE_TRACES_TENANT_ID` | 空 | 外部追踪接收端与 `CUBE_GRAFANA_TEMPO_URL` 的可选 `X-Scope-OrgID` 租户头 |
 | **存储与容量** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | 内置 Prometheus 数据保留时长与空间上限 |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | 内置 Loki 日志保留时长 |
 | | `CUBE_TEMPO_RETENTION_PERIOD` | `15d` | 内置 Tempo 追踪保留时长 |

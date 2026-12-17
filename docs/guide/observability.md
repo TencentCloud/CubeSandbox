@@ -315,8 +315,9 @@ kubectl get secret -n cube-system \
 | `observability.alerts.extraRules` | `[]` | Additional Prometheus rule groups appended to bundled Prometheus and `PrometheusRule` |
 | `observability.traces.enabled` | `false` | Export component traces through the Collectors (rolls the CubeAPI, CubeMaster, CubeTemplateCenter, and cube-node Pods) |
 | `observability.traces.guest.enabled` | `false` | Also pull `cube-agent` spans from sandboxes; requires `observability.traces.enabled=true` |
+| `observability.traces.sampleRatio` | `""` | Optional root head-sampling ratio in `[0, 1]` (e.g. `0.1`); empty keeps SDK default (`parentbased_always_on`) |
 | `observability.traces.otlpEndpoint` | `""` | External OTLP/gRPC trace receiver; empty uses the in-cluster Tempo |
-| `observability.metrics.auth.existingSecret` / `observability.logs.auth.existingSecret` | `""` | Secret holding external backend Authorization and tenant headers |
+| `observability.{metrics,logs,traces}.auth.existingSecret` | `""` | Secret holding external backend `Authorization` and `X-Scope-OrgID` tenant headers |
 | `observability.backend.<component>.persistence.*` | `enabled: true` | PVC settings (`storageClassName`, `existingClaim`, `size`) for bundled backends |
 | `observability.backend.grafana.existingSecret` | `""` | Externally managed Grafana admin Secret (`admin-user` / `admin-password`) |
 
@@ -610,6 +611,8 @@ one-click users can uncomment settings in the `Observability` section of `deploy
 | **Traces** | `CUBE_TRACES_ENABLED` | `0` | Export component traces through the local Collector (`1`/`0`; also accepts `true`/`false`); toggling it restarts the components once |
 | | `CUBE_TRACES_GUEST_ENABLED` | `0` | Also pull `cube-agent` spans from sandboxes started afterwards; requires `CUBE_TRACES_ENABLED=1` |
 | | `CUBE_TRACES_OTLP_ENDPOINT` | auto-derived | External OTLP/gRPC receiver; empty uses the bundled Tempo (`http://<control-ip>:4417`) |
+| | `CUBE_TRACES_AUTHORIZATION` / `CUBE_TRACES_TOKEN` | empty | Optional `Authorization` header (full value or Bearer token, mutually exclusive) for external trace receivers and `CUBE_GRAFANA_TEMPO_URL` |
+| | `CUBE_TRACES_TENANT_ID` | empty | Optional `X-Scope-OrgID` tenant header for external trace receivers and `CUBE_GRAFANA_TEMPO_URL` |
 | **Storage & sizing** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | Bundled Prometheus retention duration and size cap |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | Bundled Loki retention duration |
 | | `CUBE_TEMPO_RETENTION_PERIOD` | `15d` | Bundled Tempo retention duration |

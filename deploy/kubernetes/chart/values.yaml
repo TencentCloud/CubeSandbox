@@ -1797,9 +1797,21 @@ observability:
     guest:
       # Also pull cube-agent spans from sandboxes started afterwards.
       enabled: false
+    # Optional root head-sampling ratio in [0, 1] (for example "0.1" for 10%).
+    # Empty keeps the SDK default (parentbased_always_on). When set, injects
+    # OTEL_TRACES_SAMPLER=parentbased_traceidratio and OTEL_TRACES_SAMPLER_ARG
+    # unless a component already sets OTEL_TRACES_SAMPLER*.
+    sampleRatio: ""
     # External OTLP/gRPC receiver (e.g. http://10.0.0.10:4317). When empty and
     # observability.backend.enabled=true, defaults to the in-cluster Tempo.
     otlpEndpoint: ""
+    # Optional existing Secret for authenticated external OTLP/gRPC trace
+    # receivers. Store the complete Authorization header value (for example
+    # "Bearer ...") and, when required, X-Scope-OrgID under the configured keys.
+    auth:
+      existingSecret: ""
+      authorizationKey: traces-authorization
+      tenantIdKey: ""
   backend:
     # Deploy in-cluster Prometheus (:9092) + selected log backend + Grafana (:3001)
     # on control-plane nodes when observability.enabled=true. Set to false when
