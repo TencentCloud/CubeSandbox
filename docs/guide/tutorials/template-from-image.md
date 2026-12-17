@@ -188,24 +188,32 @@ cubemastercli tpl status --job-id <job_id>
 
 ### Inspect build logs
 
-Use the job ID returned by the build command. The first command follows the build until it finishes. The second reads errors from a single node.
+Use `tpl watch` for phase progress, `tpl status` for failure diagnostics and hints, and `tpl logs -f` for live container output. Add `--node` to select a node by ID or IP.
+
+Use the job ID returned by the build command. The filters are case-sensitive. Set `--component` to `CubeMaster`, `CubeTemplateCenter`, `Cubelet` or `container`, and `--level` to `info`, `warn` or `error`.
 
 ```bash
 cubemastercli tpl logs --job-id <job_id> -f
 cubemastercli tpl logs --job-id <job_id> --node <node_id_or_ip> --component container --level error
 ```
 
-On failure, `tpl status --job-id <job_id>` also shows available diagnostics, including the last completed step, node, timeout budget and recent stderr events. For example, a bad interpreter containing `^M` usually means the entrypoint script needs LF line endings. Check the script in the image before increasing the timeout.
+If a build fails or only some replicas are ready (`PARTIALLY_READY`), the final `tpl watch` summary, `tpl status` and `tpl build-status --build-id <build_id>` show available diagnostics. These can include the failing step, node, timeout budget and recent stderr lines. For example, a bad interpreter containing `^M` usually means the entrypoint script needs LF line endings. Check the script in the image before increasing the timeout.
 
 `GET /templates/{templateID}/builds/{buildID}/logs` returns structured `events`, formatted `lines`, `nextCursor`, `hasMore` and `availability`. Pass `nextCursor` as `since` for the next page. Use the same filters across pages. The default page size is 100 and the maximum is 500. Use `follow=1` for server-sent events. Each `build` event carries one page. After draining available pages, the stream polls every two seconds. It closes after two minutes or when the last terminal page arrives. To continue following a running build, reconnect with the last `nextCursor` as `since`.
 
 ```python
 from cubesandbox import Template
 
+diagnostics = Template.get_build_status(template_id, build_id).diagnostics
+if diagnostics:
+    print(diagnostics)
+
 page = Template.get_build_logs(template_id, build_id, component="container")
 while True:
     for line in page["lines"]:
         print(line)
+    for event in page.get("live", []):
+        print(event["message"])
     if not page["hasMore"]:
         break
     page = Template.get_build_logs(
@@ -213,7 +221,7 @@ while True:
     )
 ```
 
-While the build runs, `live` contains a snapshot of the current phase, available build step and container output. Replace the previous snapshot on each poll. Only persisted `events` advance the cursor. Their timestamps describe when Master recorded the result, not when the container wrote each line.
+`page["lines"]` contains persisted log lines, including failure output once the build finishes. During a build, `page["live"]` contains the current snapshot when available. Replace the previous snapshot on each poll. Only persisted `events` advance the cursor. Their timestamps describe when Master recorded the result, not when the container wrote each line.
 
 Cubelet reads only output written during this attempt, up to 8 KiB and 16 lines per stream, with a 512-byte limit per line. It masks values of credential-like environment variables at any length and other environment values of at least 8 bytes, except absolute paths and numbers. It also filters common credential and private key patterns. Avoid printing secrets. A query covers at most 16 active nodes. Use `node` to select a specific node.
 
@@ -362,5 +370,6 @@ are.
 | `phase: PULLING` stuck for a long time | Image pull slow or registry unreachable from cluster nodes | Check network/firewall; for private registries add `--registry-username` / `--registry-password` |
 | Plain HTTP registry pull fails (`server gave HTTP response to HTTPS client`) | Image ref is missing the `http://` prefix | Use `http://harbor.internal:5000/ns/app:tag` |
 | `status: FAILED` in `BUILDING_EXT4` | Build error (disk full, Dockerfile issue, etc.) | Re-run `tpl status --job-id <id> --json` and inspect `last_error` |
+| Failure or timeout in `CREATING_TEMPLATE` | The entrypoint failed or the readiness probe timed out | Run `tpl status --job-id <id>` for the failing step and hint, then `tpl logs --job-id <id> --node <node_id_or_ip>` to inspect the affected node |
 | `distribution: 0/N ready` after READY | Artifact distribution still in progress (normal briefly) | Wait and re-run `tpl info`; if stuck check Cubelet logs on target nodes |
 | Sandbox readiness probe keeps failing after startup | The service is not listening on the expected port/path, or the HTTP server started before the service was fully ready | Ensure the HTTP server starts only after the application is fully ready, and verify that `--probe-path` is correct |

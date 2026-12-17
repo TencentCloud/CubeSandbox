@@ -450,7 +450,9 @@ func GetTemplateImageJobInfo(ctx context.Context, jobID string) (*types.Template
 		return nil, err
 	}
 	overlayTemplateImageJobPullProgress(ctx, info)
-	if info.Status == JobStatusFailed && (isCreateRedoJobOperation(info.Operation) || info.Operation == JobOperationCommit) {
+	// A READY job can still have failed replicas with persisted diagnostics.
+	if (info.Status == JobStatusFailed || info.TemplateStatus == StatusPartiallyReady) &&
+		(isCreateRedoJobOperation(info.Operation) || info.Operation == JobOperationCommit) {
 		info.Diagnostics = buildDiagnosticsForJob(record)
 	}
 	return info, nil

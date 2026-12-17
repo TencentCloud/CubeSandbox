@@ -1496,3 +1496,45 @@ func TestNewBuildLogLines(t *testing.T) {
 		})
 	}
 }
+
+func TestTemplateDiagnosticsOutput(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	var rsp templateBuildStatusResponse
+	if err := json.Unmarshal([]byte(`{"status":"error","diagnostics":{
+		"failingStep":"AppSnapshot","cause":"bad interpreter","errors":["bad interpreter"],
+		"stderr":["missing file","bad interpreter"],"hint":"check CRLF"}}`), &rsp); err != nil {
+		t.Fatal(err)
+	}
+	job := &types.TemplateImageJobInfo{Status: "FAILED", Diagnostics: rsp.Diagnostics}
+	for name, printStatus := range map[string]func(){
+		"status":       func() { printTemplateImageJob(job) },
+		"watch":        func() { printTemplateImageJobCompletionSummary(job) },
+		"build-status": func() { printTemplateBuildStatus(&rsp) },
+	} {
+		buf.Reset()
+		printStatus()
+		for _, want := range []string{"failed_step=AppSnapshot", "bad interpreter", "missing file", "hint: check CRLF"} {
+			if strings.Count(buf.String(), want) != 1 {
+				t.Errorf("%s: want %q once in %q", name, want, buf.String())
+			}
+		}
+	}
+	buf.Reset()
+	printTemplateImageJobCompletionSummary(nil)
+	printTemplateImageJobCompletionSummary(&types.TemplateImageJobInfo{Status: "READY"})
+	printTemplateBuildStatus(&templateBuildStatusResponse{Status: "ready"})
+	if strings.Contains(buf.String(), "build diagnostics:") {
+		t.Errorf("unexpected diagnostics for empty or successful build: %s", buf.String())
+	}
+}
+
+func TestFormatTemplateImageJobCompletionSummaryPartial(t *testing.T) {
+	job := &types.TemplateImageJobInfo{Status: "READY", TemplateStatus: templatecenter.StatusPartiallyReady}
+	if got := formatTemplateImageJobCompletionSummary(job); !strings.Contains(got, "partially ready") {
+		t.Errorf("partial build reported as %q", got)
+	}
+}

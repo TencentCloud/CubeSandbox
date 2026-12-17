@@ -110,6 +110,8 @@ type templateCommitResponse struct {
 }
 
 type templateBuildStatusResponse struct {
+	Diagnostics *types.BuildDiagnostics `json:"diagnostics,omitempty"`
+
 	RequestID    string     `json:"requestID,omitempty"`
 	Ret          *types.Ret `json:"ret,omitempty"`
 	BuildID      string     `json:"build_id,omitempty"`
@@ -1200,11 +1202,11 @@ var TemplateLogsCommand = cli.Command{
 	Usage: "read the build timeline for one job",
 	Flags: []cli.Flag{
 		cli.StringFlag{Name: "job-id", Required: true},
-		cli.BoolFlag{Name: "follow, f"},
-		cli.StringFlag{Name: "component"},
-		cli.StringFlag{Name: "level"},
-		cli.StringFlag{Name: "node"},
-		cli.Uint64Flag{Name: "since"},
+		cli.BoolFlag{Name: "follow, f", Usage: "follow live output until the build finishes"},
+		cli.StringFlag{Name: "component", Usage: "filter by component (CubeMaster, CubeTemplateCenter, Cubelet, container)"},
+		cli.StringFlag{Name: "level", Usage: "filter by level (info, warn, error)"},
+		cli.StringFlag{Name: "node", Usage: "filter by node ID or IP address"},
+		cli.Uint64Flag{Name: "since", Usage: "read persisted events after this cursor"},
 	},
 	Action: func(c *cli.Context) error {
 		id := strings.TrimSpace(c.String("job-id"))
@@ -1672,24 +1674,29 @@ func printTemplateImageJob(job *types.TemplateImageJobInfo) {
 	if job.ErrorMessage != "" {
 		log.Printf("error: %s\n", job.ErrorMessage)
 	}
-	if d := job.Diagnostics; d != nil {
-		log.Printf("build diagnostics: %s phase=%s last_completed=%s failed_step=%s budget_ms=%d\n", d.Availability, d.Phase, d.LastCompletedStep, d.FailingStep, d.BudgetMS)
-		seen := make(map[string]bool)
-		if d.Cause != "" {
-			log.Println("first diagnostic:", d.Cause)
-			seen[d.Cause] = true
-		}
-		for _, lines := range [][]string{d.Errors, d.Stderr} {
-			for _, line := range lines {
-				if !seen[line] {
-					log.Println(line)
-					seen[line] = true
-				}
+	printBuildDiagnostics(job.Diagnostics)
+}
+
+func printBuildDiagnostics(d *types.BuildDiagnostics) {
+	if d == nil {
+		return
+	}
+	log.Printf("build diagnostics: %s phase=%s last_completed=%s failed_step=%s budget_ms=%d\n", d.Availability, d.Phase, d.LastCompletedStep, d.FailingStep, d.BudgetMS)
+	seen := make(map[string]bool)
+	if d.Cause != "" {
+		log.Println("first diagnostic:", d.Cause)
+		seen[d.Cause] = true
+	}
+	for _, lines := range [][]string{d.Errors, d.Stderr} {
+		for _, line := range lines {
+			if !seen[line] {
+				log.Println(line)
+				seen[line] = true
 			}
 		}
-		if d.Hint != "" {
-			log.Println("hint:", d.Hint)
-		}
+	}
+	if d.Hint != "" {
+		log.Println("hint:", d.Hint)
 	}
 }
 
@@ -1761,6 +1768,9 @@ func formatTemplateImageJobCompletionSummary(job *types.TemplateImageJobInfo) st
 	status := "finished"
 	if job.Status == "READY" {
 		status = "succeeded"
+		if job.TemplateStatus == templatecenter.StatusPartiallyReady {
+			status = "partially ready"
+		}
 	} else if job.Status == "FAILED" {
 		status = "failed"
 	}
@@ -1789,6 +1799,9 @@ func printTemplateImageJobWatchLine(job *types.TemplateImageJobInfo) {
 
 func printTemplateImageJobCompletionSummary(job *types.TemplateImageJobInfo) {
 	log.Print(formatTemplateImageJobCompletionSummary(job) + "\n")
+	if job != nil {
+		printBuildDiagnostics(job.Diagnostics)
+	}
 }
 
 func fetchTemplateBuildStatus(c *cli.Context, buildID string) (*templateBuildStatusResponse, error) {
@@ -1831,6 +1844,7 @@ func printTemplateBuildStatus(rsp *templateBuildStatusResponse) {
 	if rsp.Message != "" {
 		log.Printf("message: %s\n", rsp.Message)
 	}
+	printBuildDiagnostics(rsp.Diagnostics)
 }
 
 func parseExposePortFlags(values []string) ([]int32, error) {

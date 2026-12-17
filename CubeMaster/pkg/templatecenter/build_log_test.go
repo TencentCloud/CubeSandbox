@@ -306,3 +306,24 @@ func TestBuildLogCommitPanic(t *testing.T) {
 	require.Len(t, report.Tails, 1)
 	require.Equal(t, []string{"commit failure"}, report.Tails[0].Stderr)
 }
+
+func TestBuildLogPartiallyReady(t *testing.T) {
+	buildLogFixture(t)
+	ctx := context.Background()
+	rows := []ReplicaStatus{
+		{Status: ReplicaStatusReady},
+		{Status: ReplicaStatusFailed, buildTail: &buildTail{
+			NodeID: "node-b", Availability: "available", Stderr: []string{"/app/start.sh: bad interpreter"},
+		}},
+	}
+	require.NoError(t, completeSnapshotJob(ctx, "job", rows, map[string]any{
+		"status": JobStatusReady, "phase": JobPhaseReady, "template_status": StatusPartiallyReady,
+	}))
+	job, err := GetTemplateImageJobInfo(ctx, "job")
+	require.NoError(t, err)
+	require.Equal(t, JobStatusReady, job.Status)
+	require.NotNil(t, job.Diagnostics)
+	require.Equal(t, "AppSnapshot", job.Diagnostics.FailingStep)
+	require.Contains(t, job.Diagnostics.Cause, "node-b")
+	require.Contains(t, job.Diagnostics.Hint, "CRLF")
+}
