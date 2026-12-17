@@ -89,6 +89,12 @@ type TemplateImageJob struct {
 	PullSpeedBPS            int64  `json:"pull_speed_bps" gorm:"column:pull_speed_bps"`
 	RequestJSON             string `json:"request_json" gorm:"column:request_json"`
 	ResultJSON              string `json:"result_json" gorm:"column:result_json"`
+	// AnnouncedStarted records that template.lifecycle.build.started has been
+	// published for this job. It is the only durable evidence that a start
+	// event exists, so build.failed is published only when it is set: deriving
+	// "did we announce a start" from the artifact state at failure time answers
+	// a question about the past with a value that has since changed.
+	AnnouncedStarted bool `json:"announced_started" gorm:"column:announced_started"`
 }
 
 func (TemplateImageJob) TableName() string {
