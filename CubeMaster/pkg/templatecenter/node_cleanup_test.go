@@ -734,3 +734,26 @@ func TestCacheSnapshotStorageStateDropsOldIPAndSkipsRemovedNode(t *testing.T) {
 		t.Fatal("removed node must not be cached by snapshot storage refresh")
 	}
 }
+
+func TestCountUploadingSnapshotsByNode(t *testing.T) {
+	db := newNodeCleanupTestDB(t)
+	ctx := context.Background()
+	rows := []models.SnapshotRecord{
+		{SnapshotID: "jfs-pending", OriginNodeID: "node-a", Backend: constants.SnapshotBackendJFS, Status: StatusReady, RemoteStatus: constants.RemoteStatusPending},
+		{SnapshotID: "cubestor-progress", OriginNodeID: "node-a", Backend: constants.SnapshotBackendCubestor, Status: StatusCreating, RemoteStatus: constants.RemoteStatusInProgress},
+		{SnapshotID: "ready", OriginNodeID: "node-a", Backend: constants.SnapshotBackendJFS, Status: StatusReady, RemoteStatus: constants.RemoteStatusReady},
+		{SnapshotID: "failed", OriginNodeID: "node-a", Backend: constants.SnapshotBackendJFS, Status: StatusFailed, RemoteStatus: constants.RemoteStatusPending},
+		{SnapshotID: "xfs", OriginNodeID: "node-a", Backend: constants.SnapshotBackendXFS, Status: StatusReady, RemoteStatus: ""},
+		{SnapshotID: "other-node", OriginNodeID: "node-b", Backend: constants.SnapshotBackendJFS, Status: StatusReady, RemoteStatus: constants.RemoteStatusPending},
+	}
+	for i := range rows {
+		require.NoError(t, db.Create(&rows[i]).Error)
+	}
+	deleted := models.SnapshotRecord{SnapshotID: "deleted", OriginNodeID: "node-a", Backend: constants.SnapshotBackendJFS, Status: StatusReady, RemoteStatus: constants.RemoteStatusPending}
+	require.NoError(t, db.Create(&deleted).Error)
+	require.NoError(t, db.Delete(&deleted).Error)
+
+	count, err := CountUploadingSnapshotsByNode(ctx, "node-a")
+	require.NoError(t, err)
+	require.Equal(t, int64(2), count)
+}

@@ -70,6 +70,7 @@ var NodeCommand = cli.Command{
 			ArgsUsage: "<node-id> [node-id ...]",
 			Flags: []cli.Flag{
 				cli.BoolFlag{Name: "force", Usage: "skip deletion checks and force-clean residual control-plane records and volume references (isolation still required)"},
+				cli.BoolFlag{Name: "dry-run", Usage: "only check whether node(s) can be deleted"},
 				cli.BoolFlag{Name: "json", Usage: "print raw json response"},
 			},
 			Action: deleteAction,
@@ -264,6 +265,9 @@ func deleteAction(c *cli.Context) error {
 	if err := initNodeHTTP(c); err != nil {
 		return err
 	}
+	if c.Bool("dry-run") {
+		return deleteDryRun(c)
+	}
 
 	var opErr error
 	for _, nodeID := range c.Args() {
@@ -272,6 +276,75 @@ func deleteAction(c *cli.Context) error {
 		}
 	}
 	return opErr
+}
+
+type nodeDeleteCheckView struct {
+	NodeID              string `json:"node_id"`
+	Isolated            bool   `json:"isolated"`
+	CanDelete           bool   `json:"can_delete"`
+	LiveSandboxes       int    `json:"live_sandboxes"`
+	SandboxSpecs        int    `json:"sandbox_specs"`
+	PauseSnapshots      int    `json:"pause_snapshots"`
+	SnapshotRuntimeRefs int64  `json:"snapshot_runtime_refs"`
+	UploadingSnapshots  int64  `json:"uploading_snapshots"`
+	JFSStagingBlocks    uint64 `json:"jfs_staging_blocks"`
+	LiveCheckSkipped    bool   `json:"live_check_skipped,omitempty"`
+}
+
+func deleteDryRun(c *cli.Context) error {
+	var opErr error
+	views := make([]*nodeDeleteCheckView, 0, c.NArg())
+	for _, nodeID := range c.Args() {
+		view, err := checkDeleteOne(c, nodeID)
+		if err != nil {
+			opErr = errors.Join(opErr, fmt.Errorf("delete-check failed: %s: %w", nodeID, err))
+			continue
+		}
+		views = append(views, view)
+		if !view.CanDelete {
+			opErr = errors.Join(opErr, fmt.Errorf("node %s cannot be deleted (isolated=%t, live=%d, specs=%d, paused=%d, snapshot_refs=%d, uploading_snapshots=%d, jfs_staging_blocks=%d)",
+				nodeID, view.Isolated, view.LiveSandboxes, view.SandboxSpecs, view.PauseSnapshots,
+				view.SnapshotRuntimeRefs, view.UploadingSnapshots, view.JFSStagingBlocks))
+		}
+	}
+	if c.Bool("json") {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(views); err != nil {
+			opErr = errors.Join(opErr, err)
+		}
+		return opErr
+	}
+	if len(views) > 0 {
+		printDeleteCheckTable(views)
+	}
+	return opErr
+}
+
+func checkDeleteOne(c *cli.Context, nodeID string) (*nodeDeleteCheckView, error) {
+	requestID := uuid.New().String()
+	host, err := pickHost()
+	if err != nil {
+		return nil, err
+	}
+	reqURL := buildURL(host, fmt.Sprintf("/internal/v1/nodes/%s/delete-check?requestID=%s", url.PathEscape(nodeID), requestID))
+	var view nodeDeleteCheckView
+	if err := doHttpReq(c, reqURL, http.MethodGet, requestID, nil, &view); err != nil {
+		return nil, err
+	}
+	return &view, nil
+}
+
+func printDeleteCheckTable(views []*nodeDeleteCheckView) {
+	w := tabwriter.NewWriter(os.Stdout, 4, 8, 4, ' ', 0)
+	fmt.Fprintln(w, "NODE_ID\tISOLATED\tCAN_DELETE\tLIVE_SANDBOXES\tSANDBOX_SPECS\tPAUSE_SNAPSHOTS\tSNAPSHOT_REFS\tUPLOADING_SNAPSHOTS\tJFS_STAGING_BLOCKS\tLIVE_CHECK_SKIPPED")
+	for _, v := range views {
+		fmt.Fprintf(w, "%s\t%t\t%t\t%d\t%d\t%d\t%d\t%d\t%d\t%t\n",
+			v.NodeID, v.Isolated, v.CanDelete, v.LiveSandboxes, v.SandboxSpecs,
+			v.PauseSnapshots, v.SnapshotRuntimeRefs, v.UploadingSnapshots,
+			v.JFSStagingBlocks, v.LiveCheckSkipped)
+	}
+	_ = w.Flush()
 }
 
 // deleteOne issues DELETE /internal/v1/nodes/{nodeID}?force=... and prints

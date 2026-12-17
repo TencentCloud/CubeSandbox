@@ -34,6 +34,7 @@ type NodeService interface {
 	// before the limit so the result is not silently truncated.
 	ListOperationsByTypes(ctx context.Context, nodeID string, types []string, limit int) ([]model.NodeOperation, error)
 	DeleteNode(ctx context.Context, nodeID string, force bool) (*model.NodeSnapshot, error)
+	CheckDeleteNode(ctx context.Context, nodeID string) (*service.NodeDeleteCheckView, error)
 
 	MarkNodeDown(ctx context.Context, nodeID, operator string) (*service.NodeDispositionState, error)
 	RecoverNode(ctx context.Context, nodeID, operator string) (*service.NodeDispositionState, error)

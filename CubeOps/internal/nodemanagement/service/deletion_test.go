@@ -148,6 +148,7 @@ func TestDeleteNode_HasSandboxes(t *testing.T) {
 
 	client := &fakeLifecycleClient{check: &cubemaster.NodeDeleteCheckResult{
 		NodeID: "node-1", CanDelete: false, LiveSandboxes: 1, SandboxSpecs: 2, PauseSnapshots: 3, SnapshotRuntimeRefs: 4,
+		UploadingSnapshots: 5, JFSStagingBlocks: 6,
 	}}
 	svc.SetNodeLifecycleClient(client)
 
@@ -155,7 +156,7 @@ func TestDeleteNode_HasSandboxes(t *testing.T) {
 	if !errors.Is(err, service.ErrNodeHasSandboxes) {
 		t.Fatalf("expected ErrNodeHasSandboxes, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "live=1, specs=2, paused=3, snapshot_refs=4") {
+	if !strings.Contains(err.Error(), "live=1, specs=2, paused=3, snapshot_refs=4, uploading_snapshots=5, jfs_staging_blocks=6") {
 		t.Fatalf("error should list the blocking counts: %v", err)
 	}
 
@@ -709,5 +710,91 @@ func TestDeleteNode_CleanupDetachedContextAndAudit(t *testing.T) {
 	}
 	if len(ops) == 0 || !strings.Contains(ops[len(ops)-1].Detail, "force_pause_bindings=3") {
 		t.Fatalf("delete audit detail must include force_pause_bindings, got %+v", ops)
+	}
+}
+
+func TestCheckDeleteNode_View(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	registerAndIsolate(t, svc, "node-1")
+
+	client := &fakeLifecycleClient{check: &cubemaster.NodeDeleteCheckResult{
+		NodeID: "node-1", CanDelete: false, LiveSandboxes: 1, SandboxSpecs: 2, PauseSnapshots: 3,
+		SnapshotRuntimeRefs: 4, UploadingSnapshots: 5, JFSStagingBlocks: 6, LiveCheckSkipped: true,
+	}}
+	svc.SetNodeLifecycleClient(client)
+
+	view, err := svc.CheckDeleteNode(ctx, "node-1")
+	if err != nil {
+		t.Fatalf("check delete: %v", err)
+	}
+	if !view.Isolated || view.CanDelete {
+		t.Fatalf("view = %+v, want isolated=true can_delete=false", view)
+	}
+	if view.LiveSandboxes != 1 || view.SandboxSpecs != 2 || view.PauseSnapshots != 3 ||
+		view.SnapshotRuntimeRefs != 4 || view.UploadingSnapshots != 5 || view.JFSStagingBlocks != 6 ||
+		!view.LiveCheckSkipped {
+		t.Fatalf("view counts = %+v", view)
+	}
+	if calls := client.checkCalls(); len(calls) != 1 || !calls[0] {
+		t.Fatalf("healthy node should request live check, got %v", calls)
+	}
+	// The preview is read-only.
+	if _, err := svc.GetNode(ctx, "node-1"); err != nil {
+		t.Fatalf("node should remain after delete-check: %v", err)
+	}
+	if client.cleanupCount() != 0 {
+		t.Fatalf("delete-check must not trigger cleanup")
+	}
+}
+
+func TestCheckDeleteNode_UnisolatedColdNotDelete(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: "node-1", HostIP: "10.0.0.9"}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	client := &fakeLifecycleClient{check: &cubemaster.NodeDeleteCheckResult{NodeID: "node-1", CanDelete: true}}
+	svc.SetNodeLifecycleClient(client)
+
+	view, err := svc.CheckDeleteNode(ctx, "node-1")
+	if err != nil {
+		t.Fatalf("check delete: %v", err)
+	}
+	if view.Isolated || view.CanDelete {
+		t.Fatalf("view = %+v, want can_delete=false when not isolated", view)
+	}
+	if calls := client.checkCalls(); len(calls) != 1 || calls[0] {
+		t.Fatalf("unhealthy node should skip live check, got %v", calls)
+	}
+}
+
+func TestCheckDeleteNode_MarkedDownSkipsLiveCheck(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	registerAndIsolate(t, svc, "node-1")
+	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", model.LabelDisposition, service.DispositionStateDown); err != nil {
+		t.Fatalf("mark down: %v", err)
+	}
+	client := &fakeLifecycleClient{check: &cubemaster.NodeDeleteCheckResult{NodeID: "node-1", CanDelete: true}}
+	svc.SetNodeLifecycleClient(client)
+
+	view, err := svc.CheckDeleteNode(ctx, "node-1")
+	if err != nil {
+		t.Fatalf("check delete: %v", err)
+	}
+	if !view.CanDelete {
+		t.Fatalf("view = %+v, want can_delete=true", view)
+	}
+	if calls := client.checkCalls(); len(calls) != 1 || calls[0] {
+		t.Fatalf("marked-down node should skip live check, got %v", calls)
+	}
+}
+
+func TestCheckDeleteNode_NotFound(t *testing.T) {
+	svc, _ := newTestService(t)
+	_, err := svc.CheckDeleteNode(context.Background(), "no-such-node")
+	if !errors.Is(err, service.ErrNodeNotFound) {
+		t.Fatalf("expected ErrNodeNotFound, got %v", err)
 	}
 }

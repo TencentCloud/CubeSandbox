@@ -50,6 +50,28 @@ func nodeInClusterView(nodeID, nodeIP string) bool {
 	return true
 }
 
+// CountUploadingSnapshotsByNode counts shared snapshots originating from nodeID
+// whose background publish/upload has not reached a terminal state yet.
+func CountUploadingSnapshotsByNode(ctx context.Context, nodeID string) (int64, error) {
+	if !isReady() {
+		return 0, ErrTemplateStoreNotInitialized
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return 0, nil
+	}
+	var count int64
+	if err := store.db.WithContext(ctx).Table(constants.SnapshotTableName).
+		Where("origin_node_id = ? AND status IN ? AND remote_status IN ? AND deleted_at IS NULL",
+			nodeID,
+			[]string{StatusReady, StatusCreating},
+			[]string{constants.RemoteStatusPending, constants.RemoteStatusInProgress}).
+		Count(&count).Error; err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 // CountActiveSnapshotRuntimeRefsByNode counts runtime active bindings pinned to
 // nodeID, including create_pending reservations.
 func CountActiveSnapshotRuntimeRefsByNode(ctx context.Context, nodeID string) (int64, error) {

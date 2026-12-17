@@ -315,11 +315,12 @@ Only isolated nodes with no remaining sandboxes can be deleted. A normal delete 
 ### Recommended sequence
 
 1. Isolate the node: `cubeopscli node isolate <node_id>`.
-2. Wait at least 60 seconds for in-flight scheduling to finish, then destroy all sandboxes on the node (including paused sandboxes).
-3. Stop and disable Cubelet on the host (or remove the compute-node label in Kubernetes and wait for the Pod to stop and its heartbeat to expire) so it cannot register again on restart.
+2. Wait at least 60 seconds for in-flight scheduling to finish, then destroy all sandboxes on the node (including paused sandboxes). You can run `cubeopscli node rm --dry-run <node_id>` to confirm no sandboxes or pending uploads remain.
+3. Stop and disable Cubelet on the host so it cannot register again on restart.
 4. Run `cubeopscli node rm <node_id>`, then verify with `cubeopscli node list` that the node is gone.
 
-> If the node is still online and already empty, you can also run `node rm` before stopping Cubelet. If a node fails while still hosting sandboxes, follow [Handle a down node](#handle-a-down-node) to mark it down and evacuate or destroy its sandboxes first, then run a normal `node rm` (`--force` is not required).
+> - **Kubernetes deployments**: Remove the compute label as described in [Retiring a compute node](./kubernetes/upgrade.md#retiring-a-compute-node); the Operator handles isolation, pre-checks, scale-down, and `node rm` automatically.
+> - **Online delete / failed node**: If the node is still online and already empty, you can run `node rm` before stopping Cubelet. If a node fails while hosting sandboxes, follow [Handle a down node](#handle-a-down-node) to mark it down and evacuate or destroy its sandboxes first, then run a normal `node rm` (`--force` is not required).
 
 ### Delete with cubeopscli
 
@@ -329,12 +330,16 @@ cubeopscli node rm <node_id>
 
 # `rm` is an alias for `delete`; multiple nodes are supported
 cubeopscli node delete <node_id_1> <node_id_2>
+
+# Read-only preflight: prints isolation state and every blocking count
+cubeopscli node rm --dry-run <node_id>
 ```
 
 Batch deletion attempts every node; a single failure does not stop the rest, and errors are summarized at the end.
 
-- **Online node**: verifies both live sandboxes on the host and control-plane records (running sandboxes, paused sandboxes, and snapshot references).
-- **Stopped, unreachable, or `mark-down` node**: skips host connectivity checks and verifies only that control-plane records are clear.
+- `--dry-run` prints isolation state, deletion readiness, and blocking counts without mutating state, exiting non-zero if any node cannot be deleted.
+- **Online node**: verifies live sandboxes on the host, control-plane records (sandboxes, paused snapshots, snapshot references, and uploading snapshots), and JuiceFS local staging blocks.
+- **Stopped, unreachable, or `mark-down` node**: skips host connectivity checks and verifies only the control-plane records above.
 
 In an emergency, forced deletion skips sandbox checks (isolation is still required) and clears residual control-plane sandbox records and volume references:
 

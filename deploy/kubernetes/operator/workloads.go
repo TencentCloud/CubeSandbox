@@ -277,7 +277,7 @@ func (c *controller) reconcileAuxiliaries(ctx context.Context, config *core.Conf
 			continue
 		}
 		if options.retireWorkload(component, node, inScope) && canStart {
-			return true, true, c.retire(ctx, set, node, "none")
+			return true, true, c.retire(ctx, set, node, "none", options)
 		}
 	}
 	return false, false, nil

@@ -34,10 +34,75 @@ type NodeLifecycleClient interface {
 	CleanupDeletedNode(ctx context.Context, nodeID, hostIP string, force bool) (*cubemaster.NodeCleanupResult, error)
 }
 
+// NodeDeleteCheckView is the read-only preflight for deleting one node.
+type NodeDeleteCheckView struct {
+	NodeID              string `json:"node_id"`
+	Isolated            bool   `json:"isolated"`
+	CanDelete           bool   `json:"can_delete"`
+	LiveSandboxes       int    `json:"live_sandboxes"`
+	SandboxSpecs        int    `json:"sandbox_specs"`
+	PauseSnapshots      int    `json:"pause_snapshots"`
+	SnapshotRuntimeRefs int64  `json:"snapshot_runtime_refs"`
+	UploadingSnapshots  int64  `json:"uploading_snapshots"`
+	JFSStagingBlocks    uint64 `json:"jfs_staging_blocks"`
+	LiveCheckSkipped    bool   `json:"live_check_skipped,omitempty"`
+}
+
 const (
 	nodeCleanupAttempts = 3
 	nodeCleanupBackoff  = 500 * time.Millisecond
 )
+
+// CheckDeleteNode reports whether nodeID can be deleted without changing any
+// state. It uses the same CubeMaster check and live-probe semantics as
+// DeleteNode.
+func (svc *NodeService) CheckDeleteNode(ctx context.Context, nodeID string) (*NodeDeleteCheckView, error) {
+	if nodeID == "" {
+		return nil, ErrNodeIDRequired
+	}
+	reg, err := svc.store.GetRegistration(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("%w: %s", ErrNodeNotFound, nodeID)
+		}
+		logging.G(ctx).Errorf("nodemgmt: delete-check get registration failed: node=%s: %v", nodeID, err)
+		return nil, err
+	}
+	labels, err := store.ParseLabelsJSON(reg.LabelsJSON)
+	if err != nil {
+		logging.G(ctx).Errorf("nodemgmt: delete-check labels corrupt: node=%s: %v", nodeID, err)
+		return nil, fmt.Errorf("%w: %v", ErrLabelsJSONCorrupt, err)
+	}
+	before, err := svc.getNodeFromRedisOrDB(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("%w: %s", ErrNodeNotFound, nodeID)
+		}
+		return nil, err
+	}
+	client := svc.lifecycleClient()
+	if client == nil {
+		return nil, fmt.Errorf("%w: CubeMaster lifecycle client is not configured", ErrSandboxCheckFailed)
+	}
+	markedDown := strings.EqualFold(strings.TrimSpace(labels[model.LabelDisposition]), DispositionStateDown)
+	check, err := client.CheckNodeDelete(ctx, nodeID, before.Healthy && !markedDown)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrSandboxCheckFailed, err)
+	}
+	isolated := schedulingDisabledFromLabels(labels)
+	return &NodeDeleteCheckView{
+		NodeID:              nodeID,
+		Isolated:            isolated,
+		CanDelete:           isolated && check.CanDelete,
+		LiveSandboxes:       check.LiveSandboxes,
+		SandboxSpecs:        check.SandboxSpecs,
+		PauseSnapshots:      check.PauseSnapshots,
+		SnapshotRuntimeRefs: check.SnapshotRuntimeRefs,
+		UploadingSnapshots:  check.UploadingSnapshots,
+		JFSStagingBlocks:    check.JFSStagingBlocks,
+		LiveCheckSkipped:    check.LiveCheckSkipped,
+	}, nil
+}
 
 // DeleteNode removes the node's control-plane metadata. The node must be
 // isolated and — unless force — pass CubeMaster's delete check. CubeMaster is
@@ -90,8 +155,8 @@ func (svc *NodeService) DeleteNode(ctx context.Context, nodeID string, force boo
 				return nil, fmt.Errorf("%w: %v; restore CubeMaster connectivity and retry, or retry with force=true", ErrSandboxCheckFailed, err)
 			}
 			if !check.CanDelete {
-				return nil, fmt.Errorf("%w (live=%d, specs=%d, paused=%d, snapshot_refs=%d); clean them up first and retry, or use --force to bypass the check",
-					ErrNodeHasSandboxes, check.LiveSandboxes, check.SandboxSpecs, check.PauseSnapshots, check.SnapshotRuntimeRefs)
+				return nil, fmt.Errorf("%w (live=%d, specs=%d, paused=%d, snapshot_refs=%d, uploading_snapshots=%d, jfs_staging_blocks=%d); clean them up first and retry, or use --force to bypass the check",
+					ErrNodeHasSandboxes, check.LiveSandboxes, check.SandboxSpecs, check.PauseSnapshots, check.SnapshotRuntimeRefs, check.UploadingSnapshots, check.JFSStagingBlocks)
 			}
 		}
 	} else {

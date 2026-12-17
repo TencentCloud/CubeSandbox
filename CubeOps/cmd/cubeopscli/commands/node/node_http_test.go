@@ -354,3 +354,82 @@ func TestDispositionActionsInitializeHTTPFromContext(t *testing.T) {
 		})
 	}
 }
+
+var deleteFlags = []cli.Flag{
+	cli.BoolFlag{Name: "force"},
+	cli.BoolFlag{Name: "dry-run"},
+	cli.BoolFlag{Name: "json"},
+}
+
+func TestDeleteDryRun_TableSuccess(t *testing.T) {
+	body := map[string]any{
+		"node_id": "node-1", "isolated": true, "can_delete": true,
+		"live_sandboxes": 0, "sandbox_specs": 0, "pause_snapshots": 0,
+		"snapshot_runtime_refs": 0, "uploading_snapshots": 0, "jfs_staging_blocks": 0,
+	}
+	srv, cap, h, p := setupCaptureServer(t, body)
+	defer srv.Close()
+	ctx := newCommandContext(t, "delete", deleteFlags, h, p, []string{"--dry-run", "node-1"})
+
+	var err error
+	out := captureStdout(t, func() { err = deleteAction(ctx) })
+	assert.NoError(t, err)
+	assert.Equal(t, http.MethodGet, cap.method)
+	assert.Equal(t, "/internal/v1/nodes/node-1/delete-check", cap.path)
+	assert.Contains(t, out, "CAN_DELETE")
+	assert.Contains(t, out, "UPLOADING_SNAPSHOTS")
+	assert.Contains(t, out, "JFS_STAGING_BLOCKS")
+	assert.Contains(t, out, "node-1")
+}
+
+func TestDeleteDryRun_BlockedReturnsError(t *testing.T) {
+	body := map[string]any{
+		"node_id": "node-1", "isolated": true, "can_delete": false,
+		"live_sandboxes": 1, "sandbox_specs": 2, "pause_snapshots": 3,
+		"snapshot_runtime_refs": 4, "uploading_snapshots": 5, "jfs_staging_blocks": 6,
+	}
+	srv, cap, h, p := setupCaptureServer(t, body)
+	defer srv.Close()
+	ctx := newCommandContext(t, "delete", deleteFlags, h, p, []string{"--dry-run", "node-1"})
+
+	var err error
+	out := captureStdout(t, func() { err = deleteAction(ctx) })
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot be deleted")
+	assert.Contains(t, err.Error(), "uploading_snapshots=5")
+	assert.Contains(t, err.Error(), "jfs_staging_blocks=6")
+	assert.Equal(t, http.MethodGet, cap.method)
+	assert.Equal(t, "/internal/v1/nodes/node-1/delete-check", cap.path)
+	assert.Contains(t, out, "node-1")
+}
+
+func TestDeleteDryRun_AllQueriesFailNoTable(t *testing.T) {
+	srv, h, p := setupStubServer(t, 500, "internal error")
+	defer srv.Close()
+	ctx := newCommandContext(t, "delete", deleteFlags, h, p, []string{"--dry-run", "node-1"})
+
+	var err error
+	out := captureStdout(t, func() { err = deleteAction(ctx) })
+	assert.Error(t, err)
+	assert.Empty(t, out)
+}
+
+func TestDeleteDryRun_JSON(t *testing.T) {
+	body := map[string]any{
+		"node_id": "node-1", "isolated": true, "can_delete": true,
+		"uploading_snapshots": 0, "jfs_staging_blocks": 0,
+	}
+	srv, _, h, p := setupCaptureServer(t, body)
+	defer srv.Close()
+	ctx := newCommandContext(t, "delete", deleteFlags, h, p, []string{"--dry-run", "--json", "node-1"})
+
+	var err error
+	out := captureStdout(t, func() { err = deleteAction(ctx) })
+	assert.NoError(t, err)
+	var views []map[string]any
+	assert.NoError(t, json.Unmarshal([]byte(out), &views))
+	if assert.Len(t, views, 1) {
+		assert.Equal(t, "node-1", views[0]["node_id"])
+		assert.Equal(t, true, views[0]["can_delete"])
+	}
+}

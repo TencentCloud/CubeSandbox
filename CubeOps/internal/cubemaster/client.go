@@ -525,6 +525,9 @@ type NodeDeleteCheckResult struct {
 	SandboxSpecs        int    `json:"sandbox_specs"`
 	PauseSnapshots      int    `json:"pause_snapshots"`
 	SnapshotRuntimeRefs int64  `json:"snapshot_runtime_refs"`
+	UploadingSnapshots  int64  `json:"uploading_snapshots"`
+	JFSStagingBlocks    uint64 `json:"jfs_staging_blocks"`
+	LiveCheckSkipped    bool   `json:"live_check_skipped,omitempty"`
 }
 
 // NodeCleanupResult summarizes CubeMaster's post-delete metadata cleanup.

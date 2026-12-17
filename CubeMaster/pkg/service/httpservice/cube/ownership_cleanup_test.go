@@ -29,6 +29,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	protoerrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 func newCleanupTestStores(t *testing.T) *gorm.DB {
@@ -57,12 +58,15 @@ func TestHandleNodeDeleteCheck(t *testing.T) {
 	require.NoError(t, err)
 
 	origCount := countSnapshotRuntimeRefsByNodeFn
+	origUploading := countUploadingSnapshotsByNodeFn
 	origList := listNodeSandboxesFn
 	t.Cleanup(func() {
 		countSnapshotRuntimeRefsByNodeFn = origCount
+		countUploadingSnapshotsByNodeFn = origUploading
 		listNodeSandboxesFn = origList
 	})
 	countSnapshotRuntimeRefsByNodeFn = func(context.Context, string) (int64, error) { return 1, nil }
+	countUploadingSnapshotsByNodeFn = func(context.Context, string) (int64, error) { return 0, nil }
 
 	call := func(checkLive string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
@@ -112,14 +116,19 @@ func TestHandleNodeDeleteCheck(t *testing.T) {
 	require.Equal(t, 1, got.PauseSnapshots)
 	require.Zero(t, got.SandboxSpecs)
 
-	// Cubelet failure fails closed.
+	// An unreachable Cubelet skips only live checks; control-plane counts still gate.
 	listNodeSandboxesFn = func(context.Context, *sandboxtypes.ListCubeSandboxReq) *sandboxtypes.ListCubeSandboxRes {
 		return &sandboxtypes.ListCubeSandboxRes{
 			Ret: &sandboxtypes.Ret{RetCode: int(errorcode.ErrorCode_ReqCubeAPIFailed), RetMsg: "cubelet unreachable"},
 		}
 	}
 	w = call("true")
-	require.Equal(t, http.StatusBadGateway, w.Code)
+	require.Equal(t, http.StatusOK, w.Code)
+	decodeJSON(t, w, &got)
+	require.True(t, got.LiveCheckSkipped)
+	require.False(t, got.CanDelete)
+	require.Equal(t, 1, got.PauseSnapshots)
+	require.Zero(t, got.LiveSandboxes)
 }
 
 func TestHandleNodeCleanup_ForceDestroysOrphansAndReleasesVolumes(t *testing.T) {
@@ -294,12 +303,15 @@ func TestHandleNodeDeleteCheck_CountsUnrecordedLocalPausedSandbox(t *testing.T) 
 	gin.SetMode(gin.TestMode)
 	newCleanupTestStores(t)
 	origCount := countSnapshotRuntimeRefsByNodeFn
+	origUploading := countUploadingSnapshotsByNodeFn
 	origList := listNodeSandboxesFn
 	t.Cleanup(func() {
 		countSnapshotRuntimeRefsByNodeFn = origCount
+		countUploadingSnapshotsByNodeFn = origUploading
 		listNodeSandboxesFn = origList
 	})
 	countSnapshotRuntimeRefsByNodeFn = func(context.Context, string) (int64, error) { return 0, nil }
+	countUploadingSnapshotsByNodeFn = func(context.Context, string) (int64, error) { return 0, nil }
 	listNodeSandboxesFn = func(context.Context, *sandboxtypes.ListCubeSandboxReq) *sandboxtypes.ListCubeSandboxRes {
 		return &sandboxtypes.ListCubeSandboxRes{
 			Ret: &sandboxtypes.Ret{RetCode: int(errorcode.ErrorCode_Success)},
@@ -401,4 +413,121 @@ func TestHandleNodeCleanup_RefusesActiveSchedulableNode(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.True(t, called)
 	_ = ctx
+}
+
+func TestHandleNodeDeleteCheck_UploadingSnapshotsAndJFSStagingBlocks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	newCleanupTestStores(t)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-d", IP: "10.0.0.7", Healthy: true})
+
+	origCount := countSnapshotRuntimeRefsByNodeFn
+	origUploading := countUploadingSnapshotsByNodeFn
+	origList := listNodeSandboxesFn
+	origMetrics := getStorageMetricsFn
+	t.Cleanup(func() {
+		countSnapshotRuntimeRefsByNodeFn = origCount
+		countUploadingSnapshotsByNodeFn = origUploading
+		listNodeSandboxesFn = origList
+		getStorageMetricsFn = origMetrics
+	})
+	countSnapshotRuntimeRefsByNodeFn = func(context.Context, string) (int64, error) { return 0, nil }
+	countUploadingSnapshotsByNodeFn = func(context.Context, string) (int64, error) { return 1, nil }
+	listNodeSandboxesFn = func(context.Context, *sandboxtypes.ListCubeSandboxReq) *sandboxtypes.ListCubeSandboxRes {
+		return &sandboxtypes.ListCubeSandboxRes{Ret: &sandboxtypes.Ret{RetCode: int(errorcode.ErrorCode_Success)}}
+	}
+	metricsCalled := false
+	getStorageMetricsFn = func(_ context.Context, addr string, req *cubebox.GetStorageMetricsRequest) (*cubebox.GetStorageMetricsResponse, error) {
+		metricsCalled = true
+		require.NotEmpty(t, addr)
+		require.NotNil(t, req)
+		return &cubebox.GetStorageMetricsResponse{
+			Ret:     &protoerrorcode.Ret{RetCode: protoerrorcode.ErrorCode_Success},
+			Metrics: map[string]uint64{"jfs_staging_blocks": 3},
+		}, nil
+	}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/internal/v1/nodes/node-d/delete-check?check_live=true", nil)
+	c.Params = gin.Params{{Key: "node_id", Value: "node-d"}}
+	handleNodeDeleteCheck(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	var got nodeDeleteCheckResult
+	decodeJSON(t, w, &got)
+	require.True(t, metricsCalled)
+	require.Equal(t, int64(1), got.UploadingSnapshots)
+	require.Equal(t, uint64(3), got.JFSStagingBlocks)
+	require.False(t, got.CanDelete)
+	require.False(t, got.LiveCheckSkipped)
+
+	countUploadingSnapshotsByNodeFn = func(context.Context, string) (int64, error) { return 0, nil }
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/internal/v1/nodes/node-d/delete-check?check_live=true", nil)
+	c.Params = gin.Params{{Key: "node_id", Value: "node-d"}}
+	handleNodeDeleteCheck(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	decodeJSON(t, w, &got)
+	require.Zero(t, got.UploadingSnapshots)
+	require.Equal(t, uint64(3), got.JFSStagingBlocks)
+	require.False(t, got.CanDelete, "jfs staging blocks must block deletion")
+}
+
+func TestHandleNodeDeleteCheck_UnreachableCubeletSkipsLiveChecks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	newCleanupTestStores(t)
+
+	origCount := countSnapshotRuntimeRefsByNodeFn
+	origUploading := countUploadingSnapshotsByNodeFn
+	origList := listNodeSandboxesFn
+	origMetrics := getStorageMetricsFn
+	t.Cleanup(func() {
+		countSnapshotRuntimeRefsByNodeFn = origCount
+		countUploadingSnapshotsByNodeFn = origUploading
+		listNodeSandboxesFn = origList
+		getStorageMetricsFn = origMetrics
+	})
+	countSnapshotRuntimeRefsByNodeFn = func(context.Context, string) (int64, error) { return 0, nil }
+	countUploadingSnapshotsByNodeFn = func(context.Context, string) (int64, error) { return 0, nil }
+	listNodeSandboxesFn = func(context.Context, *sandboxtypes.ListCubeSandboxReq) *sandboxtypes.ListCubeSandboxRes {
+		return &sandboxtypes.ListCubeSandboxRes{
+			Ret: &sandboxtypes.Ret{RetCode: int(errorcode.ErrorCode_ReqCubeAPIFailed), RetMsg: "cubelet unreachable"},
+		}
+	}
+	metricsCalled := false
+	getStorageMetricsFn = func(context.Context, string, *cubebox.GetStorageMetricsRequest) (*cubebox.GetStorageMetricsResponse, error) {
+		metricsCalled = true
+		return &cubebox.GetStorageMetricsResponse{Ret: &protoerrorcode.Ret{RetCode: protoerrorcode.ErrorCode_Success}}, nil
+	}
+
+	call := func() nodeDeleteCheckResult {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/internal/v1/nodes/node-d/delete-check?check_live=true", nil)
+		c.Params = gin.Params{{Key: "node_id", Value: "node-d"}}
+		handleNodeDeleteCheck(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		var got nodeDeleteCheckResult
+		decodeJSON(t, w, &got)
+		return got
+	}
+
+	got := call()
+	require.True(t, got.LiveCheckSkipped)
+	require.True(t, got.CanDelete)
+	require.False(t, metricsCalled)
+
+	countUploadingSnapshotsByNodeFn = func(context.Context, string) (int64, error) { return 1, nil }
+	got = call()
+	require.True(t, got.LiveCheckSkipped)
+	require.False(t, got.CanDelete, "control-plane blockers must still fail closed")
+	require.Equal(t, int64(1), got.UploadingSnapshots)
+
+	countUploadingSnapshotsByNodeFn = func(context.Context, string) (int64, error) { return 0, errors.New("db down") }
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/internal/v1/nodes/node-d/delete-check?check_live=false", nil)
+	c.Params = gin.Params{{Key: "node_id", Value: "node-d"}}
+	handleNodeDeleteCheck(c)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
 }

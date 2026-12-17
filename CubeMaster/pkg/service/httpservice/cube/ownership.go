@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
@@ -30,6 +31,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	protoerrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 const ownershipMaxItems = 1000
@@ -37,6 +39,8 @@ const ownershipMaxItems = 1000
 var (
 	listNodeSandboxesFn              = sandbox.ListSandboxWithFailOnError
 	countSnapshotRuntimeRefsByNodeFn = templatecenter.CountActiveSnapshotRuntimeRefsByNode
+	countUploadingSnapshotsByNodeFn  = templatecenter.CountUploadingSnapshotsByNode
+	getStorageMetricsFn              = cubelet.GetStorageMetrics
 	releaseSnapshotRuntimeRefsFn     = templatecenter.ReleaseSnapshotRuntimeRefsByNode
 	cleanupDeletedNodeFn             = templatecenter.CleanupDeletedNode
 )
@@ -312,10 +316,14 @@ type nodeDeleteCheckResult struct {
 	SandboxSpecs        int    `json:"sandbox_specs"`
 	PauseSnapshots      int    `json:"pause_snapshots"`
 	SnapshotRuntimeRefs int64  `json:"snapshot_runtime_refs"`
+	UploadingSnapshots  int64  `json:"uploading_snapshots"`
+	JFSStagingBlocks    uint64 `json:"jfs_staging_blocks"`
+	LiveCheckSkipped    bool   `json:"live_check_skipped,omitempty"`
 }
 
 // handleNodeDeleteCheck reports whether a node is free of sandbox state so
-// CubeOps can gate node deletion with an actionable breakdown.
+// CubeOps can gate node deletion with an actionable breakdown. Control-plane
+// checks always run; an unreachable Cubelet skips only the live checks.
 func handleNodeDeleteCheck(c *gin.Context) {
 	nodeID := strings.TrimSpace(c.Param("node_id"))
 	if nodeID == "" {
@@ -337,33 +345,6 @@ func handleNodeDeleteCheck(c *gin.Context) {
 			pausedIDs[rec.SandboxID] = struct{}{}
 		}
 	}
-	if checkLive {
-		rsp := listNodeSandboxesFn(ctx, &sandboxtypes.ListCubeSandboxReq{
-			RequestID:         uuid.NewString(),
-			HostID:            nodeID,
-			InstanceType:      cubebox.InstanceType_cubebox.String(),
-			SkipPauseBindings: true,
-		})
-		if rsp == nil || rsp.Ret == nil || rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
-			msg := "list node sandboxes failed"
-			if rsp != nil && rsp.Ret != nil && strings.TrimSpace(rsp.Ret.RetMsg) != "" {
-				msg = rsp.Ret.RetMsg
-			}
-			c.JSON(http.StatusBadGateway, gin.H{"error": msg})
-			return
-		}
-		for _, item := range rsp.Data {
-			if item == nil {
-				continue
-			}
-			if item.Status == int32(cubebox.ContainerState_CONTAINER_PAUSED) {
-				if _, recorded := pausedIDs[item.SandboxID]; recorded {
-					continue
-				}
-			}
-			result.LiveSandboxes++
-		}
-	}
 	specs, err := sandboxspec.ListByHost(ctx, nodeID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -376,9 +357,60 @@ func handleNodeDeleteCheck(c *gin.Context) {
 		return
 	}
 	result.SnapshotRuntimeRefs = refs
+	uploading, err := countUploadingSnapshotsByNodeFn(ctx, nodeID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	result.UploadingSnapshots = uploading
+	if checkLive {
+		rsp := listNodeSandboxesFn(ctx, &sandboxtypes.ListCubeSandboxReq{
+			RequestID:         uuid.NewString(),
+			HostID:            nodeID,
+			InstanceType:      cubebox.InstanceType_cubebox.String(),
+			SkipPauseBindings: true,
+		})
+		if rsp == nil || rsp.Ret == nil || rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
+			result.LiveCheckSkipped = true
+		} else {
+			for _, item := range rsp.Data {
+				if item == nil {
+					continue
+				}
+				if item.Status == int32(cubebox.ContainerState_CONTAINER_PAUSED) {
+					if _, recorded := pausedIDs[item.SandboxID]; recorded {
+						continue
+					}
+				}
+				result.LiveSandboxes++
+			}
+			result.JFSStagingBlocks = readNodeJFSStagingBlocks(ctx, nodeID)
+		}
+	}
 	result.CanDelete = result.LiveSandboxes == 0 && result.SandboxSpecs == 0 &&
-		result.PauseSnapshots == 0 && result.SnapshotRuntimeRefs == 0
+		result.PauseSnapshots == 0 && result.SnapshotRuntimeRefs == 0 &&
+		result.UploadingSnapshots == 0 && result.JFSStagingBlocks == 0
 	c.JSON(http.StatusOK, result)
+}
+
+func readNodeJFSStagingBlocks(ctx context.Context, nodeID string) uint64 {
+	n, ok := localcache.GetNode(nodeID)
+	if !ok || n == nil || strings.TrimSpace(n.HostIP()) == "" {
+		return 0
+	}
+	metricsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	rsp, err := getStorageMetricsFn(metricsCtx, cubelet.GetCubeletAddr(n.HostIP()), &cubebox.GetStorageMetricsRequest{
+		RequestID: uuid.NewString(),
+	})
+	if err != nil {
+		log.G(ctx).Warnf("delete-check: get storage metrics failed: node=%s: %v", nodeID, err)
+		return 0
+	}
+	if rsp == nil || rsp.Ret == nil || rsp.Ret.RetCode != protoerrorcode.ErrorCode_Success {
+		return 0
+	}
+	return rsp.Metrics["jfs_staging_blocks"]
 }
 
 type nodeCleanupRequest struct {
