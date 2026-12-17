@@ -9,7 +9,17 @@ Wants=cube-sandbox-cubelet.service
 Wants=cube-sandbox-ops-agent.service
 Wants=cube-sandbox-cube-proxy.service cube-sandbox-coredns.service
 Wants=cube-sandbox-dns.service cube-sandbox-webui.service
-Wants=cube-sandbox-cube-egress-net.service cube-sandbox-cube-egress.service
+# cube-egress carries the sandbox egress path (MITM proxy + 9091 admin API);
+# a failed start must not pass silently. Requires= makes a failed egress start
+# job fail this target, so `systemctl restart cube-sandbox-control.target`
+# reports the failure instead of exiting 0 while egress sits failed (#2731).
+# Requires= does not stop this target on later runtime failures; the unit's
+# own Restart=/start-limit plus quickcheck handle that. cube-egress-net stays
+# a Want= on purpose (see cube-sandbox-cube-egress.service: missing TPROXY
+# rules degrade interception, but the container and its admin API keep
+# running, and quickcheck reports the missing rules).
+Requires=cube-sandbox-cube-egress.service
+Wants=cube-sandbox-cube-egress-net.service
 AllowIsolate=no
 
 [Install]

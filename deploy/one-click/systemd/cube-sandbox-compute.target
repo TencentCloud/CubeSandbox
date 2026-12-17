@@ -3,7 +3,11 @@ Description=Cube Sandbox compute-node stack
 After=network-online.target
 Wants=network-online.target
 Wants=cube-sandbox-cubelet.service
-Wants=cube-sandbox-cube-egress-net.service cube-sandbox-cube-egress.service
+# Same Requires=/Wants= split as cube-sandbox-control.target (issue #2731):
+# restart must fail loudly when cube-egress cannot start; cube-egress-net
+# stays a Want= by documented design.
+Requires=cube-sandbox-cube-egress.service
+Wants=cube-sandbox-cube-egress-net.service
 Wants=cube-sandbox-ops-agent.service
 AllowIsolate=no
 

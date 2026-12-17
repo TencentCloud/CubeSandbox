@@ -165,6 +165,8 @@ sudo systemctl start cube-sandbox-compute.target
 
 说明：安装时已经执行过 `enable --now`，一般不需要再手工 `enable`。
 
+注意：`cube-sandbox-cube-egress.service` 是两个角色 target 的 `Requires=` 依赖。若 egress 启动失败（例如系统重启后找不到安装期使用的 openssl），`systemctl start/restart cube-sandbox-control.target`（或 `cube-sandbox-compute.target`）会直接报错 "A dependency job for ... failed"，不再静默返回成功。此时先执行 `systemctl status cube-sandbox-cube-egress.service` 查看原因；若安装时 openssl 来自 conda 等非系统路径，请在 `/usr/local/services/cubetoolbox/.one-click.env` 中将 `CUBE_OPENSSL_BIN` 指向该 openssl 的绝对路径（正常安装时已自动记录，无需手工设置）。`cube-sandbox-cube-egress-net.service` 保持 `Wants=` 依赖：TPROXY 规则缺失时 egress 容器与 9091 管理 API 仍可用，由 quickcheck 提示规则缺失；egress 运行期故障也不会拖停整个 target，仍由单元自身的 Restart/quickcheck 兜底。
+
 ### 5.3 停止角色服务
 
 控制节点：

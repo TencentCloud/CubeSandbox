@@ -2515,6 +2515,23 @@ case "${MIRROR}" in
   *) die "unsupported MIRROR: ${MIRROR} (expected empty or cn)" ;;
 esac
 upsert_env_kv "${RUNTIME_ENV_FILE}" "MIRROR" "${MIRROR}"
+# Record the openssl binary resolved while the installer's PATH was active.
+# Boot-time units do not inherit that PATH (e.g. a conda environment active at
+# install but not after restart/reboot, #2731); cube-egress-prepare.sh then
+# resolves CUBE_OPENSSL_BIN first, falling back to PATH / well-known locations
+# when the recorded path stops being executable. An operator-provided
+# CUBE_OPENSSL_BIN (custom build) wins and must be executable.
+if [[ -n "${CUBE_OPENSSL_BIN:-}" ]]; then
+  resolved_openssl_bin="${CUBE_OPENSSL_BIN}"
+else
+  resolved_openssl_bin="$(command -v openssl 2>/dev/null || true)"
+fi
+if [[ -n "${resolved_openssl_bin}" ]]; then
+  if [[ ! -x "${resolved_openssl_bin}" ]]; then
+    die "CUBE_OPENSSL_BIN='${resolved_openssl_bin}' is not executable; fix or unset it before installing"
+  fi
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPENSSL_BIN" "${resolved_openssl_bin}"
+fi
 if [[ -n "${CUBE_SANDBOX_NODE_IP:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_NODE_IP" "${CUBE_SANDBOX_NODE_IP}"
 fi

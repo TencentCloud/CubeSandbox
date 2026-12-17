@@ -30,6 +30,47 @@ require_cmd() {
   command -v "${cmd}" >/dev/null 2>&1 || die "required command not found: ${cmd}"
 }
 
+# resolve_openssl prints the path of an openssl binary usable from boot-time
+# systemd units, exiting non-zero if none can be found.
+#
+# Install time runs with the operator's interactive PATH, which may pick
+# openssl from a conda or other non-system environment. Boot-time units do not
+# inherit that PATH, so after a restart or reboot the binary silently
+# disappears and cube-egress-prepare.sh fails (issue #2731). Resolution order:
+#   1. CUBE_OPENSSL_BIN: absolute path recorded by install.sh while the
+#      installer PATH still resolved openssl (an operator-provided custom
+#      build wins),
+#   2. openssl on the current PATH,
+#   3. well-known system locations (override with CUBE_OPENSSL_FALLBACK_PATHS).
+resolve_openssl() {
+  local candidate
+  if [[ -n "${CUBE_OPENSSL_BIN:-}" ]]; then
+    if [[ -x "${CUBE_OPENSSL_BIN}" ]]; then
+      printf '%s\n' "${CUBE_OPENSSL_BIN}"
+      return 0
+    fi
+    log "WARNING: CUBE_OPENSSL_BIN='${CUBE_OPENSSL_BIN}' is missing or not executable; ignoring it"
+  fi
+  if candidate="$(command -v openssl)"; then
+    printf '%s\n' "${candidate}"
+    return 0
+  fi
+  local -a fallbacks
+  if [[ -n "${CUBE_OPENSSL_FALLBACK_PATHS:-}" ]]; then
+    read -r -a fallbacks <<<"${CUBE_OPENSSL_FALLBACK_PATHS}"
+  else
+    fallbacks=(/usr/bin/openssl /usr/local/bin/openssl /bin/openssl /usr/local/sbin/openssl)
+  fi
+  for candidate in "${fallbacks[@]}"; do
+    if [[ -x "${candidate}" ]]; then
+      log "openssl not found on PATH; using ${candidate}"
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  die "openssl not found on PATH or in well-known locations; install openssl system-wide or set CUBE_OPENSSL_BIN=/path/to/openssl in ${ENV_FILE}"
+}
+
 require_root() {
   if [[ "${EUID}" -ne 0 ]]; then
     die "this script must run as root"

@@ -32,7 +32,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"
 
 require_root
-require_cmd openssl
+# Boot-time units run without the operator's interactive PATH: openssl may
+# live in a conda or other environment active at install but not after a
+# restart or reboot (#2731). resolve_openssl prefers the install-time absolute
+# path recorded in .one-click.env (CUBE_OPENSSL_BIN) before falling back to
+# PATH and well-known system locations.
+OPENSSL_BIN="$(resolve_openssl)"
 require_cmd curl
 
 CA_DIR="${CUBE_EGRESS_CA_DIR:-/etc/cube/ca}"
@@ -98,16 +103,16 @@ fetch_compute_ca_from_master() {
   download_ca_from_master "cube-root-ca.crt" "${tmp_crt}"
   download_ca_from_master "cube-root-ca.key" "${tmp_key}"
 
-  if cert_pubhash="$(openssl x509 -in "${tmp_crt}" -noout -pubkey \
-    | openssl pkey -pubin -outform DER \
-    | openssl dgst -sha256)"; then
+  if cert_pubhash="$("${OPENSSL_BIN}" x509 -in "${tmp_crt}" -noout -pubkey \
+    | "${OPENSSL_BIN}" pkey -pubin -outform DER \
+    | "${OPENSSL_BIN}" dgst -sha256)"; then
     :
   else
     die "downloaded cube-root-ca.crt is not a parseable certificate"
   fi
 
-  if key_pubhash="$(openssl pkey -in "${tmp_key}" -pubout -outform DER \
-    | openssl dgst -sha256)"; then
+  if key_pubhash="$("${OPENSSL_BIN}" pkey -in "${tmp_key}" -pubout -outform DER \
+    | "${OPENSSL_BIN}" dgst -sha256)"; then
     :
   else
     die "downloaded cube-root-ca.key is not a parseable private key"
@@ -152,8 +157,8 @@ prompt = no
 [req_distinguished_name]
 EOF
 
-  openssl ecparam -name prime256v1 -genkey -noout -out "${tmp_key}"
-  openssl req -x509 -new -key "${tmp_key}" \
+  "${OPENSSL_BIN}" ecparam -name prime256v1 -genkey -noout -out "${tmp_key}"
+  "${OPENSSL_BIN}" req -x509 -new -key "${tmp_key}" \
     -sha256 -days 3650 \
     -config "${tmp_cnf}" \
     -subj '/CN=CubeSandbox Egress MITM CA' \
@@ -180,7 +185,7 @@ else
   tmp_pkey="$(mktemp -p "${CA_DIR}" .ph.key.XXXXXX)"
   tmp_pcrt="$(mktemp -p "${CA_DIR}" .ph.crt.XXXXXX)"
   trap 'rm -f "${tmp_pkey}" "${tmp_pcrt}"' EXIT
-  openssl req -x509 \
+  "${OPENSSL_BIN}" req -x509 \
     -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -days 36500 -nodes -batch \
     -subj '/CN=cube-proxy-placeholder' \
