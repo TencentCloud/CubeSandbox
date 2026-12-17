@@ -451,7 +451,7 @@ func GetTemplateImageJobInfo(ctx context.Context, jobID string) (*types.Template
 	}
 	overlayTemplateImageJobPullProgress(ctx, info)
 	if info.Status == JobStatusFailed && (isCreateRedoJobOperation(info.Operation) || info.Operation == JobOperationCommit) {
-		info.Diagnostics = buildDiagnosticsForJob(ctx, record)
+		info.Diagnostics = buildDiagnosticsForJob(record)
 	}
 	return info, nil
 }

@@ -81,11 +81,7 @@ func AppSnapshot(ctx context.Context, calleeEp string,
 	}
 	defer conn.Close()
 	c := cubebox.NewCubeboxMgrClient(conn.Value())
-	rpcCtx = telemetry.InjectGRPC(rpcCtx)
-	if observe, ok := ctx.Value(buildObserverKey{}).(func(string, string)); ok {
-		return snapshotWithObserver(rpcCtx, c, req, observe)
-	}
-	return c.AppSnapshot(rpcCtx, req)
+	return c.AppSnapshot(telemetry.InjectGRPC(rpcCtx), req)
 }
 
 func appSnapshotContext(ctx context.Context, timeoutInSec int) (context.Context, context.CancelFunc) {
@@ -100,11 +96,7 @@ func CommitSandbox(ctx context.Context, calleeEp string,
 	}
 	defer conn.Close()
 	c := cubebox.NewCubeboxMgrClient(conn.Value())
-	rpcCtx := telemetry.InjectGRPC(ctx)
-	if observe, ok := ctx.Value(buildObserverKey{}).(func(string, string)); ok {
-		return commitWithObserver(rpcCtx, c, req, observe)
-	}
-	return c.CommitSandbox(rpcCtx, req)
+	return c.CommitSandbox(telemetry.InjectGRPC(ctx), req)
 }
 
 func RollbackSandbox(ctx context.Context, calleeEp string,
@@ -200,6 +192,21 @@ func GetSandboxEvents(ctx context.Context, calleeEp string,
 	defer cancel()
 
 	return c.GetSandboxEvents(ctx, req)
+}
+
+func GetTemplateBuildLogs(ctx context.Context, calleeEp string,
+	req *cubebox.GetTemplateBuildLogsRequest) (*cubebox.GetTemplateBuildLogsResponse, error) {
+	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
+	if err != nil {
+		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
+	}
+	defer conn.Close()
+	c := cubebox.NewCubeboxMgrClient(conn.Value())
+	ctx, cancel := context.WithTimeout(ctx,
+		time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec)*time.Second)
+	defer cancel()
+
+	return c.GetTemplateBuildLogs(ctx, req)
 }
 
 func List(ctx context.Context, calleeEp string,

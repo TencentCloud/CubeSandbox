@@ -129,6 +129,8 @@ var (
 // single source of truth, queried by templateID/snapshotID at restore/cleanup
 // time.
 type ReplicaStatus struct {
+	buildTail *buildTail // transient until the terminal job update
+
 	NodeID            string `json:"node_id"`
 	NodeIP            string `json:"node_ip"`
 	TemplateVariantID string `json:"template_variant_id,omitempty"`
@@ -203,7 +205,6 @@ func templateInfoFromDefinition(def models.TemplateDefinition) TemplateInfo {
 type replicaRunOptions struct {
 	ArtifactID string
 	JobID      string
-	logPhase   string
 }
 
 type definitionCreateOptions struct {
@@ -1133,29 +1134,22 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		}
 		cubeletReq.Annotations[constants.CubeAnnotationRuntimeCAEnv] = raw
 	}
-	phase := opts.logPhase
-	if phase == "" {
-		phase = JobPhaseCreatingTemplate
+	if opts.JobID != "" {
+		// Make this attempt discoverable from any Master before the RPC.
+		// A best-effort progress write must not overwrite a healthy replica.
+		if err := upsertReplicaKeepingReady(rpcCtx, templateID, req.InstanceType, replica); err != nil {
+			log.G(ctx).Warnf("cannot publish snapshot progress for job %s: %v", opts.JobID, err)
+		}
 	}
-	rpcCtx, flushLogs := observeBuildLogs(rpcCtx, opts.JobID, target, phase)
-	defer flushLogs()
-	rsp, err := cubelet.AppSnapshot(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &cubeboxv1.AppSnapshotRequest{
+	rsp, err := cubelet.AppSnapshot(buildContext(rpcCtx, opts.JobID), cubelet.GetCubeletAddr(target.HostIP()), &cubeboxv1.AppSnapshotRequest{
 		CreateRequest: cubeletReq,
 		SnapshotDir:   req.SnapshotDir,
 		Backend:       storageBackendFromCreate(nodeReq),
 	})
-	flushLogs()
-	if opts.JobID != "" {
-		event := BuildEvent{JobID: opts.JobID, Component: "Cubelet", Phase: phase, Level: "info", NodeID: target.ID(), NodeIP: target.HostIP(), Message: "Snapshot created"}
-		if err != nil || rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
-			event.Level = "error"
-			event.Message = "Snapshot creation failed"
-			if err != nil && strings.Contains(strings.ToLower(err.Error()), "deadline") {
-				event.Message = "Snapshot deadline exceeded"
-				event.BudgetMS = int64(config.GetConfig().CubeletConf.AppSnapshotTimeoutInSec) * 1000
-			}
-		}
-		recordBuildEvent(ctx, event)
+	if opts.JobID != "" && (err != nil || rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success)) {
+		// The diagnostic read has its own short budget after a snapshot timeout.
+		tail := readNodeTail(context.WithoutCancel(ctx), opts.JobID, replica.NodeID, replica.NodeIP)
+		replica.buildTail = &tail
 	}
 	if err != nil {
 		telemetry.End(rpcSpan, err)

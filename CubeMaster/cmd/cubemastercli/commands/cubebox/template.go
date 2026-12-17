@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -1192,6 +1193,7 @@ var TemplateLogsCommand = cli.Command{
 			}
 		}
 		cursor := c.Uint64("since")
+		var previous []string
 		for {
 			query.Set("since", strconv.FormatUint(cursor, 10))
 			var rsp struct {
@@ -1207,6 +1209,17 @@ var TemplateLogsCommand = cli.Command{
 			}
 			for _, line := range rsp.Lines {
 				fmt.Println(line)
+			}
+			// A live tail is a snapshot, separate from the paged job history.
+			live := make([]string, 0, len(rsp.Live))
+			for _, e := range rsp.Live {
+				live = append(live, e.Line())
+			}
+			if !slices.Equal(previous, live) {
+				for _, line := range live {
+					fmt.Println(line)
+				}
+				previous = live
 			}
 			if rsp.HasMore && rsp.NextCursor <= cursor {
 				return errors.New("non-advancing build cursor")

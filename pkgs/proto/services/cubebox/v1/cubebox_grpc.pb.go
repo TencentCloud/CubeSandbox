@@ -39,8 +39,7 @@ const (
 	CubeboxMgr_InspectStorageVolumes_FullMethodName     = "/cubelet.services.cubebox.v1.CubeboxMgr/InspectStorageVolumes"
 	CubeboxMgr_CleanupOrphanStorageFiles_FullMethodName = "/cubelet.services.cubebox.v1.CubeboxMgr/CleanupOrphanStorageFiles"
 	CubeboxMgr_GetSandboxEvents_FullMethodName          = "/cubelet.services.cubebox.v1.CubeboxMgr/GetSandboxEvents"
-	CubeboxMgr_AppSnapshotWithLogs_FullMethodName       = "/cubelet.services.cubebox.v1.CubeboxMgr/AppSnapshotWithLogs"
-	CubeboxMgr_CommitSandboxWithLogs_FullMethodName     = "/cubelet.services.cubebox.v1.CubeboxMgr/CommitSandboxWithLogs"
+	CubeboxMgr_GetTemplateBuildLogs_FullMethodName      = "/cubelet.services.cubebox.v1.CubeboxMgr/GetTemplateBuildLogs"
 )
 
 // CubeboxMgrClient is the client API for CubeboxMgr service.
@@ -85,9 +84,8 @@ type CubeboxMgrClient interface {
 	CleanupOrphanStorageFiles(ctx context.Context, in *CleanupOrphanStorageFilesRequest, opts ...grpc.CallOption) (*CleanupOrphanStorageFilesResponse, error)
 	// GetSandboxEvents returns events from the Cubelet owning the sandbox.
 	GetSandboxEvents(ctx context.Context, in *GetSandboxEventsRequest, opts ...grpc.CallOption) (*GetSandboxEventsResponse, error)
-	// Server streams only classified build events, followed by a single result.
-	AppSnapshotWithLogs(ctx context.Context, in *AppSnapshotRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[BuildLogFrame], error)
-	CommitSandboxWithLogs(ctx context.Context, in *CommitSandboxRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[BuildLogFrame], error)
+	// Read bounded, redacted output for an existing build attempt.
+	GetTemplateBuildLogs(ctx context.Context, in *GetTemplateBuildLogsRequest, opts ...grpc.CallOption) (*GetTemplateBuildLogsResponse, error)
 }
 
 type cubeboxMgrClient struct {
@@ -258,43 +256,15 @@ func (c *cubeboxMgrClient) GetSandboxEvents(ctx context.Context, in *GetSandboxE
 	return out, nil
 }
 
-func (c *cubeboxMgrClient) AppSnapshotWithLogs(ctx context.Context, in *AppSnapshotRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[BuildLogFrame], error) {
+func (c *cubeboxMgrClient) GetTemplateBuildLogs(ctx context.Context, in *GetTemplateBuildLogsRequest, opts ...grpc.CallOption) (*GetTemplateBuildLogsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &CubeboxMgr_ServiceDesc.Streams[0], CubeboxMgr_AppSnapshotWithLogs_FullMethodName, cOpts...)
+	out := new(GetTemplateBuildLogsResponse)
+	err := c.cc.Invoke(ctx, CubeboxMgr_GetTemplateBuildLogs_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
-	x := &grpc.GenericClientStream[AppSnapshotRequest, BuildLogFrame]{ClientStream: stream}
-	if err := x.ClientStream.SendMsg(in); err != nil {
-		return nil, err
-	}
-	if err := x.ClientStream.CloseSend(); err != nil {
-		return nil, err
-	}
-	return x, nil
+	return out, nil
 }
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type CubeboxMgr_AppSnapshotWithLogsClient = grpc.ServerStreamingClient[BuildLogFrame]
-
-func (c *cubeboxMgrClient) CommitSandboxWithLogs(ctx context.Context, in *CommitSandboxRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[BuildLogFrame], error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &CubeboxMgr_ServiceDesc.Streams[1], CubeboxMgr_CommitSandboxWithLogs_FullMethodName, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	x := &grpc.GenericClientStream[CommitSandboxRequest, BuildLogFrame]{ClientStream: stream}
-	if err := x.ClientStream.SendMsg(in); err != nil {
-		return nil, err
-	}
-	if err := x.ClientStream.CloseSend(); err != nil {
-		return nil, err
-	}
-	return x, nil
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type CubeboxMgr_CommitSandboxWithLogsClient = grpc.ServerStreamingClient[BuildLogFrame]
 
 // CubeboxMgrServer is the server API for CubeboxMgr service.
 // All implementations must embed UnimplementedCubeboxMgrServer
@@ -338,9 +308,8 @@ type CubeboxMgrServer interface {
 	CleanupOrphanStorageFiles(context.Context, *CleanupOrphanStorageFilesRequest) (*CleanupOrphanStorageFilesResponse, error)
 	// GetSandboxEvents returns events from the Cubelet owning the sandbox.
 	GetSandboxEvents(context.Context, *GetSandboxEventsRequest) (*GetSandboxEventsResponse, error)
-	// Server streams only classified build events, followed by a single result.
-	AppSnapshotWithLogs(*AppSnapshotRequest, grpc.ServerStreamingServer[BuildLogFrame]) error
-	CommitSandboxWithLogs(*CommitSandboxRequest, grpc.ServerStreamingServer[BuildLogFrame]) error
+	// Read bounded, redacted output for an existing build attempt.
+	GetTemplateBuildLogs(context.Context, *GetTemplateBuildLogsRequest) (*GetTemplateBuildLogsResponse, error)
 	mustEmbedUnimplementedCubeboxMgrServer()
 }
 
@@ -399,11 +368,8 @@ func (UnimplementedCubeboxMgrServer) CleanupOrphanStorageFiles(context.Context, 
 func (UnimplementedCubeboxMgrServer) GetSandboxEvents(context.Context, *GetSandboxEventsRequest) (*GetSandboxEventsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetSandboxEvents not implemented")
 }
-func (UnimplementedCubeboxMgrServer) AppSnapshotWithLogs(*AppSnapshotRequest, grpc.ServerStreamingServer[BuildLogFrame]) error {
-	return status.Error(codes.Unimplemented, "method AppSnapshotWithLogs not implemented")
-}
-func (UnimplementedCubeboxMgrServer) CommitSandboxWithLogs(*CommitSandboxRequest, grpc.ServerStreamingServer[BuildLogFrame]) error {
-	return status.Error(codes.Unimplemented, "method CommitSandboxWithLogs not implemented")
+func (UnimplementedCubeboxMgrServer) GetTemplateBuildLogs(context.Context, *GetTemplateBuildLogsRequest) (*GetTemplateBuildLogsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetTemplateBuildLogs not implemented")
 }
 func (UnimplementedCubeboxMgrServer) mustEmbedUnimplementedCubeboxMgrServer() {}
 func (UnimplementedCubeboxMgrServer) testEmbeddedByValue()                    {}
@@ -714,27 +680,23 @@ func _CubeboxMgr_GetSandboxEvents_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
-func _CubeboxMgr_AppSnapshotWithLogs_Handler(srv interface{}, stream grpc.ServerStream) error {
-	m := new(AppSnapshotRequest)
-	if err := stream.RecvMsg(m); err != nil {
-		return err
+func _CubeboxMgr_GetTemplateBuildLogs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetTemplateBuildLogsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
 	}
-	return srv.(CubeboxMgrServer).AppSnapshotWithLogs(m, &grpc.GenericServerStream[AppSnapshotRequest, BuildLogFrame]{ServerStream: stream})
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type CubeboxMgr_AppSnapshotWithLogsServer = grpc.ServerStreamingServer[BuildLogFrame]
-
-func _CubeboxMgr_CommitSandboxWithLogs_Handler(srv interface{}, stream grpc.ServerStream) error {
-	m := new(CommitSandboxRequest)
-	if err := stream.RecvMsg(m); err != nil {
-		return err
+	if interceptor == nil {
+		return srv.(CubeboxMgrServer).GetTemplateBuildLogs(ctx, in)
 	}
-	return srv.(CubeboxMgrServer).CommitSandboxWithLogs(m, &grpc.GenericServerStream[CommitSandboxRequest, BuildLogFrame]{ServerStream: stream})
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CubeboxMgr_GetTemplateBuildLogs_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CubeboxMgrServer).GetTemplateBuildLogs(ctx, req.(*GetTemplateBuildLogsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type CubeboxMgr_CommitSandboxWithLogsServer = grpc.ServerStreamingServer[BuildLogFrame]
 
 // CubeboxMgr_ServiceDesc is the grpc.ServiceDesc for CubeboxMgr service.
 // It's only intended for direct use with grpc.RegisterService,
@@ -807,18 +769,11 @@ var CubeboxMgr_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "GetSandboxEvents",
 			Handler:    _CubeboxMgr_GetSandboxEvents_Handler,
 		},
-	},
-	Streams: []grpc.StreamDesc{
 		{
-			StreamName:    "AppSnapshotWithLogs",
-			Handler:       _CubeboxMgr_AppSnapshotWithLogs_Handler,
-			ServerStreams: true,
-		},
-		{
-			StreamName:    "CommitSandboxWithLogs",
-			Handler:       _CubeboxMgr_CommitSandboxWithLogs_Handler,
-			ServerStreams: true,
+			MethodName: "GetTemplateBuildLogs",
+			Handler:    _CubeboxMgr_GetTemplateBuildLogs_Handler,
 		},
 	},
+	Streams:  []grpc.StreamDesc{},
 	Metadata: "services/cubebox/v1/cubebox.proto",
 }

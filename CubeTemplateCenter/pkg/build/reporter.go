@@ -199,11 +199,3 @@ func isTerminalReport(fields map[string]any) bool {
 func (r *Reporter) Close() {
 	r.httpClient.CloseIdleConnections()
 }
-
-func (r *Reporter) reportBuildStep(ctx context.Context, id, step string, complete bool) {
-	payload, _ := json.Marshal(map[string]any{"build_step": step, "step_complete": complete})
-	_, err := r.postOnce(ctx, fmt.Sprintf("%s/internal/template/jobs/%s/status", r.masterURL, id), payload)
-	if err != nil {
-		log.G(ctx).Debugf("build step report for %s failed: %v", id, err)
-	}
-}

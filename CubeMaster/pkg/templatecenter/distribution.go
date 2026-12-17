@@ -288,10 +288,6 @@ func distributeRootfsArtifact(ctx context.Context, req *types.CreateTemplateFrom
 		}
 		stampCubestorDirectDownloadURL(ctx, generatedReq, artifact)
 		count := int32(len(targets))
-		if count > 0 {
-			// Cubelet imports the image later, during AppSnapshot.
-			recordDistributionStep(ctx, jobID, "prepare_shared_image")
-		}
 		return targets, count, count, 0, nil
 	}
 	// jfs replica rows mean "built the shared package". Non-builder nodes
@@ -472,12 +468,6 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 			} else {
 				telemetry.EndWithCode(rpcSpan, int(rsp.GetRet().GetRetCode()))
 			}
-			event := BuildEvent{JobID: jobID, Component: "CubeMaster", Phase: JobPhaseDistributing, Level: "info", NodeID: target.ID(), NodeIP: target.HostIP(), Message: "Image distributed"}
-			if err != nil || rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
-				event.Level = "error"
-				event.Message = "Image distribution failed"
-			}
-			recordBuildEvent(ctx, event)
 			lock.Lock()
 			defer lock.Unlock()
 			if err != nil {
@@ -526,10 +516,5 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 		}()
 	}
 	wg.Wait()
-	// A cache hit skips the build steps. Only a complete fan-out is a
-	// job-wide checkpoint, regardless of the order of the node replies.
-	if expected > 0 && ready == expected {
-		recordDistributionStep(ctx, jobID, "distribute")
-	}
 	return readyTargets, expected, ready, failed, firstErr
 }

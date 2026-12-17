@@ -213,9 +213,11 @@ while True:
     )
 ```
 
-Cubelet reports recognized startup and failure messages as diagnostic codes. It redacts unrecognized text, suppresses repeated messages and reports log rotation or truncation. Existing output from previous attempts is skipped. Older Cubelets keep building with the original RPC and cannot provide live container diagnostics.
+While the build runs, `live` contains a snapshot of the current phase, available build step and container output. Replace the previous snapshot on each poll. Only persisted `events` advance the cursor. Their timestamps describe when Master recorded the result, not when the container wrote each line.
 
-Run the database migrations before upgrading the services. CubeMaster keeps events while the job is active and for seven days after its last update by default. Set `CUBE_TEMPLATE_BUILD_LOG_RETENTION` on CubeMaster to a positive duration such as `48h`. An empty filtered result can still be `available`. A missing history is reported as `unavailable` or, after the retention window, `expired`.
+Cubelet reads only output written during this attempt, up to 8 KiB and 16 lines per stream, with a 512-byte limit per line. It masks request environment values and filters common credential and private key patterns. Avoid printing secrets. A query covers at most 16 active nodes. Use `node` to select a specific node.
+
+Master stores failure tails for up to 16 replicas in the existing job result. They expire with that record. Successful builds keep no permanent container output. Check `availability` for truncated, rotated, empty or unavailable output. Older Cubelets can still build and report `unsupported` for the log query.
 
 ## Step 4 — Use the Template
 

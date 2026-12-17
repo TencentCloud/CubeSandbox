@@ -256,20 +256,7 @@ func getRootfsArtifactByFingerprintUnscoped(ctx context.Context, fingerprint str
 }
 
 func updateTemplateImageJob(ctx context.Context, jobID string, values map[string]any) error {
-	phase, _ := values["phase"].(string)
-	if values["status"] == JobStatusFailed && (phase == JobPhaseCreatingTemplate || phase == JobPhaseSnapshotting || phase == JobPhaseDistributing) {
-		// Failure bookkeeping must outlive the operation whose deadline fired.
-		// Do not detach ordinary progress writes or successful continuations.
-		if ctx.Err() != nil {
-			bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			defer cancel()
-			ctx = bounded
-		}
-		withDeadlineDiagnostics(ctx, jobID, phase, values)
-	}
-	return writeJobTransition(ctx, jobID, "CubeMaster", values, func(tx *gorm.DB) error {
-		return updateTemplateImageJobTx(tx, jobID, values)
-	})
+	return updateTemplateImageJobTx(store.db.WithContext(ctx), jobID, values)
 }
 
 func updateTemplateImageJobTx(tx *gorm.DB, jobID string, values map[string]any) error {
@@ -289,9 +276,7 @@ func updateTemplateImageJobTx(tx *gorm.DB, jobID string, values map[string]any) 
 // status-callback handler used by the remote build mode (CubeTemplateCenter
 // reports job progress back to CubeMaster).
 func UpdateTemplateImageJob(ctx context.Context, jobID string, values map[string]any) error {
-	return writeJobTransition(ctx, jobID, "CubeTemplateCenter", values, func(tx *gorm.DB) error {
-		return updateTemplateImageJobTx(tx, jobID, values)
-	})
+	return updateTemplateImageJob(ctx, jobID, values)
 }
 
 // UpdateTemplateImageJobIfTransitionAllowed applies a status-carrying
@@ -303,18 +288,22 @@ func UpdateTemplateImageJob(ctx context.Context, jobID string, values map[string
 // into an unguarded write. A refused write is read back once for a precise
 // error; that read failing is safe because nothing was written.
 func UpdateTemplateImageJobIfTransitionAllowed(ctx context.Context, jobID string, values map[string]any, newStatus string) error {
-	err := writeJobTransition(ctx, jobID, "CubeTemplateCenter", values, func(tx *gorm.DB) error {
-		guarded := tx.Where("status NOT IN ? OR status = ?", []string{JobStatusReady, JobStatusFailed}, newStatus)
-		return updateTemplateImageJobTx(guarded, jobID, values)
-	})
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return err
+	values["updated_at"] = time.Now()
+	tx := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+		Where("job_id = ?", jobID).
+		Where("status NOT IN ? OR status = ?", []string{JobStatusReady, JobStatusFailed}, newStatus).
+		Updates(values)
+	if tx.Error != nil {
+		return tx.Error
 	}
-	job, err := getTemplateImageJobRecordByID(ctx, jobID)
-	if err != nil {
-		return err
+	if tx.RowsAffected == 0 {
+		job, err := getTemplateImageJobRecordByID(ctx, jobID)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: job %s is %s, cannot move to %s", ErrTerminalJobStatusFlip, jobID, job.Status, newStatus)
 	}
-	return fmt.Errorf("%w: job %s is %s, cannot move to %s", ErrTerminalJobStatusFlip, jobID, job.Status, newStatus)
+	return nil
 }
 
 // ApplyTemplateImageJobBuiltReport persists a BUILT callback unless the job
@@ -332,7 +321,6 @@ func ApplyTemplateImageJobBuiltReport(ctx context.Context, jobID string, values 
 		return false, tx.Error
 	}
 	if tx.RowsAffected > 0 {
-		recordTransition(ctx, jobID, "CubeTemplateCenter", values)
 		return true, nil
 	}
 	job, err := getTemplateImageJobRecordByID(ctx, jobID)
@@ -356,9 +344,6 @@ func claimTemplateImageJobDistribution(ctx context.Context, jobID string, values
 		Updates(values)
 	if tx.Error != nil {
 		return false, tx.Error
-	}
-	if tx.RowsAffected > 0 {
-		recordTransition(ctx, jobID, "CubeMaster", values)
 	}
 	return tx.RowsAffected > 0, nil
 }

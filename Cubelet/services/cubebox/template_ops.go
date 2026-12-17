@@ -133,6 +133,15 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		rsp.Ret.RetMsg = fmt.Sprintf("sandbox is not found: %v", err)
 		return rsp, nil
 	}
+	var configs []*cubebox.ContainerConfig
+	for _, container := range cb.AllContainers() {
+		if container != nil {
+			configs = append(configs, container.Config)
+		}
+	}
+	finishLogs := s.buildLogs.begin(ctx, "/data/cubelet/log", rsp.SandboxID, configs)
+	defer func() { finishLogs(ctx.Err() != nil || rsp.GetRet().GetRetCode() != errorcode.ErrorCode_Success) }()
+
 	rootVolumeName, err := validateCommitSandboxTarget(cb)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed

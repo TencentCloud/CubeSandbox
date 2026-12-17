@@ -770,17 +770,17 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		}
 		stampCubestorDirectDownloadURL(ctx, generatedReq, artifact)
 	}
-	if _, err := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
-		logPhase:   JobPhaseSnapshotting,
+	replicas, snapshotErr := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
 		ArtifactID: artifact.ArtifactID,
 		JobID:      jobID,
-	}); err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+	})
+	if snapshotErr != nil {
+		_ = completeSnapshotJob(ctx, jobID, replicas, map[string]any{
 			"status":          JobStatusFailed,
 			"phase":           JobPhaseSnapshotting,
 			"progress":        100,
 			"template_status": StatusFailed,
-			"error_message":   err.Error(),
+			"error_message":   snapshotErr.Error(),
 		})
 		return
 	}
@@ -789,7 +789,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	// resolve the alias (closes the redo/claim publish-ordering race).
 	claimWarning, err := refreshTemplateReplicaSummary(ctx, req.TemplateID, jobID)
 	if err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+		_ = completeSnapshotJob(ctx, jobID, replicas, map[string]any{
 			"status":          JobStatusFailed,
 			"phase":           JobPhaseSnapshotting,
 			"progress":        100,
@@ -800,7 +800,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	}
 	info, err := GetTemplateInfo(ctx, req.TemplateID)
 	if err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+		_ = completeSnapshotJob(ctx, jobID, replicas, map[string]any{
 			"status":          JobStatusFailed,
 			"phase":           JobPhaseSnapshotting,
 			"progress":        100,
@@ -820,7 +820,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	if errorMessage == "" && claimWarning != "" {
 		errorMessage = claimWarning
 	}
-	_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+	_ = completeSnapshotJob(ctx, jobID, replicas, map[string]any{
 		"status":          finalStatus,
 		"phase":           finalPhase,
 		"progress":        100,

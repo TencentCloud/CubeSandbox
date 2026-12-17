@@ -210,7 +210,7 @@ func finishTemplateImageJobAfterArtifact(
 				logger.Errorf("cleanup fresh rootfs artifact after create template error fail: %v", cleanupErr)
 			}
 		}
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+		_ = completeSnapshotJob(ctx, jobID, replicas, map[string]any{
 			"status":          JobStatusFailed,
 			"phase":           JobPhaseCreatingTemplate,
 			"progress":        100,
@@ -236,7 +236,7 @@ func finishTemplateImageJobAfterArtifact(
 	if errorMessage == "" && claimWarning != "" {
 		errorMessage = claimWarning
 	}
-	writeErr := updateTemplateImageJob(finalizeCtx, jobID, map[string]any{
+	writeErr := completeSnapshotJob(finalizeCtx, jobID, replicas, map[string]any{
 		"status":          jobStatus,
 		"phase":           jobPhase,
 		"progress":        100,

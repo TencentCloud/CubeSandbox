@@ -5,225 +5,213 @@ package cubebox
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
 	pb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
-// Only a fixed vocabulary crosses the node boundary. Arbitrary command output
-// can include environment values even when it looks like a harmless error.
-func diagnosticCode(line []byte) string {
-	switch {
-	case bytes.Contains(line, []byte("bad interpreter")) && (bytes.Contains(line, []byte("^M")) || bytes.Contains(line, []byte{'\r'})):
-		return "crlf_interpreter"
-	case bytes.Contains(line, []byte("cannot execute: required file not found")):
-		return "interpreter_missing"
-	case bytes.Contains(line, []byte("bad interpreter")):
-		return "bad_interpreter"
-	case bytes.Contains(line, []byte("exec format error")):
-		return "exec_format"
-	case bytes.Contains(line, []byte("Permission denied")):
-		return "permission_denied"
-	case bytes.Contains(line, []byte("command not found")):
-		return "command_missing"
-	case bytes.Contains(line, []byte("No such file or directory")):
-		return "file_missing"
-	case bytes.Contains(line, []byte("failed to start envd")), bytes.Contains(line, []byte("envd exited")), bytes.Contains(line, []byte("envd failed")):
-		return "envd_failed"
-	case bytes.Contains(line, []byte("cube-entrypoint: started envd")):
-		return "envd_started"
-	case bytes.Contains(line, []byte("cube-entrypoint: exec user command")):
-		return "entrypoint_exec"
-	case bytes.Contains(line, []byte("Address already in use")):
-		return "address_in_use"
-	case bytes.Contains(line, []byte("out of memory")):
-		return "out_of_memory"
-	default:
-		return "redacted"
+// Each Cubelet handles at most one physical variant of a job. Only the
+// snapshot handler can open a log window. A client cannot choose a path.
+type buildLogs struct {
+	attempts sync.Map // job ID -> *logWindow
+}
+
+type logWindow struct {
+	dir   string
+	start [2]os.FileInfo
+	mask  *strings.Replacer
+	final *pb.GetTemplateBuildLogsResponse
+}
+
+var buildLogStreams = [...]string{"stdout", "stderr"}
+
+func (logs *buildLogs) begin(ctx context.Context, base, id string, configs []*pb.ContainerConfig) func(bool) {
+	ids := metadata.ValueFromIncomingContext(ctx, pb.BuildJobMetadata)
+	if len(ids) != 1 || ids[0] == "" || pathutil.ValidateSafeID(id) != nil {
+		return func(bool) {}
+	}
+	job := ids[0]
+	window := &logWindow{dir: filepath.Join(base, id)}
+	for i, name := range buildLogStreams {
+		st, err := os.Lstat(filepath.Join(window.dir, name))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return func(bool) {}
+		}
+		window.start[i] = st
+	}
+	var values []string
+	for _, c := range configs {
+		for _, kv := range c.GetEnvs() {
+			for _, v := range strings.Split(kv.GetValue(), "\n") {
+				if strings.TrimSpace(v) != "" {
+					values = append(values, strings.TrimSpace(v))
+				}
+			}
+		}
+	}
+	// Match longer values first when one environment value prefixes another.
+	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	pairs := make([]string, 0, 2*len(values))
+	for _, v := range values {
+		pairs = append(pairs, v, "[redacted]")
+	}
+	window.mask = strings.NewReplacer(pairs...)
+	logs.attempts.Store(job, window)
+	return func(failed bool) {
+		if !failed {
+			logs.attempts.CompareAndDelete(job, window)
+			return
+		}
+		// A failure read may arrive after the unary RPC has returned. Freeze
+		// only its sanitized tail, never later writes by a redo or a live guest.
+		end := &logWindow{final: window.read(true)}
+		if logs.attempts.CompareAndSwap(job, window, end) {
+			time.AfterFunc(time.Minute, func() { logs.attempts.CompareAndDelete(job, end) })
+		}
 	}
 }
 
-type buildTail struct {
-	path, stream string
-	file         os.FileInfo
-	offset       int64
-	pending      []byte
-	last         string
+func (s *service) GetTemplateBuildLogs(_ context.Context, req *pb.GetTemplateBuildLogsRequest) (*pb.GetTemplateBuildLogsResponse, error) {
+	v, ok := s.buildLogs.attempts.Load(req.GetJobID())
+	if !ok {
+		return nil, status.Error(codes.NotFound, "build log window unavailable")
+	}
+	tail := v.(*logWindow).read(false)
+	// A concurrent completion may have closed this window and allowed
+	// another job to start on the same file. Discard the stale read.
+	if current, _ := s.buildLogs.attempts.Load(req.GetJobID()); current != v {
+		if current == nil || current.(*logWindow).final == nil {
+			return nil, status.Error(codes.NotFound, "build log window closed")
+		}
+		return current.(*logWindow).final, nil
+	}
+	return tail, nil
 }
 
-func newBuildTail(base, id, stream string) *buildTail {
-	t := &buildTail{path: filepath.Join(base, id, stream), stream: stream}
-	// Do not attribute the previous attempt's output to a redo.
-	if f, err := os.Lstat(t.path); err == nil && f.Mode().IsRegular() {
-		t.file = f
-		t.offset = f.Size()
+func (w *logWindow) read(final bool) *pb.GetTemplateBuildLogsResponse {
+	if w.final != nil {
+		return w.final
 	}
-	return t
-}
-
-const buildTailBytes = 64 << 10
-
-func (t *buildTail) read(final bool, emit func(string, string)) {
-	// The shim creates regular files; never wait for a pipe or follow a link.
-	info, err := os.Lstat(t.path)
-	if err != nil || !info.Mode().IsRegular() {
-		return
+	out := new(pb.GetTemplateBuildLogsResponse)
+	dir, err := os.Lstat(w.dir)
+	if err != nil || !dir.IsDir() {
+		return out
 	}
-	f, err := os.Open(t.path)
+	root, err := os.OpenRoot(w.dir)
 	if err != nil {
-		return
+		return out
+	}
+	defer root.Close()
+	for i, name := range buildLogStreams {
+		lines := w.tail(root, i, name, final, out)
+		if i == 0 {
+			out.Stdout = lines
+		} else {
+			out.Stderr = lines
+		}
+	}
+	return out
+}
+
+const tailBytes = 8192
+const tailLines = 16
+
+func (w *logWindow) tail(root *os.Root, i int, name string, final bool, out *pb.GetTemplateBuildLogsResponse) []string {
+	info, err := root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return nil
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || !os.SameFile(info, st) {
-		return
+	if err != nil || !os.SameFile(st, info) {
+		return nil
 	}
-	if t.file != nil && (!os.SameFile(t.file, st) || st.Size() < t.offset) {
-		t.offset = 0
-		t.pending = nil
-		t.last = ""
-		emit(t.stream, "rotated")
-	}
-	t.file = st
-	if st.Size()-t.offset > buildTailBytes {
-		t.offset = st.Size() - buildTailBytes
-		t.pending = nil
-		emit(t.stream, "truncated")
-	}
-	if st.Size() > t.offset {
-		buf, err := io.ReadAll(io.NewSectionReader(f, t.offset, st.Size()-t.offset))
-		if err != nil {
-			return
+	var from int64
+	if start := w.start[i]; start != nil {
+		if os.SameFile(start, st) && st.Size() >= start.Size() {
+			from = start.Size()
+		} else {
+			out.Rotated = true
 		}
-		t.offset += int64(len(buf))
-		t.pending = append(t.pending, buf...)
 	}
-	for len(t.pending) > 0 {
-		line, rest, complete := bytes.Cut(t.pending, []byte{'\n'})
-		if !complete && !final && len(line) < buildTailBytes {
-			// A failing process may never flush a newline before the RPC
-			// deadline. Keep the bytes in case the next read completes it.
-			if code := diagnosticCode(line); code != "redacted" && code != t.last {
-				emit(t.stream, code)
-				t.last = code
+	// Never emit half a credential at the left or right edge of a tail.
+	cut := st.Size()-from > tailBytes
+	if cut {
+		from = st.Size() - tailBytes
+		out.Truncated = true
+	}
+	data, err := io.ReadAll(io.NewSectionReader(f, from, st.Size()-from))
+	if err != nil {
+		return nil
+	}
+	if cut {
+		_, data, _ = bytes.Cut(data, []byte("\n"))
+	}
+	if !final {
+		data = data[:bytes.LastIndexByte(data, '\n')+1]
+	}
+	var lines []string
+	// If a left-truncated tail starts inside a PEM block, suppress
+	// everything through its closing boundary.
+	end := bytes.Index(data, []byte("-----END "))
+	begin := bytes.Index(data, []byte("-----BEGIN "))
+	private := cut && end >= 0 && (begin < 0 || end < begin)
+	for _, raw := range bytes.Split(data, []byte("\n")) {
+		line := strings.TrimSpace(strings.ToValidUTF8(string(raw), "?"))
+		if strings.Contains(line, "-----BEGIN ") || strings.Contains(line, "-----END ") {
+			private = true
+		}
+		if private {
+			if strings.Contains(line, "-----END ") {
+				private = false
 			}
-			break
-		}
-		t.pending = rest
-		if len(line) == 0 {
 			continue
 		}
-		code := diagnosticCode(line)
-		if code != t.last {
-			emit(t.stream, code)
-			t.last = code
+		if line == "" {
+			continue
 		}
-	}
-}
-
-// Keep a bounded timeline, then only forward previously unseen diagnostic
-// codes. A noisy stdout must never exhaust the budget for the failure cause.
-func boundedDiagnostics(send func(string, string)) func(string, string) {
-	seen := make(map[[2]string]bool)
-	remaining := 128
-	return func(stream, code string) {
-		key := [2]string{stream, code}
-		if remaining == 0 && seen[key] {
-			return
+		if sensitiveLine.MatchString(line) {
+			line = "[redacted]"
+		} else {
+			line = w.mask.Replace(line)
 		}
-		seen[key] = true
-		send(stream, code)
-		if remaining > 0 {
-			remaining--
-			if remaining == 0 {
-				send(stream, "truncated")
+		// Remove terminal control characters before rendering in a CLI.
+		line = strings.Map(func(r rune) rune {
+			if r < ' ' || r == 127 {
+				return ' '
 			}
+			return r
+		}, line)
+		if len(line) > 512 {
+			line = strings.ToValidUTF8(line[:512], "?")
+			out.Truncated = true
 		}
+		lines = append(lines, line)
 	}
+	if len(lines) > tailLines {
+		out.Truncated = true
+		lines = lines[len(lines)-tailLines:]
+	}
+	return lines
 }
 
-// AppSnapshotWithLogs runs the original operation exactly once. The first
-// frame acknowledges support before dispatch, so fallback never retries a
-// snapshot that has already started.
-func (s *service) AppSnapshotWithLogs(req *pb.AppSnapshotRequest, out pb.CubeboxMgr_AppSnapshotWithLogsServer) error {
-	annotations := req.GetCreateRequest().GetAnnotations()
-	id := strings.TrimSpace(annotations[constants.MasterAnnotationAppSnapshotTemplateID])
-	if annotations[constants.MasterAnnotationJFSTemplateVariantPolicy] == constants.MasterJFSTemplateVariantPolicyV1 {
-		id = strings.TrimSpace(annotations[constants.MasterAnnotationJFSTemplateVariantID])
-	}
-	// Validate the unmodified identifier before appending the container suffix.
-	if pathutil.ValidateSafeID(id) != nil {
-		id = ""
-	} else {
-		id += "_0"
-	}
-	return streamBuildLogs(out, "/data/log/template", id, func() (*pb.BuildLogFrame, error) {
-		result, err := s.AppSnapshot(out.Context(), req)
-		return &pb.BuildLogFrame{Result: result}, err
-	})
-}
-
-// Commit runs against an existing sandbox. Read only output appended while
-// this operation is active, never the sandbox's previous execution history.
-func (s *service) CommitSandboxWithLogs(req *pb.CommitSandboxRequest, out pb.CubeboxMgr_CommitSandboxWithLogsServer) error {
-	id := req.GetSandboxID()
-	if pathutil.ValidateSafeID(id) != nil {
-		id = ""
-	}
-	return streamBuildLogs(out, "/data/cubelet/log", id, func() (*pb.BuildLogFrame, error) {
-		result, err := s.CommitSandbox(out.Context(), req)
-		return &pb.BuildLogFrame{CommitResult: result}, err
-	})
-}
-
-func streamBuildLogs(out pb.CubeboxMgr_AppSnapshotWithLogsServer, base, id string, run func() (*pb.BuildLogFrame, error)) error {
-	if err := out.Send(&pb.BuildLogFrame{Code: "accepted"}); err != nil {
-		return err
-	}
-	var tails []*buildTail
-	if id != "" {
-		for _, stream := range []string{"stdout", "stderr"} {
-			tails = append(tails, newBuildTail(base, id, stream))
-		}
-	}
-	done, stopped := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(stopped)
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
-		emit := boundedDiagnostics(func(stream, code string) {
-			_ = out.Send(&pb.BuildLogFrame{Code: code, Stream: stream})
-		})
-		for {
-			select {
-			case <-out.Context().Done():
-				return
-			case <-done:
-				for _, t := range tails {
-					t.read(true, emit)
-				}
-				return
-			case <-ticker.C:
-				for _, t := range tails {
-					t.read(false, emit)
-				}
-			}
-		}
-	}()
-	var result *pb.BuildLogFrame
-	var err error
-	func() {
-		defer func() { close(done); <-stopped }()
-		result, err = run()
-	}()
-	if err != nil {
-		return err
-	}
-	return out.Send(result)
-}
+// Keep ordinary traceback and command lines. Drop whole credential-bearing
+// lines (including quoted values with spaces), URL userinfo and PEM chunks.
+var sensitiveLine = regexp.MustCompile("(?i)authorization|bearer\\s|(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|private[-_]?key|cookie|auth|credential)[\\w.-]*[\"']?\\s*[:= ]|://[^\\s/]+@|(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]{8,}|AKIA[A-Z0-9]{16}|[a-z0-9+/=_-]{40,}|-----.*KEY-----")

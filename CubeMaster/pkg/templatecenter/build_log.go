@@ -5,43 +5,43 @@ package templatecenter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
-	"os"
-	"slices"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	pb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
-// BuildEvent stores only control-plane identifiers and controlled vocabulary.
-// Never put raw status messages, RPC errors, command lines or env in an event.
+var ErrInvalidLogQuery = errors.New("invalid build log pagination")
+
 type BuildEvent struct {
-	ID        uint64    `json:"cursor" gorm:"primaryKey"`
-	JobID     string    `json:"-"`
+	ID        uint64    `json:"cursor"`
 	CreatedAt time.Time `json:"ts"`
 	Component string    `json:"component"`
-	Code      string    `json:"code,omitempty"`
 	Phase     string    `json:"phase"`
-	Step      string    `json:"step,omitempty"`
 	Level     string    `json:"level"`
 	NodeID    string    `json:"nodeID,omitempty"`
 	NodeIP    string    `json:"nodeIP,omitempty"`
 	Stream    string    `json:"stream,omitempty"`
 	Message   string    `json:"message"`
-	BudgetMS  int64     `json:"budgetMs,omitempty"`
 }
 
-func (BuildEvent) TableName() string { return "t_cube_template_build_event" }
+func (e BuildEvent) Line() string {
+	return fmt.Sprintf("[%s] [%s] [%s] %s %s", e.Level, e.Component, e.Phase, strings.TrimSpace(e.NodeID+" "+e.NodeIP), e.Message)
+}
 
 type BuildLogQuery struct {
 	TemplateID string `form:"template_id"`
@@ -63,344 +63,303 @@ type BuildLogPage struct {
 	NextCursor   uint64       `json:"nextCursor"`
 	HasMore      bool         `json:"hasMore"`
 	Availability string       `json:"availability"`
+	// Live tails can rotate. They never advance a durable pagination cursor.
+	Live []BuildEvent `json:"live,omitempty"`
 }
 
-// Serialize ID allocation per job, not globally: a reader advancing to ID n
-// must never miss an earlier uncommitted insert on another Master.
-func recordBuildEvent(ctx context.Context, e BuildEvent) {
-	recordBuildEvents(ctx, []BuildEvent{e})
+// Never marshal the replica or raw RPC error into a public diagnostic.
+type buildTail struct {
+	NodeID       string   `json:"nodeID"`
+	NodeIP       string   `json:"nodeIP"`
+	Availability string   `json:"availability"`
+	Stdout       []string `json:"stdout,omitempty"`
+	Stderr       []string `json:"stderr,omitempty"`
 }
 
-func recordBuildEvents(ctx context.Context, events []BuildEvent) {
-	if len(events) == 0 || events[0].JobID == "" || !isReady() {
-		return
+type buildReport struct {
+	Step          string      `json:"step"`
+	LastCompleted string      `json:"lastCompleted,omitempty"`
+	BudgetMS      int64       `json:"budgetMs,omitempty"`
+	Tails         []buildTail `json:"tails,omitempty"`
+	Truncated     bool        `json:"truncated,omitempty"`
+}
+
+func buildContext(ctx context.Context, id string) context.Context {
+	if id == "" {
+		return ctx
 	}
-	id := events[0].JobID
-	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	return metadata.AppendToOutgoingContext(ctx, pb.BuildJobMetadata, id)
+}
+
+func readNodeTail(ctx context.Context, jobID, nodeID, ip string) buildTail {
+	t := buildTail{NodeID: nodeID, NodeIP: ip, Availability: "unavailable"}
+	if cfg := config.GetConfig(); jobID == "" || ip == "" || cfg == nil || cfg.CubeletConf == nil || cfg.CubeletConf.Grpc == nil {
+		return t
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	err := store.db.WithContext(bounded).Transaction(func(tx *gorm.DB) error {
-		var job models.TemplateImageJob
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("job_id = ?", id).First(&job).Error; err != nil {
-			return err
-		}
-		return tx.Create(&events).Error
-	})
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		log.G(ctx).Warnf("cannot persist build event for job %s: %v", id, err)
-	}
-}
-
-func recordTransition(ctx context.Context, id, component string, values map[string]any) {
-	if event, ok := transitionEvent(id, component, values); ok {
-		recordBuildEvent(ctx, event)
-	}
-}
-
-func transitionEvent(id, component string, values map[string]any) (BuildEvent, bool) {
-	phase, _ := values["phase"].(string)
-	status, _ := values["status"].(string)
-	switch phase {
-	case JobPhasePulling, JobPhaseUnpacking, JobPhaseBuildingExt4, JobPhaseGeneratingJSON, JobPhaseDistributing, JobPhaseCreatingTemplate, JobPhaseSnapshotting, JobPhaseRegistering, JobPhaseReady:
+	rsp, err := cubelet.GetTemplateBuildLogs(ctx, cubelet.GetCubeletAddr(ip), &pb.GetTemplateBuildLogsRequest{JobID: jobID})
+	switch {
+	case status.Code(err) == codes.Unimplemented:
+		t.Availability = "unsupported"
+	case err != nil || rsp == nil:
+		return t
+	case rsp.Rotated:
+		t.Availability = "rotated"
+	case rsp.Truncated:
+		t.Availability = "truncated"
+	case len(rsp.Stdout)+len(rsp.Stderr) == 0:
+		t.Availability = "empty"
 	default:
-		if status != JobStatusFailed && status != JobStatusReady && status != JobStatusBuilt {
-			return BuildEvent{}, false
-		}
-		phase = "BUILD"
+		t.Availability = "available"
 	}
-	e := BuildEvent{JobID: id, Phase: phase, Component: component, Level: "info", Message: "Entered " + phase}
-	switch status {
-	case JobStatusFailed:
-		e.Level = "error"
-		e.Message = "Build failed"
-	case JobStatusReady:
-		e.Message = "Build ready"
-	case JobStatusBuilt:
-		e.Message = "Image build completed"
-	}
-	return e, true
+	t.Stdout, t.Stderr = rsp.GetStdout(), rsp.GetStderr()
+	return t
 }
 
-// Follow clients stop on a terminal status. Publish its event in the same
-// transaction so the last page cannot race the insert. The job UPDATE already
-// holds the per-job lock used by recordBuildEvents.
-func writeJobTransition(ctx context.Context, id, component string, values map[string]any, update func(*gorm.DB) error) error {
-	db := store.db.WithContext(ctx)
-	status, _ := values["status"].(string)
-	if !templateJobTerminal(status) {
-		if err := update(db); err != nil {
-			return err
-		}
-		recordTransition(ctx, id, component, values)
-		return nil
+// Each worker reads its own failure tail before the next wave starts.
+// Consolidate them once after all replicas have finished.
+func completeSnapshotJob(ctx context.Context, id string, replicas []ReplicaStatus, values map[string]any) error {
+	if values["status"] != JobStatusFailed && values["template_status"] != StatusPartiallyReady {
+		return updateTemplateImageJob(ctx, id, values)
 	}
-
-	event, _ := transitionEvent(id, component, values)
-	var insertErr error
-	err := db.Transaction(func(tx *gorm.DB) error {
-		if err := update(tx); err != nil {
-			return err
+	report := buildReport{Step: "AppSnapshot"}
+	// Redo may resume directly at the snapshot step without redistribution.
+	if values["phase"] == JobPhaseCreatingTemplate {
+		report.LastCompleted = "distribute"
+	}
+	if cfg := config.GetConfig(); cfg != nil && cfg.CubeletConf != nil {
+		report.BudgetMS = int64(cfg.CubeletConf.AppSnapshotTimeoutInSec) * 1000
+	}
+	for i := range replicas {
+		if tail := replicas[i].buildTail; tail != nil {
+			if len(report.Tails) >= maxLogNodes {
+				report.Truncated = true
+				break
+			}
+			report.Tails = append(report.Tails, *tail)
 		}
-		bounded, cancel := context.WithTimeout(ctx, time.Second)
+	}
+	return writeSnapshotReport(ctx, id, report, values)
+}
+
+const maxLogNodes = 16
+
+// Preserve the remote artifact report and unknown fields, including numeric IDs.
+// A malformed legacy payload must not block the terminal status write.
+func writeSnapshotReport(ctx context.Context, id string, r buildReport, values map[string]any) error {
+	if values["status"] == JobStatusFailed {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		insertErr = tx.WithContext(bounded).Create(&event).Error
-		return insertErr
-	})
-	if insertErr != nil {
-		// The transaction rolled back. Retry only the guarded status write
-		// when the optional log store is unavailable (e.g. during upgrade).
-		log.G(ctx).Warnf("cannot persist terminal build event for job %s: %v", id, insertErr)
-		return update(db)
 	}
-	return err
-}
-
-func recordDistributionStep(ctx context.Context, id, step string) {
-	recordBuildEvent(ctx, BuildEvent{JobID: id, Phase: JobPhaseDistributing, Component: "CubeMaster",
-		Step: step, Code: "step_completed", Level: "info", Message: "Completed " + step})
-}
-
-// RecordBuildStep accepts only step names defined in the shared progress API.
-func RecordBuildStep(ctx context.Context, id, step string, complete bool) bool {
-	switch step {
-	case basetypes.BuildStepApplyLayers, basetypes.BuildStepMkfs, basetypes.BuildStepE2fsck, basetypes.BuildStepResize, basetypes.BuildStepVerify, basetypes.BuildStepSHA256, basetypes.BuildStepUpload:
-	default:
-		return false
-	}
-	code, msg := "step_started", "Started "+step
-	if complete {
-		code, msg = "step_completed", "Completed "+step
-	}
-	recordBuildEvent(ctx, BuildEvent{JobID: id, Phase: JobPhaseBuildingExt4, Component: "CubeTemplateCenter", Step: step, Code: code, Level: "info", Message: msg})
-	return true
-}
-
-var buildDiagnostics = map[string]string{
-	"accepted":            "Snapshot request accepted",
-	"legacy":              "Node does not support live build diagnostics",
-	"crlf_interpreter":    "Bad interpreter (^M): convert the entrypoint shebang to LF",
-	"bad_interpreter":     "Bad interpreter: check the shebang and installed interpreter",
-	"interpreter_missing": "Required file not found: check the interpreter path and shebang for CRLF line endings",
-	"exec_format":         "Executable format error: check the image architecture",
-	"permission_denied":   "Permission denied: check executable permissions",
-	"command_missing":     "Command not found: check the image and PATH",
-	"file_missing":        "File or directory not found",
-	"envd_started":        "envd started",
-	"envd_failed":         "envd failed to start or exited unexpectedly",
-	"entrypoint_exec":     "Executing the user entrypoint",
-	"address_in_use":      "Address already in use",
-	"out_of_memory":       "Out of memory",
-	"rotated":             "Log rotated",
-	"truncated":           "Log truncated",
-	"redacted":            "[unclassified output redacted]",
-}
-
-func nodeDiagnostic(jobID string, target *node.Node, stream, code string) (BuildEvent, bool) {
-	msg, known := buildDiagnostics[code]
-	if !known || (stream != "" && stream != "stderr" && stream != "stdout") {
-		return BuildEvent{}, false
-	}
-	e := BuildEvent{JobID: jobID, Component: "Cubelet", NodeID: target.ID(), NodeIP: target.HostIP(), Phase: JobPhaseCreatingTemplate, Stream: stream, Code: code, Message: msg, Level: "info"}
-	if stream != "" {
-		e.Component = "container"
-	}
-	switch code {
-	case "envd_started":
-		e.Component = "envd"
-	case "envd_failed":
-		e.Component = "envd"
-		e.Level = "error"
-	case "legacy", "rotated", "truncated":
-		e.Level = "warn"
-	case "accepted", "entrypoint_exec":
-	case "redacted":
-		if stream == "stderr" {
-			e.Level = "warn"
+	if values["status"] == JobStatusFailed || len(r.Tails) > 0 {
+		raw, _ := values["result_json"].(string)
+		if raw == "" {
+			var previous models.TemplateImageJob
+			if err := store.db.WithContext(ctx).Select("result_json").Where("job_id = ?", id).First(&previous).Error; err != nil {
+				return updateTemplateImageJob(ctx, id, values)
+			}
+			raw = previous.ResultJSON
 		}
-	default:
-		e.Level = "error"
+		fields := map[string]json.RawMessage{}
+		if raw == "" || strings.TrimSpace(raw) == "null" || (json.Unmarshal([]byte(raw), &fields) == nil && fields != nil) {
+			fields["buildDiagnostics"], _ = json.Marshal(r)
+			if data, err := json.Marshal(fields); err == nil {
+				values["result_json"] = string(data)
+			}
+		}
 	}
-	return e, true
+	return updateTemplateImageJob(ctx, id, values)
 }
 
-func buildLogRetention() time.Duration {
-	if d, err := time.ParseDuration(os.Getenv("CUBE_TEMPLATE_BUILD_LOG_RETENTION")); err == nil && d > 0 {
-		return d
+func reportForJob(job *models.TemplateImageJob) buildReport {
+	var result struct {
+		Report buildReport `json:"buildDiagnostics"`
 	}
-	return 7 * 24 * time.Hour
+	if json.Unmarshal([]byte(job.ResultJSON), &result) != nil {
+		return buildReport{}
+	}
+	return result.Report
 }
 
-func purgeBuildLogs(ctx context.Context) error {
-	db := store.db.WithContext(ctx)
-	// Active jobs are protected regardless of age. Also reap events whose job
-	// was purged after the retention window.
-	keep := db.Unscoped().Table(constants.TemplateImageJobTableName).Select("job_id").
-		Where("updated_at >= ? OR (deleted_at IS NULL AND status NOT IN ?)", time.Now().Add(-buildLogRetention()), []string{JobStatusReady, JobStatusFailed})
-	var ids []uint64
-	if err := db.Model(&BuildEvent{}).Where("created_at < ? AND job_id NOT IN (?)", time.Now().Add(-buildLogRetention()), keep).Order("id").Limit(2000).Pluck("id", &ids).Error; err != nil {
-		return err
+func (t buildTail) events(phase string, ts time.Time) []BuildEvent {
+	var events []BuildEvent
+	e := BuildEvent{NodeID: t.NodeID, NodeIP: t.NodeIP, CreatedAt: ts, Phase: phase, Component: "container"}
+	for _, stream := range []string{"stdout", "stderr"} {
+		lines := t.Stdout
+		e.Level = "info"
+		if stream == "stderr" {
+			lines = t.Stderr
+			e.Level = "error"
+		}
+		e.Stream = stream
+		for _, msg := range lines {
+			e.Message = msg
+			events = append(events, e)
+		}
 	}
-	if len(ids) == 0 {
-		return nil
+	if t.Availability != "available" {
+		e.Component, e.Stream, e.Level = "Cubelet", "", "warn"
+		e.Message = "Container logs: " + t.Availability
+		events = append(events, e)
 	}
-	return db.Delete(&BuildEvent{}, ids).Error
+	return events
+}
+
+func (r buildReport) availability() string {
+	if r.Truncated {
+		return "truncated"
+	}
+	if len(r.Tails) == 0 {
+		return "unavailable"
+	}
+	for _, tail := range r.Tails {
+		if tail.Availability != "available" {
+			return tail.Availability
+		}
+	}
+	return "available"
+}
+
+func buildDiagnosticsForJob(job *models.TemplateImageJob) *types.BuildDiagnostics {
+	r := reportForJob(job)
+	d := &types.BuildDiagnostics{Phase: job.Phase, FailingStep: r.Step, LastCompletedStep: r.LastCompleted, BudgetMS: r.BudgetMS, Availability: r.availability()}
+	for _, t := range r.Tails {
+		for _, e := range t.events(job.Phase, job.UpdatedAt) {
+			if e.Stream != "stderr" {
+				continue
+			}
+			d.Stderr = append(d.Stderr, e.Line())
+			if strings.Contains(e.Message, "^M") || strings.Contains(strings.ToLower(e.Message), "bad interpreter") {
+				d.Hint = "Check the entrypoint shebang, interpreter path and CRLF line endings"
+				d.Cause = e.Line()
+			}
+		}
+	}
+	if n := len(d.Stderr); n > 0 {
+		if d.Cause == "" {
+			d.Cause = d.Stderr[n-1]
+		}
+		d.Stderr = d.Stderr[max(0, n-8):]
+		d.Errors = []string{d.Cause}
+	}
+	return d
+}
+
+// Live sources are selected from job-owned rows, never from caller input.
+// One bounded fan-out serves a poll, without holding a DB connection.
+func activeTails(ctx context.Context, job *models.TemplateImageJob, node string) ([]buildTail, bool) {
+	if job.Operation == JobOperationCommit {
+		return []buildTail{readNodeTail(ctx, job.JobID, job.NodeID, job.NodeIP)}, false
+	}
+	var rows []models.TemplateReplica
+	query := store.db.WithContext(ctx).Select("node_id,node_ip").
+		Where("template_id = ? AND last_job_id = ? AND phase = ?", job.TemplateID, job.JobID, ReplicaPhaseSnapshotting)
+	if node != "" {
+		query = query.Where("(node_id = ? OR node_ip = ?)", node, node)
+	}
+	err := query.Order("node_id").Limit(maxLogNodes + 1).Find(&rows).Error
+	if err != nil {
+		return nil, false
+	}
+	tails := make([]buildTail, min(len(rows), maxLogNodes))
+	var wg sync.WaitGroup
+	for i := range tails {
+		wg.Go(func() { tails[i] = readNodeTail(ctx, job.JobID, rows[i].NodeID, rows[i].NodeIP) })
+	}
+	wg.Wait()
+	return tails, len(rows) > len(tails)
+}
+
+func (q BuildLogQuery) matches(e BuildEvent) bool {
+	return (q.Component == "" || q.Component == e.Component) && (q.Level == "" || q.Level == e.Level) && (q.Node == "" || q.Node == e.NodeID || q.Node == e.NodeIP)
 }
 
 func ReadBuildLogs(ctx context.Context, jobID string, q BuildLogQuery) (BuildLogPage, error) {
-	page := BuildLogPage{NextCursor: q.Since, Availability: "available", Events: []BuildEvent{}, Lines: []string{}}
+	page := BuildLogPage{NextCursor: q.Since, Availability: "unavailable", Events: []BuildEvent{}, Lines: []string{}}
 	if q.Limit == 0 {
 		q.Limit = 100
 	}
 	if q.Since > math.MaxInt64 || q.Limit < 1 || q.Limit > 500 || q.Offset < 0 || q.Offset > 100000 || (q.Since != 0 && q.Offset != 0) {
 		return page, ErrInvalidLogQuery
 	}
-	// Polling must not depend on Redis, artifact lookups or the status DTO.
-	// Check the parent scope before querying any events.
 	if !isReady() {
 		return page, ErrTemplateStoreNotInitialized
 	}
 	var job models.TemplateImageJob
-	err := store.db.WithContext(ctx).Select("job_id", "template_id", "status", "phase", "progress", "updated_at").Where("job_id = ?", jobID).First(&job).Error
+	err := store.db.WithContext(ctx).Select("job_id,template_id,operation,status,phase,progress,node_id,node_ip,created_at,updated_at,result_json").Where("job_id = ?", jobID).First(&job).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return page, ErrTemplateImageJobNotFound
 	}
 	if err != nil {
 		return page, err
 	}
-	if job.JobID != jobID || (q.TemplateID != "" && q.TemplateID != job.TemplateID) {
+	if job.JobID != jobID || (q.TemplateID != "" && job.TemplateID != q.TemplateID) || (!isCreateRedoJobOperation(job.Operation) && job.Operation != JobOperationCommit) {
 		return page, ErrTemplateImageJobNotFound
 	}
 	page.TemplateID, page.JobStatus, page.Phase, page.Progress = job.TemplateID, job.Status, job.Phase, job.Progress
-	base := store.db.WithContext(ctx).Model(&BuildEvent{}).Where("job_id = ?", jobID)
-	query := base.Session(&gorm.Session{}).Where("id > ?", q.Since)
-	if q.Component != "" {
-		query = query.Where("component = ?", q.Component)
-	}
-	if q.Node != "" {
-		query = query.Where("(node_id = ? OR node_ip = ?)", q.Node, q.Node)
-	}
-	if q.Level != "" {
-		query = query.Where("level = ?", q.Level)
-	}
-	if err := query.Order("id ASC").Offset(q.Offset).Limit(q.Limit + 1).Find(&page.Events).Error; err != nil {
-		return page, err
-	}
-	if len(page.Events) > q.Limit {
-		page.HasMore = true
-		page.Events = page.Events[:q.Limit]
-	}
-	if len(page.Events) == 0 {
-		// A follow request at the end of the stream only needs an existence check.
-		var ids []uint64
-		if err := base.Limit(1).Pluck("id", &ids).Error; err != nil {
-			return page, err
+	// Only immutable records have cursors. A poll during a build must not
+	// consume the IDs reserved for the final failure details.
+	events := []BuildEvent{{CreatedAt: job.CreatedAt, Component: "CubeMaster", Level: "info", Phase: "BUILD", Message: "Build submitted"}}
+	state := BuildEvent{CreatedAt: job.UpdatedAt, Phase: job.Phase, Component: "CubeMaster", Level: "info", Message: "Build " + job.Status}
+	if templateJobTerminal(job.Status) {
+		r := reportForJob(&job)
+		page.Availability = r.availability()
+		if r.LastCompleted != "" {
+			events = append(events, BuildEvent{CreatedAt: job.UpdatedAt, Component: "CubeMaster", Level: "info", Phase: JobPhaseDistributing, Message: "Completed " + r.LastCompleted})
 		}
-		if len(ids) == 0 {
-			page.Availability = "unavailable"
-			if (job.Status == JobStatusReady || job.Status == JobStatusFailed) && job.UpdatedAt.Before(time.Now().Add(-buildLogRetention())) {
-				page.Availability = "expired"
+		for _, t := range r.Tails {
+			events = append(events, t.events(job.Phase, job.UpdatedAt)...)
+		}
+		if job.Status == JobStatusFailed {
+			state.Level = "error"
+		}
+		events = append(events, state)
+	} else {
+		live := []BuildEvent{state}
+		switch job.Phase {
+		case JobPhaseCreatingTemplate, JobPhaseSnapshotting:
+			tails, truncated := activeTails(ctx, &job, q.Node)
+			page.Availability = buildReport{Tails: tails, Truncated: truncated}.availability()
+			for _, t := range tails {
+				live = append(live, t.events(job.Phase, time.Now().UTC())...)
+			}
+		case JobPhaseBuildingExt4, JobPhaseUnpacking, JobPhasePulling:
+			if progress, ok := getTemplateImageJobPullProgress(ctx, jobID); ok && progress != nil {
+				switch step := progress.BuildStep; step {
+				case basetypes.BuildStepApplyLayers, basetypes.BuildStepMkfs, basetypes.BuildStepE2fsck, basetypes.BuildStepResize, basetypes.BuildStepVerify, basetypes.BuildStepSHA256, basetypes.BuildStepUpload:
+					live = append(live, BuildEvent{CreatedAt: time.UnixMilli(progress.UpdatedAtMs), Component: "CubeTemplateCenter", Phase: job.Phase, Level: "info", Message: "Building: " + step})
+				}
+			}
+		}
+		for _, e := range live {
+			if q.matches(e) {
+				page.Live = append(page.Live, e)
 			}
 		}
 	}
-	for _, e := range page.Events {
+	for i, e := range events {
+		e.ID = uint64(i + 1)
+		if e.ID <= q.Since || !q.matches(e) {
+			continue
+		}
+		if q.Offset > 0 {
+			q.Offset--
+			continue
+		}
+		if len(page.Events) == q.Limit {
+			page.HasMore = true
+			break
+		}
 		page.NextCursor = e.ID
+		page.Events = append(page.Events, e)
 		page.Lines = append(page.Lines, e.Line())
 	}
 	return page, nil
 }
 
-var ErrInvalidLogQuery = errors.New("invalid build log pagination")
-
-func (e BuildEvent) Line() string {
-	return fmt.Sprintf("[%s] [%s] [%s] %s %s", e.Level, e.Component, e.Phase, strings.TrimSpace(e.NodeID+" "+e.NodeIP), e.Message)
-}
-
-func buildDiagnosticsForJob(ctx context.Context, job *models.TemplateImageJob) *types.BuildDiagnostics {
-	d := &types.BuildDiagnostics{Phase: job.Phase, Availability: "unavailable"}
-	// Keep independent tails. A burst of replica failures must not displace
-	// stderr or the last successful step of the build.
-	q := store.db.WithContext(ctx).Model(&BuildEvent{}).Where("job_id = ?", job.JobID)
-	for _, filter := range []struct {
-		where, value string
-		dest         *[]string
-	}{
-		{"level = ?", "error", &d.Errors}, {"stream = ?", "stderr", &d.Stderr},
-	} {
-		var events []BuildEvent
-		if err := q.Session(&gorm.Session{}).Where(filter.where, filter.value).Order("id DESC").Limit(8).Find(&events).Error; err != nil {
-			return d
-		}
-		for _, e := range events {
-			d.Availability = "available"
-			*filter.dest = append(*filter.dest, e.Line())
-		}
-	}
-
-	// The first classified fault and the most recent deadline can precede
-	// both tails when several replicas fail. Never infer a code from prose.
-	var causes []BuildEvent
-	if err := q.Session(&gorm.Session{}).Where("level = ? AND code <> '' AND stream <> ''", "error").Order("id ASC").Limit(1).Find(&causes).Error; err == nil && len(causes) > 0 {
-		d.Cause = causes[0].Line()
-		d.Hint = buildDiagnostics[causes[0].Code]
-	}
-	var budgets []int64
-	if err := q.Session(&gorm.Session{}).Where("phase = ? AND budget_ms > ? AND level = ?", job.Phase, 0, "error").Order("id DESC").Limit(1).Pluck("budget_ms", &budgets).Error; err == nil && len(budgets) > 0 {
-		d.BudgetMS = budgets[0]
-	}
-	var steps []BuildEvent
-	if err := q.Session(&gorm.Session{}).Where("step <> ''").Order("id DESC").Limit(32).Find(&steps).Error; err == nil {
-		for i, e := range steps {
-			d.Availability = "available"
-			if e.Code == "step_completed" {
-				d.LastCompletedStep = e.Step
-				break
-			}
-			if i == 0 && e.Phase == job.Phase {
-				d.FailingStep = e.Step
-			}
-		}
-	}
-	if d.FailingStep == "" {
-		switch job.Phase {
-		case JobPhaseCreatingTemplate:
-			d.FailingStep = "AppSnapshot"
-		case JobPhaseSnapshotting:
-			if job.Operation == JobOperationCommit {
-				d.FailingStep = "CommitSandbox"
-			} else {
-				d.FailingStep = "AppSnapshot"
-			}
-		}
-	}
-	if d.Availability == "unavailable" && !job.UpdatedAt.IsZero() && job.UpdatedAt.Before(time.Now().Add(-buildLogRetention())) {
-		d.Availability = "expired"
-	}
-	return d
-}
-
-// Persist a bounded diagnostic even for old clients which only read the job
-// error. Read after cancellation with a separate budget; a logging failure
-// must never prevent the terminal status write.
-func withDeadlineDiagnostics(ctx context.Context, id, phase string, values map[string]any) {
-	message, _ := values["error_message"].(string)
-	lower := strings.ToLower(message)
-	if !isReady() || (!strings.Contains(lower, "deadline exceeded") && !strings.Contains(lower, "deadlineexceeded")) {
-		return
-	}
-	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-	defer cancel()
-	d := buildDiagnosticsForJob(bounded, &models.TemplateImageJob{JobID: id, Phase: phase})
-	parts := []string{message}
-	if d.LastCompletedStep != "" {
-		parts = append(parts, "last completed: "+d.LastCompletedStep)
-	}
-	if d.BudgetMS > 0 {
-		parts = append(parts, fmt.Sprintf("budget: %dms", d.BudgetMS))
-	}
-	if d.Cause != "" && !slices.Contains(d.Stderr, d.Cause) {
-		parts = append(parts, "cause: "+d.Cause)
-	}
-	if len(d.Stderr) > 0 {
-		parts = append(parts, "stderr: "+strings.Join(d.Stderr, " | "))
-	}
-	values["error_message"] = strings.Join(parts, "; ")
+func recordCommitFailure(ctx context.Context, id, nodeID, nodeIP string, values map[string]any) error {
+	tail := readNodeTail(context.WithoutCancel(ctx), id, nodeID, nodeIP)
+	return writeSnapshotReport(ctx, id, buildReport{Step: "CommitSandbox", BudgetMS: commitSandboxRPCTimeout.Milliseconds(), Tails: []buildTail{tail}}, values)
 }
