@@ -45,9 +45,10 @@ case "${ONE_CLICK_MODE}" in
 esac
 
 # --- CubeS3lvol removal gate (v1.0.0) ---------------------------------------
-# The backend was removed; a node that still runs its service, keeps its
-# on-disk state, or holds rows of it cannot be upgraded silently. Collect the
-# residue, refuse by default, and only continue on explicit confirmation.
+# The backend was removed. A live service, target process, or leftover NVMe
+# initiator must be stopped by the operator: this installer never stops or
+# signals a data plane. On-disk state and database rows are residue the
+# operator confirms before the dead program tree is removed.
 
 # cubes3lvol_cold_files_matter reports whether the retained cold files
 # (s3.cfg, WAL image, storage/s3) should block this upgrade. They only mark the
@@ -89,11 +90,115 @@ cubes3lvol_db_residue_counts() {
     mysql -u"${user}" -N -B "${db}" -e "${q}" 2>/dev/null
 }
 
+# cubes3lvol_unit_active_state reports the unit's ActiveState. is-active alone
+# misses activating/auto-restart units, which can start a target mid-install.
+cubes3lvol_unit_active_state() {
+  systemctl show -p ActiveState --value cube-sandbox-s3lvol.service 2>/dev/null || true
+}
+
+# cubes3lvol_target_pids prints the pids of s3lvol_tgt processes that belong
+# to this install. It is detection only: the installer never signals them.
+# Attribution matches the old rcow_target_instances boundary: the binary lives
+# under this install prefix, or the command line carries the host's RPC socket.
+cubes3lvol_target_pids() {
+  local proc_root="${_ONE_CLICK_S3LVOL_PROC_ROOT:-/proc}"
+  local sock="${RCOW_RPC_SOCK:-/var/run/s3lvol.sock}"
+  local install_root prefix d pid raw exe state
+  install_root="$(readlink -f "${INSTALL_PREFIX}" 2>/dev/null || printf '%s' "${INSTALL_PREFIX}")"
+  prefix="${install_root}/CubeS3lvol"
+  for d in "${proc_root}"/[0-9]*; do
+    [[ -d "${d}" ]] || continue
+    pid="${d##*/}"
+    raw="$(readlink "${d}/exe" 2>/dev/null)" || continue
+    raw="${raw% (deleted)}"
+    [[ "${raw##*/}" == "s3lvol_tgt" ]] || continue
+    # Zombies hold no resources and would pin the Fail-Closed guard forever.
+    state="$(awk -F'[\t ]+' '/^State:/ { print $2; exit }' "${d}/status" 2>/dev/null || true)"
+    [[ "${state}" == "Z" || "${state}" == "X" ]] && continue
+    exe="$(readlink -f "${raw}" 2>/dev/null || printf '%s' "${raw}")"
+    if [[ "${exe}" == "${prefix}/"* || "${exe}" == "${prefix}-"*/* ]] ||
+       grep -qxF -- "${sock}" < <(tr '\0' '\n' <"${d}/cmdline" 2>/dev/null); then
+      printf '%s\n' "${pid}"
+    fi
+  done
+  return 0
+}
+
+# cubes3lvol_rcow_nvme_nqns prints leftover rcow NVMe initiator NQNs. It is
+# detection only: the installer does not disconnect anything either.
+cubes3lvol_rcow_nvme_nqns() {
+  local sysfs_root="${RCOW_NVME_SYSFS_ROOT:-/sys/class/nvme}"
+  local nqn_prefix="${RCOW_NQN_PREFIX:-nqn.2026-08.io.spdk:rcow-}"
+  local f nqn
+  for f in "${sysfs_root}"/nvme*/subsysnqn; do
+    [[ -r "${f}" ]] || continue
+    nqn="$(tr -d '\r\n' <"${f}" 2>/dev/null || true)"
+    if [[ "${nqn}" == "${nqn_prefix}"* ]]; then
+      printf '%s\n' "${nqn}"
+    fi
+  done | sort -u || true
+  return 0
+}
+
+# cubes3lvol_stop_instructions prints the operator's checklist. The installer
+# deliberately does not run any of it.
+cubes3lvol_stop_instructions() {
+  local -a pids=() nqns=()
+  local nqn port
+  port="${RCOW_LISTEN_PORT:-4420}"
+  mapfile -t pids < <(cubes3lvol_target_pids)
+  mapfile -t nqns < <(cubes3lvol_rcow_nvme_nqns)
+  {
+    printf 'The installer does not stop or kill the old CubeS3lvol data plane.\n'
+    printf 'Stop it yourself, then re-run this installer:\n\n'
+    printf '  sudo systemctl stop cube-sandbox-s3lvol.service\n'
+    printf '  pgrep -a s3lvol_tgt          # must print nothing\n\n'
+    printf '  # Only after the unit is stopped: killing the target while the\n'
+    printf '  # supervisor runs makes systemd restart it after 3s.\n'
+    printf '  # If the old tree is still installed:\n'
+    printf '  sudo %s/CubeS3lvol/scripts/rcow_stop.sh\n\n' "${INSTALL_PREFIX}"
+    if [[ "${#nqns[@]}" -gt 0 ]]; then
+      printf '  # leftover rcow NVMe controllers:\n'
+      for nqn in "${nqns[@]}"; do
+        printf '  sudo nvme disconnect -n %s\n' "${nqn}"
+      done
+      printf '\n'
+    fi
+    if [[ "${#pids[@]}" -gt 0 ]]; then
+      printf '  # target process(es) still alive (%s); re-check with pgrep first:\n' "${pids[*]}"
+      printf '  sudo kill -TERM %s; sleep 5; sudo kill -KILL %s\n\n' "${pids[*]}" "${pids[*]}"
+    fi
+    printf '  ss -tlnp | grep %s                  # no s3lvol_tgt\n' "${port}"
+    printf '  nvme list-subsys | grep rcow- || true # no rcow controllers\n'
+  } >&2
+  return 0
+}
+
 remove_obsolete_cubes3lvol_artifacts() {
+  # Never unlink a running target's program tree: it would keep the deleted
+  # inode, lose its unit and stop scripts, and hold 4420 against Cubestor.
+  local remaining_pids unit_state
+  unit_state="$(cubes3lvol_unit_active_state)"
+  case "${unit_state}" in
+    ""|inactive|failed) ;;
+    *)
+      log "refusing to remove CubeS3lvol artifacts while cube-sandbox-s3lvol.service is ${unit_state}"
+      cubes3lvol_stop_instructions
+      die "stop the old CubeS3lvol data plane and re-run this installer"
+      ;;
+  esac
+  remaining_pids="$(cubes3lvol_target_pids | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  if [[ -n "${remaining_pids}" ]]; then
+    log "refusing to remove CubeS3lvol artifacts while s3lvol_tgt is still running (pid: ${remaining_pids})"
+    cubes3lvol_stop_instructions
+    die "stop the old CubeS3lvol data plane and re-run this installer"
+  fi
   # The component is gone; stale program trees, an inactive unit and its
-  # logrotate policy are not user data. A running or enabled unit never gets
-  # here: the removal gate above stops and asks about it first.
+  # logrotate policy are not user data.
   rm -rf "${INSTALL_PREFIX}/CubeS3lvol" "${INSTALL_PREFIX}"/CubeS3lvol-*
+  # Interrupted installs leave staged trees and switch symlinks behind.
+  rm -rf "${INSTALL_PREFIX}"/.CubeS3lvol.stage.*
+  rm -f "${INSTALL_PREFIX}"/.CubeS3lvol.new.* "${INSTALL_PREFIX}"/.CubeS3lvol.rollback.*
   rm -f "${INSTALL_PREFIX}/.s3lvol-lifecycle.lock"
   rm -f /etc/systemd/system/cube-sandbox-s3lvol.service
   rm -f /etc/systemd/system/*.target.wants/cube-sandbox-s3lvol.service
@@ -103,25 +208,59 @@ remove_obsolete_cubes3lvol_artifacts() {
 }
 
 retire_cubes3lvol_service() {
-  systemctl disable --now cube-sandbox-s3lvol.service >/dev/null 2>&1 || true
+  # The gate requires the data plane to be stopped by the operator; this only
+  # removes the enablement, never stops a process.
+  systemctl disable cube-sandbox-s3lvol.service >/dev/null 2>&1 || true
   remove_obsolete_cubes3lvol_artifacts
   log "removed the retired cube-sandbox-s3lvol.service and its logrotate policy"
   log "kept local WAL, /data/cubelet/s3.cfg and /data/cubelet/storage/s3 for manual cleanup"
 }
 
 check_cubes3lvol_removal_gate() {
-  local -a residue=()
+  local -a blockers=() residue=()
   # An explicit ONE_CLICK_ENABLE_S3LVOL=1 from this run was rejected before the
   # gate; reaching this point with 1 means the upgrade merge restored it from
   # .one-click.env, so it is residue to confirm and scrub.
   if [[ "${ONE_CLICK_ENABLE_S3LVOL:-0}" == "1" ]]; then
     residue+=("env: ONE_CLICK_ENABLE_S3LVOL=1 persisted in .one-click.env")
   fi
-  if systemctl is-active --quiet cube-sandbox-s3lvol.service 2>/dev/null; then
-    residue+=("service: cube-sandbox-s3lvol.service is running")
+  # A live data plane is a hard stop, not a confirmation: the installer never
+  # signals it. The operator stops it and re-runs. ActiveState is used rather
+  # than is-active so an auto-restarting unit (activating) cannot slip past.
+  local unit_state
+  unit_state="$(cubes3lvol_unit_active_state)"
+  case "${unit_state}" in
+    ""|inactive|failed) ;;
+    *) blockers+=("service: cube-sandbox-s3lvol.service is ${unit_state}") ;;
+  esac
+  local s3lvol_pids
+  s3lvol_pids="$(cubes3lvol_target_pids | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  if [[ -n "${s3lvol_pids}" ]]; then
+    blockers+=("process: s3lvol_tgt is running (pid: ${s3lvol_pids})")
   fi
+  local s3lvol_nqns
+  s3lvol_nqns="$(cubes3lvol_rcow_nvme_nqns | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  if [[ -n "${s3lvol_nqns}" ]]; then
+    blockers+=("nvme: leftover rcow controllers (${s3lvol_nqns})")
+  fi
+  # Enabled alone starts nothing; the installer disables and removes the unit.
   if systemctl is-enabled --quiet cube-sandbox-s3lvol.service 2>/dev/null; then
-    residue+=("service: cube-sandbox-s3lvol.service is enabled")
+    case "${unit_state}" in
+      ""|inactive|failed)
+        log "CubeS3lvol: cube-sandbox-s3lvol.service is enabled but not running; it will be disabled and removed"
+        ;;
+    esac
+  fi
+  # Fail before the slower data checks: the operator has to stop the data
+  # plane regardless of what the database or the cold files say.
+  if [[ "${#blockers[@]}" -gt 0 ]]; then
+    log "CubeS3lvol (backend=s3) was removed in v1.0.0; the old data plane is still present:"
+    local entry
+    for entry in "${blockers[@]}"; do
+      log "  - ${entry}"
+    done
+    cubes3lvol_stop_instructions
+    die "refusing to upgrade while the old CubeS3lvol data plane is still present"
   fi
   # Cold files are kept after a confirmed upgrade; see
   # cubes3lvol_cold_files_matter for why they only gate the boundary upgrade.
@@ -156,12 +295,12 @@ check_cubes3lvol_removal_gate() {
   fi
   [[ "${#residue[@]}" -gt 0 ]] || return 0
 
-  log "CubeS3lvol (backend=s3) was removed in v1.0.0; found residual state:"
+  log "CubeS3lvol (backend=s3) was removed in v1.0.0; found residual data:"
   local item
   for item in "${residue[@]}"; do
     log "  - ${item}"
   done
-  log "Upgrading stops and removes cube-sandbox-s3lvol.service, so these resources can no longer be restored."
+  log "Upgrading removes the old CubeS3lvol program tree and unit, so these resources can no longer be restored."
 
   local confirmed=0
   if [[ "${ONE_CLICK_CONFIRM_S3LVOL_REMOVAL:-0}" == "1" ]]; then
@@ -1750,6 +1889,9 @@ stop_existing_systemd_deployment() {
   systemctl list-units --plain --no-legend --all 'cube-sandbox-*.service' 2>/dev/null |
     awk '{print $1}' |
     while read -r unit; do
+      # The operator stops the removed CubeS3lvol unit; this installer must
+      # not. The removal gate and the final guard enforce that contract.
+      [[ "${unit}" == "cube-sandbox-s3lvol.service" ]] && continue
       systemctl stop "${unit}" >/dev/null 2>&1 || true
     done
 }

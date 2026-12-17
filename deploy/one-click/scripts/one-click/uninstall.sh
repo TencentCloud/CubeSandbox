@@ -388,7 +388,10 @@ check_installation() {
 
   if command -v pgrep >/dev/null 2>&1; then
     while IFS= read -r line; do report_leftover process "${line}"; done \
-      < <(pgrep -af '(^|/)(cubelet|cubemaster|cubeops|cube-api|cube-templatecenter|cube-runtime|containerd-shim-cube-rs|cube-egress|cubestord)([[:space:]]|$)' 2>/dev/null || true)
+      < <(pgrep -af '(^|/)(cubelet|cubemaster|cubeops|cube-api|cube-templatecenter|cube-runtime|containerd-shim-cube-rs|cube-egress|cubestord|s3lvol_tgt)([[:space:]]|$)' 2>/dev/null || true)
+    if pgrep -f '(^|/)s3lvol_tgt([[:space:]]|$)' >/dev/null 2>&1; then
+      warn "CubeS3lvol target is still running; the uninstaller does not force-kill it. If the unit still exists run systemctl stop cube-sandbox-s3lvol.service; otherwise use ${TOOLBOX_ROOT}/CubeS3lvol/scripts/rcow_stop.sh if the old tree remains, or nvme disconnect + kill."
+    fi
   fi
   if command -v docker >/dev/null 2>&1; then
     while IFS= read -r line; do report_leftover container "${line}"; done \
