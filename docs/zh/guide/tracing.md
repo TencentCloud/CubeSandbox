@@ -96,15 +96,21 @@ CubeProxy 只为常规 HTTP(S) 入口上携带有效、已采样 W3C `traceparen
 的请求创建 Span，并向沙箱传递子上下文。客户端需要主动注入该请求头。
 专用 gRPC 入口（默认 `9090`）继续转发请求，当前不创建 CubeProxy Span。
 
-设置独立的 OTLP/HTTP JSON 接收地址以启用追踪，默认关闭。
-一键部署时，在 `install.sh` 同目录的 `.env` 中设置：
+默认关闭。通过内置可观测栈开启链路追踪（one-click 设置
+`CUBE_TRACES_ENABLED=1` 或 Helm 设置 `observability.traces.enabled=true`）时，
+安装器会自动将 CubeProxy 指向 Collector 的 OTLP/HTTP 端点（one-click 为
+`127.0.0.1:4318/v1/traces`，Helm 为 `component-otelcol` Service 的
+`:4318/v1/traces`）。
+
+如需单独指向外部 OTLP/HTTP JSON 接收地址（覆盖 Collector 默认配置），一键部署时
+在 `install.sh` 同目录的 `.env` 中设置：
 
 ```dotenv
 CUBE_PROXY_OTEL_ENDPOINT=http://192.0.2.10:4318/v1/traces
 ```
 
 将示例 IP 换成 CubeProxy 可达的 Collector IP 或完整域名。升级时显式设置
-`CUBE_PROXY_OTEL_ENDPOINT=` 即可关闭。省略配置项会保留已安装的值。
+`CUBE_PROXY_OTEL_ENDPOINT=` 即可关闭直接导出。省略配置项会保留已安装的值。
 
 Helm 部署时，设置 `cubeProxy.tracing.endpoint`，例如：
 
@@ -115,8 +121,7 @@ cubeProxy:
 ```
 
 地址只支持明文 HTTP。Collector 必须开启 OTLP/HTTP（通常是 `4318`）并接受
-JSON。随一键部署安装的可观测性 Collector 未配置 Trace 接收。域名需要
-Nginx resolver，Kubernetes Service 请使用到集群域名的完整名称。
+JSON。域名需要 Nginx resolver，Kubernetes Service 请使用到集群域名的完整名称。
 自定义部署可在启动 CubeProxy 时直接传入上述环境变量。
 
 可选配置包括 `CUBE_PROXY_OTEL_SERVICE_NAME`（默认 `cube-proxy`）、

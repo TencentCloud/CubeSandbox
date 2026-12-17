@@ -97,16 +97,23 @@ carry a valid, sampled W3C `traceparent`. The caller must supply this header.
 CubeProxy forwards its child context to the sandbox. The dedicated gRPC
 listener (port `9090` by default) still proxies requests without CubeProxy spans.
 
-Tracing is off by default. To enable it in a one-click deployment, set a
-separate OTLP/HTTP JSON endpoint in the `.env` next to `install.sh`:
+Tracing is off by default. When traces are enabled through the bundled
+observability stack (`CUBE_TRACES_ENABLED=1` for one-click or
+`observability.traces.enabled=true` for Helm), the installer automatically
+points CubeProxy at the Collector's OTLP/HTTP endpoint (`127.0.0.1:4318/v1/traces`
+for one-click, or the `component-otelcol` Service `:4318/v1/traces` for Helm).
+
+To export CubeProxy spans directly to a separate OTLP/HTTP JSON endpoint
+(overriding the Collector default), set `CUBE_PROXY_OTEL_ENDPOINT` in the
+`.env` next to `install.sh` for one-click:
 
 ```dotenv
 CUBE_PROXY_OTEL_ENDPOINT=http://192.0.2.10:4318/v1/traces
 ```
 
 Replace the example IP with a reachable collector IP or fully qualified DNS
-name. To disable tracing on upgrade, explicitly set `CUBE_PROXY_OTEL_ENDPOINT=`.
-Omitting the key preserves the installed value.
+name. To disable direct export on upgrade, explicitly set
+`CUBE_PROXY_OTEL_ENDPOINT=`. Omitting the key preserves the installed value.
 
 For Helm, set `cubeProxy.tracing.endpoint`, for example:
 
@@ -117,8 +124,7 @@ cubeProxy:
 ```
 
 CubeProxy accepts plain `http://` URLs. The collector must accept OTLP/HTTP JSON,
-typically on port `4318`. The one-click observability collector does not
-receive traces by default. Hostnames require an Nginx resolver. Use the full
+typically on port `4318`. Hostnames require an Nginx resolver. Use the full
 Kubernetes service name with its cluster domain. For custom deployments, set
 the same environment variable when launching CubeProxy.
 
