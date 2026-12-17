@@ -9,6 +9,9 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"google.golang.org/grpc/metadata"
 )
 
 func TestAppSnapshotContextUsesConfiguredTimeout(t *testing.T) {
@@ -41,5 +44,47 @@ func TestAppSnapshotContextPreservesEarlierParentDeadline(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("AppSnapshot context did not preserve parent cancellation")
+	}
+}
+
+func TestAppSnapshotTimeoutExtendsForProbeBudget(t *testing.T) {
+	tcpProbe := func(initialDelayMs, timeoutMs int32) *cubebox.AppSnapshotRequest {
+		return &cubebox.AppSnapshotRequest{
+			CreateRequest: &cubebox.RunCubeSandboxRequest{
+				Containers: []*cubebox.ContainerConfig{{
+					Probe: &cubebox.Probe{
+						InitialDelayMs: initialDelayMs,
+						TimeoutMs:      timeoutMs,
+						ProbeHandler: &cubebox.ProbeHandler{
+							TcpSocket: &cubebox.TCPSocketAction{Port: 8080},
+						},
+					},
+				}},
+			},
+		}
+	}
+
+	if got := appSnapshotTimeout(120, nil); got != 120*time.Second {
+		t.Fatalf("nil req timeout = %v, want 120s", got)
+	}
+	if got := appSnapshotTimeout(120, tcpProbe(0, 30_000)); got != 120*time.Second {
+		t.Fatalf("configured timeout > probe+headroom: got %v, want 120s", got)
+	}
+	if got := appSnapshotTimeout(60, tcpProbe(10_000, 90_000)); got != 130*time.Second {
+		t.Fatalf("probe+initialDelay+headroom > configured: got %v, want 130s", got)
+	}
+}
+
+func TestWithBuildJobID(t *testing.T) {
+	if md, ok := metadata.FromOutgoingContext(WithBuildJobID(context.Background(), "   ")); ok && len(md.Get(BuildJobIDMetadataKey)) > 0 {
+		t.Fatalf("blank job ID should not attach metadata: %v", md)
+	}
+	ctx := WithBuildJobID(context.Background(), " job-42 ")
+	md, ok := metadata.FromOutgoingContext(ctx)
+	if !ok {
+		t.Fatal("expected outgoing metadata")
+	}
+	if got := md.Get(BuildJobIDMetadataKey); len(got) != 1 || got[0] != "job-42" {
+		t.Fatalf("metadata %s = %v, want [job-42]", BuildJobIDMetadataKey, got)
 	}
 }

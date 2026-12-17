@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
@@ -92,6 +93,7 @@ func (l *local) doProbe(ctx context.Context, c *cubebox.ContainerConfig, ci *cub
 	}()
 
 	telnetCh := make(chan error, 1)
+	var probeCfg *telnet.ProbeConfig
 	if c.GetProbe() != nil && c.GetProbe().GetProbeHandler() != nil {
 		if ci.IP == "" || ci.IP == "<nil>" {
 			return ret.Err(errorcode.ErrorCode_CreateNetworkFailed, "invalid NetworkInfo")
@@ -146,53 +148,56 @@ func (l *local) doProbe(ctx context.Context, c *cubebox.ContainerConfig, ci *cub
 			return ret.Err(errorcode.ErrorCode_InvalidParamFormat, "invalid probe cfg")
 		}
 
-		log.G(ctx).Debugf("probe [%s] start:%s", ci.IP, utils.InterfaceToString(cfg))
+		probeCfg = cfg
+		log.G(ctx).Debugf("probe [%s] (%s) start:%s", ci.IP, cfg.Target(), utils.InterfaceToString(cfg))
 		telnetCh = telnet.Telnet(ctx, cfg)
 	} else {
 		telnetCh <- nil
 	}
+	probeTarget := probeCfg.Target()
+	if probeTarget == "" {
+		probeTarget = ci.IP
+	}
+	handleContainerExit := func(taskRet containerd.ExitStatus) error {
+		if taskRet.Error() == nil {
+			exitCode := taskRet.ExitCode()
+			log.G(ctx).Errorf("probe [%s] (%s) failed[container exit]: exit_code=%d costtime=%+v",
+				ci.IP, probeTarget, exitCode, time.Since(startTime))
+			return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "Failed to initialize the container (exit code %d). "+
+				"Please confirm that the container can be started locally.", exitCode)
+		}
+		log.G(ctx).Errorf("probe [%s] (%s) failed[context canceled]: costtime=%+v err=%v",
+			ci.IP, probeTarget, time.Since(startTime), taskRet.Error())
+		return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "The initialization timeout or"+
+			" detecting %s failed (%v).", probeTarget, taskRet.Error())
+	}
 	select {
 	case telnetRet := <-telnetCh:
 		if telnetRet != nil {
-			log.G(ctx).Errorf("telnet [%s] failed. errno:%v, costtime:%+v",
-				ci.IP, ret.FetchErrorCode(telnetRet), time.Since(startTime))
+			log.G(ctx).Errorf("probe [%s] (%s) failed: errno=%v costtime=%+v err=%v",
+				ci.IP, probeTarget, ret.FetchErrorCode(telnetRet), time.Since(startTime), telnetRet)
 			return telnetRet
 		} else {
-			log.G(ctx).Debugf("telnet [%s] done,costtime:%+v",
-				ci.IP, time.Since(startTime))
+			log.G(ctx).Debugf("probe [%s] (%s) done, costtime:%+v",
+				ci.IP, probeTarget, time.Since(startTime))
 		}
 	case taskRet := <-ci.ExitCh:
-		if taskRet.Error() == nil {
-			log.G(ctx).Errorf("telnet [%s] failed[container exit], costtime:%+v",
-				ci.IP, time.Since(startTime))
-			return ret.Err(errorcode.ErrorCode_PortBindingFailed, "Failed to initialize the container. "+
-				"Please confirm that the container can be started locally.")
-		} else {
-			log.G(ctx).Errorf("probe [%s] failed[context canceled], costtime:%+v",
-				ci.IP, time.Since(startTime))
-			return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "The initialization timeout or"+
-				" detecting %s failed.", ci.IP)
-		}
+		return handleContainerExit(taskRet)
 	case <-ctx.Done():
-		log.G(ctx).Errorf("probe [%s] timeout, costtime:%+v, err:%v",
-			ci.IP, time.Since(startTime), ctx.Err())
+		lastErr := probeCfg.LastError()
+		log.G(ctx).Errorf("probe [%s] (%s) timeout: costtime=%+v ctx_err=%v last_err=%v",
+			ci.IP, probeTarget, time.Since(startTime), ctx.Err(), lastErr)
+		if lastErr != nil {
+			return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "The initialization timeout or"+
+				" detecting %s failed (last attempt: %v).", probeTarget, lastErr)
+		}
 		return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "The initialization timeout or"+
-			" detecting %s port failed.", ci.IP)
+			" detecting %s failed (%v).", probeTarget, ctx.Err())
 	}
 
 	select {
 	case taskRet := <-ci.ExitCh:
-		if taskRet.Error() == nil {
-			log.G(ctx).Errorf("telnet [%s] failed[container exit], costtime:%+v",
-				ci.IP, time.Since(startTime))
-			return ret.Err(errorcode.ErrorCode_PortBindingFailed, "Failed to initialize the container. "+
-				"Please confirm that the container can be started locally.")
-		} else {
-			log.G(ctx).Errorf("probe [%s] failed[context canceled], costtime:%+v",
-				ci.IP, time.Since(startTime))
-			return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "The initialization timeout or"+
-				" detecting %s failed.", ci.IP)
-		}
+		return handleContainerExit(taskRet)
 	default:
 	}
 	return nil
@@ -258,7 +263,18 @@ func (l *local) doSnapshotReadinessProbe(ctx context.Context, c *cubebox.Contain
 	if err != nil {
 		return err
 	}
-	return waitSnapshotReadinessProbe(ctx, telnet.Telnet(ctx, cfg))
+	err = waitSnapshotReadinessProbe(ctx, telnet.Telnet(ctx, cfg))
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			if lastErr := cfg.LastError(); lastErr != nil {
+				err = ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "probe %s timed out (%v), last attempt: %v", cfg.Target(), err, lastErr)
+			} else if target := cfg.Target(); target != "" {
+				err = ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "probe %s timed out (%v)", target, err)
+			}
+		}
+		log.G(ctx).Errorf("probe [%s] (%s) snapshot readiness failed: %v", ci.IP, cfg.Target(), err)
+	}
+	return err
 }
 
 // waitSnapshotReadinessProbe always observes ctx completion. telnet.Telnet

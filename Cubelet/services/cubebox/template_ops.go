@@ -67,11 +67,16 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		CalleeAction: "CommitSandbox",
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
-	stepLog := log.G(ctx).WithFields(CubeLog.Fields{
+	stepLogFields := CubeLog.Fields{
 		"step":       "commitSandbox",
 		"templateID": rsp.TemplateID,
 		"sandboxID":  rsp.SandboxID,
-	})
+	}
+	if jobID := incomingBuildJobID(ctx); jobID != "" {
+		stepLogFields["job_id"] = jobID
+	}
+	stepLog := log.G(ctx).WithFields(stepLogFields)
+	ctx = log.WithLogger(ctx, stepLog)
 
 	defer recov.HandleCrash(func(panicError interface{}) {
 		stepLog.Fatalf("CommitSandbox panic info:%s, stack:%s", panicError, string(debug.Stack()))
