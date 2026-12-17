@@ -39,7 +39,7 @@ Headers are written last so a half-written file is not treated as valid. The dae
 
 `import` publishes a complete image from raw data or a Cubestor volume with `FULL`. Overlay also creates the local layer if a local directory is supplied or configured. Otherwise the first `prepare` or `attach` materializes it.
 
-**Design change:** On both backends, `create` and `import` write a [cache template](../operations/cubestorcli.md#per-volume-cache-settings) to the Global Header, then copy it into any new Local Header. Each omitted field is zero. Even a `FULL` import ignores the source's cache fields.
+Both `create` and `import` initialize the [cache template](../operations/cubestorcli.md#per-volume-cache-settings) from their own options, not from the source image, even for `FULL` imports.
 
 ## prepare
 

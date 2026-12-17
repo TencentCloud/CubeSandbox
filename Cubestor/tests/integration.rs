@@ -1371,18 +1371,27 @@ fn check_cache_materialization(env: &TestEnv, conf: &str) {
         "child",
         "--local-cache-writebehind-threshold=65536",
     ]);
-    for flag in [
-        "--local-cache-policy=writearound",
-        "--local-cache-writebehind-threshold=4K",
-        "--local-cache-policy=writebehind",
-        "--local-cache-writebehind-threshold=16K",
-        "--local-cache-policy=inherit",
-        "--local-cache-writebehind-threshold=0",
+    for (flag, requested, stored) in [
+        (
+            "--local-cache-policy=writearound",
+            "writearound",
+            "writeback",
+        ),
+        ("--local-cache-writebehind-threshold=4K", "4096", "65536"),
+        (
+            "--local-cache-policy=writebehind",
+            "writebehind",
+            "writeback",
+        ),
+        ("--local-cache-writebehind-threshold=16K", "16384", "65536"),
+        ("--local-cache-policy=inherit", "inherit", "writeback"),
+        ("--local-cache-writebehind-threshold=0", "0", "65536"),
     ] {
         let (rc, _, err) = run_cli(&["--config", conf, "prepare", "--name", "child", flag]);
         assert_ne!(rc, 0, "{flag}");
         assert!(
-            err.contains(flag.split_once('=').unwrap().0) && err.contains("stored"),
+            err.contains(flag.split_once('=').unwrap().0)
+                && err.contains(&format!("requested {requested}, stored {stored}")),
             "{err}"
         );
         assert_eq!(fs::read(&child).unwrap(), original);
@@ -1453,13 +1462,37 @@ fn test_local_cache_local_prepare_distinguishes_values_from_options() {
     let conf = conf.to_str().unwrap();
     cache_cli_ok(conf, &["prepare", "--name", "--local-cache-test"]);
     for flag in [
+        "--local-block-remap",
+        "--local-block-remap=true",
+        "--local-block-remap=false",
+    ] {
+        cache_cli_ok(conf, &["prepare", "--name", "vol", flag]);
+        cache_cli_ok(conf, &["local", "prepare", flag, "--name", "vol"]);
+    }
+    cache_cli_ok(
+        conf,
+        &["prepare", "--local-block-remap", "false", "--name", "vol"],
+    );
+    assert!(!env.local.join("vol").exists());
+    cache_cli_err(
+        conf,
+        &["prepare", "--local-block-remap=bad"],
+        "invalid boolean",
+    );
+    for flag in [
         "--local-cache-policy=writebehind",
         "--local-cache-policy=inherit",
         "--local-cache-writebehind-threshold=0",
     ] {
         cache_cli_err(
             conf,
-            &["prepare", "--name", "--local-cache-test", flag],
+            &[
+                "prepare",
+                "--name",
+                "--local-cache-test",
+                "--local-block-remap",
+                flag,
+            ],
             "local-cache",
         );
     }
@@ -1650,6 +1683,71 @@ fn test_local_cache_sync_rejects_short_shared_header_before_publish() {
         assert_eq!(fs::read(&local).unwrap(), before.0);
         assert_eq!(fs::read(&shared).unwrap(), before.1);
     }
+}
+
+#[test]
+fn test_local_cache_plugin_publishes_repairs_only_after_successful_check() {
+    let env = TestEnv::new("cache-fix-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    let conf = conf.to_str().unwrap();
+    cache_cli_ok(conf, &["create", "--name", "base", "--size", "4K"]);
+    let shared = env.shared.join("base");
+    let local = env.local.join("base");
+    let original = fs::read(&shared).unwrap();
+    let mut local_bytes = fs::read(&local).unwrap();
+    // A valid but misplaced local page is repairable on the shared side.
+    let off = image_header(&shared).local_header_begin as usize;
+    let page = off..off + CUBESTOR_HEADER_SIZE;
+    let mut misplaced = original.clone();
+    misplaced[page.clone()].copy_from_slice(&local_bytes[page]);
+    fs::write(&shared, &misplaced).unwrap();
+
+    local_bytes[CUBESTOR_OFF_MAGIC] ^= 1;
+    fs::write(&local, &local_bytes).unwrap();
+    let (rc, out, err) = run_cli(&["--config", conf, "check", "--fix", "--name", "base"]);
+    assert_eq!(rc, 2, "{out} {err}");
+    assert_eq!(fs::read(&shared).unwrap(), misplaced);
+
+    local_bytes[CUBESTOR_OFF_MAGIC] ^= 1;
+    fs::write(&local, local_bytes).unwrap();
+    cache_cli_ok(conf, &["check", "--fix", "--name", "base"]);
+    assert_eq!(fs::read(&shared).unwrap(), original);
+}
+
+#[test]
+fn test_local_cache_plugin_rejects_invalid_shared_layout_before_staging() {
+    let env = TestEnv::new("cache-invalid-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    let conf = conf.to_str().unwrap();
+    cache_cli_ok(conf, &["create", "--name", "base", "--size", "4K"]);
+    let path = env.shared.join("base");
+    let dest = env.root.join("export.raw");
+    let offset = image_header(&path).local_header_begin as usize;
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[offset] = 1; // Nonempty local page with an invalid header size.
+    fs::write(&path, &bytes).unwrap();
+    let reason = "unsupported cubestor local header size";
+    for args in [
+        &["diff", "--layer", "base"][..],
+        &["export", "base", dest.to_str().unwrap()],
+    ] {
+        cache_cli_err(conf, args, reason);
+    }
+    assert!(!dest.exists());
+    for args in [
+        &["check", "--name", "base"][..],
+        &["check", "--fix", "--name", "base"],
+    ] {
+        let mut cmd = vec!["--config", conf];
+        cmd.extend_from_slice(args);
+        let (rc, out, err) = run_cli(&cmd);
+        assert_eq!(rc, 2, "{cmd:?}: {out} {err}");
+        assert!(out.contains(reason), "{out}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    fs::remove_file(env.local.join("base")).unwrap();
+    cache_cli_err(conf, &["prepare", "--name", "base"], reason);
+    assert!(!env.local.join("base").exists());
 }
 
 #[test]

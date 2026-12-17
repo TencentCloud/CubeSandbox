@@ -125,7 +125,9 @@
 
   线程取走到期批次后释放队列锁，不持有镜像锁或页锁，对区域内首尾写入字节之间的范围调用 `sync_file_range(SYNC_FILE_RANGE_WRITE)`。此时的并发写入计入新批次。关闭卷时注销待处理记录，已提交中的操作持有原文件描述符的引用，避免误写到复用同一编号的文件。
 
-  每个分片排队中和正在提交的回写提示共用 `64 MiB / local-cache-writebehind-threads-max` 的额度，按 4 KiB 单元向下取整，最低为 8 MiB（默认 16 MiB）。额度按写入涉及的单元计算，不限制内核脏页或在途磁盘 I/O。队列满时，后台线程提前提交待处理的提示，前台写入不等待队列腾出空间。超出额度的提示可能被丢弃，内核仍会回写。文件系统不支持回写提示时，记录告警并停用该卷的提示。flush/FUA 和关闭仍使用 `fdatasync`，同步成功后仅在没有新增写入记录时清除待提交记录。
+  每个分片排队中和正在提交的回写提示共用 `64 MiB / local-cache-writebehind-threads-max` 的额度，按 4 KiB 单元向下取整，最低为 8 MiB（默认 16 MiB）。额度按写入涉及的单元计算，不限制内核脏页或在途磁盘 I/O。队列满时，后台线程提前提交待处理的提示，前台写入不等待队列腾出空间。超出额度的提示可能被丢弃，内核仍会回写。
+
+  Linux 会将提交的字节范围扩展到宿主机页边界。`EINVAL` 只影响当前提示；`ENOSYS` 或 `EOPNOTSUPP` 会停用该卷的提示，直到重新打开。flush/FUA 和关闭仍使用 `fdatasync`，同步成功后仅在没有新增写入记录时清除待提交记录。
 
 - **`writearound`**：可写打开时额外打开一条 `O_WRONLY | O_DIRECT` 写描述符 `local_write_fd`（校验与持 `flock` 的 `local_fd` 具备相同 `(st_dev, st_ino)`，且要求 4 KiB 对齐、`block_size >= 4096`，不支持的文件系统快速失败），所有本地数据区写入（含 `shared-cache` copy-up 与原地填零）均走 `O_DIRECT` 绕过宿主机脏页缓存；`ublk` worker 复用 4 KiB 对齐的 `AlignedBuf` 实现热路径零拷贝，非对齐调用方通过线程局部 4 KiB bounce buffer 自动分段处理。为防止并发 `O_DIRECT` 写与 buffered `pread` 在同页或邻页产生脏缓存竞争，`local_fd` 必须通过 `POSIX_FADV_RANDOM` 关闭内核跨页预读。若 `fadvise_random` 失败，可写打开也会失败。`pread` 在取 `inner` 读锁前先取共享 `RwLock` 页条带读锁（并在进入 `cache_shared_pages` 前释放，保证锁序严格一致无死锁）。只读打开不创建 `local_write_fd`，保持纯 buffered 读。
 

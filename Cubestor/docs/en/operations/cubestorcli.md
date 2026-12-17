@@ -29,7 +29,7 @@ These commands read and write volume files directly without talking to `cubestor
 
 ### Per-volume cache settings
 
-**Design change:** The Global Header now stores a cache template that travels with the volume. The Local Header still stores the raw settings for one local copy. On [first open](configuration.md#local-cache-defaults), the daemon resolves each local field against its own defaults, never against the template. There is no in-place or live update.
+The Global Header stores a cache template that travels with the volume. The Local Header stores the raw settings for one local copy. On [first open](configuration.md#local-cache-defaults), the daemon resolves each local field against its own defaults, never against the template. There is no in-place or live update.
 
 `create`, `import`, and `clone` on both backends, plus `overlay prepare`, accept the same two independent options:
 
@@ -85,7 +85,7 @@ Creates a volume according to the active backend. `overlay` creates both the sha
 
 Imports a raw image or a complete (`FULL`) Cubestor volume into a new v1 volume. Cubestor sources are detected by magic and must have `FULL` set. Other options match `create`. Virtual size must align to block size (default 4096 for raw sources, or the source block size for Cubestor sources).
 
-**Overlay change:** If `--local-dir` is neither supplied nor configured, `import` now writes only the shared baseline, including the cache template. The first `prepare` or `attach` initializes a local copy from that template. With a local directory, `import` still creates both layers.
+On `overlay`, if `--local-dir` is neither supplied nor configured, `import` writes only the shared baseline, including the cache template. The first `prepare` or `attach` initializes a local copy from that template. With a local directory, `import` creates both layers.
 
 ```bash
 cubestorcli import --file disk.raw --dir /mnt/shared --name disk \
@@ -184,7 +184,9 @@ Marks already-mapped local data blocks with `FROM_SHARED`. Reads still come from
 
 When creating a local layer, `overlay prepare` copies each omitted [cache setting](#per-volume-cache-settings) from the shared template. Explicit options affect only the Local Header: `inherit` or `0` selects the daemon default for that field even if the template is nonzero.
 
-If a valid local layer already exists, `prepare` succeeds when the options are omitted or each supplied value matches its **stored local** field. Any conflict fails, including an explicit `inherit` or `0` against a nonzero field. Neither outcome changes the existing header. `local prepare` rejects cache options.
+If a valid local layer already exists, `prepare` succeeds when the options are omitted or each supplied value matches its **stored local** field. Any conflict fails, including an explicit `inherit` or `0` against a nonzero field. The error shows the requested and stored values (thresholds in bytes). Neither outcome changes the existing header.
+
+On `local`, `prepare` does nothing. It accepts and ignores `--local-block-remap[=BOOL]` for compatibility but rejects cache options.
 
 For a published image, a fully read, all-zero page means the local header is absent and the local layer can be recreated. On a read error or truncated local header, `prepare` (including preparation triggered by `attach`) fails and leaves the file in place.
 

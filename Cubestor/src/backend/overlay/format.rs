@@ -1302,7 +1302,8 @@ fn format_uuid(id: &[u8; CUBESTOR_ID_HASH_LEN]) -> String {
     out
 }
 
-fn cache_policy_name(code: u32) -> String {
+/// Display a stored policy without resolving inheritance or unknown values.
+pub fn cache_policy_name(code: u32) -> String {
     match code {
         0 => "inherit".to_string(),
         code => LocalCachePolicy::from_code(code)

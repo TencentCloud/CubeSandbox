@@ -9633,6 +9633,46 @@ mod tests {
     }
 
     #[test]
+    fn writebehind_subpage_blocks_submit_and_roundtrip() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for block_size in [512, 2048] {
+            let dir = TempDir::new("writebehind-subpage");
+            crate::backend::local::create(dir.path(), "vol", 65536, 0, block_size).unwrap();
+            let dirfd = fs::File::open(dir.path()).unwrap().into();
+            let mut state =
+                CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                    .unwrap();
+            state.set_local_cache_policy(LocalCachePolicy::WriteBehind);
+            let (tx, rx) = mpsc::channel();
+            *state.writebehind_pool.get_mut().unwrap() =
+                writebehind::Pool::with_submit(move |fd, off, len| {
+                    let result = crate::io_util::sync_file_range_write(fd, off, len);
+                    tx.send((len, result.as_ref().err().and_then(io::Error::raw_os_error)))
+                        .unwrap();
+                    result
+                });
+            let state = Arc::new(state);
+            let rw = state.open_session("vol", false).unwrap();
+            let data = vec![0x5a; block_size as usize];
+            rw.pwrite(&data, 0).unwrap();
+            let (len, errno) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(len, u64::from(block_size));
+            assert!(
+                matches!(errno, None | Some(libc::ENOSYS | libc::EOPNOTSUPP)),
+                "{errno:?}"
+            );
+            rw.flush().unwrap();
+            drop(rw);
+            let ro = state.open_session("vol", true).unwrap();
+            let mut buf = vec![0; data.len()];
+            ro.pread(&mut buf, 0).unwrap();
+            assert_eq!(buf, data);
+        }
+    }
+
+    #[test]
     fn writebehind_close_and_reopen_during_background_writes() {
         use crate::backend::local;
         use crate::core::IoFlags;

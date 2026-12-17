@@ -302,6 +302,8 @@ impl Queue {
             // Concurrent writes to this region create a new independent batch.
             let fd = Arc::clone(&volume.fd);
             drop(state);
+            // Linux rounds the byte range to host pages. PAGE is our
+            // accounting unit, not necessarily the host page size.
             let result = submit(
                 fd.as_raw_fd(),
                 base + region.first,
@@ -314,10 +316,9 @@ impl Queue {
                 let Some(volume) = state.volumes.get_mut(&id) else {
                     continue;
                 };
-                let unsupported = matches!(
-                    err.raw_os_error(),
-                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)
-                );
+                // EINVAL may be specific to this range, not the volume.
+                let unsupported =
+                    matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP));
                 let warn = unsupported || !volume.warned;
                 volume.warned = true;
                 volume.disabled = unsupported;
@@ -618,6 +619,24 @@ mod tests {
         assert_eq!(lock_unpoison(&queue.state).queued, 2 << 20);
         drop(inherited);
         assert_eq!(lock_unpoison(&queue.state).queued, 0);
+    }
+
+    #[test]
+    fn invalid_range_does_not_disable_later_hints() {
+        let queue = Arc::new(Queue::default());
+        let tracker = queue.register(1, "test", &file(), PAGE as u32);
+        tracker.record(0, 512, 512);
+        tracker.record(0, REGION, PAGE);
+        // Stop after one attempt so a regression cannot hang the test.
+        queue.run(|_, off, len| {
+            assert_eq!((off, len), (512, 512));
+            lock_unpoison(&queue.state).stop = true;
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        });
+        let state = lock_unpoison(&queue.state);
+        assert!(!state.volumes[&1].disabled);
+        assert_eq!(state.queued, PAGE);
+        assert_eq!(state.deadlines.len(), 1);
     }
 
     #[test]

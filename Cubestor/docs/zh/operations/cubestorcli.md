@@ -29,7 +29,7 @@ cubestorcli --config cubestord.conf local list volume
 
 ### 按卷设置本地缓存
 
-**设计变更：** 全局头（Global Header）现在保存随卷传递的缓存模板，本地头（Local Header）仍保存当前副本的原始设置。守护进程在[首次打开卷时](configuration.md#本地缓存默认值)只读取本地头，逐字段回退到自身默认值，不再查模板。不支持就地修改或热更新。
+全局头（Global Header）保存随卷传递的缓存模板，本地头（Local Header）保存当前副本的原始设置。守护进程在[首次打开卷时](configuration.md#本地缓存默认值)只根据本地头和自身默认值逐字段确定缓存设置，不查模板。不支持就地修改或热更新。
 
 两个后端的 `create`、`import`、`clone` 以及 `overlay prepare` 都支持以下两个独立参数：
 
@@ -85,7 +85,7 @@ cubestorcli -c "$cfg" info --name cache-child
 
 把裸文件或完整的 Cubestor 卷导入成新的 v1 卷。源若是 Cubestor 卷，按魔数识别，且必须带 FULL。其余参数与 create 相同。虚拟大小必须对齐块大小；裸文件默认块大小 4096，Cubestor 源默认沿用源卷块大小。
 
-**overlay 行为变更：** 未传 `--local-dir` 且配置中也没有本地目录时，`import` 现在只写共享基线，包括全局头中的缓存模板。首次 `prepare` 或 `attach` 时再用模板初始化本地副本。指定或配置了本地目录时，仍同时创建两层。
+在 `overlay` 后端，未传 `--local-dir` 且配置中也没有本地目录时，`import` 只写共享基线，包括全局头中的缓存模板。首次 `prepare` 或 `attach` 时再用模板初始化本地副本。指定或配置了本地目录时，同时创建两层。
 
 ```bash
 cubestorcli import --file disk.raw --dir /mnt/shared --name disk \
@@ -184,7 +184,9 @@ overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映�
 
 `overlay prepare` 新建本地层时，逐项从共享基线模板复制省略的[缓存设置](#按卷设置本地缓存)。显式参数只影响本地头：即使模板值非零，传入 `inherit` 或 `0` 也会让对应字段采用守护进程默认值。
 
-已有有效本地层时，省略缓存参数，或显式传入的每个值都与**本地头中保存的值**一致，`prepare` 即成功。任一字段不符就报错，包括对非零字段显式传入 `inherit` 或 `0`。无论成功与否，都不会修改已有本地头。`local prepare` 不接受缓存参数。
+已有有效本地层时，省略缓存参数，或显式传入的每个值都与**本地头中保存的值**一致，`prepare` 即成功。任一字段不符就报错，包括对非零字段显式传入 `inherit` 或 `0`。错误信息列出请求值和已存值（阈值以字节为单位）。无论成功与否，都不会修改已有本地头。
+
+在 `local` 后端，`prepare` 不创建或修改卷。为兼容已有脚本，它接受并忽略 `--local-block-remap[=BOOL]`，但不接受缓存参数。
 
 已发布的镜像必须能完整读出本地头。读到完整的全零页表示没有本地头，可以重新创建本地层；读取失败或本地头被截断时，`prepare`（包括 `attach` 触发的准备步骤）报错并保留原文件。
 

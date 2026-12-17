@@ -122,7 +122,7 @@ Multi-byte fields use the creator's native byte order. The `u32` at offset 0 mus
 | 124 | u32 | `global_cache_policy`: template policy, 0 `inherit`, 1 `writeback`, 2 `writebehind`, 3 `writearound` |
 | 128 | u32 | `global_cache_writebehind_threshold`: template threshold in bytes, 0 to inherit, otherwise 4 KiB–8 MiB in 4 KiB steps |
 
-**Design change:** These two previously unused v1 fields form the cache template for both backends. No version bump or feature bit is required. Older images with zeroes here inherit daemon defaults for new copies. Older writers may clear the template when rewriting the header; see [upgrade and rollback](../operations/upgrade.md).
+Both backends use these eight bytes for the v1 cache template. No version bump or feature bit is required. Older writers may clear the template when rewriting the header; see [upgrade and rollback](../operations/upgrade.md).
 
 `create` and `import` write a new template; `clone` derives it from the parent's Global Header, never its Local Header. Each initializes the new local copy, if any, from the resulting template. A shared-only clone stores its template in the shared image even though the local-header page is empty.
 
@@ -169,6 +169,8 @@ Shared images leave this page as an all-zero hole. Byte order and image identity
 | 624 | u32 | `local_cache_writebehind_threshold`: bytes, 0 to inherit, otherwise 4 KiB–8 MiB in 4 KiB steps |
 
 These offsets and encodings are unchanged. The fields store raw overrides for this local copy. At open, zero, an unknown policy, or an invalid threshold falls back independently to the daemon default without rewriting the field or consulting the Global Header. `sync` does not promote these values into the shared template.
+
+`load_image_bytes` requires the input to include the complete 4096-byte page at `local_header_begin`, even for shared images. Only a full zero page denotes an absent Local Header. Call `header_load` to decode just the Global Header.
 
 When `check --fix` can safely rebuild a Local Header, it preserves both raw values from a valid local layout, including explicit zeroes. If the page is missing (all zeroes) or its layout is unusable, the rebuild uses the template. A short read or I/O error is not a missing header; repair stops.
 

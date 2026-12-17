@@ -39,7 +39,7 @@ Cubestor 不把 NBD/NVMe/ublk 暴露到外网。跨机靠共享基线，不靠�
 
 `import` 从裸盘或带 `FULL` 的 Cubestor 卷导入完整镜像。overlay 会发布共享基线；若已指定或配置本地目录，还会同时创建本地层。否则，首次 `prepare` 或 `attach` 时才创建本地层。
 
-**设计变更：** 两个后端的 `create`、`import` 都将[缓存模板](../operations/cubestorcli.md#按卷设置本地缓存)写入全局头，创建本地副本时再复制到本地头。省略的字段写 0。即使导入 `FULL` 镜像，也不复制源卷的缓存字段。
+`create` 和 `import` 都根据各自的命令参数初始化[缓存模板](../operations/cubestorcli.md#按卷设置本地缓存)。即使导入 `FULL` 镜像，也不复制源卷的缓存字段。
 
 ## prepare
 
