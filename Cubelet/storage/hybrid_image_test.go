@@ -166,7 +166,7 @@ func TestAttachDeactivateAndDeleteSharedImageVolume(t *testing.T) {
 	}
 	var sawDetach, sawDeleteAfterDeactivate bool
 	for _, c := range *calls {
-		if c == "detach --device /dev/nbd7" {
+		if c == "detach --name img-rfs-3" {
 			sawDetach = true
 		}
 		if strings.HasPrefix(c, "delete ") {

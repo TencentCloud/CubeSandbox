@@ -47,6 +47,8 @@ setup() {
   CUBESTOR_LOG_FILE=/data/log/cubestor/cubestord.log
   FRONTEND_TYPE=nvme
   NVME_PORT=4420
+  NBD_PORT=10809
+  UBLK_PORT=10810
   NVME_IO_QUEUES=4
   unset CUBE_CUBESTOR_RECLAIM CUBE_CUBESTOR_RECLAIM_LOW CUBE_CUBESTOR_RECLAIM_HIGH \
     CUBE_CUBESTOR_RECLAIM_INTERVAL CUBE_CUBESTOR_SYNC_IOPS CUBE_CUBESTOR_SYNC_BANDWIDTH
@@ -125,6 +127,55 @@ write_cubestor_conf >/dev/null
 [[ -f "${CUBESTOR_CONF}" ]] || fail "cubestor.conf not written"
 grep -q 'Shared by cubestord and cubestorcli' "${CUBESTOR_CONF}" \
   || fail "generated header missing"
+
+echo "== ublk emits default port 10810 and unsupported frontends fail fast"
+setup
+FRONTEND_TYPE=ublk
+write_cubestor_conf >/dev/null
+grep -qx 'type = ublk' "${CUBESTOR_CONF}" || fail "ublk frontend type not written"
+grep -qx 'listen = 127.0.0.1:10810' "${CUBESTOR_CONF}" \
+  || fail "ublk frontend must emit default listen = 127.0.0.1:10810"
+
+UBLK_PORT=10820
+write_cubestor_conf >/dev/null
+grep -qx 'listen = 127.0.0.1:10820' "${CUBESTOR_CONF}" \
+  || fail "ublk frontend must honor UBLK_PORT override"
+
+for bad_fe in future-blk " nbd " ""; do
+  FRONTEND_TYPE="${bad_fe}"
+  if ( write_cubestor_conf ) >"${TMP_DIR}/bad-fe.out" 2>&1; then
+    fail "unsupported FRONTEND_TYPE='${bad_fe}' must fail fast"
+  fi
+  grep -q 'unsupported CUBE_CUBESTOR_FRONTEND' "${TMP_DIR}/bad-fe.out" \
+    || fail "unsupported FRONTEND_TYPE='${bad_fe}' error must explain valid values"
+done
+
+echo "== build_cubestord_security_args grants ublk permissions only in ublk mode and fails fast without ublk_drv"
+sec_src="$(sed -n '/^cubestor_ublk_control_mm() {/,/^do_start() {/p' "${MOUNT_SH}" | sed '$d')"
+[[ -n "${sec_src}" ]] || fail "build_cubestord_security_args not found in ${MOUNT_SH}"
+eval "${sec_src}"
+
+cubestord_security_args=()
+build_cubestord_security_args nvme
+[[ " ${cubestord_security_args[*]} " == *" --cap-drop ALL "* ]] || fail "nvme must drop ALL capabilities"
+[[ " ${cubestord_security_args[*]} " != *" SYS_ADMIN "* ]] || fail "nvme must not add SYS_ADMIN"
+[[ " ${cubestord_security_args[*]} " != *" seccomp=unconfined "* ]] || fail "nvme must not disable seccomp"
+
+cubestor_ublk_control_mm() { printf 'a:77\n'; }
+cubestor_ublk_char_major() { printf '244\n'; }
+cubestord_security_args=()
+build_cubestord_security_args ublk
+[[ " ${cubestord_security_args[*]} " == *" --cap-add SYS_ADMIN "* ]] || fail "ublk must add SYS_ADMIN"
+[[ " ${cubestord_security_args[*]} " == *" --security-opt seccomp=unconfined "* ]] || fail "ublk must set seccomp=unconfined"
+[[ " ${cubestord_security_args[*]} " == *" --mount type=bind,source=/dev,target=/dev "* ]] || fail "ublk must bind-mount /dev"
+[[ " ${cubestord_security_args[*]} " == *" --device-cgroup-rule=c 10:119 rwm "* ]] || fail "ublk must allow ublk-control major:minor (got: ${cubestord_security_args[*]})"
+[[ " ${cubestord_security_args[*]} " == *" --device-cgroup-rule=c 244:* rwm "* ]] || fail "ublk must allow ublk-char major (got: ${cubestord_security_args[*]})"
+
+cubestor_ublk_control_mm() { return 1; }
+if ( build_cubestord_security_args ublk ) >"${TMP_DIR}/ublk-missing.out" 2>&1; then
+  fail "ublk must fail fast when /dev/ublk-control is missing"
+fi
+grep -q 'ublk_drv' "${TMP_DIR}/ublk-missing.out" || fail "ublk missing-device error must mention ublk_drv"
 
 echo
 echo "cubestor reclaim env wiring tests: OK"
