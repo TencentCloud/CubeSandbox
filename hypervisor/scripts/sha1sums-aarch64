@@ -1,6 +1,6 @@
-6fee67adbfed8db7a225be23ee9d90b5bd7f19e6  bionic-server-cloudimg-arm64.img
-786fe1c33588334e92b35c65e414da068df180bc  bionic-server-cloudimg-arm64.raw
-6e66f9f4b01adc72c884c1c1111e60afadc9c871  bionic-server-cloudimg-arm64.qcow2
+5e25f033a9e4ec8ae6d40afdfa31a5b685f5ecf5  bionic-server-cloudimg-arm64.img
+1b9da2ff2e19835a0b75485af3b7f8b84141f8b0  bionic-server-cloudimg-arm64.raw
+31035efcf140a3a67364e54454c66afb374a41bf  bionic-server-cloudimg-arm64.qcow2
 e4addb6e212a298144f9eb0eb6e36019d013f0e7  alpine-minirootfs-aarch64.tar.gz
 25b4f9ac308898d63b73d7db0e0e2d4768853723  focal-server-cloudimg-arm64-custom-20210929-0.qcow2
 9953b31bb1923cdd8d91b1b7cc9ad3a9be1e0a59  focal-server-cloudimg-arm64-custom-20210929-0.raw
