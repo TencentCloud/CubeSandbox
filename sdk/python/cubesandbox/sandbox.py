@@ -37,7 +37,7 @@ from ._policy import (
     _build_network_update_body,
 )
 from ._pty import Pty
-from ._stream import _parse_line
+from ._stream import _iter_ndjson_lines, _parse_line
 from ._transport import build_client
 from ._volume import VolumeMountsArg, _resolve_volume_id, _serialize_volume_mounts, _validate_mount_path
 
@@ -690,7 +690,7 @@ class Sandbox:
         ) as resp:
             if resp.status_code >= 400:
                 raise ApiError(f"execute failed: HTTP {resp.status_code}", resp.status_code)
-            for line in resp.iter_lines():
+            for line in _iter_ndjson_lines(resp.iter_text()):
                 _parse_line(execution, line,
                             on_stdout=on_stdout, on_stderr=on_stderr,
                             on_result=on_result, on_error=on_error)
