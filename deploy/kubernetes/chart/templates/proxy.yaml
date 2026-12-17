@@ -248,10 +248,17 @@ spec:
             - name: CUBE_PROXY_METRICS_LISTEN
               value: {{ .Values.cubeProxy.metrics.listen | quote }}
             {{- end }}
-            # Sandbox data-plane tracing (opt-in).
-            {{- if (.Values.cubeProxy.tracing.endpoint | default "" | trim) }}
+            # Sandbox data-plane tracing: explicit cubeProxy.tracing.endpoint wins;
+            # otherwise follows observability.enabled + observability.traces.enabled.
+            {{- $proxyExplicitOtel := .Values.cubeProxy.tracing.endpoint | default "" | trim }}
+            {{- $proxyAutoOtel := "" }}
+            {{- if and (eq $proxyExplicitOtel "") .Values.observability.enabled .Values.observability.traces.enabled }}
+            {{- $proxyAutoOtel = printf "http://%s:4318/v1/traces" (printf "%s-component-otelcol" (include "cube.fullname" .) | trunc 63 | trimSuffix "-") }}
+            {{- end }}
+            {{- $proxyOtelEndpoint := $proxyExplicitOtel | default $proxyAutoOtel }}
+            {{- if $proxyOtelEndpoint }}
             - name: CUBE_PROXY_OTEL_ENDPOINT
-              value: {{ .Values.cubeProxy.tracing.endpoint | trim | quote }}
+              value: {{ $proxyOtelEndpoint | quote }}
             - name: CUBE_PROXY_OTEL_SERVICE_NAME
               value: {{ .Values.cubeProxy.tracing.serviceName | quote }}
             - name: CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS

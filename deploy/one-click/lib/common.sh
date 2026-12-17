@@ -576,11 +576,11 @@ resolve_one_click_logs_backend_selection() {
   esac
 }
 
-# Component trace export address when tracing is on. Ownership is tracked via
-# CUBE_TRACES_MANAGED_ENDPOINT / CUBE_TRACES_MANAGED_GUEST so operator-owned
-# endpoints (including http://127.0.0.1:4317) and CUBE_GUEST_TRACE are never
-# overwritten or erased on install/upgrade.
+# Component trace export addresses when tracing is on. Ownership is tracked via
+# CUBE_TRACES_MANAGED_* so operator-owned endpoints (including loopback) and
+# CUBE_GUEST_TRACE are never overwritten or erased on install/upgrade.
 ONE_CLICK_TRACES_COLLECTOR_ENDPOINT="http://127.0.0.1:4317"
+ONE_CLICK_TRACES_PROXY_COLLECTOR_ENDPOINT="http://127.0.0.1:4318/v1/traces"
 
 one_click_toggle_explicit() {
   local key="$1"
@@ -613,7 +613,7 @@ one_click_obs_key_explicit() {
 # components read: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and CUBE_GUEST_TRACE.
 resolve_one_click_trace_env() {
   local enabled=0 guest=0
-  local explicit_endpoint=0 explicit_guest=0
+  local explicit_endpoint=0 explicit_proxy=0 explicit_guest=0
   case "${CUBE_TRACES_ENABLED:-0}" in
     1|true) enabled=1 ;;
     0|false) ;;
@@ -648,6 +648,10 @@ resolve_one_click_trace_env() {
     explicit_endpoint=1
     CUBE_TRACES_MANAGED_ENDPOINT=""
   fi
+  if one_click_toggle_explicit CUBE_PROXY_OTEL_ENDPOINT; then
+    explicit_proxy=1
+    CUBE_TRACES_MANAGED_PROXY_ENDPOINT=""
+  fi
   if one_click_toggle_explicit CUBE_GUEST_TRACE; then
     explicit_guest=1
     CUBE_TRACES_MANAGED_GUEST=""
@@ -659,6 +663,12 @@ resolve_one_click_trace_env() {
     fi
     CUBE_TRACES_MANAGED_ENDPOINT=""
   fi
+  if [[ "${CUBE_TRACES_MANAGED_PROXY_ENDPOINT:-0}" == "1" && "${explicit_proxy}" != "1" ]]; then
+    if [[ "${CUBE_PROXY_OTEL_ENDPOINT:-}" == "${ONE_CLICK_TRACES_PROXY_COLLECTOR_ENDPOINT}" ]]; then
+      CUBE_PROXY_OTEL_ENDPOINT=""
+    fi
+    CUBE_TRACES_MANAGED_PROXY_ENDPOINT=""
+  fi
   if [[ "${CUBE_TRACES_MANAGED_GUEST:-0}" == "1" && "${explicit_guest}" != "1" ]]; then
     CUBE_GUEST_TRACE=""
     CUBE_TRACES_MANAGED_GUEST=""
@@ -668,6 +678,10 @@ resolve_one_click_trace_env() {
     if [[ -z "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ]]; then
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${ONE_CLICK_TRACES_COLLECTOR_ENDPOINT}"
       CUBE_TRACES_MANAGED_ENDPOINT=1
+    fi
+    if [[ -z "${CUBE_PROXY_OTEL_ENDPOINT:-}" ]]; then
+      CUBE_PROXY_OTEL_ENDPOINT="${ONE_CLICK_TRACES_PROXY_COLLECTOR_ENDPOINT}"
+      CUBE_TRACES_MANAGED_PROXY_ENDPOINT=1
     fi
     if [[ "${guest}" == "1" && -z "${CUBE_GUEST_TRACE:-}" ]]; then
       CUBE_GUEST_TRACE=1

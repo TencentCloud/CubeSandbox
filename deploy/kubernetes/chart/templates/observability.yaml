@@ -297,6 +297,8 @@ data:
         protocols:
           grpc:
             endpoint: "${env:POD_IP}:4317"
+          http:
+            endpoint: "${env:POD_IP}:4318"
 {{- end }}
 {{- if $componentMetricsEnabled }}
       prometheus/components:
@@ -491,6 +493,9 @@ spec:
     - name: otlp-grpc
       port: 4317
       targetPort: 4317
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
 {{- end }}
 ---
 apiVersion: apps/v1

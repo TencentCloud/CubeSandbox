@@ -1788,9 +1788,9 @@ observability:
     extraRules: []
   traces:
     # Export sandbox-lifecycle spans from CubeAPI, CubeMaster, CubeTemplateCenter,
-    # Cubelet, and CubeShim through the Collectors. Toggling it rolls those Pods.
-    # A component env that already sets OTEL_EXPORTER_OTLP_ENDPOINT or
-    # OTEL_EXPORTER_OTLP_TRACES_ENDPOINT keeps exporting there directly.
+    # Cubelet, CubeShim, and CubeProxy (OTLP/HTTP :4318) through the Collectors.
+    # Toggling it rolls those Pods. Explicit OTEL_EXPORTER_OTLP_* or
+    # cubeProxy.tracing.endpoint values keep exporting directly.
     enabled: false
     guest:
       # Also pull cube-agent spans from sandboxes started afterwards.

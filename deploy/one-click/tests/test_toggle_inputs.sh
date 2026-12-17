@@ -490,23 +490,26 @@ trace_env() {
     shift
     export "$@"
     resolve_one_click_trace_env
-    printf "%s|%s|%s|%s\n" \
+    printf "%s|%s|%s|%s|%s|%s\n" \
       "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" \
+      "${CUBE_PROXY_OTEL_ENDPOINT:-}" \
       "${CUBE_GUEST_TRACE:-}" \
       "${CUBE_TRACES_MANAGED_ENDPOINT:-}" \
+      "${CUBE_TRACES_MANAGED_PROXY_ENDPOINT:-}" \
       "${CUBE_TRACES_MANAGED_GUEST:-}"
   ' _ "${ONE_CLICK_DIR}" "$@"
 }
 
 # The switches track ownership via CUBE_TRACES_MANAGED_* so operator-owned
-# endpoints (including http://127.0.0.1:4317) and legacy CUBE_GUEST_TRACE=1
-# survive install/upgrade while installer-managed values clear when disabled.
+# endpoints (including loopback) and legacy CUBE_GUEST_TRACE=1 survive
+# install/upgrade while installer-managed values clear when disabled.
 test_trace_switches_map_to_component_env() {
-  local managed="http://127.0.0.1:4317" direct="http://10.0.0.9:4317"
-  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1)" == "|||" ]] || fail "tracing must default off"
-  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1)" == "${managed}||1|" ]] \
-    || fail "CUBE_TRACES_ENABLED=1 must export to the local Collector and mark managed"
-  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=true CUBE_TRACES_GUEST_ENABLED=1)" == "${managed}|1|1|1" ]] \
+  local managed="http://127.0.0.1:4317" proxy_managed="http://127.0.0.1:4318/v1/traces"
+  local direct="http://10.0.0.9:4317" proxy_direct="http://10.0.0.9:4318/v1/traces"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1)" == "|||||" ]] || fail "tracing must default off"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1)" == "${managed}|${proxy_managed}||1|1|" ]] \
+    || fail "CUBE_TRACES_ENABLED=1 must export component and CubeProxy traces to the local Collector"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=true CUBE_TRACES_GUEST_ENABLED=1)" == "${managed}|${proxy_managed}|1|1|1|1" ]] \
     || fail "guest tracing must follow CUBE_TRACES_GUEST_ENABLED"
   if trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_GUEST_ENABLED=1 >/dev/null 2>&1; then
     fail "CUBE_TRACES_GUEST_ENABLED=1 without CUBE_TRACES_ENABLED=1 must be rejected"
@@ -514,19 +517,19 @@ test_trace_switches_map_to_component_env() {
   if trace_env ONE_CLICK_ENABLE_OBSERVABILITY=0 CUBE_TRACES_ENABLED=1 >/dev/null 2>&1; then
     fail "CUBE_TRACES_ENABLED=1 without ONE_CLICK_ENABLE_OBSERVABILITY=1 must be rejected"
   fi
-  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=0 CUBE_TRACES_ENABLED=0 CUBE_TRACES_MANAGED_ENDPOINT=1 CUBE_TRACES_MANAGED_GUEST=1 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${managed}" CUBE_GUEST_TRACE=1)" == "|||" ]] \
-    || fail "disabling tracing must clear installer-managed endpoint and guest flag"
-  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=0 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${managed}")" == "${managed}|||" ]] \
-    || fail "operator-owned http://127.0.0.1:4317 must not be erased"
-  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=0 CUBE_GUEST_TRACE=1)" == "|1||" ]] \
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=0 CUBE_TRACES_ENABLED=0 CUBE_TRACES_MANAGED_ENDPOINT=1 CUBE_TRACES_MANAGED_PROXY_ENDPOINT=1 CUBE_TRACES_MANAGED_GUEST=1 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${managed}" CUBE_PROXY_OTEL_ENDPOINT="${proxy_managed}" CUBE_GUEST_TRACE=1)" == "|||||" ]] \
+    || fail "disabling tracing must clear installer-managed endpoints and guest flag"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=0 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${managed}" CUBE_PROXY_OTEL_ENDPOINT="${proxy_managed}")" == "${managed}|${proxy_managed}||||" ]] \
+    || fail "operator-owned loopback OTLP endpoints must not be erased"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=0 CUBE_GUEST_TRACE=1)" == "||1|||" ]] \
     || fail "legacy operator-provided CUBE_GUEST_TRACE=1 must survive upgrade"
-  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 ONE_CLICK_OBSERVABILITY_ROLE=backend CUBE_TRACES_ENABLED=1)" == "|||" ]] \
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 ONE_CLICK_OBSERVABILITY_ROLE=backend CUBE_TRACES_ENABLED=1)" == "|||||" ]] \
     || fail "a backend-only host has no Collector to export to"
-  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${direct}")" == "${direct}|||" ]] \
-    || fail "a direct traces endpoint must be kept"
-  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 OTEL_EXPORTER_OTLP_ENDPOINT="${direct}")" == "|||" ]] \
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${direct}" CUBE_PROXY_OTEL_ENDPOINT="${proxy_direct}")" == "${direct}|${proxy_direct}||||" ]] \
+    || fail "direct traces endpoints must be kept"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 OTEL_EXPORTER_OTLP_ENDPOINT="${direct}")" == "|${proxy_managed}|||1|" ]] \
     || fail "a direct generic endpoint must not be shadowed by the Collector address"
-  [[ "$(trace_env CUBE_TRACES_ENABLED=0 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${direct}")" == "${direct}|||" ]] \
+  [[ "$(trace_env CUBE_TRACES_ENABLED=0 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${direct}")" == "${direct}|||||" ]] \
     || fail "legacy direct export must keep working with the switch off"
   if trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=yes >/dev/null 2>&1; then
     fail "non-boolean CUBE_TRACES_ENABLED must be rejected"
@@ -542,17 +545,21 @@ test_trace_switches_map_to_component_env() {
     CUBE_TRACES_ENABLED=1
     CUBE_TRACES_GUEST_ENABLED=1
     CUBE_TRACES_MANAGED_ENDPOINT=1
+    CUBE_TRACES_MANAGED_PROXY_ENDPOINT=1
     CUBE_TRACES_MANAGED_GUEST=1
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://127.0.0.1:4317"
+    CUBE_PROXY_OTEL_ENDPOINT="http://127.0.0.1:4318/v1/traces"
     CUBE_GUEST_TRACE=1
     resolve_one_click_trace_env 2>/dev/null
-    printf "%s|%s|%s|%s\n" \
+    printf "%s|%s|%s|%s|%s|%s\n" \
       "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" \
+      "${CUBE_PROXY_OTEL_ENDPOINT:-}" \
       "${CUBE_GUEST_TRACE:-}" \
       "${CUBE_TRACES_MANAGED_ENDPOINT:-}" \
+      "${CUBE_TRACES_MANAGED_PROXY_ENDPOINT:-}" \
       "${CUBE_TRACES_MANAGED_GUEST:-}"
   ' _ "${ONE_CLICK_DIR}")"
-  [[ "${inherited_off}" == "|||" ]] \
+  [[ "${inherited_off}" == "|||||" ]] \
     || fail "turning ONE_CLICK_ENABLE_OBSERVABILITY=0 on upgrade must cleanly disable inherited traces (got '${inherited_off}')"
 }
 

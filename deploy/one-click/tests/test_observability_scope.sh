@@ -454,7 +454,8 @@ if grep -Fq 'otlp/traces' "${default_out}"; then
 fi
 render_components "${TMP_DIR}/traces.yaml" CUBE_TRACES_ENABLED=1 \
   CUBE_TRACES_OTLP_ENDPOINT=http://10.0.0.5:4417 || fail "traces render failed"
-grep -Fq 'endpoint: 127.0.0.1:4317' "${TMP_DIR}/traces.yaml" || fail "traces receiver must listen on loopback"
+grep -Fq 'endpoint: 127.0.0.1:4317' "${TMP_DIR}/traces.yaml" || fail "traces gRPC receiver must listen on loopback"
+grep -Fq 'endpoint: 127.0.0.1:4318' "${TMP_DIR}/traces.yaml" || fail "traces HTTP receiver must listen on loopback for CubeProxy"
 grep -Fq 'endpoint: "http://10.0.0.5:4417"' "${TMP_DIR}/traces.yaml" || fail "traces exporter endpoint missing"
 grep -Fq 'insecure: true' "${TMP_DIR}/traces.yaml" || fail "an http:// traces endpoint must disable TLS"
 grep -Fq 'exporters: [otlp/traces, spanmetrics]' "${TMP_DIR}/traces.yaml" || fail "span metrics must feed the metrics exporter"

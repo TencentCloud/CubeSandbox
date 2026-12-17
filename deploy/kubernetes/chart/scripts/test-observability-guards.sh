@@ -317,7 +317,7 @@ render_components() {
     --set observability.enabled=true "$@"
 }
 render_components > "$TMP_DIR/traces-off.yaml"
-if grep -Eq 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT|CUBE_GUEST_TRACE|otlp/traces|name: obs-cube-tempo' "$TMP_DIR/traces-off.yaml"; then
+if grep -Eq 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT|CUBE_PROXY_OTEL_ENDPOINT|CUBE_GUEST_TRACE|otlp/traces|name: obs-cube-tempo' "$TMP_DIR/traces-off.yaml"; then
   echo "tracing must stay off by default" >&2
   exit 1
 fi
@@ -326,6 +326,8 @@ render_components --set observability.traces.enabled=true > "$TMP_DIR/traces-on.
   echo "CubeAPI, CubeMaster, and CubeTemplateCenter must export traces to component-otelcol" >&2
   exit 1
 }
+grep -Fq 'value: "http://obs-cube-component-otelcol:4318/v1/traces"' "$TMP_DIR/traces-on.yaml"
+grep -Fq 'port: 4318' "$TMP_DIR/traces-on.yaml"
 grep -Fq 'value: "http://$(CUBE_TRACES_HOST_IP):4317"' "$TMP_DIR/traces-on.yaml"
 grep -Fq 'endpoint: "${env:CUBE_HOST_IP}:4317"' "$TMP_DIR/traces-on.yaml"
 grep -Fq 'endpoint: "http://obs-cube-tempo:4317"' "$TMP_DIR/traces-on.yaml"
@@ -344,8 +346,14 @@ if grep -Fq 'CUBE_GUEST_TRACE' "$TMP_DIR/traces-on.yaml"; then
 fi
 render_components --set observability.traces.enabled=true --set observability.traces.guest.enabled=true \
   --set 'controlPlane.api.env[0].name=OTEL_EXPORTER_OTLP_ENDPOINT' \
-  --set 'controlPlane.api.env[0].value=http://direct.example:4317' > "$TMP_DIR/traces-guest.yaml"
+  --set 'controlPlane.api.env[0].value=http://direct.example:4317' \
+  --set 'cubeProxy.tracing.endpoint=http://proxy-direct.example:4318/v1/traces' > "$TMP_DIR/traces-guest.yaml"
 grep -Fq 'name: CUBE_GUEST_TRACE' "$TMP_DIR/traces-guest.yaml"
+grep -Fq 'value: "http://proxy-direct.example:4318/v1/traces"' "$TMP_DIR/traces-guest.yaml"
+if grep -Fq 'value: "http://obs-cube-component-otelcol:4318/v1/traces"' "$TMP_DIR/traces-guest.yaml"; then
+  echo "explicit cubeProxy.tracing.endpoint must override component-otelcol default" >&2
+  exit 1
+fi
 [ "$(grep -c 'value: "http://obs-cube-component-otelcol:4317"' "$TMP_DIR/traces-guest.yaml")" -eq 2 ] || {
   echo "a component env that sets an OTLP endpoint must keep its direct export" >&2
   exit 1

@@ -463,6 +463,8 @@ write_otel_config() {
     protocols:
       grpc:
         endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
 EOF
     fi
     if [[ -n "${metrics_url}" || -n "${metrics_otlp_endpoint}" ]]; then
