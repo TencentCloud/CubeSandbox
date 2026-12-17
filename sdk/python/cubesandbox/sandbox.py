@@ -119,6 +119,8 @@ def _is_template_not_found(resp: requests.Response) -> bool:
 
 _VALID_ON_TIMEOUT = ("kill", "pause")
 
+_LIFECYCLE_KEYS = frozenset({"on_timeout", "auto_resume"})
+
 # Fork request budget: CubeAPI's FORK_ROUTE_TIMEOUT (1560 s) plus headroom.
 FORK_REQUEST_TIMEOUT_S = 1600.0
 
@@ -129,8 +131,17 @@ def _serialize_lifecycle(lifecycle: Dict[str, Any]) -> Dict[str, Any]:
 
     Validates ``on_timeout`` early so misspellings ("paused", "Pause") raise
     a clean ``ValueError`` at the call site instead of producing an opaque
-    HTTP 4xx from the server.
+    HTTP 4xx from the server. Unknown keys (e.g. the camelCase wire names
+    ``onTimeout``/``autoResume``) and a non-bool ``auto_resume`` likewise
+    raise instead of being silently dropped or coerced -- ``bool("false")``
+    is ``True``, so coercion would enable auto-resume by accident.
     """
+    unknown = set(lifecycle) - _LIFECYCLE_KEYS
+    if unknown:
+        raise ValueError(
+            f"lifecycle has unsupported keys: {sorted(unknown)!r}; "
+            f"supported keys are {sorted(_LIFECYCLE_KEYS)!r}"
+        )
     out: Dict[str, Any] = {}
     on_timeout = lifecycle.get("on_timeout")
     if on_timeout is not None:
@@ -141,7 +152,13 @@ def _serialize_lifecycle(lifecycle: Dict[str, Any]) -> Dict[str, Any]:
             )
         out["onTimeout"] = on_timeout
     if "auto_resume" in lifecycle:
-        out["autoResume"] = bool(lifecycle["auto_resume"])
+        auto_resume = lifecycle["auto_resume"]
+        if not isinstance(auto_resume, bool):
+            raise ValueError(
+                "lifecycle.auto_resume must be a bool, got "
+                f"{type(auto_resume).__name__}"
+            )
+        out["autoResume"] = auto_resume
     return out
 
 
@@ -406,7 +423,8 @@ class Sandbox:
 
         Raises:
             ValueError: If no template ID is provided, or if ``lifecycle``
-                contains an unsupported ``on_timeout`` value.
+                contains an unsupported key, an unsupported ``on_timeout``
+                value, or a non-bool ``auto_resume``.
             ApiError: On unexpected backend error (HTTP 500), or HTTP 400 for
                 an invalid ``mcp`` shape.
             TemplateNotFoundError: If ``mcp`` is set without ``template`` and
