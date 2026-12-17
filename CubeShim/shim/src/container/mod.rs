@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use agent::CustomFile;
 use chrono::{DateTime, Utc};
-use container_mgr::{ContainerInfo, ContainerState, TaskState};
+use container_mgr::{ContainerInfo, ContainerState, TaskState, EXIT_CODE_255};
 use containerd_shim::protos::protobuf::MessageDyn;
 use containerd_shim::{Error, Result};
 use exec::{resolve_pty_size, Exec, Tty};
@@ -975,6 +975,18 @@ impl Container {
     }
 
     pub async fn signal_container(&mut self, exec_id: &String, sig: u32) -> Result<()> {
+        if self.state.is_none() {
+            if sig == (libc::SIGKILL as u32) || sig == (libc::SIGTERM as u32) {
+                if exec_id.is_empty() {
+                    self.stop_log_forward().await;
+                }
+                return Ok(());
+            }
+            return Err(Error::Other(format!(
+                "container:{} has exited",
+                &self.real_id
+            )));
+        }
         {
             let state = self.state.as_ref().unwrap();
             if !state.is_running().await {
@@ -1050,7 +1062,11 @@ impl Container {
         //remove
         //todo:remove container in guest
         //be lazy here
-        Ok(self.state.as_ref().unwrap().get_exit_info().await)
+        // state is None after agent teardown or before the container starts.
+        match self.state.as_ref() {
+            Some(state) => Ok(state.get_exit_info().await),
+            None => Ok((EXIT_CODE_255, Utc::now())),
+        }
     }
 
     pub async fn get_container_info(&self, exec_id: &String) -> Result<ContainerInfo> {
@@ -1421,6 +1437,29 @@ mod pb_spec_tests {
             app_snapshot: false,
             log_forward: LogForwardHandle::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn destroy_container_after_agent_disconnect_does_not_panic() {
+        let mut c = test_container(false);
+        let (code, _) = c.destroy_container().await.unwrap();
+        assert_eq!(code, EXIT_CODE_255);
+    }
+
+    #[tokio::test]
+    async fn signal_container_without_state_is_idempotent_for_kill() {
+        let mut c = test_container(false);
+        c.signal_container(&"".to_string(), libc::SIGKILL as u32)
+            .await
+            .unwrap();
+        c.signal_container(&"".to_string(), libc::SIGTERM as u32)
+            .await
+            .unwrap();
+        let err = c
+            .signal_container(&"".to_string(), libc::SIGINT as u32)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("has exited"), "{err}");
     }
 
     #[test]
