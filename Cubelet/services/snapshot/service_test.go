@@ -60,22 +60,22 @@ func TestBatchStatusPreservesOrderAndSkipsNil(t *testing.T) {
 	}
 }
 
-func TestStatusS3WithoutStoreLeavesStateUnset(t *testing.T) {
+func TestStatusCubestorWithoutStoreLeavesStateUnset(t *testing.T) {
 	t.Parallel()
 	s := &service{}
 	rsp, err := s.Status(context.Background(), &api.StatusRequest{
 		RequestId:  "r1",
 		SnapshotId: "snap-1",
-		Backend:    "s3",
+		Backend:    "cubestor",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rsp.GetBackend() != cow.BackendS3 {
+	if rsp.GetBackend() != cow.BackendCubestor {
 		t.Fatalf("backend=%q", rsp.GetBackend())
 	}
 	if rsp.GetRemoteReady() {
-		t.Fatal("s3 without store must not be remote_ready")
+		t.Fatal("cubestor without store must not be remote_ready")
 	}
 	if rsp.GetState() != "" {
 		t.Fatalf("store error must leave state unset, got %q", rsp.GetState())
@@ -140,7 +140,7 @@ func TestStatusWaitReadyReturnsOnceSettled(t *testing.T) {
 func TestStatusWaitReadyGivesUpAtDeadline(t *testing.T) {
 	fakeUploadStatus(t, cow.RemoteStateRunning)
 	rsp, err := (&service{}).Status(context.Background(), &api.StatusRequest{
-		SnapshotId: "snap-1", Backend: "s3", WaitReadyMs: 300,
+		SnapshotId: "snap-1", Backend: "jfs", WaitReadyMs: 300,
 	})
 	if err != nil {
 		t.Fatal(err)

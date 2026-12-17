@@ -154,10 +154,10 @@ func TestTransformCreateTemplateRequest_Alias(t *testing.T) {
 func TestTransformCreateTemplateRequest_Backend(t *testing.T) {
 	cmReq := TransformCreateTemplateRequest(map[string]interface{}{
 		"image":   "reg/foo:1",
-		"backend": "s3",
+		"backend": "jfs",
 	})
-	if cmReq["backend"] != "s3" {
-		t.Errorf("backend = %v, want \"s3\"", cmReq["backend"])
+	if cmReq["backend"] != "jfs" {
+		t.Errorf("backend = %v, want \"jfs\"", cmReq["backend"])
 	}
 
 	bare := TransformCreateTemplateRequest(map[string]interface{}{"image": "reg/foo:1"})

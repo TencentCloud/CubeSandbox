@@ -134,6 +134,7 @@ test_component_build_inputs_exist() {
   # dashboard variants together so online/compute installs cannot be partial.
   local observability_file deployment_copy_count asset_copy_count
   for observability_file in \
+    common.sh \
     install.sh \
     otelcol/install.sh \
     prometheus/install.sh \
@@ -337,13 +338,6 @@ is_reinstall_cleanup_exception() {
     terraform)
       return 0
       ;;
-    # CubeS3lvol is installed into a versioned directory with the bare name as a
-    # symlink to it, and both are staged before this cleanup runs. Removing the
-    # bare name here would leave the service with nothing to start, and the
-    # versioned directories are what a rollback needs.
-    CubeS3lvol)
-      return 0
-      ;;
     *)
       return 1
       ;;
@@ -420,32 +414,7 @@ test_env_templates_are_split() {
 # 4) The build entrypoints AND every shipped Terraform deployer script must at
 #    least be syntactically valid — a cheap, cloud-free guard so a broken script
 #    fails here instead of only when a user runs it from the bundle.
-test_s3lvol_bucket_tool_is_packaged() {
-  require_file "${ROOT_DIR}/CubeS3lvol/test/tools/s3_bucket.py" \
-    "s3lvol ensure-bucket tool"
-  require_file "${ROOT_DIR}/CubeS3lvol/make_release.sh" "s3lvol make_release.sh"
-  if ! grep -q -F 's3_bucket.py' "${ROOT_DIR}/CubeS3lvol/make_release.sh"; then
-    fail "make_release.sh must install test/tools/s3_bucket.py into scripts/"
-  fi
-}
 
-test_s3lvol_rpc_launcher_is_packaged() {
-  require_file "${ROOT_DIR}/CubeS3lvol/scripts/rpc.py" "s3lvol rpc.py launcher"
-  require_file "${ROOT_DIR}/CubeS3lvol/scripts/rpc_compat.py" \
-    "s3lvol rpc.py 3.8 compat shim"
-  require_file "${ROOT_DIR}/CubeS3lvol/scripts/rcow_cpumask.sh" \
-    "s3lvol default CPU mask helper"
-  require_file "${ROOT_DIR}/CubeS3lvol/make_release.sh" "s3lvol make_release.sh"
-  if ! grep -q -F 'rcow_cpumask.sh' "${ROOT_DIR}/CubeS3lvol/make_release.sh"; then
-    fail "make_release.sh must install scripts/rcow_cpumask.sh"
-  fi
-  if ! grep -q -F 'scripts/spdk_rpc.py' "${ROOT_DIR}/CubeS3lvol/make_release.sh"; then
-    fail "make_release.sh must install SPDK rpc.py as scripts/spdk_rpc.py"
-  fi
-  if ! grep -q -F '${REPO_ROOT}/scripts/rpc.py' "${ROOT_DIR}/CubeS3lvol/make_release.sh"; then
-    fail "make_release.sh must install this repo's scripts/rpc.py launcher"
-  fi
-}
 
 test_build_scripts_parse() {
   local f
@@ -466,8 +435,6 @@ test_tke_addons_network_config_key
 test_reinstall_cleanup_tracks_packaged_components
 test_terraform_deployer_files_present
 test_env_templates_are_split
-test_s3lvol_bucket_tool_is_packaged
-test_s3lvol_rpc_launcher_is_packaged
 test_build_scripts_parse
 
 if [[ "${failures}" -gt 0 ]]; then

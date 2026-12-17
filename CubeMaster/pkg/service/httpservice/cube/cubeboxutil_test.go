@@ -12,7 +12,6 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 )
@@ -354,45 +353,4 @@ func TestDealCubeboxCreateReqWithTemplateRejectsUnsupportedRootfsSize(t *testing
 			t.Fatalf("expected fail-fast ParseRootfsSize error (>1Pi), got %v", err)
 		}
 	})
-}
-
-func TestEffectiveCreateStorageBackendIgnoresClientOverrideForS3Guard(t *testing.T) {
-	s3Template := &types.CreateCubeSandboxReq{
-		Backend: constants.SnapshotBackendS3,
-		Volumes: []*types.Volume{{
-			Name: "cube_rootfs_rw",
-			VolumeSource: &types.VolumeSource{
-				EmptyDir: &types.EmptyDirVolumeSource{Medium: 0, SizeLimit: "2Gi"},
-			},
-		}},
-	}
-	// Even if a client supplies backend="xfs", the template's persisted s3 backend
-	// must win so S3 rootfs resize cannot be bypassed.
-	if got := effectiveCreateStorageBackend(s3Template); got != constants.SnapshotBackendS3 {
-		t.Fatalf("effectiveCreateStorageBackend(s3Template) = %q, want s3", got)
-	}
-	if _, err := sandbox.ResolveRootfsResizePlan(s3Template, "4Gi", 0, effectiveCreateStorageBackend(s3Template)); err == nil || !strings.Contains(err.Error(), "s3") {
-		t.Fatalf("expected s3 resize rejection, got %v", err)
-	}
-
-	s3AnnotatedTemplate := &types.CreateCubeSandboxReq{
-		Annotations: map[string]string{
-			constants.CubeAnnotationStorageBackend: constants.SnapshotBackendS3,
-		},
-	}
-	if got := effectiveCreateStorageBackend(s3AnnotatedTemplate); got != constants.SnapshotBackendS3 {
-		t.Fatalf("effectiveCreateStorageBackend(s3AnnotatedTemplate) = %q, want s3", got)
-	}
-
-	xfsTemplate := &types.CreateCubeSandboxReq{
-		Backend: constants.SnapshotBackendXFS,
-		Volumes: s3Template.Volumes,
-	}
-	if got := effectiveCreateStorageBackend(xfsTemplate); got != constants.SnapshotBackendXFS {
-		t.Fatalf("effectiveCreateStorageBackend(xfsTemplate) = %q, want xfs", got)
-	}
-	plan, err := sandbox.ResolveRootfsResizePlan(xfsTemplate, "4Gi", 0, effectiveCreateStorageBackend(xfsTemplate))
-	if err != nil || !plan.NeedsResize() {
-		t.Fatalf("expected xfs template resize plan, got plan=%+v err=%v", plan, err)
-	}
 }

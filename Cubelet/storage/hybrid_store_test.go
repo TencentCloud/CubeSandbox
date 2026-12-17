@@ -75,11 +75,11 @@ func cubestorTestCLI(args []string) string {
 }
 
 func (s *HybridStore) create(ctx context.Context, name string, sizeBytes uint64, kind string) (*cowVolume, error) {
-	return s.createWithPriority(ctx, name, sizeBytes, kind, CubestorPriorityTemporary)
+	return s.createWithType(ctx, name, sizeBytes, kind, CubestorVolumeTypeTemporary)
 }
 
 func (s *HybridStore) clone(ctx context.Context, source, destination, kind string) (*cowVolume, error) {
-	return s.cloneWithOptions(ctx, source, destination, kind, true, CubestorPriorityTemporary)
+	return s.cloneWithOptions(ctx, source, destination, kind, true, CubestorVolumeTypeTemporary)
 }
 
 func newFakeCubestorStore(t *testing.T) (*HybridStore, *[]string) {
@@ -314,8 +314,8 @@ func TestCubestorDefaultMediumVolumeNamesByGeneration(t *testing.T) {
 		if volume.VolumeName != tc.name || volume.Gen != 0 {
 			t.Fatalf("volume = %+v, want name %q and gen 0", volume, tc.name)
 		}
-		if !slices.Contains(*calls, "create --size 8192 --name "+tc.name+" --priority 0") {
-			t.Fatalf("cubestor CLI did not create %q with --priority 0: %v", tc.name, *calls)
+		if !slices.Contains(*calls, "create --size 8192 --name "+tc.name+" --type temporary") {
+			t.Fatalf("cubestor CLI did not create %q with --type temporary: %v", tc.name, *calls)
 		}
 	}
 
@@ -474,7 +474,7 @@ func TestCubestorCloneFlushesSourceAndReturnsSize(t *testing.T) {
 	}
 	joined := strings.Join(*calls, "\n")
 	if !strings.Contains(joined, "flush --device "+device) ||
-		!strings.Contains(joined, "clone --follow true --priority 0 "+source+" tpl-dest-rootfs") {
+		!strings.Contains(joined, "clone --follow true --type temporary "+source+" tpl-dest-rootfs") {
 		t.Fatalf("unexpected calls:\n%s", joined)
 	}
 }
@@ -661,7 +661,7 @@ func TestNewHybridStoreRequiresOptIn(t *testing.T) {
 // Enabling [cow.cubestor] without running cubestor/mount.sh leaves no
 // cubestor.conf behind. That is the normal pre-mount window, not a
 // misconfiguration: it must surface as ErrCubestorNotReady so Cubelet keeps
-// booting and xfs/s3/jfs requests keep working.
+// booting and xfs/jfs/cubestor requests keep working.
 func TestNewCubestorStoreMissingConfigIsNotReady(t *testing.T) {
 	root := t.TempDir()
 	executable, err := os.Executable()
@@ -2080,7 +2080,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "snapshot rootfs omits follow because live sandbox keeps writing",
 			source:       "sb-live-rootfs-gen0",
-			wantContains: "clone --priority 10 sb-live-rootfs-gen0 tpl-snap-live-rootfs",
+			wantContains: "clone --type snapshot sb-live-rootfs-gen0 tpl-snap-live-rootfs",
 			wantNoFollow: true,
 			invoke: func(s *HybridStore) error {
 				_, err := s.CommitSnapshotRootfs(ctx, "sb-live-rootfs-gen0", "snap-live", false)
@@ -2090,37 +2090,37 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "pause rootfs passes follow true",
 			source:       "sb-paused-rootfs-gen0",
-			wantContains: "clone --follow true --priority 20 sb-paused-rootfs-gen0 tpl-snap-paused-rootfs",
+			wantContains: "clone --follow true --type checkpoint sb-paused-rootfs-gen0 tpl-snap-paused-rootfs",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CommitSnapshotRootfs(ctx, "sb-paused-rootfs-gen0", "snap-paused", true)
 				return err
 			},
 		},
 		{
-			name:         "default snapshot memory passes follow true with user snapshot priority",
+			name:         "default snapshot memory passes follow true with snapshot type",
 			source:       "tpl-base-memory",
-			wantContains: "clone --follow true --priority 10 tpl-base-memory tpl-snap-mem-memory",
+			wantContains: "clone --follow true --type snapshot tpl-base-memory tpl-snap-mem-memory",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CommitTemplateMemory(ctx, "tpl-base-memory", "snap-mem", 8192)
 				return err
 			},
 		},
 		{
-			name:         "pause memory propagates pause snapshot priority from context",
+			name:         "pause memory propagates checkpoint type from context",
 			source:       "tpl-base-memory",
-			wantContains: "clone --follow true --priority 20 tpl-base-memory tpl-pause-mem-memory",
+			wantContains: "clone --follow true --type checkpoint tpl-base-memory tpl-pause-mem-memory",
 			invoke: func(s *HybridStore) error {
-				pauseCtx := WithCubestorPriority(ctx, CubestorPriorityPauseSnapshot)
+				pauseCtx := WithCubestorVolumeType(ctx, CubestorVolumeTypeCheckpoint)
 				_, err := s.CommitTemplateMemory(pauseCtx, "tpl-base-memory", "pause-mem", 8192)
 				return err
 			},
 		},
 		{
-			name:         "template memory propagates template priority from context",
+			name:         "template memory propagates template type from context",
 			source:       "tpl-base-memory",
-			wantContains: "clone --follow true --priority 30 tpl-base-memory tpl-tpl-mem-memory",
+			wantContains: "clone --follow true --type template tpl-base-memory tpl-tpl-mem-memory",
 			invoke: func(s *HybridStore) error {
-				tplCtx := WithCubestorPriority(ctx, CubestorPriorityTemplate)
+				tplCtx := WithCubestorVolumeType(ctx, CubestorVolumeTypeTemplate)
 				_, err := s.CommitTemplateMemory(tplCtx, "tpl-base-memory", "tpl-mem", 8192)
 				return err
 			},
@@ -2128,25 +2128,16 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "restore and create rootfs pass follow true",
 			source:       "tpl-snap-src-rootfs",
-			wantContains: "clone --follow true --priority 0 tpl-snap-src-rootfs sb-sb1-rootfs-gen0",
+			wantContains: "clone --follow true --type temporary tpl-snap-src-rootfs sb-sb1-rootfs-gen0",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CreateSandboxRootfsFromTemplate(ctx, "sb1", "snap-src", 0, 8192)
 				return err
 			},
 		},
 		{
-			name:         "clone sandbox memory passes follow true",
-			source:       "tpl-snap-src-memory",
-			wantContains: "clone --follow true --priority 0 tpl-snap-src-memory sb-sb2-memory",
-			invoke: func(s *HybridStore) error {
-				_, err := s.CloneSandboxMemory(ctx, "sb2", "tpl-snap-src-memory")
-				return err
-			},
-		},
-		{
 			name:         "template build rootfs omits follow because legacy capture resumes build VM",
 			source:       "tpl-tpl1-build-rootfs",
-			wantContains: "clone --priority 30 tpl-tpl1-build-rootfs tpl-tpl1-rootfs",
+			wantContains: "clone --type template tpl-tpl1-build-rootfs tpl-tpl1-rootfs",
 			wantNoFollow: true,
 			invoke: func(s *HybridStore) error {
 				cubestorTestImages(t, "tpl-tpl1-rootfs", 8192, s.sharedDir)
@@ -2175,7 +2166,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 	}
 }
 
-func TestCubestorCreatePriorityFlags(t *testing.T) {
+func TestCubestorCreateVolumeTypeFlags(t *testing.T) {
 	stubInitDefaultMediumDevice(t, func(string) error { return nil })
 	ctx := context.Background()
 
@@ -2185,50 +2176,50 @@ func TestCubestorCreatePriorityFlags(t *testing.T) {
 		invoke       func(s *HybridStore) error
 	}{
 		{
-			name:         "default medium uses temporary priority 0",
-			wantContains: "create --size 8192 --name sb-sb1-data --priority 0",
+			name:         "default medium uses temporary type",
+			wantContains: "create --size 8192 --name sb-sb1-data --type temporary",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CreateDefaultMediumVolume(ctx, "sb1", "data", 0, 8192)
 				return err
 			},
 		},
 		{
-			name:         "template build rootfs uses temporary priority 0",
-			wantContains: "create --size 8192 --name tpl-tpl1-build-rootfs --priority 0",
+			name:         "template build rootfs uses temporary type",
+			wantContains: "create --size 8192 --name tpl-tpl1-build-rootfs --type temporary",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CreateTemplateBuildRootfs(ctx, "tpl1", 8192)
 				return err
 			},
 		},
 		{
-			name:         "template memory uses template priority 30 from context",
-			wantContains: "create --size 8192 --name tpl-tpl1-memory --priority 30",
+			name:         "template memory uses template type from context",
+			wantContains: "create --size 8192 --name tpl-tpl1-memory --type template",
 			invoke: func(s *HybridStore) error {
-				_, err := s.CreateMemoryVolume(WithCubestorPriority(ctx, CubestorPriorityTemplate), "tpl1", 8192)
+				_, err := s.CreateMemoryVolume(WithCubestorVolumeType(ctx, CubestorVolumeTypeTemplate), "tpl1", 8192)
 				return err
 			},
 		},
 		{
-			name:         "pause memory uses pause snapshot priority 20 from context",
-			wantContains: "create --size 8192 --name tpl-pause1-memory --priority 20",
+			name:         "pause memory uses checkpoint type from context",
+			wantContains: "create --size 8192 --name tpl-pause1-memory --type checkpoint",
 			invoke: func(s *HybridStore) error {
-				_, err := s.CreateMemoryVolume(WithCubestorPriority(ctx, CubestorPriorityPauseSnapshot), "pause1", 8192)
+				_, err := s.CreateMemoryVolume(WithCubestorVolumeType(ctx, CubestorVolumeTypeCheckpoint), "pause1", 8192)
 				return err
 			},
 		},
 		{
-			name:         "user snapshot memory uses user snapshot priority 10 from context",
-			wantContains: "create --size 8192 --name tpl-snap1-memory --priority 10",
+			name:         "user snapshot memory uses snapshot type from context",
+			wantContains: "create --size 8192 --name tpl-snap1-memory --type snapshot",
 			invoke: func(s *HybridStore) error {
-				_, err := s.CreateMemoryVolume(WithCubestorPriority(ctx, CubestorPriorityUserSnapshot), "snap1", 8192)
+				_, err := s.CreateMemoryVolume(WithCubestorVolumeType(ctx, CubestorVolumeTypeSnapshot), "snap1", 8192)
 				return err
 			},
 		},
 		{
-			name:         "explicit zero priority in context overrides fallback",
-			wantContains: "create --size 8192 --name tpl-zero1-memory --priority 0",
+			name:         "explicit temporary type in context overrides fallback",
+			wantContains: "create --size 8192 --name tpl-zero1-memory --type temporary",
 			invoke: func(s *HybridStore) error {
-				_, err := s.CreateMemoryVolume(WithCubestorPriority(ctx, CubestorPriorityTemporary), "zero1", 8192)
+				_, err := s.CreateMemoryVolume(WithCubestorVolumeType(ctx, CubestorVolumeTypeTemporary), "zero1", 8192)
 				return err
 			},
 		},

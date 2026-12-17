@@ -6,6 +6,7 @@ package config
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -294,6 +295,27 @@ func TestLoadShippedConfigParsesCubeLog(t *testing.T) {
 	}
 	if out.CubeLog.FileSizeMB() != DefaultCubeLogFileSizeMB {
 		t.Fatalf("file_size MiB = %d, want %d", out.CubeLog.FileSizeMB(), DefaultCubeLogFileSizeMB)
+	}
+}
+
+func TestLoadShippedConfigBindsDebugToLoopback(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join("..", "..", "..", "config", "config.toml")
+	out := newLoadTarget()
+	if err := LoadConfig(context.Background(), path, out); err != nil {
+		t.Fatalf("LoadConfig shipped config.toml: %v", err)
+	}
+	host, port, err := net.SplitHostPort(out.Debug.Address)
+	if err != nil {
+		t.Fatalf("debug.address %q is not a valid host:port: %v", out.Debug.Address, err)
+	}
+	if port != "9966" {
+		t.Fatalf("debug.address port = %q, want %q", port, "9966")
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		t.Fatalf("debug.address %q must bind to a loopback IP, got host %q", out.Debug.Address, host)
 	}
 }
 

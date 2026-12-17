@@ -1309,7 +1309,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 // send then enabled feature with standard FUSE
                 // protocol.
                 if want.contains(FsOptions::DIRECT_IO_ALLOW_MMAP) {
-                    out.flags2 = (FsOptions::DIRECT_IO_ALLOW_MMAP.bits() >> 32) as u32;
+                    out.flags2 |= (FsOptions::DIRECT_IO_ALLOW_MMAP.bits() >> 32) as u32;
                 }
 
                 reply_ok(Some(out), None, in_header.unique, w)

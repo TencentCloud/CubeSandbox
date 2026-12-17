@@ -2,16 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-network_no_internet.py — Fully disable outbound internet access for a sandbox.
+network_no_internet.py — Deny outbound traffic by default at the sandbox layer.
 
 Use case:
     Tasks that do not require external network access (code execution, data
-    processing, etc.) where you want to prevent any data exfiltration.
+    processing, etc.).
 
 How it works:
-    Setting allow_internet_access=False instructs Cubelet to set
-    CubeVSContext.AllowInternetAccess=false in the tap network layer,
-    which drops all outbound traffic to public IP addresses.
+    allow_internet_access=False sets a sandbox default, not complete isolation.
+    Global grants (including platform DNS) still apply. Explicit custom DNS
+    gets sandbox TCP/UDP 53 exceptions, subject to global policy.
 """
 
 import os
@@ -28,12 +28,12 @@ with Sandbox.create(
     template=template_id,
     allow_internet_access=False,
 ) as sandbox:
-    # Verify: public internet is unreachable (curl should time out or be blocked)
+    # A failed probe can also mean DNS or the upstream service is unavailable.
     result = sandbox.commands.run(
         "curl -s --max-time 3 https://example.com -o /dev/null -w '%{http_code}' || echo 'blocked'"
     )
-    print("internet access blocked:", "blocked" in result.stdout or result.exit_code != 0)
+    print("example.com HTTPS probe failed:", "blocked" in result.stdout or result.exit_code != 0)
 
     # Internal sandbox logic still works normally
-    result = sandbox.commands.run("echo 'isolated execution ok'")
+    result = sandbox.commands.run("echo 'local execution ok'")
     print(result.stdout.strip())

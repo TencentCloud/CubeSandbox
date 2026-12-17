@@ -4,6 +4,8 @@
 
 回收只删除 overlay 的本地层。共享基线上的数据、分配位和物理块不会被回收：那些块可能仍被别的节点的映射指着，清掉就会让别人读到错的数据。local 后端没有这条路径，配置里出现 `reclaim*` 会报错。
 
+本地缓存覆盖值随本地层一起删除，`sync` 不会把它们写入共享基线的缓存模板。只要基线仍在，[`prepare`](../operations/cubestorcli.md#prepare) 或 `attach` 自动重建本地层时默认采用原模板。如需恢复本机特有的设置，在挂载前将参数传给 `prepare`。
+
 守护进程与 `cubestorcli reclaim` 使用同一套规则。删除前会重新打开文件（不跟随符号链接），取得排他锁，核对文件身份，再对照共享基线检查一遍。任何一点对不上就跳过 — 宁可漏删，也不删错一份还带着未发布写入的本地层。
 
 ## 级别
@@ -24,7 +26,7 @@
 
 回收锁是本地目录里的 `.reclaim.lock`。发布与回收共用这把锁，避免一边发布一边把源文件删掉。
 
-priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint` / `template` / `image` 只是创建时把 priority 写成 0 / 1 / 2 / 3 / 4。
+priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint` / `template` / `image` 只是创建时把 priority 写成 0 / 10 / 20 / 30 / 40。
 
 ## 水位
 
@@ -39,6 +41,9 @@ priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint
 回收和回退都是本地盘快满时的对策，但做的事不同。
 
 **回退**发生在设备写路径上：本地可用空间降到 `shared-fallback-low`（默认 2048 MiB）及以下时，这一卷新的设备写入不再进本地层，改写到共享基线对应块；本地映射清成「没有这一块」，并打上 `FALLBACK`。空间涨回 `shared-fallback-high`（默认 4096 MiB）后，再恢复写本地。这是单节点磁盘告急时的退路，不是多写者协议——多个节点若同时因空间不足写同一份基线，会互相覆盖。
+
+- 非 remap 卷进入回退前会将本地已加载的 `alloc_bitmap` 前缀合并到共享基线，防止基线分配出已被本地占用的块号。
+- 带 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` 的卷使用独立懒加载的 `SharedAllocTrack` 跟踪共享基线位图，**不会**合并本地位图给共享基线，也**不会**清零本地 `alloc_loaded`；直写共享基线并清掉 `local_map[page]` 时会同步释放本地位图中对应的旧 `lblk` 槽位，避免反复进出回退造成本地块号泄漏。级别 2 回收同样会跳过带 `FALLBACK` 或 `UNSYNCED` 的 remap 卷，并在 `sync` 完成后可安全回收。
 
 回退期间热路径打到共享存储，性能和稳定性都会大幅下降。生产环境要做好本地容量监控和管理，尽量不要进入回退；回退只当最后手段，不能当常态。
 

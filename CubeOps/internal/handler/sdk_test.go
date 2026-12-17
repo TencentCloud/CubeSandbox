@@ -868,6 +868,25 @@ func TestR13_CreateSandbox_ForwardsAliasAsLabel(t *testing.T) {
 	if labels["alias"] != "my-sandbox" {
 		t.Errorf("labels[alias] = %v, want \"my-sandbox\" (R13: forward alias as label)", labels["alias"])
 	}
+
+	// alias and metadata together: metadata labels must merge with, not
+	// replace, the alias label, and the explicit alias field wins over
+	// metadata["alias"].
+	code, _ = doJSON(t, r, "POST", "/api/v1/sdk/sandboxes",
+		`{"templateID": "tpl-x", "alias": "my-sandbox", "metadata": {"team": "a", "alias": "from-metadata"}}`)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	labels, ok = capturedBody["labels"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("labels = %T, want map", capturedBody["labels"])
+	}
+	if labels["alias"] != "my-sandbox" {
+		t.Errorf("labels[alias] = %v, want \"my-sandbox\" (explicit alias must survive metadata merge)", labels["alias"])
+	}
+	if labels["team"] != "a" {
+		t.Errorf("labels[team] = %v, want \"a\" (metadata label must be forwarded)", labels["team"])
+	}
 }
 
 // TestR13_CreateSandbox_TimeoutForwarded verifies that a positive timeout
@@ -1053,6 +1072,27 @@ func TestSDK_CMRetCodePausing_MapsToHTTP503(t *testing.T) {
 	}
 	if ra := w.Header().Get("Retry-After"); ra != "2" {
 		t.Errorf("Retry-After = %q, want \"2\"", ra)
+	}
+}
+
+func TestSDK_ResumeRollbackPending_MapsToHTTP503(t *testing.T) {
+	pending := func(_ context.Context, _ interface{}) (json.RawMessage, error) {
+		return nil, &cubemaster.CMError{RetCode: 130600, RetMsg: "resume rollback pending"}
+	}
+	for _, endpoint := range []struct{ method, path string }{
+		{"DELETE", "/api/v1/sdk/sandboxes/sb-1"},
+		{"POST", "/api/v1/sdk/sandboxes/sb-1/resume"},
+	} {
+		t.Run(endpoint.method+endpoint.path, func(t *testing.T) {
+			cm := &fakeCM{deleteSandbox: pending, updateSandbox: pending}
+			w := httptestRecorder(t, newSDKRouter(t, cm), endpoint.method, endpoint.path)
+			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "2" {
+				t.Fatalf("status=%d Retry-After=%q body=%s", w.Code, w.Header().Get("Retry-After"), w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), "resume rollback pending") {
+				t.Fatalf("error message lost: %s", w.Body.String())
+			}
+		})
 	}
 }
 

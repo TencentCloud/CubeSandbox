@@ -39,6 +39,16 @@ func (s *gormNodeStore) UpsertStatus(ctx context.Context, status *NodeStatus) er
 	digest := hex.EncodeToString(sum[:])
 
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Serialize with DeleteNode: a heartbeat must not upsert status for a
+		// deleted node.
+		var reg NodeRegistration
+		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
+			Where("node_id = ?", status.NodeID).Take(&reg).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
 		// The omitted columns default to SQL NULL in the incoming row.
 		// Assigning those defaults on conflict also clears old large values.
 		write := tx.Clauses(conflict).Omit("ImagesJSON", "LocalTemplatesJSON")

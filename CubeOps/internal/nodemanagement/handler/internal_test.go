@@ -6,6 +6,7 @@ package handler_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,7 +23,15 @@ import (
 func TestInternal_ListNodes(t *testing.T) {
 	svc := &fakeNodeService{
 		listNodes: func(_ context.Context) ([]*model.NodeSnapshot, error) {
-			return []*model.NodeSnapshot{{NodeID: "n-1", HostIP: "10.0.0.1"}}, nil
+			return []*model.NodeSnapshot{{
+				NodeID: "n-1",
+				HostIP: "10.0.0.1",
+				GlobalEgress: &model.GlobalEgressReport{
+					AppliedRevision: 7,
+					DenyCount:       14,
+					AllowCount:      2,
+				},
+			}}, nil
 		},
 	}
 	r := gin.New()
@@ -39,8 +48,12 @@ func TestInternal_ListNodes(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(resp) != 1 || resp[0].ID() != "n-1" {
+	if len(resp) != 1 || resp[0].ID() != "n-1" || resp[0].HostIP() != "10.0.0.1" {
 		t.Errorf("resp = %+v", resp)
+	}
+	if resp[0].GlobalEgress == nil || resp[0].GlobalEgress.AppliedRevision != 7 ||
+		resp[0].GlobalEgress.DenyCount != 14 || resp[0].GlobalEgress.AllowCount != 2 {
+		t.Errorf("GlobalEgress = %+v, want rev=7 deny=14 allow=2", resp[0].GlobalEgress)
 	}
 }
 
@@ -263,5 +276,71 @@ func TestInternal_DeleteNode_EmptyNodeID(t *testing.T) {
 
 	if w.Code != http.StatusNotFound && w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 404 or 400 for empty nodeID", w.Code)
+	}
+}
+
+func TestInternal_DeleteNode_CleanupFailed(t *testing.T) {
+	svc := &fakeNodeService{
+		deleteNode: func(_ context.Context, _ string, _ bool) (*model.NodeSnapshot, error) {
+			return nil, fmt.Errorf("%w: cleanup retry", service.ErrNodeCleanupFailed)
+		},
+	}
+	r := gin.New()
+	handler.NewInternalHandler(svc).Register(r.Group("/internal/v1"))
+
+	req := httptest.NewRequest(http.MethodDelete, "/internal/v1/nodes/n-1", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestInternal_DeleteCheck_Success(t *testing.T) {
+	svc := &fakeNodeService{
+		checkDeleteNode: func(_ context.Context, nodeID string) (*service.NodeDeleteCheckView, error) {
+			return &service.NodeDeleteCheckView{
+				NodeID: nodeID, Isolated: true, CanDelete: false,
+				LiveSandboxes: 1, SandboxSpecs: 2, PauseSnapshots: 3,
+				SnapshotRuntimeRefs: 4, UploadingSnapshots: 5, JFSStagingBlocks: 6,
+			}, nil
+		},
+	}
+	r := gin.New()
+	handler.NewInternalHandler(svc).Register(r.Group("/internal/v1"))
+
+	req := httptest.NewRequest(http.MethodGet, "/internal/v1/nodes/n-1/delete-check", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+	var resp service.NodeDeleteCheckView
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.NodeID != "n-1" || !resp.Isolated || resp.CanDelete ||
+		resp.LiveSandboxes != 1 || resp.SandboxSpecs != 2 || resp.PauseSnapshots != 3 ||
+		resp.SnapshotRuntimeRefs != 4 || resp.UploadingSnapshots != 5 || resp.JFSStagingBlocks != 6 {
+		t.Fatalf("resp = %+v", resp)
+	}
+}
+
+func TestInternal_DeleteCheck_NotFound(t *testing.T) {
+	svc := &fakeNodeService{
+		checkDeleteNode: func(_ context.Context, _ string) (*service.NodeDeleteCheckView, error) {
+			return nil, service.ErrNodeNotFound
+		},
+	}
+	r := gin.New()
+	handler.NewInternalHandler(svc).Register(r.Group("/internal/v1"))
+
+	req := httptest.NewRequest(http.MethodGet, "/internal/v1/nodes/missing/delete-check", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
 	}
 }

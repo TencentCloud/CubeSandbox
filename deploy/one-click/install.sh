@@ -44,6 +44,143 @@ case "${ONE_CLICK_MODE}" in
   *) die "unsupported --mode: ${ONE_CLICK_MODE} (expected install|upgrade|auto)" ;;
 esac
 
+# --- CubeS3lvol removal gate (v1.0.0) ---------------------------------------
+# The backend was removed; a node that still runs its service, keeps its
+# on-disk state, or holds rows of it cannot be upgraded silently. Collect the
+# residue, refuse by default, and only continue on explicit confirmation.
+
+# cubes3lvol_cold_files_matter reports whether the retained cold files
+# (s3.cfg, WAL image, storage/s3) should block this upgrade. They only mark the
+# upgrade that crosses the removal boundary; once the installed release is
+# already v1.0.0 or newer there is nothing left to remove. Releases ship
+# VERSION.txt values like v1.0.0-amd64, which the semver helpers normalize.
+# Unknown/unparseable versions stay conservative and block.
+cubes3lvol_cold_files_matter() {
+  local installed_version="$1"
+  [[ -n "${installed_version}" ]] || return 0
+  _version_split_semver "${installed_version}" >/dev/null 2>&1 || return 0
+  version_lt "${installed_version}" "1.0.0"
+}
+
+cubes3lvol_db_residue_counts() {
+  # Only the control plane owns the CubeS3lvol rows. The bundled MySQL
+  # container is the common case; an external database cannot be queried
+  # without its client tooling, so say so instead of silently passing.
+  if [[ "${CUBE_DATABASE_DRIVER:-mysql}" == "postgres" ]] || [[ -n "${CUBE_EXTERNAL_MYSQL_HOST:-}" ]] || [[ -n "${CUBE_EXTERNAL_POSTGRES_HOST:-}" ]]; then
+    log "WARNING: cannot preflight CubeS3lvol rows in the external database; CubeMaster runs the same check at startup and requires CUBE_CONFIRM_S3LVOL_REMOVAL=1 if backend='s3' rows still exist"
+    return 0
+  fi
+  local container="${CUBE_SANDBOX_MYSQL_CONTAINER:-cube-sandbox-mysql}"
+  command -v docker >/dev/null 2>&1 || return 0
+  docker inspect "${container}" >/dev/null 2>&1 || return 0
+  local db="${CUBE_SANDBOX_MYSQL_DB:-cube_mvp}"
+  local user="${CUBE_SANDBOX_MYSQL_USER:-cube}"
+  local pass="${CUBE_SANDBOX_MYSQL_PASSWORD:-cube_pass}"
+  local q="SELECT \
+(SELECT COUNT(*) FROM t_cube_template_definition WHERE storage_backend IN ('s3','S3') AND deleted_at IS NULL AND status NOT IN ('DELETED','DELETING')), \
+(SELECT COUNT(*) FROM t_cube_snapshot WHERE backend IN ('s3','S3') AND deleted_at IS NULL AND status NOT IN ('DELETED','DELETING')), \
+(SELECT COUNT(*) FROM t_cube_pause_snapshot WHERE backend IN ('s3','S3')), \
+(SELECT COUNT(*) FROM t_cube_sandbox_spec WHERE backend IN ('s3','S3') AND deleted_at IS NULL);"
+  # A missing container is a fresh install (no rows to check). A container that
+  # exists but cannot be queried must fail the preflight instead of passing: the
+  # caller turns a non-zero return into a warning, and CubeMaster repeats the
+  # check at startup. MYSQL_PWD goes through a file so it never appears in argv.
+  docker exec --env-file <(printf 'MYSQL_PWD=%s\n' "${pass}") "${container}" \
+    mysql -u"${user}" -N -B "${db}" -e "${q}" 2>/dev/null
+}
+
+remove_obsolete_cubes3lvol_artifacts() {
+  # The component is gone; stale program trees, an inactive unit and its
+  # logrotate policy are not user data. A running or enabled unit never gets
+  # here: the removal gate above stops and asks about it first.
+  rm -rf "${INSTALL_PREFIX}/CubeS3lvol" "${INSTALL_PREFIX}"/CubeS3lvol-*
+  rm -f "${INSTALL_PREFIX}/.s3lvol-lifecycle.lock"
+  rm -f /etc/systemd/system/cube-sandbox-s3lvol.service
+  rm -f /etc/systemd/system/*.target.wants/cube-sandbox-s3lvol.service
+  rm -f /etc/cube-sandbox/logrotate.d/s3lvol
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reset-failed cube-sandbox-s3lvol.service >/dev/null 2>&1 || true
+}
+
+retire_cubes3lvol_service() {
+  systemctl disable --now cube-sandbox-s3lvol.service >/dev/null 2>&1 || true
+  remove_obsolete_cubes3lvol_artifacts
+  log "removed the retired cube-sandbox-s3lvol.service and its logrotate policy"
+  log "kept local WAL, /data/cubelet/s3.cfg and /data/cubelet/storage/s3 for manual cleanup"
+}
+
+check_cubes3lvol_removal_gate() {
+  local -a residue=()
+  # An explicit ONE_CLICK_ENABLE_S3LVOL=1 from this run was rejected before the
+  # gate; reaching this point with 1 means the upgrade merge restored it from
+  # .one-click.env, so it is residue to confirm and scrub.
+  if [[ "${ONE_CLICK_ENABLE_S3LVOL:-0}" == "1" ]]; then
+    residue+=("env: ONE_CLICK_ENABLE_S3LVOL=1 persisted in .one-click.env")
+  fi
+  if systemctl is-active --quiet cube-sandbox-s3lvol.service 2>/dev/null; then
+    residue+=("service: cube-sandbox-s3lvol.service is running")
+  fi
+  if systemctl is-enabled --quiet cube-sandbox-s3lvol.service 2>/dev/null; then
+    residue+=("service: cube-sandbox-s3lvol.service is enabled")
+  fi
+  # Cold files are kept after a confirmed upgrade; see
+  # cubes3lvol_cold_files_matter for why they only gate the boundary upgrade.
+  if cubes3lvol_cold_files_matter "$(read_version_field "${INSTALL_PREFIX}/VERSION.txt" release_version)"; then
+    [[ -f /data/cubelet/s3.cfg ]] && residue+=("file: /data/cubelet/s3.cfg")
+    [[ -f /data/cubelet/rcow/wal_bdev.img ]] && residue+=("disk: /data/cubelet/rcow/wal_bdev.img")
+    [[ -d /data/cubelet/storage/s3 ]] && residue+=("dir: /data/cubelet/storage/s3")
+  fi
+  if [[ -f "${INSTALL_PREFIX}/Cubelet/config/config.toml" ]] &&
+     awk '
+       /^[[:space:]]*\[.*cow\.s3.*\][[:space:]]*$/ { in_s3 = 1; next }
+       in_s3 && /^[[:space:]]*\[/ { in_s3 = 0 }
+       in_s3 && /^[[:space:]]*enable[[:space:]]*=[[:space:]]*true/ { found = 1 }
+       END { exit !found }
+     ' "${INSTALL_PREFIX}/Cubelet/config/config.toml"; then
+    residue+=("config: [cow.s3] enable = true in Cubelet config.toml")
+  fi
+  local counts=""
+  if [[ "${DEPLOY_ROLE}" != "compute" ]]; then
+    if ! counts="$(cubes3lvol_db_residue_counts)"; then
+      log "WARNING: cannot query the database for backend='s3' rows; CubeMaster runs the same check at startup and requires CUBE_CONFIRM_S3LVOL_REMOVAL=1 if such rows exist"
+      counts=""
+    fi
+  fi
+  if [[ -n "${counts}" ]]; then
+    local tmpl snap pause spec
+    IFS=$'\t' read -r tmpl snap pause spec <<<"${counts}"
+    [[ "${tmpl:-0}" != "0" ]] && residue+=("db: t_cube_template_definition storage_backend='s3': ${tmpl}")
+    [[ "${snap:-0}" != "0" ]] && residue+=("db: t_cube_snapshot backend='s3': ${snap}")
+    [[ "${pause:-0}" != "0" ]] && residue+=("db: t_cube_pause_snapshot backend='s3': ${pause}")
+    [[ "${spec:-0}" != "0" ]] && residue+=("db: t_cube_sandbox_spec backend='s3': ${spec}")
+  fi
+  [[ "${#residue[@]}" -gt 0 ]] || return 0
+
+  log "CubeS3lvol (backend=s3) was removed in v1.0.0; found residual state:"
+  local item
+  for item in "${residue[@]}"; do
+    log "  - ${item}"
+  done
+  log "Upgrading stops and removes cube-sandbox-s3lvol.service, so these resources can no longer be restored."
+
+  local confirmed=0
+  if [[ "${ONE_CLICK_CONFIRM_S3LVOL_REMOVAL:-0}" == "1" ]]; then
+    confirmed=1
+  elif [[ -t 0 ]]; then
+    local answer=""
+    printf 'Type "yes" to continue the upgrade without CubeS3lvol: ' >&2
+    read -r answer || answer=""
+    if [[ "${answer}" == "yes" ]]; then
+      confirmed=1
+    fi
+  fi
+  if [[ "${confirmed}" != "1" ]]; then
+    die "refusing to upgrade: resolve or remove the CubeS3lvol residue above, or set ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1 (interactive mode accepts 'yes')"
+  fi
+  S3LVOL_REMOVAL_CONFIRMED=1
+}
+
+
 require_root
 
 # A cutover acknowledgement must be supplied to this invocation, never
@@ -57,7 +194,6 @@ reject_shared_idle_settings "${ENV_FILE}"
 snapshot_one_click_toggles "${ENV_FILE}"
 snapshot_one_click_database_intent "${ENV_FILE}"
 snapshot_one_click_observability_intent "${ENV_FILE}"
-snapshot_one_click_rcow_log_intent "${ENV_FILE}"
 snapshot_one_click_ops_ratio_intent "${ENV_FILE}"
 if [[ -f "${ENV_FILE}" ]]; then
   load_env_file "${ENV_FILE}"
@@ -71,15 +207,19 @@ if [[ -f "${ENV_FILE}" ]]; then
   capture_one_click_observability_dotenv_values
   capture_one_click_toggle_dotenv_values
   # Only non-default storage log values; template defaults are not intent.
-  capture_one_click_rcow_log_dotenv_values
   capture_one_click_ops_ratio_dotenv_value
   case "${ONE_CLICK_MODE}" in
     ""|install|upgrade|auto) ;;
     *) die "unsupported --mode: ${ONE_CLICK_MODE} (expected install|upgrade|auto)" ;;
   esac
 fi
+snapshot_one_click_dns_intent
 
 DEPLOY_ROLE="$(one_click_deploy_role)"
+# Capture the removed switch before the upgrade env merge can overwrite it with
+# the persisted runtime value; it is operator intent for this run.
+ONE_CLICK_S3LVOL_REMOVAL_INTENT="${ONE_CLICK_ENABLE_S3LVOL:-0}"
+S3LVOL_REMOVAL_CONFIRMED=0
 
 # ---- External MySQL / Redis support ----
 # Set CUBE_EXTERNAL_MYSQL_HOST / CUBE_EXTERNAL_POSTGRES_HOST /
@@ -137,10 +277,6 @@ init_external_dep_defaults() {
   CUBE_S3_BUCKET="${CUBE_S3_BUCKET:-cube-volumes}"
   CUBE_S3_REGION="${CUBE_S3_REGION:-us-east-1}"
   CUBE_S3_S3FS_EXTRA_OPTS="${CUBE_S3_S3FS_EXTRA_OPTS:-}"
-  # s3lvol uses the same CUBE_S3_* store but a dedicated bucket so its
-  # prefixes never collide with the volume plugin's volumes/<id>/ tree.
-  CUBE_S3LVOL_BUCKET="${CUBE_S3LVOL_BUCKET:-cube-s3lvol}"
-  CUBE_S3LVOL_PATH_STYLE="${CUBE_S3LVOL_PATH_STYLE:-}"
   CUBE_OPS_S3_BUCKET="${CUBE_OPS_S3_BUCKET:-cube-ops}"
   CUBE_ARTIFACT_STORE_BACKEND="${CUBE_ARTIFACT_STORE_BACKEND:-s3}"
   CUBE_OPS_STORE_BACKEND="${CUBE_OPS_STORE_BACKEND:-s3}"
@@ -328,12 +464,17 @@ if [[ "${INSTALL_MODE}" == "upgrade" && "${CUBESTOR_OLD_KEY_PRESENT}" == "0" \
 fi
 apply_one_click_observability_intent
 # A copied env.example (or the merge output) must not undo
-# `RCOW_LOG=... ./install.sh`; resolved before validation and persistence.
-apply_one_click_rcow_log_intent
 apply_one_click_ops_ratio_intent
 # Re-apply this-run DB engine intent so upgrade merge cannot keep a stale
 # opposite-engine CUBE_EXTERNAL_* marker from .one-click.env.
 apply_one_click_database_intent
+
+# CubeS3lvol (backend=s3) was removed in v1.0.0. Reject the old switch and
+# require confirmation for host/DB residue before any package or service work.
+if [[ "${ONE_CLICK_S3LVOL_REMOVAL_INTENT}" == "1" ]]; then
+  die "ONE_CLICK_ENABLE_S3LVOL=1 is no longer supported: CubeS3lvol (backend=s3) was removed in v1.0.0; use ONE_CLICK_ENABLE_CUBESTOR=1 (backend=cubestor) or ONE_CLICK_ENABLE_JFS=1 (backend=jfs)"
+fi
+check_cubes3lvol_removal_gate
 
 # This env is loaded by every service and its upgrade baseline may be backed up.
 # Lifecycle credentials belong only in the root-provisioned, per-role files.
@@ -1040,8 +1181,9 @@ check_hardware_preflight() {
   fi
 
   local mem_total_kb
-  mem_total_kb="$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
-  
+  mem_total_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+  [[ "${mem_total_kb}" =~ ^[0-9]+$ ]] || mem_total_kb=0
+
   local min_mem_kb=7500000
   if [[ -n "${CUBE_MIN_MEMORY_KB:-}" ]]; then
     if [[ "${CUBE_MIN_MEMORY_KB}" =~ ^[0-9]+$ ]] && [[ "${CUBE_MIN_MEMORY_KB}" -gt 0 ]]; then
@@ -1206,7 +1348,7 @@ check_cubestor_quota_preflight() {
   backing="$(findmnt -rn -T "${mountpoint}" -o SOURCE 2>/dev/null | head -1)"
   warn "Cubestor local quota (${quota_spec} -> ${quota_mib}MiB) cannot be enforced: ${mountpoint} is not mounted with prjquota.
 
-  Without it ${local_dir} shares the whole ${backing:-data} filesystem with Cubelet, the JuiceFS cache and CubeS3lvol.
+  Without it ${local_dir} shares the whole ${backing:-data} filesystem with Cubelet and the JuiceFS cache.
   To enable the cap: add 'prjquota' to the mount options of ${backing:-that filesystem} in /etc/fstab
   (e.g. '${backing:-/dev/<data-disk>} <mountpoint> xfs defaults,noatime,prjquota 0 2'), remount it,
   then restart cube-sandbox-cubestor.service. Set CUBE_CUBESTOR_LOCAL_QUOTA=0 to silence this warning."
@@ -1285,6 +1427,7 @@ check_bpf_fs_preflight() {
   Cubelet's embedded network runtime requires bpffs for its pinned eBPF maps.
   Troubleshooting: https://github.com/TencentCloud/CubeSandbox/blob/master/docs/guide/troubleshooting/deployment.md#bpffs-is-not-mounted"
 }
+
 
 check_install_preflight() {
   # install.sh itself.
@@ -1580,150 +1723,6 @@ systemd_target_for_role() {
   esac
 }
 
-# CubeS3lvol version from make_release's VERSION stanza (`version: X`).
-# Must not abort under set -euo pipefail when VERSION is missing: a bare
-# `sed … | head` used to kill install with no ERROR line. Empty return is
-# fine; callers die loudly when a packaged tree lacks the stanza.
-s3lvol_component_version() {
-  local src="$1" v=""
-  if [[ -f "${src}/VERSION" ]]; then
-    v="$(sed -n 's/^version:[[:space:]]*//p' "${src}/VERSION" 2>/dev/null | head -1 || true)"
-    v="$(printf '%s' "${v}" | tr -d '[:space:]')"
-  fi
-  printf '%s' "${v}"
-  return 0
-}
-
-# Install CubeS3lvol under a versioned directory, with the bare name as a
-# symlink to it.
-#
-# The bare name is what every consumer resolves through -- the unit's ExecStart
-# and ExecStop, and the scripts' own RCOW_REPO_ROOT -- so a symlink keeps them
-# all working while giving an upgrade two things a plain directory cannot: the
-# new build goes in place while the old one is still running, and the previous
-# build stays reachable if the replacement has to be rolled back.
-# Stage the component under its own version directory, and leave the bare name
-# alone.
-#
-# The switch belongs to switch_cubes3lvol_bare_to, which runs once the build
-# being replaced is no longer running. Until then the bare name has to keep
-# pointing at that build: the unit's stop script reaches its scripts through it,
-# and so does every identity check that recognises the running target -- which
-# is why switching it here takes the running build's own supervisor down
-# mid-swap, and the stop that follows becomes a no-op.
-#
-# Sets S3LVOL_STAGED_DIR to the directory it created.
-install_cubes3lvol_versioned() {
-  local src="$1" version prev prev_dir base stage nonce lock_fd
-
-  if [[ ! -f "${src}/VERSION" ]]; then
-    die "CubeS3lvol package is missing VERSION file (expected make_release output); refusing to stage"
-  fi
-  version="$(s3lvol_component_version "${src}")"
-  [[ -n "${version}" ]] ||
-    die "CubeS3lvol VERSION has no 'version: <tag>' stanza; refusing to stage"
-  base="CubeS3lvol-${version}"
-  nonce="$(date +%s%N)-$$-${RANDOM}"
-  stage="${INSTALL_PREFIX}/.CubeS3lvol.stage.${nonce}"
-
-  mkdir -p "${INSTALL_PREFIX}"
-  exec {lock_fd}>"${INSTALL_PREFIX}/.s3lvol-lifecycle.lock"
-  flock -x "${lock_fd}"
-
-  # A bare real directory is the layout from before this. Keep it under its own
-  # version, so the first upgrade of an old install can still roll back, and
-  # leave the bare name on it for the reason above.
-  if [[ -d "${INSTALL_PREFIX}/CubeS3lvol" && ! -L "${INSTALL_PREFIX}/CubeS3lvol" ]]; then
-    prev="$(s3lvol_component_version "${INSTALL_PREFIX}/CubeS3lvol")"
-    [[ -n "${prev}" ]] || prev="legacy-$(date +%Y%m%d-%H%M%S)"
-    prev_dir="CubeS3lvol-${prev}"
-    # Never let mv nest the live legacy tree inside a stale same-version
-    # directory. Keep both trees and publish the actual running one under a
-    # unique name, just as same-version staging does below.
-    if [[ -e "${INSTALL_PREFIX}/${prev_dir}" ]]; then
-      prev_dir="${prev_dir}.legacy-${nonce}"
-    fi
-    mv "${INSTALL_PREFIX}/CubeS3lvol" "${INSTALL_PREFIX}/${prev_dir}"
-    # The lifecycle lock is already held by this function. Tell the switch not
-    # to acquire the same flock again (which would deadlock the first migration
-    # from the legacy real-directory layout).
-    switch_cubes3lvol_bare_to "${prev_dir}" 1
-    log "CubeS3lvol: kept the pre-versioning install as ${prev_dir}"
-  fi
-
-  # Never replace a version directory in place. The currently running binary
-  # may come from it, including on a same-version reinstall. Build a unique
-  # hidden tree, validate it, then publish it with one same-filesystem rename.
-  S3LVOL_STAGED_DIR="${base}"
-  if [[ -e "${INSTALL_PREFIX}/${S3LVOL_STAGED_DIR}" ]]; then
-    S3LVOL_STAGED_DIR="${base}.install-${nonce}"
-  fi
-  mkdir -p "${stage}"
-  if ! cp -a "${src}/." "${stage}/" ||
-     [[ ! -f "${stage}/scripts/rcow_common.sh" ]] ||
-     [[ ! -f "${stage}/VERSION" ]]; then
-    rm -rf "${stage}"
-    exec {lock_fd}>&-
-    die "CubeS3lvol: staged package validation failed (need scripts/rcow_common.sh and VERSION)"
-  fi
-  if ! mv -T "${stage}" "${INSTALL_PREFIX}/${S3LVOL_STAGED_DIR}"; then
-    rm -rf "${stage}"
-    exec {lock_fd}>&-
-    die "CubeS3lvol: could not publish staged package"
-  fi
-  exec {lock_fd}>&-
-
-  log "CubeS3lvol: staged ${S3LVOL_STAGED_DIR}"
-}
-
-# Point the bare name at one of the version directories -- through a rename, so
-# it never points at nothing -- and keep the two newest for a rollback.
-switch_cubes3lvol_bare_to() {
-  local dir="$1" lock_held="${2:-0}" old="" nonce lock_fd="" candidate cleanup_failed=0
-  local -a versions=()
-
-  [[ -d "${INSTALL_PREFIX}/${dir}" ]] ||
-    die "CubeS3lvol: refusing to switch to missing target ${dir}"
-  nonce="$(date +%s%N)-$$-${RANDOM}"
-  if [[ "${lock_held}" != "1" ]]; then
-    exec {lock_fd}>"${INSTALL_PREFIX}/.s3lvol-lifecycle.lock"
-    flock -x "${lock_fd}"
-  fi
-  old="$(readlink "${INSTALL_PREFIX}/CubeS3lvol" 2>/dev/null || true)"
-
-  ln -s "${dir}" "${INSTALL_PREFIX}/.CubeS3lvol.new.${nonce}" ||
-    { [[ -z "${lock_fd}" ]] || exec {lock_fd}>&-; return 1; }
-  mv -Tf "${INSTALL_PREFIX}/.CubeS3lvol.new.${nonce}" \
-    "${INSTALL_PREFIX}/CubeS3lvol" ||
-    { rm -f "${INSTALL_PREFIX}/.CubeS3lvol.new.${nonce}";
-      [[ -z "${lock_fd}" ]] || exec {lock_fd}>&-; return 1; }
-
-  # Keep the build just replaced, which is the one a rollback needs, and drop
-  # anything older.
-  mapfile -t versions < <(find "${INSTALL_PREFIX}" -maxdepth 1 \
-    -name 'CubeS3lvol-*' -type d -printf '%T@ %p\n' 2>/dev/null |
-    sort -rn | awk 'NR>2 {sub(/^[^ ]+ /, ""); print}')
-  for candidate in "${versions[@]}"; do
-    [[ "$(basename "${candidate}")" == "${dir}" ]] && continue
-    [[ -n "${old}" && "$(basename "${candidate}")" == "$(basename "${old}")" ]] && continue
-    rm -rf "${candidate}" || cleanup_failed=1
-  done
-
-  if [[ "${cleanup_failed}" -ne 0 ]]; then
-    log "CubeS3lvol: cleanup failed; restoring the previous symlink"
-    if [[ -n "${old}" && -d "${INSTALL_PREFIX}/${old}" ]]; then
-      ln -s "${old}" "${INSTALL_PREFIX}/.CubeS3lvol.rollback.${nonce}" &&
-        mv -Tf "${INSTALL_PREFIX}/.CubeS3lvol.rollback.${nonce}" \
-          "${INSTALL_PREFIX}/CubeS3lvol"
-    fi
-    [[ -z "${lock_fd}" ]] || exec {lock_fd}>&-
-    return 1
-  fi
-  [[ -z "${lock_fd}" ]] || exec {lock_fd}>&-
-
-  log "CubeS3lvol: installed as ${dir}; the bare name points at it"
-}
-
 stop_existing_systemd_deployment() {
   # PartOf= should cascade the stop, but units stuck in `failed`/`activating`
   # (e.g. egress-net waiting for cube-dev) are not always cleaned up.
@@ -1733,12 +1732,6 @@ stop_existing_systemd_deployment() {
   # and guarantees the next `enable --now <target>` actually re-runs
   # ExecStart instead of returning a "no-op, already active" exit 0.
   #
-  # s3lvol is deliberately left running here. It is the one service whose stop
-  # takes the block devices away from a live sandbox, and that is not necessary
-  # for an upgrade: the target is killed and rebuilt in place instead. Doing so
-  # needs the new component on disk and the S3 endpoint an online flush writes
-  # to, so it happens earlier -- see cube-s3lvol-hot-upgrade.sh. The unit is
-  # deliberately not PartOf= these targets, so this stop does not reach it.
   CUBESTOR_WAS_ACTIVE=0
   CUBESTOR_WAS_ENABLED=0
   if systemctl is-active --quiet cube-sandbox-cubestor.service 2>/dev/null; then
@@ -1754,13 +1747,9 @@ stop_existing_systemd_deployment() {
     cube-sandbox-control.target \
     cube-sandbox-compute.target >/dev/null 2>&1 || true
   systemctl reset-failed 'cube-sandbox-*.service' >/dev/null 2>&1 || true
-  # Enumerated rather than globbed: the glob would match s3lvol too. Filter
-  # s3lvol in the loop body (not `grep -vx`, which exits 1 on empty input and
-  # silently aborts a first-time install under `set -euo pipefail`).
   systemctl list-units --plain --no-legend --all 'cube-sandbox-*.service' 2>/dev/null |
     awk '{print $1}' |
     while read -r unit; do
-      [[ "${unit}" == "cube-sandbox-s3lvol.service" ]] && continue
       systemctl stop "${unit}" >/dev/null 2>&1 || true
     done
 }
@@ -1818,7 +1807,7 @@ install_cubeshim_logrotate() {
     log "WARN: logrotate installer missing (${install_script}); skipping"
     return 0
   fi
-  ONE_CLICK_ENABLE_S3LVOL="${ONE_CLICK_ENABLE_S3LVOL}" bash "${install_script}" \
+  bash "${install_script}" \
     || log "WARN: host log rotation was not installed; continuing without it"
 }
 
@@ -1844,22 +1833,6 @@ start_systemd_target() {
     cube-sandbox-compute.target >/dev/null 2>&1 || true
 
   check_retired_executor_absent
-
-  # CubeS3lvol is NOT listed in the static Wants= of either target: its
-  # unit is always shipped, but enabling is gated on
-  # ONE_CLICK_ENABLE_S3LVOL. `systemctl enable` creates
-  # <target>.wants/cube-sandbox-s3lvol.service symlinks, which is exactly
-  # what makes `systemctl start <target>` pull the service up (and
-  # multi-user.target -> <target> chain makes it start on boot); the
-  # disable branch removes the symlinks on a downgrade so a reinstall
-  # with the switch off does not leave the service running.
-  if [[ "${ONE_CLICK_ENABLE_S3LVOL}" == "1" ]]; then
-    systemctl enable cube-sandbox-s3lvol.service >/dev/null 2>&1 \
-      || log "WARN: could not enable cube-sandbox-s3lvol.service"
-  else
-    systemctl disable cube-sandbox-s3lvol.service >/dev/null 2>&1 || true
-    systemctl reset-failed cube-sandbox-s3lvol.service >/dev/null 2>&1 || true
-  fi
 
   # JuiceFS is enabled explicitly by scripts/cube-jfs/mount.sh, not merely by
   # setting ONE_CLICK_ENABLE_JFS=1 during installation. Its unit enablement
@@ -2096,18 +2069,6 @@ case "${CUBE_EGRESS_ADMIN_PORT}" in
     ;;
 esac
 
-# CubeS3lvol (s3lvol) options. Defaults mirror rcow_common.sh so the data
-# plane behaves out of the box. ONE_CLICK_ENABLE_S3LVOL only records the
-# intent here; the systemd unit wiring is done by install-units.sh when the
-# switch is 1 (the unit itself is always shipped).
-ONE_CLICK_ENABLE_S3LVOL="${ONE_CLICK_ENABLE_S3LVOL:-0}"
-case "${ONE_CLICK_ENABLE_S3LVOL}" in
-  0|1) ;;
-  *) die "ONE_CLICK_ENABLE_S3LVOL must be 0 or 1 (got: '${ONE_CLICK_ENABLE_S3LVOL}')" ;;
-esac
-if [[ "${ONE_CLICK_ENABLE_S3LVOL}" == "1" ]]; then
-  log "WARN: CubeS3lvol (ONE_CLICK_ENABLE_S3LVOL=1, backend=s3) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to JuiceFS (ONE_CLICK_ENABLE_JFS=1, backend=jfs). S3 Volume plugins and S3 artifact storage are unaffected."
-fi
 # JuiceFS is configured after installation with the public init/mount scripts.
 # Persisting the switch and client settings here makes the same .env usable for
 # control and compute installations without enabling the mount prematurely.
@@ -2301,78 +2262,8 @@ fi
 if [[ ! "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}" =~ ^(0(\.[0-9]+)?|\.[0-9]+|1(\.0+)?)$ ]]; then
   die "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO must be a number in [0, 1] (got: '${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}')"
 fi
-RCOW_WAL_MB="${RCOW_WAL_MB:-32768}"
-RCOW_JOURNAL_MB="${RCOW_JOURNAL_MB:-1024}"
-# Chunk cache region on the WAL image. The image is created once, its total
-# size fixes the journal/WAL layout forever, so the default mirrors the README
-# contract: journal + WAL (32768 + 1024 MiB) plus a 479 GiB cache, 512 GiB
-# total. Tuning RCOW_CACHE_MB only matters before the first start.
-RCOW_CACHE_MB="${RCOW_CACHE_MB:-490496}"
-RCOW_CAPACITY_GB="${RCOW_CAPACITY_GB:-16384}"
-RCOW_CACHE_HOT_BUFS="${RCOW_CACHE_HOT_BUFS:-1024}"
-case "${RCOW_CACHE_HOT_BUFS}" in
-  ''|*[!0-9]*) die "RCOW_CACHE_HOT_BUFS must be an integer from 0 to 8192" ;;
-  *) (( RCOW_CACHE_HOT_BUFS <= 8192 )) ||
-       die "RCOW_CACHE_HOT_BUFS must be at most 8192" ;;
-esac
-RCOW_WRITEBACK_MB="${RCOW_WRITEBACK_MB:-4096}"
-S3LVOL_WRITEBACK_TOTAL_MB="${S3LVOL_WRITEBACK_TOTAL_MB:-8192}"
-case "${RCOW_WRITEBACK_MB}" in
-  ''|0|0*|?????*|*[!0-9]*) die "RCOW_WRITEBACK_MB must be a decimal integer from 64 to 4096" ;;
-  *) (( RCOW_WRITEBACK_MB >= 64 && RCOW_WRITEBACK_MB <= 4096 )) ||
-       die "RCOW_WRITEBACK_MB must be between 64 and 4096" ;;
-esac
-case "${S3LVOL_WRITEBACK_TOTAL_MB}" in
-  ''|0|0*|????????*|*[!0-9]*) die "S3LVOL_WRITEBACK_TOTAL_MB must be a decimal integer from 64 to 1048576" ;;
-  *) (( S3LVOL_WRITEBACK_TOTAL_MB >= RCOW_WRITEBACK_MB &&
-         S3LVOL_WRITEBACK_TOTAL_MB <= 1048576 )) ||
-       die "S3LVOL_WRITEBACK_TOTAL_MB must be between RCOW_WRITEBACK_MB and 1048576" ;;
-esac
-# Restart-archive retention for rcow_start.sh. Only an unset key gets the
-# default; an explicit empty value keeps every restart archive.
-RCOW_LOG_RESTART_RETAIN="${RCOW_LOG_RESTART_RETAIN-8}"
-case "${RCOW_LOG_RESTART_RETAIN}" in
-  '') ;;
-  0*|*[!0-9]*) die "RCOW_LOG_RESTART_RETAIN must be empty or a positive integer" ;;
-esac
-# Leave RCOW_TGT_CPUMASK unset unless the operator (or a previous
-# .one-click.env) set it. rcow_common.sh derives last-two at service start
-# from the service's own affinity; freezing the installer's mask would be
-# wrong under taskset/cgroup and would abort bundles that omit CubeS3lvol.
-RCOW_TGT_MEM_MB="${RCOW_TGT_MEM_MB:-16384}"
-RCOW_LISTEN_ADDR="${RCOW_LISTEN_ADDR:-127.0.0.1}"
-RCOW_LISTEN_PORT="${RCOW_LISTEN_PORT:-4420}"
-case "${RCOW_LISTEN_PORT}" in
-  *[!0-9]*|"")
-    die "invalid RCOW_LISTEN_PORT: ${RCOW_LISTEN_PORT}"
-    ;;
-esac
 check_cubestor_quota_preflight
 check_cubestor_preflight
-
-# The preflight below only needs a config file to exist. Replacing one that a
-# live target was started from, before the hot swap, makes the new process
-# attach with the new endpoint or bucket while rollback still has to start the
-# old binary against that same file. Keep the existing file through the swap
-# and write the new one only after the swap has succeeded. A first install has
-# nothing to keep, so it still has to be written now.
-S3LVOL_CFG="${RCOW_S3_CFG:-/data/cubelet/s3.cfg}"
-S3LVOL_CFG_DEFERRED=0
-if [[ "${ONE_CLICK_ENABLE_S3LVOL}" == "1" && -f "${S3LVOL_CFG}" ]]; then
-  S3LVOL_CFG_DEFERRED=1
-  log "CubeS3lvol: keeping ${S3LVOL_CFG} until the hot upgrade finishes"
-else
-  write_s3lvol_cfg
-fi
-
-# nvme-cli is not part of a minimal install; provide it before the
-# startup-deps validation below requires it.
-ensure_nvme_cli
-
-# CubeS3lvol runtime deps (nvme-cli, python3, truncate, remaining
-# s3lvol_tgt shared libraries; OpenSSL is static) are validated once
-# here, fail-fast, before the installer replaces the install tree.
-validate_cubelet_s3lvol_startup_deps "${PKG_ROOT}/CubeS3lvol/bin/s3lvol_tgt"
 
 patch_cubelet_config_template \
   "${PKG_ROOT}/Cubelet/config/config.toml" \
@@ -2390,66 +2281,21 @@ fi
 
 # Last check before anything is touched, and in particular before the services
 # are stopped: a prefix this refuses has to cost nothing, and a refusal after
-# the swap would leave the node with s3lvol upgraded and everything else
-# stopped.
+# the swap would leave the node half-upgraded and everything else stopped.
 assert_safe_install_prefix "${INSTALL_PREFIX}"
 
-# CubeS3lvol is staged and upgraded first, in place, before anything else is
-# stopped. Both halves of that need something the steps below would take away:
-# the new component has to be on disk before its version can be compared with
-# the running one's, and the running target has to still be there to be upgraded
-# -- along with the S3 endpoint an online flush writes to. Everything after this
-# leaves s3lvol alone and only touches the other components, so a live sandbox
-# is paused for the swap and not for the whole install.
-S3LVOL_UPGRADE_RC=0
-if [[ -d "${PKG_ROOT}/CubeS3lvol" ]]; then
-  # Captured before staging: the orchestrator switches the bare name itself, and
-  # once it has, there is nothing left to resolve the outgoing build through.
-  S3LVOL_OLD_DIR="$(readlink -f "${INSTALL_PREFIX}/CubeS3lvol" 2>/dev/null || true)"
-
-  # Staged regardless of the enable switch, so the component is where the next
-  # enabling install expects it; the upgrade only runs when the switch is on.
-  # The bare name stays on the outgoing build until the swap -- see the function.
-  install_cubes3lvol_versioned "${PKG_ROOT}/CubeS3lvol"
-  # Out of the package tree either way, so the whole-tree copy below cannot
-  # write through the bare name into the version directory it points at.
-  rm -rf "${PKG_ROOT}/CubeS3lvol"
-
-  if [[ "${ONE_CLICK_ENABLE_S3LVOL}" == "1" ]]; then
-    # Out of the package tree, so an upgrade never runs the copy it is replacing
-    # -- an install from before this has the old script, or none. The prefix has
-    # to travel with it for that reason: this copy's own directory is the
-    # package, not the install. Through bash, so a missing exec bit in either
-    # tree cannot decide whether the upgrade happens.
-    #
-    # This also switches the bare name, and only once the target it replaces is
-    # dead. A swap that is refused or fails therefore leaves the outgoing build
-    # installed, which is the build that is still running.
-    TOOLBOX_ROOT="${INSTALL_PREFIX}" \
-      bash "${PKG_ROOT}/scripts/systemd/cube-s3lvol-hot-upgrade.sh" \
-        "${S3LVOL_STAGED_DIR}" "${S3LVOL_OLD_DIR}" || S3LVOL_UPGRADE_RC=$?
-  else
-    # Nothing is going to start it, so the bare name is put in place here.
-    switch_cubes3lvol_bare_to "${S3LVOL_STAGED_DIR}"
-  fi
-
-  # The process that just came up (or the one a rollback brought back) read the
-  # file that was already on disk. Commit the install's S3 settings only after
-  # that has succeeded; a failure leaves the previous file so the old binary can
-  # attach. The running process does not re-read it. A changed endpoint or
-  # bucket takes effect at the next start of this service, not during the swap.
-  if [[ "${S3LVOL_CFG_DEFERRED}" == "1" ]]; then
-    if [[ "${S3LVOL_UPGRADE_RC}" -eq 0 ]]; then
-      log "CubeS3lvol: hot upgrade finished; writing ${S3LVOL_CFG}"
-      log "CubeS3lvol: a target started during the swap keeps the previous endpoint and bucket until its next start"
-      write_s3lvol_cfg
-    else
-      log "CubeS3lvol: hot upgrade failed; leaving ${S3LVOL_CFG} unchanged"
-    fi
-  fi
+# Validate the migration input before swapping binaries or stopping services.
+legacy_root=""
+if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
+  legacy_root="${INSTALL_PREFIX}"
 fi
+CUBE_SANDBOX_DNS_SERVERS="$(configure_sandbox_dns "${legacy_root}" "${PKG_ROOT}")"
+log "sandbox DNS servers: ${CUBE_SANDBOX_DNS_SERVERS:-none}"
+if [[ -n "${legacy_root}" && ${#ONE_CLICK_DNS_ARGS[@]} -gt 0 ]]; then
+  warn "Existing global policies are not updated. Verify TCP/UDP 53 grants for both old and new DNS servers and rebuild affected memory snapshot templates."
+fi
+CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT="$(one_click_initial_allow_out "${DEPLOY_ROLE}" "${legacy_root}" "${PKG_ROOT}")"
 
-log "stopping existing systemd deployment under ${INSTALL_PREFIX}"
 stop_existing_systemd_deployment
 stop_existing_legacy_deployment "${installed_role}"
 
@@ -2461,6 +2307,14 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
     cp -f "${ENV_DIFF_FILE}" "${UPGRADE_BACKUP_DIR}/env-diff.txt"
     log "env merge diff written to ${UPGRADE_BACKUP_DIR}/env-diff.txt"
   fi
+fi
+
+# Retire the removed CubeS3lvol unit/tree only now that the backup exists and
+# the node is about to be modified; a failed preflight must leave it untouched.
+if [[ "${S3LVOL_REMOVAL_CONFIRMED}" == "1" ]]; then
+  retire_cubes3lvol_service
+else
+  remove_obsolete_cubes3lvol_artifacts
 fi
 
 # Inventory component_versions before replacing toolbox.
@@ -2507,9 +2361,6 @@ if [[ "${DEPLOY_ROLE}" == "compute" ]]; then
     copy_dir_contents "${PKG_ROOT}/cube-agent" "${INSTALL_PREFIX}/cube-agent"
   fi
   copy_dir_contents "${PKG_ROOT}/cube-egress" "${INSTALL_PREFIX}/cube-egress"
-  # CubeS3lvol is not copied here. It was staged under a versioned directory
-  # with the bare name switched to it, earlier, because that has to happen while
-  # the target it replaces is still running.
   copy_dir_contents "${PKG_ROOT}/systemd" "${INSTALL_PREFIX}/systemd"
   copy_dir_contents "${PKG_ROOT}/scripts" "${INSTALL_PREFIX}/scripts"
   if [[ -d "${PKG_ROOT}/cubestor" ]]; then
@@ -2575,7 +2426,6 @@ mkdir -p \
   /data/log/CubeShim \
   /data/log/CubeVmm \
   /data/log/cubestor \
-  /data/log/rcow \
   /data/cube-shim/disks \
   /data/snapshot_pack/disks \
   /data/cube-shared \
@@ -2583,28 +2433,6 @@ mkdir -p \
   /data/shared
 if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" ]]; then
   mkdir -p "${CUBE_CUBESTOR_LOCAL_DIR}"
-fi
-
-# CubeS3lvol (s3lvol): per-machine WAL image. The package never ships it --
-# its size fixes the journal/WAL layout and it must not be copied between
-# hosts or recreated after the first activation (rcow_start.sh refuses to
-# self-create an empty image, so this is install-time only). Create only
-# when absent so an upgrade never clobbers existing WAL state, and only
-# when the feature is enabled: a default install (ONE_CLICK_ENABLE_S3LVOL=0)
-# must not leave a ~512 GiB sparse file behind on nodes that never run s3lvol
-# (including control nodes, which copy the full package).
-if [[ "${ONE_CLICK_ENABLE_S3LVOL}" == "1" &&
-      -f "${INSTALL_PREFIX}/CubeS3lvol/bin/s3lvol_tgt" ]]; then
-  wal_img=/data/cubelet/rcow/wal_bdev.img
-  wal_mb=$((RCOW_WAL_MB + RCOW_JOURNAL_MB + RCOW_CACHE_MB))
-  if [[ ! -f "${wal_img}" ]]; then
-    mkdir -p "$(dirname "${wal_img}")"
-    truncate -s "${wal_mb}M" "${wal_img}" \
-      || die "failed to create CubeS3lvol WAL image ${wal_img} (${wal_mb} MiB)"
-    log "created CubeS3lvol WAL image ${wal_img} (${wal_mb} MiB)"
-  else
-    log "CubeS3lvol WAL image ${wal_img} already exists; keeping it"
-  fi
 fi
 
 if [[ "${DEPLOY_ROLE}" != "compute" ]]; then
@@ -2632,7 +2460,21 @@ fi
 # mode is preserved across every later upsert rather than reverting to 0644.
 chmod 600 "${RUNTIME_ENV_FILE}"
 persist_s3_addressing_styles "${RUNTIME_ENV_FILE}" "${INSTALL_MODE}"
-
+# Drop keys of the removed CubeS3lvol backend from the runtime env so an old
+# install's merged environment does not keep advertising a backend that is gone.
+_remove_env_keys "${RUNTIME_ENV_FILE}" \
+  ONE_CLICK_ENABLE_S3LVOL CUBE_S3LVOL_BUCKET CUBE_S3LVOL_PATH_STYLE \
+  RCOW_WAL_MB RCOW_JOURNAL_MB RCOW_CACHE_MB RCOW_CAPACITY_GB \
+  RCOW_CACHE_HOT_BUFS RCOW_WRITEBACK_MB S3LVOL_WRITEBACK_TOTAL_MB \
+  RCOW_LOG_DIR RCOW_LOG RCOW_LOG_ARCHIVE_DIR RCOW_LOG_RESERVE_BYTES \
+  RCOW_LOG_RESTART_RETAIN RCOW_TGT_CPUMASK RCOW_TGT_MEM_MB \
+  RCOW_LISTEN_ADDR RCOW_LISTEN_PORT RCOW_HOT_FLUSH_MS \
+  RCOW_HOT_PREPARE_SUSPEND_MS RCOW_S3_CFG
+if [[ "${S3LVOL_REMOVAL_CONFIRMED}" == "1" ]]; then
+  # CubeMaster must start with confirmed historical s3 rows. The backend is
+  # gone, so no new such row can be created; the switch stays for this install.
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CONFIRM_S3LVOL_REMOVAL" "1"
+fi
 # Install version files so the installed system can report its version.
 if [[ -f "${SCRIPT_DIR}/VERSION.txt" ]]; then
   cp -f "${SCRIPT_DIR}/VERSION.txt" "${INSTALL_PREFIX}/VERSION.txt"
@@ -2703,6 +2545,7 @@ elif [[ -n "${ONE_CLICK_CONTROL_PLANE_IP:-}" ]]; then
 elif [[ -n "${ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR" "${ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR%%:*}:3010"
 fi
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_DNS_SERVERS" "${CUBE_SANDBOX_DNS_SERVERS}"
 if [[ -n "${CUBE_SANDBOX_NETWORK_CIDR:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_NETWORK_CIDR" "${CUBE_SANDBOX_NETWORK_CIDR}"
   if [[ -n "${CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK:-}" ]]; then
@@ -2773,10 +2616,6 @@ else
   remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_S3_S3FS_EXTRA_OPTS"
 fi
 
-# CubeS3lvol (s3lvol) runtime env: persist the resolved defaults (mirroring
-# rcow_common.sh) so the systemd unit picks them up via EnvironmentFile
-# without re-deriving them, and so `down.sh` / upgrade knows the intent.
-upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_ENABLE_S3LVOL" "${ONE_CLICK_ENABLE_S3LVOL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_ENABLE_JFS" "${ONE_CLICK_ENABLE_JFS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_META_URL" "${CUBE_JFS_META_URL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_META_PASSWORD" "${CUBE_JFS_META_PASSWORD}"
@@ -2840,8 +2679,12 @@ remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTOR_PATH"
 remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_OVERLAY_PLUGIN_PATH"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_BLOCK_SIZE" "${CUBE_CUBESTOR_BLOCK_SIZE}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_COMPRESS" "${CUBE_CUBESTOR_COMPRESS}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_S3LVOL_BUCKET" "${CUBE_S3LVOL_BUCKET}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO" "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"
+if [[ "${DEPLOY_ROLE}" == control ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED" "${CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED:-false}"
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT" "${CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT:-}"
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT" "${CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT}"
+fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_S3_BUCKET" "${CUBE_OPS_S3_BUCKET:-cube-ops}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_ARTIFACT_STORE_BACKEND" "${CUBE_ARTIFACT_STORE_BACKEND:-s3}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_STORE_BACKEND" "${CUBE_OPS_STORE_BACKEND:-s3}"
@@ -2850,44 +2693,33 @@ if [[ "${CUBE_OPS_STORE_BACKEND}" == "fs" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_STORE_FS_PUBLIC_URL" "${CUBE_OPS_STORE_FS_PUBLIC_URL}"
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_STORE_FS_SIGNING_KEY" "${CUBE_OPS_STORE_FS_SIGNING_KEY}"
 fi
-if [[ -n "${CUBE_S3LVOL_PATH_STYLE}" ]]; then
-  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_S3LVOL_PATH_STYLE" "${CUBE_S3LVOL_PATH_STYLE}"
-else
-  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_S3LVOL_PATH_STYLE"
-fi
-upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_WAL_MB" "${RCOW_WAL_MB}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_JOURNAL_MB" "${RCOW_JOURNAL_MB}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_CACHE_MB" "${RCOW_CACHE_MB}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_CAPACITY_GB" "${RCOW_CAPACITY_GB}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_CACHE_HOT_BUFS" "${RCOW_CACHE_HOT_BUFS}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_WRITEBACK_MB" "${RCOW_WRITEBACK_MB}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "S3LVOL_WRITEBACK_TOTAL_MB" "${S3LVOL_WRITEBACK_TOTAL_MB}"
-# The storage logrotate policy is rendered from this installer's environment,
-# while the storage service reads the runtime env. Persist the same values so
-# the two never disagree about which file is the active log.
-for rcow_log_key in RCOW_LOG_DIR RCOW_LOG RCOW_LOG_ARCHIVE_DIR \
-    RCOW_LOG_RESERVE_BYTES RCOW_LOG_RESTART_RETAIN; do
-  upsert_env_kv "${RUNTIME_ENV_FILE}" "${rcow_log_key}" "${!rcow_log_key:-}"
-done
-if [[ -n "${RCOW_TGT_CPUMASK:-}" ]]; then
-  upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_TGT_CPUMASK" "${RCOW_TGT_CPUMASK}"
-fi
-upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_TGT_MEM_MB" "${RCOW_TGT_MEM_MB}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_LISTEN_ADDR" "${RCOW_LISTEN_ADDR}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_LISTEN_PORT" "${RCOW_LISTEN_PORT}"
-# The two hot-upgrade knobs. Their defaults live in rcow_common.sh; written out
-# so an operator can tune them through the usual .env mechanism instead of
-# editing the packaged scripts.
-upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_HOT_FLUSH_MS" "${RCOW_HOT_FLUSH_MS:-0}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_HOT_PREPARE_SUSPEND_MS" "${RCOW_HOT_PREPARE_SUSPEND_MS:-60000}"
 
-# Observability runtime env (OTel Collector / Prometheus / Loki or Elasticsearch / Grafana).
+# Observability runtime env (OTel Collector / Prometheus / optional Loki or Elasticsearch / Grafana).
 ONE_CLICK_ENABLE_OBSERVABILITY="${ONE_CLICK_ENABLE_OBSERVABILITY:-0}"
 case "${ONE_CLICK_ENABLE_OBSERVABILITY}" in
   0|1) ;;
   *) die "ONE_CLICK_ENABLE_OBSERVABILITY must be 0 or 1 (got: '${ONE_CLICK_ENABLE_OBSERVABILITY}')" ;;
 esac
 upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_ENABLE_OBSERVABILITY" "${ONE_CLICK_ENABLE_OBSERVABILITY}"
+
+if [[ -z "${CUBE_LOGS_ENABLED:-}" ]]; then
+  if [[ -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" ||
+        -n "${CUBE_LOGS_ES_ENDPOINT:-}" ||
+        -n "${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}" ||
+        -f /etc/systemd/system/cube-sandbox-loki.service ||
+        -f /etc/systemd/system/cube-sandbox-elasticsearch.service ]] || \
+     grep -Eq 'otlp_http/logs|elasticsearch/logs' /etc/cube-sandbox/otelcol/otelcol.yaml /etc/cube-sandbox/otelcol.yaml 2>/dev/null; then
+    CUBE_LOGS_ENABLED=1
+    log "WARNING: CUBE_LOGS_ENABLED was unset on an existing log-enabled host; preserving CUBE_LOGS_ENABLED=1 (set CUBE_LOGS_ENABLED=0 to disable logs)"
+  else
+    CUBE_LOGS_ENABLED=0
+  fi
+fi
+case "${CUBE_LOGS_ENABLED}" in
+  0|1) ;;
+  *) die "CUBE_LOGS_ENABLED must be 0 or 1 (got: '${CUBE_LOGS_ENABLED}')" ;;
+esac
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_LOGS_ENABLED" "${CUBE_LOGS_ENABLED}"
 
 _logs_backend_explicit=0
 if [[ -n "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[CUBE_LOGS_BACKEND]+x}" ||
@@ -2938,7 +2770,7 @@ elif one_click_observability_intent_declared ONE_CLICK_OBSERVABILITY_ROLE; then
 fi
 for _obs_key in "${ONE_CLICK_OBSERVABILITY_INTENT_KEYS[@]}"; do
   case "${_obs_key}" in
-    CUBE_LOGS_BACKEND|ONE_CLICK_OBSERVABILITY_ROLE) continue ;;
+    CUBE_LOGS_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_OBSERVABILITY_ROLE) continue ;;
   esac
   if [[ -n "${!_obs_key:-}" ]]; then
     upsert_env_kv "${RUNTIME_ENV_FILE}" "${_obs_key}" "${!_obs_key}"
@@ -2954,8 +2786,6 @@ chmod +x "${INSTALL_PREFIX}/scripts/one-click/"*.sh
 chmod +x "${INSTALL_PREFIX}/scripts/systemd/"*.sh
 chmod +x "${INSTALL_PREFIX}/scripts/logrotate/"*.sh 2>/dev/null || true
 chmod +x "${INSTALL_PREFIX}/scripts/cube-egress/"*.sh 2>/dev/null || true
-chmod +x "${INSTALL_PREFIX}/CubeS3lvol/scripts/"*.sh 2>/dev/null || true
-chmod +x "${INSTALL_PREFIX}/CubeS3lvol/bin/s3lvol_tgt" 2>/dev/null || true
 if [[ -d "${INSTALL_PREFIX}/observability" ]]; then
   find "${INSTALL_PREFIX}/observability" -type f -name "*.sh" -exec chmod +x {} \; 2>/dev/null || true
 fi
@@ -3053,20 +2883,6 @@ print_path_hint
 # the remediation path (no-op for control role and for compute nodes with S3).
 warn_compute_s3_missing
 
-# And the s3lvol outcome last of all, because it is the one thing here that can
-# fail while everything else succeeded: the install is complete either way, but
-# if the target was rolled back it is running the previous build, and the caller
-# has to be able to tell. Exiting non-zero is the only channel for that -- the
-# unit, the layout and the sandbox are all healthy, so nothing else would say so.
-if [[ "${CUBESTOR_START_RC}" -ne 0 ]]; then
-  log "WARNING: Cubestor is not running. The node is installed; rerun:"
-  log "  sudo ${INSTALL_PREFIX}/scripts/cubestor/enable.sh"
-fi
-if [[ "${S3LVOL_UPGRADE_RC}" -ne 0 ]]; then
-  log "WARNING: the CubeS3lvol upgrade did not complete (rc=${S3LVOL_UPGRADE_RC})"
-  log "         the previous build is still running; everything else is installed"
-  exit "${S3LVOL_UPGRADE_RC}"
-fi
 if [[ "${CUBESTOR_START_RC}" -ne 0 ]]; then
   exit 1
 fi

@@ -105,7 +105,7 @@ func TestMatchesSnapshotRecordListOptionsNameMatchesNameOrID(t *testing.T) {
 		}
 	}
 	// name AND backend must both hold.
-	if matchesSnapshotRecordListOptions(ready, ListSnapshotsOptions{Name: "prod", Backend: "s3"}) {
+	if matchesSnapshotRecordListOptions(ready, ListSnapshotsOptions{Name: "prod", Backend: "jfs"}) {
 		t.Fatal("name match must not bypass a non-matching backend")
 	}
 	// A name hit must not resurrect a tombstoned snapshot without status.

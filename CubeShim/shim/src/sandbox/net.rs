@@ -180,3 +180,137 @@ pub struct NetQos {
     pub ops_one_time_burst: u64,
     pub ops_refill_time: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoc::types::IPFamily;
+
+    fn iface(family: u32) -> Interface {
+        Interface {
+            name: Some("tap0".into()),
+            guest_name: "cube0".into(),
+            mac: "02:42:ac:11:00:02".into(),
+            mtu: 1500,
+            ip: "10.0.0.2".into(),
+            family,
+            mask: 24,
+            ips: vec![],
+            qos: None,
+        }
+    }
+
+    fn net(interfaces: Vec<Interface>) -> Net {
+        Net {
+            interfaces,
+            routes: vec![],
+            arps: vec![],
+        }
+    }
+
+    #[test]
+    fn legacy_single_ip_maps_to_v4_interface() {
+        let pb = net(vec![iface(0)]).get_pb_interfaces();
+        assert_eq!(pb.len(), 1);
+        let n = &pb[0];
+        assert_eq!(n.name, "cube0");
+        assert_eq!(n.mtu, 1500);
+        assert_eq!(n.hwAddr, "02:42:ac:11:00:02");
+        let ips = n.IPAddresses.as_ref();
+        assert_eq!(ips.len(), 1);
+        assert_eq!(ips[0].family, IPFamily::v4);
+        assert_eq!(ips[0].address, "10.0.0.2");
+        assert_eq!(ips[0].mask, "24");
+    }
+
+    #[test]
+    fn legacy_family_other_than_v4_maps_to_v6() {
+        let ips = net(vec![iface(1)]).get_pb_interfaces()[0]
+            .IPAddresses
+            .as_ref()
+            .to_vec();
+        assert_eq!(ips.len(), 1);
+        assert_eq!(ips[0].family, IPFamily::v6);
+    }
+
+    #[test]
+    fn ips_list_takes_precedence_over_legacy_fields() {
+        let mut i = iface(0);
+        i.ips = vec![
+            MVMIp {
+                ip: "192.168.1.2".into(),
+                family: 0,
+                mask: 16,
+            },
+            MVMIp {
+                ip: "fd00::2".into(),
+                family: 1,
+                mask: 64,
+            },
+        ];
+        let ips = net(vec![i]).get_pb_interfaces()[0]
+            .IPAddresses
+            .as_ref()
+            .to_vec();
+        assert_eq!(ips.len(), 2);
+        assert_eq!(ips[0].family, IPFamily::v4);
+        assert_eq!(ips[0].address, "192.168.1.2");
+        assert_eq!(ips[0].mask, "16");
+        assert_eq!(ips[1].family, IPFamily::v6);
+        assert_eq!(ips[1].address, "fd00::2");
+        assert_eq!(ips[1].mask, "64");
+    }
+
+    fn route(family: u32) -> Route {
+        Route {
+            family,
+            dest: "10.0.2.0/24".into(),
+            gateway: "10.0.2.1".into(),
+            source: "10.0.0.2".into(),
+            device: "tap-0".into(),
+            scope: 253,
+            onlink: true,
+        }
+    }
+
+    #[test]
+    fn routes_pass_through_fields_and_map_family() {
+        let mut n = net(vec![]);
+        n.routes = vec![route(0), route(1)];
+        let rts = n.get_pb_routes();
+        assert_eq!(rts.len(), 2);
+        assert_eq!(rts[0].family, IPFamily::v4);
+        assert_eq!(rts[1].family, IPFamily::v6);
+        assert_eq!(rts[0].dest, "10.0.2.0/24");
+        assert_eq!(rts[0].gateway, "10.0.2.1");
+        assert_eq!(rts[0].source, "10.0.0.2");
+        assert_eq!(rts[0].device, "tap-0");
+        assert_eq!(rts[0].scope, 253);
+        assert!(rts[0].onlink);
+    }
+
+    fn arp() -> Arp {
+        Arp {
+            dest_ip: "10.0.2.1".into(),
+            device: "tap-0".into(),
+            ll_addr: "02:42:ac:11:00:01".into(),
+            state: 2,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn arps_pass_through_fields() {
+        let mut n = net(vec![]);
+        n.arps = vec![arp()];
+        let arps = n.get_pb_arps();
+        assert_eq!(arps.len(), 1);
+        let a = &arps[0];
+        assert_eq!(a.device, "tap-0");
+        assert_eq!(a.lladdr, "02:42:ac:11:00:01");
+        assert_eq!(a.state, 2);
+        assert_eq!(a.flags, 0);
+        let ip = a.toIPAddress.as_ref().map(|x| &x.address);
+        assert_eq!(ip, Some(&"10.0.2.1".to_string()));
+    }
+}

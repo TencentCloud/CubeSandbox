@@ -41,6 +41,10 @@ type NodeStore interface {
 	// UpdateQuota persists the effective quota reported by a cubelet
 	// heartbeat, mirroring it into capacity_json/allocatable_json too.
 	UpdateQuota(ctx context.Context, nodeID string, q model.QuotaReport) error
+	// Cluster global egress policy CRUD (singleton row scope="cluster").
+	GetClusterGlobalEgressPolicy(ctx context.Context) (*ClusterGlobalEgressPolicy, error)
+	CreateClusterGlobalEgressPolicyIfAbsent(ctx context.Context, policy *ClusterGlobalEgressPolicy) error
+	UpdateClusterGlobalEgressPolicyIfRevision(ctx context.Context, policy *ClusterGlobalEgressPolicy, expectedRevision int64) (bool, error)
 	// GetQuotaSpec returns the desired quota row; ErrNotFound when unset.
 	GetQuotaSpec(ctx context.Context, nodeID string) (*NodeQuotaSpec, error)
 	// UpsertQuotaSpec inserts a new quota row or replaces an existing one.
@@ -213,6 +217,42 @@ func (s *gormNodeStore) UpdateQuota(ctx context.Context, nodeID string, q model.
 	return res.Error
 }
 
+func (s *gormNodeStore) GetClusterGlobalEgressPolicy(ctx context.Context) (*ClusterGlobalEgressPolicy, error) {
+	var row ClusterGlobalEgressPolicy
+	if err := s.db.WithContext(ctx).Where("scope = ?", ClusterGlobalEgressPolicyScope).First(&row).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &row, nil
+}
+
+func (s *gormNodeStore) CreateClusterGlobalEgressPolicyIfAbsent(ctx context.Context, policy *ClusterGlobalEgressPolicy) error {
+	policy.Scope = ClusterGlobalEgressPolicyScope
+	res := s.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "scope"}},
+		DoNothing: true,
+	}).Create(policy)
+	return res.Error
+}
+
+func (s *gormNodeStore) UpdateClusterGlobalEgressPolicyIfRevision(ctx context.Context, policy *ClusterGlobalEgressPolicy, expectedRevision int64) (bool, error) {
+	updatedAt := policy.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	res := s.db.WithContext(ctx).Model(&ClusterGlobalEgressPolicy{}).
+		Where("scope = ? AND revision = ?", ClusterGlobalEgressPolicyScope, expectedRevision).
+		Updates(map[string]any{
+			"spec_json":  policy.SpecJSON,
+			"revision":   gorm.Expr("revision + 1"),
+			"updated_by": policy.UpdatedBy,
+			"updated_at": updatedAt,
+		})
+	return res.RowsAffected > 0, res.Error
+}
+
 func (s *gormNodeStore) GetQuotaSpec(ctx context.Context, nodeID string) (*NodeQuotaSpec, error) {
 	var spec NodeQuotaSpec
 	if err := s.db.WithContext(ctx).Where("node_id = ?", nodeID).First(&spec).Error; err != nil {
@@ -320,6 +360,14 @@ func (s *gormNodeStore) WriteComponentVersions(ctx context.Context, nodeID strin
 		keep = append(keep, v.Component)
 	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var reg NodeRegistration
+		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
+			Select("node_id").Where("node_id = ?", nodeID).Take(&reg).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
 		if len(rows) > 0 {
 			if err := tx.Clauses(clause.OnConflict{
 				Columns: []clause.Column{{Name: "node_id"}, {Name: "component"}},
@@ -490,6 +538,12 @@ func (s *gormNodeStore) DeleteNode(ctx context.Context, nodeID string) error {
 		// row keeps the deleted node in cluster-quota fan-out (inflating
 		// push_failed) and is silently inherited on node-id reuse.
 		if err := tx.Unscoped().Where("node_id = ?", nodeID).Delete(&NodeQuotaSpec{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("DELETE FROM t_component_node_install WHERE node_id = ?", nodeID).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("UPDATE t_component_preinstall_job SET status = 'cancelled', error = 'node deleted', updated_at = ? WHERE node_id = ? AND status IN ('pending', 'running')", time.Now(), nodeID).Error; err != nil {
 			return err
 		}
 		return tx.Unscoped().Where("node_id = ?", nodeID).Delete(&NodeRegistration{}).Error

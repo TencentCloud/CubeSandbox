@@ -218,7 +218,7 @@ func NodeMachineType(nodeID, nodeIP string) string {
 
 // ResolveSourceMachineType returns the machine-type label for a restore source.
 // A non-empty live label wins so operator rebinds take effect immediately;
-// otherwise the value frozen at pause is used.
+// otherwise the value frozen at capture is used.
 func ResolveSourceMachineType(nodeID, nodeIP, frozen string) string {
 	if live := NodeMachineType(nodeID, nodeIP); live != "" {
 		return live

@@ -110,8 +110,8 @@ external_s3 normalized --set controlPlane.artifactStore.s3Backed=true \
 render disabled --set controlPlane.artifactStore.s3Backed=false \
   --set-string controlPlane.artifactStore.s3AddressingStyle=virtual
 
-external_s3 volume-default --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false
-external_s3 volume-virtual --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false \
+external_s3 volume-default
+external_s3 volume-virtual \
   --set controlPlane.artifactStore.s3Backed=true \
   --set-string controlPlane.artifactStore.s3AddressingStyle=virtual \
   --set-string cubeOps.s3.addressingStyle=virtual
@@ -184,12 +184,12 @@ for label, key in (("master", "CUBE_S3_ADDRESSING_STYLE"), ("templatecenter", "C
     want("style-from-secret", label, key, ["virtual"])
 print("ok: manual credentials retain chart style; service env follows global env")
 
-for label in ("volume-s3", "cube-s3lvol"):
+for label in ("volume-s3",):
     before = component("volume-default", label, "Secret").split("stringData:", 1)[1]
     after = component("volume-virtual", label, "Secret").split("stringData:", 1)[1]
     if before != after:
         raise SystemExit(f"Go addressing settings unexpectedly changed {label} config")
-print("ok: volume-s3 and CubeS3lvol configs are unchanged")
+print("ok: volume-s3 config is unchanged")
 PY
 
 expect_fail 'global.env CUBE_S3_ADDRESSING_STYLE' --set controlPlane.artifactStore.s3Backed=true \

@@ -15,6 +15,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
@@ -98,44 +100,37 @@ func TestBeginCompletePersistsBackendAndRemoteStatus(t *testing.T) {
 	setupPauseDeleteTest(t)
 	ctx := context.Background()
 
-	snapID, err := Begin(ctx, "sb-s3", "node-1", "10.0.0.9", "cubebox", "s3")
+	snapID, err := Begin(ctx, "sb-jfs", "node-1", "10.0.0.9", "cubebox", "jfs")
 	require.NoError(t, err)
 	require.NotEmpty(t, snapID)
 
-	creating, err := GetBySandbox(ctx, "sb-s3")
+	creating, err := GetBySandbox(ctx, "sb-jfs")
 	require.NoError(t, err)
 	require.Equal(t, statusCreating, creating.Status)
-	require.Equal(t, constants.SnapshotBackendS3, creating.Backend)
+	require.Equal(t, constants.SnapshotBackendJFS, creating.Backend)
 	require.Equal(t, constants.RemoteStatusPending, creating.RemoteStatus)
 	require.Equal(t, "10.0.0.9", creating.NodeIP)
 
-	require.NoError(t, Complete(ctx, "sb-s3", snapID, "node-1", "10.0.0.9", "cubebox", []string{"vol-a", "vol-a"}, `{"rootfs":"export-a"}`))
+	require.NoError(t, Complete(ctx, "sb-jfs", snapID, "node-1", "10.0.0.9", "cubebox", []string{"vol-a", "vol-a"}))
 	ready, err := GetBySnapshotID(ctx, snapID)
 	require.NoError(t, err)
 	require.Equal(t, statusReady, ready.Status)
 	require.Equal(t, []string{"vol-a"}, ready.PluginVolumeIDs)
-	require.Equal(t, constants.SnapshotBackendS3, ready.Backend)
-	require.Equal(t, `{"rootfs":"export-a"}`, ready.ExportUUIDs)
+	require.Equal(t, constants.SnapshotBackendJFS, ready.Backend)
+	require.Empty(t, ready.ExportUUIDs)
 	require.Equal(t, constants.RemoteStatusInProgress, ready.RemoteStatus)
 
-	snapID2, err := Begin(ctx, "sb-s3-noexport", "node-1", "10.0.0.9", "cubebox", "s3")
+	cubestorID, err := Begin(ctx, "sb-cubestor", "node-1", "10.0.0.9", "cubebox", "cubestor")
 	require.NoError(t, err)
-	require.NoError(t, Complete(ctx, "sb-s3-noexport", snapID2, "node-1", "10.0.0.9", "cubebox", nil, ""))
-	ready2, err := GetBySnapshotID(ctx, snapID2)
+	require.NoError(t, Complete(ctx, "sb-cubestor", cubestorID, "node-1", "10.0.0.9", "cubebox", nil))
+	cubestorReady, err := GetBySnapshotID(ctx, cubestorID)
 	require.NoError(t, err)
-	require.Equal(t, statusReady, ready2.Status)
-	require.Equal(t, constants.RemoteStatusFailed, ready2.RemoteStatus)
-	require.Empty(t, ready2.ExportUUIDs)
-
-	jfsID, err := Begin(ctx, "sb-jfs", "node-1", "10.0.0.9", "cubebox", "jfs")
-	require.NoError(t, err)
-	require.NoError(t, Complete(ctx, "sb-jfs", jfsID, "node-1", "10.0.0.9", "cubebox", nil, ""))
-	jfsReady, err := GetBySnapshotID(ctx, jfsID)
-	require.NoError(t, err)
-	require.Equal(t, constants.RemoteStatusInProgress, jfsReady.RemoteStatus)
-	require.Empty(t, jfsReady.ExportUUIDs)
+	require.Equal(t, constants.RemoteStatusInProgress, cubestorReady.RemoteStatus)
+	require.Empty(t, cubestorReady.ExportUUIDs)
 
 	_, err = Begin(ctx, "sb-bad", "node-1", "10.0.0.9", "cubebox", "nfs")
+	require.Error(t, err)
+	_, err = Begin(ctx, "sb-s3", "node-1", "10.0.0.9", "cubebox", "s3")
 	require.Error(t, err)
 }
 
@@ -404,6 +399,49 @@ func TestCheckDestroyRet(t *testing.T) {
 	require.Error(t, checkDestroyRet(&cubebox.DestroyCubeSandboxResponse{
 		Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Unknown, RetMsg: "disk full"},
 	}, "sb", "destroy"))
+}
+
+func TestCheckDestroyRetPreservesRetryableLifecycleErrors(t *testing.T) {
+	for _, code := range []cubeleterrorcode.ErrorCode{
+		cubeleterrorcode.ErrorCode_ResumeRollbackPending,
+		cubeleterrorcode.ErrorCode_TaskStateInvalid,
+	} {
+		t.Run(code.String(), func(t *testing.T) {
+			message := "sandbox lifecycle operation is in progress; retry DELETE after 2 seconds"
+			err := checkDestroyRet(&cubebox.DestroyCubeSandboxResponse{
+				Ret: &cubeleterrorcode.Ret{RetCode: code, RetMsg: message},
+			}, "sb", "delete paused tombstone")
+			status, ok := ret.FromError(err)
+			require.True(t, ok)
+			require.Equal(t, errorcode.MasterCode(code), status.Code())
+			require.Equal(t, message, status.Message())
+		})
+	}
+}
+
+func TestTryDeletePausedKeepsBindingDuringResumeRollback(t *testing.T) {
+	for _, status := range []string{statusReady, statusFailed} {
+		t.Run(status, func(t *testing.T) {
+			db := setupPauseDeleteTest(t)
+			seedPauseBinding(t, db, "sb-rollback", "snap-rollback", status, "10.0.0.8")
+			_, cleans := mockCubeletOK(t)
+			destroyOnCubelet = func(context.Context, string, *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
+				return &cubebox.DestroyCubeSandboxResponse{Ret: &cubeleterrorcode.Ret{
+					RetCode: cubeleterrorcode.ErrorCode_ResumeRollbackPending,
+					RetMsg:  "resume rollback pending",
+				}}, nil
+			}
+			handled, err := TryDeletePaused(context.Background(), "req", "sb-rollback", "10.0.0.8")
+			require.True(t, handled)
+			statusErr, ok := ret.FromError(err)
+			require.True(t, ok)
+			require.Equal(t, errorcode.MasterCode(cubeleterrorcode.ErrorCode_ResumeRollbackPending), statusErr.Code())
+			require.Empty(t, *cleans, "pending rollback must preserve the pause package")
+			rec, err := GetBySandbox(context.Background(), "sb-rollback")
+			require.NoError(t, err)
+			require.Equal(t, status, rec.Status)
+		})
+	}
 }
 
 func TestTryDeletePausedWithRecordNilAndEmptySnapshot(t *testing.T) {

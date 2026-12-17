@@ -11,8 +11,8 @@ func TestBackendNames(t *testing.T) {
 	if NameXfsCow != "xfscow" {
 		t.Fatalf("NameXfsCow=%q", NameXfsCow)
 	}
-	if NameS3 != "s3" {
-		t.Fatalf("NameS3=%q", NameS3)
+	if NameCubestor != "cubestor" {
+		t.Fatalf("NameCubestor=%q", NameCubestor)
 	}
 	if KindVolume != "volume" || KindSnapshot != "snapshot" {
 		t.Fatalf("kinds volume=%q snapshot=%q", KindVolume, KindSnapshot)

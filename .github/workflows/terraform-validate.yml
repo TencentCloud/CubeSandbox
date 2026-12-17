@@ -113,6 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -n \
+            deploy/one-click/observability/common.sh \
             deploy/one-click/observability/install.sh \
             deploy/one-click/observability/otelcol/install.sh \
             deploy/one-click/observability/prometheus/install.sh \

@@ -53,6 +53,8 @@ func TestGenVirtiofsConfig(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.NotNil(t, virtiofsConfig)
+	assert.Nil(t, virtiofsConfig.VirtioBackendFsConfig.Xattr)
+	assert.Nil(t, virtiofsConfig.VirtioBackendFsConfig.KillprivV2)
 	assert.Equal(t, []string{
 		"/data/cubelet/mount1",
 		"/data/cubelet/mount2",

@@ -72,7 +72,7 @@ validate_runtime_commands() {
 patch_common_yaml_list() {
   local key="$1"
   local raw_values="$2"
-  [[ "${key}" == "operator_allow_out" || -n "${raw_values//[[:space:],;]/}" ]] || return 0
+  [[ -n "${raw_values//[[:space:],;]/}" ]] || return 0
 
   local tmp_file
   tmp_file="$(mktemp)"
@@ -87,8 +87,7 @@ patch_common_yaml_list() {
       }
     }
     function emit(indent,    i, item) {
-      if (key == "operator_allow_out" && value_count == 0) print indent key ": []"
-      else print indent key ":"
+      print indent key ":"
       for (i = 1; i <= value_count; i++) {
         item = values[i]
         gsub(/"/, "\\\"", item)
@@ -146,9 +145,13 @@ configure_sandbox_dns() {
           if (n++) printf ","
           printf "%s", ip
         }
-      ' /etc/resolv.conf
+      ' /etc/resolv.conf || true
     )"
-    log "sandbox DNS follow-node nameservers: ${CUBE_SANDBOX_DNS_SERVERS:-<empty>}"
+    if [[ -z "${CUBE_SANDBOX_DNS_SERVERS}" ]]; then
+      log "WARNING: no usable node DNS found; verify guest DNS and add DNS allow_out entries manually"
+    else
+      log "sandbox DNS follow-node nameservers: ${CUBE_SANDBOX_DNS_SERVERS}"
+    fi
     if [[ -z "${CUBE_SANDBOX_DNS_SEARCHES:-}" ]]; then
       CUBE_SANDBOX_DNS_SEARCHES="$(
         awk '
@@ -161,7 +164,7 @@ configure_sandbox_dns() {
               printf "%s", $i
             }
           }
-        ' /etc/resolv.conf
+        ' /etc/resolv.conf || true
       )"
       log "sandbox DNS follow-node searches: ${CUBE_SANDBOX_DNS_SEARCHES:-<empty>}"
     fi
@@ -177,12 +180,11 @@ configure_sandbox_dns() {
               printf "%s", $i
             }
           }
-        ' /etc/resolv.conf
+        ' /etc/resolv.conf || true
       )"
       log "sandbox DNS follow-node options: ${CUBE_SANDBOX_DNS_OPTIONS:-<empty>}"
     fi
   fi
-  patch_common_yaml_list operator_allow_out "${CUBE_SANDBOX_OPERATOR_ALLOW_OUT:-}"
   patch_common_yaml_list default_dns_servers "${CUBE_SANDBOX_DNS_SERVERS:-}"
   patch_common_yaml_list default_dns_searches "${CUBE_SANDBOX_DNS_SEARCHES:-}"
   patch_common_yaml_list default_dns_options "${CUBE_SANDBOX_DNS_OPTIONS:-}"

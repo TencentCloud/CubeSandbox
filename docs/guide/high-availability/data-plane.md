@@ -330,7 +330,6 @@ cubeopscli node unisolate <failed-node-id>
 
 8. **Cubestor `EDQUOT` or high-density `EMFILE` errors**
    - `EDQUOT` with free disk remaining means the `localQuota` XFS project quota was hit — raise `localQuota` or run `cubestorcli reclaim --level 2`.
-   - If the legacy `cubeS3lvol` sidecar is also enabled, change `cubeCubestor.frontend.port` away from `4420` to avoid port conflicts.
 
 ---
 

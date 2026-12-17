@@ -70,6 +70,7 @@ func TestRun_Fresh(t *testing.T) {
 	assertHeadSchema(t, db)
 	assertSandboxSpecSupplementaryRoundTrip(ctx, t, db)
 	assertLegacyPauseSnapshotInsert(ctx, t, db)
+	assertLegacySnapshotInsert(ctx, t, db)
 }
 
 // assertLegacyPauseSnapshotInsert simulates an old CubeMaster replica during a
@@ -87,6 +88,27 @@ func assertLegacyPauseSnapshotInsert(ctx context.Context, t *testing.T, db *sql.
 		`SELECT origin_machine_type FROM t_cube_pause_snapshot WHERE snapshot_id = 'snap-legacy-pause-writer'`,
 	).Scan(&mt); err != nil {
 		t.Fatalf("select legacy pause snapshot: %v", err)
+	}
+	if mt != "" {
+		t.Fatalf("origin_machine_type = %q, want empty", mt)
+	}
+}
+
+// assertLegacySnapshotInsert simulates an old CubeMaster replica during a
+// rolling upgrade: INSERT omits origin_machine_type and must still succeed and
+// read back as an empty non-NULL string.
+func assertLegacySnapshotInsert(ctx context.Context, t *testing.T, db *sql.DB) {
+	t.Helper()
+	if _, err := db.ExecContext(ctx, `INSERT INTO t_cube_snapshot
+		(snapshot_id, request_json, cleanup_artifact_ids_json)
+		VALUES ('snap-legacy-snapshot-writer', '{}', '')`); err != nil {
+		t.Fatalf("legacy snapshot insert: %v", err)
+	}
+	var mt string
+	if err := db.QueryRowContext(ctx,
+		`SELECT origin_machine_type FROM t_cube_snapshot WHERE snapshot_id = 'snap-legacy-snapshot-writer'`,
+	).Scan(&mt); err != nil {
+		t.Fatalf("select legacy snapshot: %v", err)
 	}
 	if mt != "" {
 		t.Fatalf("origin_machine_type = %q, want empty", mt)
@@ -443,7 +465,7 @@ func assertHeadSchema(t *testing.T, db *sql.DB) {
 			columns: []string{
 				"snapshot_id", "origin_sandbox_id", "origin_node_id",
 				"backend", "remote_status", "request_json", "export_uuids",
-				"rootfs_capture",
+				"rootfs_capture", "origin_machine_type",
 			},
 			absent: []string{"retain"},
 			indexes: []string{
@@ -463,6 +485,11 @@ func assertHeadSchema(t *testing.T, db *sql.DB) {
 				"uniq_pause_snapshot_id",
 				"uniq_pause_sandbox_id",
 			},
+		},
+		{
+			table:   "t_cube_cluster_global_egress_policy",
+			columns: []string{"scope", "revision", "spec_json", "updated_by"},
+			indexes: []string{"uniq_global_egress_scope"},
 		},
 		{
 			table:   "t_cube_snapshot_runtime_ref",

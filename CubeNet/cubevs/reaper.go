@@ -193,7 +193,8 @@ type natSession struct {
 	L7Scheme      uint8
 	PolicyVersion uint32
 	Gen           uint32
-	Reserved      [24]uint8
+	GlobalAllowed uint8
+	Reserved      [23]uint8
 }
 
 // timeout returns the timeout for the session in nanoseconds.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
@@ -53,6 +54,44 @@ func TestSnapshotCompletionAtomic(t *testing.T) {
 	require.Equal(t, JobStatusReady, job.Status)
 	require.NoError(t, db.Model(&models.TemplateReplica{}).Count(&count).Error)
 	require.EqualValues(t, 1, count)
+}
+
+func TestCreateSnapshotRollbackJobRetriesDeadlock(t *testing.T) {
+	db := newMigrateSharedStoreTestDB(t)
+	require.NoError(t, db.AutoMigrate(&models.SnapshotRecord{}, &models.TemplateImageJob{}))
+	require.NoError(t, db.Create(&models.SnapshotRecord{
+		SnapshotID: "snap-deadlock-retry",
+		Status:     StatusReady,
+	}).Error)
+
+	const callbackName = "test_rollback_job_deadlock_once"
+	injections := 0
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Table == constants.TemplateImageJobTableName && injections == 0 {
+			injections++
+			tx.AddError(&mysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock"})
+		}
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, db.Callback().Create().Remove(callbackName))
+	})
+
+	record := &models.TemplateImageJob{
+		JobID:      "job-deadlock-retry",
+		TemplateID: "snap-deadlock-retry",
+		RequestID:  "req-deadlock-retry",
+		SandboxID:  "sb-deadlock-retry",
+		ResourceID: "snap-deadlock-retry",
+		Operation:  JobOperationSnapshotRollback,
+		Status:     JobStatusPending,
+	}
+	require.NoError(t, createSnapshotRollbackJob(context.Background(), record.TemplateID, record))
+	require.Equal(t, 1, injections)
+
+	var jobs int64
+	require.NoError(t, db.Model(&models.TemplateImageJob{}).
+		Where("job_id = ?", record.JobID).Count(&jobs).Error)
+	require.EqualValues(t, 1, jobs)
 }
 
 func testSnapshotArtifactConcurrentReaders(t *testing.T, db *gorm.DB) {
