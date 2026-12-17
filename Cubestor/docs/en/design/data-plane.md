@@ -129,7 +129,11 @@ The policy affects local data writes (`>= data_begin`); `MAP_SHARED` metadata an
 
   Linux rounds the byte range to host pages. `EINVAL` drops just that hint. `ENOSYS` or `EOPNOTSUPP` disables hints for that image until it is reopened. Flush/FUA and close still use `fdatasync`; a successful sync clears queued hints only if no new write was recorded in the meantime.
 
-- **`writearound`**: Writable opens attach a second `O_WRONLY | O_DIRECT` descriptor (`local_write_fd`, verified against the flocked `local_fd`'s `(st_dev, st_ino)` and requiring 4 KiB-aligned `block_size >= 4096`) for all local data-region writes, including copy-up and in-place zero-fills. The `ublk` worker reuses a 4 KiB-aligned `AlignedBuf` so hot-path writes are zero-copy, while unaligned callers bounce through a thread-local 4 KiB-aligned buffer. To prevent stale page-cache reads when an `O_DIRECT` write overlaps a buffered `pread`, `local_fd` must disable cross-page kernel readahead with `POSIX_FADV_RANDOM`. If `fadvise_random` fails, the writable open fails. `pread` takes shared `RwLock` page-stripe read locks before `inner` (dropping them before `cache_shared_pages`). Read-only opens skip `local_write_fd` and stay purely buffered.
+- **`writearound`**: Writable opens attach a second `O_WRONLY | O_DIRECT` descriptor (`local_write_fd`, verified against the flocked `local_fd`'s `(st_dev, st_ino)` and requiring 4 KiB-aligned `block_size >= 4096`) for all local data-region writes, including copy-up and in-place zero-fills. To prevent stale page-cache reads, `local_fd` must disable readahead with `POSIX_FADV_RANDOM`. If `fadvise_random` fails, the writable open fails.
+
+  NBD, NVMe/TCP and ublk use 4 KiB-aligned write buffers. Aligned data can go straight to `pwrite` without a backend bounce copy. Unaligned slices still use a thread-local buffer in chunks of up to 512 KiB. NBD workers release scratch buffers larger than 4 MiB after a batch. Each NVMe worker caches at most one completed write buffer (up to 128 KiB). For R2T transfers it takes a buffer when the first data segment arrives, not when the command is queued. Partially received and rate-limited writes retain their own payloads.
+
+  On a writable image, even a read-only session must take shared page-stripe locks before `inner` to synchronize with direct writes. It releases them before `cache_shared_pages`. An image opened read-only has no direct writer and skips these locks. Attempts to open it for writing fail with `EROFS` until the image is closed.
 
 ## Flush and crash semantics
 

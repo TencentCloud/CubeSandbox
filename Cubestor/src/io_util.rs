@@ -50,17 +50,25 @@ unsafe impl Sync for AlignedBuf {}
 impl AlignedBuf {
     /// Allocate a zero-initialized 4 KiB-aligned buffer of `len` bytes.
     pub fn new(len: usize) -> Self {
+        Self::try_new(len)
+            .unwrap_or_else(|| handle_alloc_error(Self::layout(Self::round_up_cap(len))))
+    }
+
+    /// Fallible allocation for bounded, peer-supplied request lengths.
+    pub(crate) fn try_new(len: usize) -> Option<Self> {
         if len == 0 {
-            return Self::empty();
+            return Some(Self::empty());
         }
-        let cap = Self::round_up_cap(len);
-        let layout = Self::layout(cap);
-        // SAFETY: `cap >= DIRECT_IO_ALIGN > 0` and `layout` is valid.
-        let raw = unsafe { alloc_zeroed(layout) };
-        let Some(ptr) = NonNull::new(raw) else {
-            handle_alloc_error(layout);
-        };
-        Self { ptr, len, cap }
+        let layout = Layout::from_size_align(len, DIRECT_IO_ALIGN)
+            .ok()?
+            .pad_to_align();
+        // SAFETY: `layout` is valid and nonempty.
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+        Some(Self {
+            ptr,
+            len,
+            cap: layout.size(),
+        })
     }
 
     /// Create an empty buffer without allocating.
@@ -78,6 +86,10 @@ impl AlignedBuf {
     #[inline]
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.cap
     }
 
     #[inline]
@@ -1315,6 +1327,11 @@ mod tests {
 
     #[test]
     fn aligned_buf_preserves_alignment_and_contents_across_resizes() {
+        assert!(super::AlignedBuf::try_new(usize::MAX).is_none());
+        let odd = super::AlignedBuf::try_new(4097).unwrap();
+        assert_eq!(odd.capacity(), 8192);
+        assert_eq!(odd.len(), 4097);
+        assert!(odd.iter().all(|&byte| byte == 0));
         let mut buf = super::AlignedBuf::empty();
         assert_eq!(buf.len(), 0);
         assert!(buf.is_empty());

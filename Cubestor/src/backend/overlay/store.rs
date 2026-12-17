@@ -3728,94 +3728,43 @@ fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Ar
 }
 
 #[allow(dead_code)]
-enum PageGuards<'a> {
+enum PageGuards<G> {
     None,
-    One(RwLockWriteGuard<'a, ()>),
-    Many(Vec<RwLockWriteGuard<'a, ()>>),
-}
-
-#[allow(dead_code)]
-enum PageReadGuards<'a> {
-    None,
-    One(RwLockReadGuard<'a, ()>),
-    Many(Vec<RwLockReadGuard<'a, ()>>),
+    One(G),
+    Many(Vec<G>),
 }
 
 fn lock_page(locks: &[RwLock<()>], page: usize) -> RwLockWriteGuard<'_, ()> {
     write_unpoison(&locks[page % locks.len()])
 }
 
-/// Acquire exclusive page-stripe locks covering `[start_page, start_page + count)`
+/// Acquire page-stripe locks covering `[start_page, start_page + count)`
 /// in strictly ascending stripe index order without duplicates, avoiding AB-BA
 /// deadlocks and self-deadlock on wrap-around.
-fn lock_page_range(locks: &[RwLock<()>], start_page: u64, count: usize) -> PageGuards<'_> {
+fn lock_page_range<'a, G>(
+    locks: &'a [RwLock<()>],
+    start_page: u64,
+    count: usize,
+    mut acquire: impl FnMut(&'a RwLock<()>) -> G,
+) -> PageGuards<G> {
     let n = locks.len();
     if count == 0 || n == 0 {
         return PageGuards::None;
     }
+    let first = (start_page % n as u64) as usize;
     if count == 1 {
-        return PageGuards::One(lock_page(locks, (start_page % (n as u64)) as usize));
+        return PageGuards::One(acquire(&locks[first]));
     }
     if count >= n {
-        let mut guards = Vec::with_capacity(n);
-        for slot in locks {
-            guards.push(write_unpoison(slot));
-        }
-        return PageGuards::Many(guards);
+        return PageGuards::Many(locks.iter().map(acquire).collect());
     }
-    let first = (start_page % (n as u64)) as usize;
+    let end = first + count;
     let mut guards = Vec::with_capacity(count);
-    if first + count <= n {
-        for slot in &locks[first..first + count] {
-            guards.push(write_unpoison(slot));
-        }
-    } else {
-        let wrap = first + count - n;
-        for slot in &locks[..wrap] {
-            guards.push(write_unpoison(slot));
-        }
-        for slot in &locks[first..] {
-            guards.push(write_unpoison(slot));
-        }
+    if end > n {
+        guards.extend(locks[..end - n].iter().map(&mut acquire));
     }
+    guards.extend(locks[first..end.min(n)].iter().map(acquire));
     PageGuards::Many(guards)
-}
-
-/// Acquire shared page-stripe read locks covering `[start_page, start_page + count)`
-/// in strictly ascending stripe index order. Used by `pread` under
-/// `LocalCachePolicy::WriteAround` so concurrent buffered reads cannot overlap
-/// with an `O_DIRECT` write to the same page and repopulate a stale cache page.
-fn lock_page_range_read(locks: &[RwLock<()>], start_page: u64, count: usize) -> PageReadGuards<'_> {
-    let n = locks.len();
-    if count == 0 || n == 0 {
-        return PageReadGuards::None;
-    }
-    if count == 1 {
-        return PageReadGuards::One(read_unpoison(&locks[(start_page % (n as u64)) as usize]));
-    }
-    if count >= n {
-        let mut guards = Vec::with_capacity(n);
-        for slot in locks {
-            guards.push(read_unpoison(slot));
-        }
-        return PageReadGuards::Many(guards);
-    }
-    let first = (start_page % (n as u64)) as usize;
-    let mut guards = Vec::with_capacity(count);
-    if first + count <= n {
-        for slot in &locks[first..first + count] {
-            guards.push(read_unpoison(slot));
-        }
-    } else {
-        let wrap = first + count - n;
-        for slot in &locks[..wrap] {
-            guards.push(read_unpoison(slot));
-        }
-        for slot in &locks[first..] {
-            guards.push(read_unpoison(slot));
-        }
-    }
-    PageReadGuards::Many(guards)
 }
 
 struct CachedImage {
@@ -5003,6 +4952,22 @@ impl ExportSession {
         result
     }
 
+    fn lock_read_pages(&self, offset: u64, len: usize) -> PageGuards<RwLockReadGuard<'_, ()>> {
+        // A read-only session can share an image with an O_DIRECT writer.
+        // Only an image opened read-only is guaranteed never to gain one.
+        if self.img.data_io.policy != LocalCachePolicy::WriteAround
+            || !self.img.writable.load(Ordering::Relaxed)
+            || len == 0
+        {
+            return PageGuards::None;
+        }
+        let bs = u64::from(self.img.data_io.block_size);
+        let first = offset / bs;
+        let last = offset.saturating_add(len as u64 - 1) / bs;
+        let count = (last - first + 1).min(PAGE_LOCKS as u64) as usize;
+        lock_page_range(&self.img.page_locks, first, count, read_unpoison)
+    }
+
     fn pread_inner(&self, buf: &mut [u8], mut offset: u64) -> Result<()> {
         let count_u32 = u32::try_from(buf.len()).map_err(|_| Error::einval("count overflow"))?;
         let follow_enabled = self.state.follow_enabled;
@@ -5016,18 +4981,7 @@ impl ExportSession {
             // page cannot race with page-cache population and leave stale data.
             // Lock order is strictly `page_locks` -> `inner`, and the read
             // guards drop before `cache_shared_pages` acquires write stripes.
-            let _page_read_guards =
-                if self.img.data_io.policy == LocalCachePolicy::WriteAround && !buf.is_empty() {
-                    let bs = u64::from(self.img.data_io.block_size);
-                    let start_page = offset / bs;
-                    let end_page = offset.saturating_add(buf.len() as u64 - 1) / bs;
-                    let count = (end_page - start_page)
-                        .saturating_add(1)
-                        .min(PAGE_LOCKS as u64) as usize;
-                    lock_page_range_read(&self.img.page_locks, start_page, count)
-                } else {
-                    PageReadGuards::None
-                };
+            let _page_read_guards = self.lock_read_pages(offset, buf.len());
             let img = read_unpoison(&self.img.inner);
             img.check_range(offset, count_u32)?;
             let blk = img.block_size as usize;
@@ -5163,7 +5117,7 @@ impl ExportSession {
         slice_start: usize,
         blk: usize,
     ) -> Result<()> {
-        let _guards = lock_page_range(&self.img.page_locks, first_page, count);
+        let _guards = lock_page_range(&self.img.page_locks, first_page, count, write_unpoison);
         let mut claims = [(0u32, false); MAX_BATCH_PAGES];
         let mut present = [false; MAX_BATCH_PAGES];
         let mut any_claimed = false;
@@ -5558,7 +5512,7 @@ impl ExportSession {
         count: usize,
         blk: usize,
     ) -> Result<()> {
-        let _guards = lock_page_range(&self.img.page_locks, start_page, count);
+        let _guards = lock_page_range(&self.img.page_locks, start_page, count, write_unpoison);
         let mut blks = [0u32; MAX_BATCH_PAGES];
         let mut meta_needed = false;
 
@@ -6122,7 +6076,7 @@ impl ExportSession {
         blk: usize,
         punch: bool,
     ) -> Result<()> {
-        let _guards = lock_page_range(&self.img.page_locks, start_page, count);
+        let _guards = lock_page_range(&self.img.page_locks, start_page, count, write_unpoison);
         let mut owned: Vec<(u64, u32, bool)> = Vec::new();
         let (meta_fd, data_fd, data_begin, block_size) = {
             let mut img = write_unpoison(&self.img.inner);
@@ -7883,6 +7837,75 @@ mod tests {
     }
 
     #[test]
+    fn page_stripes_are_ordered_and_unique_for_reads_and_writes() {
+        let locks = [const { RwLock::new(()) }; 4];
+        for (start, count, expected) in [
+            (0, 0, &[][..]),
+            (5, 1, &[1]),
+            (1, 2, &[1, 2]),
+            (3, 3, &[0, 1, 3]),
+            (2, 4, &[0, 1, 2, 3]),
+            (3, 6, &[0, 1, 2, 3]),
+        ] {
+            let mut order = Vec::new();
+            let guards = lock_page_range(&locks, start, count, |lock| {
+                order.push(locks.iter().position(|l| std::ptr::eq(l, lock)).unwrap());
+                read_unpoison(lock)
+            });
+            assert_eq!(order, expected);
+            for (i, lock) in locks.iter().enumerate() {
+                assert_eq!(lock.try_write().is_err(), expected.contains(&i));
+            }
+            drop(guards);
+            let _writers = lock_page_range(&locks, start, count, write_unpoison);
+            for (i, lock) in locks.iter().enumerate() {
+                assert_eq!(lock.try_read().is_err(), expected.contains(&i));
+            }
+        }
+    }
+
+    fn supports_direct_write(path: &std::path::Path) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+        {
+            Ok(_) => true,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => false,
+            Err(e) => panic!("probe O_DIRECT: {e}"),
+        }
+    }
+
+    #[test]
+    fn writearound_read_locks_follow_image_not_session_writability() {
+        let dir = TempDir::new("writearound-read-locks");
+        crate::backend::local::create(dir.path(), "vol", 65536, 0, 4096).unwrap();
+        let dirfd = fs::File::open(dir.path()).unwrap().into();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        state.set_local_cache_policy(LocalCachePolicy::WriteAround);
+        {
+            let ro = state.open_session("vol", true).unwrap();
+            assert!(matches!(ro.lock_read_pages(0, 8192), PageGuards::None));
+            assert!(matches!(state.open_session("vol", false), Err(e) if e.errno == libc::EROFS));
+        }
+        if !supports_direct_write(&dir.path().join("vol")) {
+            return;
+        }
+        let rw = state.open_session("vol", false).unwrap();
+        let ro = state.open_session("vol", true).unwrap();
+        assert!(!ro.writable && Arc::ptr_eq(&ro.img, &rw.img));
+        assert!(matches!(ro.lock_read_pages(0, 0), PageGuards::None));
+        let _guards = ro.lock_read_pages(4095, 2);
+        assert!(rw.img.page_locks[0].try_write().is_err());
+        assert!(rw.img.page_locks[1].try_write().is_err());
+        assert!(rw.img.page_locks[2].try_write().is_ok());
+    }
+
+    #[test]
     fn batched_write_and_shared_cache_mirror_to_mmap_without_flush_and_stripes_do_not_deadlock() {
         // 1. Concurrent wraparound stripe locking (`PAGE_LOCKS`) never deadlocks.
         let locks = std::sync::Arc::new(
@@ -7896,7 +7919,7 @@ mod tests {
             threads.push(std::thread::spawn(move || {
                 for iter in 0..200u64 {
                     let start = (PAGE_LOCKS as u64 - 8) + ((t as u64 + iter) % 16);
-                    let _g = lock_page_range(&locks, start, 32);
+                    let _g = lock_page_range(&locks, start, 32, write_unpoison);
                 }
             }));
         }
@@ -9696,21 +9719,12 @@ mod tests {
     #[test]
     fn local_cache_template_matrix_only_local_and_daemon_affect_io() {
         use crate::backend::{local, overlay::LocalCacheOptions};
-        use std::os::unix::fs::OpenOptionsExt;
         use LocalCachePolicy::{WriteAround, WriteBack, WriteBehind};
 
         let dir = TempDir::new("cache-template");
         let path = dir.path().join("vol");
         local::create(dir.path(), "vol", 65536, 0, 4096).unwrap();
-        let direct = match OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(&path)
-        {
-            Ok(_) => true,
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => false,
-            Err(e) => panic!("probe O_DIRECT: {e}"),
-        };
+        let direct = supports_direct_write(&path);
         let dirfd = fs::File::open(dir.path()).unwrap().into();
         let state = Arc::new(
             CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
