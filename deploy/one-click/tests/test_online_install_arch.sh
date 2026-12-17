@@ -174,6 +174,23 @@ test_cn_mirror_legacy_backcompat() {
   grep -q "amd64-only" <<<"${out}" || fail "error does not explain the legacy entry is amd64-only: ${out}"
   grep -q "arm64" <<<"${out}" || fail "error does not name the needed arch: ${out}"
   echo "PASS: select_cn_mirror_url back-compat accepts the suffix-free legacy entry on amd64 and rejects it on arm64"
+
+  # the documented legacy basename is "<version-or-sha>": a trailing SHA or
+  # prerelease tag is not an arch suffix and must fall through to the same
+  # suffix-free path (accepted on amd64, refused on arm64)
+  for b in cube-sandbox-one-click-9f86d081884c7d65.tar.gz \
+           cube-sandbox-one-click-20260101.tar.gz \
+           cube-sandbox-one-click-v0.9.0-rc1.tar.gz; do
+    json="{\"url\": \"https://mirror/${b}\"}"
+    got="$(select_cn_mirror_url amd64 "${json}")" \
+      || fail "select_cn_mirror_url(amd64) rejected the legacy SHA/date/rc basename '${b}'"
+    [[ "${got}" == "https://mirror/${b}" ]] \
+      || fail "select_cn_mirror_url(amd64) picked '${got}' for legacy basename '${b}'"
+    out="$(select_cn_mirror_url arm64 "${json}" 2>&1)" && rc=0 || rc=$?
+    [[ "${rc}" -ne 0 ]] || fail "select_cn_mirror_url(arm64) accepted legacy basename '${b}'"
+    grep -q "amd64-only" <<<"${out}" || fail "error for '${b}' does not explain the legacy entry is amd64-only: ${out}"
+  done
+  echo "PASS: select_cn_mirror_url treats SHA/date/rc legacy basenames as suffix-free (amd64 installs, arm64 refuses)"
 }
 
 # ---------------------------------------------------------------------------

@@ -437,20 +437,29 @@ sys.exit(1)
 # Resolve the bundle URL from the CN mirror latest.json. The mirror is
 # migrating to a per-architecture schema; until it does, a legacy single
 # "url" entry is accepted as follows:
-#   - a basename without an arch suffix is the historically documented shape
-#     (amd64-only era), so it keeps working on amd64 and is refused elsewhere
-#     (today it points at the amd64 bundle, which must not be installed on an
-#     aarch64 host);
-#   - a basename that names an arch is accepted only on that arch.
+#   - a basename whose suffix does not name a known arch is the historically
+#     documented shape (version, SHA or date basenames from the amd64-only
+#     era), so it keeps working on amd64 and is refused elsewhere (today it
+#     points at the amd64 bundle, which must not be installed on an aarch64
+#     host);
+#   - a basename that names a known arch (amd64/arm64) is accepted only on
+#     that arch.
 #   new:      {"amd64": {"url": "...-amd64.tar.gz"}, "arm64": {"url": "...-arm64.tar.gz"}}
-#   legacy:   {"url": "...-amd64.tar.gz"}  (or the older "...-<version>.tar.gz")
+#   legacy:   {"url": "...-amd64.tar.gz"}  (or the older "...-<version-or-sha>.tar.gz")
 select_cn_mirror_url() {
   local arch="$1" latest_json="$2"
   python3 - "${arch}" "${latest_json}" <<'PY'
 import json, re, sys
 
 arch = sys.argv[1]
-data = json.loads(sys.argv[2])
+try:
+    data = json.loads(sys.argv[2])
+except ValueError:
+    sys.stderr.write("[online-install] ERROR: the CN mirror latest.json response is not valid JSON"
+                     " (a maintenance page or CDN error page is a common cause).\n")
+    sys.stderr.write("[online-install] Install from GitHub instead (drop MIRROR=cn), or pass the "
+                     + arch + " bundle URL directly with --url=<...>.\n")
+    sys.exit(2)
 
 entry = data.get(arch)
 if isinstance(entry, dict) and entry.get("url"):
@@ -462,7 +471,7 @@ if isinstance(entry, str) and entry:
 
 url = data.get("url", "")
 basename = url.rsplit("/", 1)[-1] if url else ""
-suffix_re = re.compile(r"-([A-Za-z0-9]+)\.tar\.gz$")
+suffix_re = re.compile(r"-(amd64|arm64)\.tar\.gz$")
 named = suffix_re.search(basename) if url else None
 if url and ((named and named.group(1) == arch) or (not named and arch == "amd64")):
     print(url)
