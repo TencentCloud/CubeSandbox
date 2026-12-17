@@ -11,7 +11,10 @@ The platform's business Redis remains a dependency.
 `App.startWebhooks` validates the existing HTTP YAML and assembles the memory
 store and HTTP `Sender`. Disabled, invalid and empty-enabled-subscription paths
 install `NopPublisher` without creating delivery resources. No backend YAML keys
-are supported.
+are supported. Subscriptions may optionally configure `secret` or `secret_env`
+(mutually exclusive); resolved secrets stay inside `Sender` (never stored in
+`DeliveryTask` or `DeliveryStore`) and emit E2B `v1` headers (`e2b-signature`
+and `e2b-signature-version: v1`).
 
 Go integrations use `NewRuntime(parent, RuntimeOptions, SubscriptionProvider,
 DeliveryStore, DeliverySender)`. Runtime takes one deep subscription snapshot;

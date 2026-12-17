@@ -72,6 +72,8 @@ webhooks:
 | `subscriptions[].enabled` | `false` | boolean | Per-subscription switch. **Both global and subscription `enabled` must be `true`** |
 | `subscriptions[].url` | required | ≤ 4096 bytes | Receiver URL. Public HTTPS only by default; credentials and `#fragment` are rejected |
 | `subscriptions[].events` | required | 1–6 distinct event names | Exact full event names; wildcards and duplicates are rejected |
+| `subscriptions[].secret` | unset | 1–4096 bytes, valid UTF-8, no control characters | Optional inline E2B `v1` signing secret (mutually exclusive with `secret_env`) |
+| `subscriptions[].secret_env` | unset | valid env var name (`[A-Za-z_][A-Za-z0-9_]*`) | Optional environment variable supplying the E2B `v1` signing secret (mutually exclusive with `secret`; must resolve to a valid non-empty secret when webhooks and the subscription are enabled) |
 | `request_timeout` | `5s` | `1ms`–`1m` | Total timeout per HTTP delivery attempt |
 | `max_attempts` | `3` | `1`–`1000` | Maximum attempts per target task (including the initial attempt) |
 | `workers` | `4` | `1`–`32` | Concurrent delivery workers per Master |
@@ -168,6 +170,22 @@ CubeSandbox emits **6** lifecycle events. Subscriptions must list exact full eve
 | `Content-Type` | Always `application/json` |
 | `e2b-webhook-id` | Configured subscription `id` |
 | `e2b-delivery-id` | Fresh UUID generated for each delivery attempt (**changes on every retry**) |
+| `e2b-signature-version` | `"v1"` (sent only when `secret` or `secret_env` is configured on the subscription) |
+| `e2b-signature` | `base64.RawStdEncoding(SHA-256(secret + rawBody))` with trailing `=` stripped (sent only when `secret` or `secret_env` is configured) |
+
+To verify signed deliveries on the receiver side (E2B `v1` compatible):
+
+```python
+import base64, hashlib, hmac
+
+def verify_e2b_signature(secret: str, raw_body: bytes, version: str, signature: str) -> bool:
+    if version != "v1" or not signature:
+        return False
+    expected = base64.b64encode(
+        hashlib.sha256(secret.encode("utf-8") + raw_body).digest()
+    ).decode("ascii").rstrip("=")
+    return hmac.compare_digest(expected, signature)
+```
 
 ### Common envelope fields (`v2` format)
 
@@ -295,7 +313,7 @@ Webhooks use an E2B-compatible `v2` JSON envelope (without claiming complete par
 
 ### 2. Security and authentication limits
 
-- **No signing or custom auth headers**: There is currently no shared secret, `e2b-signature`, or custom auth header. Request headers and IDs do not authenticate the sender. Receivers that strictly require signature verification are not compatible; protect your receiver via private networking, IP allowlists, or an API gateway.
+- **Opt-in E2B `v1` payload signing**: Configure `secret` or `secret_env` per subscription to attach `e2b-signature-version: v1` and `e2b-signature` (`base64.RawStdEncoding(SHA-256(secret + rawBody))`). Subscriptions without a secret omit both headers; headers and IDs alone do not authenticate unsigned deliveries. Secrets remain strictly inside the HTTP `Sender` snapshot (never stored in `DeliveryTask` or `DeliveryStore`) and are redacted from configuration logs and JSON diagnostics.
 - **Strict outbound SSRF protections**:
   - Public endpoints must use HTTPS with valid TLS certificates and hostname matching;
   - Private and loopback endpoints (including HTTPS) require a matching `allowed_cidrs` entry;

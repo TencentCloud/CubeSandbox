@@ -396,7 +396,7 @@ func (r *Runtime) retry(t ClaimedTask, summary FailureSummary) {
 // Adapter diagnostics cannot introduce unbounded metric labels or targets.
 func sendCode(code string) string {
 	switch code {
-	case "http", "timeout", "cancelled", "address_rejected", "transport_error", "identity_failed", "invalid_request", "invalid_status":
+	case "http", "timeout", "cancelled", "address_rejected", "transport_error", "identity_failed", "invalid_request", "invalid_status", "signing_failed":
 		return code
 	default:
 		return "other"
