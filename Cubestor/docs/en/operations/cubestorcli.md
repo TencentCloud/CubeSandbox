@@ -27,6 +27,36 @@ When neither `--config` nor a backend prefix is given, volume commands default t
 
 These commands read and write volume files directly without talking to `cubestord`.
 
+### Per-volume cache settings
+
+The Global Header stores a cache template that travels with the volume. The Local Header stores the raw settings for one local copy. On [first open](configuration.md#local-cache-defaults), the daemon resolves each local field against its own defaults, never against the template. There is no in-place or live update.
+
+`create`, `import`, and `clone` on both backends, plus `overlay prepare`, accept the same two independent options:
+
+- `--local-cache-policy inherit|writeback|writebehind|writearound` selects how the host caches local data writes. `inherit` uses the daemon policy.
+- `--local-cache-writebehind-threshold 0|SIZE` sets the writeback hint threshold per 8 MiB region (`4K`–`8M`, multiples of `4K`). Each distinct 4 KiB unit touched counts once per batch, even for a partial write. `0` uses the daemon threshold. A threshold alone does not enable `writebehind`.
+
+When setting `writearound`, `create`, `import`, `clone`, and `overlay prepare` require a block size of at least 4096 bytes and a multiple of 4 KiB. The daemon checks the block size again on writable open, including when the volume inherits `writearound`.
+
+Omitting an option is different from explicitly requesting `inherit` or `0`:
+
+- `create` and `import` set the template from the options and store zero for omitted fields, even with `--config`. They initialize the local copy from that template. `import` never copies cache settings from the source, even a `FULL` image.
+- `clone` starts with the parent's template and replaces only the specified fields. The resulting child template initializes any local copy.
+- `overlay prepare` initializes a new local copy from the template, replacing only the specified **local** fields. Explicit `inherit` or `0` stores zero for that field, bypassing the template.
+
+For example, with an overlay configuration, publish a base and clone it with just the threshold reset:
+
+```bash
+cfg=/etc/cubestor/cubestord.conf
+cubestorcli -c "$cfg" create --name cache-base --size 1G \
+  --local-cache-policy writebehind --local-cache-writebehind-threshold 1M
+cubestorcli -c "$cfg" sync --name cache-base
+cubestorcli -c "$cfg" clone cache-base cache-child --local-cache-writebehind-threshold 0
+cubestorcli -c "$cfg" info --name cache-child
+```
+
+The child's template and local copy both store `writebehind` and `0`. With daemon defaults, a region becomes eligible for a writeback hint after writes touch 1024 distinct 4 KiB units (`4M`) or 100 ms after the first write, whichever comes first.
+
 ### create
 
 `cubestorcli create --size SIZE --name NAME`
@@ -44,28 +74,59 @@ Creates a volume according to the active backend. `overlay` creates both the sha
 | `--block-size` | 4096 | Power of two, 512 B to 1 MiB |
 | `--journal-size` | 0 | Overlay only. Reserves journal space and sets the journal flag (journal itself is not implemented) |
 | `--verify` | false | Reserves per-chunk CRC32C table and sets `DATA_VERIFY` |
+| `--local-cache-policy` | `inherit` | [Local write policy](#per-volume-cache-settings) |
+| `--local-cache-writebehind-threshold` | `0` | Per-region writeback threshold |
 
-Existing files with the same name are never overwritten.
+`local create` rejects an existing file. `overlay create` rejects an existing shared baseline. **If the baseline is missing but a regular file with the same name exists locally, creating the baseline is followed by deleting and recreating that local file**, provided it is unmapped and can be locked exclusively. This discards its data and cache preferences. The new file uses the supplied settings and inherits daemon defaults for omitted fields.
 
 ### import
 
 `cubestorcli import --file FILE --name NAME`
 
-Imports a raw image or a complete (`FULL`) Cubestor volume into a new v1 volume. Cubestor sources are detected by magic and must have `FULL` set. On `overlay`, both shared and local layers are created. Other options match `create`. Virtual size must align to block size (default 4096 for raw sources, or the source block size for Cubestor sources).
+Imports a raw image or a complete (`FULL`) Cubestor volume into a new v1 volume. Cubestor sources are detected by magic and must have `FULL` set. Other options match `create`. Virtual size must align to block size (default 4096 for raw sources, or the source block size for Cubestor sources).
+
+On `overlay`, if `--local-dir` is neither supplied nor configured, `import` writes only the shared baseline, including the cache template. The first `prepare` or `attach` initializes a local copy from that template. With a local directory, `import` creates both layers.
+
+```bash
+cubestorcli import --file disk.raw --dir /mnt/shared --name disk \
+  --local-cache-policy writebehind --local-cache-writebehind-threshold 2M
+cubestorcli prepare --name disk --shared-dir /mnt/shared --local-dir /var/lib/cubestor/local
+```
+
+For example, pin a single-file volume to `writeback` even if the daemon uses `writebehind`:
+
+```bash
+cubestorcli local import --dir /var/lib/cubestor/volumes --file disk.raw \
+  --name disk --local-cache-policy writeback
+```
 
 ### clone
 
 `cubestorcli clone SRC DST`
 
-Copies the image file(s) and patches only `priority` and local-header identity fields (`name`, `uuid`, `base_*`, `--follow`) on the local target. `overlay` copies both local and shared; the shared target is copied verbatim and its header `priority` is updated on subsequent `sync`.
+With a local source, `clone` copies the image file(s) and updates `priority` and local-header identity (`name`, `uuid`, `base_*`, `--follow`) on the local target. On `overlay`, the shared target gets the child's cache template immediately; its `priority` is updated on subsequent `sync`.
+
+All clones, including shared-only clones, inherit the parent's **Global Header template**, never the parent's local overrides or runtime values, regardless of `--follow`. Pass `--local-cache-policy inherit --local-cache-writebehind-threshold 0` to reset both child template fields to zero.
 
 If the source local layer does not exist on this host (the volume exists only in `shared`), `clone` copies only the shared baseline and does not create a local target file; `--follow` does not apply in that case, the destination baseline keeps the source baseline's `priority`, and the local layer is materialized later by `prepare` / `attach`.
+
+For example, on a second host with access to the published `cache-base` above but no local copy, set the child's template threshold to `2M`, then use the daemon threshold on this host only:
+
+```bash
+cfg=/etc/cubestor/cubestord.conf
+cubestorcli -c "$cfg" clone cache-base remote-child --local-cache-writebehind-threshold 2M
+cubestorcli -c "$cfg" prepare --name remote-child --local-cache-writebehind-threshold 0
+cubestorcli -c "$cfg" info --name remote-child
+```
+
+Both policies are `writebehind`. The global threshold is `2097152` bytes and the local threshold is `0`. Cloning `remote-child` without options or rebuilding its local layer after reclaim defaults to `2M`.
 
 | Option | Meaning |
 | --- | --- |
 | `SRC DST` (`--src` / `--dst` on overlay) | Source and destination volume names |
 | `--follow true\|false` | Whether unchanged pages may read from the immutable local parent (default `false`) |
 | `--priority` / `--type` | Same as `create`; default priority 0 |
+| `--local-cache-policy` / `--local-cache-writebehind-threshold` | Replace the corresponding [child template field](#per-volume-cache-settings) and initialize it in any local copy |
 | `--dir` / `--shared-dir` / `--local-dir` | Override configured directories |
 
 Source and destination names must differ. Existing targets fail. Local and shared directories cannot be the same directory.
@@ -91,7 +152,7 @@ Existing chunk capacities and data offsets stay unchanged. When the new virtual 
 
 `cubestorcli sync --name NAME [--iops N] [--bandwidth RATE]`
 
-On `overlay`, publishes local modifications to the shared baseline. `--name` may be repeated. On `local`, rate-limit options are accepted as no-ops without copying.
+On `overlay`, publishes local modifications to the shared baseline. `sync` never promotes local cache overrides into the template. `--name` may be repeated. On `local`, rate-limit options are accepted as no-ops without copying.
 
 `--iops` and `--bandwidth` override `[cli] sync-iops` and `sync-bandwidth` (`0` = unlimited). One coalesced range counts as one I/O.
 
@@ -109,6 +170,8 @@ On `overlay`, deletes both local and shared files. `--name` may be repeated. Det
 
 Overlay only. Default level is 2. Level 0 lists candidates without deleting. Level 2 also uses `--reclaim-low` / `--reclaim-high`, computed automatically from filesystem size when omitted; see [reclaim-and-fallback.md](../design/reclaim-and-fallback.md).
 
+Reclaim removes local overrides but leaves the shared template intact. The next `prepare` or automatic `attach` uses that template by default. To restore host-specific overrides, pass them to `prepare` before `attach`.
+
 ### mark-shared
 
 `cubestorcli mark-shared {--name NAME | --file FILE}`
@@ -117,13 +180,23 @@ Marks already-mapped local data blocks with `FROM_SHARED`. Reads still come from
 
 ### prepare
 
-`cubestorcli prepare --name NAME [--local-block-remap[=BOOL]]`
+`cubestorcli prepare --name NAME [--local-block-remap[=BOOL]] [--local-cache-policy POLICY] [--local-cache-writebehind-threshold 0|SIZE]`
 
-On `overlay`, creates a local layer from the shared baseline header without copying data blocks. `--name` may be repeated. `--local-block-remap` overrides `local-block-remap` from `--config` when creating a new local image (an existing valid local file keeps its stored feature bit). **Compatibility**: enabling `--local-block-remap=true` sets `local_incompat_features = 0x1` on the local file only (the shared baseline format is unchanged); older `cubestord` / `cubestorcli` versions safely refuse to open, `sync`, or `check --fix` that local file. On `local`, there is no second file so it succeeds immediately.
+When creating a local layer, `overlay prepare` copies each omitted [cache setting](#per-volume-cache-settings) from the shared template. Explicit options affect only the Local Header: `inherit` or `0` selects the daemon default for that field even if the template is nonzero.
+
+If a valid local layer already exists, `prepare` succeeds when the options are omitted or each supplied value matches its **stored local** field. Any conflict fails, including an explicit `inherit` or `0` against a nonzero field. The error shows the requested and stored values (thresholds in bytes). Neither outcome changes the existing header.
+
+On `local`, `prepare` does nothing. It accepts and ignores `--local-block-remap[=BOOL]` for compatibility but rejects cache options.
+
+For a published image, a fully read, all-zero page means the local header is absent and the local layer can be recreated. On a read error or truncated local header, `prepare` (including preparation triggered by `attach`) fails and leaves the file in place.
+
+On `overlay`, creates a local layer from the shared baseline header without copying data blocks. `--name` may be repeated. `--local-block-remap` overrides `local-block-remap` from `--config` when creating a new local image (an existing valid local file keeps its stored feature bit). **Compatibility**: enabling `--local-block-remap=true` sets `local_incompat_features = 0x1` on the local file only (the shared baseline format is unchanged); older `cubestord` / `cubestorcli` versions safely refuse to open, `sync`, or `check --fix` that local file.
 
 ### info
 
 `cubestorcli info --name NAME [--size]`
+
+Full `info` shows the template (`global_cache_policy`, `global_cache_writebehind_threshold`) and the local copy's raw settings (`local_cache_policy`, `local_cache_writebehind_threshold`). Policies appear by name and thresholds in decimal bytes (`1M` appears as `1048576`). `info` does not resolve `inherit` or `0` to daemon defaults.
 
 Prints header fields and map counts. On `overlay`, prints both local and shared; `--dir` inspects only that single directory. `--size` prints only a single virtual-size line (preferring local on overlay, falling back to shared). Full `info` scans every chunk map — use `--size` on multi-TiB volumes.
 
@@ -144,7 +217,7 @@ Compares logical contents. Exit code `0` means identical, `1` means different. P
 
 `cubestorcli check [--fix] {--name NAME | --file FILE}`
 
-Verifies volume metadata. Exit codes: `0` = clean (or repaired), `1` = issues reported, `2` = unrepairable. `--fix` repairs only safe header/bitmap inconsistencies, refuses volumes that are currently mapped or locked, and patches individual fields rather than zeroing header pages.
+Verifies volume metadata. Exit codes: `0` = clean (or repaired), `1` = issues reported, `2` = unrepairable. `--fix` refuses mapped or locked volumes. It normally patches individual fields. When rebuilding a local header, for example after a corrupt allocation page count, it preserves the raw cache policy and threshold if the header layout is trustworthy. It refuses to rebuild a local header that cannot be read in full.
 
 ### list volume
 
@@ -201,7 +274,7 @@ ublk options:
 | `--io-queues` | configured `io-queues` (default 8) | Number of hardware queues |
 | `--queue-depth` | configured `queue-depth` (default 16) | Queue depth per hardware queue (`1..=1024`) |
 
-On `overlay`, if both directories are configured, `attach` runs `prepare` first.
+`attach` takes no cache options. On `overlay`, if both directories are configured, it runs `prepare` first. An existing layer keeps its stored settings; a new layer copies both fields from the shared template.
 
 ### detach
 

@@ -119,6 +119,12 @@ Multi-byte fields use the creator's native byte order. The `u32` at offset 0 mus
 | 100 | u64 | `chunk_meta_offset` |
 | 108 | u64 | `chunk_meta_bytes` |
 | 116 | u64 | `local_header_begin` |
+| 124 | u32 | `global_cache_policy`: template policy, 0 `inherit`, 1 `writeback`, 2 `writebehind`, 3 `writearound` |
+| 128 | u32 | `global_cache_writebehind_threshold`: template threshold in bytes, 0 to inherit, otherwise 4 KiB–8 MiB in 4 KiB steps |
+
+Both backends use these eight bytes for the v1 cache template. No version bump or feature bit is required. Older writers may clear the template when rewriting the header; see [upgrade and rollback](../operations/upgrade.md).
+
+`create` and `import` write a new template; `clone` derives it from the parent's Global Header, never its Local Header. Each initializes the new local copy, if any, from the resulting template. A shared-only clone stores its template in the shared image even though the local-header page is empty.
 
 `data_begin` is not stored. Chunk 0 data starts at `chunk_meta_offset + chunk_meta_bytes`. Chunk `i` data starts at `chunk_meta_offset + i * stride + chunk_meta_bytes`. `chunk_meta_bytes` must cover the map, both bitmaps, the CRC table when `DATA_VERIFY` is set, and their alignment padding. A larger aligned value is an unrecognized tail: the map, bitmaps, and CRC are still read from the start of the region by fixed offsets, and data begins after the stored length. A smaller value is rejected.
 
@@ -159,6 +165,14 @@ Shared images leave this page as an all-zero hole. Byte order and image identity
 | 596 | u64 | Last metadata write time |
 | 604 | u64 | Last copy-up time |
 | 612 | u64 | Clone time, 0 if this file was not cloned |
+| 620 | u32 | `local_cache_policy`: 0 `inherit`, 1 `writeback`, 2 `writebehind`, 3 `writearound` |
+| 624 | u32 | `local_cache_writebehind_threshold`: bytes, 0 to inherit, otherwise 4 KiB–8 MiB in 4 KiB steps |
+
+These offsets and encodings are unchanged. The fields store raw overrides for this local copy. At open, zero, an unknown policy, or an invalid threshold falls back independently to the daemon default without rewriting the field or consulting the Global Header. `sync` does not promote these values into the shared template.
+
+`load_image_bytes` requires the input to include the complete 4096-byte page at `local_header_begin`, even for shared images. Only a full zero page denotes an absent Local Header. Call `header_load` to decode just the Global Header.
+
+When `check --fix` can safely rebuild a Local Header, it preserves both raw values from a valid local layout, including explicit zeroes. If the page is missing (all zeroes) or its layout is unusable, the rebuild uses the template. A short read or I/O error is not a missing header; repair stops.
 
 `alloc_loaded_pages` is a contiguous prefix of allocation-bitmap pages starting at chunk 0. One page is `block_size` bytes. The maximum is the per-chunk page count multiplied by `chunk_count`.
 
@@ -208,4 +222,4 @@ Overlay resize first checks that local and shared geometry match, then extends b
 
 `create` and `import` may zero a header page and write the known fields. `prepare`, `clone`, `sync`, `mark-shared`, `resize`, `check --fix`, and the daemon's flag updates patch known fields only.
 
-`prepare` copies the shared global header, clears `FULL`, resets `last_sync_time`, and copies the prefix before the first chunk metadata. It does not copy chunk maps, allocation bitmaps, or data.
+When creating a local layer, `prepare` copies the shared global header, clears `FULL`, resets `last_sync_time`, and copies the prefix before the first chunk metadata. It does not copy chunk maps, allocation bitmaps, or data. Each omitted cache option copies the corresponding template field to the Local Header. Explicit options, including `inherit` and `0`, change only this new Local Header.

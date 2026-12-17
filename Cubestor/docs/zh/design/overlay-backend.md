@@ -131,11 +131,13 @@
 
 ### prepare
 
-本地还没有同名卷时，根据共享基线全局头创建一份本地层（跨机接到已发布基线时常用）：复制全局头并清 `FULL`，复制第一段元数据前的前缀，不复制各段映射 / 位图 / 数据，再写本节点本地头。local 后端无第二份文件，直接成功。
+本地还没有同名卷时，`prepare` 复制共享基线全局头并清 `FULL`，复制第一段元数据前的前缀，不复制各段映射、位图和数据。新本地头中，省略的缓存字段逐项从共享基线模板复制。显式传入 `inherit` 或 `0` 让本地副本的对应字段采用守护进程默认值。`attach` 自动创建本地层时，从模板复制两个字段。
+
+已有有效本地层时，`prepare` 只核对显式传入的缓存参数，与本地头原值不符就报错，不改写本地头。local 后端无第二份文件，`prepare` 不做操作，也不接受缓存参数。
 
 ### clone
 
-同机有源 local 时：整份复制 local（及 overlay 的 shared），再只改目标 local 身份与 `FOLLOW` / `DELTA` 等字段。本机只有 shared 源时：只复制 shared，不建目标 local，之后再 `prepare`。跟随见上一节；细则见 [control-plane.md](control-plane.md)。
+同机有源 local 时，`clone` 整份复制 local 和 shared，再改目标 local 身份与 `FOLLOW` / `DELTA` 等字段。本机只有 shared 源时，只复制共享基线，不建目标 local。两种路径都按父卷全局头和显式参数生成[子卷缓存模板](../operations/cubestorcli.md#clone)，忽略父卷的本地覆盖值。立即或稍后创建的本地副本都以子卷模板为初始值。跟随见上一节；细则见 [control-plane.md](control-plane.md)。
 
 ### sync
 

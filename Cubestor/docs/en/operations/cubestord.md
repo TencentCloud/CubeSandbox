@@ -60,9 +60,14 @@ Backend flags:
 --shared-cache off|all
 --shared-cache-max-io SIZE
 --local-prealloc-window SIZE
+--local-cache-policy writeback|writebehind|writearound
+--local-cache-writebehind-threads-max N     (1..=64, default 4)
+--local-cache-writebehind-threshold SIZE    (4K to 8M in 4K steps, default 4M)
 --local-block-remap[=BOOL]
 --reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC
 ```
+
+For both backends, the policy (default `writeback`) and threshold flags set [daemon defaults](configuration.md#local-cache-defaults). At first open, each Local Header field falls back directly to its daemon default if unset or invalid. The Global Header template does not participate at runtime. `inherit` and threshold `0` are `cubestorcli` volume options only. The worker limit applies to the whole daemon.
 
 Rate-limit options are documented in [configuration.md](configuration.md) (`0` = unlimited).
 

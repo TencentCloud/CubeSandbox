@@ -1029,6 +1029,761 @@ fn test_clone_from_shared_without_local_then_prepare() {
     assert_eq!(rc, 0, "prepared clone sync failed: {err}");
 }
 
+fn local_cache_config(env: &TestEnv, backend: &str) -> PathBuf {
+    let dirs = match backend {
+        "local" => format!("dir = {}", env.local.display()),
+        "overlay" => format!(
+            "local-dir = {}\nshared-dir = {}",
+            env.local.display(),
+            env.shared.display()
+        ),
+        "grpc" => format!(
+            "local-dir = {}\nshared-plugin-grpc = {}",
+            env.local.display(),
+            cubestor_shared_fs_grpc::spawn(&env.shared).unwrap()
+        ),
+        _ => unreachable!(),
+    };
+    let backend = if backend == "grpc" {
+        "overlay"
+    } else {
+        backend
+    };
+    let path = env.root.join("cubestord.conf");
+    fs::write(
+        &path,
+        format!(
+            "[backend]\ntype = {backend}\n{dirs}\n\
+             local-cache-policy = writearound\nlocal-cache-writebehind-threshold = 512K\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn cache_cli_ok(conf: &str, args: &[&str]) -> String {
+    let mut cmd = vec!["--config", conf];
+    cmd.extend_from_slice(args);
+    let (rc, out, err) = run_cli(&cmd);
+    assert_eq!(rc, 0, "{cmd:?}: {err}");
+    out
+}
+
+fn cache_cli_err(conf: &str, args: &[&str], expected: &str) {
+    let mut cmd = vec!["--config", conf];
+    cmd.extend_from_slice(args);
+    let (rc, _, err) = run_cli(&cmd);
+    assert_ne!(rc, 0, "{cmd:?}");
+    assert!(err.contains(expected), "{cmd:?}: {err}");
+}
+
+// A shared image has no local header at all, distinct from a local (inherit, 0).
+fn assert_cache_header(path: &Path, global: (u32, u32), local: Option<(u32, u32)>) {
+    let info = image_header(path);
+    assert_eq!(
+        (
+            info.global_cache_policy,
+            info.global_cache_writebehind_threshold
+        ),
+        global,
+        "global cache: {path:?}"
+    );
+    assert_eq!(info.local_header_present, local.is_some(), "{path:?}");
+    assert_eq!(
+        (
+            info.local_cache_policy,
+            info.local_cache_writebehind_threshold
+        ),
+        local.unwrap_or_default(),
+        "local cache: {path:?}"
+    );
+}
+
+fn assert_cache_info(section: &str, global: (u32, u32), local: (u32, u32)) {
+    for (prefix, (policy, threshold)) in [("global", global), ("local", local)] {
+        let mode = ["inherit", "writeback", "writebehind", "writearound"][policy as usize];
+        for line in [
+            format!("{prefix}_cache_policy {mode}"),
+            format!("{prefix}_cache_writebehind_threshold {threshold}"),
+        ] {
+            assert!(
+                section.lines().any(|s| s == line),
+                "missing {line}: {section}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_local_cache_create_import_clone_and_info() {
+    for backend in ["overlay", "grpc", "local"] {
+        let env = TestEnv::new("cache-create");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        let ok = |args: &[&str]| cache_cli_ok(conf, args);
+        let check = |name: &str, policy: u32, threshold: u32| {
+            let template = (policy, threshold);
+            assert_cache_header(&env.local.join(name), template, Some(template));
+            let out = ok(&["info", "--name", name]);
+            let local = if backend != "local" {
+                assert_cache_header(&env.shared.join(name), template, None);
+                let (local, shared) = out.split_once("layer shared\n").unwrap();
+                assert_cache_info(shared, template, (0, 0));
+                local
+            } else {
+                out.as_str()
+            };
+            assert_cache_info(local, template, template);
+        };
+
+        // Daemon defaults are not volume overrides, even with --config.
+        ok(&["create", "--size", "4K", "--name", "plain"]);
+        check("plain", 0, 0);
+        ok(&["clone", "plain", "plaincopy"]);
+        check("plaincopy", 0, 0);
+        ok(&[
+            "create",
+            "--size",
+            "4K",
+            "--name",
+            "base",
+            "--local-cache-policy",
+            "writebehind",
+            "--local-cache-writebehind-threshold=4K",
+        ]);
+        check("base", 2, 4096);
+        ok(&["resize", "--name", "base", "--size", "8K"]);
+        check("base", 2, 4096);
+        // Even a FULL Cubestor import creates a new image, not a clone.
+        let source = env.local.join("base");
+        assert_ne!(image_header(&source).global_flags & CUBESTOR_G_F_FULL, 0);
+        ok(&[
+            "import",
+            "--file",
+            source.to_str().unwrap(),
+            "--name",
+            "fresh",
+        ]);
+        check("fresh", 0, 0);
+        ok(&[
+            "import",
+            "--file",
+            source.to_str().unwrap(),
+            "--name",
+            "freshpolicy",
+            "--local-cache-policy=writeback",
+        ]);
+        check("freshpolicy", 1, 0);
+
+        let raw = env.root.join("disk.raw");
+        fs::write(&raw, [7u8; 4096]).unwrap();
+        let raw = raw.to_str().unwrap();
+        ok(&["import", "--file", raw, "--name", "plainimport"]);
+        check("plainimport", 0, 0);
+        ok(&[
+            "import",
+            "--file",
+            raw,
+            "--name",
+            "imported",
+            "--local-cache-policy=writeback",
+            "--local-cache-writebehind-threshold",
+            "8M",
+        ]);
+        check("imported", 1, 8 * 1024 * 1024);
+
+        // Omission copies each stored field; explicit inherit or zero clears only that field.
+        ok(&["clone", "base", "copy"]);
+        check("copy", 2, 4096);
+        ok(&["clone", "base", "policy", "--local-cache-policy=inherit"]);
+        check("policy", 0, 4096);
+        ok(&[
+            "clone",
+            "base",
+            "threshold",
+            "--local-cache-writebehind-threshold",
+            "0",
+        ]);
+        check("threshold", 2, 0);
+        ok(&[
+            "clone",
+            "base",
+            "both",
+            "--local-cache-policy",
+            "writearound",
+            "--local-cache-writebehind-threshold=12K",
+        ]);
+        check("both", 3, 12288);
+        check("base", 2, 4096);
+    }
+}
+
+#[test]
+fn test_local_cache_shared_only_import_then_prepare() {
+    let env = TestEnv::new("cache-shared-import");
+    let raw = env.root.join("disk.raw");
+    fs::write(&raw, [7u8; 4096]).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "import",
+        "--file",
+        raw.to_str().unwrap(),
+        "--dir",
+        env.shared.to_str().unwrap(),
+        "--name",
+        "imported",
+        "--local-cache-policy=writebehind",
+        "--local-cache-writebehind-threshold=32K",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let template = (2, 32768);
+    let local = env.local.join("imported");
+    assert!(!local.exists());
+    assert_cache_header(&env.shared.join("imported"), template, None);
+    let conf = local_cache_config(&env, "overlay");
+    cache_cli_ok(conf.to_str().unwrap(), &["prepare", "--name", "imported"]);
+    assert_cache_header(&local, template, Some(template));
+
+    // A second node can select its own daemon policy without changing the
+    // first node's copy or the shared template. The threshold stays independent.
+    let other = env.root.join("other-node");
+    fs::create_dir(&other).unwrap();
+    let other_conf = env.root.join("other.conf");
+    fs::write(&other_conf, format!(
+        "[backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\nlocal-cache-policy = writeback\n",
+        other.display(), env.shared.display()
+    )).unwrap();
+    cache_cli_ok(
+        other_conf.to_str().unwrap(),
+        &[
+            "prepare",
+            "--name",
+            "imported",
+            "--local-cache-policy=inherit",
+        ],
+    );
+    assert_cache_header(&other.join("imported"), template, Some((0, 32768)));
+    assert_cache_header(&local, template, Some(template));
+    assert_cache_header(&env.shared.join("imported"), template, None);
+}
+
+#[test]
+fn test_local_cache_overlay_sync_shared_only_clone_and_prepare() {
+    let env = TestEnv::new("cache-prepare");
+    let conf = local_cache_config(&env, "overlay");
+    check_cache_materialization(&env, conf.to_str().unwrap());
+}
+
+#[test]
+fn test_local_cache_plugin_sync_shared_only_clone_and_prepare() {
+    // Exercise the SharedStore clone and staged prepare paths via gRPC.
+    let env = TestEnv::new("cache-prepare-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    check_cache_materialization(&env, conf.to_str().unwrap());
+}
+
+fn check_cache_materialization(env: &TestEnv, conf: &str) {
+    let ok = |args: &[&str]| cache_cli_ok(conf, args);
+    ok(&[
+        "create",
+        "--size",
+        "4K",
+        "--name",
+        "source",
+        "--local-cache-policy=writebehind",
+        "--local-cache-writebehind-threshold",
+        "16K",
+    ]);
+    ok(&["sync", "--name", "source"]);
+    let template = (2, 16384);
+    assert_cache_header(&env.local.join("source"), template, Some(template));
+    assert_cache_header(&env.shared.join("source"), template, None);
+    ok(&[
+        "clone",
+        "source",
+        "withlocal",
+        "--follow",
+        "true",
+        "--local-cache-policy=inherit",
+    ]);
+    assert_cache_header(&env.local.join("withlocal"), (0, 16384), Some((0, 16384)));
+    assert_cache_header(&env.shared.join("withlocal"), (0, 16384), None);
+    fs::remove_file(env.local.join("source")).unwrap();
+
+    // A shared-only clone stores its own template before any local image exists.
+    for (name, flag, expected) in [
+        ("policy", "--local-cache-policy=writeback", (1, 16384)),
+        (
+            "threshold",
+            "--local-cache-writebehind-threshold=4K",
+            (2, 4096),
+        ),
+        ("inherit", "--local-cache-policy=inherit", (0, 16384)),
+        ("zero", "--local-cache-writebehind-threshold=0", (2, 0)),
+    ] {
+        ok(&["clone", "source", name, flag]);
+        let local = env.local.join(name);
+        assert!(!local.exists());
+        assert_cache_header(&env.shared.join(name), expected, None);
+        ok(&["prepare", "--name", name]);
+        assert_cache_header(&local, expected, Some(expected));
+    }
+    let child = env.local.join("child");
+    ok(&["clone", "source", "child"]);
+    assert!(!env.local.join("source").exists());
+    assert!(!child.exists());
+    assert_cache_header(&env.shared.join("child"), template, None);
+    // Only omitted fields fall back to Global, including when the other field
+    // explicitly requests the daemon default.
+    for (flag, expected) in [
+        ("--local-cache-policy=inherit", (0, 16384)),
+        ("--local-cache-writebehind-threshold=0", (2, 0)),
+        ("--local-cache-policy=writeback", (1, 16384)),
+        ("--local-cache-writebehind-threshold=4K", (2, 4096)),
+    ] {
+        ok(&["prepare", "--name", "child", flag]);
+        assert_cache_header(&child, template, Some(expected));
+        fs::remove_file(&child).unwrap();
+    }
+    ok(&[
+        "prepare",
+        "--name",
+        "child",
+        "--local-cache-policy",
+        "writeback",
+        "--local-cache-writebehind-threshold=64K",
+    ]);
+    assert_cache_header(&child, template, Some((1, 65536)));
+    let out = ok(&["info", "--name", "child"]);
+    let (local, shared) = out.split_once("layer shared\n").unwrap();
+    assert_cache_info(local, template, (1, 65536));
+    assert_cache_info(shared, template, (0, 0));
+    let original = fs::read(&child).unwrap();
+    ok(&["prepare", "--name", "child"]);
+    ok(&[
+        "prepare",
+        "--name",
+        "child",
+        "--local-cache-policy=writeback",
+    ]);
+    ok(&[
+        "prepare",
+        "--name",
+        "child",
+        "--local-cache-writebehind-threshold=65536",
+    ]);
+    for (flag, requested, stored) in [
+        (
+            "--local-cache-policy=writearound",
+            "writearound",
+            "writeback",
+        ),
+        ("--local-cache-writebehind-threshold=4K", "4096", "65536"),
+        (
+            "--local-cache-policy=writebehind",
+            "writebehind",
+            "writeback",
+        ),
+        ("--local-cache-writebehind-threshold=16K", "16384", "65536"),
+        ("--local-cache-policy=inherit", "inherit", "writeback"),
+        ("--local-cache-writebehind-threshold=0", "0", "65536"),
+    ] {
+        let (rc, _, err) = run_cli(&["--config", conf, "prepare", "--name", "child", flag]);
+        assert_ne!(rc, 0, "{flag}");
+        assert!(
+            err.contains(flag.split_once('=').unwrap().0)
+                && err.contains(&format!("requested {requested}, stored {stored}")),
+            "{err}"
+        );
+        assert_eq!(fs::read(&child).unwrap(), original);
+    }
+    ok(&["sync", "--name", "child"]);
+    assert_cache_header(&child, template, Some((1, 65536)));
+    assert_cache_header(&env.shared.join("child"), template, None);
+
+    // A parent's node-specific overrides must not follow its descendants.
+    ok(&["clone", "child", "grandchild"]);
+    assert_cache_header(&env.local.join("grandchild"), template, Some(template));
+    assert_cache_header(&env.shared.join("grandchild"), template, None);
+    ok(&["clone", "child", "partial", "--local-cache-policy=inherit"]);
+    assert_cache_header(&env.local.join("partial"), (0, 16384), Some((0, 16384)));
+    assert_cache_header(&env.shared.join("partial"), (0, 16384), None);
+
+    fs::remove_file(&child).unwrap();
+    ok(&["prepare", "--name", "child"]);
+    assert_cache_header(&child, template, Some(template));
+    fs::remove_file(&child).unwrap();
+    ok(&[
+        "prepare",
+        "--name",
+        "child",
+        "--local-cache-policy=inherit",
+        "--local-cache-writebehind-threshold=0",
+    ]);
+    // Matching daemon defaults are not a match for stored inheritance.
+    for flag in [
+        "--local-cache-policy=writearound",
+        "--local-cache-writebehind-threshold=512K",
+    ] {
+        cache_cli_err(conf, &["prepare", "--name", "child", flag], "stored");
+    }
+    assert_cache_header(&child, template, Some((0, 0)));
+    ok(&[
+        "prepare",
+        "--name",
+        "source",
+        "--local-cache-policy=writearound",
+        "--local-cache-writebehind-threshold",
+        "8192",
+    ]);
+    let source = env.local.join("source");
+    assert_cache_header(&source, template, Some((3, 8192)));
+
+    // A published image with a short local header must not be replaced by
+    // prepare, even when a complete shared baseline is available.
+    let offset = image_header(&source).local_header_begin as usize;
+    let mut bytes = fs::read(&source).unwrap();
+    let truncated = &bytes[..offset + CUBESTOR_HEADER_SIZE - 1];
+    assert!(cubestor::backend::overlay::format::load_image_bytes(truncated).is_err());
+    fs::write(&source, truncated).unwrap();
+    cache_cli_err(conf, &["prepare", "--name", "source"], "read local header");
+    assert_eq!(fs::read(&source).unwrap(), truncated);
+
+    // A fully readable zero page, in contrast, is an absent local header.
+    bytes[offset..offset + CUBESTOR_HEADER_SIZE].fill(0);
+    fs::write(&source, bytes).unwrap();
+    ok(&["prepare", "--name", "source"]);
+    assert_cache_header(&source, template, Some(template));
+}
+
+#[test]
+fn test_local_cache_local_prepare_distinguishes_values_from_options() {
+    let env = TestEnv::new("cache-local-prepare");
+    let conf = local_cache_config(&env, "local");
+    let conf = conf.to_str().unwrap();
+    cache_cli_ok(conf, &["prepare", "--name", "--local-cache-test"]);
+    for flag in [
+        "--local-block-remap",
+        "--local-block-remap=true",
+        "--local-block-remap=false",
+    ] {
+        cache_cli_ok(conf, &["prepare", "--name", "vol", flag]);
+        cache_cli_ok(conf, &["local", "prepare", flag, "--name", "vol"]);
+    }
+    cache_cli_ok(
+        conf,
+        &["prepare", "--local-block-remap", "false", "--name", "vol"],
+    );
+    assert!(!env.local.join("vol").exists());
+    cache_cli_err(
+        conf,
+        &["prepare", "--local-block-remap=bad"],
+        "invalid boolean",
+    );
+    for flag in [
+        "--local-cache-policy=writebehind",
+        "--local-cache-policy=inherit",
+        "--local-cache-writebehind-threshold=0",
+    ] {
+        cache_cli_err(
+            conf,
+            &[
+                "prepare",
+                "--name",
+                "--local-cache-test",
+                "--local-block-remap",
+                flag,
+            ],
+            "local-cache",
+        );
+    }
+    cache_cli_err(
+        conf,
+        &["prepare", "--name", "vol", "--unknown"],
+        "unknown option",
+    );
+    cache_cli_err(conf, &["prepare", "--name"], "needs a value");
+}
+
+#[test]
+fn test_local_cache_invalid_options_leave_no_images() {
+    for backend in ["overlay", "local"] {
+        let env = TestEnv::new("cache-invalid");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        let reject = |args: &[&str]| {
+            cache_cli_err(conf, args, "local-cache");
+            assert!(!env.local.join("bad").exists());
+            assert!(!env.shared.join("bad").exists());
+        };
+        for flag in [
+            "--local-cache-policy=invalid",
+            "--local-cache-policy=writethrough",
+            "--local-cache-writebehind-threshold=1K",
+            "--local-cache-writebehind-threshold=4097",
+            "--local-cache-writebehind-threshold=9M",
+            "--local-cache-writebehind-threshold=4G",
+        ] {
+            reject(&["create", "--size", "4K", "--name", "bad", flag]);
+        }
+        let raw = env.root.join("disk.raw");
+        fs::write(&raw, [7u8; 4096]).unwrap();
+        reject(&[
+            "import",
+            "--file",
+            raw.to_str().unwrap(),
+            "--name",
+            "bad",
+            "--local-cache-policy",
+            "invalid",
+        ]);
+        cache_cli_ok(conf, &["create", "--size", "4K", "--name", "base"]);
+        let misaligned = "--local-cache-writebehind-threshold=5K";
+        reject(&["clone", "base", "bad", misaligned]);
+        assert_cache_header(&env.local.join("base"), (0, 0), Some((0, 0)));
+        if backend == "overlay" {
+            cache_cli_ok(conf, &["sync", "--name", "base"]);
+            fs::remove_file(env.local.join("base")).unwrap();
+            reject(&["prepare", "--name", "base", misaligned]);
+            assert!(!env.local.join("base").exists());
+            assert_cache_header(&env.shared.join("base"), (0, 0), None);
+        }
+    }
+    for flag in [
+        "--local-cache-policy=writeback",
+        "--local-cache-writebehind-threshold=4K",
+    ] {
+        let (rc, _, err) = run_cli(&["--frontend", "nbd", "attach", flag]);
+        assert_ne!(rc, 0);
+        assert!(
+            err.contains("unknown option") && err.contains(flag),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn test_local_cache_writearound_rejects_small_blocks_before_creation() {
+    use cubestor::backend::overlay::format::{
+        CUBESTOR_LOCAL_OFF_CACHE_POLICY, CUBESTOR_OFF_CACHE_POLICY,
+    };
+
+    for backend in ["local", "overlay", "grpc"] {
+        let env = TestEnv::new("cache-small-blocks");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        let ok = |args: &[&str]| cache_cli_ok(conf, args);
+        let reject = |args: &[&str]| {
+            cache_cli_err(conf, args, "writearound requires");
+            assert!(!env.local.join("bad").exists());
+            assert!(!env.shared.join("bad").exists());
+        };
+        let around = "--local-cache-policy=writearound";
+        reject(&[
+            "create",
+            "--name",
+            "bad",
+            "--size",
+            "4K",
+            "--block-size",
+            "512",
+            around,
+        ]);
+
+        // The configured daemon default is writearound, but inheritance stays unresolved.
+        ok(&[
+            "create",
+            "--name",
+            "base",
+            "--size",
+            "4K",
+            "--block-size",
+            "512",
+        ]);
+        let base = env.local.join("base");
+        assert_cache_header(&base, (0, 0), Some((0, 0)));
+        reject(&[
+            "import",
+            "--file",
+            base.to_str().unwrap(),
+            "--name",
+            "bad",
+            around,
+        ]);
+        reject(&["clone", "base", "bad", around]);
+
+        // Only Global supplies the clone default, even if Local is compatible.
+        let patch_global = |path: &Path| {
+            let mut image = fs::read(path).unwrap();
+            image[CUBESTOR_OFF_CACHE_POLICY..CUBESTOR_OFF_CACHE_POLICY + 4]
+                .copy_from_slice(&3u32.to_ne_bytes());
+            fs::write(path, image).unwrap();
+        };
+        patch_global(&base);
+        if backend != "local" {
+            patch_global(&env.shared.join("base"));
+        }
+        reject(&["clone", "base", "bad"]);
+        ok(&["clone", "base", "reset", "--local-cache-policy=inherit"]);
+        assert_cache_header(&env.local.join("reset"), (0, 0), Some((0, 0)));
+        if backend == "local" {
+            continue;
+        }
+
+        // A ready layer still validates its own stored policy.
+        let mut image = fs::read(&base).unwrap();
+        let policy =
+            image_header(&base).local_header_begin as usize + CUBESTOR_LOCAL_OFF_CACHE_POLICY;
+        image[policy..policy + 4].copy_from_slice(&3u32.to_ne_bytes());
+        fs::write(&base, &image).unwrap();
+        reject(&["prepare", "--name", "base"]);
+        assert_eq!(fs::read(&base).unwrap(), image);
+        fs::remove_file(&base).unwrap();
+
+        // With no local parent the same invalid template must fail before publication.
+        reject(&["clone", "base", "bad"]);
+        reject(&["prepare", "--name", "base"]);
+        assert!(!base.exists());
+        fs::write(&base, [0u8; CUBESTOR_HEADER_SIZE]).unwrap();
+        reject(&["prepare", "--name", "base", around]);
+        assert_eq!(fs::read(&base).unwrap(), [0u8; CUBESTOR_HEADER_SIZE]);
+        ok(&["prepare", "--name", "base", "--local-cache-policy=inherit"]);
+        assert_cache_header(&base, (3, 0), Some((0, 0)));
+        ok(&["prepare", "--name", "base"]);
+    }
+}
+
+#[test]
+fn test_local_cache_sync_rejects_short_shared_header_before_publish() {
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("cache-sync-short");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        cache_cli_ok(
+            conf,
+            &[
+                "create",
+                "--name",
+                "base",
+                "--size",
+                "4K",
+                "--local-cache-policy=writebehind",
+            ],
+        );
+        let local = env.local.join("base");
+        let shared = env.shared.join("base");
+        let end = image_header(&shared).local_header_begin + CUBESTOR_HEADER_SIZE as u64;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&shared)
+            .unwrap()
+            .set_len(end - 1)
+            .unwrap();
+        let before = (fs::read(&local).unwrap(), fs::read(&shared).unwrap());
+        cache_cli_err(conf, &["sync", "--name", "base"], "read local header");
+        assert_eq!(fs::read(&local).unwrap(), before.0);
+        assert_eq!(fs::read(&shared).unwrap(), before.1);
+    }
+}
+
+#[test]
+fn test_local_cache_plugin_publishes_repairs_only_after_successful_check() {
+    let env = TestEnv::new("cache-fix-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    let conf = conf.to_str().unwrap();
+    cache_cli_ok(conf, &["create", "--name", "base", "--size", "4K"]);
+    let shared = env.shared.join("base");
+    let local = env.local.join("base");
+    let original = fs::read(&shared).unwrap();
+    let mut local_bytes = fs::read(&local).unwrap();
+    // A valid but misplaced local page is repairable on the shared side.
+    let off = image_header(&shared).local_header_begin as usize;
+    let page = off..off + CUBESTOR_HEADER_SIZE;
+    let mut misplaced = original.clone();
+    misplaced[page.clone()].copy_from_slice(&local_bytes[page]);
+    fs::write(&shared, &misplaced).unwrap();
+
+    local_bytes[CUBESTOR_OFF_MAGIC] ^= 1;
+    fs::write(&local, &local_bytes).unwrap();
+    let (rc, out, err) = run_cli(&["--config", conf, "check", "--fix", "--name", "base"]);
+    assert_eq!(rc, 2, "{out} {err}");
+    assert_eq!(fs::read(&shared).unwrap(), misplaced);
+
+    local_bytes[CUBESTOR_OFF_MAGIC] ^= 1;
+    fs::write(&local, local_bytes).unwrap();
+    cache_cli_ok(conf, &["check", "--fix", "--name", "base"]);
+    assert_eq!(fs::read(&shared).unwrap(), original);
+}
+
+#[test]
+fn test_local_cache_plugin_rejects_invalid_shared_layout_before_staging() {
+    let env = TestEnv::new("cache-invalid-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    let conf = conf.to_str().unwrap();
+    cache_cli_ok(conf, &["create", "--name", "base", "--size", "4K"]);
+    let path = env.shared.join("base");
+    let dest = env.root.join("export.raw");
+    let offset = image_header(&path).local_header_begin as usize;
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[offset] = 1; // Nonempty local page with an invalid header size.
+    fs::write(&path, &bytes).unwrap();
+    let reason = "unsupported cubestor local header size";
+    for args in [
+        &["diff", "--layer", "base"][..],
+        &["export", "base", dest.to_str().unwrap()],
+    ] {
+        cache_cli_err(conf, args, reason);
+    }
+    assert!(!dest.exists());
+    for args in [
+        &["check", "--name", "base"][..],
+        &["check", "--fix", "--name", "base"],
+    ] {
+        let mut cmd = vec!["--config", conf];
+        cmd.extend_from_slice(args);
+        let (rc, out, err) = run_cli(&cmd);
+        assert_eq!(rc, 2, "{cmd:?}: {out} {err}");
+        assert!(out.contains(reason), "{out}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    fs::remove_file(env.local.join("base")).unwrap();
+    cache_cli_err(conf, &["prepare", "--name", "base"], reason);
+    assert!(!env.local.join("base").exists());
+}
+
+#[test]
+fn test_local_cache_short_shared_header_is_not_an_absent_header() {
+    let env = TestEnv::new("cache-short-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    let conf = conf.to_str().unwrap();
+    cache_cli_ok(conf, &["create", "--name", "base", "--size", "4K"]);
+    fs::remove_file(env.local.join("base")).unwrap();
+    let path = env.shared.join("base");
+    let info = image_header(&path);
+    // A sparse but fully readable zero page is valid.
+    cache_cli_ok(conf, &["info", "--name", "base"]);
+    let len = info.local_header_begin + CUBESTOR_HEADER_SIZE as u64 - 1;
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+    let file = path.to_str().unwrap();
+    for args in [
+        &["info", "--name", "base"][..],
+        &["info", "--size", "--name", "base"],
+        &["clone", "base", "copy"],
+        &["prepare", "--name", "base"],
+        &["check", "--fix", "--file", file],
+        &["diff", file, file],
+    ] {
+        cache_cli_err(conf, args, "read local header");
+    }
+    assert_eq!(fs::metadata(&path).unwrap().len(), len);
+    assert!(!env.local.join("base").exists());
+    assert!(!env.shared.join("copy").exists());
+}
+
 #[test]
 fn test_priority_type_reclaim_and_prepare() {
     let env = TestEnv::new("priority-reclaim");
@@ -1061,13 +1816,40 @@ fn test_priority_type_reclaim_and_prepare() {
         ])
     };
 
-    let (rc, _, err) = create("source", &["--type", "snapshot"]);
+    let (rc, _, err) = create(
+        "source",
+        &[
+            "--type",
+            "snapshot",
+            "--local-cache-policy",
+            "writebehind",
+            "--local-cache-writebehind-threshold",
+            "256K",
+        ],
+    );
     assert_eq!(rc, 0, "{err}");
     assert_eq!(image_header(&env.local.join("source")).priority, 10);
     assert_eq!(image_header(&env.shared.join("source")).priority, 0);
     let (rc, _, err) = sync("source");
     assert_eq!(rc, 0, "{err}");
     assert_eq!(image_header(&env.shared.join("source")).priority, 10);
+    let template = (2, 256 * 1024);
+    fs::remove_file(env.local.join("source")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "source",
+        "--local-cache-policy=writeback",
+        "--local-cache-writebehind-threshold=0",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let (rc, _, err) = sync("source");
+    assert_eq!(rc, 0, "{err}");
+    assert_cache_header(&env.shared.join("source"), template, None);
 
     let (rc, _, err) = run_cli(&[
         "clone",
@@ -1160,7 +1942,7 @@ fn test_priority_type_reclaim_and_prepare() {
     assert!(out.contains("action=delete"), "{out}");
     assert!(!env.local.join("orphanlow").exists());
     assert!(!env.local.join("orphanhigh").exists());
-    assert!(env.local.join("source").exists());
+    assert_cache_header(&env.local.join("source"), template, Some((1, 0)));
 
     let available =
         cubestor::backend::overlay::reclaim::filesystem_available_bytes(&env.local).unwrap();
@@ -1194,6 +1976,7 @@ fn test_priority_type_reclaim_and_prepare() {
     ]);
     assert_eq!(rc, 0, "{err}");
     assert_eq!(image_header(&env.local.join("source")).priority, 10);
+    assert_cache_header(&env.local.join("source"), template, Some(template));
 }
 
 #[test]
@@ -1478,18 +2261,27 @@ fn test_high_concurrency_pipelined_rw_and_malformed_clients() {
 #[ignore = "requires root and free kernel /dev/nbd200..500"]
 fn test_kernel_nbd_attach_mmap_devices_and_detach_fence() {
     let env = TestEnv::new("kattach");
-    let (rc, _, err) = run_cli(&[
-        "create",
-        "--size",
-        "2M",
-        "--dir",
-        env.shared.to_str().unwrap(),
-        "--local-dir",
-        env.local.to_str().unwrap(),
-        "--name",
-        "kvol",
-    ]);
-    assert_eq!(rc, 0, "{err}");
+    let config = env.root.join("attach.conf");
+    fs::write(&config, format!(
+        "[frontend]\ntype = nbd\nlisten = {}\n[backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\n",
+        env.listen(), env.local.display(), env.shared.display()
+    )).unwrap();
+    let conf = config.to_str().unwrap();
+    cache_cli_ok(
+        conf,
+        &[
+            "create",
+            "--size",
+            "2M",
+            "--name",
+            "kvol",
+            "--local-cache-policy=writebehind",
+            "--local-cache-writebehind-threshold=16K",
+        ],
+    );
+    cache_cli_ok(conf, &["sync", "--name", "kvol"]);
+    // Force attach to materialize the published template, without a manual prepare.
+    fs::remove_file(env.local.join("kvol")).unwrap();
 
     let mut child = Command::new(srv_bin())
         .args([
@@ -1537,6 +2329,8 @@ fn test_kernel_nbd_attach_mmap_devices_and_detach_fence() {
     let dev = chosen_dev.expect("find free /dev/nbdN in 200..500");
 
     let (rc, out, err) = run_cli(&[
+        "--config",
+        conf,
         "--frontend",
         "nbd",
         "attach",
@@ -1615,6 +2409,7 @@ fn test_kernel_nbd_attach_mmap_devices_and_detach_fence() {
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     let status = child.wait().unwrap();
     assert!(status.success());
+    assert_cache_header(&env.local.join("kvol"), (2, 16384), Some((2, 16384)));
 }
 
 #[test]

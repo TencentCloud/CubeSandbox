@@ -36,23 +36,25 @@ use std::time::Duration;
 
 use cubestor::backend::overlay::format::{
     align4096, alloc_page_count, alloc_page_for_block, alloc_set, alloc_test, apply_local_header,
-    bitmap_bytes, chunk_alloc_bitmap_begin, chunk_crc_begin, chunk_data_begin,
+    bitmap_bytes, cache_policy_name, chunk_alloc_bitmap_begin, chunk_crc_begin, chunk_data_begin,
     chunk_delta_bitmap_begin, chunk_map_begin, chunk_meta_begin, crc32c, crc32c_zero_page,
     crc_bytes, cubestor_block as block_index, cubestor_is_block as is_block,
     cubestor_is_cached as is_cached, data_alignment, decode_u32s, encode_u32s, header_load,
     local_header_update, local_header_written, map_bytes, new_volume_uuid, parse_size, patch_u32,
     patch_u64, set_global_flag, set_name, store_crc32c, unix_time, valid_block_size,
-    valid_export_name as valid_name, volume_image_len, CubestorInfo as CubestorHeader,
-    CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED, CUBESTOR_G_F_FULL,
-    CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN, CUBESTOR_L_F_DELTA,
-    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
-    CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_LAST_SYNC_TIME,
+    valid_export_name as valid_name, volume_image_len, CacheTemplate,
+    CubestorInfo as CubestorHeader, CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED,
+    CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN,
+    CUBESTOR_L_F_DELTA, CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW,
+    CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC, CUBESTOR_MAX_BLOCK_SIZE,
+    CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY, CUBESTOR_OFF_LAST_SYNC_TIME,
     CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
     CUBESTOR_ZERO,
 };
 use cubestor::backend::overlay::shared::{
     read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
 };
+use cubestor::backend::overlay::{LocalCacheOptions, LocalCachePolicy, WriteBehindConfig};
 use cubestor::frontend::nbd::protocol::{
     read_msg_or_eof, write_all_intr, NBD_CMD_DISC, NBD_CMD_FLUSH, NBD_FLAG_C_FIXED_NEWSTYLE,
     NBD_FLAG_C_NO_ZEROES, NBD_FLAG_HAS_FLAGS, NBD_FLAG_READ_ONLY, NBD_FLAG_SEND_FLUSH,
@@ -513,6 +515,33 @@ fn need<'a>(args: &'a [String], i: &mut usize) -> &'a str {
     &args[*i]
 }
 
+fn parse_cache_option(args: &[String], i: &mut usize, cache: &mut LocalCacheOptions) -> bool {
+    let mut parts = args[*i].splitn(2, '=');
+    let flag = parts.next().unwrap();
+    match flag {
+        "--local-cache-policy" => {
+            let value = parts.next().unwrap_or_else(|| need(args, i));
+            cache.policy = Some(if value == "inherit" {
+                0
+            } else {
+                LocalCachePolicy::parse(value).unwrap_or_else(|e| die(format!("{flag}: {e}")))
+                    as u32
+            });
+        }
+        "--local-cache-writebehind-threshold" => {
+            let value = parts.next().unwrap_or_else(|| need(args, i));
+            let bytes = parse_size(value).unwrap_or_else(|e| die(format!("{flag}: {}", e.message)));
+            if bytes != 0 {
+                WriteBehindConfig::validate_threshold(bytes)
+                    .unwrap_or_else(|e| die(format!("{flag}: {e}")));
+            }
+            cache.writebehind_threshold = Some(bytes as u32);
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn parse_priority(raw: &str) -> u32 {
     match raw.parse::<u32>() {
         Ok(value) => value,
@@ -599,22 +628,27 @@ fn load_info(fd: RawFd, path: &str) -> CubestorHeader {
 }
 
 fn load_info_sink(shared: &dyn SharedSink, path: &str) -> CubestorHeader {
+    decode_info_sink(shared, path).unwrap_or_else(|error| die(format!("{path}: {error}")))
+}
+
+// Keep malformed metadata distinct from I/O errors for check's fatal status.
+fn decode_info_sink(
+    shared: &dyn SharedSink,
+    path: &str,
+) -> Result<CubestorHeader, cubestor::Error> {
     let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
     shared
         .read_exact(0, &mut raw)
         .unwrap_or_else(|error| die_io(format!("read header {path}"), error));
-    let mut info =
-        header_load(&raw).unwrap_or_else(|error| die(format!("{path}: {}", error.message)));
+    let mut info = header_load(&raw)?;
     let mut local = [0u8; CUBESTOR_HEADER_SIZE];
-    if shared
+    shared
         .read_exact(info.local_header_begin, &mut local)
-        .is_ok()
-        && local_header_written(&local)
-    {
-        apply_local_header(&mut info, &local)
-            .unwrap_or_else(|error| die(format!("{path}: {}", error.message)));
+        .unwrap_or_else(|error| die_io(format!("read local header {path}"), error));
+    if local_header_written(&local) {
+        apply_local_header(&mut info, &local)?;
     }
-    info
+    Ok(info)
 }
 
 fn load_map_sink(shared: &dyn SharedSink, info: &CubestorHeader, path: &str) -> Vec<u32> {
@@ -1113,6 +1147,7 @@ fn cmd_create(args: &[String]) {
     let mut block_size = CUBESTOR_BLOCK_SIZE;
     let mut journal_size = 0u64;
     let mut verify = false;
+    let mut cache = LocalCacheOptions::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -1126,12 +1161,16 @@ fn cmd_create(args: &[String]) {
             "--block-size" => block_size = parse_block_size(need(args, &mut i)),
             "--journal-size" => journal_size = parse_journal_size(need(args, &mut i)),
             "--verify" => verify = true,
+            _ if parse_cache_option(args, &mut i, &mut cache) => {}
             other => die(format!("unknown option '{other}'")),
         }
         i += 1;
     }
 
     let priority = resolve_volume_priority(priority_arg, type_arg);
+    cache
+        .validate_block_size(block_size, 0)
+        .unwrap_or_else(|e| die(e.message));
     let local_dir = pick(local_dir, default_local());
     let shared = match nonempty(dir).or_else(|| nonempty(default_create_dir(DirFamily::Image))) {
         Some(path) => SharedEnd::Directory(path.to_string()),
@@ -1180,6 +1219,7 @@ fn cmd_create(args: &[String]) {
     if let Err(e) = local_replace_block(local, name) {
         die(e);
     }
+    cache.resolve(&info).initialize_volume(&mut info);
     let _shared_guard = match &shared {
         SharedEnd::Directory(dir) => {
             CreatedShared::Fd(match create_sparse_image(dir, name, &info, false) {
@@ -1570,42 +1610,56 @@ fn copy_store_volume(
     store: &Arc<dyn SharedStore>,
     src_name: &str,
     dst_name: &str,
+    patch: Option<CacheTemplate>,
 ) -> Result<(), String> {
-    match store.clone_volume(src_name, dst_name) {
-        Ok(()) => return Ok(()),
-        Err(error) if matches!(error.errno, libc::ENOTSUP | libc::ENOSYS) => {}
+    let (dst, source) = match store.clone_volume(src_name, dst_name) {
+        Ok(()) if patch.is_none() => return Ok(()),
+        Ok(()) => (store.open_volume(dst_name, true), None),
+        Err(error) if matches!(error.errno, libc::ENOTSUP | libc::ENOSYS) => {
+            let src = store
+                .open_volume(src_name, false)
+                .map_err(|error| store_error(&format!("open shared {src_name}"), error))?;
+            let len = src
+                .get_size()
+                .map_err(|error| format!("stat shared {src_name}: {error}"))?;
+            let dst = store
+                .create_volume(dst_name, len)
+                .map_err(|error| store_error(&format!("create shared {dst_name}"), error))?;
+            (Ok(dst), Some(src))
+        }
         Err(error) => {
             return Err(store_error(
                 &format!("clone shared {src_name} -> {dst_name}"),
                 error,
             ));
         }
-    }
-    let src = store
-        .open_volume(src_name, false)
-        .map_err(|error| store_error(&format!("open shared {src_name}"), error))?;
-    let len = src
-        .get_size()
-        .map_err(|error| format!("stat shared {src_name}: {error}"))?;
-    let dst = store
-        .create_volume(dst_name, len)
-        .map_err(|error| store_error(&format!("create shared {dst_name}"), error))?;
-    if let Err(error) = copy_volume_image(src.as_ref(), dst.as_ref()) {
-        drop(dst);
+    };
+    // Both paths now own a newly created destination. Never remove a pre-existing
+    // volume on a failed clone/create, but roll back a failed header patch.
+    let result = (|| {
+        let dst = dst.map_err(|error| store_error(&format!("open shared {dst_name}"), error))?;
+        if let Some(src) = source {
+            copy_volume_image(src.as_ref(), dst.as_ref())?;
+        }
+        if let Some(template) = patch {
+            volume_write(
+                dst.as_ref(),
+                CUBESTOR_OFF_CACHE_POLICY as u64,
+                &template.bytes(),
+            )
+            .map_err(|error| format!("write cache template {dst_name}: {error}"))?;
+        }
+        dst.sync_data()
+            .map_err(|error| format!("fdatasync shared {dst_name}: {error}"))?;
+        store
+            .sync_namespace()
+            .map_err(|error| format!("fsync shared: {}", error.message))
+    })();
+    if result.is_err() {
         let _ = store.remove_volume(dst_name);
         let _ = store.sync_namespace();
-        return Err(error);
     }
-    if let Err(error) = dst.sync_data() {
-        drop(dst);
-        let _ = store.remove_volume(dst_name);
-        let _ = store.sync_namespace();
-        return Err(format!("fdatasync shared {dst_name}: {error}"));
-    }
-    store
-        .sync_namespace()
-        .map_err(|error| format!("fsync shared: {}", error.message))?;
-    Ok(())
+    result
 }
 
 struct StagedShared {
@@ -1635,10 +1689,31 @@ fn copy_volume_to_fd(
     Ok(())
 }
 
-fn stage_shared_volume(store: &dyn SharedStore, name: &str, metadata_only: bool) -> StagedShared {
+fn stage_shared_volume(
+    store: &dyn SharedStore,
+    name: &str,
+    prepare_cache: Option<LocalCacheOptions>,
+) -> StagedShared {
+    try_stage_shared_volume(store, name, prepare_cache)
+        .unwrap_or_else(|error| die(format!("shared {name}: {}", error.message)))
+}
+
+fn try_stage_shared_volume(
+    store: &dyn SharedStore,
+    name: &str,
+    prepare_cache: Option<LocalCacheOptions>,
+) -> Result<StagedShared, cubestor::Error> {
     let volume = store
         .open_volume(name, false)
         .unwrap_or_else(|error| die(store_error(&format!("open shared {name}"), error)));
+    // Never substitute a partial copy for an undecodable image: check --fix
+    // can publish the staged file back to the store.
+    let info = decode_info_sink(&VolSink(volume.as_ref()), &format!("shared {name}"))?;
+    if let Some(cache) = prepare_cache {
+        // Validate before creating the directory: die() in materialize_local
+        // would bypass StagedShared::drop. The copied header is checked again.
+        cache.validate_block_size(info.block_size, info.global_cache_policy)?;
+    }
     let len = volume
         .get_size()
         .unwrap_or_else(|error| die_io(format!("stat shared {name}"), error));
@@ -1664,14 +1739,11 @@ fn stage_shared_volume(store: &dyn SharedStore, name: &str, metadata_only: bool)
             io::Error::last_os_error(),
         );
     }
-    let copy_prefix = |info: &CubestorHeader| {
-        let prefix = info.chunk_meta_offset.min(len);
-        copy_volume_to_fd(volume.as_ref(), fd.as_raw_fd(), 0, prefix)
-            .unwrap_or_else(|error| die_io(format!("read shared {name}"), error));
-        if metadata_only {
-            return;
-        }
-        let map = load_map_sink(&VolSink(volume.as_ref()), info, &format!("shared {name}"));
+    let prefix = info.chunk_meta_offset.min(len);
+    copy_volume_to_fd(volume.as_ref(), fd.as_raw_fd(), 0, prefix)
+        .unwrap_or_else(|error| die_io(format!("read shared {name}"), error));
+    if prepare_cache.is_none() {
+        let map = load_map_sink(&VolSink(volume.as_ref()), &info, &format!("shared {name}"));
         let block_bytes = info.block_size as u64;
         let bitmap_len = bitmap_bytes(info.nentries) as usize;
         for chunk in 0..info.chunk_count.max(1) as usize {
@@ -1698,7 +1770,7 @@ fn stage_shared_volume(store: &dyn SharedStore, name: &str, metadata_only: bool)
                 });
             let start = chunk * info.nentries as usize;
             let end = start + info.nentries as usize;
-            for blk in volume_blocks_to_copy(info, &map[start..end], &bitmap) {
+            for blk in volume_blocks_to_copy(&info, &map[start..end], &bitmap) {
                 let off = chunk_data_begin(
                     info.chunk_meta_offset,
                     info.chunk_meta_bytes,
@@ -1718,17 +1790,9 @@ fn stage_shared_volume(store: &dyn SharedStore, name: &str, metadata_only: bool)
                 .unwrap_or_else(|error| die_io(format!("read shared {name}"), error));
             }
         }
-    };
-    match read_volume_header(volume.as_ref()) {
-        Ok(info) => copy_prefix(&info),
-        Err(_) => {
-            let n = len.min(64 * 1024 * 1024);
-            copy_volume_to_fd(volume.as_ref(), fd.as_raw_fd(), 0, n)
-                .unwrap_or_else(|error| die_io(format!("read shared {name}"), error));
-        }
     }
     fsync_fd_timed(fd.as_raw_fd(), &path.display().to_string());
-    StagedShared { dir }
+    Ok(StagedShared { dir })
 }
 
 fn publish_staged_volume(store: &dyn SharedStore, name: &str, staged: &Path) {
@@ -2156,6 +2220,7 @@ fn cmd_import(args: &[String], overlay: bool) {
     let mut block_size_arg: Option<u32> = None;
     let mut journal_size = 0u64;
     let mut verify = false;
+    let mut cache = LocalCacheOptions::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -2169,6 +2234,7 @@ fn cmd_import(args: &[String], overlay: bool) {
             "--block-size" => block_size_arg = Some(parse_block_size(need(args, &mut i))),
             "--journal-size" => journal_size = parse_journal_size(need(args, &mut i)),
             "--verify" => verify = true,
+            _ if parse_cache_option(args, &mut i, &mut cache) => {}
             other => die(format!("unknown option '{other}'")),
         }
         i += 1;
@@ -2197,9 +2263,6 @@ fn cmd_import(args: &[String], overlay: bool) {
     let (Some(file), Some(name)) = (file, name) else {
         die("import needs --file, --dir, and --name");
     };
-    if overlay && local_dir.is_none() {
-        die("import needs --local-dir");
-    }
     check_valid_name(name);
     if let Some(local) = local_dir {
         if shared_same_as_local(local, &shared) {
@@ -2210,6 +2273,9 @@ fn cmd_import(args: &[String], overlay: bool) {
 
     let source = open_import_source(file);
     let block_size = block_size_arg.unwrap_or_else(|| import_source_default_block_size(&source));
+    cache
+        .validate_block_size(block_size, 0)
+        .unwrap_or_else(|e| die(e.message));
     let virtual_size = import_source_virtual_size(&source);
     if virtual_size == 0 || virtual_size % (block_size as u64) != 0 {
         die(format!(
@@ -2240,6 +2306,8 @@ fn cmd_import(args: &[String], overlay: bool) {
     let imported_at = unix_time();
     info.last_sync_time = imported_at;
     info.last_meta_write_time = imported_at;
+    // An import is a new volume even for a FULL Cubestor source.
+    cache.resolve(&info).initialize_volume(&mut info);
 
     let (blocks, _shared_guard) = match &shared {
         SharedEnd::Directory(dir) => {
@@ -2449,11 +2517,11 @@ impl CloneSide {
         }
     }
 
-    /// Copy the source byte for byte. A shared clone stops there. A local clone
-    /// then rewrites only its local header and clears the copied delta bitmap.
+    /// A shared clone only patches changed template fields. A local clone
+    /// also initializes its local header and clears the copied delta bitmap.
     /// The bitmap starts empty so follow still tracks the parent; `DELTA` is
     /// set only when that parent was already a synced baseline.
-    fn copy_in_place(&self) -> Result<(), String> {
+    fn copy_in_place(&self, template: Option<CacheTemplate>) -> Result<(), String> {
         let src_fd = self.src_fd.as_raw_fd();
         let copy_size = if self.is_local {
             fdatasync_fd(src_fd).map_err(|e| format!("fdatasync {}: {e}", self.src_path))?;
@@ -2482,6 +2550,14 @@ impl CloneSide {
             copy_range_timed(src_fd, dst_fd.as_raw_fd(), 0, copy_size)?;
         }
         if !self.is_local {
+            if let Some(template) = template {
+                pwrite_full(
+                    dst_fd.as_raw_fd(),
+                    &template.bytes(),
+                    CUBESTOR_OFF_CACHE_POLICY as u64,
+                )
+                .map_err(|e| format!("write cache template {}: {e}", self.dst_path))?;
+            }
             return Ok(());
         }
 
@@ -2493,6 +2569,8 @@ impl CloneSide {
         info.uuid = self.uuid;
         info.base_uuid = self.base_uuid;
         info.priority = self.priority;
+        let template = template.unwrap_or_else(|| info.cache_template());
+        template.initialize_volume(&mut info);
         info.sync_state = CUBESTOR_SYNC_UNSYNCED;
         let mut local_flags = 0;
         if self.follow {
@@ -2526,11 +2604,12 @@ impl CloneSide {
             .map_err(|e| format!("clear delta bitmap {}: {e}", self.dst_path))?;
         }
         // The copy already holds the source global header, including fields
-        // this version does not define. Only priority changes on the local clone.
+        // this version does not define. Patch only priority and the template.
         let mut global = [0u8; CUBESTOR_HEADER_SIZE];
         pread_full(dst_fd.as_raw_fd(), &mut global, 0)
             .map_err(|e| format!("read global header {}: {e}", self.dst_path))?;
         patch_u32(&mut global, CUBESTOR_OFF_PRIORITY, self.priority);
+        template.patch_global(&mut global);
         pwrite_full(dst_fd.as_raw_fd(), &global, 0)
             .map_err(|e| format!("write global header {}: {e}", self.dst_path))?;
         let mut local = [0u8; CUBESTOR_HEADER_SIZE];
@@ -2543,6 +2622,14 @@ impl CloneSide {
     }
 }
 
+fn clone_template(cache: LocalCacheOptions, parent: &CubestorHeader) -> CacheTemplate {
+    cache
+        .validate_block_size(parent.block_size, parent.global_cache_policy)
+        .unwrap_or_else(|e| die(e.message));
+    cache.resolve(parent)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn clone_through_store(
     local_dir: &str,
     store: &Arc<dyn SharedStore>,
@@ -2551,6 +2638,7 @@ fn clone_through_store(
     dst_name: &str,
     priority: u32,
     follow: bool,
+    cache: LocalCacheOptions,
 ) {
     if shared_same_as_local(
         local_dir,
@@ -2572,13 +2660,15 @@ fn clone_through_store(
         Err(error) => die_io(format!("stat {local_src}"), error),
     };
     if !local_src_exists {
+        let template = clone_template(cache, &src_info);
+        let patch = (template != src_info.cache_template()).then_some(template);
         let local_dst = path_join_str(local_dir, dst_name);
         match fs::symlink_metadata(&local_dst) {
             Ok(_) => die(format!("{local_dst} already exists")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => die_io(format!("stat {local_dst}"), error),
         }
-        if let Err(error) = copy_store_volume(store, src_name, dst_name) {
+        if let Err(error) = copy_store_volume(store, src_name, dst_name, patch) {
             die(format!("clone failed: {error}"));
         }
         say!("cloned {label}/{src_name} -> {label}/{dst_name}");
@@ -2598,6 +2688,8 @@ fn clone_through_store(
         Err(error) => die_io(format!("flock {local_src}"), error),
     }
     let parent = load_info(parent_fd.as_raw_fd(), &local_src);
+    let template = clone_template(cache, &parent);
+    let patch = (template != src_info.cache_template()).then_some(template);
     let delta = parent.sync_state == CUBESTOR_SYNC_SYNCED
         && (src_info.global_flags & CUBESTOR_G_F_FULL) != 0;
     let uuid = new_volume_uuid().unwrap_or_else(|error| die_io("uuid", error));
@@ -2618,8 +2710,8 @@ fn clone_through_store(
         None,
     );
     let (lres, sres) = thread::scope(|s| {
-        let lh = s.spawn(|| local.copy_in_place());
-        let sh = s.spawn(|| copy_store_volume(store, src_name, dst_name));
+        let lh = s.spawn(|| local.copy_in_place(Some(template)));
+        let sh = s.spawn(|| copy_store_volume(store, src_name, dst_name, patch));
         (lh.join(), sh.join())
     });
     let failed = match (&lres, &sres) {
@@ -2648,6 +2740,7 @@ fn cmd_clone(args: &[String]) {
     let mut priority_arg: Option<u32> = None;
     let mut type_arg: Option<&str> = None;
     let mut follow = false;
+    let mut cache = LocalCacheOptions::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -2659,6 +2752,7 @@ fn cmd_clone(args: &[String]) {
             "--priority" => priority_arg = Some(parse_priority(need(args, &mut i))),
             "--type" => type_arg = Some(need(args, &mut i)),
             "--follow" => follow = parse_follow(need(args, &mut i)),
+            _ if parse_cache_option(args, &mut i, &mut cache) => {}
             s if !s.starts_with('-') => {
                 if src_name.is_none() {
                     src_name = Some(s);
@@ -2690,7 +2784,7 @@ fn cmd_clone(args: &[String]) {
     }
     if let SharedEnd::Store(store, label) = &shared {
         clone_through_store(
-            local_dir, store, label, src_name, dst_name, priority, follow,
+            local_dir, store, label, src_name, dst_name, priority, follow, cache,
         );
         return;
     }
@@ -2730,6 +2824,8 @@ fn cmd_clone(args: &[String]) {
     // it yet. In that case clone the shared baseline and let prepare/attach
     // create the destination local file on the node that will run it.
     let Some(parent_fd) = parent_fd else {
+        let template = clone_template(cache, &src_info);
+        let patch = (template != src_info.cache_template()).then_some(template);
         let local_dst = path_join_str(local_dir, dst_name);
         match fs::symlink_metadata(&local_dst) {
             Ok(_) => die(format!("{local_dst} already exists")),
@@ -2753,7 +2849,7 @@ fn cmd_clone(args: &[String]) {
             false,
             None,
         );
-        if let Err(e) = shared.copy_in_place() {
+        if let Err(e) = shared.copy_in_place(patch) {
             shared.cleanup();
             die(format!("clone failed: {e}"));
         }
@@ -2776,6 +2872,8 @@ fn cmd_clone(args: &[String]) {
         Err(e) => die_io(format!("flock {local_src}"), e),
     }
     let parent = load_info(parent_fd.as_raw_fd(), &local_src);
+    let template = clone_template(cache, &parent);
+    let patch = (template != src_info.cache_template()).then_some(template);
     let base_uuid = parent.uuid;
     let base_name = parent.name_str().to_string();
     // `SYNCED` is written only after shared data, map, and allocation bits are
@@ -2809,8 +2907,8 @@ fn cmd_clone(args: &[String]) {
     );
 
     let (lres, sres) = thread::scope(|s| {
-        let lh = s.spawn(|| local.copy_in_place());
-        let sh = s.spawn(|| shared.copy_in_place());
+        let lh = s.spawn(|| local.copy_in_place(Some(template)));
+        let sh = s.spawn(|| shared.copy_in_place(patch));
         (lh.join(), sh.join())
     });
 
@@ -5077,6 +5175,7 @@ fn open_diff_side(path: &str) -> DiffSide {
                 map,
             }
         }
+        Err(e) if peek_cubestor_magic(fd.as_raw_fd()) => die(format!("{path}: {}", e.message)),
         Err(_) => DiffSide::Raw {
             path: path.to_string(),
             fd,
@@ -5272,7 +5371,7 @@ fn cmd_diff(args: &[String]) {
                 diff_overlay_layer(name, local_dir, &shared_dir)
             }
             Some(SharedEnd::Store(store, _)) => {
-                let staged = stage_shared_volume(store.as_ref(), name, false);
+                let staged = stage_shared_volume(store.as_ref(), name, None);
                 let shared_dir = staged
                     .dir
                     .to_str()
@@ -5349,7 +5448,20 @@ fn check_overlay_store(local_dir: &str, store: &dyn SharedStore, name: &str, fix
     if fix && export_name_mapped(name, &[local_dir]) {
         die(format!("{name} is mapped; detach it before check --fix"));
     }
-    let staged = stage_shared_volume(store, name, false);
+    let staged = try_stage_shared_volume(store, name, None).unwrap_or_else(|error| {
+        let result = cubestor::check::CheckResult {
+            issues: vec![cubestor::check::Issue {
+                path: format!("shared/{name}"),
+                detail: format!("header: {}", error.message),
+                fatal: true,
+                repair: false,
+                fixed: false,
+            }],
+        };
+        print!("{}", result.render());
+        debug_report();
+        process::exit(result.status_code());
+    });
     let shared = staged.dir.join(name);
     let local = PathBuf::from(path_join_str(local_dir, name));
     let result = cubestor::check::check(
@@ -5360,9 +5472,10 @@ fn check_overlay_store(local_dir: &str, store: &dyn SharedStore, name: &str, fix
         fix,
     )
     .unwrap_or_else(|error| die(error.message));
-    if fix {
+    if fix && result.status_code() == 0 {
         publish_staged_volume(store, name, &shared);
     }
+    drop(staged);
     print!("{}", result.render());
     let code = result.status_code();
     if code != 0 {
@@ -5526,9 +5639,9 @@ fn detect_image_role(path: &str) -> cubestor::check::Role {
         return cubestor::check::Role::File;
     };
     let mut local = [0u8; CUBESTOR_HEADER_SIZE];
-    if pread_full(fd.as_raw_fd(), &mut local, info.local_header_begin).is_ok()
-        && local_header_written(&local)
-    {
+    pread_full(fd.as_raw_fd(), &mut local, info.local_header_begin)
+        .unwrap_or_else(|e| die_io(format!("read local header {path}"), e));
+    if local_header_written(&local) {
         cubestor::check::Role::File
     } else {
         cubestor::check::Role::Shared
@@ -6085,7 +6198,7 @@ fn cmd_export(args: &[String], overlay: bool) {
         let shared_dir = match resolve_shared(shared_dir.or(dir)) {
             Some(SharedEnd::Directory(path)) => path,
             Some(SharedEnd::Store(store, _)) => {
-                let held = stage_shared_volume(store.as_ref(), name, false);
+                let held = stage_shared_volume(store.as_ref(), name, None);
                 let path = held
                     .dir
                     .to_str()
@@ -6873,7 +6986,55 @@ fn advise_map_and_alloc(fd: RawFd, info: &CubestorHeader) {
     }
 }
 
-fn materialize_local(local_dir: &str, shared_dir: &str, name: &str, local_block_remap: bool) {
+/// An interrupted prepare can leave an empty or unstamped file. A failed
+/// read, however, must never authorize replacement of the local layer.
+fn ready_local_info(
+    fd: RawFd,
+    path: &str,
+    name: &str,
+    stat: &libc::stat,
+) -> Option<CubestorHeader> {
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        die(format!("{path} is not a regular file"));
+    }
+    if stat.st_size == 0 {
+        return None;
+    }
+    let mut stamp = [0u8; CUBESTOR_OFF_MAGIC + 8];
+    pread_full(fd, &mut stamp, 0).unwrap_or_else(|e| die_io(format!("read header {path}"), e));
+    if &stamp[CUBESTOR_OFF_MAGIC..] != CUBESTOR_MAGIC {
+        return None;
+    }
+    let info = load_info(fd, path);
+    (info.local_header_present && info.name_str() == name).then_some(info)
+}
+
+fn check_prepared_cache(path: &str, info: &CubestorHeader, cache: LocalCacheOptions) {
+    if let Some(policy) = cache.policy.filter(|&v| v != info.local_cache_policy) {
+        die(format!(
+            "prepare: --local-cache-policy conflict on {path}: requested {}, stored {}",
+            cache_policy_name(policy),
+            cache_policy_name(info.local_cache_policy)
+        ));
+    }
+    let stored = info.local_cache_writebehind_threshold;
+    if let Some(bytes) = cache.writebehind_threshold.filter(|&v| v != stored) {
+        die(format!(
+            "prepare: --local-cache-writebehind-threshold conflict on {path}: requested {bytes}, stored {stored} (bytes)"
+        ));
+    }
+    cache
+        .validate_block_size(info.block_size, info.local_cache_policy)
+        .unwrap_or_else(|e| die(format!("{path}: {e}")));
+}
+
+fn materialize_local(
+    local_dir: &str,
+    shared_dir: &str,
+    name: &str,
+    local_block_remap: bool,
+    cache: LocalCacheOptions,
+) {
     check_valid_name(name);
     if same_directory(local_dir, shared_dir) {
         die("local-dir and shared-dir must be different directories");
@@ -6891,30 +7052,23 @@ fn materialize_local(local_dir: &str, shared_dir: &str, name: &str, local_block_
         Ok(local_fd) => {
             let local_stat = fstat_fd(local_fd.as_raw_fd())
                 .unwrap_or_else(|e| die_io(format!("fstat {local_path}"), e));
-            if (local_stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                die(format!("{local_path} is not a regular file"));
-            }
-            let mut stamp = [0u8; CUBESTOR_OFF_MAGIC + 8];
-            let unpublished = pread_full(local_fd.as_raw_fd(), &mut stamp, 0).is_err()
-                || &stamp[CUBESTOR_OFF_MAGIC..CUBESTOR_OFF_MAGIC + 8] != CUBESTOR_MAGIC;
-            if !unpublished {
-                let local_info = load_info(local_fd.as_raw_fd(), &local_path);
-                if local_info.local_header_present && local_info.name_str() == name {
-                    let shared_meta = fs::metadata(&shared_path)
-                        .unwrap_or_else(|e| die_io(format!("open {shared_path}"), e));
-                    if local_stat.st_dev == shared_meta.dev()
-                        && local_stat.st_ino == shared_meta.ino()
-                    {
-                        die(format!("{local_path} and {shared_path} are the same file"));
-                    }
-                    // The local map and allocation bitmap are what the daemon
-                    // reads next. Shared still supplies cold pages and any
-                    // allocation pages the local has not loaded; the shared map
-                    // and bitmap are only needed again by a later sync, which
-                    // reopens the shared image anyway.
-                    advise_map_and_alloc(local_fd.as_raw_fd(), &local_info);
-                    return;
+            if let Some(local_info) =
+                ready_local_info(local_fd.as_raw_fd(), &local_path, name, &local_stat)
+            {
+                check_prepared_cache(&local_path, &local_info, cache);
+                let shared_meta = fs::metadata(&shared_path)
+                    .unwrap_or_else(|e| die_io(format!("open {shared_path}"), e));
+                if local_stat.st_dev == shared_meta.dev() && local_stat.st_ino == shared_meta.ino()
+                {
+                    die(format!("{local_path} and {shared_path} are the same file"));
                 }
+                // The local map and allocation bitmap are what the daemon
+                // reads next. Shared still supplies cold pages and any
+                // allocation pages the local has not loaded; the shared map
+                // and bitmap are only needed again by a later sync, which
+                // reopens the shared image anyway.
+                advise_map_and_alloc(local_fd.as_raw_fd(), &local_info);
+                return;
             }
             Some((local_fd, local_stat))
         }
@@ -6923,6 +7077,9 @@ fn materialize_local(local_dir: &str, shared_dir: &str, name: &str, local_block_
     let shared_fd = open_path(Path::new(&shared_path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
         .unwrap_or_else(|e| die_io(format!("open {shared_path}"), e));
     let shared_info = load_info(shared_fd.as_raw_fd(), &shared_path);
+    cache
+        .validate_block_size(shared_info.block_size, shared_info.global_cache_policy)
+        .unwrap_or_else(|e| die(e.message));
     let shared_stat = fstat_fd(shared_fd.as_raw_fd())
         .unwrap_or_else(|e| die_io(format!("fstat {shared_path}"), e));
 
@@ -6960,6 +7117,7 @@ fn materialize_local(local_dir: &str, shared_dir: &str, name: &str, local_block_
                 .unwrap_or_else(|err| die_io(format!("open {local_path}"), err));
             let info = load_info(fd.as_raw_fd(), &local_path);
             if info.local_header_present && info.name_str() == name {
+                check_prepared_cache(&local_path, &info, cache);
                 advise_map_and_alloc(fd.as_raw_fd(), &info);
                 advise_map_and_alloc(shared_fd.as_raw_fd(), &shared_info);
                 return;
@@ -7079,6 +7237,9 @@ fn materialize_local(local_dir: &str, shared_dir: &str, name: &str, local_block_
     set_global_flag(&mut raw, CUBESTOR_G_F_FULL, false);
     patch_u64(&mut raw, CUBESTOR_OFF_LAST_SYNC_TIME, 0);
     let mut local_info = shared_info.clone();
+    cache
+        .resolve(&shared_info)
+        .initialize_local(&mut local_info);
     set_name(&mut local_info.name, name);
     local_info.uuid = new_volume_uuid().unwrap_or_else(|e| die_io("uuid", e));
     local_info.base_uuid = [0u8; CUBESTOR_ID_HASH_LEN];
@@ -7127,7 +7288,7 @@ fn materialize_local(local_dir: &str, shared_dir: &str, name: &str, local_block_
     say!("prepared {local_path} blocks {}", local_info.block_count);
 }
 
-fn advise_ready_local(local_dir: &str, name: &str) -> bool {
+fn advise_ready_local(local_dir: &str, name: &str, cache: LocalCacheOptions) -> bool {
     let local_path = path_join_str(local_dir, name);
     let local_fd = match open_path(Path::new(&local_path), libc::O_RDWR | libc::O_CLOEXEC, 0) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
@@ -7136,19 +7297,11 @@ fn advise_ready_local(local_dir: &str, name: &str) -> bool {
     };
     let local_stat = fstat_fd(local_fd.as_raw_fd())
         .unwrap_or_else(|error| die_io(format!("fstat {local_path}"), error));
-    if (local_stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        die(format!("{local_path} is not a regular file"));
-    }
-    let mut stamp = [0u8; CUBESTOR_OFF_MAGIC + 8];
-    let unpublished = pread_full(local_fd.as_raw_fd(), &mut stamp, 0).is_err()
-        || &stamp[CUBESTOR_OFF_MAGIC..CUBESTOR_OFF_MAGIC + 8] != CUBESTOR_MAGIC;
-    if unpublished {
+    let Some(local_info) = ready_local_info(local_fd.as_raw_fd(), &local_path, name, &local_stat)
+    else {
         return false;
-    }
-    let local_info = load_info(local_fd.as_raw_fd(), &local_path);
-    if !(local_info.local_header_present && local_info.name_str() == name) {
-        return false;
-    }
+    };
+    check_prepared_cache(&local_path, &local_info, cache);
     advise_map_and_alloc(local_fd.as_raw_fd(), &local_info);
     true
 }
@@ -7159,8 +7312,9 @@ fn prepare_store_export(
     label: &str,
     name: &str,
     local_block_remap: bool,
+    cache: LocalCacheOptions,
 ) {
-    if advise_ready_local(local_dir, name) {
+    if advise_ready_local(local_dir, name, cache) {
         match store.open_volume(name, false) {
             Ok(_) => {}
             Err(error) if error.errno == libc::ENOENT => {
@@ -7170,18 +7324,19 @@ fn prepare_store_export(
         }
         return;
     }
-    let staged = stage_shared_volume(store, name, true);
+    let staged = stage_shared_volume(store, name, Some(cache));
     let shared_dir = staged
         .dir
         .to_str()
         .unwrap_or_else(|| die("temporary path is not utf-8"));
-    materialize_local(local_dir, shared_dir, name, local_block_remap);
+    materialize_local(local_dir, shared_dir, name, local_block_remap, cache);
 }
 
-fn cmd_prepare(args: &[String]) {
+fn cmd_prepare(args: &[String], overlay: bool) {
     let mut local_dir: Option<&str> = None;
     let mut shared_dir: Option<&str> = None;
     let mut local_block_remap: Option<bool> = None;
+    let mut cache = LocalCacheOptions::default();
     let mut names: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -7189,6 +7344,12 @@ fn cmd_prepare(args: &[String]) {
             "--local-dir" => local_dir = Some(need(args, &mut i)),
             "--shared-dir" => shared_dir = Some(need(args, &mut i)),
             "--name" => names.push(need(args, &mut i)),
+            "--dir" if !overlay => {
+                need(args, &mut i);
+            }
+            flag if !overlay && flag.starts_with("--local-cache-") => {
+                die("local prepare does not support local-cache options");
+            }
             "--local-block-remap" => {
                 let value = if let Some(Ok(v)) = args
                     .get(i + 1)
@@ -7206,9 +7367,15 @@ fn cmd_prepare(args: &[String]) {
                 let value = cubestor::config::parse_bool(raw).unwrap_or_else(|e| die(e));
                 local_block_remap = Some(value);
             }
+            _ if parse_cache_option(args, &mut i, &mut cache) => {}
             other => die(format!("unknown option '{other}'")),
         }
         i += 1;
+    }
+    // Local prepare accepts the same remap syntax for compatibility but
+    // never creates or changes a local image.
+    if !overlay {
+        return;
     }
     let local_dir = pick(local_dir, default_local());
     let Some(local_dir) = local_dir else {
@@ -7221,19 +7388,40 @@ fn cmd_prepare(args: &[String]) {
     match resolve_shared(shared_dir) {
         Some(SharedEnd::Directory(shared_dir)) => {
             for name in names {
-                materialize_local(local_dir, &shared_dir, name, local_block_remap);
+                materialize_local(local_dir, &shared_dir, name, local_block_remap, cache);
             }
         }
         Some(SharedEnd::Store(store, label)) => {
             for name in names {
-                prepare_store_export(local_dir, store.as_ref(), &label, name, local_block_remap);
+                prepare_store_export(
+                    local_dir,
+                    store.as_ref(),
+                    &label,
+                    name,
+                    local_block_remap,
+                    cache,
+                );
             }
         }
         None => die("prepare needs --local-dir, --shared-dir, and --name"),
     }
 }
 
-fn cmd_local_prepare(_args: &[String]) {}
+fn prepare_configured_attach(name: &str) {
+    if let Some(local) = default_local() {
+        let remap = default_local_block_remap();
+        let cache = LocalCacheOptions::default();
+        match resolve_shared(None) {
+            Some(SharedEnd::Directory(shared)) => {
+                materialize_local(local, &shared, name, remap, cache)
+            }
+            Some(SharedEnd::Store(store, label)) => {
+                prepare_store_export(local, store.as_ref(), &label, name, remap, cache);
+            }
+            None => {}
+        }
+    }
+}
 
 fn resolve_attach_volume_dirs<F>(
     socket: &str,
@@ -7828,16 +8016,7 @@ fn cmd_nvme_attach(args: &[String]) {
         die("attach needs --name");
     };
     let listen = nvme_listen_addr(listen);
-    if let Some(local) = default_local() {
-        let remap = default_local_block_remap();
-        match resolve_shared(None) {
-            Some(SharedEnd::Directory(shared)) => materialize_local(local, &shared, name, remap),
-            Some(SharedEnd::Store(store, label)) => {
-                prepare_store_export(local, store.as_ref(), &label, name, remap);
-            }
-            None => {}
-        }
-    }
+    prepare_configured_attach(name);
     let nqn = cubestor::frontend::nvme::nqn_for_export(name)
         .unwrap_or_else(|| die(format!("export name '{name}' cannot be an nvme nqn")));
     let endpoint = cubestor::control::parse_endpoint(&listen).unwrap_or_else(|err| die(err));
@@ -8024,16 +8203,7 @@ fn cmd_ublk_attach(args: &[String]) {
         cubestor::frontend::ublk::parse_ublk_dev_id(dev)
             .unwrap_or_else(|| die(format!("device must be /dev/ublkbN, not '{dev}'")))
     });
-    if let Some(local) = default_local() {
-        let remap = default_local_block_remap();
-        match resolve_shared(None) {
-            Some(SharedEnd::Directory(shared)) => materialize_local(local, &shared, name, remap),
-            Some(SharedEnd::Store(store, label)) => {
-                prepare_store_export(local, store.as_ref(), &label, name, remap);
-            }
-            None => {}
-        }
-    }
+    prepare_configured_attach(name);
     let req = cubestor::frontend::ublk::AttachRequest {
         export: name,
         dev_id,
@@ -8487,15 +8657,16 @@ fn cmd_attach(args: &[String]) {
     };
 
     if !export.is_empty() {
+        let cache = LocalCacheOptions::default();
         if let Some((local_dir, shared_dir)) = daemon_volume_dirs(listen) {
             let remap = daemon_local_block_remap(listen);
-            materialize_local(&local_dir, &shared_dir, export, remap);
+            materialize_local(&local_dir, &shared_dir, export, remap, cache);
         } else if default_socket().is_none_or(|s| s == listen) {
             if let (Some(local_dir), Some(SharedEnd::Store(store, label))) =
                 (default_local(), resolve_shared(None))
             {
                 let remap = default_local_block_remap();
-                prepare_store_export(local_dir, store.as_ref(), &label, export, remap);
+                prepare_store_export(local_dir, store.as_ref(), &label, export, remap, cache);
             }
         }
     }
@@ -9738,6 +9909,7 @@ Usage: cubestorcli create --size SIZE --name NAME
 
 Create a volume. With an overlay config this writes a shared image and a local image.
 With a local config this writes one image in --dir.
+Cache options initialize the global template and the local header.
 
   --size SIZE           Volume size. Accepts K/M/G/T.
   --name NAME           Volume name.
@@ -9749,6 +9921,8 @@ With a local config this writes one image in --dir.
   --block-size BYTES    Power of two, at least 512. Default 4096.
   --journal-size BYTES  Overlay only. Reserves space and sets the journal flag.
   --verify              Store per-page CRC32C checksums (overlay and local).
+  --local-cache-policy inherit|writeback|writebehind|writearound
+  --local-cache-writebehind-threshold 0|SIZE    Use 0 to inherit.
 ";
 
 const RESIZE_HELP: &str = "\
@@ -9762,8 +9936,9 @@ const IMPORT_HELP: &str = "\
 Usage: cubestorcli import --file FILE --name NAME
 
 Import a raw file or a complete Cubestor volume as a new volume. Cubestor
-sources are detected by magic and must have the FULL flag set. Overlay import
-also creates the local image.
+sources are detected by magic and must have the FULL flag set. Cache options
+set a new global template, never copied from the source. Overlay import also
+creates a local image if a local directory is supplied or configured.
 
   --file FILE           Source raw file or Cubestor volume.
   --name NAME           Volume name.
@@ -9776,6 +9951,8 @@ also creates the local image.
                         sources, or the Cubestor source block size.
   --journal-size BYTES  Overlay only. Reserves space and sets the journal flag.
   --verify              Store per-page CRC32C checksums (overlay and local).
+  --local-cache-policy inherit|writeback|writebehind|writearound
+  --local-cache-writebehind-threshold 0|SIZE    Use 0 to inherit.
 ";
 
 const CLONE_HELP: &str = "\
@@ -9783,6 +9960,8 @@ Usage: cubestorcli clone SRC DST
 
 Clone a volume. Overlay clones local and shared. Local clones one image.
 Names may be flags or the two trailing arguments.
+Omitted cache options copy the parent's global template, not local overrides.
+Explicit options set the child's template, including on shared-only clones.
 
   SRC DST               Source and destination names.
   --src SRC             Source name.
@@ -9794,6 +9973,8 @@ Names may be flags or the two trailing arguments.
   --type TYPE           temporary (0), snapshot (10), checkpoint (20),
                         template (30), or image (40). Cannot be combined with --priority.
   --follow true|false   Let the clone read unmodified pages from its parent.
+  --local-cache-policy inherit|writeback|writebehind|writearound
+  --local-cache-writebehind-threshold 0|SIZE    Use 0 to inherit.
 ";
 
 const RECLAIM_HELP: &str = "Usage: cubestorcli reclaim [--level 0|1|2]
@@ -9853,13 +10034,18 @@ Turn published local blocks into clean cache copies.
 const PREPARE_HELP: &str = "\
 Usage: cubestorcli prepare --name NAME
 
-Materialize an overlay local image from shared. A local backend accepts the
-command and does nothing.
+Materialize an overlay local image from shared. Omitted cache options copy
+the global template. Explicit inherit or 0 uses the daemon for that field.
+On an existing local image, supplied cache options must match the stored
+values. Local backend prepare is a no-op: it accepts --local-block-remap
+for compatibility but rejects cache options.
 
   --name NAME                   Volume name. May be repeated.
   --local-dir DIR               Overlay local directory.
   --shared-dir DIR              Overlay shared directory.
   --local-block-remap[=BOOL]    Enable/disable local-block-remap on new local images (default true).
+  --local-cache-policy inherit|writeback|writebehind|writearound
+  --local-cache-writebehind-threshold 0|SIZE    Use 0 to inherit.
 ";
 
 const INFO_HELP: &str = "\
@@ -10045,7 +10231,7 @@ fn cmd_local(args: &[String]) {
         "import" => cmd_import(&args[1..], false),
         "clone" => cmd_local_clone(&args[1..]),
         "sync" => cmd_local_sync(&args[1..]),
-        "prepare" => cmd_local_prepare(&args[1..]),
+        "prepare" => cmd_prepare(&args[1..], false),
         "info" => cmd_info_one(&args[1..], DirFamily::Local),
         "check" => cmd_check(&args[1..]),
         "mark-shared" => cmd_mark_shared(&args[1..], DirFamily::Local),
@@ -10069,6 +10255,7 @@ fn cmd_local_create(args: &[String]) {
     let mut type_arg: Option<&str> = None;
     let mut block_size = CUBESTOR_BLOCK_SIZE;
     let mut verify = false;
+    let mut cache = LocalCacheOptions::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -10079,6 +10266,7 @@ fn cmd_local_create(args: &[String]) {
             "--type" => type_arg = Some(need_flag(args, &mut i)),
             "--block-size" => block_size = parse_block_size(need_flag(args, &mut i)),
             "--verify" => verify = true,
+            _ if parse_cache_option(args, &mut i, &mut cache) => {}
             other => die(format!("unknown option '{other}'")),
         }
         i += 1;
@@ -10089,13 +10277,14 @@ fn cmd_local_create(args: &[String]) {
         die("local create needs --dir, --name, and --size");
     };
     let bytes = parse_size(size).unwrap_or_else(|e| die(e.message));
-    cubestor::backend::local::create_with_verify(
+    cubestor::backend::local::create_with_cache(
         Path::new(dir),
         name,
         bytes,
         priority,
         block_size,
         verify,
+        cache,
     )
     .unwrap_or_else(|e| die(e.message));
 }
@@ -10134,6 +10323,7 @@ fn cmd_local_clone(args: &[String]) {
     let mut priority_arg: Option<u32> = None;
     let mut type_arg: Option<&str> = None;
     let mut follow = false;
+    let mut cache = LocalCacheOptions::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -10141,6 +10331,7 @@ fn cmd_local_clone(args: &[String]) {
             "--priority" => priority_arg = Some(parse_priority(need_flag(args, &mut i))),
             "--type" => type_arg = Some(need_flag(args, &mut i)),
             "--follow" => follow = parse_follow(need_flag(args, &mut i)),
+            _ if parse_cache_option(args, &mut i, &mut cache) => {}
             s if !s.starts_with('-') => {
                 if src.is_none() {
                     src = Some(s);
@@ -10159,7 +10350,7 @@ fn cmd_local_clone(args: &[String]) {
     let (Some(dir), Some(src), Some(dst)) = (dir, src, dst) else {
         die("local clone needs --dir SRC DST");
     };
-    cubestor::backend::local::clone(Path::new(dir), src, dst, priority, follow)
+    cubestor::backend::local::clone_with_cache(Path::new(dir), src, dst, priority, follow, cache)
         .unwrap_or_else(|e| die(e.message));
 }
 
@@ -10718,18 +10909,10 @@ fn dispatch(cmd: &str, args: &[String]) {
         "reclaim" => cmd_reclaim(args),
         "diff" => cmd_diff(args),
         "check" => cmd_check(args),
-        "prepare" => cmd_prepare(args),
+        "prepare" => cmd_prepare(args, true),
         "list" => dispatch_list(args),
         "export" => cmd_export(args, true),
         other => die(format!("unknown command '{other}'")),
-    }
-}
-
-fn dispatch_prepare(args: &[String]) {
-    if configured_backend() == Some("local") {
-        cmd_local_prepare(args);
-    } else {
-        cmd_prepare(args);
     }
 }
 
@@ -10915,7 +11098,7 @@ fn main() {
         "info" => dispatch_info(sub_args),
         "diff" => dispatch(cmd, sub_args),
         "check" => cmd_check(sub_args),
-        "prepare" => dispatch_prepare(sub_args),
+        "prepare" => cmd_prepare(sub_args, configured_backend() != Some("local")),
         "list" => dispatch_list(sub_args),
         "export" => {
             if configured_backend() == Some("local") {
