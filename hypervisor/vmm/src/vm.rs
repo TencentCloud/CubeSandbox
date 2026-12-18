@@ -604,6 +604,10 @@ impl Vm {
             .validate()
             .map_err(Error::ConfigValidation)?;
 
+        if !config.lock().unwrap().has_external_dma() {
+            memory_manager.lock().unwrap().try_enable_manual_dirty_log();
+        }
+
         let load_payload_handle = if !restoring {
             Self::load_payload_async(&memory_manager, &config)?
         } else {
@@ -1552,7 +1556,17 @@ impl Vm {
         Err(Error::ResizeZone)
     }
 
+    fn disable_manual_dirty_log_if(&self, external_dma: bool) {
+        if external_dma {
+            self.memory_manager
+                .lock()
+                .unwrap()
+                .disable_manual_dirty_log();
+        }
+    }
+
     pub fn add_device(&mut self, mut device_cfg: DeviceConfig) -> Result<PciDeviceInfo> {
+        self.disable_manual_dirty_log_if(true);
         let pci_device_info = self
             .device_manager
             .lock()
@@ -1577,6 +1591,7 @@ impl Vm {
     }
 
     pub fn add_user_device(&mut self, mut device_cfg: UserDeviceConfig) -> Result<PciDeviceInfo> {
+        self.disable_manual_dirty_log_if(true);
         let pci_device_info = self
             .device_manager
             .lock()
@@ -1662,6 +1677,7 @@ impl Vm {
     }
 
     pub fn add_disk(&mut self, mut disk_cfg: DiskConfig) -> Result<PciDeviceInfo> {
+        self.disable_manual_dirty_log_if(disk_cfg.vhost_user);
         let pci_device_info = self
             .device_manager
             .lock()
@@ -1686,6 +1702,7 @@ impl Vm {
     }
 
     pub fn add_fs(&mut self, mut fs_cfg: FsConfig) -> Result<PciDeviceInfo> {
+        self.disable_manual_dirty_log_if(fs_cfg.backendfs_config.is_none());
         let pci_device_info = self
             .device_manager
             .lock()
@@ -1734,6 +1751,7 @@ impl Vm {
     }
 
     pub fn add_net(&mut self, mut net_cfg: NetConfig) -> Result<PciDeviceInfo> {
+        self.disable_manual_dirty_log_if(net_cfg.vhost_user);
         let pci_device_info = self
             .device_manager
             .lock()
@@ -1758,6 +1776,7 @@ impl Vm {
     }
 
     pub fn add_vdpa(&mut self, mut vdpa_cfg: VdpaConfig) -> Result<PciDeviceInfo> {
+        self.disable_manual_dirty_log_if(true);
         let pci_device_info = self
             .device_manager
             .lock()
