@@ -84,6 +84,12 @@ func TestAppSnapshotTimeoutExtendsForProbeBudget(t *testing.T) {
 	if got := appSnapshotTimeout(300, multi); got != 330*time.Second {
 		t.Fatalf("multi-container sequential probe sum+headroom: got %v, want 330s", got)
 	}
+	if got := appSnapshotTimeout(300, tcpProbe(0, 1_000_000_000)); got != maxAppSnapshotProbeExtension {
+		t.Fatalf("oversized probe should clamp to %v, got %v", maxAppSnapshotProbeExtension, got)
+	}
+	if got := appSnapshotTimeout(1200, tcpProbe(0, 1_000_000_000)); got != 1200*time.Second {
+		t.Fatalf("configured base > max extension should keep base 1200s, got %v", got)
+	}
 }
 
 func TestWithBuildJobID(t *testing.T) {

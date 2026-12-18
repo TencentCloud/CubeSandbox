@@ -25,18 +25,26 @@ import (
 const (
 	// BuildJobIDMetadataKey carries the template build job_id across gRPC calls
 	// from CubeMaster to Cubelet so component logs can be correlated by job_id.
-	BuildJobIDMetadataKey = "x-cube-job-id"
+	BuildJobIDMetadataKey = cubebox.BuildJobMetadata
 
 	// appSnapshotProbeHeadroom reserves time above a container's declared probe
 	// budget so Cubelet can finish returning the concrete probe failure instead
 	// of CubeMaster cutting the RPC off with a bare context deadline exceeded.
 	appSnapshotProbeHeadroom = 30 * time.Second
+
+	// maxAppSnapshotProbeExtension caps probe-driven RPC timeout extension so a
+	// misconfigured oversized Probe.TimeoutMs cannot hang CubeMaster workers.
+	maxAppSnapshotProbeExtension = 15 * time.Minute
 )
 
-// WithBuildJobID attaches jobID to outgoing gRPC metadata when non-empty.
+// WithBuildJobID attaches jobID to outgoing gRPC metadata when non-empty and
+// not already present on ctx.
 func WithBuildJobID(ctx context.Context, jobID string) context.Context {
 	jobID = strings.TrimSpace(jobID)
 	if jobID == "" {
+		return ctx
+	}
+	if md, ok := metadata.FromOutgoingContext(ctx); ok && len(md.Get(BuildJobIDMetadataKey)) > 0 {
 		return ctx
 	}
 	return metadata.AppendToOutgoingContext(ctx, BuildJobIDMetadataKey, jobID)
@@ -131,7 +139,15 @@ func appSnapshotTimeout(timeoutInSec int, req *cubebox.AppSnapshotRequest) time.
 		totalProbe += budget
 	}
 	if totalProbe > 0 {
-		if needed := totalProbe + appSnapshotProbeHeadroom; needed > base {
+		needed := totalProbe + appSnapshotProbeHeadroom
+		maxAllowed := maxAppSnapshotProbeExtension
+		if base > maxAllowed {
+			maxAllowed = base
+		}
+		if needed > maxAllowed {
+			needed = maxAllowed
+		}
+		if needed > base {
 			return needed
 		}
 	}

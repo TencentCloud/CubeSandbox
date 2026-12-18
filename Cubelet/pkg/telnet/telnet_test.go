@@ -525,3 +525,13 @@ func TestTelnetOuterCtxTimeoutRecordsLastError(t *testing.T) {
 		assert.Contains(t, cfg.LastError().Error(), "connection refused")
 	}
 }
+
+func TestDeadlineErrorDistinguishesCanceledFromTimeout(t *testing.T) {
+	cfg := &ProbeConfig{Action: ActionTCPSocket, Addr: "10.0.0.2", Port: 8080}
+	canceled := deadlineError(cfg, context.Canceled, fmt.Errorf("connection refused"))
+	assert.Contains(t, canceled.Error(), "probe tcp 10.0.0.2:8080 canceled:")
+	assert.Contains(t, canceled.Error(), "connection refused")
+
+	timedOut := deadlineError(cfg, context.DeadlineExceeded, fmt.Errorf("connection refused"))
+	assert.Contains(t, timedOut.Error(), "probe tcp 10.0.0.2:8080 timed out:")
+}

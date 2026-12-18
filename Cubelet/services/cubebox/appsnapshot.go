@@ -200,7 +200,6 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		stepLogFields["job_id"] = jobID
 	}
 	stepLog := log.G(ctx).WithFields(stepLogFields)
-	ctx = log.WithLogger(ctx, stepLog)
 
 	stepLog.Infof("AppSnapshotRequest: templateID=%s", templateID)
 
@@ -670,7 +669,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	return rsp, nil
 }
 
-const buildJobIDMetadataKey = "x-cube-job-id"
+const buildJobIDMetadataKey = cubebox.BuildJobMetadata
 
 func incomingBuildJobID(ctx context.Context) string {
 	md, ok := metadata.FromIncomingContext(ctx)

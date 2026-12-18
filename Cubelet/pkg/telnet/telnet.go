@@ -6,6 +6,7 @@ package telnet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -203,7 +204,11 @@ func deadlineError(p *ProbeConfig, ctxErr, last error) error {
 		msg = fmt.Sprintf("%v, last attempt: %v", ctxErr, last)
 	}
 	if target := p.Target(); target != "" {
-		return ret.Errorf(code, "probe %s timed out: %s", target, msg)
+		reason := "timed out"
+		if errors.Is(ctxErr, context.Canceled) {
+			reason = "canceled"
+		}
+		return ret.Errorf(code, "probe %s %s: %s", target, reason, msg)
 	}
 	if last == nil {
 		return ctxErr

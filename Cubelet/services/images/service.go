@@ -224,7 +224,7 @@ func (s *service) CreateImage(ctx context.Context, req *images.CreateImageReques
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
 	logFields := CubeLog.Fields{}
 	if md, ok := metadata.FromIncomingContext(ctx); ok {
-		for _, v := range md.Get("x-cube-job-id") {
+		for _, v := range md.Get(cubebox.BuildJobMetadata) {
 			if trimmed := strings.TrimSpace(v); trimmed != "" {
 				logFields["job_id"] = trimmed
 				break
