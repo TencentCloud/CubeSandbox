@@ -126,11 +126,6 @@ type CommonConf struct {
 	LogLevel              string        `yaml:"log_level"`
 	DescribeAsyncInterval time.Duration `yaml:"describe_asynchronous"`
 	EnablePFMode          bool          `yaml:"enable_pf_mode"`
-	DescribeBDFInterval   time.Duration `yaml:"describe_bdf"`
-	DescribeBDFTimeout    time.Duration `yaml:"describe_bdf_timeout"`
-	GetBDFByUuidCmd       string        `yaml:"get_bdf_by_uuid_cmd"`
-	GetBDFByIfNameCmd     string        `yaml:"get_bdf_by_ifname_cmd"`
-	CommandTimeout        time.Duration `yaml:"command_timeout"`
 
 	DisableHostCgroup bool `yaml:"disable_host_cgroup"`
 
@@ -327,24 +322,6 @@ func preHandle(config *Config) (*Config, error) {
 		config.Common.SandboxExecCmdTimeOut = 1 * time.Second
 	}
 
-	if config.Common.DescribeBDFInterval == time.Duration(0) {
-
-		config.Common.DescribeBDFInterval = 10 * time.Millisecond
-	}
-	if config.Common.DescribeBDFTimeout == time.Duration(0) {
-		config.Common.DescribeBDFTimeout = 10 * time.Second
-	}
-	if config.Common.CommandTimeout == time.Duration(0) {
-		config.Common.CommandTimeout = time.Second
-	}
-
-	if config.Common.GetBDFByUuidCmd == "" {
-		config.Common.GetBDFByUuidCmd = "/usr/local/services/AdamPlugins-1.0/snhost_snic_sdk/cath/bm/tools/get_bdf_by_uuid"
-	}
-
-	if config.Common.GetBDFByIfNameCmd == "" {
-		config.Common.GetBDFByIfNameCmd = "/usr/local/services/AdamPlugins-1.0/snhost_snic_sdk/cath/bm/tools/get_bdf_by_ifname"
-	}
 	config.Common.DefaultDNSServers = normalizeStringList(config.Common.DefaultDNSServers)
 	config.Common.DefaultDNSSearches = normalizeStringList(config.Common.DefaultDNSSearches)
 	config.Common.DefaultDNSOptions = normalizeStringList(config.Common.DefaultDNSOptions)

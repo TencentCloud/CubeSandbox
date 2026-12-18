@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
@@ -44,6 +45,17 @@ func TestUpdatePauseEarlyFailureIsTraced(t *testing.T) {
 	got, ok := retCodeAttr(spans[0])
 	require.True(t, ok, "the root span must carry %s", telemetry.AttrRetCode)
 	assert.Equal(t, int(errorcode.ErrorCode_InvalidParamFormat), got)
+}
+
+func TestUpdateNonPausePropagatesRemoteParent(t *testing.T) {
+	setupSnapshotTracer(t)
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("traceparent", rollbackTraceparent))
+	ctx, span := startUpdateTrace(ctx, &cubeboxv1.UpdateCubeSandboxRequest{}, constants.UpdateActionNetwork)
+	span.EndCode(0)
+	parent := trace.SpanContextFromContext(ctx)
+	require.True(t, parent.IsRemote())
+	assert.Equal(t, "00f067aa0ba902b7", parent.SpanID().String())
+	assert.Equal(t, "4bf92f3577b34da6a3ce929d0e0e4736", parent.TraceID().String())
 }
 
 func TestUpdateNonPauseActionOpensNoRootSpan(t *testing.T) {

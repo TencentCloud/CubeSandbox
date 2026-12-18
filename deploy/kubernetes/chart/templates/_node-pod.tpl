@@ -107,7 +107,7 @@
             - name: CUBE_CUBESTOR_CONFIG_PATH
               value: "/etc/cubestor/cubestor.conf"
             - name: CUBE_CUBESTOR_FRONTEND_ENDPOINT
-              value: {{ printf "%s://127.0.0.1:%s" (((.Values.cubeCubestor.frontend).type) | default "nvme") (include "cube.cubestorFrontendPort" .) | quote }}
+              value: {{ printf "%s://127.0.0.1:%s" ((.Values.cubeCubestor.frontend).type | default "nvme") (include "cube.cubestorFrontendPort" .) | quote }}
             - name: CUBE_CUBESTOR_CONTROL_SOCKET
               value: {{ include "cube.cubestorControlSocket" . | quote }}
             - name: CUBE_CUBESTOR_LOCAL_DIR
@@ -128,8 +128,6 @@
               containerPort: 9999
             - name: cubelet-http
               containerPort: 9998
-            - name: cubelet-debug
-              containerPort: 9966
           {{- if .Values.cubeNode.probes.startup.enabled }}
           startupProbe:
             {{- if .Values.cubeNode.probes.startup.exec }}

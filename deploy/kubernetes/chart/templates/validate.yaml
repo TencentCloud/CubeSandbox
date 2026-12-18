@@ -739,17 +739,19 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "cubeCubestor.mountOptions must keep JuiceFS writeback disabled (--writeback=false)" }}
 {{- end }}
 {{- end }}
-{{- $feType := ($fe.type) | default "nvme" }}
-{{- if not (has $feType (list "nvme" "nbd")) }}
-{{- fail (printf "cubeCubestor.frontend.type must be nvme or nbd (got %q)" $feType) }}
+{{- $feType := toString (($fe.type) | default "nvme") }}
+{{- if not (has $feType (list "nvme" "nbd" "ublk")) }}
+{{- fail (printf "cubeCubestor.frontend.type must be nvme, nbd, or ublk (got %q)" $feType) }}
 {{- end }}
 {{- $fePortStr := include "cube.cubestorFrontendPort" . }}
+{{- if ne $fePortStr "" }}
 {{- if not (regexMatch "^[0-9]+$" $fePortStr) }}
 {{- fail (printf "cubeCubestor.frontend.port must be an integer in 1..65535 (got %q)" $fePortStr) }}
 {{- end }}
 {{- $fePort := $fePortStr | int }}
 {{- if or (lt $fePort 1) (gt $fePort 65535) }}
 {{- fail (printf "cubeCubestor.frontend.port must be in 1..65535 (got %d)" $fePort) }}
+{{- end }}
 {{- end }}
 {{- $verifyPolicy := ($dm.verifyPolicy) | default "abort" }}
 {{- if not (has $verifyPolicy (list "off" "warn" "error" "abort" "fence")) }}
@@ -759,6 +761,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
   (dict "name" "cubeCubestor.frontend.ioQueues" "map" $fe "key" "ioQueues" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.frontend.nbdsMax" "map" $fe "key" "nbdsMax" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.frontend.nbdMaxPart" "map" $fe "key" "nbdMaxPart" "min" 0 "max" 0)
+  (dict "name" "cubeCubestor.frontend.ublksMax" "map" $fe "key" "ublksMax" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.daemon.threads" "map" $dm "key" "threads" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.daemon.reclaim" "map" $dm "key" "reclaim" "min" 0 "max" 2)
   (dict "name" "cubeCubestor.daemon.reclaimInterval" "map" $dm "key" "reclaimInterval" "min" 1 "max" 0)

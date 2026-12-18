@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -109,6 +110,8 @@ type templateCommitResponse struct {
 }
 
 type templateBuildStatusResponse struct {
+	Diagnostics *types.BuildDiagnostics `json:"diagnostics,omitempty"`
+
 	RequestID    string     `json:"requestID,omitempty"`
 	Ret          *types.Ret `json:"ret,omitempty"`
 	BuildID      string     `json:"build_id,omitempty"`
@@ -369,6 +372,7 @@ var TemplateCommand = cli.Command{
 		TemplateDeleteCommand,
 		TemplateSetAliasCommand,
 		TemplateStatusCommand,
+		TemplateLogsCommand,
 		TemplateWatchCommand,
 		TemplateBuildStatusCommand,
 		TemplateBuildWatchCommand,
@@ -1163,6 +1167,109 @@ var TemplateRedoCommand = cli.Command{
 	},
 }
 
+// Each node and stream rotates independently. Match the longest old suffix
+// against the new prefix so repeated lines within a tail retain their count.
+func newBuildLogLines(previous, current []templatecenter.BuildEvent) []string {
+	type source struct{ node, ip, component, stream string }
+	key := func(e templatecenter.BuildEvent) source {
+		return source{e.NodeID, e.NodeIP, e.Component, e.Stream}
+	}
+	old := make(map[source][]string)
+	for _, e := range previous {
+		old[key(e)] = append(old[key(e)], e.Line())
+	}
+	var lines []string
+	for len(current) > 0 {
+		// Master emits each stream as a contiguous block.
+		k := key(current[0])
+		var block []string
+		for len(current) > 0 && key(current[0]) == k {
+			block = append(block, current[0].Line())
+			current = current[1:]
+		}
+		prev := old[k]
+		overlap := min(len(prev), len(block))
+		for overlap > 0 && !slices.Equal(prev[len(prev)-overlap:], block[:overlap]) {
+			overlap--
+		}
+		lines = append(lines, block[overlap:]...)
+	}
+	return lines
+}
+
+var TemplateLogsCommand = cli.Command{
+	Name:  "logs",
+	Usage: "read the build timeline for one job",
+	Flags: []cli.Flag{
+		cli.StringFlag{Name: "job-id", Required: true},
+		cli.BoolFlag{Name: "follow, f", Usage: "follow live output until the build finishes"},
+		cli.StringFlag{Name: "component", Usage: "filter by component (CubeMaster, CubeTemplateCenter, Cubelet, container)"},
+		cli.StringFlag{Name: "level", Usage: "filter by level (info, warn, error)"},
+		cli.StringFlag{Name: "node", Usage: "filter by node ID or IP address"},
+		cli.Uint64Flag{Name: "since", Usage: "read persisted events after this cursor"},
+	},
+	Action: func(c *cli.Context) error {
+		id := strings.TrimSpace(c.String("job-id"))
+		if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\?#") {
+			return errors.New("invalid job-id")
+		}
+		hosts := getServerAddrs(c)
+		if len(hosts) == 0 {
+			return errors.New("no server addr")
+		}
+		endpoint := "http://" + net.JoinHostPort(hosts[0], c.GlobalString("port")) + "/cube/template/build/" + url.PathEscape(id) + "/logs"
+		query := url.Values{}
+		for _, k := range []string{"component", "node", "level"} {
+			if v := c.String(k); v != "" {
+				query.Set(k, v)
+			}
+		}
+		cursor := c.Uint64("since")
+		var previous, pending []templatecenter.BuildEvent
+		for {
+			query.Set("since", strconv.FormatUint(cursor, 10))
+			var rsp struct {
+				templatecenter.BuildLogPage
+				Ret    *types.Ret `json:"ret"`
+				Status string     `json:"status"`
+			}
+			if err := doHttpReq(c, endpoint+"?"+query.Encode(), http.MethodGet, uuid.NewString(), nil, &rsp); err != nil {
+				return err
+			}
+			if rsp.Ret == nil || rsp.Ret.RetCode != 200 {
+				return errors.New("build log query failed")
+			}
+			if len(previous) == 0 {
+				for _, line := range rsp.Lines {
+					fmt.Println(line)
+				}
+			} else {
+				// A frozen stream can straddle a page boundary. Drain the
+				// bounded history before matching it against the last live tail.
+				pending = append(pending, rsp.Events...)
+			}
+			if rsp.HasMore && rsp.NextCursor <= cursor {
+				return errors.New("non-advancing build cursor")
+			}
+			cursor = rsp.NextCursor
+			if rsp.HasMore {
+				continue
+			}
+			for _, line := range newBuildLogLines(previous, append(pending, rsp.Live...)) {
+				fmt.Println(line)
+			}
+			previous, pending = rsp.Live, nil
+			if !c.Bool("follow") || rsp.Status != "building" {
+				if rsp.Availability != "available" {
+					fmt.Fprintln(os.Stderr, "Build log history:", rsp.Availability)
+				}
+				return nil
+			}
+			time.Sleep(2 * time.Second)
+		}
+	},
+}
+
 var TemplateStatusCommand = cli.Command{
 	Name:  "status",
 	Usage: "show template image/merge job status",
@@ -1567,6 +1674,30 @@ func printTemplateImageJob(job *types.TemplateImageJobInfo) {
 	if job.ErrorMessage != "" {
 		log.Printf("error: %s\n", job.ErrorMessage)
 	}
+	printBuildDiagnostics(job.Diagnostics)
+}
+
+func printBuildDiagnostics(d *types.BuildDiagnostics) {
+	if d == nil {
+		return
+	}
+	log.Printf("build diagnostics: %s phase=%s last_completed=%s failed_step=%s budget_ms=%d\n", d.Availability, d.Phase, d.LastCompletedStep, d.FailingStep, d.BudgetMS)
+	seen := make(map[string]bool)
+	if d.Cause != "" {
+		log.Println("first diagnostic:", d.Cause)
+		seen[d.Cause] = true
+	}
+	for _, lines := range [][]string{d.Errors, d.Stderr} {
+		for _, line := range lines {
+			if !seen[line] {
+				log.Println(line)
+				seen[line] = true
+			}
+		}
+	}
+	if d.Hint != "" {
+		log.Println("hint:", d.Hint)
+	}
 }
 
 func formatTemplateImageJobWatchPhase(job *types.TemplateImageJobInfo) string {
@@ -1637,6 +1768,9 @@ func formatTemplateImageJobCompletionSummary(job *types.TemplateImageJobInfo) st
 	status := "finished"
 	if job.Status == "READY" {
 		status = "succeeded"
+		if job.TemplateStatus == templatecenter.StatusPartiallyReady {
+			status = "partially ready"
+		}
 	} else if job.Status == "FAILED" {
 		status = "failed"
 	}
@@ -1665,6 +1799,9 @@ func printTemplateImageJobWatchLine(job *types.TemplateImageJobInfo) {
 
 func printTemplateImageJobCompletionSummary(job *types.TemplateImageJobInfo) {
 	log.Print(formatTemplateImageJobCompletionSummary(job) + "\n")
+	if job != nil {
+		printBuildDiagnostics(job.Diagnostics)
+	}
 }
 
 func fetchTemplateBuildStatus(c *cli.Context, buildID string) (*templateBuildStatusResponse, error) {
@@ -1707,6 +1844,7 @@ func printTemplateBuildStatus(rsp *templateBuildStatusResponse) {
 	if rsp.Message != "" {
 		log.Printf("message: %s\n", rsp.Message)
 	}
+	printBuildDiagnostics(rsp.Diagnostics)
 }
 
 func parseExposePortFlags(values []string) ([]int32, error) {

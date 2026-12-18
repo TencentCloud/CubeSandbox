@@ -85,7 +85,9 @@ gRPC 使用同一组操作，但错误和结果放在每次调用的响应里。
 
 配置了 `shared-dir` 时，`cubestorcli` 继续直接操作那个目录里的文件。没有 `shared-dir` 时，create / sync / clone / delete / info / check / list / prepare / diff / export 使用已配置的插件或 gRPC。
 
-`check` / `diff` / `export` 把插件卷暂存成临时稀疏文件，再按普通文件处理。`prepare` 只暂存第一段元数据之前的前缀。`check --fix` 把修好的内容写回插件卷。临时目录在结束时删除。插件可以改变后端对象长度；卷扩容在此之上按[卷格式](volume-format.md)追加分段，且只允许变大。
+`check` / `diff` / `export` 把插件卷暂存成临时稀疏文件，再按普通文件处理。`prepare` 只暂存第一段元数据之前的前缀。四个命令在暂存前都会校验共享镜像的头部；解析失败即停止，不再复制不完整的镜像。只有检查成功时，`check --fix` 才会把暂存的内容写回插件卷。
+
+插件可以改变后端对象长度；卷扩容在此之上按[卷格式](volume-format.md)追加分段，且只允许变大。
 
 `reclaim` 仍然只删除本地文件。插件模式下，它向插件询问这个名字在共享侧是否还在，不再由主程序扫描插件配置指向的路径。
 

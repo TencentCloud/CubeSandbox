@@ -194,6 +194,21 @@ func GetSandboxEvents(ctx context.Context, calleeEp string,
 	return c.GetSandboxEvents(ctx, req)
 }
 
+func GetTemplateBuildLogs(ctx context.Context, calleeEp string,
+	req *cubebox.GetTemplateBuildLogsRequest) (*cubebox.GetTemplateBuildLogsResponse, error) {
+	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
+	if err != nil {
+		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
+	}
+	defer conn.Close()
+	c := cubebox.NewCubeboxMgrClient(conn.Value())
+	ctx, cancel := context.WithTimeout(ctx,
+		time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec)*time.Second)
+	defer cancel()
+
+	return c.GetTemplateBuildLogs(ctx, req)
+}
+
 func List(ctx context.Context, calleeEp string,
 	req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
 	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)

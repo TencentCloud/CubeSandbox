@@ -112,28 +112,36 @@
 2. **元数据区按段惰性写实**：`local_map`、`alloc_bitmap`、`delta_bitmap` 通过 `MAP_SHARED` `mmap` 按随机偏移更新，若仅做 unwritten `fallocate` 反而会在每个 4 KiB 页写入时切分 extent。因此当写入首次命中某个 512 KiB 段（不超过 `local-prealloc-window`）时，`cubestord` 先用 `FS_IOC_FIEMAP`（不支持时回退 `SEEK_DATA`/`SEEK_HOLE`）探测：老卷重启重新打开时已写实的私有连续段直接跳过、零写放大；稀疏洞或 reflink 共享段则先调用 `fallocate(FALLOC_FL_KEEP_SIZE)` 预留底层块（遇到 `ENOSPC` 时优雅跳过，避免 `mmap` 缺页触发 `SIGBUS`），再逐 4 KiB 页做无损原子原地 touch，让 XFS 在刷盘时将整段合并为单条连续 written extent。未写到的段保持稀疏；同时 `clone` 将 `delta_bitmap` 按 4 KiB 对齐打洞清零，保证克隆极速且零额外占盘。
 3. **Local Block Remap（`local-block-remap`）**：当 `overlay` 后端以 `local-block-remap = true` 执行 `prepare` / `attach` 创建稀疏本地层时，本地头写入 `local_incompat_features` 特性位 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`（`0x1`）。本地物理块号空间及 `alloc_bitmap` 与共享基线彻底解耦（从全 0 独立位图顺序分配），使随机覆盖写已有共享块与 `shared-cache` 读缓存 copy-up 均按顺序分配（`fresh == true`）并复用滑动预分配窗口，即使共享基线 100% 满盘也不会退化或 `ENOSPC`。未映射共享页的 `WRITE_ZEROES` 直接记本地 `CUBESTOR_ZERO`、不占本地物理块。`cubestorcli sync` 按逻辑页回源：覆盖写直接原地写回 `shared[sblk]`（不改 `shared_map` 和 `shared_alloc`），新增页基于 `shared_map` 存活集顺序分配新 `sblk`（先按 `lblk` 排序实现本地读与远端写双向顺序化），`CUBESTOR_FROM_SHARED` 干净缓存跳过，`CUBESTOR_ZERO` 对已有 `shared[sblk]` 原位打洞。`shared_fallback` 期间通过独立懒加载的 `SharedAllocTrack` 隔离两套位图，并在直写 `shared` 后同步回收本地旧槽位，避免反复进出 fallback 泄漏本地块号。
 
+### 本地页缓存策略（`local-cache-policy`）
+
+在高密度沙箱宿主机上，Guest 内核本身已维护一层页缓存，宿主机再堆积大量脏页可能导致回写抖动或拖慢内存回收。`overlay` 和 `local` 都在首次打开卷时根据本地头和[守护进程默认值](../operations/configuration.md#本地缓存默认值)分别确定策略与阈值。全局头模板只用于初始化，不参与运行时回退。同一卷的各连接共享结果，直到最后一个连接关闭。
+
+策略只影响本地数据区（`>= data_begin`）的写入，所有模式下元数据 `MAP_SHARED` 映射与数据读均保持 buffered：
+
+- **`writeback`**（默认）：标准 buffered `pread`/`pwrite`，由内核调度回写。
+- **`writebehind`**：前台写入缓存，后台主动请求回写，保留干净页，不保证写返回时已持久化。各卷独立统计，从每个 chunk 的数据区起点按 8 MiB 划分区域。同一批次内，写入涉及的每个 4 KiB 单元只计一次，部分写入也算一个完整单元。区域内累计达到该卷生效的 `local-cache-writebehind-threshold`（默认 `4M`，即 1024 个单元），或从首次写入算起经过 100 ms，即可提交回写。重复覆写不延长时限。进入共享回退时提前调度待回写区域。
+
+  以可写方式打开的 `writebehind` 卷共用最多 `local-cache-writebehind-threads-max` 个分片（默认 4 个）。用本次打开分配的 ID 对分片数取模，同一镜像的连接使用同一个分片。分片首次使用时启动一个独立于前端 I/O worker 的后台线程。一个卷只用一个线程；多个卷可能共用线程，但阈值、计时和批次各自独立。线程空闲时休眠，最后一个卷关闭后仍可复用，销毁后端时才退出。
+
+  线程取走到期批次后释放队列锁，不持有镜像锁或页锁，对区域内首尾写入字节之间的范围调用 `sync_file_range(SYNC_FILE_RANGE_WRITE)`。此时的并发写入计入新批次。关闭卷时注销待处理记录，已提交中的操作持有原文件描述符的引用，避免误写到复用同一编号的文件。
+
+  每个分片排队中和正在提交的回写提示共用 `64 MiB / local-cache-writebehind-threads-max` 的额度，按 4 KiB 单元向下取整，最低为 8 MiB（默认 16 MiB）。额度按写入涉及的单元计算，不限制内核脏页或在途磁盘 I/O。队列满时，后台线程提前提交待处理的提示，前台写入不等待队列腾出空间。超出额度的提示可能被丢弃，内核仍会回写。
+
+  Linux 会将提交的字节范围扩展到宿主机页边界。`EINVAL` 只影响当前提示；`ENOSYS` 或 `EOPNOTSUPP` 会停用该卷的提示，直到重新打开。flush/FUA 和关闭仍使用 `fdatasync`，同步成功后仅在没有新增写入记录时清除待提交记录。
+
+- **`writearound`**：可写打开时额外打开一条 `O_WRONLY | O_DIRECT` 写描述符 `local_write_fd`（校验与持 `flock` 的 `local_fd` 具备相同 `(st_dev, st_ino)`，且要求 4 KiB 对齐、`block_size >= 4096`），所有本地数据区写入（含 `shared-cache` copy-up 与原地填零）均走 `O_DIRECT`。为避免读到过期的缓存数据，`local_fd` 必须通过 `POSIX_FADV_RANDOM` 关闭内核预读。若 `fadvise_random` 失败，可写打开也会失败。
+
+  NBD、NVMe/TCP 和 ublk 都使用 4 KiB 对齐的写缓冲区。对齐的数据可直接交给 `pwrite`，省去后端的一次中转复制；未对齐的切片仍通过线程局部缓冲区分段处理，每段最多 512 KiB。NBD 工作线程在每批请求结束后释放超过 4 MiB 的临时缓冲区。每个 NVMe 工作线程最多保留一个已完成的写缓冲区（上限 128 KiB）。R2T 传输在首个数据分片到达时才获取缓冲区，命令排队时不占用。接收中的写请求和因限速延迟的写请求各自持有数据。
+
+  在可写镜像上，即使是只读会话，`pread` 也必须先取页条带读锁，再取 `inner` 读锁，以便和直接写入同步；进入 `cache_shared_pages` 前释放页条带锁。以只读方式打开的镜像没有直接写入者，可跳过页条带锁。在该镜像关闭前，尝试以可写方式打开会返回 `EROFS`。
+
 ## 刷盘与崩溃语义
 
-刷盘闸门保证一个卷只有一个线程真正落盘。卷已经干净时，后来的刷盘直接返回。正在写入且赶上这一轮的线程会等这一轮结束。
+同一卷一次只执行一轮显式 flush。并发 flush 等待本轮结束，若卷没有新的脏数据即可返回，否则再次刷盘。FUA 写和 FUA 写零完成后也走这条同步路径，不等待后台回写提示来保证持久化。
 
-数据块在写路径里已经写出；刷盘只负责把脏元数据按固定顺序推到稳定存储：
+本地写路径先写数据块，再在镜像锁内更新 `MAP_SHARED` 映射的元数据（分配位图、变更位图、可选 CRC 表、块映射和头字段）。之后的读可立即看到更新。flush 在锁内取出脏状态，释放锁后用一次 `fdatasync` 同步本地文件的数据和元数据，不把旧快照写回去覆盖并发更新。同步失败时恢复脏状态并返回错误。共享回退产生的共享脏数据另行同步。
 
-```
-① 已写出的数据块（写路径上已完成）
-  → ② 分配位图 + 变更位图（+ 可选 CRC 表），写入并 fdatasync
-  → ③ 块映射，最后写入并 fdatasync
-```
-
-崩溃落在中间时：
-
-- 块映射还是旧的：读者看到崩溃前的内容。新数据块可能已在文件里，但没有映射指向它们。
-- 块映射已经是新的：它指向的数据与位图已经写完。映射不会先于数据、也不会先于分配位图变成持久状态。
-
-分配位图排在块映射前面，是为了让看到新映射的人同时看到这个物理块已被占住，不会把同一块号再分给别人。
-
-`check --fix` 修的是能从这套顺序推断出来的元数据损坏，例如映射与位图对不上。它不重建数据块里的用户数据。
-
-同一进程内，映射在数据写完后就更新，随后的读能看到新数据，不必等刷盘。上面两种结果说的是进程在刷盘中途消失后，重新打开文件时能看到什么。
+**可见不等于持久。** 在 flush/FUA 成功前掉电，不能假定数据、位图和映射按程序更新顺序落盘，也不能假定整笔更新原子生效。`check --fix` 可以修复能从现有元数据推断的错误，例如映射与位图不一致，但不能重建用户数据。
 
 ## 关闭
 

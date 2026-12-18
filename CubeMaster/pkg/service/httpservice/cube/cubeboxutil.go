@@ -16,9 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
-
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
@@ -467,10 +464,8 @@ func isContainerReqWhiteTag(tag string) bool {
 func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.CreateCubeSandboxReq) (err error) {
 	// Also cover the cold-start compatibility path that does not merge a template.
 	sandbox.StripUntrustedRuntimeCAAnnotations(reqInOut)
-	ctx, span := telemetry.Start(ctx, telemetry.SpanCreateTemplate)
-	defer func() {
-		telemetry.End(span, err)
-	}()
+	ctx, endTemplate := telemetry.Stage(ctx, telemetry.SpanCreateTemplate)
+	defer func() { endTemplate(err) }()
 
 	hasRootfsSize := strings.TrimSpace(reqInOut.RootfsSize) != ""
 	if reqInOut.InstanceType != cubebox.InstanceType_cubebox.String() {
@@ -558,21 +553,21 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		return errors.New("templateID is empty")
 	}
 	stageStart := time.Now()
-	requestCtx, requestSpan := telemetry.Start(ctx, telemetry.SpanTemplateRequest,
-		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+	requestCtx, endRequest := telemetry.Stage(ctx, telemetry.SpanTemplateRequest,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	templateReq, err := templatecenter.GetTemplateRequest(requestCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveRequest, time.Since(stageStart))
-	telemetry.End(requestSpan, err)
+	endRequest(err)
 	if err != nil {
 		return fmt.Errorf("failed to get template param from store: %w", err)
 	}
 	constants.NormalizeAppSnapshotAnnotations(templateReq.Annotations)
 	stageStart = time.Now()
-	kindCtx, kindSpan := telemetry.Start(ctx, telemetry.SpanTemplateKind,
-		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+	kindCtx, endKind := telemetry.Stage(ctx, telemetry.SpanTemplateKind,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	templateKind, err := templatecenter.GetTemplateKind(kindCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveKind, time.Since(stageStart))
-	telemetry.End(kindSpan, err)
+	endKind(err)
 	if err != nil {
 		return fmt.Errorf("failed to resolve template kind: %w", err)
 	}
@@ -595,14 +590,13 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	stageStart = time.Now()
 	if shared || skipTemplateLocalityReady(ctx, templateID) {
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
-		trace.SpanFromContext(ctx).SetAttributes(
-			attribute.Bool(telemetry.AttrLocalitySkipped, true))
+		telemetry.SetAttrs(ctx, telemetry.Bool(telemetry.AttrLocalitySkipped, true))
 	} else {
-		localityCtx, localitySpan := telemetry.Start(ctx, telemetry.SpanTemplateLocality,
-			trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+		localityCtx, endLocality := telemetry.Stage(ctx, telemetry.SpanTemplateLocality,
+			telemetry.Str(telemetry.AttrTemplateID, templateID))
 		err = templatecenter.EnsureTemplateLocalityReady(localityCtx, templateID, reqInOut.InstanceType)
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
-		telemetry.End(localitySpan, err)
+		endLocality(err)
 		if err != nil {
 			return fmt.Errorf("template %s is not ready on any healthy node: %w", templateID, err)
 		}
@@ -617,11 +611,11 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		resolved.Kind = templateKind
 	}
 	bindStart := time.Now()
-	_, bindSpan := telemetry.Start(ctx, telemetry.SpanTemplateBind,
-		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+	_, endBind := telemetry.Stage(ctx, telemetry.SpanTemplateBind,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	defer func() {
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveBind, time.Since(bindStart))
-		telemetry.End(bindSpan, err)
+		endBind(err)
 	}()
 	if isSnapshot {
 		pinToOrigin := snapshotRestoreHasRawHostMount(reqInOut, templateReq)

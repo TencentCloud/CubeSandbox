@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/urfave/cli"
 )
 
@@ -1468,5 +1469,72 @@ func TestTemplateDeleteCommandForce(t *testing.T) {
 				t.Fatalf("deleted %v, want %v", gotIDs, tt.wantIDs)
 			}
 		})
+	}
+}
+
+func TestNewBuildLogLines(t *testing.T) {
+	event := func(node, stream, message string) templatecenter.BuildEvent {
+		return templatecenter.BuildEvent{NodeID: node, Component: "container", Stream: stream, Message: message}
+	}
+	a, b := event("one", "stdout", "a"), event("one", "stdout", "b")
+	errLine, other := event("one", "stderr", "b"), event("two", "stdout", "b")
+	for _, tc := range []struct {
+		name          string
+		before, after []templatecenter.BuildEvent
+		want          []string
+	}{
+		{"initial", nil, []templatecenter.BuildEvent{a, b}, []string{a.Line(), b.Line()}},
+		{"same", []templatecenter.BuildEvent{a, b}, []templatecenter.BuildEvent{a, b}, nil},
+		{"append", []templatecenter.BuildEvent{a, other}, []templatecenter.BuildEvent{a, b, other}, []string{b.Line()}},
+		{"rotate and repeat", []templatecenter.BuildEvent{a, b}, []templatecenter.BuildEvent{b, b}, []string{b.Line()}},
+		{"independent sources", []templatecenter.BuildEvent{b}, []templatecenter.BuildEvent{b, errLine, other}, []string{errLine.Line(), other.Line()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := newBuildLogLines(tc.before, tc.after); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTemplateDiagnosticsOutput(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	var rsp templateBuildStatusResponse
+	if err := json.Unmarshal([]byte(`{"status":"error","diagnostics":{
+		"failingStep":"AppSnapshot","cause":"bad interpreter","errors":["bad interpreter"],
+		"stderr":["missing file","bad interpreter"],"hint":"check CRLF"}}`), &rsp); err != nil {
+		t.Fatal(err)
+	}
+	job := &types.TemplateImageJobInfo{Status: "FAILED", Diagnostics: rsp.Diagnostics}
+	for name, printStatus := range map[string]func(){
+		"status":       func() { printTemplateImageJob(job) },
+		"watch":        func() { printTemplateImageJobCompletionSummary(job) },
+		"build-status": func() { printTemplateBuildStatus(&rsp) },
+	} {
+		buf.Reset()
+		printStatus()
+		for _, want := range []string{"failed_step=AppSnapshot", "bad interpreter", "missing file", "hint: check CRLF"} {
+			if strings.Count(buf.String(), want) != 1 {
+				t.Errorf("%s: want %q once in %q", name, want, buf.String())
+			}
+		}
+	}
+	buf.Reset()
+	printTemplateImageJobCompletionSummary(nil)
+	printTemplateImageJobCompletionSummary(&types.TemplateImageJobInfo{Status: "READY"})
+	printTemplateBuildStatus(&templateBuildStatusResponse{Status: "ready"})
+	if strings.Contains(buf.String(), "build diagnostics:") {
+		t.Errorf("unexpected diagnostics for empty or successful build: %s", buf.String())
+	}
+}
+
+func TestFormatTemplateImageJobCompletionSummaryPartial(t *testing.T) {
+	job := &types.TemplateImageJobInfo{Status: "READY", TemplateStatus: templatecenter.StatusPartiallyReady}
+	if got := formatTemplateImageJobCompletionSummary(job); !strings.Contains(got, "partially ready") {
+		t.Errorf("partial build reported as %q", got)
 	}
 }

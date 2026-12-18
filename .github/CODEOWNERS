@@ -42,9 +42,6 @@
 # Deployment: one-click / k8s
 /deploy/one-click/ @fslongjin
 
-# Terraform deployment
-/deploy/one-click/terraform/ @lkml-likexu @tinklone
-
 # CI / test cases / examples
 /.github/workflows/ @tinklone
 /examples/ @tinklone

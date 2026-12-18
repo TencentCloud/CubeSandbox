@@ -489,13 +489,6 @@ ensure_source_tree() {
      || should_build cube-ops || should_build cube-templatecenter; then
     BLOBSTORE_SRC="$(blobstore_module_at_ref "${SOURCE_REF_SHA}" || true)"
   fi
-  PROTO_SRC=""
-  if should_build cube-master || should_build cubemastercli \
-     || should_build cube-templatecenter; then
-    if git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:pkgs/proto/go.mod" 2>/dev/null; then
-      PROTO_SRC="pkgs/proto"
-    fi
-  fi
   # CubeOps is post-v0.5.1; only export when building cube-ops so older release
   # tags still work for cube-api / cube-proxy / webui / etc. cube-master /
   # cubemastercli need ${CUBELOG_SRC} / ${CUBEDB_SRC} / Cubelet; cubemastercli also needs
@@ -510,7 +503,7 @@ ensure_source_tree() {
   fi
   if should_build cube-master || should_build cubemastercli \
      || should_build cube-templatecenter; then
-    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${CUBELOG_SRC} ${CUBEDB_SRC} Cubelet ${PROTO_SRC}"
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${CUBELOG_SRC} ${CUBEDB_SRC} Cubelet"
   fi
   if should_build cube-templatecenter; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeTemplateCenter"
@@ -526,12 +519,27 @@ ensure_source_tree() {
   fi
   if should_build cubelet; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet CubeNet ${CUBELOG_SRC} cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3"
-    for module in pkgs/proto pkgs/sandboxrestart pkgs/snapshotmode; do
-      if [[ " ${SOURCE_EXPORT_SET} " != *" ${module} "* ]] && git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:${module}/go.mod" 2>/dev/null; then
-        SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${module}"
-      fi
-    done
   fi
+  # Match the sibling modules copied by the selected Dockerfiles. Probe the
+  # pinned ref, not the worktree: older releases predate some of these modules.
+  local -a modules=()
+  if should_build cube-master || should_build cubemastercli \
+     || should_build cube-templatecenter || should_build cubelet; then
+    modules+=(proto sandboxrestart snapshotmode kernelcmdline telemetry)
+  fi
+  if should_build cube-master || should_build cubemastercli \
+     || should_build cube-templatecenter || should_build cube-ops; then
+    modules+=(redisx)
+  fi
+  if should_build cubemastercli || should_build cubelet || should_build cube-ops; then
+    modules+=(globalegress)
+  fi
+  local module
+  for module in "${modules[@]}"; do
+    if git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:pkgs/${module}/go.mod" 2>/dev/null; then
+      SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} pkgs/${module}"
+    fi
+  done
   if should_build cube-node-operator; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} deploy/kubernetes/operator"
   fi

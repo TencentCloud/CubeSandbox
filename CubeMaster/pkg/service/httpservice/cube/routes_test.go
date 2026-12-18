@@ -66,6 +66,7 @@ func TestCubeRoutesTemplateWritesStayOnCubeMaster(t *testing.T) {
 		"POST /cube/template/migrate":               "handleTemplateMigrateAction",
 		"GET /cube/template/migrate":                "getTemplateMigrateStatusAction",
 		"GET /cube/template/build/:build_id/status": "handleTemplateBuildStatusAction",
+		"GET /cube/template/build/:build_id/logs":   "handleTemplateBuildLogs",
 		"GET /cube/template/from-image":             "getTemplateFromImageGinHandler",
 	}
 	for route, wantHandler := range localRoutes {
@@ -125,6 +126,7 @@ func TestTemplateCenterRoutesExcludeWritesAndCachedReads(t *testing.T) {
 		"GET /cube/template",
 		"PUT /cube/template/:template_id/alias",
 		"POST /cube/template/from-image",
+		"GET /cube/template/build/:build_id/logs",
 		"POST /cube/template/redo",
 		"POST /cube/template/migrate",
 		"GET /cube/template/migrate",

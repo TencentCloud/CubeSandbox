@@ -17,11 +17,17 @@ use opentelemetry::{
 };
 use opentelemetry_http::{HeaderExtractor, HeaderInjector};
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
-use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider, Resource};
+use opentelemetry_sdk::{
+    propagation::TraceContextPropagator,
+    trace::{Sampler, SdkTracerProvider},
+    Resource,
+};
 
 const ENV_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 const ENV_TRACES_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
 const ENV_SERVICE_NAME: &str = "OTEL_SERVICE_NAME";
+const ENV_TRACES_SAMPLER: &str = "OTEL_TRACES_SAMPLER";
+const ENV_TRACES_SAMPLER_ARG: &str = "OTEL_TRACES_SAMPLER_ARG";
 
 const DEFAULT_SERVICE_NAME: &str = "cube-api";
 
@@ -109,6 +115,32 @@ fn select_endpoint<'a>(traces: &'a str, generic: &'a str) -> Option<&'a str> {
         .or_else(|| (!generic.is_empty()).then_some(generic))
 }
 
+fn parse_sampler(name: &str, arg: &str) -> Sampler {
+    let ratio = arg
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (0.0..=1.0).contains(v))
+        .unwrap_or(1.0);
+    match name.trim().to_ascii_lowercase().as_str() {
+        "always_on" => Sampler::AlwaysOn,
+        "always_off" => Sampler::AlwaysOff,
+        "traceidratio" => Sampler::TraceIdRatioBased(ratio),
+        "parentbased_always_off" => Sampler::ParentBased(Box::new(Sampler::AlwaysOff)),
+        "parentbased_traceidratio" => {
+            Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(ratio)))
+        }
+        "" | "parentbased_always_on" => Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
+        _ => Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
+    }
+}
+
+fn sampler_from_env() -> Sampler {
+    let name = std::env::var(ENV_TRACES_SAMPLER).unwrap_or_default();
+    let arg = std::env::var(ENV_TRACES_SAMPLER_ARG).unwrap_or_default();
+    parse_sampler(&name, &arg)
+}
+
 fn build_provider(
     endpoint: &str,
     service: &str,
@@ -119,6 +151,7 @@ fn build_provider(
         .build()?;
 
     Ok(SdkTracerProvider::builder()
+        .with_sampler(sampler_from_env())
         .with_batch_exporter(exporter)
         .with_resource(
             Resource::builder()
@@ -126,6 +159,16 @@ fn build_provider(
                 .build(),
         )
         .build())
+}
+
+/// Returns `(trace_id, span_id)` for the active OpenTelemetry span in the
+/// current task context, or `None` when no valid span is active.
+pub fn current_trace_context() -> Option<(String, String)> {
+    let cx = Context::current();
+    let span = cx.span();
+    let sc = span.span_context();
+    sc.is_valid()
+        .then(|| (sc.trace_id().to_string(), sc.span_id().to_string()))
 }
 
 struct RequestSpanGuard(Context);
@@ -522,6 +565,129 @@ mod tests {
             finished.iter().filter(|s| s.name == CREATE_SPAN).count(),
             created.len() + 1,
             "dropping a pending request must export its entry span"
+        );
+    }
+
+    #[test]
+    fn parse_sampler_handles_standard_and_invalid_values() {
+        assert_eq!(
+            format!("{:?}", parse_sampler("", "")),
+            "ParentBased(AlwaysOn)"
+        );
+        assert_eq!(format!("{:?}", parse_sampler("always_on", "")), "AlwaysOn");
+        assert_eq!(
+            format!("{:?}", parse_sampler("always_off", "")),
+            "AlwaysOff"
+        );
+        assert_eq!(
+            format!("{:?}", parse_sampler("traceidratio", "0.25")),
+            "TraceIdRatioBased(0.25)"
+        );
+        assert_eq!(
+            format!("{:?}", parse_sampler("parentbased_traceidratio", "0.1")),
+            "ParentBased(TraceIdRatioBased(0.1))"
+        );
+        for arg in ["invalid", "NaN", "inf", "-0.1", "1.5"] {
+            assert!(matches!(
+                parse_sampler("traceidratio", arg),
+                Sampler::TraceIdRatioBased(1.0)
+            ));
+            assert_eq!(
+                format!("{:?}", parse_sampler("parentbased_traceidratio", arg)),
+                "ParentBased(TraceIdRatioBased(1.0))"
+            );
+        }
+        assert_eq!(
+            format!("{:?}", parse_sampler("unknown", "0.5")),
+            "ParentBased(AlwaysOn)"
+        );
+    }
+
+    #[test]
+    fn parse_sampler_decisions_follow_parent_and_fallback_rules() {
+        use opentelemetry::trace::{
+            SamplingDecision, SpanContext, SpanId, SpanKind, TraceFlags, TraceId, TraceState,
+        };
+        use opentelemetry_sdk::trace::ShouldSample;
+
+        let trace_id = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+        let parent_span_id = SpanId::from_hex("00f067aa0ba902b7").unwrap();
+        let sampled_parent = Context::new().with_remote_span_context(SpanContext::new(
+            trace_id,
+            parent_span_id,
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::default(),
+        ));
+        let unsampled_parent = Context::new().with_remote_span_context(SpanContext::new(
+            trace_id,
+            parent_span_id,
+            TraceFlags::default(),
+            true,
+            TraceState::default(),
+        ));
+
+        let decide = |sampler: &Sampler, parent: Option<&Context>| {
+            sampler
+                .should_sample(parent, trace_id, "test.op", &SpanKind::Server, &[], &[])
+                .decision
+        };
+
+        let pb_zero = parse_sampler("parentbased_traceidratio", "0.0");
+        assert_eq!(decide(&pb_zero, None), SamplingDecision::Drop);
+        assert_eq!(
+            decide(&pb_zero, Some(&sampled_parent)),
+            SamplingDecision::RecordAndSample
+        );
+        assert_eq!(
+            decide(&pb_zero, Some(&unsampled_parent)),
+            SamplingDecision::Drop
+        );
+
+        let pb_invalid = parse_sampler("parentbased_traceidratio", "NaN");
+        assert_eq!(decide(&pb_invalid, None), SamplingDecision::RecordAndSample);
+        assert_eq!(
+            decide(&pb_invalid, Some(&unsampled_parent)),
+            SamplingDecision::Drop
+        );
+
+        let always_off = parse_sampler("always_off", "");
+        assert_eq!(
+            decide(&always_off, Some(&sampled_parent)),
+            SamplingDecision::Drop
+        );
+    }
+
+    #[tokio::test]
+    async fn log_event_inherits_active_trace_and_span_ids() {
+        use crate::logging::{LogEvent, LogLevel};
+        use opentelemetry::trace::Span as _;
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .build();
+        let tracer = opentelemetry::trace::TracerProvider::tracer(&provider, "test");
+
+        let untraced = LogEvent::new(LogLevel::Info, "test.untraced");
+        assert!(!untraced.fields.contains_key("trace_id"));
+        assert!(!untraced.fields.contains_key("span_id"));
+
+        let span = tracer.start("test.op");
+        let expected_trace_id = span.span_context().trace_id().to_string();
+        let expected_span_id = span.span_context().span_id().to_string();
+        let cx = Context::current_with_span(span);
+
+        let traced = async { LogEvent::new(LogLevel::Info, "test.traced") }
+            .with_context(cx)
+            .await;
+        assert_eq!(
+            traced.fields.get("trace_id").and_then(|v| v.as_str()),
+            Some(expected_trace_id.as_str())
+        );
+        assert_eq!(
+            traced.fields.get("span_id").and_then(|v| v.as_str()),
+            Some(expected_span_id.as_str())
         );
     }
 }

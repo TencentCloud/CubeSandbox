@@ -197,7 +197,6 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: 'Hybrid Deployment (Recommended)', link: '/guide/hybrid-deploy' },
-                { text: 'Tencent Cloud Cluster (Terraform, Deprecated)', link: '/guide/tencentcloud-terraform-deploy' },
                 { text: 'Offline Deployment', link: '/guide/offline-deploy' },
                 { text: 'Development Environment (QEMU VM)', link: '/guide/dev-environment' },
                 { text: 'Downloads & Releases', link: '/guide/downloads' }
@@ -366,7 +365,10 @@ export default withMermaid(defineConfig({
                     { text: 'KakuriZai', link: '/guide/usecases/kakurizai' },
                     { text: 'OMA', link: '/guide/usecases/oma' },
                     { text: 'Yuxi', link: '/guide/usecases/yuxi' },
-                    { text: 'AnyDev', link: '/guide/usecases/anydev' }
+                    { text: 'AnyDev', link: '/guide/usecases/anydev' },
+                    { text: 'Huawei', link: '/guide/usecases/huawei-pause-resume' },
+                    { text: 'Bayuegua-IP', link: '/guide/usecases/bayuegua-ip' },
+                    { text: 'Adataclaw', link: '/guide/usecases/adataclaw' }
                   ]
                 }
               ]
@@ -458,7 +460,6 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: '混合部署（推荐）', link: '/zh/guide/hybrid-deploy' },
-                { text: '腾讯云集群（Terraform，即将废弃）', link: '/zh/guide/tencentcloud-terraform-deploy' },
                 { text: '离线部署', link: '/zh/guide/offline-deploy' },
                 { text: '开发环境（QEMU 虚机）', link: '/zh/guide/dev-environment' },
                 { text: '下载与 Release 说明', link: '/zh/guide/downloads' }
@@ -627,7 +628,10 @@ export default withMermaid(defineConfig({
                     { text: 'KakuriZai', link: '/zh/guide/usecases/kakurizai' },
                     { text: 'OMA', link: '/zh/guide/usecases/oma' },
                     { text: 'Yuxi', link: '/zh/guide/usecases/yuxi' },
-                    { text: 'AnyDev', link: '/zh/guide/usecases/anydev' }
+                    { text: 'AnyDev', link: '/zh/guide/usecases/anydev' },
+                    { text: 'Huawei', link: '/zh/guide/usecases/huawei-pause-resume' },
+                    { text: 'Bayuegua-IP', link: '/zh/guide/usecases/bayuegua-ip' },
+                    { text: 'Adataclaw', link: '/zh/guide/usecases/adataclaw' }
                   ]
                 }
               ]

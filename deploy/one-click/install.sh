@@ -45,9 +45,16 @@ case "${ONE_CLICK_MODE}" in
 esac
 
 # --- CubeS3lvol removal gate (v1.0.0) ---------------------------------------
-# The backend was removed; a node that still runs its service, keeps its
-# on-disk state, or holds rows of it cannot be upgraded silently. Collect the
-# residue, refuse by default, and only continue on explicit confirmation.
+# The backend was removed. A live service, target process, or leftover NVMe
+# initiator must be stopped by the operator: this installer never stops or
+# signals a data plane. On-disk state and database rows are residue the
+# operator confirms before the dead program tree is removed.
+
+# Live-state snapshot shared by the gate, the pre-removal guard and the
+# instruction printer, so all three see the same sample.
+CUBES3LVOL_UNIT_STATE=""
+CUBES3LVOL_PIDS=()
+CUBES3LVOL_NQNS=()
 
 # cubes3lvol_cold_files_matter reports whether the retained cold files
 # (s3.cfg, WAL image, storage/s3) should block this upgrade. They only mark the
@@ -89,39 +96,212 @@ cubes3lvol_db_residue_counts() {
     mysql -u"${user}" -N -B "${db}" -e "${q}" 2>/dev/null
 }
 
+# cubes3lvol_unit_active_state prints the unit state: "absent" when systemd
+# does not know the unit, "unknown" when the query fails, otherwise the
+# ActiveState. is-active alone misses activating/auto-restart units.
+cubes3lvol_unit_active_state() {
+  local load_state active_state
+  load_state="$(systemctl show -p LoadState --value cube-sandbox-s3lvol.service 2>/dev/null)" || {
+    printf 'unknown\n'
+    return 0
+  }
+  [[ -n "${load_state}" ]] || {
+    printf 'unknown\n'
+    return 0
+  }
+  if [[ "${load_state}" == "not-found" ]]; then
+    printf 'absent\n'
+    return 0
+  fi
+  active_state="$(systemctl show -p ActiveState --value cube-sandbox-s3lvol.service 2>/dev/null)" || {
+    printf 'unknown\n'
+    return 0
+  }
+  [[ -n "${active_state}" ]] || {
+    printf 'unknown\n'
+    return 0
+  }
+  printf '%s\n' "${active_state}"
+  return 0
+}
+
+# cubes3lvol_target_pids prints the pids of s3lvol_tgt processes that belong
+# to this install. It is detection only: the installer never signals them.
+# A process belongs here when its executable is under the install prefix or
+# its command line names this host's RPC socket.
+cubes3lvol_target_pids() {
+  local proc_root="${1:-/proc}"
+  local sock="${RCOW_RPC_SOCK:-/var/run/s3lvol.sock}"
+  local install_root prefix d pid raw exe state uid
+  install_root="$(readlink -f "${INSTALL_PREFIX}" 2>/dev/null || printf '%s' "${INSTALL_PREFIX}")"
+  prefix="${install_root}/CubeS3lvol"
+  for d in "${proc_root}"/[0-9]*; do
+    [[ -d "${d}" ]] || continue
+    pid="${d##*/}"
+    raw="$(readlink "${d}/exe" 2>/dev/null)" || continue
+    raw="${raw% (deleted)}"
+    [[ "${raw##*/}" == "s3lvol_tgt" ]] || continue
+    # Zombies hold no resources and would pin the Fail-Closed guard forever.
+    state="$(awk -F'[\t ]+' '/^State:/ { print $2; exit }' "${d}/status" 2>/dev/null || true)"
+    [[ "${state}" == "Z" || "${state}" == "X" ]] && continue
+    # The managed target runs as root; an unprivileged same-name process is
+    # not ours and must not block every upgrade on the host.
+    uid="$(awk -F'[\t ]+' '/^Uid:/ { print $2; exit }' "${d}/status" 2>/dev/null || true)"
+    [[ "${uid}" == "0" ]] || continue
+    exe="$(readlink -f "${raw}" 2>/dev/null || printf '%s' "${raw}")"
+    if [[ "${exe}" == "${prefix}/"* || "${exe}" == "${prefix}-"*/* ]] ||
+       grep -qxF -- "${sock}" < <(tr '\0' '\n' <"${d}/cmdline" 2>/dev/null); then
+      printf '%s\n' "${pid}"
+    fi
+  done
+  return 0
+}
+
+# cubes3lvol_rcow_nvme_nqns prints leftover rcow NVMe initiator NQNs. It is
+# detection only: the installer does not disconnect anything either.
+cubes3lvol_rcow_nvme_nqns() {
+  local sysfs_root="${1:-/sys/class/nvme}"
+  local nqn_prefix="${RCOW_NQN_PREFIX:-nqn.2026-08.io.spdk:rcow-}"
+  local f nqn
+  for f in "${sysfs_root}"/nvme*/subsysnqn; do
+    [[ -r "${f}" ]] || continue
+    nqn="$(tr -d '\r\n' <"${f}" 2>/dev/null || true)"
+    if [[ "${nqn}" == "${nqn_prefix}"* ]]; then
+      printf '%s\n' "${nqn}"
+    fi
+  done | sort -u || true
+  return 0
+}
+
+# cubes3lvol_collect_live samples the live state once. Callers that print
+# instructions must use this snapshot, not rescan.
+cubes3lvol_collect_live() {
+  local proc_root="${1:-/proc}"
+  local sysfs_root="${2:-/sys/class/nvme}"
+  CUBES3LVOL_UNIT_STATE="$(cubes3lvol_unit_active_state)"
+  CUBES3LVOL_PIDS=()
+  mapfile -t CUBES3LVOL_PIDS < <(cubes3lvol_target_pids "${proc_root}")
+  CUBES3LVOL_NQNS=()
+  mapfile -t CUBES3LVOL_NQNS < <(cubes3lvol_rcow_nvme_nqns "${sysfs_root}")
+  return 0
+}
+
+# cubes3lvol_live_blockers prints one line per live condition from the
+# snapshot. It must be called after cubes3lvol_collect_live.
+cubes3lvol_live_blockers() {
+  case "${CUBES3LVOL_UNIT_STATE}" in
+    ""|unknown)
+      printf 'service: cannot determine cube-sandbox-s3lvol.service state\n'
+      ;;
+    absent|inactive|failed) ;;
+    *)
+      printf 'service: cube-sandbox-s3lvol.service is %s\n' "${CUBES3LVOL_UNIT_STATE}"
+      ;;
+  esac
+  if [[ "${#CUBES3LVOL_PIDS[@]}" -gt 0 ]]; then
+    printf 'process: s3lvol_tgt is running (pid: %s)\n' "${CUBES3LVOL_PIDS[*]}"
+  fi
+  if [[ "${#CUBES3LVOL_NQNS[@]}" -gt 0 ]]; then
+    printf 'nvme: leftover rcow controllers (%s)\n' "${CUBES3LVOL_NQNS[*]}"
+  fi
+  return 0
+}
+
+# cubes3lvol_die_if_live is the single refusal path for the gate and the
+# pre-removal guard.
+cubes3lvol_die_if_live() {
+  local context="$1"
+  local -a blockers=()
+  local entry
+  mapfile -t blockers < <(cubes3lvol_live_blockers)
+  [[ "${#blockers[@]}" -gt 0 ]] || return 0
+  log "${context}:"
+  for entry in "${blockers[@]}"; do
+    log "  - ${entry}"
+  done
+  cubes3lvol_stop_instructions
+  die "stop the old CubeS3lvol data plane and re-run this installer"
+}
+
+# cubes3lvol_stop_instructions prints the operator's checklist from the
+# collected snapshot. The installer deliberately does not run any of it.
+cubes3lvol_stop_instructions() {
+  local -a pids=("${CUBES3LVOL_PIDS[@]}")
+  local -a nqns=("${CUBES3LVOL_NQNS[@]}")
+  local nqn port pattern
+  port="${RCOW_LISTEN_PORT:-4420}"
+  pattern='(^|/)s3lvol_tgt([[:space:]]|$)'
+  {
+    printf 'The installer does not stop, kill, or disconnect the old CubeS3lvol data plane.\n'
+    printf 'Stop it yourself, then re-run this installer.\n\n'
+    if [[ "${CUBES3LVOL_UNIT_STATE}" != "absent" ]]; then
+      printf '  sudo systemctl stop cube-sandbox-s3lvol.service\n'
+    fi
+    printf '  # Stop the unit first: under an active supervisor systemd restarts\n'
+    printf '  # the target after 3s. If the old tree remains:\n'
+    if [[ -x "${INSTALL_PREFIX}/CubeS3lvol/scripts/rcow_stop.sh" ]]; then
+      printf '  sudo %q\n' "${INSTALL_PREFIX}/CubeS3lvol/scripts/rcow_stop.sh"
+    fi
+    if [[ "${#nqns[@]}" -gt 0 ]]; then
+      printf '  # leftover rcow NVMe controllers:\n'
+      for nqn in "${nqns[@]}"; do
+        printf '  sudo nvme disconnect -n %q\n' "${nqn}"
+      done
+    fi
+    if [[ "${#pids[@]}" -gt 0 ]]; then
+      printf '  # target pid(s) detected at check time: %s\n' "${pids[*]}"
+      printf '  sudo kill -TERM %s; sleep 5; sudo kill -KILL %s\n' "${pids[*]}" "${pids[*]}"
+    fi
+    printf '\n'
+    printf '  pgrep -af %q          # must print nothing; -f is required because\n' "${pattern}"
+    printf '                        # SPDK renames the target main thread\n'
+    printf '  nvme list-subsys | grep rcow- || true\n'
+    printf '  ss -tlnp | grep %q                  # no listener on the old port\n' "${port}"
+  } >&2
+  return 0
+}
+
 remove_obsolete_cubes3lvol_artifacts() {
+  # Never unlink a running target's program tree: it would keep the deleted
+  # inode, lose its unit and stop scripts, and keep its listen port.
+  local proc_root="${1:-/proc}"
+  local sysfs_root="${2:-/sys/class/nvme}"
+  cubes3lvol_collect_live "${proc_root}" "${sysfs_root}"
+  cubes3lvol_die_if_live "refusing to remove CubeS3lvol artifacts while the old data plane is present"
+  # The gate owns the refusal; an inactive unit is only disabled before removal.
+  systemctl disable cube-sandbox-s3lvol.service >/dev/null 2>&1 || true
   # The component is gone; stale program trees, an inactive unit and its
-  # logrotate policy are not user data. A running or enabled unit never gets
-  # here: the removal gate above stops and asks about it first.
+  # logrotate policy are not user data.
   rm -rf "${INSTALL_PREFIX}/CubeS3lvol" "${INSTALL_PREFIX}"/CubeS3lvol-*
+  # Interrupted installs leave staged trees and switch symlinks behind.
+  rm -rf "${INSTALL_PREFIX}"/.CubeS3lvol.stage.*
+  rm -f "${INSTALL_PREFIX}"/.CubeS3lvol.new.* "${INSTALL_PREFIX}"/.CubeS3lvol.rollback.*
   rm -f "${INSTALL_PREFIX}/.s3lvol-lifecycle.lock"
   rm -f /etc/systemd/system/cube-sandbox-s3lvol.service
   rm -f /etc/systemd/system/*.target.wants/cube-sandbox-s3lvol.service
   rm -f /etc/cube-sandbox/logrotate.d/s3lvol
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl reset-failed cube-sandbox-s3lvol.service >/dev/null 2>&1 || true
-}
-
-retire_cubes3lvol_service() {
-  systemctl disable --now cube-sandbox-s3lvol.service >/dev/null 2>&1 || true
-  remove_obsolete_cubes3lvol_artifacts
   log "removed the retired cube-sandbox-s3lvol.service and its logrotate policy"
   log "kept local WAL, /data/cubelet/s3.cfg and /data/cubelet/storage/s3 for manual cleanup"
 }
 
 check_cubes3lvol_removal_gate() {
   local -a residue=()
+  cubes3lvol_collect_live "${1:-/proc}" "${2:-/sys/class/nvme}"
+  cubes3lvol_die_if_live "CubeS3lvol (backend=s3) was removed in v1.0.0; the old data plane must be stopped before upgrading"
+
+  # Enabled alone starts nothing; removal disables and deletes the unit.
+  if [[ "${CUBES3LVOL_UNIT_STATE}" == "inactive" || "${CUBES3LVOL_UNIT_STATE}" == "failed" ]] &&
+     systemctl is-enabled --quiet cube-sandbox-s3lvol.service 2>/dev/null; then
+    log "CubeS3lvol: cube-sandbox-s3lvol.service is enabled but not running; it will be disabled and removed"
+  fi
+
   # An explicit ONE_CLICK_ENABLE_S3LVOL=1 from this run was rejected before the
   # gate; reaching this point with 1 means the upgrade merge restored it from
   # .one-click.env, so it is residue to confirm and scrub.
   if [[ "${ONE_CLICK_ENABLE_S3LVOL:-0}" == "1" ]]; then
     residue+=("env: ONE_CLICK_ENABLE_S3LVOL=1 persisted in .one-click.env")
-  fi
-  if systemctl is-active --quiet cube-sandbox-s3lvol.service 2>/dev/null; then
-    residue+=("service: cube-sandbox-s3lvol.service is running")
-  fi
-  if systemctl is-enabled --quiet cube-sandbox-s3lvol.service 2>/dev/null; then
-    residue+=("service: cube-sandbox-s3lvol.service is enabled")
   fi
   # Cold files are kept after a confirmed upgrade; see
   # cubes3lvol_cold_files_matter for why they only gate the boundary upgrade.
@@ -156,12 +336,12 @@ check_cubes3lvol_removal_gate() {
   fi
   [[ "${#residue[@]}" -gt 0 ]] || return 0
 
-  log "CubeS3lvol (backend=s3) was removed in v1.0.0; found residual state:"
+  log "CubeS3lvol (backend=s3) was removed in v1.0.0; found residual data:"
   local item
   for item in "${residue[@]}"; do
     log "  - ${item}"
   done
-  log "Upgrading stops and removes cube-sandbox-s3lvol.service, so these resources can no longer be restored."
+  log "Upgrading removes the old CubeS3lvol program tree and unit, so these resources can no longer be restored."
 
   local confirmed=0
   if [[ "${ONE_CLICK_CONFIRM_S3LVOL_REMOVAL:-0}" == "1" ]]; then
@@ -1750,6 +1930,9 @@ stop_existing_systemd_deployment() {
   systemctl list-units --plain --no-legend --all 'cube-sandbox-*.service' 2>/dev/null |
     awk '{print $1}' |
     while read -r unit; do
+      # The operator stops the removed CubeS3lvol unit; never stop it here.
+      # The removal gate owns the refusal.
+      [[ "${unit}" == "cube-sandbox-s3lvol.service" ]] && continue
       systemctl stop "${unit}" >/dev/null 2>&1 || true
     done
 }
@@ -1784,9 +1967,9 @@ remove_obsolete_network_agent_unit() {
 }
 
 # The TC unit was renamed to cube-sandbox-cube-templatecenter.service to match
-# the cube-templatecenter naming used by the image, the Helm chart, and
-# terraform. Remove the pre-rename unit so an upgrade does not leave two units
-# managing the same process.
+# the cube-templatecenter naming used by the image and the Helm chart. Remove
+# the pre-rename unit so an upgrade does not leave two units managing the same
+# process.
 remove_obsolete_templatecenter_unit() {
   local unit="cube-sandbox-cubetemplatecenter.service"
   systemctl disable --now "${unit}" >/dev/null 2>&1 || true
@@ -2165,12 +2348,13 @@ CUBE_CUBESTOR_CACHE_SIZE_MB="${CUBE_CUBESTOR_CACHE_SIZE_MB:-102400}"
 CUBE_CUBESTOR_MOUNT_OPTS="${CUBE_CUBESTOR_MOUNT_OPTS:---writeback=false}"
 CUBE_CUBESTOR_FRONTEND="${CUBE_CUBESTOR_FRONTEND:-nvme}"
 case "${CUBE_CUBESTOR_FRONTEND}" in
-  nbd|nvme) ;;
-  *) die "CUBE_CUBESTOR_FRONTEND must be nbd or nvme (got: '${CUBE_CUBESTOR_FRONTEND}')" ;;
+  nbd|nvme|ublk) ;;
+  *) die "CUBE_CUBESTOR_FRONTEND must be nvme, nbd, or ublk (got: '${CUBE_CUBESTOR_FRONTEND}')" ;;
 esac
 CUBE_CUBESTOR_NVME_IO_QUEUES="${CUBE_CUBESTOR_NVME_IO_QUEUES:-4}"
 CUBE_CUBESTOR_NVME_PORT="${CUBE_CUBESTOR_NVME_PORT:-4420}"
 CUBE_CUBESTOR_NBD_PORT="${CUBE_CUBESTOR_NBD_PORT:-10809}"
+CUBE_CUBESTOR_UBLK_PORT="${CUBE_CUBESTOR_UBLK_PORT:-10810}"
 CUBE_CUBESTOR_THREADS="${CUBE_CUBESTOR_THREADS:-16}"
 CUBE_CUBESTOR_LOG_LEVEL="${CUBE_CUBESTOR_LOG_LEVEL:-info}"
 CUBE_CUBESTOR_CONTROL_SOCKET="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
@@ -2203,7 +2387,11 @@ case "${CUBE_CUBESTOR_VERIFY_POLICY}" in
   *) die "CUBE_CUBESTOR_VERIFY_POLICY must be off, warn, error, abort, or fence (got: '${CUBE_CUBESTOR_VERIFY_POLICY}')" ;;
 esac
 CUBE_CUBESTOR_NBDS_MAX="${CUBE_CUBESTOR_NBDS_MAX:-1000}"
+[[ "${CUBE_CUBESTOR_NBDS_MAX}" =~ ^[1-9][0-9]*$ ]] || die "CUBE_CUBESTOR_NBDS_MAX must be a positive integer (got: '${CUBE_CUBESTOR_NBDS_MAX}')"
 CUBE_CUBESTOR_NBD_MAX_PART="${CUBE_CUBESTOR_NBD_MAX_PART:-15}"
+[[ "${CUBE_CUBESTOR_NBD_MAX_PART}" =~ ^[0-9]+$ ]] || die "CUBE_CUBESTOR_NBD_MAX_PART must be a non-negative integer (got: '${CUBE_CUBESTOR_NBD_MAX_PART}')"
+CUBE_CUBESTOR_UBLKS_MAX="${CUBE_CUBESTOR_UBLKS_MAX:-10240}"
+[[ "${CUBE_CUBESTOR_UBLKS_MAX}" =~ ^[1-9][0-9]*$ ]] || die "CUBE_CUBESTOR_UBLKS_MAX must be a positive integer (got: '${CUBE_CUBESTOR_UBLKS_MAX}')"
 # Reclaim defaults to level 2 so a busy node evicts synced local copies once
 # free space drops below RECLAIM_LOW instead of growing until the disk fills.
 # The watermarks are free space inside the local quota, in the same G/M form as
@@ -2309,13 +2497,9 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
   fi
 fi
 
-# Retire the removed CubeS3lvol unit/tree only now that the backup exists and
+# Remove the retired CubeS3lvol unit/tree only now that the backup exists and
 # the node is about to be modified; a failed preflight must leave it untouched.
-if [[ "${S3LVOL_REMOVAL_CONFIRMED}" == "1" ]]; then
-  retire_cubes3lvol_service
-else
-  remove_obsolete_cubes3lvol_artifacts
-fi
+remove_obsolete_cubes3lvol_artifacts
 
 # Inventory component_versions before replacing toolbox.
 inventory_package_component_versions
@@ -2505,6 +2689,9 @@ fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PVM_ENABLE" "${CUBE_PVM_ENABLE}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_ENDPOINT" "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}"
+# An explicitly empty sampler is reported as unsupported by some OTel SDKs.
+upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_TRACES_SAMPLER" "${OTEL_TRACES_SAMPLER:-parentbased_always_on}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_TRACES_SAMPLER_ARG" "${OTEL_TRACES_SAMPLER_ARG:-}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_API_ALLOW_GET_HOST_PORT" "${CUBE_API_ALLOW_GET_HOST_PORT:-false}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_OTEL_ENDPOINT" "${CUBE_PROXY_OTEL_ENDPOINT:-}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_OTEL_SERVICE_NAME" "${CUBE_PROXY_OTEL_SERVICE_NAME:-cube-proxy}"
@@ -2661,6 +2848,7 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_FRONTEND" "${CUBE_CUBESTOR_FR
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_IO_QUEUES" "${CUBE_CUBESTOR_NVME_IO_QUEUES}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_PORT" "${CUBE_CUBESTOR_NVME_PORT}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBD_PORT" "${CUBE_CUBESTOR_NBD_PORT}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_UBLK_PORT" "${CUBE_CUBESTOR_UBLK_PORT}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS" "${CUBE_CUBESTOR_THREADS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOG_LEVEL" "${CUBE_CUBESTOR_LOG_LEVEL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CONTROL_SOCKET" "${CUBE_CUBESTOR_CONTROL_SOCKET}"
@@ -2672,6 +2860,7 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_VERIFY_CRC" "${CUBE_CUBESTOR_
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_VERIFY_POLICY" "${CUBE_CUBESTOR_VERIFY_POLICY}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBDS_MAX" "${CUBE_CUBESTOR_NBDS_MAX}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBD_MAX_PART" "${CUBE_CUBESTOR_NBD_MAX_PART}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_UBLKS_MAX" "${CUBE_CUBESTOR_UBLKS_MAX}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CONFIG_PATH" "${CUBE_CUBESTOR_CONFIG_PATH}"
 remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBDKIT_PATH"
 remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTOR_PLUGIN_PATH"

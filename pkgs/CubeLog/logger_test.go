@@ -116,6 +116,42 @@ func TestTraceEnds(t *testing.T) {
 	}
 }
 
+func TestSetContextFieldExtractor(t *testing.T) {
+	defer SetContextFieldExtractor(nil)
+
+	type ctxKey struct{}
+	SetContextFieldExtractor(func(ctx context.Context) Fields {
+		if id, ok := ctx.Value(ctxKey{}).(string); ok && id != "" {
+			return Fields{"trace_id": id, "span_id": "span-1"}
+		}
+		return nil
+	})
+
+	logger := GetLogger("extractor-test")
+	w := &noopWriter{}
+	logger.SetOutput(w)
+
+	untraced := logger.WithContext(context.Background())
+	if _, ok := untraced.data["trace_id"]; ok {
+		t.Fatalf("unexpected trace_id on untraced context: %+v", untraced.data)
+	}
+
+	traced := logger.WithContext(context.WithValue(context.Background(), ctxKey{}, "trace-abc"))
+	if traced.data["trace_id"] != "trace-abc" || traced.data["span_id"] != "span-1" {
+		t.Fatalf("expected trace_id/span_id fields, got %+v", traced.data)
+	}
+	traced.Infof("hello")
+	if !strings.Contains(string(w.Out), "trace-abc") {
+		t.Fatalf("expected trace_id in serialized log output, got %q", string(w.Out))
+	}
+
+	SetContextFieldExtractor(nil)
+	cleared := logger.WithContext(context.WithValue(context.Background(), ctxKey{}, "trace-abc"))
+	if _, ok := cleared.data["trace_id"]; ok {
+		t.Fatalf("expected extractor to be cleared, got %+v", cleared.data)
+	}
+}
+
 func assertReturnChar(w *noopWriter, t *testing.T) {
 	if len(w.Out) == 0 {
 		t.Errorf("expect logs")

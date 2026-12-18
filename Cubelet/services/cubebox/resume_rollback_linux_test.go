@@ -48,6 +48,7 @@ func TestRollbackReapsPersistedBundleIdentityAfterRestart(t *testing.T) {
 				c := testRollbackCoordinator(t, s, dir)
 				task, err := c.Prepare("sandbox", "default", "request", nil)
 				require.NoError(t, err)
+				require.NoError(t, task.BeginAllocation())
 				if savedWaitOnly {
 					_, err = task.Remember(rollback.Evidence{Identities: []rollback.Identity{{PID: identity.Pid, StartTime: identity.StartTime}}})
 					require.NoError(t, err)
@@ -92,6 +93,7 @@ func TestRollbackDoesNotPromoteBareEndpointOrStatusPID(t *testing.T) {
 			c := testRollbackCoordinator(t, s, t.TempDir())
 			task, err := c.Prepare("sandbox", "default", "request", nil)
 			require.NoError(t, err)
+			require.NoError(t, task.BeginAllocation())
 			for range 2 {
 				ev, err := s.cubeboxMgr.collectRollbackEvidence(t.Context(), sb, task)
 				require.NoError(t, err)
@@ -126,6 +128,7 @@ func TestRollbackStaleBundlePIDCannotAdoptUnrelatedProcess(t *testing.T) {
 			c := testRollbackCoordinator(t, s, t.TempDir())
 			task, err := c.Prepare("sandbox", "default", "request", nil)
 			require.NoError(t, err)
+			require.NoError(t, task.BeginAllocation())
 			ev, err := s.cubeboxMgr.collectRollbackEvidence(t.Context(), nil, task)
 			require.NoError(t, err)
 			require.Len(t, ev.identities, 1, "unproven process remains a cleanup blocker")
@@ -145,6 +148,7 @@ func TestRollbackUnreadableBundlePIDStaysWaitOnlyAfterBundleRemoval(t *testing.T
 	c := testRollbackCoordinator(t, s, t.TempDir())
 	task, err := c.Prepare("sandbox", "default", "request", nil)
 	require.NoError(t, err)
+	require.NoError(t, task.BeginAllocation())
 	previous := readRuntimeProcessIdentity
 	t.Cleanup(func() { readRuntimeProcessIdentity = previous })
 	readRuntimeProcessIdentity = func(int) (utils.ProcessIdentity, error) { return utils.ProcessIdentity{}, os.ErrPermission }

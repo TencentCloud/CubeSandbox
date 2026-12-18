@@ -1341,7 +1341,7 @@ cubeCubestor:
   cacheDir: ""
   cacheSizeMB: 102400
   # Host runtime dir mounted at /run/cubestor in cubestord, juicefs, and cubelet
-  # (control socket, pidfile, stats, instance locks, NBD bindings). Must not be
+  # (control socket, pidfile, stats, instance locks, device bindings). Must not be
   # /, /run, or /var/run.
   runDir: /run/cubestor
   # Optional host log directory for cubestord.log. Empty (default) logs to stderr
@@ -1364,15 +1364,21 @@ cubeCubestor:
     - --cache-large-write
   frontend:
     # Local block frontend: "nvme" (default, recommended; supports automatic
-    # nvme-tcp reconnect across cubestord restarts) or "nbd".
+    # nvme-tcp reconnect across cubestord restarts), "nbd", or "ublk" (uses
+    # Linux ublk_drv + io_uring with USER_RECOVERY).
     type: nvme
     # Loopback TCP port bound by cubestord on host netns. Empty defaults to
-    # 4420 (nvme) or 10809 (nbd). Override if 4420 is already in use on the host.
+    # 4420 (nvme), 10809 (nbd), or 10810 (ublk). Override if it collides with
+    # another host service.
     port: ""
-    ioQueues: 4
+    # I/O queues per device for nvme (defaults to 4 when empty) and ublk
+    # (defaults to daemon default 8 when empty); ignored for nbd.
+    ioQueues: ""
     # Kernel module parameters for NBD mode (applied on first modprobe nbd).
     nbdsMax: 1000
     nbdMaxPart: 15
+    # Kernel module parameter for ublk mode (applied on first modprobe ublk_drv).
+    ublksMax: 10240
   daemon:
     threads: 16
     logLevel: info

@@ -6,7 +6,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ONE_CLICK_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OBS_INSTALLER="${ONE_CLICK_DIR}/observability/install.sh"
 OTEL_INSTALLER="${ONE_CLICK_DIR}/observability/otelcol/install.sh"
-TF_DIR="${ONE_CLICK_DIR}/terraform/tencentcloud"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
@@ -25,11 +24,6 @@ fi
 grep -Fq 'unknown command: terraform' "${TMP_DIR}/terraform.out" || \
   fail "Terraform observability command did not report unsupported command"
 
-for file in "${TF_DIR}/create.sh" "${TF_DIR}/env.example"; do
-  if grep -Eq 'TENCENTCLOUD_ENABLE_OBSERVABILITY|CUBE_TERRAFORM_INSTALL_BACKEND|CUBE_TERRAFORM_DIR' "${file}"; then
-    fail "Terraform deployment still configures observability in ${file}"
-  fi
-done
 echo "OK observability install scope excludes Terraform"
 
 # Observability ships exactly two install paths: one-click/systemd and Helm.

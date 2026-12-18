@@ -121,6 +121,7 @@ WITH_TESTS=(
 	"snapshotmode|Go|0|cd pkgs/snapshotmode && go test ./..."
 	# kernelcmdline is stdlib-only shared security policy.
 	"kernelcmdline|Go|0|cd pkgs/kernelcmdline && go test ./..."
+	"telemetry|Go|0|make telemetry-test"
 	"redisx|Go|0|make redisx-test"
 	"cubebench|Shell|0|make cubebench-test"
 	# Same prerequisites and package set as CI's `make cubelet-test`, but via

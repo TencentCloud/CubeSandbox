@@ -879,7 +879,10 @@ impl SandBox {
     }
 
     pub async fn destroy_sandbox(&mut self) -> CResult<()> {
-        self.trace_puller.lock().await.take();
+        let puller = self.trace_puller.lock().await.take();
+        if let Some(puller) = puller {
+            puller.flush_and_stop().await;
+        }
         self.destroy_guest_and_vm().await
     }
 

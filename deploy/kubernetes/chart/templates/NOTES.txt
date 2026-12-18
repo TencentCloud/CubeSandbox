@@ -104,7 +104,7 @@ Status:
   PVM startup gate: on
 {{- end }}
 {{- if eq (include "cube.cubestorEnabled" .) "true" }}
-  Cubestor: on (per-node StatefulSet cube-cubestor, frontend={{ (.Values.cubeCubestor.frontend.type) | default "nvme" }}:{{ include "cube.cubestorFrontendPort" . }})
+  Cubestor: on (per-node StatefulSet cube-cubestor, frontend={{ (.Values.cubeCubestor.frontend.type) | default "nvme" }}{{ with (include "cube.cubestorFrontendPort" .) }}:{{ . }}{{ end }})
 {{- else if eq (include "cube.cubestorControlEnabled" .) "true" }}
 {{- $csRedisSvcType := (((((.Values.cubeCubestor).metadata).redis).service).type) | default "" }}
 {{- if ne $csRedisSvcType "" }}

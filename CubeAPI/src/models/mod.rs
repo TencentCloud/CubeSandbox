@@ -2569,6 +2569,9 @@ pub struct TemplateBuildStatus {
     pub status: String,
     pub progress: i32,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub diagnostics: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Default, ToSchema)]

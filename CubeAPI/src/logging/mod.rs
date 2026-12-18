@@ -74,11 +74,16 @@ pub struct LogEvent {
 
 impl LogEvent {
     pub fn new(level: LogLevel, event: impl Into<String>) -> Self {
+        let mut fields = HashMap::new();
+        if let Some((trace_id, span_id)) = crate::telemetry::current_trace_context() {
+            fields.insert("trace_id".to_string(), serde_json::Value::String(trace_id));
+            fields.insert("span_id".to_string(), serde_json::Value::String(span_id));
+        }
         Self {
             timestamp: Utc::now(),
             level,
             event: event.into(),
-            fields: HashMap::new(),
+            fields,
         }
     }
 

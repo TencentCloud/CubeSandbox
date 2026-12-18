@@ -6,6 +6,7 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -321,7 +322,7 @@ func TestInjectGRPCWritesTraceparentForDownstream(t *testing.T) {
 		t.Fatal("InjectGRPC wrote no traceparent")
 	}
 
-	childCtx := otel.GetTextMapPropagator().Extract(context.Background(), mdCarrier(md))
+	childCtx := ExtractGRPC(metadata.NewIncomingContext(context.Background(), md))
 	_, child := Start(childCtx, SpanRegisterRef)
 	child.End()
 
@@ -418,4 +419,42 @@ func TestDetachTraceKeepsParentButNotCancellation(t *testing.T) {
 		return
 	}
 	t.Fatal("detached child span was not exported")
+}
+
+func TestStageAndRecordRetCodeHelpers(t *testing.T) {
+	exp, flush := setupTest(t)
+
+	_, finishUntraced := StageIfTraced(context.Background(), SpanTemplateDB)
+	finishUntraced(nil)
+
+	ctx, finishRoot := Stage(context.Background(), SpanCreate, Str(AttrRequestID, "req-1"))
+	SetAttrs(ctx, Str(AttrSandboxID, "sb-1"))
+	RecordRetCode(ctx, 500)
+	_, finishChild := StageIfTraced(ctx, SpanTemplateDB)
+	finishChild(errors.New("db failure"))
+	_, codeChild := StartSpanIfTraced(ctx, SpanCreateCubelet)
+	codeChild.EndCode(SuccessCode)
+	finishRoot(nil)
+	flush()
+
+	spans := exp.snapshot()
+	if len(spans) != 3 {
+		t.Fatalf("want 3 spans, got %d", len(spans))
+	}
+	byName := make(map[string]sdktrace.ReadOnlySpan, len(spans))
+	for _, s := range spans {
+		byName[s.Name()] = s
+	}
+	if byName[SpanCreate].Status().Code != codes.Error || byName[SpanCreate].Status().Description != "" {
+		t.Errorf("root status = (%v, %q), want (Error, \"\")", byName[SpanCreate].Status().Code, byName[SpanCreate].Status().Description)
+	}
+	if got := attr(t, byName[SpanCreate], AttrRetCode).AsInt64(); got != 500 {
+		t.Errorf("root ret_code = %d, want 500", got)
+	}
+	if byName[SpanTemplateDB].Status().Code != codes.Error {
+		t.Errorf("db child status = %v, want Error", byName[SpanTemplateDB].Status().Code)
+	}
+	if byName[SpanCreateCubelet].Status().Code != codes.Unset {
+		t.Errorf("cubelet child status = %v, want Unset", byName[SpanCreateCubelet].Status().Code)
+	}
 }

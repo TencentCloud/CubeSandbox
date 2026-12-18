@@ -159,7 +159,7 @@ common:
 
 #### 方式二：调试端口临时切换（不改文件，进程重启后失效）
 
-Cubelet 内置了一个 debug HTTP 端口（默认监听 `:9966`，对应 `config.toml` 里的 `[debug] address`），暴露了 `/debug/loglevel` 接口，可以直接调用来临时切换级别：
+Cubelet 内置了一个 debug HTTP 端口（默认监听 `127.0.0.1:9966`，对应 `config.toml` 里的 `[debug] address`），暴露了 `/debug/loglevel` 接口，可以直接调用来临时切换级别：
 
 ```bash
 # 切到 debug

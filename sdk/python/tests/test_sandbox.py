@@ -3417,6 +3417,17 @@ class TestFork:
 # ── Templates ─────────────────────────────────────────────────────────────────
 
 class TestTemplateAPI:
+    def test_build_log_cursor_and_diagnostics(self):
+        cfg = make_config()
+        filters = {"since": 5, "limit": 2, "node": "n1", "level": "error", "component": "container"}
+        page = {"lines": ["bad interpreter"], "events": [{"cursor": 7}], "nextCursor": 7}
+        with patch("requests.Session.get", return_value=mock_response(page)) as get:
+            assert Template.get_build_logs("tpl", "build", **filters, config=cfg) == page
+            assert get.call_args.kwargs["params"] == filters
+        status = {"buildID": "build", "status": "error", "diagnostics": {"hint": "check shebang"}}
+        with patch("requests.Session.get", return_value=mock_response(status)):
+            assert Template.get_build_status("tpl", "build", config=cfg).diagnostics == status["diagnostics"]
+
     def test_build_uses_current_templates_endpoint(self):
         body = {
             "jobID": "job-001",

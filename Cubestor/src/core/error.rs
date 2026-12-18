@@ -83,6 +83,11 @@ impl Error {
     }
 
     #[inline]
+    pub fn eexist(msg: impl Into<String>) -> Self {
+        Self::new(libc::EEXIST, msg)
+    }
+
+    #[inline]
     pub fn from_io(ctx: &str, err: io::Error) -> Self {
         let code = err.raw_os_error().unwrap_or(libc::EIO);
         Self::new(code, format!("{ctx}: {err}"))

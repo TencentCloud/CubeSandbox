@@ -15,11 +15,193 @@
 
 //! Low-level EINTR-safe Linux file, socket, flock, and atomic rename helpers.
 
+use std::alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, Layout};
+use std::cell::RefCell;
 use std::ffi::CString;
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
+use std::ptr::{self, NonNull};
+use std::slice;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// Alignment (bytes) required for Linux `O_DIRECT` data buffers and offsets.
+pub const DIRECT_IO_ALIGN: usize = 4096;
+
+/// Cap for thread-local `O_DIRECT` bounce and zero buffers so a single large
+/// I/O does not retain megabytes of per-thread memory.
+const DIRECT_BOUNCE_MAX: usize = 512 * 1024;
+const DIRECT_ZERO_BUF_MAX: usize = 256 * 1024;
+
+/// Owned byte buffer whose base pointer is always 4 KiB-aligned for zero-copy
+/// `O_DIRECT` I/O.
+pub struct AlignedBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+    cap: usize,
+}
+
+// SAFETY: `AlignedBuf` uniquely owns its heap allocation, just like `Vec<u8>`.
+unsafe impl Send for AlignedBuf {}
+// SAFETY: Shared references only allow immutable slice access, just like `Vec<u8>`.
+unsafe impl Sync for AlignedBuf {}
+
+impl AlignedBuf {
+    /// Allocate a zero-initialized 4 KiB-aligned buffer of `len` bytes.
+    pub fn new(len: usize) -> Self {
+        Self::try_new(len)
+            .unwrap_or_else(|| handle_alloc_error(Self::layout(Self::round_up_cap(len))))
+    }
+
+    /// Fallible allocation for bounded, peer-supplied request lengths.
+    pub(crate) fn try_new(len: usize) -> Option<Self> {
+        if len == 0 {
+            return Some(Self::empty());
+        }
+        let layout = Layout::from_size_align(len, DIRECT_IO_ALIGN)
+            .ok()?
+            .pad_to_align();
+        // SAFETY: `layout` is valid and nonempty.
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+        Some(Self {
+            ptr,
+            len,
+            cap: layout.size(),
+        })
+    }
+
+    /// Create an empty buffer without allocating.
+    pub fn empty() -> Self {
+        #[repr(align(4096))]
+        struct Aligned;
+        const _: () = assert!(std::mem::align_of::<Aligned>() == DIRECT_IO_ALIGN);
+        Self {
+            ptr: NonNull::<Aligned>::dangling().cast(),
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is non-null, 4 KiB-aligned, and valid for `self.len`
+        // initialized bytes (or `self.len == 0`).
+        unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` is uniquely owned, 4 KiB-aligned, and valid for
+        // `self.len` initialized bytes (or `self.len == 0`).
+        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    /// Resize the buffer to `new_len`, filling any newly exposed bytes with `val`.
+    pub fn resize(&mut self, new_len: usize, val: u8) {
+        if new_len <= self.cap {
+            if new_len > self.len {
+                // SAFETY: `self.len..new_len` lies within the allocated `self.cap`.
+                unsafe {
+                    ptr::write_bytes(self.ptr.as_ptr().add(self.len), val, new_len - self.len);
+                }
+            }
+            self.len = new_len;
+            return;
+        }
+
+        let new_cap = Self::round_up_cap(new_len);
+        let new_layout = Self::layout(new_cap);
+        // SAFETY: `new_cap >= DIRECT_IO_ALIGN > 0` and `new_layout` is valid.
+        let raw = unsafe { alloc(new_layout) };
+        let Some(new_ptr) = NonNull::new(raw) else {
+            handle_alloc_error(new_layout);
+        };
+        if self.len > 0 {
+            // SAFETY: Old and new allocations do not overlap and both hold at
+            // least `self.len` bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(self.ptr.as_ptr(), new_ptr.as_ptr(), self.len);
+            }
+        }
+        if new_len > self.len {
+            // SAFETY: `self.len..new_len` lies within `new_cap`.
+            unsafe {
+                ptr::write_bytes(new_ptr.as_ptr().add(self.len), val, new_len - self.len);
+            }
+        }
+        if self.cap > 0 {
+            let old_layout = Self::layout(self.cap);
+            // SAFETY: `self.ptr` was allocated with `old_layout`.
+            unsafe {
+                dealloc(self.ptr.as_ptr(), old_layout);
+            }
+        }
+        self.ptr = new_ptr;
+        self.cap = new_cap;
+        self.len = new_len;
+    }
+
+    #[inline]
+    fn round_up_cap(len: usize) -> usize {
+        let mask = DIRECT_IO_ALIGN - 1;
+        len.checked_add(mask)
+            .map(|v| v & !mask)
+            .expect("AlignedBuf capacity overflow")
+    }
+
+    #[inline]
+    fn layout(cap: usize) -> Layout {
+        Layout::from_size_align(cap, DIRECT_IO_ALIGN).expect("AlignedBuf layout overflow")
+    }
+}
+
+impl Deref for AlignedBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for AlignedBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            let layout = Self::layout(self.cap);
+            // SAFETY: `self.ptr` was allocated with `layout`.
+            unsafe {
+                dealloc(self.ptr.as_ptr(), layout);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static DIRECT_BOUNCE: RefCell<AlignedBuf> = RefCell::new(AlignedBuf::empty());
+    static DIRECT_ZEROS: RefCell<AlignedBuf> = RefCell::new(AlignedBuf::empty());
+}
 
 use crate::backend::overlay::format::{
     apply_local_header, bitmap_bytes, decode_u32s, encode_u32s, header_load, local_header_written,
@@ -154,6 +336,114 @@ pub fn pwrite_blocks(
     debug_assert_eq!(buf.len(), (block_count as usize) * (block_size as usize));
     let off = data_begin + (start_blk as u64 - 1) * (block_size as u64);
     pwrite_full(fd, buf, off)
+}
+
+/// Write `buf` at `off` to an `O_DIRECT` file descriptor.
+///
+/// Both `off` and `buf.len()` must be 4 KiB-aligned (guaranteed for block-aligned
+/// writes on volumes with `block_size >= 4096`). If `buf.as_ptr()` is already
+/// 4 KiB-aligned (e.g., an [`AlignedBuf`]), this issues `pwrite` directly with
+/// zero copies; otherwise it copies through a thread-local 4 KiB-aligned bounce
+/// buffer in chunks of up to 512 KiB.
+pub fn pwrite_full_direct(fd: RawFd, buf: &[u8], off: u64) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    if !off.is_multiple_of(DIRECT_IO_ALIGN as u64) || !buf.len().is_multiple_of(DIRECT_IO_ALIGN) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "direct write offset and length must be multiples of 4 KiB",
+        ));
+    }
+    if (buf.as_ptr() as usize).is_multiple_of(DIRECT_IO_ALIGN) {
+        return pwrite_full(fd, buf, off);
+    }
+    DIRECT_BOUNCE.with(|cell| {
+        let mut bounce = cell.borrow_mut();
+        let target = buf.len().min(DIRECT_BOUNCE_MAX);
+        if bounce.len() < target {
+            bounce.resize(target, 0);
+        }
+        let mut written = 0usize;
+        while written < buf.len() {
+            let chunk = (buf.len() - written).min(DIRECT_BOUNCE_MAX);
+            bounce[..chunk].copy_from_slice(&buf[written..written + chunk]);
+            pwrite_full(fd, &bounce[..chunk], off + written as u64)?;
+            written += chunk;
+        }
+        Ok(())
+    })
+}
+
+/// Zero-fill `block_count` contiguous blocks starting at `start_blk` on an
+/// `O_DIRECT` file descriptor using a thread-local 4 KiB-aligned zero buffer.
+pub fn pwrite_zero_blocks_direct(
+    fd: RawFd,
+    data_begin: u64,
+    start_blk: u32,
+    block_count: u32,
+    block_size: u32,
+) -> io::Result<()> {
+    if block_count == 0 {
+        return Ok(());
+    }
+    debug_assert!(start_blk >= 1);
+    let bs = block_size as usize;
+    let total = (block_count as usize) * bs;
+    let max_chunk = (DIRECT_ZERO_BUF_MAX / bs).max(1) * bs;
+    let target = total.min(max_chunk);
+    let mut off = data_begin + (start_blk as u64 - 1) * (block_size as u64);
+    DIRECT_ZEROS.with(|cell| {
+        let mut zeros = cell.borrow_mut();
+        if zeros.len() < target {
+            zeros.resize(target, 0);
+        }
+        let mut rem = total;
+        while rem > 0 {
+            let chunk = rem.min(target);
+            pwrite_full_direct(fd, &zeros[..chunk], off)?;
+            off += chunk as u64;
+            rem -= chunk;
+        }
+        Ok(())
+    })
+}
+
+/// Start asynchronous writeback of dirty pages in `[offset, offset + len)`
+/// without waiting for completion and without evicting the pages from cache.
+pub fn sync_file_range_write(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    loop {
+        // SAFETY: Kernel validates `fd`, `offset`, `len`, and flags.
+        let rc = unsafe {
+            libc::sync_file_range(
+                fd,
+                offset as libc::off64_t,
+                len as libc::off64_t,
+                libc::SYNC_FILE_RANGE_WRITE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Advise the kernel to disable sequential readahead on `fd`.
+pub fn fadvise_random(fd: RawFd) -> io::Result<()> {
+    // SAFETY: Kernel validates `fd` and returns a positive errno on failure.
+    let rc = unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(rc))
+    }
 }
 
 pub fn fdatasync_fd(fd: RawFd) -> io::Result<()> {
@@ -407,15 +697,23 @@ pub fn punch_hole_best_effort(fd: RawFd, offset: u64, len: u64) {
 
 /// Drop the byte range. A filesystem that cannot punch holes is rewritten with zeros.
 pub fn punch_hole_or_zero(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
+    if !try_punch_hole(fd, offset, len)? {
+        write_zeros(fd, offset, len)?;
+    }
+    Ok(())
+}
+
+/// Return false when the caller must supply a policy-specific zero fill.
+pub(crate) fn try_punch_hole(fd: RawFd, offset: u64, len: u64) -> io::Result<bool> {
     if len == 0 {
-        return Ok(());
+        return Ok(true);
     }
     let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
     loop {
         // SAFETY: Kernel validates `fd`, `mode`, `offset`, and `len`.
         let rc = unsafe { libc::fallocate(fd, mode, offset as libc::off_t, len as libc::off_t) };
         if rc == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::Interrupted {
@@ -426,7 +724,7 @@ pub fn punch_hole_or_zero(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
             || code == Some(libc::ENOSYS)
             || code == Some(libc::EINVAL)
         {
-            return write_zeros(fd, offset, len);
+            return Ok(false);
         }
         return Err(err);
     }
@@ -437,7 +735,11 @@ pub fn read_header(fd: RawFd) -> Result<CubestorInfo> {
     pread_full(fd, &mut raw, 0).map_err(|e| Error::from_io("read header", e))?;
     let mut info = header_load(&raw)?;
     let mut local = [0u8; CUBESTOR_HEADER_SIZE];
-    if pread_full(fd, &mut local, info.local_header_begin).is_ok() && local_header_written(&local) {
+    // Only a fully read zero page denotes an absent local header. Treating
+    // I/O errors as absence would let prepare replace a published image.
+    pread_full(fd, &mut local, info.local_header_begin)
+        .map_err(|e| Error::from_io("read local header", e))?;
+    if local_header_written(&local) {
         apply_local_header(&mut info, &local)?;
     }
     Ok(info)
@@ -1020,6 +1322,120 @@ mod tests {
             ));
         }
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn aligned_buf_preserves_alignment_and_contents_across_resizes() {
+        assert!(super::AlignedBuf::try_new(usize::MAX).is_none());
+        let odd = super::AlignedBuf::try_new(4097).unwrap();
+        assert_eq!(odd.capacity(), 8192);
+        assert_eq!(odd.len(), 4097);
+        assert!(odd.iter().all(|&byte| byte == 0));
+        let mut buf = super::AlignedBuf::empty();
+        assert_eq!(buf.len(), 0);
+        assert!(buf.is_empty());
+        assert_eq!((buf.as_ptr() as usize) % super::DIRECT_IO_ALIGN, 0);
+
+        buf.resize(128, 0x5a);
+        assert_eq!(buf.len(), 128);
+        assert_eq!((buf.as_ptr() as usize) % super::DIRECT_IO_ALIGN, 0);
+        assert!(buf.iter().all(|&b| b == 0x5a));
+
+        // Grow within the first 4 KiB page.
+        buf.resize(4096, 0xa5);
+        assert_eq!((buf.as_ptr() as usize) % super::DIRECT_IO_ALIGN, 0);
+        assert!(buf[..128].iter().all(|&b| b == 0x5a));
+        assert!(buf[128..].iter().all(|&b| b == 0xa5));
+
+        // Grow beyond initial capacity and verify data preservation + alignment.
+        buf.resize(20 * 1024, 0x33);
+        assert_eq!((buf.as_ptr() as usize) % super::DIRECT_IO_ALIGN, 0);
+        assert!(buf[..128].iter().all(|&b| b == 0x5a));
+        assert!(buf[128..4096].iter().all(|&b| b == 0xa5));
+        assert!(buf[4096..].iter().all(|&b| b == 0x33));
+
+        // Shrink and re-grow within capacity.
+        buf.resize(64, 0);
+        assert_eq!(buf.len(), 64);
+        assert!(buf.iter().all(|&b| b == 0x5a));
+        buf.resize(128, 0x77);
+        assert!(buf[..64].iter().all(|&b| b == 0x5a));
+        assert!(buf[64..].iter().all(|&b| b == 0x77));
+    }
+
+    #[test]
+    fn direct_writes_reject_misaligned_ranges_before_io() {
+        let buf = super::AlignedBuf::new(4096);
+        for (offset, len) in [(512, 4096), (0, 512)] {
+            let err = super::pwrite_full_direct(-1, &buf[..len], offset).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn direct_pwrite_and_cache_hints_handle_aligned_and_unaligned_buffers() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "cubestor-direct-io-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create test file");
+        let fd = file.as_raw_fd();
+        let total = 600 * 1024usize; // > DIRECT_BOUNCE_MAX (512 KiB) to test multi-chunk loop
+        file.set_len(total as u64).expect("set_len");
+
+        // Test sync_file_range_write + fadvise_random on regular file.
+        super::fadvise_random(fd).expect("fadvise_random");
+        super::sync_file_range_write(fd, 0, 0).expect("empty sync_file_range");
+        let _ = super::sync_file_range_write(fd, 0, 4096);
+
+        // Open O_DIRECT write fd when the temp filesystem supports it; otherwise
+        // still exercise pwrite_full_direct/pwrite_zero_blocks_direct on `fd`.
+        let direct_file = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+            .ok();
+        let wfd = direct_file.as_ref().map_or(fd, |f| f.as_raw_fd());
+
+        // 1) Aligned zero-copy write.
+        let mut aligned = super::AlignedBuf::new(8192);
+        aligned.fill(0xab);
+        super::pwrite_full_direct(wfd, &aligned, 0).expect("aligned direct write");
+
+        // 2) Deliberately unaligned slice (> DIRECT_BOUNCE_MAX) via bounce buffer.
+        let mut backing = vec![0u8; total + 17];
+        for (i, b) in backing[17..].iter_mut().enumerate() {
+            *b = ((i / 4096) as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        let unaligned = &backing[17..17 + total];
+        assert_ne!((unaligned.as_ptr() as usize) % super::DIRECT_IO_ALIGN, 0);
+        super::pwrite_full_direct(wfd, unaligned, 0).expect("unaligned direct write");
+
+        let mut readback = vec![0u8; total];
+        pread_full(fd, &mut readback, 0).expect("pread back");
+        assert_eq!(readback, unaligned);
+
+        // 3) Zero-fill across multiple chunks.
+        super::pwrite_zero_blocks_direct(wfd, 0, 1, (total / 4096) as u32, 4096)
+            .expect("direct zero fill");
+        pread_full(fd, &mut readback, 0).expect("pread zeros");
+        assert!(readback.iter().all(|&b| b == 0));
+
+        drop(direct_file);
+        drop(file);
         let _ = std::fs::remove_file(&path);
     }
 }

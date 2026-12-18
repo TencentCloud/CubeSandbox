@@ -2,7 +2,7 @@ name: Release Sync Images Check
 
 # Guards the TCR int -> TCR cn mirror contract: every mirrored tag must keep the
 # source digest and media type, and a release tag must stay a multi-arch index.
-# Kept out of terraform-validate.yml so that suite stays docker-free.
+# Kept out of one-click-checks.yml so that suite stays docker-free.
 on:
   pull_request:
     paths:

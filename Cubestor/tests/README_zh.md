@@ -58,6 +58,52 @@ cargo test --test device_cli -- --ignored
 
 契约检查的是同一套行为：页对齐和跨页读写、FUA、write zeroes、extents、只读拒绝写、打开期间持锁、最后一次关闭后解锁并保留数据。
 
+## 本地缓存回归与性能测试
+
+在 `Cubestor/` 目录执行。将 `TMPDIR` 指向被测磁盘上的可写目录，避免使用
+tmpfs；测试 writearound 时文件系统需要支持 `O_DIRECT`。
+
+```bash
+export TMPDIR=/path/on/test/disk
+cargo test --lib -- local_cache global_cache cache_fields writebehind
+cargo test --test integration --test backend_conformance -- local_cache test_priority_type_reclaim_and_prepare
+cargo build --release --example bench_cache_policy
+bench=target/release/examples/bench_cache_policy
+$bench writeback hot
+$bench writebehind hot --volume-policy=inherit --volume-threshold=0
+$bench writeback hot --volume-policy=writebehind --volume-threshold=4M
+$bench writebehind streams --local-cache-writebehind-threads-max=1
+$bench writebehind streams
+$bench writearound seq
+$bench writebehind tails
+```
+
+用例覆盖目录和 gRPC 插件的本地层创建、实际的二级回收、逐字段继承，
+以及卷级覆盖下的后端契约（包括 FUA）。
+验证[缓存模板设计变更](../docs/zh/operations/cubestorcli.md#按卷设置本地缓存)时，
+分别核对全局头与本地头：`prepare` 指定的本地覆盖值不应通过 `sync` 或
+`clone` 传递。回收后不带参数重建本地层，应恢复模板值而非原本地覆盖值。
+运行时测试覆盖 60 种策略组合（3 种守护进程默认值 × 4 种模板值 × 5 种本地选择，
+含省略和显式继承）和 24 种阈值组合。默认忽略的内核 NBD 测试还会验证不执行
+`prepare` 时，`attach` 能按模板自动创建本地层。
+
+基准程序的首个参数是 daemon 默认策略。`--volume-policy=inherit` 和
+`--volume-threshold=0` 分别继承 daemon 的策略和阈值，在这个基准程序中与省略对应参数等效。
+而 `cubestorcli clone` 和 `overlay prepare` 省略参数时复制模板对应字段，显式重置才跳过模板。
+对比后两条 `hot` 命令，检查实际策略都是
+writebehind 时，卷级覆盖和继承默认值的开销是否有差异。`hot`/`multi`
+分别用单卷/四卷，在每卷 16 MiB 热区做 4 KiB 随机覆盖写，每 2048 次写
+flush 一次。`seq`/`streams` 分别用单卷/四卷做 64 KiB 顺序写，每卷每
+16/64 MiB flush 一次。建议磁盘空闲时轮换顺序，至少测三轮取中位数。
+吞吐包含 flush；`p99_us`/`p999_us` 只统计写请求，需另看 `avg_flush_ms`。
+测试直接调用 local 后端，不包含前端和虚拟机开销。
+
+`tail`/`tails` 分别向单卷/64 卷各写 512 KiB，低于默认阈值。显式 flush
+之前，用 Linux 6.5+ 的 `cachestat` 在 0、250、1000 ms 采样脏页和回写中
+的页数，观察停止写入后是否仍会提交小批次。经过 100 ms 即可提交回写提示，
+不保证此时回写完成，脏页归零也不等于已经持久化。过载时队列可能丢弃提示，
+内核仍会回写。
+
 ## cubestor-verify
 
 ```bash

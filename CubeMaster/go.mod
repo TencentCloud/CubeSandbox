@@ -40,6 +40,7 @@ require (
 	github.com/tencentcloud/CubeSandbox/pkgs/redisx v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart v0.0.0-00010101000000-000000000000
 	github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode v0.0.0
+	github.com/tencentcloud/CubeSandbox/pkgs/telemetry v0.0.0-00010101000000-000000000000
 	github.com/urfave/cli v1.22.15
 	golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f
 	golang.org/x/sync v0.22.0
@@ -171,7 +172,7 @@ require (
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.68.0 // indirect
 	go.opentelemetry.io/otel v1.43.0
-	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc v1.43.0
+	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc v1.43.0 // indirect
 	go.opentelemetry.io/otel/metric v1.43.0 // indirect
 	go.opentelemetry.io/otel/sdk v1.43.0
 	go.opentelemetry.io/otel/trace v1.43.0
@@ -215,3 +216,5 @@ replace github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart => ../pkgs/sandb
 replace github.com/tencentcloud/CubeSandbox/pkgs/redisx => ../pkgs/redisx
 
 replace github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode => ../pkgs/snapshotmode
+
+replace github.com/tencentcloud/CubeSandbox/pkgs/telemetry => ../pkgs/telemetry
