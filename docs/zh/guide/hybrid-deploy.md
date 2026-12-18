@@ -624,6 +624,9 @@ CUBE_S3_S3FS_EXTRA_OPTS=                    # MinIO 或 path-style S3 请填 -ou
 # # CUBE_LOGS_AUTHORIZATION='Bearer <logs-token>'
 # # CUBE_LOGS_TENANT_ID=cube-hybrid-prod
 # # 外部 Elasticsearch 鉴权使用 CUBE_LOGS_ES_API_KEY 或成对的 CUBE_LOGS_ES_USER / CUBE_LOGS_ES_PASSWORD
+# # 可选：开启链路追踪（混合模式下启用 CUBE_TRACES_ENABLED=1 时必须显式填写 CUBE_TRACES_OTLP_ENDPOINT）：
+# # CUBE_TRACES_ENABLED=1
+# # CUBE_TRACES_OTLP_ENDPOINT=http://<TEMPO_GRPC_ADDR>
 ```
 
 ::: warning 三个常见配置陷阱
@@ -1341,4 +1344,4 @@ kubectl delete namespace cube-system
 - [HTTPS 证书与域名解析](./https-and-domain.md) — 生产环境 TLS 与泛域名配置
 - [API 鉴权](./authentication.md) — 配置 `AUTH_CALLBACK_URL` 保护 CubeAPI
 - [沙箱可观测性部署](./observability.md) — 指标口径、PromQL / LogQL 查询模板与数据保留调优
-- [分布式链路追踪](./tracing.md) — 通过 `CUBE_TRACES_ENABLED=1` / `observability.traces.enabled=true`（或直连 `OTEL_EXPORTER_OTLP_ENDPOINT`）开启全链路追踪
+- [分布式链路追踪](./tracing.md) — 开启全链路追踪并在 Grafana 查看各阶段耗时

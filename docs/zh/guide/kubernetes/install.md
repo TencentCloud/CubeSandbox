@@ -337,35 +337,27 @@ bootstrap:
 
 ### 8.4 链路追踪配置
 
-链路追踪默认关闭，属于可观测栈的一部分，随可观测开关一起开启：
+链路追踪默认关闭。在 `runtime-values.yaml` 中随可观测栈一并开启，再执行 `helm upgrade --install`：
 
 ```yaml
 observability:
   enabled: true
   traces:
     enabled: true
-    # 可选：对之后新建的沙箱同时拉取 cube-agent span
-    guest:
-      enabled: true
-    # 可选：外部 OTLP/gRPC 接收端；为空时使用集群内 Tempo
-    otlpEndpoint: ""
+    # 可选：按 10% 对新根请求采样（留空为全量采样）
+    # sampleRatio: "0.1"
+    # 可选：对之后新建的沙箱同时采集 cube-agent span
+    # guest:
+    #   enabled: true
+    # 可选：转发到外部 OTLP/gRPC 接收端（留空则部署集群内 Tempo）
+    # otlpEndpoint: "http://10.0.0.10:4317"
 ```
 
-chart 会为 CubeAPI、CubeMaster、CubeTemplateCenter（指向 `component-otelcol` Service）以及 cube-node Pod（指向节点 IP 上的 `node-otelcol`，Cubelet 及其启动的 CubeShim 继承该设置）设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`，因此同一条 `helm upgrade --install` 会滚动一次这些 Pod。Collector 补充集群与节点资源属性，导出到 Tempo（或 `observability.traces.otlpEndpoint`），并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。当显式配置外部 `observability.traces.otlpEndpoint` 时，chart 不再部署集群内 Tempo，也不会预置 Tempo 数据源与 `cubesandbox-traces` 看板（如需在 Grafana 中查询外部追踪，请自行配置外部 Tempo 数据源）。将 `observability.traces.enabled=false` 后重新应用即可关闭。
+- **开箱即用**：默认部署集群内 Tempo，并在 Grafana 中预置 `cubesandbox-traces` 看板（配置外部 `otlpEndpoint` 时跳过内置 Tempo 与该看板）。
+- **滚动影响**：开关追踪会滚动更新一次 CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy 与 `cube-node` Pod。运行中的沙箱不受影响，之后新建的沙箱自动生效。已在组件中显式配置的 `OTEL_EXPORTER_OTLP_ENDPOINT`、`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 或 `cubeProxy.tracing.endpoint` 会保持直连不被覆盖。
+- **关闭方式**：将 `observability.traces.enabled` 设为 `false` 并重新执行 `helm upgrade --install`。
 
-若要直接导出到自备的 OTLP/**gRPC** 接收端，可在对应组件的 `env` 数组（`controlPlane.api.env`、`controlPlane.master.env`、`controlPlane.templateCenter.env`、`cubeNode.env`）中添加 `OTEL_EXPORTER_OTLP_ENDPOINT`（或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`），取值为 `http://<receiver-host>:<OTLP-gRPC-port>`，chart 不会再改动该组件的导出地址。组件的 `env` 数组会**替换** chart 默认值，请保留 chart 已为该组件设置的条目。
-
-CubeShim 是 Cubelet 内嵌的 containerd shim 管理器启动的独立进程：已在运行的 shim 保留旧设置，只有新建的 shim 才继承更新后的环境变量，因此仅 CubeShim 的 span 需要等待新的 shim 进程创建。
-
-各服务以各自的名字上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置全局共享的 `OTEL_SERVICE_NAME`。CubeOps 目前不上报 span。
-
-查看 trace 时，可在后端按 trace ID 检索，或使用 TraceQL，例如：
-
-```traceql
-{ resource.service.name = "cubelet" && name = "cubelet.sandbox.pause" }
-```
-
-被追踪的工作流、可供检索的 span 属性以及如何解读各阶段耗时，见 [分布式链路追踪](../tracing.md)。
+被追踪的工作流、采样策略、外部后端鉴权、直连导出及 Grafana / TraceQL 检索见[分布式链路追踪](../tracing.md)。
 
 ### 8.5 跨机存储配置
 

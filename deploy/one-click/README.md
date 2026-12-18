@@ -218,62 +218,26 @@ plugin. Its connection settings still come from `CUBE_S3_*`.
 
 ### OpenTelemetry tracing (optional)
 
-Tracing is off by default. Turn it on with the bundled observability stack in
-the `.env` next to `install.sh`, then (re-)run `install.sh`:
+Tracing is off by default. Enable it alongside the observability stack in the
+`.env` next to `install.sh`, then (re-)run `sudo ./install.sh`:
 
-```bash
+```dotenv
 ONE_CLICK_ENABLE_OBSERVABILITY=1
 CUBE_TRACES_ENABLED=1
-# Optional: also pull cube-agent spans from sandboxes started afterwards.
-CUBE_TRACES_GUEST_ENABLED=1
-# Optional: sample 10% of root traces while preserving cross-service parent decisions
+# Optional: also pull cube-agent spans from newly started sandboxes
+# CUBE_TRACES_GUEST_ENABLED=1
+# Optional: sample 10% of new root traces while preserving cross-service parent decisions
 # OTEL_TRACES_SAMPLER=parentbased_traceidratio
 # OTEL_TRACES_SAMPLER_ARG=0.1
 ```
 
-The installer writes `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4317`
-(the node Collector) into `.one-click.env`, which every unit loads via
-`EnvironmentFile`, and restarts CubeAPI, CubeMaster, CubeTemplateCenter, and
-Cubelet. The Collector forwards spans to the bundled Tempo on the first node
-(`:4417`) and writes span metrics to Prometheus for the `cubesandbox-traces`
-Grafana dashboard. Set `CUBE_TRACES_OTLP_ENDPOINT` to send traces to an
-external OTLP/gRPC receiver instead (and set `CUBE_GRAFANA_TEMPO_URL` if you
-want Grafana to provision a Tempo datasource and the `cubesandbox-traces`
-dashboard against an external Tempo query endpoint; otherwise neither is
-provisioned). Tempo's OTLP receiver binds `<CUBE_SANDBOX_NODE_IP>:4417` when
-private IPv4 (else `127.0.0.1:4417`; override with
-`CUBE_TEMPO_OTLP_LISTEN_ADDRESS`). Set `CUBE_TRACES_ENABLED=0` and re-run
-`install.sh` to turn tracing off.
+- **Out of the box**: deploys the local Collector, bundled Tempo (on the first node), and the `cubesandbox-traces` Grafana dashboard. Set `CUBE_TRACES_OTLP_ENDPOINT` only if you want to forward to an external OTLP/gRPC receiver instead (which skips deploying bundled Tempo).
+- **Restart impact**: toggling tracing restarts CubeAPI, CubeMaster, CubeTemplateCenter, CubeProxy, and Cubelet once. Running sandboxes are unaffected (existing `CubeShim` processes keep their previous setting; new sandboxes pick up the change). Explicit `OTEL_EXPORTER_OTLP_*` or `CUBE_PROXY_OTEL_ENDPOINT` direct-export settings are never overwritten.
+- **Turn off**: set `CUBE_TRACES_ENABLED=0` in `.env` and re-run `sudo ./install.sh` (do not overwrite `.env` with `cp env.example .env`, which resets all optional switches).
 
-The installer persists the sampling settings in `.one-click.env`. On upgrade, omitting the keys preserves the installed values. To reset, explicitly clear both keys in `.env` and re-run `install.sh`. The default `parentbased_always_on` samples all new roots and respects upstream decisions, including unsampled parents.
-
-Spans come from the sandbox lifecycle services — CubeAPI, CubeMaster,
-CubeTemplateCenter, Cubelet, and the CubeShim that Cubelet launches. Each exports
-under its own service name (`cube-api`, `cubemaster`, `cubetemplatecenter`,
-`cubelet`, `cube-shim`), so do **not** set a shared `OTEL_SERVICE_NAME`.
-
-CubeShim is a separate process Cubelet launches per sandbox and inherits
-Cubelet's environment only when a new shim process starts, so an
-already-running shim keeps its previous setting and only CubeShim spans wait on
-a new sandbox being started.
-
-To export straight to your own OTLP/**gRPC** receiver without the Collector,
-set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (the
-traces-specific value takes precedence) to
-`http://<receiver-host>:<OTLP-gRPC-port>`. The installer never overwrites an
-endpoint set this way; set both to empty and re-run `install.sh` to stop. Avoid
-overwriting your existing `.env` with `cp env.example .env`, which resets all
-optional switches back to their defaults.
-
-To inspect a trace, look it up in your tracing backend by trace ID, or with
-TraceQL, e.g.
-
-```traceql
-{ resource.service.name = "cubelet" && name = "cubelet.sandbox.pause" }
-```
-
-For the traced workflows and how to read a trace, see
-[Distributed Tracing](../../docs/guide/tracing.md).
+For sampling, external backend auth, direct export, and Grafana/TraceQL queries,
+see [Distributed Tracing](../../docs/guide/tracing.md); for ports and all
+observability variables, see the [Observability Guide](../../docs/guide/observability.md).
 
 ## Target Machine Installation
 

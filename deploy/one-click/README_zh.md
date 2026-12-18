@@ -204,35 +204,23 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 
 ### OpenTelemetry 链路追踪（可选）
 
-链路追踪默认关闭。在 `install.sh` 同级 `.env` 中随内置可观测栈一起开启，然后（重新）执行 `install.sh`：
+链路追踪默认关闭。在 `install.sh` 同级 `.env` 中随可观测栈一并开启，再（重新）执行 `sudo ./install.sh`：
 
-```bash
+```dotenv
 ONE_CLICK_ENABLE_OBSERVABILITY=1
 CUBE_TRACES_ENABLED=1
-# 可选：对之后新建的沙箱同时拉取 cube-agent span
-CUBE_TRACES_GUEST_ENABLED=1
-# 可选：按 10% 对根请求采样，同时保持跨服务父级采样决策一致
+# 可选：对之后新建的沙箱同时采集 cube-agent span
+# CUBE_TRACES_GUEST_ENABLED=1
+# 可选：按 10% 对新根请求采样，同时保持跨服务父级采样决策一致
 # OTEL_TRACES_SAMPLER=parentbased_traceidratio
 # OTEL_TRACES_SAMPLER_ARG=0.1
 ```
 
-安装器会把 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4317`（本机节点 Collector）写入 `.one-click.env`（各单元通过 `EnvironmentFile` 加载），并重启 CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet。Collector 把 span 转发到首节点上的内置 Tempo（`:4417`，当 `CUBE_SANDBOX_NODE_IP` 为私网 IPv4 时默认监听 `<CUBE_SANDBOX_NODE_IP>:4417`，否则为 `127.0.0.1:4417`，可通过 `CUBE_TEMPO_OTLP_LISTEN_ADDRESS` 覆盖），并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。设置 `CUBE_TRACES_OTLP_ENDPOINT` 可改为发送到外部 OTLP/gRPC 接收端（如需同时在 Grafana 中预置外部 Tempo 数据源与 `cubesandbox-traces` 看板，可额外设置 `CUBE_GRAFANA_TEMPO_URL`；未设置时两者均不预置）。将 `CUBE_TRACES_ENABLED=0` 后重跑 `install.sh` 即可关闭。
+- **开箱即用**：自动部署本机 Collector、首节点内置 Tempo 与 Grafana `cubesandbox-traces` 看板。仅在转发外部 OTLP/gRPC 接收端时才需设置 `CUBE_TRACES_OTLP_ENDPOINT`（设置后将跳过部署内置 Tempo）。
+- **重启影响**：切换追踪开关会重启一次 CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy 和 Cubelet。运行中的沙箱不受影响（存量 `CubeShim` 保持旧配置，新建沙箱自动生效）。显式设置的 `OTEL_EXPORTER_OTLP_*` 或 `CUBE_PROXY_OTEL_ENDPOINT` 直连地址不会被覆盖。
+- **关闭方式**：在 `.env` 中设置 `CUBE_TRACES_ENABLED=0` 并重跑 `sudo ./install.sh`（请勿用 `cp env.example .env` 覆盖现有 `.env`，否则会重置所有可选开关）。
 
-安装器会把采样配置持久化到 `.one-click.env`。升级时省略这两个配置项会保留已安装的值。要恢复默认设置，请在 `.env` 中显式清空两项并重跑 `install.sh`。默认策略 `parentbased_always_on` 采集所有新根请求，并遵循上游的采样或不采样决定。
-
-Span 来自沙箱生命周期各服务——CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet，以及由 Cubelet 启动的 CubeShim。各服务以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置共享的 `OTEL_SERVICE_NAME`。
-
-CubeShim 是 Cubelet 为每个沙箱单独启动的进程，只有在新的 shim 进程启动时才继承 Cubelet 的环境变量，因此已在运行的 shim 会保留旧设置，只有新启动沙箱后 CubeShim 的 span 才生效。
-
-若要不经 Collector、直接导出到自备的 OTLP/**gRPC** 接收端，可将 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`（traces 专用地址优先）设为 `http://<receiver-host>:<OTLP-gRPC-port>`。安装器不会覆盖这样设置的地址；停止时将两者都置空并重跑 `install.sh`。请勿直接用 `cp env.example .env` 覆盖现有 `.env`，否则会把所有可选开关重置为默认值。
-
-要查看某个 trace，可在追踪后端按 trace ID 查询，或用 TraceQL，例如：
-
-```traceql
-{ resource.service.name = "cubelet" && name = "cubelet.sandbox.pause" }
-```
-
-被追踪的工作流以及如何解读 trace，见 [分布式链路追踪](../../docs/zh/guide/tracing.md)。
+采样策略、外部后端鉴权、直连导出及 Grafana / TraceQL 检索见[分布式链路追踪](../../docs/zh/guide/tracing.md)；端口与完整环境变量见[可观测性部署指南](../../docs/zh/guide/observability.md)。
 
 ## 目标机安装
 

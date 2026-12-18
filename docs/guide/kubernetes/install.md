@@ -338,59 +338,27 @@ Both network modes use `pause-resume` for rolling upgrades. A fixed Pod IP is no
 
 ### 8.4 Tracing configuration
 
-Tracing is off by default and is part of the observability stack. Enable it
-with the observability switch:
+Tracing is off by default. Enable it in `runtime-values.yaml` alongside the observability stack and apply with `helm upgrade --install`:
 
 ```yaml
 observability:
   enabled: true
   traces:
     enabled: true
-    # Optional: also pull cube-agent spans from sandboxes started afterwards.
-    guest:
-      enabled: true
-    # Optional: external OTLP/gRPC receiver; empty uses the in-cluster Tempo.
-    otlpEndpoint: ""
+    # Optional: sample 10% of new root requests (empty = full sampling)
+    # sampleRatio: "0.1"
+    # Optional: also pull cube-agent spans from newly started sandboxes
+    # guest:
+    #   enabled: true
+    # Optional: forward to an external OTLP/gRPC receiver instead of bundled Tempo
+    # otlpEndpoint: "http://10.0.0.10:4317"
 ```
 
-The chart sets `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` on CubeAPI, CubeMaster, and
-CubeTemplateCenter (the `component-otelcol` Service) and on the cube-node Pod
-(`node-otelcol` on the node IP, which Cubelet and the CubeShim it launches
-inherit), so the same `helm upgrade --install` rolls those Pods once. The
-Collectors add the cluster and node resource attributes, export to Tempo (or
-`observability.traces.otlpEndpoint`), and write span metrics to Prometheus for
-the `cubesandbox-traces` Grafana dashboard. When `observability.traces.otlpEndpoint`
-is set to an external receiver, the chart skips deploying the in-cluster Tempo,
-its Grafana datasource, and the `cubesandbox-traces` dashboard (configure a
-Tempo datasource in Grafana if you want to query external traces there). Set
-`observability.traces.enabled=false` and re-apply to turn tracing off.
+- **Out of the box**: deploys an in-cluster Tempo and provisions the `cubesandbox-traces` dashboard in Grafana (skipped when an external `otlpEndpoint` is set).
+- **Rollout impact**: toggling tracing rolls CubeAPI, CubeMaster, CubeTemplateCenter, CubeProxy, and `cube-node` Pods once. Running sandboxes are unaffected; new sandboxes pick up the change. Any component that already sets `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or `cubeProxy.tracing.endpoint` keeps exporting directly.
+- **Turn off**: set `observability.traces.enabled: false` and re-run `helm upgrade --install`.
 
-To export straight to your own OTLP/**gRPC** receiver instead, add
-`OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) with
-`http://<receiver-host>:<OTLP-gRPC-port>` to that component's `env` array
-(`controlPlane.api.env`, `controlPlane.master.env`,
-`controlPlane.templateCenter.env`, `cubeNode.env`). The chart then leaves that
-component's endpoint alone. A component's `env` array **replaces** the chart
-default, so keep any entries the chart already sets for that component.
-
-The CubeShim is a separate process started by Cubelet's embedded
-containerd shim manager: an already-running shim keeps its previous setting, and
-only a newly created shim inherits the updated env, so CubeShim spans alone
-depend on a new shim process being created.
-
-Each service exports under its own name
-(`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do
-**not** set a shared `OTEL_SERVICE_NAME`. CubeOps does not emit spans.
-
-To inspect a trace, look it up in your backend by trace ID or with
-TraceQL, e.g.
-
-```traceql
-{ resource.service.name = "cubelet" && name = "cubelet.sandbox.pause" }
-```
-
-For the traced workflows, the span attributes to search on, and how to read stage
-durations, see [Distributed Tracing](../tracing.md).
+For traced workflows, sampling, external backend auth, direct export, and Grafana/TraceQL queries, see [Distributed Tracing](../tracing.md).
 
 ### 8.5 Cross-node storage configuration
 

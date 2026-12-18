@@ -820,9 +820,9 @@ The script collects Pods, DaemonSets, Deployments, StatefulSets, Services, Endpo
 Off by default. Set `observability.enabled=true` and
 `observability.traces.enabled=true` to export sandbox-lifecycle spans through the
 Collectors to an in-cluster Tempo (or `observability.traces.otlpEndpoint`), with a
-`cubesandbox-traces` Grafana dashboard. A component `env` that already sets
-`OTEL_EXPORTER_OTLP_ENDPOINT` keeps exporting there directly. Full instructions —
-guest spans, per-service names, the CubeShim env inheritance, and how to disable — are in
+`cubesandbox-traces` Grafana dashboard. Existing per-component
+`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or
+`cubeProxy.tracing.endpoint` values keep exporting directly. See
 [Helm Install · Tracing configuration](https://cubesandbox.com/guide/kubernetes/install#_8-4-tracing-configuration).
 
 Chinese: [Helm 安装 · 链路追踪配置](https://cubesandbox.com/zh/guide/kubernetes/install#_8-4-链路追踪配置).

@@ -623,6 +623,9 @@ CUBE_S3_S3FS_EXTRA_OPTS=                    # Set -ouse_path_request_style for M
 # # CUBE_LOGS_AUTHORIZATION='Bearer <logs-token>'
 # # CUBE_LOGS_TENANT_ID=cube-hybrid-prod
 # # For Elasticsearch auth, use CUBE_LOGS_ES_API_KEY or CUBE_LOGS_ES_USER + CUBE_LOGS_ES_PASSWORD
+# # Optional tracing (in hybrid mode, CUBE_TRACES_ENABLED=1 requires an explicit CUBE_TRACES_OTLP_ENDPOINT):
+# # CUBE_TRACES_ENABLED=1
+# # CUBE_TRACES_OTLP_ENDPOINT=http://<TEMPO_GRPC_ADDR>
 ```
 
 ::: warning Three common configuration pitfalls
@@ -1341,4 +1344,4 @@ kubectl delete namespace cube-system
 - [HTTPS & Domain Resolution](./https-and-domain.md) — production TLS certificates and wildcard DNS setup
 - [Authentication](./authentication.md) — protect CubeAPI with `AUTH_CALLBACK_URL`
 - [Sandbox Observability Deployment](./observability.md) — metric semantics, PromQL/LogQL queries, and retention tuning
-- [Distributed Tracing](./tracing.md) — enable `CUBE_TRACES_ENABLED=1` / `observability.traces.enabled=true` (or direct `OTEL_EXPORTER_OTLP_ENDPOINT`) end-to-end request tracing
+- [Distributed Tracing](./tracing.md) — enable end-to-end request tracing and view stage durations in Grafana
