@@ -130,7 +130,7 @@ func patchPauseDependencies(t *testing.T, failure, backend string) *gomonkey.Pat
 	p := gomonkey.NewPatches()
 	t.Cleanup(p.Reset)
 	p.ApplyFunc(localcache.GetNodesByIp, func(string) (*node.Node, bool) { return nil, false })
-	p.ApplyFunc(clearStalePauseBindingIfRunning, func(context.Context, string, string, string) {})
+	p.ApplyFunc(clearStalePauseBindingIfRunning, func(context.Context, string, string, string) *pausesnap.Record { return nil })
 	var stored *types.CreateCubeSandboxReq
 	p.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
 		s := lifecycleSpec()
