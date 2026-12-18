@@ -1,4 +1,4 @@
-{{- if .Values.volumeJuicefs.enabled }}
+{{- if and .Values.volumeJuicefs.enabled .Values.controlPlane.enabled .Values.controlPlane.master.enabled }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

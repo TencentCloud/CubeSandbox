@@ -14,6 +14,7 @@ on:
       # guard lands.
       - 'deploy/one-click/**'
       - 'deploy/scripts/docker-install-volume-deps.sh'
+      - 'examples/volume/juicefs/**'
       - 'CubeProxy/nginx.conf'
       # Covered by deploy/one-click/tests/test_component_capabilities.sh.
       - 'CubeShim/scripts/check-component-capabilities.py'

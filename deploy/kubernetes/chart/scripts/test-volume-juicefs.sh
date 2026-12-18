@@ -21,7 +21,15 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 contains() { printf '%s\n' "$1" | grep -Fq -- "$2" || fail "expected output to contain: $2"; }
 absent() { if printf '%s\n' "$1" | grep -Fq -- "$2"; then fail "unexpected output: $2"; fi }
 
-jfs_on="--set volumeJuicefs.enabled=true --set-string volumeJuicefs.metaURL=redis://metadata:6379/0 --set volumeJuicefs.metaPasswordSecretName=meta-pass-secret"
+controller_tag=$(awk '
+  /^  volumeJuicefsController:[[:space:]]*$/ { in_block=1; next }
+  in_block && /^[[:space:]]+tag:[[:space:]]+/ { print $2; exit }
+  in_block && /^  [A-Za-z0-9_-]+:/ { exit }
+' "$chart/values.yaml")
+[ -n "${controller_tag}" ] || fail "could not read images.volumeJuicefsController.tag from values.yaml"
+
+jfs_on_common="--set volumeJuicefs.enabled=true --set volumeJuicefs.metaPasswordSecretName=meta-pass-secret"
+jfs_on="${jfs_on_common} --set-string volumeJuicefs.metaURL=redis://metadata:6379/0"
 
 # ── disabled: no controller objects, no juicefs in CubeMaster conf ───────────
 full_off=$(render)
@@ -80,7 +88,7 @@ contains "${quoted}" "META_URL='redis://h:6379/0?x=1&y=${sq}z${sq}'"
 controller=$(render -s templates/volume-juicefs-controller.yaml $jfs_on)
 contains "${controller}" 'replicas: 2'
 contains "${controller}" 'name: volume-jfs-cube-volume-juicefs-controller'
-contains "${controller}" 'image: "cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-volume-juicefs-controller:v0.9.0"'
+contains "${controller}" "image: \"cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-volume-juicefs-controller:${controller_tag}\""
 contains "${controller}" 'checksum/volume-juicefs:'
 contains "${controller}" 'privileged: false'
 contains "${controller}" 'allowPrivilegeEscalation: false'
@@ -104,7 +112,11 @@ absent "${controller}" 'SYS_ADMIN'
 
 contains "$(render -s templates/volume-juicefs-controller.yaml $jfs_on --set volumeJuicefs.controller.replicas=3)" 'replicas: 3'
 
-# ── NetworkPolicy: only CubeMaster Pods may reach port 9100 ─────────────────
+# Registry-rewrite defaults: values-cn rewrites the controller image to CN.
+controller_cn=$(render -f "$chart/values-cn.yaml" -s templates/volume-juicefs-controller.yaml $jfs_on)
+contains "${controller_cn}" "image: \"cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-volume-juicefs-controller:${controller_tag}\""
+
+# ── NetworkPolicy: only CubeMaster and CubeOps Pods may reach port 9100 ────
 np=$(render -s templates/volume-juicefs-networkpolicy.yaml $jfs_on)
 contains "${np}" 'kind: NetworkPolicy'
 contains "${np}" 'app.kubernetes.io/component: volume-juicefs-controller'
@@ -145,5 +157,35 @@ if output=$(render -s templates/master.yaml --set volumeJuicefs.enabled=true --s
 fi
 printf '%s\n' "$output" | grep -Fq 'volumeJuicefs.enabled=true requires volumeJuicefs.metaPasswordSecretName' \
   || fail "missing the metaPasswordSecretName validation message"
+
+for bad_url in \
+  'redis://:s3cret@metadata:6379/0' \
+  'postgres://juicefs:s3cret@10.0.0.5:5432/juicefs?sslmode=disable' \
+  'postgres://juicefs@10.0.0.5:5432/juicefs?password=s3cret'; do
+  if output=$(render -s templates/master.yaml $jfs_on_common --set-string "volumeJuicefs.metaURL=${bad_url}" 2>&1); then
+    fail "metaURL with embedded password must fail: ${bad_url}"
+  fi
+  printf '%s\n' "$output" | grep -Fq 'volumeJuicefs.metaURL must not embed a password' \
+    || fail "missing embedded-password validation message for ${bad_url}"
+done
+
+# A username without a password is a valid metadata URL, and surrounding
+# whitespace is trimmed consistently between validation and ConfigMap render.
+good_url="postgres://juicefs@10.0.0.5:5432/juicefs?sslmode=disable"
+good_cm=$(render -s templates/volume-juicefs-config.yaml $jfs_on_common --set-string "volumeJuicefs.metaURL=  ${good_url}  ")
+contains "${good_cm}" "META_URL='${good_url}'"
+
+# ── compute-only: node ConfigMap stays, controller and NetworkPolicy do not ─
+compute_only=$(render $jfs_on \
+  --set controlPlane.enabled=false \
+  --set externalControlPlane.enabled=true \
+  --set externalControlPlane.masterEndpoint=http://master.example:8089 \
+  --set externalControlPlane.opsEndpoint=http://ops.example:3010 \
+  --set externalControlPlane.apiEndpoint=http://api.example:3000 \
+  --set cubeNode.enabled=true)
+contains "${compute_only}" 'name: volume-jfs-cube-volume-juicefs-config'
+contains "${compute_only}" 'mountPath: /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf'
+absent "${compute_only}" 'name: volume-jfs-cube-volume-juicefs-controller'
+absent "${compute_only}" 'kind: NetworkPolicy'
 
 echo "volume-juicefs chart tests passed"

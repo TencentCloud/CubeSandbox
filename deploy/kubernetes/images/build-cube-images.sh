@@ -526,7 +526,7 @@ ensure_source_tree() {
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} examples/volume/juicefs/controller"
   fi
   if should_build cubelet; then
-    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet CubeNet ${CUBELOG_SRC} cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3"
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet CubeNet ${CUBELOG_SRC} cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3 examples/volume/juicefs"
   fi
   # Match the sibling modules copied by the selected Dockerfiles. Probe the
   # pinned ref, not the worktree: older releases predate some of these modules.
@@ -870,6 +870,12 @@ build_cubelet_image() {
     || fail "missing examples/volume/s3 Go module in ${REPO_ROOT}"
   [[ -f "${REPO_ROOT}/examples/volume/s3/cmd/cube-volume-s3/main.go" ]] \
     || fail "missing examples/volume/s3/cmd/cube-volume-s3/main.go in ${REPO_ROOT}"
+  [[ -f "${REPO_ROOT}/examples/volume/juicefs/cube-volume-juicefs.sh" ]] \
+    || fail "missing examples/volume/juicefs/cube-volume-juicefs.sh in ${REPO_ROOT}"
+  [[ -f "${REPO_ROOT}/examples/volume/juicefs/volume-juicefs.conf.example" ]] \
+    || fail "missing examples/volume/juicefs/volume-juicefs.conf.example in ${REPO_ROOT}"
+  [[ -f "${REPO_ROOT}/examples/volume/juicefs/LICENSE.juicefs" ]] \
+    || fail "missing examples/volume/juicefs/LICENSE.juicefs in ${REPO_ROOT}"
   build_image cubelet "${REPO_ROOT}" "${REPO_ROOT}/Cubelet/Dockerfile" \
     --build-arg "CUBE_BUILDER_IMAGE=${CUBE_BUILDER_IMAGE}" \
     --build-arg "CUBE_VERSION=${IMAGE_TAG}" \

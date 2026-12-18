@@ -80,7 +80,7 @@ LOG_DIR="${CUBE_JUICEFS_LOG_DIR:-/var/log/cube-volume-juicefs}"
 ADMIN_MOUNT="${CUBE_JUICEFS_ADMIN_MOUNT:-/run/cube-volume-juicefs/admin}"
 # The admin mount only does mkdir/rmr (metadata), so give it its own small
 # cache instead of the data-plane CACHE_DIR from the config.
-ADMIN_CACHE_DIR="${CUBE_JUICEFS_ADMIN_CACHE_DIR:-/tmp/cube-volume-juicefs-admin}"
+ADMIN_CACHE_DIR="${CUBE_JUICEFS_ADMIN_CACHE_DIR:-/var/cache/cube-volume-juicefs/admin}"
 ADMIN_CACHE_SIZE="${CUBE_JUICEFS_ADMIN_CACHE_SIZE:-100}"
 
 # Cubelet passes --volume-base-dir on attach (default /data/cube-shared/volume).
@@ -154,7 +154,7 @@ ensure_admin_mount() (
     mkdir -p "$ADMIN_MOUNT" || return 1
     log "juicefs: mounting file system root at ${ADMIN_MOUNT}"
     # shellcheck disable=SC2086
-    mkdir -p "$ADMIN_CACHE_DIR" || return 1
+    install -d -m 0700 "$ADMIN_CACHE_DIR" || return 1
     "$JUICEFS_BIN" mount -d "$META_URL" "$ADMIN_MOUNT" \
         --cache-dir "$ADMIN_CACHE_DIR" --cache-size "$ADMIN_CACHE_SIZE" \
         --no-usage-report --log "${LOG_DIR}/admin.log" $MOUNT_OPTS >&2 200>&- 201>&- || return 1

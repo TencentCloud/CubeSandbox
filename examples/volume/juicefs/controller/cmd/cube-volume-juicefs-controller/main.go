@@ -50,7 +50,8 @@ func run() error {
 	webdavListen := envOr("WEBDAV_LISTEN", "127.0.0.1:19007")
 	grpcListen := envOr("GRPC_LISTEN_ADDR", ":9100")
 	cacheDir := envOr("WEBDAV_CACHE_DIR", "/tmp/volume-juicefs-webdav")
-	logPath := envOr("WEBDAV_LOG", "/tmp/volume-juicefs-webdav.log")
+	// Unset keeps `juicefs webdav` logging to stderr, which kubectl logs captures.
+	logPath := os.Getenv("WEBDAV_LOG")
 
 	if _, err := os.Stat(confPath); err != nil {
 		return fmt.Errorf("config %q: %w", confPath, err)
@@ -127,7 +128,8 @@ func startWebdav(confPath, juicefsBin, cacheDir, logPath, listen string) (*webda
 	// Source the plugin conf with the same shell semantics as the plugin
 	// script, so quoting and META_PASSWORD handling stay identical.
 	const script = `set -a; . "$1"; [ -n "${META_URL:-}" ] || { echo "config: META_URL is empty" >&2; exit 1; }; ` +
-		`exec "$2" webdav --cache-dir "$3" --log "$4" "$META_URL" "$5"`
+		`if [ -n "$4" ]; then exec "$2" webdav --cache-dir "$3" --log "$4" "$META_URL" "$5"; ` +
+		`else exec "$2" webdav --cache-dir "$3" "$META_URL" "$5"; fi`
 	cmd := exec.Command("/bin/sh", "-c", script, "cube-volume-juicefs",
 		confPath, juicefsBin, cacheDir, logPath, listen)
 	cmd.Stdout = os.Stdout

@@ -383,20 +383,35 @@ test_volume_juicefs_packaging() {
   grep -q -F 'Cubelet/plugin/volume-juicefs.conf' "${ROOT_DIR}/deploy/one-click/lib/common.sh" \
     || fail "lib/common.sh must back up and restore volume-juicefs.conf"
 
-  # Version: the plugin client and the JFS mount image must track the same
-  # upstream release (1.4.2).
+  # Version: keep every distributed pin aligned with install-deps.sh.
   client_version="$(sed -n 's/^JUICEFS_DEFAULT_VERSION="\(.*\)"/\1/p' "${jfs_dir}/install-deps.sh")"
-  [[ "${client_version}" == "1.4.2" ]] \
-    || fail "examples/volume/juicefs/install-deps.sh must default to 1.4.2 (got '${client_version}')"
-  grep -q -F '1.4.2' "${ROOT_DIR}/deploy/scripts/docker-install-volume-deps.sh" \
-    || fail "docker-install-volume-deps.sh must pin the JuiceFS client to 1.4.2"
-  grep -q -F 'VOLUME_JUICEFS_VERSION="1.4.2"' "${BUNDLE_SH}" \
-    || fail "build-release-bundle.sh must pin the JuiceFS client to 1.4.2"
+  [[ "${client_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || fail "examples/volume/juicefs/install-deps.sh must pin JUICEFS_DEFAULT_VERSION (got '${client_version}')"
+  grep -q -F "JUICEFS_VERSION=\"\${JUICEFS_VERSION:-${client_version}}\"" \
+    "${ROOT_DIR}/deploy/scripts/docker-install-volume-deps.sh" \
+    || fail "docker-install-volume-deps.sh must default JUICEFS_VERSION to ${client_version}"
+  grep -q -F "VOLUME_JUICEFS_VERSION=\"${client_version}\"" "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must pin VOLUME_JUICEFS_VERSION to ${client_version}"
+  local chart_jfs_tag
+  chart_jfs_tag="$(awk '
+    /^  juicefs:[[:space:]]*$/ { in_block=1; next }
+    in_block && /^[[:space:]]+tag:[[:space:]]+/ { print $2; exit }
+    in_block && /^  [A-Za-z0-9_-]+:/ { exit }
+  ' "${ROOT_DIR}/deploy/kubernetes/chart/values.yaml")"
+  [[ "${chart_jfs_tag}" == "ce-v${client_version}" ]] \
+    || fail "chart images.juicefs.tag must be ce-v${client_version} (got '${chart_jfs_tag}')"
   local tags
-  tags="$(grep -rhoE --exclude-dir=tests --exclude-dir=.work --exclude-dir=dist 'juicefs:ce-v[0-9.]+' "${ROOT_DIR}/deploy" 2>/dev/null | sort -u)"
+  tags="$(
+    {
+      grep -rhoE --exclude-dir=tests --exclude-dir=.work --exclude-dir=dist 'juicefs:ce-v[0-9.]+' "${ROOT_DIR}/deploy" 2>/dev/null || true
+      grep -hoE 'juicefs:ce-v[0-9.]+' \
+        "${ROOT_DIR}/examples/volume/juicefs/controller/Dockerfile" \
+        "${ROOT_DIR}/.github/workflows/release-docker-images.yml" 2>/dev/null || true
+    } | sort -u
+  )"
   if [[ -n "${tags}" ]]; then
-    [[ "$(printf '%s\n' "${tags}" | sed 's/^juicefs:ce-v//' | sort -u)" == "1.4.2" ]] \
-      || fail "all juicefs:ce-v* image pins must match the client version 1.4.2 (got: ${tags})"
+    [[ "$(printf '%s\n' "${tags}" | sed 's/^juicefs:ce-v//' | sort -u)" == "${client_version}" ]] \
+      || fail "all juicefs:ce-v* image pins must match ${client_version} (got: ${tags})"
   fi
 
   # Node-side image: the cubelet image runs the binary plugin script (FUSE
@@ -446,11 +461,26 @@ test_volume_juicefs_packaging() {
   require_file "${ROOT_DIR}/deploy/kubernetes/chart/templates/volume-juicefs-controller.yaml" "chart controller template"
   require_file "${ROOT_DIR}/deploy/kubernetes/chart/templates/volume-juicefs-networkpolicy.yaml" "chart networkpolicy template"
 
+  # The optional package CubeMaster image must carry the plugins the package
+  # conf.yaml registers.
+  local one_click_master_df="${ROOT_DIR}/deploy/one-click/CubeMaster/Dockerfile"
+  grep -q -F 'plugin/cube-volume-juicefs' "${one_click_master_df}" \
+    || fail "${one_click_master_df} must COPY the JuiceFS plugin script"
+  grep -q -F 'plugin/volume-juicefs.conf.example' "${one_click_master_df}" \
+    || fail "${one_click_master_df} must COPY volume-juicefs.conf.example"
+  grep -q -F 'plugin/LICENSE.juicefs' "${one_click_master_df}" \
+    || fail "${one_click_master_df} must COPY LICENSE.juicefs"
+
   local f
   for f in "${jfs_dir}/cube-volume-juicefs.sh" "${jfs_dir}/install-deps.sh" \
     "${ROOT_DIR}/deploy/scripts/docker-install-volume-deps.sh"; do
     bash -n "${f}" || fail "syntax error in ${f}"
   done
+  grep -q -F 'ADMIN_CACHE_DIR="${CUBE_JUICEFS_ADMIN_CACHE_DIR:-/var/cache/cube-volume-juicefs/admin}"' \
+    "${jfs_dir}/cube-volume-juicefs.sh" \
+    || fail "admin mount cache must default under /var/cache, not /tmp"
+  grep -q -F 'install -d -m 0700 "$ADMIN_CACHE_DIR"' "${jfs_dir}/cube-volume-juicefs.sh" \
+    || fail "admin mount cache directory must be created root-only (0700)"
 }
 
 test_component_build_inputs_exist

@@ -24,6 +24,7 @@ on:
       - 'agent/**'
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
+      - 'examples/volume/juicefs/**'
       - 'docker/Dockerfile.builder'
       - '.github/workflows/build-builder-image.yml'
       - '.github/workflows/build-check.yml'
@@ -50,6 +51,7 @@ on:
       - 'agent/**'
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
+      - 'examples/volume/juicefs/**'
       - 'docker/Dockerfile.builder'
       - '.github/workflows/build-builder-image.yml'
       - '.github/workflows/build-check.yml'
@@ -271,7 +273,7 @@ jobs:
         if: matrix.arch == 'amd64'
         run: bash deploy/kubernetes/images/scripts/test-source-modules.sh
 
-      # Six images build on one runner and the docker-container driver keeps
+      # Seven images build on one runner and the docker-container driver keeps
       # every layer in /var/lib/docker, which overruns the default disk.
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -332,5 +334,13 @@ jobs:
         with:
           context: .
           file: CubeOps/Dockerfile
+          push: false
+          load: false
+
+      - name: Build cube-volume-juicefs-controller image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: examples/volume/juicefs/controller/Dockerfile
           push: false
           load: false

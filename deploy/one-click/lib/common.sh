@@ -3196,12 +3196,7 @@ install_juicefs_volume_client() {
   # plugin resolves from PATH and the systemd units have on PATH.
   dest="${CUBE_JUICEFS_INSTALL_BIN:-/usr/local/bin/juicefs}"
 
-  # Direct calls (and older packages) may not carry the bundled client; the
-  # plugin stays usable via JUICEFS_BIN or examples/volume/juicefs/install-deps.sh.
-  [[ -f "${src}" ]] || {
-    log "WARNING: bundled juicefs client not found at ${src}; skipping ${dest} install"
-    return 0
-  }
+  [[ -f "${src}" ]] || die "bundled juicefs client not found at ${src}; package is incomplete"
   install -m 0755 "${src}" "${dest}"
   "${dest}" version >/dev/null 2>&1 \
     || die "installed ${dest} cannot run (version check failed)"

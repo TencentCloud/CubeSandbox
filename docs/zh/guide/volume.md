@@ -171,7 +171,7 @@ volumeS3:
 
 ### 3.3 部署与注册其他插件（JuiceFS / NFS / COS / 自定义插件）
 
-> **使用 JuiceFS？** 一键安装包和 Helm Chart 已内置并预注册 JuiceFS 插件，只需配置你的元数据库地址与密码即可，无需走下面的手动安装步骤。具体配置见 [JuiceFS 插件说明](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.zh.md)（Kubernetes 部署见 [Helm Chart 说明](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#juicefs-volume-plugin)）。
+> **使用 JuiceFS？** 一键安装包和 Helm Chart 已内置该插件，无需手动安装。直接按 [JuiceFS 插件说明](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.zh.md)（Kubernetes 见 [Helm Chart 说明](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#juicefs-volume-plugin)）配置即可。
 
 部署 NFS、COS 或自行开发的插件分为三步：
 
@@ -190,7 +190,7 @@ volumeS3:
 
 #### 第 2 步：在 CubeMaster 与 Cubelet 中注册驱动
 
-默认配置已注册 `s3`、`cos` 和 `juicefs`；如需接入其他插件，在 CubeMaster 与 Cubelet 中追加对应条目：
+在 CubeMaster 与 Cubelet 中追加插件条目（内置驱动无需重复配置）：
 
 **CubeMaster（`conf.yaml`）**：
 
@@ -202,7 +202,7 @@ volume_plugins:
 
   - name: juicefs
     type: binary
-    binary_path: /usr/local/services/cubetoolbox/CubeMaster/plugin/cube-volume-juicefs
+    binary_path: /usr/local/lib/cube-volume-plugins/juicefs/cube-volume-juicefs
 
   # RPC 类型插件示例
   - name: my-rpc-driver
@@ -225,7 +225,7 @@ volume_plugins:
 [[plugins."io.cubelet.internal.v1.storage".volume_plugins]]
   name        = "juicefs"
   type        = "binary"
-  binary_path = "/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-juicefs"
+  binary_path = "/usr/local/lib/cube-volume-plugins/juicefs/cube-volume-juicefs"
 
 [[plugins."io.cubelet.internal.v1.storage".volume_plugins]]
   name        = "my-rpc-driver"

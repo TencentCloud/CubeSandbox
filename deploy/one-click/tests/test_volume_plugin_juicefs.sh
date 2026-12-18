@@ -42,14 +42,15 @@ CUBE_JUICEFS_INSTALL_BIN="${dest}" install_juicefs_volume_client "${pkg}"
 [[ "$("${dest}" version)" == "juicefs version 1.4.2 (stub)" ]] \
   || fail "installed client did not pass the version self-check"
 
-# A missing bundled client is a warning, not an install failure.
+# A missing bundled client means a broken package and must fail the install.
 missing_pkg="${TMP_DIR}/missing"
 mkdir -p "${missing_pkg}"
-out="$(CUBE_JUICEFS_INSTALL_BIN="${TMP_DIR}/bin/absent" \
-  install_juicefs_volume_client "${missing_pkg}" 2>&1)" \
-  || fail "missing bundled client must not fail the install"
-grep -Fq 'WARNING: bundled juicefs client not found' <<<"${out}" \
-  || fail "missing bundled client must warn"
+if out="$(CUBE_JUICEFS_INSTALL_BIN="${TMP_DIR}/bin/absent" \
+  install_juicefs_volume_client "${missing_pkg}" 2>&1)"; then
+  fail "missing bundled client must fail the install"
+fi
+grep -Fq 'bundled juicefs client not found' <<<"${out}" \
+  || fail "missing bundled client must report the missing file"
 
 # A client that cannot report its version must fail the install loudly.
 bad_pkg="${TMP_DIR}/bad"

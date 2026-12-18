@@ -962,8 +962,11 @@ for tree in CubeMaster Cubelet; do
     "${plugin_dir}/volume-juicefs.conf.example"
   copy_file "${VOLUME_JUICEFS_SRC_DIR}/install-deps.sh" \
     "${plugin_dir}/install-juicefs-deps.sh"
+  copy_file "${VOLUME_JUICEFS_SRC_DIR}/LICENSE.juicefs" \
+    "${plugin_dir}/LICENSE.juicefs"
   chmod 0755 "${plugin_dir}/cube-volume-juicefs" \
              "${plugin_dir}/install-juicefs-deps.sh"
+  chmod 0644 "${plugin_dir}/LICENSE.juicefs"
 done
 
 copy_dir_contents "${CUBE_PROXY_TEMPLATE_DIR}" "${PACKAGE_ROOT}/cubeproxy"

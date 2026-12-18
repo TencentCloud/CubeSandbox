@@ -171,7 +171,7 @@ volumeS3:
 
 ### 3.3 Deploying and Registering Other Plugins (JuiceFS / NFS / COS / Custom)
 
-> **Using JuiceFS?** The plugin is already bundled and pre-registered in both one-click and Helm — you only need to point it at your JuiceFS metadata engine. See the [JuiceFS plugin setup guide](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.md) (or `volumeJuicefs.*` in the [Helm chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#juicefs-volume-plugin)) and skip the manual steps below.
+> **Using JuiceFS?** It is already bundled in both one-click and Helm — skip the manual steps below and follow the [JuiceFS setup guide](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.md) (or the [Helm chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#juicefs-volume-plugin)).
 
 Deploying NFS, COS, or a custom plugin follows three steps:
 
@@ -190,7 +190,7 @@ Plugin-specific installation guides:
 
 #### Step 2: Register the driver on CubeMaster and Cubelet
 
-The bundled configs already register `s3`, `cos`, and `juicefs`. To register an additional plugin, add an entry on both CubeMaster and Cubelet:
+Add your plugin entry to both CubeMaster and Cubelet (built-in drivers are already registered):
 
 **CubeMaster (`conf.yaml`)**:
 
@@ -202,7 +202,7 @@ volume_plugins:
 
   - name: juicefs
     type: binary
-    binary_path: /usr/local/services/cubetoolbox/CubeMaster/plugin/cube-volume-juicefs
+    binary_path: /usr/local/lib/cube-volume-plugins/juicefs/cube-volume-juicefs
 
   # Example RPC plugin
   - name: my-rpc-driver
@@ -225,7 +225,7 @@ volume_plugins:
 [[plugins."io.cubelet.internal.v1.storage".volume_plugins]]
   name        = "juicefs"
   type        = "binary"
-  binary_path = "/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-juicefs"
+  binary_path = "/usr/local/lib/cube-volume-plugins/juicefs/cube-volume-juicefs"
 
 [[plugins."io.cubelet.internal.v1.storage".volume_plugins]]
   name        = "my-rpc-driver"

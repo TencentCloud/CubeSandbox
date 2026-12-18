@@ -36,14 +36,15 @@ JuiceFS 文件系统（数据：对象存储，元数据：META_URL）
 
 | 阶段 | 触发 | 位置 | 动作 |
 |---|---|---|---|
-| **create** | `Volume.create()` | CubeMaster | 通过控制面挂载 `mkdir volumes/<id>` |
+| **create** | `Volume.create()` | 控制面 | 创建 `volumes/<id>` 目录 |
 | **attach** | 创建沙箱 | Cubelet | 节点上第一个沙箱：在 `<volume-base-dir>/juicefs-<id>` 执行 `juicefs mount --subdir volumes/<id>`；之后的沙箱复用 |
 | **detach** | 销毁沙箱 | Cubelet | 节点上最后一个沙箱：`juicefs umount --flush` |
-| **destroy** | `Volume.destroy()` | CubeMaster | `juicefs rmr volumes/<id>`（开启回收站时先进回收站） |
+| **destroy** | `Volume.destroy()` | 控制面 | 删除 `volumes/<id>`（开启回收站时先进回收站） |
 
 - **隔离：** 每个卷用 `--subdir` 挂载，沙箱看不到文件系统根目录。
-- **控制面挂载：** create / destroy 在 CubeMaster 节点上常驻一个根目录挂载 `/run/cube-volume-juicefs/admin`，
-  同时负责 JuiceFS 后台任务（回收站清理、碎片合并）；每个卷的挂载使用 `--no-bgjob`。
+- **控制面：** 一键/手工安装在 CubeMaster 节点常驻根目录挂载 `/run/cube-volume-juicefs/admin`
+  处理 create / destroy 与后台任务（回收站清理、碎片合并），每卷挂载使用 `--no-bgjob`；Helm 通过
+  独立的无特权控制器 Pod 完成，无需在 CubeMaster 上挂载 FUSE。
 - **凭证：** 对象存储凭证由 `juicefs format` 写入元数据，不在插件里。format 时不传 `--access-key` /
   `--secret-key`，即使用节点自身的云身份（如 EC2 实例角色）。插件配置里只有元数据库地址和密码。
 - **卷 ID** 必须匹配 `^[A-Za-z0-9._-]{1,128}$`，并拒绝 `.` 与 `..`。这与 CubeAPI、CubeMaster 接受的范围一致，
@@ -68,7 +69,7 @@ juicefs format 'postgres://juicefs@10.0.0.5:5432/juicefs?sslmode=disable' cube-v
 
 ## 2. 配置与安装
 
-一键安装包与 Helm Chart 已内置并预注册 `juicefs` 驱动，只需填写元数据库配置即可使用。
+按你的部署方式选择对应小节。一键安装包和 Helm 已内置插件，只需配置元数据库即可。
 
 ### Kubernetes（Helm）
 
@@ -128,7 +129,7 @@ sudo vi "$DIR/volume-juicefs.conf"    # META_URL、META_PASSWORD、缓存
 
 ## 3. 注册驱动（仅手工安装需要）
 
-一键包与 Helm 已自动注册 `juicefs`，非手工安装可跳过本节。
+一键安装包与 Helm 部署请跳过本节。
 
 **CubeMaster** —— `CubeMaster/conf.yaml`：
 
@@ -190,7 +191,7 @@ Volume.destroy(vol.volume_id)
 
 | 现象 | 检查 |
 |---|---|
-| create 报 `juicefs admin mount failed` | `META_URL` / `META_PASSWORD`；CubeMaster 能否访问元数据库；`/run/cube-volume-juicefs/admin` 与 `/var/log/cube-volume-juicefs/admin.log` |
-| attach 报 `juicefs mount failed for volume` | `/dev/fuse`；`/var/log/cube-volume-juicefs/<volume-id>.log`；节点对桶的访问权限（实例角色或 `juicefs format` 时提供的密钥） |
+| 建卷 / 删卷失败 | 检查 `META_URL`、`META_PASSWORD` 及元数据库连通性；日志见 `/var/log/cube-volume-juicefs/admin.log`（一键/手工）或 `kubectl -n cube-system logs deploy/cube-volume-juicefs-controller`（Helm） |
+| 挂载失败（`juicefs mount failed`） | 检查 `/dev/fuse`、节点对对象存储桶的访问权限；日志见 `/var/log/cube-volume-juicefs/<volume-id>.log`（一键/手工）或 `/data/log/Cubelet/volume-juicefs/<volume-id>.log`（Helm） |
 | `unknown driver: juicefs` | CubeMaster 与 Cubelet 以同名注册；升级后插件路径是否还在 |
 | 写入慢 | 见[性能说明](#性能说明) |

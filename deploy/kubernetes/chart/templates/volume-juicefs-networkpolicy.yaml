@@ -1,4 +1,4 @@
-{{- if and .Values.volumeJuicefs.enabled .Values.volumeJuicefs.controller.networkPolicy.enabled }}
+{{- if and .Values.volumeJuicefs.enabled .Values.controlPlane.enabled .Values.controlPlane.master.enabled .Values.volumeJuicefs.controller.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -662,7 +662,7 @@ host-backed, persistent directory.
 
 {{- define "cube.volumeJuicefsConf" -}}
 {{- $v := .Values.volumeJuicefs -}}
-{{ include "cube.confAssign" (dict "key" "META_URL" "value" $v.metaURL) }}
+{{ include "cube.confAssign" (dict "key" "META_URL" "value" (trim (toString ($v.metaURL | default "")))) }}
 {{ include "cube.confAssign" (dict "key" "CACHE_DIR" "value" (include "cube.volumeJuicefsCacheDir" .)) }}
 {{ include "cube.confAssign" (dict "key" "CACHE_SIZE" "value" $v.cacheSizeMB) }}
 {{- if $v.mountOpts }}
