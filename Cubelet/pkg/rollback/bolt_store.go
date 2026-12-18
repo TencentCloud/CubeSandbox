@@ -56,29 +56,37 @@ func validateRecord(key string, r Record) error {
 	return nil
 }
 
-func (s *boltStore) LoadAll() ([]Record, error) {
+func (s *boltStore) LoadAll() ([]Record, map[string]struct{}, error) {
 	all, err := s.db.ReadAll(IntentBucket)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var quarantined map[string]struct{}
 	records := make([]Record, 0, len(all))
 	for key, raw := range all {
 		var r Record
-		if err := json.Unmarshal(raw, &r); err != nil {
-			logInvalidIntent(key, fmt.Errorf("decode: %w", err))
+		err := json.Unmarshal(raw, &r)
+		if err == nil {
+			err = validateRecord(key, r)
+		}
+		if err == nil {
+			records = append(records, r)
 			continue
 		}
-		if err := validateRecord(key, r); err != nil {
-			logInvalidIntent(key, err)
+		// Only the bucket key identifies the owner of an invalid record.
+		// Leave its bytes untouched for operator recovery.
+		log := CubeLog.WithContext(context.Background())
+		if pathutil.ValidateSafeID(key) != nil {
+			log.Errorf("ignoring invalid resume intent key %q: %v", key, err)
 			continue
 		}
-		records = append(records, r)
+		if quarantined == nil {
+			quarantined = make(map[string]struct{})
+		}
+		quarantined[key] = struct{}{}
+		log.Errorf("quarantined resume intent %q; repair the record and restart Cubelet: %v", key, err)
 	}
-	return records, nil
-}
-
-func logInvalidIntent(key string, err error) {
-	CubeLog.WithContext(context.Background()).Errorf("skipping invalid resume intent %q: %v", key, err)
+	return records, quarantined, nil
 }
 
 func (s *boltStore) Save(r Record) error {

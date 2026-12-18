@@ -242,6 +242,15 @@ curl -X DELETE "http://127.0.0.1:3010/api/v1/nodes/<node_id>/isolation" \
 
 Kubernetes 计算面升级时，请在隔离并清空节点后继续参考 [Kubernetes 升级](./kubernetes/upgrade.md)。
 
+## 处理被隔离的恢复记录
+
+指标 `cubelet_resume_rollback_quarantined` 大于零，表示 Cubelet 启动时发现无效的恢复记录。修复记录并重启 Cubelet 前，受影响的沙箱 ID 会一直被隔离。重试 Resume 或 DELETE 无法解除隔离。`cubelet_resume_rollback_pending` 单独统计尚未完成的清理任务。
+
+1. 在 Cubelet 启动日志中搜索 `quarantined resume intent`，确认受影响的沙箱 ID。先隔离节点，安排维护窗口，再停止 Cubelet。
+2. 停止 Cubelet 后备份 CubeStore 的各个分片。在 `resume_intent/v1` 桶中查找键与沙箱 ID 完全一致的记录。不要依赖损坏记录内部的 ID。
+3. 如有经过核实的本次恢复记录，优先还原。只有确认本次恢复的 VM 和 shim 均已退出、分配的资源已回收、原有 PAUSED 元数据和快照均完好时，才能移除失效的键。无法确认时，请保留记录并联系维护人员。
+4. 重启 Cubelet 以重新加载记录。确认该 ID 已解除隔离，且重启后接管的清理任务已完成，再重试请求或恢复节点调度。
+
 ## 节点宕机处置
 
 当计算节点发生硬件故障、断电或失联时，可通过控制面将其标记为故障状态，并在其他健康节点上冷启动重建可恢复的沙箱。节点宕机需由运维显式标记（不会自动触发）；标记为故障后，控制面不再向该节点调度，后续驱逐与清理操作也不会连接该节点。
