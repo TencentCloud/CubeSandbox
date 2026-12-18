@@ -7,7 +7,6 @@ package templatecenter
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -119,9 +118,27 @@ func finishTemplateImageJobAfterArtifact(
 		return registryErr
 	})
 	opts := replicaRunOptions{TrackBuild: true, ArtifactID: artifact.ArtifactID, JobID: jobID}
-	pipeline := newReplicaPipeline(ctx, jobRecord, req, generatedReq, opts, register)
+	pipeline := newReplicaPipeline(jobRecord, req, generatedReq, opts, register)
+	if pipeline != nil && pipeline.target > 0 {
+		ctx = pipeline.owner.bind(ctx)
+		defer func() {
+			if releaseErr := pipeline.owner.close(); releaseErr != nil {
+				logger.Warnf("release replica lock: %v", releaseErr)
+			}
+			if pipeline.published != nil && pipeline.ready < pipeline.expected {
+				replicaBackfills.enqueue(backfillHint{templateID: req.TemplateID, jobID: jobID})
+			}
+		}()
+	}
 	readyTargets, expected, ready, failed, distErr := distributeForBuild(ctx, req, generatedReq, artifact, req.TemplateID, jobID, pipeline)
 
+	if pipeline != nil && pipeline.target > 0 {
+		if pipeline.published != nil {
+			return pipeline.finishPublished(ctx, distErr)
+		}
+		ready = int32(pipeline.ready)
+		failed += int32(len(pipeline.replicas) - pipeline.ready)
+	}
 	// Logged at Info even on success: before this, the only way to tell a
 	// distribution that failed on every node from one that never ran was that
 	// template_definitions/replicas stayed empty, which looks identical to the
@@ -139,7 +156,7 @@ func finishTemplateImageJobAfterArtifact(
 		logger.Errorf("update distribution status fail: %v", err)
 	}
 	// Zero ready nodes is terminal, whatever the reason.
-	if failErr := distributionFailure(expected, ready, distErr); failErr != nil {
+	if failErr := distributionFailure(expected, int32(len(readyTargets)), distErr); failErr != nil {
 		logger.Errorf("%v; template_definitions/replicas are intentionally NOT written for this job", failErr)
 		// Persist the diagnosis BEFORE cleaning up. Cleanup deletes this
 		// template's per-node replica rows along with the artifact, so the
@@ -234,38 +251,37 @@ func finishTemplateImageJobAfterArtifact(
 		}
 		return err
 	}
-	resultPayload, _ := json.Marshal(info)
-	resultPayload = preserveRemoteBuildReport(ctx, jobID, resultPayload)
-	jobStatus := JobStatusReady
-	jobPhase := JobPhaseReady
-	if info.Status == StatusFailed {
-		if builtFreshArtifact {
-			if cleanupErr := cleanupFailedRootfsArtifact(ctx, artifact, req.InstanceType, req.TemplateID); cleanupErr != nil {
-				logger.Errorf("cleanup fresh rootfs artifact after failed template status fail: %v", cleanupErr)
-			}
-		}
-		jobStatus = JobStatusFailed
-		jobPhase = JobPhaseCreatingTemplate
+	// finalizeTemplateReplicas returns an error for StatusFailed above.
+	err = recordReadyJob(finalizeCtx, jobID, info, claimWarning, replicas, int(expected), int(ready), int(failed))
+	endFinalize(err)
+	return err
+}
+
+// Publication and final coverage share the same payload, including the
+// remote build report and any per-node diagnostic tails.
+func recordReadyJob(ctx context.Context, jobID string, info *TemplateInfo, warning string, replicas []ReplicaStatus, expected, ready, failed int) error {
+	result := *info
+	result.Replicas = replicas
+	payload, err := json.Marshal(result)
+	if err != nil {
+		return err
 	}
-	errorMessage := info.LastError
-	if errorMessage == "" && claimWarning != "" {
-		errorMessage = claimWarning
+	message := info.LastError
+	if message == "" {
+		message = warning
 	}
-	writeErr := completeSnapshotJob(finalizeCtx, jobID, replicas, map[string]any{
-		"status":          jobStatus,
-		"phase":           jobPhase,
-		"progress":        100,
-		"template_status": info.Status,
-		"result_json":     string(resultPayload),
-		"error_message":   errorMessage,
-	})
-	spanErr := writeErr
-	if spanErr == nil && info.Status == StatusFailed {
-		spanErr = errors.New("template status failed")
-	}
-	endFinalize(spanErr)
-	if jobStatus == JobStatusFailed {
-		return fmt.Errorf("template creation failed: %s", errorMessage)
+	if err := completeSnapshotJob(ctx, jobID, replicas, map[string]any{
+		"status":              JobStatusReady,
+		"phase":               JobPhaseReady,
+		"progress":            100,
+		"template_status":     info.Status,
+		"result_json":         string(preserveRemoteBuildReport(ctx, jobID, payload)),
+		"error_message":       message,
+		"expected_node_count": expected,
+		"ready_node_count":    ready,
+		"failed_node_count":   failed,
+	}); err != nil {
+		return fmt.Errorf("record final job status: %w", err)
 	}
 	return nil
 }

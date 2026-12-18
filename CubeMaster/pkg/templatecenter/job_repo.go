@@ -256,7 +256,7 @@ func getRootfsArtifactByFingerprintUnscoped(ctx context.Context, fingerprint str
 }
 
 func updateTemplateImageJob(ctx context.Context, jobID string, values map[string]any) error {
-	return updateTemplateImageJobTx(store.db.WithContext(ctx), jobID, values)
+	return withReplicaWriter(ctx, func(db *gorm.DB) error { return updateTemplateImageJobTx(db, jobID, values) })
 }
 
 func updateTemplateImageJobTx(tx *gorm.DB, jobID string, values map[string]any) error {

@@ -17,6 +17,9 @@ common:
   sandbox_cache_ttl: 1m
   # Per-call max concurrency for rootfs artifact distribution. Default 4.
   # distribution_workers: 4
+  # New XFS templates only. Publish after N durable replicas while the
+  # same workers finish remaining nodes. Zero waits for all nodes.
+  # template_ready_replicas: 0
   # Template build wiring: CubeMaster no longer has a templatecenter_enabled
   # switch. Every template-from-image build is forwarded to CubeTemplateCenter.
   #

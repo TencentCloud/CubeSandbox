@@ -1318,18 +1318,15 @@ func ensureTemplateDefinitionWithOptions(ctx context.Context, templateID string,
 // TemplateInfo.DisplayName and the warning is empty; on a non-duplicate claim
 // failure the warning is set and DisplayName stays empty.
 func finalizeTemplateReplicas(ctx context.Context, templateID, jobID, instanceType, version string, replicas []ReplicaStatus) (*TemplateInfo, string, error) {
-	setTemplateLocalityCache(templateID, replicas)
-	registerReadyTemplateReplicas(templateID, replicas)
-	// Replica/status changes alter both the per-template info (replica counts,
-	// status) and the aggregate list, so drop the query caches alongside the
-	// locality cache refresh above.
-	invalidateTemplateCaches(templateID)
-
 	status, lastError := summarizeStatus(replicas)
 	displayName, claimWarning, err := publishTemplateStatusWithAlias(ctx, templateID, jobID, status, lastError)
 	if err != nil {
 		return nil, "", err
 	}
+	// Alias publication invalidates both locality caches. Register only
+	// after commit so the first request sees the confirmed serving set.
+	setTemplateLocalityCache(templateID, replicas)
+	registerReadyTemplateReplicas(templateID, replicas)
 	info := &TemplateInfo{
 		TemplateID:   templateID,
 		InstanceType: instanceType,
@@ -2537,6 +2534,9 @@ func replicaStatusUpdateFields(instanceType string, replica ReplicaStatus) map[s
 func UpsertReplica(ctx context.Context, templateID, instanceType string, replica ReplicaStatus) error {
 	if !isReady() {
 		return ErrTemplateStoreNotInitialized
+	}
+	if o, ok := ctx.Value(replicaOwnerKey{}).(*replicaOwner); ok {
+		return o.persist(ctx, templateID, instanceType, replica)
 	}
 	return upsertReplicaTx(store.db.WithContext(ctx), templateID, instanceType, replica)
 }

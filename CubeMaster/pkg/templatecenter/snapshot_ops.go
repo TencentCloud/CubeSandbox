@@ -1584,8 +1584,9 @@ func maxUint32(a, b uint32) uint32 {
 
 func updateDefinitionFields(ctx context.Context, templateID string, values map[string]any) error {
 	values["updated_at"] = gorm.Expr("CURRENT_TIMESTAMP")
-	return store.db.WithContext(ctx).Table(constants.TemplateDefinitionTableName).
-		Where("template_id = ?", templateID).Updates(values).Error
+	return withReplicaWriter(ctx, func(db *gorm.DB) error {
+		return db.Table(constants.TemplateDefinitionTableName).Where("template_id = ?", templateID).Updates(values).Error
+	})
 }
 
 func deleteReplicasByTemplateID(ctx context.Context, templateID string) error {

@@ -6,6 +6,7 @@ package templatecenter
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -18,10 +19,12 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
+	"gorm.io/gorm"
 )
 
 // Exercise the real CREATE owner and SQLite publication. Only node discovery,
@@ -37,15 +40,26 @@ type pipelineFixture struct {
 
 func setupPipeline(t *testing.T, nodes ...*node.Node) *pipelineFixture {
 	t.Helper()
+	savedQueue := replicaBackfills
+	replicaBackfills = newBackfillQueue(2)
+	t.Cleanup(func() { replicaBackfills = savedQueue })
 	db := newRemoteBuildAdoptTestDB(t)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_template_replica_template_node ON t_cube_template_replica(template_id,node_id)").Error)
+	require.NoError(t, db.Exec("ALTER TABLE t_cube_template_definition ADD COLUMN alias_key TEXT GENERATED ALWAYS AS (display_name) VIRTUAL").Error)
 	t.Cleanup(func() { sqlDB.Close() })
 	id := generateTemplateID()
+	t.Cleanup(func() { invalidateTemplateCaches(id) })
 	a := readyDistributeArtifact("rfs-" + id)
 	req := &types.CreateTemplateFromImageReq{Request: &types.Request{RequestID: id}, InstanceType: "cubebox", TemplateID: id, Backend: "xfs"}
-	job := newCreateTemplateImageJobRecord("job-"+id, req, "{}", 1, "")
+	req.SourceImageRef = "docker.io/library/nginx:latest"
+	req.WritableLayerSize = "4Gi"
+	req.Alias = "fast-template"
+	raw, err := marshalTemplateImageJobRequest(req)
+	require.NoError(t, err)
+	job := newCreateTemplateImageJobRecord("job-"+id, req, raw, 1, "")
 	job.ArtifactID = a.ArtifactID
 	job.Status = JobStatusRunning
 	job.Phase = JobPhaseDistributing
@@ -68,6 +82,7 @@ func setupPipeline(t *testing.T, nodes ...*node.Node) *pipelineFixture {
 	})
 	return &pipelineFixture{req, generated, job, a, cfg, p}
 }
+
 func (f *pipelineFixture) run(ctx context.Context) error {
 	return finishTemplateImageJobAfterArtifact(ctx, f.job.JobID, f.req, f.artifact, f.generated, false)
 }
@@ -137,6 +152,341 @@ func TestReplicaPipelinePreservesGroupedBuildsAndRedo(t *testing.T) {
 		req := &types.CreateTemplateFromImageReq{Backend: tc.source}
 		generated := replicaReq()
 		generated.Backend = tc.generated
-		require.Nil(t, newReplicaPipeline(context.Background(), job, req, generated, replicaRunOptions{}, nil))
+		require.Nil(t, newReplicaPipeline(job, req, generated, replicaRunOptions{}, nil))
 	}
+}
+
+// SQLite has one connection in these tests and no session locks. Model
+// lock ownership, while retaining the real job/definition transactions.
+func (f *pipelineFixture) enableEarly(t *testing.T, k int) {
+	t.Helper()
+	t.Setenv(envImageJobReconcileDisabled, "false")
+	f.config.TemplateReadyReplicas = k
+	var held atomic.Bool
+	f.p.ApplyFunc(reserveReplicaSession, func() bool { heldReplicaSessions.Add(1); return true })
+	f.p.ApplyFunc(tryReplicaLock, func(_ context.Context, id string) (*pinnedLock, error) {
+		if id != f.job.JobID {
+			t.Errorf("wrong job ID %q", id)
+		}
+		if !held.CompareAndSwap(false, true) {
+			return nil, nil
+		}
+		return &pinnedLock{db: store.db, ping: func(context.Context) error { return nil }, release: func() error { held.Store(false); return nil }}, nil
+	})
+}
+
+func TestReplicaPipelineKeepsRunningAfterPublication(t *testing.T) {
+	for _, stage := range []string{"download", "snapshot", "late failure", "lost write"} {
+		t.Run(stage, func(t *testing.T) {
+			nodes := []*node.Node{testNode("fast", "10.0.0.1"), testNode("slow", "10.0.0.2"), testNode("queued", "10.0.0.3")}
+			f := setupPipeline(t, nodes...)
+			f.enableEarly(t, 1)
+			from := newBackfillPrepareFixture(t, "xfs")
+			f.artifact.ImageConfigJSON = from.artifact.ImageConfigJSON
+			f.artifact.WritableLayerSize = "4Gi"
+			require.NoError(t, store.db.Create(f.artifact).Error)
+			if stage == "lost write" {
+				require.NoError(t, store.db.Exec("CREATE TRIGGER fail_late BEFORE UPDATE ON t_cube_template_replica WHEN NEW.node_id = 'slow' AND NEW.status = 'READY' BEGIN SELECT RAISE(ABORT, 'lost write'); END").Error)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			started, release := make(chan struct{}), make(chan struct{})
+			wait := func(ctx context.Context) error {
+				close(started)
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			var downloads, snapshots, fastCalls atomic.Int32
+			var repaired atomic.Bool
+			f.p.ApplyFunc(cubelet.CreateImageWithContext, func(ctx context.Context, ip string, _ *imagev1.CreateImageRequest) (*imagev1.CreateImageRequestResponse, error) {
+				downloads.Add(1)
+				if ip == nodes[1].IP && stage == "download" {
+					if err := wait(ctx); err != nil {
+						return nil, err
+					}
+				}
+				return okCreateImage()
+			})
+			f.p.ApplyFunc(readNodeTail, func(_ context.Context, _, id, ip string) buildTail {
+				return buildTail{NodeID: id, NodeIP: ip, Availability: "unavailable"}
+			})
+			f.p.ApplyFunc(cubelet.AppSnapshot, func(ctx context.Context, ip string, _ *cubeboxv1.AppSnapshotRequest) (*cubeboxv1.AppSnapshotResponse, error) {
+				snapshots.Add(1)
+				switch ip {
+				case nodes[0].IP:
+					fastCalls.Add(1)
+					select {
+					case <-started:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				case nodes[1].IP:
+					if stage != "download" && !repaired.Load() {
+						if err := wait(ctx); err != nil {
+							return nil, err
+						}
+						if stage == "late failure" {
+							return nil, errors.New("snapshot failed on disk")
+						}
+					}
+				}
+				return okSnapshot(), nil
+			})
+			done := make(chan struct{})
+			var runErr error
+			go func() { defer close(done); runErr = f.run(ctx) }()
+			defer func() { cancel(); <-done }()
+			var job *models.TemplateImageJob
+			require.Eventually(t, func() bool {
+				current, err := getTemplateImageJobRecordByID(ctx, f.job.JobID)
+				if err == nil && current.Status == JobStatusReady {
+					job = current
+					return true
+				}
+				return false
+			}, 3*time.Second, time.Millisecond)
+			require.EqualValues(t, 1, job.ReadyNodeCount)
+			require.EqualValues(t, 3, job.ExpectedNodeCount)
+			require.ErrorIs(t, checkReplicaOwner(ctx, job), ErrTemplateAttemptInProgress)
+			_, err := discoverTemplateCleanupTargets(ctx, f.req.TemplateID, "cubebox")
+			require.ErrorIs(t, err, ErrTemplateAttemptInProgress)
+			_, err = buildRedoSubmissionPlan(ctx, store.db.WithContext(ctx), nil, "new-job", &types.RedoTemplateFromImageReq{TemplateID: f.req.TemplateID})
+			require.ErrorIs(t, err, ErrTemplateAttemptInProgress)
+			def, err := GetTemplateByAlias(ctx, "fast-template")
+			require.NoError(t, err)
+			require.Equal(t, StatusReady, def.Status)
+			require.NotNil(t, localcache.GetImageStateByNode(def.TemplateID, nodes[0].ID()))
+			require.Nil(t, localcache.GetImageStateByNode(def.TemplateID, nodes[1].ID()))
+			require.NoError(t, backfillTemplateReplicas(ctx, backfillDefinition{TemplateID: def.TemplateID, InstanceType: def.InstanceType}))
+			require.Empty(t, replicaBackfills.ready)
+			select {
+			case <-done:
+				t.Fatal("build returned while an RPC was still blocked")
+			default:
+			}
+			close(release)
+			<-done
+			require.NoError(t, runErr)
+			require.NoError(t, ctx.Err())
+			require.EqualValues(t, 3, downloads.Load())
+			require.EqualValues(t, 3, snapshots.Load())
+			require.NoError(t, checkReplicaOwner(ctx, job))
+			require.Zero(t, heldReplicaSessions.Load())
+			job, err = getTemplateImageJobRecordByID(ctx, f.job.JobID)
+			require.NoError(t, err)
+			require.Equal(t, JobStatusReady, job.Status)
+			require.Equal(t, JobPhaseReady, job.Phase)
+			require.NotNil(t, localcache.GetImageStateByNode(def.TemplateID, nodes[2].ID()))
+			if stage == "download" || stage == "snapshot" {
+				require.EqualValues(t, 3, job.ReadyNodeCount)
+				require.Empty(t, replicaBackfills.ready)
+				require.NotNil(t, localcache.GetImageStateByNode(def.TemplateID, nodes[1].ID()))
+				return
+			}
+			require.EqualValues(t, 2, job.ReadyNodeCount)
+			require.Nil(t, localcache.GetImageStateByNode(def.TemplateID, nodes[1].ID()))
+			if stage == "late failure" {
+				require.EqualValues(t, 1, job.FailedNodeCount)
+				require.Contains(t, job.ResultJSON, "snapshot failed on disk")
+			} else {
+				require.NoError(t, store.db.Exec("DROP TRIGGER fail_late").Error)
+			}
+			require.Len(t, replicaBackfills.ready, 1)
+			repaired.Store(true)
+			hint := <-replicaBackfills.ready
+			require.Equal(t, f.job.JobID, hint.jobID)
+			f.p.ApplyFunc(cubelet.CreateImage, func(context.Context, string, *imagev1.CreateImageRequest) (*imagev1.CreateImageRequestResponse, error) {
+				return okCreateImage()
+			})
+			saved := backfillCleanupReplicas
+			t.Cleanup(func() { backfillCleanupReplicas = saved })
+			backfillCleanupReplicas = func(context.Context, string, []models.TemplateReplica, []*node.Node, string) error { return nil }
+			f.p.ApplyFunc(withImageJobReconcileLock, func(_ context.Context, fn func() error) error { return fn() })
+			replicaBackfills.run(ctx, backfillHint{templateID: def.TemplateID, jobID: "superseded"})
+			require.EqualValues(t, 3, snapshots.Load())
+			replicaBackfills.run(ctx, hint)
+			replicaBackfills.run(ctx, hint)
+			require.EqualValues(t, 4, snapshots.Load())
+			require.EqualValues(t, 1, fastCalls.Load())
+			require.Empty(t, replicaBackfills.ready)
+			require.Empty(t, replicaBackfills.waiting)
+			rows, err := ListReplicas(ctx, def.TemplateID)
+			require.NoError(t, err)
+			require.Empty(t, nodesWithoutReadyReplica(rows, nodes))
+		})
+	}
+}
+
+func TestReplicaPipelineNeverPublishesUnpersistedReplica(t *testing.T) {
+	t.Setenv(envImageJobReconcileDisabled, "false")
+	f := setupPipeline(t, testNode("a", "10.0.0.1"), testNode("b", "10.0.0.2"))
+	f.config.TemplateReadyReplicas = 1
+	f.p.ApplyFunc(cubelet.CreateImageWithContext, func(context.Context, string, *imagev1.CreateImageRequest) (*imagev1.CreateImageRequestResponse, error) {
+		return okCreateImage()
+	})
+	f.p.ApplyFunc(cubelet.AppSnapshot, func(context.Context, string, *cubeboxv1.AppSnapshotRequest) (*cubeboxv1.AppSnapshotResponse, error) {
+		return okSnapshot(), nil
+	})
+	require.NoError(t, store.db.Exec("CREATE TRIGGER fail_ready BEFORE UPDATE ON t_cube_template_replica WHEN NEW.status = 'READY' BEGIN SELECT RAISE(ABORT, 'lost write'); END").Error)
+	ctx := context.Background()
+	require.ErrorContains(t, f.run(ctx), "lost write")
+	job, err := getTemplateImageJobRecordByID(ctx, f.job.JobID)
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, job.Status)
+	def, err := GetDefinition(ctx, f.req.TemplateID)
+	require.NoError(t, err)
+	require.NotEqual(t, StatusReady, def.Status)
+	require.Empty(t, replicaBackfills.ready)
+}
+
+func TestReplicaPipelineThresholdCountsDistinctDurableNodes(t *testing.T) {
+	t.Setenv(envImageJobReconcileDisabled, "false")
+	a := testNode("a", "10.0.0.1")
+	f := setupPipeline(t, a, a, testNode("b", "10.0.0.2"), testNode("c", "10.0.0.3"), testNode("d", "10.0.0.4"))
+	f.config.DistributionWorkers = 1
+	f.enableEarly(t, 2)
+	f.p.ApplyFunc(cubelet.CreateImageWithContext, func(context.Context, string, *imagev1.CreateImageRequest) (*imagev1.CreateImageRequestResponse, error) {
+		return okCreateImage()
+	})
+	f.p.ApplyFunc(readNodeTail, func(_ context.Context, _, id, ip string) buildTail {
+		return buildTail{NodeID: id, NodeIP: ip, Availability: "unavailable"}
+	})
+	var calls []string
+	f.p.ApplyFunc(cubelet.AppSnapshot, func(ctx context.Context, ip string, _ *cubeboxv1.AppSnapshotRequest) (*cubeboxv1.AppSnapshotResponse, error) {
+		calls = append(calls, ip)
+		if ip == "10.0.0.2" {
+			return nil, errors.New("node offline")
+		}
+		return okSnapshot(), nil
+	})
+	ctx := context.Background()
+	require.NoError(t, f.run(ctx))
+	require.Equal(t, []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"}, calls)
+	job, err := getTemplateImageJobRecordByID(ctx, f.job.JobID)
+	require.NoError(t, err)
+	require.Equal(t, JobStatusReady, job.Status)
+	require.Equal(t, StatusReady, job.TemplateStatus)
+	require.Equal(t, int32(4), job.ExpectedNodeCount)
+	require.Equal(t, int32(3), job.ReadyNodeCount)
+	require.Equal(t, int32(1), job.FailedNodeCount)
+	require.Contains(t, job.ResultJSON, "node offline")
+	require.Len(t, reportForJob(job).Tails, 1)
+	require.Nil(t, localcache.GetImageStateByNode(f.req.TemplateID, "b"))
+	require.NotNil(t, localcache.GetImageStateByNode(f.req.TemplateID, "d"))
+}
+
+func TestReplicaPipelineWaitsWhenEarlyPublicationUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name, disabled string
+		threshold      int
+	}{{"default", "false", 0}, {"no repair", "true", 1}, {"unattainable", "false", 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envImageJobReconcileDisabled, tc.disabled)
+			f := setupPipeline(t, testNode("a", "10.0.0.1"), testNode("b", "10.0.0.2"))
+			f.config.TemplateReadyReplicas = tc.threshold
+			f.p.ApplyFunc(cubelet.CreateImage, func(context.Context, string, *imagev1.CreateImageRequest) (*imagev1.CreateImageRequestResponse, error) {
+				return okCreateImage()
+			})
+			f.p.ApplyFunc(cubelet.AppSnapshot, func(context.Context, string, *cubeboxv1.AppSnapshotRequest) (*cubeboxv1.AppSnapshotResponse, error) {
+				return okSnapshot(), nil
+			})
+			ctx := context.Background()
+			require.NoError(t, f.run(ctx))
+			rows, err := ListReplicas(ctx, f.req.TemplateID)
+			require.NoError(t, err)
+			require.Len(t, rows, 2)
+			require.Empty(t, replicaBackfills.ready)
+			for _, row := range rows {
+				require.Equal(t, ReplicaStatusReady, row.Status)
+			}
+		})
+	}
+}
+
+// The SQLite fixture has a single connection. A worker must not pin it
+// for early publication and starve the rest of the pool.
+func TestReplicaPipelineFallsBackWhenSessionBudgetIsFull(t *testing.T) {
+	t.Setenv(envImageJobReconcileDisabled, "false")
+	f := setupPipeline(t, testNode("a", "10.0.0.1"), testNode("b", "10.0.0.2"))
+	f.config.TemplateReadyReplicas = 1
+	f.config.DistributionWorkers = 1
+	f.p.ApplyFunc(cubelet.CreateImageWithContext, func(context.Context, string, *imagev1.CreateImageRequest) (*imagev1.CreateImageRequestResponse, error) {
+		return okCreateImage()
+	})
+	f.p.ApplyFunc(cubelet.AppSnapshot, func(ctx context.Context, ip string, _ *cubeboxv1.AppSnapshotRequest) (*cubeboxv1.AppSnapshotResponse, error) {
+		if ip == "10.0.0.2" {
+			job, err := getTemplateImageJobRecordByID(ctx, f.job.JobID)
+			if err != nil || job.Status != JobStatusRunning {
+				t.Errorf("unexpected early publication with a single connection: %v", err)
+			}
+		}
+		return okSnapshot(), nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, f.run(ctx))
+	job, err := getTemplateImageJobRecordByID(ctx, f.job.JobID)
+	require.NoError(t, err)
+	require.Equal(t, JobStatusReady, job.Status)
+	require.EqualValues(t, 2, job.ReadyNodeCount)
+	require.Empty(t, replicaBackfills.ready)
+	require.Zero(t, heldReplicaSessions.Load())
+}
+
+func TestReplicaOwnerLostConnectionCannotOverwriteRepair(t *testing.T) {
+	f := setupPipeline(t)
+	ctx := context.Background()
+	sqlDB, err := store.db.DB()
+	require.NoError(t, err)
+	conn, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	session := store.db.Session(&gorm.Session{NewDB: true}).WithContext(ctx)
+	session.Statement.ConnPool = conn
+	o := &replicaOwner{lock: &pinnedLock{db: session, ping: conn.PingContext}}
+	child := o.bind(ctx)
+	defer o.cancel(nil)
+	require.NoError(t, conn.Close())
+
+	// A replacement master has already repaired the node via the pool.
+	id := f.req.TemplateID
+	require.NoError(t, UpsertReplica(ctx, id, "cubebox", ReplicaStatus{
+		NodeID: "slow", Status: ReplicaStatusReady, Phase: ReplicaPhaseReady,
+	}))
+	stale := replicaMutation{row: replicaStatusToModel(id, "cubebox", ReplicaStatus{
+		NodeID: "slow", Status: ReplicaStatusFailed, Phase: ReplicaPhaseFailed,
+	}), done: make(chan error, 1)}
+	o.flush(child, stale)
+	require.ErrorIs(t, <-stale.done, sql.ErrConnDone)
+	require.ErrorIs(t, context.Cause(child), errReplicaOwnershipLost)
+	rows, err := ListReplicas(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, ReplicaStatusReady, rows[0].Status)
+}
+
+func TestReplicaOwnerIsolatesBadRow(t *testing.T) {
+	f := setupPipeline(t)
+	ctx := context.Background()
+	require.NoError(t, store.db.Exec("CREATE TRIGGER fail_one BEFORE INSERT ON t_cube_template_replica WHEN NEW.node_id = 'bad' BEGIN SELECT RAISE(ABORT, 'bad replica'); END").Error)
+	o := &replicaOwner{
+		lock:   &pinnedLock{db: store.db, ping: func(context.Context) error { return nil }},
+		writes: make(chan replicaMutation, 1),
+	}
+	newWrite := func(nodeID string) replicaMutation {
+		row := replicaStatusToModel(f.req.TemplateID, "cubebox", ReplicaStatus{NodeID: nodeID, Status: ReplicaStatusReady, Phase: ReplicaPhaseReady})
+		return replicaMutation{row: row, done: make(chan error, 1)}
+	}
+	good, bad := newWrite("good"), newWrite("bad")
+	o.writes <- bad
+	o.flush(ctx, good)
+	require.NoError(t, <-good.done)
+	require.ErrorContains(t, <-bad.done, "bad replica")
+	rows, err := ListReplicas(ctx, f.req.TemplateID)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "good", rows[0].NodeID)
 }

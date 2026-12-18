@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -124,7 +125,9 @@ func readNodeTail(ctx context.Context, jobID, nodeID, ip string) buildTail {
 // Each worker reads its own failure tail before the next wave starts.
 // Consolidate them once after all replicas have finished.
 func completeSnapshotJob(ctx context.Context, id string, replicas []ReplicaStatus, values map[string]any) error {
-	if values["status"] != JobStatusFailed && values["template_status"] != StatusPartiallyReady {
+	// Early READY can still include a failed node. Keep its diagnostic tail.
+	if values["status"] != JobStatusFailed && values["template_status"] != StatusPartiallyReady &&
+		!slices.ContainsFunc(replicas, func(r ReplicaStatus) bool { return r.buildTail != nil }) {
 		return updateTemplateImageJob(ctx, id, values)
 	}
 	// A failure tail is attached only after an attempted AppSnapshot RPC,

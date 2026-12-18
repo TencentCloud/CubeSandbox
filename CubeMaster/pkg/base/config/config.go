@@ -125,6 +125,9 @@ type CommonConf struct {
 	// Shorter values reduce the stale-read window in multi-replica deployments
 	// at the cost of more frequent DB queries.
 	TemplateCacheTTL time.Duration `yaml:"template_cache_ttl"`
+	// TemplateReadyReplicas enables early publication for new node-local
+	// template builds. Non-positive values wait for all nodes.
+	TemplateReadyReplicas int `yaml:"template_ready_replicas"`
 	// TemplateCenterAddrValue is CubeTemplateCenter's HTTP base URL from conf.yaml.
 	// Named with a Value suffix to avoid colliding with the TemplateCenterAddr()
 	// method on Config. Access via Config.TemplateCenterAddr() which handles the

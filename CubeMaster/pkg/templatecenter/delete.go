@@ -315,6 +315,19 @@ func discoverTemplateCleanupTargets(ctx context.Context, templateID, instanceTyp
 		return nil, snapErr
 	}
 
+	// Check the owner before listing replicas. A worker finishing between
+	// the list and the ownership check could otherwise escape cleanup.
+	jobs, err := listTemplateImageJobsByTemplateID(ctx, templateID)
+	if err != nil {
+		return nil, err
+	}
+	targets.Jobs = jobs
+	for i := range targets.Jobs {
+		if err := checkReplicaOwner(ctx, &targets.Jobs[i]); err != nil {
+			return nil, err
+		}
+	}
+
 	replicas, err := ListReplicas(ctx, templateID)
 	if err != nil {
 		return nil, err
@@ -331,11 +344,6 @@ func discoverTemplateCleanupTargets(ctx context.Context, templateID, instanceTyp
 		})
 	}
 
-	jobs, err := listTemplateImageJobsByTemplateID(ctx, templateID)
-	if err != nil {
-		return nil, err
-	}
-	targets.Jobs = jobs
 	for _, job := range jobs {
 		if instanceType == "" && job.InstanceType != "" {
 			instanceType = job.InstanceType
