@@ -16,7 +16,9 @@ The output includes frontend and backend request counts, bytes, errors, latency 
 
 `control-socket` or `--control` creates a separate path or loopback TCP listener. It is not derived from the data listener and is not an NBD, NVMe, or ublk protocol. `cubestorcli stats` reads cumulative tables and can calculate rates with `--interval`, filter by export, and select `all`, `frontend`, `backend`, or `nbd`.
 
-The channel currently exposes stats only. `list volume` scans directories directly and does not query the daemon.
+With `--perf`, `cubestorcli stats` displays a **per-worker × I/O stage** latency breakdown (`p50/p90/p99` in microseconds per column, prefixed with a stage legend and followed by an exact cross-worker `ALL` summary row). Each worker maintains its own single-writer log-linear histograms with zero cross-thread lock contention. Stage profiling is disabled by default (`[common] perf = false`) and can be enabled at startup (`--perf`) or toggled live over the control socket (`cubestorcli stats --perf-on` / `--perf-off` / `--perf-reset`), with `--op all|read|write|flush|other`, `--interval` window percentiles, and `--all-stages`.
+
+The channel currently exposes stats and perf controls only. `list volume` scans directories directly and does not query the daemon.
 
 ## Runtime records
 

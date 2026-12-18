@@ -122,6 +122,7 @@ defaults.
 | `CUBE_OPS_LOG_DIR` | `/data/log/CubeOps` | Log file directory. Logs are written to `cubeops-req.log` (business) and `cubeops-stat.log` (trace), rotated by size. |
 | `CUBE_OPS_LOG_FILE_NUM` | `10` | Number of rotated log files to retain. |
 | `CUBE_OPS_LOG_FILE_SIZE` | `100` | Max size in MB per log file before rotation. |
+| `CUBE_OPS_LOG_CONSOLE` | `false` | Write business and trace logs to stdout instead of rolling files. |
 | `JWT_SECRET` | *(optional)* | JWT signing secret. If unset, a secret is auto-generated on first startup and persisted to the `t_system_setting` table in the database. |
 | `JWT_ACCESS_TTL` | `15m` | Access token TTL |
 | `JWT_REFRESH_TTL` | `168h` | Refresh token TTL (7 days) |

@@ -2601,7 +2601,8 @@ prepare_volume_plugin_install \
   "${INSTALL_PREFIX}" \
   "${INSTALL_MODE}" \
   "${UPGRADE_BACKUP_DIR}" \
-  "${DEPLOY_ROLE}"
+  "${DEPLOY_ROLE}" \
+  "${PKG_ROOT}"
 
 mkdir -p \
   "${INSTALL_PREFIX}/cube-vs/network" \
@@ -2687,13 +2688,10 @@ if [[ "${DEPLOY_ROLE}" == control ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE" "${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
 fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PVM_ENABLE" "${CUBE_PVM_ENABLE}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_ENDPOINT" "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}"
 # An explicitly empty sampler is reported as unsupported by some OTel SDKs.
 upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_TRACES_SAMPLER" "${OTEL_TRACES_SAMPLER:-parentbased_always_on}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_TRACES_SAMPLER_ARG" "${OTEL_TRACES_SAMPLER_ARG:-}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_API_ALLOW_GET_HOST_PORT" "${CUBE_API_ALLOW_GET_HOST_PORT:-false}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_OTEL_ENDPOINT" "${CUBE_PROXY_OTEL_ENDPOINT:-}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_OTEL_SERVICE_NAME" "${CUBE_PROXY_OTEL_SERVICE_NAME:-cube-proxy}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS" "${CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS:-2000}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_OTEL_TIMEOUT_MS" "${CUBE_PROXY_OTEL_TIMEOUT_MS:-2000}"
@@ -2957,6 +2955,7 @@ if [[ -n "${ONE_CLICK_OBSERVABILITY_ROLE:-}" ]]; then
 elif one_click_observability_intent_declared ONE_CLICK_OBSERVABILITY_ROLE; then
   remove_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_OBSERVABILITY_ROLE"
 fi
+resolve_one_click_trace_env
 for _obs_key in "${ONE_CLICK_OBSERVABILITY_INTENT_KEYS[@]}"; do
   case "${_obs_key}" in
     CUBE_LOGS_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_OBSERVABILITY_ROLE) continue ;;
@@ -2965,6 +2964,23 @@ for _obs_key in "${ONE_CLICK_OBSERVABILITY_INTENT_KEYS[@]}"; do
     upsert_env_kv "${RUNTIME_ENV_FILE}" "${_obs_key}" "${!_obs_key}"
   elif one_click_observability_intent_declared "${_obs_key}"; then
     remove_env_kv "${RUNTIME_ENV_FILE}" "${_obs_key}"
+  fi
+done
+
+upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_ENDPOINT" "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PROXY_OTEL_ENDPOINT" "${CUBE_PROXY_OTEL_ENDPOINT:-}"
+# An empty value here would override a CUBE_GUEST_TRACE set in a unit drop-in.
+if [[ -n "${CUBE_GUEST_TRACE:-}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_GUEST_TRACE" "${CUBE_GUEST_TRACE}"
+else
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_GUEST_TRACE"
+fi
+for _managed_key in CUBE_TRACES_MANAGED_ENDPOINT CUBE_TRACES_MANAGED_PROXY_ENDPOINT CUBE_TRACES_MANAGED_GUEST; do
+  if [[ "${!_managed_key:-0}" == "1" ]]; then
+    upsert_env_kv "${RUNTIME_ENV_FILE}" "${_managed_key}" "1"
+  else
+    remove_env_kv "${RUNTIME_ENV_FILE}" "${_managed_key}"
   fi
 done
 

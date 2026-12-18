@@ -5,8 +5,11 @@
 
 # Metadata engine of the file system created by `juicefs format`.
 # Redis, PostgreSQL, MySQL and TiKV are all supported; keep the password out of the URL.
-META_URL='postgres://juicefs@10.0.0.5:5432/juicefs?sslmode=disable'
-META_PASSWORD='<metadata-engine-password>'
+# Empty means "not configured": the plugin fails immediately instead of dialing
+# a placeholder address. Fill in your own, for example:
+#   META_URL='postgres://juicefs@10.0.0.5:5432/juicefs?sslmode=disable'
+META_URL=''
+META_PASSWORD=''
 
 # Local read cache, shared by all volumes on the node. Size in MiB.
 CACHE_DIR='/data/juicefs-cache'

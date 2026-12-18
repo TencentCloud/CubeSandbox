@@ -648,6 +648,40 @@ chart-owned StorageClass). This helper only picks which SC name a PVC binds to.
 {{- end -}}
 {{- end -}}
 
+{{- define "cube.volumeJuicefsConfigMapName" -}}
+{{- printf "%s-volume-juicefs-config" (include "cube.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+Node mount cache; derived from hostPaths.dataCubelet so it always stays on a
+host-backed, persistent directory.
+*/}}
+{{- define "cube.volumeJuicefsCacheDir" -}}
+{{- printf "%s/jfs-volume-cache" (trimSuffix "/" .Values.hostPaths.dataCubelet) -}}
+{{- end -}}
+
+{{- define "cube.volumeJuicefsConf" -}}
+{{- $v := .Values.volumeJuicefs -}}
+{{ include "cube.confAssign" (dict "key" "META_URL" "value" (trim (toString ($v.metaURL | default "")))) }}
+{{ include "cube.confAssign" (dict "key" "CACHE_DIR" "value" (include "cube.volumeJuicefsCacheDir" .)) }}
+{{ include "cube.confAssign" (dict "key" "CACHE_SIZE" "value" $v.cacheSizeMB) }}
+{{- if $v.mountOpts }}
+{{ include "cube.confAssign" (dict "key" "MOUNT_OPTS" "value" $v.mountOpts) }}
+{{- end }}
+{{- end -}}
+
+{{- define "cube.volumeJuicefsControllerFullname" -}}
+{{- printf "%s-volume-juicefs-controller" (include "cube.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "cube.volumeJuicefsControllerPort" -}}
+9100
+{{- end -}}
+
+{{- define "cube.volumeJuicefsControllerEndpoint" -}}
+{{- printf "%s.%s.svc.%s:%s" (include "cube.volumeJuicefsControllerFullname" .) .Release.Namespace (include "cube.clusterDomain" .) (include "cube.volumeJuicefsControllerPort" .) -}}
+{{- end -}}
+
 {{/* Chart MinIO is explicit: minio.enabled. Only deploys MinIO. */}}
 {{- define "cube.minioBuiltinEnabled" -}}
 {{- $minio := default dict .Values.minio -}}
@@ -682,6 +716,29 @@ false as empty, so callers must not use `| default true` for these knobs.
 {{- else -}}
 true
 {{- end -}}
+{{- end -}}
+
+{{/*
+Control-plane console log switch. Defaults to true when controlPlane.logs (or
+its console mapping) is omitted or null. Type-strict: controlPlane.logs and
+controlPlane.logs.console must be maps and controlPlane.logs.console.enabled
+must be a real boolean; `default dict` must not swallow false or coerce
+strings, so invalid shapes fail rendering instead of inverting the value.
+*/}}
+{{- define "cube.consoleLogsEnabled" -}}
+{{- $cp := .Values.controlPlane -}}
+{{- if kindIs "invalid" $cp -}}{{- $cp = dict -}}{{- end -}}
+{{- if not (kindIs "map" $cp) -}}{{- fail "controlPlane must be a map" -}}{{- end -}}
+{{- $logs := $cp.logs -}}
+{{- if kindIs "invalid" $logs -}}{{- $logs = dict -}}{{- end -}}
+{{- if not (kindIs "map" $logs) -}}{{- fail "controlPlane.logs must be a map" -}}{{- end -}}
+{{- $console := $logs.console -}}
+{{- if kindIs "invalid" $console -}}{{- $console = dict -}}{{- end -}}
+{{- if not (kindIs "map" $console) -}}{{- fail "controlPlane.logs.console must be a map with an enabled boolean" -}}{{- end -}}
+{{- $enabled := true -}}
+{{- if hasKey $console "enabled" -}}{{- $enabled = $console.enabled -}}{{- end -}}
+{{- if not (kindIs "bool" $enabled) -}}{{- fail "controlPlane.logs.console.enabled must be a boolean" -}}{{- end -}}
+{{- ternary "true" "false" $enabled -}}
 {{- end -}}
 
 {{/*
@@ -908,10 +965,14 @@ enabled and the operator left volumeS3.endpoint empty, fill from chart MinIO
 {{- end -}}
 {{- end -}}
 
-{{/* KEY='value' with ' escaped as '"'"' so bash source of volume-s3.conf is safe. */}}
-{{- define "cube.volumeS3ConfAssign" -}}
+{{/* KEY='value' with ' escaped as '"'"' so bash source of the plugin .conf is safe. */}}
+{{- define "cube.confAssign" -}}
 {{- $sq := "'\"'\"'" -}}
 {{ .key }}='{{ .value | toString | replace "'" $sq }}'
+{{- end -}}
+
+{{- define "cube.volumeS3ConfAssign" -}}
+{{- include "cube.confAssign" . -}}
 {{- end -}}
 
 {{- define "cube.volumeS3ConfBody" -}}

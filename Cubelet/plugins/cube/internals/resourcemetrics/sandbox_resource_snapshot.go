@@ -2,7 +2,7 @@ package resourcemetrics
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -70,22 +70,17 @@ func (c *SandboxResourceCache) ListLatest(scope ResourceScope, now time.Time) ([
 	if err != nil {
 		return nil, err
 	}
-	ids := make(map[string]struct{})
+	// Collect IDs first, then recheck each one with Latest after sorting.
+	var sandboxIDs []string
 	if c.guest != nil && c.scopeEnabled(ResourceScopeGuestWorkload) && (scope == ResourceScopeGuestWorkload || scope == ResourceScopeAll) {
-		for _, latest := range c.guest.ListLatest(now) {
-			ids[latest.Workload.SandboxID] = struct{}{}
-		}
+		sandboxIDs = c.guest.appendSandboxIDs(sandboxIDs)
 	}
 	if c.host != nil && c.scopeEnabled(ResourceScopeHostSandbox) && (scope == ResourceScopeHostSandbox || scope == ResourceScopeAll) {
-		for _, latest := range c.host.ListLatest(now) {
-			ids[latest.SandboxID] = struct{}{}
-		}
+		sandboxIDs = c.host.appendSandboxIDs(sandboxIDs)
 	}
-	sandboxIDs := make([]string, 0, len(ids))
-	for sandboxID := range ids {
-		sandboxIDs = append(sandboxIDs, sandboxID)
-	}
-	sort.Strings(sandboxIDs)
+	slices.Sort(sandboxIDs)
+	sandboxIDs = slices.Compact(sandboxIDs)
+
 	result := make([]SandboxResourceSnapshot, 0, len(sandboxIDs))
 	for _, sandboxID := range sandboxIDs {
 		snapshot, ok, err := c.Latest(sandboxID, scope, now)

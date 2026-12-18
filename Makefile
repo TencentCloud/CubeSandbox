@@ -378,6 +378,13 @@ cube-volume-nfs: builder-image
 	@mkdir -p "$(OUTPUT_DIR)"
 	$(MAKE) builder-run BUILDER_CMD="mkdir -p /workspace/_output/bin && cd /workspace/examples/volume/nfs && CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -trimpath -ldflags '-s -w' -o /workspace/_output/bin/cube-volume-nfs ./cmd/cube-volume-nfs"
 
+# JuiceFS volume controller (RPC plugin): a standalone Go module serving the
+# JuiceFS VolumeControllerService over gRPC.
+.PHONY: cube-volume-juicefs-controller
+cube-volume-juicefs-controller: builder-image
+	@mkdir -p "$(OUTPUT_DIR)"
+	$(MAKE) builder-run BUILDER_CMD="mkdir -p /workspace/_output/bin && cd /workspace/examples/volume/juicefs/controller && go mod download && CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -trimpath -ldflags '-s -w' -o /workspace/_output/bin/cube-volume-juicefs-controller ./cmd/cube-volume-juicefs-controller"
+
 .PHONY: agent
 agent: builder-image
 	@mkdir -p "$(OUTPUT_DIR)"
@@ -452,6 +459,10 @@ cube-volume-nfs-test: builder-image
 .PHONY: cube-volume-cos-rpc-test
 cube-volume-cos-rpc-test: builder-image
 	$(MAKE) builder-run BUILDER_CMD='cd /workspace/examples/volume/cos/rpc && go mod download && go vet ./... && go test ./...'
+
+.PHONY: cube-volume-juicefs-controller-test
+cube-volume-juicefs-controller-test: builder-image
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace/examples/volume/juicefs/controller && go mod download && go vet ./... && go test ./...'
 
 .PHONY: cubemaster-test
 cubemaster-test: builder-image

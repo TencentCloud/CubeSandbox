@@ -17,7 +17,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 thread_local! {
     static RESPONSE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -29,6 +29,7 @@ use super::controller::{Controller, Target, DISCOVERY_NQN};
 use super::wire::{self, SGL_DATA_OFFSET, SGL_IN_CAPSULE, SGL_TRANSPORT};
 use crate::core::{Error, IoFlags, Session};
 use crate::io_util::AlignedBuf;
+use crate::observe;
 
 const DNR: u16 = 0x4000;
 const SUCCESS: u16 = 0;
@@ -319,9 +320,7 @@ fn io_cmd(
             if nsid != 1 && nsid != 0xffff_ffff {
                 return Ok(status(cid, INVALID_NS));
             }
-            Ok(map_io(cid, controller.session().flush(), || IoJob::Flush {
-                cid,
-            }))
+            Ok(run_flush(controller, cid))
         }
         0x01 | 0x02 | 0x08 => {
             if nsid != 1 {
@@ -349,12 +348,26 @@ fn read_cmd(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Result<Step, E
 }
 
 fn read_at(controller: &Controller, cid: u16, offset: u64, len: u32) -> Step {
+    let started = observe::metrics_enabled().then(Instant::now);
     let mut buf = take_response_buf(len as usize);
-    match controller
+    let result = controller
         .session()
-        .pread(&mut buf, offset, IoFlags::default())
-    {
-        Ok(()) => data_status(cid, SUCCESS, buf),
+        .pread(&mut buf, offset, IoFlags::default());
+    match result {
+        Ok(()) => {
+            if let Some(t0) = started {
+                observe::record_frontend(
+                    "nvme",
+                    controller.session().volume_stats(),
+                    0,
+                    offset,
+                    len,
+                    t0.elapsed(),
+                    0,
+                );
+            }
+            data_status(cid, SUCCESS, buf)
+        }
         Err(err) => {
             recycle_response_buf(buf);
             match err.throttle_wait() {
@@ -362,7 +375,20 @@ fn read_at(controller: &Controller, cid: u16, offset: u64, len: u32) -> Step {
                     wait,
                     job: IoJob::Read { cid, offset, len },
                 },
-                None => status(cid, nvme_status(&err)),
+                None => {
+                    if let Some(t0) = started {
+                        observe::record_frontend(
+                            "nvme",
+                            controller.session().volume_stats(),
+                            0,
+                            offset,
+                            len,
+                            t0.elapsed(),
+                            err.errno,
+                        );
+                    }
+                    status(cid, nvme_status(&err))
+                }
             }
         }
     }
@@ -476,33 +502,81 @@ fn write_zeroes(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Result<Ste
     Ok(run_zero(controller, cid, offset, len, fua))
 }
 
+fn run_flush(controller: &Controller, cid: u16) -> Step {
+    let started = observe::metrics_enabled().then(Instant::now);
+    let result = controller.session().flush();
+    let errno = result.as_ref().err().map(|e| e.errno).unwrap_or(0);
+    let step = map_io(cid, result, || IoJob::Flush { cid });
+    if let Some(t0) = started {
+        if !matches!(step, Step::Wait { .. }) {
+            observe::record_frontend(
+                "nvme",
+                controller.session().volume_stats(),
+                2,
+                0,
+                0,
+                t0.elapsed(),
+                errno,
+            );
+        }
+    }
+    step
+}
+
 fn run_zero(controller: &Controller, cid: u16, offset: u64, len: u32, fua: bool) -> Step {
+    let started = observe::metrics_enabled().then(Instant::now);
     let mut flags = IoFlags::default();
     if fua {
         flags.insert(IoFlags::FUA);
     }
-    map_io(
+    let result = controller.session().write_zeroes(offset, len, flags);
+    let errno = result.as_ref().err().map(|e| e.errno).unwrap_or(0);
+    let step = map_io(cid, result, || IoJob::Zero {
         cid,
-        controller.session().write_zeroes(offset, len, flags),
-        || IoJob::Zero {
-            cid,
-            offset,
-            len,
-            fua,
-        },
-    )
+        offset,
+        len,
+        fua,
+    });
+    if let Some(t0) = started {
+        if !matches!(step, Step::Wait { .. }) {
+            observe::record_frontend(
+                "nvme",
+                controller.session().volume_stats(),
+                3,
+                offset,
+                len,
+                t0.elapsed(),
+                errno,
+            );
+        }
+    }
+    step
 }
 
 fn finish_write(controller: &Controller, pending: Pending) -> Step {
+    let started = observe::metrics_enabled().then(Instant::now);
     let mut flags = IoFlags::default();
     if pending.fua {
         flags.insert(IoFlags::FUA);
     }
     let cid = pending.cid;
+    let offset = pending.offset;
+    let len = pending.len;
     let result = controller
         .session()
         .pwrite(&pending.buf, pending.offset, flags);
     if result.is_ok() {
+        if let Some(t0) = started {
+            observe::record_frontend(
+                "nvme",
+                controller.session().volume_stats(),
+                1,
+                offset,
+                len,
+                t0.elapsed(),
+                0,
+            );
+        }
         WRITE_BUF.with(|slot| {
             let mut cached = slot.borrow_mut();
             if pending.buf.capacity() >= cached.capacity() {
@@ -511,8 +585,23 @@ fn finish_write(controller: &Controller, pending: Pending) -> Step {
         });
         status(cid, SUCCESS)
     } else {
+        let errno = result.as_ref().err().map(|e| e.errno).unwrap_or(0);
         // A rate-limited operation retains its own buffer across retries.
-        map_io(cid, result, || IoJob::Write(pending))
+        let step = map_io(cid, result, || IoJob::Write(pending));
+        if let Some(t0) = started {
+            if !matches!(step, Step::Wait { .. }) {
+                observe::record_frontend(
+                    "nvme",
+                    controller.session().volume_stats(),
+                    1,
+                    offset,
+                    len,
+                    t0.elapsed(),
+                    errno,
+                );
+            }
+        }
+        step
     }
 }
 
@@ -520,7 +609,7 @@ pub fn run_job(controller: &Controller, job: IoJob) -> Step {
     match job {
         IoJob::Read { cid, offset, len } => read_at(controller, cid, offset, len),
         IoJob::Write(pending) => finish_write(controller, pending),
-        IoJob::Flush { cid } => map_io(cid, controller.session().flush(), || IoJob::Flush { cid }),
+        IoJob::Flush { cid } => run_flush(controller, cid),
         IoJob::Zero {
             cid,
             offset,

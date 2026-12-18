@@ -27,6 +27,7 @@ pub mod core;
 pub mod frontend;
 pub mod io_util;
 pub mod observe;
+pub mod perf;
 pub mod plugins;
 pub mod ratelimit;
 pub mod stats;

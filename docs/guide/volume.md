@@ -83,12 +83,12 @@ flowchart TB
 
 ## 2. Available Volume Plugins
 
-CubeSandbox ships four ready-to-use Volume plugins in `examples/volume/`, covering object storage, full-POSIX distributed file systems, and enterprise NFS:
+CubeSandbox ships four ready-to-use Volume plugins in `examples/volume/`, covering object storage, full-POSIX distributed file systems, and enterprise NFS. The `s3` and `juicefs` plugins are bundled in both the one-click package and the Helm chart; the others can be installed manually as needed:
 
 | Plugin (`driver`) | Storage Backend | Plugin Type | Architecture | Highlights | Best For |
 |---|---|---|---|---|---|
 | **[S3 (`s3`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.md)** | MinIO, AWS S3, Tencent Cloud COS, Cloudflare R2, or any S3-compatible store | `binary` (static Go binary with built-in S3 client + `s3fs`) | `amd64` / `arm64` | **Default built-in plugin**; supports dynamic per-volume buckets & `cred_ref` via `private_data`; no S3 CLI needed on CubeMaster | General-purpose persistence, datasets/models, task artifacts, multi-tenant dynamic buckets |
-| **[JuiceFS (`juicefs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.md)** | Object storage (S3/COS/OSS/GCS) + metadata engine (PostgreSQL / Redis / MySQL / TiKV) | `binary` (Shell + `juicefs` FUSE, `--subdir` per volume) | `amd64` / `arm64` | **Full POSIX semantics**; much faster small-file I/O, directory listings, `git`, and `SQLite` than `s3fs`; instant multi-sandbox visibility | Active code workspaces, `git` repos, builds, SQLite, frequent small-file writes |
+| **[JuiceFS (`juicefs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.md)** | Object storage (S3/COS/OSS/GCS) + metadata engine (PostgreSQL / Redis / MySQL / TiKV) | `binary` (Shell + `juicefs` FUSE, `--subdir` per volume) | `amd64` / `arm64` | **Bundled in one-click & Helm**; full POSIX semantics; much faster small-file I/O, directory listings, `git`, and `SQLite` than `s3fs`; instant multi-sandbox visibility | Active code workspaces, `git` repos, builds, SQLite, frequent small-file writes |
 | **[NFS (`nfs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/nfs/README.md)** | NFSv3 server / enterprise NAS / cloud file storage | `binary` (static Go binary + `mount.nfs`) | `amd64` / `arm64` | Mounts pre-provisioned `<export>/<id>/data` on demand; retains directory data on unregister; interoperates with external apps | Existing NFS / NAS shares, multi-node shared POSIX directories |
 | **[Tencent Cloud COS (`cos` / `cos-rpc`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.md)** | Tencent Cloud Object Storage (COS) | `binary` (Shell + `coscmd` + `cosfs`) and `rpc` (Go gRPC + `cosfs`) | `amd64` (`cosfs` limitation; on `arm64`, use the `s3` plugin pointed at COS) | Dedicated Tencent Cloud COS plugin providing both `binary` and `rpc` reference implementations | Native COS integration or reference template for custom RPC plugins |
 
@@ -171,7 +171,9 @@ volumeS3:
 
 ### 3.3 Deploying and Registering Other Plugins (JuiceFS / NFS / COS / Custom)
 
-Deploying any other built-in or custom plugin follows three steps:
+> **Using JuiceFS?** It is already bundled in both one-click and Helm — skip the manual steps below and follow the [JuiceFS setup guide](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.md) (or the [Helm chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#juicefs-volume-plugin)).
+
+Deploying NFS, COS, or a custom plugin follows three steps:
 
 #### Step 1: Install host dependencies and the plugin binary/service
 
@@ -187,6 +189,8 @@ Plugin-specific installation guides:
 - Tencent Cloud COS plugin (binary & rpc) setup: [`examples/volume/cos/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.md)
 
 #### Step 2: Register the driver on CubeMaster and Cubelet
+
+Add your plugin entry to both CubeMaster and Cubelet (built-in drivers are already registered):
 
 **CubeMaster (`conf.yaml`)**:
 

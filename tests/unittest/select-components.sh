@@ -45,6 +45,7 @@ add_all_components() {
 	add_component "volume-s3"
 	add_component "volume-nfs"
 	add_component "volume-cos-rpc"
+	add_component "volume-juicefs"
 	add_component "proto"
 	add_component "cubebench"
 	add_component "cubeegress"
@@ -184,6 +185,7 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		add_component "CubeTemplateCenter"
 		add_component "cubelet"
 		add_component "volume-cos-rpc"
+		add_component "volume-juicefs"
 		;;
 	pkgs/sandboxrestart/*)
 		add_component "sandboxrestart"
@@ -237,6 +239,9 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		;;
 	examples/volume/cos/rpc/*)
 		add_component "volume-cos-rpc"
+		;;
+	examples/volume/juicefs/controller/*)
+		add_component "volume-juicefs"
 		;;
 	CubeEgress/*)
 		add_component "cubeegress"

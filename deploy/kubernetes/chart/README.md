@@ -64,11 +64,12 @@ also scrapes node-local CubeEgress (`127.0.0.1:9091`, when
 enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=true` and
 `observability.logs.components.enabled=true` adds component logs:
 `component-otelcol` tails allowlisted control-plane containers under
-`/var/log/pods` and the CubeProxy log files, and `node-otelcol` tails the
+`/var/log/pods`, and `node-otelcol` tails the
 Cubelet container and node-side component log files (`cubelet`, `cube-egress`,
 `cubestord`, `CubeShim`, `CubeVmm`, `cubecow`, `rcow`, `template`), all mounted
-read-only. CubeMaster, CubeTemplateCenter, CubeAPI, and CubeOps write business
-logs to Pod-local files, so Helm collects only their container stdout. Collector
+read-only. Control-plane components emit business logs to `stdout`/`stderr` by
+default (`controlPlane.logs.console.enabled=true`; set to `false` to restore
+local file logging). Collector
 and backend Pods carry readiness/liveness probes. The chart also generates a random Grafana admin password in a
 release-scoped Secret unless `observability.backend.grafana.existingSecret` is
 set. See `observability` in [values.yaml](values.yaml) for endpoints,
@@ -353,6 +354,38 @@ volumeS3:
 
 When `minio.rootPassword` is set, it must be at least 8 characters (MinIO
 requirement).
+
+## JuiceFS volume plugin
+
+Disabled by default. Before enabling it, format a JuiceFS file system (see
+[`examples/volume/juicefs/README.md`](../../../examples/volume/juicefs/README.md))
+and create a Secret holding the metadata engine password under key
+`meta-password`:
+
+```bash
+kubectl -n cube-system create secret generic cube-volume-juicefs-meta \
+  --from-literal=meta-password='<metadata-engine-password>'
+```
+
+Then enable it in Helm values (do not embed the password in `metaURL`):
+
+```yaml
+volumeJuicefs:
+  enabled: true
+  metaURL: "redis://metadata.example.com:6379/0"
+  metaPasswordSecretName: cube-volume-juicefs-meta
+  cacheSizeMB: 102400    # optional: local node read cache in MiB
+  mountOpts: ""          # optional: extra `juicefs mount` flags, e.g. "--writeback"
+  controller:
+    replicas: 2
+    networkPolicy:
+      enabled: true      # restrict controller ingress to CubeMaster and CubeOps Pods
+```
+
+Notes:
+- Updating `volumeJuicefs` values rolls the JuiceFS controller and compute-node Pods automatically. If you rotate the password Secret, restart those Pods manually for the new password to take effect.
+- The controller runs unprivileged without FUSE; `cube-master` requires no extra privileges.
+- `controller.networkPolicy` takes effect only on clusters whose CNI enforces `NetworkPolicy`.
 
 ## Private-CA registry trust (trustedCACerts)
 
@@ -817,10 +850,12 @@ The script collects Pods, DaemonSets, Deployments, StatefulSets, Services, Endpo
 
 ## Tracing (optional)
 
-Off by default; the chart never installs a receiver. To export sandbox-lifecycle
-spans, add `OTEL_EXPORTER_OTLP_ENDPOINT` to the trace-emitting components'
-existing per-component `env` arrays. Full instructions — values paths, per-service
-names, the CubeShim env inheritance, and how to disable — are in
+Off by default. Set `observability.enabled=true` and
+`observability.traces.enabled=true` to export sandbox-lifecycle spans through the
+Collectors to an in-cluster Tempo (or `observability.traces.otlpEndpoint`), with a
+`cubesandbox-traces` Grafana dashboard. Existing per-component
+`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or
+`cubeProxy.tracing.endpoint` values keep exporting directly. See
 [Helm Install · Tracing configuration](https://cubesandbox.com/guide/kubernetes/install#_8-4-tracing-configuration).
 
 Chinese: [Helm 安装 · 链路追踪配置](https://cubesandbox.com/zh/guide/kubernetes/install#_8-4-链路追踪配置).

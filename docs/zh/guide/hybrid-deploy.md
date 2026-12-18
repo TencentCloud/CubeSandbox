@@ -624,6 +624,9 @@ CUBE_S3_S3FS_EXTRA_OPTS=                    # MinIO 或 path-style S3 请填 -ou
 # # CUBE_LOGS_AUTHORIZATION='Bearer <logs-token>'
 # # CUBE_LOGS_TENANT_ID=cube-hybrid-prod
 # # 外部 Elasticsearch 鉴权使用 CUBE_LOGS_ES_API_KEY 或成对的 CUBE_LOGS_ES_USER / CUBE_LOGS_ES_PASSWORD
+# # 可选：开启链路追踪（混合模式下启用 CUBE_TRACES_ENABLED=1 时必须显式填写 CUBE_TRACES_OTLP_ENDPOINT）：
+# # CUBE_TRACES_ENABLED=1
+# # CUBE_TRACES_OTLP_ENDPOINT=http://<TEMPO_GRPC_ADDR>
 ```
 
 ::: warning 三个常见配置陷阱
@@ -885,7 +888,7 @@ kubectl -n cube-system port-forward svc/cube-grafana 3001:3001
 | --- | --- | --- |
 | **Cube 自研控制面镜像**（保留 `/cube-sandbox/<镜像名>` 路径） | `global.imageRegistry` | **仅填写仓库主机名（含可选端口）**，如 `registry.internal.example.com`（不要加路径或末尾 `/`）。Chart 会自动把 `cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-webui`、`cubemastercli` 的官方域名替换为该主机 |
 | **Cube 自研控制面镜像**（自定义项目路径） | `images.<组件>.repository`（及 `tag`） | 若私有仓库路径不是 `/cube-sandbox/`，需逐项覆盖：`images.master`、`images.templateCenter`、`images.api`、`images.ops`、`images.proxy`、`images.webui`、`images.cubemastercli` |
-| **非自研辅助镜像**（**不受 `global.imageRegistry` 改写**，须单独指定） | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` 用于 `cubeProxy.configureClusterDNS: true` 时的 CoreDNS 配置 Job；`helmTest.*` 用于 `helm test` 验收。若测试环境启用内置数据库 / Redis StatefulSet，还需改写 `mysql.image.repository`、`redis.image.repository`；只要开启 `observability.enabled: true`（无论是否启用内置后端）就必须改写 `observability.otelCollector.image`，仅在 `observability.backend.enabled: true` 时还需额外改写 `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
+| **非自研辅助镜像**（**不受 `global.imageRegistry` 改写**，须单独指定） | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` 用于 `cubeProxy.configureClusterDNS: true` 时的 CoreDNS 配置 Job；`helmTest.*` 用于 `helm test` 验收。若测试环境启用内置数据库 / Redis StatefulSet，还需改写 `mysql.image.repository`、`redis.image.repository`；只要开启 `observability.enabled: true`（无论是否启用内置后端）就必须改写 `observability.otelCollector.image`，仅在 `observability.backend.enabled: true` 时还需额外改写 `observability.backend.{prometheus,loki,elasticsearch,tempo,grafana}.image` |
 | **私有仓库拉取凭据** | `imagePullSecrets` | 顶层字段（非 `global` 下），引用已创建的 `docker-registry` Secret，如 `imagePullSecrets: [{ name: regcred }]` |
 | **私有仓库自签 / 内部 CA**（可选） | `trustedCACerts.enabled`<br/>`trustedCACerts.certs` 或 `existingConfigMap` | 当 `cube-templatecenter` 从自签证书的私有仓库拉取业务 OCI 镜像构建模板时启用 |
 
@@ -936,9 +939,11 @@ helmTest:
 #     image: "registry.internal.example.com/cube-sandbox/opentelemetry-collector-contrib:0.162.0"
 #   backend:
 #     prometheus:
-#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.2.1"
+#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.13.4"
 #     loki:
 #       image: "registry.internal.example.com/cube-sandbox/loki:3.7.9"
+#     tempo:
+#       image: "registry.internal.example.com/cube-sandbox/tempo:2.10.10"
 #     grafana:
 #       image: "registry.internal.example.com/cube-sandbox/grafana-oss:10.4.18"
 
@@ -1339,4 +1344,4 @@ kubectl delete namespace cube-system
 - [HTTPS 证书与域名解析](./https-and-domain.md) — 生产环境 TLS 与泛域名配置
 - [API 鉴权](./authentication.md) — 配置 `AUTH_CALLBACK_URL` 保护 CubeAPI
 - [沙箱可观测性部署](./observability.md) — 指标口径、PromQL / LogQL 查询模板与数据保留调优
-- [分布式链路追踪](./tracing.md) — 开启 `OTEL_EXPORTER_OTLP_ENDPOINT` 全链路追踪
+- [分布式链路追踪](./tracing.md) — 开启全链路追踪并在 Grafana 查看各阶段耗时

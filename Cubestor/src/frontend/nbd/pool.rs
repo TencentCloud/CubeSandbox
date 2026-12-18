@@ -115,6 +115,7 @@ struct ConnEntry {
 struct NbdDeferred {
     req: ParsedRequest,
     payload: Vec<u8>,
+    perf: Option<crate::perf::DeferredPerf>,
 }
 
 impl ConnEntry {
@@ -290,7 +291,7 @@ impl WorkerPool {
             let s = Arc::clone(&shared);
             let h = thread::Builder::new()
                 .name(format!("cubestord-w{i}"))
-                .spawn(move || pool_worker(s))?;
+                .spawn(move || pool_worker(i, s))?;
             threads.push(h);
         }
 
@@ -564,28 +565,45 @@ fn dispatch_slot(
                 }
             }
             let mut reader = FdIo(raw_fd);
-            let (outcome, req_opt) =
-                read_request_into(&entry.state, &mut reader, |n| scratch.get(n));
+            let mut perf_req = crate::perf::begin_request(crate::perf::OpKind::Other);
+            let (outcome, req_opt) = {
+                let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+                read_request_into(&entry.state, &mut reader, |n| scratch.get(n))
+            };
             match outcome {
                 ReadRequestOutcome::Request => {
                     let req = req_opt.expect("Request outcome carries ParsedRequest");
-                    match run_request(shared, &entry, &req, &mut scratch.0, extents_buf) {
+                    perf_req.set_op(crate::perf::op_from_nbd(req.cmd));
+                    match run_request(
+                        shared,
+                        &entry,
+                        &req,
+                        &mut scratch.0,
+                        extents_buf,
+                        &mut perf_req,
+                    ) {
                         DeferredOutcome::Parked => {
                             parked = true;
                             break;
                         }
                         DeferredOutcome::Dead => {
+                            perf_req.cancel();
                             fatal = true;
                             break;
                         }
-                        DeferredOutcome::Done => processed += 1,
+                        DeferredOutcome::Done => {
+                            perf_req.finish();
+                            processed += 1;
+                        }
                     }
                 }
                 ReadRequestOutcome::ClientDone => {
+                    perf_req.cancel();
                     client_done = true;
                     break;
                 }
                 ReadRequestOutcome::Dead => {
+                    perf_req.cancel();
                     fatal = true;
                     break;
                 }
@@ -633,6 +651,7 @@ fn run_request(
     req: &ParsedRequest,
     scratch: &mut [u8],
     extents_buf: &mut Vec<Extent>,
+    perf_req: &mut crate::perf::RequestGuard,
 ) -> DeferredOutcome {
     let mut writer = FdIo(entry.fd.as_raw_fd());
     let shutting_down = shared.stop.load(Ordering::Acquire);
@@ -646,7 +665,12 @@ fn run_request(
     ) {
         FinishStatus::Wait(wait) => {
             let payload = write_payload(req, scratch);
-            *lock_unpoison(&entry.deferred) = Some(NbdDeferred { req: *req, payload });
+            let perf = perf_req.suspend_for_throttle();
+            *lock_unpoison(&entry.deferred) = Some(NbdDeferred {
+                req: *req,
+                payload,
+                perf,
+            });
             shared
                 .wheel
                 .schedule(event_token(entry.slot_id, entry.generation), wait);
@@ -664,6 +688,8 @@ fn run_deferred(
     scratch: &mut Scratch,
     extents_buf: &mut Vec<Extent>,
 ) -> DeferredOutcome {
+    let mut perf_req =
+        crate::perf::resume_request(crate::perf::op_from_nbd(pending.req.cmd), pending.perf);
     if matches!(pending.req.cmd, NBD_CMD_READ | NBD_CMD_WRITE) {
         match scratch.get(pending.req.count as usize) {
             Some(buf) if pending.req.cmd == NBD_CMD_WRITE => buf.copy_from_slice(&pending.payload),
@@ -671,10 +697,24 @@ fn run_deferred(
             None => pending.req.pre_error = libc::ENOMEM,
         }
     }
-    run_request(shared, entry, &pending.req, &mut scratch.0, extents_buf)
+    let outcome = run_request(
+        shared,
+        entry,
+        &pending.req,
+        &mut scratch.0,
+        extents_buf,
+        &mut perf_req,
+    );
+    match outcome {
+        DeferredOutcome::Done => perf_req.finish(),
+        DeferredOutcome::Dead => perf_req.cancel(),
+        DeferredOutcome::Parked => {}
+    }
+    outcome
 }
 
-fn pool_worker(shared: Arc<PoolShared>) {
+fn pool_worker(worker_id: usize, shared: Arc<PoolShared>) {
+    let _perf_worker = crate::perf::register_worker(format!("nbd-w{worker_id}"));
     let mut scratch = Scratch(AlignedBuf::empty());
     let mut extents_buf = Vec::with_capacity(64);
     let mut event = libc::epoll_event { events: 0, u64: 0 };

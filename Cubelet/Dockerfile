@@ -138,6 +138,16 @@ COPY --from=builder /out/bin/cube-net-init /usr/local/bin/cube-net-init
 COPY examples/volume/cos/binary/cube-volume-cos.sh ${IMAGE_ROOT}/Cubelet/plugin/cube-volume-cos
 COPY examples/volume/cos/volume-cos.conf.example ${IMAGE_ROOT}/Cubelet/plugin/volume-cos.conf.example
 COPY examples/volume/s3/volume-s3.conf.example ${IMAGE_ROOT}/Cubelet/plugin/volume-s3.conf.example
+# JuiceFS volume plugin: script + Apache-2.0 notice; the client is installed at
+# /usr/local/bin by docker-install-volume-deps.sh. COPY keeps the source
+# basename, so the script is renamed explicitly.
+COPY examples/volume/juicefs/cube-volume-juicefs.sh \
+     ${IMAGE_ROOT}/Cubelet/plugin/cube-volume-juicefs
+COPY examples/volume/juicefs/volume-juicefs.conf.example \
+     ${IMAGE_ROOT}/Cubelet/plugin/volume-juicefs.conf.example
+COPY examples/volume/juicefs/LICENSE.juicefs \
+     ${IMAGE_ROOT}/Cubelet/plugin/LICENSE.juicefs
+RUN chmod +x ${IMAGE_ROOT}/Cubelet/plugin/cube-volume-juicefs
 COPY deploy/kubernetes/images/scripts/component-entrypoint.sh /usr/local/bin/component-entrypoint.sh
 
 RUN printf '{"schema_version":1,"components":{"cubelet":{"version":"%s"},"cubecli":{"version":"%s"}}}\n' \

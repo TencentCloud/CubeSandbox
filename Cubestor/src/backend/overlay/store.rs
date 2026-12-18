@@ -747,6 +747,7 @@ impl LocalDataIo {
     fn write(&self, fd: RawFd, data_begin: u64, blk: u32, buf: &[u8]) -> io::Result<()> {
         debug_assert!(blk >= 1);
         debug_assert!(buf.len().is_multiple_of(self.block_size as usize));
+        let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
         let off = data_begin + u64::from(blk - 1) * u64::from(self.block_size);
         if self.policy == LocalCachePolicy::WriteAround {
             return pwrite_full_direct(fd, buf, off);
@@ -765,6 +766,7 @@ impl LocalDataIo {
         zeros: &mut Vec<u8>,
     ) -> io::Result<()> {
         if self.policy == LocalCachePolicy::WriteAround {
+            let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
             return pwrite_zero_blocks_direct(fd, data_begin, blk, count, self.block_size);
         }
         let bytes = count as usize * self.block_size as usize;
@@ -3792,6 +3794,7 @@ fn lock_page_range<'a, G>(
     if count == 0 || n == 0 {
         return PageGuards::None;
     }
+    let _lock = crate::perf::enter_exclusive_stage(crate::perf::Stage::Lock);
     let first = (start_page % n as u64) as usize;
     if count == 1 {
         return PageGuards::One(acquire(&locks[first]));
@@ -4943,6 +4946,7 @@ impl ExportSession {
         if ranges.is_empty() {
             return;
         }
+        let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
         let (succeeded, failed) = self.apply_prealloc_ranges(fd, ranges);
         if failed.is_empty() && self.img.prealloc_epoch.load(Ordering::Acquire) == planned_epoch {
             return;
@@ -5021,6 +5025,7 @@ impl ExportSession {
         let mut shared_pages: Vec<u64> = Vec::new();
         let mut aligned_at: Option<(usize, u64)> = None;
         let (blk, chunk_blocks, cache) = {
+            let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
             // Under `writearound`, hold shared page-stripe read locks across
             // buffered `pread` so a concurrent `O_DIRECT` write to the same
             // page cannot race with page-cache population and leave stale data.
@@ -5101,7 +5106,8 @@ impl ExportSession {
             }
             (blk, chunk_blocks, cache)
         };
-        if cache {
+        if cache && (!edge_pages.is_empty() || !shared_pages.is_empty()) {
+            let _copyup = crate::perf::enter_exclusive_stage(crate::perf::Stage::Copyup);
             for (page, bytes) in &edge_pages {
                 self.cache_shared_pages(&[*page], bytes, 0, *page, blk, chunk_blocks)?;
             }
@@ -5453,6 +5459,7 @@ impl ExportSession {
     }
 
     fn pwrite_inner(&self, buf: &[u8], mut offset: u64) -> Result<()> {
+        let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
         let (blk, chunk_blocks) = {
             let img = read_unpoison(&self.img.inner);
             if !self.writable {
@@ -5906,6 +5913,7 @@ impl ExportSession {
     }
 
     fn flush_inner(&self) -> Result<()> {
+        let _flush = crate::perf::enter_exclusive_stage(crate::perf::Stage::Flush);
         loop {
             let mut gate = lock_unpoison(&self.img.flush_gate);
             if gate.running {
@@ -5998,6 +6006,7 @@ impl ExportSession {
         fast_zero: bool,
         no_hole: bool,
     ) -> Result<()> {
+        let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
         let (block_size, chunk_blocks) = {
             let img = read_unpoison(&self.img.inner);
             if !self.writable {
@@ -6393,6 +6402,7 @@ impl Session for ExportSession {
 
     fn extents(&self, offset: u64, len: u32, flags: IoFlags, out: &mut Vec<Extent>) -> Result<()> {
         self.measured(observe::BackendOp::Extents, offset, len as u64, || {
+            let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
             let img = read_unpoison(&self.img.inner);
             img.check_range(offset, len)?;
             out.clear();

@@ -142,7 +142,7 @@ fn print_usage() {
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend ublk --listen ADDR:PORT --backend local --dir DIR\n\n\
-         Common: --threads N --conn-batch N --metrics --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
+         Common: --threads N --conn-batch N --metrics --perf --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
          \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
          \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
          Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N]\n\
@@ -449,7 +449,7 @@ fn run() -> Result<i32, String> {
         return Ok(if args.len() <= 1 { 1 } else { 0 });
     }
     if args.iter().any(|a| a == "-V" || a == "--version") {
-        println!("cubestord {}", env!("CARGO_PKG_VERSION"));
+        println!("cubestord {}", env!("CUBE_VERSION_FULL"));
         return Ok(0);
     }
 
@@ -468,6 +468,9 @@ fn run() -> Result<i32, String> {
     }
     if cfg.common.collect_metrics(runtime.debug) {
         observe::set_metrics_enabled(true);
+    }
+    if cfg.common.perf {
+        cubestor::perf::set_enabled(true);
     }
     let mut notify = if runtime.daemonize && runtime.run_cmd.is_none() {
         Some(daemonize()?)
@@ -494,10 +497,11 @@ fn run() -> Result<i32, String> {
         None
     };
     observe::info(format_args!(
-        "cubestord starting threads {:?} conn-batch {} metrics {} debug {} readonly {}",
+        "cubestord starting threads {:?} conn-batch {} metrics {} perf {} debug {} readonly {}",
         common.threads,
         common.conn_batch,
         common.collect_metrics(runtime.debug),
+        common.perf,
         runtime.debug,
         common.readonly
     ));
