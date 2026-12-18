@@ -168,7 +168,9 @@ func completeReplicaJobTransition(ctx context.Context, id string, replicas []Rep
 	for k, v := range values {
 		update[k] = v
 	}
-	update["result_json"] = withBuildDiagnostics(ctx, id, report, update)
+	if merged, ok := withBuildDiagnostics(ctx, id, status, report, values); ok {
+		update["result_json"] = merged
+	}
 	return transitionTemplateImageJob(ctx, id, status, update)
 }
 
@@ -206,23 +208,28 @@ func writeSnapshotReport(ctx context.Context, id string, r buildReport, values m
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 	}
-	values["result_json"] = withBuildDiagnostics(ctx, id, r, values)
+	if status, _ := values["status"].(string); status != "" {
+		if merged, ok := withBuildDiagnostics(ctx, id, status, r, values); ok {
+			values["result_json"] = merged
+		}
+	}
 	return updateTemplateImageJob(ctx, id, values)
 }
 
 // withBuildDiagnostics merges the build report into result_json for a terminal
-// report that carries tails or failed. It returns the (possibly unchanged)
-// result_json string; an empty result means the caller's value must stay, so
-// pass it straight through when it is not empty.
-func withBuildDiagnostics(ctx context.Context, id string, r buildReport, values map[string]any) string {
+// report that carries tails or failed. status is passed explicitly because the
+// transition helpers do not put it into values before this runs. ok is false
+// when no merge happened (nothing to merge, or the previous row could not be
+// read), so the caller leaves result_json untouched rather than overwriting it.
+func withBuildDiagnostics(ctx context.Context, id, status string, r buildReport, values map[string]any) (string, bool) {
 	raw, _ := values["result_json"].(string)
-	if status, _ := values["status"].(string); len(r.Tails) == 0 && status != JobStatusFailed {
-		return raw
+	if len(r.Tails) == 0 && status != JobStatusFailed {
+		return "", false
 	}
 	if raw == "" {
 		var previous models.TemplateImageJob
 		if err := store.db.WithContext(ctx).Select("result_json").Where("job_id = ?", id).First(&previous).Error; err != nil {
-			return raw
+			return "", false
 		}
 		raw = previous.ResultJSON
 	}
@@ -230,10 +237,10 @@ func withBuildDiagnostics(ctx context.Context, id string, r buildReport, values 
 	if raw == "" || strings.TrimSpace(raw) == "null" || (json.Unmarshal([]byte(raw), &fields) == nil && fields != nil) {
 		fields["buildDiagnostics"], _ = json.Marshal(r)
 		if data, err := json.Marshal(fields); err == nil {
-			return string(data)
+			return string(data), true
 		}
 	}
-	return raw
+	return "", false
 }
 
 // completeSnapshotJobTransition is completeSnapshotJob for a terminal status

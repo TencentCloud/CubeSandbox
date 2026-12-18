@@ -107,7 +107,7 @@ CubeSandbox emits **16** lifecycle events: the six `sandbox.lifecycle.*` events 
 | `volume.lifecycle.created` | A volume was provisioned | `volume_driver` |
 | `volume.lifecycle.deleted` | A volume was destroyed and its row deleted | `volume_driver` |
 
-The ten `template.lifecycle.*` and `volume.lifecycle.*` names are Cube extensions: E2B defines only the sandbox lifecycle, so a stock E2B consumer will not subscribe to them. `template.*` and `volume.*` events carry `sandbox_template_id` or `volume_id` instead of `sandbox_id`, and snapshot events additionally carry `snapshot_id`; decoding rejects an event whose identifying id is missing.
+The ten `template.lifecycle.*` and `volume.lifecycle.*` names are Cube extensions: E2B defines only the sandbox lifecycle, so a stock E2B consumer will not subscribe to them. `template.*` events carry `sandbox_template_id` instead of `sandbox_id`, `volume.*` events carry `volume_id`, and snapshot events carry `snapshot_id` (plus the originating `sandbox_id` when there is one); decoding rejects an event whose identifying id is missing.
 
 ---
 
@@ -228,8 +228,8 @@ Webhooks use an E2B-compatible `v2` JSON envelope (without claiming complete par
 | `version` | Always `"v2"` |
 | `type` | One of the 16 full event names (see section 2) |
 | `timestamp` | Capture time in UTC RFC3339Nano (not the HTTP send time) |
-| `sandbox_id` | Sandbox ID; `""` for template, snapshot and volume events |
-| `sandbox_template_id` | Template ID on template events; the source template on snapshot events when known; on sandbox events, the template when already known (create, pause, resume, checkpoint) and `""` for timeout/network updates and kill |
+| `sandbox_id` | Sandbox ID; `""` for template and volume events, and for `snapshot.deleted` (`snapshot.created` and `snapshot.rollback.completed` carry the sandbox) |
+| `sandbox_template_id` | Template ID on template events; the source template on snapshot events when known; on sandbox events, the template when already known (create, pause, resume, checkpoint) and `""` for timeout/network updates and kill; `""` on volume events |
 | `snapshot_id` | Snapshot ID on snapshot events; omitted on other events |
 | `volume_id` | Volume ID on volume events; omitted on other events |
 | `sandbox_execution_id` | Always `""` (do not enforce strict UUID validation) |

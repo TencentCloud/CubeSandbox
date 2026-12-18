@@ -400,10 +400,11 @@ func ContinueTemplateImageJobAfterRemoteBuild(ctx context.Context, continuation 
 		continuation.artifact.Status, continuation.artifact.Ext4SizeBytes, continuation.adopted)
 	err := finishTemplateImageJobAfterArtifact(ctx, continuation.jobID, continuation.req, continuation.artifact, continuation.generatedReq, !continuation.adopted)
 	if err != nil {
+		// finishTemplateImageJobAfterArtifact owns build.failed: every failure
+		// path inside it publishes through the conditional FAILED write, so
+		// publishing again here would send the same failure twice under two
+		// different event ids.
 		logger.Errorf("resume step 3/3 failed: %v", err)
-		// The row is already FAILED at this point, so the event is rebuilt from
-		// it and carries the same build_mode as build.started.
-		PublishTemplateBuildFailedForJob(ctx, continuation.jobID)
 		return err
 	}
 	logger.Infof("resume step 3/3: template is READY")

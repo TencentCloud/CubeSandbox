@@ -3,11 +3,10 @@
 --
 -- Template image job announced_started (MySQL).
 --
--- announced_started = 1 means template.lifecycle.build.started was published
--- for this job. build.failed must only be published for a job that has a start
--- event to pair with, and this is the only durable record of that fact: the
--- delete-time force-fail path used to re-derive it from the artifact state,
--- which changes after the start was announced.
+-- announced_started = 1 means template.lifecycle.build.started was claimed
+-- (and published) for this job. The claim is single-shot and refuses a row
+-- that already ended, so a resumed or force-deleted job cannot publish a
+-- second or orphaned start. build.failed is not gated on this flag.
 
 -- +goose NO TRANSACTION
 -- +goose Up

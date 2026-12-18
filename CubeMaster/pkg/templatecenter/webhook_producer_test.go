@@ -6,6 +6,7 @@ package templatecenter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -470,4 +471,114 @@ func TestSnapshotRollbackPublishesNewGen(t *testing.T) {
 	require.Equal(t, "sb-rb", payload["sandbox_id"])
 	data, _ := payload["event_data"].(map[string]any)
 	require.EqualValues(t, 7, data["new_gen"])
+}
+
+// TestContinueRemoteBuildPublishesFailedOnce drives ContinueTemplateImageJobAfterRemoteBuild
+// through a distribution failure. finishTemplateImageJobAfterArtifact owns the
+// failure event, so the wrapper must not publish a second one: exactly one
+// build.failed (same id in the store, one delivery) may reach the subscriber.
+func TestContinueRemoteBuildPublishesFailedOnce(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-remote-fail", TemplateID: "tpl-remote-fail", SourceImageRef: "registry/img:20",
+		InstanceType: "SA2", Operation: JobOperationCreate, Status: JobStatusRunning,
+		Phase: JobPhaseDistributing, AnnouncedStarted: true,
+	}).Error)
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(distributeRootfsArtifact, func(context.Context, *types.CreateTemplateFromImageReq, *types.CreateCubeSandboxReq, *models.RootfsArtifact, string, string) ([]*node.Node, int32, int32, int32, error) {
+		return nil, 2, 0, 2, errors.New("all cubelets unreachable")
+	})
+
+	r, bodies := webhooktest.Runtime(t, webhook.TypeTemplateBuildFailed)
+	SetWebhookPublisher(r.Publisher())
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	err := ContinueTemplateImageJobAfterRemoteBuild(context.Background(), &RemoteBuildContinuation{
+		jobID: "job-remote-fail",
+		req: &types.CreateTemplateFromImageReq{
+			Request: &types.Request{RequestID: "req-remote-fail"}, TemplateID: "tpl-remote-fail",
+			InstanceType: "SA2", SourceImageRef: "registry/img:20",
+		},
+		artifact:     &models.RootfsArtifact{ArtifactID: "art-remote-fail", Status: ArtifactStatusReady},
+		generatedReq: &types.CreateCubeSandboxReq{InstanceType: "SA2"},
+	})
+	require.Error(t, err)
+
+	raw := awaitEventRaw(t, bodies, webhook.TypeTemplateBuildFailed)
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(raw, &payload))
+	require.Equal(t, "job-remote-fail", payload["sandbox_build_id"])
+	data, _ := payload["event_data"].(map[string]any)
+	require.Contains(t, data["error_message"], "all cubelets unreachable")
+
+	// A second build.failed would carry a fresh event id (and would be a second
+	// envelope); neither may appear.
+	select {
+	case dup := <-bodies:
+		t.Fatalf("duplicate build.failed delivered: %s", dup)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// TestContinueRemoteBuildKeepsBuildDiagnosticsOnFailure pins the diagnosis
+// persisted on a failed post-build job: even with no container tails and with
+// the status passed separately to the conditional write, buildDiagnostics
+// (step / last completed / budget) must land in result_json.
+func TestContinueRemoteBuildKeepsBuildDiagnosticsOnFailure(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-remote-diag", TemplateID: "tpl-remote-diag", SourceImageRef: "registry/img:21",
+		InstanceType: "SA2", Operation: JobOperationCreate, Status: JobStatusRunning,
+		Phase:      JobPhaseDistributing,
+		ResultJSON: `{"keep":"me"}`,
+	}).Error)
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(distributeRootfsArtifact, func(context.Context, *types.CreateTemplateFromImageReq, *types.CreateCubeSandboxReq, *models.RootfsArtifact, string, string) ([]*node.Node, int32, int32, int32, error) {
+		return nil, 1, 0, 1, errors.New("node-a refused")
+	})
+
+	err := ContinueTemplateImageJobAfterRemoteBuild(context.Background(), &RemoteBuildContinuation{
+		jobID: "job-remote-diag",
+		req: &types.CreateTemplateFromImageReq{
+			Request: &types.Request{RequestID: "req-remote-diag"}, TemplateID: "tpl-remote-diag",
+			InstanceType: "SA2", SourceImageRef: "registry/img:21",
+		},
+		artifact:     &models.RootfsArtifact{ArtifactID: "art-remote-diag", Status: ArtifactStatusReady},
+		generatedReq: &types.CreateCubeSandboxReq{InstanceType: "SA2"},
+	})
+	require.Error(t, err)
+
+	var row models.TemplateImageJob
+	require.NoError(t, db.Where("job_id = ?", "job-remote-diag").First(&row).Error)
+	require.Equal(t, JobStatusFailed, row.Status)
+	var result map[string]any
+	require.NoError(t, json.Unmarshal([]byte(row.ResultJSON), &result))
+	require.Equal(t, "me", result["keep"], "unknown fields of the previous result_json must survive")
+	diag, ok := result["buildDiagnostics"].(map[string]any)
+	require.True(t, ok, "failed post-build job must keep buildDiagnostics: %s", row.ResultJSON)
+	require.Equal(t, "FinalizeTemplate", diag["step"])
+}
+
+// awaitEventRaw returns the first delivered body of the wanted type.
+func awaitEventRaw(t *testing.T, bodies <-chan []byte, want string) []byte {
+	t.Helper()
+	deadline := time.After(20 * time.Second)
+	for {
+		select {
+		case raw := <-bodies:
+			var payload struct {
+				Type string `json:"type"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &payload))
+			if payload.Type == want {
+				return raw
+			}
+		case <-deadline:
+			t.Fatalf("event %s was not delivered", want)
+		}
+	}
 }

@@ -90,10 +90,11 @@ type TemplateImageJob struct {
 	RequestJSON             string `json:"request_json" gorm:"column:request_json"`
 	ResultJSON              string `json:"result_json" gorm:"column:result_json"`
 	// AnnouncedStarted records that template.lifecycle.build.started has been
-	// published for this job. It is the only durable evidence that a start
-	// event exists, so build.failed is published only when it is set: deriving
-	// "did we announce a start" from the artifact state at failure time answers
-	// a question about the past with a value that has since changed.
+	// claimed for this job. The claim is single-shot and refuses a terminal
+	// row, so a resumed or already-ended build cannot publish a second or
+	// orphaned start. build.failed is not gated on it: a persisted FAILED is
+	// published even when no start was recorded (legacy rows, failures before
+	// the start boundary).
 	AnnouncedStarted bool `json:"announced_started" gorm:"column:announced_started"`
 }
 

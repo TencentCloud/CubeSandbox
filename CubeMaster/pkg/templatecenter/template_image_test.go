@@ -2497,9 +2497,9 @@ func TestRunRedoTemplateImageJobBuildingExt4ChecksClusterWideInUseBeforeDestruct
 	nodeB := &node.Node{InsID: "node-b", IP: "10.0.0.2", Healthy: true}
 
 	// A real row rather than a stubbed loader and writer: the terminal FAILED
-	// write now goes through failTemplateImageJobUnlessTerminal, a conditional
-	// UPDATE, so the test has to observe what actually landed in the row instead
-	// of the values map a stub was handed.
+	// write goes through failTemplateImageJobWhere, a conditional UPDATE, so
+	// the test has to observe what actually landed in the row instead of the
+	// values map a stub was handed.
 	db := newBuiltCallbackTestDB(t)
 	require.NoError(t, db.Create(&models.TemplateImageJob{
 		JobID:       "job-ext4-guard",

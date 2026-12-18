@@ -107,7 +107,7 @@ CubeSandbox 共提供 **16 种**生命周期事件：6 种 E2B 同样定义的 `
 | `volume.lifecycle.created` | 存储卷创建成功 | `volume_driver` |
 | `volume.lifecycle.deleted` | 存储卷销毁且记录已删除 | `volume_driver` |
 
-其中 10 种 `template.lifecycle.*` 与 `volume.lifecycle.*` 是 Cube 扩展：E2B 只定义了沙箱生命周期，标准的 E2B 消费端不会订阅它们。`template.*` 与 `volume.*` 事件分别携带 `sandbox_template_id` 或 `volume_id` 而非 `sandbox_id`，快照事件还额外携带 `snapshot_id`；缺少标识 ID 的事件会被解码拒绝。
+其中 10 种 `template.lifecycle.*` 与 `volume.lifecycle.*` 是 Cube 扩展：E2B 只定义了沙箱生命周期，标准的 E2B 消费端不会订阅它们。`template.*` 事件携带 `sandbox_template_id`，`volume.*` 事件携带 `volume_id`，快照事件携带 `snapshot_id`（存在来源沙箱时还携带其 `sandbox_id`）；缺少标识 ID 的事件会被解码拒绝。
 
 ---
 
@@ -200,8 +200,8 @@ Webhook 采用与 E2B `v2` 兼容的 JSON 结构（不承诺所有字段与托�
 | `version` | 固定为 `"v2"` |
 | `type` | 16 个完整事件名之一（见第二节） |
 | `timestamp` | Master 捕获该事件时的 UTC 时间（RFC3339Nano），不是 HTTP 发送时间 |
-| `sandbox_id` | 沙箱 ID；模板、快照与存储卷事件为 `""` |
-| `sandbox_template_id` | 模板事件为模板 ID；快照事件为来源模板（已知时）；沙箱事件在创建、暂停、恢复、快照已有信息时填写，超时/网络更新和销毁不会额外查询，为 `""` |
+| `sandbox_id` | 沙箱 ID；模板与存储卷事件为 `""`，`snapshot.deleted` 也为 `""`（`snapshot.created` 与 `snapshot.rollback.completed` 携带对应沙箱） |
+| `sandbox_template_id` | 模板事件为模板 ID；快照事件为来源模板（已知时）；沙箱事件在创建、暂停、恢复、快照已有信息时填写，超时/网络更新和销毁不会额外查询，为 `""`；存储卷事件为 `""` |
 | `snapshot_id` | 快照事件为快照 ID；其他事件省略该字段 |
 | `volume_id` | 存储卷事件为存储卷 ID；其他事件省略该字段 |
 | `sandbox_execution_id` | 固定 `""`（无等价概念，注意不要做强 UUID 校验） |

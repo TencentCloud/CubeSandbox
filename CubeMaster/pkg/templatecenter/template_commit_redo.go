@@ -345,14 +345,23 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 			failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, fmt.Sprintf("commit redo job panic: %v", r))
 		}
 	}()
-	if err := updateTemplateImageJob(ctx, jobID, map[string]any{
-		"status":   JobStatusRunning,
+	started, err := transitionTemplateImageJob(ctx, jobID, JobStatusRunning, map[string]any{
 		"phase":    JobPhaseDistributing,
 		"progress": 20,
-	}); err != nil {
+	})
+	if err != nil {
 		logger.Errorf("update commit redo job start fail: %v", err)
 		return
 	}
+	if !started {
+		logger.Warnf("commit redo job is already terminal, skipping run: job_id=%s", jobID)
+		return
+	}
+	// A commit redo redistributes the committed template onto its node set, so
+	// from the subscriber's side it is a build of the same template under the
+	// same build id. Announce the start so the failures below and the terminal
+	// outcome have a start to pair with, exactly like the in-process redo.
+	PublishTemplateBuildStartedForJob(ctx, jobID)
 
 	storedReq, err := GetTemplateRequest(ctx, req.TemplateID)
 	if err != nil {
@@ -460,8 +469,7 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 		}
 	}
 	resultPayload, _ := json.Marshal(info)
-	_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-		"status":              finalStatus,
+	transitioned, writeErr := transitionTemplateImageJob(ctx, jobID, finalStatus, map[string]any{
 		"phase":               finalPhase,
 		"progress":            100,
 		"expected_node_count": expectedNodes,
@@ -471,4 +479,20 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 		"result_json":         string(resultPayload),
 		"error_message":       errorMessage,
 	})
+	if writeErr != nil {
+		logger.Errorf("commit redo job terminal write fail: job_id=%s err=%v", jobID, writeErr)
+		return
+	}
+	if !transitioned {
+		logger.Warnf("commit redo job is already terminal, terminal write skipped: job_id=%s", jobID)
+		return
+	}
+	if finalStatus == JobStatusFailed {
+		PublishTemplateBuildFailedForJob(ctx, jobID)
+		return
+	}
+	// The template now serves from its new node set: the same completion
+	// boundary as the in-process redo, which emits build.completed plus
+	// migrated because the job is a redo.
+	publishTemplateBuildCompletionForJob(ctx, jobID, "")
 }

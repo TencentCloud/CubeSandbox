@@ -744,7 +744,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		}
 		distributedTargets, expected, ready, failed, distErr := distributeRootfsArtifact(ctx, &workingReq, generatedReq, artifact, req.TemplateID, jobID)
 		directURLStamped = true
-		if err := updateTemplateImageJob(ctx, jobID, map[string]any{
+		if updated, err := transitionTemplateImageJob(ctx, jobID, JobStatusRunning, map[string]any{
 			"phase":               JobPhaseSnapshotting,
 			"progress":            80,
 			"expected_node_count": expected,
@@ -754,6 +754,8 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 			"error_message":       errorString(distErr),
 		}); err != nil {
 			logger.Errorf("update redo distribution status fail: %v", err)
+		} else if !updated {
+			logger.Warnf("redo job is already terminal, distribution status update skipped: job_id=%s", jobID)
 		}
 		if expected > 0 && ready == 0 {
 			failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing,

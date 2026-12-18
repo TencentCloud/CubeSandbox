@@ -195,14 +195,10 @@ func handleTemplateJobStatusCallback(c *gin.Context) {
 			// build (its builder error report, and the stale-job reconciler). It
 			// shares the single conditional FAILED write + build.failed publish
 			// helper with the local paths: the write only touches a non-terminal
-			// row, and only the call that transitioned the row publishes, so a
-			// retried or concurrent FAILED report cannot emit a second event.
+			// row and returns nil for a retried FAILED report, and only the call
+			// that transitioned the row publishes, so a retry cannot emit a
+			// second event and a retried report is still acknowledged as success.
 			if err := templatecenter.FailTemplateImageJob(ctx, jobID, values); err != nil {
-				if errors.Is(err, templatecenter.ErrTerminalJobStatusFlip) {
-					log.G(ctx).Warnf("template job status callback rejected: job_id=%s err=%v", jobID, err)
-					c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-					return
-				}
 				log.G(ctx).Errorf("template job status callback: update fail: job_id=%s err=%v", jobID, err)
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 				return
