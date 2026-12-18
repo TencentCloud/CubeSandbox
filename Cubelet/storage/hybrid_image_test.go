@@ -113,13 +113,13 @@ func TestEnsureSharedImageVolumeWaitsForConcurrentPeerImport(t *testing.T) {
 		if len(bare) > 0 && bare[0] == "import" {
 			// Simulate peer having just created the file with incomplete header.
 			_ = os.WriteFile(filepath.Join(store.sharedDir, "img-rfs-race"), []byte("partial"), 0o600)
-			return []byte("cubestorcli: already exists"), errors.New("exit status 1")
+			return cubestorTestJSONError(cubestorErrVolumeAlreadyExists, "import", "cubestorcli: already exists"), errors.New("exit status 1")
 		}
 		if len(bare) > 0 && bare[0] == "info" {
 			infoChecks++
 			if infoChecks == 2 {
 				// First poll sees an all-zero header while peer is still streaming.
-				return []byte("cubestor image byte order does not match this host"), errors.New("exit status 1")
+				return cubestorTestJSONError("VOLUME_CORRUPT", "info", "cubestor image byte order does not match this host"), errors.New("exit status 1")
 			}
 			if infoChecks >= 3 {
 				// Peer finishes streaming and writes FULL header.
@@ -202,7 +202,7 @@ func TestEnsureSharedImageVolumeFailsFastOnHardErrorsAndCleansDownload(t *testin
 		store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			if bare := cubestorTestArgs(args); len(bare) > 0 && bare[0] == "info" {
 				infoCalls++
-				return []byte("cubestorcli: permission denied"), errors.New("exit status 1")
+				return cubestorTestJSONError("PERMISSION_DENIED", "info", "permission denied"), errors.New("exit status 1")
 			}
 			return nil, nil
 		}
@@ -218,6 +218,58 @@ func TestEnsureSharedImageVolumeFailsFastOnHardErrorsAndCleansDownload(t *testin
 		}
 	})
 
+	t.Run("non-header codes, unsupported version, and malformed info fail fast", func(t *testing.T) {
+		cases := []struct {
+			name string
+			out  string
+			err  error
+		}{
+			{
+				name: "CONFIG_INVALID with EOF message",
+				out:  `{"version":1,"code":"CONFIG_INVALID","errno":22,"errno_name":"EINVAL","command":"info","message":"unexpected EOF"}`,
+				err:  errors.New("exit status 22"),
+			},
+			{
+				name: "unknown FUTURE_CODE with EOF message",
+				out:  `{"version":1,"code":"FUTURE_CODE","errno":5,"errno_name":"EIO","command":"info","message":"unexpected EOF"}`,
+				err:  errors.New("exit status 5"),
+			},
+			{
+				name: "unsupported version 2 with read header I/O message",
+				out:  `{"version":2,"code":"IO_ERROR","errno":5,"errno_name":"EIO","command":"info","message":"read header: Input/output error"}`,
+				err:  errors.New("exit status 5"),
+			},
+			{
+				name: "malformed parseCubestorInfo virtual_size",
+				out:  "virtual_size not-a-number\n",
+				err:  nil,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				store, _ := newFakeCubestorStore(t)
+				infoCalls := 0
+				store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+					if bare := cubestorTestArgs(args); len(bare) > 0 && bare[0] == "info" {
+						infoCalls++
+						return []byte(tc.out + "\n"), tc.err
+					}
+					return nil, nil
+				}
+				err := store.EnsureSharedImageVolume(context.Background(), "img-rfs-fastfail", func(context.Context, string) error {
+					t.Fatal("fetcher must not be called on non-retryable info error")
+					return nil
+				})
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if infoCalls != 1 {
+					t.Fatalf("expected single info call (fail-fast), got %d", infoCalls)
+				}
+			})
+		}
+	})
+
 	t.Run("hard import error fails fast without waiting", func(t *testing.T) {
 		store, _ := newFakeCubestorStore(t)
 		origRun := store.run
@@ -228,7 +280,7 @@ func TestEnsureSharedImageVolumeFailsFastOnHardErrorsAndCleansDownload(t *testin
 				infoCalls++
 			}
 			if len(bare) > 0 && bare[0] == "import" {
-				return []byte("no space left on device"), errors.New("exit status 1")
+				return cubestorTestJSONError("NO_SPACE", "import", "no space left on device"), errors.New("exit status 1")
 			}
 			return origRun(ctx, name, args...)
 		}
@@ -256,9 +308,9 @@ func TestEnsureSharedImageVolumeFailsFastOnHardErrorsAndCleansDownload(t *testin
 			if len(bare) > 0 && bare[0] == "info" {
 				infoCalls++
 				if infoCalls == 1 {
-					return []byte("read header /shared/img-rfs-vanish: Input/output error"), errors.New("exit status 1")
+					return cubestorTestJSONError("IO_ERROR", "info", "read header /shared/img-rfs-vanish: Input/output error"), errors.New("exit status 1")
 				}
-				return []byte("info: img-rfs-vanish not found"), errors.New("exit status 1")
+				return cubestorTestJSONError(cubestorErrVolumeNotFound, "info", "info: img-rfs-vanish not found"), errors.New("exit status 1")
 			}
 			if len(bare) > 0 && bare[0] == "import" {
 				imported = true

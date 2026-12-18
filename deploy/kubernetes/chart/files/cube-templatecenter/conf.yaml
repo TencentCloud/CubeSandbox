@@ -18,6 +18,7 @@ log:
   file_size: 100
   file_num: 10
   level: "info"
+  console: {{ include "cube.consoleLogsEnabled" . }}
 
 # Same database as CubeMaster, deliberately: TC uses it for schema migration and
 # for the reconciler's session lock only. Every business-state write goes through

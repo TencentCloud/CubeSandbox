@@ -296,7 +296,7 @@ func seedCubestorCleanupArtifact(t *testing.T, db *gorm.DB, artifactID, volName 
 	}).Error; err != nil {
 		t.Fatalf("seed artifact %s: %v", artifactID, err)
 	}
-	if err := upsertCubestorSharedImagePlacement(context.Background(), artifactID, "cubebox"); err != nil {
+	if err := upsertArtifactNodePlacementTx(db, artifactID, cubestorSharedPlacementNodeID, "", "cubebox"); err != nil {
 		t.Fatalf("seed sentinel placement %s: %v", artifactID, err)
 	}
 }

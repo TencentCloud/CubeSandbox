@@ -1152,21 +1152,23 @@ pub fn finish_request<W: Write>(
         return FinishStatus::Done(true);
     }
 
-    let dead = if !state.structured_replies
-        || (req.cmd != NBD_CMD_READ && req.cmd != NBD_CMD_BLOCK_STATUS)
-    {
-        let slice = if req.cmd == NBD_CMD_READ && errno == 0 {
-            &scratch[..req.count as usize]
+    let dead = {
+        let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+        if !state.structured_replies || (req.cmd != NBD_CMD_READ && req.cmd != NBD_CMD_BLOCK_STATUS)
+        {
+            let slice = if req.cmd == NBD_CMD_READ && errno == 0 {
+                &scratch[..req.count as usize]
+            } else {
+                &[]
+            };
+            send_simple_reply(state, writer, req, slice, errno)
+        } else if errno != 0 {
+            send_structured_error(state, writer, req, errno)
+        } else if req.cmd == NBD_CMD_READ {
+            send_structured_read(state, writer, req, &scratch[..req.count as usize])
         } else {
-            &[]
-        };
-        send_simple_reply(state, writer, req, slice, errno)
-    } else if errno != 0 {
-        send_structured_error(state, writer, req, errno)
-    } else if req.cmd == NBD_CMD_READ {
-        send_structured_read(state, writer, req, &scratch[..req.count as usize])
-    } else {
-        send_structured_block_status(state, writer, req, extents_buf)
+            send_structured_block_status(state, writer, req, extents_buf)
+        }
     };
     FinishStatus::Done(dead)
 }

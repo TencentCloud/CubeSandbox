@@ -515,6 +515,8 @@ EOF
       -e 's|^\(\s*listen \)127\.0\.0\.1:8082;|\1__CUBE_PROXY_ADMIN_LISTEN__:__CUBE_PROXY_ADMIN_PORT__;|' \
       -e 's|/usr/local/openresty/nginx/certs/cube\.app+3\.pem|/usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_CERT__|' \
       -e 's|/usr/local/openresty/nginx/certs/cube\.app+3-key\.pem|/usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_KEY__|' \
+      -e 's|^include /usr/local/openresty/nginx/conf/includes/log_main\.inc;|error_log /data/log/cube-proxy/error.log notice;|' \
+      -e 's|^\(\s*\)include /usr/local/openresty/nginx/conf/includes/log_http\.inc;|\1access_log /data/log/cube-proxy/access.log access;|' \
       "${src}"
   } > "${dst}"
 
@@ -523,6 +525,9 @@ EOF
       die "generated nginx.conf.template is missing placeholder ${token}; upstream CubeProxy/nginx.conf may have changed"
     fi
   done
+  if grep -q -E 'log_(main|http)\.inc' "${dst}"; then
+    die "generated nginx.conf.template still references runtime log includes; upstream CubeProxy/nginx.conf may have changed"
+  fi
 }
 
 # WebUI (npm) build state. The npm build only reads WEB_SOURCE_DIR and writes
@@ -949,6 +954,7 @@ for _mf in \
   alertmanager/install.sh \
   loki/install.sh \
   elasticsearch/install.sh \
+  tempo/install.sh \
   grafana/install.sh; do
   ensure_file "${PACKAGE_ROOT}/observability/${_mf}"
 done
@@ -959,6 +965,7 @@ for _asset in \
   grafana/dashboards/cubesandbox-sandbox.json \
   grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-network.json \
+  grafana/dashboards/cubesandbox-traces.json \
   grafana/dashboards/cubesandbox-logs.json \
   grafana/dashboards/cubesandbox-logs-elasticsearch.json \
   prometheus/alerts.yml; do
@@ -1007,6 +1014,7 @@ for _mf in \
   alertmanager/install.sh \
   loki/install.sh \
   elasticsearch/install.sh \
+  tempo/install.sh \
   grafana/install.sh; do
   ensure_file "${DIST_ROOT}/observability/${_mf}"
 done
@@ -1017,6 +1025,7 @@ for _asset in \
   grafana/dashboards/cubesandbox-sandbox.json \
   grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-network.json \
+  grafana/dashboards/cubesandbox-traces.json \
   grafana/dashboards/cubesandbox-logs.json \
   grafana/dashboards/cubesandbox-logs-elasticsearch.json \
   prometheus/alerts.yml; do

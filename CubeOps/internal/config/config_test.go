@@ -377,6 +377,33 @@ func TestLoad_StoreBackendEmptyIsS3(t *testing.T) {
 	}
 }
 
+func TestOverrideFromEnvLogConsole(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		initial bool
+		want    bool
+	}{
+		{name: "true from false", env: "true", initial: false, want: true},
+		{name: "one from false", env: "1", initial: false, want: true},
+		{name: "on from false", env: "on", initial: false, want: true},
+		{name: "false overrides true", env: "false", initial: true, want: false},
+		{name: "off overrides true", env: "off", initial: true, want: false},
+		{name: "invalid keeps true", env: "enabled", initial: true, want: true},
+		{name: "empty keeps true", env: "", initial: true, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("CUBE_OPS_LOG_CONSOLE", tt.env)
+			cfg := &Config{LogConsole: tt.initial}
+			overrideFromEnv(cfg)
+			if cfg.LogConsole != tt.want {
+				t.Fatalf("LogConsole = %v, want %v", cfg.LogConsole, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoad_StoreFSSharedFromEnv(t *testing.T) {
 	dir := t.TempDir()
 	yamlPath := filepath.Join(dir, "config.yaml")

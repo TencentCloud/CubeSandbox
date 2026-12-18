@@ -24,6 +24,10 @@ import (
 // failing on the (artifact_id, node_id) primary key. nodeID is required (it is
 // part of the primary key); calls with an empty nodeID are ignored.
 func upsertArtifactNodePlacement(ctx context.Context, artifactID, nodeID, nodeIP, instanceType string) error {
+	return upsertArtifactNodePlacementTx(store.db.WithContext(ctx), artifactID, nodeID, nodeIP, instanceType)
+}
+
+func upsertArtifactNodePlacementTx(tx *gorm.DB, artifactID, nodeID, nodeIP, instanceType string) error {
 	artifactID = strings.TrimSpace(artifactID)
 	nodeID = strings.TrimSpace(nodeID)
 	if artifactID == "" || nodeID == "" {
@@ -36,7 +40,7 @@ func upsertArtifactNodePlacement(ctx context.Context, artifactID, nodeID, nodeIP
 		InstanceType: strings.TrimSpace(instanceType),
 		CreatedAt:    time.Now().Unix(),
 	}
-	return store.db.WithContext(ctx).Table(constants.ArtifactNodePlacementTableName).
+	return tx.Table(constants.ArtifactNodePlacementTableName).
 		Clauses(clause.OnConflict{
 			Columns: []clause.Column{{Name: "artifact_id"}, {Name: "node_id"}},
 			// deferred_at resets: a re-distribution makes the row live again.
@@ -114,10 +118,6 @@ const (
 
 func isCubestorSharedPlacement(p *models.ArtifactNodePlacement) bool {
 	return p != nil && p.NodeID == cubestorSharedPlacementNodeID
-}
-
-func upsertCubestorSharedImagePlacement(ctx context.Context, artifactID, instanceType string) error {
-	return upsertArtifactNodePlacement(ctx, artifactID, cubestorSharedPlacementNodeID, "", instanceType)
 }
 
 func ensureDeferredCubestorPlacementTx(tx *gorm.DB, artifactID, instanceType string, now int64) error {

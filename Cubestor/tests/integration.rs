@@ -4463,6 +4463,203 @@ fn test_stats_reads_live_counters() {
 }
 
 #[test]
+fn test_stats_perf_worker_stage_breakdown_and_runtime_toggle() {
+    let env = TestEnv::new("stats-perf");
+    let local_s = env.local.to_str().unwrap();
+    let shared_s = env.shared.to_str().unwrap();
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "16384",
+        "--dir",
+        shared_s,
+        "--local-dir",
+        local_s,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Populate a page in shared and recreate a fresh local overlay so a read
+    // triggers both `shared` read and `copyup` (with shared-cache = all).
+    let raw = env.root.join("seed.raw");
+    let mut seed = vec![0u8; 16384];
+    seed[0..4096].fill(0xA5);
+    fs::write(&raw, &seed).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "import",
+        "--file",
+        raw.to_str().unwrap(),
+        "--name",
+        "cold",
+        "--local-dir",
+        local_s,
+        "--shared-dir",
+        shared_s,
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    fs::remove_file(env.local.join("cold")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local_s,
+        "--shared-dir",
+        shared_s,
+        "--name",
+        "cold",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let conf = env.root.join("cubestord.conf");
+    let ctl = env.root.join("cubestord.ctl");
+    fs::write(
+        &conf,
+        format!(
+            "[common]\nmetrics = true\nthreads = 2\ncontrol-socket = {}\n\n\
+             [frontend]\ntype = nbd\nlisten = {}\n\n\
+             [backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\nshared-cache = all\n",
+            ctl.display(),
+            env.listen(),
+            env.local.display(),
+            env.shared.display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(srv_bin())
+        .args(["--multi-instance", "--config", conf.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn cubestord");
+    for _ in 0..100 {
+        if ctl.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ctl.exists(), "control socket did not appear");
+    let ctl_s = ctl.to_str().unwrap();
+
+    // Perf is off by default; --perf still prints legend, workers, and OFF note.
+    let (rc, out, err) = run_cli(&["stats", "--unix", ctl_s, "--perf"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out.contains("Perf latency (us): p50/p90/p99"), "{out}");
+    assert!(out.contains("perf collection is OFF"), "{out}");
+    assert!(out.contains("nbd-w0"), "{out}");
+    assert!(out.contains("nbd-w1"), "{out}");
+    assert!(out.contains("ALL"), "{out}");
+
+    // Enable perf dynamically at runtime.
+    let (rc, out, err) = run_cli(&["stats", "--unix", ctl_s, "--perf-on"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out.contains("perf enabled"), "{out}");
+
+    // Run write + flush on `vol`, and cold shared read (triggers shared + copyup) on `cold`.
+    {
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", true);
+        assert_eq!(c.pwrite(0, &[0x5Au8; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        let data = c.pread(0, 4096).unwrap();
+        assert_eq!(data, vec![0x5Au8; 4096]);
+        c.disconnect();
+    }
+    {
+        let mut c = NbdTestClient::connect(&env.listen(), "cold", true);
+        let data = c.pread(0, 4096).unwrap();
+        assert_eq!(data, vec![0xA5u8; 4096]);
+        c.disconnect();
+    }
+
+    let (rc, out, err) = run_cli(&["stats", "--unix", ctl_s, "--perf"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(!out.contains("perf collection is OFF"), "{out}");
+    // Parse the ALL row: WORKER ops proto lock meta local shared copyup flush total
+    let all_line = out
+        .lines()
+        .find(|l| l.starts_with("ALL "))
+        .unwrap_or_else(|| panic!("missing ALL row:\n{out}"));
+    let cols: Vec<&str> = all_line.split_whitespace().collect();
+    assert_eq!(
+        cols.len(),
+        10,
+        "expected 10 cols in ALL row: {all_line}\n{out}"
+    );
+    let ops: u64 = cols[1].parse().expect("ops integer");
+    assert!(ops >= 4, "expected >=4 ops in ALL row: {all_line}\n{out}");
+    for (idx, name) in [
+        (2, "proto"),
+        (3, "lock"),
+        (4, "meta"),
+        (5, "local"),
+        (6, "shared"),
+        (7, "copyup"),
+        (8, "flush"),
+        (9, "total"),
+    ] {
+        assert!(
+            cols[idx].contains('/'),
+            "expected p50/p90/p99 for stage {name}, got '{}' in:\n{out}",
+            cols[idx]
+        );
+    }
+
+    // Op filter works (`--op flush` should have flush and total, not copyup).
+    let (rc, out_flush, err) = run_cli(&["stats", "--unix", ctl_s, "--perf", "--op", "flush"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        out_flush.contains("perf  op=flush  cumulative"),
+        "{out_flush}"
+    );
+    let flush_all = out_flush
+        .lines()
+        .find(|l| l.starts_with("ALL "))
+        .unwrap_or_else(|| panic!("missing ALL row:\n{out_flush}"));
+    let fcols: Vec<&str> = flush_all.split_whitespace().collect();
+    assert_eq!(fcols[7], "-", "flush should not hit copyup:\n{out_flush}");
+    assert!(fcols[8].contains('/'), "flush stage missing:\n{out_flush}");
+
+    // Interval mode produces cumulative then interval iops table.
+    let (rc, out_int, err) = run_cli(&[
+        "stats",
+        "--unix",
+        ctl_s,
+        "--perf",
+        "--interval",
+        "0.05",
+        "--count",
+        "2",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out_int.contains("cumulative"), "{out_int}");
+    assert!(out_int.contains("interval "), "{out_int}");
+    assert!(out_int.contains("iops"), "{out_int}");
+
+    // Reset + disable at runtime.
+    let (rc, _, err) = run_cli(&["stats", "--unix", ctl_s, "--perf-reset"]);
+    assert_eq!(rc, 0, "{err}");
+    let (rc, out_after_reset, err) = run_cli(&["stats", "--unix", ctl_s, "--perf"]);
+    assert_eq!(rc, 0, "{err}");
+    let reset_all = out_after_reset
+        .lines()
+        .find(|l| l.starts_with("ALL "))
+        .unwrap();
+    assert_eq!(
+        reset_all.split_whitespace().nth(1),
+        Some("0"),
+        "{out_after_reset}"
+    );
+    let (rc, _, err) = run_cli(&["stats", "--unix", ctl_s, "--perf-off"]);
+    assert_eq!(rc, 0, "{err}");
+    let (rc, out_off, err) = run_cli(&["stats", "--unix", ctl_s, "--perf"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out_off.contains("perf collection is OFF"), "{out_off}");
+
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let _ = child.wait();
+}
+
+#[test]
 fn test_mark_shared_turns_local_blocks_into_clean_cache_copies() {
     let env = TestEnv::new("mark-shared");
     let local = env.local.to_str().unwrap();

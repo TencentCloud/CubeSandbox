@@ -20,7 +20,9 @@
 
 `cubestorcli stats` 连上之后，按前端、后端和 NBD 输出对齐的表。一次运行打累计值。`--interval` 先打累计，再按间隔打速率。`--export` 只留一个卷。`--source` 取 `all`（默认）/ `frontend` / `backend` / `nbd`。
 
-当前这条通道只有统计，没有列出卷的控制命令。列卷用 `cubestorcli list volume`，它扫描目录，不连接守护进程 — 守护进程没启动时也能看到目录里有哪些卷。
+加上 `--perf` 可查看**按工作线程 × IO 阶段**的延迟拆解表（每列紧凑展示 `p50/p90/p99`，单位 `us`，输出顶部附各阶段图例，最末行为跨线程精确聚合的 `ALL` 行）。每个工作线程在本地用无锁单写者对数-线性直方图统计自身请求，默认关闭（`[common] perf = false`），可通过启动参数 `--perf` 或控制通道在线启停（`cubestorcli stats --perf-on` / `--perf-off` / `--perf-reset`），并支持 `--op all|read|write|flush|other`、`--interval` 区间分位数和 `--all-stages`。
+
+当前这条通道只暴露统计与 perf 开关，没有列出卷的控制命令。列卷用 `cubestorcli list volume`，它扫描目录，不连接守护进程 — 守护进程没启动时也能看到目录里有哪些卷。
 
 ## 实例与设备绑定记录
 

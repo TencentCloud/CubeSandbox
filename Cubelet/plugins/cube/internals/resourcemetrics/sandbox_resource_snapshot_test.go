@@ -130,3 +130,44 @@ func TestSandboxResourceCacheRejectsInvalidConfiguredExportScopes(t *testing.T) 
 	_, err = NewSandboxResourceCache(nil, nil, ResourceScope(""))
 	require.Error(t, err)
 }
+
+func TestSandboxResourceCacheListLatest(t *testing.T) {
+	now := time.Unix(120, 0)
+	guest := &GuestWorkloadSampler{latest: make(map[string]GuestWorkloadLatest)}
+	for _, id := range []string{"shared", "guest"} {
+		ref := WorkloadRef{SandboxID: id, ContainerID: id}
+		guest.latest[guestWorkloadKey(ref)] = GuestWorkloadLatest{Workload: ref}
+	}
+	host := &HostSandboxSampler{latest: map[string]HostSandboxLatest{
+		"host":   {SandboxID: "host"},
+		"shared": {SandboxID: "shared"},
+	}}
+	cache, err := NewSandboxResourceCache(guest, host)
+	require.NoError(t, err)
+
+	// The union is sorted, and a sandbox reported by both samplers appears once.
+	got, err := cache.ListLatest(ResourceScopeAll, now)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	for i, id := range []string{"guest", "host", "shared"} {
+		want, ok, err := cache.Latest(id, ResourceScopeAll, now)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, want, got[i])
+	}
+}
+
+func BenchmarkSandboxResourceCacheListLatest(b *testing.B) {
+	for _, scope := range []ResourceScope{ResourceScopeHostSandbox, ResourceScopeAll} {
+		b.Run(string(scope), func(b *testing.B) {
+			cache := makeSyntheticResourceCache(b, 1000, scope)
+			now := time.Unix(120, 0)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := cache.ListLatest(scope, now); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

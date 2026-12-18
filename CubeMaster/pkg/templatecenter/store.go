@@ -821,6 +821,19 @@ func markArtifactCubestorSharedImage(ctx context.Context, artifact *models.Rootf
 	if artifact == nil || store.db == nil {
 		return nil
 	}
+	return markArtifactCubestorSharedImageTx(ctx, store.db, artifact, instanceType)
+}
+
+// markArtifactCubestorSharedImageTx runs markArtifactCubestorSharedImage using
+// the provided DB handle or transaction so callers can commit the marker and
+// cubestor:shared sentinel atomically with the referencing row.
+func markArtifactCubestorSharedImageTx(ctx context.Context, tx *gorm.DB, artifact *models.RootfsArtifact, instanceType string) error {
+	if artifact == nil {
+		return nil
+	}
+	if tx == nil {
+		return errors.New("db transaction is nil")
+	}
 	volName := cubestorSharedImageVolumeName(artifact.ArtifactID)
 	if volName == "" {
 		return nil
@@ -848,14 +861,14 @@ func markArtifactCubestorSharedImage(ctx context.Context, artifact *models.Rootf
 		if err != nil {
 			return fmt.Errorf("marshal generated_request_json for artifact %s: %w", artifact.ArtifactID, err)
 		}
-		if err := updateRootfsArtifact(ctx, artifact.ArtifactID, map[string]any{
-			"generated_request_json": string(raw),
-		}); err != nil {
+		if err := tx.WithContext(ctx).Table(constants.RootfsArtifactTableName).
+			Where("artifact_id = ?", artifact.ArtifactID).
+			Update("generated_request_json", string(raw)).Error; err != nil {
 			return fmt.Errorf("mark cubestor shared image on artifact %s: %w", artifact.ArtifactID, err)
 		}
 		artifact.GeneratedRequestJSON = string(raw)
 	}
-	if err := upsertCubestorSharedImagePlacement(ctx, artifact.ArtifactID, instType); err != nil {
+	if err := upsertArtifactNodePlacementTx(tx.WithContext(ctx), artifact.ArtifactID, cubestorSharedPlacementNodeID, "", instType); err != nil {
 		return fmt.Errorf("record cubestor shared placement for artifact %s: %w", artifact.ArtifactID, err)
 	}
 	return nil

@@ -336,6 +336,46 @@ describe("Sandbox.clone", () => {
     expect(snapshotDeleted).toBe(true);
     sb.close();
   });
+
+  it("rejects a non-positive-integer n before creating a snapshot", async () => {
+    const sb = await createSandbox();
+    setHandler((req) => {
+      if (req.method === "POST" && req.pathname.endsWith("/snapshots")) {
+        return { status: 200, json: { snapshotID: "snap-clone" } };
+      }
+      if (req.method === "POST" && req.pathname === "/sandboxes") {
+        return { status: 201, json: { ...SANDBOX_DATA, sandboxID: "sb-clone-x" } };
+      }
+      return { status: 204 };
+    });
+    for (const n of [0, -1, 2.5, NaN, Infinity]) {
+      await expect(sb.clone(n)).rejects.toThrow(RangeError);
+      await expect(sb.clone(n)).rejects.toThrow(/n must be a positive integer/);
+    }
+    expect(requests).toHaveLength(0);
+    sb.close();
+  });
+
+  it("rejects a non-positive-integer concurrency before creating a snapshot", async () => {
+    const sb = await createSandbox();
+    setHandler((req) => {
+      if (req.method === "POST" && req.pathname.endsWith("/snapshots")) {
+        return { status: 200, json: { snapshotID: "snap-clone" } };
+      }
+      if (req.method === "POST" && req.pathname === "/sandboxes") {
+        return { status: 201, json: { ...SANDBOX_DATA, sandboxID: "sb-clone-x" } };
+      }
+      return { status: 204 };
+    });
+    for (const concurrency of [0, -1, 1.5, NaN, Infinity]) {
+      await expect(sb.clone(2, { concurrency })).rejects.toThrow(RangeError);
+      await expect(sb.clone(2, { concurrency })).rejects.toThrow(
+        /concurrency must be a positive integer/,
+      );
+    }
+    expect(requests).toHaveLength(0);
+    sb.close();
+  });
 });
 
 describe("Sandbox.fork", () => {

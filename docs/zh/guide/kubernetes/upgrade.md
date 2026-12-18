@@ -15,6 +15,7 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 - 若本次跨版本升级涉及数据库表结构变更（尤其是从 `v0.8.0` 及更早版本升级且使用 PostgreSQL），请先阅读文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 建议每次升级只修改 `runtime-values.yaml` 中需要变更的镜像 `tag`，各镜像对应哪条工作负载见[工作负载分工与重建边界](#工作负载分工与重建边界)。
 - 本版本默认开启 Cubestor。原本关闭的集群若要保持关闭，升级时设置 `cubeCubestor.enabled: false`。
+- 本版本默认将控制面业务日志输出到容器标准输出（`stdout`/`stderr`）。若需保持原有文件日志行为，升级时设置 `controlPlane.logs.console.enabled=false`，详见文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 :::
 
 **从使用旧生命周期服务的版本升级时，不能直接滚动更新。** 先暂停生命周期写入和入口唤醒，排空旧服务已受理的操作，并暂停可能重建旧服务的自动化。再以前台级联方式删除旧 Deployment，等其 ReplicaSet 和 Pod 全部消失。仅将 Deployment 缩容到零不够。
@@ -347,6 +348,13 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
 ::: warning 数据库表结构迁移
 - MySQL 和 PostgreSQL 均应先完成所需数据库迁移，再将流量切到依赖新表结构的组件版本。CubeMaster、CubeOps 和 CubeTemplateCenter 默认在启动时自动执行迁移；设置 `CUBE_AUTO_MIGRATION=false` 时，请在启动新版组件前带外执行迁移。
 - **PostgreSQL 从 `v0.8.0` 及更早版本升级**：若迁移向现有表添加列（`ADD COLUMN`），旧版连接上的缓存查询可能返回 `SQLSTATE 0A000`（[Issue #2380](https://github.com/TencentCloud/CubeSandbox/issues/2380)）。请先将读取受影响表的旧实例全部摘流并停止（注意 CubeOps 默认 `RollingUpdate` 且 `maxSurge: 1`，若 CubeMaster 配置了多副本 `RollingUpdate` 同样需确认所有旧副本已停止），再启动新版组件或执行带外迁移，待迁移成功且新连接建立后再恢复流量。
+:::
+
+::: info 控制面控制台日志（默认开启）
+- **控制面滚动与混合版本**：从旧版 Chart 首次升级会滚动全部 5 个控制面 Deployment。若分步做混合版本升级，请在所有控制面镜像更新完成前保持 `controlPlane.logs.console.enabled=false`。
+- **本地留存与集中采集**：容器日志由 kubelet 按 CRI 规则轮转，Pod 重建后本地副本即消失。如需持久化留存，请开启集中组件日志采集（详见[可观测性部署](../observability.md)）。
+- **外部 CubeProxy 日志采集**：控制台模式下，CubeProxy 改为输出到 `stdout`/`stderr` 而不再写入 `cubeProxy.logs.hostPath`。若集群有外部日志 Agent 采集该宿主机目录，请切换为容器日志采集并手动清理旧宿主机文件，或设置 `controlPlane.logs.console.enabled=false` 保持原文件采集方式。
+- **权限确认**：CubeProxy 访问日志（含请求路径与查询参数）可通过 `kubectl logs` 查看，共享集群请确认命名空间的 Pod 日志查看权限。
 :::
 
 ::: info 历史架构迁移顺序（cube-master → cube-ops）

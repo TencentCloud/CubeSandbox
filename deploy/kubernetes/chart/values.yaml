@@ -241,6 +241,11 @@ externalControlPlane:
 controlPlane:
   enabled: true
   namespaceScoped: true
+  # Emit control-plane business logs to stdout/stderr for `kubectl logs` and
+  # CRI log collection; set to false to restore local file logging.
+  logs:
+    console:
+      enabled: true
   # Native Deployment rolling strategy for stateless control-plane workloads
   # (api, webui, proxy, cubemastercli, cube-ops). Do not
   # apply maxSurge > 0 to cube-master when it mounts a ReadWriteOnce PVC.
@@ -1127,7 +1132,9 @@ cubeProxy:
     listen: "0.0.0.0:18082"
   # Sandbox data-plane tracing via OTLP/HTTP JSON (opt-in).
   tracing:
-    # Set a plain HTTP OTLP/JSON URL to enable. Leave empty to disable.
+    # Explicit plain HTTP OTLP/JSON URL overrides observability.traces.enabled.
+    # When empty, follows observability.enabled + observability.traces.enabled
+    # (auto-wired to component-otelcol :4318/v1/traces); otherwise disabled.
     # Example: http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces.
     endpoint: ""
     serviceName: cube-proxy
@@ -1502,6 +1509,9 @@ bootstrap:
       # image: rpm/deb is baked into cube-pvm-host-bootstrap image under /artifacts.
       # production delivery should use image and normal registry pulls.
       source: image
+      # Install kernel-devel/kernel-headers. Off by default; enable only for
+      # out-of-tree host modules. When false, the dev fields below are ignored.
+      installDevPackages: false
       # rpmPath / rpmUrl point at the kernel-core RPM. Companion fields point
       # at the matching meta, modules, devel, and headers RPMs. In download
       # mode an empty companion URL is derived from rpmUrl, which must name a
@@ -1729,9 +1739,8 @@ observability:
     # Opt-in log collection (disabled by default; no Loki/ES deployed when false).
     enabled: false
     # Optional component logs: CRI logs of the allowlisted CubeSandbox containers
-    # plus the Cubelet and CubeProxy log files already on the node
-    # (hostPaths.dataLog/Cubelet, cubeProxy.logs.hostPath). Control-plane
-    # containers run in component-otelcol (placement.controlPlane); cubelet logs
+    # plus node-side component log files (hostPaths.dataLog/*). Control-plane
+    # containers run in component-otelcol (placement.controlPlane); node logs
     # run in node-otelcol on compute nodes.
     components:
       enabled: false
@@ -1783,13 +1792,37 @@ observability:
     # Optional list of additional Prometheus rule groups appended to the bundled
     # Prometheus config and PrometheusRule CRD.
     extraRules: []
+  traces:
+    # Export sandbox-lifecycle spans from CubeAPI, CubeMaster, CubeTemplateCenter,
+    # Cubelet, CubeShim, and CubeProxy (OTLP/HTTP :4318) through the Collectors.
+    # Toggling it rolls those Pods. Explicit OTEL_EXPORTER_OTLP_* or
+    # cubeProxy.tracing.endpoint values keep exporting directly.
+    enabled: false
+    guest:
+      # Also pull cube-agent spans from sandboxes started afterwards.
+      enabled: false
+    # Optional root head-sampling ratio in [0, 1] (for example "0.1" for 10%).
+    # Empty keeps the SDK default (parentbased_always_on). When set, injects
+    # OTEL_TRACES_SAMPLER=parentbased_traceidratio and OTEL_TRACES_SAMPLER_ARG
+    # unless a component already sets OTEL_TRACES_SAMPLER*.
+    sampleRatio: ""
+    # External OTLP/gRPC receiver (e.g. http://10.0.0.10:4317). When empty and
+    # observability.backend.enabled=true, defaults to the in-cluster Tempo.
+    otlpEndpoint: ""
+    # Optional existing Secret for authenticated external OTLP/gRPC trace
+    # receivers. Store the complete Authorization header value (for example
+    # "Bearer ...") and, when required, X-Scope-OrgID under the configured keys.
+    auth:
+      existingSecret: ""
+      authorizationKey: traces-authorization
+      tenantIdKey: ""
   backend:
     # Deploy in-cluster Prometheus (:9092) + selected log backend + Grafana (:3001)
     # on control-plane nodes when observability.enabled=true. Set to false when
     # pushing to existing external backends.
     enabled: true
     prometheus:
-      image: "prom/prometheus:v3.2.1"
+      image: "prom/prometheus:v3.13.4"
       pullPolicy: IfNotPresent
       port: 9092
       retention: "15d"
@@ -1813,6 +1846,28 @@ observability:
       pullPolicy: IfNotPresent
       port: 3100
       retention: "15d"
+      persistence:
+        enabled: true
+        existingClaim: ""
+        storageClassName: ""
+        size: 20Gi
+        accessModes:
+          - ReadWriteOnce
+    # Deployed only when observability.traces.enabled=true and
+    # observability.traces.otlpEndpoint is empty.
+    tempo:
+      image: "grafana/tempo:2.10.10"
+      pullPolicy: IfNotPresent
+      port: 3200
+      # Go duration accepted by Tempo block_retention (e.g. "360h", not "15d").
+      retention: "360h"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: 1000m
+          memory: 1Gi
       persistence:
         enabled: true
         existingClaim: ""

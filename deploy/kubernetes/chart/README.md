@@ -64,11 +64,12 @@ also scrapes node-local CubeEgress (`127.0.0.1:9091`, when
 enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=true` and
 `observability.logs.components.enabled=true` adds component logs:
 `component-otelcol` tails allowlisted control-plane containers under
-`/var/log/pods` and the CubeProxy log files, and `node-otelcol` tails the
+`/var/log/pods`, and `node-otelcol` tails the
 Cubelet container and node-side component log files (`cubelet`, `cube-egress`,
 `cubestord`, `CubeShim`, `CubeVmm`, `cubecow`, `rcow`, `template`), all mounted
-read-only. CubeMaster, CubeTemplateCenter, CubeAPI, and CubeOps write business
-logs to Pod-local files, so Helm collects only their container stdout. Collector
+read-only. Control-plane components emit business logs to `stdout`/`stderr` by
+default (`controlPlane.logs.console.enabled=true`; set to `false` to restore
+local file logging). Collector
 and backend Pods carry readiness/liveness probes. The chart also generates a random Grafana admin password in a
 release-scoped Secret unless `observability.backend.grafana.existingSecret` is
 set. See `observability` in [values.yaml](values.yaml) for endpoints,
@@ -226,6 +227,8 @@ What actually decides the guest kernel on a node:
 To **turn off PVM on one node**: remove the `allow-pvm-bootstrap` label. Bootstrap then writes `effective-pvm=0` and the guest kernel switches to bm. Setting `pvmGuestKernel.enabled=false` alone does **not** override a node that already runs PVM.
 
 `bootstrap.pvmHostKernel.enabled` (default `true`) installs/configures the **host** PVM kernel on labeled nodes (`cube-node-pvm`) and may reboot. Boot args default to `nopti pti=off` (`kvm_pvm` does not support host KPTI). `cube-node-init` fail-fast checks match one-click (memory, glibc, cgroup v2 cpu, cubecow, KVM, XFS, PVM consistency): it fails if `kvm_pvm` is loaded but PVM is off for that node, or if PVM is on but the host has not booted a PVM kernel.
+
+Host kernel dev packages (`kernel-devel`, `kernel-headers`) are not installed by default. CubeSandbox does not need them; set `bootstrap.pvmHostKernel.package.installDevPackages=true` only when building out-of-tree host modules.
 
 ## Build and push images
 
@@ -815,10 +818,12 @@ The script collects Pods, DaemonSets, Deployments, StatefulSets, Services, Endpo
 
 ## Tracing (optional)
 
-Off by default; the chart never installs a receiver. To export sandbox-lifecycle
-spans, add `OTEL_EXPORTER_OTLP_ENDPOINT` to the trace-emitting components'
-existing per-component `env` arrays. Full instructions — values paths, per-service
-names, the CubeShim env inheritance, and how to disable — are in
+Off by default. Set `observability.enabled=true` and
+`observability.traces.enabled=true` to export sandbox-lifecycle spans through the
+Collectors to an in-cluster Tempo (or `observability.traces.otlpEndpoint`), with a
+`cubesandbox-traces` Grafana dashboard. Existing per-component
+`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or
+`cubeProxy.tracing.endpoint` values keep exporting directly. See
 [Helm Install · Tracing configuration](https://cubesandbox.com/guide/kubernetes/install#_8-4-tracing-configuration).
 
 Chinese: [Helm 安装 · 链路追踪配置](https://cubesandbox.com/zh/guide/kubernetes/install#_8-4-链路追踪配置).

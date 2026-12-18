@@ -32,6 +32,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::observe;
+use crate::perf;
 
 /// Stats listener. A filesystem path is a Unix socket. `ADDR:PORT` and
 /// `tcp:ADDR:PORT` are TCP, and the address must be loopback.
@@ -370,20 +371,40 @@ fn serve<S: Read + Write + AsRawFd>(mut stream: S) {
     }
     let line = String::from_utf8_lossy(&buf[..n]);
     let line = line.trim();
-    let reply = match line.strip_prefix("STATS") {
-        Some(rest) => {
-            let export = rest.trim();
-            let export = if export.is_empty() {
-                None
-            } else {
-                Some(export)
-            };
-            match observe::control_snapshot(export) {
-                Ok(body) => body,
-                Err(err) => format!("error {err}\n"),
-            }
+    let reply = if let Some(rest) = line.strip_prefix("STATS") {
+        let export = rest.trim();
+        let export = if export.is_empty() {
+            None
+        } else {
+            Some(export)
+        };
+        match observe::control_snapshot(export) {
+            Ok(body) => body,
+            Err(err) => format!("error {err}\n"),
         }
-        None => "error unknown command\n".to_string(),
+    } else if line == "PERF" || line.starts_with("PERF ") {
+        let arg = line.strip_prefix("PERF").unwrap_or("").trim();
+        match arg {
+            "" | "all" => perf::control_snapshot(None),
+            "ON" | "on" => {
+                perf::set_enabled(true);
+                "ok\nenabled 1\nend\n".to_string()
+            }
+            "OFF" | "off" => {
+                perf::set_enabled(false);
+                "ok\nenabled 0\nend\n".to_string()
+            }
+            "RESET" | "reset" => {
+                perf::reset_all();
+                "ok\nreset 1\nend\n".to_string()
+            }
+            other => match perf::OpKind::parse(other) {
+                Some(op) => perf::control_snapshot(Some(op)),
+                None => format!("error invalid perf argument '{other}'\n"),
+            },
+        }
+    } else {
+        "error unknown command\n".to_string()
     };
     let _ = stream.write_all(reply.as_bytes());
 }
@@ -434,6 +455,35 @@ mod tests {
         let mut buf = String::new();
         stream.read_to_string(&mut buf).unwrap();
         assert!(buf.starts_with("ok\n"), "{buf}");
+        drop(server);
+    }
+
+    #[test]
+    fn perf_control_toggles_and_snapshots() {
+        let _guard = crate::perf::test_lock();
+        let prev = crate::perf::enabled();
+        let server = ControlServer::start(parse_endpoint("127.0.0.1:0").unwrap()).unwrap();
+        let ListenAddr::Tcp(addr) = *server.bound() else {
+            panic!("bound address is not tcp");
+        };
+        let send = |cmd: &str| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(cmd.as_bytes()).unwrap();
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            body
+        };
+
+        assert!(send("PERF ON\n").contains("enabled 1\n"));
+        assert!(crate::perf::enabled());
+        let snap = send("PERF\n");
+        assert!(snap.starts_with("ok\nenabled 1\n"), "{snap}");
+        assert!(send("PERF RESET\n").contains("reset 1\n"));
+        assert!(send("PERF OFF\n").contains("enabled 0\n"));
+        assert!(!crate::perf::enabled());
+        assert!(send("PERF bogus\n").starts_with("error "));
+
+        crate::perf::set_enabled(prev);
         drop(server);
     }
 

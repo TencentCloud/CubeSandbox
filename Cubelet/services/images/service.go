@@ -381,8 +381,7 @@ func (s *service) destroyExt4Artifact(ctx context.Context, req *images.DestroyIm
 			if errors.Is(cubestorErr, storage.ErrCubestorNotConfigured) {
 				rsp.Ret.RetMsg = constants.DestroyImageCubestorNotConfiguredMsg
 			} else if cubestorErr != nil {
-				msg := strings.ToLower(cubestorErr.Error())
-				if strings.Contains(msg, "in use") || strings.Contains(msg, "is mapped") || strings.Contains(msg, "busy") {
+				if errors.Is(cubestorErr, storage.ErrCubestorBusy) {
 					rsp.Ret.RetCode = errorcode.ErrorCode_Conflict
 				} else {
 					rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
