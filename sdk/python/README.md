@@ -264,6 +264,11 @@ with Sandbox.create() as sb:
             print(event.name, event.type)  # e.g. "a.txt" "EVENT_TYPE_CREATE"
 ```
 
+If a watch message is truncated or malformed, iteration raises `OSError`.
+Transport errors such as `httpx.ReadError` propagate to the caller. Use the
+context manager shown above (or call `close()`) to release the response when
+you stop iterating early.
+
 ### Host-directory mount
 
 ```python
