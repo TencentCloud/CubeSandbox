@@ -104,6 +104,17 @@ webhooks:
         - sandbox.lifecycle.checkpointed
         - sandbox.lifecycle.updated
         - sandbox.lifecycle.killed
+        # Extension events covered by test_webhook_resources.py:
+        - template.lifecycle.build.started
+        - template.lifecycle.build.completed
+        - template.lifecycle.build.failed
+        - template.lifecycle.deleted
+        - template.lifecycle.migrated
+        - template.lifecycle.snapshot.created
+        - template.lifecycle.snapshot.deleted
+        - template.lifecycle.snapshot.rollback.completed
+        - volume.lifecycle.created
+        - volume.lifecycle.deleted
 ```
 
 Restart the dedicated Master under your deployment procedure. In one shell:
@@ -129,9 +140,17 @@ In another shell:
 ```bash
 cd "$REPO/tests/e2e/sdk_compat"
 SDK_E2E_TRACE=true SDK_E2E_REPORT_DIR=/absolute/fresh/evidence/sdk \
-  python3 -m pytest --run-e2e --confcutdir=. cases/lifecycle/test_webhook.py -vv \
+  python3 -m pytest --run-e2e --confcutdir=. \
+  cases/lifecycle/test_webhook.py cases/lifecycle/test_webhook_resources.py -vv \
   --junitxml=/absolute/fresh/evidence/junit.xml
 ```
+
+`test_webhook_resources.py` exercises the ten extension events through real SDK
+and Volume API operations: snapshot create/rollback/delete, template
+build/delete, redo/migrated and volume create/delete. It needs the extension
+events listed in the subscription above and a `WEBHOOK_TEST_TEMPLATE_IMAGE`
+(default `cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest`)
+whose `49999/health` probe is reachable.
 
 This uses actual SDK operations, including checkpoint, pause/resume and kill.
 Async acceptance is separate from handler success. Metadata is checked only on
