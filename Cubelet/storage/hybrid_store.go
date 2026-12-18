@@ -5,7 +5,9 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -36,6 +38,19 @@ const (
 	// the object-storage bandwidth -- minutes, not seconds. Sharing the 30s
 	// default would abort healthy publishes and leave remote_status stuck.
 	defaultCubestorSyncTimeout = 5 * time.Minute
+
+	cubestorCLIErrorVersion = 1
+
+	cubestorErrVolumeNotFound      = "VOLUME_NOT_FOUND"
+	cubestorErrVolumeAlreadyExists = "VOLUME_ALREADY_EXISTS"
+	cubestorErrVolumeBusy          = "VOLUME_BUSY"
+	cubestorErrVolumeMapped        = "VOLUME_MAPPED"
+	cubestorErrVolumeAlreadySynced = "VOLUME_ALREADY_SYNCED"
+	cubestorErrVolumeCorrupt       = "VOLUME_CORRUPT"
+	cubestorErrDeviceNotAttached   = "DEVICE_NOT_ATTACHED"
+	cubestorErrBusy                = "BUSY"
+	cubestorErrUnsupported         = "UNSUPPORTED"
+	cubestorErrIOError             = "IO_ERROR"
 )
 
 var (
@@ -47,11 +62,86 @@ var (
 	// working, and cubestor requests fail with this sentinel until the mount
 	// lands and Cubelet is restarted.
 	ErrCubestorNotReady = errors.New("cubestor storage is not ready; run cubestor/init.sh then mount.sh and restart Cubelet")
+	// ErrCubestorBusy indicates a cubestor volume or device is currently busy
+	// or mapped to a block device (VOLUME_BUSY, VOLUME_MAPPED, or BUSY).
+	ErrCubestorBusy = errors.New("cubestor volume is busy")
 	// errCubestorPublishBusy means the object cannot be merged into the shared
 	// image right now because an export still holds its overlay lock. It is not
 	// a failure: the publisher retries while remote_status stays in progress.
 	errCubestorPublishBusy = errors.New("cubestor object is busy")
+	// errCubestorInfoIncomplete marks `info` output whose header fields are not
+	// yet populated (missing or zero virtual_size) during concurrent import.
+	errCubestorInfoIncomplete = errors.New("incomplete cubestor info")
 )
+
+// cubestorCLIError represents the structured JSON error object written to
+// stderr by `cubestorcli --error-format=json`.
+type cubestorCLIError struct {
+	Version int    `json:"version"`
+	Code    string `json:"code"`
+	Command string `json:"command,omitempty"`
+	Message string `json:"message"`
+
+	args  []string
+	cause error
+}
+
+func (e *cubestorCLIError) Error() string {
+	message := strings.TrimSpace(e.Message)
+	if message == "" {
+		return fmt.Sprintf("cubestorcli %s: [%s] %v", strings.Join(e.args, " "), e.Code, e.cause)
+	}
+	return fmt.Sprintf("cubestorcli %s: [%s] %s: %v", strings.Join(e.args, " "), e.Code, message, e.cause)
+}
+
+func (e *cubestorCLIError) Unwrap() error {
+	return e.cause
+}
+
+func (e *cubestorCLIError) Is(target error) bool {
+	if target == ErrCubestorBusy {
+		return e.Code == cubestorErrVolumeBusy ||
+			e.Code == cubestorErrVolumeMapped ||
+			e.Code == cubestorErrBusy
+	}
+	return false
+}
+
+func parseCubestorCLIError(raw []byte, expectedCommand string) (*cubestorCLIError, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.ContainsRune(trimmed, '\n') {
+		return nil, false
+	}
+	var parsed cubestorCLIError
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return nil, false
+	}
+	if parsed.Version != cubestorCLIErrorVersion || parsed.Code == "" {
+		return nil, false
+	}
+	if parsed.Command != "" && expectedCommand != "" && parsed.Command != expectedCommand {
+		return nil, false
+	}
+	return &parsed, true
+}
+
+func isCubestorProcessSignaled(err error) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() < 0
+}
+
+func isCubestorErrorCode(err error, codes ...string) bool {
+	var cliErr *cubestorCLIError
+	if !errors.As(err, &cliErr) {
+		return false
+	}
+	for _, code := range codes {
+		if cliErr.Code == code {
+			return true
+		}
+	}
+	return false
+}
 
 type cubestorCommandRunner func(context.Context, string, ...string) ([]byte, error)
 
@@ -272,7 +362,14 @@ func newCubestorStore(cfg *Config) (*HybridStore, error) {
 }
 
 func runCubestorCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, name, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return stderr.Bytes(), err
+	}
+	return stdout.Bytes(), nil
 }
 
 func (s *HybridStore) Name() string {
@@ -306,15 +403,27 @@ func (s *HybridStore) command(ctx context.Context, args ...string) ([]byte, erro
 	// daemon log free of "cloned x -> y" style lines that nobody reads and that
 	// used to be parsed here by accident. Commands whose stdout IS the result
 	// (info/list/devices/attach/check/diff) are unaffected by the flag.
-	full := append([]string{"--quiet"}, args...)
+	// --error-format=json emits a stable single-line JSON error on stderr.
+	full := append([]string{"--quiet", "--error-format=json"}, args...)
 	if s.configPath != "" {
 		full = append([]string{"-c", s.configPath}, full...)
 	}
 	out, err := s.run(runCtx, s.cubestorCLIPath, full...)
 	if err != nil {
+		if runCtx.Err() == nil && !isCubestorProcessSignaled(err) {
+			var cmdName string
+			if len(args) > 0 {
+				cmdName = args[0]
+			}
+			if cliErr, ok := parseCubestorCLIError(out, cmdName); ok {
+				cliErr.args = full
+				cliErr.cause = err
+				return out, cliErr
+			}
+		}
 		message := strings.TrimSpace(string(out))
 		if message == "" {
-			message = err.Error()
+			return out, fmt.Errorf("cubestorcli %s: %w", strings.Join(full, " "), err)
 		}
 		return out, fmt.Errorf("cubestorcli %s: %s: %w", strings.Join(full, " "), message, err)
 	}
@@ -422,7 +531,7 @@ func (s *HybridStore) createWithType(ctx context.Context, name string, sizeBytes
 		createArgs = append(createArgs, "--verify")
 	}
 	if _, err := s.command(ctx, createArgs...); err != nil {
-		if strings.Contains(err.Error(), "already exists") {
+		if isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists) {
 			return nil, fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, name, kind)
 		}
 		return nil, err
@@ -530,7 +639,7 @@ func (s *HybridStore) cloneWithOptions(ctx context.Context, source, destination,
 	}
 	cloneArgs = append(cloneArgs, "--type", volumeType, source, destination)
 	if _, err := s.command(ctx, cloneArgs...); err != nil {
-		if strings.Contains(err.Error(), "already exists") {
+		if isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists) {
 			return nil, fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, destination, kind)
 		}
 		if source != destination {
@@ -638,16 +747,11 @@ func (s *HybridStore) CreateTemplateBuildRootfs(ctx context.Context, templateID 
 }
 
 // isCubestorAlreadyPublished reports whether a sync failed only because the volume
-// was already synced/published. cubestorcli refuses to republish an already
-// synced local image (`is already synced`, or `already full` on older builds),
-// which is the desired state -- a background publish retry must treat it as
-// success rather than as a broken package.
+// was already synced/published (VOLUME_ALREADY_SYNCED), which is the desired
+// state -- a background publish retry must treat it as success rather than as a
+// broken package.
 func isCubestorAlreadyPublished(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "already synced") || strings.Contains(msg, "already full")
+	return isCubestorErrorCode(err, cubestorErrVolumeAlreadySynced)
 }
 
 // syncToShared publishes a completed volume by merging its local overlay into
@@ -1121,14 +1225,14 @@ func (s *HybridStore) publishVolume(ctx context.Context, name string) error {
 	if isCubestorAlreadyPublished(err) {
 		return nil
 	}
-	if err != nil && snapshotGoneFromLocal(s.localDir, name) {
+	if isCubestorObjectMissing(err) && snapshotGoneFromLocal(s.localDir, name) {
 		if full, infoErr := s.isSharedVolumeFull(ctx, name); infoErr == nil && full {
 			return nil
 		}
 		return err
 	}
 	if isCubestorObjectBusy(err) {
-		return fmt.Errorf("%w: %s: %v", errCubestorPublishBusy, name, err)
+		return fmt.Errorf("%w: %s: %w", errCubestorPublishBusy, name, err)
 	}
 	return err
 }
@@ -1160,34 +1264,15 @@ func snapshotGoneFromLocal(localDir, name string) bool {
 }
 
 // isCubestorObjectBusy reports whether a cubestorcli error means "another export
-// holds this object" rather than a real failure. cubestorcli reports it as
-// "<path> is in use", which is the message lock_nb dies with.
+// holds this object" (VOLUME_BUSY) rather than a real failure.
 func isCubestorObjectBusy(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "is in use")
+	return isCubestorErrorCode(err, cubestorErrVolumeBusy)
 }
 
-// isCubestorObjectMissing reports whether the object is simply absent.
-//
-// cubestorcli reports missing images as "info: <name> not found",
-// "open <path>: not found", "<path> do not exist", or
-// "open <dir>/<name>: No such file or directory"; os.ErrNotExist is also
-// matched for local stat checks.
+// isCubestorObjectMissing reports whether cubestorcli reported the volume as
+// absent (VOLUME_NOT_FOUND).
 func isCubestorObjectMissing(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	msg := err.Error()
-	if strings.Contains(msg, "executable file not found") {
-		return false
-	}
-	return strings.Contains(msg, "No such file") ||
-		strings.Contains(msg, "no such file") ||
-		strings.Contains(msg, "not found") ||
-		strings.Contains(msg, "do not exist") ||
-		strings.Contains(msg, "does not exist")
+	return isCubestorErrorCode(err, cubestorErrVolumeNotFound)
 }
 
 // prepareLocked materializes the local overlay from the shared baseline.
@@ -1209,8 +1294,7 @@ func (s *HybridStore) deactivateLocked(ctx context.Context, name string) error {
 	if unattached {
 		return nil
 	}
-	out, err := s.command(ctx, "detach", "--name", name)
-	if err != nil && strings.TrimSpace(string(out)) != "cubestorcli: no attached device for export '"+name+"'" {
+	if _, err := s.command(ctx, "detach", "--name", name); err != nil && !isCubestorErrorCode(err, cubestorErrDeviceNotAttached) {
 		return err
 	}
 	s.forgetDevice(name)
@@ -1402,7 +1486,7 @@ func parseCubestorInfo(out []byte) (cubestorInfo, error) {
 				return info, fmt.Errorf("invalid virtual_size %q: %w", fields[1], err)
 			}
 			if size == 0 {
-				return info, fmt.Errorf("zero virtual_size")
+				return info, fmt.Errorf("%w: zero virtual_size", errCubestorInfoIncomplete)
 			}
 			info.virtualSize = size
 			hasSize = true
@@ -1419,7 +1503,7 @@ func parseCubestorInfo(out []byte) (cubestorInfo, error) {
 		}
 	}
 	if !hasSize {
-		return info, fmt.Errorf("virtual_size missing from cubestorcli info output")
+		return info, fmt.Errorf("%w: virtual_size missing from cubestorcli info output", errCubestorInfoIncomplete)
 	}
 	return info, nil
 }

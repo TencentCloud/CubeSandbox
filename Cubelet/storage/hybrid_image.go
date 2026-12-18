@@ -117,13 +117,24 @@ func (s *HybridStore) sharedImageInfoDir() string {
 }
 
 func isCubestorHeaderInProgressError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if isCubestorObjectBusy(err) {
+	if errors.Is(err, errCubestorInfoIncomplete) {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
+	var cliErr *cubestorCLIError
+	if !errors.As(err, &cliErr) {
+		return false
+	}
+	switch cliErr.Code {
+	case cubestorErrVolumeBusy:
+		return true
+	case cubestorErrVolumeCorrupt, cubestorErrIOError, cubestorErrUnsupported:
+	default:
+		return false
+	}
+	// Concurrent `import` does not yet have a dedicated structured code in
+	// cubestorcli (an active peer writer can surface as an incomplete/unwritten
+	// header), so check known header diagnostics on cliErr.Message only.
+	msg := strings.ToLower(cliErr.Message)
 	return strings.Contains(msg, "byte order does not match") ||
 		strings.Contains(msg, "not a cubestor image") ||
 		strings.Contains(msg, "unsupported cubestor header size") ||
@@ -132,19 +143,11 @@ func isCubestorHeaderInProgressError(err error) bool {
 		strings.Contains(msg, "bad magic") ||
 		strings.Contains(msg, "short read") ||
 		strings.Contains(msg, "truncated") ||
-		strings.Contains(msg, "eof") ||
-		strings.Contains(msg, "inspect cubestor object")
+		strings.Contains(msg, "eof")
 }
 
 func isCubestorImportConflictError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if isCubestorObjectBusy(err) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "already exists") || strings.Contains(msg, "file exists")
+	return isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists, cubestorErrVolumeBusy)
 }
 
 // waitSharedVolumeFull polls infoOverlay while a concurrent peer import is
