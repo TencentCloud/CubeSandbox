@@ -52,10 +52,10 @@ flowchart LR
 | **节点网络指标** | 同节点 Cubelet 的 `/v1/metrics/network` | 同一 `prometheus` receiver 中独立的 `cubesandbox-network` 抓取任务 | SNAT 端口压力、各沙箱流量与丢包，以及 `cubesandbox_network_exporter_up`；该端点基数更高且最多同时处理两个抓取请求，固定每 `30s` 抓取一次（超时 `10s`） |
 | **沙箱标准日志** | `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` | `filelog` receiver 实时 tail | 从路径自动解析 `sandbox_id` 和 `stdout`/`stderr`；沙箱销毁会删除本地目录，因此需在存活期间持续上报 |
 | **组件指标** | CubeMaster（`:8089`）、CubeTemplateCenter（`:8090`）、CubeAPI（`:13000`）、CubeOps（`:3010`）、CubeProxy（`:18082`）、CubeEgress（`:9091`）、Cubestor（`:19092`，启用时）、Cubelet（`:9998/v1/metrics`）、宿主机指标（`hostmetrics`）及 OTel Collector 自身指标（`:8888/metrics`） | one-click：节点 Collector；Helm：控制面由 `component-otelcol` DaemonSet 抓取，计算节点由 `node-otelcol` 抓取节点侧/宿主机/自身指标 | 默认开启；附带 `component`、`node`、`cluster` 标签写入 Prometheus |
-| **组件日志** | one-click：`/data/log/<组件>/*.log`（含 CubeShim、CubeVmm、CubeEgress、Cubestor、cubecow、rcow、template）；Helm：`/var/log/pods` 中允许列表内的容器及节点侧 `/data/log/*` 日志文件 | one-click：节点 Collector；Helm：`component-otelcol`（控制面节点）与 `node-otelcol`（计算节点） | 默认关闭（需同时开启日志与 `observability.logs.components.enabled=true` / `CUBE_LOGS_COMPONENTS_ENABLED=1`）；从文件末尾开始采集，不回放历史日志。开启前请确认组件日志不含明文密钥 |
+| **组件日志** | one-click：`/data/log/<组件>/*.log`（含 CubeShim、CubeVmm、CubeEgress、Cubestor、cubecow、rcow、template）；Helm：`/var/log/pods` 中允许列表内的容器与节点侧 `/data/log/*` 日志文件 | one-click：节点 Collector；Helm：`component-otelcol`（控制面节点）与 `node-otelcol`（计算节点） | 默认关闭（需同时开启日志与 `observability.logs.components.enabled=true` / `CUBE_LOGS_COMPONENTS_ENABLED=1`）；从文件末尾开始采集，不回放历史日志。Helm 下控制面组件默认将业务日志输出到 stdout/stderr，开启即可采集完整业务日志。开启前请确认组件日志不含明文密钥 |
 | **组件链路追踪** | CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy、Cubelet 与 CubeShim 的沙箱生命周期 span（开启 guest 追踪时含 `cube-agent`） | 节点 / 控制面 Collector 的 OTLP 接收端（`4317` gRPC，CubeProxy 使用 `4318` HTTP） | 默认关闭；导出到内置 Tempo 或外部 OTLP/gRPC 接收端，并在 Prometheus 生成 span 指标。详见[分布式链路追踪](./tracing.md) |
 
-采集器侧的可观测性开关只影响 Collector；各组件自身的 `/metrics` 监听地址由对应组件配置或 Helm values 控制。链路追踪是例外：由于进程只在启动时读取追踪端点，开关追踪会重启一次（Helm 下为滚动更新）CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy 和 Cubelet。
+采集器侧的可观测性开关只影响 Collector；各组件自身的 `/metrics` 监听地址及控制面控制台日志（`controlPlane.logs.console.enabled`）由对应组件配置或 Helm values 单独控制。链路追踪是例外：由于进程只在启动时读取追踪端点，开关追踪会重启一次（Helm 下为滚动更新）CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy 和 Cubelet。
 
 每个计算节点上的 OTel Collector 通过独立管道分别上报指标和日志，并将文件读取游标与 OTLP 发送队列持久化到本机磁盘（systemd 为 `/var/lib/cube-sandbox/otelcol/storage`，Helm 为 `/var/lib/cube-sandbox/otelcol-k8s`），进程重启或后端短暂抖动时可续传。
 
@@ -288,7 +288,8 @@ kubectl get secret -n cube-system \
 
 - **切换为 Elasticsearch**：将 `--set observability.logs.backend=loki` 改为 `--set observability.logs.backend=elasticsearch`。
 - **组件指标（默认开启）**：控制面 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取本节点上 `observability.metrics.components.targets` 中配置的组件 `/metrics`（默认包含 `master`、`templatecenter`、`api`、`ops`；若 `cubeProxy.metrics.enabled=true` 且 `cubeProxy.metrics.listen` 为非回环地址如 `0.0.0.0:18082` 或 `:18082` 时自动加入 CubeProxy）；计算节点 `node-otelcol` 抓取 Cubelet `/v1/metrics`、Cubestor（`127.0.0.1:19092`，启用时）及 CubeEgress（`127.0.0.1:9091`，仅 `cubeNode.hostNetwork=true` 时）。可用 `--set observability.metrics.components.enabled=false` 关闭。
-- **开启组件日志采集（可选）**：追加 `--set observability.logs.enabled=true --set observability.logs.components.enabled=true`。控制面节点由 `component-otelcol`（统一按 `placement.controlPlane` 调度，已移除旧版 `observability.logs.components.{nodeSelector,affinity,tolerations}` 配置项）采集 `/var/log/pods` 中控制面容器（`cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cube-proxy`）及 CubeProxy 日志文件；计算节点由 `node-otelcol` 采集 `cubelet` 容器及节点侧组件日志文件（`cubelet`、`cube-egress`、`cubestord`、`CubeShim`、`CubeVmm`、`cubecow`、`rcow`、`template`），均从文件末尾开始。**Helm 限制说明**：CubeMaster、CubeTemplateCenter、CubeAPI、CubeOps 的业务日志均仅写入 Pod 本地文件而不输出到 stdout，因此 `/var/log/pods` 仅包含它们的启动输出；完整请求与模板构建业务日志当前仅在 one-click 部署下直接采集（Helm 控制面业务日志文件采集将作为后续项跟进）。开启前请确认组件日志不含明文密钥。
+- **开启组件日志采集（可选）**：追加 `--set observability.logs.enabled=true --set observability.logs.components.enabled=true`。控制面由 `component-otelcol`（按 `placement.controlPlane` 调度）采集 `/var/log/pods` 中控制面容器（`cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cube-proxy`）；计算节点由 `node-otelcol` 采集 `cubelet` 容器及节点侧组件日志文件（`cubelet`、`cube-egress`、`cubestord`、`CubeShim`、`CubeVmm`、`cubecow`、`rcow`、`template`），均从文件末尾开始。开启前请确认组件日志不含明文密钥。
+- **控制面日志输出**：Helm 下控制面组件默认将业务日志输出到 `stdout`/`stderr`（`controlPlane.logs.console.enabled=true`），可通过 `kubectl logs` 查看并由 `/var/log/pods` 采集（受 kubelet CRI 轮转限制）。共享集群请确认命名空间的 Pod 日志查看权限；如需恢复本地文件日志（含 CubeProxy 宿主机文件），将其设为 `false`。
 - **开启链路追踪（可选）**：追加 `--set observability.traces.enabled=true`（未配置 `observability.traces.otlpEndpoint` 时自动部署集群内 Tempo，并滚动一次 CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy 与 cube-node Pod）。采样、Guest 追踪、外部接收端及直连覆盖见[分布式链路追踪](./tracing.md)。
 - 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启；内置 Prometheus 默认加载 13 条基础告警规则（`CubeObservability/prometheus/alerts.yml`）并默认部署轻量 Alertmanager（`:9093`，自动挂载为 Grafana Alertmanager 数据源）。配置 `observability.alerts.webhookUrl` 即可开箱发送 Webhook 通知，配置 `observability.alerts.alertmanagerUrl` 可对接外部 Alertmanager（自动跳过内置实例），或开启 `observability.alerts.prometheusRule.enabled=true` 对接 Prometheus Operator（`kube-prometheus-stack`）。
 
@@ -308,7 +309,8 @@ kubectl get secret -n cube-system \
 | `observability.logs.otlpEndpoint` / `esEndpoint` | `""` | 外部日志 OTLP（Loki）或 Elasticsearch 地址（二选一） |
 | `observability.metrics.components.enabled` | `true` | 通过 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取组件 `/metrics` |
 | `observability.metrics.components.targets` | `master`、`templatecenter`、`api`、`ops` | `component-otelcol` 抓取的控制面 `{component, portName}` Pod 目标列表（开启非回环 `cubeProxy.metrics` 时自动追加 CubeProxy） |
-| `observability.logs.components.enabled` | `false` | 采集组件日志（控制面容器 stdout/文件由 `component-otelcol`、计算节点 `/data/log/*` 由 `node-otelcol` 采集） |
+| `observability.logs.components.enabled` | `false` | 采集组件日志（控制面容器由 `component-otelcol`、计算节点 `/data/log/*` 由 `node-otelcol` 采集；需同时开启 `observability.logs.enabled=true`） |
+| `controlPlane.logs.console.enabled` | `true` | 将控制面业务日志输出到 `stdout`/`stderr`，供 `kubectl logs` 与日志采集使用；设为 `false` 恢复本地文件日志 |
 | `observability.alerts.enabled` | `true` | 内置 Prometheus 加载 13 条基础告警规则 |
 | `observability.alerts.webhookUrl` | `""` | 内置 Alertmanager 可选 Webhook 通知地址（配置 `alertmanagerUrl` 时忽略） |
 | `observability.alerts.alertmanagerConfig` | `""` | 内置 Alertmanager 可选的完整 `alertmanager.yml` 自定义配置 |

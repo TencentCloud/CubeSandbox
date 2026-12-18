@@ -241,6 +241,11 @@ externalControlPlane:
 controlPlane:
   enabled: true
   namespaceScoped: true
+  # Emit control-plane business logs to stdout/stderr for `kubectl logs` and
+  # CRI log collection; set to false to restore local file logging.
+  logs:
+    console:
+      enabled: true
   # Native Deployment rolling strategy for stateless control-plane workloads
   # (api, webui, proxy, cubemastercli, cube-ops). Do not
   # apply maxSurge > 0 to cube-master when it mounts a ReadWriteOnce PVC.
@@ -1734,9 +1739,8 @@ observability:
     # Opt-in log collection (disabled by default; no Loki/ES deployed when false).
     enabled: false
     # Optional component logs: CRI logs of the allowlisted CubeSandbox containers
-    # plus the Cubelet and CubeProxy log files already on the node
-    # (hostPaths.dataLog/Cubelet, cubeProxy.logs.hostPath). Control-plane
-    # containers run in component-otelcol (placement.controlPlane); cubelet logs
+    # plus node-side component log files (hostPaths.dataLog/*). Control-plane
+    # containers run in component-otelcol (placement.controlPlane); node logs
     # run in node-otelcol on compute nodes.
     components:
       enabled: false

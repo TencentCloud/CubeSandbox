@@ -64,11 +64,12 @@ also scrapes node-local CubeEgress (`127.0.0.1:9091`, when
 enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=true` and
 `observability.logs.components.enabled=true` adds component logs:
 `component-otelcol` tails allowlisted control-plane containers under
-`/var/log/pods` and the CubeProxy log files, and `node-otelcol` tails the
+`/var/log/pods`, and `node-otelcol` tails the
 Cubelet container and node-side component log files (`cubelet`, `cube-egress`,
 `cubestord`, `CubeShim`, `CubeVmm`, `cubecow`, `rcow`, `template`), all mounted
-read-only. CubeMaster, CubeTemplateCenter, CubeAPI, and CubeOps write business
-logs to Pod-local files, so Helm collects only their container stdout. Collector
+read-only. Control-plane components emit business logs to `stdout`/`stderr` by
+default (`controlPlane.logs.console.enabled=true`; set to `false` to restore
+local file logging). Collector
 and backend Pods carry readiness/liveness probes. The chart also generates a random Grafana admin password in a
 release-scoped Secret unless `observability.backend.grafana.existingSecret` is
 set. See `observability` in [values.yaml](values.yaml) for endpoints,

@@ -8,13 +8,13 @@ package task
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/queueworker"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/recov"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
 type OpType string
@@ -121,15 +121,15 @@ func InitTask(ctx context.Context, cfg *config.Config, options ...InitTaskOption
 		if v, ok := cfg.CubeletConf.AsyncFlows[string(k)]; ok {
 			if v.MaxConcurrent > 0 {
 				h.SetLimiter(v.MaxConcurrent)
-				fmt.Printf("InitTask %s AddConcurrent %d\n", k, v.MaxConcurrent)
+				CubeLog.Infof("InitTask %s AddConcurrent %d", k, v.MaxConcurrent)
 			}
 			if v.MaxRetries > 0 {
 				h.SetMaxRetry(v.MaxRetries)
-				fmt.Printf("InitTask %s SetMaxRetry %d\n", k, v.MaxRetries)
+				CubeLog.Infof("InitTask %s SetMaxRetry %d", k, v.MaxRetries)
 			}
 			if v.LoopMaxRetries > 0 {
 				h.SetLoopMaxRetry(v.LoopMaxRetries)
-				fmt.Printf("InitTask %s SetLoopMaxRetry %d\n", k, v.LoopMaxRetries)
+				CubeLog.Infof("InitTask %s SetLoopMaxRetry %d", k, v.LoopMaxRetries)
 			}
 		}
 	}
@@ -161,15 +161,15 @@ func (l *localTask) OnEvent(config *config.Config) {
 		if v, ok := config.CubeletConf.AsyncFlows[string(k)]; ok {
 			if v.MaxConcurrent > 0 {
 				h.SetLimiter(v.MaxConcurrent)
-				fmt.Printf("OnEvent %s AddConcurrent %d\n", k, v.MaxConcurrent)
+				CubeLog.Infof("OnEvent %s AddConcurrent %d", k, v.MaxConcurrent)
 			}
 			if v.MaxRetries > 0 {
 				h.SetMaxRetry(v.MaxRetries)
-				fmt.Printf("OnEvent %s SetMaxRetry %d\n", k, v.MaxRetries)
+				CubeLog.Infof("OnEvent %s SetMaxRetry %d", k, v.MaxRetries)
 			}
 			if v.LoopMaxRetries > 0 {
 				h.SetLoopMaxRetry(v.LoopMaxRetries)
-				fmt.Printf("OnEvent %s SetLoopMaxRetry %d\n", k, v.LoopMaxRetries)
+				CubeLog.Infof("OnEvent %s SetLoopMaxRetry %d", k, v.LoopMaxRetries)
 			}
 		}
 	}

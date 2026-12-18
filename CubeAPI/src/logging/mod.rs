@@ -16,6 +16,7 @@
 //! | Module         | Backend                        | Status   |
 //! |----------------|-------------------------------|----------|
 //! | `file`         | Async rolling file (NDJSON)   | ✅ Ready |
+//! | `stdout`       | Async NDJSON to stdout        | ✅ Ready |
 //! | `noop`         | Discard all events            | ✅ Ready |
 //! | `multi`        | Fan-out to N backends         | ✅ Ready |
 //! | `filtered`     | Min-level gate wrapper        | ✅ Ready |
@@ -28,6 +29,7 @@ pub mod http;
 pub mod multi;
 pub mod noop;
 pub mod otlp;
+pub mod stdout;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};

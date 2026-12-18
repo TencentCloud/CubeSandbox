@@ -190,6 +190,8 @@ jobs:
           helm template validate-traces deploy/kubernetes/chart "${common[@]}" \
             --set observability.traces.enabled=true \
             --set observability.traces.guest.enabled=true > "${tmp}/traces-rendered.yaml"
+          helm template validate-console-false deploy/kubernetes/chart "${common[@]}" \
+            --set controlPlane.logs.console.enabled=false > "${tmp}/console-false-rendered.yaml"
           python3 -m venv "${tmp}/venv"
           "${tmp}/venv/bin/python" -m pip install PyYAML
           "${tmp}/venv/bin/python" - "${tmp}" <<'PY'
@@ -199,7 +201,7 @@ jobs:
           import yaml
 
           root = Path(sys.argv[1])
-          for scenario in ("loki", "elasticsearch", "external", "traces"):
+          for scenario in ("loki", "elasticsearch", "external", "traces", "console-false"):
               manifests = (root / f"{scenario}-rendered.yaml").read_text()
               config_maps = [doc.get("data", {}) for doc in yaml.safe_load_all(manifests)
                              if doc and doc["kind"] == "ConfigMap"]

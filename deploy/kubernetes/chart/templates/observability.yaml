@@ -71,13 +71,19 @@
 {{- end -}}
 {{- end -}}
 {{- $controlComponentLogsEnabled := and $componentLogsEnabled (gt (len $controlComponentContainers) 0) -}}
-{{- $proxyLogFilesEnabled := and $controlComponentLogsEnabled (eq (include "cube.proxyEnabled" .) "true") (has "cube-proxy" $controlComponentContainers) -}}
-{{- $proxyLogDir := clean .Values.cubeProxy.logs.hostPath -}}
-{{- if and $proxyLogFilesEnabled (not (hasPrefix "/" $proxyLogDir)) -}}
+{{- $consoleLogsEnabled := eq (include "cube.consoleLogsEnabled" .) "true" -}}
+{{- /* CubeProxy hostPath tailing is disabled in console mode; logs arrive via CRI. */ -}}
+{{- $proxyLogFilesEnabled := and $controlComponentLogsEnabled (eq (include "cube.proxyEnabled" .) "true") (has "cube-proxy" $controlComponentContainers) (not $consoleLogsEnabled) -}}
+{{- $proxyLogDir := "" -}}
+{{- if $proxyLogFilesEnabled -}}
+{{- $proxyLogs := .Values.cubeProxy.logs | default dict -}}
+{{- $proxyLogDir = clean ($proxyLogs.hostPath | default "") -}}
+{{- if not (hasPrefix "/" $proxyLogDir) -}}
 {{- fail "cubeProxy.logs.hostPath must be an absolute path" -}}
 {{- end -}}
-{{- if and $proxyLogFilesEnabled (or (eq $proxyLogDir "/") (contains ".." $proxyLogDir)) -}}
+{{- if or (eq $proxyLogDir "/") (contains ".." $proxyLogDir) -}}
 {{- fail "cubeProxy.logs.hostPath must not be the host root or contain '..'" -}}
+{{- end -}}
 {{- end -}}
 {{- $componentMetrics := $obs.metrics.components | default dict -}}
 {{- $componentMetricsEnabled := $componentMetrics.enabled | default false -}}
@@ -530,7 +536,7 @@ spec:
         {{- include "cube.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: component-otelcol
       annotations:
-        checksum/config: {{ dict "clusterId" $obs.clusterId "scrapeInterval" $obs.otelCollector.scrapeInterval "outputs" $outputs "metrics" $obs.metrics "logs" $obs.logs "traces" $obs.traces "proxyMetrics" $proxyMetrics "proxyEnabled" (include "cube.proxyEnabled" .) "proxyLogDir" $proxyLogDir "version" .Chart.Version | toJson | sha256sum | quote }}
+        checksum/config: {{ dict "clusterId" $obs.clusterId "scrapeInterval" $obs.otelCollector.scrapeInterval "outputs" $outputs "metrics" $obs.metrics "logs" $obs.logs "traces" $obs.traces "proxyMetrics" $proxyMetrics "proxyEnabled" (include "cube.proxyEnabled" .) "proxyLogDir" $proxyLogDir "consoleLogsEnabled" $consoleLogsEnabled "version" .Chart.Version | toJson | sha256sum | quote }}
 {{- if and $controlComponentLogsEnabled (ne $logsAuthSecret "") }}
         checksum/logs-auth-secret: {{ $logsAuthSecretData | toJson | sha256sum | quote }}
 {{- end }}
