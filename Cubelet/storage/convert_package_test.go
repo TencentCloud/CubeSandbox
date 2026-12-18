@@ -95,8 +95,14 @@ func newConvertTestEnv(t *testing.T) (*fakeConvertOps, string) {
 	packageConvertOps = ops
 	localStorage.cubestorManager = &HybridStore{
 		run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			require.Equal(t, []string{"--quiet", "info", "--name"}, args[:3])
-			return os.ReadFile(filepath.Join(ops.dir, args[3]))
+			bare := cubestorTestArgs(args)
+			require.Equal(t, []string{"info", "--name"}, bare[:2])
+			out, err := os.ReadFile(filepath.Join(ops.dir, bare[2]))
+			if errors.Is(err, os.ErrNotExist) {
+				// Absent volumes reach Cubelet as structured JSON errors.
+				return cubestorTestJSONError(cubestorErrVolumeNotFound, "info", "info: "+bare[2]+" not found"), errors.New("exit status 1")
+			}
+			return out, err
 		},
 	}
 	t.Cleanup(func() {
@@ -647,7 +653,7 @@ func TestHybridStoreImportVolumeInvokesCubestorCLI(t *testing.T) {
 	err := store.ImportVolume(context.Background(), "/xfs/volumes/src/src", "tpl-dst-rootfs", CubestorVolumeTypeTemplate)
 	require.NoError(t, err)
 	require.Equal(t, []string{
-		"--quiet", "import",
+		"--quiet", "--error-format=json", "import",
 		"--file", "/xfs/volumes/src/src",
 		"--name", "tpl-dst-rootfs",
 		"--type", CubestorVolumeTypeTemplate,
