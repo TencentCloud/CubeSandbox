@@ -30,6 +30,7 @@ on:
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
       - 'examples/volume/cos/rpc/**'
+      - 'examples/volume/juicefs/controller/**'
       - 'tests/perf/**'
       - 'tests/unittest/run.sh'
       - 'tests/unittest/select-components.sh'
@@ -68,6 +69,7 @@ on:
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
       - 'examples/volume/cos/rpc/**'
+      - 'examples/volume/juicefs/controller/**'
       - 'tests/perf/**'
       - 'tests/unittest/run.sh'
       - 'tests/unittest/select-components.sh'
@@ -108,6 +110,7 @@ on:
           - volume-s3
           - volume-nfs
           - volume-cos-rpc
+          - volume-juicefs
           - proto
           - cubebench
           - cubeegress
@@ -196,6 +199,7 @@ jobs:
               volume-s3) components=("volume-s3") ;;
               volume-nfs) components=("volume-nfs") ;;
               volume-cos-rpc) components=("volume-cos-rpc") ;;
+              volume-juicefs) components=("volume-juicefs") ;;
               proto) components=("proto") ;;
               cubebench) components=("cubebench") ;;
               cubeegress) components=("cubeegress") ;;

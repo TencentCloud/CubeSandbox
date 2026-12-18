@@ -2601,7 +2601,8 @@ prepare_volume_plugin_install \
   "${INSTALL_PREFIX}" \
   "${INSTALL_MODE}" \
   "${UPGRADE_BACKUP_DIR}" \
-  "${DEPLOY_ROLE}"
+  "${DEPLOY_ROLE}" \
+  "${PKG_ROOT}"
 
 mkdir -p \
   "${INSTALL_PREFIX}/cube-vs/network" \

@@ -15,6 +15,9 @@
         {{- with $annotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+        {{- if .Values.volumeJuicefs.enabled }}
+        checksum/volume-juicefs: {{ include "cube.volumeJuicefsConf" . | sha256sum | quote }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "cube.nodeServiceAccountName" . }}
       automountServiceAccountToken: true
@@ -87,6 +90,17 @@
               value: {{ printf "%s/state/volume-cos/.passwd-cosfs" .Values.hostPaths.dataCubelet | quote }}
             - name: CUBE_COS_LOCK_DIR
               value: {{ printf "%s/run/volume-cos" .Values.hostPaths.dataCubelet | quote }}
+            {{- end }}
+            {{- if .Values.volumeJuicefs.enabled }}
+            - name: CUBE_JUICEFS_LOCK_DIR
+              value: {{ printf "%s/run/volume-juicefs" .Values.hostPaths.dataCubelet | quote }}
+            - name: CUBE_JUICEFS_LOG_DIR
+              value: {{ printf "%s/Cubelet/volume-juicefs" .Values.hostPaths.dataLog | quote }}
+            - name: META_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.volumeJuicefs.metaPasswordSecretName | quote }}
+                  key: meta-password
             {{- end }}
             {{- with (include "cube.observability.tracesEnv" (dict "root" . "env" .Values.cubeNode.env "collector" "node")) }}
             {{- . | nindent 12 }}
@@ -201,6 +215,12 @@
               mountPath: /etc/cube/s3-credentials
               readOnly: true
             {{- end }}
+          {{- end }}
+          {{- if .Values.volumeJuicefs.enabled }}
+            - name: volume-juicefs-conf
+              mountPath: /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+              subPath: volume-juicefs.conf
+              readOnly: true
           {{- end }}
           {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
             - name: cubestor-conf
@@ -426,6 +446,11 @@
             secretName: {{ .Values.volumeS3.credentialsExistingSecret | quote }}
             defaultMode: 0400
         {{- end }}
+      {{- end }}
+      {{- if .Values.volumeJuicefs.enabled }}
+        - name: volume-juicefs-conf
+          configMap:
+            name: {{ include "cube.volumeJuicefsConfigMapName" . }}
       {{- end }}
         - name: cube-egress-ca
           secret:

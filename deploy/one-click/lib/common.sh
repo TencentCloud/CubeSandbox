@@ -2887,9 +2887,11 @@ backup_before_upgrade() {
     "CubeMaster/conf.yaml" \
     "CubeMaster/plugin/volume-cos.conf" \
     "CubeMaster/plugin/volume-s3.conf" \
+    "CubeMaster/plugin/volume-juicefs.conf" \
     "Cubelet/config/config.toml" \
     "Cubelet/plugin/volume-cos.conf" \
     "Cubelet/plugin/volume-s3.conf" \
+    "Cubelet/plugin/volume-juicefs.conf" \
     "cube-shim/conf/config-cube.toml" \
     "network-agent/network-agent.yaml" \
     "cubeproxy/global.conf" \
@@ -2933,7 +2935,9 @@ restore_volume_plugin_config_from_upgrade_backup() {
 
   for rel in \
     "CubeMaster/plugin/volume-cos.conf" \
-    "Cubelet/plugin/volume-cos.conf"
+    "Cubelet/plugin/volume-cos.conf" \
+    "CubeMaster/plugin/volume-juicefs.conf" \
+    "Cubelet/plugin/volume-juicefs.conf"
   do
     src="${backup_dir}/${rel}"
     dst="${install_prefix}/${rel}"
@@ -3134,13 +3138,16 @@ install_s3_volume_host_deps() {
   fi
 }
 
-# prepare_volume_plugin_install: restore/seed config and ensure plugin binaries
-# are executable under CubeMaster/Cubelet plugin directories.
+# prepare_volume_plugin_install: restore operator-edited plugin config, install
+# the bundled JuiceFS client, and ensure plugin executables are runnable.
+# pkg_root is the freshly extracted package: compute nodes do not copy support/
+# into the install prefix, so the bundled client must be read from there.
 prepare_volume_plugin_install() {
   local install_prefix="$1"
   local install_mode="$2"
   local backup_dir="$3"
   local deploy_role="$4"
+  local pkg_root="$5"
   local plugin_bin
 
   restore_volume_plugin_config_from_upgrade_backup \
@@ -3148,21 +3155,53 @@ prepare_volume_plugin_install() {
   seed_volume_plugin_config "${install_prefix}" "${deploy_role}"
   write_volume_s3_conf "${install_prefix}" "${deploy_role}"
 
+  install_juicefs_volume_client "${pkg_root}"
+
   for plugin_bin in \
     "${install_prefix}/CubeMaster/plugin/cube-volume-cos" \
     "${install_prefix}/Cubelet/plugin/cube-volume-cos" \
     "${install_prefix}/CubeMaster/plugin/cube-volume-s3" \
     "${install_prefix}/Cubelet/plugin/cube-volume-s3" \
+    "${install_prefix}/CubeMaster/plugin/cube-volume-juicefs" \
+    "${install_prefix}/Cubelet/plugin/cube-volume-juicefs" \
     "${install_prefix}/CubeMaster/plugin/install-deps.sh" \
     "${install_prefix}/Cubelet/plugin/install-deps.sh" \
     "${install_prefix}/CubeMaster/plugin/install-s3-deps.sh" \
-    "${install_prefix}/Cubelet/plugin/install-s3-deps.sh"
+    "${install_prefix}/Cubelet/plugin/install-s3-deps.sh" \
+    "${install_prefix}/CubeMaster/plugin/install-juicefs-deps.sh" \
+    "${install_prefix}/Cubelet/plugin/install-juicefs-deps.sh"
   do
     [[ -f "${plugin_bin}" ]] || continue
     chmod +x "${plugin_bin}"
   done
 
+  local conf
+  for conf in "CubeMaster/plugin/volume-juicefs.conf" "Cubelet/plugin/volume-juicefs.conf"; do
+    [[ "${deploy_role}" == "compute" && "${conf}" == CubeMaster/* ]] && continue
+    [[ -d "${install_prefix}/$(dirname "${conf}")" ]] || continue
+    [[ -f "${install_prefix}/${conf}" ]] && continue
+    log "juicefs volume plugin is bundled but not configured: edit ${install_prefix}/${conf} to enable it"
+  done
+
   install_s3_volume_host_deps "${install_prefix}" "${deploy_role}"
+}
+
+# install_juicefs_volume_client <pkg_root>: install the packaged JuiceFS client
+# at /usr/local/bin/juicefs. The plugin script resolves it from PATH; the
+# explicit path in the self-check keeps `sudo`'s secure_path out of the picture.
+install_juicefs_volume_client() {
+  local pkg_root="${1:-}"
+  local src dest
+  src="${pkg_root}/support/bin/juicefs"
+  # CUBE_JUICEFS_INSTALL_BIN is a test/repair seam; the default is the path the
+  # plugin resolves from PATH and the systemd units have on PATH.
+  dest="${CUBE_JUICEFS_INSTALL_BIN:-/usr/local/bin/juicefs}"
+
+  [[ -f "${src}" ]] || die "bundled juicefs client not found at ${src}; package is incomplete"
+  install -m 0755 "${src}" "${dest}"
+  "${dest}" version >/dev/null 2>&1 \
+    || die "installed ${dest} cannot run (version check failed)"
+  log "installed juicefs client $( "${dest}" version 2>/dev/null | head -n1 )"
 }
 
 detect_pkg_manager() {

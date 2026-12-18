@@ -122,3 +122,8 @@ volume_plugins:
   - name: cos
     type: binary
     binary_path: /usr/local/services/cubetoolbox/CubeMaster/plugin/cube-volume-cos
+  {{- if .Values.volumeJuicefs.enabled }}
+  - name: juicefs
+    type: rpc
+    socket_path: {{ include "cube.volumeJuicefsControllerEndpoint" . | quote }}
+  {{- end }}
