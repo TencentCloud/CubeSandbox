@@ -461,10 +461,29 @@ fn serve<S: Read + Write + AsRawFd>(mut stream: S, backend: Option<&dyn Backend>
     let _ = stream.write_all(reply.as_bytes());
 }
 
+pub const DEFAULT_CONTROL_DIR: &str = "/run/cubestor/control";
+
 pub fn control_path_beside(listen: &Path) -> PathBuf {
     let mut os = listen.as_os_str().to_os_string();
     os.push(".ctl");
     PathBuf::from(os)
+}
+
+/// Derive the default control socket address for a frontend listen endpoint
+/// when `[common] control-socket` is not explicitly configured.
+///
+/// Unix listen paths get `<listen>.ctl`; loopback TCP listeners (NBD, NVMe,
+/// ublk) get `/run/cubestor/control/<ip>-<port>.ctl` so every protocol has a
+/// control socket by default without colliding across multi-instance ports.
+pub fn default_control_for_endpoint(endpoint: &str) -> Option<ListenAddr> {
+    match parse_endpoint(endpoint).ok()? {
+        ListenAddr::Unix(path) => Some(ListenAddr::Unix(control_path_beside(&path))),
+        ListenAddr::Tcp(addr) => {
+            let ip = addr.ip().to_string().replace(':', "_");
+            let path = PathBuf::from(DEFAULT_CONTROL_DIR).join(format!("{ip}-{}.ctl", addr.port()));
+            Some(ListenAddr::Unix(path))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -636,5 +655,39 @@ mod tests {
             )]
         );
         drop(server);
+    }
+
+    #[test]
+    fn default_control_for_endpoint_derives_distinct_paths_for_all_frontends() {
+        assert_eq!(
+            default_control_for_endpoint("127.0.0.1:10809")
+                .unwrap()
+                .to_string_lossy(),
+            "/run/cubestor/control/127.0.0.1-10809.ctl"
+        );
+        assert_eq!(
+            default_control_for_endpoint("127.0.0.1:4420")
+                .unwrap()
+                .to_string_lossy(),
+            "/run/cubestor/control/127.0.0.1-4420.ctl"
+        );
+        assert_eq!(
+            default_control_for_endpoint("127.0.0.1:10810")
+                .unwrap()
+                .to_string_lossy(),
+            "/run/cubestor/control/127.0.0.1-10810.ctl"
+        );
+        assert_eq!(
+            default_control_for_endpoint("[::1]:4420")
+                .unwrap()
+                .to_string_lossy(),
+            "/run/cubestor/control/__1-4420.ctl"
+        );
+        assert_eq!(
+            default_control_for_endpoint("/run/cubestord.sock")
+                .unwrap()
+                .to_string_lossy(),
+            "/run/cubestord.sock.ctl"
+        );
     }
 }

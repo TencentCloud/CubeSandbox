@@ -383,11 +383,13 @@ fn nbd_config_endpoint(nbd: &cubestor::config::NbdConfig) -> String {
     nbd.listen.to_string()
 }
 
-fn control_config_endpoint(control: &Option<cubestor::control::ListenAddr>, _data: &str) -> String {
-    match control {
-        Some(addr) => addr.to_string_lossy(),
-        None => String::new(),
+fn control_config_endpoint(control: &Option<cubestor::control::ListenAddr>, data: &str) -> String {
+    if let Some(addr) = control {
+        return addr.to_string_lossy();
     }
+    cubestor::control::default_control_for_endpoint(data)
+        .map(|addr| addr.to_string_lossy())
+        .unwrap_or_default()
 }
 
 fn default_socket() -> Option<&'static str> {
@@ -8878,15 +8880,7 @@ fn resolve_attach_control(explicit: Option<&str>, listen: &str) -> Option<String
     if let Some(ctl) = find_server_control_socket(listen) {
         return Some(ctl);
     }
-    if let Ok(cubestor::control::ListenAddr::Unix(path)) = cubestor::control::parse_endpoint(listen)
-    {
-        return Some(
-            cubestor::control::control_path_beside(&path)
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
-    None
+    cubestor::control::default_control_for_endpoint(listen).map(|addr| addr.to_string_lossy())
 }
 
 fn validate_attach_reclaimable(
@@ -11193,7 +11187,7 @@ Connect a volume through the frontend selected by --config or --frontend.
 NBD:
   --name NAME           Export name.
   --listen ADDR:PORT    Daemon TCP address. Default is the NBD listen address in --config.
-  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config or <listen>.ctl.
+  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config or /run/cubestor/control/<ip>-<port>.ctl.
   --device PATH         /dev/nbdN. Omitted picks a free device.
   --timeout SEC         Kernel timeout.
   --blocksize BYTES     Kernel logical block size.
@@ -11203,7 +11197,7 @@ NBD:
 NVMe:
   --name NAME           Namespace name.
   --listen ADDR:PORT    Discovery address. Default comes from the config.
-  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config.
+  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config or /run/cubestor/control/<ip>-<port>.ctl.
   --readonly            Connect read-only.
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
   --reconnect-delay SEC
@@ -11214,7 +11208,7 @@ NVMe:
 ublk:
   --name NAME           Export name.
   --listen ADDR:PORT    Daemon ublk control address (default 127.0.0.1:10810).
-  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config or <listen>.ctl.
+  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config or /run/cubestor/control/<ip>-<port>.ctl.
   --device PATH         /dev/ublkbN. Omitted lets the kernel pick a free device id.
   --readonly            Attach read-only.
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
@@ -12712,7 +12706,12 @@ fn main() {
                 false,
             ),
         };
-        let control = control_config_endpoint(&cfg.common.control_socket, &socket);
+        let frontend_listen = match &frontend {
+            ConfiguredFrontend::Nbd => socket.as_str(),
+            ConfiguredFrontend::Nvme { listen } => listen.as_str(),
+            ConfiguredFrontend::Ublk { listen } => listen.as_str(),
+        };
+        let control = control_config_endpoint(&cfg.common.control_socket, frontend_listen);
         let _ = TOOL_CONFIG.set(ToolConfig {
             config_path: path,
             backend,
@@ -13260,6 +13259,30 @@ end
                 .unwrap_err()
                 .0,
             libc::EPROTO
+        );
+    }
+
+    #[test]
+    fn control_endpoint_defaults_for_all_frontend_protocols() {
+        assert_eq!(
+            control_config_endpoint(&None, "127.0.0.1:10809"),
+            "/run/cubestor/control/127.0.0.1-10809.ctl"
+        );
+        assert_eq!(
+            control_config_endpoint(&None, "127.0.0.1:4420"),
+            "/run/cubestor/control/127.0.0.1-4420.ctl"
+        );
+        assert_eq!(
+            control_config_endpoint(&None, "127.0.0.1:10810"),
+            "/run/cubestor/control/127.0.0.1-10810.ctl"
+        );
+        assert_eq!(
+            resolve_attach_control(None, "127.0.0.1:4420").as_deref(),
+            Some("/run/cubestor/control/127.0.0.1-4420.ctl")
+        );
+        assert_eq!(
+            resolve_attach_control(Some("/tmp/custom.ctl"), "127.0.0.1:4420").as_deref(),
+            Some("/tmp/custom.ctl")
         );
     }
 

@@ -25,7 +25,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `metrics-listen` | `127.0.0.1:19092` | HTTP `/metrics` 监听地址（`off` 或空值关闭；环境变量 `CUBESTOR_METRICS_LISTEN`） |
 | `multi-instance` | false | false 时第二个 `cubestord` 因实例锁退出 |
 | `verify-policy` | `off` | `DATA_VERIFY` 卷读校验失败时的处理策略：`off`、`warn`、`error`、`abort`、`fence` |
-| `control-socket` | 不监听 | stats 通道。路径或本机回环 `ADDR:PORT`（命令行对应 `--control`）。必须显式写，不会从数据监听地址推导 |
+| `control-socket` | `/run/cubestor/control/<ip>-<port>.ctl` | 本机控制通道，用于 `stats`、`perf` 与在线策略标记（命令行对应 `--control`）。所有前端始终开启；显式配置可覆盖为自定义路径或本机回环 `ADDR:PORT` |
 
 ## `[frontend]`
 

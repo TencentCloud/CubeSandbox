@@ -320,7 +320,7 @@ NBD：
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
 | `--listen` | 配置里的 NBD 地址 | 守护进程 TCP |
-| `--control` | 配置里的 `control-socket` 或 `<listen>.ctl` | 守护进程控制套接字（供 `--reclaimable` 使用） |
+| `--control` | 配置里的 `control-socket` 或 `/run/cubestor/control/<ip>-<port>.ctl` | 守护进程控制套接字（供 `--reclaimable` 使用） |
 | `--device` | 内核自选空闲 `/dev/nbdN` | 指定设备 |
 | `--timeout` | 内核默认 | 内核超时秒数 |
 | `--blocksize` | 卷的块大小 | 内核逻辑块大小 |
@@ -332,7 +332,7 @@ NVMe：
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
 | `--listen` | 配置里的 NVMe 地址 | discovery / I/O 的 TCP |
-| `--control` | 配置里的 `control-socket` | 守护进程控制套接字（供 `--reclaimable` 使用） |
+| `--control` | 配置里的 `control-socket` 或 `/run/cubestor/control/<ip>-<port>.ctl` | 守护进程控制套接字（供 `--reclaimable` 使用） |
 | `--readonly` | 可写 | 连接后把块设备设为只读 |
 | `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
 | `--reconnect-delay` | 内核默认 | 写入 `reconnect_delay`（秒） |
@@ -347,7 +347,7 @@ ublk：
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
 | `--listen` | 配置里的 ublk 地址（`127.0.0.1:10810`） | 守护进程 ublk 本机回环 TCP 控制地址 |
-| `--control` | 配置里的 `control-socket` 或 `<listen>.ctl` | 守护进程控制套接字（供 `--reclaimable` 使用） |
+| `--control` | 配置里的 `control-socket` 或 `/run/cubestor/control/<ip>-<port>.ctl` | 守护进程控制套接字（供 `--reclaimable` 使用） |
 | `--device` | 内核自选空闲 `/dev/ublkbN` | 指定 `/dev/ublkbN` 设备 |
 | `--readonly` | 可写 | 只读挂载 |
 | `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
@@ -406,7 +406,7 @@ local 后端用 `local export`，或者配置成 local 之后直接 `export`。�
 
 `cubestorcli stats {--unix PATH | --listen ADDR:PORT}`
 
-读控制通道，不是数据面。省略地址时用配置里的 `control-socket`。没开 `metrics` 时计数是 0。
+读控制通道，不是数据面。省略地址时优先用配置里的 `control-socket`，否则使用当前前端默认的 `/run/cubestor/control/<ip>-<port>.ctl`。没开 `metrics` 时计数是 0。
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |

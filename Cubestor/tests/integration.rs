@@ -10536,12 +10536,18 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
     assert_ne!(rc, 0);
     assert!(err.contains("--reclaimable requires --readonly"), "{err}");
 
+    let local_conf = env.root.join("local.conf");
+    fs::write(
+        &local_conf,
+        format!(
+            "[frontend]\ntype = nvme\nlisten = 127.0.0.1:4420\n\n[backend]\ntype = local\ndir = {local}\n"
+        ),
+    )
+    .unwrap();
     let (rc, _, err) = run_cli(&[
-        "--frontend",
-        "nvme",
+        "--config",
+        local_conf.to_str().unwrap(),
         "attach",
-        "--listen",
-        "127.0.0.1:4420",
         "--name",
         "img",
         "--readonly",
@@ -10549,7 +10555,65 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
     ]);
     assert_ne!(rc, 0);
     assert!(
-        err.contains("attach --reclaimable requires a daemon control socket"),
+        err.contains("reclaimable is only supported by the overlay backend"),
         "{err}"
+    );
+
+    // 4) Mandatory control socket without `[common] control-socket` in config:
+    // cubestord must open /run/cubestor/control/<ip>-<port>.ctl automatically
+    // (tested here on NVMe) and cubestorcli must discover it via --config alone.
+    let nvme_listen = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+    let expected_ctl = match cubestor::control::default_control_for_endpoint(&nvme_listen).unwrap()
+    {
+        cubestor::control::ListenAddr::Unix(p) => p,
+        other => panic!("expected unix default control path, got {other:?}"),
+    };
+    let nvme_conf = env.root.join("nvme-default-ctl.conf");
+    fs::write(
+        &nvme_conf,
+        format!(
+            "[common]\nthreads = 2\n\n\
+             [frontend]\ntype = nvme\nlisten = {nvme_listen}\nio-queues = 2\n\n\
+             [backend]\ntype = overlay\nlocal-dir = {local}\nshared-dir = {shared}\n"
+        ),
+    )
+    .unwrap();
+    let mut daemon = Command::new(srv_bin())
+        .args(["--multi-instance", "--config", nvme_conf.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nvme cubestord without control-socket");
+    for _ in 0..100 {
+        if expected_ctl.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let ctl_appeared = expected_ctl.exists();
+    let stats_res = if ctl_appeared {
+        Some(run_cli(&["--config", nvme_conf.to_str().unwrap(), "stats"]))
+    } else {
+        None
+    };
+    unsafe {
+        libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = daemon.wait();
+    assert!(
+        ctl_appeared,
+        "expected mandatory default control socket {}",
+        expected_ctl.display()
+    );
+    let (rc, out, err) = stats_res.unwrap();
+    assert_eq!(rc, 0, "stats via default control socket failed: {err}");
+    assert!(out.contains("frontend_reads") || !out.is_empty(), "{out}");
+    assert!(
+        !expected_ctl.exists(),
+        "default control socket should be removed on graceful shutdown"
     );
 }

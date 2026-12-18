@@ -517,33 +517,50 @@ fn run() -> Result<i32, String> {
         Ok(server) => server,
         Err(err) => return fail_startup(&mut notify, err.message),
     };
-    let control_addr = common.control_socket.clone().or_else(|| {
+    let control_addr = match common.control_socket.clone().or_else(|| {
         server
             .listen_path()
             .map(|path| ListenAddr::Unix(control_path_beside(&path)))
-    });
-    let control = match control_addr {
-        Some(addr) => {
-            match control::ControlServer::start_with_backend(
-                addr,
-                Some(std::sync::Arc::clone(&backend)),
-            ) {
-                Ok(control) => Some(control),
-                Err(err) => {
+            .or_else(|| {
+                server
+                    .bound_endpoint()
+                    .and_then(|ep| control::default_control_for_endpoint(&ep))
+            })
+    }) {
+        Some(addr) => addr,
+        None => {
+            server.shutdown();
+            return fail_startup(
+                &mut notify,
+                "failed to resolve daemon control socket".to_string(),
+            );
+        }
+    };
+    if common.control_socket.is_none() {
+        if let ListenAddr::Unix(ref path) = control_addr {
+            if let Some(parent) = path.parent() {
+                if let Err(err) = fs::create_dir_all(parent) {
                     server.shutdown();
-                    return fail_startup(&mut notify, err);
+                    return fail_startup(
+                        &mut notify,
+                        format!("create control socket dir {}: {err}", parent.display()),
+                    );
                 }
             }
         }
-        None => None,
-    };
-    let control_bound = control
-        .as_ref()
-        .map(|c| c.bound().to_string_lossy())
-        .unwrap_or_default();
-    if !control_bound.is_empty() {
-        server.set_control_endpoint(&control_bound);
     }
+    let control = match control::ControlServer::start_with_backend(
+        control_addr,
+        Some(std::sync::Arc::clone(&backend)),
+    ) {
+        Ok(control) => control,
+        Err(err) => {
+            server.shutdown();
+            return fail_startup(&mut notify, err);
+        }
+    };
+    let control_bound = control.bound().to_string_lossy();
+    server.set_control_endpoint(&control_bound);
     let metrics_server = if common.collect_metrics(runtime.debug) {
         if let Some(addr) = common.metrics_listen {
             if common.multi_instance && !common.metrics_listen_explicit {
