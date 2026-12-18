@@ -52,6 +52,9 @@ if not container_port or not ins_id then
 end
 
 metrics.start_current_request()
+-- Keep $ins_id populated so named gRPC error locations (which clear ngx.ctx)
+-- can still attach cube.sandbox_id to the finished span.
+ngx.var.ins_id = ins_id
 trace.set_sandbox_id(ins_id)
 
 local host_ip, host_port, mask_request_host = sb.resolve_backend(ins_id, container_port)

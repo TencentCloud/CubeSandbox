@@ -292,7 +292,6 @@ local function new_span(route_mode, trace_id, span_id, parent_id, grpc)
             ["network.protocol.version"] = protocol,
         },
     }
-
 end
 
 --[[
