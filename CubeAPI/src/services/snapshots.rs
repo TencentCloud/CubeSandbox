@@ -149,15 +149,9 @@ impl SnapshotService {
         match self.cubemaster.delete_snapshot(snapshot_id, &req).await {
             Ok(resp) => {
                 let operation_id = required_operation_id(resp.operation_id(), "snapshot delete")?;
-                resp.ret.as_result().map_err(|e| {
-                    if e.is_not_found() {
-                        snapshot_not_found(snapshot_id)
-                    } else if e.is_conflict() {
-                        snapshot_delete_conflict(snapshot_id)
-                    } else {
-                        internal_error(e)
-                    }
-                })?;
+                resp.ret
+                    .as_result()
+                    .map_err(|e| map_snapshot_delete_error(e, snapshot_id))?;
                 let status = ensure_operation_ready(resp.status(), "snapshot delete", snapshot_id)?;
 
                 Ok(ApiDeleteSnapshotResponse {
@@ -166,8 +160,7 @@ impl SnapshotService {
                     status,
                 })
             }
-            Err(e) if e.is_not_found() => Err(snapshot_not_found(snapshot_id)),
-            Err(e) => Err(internal_error(e)),
+            Err(e) => Err(map_snapshot_delete_error(e, snapshot_id)),
         }
     }
 
@@ -315,6 +308,16 @@ fn map_snapshot_create_error(e: crate::cubemaster::CubeMasterError, sandbox_id: 
         return snapshot_create_conflict(sandbox_id);
     }
     map_master_rejection(e)
+}
+
+fn map_snapshot_delete_error(e: CubeMasterError, snapshot_id: &str) -> AppError {
+    if e.is_not_found() {
+        snapshot_not_found(snapshot_id)
+    } else if e.is_conflict() {
+        snapshot_delete_conflict(snapshot_id)
+    } else {
+        internal_error(e)
+    }
 }
 
 fn map_rollback_error(

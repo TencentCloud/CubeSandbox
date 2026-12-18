@@ -3073,7 +3073,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Name matches both a template alias and a snapshot, or several snapshots */
+            /** @description A snapshot operation is in progress or the name matches multiple snapshots or both a snapshot and a template alias */
             409: {
                 headers: {
                     [name: string]: unknown;

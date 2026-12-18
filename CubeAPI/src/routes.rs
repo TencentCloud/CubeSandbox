@@ -408,6 +408,7 @@ mod tests {
     ) -> (TestServer, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use axum::{
             extract::{Path, State},
+            response::IntoResponse,
             routing::get,
         };
 
@@ -446,18 +447,39 @@ mod tests {
             }
         }
 
-        async fn delete_snapshot(State(m): Mock, Path(id): Path<String>) -> Json<Value> {
+        async fn delete_snapshot(State(m): Mock, Path(id): Path<String>) -> impl IntoResponse {
             m.calls
                 .lock()
                 .unwrap()
                 .push(format!("delete_snapshot:{id}"));
-            Json(serde_json::json!({
-                "RequestID": "req-1",
-                "ret": { "ret_code": 0, "ret_msg": "success" },
-                "snapshot_id": id,
-                "operation_id": "op-1",
-                "status": "READY"
-            }))
+            // CubeMaster sends business errors in an HTTP 200 envelope without an operation.
+            let rejection = |code, message: &str| {
+                Json(serde_json::json!({
+                    "RequestID": "req-1",
+                    "ret": { "ret_code": code, "ret_msg": message }
+                }))
+                .into_response()
+            };
+            match id.as_str() {
+                "snap-busy" => rejection(130409, "snapshot snap-busy is already deleting"),
+                "snap-missing" => rejection(130404, "snapshot not found"),
+                "snap-failed" => rejection(130593, "context deadline exceeded"),
+                "snap-http-error" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                "snap-ready" => Json(serde_json::json!({
+                    "RequestID": "req-1",
+                    "ret": { "ret_code": 200, "ret_msg": "success" },
+                    "operation": { "snapshot_id": id, "operation_id": "op-ready", "status": "READY" }
+                }))
+                .into_response(),
+                _ => Json(serde_json::json!({
+                    "RequestID": "req-1",
+                    "ret": { "ret_code": 0, "ret_msg": "success" },
+                    "snapshot_id": id,
+                    "operation_id": "op-1",
+                    "status": "READY"
+                }))
+                .into_response(),
+            }
         }
 
         async fn delete_template(State(m): Mock, Json(body): Json<Value>) -> Json<Value> {
@@ -588,6 +610,60 @@ mod tests {
         assert_eq!(resp.status_code(), StatusCode::NO_CONTENT);
         assert_eq!(resp.header("x-operation-id"), "op-1");
         assert_eq!(*calls.lock().unwrap(), vec!["delete_snapshot:snap-abc"]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_only_delete_maps_active_operation_to_conflict() {
+        let (server, calls) = delete_routing_server(vec![], false).await;
+        let resp = server
+            .delete("/templates/snap-busy")
+            .add_query_param("snapshot_only", "true")
+            .await;
+
+        assert_eq!(*calls.lock().unwrap(), vec!["delete_snapshot:snap-busy"]);
+        assert_eq!(resp.status_code(), StatusCode::CONFLICT, "{}", resp.text());
+        let error: crate::models::ApiError = resp.json();
+        assert_eq!(error.code, 409);
+        assert_eq!(
+            error.message,
+            "snapshot snap-busy cannot be deleted (active operation in progress)"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_only_delete_preserves_not_found_and_server_errors() {
+        for (id, status) in [
+            ("snap-missing", StatusCode::NOT_FOUND),
+            ("snap-failed", StatusCode::INTERNAL_SERVER_ERROR),
+            ("snap-http-error", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let (server, calls) = delete_routing_server(vec![], false).await;
+            let resp = server
+                .delete(&format!("/templates/{id}"))
+                .add_query_param("snapshot_only", "true")
+                .await;
+            assert_eq!(resp.status_code(), status, "{id}: {}", resp.text());
+            let error: crate::models::ApiError = resp.json();
+            assert_eq!(error.code, i32::from(status.as_u16()));
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec![format!("delete_snapshot:{id}")]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_only_delete_returns_operation_id_on_success() {
+        let (server, calls) = delete_routing_server(vec![], false).await;
+        let resp = server
+            .delete("/templates/snap-ready")
+            .add_query_param("snapshot_only", "true")
+            .await;
+
+        assert_eq!(*calls.lock().unwrap(), vec!["delete_snapshot:snap-ready"]);
+        assert_eq!(resp.status_code(), StatusCode::NO_CONTENT);
+        assert_eq!(resp.header("x-operation-id"), "op-ready");
+        assert!(resp.text().is_empty());
     }
 
     #[tokio::test]
