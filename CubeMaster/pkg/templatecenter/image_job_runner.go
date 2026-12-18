@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
@@ -91,7 +92,36 @@ func finishTemplateImageJobAfterArtifact(
 	)
 	defer func() { endComplete(err) }()
 
-	readyTargets, expected, ready, failed, distErr := distributeRootfsArtifact(ctx, req, generatedReq, artifact, req.TemplateID, jobID)
+	jobRecord, err := getTemplateImageJobRecordByID(ctx, jobID)
+	if err != nil {
+		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+			"status":        JobStatusFailed,
+			"phase":         JobPhaseCreatingTemplate,
+			"progress":      100,
+			"error_message": fmt.Sprintf("load template image job before replica creation: %v", err),
+		})
+		return err
+	}
+	// Keep the zero-distribution path free of definitions. The first
+	// successful node registers it; concurrent successes share the result.
+	register := sync.OnceValue(func() error {
+		registryCtx, endRegistry := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateRegistry,
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+		)
+		storedReq, registryErr := normalizeStoredTemplateRequest(generatedReq, true)
+		if registryErr == nil {
+			_, registryErr = ensureTemplateDefinitionWithOptions(registryCtx, req.TemplateID, storedReq, generatedReq.InstanceType, constants.GetAppSnapshotVersion(generatedReq.Annotations), definitionCreateOptions{
+				StorageBackend: req.Backend,
+			})
+		}
+		endRegistry(registryErr)
+		return registryErr
+	})
+	opts := replicaRunOptions{TrackBuild: true, ArtifactID: artifact.ArtifactID, JobID: jobID}
+	pipeline := newReplicaPipeline(ctx, jobRecord, req, generatedReq, opts, register)
+	readyTargets, expected, ready, failed, distErr := distributeForBuild(ctx, req, generatedReq, artifact, req.TemplateID, jobID, pipeline)
+
 	// Logged at Info even on success: before this, the only way to tell a
 	// distribution that failed on every node from one that never ran was that
 	// template_definitions/replicas stayed empty, which looks identical to the
@@ -131,16 +161,6 @@ func finishTemplateImageJobAfterArtifact(
 		}
 		return failErr
 	}
-	jobRecord, err := getTemplateImageJobRecordByID(ctx, jobID)
-	if err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":        JobStatusFailed,
-			"phase":         JobPhaseCreatingTemplate,
-			"progress":      100,
-			"error_message": fmt.Sprintf("load template image job before replica creation: %v", err),
-		})
-		return err
-	}
 	if jobRecord.Operation == JobOperationRedo {
 		existingReplicas, listErr := ListReplicas(ctx, req.TemplateID)
 		if listErr == nil {
@@ -157,19 +177,7 @@ func finishTemplateImageJobAfterArtifact(
 			return listErr
 		}
 	}
-	registryCtx, endRegistry := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateRegistry,
-		telemetry.Str(telemetry.AttrJobID, jobID),
-		telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
-	)
-	var info *TemplateInfo
-	storedReq, registryErr := normalizeStoredTemplateRequest(generatedReq, true)
-	if registryErr == nil {
-		_, registryErr = ensureTemplateDefinitionWithOptions(registryCtx, req.TemplateID, storedReq, generatedReq.InstanceType, constants.GetAppSnapshotVersion(generatedReq.Annotations), definitionCreateOptions{
-			StorageBackend: req.Backend,
-		})
-	}
-	endRegistry(registryErr)
-	if registryErr != nil {
+	if registryErr := register(); registryErr != nil {
 		err = registryErr
 		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
 			"status":          JobStatusFailed,
@@ -181,12 +189,14 @@ func finishTemplateImageJobAfterArtifact(
 		return err
 	}
 
-	logger.Infof("template definition written; creating replicas on %d node(s)", len(readyTargets))
-	replicas, persistErr := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
-		TrackBuild: true,
-		ArtifactID: artifact.ArtifactID,
-		JobID:      jobID,
-	})
+	var info *TemplateInfo
+	var replicas []ReplicaStatus
+	var persistErr error
+	if pipeline != nil {
+		replicas, persistErr = pipeline.finish(ctx)
+	} else {
+		replicas, persistErr = createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, opts)
+	}
 	claimWarning := ""
 	endFinalize := func(error) {}
 	finalizeCtx := ctx

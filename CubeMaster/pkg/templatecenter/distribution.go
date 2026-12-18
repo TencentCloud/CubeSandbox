@@ -255,7 +255,11 @@ func jfsRedoCleanupLocators(templateID string, replicas []models.TemplateReplica
 	return locators
 }
 
-func distributeRootfsArtifact(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string) (readyTargets []*node.Node, expected, ready, failed int32, err error) {
+func distributeRootfsArtifact(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string) ([]*node.Node, int32, int32, int32, error) {
+	return distributeForBuild(ctx, req, generatedReq, artifact, templateID, jobID, nil)
+}
+
+func distributeForBuild(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, pipeline *replicaPipeline) (readyTargets []*node.Node, expected, ready, failed int32, err error) {
 	ctx, endDistribute := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateDistribute,
 		distributeSpanAttrs(artifact, templateID, jobID)...)
 	defer func() { endDistribute(err) }()
@@ -294,7 +298,7 @@ func distributeRootfsArtifact(ctx context.Context, req *types.CreateTemplateFrom
 	// scope, the locality caches, and the UI all read those rows. Artifact
 	// placement rows are still recorded for every node so cleanup reaches
 	// all ext4 copies and the backfill sweep can tell coverage from gaps.
-	return distributeRootfsArtifactToNodesCore(ctx, req, generatedReq, artifact, templateID, jobID, targets, jobReplicaWrite(backend))
+	return distributeRootfsArtifactToNodesCore(ctx, req, generatedReq, artifact, templateID, jobID, targets, jobReplicaWrite(backend), pipeline)
 }
 
 func stampCubestorDirectDownloadURL(ctx context.Context, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact) {
@@ -385,12 +389,12 @@ func distributionWorkerCount() int {
 func distributeRootfsArtifactToNodes(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, targets []*node.Node, write replicaWrite) ([]*node.Node, int32, int32, int32, error) {
 	ctx, endDistribute := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateDistribute,
 		distributeSpanAttrs(artifact, templateID, jobID)...)
-	readyTargets, expected, ready, failed, err := distributeRootfsArtifactToNodesCore(ctx, req, generatedReq, artifact, templateID, jobID, targets, write)
+	readyTargets, expected, ready, failed, err := distributeRootfsArtifactToNodesCore(ctx, req, generatedReq, artifact, templateID, jobID, targets, write, nil)
 	endDistribute(err)
 	return readyTargets, expected, ready, failed, err
 }
 
-func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, targets []*node.Node, write replicaWrite) ([]*node.Node, int32, int32, int32, error) {
+func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, targets []*node.Node, write replicaWrite, pipeline *replicaPipeline) ([]*node.Node, int32, int32, int32, error) {
 	// Always give Cubelets the CubeMaster download endpoint. That keeps the
 	// node-facing address uniform across local-disk and S3-backed artifacts and
 	// stays valid on nodes that cannot reach the object-store endpoint.
@@ -414,95 +418,108 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 	if directURL := artifactDirectDownloadURL(ctx, artifact); directURL != "" {
 		spec.Annotations[constants.CubeAnnotationRootfsArtifactDirectURL] = directURL
 	}
-	expected := int32(len(targets))
-	ready := int32(0)
-	failed := int32(0)
-	var firstErr error
+	// Distribution and snapshot share the same worker budget. The mutex
+	// protects counters only: neither RPCs nor database writes hold it.
 	var lock sync.Mutex
-	sem := make(chan struct{}, distributionWorkerCount())
-	var wg sync.WaitGroup
+	var firstErr error
+	var failed int32
 	readyTargets := make([]*node.Node, 0, len(targets))
-	for _, target := range targets {
-		target := target
+	runDistributionWorkers(ctx, targets, templateID, jobID, distributionWorkerCount(), func(target *node.Node) {
+		err := distributeNode(ctx, target, spec, templateID, jobID, req.InstanceType, generatedReq, write)
+		lock.Lock()
+		if err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			readyTargets = append(readyTargets, target)
+		}
+		lock.Unlock()
+		if err == nil && pipeline != nil {
+			pipeline.snapshot(target)
+		}
+	})
+	if firstErr == nil {
+		firstErr = ctx.Err()
+	}
+	return readyTargets, int32(len(targets)), int32(len(readyTargets)), failed, firstErr
+}
+
+func runDistributionWorkers(ctx context.Context, targets []*node.Node, templateID, jobID string, limit int, run func(*node.Node)) {
+	var wg sync.WaitGroup
+	work := make(chan *node.Node)
+	for range min(len(targets), limit) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, endSlot := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateNodeSlot,
-				telemetry.Str(telemetry.AttrNodeID, target.ID()),
-				telemetry.Str(telemetry.AttrJobID, jobID),
-				telemetry.Str(telemetry.AttrTemplateID, templateID),
-			)
-			sem <- struct{}{}
-			endSlot(nil)
-			defer func() { <-sem }()
-
-			rpcCtx, rpcSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateNodeImage,
-				telemetry.Str(telemetry.AttrNodeID, target.ID()),
-				telemetry.Str(telemetry.AttrArtifactID, artifact.ArtifactID),
-				telemetry.Str(telemetry.AttrJobID, jobID),
-				telemetry.Str(telemetry.AttrTemplateID, templateID),
-			)
-			var replica ReplicaStatus
-			if write != replicaWriteNone {
-				replica = buildReplicaForDistribution(target, generatedReq, artifact.ArtifactID, jobID)
-			}
-			rpcCtx = cubelet.WithBuildJobID(rpcCtx, jobID)
-			rsp, err := cubelet.CreateImage(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &imagev1.CreateImageRequest{
-				RequestID: uuid.New().String(),
-				Spec:      spec,
-			})
-			if err != nil {
-				rpcSpan.End(err)
-			} else {
-				rpcSpan.EndCode(int(rsp.GetRet().GetRetCode()))
-			}
-			lock.Lock()
-			defer lock.Unlock()
-			if err != nil {
-				failed++
-				replica.Phase = ReplicaPhaseFailed
-				replica.ErrorMessage = err.Error()
-				if firstErr == nil {
-					firstErr = err
+			for target := range work {
+				if ctx.Err() != nil {
+					return
 				}
-				write.persist(ctx, templateID, generatedReq, replica)
-				return
-			}
-			if rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
-				failed++
-				replica.Phase = ReplicaPhaseFailed
-				if firstErr == nil {
-					if rsp.GetRet() != nil {
-						firstErr = fmt.Errorf("cubelet create image on %s failed: %s", target.HostIP(), rsp.GetRet().GetRetMsg())
-					} else {
-						firstErr = fmt.Errorf("cubelet create image on %s returned empty ret", target.HostIP())
-					}
-				}
-				if rsp.GetRet() != nil {
-					replica.ErrorMessage = rsp.GetRet().GetRetMsg()
-				} else {
-					replica.ErrorMessage = "empty create image response"
-				}
-				write.persist(ctx, templateID, generatedReq, replica)
-				return
-			}
-			replica.Phase = ReplicaPhaseDistributed
-			replica.CleanupRequired = false
-			replica.LastErrorPhase = ""
-			replica.ErrorMessage = ""
-			ready++
-			readyTargets = append(readyTargets, target)
-			write.persist(ctx, templateID, generatedReq, replica)
-			// Record physical placement independently of the replica lifecycle so
-			// last-owner-cleanup / GC can later reach this node even after the
-			// replica row is removed (FIX-1).
-			if err := upsertArtifactNodePlacement(ctx, artifact.ArtifactID, target.ID(), target.HostIP(), req.InstanceType); err != nil {
-				// Non-fatal: placement is a cleanup optimisation, not a
-				// correctness gate for distribution. Backfill/GC reconcile later.
-				log.G(ctx).Warnf("record artifact placement %s on node %s failed: %v", artifact.ArtifactID, target.ID(), err)
+				run(target)
 			}
 		}()
 	}
+dispatch:
+	for _, target := range targets {
+		_, endSlot := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateNodeSlot,
+			telemetry.Str(telemetry.AttrNodeID, target.ID()),
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Str(telemetry.AttrTemplateID, templateID))
+		select {
+		case work <- target:
+			endSlot(nil)
+		case <-ctx.Done():
+			endSlot(ctx.Err())
+			break dispatch
+		}
+	}
+	close(work)
 	wg.Wait()
-	return readyTargets, expected, ready, failed, firstErr
+}
+
+func distributeNode(ctx context.Context, target *node.Node, spec *imagev1.ImageSpec, templateID, jobID, instanceType string, generatedReq *types.CreateCubeSandboxReq, write replicaWrite) error {
+	rpcCtx, span := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateNodeImage,
+		telemetry.Str(telemetry.AttrNodeID, target.ID()),
+		telemetry.Str(telemetry.AttrArtifactID, spec.Image),
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, templateID),
+	)
+	var replica ReplicaStatus
+	if write != replicaWriteNone {
+		replica = buildReplicaForDistribution(target, generatedReq, spec.Image, jobID)
+	}
+	rpcCtx = cubelet.WithBuildJobID(rpcCtx, jobID)
+	rsp, err := cubelet.CreateImage(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &imagev1.CreateImageRequest{
+		RequestID: uuid.New().String(), Spec: spec,
+	})
+	if err != nil {
+		span.End(err)
+		replica.ErrorMessage = err.Error()
+	} else {
+		span.EndCode(int(rsp.GetRet().GetRetCode()))
+		switch {
+		case rsp.GetRet() == nil:
+			err = fmt.Errorf("cubelet create image on %s returned empty ret", target.HostIP())
+			replica.ErrorMessage = "empty create image response"
+		case int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success):
+			replica.ErrorMessage = rsp.GetRet().GetRetMsg()
+			err = fmt.Errorf("cubelet create image on %s failed: %s", target.HostIP(), replica.ErrorMessage)
+		}
+	}
+	if err != nil {
+		replica.Phase = ReplicaPhaseFailed
+		write.persist(ctx, templateID, generatedReq, replica)
+		return err
+	}
+	replica.Phase = ReplicaPhaseDistributed
+	replica.CleanupRequired = false
+	replica.LastErrorPhase = ""
+	write.persist(ctx, templateID, generatedReq, replica)
+	// Physical placement outlives the replica row and is needed by artifact GC.
+	if err := upsertArtifactNodePlacement(ctx, spec.Image, target.ID(), target.HostIP(), instanceType); err != nil {
+		log.G(ctx).Warnf("record artifact placement %s on node %s failed: %v", spec.Image, target.ID(), err)
+	}
+	return nil
 }

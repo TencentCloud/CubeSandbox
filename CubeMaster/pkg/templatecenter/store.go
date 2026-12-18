@@ -956,7 +956,12 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 		}
 	}
 	wg.Wait()
-	spanErr = persistErr
+	spanErr = finishReplicaFanout(ctx, templateID, replicas, envdVersions, persistErr)
+	return replicas, persistErr
+}
+
+func finishReplicaFanout(ctx context.Context, templateID string, replicas []ReplicaStatus, envdVersions []nodeEnvdVersion, persistErr error) error {
+	spanErr := persistErr
 	if spanErr == nil {
 		for _, replica := range replicas {
 			if replica.Status != ReplicaStatusReady {
@@ -972,7 +977,7 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 			log.G(ctx).Warnf("persist template envd version fail, template=%s err=%v", templateID, err)
 		}
 	}
-	return replicas, persistErr
+	return spanErr
 }
 
 type nodeEnvdVersion struct {
