@@ -4,7 +4,7 @@ import json
 import re
 import unittest
 
-from generate_dashboards import CHART, COMPONENT_JOBS, LEVELS, ROOT, SOURCE, components_dashboard, dashboard, network_dashboard
+from generate_dashboards import CHART, COMPONENT_JOBS, LEVELS, ROOT, SOURCE, components_dashboard, dashboard, network_dashboard, traces_dashboard
 
 
 def iter_panels(panels):
@@ -188,11 +188,45 @@ class DashboardTests(unittest.TestCase):
             if not name.startswith("cubesandbox-logs"):
                 self.assertTrue(any(u.startswith("/d/cubesandbox-logs") for u in urls), name)
 
+    def test_traces_dashboard(self):
+        from urllib.parse import parse_qs, urlparse
+
+        doc = json.loads((SOURCE / "cubesandbox-traces.json").read_text())
+        self.assertEqual(doc, traces_dashboard())
+        self.assertEqual((SOURCE / "cubesandbox-traces.json").read_bytes(), (CHART / "cubesandbox-traces.json").read_bytes())
+        self.assertEqual([v["name"] for v in doc["templating"]["list"]], ["datasource", "tempo", "cluster", "service", "sandbox_id"])
+        tempo_tables = 0
+        for panel in doc["panels"]:
+            for target in panel.get("targets", []):
+                if panel["datasource"]["type"] == "tempo":
+                    self.assertEqual(target["queryType"], "traceql")
+                    if "sandbox_id" in target["query"]:
+                        self.assertIn("${sandbox_id:doublequote}", target["query"])
+                        self.assertNotIn('"${sandbox_id:doublequote}"', target["query"])
+                else:
+                    self.assertIn("traces_span_metrics_", target["expr"])
+                    self.assertNotIn('label_replace(', target["expr"])
+                    self.assertNotIn(':regex', target["expr"])
+            if panel.get("datasource", {}).get("type") == "tempo" and panel["type"] == "table":
+                tempo_tables += 1
+                overrides = panel["fieldConfig"]["overrides"]
+                self.assertEqual(len(overrides), 1)
+                self.assertEqual(overrides[0]["matcher"], {"id": "byRegexp", "options": "^[Tt]race[ _]?[Ii][Dd]$"})
+                link_url = overrides[0]["properties"][0]["value"][0]["url"]
+                parsed = urlparse(link_url)
+                self.assertEqual(parsed.path, "/explore")
+                panes = json.loads(parse_qs(parsed.query)["panes"][0])
+                self.assertEqual(panes["a"]["datasource"], "${tempo:percentencode}")
+                self.assertEqual(panes["a"]["queries"][0]["query"], "${__value.raw:percentencode}")
+                self.assertEqual(panes["a"]["range"], {"from": "${__from}", "to": "${__to}"})
+        self.assertEqual(tempo_tables, 2)
+        self.assertTrue(any(link["url"].startswith("/explore?schemaVersion=1&panes=") for link in doc["links"]))
+
     def test_deployment_assets_are_wired(self):
         for filename in ("CubeObservability/Dockerfile", "deploy/one-click/build-release-bundle.sh",
                          "deploy/one-click/observability/grafana/install.sh", "deploy/kubernetes/chart/templates/observability.yaml"):
             content = (ROOT / filename).read_text()
-            for level in (*LEVELS, "components", "network"):
+            for level in (*LEVELS, "components", "network", "traces"):
                 self.assertIn("cubesandbox-" + level, content, filename)
         self.assertFalse((SOURCE / "cubesandbox-host-sandbox.json").exists())
 

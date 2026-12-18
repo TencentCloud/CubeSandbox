@@ -448,3 +448,254 @@ if grep -Fq 'CUBE_GRAFANA_ADMIN_PASSWORD' "${graf_key_err}"; then
 fi
 
 echo "OK component metrics follow deploy role and installed units, and component logs are opt-in"
+
+if grep -Fq 'otlp/traces' "${default_out}"; then
+  fail "traces must be opt-in"
+fi
+render_components "${TMP_DIR}/traces.yaml" CUBE_TRACES_ENABLED=1 \
+  CUBE_TRACES_OTLP_ENDPOINT=http://10.0.0.5:4417 || fail "traces render failed"
+grep -Fq 'endpoint: 127.0.0.1:4317' "${TMP_DIR}/traces.yaml" || fail "traces gRPC receiver must listen on loopback"
+grep -Fq 'endpoint: 127.0.0.1:4318' "${TMP_DIR}/traces.yaml" || fail "traces HTTP receiver must listen on loopback for CubeProxy"
+grep -Fq 'endpoint: "http://10.0.0.5:4417"' "${TMP_DIR}/traces.yaml" || fail "traces exporter endpoint missing"
+grep -Fq 'insecure: true' "${TMP_DIR}/traces.yaml" || fail "an http:// traces endpoint must disable TLS"
+grep -Fq 'exporters: [otlp/traces, spanmetrics]' "${TMP_DIR}/traces.yaml" || fail "span metrics must feed the metrics exporter"
+if render_components "${TMP_DIR}/traces-missing.yaml" CUBE_TRACES_ENABLED=1; then
+  fail "traces without an endpoint must be rejected"
+fi
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+  CUBE_TRACES_ENABLED=1 CUBE_TRACES_OTLP_ENDPOINT=http://10.0.0.5:4417 \
+  CUBE_OTEL_CONFIG_OUTPUT="${TMP_DIR}/traces-only.yaml" \
+  bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "traces-only render failed"
+grep -Fq 'exporters: [otlp/traces]' "${TMP_DIR}/traces-only.yaml" || fail "traces-only pipeline must omit spanmetrics"
+if command -v otelcol-contrib >/dev/null 2>&1; then
+  otelcol-contrib validate --config="file:${TMP_DIR}/traces.yaml" >/dev/null || fail "traces Collector config is invalid"
+  otelcol-contrib validate --config="file:${TMP_DIR}/traces-only.yaml" >/dev/null || fail "traces-only Collector config is invalid"
+fi
+
+traces_all="${TMP_DIR}/traces-all"
+mkdir -p "${traces_all}"
+(
+  cd "${traces_all}"
+  env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+    ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+    CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+    CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+    CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${traces_all}/grafana" \
+    CUBE_TRACES_ENABLED=1 CUBE_TEMPO_RETENTION_PERIOD=2d \
+    bash "${OBS_INSTALLER}" render all >"${TMP_DIR}/traces-all.out" 2>&1
+) || fail "render all with traces failed"
+grep -Fq 'endpoint: "http://127.0.0.1:4417"' "${traces_all}/cubesandbox-otelcol.yaml" || \
+  fail "all-in-one traces must default to the bundled Tempo"
+grep -Fq 'block_retention: 48h' "${traces_all}/cubesandbox-tempo.yaml" || fail "Tempo retention must convert days to hours"
+grep -Fq 'endpoint: 127.0.0.1:4417' "${traces_all}/cubesandbox-tempo.yaml" || fail "Tempo OTLP receiver must bind loopback by default when node IP is loopback"
+grep -Fq 'type: tempo' "${traces_all}/grafana/provisioning/datasources/cubesandbox.yaml" || fail "Tempo datasource missing"
+[[ -s "${traces_all}/grafana/dashboards/cubesandbox-traces.json" ]] || fail "traces dashboard missing"
+if grep -Fq 'type: tempo' "${grafana_output}/provisioning/datasources/cubesandbox.yaml" ||
+   [[ -e "${grafana_output}/dashboards/cubesandbox-traces.json" ]]; then
+  fail "Grafana must not provision Tempo or the traces dashboard with traces off"
+fi
+
+# External trace receiver without CUBE_GRAFANA_TEMPO_URL must not provision a
+# broken traces dashboard without its Tempo datasource; standalone grafana
+# render with bundled Tempo must default CUBE_GRAFANA_TEMPO_URL and ship both.
+graf_ext="${TMP_DIR}/grafana-traces-ext"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+  CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${graf_ext}" \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_TRACES_OTLP_ENDPOINT=http://10.0.0.99:4317 \
+  bash "${GRAFANA_INSTALLER}" render >/dev/null 2>&1 || fail "grafana render with external trace receiver failed"
+if grep -Fq 'type: tempo' "${graf_ext}/provisioning/datasources/cubesandbox.yaml" ||
+   [[ -e "${graf_ext}/dashboards/cubesandbox-traces.json" ]]; then
+  fail "external trace receiver without CUBE_GRAFANA_TEMPO_URL must not provision Tempo datasource or traces dashboard"
+fi
+graf_standalone="${TMP_DIR}/grafana-traces-standalone"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+  CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${graf_standalone}" \
+  CUBE_TRACES_ENABLED=1 \
+  bash "${GRAFANA_INSTALLER}" render >/dev/null 2>&1 || fail "standalone grafana render with traces failed"
+grep -Fq 'type: tempo' "${graf_standalone}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "standalone grafana render with traces must default Tempo datasource"
+[[ -s "${graf_standalone}/dashboards/cubesandbox-traces.json" ]] || \
+  fail "standalone grafana render with traces must provision traces dashboard"
+if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+  CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${TMP_DIR}/grafana-bad-traces" \
+  CUBE_TRACES_ENABLED=yes \
+  bash "${GRAFANA_INSTALLER}" render >/dev/null 2>&1; then
+  fail "grafana render must reject non-boolean CUBE_TRACES_ENABLED"
+fi
+graf_traces_off="${TMP_DIR}/grafana-traces-off-with-url"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+  CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${graf_traces_off}" \
+  CUBE_TRACES_ENABLED=0 \
+  CUBE_GRAFANA_TEMPO_URL=http://10.0.0.10:3200 \
+  bash "${GRAFANA_INSTALLER}" render >/dev/null 2>&1 || fail "grafana render with traces off and stale tempo URL failed"
+if grep -Fq 'type: tempo' "${graf_traces_off}/provisioning/datasources/cubesandbox.yaml" ||
+   [[ -e "${graf_traces_off}/dashboards/cubesandbox-traces.json" ]]; then
+  fail "traces disabled must not provision Tempo datasource or traces dashboard even if CUBE_GRAFANA_TEMPO_URL is set"
+fi
+
+# Remote-write mode spanmetrics must still attach resource/metrics (cluster label).
+rw_traces_out="${TMP_DIR}/traces-rw.yaml"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+  CUBE_SYSTEMD_UNIT_DIR="${TMP_DIR}/no-units" \
+  CUBE_OTEL_CONFIG_OUTPUT="${rw_traces_out}" \
+  CUBE_METRICS_REMOTE_WRITE_URL=http://10.0.0.5:9092/api/v1/write \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_TRACES_OTLP_ENDPOINT=http://10.0.0.5:4417 \
+  bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "remote-write traces render failed"
+grep -Fq 'resource/metrics:' "${rw_traces_out}" || fail "remote-write traces render missing resource/metrics processor"
+awk '/metrics\/spanmetrics:/,/exporters:/' "${rw_traces_out}" | grep -Fq 'resource/metrics' || \
+  fail "spanmetrics pipeline in remote-write mode must include resource/metrics"
+
+# Tempo OTLP default bind follows private CUBE_SANDBOX_NODE_IP and falls back to loopback.
+assert_tempo_listen() {
+  local expected="$1"
+  shift
+  local actual
+  actual="$(env -i PATH="${PATH}" "$@" bash -c 'source "$1"; obs_tempo_otlp_listen_address' _ "${OBS_COMMON}")"
+  [[ "${actual}" == "${expected}" ]] || fail "expected tempo listen ${expected}, got ${actual} (env: $*)"
+}
+assert_tempo_listen "10.0.0.10:4417" CUBE_SANDBOX_NODE_IP=10.0.0.10
+assert_tempo_listen "127.0.0.1:4417" CUBE_SANDBOX_NODE_IP=198.51.100.10
+assert_tempo_listen "127.0.0.1:4417"
+assert_tempo_listen "10.0.0.10:4517" CUBE_TEMPO_OTLP_LISTEN_ADDRESS=10.0.0.10:4517
+
+# Topology guards for one-click cvm/auto when CUBE_TRACES_OTLP_ENDPOINT is empty:
+# 1. Control node with external metrics backend must fail loudly.
+if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=control \
+  ONE_CLICK_CONTROL_PLANE_IP=10.0.0.10 \
+  CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://10.0.0.20:9092/api/v1/otlp \
+  CUBE_TRACES_ENABLED=1 \
+  bash "${OBS_INSTALLER}" auto >/dev/null 2>&1; then
+  fail "control node with external metrics backend and no CUBE_TRACES_OTLP_ENDPOINT must fail"
+fi
+# 2. Control node in explicit cvm (collector-only) mode has no local bundled Tempo and must fail.
+if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=control \
+  ONE_CLICK_OBSERVABILITY_ROLE=cvm \
+  ONE_CLICK_CONTROL_PLANE_IP=10.0.0.10 \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_OTEL_CONFIG_OUTPUT="${TMP_DIR}/cvm-control-no-tempo.yaml" \
+  bash "${OBS_INSTALLER}" cvm render >/dev/null 2>&1; then
+  fail "control node in cvm mode without CUBE_TRACES_OTLP_ENDPOINT must fail"
+fi
+# 3. Compute node pointing at the control plane's bundled Prometheus still derives control-plane Tempo.
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=compute \
+  ONE_CLICK_OBSERVABILITY_ROLE=cvm \
+  ONE_CLICK_CONTROL_PLANE_IP=10.0.0.10 \
+  CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://10.0.0.10:9092/api/v1/otlp \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_OTEL_CONFIG_OUTPUT="${TMP_DIR}/cvm-compute-bundled.yaml" \
+  bash "${OBS_INSTALLER}" cvm render >/dev/null || \
+  fail "compute node with control-plane bundled Prometheus must derive control-plane Tempo"
+grep -Fq 'endpoint: "http://10.0.0.10:4417"' "${TMP_DIR}/cvm-compute-bundled.yaml" || \
+  fail "compute node cvm render must derive control-plane Tempo OTLP endpoint"
+# 4. Compute node pointing at a truly external metrics backend has no bundled Tempo and must fail.
+if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=compute \
+  ONE_CLICK_OBSERVABILITY_ROLE=cvm \
+  ONE_CLICK_CONTROL_PLANE_IP=10.0.0.10 \
+  CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://10.0.0.20:9092/api/v1/otlp \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_OTEL_CONFIG_OUTPUT="${TMP_DIR}/cvm-compute-ext.yaml" \
+  bash "${OBS_INSTALLER}" cvm render >/dev/null 2>&1; then
+  fail "compute node with external metrics backend and no CUBE_TRACES_OTLP_ENDPOINT must fail"
+fi
+
+# Status on a compute node (no local Tempo unit) must skip Tempo rather than reporting [DOWN].
+status_compute="$(env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=compute \
+  ONE_CLICK_CONTROL_PLANE_IP=10.0.0.10 \
+  CUBE_SYSTEMD_UNIT_DIR="${TMP_DIR}/no-units" \
+  CUBE_TRACES_ENABLED=1 \
+  bash "${OBS_INSTALLER}" status 2>/dev/null || true)"
+grep -Fq '[SKIP] Tempo Server' <<< "${status_compute}" || \
+  fail "compute-node status without local Tempo unit must skip Tempo (got: ${status_compute})"
+if grep -Fq '[DOWN] Tempo Server' <<< "${status_compute}"; then
+  fail "compute-node status must not report Tempo DOWN when Tempo is not installed locally"
+fi
+echo "OK traces are opt-in, bundle Tempo, and provision the traces dashboard"
+
+# External trace auth headers on otelcol and Grafana datasource correlation.
+render_components "${TMP_DIR}/traces-auth.yaml" \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_TRACES_OTLP_ENDPOINT=https://apm.example.com:4317 \
+  CUBE_TRACES_TOKEN=secret-tok \
+  CUBE_TRACES_TENANT_ID=tenant-a || fail "traces auth render failed"
+grep -Fq 'Authorization: "Bearer secret-tok"' "${TMP_DIR}/traces-auth.yaml" || \
+  fail "traces token must render Authorization header"
+grep -Fq 'X-Scope-OrgID: "tenant-a"' "${TMP_DIR}/traces-auth.yaml" || \
+  fail "traces tenant must render X-Scope-OrgID header"
+if command -v otelcol-contrib >/dev/null 2>&1; then
+  otelcol-contrib validate --config="file:${TMP_DIR}/traces-auth.yaml" >/dev/null || \
+    fail "authenticated traces Collector config is invalid"
+fi
+if render_components "${TMP_DIR}/traces-auth-conflict.yaml" \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_TRACES_OTLP_ENDPOINT=https://apm.example.com:4317 \
+  CUBE_TRACES_AUTHORIZATION="Bearer a" \
+  CUBE_TRACES_TOKEN="b"; then
+  fail "setting both CUBE_TRACES_AUTHORIZATION and CUBE_TRACES_TOKEN must fail"
+fi
+if grep -Fq 'headers:' "${TMP_DIR}/traces.yaml"; then
+  fail "unauthenticated traces render must not emit headers"
+fi
+
+graf_corr="${TMP_DIR}/grafana-corr"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+  CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${graf_corr}" \
+  CUBE_LOGS_ENABLED=1 \
+  CUBE_TRACES_ENABLED=1 \
+  bash "${GRAFANA_INSTALLER}" render >/dev/null 2>&1 || fail "grafana correlation render failed"
+grep -Fq 'datasourceUid: tempo' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Loki datasource must link to Tempo when both logs and traces are enabled"
+grep -Fq 'url: "$${__value.raw}"' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Loki derivedFields URL must escape dollar for Grafana provisioning"
+grep -Fq 'tracesToLogsV2:' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Tempo datasource must include tracesToLogsV2 when Loki is enabled"
+grep -Fq 'query: '\''{cubesandbox_cluster_id=~".+"} |= "$${__trace.traceId}"'\''' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Tempo tracesToLogsV2 query must escape dollar for Grafana provisioning"
+grep -Fq 'tracesToMetrics:' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Tempo datasource must include tracesToMetrics"
+grep -Fq 'traces_span_metrics_calls_total{$$__tags}' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Tempo tracesToMetrics query must escape dollar for Grafana provisioning"
+
+graf_ext_tempo="${TMP_DIR}/grafana-ext-tempo"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+  CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${graf_ext_tempo}" \
+  CUBE_LOGS_ENABLED=0 \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_TRACES_OTLP_ENDPOINT=https://apm.example.com:4317 \
+  CUBE_GRAFANA_TEMPO_URL=https://tempo.example.com:3200 \
+  CUBE_TRACES_AUTHORIZATION="Bearer ext-token" \
+  CUBE_TRACES_TENANT_ID="tenant-b" \
+  bash "${GRAFANA_INSTALLER}" render >/dev/null 2>&1 || fail "grafana external Tempo auth render failed"
+grep -Fq 'httpHeaderName1: "Authorization"' "${graf_ext_tempo}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "external Tempo datasource must include Authorization header name"
+grep -Fq 'httpHeaderValue1: "Bearer ext-token"' "${graf_ext_tempo}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "external Tempo datasource must include Authorization header value"
+grep -Fq 'httpHeaderName2: "X-Scope-OrgID"' "${graf_ext_tempo}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "external Tempo datasource must include X-Scope-OrgID header name"
+grep -Fq 'httpHeaderValue2: "tenant-b"' "${graf_ext_tempo}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "external Tempo datasource must include X-Scope-OrgID header value"
+if grep -Fq 'tracesToLogsV2:' "${graf_ext_tempo}/provisioning/datasources/cubesandbox.yaml"; then
+  fail "Tempo datasource must omit tracesToLogsV2 when logs are disabled"
+fi
+echo "OK trace auth headers and Grafana datasource correlation validated"

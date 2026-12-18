@@ -204,38 +204,23 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 
 ### OpenTelemetry 链路追踪（可选）
 
-链路追踪默认关闭。请在**安装前**在 `.env` 中设置 `OTEL_EXPORTER_OTLP_ENDPOINT`，然后（重新）执行 `install.sh` 生效——全新安装与升级同样适用。
+链路追踪默认关闭。在 `install.sh` 同级 `.env` 中随可观测栈一并开启，再（重新）执行 `sudo ./install.sh`：
 
-也可设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`。两者同时设置时，traces 专用地址优先；两个值都为空时才关闭追踪。
-
-接收端是外部自备的 OTLP/**gRPC** 接收器——OpenTelemetry Collector 或 Tempo 的 OTLP/gRPC 接收端。明文场景下取值为 `http://<receiver-host>:<OTLP-gRPC-port>`，其中 `receiver-host` 与 `OTLP-gRPC-port` 是接收端实际的 IP 或 DNS 名以及 gRPC 监听端口。请填接收端的 OTLP/gRPC 地址，而不是 Grafana/Tempo 的查询地址。例如：
-
-```bash
-OTEL_EXPORTER_OTLP_ENDPOINT=http://10.0.0.5:4317
-# 可选：按 10% 对根请求采样，同时保持跨服务父级采样决策一致
+```dotenv
+ONE_CLICK_ENABLE_OBSERVABILITY=1
+CUBE_TRACES_ENABLED=1
+# 可选：对之后新建的沙箱同时采集 cube-agent span
+# CUBE_TRACES_GUEST_ENABLED=1
+# 可选：按 10% 对新根请求采样，同时保持跨服务父级采样决策一致
 # OTEL_TRACES_SAMPLER=parentbased_traceidratio
 # OTEL_TRACES_SAMPLER_ARG=0.1
 ```
 
-安装器会把采样配置持久化到 `.one-click.env`。升级时省略这两个配置项会保留已安装的值。要恢复默认设置，请在 `.env` 中显式清空两项并重跑 `install.sh`。默认策略 `parentbased_always_on` 采集所有新根请求，并遵循上游的采样或不采样决定。
+- **开箱即用**：自动部署本机 Collector、首节点内置 Tempo 与 Grafana `cubesandbox-traces` 看板。仅在转发外部 OTLP/gRPC 接收端时才需设置 `CUBE_TRACES_OTLP_ENDPOINT`（设置后将跳过部署内置 Tempo）。
+- **重启影响**：切换追踪开关会重启一次 CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy 和 Cubelet。运行中的沙箱不受影响（存量 `CubeShim` 保持旧配置，新建沙箱自动生效）。显式设置的 `OTEL_EXPORTER_OTLP_*` 或 `CUBE_PROXY_OTEL_ENDPOINT` 直连地址不会被覆盖。
+- **关闭方式**：在 `.env` 中设置 `CUBE_TRACES_ENABLED=0` 并重跑 `sudo ./install.sh`（请勿用 `cp env.example .env` 覆盖现有 `.env`，否则会重置所有可选开关）。
 
-Span 来自沙箱生命周期各服务——CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet，以及由 Cubelet 启动的 CubeShim。各服务以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置共享的 `OTEL_SERVICE_NAME`。
-
-安装器会把 endpoint 持久化到 `.one-click.env`，各单元通过 `EnvironmentFile` 加载；重新执行安装后，CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet 会读到新值，因此已有沙箱的请求 span 也会导出。
-
-CubeShim 是例外：它是 Cubelet 为每个沙箱单独启动的进程，只有在新的 shim 进程启动时才继承 Cubelet 的环境变量，因此已在运行的 shim 会保留旧设置，只有新启动沙箱后 CubeShim 的 span 才生效。
-
-由于这两个 endpoint 是开关式配置项，若要关闭追踪，在 `.env` 中将 `OTEL_EXPORTER_OTLP_ENDPOINT=` 和 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=` 都设为空值并重新执行 `install.sh` 即可——请勿直接用 `cp env.example .env` 覆盖现有 `.env`，否则会把所有可选开关重置为默认值。
-
-one-click 可选安装的可观测性 Collector 默认不接收链路数据，请单独配置追踪接收端。
-
-要查看某个 trace，可在追踪后端按 trace ID 查询，或用 TraceQL，例如：
-
-```traceql
-{ resource.service.name = "cubelet" && name = "cubelet.sandbox.pause" }
-```
-
-被追踪的工作流以及如何解读 trace，见 [分布式链路追踪](../../docs/zh/guide/tracing.md)。
+采样策略、外部后端鉴权、直连导出及 Grafana / TraceQL 检索见[分布式链路追踪](../../docs/zh/guide/tracing.md)；端口与完整环境变量见[可观测性部署指南](../../docs/zh/guide/observability.md)。
 
 ## 目标机安装
 
