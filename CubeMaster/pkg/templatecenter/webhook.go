@@ -5,12 +5,44 @@ package templatecenter
 import (
 	"context"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 )
+
+const maxWebhookErrorMessageBytes = 4096
+
+// truncateWebhookErrorMessage caps errorMsg within maxBytes at a valid UTF-8
+// rune boundary so an oversized diagnostic string never causes Capture to
+// drop the entire template.lifecycle.build.failed event.
+func truncateWebhookErrorMessage(msg string, maxBytes int) string {
+	if len(msg) <= maxBytes && utf8.ValidString(msg) {
+		return msg
+	}
+	if !utf8.ValidString(msg) {
+		msg = strings.ToValidUTF8(msg, "\ufffd")
+	}
+	if len(msg) <= maxBytes {
+		return msg
+	}
+	const suffix = "...(truncated)"
+	if maxBytes <= len(suffix) {
+		return suffix[:maxBytes]
+	}
+	budget := maxBytes - len(suffix)
+	cut := 0
+	for cut < budget && cut < len(msg) {
+		_, size := utf8.DecodeRuneInString(msg[cut:])
+		if cut+size > budget {
+			break
+		}
+		cut += size
+	}
+	return msg[:cut] + suffix
+}
 
 var lifecyclePublisher webhook.PublisherHolder
 
@@ -29,7 +61,7 @@ type checkpointNotification struct {
 // request. Delivery disabled means no preparation at all: the fields would be
 // computed and dropped.
 func withCheckpointNotification(ctx context.Context, req *sandboxtypes.CreateCubeSandboxReq, sandboxID string) context.Context {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeCheckpointed) && !lifecyclePublisher.EnabledFor(webhook.TypeSnapshotCreated) {
 		return ctx
 	}
 	template, fields := webhook.PrepareLifecycle(req)
@@ -45,7 +77,7 @@ func checkpointNotificationFrom(ctx context.Context) (checkpointNotification, bo
 }
 
 func publishCheckpoint(ctx context.Context) {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeCheckpointed) {
 		return
 	}
 	if notification, ok := checkpointNotificationFrom(ctx); ok {
@@ -55,7 +87,7 @@ func publishCheckpoint(ctx context.Context) {
 
 // PublishTemplateBuildStarted publishes the template.lifecycle.build.started event.
 func PublishTemplateBuildStarted(ctx context.Context, templateID, buildID, sourceImageRef, instanceType, buildMode string) {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeTemplateBuildStarted) {
 		return
 	}
 	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
@@ -68,7 +100,7 @@ func PublishTemplateBuildStarted(ctx context.Context, templateID, buildID, sourc
 
 // PublishTemplateBuildCompleted publishes the template.lifecycle.build.completed event.
 func PublishTemplateBuildCompleted(ctx context.Context, templateID, buildID, sourceImageRef, instanceType, buildMode, artifactID string, readyNodeCount int32) {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeTemplateBuildCompleted) {
 		return
 	}
 	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
@@ -84,14 +116,14 @@ func PublishTemplateBuildCompleted(ctx context.Context, templateID, buildID, sou
 
 // PublishTemplateBuildFailed publishes the template.lifecycle.build.failed event.
 func PublishTemplateBuildFailed(ctx context.Context, templateID, buildID, sourceImageRef, instanceType, buildMode, errorMsg string) {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeTemplateBuildFailed) {
 		return
 	}
 	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
 		SourceImageRef: sourceImageRef,
 		InstanceType:   instanceType,
 		BuildMode:      buildMode,
-		ErrorMsg:       errorMsg,
+		ErrorMsg:       truncateWebhookErrorMessage(errorMsg, maxWebhookErrorMessageBytes),
 	})
 	lifecyclePublisher.PublishContext(webhook.WithBuildID(ctx, buildID), webhook.TypeTemplateBuildFailed, "", templateID, fields)
 }
@@ -109,10 +141,10 @@ func PublishTemplateBuildFailed(ctx context.Context, templateID, buildID, source
 // is a late or duplicate build.started, which the claim's terminal guard and
 // single-shot write prevent.
 func PublishTemplateBuildFailedForJob(ctx context.Context, jobID string) {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeTemplateBuildFailed) {
 		return
 	}
-	job, err := getTemplateImageJobRecordByID(ctx, jobID)
+	job, err := getTemplateImageJobWebhookRecordByID(ctx, jobID)
 	if err != nil {
 		log.G(ctx).Warnf("publish template build failed: load job fail: job_id=%s err=%v", jobID, err)
 		return
@@ -137,12 +169,7 @@ func PublishTemplateBuildFailedForJob(ctx context.Context, jobID string) {
 // a second or orphaned start. It is persisted before the event is published, so
 // a crash in between records a start the subscriber never received.
 func PublishTemplateBuildStartedForJob(ctx context.Context, jobID string) {
-	if !lifecyclePublisher.Enabled() {
-		return
-	}
-	job, err := getTemplateImageJobRecordByID(ctx, jobID)
-	if err != nil {
-		log.G(ctx).Warnf("publish template build started: load job fail: job_id=%s err=%v", jobID, err)
+	if !lifecyclePublisher.EnabledFor(webhook.TypeTemplateBuildStarted) {
 		return
 	}
 	claimed, err := claimBuildStartedAnnouncement(ctx, jobID)
@@ -151,6 +178,11 @@ func PublishTemplateBuildStartedForJob(ctx context.Context, jobID string) {
 		return
 	}
 	if !claimed {
+		return
+	}
+	job, err := getTemplateImageJobWebhookRecordByID(ctx, jobID)
+	if err != nil {
+		log.G(ctx).Warnf("publish template build started: load job fail: job_id=%s err=%v", jobID, err)
 		return
 	}
 	PublishTemplateBuildStarted(ctx, job.TemplateID, jobID, job.SourceImageRef, job.InstanceType, templateBuildMode(job))
@@ -166,10 +198,11 @@ func PublishTemplateBuildStartedForJob(ctx context.Context, jobID string) {
 // that finishes its build has redistributed the template onto its new node set,
 // which is exactly what the redistribution-only redo path reports.
 func publishTemplateBuildCompletionForJob(ctx context.Context, jobID, artifactID string) {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeTemplateBuildCompleted) &&
+		!lifecyclePublisher.EnabledFor(webhook.TypeTemplateMigrated) {
 		return
 	}
-	job, err := getTemplateImageJobRecordByID(ctx, jobID)
+	job, err := getTemplateImageJobWebhookRecordByID(ctx, jobID)
 	if err != nil {
 		log.G(ctx).Warnf("publish template build completed: load job fail: job_id=%s err=%v", jobID, err)
 		return
@@ -201,39 +234,39 @@ func templateBuildMode(job *models.TemplateImageJob) string {
 
 // failTemplateImageJob is the single "conditionally mark FAILED + publish if
 // transitioned" entry point for a build job. The conditional write
-// (failTemplateImageJobWhere) only touches a non-terminal row, so a job that
+// (transitionTemplateImageJob) only touches a non-terminal row, so a job that
 // already reached READY (or was failed by a concurrent writer) is left alone
 // and nothing is announced; build.failed is published only when this call was
 // the one that moved the row to FAILED.
 //
 // A missing row still returns the load error: a bad job id is not a lost race.
-func failTemplateImageJob(ctx context.Context, jobID string, values map[string]any) error {
-	failed, err := failTemplateImageJobWhere(ctx, jobID, values)
+func failTemplateImageJob(ctx context.Context, jobID string, values map[string]any) (bool, error) {
+	failed, err := transitionTemplateImageJob(ctx, jobID, JobStatusFailed, values)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !failed {
-		if _, loadErr := getTemplateImageJobRecordByID(ctx, jobID); loadErr != nil {
-			return loadErr
+		if _, loadErr := getTemplateImageJobWebhookRecordByID(ctx, jobID); loadErr != nil {
+			return false, loadErr
 		}
 		log.G(ctx).Warnf("template job is no longer active, FAILED write skipped: job_id=%s", jobID)
-		return nil
+		return false, nil
 	}
 	PublishTemplateBuildFailedForJob(ctx, jobID)
-	return nil
+	return true, nil
 }
 
 // FailTemplateImageJob is the exported form used by callers outside this
 // package (the builder callback and the forward-to-TC path) that share the
 // same conditional FAILED write + build.failed publish contract as local
-// build paths.
-func FailTemplateImageJob(ctx context.Context, jobID string, values map[string]any) error {
+// build paths. It reports whether this call transitioned the row to FAILED.
+func FailTemplateImageJob(ctx context.Context, jobID string, values map[string]any) (bool, error) {
 	return failTemplateImageJob(ctx, jobID, values)
 }
 
 // PublishTemplateDeleted publishes the template.lifecycle.deleted event.
 func PublishTemplateDeleted(ctx context.Context, templateID, instanceType string) {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeTemplateDeleted) {
 		return
 	}
 	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
@@ -246,7 +279,7 @@ func PublishTemplateDeleted(ctx context.Context, templateID, instanceType string
 // redo has redistributed a template to its new node set and the job reached a
 // terminal READY status.
 func PublishTemplateMigrated(ctx context.Context, templateID, buildID, instanceType string, readyNodeCount int32) {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeTemplateMigrated) {
 		return
 	}
 	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
@@ -261,7 +294,7 @@ func PublishTemplateMigrated(ctx context.Context, templateID, buildID, instanceT
 // It fires at the same boundary as sandbox.lifecycle.checkpointed: the snapshot
 // exists and the template row is READY.
 func PublishSnapshotCreated(ctx context.Context, snapshotID, sandboxID, templateID, backend string) {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeSnapshotCreated) {
 		return
 	}
 	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{
@@ -278,7 +311,7 @@ func PublishSnapshotCreated(ctx context.Context, snapshotID, sandboxID, template
 // previous instance_type/error_message parameters were only ever called with
 // empty strings, so the payload table promised a field that could never exist.
 func PublishSnapshotDeleted(ctx context.Context, snapshotID string) {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeSnapshotDeleted) {
 		return
 	}
 	lifecyclePublisher.PublishSnapshotContext(ctx, webhook.TypeSnapshotDeleted, "", "", snapshotID, webhook.LifecycleFields{})
@@ -286,7 +319,7 @@ func PublishSnapshotDeleted(ctx context.Context, snapshotID string) {
 
 // PublishSnapshotRollback publishes the template.lifecycle.snapshot.rollback.completed event.
 func PublishSnapshotRollback(ctx context.Context, snapshotID, sandboxID string, newGen uint32) {
-	if !lifecyclePublisher.Enabled() {
+	if !lifecyclePublisher.EnabledFor(webhook.TypeSnapshotRollback) {
 		return
 	}
 	fields := webhook.PrepareLifecycleFields(webhook.LifecycleFields{

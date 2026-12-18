@@ -596,14 +596,13 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	publishCheckpoint(ctx)
 	// The snapshot row is READY and its replica registered, so this is the
 	// boundary template.lifecycle.snapshot.created is contracted to fire on --
-	// the same moment as checkpointed, but identified by the snapshot instead of
-	// the sandbox so a subscriber can correlate it with snapshot.deleted.
-	// Notification absent means delivery was disabled when the job started, so
-	// there is nothing to publish and no identity to attribute it to.
+	// identified by snapshot_id so subscribers can correlate it with
+	// snapshot.deleted, carrying source template_id when known.
+	templateID := ""
 	if notification, ok := checkpointNotificationFrom(ctx); ok {
-		PublishSnapshotCreated(ctx, snapshotID, sandboxID, notification.templateID,
-			commitBackend)
+		templateID = notification.templateID
 	}
+	PublishSnapshotCreated(ctx, snapshotID, sandboxID, templateID, commitBackend)
 	logger.Infof("snapshot create finished successfully")
 	return nil
 }
@@ -1179,13 +1178,13 @@ func runSnapshotDeleteJob(ctx context.Context, jobID, snapshotID string) error {
 		return errors.Join(err, failSnapshotDeleteJob(ctx, jobID, snapshotID, err))
 	}
 	invalidateTemplateCaches(snapshotID)
+	PublishSnapshotDeleted(ctx, snapshotID)
 	// Mirror template delete: drop job rows so ListTemplates does not
 	// resurrect the snapshot from orphan job fallback entries.
 	if err := runTemplateJobCleanup(ctx, snapshotID); err != nil {
 		return err
 	}
 	success = true
-	PublishSnapshotDeleted(ctx, snapshotID)
 	return nil
 }
 

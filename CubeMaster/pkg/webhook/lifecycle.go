@@ -257,16 +257,26 @@ func mapLifecycle(c *CapturedEvent) *ProtocolEventData {
 	return p
 }
 
-type publisherSlot struct{ publisher Publisher }
+type publisherSlot struct {
+	publisher Publisher
+	mask      uint64
+}
 
 // PublisherHolder permits installation after background core initialization.
 type PublisherHolder struct{ slot atomic.Pointer[publisherSlot] }
 
 func (h *PublisherHolder) Set(p Publisher) {
-	if p == nil {
+	var mask uint64
+	switch v := p.(type) {
+	case nil, NopPublisher:
 		p = NopPublisher{}
+		mask = 0
+	case interface{ subscribedEventsMask() uint64 }:
+		mask = v.subscribedEventsMask()
+	default:
+		mask = ^uint64(0)
 	}
-	h.slot.Store(&publisherSlot{p})
+	h.slot.Store(&publisherSlot{publisher: p, mask: mask})
 }
 func (h *PublisherHolder) Publish(kind, sandbox, template string, f LifecycleFields) {
 	h.PublishContext(context.Background(), kind, sandbox, template, f)
@@ -274,11 +284,18 @@ func (h *PublisherHolder) Publish(kind, sandbox, template string, f LifecycleFie
 
 func (h *PublisherHolder) Enabled() bool {
 	s := h.slot.Load()
-	if s == nil {
+	return s != nil && s.mask != 0
+}
+
+// EnabledFor reports whether at least one installed subscription accepts
+// eventType (or whether a generic non-filtering publisher is installed).
+func (h *PublisherHolder) EnabledFor(eventType string) bool {
+	s := h.slot.Load()
+	if s == nil || s.mask == 0 {
 		return false
 	}
-	_, off := s.publisher.(NopPublisher)
-	return !off
+	bit := eventBit(eventType)
+	return bit != 0 && (s.mask&bit) != 0
 }
 func (h *PublisherHolder) PublishContext(ctx context.Context, kind, sandbox, template string, f LifecycleFields) {
 	h.publish(ctx, CaptureInput{Type: kind, SandboxID: sandbox, TemplateID: template, Fields: f})
@@ -306,10 +323,10 @@ func (h *PublisherHolder) PublishVolumeContext(ctx context.Context, kind, volume
 // differ only in which resource ids they carry.
 func (h *PublisherHolder) publish(ctx context.Context, in CaptureInput) {
 	s := h.slot.Load()
-	if s == nil {
+	if s == nil || s.mask == 0 {
 		return
 	}
-	if _, off := s.publisher.(NopPublisher); off {
+	if bit := eventBit(in.Type); bit != 0 && (s.mask&bit) == 0 {
 		return
 	}
 	in.ID = uuid.New()

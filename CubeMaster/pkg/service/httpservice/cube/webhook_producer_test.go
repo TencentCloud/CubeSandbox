@@ -138,6 +138,40 @@ func TestTemplateJobCallbackFailedPublishesOnce(t *testing.T) {
 	}
 }
 
+func TestTemplateJobCallbackFailedRejectsReadyJobWith409(t *testing.T) {
+	t.Setenv(constants.TemplateCallbackTokenEnv, "s3cret")
+	db := newTemplateCenterTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-cb-ready", TemplateID: "tpl-cb-ready", SourceImageRef: "registry/img:9",
+		InstanceType: "SA2", Operation: templatecenter.JobOperationCreate, Status: templatecenter.JobStatusReady,
+		AnnouncedStarted: true,
+	}).Error)
+	hookMu.Lock()
+	defer hookMu.Unlock()
+	rt, bodies := webhooktest.Runtime(t, webhook.TypeTemplateBuildFailed)
+	templatecenter.SetWebhookPublisher(rt.Publisher())
+	t.Cleanup(func() { templatecenter.SetWebhookPublisher(nil) })
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/internal/template/jobs/job-cb-ready/status",
+		strings.NewReader(`{"status":"FAILED","error_message":"late builder failure"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set(constants.TemplateCallbackTokenHeader, "s3cret")
+	c.Params = gin.Params{{Key: "job_id", Value: "job-cb-ready"}}
+	handleTemplateJobStatusCallback(c)
+
+	require.Equal(t, http.StatusConflict, w.Code)
+	var row models.TemplateImageJob
+	require.NoError(t, db.Where("job_id = ?", "job-cb-ready").First(&row).Error)
+	require.Equal(t, templatecenter.JobStatusReady, row.Status)
+	select {
+	case raw := <-bodies:
+		t.Fatalf("already-READY job must not publish build.failed, got %s", raw)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
 func newTemplateCenterTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	dbName := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"

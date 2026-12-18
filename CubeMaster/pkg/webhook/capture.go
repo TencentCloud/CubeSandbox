@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 )
 
 // Common identity strings are bounded separately from lifecycle field budgets.
@@ -50,22 +51,30 @@ func validateCapture(in CaptureInput) error {
 	if err := validateFields(in.Fields); err != nil {
 		return err
 	}
-	if in.ID == uuid.Nil || in.OccurredAt.IsZero() || !validType(in.Type) {
+	if in.ID == uuid.Nil || in.OccurredAt.IsZero() {
 		return ErrInvalidEvent
 	}
-	if IsSandboxEvent(in.Type) && strings.TrimSpace(in.SandboxID) == "" {
-		return ErrInvalidEvent
-	}
-	if IsTemplateEvent(in.Type) && strings.TrimSpace(in.TemplateID) == "" {
-		return ErrInvalidEvent
-	}
-	// A snapshot event is identified by the snapshot, not by a template: either
-	// id may be present, but a subscriber that filters on snapshot_id must never
-	// receive an event without one.
-	if IsSnapshotEvent(in.Type) && strings.TrimSpace(in.SnapshotID) == "" {
-		return ErrInvalidEvent
-	}
-	if IsVolumeEvent(in.Type) && strings.TrimSpace(in.VolumeID) == "" {
+	// Each category requires its own identifying id: a template event has no
+	// sandbox, a snapshot event has no template of its own, and a volume event
+	// carries only volume_id.
+	switch categoryOf(in.Type) {
+	case constants.WebhookCategorySandbox:
+		if strings.TrimSpace(in.SandboxID) == "" {
+			return ErrInvalidEvent
+		}
+	case constants.WebhookCategoryTemplate:
+		if strings.TrimSpace(in.TemplateID) == "" {
+			return ErrInvalidEvent
+		}
+	case constants.WebhookCategorySnapshot:
+		if strings.TrimSpace(in.SnapshotID) == "" {
+			return ErrInvalidEvent
+		}
+	case constants.WebhookCategoryVolume:
+		if strings.TrimSpace(in.VolumeID) == "" {
+			return ErrInvalidEvent
+		}
+	default:
 		return ErrInvalidEvent
 	}
 	if !in.Origin.Allows(in.Type) {

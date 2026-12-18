@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 )
 
 // Event is an immutable encoding shared by future delivery targets.
@@ -84,16 +85,24 @@ func RestoreEvent(s EventSnapshot) (*Event, error) {
 	}
 	// The identifying id depends on the category: a template event has no
 	// sandbox, a snapshot event has no template of its own.
-	if IsSandboxEvent(s.Type) && strings.TrimSpace(text["sandbox_id"]) == "" {
-		return nil, ErrInvalidEvent
-	}
-	if IsTemplateEvent(s.Type) && strings.TrimSpace(text["sandbox_template_id"]) == "" {
-		return nil, ErrInvalidEvent
-	}
-	if IsSnapshotEvent(s.Type) && strings.TrimSpace(text["snapshot_id"]) == "" {
-		return nil, ErrInvalidEvent
-	}
-	if IsVolumeEvent(s.Type) && strings.TrimSpace(text["volume_id"]) == "" {
+	switch categoryOf(s.Type) {
+	case constants.WebhookCategorySandbox:
+		if strings.TrimSpace(text["sandbox_id"]) == "" {
+			return nil, ErrInvalidEvent
+		}
+	case constants.WebhookCategoryTemplate:
+		if strings.TrimSpace(text["sandbox_template_id"]) == "" {
+			return nil, ErrInvalidEvent
+		}
+	case constants.WebhookCategorySnapshot:
+		if strings.TrimSpace(text["snapshot_id"]) == "" {
+			return nil, ErrInvalidEvent
+		}
+	case constants.WebhookCategoryVolume:
+		if strings.TrimSpace(text["volume_id"]) == "" {
+			return nil, ErrInvalidEvent
+		}
+	default:
 		return nil, ErrInvalidEvent
 	}
 	timestamp, err := time.Parse(time.RFC3339Nano, text["timestamp"])

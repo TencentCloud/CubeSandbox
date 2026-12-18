@@ -2497,7 +2497,7 @@ func TestRunRedoTemplateImageJobBuildingExt4ChecksClusterWideInUseBeforeDestruct
 	nodeB := &node.Node{InsID: "node-b", IP: "10.0.0.2", Healthy: true}
 
 	// A real row rather than a stubbed loader and writer: the terminal FAILED
-	// write goes through failTemplateImageJobWhere, a conditional UPDATE, so
+	// write goes through transitionTemplateImageJob, a conditional UPDATE, so
 	// the test has to observe what actually landed in the row instead of the
 	// values map a stub was handed.
 	db := newBuiltCallbackTestDB(t)

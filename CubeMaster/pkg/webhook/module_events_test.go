@@ -120,6 +120,7 @@ func TestRestoreRejectsBodyWithWrongIdentity(t *testing.T) {
 func TestEventTableMatchesCategoryPredicates(t *testing.T) {
 	require.Len(t, eventCategory, MaxEventsPerSubscription)
 	seen := make(map[string]bool, len(eventCategory))
+	var seenBits uint64
 	for typ := range eventCategory {
 		require.True(t, validType(typ), typ)
 		require.True(t,
@@ -127,5 +128,61 @@ func TestEventTableMatchesCategoryPredicates(t *testing.T) {
 			"%s belongs to no category", typ)
 		require.False(t, seen[typ], "%s is listed twice", typ)
 		seen[typ] = true
+
+		bit := eventBit(typ)
+		require.NotZero(t, bit, "%s missing bit in eventBits", typ)
+		require.Zero(t, seenBits&bit, "%s shares a bit with another event", typ)
+		seenBits |= bit
 	}
+	require.Len(t, eventBits, len(eventCategory))
+}
+
+func TestStaticSubscriptionProviderIndexesByEvent(t *testing.T) {
+	p, err := NewStaticSubscriptionProvider([]Subscription{
+		{ID: "sub-created", Enabled: true, Target: "https://example.com/a", Events: []string{TypeCreated, TypeKilled}},
+		{ID: "sub-disabled", Enabled: false, Target: "https://example.com/b", Events: []string{TypeCreated, TypePaused}},
+		{ID: "sub-created-2", Enabled: true, Target: "https://example.com/c", Events: []string{TypeCreated}},
+	})
+	require.NoError(t, err)
+
+	created := p.matchesFor(TypeCreated)
+	require.Len(t, created, 2)
+	require.Equal(t, []string{"sub-created", "sub-created-2"}, []string{created[0].ID, created[1].ID})
+
+	killed := p.matchesFor(TypeKilled)
+	require.Len(t, killed, 1)
+	require.Equal(t, "sub-created", killed[0].ID)
+
+	require.Empty(t, p.matchesFor(TypePaused))
+	require.Equal(t, eventBit(TypeCreated)|eventBit(TypeKilled), p.eventMask)
+}
+
+func TestPublisherHolderEnabledForBitmask(t *testing.T) {
+	var holder PublisherHolder
+	require.False(t, holder.Enabled())
+	require.False(t, holder.EnabledFor(TypeCreated))
+
+	buf, err := NewBufferedPublisher(4)
+	require.NoError(t, err)
+	holder.Set(buf)
+	require.True(t, holder.Enabled())
+	require.True(t, holder.EnabledFor(TypeCreated))
+	require.True(t, holder.EnabledFor(TypeVolumeDeleted))
+
+	sub, err := NewStaticSubscriptionProvider([]Subscription{
+		{ID: "only-template", Enabled: true, Target: "https://example.com/t", Events: []string{TypeTemplateBuildFailed}},
+	})
+	require.NoError(t, err)
+	holder.Set(&Runtime{buffer: buf, publisher: buf, provider: sub})
+	require.True(t, holder.Enabled())
+	require.True(t, holder.EnabledFor(TypeTemplateBuildFailed))
+	require.False(t, holder.EnabledFor(TypeCreated))
+	require.False(t, holder.EnabledFor(TypeVolumeCreated))
+
+	holder.PublishContext(WithOrigin(t.Context(), OriginLifecycle), TypeCreated, "sb-unsubscribed", "", LifecycleFields{})
+	require.Empty(t, buf.Events())
+
+	holder.Set(nil)
+	require.False(t, holder.Enabled())
+	require.False(t, holder.EnabledFor(TypeTemplateBuildFailed))
 }

@@ -243,30 +243,46 @@ func deleteTemplateWithTargets(ctx context.Context, templateID string, targets *
 // reason survives in logs and in any job row that outlives the cleanup.
 const forcedDeleteJobError = "template force-deleted while this job was still active"
 
-// failActiveTemplateWork marks every PENDING/RUNNING job and an in-progress
-// definition build as FAILED. Errors are joined rather than returned early: a
-// force delete that gives up halfway would leave exactly the inconsistent state
-// the caller is trying to escape.
+// failActiveTemplateWork marks every active job (PENDING/RUNNING/BUILT) and an
+// in-progress definition build as FAILED. Errors are joined rather than
+// returned early: a force delete that gives up halfway would leave exactly the
+// inconsistent state the caller is trying to escape.
 func failActiveTemplateWork(ctx context.Context, templateID string, targets *templateCleanupTargets) error {
 	if targets == nil {
 		return nil
 	}
 	var errs error
 	for _, job := range targets.Jobs {
-		if !strings.EqualFold(job.Status, JobStatusPending) && !strings.EqualFold(job.Status, JobStatusRunning) {
+		if !strings.EqualFold(job.Status, JobStatusPending) &&
+			!strings.EqualFold(job.Status, JobStatusRunning) &&
+			!strings.EqualFold(job.Status, JobStatusBuilt) {
 			continue
 		}
-		log.G(ctx).Warnf("force delete: marking active template job %s (status=%s phase=%s) as %s",
-			job.JobID, job.Status, job.Phase, JobStatusFailed)
-		// The conditional write skips a job that reached READY while this delete
-		// was cleaning up, and the helper's single publish exit re-reads the row
-		// and emits build.failed only if that row is FAILED and its
-		// build.started was persisted — the stale AnnouncedStarted snapshot on
-		// targets.Jobs cannot answer either question.
-		if err := failTemplateImageJob(ctx, job.JobID, map[string]any{
+		log.G(ctx).Warnf("force delete: marking active template job %s (status=%s phase=%s operation=%s) as %s",
+			job.JobID, job.Status, job.Phase, job.Operation, JobStatusFailed)
+		values := map[string]any{
 			"progress":      100,
 			"error_message": forcedDeleteJobError,
-		}); err != nil {
+		}
+		var err error
+		if isCreateRedoJobOperation(job.Operation) {
+			// The conditional write skips a job that reached READY while this
+			// delete was cleaning up, and failTemplateImageJob only emits
+			// build.failed when this call actually transitioned the row to FAILED.
+			_, err = failTemplateImageJob(ctx, job.JobID, values)
+		} else {
+			// Non-build operations (e.g. COMMIT, MIGRATE) do not belong to the
+			// template.lifecycle.build.* lifecycle: transition to FAILED without
+			// publishing a spurious build.failed event.
+			var failed bool
+			failed, err = transitionTemplateImageJob(ctx, job.JobID, JobStatusFailed, values)
+			if err == nil && !failed {
+				if _, loadErr := getTemplateImageJobWebhookRecordByID(ctx, job.JobID); loadErr != nil {
+					err = loadErr
+				}
+			}
+		}
+		if err != nil {
 			errs = errors.Join(errs, fmt.Errorf("fail active job %s: %w", job.JobID, err))
 		}
 	}

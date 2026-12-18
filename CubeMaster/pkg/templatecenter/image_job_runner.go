@@ -119,7 +119,7 @@ func finishTemplateImageJobAfterArtifact(
 		// it; the job row is the only place the reason can still be read
 		// afterwards, and it must be written even if cleanup then fails.
 		// The write is conditional and publishes build.failed when it lands.
-		if err := failTemplateImageJob(ctx, jobID, map[string]any{
+		if _, err := failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseDistributing,
 			"progress":      100,
 			"error_message": failErr.Error(),
@@ -135,7 +135,7 @@ func finishTemplateImageJobAfterArtifact(
 	}
 	jobRecord, err := getTemplateImageJobRecordByID(ctx, jobID)
 	if err != nil {
-		if writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
+		if _, writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseCreatingTemplate,
 			"progress":      100,
 			"error_message": fmt.Sprintf("load template image job before replica creation: %v", err),
@@ -150,7 +150,7 @@ func finishTemplateImageJobAfterArtifact(
 			listErr = prepareRedoTemplateReplicas(ctx, req.TemplateID, generatedReq.InstanceType, existingReplicas, readyTargets, storageBackendFromCreate(generatedReq))
 		}
 		if listErr != nil {
-			if writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
+			if _, writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
 				"phase":           JobPhaseCreatingTemplate,
 				"progress":        100,
 				"template_status": StatusFailed,
@@ -175,7 +175,7 @@ func finishTemplateImageJobAfterArtifact(
 	endRegistry(registryErr)
 	if registryErr != nil {
 		err = registryErr
-		if writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
+		if _, writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":           JobPhaseCreatingTemplate,
 			"progress":        100,
 			"template_status": StatusFailed,

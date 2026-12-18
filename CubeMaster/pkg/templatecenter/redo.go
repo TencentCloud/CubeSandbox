@@ -489,7 +489,7 @@ var artifactBuildLocks sync.Map // map[string]*sync.Mutex
 // runRedoTemplateImageJob), so its failures are not the orphan event they would
 // be if only forwarded builds could start.
 func failRedoTemplateImageJob(ctx context.Context, jobID, phase, message string) {
-	if err := failTemplateImageJob(ctx, jobID, map[string]any{
+	if _, err := failTemplateImageJob(ctx, jobID, map[string]any{
 		"phase":         phase,
 		"progress":      100,
 		"error_message": message,
@@ -795,7 +795,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		JobID:      jobID,
 	})
 	if snapshotErr != nil {
-		failRedoAfterReplicas(ctx, jobID, replicas, "PersistReplica", snapshotErr.Error())
+		failRedoAfterReplicas(ctx, jobID, replicas, "PersistReplica", snapshotErr.Error(), nil)
 		return
 	}
 	// refreshTemplateReplicaSummary claims the alias *before* publishing the
@@ -803,12 +803,12 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	// resolve the alias (closes the redo/claim publish-ordering race).
 	claimWarning, err := refreshTemplateReplicaSummary(ctx, req.TemplateID, jobID)
 	if err != nil {
-		failRedoAfterReplicas(ctx, jobID, replicas, "RefreshTemplateReplicaSummary", err.Error())
+		failRedoAfterReplicas(ctx, jobID, replicas, "RefreshTemplateReplicaSummary", err.Error(), nil)
 		return
 	}
 	info, err := GetTemplateInfo(ctx, req.TemplateID)
 	if err != nil {
-		failRedoAfterReplicas(ctx, jobID, replicas, "GetTemplateInfo", err.Error())
+		failRedoAfterReplicas(ctx, jobID, replicas, "GetTemplateInfo", err.Error(), nil)
 		return
 	}
 	resultPayload, _ := json.Marshal(info)
@@ -817,7 +817,11 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		errorMessage = claimWarning
 	}
 	if info.Status == StatusFailed {
-		failRedoAfterReplicas(ctx, jobID, replicas, "AppSnapshot", errorMessage)
+		failRedoAfterReplicas(ctx, jobID, replicas, "AppSnapshot", errorMessage, map[string]any{
+			"artifact_id":     artifact.ArtifactID,
+			"artifact_status": artifact.Status,
+			"result_json":     string(resultPayload),
+		})
 		return
 	}
 	// Terminal READY write, conditional on the row not having ended already: a
@@ -850,17 +854,20 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 }
 
 // failRedoAfterReplicas marks a redo job FAILED after replica work and closes
-// its build pair through the shared conditional write. It passes the replica
-// build tails to the terminal write so the failure diagnostics stay the same
-// as on the success path.
-func failRedoAfterReplicas(ctx context.Context, jobID string, replicas []ReplicaStatus, step, message string) {
+// its build pair through the shared conditional write. It passes the explicit
+// failing step and replica build tails so the diagnostics stay identical to a
+// fresh build failure.
+func failRedoAfterReplicas(ctx context.Context, jobID string, replicas []ReplicaStatus, step, message string, extra map[string]any) {
 	failure := map[string]any{
 		"phase":           JobPhaseSnapshotting,
 		"progress":        100,
 		"template_status": StatusFailed,
 		"error_message":   message,
 	}
-	failed, writeErr := completeSnapshotJobTransition(ctx, jobID, JobStatusFailed, replicas, failure)
+	for k, v := range extra {
+		failure[k] = v
+	}
+	failed, writeErr := completeReplicaJobTransition(ctx, jobID, replicas, step, JobStatusFailed, failure)
 	if writeErr != nil {
 		log.G(ctx).Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, writeErr)
 		return

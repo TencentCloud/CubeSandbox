@@ -7,9 +7,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/require"
@@ -198,9 +200,11 @@ func TestFailTemplateImageJobLeavesAFinishedRowAlone(t *testing.T) {
 	SetWebhookPublisher(p)
 	t.Cleanup(func() { SetWebhookPublisher(nil) })
 
-	require.NoError(t, failTemplateImageJob(context.Background(), "job-ready", map[string]any{
+	transitioned, err := failTemplateImageJob(context.Background(), "job-ready", map[string]any{
 		"error_message": "late failure",
-	}))
+	})
+	require.NoError(t, err)
+	require.False(t, transitioned)
 	require.Empty(t, p.Events(), "a finished job has no failure to announce")
 
 	var row models.TemplateImageJob
@@ -215,14 +219,17 @@ func TestFailTemplateImageJobLeavesAFinishedRowAlone(t *testing.T) {
 		JobID: "job-built", TemplateID: "tpl-built", Operation: JobOperationCreate,
 		Status: JobStatusBuilt, AnnouncedStarted: true,
 	}).Error)
-	require.NoError(t, failTemplateImageJob(context.Background(), "job-built", map[string]any{
+	transitioned, err = failTemplateImageJob(context.Background(), "job-built", map[string]any{
 		"error_message": "cannot be replayed",
-	}))
+	})
+	require.NoError(t, err)
+	require.True(t, transitioned)
 	var built models.TemplateImageJob
 	require.NoError(t, db.Where("job_id = ?", "job-built").First(&built).Error)
 	require.Equal(t, JobStatusFailed, built.Status)
 
-	require.Error(t, failTemplateImageJob(context.Background(), "job-that-does-not-exist", map[string]any{}))
+	_, err = failTemplateImageJob(context.Background(), "job-that-does-not-exist", map[string]any{})
+	require.Error(t, err)
 }
 
 // TestRedoJobAnnouncesItsStartOnTheRealPath drives runRedoTemplateImageJob, the
@@ -538,7 +545,22 @@ func TestContinueRemoteBuildKeepsBuildDiagnosticsOnFailure(t *testing.T) {
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 	patches.ApplyFunc(distributeRootfsArtifact, func(context.Context, *types.CreateTemplateFromImageReq, *types.CreateCubeSandboxReq, *models.RootfsArtifact, string, string) ([]*node.Node, int32, int32, int32, error) {
-		return nil, 1, 0, 1, errors.New("node-a refused")
+		return []*node.Node{{InsID: "node-a", IP: "10.0.0.1", Healthy: true}}, 1, 1, 0, nil
+	})
+	patches.ApplyFunc(normalizeStoredTemplateRequest, func(req *types.CreateCubeSandboxReq, _ bool) (*types.CreateCubeSandboxReq, error) {
+		return req, nil
+	})
+	patches.ApplyFunc(ensureTemplateDefinitionWithOptions, func(context.Context, string, *types.CreateCubeSandboxReq, string, string, definitionCreateOptions) (bool, error) {
+		return true, nil
+	})
+	patches.ApplyFunc(createTemplateReplicasOnNodes, func(context.Context, string, *types.CreateCubeSandboxReq, []*node.Node, replicaRunOptions) ([]ReplicaStatus, error) {
+		return []ReplicaStatus{{NodeID: "node-a", Status: ReplicaStatusReady}}, nil
+	})
+	patches.ApplyFunc(finalizeTemplateReplicas, func(context.Context, string, string, string, string, []ReplicaStatus) (*TemplateInfo, string, error) {
+		return nil, "", errors.New("replica summary update failed")
+	})
+	patches.ApplyFunc(cleanupFailedRootfsArtifact, func(context.Context, *models.RootfsArtifact, string, string) error {
+		return nil
 	})
 
 	err := ContinueTemplateImageJobAfterRemoteBuild(context.Background(), &RemoteBuildContinuation{
@@ -561,6 +583,7 @@ func TestContinueRemoteBuildKeepsBuildDiagnosticsOnFailure(t *testing.T) {
 	diag, ok := result["buildDiagnostics"].(map[string]any)
 	require.True(t, ok, "failed post-build job must keep buildDiagnostics: %s", row.ResultJSON)
 	require.Equal(t, "FinalizeTemplate", diag["step"])
+	require.Equal(t, "distribute", diag["lastCompleted"])
 }
 
 // awaitEventRaw returns the first delivered body of the wanted type.
@@ -580,5 +603,109 @@ func awaitEventRaw(t *testing.T, bodies <-chan []byte, want string) []byte {
 		case <-deadline:
 			t.Fatalf("event %s was not delivered", want)
 		}
+	}
+}
+
+func TestBuildFailedTruncatesOversizedUTF8ErrorMessage(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	oversized := strings.Repeat("错", 1500) // 4500 UTF-8 bytes (> 4096)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-long-err", TemplateID: "tpl-long-err", SourceImageRef: "registry/img:30",
+		InstanceType: "SA2", Operation: JobOperationCreate, Status: JobStatusFailed,
+		ErrorMessage: oversized,
+	}).Error)
+
+	r, bodies := webhooktest.Runtime(t, webhook.TypeTemplateBuildFailed)
+	SetWebhookPublisher(r.Publisher())
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	PublishTemplateBuildFailedForJob(context.Background(), "job-long-err")
+
+	payload := awaitEvents(t, bodies, webhook.TypeTemplateBuildFailed)[webhook.TypeTemplateBuildFailed]
+	data, _ := payload["event_data"].(map[string]any)
+	msg, _ := data["error_message"].(string)
+	require.NotEmpty(t, msg)
+	require.LessOrEqual(t, len(msg), maxWebhookErrorMessageBytes)
+	require.True(t, utf8.ValidString(msg))
+	require.True(t, strings.HasSuffix(msg, "...(truncated)"))
+}
+
+func TestFailRedoAfterReplicasPreservesStepAndFields(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-redo-step", TemplateID: "tpl-redo-step", SourceImageRef: "registry/img:31",
+		InstanceType: "SA2", Operation: JobOperationRedo, Status: JobStatusRunning,
+		AnnouncedStarted: true,
+	}).Error)
+
+	r, bodies := webhooktest.Runtime(t, webhook.TypeTemplateBuildFailed)
+	SetWebhookPublisher(r.Publisher())
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	replicas := []ReplicaStatus{{
+		NodeID:    "node-1",
+		Status:    ReplicaStatusFailed,
+		buildTail: &buildTail{NodeID: "node-1", Availability: "available", Stderr: []string{"boom"}},
+	}}
+	failRedoAfterReplicas(context.Background(), "job-redo-step", replicas, "AppSnapshot", "snapshot failed", map[string]any{
+		"artifact_id":     "art-redo-step",
+		"artifact_status": ArtifactStatusReady,
+		"result_json":     `{"status":"FAILED"}`,
+	})
+
+	var row models.TemplateImageJob
+	require.NoError(t, db.Where("job_id = ?", "job-redo-step").First(&row).Error)
+	require.Equal(t, JobStatusFailed, row.Status)
+	require.Equal(t, "art-redo-step", row.ArtifactID)
+	require.Equal(t, ArtifactStatusReady, row.ArtifactStatus)
+
+	var result map[string]any
+	require.NoError(t, json.Unmarshal([]byte(row.ResultJSON), &result))
+	require.Equal(t, "FAILED", result["status"])
+	diag, ok := result["buildDiagnostics"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "AppSnapshot", diag["step"])
+
+	payload := awaitEvents(t, bodies, webhook.TypeTemplateBuildFailed)[webhook.TypeTemplateBuildFailed]
+	require.Equal(t, "job-redo-step", payload["sandbox_build_id"])
+}
+
+func TestFailActiveTemplateWorkHandlesBuiltAndNonBuildOps(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-del-built", TemplateID: "tpl-del", SourceImageRef: "registry/img:32",
+		InstanceType: "SA2", Operation: JobOperationCreate, Status: JobStatusBuilt,
+		AnnouncedStarted: true,
+	}).Error)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-del-commit", TemplateID: "tpl-del",
+		InstanceType: "SA2", Operation: JobOperationCommit, Status: JobStatusRunning,
+	}).Error)
+
+	r, bodies := webhooktest.Runtime(t, webhook.TypeTemplateBuildFailed)
+	SetWebhookPublisher(r.Publisher())
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	err := failActiveTemplateWork(context.Background(), "tpl-del", &templateCleanupTargets{
+		Jobs: []models.TemplateImageJob{
+			{JobID: "job-del-built", Operation: JobOperationCreate, Status: JobStatusBuilt},
+			{JobID: "job-del-commit", Operation: JobOperationCommit, Status: JobStatusRunning},
+		},
+	})
+	require.NoError(t, err)
+
+	for _, id := range []string{"job-del-built", "job-del-commit"} {
+		var row models.TemplateImageJob
+		require.NoError(t, db.Where("job_id = ?", id).First(&row).Error)
+		require.Equal(t, JobStatusFailed, row.Status)
+	}
+
+	payload := awaitEvents(t, bodies, webhook.TypeTemplateBuildFailed)[webhook.TypeTemplateBuildFailed]
+	require.Equal(t, "job-del-built", payload["sandbox_build_id"])
+
+	select {
+	case extra := <-bodies:
+		t.Fatalf("non-build COMMIT job must not publish build.failed, got %s", extra)
+	case <-time.After(300 * time.Millisecond):
 	}
 }

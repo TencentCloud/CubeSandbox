@@ -131,9 +131,7 @@ func remoteTemplateBuildEnabled() bool {
 // markForwardBuildJobFailed runs and the ctx it produces can be observed.
 // Stubbing markForwardBuildJobFailed itself would bypass exactly the code under
 // test, which is the mistake that made the original tests assert the caller's
-// deadline-bound ctx instead of the fresh one. Tests stub THIS so the real
-// context-creation logic in markForwardBuildJobFailed runs and the ctx it
-// produces can be observed.
+// deadline-bound ctx instead of the fresh one.
 var failTemplateImageJobFn = templatecenter.FailTemplateImageJob
 
 // markForwardBuildJobFailed marks the job FAILED. It derives its context from
@@ -150,7 +148,7 @@ func markForwardBuildJobFailed(ctx context.Context, jobID, msg string) {
 	// Persist failure even if the dispatch deadline has expired.
 	failCtx, failCancel := context.WithTimeout(telemetry.DetachTrace(context.Background(), ctx), 10*time.Second)
 	defer failCancel()
-	if err := failTemplateImageJobFn(failCtx, jobID, map[string]any{
+	if _, err := failTemplateImageJobFn(failCtx, jobID, map[string]any{
 		"error_message": msg,
 	}); err != nil {
 		log.G(failCtx).Errorf("forward to templatecenter: mark job failed fail: job_id=%s err=%v", jobID, err)

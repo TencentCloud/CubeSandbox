@@ -59,13 +59,13 @@ func captureUpdateJob(t *testing.T) *struct {
 		errAtCall error
 	}{}
 	orig := failTemplateImageJobFn
-	failTemplateImageJobFn = func(ctx context.Context, jobID string, values map[string]any) error {
+	failTemplateImageJobFn = func(ctx context.Context, jobID string, values map[string]any) (bool, error) {
 		captured.ctx = ctx
 		captured.jobID = jobID
 		captured.values = values
 		captured.called = true
 		captured.errAtCall = ctx.Err()
-		return nil
+		return true, nil
 	}
 	t.Cleanup(func() { failTemplateImageJobFn = orig })
 	return captured

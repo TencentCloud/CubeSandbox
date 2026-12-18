@@ -35,7 +35,7 @@ func SetVolumeWebhookPublisher(p webhook.Publisher) { volumePublisher.Set(p) }
 
 // publishVolumeLifecycle is best effort: a webhook never changes the API result.
 func publishVolumeLifecycle(ctx context.Context, kind, volumeID, driver string) {
-	if !volumePublisher.Enabled() {
+	if !volumePublisher.EnabledFor(kind) {
 		return
 	}
 	volumePublisher.PublishVolumeContext(ctx, kind, volumeID, webhook.PrepareVolumeLifecycle(driver))

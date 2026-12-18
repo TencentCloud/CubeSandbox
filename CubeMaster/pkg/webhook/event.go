@@ -56,6 +56,32 @@ const (
 // derive from it.
 var eventCategory = constants.WebhookEventCategories
 
+// eventBits assigns a deterministic bit position (0..63) to each accepted
+// event type so PublisherHolder.EnabledFor can short-circuit unsubscribed
+// events on the business hot path with a single atomic load + bitmask check.
+var eventBits = map[string]uint64{
+	TypeCreated:                1 << 0,
+	TypeKilled:                 1 << 1,
+	TypePaused:                 1 << 2,
+	TypeResumed:                1 << 3,
+	TypeUpdated:                1 << 4,
+	TypeCheckpointed:           1 << 5,
+	TypeTemplateBuildStarted:   1 << 6,
+	TypeTemplateBuildCompleted: 1 << 7,
+	TypeTemplateBuildFailed:    1 << 8,
+	TypeTemplateDeleted:        1 << 9,
+	TypeTemplateMigrated:       1 << 10,
+	TypeSnapshotCreated:        1 << 11,
+	TypeSnapshotDeleted:        1 << 12,
+	TypeSnapshotRollback:       1 << 13,
+	TypeVolumeCreated:          1 << 14,
+	TypeVolumeDeleted:          1 << 15,
+}
+
+func eventBit(eventType string) uint64 {
+	return eventBits[eventType]
+}
+
 // MaxEventsPerSubscription bounds one subscription's filter; subscribing to
 // every supported type must be accepted.
 var MaxEventsPerSubscription = len(eventCategory)

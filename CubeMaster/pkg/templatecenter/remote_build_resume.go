@@ -265,7 +265,7 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 		return nil, fmt.Errorf("remote build result is nil")
 	}
 	if err := result.Validate(); err != nil {
-		_ = failTemplateImageJob(ctx, jobID, map[string]any{
+		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseBuildingExt4,
 			"progress":      100,
 			"error_message": err.Error(),
@@ -297,7 +297,7 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 	req, err := unmarshalTemplateImageJobRequest(job.RequestJSON)
 	if err != nil {
 		failErr := fmt.Errorf("decode job request snapshot: %w", err)
-		_ = failTemplateImageJob(ctx, jobID, map[string]any{
+		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseCreatingTemplate,
 			"progress":      100,
 			"error_message": failErr.Error(),
@@ -307,7 +307,7 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 	if decodedID := strings.TrimSpace(req.TemplateID); decodedID != strings.TrimSpace(job.TemplateID) {
 		failErr := fmt.Errorf("decoded request template_id %q does not match job %s template_id %q; refusing to resume to avoid orphaning the template", decodedID, jobID, job.TemplateID)
 		log.G(ctx).Errorf("%v", failErr)
-		_ = failTemplateImageJob(ctx, jobID, map[string]any{
+		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseCreatingTemplate,
 			"progress":      100,
 			"error_message": failErr.Error(),
@@ -339,7 +339,7 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 		}
 		failErr := fmt.Errorf("register remote artifact: %w", err)
 		logger.Errorf("%v", failErr)
-		_ = failTemplateImageJob(ctx, jobID, map[string]any{
+		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":           JobPhaseBuildingExt4,
 			"artifact_id":     result.ArtifactID,
 			"artifact_status": ArtifactStatusFailed,

@@ -25,6 +25,19 @@ func getTemplateImageJobRecordByID(ctx context.Context, jobID string) (*models.T
 	return record, nil
 }
 
+// getTemplateImageJobWebhookRecordByID loads only the columns needed to
+// reconstruct webhook build events, skipping large JSON columns such as
+// request_json, result_json, and redo_scope_json.
+func getTemplateImageJobWebhookRecordByID(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
+	record := &models.TemplateImageJob{}
+	if err := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+		Select("job_id, template_id, source_image_ref, instance_type, operation, status, ready_node_count, error_message").
+		Where("job_id = ?", jobID).First(record).Error; err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
 // GetTemplateImageJobRecordByID exports getTemplateImageJobRecordByID for the
 // HTTP handler layer, which needs the persisted request_json to forward redo
 // jobs to CubeTemplateCenter.
@@ -275,9 +288,7 @@ func updateTemplateImageJobTx(tx *gorm.DB, jobID string, values map[string]any) 
 // claimBuildStartedAnnouncement marks the job as having announced
 // template.lifecycle.build.started and reports whether this call is the one that
 // did it. The conditional update is what makes the announcement durable and
-// single-shot: a resumed or replayed build cannot announce the same start twice,
-// and the delete-time force-fail path can read the flag instead of inferring a
-// past decision from present artifact state.
+// single-shot: a resumed or replayed build cannot announce the same start twice.
 //
 // The claim is also gated on the job not having ended: once a force delete has
 // marked the job FAILED (and closed its pair with build.failed), a late
@@ -315,16 +326,6 @@ func transitionTemplateImageJob(ctx context.Context, jobID, status string, value
 		return false, result.Error
 	}
 	return result.RowsAffected > 0, nil
-}
-
-// failTemplateImageJobWhere is the single conditional FAILED write: it moves a
-// job to FAILED unless the row already reached a terminal state, and reports
-// whether this call was the one that transitioned it. Every failure path —
-// the builder callback, a forward failure, a redo, force delete, the BUILT
-// reconciler — goes through it, so "did this call fail the row" is answered by
-// the UPDATE itself instead of by a read-modify-write window.
-func failTemplateImageJobWhere(ctx context.Context, jobID string, values map[string]any) (bool, error) {
-	return transitionTemplateImageJob(ctx, jobID, JobStatusFailed, values)
 }
 
 // UpdateTemplateImageJob exports updateTemplateImageJob for the internal

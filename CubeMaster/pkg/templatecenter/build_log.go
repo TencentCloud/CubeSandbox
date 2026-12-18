@@ -121,31 +121,17 @@ func readNodeTail(ctx context.Context, jobID, nodeID, ip string) buildTail {
 	return t
 }
 
-// Each worker reads its own failure tail before the next wave starts.
-// Consolidate them once after all replicas have finished.
-func completeSnapshotJob(ctx context.Context, id string, replicas []ReplicaStatus, values map[string]any) error {
-	if values["status"] != JobStatusFailed && values["template_status"] != StatusPartiallyReady {
-		return updateTemplateImageJob(ctx, id, values)
-	}
-	// A failure tail is attached only after an attempted AppSnapshot RPC,
-	// even if an old Cubelet does not implement the log service.
-	step := "FinalizeTemplate"
-	for i := range replicas {
-		if replicas[i].buildTail != nil {
-			step = "AppSnapshot"
-			break
-		}
-		if replicas[i].Status == ReplicaStatusFailed {
-			step = "PrepareSnapshot"
-		}
-	}
-	return completeReplicaJob(ctx, id, replicas, step, values)
-}
-
-// completeReplicaJobTransition is completeReplicaJob for a terminal status
-// transition. The write is conditional (status NOT IN READY/FAILED); false
-// means the row was already terminal and nothing was written.
+// completeReplicaJobTransition persists a terminal status transition along with
+// replica failure diagnostics. The write is conditional (status NOT IN
+// READY/FAILED); false means the row was already terminal and nothing was
+// written. Failed writes run under a short detached timeout so a canceled
+// caller context does not drop the terminal state or diagnostics.
 func completeReplicaJobTransition(ctx context.Context, id string, replicas []ReplicaStatus, step, status string, values map[string]any) (bool, error) {
+	if status == JobStatusFailed {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+	}
 	report := buildReport{Step: step}
 	if values["phase"] == JobPhaseCreatingTemplate {
 		report.LastCompleted = "distribute"
@@ -172,30 +158,6 @@ func completeReplicaJobTransition(ctx context.Context, id string, replicas []Rep
 		update["result_json"] = merged
 	}
 	return transitionTemplateImageJob(ctx, id, status, update)
-}
-
-// A control-plane failure takes precedence over individual replica errors.
-// Keep their output in the logs without attributing the job to an RPC timeout.
-func completeReplicaJob(ctx context.Context, id string, replicas []ReplicaStatus, step string, values map[string]any) error {
-	report := buildReport{Step: step}
-	if values["phase"] == JobPhaseCreatingTemplate {
-		report.LastCompleted = "distribute"
-	}
-	if step == "AppSnapshot" {
-		if cfg := config.GetConfig(); cfg != nil && cfg.CubeletConf != nil {
-			report.BudgetMS = int64(cfg.CubeletConf.AppSnapshotTimeoutInSec) * 1000
-		}
-	}
-	for i := range replicas {
-		if tail := replicas[i].buildTail; tail != nil {
-			if len(report.Tails) >= maxLogNodes {
-				report.Truncated = true
-				break
-			}
-			report.Tails = append(report.Tails, *tail)
-		}
-	}
-	return writeSnapshotReport(ctx, id, report, values)
 }
 
 const maxLogNodes = 16

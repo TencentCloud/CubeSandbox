@@ -71,7 +71,7 @@ webhooks:
 | `subscriptions[].id` | required | Non-blank, unique, ≤ 1024 bytes | Custom subscription identifier sent in the `e2b-webhook-id` header (not a sandbox ID) |
 | `subscriptions[].enabled` | `false` | boolean | Per-subscription switch. **Both global and subscription `enabled` must be `true`** |
 | `subscriptions[].url` | required | ≤ 4096 bytes | Receiver URL. Public HTTPS only by default; credentials and `#fragment` are rejected |
-| `subscriptions[].events` | required | 1–6 distinct event names | Exact full event names; wildcards and duplicates are rejected |
+| `subscriptions[].events` | required | 1–16 distinct event names | Exact full event names; wildcards and duplicates are rejected |
 | `request_timeout` | `5s` | `1ms`–`1m` | Total timeout per HTTP delivery attempt |
 | `max_attempts` | `3` | `1`–`1000` | Maximum attempts per target task (including the initial attempt) |
 | `workers` | `4` | `1`–`32` | Concurrent delivery workers per Master |
@@ -171,22 +171,24 @@ The ten `template.lifecycle.*` and `volume.lifecycle.*` names are Cube extension
 
 ### 7. Template, snapshot and volume events
 
-These ten events follow the same rule as the sandbox ones: one success boundary,
-published after the state it announces is persisted, and never retracted.
+These ten events follow the same rule as the sandbox ones: each fires at a
+persisted state boundary (completion or terminal failure), published after the
+state it announces is persisted, and never retracted.
 
 - **Builds**: `build.started` fires once per job, when it is accepted — forwarded
   to CubeTemplateCenter, or started in-process for a redo that only redistributes
   an existing artifact (`build_mode` is `remote:<instance_type>` or
   `redo:<instance_type>`). `build.completed` and `build.failed` close that pair,
   and all three read their identity from the job row, so one build always reports
-  one `build_mode`. `build.failed` covers every path that persists `FAILED`: the
-  builder status callback, a resume after a Master restart, the BUILT reconciler,
-  a redo that fails mid-redistribution, and a force delete of the template. The
-  announcement is recorded on the job row, so a resumed job does not announce the
-  same start twice, and a failure is published only after the FAILED row landed;
-  a failure that had no start (a pre-existing job, or a failure before the start
-  boundary) is still published. Pairing is best-effort at-least-once: a crash
-  between claiming the start and publishing it can leave the pair incomplete.
+  one `build_mode`. `build.failed` covers every image build and redo (`CREATE` /
+  `REDO`) path that persists `FAILED`: the builder status callback, a resume
+  after a Master restart, the BUILT reconciler, a redo that fails
+  mid-redistribution, and a force delete of the template. The announcement is
+  recorded on the job row, so a resumed job does not announce the same start
+  twice, and a failure is published only after the FAILED row landed; a failure
+  that had no start (a pre-existing job, or a failure before the start boundary)
+  is still published. Pairing is best-effort at-least-once: a crash between
+  claiming the start and publishing it can leave the pair incomplete.
 - **Template**: `deleted` fires when cleanup succeeded for every target, right
   before the delete call returns. `migrated` fires only for a redo whose job ended
   `READY` (alongside `build.completed`, whether the redo redistributed in-process

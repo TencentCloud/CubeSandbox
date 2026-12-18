@@ -71,7 +71,7 @@ webhooks:
 | `subscriptions[].id` | 必填 | 非空且唯一，≤ 1024 字节 | 自定义订阅标识，会随请求头 `e2b-webhook-id` 发送（不是沙箱 ID） |
 | `subscriptions[].enabled` | `false` | 布尔值 | 单条订阅开关，**需与全局 `enabled` 同时为 `true` 才生效** |
 | `subscriptions[].url` | 必填 | ≤ 4096 字节 | 接收端地址。默认仅允许公网 HTTPS，禁止包含用户名密码或 `#fragment` |
-| `subscriptions[].events` | 必填 | 1–6 个不重复事件名 | 精确匹配完整事件名，不支持通配符 |
+| `subscriptions[].events` | 必填 | 1–16 个不重复事件名 | 精确匹配完整事件名，不支持通配符 |
 | `request_timeout` | `5s` | `1ms`–`1m` | 单次 HTTP 投递（含建连、发请求、读响应）的总超时时间 |
 | `max_attempts` | `3` | `1`–`1000` | 单条通知的最大尝试次数（包含首次投递） |
 | `workers` | `4` | `1`–`32` | 每台 Master 的并发投递工作协程数 |
@@ -171,9 +171,9 @@ CubeSandbox 共提供 **16 种**生命周期事件：6 种 E2B 同样定义的 `
 
 ### 7. 模板构建、快照与存储卷事件
 
-这 10 种事件遵循与沙箱事件相同的规则：只在成功边界发布，且发布发生在它所声明的状态落库之后，事后不会撤回。
+这 10 种事件遵循与沙箱事件相同的规则：只在持久化状态边界（成功或终态失败）发布，且发布发生在它所声明的状态落库之后，事后不会撤回。
 
-- **构建类**：`build.started` 每个任务只发一次，在任务被接受时触发——转发给 CubeTemplateCenter，或对仅做重分布的 redo 在本进程内直接启动（`build_mode` 为 `remote:<instance_type>` 或 `redo:<instance_type>`）。`build.completed` 与 `build.failed` 闭合这一对事件，三者都从 job 行读取身份，因此同一次构建的 `build_mode` 始终一致。`build.failed` 覆盖所有会持久化 `FAILED` 的路径：builder 状态回调、Master 重启后的续跑、BUILT 对账、重分布中途失败的 redo，以及模板强制删除。是否已宣告构建开始记录在 job 行上，因此续跑不会重复宣告同一次开始；失败只在 FAILED 行落库之后发布，没有对应 `started` 的失败（历史任务或开始边界之前就失败）也照常发布。配对是最佳努力的至少一次语义：记录开始与发布事件之间崩溃可能留下不完整的一对。
+- **构建类**：`build.started` 每个任务只发一次，在任务被接受时触发——转发给 CubeTemplateCenter，或对仅做重分布的 redo 在本进程内直接启动（`build_mode` 为 `remote:<instance_type>` 或 `redo:<instance_type>`）。`build.completed` 与 `build.failed` 闭合这一对事件，三者都从 job 行读取身份，因此同一次构建的 `build_mode` 始终一致。`build.failed` 覆盖镜像构建与 redo（`CREATE` / `REDO`）所有持久化 `FAILED` 的路径：builder 状态回调、Master 重启后的续跑、BUILT 对账、重分布中途失败的 redo，以及模板强制删除。是否已宣告构建开始记录在 job 行上，因此续跑不会重复宣告同一次开始；失败只在 FAILED 行落库之后发布，没有对应 `started` 的失败（历史任务或开始边界之前就失败）也照常发布。配对是最佳努力的至少一次语义：记录开始与发布事件之间崩溃可能留下不完整的一对。
 - **模板类**：`deleted` 在所有清理目标都成功后、删除调用返回前发布。`migrated` 仅在 redo 任务以 `READY` 结束时发布（与 `build.completed` 一起，无论 redo 是在本进程内重分布还是经 CubeTemplateCenter 重建）；失败的 redo 会发出 `build.failed` 而不会发出 `migrated`，订阅方不会看到一次被撤销的迁移。
 - **快照类**：一次快照成功会产生**两个**事件——以 `sandbox_id` 标识的 `checkpointed`，以及以 `snapshot_id` 标识的 `snapshot.created`，后者便于把快照当作独立资源与 `snapshot.deleted` 关联。`snapshot.deleted` 只在文件与记录都删除之后发布，因此它不携带 `error_message`；删除失败不发布任何事件。`snapshot.rollback.completed` 在回滚任务提交新代次时发布。
 - **存储卷类**：`created` 在插件创建后端且记录落库后发布，`deleted` 在后端销毁且记录硬删除后发布。仍被任一节点挂载的卷会在两步之前被拒绝，因此解挂失败不会宣告删除。卷事件只携带 `volume_id`，`sandbox_id` 为空。
@@ -294,7 +294,7 @@ Webhook 采用与 E2B `v2` 兼容的 JSON 结构（不承诺所有字段与托�
 - **模板、快照与存储卷的 `event_data`**（Cube 扩展）：
   - `instance_type` 与 `build_mode` 取自 job 行，因此同一次构建的 `started`、`completed`、`failed` 三者一致。
   - `error_message` 仅出现在 `build.failed` 上，值为落库到 job 行的错误；行上无错误时省略。`snapshot.deleted` 不会携带它——该事件只在提交成功的边界触发。
-  - `ready_node_count` 为 `0` 只表示分发布到任何节点，不是“未知”的占位值。
+  - `ready_node_count` 为 `0` 只表示分发没有到达任何节点，不是“未知”的占位值。
   - `source_image_ref` 为构建请求所基于的镜像，请求未携带时省略；`artifact_id` 为空时同样省略。`instance_type` 与 `build_mode` 为空时也省略。
   - `snapshot.created` 的 `backend` 是提交时实际使用的存储后端，不是请求里的默认值；`snapshot.rollback.completed` 的 `new_gen` 为零时省略；`volume_driver` 为插件名，为空时省略。
   - 空字符串与零值不会写成 `""` 或 `0`，而是从 `event_data` 中省略。
