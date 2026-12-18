@@ -220,6 +220,19 @@ func GetLocalSnapshot(ctx context.Context, calleeEp string,
 	return c.GetLocalSnapshot(ctx, req)
 }
 
+// ConvertPackage copies one template or user snapshot onto another backend.
+// The caller owns the timeout on ctx.
+func ConvertPackage(ctx context.Context, calleeEp string,
+	req *snapshotv1.ConvertRequest) (*snapshotv1.ConvertResponse, error) {
+	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
+	if err != nil {
+		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
+	}
+	defer conn.Close()
+	c := snapshotv1.NewSnapshotClient(conn.Value())
+	return c.Convert(telemetry.InjectGRPC(ctx), req)
+}
+
 // SnapshotStatus is Cubelet's upload query. CubeMaster calls this from the
 // background inprogress reconciler, not on the Pause／Commit hot path.
 func SnapshotStatus(ctx context.Context, calleeEp string,

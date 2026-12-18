@@ -17,6 +17,32 @@ option go_package = "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/sna
 service Snapshot {
   rpc Status(StatusRequest) returns (StatusResponse);
   rpc BatchStatus(BatchStatusRequest) returns (BatchStatusResponse);
+  // Convert copies one template or user snapshot onto another CoW backend.
+  // The caller allocates target_id. Source objects are left in place.
+  rpc Convert(ConvertRequest) returns (ConvertResponse);
+}
+
+message ConvertRequest {
+  string request_id = 1;
+  string source_id = 2;
+  string source_backend = 3;
+  string target_id = 4;
+  string target_backend = 5;
+  // Optional Cubestor shared ext4 image volume (img-<artifactID>) to ensure
+  // exists in the shared baseline during conversion.
+  string shared_image_volume = 6;
+  // Download annotations for shared_image_volume used when importing it into
+  // Cubestor for the first time.
+  map<string, string> shared_image_annotations = 7;
+}
+
+message ConvertResponse {
+  string request_id = 1;
+  string target_id = 2;
+  string target_backend = 3;
+  uint64 rootfs_size_bytes = 4;
+  string rootfs_vol = 5;
+  string memory_vol = 6;
 }
 
 message StatusRequest {

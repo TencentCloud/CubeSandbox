@@ -27,7 +27,12 @@ cubemastercli tpl create-from-image \
   --probe-path /health
 ```
 
-Check `BACKEND` with `cubemastercli cubebox template list`. Existing templates cannot be converted between `xfs`, `cubestor`, and `jfs` in place.
+Check `BACKEND` with `cubemastercli cubebox template list`. Existing `xfs` or `jfs` templates and snapshots cannot be changed in place, but can be converted into a new `cubestor` copy (the original and its alias/name stay untouched):
+
+```bash
+cubemastercli tpl convert --template-id <template-id-or-alias> --backend cubestor
+cubemastercli snapshot convert --snapshot-id <snapshot-id-or-name> --backend cubestor
+```
 
 ### The origin cannot schedule
 
