@@ -31,6 +31,9 @@ func newNodeCleanupTestDB(t *testing.T) *gorm.DB {
 	dbName := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"
 	db, err := gorm.Open(sqlite.Open(dbName), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	require.NoError(t, db.AutoMigrate(
 		&models.TemplateDefinition{},
 		&models.TemplateReplica{},
@@ -288,7 +291,7 @@ func TestCleanupDeletedNodeSharedTemplate(t *testing.T) {
 				require.Equal(t, variantID, rows[0].TemplateVariantID)
 				require.Equal(t, "guest-1", rows[0].GuestImageVersion)
 				require.NoError(t, EnsureReadyReplica(ctx, "tpl-shared"))
-				resolved, err := resolveReadyJFSTemplateVariant(ctx, "tpl-shared", "")
+				resolved, err := resolveReadyJFSTemplateVariant(ctx, "tpl-shared", nil)
 				require.NoError(t, err)
 				require.Equal(t, variantID, resolved)
 				if rep.ShimVersion != "" {
@@ -631,4 +634,142 @@ func TestCountUploadingSnapshotsByNode(t *testing.T) {
 	count, err := CountUploadingSnapshotsByNode(ctx, "node-a")
 	require.NoError(t, err)
 	require.Equal(t, int64(2), count)
+}
+
+func TestCleanupDeletedNodeSharedTemplateMachineTypeAnchor(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("reanchors frozen machine-type replica across kernels", func(t *testing.T) {
+		db := newNodeCleanupTestDB(t)
+		builder := sharedNode("node-a", "6.6.1", "T")
+		variantID, ok := jfsNodeVariantID("tpl-mt", builder)
+		require.True(t, ok)
+		factsJSON, mt := freezeReplicaOrigin(builder.HostFacts, "T")
+
+		require.NoError(t, db.Create(&models.TemplateDefinition{
+			TemplateID: "tpl-mt", Status: StatusReady, StorageBackend: constants.SnapshotBackendCubestor, InstanceType: "cubebox",
+		}).Error)
+		require.NoError(t, db.Create(&models.TemplateReplica{
+			TemplateID: "tpl-mt", NodeID: "node-a", NodeIP: "10.0.0.1", InstanceType: "cubebox",
+			Status: ReplicaStatusReady, TemplateVariantID: variantID,
+			OriginHostFactsJSON: factsJSON, OriginMachineType: mt,
+		}).Error)
+
+		peer := sharedNode("node-b", "6.6.2", "T")
+		peer.IP = "10.0.0.2"
+		localcache.SetNodeForTest(peer)
+		wrongMT := sharedNode("node-c", "6.6.1", "U")
+		wrongMT.IP = "10.0.0.3"
+		localcache.SetNodeForTest(wrongMT)
+		t.Cleanup(func() { invalidateTemplateCaches("tpl-mt") })
+
+		_, err := CleanupDeletedNode(ctx, "node-a")
+		require.NoError(t, err)
+
+		var rows []models.TemplateReplica
+		require.NoError(t, db.Where("template_id = ?", "tpl-mt").Find(&rows).Error)
+		require.Len(t, rows, 1)
+		require.Equal(t, "node-b", rows[0].NodeID)
+		require.Equal(t, factsJSON, rows[0].OriginHostFactsJSON)
+		require.Equal(t, "T", rows[0].OriginMachineType)
+	})
+
+	t.Run("legacy replica does not reanchor onto labeled peer", func(t *testing.T) {
+		db := newNodeCleanupTestDB(t)
+		variantID, _, ok := hostcompat.TemplateVariantID("tpl-legacy", "cpu-1", "6.6.1")
+		require.True(t, ok)
+
+		require.NoError(t, db.Create(&models.TemplateDefinition{
+			TemplateID: "tpl-legacy", Status: StatusReady, StorageBackend: constants.SnapshotBackendCubestor, InstanceType: "cubebox",
+		}).Error)
+		require.NoError(t, db.Create(&models.TemplateReplica{
+			TemplateID: "tpl-legacy", NodeID: "node-a", NodeIP: "10.0.0.1", InstanceType: "cubebox",
+			Status: ReplicaStatusReady, TemplateVariantID: variantID,
+		}).Error)
+
+		labeledPeer := sharedNode("node-b", "6.6.1", "T")
+		labeledPeer.IP = "10.0.0.2"
+		localcache.SetNodeForTest(labeledPeer)
+		t.Cleanup(func() { invalidateTemplateCaches("tpl-legacy") })
+
+		_, err := CleanupDeletedNode(ctx, "node-a")
+		require.NoError(t, err)
+
+		var rows []models.TemplateReplica
+		require.NoError(t, db.Where("template_id = ?", "tpl-legacy").Find(&rows).Error)
+		require.Len(t, rows, 1)
+		require.Equal(t, "node-a", rows[0].NodeID, "must not drift legacy replica into a labeled machine type")
+	})
+
+	t.Run("does not clobber distinct READY variant on anchor node", func(t *testing.T) {
+		db := newNodeCleanupTestDB(t)
+		builder := sharedNode("node-a", "6.6.1", "T")
+		variantA, ok := jfsNodeVariantID("tpl-keep", builder)
+		require.True(t, ok)
+		factsJSON, mt := freezeReplicaOrigin(builder.HostFacts, "T")
+
+		require.NoError(t, db.Create(&models.TemplateDefinition{
+			TemplateID: "tpl-keep", Status: StatusReady, StorageBackend: constants.SnapshotBackendCubestor, InstanceType: "cubebox",
+		}).Error)
+		require.NoError(t, db.Create(&models.TemplateReplica{
+			TemplateID: "tpl-keep", NodeID: "node-a", NodeIP: "10.0.0.1", InstanceType: "cubebox",
+			Status: ReplicaStatusReady, TemplateVariantID: variantA,
+			OriginHostFactsJSON: factsJSON, OriginMachineType: mt,
+		}).Error)
+		require.NoError(t, db.Create(&models.TemplateReplica{
+			TemplateID: "tpl-keep", NodeID: "node-b", NodeIP: "10.0.0.2", InstanceType: "cubebox",
+			Status: ReplicaStatusReady, TemplateVariantID: variantA + "-other",
+			OriginHostFactsJSON: factsJSON, OriginMachineType: "U",
+		}).Error)
+
+		peer := sharedNode("node-b", "6.6.2", "T")
+		peer.IP = "10.0.0.2"
+		localcache.SetNodeForTest(peer)
+		t.Cleanup(func() { invalidateTemplateCaches("tpl-keep") })
+
+		_, err := CleanupDeletedNode(ctx, "node-a")
+		require.NoError(t, err)
+
+		var rows []models.TemplateReplica
+		require.NoError(t, db.Where("template_id = ?", "tpl-keep").Order("node_id asc").Find(&rows).Error)
+		require.Len(t, rows, 2, "must preserve both distinct READY variants")
+		require.Equal(t, variantA, rows[0].TemplateVariantID)
+		require.Equal(t, variantA+"-other", rows[1].TemplateVariantID)
+	})
+
+	t.Run("does not clobber distinct CleanupRequired variant on anchor node", func(t *testing.T) {
+		db := newNodeCleanupTestDB(t)
+		builder := sharedNode("node-a", "6.6.1", "T")
+		variantA, ok := jfsNodeVariantID("tpl-uncleaned", builder)
+		require.True(t, ok)
+		factsJSON, mt := freezeReplicaOrigin(builder.HostFacts, "T")
+
+		require.NoError(t, db.Create(&models.TemplateDefinition{
+			TemplateID: "tpl-uncleaned", Status: StatusReady, StorageBackend: constants.SnapshotBackendCubestor, InstanceType: "cubebox",
+		}).Error)
+		require.NoError(t, db.Create(&models.TemplateReplica{
+			TemplateID: "tpl-uncleaned", NodeID: "node-a", NodeIP: "10.0.0.1", InstanceType: "cubebox",
+			Status: ReplicaStatusReady, TemplateVariantID: variantA,
+			OriginHostFactsJSON: factsJSON, OriginMachineType: mt,
+		}).Error)
+		require.NoError(t, db.Create(&models.TemplateReplica{
+			TemplateID: "tpl-uncleaned", NodeID: "node-b", NodeIP: "10.0.0.2", InstanceType: "cubebox",
+			Status: ReplicaStatusFailed, CleanupRequired: true, TemplateVariantID: variantA + "-orphan",
+			OriginHostFactsJSON: factsJSON, OriginMachineType: "U",
+		}).Error)
+
+		peer := sharedNode("node-b", "6.6.2", "T")
+		peer.IP = "10.0.0.2"
+		localcache.SetNodeForTest(peer)
+		t.Cleanup(func() { invalidateTemplateCaches("tpl-uncleaned") })
+
+		_, err := CleanupDeletedNode(ctx, "node-a")
+		require.NoError(t, err)
+
+		var rows []models.TemplateReplica
+		require.NoError(t, db.Where("template_id = ?", "tpl-uncleaned").Order("node_id asc").Find(&rows).Error)
+		require.Len(t, rows, 2, "must preserve distinct uncleaned variant locator")
+		require.Equal(t, variantA, rows[0].TemplateVariantID)
+		require.Equal(t, variantA+"-orphan", rows[1].TemplateVariantID)
+	})
 }

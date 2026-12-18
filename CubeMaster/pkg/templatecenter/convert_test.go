@@ -1734,3 +1734,253 @@ func TestConvertLeaseRenewal(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, replicas)
 }
+
+func TestConvertXFSGroupsByMachineTypeAndFreezesOrigin(t *testing.T) {
+	setupConvertTestDB(t)
+	ctx := context.Background()
+	seedConvertTemplate(t, "tpl-xfs-mt", "", `{"backend":"xfs"}`)
+
+	n1 := sharedNode("node-1", "6.6.1", "T")
+	n1.IP = "10.0.0.1"
+	n2 := sharedNode("node-2", "6.6.2", "T")
+	n2.IP = "10.0.0.2"
+	localcache.SetNodeForTest(n1)
+	localcache.SetNodeForTest(n2)
+	require.NoError(t, UpsertReplica(ctx, "tpl-xfs-mt", "cubebox", ReplicaStatus{
+		NodeID: n2.ID(), NodeIP: n2.IP, Status: ReplicaStatusReady, Phase: ReplicaPhaseReady,
+	}))
+
+	var targets []string
+	stubConvertSeams(t, []convertNode{{n1.ID(), n1.IP}, {n2.ID(), n2.IP}}, func(_ context.Context, _ string, req *snapshotv1.ConvertRequest) (*snapshotv1.ConvertResponse, error) {
+		targets = append(targets, req.GetTargetId())
+		return &snapshotv1.ConvertResponse{RootfsSizeBytes: 2048}, nil
+	})
+
+	res, err := ConvertTemplate(ctx, "tpl-xfs-mt", "cubestor")
+	require.NoError(t, err)
+	require.Len(t, targets, 1, "same CPU + machine-type across kernels must convert once")
+
+	reps, err := ListReplicas(ctx, res.ID)
+	require.NoError(t, err)
+	require.Len(t, reps, 1)
+	require.Equal(t, "T", reps[0].OriginMachineType)
+	require.Contains(t, reps[0].OriginHostFactsJSON, `"cpuid_hash":"cpu"`)
+	require.Contains(t, reps[0].OriginHostFactsJSON, `"host_kernel_release":"6.6.1"`)
+
+	// Remove the original builder and verify cross-kernel reuse on a new peer
+	// in T, while rejecting a different machine-type or unbound peer.
+	localcache.ResetNodeCacheForTest()
+	got, err := resolveReadyJFSTemplateVariant(ctx, res.ID, sharedNode("peer-t", "6.6.9", "T"))
+	require.NoError(t, err)
+	require.Equal(t, reps[0].TemplateVariantID, got)
+
+	_, err = resolveReadyJFSTemplateVariant(ctx, res.ID, sharedNode("peer-u", "6.6.1", "U"))
+	require.ErrorIs(t, err, ErrTemplateHasNoReadyReplica)
+	_, err = resolveReadyJFSTemplateVariant(ctx, res.ID, sharedNode("peer-unbound", "6.6.1", ""))
+	require.ErrorIs(t, err, ErrTemplateHasNoReadyReplica)
+}
+
+func TestConvertXFSSameKernelDistinctMachineTypesDeterministicDisambiguation(t *testing.T) {
+	setupConvertTestDB(t)
+	ctx := context.Background()
+	seedConvertTemplate(t, "tpl-xfs-collide", "", `{"backend":"xfs"}`)
+
+	nT := sharedNode("node-1", "6.6.1", "T")
+	nT.IP = "10.0.0.1"
+	nU := sharedNode("node-2", "6.6.1", "U")
+	nU.IP = "10.0.0.2"
+	nUnbound := sharedNode("node-3", "6.6.1", "")
+	nUnbound.IP = "10.0.0.3"
+	for _, n := range []*node.Node{nT, nU, nUnbound} {
+		localcache.SetNodeForTest(n)
+	}
+	for _, n := range []*node.Node{nU, nUnbound} {
+		require.NoError(t, UpsertReplica(ctx, "tpl-xfs-collide", "cubebox", ReplicaStatus{
+			NodeID: n.ID(), NodeIP: n.IP, Status: ReplicaStatusReady, Phase: ReplicaPhaseReady,
+		}))
+	}
+
+	nodes := []convertNode{{nT.ID(), nT.IP}, {nU.ID(), nU.IP}, {nUnbound.ID(), nUnbound.IP}}
+	var firstAttempt, secondAttempt []string
+	attempt := 1
+	stubConvertSeams(t, nodes, func(_ context.Context, _ string, req *snapshotv1.ConvertRequest) (*snapshotv1.ConvertResponse, error) {
+		if attempt == 1 {
+			firstAttempt = append(firstAttempt, req.GetTargetId())
+			if len(firstAttempt) == 2 {
+				return nil, errors.New("transient convert error")
+			}
+			return &snapshotv1.ConvertResponse{}, nil
+		}
+		secondAttempt = append(secondAttempt, req.GetTargetId())
+		return &snapshotv1.ConvertResponse{}, nil
+	})
+
+	_, err := ConvertTemplate(ctx, "tpl-xfs-collide", "cubestor")
+	require.ErrorContains(t, err, "transient convert error")
+	require.Len(t, firstAttempt, 2)
+
+	attempt = 2
+	res, err := ConvertTemplate(ctx, "tpl-xfs-collide", "cubestor")
+	require.NoError(t, err)
+	require.Len(t, secondAttempt, 3)
+	require.Equal(t, firstAttempt, secondAttempt[:2], "retry must produce identical deterministic target IDs")
+
+	uniqueIDs := map[string]struct{}{}
+	for _, id := range secondAttempt {
+		uniqueIDs[id] = struct{}{}
+	}
+	require.Len(t, uniqueIDs, 3, "distinct machine types with same CPU+kernel must not collide")
+
+	idT, err := resolveReadyJFSTemplateVariant(ctx, res.ID, sharedNode("peer-t", "6.6.9", "T"))
+	require.NoError(t, err)
+	idU, err := resolveReadyJFSTemplateVariant(ctx, res.ID, sharedNode("peer-u", "6.6.9", "U"))
+	require.NoError(t, err)
+	idUnbound, err := resolveReadyJFSTemplateVariant(ctx, res.ID, sharedNode("peer-0", "6.6.1", ""))
+	require.NoError(t, err)
+	require.NotEqual(t, idT, idU)
+	require.NotEqual(t, idT, idUnbound)
+	require.NotEqual(t, idU, idUnbound)
+
+	_, err = resolveReadyJFSTemplateVariant(ctx, res.ID, sharedNode("peer-0-new-kr", "6.6.2", ""))
+	require.ErrorIs(t, err, ErrTemplateHasNoReadyReplica)
+}
+
+func TestConvertXFSRetryAfterGroupRemovalDoesNotReuseOtherGroupID(t *testing.T) {
+	setupConvertTestDB(t)
+	ctx := context.Background()
+	seedConvertTemplate(t, "tpl-xfs-retry-drop", "", `{"backend":"xfs"}`)
+
+	nT := sharedNode("node-1", "6.6.1", "T")
+	nT.IP = "10.0.0.1"
+	nU := sharedNode("node-2", "6.6.1", "U")
+	nU.IP = "10.0.0.2"
+	localcache.SetNodeForTest(nT)
+	localcache.SetNodeForTest(nU)
+	require.NoError(t, UpsertReplica(ctx, "tpl-xfs-retry-drop", "cubebox", ReplicaStatus{
+		NodeID: nU.ID(), NodeIP: nU.IP, Status: ReplicaStatusReady, Phase: ReplicaPhaseReady,
+	}))
+
+	var firstT, firstU, retryU string
+	attempt := 1
+	stubConvertSeams(t, []convertNode{{nT.ID(), nT.IP}, {nU.ID(), nU.IP}}, func(_ context.Context, ip string, req *snapshotv1.ConvertRequest) (*snapshotv1.ConvertResponse, error) {
+		if attempt == 1 {
+			if ip == nT.IP {
+				firstT = req.GetTargetId()
+				return &snapshotv1.ConvertResponse{}, nil
+			}
+			firstU = req.GetTargetId()
+			return nil, errors.New("u failed on attempt 1")
+		}
+		retryU = req.GetTargetId()
+		return &snapshotv1.ConvertResponse{}, nil
+	})
+
+	_, err := ConvertTemplate(ctx, "tpl-xfs-retry-drop", "cubestor")
+	require.ErrorContains(t, err, "u failed on attempt 1")
+	require.NotEmpty(t, firstT)
+	require.NotEmpty(t, firstU)
+	require.NotEqual(t, firstT, firstU)
+
+	// Remove node-1 (group T) before retrying with only node-2 (group U).
+	require.NoError(t, store.db.Unscoped().Where("template_id = ? AND node_id = ?", "tpl-xfs-retry-drop", nT.ID()).Delete(&models.TemplateReplica{}).Error)
+	listConvertNodesFn = func(string) []convertNode { return []convertNode{{nU.ID(), nU.IP}} }
+	attempt = 2
+
+	res, err := ConvertTemplate(ctx, "tpl-xfs-retry-drop", "cubestor")
+	require.NoError(t, err)
+	require.Equal(t, firstU, retryU, "retry must keep group U's own target ID")
+	require.NotEqual(t, firstT, retryU, "retry must never reuse group T's published target ID")
+
+	gotU, err := resolveReadyJFSTemplateVariant(ctx, res.ID, sharedNode("peer-u", "6.6.9", "U"))
+	require.NoError(t, err)
+	require.Equal(t, retryU, gotU)
+}
+
+func TestConvertJFSVariantsPreservesOriginAndLegacyFallback(t *testing.T) {
+	setupConvertTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, store.db.Create(&models.TemplateDefinition{
+		TemplateID:     "tpl-jfs-mt",
+		InstanceType:   "cubebox",
+		Version:        "v1",
+		Status:         StatusReady,
+		Kind:           TemplateKindTemplate,
+		OriginNodeID:   "gone-builder",
+		StorageBackend: constants.SnapshotBackendJFS,
+		RequestJSON:    `{"backend":"jfs"}`,
+	}).Error)
+
+	// 1) Frozen replica with collision suffix whose builder was removed.
+	frozenBuilder := sharedNode("gone-builder", "6.6.1", "T")
+	baseT, ok := jfsNodeVariantID("tpl-jfs-mt", frozenBuilder)
+	require.True(t, ok)
+	suffixedT := baseT + "-deadbeef"
+	factsT, mtT := freezeReplicaOrigin(frozenBuilder.HostFacts, "T")
+
+	// 2) Legacy replica whose builder is still online with matching CPU+kernel and late-bound label U.
+	onlineLegacy := sharedNode("legacy-online", "6.6.1", "U")
+	onlineLegacy.HostFacts.CPUIDHash = "cpu-2"
+	onlineLegacy.IP = "10.0.0.2"
+	localcache.SetNodeForTest(onlineLegacy)
+	idLegacyOnline, ok := jfsNodeVariantID("tpl-jfs-mt", onlineLegacy)
+	require.True(t, ok)
+
+	// 3) Legacy replica whose builder is completely gone.
+	goneLegacy := sharedNode("legacy-gone", "6.6.1", "")
+	goneLegacy.HostFacts.CPUIDHash = "cpu-3"
+	idLegacyGone, ok := jfsNodeVariantID("tpl-jfs-mt", goneLegacy)
+	require.True(t, ok)
+
+	for _, rep := range []ReplicaStatus{
+		{
+			NodeID: "gone-builder", NodeIP: "10.0.0.9", InstanceType: "cubebox",
+			Status: ReplicaStatusReady, Phase: ReplicaPhaseReady,
+			TemplateVariantID: suffixedT, OriginHostFactsJSON: factsT, OriginMachineType: mtT,
+		},
+		{
+			NodeID: onlineLegacy.ID(), NodeIP: onlineLegacy.IP, InstanceType: "cubebox",
+			Status: ReplicaStatusReady, Phase: ReplicaPhaseReady,
+			TemplateVariantID: idLegacyOnline,
+		},
+		{
+			NodeID: "legacy-gone", NodeIP: "10.0.0.8", InstanceType: "cubebox",
+			Status: ReplicaStatusReady, Phase: ReplicaPhaseReady,
+			TemplateVariantID: idLegacyGone,
+		},
+	} {
+		require.NoError(t, UpsertReplica(ctx, "tpl-jfs-mt", "cubebox", rep))
+	}
+
+	peer := convertNode{NodeID: "node-1", NodeIP: "10.0.0.1"}
+	stubConvertSeams(t, []convertNode{peer}, func(_ context.Context, _ string, _ *snapshotv1.ConvertRequest) (*snapshotv1.ConvertResponse, error) {
+		return &snapshotv1.ConvertResponse{RootfsSizeBytes: 4096}, nil
+	})
+
+	res, err := ConvertTemplate(ctx, "tpl-jfs-mt", "cubestor")
+	require.NoError(t, err)
+
+	// Frozen builder was gone even before convert; peer in T on new kernel must still resolve.
+	gotT, err := resolveReadyJFSTemplateVariant(ctx, res.ID, sharedNode("peer-t", "6.6.9", "T"))
+	require.NoError(t, err)
+	require.Equal(t, strings.Replace(suffixedT, "tpl-jfs-mt", res.ID, 1), gotT)
+
+	// Online legacy builder was frozen during convert; remove it now and confirm cross-kernel reuse in U.
+	localcache.ResetNodeCacheForTest()
+	peerU := sharedNode("peer-u", "6.6.9", "U")
+	peerU.HostFacts.CPUIDHash = "cpu-2"
+	gotU, err := resolveReadyJFSTemplateVariant(ctx, res.ID, peerU)
+	require.NoError(t, err)
+	require.Equal(t, strings.Replace(idLegacyOnline, "tpl-jfs-mt", res.ID, 1), gotU)
+
+	// Offline legacy builder stayed legacy: exact CPU+kernel matches, upgraded kernel is rejected.
+	peerLegacyExact := sharedNode("peer-l1", "6.6.1", "")
+	peerLegacyExact.HostFacts.CPUIDHash = "cpu-3"
+	gotLegacy, err := resolveReadyJFSTemplateVariant(ctx, res.ID, peerLegacyExact)
+	require.NoError(t, err)
+	require.Equal(t, strings.Replace(idLegacyGone, "tpl-jfs-mt", res.ID, 1), gotLegacy)
+
+	peerLegacyUpgraded := sharedNode("peer-l2", "6.6.2", "")
+	peerLegacyUpgraded.HostFacts.CPUIDHash = "cpu-3"
+	_, err = resolveReadyJFSTemplateVariant(ctx, res.ID, peerLegacyUpgraded)
+	require.ErrorIs(t, err, ErrTemplateHasNoReadyReplica)
+}
