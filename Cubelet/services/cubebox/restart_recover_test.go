@@ -328,7 +328,7 @@ type blockingRestarter struct {
 	code     errorcode.ErrorCode
 }
 
-func (b *blockingRestarter) restartClassified(_ context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, restartClass, error) {
+func (b *blockingRestarter) restartClassified(_ context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, restartClass, *cubebox.RunCubeSandboxRequest, error) {
 	b.mu.Lock()
 	b.inFlight++
 	b.calls++
@@ -347,7 +347,7 @@ func (b *blockingRestarter) restartClassified(_ context.Context, req *cubebox.Ru
 	return &cubebox.RunCubeSandboxResponse{
 		SandboxID: req.GetAnnotations()["cube.master.desired.sandbox.id"],
 		Ret:       &errorcode.Ret{RetCode: b.code, RetMsg: "test"},
-	}, b.class, nil
+	}, b.class, req, nil
 }
 
 func (b *blockingRestarter) stats() (calls, peak int) {
