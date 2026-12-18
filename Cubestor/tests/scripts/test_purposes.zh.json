@@ -193,6 +193,6 @@
   "resolve_attach_volume_dirs_skips_proc_scan_when_config_matches": "配置已能定位时，attach 不再扫描 /proc",
   "resolve_detach_local_dir_skips_proc_scan_when_known": "已知 local 目录时，detach 跳过 /proc 扫描",
   "stats_table_prints_cumulative_and_interval_columns": "stats 表同时打印累计列与区间列",
-  "version_flag_and_subcommand_report_package_version": "--version 与 version 子命令报告包版本",
+  "version_flag_and_subcommand_report_build_version": "--version 与 version 子命令报告构建版本",
   "volume_types_map_to_priority_values": "卷类型映射到对应 priority 数值"
 }
