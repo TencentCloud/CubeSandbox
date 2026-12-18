@@ -21,6 +21,8 @@ PROMETHEUS_GROUP="cube-prometheus"
 SHARED_CONFIG_ROOT="/etc/cube-sandbox"
 CONFIG_DIR="${SHARED_CONFIG_ROOT}/prometheus"
 CONFIG_PATH="${CONFIG_DIR}/prometheus.yml"
+RULES_DIR="${CONFIG_DIR}/rules"
+MANAGED_RULES_PATH="${RULES_DIR}/cubesandbox-alerts.yml"
 WEB_CONFIG_PATH="${CONFIG_DIR}/prometheus-web.yml"
 LEGACY_CONFIG_PATHS=("${SHARED_CONFIG_ROOT}/prometheus.yml" "${SHARED_CONFIG_ROOT}/prometheus-web.yml")
 STATE_DIR="/var/lib/cube-sandbox/prometheus"
@@ -153,6 +155,37 @@ require_config() {
   if [[ -n "${CUBE_PROMETHEUS_WEB_CONFIG_FILE:-}" ]]; then
     [[ -f "${CUBE_PROMETHEUS_WEB_CONFIG_FILE}" ]] || die "web config not found: ${CUBE_PROMETHEUS_WEB_CONFIG_FILE}"
   fi
+
+  case "${CUBE_ALERTS_ENABLED:-1}" in
+    1|true|TRUE|yes|YES|on|ON|0|false|FALSE|no|NO|off|OFF) ;;
+    *) die "invalid CUBE_ALERTS_ENABLED: ${CUBE_ALERTS_ENABLED} (expected 1/0 or true/false)" ;;
+  esac
+
+  require_single_line "CUBE_ALERTMANAGER_URL" "${CUBE_ALERTMANAGER_URL:-}"
+  if [[ -n "${CUBE_ALERTMANAGER_URL:-}" ]]; then
+    [[ "${CUBE_ALERTMANAGER_URL}" =~ ^https?://[^[:space:]/]+(/[^[:space:]]*)?$ ]] || \
+      die "CUBE_ALERTMANAGER_URL must be an http:// or https:// URL"
+  fi
+}
+
+alerts_enabled() {
+  case "${CUBE_ALERTS_ENABLED:-1}" in
+    1|true|TRUE|yes|YES|on|ON) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+alert_rules_source() {
+  if [[ -n "${CUBE_OBSERVABILITY_ALERT_RULES_FILE:-}" ]]; then
+    [[ -f "${CUBE_OBSERVABILITY_ALERT_RULES_FILE}" ]] || die "alert rules file not found: ${CUBE_OBSERVABILITY_ALERT_RULES_FILE}"
+    printf '%s\n' "${CUBE_OBSERVABILITY_ALERT_RULES_FILE}"
+  elif [[ -f "${PROM_SCRIPT_DIR}/../../CubeObservability/prometheus/alerts.yml" ]]; then
+    printf '%s\n' "${PROM_SCRIPT_DIR}/../../CubeObservability/prometheus/alerts.yml"
+  elif [[ -f "${PROM_SCRIPT_DIR}/../../../../CubeObservability/prometheus/alerts.yml" ]]; then
+    printf '%s\n' "${PROM_SCRIPT_DIR}/../../../../CubeObservability/prometheus/alerts.yml"
+  else
+    die "CubeObservability Prometheus alert rules file (alerts.yml) was not found"
+  fi
 }
 
 arch_name() {
@@ -239,6 +272,28 @@ otlp:
 # here, which prevents duplicate ingestion of the same series.
 scrape_configs: []
 EOF
+  cat >> "${destination}" <<EOF
+
+rule_files:
+  - ${RULES_DIR}/*.yml
+EOF
+  if [[ -n "${CUBE_ALERTMANAGER_URL:-}" ]]; then
+    local am_scheme am_rest am_target am_path=""
+    am_scheme="${CUBE_ALERTMANAGER_URL%%://*}"
+    am_rest="${CUBE_ALERTMANAGER_URL#*://}"
+    am_target="${am_rest%%/*}"
+    if [[ "${am_rest}" == */* ]]; then
+      am_path="/${am_rest#*/}"
+      am_path="${am_path%/}"
+    fi
+    {
+      printf '\nalerting:\n  alertmanagers:\n    - scheme: %s\n' "${am_scheme}"
+      if [[ -n "${am_path}" ]]; then
+        printf '      path_prefix: %s\n' "$(yaml_dquote "${am_path}")"
+      fi
+      printf '      static_configs:\n        - targets:\n            - %s\n' "$(yaml_dquote "${am_target}")"
+    } >> "${destination}"
+  fi
 }
 
 write_unit() {
@@ -301,9 +356,18 @@ install_service() {
   check_port_available
 
   install -d -m 0755 -o root -g root "${SHARED_CONFIG_ROOT}"
-  install -d -m 0750 -o root -g "${PROMETHEUS_GROUP}" "${CONFIG_DIR}"
+  install -d -m 0750 -o root -g "${PROMETHEUS_GROUP}" "${CONFIG_DIR}" "${RULES_DIR}"
   install -d -m 0700 -o "${PROMETHEUS_USER}" -g "${PROMETHEUS_GROUP}" "${STATE_DIR}"
   rm -f "${LEGACY_CONFIG_PATHS[@]}"
+
+  if alerts_enabled; then
+    local rules_src
+    rules_src="$(alert_rules_source)"
+    install -m 0640 -o root -g "${PROMETHEUS_GROUP}" "${rules_src}" "${MANAGED_RULES_PATH}"
+    "${PROMTOOL_PATH}" check rules "${MANAGED_RULES_PATH}"
+  else
+    rm -f "${MANAGED_RULES_PATH}"
+  fi
 
   local config_tmp unit_tmp
   config_tmp="$(mktemp)"
@@ -352,7 +416,7 @@ render_config() {
 uninstall_service() {
   require_root
   systemctl disable --now "${UNIT_NAME}" 2>/dev/null || true
-  rm -f "${UNIT_PATH}" "${CONFIG_PATH}" "${WEB_CONFIG_PATH}" "${LEGACY_CONFIG_PATHS[@]}"
+  rm -f "${UNIT_PATH}" "${CONFIG_PATH}" "${MANAGED_RULES_PATH}" "${WEB_CONFIG_PATH}" "${LEGACY_CONFIG_PATHS[@]}"
   systemctl daemon-reload
   log "removed ${UNIT_NAME}; retained ${BIN_PATH}, ${PROMTOOL_PATH}, and ${STATE_DIR}"
 }

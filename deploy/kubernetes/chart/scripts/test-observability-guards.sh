@@ -323,3 +323,78 @@ grep -Fq '"title": "Component logs"' \
 grep -Fq '"title": "Component logs"' \
   "$CHART_DIR/files/cube-observability/grafana/dashboards/cubesandbox-logs-elasticsearch.json"
 echo "OK dashboards are valid JSON, in sync, and expose the component-log row"
+
+# Prometheus alerting rules: source/chart sync, default loading, opt-out,
+# Alertmanager wiring, and PrometheusRule CRD rendering.
+ALERTS_SRC="$REPO_ROOT/CubeObservability/prometheus/alerts.yml"
+ALERTS_CHART="$CHART_DIR/files/cube-observability/prometheus/alerts.yml"
+if ! cmp -s "$ALERTS_SRC" "$ALERTS_CHART"; then
+  echo "alert rules drift: $ALERTS_SRC and $ALERTS_CHART differ" >&2
+  exit 1
+fi
+grep -Fq '/etc/prometheus/*-alerts.yml' "$TMP_DIR/default.yaml"
+grep -Fq 'cubesandbox-alerts.yml:' "$TMP_DIR/default.yaml"
+grep -Fq 'CubeComponentDown' "$TMP_DIR/default.yaml"
+grep -Fq 'app.kubernetes.io/component: alertmanager' "$TMP_DIR/default.yaml"
+grep -Fq 'secretName:' "$TMP_DIR/default.yaml"
+grep -Fq 'type: alertmanager' "$TMP_DIR/default.yaml"
+grep -Fq -- '-alertmanager:9093"' "$TMP_DIR/default.yaml"
+if grep -Fq 'kind: PrometheusRule' "$TMP_DIR/default.yaml"; then
+  echo "PrometheusRule CRD must remain opt-in by default" >&2
+  exit 1
+fi
+render --set 'observability.alerts.webhookUrl=https://hooks.example.com/cube' > "$TMP_DIR/alerts-webhook.yaml"
+grep -Fq 'webhook_configs:' "$TMP_DIR/alerts-webhook.yaml"
+grep -Fq '"https://hooks.example.com/cube"' "$TMP_DIR/alerts-webhook.yaml"
+if render --set 'observability.alerts.webhookUrl=ftp://bad/hook' > "$TMP_DIR/alerts-bad-wh.yaml" 2> "$TMP_DIR/alerts-bad-wh.err"; then
+  echo "invalid webhookUrl must fail Helm rendering" >&2
+  exit 1
+fi
+grep -Fq 'observability.alerts.webhookUrl must be an http:// or https:// URL' "$TMP_DIR/alerts-bad-wh.err"
+render --set observability.backend.alertmanager.enabled=false > "$TMP_DIR/am-off.yaml"
+if grep -Fq 'app.kubernetes.io/component: alertmanager' "$TMP_DIR/am-off.yaml"; then
+  echo "bundled Alertmanager must be skipped when backend.alertmanager.enabled=false" >&2
+  exit 1
+fi
+render --set observability.alerts.enabled=false > "$TMP_DIR/alerts-off.yaml"
+if grep -Fq 'cubesandbox-alerts.yml:' "$TMP_DIR/alerts-off.yaml"; then
+  echo "built-in alert rules must not mount when observability.alerts.enabled=false" >&2
+  exit 1
+fi
+render --set 'observability.alerts.alertmanagerUrl=https://am.example.com:9093/alertmanager/' > "$TMP_DIR/alerts-am.yaml"
+grep -Fq 'scheme: https' "$TMP_DIR/alerts-am.yaml"
+grep -Fq 'path_prefix: "/alertmanager"' "$TMP_DIR/alerts-am.yaml"
+grep -Fq '"am.example.com:9093"' "$TMP_DIR/alerts-am.yaml"
+if grep -Fq 'app.kubernetes.io/component: alertmanager' "$TMP_DIR/alerts-am.yaml"; then
+  echo "bundled Alertmanager must be skipped when external alertmanagerUrl is set" >&2
+  exit 1
+fi
+if render --set 'observability.alerts.alertmanagerUrl=ftp://bad:9093' > "$TMP_DIR/alerts-bad-am.yaml" 2> "$TMP_DIR/alerts-bad-am.err"; then
+  echo "invalid alertmanagerUrl must fail Helm rendering" >&2
+  exit 1
+fi
+grep -Fq 'observability.alerts.alertmanagerUrl must be an http:// or https:// URL' "$TMP_DIR/alerts-bad-am.err"
+render \
+  --set observability.backend.enabled=false \
+  --set observability.metrics.otlpEndpoint=http://prom.example:9092/api/v1/otlp \
+  --set observability.alerts.prometheusRule.enabled=true \
+  --set observability.alerts.prometheusRule.labels.release=kube-prometheus-stack \
+  > "$TMP_DIR/prom-rule.yaml"
+grep -Fq 'kind: PrometheusRule' "$TMP_DIR/prom-rule.yaml"
+grep -Fq 'release: kube-prometheus-stack' "$TMP_DIR/prom-rule.yaml"
+grep -Fq 'CubeComponentDown' "$TMP_DIR/prom-rule.yaml"
+prom_hash_default="$(grep 'checksum/prometheus-config:' "$TMP_DIR/default.yaml" | awk '{print $2}')"
+prom_hash_am="$(grep 'checksum/prometheus-config:' "$TMP_DIR/alerts-am.yaml" | awk '{print $2}')"
+if [ -z "$prom_hash_default" ] || [ "$prom_hash_default" = "$prom_hash_am" ]; then
+  echo "Prometheus Deployment checksum/prometheus-config must change when alertmanagerUrl changes" >&2
+  exit 1
+fi
+render \
+  --set observability.alerts.enabled=false \
+  --set observability.alerts.prometheusRule.enabled=true \
+  > "$TMP_DIR/prom-rule-off.yaml"
+if grep -Fq 'kind: PrometheusRule' "$TMP_DIR/prom-rule-off.yaml"; then
+  echo "PrometheusRule must not render empty groups when alerts.enabled=false and extraRules is empty" >&2
+  exit 1
+fi
+echo "OK Prometheus alert rules, Alertmanager URL, checksum reload, and PrometheusRule CRD verified"

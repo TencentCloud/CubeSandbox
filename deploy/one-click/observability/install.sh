@@ -14,6 +14,7 @@ source "${SCRIPT_DIR}/common.sh"
 
 OTELCOL_VERSION="0.162.0"
 PROMETHEUS_VERSION="3.13.4"
+ALERTMANAGER_VERSION="0.28.1"
 LOKI_VERSION="3.7.9"
 ELASTICSEARCH_VERSION="8.17.3"
 GRAFANA_VERSION="10.4.18"
@@ -121,6 +122,22 @@ local_prometheus_url() {
   printf 'http://%s:%s' "${host}" "${port}"
 }
 
+local_alertmanager_url() {
+  local addr="${CUBE_ALERTMANAGER_LISTEN_ADDRESS:-127.0.0.1:9093}"
+  local host="${addr%:*}" port="${addr##*:}"
+  [[ "${host}" == "0.0.0.0" || -z "${host}" ]] && host="127.0.0.1"
+  printf 'http://%s:%s' "${host}" "${port}"
+}
+
+bundled_alertmanager_enabled() {
+  [[ -z "${CUBE_ALERTMANAGER_URL:-}" ]] || return 1
+  case "${CUBE_ALERTMANAGER_ENABLED:-1}" in
+    1|true|TRUE|yes|YES) return 0 ;;
+    0|false|FALSE|no|NO) return 1 ;;
+    *) die "CUBE_ALERTMANAGER_ENABLED must be 0 or 1 (got: ${CUBE_ALERTMANAGER_ENABLED})" ;;
+  esac
+}
+
 logs_enabled() {
   obs_logs_enabled
 }
@@ -174,13 +191,14 @@ Commands:
   cvm | otelcol       Install/upgrade OTel Collector systemd service on a CVM compute node
   prometheus          Manage Prometheus 3.13.4 LTS (:9092)     [install|render|scrape-job|uninstall]
                       scrape-job emits a job for an external Prometheus; it installs nothing
+  alertmanager        Manage Alertmanager 0.28.1 (:9093)         [install|render|uninstall]
   loki                Manage Loki 3.7.9 (:3100, OTLP)          [install|render|uninstall]
   elasticsearch | es  Manage optional Elasticsearch log backend [install|render|uninstall]
   grafana             Manage Grafana OSS 10.4.18 (:3001)       [install|dashboards|render|uninstall]
   dashboards          Import datasources & final dashboards into an existing Grafana via HTTP API
   status              Check Cubelet, Collector, Prometheus, selected logs backend, and Grafana
-  render              Render config files without installing   [all|cvm|prometheus|loki|es|grafana]
-  uninstall           Uninstall components                     [all|backend|cvm|prometheus|loki|es|grafana]
+  render              Render config files without installing   [all|cvm|prometheus|alertmanager|loki|es|grafana]
+  uninstall           Uninstall components                     [all|backend|cvm|prometheus|alertmanager|loki|es|grafana]
   versions            Print pinned component versions and dashboard summary
 
 Common Environment Variables:
@@ -193,6 +211,11 @@ Common Environment Variables:
   CUBE_LOGS_OTLP_HTTP_ENDPOINT      OTLP logs base URL (default Loki: http://<loki-ip>:3100/otlp)
   CUBE_LOGS_ES_ENDPOINT             Optional Elasticsearch URL instead of OTLP
   CUBE_LOGS_ES_INDEX                Optional Elasticsearch index name (default: cubesandbox-logs)
+  CUBE_ALERTS_ENABLED               Load built-in Prometheus alerting rules (1/0, default: 1)
+  CUBE_ALERTMANAGER_ENABLED         Deploy bundled Alertmanager when CUBE_ALERTMANAGER_URL is unset (1/0, default: 1)
+  CUBE_ALERTMANAGER_URL             Optional external Alertmanager URL (e.g. http://<am-host>:9093)
+  CUBE_ALERT_WEBHOOK_URL            Optional HTTP(S) webhook URL for bundled Alertmanager notifications
+  CUBE_ALERTMANAGER_CONFIG_FILE     Optional custom alertmanager.yml file path for bundled Alertmanager
   GRAFANA_URL                       Existing Grafana URL for 'dashboards' command (default: http://127.0.0.1:3001)
 EOF
 }
@@ -202,6 +225,7 @@ print_versions() {
 CubeSandbox Observability Suite — Component Versions:
   - OpenTelemetry Collector Contrib : v${OTELCOL_VERSION}
   - Prometheus LTS                  : v${PROMETHEUS_VERSION} (default :9092, OTLP + Remote Write enabled)
+  - Alertmanager                    : v${ALERTMANAGER_VERSION} (default 127.0.0.1:9093, opt-out or external URL)
   - Loki (default logs backend)      : v${LOKI_VERSION} (default :3100, native OTLP/HTTP)
   - Elasticsearch (optional)         : v${ELASTICSEARCH_VERSION} (default :9200)
   - Grafana OSS                     : v${GRAFANA_VERSION} (default :3001, schemaVersion: 39)
@@ -217,6 +241,14 @@ EOF
 
 install_backend() {
   local backend=""
+  if bundled_alertmanager_enabled; then
+    log "=== Installing Alertmanager ${ALERTMANAGER_VERSION} (:9093) ==="
+    "${SCRIPT_DIR}/alertmanager/install.sh" install
+    export CUBE_ALERTMANAGER_URL="$(local_alertmanager_url)"
+  else
+    "${SCRIPT_DIR}/alertmanager/install.sh" uninstall >/dev/null 2>&1 || true
+  fi
+
   log "=== Installing Prometheus ${PROMETHEUS_VERSION} (:9092) ==="
   "${SCRIPT_DIR}/prometheus/install.sh" install
 
@@ -439,6 +471,18 @@ check_status() {
     echo " [DOWN] Prometheus Server        (${prom_url%/}/-/ready)"
   fi
 
+  local am_url="${CUBE_ALERTMANAGER_URL:-}"
+  if [[ -z "${am_url}" ]] && bundled_alertmanager_enabled; then
+    am_url="$(local_alertmanager_url)"
+  fi
+  if [[ -n "${am_url}" ]]; then
+    if curl -fsS --max-time 2 "${am_url%/}/-/ready" >/dev/null 2>&1; then
+      echo " [OK]   Alertmanager             (${am_url%/}/-/ready)"
+    else
+      echo " [DOWN] Alertmanager             (${am_url%/}/-/ready)"
+    fi
+  fi
+
   if logs_enabled; then
     backend="$(logs_backend)"
     if [[ "${backend}" == "loki" ]]; then
@@ -466,6 +510,7 @@ check_status() {
     echo "        -> Sandbox Metrics   : ${graf_url%/}/d/cubesandbox-sandbox"
     echo "        -> Component Metrics : ${graf_url%/}/d/cubesandbox-components"
     echo "        -> Network Metrics   : ${graf_url%/}/d/cubesandbox-network"
+    echo "        -> Alerting          : ${graf_url%/}/alerting/list"
     if logs_enabled; then
       echo "        -> Logs Dashboard    : ${graf_url%/}/d/cubesandbox-logs/cubesandbox-logs"
     fi
@@ -496,6 +541,10 @@ render_configs() {
       fi
       CUBE_METRICS_OTLP_HTTP_ENDPOINT="${metrics_otlp}" \
         "${SCRIPT_DIR}/otelcol/install.sh" render
+      if bundled_alertmanager_enabled; then
+        "${SCRIPT_DIR}/alertmanager/install.sh" render
+        export CUBE_ALERTMANAGER_URL="$(local_alertmanager_url)"
+      fi
       "${SCRIPT_DIR}/prometheus/install.sh" render
       if logs_enabled; then
         if [[ "${backend}" == "loki" ]]; then
@@ -516,6 +565,9 @@ render_configs() {
     prometheus)
       "${SCRIPT_DIR}/prometheus/install.sh" render
       ;;
+    alertmanager|am)
+      "${SCRIPT_DIR}/alertmanager/install.sh" render
+      ;;
     loki)
       "${SCRIPT_DIR}/loki/install.sh" render
       ;;
@@ -526,7 +578,7 @@ render_configs() {
       "${SCRIPT_DIR}/grafana/install.sh" render
       ;;
     *)
-      die "unknown render target: ${target} (expected all|cvm|prometheus|loki|es|grafana)"
+      die "unknown render target: ${target} (expected all|cvm|prometheus|alertmanager|loki|es|grafana)"
       ;;
   esac
 }
@@ -540,18 +592,23 @@ uninstall_target() {
       "${SCRIPT_DIR}/loki/install.sh" uninstall || true
       "${SCRIPT_DIR}/elasticsearch/install.sh" uninstall || true
       "${SCRIPT_DIR}/prometheus/install.sh" uninstall || true
+      "${SCRIPT_DIR}/alertmanager/install.sh" uninstall || true
       ;;
     backend)
       "${SCRIPT_DIR}/grafana/install.sh" uninstall || true
       "${SCRIPT_DIR}/loki/install.sh" uninstall || true
       "${SCRIPT_DIR}/elasticsearch/install.sh" uninstall || true
       "${SCRIPT_DIR}/prometheus/install.sh" uninstall || true
+      "${SCRIPT_DIR}/alertmanager/install.sh" uninstall || true
       ;;
     cvm|otelcol)
       "${SCRIPT_DIR}/otelcol/install.sh" uninstall
       ;;
     prometheus)
       "${SCRIPT_DIR}/prometheus/install.sh" uninstall
+      ;;
+    alertmanager|am)
+      "${SCRIPT_DIR}/alertmanager/install.sh" uninstall
       ;;
     loki)
       "${SCRIPT_DIR}/loki/install.sh" uninstall
@@ -563,7 +620,7 @@ uninstall_target() {
       "${SCRIPT_DIR}/grafana/install.sh" uninstall
       ;;
     *)
-      die "unknown uninstall target: ${target} (expected all|backend|cvm|prometheus|loki|es|grafana)"
+      die "unknown uninstall target: ${target} (expected all|backend|cvm|prometheus|alertmanager|loki|es|grafana)"
       ;;
   esac
 }
@@ -586,6 +643,9 @@ case "${cmd}" in
     ;;
   prometheus|prom)
     "${SCRIPT_DIR}/prometheus/install.sh" "${1:-install}"
+    ;;
+  alertmanager|am)
+    "${SCRIPT_DIR}/alertmanager/install.sh" "${1:-install}"
     ;;
   loki)
     "${SCRIPT_DIR}/loki/install.sh" "${1:-install}"

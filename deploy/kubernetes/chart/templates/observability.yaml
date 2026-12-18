@@ -2,7 +2,35 @@
 {{- $outputs := include "cube.observability.outputs" . | fromJson -}}
 {{- $fullname := include "cube.fullname" . -}}
 {{- $obs := .Values.observability -}}
+{{- $alerts := $obs.alerts | default dict -}}
+{{- $alertsEnabled := true -}}
+{{- if hasKey $alerts "enabled" -}}
+{{- $alertsEnabled = $alerts.enabled -}}
+{{- end -}}
+{{- $alertmanagerUrl := ($alerts.alertmanagerUrl | default "") | trim -}}
+{{- if and (ne $alertmanagerUrl "") (not (regexMatch "^https?://[^\\s/]+(/[^\\s]*)?$" $alertmanagerUrl)) -}}
+{{- fail "observability.alerts.alertmanagerUrl must be an http:// or https:// URL" -}}
+{{- end -}}
+{{- $alertWebhookUrl := ($alerts.webhookUrl | default "") | trim -}}
+{{- if and (ne $alertWebhookUrl "") (not (regexMatch "^https?://[^\\s/]+(/[^\\s]*)?$" $alertWebhookUrl)) -}}
+{{- fail "observability.alerts.webhookUrl must be an http:// or https:// URL" -}}
+{{- end -}}
+{{- $alertmanagerCustomConfig := ($alerts.alertmanagerConfig | default "") | trim -}}
+{{- $amBackend := $obs.backend.alertmanager | default dict -}}
+{{- $amEnabled := true -}}
+{{- if hasKey $amBackend "enabled" -}}
+{{- $amEnabled = $amBackend.enabled -}}
+{{- end -}}
+{{- $amPort := int ($amBackend.port | default 9093) -}}
+{{- $promRule := $alerts.prometheusRule | default dict -}}
+{{- $promRuleEnabled := $promRule.enabled | default false -}}
+{{- $extraAlertRules := $alerts.extraRules | default (list) -}}
 {{- $backendEnabled := $outputs.backendEnabled -}}
+{{- $deployAlertmanager := and $backendEnabled $amEnabled (eq $alertmanagerUrl "") -}}
+{{- $effectiveAlertmanagerUrl := $alertmanagerUrl -}}
+{{- if $deployAlertmanager -}}
+{{- $effectiveAlertmanagerUrl = printf "http://%s-alertmanager:%d" $fullname $amPort -}}
+{{- end -}}
 {{- $logsBackend := $outputs.logsBackend -}}
 {{- if not (has $logsBackend (list "loki" "elasticsearch")) -}}
 {{- fail "observability.logs.backend must be loki or elasticsearch" -}}
@@ -625,6 +653,32 @@ data:
         - service.name
         - service.instance.id
     scrape_configs: []
+{{- if or $alertsEnabled (gt (len $extraAlertRules) 0) }}
+    rule_files:
+      - /etc/prometheus/*-alerts.yml
+    {{- end }}
+    {{- if ne $effectiveAlertmanagerUrl "" }}
+    {{- $amParsed := urlParse $effectiveAlertmanagerUrl }}
+    alerting:
+      alertmanagers:
+        - scheme: {{ $amParsed.scheme }}
+          {{- $amPath := trimSuffix "/" ($amParsed.path | default "") }}
+          {{- if ne $amPath "" }}
+          path_prefix: {{ $amPath | quote }}
+          {{- end }}
+          static_configs:
+            - targets:
+                - {{ $amParsed.host | quote }}
+    {{- end }}
+{{- if $alertsEnabled }}
+  cubesandbox-alerts.yml: |
+{{ .Files.Get "files/cube-observability/prometheus/alerts.yml" | indent 4 }}
+{{- end }}
+{{- if gt (len $extraAlertRules) 0 }}
+  extra-alerts.yml: |
+    groups:
+      {{- toYaml $extraAlertRules | nindent 6 }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -646,6 +700,8 @@ spec:
       labels:
         {{- include "cube.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: prometheus
+      annotations:
+        checksum/prometheus-config: {{ printf "%s\n%s\n%s\n%s" (toJson $alerts) (toJson $obs.backend.prometheus) $effectiveAlertmanagerUrl (.Files.Get "files/cube-observability/prometheus/alerts.yml") | sha256sum | quote }}
     spec:
       securityContext:
         fsGroup: 65534
@@ -714,6 +770,126 @@ spec:
     - name: http
       port: {{ $promPort }}
       targetPort: {{ $promPort }}
+{{- if $deployAlertmanager }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $fullname }}-alertmanager-config
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: alertmanager
+type: Opaque
+stringData:
+{{- if ne $alertmanagerCustomConfig "" }}
+  alertmanager.yml: |
+{{ $alertmanagerCustomConfig | indent 4 }}
+{{- else }}
+  alertmanager.yml: |
+    route:
+      group_by: ['alertname', 'cluster', 'node']
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      receiver: 'default'
+    receivers:
+      - name: 'default'
+{{- if ne $alertWebhookUrl "" }}
+        webhook_configs:
+          - url: {{ $alertWebhookUrl | quote }}
+            send_resolved: true
+{{- end }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-alertmanager
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: alertmanager
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "cube.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: alertmanager
+  template:
+    metadata:
+      annotations:
+        checksum/alertmanager-config: {{ printf "%s\n%s\n%s" $alertWebhookUrl $alertmanagerCustomConfig (toJson $amBackend) | sha256sum | quote }}
+      labels:
+        {{- include "cube.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: alertmanager
+    spec:
+      securityContext:
+        fsGroup: 65534
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- include "cube.controlPlanePlacement" . | nindent 6 }}
+      containers:
+        - name: alertmanager
+          image: {{ ($amBackend.image | default "prom/alertmanager:v0.28.1") | quote }}
+          imagePullPolicy: {{ $amBackend.pullPolicy | default "IfNotPresent" }}
+          args:
+            - "--config.file=/etc/alertmanager/alertmanager.yml"
+            - "--storage.path=/alertmanager"
+            - {{ printf "--web.listen-address=0.0.0.0:%d" $amPort | quote }}
+            - "--cluster.listen-address="
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+          ports:
+            - name: http
+              containerPort: {{ $amPort }}
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alertmanager
+              readOnly: true
+            - name: data
+              mountPath: /alertmanager
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ $fullname }}-alertmanager-config
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-alertmanager
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: alertmanager
+spec:
+  selector:
+    {{- include "cube.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: alertmanager
+  ports:
+    - name: http
+      port: {{ $amPort }}
+      targetPort: {{ $amPort }}
+{{- end }}
 {{- if $deployLoki }}
 ---
 apiVersion: v1
@@ -986,6 +1162,17 @@ data:
           {{ printf "httpHeaderValue%d" $metricsTenantSlot }}: "$CUBE_METRICS_TENANT_ID"
 {{- end }}
 {{- end }}
+{{- if ne $effectiveAlertmanagerUrl "" }}
+      - name: Alertmanager
+        uid: cubesandbox-alertmanager
+        type: alertmanager
+        access: proxy
+        url: {{ $effectiveAlertmanagerUrl | quote }}
+        isDefault: false
+        editable: true
+        jsonData:
+          implementation: prometheus
+{{- end }}
 {{- if $obs.logs.enabled }}
 {{- if $useLoki }}
       - name: Loki
@@ -1210,5 +1397,31 @@ spec:
     - name: http
       port: {{ $grafPort }}
       targetPort: {{ $grafPort }}
+{{- end }}
+{{- if $promRuleEnabled }}
+{{- $allAlertGroups := list }}
+{{- if $alertsEnabled }}
+{{- $baseAlertDoc := .Files.Get "files/cube-observability/prometheus/alerts.yml" | fromYaml }}
+{{- $allAlertGroups = $baseAlertDoc.groups | default (list) }}
+{{- end }}
+{{- range $extraAlertRules }}
+{{- $allAlertGroups = append $allAlertGroups . }}
+{{- end }}
+{{- if gt (len $allAlertGroups) 0 }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $fullname }}-observability-alerts
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: prometheus-alerts
+    {{- with $promRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    {{- toYaml $allAlertGroups | nindent 4 }}
+{{- end }}
 {{- end }}
 {{- end }}

@@ -1763,6 +1763,26 @@ observability:
       existingSecret: ""
       authorizationKey: logs-authorization
       tenantIdKey: ""
+  alerts:
+    # Load built-in Prometheus alerting rules into the bundled Prometheus server.
+    enabled: true
+    # Optional HTTP(S) webhook URL for the bundled Alertmanager (zero-YAML
+    # notifications out of the box). Ignored when alertmanagerUrl is set.
+    webhookUrl: ""
+    # Optional full alertmanager.yml YAML override for the bundled Alertmanager
+    # (for WeCom/Slack/Email/custom routing). Ignored when alertmanagerUrl is set.
+    alertmanagerConfig: ""
+    # Optional external Alertmanager URL (e.g. http://alertmanager.monitoring:9093)
+    # used by the bundled Prometheus server. When set, bundled Alertmanager is skipped.
+    alertmanagerUrl: ""
+    # Optional Prometheus Operator PrometheusRule CRD (requires
+    # observability.enabled=true; works even when backend.enabled=false).
+    prometheusRule:
+      enabled: false
+      labels: {}
+    # Optional list of additional Prometheus rule groups appended to the bundled
+    # Prometheus config and PrometheusRule CRD.
+    extraRules: []
   backend:
     # Deploy in-cluster Prometheus (:9092) + selected log backend + Grafana (:3001)
     # on control-plane nodes when observability.enabled=true. Set to false when
@@ -1780,6 +1800,14 @@ observability:
         size: 40Gi
         accessModes:
           - ReadWriteOnce
+    alertmanager:
+      # Automatically skipped when observability.alerts.alertmanagerUrl is set.
+      # Uses emptyDir storage (silences are ephemeral across pod restarts); use
+      # alertmanagerUrl for persistent or HA Alertmanager deployments.
+      enabled: true
+      image: "prom/alertmanager:v0.28.1"
+      pullPolicy: IfNotPresent
+      port: 9093
     loki:
       image: "grafana/loki:3.7.9"
       pullPolicy: IfNotPresent

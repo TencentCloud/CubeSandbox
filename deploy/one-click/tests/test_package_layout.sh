@@ -129,6 +129,7 @@ test_component_build_inputs_exist() {
     install.sh \
     otelcol/install.sh \
     prometheus/install.sh \
+    alertmanager/install.sh \
     loki/install.sh \
     elasticsearch/install.sh \
     grafana/install.sh; do
@@ -145,7 +146,8 @@ test_component_build_inputs_exist() {
     grafana/dashboards/cubesandbox-components.json \
     grafana/dashboards/cubesandbox-network.json \
     grafana/dashboards/cubesandbox-logs.json \
-    grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
+    grafana/dashboards/cubesandbox-logs-elasticsearch.json \
+    prometheus/alerts.yml; do
     require_file "${ROOT_DIR}/CubeObservability/${observability_file}" \
       "CubeObservability component asset"
     grep -q -F "  ${observability_file}" "${BUNDLE_SH}" || \
