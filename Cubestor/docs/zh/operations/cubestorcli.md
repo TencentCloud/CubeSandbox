@@ -77,7 +77,7 @@ cubestorcli --config cubestord.conf local list volume
 | `TIMEOUT` | `ETIMEDOUT` | 操作超时。 |
 | `IO_ERROR` | `EIO`（或其他） | 通用 I/O 或未细分的底层存储错误（包括因空文件/短读导致无法读取完整镜像头的情形）。 |
 
-**兼容性约定**：已定义的特定 `code` 在其对应失败场景下语义冻结，后续版本不会更改。后续版本可在不升级 `version` 的前提下新增可选字段，或将通用兜底码（`IO_ERROR`、`NOT_FOUND`、`ALREADY_EXISTS`、`BUSY`）细化为更具体的 `code`。控制面解析时应忽略未知字段，并对不认识的 `code` 按 `errno` 或通用错误路径兜底。
+**兼容性约定**：已定义的特定 `code` 在其对应失败场景下语义冻结，后续版本不会更改。后续版本可在不升级 `version` 的前提下新增可选字段，或将通用兜底码（`IO_ERROR`、`NOT_FOUND`、`ALREADY_EXISTS`、`BUSY`）细化为更具体的 `code`。控制面解析时可忽略未知 JSON 字段，但对**未知的 `code` 或不支持的 `version` 必须按通用失败向上传播**，不得回退到 `errno` 来触发幂等成功、错误吞并或特定重试（例如未来新增携带 `ENOENT` 的 `SHARED_DIRECTORY_NOT_FOUND` 时，绝不能在 `delete` 路径被误判为目标卷已不存在而返回成功）。只有当前命令显式识别的 `code` 才应触发幂等成功、错误忽略或特定重试策略。
 
 **并发 `import` 限制说明**：仅凭空文件或读不到完整镜像头，无法可靠区分“另一个进程正在 `import` 写入”与“真实 I/O 错误或文件损坏”。因此 `cubestorcli` 不会根据空读/短读猜测并返回 `VOLUME_INITIALIZING`；依赖并发 `import` 等待的控制面逻辑（如 Cubelet 的共享镜像卷初始化）应保持独立，待存储层实现原子发布或显式写入者归属跟踪后再迁移。
 

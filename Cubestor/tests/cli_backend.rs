@@ -749,6 +749,70 @@ fn error_format_json_disambiguates_enoent_and_control_plane_errors() {
         "already exists",
     );
 
+    // Missing storage/destination directories report NOT_FOUND, not VOLUME_NOT_FOUND.
+    let missing_dir = root.join("missing-dir");
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "delete",
+            "--dir",
+            missing_dir.to_str().unwrap(),
+            "--local-dir",
+            local_dir,
+            "--name",
+            "absent",
+        ],
+        libc::ENOENT,
+        "NOT_FOUND",
+        "ENOENT",
+        Some("delete"),
+        "do not exist",
+    );
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "info",
+            "--dir",
+            missing_dir.to_str().unwrap(),
+            "--name",
+            "absent",
+        ],
+        libc::ENOENT,
+        "NOT_FOUND",
+        "ENOENT",
+        Some("info"),
+        "not found",
+    );
+    let missing_export_dest = missing_dir.join("out.raw");
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "local",
+            "export",
+            "--dir",
+            local_dir,
+            "--name",
+            "disk",
+            "--format",
+            "raw",
+            missing_export_dest.to_str().unwrap(),
+        ],
+        libc::ENOENT,
+        "NOT_FOUND",
+        "ENOENT",
+        Some("export"),
+        "out.raw",
+    );
+
+    // Pre-scan skips values of value-taking options (--config / -c / --frontend).
+    let cfg_takes_val = cli(&["--config", "--error-format=json", "info", "--name", "disk"]);
+    assert_eq!(cfg_takes_val.status.code(), Some(libc::ENOENT));
+    let cfg_val_stderr = String::from_utf8_lossy(&cfg_takes_val.stderr);
+    assert!(
+        cfg_val_stderr.starts_with("cubestorcli: "),
+        "value after --config must not enable JSON mode: {cfg_val_stderr}"
+    );
+
     // Non-error diff exit 1 does not emit JSON on stderr.
     let diff_a = root.join("diff-a.raw");
     let diff_b = root.join("diff-b.raw");

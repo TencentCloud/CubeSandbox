@@ -16,12 +16,71 @@
 use std::fmt;
 use std::io;
 
+/// Stable wire-level semantic error codes emitted by `cubestorcli --error-format=json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCode {
+    ConfigNotFound,
+    ConfigInvalid,
+    InvalidArgument,
+    VolumeNotFound,
+    SourceNotFound,
+    VolumeAlreadyExists,
+    VolumeBusy,
+    VolumeMapped,
+    VolumeAlreadySynced,
+    VolumeCorrupt,
+    MetadataMismatch,
+    DeviceNotAttached,
+    DaemonUnavailable,
+    ReclaimBusy,
+    NotFound,
+    AlreadyExists,
+    Busy,
+    PermissionDenied,
+    ReadOnly,
+    NoSpace,
+    Unsupported,
+    Timeout,
+    IoError,
+}
+
+impl ErrorCode {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfigNotFound => "CONFIG_NOT_FOUND",
+            Self::ConfigInvalid => "CONFIG_INVALID",
+            Self::InvalidArgument => "INVALID_ARGUMENT",
+            Self::VolumeNotFound => "VOLUME_NOT_FOUND",
+            Self::SourceNotFound => "SOURCE_NOT_FOUND",
+            Self::VolumeAlreadyExists => "VOLUME_ALREADY_EXISTS",
+            Self::VolumeBusy => "VOLUME_BUSY",
+            Self::VolumeMapped => "VOLUME_MAPPED",
+            Self::VolumeAlreadySynced => "VOLUME_ALREADY_SYNCED",
+            Self::VolumeCorrupt => "VOLUME_CORRUPT",
+            Self::MetadataMismatch => "METADATA_MISMATCH",
+            Self::DeviceNotAttached => "DEVICE_NOT_ATTACHED",
+            Self::DaemonUnavailable => "DAEMON_UNAVAILABLE",
+            Self::ReclaimBusy => "RECLAIM_BUSY",
+            Self::NotFound => "NOT_FOUND",
+            Self::AlreadyExists => "ALREADY_EXISTS",
+            Self::Busy => "BUSY",
+            Self::PermissionDenied => "PERMISSION_DENIED",
+            Self::ReadOnly => "READ_ONLY",
+            Self::NoSpace => "NO_SPACE",
+            Self::Unsupported => "UNSUPPORTED",
+            Self::Timeout => "TIMEOUT",
+            Self::IoError => "IO_ERROR",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Error {
     pub errno: i32,
     pub message: String,
     /// Optional structured error code for CLI/control-plane consumers.
-    pub code: Option<&'static str>,
+    pub code: Option<ErrorCode>,
     /// Non-zero when the caller should retry after this many nanoseconds.
     /// The request has not been applied, and no reply should be sent yet.
     pub throttle_ns: u64,
@@ -39,7 +98,7 @@ impl Error {
     }
 
     #[inline]
-    pub fn with_code(mut self, code: &'static str) -> Self {
+    pub fn with_code(mut self, code: ErrorCode) -> Self {
         self.code = Some(code);
         self
     }

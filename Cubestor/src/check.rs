@@ -207,7 +207,7 @@ fn check_overlay(local: &Path, shared: &Path, fix: bool) -> Result<CheckResult> 
     let local_meta = fs::metadata(local).map_err(|err| {
         let e = Error::from_io("stat local", err);
         if e.errno == libc::ENOENT && local.parent().is_some_and(Path::is_dir) {
-            e.with_code("VOLUME_NOT_FOUND")
+            e.with_code(crate::ErrorCode::VolumeNotFound)
         } else {
             e
         }
@@ -215,7 +215,7 @@ fn check_overlay(local: &Path, shared: &Path, fix: bool) -> Result<CheckResult> 
     let shared_meta = fs::metadata(shared).map_err(|err| {
         let e = Error::from_io("stat shared", err);
         if e.errno == libc::ENOENT && shared.parent().is_some_and(Path::is_dir) {
-            e.with_code("VOLUME_NOT_FOUND")
+            e.with_code(crate::ErrorCode::VolumeNotFound)
         } else {
             e
         }
@@ -337,7 +337,7 @@ fn check_image(
     let fd = open_path(path, flags, 0).map_err(|err| {
         let e = Error::from_io("open image", err);
         if e.errno == libc::ENOENT && path.parent().is_some_and(Path::is_dir) {
-            e.with_code("VOLUME_NOT_FOUND")
+            e.with_code(crate::ErrorCode::VolumeNotFound)
         } else {
             e
         }
@@ -346,7 +346,8 @@ fn check_image(
         match lock_file_try(fd.as_raw_fd()) {
             Ok(true) => {}
             Ok(false) => {
-                return Err(Error::ebusy(format!("{label} is in use")).with_code("VOLUME_BUSY"));
+                return Err(Error::ebusy(format!("{label} is in use"))
+                    .with_code(crate::ErrorCode::VolumeBusy));
             }
             Err(err) => return Err(Error::from_io("flock image", err)),
         }

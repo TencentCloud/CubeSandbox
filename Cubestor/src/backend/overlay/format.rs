@@ -1493,7 +1493,7 @@ fn check_native_endian(raw: &[u8]) -> Result<()> {
     } else {
         Err(
             Error::eio("cubestor image byte order does not match this host")
-                .with_code("VOLUME_CORRUPT"),
+                .with_code(crate::ErrorCode::VolumeCorrupt),
         )
     }
 }
@@ -1700,7 +1700,7 @@ pub fn local_header_update(raw: &mut [u8; CUBESTOR_HEADER_SIZE], info: &Cubestor
 }
 
 fn corrupt_error(msg: impl Into<String>) -> Error {
-    Error::eio(msg).with_code("VOLUME_CORRUPT")
+    Error::eio(msg).with_code(crate::ErrorCode::VolumeCorrupt)
 }
 
 /// Multi-byte fields use the host byte order. Bytes this version does not

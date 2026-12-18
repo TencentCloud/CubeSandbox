@@ -195,7 +195,7 @@ pub fn create_with_cache(
     .map_err(|e| {
         if e.raw_os_error() == Some(libc::EEXIST) {
             Error::new(libc::EEXIST, format!("{name} already exists"))
-                .with_code("VOLUME_ALREADY_EXISTS")
+                .with_code(crate::ErrorCode::VolumeAlreadyExists)
         } else {
             Error::from_io(&format!("create {name}"), e)
         }
@@ -250,14 +250,18 @@ pub fn delete(dir: &Path, name: &str) -> Result<()> {
     let fd = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).map_err(|e| {
         let err = Error::from_io(&format!("open {name}"), e);
         if err.errno == libc::ENOENT && dir.is_dir() {
-            err.with_code("VOLUME_NOT_FOUND")
+            err.with_code(crate::ErrorCode::VolumeNotFound)
         } else {
             err
         }
     })?;
     match lock_file_try(fd.as_raw_fd()) {
         Ok(true) => {}
-        Ok(false) => return Err(Error::ebusy(format!("{name} is in use")).with_code("VOLUME_BUSY")),
+        Ok(false) => {
+            return Err(
+                Error::ebusy(format!("{name} is in use")).with_code(crate::ErrorCode::VolumeBusy)
+            );
+        }
         Err(e) => return Err(Error::from_io(&format!("flock {name}"), e)),
     }
     fs::remove_file(&path).map_err(|e| Error::from_io(&format!("unlink {name}"), e))?;
@@ -271,13 +275,15 @@ pub fn resize(dir: &Path, name: &str, new_size: u64) -> Result<()> {
     let fd = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).map_err(|e| {
         let err = Error::from_io(&format!("open {name}"), e);
         if err.errno == libc::ENOENT && dir.is_dir() {
-            err.with_code("VOLUME_NOT_FOUND")
+            err.with_code(crate::ErrorCode::VolumeNotFound)
         } else {
             err
         }
     })?;
     if !lock_file_try(fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("flock {name}"), e))? {
-        return Err(Error::ebusy(format!("{name} is in use")).with_code("VOLUME_BUSY"));
+        return Err(
+            Error::ebusy(format!("{name} is in use")).with_code(crate::ErrorCode::VolumeBusy)
+        );
     }
     let info = read_header(fd.as_raw_fd())?;
     if (info.local_flags & CUBESTOR_L_F_READONLY) != 0 {
@@ -375,7 +381,7 @@ pub fn clone_with_cache(
         openat_fd(dfd.as_raw_fd(), src, libc::O_RDONLY | libc::O_CLOEXEC, 0).map_err(|e| {
             let err = Error::from_io(&format!("open {src}"), e);
             if err.errno == libc::ENOENT {
-                err.with_code("SOURCE_NOT_FOUND")
+                err.with_code(crate::ErrorCode::SourceNotFound)
             } else {
                 err
             }
@@ -395,7 +401,7 @@ pub fn clone_with_cache(
     .map_err(|e| {
         if e.raw_os_error() == Some(libc::EEXIST) {
             Error::new(libc::EEXIST, format!("{dst} already exists"))
-                .with_code("VOLUME_ALREADY_EXISTS")
+                .with_code(crate::ErrorCode::VolumeAlreadyExists)
         } else {
             Error::from_io(&format!("create {dst}"), e)
         }

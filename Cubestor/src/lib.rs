@@ -31,6 +31,6 @@ pub mod plugins;
 pub mod ratelimit;
 pub mod stats;
 
-pub use core::{Backend, Error, Frontend, Result};
+pub use core::{Backend, Error, ErrorCode, Frontend, Result};
 pub use frontend::nbd::{NbdConfig, NbdServer};
 pub use frontend::ublk::{UblkConfig, UblkServer};
