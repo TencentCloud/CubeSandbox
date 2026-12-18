@@ -1038,10 +1038,15 @@ mod tests {
         // Adding/removing link addresses requires CAP_NET_ADMIN.
         skip_if_no_cap!(Cap::NET_ADMIN);
 
-        let list = vec![
-            IpNetwork::from_str("169.254.1.1/31").unwrap(),
-            IpNetwork::from_str("2001:db8:85a3::8a2e:370:7334/128").unwrap(),
-        ];
+        let mut list = vec![IpNetwork::from_str("169.254.1.1/31").unwrap()];
+        if crate::test_utils::test_utils::ipv6_enabled() {
+            list.push(IpNetwork::from_str("2001:db8:85a3::8a2e:370:7334/128").unwrap());
+        } else {
+            println!(
+                "INFO: skipping IPv6 address in {} which needs IPv6 enabled",
+                module_path!()
+            );
+        }
 
         let mut handle = Handle::new().unwrap();
         let lo = handle.find_link(LinkFilter::Name("lo")).await.unwrap();
@@ -1141,6 +1146,9 @@ mod tests {
         let dummy_name = "dummy_for_arp";
 
         prepare_env_for_test_add_one_arp_neighbor(dummy_name, to_ip);
+        scopeguard::defer! {
+            clean_env_for_test_add_one_arp_neighbor(dummy_name, to_ip);
+        }
 
         let mut ip_address = IPAddress::new();
         ip_address.set_address(to_ip.to_string());
@@ -1165,8 +1173,11 @@ mod tests {
             .stdout;
 
         let stdout = std::str::from_utf8(&stdout).expect("failed to conveert stdout");
-        assert_eq!(stdout, format!("{} lladdr {} PERMANENT\n", to_ip, mac));
-
-        clean_env_for_test_add_one_arp_neighbor(dummy_name, to_ip);
+        // iproute2 6.6+ appends a trailing space before the newline
+        // (`... PERMANENT \n`); normalize both shapes.
+        assert_eq!(
+            stdout.trim_end(),
+            format!("{} lladdr {} PERMANENT", to_ip, mac).trim_end()
+        );
     }
 }
