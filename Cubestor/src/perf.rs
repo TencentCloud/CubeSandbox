@@ -241,11 +241,21 @@ impl OpHists {
     }
 }
 
+fn alloc_ops() -> Box<[OpHists; OP_COUNT]> {
+    let mut ops = Vec::with_capacity(OP_COUNT);
+    for _ in 0..OP_COUNT {
+        ops.push(OpHists::new());
+    }
+    ops.into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("OP_COUNT elements"))
+}
+
 #[repr(align(64))]
 pub struct WorkerPerf {
     pub name: String,
     seen_epoch: AtomicU64,
-    ops: [OpHists; OP_COUNT],
+    ops: OnceLock<Box<[OpHists; OP_COUNT]>>,
 }
 
 impl WorkerPerf {
@@ -253,13 +263,20 @@ impl WorkerPerf {
         Self {
             name,
             seen_epoch: AtomicU64::new(RESET_EPOCH.load(Ordering::Acquire)),
-            ops: std::array::from_fn(|_| OpHists::new()),
+            ops: OnceLock::new(),
         }
     }
 
+    #[inline]
+    fn ops_or_init(&self) -> &[OpHists; OP_COUNT] {
+        self.ops.get_or_init(alloc_ops)
+    }
+
     fn reset_single_writer(&self) {
-        for op in &self.ops {
-            op.reset();
+        if let Some(ops) = self.ops.get() {
+            for op in ops.iter() {
+                op.reset();
+            }
         }
     }
 }
@@ -373,7 +390,7 @@ impl WorkerTls {
             if needs_reset {
                 worker.reset_single_writer();
             }
-            let op_hists = &worker.ops[self.op.index()];
+            let op_hists = &worker.ops_or_init()[self.op.index()];
             for s in 0..STAGE_COUNT {
                 if self.stage_hit[s] {
                     op_hists.stages[s].record_single_writer(self.stage_ns[s]);
@@ -721,13 +738,16 @@ pub fn control_snapshot(op_filter: Option<OpKind>) -> String {
         if w.seen_epoch.load(Ordering::Acquire) != epoch {
             continue;
         }
+        let Some(ops) = w.ops.get() else {
+            continue;
+        };
         for op in ALL_OPS {
             if let Some(want) = op_filter {
                 if op != want {
                     continue;
                 }
             }
-            let op_hists = &w.ops[op.index()];
+            let op_hists = &ops[op.index()];
             let mut emitted_op = false;
             for stage in ALL_STAGES {
                 let hist = &op_hists.stages[stage.index()];
@@ -955,6 +975,33 @@ mod tests {
         let after = control_snapshot(Some(OpKind::Read));
         assert!(after.contains("stage local count=1 "), "{after}");
         assert!(after.contains("stage total count=1 "), "{after}");
+        set_enabled(prev);
+    }
+
+    #[test]
+    fn worker_histograms_are_lazily_allocated_only_when_perf_records() {
+        let _guard = test_lock();
+        let prev = enabled();
+        set_enabled(false);
+        let worker = register_worker("test-w-lazy");
+        {
+            let _req = begin_request(OpKind::Read);
+            let _local = enter_stage(Stage::Local);
+        }
+        assert!(worker.worker.ops.get().is_none());
+        let off_snap = control_snapshot(None);
+        assert!(off_snap.contains("worker test-w-lazy\n"), "{off_snap}");
+        assert!(!off_snap.contains("stage total "), "{off_snap}");
+
+        set_enabled(true);
+        {
+            let _req = begin_request(OpKind::Read);
+            let _local = enter_stage(Stage::Local);
+        }
+        assert!(worker.worker.ops.get().is_some());
+        let on_snap = control_snapshot(Some(OpKind::Read));
+        assert!(on_snap.contains("stage local count=1 "), "{on_snap}");
+        assert!(on_snap.contains("stage total count=1 "), "{on_snap}");
         set_enabled(prev);
     }
 }
