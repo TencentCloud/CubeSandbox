@@ -900,7 +900,8 @@ fn decode_info_sink(
 fn load_map_sink(shared: &dyn SharedSink, info: &CubestorHeader, path: &str) -> Vec<u32> {
     let total = info.nentries as usize;
     let mut map = Vec::with_capacity(total * info.chunk_count.max(1) as usize);
-    let mut buf = [0u8; 65536];
+    // Match the gRPC client's 1 MiB read limit without overallocating for small maps.
+    let mut buf = vec![0u8; map_bytes(info.nentries).min(1024 * 1024) as usize];
     for chunk in 0..info.chunk_count.max(1) {
         let base = chunk_meta_begin(
             info.chunk_meta_offset,
@@ -12658,6 +12659,71 @@ mod tests {
         for errno in 2..=125 {
             assert_eq!(errno_status_for(errno, true), errno);
         }
+    }
+
+    #[test]
+    fn load_map_sink_batches_reads_without_crossing_chunk_boundaries() {
+        #[derive(Default)]
+        struct MapSource(std::cell::RefCell<Vec<(u64, usize)>>);
+
+        impl SharedSink for MapSource {
+            fn read_exact(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.0.borrow_mut().push((offset, buf.len()));
+                for (i, entry) in buf.chunks_exact_mut(4).enumerate() {
+                    entry.copy_from_slice(&((offset / 4) as u32 + i as u32).to_ne_bytes());
+                }
+                Ok(())
+            }
+            fn write_exact(&self, _: u64, _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+            fn file_len(&self) -> io::Result<u64> {
+                unreachable!()
+            }
+            fn datasync(&self) -> io::Result<()> {
+                unreachable!()
+            }
+            fn discard(&self, _: u64, _: u64) -> io::Result<()> {
+                unreachable!()
+            }
+            fn try_lock(&self) -> io::Result<bool> {
+                unreachable!()
+            }
+        }
+
+        let batch = 1024 * 1024;
+        for (size, bytes) in [(32 << 20, 32 * 1024), (1 << 30, batch)] {
+            let source = MapSource::default();
+            let info = CubestorHeader::new_empty(size, "vol", "").unwrap();
+            let map = load_map_sink(&source, &info, "shared");
+            assert_eq!(source.0.into_inner(), [(info.chunk_meta_offset, bytes)]);
+            let first = (info.chunk_meta_offset / 4) as u32;
+            assert!(map.into_iter().eq(first..first + info.nentries));
+        }
+
+        // Use a synthetic layout to exercise a short tail in each chunk.
+        let source = MapSource::default();
+        let mut info = CubestorHeader::new_empty(2 << 30, "vol", "").unwrap();
+        info.nentries = (batch / 4 + 3) as u32;
+        info.chunk_count = 2;
+        let map = load_map_sink(&source, &info, "shared");
+        assert_eq!(map.len(), 2 * info.nentries as usize);
+        let mut expected = Vec::new();
+        for chunk in 0..2 {
+            let base = chunk_meta_begin(
+                info.chunk_meta_offset,
+                info.chunk_meta_bytes,
+                info.chunk_blocks,
+                info.block_size,
+                chunk,
+            );
+            expected.extend([(base, batch), (base + batch as u64, 12)]);
+            let start = chunk as usize * info.nentries as usize;
+            for i in 0..info.nentries as usize {
+                assert_eq!(map[start + i], (base / 4) as u32 + i as u32);
+            }
+        }
+        assert_eq!(source.0.into_inner(), expected);
     }
 
     #[test]
