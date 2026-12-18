@@ -1769,8 +1769,8 @@ observability:
     # Optional external Alertmanager URL (e.g. http://alertmanager.monitoring:9093)
     # used by the bundled Prometheus server. When set, bundled Alertmanager is skipped.
     alertmanagerUrl: ""
-    # Optional Prometheus Operator PrometheusRule CRD for clusters running an
-    # external kube-prometheus-stack (works even when backend.enabled=false).
+    # Optional Prometheus Operator PrometheusRule CRD (requires
+    # observability.enabled=true; works even when backend.enabled=false).
     prometheusRule:
       enabled: false
       labels: {}
@@ -1796,6 +1796,8 @@ observability:
           - ReadWriteOnce
     alertmanager:
       # Automatically skipped when observability.alerts.alertmanagerUrl is set.
+      # Uses emptyDir storage (silences are ephemeral across pod restarts); use
+      # alertmanagerUrl for persistent or HA Alertmanager deployments.
       enabled: true
       image: "prom/alertmanager:v0.28.1"
       pullPolicy: IfNotPresent

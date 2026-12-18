@@ -336,6 +336,7 @@ grep -Fq '/etc/prometheus/*-alerts.yml' "$TMP_DIR/default.yaml"
 grep -Fq 'cubesandbox-alerts.yml:' "$TMP_DIR/default.yaml"
 grep -Fq 'CubeComponentDown' "$TMP_DIR/default.yaml"
 grep -Fq 'app.kubernetes.io/component: alertmanager' "$TMP_DIR/default.yaml"
+grep -Fq 'secretName:' "$TMP_DIR/default.yaml"
 grep -Fq 'type: alertmanager' "$TMP_DIR/default.yaml"
 grep -Fq -- '-alertmanager:9093"' "$TMP_DIR/default.yaml"
 if grep -Fq 'kind: PrometheusRule' "$TMP_DIR/default.yaml"; then

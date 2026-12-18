@@ -197,8 +197,8 @@ Commands:
   grafana             Manage Grafana OSS 10.4.18 (:3001)       [install|dashboards|render|uninstall]
   dashboards          Import datasources & final dashboards into an existing Grafana via HTTP API
   status              Check Cubelet, Collector, Prometheus, selected logs backend, and Grafana
-  render              Render config files without installing   [all|cvm|prometheus|loki|es|grafana]
-  uninstall           Uninstall components                     [all|backend|cvm|prometheus|loki|es|grafana]
+  render              Render config files without installing   [all|cvm|prometheus|alertmanager|loki|es|grafana]
+  uninstall           Uninstall components                     [all|backend|cvm|prometheus|alertmanager|loki|es|grafana]
   versions            Print pinned component versions and dashboard summary
 
 Common Environment Variables:
@@ -578,7 +578,7 @@ render_configs() {
       "${SCRIPT_DIR}/grafana/install.sh" render
       ;;
     *)
-      die "unknown render target: ${target} (expected all|cvm|prometheus|loki|es|grafana)"
+      die "unknown render target: ${target} (expected all|cvm|prometheus|alertmanager|loki|es|grafana)"
       ;;
   esac
 }
@@ -620,7 +620,7 @@ uninstall_target() {
       "${SCRIPT_DIR}/grafana/install.sh" uninstall
       ;;
     *)
-      die "unknown uninstall target: ${target} (expected all|backend|cvm|prometheus|loki|es|grafana)"
+      die "unknown uninstall target: ${target} (expected all|backend|cvm|prometheus|alertmanager|loki|es|grafana)"
       ;;
   esac
 }

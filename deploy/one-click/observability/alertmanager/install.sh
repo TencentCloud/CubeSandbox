@@ -126,6 +126,16 @@ expected_sha256() {
 }
 
 install_binaries() {
+  if [[ -n "${CUBE_ALERTMANAGER_BIN:-}" || -n "${CUBE_AMTOOL_BIN:-}" ]]; then
+    [[ -n "${CUBE_ALERTMANAGER_BIN:-}" && -x "${CUBE_ALERTMANAGER_BIN}" ]] || \
+      die "CUBE_ALERTMANAGER_BIN must identify an executable when custom binaries are used"
+    [[ -n "${CUBE_AMTOOL_BIN:-}" && -x "${CUBE_AMTOOL_BIN}" ]] || \
+      die "CUBE_AMTOOL_BIN must identify an executable when custom binaries are used"
+    install -m 0755 "${CUBE_ALERTMANAGER_BIN}" "${BIN_PATH}"
+    install -m 0755 "${CUBE_AMTOOL_BIN}" "${AMTOOL_PATH}"
+    return
+  fi
+
   if [[ -x "${BIN_PATH}" && -x "${AMTOOL_PATH}" ]] && \
     "${BIN_PATH}" --version 2>&1 | grep -Eq "version ${ALERTMANAGER_VERSION}([[:space:]]|$)"; then
     log "Alertmanager ${ALERTMANAGER_VERSION} already installed"

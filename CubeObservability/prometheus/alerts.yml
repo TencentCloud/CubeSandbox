@@ -11,7 +11,9 @@ groups:
           description: "Scrape target {{ $labels.instance }} (component={{ $labels.component }}, job={{ $labels.job }}, cluster={{ $labels.cluster }}) has been unreachable for 2 minutes."
 
       - alert: CubeTelemetryMissing
-        expr: absent_over_time(up{job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib"}[5m])
+        expr: >-
+          absent_over_time(up{job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib"}[5m])
+          and on() (count(count_over_time(up{job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib"}[1h])) > 0)
         for: 2m
         labels:
           severity: critical
@@ -125,7 +127,7 @@ groups:
 
       - alert: CubeHostMemoryFailures
         expr: sum by (cluster, node) (rate(cubesandbox_host_sandbox_memory_failures_total{job="cubesandbox-resource"}[5m])) > 0
-        for: 5m
+        for: 2m
         labels:
           severity: warning
         annotations:
@@ -137,7 +139,7 @@ groups:
           sum by (cluster, node, exporter) (
             rate({__name__=~"otelcol_exporter_send_failed_metric_points(_total)?",job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib"}[5m])
           ) > 0
-        for: 5m
+        for: 2m
         labels:
           severity: warning
         annotations:

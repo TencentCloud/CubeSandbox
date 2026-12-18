@@ -417,6 +417,9 @@ env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
 grep -Fq 'type: alertmanager' "${TMP_DIR}/grafana-am/provisioning/datasources/cubesandbox.yaml" || \
   fail "grafana render must provision Alertmanager datasource when CUBE_ALERTMANAGER_URL is set"
 
+grep -Fq 'cube-sandbox-alertmanager.service' "${REPO_ROOT}/deploy/one-click/down.sh" || \
+  fail "down.sh must stop cube-sandbox-alertmanager.service"
+
 # Grafana datasource URLs alone must not flip obs_logs_enabled on (so
 # observability/install.sh does not deploy a log backend unexpectedly).
 if env -i PATH="${PATH}" CUBE_GRAFANA_LOKI_URL=http://loki:3100 \

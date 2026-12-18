@@ -773,13 +773,14 @@ spec:
 {{- if $deployAlertmanager }}
 ---
 apiVersion: v1
-kind: ConfigMap
+kind: Secret
 metadata:
   name: {{ $fullname }}-alertmanager-config
   labels:
     {{- include "cube.labels" . | nindent 4 }}
     app.kubernetes.io/component: alertmanager
-data:
+type: Opaque
+stringData:
 {{- if ne $alertmanagerCustomConfig "" }}
   alertmanager.yml: |
 {{ $alertmanagerCustomConfig | indent 4 }}
@@ -868,8 +869,8 @@ spec:
               mountPath: /alertmanager
       volumes:
         - name: config
-          configMap:
-            name: {{ $fullname }}-alertmanager-config
+          secret:
+            secretName: {{ $fullname }}-alertmanager-config
         - name: data
           emptyDir: {}
 ---
