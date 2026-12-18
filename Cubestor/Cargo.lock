@@ -135,7 +135,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "cubestor"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "cubestor-shared-fs-grpc",
  "io-uring",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "cubestor-shared-fs-grpc"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "libc",
  "prost",
@@ -158,14 +158,14 @@ dependencies = [
 
 [[package]]
 name = "cubestor-shared-fs-so"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "cubestor-verify"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "cubestor",
  "libc",
