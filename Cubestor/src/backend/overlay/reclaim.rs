@@ -208,7 +208,32 @@ fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
 #[derive(Clone, Debug)]
 pub enum ReclaimError {
     Busy(String),
+    Errno { errno: i32, message: String },
     Message(String),
+}
+
+impl ReclaimError {
+    pub fn errno(&self) -> i32 {
+        match self {
+            Self::Busy(_) => libc::EBUSY,
+            Self::Errno { errno, .. } if *errno > 0 => *errno,
+            Self::Errno { .. } | Self::Message(_) => libc::EIO,
+        }
+    }
+
+    fn with_errno(errno: i32, message: impl Into<String>) -> Self {
+        Self::Errno {
+            errno: if errno > 0 { errno } else { libc::EIO },
+            message: message.into(),
+        }
+    }
+
+    fn from_io(prefix: impl std::fmt::Display, error: io::Error) -> Self {
+        Self::with_errno(
+            error.raw_os_error().unwrap_or(libc::EIO),
+            format!("{prefix}: {error}"),
+        )
+    }
 }
 
 impl std::fmt::Display for ReclaimError {
@@ -221,7 +246,7 @@ impl std::fmt::Display for ReclaimError {
                     write!(f, "reclaim is already running ({holder})")
                 }
             }
-            Self::Message(message) => write!(f, "{message}"),
+            Self::Errno { message, .. } | Self::Message(message) => write!(f, "{message}"),
         }
     }
 }
@@ -230,13 +255,13 @@ impl std::error::Error for ReclaimError {}
 
 impl From<String> for ReclaimError {
     fn from(message: String) -> Self {
-        Self::Message(message)
+        Self::with_errno(libc::EINVAL, message)
     }
 }
 
 impl From<io::Error> for ReclaimError {
     fn from(error: io::Error) -> Self {
-        Self::Message(error.to_string())
+        Self::with_errno(error.raw_os_error().unwrap_or(libc::EIO), error.to_string())
     }
 }
 
@@ -324,7 +349,7 @@ impl ReclaimLock {
             libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             0o600,
         )
-        .map_err(|error| ReclaimError::Message(format!("open {}: {error}", path.display())))?;
+        .map_err(|error| ReclaimError::from_io(format!("open {}", path.display()), error))?;
         match lock_file_try(fd.as_raw_fd()) {
             Ok(true) => {}
             Ok(false) => {
@@ -335,10 +360,10 @@ impl ReclaimLock {
                 return Err(ReclaimError::Busy(holder));
             }
             Err(error) => {
-                return Err(ReclaimError::Message(format!(
-                    "lock {}: {error}",
-                    path.display()
-                )));
+                return Err(ReclaimError::from_io(
+                    format!("lock {}", path.display()),
+                    error,
+                ));
             }
         }
         let started = SystemTime::now()
@@ -909,16 +934,19 @@ pub fn run_reclaim(
             .into());
     }
     let local_dir = fs::canonicalize(request.local_dir).map_err(|error| {
-        ReclaimError::Message(format!("stat {}: {error}", request.local_dir.display()))
+        ReclaimError::from_io(format!("stat {}", request.local_dir.display()), error)
     })?;
     if !local_dir.is_dir() {
-        return Err("local-dir must be a directory".to_string().into());
+        return Err(ReclaimError::with_errno(
+            libc::ENOTDIR,
+            "local-dir must be a directory",
+        ));
     }
     let mut shared_dir_owned = None;
     let mut directory = None;
     if request.shared_store.is_none() {
         let shared_dir = fs::canonicalize(request.shared_dir).map_err(|error| {
-            ReclaimError::Message(format!("stat {}: {error}", request.shared_dir.display()))
+            ReclaimError::from_io(format!("stat {}", request.shared_dir.display()), error)
         })?;
         if local_dir == shared_dir {
             return Err("local-dir and shared-dir must be different directories"
@@ -926,10 +954,16 @@ pub fn run_reclaim(
                 .into());
         }
         if !shared_dir.is_dir() {
-            return Err("shared-dir must be a directory".to_string().into());
+            return Err(ReclaimError::with_errno(
+                libc::ENOTDIR,
+                "shared-dir must be a directory",
+            ));
         }
         directory = Some(DirectoryShared::open(&shared_dir).map_err(|error| {
-            ReclaimError::Message(format!("open {}: {}", shared_dir.display(), error.message))
+            ReclaimError::with_errno(
+                error.errno,
+                format!("open {}: {}", shared_dir.display(), error.message),
+            )
         })?);
         shared_dir_owned = Some(shared_dir);
     }
@@ -940,7 +974,7 @@ pub fn run_reclaim(
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         0,
     )
-    .map_err(|error| ReclaimError::Message(format!("open {}: {error}", local_dir.display())))?;
+    .map_err(|error| ReclaimError::from_io(format!("open {}", local_dir.display()), error))?;
     let shared = if let Some(store) = request.shared_store {
         SharedView::Store(store)
     } else {

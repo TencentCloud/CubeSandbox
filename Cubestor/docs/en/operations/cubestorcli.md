@@ -23,6 +23,12 @@ cubestorcli --config cubestord.conf local list volume
 
 When neither `--config` nor a backend prefix is given, volume commands default to `overlay` and directories must be supplied explicitly.
 
+## Exit status
+
+Success is `0`. Command errors print a diagnostic to stderr and exit with the positive Linux `errno` (`1..=125`; values outside that range fall back to `EIO`, `5`), avoiding shell-reserved status codes (`126`, `127`, and `128 + signal`). For example, `ENOENT` is `2`, `EBUSY` is `16`, `EEXIST` is `17`, and `EINVAL` is `22`.
+
+`diff` follows standard system `diff` semantics: `0` when logical content matches, `1` when content differs, and `>1` (Linux `errno`, with `EPERM` mapped to `EACCES`) on error. `check` keeps its existing result codes: `0` for clean or repaired, `1` for outstanding repairable issues, and `2` for unrecoverable damage. Because `check` command errors still exit with the raw Linux `errno`, `EPERM` (`1`) and `ENOENT` (`2`) overlap those result codes; callers that must distinguish command failures from check findings should inspect stdout (which receives the check report) and stderr (which receives command diagnostics) rather than relying on the exit status alone.
+
 ## 1. Volume commands
 
 These commands read and write volume files directly without talking to `cubestord`.
@@ -218,7 +224,7 @@ Prints header fields and map counts. On `overlay`, prints both local and shared;
 
 `cubestorcli diff LEFT RIGHT` or `cubestorcli diff --name NAME`
 
-Compares logical contents. Exit code `0` means identical, `1` means different. Positional arguments may be two image paths or two volume names. `--name` compares local vs shared for an overlay volume (`--layer` is a compatibility alias).
+Compares logical contents. Exit code `0` means identical, `1` means different, and `>1` (positive Linux `errno`, with `EPERM` mapped to `EACCES`) indicates a command error. Positional arguments may be two image paths or two volume names. `--name` compares local vs shared for an overlay volume (`--layer` is a compatibility alias).
 
 | Option | Meaning |
 | --- | --- |
@@ -231,7 +237,7 @@ Compares logical contents. Exit code `0` means identical, `1` means different. P
 
 `cubestorcli check [--fix] {--name NAME | --file FILE}`
 
-Verifies volume metadata. Exit codes: `0` = clean (or repaired), `1` = issues reported, `2` = unrepairable. `--fix` refuses mapped or locked volumes. It normally patches individual fields. When rebuilding a local header, for example after a corrupt allocation page count, it preserves the raw cache policy and threshold if the header layout is trustworthy. It refuses to rebuild a local header that cannot be read in full.
+Verifies volume metadata. Exit codes: `0` = clean (or repaired), `1` = issues reported, `2` = unrepairable (written to stdout). Command failures write diagnostics to stderr with no stdout report and exit with the positive Linux `errno`, so `EPERM` (`1`) and `ENOENT` (`2`) overlap the check result codes — inspect stdout/stderr to distinguish them. `--fix` refuses mapped or locked volumes. It normally patches individual fields. When rebuilding a local header, for example after a corrupt allocation page count, it preserves the raw cache policy and threshold if the header layout is trustworthy. It refuses to rebuild a local header that cannot be read in full.
 
 `check --file FILE` and `check --dir DIR --name NAME` cannot distinguish an overlay local layer from a local-backend image by the header alone. They preserve `READONLY | RECLAIMABLE` unless `local check` or a local backend config identifies the file as local-only. `RECLAIMABLE` without `READONLY` is always invalid; `--fix` clears `RECLAIMABLE`.
 
