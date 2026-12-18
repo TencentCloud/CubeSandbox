@@ -118,19 +118,22 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 	}
 	envs := envListToKeyValues(imageCfg.Env)
 	withRuntimeCA := runtimeCAEnvEnabled(req) && artifact.CubeEgressCABaked && imageCfg.CubeEgressCABundlePath != ""
+	var caDefaults []*types.KeyValue
 	if withRuntimeCA {
 		// Image ENV and explicit template overrides both win over defaults.
-		envs = mergeEnvOverrides(runtimeCAEnvDefaults(imageCfg.CubeEgressCABundlePath), envs)
+		caDefaults = runtimeCAEnvDefaults(imageCfg.CubeEgressCABundlePath, imageCfg.CubeEgressCACertPath)
+		envs = mergeEnvOverrides(caDefaults, envs)
 	}
 	if req.ContainerOverrides != nil {
 		envs = mergeEnvOverrides(envs, req.ContainerOverrides.Envs)
 	}
-	if withRuntimeCA {
+	if len(caDefaults) > 0 {
 		// envd does not inherit the container environment for commands. Carry
-		// just these defaults through the template for its /init request too.
-		selected := make(map[string]bool, len(defaultRuntimeCAEnvNames))
-		for _, name := range defaultRuntimeCAEnvNames {
-			selected[name] = true
+		// just the defaults we injected through the template for its /init
+		// request too (final values, so an override lands in envd as well).
+		selected := make(map[string]bool, len(caDefaults))
+		for _, kv := range caDefaults {
+			selected[kv.Key] = true
 		}
 		caEnvs := make(map[string]string, len(selected))
 		for _, kv := range envs {

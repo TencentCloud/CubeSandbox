@@ -386,6 +386,51 @@ other roots. Include the required roots in the image's PEM bundle for those
 connections. Disabling runtime variables with `with_cube_ca_env=false` does
 not disable bundle seeding while CA baking remains enabled.
 
+Every bake also writes the CubeEgress root — alone, not as part of a bundle —
+to a stable path inside the image, `/etc/cube/ca/cube-egress-ca.pem`, and
+exposes it as the `CUBE_EGRESS_CA_CERT` environment variable. The form matters
+for single-certificate importers: `certutil -A` (NSS) imports only the first
+certificate of a PEM file and silently ignores the rest, so pointing it at a
+multi-CA bundle looks successful and changes nothing. Import
+`$CUBE_EGRESS_CA_CERT`, never the bundle.
+
+### Chromium, Playwright, and Puppeteer (NSS databases)
+
+Chromium-based browsers — including headless Chromium driven by Playwright or
+Puppeteer, and Chrome started with `--remote-debugging-port` — read neither
+the bundle above nor any of the runtime CA variables. On Linux they take
+locally-added trust anchors from the per-user NSS database
+(`$HOME/.pki/nssdb`), which CA baking does not seed. Import the root there
+as the user that runs the browser, then restart the browser:
+
+```bash
+DB="sql:$HOME/.pki/nssdb"
+[ -f "$HOME/.pki/nssdb/cert9.db" ] || certutil -d "$DB" -N --empty-password
+```
+
+```bash
+certutil -d "$DB" -A -t "C,," -n "CubeEgress Root CA" -i "$CUBE_EGRESS_CA_CERT"
+```
+
+After this, requests that previously failed with
+`net::ERR_CERT_AUTHORITY_INVALID` succeed. Watch for these pitfalls:
+
+- `certutil -A` imports only the first certificate of a PEM file, silently.
+  Import `$CUBE_EGRESS_CA_CERT` (one certificate), never the bundle.
+- The NSS database must belong to the user that runs the browser. Startup
+  hooks usually run as root and cannot use `$HOME`; resolve the browser
+  user's home directory from `/etc/passwd`, or seed `/etc/skel/.pki/nssdb`
+  for users created later.
+- NSS is read once at browser start. A long-running browser must be
+  restarted after the import.
+- `certutil` comes from `libnss3-tools` and is often absent from the image;
+  installing it at runtime needs root and network access.
+- If `$HOME` is a volume mounted after the template snapshot, a build-time
+  NSS database is hidden by that mount. Import at container start instead.
+
+The same `$CUBE_EGRESS_CA_CERT` file also serves Java `keytool`
+(`keytool -importcert`), which likewise ignores the runtime CA variables.
+
 The application entrypoint receives these defaults in its container environment;
 they do not depend on a login shell or `/etc/profile`. SDK commands use envd's
 separately initialized environment, as described below. Explicit image ENV

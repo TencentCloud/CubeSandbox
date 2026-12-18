@@ -303,14 +303,19 @@ func ValidateImageRef(imageRef string) error {
 type DockerImageConfig struct {
 	// CubeEgressCABundlePath is build metadata added by CubeTemplateCenter,
 	// persisted with the image config so artifact reuse/redo retain it.
-	CubeEgressCABundlePath string              `json:"_cube_egress_ca_bundle_path,omitempty"`
-	User                   string              `json:"User,omitempty"`
-	ExposedPorts           map[string]struct{} `json:"ExposedPorts,omitempty"`
-	Env                    []string            `json:"Env,omitempty"`
-	Entrypoint             []string            `json:"Entrypoint,omitempty"`
-	Cmd                    []string            `json:"Cmd,omitempty"`
-	WorkingDir             string              `json:"WorkingDir,omitempty"`
-	Labels                 map[string]string   `json:"Labels,omitempty"`
+	CubeEgressCABundlePath string `json:"_cube_egress_ca_bundle_path,omitempty"`
+	// CubeEgressCACertPath points at the standalone single-certificate PEM
+	// of the CubeEgress root (/etc/cube/ca/cube-egress-ca.pem), also added
+	// by the build. Unlike the bundle it is one certificate, the form NSS
+	// certutil and Java keytool require for manual import.
+	CubeEgressCACertPath string              `json:"_cube_egress_ca_cert_path,omitempty"`
+	User                 string              `json:"User,omitempty"`
+	ExposedPorts         map[string]struct{} `json:"ExposedPorts,omitempty"`
+	Env                  []string            `json:"Env,omitempty"`
+	Entrypoint           []string            `json:"Entrypoint,omitempty"`
+	Cmd                  []string            `json:"Cmd,omitempty"`
+	WorkingDir           string              `json:"WorkingDir,omitempty"`
+	Labels               map[string]string   `json:"Labels,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

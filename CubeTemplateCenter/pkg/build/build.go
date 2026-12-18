@@ -540,7 +540,7 @@ func reportArtifactBuilt(
 	// keeps the data plane identical to local mode: Cubelet pulls the ext4
 	// from CubeMaster, not from TC. distributeRootfsArtifact rejects an
 	// empty value, so it must be reported.
-	configJSON, err := imageConfigWithCABundle(source.ConfigJSON, caResult.BundlePath)
+	configJSON, err := imageConfigWithCABundle(source.ConfigJSON, caResult.BundlePath, caResult.CertPath)
 	if err != nil {
 		return err
 	}

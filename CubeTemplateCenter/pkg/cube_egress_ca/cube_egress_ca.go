@@ -38,6 +38,17 @@
 // internet is brokered by CubeEgress, not made directly). Seeding only
 // kicks in when no usable bundle exists, so it never clobbers a bundle
 // containing an image's own roots.
+//
+// Standalone single-cert copy: bundle files and anchor directories are
+// distro conventions — an image may have none of them, and the anchor
+// basename lives under whatever directory happened to exist. So every
+// bake additionally writes the CA, alone, to StandaloneCertPath, an
+// unconditional and stable in-guest path reported as Result.CertPath.
+// Single-certificate form is load-bearing: NSS-based clients (Chromium
+// trusts locally-added anchors from $HOME/.pki/nssdb, which neither the
+// bundle nor the runtime CA env vars reach) import roots with `certutil
+// -A`, which silently imports ONLY the first certificate of a PEM file —
+// pointing it at a multi-CA bundle looks successful and does nothing.
 package cube_egress_ca
 
 import (
@@ -95,12 +106,29 @@ type Result struct {
 	// separately to the DB because Baked + TargetsWritten + image
 	// metadata are sufficient to infer how the trust root landed.
 	Seeded bool
+
+	// CertPath is the absolute in-guest path of the standalone
+	// single-certificate PEM copy of the CA (StandaloneCertPath). Unlike
+	// BundlePath it is NOT a trust store: pointing a runtime's
+	// replace-the-store variable (SSL_CERT_FILE etc.) at it would drop
+	// every other root. It exists so single-certificate importers — NSS
+	// `certutil -A`, Java `keytool` — have one stable, documented source
+	// file regardless of which distro bundle paths the image carries. Set
+	// on every successful bake, including idempotent ones.
+	CertPath string
 }
 
 // AnchorFileName is the basename used for the dropped anchor copy,
 // regardless of distro. Matches the file name used elsewhere in the
 // project for the CubeEgress root.
 const AnchorFileName = "cube-egress-root.crt"
+
+// StandaloneCertPath is the in-guest path (relative to the rootfs) of
+// the standalone single-certificate PEM written on every bake; see
+// Result.CertPath. Deliberately outside the distro bundle/anchor
+// conventions so its existence never depends on which trust-store
+// layout an image happens to ship.
+const StandaloneCertPath = "etc/cube/ca/cube-egress-ca.pem"
 
 // bundleFiles is the closed list of ca-bundle files we append to. Each is
 // tried independently; the first usable bundle becomes BundlePath for
@@ -208,6 +236,26 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 		if reason != "" {
 			res.SkippedReasons = append(res.SkippedReasons, rel+": "+reason)
 		}
+	}
+
+	// Standalone single-cert copy at the stable documented path. Written
+	// on every bake (parent dirs created), independent of which distro
+	// bundles/anchors the image carries; a divergent stale file is
+	// replaced like an anchor. Idempotent on identical content.
+	certFull := filepath.Join(rootfsDir, StandaloneCertPath)
+	written, reason, err := writeStandaloneCert(certFull, canonical)
+	if err != nil {
+		return res, fmt.Errorf("cube_egress_ca: write standalone cert %s: %w", StandaloneCertPath, err)
+	}
+	if written {
+		res.TargetsWritten++
+		res.Baked = true
+	}
+	if written || reason == "present" {
+		res.CertPath = "/" + StandaloneCertPath
+	}
+	if reason != "" {
+		res.SkippedReasons = append(res.SkippedReasons, StandaloneCertPath+": "+reason)
 	}
 
 	// A rootfs with only anchors still needs a PEM bundle for runtimes.
@@ -339,6 +387,38 @@ func dropAnchor(dir string, canonical []byte) (bool, string, error) {
 		return false, "present", nil
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, "", err
+	}
+	tmp := full + ".cube-egress-tmp"
+	if err := os.WriteFile(tmp, canonical, 0o644); err != nil {
+		return false, "", err
+	}
+	if err := os.Rename(tmp, full); err != nil {
+		_ = os.Remove(tmp)
+		return false, "", err
+	}
+	return true, "", nil
+}
+
+// writeStandaloneCert plants the canonical single-certificate PEM at
+// `full`, creating parent directories as needed. The path belongs to
+// the bake (unlike bundle/anchor paths there is no "missing" case: an
+// absent directory tree is created), and an existing file with
+// different content is replaced. Atomic write (temp + rename) for the
+// same crash-safety reason as the other passes.
+//
+//	written=true,  reason=""        file was created or replaced
+//	written=false, reason="present" identical file already exists
+//	written=false, err!=nil         mkdir / write attempt failed
+func writeStandaloneCert(full string, canonical []byte) (bool, string, error) {
+	if existing, err := os.ReadFile(full); err == nil { // #nosec G304 — fixed path from a closed list
+		if bytes.Equal(existing, canonical) {
+			return false, "present", nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return false, "", err
 	}
 	tmp := full + ".cube-egress-tmp"

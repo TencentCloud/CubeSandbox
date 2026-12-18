@@ -6,6 +6,7 @@ package templatecenter
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
@@ -36,14 +37,16 @@ func TestRuntimeCAEnvironmentPrecedenceAndOptOut(t *testing.T) {
 		ca, env     *bool
 		baked       bool
 		path        string
+		certPath    string
 		wantDefault bool
 	}{
-		{"defaults", nil, nil, true, "/etc/ssl/certs/ca-certificates.crt", true},
-		{"RHEL", nil, nil, true, "/etc/pki/tls/certs/ca-bundle.crt", true},
-		{"bake disabled", &no, nil, true, "/bundle", false},
-		{"env disabled", nil, &no, true, "/bundle", false},
-		{"unbaked", nil, nil, false, "/bundle", false},
-		{"legacy artifact", nil, nil, true, "", false},
+		{"defaults", nil, nil, true, "/etc/ssl/certs/ca-certificates.crt", "/etc/cube/ca/cube-egress-ca.pem", true},
+		{"RHEL", nil, nil, true, "/etc/pki/tls/certs/ca-bundle.crt", "/etc/cube/ca/cube-egress-ca.pem", true},
+		{"legacy artifact without cert path", nil, nil, true, "/bundle", "", true},
+		{"bake disabled", &no, nil, true, "/bundle", "/cert", false},
+		{"env disabled", nil, &no, true, "/bundle", "/cert", false},
+		{"unbaked", nil, nil, false, "/bundle", "/cert", false},
+		{"legacy artifact", nil, nil, true, "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := &types.CreateTemplateFromImageReq{
@@ -56,7 +59,7 @@ func TestRuntimeCAEnvironmentPrecedenceAndOptOut(t *testing.T) {
 				}},
 			}
 			artifact := &models.RootfsArtifact{ArtifactID: "ca-artifact", CubeEgressCABaked: tc.baked}
-			cfg := DockerImageConfig{CubeEgressCABundlePath: tc.path, Env: []string{
+			cfg := DockerImageConfig{CubeEgressCABundlePath: tc.path, CubeEgressCACertPath: tc.certPath, Env: []string{
 				"PATH=/usr/bin", "NODE_EXTRA_CA_CERTS=/explicit/image.pem", "REQUESTS_CA_BUNDLE=/image.pem",
 			}}
 			got, err := generateTemplateCreateRequest(context.Background(), req, artifact, cfg, "http://master.example")
@@ -77,6 +80,11 @@ func TestRuntimeCAEnvironmentPrecedenceAndOptOut(t *testing.T) {
 			if ok != tc.wantDefault || (ok && v != tc.path) {
 				t.Fatalf("unexpected default: %v", env)
 			}
+			v, ok = env["CUBE_EGRESS_CA_CERT"]
+			wantCert := tc.wantDefault && tc.certPath != ""
+			if ok != wantCert || (ok && v != tc.certPath) {
+				t.Fatalf("unexpected CUBE_EGRESS_CA_CERT default: %v", env)
+			}
 			raw, hasDefaults := got.Annotations[constants.CubeAnnotationRuntimeCAEnv]
 			if hasDefaults != tc.wantDefault {
 				t.Fatalf("unexpected envd defaults: %s", raw)
@@ -86,7 +94,11 @@ func TestRuntimeCAEnvironmentPrecedenceAndOptOut(t *testing.T) {
 				if err := json.Unmarshal([]byte(raw), &defaults); err != nil {
 					t.Fatal(err)
 				}
-				if len(defaults) != 5 {
+				wantCount := 5
+				if tc.certPath != "" {
+					wantCount = 6
+				}
+				if len(defaults) != wantCount {
 					t.Fatalf("envd must receive only CA defaults: %v", defaults)
 				}
 				for key, value := range defaults {
@@ -127,7 +139,7 @@ func TestRuntimeCAEnvOptOutSurvivesJob(t *testing.T) {
 	}
 	for _, kv := range got.Containers[0].Envs {
 		switch kv.Key {
-		case "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "CARGO_HTTP_CAINFO":
+		case "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "CARGO_HTTP_CAINFO", "CUBE_EGRESS_CA_CERT":
 			t.Fatalf("opt-out injected %s", kv.Key)
 		}
 	}
@@ -145,11 +157,16 @@ func TestRuntimeCATrustVersion(t *testing.T) {
 func TestRuntimeCAMetadataSurvivesImageConfigDecodeAndPersistence(t *testing.T) {
 	for _, payload := range []string{
 		`{"Env":["A=1"],"_cube_egress_ca_bundle_path":"/bundle"}`,
+		`{"Env":["A=1"],"_cube_egress_ca_bundle_path":"/bundle","_cube_egress_ca_cert_path":"/cert"}`,
 		`{"config":{"Env":["A=1"]},"_cube_egress_ca_bundle_path":"/bundle"}`,
 		`{"Config":{"Env":["A=1"]},"_cube_egress_ca_bundle_path":"/bundle"}`,
 	} {
+		wantCert := "/cert"
+		if !strings.Contains(payload, "_cube_egress_ca_cert_path") {
+			wantCert = ""
+		}
 		cfg, err := decodeImageConfigJSON(payload)
-		if err != nil || cfg.CubeEgressCABundlePath != "/bundle" || len(cfg.Env) != 1 {
+		if err != nil || cfg.CubeEgressCABundlePath != "/bundle" || cfg.CubeEgressCACertPath != wantCert || len(cfg.Env) != 1 {
 			t.Fatalf("decoded=%+v err=%v", cfg, err)
 		}
 		stored, err := json.Marshal(cfg)
@@ -157,7 +174,7 @@ func TestRuntimeCAMetadataSurvivesImageConfigDecodeAndPersistence(t *testing.T) 
 			t.Fatal(err)
 		}
 		reused, err := decodeImageConfigJSON(string(stored))
-		if err != nil || reused.CubeEgressCABundlePath != "/bundle" {
+		if err != nil || reused.CubeEgressCABundlePath != "/bundle" || reused.CubeEgressCACertPath != wantCert {
 			t.Fatalf("reuse lost metadata: %+v %v", reused, err)
 		}
 	}
