@@ -456,24 +456,19 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 
 `CubeS3lvol` (`ONE_CLICK_ENABLE_S3LVOL=1`, `backend=s3`) was removed in v1.0.0. Existing `s3` templates, snapshots, and paused sandboxes cannot be restored or migrated in place — delete them and recreate on `cubestor` (`ONE_CLICK_ENABLE_CUBESTOR=1`) or `jfs` (`ONE_CLICK_ENABLE_JFS=1`).
 
-The installer never stops or kills a running CubeS3lvol data plane. If the old service, an `s3lvol_tgt` process, or a leftover `rcow-*` NVMe controller is still present, it exits and prints the exact commands; stop the data plane and re-run:
+The installer never stops or kills a running CubeS3lvol data plane. If it is still present, the installer exits and prints the commands for this host; run them and re-run the installer.
+
+If the unit exists, stop it first. If the old program tree is still installed, the printed `rcow_stop.sh` command is the clean way to shut the target down; after that, disconnect any leftover controllers and stop a surviving process. To confirm no target remains:
 
 ```bash
-sudo systemctl stop cube-sandbox-s3lvol.service
-pgrep -a s3lvol_tgt          # must print nothing
-# Only after the unit is stopped: killing it under an active supervisor makes
-# systemd restart it after 3s. Use rcow_stop.sh if the old tree still exists:
-sudo /usr/local/services/cubetoolbox/CubeS3lvol/scripts/rcow_stop.sh
-# If the tree is gone, or the process survives, take the pid from pgrep and:
-sudo kill -TERM <pid>; sleep 5; sudo kill -KILL <pid>
-for nqn in $(cat /sys/class/nvme/nvme*/subsysnqn 2>/dev/null | grep '^nqn.2026-08.io.spdk:rcow-' | sort -u); do
-  sudo nvme disconnect -n "$nqn"
-done
-ss -tlnp | grep 4420                  # or your RCOW_LISTEN_PORT; no s3lvol_tgt
-nvme list-subsys | grep rcow- || true # no rcow controllers
+pgrep -af '(^|/)s3lvol_tgt([[:space:]]|$)'   # must print nothing
 ```
 
-Once only data remains (database rows, local files, or stored objects), confirm interactively by typing `yes` or re-run with `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`. The installer then removes the old program tree, unit, and logrotate rule. Remove the leftover data files and bucket manually once you no longer need them:
+Use `-f`: a plain process-name check can miss a running target.
+
+Once only data remains (database records or old local data files), confirm with `yes` or `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`. Confirmation cannot bypass a running data plane. An enabled but stopped old unit is removed without confirmation.
+
+After the data plane is stopped, the installer removes the old program tree, unit, and logrotate rule. Local data files and the bucket are left for manual cleanup; remove them once they are no longer needed:
 
 ```bash
 sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img

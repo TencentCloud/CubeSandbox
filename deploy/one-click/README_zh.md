@@ -311,24 +311,19 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 
 `CubeS3lvol`（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）已在 v1.0.0 移除。原有 `s3` 模板、快照与暂停沙箱无法恢复，也不支持原地迁移，请删除后改用 `cubestor`（`ONE_CLICK_ENABLE_CUBESTOR=1`）或 `jfs`（`ONE_CLICK_ENABLE_JFS=1`）重新创建。
 
-安装器不会停止或杀死正在运行的旧版 CubeS3lvol 数据面。如果检测到旧服务、`s3lvol_tgt` 进程或残留的 `rcow-*` NVMe 控制器，安装器会退出并打印具体命令；请先停掉数据面再重新执行：
+安装器不会停止或杀死正在运行的旧版 CubeS3lvol 数据面。如果它仍然存在，安装器会退出并打印本机要执行的命令；执行后重新运行安装器。
+
+unit 还存在时先停 unit。旧程序目录还在时，按提示执行 `rcow_stop.sh` 是更干净的停机方式；之后再断开残留控制器、停掉仍存活的进程。确认没有残留进程：
 
 ```bash
-sudo systemctl stop cube-sandbox-s3lvol.service
-pgrep -a s3lvol_tgt          # 必须没有输出
-# 必须先停 unit 再动进程：supervisor 还在跑时杀掉 target，systemd 3 秒后会重启它。
-# 旧程序目录还在时使用 rcow_stop.sh：
-sudo /usr/local/services/cubetoolbox/CubeS3lvol/scripts/rcow_stop.sh
-# 程序目录已被删、或进程仍杀不掉时，从 pgrep 取 pid：
-sudo kill -TERM <pid>; sleep 5; sudo kill -KILL <pid>
-for nqn in $(cat /sys/class/nvme/nvme*/subsysnqn 2>/dev/null | grep '^nqn.2026-08.io.spdk:rcow-' | sort -u); do
-  sudo nvme disconnect -n "$nqn"
-done
-ss -tlnp | grep 4420                  # 或你的 RCOW_LISTEN_PORT；不应出现 s3lvol_tgt
-nvme list-subsys | grep rcow- || true # 不应有 rcow 控制器
+pgrep -af '(^|/)s3lvol_tgt([[:space:]]|$)'   # 必须没有输出
 ```
 
-确认只剩数据残留（数据库记录、本地文件或对象存储）后，可在交互终端输入 `yes` 确认，或设置 `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1` 后重新执行。安装器随后移除旧程序目录、unit 与日志轮转配置；确认不再需要旧数据后，可手动清理本地文件与专用对象存储桶：
+使用 `-f`：只按进程名检查可能漏掉正在运行的目标。
+
+确认只剩数据（数据库记录或旧本地数据文件）后，输入 `yes` 或设置 `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`。确认开关不能绕过仍在运行的数据面。已停止但仍 enabled 的旧 unit 会被直接移除，不再要求确认。
+
+数据面停止后，安装器会移除旧程序目录、unit 与日志轮转配置；本地数据文件与对象桶保留，供手工清理。确认不再需要后删除：
 
 ```bash
 sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
