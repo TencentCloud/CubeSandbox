@@ -26,12 +26,23 @@ const runtimeCAEnvKey = "cube.master.runtime.ca_env"
 // namespace from public create annotations.
 const pauseEnvdInitHashKey = "cubelet.internal.pause_envd_init_hash"
 
-func envdEnvironmentHash(raw string) string {
-	var env map[string]string
-	if json.Unmarshal([]byte(raw), &env) != nil || len(env) == 0 {
+// envdEnvironmentHash fingerprints the create-time envd initialization
+// inputs (env map + access token) a snapshot's frozen envd already carries.
+// Empty only when neither input is set: nothing was (or will be) initialized.
+// Hashing both inputs together keeps the snapshot fast path honest — a token
+// that differs from the one baked into the snapshot never reuses its proof,
+// forcing the /init call that installs the new token.
+func envdEnvironmentHash(envRaw, tokenRaw string) string {
+	env := map[string]string{}
+	hasEnv := json.Unmarshal([]byte(envRaw), &env) == nil && len(env) > 0
+	token := strings.TrimSpace(tokenRaw)
+	if !hasEnv && token == "" {
 		return ""
 	}
-	canonical, _ := json.Marshal(env)
+	canonical, _ := json.Marshal(struct {
+		EnvVars     map[string]string `json:"envVars,omitempty"`
+		AccessToken string            `json:"accessToken,omitempty"`
+	}{EnvVars: env, AccessToken: token})
 	digest := sha256.Sum256(canonical)
 	return hex.EncodeToString(digest[:])
 }
@@ -73,6 +84,11 @@ func (l *local) initTemplateEnvd(ctx context.Context, req *pb.RunCubeSandboxRequ
 		constants.MasterAnnotationCreateTimeEnvVars: raw,
 		constants.MasterAnnotationInjectEnvd:        req.GetAnnotations()[constants.MasterAnnotationInjectEnvd],
 	}}
+	// Private capture sandboxes carry an envd access token; re-init without
+	// it would clear envd's enforced credential before the memory freeze.
+	if token := req.GetAnnotations()[constants.MasterAnnotationEnvdAccessToken]; token != "" {
+		initReq.Annotations[constants.MasterAnnotationEnvdAccessToken] = token
+	}
 	if err := l.doCreateTimeEnvdInitWithCapability(ctx, initReq, sb, true); err != nil {
 		// A binary in PATH does not promise a running daemon. Custom images
 		// may deliberately run a plain command; never certify a failed attempt.
@@ -83,7 +99,7 @@ func (l *local) initTemplateEnvd(ctx context.Context, req *pb.RunCubeSandboxRequ
 		}
 		return "", err
 	}
-	return envdEnvironmentHash(raw), nil
+	return envdEnvironmentHash(raw, req.GetAnnotations()[constants.MasterAnnotationEnvdAccessToken]), nil
 }
 
 // Master uses a detected version as capability evidence when adding automatic
@@ -99,7 +115,9 @@ func templateEnvdVersion(req *pb.RunCubeSandboxRequest, version, initHash string
 }
 
 func (l *local) initEnvdForCreate(ctx context.Context, flow *workflow.CreateContext, req *pb.RunCubeSandboxRequest, sb *cubeboxstore.CubeBox) error {
-	hash := envdEnvironmentHash(req.GetAnnotations()[constants.MasterAnnotationCreateTimeEnvVars])
+	hash := envdEnvironmentHash(
+		req.GetAnnotations()[constants.MasterAnnotationCreateTimeEnvVars],
+		req.GetAnnotations()[constants.MasterAnnotationEnvdAccessToken])
 	if hash != "" && flow != nil && flow.WantsSnapshotRestore() {
 		if flow.IsPauseResume() {
 			if hash == flow.PauseEnvdInitHash {
@@ -144,7 +162,9 @@ func runtimeSnapshotEnvdInitHash(sb *cubeboxstore.CubeBox, hasMemory bool) strin
 	if sb == nil || !hasMemory {
 		return ""
 	}
-	return envdEnvironmentHash(sb.Annotations[constants.MasterAnnotationCreateTimeEnvVars])
+	return envdEnvironmentHash(
+		sb.Annotations[constants.MasterAnnotationCreateTimeEnvVars],
+		sb.Annotations[constants.MasterAnnotationEnvdAccessToken])
 }
 
 // Upsert only platform-owned keys, preserving user environment order/values.

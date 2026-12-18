@@ -9,6 +9,7 @@
 local utils = require "utils"
 local redis_keys = require "redis_keys"
 local metrics = require "metrics"
+local request_host = require "request_host"
 
 local _M = { _VERSION = "0.01" }
 
@@ -17,17 +18,29 @@ local _M = { _VERSION = "0.01" }
 -- token in either the e2b-traffic-access-token (E2B-compatible) or
 -- cube-traffic-access-token (CubeSandbox-native) header.
 --
--- Both args are the raw values stored in Redis (string form). expected_token
--- being empty while allow_public is "false" indicates a server-side
--- inconsistency. Both failure paths return 403 (not the 502 used
--- for "sandbox not found") to preserve E2B behavioral compatibility — E2B's
--- restrict-public-access contract, our public docs, and the SDK all promise
--- that unauthenticated / mismatched tokens are rejected with 403. This does
--- leak the fact that the sandbox exists (vs. non-existent → 502), but the
--- sandbox ID space is already unguessable and the wire compatibility win
--- outweighs the enumeration signal.
-local function enforce_traffic_token(allow_public, expected_token, ins_id)
+-- envd (port 49983) is exempt when the route records an envd access token
+-- (envd_token non-empty): that flag certifies envd enforces its own
+-- X-Access-Token credential, which is how official E2B SDKs authenticate
+-- envd requests. When the flag is absent — public sandboxes and legacy
+-- private routes written before envd token provisioning — the traffic token
+-- gate stays in force, so the exemption can never degrade into an
+-- unauthenticated envd (fail closed).
+--
+-- allow_public/expected_token/envd_token are the raw values stored in Redis
+-- (string form). expected_token being empty while allow_public is "false"
+-- indicates a server-side inconsistency. Both failure paths return 403 (not
+-- the 502 used for "sandbox not found") to preserve E2B behavioral
+-- compatibility — E2B's restrict-public-access contract, our public docs, and
+-- the SDK all promise that unauthenticated / mismatched tokens are rejected
+-- with 403. This does leak the fact that the sandbox exists (vs.
+-- non-existent → 502), but the sandbox ID space is already unguessable and
+-- the wire compatibility win outweighs the enumeration signal.
+local function enforce_traffic_token(allow_public, expected_token, envd_token, container_port, ins_id)
     if allow_public ~= "false" then
+        return
+    end
+    if tonumber(container_port) == request_host.ENVD_PORT
+        and not utils:is_null(envd_token) then
         return
     end
     if utils:is_null(expected_token) then
@@ -248,11 +261,13 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
     local mapped_port = get(ins_id .. ":" .. container_port)
     local allow_public = get(ins_id .. ":AllowPublicTraffic")
     local traffic_token = get(ins_id .. ":TrafficAccessToken")
+    local envd_token = get(ins_id .. ":EnvdAccessToken")
     local mask_request_host = get(ins_id .. ":MaskRequestHost")
 
     if not (target_host_ip and target_sandbox_ip
             and target_host_id ~= nil
             and allow_public ~= nil and traffic_token ~= nil
+            and envd_token ~= nil
             and mask_request_host ~= nil) then
         return nil
     end
@@ -271,7 +286,9 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
     -- otherwise a single warm entry would let unauthenticated callers bypass
     -- the gate for the whole cache TTL.
     enforce_traffic_token(decode_optional_cache_value(allow_public),
-                          decode_optional_cache_value(traffic_token), ins_id)
+                          decode_optional_cache_value(traffic_token),
+                          decode_optional_cache_value(envd_token),
+                          container_port, ins_id)
 
     local host_ip, host_port
     if same_host then
@@ -382,10 +399,12 @@ function _M.resolve_backend(ins_id, container_port, after_wake)
     local target_host_id = metadata_map["HostID"]
     local allow_public = metadata_map["AllowPublicTraffic"]
     local traffic_token = metadata_map["TrafficAccessToken"]
+    local envd_token = metadata_map["EnvdAccessToken"]
     local mask_request_host = metadata_map["MaskRequestHost"]
     cache:set(ins_id .. ":HostID", encode_optional_cache_value(target_host_id), timeout)
     cache:set(ins_id .. ":AllowPublicTraffic", encode_optional_cache_value(allow_public), timeout)
     cache:set(ins_id .. ":TrafficAccessToken", encode_optional_cache_value(traffic_token), timeout)
+    cache:set(ins_id .. ":EnvdAccessToken", encode_optional_cache_value(envd_token), timeout)
     cache:set(ins_id .. ":MaskRequestHost", encode_optional_cache_value(mask_request_host), timeout)
 
     -- Restrict Public Access: gate the request before exposing any backend
@@ -395,6 +414,8 @@ function _M.resolve_backend(ins_id, container_port, after_wake)
     enforce_traffic_token(
         allow_public,
         traffic_token,
+        envd_token,
+        container_port,
         ins_id)
 
     local target_host_ip = metadata_map["HostIP"]

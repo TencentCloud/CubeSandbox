@@ -133,6 +133,13 @@ const (
 	// CubeAnnotationCreateTimeEnvVars stores the serialized create-time env map
 	// that CubeMaster passes to cubelet for envd initialization.
 	CubeAnnotationCreateTimeEnvVars = "cube.master.internal.create_time_env_vars"
+	// CubeAnnotationEnvdAccessToken stores the per-sandbox envd access token
+	// CubeMaster passes to cubelet for envd /init. envd enforces it against
+	// the X-Access-Token request header, which lets CubeProxy exempt envd
+	// traffic (port 49983) from the per-sandbox traffic-token gate on private
+	// routes without exposing an unauthenticated envd. Internal: only Master
+	// may stamp it.
+	CubeAnnotationEnvdAccessToken = "cube.master.internal.envd_access_token"
 	// CubeAnnotationRuntimeCAEnv stores template CA defaults for envd commands.
 	CubeAnnotationRuntimeCAEnv  = "cube.master.runtime.ca_env"
 	CubeAnnotationEnableIvshmem = "cube.master.enable_ivshmem"

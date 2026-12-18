@@ -29,6 +29,16 @@ type SandboxProxyMap struct {
 	// when the proxy entry is deleted.
 	TrafficAccessToken string `json:"TrafficAccessToken,omitempty"`
 
+	// EnvdAccessToken records that the sandbox's envd enforces its own
+	// access token (provisioned via the create-time /init call). CubeProxy
+	// uses its presence — never its value — to exempt envd traffic on port
+	// 49983 from the TrafficAccessToken gate: with envd authentication
+	// guaranteed, the dedicated credential protects that port. Empty for
+	// public sandboxes and for legacy private entries written before envd
+	// token provisioning existed, which keeps those envd routes gated by the
+	// traffic token (fail closed).
+	EnvdAccessToken string `json:"EnvdAccessToken,omitempty"`
+
 	// MaskRequestHost is the unexpanded per-sandbox Host authority template
 	// CubeProxy applies to non-envd user-service requests.
 	MaskRequestHost string `json:"MaskRequestHost,omitempty"`

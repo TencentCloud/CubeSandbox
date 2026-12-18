@@ -1201,6 +1201,13 @@ pub struct CreateSandboxResponse {
     /// allowPublicTraffic = false. Empty/None otherwise.
     #[serde(default)]
     pub traffic_access_token: Option<String>,
+    /// Per-sandbox credential envd enforces against its X-Access-Token
+    /// header. Populated alongside traffic_access_token for private
+    /// sandboxes with envd capability; its presence is what lets CubeProxy
+    /// exempt envd traffic (port 49983) from the traffic-token gate. Empty/
+    /// None otherwise.
+    #[serde(default)]
+    pub envd_access_token: Option<String>,
     pub ret: RetCode,
     /// Generic extension metadata echoed by CubeMaster on success (e.g. the
     /// collected envd version). Not surfaced wholesale to the external API.
@@ -2261,6 +2268,10 @@ pub struct ForkSandbox {
     /// not publicly reachable (`allowPublicTraffic=false`).
     #[serde(default)]
     pub traffic_access_token: Option<String>,
+    /// Per-sandbox envd credential, populated alongside traffic_access_token
+    /// for private derived sandboxes with envd capability.
+    #[serde(default)]
+    pub envd_access_token: Option<String>,
     /// Generic extension metadata echoed by CubeMaster (may carry envd version).
     #[serde(default)]
     pub ext_info: HashMap<String, String>,

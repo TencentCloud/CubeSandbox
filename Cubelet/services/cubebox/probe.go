@@ -302,14 +302,17 @@ func (l *local) doCreateTimeEnvdInitWithCapability(ctx context.Context, req *cub
 		return nil
 	}
 	raw := strings.TrimSpace(req.Annotations[constants.MasterAnnotationCreateTimeEnvVars])
-	if raw == "" {
+	accessToken := strings.TrimSpace(req.Annotations[constants.MasterAnnotationEnvdAccessToken])
+	if raw == "" && accessToken == "" {
 		return nil
 	}
 	envVars := map[string]string{}
-	if err := json.Unmarshal([]byte(raw), &envVars); err != nil {
-		return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "invalid create_time_env_vars annotation: %v", err)
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &envVars); err != nil {
+			return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "invalid create_time_env_vars annotation: %v", err)
+		}
 	}
-	if len(envVars) == 0 {
+	if len(envVars) == 0 && accessToken == "" {
 		return nil
 	}
 	if strings.TrimSpace(sandBox.IP) == "" {
@@ -317,9 +320,11 @@ func (l *local) doCreateTimeEnvdInitWithCapability(ctx context.Context, req *cub
 	}
 
 	body, err := json.Marshal(struct {
-		EnvVars map[string]string `json:"envVars"`
+		EnvVars     map[string]string `json:"envVars,omitempty"`
+		AccessToken string            `json:"accessToken,omitempty"`
 	}{
-		EnvVars: envVars,
+		EnvVars:     envVars,
+		AccessToken: accessToken,
 	})
 	if err != nil {
 		return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "marshal create_time_env_vars init request failed: %v", err)

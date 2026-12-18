@@ -252,7 +252,7 @@ func TestInjectedEnvdInitializesBeforeVersionCollection(t *testing.T) {
 	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv, constants.MasterAnnotationInjectEnvd: "true"}}
 	hash, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"})
 	require.NoError(t, err)
-	require.Equal(t, envdEnvironmentHash(testCAEnv), hash)
+	require.Equal(t, envdEnvironmentHash(testCAEnv, ""), hash)
 	require.EqualValues(t, 1, calls.Load())
 	delete(req.Annotations, constants.MasterAnnotationInjectEnvd)
 	hash, err = l.initTemplateEnvd(context.Background(), req, nil)
@@ -328,7 +328,7 @@ func TestRuntimeSnapshotEnvdRestoreLifecycle(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hash := runtimeSnapshotEnvdInitHash(sb, tc.memory)
 			if tc.memory {
-				require.Equal(t, envdEnvironmentHash(testCAEnv), hash)
+				require.Equal(t, envdEnvironmentHash(testCAEnv, ""), hash)
 			} else {
 				require.Empty(t, hash)
 			}

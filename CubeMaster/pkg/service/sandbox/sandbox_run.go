@@ -1017,6 +1017,7 @@ func (c *createSandboxContext) setProxyToRedis() error {
 				}
 				if !proxy.AllowPublicTraffic {
 					proxy.TrafficAccessToken = prev.TrafficAccessToken
+					proxy.EnvdAccessToken = prev.EnvdAccessToken
 				}
 				if prev.CreatedAt != "" {
 					proxy.CreatedAt = prev.CreatedAt
@@ -1031,6 +1032,14 @@ func (c *createSandboxContext) setProxyToRedis() error {
 		if !proxy.AllowPublicTraffic && proxy.TrafficAccessToken == "" {
 			sum := sha256.Sum256([]byte(uuid.NewString()))
 			proxy.TrafficAccessToken = hex.EncodeToString(sum[:])
+		}
+		// The envd token stamped onto the Cubelet request is the one envd
+		// enforces, so it decides the exemption flag. Evacuation replays keep
+		// the preserved prior value above; a fresh private create fills the
+		// minted token here. Empty for public sandboxes and for legacy
+		// private entries, keeping those envd routes traffic-token gated.
+		if !proxy.AllowPublicTraffic && proxy.EnvdAccessToken == "" {
+			proxy.EnvdAccessToken = c.cubeletReq.GetAnnotations()[constants.CubeAnnotationEnvdAccessToken]
 		}
 
 		if config.GetConfig().CubeletConf.EnableExposedPort {
@@ -1055,6 +1064,7 @@ func (c *createSandboxContext) setProxyToRedis() error {
 		// metadata is durably in Redis — avoids the window where API
 		// callers receive a token CubeProxy cannot yet validate.
 		c.masterRsp.TrafficAccessToken = proxy.TrafficAccessToken
+		c.masterRsp.EnvdAccessToken = proxy.EnvdAccessToken
 		return nil
 	}
 	return nil

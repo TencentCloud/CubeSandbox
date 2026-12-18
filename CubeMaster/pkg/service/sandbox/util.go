@@ -6,6 +6,8 @@ package sandbox
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -314,6 +316,9 @@ func ConstructCubeletReq(ctx context.Context, req *types.CreateCubeSandboxReq) (
 
 	err = checkAndGetAnnotation(req, out)
 	if err != nil {
+		return nil, ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
+	}
+	if err := setEnvdAccessTokenAnnotation(ctx, req, out.Annotations); err != nil {
 		return nil, ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
 	}
 
@@ -1106,6 +1111,50 @@ func checkAndGetAnnotation(req *types.CreateCubeSandboxReq, out *cubebox.RunCube
 	return nil
 }
 
+// setEnvdAccessTokenAnnotation stamps the per-sandbox envd access token onto
+// the Cubelet create request so the create-time envd /init call provisions it
+// (envd then enforces it against the X-Access-Token header). Generated only
+// for private sandboxes (AllowPublicTraffic=false) that carry an envd
+// capability — the same capability gate as the create-time env map — so a
+// template without envd never receives an init trigger it cannot satisfy.
+//
+// Evacuation replays reuse the prior route's token so callers holding the
+// token from the original create keep working after the rebuild: the replayed
+// envd init hash matches the snapshot's recorded proof and restored memory
+// keeps the same secret. Fresh creates always mint a new token, whose hash
+// can never match a snapshot taken with a different token, forcing the init
+// that installs it.
+func setEnvdAccessTokenAnnotation(ctx context.Context, req *types.CreateCubeSandboxReq, out map[string]string) error {
+	if req == nil || out == nil {
+		return nil
+	}
+	if req.CubeNetworkConfig == nil ||
+		req.CubeNetworkConfig.AllowPublicTraffic == nil ||
+		*req.CubeNetworkConfig.AllowPublicTraffic {
+		return nil
+	}
+	annotations := req.Annotations
+	if annotations != nil {
+		injected := annotations[constants.CubeAnnotationsInjectEnvd] == constants.CubeAnnotationsInjectEnvdOptIn
+		hasEnvd := injected || annotations[constants.CubeAnnotationComponentEnvdVersion] != ""
+		if !hasEnvd {
+			return nil
+		}
+	}
+	token := ""
+	if IsEvacuationReplay(ctx) {
+		if prior, ok := evacuationPriorRouteFromContext(ctx); ok && prior.route != nil {
+			token = prior.route.EnvdAccessToken
+		}
+	}
+	if token == "" {
+		sum := sha256.Sum256([]byte(uuid.NewString()))
+		token = hex.EncodeToString(sum[:])
+	}
+	out[constants.CubeAnnotationEnvdAccessToken] = token
+	return nil
+}
+
 func setCreateTimeEnvVarsAnnotation(out map[string]string, envVars map[string]string) error {
 	if len(envVars) == 0 {
 		return nil
@@ -1148,6 +1197,7 @@ func rejectUserCubeMasterAnnotation(key string) bool {
 		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt,
 		constants.CubeAnnotationRuntimeCAEnv,
 		constants.CubeAnnotationCreateTimeEnvVars,
+		constants.CubeAnnotationEnvdAccessToken,
 		resumeRequestIDLabel:
 		return true
 	default:
@@ -1283,6 +1333,7 @@ func safePrintCreateCubeSandboxRes(rsp *types.CreateCubeSandboxRes) string {
 		HostID:             rsp.HostID,
 		HostIP:             rsp.HostIP,
 		TrafficAccessToken: redactToken(rsp.TrafficAccessToken),
+		EnvdAccessToken:    redactToken(rsp.EnvdAccessToken),
 		ExtInfo:            rsp.ExtInfo,
 	}
 	return utils.InterfaceToString(tmp)

@@ -56,6 +56,20 @@ end
 metrics.start_current_request()
 trace.set_sandbox_id(ins_id)
 
+-- envd control routes are reserved for the host-side runtime, which reaches
+-- envd directly at the sandbox IP. /init is also envd's bootstrap endpoint,
+-- exempt from envd's own access-token check, so serving it through the proxy
+-- would let any caller re-initialize the guest. Refuse before backend
+-- resolution; E2B answers these with 404 so the reply leaks nothing about
+-- whether the sandbox exists. nginx has already decoded and normalized
+-- ngx.var.uri, so an exact match covers //init and /x/../init spellings.
+if tonumber(container_port) == request_host.ENVD_PORT and ngx.var.uri == "/init" then
+    ngx.log(ngx.WARN, "LEVEL_WARN||",
+        string.format("request %s refused internal envd route: sandbox %s path %s",
+            tostring(ngx.var.http_x_cube_request_id), ins_id, ngx.var.uri))
+    utils:respond_not_found()
+end
+
 local host_ip, host_port, mask_request_host = sb.resolve_backend(ins_id, container_port)
 ngx.var.backend_ip = host_ip
 ngx.var.backend_port = host_port

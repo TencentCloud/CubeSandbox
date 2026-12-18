@@ -37,6 +37,7 @@ store["sb-1:SandboxIP"] = "192.168.0.10"
 store["sb-1:CreatedAt"] = "1786900000000000000"
 store["sb-1:AllowPublicTraffic"] = "false"
 store["sb-1:TrafficAccessToken"] = false
+store["sb-1:EnvdAccessToken"] = false
 store["sb-1:MaskRequestHost"] = false
 -- The raw per-port host-port mapping is gated by the fixed keys (HostIP /
 -- SandboxIP) and overwritten on the next fill, so invalidate need not delete it.
@@ -45,7 +46,7 @@ store["sb-2:HostIP"] = "10.0.0.5"
 store["cube_proxy_heartbeat_last_pushed_ms"] = "1"
 
 local deleted = backend_cache.invalidate_sandbox("sb-1")
-assert(deleted == 7, "deleted=" .. tostring(deleted))
+assert(deleted == 8, "deleted=" .. tostring(deleted))
 
 local fixed_suffixes = {
     "HostID",
@@ -54,6 +55,7 @@ local fixed_suffixes = {
     "CreatedAt",
     "AllowPublicTraffic",
     "TrafficAccessToken",
+    "EnvdAccessToken",
     "MaskRequestHost",
 }
 for _, suffix in ipairs(fixed_suffixes) do

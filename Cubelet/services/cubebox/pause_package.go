@@ -326,7 +326,9 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 	// The packed environment already lives in the restored envd process.
 	// Keep the original annotation for future cold restarts, but distinguish
 	// an explicit override on the thin request from the inherited values.
-	inheritedHash := envdEnvironmentHash(packed.GetAnnotations()[constants.MasterAnnotationCreateTimeEnvVars])
+	inheritedHash := envdEnvironmentHash(
+		packed.GetAnnotations()[constants.MasterAnnotationCreateTimeEnvVars],
+		packed.GetAnnotations()[constants.MasterAnnotationEnvdAccessToken])
 	*req = *packed
 	binding.applyTo(req)
 	req.Annotations[pauseEnvdInitHashKey] = inheritedHash

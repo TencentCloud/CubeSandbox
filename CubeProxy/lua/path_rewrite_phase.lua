@@ -40,6 +40,17 @@ ngx.var.container_port = container_port
 -- continue to run as configured.
 ngx.req.set_uri(rest, false)
 
+-- envd control routes are reserved for the host-side runtime; /init is also
+-- envd's bootstrap endpoint, exempt from envd's own access-token check.
+-- Same contract as host-mode routing in rewrite_phase.lua: refuse with 404
+-- before backend resolution. rest comes from the already-normalized URI.
+if tonumber(container_port) == request_host.ENVD_PORT and rest == "/init" then
+    ngx.log(ngx.WARN, "LEVEL_WARN||",
+        string.format("request %s refused internal envd route: sandbox %s path %s",
+            tostring(ngx.var.http_x_cube_request_id), ins_id, rest))
+    utils:respond_not_found()
+end
+
 local host_ip, host_port, mask_request_host = sb.resolve_backend(ins_id, container_port)
 ngx.var.backend_ip = host_ip
 ngx.var.backend_port = host_port

@@ -307,6 +307,9 @@ func redactRunReqForDebug(req *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSa
 	if tmpReq == nil {
 		return nil
 	}
+	if tmpReq.Annotations != nil {
+		tmpReq.Annotations[constants.MasterAnnotationEnvdAccessToken] = "*"
+	}
 	cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
 	return tmpReq
 }
@@ -341,6 +344,9 @@ func safePrint(req *cubebox.RunCubeSandboxRequest) string {
 		tmpReq.Annotations[constants.MasterAnnotationsNetWork] = "*"
 		tmpReq.Annotations[constants.MasterAnnotationsFSQos] = "*"
 		tmpReq.Annotations[constants.MasterAnnotationsUserData] = "*"
+		// Platform-issued secret: same treatment as the other credential-like
+		// annotations, so the envd token never reaches the logs in the clear.
+		tmpReq.Annotations[constants.MasterAnnotationEnvdAccessToken] = "*"
 		cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
 	}
 
