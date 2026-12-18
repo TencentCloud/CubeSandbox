@@ -175,4 +175,125 @@ ngx.var.http_e2b_traffic_access_token = "wrong"
 expect_blocked("envd_private", "8080", "wrong token rejected on app port")
 expect_blocked("legacy_private", "49983", "wrong token rejected on legacy envd port")
 
+-- 7. Paused private sandbox wake path: the route keeps access fields but its
+-- dial fields are stripped, so resolution enters wake_or_not_found. The wake
+-- request must carry the target port and Master applies the same credential
+-- split as the gate: envd (49983) validates X-Access-Token against the route's
+-- EnvdAccessToken; every other port validates the traffic token.
+ngx.HTTP_POST = 8
+ngx.log = function() end
+local wake_calls = 0
+local last_wake_port = nil
+local wake_routes = {}
+
+ngx.location = { capture = function(path, opts)
+    assert(path == "/_master_wake" and opts.method == ngx.HTTP_POST,
+        "unexpected wake subrequest")
+    local sid = opts.body:match('"sandbox_id":"([%x]+)"')
+    local port = opts.body:match('"container_port":"(%d*)"')
+    assert(sid ~= nil and port ~= nil,
+        "wake body must carry sandbox_id and container_port: " .. tostring(opts.body))
+    wake_calls = wake_calls + 1
+    last_wake_port = port
+    local info = wake_routes[sid]
+    if not info then
+        return { status = 502 }
+    end
+    local allowed
+    if info.public then
+        allowed = true
+    elseif port == "49983" and info.envd_token then
+        allowed = ngx.var.http_x_access_token == info.envd_token
+    else
+        local provided = ngx.var.http_e2b_traffic_access_token or ngx.var.http_cube_traffic_access_token
+        allowed = provided ~= nil and provided == info.traffic_token
+    end
+    if not allowed then
+        return { status = 403 }
+    end
+    if info.resumed then
+        routes[sid] = info.resumed
+    end
+    return { status = 200 }
+end }
+
+local sid = string.rep("b", 32)
+local paused_private = {
+    "HostID", "node-local", "HostIP", "10.0.0.1",
+    "AllowPublicTraffic", "false",
+    "TrafficAccessToken", "traffic-tok", "EnvdAccessToken", "envd-tok",
+}
+local resumed_private = {
+    "HostID", "node-local", "HostIP", "10.0.0.1",
+    "SandboxIP", "192.168.0.20", "AllowPublicTraffic", "false",
+    "TrafficAccessToken", "traffic-tok", "EnvdAccessToken", "envd-tok",
+    "8080", "30020",
+}
+routes[sid] = paused_private
+wake_routes[sid] = {
+    envd_token = "envd-tok", traffic_token = "traffic-tok",
+    resumed = resumed_private, public = false,
+}
+
+-- Correct envd credential on envd port wakes and forwards.
+ngx.var.http_x_access_token = "envd-tok"
+ngx.var.http_e2b_traffic_access_token = nil
+local host, port = resolve(sid, "49983")
+assert(host == "192.168.0.20" and port == "49983" and wake_calls == 1 and last_wake_port == "49983",
+    "paused private envd request should wake with envd token, got host=" .. tostring(host)
+    .. " port=" .. tostring(port) .. " wakes=" .. tostring(wake_calls))
+
+-- Missing envd credential: wake forwarded, Master denies with 403.
+local sid_missing = string.rep("c", 32)
+routes[sid_missing] = paused_private
+wake_routes[sid_missing] = {
+    envd_token = "envd-tok", traffic_token = "traffic-tok",
+    resumed = resumed_private, public = false,
+}
+ngx.var.http_x_access_token = nil
+local _, _, status = resolve(sid_missing, "49983")
+assert(status == 403 and last_wake_port == "49983", "missing envd token must answer 403")
+
+-- Wrong envd credential: 403 as well.
+ngx.var.http_x_access_token = "wrong-envd"
+local _, _, status_wrong = resolve(sid_missing, "49983")
+assert(status_wrong == 403, "wrong envd token must answer 403")
+
+-- Non-envd port still requires the traffic token; envd token alone never
+-- reaches the wake path because the traffic gate rejects it first.
+ngx.var.http_x_access_token = "envd-tok"
+ngx.var.http_e2b_traffic_access_token = nil
+local before = wake_calls
+local _, _, app_status = resolve(sid_missing, "8080")
+assert(app_status == 403 and wake_calls == before,
+    "non-envd port must reject envd token before wake")
+
+-- With the traffic token the app port wakes and forwards.
+ngx.var.http_e2b_traffic_access_token = "traffic-tok"
+local app_host, app_port, app_ok = resolve(sid_missing, "8080")
+assert(app_ok == nil and app_host == "192.168.0.20" and app_port == "8080"
+    and last_wake_port == "8080" and wake_calls == before + 1,
+    "paused app port should wake with traffic token, got host=" .. tostring(app_host)
+    .. " port=" .. tostring(app_port) .. " wake_port=" .. tostring(last_wake_port))
+
+-- Public paused route keeps the historical tokenless wake behavior.
+local sid_public = string.rep("d", 32)
+routes[sid_public] = {
+    "HostID", "node-local", "HostIP", "10.0.0.1",
+    "AllowPublicTraffic", "true",
+}
+wake_routes[sid_public] = {
+    public = true,
+    resumed = {
+        "HostID", "node-local", "HostIP", "10.0.0.1",
+        "SandboxIP", "192.168.0.21", "AllowPublicTraffic", "true",
+        "8080", "30021",
+    },
+}
+ngx.var.http_x_access_token = nil
+ngx.var.http_e2b_traffic_access_token = nil
+local pub_host, pub_port = resolve(sid_public, "49983")
+assert(pub_host == "192.168.0.21" and pub_port == "49983",
+    "public paused route should wake without credentials")
+
 print("sandbox_backend envd gate tests passed")

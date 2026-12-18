@@ -39,6 +39,13 @@ func envdEnvironmentHash(envRaw, tokenRaw string) string {
 	if !hasEnv && token == "" {
 		return ""
 	}
+	if token == "" {
+		// Preserve the pre-token hash format exactly so EnvdInitHash values
+		// persisted in existing tokenless snapshots keep matching.
+		canonical, _ := json.Marshal(env)
+		digest := sha256.Sum256(canonical)
+		return hex.EncodeToString(digest[:])
+	}
 	canonical, _ := json.Marshal(struct {
 		EnvVars     map[string]string `json:"envVars,omitempty"`
 		AccessToken string            `json:"accessToken,omitempty"`

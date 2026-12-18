@@ -64,7 +64,8 @@ func idleCandidate(c *gin.Context) {
 
 func idleWake(c *gin.Context) {
 	var body struct {
-		SandboxID string `json:"sandbox_id"`
+		SandboxID     string `json:"sandbox_id"`
+		ContainerPort string `json:"container_port"`
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
 	if err := c.ShouldBindJSON(&body); err != nil || body.SandboxID == "" {
@@ -75,5 +76,6 @@ func idleWake(c *gin.Context) {
 	if token == "" {
 		token = c.GetHeader("Cube-Traffic-Access-Token")
 	}
-	c.Status(sandbox.WakeIdleSandbox(c.Request.Context(), body.SandboxID, token))
+	envdToken := c.GetHeader("X-Access-Token")
+	c.Status(sandbox.WakeIdleSandbox(c.Request.Context(), body.SandboxID, body.ContainerPort, token, envdToken))
 }

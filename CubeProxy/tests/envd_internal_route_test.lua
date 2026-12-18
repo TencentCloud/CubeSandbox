@@ -81,6 +81,17 @@ expect_not_found(
       host = "49983-7c8fbcd45ffe450fb8f7fb223ad45507.cube.app" },
     "host route /init refused")
 
+-- Trailing slashes and redundant/dot segments normalize to the same reserved
+-- path and must be refused as well.
+expect_not_found(
+    { script = "lua/rewrite_phase.lua", uri = "/init/",
+      host = "49983-7c8fbcd45ffe450fb8f7fb223ad45507.cube.app" },
+    "host route /init/ refused")
+expect_not_found(
+    { script = "lua/rewrite_phase.lua", uri = "/x/.././init/",
+      host = "49983-7c8fbcd45ffe450fb8f7fb223ad45507.cube.app" },
+    "host route dot-segment /init refused")
+
 -- nginx normalizes //init to /init in $uri, so this spelling is covered too.
 expect_not_found(
     { script = "lua/rewrite_phase.lua", uri = "/init",
@@ -107,6 +118,18 @@ expect_not_found(
       raw_uri = "/sandbox/7c8fbcd45ffe450fb8f7fb223ad45507/49983/init",
       host = "10.0.0.1" },
     "path route /init refused")
+
+expect_not_found(
+    { script = "lua/path_rewrite_phase.lua", path_mode = true,
+      raw_uri = "/sandbox/7c8fbcd45ffe450fb8f7fb223ad45507/49983/init/",
+      host = "10.0.0.1" },
+    "path route /init/ refused")
+
+expect_not_found(
+    { script = "lua/path_rewrite_phase.lua", path_mode = true,
+      raw_uri = "/sandbox/7c8fbcd45ffe450fb8f7fb223ad45507/49983/x/../init",
+      host = "10.0.0.1" },
+    "path route dot-segment /init refused")
 
 expect_forwarded(
     { script = "lua/path_rewrite_phase.lua", path_mode = true,

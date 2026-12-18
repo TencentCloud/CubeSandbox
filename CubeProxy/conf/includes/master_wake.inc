@@ -14,6 +14,7 @@ location = /_master_wake {
     proxy_set_header Content-Length $idle_wake_size;
     proxy_set_header E2b-Traffic-Access-Token $http_e2b_traffic_access_token;
     proxy_set_header Cube-Traffic-Access-Token $http_cube_traffic_access_token;
+    proxy_set_header X-Access-Token $http_x_access_token;
     proxy_connect_timeout 2s;
     proxy_read_timeout 115s; # bounded Master resume budget is 110s
     proxy_next_upstream off;

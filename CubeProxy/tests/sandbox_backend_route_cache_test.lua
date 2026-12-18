@@ -246,7 +246,8 @@ local resumed
 ngx.HTTP_POST = 8
 ngx.location = { capture = function(path, opts)
     assert(path == "/_master_wake" and opts.method == ngx.HTTP_POST)
-    assert(opts.body == '{"sandbox_id":"' .. sid .. '"}')
+    assert(opts.body == '{"sandbox_id":"' .. sid .. '","container_port":"8080"}',
+        "wake body must carry sandbox id and target port: " .. tostring(opts.body))
     wakes = wakes + 1
     if resumed then routes[sid] = resumed end
     return { status = wake_status }

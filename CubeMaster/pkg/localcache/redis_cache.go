@@ -410,7 +410,14 @@ func (l *local) getByPassProsyFromRedis(ctx context.Context, key string) (*types
 	}
 	nodeIdIp.ContainerToHostPorts = mapvalues
 	if log.IsDebug() {
-		log.G(ctx).Debugf("getByPassProsyFromRedis:%+v", nodeIdIp)
+		safe := *nodeIdIp
+		if safe.TrafficAccessToken != "" {
+			safe.TrafficAccessToken = "<redacted>"
+		}
+		if safe.EnvdAccessToken != "" {
+			safe.EnvdAccessToken = "<redacted>"
+		}
+		log.G(ctx).Debugf("getByPassProsyFromRedis:%+v", &safe)
 	}
 	return nodeIdIp, nil
 }
@@ -526,7 +533,14 @@ func (l *local) setByPassProsyToRedis(ctx context.Context, key string, byPassPro
 		return err
 	}
 	if log.IsDebug() {
-		log.G(ctx).Debugf("setByPassProsyToRedis:%s,%s", key, fieldValues)
+		safe := make([]interface{}, len(fieldValues))
+		copy(safe, fieldValues)
+		for i := 0; i+1 < len(safe); i += 2 {
+			if safe[i] == "TrafficAccessToken" || safe[i] == "EnvdAccessToken" {
+				safe[i+1] = "<redacted>"
+			}
+		}
+		log.G(ctx).Debugf("setByPassProsyToRedis:%s,%s", key, safe)
 	}
 	return nil
 }

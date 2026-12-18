@@ -18,10 +18,11 @@ local _M = { _VERSION = "0.01" }
 -- token in either the e2b-traffic-access-token (E2B-compatible) or
 -- cube-traffic-access-token (CubeSandbox-native) header.
 --
--- envd (port 49983) is exempt when the route records an envd access token
--- (envd_token non-empty): that flag certifies envd enforces its own
+-- envd (port 49983) is exempt when the route metadata carries the envd
+-- access token value (envd_token non-empty; CubeProxy only checks presence
+-- and never compares the value): the token certifies envd enforces its own
 -- X-Access-Token credential, which is how official E2B SDKs authenticate
--- envd requests. When the flag is absent — public sandboxes and legacy
+-- envd requests. When the field is absent — public sandboxes and legacy
 -- private routes written before envd token provisioning — the traffic token
 -- gate stays in force, so the exemption can never degrade into an
 -- unauthenticated envd (fail closed).
@@ -306,7 +307,15 @@ end
 -- access fields on a stripped route. Master independently verifies access.
 local function wake_or_not_found(ins_id, container_port, after_wake)
     if not after_wake and #ins_id == 32 and ins_id:match("^%x+$") then
-        local body = '{"sandbox_id":"' .. ins_id .. '"}'
+        -- Forward the target container port so Master can apply the same
+        -- credential split as the route gate: envd (49983) on a route with
+        -- an EnvdAccessToken authenticates with the client's X-Access-Token,
+        -- every other port with the traffic token.
+        local port = tostring(container_port or "")
+        if not port:match("^%d+$") then
+            port = ""
+        end
+        local body = '{"sandbox_id":"' .. ins_id .. '","container_port":"' .. port .. '"}'
         local res = ngx.location.capture("/_master_wake", {
             method = ngx.HTTP_POST,
             body = body,

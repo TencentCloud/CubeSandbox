@@ -10,6 +10,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -176,7 +178,14 @@ func wakeAccess(ctx context.Context, id string, route map[string]string) (map[st
 
 type wakeAccessKey struct{}
 
-func canWakeWithToken(route map[string]string, token string) bool {
+// canWakeWithToken authorizes a cold-route wake request against the route's
+// access policy. Public routes need no credential. A private route normally
+// requires the per-sandbox traffic access token, except envd requests (port
+// 49983) on routes that record an envd access token: those carry the caller's
+// X-Access-Token, which envd itself enforces and official E2B SDKs send.
+// Legacy private routes without an envd token, every other port, and any
+// missing or wrong credential keep the traffic-token gate (fail closed).
+func canWakeWithToken(route map[string]string, containerPort, trafficToken, envdToken string) bool {
 	if len(route) == 0 {
 		return false
 	}
@@ -184,7 +193,10 @@ func canWakeWithToken(route map[string]string, token string) bool {
 	case "true":
 		return true
 	case "false":
-		return token != "" && subtle.ConstantTimeCompare([]byte(route["TrafficAccessToken"]), []byte(token)) == 1
+		if strings.TrimSpace(containerPort) == strconv.Itoa(envdDefaultPort) && route["EnvdAccessToken"] != "" {
+			return envdToken != "" && subtle.ConstantTimeCompare([]byte(route["EnvdAccessToken"]), []byte(envdToken)) == 1
+		}
+		return trafficToken != "" && subtle.ConstantTimeCompare([]byte(route["TrafficAccessToken"]), []byte(trafficToken)) == 1
 	case "":
 		// Legacy routes written before AllowPublicTraffic existed are public.
 		return route["TrafficAccessToken"] == ""
@@ -219,7 +231,7 @@ func hasWakeableRedisRecord(ctx context.Context, id string) (bool, error) {
 // WakeIdleSandbox handles cold-route wake requests forwarded by CubeProxy over
 // the internal network. A concurrent successful resume is acknowledged only
 // after reading its dialable route and verifying traffic access.
-func WakeIdleSandbox(ctx context.Context, id, token string) int {
+func WakeIdleSandbox(ctx context.Context, id, containerPort, token, envdToken string) int {
 	exists, err := hasWakeableRedisRecord(ctx, id)
 	if err != nil {
 		log.G(ctx).Warnf("idle wake unavailable sandbox=%s: redis precheck failed: %v", id, err)
@@ -254,7 +266,7 @@ func WakeIdleSandbox(ctx context.Context, id, token string) int {
 		if err != nil {
 			return err
 		}
-		if !canWakeWithToken(access, token) {
+		if !canWakeWithToken(access, containerPort, token, envdToken) {
 			status = http.StatusForbidden
 			return nil
 		}

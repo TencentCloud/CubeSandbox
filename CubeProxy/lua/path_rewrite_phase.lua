@@ -12,6 +12,19 @@ local trace = require "trace"
 
 trace.start("path")
 
+local function is_envd_internal_path(path)
+    local parts = {}
+    for seg in tostring(path or ""):gmatch("[^/]+") do
+        if seg == "." then
+        elseif seg == ".." then
+            if #parts > 0 then table.remove(parts) end
+        else
+            parts[#parts + 1] = seg
+        end
+    end
+    return #parts == 1 and parts[1] == "init"
+end
+
 local uri = ngx.var.uri or ""
 local ins_id, container_port, rest = uri:match("^/sandbox/([%w_%-]+)/(%d+)(/?.*)$")
 if not ins_id or not container_port then
@@ -43,8 +56,9 @@ ngx.req.set_uri(rest, false)
 -- envd control routes are reserved for the host-side runtime; /init is also
 -- envd's bootstrap endpoint, exempt from envd's own access-token check.
 -- Same contract as host-mode routing in rewrite_phase.lua: refuse with 404
--- before backend resolution. rest comes from the already-normalized URI.
-if tonumber(container_port) == request_host.ENVD_PORT and rest == "/init" then
+-- before backend resolution. Normalize the stripped rest path into segments
+-- so /init/, //init and dot-segment spellings are all refused.
+if tonumber(container_port) == request_host.ENVD_PORT and is_envd_internal_path(rest) then
     ngx.log(ngx.WARN, "LEVEL_WARN||",
         string.format("request %s refused internal envd route: sandbox %s path %s",
             tostring(ngx.var.http_x_cube_request_id), ins_id, rest))

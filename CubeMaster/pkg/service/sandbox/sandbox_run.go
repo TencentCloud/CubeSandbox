@@ -1034,7 +1034,9 @@ func (c *createSandboxContext) setProxyToRedis() error {
 			proxy.TrafficAccessToken = hex.EncodeToString(sum[:])
 		}
 		// The envd token stamped onto the Cubelet request is the one envd
-		// enforces, so it decides the exemption flag. Evacuation replays keep
+		// enforces, so its value is stored on the route (reused by evacuation
+		// replays and compared during paused-route wakes; CubeProxy only
+		// checks non-emptiness for its exemption). Evacuation replays keep
 		// the preserved prior value above; a fresh private create fills the
 		// minted token here. Empty for public sandboxes and for legacy
 		// private entries, keeping those envd routes traffic-token gated.

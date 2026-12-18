@@ -10,9 +10,10 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
-
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 var hexTokenRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -212,30 +213,83 @@ func TestSetProxyToRedisPublicOmitsEnvdToken(t *testing.T) {
 	}
 }
 
-// TestResumeProxyMapKeepsEnvdToken covers the resume route rebuild: policy
-// fields preserved from the pre-pause route keep the envd exemption alive
-// across pause/resume while envd's frozen memory holds the same token.
+// TestResumeProxyMapKeepsEnvdToken drives the real resume route rebuild on
+// both access sources: the pre-pause route lookup and the explicit wake access
+// map. Each branch must keep the envd token so the exemption survives
+// pause/resume while envd's frozen memory holds the same token.
 func TestResumeProxyMapKeepsEnvdToken(t *testing.T) {
-	access := map[string]string{
-		"AllowPublicTraffic": "false",
-		"TrafficAccessToken": "traffic",
-		"EnvdAccessToken":    "envd-tok",
-		"MaskRequestHost":    "",
-	}
-	proxy := &proxytypes.SandboxProxyMap{
-		HostID: "node-a", HostIP: "10.0.0.1", SandboxID: "sb",
-		SandboxIP: "192.168.0.9", SandboxPort: "8080",
-		CreatedAt: "123", AllowPublicTraffic: true,
-	}
-	if v, wake := access, true; wake {
-		proxy.AllowPublicTraffic = v["AllowPublicTraffic"] != "false"
-		proxy.TrafficAccessToken = v["TrafficAccessToken"]
-		proxy.EnvdAccessToken = v["EnvdAccessToken"]
-	}
-	if proxy.AllowPublicTraffic {
-		t.Fatal("route must stay private")
-	}
-	if proxy.EnvdAccessToken != "envd-tok" {
-		t.Fatalf("envd token = %q, want preserved envd-tok", proxy.EnvdAccessToken)
+	ensureSandboxTestConfig(t)
+	origGet := getSandboxProxyMapFn
+	origRewrite := rewriteSandboxProxyMapFn
+	t.Cleanup(func() {
+		getSandboxProxyMapFn = origGet
+		rewriteSandboxProxyMapFn = origRewrite
+		localcache.DeleteSandboxCache("sb-resume-envd")
+	})
+
+	rsp := &cubebox.RunCubeSandboxResponse{SandboxIP: "192.168.0.9"}
+	for _, tc := range []struct {
+		name       string
+		prev       *proxytypes.SandboxProxyMap
+		wakeAccess map[string]string
+		wantEnvd   string
+	}{
+		{
+			name: "previous route branch",
+			prev: &proxytypes.SandboxProxyMap{
+				HostID: "node-a", HostIP: "10.0.0.1", SandboxID: "sb-resume-envd",
+				SandboxIP: "192.168.0.8", SandboxPort: "8080",
+				CreatedAt: "123", AllowPublicTraffic: false,
+				TrafficAccessToken: "traffic", EnvdAccessToken: "envd-tok",
+				MaskRequestHost: "host-${PORT}",
+			},
+			wantEnvd: "envd-tok",
+		},
+		{
+			name: "wake access branch",
+			wakeAccess: map[string]string{
+				"AllowPublicTraffic": "false",
+				"TrafficAccessToken": "wake-traffic",
+				"EnvdAccessToken":    "wake-envd-tok",
+				"MaskRequestHost":    "",
+			},
+			wantEnvd: "wake-envd-tok",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+				if tc.prev == nil {
+					return nil, false
+				}
+				return tc.prev, true
+			}
+			var stored *proxytypes.SandboxProxyMap
+			rewriteSandboxProxyMapFn = func(_ context.Context, proxy *proxytypes.SandboxProxyMap) error {
+				stored = proxy
+				return nil
+			}
+			ctx := context.Background()
+			if tc.wakeAccess != nil {
+				ctx = context.WithValue(ctx, wakeAccessKey{}, tc.wakeAccess)
+			}
+			if err := refreshProxyMapAfterResume(ctx, "sb-resume-envd", "node-a", "10.0.0.1", rsp); err != nil {
+				t.Fatalf("refreshProxyMapAfterResume: %v", err)
+			}
+			if stored == nil {
+				t.Fatal("proxy map was not rewritten")
+			}
+			if stored.AllowPublicTraffic {
+				t.Fatal("route must stay private")
+			}
+			if stored.EnvdAccessToken != tc.wantEnvd {
+				t.Fatalf("envd token = %q, want %q", stored.EnvdAccessToken, tc.wantEnvd)
+			}
+			if stored.TrafficAccessToken == "" {
+				t.Fatal("traffic token must be preserved alongside envd token")
+			}
+			if stored.SandboxIP != "192.168.0.9" {
+				t.Fatalf("SandboxIP = %q, want 192.168.0.9", stored.SandboxIP)
+			}
+		})
 	}
 }
