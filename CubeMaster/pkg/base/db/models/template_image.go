@@ -89,6 +89,13 @@ type TemplateImageJob struct {
 	PullSpeedBPS            int64  `json:"pull_speed_bps" gorm:"column:pull_speed_bps"`
 	RequestJSON             string `json:"request_json" gorm:"column:request_json"`
 	ResultJSON              string `json:"result_json" gorm:"column:result_json"`
+	// AnnouncedStarted records that template.lifecycle.build.started has been
+	// claimed for this job. The claim is single-shot and refuses a terminal
+	// row, so a resumed or already-ended build cannot publish a second or
+	// orphaned start. build.failed is not gated on it: a persisted FAILED is
+	// published even when no start was recorded (legacy rows, failures before
+	// the start boundary).
+	AnnouncedStarted bool `json:"announced_started" gorm:"column:announced_started"`
 }
 
 func (TemplateImageJob) TableName() string {

@@ -66,7 +66,7 @@ func deleteSandboxByRequest(ctx context.Context, rt *CubeLog.RequestTrace, req *
 		"InstanceId":   req.SandboxID,
 		"InstanceType": req.InstanceType,
 	}))
-	if sandbox.WebhooksEnabled() {
+	if sandbox.WebhooksEnabledFor(webhook.TypeKilled) {
 		ctx = webhook.WithKillReason(ctx, "request")
 	}
 	ret := sandbox.DestroySandbox(ctx, req)

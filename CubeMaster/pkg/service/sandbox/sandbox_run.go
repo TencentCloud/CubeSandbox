@@ -736,7 +736,7 @@ func (c *createSandboxContext) failover() {
 	rt.CalleeAction = string(task.DestroySandbox)
 	rt.CalleeEndpoint = t.CallEp
 	t.Ctx = CubeLog.WithRequestTrace(context.WithoutCancel(c.ctx), rt)
-	if lifecyclePublisher.Enabled() {
+	if lifecyclePublisher.EnabledFor(webhook.TypeKilled) {
 		t.Ctx = webhook.WithOrigin(t.Ctx, webhook.OriginCreateFailover)
 	}
 	if err := task.AddAsyncTask(t); err != nil {

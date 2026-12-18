@@ -20,7 +20,10 @@ func newBuiltCallbackTestDB(t *testing.T) *gorm.DB {
 	dbName := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"
 	db, err := gorm.Open(sqlite.Open(dbName), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&models.TemplateImageJob{}))
+	// runRedoTemplateImageJob looks up the template definition before it touches
+	// the job row. Without this table the lookup is "no such table" rather than
+	// ErrTemplateNotFound, and every image-template redo test fails closed.
+	require.NoError(t, db.AutoMigrate(&models.TemplateImageJob{}, &models.TemplateDefinition{}))
 	oldDB := store.db
 	store.db = db
 	t.Cleanup(func() { store.db = oldDB })

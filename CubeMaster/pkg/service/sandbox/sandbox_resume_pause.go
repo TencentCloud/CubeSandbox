@@ -114,7 +114,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	var fields webhook.LifecycleFields
 	if spec, specErr := sandboxspec.Get(ctx, req.SandboxID); specErr == nil && spec != nil {
 		req.Backend = spec.Backend
-		if lifecyclePublisher.Enabled() {
+		if lifecyclePublisher.EnabledFor(webhook.TypePaused) {
 			template, fields = webhook.PrepareLifecycle(spec)
 		}
 	}
@@ -187,7 +187,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	if pauseNeedsRemoteStatusWatch(req.Backend) {
 		remotestatus.WatchPause(ctx, snapID, nodeID, hostIP, req.Backend)
 	}
-	if lifecyclePublisher.Enabled() {
+	if lifecyclePublisher.EnabledFor(webhook.TypePaused) {
 		fields.PauseMode = "full"
 		lifecyclePublisher.Publish(webhook.TypePaused, req.SandboxID, template, fields)
 	}
@@ -1030,7 +1030,7 @@ func finishResume(ctx context.Context, rsp *types.Res, req *types.UpdateRequest,
 			"sandbox %s resumed on %s but CubeProxy kept its pre-pause route and will not reach it: %v",
 			req.SandboxID, targetIP, proxyErr)
 		log.G(ctx).Errorf("resume: %s", rsp.Ret.RetMsg)
-	} else if lifecyclePublisher.Enabled() {
+	} else if lifecyclePublisher.EnabledFor(webhook.TypeResumed) {
 		template, fields := webhook.PrepareLifecycle(createReq)
 		fields.ResumeMode = "restore"
 		lifecyclePublisher.Publish(webhook.TypeResumed, req.SandboxID, template, fields)

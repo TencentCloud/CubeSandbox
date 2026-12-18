@@ -550,13 +550,20 @@ func artifactStatusReusableForRedo(status string) bool {
 // artifact-reuse path also needs to serialize against last-owner-cleanup.
 var artifactBuildLocks sync.Map // map[string]*sync.Mutex
 
+// failRedoTemplateImageJob persists the terminal FAILED state of a redo job and,
+// through failTemplateImageJob, publishes template.lifecycle.build.failed once
+// the write lands. A redistribution-only redo runs inside this process instead
+// of being forwarded, but it announces its own build.started (see
+// runRedoTemplateImageJob), so its failures are not the orphan event they would
+// be if only forwarded builds could start.
 func failRedoTemplateImageJob(ctx context.Context, jobID, phase, message string) {
-	_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-		"status":        JobStatusFailed,
+	if _, err := failTemplateImageJob(ctx, jobID, map[string]any{
 		"phase":         phase,
 		"progress":      100,
 		"error_message": message,
-	})
+	}); err != nil {
+		log.G(ctx).Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, err)
+	}
 }
 
 // prepareRootfsArtifactForRedoBuild removes leftovers from an interrupted
@@ -612,14 +619,28 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		logger.Errorf("lookup redo job fail: %v", err)
 		return
 	}
-	if err := updateTemplateImageJob(ctx, jobID, map[string]any{
-		"status":   JobStatusRunning,
+	// The start transition is conditional on the job not having ended yet: a
+	// force delete may have already moved the row to FAILED (and closed its
+	// pair with build.failed) while this goroutine was starting up.
+	started, err := transitionTemplateImageJob(ctx, jobID, JobStatusRunning, map[string]any{
 		"phase":    jobRecord.ResumePhase,
 		"progress": 5,
-	}); err != nil {
+	})
+	if err != nil {
 		logger.Errorf("update redo job start fail: %v", err)
 		return
 	}
+	if !started {
+		logger.Warnf("redo job is already terminal, skipping run: job_id=%s status=%s", jobID, jobRecord.Status)
+		return
+	}
+	// From the subscriber's side this redo is a build: it produces a new
+	// distribution of the same template under the same build id. Announcing the
+	// start here is what lets every failure below publish build.failed with a
+	// start to pair with; the forwarded path announces at forward time instead.
+	// The announcement is recorded on the row, so a resumed job that comes back
+	// through this function does not announce the same start twice.
+	PublishTemplateBuildStartedForJob(ctx, jobID)
 	sourceReq, err := unmarshalTemplateImageJobRequest(jobRecord.RequestJSON)
 	if err != nil {
 		failRedoTemplateImageJob(ctx, jobID, jobRecord.ResumePhase, err.Error())
@@ -791,7 +812,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		}
 		distributedTargets, expected, ready, failed, distErr := distributeRootfsArtifact(ctx, &workingReq, generatedReq, artifact, req.TemplateID, jobID)
 		directURLStamped = true
-		if err := updateTemplateImageJob(ctx, jobID, map[string]any{
+		if updated, err := transitionTemplateImageJob(ctx, jobID, JobStatusRunning, map[string]any{
 			"phase":               JobPhaseSnapshotting,
 			"progress":            80,
 			"expected_node_count": expected,
@@ -801,14 +822,12 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 			"error_message":       errorString(distErr),
 		}); err != nil {
 			logger.Errorf("update redo distribution status fail: %v", err)
+		} else if !updated {
+			logger.Warnf("redo job is already terminal, distribution status update skipped: job_id=%s", jobID)
 		}
 		if expected > 0 && ready == 0 {
-			_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-				"status":        JobStatusFailed,
-				"phase":         JobPhaseDistributing,
-				"progress":      100,
-				"error_message": fmt.Sprintf("artifact redistribution failed on all %d nodes: %v", expected, distErr),
-			})
+			failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing,
+				fmt.Sprintf("artifact redistribution failed on all %d nodes: %v", expected, distErr))
 			return
 		}
 		readyTargets = distributedTargets
@@ -844,13 +863,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		JobID:      jobID,
 	})
 	if snapshotErr != nil {
-		_ = completeReplicaJob(ctx, jobID, replicas, "PersistReplica", map[string]any{
-			"status":          JobStatusFailed,
-			"phase":           JobPhaseSnapshotting,
-			"progress":        100,
-			"template_status": StatusFailed,
-			"error_message":   snapshotErr.Error(),
-		})
+		failRedoAfterReplicas(ctx, jobID, replicas, "PersistReplica", snapshotErr.Error(), nil)
 		return
 	}
 	// refreshTemplateReplicaSummary claims the alias *before* publishing the
@@ -858,45 +871,78 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	// resolve the alias (closes the redo/claim publish-ordering race).
 	claimWarning, err := refreshTemplateReplicaSummary(ctx, req.TemplateID, jobID)
 	if err != nil {
-		_ = completeReplicaJob(ctx, jobID, replicas, "RefreshTemplateReplicaSummary", map[string]any{
-			"status":          JobStatusFailed,
-			"phase":           JobPhaseSnapshotting,
-			"progress":        100,
-			"template_status": StatusFailed,
-			"error_message":   err.Error(),
-		})
+		failRedoAfterReplicas(ctx, jobID, replicas, "RefreshTemplateReplicaSummary", err.Error(), nil)
 		return
 	}
 	info, err := GetTemplateInfo(ctx, req.TemplateID)
 	if err != nil {
-		_ = completeReplicaJob(ctx, jobID, replicas, "GetTemplateInfo", map[string]any{
-			"status":          JobStatusFailed,
-			"phase":           JobPhaseSnapshotting,
-			"progress":        100,
-			"template_status": StatusFailed,
-			"error_message":   err.Error(),
-		})
+		failRedoAfterReplicas(ctx, jobID, replicas, "GetTemplateInfo", err.Error(), nil)
 		return
-	}
-	finalStatus := JobStatusReady
-	finalPhase := JobPhaseReady
-	if info.Status == StatusFailed {
-		finalStatus = JobStatusFailed
-		finalPhase = JobPhaseSnapshotting
 	}
 	resultPayload, _ := json.Marshal(info)
 	errorMessage := info.LastError
 	if errorMessage == "" && claimWarning != "" {
 		errorMessage = claimWarning
 	}
-	_ = completeSnapshotJob(ctx, jobID, replicas, map[string]any{
-		"status":          finalStatus,
-		"phase":           finalPhase,
+	if info.Status == StatusFailed {
+		failRedoAfterReplicas(ctx, jobID, replicas, "AppSnapshot", errorMessage, map[string]any{
+			"artifact_id":     artifact.ArtifactID,
+			"artifact_status": artifact.Status,
+			"result_json":     string(resultPayload),
+		})
+		return
+	}
+	// Terminal READY write, conditional on the row not having ended already: a
+	// concurrent force delete must not be turned back into READY, and only the
+	// write that landed may announce the completion.
+	values := map[string]any{
+		"phase":            JobPhaseReady,
+		"progress":         100,
+		"artifact_id":      artifact.ArtifactID,
+		"artifact_status":  artifact.Status,
+		"template_status":  info.Status,
+		"ready_node_count": len(readyTargets),
+		"result_json":      string(resultPayload),
+		"error_message":    errorMessage,
+	}
+	ready, err := completeSnapshotJobTransition(ctx, jobID, JobStatusReady, replicas, values)
+	if err != nil {
+		log.G(ctx).Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, err)
+		return
+	}
+	if !ready {
+		log.G(ctx).Warnf("redo job is already terminal, READY write skipped: job_id=%s", jobID)
+		return
+	}
+	// A redo IS the migrate/redistribute flow: the template now serves from its
+	// new node set. The shared completion helper publishes build.completed and,
+	// because the job is a redo, template.lifecycle.migrated — both rebuilt
+	// from the row that just reached READY.
+	publishTemplateBuildCompletionForJob(ctx, jobID, artifact.ArtifactID)
+}
+
+// failRedoAfterReplicas marks a redo job FAILED after replica work and closes
+// its build pair through the shared conditional write. It passes the explicit
+// failing step and replica build tails so the diagnostics stay identical to a
+// fresh build failure.
+func failRedoAfterReplicas(ctx context.Context, jobID string, replicas []ReplicaStatus, step, message string, extra map[string]any) {
+	failure := map[string]any{
+		"phase":           JobPhaseSnapshotting,
 		"progress":        100,
-		"artifact_id":     artifact.ArtifactID,
-		"artifact_status": artifact.Status,
-		"template_status": info.Status,
-		"result_json":     string(resultPayload),
-		"error_message":   errorMessage,
-	})
+		"template_status": StatusFailed,
+		"error_message":   message,
+	}
+	for k, v := range extra {
+		failure[k] = v
+	}
+	failed, writeErr := completeReplicaJobTransition(ctx, jobID, replicas, step, JobStatusFailed, failure)
+	if writeErr != nil {
+		log.G(ctx).Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, writeErr)
+		return
+	}
+	if !failed {
+		log.G(ctx).Warnf("redo job is already terminal, FAILED write skipped: job_id=%s", jobID)
+		return
+	}
+	PublishTemplateBuildFailedForJob(ctx, jobID)
 }
