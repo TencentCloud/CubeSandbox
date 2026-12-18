@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -304,6 +305,16 @@ func (s *HostSandboxSampler) Latest(sandboxID string, now time.Time) (HostSandbo
 		latest.Availability = HostSandboxStale
 	}
 	return cloneHostSandboxLatest(latest), true
+}
+
+func (s *HostSandboxSampler) appendSandboxIDs(ids []string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids = slices.Grow(ids, len(s.latest))
+	for id := range s.latest {
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 func (s *HostSandboxSampler) ListLatest(now time.Time) []HostSandboxLatest {
