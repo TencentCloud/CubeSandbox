@@ -31,9 +31,6 @@ func newNodeCleanupTestDB(t *testing.T) *gorm.DB {
 	dbName := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"
 	db, err := gorm.Open(sqlite.Open(dbName), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	require.NoError(t, db.AutoMigrate(
 		&models.TemplateDefinition{},
 		&models.TemplateReplica{},
@@ -291,7 +288,7 @@ func TestCleanupDeletedNodeSharedTemplate(t *testing.T) {
 				require.Equal(t, variantID, rows[0].TemplateVariantID)
 				require.Equal(t, "guest-1", rows[0].GuestImageVersion)
 				require.NoError(t, EnsureReadyReplica(ctx, "tpl-shared"))
-				resolved, err := resolveReadyJFSTemplateVariant(ctx, "tpl-shared", nil)
+				resolved, err := resolveReadyJFSTemplateVariant(ctx, "tpl-shared", "")
 				require.NoError(t, err)
 				require.Equal(t, variantID, resolved)
 				if rep.ShimVersion != "" {

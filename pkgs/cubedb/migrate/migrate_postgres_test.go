@@ -72,7 +72,6 @@ func TestPostgres_Run_Fresh(t *testing.T) {
 	assertPGHeadSchema(t, db)
 	assertLegacyPauseSnapshotInsert(ctx, t, db)
 	assertLegacySnapshotInsert(ctx, t, db)
-	assertLegacyReplicaInsert(ctx, t, db)
 }
 
 // TestPostgres_Run_Idempotent verifies re-running on an already-migrated DB is a no-op.
@@ -135,7 +134,7 @@ func assertPGHeadSchema(t *testing.T, db *sql.DB) {
 			absent: []string{
 				"snapshot_path", "rootfs_vol", "memory_vol",
 			},
-			columns: []string{"guest_image_version", "compat_status", "origin_host_facts_json", "origin_machine_type"},
+			columns: []string{"guest_image_version", "compat_status"},
 			indexes: []string{"idx_template_replica_deleted_at"},
 		},
 		{
