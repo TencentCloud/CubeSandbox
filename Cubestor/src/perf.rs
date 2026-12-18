@@ -114,6 +114,7 @@ pub const OP_NAMES: [&str; OP_COUNT] = ["read", "write", "flush", "other"];
 pub const ALL_OPS: [OpKind; OP_COUNT] = [OpKind::Read, OpKind::Write, OpKind::Flush, OpKind::Other];
 
 static PERF_ON: AtomicBool = AtomicBool::new(false);
+static RESET_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_enabled(on: bool) {
     PERF_ON.store(on, Ordering::Relaxed);
@@ -243,6 +244,7 @@ impl OpHists {
 #[repr(align(64))]
 pub struct WorkerPerf {
     pub name: String,
+    seen_epoch: AtomicU64,
     ops: [OpHists; OP_COUNT],
 }
 
@@ -250,11 +252,12 @@ impl WorkerPerf {
     fn new(name: String) -> Self {
         Self {
             name,
+            seen_epoch: AtomicU64::new(RESET_EPOCH.load(Ordering::Acquire)),
             ops: std::array::from_fn(|_| OpHists::new()),
         }
     }
 
-    fn reset(&self) {
+    fn reset_single_writer(&self) {
         for op in &self.ops {
             op.reset();
         }
@@ -365,11 +368,19 @@ impl WorkerTls {
         self.active = false;
         self.add_stage_ns(Stage::Total, total_ns);
         if let Some(worker) = &self.worker {
+            let epoch = RESET_EPOCH.load(Ordering::Acquire);
+            let needs_reset = worker.seen_epoch.load(Ordering::Relaxed) != epoch;
+            if needs_reset {
+                worker.reset_single_writer();
+            }
             let op_hists = &worker.ops[self.op.index()];
             for s in 0..STAGE_COUNT {
                 if self.stage_hit[s] {
                     op_hists.stages[s].record_single_writer(self.stage_ns[s]);
                 }
+            }
+            if needs_reset {
+                worker.seen_epoch.store(epoch, Ordering::Release);
             }
         }
     }
@@ -686,14 +697,12 @@ pub fn enter_exclusive_stage(stage: Stage) -> StageGuard {
 }
 
 pub fn reset_all() {
-    let workers = registry().lock().unwrap_or_else(|e| e.into_inner());
-    for w in workers.iter() {
-        w.reset();
-    }
+    RESET_EPOCH.fetch_add(1, Ordering::Release);
 }
 
 /// Render a control-socket snapshot of all workers' stage histograms.
 pub fn control_snapshot(op_filter: Option<OpKind>) -> String {
+    let epoch = RESET_EPOCH.load(Ordering::Acquire);
     let workers: Vec<Arc<WorkerPerf>> = {
         let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
         guard.clone()
@@ -709,6 +718,9 @@ pub fn control_snapshot(op_filter: Option<OpKind>) -> String {
         out.push_str("worker ");
         out.push_str(&w.name);
         out.push('\n');
+        if w.seen_epoch.load(Ordering::Acquire) != epoch {
+            continue;
+        }
         for op in ALL_OPS {
             if let Some(want) = op_filter {
                 if op != want {
@@ -912,6 +924,37 @@ mod tests {
         assert!(snap.contains("stage throttle count=1 "), "{snap}");
         assert!(snap.contains("stage local count=1 "), "{snap}");
         assert!(snap.contains("stage total count=1 "), "{snap}");
+        set_enabled(prev);
+    }
+
+    #[test]
+    fn reset_all_clears_idle_and_active_workers_without_resurrection() {
+        let _guard = test_lock();
+        let prev = enabled();
+        set_enabled(true);
+        let _worker = register_worker("test-w-reset");
+        for _ in 0..5 {
+            let _req = begin_request(OpKind::Read);
+            let _local = enter_stage(Stage::Local);
+        }
+        let before = control_snapshot(Some(OpKind::Read));
+        assert!(before.contains("stage total count=5 "), "{before}");
+
+        reset_all();
+        // Idle worker immediately reports empty after epoch bump.
+        let cleared = control_snapshot(Some(OpKind::Read));
+        assert!(cleared.contains("worker test-w-reset\n"), "{cleared}");
+        assert!(!cleared.contains("stage total "), "{cleared}");
+
+        // Next request lazily zeroes old bins on the owning worker thread,
+        // so pre-reset counts are never resurrected.
+        {
+            let _req = begin_request(OpKind::Read);
+            let _local = enter_stage(Stage::Local);
+        }
+        let after = control_snapshot(Some(OpKind::Read));
+        assert!(after.contains("stage local count=1 "), "{after}");
+        assert!(after.contains("stage total count=1 "), "{after}");
         set_enabled(prev);
     }
 }

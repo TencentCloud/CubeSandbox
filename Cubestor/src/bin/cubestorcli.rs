@@ -11555,6 +11555,18 @@ fn cmd_stats(args: &[String]) {
     if perf_view && source.is_some() {
         die("stats --perf cannot be combined with --source");
     }
+    let perf_control_only = !perf_view && (perf_on || perf_off || perf_reset);
+    if perf_control_only
+        && (interval.is_some()
+            || count.is_some()
+            || timestamp
+            || export.is_some()
+            || source.is_some())
+    {
+        die(
+            "stats --perf-on/--perf-off/--perf-reset without --perf cannot be combined with --interval, --count, --timestamp, --export, or --source",
+        );
+    }
     let unix = pick(unix.or(listen), default_control())
         .unwrap_or_else(|| die("stats needs --unix or --listen"));
 
@@ -11680,6 +11692,22 @@ fn cmd_stats(args: &[String]) {
     }
 }
 
+fn validate_control_response(unix: &str, text: &str) -> Result<(), (i32, String)> {
+    if let Some(rest) = text.strip_prefix("error ") {
+        return Err((libc::EIO, rest.trim().to_string()));
+    }
+    if !text.starts_with("ok\n") {
+        return Err((
+            libc::EPROTO,
+            format!("{unix}: not a cubestor control socket"),
+        ));
+    }
+    if !text.ends_with("\nend\n") {
+        return Err((libc::EPROTO, format!("{unix}: truncated control response")));
+    }
+    Ok(())
+}
+
 fn fetch_control(unix: &str, cmd: &str) -> String {
     let mut sock = connect_endpoint(unix);
     sock.write_all(cmd.as_bytes())
@@ -11687,11 +11715,8 @@ fn fetch_control(unix: &str, cmd: &str) -> String {
     let mut text = String::new();
     sock.read_to_string(&mut text)
         .unwrap_or_else(|e| die_io(format!("read {unix}"), e));
-    if let Some(rest) = text.strip_prefix("error ") {
-        die(rest.trim());
-    }
-    if !text.starts_with("ok\n") {
-        die(format!("{unix}: not a cubestor control socket"));
+    if let Err((errno, msg)) = validate_control_response(unix, &text) {
+        die_errno(errno, msg);
     }
     text
 }
@@ -11853,7 +11878,9 @@ fn stage_legend_line(stage: cubestor::perf::Stage) -> &'static str {
         Stage::Shared => "  shared   shared store/plugin read, fallback write, shared meta load\n",
         Stage::Copyup => "  copyup   shared-cache write-back into local image on read miss\n",
         Stage::Flush => "  flush    metadata persist + local fdatasync (FLUSH / FUA)\n",
-        Stage::Throttle => "  throttle rate-limit defer wait\n",
+        Stage::Throttle => {
+            "  throttle rate-limit defer wait (shown when triggered or with --all-stages)\n"
+        }
         Stage::Total => "  total    end-to-end request latency on worker\n",
     }
 }
@@ -11896,7 +11923,7 @@ fn render_perf_table(
         out.push_str(
             "Perf latency (us): p50/p90/p99 per stage ('-' = not triggered; 'm' = ms, 's' = s)\n",
         );
-        for &s in &stages {
+        for &s in &ALL_STAGES {
             out.push_str(stage_legend_line(s));
         }
         if !sample.enabled {
@@ -13007,7 +13034,14 @@ end
             "{table}"
         );
         assert!(table.contains("proto    frontend recv/send"), "{table}");
-        assert!(!table.contains("throttle"), "{table}");
+        // Legend always documents throttle so later interval tables stay self-explanatory,
+        // while the table header omits the throttle column until triggered or --all-stages.
+        assert!(table.contains("throttle rate-limit defer wait"), "{table}");
+        let header_line = table
+            .lines()
+            .find(|l| l.starts_with("WORKER"))
+            .expect("table header");
+        assert!(!header_line.contains("throttle"), "{header_line}");
         assert!(table.contains("nbd-w0"), "{table}");
         assert!(table.contains("nbd-w1"), "{table}");
         assert!(table.contains("ALL"), "{table}");
@@ -13037,6 +13071,29 @@ end
         assert!(interval.contains("iops"), "{interval}");
         assert!(interval.contains("throttle"), "{interval}");
         assert!(interval.contains("5.0"), "{interval}");
+    }
+
+    #[test]
+    fn control_response_rejects_truncated_and_invalid_replies() {
+        assert!(validate_control_response("/run/test.sock", "ok\nenabled 1\nend\n").is_ok());
+        assert_eq!(
+            validate_control_response("/run/test.sock", "ok\nenabled 1\nworker nbd-w0\n")
+                .unwrap_err()
+                .0,
+            libc::EPROTO
+        );
+        assert_eq!(
+            validate_control_response("/run/test.sock", "error bad op\n")
+                .unwrap_err()
+                .0,
+            libc::EIO
+        );
+        assert_eq!(
+            validate_control_response("/run/test.sock", "garbage\n")
+                .unwrap_err()
+                .0,
+            libc::EPROTO
+        );
     }
 
     #[test]

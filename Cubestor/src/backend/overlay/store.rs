@@ -3794,6 +3794,7 @@ fn lock_page_range<'a, G>(
     if count == 0 || n == 0 {
         return PageGuards::None;
     }
+    let _lock = crate::perf::enter_exclusive_stage(crate::perf::Stage::Lock);
     let first = (start_page % n as u64) as usize;
     if count == 1 {
         return PageGuards::One(acquire(&locks[first]));

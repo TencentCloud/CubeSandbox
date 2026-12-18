@@ -1105,6 +1105,7 @@ fn retry_deferred_token(
     allow_defer: bool,
 ) {
     let (gen, slot_id, tag) = decode_io_token(token);
+    let prior_perf = timer.take_perf(token);
     let retire = {
         let Some(slot) = slots.slots.get_mut(slot_id).and_then(|s| s.as_mut()) else {
             return;
@@ -1121,7 +1122,6 @@ fn retry_deferred_token(
             flush_ring_if_nonempty(ring);
         }
         let defer = allow_defer && !slot.dev.stopping.load(Ordering::Acquire);
-        let prior_perf = timer.take_perf(token);
         let mut perf_req =
             crate::perf::resume_request(crate::perf::op_from_ublk(desc.op()), prior_perf);
         match execute_desc(&slot.dev, slot.q_id, tag, desc, io_buf, defer) {

@@ -406,7 +406,7 @@ local 后端用 `local export`，或者配置成 local 之后直接 `export`。�
 | --- | --- | --- |
 | `--unix` / `-U` | 配置里的控制套接字 | 控制套接字路径 |
 | `--listen` | 同上 | 控制通道的 TCP |
-| `--export` | 全部卷 | 只留一个名字 |
+| `--export` | 全部卷 | 只留一个卷名（仅卷统计视图） |
 | `--interval` / `--watch` | 只打一次累计表 | 秒。先累计，再按间隔打速率 |
 | `--count` | 不限 | 打完 N 张表停止。大于 1 必须有 interval |
 | `--source` | `all` | `all`、`frontend`、`backend`、`nbd` |

@@ -406,7 +406,7 @@ Queries the control channel (`control-socket`), not the data-plane listener. Use
 | --- | --- | --- |
 | `--unix` / `-U` | configured control socket | Unix control socket path |
 | `--listen` | same | Loopback TCP control address |
-| `--export` | all volumes | Filter to one volume name |
+| `--export` | all volumes | Filter to one volume name (volume stats view only) |
 | `--interval` / `--watch` | single cumulative snapshot | Seconds; prints cumulative table first, then interval rates |
 | `--count` | unlimited | Stop after N tables (values > 1 require `--interval`) |
 | `--source` | `all` | `all`, `frontend`, `backend`, `nbd` |
