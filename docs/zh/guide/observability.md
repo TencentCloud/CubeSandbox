@@ -320,6 +320,7 @@ kubectl get secret -n cube-system \
 | `observability.alerts.extraRules` | `[]` | 追加到内置 Prometheus 与 `PrometheusRule` 的自定义告警规则组 |
 | `observability.traces.enabled` | `false` | 通过 Collector 导出组件链路追踪（会滚动一次 CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy 与 cube-node Pod） |
 | `observability.traces.guest.enabled` | `false` | 对之后新建的沙箱拉取 `cube-agent` span，需先开启 `observability.traces.enabled` |
+| `observability.traces.proxy.enabled` | `true` | 开启 `observability.traces.enabled` 时自动接入 CubeProxy 数据面追踪（`:4318/v1/traces`）；设为 `false` 可单独关闭 CubeProxy 追踪 |
 | `observability.traces.sampleRatio` | `""` | 可选根采样比例（`[0, 1]`，如 `"0.1"`）；留空保持全量采样（`parentbased_always_on`） |
 | `observability.traces.otlpEndpoint` | `""` | 外部 OTLP/gRPC 追踪接收端；留空即使用集群内 Tempo（填写后将跳过部署内置 Tempo） |
 | `observability.{metrics,logs,traces}.auth.existingSecret` | `""` | 外部后端 `Authorization` 与 `X-Scope-OrgID` 租户头所在 Secret |
@@ -614,6 +615,7 @@ one-click 用户可直接在 `deploy/one-click/env.example` 的 `Observability` 
 | | `CUBE_ALERTMANAGER_URL` | 空 | 可选外部 Alertmanager 地址（`http://` 或 `https://`）；设置后自动跳过内置 Alertmanager |
 | **链路追踪** | `CUBE_TRACES_ENABLED` | `0` | 通过本机 Collector 导出组件链路追踪（`1`/`0`）；切换时会重启一次 CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy 与 Cubelet |
 | | `CUBE_TRACES_GUEST_ENABLED` | `0` | 对之后新建的沙箱拉取 `cube-agent` span，需先开启 `CUBE_TRACES_ENABLED=1` |
+| | `CUBE_TRACES_PROXY_ENABLED` | `1` | 开启 `CUBE_TRACES_ENABLED=1` 时自动接入 CubeProxy 数据面追踪（`:4318/v1/traces`）；设为 `0` 可单独关闭 CubeProxy 追踪 |
 | | `CUBE_TRACES_OTLP_ENDPOINT` | 空 | 外部 OTLP/gRPC 接收端；留空即使用内置 Tempo（填写后将跳过部署内置 Tempo） |
 | | `CUBE_TRACES_AUTHORIZATION` / `CUBE_TRACES_TOKEN` | 空 | 外部追踪接收端与 `CUBE_GRAFANA_TEMPO_URL` 的可选 `Authorization` 鉴权头（完整值或 Bearer Token，二选一） |
 | | `CUBE_TRACES_TENANT_ID` | 空 | 外部追踪接收端与 `CUBE_GRAFANA_TEMPO_URL` 的可选 `X-Scope-OrgID` 租户头 |
