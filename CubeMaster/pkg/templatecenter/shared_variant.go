@@ -5,10 +5,11 @@ package templatecenter
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"slices"
 	"strings"
-
-	"github.com/google/uuid"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
@@ -19,6 +20,36 @@ import (
 
 func machineType(n *node.Node) string {
 	return strings.TrimSpace(n.NodeLabels[constants.LabelMachineType])
+}
+
+// freezeReplicaOrigin captures the immutable restore-compatibility contract
+// (CPU/kernel facts + operator machine-type) at snapshot materialization time.
+func freezeReplicaOrigin(facts *node.HostFacts, mt string) (string, string) {
+	return nodemeta.RestoreMatchFactsJSON(facts), strings.TrimSpace(mt)
+}
+
+// carryReplicaOrigin preserves a shared replica's restore-compatibility
+// contract across storage conversions (e.g. JFS -> Cubestor) without widening
+// eligibility or drifting after a builder rebind.
+func carryReplicaOrigin(templateID string, r *models.TemplateReplica) (string, string) {
+	if r == nil {
+		return "", ""
+	}
+	factsJSON := strings.TrimSpace(r.OriginHostFactsJSON)
+	mt := strings.TrimSpace(r.OriginMachineType)
+	if factsJSON != "" {
+		if mt == "" && parseFrozenHostFacts(factsJSON) != nil {
+			mt = nodemeta.ResolveSourceMachineType(r.NodeID, r.NodeIP, "")
+		}
+		return factsJSON, mt
+	}
+	builder, known := localcache.LookupNode(r.NodeID, r.NodeIP)
+	if known && builder != nil && (r.NodeID == "" || builder.ID() == r.NodeID) {
+		if id, valid := jfsNodeVariantID(templateID, builder); valid && id == r.TemplateVariantID {
+			return freezeReplicaOrigin(builder.HostFacts, machineType(builder))
+		}
+	}
+	return "", mt
 }
 
 // The group controls eligibility only. Physical package IDs never depend on mutable labels.
@@ -170,13 +201,36 @@ func resolveReadyJFSTemplateVariant(ctx context.Context, templateID string, targ
 	return "", ErrTemplateHasNoReadyReplica
 }
 
+func variantDisambiguator(disambigKey string) string {
+	sum := sha256.Sum256([]byte(disambigKey))
+	return hex.EncodeToString(sum[:])[:8]
+}
+
+// allocateVariantID returns base when unused, otherwise appends a deterministic
+// short hash of disambigKey so retries produce identical IDs.
+func allocateVariantID(base, disambigKey string, used map[string]bool) string {
+	if !used[base] {
+		used[base] = true
+		return base
+	}
+	prefix := base + "-" + variantDisambiguator(disambigKey)
+	id := prefix
+	for seq := 2; used[id]; seq++ {
+		id = fmt.Sprintf("%s-%d", prefix, seq)
+	}
+	used[id] = true
+	return id
+}
+
 // Two different compatibility groups can have identical CPUs and kernels.
 // Reserve package names before dispatching writers. Only a collision needs
 // a disambiguator, independent of mutable machine-type metadata.
 func planPhysicalVariants(templateID string, targets []*node.Node, existing []models.TemplateReplica) map[*node.Node]string {
 	used := make(map[string]bool, len(existing)+len(targets))
 	for _, r := range existing {
-		used[r.TemplateVariantID] = true
+		if r.TemplateVariantID != "" {
+			used[r.TemplateVariantID] = true
+		}
 	}
 	ids := make(map[*node.Node]string, len(targets))
 	for _, n := range targets {
@@ -184,12 +238,8 @@ func planPhysicalVariants(templateID string, targets []*node.Node, existing []mo
 		if !ok {
 			continue
 		}
-		id := base
-		for used[id] {
-			id = base + "-" + uuid.NewString()[:8]
-		}
-		used[id] = true
-		ids[n] = id
+		group, _ := sharedBuildGroup(n)
+		ids[n] = allocateVariantID(base, group, used)
 	}
 	return ids
 }

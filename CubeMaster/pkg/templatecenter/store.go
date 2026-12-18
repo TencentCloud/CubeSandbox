@@ -30,7 +30,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
@@ -1126,8 +1125,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		nodeReq.Annotations[constants.CubeAnnotationJFSTemplateVariantID] = variantID
 		nodeReq.Annotations[constants.CubeAnnotationJFSTemplateVariantPolicy] = hostcompat.VariantPolicyV1
 		replica.TemplateVariantID = variantID
-		replica.OriginHostFactsJSON = nodemeta.RestoreMatchFactsJSON(target.HostFacts)
-		replica.OriginMachineType = machineType(target)
+		replica.OriginHostFactsJSON, replica.OriginMachineType = freezeReplicaOrigin(target.HostFacts, machineType(target))
 	}
 	ensureRuntimeTemplateRequest(nodeReq)
 	cubeletReq, err := sandbox.ConstructCubeletReq(rpcCtx, nodeReq)

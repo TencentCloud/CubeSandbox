@@ -3570,3 +3570,123 @@ func TestSharedRedoAfterBuilderRebind(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveRedoTargetsFailedOnlyFallbackWhenOriginalGroupGone(t *testing.T) {
+	t.Cleanup(localcache.ResetNodeCacheForTest())
+
+	t.Run("unbound failed node upgraded kernel still heals", func(t *testing.T) {
+		n := sharedNode("n1", "6.6.1", "")
+		id, ok := jfsNodeVariantID("tpl", n)
+		require.True(t, ok)
+		rows := []models.TemplateReplica{{
+			NodeID: n.ID(), TemplateVariantID: id, Status: ReplicaStatusFailed,
+			OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(n.HostFacts),
+		}}
+		upgraded := sharedNode("n1", "6.6.2", "")
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{upgraded} })
+
+		targets, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.NoError(t, err)
+		require.Equal(t, []*node.Node{upgraded}, targets)
+
+		// Cleanup plan must include the old failed variant on n1 before UpsertReplica overwrites it.
+		locs, _ := planSharedRedoCleanup("tpl", rows, targets)
+		require.Len(t, locs, 1)
+		require.Equal(t, id, locs[0].TemplateVariantID)
+	})
+
+	t.Run("corrupt origin facts falls back to failed node", func(t *testing.T) {
+		n := sharedNode("n1", "6.6.1", "T")
+		id, ok := jfsNodeVariantID("tpl", n)
+		require.True(t, ok)
+		rows := []models.TemplateReplica{{
+			NodeID: n.ID(), TemplateVariantID: id, Status: ReplicaStatusFailed,
+			OriginHostFactsJSON: "{invalid-json", OriginMachineType: "T",
+		}}
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{n} })
+
+		targets, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.NoError(t, err)
+		require.Equal(t, []*node.Node{n}, targets)
+		locs, _ := planSharedRedoCleanup("tpl", rows, targets)
+		require.Len(t, locs, 1)
+		require.Equal(t, id, locs[0].TemplateVariantID)
+	})
+
+	t.Run("sole failed node rebound with no peers left in old group falls back when new group has no READY package", func(t *testing.T) {
+		n := sharedNode("n1", "6.6.1", "T")
+		id, ok := jfsNodeVariantID("tpl", n)
+		require.True(t, ok)
+		rows := []models.TemplateReplica{{
+			NodeID: n.ID(), TemplateVariantID: id, Status: ReplicaStatusFailed,
+			OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(n.HostFacts), OriginMachineType: "T",
+		}}
+		rebound := sharedNode("n1", "6.6.1", "U")
+		localcache.SetNodeForTest(rebound)
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{rebound} })
+
+		targets, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.NoError(t, err)
+		require.Equal(t, []*node.Node{rebound}, targets)
+		locs, _ := planSharedRedoCleanup("tpl", rows, targets)
+		require.Len(t, locs, 1)
+		require.Equal(t, id, locs[0].TemplateVariantID)
+	})
+
+	t.Run("rebound failed node does not tear down unrelated healthy group on failed-only redo", func(t *testing.T) {
+		nA := sharedNode("nA", "6.6.1", "T")
+		nB := sharedNode("nB", "6.6.2", "U")
+		idT, ok := jfsNodeVariantID("tpl", nA)
+		require.True(t, ok)
+		idU, ok := jfsNodeVariantID("tpl", nB)
+		require.True(t, ok)
+		rows := []models.TemplateReplica{
+			{
+				NodeID: nA.ID(), TemplateVariantID: idT, Status: ReplicaStatusFailed, CleanupRequired: true,
+				OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(nA.HostFacts), OriginMachineType: "T",
+			},
+			{
+				NodeID: nB.ID(), TemplateVariantID: idU, Status: ReplicaStatusReady,
+				OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(nB.HostFacts), OriginMachineType: "U",
+			},
+		}
+		reboundA := sharedNode("nA", "6.6.1", "U")
+		localcache.SetNodeForTest(reboundA)
+		localcache.SetNodeForTest(nB)
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{reboundA, nB} })
+
+		_, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.ErrorIs(t, err, ErrNoFailedTemplateReplicas)
+	})
+
+	t.Run("not-ready peer in original group prevents premature orphan fallback and cleanup", func(t *testing.T) {
+		t.Cleanup(localcache.ResetNodeCacheForTest())
+		builder := sharedNode("builder", "6.6.1", "T")
+		notReadyPeer := sharedNode("peer-t", "6.6.2", "T")
+		notReadyPeer.Healthy = false
+		idT, ok := jfsNodeVariantID("tpl", builder)
+		require.True(t, ok)
+		rows := []models.TemplateReplica{{
+			NodeID: builder.ID(), TemplateVariantID: idT, Status: ReplicaStatusFailed, CleanupRequired: true,
+			OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(builder.HostFacts), OriginMachineType: "T",
+		}}
+		reboundBuilder := sharedNode("builder", "6.6.1", "U")
+		localcache.SetNodeForTest(reboundBuilder)
+		localcache.SetNodeForTest(notReadyPeer)
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{reboundBuilder} })
+
+		_, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.ErrorIs(t, err, ErrNoFailedTemplateReplicas)
+		require.Empty(t, jfsRedoCleanupLocators("tpl", rows, []*node.Node{reboundBuilder}))
+	})
+}

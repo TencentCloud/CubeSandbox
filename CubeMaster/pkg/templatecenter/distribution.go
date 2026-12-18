@@ -21,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
@@ -228,22 +229,88 @@ func jfsRedoCleanupLocators(templateID string, replicas []models.TemplateReplica
 	return locators
 }
 
+// groupHasLiveNode reports whether any registered node in the cluster (including
+// temporarily NotReady or cordoned nodes) still belongs to key, distinguishing
+// a truly orphaned failed group from a group excluded by redo scope or a transient
+// heartbeat blip.
+func groupHasLiveNode(templateID string, key restoreKey, instanceType string, legacy bool) bool {
+	instanceType = strings.TrimSpace(instanceType)
+	if instanceType == "" {
+		instanceType = cubeboxv1.InstanceType_cubebox.String()
+	}
+	matchesNode := func(n *node.Node) bool {
+		if n == nil {
+			return false
+		}
+		if it := strings.TrimSpace(n.InstanceType); it != "" && it != instanceType {
+			return false
+		}
+		group, ok := sharedBuildGroup(n)
+		if !ok {
+			return false
+		}
+		for _, k := range targetRestoreKeys(templateID, n, group, legacy) {
+			if k == key {
+				return true
+			}
+		}
+		return false
+	}
+	for _, n := range healthyTemplateNodes(instanceType) {
+		if matchesNode(n) {
+			return true
+		}
+	}
+	for _, n := range localcache.GetNodes(-1) {
+		if matchesNode(n) {
+			return true
+		}
+	}
+	return false
+}
+
 // A legacy exact-ID fallback with an unknown builder can be consumed across
 // label boundaries. In that case a group-only in-use check is insufficient.
 func planSharedRedoCleanup(templateID string, replicas []models.TemplateReplica, targets []*node.Node) (locators []templateCleanupLocator, clusterWide bool) {
-	index := indexRestoreTargets(templateID, targets, hasLegacyVariants(replicas))
+	legacy := hasLegacyVariants(replicas)
+	index := indexRestoreTargets(templateID, targets, legacy)
+	targetByNode := make(map[string]*node.Node, len(targets)*2)
+	for _, n := range targets {
+		if n == nil {
+			continue
+		}
+		if n.ID() != "" {
+			targetByNode[n.ID()] = n
+		}
+		if n.HostIP() != "" {
+			targetByNode[n.HostIP()] = n
+		}
+	}
 	seen := make(map[string]bool)
 	for i := range replicas {
 		r := &replicas[i]
-		if seen[r.TemplateVariantID] {
+		if r.TemplateVariantID == "" || seen[r.TemplateVariantID] {
 			continue
 		}
+		var target *node.Node
 		key, _, valid := replicaRestoreKey(templateID, r)
-		if !valid || len(index[key]) == 0 {
+		if valid && len(index[key]) > 0 {
+			clusterWide = clusterWide || key.unknownBuilder
+			target = index[key][0]
+		} else if replicaNeedsRedo(*r) && (!valid || !groupHasLiveNode(templateID, key, r.InstanceType, legacy)) {
+			// An orphaned failed/cleanup-required row living on one of the
+			// redo targets is about to be overwritten by UpsertReplica;
+			// clean up its physical variant before its locator disappears.
+			if r.NodeID != "" {
+				target = targetByNode[r.NodeID]
+			}
+			if target == nil && r.NodeIP != "" {
+				target = targetByNode[r.NodeIP]
+			}
+		}
+		if target == nil {
 			continue
 		}
-		clusterWide = clusterWide || key.unknownBuilder
-		target := index[key][0]
 		seen[r.TemplateVariantID] = true
 		locators = append(locators, templateCleanupLocator{
 			NodeID: target.ID(), NodeIP: target.HostIP(), TemplateVariantID: r.TemplateVariantID,

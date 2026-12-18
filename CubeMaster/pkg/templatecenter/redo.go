@@ -404,29 +404,73 @@ func resolveRedoTargets(instanceType string, req *types.RedoTemplateFromImageReq
 	}
 	// A shared package belongs to its build group, not to whatever
 	// machine type happens to be assigned to its former builder now.
+	// If no live target still belongs to that original group (e.g. an unbound
+	// node upgraded its kernel, origin facts are corrupt, or the only node in
+	// that group was rebound), fall back to the failed row's node only when
+	// that node's current compatibility group does not already have a healthy
+	// READY package — failed-only redo must never tear down an unrelated healthy group.
+	legacy := hasLegacyVariants(replicas)
+	readyKeys := make(map[restoreKey]bool)
+	for i := range replicas {
+		r := &replicas[i]
+		if replicaNeedsRedo(*r) || r.TemplateVariantID == "" {
+			continue
+		}
+		if key, _, ok := replicaRestoreKey(req.TemplateID, r); ok {
+			readyKeys[key] = true
+		}
+	}
+	targetHasReadyGroup := func(r *models.TemplateReplica) bool {
+		if len(readyKeys) == 0 {
+			return false
+		}
+		for _, target := range targets {
+			if target == nil {
+				continue
+			}
+			if (r.NodeID != "" && target.ID() == r.NodeID) || (r.NodeID == "" && r.NodeIP != "" && target.HostIP() == r.NodeIP) {
+				group, ok := sharedBuildGroup(target)
+				if !ok {
+					return false
+				}
+				for _, tk := range targetRestoreKeys(req.TemplateID, target, group, legacy) {
+					if readyKeys[tk] {
+						return true
+					}
+				}
+				return false
+			}
+		}
+		return false
+	}
+
 	failedSet := make(map[string]struct{})
-	index := indexRestoreTargets(req.TemplateID, targets, hasLegacyVariants(replicas))
+	index := indexRestoreTargets(req.TemplateID, targets, legacy)
 	for i := range replicas {
 		r := &replicas[i]
 		if !replicaNeedsRedo(*r) {
 			continue
 		}
 		if r.TemplateVariantID == "" {
-			if r.NodeID != "" {
-				failedSet[r.NodeID] = struct{}{}
-			} else if r.NodeIP != "" {
-				failedSet[r.NodeIP] = struct{}{}
-			}
+			addFailedReplicaNode(failedSet, r)
 			continue
 		}
 		key, _, ok := replicaRestoreKey(req.TemplateID, r)
-		if !ok {
-			continue
+		if ok {
+			if nodes, exists := index[key]; exists {
+				for _, n := range nodes {
+					failedSet[n.ID()] = struct{}{}
+				}
+				index[key] = nil
+				continue
+			}
+			if groupHasLiveNode(req.TemplateID, key, instanceType, legacy) {
+				continue
+			}
 		}
-		for _, n := range index[key] {
-			failedSet[n.ID()] = struct{}{}
+		if !targetHasReadyGroup(r) {
+			addFailedReplicaNode(failedSet, r)
 		}
-		delete(index, key)
 	}
 	filtered := make([]*node.Node, 0, len(targets))
 	for _, target := range targets {
@@ -445,6 +489,14 @@ func resolveRedoTargets(instanceType string, req *types.RedoTemplateFromImageReq
 		return nil, ErrNoFailedTemplateReplicas
 	}
 	return filtered, nil
+}
+
+func addFailedReplicaNode(failedSet map[string]struct{}, r *models.TemplateReplica) {
+	if r.NodeID != "" {
+		failedSet[r.NodeID] = struct{}{}
+	} else if r.NodeIP != "" {
+		failedSet[r.NodeIP] = struct{}{}
+	}
 }
 
 // rootfsArtifactReusableForRedo reports whether a redo may skip the rebuild and
