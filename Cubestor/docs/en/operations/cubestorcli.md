@@ -5,10 +5,10 @@ Volume lifecycle and device attach/detach — without going through the daemon.
 Run `cubestorcli --help` for the full command list and `cubestorcli <command> --help` for per-command options. Global options may appear before or after the subcommand.
 
 ```
-Global: --debug  --quiet  --config FILE
+Global: --debug  --quiet  --config FILE  --error-format text|json
 ```
 
-`--config` (alias `-c`) sets the default directories, selects `overlay` vs `local` for volume commands, and selects `nbd`, `nvme`, or `ublk` for `attach`. `--frontend nbd|nvme|ublk` is a global override that takes precedence over the config file (it is omitted from the short overview help). Without a config or `--frontend`, `attach` defaults to NVMe. `detach` detects NBD, NVMe, or ublk from the device path. The `CUBESTOR_FRONTEND` environment variable also accepts `nbd`, `nvme`, or `ublk`.
+`--config` (alias `-c`) sets the default directories, selects `overlay` vs `local` for volume commands, and selects `nbd`, `nvme`, or `ublk` for `attach`. `--frontend nbd|nvme|ublk` is a global override that takes precedence over the config file (it is omitted from the short overview help). Without a config or `--frontend`, `attach` defaults to NVMe. `detach` detects NBD, NVMe, or ublk from the device path. The `CUBESTOR_FRONTEND` environment variable also accepts `nbd`, `nvme`, or `ublk`. `--error-format text|json` (or `CUBESTORCLI_ERROR_FORMAT=text|json`, with the CLI flag taking precedence) switches stderr error diagnostics to single-line JSON for control-plane callers; see [Exit status and error format](#exit-status-and-error-format).
 
 `--debug` prints elapsed timings to stderr when a command finishes. `--quiet` suppresses success messages for `create`, `import`, `clone`, `prepare`, `sync`, `delete`, `mark-shared`, `export`, `flush`, and `detach`, and keeps only the final summary for `reclaim`. `resize` produces no output on success. Errors always go to stderr. `info`, `list`, `devices`, `stats`, `check`, `diff`, and `attach` print their output normally.
 

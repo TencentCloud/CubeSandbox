@@ -5,10 +5,10 @@
 使用 `cubestorcli --help` 查看全部命令，使用 `cubestorcli <命令> --help` 查看具体参数。全局选项可以放在命令前或命令后。
 
 ```
-Global: --debug  --quiet  --config FILE
+Global: --debug  --quiet  --config FILE  --error-format text|json
 ```
 
-`--config`（别名 `-c`）决定默认目录，也决定卷命令使用 `overlay` 还是 `local`、`attach` 使用 NBD、NVMe 还是 ublk。`--frontend nbd|nvme|ublk` 是全局覆盖项，用于覆盖配置中的前端；帮助总览不会单独列出它。不指定配置和 `--frontend` 时，`attach` 默认使用 NVMe。`detach` 会根据设备路径判断使用 NBD、NVMe 还是 ublk；环境变量 `CUBESTOR_FRONTEND` 也接受 `nbd`、`nvme` 或 `ublk`。
+`--config`（别名 `-c`）决定默认目录，也决定卷命令使用 `overlay` 还是 `local`、`attach` 使用 NBD、NVMe 还是 ublk。`--frontend nbd|nvme|ublk` 是全局覆盖项，用于覆盖配置中的前端；帮助总览不会单独列出它。不指定配置和 `--frontend` 时，`attach` 默认使用 NVMe。`detach` 会根据设备路径判断使用 NBD、NVMe 还是 ublk；环境变量 `CUBESTOR_FRONTEND` 也接受 `nbd`、`nvme` 或 `ublk`。`--error-format text|json`（或环境变量 `CUBESTORCLI_ERROR_FORMAT=text|json`，命令行选项优先）可将标准错误输出切换为面向控制面的单行 JSON，详见[退出码与错误格式](#退出码与错误格式)。
 
 `--debug` 在命令结束时把耗时打到标准错误。`--quiet` 隐藏 create、import、clone、prepare、sync、delete、mark-shared、export、flush、detach 的成功提示，reclaim 只保留最后的 summary。`resize` 成功时本来就没有提示。错误仍走标准错误。`info`、`list`、`devices`、`stats`、`check`、`diff` 和 `attach` 的结果照常输出。
 

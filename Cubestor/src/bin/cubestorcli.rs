@@ -693,13 +693,13 @@ fn infer_error_code(errno: i32, msg: &str, command: Option<&str>) -> &'static st
             }
         }
         libc::ENOENT => {
-            if msg.contains("no attached device for export") {
+            if msg.contains("no attached device for export")
+                || msg.contains("no attached nvme device matched")
+            {
                 "DEVICE_NOT_ATTACHED"
             } else if msg.starts_with("connect ") {
                 "DAEMON_UNAVAILABLE"
-            } else if cmd == "clone" {
-                "SOURCE_NOT_FOUND"
-            } else if is_volume_cmd {
+            } else if is_volume_cmd && cmd != "clone" {
                 "VOLUME_NOT_FOUND"
             } else {
                 "NOT_FOUND"
@@ -718,10 +718,13 @@ fn infer_error_code(errno: i32, msg: &str, command: Option<&str>) -> &'static st
                 || msg.contains("chunk layout")
                 || msg.contains("chunk capacity")
                 || msg.contains("chunk metadata")
+                || msg.contains("chunk CRC region is misaligned")
+                || msg.contains("virtual size exceeds chunk capacity")
                 || msg.contains("allocation page count")
                 || msg.contains("global metadata alignment")
-                || msg.contains("local header")
-                || msg.contains("read header")
+                || msg.contains("extends past the chunk metadata")
+                || msg.contains("journal flag is set without reserved journal space")
+                || msg.contains("unsupported block size")
             {
                 "VOLUME_CORRUPT"
             } else {
@@ -1543,7 +1546,7 @@ fn cmd_create(args: &[String]) {
             die_error(e);
         }
     };
-    if journal_size != 0 {
+    if journal_size != 0 && !ERROR_FORMAT_JSON.load(Ordering::Relaxed) {
         eprintln!(
             "warning: journal recording is not implemented; --journal-size {journal_size} reserves space and sets the journal flag"
         );
@@ -2712,7 +2715,9 @@ fn copy_range_timed(in_fd: RawFd, out_fd: RawFd, start: u64, len: u64) -> cubest
                 match err.raw_os_error() {
                     Some(libc::EINTR) => continue,
                     Some(libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => {
-                        eprintln!("cubestorcli: copy_file_range: {}, using read/write", err);
+                        if !ERROR_FORMAT_JSON.load(Ordering::Relaxed) {
+                            eprintln!("cubestorcli: copy_file_range: {}, using read/write", err);
+                        }
                         fallback = true;
                         buf = vec![0u8; 1024 * 1024];
                         continue;
@@ -2973,9 +2978,13 @@ fn clone_through_store(
     ) {
         die("local and shared directories are the same");
     }
-    let src = store
-        .open_volume(src_name, false)
-        .unwrap_or_else(|error| die_error(store_error(&format!("open {label}/{src_name}"), error)));
+    let src = store.open_volume(src_name, false).unwrap_or_else(|error| {
+        let mapped = store_error(&format!("open {label}/{src_name}"), error);
+        if mapped.errno == libc::ENOENT {
+            die_coded("SOURCE_NOT_FOUND", mapped.errno, mapped.message);
+        }
+        die_error(mapped)
+    });
     let src_info = read_volume_header(src.as_ref())
         .unwrap_or_else(|error| die_error(context(error, format!("{label}/{src_name}"))));
     drop(src);
@@ -3143,7 +3152,12 @@ fn cmd_clone(args: &[String]) {
 
     let shared_src = path_join_str(shared_dir, src_name);
     let sfd = open_path(Path::new(&shared_src), libc::O_RDONLY | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io(format!("open {shared_src}"), e));
+        .unwrap_or_else(|e| {
+            if e.raw_os_error() == Some(libc::ENOENT) {
+                die_io_coded("SOURCE_NOT_FOUND", format!("open {shared_src}"), e);
+            }
+            die_io(format!("open {shared_src}"), e)
+        });
     let shared_st =
         fstat_fd(sfd.as_raw_fd()).unwrap_or_else(|e| die_io(format!("fstat {shared_src}"), e));
     if (shared_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
@@ -3398,7 +3412,8 @@ fn check_sync_metadata(
     ];
     for (field, matches) in checks {
         if !matches {
-            die_errno(
+            die_coded(
+                "METADATA_MISMATCH",
                 libc::EIO,
                 format!("{local_path} and {shared_path} metadata field {field} differs"),
             );
@@ -4276,7 +4291,11 @@ fn sync_images(
     check_sync_file_length(local_fd.as_raw_fd(), shared_io, local_path, shared_path);
     if local_info.sync_state != CUBESTOR_SYNC_UNSYNCED {
         if local_info.sync_state == CUBESTOR_SYNC_SYNCED {
-            die_errno(libc::EALREADY, format!("{local_path} is already synced"));
+            die_coded(
+                "VOLUME_ALREADY_SYNCED",
+                libc::EALREADY,
+                format!("{local_path} is already synced"),
+            );
         }
         die_errno(
             libc::ENOTSUP,
@@ -10454,7 +10473,11 @@ fn cmd_detach(args: &[String]) {
                     })
                     .collect();
                 if selected.is_empty() {
-                    die_errno(libc::ENOENT, "no attached nvme device matched");
+                    die_coded(
+                        "DEVICE_NOT_ATTACHED",
+                        libc::ENOENT,
+                        "no attached nvme device matched",
+                    );
                 }
                 disconnect_nvme_namespaces(&selected, local_dir);
             }
@@ -10968,6 +10991,13 @@ fn local_usage() {
 fn cmd_local(args: &[String]) {
     require_backend("local");
     if args.is_empty() {
+        if ERROR_FORMAT_JSON.load(Ordering::Relaxed) {
+            die_coded(
+                "INVALID_ARGUMENT",
+                libc::EINVAL,
+                "local requires a subcommand",
+            );
+        }
         local_usage();
         process::exit(libc::EINVAL);
     }
@@ -11108,7 +11138,12 @@ fn cmd_local_clone(args: &[String]) {
         cache,
         readonly,
     )
-    .unwrap_or_else(|e| die_error(e));
+    .unwrap_or_else(|e| {
+        if e.errno == libc::ENOENT && e.message.starts_with(&format!("open {src}:")) {
+            die_coded("SOURCE_NOT_FOUND", e.errno, e.message);
+        }
+        die_error(e)
+    });
 }
 
 fn cmd_local_sync(args: &[String]) {
@@ -11914,6 +11949,9 @@ fn main() {
     }
 
     if filtered.is_empty() {
+        if ERROR_FORMAT_JSON.load(Ordering::Relaxed) {
+            die_coded("INVALID_ARGUMENT", libc::EINVAL, "command required");
+        }
         usage();
         process::exit(libc::EINVAL);
     }
@@ -11932,6 +11970,13 @@ fn main() {
     match cmd {
         "overlay" => {
             if sub_args.is_empty() {
+                if ERROR_FORMAT_JSON.load(Ordering::Relaxed) {
+                    die_coded(
+                        "INVALID_ARGUMENT",
+                        libc::EINVAL,
+                        "overlay requires a subcommand",
+                    );
+                }
                 usage();
                 process::exit(libc::EINVAL);
             }
@@ -12558,5 +12603,29 @@ end
         );
         assert_eq!(detect_command_name(&s(&["--help"])), None);
         assert_eq!(detect_command_name(&s(&[])), None);
+    }
+
+    #[test]
+    fn infer_error_code_does_not_misclassify_io_errors_or_clone_dirs() {
+        assert_eq!(
+            infer_error_code(libc::EIO, "read header: Input/output error", Some("info")),
+            "IO_ERROR"
+        );
+        assert_eq!(
+            infer_error_code(libc::EIO, "not a cubestor image", Some("info")),
+            "VOLUME_CORRUPT"
+        );
+        assert_eq!(
+            infer_error_code(libc::ENOENT, "stat /missing: No such file", Some("clone")),
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            infer_error_code(
+                libc::ENOENT,
+                "no attached nvme device matched",
+                Some("detach")
+            ),
+            "DEVICE_NOT_ATTACHED"
+        );
     }
 }

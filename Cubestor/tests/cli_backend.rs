@@ -42,6 +42,7 @@ fn scratch(tag: &str) -> PathBuf {
 
 fn cli(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_cubestorcli"))
+        .env_remove("CUBESTORCLI_ERROR_FORMAT")
         .args(args)
         .output()
         .unwrap()
@@ -561,6 +562,113 @@ fn error_format_json_disambiguates_enoent_and_control_plane_errors() {
     assert!(
         env_stderr.contains("\"code\":\"VOLUME_NOT_FOUND\""),
         "{env_stderr}"
+    );
+
+    let env_invalid = Command::new(env!("CARGO_BIN_EXE_cubestorcli"))
+        .env("CUBESTORCLI_ERROR_FORMAT", "xml")
+        .args(["info", "--dir", local_dir, "--name", "absent"])
+        .output()
+        .unwrap();
+    assert_eq!(env_invalid.status.code(), Some(libc::EINVAL));
+    let env_invalid_stderr = String::from_utf8_lossy(&env_invalid.stderr);
+    assert!(
+        env_invalid_stderr.contains("CUBESTORCLI_ERROR_FORMAT"),
+        "{env_invalid_stderr}"
+    );
+
+    // Usage / missing-subcommand paths also emit single-line JSON in json mode.
+    expect_json_error(
+        &["--error-format=json"],
+        libc::EINVAL,
+        "INVALID_ARGUMENT",
+        "EINVAL",
+        None,
+        "command required",
+    );
+    expect_json_error(
+        &["--error-format=json", "local"],
+        libc::EINVAL,
+        "INVALID_ARGUMENT",
+        "EINVAL",
+        Some("local"),
+        "local requires a subcommand",
+    );
+    expect_json_error(
+        &["--error-format=json", "overlay"],
+        libc::EINVAL,
+        "INVALID_ARGUMENT",
+        "EINVAL",
+        Some("overlay"),
+        "overlay requires a subcommand",
+    );
+
+    // Clone distinguishes a missing source volume from a missing directory.
+    let absent_dir = root.join("absent-dir");
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "local",
+            "clone",
+            "--dir",
+            absent_dir.to_str().unwrap(),
+            "src",
+            "dst",
+        ],
+        libc::ENOENT,
+        "NOT_FOUND",
+        "ENOENT",
+        Some("clone"),
+        "open dir",
+    );
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "local",
+            "clone",
+            "--dir",
+            local_dir,
+            "missing-src",
+            "dst",
+        ],
+        libc::ENOENT,
+        "SOURCE_NOT_FOUND",
+        "ENOENT",
+        Some("clone"),
+        "open missing-src",
+    );
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "clone",
+            "--shared-dir",
+            absent_dir.to_str().unwrap(),
+            "--local-dir",
+            local_dir,
+            "src",
+            "dst",
+        ],
+        libc::ENOENT,
+        "NOT_FOUND",
+        "ENOENT",
+        Some("clone"),
+        "absent-dir",
+    );
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "clone",
+            "--shared-dir",
+            shared_dir,
+            "--local-dir",
+            local_dir,
+            "missing-src",
+            "dst",
+        ],
+        libc::ENOENT,
+        "SOURCE_NOT_FOUND",
+        "ENOENT",
+        Some("clone"),
+        "missing-src",
     );
 
     let env_override = Command::new(env!("CARGO_BIN_EXE_cubestorcli"))
