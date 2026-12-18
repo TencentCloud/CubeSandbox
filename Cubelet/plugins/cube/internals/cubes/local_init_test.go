@@ -5,6 +5,7 @@ package cubes
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -39,9 +40,9 @@ func TestLocalInitAndRollbackStoreAreConcurrencySafe(t *testing.T) {
 		})
 		for range 8 {
 			wg.Go(func() {
-				_ = store.Save(rollback.Record{Version: 1, ID: "churn", RequestID: "req"})
-				_, _ = store.LoadAll()
-				_ = store.Remove("churn")
+				saveErr := store.Save(rollback.Record{Version: 1, ID: "churn", RequestID: "req"})
+				_, _, loadErr := store.LoadAll()
+				errs <- errors.Join(saveErr, loadErr, store.Remove("churn"))
 			})
 		}
 	}
@@ -51,8 +52,9 @@ func TestLocalInitAndRollbackStoreAreConcurrencySafe(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	records, err := store.LoadAll()
+	records, quarantined, err := store.LoadAll()
 	require.NoError(t, err)
+	require.Empty(t, quarantined)
 	require.Len(t, records, 1)
 	require.Equal(t, "keep", records[0].ID)
 }

@@ -144,6 +144,9 @@ volume_plugins:
   - name: cos
     type: binary
     binary_path: /usr/local/services/cubetoolbox/CubeMaster/plugin/cube-volume-cos
+  - name: juicefs
+    type: binary
+    binary_path: /usr/local/services/cubetoolbox/CubeMaster/plugin/cube-volume-juicefs
 
 # Static cluster-wide webhooks; changes take effect after all Masters restart.
 # All six lifecycle producers use this pipeline; see CubeMaster/pkg/webhook/README.md.

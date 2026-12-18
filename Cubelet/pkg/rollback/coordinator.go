@@ -55,6 +55,10 @@ type Record struct {
 	// Evidence is populated only on the failure cleanup path.
 	Evidence Evidence `json:"evidence"`
 
+	// Cleaned is written only after a failed resume has been rolled back.
+	// A recovered marker needs only removal, never another Destroy.
+	Cleaned bool `json:"cleaned,omitempty"`
+
 	// Scheduling state is process-local; restart retries immediately.
 	Failures  int       `json:"-"`
 	NextRetry time.Time `json:"-"`
@@ -75,7 +79,7 @@ type Options struct {
 // Store persists in-flight resume intents. The production CubeStore bbolt is
 // NoSync: records survive process crashes but are not power-loss durable.
 type Store interface {
-	LoadAll() ([]Record, error)
+	LoadAll() (records []Record, quarantined map[string]struct{}, err error)
 	Save(Record) error
 	Remove(id string) error
 }
@@ -103,6 +107,8 @@ type Coordinator struct {
 	index atomic.Value // map[string]*Task; published under mu
 	store Store
 	opts  Options
+
+	quarantined map[string]struct{} // immutable after startup, never scheduled
 }
 
 type Task struct {
@@ -114,7 +120,7 @@ type Task struct {
 	// allocated is true after BeginAllocation saved the intent or when the task
 	// was recovered from the store.
 	allocated bool
-	// cleaned marks Execute succeeded so retries only remove the intent.
+	// cleaned also covers a local cleanup whose marker has not yet been saved.
 	cleaned atomic.Bool
 	// Keep scheduling and DELETE waiters independent of store I/O under mu.
 	attemptMu sync.Mutex
@@ -151,12 +157,15 @@ func New(store Store, opts Options) (*Coordinator, error) {
 		opts.SlowInterval = 10 * time.Minute
 	}
 	c := &Coordinator{tasks: make(map[string]*Task), opts: opts, store: store}
-	records, err := store.LoadAll()
+	records, quarantined, err := store.LoadAll()
 	if err != nil {
 		return nil, err
 	}
+	c.quarantined = quarantined
 	for _, r := range records {
-		c.tasks[r.ID] = &Task{id: r.ID, owner: c, record: r, allocated: true}
+		t := &Task{id: r.ID, owner: c, record: r, allocated: true}
+		t.cleaned.Store(r.Cleaned)
+		c.tasks[r.ID] = t
 	}
 	c.publishTasks()
 	return c, nil
@@ -190,13 +199,26 @@ func (c *Coordinator) Prepare(id, namespace, requestID string, recovery json.Raw
 	return t, nil
 }
 
-func (c *Coordinator) Pending(id string) bool { return c.Task(id) != nil }
+// QuarantinedCount is fixed until Cubelet reloads the store on restart.
+func (c *Coordinator) QuarantinedCount() int { return len(c.quarantined) }
+
+func (c *Coordinator) Quarantined(id string) bool {
+	if len(c.quarantined) == 0 {
+		return false
+	}
+	_, blocked := c.quarantined[id]
+	return blocked
+}
+
+func (c *Coordinator) Pending(id string) bool {
+	return c.Quarantined(id) || c.Task(id) != nil
+}
 
 // Cleaning distinguishes rollback from an in-progress resume without waiting
 // for store I/O.
 func (c *Coordinator) Cleaning(id string) bool {
 	t := c.Task(id)
-	return t != nil && !t.Preparing()
+	return c.Quarantined(id) || (t != nil && !t.Preparing())
 }
 
 func (c *Coordinator) Task(id string) *Task {
@@ -358,6 +380,16 @@ func (t *Task) AllocationStarted() bool {
 // Complete retires a successful or untouched create by deleting its intent.
 // The caller must hold the sandbox lifecycle lock.
 func (c *Coordinator) Complete(t *Task) error {
+	return c.complete(t, false)
+}
+
+// CompleteCleanup commits the result of synchronous or background rollback.
+// Never mark a successful resume as cleaned if its commit fails.
+func (c *Coordinator) CompleteCleanup(t *Task) error {
+	return c.complete(t, true)
+}
+
+func (c *Coordinator) complete(t *Task, cleanup bool) error {
 	if t == nil {
 		return nil
 	}
@@ -367,8 +399,14 @@ func (c *Coordinator) Complete(t *Task) error {
 		return nil
 	}
 	if t.AllocationStarted() {
+		// The marker protects against replay if removal fails. A successful
+		// removal commits completion even when the marker could not be saved.
+		var markerErr error
+		if cleanup {
+			markerErr = t.markCleaned()
+		}
 		if err := c.store.Remove(t.id); err != nil {
-			return persistErr(err)
+			return persistErr(errors.Join(markerErr, err))
 		}
 	}
 	c.mu.Lock()
@@ -378,9 +416,30 @@ func (c *Coordinator) Complete(t *Task) error {
 	return nil
 }
 
+// Caller holds the ID shard. Remember success in memory even when the store
+// is unavailable, so a retry in this process only retries persistence.
+func (t *Task) markCleaned() error {
+	t.cleaned.Store(true)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.record.Cleaned {
+		return nil
+	}
+	r := t.record
+	r.Cleaned = true
+	if err := t.owner.store.Save(r); err != nil {
+		return err
+	}
+	t.record = r
+	return nil
+}
+
 // Join lets DELETE wait for active cleanup or immediately retry a pending
 // task. Caller cancellation stops waiting, not the shared cleanup operation.
 func (c *Coordinator) Join(ctx context.Context, id string) error {
+	if c.Quarantined(id) {
+		return fmt.Errorf("resume intent for %s is quarantined; repair the record and restart Cubelet", id)
+	}
 	t := c.Task(id)
 	if t == nil {
 		return nil
@@ -485,12 +544,9 @@ func (c *Coordinator) execute(t *Task, done chan struct{}) {
 	defer cancel()
 	if t.AllocationStarted() && !t.cleaned.Load() {
 		err = c.opts.Execute(ctx, t)
-		if err == nil {
-			t.cleaned.Store(true)
-		}
 	}
 	if err == nil {
-		err = c.Complete(t)
+		err = c.CompleteCleanup(t)
 	}
 }
 

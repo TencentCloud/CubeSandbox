@@ -5,10 +5,10 @@
 使用 `cubestorcli --help` 查看全部命令，使用 `cubestorcli <命令> --help` 查看具体参数。全局选项可以放在命令前或命令后。
 
 ```
-Global: --debug  --quiet  --config FILE
+Global: --debug  --quiet  --config FILE  --error-format text|json
 ```
 
-`--config`（别名 `-c`）决定默认目录，也决定卷命令使用 `overlay` 还是 `local`、`attach` 使用 NBD、NVMe 还是 ublk。`--frontend nbd|nvme|ublk` 是全局覆盖项，用于覆盖配置中的前端；帮助总览不会单独列出它。不指定配置和 `--frontend` 时，`attach` 默认使用 NVMe。`detach` 会根据设备路径判断使用 NBD、NVMe 还是 ublk；环境变量 `CUBESTOR_FRONTEND` 也接受 `nbd`、`nvme` 或 `ublk`。
+`--config`（别名 `-c`）决定默认目录，也决定卷命令使用 `overlay` 还是 `local`、`attach` 使用 NBD、NVMe 还是 ublk。`--frontend nbd|nvme|ublk` 是全局覆盖项，用于覆盖配置中的前端；帮助总览不会单独列出它。不指定配置和 `--frontend` 时，`attach` 默认使用 NVMe。`detach` 会根据设备路径判断使用 NBD、NVMe 还是 ublk；环境变量 `CUBESTOR_FRONTEND` 也接受 `nbd`、`nvme` 或 `ublk`。`--error-format text|json`（或环境变量 `CUBESTORCLI_ERROR_FORMAT=text|json`，命令行选项优先）可将标准错误输出切换为面向控制面的单行 JSON，详见[退出码与错误格式](#退出码与错误格式)。
 
 `--debug` 在命令结束时把耗时打到标准错误。`--quiet` 隐藏 create、import、clone、prepare、sync、delete、mark-shared、export、flush、detach 的成功提示，reclaim 只保留最后的 summary。`resize` 成功时本来就没有提示。错误仍走标准错误。`info`、`list`、`devices`、`stats`、`check`、`diff` 和 `attach` 的结果照常输出。
 
@@ -22,6 +22,64 @@ cubestorcli --config cubestord.conf local list volume
 `reclaim` 只有 overlay 支持。`cubestorcli help`、`cubestorcli <命令> --help` 和 `cubestorcli list volume --help` 可分别查看总览、命令和列表子命令的帮助。
 
 卷命令在没有配置、也没有前缀时按 overlay 解析，因此仍然要自己给出目录。
+
+## 退出码与错误格式
+
+成功返回 `0`。命令执行失败时向标准错误输出诊断信息，并直接返回正的 Linux `errno`（范围 `1..=125`，超出该范围回退到 `EIO` 即 `5`），避开 Shell 保留退出码（`126`、`127` 及 `128 + 信号编号`）。例如：`ENOENT` 为 `2`，`EBUSY` 为 `16`，`EEXIST` 为 `17`，`EINVAL` 为 `22`。
+
+`diff` 与系统 `diff` 保持一致：`0` 表示逻辑内容相同，`1` 表示内容不同，`>1` 表示执行错误（返回对应 Linux `errno`，其中 `EPERM` 映射为 `EACCES`）。`check` 保持原有业务退出码：`0` 表示干净或已修复，`1` 表示存在未修复问题，`2` 表示存在不可修复损坏。由于 `check` 的命令错误仍直接返回原始 Linux `errno`，`EPERM`（`1`）和 `ENOENT`（`2`）会与上述业务退出码重叠；需要严格区分命令失败与检查结果的调用方应同时检查标准输出（检查报告）和标准错误（命令错误诊断），而不能只依赖退出码。
+
+### 结构化 JSON 错误输出（`--error-format`）
+
+同一个 Linux `errno` 可能对应多种不同的业务原因（例如 `ENOENT` 可能是 `--config` 配置文件缺失、目标卷不存在、`import`/`clone` 源文件或源卷不存在、`cubestord` 套接字不可达，或 `detach` 时没有已挂载设备）。面向控制面调用方，`cubestorcli` 提供全局选项 `--error-format=text|json`（也支持环境变量 `CUBESTORCLI_ERROR_FORMAT=text|json`，命令行选项优先级更高）：
+
+- `text`（默认）：继续向标准错误输出 `cubestorcli: <message>`，保持完全向后兼容。
+- `json`：命令失败时向标准错误输出单行 JSON 对象，标准输出和进程退出码保持不变（失败时会跳过 `--debug` 耗时统计输出，确保标准错误是纯净的单行 JSON）。诸如 `diff` 退出码 `1`（内容不同）和 `check` 退出码 `1`/`2`（检查报告发现问题）属于正常业务结果而非命令错误，不会在标准错误输出 JSON 对象：
+
+```json
+{"version":1,"code":"VOLUME_NOT_FOUND","errno":2,"errno_name":"ENOENT","command":"info","message":"info: vol1 not found"}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `version` | integer | 结构版本号（当前为 `1`）。 |
+| `code` | string | 稳定的语义错误码，供控制面精确分支判断。 |
+| `errno` | integer | 底层正的 Linux `errno`（无底层 errno 时归一化为 `EIO`）。注意当 `errno` 超出 `1..=125`（进程退出码回退为 `EIO` 即 `5`）或 `diff` 模式下 `EPERM`（`1`）映射为 `EACCES`（`13`）时，JSON 中的 `errno` 可能与进程退出码不同。 |
+| `errno_name` | string | POSIX 符号名（如 `ENOENT`、`EBUSY`，非常见值输出 `ERRNO_<N>`）。 |
+| `command` | string（可选） | 触发错误的子命令名（如 `info`、`delete`、`list volume`）；在识别出命令前即报错时省略。 |
+| `message` | string | 人类可读诊断详情（与 `text` 模式内容一致，不含 `cubestorcli: ` 前缀）。 |
+
+#### 语义错误码（`code`）参考表
+
+| `code` | 典型 `errno` | 含义 |
+| --- | --- | --- |
+| `CONFIG_NOT_FOUND` | `ENOENT` | `--config` 指定的配置文件不存在。 |
+| `CONFIG_INVALID` | `EINVAL` / `EISDIR` / `EACCES` | `--config` 无法读取、非合法 UTF-8，或配置语法/参数校验失败。 |
+| `INVALID_ARGUMENT` | `EINVAL` | 命令行参数、选项值或用法非法。 |
+| `VOLUME_NOT_FOUND` | `ENOENT` | 目标卷或 export 不存在。 |
+| `SOURCE_NOT_FOUND` | `ENOENT` | `import` 源文件或 `clone` 源卷不存在。 |
+| `VOLUME_ALREADY_EXISTS` | `EEXIST` | 目标卷已存在（`create`、`clone`、`import`、`prepare`）。 |
+| `VOLUME_BUSY` | `EBUSY` | 目标卷正被其他进程持锁占用（`is in use`）。 |
+| `VOLUME_MAPPED` | `EBUSY` | 目标卷仍映射到块设备，需先执行 `detach`。 |
+| `VOLUME_ALREADY_SYNCED` | `EALREADY` | 本地 overlay 卷已完成同步发布且 shared 层已标记为 `FULL`。 |
+| `VOLUME_CORRUPT` | `EIO` | 磁盘上的镜像头或块映射损坏，或不是有效的 Cubestor 镜像。 |
+| `METADATA_MISMATCH` | `EIO` | overlay 的 local 与 shared 元数据、布局或同步状态不一致（例如 local 标记为已同步而 shared 未标记 `FULL`）。 |
+| `DEVICE_NOT_ATTACHED` | `ENOENT` | `detach` 未找到指定 export 对应的已挂载设备。 |
+| `DAEMON_UNAVAILABLE` | `ENOENT` / `ECONNREFUSED` / `ETIMEDOUT` | 连接 `cubestord` 控制面或前端端点失败。 |
+| `RECLAIM_BUSY` | `EBUSY` | 已有另一个 `reclaim` 进程持有回收锁。 |
+| `NOT_FOUND` | `ENOENT` | 其他路径或目录不存在（例如 `reclaim` 的 `--shared-dir` 缺失）。 |
+| `ALREADY_EXISTS` | `EEXIST` | 其他目标路径已存在（例如 `export` 目标文件已存在）。 |
+| `BUSY` | `EBUSY` | 其他资源繁忙错误。 |
+| `PERMISSION_DENIED` | `EACCES` / `EPERM` | 权限不足或被服务端策略拒绝。 |
+| `READ_ONLY` | `EROFS` | 目标文件系统或卷为只读。 |
+| `NO_SPACE` | `ENOSPC` / `EDQUOT` | 磁盘空间不足或超过配额。 |
+| `UNSUPPORTED` | `ENOTSUP` | 不支持的镜像版本、不兼容特性位、同步状态或操作。 |
+| `TIMEOUT` | `ETIMEDOUT` | 操作超时。 |
+| `IO_ERROR` | `EIO`（或其他） | 通用 I/O 或未细分的底层存储错误（包括因空文件/短读导致无法读取完整镜像头的情形）。 |
+
+**兼容性约定**：已定义的特定 `code` 在其对应失败场景下语义冻结，后续版本不会更改。后续版本可在不升级 `version` 的前提下新增可选字段，或将通用兜底码（`IO_ERROR`、`NOT_FOUND`、`ALREADY_EXISTS`、`BUSY`）细化为更具体的 `code`。控制面解析时可忽略未知 JSON 字段，但对**未知的 `code` 或不支持的 `version` 必须按通用失败向上传播**，不得回退到 `errno` 来触发幂等成功、错误吞并或特定重试（例如未来新增携带 `ENOENT` 的 `SHARED_DIRECTORY_NOT_FOUND` 时，绝不能在 `delete` 路径被误判为目标卷已不存在而返回成功）。只有当前命令显式识别的 `code` 才应触发幂等成功、错误忽略或特定重试策略。
+
+**并发 `import` 限制说明**：仅凭空文件或读不到完整镜像头，无法可靠区分“另一个进程正在 `import` 写入”与“真实 I/O 错误或文件损坏”。因此 `cubestorcli` 不会根据空读/短读猜测并返回 `VOLUME_INITIALIZING`；依赖并发 `import` 等待的控制面逻辑（如 Cubelet 的共享镜像卷初始化）应保持独立，待存储层实现原子发布或显式写入者归属跟踪后再迁移。
 
 ## 1. 卷命令
 
@@ -218,7 +276,7 @@ overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 
 
 `cubestorcli diff LEFT RIGHT` 或 `cubestorcli diff --name NAME`
 
-比较逻辑内容。退出码 0 表示相同，1 表示不同。位置参数可以是两个镜像路径或两个卷名；`--name` 比较 overlay 中同名的 local 和 shared，`--layer` 是它的兼容别名。
+比较逻辑内容。退出码 `0` 表示相同，`1` 表示不同，`>1` 表示命令执行失败（返回正的 Linux `errno`，其中 `EPERM` 映射为 `EACCES`）。位置参数可以是两个镜像路径或两个卷名；`--name` 比较 overlay 中同名的 local 和 shared，`--layer` 是它的兼容别名。
 
 | 参数 | 作用 |
 | --- | --- |
@@ -231,7 +289,7 @@ overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 
 
 `cubestorcli check [--fix] {--name NAME | --file FILE}`
 
-检查元数据。退出码 0 表示干净或已经修完，1 表示有报告，2 表示无法修复。`--fix` 拒绝仍被映射或锁住的卷。通常按字段修补；若因分配页计数损坏等原因需要重建本地头，且头部布局可信，则保留原始缓存策略和阈值。无法完整读取本地头时拒绝重建。
+检查元数据。退出码 `0` 表示干净或已经修完，`1` 表示有报告，`2` 表示无法修复（检查报告输出到标准输出）。命令失败时向标准错误输出诊断信息、标准输出为空，并返回正的 Linux `errno`，其中 `EPERM`（`1`）和 `ENOENT`（`2`）与检查结果码重叠，需结合标准输出与标准错误区分。`--fix` 拒绝仍被映射或锁住的卷。通常按字段修补；若因分配页计数损坏等原因需要重建本地头，且头部布局可信，则保留原始缓存策略和阈值。无法完整读取本地头时拒绝重建。
 
 `check --file FILE` 和 `check --dir DIR --name NAME` 无法仅凭镜像头区分 overlay 本地层与 local 后端镜像。除非使用 `local check` 或明确配置 local 后端，否则保留 `READONLY | RECLAIMABLE` 组合。任何后端上，缺少 `READONLY` 的 `RECLAIMABLE` 都是非法标记，`--fix` 会清除 `RECLAIMABLE`。
 
@@ -348,10 +406,16 @@ local 后端用 `local export`，或者配置成 local 之后直接 `export`。�
 | --- | --- | --- |
 | `--unix` / `-U` | 配置里的控制套接字 | 控制套接字路径 |
 | `--listen` | 同上 | 控制通道的 TCP |
-| `--export` | 全部卷 | 只留一个名字 |
+| `--export` | 全部卷 | 只留一个卷名（仅卷统计视图） |
 | `--interval` / `--watch` | 只打一次累计表 | 秒。先累计，再按间隔打速率 |
 | `--count` | 不限 | 打完 N 张表停止。大于 1 必须有 interval |
 | `--source` | `all` | `all`、`frontend`、`backend`、`nbd` |
 | `--timestamp` | 间隔模式自带时间 | 单次表也打本地时间 |
+| `--perf` | false | 切换到按工作线程 × IO 阶段的 `p50/p90/p99` 耗时拆解表（顶部附阶段图例，末行为 `ALL` 汇总） |
+| `--perf-on` | false | 通过控制通道在线开启守护进程的阶段级 perf 采集 |
+| `--perf-off` | false | 通过控制通道在线关闭守护进程的阶段级 perf 采集 |
+| `--perf-reset` | false | 重置守护进程的阶段级 perf 直方图 |
+| `--op` | `all` | 仅与 `--perf` 配合，按请求类型过滤：`all`、`read`、`write`、`flush`、`other` |
+| `--all-stages` | false | 仅与 `--perf` 配合，强制显示全部阶段列（包括未触发的 `throttle`） |
 
 `--unix` 和 `--listen` 不能同时给。

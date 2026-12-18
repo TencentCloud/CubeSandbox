@@ -127,6 +127,8 @@ var (
 // single source of truth, queried by templateID/snapshotID at restore/cleanup
 // time.
 type ReplicaStatus struct {
+	buildTail *buildTail // transient until the terminal job update
+
 	NodeID              string `json:"node_id"`
 	NodeIP              string `json:"node_ip"`
 	OriginHostFactsJSON string `json:"-"`
@@ -204,6 +206,7 @@ type replicaRunOptions struct {
 	variantID  string
 	ArtifactID string
 	JobID      string
+	TrackBuild bool // only the active create/redo owner, never background repair
 }
 
 type definitionCreateOptions struct {
@@ -801,6 +804,19 @@ func markArtifactCubestorSharedImage(ctx context.Context, artifact *models.Rootf
 	if artifact == nil || store.db == nil {
 		return nil
 	}
+	return markArtifactCubestorSharedImageTx(ctx, store.db, artifact, instanceType)
+}
+
+// markArtifactCubestorSharedImageTx runs markArtifactCubestorSharedImage using
+// the provided DB handle or transaction so callers can commit the marker and
+// cubestor:shared sentinel atomically with the referencing row.
+func markArtifactCubestorSharedImageTx(ctx context.Context, tx *gorm.DB, artifact *models.RootfsArtifact, instanceType string) error {
+	if artifact == nil {
+		return nil
+	}
+	if tx == nil {
+		return errors.New("db transaction is nil")
+	}
 	volName := cubestorSharedImageVolumeName(artifact.ArtifactID)
 	if volName == "" {
 		return nil
@@ -828,14 +844,14 @@ func markArtifactCubestorSharedImage(ctx context.Context, artifact *models.Rootf
 		if err != nil {
 			return fmt.Errorf("marshal generated_request_json for artifact %s: %w", artifact.ArtifactID, err)
 		}
-		if err := updateRootfsArtifact(ctx, artifact.ArtifactID, map[string]any{
-			"generated_request_json": string(raw),
-		}); err != nil {
+		if err := tx.WithContext(ctx).Table(constants.RootfsArtifactTableName).
+			Where("artifact_id = ?", artifact.ArtifactID).
+			Update("generated_request_json", string(raw)).Error; err != nil {
 			return fmt.Errorf("mark cubestor shared image on artifact %s: %w", artifact.ArtifactID, err)
 		}
 		artifact.GeneratedRequestJSON = string(raw)
 	}
-	if err := upsertCubestorSharedImagePlacement(ctx, artifact.ArtifactID, instType); err != nil {
+	if err := upsertArtifactNodePlacementTx(tx.WithContext(ctx), artifact.ArtifactID, cubestorSharedPlacementNodeID, "", instType); err != nil {
 		return fmt.Errorf("record cubestor shared placement for artifact %s: %w", artifact.ArtifactID, err)
 	}
 	return nil
@@ -1128,11 +1144,26 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		}
 		cubeletReq.Annotations[constants.CubeAnnotationRuntimeCAEnv] = raw
 	}
+	trackBuild := opts.TrackBuild && opts.JobID != ""
+	if trackBuild {
+		// Redo has already cleaned the old snapshot, but local storage can
+		// still have a READY row. Publish the new owner before the RPC.
+		rpcCtx = buildContext(rpcCtx, opts.JobID)
+		if err := UpsertReplica(rpcCtx, templateID, req.InstanceType, replica); err != nil {
+			log.G(ctx).Warnf("cannot publish snapshot progress for job %s: %v", opts.JobID, err)
+		}
+	}
+	rpcCtx = cubelet.WithBuildJobID(rpcCtx, opts.JobID)
 	rsp, err := cubelet.AppSnapshot(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &cubeboxv1.AppSnapshotRequest{
 		CreateRequest: cubeletReq,
 		SnapshotDir:   req.SnapshotDir,
 		Backend:       storageBackendFromCreate(nodeReq),
 	})
+	if trackBuild && (err != nil || rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success)) {
+		// The diagnostic read has its own short budget after a snapshot timeout.
+		tail := readNodeTail(context.WithoutCancel(ctx), opts.JobID, replica.NodeID, replica.NodeIP)
+		replica.buildTail = &tail
+	}
 	if err != nil {
 		rpcSpan.End(err)
 		replica.Phase = ReplicaPhaseFailed

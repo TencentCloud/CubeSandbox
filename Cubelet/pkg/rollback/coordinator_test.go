@@ -93,7 +93,7 @@ func TestPrepareIsMemoryOnlyAndBeginAllocationPersists(t *testing.T) {
 	task := mustPrepare(t, c, "sandbox")
 
 	store := NewBoltStore(db)
-	loaded, err := store.LoadAll()
+	loaded, _, err := store.LoadAll()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestPrepareIsMemoryOnlyAndBeginAllocationPersists(t *testing.T) {
 	if err := task.BeginAllocation(); err != nil {
 		t.Fatal(err)
 	}
-	loaded, err = store.LoadAll()
+	loaded, _, err = store.LoadAll()
 	if err != nil || len(loaded) != 1 || loaded[0].ID != "sandbox" {
 		t.Fatalf("BeginAllocation did not persist: %+v, %v", loaded, err)
 	}
@@ -315,15 +315,35 @@ func TestExecutorPanicKeepsTaskAndAllowsRetry(t *testing.T) {
 	}
 }
 
+type countingStore struct {
+	Store
+	saves, removes int
+}
+
+func (s *countingStore) Save(r Record) error {
+	s.saves++
+	return s.Store.Save(r)
+}
+
+func (s *countingStore) Remove(id string) error {
+	s.removes++
+	return s.Store.Remove(id)
+}
+
 func TestCompleteRemovesIntentAndRetiresTask(t *testing.T) {
 	dir := t.TempDir()
 	c := mustCoordinator(t, dir, Options{})
+	store := &countingStore{Store: c.store}
+	c.store = store
 	task := mustPrepare(t, c, "resumed")
 	if err := task.BeginAllocation(); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Complete(task); err != nil {
 		t.Fatal(err)
+	}
+	if store.saves != 1 || store.removes != 1 {
+		t.Fatalf("successful resume: saves=%d removes=%d", store.saves, store.removes)
 	}
 	if c.Pending(task.ID()) {
 		t.Fatal("completion left the gate closed")
@@ -363,6 +383,10 @@ func TestCompletionFailureKeepsUncommittedIntent(t *testing.T) {
 	}
 	if !c.Pending("sandbox") {
 		t.Fatal("failed completion discarded the intent")
+	}
+	recovered := mustCoordinator(t, dir, Options{}).Task("sandbox")
+	if recovered == nil || recovered.Snapshot().Cleaned {
+		t.Fatal("an uncommitted resume still requires rollback on restart")
 	}
 	c.store = base
 	if err := c.Complete(task); err != nil {
@@ -719,9 +743,9 @@ func (s *faultStore) Remove(id string) error {
 	return s.Store.Remove(id)
 }
 
-func (s *faultStore) LoadAll() ([]Record, error) {
+func (s *faultStore) LoadAll() ([]Record, map[string]struct{}, error) {
 	if s.loadErr != nil {
-		return nil, s.loadErr
+		return nil, nil, s.loadErr
 	}
 	return s.Store.LoadAll()
 }
@@ -760,7 +784,7 @@ func TestBoltStoreRoundTripAndInvalidRecord(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	loaded, err := store.LoadAll()
+	loaded, _, err := store.LoadAll()
 	if err != nil || len(loaded) != 1 || loaded[0].ID != "sandbox" || string(loaded[0].Recovery) != `{"k":"v"}` {
 		t.Fatalf("loaded=%+v err=%v", loaded, err)
 	}
@@ -775,14 +799,57 @@ func TestBoltStoreRoundTripAndInvalidRecord(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = reopened.Close() })
 	store = NewBoltStore(reopened)
-	loaded, err = store.LoadAll()
+	loaded, _, err = store.LoadAll()
 	if err != nil || len(loaded) != 1 || loaded[0].ID != "sandbox" || string(loaded[0].Recovery) != `{"k":"v"}` {
 		t.Fatalf("loaded after reopen=%+v err=%v", loaded, err)
 	}
-	for key := range invalid {
+	var pending int
+	opts := Options{
+		Execute:   func(context.Context, *Task) error { return errors.New("invalid intents must not run") },
+		OnPending: func(n int) { pending = n },
+	}
+	c, err := New(store, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending != 1 || c.QuarantinedCount() != len(invalid) {
+		t.Fatalf("pending=%d quarantined=%d", pending, c.QuarantinedCount())
+	}
+	// The mismatched embedded ID must never gate a healthy sandbox.
+	healthy := mustPrepare(t, c, "other")
+	if err := healthy.BeginAllocation(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Complete(healthy); err != nil {
+		t.Fatal(err)
+	}
+	for key, raw := range invalid {
+		if !c.Pending(key) || !c.Cleaning(key) || c.Task(key) != nil {
+			t.Fatalf("%q must be gated without scheduling cleanup", key)
+		}
+		if _, err := c.Prepare(key, "default", "retry", nil); err == nil {
+			t.Fatalf("admitted quarantined ID %q", key)
+		}
+		if err := c.Join(t.Context(), key); err == nil {
+			t.Fatalf("DELETE bypassed quarantine for %q", key)
+		}
+		if got, err := reopened.Get(IntentBucket, key); err != nil || !reflect.DeepEqual(got, raw) {
+			t.Fatalf("quarantined record %q changed: %s, %v", key, got, err)
+		}
 		if err := reopened.Delete(IntentBucket, key); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// An operator repair takes effect on the next startup.
+	if c.QuarantinedCount() != len(invalid) {
+		t.Fatal("the running coordinator unexpectedly dropped quarantine")
+	}
+	reloaded, err := New(store, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.QuarantinedCount() != 0 || pending != 1 {
+		t.Fatalf("after repair: pending=%d quarantined=%d", pending, reloaded.QuarantinedCount())
 	}
 	badRecords := []Record{
 		{},
@@ -801,56 +868,116 @@ func TestBoltStoreRoundTripAndInvalidRecord(t *testing.T) {
 	if err := store.Remove("sandbox"); err != nil {
 		t.Fatal(err)
 	}
-	loaded, err = store.LoadAll()
+	loaded, _, err = store.LoadAll()
 	if err != nil || len(loaded) != 0 {
 		t.Fatalf("remove left records: %+v, %v", loaded, err)
 	}
 }
 
-type removeOnceStore struct {
-	Store
-	fail atomic.Bool
-}
-
-func (s *removeOnceStore) Remove(id string) error {
-	if s.fail.CompareAndSwap(true, false) {
-		return errors.New("injected remove failure")
-	}
-	return s.Store.Remove(id)
-}
-
 func TestCleanupSuccessRetryOnlyRemovesIntent(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "retry", true: "reopen"}[restart], func(t *testing.T) {
+			dir := t.TempDir()
+			var executes atomic.Int32
+			opts := Options{Execute: func(context.Context, *Task) error {
+				executes.Add(1)
+				return nil
+			}}
+			open := func() (*Coordinator, *utils.CubeStore) {
+				t.Helper()
+				db, err := utils.NewCubeStoreExt(dir, "meta.db", 10, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = db.Close() })
+				c, err := New(NewBoltStore(db), opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return c, db
+			}
+			c, db := open()
+			task := mustPrepare(t, c, "sandbox")
+			if err := task.BeginAllocation(); err != nil {
+				t.Fatal(err)
+			}
+			// Hold the removal failure until the first Join has returned,
+			// even if the background worker finishes before Join starts.
+			base := c.store
+			c.store = &faultStore{Store: base, removeErr: errors.New("remove failed")}
+			if err := c.Activate(task.ID()); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Join(t.Context(), task.ID()); err == nil || !c.Pending(task.ID()) || executes.Load() != 1 {
+				t.Fatalf("expected pending removal after one cleanup: calls=%d err=%v", executes.Load(), err)
+			}
+			if restart {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				c, _ = open()
+			} else {
+				c.store = base
+			}
+			if !c.Cleaning(task.ID()) {
+				t.Fatal("intent lost before removal")
+			}
+			c.store = &faultStore{Store: c.store, saveErr: errors.New("retry must only remove")}
+			if err := c.Join(t.Context(), task.ID()); err != nil {
+				t.Fatal(err)
+			}
+			if executes.Load() != 1 || c.Pending(task.ID()) {
+				t.Fatalf("calls=%d pending=%v", executes.Load(), c.Pending(task.ID()))
+			}
+		})
+	}
+}
+
+func TestFailedCleanupMarkerDoesNotBlockRemoval(t *testing.T) {
 	dir := t.TempDir()
-	var executes atomic.Int32
-	c := mustCoordinator(t, dir, Options{Execute: func(context.Context, *Task) error {
-		executes.Add(1)
-		return nil
-	}})
-	base := c.store
-	store := &removeOnceStore{Store: base}
-	store.fail.Store(true)
-	c.store = store
+	c := mustCoordinator(t, dir, Options{})
 	task := mustPrepare(t, c, "sandbox")
 	if err := task.BeginAllocation(); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Activate(task.ID()); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Join(t.Context(), task.ID()); err == nil {
-		t.Fatal("expected injected remove failure")
-	}
-	if executes.Load() != 1 || !c.Pending(task.ID()) {
-		t.Fatalf("executes=%d pending=%v", executes.Load(), c.Pending(task.ID()))
-	}
+	c = mustCoordinator(t, dir, Options{OnFailure: func(Record, error) {
+		t.Error("successful removal must not consume the failure budget")
+	}})
+	c.store = &faultStore{Store: c.store, saveErr: errors.New("marker failed")}
 	if err := c.Join(t.Context(), task.ID()); err != nil {
 		t.Fatal(err)
 	}
-	if executes.Load() != 1 {
-		t.Fatalf("cleanup re-executed after intent removal failed: executes=%d", executes.Load())
+	if c.Pending(task.ID()) || mustCoordinator(t, dir, Options{}).Pending(task.ID()) {
+		t.Fatal("successful removal left a pending intent")
 	}
-	if c.Pending(task.ID()) {
-		t.Fatal("task remained pending after successful intent removal")
+}
+
+func TestFailedCleanupMarkerRetriesWithoutDestroy(t *testing.T) {
+	dir := t.TempDir()
+	var calls atomic.Int32
+	c := mustCoordinator(t, dir, Options{})
+	task := mustPrepare(t, c, "sandbox")
+	if err := task.BeginAllocation(); err != nil {
+		t.Fatal(err)
+	}
+	c = mustCoordinator(t, dir, Options{Execute: func(context.Context, *Task) error {
+		calls.Add(1)
+		return nil
+	}})
+	base := c.store
+	markerErr, removeErr := errors.New("marker failed"), errors.New("remove failed")
+	c.store = &faultStore{Store: base, saveErr: markerErr, removeErr: removeErr}
+	err := c.Join(t.Context(), task.ID())
+	if !errors.Is(err, markerErr) || !errors.Is(err, removeErr) || !c.Pending(task.ID()) {
+		t.Fatalf("expected both errors and a pending task, got %v", err)
+	}
+	c.store = &faultStore{Store: base, removeErr: errors.New("remove failed")}
+	if err := c.Join(t.Context(), task.ID()); err == nil || calls.Load() != 1 {
+		t.Fatalf("marker retry: calls=%d err=%v", calls.Load(), err)
+	}
+	recovered := mustCoordinator(t, dir, Options{}).Task(task.ID())
+	if recovered == nil || !recovered.Snapshot().Cleaned {
+		t.Fatal("marker was not persisted on retry")
 	}
 }
 

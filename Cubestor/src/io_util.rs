@@ -216,11 +216,13 @@ pub fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[inline]
 pub fn read_unpoison<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    let _lock = crate::perf::enter_stage(crate::perf::Stage::Lock);
     rw.read().unwrap_or_else(|e| e.into_inner())
 }
 
 #[inline]
 pub fn write_unpoison<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    let _lock = crate::perf::enter_stage(crate::perf::Stage::Lock);
     rw.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -291,6 +293,7 @@ pub fn pread_block(
     buf: &mut [u8],
 ) -> io::Result<()> {
     debug_assert!(blk >= 1);
+    let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
     let off = data_begin + (blk as u64 - 1) * (block_size as u64);
     pread_full(fd, buf, off)
 }
@@ -306,6 +309,7 @@ pub fn pread_blocks(
 ) -> io::Result<()> {
     debug_assert!(start_blk >= 1);
     debug_assert_eq!(buf.len(), (block_count as usize) * (block_size as usize));
+    let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
     let off = data_begin + (start_blk as u64 - 1) * (block_size as u64);
     pread_full(fd, buf, off)
 }
@@ -319,6 +323,7 @@ pub fn pwrite_block(
     buf: &[u8],
 ) -> io::Result<()> {
     debug_assert!(blk >= 1);
+    let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
     let off = data_begin + (blk as u64 - 1) * (block_size as u64);
     pwrite_full(fd, buf, off)
 }
@@ -334,6 +339,7 @@ pub fn pwrite_blocks(
 ) -> io::Result<()> {
     debug_assert!(start_blk >= 1);
     debug_assert_eq!(buf.len(), (block_count as usize) * (block_size as usize));
+    let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
     let off = data_begin + (start_blk as u64 - 1) * (block_size as u64);
     pwrite_full(fd, buf, off)
 }

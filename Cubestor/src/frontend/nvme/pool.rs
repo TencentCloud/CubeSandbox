@@ -92,12 +92,13 @@ struct Conn {
     runtime: Mutex<Runtime>,
     closing: AtomicBool,
     refs: AtomicUsize,
-    deferred: Mutex<Option<IoJob>>,
+    deferred: Mutex<Option<(IoJob, Option<crate::perf::DeferredPerf>)>>,
 }
 
 struct Runtime {
     sqhd: u16,
     pendings: Vec<Option<Pending>>,
+    pending_perf: Vec<Option<crate::perf::DeferredPerf>>,
 }
 
 impl WorkerPool {
@@ -208,7 +209,7 @@ impl WorkerPool {
             handles.push(
                 thread::Builder::new()
                     .name(format!("cubestord-nvme-{i}"))
-                    .spawn(move || worker(shared))?,
+                    .spawn(move || worker(i, shared))?,
             );
         }
         Ok(Self {
@@ -282,6 +283,7 @@ impl PoolShared {
                 runtime: Mutex::new(Runtime {
                     sqhd: queue.sqhd,
                     pendings: (0..queue.depth as usize).map(|_| None).collect(),
+                    pending_perf: (0..queue.depth as usize).map(|_| None).collect(),
                 }),
                 queue,
                 closing: AtomicBool::new(false),
@@ -339,7 +341,8 @@ impl Drop for PoolShared {
     }
 }
 
-fn worker(shared: Arc<PoolShared>) {
+fn worker(worker_id: usize, shared: Arc<PoolShared>) {
+    let _perf_worker = crate::perf::register_worker(format!("nvme-w{worker_id}"));
     let mut event = libc::epoll_event { events: 0, u64: 0 };
     loop {
         // SAFETY: `shared.epfd` is open for the pool lifetime and `&mut event` is valid for 1 event.
@@ -475,12 +478,22 @@ enum IoFlow {
     Stale,
 }
 
+fn job_op_kind(job: &IoJob) -> crate::perf::OpKind {
+    match job {
+        IoJob::Read { .. } => crate::perf::OpKind::Read,
+        IoJob::Write(_) => crate::perf::OpKind::Write,
+        IoJob::Flush { .. } => crate::perf::OpKind::Flush,
+        IoJob::Zero { .. } => crate::perf::OpKind::Other,
+    }
+}
+
 fn resume(conn: &Conn) -> IoFlow {
-    let Some(job) = lock(&conn.deferred).take() else {
+    let Some((job, deferred_perf)) = lock(&conn.deferred).take() else {
         return IoFlow::Stale;
     };
+    let mut perf_req = crate::perf::resume_request(job_op_kind(&job), deferred_perf);
     let step = exec::run_job(&conn.queue.controller, job);
-    deliver(conn, step)
+    deliver(conn, step, &mut perf_req, None)
 }
 
 fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
@@ -490,20 +503,38 @@ fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
         return IoFlow::Dead;
     }
     let fd = conn.fd.as_raw_fd();
-    let pdu = match wire::read_pdu(fd) {
-        Ok(pdu) => pdu,
-        Err(_) => return IoFlow::Dead,
+    let mut perf_req = if conn.queue.qid != 0 {
+        crate::perf::begin_request(crate::perf::OpKind::Other)
+    } else {
+        crate::perf::RequestGuard::inactive()
+    };
+    let pdu = {
+        let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+        match wire::read_pdu(fd) {
+            Ok(pdu) => pdu,
+            Err(_) => {
+                perf_req.cancel();
+                return IoFlow::Dead;
+            }
+        }
     };
     if shared.stop.load(Ordering::Acquire)
         || conn.closing.load(Ordering::Acquire)
         || (conn.queue.qid != 0 && !conn.queue.controller.alive.load(Ordering::Acquire))
     {
+        perf_req.cancel();
         return IoFlow::Dead;
     }
     let mut runtime = lock(&conn.runtime);
+    let mut h2c_slot: Option<usize> = None;
     let step = match pdu {
         Pdu::Capsule { sqe, data } => {
             conn.queue.controller.note_activity();
+            if sqe[0] == 0x7f || conn.queue.qid == 0 {
+                perf_req.cancel();
+            } else {
+                perf_req.set_op(crate::perf::op_from_nvme(sqe[0]));
+            }
             exec::on_capsule(
                 &conn.target,
                 &conn.queue.controller,
@@ -521,6 +552,14 @@ fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
             ..
         } => {
             conn.queue.controller.note_activity();
+            perf_req.set_op(crate::perf::OpKind::Write);
+            let slot = ttag as usize;
+            if let Some(prior) = runtime.pending_perf.get_mut(slot).and_then(Option::take) {
+                perf_req.merge_deferred(prior);
+            }
+            if !last {
+                h2c_slot = Some(slot);
+            }
             exec::on_h2c(
                 &conn.queue.controller,
                 ttag,
@@ -530,24 +569,48 @@ fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
                 &mut runtime.pendings,
             )
         }
-        Pdu::Term => return IoFlow::Dead,
-        _ => return IoFlow::Dead,
+        Pdu::Term => {
+            perf_req.cancel();
+            return IoFlow::Dead;
+        }
+        _ => {
+            perf_req.cancel();
+            return IoFlow::Dead;
+        }
     };
     drop(runtime);
     match step {
-        Ok(step) => deliver(conn, step),
+        Ok(step) => deliver(conn, step, &mut perf_req, h2c_slot),
         Err(exec::ExecError::Fatal(msg)) => {
+            perf_req.cancel();
             observe::warn(format_args!("nvme queue {} closed: {msg}", conn.queue.qid));
             IoFlow::Dead
         }
     }
 }
 
-fn deliver(conn: &Conn, step: Step) -> IoFlow {
+fn deliver(
+    conn: &Conn,
+    step: Step,
+    perf_req: &mut crate::perf::RequestGuard,
+    h2c_slot: Option<usize>,
+) -> IoFlow {
     match step {
-        Step::Idle => IoFlow::Continue,
+        Step::Idle => {
+            if let Some(slot) = h2c_slot {
+                let saved = perf_req.suspend_for_data();
+                let mut runtime = lock(&conn.runtime);
+                if let Some(entry) = runtime.pending_perf.get_mut(slot) {
+                    *entry = saved;
+                }
+            } else {
+                perf_req.cancel();
+            }
+            IoFlow::Continue
+        }
         Step::Wait { wait, job } => {
-            *lock(&conn.deferred) = Some(job);
+            let saved = perf_req.suspend_for_throttle();
+            *lock(&conn.deferred) = Some((job, saved));
             IoFlow::Parked(wait)
         }
         Step::R2t {
@@ -555,10 +618,26 @@ fn deliver(conn: &Conn, step: Step) -> IoFlow {
             ttag,
             offset,
             length,
-        } => match wire::send_r2t(conn.fd.as_raw_fd(), cid, ttag, offset, length) {
-            Ok(()) => IoFlow::Continue,
-            Err(_) => IoFlow::Dead,
-        },
+        } => {
+            let res = {
+                let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+                wire::send_r2t(conn.fd.as_raw_fd(), cid, ttag, offset, length)
+            };
+            match res {
+                Ok(()) => {
+                    let saved = perf_req.suspend_for_data();
+                    let mut runtime = lock(&conn.runtime);
+                    if let Some(entry) = runtime.pending_perf.get_mut(ttag as usize) {
+                        *entry = saved;
+                    }
+                    IoFlow::Continue
+                }
+                Err(_) => {
+                    perf_req.cancel();
+                    IoFlow::Dead
+                }
+            }
+        }
         Step::Response {
             cid,
             dw0,
@@ -567,6 +646,7 @@ fn deliver(conn: &Conn, step: Step) -> IoFlow {
             data,
         } => {
             let sent = {
+                let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
                 let mut runtime = lock(&conn.runtime);
                 wire::send_completion(
                     conn.fd.as_raw_fd(),
@@ -584,7 +664,10 @@ fn deliver(conn: &Conn, step: Step) -> IoFlow {
             exec::recycle_response_buf(data);
             match sent {
                 Ok(()) => IoFlow::Continue,
-                Err(_) => IoFlow::Dead,
+                Err(_) => {
+                    perf_req.cancel();
+                    IoFlow::Dead
+                }
             }
         }
     }

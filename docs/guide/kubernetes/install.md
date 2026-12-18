@@ -181,7 +181,7 @@ Helm validates values on upgrade, but CubeOps only initializes a missing policy.
 
 **Tracing (optional)**
 
-To export sandbox-lifecycle spans to an external OTLP/gRPC receiver, add `OTEL_EXPORTER_OTLP_ENDPOINT` to the per-component `env` arrays — see [8.4 Tracing configuration](#_8-4-tracing-configuration).
+To export sandbox-lifecycle spans, set `observability.traces.enabled=true` with the observability stack — see [8.4 Tracing configuration](#_8-4-tracing-configuration).
 
 **Cross-node storage**
 
@@ -338,71 +338,27 @@ Both network modes use `pause-resume` for rolling upgrades. A fixed Pod IP is no
 
 ### 8.4 Tracing configuration
 
-Tracing is off by default, and the chart never installs a receiver. To export
-sandbox-lifecycle spans, configure it **before install** by adding
-`OTEL_EXPORTER_OTLP_ENDPOINT` to the existing per-component `env` arrays in
-`runtime-values.yaml`.
-
-The receiver is an externally supplied OTLP/**gRPC** receiver — an OpenTelemetry
-Collector or a Tempo OTLP/gRPC receiver. The value is
-`http://<receiver-host>:<OTLP-gRPC-port>` for plaintext, where `receiver-host`
-and `OTLP-gRPC-port` are the receiver's actual IP or DNS name and gRPC listener
-port. Use the receiver's OTLP/gRPC address, not a Grafana/Tempo query URL. For
-example:
+Tracing is off by default. Enable it in `runtime-values.yaml` alongside the observability stack and apply with `helm upgrade --install`:
 
 ```yaml
-controlPlane:
-  api:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-  master:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-  templateCenter:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-cubeNode:
-  env:
-    - name: OTEL_EXPORTER_OTLP_ENDPOINT
-      value: http://10.0.0.5:4317
+observability:
+  enabled: true
+  traces:
+    enabled: true
+    # Optional: sample 10% of new root requests (empty = full sampling)
+    # sampleRatio: "0.1"
+    # Optional: also pull cube-agent spans from newly started sandboxes
+    # guest:
+    #   enabled: true
+    # Optional: forward to an external OTLP/gRPC receiver instead of bundled Tempo
+    # otlpEndpoint: "http://10.0.0.10:4317"
 ```
 
-These are ordinary Helm values, so the overlay is merged by the same
-`helm upgrade --install` command as section 5 and works for both a fresh install
-and an upgrade. A component's `env` array **replaces** the chart default, so keep
-any entries the chart already sets for that component rather than replacing the
-whole list.
+- **Out of the box**: deploys an in-cluster Tempo and provisions the `cubesandbox-traces` dashboard in Grafana (skipped when an external `otlpEndpoint` is set).
+- **Rollout impact**: toggling tracing rolls CubeAPI, CubeMaster, CubeTemplateCenter, CubeProxy, and `cube-node` Pods once. Running sandboxes are unaffected; new sandboxes pick up the change. Any component that already sets `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or `cubeProxy.tracing.endpoint` keeps exporting directly.
+- **Turn off**: set `observability.traces.enabled: false` and re-run `helm upgrade --install`.
 
-To disable tracing again, set the endpoint to an explicit empty string
-(`value: ""`) for each component and re-apply with the same
-`helm upgrade --install` command — an empty value turns the exporter off.
-
-`cubeNode.env` reaches Cubelet **and** the CubeShim it launches. Helm applies the
-updated env to the compute Pods — no extra manual rollout is needed — so the
-CubeMaster/Cubelet request spans for existing sandboxes work once the Pods pick
-up the change.
-
-The CubeShim is a separate process started by Cubelet's embedded
-containerd shim manager: an already-running shim keeps its previous setting, and
-only a newly created shim inherits the updated env, so CubeShim spans alone
-depend on a new shim process being created.
-
-Each service exports under its own name
-(`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do
-**not** set a shared `OTEL_SERVICE_NAME`. CubeOps does not emit spans.
-
-To inspect a trace, look it up in your backend by trace ID or with
-TraceQL, e.g.
-
-```traceql
-{ resource.service.name = "cubelet" && name = "cubelet.sandbox.pause" }
-```
-
-For the traced workflows, the span attributes to search on, and how to read stage
-durations, see [Distributed Tracing](../tracing.md).
+For traced workflows, sampling, external backend auth, direct export, and Grafana/TraceQL queries, see [Distributed Tracing](../tracing.md).
 
 ### 8.5 Cross-node storage configuration
 
@@ -422,8 +378,6 @@ cubeCubestor:
 
 - **External metadata / object store, verification, and production notes**: see [Cubestor Service](../cross-node-snapshot/cubestor.md#kubernetes-deployment) or [JuiceFS Service](../cross-node-snapshot/juicefs.md#kubernetes-helm-deployment) (see [Migration Overview](../cross-node-snapshot/requirements.md) for backend selection).
 - **Enabling or disabling on an existing release**: requires draining compute nodes and setting `lifecycleChangeAck: true` — see [Upgrade · Changing independent storage enablement or configuration](./upgrade.md#changing-independent-storage-enablement-or-configuration).
-
-
 ---
 
 ## FAQ quick reference

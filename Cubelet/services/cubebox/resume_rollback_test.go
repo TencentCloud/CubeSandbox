@@ -41,21 +41,21 @@ type rollbackTestStore struct {
 	loadErr   error
 }
 
-func (s *rollbackTestStore) LoadAll() ([]rollback.Record, error) {
+func (s *rollbackTestStore) LoadAll() ([]rollback.Record, map[string]struct{}, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.loadErr != nil {
-		return nil, s.loadErr
+		return nil, nil, s.loadErr
 	}
 	out := make([]rollback.Record, 0, len(s.data))
 	for _, raw := range s.data {
 		var r rollback.Record
 		if err := json.Unmarshal(raw, &r); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, r)
 	}
-	return out, nil
+	return out, nil, nil
 }
 
 func (s *rollbackTestStore) Save(r rollback.Record) error {
@@ -100,7 +100,7 @@ func testRollbackCoordinator(t *testing.T, s *service, dir string) *rollback.Coo
 	return c
 }
 
-func requireRollbackPendingList(t *testing.T, err error) {
+func requireRollbackPendingList(t *testing.T, err error) string {
 	t.Helper()
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	// Rebuild from the wire representation: the business code must survive RPC.
@@ -109,6 +109,31 @@ func requireRollbackPendingList(t *testing.T, err error) {
 	r, ok := st.Details()[0].(*errorcode.Ret)
 	require.True(t, ok)
 	require.Equal(t, errorcode.ErrorCode_ResumeRollbackPending, r.GetRetCode())
+	return r.GetRetMsg()
+}
+
+func TestQuarantinedResumeBlocksListAndDeleteWithoutRow(t *testing.T) {
+	s, manager, flow := newDestroyLifecycleServiceForTest(nil)
+	manager.getErr = utils.ErrorKeyNotFound
+	db, err := utils.NewCubeStore(filepath.Join(t.TempDir(), "meta.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	id := "sandbox-corrupt"
+	require.NoError(t, db.Set(rollback.IntentBucket, id, []byte("{")))
+	s.rollbacks, err = rollback.New(rollback.NewBoltStore(db), rollback.Options{Execute: s.executeResumeRollback})
+	require.NoError(t, err)
+
+	_, err = s.List(t.Context(), &cubeboxpb.ListCubeSandboxRequest{Id: &id})
+	message := requireRollbackPendingList(t, err)
+	require.Contains(t, message, "restart Cubelet after repair")
+	require.Equal(t, message, status.Convert(err).Message())
+	rsp, err := s.Destroy(t.Context(), &cubeboxpb.DestroyCubeSandboxRequest{SandboxID: id, RequestID: "delete"})
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_ResumeRollbackPending, rsp.GetRet().GetRetCode())
+	require.Contains(t, message, "operator recovery required")
+	require.Equal(t, message, rsp.GetRet().GetRetMsg())
+	require.Zero(t, flow.destroyCalls)
+	require.Zero(t, flow.cleanupCalls)
 }
 
 func TestListReportsCleanupEvenWithoutSandboxRow(t *testing.T) {
@@ -582,6 +607,28 @@ func TestPrepareRollbackDestroyIntentRetryBudget(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSynchronousRollbackRemovalFailureSurvivesRestart(t *testing.T) {
+	s, _, flow := newDestroyLifecycleServiceForTest(nil)
+	dir := t.TempDir()
+	c := testRollbackCoordinator(t, s, dir)
+	task, err := c.Prepare("sandbox", namespaces.Default, "request", nil)
+	require.NoError(t, err)
+	require.NoError(t, task.BeginAllocation())
+	store := rollbackStoreForDir(dir)
+	store.removeErr = errors.New("remove failed")
+	create := &workflow.CreateContext{RollbackTask: task, RollbackCompleted: true}
+	original := errors.New("resume failed")
+	require.Same(t, original, s.finishResumeCreate(t.Context(), create, original))
+	require.True(t, c.Pending(task.ID()))
+
+	store.removeErr = nil
+	recovered := testRollbackCoordinator(t, s, dir)
+	require.True(t, recovered.Cleaning(task.ID()))
+	require.NoError(t, recovered.Join(t.Context(), task.ID()))
+	require.Zero(t, flow.destroyCalls)
+	require.False(t, recovered.Pending(task.ID()))
 }
 
 func TestFinishResumeCreatePreservesOriginalErrorOnCommitFailure(t *testing.T) {

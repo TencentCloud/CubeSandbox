@@ -7,12 +7,14 @@ package templatecenter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"gorm.io/gorm"
 )
 
 func testNode(id, ip string) *node.Node { return &node.Node{InsID: id, IP: ip} }
@@ -201,5 +203,45 @@ func TestBackfillTemplateReplicasJFSSkipsFullyPlaced(t *testing.T) {
 	}
 	if len(recorder.calls) != 0 {
 		t.Fatalf("distribute calls = %d, want 0 (coverage is complete)", len(recorder.calls))
+	}
+}
+
+func TestBackfillTemplateReplicasConvertedCubestorWithoutJobSkips(t *testing.T) {
+	recorder := stubBackfillSeams(t, nil, nil, nil, nil)
+	backfillLatestJob = func(context.Context, string) (*models.TemplateImageJob, error) {
+		return nil, gorm.ErrRecordNotFound
+	}
+
+	def := backfillDefinition{
+		TemplateID:       "tpl-conv",
+		InstanceType:     "cubebox",
+		StorageBackend:   "cubestor",
+		RootfsArtifactID: "rfs-conv",
+	}
+	if err := backfillTemplateReplicas(context.Background(), def); err != nil {
+		t.Fatalf("backfillTemplateReplicas: %v", err)
+	}
+	if len(recorder.calls) != 0 {
+		t.Fatalf("distribute calls = %d, want 0", len(recorder.calls))
+	}
+}
+
+func TestBackfillTemplateReplicasNonSharedWithoutJobFails(t *testing.T) {
+	recorder := stubBackfillSeams(t, nil, nil, nil, nil)
+	backfillLatestJob = func(context.Context, string) (*models.TemplateImageJob, error) {
+		return nil, gorm.ErrRecordNotFound
+	}
+	def := backfillDefinition{
+		TemplateID:       "tpl-xfs",
+		InstanceType:     "cubebox",
+		StorageBackend:   "xfs",
+		RootfsArtifactID: "rfs-xfs",
+	}
+	err := backfillTemplateReplicas(context.Background(), def)
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("err = %v, want wrapping gorm.ErrRecordNotFound", err)
+	}
+	if len(recorder.calls) != 0 {
+		t.Fatalf("distribute calls = %d, want 0", len(recorder.calls))
 	}
 }

@@ -517,6 +517,26 @@ impl CubeMasterClient {
         parse_response(resp).await
     }
 
+    pub async fn get_template_build_logs(
+        &self,
+        template_id: &str,
+        build_id: &str,
+        params: &[(&str, String)],
+    ) -> Result<serde_json::Value, CubeMasterError> {
+        validate_path_segment("template_id", template_id)?;
+        validate_path_segment("build_id", build_id)?;
+        let url = format!("{}/cube/template/build/{}/logs", self.base_url, build_id);
+        let resp = self
+            .inner
+            .get(url)
+            .query(&[("template_id", template_id)])
+            .query(params)
+            .send()
+            .await
+            .map_err(CubeMasterError::Http)?;
+        parse_response(resp).await
+    }
+
     /// GET /cube/template/compat — template compatibility matrix.
     pub async fn get_template_compat(&self) -> Result<TemplateCompatResponse, CubeMasterError> {
         let url = format!("{}/cube/template/compat", self.base_url);
@@ -2764,6 +2784,8 @@ pub struct TemplateBuildStatusResponse {
     pub progress: i32,
     #[serde(default)]
     pub message: String,
+    #[serde(default)]
+    pub diagnostics: Option<serde_json::Value>,
 }
 
 #[cfg(test)]

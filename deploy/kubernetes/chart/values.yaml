@@ -127,6 +127,12 @@ images:
     tag: ce-v1.4.2
     pullPolicy: IfNotPresent
 
+  # JuiceFS volume controller (derived from images.juicefs + gRPC bridge).
+  volumeJuicefsController:
+    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-volume-juicefs-controller
+    tag: v0.9.0
+    pullPolicy: IfNotPresent
+
   webui:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-webui
     tag: v0.9.0
@@ -241,6 +247,11 @@ externalControlPlane:
 controlPlane:
   enabled: true
   namespaceScoped: true
+  # Emit control-plane business logs to stdout/stderr for `kubectl logs` and
+  # CRI log collection; set to false to restore local file logging.
+  logs:
+    console:
+      enabled: true
   # Native Deployment rolling strategy for stateless control-plane workloads
   # (api, webui, proxy, cubemastercli, cube-ops). Do not
   # apply maxSurge > 0 to cube-master when it mounts a ReadWriteOnce PVC.
@@ -1127,7 +1138,9 @@ cubeProxy:
     listen: "0.0.0.0:18082"
   # Sandbox data-plane tracing via OTLP/HTTP JSON (opt-in).
   tracing:
-    # Set a plain HTTP OTLP/JSON URL to enable. Leave empty to disable.
+    # Explicit plain HTTP OTLP/JSON URL overrides observability.traces.enabled.
+    # When empty, follows observability.enabled + observability.traces.enabled
+    # (auto-wired to component-otelcol :4318/v1/traces); otherwise disabled.
     # Example: http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces.
     endpoint: ""
     serviceName: cube-proxy
@@ -1502,6 +1515,9 @@ bootstrap:
       # image: rpm/deb is baked into cube-pvm-host-bootstrap image under /artifacts.
       # production delivery should use image and normal registry pulls.
       source: image
+      # Install kernel-devel/kernel-headers. Off by default; enable only for
+      # out-of-tree host modules. When false, the dev fields below are ignored.
+      installDevPackages: false
       # rpmPath / rpmUrl point at the kernel-core RPM. Companion fields point
       # at the matching meta, modules, devel, and headers RPMs. In download
       # mode an empty companion URL is derived from rpmUrl, which must name a
@@ -1629,6 +1645,36 @@ volumeCos:
   bucket: ""
   region: ap-guangzhou
 
+# JuiceFS volume plugin. Controller hooks (Create/Destroy) run in a dedicated
+# unprivileged Deployment reached over gRPC; node hooks (Attach/Detach) keep
+# using the binary plugin in the cubelet image.
+# Non-secret settings are rendered into a ConfigMap; the metadata password is
+# read from an existing Secret so it never appears in Helm values.
+volumeJuicefs:
+  enabled: false
+  # Metadata engine URL of a file system created with `juicefs format`, e.g.
+  # redis://metadata.example.com:6379/0. Do not embed the password in the URL.
+  metaURL: ""
+  # Existing Secret containing the metadata password under key "meta-password".
+  # Required when enabled. Example:
+  #   kubectl -n cube-system create secret generic cube-volume-juicefs-meta \
+  #     --from-literal=meta-password='<password>'
+  metaPasswordSecretName: ""
+  # Local read cache size in MiB for node mounts.
+  cacheSizeMB: 102400
+  # Extra `juicefs mount` flags for every volume, e.g. "--writeback".
+  mountOpts: ""
+  controller:
+    # Stateless replicas; any replica can serve Create/Destroy.
+    replicas: 2
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+    networkPolicy:
+      # Only CubeMaster and CubeOps Pods may initiate connections to the controller port.
+      enabled: true
+
 # S3 volume plugin source of truth (volume-s3.conf). The plugin only reads
 # these fields (or the filled equivalent when MinIO is enabled).
 # Operator-supplied endpoint/existingSecret is mutually exclusive with
@@ -1729,9 +1775,8 @@ observability:
     # Opt-in log collection (disabled by default; no Loki/ES deployed when false).
     enabled: false
     # Optional component logs: CRI logs of the allowlisted CubeSandbox containers
-    # plus the Cubelet and CubeProxy log files already on the node
-    # (hostPaths.dataLog/Cubelet, cubeProxy.logs.hostPath). Control-plane
-    # containers run in component-otelcol (placement.controlPlane); cubelet logs
+    # plus node-side component log files (hostPaths.dataLog/*). Control-plane
+    # containers run in component-otelcol (placement.controlPlane); node logs
     # run in node-otelcol on compute nodes.
     components:
       enabled: false
@@ -1763,13 +1808,57 @@ observability:
       existingSecret: ""
       authorizationKey: logs-authorization
       tenantIdKey: ""
+  alerts:
+    # Load built-in Prometheus alerting rules into the bundled Prometheus server.
+    enabled: true
+    # Optional HTTP(S) webhook URL for the bundled Alertmanager (zero-YAML
+    # notifications out of the box). Ignored when alertmanagerUrl is set.
+    webhookUrl: ""
+    # Optional full alertmanager.yml YAML override for the bundled Alertmanager
+    # (for WeCom/Slack/Email/custom routing). Ignored when alertmanagerUrl is set.
+    alertmanagerConfig: ""
+    # Optional external Alertmanager URL (e.g. http://alertmanager.monitoring:9093)
+    # used by the bundled Prometheus server. When set, bundled Alertmanager is skipped.
+    alertmanagerUrl: ""
+    # Optional Prometheus Operator PrometheusRule CRD (requires
+    # observability.enabled=true; works even when backend.enabled=false).
+    prometheusRule:
+      enabled: false
+      labels: {}
+    # Optional list of additional Prometheus rule groups appended to the bundled
+    # Prometheus config and PrometheusRule CRD.
+    extraRules: []
+  traces:
+    # Export sandbox-lifecycle spans from CubeAPI, CubeMaster, CubeTemplateCenter,
+    # Cubelet, CubeShim, and CubeProxy (OTLP/HTTP :4318) through the Collectors.
+    # Toggling it rolls those Pods. Explicit OTEL_EXPORTER_OTLP_* or
+    # cubeProxy.tracing.endpoint values keep exporting directly.
+    enabled: false
+    guest:
+      # Also pull cube-agent spans from sandboxes started afterwards.
+      enabled: false
+    # Optional root head-sampling ratio in [0, 1] (for example "0.1" for 10%).
+    # Empty keeps the SDK default (parentbased_always_on). When set, injects
+    # OTEL_TRACES_SAMPLER=parentbased_traceidratio and OTEL_TRACES_SAMPLER_ARG
+    # unless a component already sets OTEL_TRACES_SAMPLER*.
+    sampleRatio: ""
+    # External OTLP/gRPC receiver (e.g. http://10.0.0.10:4317). When empty and
+    # observability.backend.enabled=true, defaults to the in-cluster Tempo.
+    otlpEndpoint: ""
+    # Optional existing Secret for authenticated external OTLP/gRPC trace
+    # receivers. Store the complete Authorization header value (for example
+    # "Bearer ...") and, when required, X-Scope-OrgID under the configured keys.
+    auth:
+      existingSecret: ""
+      authorizationKey: traces-authorization
+      tenantIdKey: ""
   backend:
     # Deploy in-cluster Prometheus (:9092) + selected log backend + Grafana (:3001)
     # on control-plane nodes when observability.enabled=true. Set to false when
     # pushing to existing external backends.
     enabled: true
     prometheus:
-      image: "prom/prometheus:v3.2.1"
+      image: "prom/prometheus:v3.13.4"
       pullPolicy: IfNotPresent
       port: 9092
       retention: "15d"
@@ -1780,11 +1869,41 @@ observability:
         size: 40Gi
         accessModes:
           - ReadWriteOnce
+    alertmanager:
+      # Automatically skipped when observability.alerts.alertmanagerUrl is set.
+      # Uses emptyDir storage (silences are ephemeral across pod restarts); use
+      # alertmanagerUrl for persistent or HA Alertmanager deployments.
+      enabled: true
+      image: "prom/alertmanager:v0.28.1"
+      pullPolicy: IfNotPresent
+      port: 9093
     loki:
       image: "grafana/loki:3.7.9"
       pullPolicy: IfNotPresent
       port: 3100
       retention: "15d"
+      persistence:
+        enabled: true
+        existingClaim: ""
+        storageClassName: ""
+        size: 20Gi
+        accessModes:
+          - ReadWriteOnce
+    # Deployed only when observability.traces.enabled=true and
+    # observability.traces.otlpEndpoint is empty.
+    tempo:
+      image: "grafana/tempo:2.10.10"
+      pullPolicy: IfNotPresent
+      port: 3200
+      # Go duration accepted by Tempo block_retention (e.g. "360h", not "15d").
+      retention: "360h"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: 1000m
+          memory: 1Gi
       persistence:
         enabled: true
         existingClaim: ""

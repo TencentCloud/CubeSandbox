@@ -443,6 +443,7 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 			if write != replicaWriteNone {
 				replica = buildReplicaForDistribution(target, generatedReq, artifact.ArtifactID, jobID)
 			}
+			rpcCtx = cubelet.WithBuildJobID(rpcCtx, jobID)
 			rsp, err := cubelet.CreateImage(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &imagev1.CreateImageRequest{
 				RequestID: uuid.New().String(),
 				Spec:      spec,

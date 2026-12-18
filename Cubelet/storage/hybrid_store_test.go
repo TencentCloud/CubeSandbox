@@ -6,6 +6,7 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,15 +21,38 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
 
-// cubestorTestArgs strips the global flags Cubelet always passes (config prefix and
-// --quiet) plus the `overlay` namespace, so a fake runner can switch on the bare
-// subcommand exactly like a caller reading the command Cubelet would have issued,
-// and recorded calls keep comparing against the plain CLI contract.
+func cubestorTestJSONError(code, command, msg string) []byte {
+	payload, err := json.Marshal(struct {
+		Version   int    `json:"version"`
+		Code      string `json:"code"`
+		Errno     int    `json:"errno"`
+		ErrnoName string `json:"errno_name"`
+		Command   string `json:"command,omitempty"`
+		Message   string `json:"message"`
+	}{
+		Version:   cubestorCLIErrorVersion,
+		Code:      code,
+		Errno:     1,
+		ErrnoName: "EPERM",
+		Command:   command,
+		Message:   msg,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return append(payload, '\n')
+}
+
+// cubestorTestArgs strips the global flags Cubelet always passes (config prefix,
+// --quiet, and --error-format=json) plus the `overlay` namespace, so a fake
+// runner can switch on the bare subcommand exactly like a caller reading the
+// command Cubelet would have issued, and recorded calls keep comparing against
+// the plain CLI contract.
 func cubestorTestArgs(args []string) []string {
 	for len(args) >= 2 && args[0] == "-c" {
 		args = args[2:]
 	}
-	for len(args) > 0 && args[0] == "--quiet" {
+	for len(args) > 0 && (args[0] == "--quiet" || args[0] == "--error-format=json") {
 		args = args[1:]
 	}
 	if len(args) > 1 && (args[0] == "overlay" || args[0] == "nbd") {
@@ -226,7 +250,7 @@ func newFakeCubestorStore(t *testing.T) (*HybridStore, *[]string) {
 				}
 				return append([]byte("file "+path+"\n"), raw...), nil
 			}
-			return []byte("cubestorcli: open " + filepath.Join(dirs[len(dirs)-1], name) + ": No such file or directory"), errors.New("exit status 1")
+			return cubestorTestJSONError(cubestorErrVolumeNotFound, "info", "info: "+name+" not found"), errors.New("exit status 1")
 		}
 		return []byte("ok\n"), nil
 	}
@@ -1122,7 +1146,7 @@ func TestCubestorPublishTemplateMemoryToleratesMissingObjectOnMark(t *testing.T)
 	}
 	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		if cubestorTestArgs(args)[0] == "mark-shared" {
-			return nil, fmt.Errorf("open %s: No such file or directory", filepath.Join(store.localDir, name))
+			return cubestorTestJSONError(cubestorErrVolumeNotFound, "mark-shared", "open "+filepath.Join(store.localDir, name)+": No such file or directory"), errors.New("exit status 1")
 		}
 		return []byte("ok\n"), nil
 	}
@@ -1300,7 +1324,7 @@ func TestCubestorDeactivateByKindDetachesSnapshotDevice(t *testing.T) {
 			return nil, nil
 		case "detach":
 			if !attached {
-				return []byte("cubestorcli: no attached device for export '" + name + "'\n"), errors.New("exit status 1")
+				return cubestorTestJSONError(cubestorErrDeviceNotAttached, "detach", "no attached device for export '"+name+"'"), errors.New("exit status 1")
 			}
 			attached = false
 			return []byte("ok\n"), nil
@@ -1376,14 +1400,14 @@ func TestCubestorDetachErrorPreservesOwnershipAndBlocksDelete(t *testing.T) {
 		t.Fatalf("expected detach error, got %v", err)
 	}
 
-	// A no-attachment response for a different export must not permit deletion.
+	// An unstructured or non-DEVICE_NOT_ATTACHED detach error must not permit deletion.
 	if !store.ownsDevice(name) {
 		t.Fatal("failed detach dropped ownership")
 	}
 	*calls = nil
 	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		*calls = append(*calls, cubestorTestCLI(args))
-		return []byte("cubestorcli: no attached device for export 'another-volume'\n"), errors.New("exit status 1")
+		return cubestorTestJSONError("DAEMON_UNAVAILABLE", "detach", "connect to cubestord failed"), errors.New("exit status 1")
 	}
 	if err := store.DeleteByKind(context.Background(), name, cowKindSnapshot); err == nil || !store.ownsDevice(name) || len(*calls) != 1 || (*calls)[0] != "detach --name "+name {
 		t.Fatalf("unexpected delete after failed detach: err=%v calls=%v", err, *calls)
@@ -1499,7 +1523,7 @@ func TestCubestorPublishVolumeTreatsLockContentionAsBusy(t *testing.T) {
 		args = cubestorTestArgs(args)
 		switch args[0] {
 		case "sync":
-			return []byte("cubestorcli: " + store.localDir + "/" + name + " is in use"), errors.New("exit status 1")
+			return cubestorTestJSONError(cubestorErrVolumeBusy, "sync", store.localDir+"/"+name+" is in use"), errors.New("exit status 1")
 		}
 		return []byte("ok\n"), nil
 	}
@@ -1507,6 +1531,9 @@ func TestCubestorPublishVolumeTreatsLockContentionAsBusy(t *testing.T) {
 	err := store.publishVolume(context.Background(), name)
 	if !errors.Is(err, errCubestorPublishBusy) {
 		t.Fatalf("publish error=%v, want busy", err)
+	}
+	if !isCubestorErrorCode(err, cubestorErrVolumeBusy) {
+		t.Fatalf("publish error lost underlying VOLUME_BUSY: %v", err)
 	}
 }
 
@@ -1999,29 +2026,26 @@ func TestCubestorPublishFailureIsReportedAndRetried(t *testing.T) {
 	}
 }
 
-// cubestorcli refuses to republish a volume that is already synced/full.
-// That is the desired end state, so a background retry must not report failure.
+// cubestorcli refuses to republish a volume that is already synced/full with
+// VOLUME_ALREADY_SYNCED. That is the desired end state, so a background retry
+// must not report failure.
 func TestCubestorPublishTreatsAlreadyFullAsSuccess(t *testing.T) {
-	for _, msg := range []string{"is already synced", "is already full"} {
-		t.Run(msg, func(t *testing.T) {
-			s, calls := newFakeCubestorStore(t)
-			name := "tpl-snap-done-memory"
-			cubestorTestImages(t, name, 8192, s.localDir, s.sharedDir)
-			s.run = func(ctx context.Context, path string, args ...string) ([]byte, error) {
-				*calls = append(*calls, cubestorTestCLI(args))
-				trimmed := cubestorTestArgs(args)
-				if len(trimmed) >= 1 && trimmed[0] == "sync" {
-					return []byte("cubestorcli: /x/" + name + " " + msg), errors.New("exit status 1")
-				}
-				return []byte("ok\n"), nil
-			}
-			if err := s.publishVolume(context.Background(), name); err != nil {
-				t.Fatalf("already-published baseline must not fail: %v", err)
-			}
-			if err := s.syncToShared(context.Background(), name); err != nil {
-				t.Fatalf("syncToShared must treat %q as success: %v", msg, err)
-			}
-		})
+	s, calls := newFakeCubestorStore(t)
+	name := "tpl-snap-done-memory"
+	cubestorTestImages(t, name, 8192, s.localDir, s.sharedDir)
+	s.run = func(ctx context.Context, path string, args ...string) ([]byte, error) {
+		*calls = append(*calls, cubestorTestCLI(args))
+		trimmed := cubestorTestArgs(args)
+		if len(trimmed) >= 1 && trimmed[0] == "sync" {
+			return cubestorTestJSONError(cubestorErrVolumeAlreadySynced, "sync", "/x/"+name+" is already synced"), errors.New("exit status 1")
+		}
+		return []byte("ok\n"), nil
+	}
+	if err := s.publishVolume(context.Background(), name); err != nil {
+		t.Fatalf("already-published baseline must not fail: %v", err)
+	}
+	if err := s.syncToShared(context.Background(), name); err != nil {
+		t.Fatalf("syncToShared must treat VOLUME_ALREADY_SYNCED as success: %v", err)
 	}
 }
 
@@ -2035,12 +2059,14 @@ func TestCubestorPublishMissingLocalVerifiesSharedFull(t *testing.T) {
 
 	cases := []struct {
 		name      string
+		syncOut   []byte
 		infoOut   string
 		infoErr   error
 		wantError bool
 	}{
 		{
-			name: "shared image is full",
+			name:    "shared image is full",
+			syncOut: cubestorTestJSONError(cubestorErrVolumeNotFound, "sync", "open local: No such file or directory"),
 			infoOut: `layer local
 state absent
 layer shared
@@ -2052,7 +2078,8 @@ flags clean full
 			wantError: false,
 		},
 		{
-			name: "shared image exists but is not full",
+			name:    "shared image exists but is not full",
+			syncOut: cubestorTestJSONError(cubestorErrVolumeNotFound, "sync", "open local: No such file or directory"),
 			infoOut: `layer local
 state absent
 layer shared
@@ -2065,14 +2092,55 @@ flags clean
 		},
 		{
 			name:      "shared image missing",
-			infoOut:   "cubestorcli: open /shared/tpl-snap-gone-memory: No such file or directory",
+			syncOut:   cubestorTestJSONError(cubestorErrVolumeNotFound, "sync", "open local: No such file or directory"),
+			infoOut:   string(cubestorTestJSONError(cubestorErrVolumeNotFound, "info", "info: tpl-snap-gone-memory not found")),
 			infoErr:   errors.New("exit status 1"),
 			wantError: true,
 		},
 		{
 			name:      "shared image info command fails",
-			infoOut:   "cubestorcli: i/o error",
+			syncOut:   cubestorTestJSONError(cubestorErrVolumeNotFound, "sync", "open local: No such file or directory"),
+			infoOut:   string(cubestorTestJSONError("IO_ERROR", "info", "i/o error")),
 			infoErr:   errors.New("exit status 1"),
+			wantError: true,
+		},
+		{
+			name:    "metadata mismatch does not recover even when shared is full",
+			syncOut: cubestorTestJSONError("METADATA_MISMATCH", "sync", "metadata mismatch"),
+			infoOut: `layer local
+state absent
+layer shared
+state present
+file /shared/tpl-snap-gone-memory
+virtual_size 8192
+flags clean full
+`,
+			wantError: true,
+		},
+		{
+			name:    "unknown code does not recover even when shared is full",
+			syncOut: cubestorTestJSONError("FUTURE_CODE", "sync", "unknown error"),
+			infoOut: `layer local
+state absent
+layer shared
+state present
+file /shared/tpl-snap-gone-memory
+virtual_size 8192
+flags clean full
+`,
+			wantError: true,
+		},
+		{
+			name:    "unsupported version does not recover even when shared is full",
+			syncOut: []byte(`{"version":2,"code":"VOLUME_NOT_FOUND","errno":2,"errno_name":"ENOENT","command":"sync","message":"missing"}` + "\n"),
+			infoOut: `layer local
+state absent
+layer shared
+state present
+file /shared/tpl-snap-gone-memory
+virtual_size 8192
+flags clean full
+`,
 			wantError: true,
 		},
 	}
@@ -2088,7 +2156,7 @@ flags clean
 				trimmed := cubestorTestArgs(args)
 				switch trimmed[0] {
 				case "sync":
-					return []byte("cubestorcli: open " + filepath.Join(s.localDir, name) + ": No such file or directory"), syncErr
+					return tc.syncOut, syncErr
 				case "info":
 					return []byte(tc.infoOut), tc.infoErr
 				}
@@ -2452,11 +2520,11 @@ func TestCubestorNVMeLifecycleUsesGenericCommandsAndConfig(t *testing.T) {
 			t.Fatalf("missing expected command %q in:\n%s", want, joined)
 		}
 	}
-	// Every call must be pinned to the shared cubestor.conf and silenced, since
-	// Cubelet reads nothing from the success notices.
+	// Every call must be pinned to the shared cubestor.conf, silenced, and
+	// request structured JSON errors.
 	for _, raw := range rawCalls {
-		if !strings.HasPrefix(raw, "-c "+confPath+" --quiet ") {
-			t.Fatalf("call is not config-driven and quiet: %q", raw)
+		if !strings.HasPrefix(raw, "-c "+confPath+" --quiet --error-format=json ") {
+			t.Fatalf("call is not config-driven, quiet, and json-formatted: %q", raw)
 		}
 	}
 }
@@ -2465,7 +2533,7 @@ func TestCubestorInfoNotFoundMapsToErrCowObjectMissing(t *testing.T) {
 	t.Parallel()
 	store, _ := newFakeCubestorStore(t)
 	store.run = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
-		return []byte("cubestorcli: info: tpl-missing not found\n"), errors.New("exit status 1")
+		return cubestorTestJSONError(cubestorErrVolumeNotFound, "info", "info: tpl-missing not found"), errors.New("exit status 1")
 	}
 	_, err := store.GetSizeBytes(context.Background(), "tpl-missing")
 	if !errors.Is(err, ErrCowObjectMissing) {
@@ -2478,7 +2546,7 @@ func TestCubestorCreateMapsSharedAlreadyExists(t *testing.T) {
 	store, _ := newFakeCubestorStore(t)
 	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		if cubestorTestArgs(args)[0] == "create" {
-			return []byte("/shared/tpl-remote already exists\n"), errors.New("exit status 1")
+			return cubestorTestJSONError(cubestorErrVolumeAlreadyExists, "create", "/shared/tpl-remote already exists"), errors.New("exit status 1")
 		}
 		return []byte("ok\n"), nil
 	}
@@ -2898,7 +2966,7 @@ func TestCubestorClonePreCheckDeletesExistingLocalDestination(t *testing.T) {
 					for _, dir := range []string{store.localDir, store.sharedDir} {
 						if _, err := os.Stat(filepath.Join(dir, destination)); err == nil {
 							*calls = append(*calls, cubestorTestCLI(args))
-							return []byte(filepath.Join(dir, destination) + " already exists\n"), errors.New("exit status 1")
+							return cubestorTestJSONError(cubestorErrVolumeAlreadyExists, "clone", filepath.Join(dir, destination)+" already exists"), errors.New("exit status 1")
 						}
 					}
 				}
@@ -2970,7 +3038,7 @@ func TestCubestorCloneAlreadyExistsFromSharedDoesNotDelete(t *testing.T) {
 		*calls = append(*calls, cubestorTestCLI(args))
 		args = cubestorTestArgs(args)
 		if args[0] == "clone" {
-			return []byte(filepath.Join(store.sharedDir, destination) + " already exists\n"), errors.New("exit status 1")
+			return cubestorTestJSONError(cubestorErrVolumeAlreadyExists, "clone", filepath.Join(store.sharedDir, destination)+" already exists"), errors.New("exit status 1")
 		}
 		return []byte("ok\n"), nil
 	}
@@ -3006,4 +3074,179 @@ func TestCubestorCloneFailureDoesNotDeleteSourceWhenSameName(t *testing.T) {
 	if strings.Contains(strings.Join(*calls, "\n"), "delete ") {
 		t.Fatalf("source must not be deleted when source == destination:\n%s", strings.Join(*calls, "\n"))
 	}
+}
+
+func TestCubestorStructuredJSONErrorMatching(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty diagnostics preserve the cause and print it once", func(t *testing.T) {
+		store, _ := newFakeCubestorStore(t)
+		cause := errors.New("exit status 5")
+		for _, out := range [][]byte{nil, cubestorTestJSONError("IO_ERROR", "info", "")} {
+			store.run = func(context.Context, string, ...string) ([]byte, error) {
+				return out, cause
+			}
+			_, err := store.command(context.Background(), "info", "--name", "vol")
+			if !errors.Is(err, cause) || strings.Count(err.Error(), cause.Error()) != 1 {
+				t.Fatalf("unexpected error for output %q: %v", out, err)
+			}
+		}
+	})
+
+	t.Run("ignores unknown JSON fields and matches v1 codes", func(t *testing.T) {
+		store, _ := newFakeCubestorStore(t)
+		store.run = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return []byte(`{"version":1,"code":"VOLUME_NOT_FOUND","errno":2,"errno_name":"ENOENT","command":"info","message":"info: missing not found","extra_field":"ignored"}` + "\n"), errors.New("exit status 2")
+		}
+		_, err := store.command(context.Background(), "info", "--name", "missing")
+		if !isCubestorObjectMissing(err) {
+			t.Fatalf("expected VOLUME_NOT_FOUND to match isCubestorObjectMissing, got %v", err)
+		}
+	})
+
+	t.Run("rejects multi-line stderr and mismatched command", func(t *testing.T) {
+		store, _ := newFakeCubestorStore(t)
+		store.rememberDevice("vol-detach", "/dev/ublkb0")
+		store.run = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return []byte(`{"version":1,"code":"DEVICE_NOT_ATTACHED","errno":2,"errno_name":"ENOENT","command":"info","message":"no attached device"}` + "\n"), errors.New("exit status 2")
+		}
+		if err := store.deactivateLocked(context.Background(), "vol-detach"); err == nil {
+			t.Fatal("detach must reject DEVICE_NOT_ATTACHED carrying mismatched command=info")
+		}
+		if !store.ownsDevice("vol-detach") {
+			t.Fatal("device ownership must be preserved on mismatched command error")
+		}
+
+		store.run = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return []byte("warning line\n" +
+				`{"version":1,"code":"DEVICE_NOT_ATTACHED","errno":2,"errno_name":"ENOENT","command":"detach","message":"no attached device"}` + "\n"), errors.New("exit status 2")
+		}
+		if err := store.deactivateLocked(context.Background(), "vol-detach"); err == nil {
+			t.Fatal("detach must reject multi-line stderr")
+		}
+	})
+
+	t.Run("does not treat canceled context or signaled process as structured error", func(t *testing.T) {
+		store, _ := newFakeCubestorStore(t)
+		store.rememberDevice("vol-cancel", "/dev/ublkb1")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		store.run = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return cubestorTestJSONError(cubestorErrDeviceNotAttached, "detach", "no attached device"), context.Canceled
+		}
+		if err := store.deactivateLocked(ctx, "vol-cancel"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if !store.ownsDevice("vol-cancel") {
+			t.Fatal("device ownership must be preserved when context is canceled")
+		}
+
+		sigStore, _ := newFakeCubestorStore(t)
+		sigStore.rememberDevice("vol-sig", "/dev/ublkb2")
+		sigStore.run = func(runCtx context.Context, _ string, _ ...string) ([]byte, error) {
+			return runCubestorCommand(runCtx, "sh", "-c", `printf '{"version":1,"code":"DEVICE_NOT_ATTACHED","command":"detach","message":"no attached device"}\n' >&2; kill -9 $$`)
+		}
+		if err := sigStore.deactivateLocked(context.Background(), "vol-sig"); err == nil {
+			t.Fatal("signaled detach must not be treated as DEVICE_NOT_ATTACHED")
+		}
+		if !sigStore.ownsDevice("vol-sig") {
+			t.Fatal("device ownership must be preserved when detach is killed by signal")
+		}
+	})
+
+	t.Run("rejects unsupported version and unknown code without errno fallback", func(t *testing.T) {
+		cases := []struct {
+			name string
+			out  string
+		}{
+			{
+				name: "unsupported version 2",
+				out:  `{"version":2,"code":"VOLUME_NOT_FOUND","errno":2,"errno_name":"ENOENT","command":"info","message":"missing"}`,
+			},
+			{
+				name: "unknown code with ENOENT errno",
+				out:  `{"version":1,"code":"FUTURE_CODE","errno":2,"errno_name":"ENOENT","command":"info","message":"not found"}`,
+			},
+			{
+				name: "generic NOT_FOUND does not match VOLUME_NOT_FOUND",
+				out:  `{"version":1,"code":"NOT_FOUND","errno":2,"errno_name":"ENOENT","command":"info","message":"config not found"}`,
+			},
+			{
+				name: "plain text stderr does not match structured codes",
+				out:  "cubestorcli: info: missing not found; already exists; is in use; is mapped",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				store, _ := newFakeCubestorStore(t)
+				store.run = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+					return []byte(tc.out + "\n"), errors.New("exit status 2")
+				}
+				_, err := store.command(context.Background(), "info", "--name", "missing")
+				if isCubestorObjectMissing(err) {
+					t.Fatalf("unexpected isCubestorObjectMissing=true for %v", err)
+				}
+				if isCubestorObjectBusy(err) || errors.Is(err, ErrCubestorBusy) {
+					t.Fatalf("unexpected busy match for %v", err)
+				}
+				if isCubestorAlreadyPublished(err) || isCubestorImportConflictError(err) {
+					t.Fatalf("unexpected code match for %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("ErrCubestorBusy matches VOLUME_BUSY, VOLUME_MAPPED, and BUSY only", func(t *testing.T) {
+		for _, code := range []string{cubestorErrVolumeBusy, cubestorErrVolumeMapped, cubestorErrBusy} {
+			store, _ := newFakeCubestorStore(t)
+			store.run = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				return cubestorTestJSONError(code, "delete", "resource busy"), errors.New("exit status 16")
+			}
+			_, err := store.command(context.Background(), "delete", "--name", "vol1")
+			if !errors.Is(err, ErrCubestorBusy) {
+				t.Fatalf("code %s: expected errors.Is(err, ErrCubestorBusy)=true, got %v", code, err)
+			}
+		}
+
+		store, _ := newFakeCubestorStore(t)
+		store.run = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return cubestorTestJSONError("IO_ERROR", "delete", "volume is mapped to a device"), errors.New("exit status 5")
+		}
+		_, err := store.command(context.Background(), "delete", "--name", "vol1")
+		if errors.Is(err, ErrCubestorBusy) {
+			t.Fatalf("IO_ERROR must not match ErrCubestorBusy even if message mentions mapped: %v", err)
+		}
+	})
+
+	t.Run("runCubestorCommand separates stdout and stderr", func(t *testing.T) {
+		out, err := runCubestorCommand(context.Background(), "sh", "-c", `printf 'ok-stdout\n'; printf 'warn-stderr\n' >&2`)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := strings.TrimSpace(string(out)); got != "ok-stdout" {
+			t.Fatalf("success output = %q, want %q", got, "ok-stdout")
+		}
+
+		errOut, err := runCubestorCommand(context.Background(), "sh", "-c", `printf 'partial-stdout\n'; printf '{"version":1,"code":"VOLUME_NOT_FOUND","errno":2,"errno_name":"ENOENT","command":"info","message":"missing"}\n' >&2; exit 2`)
+		if err == nil {
+			t.Fatal("expected error from failing command")
+		}
+		cliErr, ok := parseCubestorCLIError(errOut, "info")
+		if !ok || cliErr.Code != cubestorErrVolumeNotFound {
+			t.Fatalf("parsed error = (%+v, %v), want code %s from %q", cliErr, ok, cubestorErrVolumeNotFound, string(errOut))
+		}
+
+		// Failing command with JSON only on stdout and empty stderr must not be parsed.
+		stdoutOnlyStore, _ := newFakeCubestorStore(t)
+		stdoutOnlyStore.rememberDevice("vol-stdout", "/dev/ublkb3")
+		stdoutOnlyStore.run = func(runCtx context.Context, _ string, _ ...string) ([]byte, error) {
+			return runCubestorCommand(runCtx, "sh", "-c", `printf '{"version":1,"code":"DEVICE_NOT_ATTACHED","command":"detach","message":"no attached device"}\n'; exit 5`)
+		}
+		if err := stdoutOnlyStore.deactivateLocked(context.Background(), "vol-stdout"); err == nil {
+			t.Fatal("stdout-only JSON with empty stderr must not be accepted as DEVICE_NOT_ATTACHED")
+		}
+		if !stdoutOnlyStore.ownsDevice("vol-stdout") {
+			t.Fatal("device ownership must be preserved on stdout-only failure")
+		}
+	})
 }

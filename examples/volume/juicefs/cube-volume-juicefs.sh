@@ -43,8 +43,8 @@
 #       --bucket https://<bucket>.s3.<region>.amazonaws.com
 #
 # Dependencies (every CubeMaster and Cubelet node):
-#   juicefs — https://github.com/juicedata/juicefs/releases
-#   fuse, jq, flock (util-linux)
+#   juicefs — https://github.com/juicedata/juicefs/releases (override with JUICEFS_BIN)
+#   fuse userspace (fusermount or fusermount3), jq, flock (util-linux), /dev/fuse
 #
 # Mount layout (one juicefs process per volume on a node):
 #   <volume-base-dir>/juicefs-<volume_id>/  →  <fs>:/volumes/<volume_id>/
@@ -57,8 +57,10 @@
 # JuiceFS background jobs (trash cleanup, compaction); per-volume mounts pass
 # --no-bgjob.
 #
-# Locking: per-volume flock on /run/cube-volume-juicefs/<volume_id>.lock
-# ensures concurrent attach/detach for the same volume is serialised.
+# Locking: per-volume flock on $LOCK_DIR/<volume_id>.lock
+# (CUBE_JUICEFS_LOCK_DIR, default /run/cube-volume-juicefs) serialises
+# concurrent attach/detach for the same volume. Logs go to $LOG_DIR
+# (CUBE_JUICEFS_LOG_DIR, default /var/log/cube-volume-juicefs).
 
 set -euo pipefail
 
@@ -68,9 +70,18 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="${CUBE_JUICEFS_CONFIG:-${SCRIPT_DIR}/volume-juicefs.conf}"
-LOCK_DIR="/run/cube-volume-juicefs"
-LOG_DIR="/var/log/cube-volume-juicefs"
+# The release/images install the client at /usr/local/bin/juicefs; BYO installs
+# may point JUICEFS_BIN at another version.
+JUICEFS_BIN="${JUICEFS_BIN:-juicefs}"
+# Big Pod runs Cubelet in a node-persistent mount namespace, so locks and logs
+# must live on host-backed paths; the chart injects these env vars.
+LOCK_DIR="${CUBE_JUICEFS_LOCK_DIR:-/run/cube-volume-juicefs}"
+LOG_DIR="${CUBE_JUICEFS_LOG_DIR:-/var/log/cube-volume-juicefs}"
 ADMIN_MOUNT="${CUBE_JUICEFS_ADMIN_MOUNT:-/run/cube-volume-juicefs/admin}"
+# The admin mount only does mkdir/rmr (metadata), so give it its own small
+# cache instead of the data-plane CACHE_DIR from the config.
+ADMIN_CACHE_DIR="${CUBE_JUICEFS_ADMIN_CACHE_DIR:-/var/cache/cube-volume-juicefs/admin}"
+ADMIN_CACHE_SIZE="${CUBE_JUICEFS_ADMIN_CACHE_SIZE:-100}"
 
 # Cubelet passes --volume-base-dir on attach (default /data/cube-shared/volume).
 VOLUME_BASE_DIR="/data/cube-shared/volume"
@@ -85,6 +96,10 @@ load_config() {
     CACHE_DIR="${CACHE_DIR:-/var/jfsCache}"
     CACHE_SIZE="${CACHE_SIZE:-102400}"
     MOUNT_OPTS="${MOUNT_OPTS:-}"
+}
+
+require_juicefs() {
+    command -v "$JUICEFS_BIN" >/dev/null 2>&1 || die "juicefs binary not found: $JUICEFS_BIN"
 }
 
 # ---------------------------------------------------------------------------
@@ -139,8 +154,9 @@ ensure_admin_mount() (
     mkdir -p "$ADMIN_MOUNT" || return 1
     log "juicefs: mounting file system root at ${ADMIN_MOUNT}"
     # shellcheck disable=SC2086
-    juicefs mount -d "$META_URL" "$ADMIN_MOUNT" \
-        --cache-dir "$CACHE_DIR" --cache-size "$CACHE_SIZE" \
+    install -d -m 0700 "$ADMIN_CACHE_DIR" || return 1
+    "$JUICEFS_BIN" mount -d "$META_URL" "$ADMIN_MOUNT" \
+        --cache-dir "$ADMIN_CACHE_DIR" --cache-size "$ADMIN_CACHE_SIZE" \
         --no-usage-report --log "${LOG_DIR}/admin.log" $MOUNT_OPTS >&2 200>&- 201>&- || return 1
     [[ "$(mount_state "$ADMIN_MOUNT")" == healthy ]]
 )
@@ -156,6 +172,7 @@ do_create() {
     log "create volumeID=${volume_id} name=${name}"
     validate_volume_id "$volume_id"
     load_config
+    require_juicefs
     ensure_admin_mount || die "juicefs admin mount failed"
 
     mkdir -p "${ADMIN_MOUNT}/$(volume_subdir "$volume_id")" \
@@ -171,13 +188,14 @@ do_destroy() {
     log "destroy volumeID=${volume_id}"
     validate_volume_id "$volume_id"
     load_config
+    require_juicefs
     ensure_admin_mount || die "juicefs admin mount failed"
 
     local dir
     dir="${ADMIN_MOUNT}/$(volume_subdir "$volume_id")"
     if [[ -e "$dir" ]]; then
         # rmr deletes through metadata in one call instead of walking every file.
-        juicefs rmr "$dir" >&2 || die "delete failed for ${volume_id}"
+        "$JUICEFS_BIN" rmr "$dir" >&2 || die "delete failed for ${volume_id}"
     else
         # "Not there" is only believable when the parent is readable. A dead or
         # hung mount makes every stat fail, and reporting success then would have
@@ -238,7 +256,18 @@ mount_state() {
 
 detach_stale_mount() {
     log "juicefs: detaching disconnected mount at $1"
-    fusermount -uz "$1" >&2 || umount -l "$1" >&2
+    # fuse3-only images (arm64) have fusermount3 but not fusermount; avoid a
+    # noisy "command not found" when the preferred helper is absent.
+    local umount_bin=""
+    if command -v fusermount3 >/dev/null 2>&1; then
+        umount_bin=fusermount3
+    elif command -v fusermount >/dev/null 2>&1; then
+        umount_bin=fusermount
+    fi
+    if [[ -n "$umount_bin" ]] && "$umount_bin" -uz "$1" >&2; then
+        return 0
+    fi
+    umount -l "$1" >&2
 }
 
 do_attach() {
@@ -246,6 +275,7 @@ do_attach() {
     log "attach sandbox=${sandbox_id} volumeID=${volume_id} refcount_before=${ref_count}"
     validate_volume_id "$volume_id"
     load_config
+    require_juicefs
 
     volume_lock_acquire "$volume_id"
     trap 'volume_lock_release' EXIT
@@ -262,7 +292,7 @@ do_attach() {
         mkdir -p "$mnt" "$LOG_DIR"
         log "juicefs: mounting $(volume_subdir "$volume_id") -> ${mnt}"
         # shellcheck disable=SC2086
-        if ! juicefs mount -d "$META_URL" "$mnt" \
+        if ! "$JUICEFS_BIN" mount -d "$META_URL" "$mnt" \
                 --subdir "$(volume_subdir "$volume_id")" \
                 --cache-dir "$CACHE_DIR" --cache-size "$CACHE_SIZE" \
                 --no-bgjob --no-usage-report \
@@ -294,6 +324,7 @@ do_detach() {
     # Detach does not need META_URL, but it does need to know whether the mount
     # was made with --writeback and where its cache is.
     load_config
+    require_juicefs
 
     volume_lock_acquire "$volume_id"
     trap 'volume_lock_release' EXIT
@@ -312,7 +343,7 @@ do_detach() {
         # --flush (juicefs >= 1.4.0) waits for buffered writes to reach object
         # storage before unmounting. If it fails, say so: with --writeback the
         # data is still only in CACHE_DIR, and a lazy unmount does not wait.
-        if ! juicefs umount --flush "$mnt" >&2; then
+        if ! "$JUICEFS_BIN" umount --flush "$mnt" >&2; then
             case "$MOUNT_OPTS" in
                 *--writeback*) die "flush failed for ${volume_id}; data may still be in ${CACHE_DIR}" ;;
             esac

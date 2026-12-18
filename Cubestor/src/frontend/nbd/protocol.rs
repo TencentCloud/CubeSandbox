@@ -66,6 +66,7 @@ const fn rep_err(val: u32) -> u32 {
     0x8000_0000 | val
 }
 pub const NBD_REP_ERR_UNSUP: u32 = rep_err(1);
+pub const NBD_REP_ERR_POLICY: u32 = rep_err(2);
 pub const NBD_REP_ERR_INVALID: u32 = rep_err(3);
 pub const NBD_REP_ERR_PLATFORM: u32 = rep_err(4);
 pub const NBD_REP_ERR_UNKNOWN: u32 = rep_err(6);
@@ -288,10 +289,22 @@ fn io_flags_from_nbd(flags: u16) -> IoFlags {
     out
 }
 
-fn open_export(backend: &dyn Backend, name: &str, readonly: bool) -> io::Result<Arc<dyn Session>> {
-    backend
-        .open(name, readonly)
-        .map_err(|e| io::Error::other(e.message))
+fn open_export(
+    backend: &dyn Backend,
+    name: &str,
+    readonly: bool,
+) -> crate::core::Result<Arc<dyn Session>> {
+    backend.open(name, readonly)
+}
+
+fn nbd_open_reply_error(errno: i32) -> u32 {
+    match errno {
+        libc::ENOENT => NBD_REP_ERR_UNKNOWN,
+        libc::EACCES | libc::EPERM | libc::EROFS => NBD_REP_ERR_POLICY,
+        libc::EINVAL => NBD_REP_ERR_INVALID,
+        libc::ENOTSUP => NBD_REP_ERR_UNSUP,
+        _ => NBD_REP_ERR_PLATFORM,
+    }
 }
 
 fn validate_export_name_bytes(data: &[u8]) -> Result<&str, &'static str> {
@@ -395,7 +408,8 @@ pub fn negotiate_newstyle<S: Read + Write>(
                 if meta_export_name.as_deref() != Some(name) {
                     meta_context_base_allocation = false;
                 }
-                let session = open_export(backend, name, server_readonly)?;
+                let session = open_export(backend, name, server_readonly)
+                    .map_err(|e| io::Error::other(e.message))?;
                 let info = session.info();
                 let size = info.virtual_size;
                 let eflags = build_eflags(&info, structured_replies);
@@ -490,7 +504,7 @@ pub fn negotiate_newstyle<S: Read + Write>(
                 let session = match open_export(backend, name, server_readonly) {
                     Ok(s) => s,
                     Err(e) => {
-                        send_option_err(stream, option, NBD_REP_ERR_UNKNOWN, &e.to_string())?;
+                        send_option_err(stream, option, nbd_open_reply_error(e.errno), &e.message)?;
                         continue;
                     }
                 };
@@ -1138,21 +1152,23 @@ pub fn finish_request<W: Write>(
         return FinishStatus::Done(true);
     }
 
-    let dead = if !state.structured_replies
-        || (req.cmd != NBD_CMD_READ && req.cmd != NBD_CMD_BLOCK_STATUS)
-    {
-        let slice = if req.cmd == NBD_CMD_READ && errno == 0 {
-            &scratch[..req.count as usize]
+    let dead = {
+        let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+        if !state.structured_replies || (req.cmd != NBD_CMD_READ && req.cmd != NBD_CMD_BLOCK_STATUS)
+        {
+            let slice = if req.cmd == NBD_CMD_READ && errno == 0 {
+                &scratch[..req.count as usize]
+            } else {
+                &[]
+            };
+            send_simple_reply(state, writer, req, slice, errno)
+        } else if errno != 0 {
+            send_structured_error(state, writer, req, errno)
+        } else if req.cmd == NBD_CMD_READ {
+            send_structured_read(state, writer, req, &scratch[..req.count as usize])
         } else {
-            &[]
-        };
-        send_simple_reply(state, writer, req, slice, errno)
-    } else if errno != 0 {
-        send_structured_error(state, writer, req, errno)
-    } else if req.cmd == NBD_CMD_READ {
-        send_structured_read(state, writer, req, &scratch[..req.count as usize])
-    } else {
-        send_structured_block_status(state, writer, req, extents_buf)
+            send_structured_block_status(state, writer, req, extents_buf)
+        }
     };
     FinishStatus::Done(dead)
 }
@@ -1168,5 +1184,17 @@ mod tests {
         assert_eq!(nbd_errno(libc::ESTALE, 0), NBD_EIO);
         assert_eq!(nbd_errno(libc::EIO, 0), NBD_EIO);
         assert_eq!(nbd_errno(libc::EINVAL, 0), NBD_EINVAL);
+    }
+
+    #[test]
+    fn open_export_errors_map_by_errno_instead_of_always_unknown() {
+        assert_eq!(nbd_open_reply_error(libc::ENOENT), NBD_REP_ERR_UNKNOWN);
+        assert_eq!(nbd_open_reply_error(libc::EACCES), NBD_REP_ERR_POLICY);
+        assert_eq!(nbd_open_reply_error(libc::EPERM), NBD_REP_ERR_POLICY);
+        assert_eq!(nbd_open_reply_error(libc::EROFS), NBD_REP_ERR_POLICY);
+        assert_eq!(nbd_open_reply_error(libc::EINVAL), NBD_REP_ERR_INVALID);
+        assert_eq!(nbd_open_reply_error(libc::ENOTSUP), NBD_REP_ERR_UNSUP);
+        assert_eq!(nbd_open_reply_error(libc::EIO), NBD_REP_ERR_PLATFORM);
+        assert_eq!(nbd_open_reply_error(libc::EBUSY), NBD_REP_ERR_PLATFORM);
     }
 }

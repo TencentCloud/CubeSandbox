@@ -242,6 +242,15 @@ Confirm that `SCHEDULING_DISABLED` is `false` before returning the node to servi
 
 For a Kubernetes compute-plane upgrade, follow [Kubernetes Upgrade](./kubernetes/upgrade.md) after isolating and emptying the node.
 
+## Recover a quarantined resume intent
+
+A nonzero `cubelet_resume_rollback_quarantined` gauge means Cubelet found invalid resume records at startup. The affected IDs stay blocked until repair and restart. Retrying Resume or DELETE cannot clear quarantine. The separate `cubelet_resume_rollback_pending` gauge counts unfinished cleanup tasks.
+
+1. Find the affected sandbox ID in the Cubelet startup log (`quarantined resume intent`). Isolate the node and arrange a maintenance window before stopping Cubelet.
+2. With Cubelet stopped, back up the CubeStore shards. Inspect the exact sandbox ID key in the `resume_intent/v1` bucket. Do not trust an ID embedded in a damaged record.
+3. Restore a verified record for that attempt if available. Remove a stale key only after verifying that no VM or shim is running for the attempt, all allocated resources have been reclaimed, and any original PAUSED metadata and snapshot are intact. If unsure, preserve the record and escalate.
+4. Restart Cubelet to reload the store. Verify the ID is no longer quarantined and any recovered cleanup has finished before retrying the request or returning the node to service.
+
 ## Handle a down node
 
 When a compute node suffers hardware failure, power loss, or prolonged unreachability, you can mark it down from the control plane and rebuild restartable sandboxes on healthy peers. Node failure handling is operator-initiated (not automatic); once marked down, the node stops receiving new workloads and control-plane evacuation or cleanup never attempts to contact it.

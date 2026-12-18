@@ -117,8 +117,9 @@ impl Handle {
         }
 
         // Update link
-        let mut request = self.handle.link().set(link.index());
-        request.message_mut().header = link.header.clone();
+        // set(index) identifies the link. Copying its old flags would
+        // duplicate IFF_UP when up() appends it during repeated configuration.
+        let request = self.handle.link().set(link.index());
 
         request
             .mtu(iface.mtu as _)
@@ -858,6 +859,7 @@ mod tests {
     use crate::{skip_if_no_cap, skip_if_not_root};
     use capctl::caps::Cap;
     use std::iter;
+    use std::os::unix::io::AsRawFd;
     use std::process::Command;
 
     #[tokio::test]
@@ -906,6 +908,68 @@ mod tests {
             .await
             .unwrap()
             .is_up());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repeated_interface_update_keeps_link_up() {
+        skip_if_not_root!();
+        skip_if_no_cap!(Cap::NET_ADMIN);
+        skip_if_no_cap!(Cap::SYS_ADMIN);
+
+        let original = std::fs::File::open("/proc/thread-self/ns/net").unwrap();
+        let netns = nix::sched::CloneFlags::CLONE_NEWNET;
+        nix::sched::unshare(netns).unwrap();
+        scopeguard::defer! {
+            let _ = nix::sched::setns(original.as_raw_fd(), netns);
+        }
+
+        let device = "cube-repeat0";
+        let mut handle = Handle::new().unwrap();
+        handle
+            .handle
+            .link()
+            .add()
+            .veth(device.into(), "cube-peer0".into())
+            .execute()
+            .await
+            .unwrap();
+        let link = handle.find_link(LinkFilter::Name(device)).await.unwrap();
+        let source = "169.254.68.6";
+        let gateway = "169.254.68.5";
+        let subnet = "169.254.68.4/30";
+        let iface = Interface {
+            name: device.into(),
+            hwAddr: link.address(),
+            mtu: 1280,
+            IPAddresses: vec![IPAddress {
+                address: source.into(),
+                mask: "30".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        for attempt in 1..=2 {
+            handle.update_interface(&iface).await.unwrap();
+            let link = handle.find_link(LinkFilter::Name(device)).await.unwrap();
+            assert!(link.is_up(), "interface is down after update {attempt}");
+
+            let default = Route {
+                dest: "0.0.0.0/0".into(),
+                source: source.into(),
+                gateway: gateway.into(),
+                device: device.into(),
+                ..Default::default()
+            };
+            handle.update_routes([default]).await.unwrap();
+            let routes = handle.list_routes().await.unwrap();
+            assert!(routes
+                .iter()
+                .any(|r| r.device == device && r.dest == subnet));
+            assert!(routes
+                .iter()
+                .any(|r| { r.device == device && r.dest == "0.0.0.0" && r.gateway == gateway }));
+        }
     }
 
     #[tokio::test]
@@ -974,10 +1038,15 @@ mod tests {
         // Adding/removing link addresses requires CAP_NET_ADMIN.
         skip_if_no_cap!(Cap::NET_ADMIN);
 
-        let list = vec![
-            IpNetwork::from_str("169.254.1.1/31").unwrap(),
-            IpNetwork::from_str("2001:db8:85a3::8a2e:370:7334/128").unwrap(),
-        ];
+        let mut list = vec![IpNetwork::from_str("169.254.1.1/31").unwrap()];
+        if crate::test_utils::test_utils::ipv6_enabled() {
+            list.push(IpNetwork::from_str("2001:db8:85a3::8a2e:370:7334/128").unwrap());
+        } else {
+            println!(
+                "INFO: skipping IPv6 address in {} which needs IPv6 enabled",
+                module_path!()
+            );
+        }
 
         let mut handle = Handle::new().unwrap();
         let lo = handle.find_link(LinkFilter::Name("lo")).await.unwrap();
@@ -1077,6 +1146,9 @@ mod tests {
         let dummy_name = "dummy_for_arp";
 
         prepare_env_for_test_add_one_arp_neighbor(dummy_name, to_ip);
+        scopeguard::defer! {
+            clean_env_for_test_add_one_arp_neighbor(dummy_name, to_ip);
+        }
 
         let mut ip_address = IPAddress::new();
         ip_address.set_address(to_ip.to_string());
@@ -1101,8 +1173,11 @@ mod tests {
             .stdout;
 
         let stdout = std::str::from_utf8(&stdout).expect("failed to conveert stdout");
-        assert_eq!(stdout, format!("{} lladdr {} PERMANENT\n", to_ip, mac));
-
-        clean_env_for_test_add_one_arp_neighbor(dummy_name, to_ip);
+        // iproute2 6.6+ appends a trailing space before the newline
+        // (`... PERMANENT \n`); normalize both shapes.
+        assert_eq!(
+            stdout.trim_end(),
+            format!("{} lladdr {} PERMANENT", to_ip, mac).trim_end()
+        );
     }
 }

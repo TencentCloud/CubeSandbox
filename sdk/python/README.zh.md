@@ -240,6 +240,10 @@ with Sandbox.create() as sb:
             print(event.name, event.type)  # 如 "a.txt" "EVENT_TYPE_CREATE"
 ```
 
+如果监听消息被截断或格式错误，迭代会抛出 `OSError`。网络读取失败时，
+调用方会收到原始异常，例如 `httpx.ReadError`。建议像上例一样使用上下文
+管理器（或手动调用 `close()`），在提前停止迭代时释放响应连接。
+
 ### 宿主机目录挂载
 
 ```python

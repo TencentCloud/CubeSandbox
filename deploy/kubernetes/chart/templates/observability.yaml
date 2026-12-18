@@ -2,7 +2,35 @@
 {{- $outputs := include "cube.observability.outputs" . | fromJson -}}
 {{- $fullname := include "cube.fullname" . -}}
 {{- $obs := .Values.observability -}}
+{{- $alerts := $obs.alerts | default dict -}}
+{{- $alertsEnabled := true -}}
+{{- if hasKey $alerts "enabled" -}}
+{{- $alertsEnabled = $alerts.enabled -}}
+{{- end -}}
+{{- $alertmanagerUrl := ($alerts.alertmanagerUrl | default "") | trim -}}
+{{- if and (ne $alertmanagerUrl "") (not (regexMatch "^https?://[^\\s/]+(/[^\\s]*)?$" $alertmanagerUrl)) -}}
+{{- fail "observability.alerts.alertmanagerUrl must be an http:// or https:// URL" -}}
+{{- end -}}
+{{- $alertWebhookUrl := ($alerts.webhookUrl | default "") | trim -}}
+{{- if and (ne $alertWebhookUrl "") (not (regexMatch "^https?://[^\\s/]+(/[^\\s]*)?$" $alertWebhookUrl)) -}}
+{{- fail "observability.alerts.webhookUrl must be an http:// or https:// URL" -}}
+{{- end -}}
+{{- $alertmanagerCustomConfig := ($alerts.alertmanagerConfig | default "") | trim -}}
+{{- $amBackend := $obs.backend.alertmanager | default dict -}}
+{{- $amEnabled := true -}}
+{{- if hasKey $amBackend "enabled" -}}
+{{- $amEnabled = $amBackend.enabled -}}
+{{- end -}}
+{{- $amPort := int ($amBackend.port | default 9093) -}}
+{{- $promRule := $alerts.prometheusRule | default dict -}}
+{{- $promRuleEnabled := $promRule.enabled | default false -}}
+{{- $extraAlertRules := $alerts.extraRules | default (list) -}}
 {{- $backendEnabled := $outputs.backendEnabled -}}
+{{- $deployAlertmanager := and $backendEnabled $amEnabled (eq $alertmanagerUrl "") -}}
+{{- $effectiveAlertmanagerUrl := $alertmanagerUrl -}}
+{{- if $deployAlertmanager -}}
+{{- $effectiveAlertmanagerUrl = printf "http://%s-alertmanager:%d" $fullname $amPort -}}
+{{- end -}}
 {{- $logsBackend := $outputs.logsBackend -}}
 {{- if not (has $logsBackend (list "loki" "elasticsearch")) -}}
 {{- fail "observability.logs.backend must be loki or elasticsearch" -}}
@@ -43,13 +71,19 @@
 {{- end -}}
 {{- end -}}
 {{- $controlComponentLogsEnabled := and $componentLogsEnabled (gt (len $controlComponentContainers) 0) -}}
-{{- $proxyLogFilesEnabled := and $controlComponentLogsEnabled (eq (include "cube.proxyEnabled" .) "true") (has "cube-proxy" $controlComponentContainers) -}}
-{{- $proxyLogDir := clean .Values.cubeProxy.logs.hostPath -}}
-{{- if and $proxyLogFilesEnabled (not (hasPrefix "/" $proxyLogDir)) -}}
+{{- $consoleLogsEnabled := eq (include "cube.consoleLogsEnabled" .) "true" -}}
+{{- /* CubeProxy hostPath tailing is disabled in console mode; logs arrive via CRI. */ -}}
+{{- $proxyLogFilesEnabled := and $controlComponentLogsEnabled (eq (include "cube.proxyEnabled" .) "true") (has "cube-proxy" $controlComponentContainers) (not $consoleLogsEnabled) -}}
+{{- $proxyLogDir := "" -}}
+{{- if $proxyLogFilesEnabled -}}
+{{- $proxyLogs := .Values.cubeProxy.logs | default dict -}}
+{{- $proxyLogDir = clean ($proxyLogs.hostPath | default "") -}}
+{{- if not (hasPrefix "/" $proxyLogDir) -}}
 {{- fail "cubeProxy.logs.hostPath must be an absolute path" -}}
 {{- end -}}
-{{- if and $proxyLogFilesEnabled (or (eq $proxyLogDir "/") (contains ".." $proxyLogDir)) -}}
+{{- if or (eq $proxyLogDir "/") (contains ".." $proxyLogDir) -}}
 {{- fail "cubeProxy.logs.hostPath must not be the host root or contain '..'" -}}
+{{- end -}}
 {{- end -}}
 {{- $componentMetrics := $obs.metrics.components | default dict -}}
 {{- $componentMetricsEnabled := $componentMetrics.enabled | default false -}}
@@ -113,10 +147,37 @@
 {{- fail (printf "invalid observability.logs.components.containers entry %q" $container) -}}
 {{- end -}}
 {{- end -}}
+{{- $tracesEnabled := $outputs.tracesEnabled -}}
+{{- $tracesGuestEnabled := ($obs.traces.guest).enabled | default false -}}
+{{- $deployTempo := $outputs.deployTempo -}}
+{{- $tempoPort := int $outputs.tempoPort -}}
+{{- $tempoRetention := $obs.backend.tempo.retention | default "360h" -}}
+{{- if and $tracesGuestEnabled (not $tracesEnabled) -}}
+{{- fail "observability.traces.guest.enabled=true requires observability.traces.enabled=true" -}}
+{{- end -}}
+{{- if and $tracesEnabled (eq $outputs.tracesOtlp "") -}}
+{{- fail "observability.traces.enabled=true requires observability.traces.otlpEndpoint when the in-cluster backend is disabled" -}}
+{{- end -}}
+{{- if and (ne ($obs.traces.otlpEndpoint | default "") "") (not (or (hasPrefix "http://" $obs.traces.otlpEndpoint) (hasPrefix "https://" $obs.traces.otlpEndpoint))) -}}
+{{- fail (printf "observability.traces.otlpEndpoint must start with http:// or https:// (got %q)" $obs.traces.otlpEndpoint) -}}
+{{- end -}}
+{{- $rawSampleRatio := $obs.traces.sampleRatio -}}
+{{- $sampleRatio := "" -}}
+{{- if not (or (kindIs "invalid" $rawSampleRatio) (eq (printf "%v" $rawSampleRatio) "")) -}}
+{{- $sampleRatio = printf "%v" $rawSampleRatio -}}
+{{- end -}}
+{{- if and (ne $sampleRatio "") (not (regexMatch "^(0(\\.[0-9]+)?|1(\\.0+)?)$" $sampleRatio)) -}}
+{{- fail (printf "observability.traces.sampleRatio must be a number in [0, 1] such as 0.1 (got %q)" $sampleRatio) -}}
+{{- end -}}
+{{- if and $deployTempo (not (regexMatch "^([0-9]+(ns|us|µs|ms|s|m|h))+$" $tempoRetention)) -}}
+{{- fail (printf "observability.backend.tempo.retention must be a Go duration such as 360h (got %q; Tempo does not accept day suffixes like 15d)" $tempoRetention) -}}
+{{- end -}}
+{{- $componentCollectorMetrics := or $componentMetricsEnabled $tracesEnabled -}}
 {{- $logsAuthSecret := $outputs.logsAuthSecret -}}
 {{- $logsAuthorizationKey := $outputs.logsAuthorizationKey -}}
 {{- $logsTenantKey := $outputs.logsTenantKey -}}
 {{- $logsTenantSlot := ternary 2 1 (ne $logsAuthorizationKey "") -}}
+{{- $tracesAuthSecret := $outputs.tracesAuthSecret -}}
 {{- $grafanaSecret := $obs.backend.grafana.existingSecret | default "" -}}
 {{- $grafanaGeneratedSecretName := printf "%s-grafana-admin" $fullname | trunc 63 | trimSuffix "-" -}}
 {{- $componentOtelName := printf "%s-component-otelcol" $fullname | trunc 63 | trimSuffix "-" -}}
@@ -125,14 +186,17 @@
 {{- $grafanaAdminPassword := $obs.backend.grafana.adminPassword | default "" -}}
 {{- $promPersistence := $obs.backend.prometheus.persistence | default dict -}}
 {{- $lokiPersistence := $obs.backend.loki.persistence | default dict -}}
+{{- $tempoPersistence := $obs.backend.tempo.persistence | default dict -}}
 {{- $esPersistence := $obs.backend.elasticsearch.persistence | default dict -}}
 {{- $grafanaPersistence := $obs.backend.grafana.persistence | default dict -}}
 {{- $promClaim := $promPersistence.existingClaim | default (printf "%s-prometheus-data" $fullname) -}}
 {{- $lokiClaim := $lokiPersistence.existingClaim | default (printf "%s-loki-data" $fullname) -}}
+{{- $tempoClaim := $tempoPersistence.existingClaim | default (printf "%s-tempo-data" $fullname) -}}
 {{- $esClaim := $esPersistence.existingClaim | default (printf "%s-elasticsearch-data" $fullname) -}}
 {{- $grafanaClaim := $grafanaPersistence.existingClaim | default (printf "%s-grafana-data" $fullname) -}}
 {{- $metricsAuthSecretData := dict -}}
 {{- $logsAuthSecretData := dict -}}
+{{- $tracesAuthSecretData := dict -}}
 {{- $grafanaSecretData := dict -}}
 {{- if ne $metricsAuthSecret "" -}}
   {{- $secret := lookup "v1" "Secret" .Release.Namespace $metricsAuthSecret -}}
@@ -141,6 +205,10 @@
 {{- if ne $logsAuthSecret "" -}}
   {{- $secret := lookup "v1" "Secret" .Release.Namespace $logsAuthSecret -}}
   {{- if $secret -}}{{- $logsAuthSecretData = ($secret.data | default dict) -}}{{- end -}}
+{{- end -}}
+{{- if and $tracesEnabled (ne $tracesAuthSecret "") -}}
+  {{- $secret := lookup "v1" "Secret" .Release.Namespace $tracesAuthSecret -}}
+  {{- if $secret -}}{{- $tracesAuthSecretData = ($secret.data | default dict) -}}{{- end -}}
 {{- end -}}
 {{- if ne $grafanaSecret "" -}}
   {{- $secret := lookup "v1" "Secret" .Release.Namespace $grafanaSecret -}}
@@ -200,7 +268,7 @@ subjects:
     name: {{ include "cube.nodeServiceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
-{{- if or $controlComponentLogsEnabled $componentMetricsEnabled }}
+{{- if or $controlComponentLogsEnabled $componentMetricsEnabled $tracesEnabled }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -244,6 +312,14 @@ metadata:
 data:
   otelcol.yaml: |
     receivers:
+{{- if $tracesEnabled }}
+      otlp:
+        protocols:
+          grpc:
+            endpoint: "${env:POD_IP}:4317"
+          http:
+            endpoint: "${env:POD_IP}:4318"
+{{- end }}
 {{- if $componentMetricsEnabled }}
       prometheus/components:
         config:
@@ -361,12 +437,18 @@ data:
       batch:
         send_batch_size: 1024
         timeout: 5s
+{{- if $tracesEnabled }}
+{{ include "cube.observability.spanmetricsConnector" . }}
+{{- end }}
     exporters:
-{{- if $componentMetricsEnabled }}
+{{- if $componentCollectorMetrics }}
 {{- include "cube.observability.metricsExporter" . }}
 {{- end }}
 {{- if $controlComponentLogsEnabled }}
 {{- include "cube.observability.logsExporter" . }}
+{{- end }}
+{{- if $tracesEnabled }}
+{{- include "cube.observability.tracesExporter" . }}
 {{- end }}
     extensions:
       health_check:
@@ -406,6 +488,35 @@ data:
           exporters: [{{ if ne $logsEs "" }}elasticsearch/logs{{ else }}otlp_http/logs{{ end }}]
 {{- end }}
 {{- end }}
+{{- if $tracesEnabled }}
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, resource/common, batch]
+          exporters: [otlp/traces, spanmetrics]
+        metrics/spanmetrics:
+          receivers: [spanmetrics]
+          processors: [memory_limiter, resource/common, batch]
+          exporters: [{{ if ne $metricsRw "" }}prometheus_remote_write{{ else }}otlp_http/metrics{{ end }}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $componentOtelName }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: component-otelcol
+spec:
+  selector:
+    {{- include "cube.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: component-otelcol
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -425,12 +536,15 @@ spec:
         {{- include "cube.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: component-otelcol
       annotations:
-        checksum/config: {{ dict "clusterId" $obs.clusterId "scrapeInterval" $obs.otelCollector.scrapeInterval "outputs" $outputs "metrics" $obs.metrics "logs" $obs.logs "proxyMetrics" $proxyMetrics "proxyEnabled" (include "cube.proxyEnabled" .) "proxyLogDir" $proxyLogDir "version" .Chart.Version | toJson | sha256sum | quote }}
+        checksum/config: {{ dict "clusterId" $obs.clusterId "scrapeInterval" $obs.otelCollector.scrapeInterval "outputs" $outputs "metrics" $obs.metrics "logs" $obs.logs "traces" $obs.traces "proxyMetrics" $proxyMetrics "proxyEnabled" (include "cube.proxyEnabled" .) "proxyLogDir" $proxyLogDir "consoleLogsEnabled" $consoleLogsEnabled "version" .Chart.Version | toJson | sha256sum | quote }}
 {{- if and $controlComponentLogsEnabled (ne $logsAuthSecret "") }}
         checksum/logs-auth-secret: {{ $logsAuthSecretData | toJson | sha256sum | quote }}
 {{- end }}
-{{- if and $componentMetricsEnabled (ne $metricsAuthSecret "") }}
+{{- if and $componentCollectorMetrics (ne $metricsAuthSecret "") }}
         checksum/metrics-auth-secret: {{ $metricsAuthSecretData | toJson | sha256sum | quote }}
+{{- end }}
+{{- if and $tracesEnabled (ne $tracesAuthSecret "") }}
+        checksum/traces-auth-secret: {{ $tracesAuthSecretData | toJson | sha256sum | quote }}
 {{- end }}
     spec:
       serviceAccountName: {{ $componentOtelName }}
@@ -473,8 +587,15 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-{{- with (include "cube.observability.authEnv" (dict "root" . "metrics" $componentMetricsEnabled "logs" $controlComponentLogsEnabled)) }}
+{{- with (include "cube.observability.authEnv" (dict "root" . "metrics" $componentCollectorMetrics "logs" $controlComponentLogsEnabled "traces" $tracesEnabled)) }}
 {{- . | nindent 12 }}
+{{- end }}
+{{- if $tracesEnabled }}
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
 {{- end }}
           {{- with $obs.otelCollector.resources }}
           resources:
@@ -560,6 +681,28 @@ spec:
   storageClassName: {{ $sc | quote }}
   {{- end }}
 {{- end }}
+{{- if and $deployTempo $tempoPersistence.enabled (not ($tempoPersistence.existingClaim | default "")) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $tempoClaim }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tempo
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    {{- toYaml ($tempoPersistence.accessModes | default (list "ReadWriteOnce")) | nindent 4 }}
+  resources:
+    requests:
+      storage: {{ $tempoPersistence.size | default "20Gi" | quote }}
+  {{- $sc := include "cube.persistenceStorageClassName" (dict "root" . "component" $tempoPersistence) -}}
+  {{- if $sc }}
+  storageClassName: {{ $sc | quote }}
+  {{- end }}
+{{- end }}
 {{- if and $deployElasticsearch $esPersistence.enabled (not ($esPersistence.existingClaim | default "")) }}
 ---
 apiVersion: v1
@@ -625,6 +768,32 @@ data:
         - service.name
         - service.instance.id
     scrape_configs: []
+{{- if or $alertsEnabled (gt (len $extraAlertRules) 0) }}
+    rule_files:
+      - /etc/prometheus/*-alerts.yml
+    {{- end }}
+    {{- if ne $effectiveAlertmanagerUrl "" }}
+    {{- $amParsed := urlParse $effectiveAlertmanagerUrl }}
+    alerting:
+      alertmanagers:
+        - scheme: {{ $amParsed.scheme }}
+          {{- $amPath := trimSuffix "/" ($amParsed.path | default "") }}
+          {{- if ne $amPath "" }}
+          path_prefix: {{ $amPath | quote }}
+          {{- end }}
+          static_configs:
+            - targets:
+                - {{ $amParsed.host | quote }}
+    {{- end }}
+{{- if $alertsEnabled }}
+  cubesandbox-alerts.yml: |
+{{ .Files.Get "files/cube-observability/prometheus/alerts.yml" | indent 4 }}
+{{- end }}
+{{- if gt (len $extraAlertRules) 0 }}
+  extra-alerts.yml: |
+    groups:
+      {{- toYaml $extraAlertRules | nindent 6 }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -646,6 +815,8 @@ spec:
       labels:
         {{- include "cube.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: prometheus
+      annotations:
+        checksum/prometheus-config: {{ printf "%s\n%s\n%s\n%s" (toJson $alerts) (toJson $obs.backend.prometheus) $effectiveAlertmanagerUrl (.Files.Get "files/cube-observability/prometheus/alerts.yml") | sha256sum | quote }}
     spec:
       securityContext:
         fsGroup: 65534
@@ -665,6 +836,7 @@ spec:
             - {{ printf "--web.listen-address=0.0.0.0:%d" $promPort | quote }}
             - "--web.enable-remote-write-receiver"
             - "--web.enable-otlp-receiver"
+            - "--enable-feature=created-timestamp-zero-ingestion"
           ports:
             - name: http
               containerPort: {{ $promPort }}
@@ -714,6 +886,126 @@ spec:
     - name: http
       port: {{ $promPort }}
       targetPort: {{ $promPort }}
+{{- if $deployAlertmanager }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $fullname }}-alertmanager-config
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: alertmanager
+type: Opaque
+stringData:
+{{- if ne $alertmanagerCustomConfig "" }}
+  alertmanager.yml: |
+{{ $alertmanagerCustomConfig | indent 4 }}
+{{- else }}
+  alertmanager.yml: |
+    route:
+      group_by: ['alertname', 'cluster', 'node']
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      receiver: 'default'
+    receivers:
+      - name: 'default'
+{{- if ne $alertWebhookUrl "" }}
+        webhook_configs:
+          - url: {{ $alertWebhookUrl | quote }}
+            send_resolved: true
+{{- end }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-alertmanager
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: alertmanager
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "cube.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: alertmanager
+  template:
+    metadata:
+      annotations:
+        checksum/alertmanager-config: {{ printf "%s\n%s\n%s" $alertWebhookUrl $alertmanagerCustomConfig (toJson $amBackend) | sha256sum | quote }}
+      labels:
+        {{- include "cube.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: alertmanager
+    spec:
+      securityContext:
+        fsGroup: 65534
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- include "cube.controlPlanePlacement" . | nindent 6 }}
+      containers:
+        - name: alertmanager
+          image: {{ ($amBackend.image | default "prom/alertmanager:v0.28.1") | quote }}
+          imagePullPolicy: {{ $amBackend.pullPolicy | default "IfNotPresent" }}
+          args:
+            - "--config.file=/etc/alertmanager/alertmanager.yml"
+            - "--storage.path=/alertmanager"
+            - {{ printf "--web.listen-address=0.0.0.0:%d" $amPort | quote }}
+            - "--cluster.listen-address="
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+          ports:
+            - name: http
+              containerPort: {{ $amPort }}
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alertmanager
+              readOnly: true
+            - name: data
+              mountPath: /alertmanager
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ $fullname }}-alertmanager-config
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-alertmanager
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: alertmanager
+spec:
+  selector:
+    {{- include "cube.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: alertmanager
+  ports:
+    - name: http
+      port: {{ $amPort }}
+      targetPort: {{ $amPort }}
+{{- end }}
 {{- if $deployLoki }}
 ---
 apiVersion: v1
@@ -951,6 +1243,141 @@ spec:
       port: {{ $esPort }}
       targetPort: {{ $esPort }}
 {{- end }}
+{{- if $deployTempo }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-tempo-config
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tempo
+data:
+  tempo.yaml: |
+    stream_over_http_enabled: true
+    server:
+      http_listen_port: {{ $tempoPort }}
+      grpc_listen_address: 127.0.0.1
+      grpc_listen_port: 9095
+    distributor:
+      receivers:
+        otlp:
+          protocols:
+            grpc:
+              endpoint: 0.0.0.0:4317
+    compactor:
+      compaction:
+        block_retention: {{ $obs.backend.tempo.retention | default "360h" }}
+    storage:
+      trace:
+        backend: local
+        wal:
+          path: /var/lib/tempo/wal
+        local:
+          path: /var/lib/tempo/blocks
+    usage_report:
+      reporting_enabled: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-tempo
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tempo
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "cube.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: tempo
+  template:
+    metadata:
+      annotations:
+        checksum/tempo-config: {{ printf "%s-%s" (toJson $obs.backend.tempo) .Chart.Version | sha256sum | quote }}
+      labels:
+        {{- include "cube.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: tempo
+    spec:
+      securityContext:
+        fsGroup: 10001
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- include "cube.controlPlanePlacement" . | nindent 6 }}
+      containers:
+        - name: tempo
+          image: {{ $obs.backend.tempo.image | quote }}
+          imagePullPolicy: {{ $obs.backend.tempo.pullPolicy | default "IfNotPresent" }}
+          args:
+            - "-config.file=/etc/tempo/tempo.yaml"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+          ports:
+            - name: http
+              containerPort: {{ $tempoPort }}
+            - name: otlp-grpc
+              containerPort: 4317
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            timeoutSeconds: 3
+          {{- with $obs.backend.tempo.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/tempo
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/tempo
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-tempo-config
+        - name: data
+{{- if $tempoPersistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ $tempoClaim }}
+{{- else }}
+          emptyDir: {}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-tempo
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tempo
+spec:
+  selector:
+    {{- include "cube.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: tempo
+  ports:
+    - name: http
+      port: {{ $tempoPort }}
+      targetPort: {{ $tempoPort }}
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+{{- end }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -986,6 +1413,17 @@ data:
           {{ printf "httpHeaderValue%d" $metricsTenantSlot }}: "$CUBE_METRICS_TENANT_ID"
 {{- end }}
 {{- end }}
+{{- if ne $effectiveAlertmanagerUrl "" }}
+      - name: Alertmanager
+        uid: cubesandbox-alertmanager
+        type: alertmanager
+        access: proxy
+        url: {{ $effectiveAlertmanagerUrl | quote }}
+        isDefault: false
+        editable: true
+        jsonData:
+          implementation: prometheus
+{{- end }}
 {{- if $obs.logs.enabled }}
 {{- if $useLoki }}
       - name: Loki
@@ -996,7 +1434,15 @@ data:
         isDefault: false
         editable: true
         jsonData:
+{{- if $deployTempo }}
+          derivedFields:
+            - datasourceUid: tempo
+              matcherRegex: 'trace_id["=:\s]+([0-9a-fA-F]{32})'
+              name: TraceID
+              url: "$${__value.raw}"
+{{- else }}
           derivedFields: []
+{{- end }}
 {{- if and (ne $logsAuthSecret "") (or (ne $logsAuthorizationKey "") (ne $logsTenantKey "")) }}
 {{- if ne $logsAuthorizationKey "" }}
           httpHeaderName1: "Authorization"
@@ -1043,6 +1489,42 @@ data:
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if $deployTempo }}
+      - name: Tempo
+        uid: tempo
+        type: tempo
+        access: proxy
+        url: {{ $outputs.tempoSvcUrl | quote }}
+        isDefault: false
+        editable: true
+        jsonData:
+          serviceMap:
+            datasourceUid: cubesandbox-prometheus
+          nodeGraph:
+            enabled: true
+          tracesToMetrics:
+            datasourceUid: cubesandbox-prometheus
+            spanStartTimeShift: "-5m"
+            spanEndTimeShift: "5m"
+            tags:
+              - key: service.name
+                value: service_name
+            queries:
+              - name: Span rate (req/s)
+                query: 'sum(rate(traces_span_metrics_calls_total{$$__tags}[5m]))'
+              - name: Span error rate (err/s)
+                query: 'sum(rate(traces_span_metrics_calls_total{$$__tags,status_code="STATUS_CODE_ERROR"}[5m]))'
+{{- if and $obs.logs.enabled $useLoki }}
+          tracesToLogsV2:
+            datasourceUid: loki
+            spanStartTimeShift: "-5m"
+            spanEndTimeShift: "5m"
+            filterByTraceID: false
+            filterBySpanID: false
+            customQuery: true
+            query: '{cubesandbox_cluster_id=~".+"} |= "$${__trace.traceId}"'
+{{- end }}
+{{- end }}
   dashboards.yaml: |
     apiVersion: 1
     providers:
@@ -1074,6 +1556,10 @@ data:
 {{- else }}
 {{ .Files.Get "files/cube-observability/grafana/dashboards/cubesandbox-logs-elasticsearch.json" | indent 4 }}
 {{- end }}
+{{- end }}
+{{- if $deployTempo }}
+  cubesandbox-traces.json: |-
+{{ .Files.Get "files/cube-observability/grafana/dashboards/cubesandbox-traces.json" | indent 4 }}
 {{- end }}
 {{- if eq $grafanaSecret "" }}
 ---
@@ -1210,5 +1696,31 @@ spec:
     - name: http
       port: {{ $grafPort }}
       targetPort: {{ $grafPort }}
+{{- end }}
+{{- if $promRuleEnabled }}
+{{- $allAlertGroups := list }}
+{{- if $alertsEnabled }}
+{{- $baseAlertDoc := .Files.Get "files/cube-observability/prometheus/alerts.yml" | fromYaml }}
+{{- $allAlertGroups = $baseAlertDoc.groups | default (list) }}
+{{- end }}
+{{- range $extraAlertRules }}
+{{- $allAlertGroups = append $allAlertGroups . }}
+{{- end }}
+{{- if gt (len $allAlertGroups) 0 }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $fullname }}-observability-alerts
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: prometheus-alerts
+    {{- with $promRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    {{- toYaml $allAlertGroups | nindent 4 }}
+{{- end }}
 {{- end }}
 {{- end }}

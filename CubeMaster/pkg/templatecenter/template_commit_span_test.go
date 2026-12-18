@@ -74,6 +74,10 @@ func successCleanup() *cubeboxv1.CleanupTemplateResponse {
 
 func stubCommitJob(t *testing.T, stubs commitJobStubs) *jobWriteLog {
 	t.Helper()
+	// Failure diagnostics merge the prior job result before the stubbed write.
+	if !isReady() {
+		buildLogFixture(t)
+	}
 	if stubs.commit == nil {
 		stubs.commit = okCommit
 	}
@@ -301,6 +305,9 @@ func TestCommitPanicFinalizesSpans(t *testing.T) {
 
 			if got := writes.finalStatus(); got != JobStatusFailed {
 				t.Errorf("final job status = %q, want %q", got, JobStatusFailed)
+			}
+			if tc.stubs.create != nil && writes.writes[len(writes.writes)-1]["phase"] != JobPhaseRegistering {
+				t.Error("registration panic was attributed to the snapshot phase")
 			}
 			for name, want := range tc.wantStatus {
 				span := spanNamed(t, rec, name)

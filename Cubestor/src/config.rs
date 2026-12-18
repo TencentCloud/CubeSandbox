@@ -54,6 +54,8 @@ pub struct CommonConfig {
     pub control_socket: Option<ListenAddr>,
     /// Per-request iops, throughput, latency, and error counters. On by default.
     pub metrics: bool,
+    /// Per-worker I/O stage latency profiling (HDR histograms). Off by default.
+    pub perf: bool,
     /// HTTP /metrics listen address (default 127.0.0.1:19092; empty or "off" disables).
     pub metrics_listen: Option<SocketAddr>,
     /// True when metrics-listen was explicitly set via config, CLI, or env.
@@ -182,6 +184,7 @@ const COMMON_KEYS: &[&str] = &[
     "stats-file",
     "control-socket",
     "metrics",
+    "perf",
     "metrics-listen",
     "multi-instance",
     "verify-policy",
@@ -265,14 +268,23 @@ const DEFAULT_NBD_LISTEN: &str = "127.0.0.1:10809";
 const DEFAULT_NVME_LISTEN: &str = "127.0.0.1:4420";
 
 pub fn load(args: &[String]) -> std::result::Result<(AppConfig, RuntimeFlags), String> {
+    load_with_errno(args).map_err(|err| err.message)
+}
+
+/// Preserve file I/O errors for cubestorcli; syntax and option errors are EINVAL.
+pub fn load_with_errno(args: &[String]) -> Result<(AppConfig, RuntimeFlags)> {
     let mut sections = Sections::default();
     let mut runtime = RuntimeFlags::default();
-    let config_path = find_config_path(args)?;
+    let config_path = find_config_path(args).map_err(Error::einval)?;
     if let Some(path) = config_path {
-        parse_file(&path, &mut sections)?;
+        let bytes =
+            fs::read(&path).map_err(|e| Error::from_io(&format!("read {}", path.display()), e))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| Error::einval(format!("read {}: invalid UTF-8: {e}", path.display())))?;
+        parse_file(&path, &text, &mut sections).map_err(Error::einval)?;
     }
-    apply_args(args, &mut sections, &mut runtime)?;
-    assemble(sections, runtime)
+    apply_args(args, &mut sections, &mut runtime).map_err(Error::einval)?;
+    assemble(sections, runtime).map_err(Error::einval)
 }
 
 fn find_config_path(args: &[String]) -> std::result::Result<Option<PathBuf>, String> {
@@ -294,8 +306,7 @@ fn find_config_path(args: &[String]) -> std::result::Result<Option<PathBuf>, Str
     Ok(found)
 }
 
-fn parse_file(path: &Path, sections: &mut Sections) -> std::result::Result<(), String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+fn parse_file(path: &Path, text: &str, sections: &mut Sections) -> std::result::Result<(), String> {
     let mut current = "common";
     for (lineno, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim();
@@ -471,6 +482,10 @@ fn apply_flag(
         "metrics" => {
             let v = inline.unwrap_or_else(|| "true".into());
             insert(sections, "common", "metrics".into(), v, "command line")?;
+        }
+        "perf" => {
+            let v = inline.unwrap_or_else(|| "true".into());
+            insert(sections, "common", "perf".into(), v, "command line")?;
         }
         "metrics-listen" => {
             let v = take_val(args, i, inline, "--metrics-listen")?;
@@ -702,6 +717,10 @@ fn assemble(
     let metrics = match sections.common.get("metrics") {
         Some(v) => parse_bool(v)?,
         None => true,
+    };
+    let perf = match sections.common.get("perf") {
+        Some(v) => parse_bool(v)?,
+        None => false,
     };
     let env_metrics_listen = std::env::var("CUBESTOR_METRICS_LISTEN").ok();
     let raw_metrics_listen = sections
@@ -1009,6 +1028,7 @@ fn assemble(
                 stats_file,
                 control_socket,
                 metrics,
+                perf,
                 metrics_listen,
                 metrics_listen_explicit,
                 multi_instance,
@@ -1875,10 +1895,16 @@ mod tests {
         let (cfg, _) = super::load(&flagged).unwrap();
         assert!(cfg.common.metrics);
 
-        let mut multi = base;
+        let mut multi = base.clone();
         multi.push("--multi-instance".into());
         let (cfg, _) = super::load(&multi).unwrap();
         assert!(cfg.common.multi_instance);
+        assert!(!cfg.common.perf);
+
+        let mut perf_on = base;
+        perf_on.push("--perf".into());
+        let (cfg, _) = super::load(&perf_on).unwrap();
+        assert!(cfg.common.perf);
 
         let debug = vec![
             "cubestord".to_string(),
@@ -2275,5 +2301,20 @@ sync-bandwidth = 100M
                 assert!(err.contains(key), "{err}");
             }
         }
+    }
+
+    #[test]
+    fn load_with_errno_treats_invalid_utf8_config_as_einval() {
+        let path =
+            std::env::temp_dir().join(format!("cubestor-invalid-utf8-{}.conf", std::process::id()));
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        let args = [
+            "cubestorcli".into(),
+            "--config".into(),
+            path.display().to_string(),
+        ];
+        let err = super::load_with_errno(&args).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(err.errno, libc::EINVAL, "{err}");
     }
 }

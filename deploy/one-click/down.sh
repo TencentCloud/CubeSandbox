@@ -35,7 +35,8 @@ for _obs_unit in \
   cube-sandbox-grafana.service \
   cube-sandbox-loki.service \
   cube-sandbox-elasticsearch.service \
-  cube-sandbox-prometheus.service; do
+  cube-sandbox-prometheus.service \
+  cube-sandbox-alertmanager.service; do
   if systemctl is-active --quiet "${_obs_unit}" 2>/dev/null ||
      systemctl is-enabled "${_obs_unit}" >/dev/null 2>&1; then
     systemctl stop "${_obs_unit}" 2>/dev/null || true

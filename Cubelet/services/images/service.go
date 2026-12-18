@@ -36,6 +36,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	cubeimages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 var _ images.ImagesServer = (*service)(nil)
@@ -221,6 +222,21 @@ func (s *service) CreateImage(ctx context.Context, req *images.CreateImageReques
 	defer func() { span.EndCode(int(rsp.GetRet().GetRetCode())) }()
 
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
+	logFields := CubeLog.Fields{}
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		for _, v := range md.Get(cubebox.BuildJobMetadata) {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				logFields["job_id"] = trimmed
+				break
+			}
+		}
+	}
+	if artifactID := strings.TrimSpace(req.GetSpec().GetAnnotations()[constants.MasterAnnotationRootfsArtifactID]); artifactID != "" {
+		logFields["artifact_id"] = artifactID
+	}
+	if len(logFields) > 0 {
+		ctx = log.WithLogger(ctx, log.G(ctx).WithFields(logFields))
+	}
 	log.G(ctx).Errorf("CreateImageRequest:requestID=%s spec=%s", req.GetRequestID(), cubeimages.SafePrintImageSpec(req.GetSpec()))
 
 	start := time.Now()
@@ -365,8 +381,7 @@ func (s *service) destroyExt4Artifact(ctx context.Context, req *images.DestroyIm
 			if errors.Is(cubestorErr, storage.ErrCubestorNotConfigured) {
 				rsp.Ret.RetMsg = constants.DestroyImageCubestorNotConfiguredMsg
 			} else if cubestorErr != nil {
-				msg := strings.ToLower(cubestorErr.Error())
-				if strings.Contains(msg, "in use") || strings.Contains(msg, "is mapped") || strings.Contains(msg, "busy") {
+				if errors.Is(cubestorErr, storage.ErrCubestorBusy) {
 					rsp.Ret.RetCode = errorcode.ErrorCode_Conflict
 				} else {
 					rsp.Ret.RetCode = errorcode.ErrorCode_Unknown

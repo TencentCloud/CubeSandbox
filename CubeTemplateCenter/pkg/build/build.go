@@ -112,6 +112,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		"template_id": req.TemplateID,
 		"image":       req.SourceImageRef,
 	})
+	ctx = log.WithLogger(ctx, logger)
 
 	reporter := NewReporter()
 	defer reporter.Close()

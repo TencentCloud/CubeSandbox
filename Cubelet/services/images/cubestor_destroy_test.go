@@ -7,6 +7,7 @@ package images
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -71,7 +72,7 @@ func TestDestroyExt4ArtifactCubestorHooks(t *testing.T) {
 	t.Run("full delete calls DeleteCubestorImageVolume and maps busy to Conflict", func(t *testing.T) {
 		storage.DeleteCubestorImageVolume = func(_ context.Context, vol string) error {
 			require.Equal(t, "img-rfs-busy", vol)
-			return errors.New("volume is mapped to a device")
+			return fmt.Errorf("delete %s: %w", vol, storage.ErrCubestorBusy)
 		}
 		rsp := svc.destroyExt4Artifact(context.Background(), &images.DestroyImageRequest{
 			Spec: &images.ImageSpec{
@@ -82,6 +83,22 @@ func TestDestroyExt4ArtifactCubestorHooks(t *testing.T) {
 			},
 		}, newRsp())
 		require.Equal(t, errorcode.ErrorCode_Conflict, rsp.Ret.RetCode)
+	})
+
+	t.Run("unstructured busy text maps to Unknown rather than Conflict", func(t *testing.T) {
+		storage.DeleteCubestorImageVolume = func(_ context.Context, vol string) error {
+			require.Equal(t, "img-rfs-text-busy", vol)
+			return errors.New("volume is mapped to a device")
+		}
+		rsp := svc.destroyExt4Artifact(context.Background(), &images.DestroyImageRequest{
+			Spec: &images.ImageSpec{
+				Image: "rfs-text-busy",
+				Annotations: map[string]string{
+					constants.MasterAnnotationRootfsImageVolume: "img-rfs-text-busy",
+				},
+			},
+		}, newRsp())
+		require.Equal(t, errorcode.ErrorCode_Unknown, rsp.Ret.RetCode)
 	})
 
 	t.Run("ErrCubestorNotConfigured reports marker while returning Success", func(t *testing.T) {

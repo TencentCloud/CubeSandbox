@@ -3,8 +3,8 @@
 # Copyright (C) 2026 Tencent. All rights reserved.
 #
 # one-click/systemd Collector for CVM nodes. See docs/guide/observability.md.
-# Metrics and logs are independent opt-in pipelines. The script does not
-# change Cubelet configuration.
+# Metrics, logs, and traces are independent opt-in pipelines. The script does
+# not change Cubelet configuration.
 set -euo pipefail
 
 OTELCOL_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -182,8 +182,20 @@ require_install_config() {
   local es_endpoint="${CUBE_LOGS_ES_ENDPOINT:-${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}}"
   require_toggle "CUBE_METRICS_COMPONENTS_ENABLED" "${CUBE_METRICS_COMPONENTS_ENABLED:-1}"
   require_toggle "CUBE_LOGS_COMPONENTS_ENABLED" "${CUBE_LOGS_COMPONENTS_ENABLED:-0}"
-  [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" || -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" || -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]] || \
-    die "set CUBE_METRICS_OTLP_HTTP_ENDPOINT, CUBE_METRICS_REMOTE_WRITE_URL, CUBE_LOGS_ES_ENDPOINT, CUBE_LOGS_OTLP_HTTP_ENDPOINT, or combine metrics + logs"
+  require_toggle "CUBE_TRACES_ENABLED" "${CUBE_TRACES_ENABLED:-0}"
+  if is_toggle_enabled "${CUBE_TRACES_ENABLED:-0}"; then
+    [[ -n "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]] || \
+      die "CUBE_TRACES_ENABLED=1 requires CUBE_TRACES_OTLP_ENDPOINT (OTLP/gRPC, e.g. http://<tempo-ip>:4417)"
+    require_http_url "CUBE_TRACES_OTLP_ENDPOINT" "${CUBE_TRACES_OTLP_ENDPOINT}"
+    if [[ -n "${CUBE_TRACES_AUTHORIZATION:-}" && -n "${CUBE_TRACES_TOKEN:-}" ]]; then
+      die "set only one of CUBE_TRACES_AUTHORIZATION and CUBE_TRACES_TOKEN"
+    fi
+    require_single_line "CUBE_TRACES_AUTHORIZATION" "${CUBE_TRACES_AUTHORIZATION:-}"
+    require_single_line "CUBE_TRACES_TOKEN" "${CUBE_TRACES_TOKEN:-}"
+    require_single_line "CUBE_TRACES_TENANT_ID" "${CUBE_TRACES_TENANT_ID:-}"
+  fi
+  [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" || -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" || -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]] || is_toggle_enabled "${CUBE_TRACES_ENABLED:-0}" || \
+    die "set a metrics, logs, or traces exporter (CUBE_METRICS_OTLP_HTTP_ENDPOINT, CUBE_METRICS_REMOTE_WRITE_URL, CUBE_LOGS_ES_ENDPOINT, CUBE_LOGS_OTLP_HTTP_ENDPOINT, or CUBE_TRACES_ENABLED=1)"
   if [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" && -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" ]]; then
     die "set only one of CUBE_METRICS_OTLP_HTTP_ENDPOINT and CUBE_METRICS_REMOTE_WRITE_URL to avoid duplicate metric ingestion"
   fi
@@ -259,6 +271,14 @@ logs_authorization() {
     printf '%s' "${CUBE_LOGS_AUTHORIZATION}"
   elif [[ -n "${CUBE_LOGS_TOKEN:-}" ]]; then
     printf 'Bearer %s' "${CUBE_LOGS_TOKEN}"
+  fi
+}
+
+traces_authorization() {
+  if [[ -n "${CUBE_TRACES_AUTHORIZATION:-}" ]]; then
+    printf '%s' "${CUBE_TRACES_AUTHORIZATION}"
+  elif [[ -n "${CUBE_TRACES_TOKEN:-}" ]]; then
+    printf 'Bearer %s' "${CUBE_TRACES_TOKEN}"
   fi
 }
 
@@ -389,6 +409,7 @@ write_otel_config() {
   local logs_endpoint es_endpoint es_index es_user es_password es_api_key es_tls_skip
   local logs_enabled logs_exporter_name logs_auth logs_tenant sandbox_glob
   local file_start_at need_file_storage components_logs component_targets entry component directory target receivers
+  local traces_endpoint metrics_exporter_name
   cluster="$(cluster_id)"
   metrics_url="${CUBE_METRICS_REMOTE_WRITE_URL:-}"
   metrics_otlp_endpoint="${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}"
@@ -430,13 +451,33 @@ write_otel_config() {
   if is_toggle_enabled "${CUBE_METRICS_COMPONENTS_ENABLED:-1}"; then
     component_targets="$(component_metrics_targets)"
   fi
+  traces_endpoint=""
+  if is_toggle_enabled "${CUBE_TRACES_ENABLED:-0}"; then
+    traces_endpoint="${CUBE_TRACES_OTLP_ENDPOINT%/}"
+  fi
+  metrics_exporter_name=""
+  if [[ -n "${metrics_url}" ]]; then
+    metrics_exporter_name="prometheus_remote_write"
+  elif [[ -n "${metrics_otlp_endpoint}" ]]; then
+    metrics_exporter_name="otlp_http/metrics"
+  fi
   need_file_storage="false"
-  if [[ "${logs_enabled}" == "true" || -n "${metrics_otlp_endpoint}" ]]; then
+  if [[ "${logs_enabled}" == "true" || -n "${metrics_otlp_endpoint}" || -n "${traces_endpoint}" ]]; then
     need_file_storage="true"
   fi
   mkdir -p "$(dirname "${destination}")"
   {
     printf 'receivers:\n'
+    if [[ -n "${traces_endpoint}" ]]; then
+      cat <<EOF
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+EOF
+    fi
     if [[ -n "${metrics_url}" || -n "${metrics_otlp_endpoint}" ]]; then
       cat <<EOF
   hostmetrics:
@@ -574,7 +615,7 @@ processors:
     timeout: 2s
     send_batch_size: 1024
 EOF
-    if [[ -n "${metrics_otlp_endpoint}" ]]; then
+    if [[ -n "${metrics_otlp_endpoint}" || ( -n "${traces_endpoint}" && -n "${metrics_url}" ) ]]; then
       cat <<EOF
   resource/metrics:
     attributes:
@@ -634,7 +675,63 @@ EOF
         action: insert
 EOF
     fi
+    if [[ -n "${traces_endpoint}" ]]; then
+      cat <<EOF
+  resource/traces:
+    attributes:
+      - key: cubesandbox.cluster.id
+        value: $(yaml_dquote "${cluster}")
+        action: upsert
+      - key: host.name
+        value: $(yaml_dquote "${node_value}")
+        action: upsert
+EOF
+    fi
+    if [[ -n "${traces_endpoint}" && -n "${metrics_exporter_name}" ]]; then
+      cat <<EOF
+connectors:
+  spanmetrics:
+    histogram:
+      explicit:
+        buckets: [5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2500ms, 5s, 10s, 30s, 60s, 300s]
+    metrics_flush_interval: 15s
+EOF
+    fi
     printf 'exporters:\n'
+    if [[ -n "${traces_endpoint}" ]]; then
+      cat <<EOF
+  otlp/traces:
+    endpoint: $(yaml_dquote "${traces_endpoint}")
+EOF
+      # The gRPC exporter negotiates TLS unless told otherwise, even for http://.
+      if [[ "${traces_endpoint}" == http://* ]]; then
+        cat <<EOF
+    tls:
+      insecure: true
+EOF
+      fi
+      local traces_auth traces_tenant
+      traces_auth="$(traces_authorization)"
+      traces_tenant="${CUBE_TRACES_TENANT_ID:-}"
+      if [[ -n "${traces_auth}" || -n "${traces_tenant}" ]]; then
+        printf '    headers:\n'
+        if [[ -n "${traces_auth}" ]]; then
+          printf '      Authorization: %s\n' "$(yaml_dquote "${traces_auth}")"
+        fi
+        if [[ -n "${traces_tenant}" ]]; then
+          printf '      X-Scope-OrgID: %s\n' "$(yaml_dquote "${traces_tenant}")"
+        fi
+      fi
+      cat <<EOF
+    sending_queue:
+      enabled: true
+      storage: file_storage
+      queue_size: 1000
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 0
+EOF
+    fi
     if [[ -n "${metrics_url}" ]]; then
       cat <<EOF
   prometheus_remote_write:
@@ -830,6 +927,22 @@ EOF
       exporters: [${logs_exporter_name}]
 EOF
     fi
+    if [[ -n "${traces_endpoint}" ]]; then
+      cat <<EOF
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/traces, batch]
+      exporters: [otlp/traces${metrics_exporter_name:+, spanmetrics}]
+EOF
+      if [[ -n "${metrics_exporter_name}" ]]; then
+        cat <<EOF
+    metrics/spanmetrics:
+      receivers: [spanmetrics]
+      processors: [memory_limiter, resource/metrics, batch]
+      exporters: [${metrics_exporter_name}]
+EOF
+      fi
+    fi
   } > "${destination}.tmp"
   mv "${destination}.tmp" "${destination}"
 }
@@ -889,6 +1002,9 @@ EOF
     else
       log "logs: reading sandbox (${CUBE_LOGS_SANDBOX_ID:-*}) records from ${CUBE_LOGS_FILE_START_AT:-beginning} and exporting with OTLP/HTTP as node=${node}"
     fi
+  fi
+  if is_toggle_enabled "${CUBE_TRACES_ENABLED:-0}"; then
+    log "traces: receiving OTLP/gRPC on 127.0.0.1:4317 and OTLP/HTTP on 127.0.0.1:4318, exporting to ${CUBE_TRACES_OTLP_ENDPOINT%/} as node=${node}"
   fi
 }
 
