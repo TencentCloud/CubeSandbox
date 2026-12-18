@@ -1493,11 +1493,11 @@ data:
         editable: true
         jsonData:
           serviceMap:
-            datasourceUid: prometheus
+            datasourceUid: cubesandbox-prometheus
           nodeGraph:
             enabled: true
           tracesToMetrics:
-            datasourceUid: prometheus
+            datasourceUid: cubesandbox-prometheus
             spanStartTimeShift: "-5m"
             spanEndTimeShift: "5m"
             tags:
@@ -1516,7 +1516,7 @@ data:
             filterByTraceID: false
             filterBySpanID: false
             customQuery: true
-            query: '{cluster=~".+"} |= "$${__trace.id}"'
+            query: '{cubesandbox_cluster_id=~".+"} |= "$${__trace.id}"'
 {{- end }}
 {{- end }}
   dashboards.yaml: |

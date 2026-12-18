@@ -643,7 +643,7 @@ grep -Fq 'url: "$${__value.raw}"' "${graf_corr}/provisioning/datasources/cubesan
   fail "Loki derivedFields URL must escape dollar for Grafana provisioning"
 grep -Fq 'tracesToLogsV2:' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
   fail "Tempo datasource must include tracesToLogsV2 when Loki is enabled"
-grep -Fq 'query: '\''{cluster=~".+"} |= "$${__trace.id}"'\''' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+grep -Fq 'query: '\''{cubesandbox_cluster_id=~".+"} |= "$${__trace.id}"'\''' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
   fail "Tempo tracesToLogsV2 query must escape dollar for Grafana provisioning"
 grep -Fq 'tracesToMetrics:' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
   fail "Tempo datasource must include tracesToMetrics"

@@ -666,7 +666,7 @@ EOF
         filterByTraceID: false
         filterBySpanID: false
         customQuery: true
-        query: '{cluster=~".+"} |= "$${__trace.id}"'
+        query: '{cubesandbox_cluster_id=~".+"} |= "$${__trace.id}"'
 EOF
     fi
     append_http_header_names_yaml "${datasource_file}" "${traces_auth}" "${traces_tenant}"
@@ -910,7 +910,7 @@ EOF
     traces_auth="$(traces_authorization)"
     traces_tenant="${CUBE_TRACES_TENANT_ID:-}"
     if logs_enabled && [[ "$(logs_backend)" == "loki" ]]; then
-      tempo_logs_json=',"tracesToLogsV2":{"datasourceUid":"loki","spanStartTimeShift":"-5m","spanEndTimeShift":"5m","filterByTraceID":false,"filterBySpanID":false,"customQuery":true,"query":"{cluster=~\".+\"} |= \"${__trace.id}\""}'
+      tempo_logs_json=',"tracesToLogsV2":{"datasourceUid":"loki","spanStartTimeShift":"-5m","spanEndTimeShift":"5m","filterByTraceID":false,"filterBySpanID":false,"customQuery":true,"query":"{cubesandbox_cluster_id=~\".+\"} |= \"${__trace.id}\""}'
     fi
     cat > "${datasource_payload}" <<EOF
 {"name":"Tempo","type":"tempo","uid":"tempo","access":"proxy",

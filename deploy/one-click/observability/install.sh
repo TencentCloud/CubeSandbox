@@ -436,7 +436,7 @@ install_auto() {
       ;;
     cvm)
       log "one-click observability mode: cvm (role=${deploy_role})"
-      install_cvm install
+      install_cvm install "${has_external_endpoints}"
       ;;
     auto|"")
       if [[ "${deploy_role}" == "compute" ]]; then
