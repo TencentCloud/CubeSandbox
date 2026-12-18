@@ -406,10 +406,16 @@ local 后端用 `local export`，或者配置成 local 之后直接 `export`。�
 | --- | --- | --- |
 | `--unix` / `-U` | 配置里的控制套接字 | 控制套接字路径 |
 | `--listen` | 同上 | 控制通道的 TCP |
-| `--export` | 全部卷 | 只留一个名字 |
+| `--export` | 全部卷 | 只留一个卷名（仅卷统计视图） |
 | `--interval` / `--watch` | 只打一次累计表 | 秒。先累计，再按间隔打速率 |
 | `--count` | 不限 | 打完 N 张表停止。大于 1 必须有 interval |
 | `--source` | `all` | `all`、`frontend`、`backend`、`nbd` |
 | `--timestamp` | 间隔模式自带时间 | 单次表也打本地时间 |
+| `--perf` | false | 切换到按工作线程 × IO 阶段的 `p50/p90/p99` 耗时拆解表（顶部附阶段图例，末行为 `ALL` 汇总） |
+| `--perf-on` | false | 通过控制通道在线开启守护进程的阶段级 perf 采集 |
+| `--perf-off` | false | 通过控制通道在线关闭守护进程的阶段级 perf 采集 |
+| `--perf-reset` | false | 重置守护进程的阶段级 perf 直方图 |
+| `--op` | `all` | 仅与 `--perf` 配合，按请求类型过滤：`all`、`read`、`write`、`flush`、`other` |
+| `--all-stages` | false | 仅与 `--perf` 配合，强制显示全部阶段列（包括未触发的 `throttle`） |
 
 `--unix` 和 `--listen` 不能同时给。

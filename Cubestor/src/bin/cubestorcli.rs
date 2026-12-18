@@ -11113,13 +11113,23 @@ Read live counters from the daemon control socket. Without --unix or
 cumulative tables. An interval prints that table once, then one rate table
 per sample. Counters stay at zero unless cubestord was started with metrics.
 
+With --perf, prints a per-worker I/O stage latency breakdown (p50/p90/p99
+in microseconds). Stage profiling is off by default and can be toggled at
+runtime via --perf-on / --perf-off or started with cubestord --perf.
+
   --unix PATH, -U PATH  Control socket.
   --listen ADDR:PORT    Control TCP address.
-  --export NAME         One volume.
+  --export NAME         One volume (volume stats view only).
   --interval SEC        Sample period. --watch is the same flag.
   --count N             Stop after N tables. Greater than 1 needs --interval.
   --source NAME         all, frontend, backend, or nbd. Default all.
   --timestamp           Print the local time on a one-shot table too.
+  --perf                Show per-worker I/O stage p50/p90/p99 latency table.
+  --perf-on             Enable daemon stage-level perf collection at runtime.
+  --perf-off            Disable daemon stage-level perf collection at runtime.
+  --perf-reset          Reset daemon stage-level perf histograms.
+  --op NAME             Filter --perf by op: all, read, write, flush, or other.
+  --all-stages          Always show all stage columns (including throttle).
 ";
 
 const NBD_EXPORT_HELP: &str = "\
@@ -11487,8 +11497,14 @@ fn cmd_stats(args: &[String]) {
     let mut export = None;
     let mut interval = None;
     let mut count = None;
-    let mut source = StatsSource::All;
+    let mut source = None;
     let mut timestamp = false;
+    let mut perf_view = false;
+    let mut perf_on = false;
+    let mut perf_off = false;
+    let mut perf_reset = false;
+    let mut op_filter: Option<&str> = None;
+    let mut all_stages = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -11502,8 +11518,14 @@ fn cmd_stats(args: &[String]) {
                 interval = Some(need(args, &mut i));
             }
             "--count" => count = Some(need(args, &mut i)),
-            "--source" => source = parse_stats_source(need(args, &mut i)),
+            "--source" => source = Some(parse_stats_source(need(args, &mut i))),
             "--timestamp" => timestamp = true,
+            "--perf" => perf_view = true,
+            "--perf-on" => perf_on = true,
+            "--perf-off" => perf_off = true,
+            "--perf-reset" => perf_reset = true,
+            "--op" => op_filter = Some(need(args, &mut i)),
+            "--all-stages" => all_stages = true,
             other => die(format!("unknown option '{other}'")),
         }
         i += 1;
@@ -11511,8 +11533,65 @@ fn cmd_stats(args: &[String]) {
     if unix.is_some() && listen.is_some() {
         die("--unix and --listen are mutually exclusive");
     }
+    if perf_on && perf_off {
+        die("--perf-on and --perf-off are mutually exclusive");
+    }
+    if let Some(op) = op_filter {
+        if !perf_view {
+            die("stats --op requires --perf");
+        }
+        if op != "all" && cubestor::perf::OpKind::parse(op).is_none() {
+            die(format!(
+                "stats --op must be all, read, write, flush, or other, not '{op}'"
+            ));
+        }
+    }
+    if all_stages && !perf_view {
+        die("stats --all-stages requires --perf");
+    }
+    if perf_view && export.is_some() {
+        die("stats --perf cannot be combined with --export");
+    }
+    if perf_view && source.is_some() {
+        die("stats --perf cannot be combined with --source");
+    }
+    let perf_control_only = !perf_view && (perf_on || perf_off || perf_reset);
+    if perf_control_only
+        && (interval.is_some()
+            || count.is_some()
+            || timestamp
+            || export.is_some()
+            || source.is_some())
+    {
+        die(
+            "stats --perf-on/--perf-off/--perf-reset without --perf cannot be combined with --interval, --count, --timestamp, --export, or --source",
+        );
+    }
     let unix = pick(unix.or(listen), default_control())
         .unwrap_or_else(|| die("stats needs --unix or --listen"));
+
+    if perf_on {
+        let _ = fetch_control(unix, "PERF ON\n");
+        if !perf_view {
+            say!("perf enabled");
+        }
+    }
+    if perf_off {
+        let _ = fetch_control(unix, "PERF OFF\n");
+        if !perf_view {
+            say!("perf disabled");
+        }
+    }
+    if perf_reset {
+        let _ = fetch_control(unix, "PERF RESET\n");
+        if !perf_view {
+            say!("perf reset");
+        }
+    }
+    if !perf_view && (perf_on || perf_off || perf_reset) {
+        return;
+    }
+
     let interval = match interval {
         None => None,
         Some(raw) => {
@@ -11540,6 +11619,51 @@ fn cmd_stats(args: &[String]) {
             Some(n)
         }
     };
+
+    if perf_view {
+        let op_name = op_filter.unwrap_or("all");
+        let cmd = if op_name == "all" {
+            "PERF\n".to_string()
+        } else {
+            format!("PERF {op_name}\n")
+        };
+        let mut previous: Option<(PerfSample, std::time::Instant)> = None;
+        let mut reports = 0u64;
+        loop {
+            let text = fetch_control(unix, &cmd);
+            let sample = parse_perf_sample(&text);
+            let (prev, elapsed) = match &previous {
+                None => (None, 0.0),
+                Some((prev, at)) => (Some(prev), at.elapsed().as_secs_f64().max(0.001)),
+            };
+            let stamp = if timestamp || interval.is_some() {
+                Some(local_hms())
+            } else {
+                None
+            };
+            print!(
+                "{}",
+                render_perf_table(
+                    &sample,
+                    prev,
+                    elapsed,
+                    op_name,
+                    all_stages,
+                    reports == 0,
+                    stamp.as_deref(),
+                )
+            );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            reports += 1;
+            if count == Some(reports) || interval.is_none() {
+                return;
+            }
+            previous = Some((sample, std::time::Instant::now()));
+            thread::sleep(Duration::from_secs_f64(interval.unwrap()));
+        }
+    }
+
+    let source = source.unwrap_or(StatsSource::All);
     let mut previous: Option<(Sample, std::time::Instant)> = None;
     let mut reports = 0u64;
     loop {
@@ -11566,6 +11690,332 @@ fn cmd_stats(args: &[String]) {
         previous = Some((sample, std::time::Instant::now()));
         thread::sleep(Duration::from_secs_f64(interval.unwrap()));
     }
+}
+
+fn validate_control_response(unix: &str, text: &str) -> Result<(), (i32, String)> {
+    if let Some(rest) = text.strip_prefix("error ") {
+        return Err((libc::EIO, rest.trim().to_string()));
+    }
+    if !text.starts_with("ok\n") {
+        return Err((
+            libc::EPROTO,
+            format!("{unix}: not a cubestor control socket"),
+        ));
+    }
+    if !text.ends_with("\nend\n") {
+        return Err((libc::EPROTO, format!("{unix}: truncated control response")));
+    }
+    Ok(())
+}
+
+fn fetch_control(unix: &str, cmd: &str) -> String {
+    let mut sock = connect_endpoint(unix);
+    sock.write_all(cmd.as_bytes())
+        .unwrap_or_else(|e| die_io(format!("write {unix}"), e));
+    let mut text = String::new();
+    sock.read_to_string(&mut text)
+        .unwrap_or_else(|e| die_io(format!("read {unix}"), e));
+    if let Err((errno, msg)) = validate_control_response(unix, &text) {
+        die_errno(errno, msg);
+    }
+    text
+}
+
+struct PerfStageSample {
+    count: u64,
+    buckets: [u64; cubestor::perf::HIST_BUCKETS],
+}
+
+impl Default for PerfStageSample {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            buckets: [0u64; cubestor::perf::HIST_BUCKETS],
+        }
+    }
+}
+
+impl PerfStageSample {
+    fn add_assign(&mut self, other: &Self) {
+        self.count = self.count.saturating_add(other.count);
+        for (dst, &src) in self.buckets.iter_mut().zip(other.buckets.iter()) {
+            *dst = dst.saturating_add(src);
+        }
+    }
+
+    fn delta_from(&self, prev: Option<&Self>) -> Self {
+        let Some(prev) = prev else {
+            return Self {
+                count: self.count,
+                buckets: self.buckets,
+            };
+        };
+        let mut out = Self {
+            count: self.count.saturating_sub(prev.count),
+            buckets: [0u64; cubestor::perf::HIST_BUCKETS],
+        };
+        for (i, dst) in out.buckets.iter_mut().enumerate() {
+            *dst = self.buckets[i].saturating_sub(prev.buckets[i]);
+        }
+        out
+    }
+}
+
+struct PerfWorkerSample {
+    name: String,
+    stages: [PerfStageSample; cubestor::perf::STAGE_COUNT],
+}
+
+struct PerfSample {
+    enabled: bool,
+    workers: Vec<PerfWorkerSample>,
+}
+
+fn stage_index_by_name(name: &str) -> Option<usize> {
+    cubestor::perf::STAGE_NAMES.iter().position(|&s| s == name)
+}
+
+fn parse_perf_sample(text: &str) -> PerfSample {
+    let mut enabled = false;
+    let mut workers: Vec<PerfWorkerSample> = Vec::new();
+    for line in text.lines() {
+        if line == "ok" || line == "end" || line.is_empty() {
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("enabled ") {
+            enabled = val.trim() == "1";
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("worker ") {
+            workers.push(PerfWorkerSample {
+                name: name.trim().to_string(),
+                stages: std::array::from_fn(|_| PerfStageSample::default()),
+            });
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("stage ") {
+            let Some(worker) = workers.last_mut() else {
+                continue;
+            };
+            let mut parts = rest.split_whitespace();
+            let Some(stage_name) = parts.next() else {
+                continue;
+            };
+            let Some(stage_idx) = stage_index_by_name(stage_name) else {
+                continue;
+            };
+            let stage = &mut worker.stages[stage_idx];
+            for field in parts {
+                if let Some(c) = field.strip_prefix("count=") {
+                    if let Ok(n) = c.parse::<u64>() {
+                        stage.count = stage.count.saturating_add(n);
+                    }
+                } else if let Some(bins) = field.strip_prefix("bins=") {
+                    for pair in bins.split(',') {
+                        if let Some((idx_s, cnt_s)) = pair.split_once(':') {
+                            if let (Ok(idx), Ok(cnt)) =
+                                (idx_s.parse::<usize>(), cnt_s.parse::<u64>())
+                            {
+                                if idx < cubestor::perf::HIST_BUCKETS {
+                                    stage.buckets[idx] = stage.buckets[idx].saturating_add(cnt);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    PerfSample { enabled, workers }
+}
+
+fn format_latency_compact(ns: u64) -> String {
+    let us = ns as f64 / 1_000.0;
+    if us < 10.0 {
+        format!("{us:.1}")
+    } else if us < 1_000.0 {
+        format!("{us:.0}")
+    } else {
+        let ms = us / 1_000.0;
+        if ms < 10.0 {
+            format!("{ms:.1}m")
+        } else if ms < 1_000.0 {
+            format!("{ms:.0}m")
+        } else {
+            let s = ms / 1_000.0;
+            if s < 10.0 {
+                format!("{s:.1}s")
+            } else {
+                format!("{s:.0}s")
+            }
+        }
+    }
+}
+
+fn format_stage_percentiles(stage: &PerfStageSample) -> String {
+    let Some(p50) = cubestor::perf::percentile_ns(&stage.buckets, 50.0) else {
+        return "-".to_string();
+    };
+    let p90 = cubestor::perf::percentile_ns(&stage.buckets, 90.0).unwrap_or(p50);
+    let p99 = cubestor::perf::percentile_ns(&stage.buckets, 99.0).unwrap_or(p90);
+    format!(
+        "{}/{}/{}",
+        format_latency_compact(p50),
+        format_latency_compact(p90),
+        format_latency_compact(p99)
+    )
+}
+
+fn stage_legend_line(stage: cubestor::perf::Stage) -> &'static str {
+    use cubestor::perf::Stage;
+    match stage {
+        Stage::Proto => {
+            "  proto    frontend recv/send & user_copy (NBD/NVMe socket I/O, ublk copy)\n"
+        }
+        Stage::Lock => "  lock     waiting for page_locks / volume RwLock\n",
+        Stage::Meta => "  meta     local map/alloc/delta lookup, block allocation, CRC\n",
+        Stage::Local => "  local    local image data pread/pwrite/fallocate\n",
+        Stage::Shared => "  shared   shared store/plugin read, fallback write, shared meta load\n",
+        Stage::Copyup => "  copyup   shared-cache write-back into local image on read miss\n",
+        Stage::Flush => "  flush    metadata persist + local fdatasync (FLUSH / FUA)\n",
+        Stage::Throttle => {
+            "  throttle rate-limit defer wait (shown when triggered or with --all-stages)\n"
+        }
+        Stage::Total => "  total    end-to-end request latency on worker\n",
+    }
+}
+
+fn render_perf_table(
+    sample: &PerfSample,
+    prev: Option<&PerfSample>,
+    elapsed: f64,
+    op_name: &str,
+    all_stages: bool,
+    show_legend: bool,
+    timestamp: Option<&str>,
+) -> String {
+    use cubestor::perf::{Stage, ALL_STAGES, STAGE_COUNT};
+
+    let mut worker_deltas: Vec<(String, [PerfStageSample; STAGE_COUNT])> =
+        Vec::with_capacity(sample.workers.len());
+    let mut totals: [PerfStageSample; STAGE_COUNT] =
+        std::array::from_fn(|_| PerfStageSample::default());
+
+    for w in &sample.workers {
+        let old_w = prev.and_then(|p| p.workers.iter().find(|pw| pw.name == w.name));
+        let stages: [PerfStageSample; STAGE_COUNT] = std::array::from_fn(|idx| {
+            let d = w.stages[idx].delta_from(old_w.map(|ow| &ow.stages[idx]));
+            totals[idx].add_assign(&d);
+            d
+        });
+        worker_deltas.push((w.name.clone(), stages));
+    }
+
+    let show_throttle = all_stages || totals[Stage::Throttle.index()].count > 0;
+    let stages: Vec<Stage> = ALL_STAGES
+        .iter()
+        .copied()
+        .filter(|&s| s != Stage::Throttle || show_throttle)
+        .collect();
+
+    let mut out = String::new();
+    if show_legend {
+        out.push_str(
+            "Perf latency (us): p50/p90/p99 per stage ('-' = not triggered; 'm' = ms, 's' = s)\n",
+        );
+        for &s in &ALL_STAGES {
+            out.push_str(stage_legend_line(s));
+        }
+        if !sample.enabled {
+            out.push_str(
+                "Note: perf collection is OFF (enable with: cubestorcli stats --perf-on)\n",
+            );
+        }
+        out.push('\n');
+    }
+
+    if let Some(stamp) = timestamp {
+        out.push_str(stamp);
+        out.push_str("  ");
+    }
+    out.push_str("perf  op=");
+    out.push_str(op_name);
+    if prev.is_some() {
+        out.push_str(&format!("  interval {elapsed:.3}s\n"));
+    } else {
+        out.push_str("  cumulative\n");
+    }
+
+    if worker_deltas.is_empty() {
+        out.push_str("(no worker threads registered)\n\n");
+        return out;
+    }
+
+    let rate = prev.is_some();
+    let secs = elapsed.max(0.001);
+    let mut headers: Vec<String> = Vec::with_capacity(2 + stages.len());
+    headers.push("WORKER".to_string());
+    headers.push(if rate { "iops" } else { "ops" }.to_string());
+    for &s in &stages {
+        headers.push(s.name().to_string());
+    }
+
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(worker_deltas.len() + 1);
+    for (name, st) in &worker_deltas {
+        let mut cells = Vec::with_capacity(headers.len());
+        cells.push(name.clone());
+        let ops = st[Stage::Total.index()].count;
+        cells.push(if rate {
+            format!("{:.1}", ops as f64 / secs)
+        } else {
+            ops.to_string()
+        });
+        for &s in &stages {
+            cells.push(format_stage_percentiles(&st[s.index()]));
+        }
+        rows.push(cells);
+    }
+
+    let mut all_cells = Vec::with_capacity(headers.len());
+    all_cells.push("ALL".to_string());
+    let total_ops = totals[Stage::Total.index()].count;
+    all_cells.push(if rate {
+        format!("{:.1}", total_ops as f64 / secs)
+    } else {
+        total_ops.to_string()
+    });
+    for &s in &stages {
+        all_cells.push(format_stage_percentiles(&totals[s.index()]));
+    }
+    rows.push(all_cells);
+
+    let mut widths: Vec<usize> = headers.iter().map(String::len).collect();
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+
+    let write_row = |out: &mut String, cells: &[String]| {
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            if i == 0 {
+                out.push_str(&format!("{:<width$}", cell, width = widths[i]));
+            } else {
+                out.push_str(&format!("{:>width$}", cell, width = widths[i]));
+            }
+        }
+        out.push('\n');
+    };
+
+    write_row(&mut out, &headers);
+    for row in &rows {
+        write_row(&mut out, row);
+    }
+    out.push('\n');
+    out
 }
 
 fn parse_stats_source(raw: &str) -> StatsSource {
@@ -12563,6 +13013,87 @@ end
         assert!(interval.contains("2.0"));
         assert!(interval.contains("8.0"));
         assert!(!interval.contains("nbd"));
+    }
+
+    #[test]
+    fn perf_table_prints_legend_percentiles_and_interval_deltas() {
+        let b10 = cubestor::perf::bucket_index(10_000);
+        let b30 = cubestor::perf::bucket_index(30_000);
+        let b100 = cubestor::perf::bucket_index(100_000);
+        let text = format!(
+            "ok\nenabled 1\nworker nbd-w0\nop read\n\
+             stage proto count=10 total_ns=100000 bins={b10}:10\n\
+             stage local count=10 total_ns=300000 bins={b30}:10\n\
+             stage total count=10 total_ns=1000000 bins={b100}:10\n\
+             worker nbd-w1\nend\n"
+        );
+        let sample = parse_perf_sample(&text);
+        let table = render_perf_table(&sample, None, 0.0, "all", false, true, None);
+        assert!(
+            table.contains("Perf latency (us): p50/p90/p99 per stage"),
+            "{table}"
+        );
+        assert!(table.contains("proto    frontend recv/send"), "{table}");
+        // Legend always documents throttle so later interval tables stay self-explanatory,
+        // while the table header omits the throttle column until triggered or --all-stages.
+        assert!(table.contains("throttle rate-limit defer wait"), "{table}");
+        let header_line = table
+            .lines()
+            .find(|l| l.starts_with("WORKER"))
+            .expect("table header");
+        assert!(!header_line.contains("throttle"), "{header_line}");
+        assert!(table.contains("nbd-w0"), "{table}");
+        assert!(table.contains("nbd-w1"), "{table}");
+        assert!(table.contains("ALL"), "{table}");
+
+        let text2 = format!(
+            "ok\nenabled 1\nworker nbd-w0\nop read\n\
+             stage proto count=20 total_ns=200000 bins={b10}:20\n\
+             stage local count=20 total_ns=600000 bins={b30}:20\n\
+             stage throttle count=2 total_ns=200000 bins={b100}:2\n\
+             stage total count=20 total_ns=2000000 bins={b100}:20\n\
+             worker nbd-w1\nend\n"
+        );
+        let next = parse_perf_sample(&text2);
+        let interval = render_perf_table(
+            &next,
+            Some(&sample),
+            2.0,
+            "all",
+            false,
+            false,
+            Some("12:00:00"),
+        );
+        assert!(
+            interval.contains("12:00:00  perf  op=all  interval 2.000s"),
+            "{interval}"
+        );
+        assert!(interval.contains("iops"), "{interval}");
+        assert!(interval.contains("throttle"), "{interval}");
+        assert!(interval.contains("5.0"), "{interval}");
+    }
+
+    #[test]
+    fn control_response_rejects_truncated_and_invalid_replies() {
+        assert!(validate_control_response("/run/test.sock", "ok\nenabled 1\nend\n").is_ok());
+        assert_eq!(
+            validate_control_response("/run/test.sock", "ok\nenabled 1\nworker nbd-w0\n")
+                .unwrap_err()
+                .0,
+            libc::EPROTO
+        );
+        assert_eq!(
+            validate_control_response("/run/test.sock", "error bad op\n")
+                .unwrap_err()
+                .0,
+            libc::EIO
+        );
+        assert_eq!(
+            validate_control_response("/run/test.sock", "garbage\n")
+                .unwrap_err()
+                .0,
+            libc::EPROTO
+        );
     }
 
     #[test]
