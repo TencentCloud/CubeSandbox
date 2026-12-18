@@ -19,7 +19,8 @@ import uuid
 
 def arguments(argv):
     parser = argparse.ArgumentParser(prog="cubebench.sh delete-bench", description=__doc__)
-    parser.add_argument("--population", type=int, required=True, help="running benchmark sandboxes per wave")
+    parser.add_argument("--population", type=int, required=True,
+                        help="running sandboxes per wave (below 50, set --levels to fit the population)")
     parser.add_argument("--levels", default="1,5,10,20,50", help="comma-separated delete counts (default 1,5,10,20,50)")
     parser.add_argument("--rounds", type=int, default=3, help="waves per level (default 3)")
     parser.add_argument("--template", default=os.getenv("CUBE_TEMPLATE_ID"), help="ready template ID or alias")
