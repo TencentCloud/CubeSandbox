@@ -31,7 +31,7 @@ lang: zh-CN
 | `cubetemplatecenter` | 模板镜像构建与产物处理 |
 | `cubelet` | 单节点运行时工作流与生命周期锁 |
 | `cube-shim` | 单沙箱 VMM 启动、引导或恢复、容器启动 |
-| `cube-proxy` | 携带已采样 W3C `traceparent` 的 HTTP 数据面请求 |
+| `cube-proxy` | 携带已采样 W3C `traceparent` 的 HTTP 和 gRPC 数据面请求 |
 
 containerd 插桩还会记录 Task、RPC 和传输等 span，归属到对应调用方服务名下。CubeOps 当前不上报 span。
 
@@ -113,7 +113,7 @@ OTEL_TRACES_SAMPLER_ARG=0.1
 
 ### CubeProxy 与 Rust `envd` 数据面追踪
 
-- **CubeProxy**：通过内置可观测栈开启追踪后会自动接入 Collector，无需额外配置。CubeProxy 会为常规 HTTP(S) 入口上携带已采样 W3C `traceparent` 的请求记录 span 并向沙箱透传子上下文（`9090` 专用 gRPC 入口不产生 CubeProxy span）。如需绕过 Collector 单独指向外部明文 `http://` OTLP/HTTP JSON 接收端，可设置 `CUBE_PROXY_OTEL_ENDPOINT`（one-click；升级时设为空值 `CUBE_PROXY_OTEL_ENDPOINT=` 可恢复默认）或 `cubeProxy.tracing.endpoint`（Helm，需填写完整集群域名）。可选调优项：`CUBE_PROXY_OTEL_SERVICE_NAME`、`CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`、`CUBE_PROXY_OTEL_TIMEOUT_MS`（Helm 对应 `cubeProxy.tracing.{serviceName,flushIntervalMs,timeoutMs}`）。
+- **CubeProxy**：通过内置可观测栈开启追踪后会自动接入 Collector，无需额外配置。CubeProxy 会为常规 HTTP(S) 入口以及专用 gRPC 入口（默认 `9090`）上携带已采样 W3C `traceparent` 的请求记录 span 并向沙箱透传子上下文；gRPC span 会从响应尾部或响应头读取最终的 gRPC 状态，对 CubeProxy 生成的错误通过 `cube.grpc.error_source` 区分代理拒绝（`proxy`）和上游传输失败（`upstream_transport`），并使用路由模板作为 span 名称（不记录原始 RPC 路径或消息）。如需绕过 Collector 单独指向外部明文 `http://` OTLP/HTTP JSON 接收端，可设置 `CUBE_PROXY_OTEL_ENDPOINT`（one-click；升级时设为空值 `CUBE_PROXY_OTEL_ENDPOINT=` 可恢复默认）或 `cubeProxy.tracing.endpoint`（Helm，需填写完整集群域名）。可选调优项：`CUBE_PROXY_OTEL_SERVICE_NAME`、`CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`、`CUBE_PROXY_OTEL_TIMEOUT_MS`（Helm 对应 `cubeProxy.tracing.{serviceName,flushIntervalMs,timeoutMs}`）。
 - **Rust `envd`**：不受控制面追踪开关控制。如需启用，请在沙箱内 `envd` 启动环境中设置 `CUBE_ENVD_OTEL_ENDPOINT` 为沙箱可达的 OTLP/HTTP protobuf 地址（如 `http://<receiver>:4318/v1/traces`）。请求携带已采样 `traceparent`（例如由 CubeProxy 透传）时，会生成对应的 `envd` server span。
 
 ### 高级：不经 Collector 直接导出
