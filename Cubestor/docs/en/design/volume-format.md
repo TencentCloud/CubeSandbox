@@ -119,6 +119,12 @@ Multi-byte fields use the creator's native byte order. The `u32` at offset 0 mus
 | 100 | u64 | `chunk_meta_offset` |
 | 108 | u64 | `chunk_meta_bytes` |
 | 116 | u64 | `local_header_begin` |
+| 124 | u32 | `global_cache_policy`: template policy, 0 `inherit`, 1 `writeback`, 2 `writebehind`, 3 `writearound` |
+| 128 | u32 | `global_cache_writebehind_threshold`: template threshold in bytes, 0 to inherit, otherwise 4 KiB–8 MiB in 4 KiB steps |
+
+Both backends use these eight bytes for the v1 cache template. No version bump or feature bit is required. Older writers may clear the template when rewriting the header; see [upgrade and rollback](../operations/upgrade.md).
+
+`create` and `import` write a new template; `clone` derives it from the parent's Global Header, never its Local Header. Each initializes the new local copy, if any, from the resulting template. A shared-only clone stores its template in the shared image even though the local-header page is empty.
 
 `data_begin` is not stored. Chunk 0 data starts at `chunk_meta_offset + chunk_meta_bytes`. Chunk `i` data starts at `chunk_meta_offset + i * stride + chunk_meta_bytes`. `chunk_meta_bytes` must cover the map, both bitmaps, the CRC table when `DATA_VERIFY` is set, and their alignment padding. A larger aligned value is an unrecognized tail: the map, bitmaps, and CRC are still read from the start of the region by fixed offsets, and data begins after the stored length. A smaller value is rejected.
 
@@ -159,6 +165,14 @@ Shared images leave this page as an all-zero hole. Byte order and image identity
 | 596 | u64 | Last metadata write time |
 | 604 | u64 | Last copy-up time |
 | 612 | u64 | Clone time, 0 if this file was not cloned |
+| 620 | u32 | `local_cache_policy`: 0 `inherit`, 1 `writeback`, 2 `writebehind`, 3 `writearound` |
+| 624 | u32 | `local_cache_writebehind_threshold`: bytes, 0 to inherit, otherwise 4 KiB–8 MiB in 4 KiB steps |
+
+These offsets and encodings are unchanged. The fields store raw overrides for this local copy. At open, zero, an unknown policy, or an invalid threshold falls back independently to the daemon default without rewriting the field or consulting the Global Header. `sync` does not promote these values into the shared template.
+
+`load_image_bytes` requires the input to include the complete 4096-byte page at `local_header_begin`, even for shared images. Only a full zero page denotes an absent Local Header. Call `header_load` to decode just the Global Header.
+
+When `check --fix` can safely rebuild a Local Header, it preserves both raw values from a valid local layout, including explicit zeroes. If the page is missing (all zeroes) or its layout is unusable, the rebuild uses the template. A short read or I/O error is not a missing header; repair stops.
 
 `alloc_loaded_pages` is a contiguous prefix of allocation-bitmap pages starting at chunk 0. One page is `block_size` bytes. The maximum is the per-chunk page count multiplied by `chunk_count`.
 
@@ -167,8 +181,13 @@ Local flags:
 - `FOLLOW` (`0x1`): an unchanged page may be read from the local parent.
 - `DELTA` (`0x2`): cloned from a `FULL` baseline. Sync publishes only delta blocks set after the clone.
 - `FALLBACK` (`0x4`): device writes temporarily use the shared file because local space is low.
+- `RECLAIMABLE` (`0x8`): local layer holds no unpublished private writes and is eligible for level-2 reclaim when its shared baseline is `FULL` (requires `READONLY`; writable volumes cannot carry `RECLAIMABLE`; automatically set together with `READONLY` on `sync` and overlay `import`, and explicitly controllable via `prepare` / `set-local-flags` and `clear-local-flags`; normal `check --fix` preserves valid `READONLY | RECLAIMABLE` flags and clears `RECLAIMABLE` only when inconsistent, such as without `READONLY` or on a local-backend image, while `shared-cache` read copy-ups preserve it).
+- `READONLY` (`0x10`): volume-level read-only policy marker that advertises the export read-only to frontends, rejects device writes (`EROFS`) and `resize`, while keeping `shared -> local` `shared-cache` read copy-up active (automatically set on `sync` and overlay `import`, and explicitly controllable on `UNSYNCED` volumes via `prepare` / `clone` / `set-local-flags` and `clear-local-flags`).
 
-Unknown local compatible bits are ignored. Unknown local incompatible bits reject the image. An update of an existing local header preserves unknown flag bits. A published local layer cannot be synced again until a new clone is made.
+Local incompatible features (`local incompat_features`):
+- `BLOCK_REMAP` (`0x1`): local physical block numbers and `alloc_bitmap` are independent of the shared baseline; `sync` translates dirty local blocks back to shared by logical page. This bit exists only in the local header (the shared image format is unchanged, so nodes with remap on/off can share one baseline); older binaries without `0x1` support safely refuse to open, `sync`, or `check --fix` remap local files.
+
+Unknown local compatible bits are ignored. Unknown local incompatible bits reject the image (and `check --fix` refuses to rebuild it). An update of an existing local header preserves unknown flag bits. A published local layer cannot be synced again until a new clone is made.
 
 ## Data verify (CRC)
 
@@ -205,4 +224,4 @@ Overlay resize first checks that local and shared geometry match, then extends b
 
 `create` and `import` may zero a header page and write the known fields. `prepare`, `clone`, `sync`, `mark-shared`, `resize`, `check --fix`, and the daemon's flag updates patch known fields only.
 
-`prepare` copies the shared global header, clears `FULL`, resets `last_sync_time`, and copies the prefix before the first chunk metadata. It does not copy chunk maps, allocation bitmaps, or data.
+When creating a local layer, `prepare` copies the shared global header, clears `FULL`, resets `last_sync_time`, and copies the prefix before the first chunk metadata. It does not copy chunk maps, allocation bitmaps, or data. Each omitted cache option copies the corresponding template field to the Local Header. Explicit options, including `inherit` and `0`, change only this new Local Header.

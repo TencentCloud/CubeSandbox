@@ -63,7 +63,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 数据面 → 控制面 | 计算节点（Cubelet / ops-agent） | K8s `cube-ops` Service | `3010/tcp`（或 NodePort） | 节点注册、心跳上报、ops-agent 拉取配额、`fs` 模式组件下载 | **仅内网** |
 | 数据面 → 控制面 | 计算节点（Cubelet / CubeEgress） | K8s `cube-master` Service | `8089/tcp`（或 NodePort） | 拉取 CubeEgress MITM 根 CA（`/cube/ca/*`）、下载模板 rootfs 制品、健康探活 | **仅内网** |
-| 数据面 → 对象存储 | 计算节点（Cubelet / s3fs） | 外部 S3 / COS / MinIO | `443/tcp` 或 `9000/tcp` | S3 Volume 挂载、S3 组件仓库预签名下载（可选 JuiceFS / CubeS3lvol） | **仅内网**（或云对象存储端点） |
+| 数据面 → 对象存储 | 计算节点（Cubelet / s3fs） | 外部 S3 / COS / MinIO | `443/tcp` 或 `9000/tcp` | S3 Volume 挂载、S3 组件仓库预签名下载（可选 JuiceFS / Cubestor） | **仅内网**（或云对象存储端点） |
 | 控制面 → 数据面 | K8s `cube-master` Pod | 计算节点（Cubelet gRPC） | `9999/tcp` | 沙箱创建/销毁/暂停/恢复、模板分发、快照操作 | **仅 K8s Pod/Node 网段** |
 | 控制面 → 数据面 | K8s `cube-proxy` Pod | 计算节点（CubeVS 端口映射） | `20000-29999/tcp` | 代理转发沙箱 HTTP / HTTPS / WebSocket / gRPC 流量 | **仅 K8s Pod/Node 网段** |
 | 控制面 → 数据面 | K8s `cube-ops` Pod | 计算节点（`ops-agent`） | `8890/tcp` | 动态配额配置实时推送（若未放通则退化为 300s 定时拉取） | **仅 K8s Pod/Node 网段** |
@@ -624,6 +624,9 @@ CUBE_S3_S3FS_EXTRA_OPTS=                    # MinIO 或 path-style S3 请填 -ou
 # # CUBE_LOGS_AUTHORIZATION='Bearer <logs-token>'
 # # CUBE_LOGS_TENANT_ID=cube-hybrid-prod
 # # 外部 Elasticsearch 鉴权使用 CUBE_LOGS_ES_API_KEY 或成对的 CUBE_LOGS_ES_USER / CUBE_LOGS_ES_PASSWORD
+# # 可选：开启链路追踪（混合模式下启用 CUBE_TRACES_ENABLED=1 时必须显式填写 CUBE_TRACES_OTLP_ENDPOINT）：
+# # CUBE_TRACES_ENABLED=1
+# # CUBE_TRACES_OTLP_ENDPOINT=http://<TEMPO_GRPC_ADDR>
 ```
 
 ::: warning 三个常见配置陷阱
@@ -885,7 +888,7 @@ kubectl -n cube-system port-forward svc/cube-grafana 3001:3001
 | --- | --- | --- |
 | **Cube 自研控制面镜像**（保留 `/cube-sandbox/<镜像名>` 路径） | `global.imageRegistry` | **仅填写仓库主机名（含可选端口）**，如 `registry.internal.example.com`（不要加路径或末尾 `/`）。Chart 会自动把 `cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-webui`、`cubemastercli` 的官方域名替换为该主机 |
 | **Cube 自研控制面镜像**（自定义项目路径） | `images.<组件>.repository`（及 `tag`） | 若私有仓库路径不是 `/cube-sandbox/`，需逐项覆盖：`images.master`、`images.templateCenter`、`images.api`、`images.ops`、`images.proxy`、`images.webui`、`images.cubemastercli` |
-| **非自研辅助镜像**（**不受 `global.imageRegistry` 改写**，须单独指定） | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` 用于 `cubeProxy.configureClusterDNS: true` 时的 CoreDNS 配置 Job；`helmTest.*` 用于 `helm test` 验收。若测试环境启用内置数据库 / Redis StatefulSet，还需改写 `mysql.image.repository`、`redis.image.repository`；只要开启 `observability.enabled: true`（无论是否启用内置后端）就必须改写 `observability.otelCollector.image`，仅在 `observability.backend.enabled: true` 时还需额外改写 `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
+| **非自研辅助镜像**（**不受 `global.imageRegistry` 改写**，须单独指定） | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` 用于 `cubeProxy.configureClusterDNS: true` 时的 CoreDNS 配置 Job；`helmTest.*` 用于 `helm test` 验收。若测试环境启用内置数据库 / Redis StatefulSet，还需改写 `mysql.image.repository`、`redis.image.repository`；只要开启 `observability.enabled: true`（无论是否启用内置后端）就必须改写 `observability.otelCollector.image`，仅在 `observability.backend.enabled: true` 时还需额外改写 `observability.backend.{prometheus,loki,elasticsearch,tempo,grafana}.image` |
 | **私有仓库拉取凭据** | `imagePullSecrets` | 顶层字段（非 `global` 下），引用已创建的 `docker-registry` Secret，如 `imagePullSecrets: [{ name: regcred }]` |
 | **私有仓库自签 / 内部 CA**（可选） | `trustedCACerts.enabled`<br/>`trustedCACerts.certs` 或 `existingConfigMap` | 当 `cube-templatecenter` 从自签证书的私有仓库拉取业务 OCI 镜像构建模板时启用 |
 
@@ -936,9 +939,11 @@ helmTest:
 #     image: "registry.internal.example.com/cube-sandbox/opentelemetry-collector-contrib:0.162.0"
 #   backend:
 #     prometheus:
-#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.2.1"
+#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.13.4"
 #     loki:
 #       image: "registry.internal.example.com/cube-sandbox/loki:3.7.9"
+#     tempo:
+#       image: "registry.internal.example.com/cube-sandbox/tempo:2.10.10"
 #     grafana:
 #       image: "registry.internal.example.com/cube-sandbox/grafana-oss:10.4.18"
 
@@ -1049,7 +1054,7 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
 | 新版控制面与旧版计算节点**不兼容**，且**允许短时间停服** | **[方案 C：维护窗口停机原地升级](#option-c-maintenance-window-upgrade)** | 维护窗内停服 | 分钟级恢复 |
 
 ::: warning 为什么不能直接对在线计算节点重跑 `install-compute.sh`？
-`install-compute.sh --mode=upgrade` 虽然会自动保留原配置并热升级 `CubeS3lvol`，但会依次重启 `cubelet`、`cube-egress`、`cube-egress-net` 与 `juicefs` 服务：
+`install-compute.sh --mode=upgrade` 虽然会自动保留原配置，但会依次重启 `cubelet`、`cube-egress`、`cube-egress-net` 与 `juicefs` 服务：
 - 重启期间，该节点无法响应新建、暂停、恢复或销毁请求；
 - `cube-egress` 重启与 TPROXY 规则拆装会打断正在进行的 L7 出站连接；
 - 若启用了 JuiceFS，挂载重启会导致该节点上的 JFS 沙箱发生 IO 失败。
@@ -1238,7 +1243,6 @@ helm rollback cube <上一版本号> -n cube-system
    - 在该物理机上停止并彻底清理旧集群运行态与旧配置目录（**保留 `/data/cubelet` XFS 挂载、Docker 和宿主机内核**）：
      ```bash
      sudo systemctl stop cube-sandbox-compute.target
-     sudo systemctl stop cube-sandbox-s3lvol.service || true
      # uninstall.sh 需要交互式确认（暂不支持 --yes）；
      # 卸载中若提示 /data/cube-shim/snapshot 权限受限或 LEFTOVER data /data/cube-shim 属于正常残留提示，不影响后续重装接入绿集群
      sudo /usr/local/services/cubetoolbox/scripts/one-click/uninstall.sh
@@ -1290,14 +1294,14 @@ helm rollback cube <上一版本号> -n cube-system
 #### 操作步骤
 
 1. 在控制面隔离全部计算节点（`cubeopscli node isolate ...`），等待 ≥ 60 秒并排空或销毁全部存量沙箱；
-2. 在全部计算节点停止服务：`sudo systemctl stop cube-sandbox-compute.target`（如启用 `s3lvol`，确认无沙箱后再停 `cube-sandbox-s3lvol.service`）；
+2. 在全部计算节点停止服务：`sudo systemctl stop cube-sandbox-compute.target`；
 3. 在 K8s 侧执行 `helm upgrade cube <new-chart-dir> -n cube-system -f ~/cube-deploy/hybrid-control-plane-values.yaml --wait --timeout 30m`，确认控制面全部 Ready；
 4. 在全部计算节点执行新版 `sudo ./install-compute.sh --mode=upgrade --yes` 与 `sudo ./smoke.sh`；
 5. 核对 `cubeopscli node list` 全部健康，按需对模板执行 `tpl redo`，最后执行 `cubeopscli node unisolate ...` 恢复业务。
 
 ### 7.5 升级常见避坑清单
 
-1. **不要直接 `cp env.example .env` 覆盖线上配置**：新版模板里部分开关的默认值（如 `CUBE_PVM_ENABLE=0`、`ONE_CLICK_ENABLE_S3LVOL=0`、`ONE_CLICK_ENABLE_JFS=0`）只要出现在 `.env` 中，就会被视为显式意图覆盖掉线上配置。升级时只需把本次要改的参数写入 `.env`，其余交给 `--mode=upgrade` 自动保留。
+1. **不要直接 `cp env.example .env` 覆盖线上配置**：新版模板里部分开关的默认值（如 `CUBE_PVM_ENABLE=0`、`ONE_CLICK_ENABLE_JFS=0`）只要出现在 `.env` 中，就会被视为显式意图覆盖掉线上配置。升级时只需把本次要改的参数写入 `.env`，其余交给 `--mode=upgrade` 自动保留。
 2. **之前单独补装过可观测性 Collector 的节点**：升级前在 `.env` 中写上 `ONE_CLICK_ENABLE_OBSERVABILITY=1` 及对应指标/日志端点，否则升级器看到默认 `0` 会卸载 `cube-sandbox-otelcol.service`。
 3. **PVM 节点不要只靠命令行传参**：`CUBE_PVM_ENABLE=1` 必须落在 `.env`（或已保存在 `.one-click.env` 中），避免被 `.env` 中的默认值覆盖。
 4. **放开节点前先做 `tpl redo`**：未预热模板的节点直接 `unisolate`，容易因 `template_locality` 过滤或首次拉取超时导致创建失败。
@@ -1340,4 +1344,4 @@ kubectl delete namespace cube-system
 - [HTTPS 证书与域名解析](./https-and-domain.md) — 生产环境 TLS 与泛域名配置
 - [API 鉴权](./authentication.md) — 配置 `AUTH_CALLBACK_URL` 保护 CubeAPI
 - [沙箱可观测性部署](./observability.md) — 指标口径、PromQL / LogQL 查询模板与数据保留调优
-- [分布式链路追踪](./tracing.md) — 开启 `OTEL_EXPORTER_OTLP_ENDPOINT` 全链路追踪
+- [分布式链路追踪](./tracing.md) — 开启全链路追踪并在 Grafana 查看各阶段耗时

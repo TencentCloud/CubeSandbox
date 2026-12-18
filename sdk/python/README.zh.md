@@ -6,7 +6,7 @@
   <a href="https://github.com/TencentCloud/CubeSandbox"><img src="https://img.shields.io/badge/CubeSandbox-GitHub-blue" alt="CubeSandbox" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green" alt="Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/Python-3.9%2B-blue" alt="Python 3.9+" />
-  <img src="https://img.shields.io/badge/version-0.8.0-orange" alt="v0.8.0" />
+  <img src="https://img.shields.io/badge/version-0.9.0-orange" alt="v0.9.0" />
 </p>
 
 ---
@@ -239,6 +239,10 @@ with Sandbox.create() as sb:
         for event in watcher:
             print(event.name, event.type)  # 如 "a.txt" "EVENT_TYPE_CREATE"
 ```
+
+如果监听消息被截断或格式错误，迭代会抛出 `OSError`。网络读取失败时，
+调用方会收到原始异常，例如 `httpx.ReadError`。建议像上例一样使用上下文
+管理器（或手动调用 `close()`），在提前停止迭代时释放响应连接。
 
 ### 宿主机目录挂载
 

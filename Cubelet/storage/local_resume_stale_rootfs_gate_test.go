@@ -52,24 +52,6 @@ func noVolumes() *StorageInfo {
 	return &StorageInfo{Volumes: map[string]*BackendFileInfo{}}
 }
 
-// The S3 store reuses its writable volume on a retry and is left alone: no
-// in-use check, no delete.
-func TestResumeRetryLeavesS3RootfsAlone(t *testing.T) {
-	fake := &fakeCowVolumeManager{
-		createSnapshotErr: fmt.Errorf("%w: name=%s", ErrCowObjectAlreadyExists, SandboxRootfsName(staleResumeSandboxID, 0)),
-	}
-	l := &local{s3CowManager: fake}
-	opts := resumeCreateContext(true)
-	opts.ReqInfo.Annotations[constants.MasterAnnotationStorageBackend] = cow.BackendS3
-
-	_, err := l.allocateSnapshotRootfs(context.Background(), opts,
-		staleResumeSandboxID, staleResumeTemplateID, 0, noVolumes())
-	require.ErrorIs(t, err, ErrCowObjectAlreadyExists)
-	require.Empty(t, fake.resolveCalls)
-	require.Empty(t, fake.deleteCalls)
-	require.Len(t, fake.createSnapshotCalls, 1)
-}
-
 // Only the "already exists" collision leads to the reclaim; any other derive
 // error is returned as is, without touching gen0.
 func TestResumeRetryLeavesOtherDeriveErrorsAlone(t *testing.T) {
@@ -99,7 +81,6 @@ func TestStaleResumeRootfsReplaceable(t *testing.T) {
 		{name: "local xfs", backend: cow.BackendXFS, opts: resumeCreateContext(true), want: true},
 		// jfs is shared by every node: a VM on another node may hold gen0.
 		{name: "jfs", backend: cow.BackendJFS, opts: resumeCreateContext(true)},
-		{name: "s3", backend: cow.BackendS3, opts: resumeCreateContext(true)},
 		{name: "unknown backend", backend: "nfs", opts: resumeCreateContext(true)},
 		{name: "paused row of another sandbox", backend: cow.BackendXFS, opts: otherSandbox},
 		{name: "paused row without guard", backend: cow.BackendXFS, opts: noGuard},

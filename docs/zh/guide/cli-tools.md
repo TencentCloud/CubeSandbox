@@ -9,11 +9,11 @@ CubeSandbox 随宿主机安装包提供多种运维和排障命令行工具。�
 | 工具 | 运行位置 | 访问对象 | 主要用途 |
 |------|----------|----------|----------|
 | `cubemastercli` | 控制节点、跳板机，或任何能访问 CubeMaster 的机器 | CubeMaster HTTP API，默认端口 `8089` | 集群级 sandbox、模板、快照、volume 运维 |
-| `cubeopscli` | 控制节点、跳板机，或任何能访问 CubeOps 的机器 | CubeOps HTTP API，默认端口 `3010` | 节点列表、隔离/解除隔离、删除节点、机型、节点标签 |
+| `cubeopscli` | 控制节点、跳板机，或任何能访问 CubeOps 的机器 | CubeOps HTTP API，默认端口 `3010` | 节点列表、隔离/解除隔离、删除节点、机型、节点标签、集群全局出网策略 |
 | `cubecli` | 运行 Cubelet 和 containerd 的计算节点 | 本地 Cubelet/containerd 状态 | 单节点 sandbox/container 查看、容器 shell、日志、存储清理、本地运行时排障 |
 | `cube-runtime` | 承载目标 sandbox MVM 的计算节点 | 本地 CubeShim hybrid-vsock/debug console | 登录 guest MVM 或执行底层 VM snapshot 辅助操作 |
 
-一键安装会为 `cube-runtime`、`containerd-shim-cube-rs`、`cubecli`、`cubemastercli` 和 `cubeopscli` 创建 `/usr/local/bin` 软链接。`cubemastercli` 和 `cubeopscli` 包含在发布包中，Terraform 跳板机也会安装它们。
+一键安装会为 `cube-runtime`、`containerd-shim-cube-rs`、`cubecli`、`cubemastercli` 和 `cubeopscli` 创建 `/usr/local/bin` 软链接。`cubemastercli` 和 `cubeopscli` 包含在发布包中。
 
 ## `cubemastercli`
 
@@ -96,16 +96,21 @@ cubeopscli --address <cubeops-host> --port 3010 node list
 cubeopscli --address <cubeops-host> --port 3010 node isolate <node-id>
 cubeopscli --address <cubeops-host> --port 3010 node unisolate <node-id>
 cubeopscli --address <cubeops-host> --port 3010 node delete <node-id>
+cubeopscli --address <cubeops-host> --port 3010 cluster global-egress get
+# 整表替换，须列出全部需保留的放行项，包括 DNS。
+cubeopscli --address <cubeops-host> --port 3010 cluster global-egress set --allow 10.96.0.10:53:udp --allow 10.96.0.10:53:tcp
+# 只开关 deny_out；全局放行始终优先于沙箱策略。
+cubeopscli --address <cubeops-host> --port 3010 cluster global-egress set --deny-enabled=true
 cubeopscli --version
 cubeopscli version
 cubeopscli version --versiononly
 ```
 
-删除节点要求节点**已隔离且无沙箱**；批量删除时单个节点失败不会中断后续节点，命令最终返回非零退出码。`delete` 的别名是 `rm`；用 `--force` 可在无法校验沙箱清单时强制删除（仍要求先隔离）。
+删除节点要求**已隔离且无沙箱**（`delete` 别名 `rm`）；批量删除时单个失败不影响其余节点。应急场景可用 `--force` 跳过校验并清理控制面残留（仍需先隔离）。
 
 `cubeopscli --version` 与 `cubeopscli version` 输出发布版本（如 `cubeopscli v0.7.0 (<commit>) built at <timestamp>`）；`cubeopscli version --versiononly` 只输出语义化版本号。
 
-增加、隔离与删除节点的详细用法，以及机型与节点标签命令（`machine-type`、`node label`）和 `node groups` 的用法，见[节点相关操作](./node-operations.md)。
+增加、隔离与删除节点的详细用法，以及机型与节点标签命令（`machine-type`、`node label`）和 `node groups` 的用法，见[节点相关操作](./node-operations.md)。集群全局出网策略命令（`cluster global-egress`）见[网络策略](./network-policy.md)。
 
 ## `cubecli`
 

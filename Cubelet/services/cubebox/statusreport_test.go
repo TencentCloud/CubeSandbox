@@ -534,3 +534,60 @@ func TestIdleOnFireTreatsFutureLastNSAsActive(t *testing.T) {
 	default:
 	}
 }
+
+func TestStatusItemIncludesRouteOnlyWhenRunningLive(t *testing.T) {
+	now := time.Now()
+	makeBox := func(state string, paused bool, deleted bool) *cubeboxstore.CubeBox {
+		st := cubeboxstore.Status{StartedAt: 1}
+		if paused {
+			st.PausedAt = 2
+		}
+		cb := newCubeboxWithStatusForTest("sb-route", st)
+		cb.RestartState = state
+		cb.StatusSeq = 4
+		cb.IP = "172.16.0.2"
+		cb.PortMappings = []*cubebox.PortMapping{
+			{ContainerPort: 49983, HostPort: 20002},
+			{ContainerPort: 49999, HostPort: 20003},
+			{ContainerPort: 0, HostPort: 20004},
+			nil,
+		}
+		if deleted {
+			cb.UserMarkDeletedTime = &now
+		}
+		return cb
+	}
+
+	item, ok := statusItem(makeBox(restartpolicy.StateRunning, false, false), "node-1")
+	if !ok {
+		t.Fatal("expected running item to be reported")
+	}
+	if item.SandboxIP != "172.16.0.2" {
+		t.Fatalf("SandboxIP = %q, want 172.16.0.2", item.SandboxIP)
+	}
+	if len(item.ContainerToHostPorts) != 2 ||
+		item.ContainerToHostPorts["49983"] != "20002" ||
+		item.ContainerToHostPorts["49999"] != "20003" {
+		t.Fatalf("ContainerToHostPorts = %+v, want {49983:20002, 49999:20003}", item.ContainerToHostPorts)
+	}
+
+	for _, tc := range []struct {
+		name string
+		cb   *cubeboxstore.CubeBox
+	}{
+		{"backoff", makeBox(restartpolicy.StateBackOff, false, false)},
+		{"restarting", makeBox(restartpolicy.StateRestarting, false, false)},
+		{"paused", makeBox(restartpolicy.StateRunning, true, false)},
+		{"deleting", makeBox(restartpolicy.StateRunning, false, true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := statusItem(tc.cb, "node-1")
+			if !ok {
+				t.Fatalf("%s: expected item to be reported", tc.name)
+			}
+			if got.SandboxIP != "" || len(got.ContainerToHostPorts) != 0 {
+				t.Fatalf("%s: must not carry route fields, got ip=%q ports=%+v", tc.name, got.SandboxIP, got.ContainerToHostPorts)
+			}
+		})
+	}
+}

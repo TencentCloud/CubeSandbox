@@ -17,12 +17,12 @@ Sandbox lifecycle operations are traced end to end:
 |---|---|---|
 | Sandbox creation (including creation from a snapshot) | `POST /sandboxes` | Queue and schedule, node selection, container create, and on restore the snapshot prepare and VM restore |
 | Image-to-template | `POST /templates` | Image build, rootfs/ext4, artifact publish, distribution |
-| Sandbox-to-template (commit) | `POST /cube/sandbox/commit` | Across CubeMaster and Cubelet broadly: submit, run, snapshot and register on Master, capture and publish on Cubelet |
+| Sandbox-to-template (commit) | `POST /cube/sandbox/commit` | Submit, run, snapshot and register on CubeMaster; capture and publish on Cubelet |
 | Snapshot creation | `POST /sandboxes/:sandboxID/snapshots` | Prepare, capture, register |
 | Rollback | `POST /sandboxes/:sandboxID/rollback` | Prepare, restore, register |
 | Pause / resume | `POST /sandboxes/:sandboxID/pause`, `.../resume` | Prepare, capture or runtime, finalize |
 
-Spans come from five exporting services:
+These services export spans when tracing is enabled:
 
 | Service | Role in the trace |
 |---|---|
@@ -31,69 +31,125 @@ Spans come from five exporting services:
 | `cubetemplatecenter` | Template image build and artifact handling |
 | `cubelet` | Per-node runtime workflow and lifecycle lock |
 | `cube-shim` | Per-sandbox VMM launch, boot or restore, container start |
+| `cube-proxy` | HTTP and gRPC data-plane requests carrying a sampled W3C `traceparent` |
 
-Containerd instrumentation adds Task, RPC, and transfer spans under the service that performs those calls.
+Containerd instrumentation adds Task, RPC, and transfer spans under the service that performs those calls. CubeOps does not emit spans.
 
 A few boundaries are worth knowing:
 
-- When CubeAPI is bypassed, a trace can start at CubeMaster; the entry span is then CubeMaster's own HTTP `POST /cube/...` span, which may not carry a named `cubemaster.*` business name.
-- Propagation is W3C Trace Context. A request from an SDK that does not propagate context is still traced server-side — you get the server-side trace, just without the client's own spans.
-- Clone and other SDK-composed operations are not merged into a single trace. When guest tracing is enabled, supported guest RPCs appear under their parent `cube-shim` spans.
+- When CubeAPI is bypassed, a trace starts at CubeMaster; the entry span is CubeMaster's HTTP `POST /cube/...` span, which may not carry a named `cubemaster.*` business name.
+- Propagation uses W3C Trace Context. Requests from SDKs that do not propagate context are still traced server-side — you get the full server trace, just without the client's own spans.
+- Clone and other SDK-composed workflows are not merged into a single trace. When guest tracing is enabled, supported `cube-agent` RPCs appear under their parent `cube-shim` spans.
 
 ## Enabling tracing
 
-Tracing is off by default. Point each component's `OTEL_EXPORTER_OTLP_ENDPOINT` at an externally supplied OTLP/**gRPC** receiver — an OpenTelemetry Collector or a Tempo OTLP/gRPC endpoint — using `http://<receiver-host>:<OTLP-gRPC-port>`.
+Tracing is **off by default**. Turn it on alongside the observability stack — no separate trace receiver is needed unless you want to forward to your own backend.
 
-Alternatively set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`; it takes precedence when both are set. Tracing is off only when both are empty.
+**one-click** — add to the `.env` next to `install.sh` and re-run `sudo ./install.sh` (see [one-click README · OpenTelemetry tracing](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#opentelemetry-tracing-optional)):
 
-When tracing is enabled, this integration currently uses the SDK default parent-based, always-on sampler. Root requests and locally started lifecycle traces are sampled at 100%, and sampled parents remain sampled across services. There is no supported sampling-rate setting in this PR. Plan collector and backend capacity accordingly: a canary sandbox creation produced 52 spans, so 1,000 similar creations would produce roughly 52,000 spans before pause, resume, snapshot, and template traffic. Actual counts depend on the workflow and deployment. To reduce volume today, disable tracing on the relevant components; changing the sampling policy requires a separate implementation and cross-service validation.
+```dotenv
+ONE_CLICK_ENABLE_OBSERVABILITY=1
+CUBE_TRACES_ENABLED=1
+```
 
-Deploy the receiver and query backend separately. Each component exports under its own service name (`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do not set a shared `OTEL_SERVICE_NAME`.
+**Kubernetes Helm** — add to `runtime-values.yaml` and run `helm upgrade --install` (see [Helm Install · Tracing configuration](./kubernetes/install.md#_8-4-tracing-configuration)):
 
-Configuration is environment-based and follows the install method:
+```yaml
+observability:
+  enabled: true
+  traces:
+    enabled: true
+```
 
-- **Bare metal / one-click**: set `OTEL_EXPORTER_OTLP_ENDPOINT=http://<receiver-host>:<OTLP-gRPC-port>` in the `.env` next to `install.sh` before installing or upgrading (set `OTEL_EXPORTER_OTLP_ENDPOINT=` and re-run the installer to disable) — see [one-click README · OpenTelemetry tracing](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#opentelemetry-tracing-optional).
-- **Kubernetes**: add it to the per-component `env` arrays — see [Helm Install · Tracing configuration](./kubernetes/install.md#_8-4-tracing-configuration).
+What to expect when toggling tracing:
 
-Cubelet launches a fresh CubeShim process per sandbox; the process lives alongside its sandbox and inherits Cubelet's environment at process start, so an already-running shim keeps its previous setting.
+- **Ready out of the box**: deploys a bundled Tempo backend (when no external receiver is configured), emits service-level span metrics to Prometheus, and provisions the `cubesandbox-traces` dashboard in Grafana.
+- **One-time restart**: processes read the trace endpoint at startup, so turning tracing on or off restarts (or rolls in Helm) CubeAPI, CubeMaster, CubeTemplateCenter, CubeProxy, and Cubelet once. Running sandboxes are unaffected — existing `CubeShim` processes keep their previous setting, and new sandboxes pick up the change.
+- **Turning it off**: set `CUBE_TRACES_ENABLED=0` (one-click) or `observability.traces.enabled=false` (Helm) and re-run the installer/upgrade.
 
-Cubelet registers containerd's `task.Wait` before `task.Start`. After the task starts, that wait intentionally outlives the sandbox creation request and is completed by task exit, so cancellation or timeout of the create request does not discard the exit event. The wait retains only the containerd namespace; it does not inherit request cancellation, logging values, or the completed creation span. A startup failure cancels the wait.
+For ports, firewall rules, and full observability options, see [Sandbox Observability Deployment](./observability.md).
 
-### Guest tracing for cube-agent
+### Sampling and volume
 
-Guest RPC tracing is off by default. To enable it, set `CUBE_GUEST_TRACE=1` in the worker service environment inherited by CubeShim and configure `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
+With tracing enabled, the default `parentbased_always_on` samples every new root request while honoring upstream parent decisions. At full sampling, a typical sandbox creation produces around 50 spans (roughly 50,000 spans per 1,000 creations), so production clusters should usually set a root sample ratio.
 
-CubeShim pulls spans over the existing guest ttrpc connection and exports them over the host's OTLP/gRPC connection. The default poll interval is 15 seconds. Set `CUBE_GUEST_TRACE_POLL_INTERVAL_SECS` in the same worker environment to an integer from 5 to 300. Invalid values fall back to 15 seconds. CubeShim skips the poll when it has no pending guest spans or when the lifecycle client is busy. The guest holds up to 256 spans and returns up to 32 per batch. Sandbox initialization, container creation, and container startup each produce a `cube-agent` span when the Shim parent is sampled. Guest spans contain trace identifiers, the operation name, timing, and the sandbox ID supplied by Shim.
+To sample 10% of new root requests while keeping cross-service traces intact:
 
-Use a template with the updated Cube Agent. CubeShim stops polling if the guest agent does not support the pull RPC. Guest collection is best effort, so queued spans may be lost when a sandbox exits before the next poll.
+- **Helm**: set `observability.traces.sampleRatio: "0.1"` (quote the value as a string; per-component `env` overrides take precedence).
+- **one-click** (or per-component Helm `env`):
 
-### Rust envd REST tracing
+```dotenv
+OTEL_TRACES_SAMPLER=parentbased_traceidratio
+OTEL_TRACES_SAMPLER_ARG=0.1
+```
 
-To enable tracing in Rust envd, set `CUBE_ENVD_OTEL_ENDPOINT` in the guest
-environment where envd starts. Use a full OTLP/HTTP protobuf traces URL
-reachable from the sandbox, such as `http://<receiver>:4318/v1/traces`. The
-control-plane OTLP endpoint variables do not enable envd tracing.
+Supported samplers: `parentbased_always_on`, `parentbased_always_off`, and `parentbased_traceidratio` honor upstream decisions; `always_on`, `always_off`, and `traceidratio` decide independently. Unknown sampler names fall back to the default, and missing or invalid ratios (outside `[0, 1]`) fall back to `1.0`. Go services also honor standard SDK `OTEL_BSP_*` batching and exporter timeout variables.
 
-A REST request carrying a sampled W3C `traceparent` produces an `envd` server
-span under that parent. CubeProxy can supply the parent context. Configure a
-receiver address the guest network can reach. Background export failures
-are logged by envd independently of the REST response.
+CubeAPI, CubeMaster, CubeTemplateCenter, and Cubelet can emit `trace_id` and `span_id` in structured logs whenever a request carries a valid span context. Unsampled requests still carry IDs, so a `trace_id` in logs does not guarantee that the trace was exported.
+
+### Using an external trace backend (optional)
+
+Leave the trace endpoint empty to use the bundled Tempo. Set an external OTLP/**gRPC** receiver when forwarding to your own tracing platform — **this is required when no bundled backend is deployed** (Helm with `observability.backend.enabled=false`, or one-click collector-only / external-backend topologies):
+
+| Setting | one-click | Helm | Notes |
+|---|---|---|---|
+| External OTLP/gRPC receiver | `CUBE_TRACES_OTLP_ENDPOINT` | `observability.traces.otlpEndpoint` | Leave empty for bundled Tempo; setting it skips deploying bundled Tempo |
+| Receiver authentication | `CUBE_TRACES_AUTHORIZATION` or `CUBE_TRACES_TOKEN`, `CUBE_TRACES_TENANT_ID` | `observability.traces.auth.*` | Optional `Authorization` and `X-Scope-OrgID` headers |
+| External Grafana Tempo query URL | `CUBE_GRAFANA_TEMPO_URL` | *(configure in Grafana)* | one-click: set this to still provision the Tempo datasource and `cubesandbox-traces` dashboard against an external Tempo |
+
+See [Connecting to External Backends](./observability.md#connecting-to-external-backends-with-authentication) for full authentication examples.
+
+### Guest tracing for `cube-agent` (optional)
+
+Guest RPC tracing inside sandboxes is off by default. Enable it alongside tracing to capture `cube-agent` spans (sandbox init, container create, container start) for newly started sandboxes:
+
+- **one-click**: `CUBE_TRACES_GUEST_ENABLED=1`
+- **Helm**: `observability.traces.guest.enabled: true`
+
+Requirements and limits:
+
+- Requires templates built with an updated `cube-agent` (CubeShim stops polling automatically if the guest agent does not support trace pull).
+- Delivery is best effort: CubeShim polls the guest over ttrpc (default every `15s`, tunable via `CUBE_GUEST_TRACE_POLL_INTERVAL_SECS` in `[5, 300]`). A busy guest, pause/rollback, or sandbox destruction can drop unflushed guest spans.
+
+### CubeProxy and Rust `envd` data-plane tracing
+
+- **CubeProxy**: automatically wired to the Collector when tracing is enabled via the observability stack, recording spans for both regular HTTP(S) and dedicated gRPC (port `9090`) requests carrying a sampled W3C `traceparent` and forwarding child context to the sandbox. gRPC spans record the final gRPC status from response trailers or headers, set `cube.grpc.error_source` (`proxy` or `upstream_transport`) on proxy-generated errors, and use route templates as span names (omitting raw RPC paths and messages). To override the Collector and send CubeProxy spans directly to a separate plain `http://` OTLP/HTTP JSON endpoint, set `CUBE_PROXY_OTEL_ENDPOINT` (one-click; set `CUBE_PROXY_OTEL_ENDPOINT=` on upgrade to revert) or `cubeProxy.tracing.endpoint` (Helm, using a full cluster DNS name). Optional tuning keys: `CUBE_PROXY_OTEL_SERVICE_NAME`, `CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`, `CUBE_PROXY_OTEL_TIMEOUT_MS` (Helm: `cubeProxy.tracing.{serviceName,flushIntervalMs,timeoutMs}`).
+- **Rust `envd`**: not enabled by control-plane switches. Set `CUBE_ENVD_OTEL_ENDPOINT` inside the sandbox environment to a guest-reachable OTLP/HTTP protobuf URL (for example `http://<receiver>:4318/v1/traces`). Sampled `traceparent` headers (such as those forwarded by CubeProxy) attach `envd` server spans under the parent trace.
+
+### Advanced: Direct export without the Collector
+
+If you already operate an OTLP/gRPC collection pipeline and want a component to export directly without the Collector, set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, which takes precedence) to `http://<receiver-host>:<OTLP-gRPC-port>` in one-click `.env` or that component's Helm `env` array.
+
+- The installer never overwrites an explicitly configured direct endpoint.
+- For guest spans in direct-export mode, also set `CUBE_GUEST_TRACE=1` in the worker environment.
+- Each component exports under its own service name (`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`, `cube-proxy`); do **not** set a shared `OTEL_SERVICE_NAME`.
+- Directly exported spans bypass the Collector and do not populate the bundled `cubesandbox-traces` dashboard; query them directly in your trace backend or Grafana **Explore**.
 
 ## Querying and interpreting durations
 
-Find a trace by trace ID, or by an ID your API returned. The identifier in a response is not always the same string as the span attribute, and none of them is the trace ID:
+### Built-in Grafana dashboard (`cubesandbox-traces`)
+
+When tracing is enabled with the bundled Tempo (or with `CUBE_GRAFANA_TEMPO_URL` in one-click), open Grafana (`:3001`) and select the **CubeSandbox Traces** (`cubesandbox-traces`) dashboard:
+
+- **Service overview**: span rate, error rate, and P95 server-span duration per service (powered by Prometheus span metrics).
+- **Trace lookup**: browse recent traces or enter a `sandbox_id` in the search box, then click any Trace ID to open its waterfall in Grafana **Explore**.
+- **Cross-signal navigation**: when Loki and Prometheus are enabled, jump directly between traces, correlated logs (via `trace_id`), and service metrics from Grafana **Explore**.
+
+### Searching by business ID
+
+You can also search directly in Grafana **Explore** (Tempo) or any TraceQL-compatible backend using IDs returned by the CubeSandbox API. None of these is the trace ID itself, and the attribute name can differ from the response field:
 
 | Identifier you have | Span attribute |
 |---|---|
-| Sandbox creation response `clientID` (the business request ID for that creation) | `cube.request_id` (creation only) |
+| Sandbox creation response `clientID` (creation request ID only) | `cube.request_id` |
 | Sandbox ID | `cube.sandbox_id` |
 | Template ID | `cube.template_id` |
 | Snapshot ID | `cube.snapshot_id` |
 | Async job ID (`jobID` / `job_id`) | `cube.job_id` |
 
-Only the creation response maps this way: `clientID` in detail or list responses can be a host ID instead, so do not generalize. The HTTP request header `x-request-id` is a separate thing — it maps to `cube.http_request_id` on CubeAPI entry spans.
+Only the creation response maps `clientID` to `cube.request_id` (`clientID` in detail or list responses can be a host ID). The HTTP header `x-request-id` maps separately to `cube.http_request_id` on CubeAPI entry spans.
 
-An attribute needs to be on *some* spans to find the whole trace: the trace is returned as soon as any span in it matches. The examples below use Tempo's TraceQL; other backends have their own query language.
+Matching any span returns the entire trace. Example TraceQL queries:
 
 ```traceql
 { span.cube.request_id = "<creation-client-id>" }
@@ -107,15 +163,19 @@ An attribute needs to be on *some* spans to find the whole trace: the trace is r
 { span.cube.job_id = "<job-id>" }
 ```
 
-One sandbox ID may match several traced operations within the backend retention period; narrow the time window to the operation you need.
+One sandbox ID can match multiple operations within the retention window — narrow the time range to the operation you care about. If a failed request never produced a sandbox or snapshot ID, search by `cube.request_id` instead.
 
-If a lookup returns no results, check that the time window includes the operation. A failed request may not have generated a sandbox or snapshot ID yet; use its `cube.request_id` when available.
+### Reading span durations
 
-Once you have the trace, read durations with these rules in mind:
+Once you open a trace waterfall, keep these rules in mind:
 
-- A parent span's duration generally includes its nested work, so nested durations are not added on top of it. A detached async child can extend past its parent, and parent–child overlap is normal nesting — only sibling tasks that overlap in time suggest parallel work.
-- Child span durations do not necessarily add up to the parent duration; gaps between stages may include waiting or work without a separate span.
-- Async template jobs outlive the API span that submitted them. The submit span measures the submission, and the build and run spans record the background execution, but the whole submit-to-ready job is not necessarily a single span — confirm success from the job status, not from the spans alone.
-- A business failure can still return HTTP 200. Look at the span status and business attributes (`cube.ret_code`) as well as the HTTP status rather than trusting the latter alone.
+- A parent span's duration generally includes its nested child spans — do not add child durations on top of the parent. Only overlapping sibling spans indicate parallel work; detached async children can extend past their parent.
+- Child span durations do not always sum to the parent duration; gaps can represent queueing or uninstrumented work.
+- Async template jobs outlive the API submit span. Confirm final success from the job status rather than spans alone.
+- A business failure can still return HTTP 200. Check span status and business attributes (`cube.ret_code`) alongside the HTTP status.
 
-Tracing answers "which stage", not "why". Once a slow or failing span points at a component and a stage, that component's logs are usually where the reason is — see [Sandbox Logs](./sandbox-logs.md) and [Service Management & Logs](./service-management.md).
+Tracing answers **"which stage"**, not **"why"**. Once a slow or failing span points to a component and stage, inspect that component's logs for the root cause — see [Sandbox Logs](./sandbox-logs.md) and [Service Management & Logs](./service-management.md).
+
+### Importing a standalone dashboard (external Grafana)
+
+If you use your own Grafana instance with an external Tempo data source (instead of the bundled `cubesandbox-traces` dashboard), you can optionally download and import [docs/grafana/cubesandbox-sandbox-trace.json](https://github.com/TencentCloud/CubeSandbox/blob/master/docs/grafana/cubesandbox-sandbox-trace.json) to search by Sandbox ID or Trace ID.

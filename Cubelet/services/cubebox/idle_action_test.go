@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	pb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	ec "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
@@ -122,6 +123,7 @@ func TestIdlePauseRejectsBeforeSnapshotWork(t *testing.T) {
 }
 
 func TestIdlePauseCancelledWhileWaitingForLock(t *testing.T) {
+	rec, flush := setupSnapshotTracer(t)
 	sb := newCubeboxWithStatusForTest("idle-pause-lock", cubeboxstore.Status{StartedAt: 1})
 	s, _, flow := newDestroyLifecycleServiceForTest(sb)
 	unlock := s.sandboxLifecycleLocks.Lock(sb.ID)
@@ -133,4 +135,11 @@ func TestIdlePauseCancelledWhileWaitingForLock(t *testing.T) {
 	require.Equal(t, ec.ErrorCode_PreConditionFailed, rsp.Ret.RetCode)
 	require.Equal(t, "1", string(rsp.ExtInfo[pb.ExtIdleActionNotStarted]))
 	require.Zero(t, flow.destroyCalls)
+	flush()
+	require.Len(t, rec.named(telemetry.SpanPauseLock), 1)
+	spans := rec.named(telemetry.SpanPause)
+	require.Len(t, spans, 1)
+	code, ok := retCodeAttr(spans[0])
+	require.True(t, ok)
+	require.Equal(t, int(ec.ErrorCode_PreConditionFailed), code)
 }

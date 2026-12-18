@@ -112,16 +112,19 @@ pub trait SharedStore: Send + Sync {
 
 /// Read a shared volume. NBD and NVMe both enter through here.
 pub fn volume_read(volume: &dyn SharedVolume, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let _shared = crate::perf::enter_stage(crate::perf::Stage::Shared);
     volume.read_at(offset, buf)
 }
 
 /// Write a shared volume. NBD and NVMe both enter through here.
 pub fn volume_write(volume: &dyn SharedVolume, offset: u64, buf: &[u8]) -> io::Result<()> {
+    let _shared = crate::perf::enter_stage(crate::perf::Stage::Shared);
     volume.write_at(offset, buf)
 }
 
 /// Flush a shared volume.
 pub fn volume_sync(volume: &dyn SharedVolume) -> io::Result<()> {
+    let _shared = crate::perf::enter_stage(crate::perf::Stage::Shared);
     volume.sync_data()
 }
 
@@ -131,9 +134,9 @@ pub fn read_volume_header(volume: &dyn SharedVolume) -> Result<CubestorInfo> {
     volume_read(volume, 0, &mut raw).map_err(|e| Error::from_io("read header", e))?;
     let mut info = header_load(&raw)?;
     let mut local = [0u8; CUBESTOR_HEADER_SIZE];
-    if volume_read(volume, info.local_header_begin, &mut local).is_ok()
-        && local_header_written(&local)
-    {
+    volume_read(volume, info.local_header_begin, &mut local)
+        .map_err(|e| Error::from_io("read local header", e))?;
+    if local_header_written(&local) {
         apply_local_header(&mut info, &local)?;
     }
     Ok(info)
@@ -640,6 +643,35 @@ impl SharedVolume for DirectoryVolume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_local_header_error_preserves_errno() {
+        struct FailingVolume(CubestorInfo);
+        impl SharedVolume for FailingVolume {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                if offset == 0 {
+                    self.0.store(buf.try_into().unwrap());
+                    return Ok(());
+                }
+                assert_eq!(offset, self.0.local_header_begin);
+                Err(io::Error::from_raw_os_error(libc::EACCES))
+            }
+            fn write_at(&self, _: u64, _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+            fn get_size(&self) -> io::Result<u64> {
+                Ok(self.0.data_begin)
+            }
+            fn sync_data(&self) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+
+        let volume = FailingVolume(CubestorInfo::new_empty(4096, "vol", "").unwrap());
+        let err = read_volume_header(&volume).unwrap_err();
+        assert_eq!(err.errno, libc::EACCES);
+        assert!(err.message.contains("read local header"));
+    }
 
     #[test]
     fn directory_shared_list_volumes_is_repeatable() {

@@ -117,10 +117,10 @@ func TestEndRollbackTraceFinalizesOnPanic(t *testing.T) {
 		rsp := &cubeboxv1.RollbackSandboxResponse{Ret: &errorcode.Ret{RetCode: code}}
 		func() {
 			defer func() { _ = recover() }()
-			_, root := telemetry.Start(context.Background(), telemetry.SpanRollback)
-			_, stage := telemetry.Start(context.Background(), telemetry.SpanRollbackRestore)
-			stagePtr := stage
-			defer endRollbackTrace(&stagePtr, root, rsp)
+			_, root := telemetry.StartSpan(context.Background(), telemetry.SpanRollback)
+			_, stage := telemetry.StartSpan(context.Background(), telemetry.SpanRollbackRestore)
+			rt := &rollbackTrace{root: root, stage: &stage, rsp: rsp}
+			defer rt.finish()
 			if panics {
 				panic("boom")
 			}

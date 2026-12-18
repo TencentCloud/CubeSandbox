@@ -351,12 +351,39 @@ func TestDeleteSnapshotCatalogForClearsOnlyJFSUploadTracker(t *testing.T) {
 	jfsUploadTrackers.Store(id, tracker)
 	t.Cleanup(func() { jfsUploadTrackers.Delete(id) })
 
-	DeleteSnapshotCatalogFor(cow.BackendS3, id)
+	DeleteSnapshotCatalogFor(cow.BackendXFS, id)
 	actual, ok := jfsUploadTrackers.Load(id)
 	require.True(t, ok)
 	require.Same(t, tracker, actual)
 
 	DeleteSnapshotCatalogFor(cow.BackendJFS, id)
 	_, ok = jfsUploadTrackers.Load(id)
+	require.False(t, ok)
+}
+
+func TestJFSGlobalStagingBlocks(t *testing.T) {
+	_, _ = useTestJFSStorage(t, &fakeCowEngine{})
+	stats := filepath.Join(localStorage.config.jfsMountPath(), ".stats")
+	require.NoError(t, os.WriteFile(stats, []byte("juicefs_staging_blocks 7\n"), 0o644))
+	blocks, ok := JFSGlobalStagingBlocks()
+	require.True(t, ok)
+	require.Equal(t, uint64(7), blocks)
+
+	require.NoError(t, os.WriteFile(stats, []byte("juicefs_staging_blocks bad\n"), 0o644))
+	_, ok = JFSGlobalStagingBlocks()
+	require.False(t, ok)
+
+	require.NoError(t, os.Remove(stats))
+	_, ok = JFSGlobalStagingBlocks()
+	require.False(t, ok)
+}
+
+func TestJFSGlobalStagingBlocksRequiresEnabledJFS(t *testing.T) {
+	mount := t.TempDir()
+	cfg := &Config{}
+	cfg.Cow.JFS.MountPath = mount
+	withJFSTestStorage(t, &local{config: cfg})
+	require.NoError(t, os.WriteFile(filepath.Join(mount, ".stats"), []byte("juicefs_staging_blocks 3\n"), 0o644))
+	_, ok := JFSGlobalStagingBlocks()
 	require.False(t, ok)
 }

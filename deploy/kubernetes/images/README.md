@@ -5,7 +5,7 @@ This directory contains image build definitions used by the Kubernetes/TKE chart
 ## Build entrypoint
 
 ```bash
-PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.8.0 ./deploy/kubernetes/images/build-cube-images.sh
+PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.9.0 ./deploy/kubernetes/images/build-cube-images.sh
 ```
 
 Before a real release, run `scripts/bump-image.sh vX.Y.Z` so hard-coded tags
@@ -18,7 +18,7 @@ Use `NO_CACHE=1` when every Docker image layer must be rebuilt instead of
 using Docker's build cache:
 
 ```bash
-NO_CACHE=1 PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.8.0 ./deploy/kubernetes/images/build-cube-images.sh
+NO_CACHE=1 PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.9.0 ./deploy/kubernetes/images/build-cube-images.sh
 ```
 
 The script defaults its temporary `BUILD_ROOT` to
@@ -69,7 +69,7 @@ CUBE_KERNEL_VMLINUX=/path/to/vmlinux \
 ONE_CLICK_ARCH=arm64 CUBE_KERNEL_VMLINUX=/path/to/vmlinux \
   IMAGE_TAG=dev ./deploy/kubernetes/images/build-cube-images.sh cube-kernel
 
-IMAGE_TAG=v0.8.0 ./deploy/kubernetes/images/build-cube-images.sh cube-kernel
+IMAGE_TAG=v0.9.0 ./deploy/kubernetes/images/build-cube-images.sh cube-kernel
 ```
 
 `cube-guest` does not use the one-click package. It stages guest rootfs from:
@@ -93,16 +93,16 @@ CUBE_GUEST_IMAGE_DIR=/path/to/cube-image IMAGE_TAG=dev \
 CUBE_AGENT_IMAGE_DIR=/path/to/cube-agent IMAGE_TAG=dev \
   ./deploy/kubernetes/images/build-cube-images.sh cube-agent
 
-IMAGE_TAG=v0.8.0 ./deploy/kubernetes/images/build-cube-images.sh cube-guest cube-agent
+IMAGE_TAG=v0.9.0 ./deploy/kubernetes/images/build-cube-images.sh cube-guest cube-agent
 ```
 
 ## Pinning source to a release tag
 
 `cube-master`, `cubemastercli`, `cubelet`, `cube-shim`, `cube-api`, `cube-ops`,
-`cube-proxy`, `cube-egress`, `cube-s3lvol`, and `cube-webui` are
+`cube-proxy`, `cube-egress`, and `cube-webui` are
 compiled from repository source (rather than binaries in the release tarball).
 By default the script pins those source trees to `${SOURCE_REF}` (defaulting to
-`${VERSION}`, so `v0.8.0` for the default build). It exports `CubeMaster/`,
+`${VERSION}`, so `v0.9.0` for the default build). It exports `CubeMaster/`,
 `CubeAPI/`, `CubeProxy/`, `CubeEgress/`,
 `web/`, and `deploy/one-click/webui/` at that git
 ref into `${BUILD_ROOT}/source-tree/` via `git archive` and points `REPO_ROOT`
@@ -119,11 +119,11 @@ When building `cubelet`, it also exports `Cubelet/`, `CubeNet/`, `pkgs/CubeLog/`
 When building `cube-ops`, it also exports the trees that Dockerfile COPYs
 (not present on older release tags such as `v0.5.1` — use
 `SOURCE_REF=""` for worktree builds).
-When building `cube-s3lvol`, it also exports `CubeS3lvol/` and
-`deploy/kubernetes/images/scripts/cube-s3lvol-entrypoint.sh`.
-The cubelog module path is probed on `${SOURCE_REF}`: tags at or after this
-move export `pkgs/CubeLog/`; older tags including the default `${VERSION}`
-(`v0.7.0`) still have `cubelog/` and matching `COPY cubelog/` Dockerfiles.
+The script probes `${SOURCE_REF}` for sibling Go modules. For example,
+`cube-master`, `cubemastercli`, `cube-templatecenter` and `cubelet` include
+`pkgs/telemetry/` when present and skip it on older tags.
+Newer refs export `pkgs/CubeLog/`; older tags such as `v0.7.0` still have
+`cubelog/` and matching `COPY cubelog/` Dockerfiles.
 The CubeDB module path is probed the same way: current trees export
 `pkgs/cubedb/`; older tags still have `CubeDB/` and matching `COPY CubeDB/`
 Dockerfiles.
@@ -174,7 +174,7 @@ entrypoint into it:
 
 ```bash
 CUBE_NODE_BASE_IMAGE=ccr.ccs.tencentyun.com/pavleli/cube-node:v0.4.0-cubevsfix-20260627 \
-  PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.8.0 \
+  PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.9.0 \
   ./deploy/kubernetes/images/build-cube-images.sh
 ```
 
@@ -245,12 +245,6 @@ behavior.
   `CubeEgress/scripts/cube-egress-iptables-init.sh` plus a small idempotent
   entrypoint that waits for `cube-dev`, applies rules, and removes them on
   termination.
-- `cube-s3lvol` is the optional cube-node sidecar that runs the CubeS3lvol
-  NVMe/TCP target (`s3lvol_tgt`). Context is the repository root; file is
-  `deploy/kubernetes/images/cube-s3lvol/Dockerfile` (builder stage
-  `CUBE_BUILDER_IMAGE`, Ubuntu 20.04 runtime). Enable it with chart
-  `cubeS3lvol.enabled`. Release binaries need Haswell/AVX2 on x86_64; the
-  publish workflow is amd64-only.
 - `cube-webui` is built exactly like CI (`.github/workflows/release-docker-images.yml`):
   context = repository root, file = `deploy/one-click/webui/Dockerfile`, with
   `OPENRESTY_BASE_IMAGE` / `CUBE_VERSION` / `CUBE_COMMIT` / `CUBE_BUILD_TIME`.

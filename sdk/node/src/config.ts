@@ -14,7 +14,8 @@ export interface ConfigOptions {
   /**
    * API key for management-plane authentication, sent as
    * ``Authorization: Bearer <key>`` on every control-plane request. Env:
-   * ``CUBE_API_KEY`` (falling back to ``E2B_API_KEY``). When unset no
+   * ``CUBE_API_KEY`` (falling back to ``E2B_API_KEY``). Pass ``null`` to
+   * disable auth even when an env key is set. When unset no
    * ``Authorization`` header is sent — matching an unauthenticated localhost
    * deployment.
    */
@@ -94,7 +95,11 @@ export class Config {
       /\/+$/,
       "",
     );
-    const rawKey = options.apiKey ?? env.CUBE_API_KEY ?? env.E2B_API_KEY ?? null;
+    // An explicit null disables auth instead of falling back to the env key.
+    const rawKey =
+      options.apiKey !== undefined
+        ? options.apiKey
+        : (env.CUBE_API_KEY ?? env.E2B_API_KEY ?? null);
     this.apiKey = rawKey && rawKey.trim() ? rawKey.trim() : null;
     this.templateId = options.templateId ?? env.CUBE_TEMPLATE_ID ?? null;
     this.mcpTemplateId = options.mcpTemplateId ?? env.CUBE_MCP_TEMPLATE_ID ?? "mcp-gateway";

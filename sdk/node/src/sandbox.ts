@@ -193,12 +193,25 @@ export interface PauseOptions {
   intervalMs?: number;
 }
 
+/** Options for {@link Sandbox.waitPauseRemoteReady}. */
+export interface WaitPauseRemoteReadyOptions {
+  timeoutMs?: number;
+  intervalMs?: number;
+}
+
 /** Options for {@link Sandbox.listSnapshots}. */
 export interface ListSnapshotsOptions {
   sandboxId?: string;
   limit?: number;
   nextToken?: string;
   name?: string;
+  config?: Config | ConfigOptions;
+}
+
+/** Options for {@link Sandbox.waitSnapshotRemoteReady}. */
+export interface WaitSnapshotRemoteReadyOptions {
+  timeoutMs?: number;
+  pollIntervalMs?: number;
   config?: Config | ConfigOptions;
 }
 
@@ -375,6 +388,7 @@ function resolveCreateConfig(options: CreateOptions): Config {
     options.config instanceof Config
       ? {
           apiUrl: options.config.apiUrl,
+          apiKey: options.config.apiKey,
           templateId: options.config.templateId,
           mcpTemplateId: options.config.mcpTemplateId,
           proxyNodeIp: options.config.proxyNodeIp,
@@ -632,13 +646,24 @@ export class Sandbox {
   /** POST /sandboxes/:id/connect — connect (auto-resumes if paused). */
   static async connect(
     sandboxId: string,
-    options: { config?: Config | ConfigOptions } = {},
+    options: {
+      timeout?: number;
+      distributionScope?: string[];
+      config?: Config | ConfigOptions;
+    } = {},
   ): Promise<Sandbox> {
     const cfg = resolveConfig(options.config);
+    const body: Record<string, unknown> = {};
+    if (options.timeout !== undefined) {
+      body.timeout = options.timeout;
+    }
+    if (options.distributionScope && options.distributionScope.length > 0) {
+      body.distributionScope = options.distributionScope;
+    }
     const resp = await controlFetch(cfg, `${cfg.apiUrl}/sandboxes/${sandboxId}/connect`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
+      body: JSON.stringify(body),
     });
     await checkControlResponse(resp);
     return new Sandbox((await resp.json()) as Record<string, any>, cfg);
@@ -707,6 +732,69 @@ export class Sandbox {
     const snapshots = items.map((d) => SnapshotInfo.fromDict(d));
     const nextToken = resp.headers.get("x-next-token") || null;
     return { snapshots, nextToken };
+  }
+
+  /** Look up a single snapshot by its snapshot ID via GET /snapshots. */
+  static async getSnapshot(
+    snapshotId: string,
+    options: { config?: Config | ConfigOptions } = {},
+  ): Promise<SnapshotInfo | null> {
+    const id = (snapshotId ?? "").trim();
+    if (!id) {
+      return null;
+    }
+    const { snapshots } = await Sandbox.listSnapshots({
+      name: id,
+      limit: 100,
+      config: options.config,
+    });
+    return snapshots.find((s) => s.snapshotId === id) ?? null;
+  }
+
+  /**
+   * Poll {@link Sandbox.getSnapshot} until ``remoteStatus`` reaches ``"ready"``.
+   * Throws when the snapshot is missing, has no ``remoteStatus`` (e.g. local-only
+   * backend), reports ``"failed"``, or times out.
+   */
+  static async waitSnapshotRemoteReady(
+    snapshotId: string,
+    options: WaitSnapshotRemoteReadyOptions = {},
+  ): Promise<SnapshotInfo> {
+    const timeoutMs =
+      options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : 300_000;
+    const pollIntervalMs =
+      options.pollIntervalMs !== undefined && options.pollIntervalMs > 0
+        ? options.pollIntervalMs
+        : 1000;
+    const deadline = Date.now() + timeoutMs;
+    let lastStatus: string | undefined;
+
+    while (true) {
+      const info = await Sandbox.getSnapshot(snapshotId, { config: options.config });
+      if (!info) {
+        throw new Error(`Snapshot ${snapshotId} not found`);
+      }
+      const status = (info.remoteStatus ?? "").trim().toLowerCase();
+      if (!status) {
+        throw new Error(
+          `Snapshot ${snapshotId} has no remoteStatus (backend=${info.backend ?? ""}); remote snapshot replication may be unavailable`,
+        );
+      }
+      if (status === "ready") {
+        return info;
+      }
+      if (status === "failed") {
+        throw new Error(`Snapshot ${snapshotId} remote upload failed`);
+      }
+      lastStatus = status;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(
+          `Snapshot ${snapshotId} remoteStatus did not reach 'ready' within ${timeoutMs}ms (last status: ${lastStatus})`,
+        );
+      }
+      await sleep(Math.min(pollIntervalMs, remaining));
+    }
   }
 
   /** DELETE /templates/:id?snapshot_only=true — delete a snapshot by ID or name; false when absent. */
@@ -883,6 +971,56 @@ export class Sandbox {
   }
 
   /**
+   * Poll {@link Sandbox.getInfo} until the paused sandbox's ``pauseRemoteStatus``
+   * becomes ``"ready"``.
+   */
+  async waitPauseRemoteReady(
+    options: WaitPauseRemoteReadyOptions = {},
+  ): Promise<Record<string, any>> {
+    const timeoutMs =
+      options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : 300_000;
+    const intervalMs =
+      options.intervalMs !== undefined && options.intervalMs > 0 ? options.intervalMs : 1000;
+    const deadline = Date.now() + timeoutMs;
+    let lastStatus: string | undefined;
+
+    while (true) {
+      const info = await this.getInfo();
+      if (info.state === "paused") {
+        const status = String(info.pauseRemoteStatus ?? "").trim().toLowerCase();
+        if (!status) {
+          throw new Error(
+            `Sandbox ${this.sandboxId} is paused without pauseRemoteStatus (backend=${info.backend ?? ""}); remote pause replication may be unavailable`,
+          );
+        }
+        if (status === "ready") {
+          return info;
+        }
+        if (status === "failed") {
+          throw new Error(
+            `Sandbox ${this.sandboxId} pause remote upload failed (pauseSnapshotID=${info.pauseSnapshotID ?? ""})`,
+          );
+        }
+        lastStatus = status;
+      } else if (info.state === "pausing") {
+        lastStatus = "pausing";
+      } else {
+        throw new Error(
+          `Sandbox ${this.sandboxId} is in state ${String(info.state)}, expected 'paused' or 'pausing'`,
+        );
+      }
+
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(
+          `Sandbox ${this.sandboxId} pauseRemoteStatus did not reach 'ready' within ${timeoutMs}ms (last status: ${lastStatus ?? ""})`,
+        );
+      }
+      await sleep(Math.min(intervalMs, remaining));
+    }
+  }
+
+  /**
    * POST /sandboxes/:id/resume — resume a paused sandbox.
    * @deprecated Use {@link Sandbox.connect} which auto-resumes and returns a
    * fresh instance.
@@ -1036,7 +1174,13 @@ export class Sandbox {
    * successful siblings are killed and the first error is re-thrown.
    */
   async clone(n = 1, options: { concurrency?: number } = {}): Promise<Sandbox[]> {
+    if (!Number.isSafeInteger(n) || n < 1) {
+      throw new RangeError(`n must be a positive integer, got ${n}`);
+    }
     const concurrency = options.concurrency ?? 1;
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+      throw new RangeError(`concurrency must be a positive integer, got ${concurrency}`);
+    }
     const snapshot = await this.createSnapshot();
     const snapId = snapshot.snapshotId;
     const cfg = this.config;

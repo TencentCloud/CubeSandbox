@@ -40,7 +40,7 @@ extract_component_doc() {
 }
 
 helm template ops-warehouse-no-s3 "$CHART_DIR" $COMMON_SETS \
-  --set minio.enabled=false \
+  --set minio.enabled=false --set cubeCubestor.enabled=false \
   --set controlPlane.artifactStore.s3Backed=false \
   > "$TMP_DIR/nos3.yaml"
 extract_component_doc ops "$TMP_DIR/nos3.yaml" "$TMP_DIR/ops-nos3.yaml"
@@ -58,13 +58,13 @@ expect_fail ops-persistence-removed "$TMP_DIR/persist.err" \
 
 expect_fail ops-existing-secret-no-endpoint "$TMP_DIR/exist-noep.err" \
   'cubeOps.s3.existingSecret requires cubeOps.s3.endpoint' \
-  --set minio.enabled=false \
+  --set minio.enabled=false --set cubeCubestor.enabled=false \
   --set controlPlane.artifactStore.s3Backed=false \
   --set-string cubeOps.s3.existingSecret=my-ops-s3
 
 expect_fail ops-volume-secret-no-creds "$TMP_DIR/volsec.err" \
   'volumeS3.existingSecret' \
-  --set minio.enabled=false \
+  --set minio.enabled=false --set cubeCubestor.enabled=false \
   --set controlPlane.artifactStore.s3Backed=false \
   --set-string volumeS3.endpoint=https://cos.example \
   --set-string volumeS3.existingSecret=my-vol-s3
@@ -134,7 +134,7 @@ print("ok: replicas=3 RollingUpdate without warehouse PVC")
 PY
 
 helm template cubeops-s3-volbucket "$CHART_DIR" $COMMON_SETS \
-  --set minio.enabled=false \
+  --set minio.enabled=false --set cubeCubestor.enabled=false \
   --set-string volumeS3.endpoint=https://cos.example \
   --set-string volumeS3.accessKeyId=ak \
   --set-string volumeS3.secretAccessKey=sk \
@@ -167,7 +167,7 @@ print("ok: pathStyle/createBucket false are not swallowed")
 PY
 
 helm template cubeops-existing-secret "$CHART_DIR" $COMMON_SETS \
-  --set minio.enabled=false \
+  --set minio.enabled=false --set cubeCubestor.enabled=false \
   --set controlPlane.artifactStore.s3Backed=false \
   --set-string cubeOps.s3.endpoint=https://cos.example \
   --set-string cubeOps.s3.existingSecret=my-ops-s3 \

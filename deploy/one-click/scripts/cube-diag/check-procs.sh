@@ -244,7 +244,12 @@ check_cubelet() {
     fail "cubelet_pid" "cubelet not running"
   fi
 
-  for port in 9966 9998 9999; do
+  if _port_listening 9966; then
+    pass "cubelet_port_9966" "127.0.0.1:9966 listening"
+  else
+    fail "cubelet_port_9966" "127.0.0.1:9966 not listening"
+  fi
+  for port in 9998 9999; do
     if _port_listening "${port}"; then
       pass "cubelet_port_${port}" "0.0.0.0:${port} listening"
     else

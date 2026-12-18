@@ -123,7 +123,9 @@ func listSandbox(ctx context.Context, req *types.ListCubeSandboxReq, failOnCubel
 	}
 
 	enrichSandboxList(ctx, rsp.Data)
-	mergePauseBindings(ctx, req, rsp)
+	if !req.SkipPauseBindings {
+		mergePauseBindings(ctx, req, rsp)
+	}
 	enrichSandboxListEndAts(ctx, rsp.Data)
 	enrichSandboxListRestart(ctx, rsp.Data)
 	types.SortSandboxList(rsp.Data)
@@ -297,7 +299,7 @@ func applyPauseBinding(item *types.SandboxBriefData, rec *pausesnap.Record) {
 		return
 	}
 	item.PauseSnapshotID = rec.SnapshotID
-	item.RemoteStatus = rec.RemoteStatus
+	item.RemoteStatus = pausesnap.DerivedRemoteStatus(rec)
 	item.PauseStatus = strings.TrimSpace(rec.Status)
 	if strings.TrimSpace(item.Backend) == "" {
 		item.Backend = strings.TrimSpace(rec.Backend)

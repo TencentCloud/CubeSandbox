@@ -393,7 +393,6 @@ func TestRepairRetainedRootfsResolvesDynamicBackendDevicePath(t *testing.T) {
 		backend string
 	}{
 		{name: "cubestor", backend: cow.BackendCubestor},
-		{name: "s3", backend: cow.BackendS3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			diskPath := writeFakeExt4(t)
@@ -403,12 +402,7 @@ func TestRepairRetainedRootfsResolvesDynamicBackendDevicePath(t *testing.T) {
 			mgr := &fakeCowVolumeManager{
 				resolvePaths: map[string]string{volName: diskPath},
 			}
-			s := &local{config: cfg, cowManager: &fakeCowVolumeManager{}}
-			if tc.backend == cow.BackendCubestor {
-				s.cubestorManager = mgr
-			} else {
-				s.s3CowManager = mgr
-			}
+			s := &local{config: cfg, cowManager: &fakeCowVolumeManager{}, cubestorManager: mgr}
 			if err := s.init(&plugin.InitContext{Context: context.Background()}); err != nil {
 				t.Fatal(err)
 			}

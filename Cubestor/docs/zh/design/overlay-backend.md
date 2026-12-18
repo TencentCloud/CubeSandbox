@@ -94,9 +94,30 @@
 - `high` = 0：一超过 low 就恢复。
 - `low` 显式为 0，且省略 high，或 high 也配成 0：关闭这条路径。`low = 0` 同时把 `high` 写成正数会被拒绝。
 
-回退期间，新数据直接写进共享基线对应块；本地映射改回「没有这一块」，变更位清掉。热路径打到共享存储，性能和稳定性都会大幅下降。多个节点若同时因空间不足写同一份基线，会互相覆盖 — 这是单节点磁盘告急时的退路，不是多写者协议。生产环境要做好本地容量监控和管理，尽量不要进入回退。
+回退期间，新数据直接写进共享基线对应块；本地映射改回「没有这一块」，变更位清掉。非 remap 卷进入回退前会先将本地已加载的 `alloc_bitmap` 前缀合并到共享基线，防止基线分配出与本地冲突的块号；`local-block-remap` 卷则通过独立懒加载的 `SharedAllocTrack` 隔离两套位图，绝不合并本地位图给基线，并在将页迁往基线时同步回收本地位图中的旧 `lblk` 槽位。热路径打到共享存储，性能和稳定性都会大幅下降。多个节点若同时因空间不足写同一份基线，会互相覆盖 — 这是单节点磁盘告急时的退路，不是多写者协议。生产环境要做好本地容量监控和管理，尽量不要进入回退。
 
 回收默认水位设在这个回退区间之上，见 [reclaim-and-fallback.md](reclaim-and-fallback.md)。
+
+## Local Block Remap（`local-block-remap`）
+
+传统 overlay 模式下（`local-block-remap = false`），稀疏本地层覆盖写已有共享块（或开启 `shared-cache` 读缓存 copy-up）会复用共享基线的物理块号 `sblk`。由于 `sblk` 在共享基线中往往分布离散，在稀疏本地文件中落盘会产生大量孤立的 4 KiB extent，无法走 `local-prealloc-window` 的顺序预分配窗口。
+
+`[backend]` `local-block-remap`（**默认开启 `true`**，可通过 `local-block-remap = false` 或 `--local-block-remap=false` 关闭）对**新建的稀疏本地层**（`prepare` / `attach` 触发）将本地物理块号空间及 `alloc_bitmap` 与共享基线彻底解耦：
+
+- **卷级持久化特性位**：在本地头 `local_incompat_features` 写入 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`（`0x1`），共享基线格式零变化。运行时（`open` / `sync` / `check`）严格以头部特性位为准，修改守护进程配置不影响已有卷；重复 `prepare` 已存在的有效本地层也保持原特性位不变；旧版本二进制遇到该位会安全拒绝打开（`check --fix` 遇到未知 incompat 位同样报 fatal 拒绝重建）。
+- **生效范围**：`prepare` / `attach` 按配置决定；`create` 不启用（空卷本身顺序分配）；同机有本地父卷的 `clone` 字节继承父卷特性位；仅存在共享基线的跨机 `clone` 交由目标节点后续 `prepare` 决定；`local` 后端不支持该配置且拒绝打开带该特性的卷。
+- **独立位图与顺序分配**：本地 `alloc_bitmap` 从全 0 起步（`ensure_alloc_blk` 不合并 `shared.alloc`），覆盖写、新写与 `shared-cache` copy-up 均按顺序分配 `lblk = 1, 2, 3, ...` 并复用 `local-prealloc-window`，即便共享基线已 100% 满盘也不会退化或 `ENOSPC`；`CUBESTOR_FROM_SHARED` 标记完整保留（读缓存页仍跳过 `sync`，二次覆写清该位并原地覆写 `local[lblk]`）。
+- **`WRITE_ZEROES` 优化**：对未映射的共享页（`local_map == ABSENT` 且 `shared_map == sblk`）直接记本地 `CUBESTOR_ZERO`，不占本地物理块；`sync` 时对 `shared[sblk]` 原位打洞/清零并保留 `sblk`。
+- **`sync` 按逻辑页回源**（无需额外持久化映射表，按 `page` 同时查 `local_map[page]` 与 `shared_map[page]`）：
+
+| 类别 | `local_map[page]` | `shared_map[page]` | `sync` 行为 |
+| --- | --- | --- | --- |
+| 读缓存 / 未变更 `DELTA` | `lblk \| FROM_SHARED` 或 `delta == 0` | `sblk` | 跳过不上传（可作为 `(sblk -> lblk)` 桥接 256 KiB 内小空隙） |
+| 覆盖写已有页 | `lblk` | `sblk` | 读 `local[lblk]` 原地写回 `shared[sblk]`；不改 `shared_map` 与 `shared.alloc` |
+| 全新写入页 | `lblk` | `ABSENT` / `ZERO` | 基于 `shared_map` 存活集顺序分配新 `sblk`（先按 `lblk` 排序实现本地读与远端写双向顺序化），写数据与 `shared.alloc` 脏页后更新 `shared_map` |
+| 写零页 | `CUBESTOR_ZERO` | `sblk` / `ABSENT` | 若 `shared` 已有 `sblk` 则合并连续区间原位 `discard`（保留 `sblk`）；否则设 `shared_map[page] = CUBESTOR_ZERO` |
+
+所有待回源数据按目标 `sblk` 排序并合并为最大 4 MiB 连续写；发布严格遵循「数据 → CRC → `shared.alloc` → `shared_map` → `shared` 头 + `fdatasync` → `local` 标记 `SYNCED`」，任意阶段崩溃重试均幂等且零块泄漏。
 
 ## 准备、克隆、发布
 
@@ -110,11 +131,13 @@
 
 ### prepare
 
-本地还没有同名卷时，根据共享基线全局头创建一份本地层（跨机接到已发布基线时常用）：复制全局头并清 `FULL`，复制第一段元数据前的前缀，不复制各段映射 / 位图 / 数据，再写本节点本地头。local 后端无第二份文件，直接成功。
+本地还没有同名卷时，`prepare` 复制共享基线全局头并清 `FULL`，复制第一段元数据前的前缀，不复制各段映射、位图和数据。新本地头中，省略的缓存字段逐项从共享基线模板复制。显式传入 `inherit` 或 `0` 让本地副本的对应字段采用守护进程默认值。`attach` 自动创建本地层时，从模板复制两个字段。
+
+已有有效本地层时，`prepare` 只核对显式传入的缓存参数，与本地头原值不符就报错，不改写本地头。local 后端无第二份文件，`prepare` 不做操作，也不接受缓存参数。
 
 ### clone
 
-同机有源 local 时：整份复制 local（及 overlay 的 shared），再只改目标 local 身份与 `FOLLOW` / `DELTA` 等字段。本机只有 shared 源时：只复制 shared，不建目标 local，之后再 `prepare`。跟随见上一节；细则见 [control-plane.md](control-plane.md)。
+同机有源 local 时，`clone` 整份复制 local 和 shared，再改目标 local 身份与 `FOLLOW` / `DELTA` 等字段。本机只有 shared 源时，只复制共享基线，不建目标 local。两种路径都按父卷全局头和显式参数生成[子卷缓存模板](../operations/cubestorcli.md#clone)，忽略父卷的本地覆盖值。立即或稍后创建的本地副本都以子卷模板为初始值。跟随见上一节；细则见 [control-plane.md](control-plane.md)。
 
 ### sync
 

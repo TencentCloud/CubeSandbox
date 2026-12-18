@@ -51,7 +51,6 @@ render "$TMP_DIR/base.yaml"
 render "$TMP_DIR/pause.yaml" --set nodeRollout.upgradeStrategy.pauseResume.pauseConcurrency=12
 render "$TMP_DIR/host.yaml" --set cubeNode.hostNetwork=true --set global.platform=tke
 render "$TMP_DIR/tke.yaml" --set global.platform=tke
-render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true
 render "$TMP_DIR/podnet.yaml" \
   --set cubeNode.hostNetwork=false \
   --set bootstrap.nodeInit.checkHostPorts=false
@@ -59,7 +58,6 @@ extract_big_pod "$TMP_DIR/base.yaml" "$TMP_DIR/base-node.yaml"
 extract_big_pod "$TMP_DIR/pause.yaml" "$TMP_DIR/pause-node.yaml"
 extract_big_pod "$TMP_DIR/host.yaml" "$TMP_DIR/host-node.yaml"
 extract_big_pod "$TMP_DIR/tke.yaml" "$TMP_DIR/tke-node.yaml"
-extract_big_pod "$TMP_DIR/s3lvol.yaml" "$TMP_DIR/s3lvol-node.yaml"
 extract_big_pod "$TMP_DIR/podnet.yaml" "$TMP_DIR/podnet-node.yaml"
 
 grep -qx '      hostNetwork: false' "$TMP_DIR/base-node.yaml" \
@@ -78,8 +76,35 @@ host_init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$T
 [[ "$host_init_order" == wait-node-prep ]] || fail "unexpected host networking init containers: $host_init_order"
 grep -A1 'name: CUBE_EGRESS_NET_SKIP_TEARDOWN$' "$TMP_DIR/host-node.yaml" | grep -q 'value: "false"$' \
   || fail "CubeEgress must tear down its rules on the host network"
-[[ "$(grep -A1 'name: CUBE_NODE_HOST_NETWORK$' "$TMP_DIR/host.yaml" | grep -c 'value: "true"$')" == 5 ]] \
-  || fail "host mode must reach preflight and node preparation"
+[[ "$(grep -A1 'name: CUBE_NODE_HOST_NETWORK$' "$TMP_DIR/host.yaml" | grep -c 'value: "true"$')" == 6 ]] \
+  || fail "host mode must reach preflight, node preparation and storage waiters"
+# Storage waiters must validate the CubeNode mode, not their own Pod network.
+for mode in false true; do
+  render "$TMP_DIR/storage-$mode.yaml" \
+    --set "cubeNode.hostNetwork=$mode" \
+    --set cubeJuiceFS.enabled=true --set cubeCubestor.enabled=true
+  python3 - "$TMP_DIR/storage-$mode.yaml" "$mode" <<'PY_STORAGE'
+import pathlib
+import re
+import sys
+
+rendered = pathlib.Path(sys.argv[1]).read_text()
+expected = sys.argv[2]
+for component, container in (
+    ("cube-node-bootstrap", "write-node-prep-ready"),
+    ("cube-juicefs", "wait-node-prep"),
+    ("cube-cubestor", "wait-node-prep"),
+):
+    template = rendered.split(f"  template-{component}.yaml: |", 1)[1]
+    template = re.split(r"\n  [^ ]", template, maxsplit=1)[0]
+    block = template.split(f"        - name: {container}\n", 1)[1]
+    block = re.split(r"\n        - name: |\n      (?:containers|volumes):", block, maxsplit=1)[0]
+    values = re.findall(r'- name: CUBE_NODE_HOST_NETWORK\n\s+value: "(true|false)"', block)
+    if values != [expected]:
+        raise SystemExit(f"{component}/{container}: expected network mode {expected}, got {values}")
+PY_STORAGE
+done
+
 grep -q 'tke.cloud.tencent.com/vpc-ip-claim-delete-policy: Never' "$TMP_DIR/tke-node.yaml" \
   || fail "TKE Pod mode must retain the fixed-IP annotation"
 [[ "$(grep -c 'tke.cloud.tencent.com/eni-ip:' "$TMP_DIR/tke-node.yaml")" == 2 ]] \
@@ -142,13 +167,9 @@ grep -Fq 'args: ["--check-rollout"]' "$TMP_DIR/base.yaml" \
   || fail "helm test must check the desired version"
 
 # hostNetwork belongs to the Pod, not its containers.
-if [ "$(grep -c 'hostNetwork:' "$TMP_DIR/s3lvol-node.yaml")" != "1" ]; then
+if [ "$(grep -c 'hostNetwork:' "$TMP_DIR/base-node.yaml")" != "1" ]; then
   fail "hostNetwork must be declared once per Pod"
 fi
-grep -q 'name: cube-s3lvol' "$TMP_DIR/s3lvol-node.yaml" \
-  || fail "expected the s3lvol sidecar in the same Pod"
-grep -qx '      hostNetwork: false' "$TMP_DIR/s3lvol-node.yaml" \
-  || fail "the sidecar must inherit the Pod's network mode"
 
 # Bootstrap must pass both host-port preflight settings to node init.
 extract_bootstrap() {
@@ -184,7 +205,7 @@ if base.get("CHECK_HOST_PORTS") != "true":
     raise SystemExit(f"CHECK_HOST_PORTS must default to true, got {base.get('CHECK_HOST_PORTS')!r}")
 if base.get("CUBE_NODE_HOST_NETWORK") != "false":
     raise SystemExit("the default render must tell node-init it is on the Pod network")
-if base.get("HOST_PORT_RESERVED_PORTS") != "9998 9999 9966":
+if base.get("HOST_PORT_RESERVED_PORTS") != "9998 9999 9966 4420":
     raise SystemExit(f"unexpected default port set: {base.get('HOST_PORT_RESERVED_PORTS')!r}")
 if base.get("PREP_GENERATION") != "2":
     raise SystemExit(f"prepGeneration must be pinned at 2 so already-ready nodes re-run node-init, got {base.get('PREP_GENERATION')!r}")
@@ -194,38 +215,6 @@ if podnet.get("CHECK_HOST_PORTS") != "false":
     raise SystemExit("bootstrap.nodeInit.checkHostPorts=false must reach node-init")
 PY
 
-render "$TMP_DIR/s3lvol-pods.yaml" --set cubeS3lvol.enabled=true --set-string cubeS3lvol.listenPort=5520
-extract_bootstrap "$TMP_DIR/s3lvol-pods.yaml" > "$TMP_DIR/s3lvol-bootstrap.yaml"
-grep -q 'HOST_PORT_RESERVED_PORTS' "$TMP_DIR/s3lvol-bootstrap.yaml" || fail "expected the port env"
-if ! grep -A1 'name: HOST_PORT_RESERVED_PORTS' "$TMP_DIR/s3lvol-bootstrap.yaml" | grep -q '"9998 9999 9966 5520"'; then
-  fail "enabling s3lvol must add its listen port to the checked set: $(grep -A1 HOST_PORT_RESERVED_PORTS "$TMP_DIR/s3lvol-bootstrap.yaml")"
-fi
-
-# Node init and the readiness marker must agree on reserved ports.
-python3 - "$TMP_DIR/base-bootstrap.yaml" "$TMP_DIR/s3lvol-bootstrap.yaml" <<'PY' || exit 1
-import pathlib
-import re
-import sys
-
-def env_block(text, container):
-    m = re.search(r"- name: " + re.escape(container) + r"\n.*?(?=\n      - name: |\n      volumes:|\Z)", text, re.S)
-    return m.group(0) if m else ""
-
-def env_value(block, key):
-    m = re.search(r"- name: " + re.escape(key) + r"\n\s+value: \"?([^\n\"]*)\"?", block)
-    return m.group(1) if m else None
-
-for path in (sys.argv[1], sys.argv[2]):
-    text = pathlib.Path(path).read_text()
-    init = env_block(text, "cube-node-init")
-    writer = env_block(text, "write-node-prep-ready")
-    if not writer:
-        raise SystemExit(f"write-node-prep-ready container not found in {path}")
-    if "HOST_PORT_RESERVED_PORTS" not in writer:
-        raise SystemExit(f"write-node-prep-ready must receive HOST_PORT_RESERVED_PORTS in {path}")
-    if env_value(init, "HOST_PORT_RESERVED_PORTS") != env_value(writer, "HOST_PORT_RESERVED_PORTS"):
-        raise SystemExit(f"init vs write-node-prep-ready HOST_PORT_RESERVED_PORTS mismatch in {path}")
-PY
 
 # Use a fake procfs to test socket ownership.
 [ -f "$NODE_PREP_LIB" ] || fail "missing $NODE_PREP_LIB"
@@ -265,12 +254,12 @@ EOF
 # Cover known, foreign, and unknown owners, and ignore unreserved ports.
 printf 'cubelet\n' > "$fixture/4242/comm"
 ln -s 'socket:[11111]' "$fixture/4242/fd/7"
-printf 's3lvol_tgt\n' > "$fixture/5555/comm"
+printf 'cubestord\n' > "$fixture/5555/comm"
 ln -s 'socket:[11112]' "$fixture/5555/fd/3"
 printf 'nginx\n' > "$fixture/6666/comm"
 ln -s 'socket:[11114]' "$fixture/6666/fd/9"
 printf 'reactor_0\n' > "$fixture/7777/comm"
-ln -s '/opt/s3lvol/bin/s3lvol_tgt (deleted)' "$fixture/7777/exe"
+ln -s '/opt/cubestor/bin/cubestord (deleted)' "$fixture/7777/exe"
 ln -s 'socket:[11116]' "$fixture/7777/fd/4"
 
 listened="$(host_listen_ports "$fixture/1/net")"

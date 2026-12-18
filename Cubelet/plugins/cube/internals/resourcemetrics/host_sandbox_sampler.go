@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -61,6 +62,8 @@ type HostSandboxSnapshot struct {
 	CPULimitPeriodUS         uint64
 	CPULimitUnlimited        bool
 	MemoryCurrentBytes       uint64
+	MemoryAnonBytes          uint64
+	MemoryFileBytes          uint64
 	MemoryLimitBytes         uint64
 	MemoryLimitUnlimited     bool
 	MemoryFailuresTotal      uint64
@@ -304,6 +307,16 @@ func (s *HostSandboxSampler) Latest(sandboxID string, now time.Time) (HostSandbo
 	return cloneHostSandboxLatest(latest), true
 }
 
+func (s *HostSandboxSampler) appendSandboxIDs(ids []string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids = slices.Grow(ids, len(s.latest))
+	for id := range s.latest {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 func (s *HostSandboxSampler) ListLatest(now time.Time) []HostSandboxLatest {
 	s.mu.RLock()
 	latest := make([]HostSandboxLatest, 0, len(s.latest))
@@ -416,6 +429,8 @@ func newHostSandboxSnapshot(sandboxID, cgroupPath string, timestamp time.Time, u
 		CPULimitPeriodUS:         usage.CPULimit.PeriodUS,
 		CPULimitUnlimited:        usage.CPULimit.Unlimited,
 		MemoryCurrentBytes:       usage.MemoryCurrentBytes,
+		MemoryAnonBytes:          usage.MemoryAnonBytes,
+		MemoryFileBytes:          usage.MemoryFileBytes,
 		MemoryLimitBytes:         usage.MemoryLimit.Value,
 		MemoryLimitUnlimited:     usage.MemoryLimit.Unlimited,
 		MemoryFailuresTotal:      usage.MemoryFailuresTotal,

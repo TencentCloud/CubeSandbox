@@ -6,8 +6,11 @@ package templatecenter
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 )
 
 func TestValidateSnapshotName(t *testing.T) {
@@ -70,6 +73,83 @@ func TestValidateTemplateAlias(t *testing.T) {
 			}
 			if !tc.wantValid && err == nil {
 				t.Fatalf("validateTemplateAlias(%q) returned nil, want an error", tc.alias)
+			}
+		})
+	}
+}
+
+// TestNormalizeTemplateImageRequestValidatesHostAliases covers the submit-time
+// contract: host aliases are validated and normalized in
+// normalizeTemplateImageRequest, so an invalid entry is rejected before any
+// build job or BUILDING artifact row exists.
+func TestNormalizeTemplateImageRequestValidatesHostAliases(t *testing.T) {
+	base := func(aliases []*types.HostAlias) *types.CreateTemplateFromImageReq {
+		return &types.CreateTemplateFromImageReq{
+			Request:           &types.Request{RequestID: "req-1"},
+			SourceImageRef:    "docker.io/library/nginx:latest",
+			WritableLayerSize: "20Gi",
+			ContainerOverrides: &types.ContainerOverrides{
+				HostAliases: aliases,
+			},
+		}
+	}
+
+	t.Run("normalizes", func(t *testing.T) {
+		req, err := normalizeTemplateImageRequest(base([]*types.HostAlias{{
+			Ip:        " 10.0.0.8 ",
+			Hostnames: []string{" registry.internal ", "registry.internal", "git.internal"},
+		}}))
+		if err != nil {
+			t.Fatalf("normalizeTemplateImageRequest failed: %v", err)
+		}
+		want := []*types.HostAlias{{Ip: "10.0.0.8", Hostnames: []string{"registry.internal", "git.internal"}}}
+		if !reflect.DeepEqual(req.ContainerOverrides.HostAliases, want) {
+			t.Fatalf("HostAliases=%+v, want %+v", req.ContainerOverrides.HostAliases, want)
+		}
+	})
+
+	t.Run("keeps caller overrides untouched", func(t *testing.T) {
+		original := base([]*types.HostAlias{{Ip: " 10.0.0.8 ", Hostnames: []string{" registry.internal "}}})
+		if _, err := normalizeTemplateImageRequest(original); err != nil {
+			t.Fatalf("normalizeTemplateImageRequest failed: %v", err)
+		}
+		if got := original.ContainerOverrides.HostAliases[0].Ip; got != " 10.0.0.8 " {
+			t.Fatalf("caller request was mutated: ip=%q", got)
+		}
+	})
+
+	t.Run("accepts bracketed-free ipv6", func(t *testing.T) {
+		req, err := normalizeTemplateImageRequest(base([]*types.HostAlias{{
+			Ip:        "2001:db8::1",
+			Hostnames: []string{"v6.internal"},
+		}}))
+		if err != nil {
+			t.Fatalf("normalizeTemplateImageRequest failed: %v", err)
+		}
+		if got := req.ContainerOverrides.HostAliases[0].Ip; got != "2001:db8::1" {
+			t.Fatalf("ip=%q", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		aliases []*types.HostAlias
+	}{
+		{name: "invalid ip", aliases: []*types.HostAlias{{Ip: "not-an-ip", Hostnames: []string{"registry.internal"}}}},
+		{name: "null entry", aliases: []*types.HostAlias{nil}},
+		{name: "empty hostnames", aliases: []*types.HostAlias{{Ip: "10.0.0.8"}}},
+		{name: "blank hostname", aliases: []*types.HostAlias{{Ip: "10.0.0.8", Hostnames: []string{"   "}}}},
+		{name: "embedded newline", aliases: []*types.HostAlias{{Ip: "10.0.0.8", Hostnames: []string{"registry.internal\n10.0.0.9 evil.internal"}}}},
+		{name: "embedded carriage return", aliases: []*types.HostAlias{{Ip: "10.0.0.8", Hostnames: []string{"registry.internal\r evil.internal"}}}},
+		{name: "other control character", aliases: []*types.HostAlias{{Ip: "10.0.0.8", Hostnames: []string{"registry\x00.internal"}}}},
+		{name: "comment marker", aliases: []*types.HostAlias{{Ip: "10.0.0.8", Hostnames: []string{"registry.internal #comment"}}}},
+		{name: "inner space", aliases: []*types.HostAlias{{Ip: "10.0.0.8", Hostnames: []string{"registry internal"}}}},
+		{name: "inner tab", aliases: []*types.HostAlias{{Ip: "10.0.0.8", Hostnames: []string{"registry\tinternal"}}}},
+		{name: "colon", aliases: []*types.HostAlias{{Ip: "10.0.0.8", Hostnames: []string{"registry:internal"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := normalizeTemplateImageRequest(base(tc.aliases)); err == nil {
+				t.Fatalf("expected %s to be rejected at submission", tc.name)
 			}
 		})
 	}

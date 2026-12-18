@@ -152,17 +152,6 @@ check_unit_active() {
   done
 }
 
-# s3lvol_recovery_verify_ok: the authoritative layout check for the s3lvol
-# data plane. rcow_recovery.sh --verify-only never starts or attaches
-# anything -- it only reports -- and exits non-zero when the target is not
-# running, a replay plan is pending, or the active registry does not match
-# the attached namespaces. Retried like every other probe so a unit that is
-# still settling after (re)start is not a false negative.
-s3lvol_recovery_verify_ok() {
-  "${TOOLBOX_ROOT}/CubeS3lvol/scripts/rcow_recovery.sh" --verify-only \
-    >/dev/null 2>&1
-}
-
 http_ok() {
   curl -fsS \
     --connect-timeout "${QUICKCHECK_CURL_CONNECT_TIMEOUT}" \
@@ -388,17 +377,25 @@ quickcheck_main() {
   check_unit_active cube-sandbox-ops-agent.service
   check_file "${TOOLBOX_ROOT}/ops-agent/conf/config.yaml"
   check_http "http://127.0.0.1:8890/health"
-  # CubeS3lvol (s3lvol) is role-agnostic: either deployment role may flip
-  # ONE_CLICK_ENABLE_S3LVOL=1. When enabled, the unit must be active AND
-  # the data-plane layout must be consistent (rcow_recovery.sh --verify-only
-  # is the authoritative check: target running + no pending replay + active
-  # registry matches attached namespaces).
-  if [[ "${ONE_CLICK_ENABLE_S3LVOL:-0}" == "1" \
-        && -x "${TOOLBOX_ROOT}/CubeS3lvol/scripts/rcow_recovery.sh" ]]; then
-    echo "[quickcheck] check cube-sandbox-s3lvol.service + data-plane layout"
-    check_unit_active cube-sandbox-s3lvol.service
-    wait_until "s3lvol data-plane layout mismatch (rcow_recovery.sh --verify-only failed)" \
-      s3lvol_recovery_verify_ok
+  if [[ "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" && "${ONE_CLICK_QUICKCHECK_SKIP_CUBESTOR:-0}" != "1" ]]; then
+    local cubestor_share="${CUBE_CUBESTOR_SHARE_DIR:-/data/cubelet/storage/cubestor/share}"
+    local cubestor_ctl="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
+    echo "[quickcheck] check cube-sandbox-cubestor.service"
+    check_unit_active cube-sandbox-cubestor.service
+    cubestor_share_mounted() {
+      findmnt -rn -T "${cubestor_share}" -o FSTYPE 2>/dev/null | grep -qx 'fuse.juicefs'
+    }
+    wait_until "Cubestor share is not a JuiceFS mount: ${cubestor_share}" cubestor_share_mounted
+    if [[ "${cubestor_ctl}" == /* ]]; then
+      check_socket "${cubestor_ctl}"
+    fi
+    if command -v docker >/dev/null 2>&1; then
+      check_container_ready "${CUBE_CUBESTOR_CUBESTORD_CONTAINER_NAME:-cube-sandbox-cubestord}"
+      check_container_ready "${CUBE_CUBESTOR_JFS_CONTAINER_NAME:-cube-sandbox-cubestor-jfs}"
+      if docker container inspect cube-sandbox-cubestor-redis >/dev/null 2>&1; then
+        check_container_ready cube-sandbox-cubestor-redis
+      fi
+    fi
   fi
   if [[ "${ROLE}" != "compute" ]]; then
     if [[ "${SKIP_LOCAL_MYSQL}" -eq 1 ]]; then

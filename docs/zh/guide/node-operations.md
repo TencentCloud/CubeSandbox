@@ -7,9 +7,9 @@ lang: zh-CN
 
 日常节点管理建议使用控制节点上的 `cubeopscli` 命令行工具，也可以使用 WebUI 节点详情页（12088 端口）。
 
-本页说明 CubeSandbox 集群的主要计算节点操作：查看节点兼容性、管理机型与节点标签，以及增加、隔离、删除节点。
+本页说明 CubeSandbox 集群的主要计算节点操作：查看节点兼容性、管理机型与节点标签，以及增加、隔离、宕机处置和删除节点。
 
-> cubeopscli 默认访问本地 127.0.0.1:3010 的 CubeOps 服务，对于 Terraform 集群版等分离部署的方案，可以使用 `--address` 和 `--port` 参数指定控制面地址。
+> cubeopscli 默认访问本地 127.0.0.1:3010 的 CubeOps 服务。分离部署时可以用 `--address` 和 `--port` 指定控制面地址。
 
 可以通过以下命令确认节点 ID 和当前状态：
 
@@ -30,7 +30,7 @@ CubeSandbox 将计算节点的稳定身份标识（`node_id` / `InstanceID`）�
 
 1. **`node_id`（稳定节点标识）**：
    1. `CUBE_SANDBOX_NODE_ID`——最高优先级，可为任意稳定标识。在 Kubernetes Helm 部署中，Chart 通过 Downward API 默认注入 `spec.nodeName`，因此同一宿主机上 `cube-node` Pod 重启或重建后 `node_id` 保持不变。
-   2. `CUBE_SANDBOX_NODE_IP`——当未设置 `CUBE_SANDBOX_NODE_ID` 时使用（一键安装 / systemd / Terraform 物理机部署默认走此路径，节点静态 IP 直接作为 `node_id`）。
+   2. `CUBE_SANDBOX_NODE_IP`——当未设置 `CUBE_SANDBOX_NODE_ID` 时使用（一键安装 / systemd 默认走此路径，节点静态 IP 直接作为 `node_id`）。
    3. 自动探测的主网卡非回环 IPv4（默认路由网卡 → 出站探测 IPv4 → 首个非回环 IPv4）——以上两个环境变量均未设置时的兜底。
 2. **Endpoint IP（可拨号的 `HostIP`）**：
    1. `CUBE_SANDBOX_ENDPOINT_IP`——在 Kubernetes Helm 部署中，Chart 通过 Downward API 默认注入 `status.podIP`。
@@ -98,6 +98,8 @@ type-2   AMD            AMD EPYC 7B13 ...     2      node-4,node-5(cordoned)
 | 绑定机型 `<T>` | 同为机型 `<T>` 且 `cpuid_hash` 相同；不再比较宿主内核 |
 
 绑定机型后，节点只能恢复到同一机型、`cpuid_hash` 相同的节点；未绑定节点即使 CPU、内核一致也会被排除。给一组原本可互相恢复的节点启用机型时，要整组一起绑定。
+
+暂停沙箱或创建快照时会记住源节点的机型，即使源节点之后解绑或被移除，仍可跨机恢复到同机型的其他节点；若源节点在线改绑了新机型，则以新机型为准。
 
 一个机型里混入多种 CPU 时只会得到告警——这些节点之间依然无法跨机恢复。查看机型内的 CPU、内核分布用 `cubeopscli machine-type get <name>`。
 
@@ -240,61 +242,94 @@ curl -X DELETE "http://127.0.0.1:3010/api/v1/nodes/<node_id>/isolation" \
 
 Kubernetes 计算面升级时，请在隔离并清空节点后继续参考 [Kubernetes 升级](./kubernetes/upgrade.md)。
 
+## 处理被隔离的恢复记录
+
+指标 `cubelet_resume_rollback_quarantined` 大于零，表示 Cubelet 启动时发现无效的恢复记录。修复记录并重启 Cubelet 前，受影响的沙箱 ID 会一直被隔离。重试 Resume 或 DELETE 无法解除隔离。`cubelet_resume_rollback_pending` 单独统计尚未完成的清理任务。
+
+1. 在 Cubelet 启动日志中搜索 `quarantined resume intent`，确认受影响的沙箱 ID。先隔离节点，安排维护窗口，再停止 Cubelet。
+2. 停止 Cubelet 后备份 CubeStore 的各个分片。在 `resume_intent/v1` 桶中查找键与沙箱 ID 完全一致的记录。不要依赖损坏记录内部的 ID。
+3. 如有经过核实的本次恢复记录，优先还原。只有确认本次恢复的 VM 和 shim 均已退出、分配的资源已回收、原有 PAUSED 元数据和快照均完好时，才能移除失效的键。无法确认时，请保留记录并联系维护人员。
+4. 重启 Cubelet 以重新加载记录。确认该 ID 已解除隔离，且重启后接管的清理任务已完成，再重试请求或恢复节点调度。
+
 ## 节点宕机处置
 
-节点故障是运维显式发起的流程，CubeOps 不会自动探测。节点的处置状态只有一个节点
-标签 `cube.ops/disposition`（`down`；不存在即健康），由 CubeMaster 读入其节点视图。
-节点被标记为 down 期间，控制面销毁与疏散都不会访问该节点。
+当计算节点发生硬件故障、断电或失联时，可通过控制面将其标记为故障状态，并在其他健康节点上冷启动重建可恢复的沙箱。节点宕机需由运维显式标记（不会自动触发）；标记为故障后，控制面不再向该节点调度，后续驱逐与清理操作也不会连接该节点。
 
-```bash
-cubeopscli node mark-down <node>                       # 打 down 标签并停止调度
-cubeopscli node evacuate <node> --dry-run              # 预览重建计划
-cubeopscli node evacuate <node> --confirm-host-down    # 确认主机已断电
-cubeopscli node destroy-sandboxes <node> [--sandbox ...]
-cubeopscli node recover <node>                         # 节点已恢复健康
-```
+### 驱逐说明
 
-1. 心跳过期后把节点标记为 down。`mark-down` 会同时禁用节点调度；它不停止、也不删除
-   任何东西。心跳仍然新鲜的节点会被拒绝（409）：请先停止其 Cubelet（或等待心跳过期）
-   再标记，避免把仍在线的节点当成失联。通过通用标签接口手工写该标签会被拒绝。
-2. 先用 `evacuate --dry-run` 预览，再带 `--confirm-host-down` 执行。旧主机可能仍在写
-   同一块盘，并发重建会损坏数据。疏散幂等，已记录在其它节点的沙箱会被跳过。如果某条
-   返回 `route reconciliation required`，说明新实例已在目标节点启动、网络路由正在后台
-   重试发布，稍等片刻后重新执行 `evacuate` 即可。
-3. 疏散只处理 `restart_policy` 非 `Never` 且后端为 jfs / s3 的沙箱；Never、本地盘、
-   暂停分组会被跳过，可用 `destroy-sandboxes` 销毁全部剩余沙箱，或只删 `--sandbox`
-   指定的 ID。
-4. 节点修复后重启其 Cubelet。启动时的归属对账会向 CubeMaster 确认本机沙箱归属，并
-   销毁本地旧副本（含旧 rootfs）。等节点心跳恢复新鲜后，`recover` 清除 down 标签，
-   不删除任何沙箱。节点重新投用前请另行用 `cubeopscli node unisolate <node>` 恢复调度。
+驱逐会在其他健康、可调度的节点上**冷启动重建**沙箱（基于最新已同步的快照或原模板恢复文件系统，不恢复内存，因此不要求目标节点 CPU/内核完全一致）：
 
-- 先用沙箱自身最新合格快照，其次回退其原始启动源（历史 full / fs-only 快照或模板）。
-  快照必须是 `READY`、远端 `ready`、属于共享后端（jfs / s3）、来自单容器沙箱；jfs 上
-  的 full 快照还要求捕获方式为 `fs_frozen` / `vm_paused`。创建失败会如实报 `failed`，
-  不会再静默降级到模板。
-- 模板 / full 快照 / fs-only 快照跨机统一只取 rootfs 冷启动：目标节点在新 VM 中
-  启动（full 快照和模板启动前先跑 `e2fsck -y`），不恢复 guest 内存，可在异构
-  可用节点上冷启动。未基于模板或快照直接创建的沙箱，疏散后会在目标节点上使用全新空盘冷启动。
-- 升级前创建的 full 快照没有捕获方式（空值），JFS 会拒绝用于跨机冷启动；S3 因为
-  是时间点快照仍然接受。
-- 节点失联时销毁沙箱不访问节点，由 CubeMaster 直接释放控制面卷引用。
+- **支持驱逐**：使用共享存储（`cubestor` 或 `jfs`）、开启了自动重启（`restart_policy` 非 `Never`）且未挂载宿主机目录（`host-mount`）的运行中沙箱。
+- **跳过不驱逐**：本地盘（`xfs`）、`Never` 策略、带 `host-mount` 以及处于暂停状态的沙箱会被跳过。暂停中的 `cubestor` / `jfs` 沙箱可直接通过正常 `resume` 跨机恢复；其余无需保留的沙箱可通过 `destroy-sandboxes` 清理。
+
+### 操作步骤
+
+1. **标记节点故障**
+
+   先停止故障节点上的 Cubelet（或等待心跳过期），再标记为故障。该操作会同时禁用节点调度，不会停止或删除任何沙箱：
+
+   ```bash
+   cubeopscli node mark-down <node>
+   ```
+
+2. **预览并执行驱逐**
+
+   先预览重建计划，确认哪些沙箱会被重建或跳过：
+
+   ```bash
+   cubeopscli node evacuate <node> --dry-run
+   ```
+
+   ::: warning 执行前确认主机已隔离
+   务必确认故障主机已断电或完全隔离网络后再执行驱逐，避免旧节点继续写入共享存储导致数据损坏。
+   :::
+
+   ```bash
+   cubeopscli node evacuate <node> --confirm-host-down
+   ```
+
+   该命令支持幂等重试，已迁出的沙箱会自动跳过（也可通过 `--sandbox <sandbox_id>` 指定单个沙箱）。
+
+3. **清理未驱逐的沙箱（可选）**
+
+   对于被跳过或不再保留的沙箱，可直接从控制面清理：
+
+   ```bash
+   # 清理该节点上所有剩余沙箱
+   cubeopscli node destroy-sandboxes <node>
+
+   # 或仅清理指定沙箱
+   cubeopscli node destroy-sandboxes <node> --sandbox <sandbox_id>
+   ```
+
+4. **恢复节点或下线**
+
+   节点修复后重启 Cubelet（会自动清理本机残留），待 `cubeopscli node list` 中节点恢复健康后，解除故障状态并按需恢复调度：
+
+   ```bash
+   cubeopscli node recover <node>
+   cubeopscli node unisolate <node>
+   ```
+
+   如果该节点不再恢复，请直接参考[删除节点](#删除节点)清理节点记录。
 
 ## 删除节点
 
-删除节点会从 CubeOps 移除节点注册信息、状态、组件版本元数据和指标缓存。它不会停止节点进程、销毁沙箱、删除磁盘、删除 Kubernetes Node 对象，也不会清理 down 节点遗留的共享 JFS / S3 对象。
+删除节点会清理控制面中该节点的记录及本机模板/快照元数据（共享存储模板不受影响），不会操作宿主机进程、磁盘或 Kubernetes Node 对象。
 
 ::: warning 删除前必须隔离并清空节点
-CubeOps 只允许删除已经隔离且没有沙箱的节点。删除操作本身不会隔离节点，也不会销毁节点上的负载。
+只能删除已隔离且无存量沙箱的节点。普通删除不会自动隔离节点，也不会销毁运行中的沙箱。
 :::
 
 ### 推荐顺序
 
-1. 隔离目标节点。
-2. 等待至少 60 秒，让正在进行的调度结束。
-3. 销毁该节点上的全部沙箱。
-4. 停止或退役 Cubelet，避免节点立即重新注册。
-5. 删除节点记录。
-6. 确认节点已从列表中消失。
+1. 隔离节点：`cubeopscli node isolate <node_id>`。
+2. 等待至少 60 秒让在途调度结束，并清空该节点上的全部沙箱（含暂停中的沙箱）；可用 `cubeopscli node rm --dry-run <node_id>` 确认无残留沙箱和未完成上传。
+3. 停止并禁用宿主机上的 Cubelet，避免进程重启后重新注册。
+4. 执行 `cubeopscli node rm <node_id>`，再通过 `cubeopscli node list` 确认节点已移除。
+
+> - **Kubernetes 部署**：按[下线计算节点](./kubernetes/upgrade.md#下线计算节点)移除计算标签即可，Operator 会自动完成隔离、检查、缩容与 `node rm`。
+> - **在线删除 / 突发宕机**：节点仍在线且已清空时，也可以先执行 `node rm` 再停服；节点突发宕机且上面仍有沙箱时，请先按[节点宕机处置](#节点宕机处置)完成 `mark-down` 与驱逐/清理，再直接执行 `node rm`（无需 `--force`）。
 
 ### 使用 cubeopscli 删除
 
@@ -304,34 +339,39 @@ cubeopscli node rm <node_id>
 
 # rm 是 delete 的别名；支持一次删除多个节点
 cubeopscli node delete <node_id_1> <node_id_2>
+
+# 只读预检：输出隔离状态与各项阻塞计数
+cubeopscli node rm --dry-run <node_id>
 ```
 
-批量删除会依次尝试所有节点。某个节点失败不会阻止后续操作，命令结束时会返回错误并列出失败节点。
+批量删除会依次尝试每个节点；单个失败不会中断其余节点，命令结束时汇总报错。
 
-如果计算节点不可达，CubeOps 无法校验其沙箱清单，可以使用强制删除：
+- `--dry-run` 只读输出隔离状态、可删判定及阻塞计数，存在不可删节点时返回非 0 退出码，可直接用于下线前预检。
+- **在线节点**：同时校验宿主机实时沙箱、控制面记录（沙箱、暂停快照、快照引用及上传中快照）以及 JuiceFS 本地暂存块。
+- **已停服 / 失联或已 `mark-down` 节点**：跳过宿主机连通性检查，仅校验上述控制面记录。
+
+应急场景可跳过沙箱校验强制删除（仍需先隔离），并在控制面清理残留沙箱记录与卷引用：
 
 ```bash
 cubeopscli node rm --force <node_id>
 ```
-
-`--force` 只跳过沙箱清单校验，目标节点仍然必须处于隔离状态。
 
 ### 使用内部 API 删除
 
 ```bash
 curl -X DELETE "http://127.0.0.1:3010/internal/v1/nodes/<node_id>"
 
-# 节点不可达时跳过沙箱清单校验
+# 应急强制删除
 curl -X DELETE "http://127.0.0.1:3010/internal/v1/nodes/<node_id>?force=true"
 ```
 
-常见错误包括：
+常见错误：
 
 - `404 Not Found`：节点不存在。
-- `409 Conflict`：节点未隔离，或者仍有沙箱。
-- `502 Bad Gateway`：CubeMaster 无法校验沙箱清单；请恢复连接或明确使用强制删除。
+- `409 Conflict`：节点未隔离，或仍有未清空的沙箱记录（错误信息中会给出具体计数）。
+- `502 Bad Gateway`：CubeMaster 校验或清理失败。校验失败时恢复连接后重试 `DELETE`；若提示节点已删除但清理失败，按错误信息中的清理请求重试即可（完成前勿重启该节点 Cubelet）。
 
-删除不是永久禁止注册。如果 Cubelet 仍在运行或再次启动，它可以使用相同节点 ID 重新注册为新节点记录。
+删除不是永久拉黑；若该宿主机之后重启 Cubelet，仍会以相同节点 ID 重新注册。
 
 ## 相关文档
 

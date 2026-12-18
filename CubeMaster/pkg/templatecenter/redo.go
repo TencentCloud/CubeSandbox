@@ -529,6 +529,16 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		"job_id":      jobID,
 		"template_id": req.TemplateID,
 	})
+	def, defErr := GetDefinition(ctx, req.TemplateID)
+	if defErr == nil && isCommittedTemplateDefinition(def) {
+		runRedoCommitTemplateJob(ctx, jobID, req, def)
+		return
+	}
+	if defErr != nil && !errors.Is(defErr, ErrTemplateNotFound) && !errors.Is(defErr, ErrTemplateStoreNotInitialized) {
+		logger.Errorf("lookup template definition for redo fail: %v", defErr)
+		failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, fmt.Sprintf("load template definition fail: %v", defErr))
+		return
+	}
 	jobRecord, err := getTemplateImageJobRecordByID(ctx, jobID)
 	if err != nil {
 		logger.Errorf("lookup redo job fail: %v", err)
@@ -686,8 +696,22 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		failRedoTemplateImageJob(ctx, jobID, resumePhase, fmt.Sprintf("generated template request id mismatch: got %q, want %q", generatedTemplateID, req.TemplateID))
 		return
 	}
+	// Preserve legacy pre-upgrade Cubestor templates (built with per-node local
+	// ext4 files) across redo so snapshots stay consistent with the persisted
+	// TemplateDefinition.
+	if hasSharedImageVolume(generatedReq) {
+		if existingDef, defErr := GetDefinition(ctx, req.TemplateID); defErr == nil && existingDef != nil &&
+			!requestJSONUsesSharedImageVolume(existingDef.RequestJSON) {
+			for _, c := range generatedReq.Containers {
+				if c != nil && c.Image != nil && c.Image.Annotations != nil {
+					delete(c.Image.Annotations, constants.CubeAnnotationRootfsImageVolume)
+				}
+			}
+		}
+	}
 
 	readyTargets := targets
+	directURLStamped := false
 	if resumePhase == JobPhaseDistributing {
 		if err := ensureRedoTemplateNotInUse(ctx, req.TemplateID, generatedReq.InstanceType, storageBackendFromCreate(generatedReq), false, targets); err != nil {
 			failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, err.Error())
@@ -698,6 +722,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 			return
 		}
 		distributedTargets, expected, ready, failed, distErr := distributeRootfsArtifact(ctx, &workingReq, generatedReq, artifact, req.TemplateID, jobID)
+		directURLStamped = true
 		if err := updateTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":               JobPhaseSnapshotting,
 			"progress":            80,
@@ -738,16 +763,25 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		failRedoTemplateImageJob(ctx, jobID, resumePhase, err.Error())
 		return
 	}
-	if _, err := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
+	if !directURLStamped && hasSharedImageVolume(generatedReq) {
+		if err := markArtifactCubestorSharedImage(ctx, artifact, generatedReq.InstanceType); err != nil {
+			failRedoTemplateImageJob(ctx, jobID, JobPhaseSnapshotting, err.Error())
+			return
+		}
+		stampCubestorDirectDownloadURL(ctx, generatedReq, artifact)
+	}
+	replicas, snapshotErr := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
+		TrackBuild: true,
 		ArtifactID: artifact.ArtifactID,
 		JobID:      jobID,
-	}); err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+	})
+	if snapshotErr != nil {
+		_ = completeReplicaJob(ctx, jobID, replicas, "PersistReplica", map[string]any{
 			"status":          JobStatusFailed,
 			"phase":           JobPhaseSnapshotting,
 			"progress":        100,
 			"template_status": StatusFailed,
-			"error_message":   err.Error(),
+			"error_message":   snapshotErr.Error(),
 		})
 		return
 	}
@@ -756,7 +790,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	// resolve the alias (closes the redo/claim publish-ordering race).
 	claimWarning, err := refreshTemplateReplicaSummary(ctx, req.TemplateID, jobID)
 	if err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+		_ = completeReplicaJob(ctx, jobID, replicas, "RefreshTemplateReplicaSummary", map[string]any{
 			"status":          JobStatusFailed,
 			"phase":           JobPhaseSnapshotting,
 			"progress":        100,
@@ -767,7 +801,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	}
 	info, err := GetTemplateInfo(ctx, req.TemplateID)
 	if err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+		_ = completeReplicaJob(ctx, jobID, replicas, "GetTemplateInfo", map[string]any{
 			"status":          JobStatusFailed,
 			"phase":           JobPhaseSnapshotting,
 			"progress":        100,
@@ -787,7 +821,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	if errorMessage == "" && claimWarning != "" {
 		errorMessage = claimWarning
 	}
-	_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+	_ = completeSnapshotJob(ctx, jobID, replicas, map[string]any{
 		"status":          finalStatus,
 		"phase":           finalPhase,
 		"progress":        100,

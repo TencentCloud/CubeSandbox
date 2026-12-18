@@ -102,6 +102,12 @@ func deleteTemplateGinHandler(c *gin.Context) {
 	common.WriteAPI(c, deleteTemplate(c.Request, rt))
 }
 
+// deleteTemplateByIDGinHandler serves DELETE /cube/template/:template_id.
+func deleteTemplateByIDGinHandler(c *gin.Context) {
+	rt := CubeLog.GetTraceInfo(c.Request.Context())
+	common.WriteAPI(c, deleteTemplateByID(c.Request, rt, c.Param("template_id")))
+}
+
 func setTemplateAliasGinHandler(c *gin.Context) {
 	rt := CubeLog.GetTraceInfo(c.Request.Context())
 	common.WriteAPI(c, setTemplateAlias(c.Request, rt, c.Param("template_id")))
@@ -257,7 +263,30 @@ func deleteTemplate(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			}},
 		}
 	}
+	return deleteTemplateByRequest(r.Context(), rt, req)
+}
+
+// deleteTemplateByID serves DELETE /cube/template/:template_id. The path
+// is authoritative; any template_id in the body is ignored.
+func deleteTemplateByID(r *http.Request, rt *CubeLog.RequestTrace, pathTemplateID string) interface{} {
+	req := &deleteTemplateRequest{}
+	if err := common.DecodeOptionalBody(r, req); err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
+		return &templateResponse{
+			Res: &types.Res{Ret: &types.Ret{
+				RetCode: int(errorcode.ErrorCode_MasterParamsError),
+				RetMsg:  err.Error(),
+			}},
+		}
+	}
+	req.TemplateID = pathTemplateID
+	return deleteTemplateByRequest(r.Context(), rt, req)
+}
+
+// deleteTemplateByRequest runs the delete once req.TemplateID is set.
+func deleteTemplateByRequest(ctx context.Context, rt *CubeLog.RequestTrace, req *deleteTemplateRequest) interface{} {
 	if req.TemplateID == "" {
+		rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
 		return &templateResponse{
 			Res: &types.Res{Ret: &types.Ret{
 				RetCode: int(errorcode.ErrorCode_MasterParamsError),
@@ -265,7 +294,7 @@ func deleteTemplate(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			}},
 		}
 	}
-	ctx := log.WithLogger(r.Context(), log.G(r.Context()).WithFields(map[string]any{
+	ctx = log.WithLogger(ctx, log.G(ctx).WithFields(map[string]any{
 		"RequestId":    req.RequestID,
 		"InstanceType": req.InstanceType,
 		"Action":       "DeleteTemplate",

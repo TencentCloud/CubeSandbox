@@ -63,7 +63,7 @@ The most important requirement for hybrid deployment is **bidirectional L3 reach
 | --- | --- | --- | --- | --- | --- |
 | Data Plane -> Control Plane | Compute Node (Cubelet / ops-agent) | K8s `cube-ops` Service | `3010/tcp` (or NodePort) | Node registration, heartbeat, ops-agent quota pull, `fs`-backend warehouse blobs | **Private network only** |
 | Data Plane -> Control Plane | Compute Node (Cubelet / CubeEgress) | K8s `cube-master` Service | `8089/tcp` (or NodePort) | Pull CubeEgress MITM root CA (`/cube/ca/*`), download template rootfs artifacts, health check | **Private network only** |
-| Data Plane -> Object Store | Compute Node (Cubelet / s3fs) | External S3 / COS / MinIO | `443/tcp` or `9000/tcp` | S3 Volume mounts, S3 warehouse presigned GET (optional JuiceFS / CubeS3lvol) | **Private network / object-store endpoint** |
+| Data Plane -> Object Store | Compute Node (Cubelet / s3fs) | External S3 / COS / MinIO | `443/tcp` or `9000/tcp` | S3 Volume mounts, S3 warehouse presigned GET (optional JuiceFS / Cubestor) | **Private network / object-store endpoint** |
 | Control Plane -> Data Plane | K8s `cube-master` Pod | Compute Node (Cubelet gRPC) | `9999/tcp` | Sandbox create/destroy/pause/resume, template distribution, snapshots | **K8s Pod/Node CIDR only** |
 | Control Plane -> Data Plane | K8s `cube-proxy` Pod | Compute Node (CubeVS port mappings) | `20000-29999/tcp` | Forward sandbox HTTP / HTTPS / WebSocket / gRPC traffic | **K8s Pod/Node CIDR only** |
 | Control Plane -> Data Plane | K8s `cube-ops` Pod | Compute Node (`ops-agent`) | `8890/tcp` | Real-time quota config push (falls back to 300s pull reconcile if blocked) | **K8s Pod/Node CIDR only** |
@@ -623,6 +623,9 @@ CUBE_S3_S3FS_EXTRA_OPTS=                    # Set -ouse_path_request_style for M
 # # CUBE_LOGS_AUTHORIZATION='Bearer <logs-token>'
 # # CUBE_LOGS_TENANT_ID=cube-hybrid-prod
 # # For Elasticsearch auth, use CUBE_LOGS_ES_API_KEY or CUBE_LOGS_ES_USER + CUBE_LOGS_ES_PASSWORD
+# # Optional tracing (in hybrid mode, CUBE_TRACES_ENABLED=1 requires an explicit CUBE_TRACES_OTLP_ENDPOINT):
+# # CUBE_TRACES_ENABLED=1
+# # CUBE_TRACES_OTLP_ENDPOINT=http://<TEMPO_GRPC_ADDR>
 ```
 
 ::: warning Three common configuration pitfalls
@@ -884,7 +887,7 @@ When deploying in an air-gapped environment (no public internet access) or when 
 | --- | --- | --- |
 | **Cube-owned control-plane images** (keeping `/cube-sandbox/<image>` path) | `global.imageRegistry` | **Host (and optional port) only**, e.g. `registry.internal.example.com` (no path or trailing `/`). Automatically rewrites the official registry host for `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-webui`, and `cubemastercli` |
 | **Cube-owned control-plane images** (custom project path) | `images.<component>.repository` (and `tag`) | If your private registry does not use `/cube-sandbox/`, override each component explicitly: `images.master`, `images.templateCenter`, `images.api`, `images.ops`, `images.proxy`, `images.webui`, `images.cubemastercli` |
-| **Non-Cube helper images** (**not** rewritten by `global.imageRegistry`; must override explicitly) | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` is used by the CoreDNS patch Job when `cubeProxy.configureClusterDNS: true`; `helmTest.*` are used by `helm test`. If you use the chart's built-in StatefulSets in a test setup instead of external DB/Redis, also override `mysql.image.repository` and `redis.image.repository`. Whenever `observability.enabled: true` is set (regardless of whether the built-in backend is enabled), you must override `observability.otelCollector.image`; when `observability.backend.enabled: true`, also override `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
+| **Non-Cube helper images** (**not** rewritten by `global.imageRegistry`; must override explicitly) | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` is used by the CoreDNS patch Job when `cubeProxy.configureClusterDNS: true`; `helmTest.*` are used by `helm test`. If you use the chart's built-in StatefulSets in a test setup instead of external DB/Redis, also override `mysql.image.repository` and `redis.image.repository`. Whenever `observability.enabled: true` is set (regardless of whether the built-in backend is enabled), you must override `observability.otelCollector.image`; when `observability.backend.enabled: true`, also override `observability.backend.{prometheus,loki,elasticsearch,tempo,grafana}.image` |
 | **Registry pull credentials** | `imagePullSecrets` | Top-level key (not under `global`). References the `docker-registry` Secret created in `cube-system`, e.g. `imagePullSecrets: [{ name: regcred }]` |
 | **Private / self-signed CA** (optional) | `trustedCACerts.enabled`<br/>`trustedCACerts.certs` or `existingConfigMap` | Enable when `cube-templatecenter` pulls OCI images from a private registry backed by an internal or self-signed CA |
 
@@ -935,9 +938,11 @@ helmTest:
 #     image: "registry.internal.example.com/cube-sandbox/opentelemetry-collector-contrib:0.162.0"
 #   backend:
 #     prometheus:
-#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.2.1"
+#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.13.4"
 #     loki:
 #       image: "registry.internal.example.com/cube-sandbox/loki:3.7.9"
+#     tempo:
+#       image: "registry.internal.example.com/cube-sandbox/tempo:2.10.10"
 #     grafana:
 #       image: "registry.internal.example.com/cube-sandbox/grafana-oss:10.4.18"
 
@@ -1048,7 +1053,7 @@ Before starting, check the target release notes and pick the matching upgrade pa
 | New control plane is **incompatible** with old compute nodes, and a **maintenance window is acceptable** | **[Option C: Maintenance-Window In-Place Upgrade](#option-c-maintenance-window-upgrade)** | Downtime during window | Minutes |
 
 ::: warning Why you should not re-run `install-compute.sh` directly on live compute nodes
-Although `install-compute.sh --mode=upgrade` preserves your configuration and hot-upgrades `CubeS3lvol`, it still stops and restarts `cubelet`, `cube-egress`, `cube-egress-net`, and `juicefs`:
+Although `install-compute.sh --mode=upgrade` preserves your configuration, it still stops and restarts `cubelet`, `cube-egress`, `cube-egress-net`, and `juicefs`:
 - During restart, the node cannot handle create, pause, resume, or destroy requests;
 - Restarting `cube-egress` and tearing down TPROXY rules interrupts active L7 outbound connections;
 - If JuiceFS is enabled, restarting the mount container interrupts I/O for JFS-backed sandboxes on that node.
@@ -1237,7 +1242,6 @@ Core idea: **Deploy a second (green) control plane in a new Namespace inside the
    - Stop and clean up old CubeSandbox runtime state and the preserved toolbox directory on the host (**keep the `/data/cubelet` XFS mount, Docker, and host kernel intact**):
      ```bash
      sudo systemctl stop cube-sandbox-compute.target
-     sudo systemctl stop cube-sandbox-s3lvol.service || true
      # uninstall.sh requires interactive confirmation (no --yes flag yet).
      # Any "Operation not permitted" on /data/cube-shim/snapshot or "LEFTOVER data /data/cube-shim"
      # warning is expected and does not block rejoining the green cluster.
@@ -1290,14 +1294,14 @@ When to use: **New and old versions are incompatible, the cluster is small (e.g.
 #### Procedure
 
 1. Isolate all compute nodes (`cubeopscli node isolate ...`), wait at least 60 seconds, and drain or destroy all running sandboxes;
-2. Stop compute services on all hosts: `sudo systemctl stop cube-sandbox-compute.target` (and `sudo systemctl stop cube-sandbox-s3lvol.service` if enabled, only after all sandboxes are gone);
+2. Stop compute services on all hosts: `sudo systemctl stop cube-sandbox-compute.target` (only after all sandboxes are gone);
 3. Run `helm upgrade cube <new-chart-dir> -n cube-system -f ~/cube-deploy/hybrid-control-plane-values.yaml --wait --timeout 30m` on K8s and wait until all control-plane Pods are Ready;
 4. Run `sudo ./install-compute.sh --mode=upgrade --yes` and `sudo ./smoke.sh` on all compute nodes;
 5. Verify all nodes are healthy in `cubeopscli node list`, run `tpl redo` as needed, and run `cubeopscli node unisolate ...` to resume traffic.
 
 ### 7.5 Common Upgrade Pitfalls
 
-1. **Do not overwrite your config with `cp env.example .env`**: Default values for presence-based toggles in the new template (such as `CUBE_PVM_ENABLE=0`, `ONE_CLICK_ENABLE_S3LVOL=0`, or `ONE_CLICK_ENABLE_JFS=0`) are treated as explicit intent and overwrite existing runtime settings. Put only the keys you want to change into `.env` and let `--mode=upgrade` preserve the rest.
+1. **Do not overwrite your config with `cp env.example .env`**: Default values for presence-based toggles in the new template (such as `CUBE_PVM_ENABLE=0` or `ONE_CLICK_ENABLE_JFS=0`) are treated as explicit intent and overwrite existing runtime settings. Put only the keys you want to change into `.env` and let `--mode=upgrade` preserve the rest.
 2. **Nodes where observability Collector was added separately**: Add `ONE_CLICK_ENABLE_OBSERVABILITY=1` and your metrics/logs endpoints to `.env` before upgrading, or the installer will see the default `0` and uninstall `cube-sandbox-otelcol.service`.
 3. **Do not rely on command-line env vars alone for PVM nodes**: Persist `CUBE_PVM_ENABLE=1` in `.env` (or keep it in `.one-click.env`) so it is not overridden by `.env` defaults.
 4. **Run `tpl redo` before `node unisolate`**: Unisolating a node without pre-warmed templates can cause scheduling misses under `template_locality` or first-create timeouts.
@@ -1340,4 +1344,4 @@ kubectl delete namespace cube-system
 - [HTTPS & Domain Resolution](./https-and-domain.md) — production TLS certificates and wildcard DNS setup
 - [Authentication](./authentication.md) — protect CubeAPI with `AUTH_CALLBACK_URL`
 - [Sandbox Observability Deployment](./observability.md) — metric semantics, PromQL/LogQL queries, and retention tuning
-- [Distributed Tracing](./tracing.md) — enable `OTEL_EXPORTER_OTLP_ENDPOINT` end-to-end request tracing
+- [Distributed Tracing](./tracing.md) — enable end-to-end request tracing and view stage durations in Grafana

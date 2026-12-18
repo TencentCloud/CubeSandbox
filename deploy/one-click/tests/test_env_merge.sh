@@ -408,24 +408,24 @@ EOF
 
 # Contract boundary: the merge stays generic — a .env value that EQUALS the
 # env.example default is never an explicit override, for toggle keys too.
-# Toggle intent (flipping ONE_CLICK_ENABLE_S3LVOL back to 0 on upgrade) is
+# Toggle intent (flipping ONE_CLICK_ENABLE_CUBESTOR back to 0 on upgrade) is
 # handled outside the merge by snapshot_one_click_toggles /
 # apply_one_click_toggles (see tests/test_toggle_inputs.sh), and the final
 # value is persisted by install.sh's upsert_env_kv.
 test_dotenv_default_valued_key_not_explicit() {
-  local new="${TMP_DIR}/new_s3lvol.example" old="${TMP_DIR}/old_s3lvol.env"
-  local dotenv="${TMP_DIR}/new_s3lvol.env"
-  local out="${TMP_DIR}/out_s3lvol.env" diff="${TMP_DIR}/diff_s3lvol.txt"
+  local new="${TMP_DIR}/new_cubestor.example" old="${TMP_DIR}/old_cubestor.env"
+  local dotenv="${TMP_DIR}/new_cubestor.env"
+  local out="${TMP_DIR}/out_cubestor.env" diff="${TMP_DIR}/diff_cubestor.txt"
   cat > "${new}" <<'EOF'
-ONE_CLICK_ENABLE_S3LVOL=0
+ONE_CLICK_ENABLE_CUBESTOR=0
 CUBE_SANDBOX_MYSQL_PORT=3306
 EOF
   cat > "${old}" <<'EOF'
-ONE_CLICK_ENABLE_S3LVOL=1
+ONE_CLICK_ENABLE_CUBESTOR=1
 CUBE_SANDBOX_MYSQL_PORT=3307
 EOF
   cat > "${dotenv}" <<'EOF'
-ONE_CLICK_ENABLE_S3LVOL=0
+ONE_CLICK_ENABLE_CUBESTOR=0
 CUBE_SANDBOX_MYSQL_PORT=3306
 EOF
 
@@ -433,27 +433,27 @@ EOF
 
   # Both keys equal the new defaults, so the old runtime values are preserved
   # (cp env.example .env regression guard).
-  assert_value "${out}" ONE_CLICK_ENABLE_S3LVOL 1
+  assert_value "${out}" ONE_CLICK_ENABLE_CUBESTOR 1
   assert_value "${out}" CUBE_SANDBOX_MYSQL_PORT 3307
   assert_contains "${diff}" "[preserved]"
-  assert_contains "${diff}" "= ONE_CLICK_ENABLE_S3LVOL=1"
+  assert_contains "${diff}" "= ONE_CLICK_ENABLE_CUBESTOR=1"
 }
 
-test_absent_dotenv_preserves_s3lvol() {
-  local new="${TMP_DIR}/new_s3lvol2.example" old="${TMP_DIR}/old_s3lvol2.env"
-  local out="${TMP_DIR}/out_s3lvol2.env" diff="${TMP_DIR}/diff_s3lvol2.txt"
+test_absent_dotenv_preserves_cubestor() {
+  local new="${TMP_DIR}/new_cubestor2.example" old="${TMP_DIR}/old_cubestor2.env"
+  local out="${TMP_DIR}/out_cubestor2.env" diff="${TMP_DIR}/diff_cubestor2.txt"
   cat > "${new}" <<'EOF'
-ONE_CLICK_ENABLE_S3LVOL=0
+ONE_CLICK_ENABLE_CUBESTOR=0
 EOF
   cat > "${old}" <<'EOF'
-ONE_CLICK_ENABLE_S3LVOL=1
+ONE_CLICK_ENABLE_CUBESTOR=1
 EOF
 
   merge_env_three_way "${new}" "${old}" "" "" "${out}" "${diff}" 2>/dev/null
 
-  assert_value "${out}" ONE_CLICK_ENABLE_S3LVOL 1
+  assert_value "${out}" ONE_CLICK_ENABLE_CUBESTOR 1
   assert_contains "${diff}" "[preserved]"
-  assert_contains "${diff}" "= ONE_CLICK_ENABLE_S3LVOL=1"
+  assert_contains "${diff}" "= ONE_CLICK_ENABLE_CUBESTOR=1"
 }
 
 test_version_lt() {
@@ -777,7 +777,7 @@ test_two_way_migrates_single_quoted_legacy_cube_proxy_cert_dir_default
 test_two_way_preserves_custom_cube_proxy_cert_dir
 test_new_dotenv_overrides_take_priority
 test_dotenv_default_valued_key_not_explicit
-test_absent_dotenv_preserves_s3lvol
+test_absent_dotenv_preserves_cubestor
 test_version_lt
 test_diff_report_redacts_secrets
 test_drops_obsolete_agenthub_keys
@@ -792,5 +792,74 @@ test_detect_existing_install
 test_crlf_inputs_do_not_leak_carriage_returns
 test_cidr_preflight_skip_conflict_param
 test_active_tuning_key_overrides_stale_runtime_value
+
+# A missing key stays off when the new template default is on.
+test_v08_missing_cubestor_key_stays_off() {
+  local new="${TMP_DIR}/cs-new.example" old="${TMP_DIR}/cs-old.env"
+  local out="${TMP_DIR}/cs-out.env" diff="${TMP_DIR}/cs-diff.txt"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=1\nCUBE_SANDBOX_MYSQL_PORT=3306\n' > "${new}"
+  printf 'CUBE_SANDBOX_MYSQL_PORT=3307\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" ONE_CLICK_ENABLE_CUBESTOR 0
+  assert_value "${out}" CUBE_SANDBOX_MYSQL_PORT 3307
+}
+
+test_stored_cubestor_off_does_not_adopt_new_default() {
+  local new="${TMP_DIR}/cs-new2.example" old="${TMP_DIR}/cs-old2.env" base="${TMP_DIR}/cs-base2.env"
+  local out="${TMP_DIR}/cs-out2.env" diff="${TMP_DIR}/cs-diff2.txt"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=1\n' > "${new}"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=0\n' > "${base}"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=0\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "${base}" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" ONE_CLICK_ENABLE_CUBESTOR 0
+  assert_not_contains "${diff}" "ONE_CLICK_ENABLE_CUBESTOR: 0 -> 1"
+}
+
+test_stored_cubestor_on_stays_on() {
+  local new="${TMP_DIR}/cs-new3.example" old="${TMP_DIR}/cs-old3.env"
+  local out="${TMP_DIR}/cs-out3.env" diff="${TMP_DIR}/cs-diff3.txt"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=1\n' > "${new}"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=1\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" ONE_CLICK_ENABLE_CUBESTOR 1
+}
+
+test_v08_missing_cubestor_key_stays_off
+test_stored_cubestor_off_does_not_adopt_new_default
+test_stored_cubestor_on_stays_on
+
+test_legacy_missing_paused_ratio_stays_zero() {
+  local new="${TMP_DIR}/pr-new.example" old="${TMP_DIR}/pr-old.env"
+  local out="${TMP_DIR}/pr-out.env" diff="${TMP_DIR}/pr-diff.txt"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\nCUBE_SANDBOX_MYSQL_PORT=3306\n' > "${new}"
+  printf 'CUBE_SANDBOX_MYSQL_PORT=3307\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO 0
+  assert_value "${out}" CUBE_SANDBOX_MYSQL_PORT 3307
+}
+
+test_stored_paused_ratio_one_preserved_on_upgrade() {
+  local new="${TMP_DIR}/pr-new2.example" old="${TMP_DIR}/pr-old2.env" base="${TMP_DIR}/pr-base2.env"
+  local out="${TMP_DIR}/pr-out2.env" diff="${TMP_DIR}/pr-diff2.txt"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\n' > "${new}"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\n' > "${base}"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=1\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "${base}" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO 1
+}
+
+test_explicit_dotenv_paused_ratio_overrides_upgrade_zero() {
+  local new="${TMP_DIR}/pr-new3.example" old="${TMP_DIR}/pr-old3.env" dotenv="${TMP_DIR}/pr-dot3.env"
+  local out="${TMP_DIR}/pr-out3.env" diff="${TMP_DIR}/pr-diff3.txt"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\n' > "${new}"
+  printf 'CUBE_SANDBOX_MYSQL_PORT=3306\n' > "${old}"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0.8\n' > "${dotenv}"
+  merge_env_three_way "${new}" "${old}" "" "${dotenv}" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO 0.8
+}
+
+test_legacy_missing_paused_ratio_stays_zero
+test_stored_paused_ratio_one_preserved_on_upgrade
+test_explicit_dotenv_paused_ratio_overrides_upgrade_zero
 
 echo "env merge tests OK"

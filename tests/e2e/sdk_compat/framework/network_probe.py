@@ -5,10 +5,18 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
+import socketserver
+import subprocess
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
+import pytest
 import requests
 
 from framework.assertions import assert_command_ok
@@ -32,6 +40,52 @@ TRAFFIC_ACCESS_TOKEN_HEADERS = (
     "e2b-traffic-access-token",
     "cube-traffic-access-token",
 )
+
+
+def node_ipv4() -> str:
+    override = os.environ.get("SDK_E2E_NODE_IP", "").strip()
+    if override:
+        return str(ipaddress.IPv4Address(override))
+    try:
+        out = subprocess.check_output(["ip", "-4", "route", "get", "1.1.1.1"], text=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        pytest.skip(f"cannot determine node IP; set SDK_E2E_NODE_IP ({exc})")
+    match = re.search(r"\bsrc\s+(\S+)", out)
+    if not match:
+        pytest.skip(f"cannot parse node IP from {out!r}; set SDK_E2E_NODE_IP")
+    return str(ipaddress.IPv4Address(match.group(1)))
+
+
+@contextmanager
+def udp_echo_server(host: str, port: int, payload: str) -> Iterator[int]:
+    class Echo(socketserver.BaseRequestHandler):
+        def handle(self):
+            data, sock = self.request
+            if data == payload.encode():
+                sock.sendto(data, self.client_address)
+
+    # Bind the actual destination so connected clients see the expected reply source.
+    with socketserver.UDPServer((host, port), Echo) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+
+
+def udp_probe_command(host: str, port: int, payload: str, timeout: int = 5) -> str:
+    return f"""python3 - <<'PY'
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.settimeout({timeout!r})
+    s.connect(({host!r}, {port}))
+    s.send({payload!r}.encode())
+    try:
+        print(s.recv(1024).decode())
+    except socket.timeout:
+        print("timeout")
+PY"""
 
 
 def tcp_probe_command(
@@ -221,8 +275,6 @@ def require_conclusive_flow_outcome(outcome: str, target: str) -> str:
     PENDING/ERROR verdict means the probe never reached a conclusion — asserting
     on any of those would report an environment quirk as a product bug.
     """
-    import pytest
-
     if outcome not in ("RESET", "ALIVE"):
         pytest.skip(
             f"held connection to {target} gave an inconclusive verdict {outcome!r}; "

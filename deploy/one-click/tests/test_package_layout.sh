@@ -2,21 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Tencent. All rights reserved.
 #
-# Lightweight, cloud-free dry run of the one-click release-bundle / image-build
-# layout. The quickstart and TKE deployment depend on build-release-bundle.sh
-# laying the package out exactly where build_images.sh and the Terraform addons
-# expect it; a rename or moved Dockerfile there silently breaks bundle/image
-# builds. This test catches that drift statically (no docker, no terraform, no
-# cloud) so it can run on every PR that touches the bundle/build inputs.
+# Lightweight, cloud-free dry run of the one-click release-bundle layout.
+# A rename or moved Dockerfile silently breaks the bundle. This test catches
+# that drift statically (no docker, no cloud) so it can run on every PR that
+# touches the bundle/build inputs.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ONE_CLICK_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROOT_DIR="$(cd "${ONE_CLICK_DIR}/../.." && pwd)"
-TF_DIR="${ONE_CLICK_DIR}/terraform/tencentcloud"
 BUNDLE_SH="${ONE_CLICK_DIR}/build-release-bundle.sh"
-BUILD_IMAGES_SH="${TF_DIR}/build_images.sh"
-TKE_ADDONS_TF="${TF_DIR}/tke-addons.tf"
 CUBE_PROXY_COMPOSE="${ONE_CLICK_DIR}/cubeproxy/docker-compose.yaml.template"
 CUBE_PROXY_UP="${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh"
 CUBE_DIAG_COLLECTOR="${ONE_CLICK_DIR}/scripts/cube-diag/collect-logs.sh"
@@ -31,17 +26,13 @@ require_file() {
   [[ -f "$1" ]] || fail "${2:-required file} missing: $1"
 }
 
-# 1) The component Dockerfiles/contexts that build_images.sh builds from must
-#    exist in the source tree build-release-bundle.sh assembles the package from.
+# 1) The component Dockerfiles/contexts that build-release-bundle.sh assembles
+#    the package from must exist in the source tree.
 test_component_build_inputs_exist() {
   require_file "${ONE_CLICK_DIR}/CubeAPI/Dockerfile" "cube-api Dockerfile"
   require_file "${ONE_CLICK_DIR}/CubeOps/Dockerfile" "cube-ops Dockerfile"
   require_file "${ONE_CLICK_DIR}/CubeMaster/Dockerfile" "cubemaster Dockerfile"
   require_file "${ONE_CLICK_DIR}/webui/Dockerfile.package" "cube-webui Dockerfile"
-  # cube-proxy's build-context (and its Dockerfile) come from the CubeProxy source.
-  require_file "${ROOT_DIR}/CubeProxy/Dockerfile" "cube-proxy Dockerfile (CubeProxy source)"
-  # webui nginx.conf is the canonical source for both the package and the
-  # terraform webui-nginx.conf the addons render.
   require_file "${ONE_CLICK_DIR}/webui/nginx.conf" "webui nginx.conf source"
   # Shared volume-deps installer: must exist and be wired into the CubeMaster
   # package context (Dockerfile COPY expects it beside bin/cubemaster).
@@ -134,11 +125,14 @@ test_component_build_inputs_exist() {
   # dashboard variants together so online/compute installs cannot be partial.
   local observability_file deployment_copy_count asset_copy_count
   for observability_file in \
+    common.sh \
     install.sh \
     otelcol/install.sh \
     prometheus/install.sh \
+    alertmanager/install.sh \
     loki/install.sh \
     elasticsearch/install.sh \
+    tempo/install.sh \
     grafana/install.sh; do
     require_file "${ROOT_DIR}/deploy/one-click/observability/${observability_file}" \
       "observability deployment file"
@@ -152,8 +146,10 @@ test_component_build_inputs_exist() {
     grafana/dashboards/cubesandbox-sandbox.json \
     grafana/dashboards/cubesandbox-components.json \
     grafana/dashboards/cubesandbox-network.json \
+    grafana/dashboards/cubesandbox-traces.json \
     grafana/dashboards/cubesandbox-logs.json \
-    grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
+    grafana/dashboards/cubesandbox-logs-elasticsearch.json \
+    prometheus/alerts.yml; do
     require_file "${ROOT_DIR}/CubeObservability/${observability_file}" \
       "CubeObservability component asset"
     grep -q -F "  ${observability_file}" "${BUNDLE_SH}" || \
@@ -174,86 +170,21 @@ test_component_build_inputs_exist() {
   fi
 }
 
-# 2) The component image base names must match between what build_images.sh
-#    builds/pushes and what the addon Terraform composes/deploys. If they drift,
-#    create.sh pushes one ref and TKE pulls another → ImagePullBackOff.
-extract_image_names() {
-  # Print the <name> in .../<name>:<tag> for each component image line, sorted.
-  # `|| true` so a no-match (which trips `pipefail`) doesn't abort the caller
-  # before its own "could not extract ..." diagnostic runs.
-  local file="$1" pattern="$2"
-  { grep -E "${pattern}" "${file}" | sed -E 's#.*/([a-z0-9-]+):.*#\1#' | sort -u; } || true
-}
-
-test_image_names_match() {
-  local built composed
-  # Match ANY component (not a fixed API|MASTER|PROXY|WEBUI list) so adding a 5th
-  # component image on one side but not the other is caught as drift. The `^`
-  # anchor on build_images.sh skips its `#   CUBE_*_IMAGE=...` comment header.
-  built="$(extract_image_names "${BUILD_IMAGES_SH}" '^CUBE_[A-Z0-9]+_IMAGE=')"
-  # tke-addons.tf names its locals cube_*_image EXCEPT templatecenter_image
-  # (the TF variable is var.templatecenter_image), so both spellings match.
-  composed="$(extract_image_names "${TKE_ADDONS_TF}" '(cube_[a-z0-9]+_image|templatecenter_image)[[:space:]]*=')"
-
-  if [[ -z "${built}" ]]; then
-    fail "could not extract image names from build_images.sh"
-  fi
-  if [[ -z "${composed}" ]]; then
-    fail "could not extract image names from tke-addons.tf"
-  fi
-  # Guard against a regex that silently matches too few/many lines.
-  local built_n
-  built_n="$(printf '%s\n' "${built}" | grep -c .)"
-  if [[ "${built_n}" -ne 6 ]]; then
-    fail "expected 6 component images in build_images.sh, found ${built_n}: $(echo "${built}" | tr '\n' ' ')"
-  fi
-  if [[ "${built}" != "${composed}" ]]; then
-    fail "image name drift between build_images.sh and tke-addons.tf:
-build_images.sh: $(echo "${built}" | tr '\n' ' ')
-tke-addons.tf:   $(echo "${composed}" | tr '\n' ' ')"
-  fi
-}
-
-# 3) Every Terraform deployer file the bundle promises must exist in source, and
-#    the bundle must ship the sourced helper modules (create.sh sources
-#    lib-state-sync.sh and lib-phases.sh at runtime, so a missing copy would make
-#    the extracted deployer fail to start).
-test_terraform_deployer_files_present() {
-  local f
-  for f in create.sh destroy.sh build_images.sh lib-state-sync.sh lib-phases.sh \
-    main.tf variables.tf tke-addons.tf query_outputs.tf; do
-    require_file "${TF_DIR}/${f}" "terraform deployer file"
-  done
-
-  # build-release-bundle.sh must explicitly verify (ensure_file) the helper
-  # modules so a renamed/emptied module fails the build loudly instead of
-  # producing a deployer that can't source its dependencies. It ships two copies
-  # (sandbox-package + top-level), so each module name must appear at least twice.
-  local module count
-  for module in lib-state-sync.sh lib-phases.sh; do
-    count="$(grep -c -F "${module}" "${BUNDLE_SH}" || true)"
-    if [[ "${count}" -lt 2 ]]; then
-      fail "build-release-bundle.sh must verify ${module} for both bundle copies (found ${count} reference(s))"
-    fi
-  done
-}
-
-# 3b) The cube-webui nginx config the addon renders from webui/nginx.conf MUST
-#     contain both upstream placeholders. tke-addons.tf string-replaces them; if a
-#     token is renamed upstream the replace silently leaves the literal and nginx
-#     rejects it at runtime ("invalid URL prefix"). Catch that drift statically.
+# 3b) The cube-webui nginx config is rendered by up-webui.sh (systemd) and
+#     webui/Dockerfile.package; a renamed placeholder would leave a literal
+#     token and nginx would reject the config at runtime ("invalid URL prefix").
 test_webui_nginx_placeholders() {
   local f="${ONE_CLICK_DIR}/webui/nginx.conf" t
   [[ -f "${f}" ]] || { fail "webui nginx.conf missing: ${f}"; return; }
   for t in __WEB_UI_UPSTREAM__ __SANDBOX_PROXY_UPSTREAM__ __CUBE_OPS_UPSTREAM__; do
-    grep -q -F "${t}" "${f}" || fail "webui/nginx.conf is missing placeholder ${t} (tke-addons.tf expects it)"
+    grep -q -F "${t}" "${f}" || fail "webui/nginx.conf is missing placeholder ${t} (up-webui.sh expects it)"
   done
 }
 
-# 3c) The Terraform cube-proxy ConfigMap consumes a placeholder-rendered copy of
-#     CubeProxy/nginx.conf. Guard the sed-based template generation so an upstream
+# 3c) one-click renders a placeholder copy of CubeProxy/nginx.conf.
+#     Guard the sed-based template generation so an upstream
 #     listen/cert path format change fails in CI instead of leaving the admin
-#     listener on 127.0.0.1 or a literal placeholder in the rendered ConfigMap.
+#     listener on 127.0.0.1 or a literal placeholder in the rendered config.
 test_cubeproxy_nginx_template_generation() {
   local src="${ROOT_DIR}/CubeProxy/nginx.conf"
   local tmp token
@@ -270,11 +201,18 @@ test_cubeproxy_nginx_template_generation() {
     -e 's|^\(\s*listen \)127\.0\.0\.1:8082;|\1__CUBE_PROXY_ADMIN_LISTEN__:__CUBE_PROXY_ADMIN_PORT__;|' \
     -e 's|/usr/local/openresty/nginx/certs/cube\.app+3\.pem|/usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_CERT__|' \
     -e 's|/usr/local/openresty/nginx/certs/cube\.app+3-key\.pem|/usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_KEY__|' \
+    -e 's|^include /usr/local/openresty/nginx/conf/includes/log_main\.inc;|error_log /data/log/cube-proxy/error.log notice;|' \
+    -e 's|^\(\s*\)include /usr/local/openresty/nginx/conf/includes/log_http\.inc;|\1access_log /data/log/cube-proxy/access.log access;|' \
     "${src}" >"${tmp}"
 
   for token in __CUBE_PROXY_HTTP_PORT__ __CUBE_PROXY_HTTPS_PORT__ __CUBE_PROXY_GRPC_PORT__ __CUBE_PROXY_ADMIN_LISTEN__ __CUBE_PROXY_ADMIN_PORT__ __CUBE_PROXY_SSL_CERT__ __CUBE_PROXY_SSL_KEY__; do
     grep -q -F "${token}" "${tmp}" || fail "cube-proxy nginx template generation is missing ${token}; CubeProxy/nginx.conf may have changed"
   done
+  grep -q -F 'error_log /data/log/cube-proxy/error.log notice;' "${tmp}" || fail "cube-proxy nginx template generation did not inline error_log"
+  grep -q -F 'access_log /data/log/cube-proxy/access.log access;' "${tmp}" || fail "cube-proxy nginx template generation did not inline access_log"
+  if grep -q -E 'log_(main|http)\.inc' "${tmp}"; then
+    fail "cube-proxy nginx template generation still references log_main.inc/log_http.inc"
+  fi
   rm -f "${tmp}"
 }
 
@@ -289,25 +227,6 @@ test_cubeproxy_host_log_wiring() {
     || fail "up-cube-proxy.sh does not create the host log directory"
   grep -q -F '_collect_data_log_dir "${DATA_LOG_DIR}/cube-proxy"' "${CUBE_DIAG_COLLECTOR}" \
     || fail "diagnostic collector does not read cube-proxy logs from the host"
-}
-
-# 3e) The TKE addon ConfigMap embeds a cube_box_req_template whose default egress
-#     policy MUST sit under the "cube_network_config" JSON key — the only key
-#     CubeMaster deserializes (CreateCubeSandboxReq.CubeNetworkConfig). The legacy
-#     "cubevs_context" key is silently dropped, so the denyOut policy would never
-#     apply. A Go regression test guards the shipped YAML configs; guard the .tf
-#     template here, statically and cloud-free.
-test_tke_addons_network_config_key() {
-  local f="${TKE_ADDONS_TF}"
-  [[ -f "${f}" ]] || { fail "tke-addons.tf missing: ${f}"; return; }
-  # Match the escaped-quote JSON-key forms (\"key\":) so a prose mention of the
-  # key in a comment never trips either check.
-  if ! grep -q -F '\"cube_network_config\":' "${f}"; then
-    fail "tke-addons.tf cube_box_req_template is missing the cube_network_config key"
-  fi
-  if grep -q -F '\"cubevs_context\":' "${f}"; then
-    fail "tke-addons.tf uses the stale cubevs_context key (CubeMaster only reads cube_network_config)"
-  fi
 }
 
 # 3f) Reinstall first removes packaged component directories, then lays the new
@@ -330,18 +249,6 @@ is_reinstall_cleanup_exception() {
   case "$1" in
     # Runtime data/object directories are intentionally preserved across reinstall.
     cube-snapshot|cube-vs)
-      return 0
-      ;;
-    # The bundled Tencent Cloud deployer may hold local terraform state if an
-    # operator runs it from an installed tree instead of the extracted bundle.
-    terraform)
-      return 0
-      ;;
-    # CubeS3lvol is installed into a versioned directory with the bare name as a
-    # symlink to it, and both are staged before this cleanup runs. Removing the
-    # bare name here would leave the service with nothing to start, and the
-    # versioned directories are what a rollback needs.
-    CubeS3lvol)
       return 0
       ;;
     *)
@@ -417,58 +324,173 @@ test_env_templates_are_split() {
   fi
 }
 
-# 4) The build entrypoints AND every shipped Terraform deployer script must at
-#    least be syntactically valid — a cheap, cloud-free guard so a broken script
-#    fails here instead of only when a user runs it from the bundle.
-test_s3lvol_bucket_tool_is_packaged() {
-  require_file "${ROOT_DIR}/CubeS3lvol/test/tools/s3_bucket.py" \
-    "s3lvol ensure-bucket tool"
-  require_file "${ROOT_DIR}/CubeS3lvol/make_release.sh" "s3lvol make_release.sh"
-  if ! grep -q -F 's3_bucket.py' "${ROOT_DIR}/CubeS3lvol/make_release.sh"; then
-    fail "make_release.sh must install test/tools/s3_bucket.py into scripts/"
-  fi
-}
+# 4) The build entrypoints must at least be syntactically valid — a cheap,
+#    cloud-free guard so a broken script fails here instead of only when a
+#    user runs it from the bundle.
 
-test_s3lvol_rpc_launcher_is_packaged() {
-  require_file "${ROOT_DIR}/CubeS3lvol/scripts/rpc.py" "s3lvol rpc.py launcher"
-  require_file "${ROOT_DIR}/CubeS3lvol/scripts/rpc_compat.py" \
-    "s3lvol rpc.py 3.8 compat shim"
-  require_file "${ROOT_DIR}/CubeS3lvol/scripts/rcow_cpumask.sh" \
-    "s3lvol default CPU mask helper"
-  require_file "${ROOT_DIR}/CubeS3lvol/make_release.sh" "s3lvol make_release.sh"
-  if ! grep -q -F 'rcow_cpumask.sh' "${ROOT_DIR}/CubeS3lvol/make_release.sh"; then
-    fail "make_release.sh must install scripts/rcow_cpumask.sh"
-  fi
-  if ! grep -q -F 'scripts/spdk_rpc.py' "${ROOT_DIR}/CubeS3lvol/make_release.sh"; then
-    fail "make_release.sh must install SPDK rpc.py as scripts/spdk_rpc.py"
-  fi
-  if ! grep -q -F '${REPO_ROOT}/scripts/rpc.py' "${ROOT_DIR}/CubeS3lvol/make_release.sh"; then
-    fail "make_release.sh must install this repo's scripts/rpc.py launcher"
-  fi
-}
 
 test_build_scripts_parse() {
   local f
-  for f in "${BUNDLE_SH}" "${BUILD_IMAGES_SH}" \
-    "${ROOT_DIR}/examples/volume/s3/install-deps.sh" \
-    "${TF_DIR}/create.sh" "${TF_DIR}/destroy.sh" \
-    "${TF_DIR}/lib-phases.sh" "${TF_DIR}/lib-state-sync.sh" "${TF_DIR}/validate.sh"; do
+  for f in "${BUNDLE_SH}" \
+    "${ROOT_DIR}/examples/volume/s3/install-deps.sh"; do
     bash -n "${f}" || fail "syntax error in ${f}"
   done
 }
 
+# JuiceFS volume plugin delivery. Kept in one function (and appended after the
+# Terraform assertions above) so the Terraform-removal PR conflicts at most on
+# the call list.
+test_volume_juicefs_packaging() {
+  local jfs_dir="${ROOT_DIR}/examples/volume/juicefs"
+  local client_version
+
+  require_file "${jfs_dir}/cube-volume-juicefs.sh" "JuiceFS plugin script"
+  require_file "${jfs_dir}/install-deps.sh" "JuiceFS install-deps.sh"
+  require_file "${jfs_dir}/volume-juicefs.conf.example" "JuiceFS conf example"
+  require_file "${jfs_dir}/LICENSE.juicefs" "JuiceFS LICENSE"
+
+  # One client binary in the bundle, installed to /usr/local/bin by install.sh.
+  grep -q -F 'fetch_juicefs_bin' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must fetch the JuiceFS client"
+  grep -q -F '${PACKAGE_ROOT}/support/bin/juicefs' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must install the JuiceFS client under support/bin"
+  grep -q -F '${PACKAGE_ROOT}/support/bin/LICENSE.juicefs' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must ship LICENSE.juicefs next to the client"
+  if grep -q -F 'plugin/juicefs' "${BUNDLE_SH}"; then
+    fail "the JuiceFS client must be bundled once (support/bin), not in each plugin dir"
+  fi
+
+  # Plugin payload in both trees; the binary is intentionally absent there.
+  grep -q -F '${PACKAGE_ROOT}/CubeMaster/plugin' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must target CubeMaster/plugin"
+  grep -q -F '${PACKAGE_ROOT}/Cubelet/plugin' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must target Cubelet/plugin"
+  grep -q -F '${plugin_dir}/cube-volume-juicefs' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must install cube-volume-juicefs into both plugin dirs"
+  grep -q -F '${plugin_dir}/volume-juicefs.conf.example' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must ship volume-juicefs.conf.example into both plugin dirs"
+  grep -q -F '${plugin_dir}/install-juicefs-deps.sh' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must ship install-juicefs-deps.sh into both plugin dirs"
+
+  grep -q -F 'install_juicefs_volume_client' "${ROOT_DIR}/deploy/one-click/lib/common.sh" \
+    || fail "lib/common.sh must install the bundled JuiceFS client"
+  grep -q -F 'CUBE_JUICEFS_INSTALL_BIN:-/usr/local/bin/juicefs' "${ROOT_DIR}/deploy/one-click/lib/common.sh" \
+    || fail "JuiceFS client must default to /usr/local/bin/juicefs"
+  grep -q -F '"${dest}" version' "${ROOT_DIR}/deploy/one-click/lib/common.sh" \
+    || fail "JuiceFS client self-check must run the installed absolute path"
+  grep -q -F '"${PKG_ROOT}"' "${ROOT_DIR}/deploy/one-click/install.sh" \
+    || fail "install.sh must pass PKG_ROOT to prepare_volume_plugin_install"
+  grep -q -F 'Cubelet/plugin/volume-juicefs.conf' "${ROOT_DIR}/deploy/one-click/lib/common.sh" \
+    || fail "lib/common.sh must back up and restore volume-juicefs.conf"
+
+  # Version: keep every distributed pin aligned with install-deps.sh.
+  client_version="$(sed -n 's/^JUICEFS_DEFAULT_VERSION="\(.*\)"/\1/p' "${jfs_dir}/install-deps.sh")"
+  [[ "${client_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || fail "examples/volume/juicefs/install-deps.sh must pin JUICEFS_DEFAULT_VERSION (got '${client_version}')"
+  grep -q -F "JUICEFS_VERSION=\"\${JUICEFS_VERSION:-${client_version}}\"" \
+    "${ROOT_DIR}/deploy/scripts/docker-install-volume-deps.sh" \
+    || fail "docker-install-volume-deps.sh must default JUICEFS_VERSION to ${client_version}"
+  grep -q -F "VOLUME_JUICEFS_VERSION=\"${client_version}\"" "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must pin VOLUME_JUICEFS_VERSION to ${client_version}"
+  local chart_jfs_tag
+  chart_jfs_tag="$(awk '
+    /^  juicefs:[[:space:]]*$/ { in_block=1; next }
+    in_block && /^[[:space:]]+tag:[[:space:]]+/ { print $2; exit }
+    in_block && /^  [A-Za-z0-9_-]+:/ { exit }
+  ' "${ROOT_DIR}/deploy/kubernetes/chart/values.yaml")"
+  [[ "${chart_jfs_tag}" == "ce-v${client_version}" ]] \
+    || fail "chart images.juicefs.tag must be ce-v${client_version} (got '${chart_jfs_tag}')"
+  local tags
+  tags="$(
+    {
+      grep -rhoE --exclude-dir=tests --exclude-dir=.work --exclude-dir=dist 'juicefs:ce-v[0-9.]+' "${ROOT_DIR}/deploy" 2>/dev/null || true
+      grep -hoE 'juicefs:ce-v[0-9.]+' \
+        "${ROOT_DIR}/examples/volume/juicefs/controller/Dockerfile" \
+        "${ROOT_DIR}/.github/workflows/release-docker-images.yml" 2>/dev/null || true
+    } | sort -u
+  )"
+  if [[ -n "${tags}" ]]; then
+    [[ "$(printf '%s\n' "${tags}" | sed 's/^juicefs:ce-v//' | sort -u)" == "${client_version}" ]] \
+      || fail "all juicefs:ce-v* image pins must match ${client_version} (got: ${tags})"
+  fi
+
+  # Node-side image: the cubelet image runs the binary plugin script (FUSE
+  # mount), so it carries the script + license and installs the JuiceFS client.
+  # The cube-master image no longer needs any JuiceFS payload: its controller
+  # hooks are served by the RPC controller Deployment based on images.juicefs.
+  local node_df="${ROOT_DIR}/Cubelet/Dockerfile"
+  grep -q -F 'cube-volume-juicefs.sh' "${node_df}" \
+    || fail "${node_df} must COPY the JuiceFS plugin script"
+  # The image must install it as `cube-volume-juicefs` (no .sh), matching the
+  # registered binary_path; COPY does not rename by itself.
+  grep -q -F '/plugin/cube-volume-juicefs' "${node_df}" \
+    || fail "${node_df} must install the script as plugin/cube-volume-juicefs"
+  grep -q -F 'LICENSE.juicefs' "${node_df}" \
+    || fail "${node_df} must COPY LICENSE.juicefs"
+  if grep -q -F 'cube-volume-juicefs.sh' "${ROOT_DIR}/CubeMaster/docker/Dockerfile"; then
+    fail "CubeMaster image should not carry the JuiceFS plugin script; controller is an rpc sidecar Deployment"
+  fi
+  grep -q -F 'VOLUME_DEPS_SKIP_JUICEFS=1' "${ROOT_DIR}/CubeMaster/docker/Dockerfile" \
+    || fail "CubeMaster image must skip installing the JuiceFS client"
+  if grep -Eq 'apt-get install[^#]*fuse3' "${ROOT_DIR}/deploy/scripts/docker-install-volume-deps.sh"; then
+    fail "docker-install-volume-deps.sh must not install fuse3 (conflicts with cosfs's fuse)"
+  fi
+  local node_ignore="${ROOT_DIR}/Cubelet/Dockerfile.dockerignore"
+  grep -q -F '!examples/volume/juicefs/cube-volume-juicefs.sh' "${node_ignore}" \
+    || fail "${node_ignore} must allow the JuiceFS plugin script"
+  grep -q -F '!examples/volume/juicefs/LICENSE.juicefs' "${node_ignore}" \
+    || fail "${node_ignore} must allow LICENSE.juicefs"
+
+  # Controller build inputs (rpc sidecar Deployment derived from images.juicefs).
+  require_file "${jfs_dir}/controller/go.mod" "JuiceFS controller Go module"
+  require_file "${jfs_dir}/controller/cmd/cube-volume-juicefs-controller/main.go" "JuiceFS controller main"
+  require_file "${jfs_dir}/controller/Dockerfile" "JuiceFS controller Dockerfile"
+  grep -q -F 'FROM ${JUICEFS_IMAGE}' "${jfs_dir}/controller/Dockerfile" \
+    || fail "controller Dockerfile must be based on the JuiceFS image"
+
+  # Registration in all config sources: one-click keeps the binary plugin;
+  # the chart registers the rpc controller with a network socket_path.
+  grep -q -F 'name: juicefs' "${ROOT_DIR}/configs/single-node/cubemaster.yaml" \
+    || fail "configs/single-node/cubemaster.yaml must register the juicefs driver"
+  grep -q -F 'name        = "juicefs"' "${ROOT_DIR}/Cubelet/config/config.toml" \
+    || fail "Cubelet/config/config.toml must register the juicefs driver"
+  grep -q -F 'name: juicefs' "${ROOT_DIR}/deploy/kubernetes/chart/files/cube-master/conf.yaml" \
+    || fail "chart cube-master conf.yaml must register the juicefs driver"
+  grep -q -F 'type: rpc' "${ROOT_DIR}/deploy/kubernetes/chart/files/cube-master/conf.yaml" \
+    || fail "chart cube-master conf.yaml must register juicefs as an rpc plugin"
+  require_file "${ROOT_DIR}/deploy/kubernetes/chart/templates/volume-juicefs-controller.yaml" "chart controller template"
+  require_file "${ROOT_DIR}/deploy/kubernetes/chart/templates/volume-juicefs-networkpolicy.yaml" "chart networkpolicy template"
+
+  # The optional package CubeMaster image must carry the plugins the package
+  # conf.yaml registers.
+  local one_click_master_df="${ROOT_DIR}/deploy/one-click/CubeMaster/Dockerfile"
+  grep -q -F 'plugin/cube-volume-juicefs' "${one_click_master_df}" \
+    || fail "${one_click_master_df} must COPY the JuiceFS plugin script"
+  grep -q -F 'plugin/volume-juicefs.conf.example' "${one_click_master_df}" \
+    || fail "${one_click_master_df} must COPY volume-juicefs.conf.example"
+  grep -q -F 'plugin/LICENSE.juicefs' "${one_click_master_df}" \
+    || fail "${one_click_master_df} must COPY LICENSE.juicefs"
+
+  local f
+  for f in "${jfs_dir}/cube-volume-juicefs.sh" "${jfs_dir}/install-deps.sh" \
+    "${ROOT_DIR}/deploy/scripts/docker-install-volume-deps.sh"; do
+    bash -n "${f}" || fail "syntax error in ${f}"
+  done
+  grep -q -F 'ADMIN_CACHE_DIR="${CUBE_JUICEFS_ADMIN_CACHE_DIR:-/var/cache/cube-volume-juicefs/admin}"' \
+    "${jfs_dir}/cube-volume-juicefs.sh" \
+    || fail "admin mount cache must default under /var/cache, not /tmp"
+  grep -q -F 'install -d -m 0700 "$ADMIN_CACHE_DIR"' "${jfs_dir}/cube-volume-juicefs.sh" \
+    || fail "admin mount cache directory must be created root-only (0700)"
+}
+
 test_component_build_inputs_exist
-test_image_names_match
 test_webui_nginx_placeholders
 test_cubeproxy_nginx_template_generation
 test_cubeproxy_host_log_wiring
-test_tke_addons_network_config_key
 test_reinstall_cleanup_tracks_packaged_components
-test_terraform_deployer_files_present
 test_env_templates_are_split
-test_s3lvol_bucket_tool_is_packaged
-test_s3lvol_rpc_launcher_is_packaged
 test_build_scripts_parse
+test_volume_juicefs_packaging
 
 if [[ "${failures}" -gt 0 ]]; then
   echo "${failures} package-layout test(s) failed" >&2

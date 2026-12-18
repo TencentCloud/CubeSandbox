@@ -12,7 +12,7 @@ build scripts:
 The configs are kept in-tree so the DEB and guest `vmlinux` builds are
 reproducible offline. They are derived from the PVM kernel tree used by these
 scripts (`https://gitee.com/OpenCloudOS/OpenCloudOS-Kernel.git`,
-tag `6.6.117-45.16.cubesandbox`) and the upstream reference configs published by
+tag `6.6.117-45.20.cubesandbox`) and the upstream reference configs published by
 the virt-pvm project:
 
 - `https://raw.githubusercontent.com/virt-pvm/misc/refs/heads/main/pvm-host-6.12.33.config`

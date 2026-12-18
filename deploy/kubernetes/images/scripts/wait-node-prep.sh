@@ -29,6 +29,16 @@ while true; do
   now="$(date +%s)"
   elapsed=$((now - start))
   if [ "$elapsed" -ge "$WAIT_TIMEOUT_SECONDS" ]; then
+    if [ -n "${CUBELET_SHARED_MNT_PATHS:-}" ]; then
+      printf '%s\n' '--- shared-mounts-ready ---' >&2
+      shared_ready="$(shared_mounts_ready_path)"
+      if [ -f "$shared_ready" ]; then
+        cat "$shared_ready" >&2
+      else
+        printf 'missing %s\n' "$shared_ready" >&2
+      fi
+      printf 'boot_id=%s\n' "$(node_prep_boot_id)" >&2
+    fi
     if [ -f "$ready" ]; then
       printf '[wait-node-prep] ERROR: timeout after %ss; sentinel present but fingerprint mismatch\n' "$elapsed" >&2
       printf '%s\n' '--- host sentinel ---' >&2

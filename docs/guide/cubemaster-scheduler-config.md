@@ -12,7 +12,6 @@ Scheduler configuration lives in CubeMaster's `conf.yaml`. Location per deployme
 |------------|----------|
 | one-click / systemd | `/usr/local/services/cubetoolbox/CubeMaster/conf.yaml` |
 | source config template | `configs/single-node/cubemaster.yaml` |
-| Terraform / TKE | `kubernetes_secret.cubemaster_conf` in `tke-addons.tf` |
 | Helm chart | `chart/files/cube-master/conf.yaml` (rendered into a Secret) |
 
 Restart or roll cube-master after editing.
@@ -171,7 +170,7 @@ Standard scale-out order: install node → confirm health and fresh reports → 
 CubeMaster schedules from periodic node reports, which can lag concurrent creates. To prevent oversubscription, Cubelet verifies local real-time CPU, memory, and `mvm_limit` before allocating resources (for both new sandboxes and pause resumes):
 
 - **New sandboxes**: When a node lacks capacity (CPU, memory, or `mvm_limit`), CubeMaster excludes it and tries other candidates; if all candidates are full (or the request pins a node), the request fails with insufficient resources.
-- **Resuming from pause**: Remaining node capacity is checked again on resume. If `paused_resource_release_ratio > 0` freed part of the reservation and the original node is now full, CubeMaster automatically tries other compatible nodes when the snapshot supports cross-node restore (remote-ready S3/JFS without host mounts); otherwise it returns HTTP 409.
+- **Resuming from pause**: Remaining node capacity is checked again on resume. If `paused_resource_release_ratio > 0` freed part of the reservation and the original node is now full, CubeMaster automatically tries other compatible nodes when the snapshot supports cross-node restore (remote-ready Cubestor/JFS without host mounts); otherwise it returns HTTP 409.
 - **Quota recovery after node restart**: Any uncleaned sandbox records after an unexpected node restart remain counted until background cleanup (DeadGC) finishes and frees their quota.
 
 ## Troubleshooting

@@ -8,12 +8,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	eventtypes "github.com/containerd/containerd/api/events"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -34,6 +36,23 @@ func TestRollbackDisksFromSnapshotSpecReplacesCurrentRootfs(t *testing.T) {
 	assert.Equal(t, "disk-0", disks[0].ID)
 	assert.Equal(t, "/dev/mapper/data", disks[1].Path)
 	assert.NotEmpty(t, disks[0].RateLimiterConfig)
+}
+
+func TestRollbackPmemsFromSnapshotSpecRemapsSharedImagePmem(t *testing.T) {
+	spec := &CubeboxSnapshotSpec{
+		Pmem: json.RawMessage(`[{"file":"/dev/nbd9","discard_writes":true,"source_dir":"/","fs_type":"ext4","size":2147483648,"id":"pmem-cubebox-image-0"}]`),
+	}
+	pmems, err := rollbackPmemsFromSnapshotSpec(spec)
+	require.NoError(t, err)
+	require.Len(t, pmems, 1)
+	assert.Equal(t, "/dev/nbd9", pmems[0].File)
+	assert.Equal(t, "pmem-cubebox-image-0", pmems[0].ID)
+	assert.Equal(t, uint64(2<<30), pmems[0].Size)
+	assert.True(t, pmems[0].DiscardWrites)
+
+	empty, err := rollbackPmemsFromSnapshotSpec(&CubeboxSnapshotSpec{})
+	require.NoError(t, err)
+	assert.Nil(t, empty)
 }
 
 func TestRollbackDisksFromSnapshotSpecRejectsMissingRootfs(t *testing.T) {
@@ -69,7 +88,7 @@ func TestSnapshotStateDirUsesSnapshotSubdir(t *testing.T) {
 
 func TestDeactivateRollbackPackageObjectsHandlesNil(t *testing.T) {
 	require.NotPanics(t, func() {
-		deactivateRollbackPackageObjects(context.Background(), "s3", nil, false)
+		deactivateRollbackPackageObjects(context.Background(), "xfs", nil, false)
 	})
 }
 
@@ -85,8 +104,6 @@ func TestDeactivateRollbackPackageObjectsKeepsMemoryAfterRestore(t *testing.T) {
 		restored bool
 		want     []string
 	}{
-		{name: "s3 restore succeeded keeps memory attached", backend: "s3", restored: true, want: []string{"tpl-snap-1-rootfs"}},
-		{name: "s3 restore failed releases both", backend: "s3", restored: false, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
 		{name: "cubestor restore succeeded keeps memory attached", backend: "cubestor", restored: true, want: []string{"tpl-snap-1-rootfs"}},
 		{name: "cubestor restore failed releases both", backend: "cubestor", restored: false, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
 		{name: "xfs releases both as before", backend: "xfs", restored: true, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
@@ -459,4 +476,62 @@ func TestValidateRollbackRootfsSize(t *testing.T) {
 	err = validateRollbackRootfsSize(0, cur4Gi, snap2Gi)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "rollback does not support changing rootfs size")
+}
+
+func TestValidateRollbackSandboxStateRejectsNonRunning(t *testing.T) {
+	running := newCubeboxWithStatusForTest("sb-run", cubeboxstore.Status{StartedAt: time.Now().UnixNano()})
+	require.NoError(t, validateRollbackSandboxState(running))
+	require.Error(t, validateRollbackSandboxState(nil))
+
+	now := time.Now().UnixNano()
+	cases := []struct {
+		name string
+		st   cubeboxstore.Status
+	}{
+		{name: "paused", st: cubeboxstore.Status{StartedAt: now, PausedAt: now}},
+		{name: "pausing", st: cubeboxstore.Status{StartedAt: now, PausingAt: now}},
+		{name: "created", st: cubeboxstore.Status{CreatedAt: now}},
+		{name: "exited", st: cubeboxstore.Status{StartedAt: now, FinishedAt: now}},
+		{name: "unknown", st: cubeboxstore.Status{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cb := newCubeboxWithStatusForTest("sb-"+tc.name, tc.st)
+			require.Error(t, validateRollbackSandboxState(cb))
+		})
+	}
+}
+
+func TestNotifyRollbackFailureExitAfterReleasingProbeHold(t *testing.T) {
+	now := time.Now()
+	cb := newCubeboxWithStatusForTest("sb-hold", cubeboxstore.Status{
+		StartedAt:  now.Add(-time.Minute).UnixNano(),
+		FinishedAt: now.UnixNano(),
+		ExitCode:   255,
+		Reason:     "Error",
+	})
+	mgr := &fakeCubeboxAPI{cb: cb}
+	restarts := newRestartMgr(mgr)
+	svc := &service{cubeboxMgr: &local{cubeboxManger: mgr}, restarts: restarts}
+	t.Cleanup(func() { restarts.Stop(cb.ID) })
+	restarts.Start(cb.ID, &cubebox.RunCubeSandboxRequest{RestartPolicy: restartpolicy.OnFailure})
+
+	releaseProbes := sync.OnceFunc(svc.holdProbes(cb.ID))
+	defer releaseProbes()
+	restarts.mu.Lock()
+	require.True(t, restarts.runs[cb.ID] != nil && restarts.runs[cb.ID].suspended)
+	restarts.mu.Unlock()
+
+	svc.notifyRollbackFailureExit(cb, releaseProbes, 255, restartpolicy.ReasonError)
+
+	restarts.mu.Lock()
+	restarting := restarts.runs[cb.ID] != nil && restarts.runs[cb.ID].restarting && !restarts.runs[cb.ID].suspended
+	restarts.mu.Unlock()
+	require.True(t, restarting, "OnExit must schedule a restart after the probe hold is released")
+
+	releaseProbes()
+	restarts.mu.Lock()
+	stillRestarting := restarts.runs[cb.ID] != nil && restarts.runs[cb.ID].restarting
+	restarts.mu.Unlock()
+	require.True(t, stillRestarting, "deferred release must not reset the restart")
 }

@@ -10,6 +10,8 @@
 !pkgs
 !pkgs/CubeLog
 !pkgs/CubeLog/**
+!pkgs/telemetry
+!pkgs/telemetry/**
 !pkgs/blobstore
 !pkgs/blobstore/**
 !pkgs/cubedb
@@ -20,6 +22,8 @@
 !pkgs/redisx/**
 !pkgs/kernelcmdline
 !pkgs/kernelcmdline/**
+!pkgs/globalegress
+!pkgs/globalegress/**
 !Cubelet
 !Cubelet/**
 !CubeOps

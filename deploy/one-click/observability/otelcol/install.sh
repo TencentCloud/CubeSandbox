@@ -3,9 +3,13 @@
 # Copyright (C) 2026 Tencent. All rights reserved.
 #
 # one-click/systemd Collector for CVM nodes. See docs/guide/observability.md.
-# Metrics and logs are independent opt-in pipelines. The script does not
-# change Cubelet configuration.
+# Metrics, logs, and traces are independent opt-in pipelines. The script does
+# not change Cubelet configuration.
 set -euo pipefail
+
+OTELCOL_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../common.sh
+source "${OTELCOL_SCRIPT_DIR}/../common.sh"
 
 OTELCOL_VERSION="0.162.0"
 TOOLBOX_ROOT="/usr/local/services/cubetoolbox"
@@ -25,15 +29,21 @@ UNIT_DIR="${CUBE_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
 UNIT_PATH="${UNIT_DIR}/${UNIT_NAME}"
 CUBELET_METRICS_URL="http://127.0.0.1:9998/v1/metrics/resource"
 CUBELET_NETWORK_METRICS_URL="http://127.0.0.1:9998/v1/metrics/network"
-# "<component> <directory under /data/log>"; a component missing on this node
-# just has no files to read.
-COMPONENT_LOG_DIRS=(
-  "cube-master CubeMaster"
-  "cube-templatecenter CubeTemplateCenter"
-  "cubelet Cubelet"
-  "cube-api CubeAPI"
-  "cube-ops CubeOps"
-  "cube-proxy cube-proxy"
+# "<component> <glob(s) under /data/log>"; missing files are silently ignored.
+COMPONENT_LOG_SPECS=(
+  "cube-master /data/log/CubeMaster/*.log"
+  "cube-templatecenter /data/log/CubeTemplateCenter/*.log"
+  "cubelet /data/log/Cubelet/*.log"
+  "cube-api /data/log/CubeAPI/*.log"
+  "cube-ops /data/log/CubeOps/*.log"
+  "cube-proxy /data/log/cube-proxy/*.log"
+  "cube-shim /data/log/CubeShim/*.log"
+  "cube-vmm /data/log/CubeVmm/*.log"
+  "cube-egress /data/log/cube-egress/access.jsonl"
+  "cubestor /data/log/cubestor/*.log"
+  "cubecow /data/log/cubecow/*.log"
+  "rcow /data/log/rcow/*.log"
+  "template /data/log/template/*/stdout /data/log/template/*/stderr"
 )
 
 log() { echo "[cube-otelcol] $*" >&2; }
@@ -122,6 +132,10 @@ load_one_click_env() {
       caller_keys+=("ONE_CLICK_DEPLOY_ROLE")
       caller_values+=("${ONE_CLICK_DEPLOY_ROLE}")
     fi
+    if [[ -n "${ONE_CLICK_ENABLE_CUBESTOR+x}" ]]; then
+      caller_keys+=("ONE_CLICK_ENABLE_CUBESTOR")
+      caller_values+=("${ONE_CLICK_ENABLE_CUBESTOR}")
+    fi
 
     # shellcheck disable=SC1090
     [[ $- == *u* ]] && had_nounset=1
@@ -168,8 +182,20 @@ require_install_config() {
   local es_endpoint="${CUBE_LOGS_ES_ENDPOINT:-${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}}"
   require_toggle "CUBE_METRICS_COMPONENTS_ENABLED" "${CUBE_METRICS_COMPONENTS_ENABLED:-1}"
   require_toggle "CUBE_LOGS_COMPONENTS_ENABLED" "${CUBE_LOGS_COMPONENTS_ENABLED:-0}"
-  [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" || -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" || -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]] || \
-    die "set CUBE_METRICS_OTLP_HTTP_ENDPOINT, CUBE_METRICS_REMOTE_WRITE_URL, CUBE_LOGS_ES_ENDPOINT, CUBE_LOGS_OTLP_HTTP_ENDPOINT, or combine metrics + logs"
+  require_toggle "CUBE_TRACES_ENABLED" "${CUBE_TRACES_ENABLED:-0}"
+  if is_toggle_enabled "${CUBE_TRACES_ENABLED:-0}"; then
+    [[ -n "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]] || \
+      die "CUBE_TRACES_ENABLED=1 requires CUBE_TRACES_OTLP_ENDPOINT (OTLP/gRPC, e.g. http://<tempo-ip>:4417)"
+    require_http_url "CUBE_TRACES_OTLP_ENDPOINT" "${CUBE_TRACES_OTLP_ENDPOINT}"
+    if [[ -n "${CUBE_TRACES_AUTHORIZATION:-}" && -n "${CUBE_TRACES_TOKEN:-}" ]]; then
+      die "set only one of CUBE_TRACES_AUTHORIZATION and CUBE_TRACES_TOKEN"
+    fi
+    require_single_line "CUBE_TRACES_AUTHORIZATION" "${CUBE_TRACES_AUTHORIZATION:-}"
+    require_single_line "CUBE_TRACES_TOKEN" "${CUBE_TRACES_TOKEN:-}"
+    require_single_line "CUBE_TRACES_TENANT_ID" "${CUBE_TRACES_TENANT_ID:-}"
+  fi
+  [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" || -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" || -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]] || is_toggle_enabled "${CUBE_TRACES_ENABLED:-0}" || \
+    die "set a metrics, logs, or traces exporter (CUBE_METRICS_OTLP_HTTP_ENDPOINT, CUBE_METRICS_REMOTE_WRITE_URL, CUBE_LOGS_ES_ENDPOINT, CUBE_LOGS_OTLP_HTTP_ENDPOINT, or CUBE_TRACES_ENABLED=1)"
   if [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" && -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" ]]; then
     die "set only one of CUBE_METRICS_OTLP_HTTP_ENDPOINT and CUBE_METRICS_REMOTE_WRITE_URL to avoid duplicate metric ingestion"
   fi
@@ -248,6 +274,14 @@ logs_authorization() {
   fi
 }
 
+traces_authorization() {
+  if [[ -n "${CUBE_TRACES_AUTHORIZATION:-}" ]]; then
+    printf '%s' "${CUBE_TRACES_AUTHORIZATION}"
+  elif [[ -n "${CUBE_TRACES_TOKEN:-}" ]]; then
+    printf 'Bearer %s' "${CUBE_TRACES_TOKEN}"
+  fi
+}
+
 cluster_id() {
   printf '%s' "${CUBE_OBSERVABILITY_CLUSTER_ID:-${CUBE_METRICS_CLUSTER_ID:-cubesandbox}}"
 }
@@ -258,6 +292,11 @@ check_cubelet_metrics() {
   http_code="$(curl -sS --max-time 5 -o "${body}" -w '%{http_code}' "${CUBELET_METRICS_URL}" || true)"
   if [[ "${http_code}" != "200" ]]; then
     rm -f "${body}"
+    local role="${ONE_CLICK_DEPLOY_ROLE:-control}"
+    if [[ "${role,,}" != "compute" ]] && is_toggle_enabled "${CUBE_METRICS_COMPONENTS_ENABLED:-1}" && [[ -n "$(component_metrics_targets)" ]]; then
+      log "WARNING: Cubelet metrics endpoint ${CUBELET_METRICS_URL} returned ${http_code:-curl-failed}; continuing with control-plane component metrics"
+      return 0
+    fi
     die "Cubelet metrics endpoint ${CUBELET_METRICS_URL} returned ${http_code:-curl-failed}. Start cubelet before installing the collector"
   fi
   rm -f "${body}"
@@ -336,29 +375,29 @@ install_binary() {
 # so skip control-plane targets on compute nodes (ONE_CLICK_DEPLOY_ROLE=compute).
 component_metrics_targets() {
   local role="${ONE_CLICK_DEPLOY_ROLE:-control}"
-  if [[ "${role,,}" == "compute" ]]; then
-    return 0
+  if [[ "${role,,}" != "compute" ]]; then
+    [[ -f "${UNIT_DIR}/cube-sandbox-cubemaster.service" ]] && echo "cube-master 127.0.0.1:8089"
+    [[ -f "${UNIT_DIR}/cube-sandbox-cube-templatecenter.service" ]] && echo "cube-templatecenter 127.0.0.1:8090"
+    local api_metrics="${CUBE_API_METRICS_BIND:-127.0.0.1:13000}"
+    if [[ -f "${UNIT_DIR}/cube-sandbox-cube-api.service" && -n "${api_metrics}" && "${api_metrics,,}" != "off" ]]; then
+      echo "cube-api $(obs_scrape_target "${api_metrics}" "127.0.0.1")"
+    fi
+    if [[ -f "${UNIT_DIR}/cube-sandbox-cubeops.service" ]]; then
+      echo "cube-ops $(obs_scrape_target "${CUBE_OPS_BIND:-0.0.0.0:3010}" "127.0.0.1")"
+    fi
+    local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
+    local proxy_enable="${CUBE_PROXY_METRICS_ENABLE:-1}"
+    if [[ -f "${UNIT_DIR}/cube-sandbox-cube-proxy.service" ]]; then
+      case "${proxy_enable,,}" in
+        1|true|on|yes) echo "cube-proxy $(obs_scrape_target "${proxy_listen}" "127.0.0.1")" ;;
+      esac
+    fi
   fi
-  [[ -f "${UNIT_DIR}/cube-sandbox-cubemaster.service" ]] && echo "cube-master 127.0.0.1:8089"
-  [[ -f "${UNIT_DIR}/cube-sandbox-cube-templatecenter.service" ]] && echo "cube-templatecenter 127.0.0.1:8090"
-  local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
-  local proxy_enable="${CUBE_PROXY_METRICS_ENABLE:-0}"
-  local proxy_host proxy_port
-  if [[ -f "${UNIT_DIR}/cube-sandbox-cube-proxy.service" ]]; then
-    case "${proxy_enable,,}" in
-      1|true|on|yes)
-        proxy_port="${proxy_listen##*:}"
-        proxy_host="${proxy_listen%:"${proxy_port}"}"
-        case "${proxy_host,,}" in
-          ""|"0.0.0.0"|"[::]"|"::"|"localhost"|"127.0.0.1")
-            echo "cube-proxy 127.0.0.1:${proxy_port}"
-            ;;
-          *)
-            echo "cube-proxy ${proxy_listen}"
-            ;;
-        esac
-        ;;
-    esac
+  if [[ -f "${UNIT_DIR}/cube-sandbox-cube-egress.service" ]]; then
+    echo "cube-egress 127.0.0.1:${CUBE_EGRESS_ADMIN_PORT:-9091}"
+  fi
+  if [[ -f "${UNIT_DIR}/cube-sandbox-cubestor.service" ]] && is_toggle_enabled "${ONE_CLICK_ENABLE_CUBESTOR:-0}"; then
+    echo "cubestor 127.0.0.1:19092"
   fi
   return 0
 }
@@ -370,6 +409,7 @@ write_otel_config() {
   local logs_endpoint es_endpoint es_index es_user es_password es_api_key es_tls_skip
   local logs_enabled logs_exporter_name logs_auth logs_tenant sandbox_glob
   local file_start_at need_file_storage components_logs component_targets entry component directory target receivers
+  local traces_endpoint metrics_exporter_name
   cluster="$(cluster_id)"
   metrics_url="${CUBE_METRICS_REMOTE_WRITE_URL:-}"
   metrics_otlp_endpoint="${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}"
@@ -387,12 +427,17 @@ write_otel_config() {
   es_tls_skip="${CUBE_LOGS_ES_TLS_INSECURE_SKIP_VERIFY:-false}"
   logs_enabled="false"
   logs_exporter_name=""
-  if [[ -n "${es_endpoint}" ]]; then
-    logs_enabled="true"
-    logs_exporter_name="elasticsearch/logs"
-  elif [[ -n "${logs_endpoint}" ]]; then
-    logs_enabled="true"
-    logs_exporter_name="otlp_http/logs"
+  if obs_logs_enabled; then
+    if [[ -n "${es_endpoint}" ]]; then
+      logs_enabled="true"
+      logs_exporter_name="elasticsearch/logs"
+    elif [[ -n "${logs_endpoint}" ]]; then
+      logs_enabled="true"
+      logs_exporter_name="otlp_http/logs"
+    fi
+  else
+    logs_endpoint=""
+    es_endpoint=""
   fi
   logs_auth="$(logs_authorization)"
   logs_tenant="${CUBE_LOGS_TENANT_ID:-}"
@@ -406,22 +451,54 @@ write_otel_config() {
   if is_toggle_enabled "${CUBE_METRICS_COMPONENTS_ENABLED:-1}"; then
     component_targets="$(component_metrics_targets)"
   fi
+  traces_endpoint=""
+  if is_toggle_enabled "${CUBE_TRACES_ENABLED:-0}"; then
+    traces_endpoint="${CUBE_TRACES_OTLP_ENDPOINT%/}"
+  fi
+  metrics_exporter_name=""
+  if [[ -n "${metrics_url}" ]]; then
+    metrics_exporter_name="prometheus_remote_write"
+  elif [[ -n "${metrics_otlp_endpoint}" ]]; then
+    metrics_exporter_name="otlp_http/metrics"
+  fi
   need_file_storage="false"
-  if [[ "${logs_enabled}" == "true" || -n "${metrics_otlp_endpoint}" ]]; then
+  if [[ "${logs_enabled}" == "true" || -n "${metrics_otlp_endpoint}" || -n "${traces_endpoint}" ]]; then
     need_file_storage="true"
   fi
   mkdir -p "$(dirname "${destination}")"
   {
     printf 'receivers:\n'
+    if [[ -n "${traces_endpoint}" ]]; then
+      cat <<EOF
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+EOF
+    fi
     if [[ -n "${metrics_url}" || -n "${metrics_otlp_endpoint}" ]]; then
       cat <<EOF
+  hostmetrics:
+    collection_interval: 30s
+    scrapers:
+      cpu: {}
+      memory: {}
+      load: {}
+      filesystem:
+        exclude_fs_types:
+          fs_types: [autofs, binfmt_misc, bpf, cgroup, cgroup2, configfs, debugfs, devpts, devtmpfs, fusectl, hugetlbfs, iso9660, mqueue, nsfs, overlay, proc, procfs, pstore, rpc_pipefs, securityfs, selinuxfs, squashfs, sysfs, tracefs, tmpfs]
+          match_type: strict
+      disk: {}
+      network: {}
   prometheus:
     trim_metric_suffixes: false
     config:
       scrape_configs:
         - job_name: cubesandbox-resource
-          scrape_interval: 5s
-          scrape_timeout: 3s
+          scrape_interval: 15s
+          scrape_timeout: 10s
           metrics_path: /v1/metrics/resource
           static_configs:
             - targets: ["127.0.0.1:9998"]
@@ -431,6 +508,21 @@ write_otel_config() {
           metrics_path: /v1/metrics/network
           static_configs:
             - targets: ["127.0.0.1:9998"]
+        - job_name: cubesandbox-cubelet
+          scrape_interval: 15s
+          scrape_timeout: 5s
+          metrics_path: /v1/metrics
+          static_configs:
+            - targets: ["127.0.0.1:9998"]
+              labels:
+                component: "cubelet"
+        - job_name: cubesandbox-otelcol
+          scrape_interval: 30s
+          scrape_timeout: 5s
+          static_configs:
+            - targets: ["127.0.0.1:8888"]
+              labels:
+                component: "otelcol"
 EOF
       if [[ -n "${component_targets}" ]]; then
         cat <<EOF
@@ -481,12 +573,19 @@ EOF
 EOF
     fi
     if [[ "${components_logs}" == "true" ]]; then
-      for entry in "${COMPONENT_LOG_DIRS[@]}"; do
-        read -r component directory <<<"${entry}"
+      local -a globs=()
+      local glob_path
+      for entry in "${COMPONENT_LOG_SPECS[@]}"; do
+        read -r -a globs <<<"${entry}"
+        component="${globs[0]}"
         cat <<EOF
   filelog/component_${component//-/_}:
     include:
-      - /data/log/${directory}/*.log
+EOF
+        for glob_path in "${globs[@]:1}"; do
+          printf '      - %s\n' "${glob_path}"
+        done
+        cat <<EOF
     start_at: end
     storage: file_storage
     include_file_path: true
@@ -516,7 +615,7 @@ processors:
     timeout: 2s
     send_batch_size: 1024
 EOF
-    if [[ -n "${metrics_otlp_endpoint}" ]]; then
+    if [[ -n "${metrics_otlp_endpoint}" || ( -n "${traces_endpoint}" && -n "${metrics_url}" ) ]]; then
       cat <<EOF
   resource/metrics:
     attributes:
@@ -576,7 +675,63 @@ EOF
         action: insert
 EOF
     fi
+    if [[ -n "${traces_endpoint}" ]]; then
+      cat <<EOF
+  resource/traces:
+    attributes:
+      - key: cubesandbox.cluster.id
+        value: $(yaml_dquote "${cluster}")
+        action: upsert
+      - key: host.name
+        value: $(yaml_dquote "${node_value}")
+        action: upsert
+EOF
+    fi
+    if [[ -n "${traces_endpoint}" && -n "${metrics_exporter_name}" ]]; then
+      cat <<EOF
+connectors:
+  spanmetrics:
+    histogram:
+      explicit:
+        buckets: [5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2500ms, 5s, 10s, 30s, 60s, 300s]
+    metrics_flush_interval: 15s
+EOF
+    fi
     printf 'exporters:\n'
+    if [[ -n "${traces_endpoint}" ]]; then
+      cat <<EOF
+  otlp/traces:
+    endpoint: $(yaml_dquote "${traces_endpoint}")
+EOF
+      # The gRPC exporter negotiates TLS unless told otherwise, even for http://.
+      if [[ "${traces_endpoint}" == http://* ]]; then
+        cat <<EOF
+    tls:
+      insecure: true
+EOF
+      fi
+      local traces_auth traces_tenant
+      traces_auth="$(traces_authorization)"
+      traces_tenant="${CUBE_TRACES_TENANT_ID:-}"
+      if [[ -n "${traces_auth}" || -n "${traces_tenant}" ]]; then
+        printf '    headers:\n'
+        if [[ -n "${traces_auth}" ]]; then
+          printf '      Authorization: %s\n' "$(yaml_dquote "${traces_auth}")"
+        fi
+        if [[ -n "${traces_tenant}" ]]; then
+          printf '      X-Scope-OrgID: %s\n' "$(yaml_dquote "${traces_tenant}")"
+        fi
+      fi
+      cat <<EOF
+    sending_queue:
+      enabled: true
+      storage: file_storage
+      queue_size: 1000
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 0
+EOF
+    fi
     if [[ -n "${metrics_url}" ]]; then
       cat <<EOF
   prometheus_remote_write:
@@ -738,7 +893,7 @@ EOF
     if [[ -n "${metrics_url}" ]]; then
       cat <<EOF
     metrics:
-      receivers: [prometheus]
+      receivers: [hostmetrics, prometheus]
       processors: [memory_limiter, batch]
       exporters: [prometheus_remote_write]
 EOF
@@ -746,7 +901,7 @@ EOF
     if [[ -n "${metrics_otlp_endpoint}" ]]; then
       cat <<EOF
     metrics:
-      receivers: [prometheus]
+      receivers: [hostmetrics, prometheus]
       processors: [memory_limiter, resource/metrics, batch]
       exporters: [otlp_http/metrics]
 EOF
@@ -761,7 +916,7 @@ EOF
     fi
     if [[ "${components_logs}" == "true" ]]; then
       receivers=""
-      for entry in "${COMPONENT_LOG_DIRS[@]}"; do
+      for entry in "${COMPONENT_LOG_SPECS[@]}"; do
         component="${entry%% *}"
         receivers+="${receivers:+, }filelog/component_${component//-/_}"
       done
@@ -771,6 +926,22 @@ EOF
       processors: [memory_limiter, resource/logs_common, attributes/logs_common, batch]
       exporters: [${logs_exporter_name}]
 EOF
+    fi
+    if [[ -n "${traces_endpoint}" ]]; then
+      cat <<EOF
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/traces, batch]
+      exporters: [otlp/traces${metrics_exporter_name:+, spanmetrics}]
+EOF
+      if [[ -n "${metrics_exporter_name}" ]]; then
+        cat <<EOF
+    metrics/spanmetrics:
+      receivers: [spanmetrics]
+      processors: [memory_limiter, resource/metrics, batch]
+      exporters: [${metrics_exporter_name}]
+EOF
+      fi
     fi
   } > "${destination}.tmp"
   mv "${destination}.tmp" "${destination}"
@@ -831,6 +1002,9 @@ EOF
     else
       log "logs: reading sandbox (${CUBE_LOGS_SANDBOX_ID:-*}) records from ${CUBE_LOGS_FILE_START_AT:-beginning} and exporting with OTLP/HTTP as node=${node}"
     fi
+  fi
+  if is_toggle_enabled "${CUBE_TRACES_ENABLED:-0}"; then
+    log "traces: receiving OTLP/gRPC on 127.0.0.1:4317 and OTLP/HTTP on 127.0.0.1:4318, exporting to ${CUBE_TRACES_OTLP_ENDPOINT%/} as node=${node}"
   fi
 }
 

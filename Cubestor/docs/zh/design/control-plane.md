@@ -24,7 +24,7 @@ overlay 下每个卷名对应「共享基线 + 本机本地层」。跨节点时
 | 跨机，只有 shared | 他机已 `sync` 出基线；本机可能还没有 local | 先 `prepare`（或 `attach` 触发 prepare）生成本地壳，再挂设备；读未缓存块走 shared |
 | 跨机克隆基线 | 本机没有源卷的 local，只有 shared 上的源 | `clone` **只复制 shared**，不建目标 local；之后再 `prepare` / `attach` |
 
-Cubestor 不把 NBD/NVMe 暴露到外网。跨机靠共享基线，不靠块协议连过去。
+Cubestor 不把 NBD/NVMe/ublk 暴露到外网。跨机靠共享基线，不靠块协议连过去。
 
 ## create
 
@@ -37,7 +37,9 @@ Cubestor 不把 NBD/NVMe 暴露到外网。跨机靠共享基线，不靠块协�
 
 头部最后写完整；半截文件不会被当成有效卷。守护进程打开时文件必须已存在。
 
-`import` 类似 create：从裸盘或带 `FULL` 的 Cubestor 卷导入；overlay 同样两侧都建。
+`import` 从裸盘或带 `FULL` 的 Cubestor 卷导入完整镜像。overlay 会发布共享基线；若已指定或配置本地目录，还会同时创建本地层。否则，首次 `prepare` 或 `attach` 时才创建本地层。
+
+`create` 和 `import` 都根据各自的命令参数初始化[缓存模板](../operations/cubestorcli.md#按卷设置本地缓存)。即使导入 `FULL` 镜像，也不复制源卷的缓存字段。
 
 ## prepare
 
@@ -49,25 +51,27 @@ Cubestor 不把 NBD/NVMe 暴露到外网。跨机靠共享基线，不靠块协�
 2. 在 `local-dir` 建本地文件：复制全局头，清掉 `FULL`，`last_sync_time` 置 0。
 3. 复制第一段元数据之前的前缀（本地头空位、日志预留、对齐空洞）。
 4. **不**复制各段映射、位图和数据。本地映射为空，读时再去共享基线取。
-5. 写上本节点本地头（名字、uuid 等）。
+5. 写上本节点本地头（名字、uuid 等）。若配置启用了 `local-block-remap = true`（或命令行传入 `--local-block-remap=true`），同步在本地头 `local_incompat_features` 置 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`（`0x1`）。
 
-`attach` 在 overlay 且配置了两个目录时，若本地层缺失，会先做一次 prepare。
+新本地头中的缓存字段逐项取值：`prepare` 优先采用显式参数，省略时从共享基线模板复制。显式传入 `inherit` 或 `0` 会写入零，表示采用守护进程默认值。模板本身不变。
 
-local 后端没有第二份文件，`prepare` 直接成功。
+`attach` 在 overlay 且配置了两个目录时，若本地层缺失，会先做一次 `prepare`，从模板复制两个缓存字段，并继承配置或运行中 `cubestord` 的 `local-block-remap` 策略。
 
-同机若 local 已存在，一般不必再 prepare；重复准备会按实现拒绝或跳过已有文件（以命令报错为准）。
+local 后端没有第二份文件，`prepare` 不接受缓存参数，未传入时直接成功。
+
+已有有效本地层时，重复 `overlay prepare` 不改写本地头。[缓存参数](../operations/cubestorcli.md#prepare)可省略，显式传入的值须与盘上值一致，否则报错。原有的 `local_incompat_features` 标记也保持不变，切换 `local-block-remap` 须重建本地层。
 
 ## clone
 
 `cubestorcli clone SRC DST`
 
-按「本机有没有源卷的本地层」分成两条路：
+以下两条路径都从父卷全局头取缓存模板，不继承父卷的本地覆盖值。显式参数逐项替换子卷模板中的字段，包括用 `inherit` 或 `0` 重置。若新建本地头，两个字段都从最终的子卷模板复制。
 
 ### 同机：源卷 local 在
 
 1. **整份复制** local 源 → local 目标，shared 源 → shared 目标（若 overlay）。
-2. 只改目标 **local** 上需要变的字段：priority、名字、uuid、`base_name` / `base_uuid`、克隆时间、`FOLLOW` 等。不清整页重写全局头。
-3. shared 目标先原样复制；其 `priority` 等留给后续 `sync` 再改。
+2. 只改目标 **local** 上需要变的字段：priority、名字、uuid、`base_name` / `base_uuid`、克隆时间、`FOLLOW` 等。不清整页重写全局头，并保留父卷原有的 `local_incompat_features`（例如 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`）。
+3. overlay 立即更新 shared 目标的缓存模板，`priority` 留给后续 `sync` 再改。
 4. 源已发布且基线带 `FULL` 时，子卷带 `DELTA`：之后子卷 `sync` 只交变更位为 1 的块。
 5. 默认 `--follow false`；传入 `--follow true` 时在本地头写入 `FOLLOW`，未改写块可读同目录不可变父卷（见 [overlay-backend.md](overlay-backend.md) 跟随一节）。
 
@@ -75,7 +79,7 @@ local 后端没有第二份文件，`prepare` 直接成功。
 
 本机没有源卷的 local（卷只存在于 shared）时：
 
-- `clone` **只复制共享基线**到目标 shared 名。
+- `clone` **只复制共享基线**到目标 shared 名，并在目标基线写入子卷模板。
 - **不**创建目标 local；`--follow` 不生效。
 - 目标基线沿用源基线的 `priority`。
 - 本机要可写挂载时，再对目标名 `prepare` / `attach`。
@@ -90,8 +94,8 @@ local 后端没有第二份文件，`prepare` 直接成功。
 
 1. 锁：挡住同机 reclaim；在线时守护进程已占 local 排他锁，则按在线发布路径，不再抢 shared 排他锁那一套细节见 [storage-plugin.md](storage-plugin.md) / [reclaim-and-fallback.md](reclaim-and-fallback.md)。
 2. 选出要交的块：带 `DELTA` 时跳过变更位仍为 0 的块；映射带「来自共享」的块也跳过；显式零写成基线显式零。
-3. 在基线分配位图里占住物理块号，再写数据与映射。**分配位图先于块映射**落到基线，避免别人克隆时看到「映射已指向、位图未占用」。
-4. 成功后：shared 置 `FULL`、更新 `last_sync_time`；local 的 `sync_state` 变为已发布。
+3. 在基线分配位图里占住物理块号，再写数据与映射。**分配位图先于块映射**落到基线，避免别人克隆时看到「映射已指向、位图未占用」。对于带 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` 的卷，不再把本地 `alloc_bitmap` 合并给基线，而是按逻辑页转换回源：覆盖写原位写回 `shared[sblk]`（不改 `shared_map` / `shared.alloc`），新增页由 `shared_map` 存活集顺序分配新 `sblk`（先按 `lblk` 排序实现本地读与远端写双向顺序化），`CUBESTOR_ZERO` 对已有 `shared[sblk]` 原位打洞。
+4. 成功后：shared 置 `FULL`、更新 `last_sync_time`；local 的 `sync_state` 变为已发布。本地缓存覆盖值不会写入共享基线模板。
 5. 已发布的 local **不能再 sync**；要继续改，先 `clone` 出新层再写、再 sync。
 
 限速：`--iops` / `--bandwidth` 或配置 `[cli] sync-*`。
@@ -108,7 +112,7 @@ local 后端的 `sync` 只接受限速参数，不复制数据（没有 shared�
 - shared 走插件 / gRPC 时：经插件控制面删共享对象，并删本机 local 文件。
 - **local 后端**：只删目录里那一份。
 
-与 reclaim 不同：`delete` 是用户点名删除；`reclaim` 按水位与规则清已 sync 或失去 shared 的 local。详见 [reclaim-and-fallback.md](reclaim-and-fallback.md)。
+与 reclaim 不同：`delete` 是用户点名删除；`reclaim` 按水位与规则清已 `SYNCED`、带 `RECLAIMABLE` 标记（且 shared 为 `FULL`）或失去 shared 的 local。详见 [reclaim-and-fallback.md](reclaim-and-fallback.md)。
 
 ## 典型跨机节奏
 

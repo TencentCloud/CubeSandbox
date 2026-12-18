@@ -85,7 +85,9 @@ Whether file locks work across nodes on a network filesystem depends on that fil
 
 With `shared-dir`, `cubestorcli` operates on directory files directly. Without `shared-dir`, `create`, `sync`, `clone`, `delete`, `info`, `check`, `list`, `prepare`, `diff`, and `export` route through the configured `.so` or gRPC plugin.
 
-`check`, `diff`, and `export` stage plugin volumes into temporary sparse files (cleaned up on exit); `prepare` stages only the header/prefix before chunk 0 metadata; `check --fix` writes repairs back to the plugin volume. Volume growth builds on `set_size` by appending chunks per [volume-format.md](volume-format.md) (grow-only).
+`check`, `diff`, and `export` stage plugin volumes into temporary sparse files. `prepare` stages only the prefix before chunk 0 metadata. All four commands validate the shared image headers before staging. If decoding fails, they stop without copying a partial image. `check --fix` publishes the staged volume only if the check succeeds.
+
+Volume growth builds on `set_size` by appending chunks per [volume-format.md](volume-format.md) (grow-only).
 
 `reclaim` still deletes only local files, querying the plugin for shared existence instead of scanning a filesystem path.
 

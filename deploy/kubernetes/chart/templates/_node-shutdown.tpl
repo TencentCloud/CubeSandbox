@@ -24,11 +24,31 @@
 {{- end -}}
 
 {{- define "cube.shutdownWaitSeconds" -}}
-{{- add .Values.nodeRollout.upgradeStrategy.pauseResume.drainTimeoutSeconds 10 -}}
+{{- $pause := .Values.nodeRollout.upgradeStrategy.pauseResume -}}
+{{- $wait := int $pause.drainTimeoutSeconds -}}
+{{- if eq ($pause.uploadPolicy | default "local") "upload" -}}
+{{- $wait = add $wait (int $pause.uploadTimeoutSeconds) -}}
+{{- end -}}
+{{- add $wait 10 -}}
+{{- end -}}
+
+{{- define "cube.storageShutdownWaitSeconds" -}}
+{{- $pause := .Values.nodeRollout.upgradeStrategy.pauseResume -}}
+{{- add (add (int $pause.drainTimeoutSeconds) (int $pause.uploadTimeoutSeconds)) 10 -}}
 {{- end -}}
 
 {{- define "cube.requestDrain" -}}
 timeout {{ add .Values.nodeRollout.upgradeStrategy.pauseResume.drainTimeoutSeconds 5 }} \
+  curl --fail --silent --show-error --connect-timeout 3 \
+  --retry 2 --retry-connrefused --retry-max-time 5 --request POST \
+  --header @- "${CUBE_SHUTDOWN_URL}/${CUBE_SHUTDOWN_NODE}/pre-stop" <<EOF || true
+Authorization: Bearer $(cat /var/run/cube-shutdown-token/token)
+EOF
+{{- end -}}
+
+{{- define "cube.requestStorageDrain" -}}
+{{- $pause := .Values.nodeRollout.upgradeStrategy.pauseResume -}}
+timeout {{ add (add (int $pause.drainTimeoutSeconds) (int $pause.uploadTimeoutSeconds)) 5 }} \
   curl --fail --silent --show-error --connect-timeout 3 \
   --retry 2 --retry-connrefused --retry-max-time 5 --request POST \
   --header @- "${CUBE_SHUTDOWN_URL}/${CUBE_SHUTDOWN_NODE}/pre-stop" <<EOF || true

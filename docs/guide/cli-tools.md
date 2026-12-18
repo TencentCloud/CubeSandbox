@@ -9,11 +9,11 @@ Use these tools from trusted operator machines only. They bypass the public Cube
 | Tool | Run From | Talks To | Main Use |
 |------|----------|----------|----------|
 | `cubemastercli` | Control node, jumpserver, or any host that can reach CubeMaster | CubeMaster HTTP API, default port `8089` | Cluster-wide sandbox, template, snapshot, and volume operations |
-| `cubeopscli` | Control node, jumpserver, or any host that can reach CubeOps | CubeOps HTTP API, default port `3010` | Node list, isolate/unisolate, delete node, machine types, node labels |
+| `cubeopscli` | Control node, jumpserver, or any host that can reach CubeOps | CubeOps HTTP API, default port `3010` | Node list, isolate/unisolate, delete node, machine types, node labels, cluster global egress policy |
 | `cubecli` | The compute node that runs Cubelet and containerd | Local Cubelet/containerd state | Per-node sandbox/container inspection, container shell, logs, storage cleanup, local runtime debugging |
 | `cube-runtime` | The compute node that hosts the sandbox MVM | Local CubeShim hybrid-vsock/debug console | Enter the guest MVM or run low-level VM snapshot helpers |
 
-The one-click installer creates `/usr/local/bin` symlinks for `cube-runtime`, `containerd-shim-cube-rs`, `cubecli`, `cubemastercli`, and `cubeopscli`. `cubemastercli` and `cubeopscli` are included in the release package and installed on the Terraform jumpserver.
+The one-click installer creates `/usr/local/bin` symlinks for `cube-runtime`, `containerd-shim-cube-rs`, `cubecli`, `cubemastercli`, and `cubeopscli`. `cubemastercli` and `cubeopscli` are included in the release package.
 
 ## `cubemastercli`
 
@@ -84,16 +84,21 @@ cubeopscli --address <cubeops-host> --port 3010 node list
 cubeopscli --address <cubeops-host> --port 3010 node isolate <node-id>
 cubeopscli --address <cubeops-host> --port 3010 node unisolate <node-id>
 cubeopscli --address <cubeops-host> --port 3010 node delete <node-id>
+cubeopscli --address <cubeops-host> --port 3010 cluster global-egress get
+# Replace the entire allow list; include every grant to keep, including DNS.
+cubeopscli --address <cubeops-host> --port 3010 cluster global-egress set --allow 10.96.0.10:53:udp --allow 10.96.0.10:53:tcp
+# Toggle only deny_out; global grants always override sandbox policy.
+cubeopscli --address <cubeops-host> --port 3010 cluster global-egress set --deny-enabled=true
 cubeopscli --version
 cubeopscli version
 cubeopscli version --versiononly
 ```
 
-Deleting a node requires it to be **isolated and free of sandboxes**; in a batch, a failure on one node does not stop the rest, and the command exits non-zero if any deletion fails. `delete` is aliased as `rm`; use `--force` to delete when the sandbox inventory cannot be verified (isolation is still required).
+Deleting a node requires it to be **isolated and free of sandboxes** (`rm` is an alias for `delete`); in a batch, one failure does not stop the rest. In an emergency, `--force` skips checks and clears control-plane leftovers (isolation is still required).
 
 `cubeopscli --version` and `cubeopscli version` print the release version (e.g. `cubeopscli v0.7.0 (<commit>) built at <timestamp>`); `cubeopscli version --versiononly` prints just the semantic version.
 
-For adding, isolating, and deleting nodes — and for the machine-type and node-label commands (`machine-type`, `node label`), along with `node groups` — see [Node Operations](./node-operations.md).
+For adding, isolating, and deleting nodes — and for the machine-type and node-label commands (`machine-type`, `node label`), along with `node groups` — see [Node Operations](./node-operations.md). For cluster-wide global egress policy management (`cluster global-egress`), see [Network Policy](./network-policy.md).
 
 ## `cubecli`
 

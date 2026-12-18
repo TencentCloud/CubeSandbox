@@ -31,11 +31,12 @@ func TestLoadEnvOverridesFile(t *testing.T) {
 	}
 	t.Setenv("OPS_AGENT_NODE_ID", "from-env")
 	t.Setenv("OPS_AGENT_CUBEOPS_URL", "http://ops:3010")
+	t.Setenv("OPS_AGENT_GLOBAL_EGRESS_RECONCILE_INTERVAL", "15s")
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.NodeID != "from-env" || cfg.CubeOpsURL != "http://ops:3010" {
+	if cfg.NodeID != "from-env" || cfg.CubeOpsURL != "http://ops:3010" || cfg.GlobalEgressReconcileInterval.String() != "15s" {
 		t.Fatalf("env override not applied: %+v", cfg)
 	}
 }

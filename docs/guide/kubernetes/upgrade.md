@@ -14,6 +14,8 @@ CubeSandbox control-plane services run as stateless Deployments and roll with st
 - **Upgrading from `v0.8.0` or earlier to `v0.9.0`**: Compute workloads moved from legacy DaemonSets to per-node StatefulSets, so existing sandboxes on old nodes cannot be preserved across the upgrade. See [Migrating from legacy DaemonSets (`v0.8.0` to `v0.9.0`)](#migrating-from-legacy-daemonsets) first.
 - If your upgrade includes database schema changes (especially upgrading PostgreSQL from `v0.8.0` or earlier), review [Database and version migration notes](#database-and-version-migration-notes) first.
 - Change only the image `tag` keys you intend to bump in `runtime-values.yaml`. See [Workload boundaries and recreate rules](#workload-boundaries-and-recreate-rules) to check which workload each image targets.
+- This release enables Cubestor by default. A cluster that had it off must set `cubeCubestor.enabled: false` to upgrade without turning it on.
+- This release emits control-plane business logs to `stdout`/`stderr` by default. Set `controlPlane.logs.console.enabled=false` to keep file logging; see [Database and version migration notes](#database-and-version-migration-notes) for upgrade details.
 :::
 
 **Crossing the lifecycle coordinator change is not a rolling upgrade.** Fence lifecycle writes and ingress wake requests. Drain work accepted by the old coordinator and suspend any automation that could recreate it. Then delete its Deployment using foreground propagation and wait for all of its ReplicaSets and Pods to disappear. Scaling the Deployment to zero is not enough.
@@ -72,12 +74,12 @@ Update the target image `tag` values in your local `runtime-values.yaml` (the sa
 ```yaml
 images:
   cubelet:
-    tag: v0.8.0
+    tag: v0.9.0
   # Add control-plane or toolchain tags only if upgrading them together, e.g.:
   # master:
-  #   tag: v0.8.0
+  #   tag: v0.9.0
   # cubeShim:
-  #   tag: v0.8.0
+  #   tag: v0.9.0
 ```
 
 Keep batch filters out of `runtime-values.yaml`. Put this release's scope in a separate file, for example `rollout-green.yaml`:
@@ -256,7 +258,7 @@ Routine `helm upgrade` does **not** upgrade the host kernel or reboot nodes that
 
 To upgrade existing PVM nodes during a maintenance window, roll them out one node or batch at a time:
 
-1. Isolate the target node and drain running sandboxes: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`.
+1. Isolate the target node so it stops accepting new sandboxes: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`. The upgrade pauses existing sandboxes and waits for JuiceFS / Cubestor pause snapshots to finish uploading before reboot. Migrate or remove sandboxes first if you want a shorter window.
 2. Mark the node for maintenance so the upgrade is authorized to reboot it:
 
 ```bash
@@ -277,10 +279,12 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yam
 
 ### Retiring a compute node
 
-1. Isolate the node and stop new sandbox placement: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`.
-2. Drain existing sandboxes on the node. If JuiceFS or Cubestor is enabled, confirm there are no pending uploads in the node's local cache.
+1. Isolate the node and stop scheduling: `cubeopscli node isolate <node>` and `kubectl cordon <node>`.
+2. Drain existing sandboxes; run `cubeopscli node rm --dry-run <node>` to confirm no sandboxes or pending uploads remain.
 3. Remove the compute label: `kubectl label nodes <node> cube.tencent.com/cube-node-`.
-4. Confirm the Big Pod disappears (and on TKE, that its `VpcIPClaim` is removed), then run `cubeopscli node rm <node>`.
+4. Wait for the Big Pod to disappear and the node to be removed from `cubeopscli node list` (the Operator handles isolation verification, upload waiting, Pod scale-down, TKE `VpcIPClaim` cleanup, and `node rm` automatically).
+
+> In an emergency, annotate the Kubernetes Node with `cube.tencent.com/force-retire=true` to bypass the healthy-node drain gate.
 
 ::: tip Switching a non-PVM compute node to PVM
 In-place conversion of a running non-PVM compute node is not supported because sandbox templates use different guest kernels. Migrate sandboxes off the node and follow the retirement steps above, reinstall the OS, and rejoin the cluster with both `cube.tencent.com/cube-node=true` and `cube.tencent.com/allow-pvm-bootstrap=true` to run PVM bootstrap.
@@ -344,6 +348,13 @@ After the node reboots and the new PVM init confirms the live fingerprint matche
 ::: warning Database schema migrations
 - For MySQL and PostgreSQL, complete required schema migrations before routing traffic to upgraded components that depend on the new schema. CubeMaster, CubeOps, and CubeTemplateCenter run migrations automatically at startup; with `CUBE_AUTO_MIGRATION=false`, apply migrations out of band first.
 - **PostgreSQL upgrades from `v0.8.0` or earlier**: A migration that adds a column (`ADD COLUMN`) can cause cached reads on older connections to fail with `SQLSTATE 0A000` ([Issue #2380](https://github.com/TencentCloud/CubeSandbox/issues/2380)). Drain and stop every old instance reading affected tables before starting upgraded components or running out-of-band migrations (note that CubeOps defaults to `RollingUpdate` with `maxSurge: 1`, and multi-replica CubeMaster with `RollingUpdate` can also overlap old and new Pods). Resume traffic after migrations complete and fresh connections are established.
+:::
+
+::: info Control-plane console logging (default on)
+- **Rollout and mixed versions**: The first upgrade rolls all five control-plane Deployments. During a mixed-version rollout, keep `controlPlane.logs.console.enabled=false` until all control-plane images are updated.
+- **Local retention**: Container logs follow kubelet CRI rotation and are lost when a Pod is recreated. For durable retention, enable centralized component log collection (see [Observability](../observability.md)).
+- **External CubeProxy log shippers**: In console mode, CubeProxy writes access and error logs to `stdout`/`stderr` instead of `cubeProxy.logs.hostPath`. Update external log agents to collect container logs and clean up old host-path files, or set `controlPlane.logs.console.enabled=false` to keep file collection.
+- **Access control**: CubeProxy access logs (including request paths and query parameters) are visible through `kubectl logs`; review namespace Pod-log RBAC in shared clusters.
 :::
 
 ::: info Legacy cutover order (cube-master to cube-ops)

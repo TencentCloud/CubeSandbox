@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
+	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
@@ -96,7 +97,7 @@ func TestEndCommitPhaseFinalizesOnPanic(t *testing.T) {
 	run := func(err error, panics bool) {
 		func() {
 			defer func() { _ = recover() }()
-			_, span := telemetry.Start(context.Background(), telemetry.SpanTemplateCommitCapture)
+			_, span := telemetry.StartSpan(context.Background(), telemetry.SpanTemplateCommitCapture)
 			defer endCommitPhase(span, &err)
 			if panics {
 				panic("boom")
@@ -116,20 +117,34 @@ func TestEndCommitPhaseFinalizesOnPanic(t *testing.T) {
 	assert.Equal(t, codes.Error, spans[2].Status().Code, "panicking phase is reported")
 }
 
-func TestS3ExportIncomplete(t *testing.T) {
-	cases := []struct {
-		backend string
-		raw     string
-		want    bool
-	}{
-		{"s3", "", true},
-		{"s3", "uuid-1", false},
-		{"xfs", "", false},
-		{"", "", false},
-		{"cubecow", "", false},
-		{"bogus", "", false},
+func TestCommitTracePreservesContextDecorations(t *testing.T) {
+	setupSnapshotTracer(t)
+
+	type ctxKey struct{}
+	req := &cubeboxv1.CommitSandboxRequest{RequestID: "req-ctx", SandboxID: "sb-ctx", TemplateID: "tpl-ctx"}
+	rsp := &cubeboxv1.CommitSandboxResponse{
+		SandboxID:  "sb-ctx",
+		TemplateID: "tpl-ctx",
+		Ret:        &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 	}
-	for _, tc := range cases {
-		assert.Equal(t, tc.want, s3ExportIncomplete(tc.backend, tc.raw), "backend=%q raw=%q", tc.backend, tc.raw)
+
+	ctx, ct := startCommitTrace(context.Background(), req, rsp)
+	defer ct.finish()
+	defer ct.endPhase()
+
+	// Decorate ctx after startCommitTrace, matching CommitSandbox (CubestorVolumeType + RequestTrace).
+	ctx = context.WithValue(ctx, ctxKey{}, "decorated")
+	ctx = CubeLog.WithRequestTrace(ctx, &CubeLog.RequestTrace{RequestID: "req-ctx", Action: "CommitSandbox"})
+
+	prepareCtx := ct.startPrepare(ctx)
+	assert.Equal(t, "decorated", prepareCtx.Value(ctxKey{}))
+	if rt := CubeLog.GetTraceInfo(prepareCtx); rt == nil || rt.RequestID != "req-ctx" {
+		t.Fatalf("prepareCtx lost CubeLog.RequestTrace: rt=%+v", rt)
+	}
+
+	publishCtx := ct.startPublish(ctx)
+	assert.Equal(t, "decorated", publishCtx.Value(ctxKey{}))
+	if rt := CubeLog.GetTraceInfo(publishCtx); rt == nil || rt.RequestID != "req-ctx" {
+		t.Fatalf("publishCtx lost CubeLog.RequestTrace: rt=%+v", rt)
 	}
 }

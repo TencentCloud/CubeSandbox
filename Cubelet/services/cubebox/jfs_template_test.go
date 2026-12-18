@@ -23,7 +23,7 @@ func TestWaitJFSTemplateUpload(t *testing.T) {
 			t.Fatal("non-JFS template queried upload status")
 			return nil, nil
 		}
-		for _, backend := range []string{cow.BackendXFS, cow.BackendS3} {
+		for _, backend := range []string{cow.BackendXFS} {
 			require.NoError(t, waitJFSTemplateUpload(context.Background(), backend, "tpl"))
 		}
 	})

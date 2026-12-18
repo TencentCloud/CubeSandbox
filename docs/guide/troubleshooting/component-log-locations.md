@@ -159,7 +159,7 @@ After saving, wait roughly 10 seconds (the config poll interval) for Cubelet to 
 
 #### Option 2: Flip it temporarily via the debug port (no file change, resets on restart)
 
-Cubelet exposes a built-in debug HTTP port (listening on `:9966` by default, matching `[debug] address` in `config.toml`) with a `/debug/loglevel` endpoint you can call directly to switch levels on the fly:
+Cubelet exposes a built-in debug HTTP port (listening on `127.0.0.1:9966` by default, matching `[debug] address` in `config.toml`) with a `/debug/loglevel` endpoint you can call directly to switch levels on the fly:
 
 ```bash
 # Switch to debug

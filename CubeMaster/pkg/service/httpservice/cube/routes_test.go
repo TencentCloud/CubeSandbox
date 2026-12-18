@@ -58,6 +58,7 @@ func TestCubeRoutesTemplateWritesStayOnCubeMaster(t *testing.T) {
 	localRoutes := map[string]string{
 		"POST /cube/template":                       "createTemplateGinHandler",
 		"DELETE /cube/template":                     "deleteTemplateGinHandler",
+		"DELETE /cube/template/:template_id":        "deleteTemplateByIDGinHandler",
 		"GET /cube/template":                        "getTemplateGinHandler",
 		"PUT /cube/template/:template_id/alias":     "setTemplateAliasGinHandler",
 		"POST /cube/template/from-image":            "createTemplateFromImageGinHandler",
@@ -65,6 +66,7 @@ func TestCubeRoutesTemplateWritesStayOnCubeMaster(t *testing.T) {
 		"POST /cube/template/migrate":               "handleTemplateMigrateAction",
 		"GET /cube/template/migrate":                "getTemplateMigrateStatusAction",
 		"GET /cube/template/build/:build_id/status": "handleTemplateBuildStatusAction",
+		"GET /cube/template/build/:build_id/logs":   "handleTemplateBuildLogs",
 		"GET /cube/template/from-image":             "getTemplateFromImageGinHandler",
 	}
 	for route, wantHandler := range localRoutes {
@@ -120,9 +122,11 @@ func TestTemplateCenterRoutesExcludeWritesAndCachedReads(t *testing.T) {
 	absent := []string{
 		"POST /cube/template",
 		"DELETE /cube/template",
+		"DELETE /cube/template/:template_id",
 		"GET /cube/template",
 		"PUT /cube/template/:template_id/alias",
 		"POST /cube/template/from-image",
+		"GET /cube/template/build/:build_id/logs",
 		"POST /cube/template/redo",
 		"POST /cube/template/migrate",
 		"GET /cube/template/migrate",
@@ -147,5 +151,20 @@ func TestTemplateCenterRoutesExcludeWritesAndCachedReads(t *testing.T) {
 		if !hasRoute(r, method, path) {
 			t.Errorf("%s: expected to stay registered on CubeTemplateCenter", route)
 		}
+	}
+}
+
+// TestCubeRoutesSandboxDeleteByID pins DELETE /cube/sandbox/:sandbox_id to the
+// path-aware handler; the collection-level DELETE keeps the body-only one.
+func TestCubeRoutesSandboxDeleteByID(t *testing.T) {
+	r := newRouteInspectEngine(t, RegisterCubeRoutes)
+
+	const route = "DELETE /cube/sandbox/:sandbox_id"
+	got := routeHandlerName(r, "DELETE", "/cube/sandbox/:sandbox_id")
+	if got == "" {
+		t.Fatalf("%s: route not registered on CubeMaster", route)
+	}
+	if !strings.HasSuffix(got, ".deleteSandboxByIDGinHandler") {
+		t.Fatalf("%s: handler = %s, want deleteSandboxByIDGinHandler", route, got)
 	}
 }

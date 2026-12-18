@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
@@ -36,12 +37,11 @@ import (
 
 const (
 	envdInitPath = "/init"
-	// Keep create-time envd init within a bounded sub-second budget so the
-	// safeguard absorbs brief restore jitter without turning sandbox create
-	// into an unbounded slow path.
-	envdInitAttemptTimeout             = 150 * time.Millisecond
-	envdInitMaxAttempts                = 3
-	envdInitRetryDelay                 = 25 * time.Millisecond
+	// Guest scheduling and demand paging can delay a healthy envd. Keep a
+	// bounded budget while respecting any earlier caller deadline.
+	envdInitAttemptTimeout             = 2 * time.Second
+	envdInitRetryDelay                 = 100 * time.Millisecond
+	envdInitTotalTimeout               = 6 * time.Second
 	defaultEnvdInitPort                = 49983
 	missingEnvdSupportAnnotationDetail = "template does not carry envd support annotation"
 	// A just-restored guest answers its first probe only after faulting in
@@ -86,13 +86,14 @@ func newEnvdHTTPClient() *http.Client {
 
 func (l *local) doProbe(ctx context.Context, c *cubebox.ContainerConfig, ci *cubeboxstore.Container) (retErr error) {
 	startTime := time.Now()
-	_, span := telemetry.Start(ctx, telemetry.SpanProbe)
+	_, endProbe := telemetry.Stage(ctx, telemetry.SpanProbe)
 	defer func() {
 		workflow.RecordCreateMetric(ctx, retErr, constants.CubeProbeId, time.Since(startTime))
-		telemetry.End(span, retErr)
+		endProbe(retErr)
 	}()
 
 	telnetCh := make(chan error, 1)
+	var probeCfg *telnet.ProbeConfig
 	if c.GetProbe() != nil && c.GetProbe().GetProbeHandler() != nil {
 		if ci.IP == "" || ci.IP == "<nil>" {
 			return ret.Err(errorcode.ErrorCode_CreateNetworkFailed, "invalid NetworkInfo")
@@ -147,53 +148,56 @@ func (l *local) doProbe(ctx context.Context, c *cubebox.ContainerConfig, ci *cub
 			return ret.Err(errorcode.ErrorCode_InvalidParamFormat, "invalid probe cfg")
 		}
 
-		log.G(ctx).Debugf("probe [%s] start:%s", ci.IP, utils.InterfaceToString(cfg))
+		probeCfg = cfg
+		log.G(ctx).Debugf("probe [%s] (%s) start:%s", ci.IP, cfg.Target(), utils.InterfaceToString(cfg))
 		telnetCh = telnet.Telnet(ctx, cfg)
 	} else {
 		telnetCh <- nil
 	}
+	probeTarget := probeCfg.Target()
+	if probeTarget == "" {
+		probeTarget = ci.IP
+	}
+	handleContainerExit := func(taskRet containerd.ExitStatus) error {
+		if taskRet.Error() == nil {
+			exitCode := taskRet.ExitCode()
+			log.G(ctx).Errorf("probe [%s] (%s) failed[container exit]: exit_code=%d costtime=%+v",
+				ci.IP, probeTarget, exitCode, time.Since(startTime))
+			return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "Failed to initialize the container (exit code %d). "+
+				"Please confirm that the container can be started locally.", exitCode)
+		}
+		log.G(ctx).Errorf("probe [%s] (%s) failed[context canceled]: costtime=%+v err=%v",
+			ci.IP, probeTarget, time.Since(startTime), taskRet.Error())
+		return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "The initialization timeout or"+
+			" detecting %s failed (%v).", probeTarget, taskRet.Error())
+	}
 	select {
 	case telnetRet := <-telnetCh:
 		if telnetRet != nil {
-			log.G(ctx).Errorf("telnet [%s] failed. errno:%v, costtime:%+v",
-				ci.IP, ret.FetchErrorCode(telnetRet), time.Since(startTime))
+			log.G(ctx).Errorf("probe [%s] (%s) failed: errno=%v costtime=%+v err=%v",
+				ci.IP, probeTarget, ret.FetchErrorCode(telnetRet), time.Since(startTime), telnetRet)
 			return telnetRet
 		} else {
-			log.G(ctx).Debugf("telnet [%s] done,costtime:%+v",
-				ci.IP, time.Since(startTime))
+			log.G(ctx).Debugf("probe [%s] (%s) done, costtime:%+v",
+				ci.IP, probeTarget, time.Since(startTime))
 		}
 	case taskRet := <-ci.ExitCh:
-		if taskRet.Error() == nil {
-			log.G(ctx).Errorf("telnet [%s] failed[container exit], costtime:%+v",
-				ci.IP, time.Since(startTime))
-			return ret.Err(errorcode.ErrorCode_PortBindingFailed, "Failed to initialize the container. "+
-				"Please confirm that the container can be started locally.")
-		} else {
-			log.G(ctx).Errorf("probe [%s] failed[context canceled], costtime:%+v",
-				ci.IP, time.Since(startTime))
-			return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "The initialization timeout or"+
-				" detecting %s failed.", ci.IP)
-		}
+		return handleContainerExit(taskRet)
 	case <-ctx.Done():
-		log.G(ctx).Errorf("probe [%s] timeout, costtime:%+v, err:%v",
-			ci.IP, time.Since(startTime), ctx.Err())
+		lastErr := probeCfg.LastError()
+		log.G(ctx).Errorf("probe [%s] (%s) timeout: costtime=%+v ctx_err=%v last_err=%v",
+			ci.IP, probeTarget, time.Since(startTime), ctx.Err(), lastErr)
+		if lastErr != nil {
+			return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "The initialization timeout or"+
+				" detecting %s failed (last attempt: %v).", probeTarget, lastErr)
+		}
 		return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "The initialization timeout or"+
-			" detecting %s port failed.", ci.IP)
+			" detecting %s failed (%v).", probeTarget, ctx.Err())
 	}
 
 	select {
 	case taskRet := <-ci.ExitCh:
-		if taskRet.Error() == nil {
-			log.G(ctx).Errorf("telnet [%s] failed[container exit], costtime:%+v",
-				ci.IP, time.Since(startTime))
-			return ret.Err(errorcode.ErrorCode_PortBindingFailed, "Failed to initialize the container. "+
-				"Please confirm that the container can be started locally.")
-		} else {
-			log.G(ctx).Errorf("probe [%s] failed[context canceled], costtime:%+v",
-				ci.IP, time.Since(startTime))
-			return ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "The initialization timeout or"+
-				" detecting %s failed.", ci.IP)
-		}
+		return handleContainerExit(taskRet)
 	default:
 	}
 	return nil
@@ -259,7 +263,22 @@ func (l *local) doSnapshotReadinessProbe(ctx context.Context, c *cubebox.Contain
 	if err != nil {
 		return err
 	}
-	return waitSnapshotReadinessProbe(ctx, telnet.Telnet(ctx, cfg))
+	err = waitSnapshotReadinessProbe(ctx, telnet.Telnet(ctx, cfg))
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			reason := "timed out"
+			if errors.Is(err, context.Canceled) {
+				reason = "canceled"
+			}
+			if lastErr := cfg.LastError(); lastErr != nil {
+				err = ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "probe %s %s (%v), last attempt: %v", cfg.Target(), reason, err, lastErr)
+			} else if target := cfg.Target(); target != "" {
+				err = ret.Errorf(errorcode.ErrorCode_PortBindingFailed, "probe %s %s (%v)", target, reason, err)
+			}
+		}
+		log.G(ctx).Errorf("probe [%s] (%s) snapshot readiness failed: %v", ci.IP, cfg.Target(), err)
+	}
+	return err
 }
 
 // waitSnapshotReadinessProbe always observes ctx completion. telnet.Telnet
@@ -275,6 +294,10 @@ func waitSnapshotReadinessProbe(ctx context.Context, result <-chan error) error 
 }
 
 func (l *local) doCreateTimeEnvdInit(ctx context.Context, req *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox) error {
+	return l.doCreateTimeEnvdInitWithCapability(ctx, req, sandBox, false)
+}
+
+func (l *local) doCreateTimeEnvdInitWithCapability(ctx context.Context, req *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox, knownCapability bool) error {
 	if req == nil || sandBox == nil || req.Annotations == nil {
 		return nil
 	}
@@ -303,7 +326,8 @@ func (l *local) doCreateTimeEnvdInit(ctx context.Context, req *cubebox.RunCubeSa
 	}
 
 	port := l.getEnvdInitPort()
-	hasEnvdCapability := strings.TrimSpace(req.Annotations[constants.MasterAnnotationComponentEnvdVersion]) != ""
+	hasEnvdCapability := knownCapability || strings.TrimSpace(req.Annotations[constants.MasterAnnotationComponentEnvdVersion]) != "" ||
+		strings.EqualFold(req.Annotations[constants.MasterAnnotationInjectEnvd], "true")
 	if !hasEnvdCapability {
 		// Templates built before envd capability propagation do not carry the
 		// annotation. Keep them backward-compatible by probing the default envd
@@ -318,26 +342,51 @@ func (l *local) doCreateTimeEnvdInit(ctx context.Context, req *cubebox.RunCubeSa
 	return l.doCreateTimeEnvdInitWithRetry(ctx, sandBox.IP, port, hasEnvdCapability, body)
 }
 
+type envdRetryPolicy struct {
+	total   time.Duration
+	attempt time.Duration
+	delay   time.Duration
+}
+
 func (l *local) doCreateTimeEnvdInitWithRetry(ctx context.Context, sandboxIP string, port int, hasEnvdCapability bool, body []byte) error {
+	policy := envdRetryPolicy{envdInitTotalTimeout, envdInitAttemptTimeout, envdInitRetryDelay}
+	if l != nil && l.envdInitRetryPolicy != nil {
+		policy = *l.envdInitRetryPolicy
+	}
+
+	parentCtx := ctx
+	ctx, cancelBudget := context.WithTimeout(parentCtx, policy.total)
+	defer cancelBudget()
+	budgetFailure := func(lastErr error) error {
+		if parentCtx.Err() != nil {
+			return newEnvdInitFailure("create_time_env_vars init interrupted by caller", hasEnvdCapability, parentCtx.Err())
+		}
+		return newEnvdInitFailure("create_time_env_vars init timed out after bounded retry", hasEnvdCapability, lastErr)
+	}
 	var lastErr error
-	for attempt := 1; attempt <= envdInitMaxAttempts; attempt++ {
-		innerCtx, cancel := context.WithTimeout(ctx, envdInitAttemptTimeout)
+	for {
+		if err := ctx.Err(); err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
+			return budgetFailure(lastErr)
+		}
+		innerCtx, cancel := context.WithTimeout(ctx, policy.attempt)
 		retryable, err := l.doCreateTimeEnvdInitAttempt(innerCtx, sandboxIP, port, body)
 		cancel()
 		if err == nil {
 			return nil
 		}
 		lastErr = err
-		if !retryable || attempt == envdInitMaxAttempts {
+		if !retryable {
 			return newEnvdInitFailure("create_time_env_vars init failed after bounded retry", hasEnvdCapability, err)
 		}
 		select {
-		case <-time.After(envdInitRetryDelay):
+		case <-time.After(policy.delay):
 		case <-ctx.Done():
-			return newEnvdInitFailure("create_time_env_vars init canceled during bounded retry", hasEnvdCapability, lastErr)
+			return budgetFailure(lastErr)
 		}
 	}
-	return newEnvdInitFailure("create_time_env_vars init failed after bounded retry", hasEnvdCapability, lastErr)
 }
 
 func (l *local) doCreateTimeEnvdInitAttempt(ctx context.Context, sandboxIP string, port int, body []byte) (bool, error) {

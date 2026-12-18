@@ -40,13 +40,14 @@ func (l *cpuFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 	inList := selCtx.Nodes()
 	nodes := make(node.NodeList, 0, inList.Len())
 	rejects := newRejectLog(selCtx)
+	cpuReqMilli := cpuq.MilliValue()
 	for i := range inList {
 
 		quotaCpuFree := inList[i].QuotaCpu -
 			sconf.EffectiveAllocated(inList[i].QuotaCpuUsage)
-		if quotaCpuFree <= cpuq.MilliValue() {
+		if quotaCpuFree < cpuReqMilli {
 			rejects.warnf("%v select:%v, quotaCpuFree:%v, cpuq:%v",
-				l.ID(), inList[i].ID(), quotaCpuFree, cpuq.MilliValue())
+				l.ID(), inList[i].ID(), quotaCpuFree, cpuReqMilli)
 			continue
 		}
 

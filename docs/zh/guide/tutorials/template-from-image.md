@@ -63,6 +63,22 @@ cubemastercli tpl create-from-image \
 
 `POST /templates` 的字段名也是 `user`。模板构建仍然保持 privileged，构建过程才能准备设备；变的只是容器进程的用户。
 
+`--host` 给从这个模板创建的沙箱追加 `/etc/hosts`。可以重复传入。逗号表示多个名字共用一个地址，IPv6 地址用方括号，并且要加引号，否则 shell 会把方括号当作通配符（默认 zsh 下会报 `no matches found`）。`POST /templates` 的字段是 `hosts`：`[{"ip":"10.0.0.8","hostnames":["registry.internal"]}]`。Cubelet 在沙箱启动时写入这个文件。这些名字不进 rootfs，也不改变 `template_spec_fingerprint`。名字里不能有空格、Tab、`:`、`#` 或控制字符，否则会改变 `/etc/hosts` 的解析结果。
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
+  --writable-layer-size 1G \
+  --host      registry.internal:10.0.0.8 \
+  --host      'git.internal:[2001:db8::1]'
+```
+
+::: warning `/etc/hosts` 里的名字不能当作域名放进 `allow_out`
+`--host` / `hosts` 写进 `/etc/hosts` 的名字在沙箱内就解析完了，不会发出 DNS 查询。CubeVS 对域名 `allow_out`、限定端口的域名，以及 L7 `rules` 的 `host` / `sni`，只从出站 DNS A 应答里学习地址。把这些名字写进 `allow_out` 不会放行对应流量。
+
+要放行就写地址本身：IPv4、CIDR，或限定端口的 IP，例如 `10.0.0.8:443:tcp`。`allow_internet_access` 保持开启时，内置内部网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`，以及[网络策略](../network-policy.md#配置语法)里列出的其余网段）仍然拒绝，除非在 `allow_out` 里按 IP 写明。
+:::
+
 ::: details 高级选项：自定义 Guest 内核参数（`--kernel-cmdline-append`）
 
 如果需要在模板中调优 guest 内存回收行为，可通过 `--kernel-cmdline-append` 追加内核参数（可重复传入，格式为 `module.param` 或 `module.param=value`）。目前仅支持 `page_reporting.*` 与 `damon_reclaim.*` 参数；参数会在构建模板时固化到快照中，基于该模板创建的沙箱会自动继承。
@@ -74,7 +90,7 @@ cubemastercli tpl create-from-image \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
 
-关于完整配置示例、DAMON 监控区间行为以及与动态内存扩容配合时的注意事项，请参阅 [Guest 内存回收配置](../memory-reclaim.md)。
+关于完整配置示例、DAMON 监控区间行为以及与动态内存扩容配合时的注意事项，请参阅 [沙箱内存节省与回收](../memory-reclaim.md)。
 
 :::
 
@@ -156,7 +172,7 @@ template_status:           READY
 | `distribution` | `N/M ready` — 已收到 artifact 的集群节点数。 |
 | `artifact_id` | 构建出的 rootfs artifact 的稳定 ID。 |
 | `artifact_sha256` | rootfs artifact 的 SHA-256 摘要，用于完整性校验。 |
-| `template_spec_fingerprint` | 用于复用已构建 rootfs（`artifact_id`）的指纹键。仅由源镜像 digest、`--user`、CubeEgress CA 和注入的 `envd` 决定；仅修改其他配置（`--cpu`/`--memory`、`--cmd`/`--arg`、`--env`、`--probe`、`--expose-port`、`--network-type`、`--dns`、`--writable-layer-size`、生命周期钩子等）的模板会共享同一 `artifact_id`。 |
+| `template_spec_fingerprint` | 用于复用已构建 rootfs（`artifact_id`）的指纹键。仅由源镜像 digest、`--user`、CubeEgress CA 和注入的 `envd` 决定；仅修改其他配置（`--cpu`/`--memory`、`--cmd`/`--arg`、`--env`、`--probe`、`--expose-port`、`--network-type`、`--dns`、`--host`、`--writable-layer-size`、生命周期钩子等）的模板会共享同一 `artifact_id`。 |
 
 > 在 `BUILDING_EXT4` 阶段，构建和上传 rootfs 可能需要数分钟，期间整体 `progress` 会停留在 `40%`。此时 `tpl watch` 会在 `BUILDING_EXT4` 旁（非交互式日志中为 `step=...`）、`tpl status` 会通过 `build_step:` 实时显示当前子步骤进度，便于确认构建仍在推进。
 
@@ -168,6 +184,47 @@ template_status:           READY
 cubemastercli tpl status --job-id <job_id>
 ```
 
+
+### 查看构建日志
+
+用 `tpl watch` 跟踪构建阶段，用 `tpl status` 查看失败原因和排查提示，用 `tpl logs -f` 跟踪实时容器输出。加上 `--node` 可按节点 ID 或 IP 筛选。
+
+使用构建命令返回的任务 ID。筛选值区分大小写。`--component` 可选 `CubeMaster`、`CubeTemplateCenter`、`Cubelet` 或 `container`，`--level` 可选 `info`、`warn` 或 `error`。
+
+```bash
+cubemastercli tpl logs --job-id <job_id> -f
+cubemastercli tpl logs --job-id <job_id> --node <node_id_or_ip> --component container --level error
+```
+
+构建失败或只有部分副本就绪（`PARTIALLY_READY`）时，`tpl watch` 的结束摘要、`tpl status` 和 `tpl build-status --build-id <build_id>` 都会显示已采集的诊断信息，包括失败步骤、节点、超时预算和最近的 stderr 日志。若解释器错误中出现 `^M`，请先检查镜像中启动脚本的换行符，改为 LF 后再尝试构建。
+
+`GET /templates/{templateID}/builds/{buildID}/logs` 返回结构化事件 `events`、文本行 `lines`、游标 `nextCursor`、翻页标志 `hasMore` 和日志可用状态 `availability`。保持筛选条件不变，将上一页的 `nextCursor` 作为下一页的 `since`。默认每页 100 条，最多 500 条。传入 `follow=1` 可通过 SSE 持续读取，每个 `build` 事件包含一页。读完当前可用的页后，服务端每 2 秒轮询一次。连接在 2 分钟后或发送终态的最后一页后关闭。若构建仍在进行，重连时将最新的 `nextCursor` 作为 `since` 传入。
+
+```python
+from cubesandbox import Template
+
+diagnostics = Template.get_build_status(template_id, build_id).diagnostics
+if diagnostics:
+    print(diagnostics)
+
+page = Template.get_build_logs(template_id, build_id, component="container")
+while True:
+    for line in page["lines"]:
+        print(line)
+    for event in page.get("live", []):
+        print(event["message"])
+    if not page["hasMore"]:
+        break
+    page = Template.get_build_logs(
+        template_id, build_id, component="container", since=page["nextCursor"]
+    )
+```
+
+`page["lines"]` 返回已保存的日志，包括构建结束后保留的失败输出。构建期间，可用的实时输出在 `page["live"]` 中。每次轮询时用新结果替换上一次的快照。只有已保存的 `events` 会推进游标。事件时间表示 Master 记录结果的时间，容器原始输出时间可能更早。
+
+Cubelet 只读取本次操作期间新增的输出，每个输出流最多读取末尾 8 KiB，返回 16 行，每行上限为 512 字节。如果变量名表明它可能存放凭据，Cubelet 会遮盖该变量的值，不限长度。对其他环境变量，Cubelet 只遮盖至少 8 字节的值，绝对路径和数字除外。系统还会过滤常见凭据和私钥格式。请避免在日志中打印敏感信息。一次查询最多读取 16 个活跃节点，可使用 `node` 指定节点。
+
+Master 在原有任务结果中保存最多 16 个失败副本的日志，保留期与任务记录一致。成功构建的容器输出不长期保存。查看 `availability` 可区分截断、轮转、无输出和日志不可用等情况。旧版 Cubelet 仍可构建，日志查询会显示 `unsupported`。
 
 ## 第四步 — 使用模板
 
@@ -324,5 +381,6 @@ CubeMaster 设置了 `CUBE_MASTER_IMAGE_JOB_RECONCILE_DISABLED` 时，恢复节�
 | `phase: PULLING` 长时间卡住 | 镜像拉取慢或集群节点无法访问镜像仓库 | 检查网络/防火墙；私有仓库需添加 `--registry-username` / `--registry-password` |
 | 明文 HTTP 仓库拉取失败（`server gave HTTP response to HTTPS client`） | 镜像引用未加 `http://` 前缀 | 写成 `http://harbor.internal:5000/ns/app:tag` |
 | `status: FAILED`（`BUILDING_EXT4` 阶段） | 构建错误（磁盘满、Dockerfile 问题等） | 执行 `tpl status --job-id <id> --json` 查看 `last_error` 字段 |
+| `CREATING_TEMPLATE` 阶段失败或超时 | 启动脚本执行失败或就绪探针超时 | 用 `tpl status --job-id <id>` 查看失败步骤和提示，再用 `tpl logs --job-id <id> --node <node_id_or_ip>` 查看对应节点的日志 |
 | `distribution: 0/N ready`（状态已 READY） | artifact 分发仍在进行（短暂正常） | 等待后重新执行 `tpl info`；若长时间未恢复检查目标节点的 Cubelet 日志 |
 | 沙箱启动后就绪探针一直失败 | 容器内服务未在预期端口/路径监听，或服务尚未完全就绪时 HTTP server 已提前启动 | 确认 HTTP server 在应用完全就绪后再启动；检查 `--probe-path` 是否正确 |

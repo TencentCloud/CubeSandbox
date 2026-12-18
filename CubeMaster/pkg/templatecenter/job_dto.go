@@ -57,6 +57,12 @@ func cloneTemplateImageJobInfo(src *types.TemplateImageJobInfo) *types.TemplateI
 		return nil
 	}
 	dst := *src
+	if src.Diagnostics != nil {
+		d := *src.Diagnostics
+		d.Errors = append([]string(nil), d.Errors...)
+		d.Stderr = append([]string(nil), d.Stderr...)
+		dst.Diagnostics = &d
+	}
 	dst.RedoScope = append([]string(nil), src.RedoScope...)
 	if src.Artifact != nil {
 		artifact := *src.Artifact

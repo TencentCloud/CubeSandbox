@@ -19,6 +19,7 @@ pub mod format;
 pub mod reclaim;
 pub mod shared;
 mod store;
+mod writebehind;
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -26,7 +27,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use format::*;
-pub use store::{CubestorState, ExportSession, VerifyPolicy};
+pub use store::{
+    CubestorState, ExportSession, VerifyPolicy, DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
+    DEFAULT_SHARED_META_CACHE_BYTES,
+};
+pub use writebehind::WriteBehindConfig;
 
 /// Maximum read request size copied from shared into local by default.
 /// A value of zero disables the size limit.
@@ -49,6 +54,26 @@ pub struct OverlayBackend {
 impl OverlayBackend {
     pub fn set_verify_policy(&self, policy: VerifyPolicy) {
         self.state.set_verify_policy(policy);
+    }
+
+    pub fn set_shared_meta_cache_bytes(&self, max_bytes: usize) {
+        self.state.set_shared_meta_cache_bytes(max_bytes);
+    }
+
+    pub fn set_local_prealloc_window_bytes(&self, window_bytes: u64) {
+        self.state.set_local_prealloc_window_bytes(window_bytes);
+    }
+
+    pub fn set_local_cache_policy(&self, policy: LocalCachePolicy) {
+        self.state.set_local_cache_policy(policy);
+    }
+
+    pub(crate) fn configure_local_cache(
+        &self,
+        policy: LocalCachePolicy,
+        config: WriteBehindConfig,
+    ) -> Result<()> {
+        self.state.configure_local_cache(policy, config)
     }
 
     pub fn open(local_dir: &Path, shared_dir: &Path, follow_enabled: bool) -> Result<Self> {

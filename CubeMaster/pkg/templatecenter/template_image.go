@@ -241,6 +241,9 @@ func RedoNeedsFullRebuild(ctx context.Context, jobID string) bool {
 	if err != nil {
 		return true
 	}
+	if def, defErr := GetDefinition(ctx, job.TemplateID); defErr == nil && isCommittedTemplateDefinition(def) {
+		return false
+	}
 	return redoJobRecordNeedsFullRebuild(ctx, job)
 }
 
@@ -267,6 +270,7 @@ type redoSubmissionPlan struct {
 	backend          string
 	targetNodes      []*node.Node
 	needsFullRebuild bool
+	skipInUseCheck   bool
 }
 
 func buildRedoSubmissionPlan(ctx context.Context, db *gorm.DB, definition *models.TemplateDefinition, jobID string, normalized *types.RedoTemplateFromImageReq) (*redoSubmissionPlan, error) {
@@ -284,6 +288,12 @@ func buildRedoSubmissionPlan(ctx context.Context, db *gorm.DB, definition *model
 	}
 	if err := allowRedoResumePhase(latestJob); err != nil {
 		return nil, err
+	}
+	if isCommittedTemplateDefinition(definition) {
+		return buildCommitRedoSubmissionPlan(ctx, definition, latestJob, jobID, normalized)
+	}
+	if strings.EqualFold(strings.TrimSpace(latestJob.Operation), JobOperationCommit) {
+		return nil, fmt.Errorf("legacy committed template %s predates cross-node metadata; please re-commit", normalized.TemplateID)
 	}
 	sourceJob := latestJob
 	if !isCreateRedoJobOperation(latestJob.Operation) {
@@ -354,12 +364,15 @@ func SubmitRedoTemplateFromImage(ctx context.Context, req *types.RedoTemplateFro
 	if err != nil {
 		return nil, err
 	}
-	checkedScope, err := checkRedoTemplateInUse(
-		ctx, normalized.TemplateID, preflightPlan.instanceType, preflightPlan.backend,
-		preflightPlan.needsFullRebuild, preflightPlan.targetNodes,
-	)
-	if err != nil {
-		return nil, err
+	var checkedScope redoInUseScope
+	if !preflightPlan.skipInUseCheck {
+		checkedScope, err = checkRedoTemplateInUse(
+			ctx, normalized.TemplateID, preflightPlan.instanceType, preflightPlan.backend,
+			preflightPlan.needsFullRebuild, preflightPlan.targetNodes,
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var (
@@ -376,12 +389,17 @@ func SubmitRedoTemplateFromImage(ctx context.Context, req *types.RedoTemplateFro
 			if err != nil {
 				return err
 			}
-			_, curScope := newRedoInUseScope(
-				normalized.TemplateID, plan.instanceType, plan.backend,
-				plan.needsFullRebuild, plan.targetNodes,
-			)
-			if !checkedScope.covers(curScope) {
-				return ErrRedoTemplateScopeChanged
+			if !plan.skipInUseCheck {
+				if preflightPlan.skipInUseCheck {
+					return ErrRedoTemplateScopeChanged
+				}
+				_, curScope := newRedoInUseScope(
+					normalized.TemplateID, plan.instanceType, plan.backend,
+					plan.needsFullRebuild, plan.targetNodes,
+				)
+				if !checkedScope.covers(curScope) {
+					return ErrRedoTemplateScopeChanged
+				}
 			}
 			redoJob = plan.redoJob
 			needsFullRebuild = plan.needsFullRebuild
@@ -432,6 +450,11 @@ func GetTemplateImageJobInfo(ctx context.Context, jobID string) (*types.Template
 		return nil, err
 	}
 	overlayTemplateImageJobPullProgress(ctx, info)
+	// A READY job can still have failed replicas with persisted diagnostics.
+	if (info.Status == JobStatusFailed || info.TemplateStatus == StatusPartiallyReady) &&
+		(isCreateRedoJobOperation(info.Operation) || info.Operation == JobOperationCommit) {
+		info.Diagnostics = buildDiagnosticsForJob(record)
+	}
 	return info, nil
 }
 

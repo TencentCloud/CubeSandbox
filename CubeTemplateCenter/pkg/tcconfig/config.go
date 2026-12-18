@@ -111,6 +111,10 @@ const (
 	EnvMaxConcurrentBuilds       = "CUBE_TEMPLATE_CENTER_MAX_CONCURRENT_BUILDS"
 	legacyEnvMaxConcurrentBuilds = "CUBE_TC_MAX_CONCURRENT_BUILDS"
 
+	// EnvLayerStreamExt4 toggles the unprivileged layer-stream ext4 build
+	// (mke2fs -d -). Defaults to true when mke2fs >= 1.47.1 is available.
+	EnvLayerStreamExt4 = "CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED"
+
 	// S3/MinIO artifact storage. Names are aliases of configenv so existing
 	// t.Setenv(tcconfig.EnvS3*) call sites keep working.
 	EnvS3Endpoint           = configenv.EnvS3Endpoint
@@ -153,7 +157,7 @@ func MaxConcurrentBuilds() int {
 
 // S3Config returns the S3/MinIO artifact storage configuration. Enabled is
 // false when any required field is missing. TC shares the same CUBE_S3_*
-// variables as Cubelet / s3lvol / volume plugins, so S3 is configured once
+// variables as Cubelet / volume plugins, so S3 is configured once
 // for the whole deployment.
 func S3Config() (enabled bool, endpoint, bucket, accessKey, secretKey, region string, usePathStyle, useSSL bool, artifactPrefix string) {
 	cfg := configenv.ParseArtifactS3()

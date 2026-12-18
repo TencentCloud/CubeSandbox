@@ -63,6 +63,7 @@ func prepareAndPersistRollbackGuestMetricsEpoch(
 	syncer guestMetricsEpochSyncer,
 	cb *cubeboxstore.CubeBox,
 	startedAt time.Time,
+	snapshotID string,
 ) error {
 	if syncer == nil {
 		return fmt.Errorf("guest metrics epoch syncer is required")
@@ -74,7 +75,12 @@ func prepareAndPersistRollbackGuestMetricsEpoch(
 	if err := cb.PrepareRollbackGuestMetricsEpoch(startedAt); err != nil {
 		return err
 	}
+	// Persist the cleanup guard in the same write as Prepared, before the
+	// shim can switch images. A failed prepare never dispatches the restore.
+	previousLineage := cb.MemoryLineageCopy()
+	cb.GuardRollbackTarget(snapshotID)
 	if err := syncer.SyncByID(ctx, cb.ID); err != nil {
+		cb.RestoreMemoryLineage(previousLineage)
 		cb.RestoreGuestMetricsEpoch(previous)
 		return fmt.Errorf("persist guest metrics epoch for %s: %w", cb.ID, err)
 	}
@@ -86,7 +92,7 @@ func activateAndPersistRollbackGuestMetricsEpoch(
 	syncer guestMetricsEpochSyncer,
 	cb *cubeboxstore.CubeBox,
 	snapshotID string,
-	activatedAt time.Time,
+	sandboxGen uint32,
 ) error {
 	if syncer == nil {
 		return fmt.Errorf("guest metrics epoch syncer is required")
@@ -102,24 +108,12 @@ func activateAndPersistRollbackGuestMetricsEpoch(
 	if err := cb.ActivatePreparedGuestMetricsEpoch(epoch.Generation); err != nil {
 		return err
 	}
-	setRuntimeSnapshotBinding(cb, snapshotID)
-	setRuntimeRestoreBase(cb, snapshotID)
+	cb.BindRollbackBase(snapshotID, sandboxGen)
 	if err := syncer.SyncByID(ctx, cb.ID); err != nil {
-		// The VM has already been restored to snapshotID, so the persisted
-		// lineage is stale either way. Do NOT put the pre-rollback base back:
-		// the next Commit would treat it as a valid soft-dirty/pagemap_anon
-		// base and drop pages written since the rollback. Clearing forces a
-		// correct full capture.
-		//
-		// The clear is in-memory only and the durable row still holds the
-		// pre-rollback base. If this process dies before the next successful
-		// SyncByID, recovery reads the "prepared" epoch this rollback left
-		// behind and treats the lineage as untrusted (see
-		// ReconcileRecoveredMemoryLineage). That is what keeps the stale
-		// durable value from being reused; do not rely on the in-memory clear
-		// alone.
+		// The shim already confirmed the restore. Disable soft-dirty capture
+		// but keep the actual backing and generation for List and cleanup.
 		cb.RestoreGuestMetricsEpochIfCurrent(epoch.Generation, cubeboxstore.GuestMetricsEpochPending, previousEpoch)
-		cb.ClearRuntimeLineage()
+		cb.ClearRuntimeBase()
 		return fmt.Errorf("persist activated guest metrics epoch for %s: %w", cb.ID, err)
 	}
 	return nil

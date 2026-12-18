@@ -9,7 +9,7 @@ CubeSandbox's Volume system is compatible with the E2B Volume protocol and uses 
 > - Basic Volume features (create, list, get, delete, mount, per-sandbox read-only mount, multi-sandbox sharing): require **Cube platform ≥ 0.6.0** (CubeAPI, CubeMaster, and Cubelet must all be upgraded) and **`cubesandbox` Python SDK ≥ 0.6.0**.
 > - Dynamic per-volume bindings via `private_data` (`POST /v2/volumes`): require **CubeAPI, every serving CubeMaster, and Cubelet ≥ 0.8.0**, a plugin supporting the contract, and **Python / Go / Node SDK ≥ 0.8.0**. This endpoint never falls back to `POST /volumes`.
 > - Runtime Volume attach (`POST /sandboxes/{id}/volumes`): requires **Cube platform ≥ 0.9.0** (CubeAPI, CubeMaster, Cubelet, CubeShim, and `cube-agent` with `HotplugVirtioFs` support), plus **Python / Go / Node SDK ≥ 0.9.0**.
-> - Direct Volume content read (`POST /volumes/{id}/content-url`): requires **Cube platform ≥ 0.9.0** (CubeAPI, CubeMaster, and a plugin implementing the `Presign` hook such as the bundled `s3` plugin), plus **Python SDK ≥ 0.9.0**.
+> - Direct Volume content read (`POST /volumes/{id}/content-url`): requires **Cube platform ≥ 0.9.0** (CubeAPI, CubeMaster, and a plugin implementing the `Presign` hook such as the bundled `s3` plugin), plus **Python / Go / Node SDK ≥ 0.9.0**.
 
 ---
 
@@ -83,12 +83,12 @@ flowchart TB
 
 ## 2. Available Volume Plugins
 
-CubeSandbox ships four ready-to-use Volume plugins in `examples/volume/`, covering object storage, full-POSIX distributed file systems, and enterprise NFS:
+CubeSandbox ships four ready-to-use Volume plugins in `examples/volume/`, covering object storage, full-POSIX distributed file systems, and enterprise NFS. The `s3` and `juicefs` plugins are bundled in both the one-click package and the Helm chart; the others can be installed manually as needed:
 
 | Plugin (`driver`) | Storage Backend | Plugin Type | Architecture | Highlights | Best For |
 |---|---|---|---|---|---|
 | **[S3 (`s3`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.md)** | MinIO, AWS S3, Tencent Cloud COS, Cloudflare R2, or any S3-compatible store | `binary` (static Go binary with built-in S3 client + `s3fs`) | `amd64` / `arm64` | **Default built-in plugin**; supports dynamic per-volume buckets & `cred_ref` via `private_data`; no S3 CLI needed on CubeMaster | General-purpose persistence, datasets/models, task artifacts, multi-tenant dynamic buckets |
-| **[JuiceFS (`juicefs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.md)** | Object storage (S3/COS/OSS/GCS) + metadata engine (PostgreSQL / Redis / MySQL / TiKV) | `binary` (Shell + `juicefs` FUSE, `--subdir` per volume) | `amd64` / `arm64` | **Full POSIX semantics**; much faster small-file I/O, directory listings, `git`, and `SQLite` than `s3fs`; instant multi-sandbox visibility | Active code workspaces, `git` repos, builds, SQLite, frequent small-file writes |
+| **[JuiceFS (`juicefs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.md)** | Object storage (S3/COS/OSS/GCS) + metadata engine (PostgreSQL / Redis / MySQL / TiKV) | `binary` (Shell + `juicefs` FUSE, `--subdir` per volume) | `amd64` / `arm64` | **Bundled in one-click & Helm**; full POSIX semantics; much faster small-file I/O, directory listings, `git`, and `SQLite` than `s3fs`; instant multi-sandbox visibility | Active code workspaces, `git` repos, builds, SQLite, frequent small-file writes |
 | **[NFS (`nfs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/nfs/README.md)** | NFSv3 server / enterprise NAS / cloud file storage | `binary` (static Go binary + `mount.nfs`) | `amd64` / `arm64` | Mounts pre-provisioned `<export>/<id>/data` on demand; retains directory data on unregister; interoperates with external apps | Existing NFS / NAS shares, multi-node shared POSIX directories |
 | **[Tencent Cloud COS (`cos` / `cos-rpc`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.md)** | Tencent Cloud Object Storage (COS) | `binary` (Shell + `coscmd` + `cosfs`) and `rpc` (Go gRPC + `cosfs`) | `amd64` (`cosfs` limitation; on `arm64`, use the `s3` plugin pointed at COS) | Dedicated Tencent Cloud COS plugin providing both `binary` and `rpc` reference implementations | Native COS integration or reference template for custom RPC plugins |
 
@@ -158,6 +158,8 @@ volumeS3:
   # extraOpts: -ouse_path_request_style
 ```
 
+> When disabling built-in MinIO, also configure `cubeCubestor.storage.bucket` and credentials if you use Cubestor (see [Cubestor Service](./cross-node-snapshot/cubestor.md#external-object-store)), or set `cubeCubestor.enabled: false`.
+
 #### Common S3-Compatible Provider Endpoints
 
 | Provider | `ENDPOINT` | `REGION` |
@@ -169,7 +171,9 @@ volumeS3:
 
 ### 3.3 Deploying and Registering Other Plugins (JuiceFS / NFS / COS / Custom)
 
-Deploying any other built-in or custom plugin follows three steps:
+> **Using JuiceFS?** It is already bundled in both one-click and Helm — skip the manual steps below and follow the [JuiceFS setup guide](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.md) (or the [Helm chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#juicefs-volume-plugin)).
+
+Deploying NFS, COS, or a custom plugin follows three steps:
 
 #### Step 1: Install host dependencies and the plugin binary/service
 
@@ -185,6 +189,8 @@ Plugin-specific installation guides:
 - Tencent Cloud COS plugin (binary & rpc) setup: [`examples/volume/cos/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.md)
 
 #### Step 2: Register the driver on CubeMaster and Cubelet
+
+Add your plugin entry to both CubeMaster and Cubelet (built-in drivers are already registered):
 
 **CubeMaster (`conf.yaml`)**:
 
@@ -235,6 +241,27 @@ Configuration rules:
 
 Restart CubeMaster and every updated Cubelet node for the new registration to take effect.
 
+### 3.4 Volume Performance Tuning
+
+Edit Cubelet's `config.toml` on each compute node and restart Cubelet. The defaults are:
+
+```toml
+[plugins."io.cubelet.internal.v1.storage"]
+  virtiofs_thread_pool_size = 0
+  virtiofs_cache            = "auto"  # auto | always | none
+  virtiofs_readdirplus      = true
+  virtiofs_writeback        = false
+  virtiofs_xattr            = false   # Enable only if the backend supports xattrs and the app needs them
+```
+
+- **Concurrent I/O on network storage**: Try `virtiofs_thread_pool_size = 4` to process independent requests in parallel with four workers per queue. At low concurrency, keep `0` (serial) to avoid scheduling overhead.
+- **Frequent directory scans or attribute lookups**: Keep `"auto"` and `virtiofs_readdirplus = true`. Directory listings fetch file attributes, and the guest caches entries and attributes for one second, reducing subsequent `stat` requests.
+- **Writes shared across sandboxes**: Set `virtiofs_cache = "none"` to see external changes immediately. Under `"auto"`, already-open file descriptors may keep reading cached pages after external writes or a memory snapshot rollback; `"none"` disables `readdirplus` and `writeback` and increases backend requests.
+- **Frequent small writes**: A single writer can use `virtiofs_writeback = true` to batch writes. Leave it off if you might roll back a memory snapshot after external changes to the files.
+- **Extended attributes (upgrade note)**: Volumes now default to `virtiofs_xattr = false` (previously enabled implicitly) to avoid unnecessary `getxattr` overhead. Set `virtiofs_xattr = true` if workloads rely on `user.*` xattrs, `setcap`, or SELinux labels on volumes or host mounts.
+
+On resume or creation from a memory snapshot, matching volumes use the destination node's pool size (including `0`) and retain the snapshot's cache policy. Running devices do not resize their pools. Older devices that negotiated `VIRTIO_F_IN_ORDER` stay serial. Upgrade Cubelet and CubeShim together so hotplug mounts and thread pool settings take effect.
+
 ---
 
 ## 4. Using Volumes
@@ -282,7 +309,7 @@ export CUBE_PROXY_NODE_IP=<cubeproxy-or-cubelet-node-ip>
 | Delete volume (409 if mounted) | `DELETE /volumes/{volumeID}` | `Volume.destroy(...)` | `client.DeleteVolume` | `Volume.destroy(...)` |
 | Mount on sandbox create (rw / ro) | `POST /sandboxes` (`volumeMounts`) | `Sandbox.create(volume_mounts={...})` | `CreateOptions.VolumeMounts` | `Sandbox.create({ volumeMounts })` |
 | Attach to running sandbox (≥ 0.9.0) | `POST /sandboxes/{sandboxID}/volumes` | `sandbox.attach_volume(...)` | `sandbox.AttachVolume(...)` | `sandbox.attachVolume(...)` |
-| Read volume content directly (≥ 0.9.0) | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | — | — |
+| Read volume content directly (≥ 0.9.0) | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | `vol.ReadFile*` / `vol.List` / `vol.GetInfo` / `vol.Exists` | `vol.readFile(...)` / `vol.list(...)` / `vol.getInfo(...)` / `vol.exists(...)` |
 
 > `Volume.list()` never includes `token`; tokens issued by plugins are only returned on create and single-volume get.
 
@@ -478,7 +505,7 @@ Node: `await sandbox.attachVolume(vol, "/data")`.
 
 ### 4.6 Direct Volume Content Read & Authorization (Cube ≥ 0.9.0)
 
-For plugins that implement the `Presign` hook (such as the bundled `s3` plugin), the Python SDK can read volume contents without starting a sandbox (`vol.read_file`, `vol.list`, `vol.get_info`, `vol.exists`). Each call asks CubeAPI (`POST /volumes/{volumeID}/content-url`) for short-lived, read-only presigned URLs (15 minutes, scoped to one object key or one listing prefix inside that volume), and then reads directly from the object store without routing file bytes through Cube. See the [Python SDK Volume guide](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.md#4-read-volume-content-without-a-sandbox) for full method details and metadata semantics.
+For plugins that implement the `Presign` hook (such as the bundled `s3` plugin), the Python, Go, and Node.js SDKs can read volume contents without starting a sandbox (`read_file` / `ReadFile*` / `readFile`, `list` / `List`, `get_info` / `GetInfo` / `getInfo`, `exists` / `Exists`). Each call asks CubeAPI (`POST /volumes/{volumeID}/content-url`) for short-lived, read-only presigned URLs (15 minutes, scoped to one object key or one listing prefix inside that volume), and then reads directly from the object store without routing file bytes through Cube. See the [Python SDK Volume guide](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.md#4-read-volume-content-without-a-sandbox) for full method details and metadata semantics.
 
 **Authorization model:**
 
@@ -509,8 +536,10 @@ Volumes follow **external-reference** semantics — snapshots record the Volume 
 | Mount mismatch on snapshot restore | `ApiError` (400 / `130400`) | `volumeMounts` sent on FromSnap differ from the snapshot's recorded mounts |
 | Runtime attach conflict or invalid state | `ApiError` (409) | Sandbox is paused, or the same Volume is re-attached at a different path or access mode |
 | Rollback after runtime volume attach | `ApiError` (409 / `snapshot_rollback_volume_mounts_changed`) | Sandbox volume mounts changed after the snapshot was taken |
-| Driver does not support direct content read | `VolumeException` (501 / 500) | Builtin drivers and RPC plugins without `Presign` return `501`; binary plugins without `--op presign` return `500` |
-| Direct content read rate-limited | `VolumeException` (429) | CubeMaster caps concurrent `Presign` calls at 32; retry shortly |
+| Driver does not support direct content read | `VolumeException` / `ErrVolume` (501 / 500) | Builtin drivers and RPC plugins without `Presign` return `501`; binary plugins without `--op presign` return `500` |
+| Direct content read rate-limited | `VolumeException` / `ErrVolume` (429) | CubeMaster caps concurrent `Presign` calls at 32; retry shortly |
+| Path or volume not found on direct content read | `VolumePathNotFoundException` / `ErrVolumePathNotFound` (404) | Missing key/prefix, or missing volume (which also matches `VolumeNotFoundError` / `ErrVolumeNotFound`); `exists()` returns `false` on any 404 |
+| Direct content listing limit exceeded | `VolumeException` / `ErrVolume` (400) | `depth` must be 1–3; a single listing scans at most 10,000 keys across 20 pages — list a subdirectory or lower `depth` |
 
 #### Common Deployment & Runtime Issues
 

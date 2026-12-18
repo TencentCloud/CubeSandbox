@@ -19,7 +19,9 @@ on:
       - 'pkgs/proto/**'
       - 'pkgs/sandboxrestart/**'
       - 'pkgs/kernelcmdline/**'
+      - 'pkgs/globalegress/**'
       - 'pkgs/snapshotmode/**'
+      - 'pkgs/telemetry/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -28,6 +30,7 @@ on:
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
       - 'examples/volume/cos/rpc/**'
+      - 'examples/volume/juicefs/controller/**'
       - 'tests/perf/**'
       - 'tests/unittest/run.sh'
       - 'tests/unittest/select-components.sh'
@@ -55,7 +58,9 @@ on:
       - 'pkgs/proto/**'
       - 'pkgs/sandboxrestart/**'
       - 'pkgs/kernelcmdline/**'
+      - 'pkgs/globalegress/**'
       - 'pkgs/snapshotmode/**'
+      - 'pkgs/telemetry/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -64,6 +69,7 @@ on:
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
       - 'examples/volume/cos/rpc/**'
+      - 'examples/volume/juicefs/controller/**'
       - 'tests/perf/**'
       - 'tests/unittest/run.sh'
       - 'tests/unittest/select-components.sh'
@@ -96,6 +102,7 @@ on:
           - blobstore
           - redisx
           - kernelcmdline
+          - globalegress
           - cubelet
           - cubevs
           - agent
@@ -103,11 +110,13 @@ on:
           - volume-s3
           - volume-nfs
           - volume-cos-rpc
+          - volume-juicefs
           - proto
           - cubebench
           - cubeegress
           - sandboxrestart
           - snapshotmode
+          - telemetry
 
 concurrency:
   group: unit-test-${{ github.event.pull_request.number || github.ref }}
@@ -182,6 +191,7 @@ jobs:
               blobstore) components=("blobstore") ;;
               redisx) components=("redisx") ;;
               kernelcmdline) components=("kernelcmdline") ;;
+              globalegress) components=("globalegress") ;;
               cubelet) components=("cubelet") ;;
               cubevs) components=("cubevs") ;;
               agent) components=("agent") ;;
@@ -189,11 +199,13 @@ jobs:
               volume-s3) components=("volume-s3") ;;
               volume-nfs) components=("volume-nfs") ;;
               volume-cos-rpc) components=("volume-cos-rpc") ;;
+              volume-juicefs) components=("volume-juicefs") ;;
               proto) components=("proto") ;;
               cubebench) components=("cubebench") ;;
               cubeegress) components=("cubeegress") ;;
               sandboxrestart) components=("sandboxrestart") ;;
               snapshotmode) components=("snapshotmode") ;;
+              telemetry) components=("telemetry") ;;
               *)
                 echo "::error::unsupported component input: ${selected_component}"
                 exit 1
@@ -368,7 +380,7 @@ jobs:
           echo "image=${image}" >> "${GITHUB_OUTPUT}"
 
       - name: Install Lua interpreter
-        if: matrix.component == 'CubeProxy'
+        if: matrix.component == 'CubeProxy' || matrix.component == 'cubeegress'
         run: sudo apt-get update && sudo apt-get install -y luajit
 
       - name: Run ${{ matrix.display_name }} unit tests

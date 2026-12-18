@@ -167,13 +167,23 @@ Operator 为每个计算节点创建一个 `cube-node` StatefulSet，**默认并
 
 :::
 
+**平台全局出网策略**
+
+在 `runtime-values.yaml` 的 `cubeNode.network.globalEgressPolicy` 下配置：
+
+- `denyEnabled: false`：默认关闭黑名单，白名单始终生效。
+- `initialDenyOut: null`：使用 14 个内置特殊用途 IPv4 网段；`[]` 表示空列表，自定义列表替换默认值。
+- `initialAllowOut: []`：默认不额外放行。每项填写一条规则，例如 `10.0.0.123:123:udp`。初始化时与平台 IPv4 DNS（TCP/UDP 53）及升级导入的旧运维 CIDR 合并去重，不会替换它们。
+
+Helm 升级时仍校验配置，但 CubeOps 仅在数据库中尚无策略时初始化。完整示例见 [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy)。若升级时同时更换 DNS，请先核对[旧 DNS 的放行项](../network-policy.md#首次初始化与升级)。
+
 **链路追踪（可选）**
 
-如需将沙箱生命周期 span 导出到外部 OTLP/gRPC 接收端，请在各组件的 `env` 数组中添加 `OTEL_EXPORTER_OTLP_ENDPOINT`——见 [8.4 链路追踪配置](#_8-4-链路追踪配置)。
+如需导出沙箱生命周期 span，请随可观测栈设置 `observability.traces.enabled=true`——见 [8.4 链路追踪配置](#_8-4-链路追踪配置)。
 
-**跨机存储（可选）**
+**跨机存储**
 
-默认使用计算节点本地 XFS（沙箱无法跨节点恢复）。如需跨节点快照与迁移，建议在**首次安装时**即启用 Cubestor 或 JuiceFS（避免装完后再排空计算节点）——见 [8.5 跨机存储配置](#_8-5-跨机存储配置)。
+默认已开启 Cubestor（创建模板时指定 `--backend cubestor` 即可支持跨节点快照与迁移）。如需关闭、改用 JuiceFS 或接入外部对象存储，见 [8.5 跨机存储配置](#_8-5-跨机存储配置)。
 
 
 ## 5. Helm 安装
@@ -327,72 +337,46 @@ bootstrap:
 
 ### 8.4 链路追踪配置
 
-链路追踪默认关闭，chart 也不会安装任何接收端。如需导出沙箱生命周期 span，请在**安装前**
-为 `runtime-values.yaml` 中各组件的 `env` 数组添加 `OTEL_EXPORTER_OTLP_ENDPOINT`。
-
-接收端为外部自备的 OTLP/**gRPC** 接收端——OpenTelemetry Collector 或 Tempo
-的 OTLP/gRPC 接收端均可。该值的格式为 `http://<receiver-host>:<OTLP-gRPC-port>`
-（明文），其中 `receiver-host` 为接收端实际的 IP 或 DNS 名称，`OTLP-gRPC-port`
-为其 gRPC 监听端口。请填接收端的 OTLP/gRPC 地址，而不是 Grafana/Tempo 的查询地址。
-例如：
+链路追踪默认关闭。在 `runtime-values.yaml` 中随可观测栈一并开启，再执行 `helm upgrade --install`：
 
 ```yaml
-controlPlane:
-  api:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-  master:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-  templateCenter:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-cubeNode:
-  env:
-    - name: OTEL_EXPORTER_OTLP_ENDPOINT
-      value: http://10.0.0.5:4317
+observability:
+  enabled: true
+  traces:
+    enabled: true
+    # 可选：按 10% 对新根请求采样（留空为全量采样）
+    # sampleRatio: "0.1"
+    # 可选：对之后新建的沙箱同时采集 cube-agent span
+    # guest:
+    #   enabled: true
+    # 可选：转发到外部 OTLP/gRPC 接收端（留空则部署集群内 Tempo）
+    # otlpEndpoint: "http://10.0.0.10:4317"
 ```
 
-这些就是普通的 Helm values：该 overlay 由与第 5 节相同的 `helm upgrade --install` 命令合并，因此全新安装与升级都适用。组件的 `env` 数组会**整体替换** chart 默认值，请保留 chart 已为该组件设置的条目，而不是直接覆盖整个列表。
+- **开箱即用**：默认部署集群内 Tempo，并在 Grafana 中预置 `cubesandbox-traces` 看板（配置外部 `otlpEndpoint` 时跳过内置 Tempo 与该看板）。
+- **滚动影响**：开关追踪会滚动更新一次 CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy 与 `cube-node` Pod。运行中的沙箱不受影响，之后新建的沙箱自动生效。已在组件中显式配置的 `OTEL_EXPORTER_OTLP_ENDPOINT`、`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 或 `cubeProxy.tracing.endpoint` 会保持直连不被覆盖。
+- **关闭方式**：将 `observability.traces.enabled` 设为 `false` 并重新执行 `helm upgrade --install`。
 
-如需再次关闭链路追踪，请为各组件把端点设为显式空字符串（`value: ""`），并用与第 5 节相同的 `helm upgrade --install` 命令重新应用——空值即关闭导出。
-
-`cubeNode.env` 同时作用于 Cubelet **和** 它启动的 CubeShim。Helm 会把更新后的 env 应用到计算节点 Pod（无需额外手动滚动重建），因此 Pod 生效后，现有沙箱的 CubeMaster/Cubelet 请求 span 即可正常产出。
-
-CubeShim 是由 Cubelet 内嵌的 containerd shim manager 单独新起的进程：已在运行的 shim 会保留原有设置，只有新起的 shim 才继承更新后的 env，因此仅 CubeShim 的 span 取决于是否新建了 shim 进程。
-
-各服务以各自的名字上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置全局共享的 `OTEL_SERVICE_NAME`。CubeOps 目前不上报 span。
-
-可按 trace ID 在后端查询，或用 TraceQL，例如：
-
-```traceql
-{ resource.service.name = "cubelet" && name = "cubelet.sandbox.pause" }
-```
-
-被追踪的工作流、可供检索的 span 属性以及如何解读各阶段耗时，见 [分布式链路追踪](../tracing.md)。
+被追踪的工作流、采样策略、外部后端鉴权、直连导出及 Grafana / TraceQL 检索见[分布式链路追踪](../tracing.md)。
 
 ### 8.5 跨机存储配置
 
-如需跨节点暂停恢复或迁移沙箱，在 `runtime-values.yaml` 中任选一种跨机存储后端开启即可（默认均为关闭，建议在首次安装时配置）：
+默认已开启 **Cubestor**（本地 XFS 读写层 + 共享层），会自动部署专用元数据 Redis、初始化 Job 与逐节点存储工作负载，默认使用内置 MinIO（仅适合快速体验；关闭内置 MinIO 时需配置外部对象存储桶与凭据）。
+
+如果只需单机本地存储可关闭 Cubestor，或改用 JuiceFS：
 
 ```yaml
-# 推荐：Cubestor（本地 XFS 读写层 + 共享层）
+# 关闭 Cubestor（回退为仅使用本地 XFS）
 cubeCubestor:
-  enabled: true
+  enabled: false
 
-# 或：JuiceFS（直接挂载共享文件系统）
+# 或改用 JuiceFS（直接挂载共享文件系统）
 # cubeJuiceFS:
 #   enabled: true
 ```
 
-启用后，Chart 会自动部署独立的元数据 Redis、初始化 Job 以及逐节点存储工作负载，默认使用内置 MinIO 作为对象存储（适合快速体验）。
-
 - **替换外部元数据 / 对象存储、验证与生产调优**：见 [Cubestor 服务配置](../cross-node-snapshot/cubestor.md#k8s-安装部署) 或 [JuiceFS 服务配置](../cross-node-snapshot/juicefs.md#kubernetes-helm-部署)（选型对比见[跨机迁移说明](../cross-node-snapshot/requirements.md)）。
 - **已有集群开启或关闭**：需要排空计算节点并临时设置 `lifecycleChangeAck: true`，见[升级 · 修改独立存储开关或配置](./upgrade.md#修改独立存储开关或配置)。
-
 
 ---
 
@@ -415,6 +399,7 @@ cubeCubestor:
 
 ## 下一步
 
+- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：用 `cubeopscli cluster global-egress get` 确认黑名单覆盖宿主机和管控服务，白名单包含各节点实际使用的平台 IPv4 DNS（TCP/UDP 53）及预期的额外放行项。**强烈建议核对两个列表、确认各节点同步并验证必需服务可达后，执行 `cubeopscli cluster global-egress set --deny-enabled=true` 开启黑名单保护。**
 - [Kubernetes 部署概览](./index.md)
 - [架构说明](./architecture.md)
 - [升级](./upgrade.md)

@@ -1,4 +1,4 @@
-{{- if and (eq (include "cube.cubestorEnabled" .) "true") (eq ((((.Values.cubeCubestor).metadata).url) | default "") "") }}
+{{- if and (eq (include "cube.cubestorControlEnabled" .) "true") (eq ((((.Values.cubeCubestor).metadata).url) | default "") "") }}
 {{- $meta := .Values.cubeCubestor.metadata }}
 {{- $redis := $meta.redis }}
 {{- $persistence := $redis.persistence }}
@@ -34,6 +34,34 @@ spec:
     - name: redis
       port: {{ $redis.port }}
       targetPort: redis
+{{- $redisSvc := default dict $redis.service }}
+{{- $redisSvcType := $redisSvc.type | default "" }}
+{{- if ne $redisSvcType "" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "cube.cubestorRedisName" . }}-external
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cube-cubestor-redis
+  {{- with $redisSvc.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $redisSvcType }}
+  selector:
+    {{- include "cube.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: cube-cubestor-redis
+  ports:
+    - name: redis
+      port: {{ $redis.port }}
+      targetPort: redis
+      {{- with $redisSvc.nodePort }}
+      nodePort: {{ . }}
+      {{- end }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: StatefulSet

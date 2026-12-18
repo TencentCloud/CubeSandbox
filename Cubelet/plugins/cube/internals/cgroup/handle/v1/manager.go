@@ -370,6 +370,10 @@ func (h *handler) UsageSnapshot(ctx context.Context, group string) (handle.Usage
 	if err != nil {
 		return handle.UsageSnapshot{}, fmt.Errorf("read cgroup v1 usage for %q: %w", group, err)
 	}
+	memStatKV, err := handle.ReadKVFile(memPath, "memory.stat")
+	if err != nil {
+		return handle.UsageSnapshot{}, fmt.Errorf("read cgroup v1 memory.stat for %q: %w", group, err)
+	}
 	memLimit, err := handle.ReadUintFile(memPath, "memory.limit_in_bytes")
 	if err != nil {
 		return handle.UsageSnapshot{}, fmt.Errorf("read cgroup v1 usage for %q: %w", group, err)
@@ -385,7 +389,7 @@ func (h *handler) UsageSnapshot(ctx context.Context, group string) (handle.Usage
 	if err := ctx.Err(); err != nil {
 		return handle.UsageSnapshot{}, err
 	}
-	return usageSnapshotFromRaw(usageTotal, usageUser, usageSystem, throttleKV, memUsage, memLimit, memFailcnt, cpuLimit), nil
+	return usageSnapshotFromRaw(usageTotal, usageUser, usageSystem, throttleKV, memStatKV, memUsage, memLimit, memFailcnt, cpuLimit), nil
 }
 
 func (h *handler) readCPULimit(group string) (handle.CPULimit, error) {
@@ -441,7 +445,7 @@ func (h *handler) subsystemPath(name cgroup1.Name, group string) (string, error)
 	return "", fmt.Errorf("cgroup v1 subsystem %q is unavailable", name)
 }
 
-func usageSnapshotFromRaw(usageTotal, usageUser, usageSystem uint64, throttleKV map[string]uint64, memUsage, memLimit, memFailcnt uint64, cpuLimit handle.CPULimit) handle.UsageSnapshot {
+func usageSnapshotFromRaw(usageTotal, usageUser, usageSystem uint64, throttleKV, memStatKV map[string]uint64, memUsage, memLimit, memFailcnt uint64, cpuLimit handle.CPULimit) handle.UsageSnapshot {
 	limit := handle.ResourceLimit{Value: memLimit}
 	if handle.IsCgroupV1UnlimitedMemoryLimit(limit.Value) {
 		limit.Value = 0
@@ -456,7 +460,12 @@ func usageSnapshotFromRaw(usageTotal, usageUser, usageSystem uint64, throttleKV 
 		CPUThrottledPeriodsTotal: throttleKV["nr_throttled"],
 		CPULimit:                 cpuLimit,
 		MemoryCurrentBytes:       memUsage,
-		MemoryLimit:              limit,
-		MemoryFailuresTotal:      memFailcnt,
+		// cgroup v1 has no anon/file keys; total_* follows the hierarchy the same
+		// way memory.usage_in_bytes does. This is an approximation of the v2
+		// semantics.
+		MemoryAnonBytes:     memStatKV["total_rss"],
+		MemoryFileBytes:     memStatKV["total_cache"],
+		MemoryLimit:         limit,
+		MemoryFailuresTotal: memFailcnt,
 	}
 }

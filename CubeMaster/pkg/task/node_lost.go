@@ -30,16 +30,11 @@ func releaseNodeLostPauseBinding(ctx context.Context, sandboxID, lostNodeID, los
 	if err != nil || pause == nil || strings.TrimSpace(pause.SnapshotID) == "" {
 		return false
 	}
-	if pause.Status == pausesnap.StatusResuming {
-		if dispatch, ok := pausesnap.ParseResumeMarker(pause.LastError); ok && (dispatch.NodeID != "" || dispatch.NodeIP != "") {
-			sameLost := (lostNodeID != "" && dispatch.NodeID != "" && dispatch.NodeID == lostNodeID) ||
-				(lostNodeIP != "" && dispatch.NodeIP != "" && dispatch.NodeIP == lostNodeIP)
-			if !sameLost && !taskNodeMarkedDown(dispatch.NodeID, dispatch.NodeIP) {
-				log.G(ctx).Infof("node-lost destroy: keep RESUMING binding %s for sandbox %s dispatched to live target %s/%s",
-					pause.SnapshotID, sandboxID, dispatch.NodeID, dispatch.NodeIP)
-				return true
-			}
-		}
+	if pausesnap.IsResumingOnLiveTarget(pause, lostNodeID, lostNodeIP) {
+		dispatch, _ := pausesnap.ParseResumeMarker(pause.LastError)
+		log.G(ctx).Infof("node-lost destroy: keep RESUMING binding %s for sandbox %s dispatched to live target %s/%s",
+			pause.SnapshotID, sandboxID, dispatch.NodeID, dispatch.NodeIP)
+		return true
 	}
 	if err := pausesnap.DeleteForLostNode(ctx, pause.SnapshotID); err != nil {
 		log.G(ctx).Warnf("node-lost destroy: delete pause binding %s: %v", pause.SnapshotID, err)

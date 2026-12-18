@@ -224,12 +224,6 @@ test_unit_dependency_order() {
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cubemaster.service" "After=network-online.target cube-sandbox-mysql.service cube-sandbox-redis.service"
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-api.service" "After=network-online.target cube-sandbox-cubemaster.service"
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-webui.service" "After=docker.service network-online.target cube-sandbox-cubemaster.service cube-sandbox-cubeops.service"
-  # s3lvol must start after MinIO and therefore stop before it (no Requires=:
-  # compute nodes do not ship MinIO).
-  assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-s3lvol.service" "After=network-online.target cube-sandbox-minio.service"
-  if grep -Fq 'Requires=cube-sandbox-minio.service' "${ONE_CLICK_DIR}/systemd/cube-sandbox-s3lvol.service"; then
-    fail "s3lvol must not Require minio (compute nodes have no MinIO unit)"
-  fi
 }
 
 test_detect_glibc_version_consumes_full_ldd_output() {
@@ -1259,6 +1253,13 @@ test_cubestor_release_and_runtime_wiring() {
   # match a line, not compare the whole output.
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_MOUNT_OPTS="${CUBE_CUBESTOR_MOUNT_OPTS:---writeback=false}"'
   assert_contains "${env_example}" 'CUBE_CUBESTOR_MOUNT_OPTS=--writeback=false'
+  assert_contains "${env_example}" 'ONE_CLICK_ENABLE_CUBESTOR=1'
+  assert_contains "${install_sh}" 'ONE_CLICK_ENABLE_CUBESTOR="${ONE_CLICK_ENABLE_CUBESTOR:-1}"'
+  assert_contains "${install_sh}" 'check_cubestor_preflight'
+  assert_contains "${install_sh}" 'bash "${INSTALL_PREFIX}/scripts/cubestor/init.sh"'
+  assert_contains "${install_sh}" 'scripts/cubestor/enable.sh'
+  assert_file "${ONE_CLICK_DIR}/scripts/cubestor/enable.sh"
+  assert_contains "${ONE_CLICK_DIR}/scripts/one-click/quickcheck.sh" 'check_unit_active cube-sandbox-cubestor.service'
   assert_contains "${mount_sh}" 'Cubestor requires JuiceFS writeback disabled'
   # Upgrade merge migrates host-binary cubestord defaults to container defaults,
   # updates old official TCR tags, drops CUBE_CUBESTOR_CUBESTORD_PATH, and keeps
@@ -1303,7 +1304,6 @@ EOF
   # enables create_bucket, so a missing bucket only surfaces after an ext4 build.
   assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 's3_bucket.py'
   assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_S3_BUCKET'
-  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_S3LVOL_BUCKET'
   assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_OPS_S3_BUCKET'
   # The local layer is capped with an XFS project quota (default 1024G). Keep the
   # env default, the apply call on every service start, and the failure checks
@@ -1517,5 +1517,99 @@ test_cube_runtime_images_prefer_local_cache
 test_external_redis_sentinel_wiring
 test_mask_external_dep_services_remove_then_mask
 test_cubestor_release_and_runtime_wiring
+
+test_ops_default_paused_ratio_wiring() {
+  local install_sh="${ONE_CLICK_DIR}/install.sh"
+  local start_sh="${ONE_CLICK_DIR}/scripts/systemd/cubeops-start.sh"
+  local env_example="${ONE_CLICK_DIR}/env.example"
+  assert_contains "${env_example}" 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO='
+  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO" "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"'
+  assert_contains "${start_sh}" 'export CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO'
+}
+
+test_ops_default_paused_ratio_wiring
+
+test_ops_global_egress_wiring() {
+  local install_sh="${ONE_CLICK_DIR}/install.sh"
+  local start_sh="${ONE_CLICK_DIR}/scripts/systemd/cubeops-start.sh"
+  local env_example="${ONE_CLICK_DIR}/env.example"
+  assert_contains "${env_example}" "CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false"
+  assert_contains "${env_example}" "CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT="
+  assert_contains "${env_example}" "# CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT="
+  assert_contains "${env_example}" "# CUBE_SANDBOX_DNS_SERVERS="
+  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_DNS_SERVERS" "${CUBE_SANDBOX_DNS_SERVERS}"'
+  local key
+  for key in DENY_OUT_ENABLED INITIAL_DENY_OUT INITIAL_ALLOW_OUT; do
+    assert_contains "${install_sh}" "upsert_env_kv \"\${RUNTIME_ENV_FILE}\" \"CUBE_OPS_GLOBAL_EGRESS_${key}\""
+    assert_contains "${start_sh}" "export CUBE_OPS_GLOBAL_EGRESS_${key}"
+  done
+}
+
+test_sandbox_dns_intent() (
+  local package="${TMP_DIR}/dns-package" old="${TMP_DIR}/dns-old" result
+  local config=Cubelet/dynamicconf/conf.yaml
+  mkdir -p "${package}/CubeOps/bin"
+  cat > "${package}/CubeOps/bin/cubeopscli" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ "$1 $2 $3" == "cluster global-egress configure-dns" ]]
+[[ "$4 $6" == "--defaults --legacy" ]]
+[[ "${8-}" != "--servers=" ]] || exit 1
+printf '%s|%s|%s' "$5" "$7" "${8-unset}"
+EOF
+  chmod +x "${package}/CubeOps/bin/cubeopscli"
+
+  unset CUBE_SANDBOX_DNS_SERVERS
+  snapshot_one_click_dns_intent
+  CUBE_SANDBOX_DNS_SERVERS=192.0.2.1 # old runtime env loaded by the upgrade merge
+  result="$(configure_sandbox_dns "${old}" "${package}")"
+  [[ "${result}" == "${package}/${config}|${old}/${config}|unset" ]] || fail "stale DNS override: ${result}"
+
+  CUBE_SANDBOX_DNS_SERVERS=10.0.0.1
+  snapshot_one_click_dns_intent
+  result="$(configure_sandbox_dns "" "${package}")"
+  [[ "${result}" == "${package}/${config}||--servers=10.0.0.1" ]] || fail "process DNS: ${result}"
+
+  printf 'CUBE_SANDBOX_DNS_SERVERS="10.0.0.2, 10.0.0.3"\n' > "${TMP_DIR}/dns.env"
+  load_env_file "${TMP_DIR}/dns.env"
+  snapshot_one_click_dns_intent
+  CUBE_SANDBOX_DNS_SERVERS=192.0.2.1
+  result="$(configure_sandbox_dns "${old}" "${package}")"
+  [[ "${result}" == "${package}/${config}|${old}/${config}|--servers=10.0.0.2, 10.0.0.3" ]] || fail "dotenv DNS: ${result}"
+
+  CUBE_SANDBOX_DNS_SERVERS=""
+  snapshot_one_click_dns_intent
+  if configure_sandbox_dns "" "${package}"; then
+    fail "explicit empty DNS override was ignored"
+  fi
+)
+
+test_ops_global_egress_bootstrap() {
+  local old="${TMP_DIR}/old" package="${TMP_DIR}/package" backup result
+  local config=Cubelet/dynamicconf/conf.yaml
+  local CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT=""
+  mkdir -p "${old}/Cubelet/dynamicconf" "${package}/CubeOps/bin"
+  printf 'common:\n  operator_allow_out: [10.1.0.0/16]\n' > "${old}/${config}"
+  cat > "${package}/CubeOps/bin/cubeopscli" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ "$1 $2 $3" == "cluster global-egress initial-allow-out" ]]
+[[ "$4 $6 $8" == "--defaults --legacy --allow" ]]
+printf '%s|%s|%s' "$5" "$7" "$9"
+EOF
+  chmod +x "${package}/CubeOps/bin/cubeopscli"
+  result="$(one_click_initial_allow_out control "" "${package}")"
+  [[ "${result}" == "${package}/${config}||" ]] || fail "fresh DNS: ${result}"
+  CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT="10.2.2.2/32"
+  result="$(one_click_initial_allow_out control "${old}" "${package}")"
+  [[ "${result}" == "${package}/${config}|${old}/${config}|10.2.2.2/32" ]] || fail "upgrade inputs: ${result}"
+  backup="$(backup_before_upgrade "${old}")"
+  assert_contains "${backup}/${config}" "10.1.0.0/16"
+  [[ -z "$(one_click_initial_allow_out compute "${old}" "${package}")" ]] || fail "compute published local rules"
+}
+
+test_ops_global_egress_wiring
+test_sandbox_dns_intent
+test_ops_global_egress_bootstrap
 
 echo "runtime file safety tests OK"

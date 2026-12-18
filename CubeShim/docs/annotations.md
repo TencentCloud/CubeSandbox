@@ -70,8 +70,13 @@ QoS:
 | `id` | Always | Device id and virtiofs tag. The volume name. One path segment, no `/`. |
 | `backendfs_config.shared_dir` | Always | Host directory that is the virtiofs root for this volume. The volume's own bind path, not a parent directory shared with other volumes. |
 | `backendfs_config.read_only` | Always | Host share is read-only. |
-| `backendfs_config.cache` | Always | Cache mode. Cubelet sends `3` (none). |
+| `backendfs_config.cache` | Always | Cache mode: `0` (auto, default), `1` (always), `3` (none). Configured by Cubelet `virtiofs_cache`. |
 | `backendfs_config.remap_filter` | Memory restore only | `true` on pause/resume and create-from-snapshot, including cross-node. Absent otherwise. The hypervisor treats the host path as authoritative. |
+| `backendfs_config.xattr` | Always | Enable extended attributes (`false` by default; configured by Cubelet `virtiofs_xattr`). |
+| `backendfs_config.killpriv_v2` | Always | Matches `backendfs_config.xattr`. |
+| `backendfs_config.writeback` | When enabled on RW volumes | Enable guest writeback caching (ignored by hypervisor when `read_only` or `cache` is `none`). |
+| `backendfs_config.no_readdirplus` | Always | `false` by default (enables `READDIRPLUS` when `cache` is `auto`/`always`); `true` disables it. |
+| `backendfs_config.thread_pool_size` | When non-zero | Worker threads per virtiofs request queue. Omitted by default (`0`, serial execution). |
 | `backendfs_config.allowed_dirs` | Only when set | Filter roots. Absent when the share root is the volume itself. |
 | `mounts` | Startup | Container paths served by this device. Each entry is `{ "container_path", "read_only" }`. `container_path` is absolute. The shim `open_tree`s these after the container is created, except on the memory restore described above. |
 | `rate_limiter_config` | Filesystem QoS only | Copied from `cube.master.fs.qos`. Absent when that annotation is unset. Shape is `{ "bandwidth": { "size", "one_time_burst", "refill_time" }, "ops": { "size", "one_time_burst", "refill_time" } }`, and each side is omitted when unset. |

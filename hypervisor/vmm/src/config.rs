@@ -29,11 +29,6 @@ use virtiofsd::passthrough::xattrmap::XattrMap;
 
 const MAX_NUM_PCI_SEGMENTS: u16 = 16;
 
-const UPDATE_FS_SHARED_DIR_FIELD: &str = "shared_dir";
-const UPDATE_FS_ALLOWED_DIRS_FIELD: &str = "allowed_dirs";
-const UPDATE_FS_CACHE_FIELD: &str = "cache";
-const UPDATE_FS_REMAP_FILTER_FIELD: &str = "remap_filter";
-
 /// Errors associated with VM configuration parameters.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -2233,13 +2228,6 @@ impl IvshmemConfig {
     }
 }
 
-enum DeviceValue {
-    Str(String),
-    Arr(Vec<String>),
-    Value(u64),
-    Bool(bool),
-}
-
 impl VmConfig {
     fn validate_identifier(
         id_list: &mut BTreeSet<String>,
@@ -2345,76 +2333,38 @@ impl VmConfig {
         }
     }
 
-    pub fn update_fses(&mut self, fs_cfgs: &Vec<FsConfig>) {
-        if let Some(fses) = &mut self.fs {
-            let mut devices = HashMap::new();
-            let mut rate_limiter: HashMap<String, RateLimiterConfig> = HashMap::default();
+    pub fn update_fses(&mut self, fs_cfgs: &[FsConfig]) {
+        self.apply_fs_updates(fs_cfgs, false);
+    }
 
-            for fs_cfg in fs_cfgs.iter() {
-                if fs_cfg.id.is_none() {
-                    continue;
-                }
-                if let Some(backend) = &fs_cfg.backendfs_config {
-                    let mut device = HashMap::new();
+    pub(crate) fn restore_fses(&mut self, fs_cfgs: &[FsConfig]) {
+        self.apply_fs_updates(fs_cfgs, true);
+    }
 
-                    device.insert(
-                        UPDATE_FS_SHARED_DIR_FIELD,
-                        DeviceValue::Str(backend.shared_dir.clone()),
-                    );
-                    if backend.allowed_dirs.is_some() {
-                        device.insert(
-                            UPDATE_FS_ALLOWED_DIRS_FIELD,
-                            DeviceValue::Arr(backend.allowed_dirs.clone().unwrap().clone()),
-                        );
-                    }
-                    device.insert(
-                        UPDATE_FS_CACHE_FIELD,
-                        DeviceValue::Value(backend.cache as u64),
-                    );
-                    device.insert(
-                        UPDATE_FS_REMAP_FILTER_FIELD,
-                        DeviceValue::Bool(backend.remap_filter),
-                    );
-                    devices.insert(fs_cfg.id.as_ref().unwrap().clone(), device);
-                }
-                if fs_cfg.rate_limiter_config.is_some() {
-                    rate_limiter.insert(
-                        fs_cfg.id.as_ref().unwrap().clone(),
-                        fs_cfg.rate_limiter_config.as_ref().unwrap().clone(),
-                    );
-                }
+    fn apply_fs_updates(&mut self, fs_cfgs: &[FsConfig], restoring: bool) {
+        let updates: HashMap<_, _> = fs_cfgs
+            .iter()
+            .filter_map(|fs| Some((fs.id.as_deref()?, fs)))
+            .collect();
+
+        for fs in self.fs.iter_mut().flatten() {
+            let Some(update) = fs.id.as_deref().and_then(|id| updates.get(id)) else {
+                continue;
+            };
+            fs.rate_limiter_config = update.rate_limiter_config.or(fs.rate_limiter_config);
+            let (Some(backend), Some(target)) =
+                (&mut fs.backendfs_config, &update.backendfs_config)
+            else {
+                continue;
+            };
+            backend.shared_dir.clone_from(&target.shared_dir);
+            backend.remap_filter = target.remap_filter;
+            if target.allowed_dirs.is_some() {
+                backend.allowed_dirs.clone_from(&target.allowed_dirs);
             }
-
-            for fs in fses.iter_mut() {
-                if let Some(id) = &fs.id {
-                    if let Some(backend) = &mut fs.backendfs_config {
-                        if let Some(device) = devices.get(id) {
-                            if let Some(DeviceValue::Str(shared_dir)) =
-                                device.get(UPDATE_FS_SHARED_DIR_FIELD)
-                            {
-                                backend.shared_dir = shared_dir.clone();
-                            }
-                            if let Some(DeviceValue::Arr(allowed_dirs)) =
-                                device.get(UPDATE_FS_ALLOWED_DIRS_FIELD)
-                            {
-                                backend.allowed_dirs = Some(allowed_dirs.clone());
-                            }
-                            if let Some(DeviceValue::Value(cache)) =
-                                device.get(UPDATE_FS_CACHE_FIELD)
-                            {
-                                backend.cache = *cache as u8;
-                            }
-                            if let Some(DeviceValue::Bool(remap_filter)) =
-                                device.get(UPDATE_FS_REMAP_FILTER_FIELD)
-                            {
-                                backend.remap_filter = *remap_filter;
-                            }
-                        }
-                    }
-                    if let Some(rate_limit) = rate_limiter.get(id) {
-                        fs.rate_limiter_config = Some(*rate_limit);
-                    }
-                }
+            // Only restore recreates the queue workers.
+            if restoring {
+                backend.thread_pool_size = target.thread_pool_size;
             }
         }
     }
@@ -2880,34 +2830,88 @@ mod tests {
     use super::*;
     use net_util::MacAddr;
 
-    #[test]
-    fn update_fses_preserves_restore_remap_filter() {
-        let mut config = VmConfig {
-            fs: Some(vec![FsConfig {
-                id: Some("virtio_rw".to_string()),
-                backendfs_config: Some(BackendFsConfig::default()),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        };
-        let restore_fses = vec![FsConfig {
-            id: Some("virtio_rw".to_string()),
+    fn fs_with_pool(id: &str, thread_pool_size: usize) -> FsConfig {
+        FsConfig {
+            id: Some(id.to_string()),
             backendfs_config: Some(BackendFsConfig {
-                remap_filter: true,
+                thread_pool_size,
                 ..Default::default()
             }),
             ..Default::default()
-        }];
+        }
+    }
 
-        config.update_fses(&restore_fses);
+    #[test]
+    fn restore_fses_applies_destination_pool_by_id() {
+        let mut config = VmConfig {
+            fs: Some(vec![
+                fs_with_pool("a", 0),
+                fs_with_pool("b", 4),
+                fs_with_pool("c", 2),
+                fs_with_pool("d", 8),
+            ]),
+            ..Default::default()
+        };
 
-        assert!(
-            config.fs.unwrap()[0]
-                .backendfs_config
-                .as_ref()
-                .unwrap()
-                .remap_filter
+        config.restore_fses(&[
+            fs_with_pool("c", 6),
+            fs_with_pool("b", 0),
+            fs_with_pool("a", 4),
+        ]);
+
+        assert_eq!(
+            config.fs.unwrap(),
+            vec![
+                fs_with_pool("a", 4),
+                fs_with_pool("b", 0),
+                fs_with_pool("c", 6),
+                fs_with_pool("d", 8),
+            ]
         );
+    }
+
+    #[test]
+    fn update_fses_keeps_live_pool_size() {
+        let mut config = VmConfig {
+            fs: Some(vec![fs_with_pool("vol", 4)]),
+            ..Default::default()
+        };
+        let mut update = fs_with_pool("vol", 0);
+        update.backendfs_config.as_mut().unwrap().allowed_dirs = Some(vec!["/new".into()]);
+
+        config.update_fses(&[update]);
+
+        let devices = config.fs.unwrap();
+        let backend = devices[0].backendfs_config.as_ref().unwrap();
+        assert_eq!(backend.thread_pool_size, 4);
+        assert_eq!(backend.allowed_dirs.as_ref().unwrap(), &["/new"]);
+    }
+
+    #[test]
+    fn restore_fses_keeps_snapshot_cache_policy() {
+        let mut source = fs_with_pool("vol", 0);
+        let backend = source.backendfs_config.as_mut().unwrap();
+        backend.cache = BACKEND_FS_CACHE_AUTO;
+        backend.allowed_dirs = Some(vec!["/data".into()]);
+        let mut config = VmConfig {
+            fs: Some(vec![source]),
+            ..Default::default()
+        };
+        let mut target = fs_with_pool("vol", 4);
+        let backend = target.backendfs_config.as_mut().unwrap();
+        backend.shared_dir = "/new/path".into();
+        backend.cache = BACKEND_FS_CACHE_NONE;
+        backend.remap_filter = true;
+
+        config.restore_fses(&[target]);
+
+        let devices = config.fs.unwrap();
+        let backend = devices[0].backendfs_config.as_ref().unwrap();
+        assert_eq!(backend.shared_dir, "/new/path");
+        assert_eq!(backend.allowed_dirs.as_ref().unwrap(), &["/data"]);
+        assert!(backend.remap_filter);
+        assert_eq!(backend.thread_pool_size, 4);
+        assert_eq!(backend.cache, BACKEND_FS_CACHE_AUTO);
     }
 
     #[test]

@@ -24,7 +24,7 @@ import (
 // underlying cubecow artifacts, without requiring master to carry physical
 // cubecow/path references in its tables.
 //
-// Persisted as catalog.json under <home>/metadata/. XFS and S3 both use
+// Persisted as catalog.json under <home>/metadata/. Every CoW backend uses
 // that layout; the CoW backend is selected by the request, never by a
 // field in this file.
 //
@@ -52,12 +52,6 @@ type SnapshotCatalogEntry struct {
 	RootfsKind              string `json:"rootfs_kind"`
 	MemoryVol               string `json:"memory_vol"`
 	MemoryKind              string `json:"memory_kind"`
-	// MetadataVol/Kind is the S3 package metadata volume (cloned from the
-	// node-local base snapshot or a parent package metadata volume).
-	// Empty on XFS (plain directory). The node-local base volume/snapshot
-	// itself is never recorded here and is never exported.
-	MetadataVol  string `json:"metadata_vol,omitempty"`
-	MetadataKind string `json:"metadata_kind,omitempty"`
 	// BuildRootfsVol/Kind track the temporary writable working layer created
 	// during template build (AppSnapshot path). They must be cleaned up at
 	// template delete time. Empty for runtime snapshots (CommitSandbox), which
@@ -67,20 +61,19 @@ type SnapshotCatalogEntry struct {
 	RootfsSizeBytes uint64 `json:"rootfs_size_bytes,omitempty"`
 	// ComponentVersions: inventory dir name → version string (no absolute paths).
 	ComponentVersions map[string]string `json:"component_versions,omitempty"`
+	// EnvdInitHash proves which default env was initialized before memory capture.
+	// Empty on legacy packages; never usable for cold boots. No values are stored.
+	EnvdInitHash string `json:"envd_init_hash,omitempty"`
 	// Kind distinguishes the producer/semantics of this catalog entry so
 	// CleanupTemplate/GetLocalSnapshot consumers can branch where needed.
 	// Empty == legacy entry (pre-v4) and should be treated as a runtime
 	// snapshot for backward compatibility.
 	Kind      string `json:"kind,omitempty"`
 	CreatedAt string `json:"created_at,omitempty"`
-	// Backend is xfs|s3. Empty on legacy catalog.json means xfs.
+	// Backend is xfs|jfs|cubestor. Empty on legacy catalog.json means xfs.
 	Backend string `json:"backend,omitempty"`
-	// No remote_uuids here. Export ids are node-local and are only known
-	// after the package is sealed, when this catalog lives on a read-only
-	// metadata snapshot: writing them would land a second, divergent copy
-	// on the host under the unmounted mount point. cubecow records the id
-	// on the object itself (GetVolumeInfo.ExportUUID), which is the one
-	// place that survives both sealing and a restart.
+	// No remote_uuids here: remote ids are published after the package is
+	// sealed and live in ext_info (ExtInfoRemoteUUIDs) instead.
 }
 
 // ExtInfoRemoteUUIDs is the Update/Pause ext_info key carrying remote_uuids JSON.
@@ -121,12 +114,11 @@ type snapshotCatalogNS struct {
 
 var (
 	snapshotCatalogMu sync.RWMutex
-	// snapshotCatalogs keeps XFS, S3, jfs and cubestor catalogs in separate
+	// snapshotCatalogs keeps XFS, jfs and cubestor catalogs in separate
 	// namespaces. Backend is chosen by the request (or which root was
 	// registered), never by a field inside catalog.json.
 	snapshotCatalogs = map[string]*snapshotCatalogNS{
 		cow.BackendXFS:      {index: map[string]*SnapshotCatalogEntry{}},
-		cow.BackendS3:       {index: map[string]*SnapshotCatalogEntry{}},
 		cow.BackendJFS:      {index: map[string]*SnapshotCatalogEntry{}},
 		cow.BackendCubestor: {index: map[string]*SnapshotCatalogEntry{}},
 	}
@@ -241,30 +233,40 @@ func WriteSnapshotCatalogFor(backend string, entry *SnapshotCatalogEntry) error 
 	if entry.MetaDir == "" {
 		entry.MetaDir = filepath.Join(entry.SnapshotPath, SnapshotMetadataDir)
 	}
-	if isCubestorBackend(backend) && isStrictSubpathOf(entry.SnapshotPath, CubestorLocalStorageRoot()) {
-		entry.CubestorMetadataVersion = 1
-	}
-	catalogDir := entry.MetaDir
-	if entry.CreatedAt == "" {
-		entry.CreatedAt = time.Now().UTC().Format(time.RFC3339)
-	}
 	if strings.TrimSpace(entry.Backend) == "" {
 		entry.Backend = catalogBackendKey(backend)
 	} else if normalized, err := cow.NormalizeBackend(entry.Backend); err == nil {
 		entry.Backend = normalized
 	}
-	if strings.TrimSpace(entry.MetadataVol) == "" {
-		if vol, kind := packageMetadataCatalogRef(backend, entry.SnapshotID); vol != "" {
-			entry.MetadataVol = vol
-			if strings.TrimSpace(entry.MetadataKind) == "" {
-				entry.MetadataKind = kind
-			}
-		}
+	if err := persistSnapshotCatalogFile(backend, entry, entry.MetaDir, entry.SnapshotPath); err != nil {
+		return err
 	}
-	if err := os.MkdirAll(catalogDir, 0o755); err != nil {
+
+	cacheSnapshotCatalog(backend, entry)
+	return nil
+}
+
+func cacheSnapshotCatalog(backend string, entry *SnapshotCatalogEntry) {
+	snapshotCatalogMu.Lock()
+	catalogNSLocked(backend).index[entry.SnapshotID] = cloneCatalogEntry(entry)
+	snapshotCatalogMu.Unlock()
+}
+
+// persistSnapshotCatalogFile atomically writes catalog.json into metaDir
+// without mutating the in-memory index. When syncRoot is non-empty and the
+// entry is a v1 Cubestor local package, the metadata tree under syncRoot is
+// synced before returning.
+func persistSnapshotCatalogFile(backend string, entry *SnapshotCatalogEntry, metaDir, syncRoot string) error {
+	if isCubestorBackend(backend) && isStrictSubpathOf(entry.SnapshotPath, CubestorLocalStorageRoot()) {
+		entry.CubestorMetadataVersion = 1
+	}
+	if entry.CreatedAt == "" {
+		entry.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
 		return fmt.Errorf("ensure snapshot dir: %w", err)
 	}
-	path := filepath.Join(catalogDir, snapshotCatalogFileName)
+	path := filepath.Join(metaDir, snapshotCatalogFileName)
 	tmp := path + ".tmp"
 	body, err := json.MarshalIndent(entry, "", "  ")
 	if err != nil {
@@ -282,15 +284,11 @@ func WriteSnapshotCatalogFor(backend string, entry *SnapshotCatalogEntry) error 
 		_ = os.Remove(tmp)
 		return err
 	}
-	if entry.CubestorMetadataVersion > 0 {
-		if err := syncCubestorMetadataTree(entry.SnapshotPath); err != nil {
+	if entry.CubestorMetadataVersion > 0 && syncRoot != "" {
+		if err := syncCubestorMetadataTree(syncRoot); err != nil {
 			return err
 		}
 	}
-
-	snapshotCatalogMu.Lock()
-	catalogNSLocked(backend).index[entry.SnapshotID] = cloneCatalogEntry(entry)
-	snapshotCatalogMu.Unlock()
 	return nil
 }
 
@@ -348,19 +346,9 @@ func GetLocalSnapshotFor(ctx context.Context, backend, snapshotID string) (*Snap
 	snapshotCatalogMu.RUnlock()
 	entry, err := findSnapshotCatalogOnDisk(key, snapshotID)
 	if err != nil {
-		if !errors.Is(err, ErrSnapshotCatalogNotFound) || !isS3CatalogBackend(key) {
-			return nil, err
-		}
-		// A sealed S3 package keeps catalog.json on its unmounted metadata
-		// disk, so the miss says nothing about whether the package is here.
-		// Rebuild what the object names prove and do not cache it: the real
-		// catalog carries spec_dir／component_versions and must win once it
-		// is readable again.
-		return deriveS3CatalogEntry(ctx, snapshotID)
+		return nil, err
 	}
-	snapshotCatalogMu.Lock()
-	catalogNSLocked(key).index[snapshotID] = cloneCatalogEntry(entry)
-	snapshotCatalogMu.Unlock()
+	cacheSnapshotCatalog(key, entry)
 	return entry, nil
 }
 
@@ -502,7 +490,7 @@ func readSnapshotCatalogFile(path string) (*SnapshotCatalogEntry, error) {
 	}
 	if entry.SnapshotPath == "" || entry.MetaDir == "" {
 		catalogDir := filepath.Dir(path)
-		if filepath.Base(catalogDir) == S3SnapshotMetadataDir {
+		if filepath.Base(catalogDir) == SnapshotMetadataDir {
 			home := filepath.Dir(catalogDir)
 			if entry.SnapshotPath == "" {
 				entry.SnapshotPath = home
@@ -523,8 +511,7 @@ func readSnapshotCatalogFile(path string) (*SnapshotCatalogEntry, error) {
 }
 
 // ReadSnapshotCatalogAt loads catalog.json under snapshotPath when present.
-// S3 packages store it in metadata/; this also looks there when the home
-// directory is passed.
+// It also looks in metadata/ when the home directory is passed.
 func ReadSnapshotCatalogAt(snapshotPath string) (*SnapshotCatalogEntry, error) {
 	snapshotPath = strings.TrimSpace(snapshotPath)
 	if snapshotPath == "" {
@@ -534,7 +521,7 @@ func ReadSnapshotCatalogAt(snapshotPath string) (*SnapshotCatalogEntry, error) {
 	path := filepath.Join(clean, snapshotCatalogFileName)
 	entry, err := readSnapshotCatalogFile(path)
 	if err != nil {
-		path = filepath.Join(clean, S3SnapshotMetadataDir, snapshotCatalogFileName)
+		path = filepath.Join(clean, SnapshotMetadataDir, snapshotCatalogFileName)
 		entry, err = readSnapshotCatalogFile(path)
 	}
 	if err == nil && isCubestorBackend(entry.Backend) {

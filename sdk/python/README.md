@@ -6,7 +6,7 @@
   <a href="https://github.com/TencentCloud/CubeSandbox"><img src="https://img.shields.io/badge/CubeSandbox-GitHub-blue" alt="CubeSandbox" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green" alt="Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/Python-3.9%2B-blue" alt="Python 3.9+" />
-  <img src="https://img.shields.io/badge/version-0.8.0-orange" alt="v0.8.0" />
+  <img src="https://img.shields.io/badge/version-0.9.0-orange" alt="v0.9.0" />
 </p>
 
 ---
@@ -263,6 +263,11 @@ with Sandbox.create() as sb:
         for event in watcher:
             print(event.name, event.type)  # e.g. "a.txt" "EVENT_TYPE_CREATE"
 ```
+
+If a watch message is truncated or malformed, iteration raises `OSError`.
+Transport errors such as `httpx.ReadError` propagate to the caller. Use the
+context manager shown above (or call `close()`) to release the response when
+you stop iterating early.
 
 ### Host-directory mount
 

@@ -29,9 +29,6 @@ import (
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 )
 
@@ -193,11 +190,9 @@ func SubmitSandboxSnapshotWithTTL(ctx context.Context, requestID, sandboxID, hos
 		expiresAt = &expiry
 	}
 
-	stage := &snapshotPrepareStage{}
+	stage := &snapshotStage{}
 	ctx = withSnapshotPrepareStage(ctx, stage)
-	defer func() {
-		endSnapshotStageSpan(stage.span, err, recover())
-	}()
+	defer stage.finish(&err)
 
 	var originReq *sandboxtypes.CreateCubeSandboxReq
 	var reusedExistingJob bool
@@ -220,87 +215,11 @@ func SubmitSandboxSnapshotWithTTL(ctx context.Context, requestID, sandboxID, hos
 	return executeSnapshotCreateJob(ctx, info, originReq, sandboxID, nodeID, nodeIP, displayName)
 }
 
-// r must come from a recover() called directly by the deferred closure, never via a helper.
-func endSnapshotStageSpan(span trace.Span, err error, r any) {
-	if r != nil {
-		telemetry.End(span, errors.Join(err, fmt.Errorf("snapshot stage panicked: %v", r)))
-		panic(r)
-	}
-	telemetry.End(span, err)
-}
-
-type snapshotPrepareStageKey struct{}
-
-type snapshotPrepareStage struct {
-	span trace.Span
-}
-
-func withSnapshotPrepareStage(ctx context.Context, stage *snapshotPrepareStage) context.Context {
-	return context.WithValue(ctx, snapshotPrepareStageKey{}, stage)
-}
-
-func snapshotPrepareStageFrom(ctx context.Context) *snapshotPrepareStage {
-	stage, _ := ctx.Value(snapshotPrepareStageKey{}).(*snapshotPrepareStage)
-	return stage
-}
-
-func (s *snapshotPrepareStage) end(err error) {
-	if s == nil || s.span == nil {
-		return
-	}
-	telemetry.End(s.span, err)
-	s.span = nil
-}
-
-type snapshotRegisterStageKey struct{}
-
-type snapshotRegisterStage struct {
-	span trace.Span
-}
-
-func withSnapshotRegisterStage(ctx context.Context, stage *snapshotRegisterStage) context.Context {
-	return context.WithValue(ctx, snapshotRegisterStageKey{}, stage)
-}
-
-func snapshotRegisterStageFrom(ctx context.Context) *snapshotRegisterStage {
-	stage, _ := ctx.Value(snapshotRegisterStageKey{}).(*snapshotRegisterStage)
-	return stage
-}
-
-func (s *snapshotRegisterStage) end(err error) {
-	if s == nil || s.span == nil {
-		return
-	}
-	telemetry.End(s.span, err)
-	s.span = nil
-}
-
 func prepareSnapshotCreateJob(ctx context.Context, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, mode snapshotmode.Mode, ttlSeconds int64, expiresAt *time.Time) (jobID string, reusedExistingJob bool, originReq *sandboxtypes.CreateCubeSandboxReq, err error) {
 	stage := snapshotPrepareStageFrom(ctx)
-	ctx, span := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotCreatePrepare,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, requestID),
-			attribute.String(telemetry.AttrSandboxID, sandboxID),
-			attribute.String(telemetry.AttrNodeID, nodeID),
-			attribute.String(telemetry.AttrNodeIP, nodeIP),
-		))
+	ctx, prepTrace := traceSnapshotCreatePrepare(ctx, requestID, sandboxID, nodeID, nodeIP)
 	var snapshotID string
-	defer func() {
-		r := recover()
-		attrs := []attribute.KeyValue{attribute.Bool(telemetry.AttrReused, reusedExistingJob)}
-		if jobID != "" {
-			attrs = append(attrs, attribute.String(telemetry.AttrJobID, jobID))
-		}
-		if snapshotID != "" {
-			attrs = append(attrs, attribute.String(telemetry.AttrSnapshotID, snapshotID))
-		}
-		span.SetAttributes(attrs...)
-		if stage != nil && err == nil && r == nil {
-			stage.span = span
-			return
-		}
-		endSnapshotStageSpan(span, err, r)
-	}()
+	defer prepTrace.finish(stage, &jobID, &snapshotID, &reusedExistingJob, &err)
 
 	originReq, err = loadSandboxCreateRequestFn(ctx, sandboxID)
 	if err != nil {
@@ -323,7 +242,7 @@ func prepareSnapshotCreateJob(ctx context.Context, requestID, sandboxID, nodeID,
 	if err != nil {
 		return "", false, nil, err
 	}
-	span.SetAttributes(attribute.String(telemetry.AttrBackend, normalizedBackend))
+	prepTrace.setBackend(normalizedBackend)
 	if client := strings.TrimSpace(backend); client != "" && !strings.EqualFold(client, normalizedBackend) {
 		log.G(ctx).Infof("snapshot create ignores client backend=%s; using persisted backend=%s sandbox=%s", client, normalizedBackend, sandboxID)
 	}
@@ -419,6 +338,7 @@ func prepareSnapshotCreateJob(ctx context.Context, requestID, sandboxID, nodeID,
 			OriginNodeID:              nodeID,
 			OriginNodeIP:              nodeIP,
 			OriginHostFactsJSON:       originHostFactsJSON(ctx, nodeID),
+			OriginMachineType:         nodemeta.NodeMachineType(nodeID, nodeIP),
 			DisplayName:               displayName,
 			Backend:                   normalizedBackend,
 			Mode:                      mode.String(),
@@ -499,26 +419,10 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	})
 	// executeSnapshotCreateJob already durably claimed RUNNING/10.
 	// A failed stage must stay open while its cleanup child runs; a panic ends both Error.
-	var captureSpan, registerSpan trace.Span
+	jobTrace := newSnapshotCreateJobTrace()
 	var captureErr, registerErr error
-	defer func() {
-		if r := recover(); r != nil {
-			panicErr := fmt.Errorf("snapshot create panicked: %v", r)
-			telemetry.End(captureSpan, panicErr)
-			telemetry.End(registerSpan, panicErr)
-			panic(r)
-		}
-		telemetry.End(captureSpan, captureErr)
-		telemetry.End(registerSpan, registerErr)
-	}()
-	captureCtx, captureSpan := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotCreateCapture,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrSnapshotID, snapshotID),
-			attribute.String(telemetry.AttrSandboxID, sandboxID),
-			attribute.String(telemetry.AttrNodeID, nodeID),
-			attribute.String(telemetry.AttrNodeIP, nodeIP),
-		))
+	defer jobTrace.finish(&captureErr, &registerErr)
+	captureCtx := jobTrace.startCapture(ctx, jobID, snapshotID, sandboxID, nodeID, nodeIP)
 
 	commitBackend := storageBackendFromCreate(createReq)
 	// The snapshot record is written in the same transaction as this job, so a
@@ -551,7 +455,7 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		}
 	}
 	mode := snapshotmode.Normalize(rec.Mode)
-	captureSpan.SetAttributes(attribute.String(telemetry.AttrBackend, commitBackend))
+	jobTrace.setCaptureBackend(commitBackend)
 	commitRsp, err := cubelet.CommitSandbox(captureCtx, cubelet.GetCubeletAddr(nodeIP), &cubeboxv1.CommitSandboxRequest{
 		RequestID:    uuid.NewString(),
 		SandboxID:    sandboxID,
@@ -581,18 +485,10 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		return failSnapshotCreateJob(captureCtx, jobID, snapshotID, nodeIP, commitRsp.GetSnapshotPath(), commitRsp,
 			captureErr, commitBackend)
 	}
-	telemetry.End(captureSpan, nil)
-	captureSpan = nil
+	jobTrace.endCaptureOK()
 
 	snapshotPath := commitRsp.GetSnapshotPath()
-	registerCtx, registerSpan := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotCreateRegister,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrSnapshotID, snapshotID),
-			attribute.String(telemetry.AttrSandboxID, sandboxID),
-			attribute.String(telemetry.AttrNodeID, nodeID),
-			attribute.String(telemetry.AttrNodeIP, nodeIP),
-		))
+	registerCtx := jobTrace.startRegister(ctx, jobID, snapshotID, sandboxID, nodeID, nodeIP)
 	_ = updateTemplateImageJob(registerCtx, jobID, map[string]any{
 		"phase":         JobPhaseRegistering,
 		"progress":      70,
@@ -635,26 +531,11 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	if ttl > 0 {
 		snapUpdates["expires_at"] = time.Now().Add(time.Duration(ttl) * time.Second)
 	}
-	exportUUIDs := ""
 	if constants.IsRemoteTrackedBackend(commitBackend) {
-		raw := strings.TrimSpace(commitRsp.GetRemoteUuids())
-		if constants.IsJFSBackend(commitBackend) || constants.IsCubestorBackend(commitBackend) {
-			// JFS readiness tracks writeback drain, not a set of paths that
-			// another node must import. The shared namespace needs no UUIDs.
-			// Cubestor merges its local overlay into the same shared namespace in
-			// the background, so it settles the same way.
-			snapUpdates["export_uuids"] = ""
-			snapUpdates["remote_status"] = constants.RemoteStatusInProgress
-		} else if raw != "" {
-			exportUUIDs = raw
-			snapUpdates["export_uuids"] = raw
-			snapUpdates["remote_status"] = constants.RemoteStatusInProgress
-		} else {
-			// Commit succeeded for the customer; export failed or returned
-			// empty — same-node restore still works, cross-node does not.
-			snapUpdates["export_uuids"] = ""
-			snapUpdates["remote_status"] = constants.RemoteStatusFailed
-		}
+		// JFS readiness tracks writeback drain and cubestor merges its local
+		// overlay into the same shared namespace in the background; neither
+		// needs a set of object paths another node must import.
+		snapUpdates["remote_status"] = constants.RemoteStatusInProgress
 	}
 	// Persist the version in the same completion transaction as READY rather
 	// than a second read-modify-write transaction after exposing the snapshot.
@@ -709,7 +590,7 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		logger.Warnf("set snapshot request cache failed: %v", cacheErr)
 	}
 	if snapUpdates["remote_status"] == constants.RemoteStatusInProgress {
-		remotestatus.WatchSnapshot(ctx, snapshotID, nodeID, nodeIP, commitBackend, exportUUIDs, mode)
+		remotestatus.WatchSnapshot(ctx, snapshotID, nodeID, nodeIP, commitBackend)
 	}
 	success = true
 	publishCheckpoint(ctx)
@@ -749,18 +630,10 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 	if strings.TrimSpace(requestID) == "" {
 		return nil, errors.New("requestID is required")
 	}
-	stage := &snapshotPrepareStage{}
-	prepareCtx, prepareSpan := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotRollbackPrepare,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, requestID),
-			attribute.String(telemetry.AttrSandboxID, sandboxID),
-			attribute.String(telemetry.AttrSnapshotID, snapshotID),
-		))
-	stage.span = prepareSpan
+	stage := &snapshotStage{}
+	prepareCtx, prepTrace := traceSnapshotRollbackPrepare(ctx, stage, requestID, sandboxID, snapshotID)
 	ctx = withSnapshotPrepareStage(ctx, stage)
-	defer func() {
-		endSnapshotStageSpan(stage.span, err, recover())
-	}()
+	defer stage.finish(&err)
 	var jobID string
 	reusedExistingJob := false
 	var existingRequest snapshotRollbackJobRequest
@@ -777,17 +650,7 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 		}, func() (err error) {
 			ctx := prepareCtx
 			defer func() {
-				attrs := []attribute.KeyValue{attribute.Bool(telemetry.AttrReused, reusedExistingJob)}
-				if jobID != "" {
-					attrs = append(attrs, attribute.String(telemetry.AttrJobID, jobID))
-				}
-				if nodeID != "" {
-					attrs = append(attrs, attribute.String(telemetry.AttrNodeID, nodeID))
-				}
-				if nodeIP != "" {
-					attrs = append(attrs, attribute.String(telemetry.AttrNodeIP, nodeIP))
-				}
-				prepareSpan.SetAttributes(attrs...)
+				prepTrace.setOutcome(reusedExistingJob, jobID, nodeID, nodeIP)
 			}()
 			if existing, err := getTemplateImageJobByRequestID(ctx, requestID); err == nil {
 				if existing.Operation != JobOperationSnapshotRollback {
@@ -873,7 +736,7 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 			if clientBackend != "" && !strings.EqualFold(clientBackend, backend) {
 				log.G(ctx).Infof("snapshot rollback ignores client backend=%s; using persisted backend=%s snapshot=%s", clientBackend, backend, snapshotID)
 			}
-			prepareSpan.SetAttributes(attribute.String(telemetry.AttrBackend, backend))
+			prepTrace.setBackend(backend)
 			payload, err := marshalSnapshotRollbackRequest(requestID, sandboxID, snapshotID, nodeID, nodeIP, newGen, desiredSize, backend)
 			if err != nil {
 				return err
@@ -901,19 +764,7 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 				Progress:     0,
 				RequestJSON:  payload,
 			}
-			return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-				current, err := lockSnapshotRecordTx(tx, snapshotID)
-				if err != nil {
-					return err
-				}
-				if err := validateSnapshotNewUse(current, time.Now()); err != nil {
-					return err
-				}
-				if err := rejectActiveSnapshotJobTx(tx, snapshotID); err != nil {
-					return err
-				}
-				return tx.Table(constants.TemplateImageJobTableName).Create(record).Error
-			})
+			return createSnapshotRollbackJob(ctx, snapshotID, record)
 		})
 	}); err != nil {
 		return nil, err
@@ -932,26 +783,38 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 	return executeSnapshotRollbackJob(ctx, info, sandboxID, snapshotID, nodeID, nodeIP, replica, newGen, desiredSize, backend)
 }
 
+func createSnapshotRollbackJob(ctx context.Context, snapshotID string, record *models.TemplateImageJob) error {
+	// InnoDB can choose this transaction as a deadlock victim when many
+	// independent rollbacks simultaneously scan the active-job indexes and
+	// insert their pending jobs. The server has rolled the transaction back
+	// before returning 1213, so retry the complete transaction rather than
+	// exposing a transient admission failure to the caller.
+	return retryTransientLockError(ctx, func() error {
+		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			current, err := lockSnapshotRecordTx(tx, snapshotID)
+			if err != nil {
+				return err
+			}
+			if err := validateSnapshotNewUse(current, time.Now()); err != nil {
+				return err
+			}
+			if err := rejectActiveSnapshotJobTx(tx, snapshotID); err != nil {
+				return err
+			}
+			return tx.Table(constants.TemplateImageJobTableName).Create(record).Error
+		})
+	})
+}
+
 func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, nodeID, nodeIP string, replica ReplicaStatus, newGen uint32, desiredSize uint64, backend string) (err error) {
 	nodeIP = localcache.ResolveNodeIP(nodeID, nodeIP)
 	success := false
-	var activeSpan trace.Span
+	jobTrace := newSnapshotRollbackJobTrace()
 	defer func() {
 		recordSnapshotRollbackResult(success)
 	}()
-	defer func() {
-		endSnapshotStageSpan(activeSpan, err, recover())
-	}()
-	restoreCtx, restoreSpan := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotRollbackRestore,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrSnapshotID, snapshotID),
-			attribute.String(telemetry.AttrSandboxID, sandboxID),
-			attribute.String(telemetry.AttrNodeID, nodeID),
-			attribute.String(telemetry.AttrNodeIP, nodeIP),
-			attribute.String(telemetry.AttrBackend, backend),
-		))
-	activeSpan = restoreSpan
+	defer jobTrace.finish(&err)
+	restoreCtx := jobTrace.startRestore(ctx, jobID, snapshotID, sandboxID, nodeID, nodeIP, backend)
 	_ = updateTemplateImageJob(restoreCtx, jobID, map[string]any{
 		"status":   JobStatusRunning,
 		"phase":    JobPhaseRollbackDriving,
@@ -969,7 +832,7 @@ func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, n
 		Backend:     backend,
 	})
 	if rpcErr != nil {
-		restoreSpan.SetStatus(codes.Error, "")
+		jobTrace.markRestoreError()
 		return failSnapshotRollbackJob(restoreCtx, jobID, JobPhaseRollbackDriving, nil, rpcErr)
 	}
 	if ret := rsp.GetRet(); ret == nil || int(ret.GetRetCode()) != int(errorcode.ErrorCode_Success) {
@@ -978,23 +841,14 @@ func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, n
 			msg = ret.GetRetMsg()
 		}
 		if ret != nil {
-			restoreSpan.SetAttributes(attribute.Int(telemetry.AttrRetCode, int(ret.GetRetCode())))
+			jobTrace.markRestoreRetCode(int(ret.GetRetCode()))
 		}
-		restoreSpan.SetStatus(codes.Error, "")
+		jobTrace.markRestoreError()
 		return failSnapshotRollbackJob(restoreCtx, jobID, JobPhaseRollbackDriving, nil, errors.New(msg))
 	}
-	telemetry.End(restoreSpan, nil)
-	activeSpan = nil
+	jobTrace.endRestoreOK()
 
-	registerCtx, registerSpan := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotRollbackRegister,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrSnapshotID, snapshotID),
-			attribute.String(telemetry.AttrSandboxID, sandboxID),
-			attribute.String(telemetry.AttrNodeID, nodeID),
-			attribute.String(telemetry.AttrNodeIP, nodeIP),
-		))
-	activeSpan = registerSpan
+	registerCtx := jobTrace.startRegister(ctx, jobID, snapshotID, sandboxID, nodeID, nodeIP)
 	resultPayload, _ := json.Marshal(rsp)
 	// v5: replica rows no longer carry physical refs; the rollback RPC
 	// response (driven from cubelet's catalog) is the only source.
@@ -1007,7 +861,7 @@ func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, n
 		RootfsVol:  rsp.GetRootfsVol(),
 		SandboxGen: rsp.GetNewGen(),
 	}); err != nil {
-		registerSpan.SetStatus(codes.Error, "")
+		jobTrace.markRegisterError()
 		return failSnapshotRollbackJob(registerCtx, jobID, JobPhaseRollbackRecovering, resultPayload, err)
 	}
 	message := ""
@@ -1021,16 +875,11 @@ func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, n
 		"result_json":   string(resultPayload),
 		"error_message": message,
 	}); err != nil {
-		registerSpan.SetStatus(codes.Error, "")
+		jobTrace.markRegisterError()
 		return err
 	}
 	success = true
-	if stage := snapshotRegisterStageFrom(ctx); stage != nil {
-		stage.span = registerSpan
-	} else {
-		telemetry.End(registerSpan, nil)
-	}
-	activeSpan = nil
+	jobTrace.handoffOrEndRegister(ctx)
 	return nil
 }
 
@@ -1059,18 +908,14 @@ func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, n
 // has not finished yet.
 //
 // Only backends whose delete depends on the shared image are checked: XFS keeps
-// everything locally, and S3 delete removes its own uploaded objects without
-// coordinating with the uploader. For jfs/cubestor the shared image IS the
-// package, so deleting while a merge is still writing would either fail on the
-// local lock or leave a half-published image behind.
+// everything locally. For jfs/cubestor the shared image IS the package, so
+// deleting while a merge is still writing would either fail on the local lock
+// or leave a half-published image behind.
 func ensureSnapshotRemoteSettled(rec *models.SnapshotRecord, snapshotID string) error {
 	if rec == nil {
 		return nil
 	}
-	switch {
-	case constants.IsS3Backend(rec.Backend):
-		return nil
-	case !constants.IsRemoteTrackedBackend(rec.Backend):
+	if !constants.IsRemoteTrackedBackend(rec.Backend) {
 		return nil
 	}
 	switch strings.ToLower(strings.TrimSpace(rec.RemoteStatus)) {
@@ -1366,16 +1211,9 @@ func failSnapshotCreateJob(ctx context.Context, jobID, snapshotID, nodeIP, snaps
 	_ = snapshotPath
 	_ = commitRsp
 	// Cleanup nests under the failed stage and reports cleanup failures only.
-	cleanupCtx, cleanupSpan := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotCreateCleanup,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrSnapshotID, snapshotID),
-			attribute.String(telemetry.AttrNodeIP, nodeIP),
-		))
+	cleanupCtx, cleanupTrace := traceSnapshotCreateCleanup(ctx, jobID, snapshotID, nodeIP)
 	var spanErr error
-	defer func() {
-		endSnapshotStageSpan(cleanupSpan, spanErr, recover())
-	}()
+	defer cleanupTrace.finish(&spanErr)
 	cleanupFailed := false
 	if strings.TrimSpace(nodeIP) != "" && strings.TrimSpace(snapshotID) != "" {
 		rsp, cleanupErr := cubelet.CleanupTemplate(cleanupCtx, cubelet.GetCubeletAddr(nodeIP), &cubeboxv1.CleanupTemplateRequest{
@@ -1414,19 +1252,15 @@ func failSnapshotCreateJob(ctx context.Context, jobID, snapshotID, nodeIP, snaps
 			remoteStatus, watchInProgress = resolveUncertainRemoteStatus(cleanupCtx, snapshotID, nodeIP, backend)
 			snapFields["remote_status"] = remoteStatus
 		} else {
-			// Commit was explicitly rejected, or local cleanup succeeded (or
-			// backend is s3): settle remote_status out of pending so the failed
-			// row does not stay permanently undeletable.
+			// Commit was explicitly rejected, or local cleanup succeeded:
+			// settle remote_status out of pending so the failed row does not
+			// stay permanently undeletable.
 			snapFields["remote_status"] = constants.RemoteStatusFailed
 		}
 	}
 	defErr := updateSnapshotFields(cleanupCtx, snapshotID, snapFields)
 	if defErr == nil && watchInProgress {
-		mode := snapshotmode.Full
-		if commitRsp != nil {
-			mode = snapshotmode.Normalize(commitRsp.GetSnapshotMode())
-		}
-		remotestatus.WatchSnapshot(cleanupCtx, snapshotID, "", nodeIP, backend, "", mode)
+		remotestatus.WatchSnapshot(cleanupCtx, snapshotID, "", nodeIP, backend)
 	}
 	jobErr := updateTemplateImageJob(cleanupCtx, jobID, map[string]any{
 		"status":          JobStatusFailed,
@@ -1984,20 +1818,15 @@ func executeSnapshotRollbackJob(ctx context.Context, info *sandboxtypes.Template
 	})
 	defer cancel()
 	jobCtx = telemetry.DetachTrace(jobCtx, ctx)
-	registerStage := &snapshotRegisterStage{}
+	registerStage := &snapshotStage{}
 	jobCtx = withSnapshotRegisterStage(jobCtx, registerStage)
-	defer func() {
-		endSnapshotStageSpan(registerStage.span, nil, recover())
-	}()
+	defer registerStage.finish(nil)
 	snapshotPrepareStageFrom(ctx).end(nil)
 	if err := runSnapshotRollbackJob(jobCtx, info.JobID, sandboxID, snapshotID, nodeID, nodeIP, replica, newGen, desiredSize, backend); err != nil {
 		registerStage.end(err)
 		return nil, err
 	}
-	finalCtx := ctx
-	if registerStage.span != nil {
-		finalCtx = trace.ContextWithSpan(ctx, registerStage.span)
-	}
+	finalCtx := registerStage.contextFor(ctx)
 	finalInfo, finalErr := finalizeSnapshotJobByID(finalCtx, info.JobID)
 	registerStage.end(finalErr)
 	return finalInfo, finalErr

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Tencent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-export const VERSION = "0.8.0";
+export const VERSION = "0.9.0";
 
 export {
   Sandbox,
@@ -12,7 +12,9 @@ export {
   type CreateOptions,
   type RunCodeOptions,
   type PauseOptions,
+  type WaitPauseRemoteReadyOptions,
   type ListSnapshotsOptions,
+  type WaitSnapshotRemoteReadyOptions,
   type CreateSnapshotOptions,
   type NetworkOptions,
   type UpdateNetworkOptions,
@@ -35,19 +37,28 @@ export {
   SandboxNotFoundError,
   TemplateNotFoundError,
   AuthenticationError,
+  AuthenticationException,
   ApiError,
   FilesystemNotFoundError,
   PartialWriteError,
   VolumeNotFoundError,
+  VolumeNotFoundException,
   VolumeInUseError,
+  VolumeException,
+  VolumePathNotFoundException,
 } from "./exceptions.js";
 
 export {
   Volume,
   VolumeInfo,
+  VolumeFileType,
   VolumeMount,
   MAX_VOLUME_NAME_LEN,
   MAX_VOLUME_PRIVATE_DATA_LEN,
+  type VolumeEntryStat,
+  type VolumeContentOptions,
+  type VolumeListOptions,
+  type VolumeReadFileOptions,
   type VolumeMountsArg,
 } from "./volume.js";
 

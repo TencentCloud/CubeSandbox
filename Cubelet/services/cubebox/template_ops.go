@@ -27,45 +27,19 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 )
 
-func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxRequest) (*cubebox.CommitSandboxResponse, error) {
+func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxRequest) (result *cubebox.CommitSandboxResponse, err error) {
 	rsp := &cubebox.CommitSandboxResponse{
 		RequestID:  req.GetRequestID(),
 		SandboxID:  req.GetSandboxID(),
 		TemplateID: strings.TrimSpace(req.GetTemplateID()),
 		Ret:        &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 	}
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, span := telemetry.Start(ctx, telemetry.SpanTemplateCommit,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-			attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
-			attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),
-		))
+	ctx, ct := startCommitTrace(ctx, req, rsp)
 	// Defer before recovery so it records the recovered response code.
-	defer func() {
-		telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode()))
-	}()
-
-	var phaseSpan trace.Span
-	endPhase := func() {
-		if phaseSpan != nil {
-			telemetry.EndWithCode(phaseSpan, int(rsp.GetRet().GetRetCode()))
-			phaseSpan = nil
-		}
-	}
-	startPhase := func(name string, attrs ...attribute.KeyValue) context.Context {
-		endPhase()
-		phaseCtx, active := telemetry.StartIfTraced(ctx, name, trace.WithAttributes(attrs...))
-		phaseSpan = active
-		return phaseCtx
-	}
-	defer endPhase()
+	defer ct.finish()
+	defer ct.endPhase()
 
 	if rsp.TemplateID == "" {
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
@@ -82,6 +56,7 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		rsp.Ret.RetMsg = "sandboxID is required"
 		return rsp, nil
 	}
+	ctx = storage.WithCubestorVolumeType(ctx, commitCubestorVolumeType(rsp.TemplateID))
 	defer s.holdProbes(rsp.SandboxID)()
 
 	rt := &CubeLog.RequestTrace{
@@ -92,16 +67,22 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		CalleeAction: "CommitSandbox",
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
-	stepLog := log.G(ctx).WithFields(CubeLog.Fields{
+	stepLogFields := CubeLog.Fields{
 		"step":       "commitSandbox",
 		"templateID": rsp.TemplateID,
 		"sandboxID":  rsp.SandboxID,
-	})
+	}
+	if jobID := incomingBuildJobID(ctx); jobID != "" {
+		stepLogFields["job_id"] = jobID
+	}
+	stepLog := log.G(ctx).WithFields(stepLogFields)
+	ctx = log.WithLogger(ctx, stepLog)
 
 	defer recov.HandleCrash(func(panicError interface{}) {
 		stepLog.Fatalf("CommitSandbox panic info:%s, stack:%s", panicError, string(debug.Stack()))
-		rsp.Ret.RetMsg = string(debug.Stack())
+		rsp.Ret.RetMsg = "CommitSandbox failed unexpectedly"
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+		result, err = rsp, nil
 	})
 
 	if !storage.IsCowBackend() {
@@ -116,15 +97,12 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		return rsp, nil
 	}
 	stepLog = stepLog.WithFields(CubeLog.Fields{"backend": backend})
-	span.SetAttributes(attribute.String(telemetry.AttrBackend, backend))
+	ct.setBackend(backend)
 
-	startPhase(telemetry.SpanTemplateCommitLock, attribute.String(telemetry.AttrSandboxID, rsp.SandboxID))
+	ct.startLock(ctx)
 	unlock := s.sandboxLifecycleLocks.Lock(rsp.SandboxID)
 	defer unlock()
-	prepareCtx := startPhase(telemetry.SpanTemplateCommitPrepare,
-		attribute.String(telemetry.AttrSandboxID, rsp.SandboxID),
-		attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),
-	)
+	prepareCtx := ct.startPrepare(ctx)
 
 	cb, err := s.cubeboxMgr.cubeboxManger.Get(prepareCtx, rsp.SandboxID)
 	if err != nil {
@@ -132,6 +110,19 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		rsp.Ret.RetMsg = fmt.Sprintf("sandbox is not found: %v", err)
 		return rsp, nil
 	}
+	var configs []*cubebox.ContainerConfig
+	for _, container := range cb.AllContainers() {
+		if container != nil {
+			configs = append(configs, container.Config)
+		}
+	}
+	finishLogs := s.buildLogs.begin(ctx, "/data/cubelet/log", rsp.SandboxID, configs)
+	// Freeze before unlocking the sandbox. During panic unwinding the named
+	// result is still nil because HandleCrash has not run yet.
+	defer func() {
+		finishLogs(result == nil || ctx.Err() != nil || result.GetRet().GetRetCode() != errorcode.ErrorCode_Success)
+	}()
+
 	rootVolumeName, err := validateCommitSandboxTarget(cb)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
@@ -166,13 +157,6 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		return rsp, nil
 	}
 	snapshotPath := layout.Home
-	ctx, releaseMetadataWrite, err := storage.BeginS3PackageWrite(ctx, backend, rsp.TemplateID)
-	if err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
-		rsp.Ret.RetMsg = err.Error()
-		return rsp, nil
-	}
-	defer releaseMetadataWrite()
 	rsp.SnapshotPath = snapshotPath
 	memorySizeBytes := snapshotMemorySizeBytes(resourceSpec.Memory)
 
@@ -213,18 +197,8 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 			snapshotmode.ErrFilesystemOnlyRootfsUnsupported, sourceRootfs.Name)
 		return rsp, nil
 	}
-	// Reject existing packages before preparing writable memory or metadata.
-	if err := checkCommitSnapshotDestination(prepareCtx, backend, rsp.TemplateID, storage.InspectObjectsFor); err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		if errors.Is(err, storage.ErrCowObjectAlreadyExists) {
-			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
-		}
-		rsp.Ret.RetMsg = fmt.Sprintf("snapshot destination unavailable: %v", err)
-		return rsp, nil
-	}
 	var rootfsObject *storage.CowSnapshotObject
 	cleanupPreparedLayout := func() {
-		layout.releaseMetadata(ctx)
 		layout.discardTmpDir()
 	}
 
@@ -268,7 +242,6 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 	frozenCtx, frozenCancel := detachedSnapshotWorkContext(ctx)
 	defer frozenCancel()
 	cleanupArtifactsOn := func(c context.Context) {
-		layout.releaseMetadata(c)
 		layout.discardTmpDir()
 		cleanupCowSnapshotObjectsOn(c, stepLog, backend, payload.memory, rootfsObject)
 	}
@@ -291,15 +264,10 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 	// resolved. AppSnapshot keeps using the default full type via its own
 	// call site.
 	stepLog = stepLog.WithFields(CubeLog.Fields{"snapshotType": snapshotTypeForCmd, "snapshotMode": mode})
-	span.SetAttributes(attribute.String(telemetry.AttrSnapshotType, snapshotTypeForCmd))
-	endPhase()
+	ct.setSnapshotType(snapshotTypeForCmd)
+	ct.endPhase()
 	var bindingErr error
 	var snapshotErr, rootfsErr, resumeErr error
-	phaseAttrs := []attribute.KeyValue{
-		attribute.String(telemetry.AttrSandboxID, rsp.SandboxID),
-		attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),
-	}
-	captureAttrs := append(phaseAttrs, attribute.String(telemetry.AttrSnapshotType, snapshotTypeForCmd))
 
 	// The legacy sequence: commit rootfs first, then capture memory, which is
 	// v0.7.1 behaviour for this entry point and deliberately differs from
@@ -314,16 +282,15 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		}
 		rootfsErr, snapshotErr = runLegacySnapshot(
 			func() (err error) {
-				rootfsCtx, span := telemetry.StartIfTraced(frozenCtx, telemetry.SpanTemplateCommitRootfs,
-					trace.WithAttributes(phaseAttrs...))
-				defer endCommitPhase(span, &err)
+				rootfsCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitRootfs)
+				defer endCommitPhase(phase, &err)
 				rootfsObject, err = storage.CommitRootfsFor(rootfsCtx, backend, sourceRootfs, rsp.TemplateID)
 				return err
 			},
 			func() (err error) {
-				captureCtx, span := telemetry.StartIfTraced(frozenCtx, telemetry.SpanTemplateCommitCapture,
-					trace.WithAttributes(captureAttrs...))
-				defer endCommitPhase(span, &err)
+				captureCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitCapture,
+					telemetry.Str(telemetry.AttrSnapshotType, snapshotTypeForCmd))
+				defer endCommitPhase(phase, &err)
 				return captureLegacyCommitMemory(cb, rsp.TemplateID, func() error {
 					// Legacy cube-runtime clears soft-dirty state as soon as
 					// memory capture succeeds. Durably invalidate the old
@@ -353,9 +320,9 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		captureStarted := false
 		var freezeLease *snapshotFreezeLease
 		snapshotErr, rootfsErr, resumeErr = runSnapshotWithRootfs(func() (err error) {
-			captureCtx, captureSpan := telemetry.StartIfTraced(frozenCtx, telemetry.SpanTemplateCommitCapture,
-				trace.WithAttributes(captureAttrs...))
-			defer endCommitPhase(captureSpan, &err)
+			captureCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitCapture,
+				telemetry.Str(telemetry.AttrSnapshotType, snapshotTypeForCmd))
+			defer endCommitPhase(phase, &err)
 			// A filesystem-only capture only reads the rootfs: it must not
 			// touch the memory lineage, because it cannot become the base of
 			// the next incremental commit.
@@ -398,9 +365,8 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 			}
 			return snapshotCaptureError(captureErr, shimCapability)
 		}, func() (err error) {
-			rootfsCtx, rootfsSpan := telemetry.StartIfTraced(frozenCtx, telemetry.SpanTemplateCommitRootfs,
-				trace.WithAttributes(phaseAttrs...))
-			defer endCommitPhase(rootfsSpan, &err)
+			rootfsCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitRootfs)
+			defer endCommitPhase(phase, &err)
 			type rootfsCommitResult struct {
 				object *storage.CowSnapshotObject
 				err    error
@@ -434,12 +400,8 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 			}
 			resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotResumeTimeout)
 			defer cancel()
-			resumeSpanCtx, span := telemetry.StartIfTraced(resumeCtx, telemetry.SpanTemplateCommitResume,
-				trace.WithAttributes(
-					attribute.String(telemetry.AttrSandboxID, rsp.SandboxID),
-					attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),
-				))
-			defer endCommitPhase(span, &err)
+			resumeSpanCtx, phase := ct.startSubPhase(resumeCtx, telemetry.SpanTemplateCommitResume)
+			defer endCommitPhase(phase, &err)
 			err = errors.Join(leaseErr, s.resumeSnapshotWithShim(resumeSpanCtx, cb, rsp.TemplateID))
 			return err
 		})
@@ -495,22 +457,8 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		return rsp, nil
 	}
 	rsp.RootfsCapture = capture.String()
-	publishPhaseCtx := startPhase(telemetry.SpanTemplateCommitPublish,
-		attribute.String(telemetry.AttrSandboxID, rsp.SandboxID),
-		attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),
-	)
-	markPublishIncomplete := func() {
-		if phaseSpan != nil {
-			phaseSpan.SetStatus(codes.Error, "publish incomplete")
-		}
-	}
-	// Do not write memory.dev — restore uses catalog vol name + ResolveDevPath.
-	if err := storage.ValidateStagedPackage(backend, layout.MetaWork, payload.HasMemory()); err != nil {
-		cleanupArtifacts()
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = fmt.Sprintf("invalid snapshot metadata: %v", err)
-		return rsp, nil
-	}
+	publishPhaseCtx := ct.startPublish(ctx)
+	markPublishIncomplete := ct.markPublishIncomplete
 	// Finalize snapshot volumes before returning. Cubestor keeps the captured
 	// memory device attached for warm local snapshot starts, and only pushes
 	// dirty block-device pages down to cubestord via flush --light; the
@@ -583,6 +531,7 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		RootfsSizeBytes:   rootfsObject.SizeBytes,
 		ComponentVersions: cloneStringMap(cb.ComponentVersions),
 		Kind:              storage.CatalogKindRuntimeSnapshot,
+		EnvdInitHash:      runtimeSnapshotEnvdInitHash(cb, payload.HasMemory()),
 		Backend:           backend,
 	})
 	if catalogErr != nil {
@@ -599,22 +548,9 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		stepLog.Warnf("failed to persist snapshot catalog for %s: %v", rsp.TemplateID, catalogErr)
 		markPublishIncomplete()
 	}
-	// Post-publish packaging: no-op on XFS/JFS, seal on S3.
-	if err := finalizePublishedPackage(
-		publishPhaseCtx, stepLog, backend, rsp.TemplateID, snapshotPath, catalogErr == nil,
-		cleanupArtifactsOn, markPublishIncomplete,
-	); err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = err.Error()
-		return rsp, nil
-	}
 	raw := uploadRemoteUUIDs(publishPhaseCtx, backend, rsp.TemplateID)
 	if raw != "" {
 		rsp.RemoteUuids = raw
-	}
-	if s3ExportIncomplete(backend, raw) {
-		stepLog.Warnf("s3 package export produced no remote uuids for %s", rsp.TemplateID)
-		markPublishIncomplete()
 	}
 	// Publish the completed package and component versions together. On a
 	// sync failure the baseline remains invalid, so future commits degrade
@@ -645,20 +581,6 @@ func validateFilesystemOnlyCapture(cb *cubeboxstore.CubeBox, mode snapshotmode.M
 			snapshotmode.ErrFilesystemOnlyMultiContainer, n)
 	}
 	return nil
-}
-
-// Re-panic after marking the phase so the existing recovery handles the response.
-func endCommitPhase(span trace.Span, errp *error) {
-	if r := recover(); r != nil {
-		telemetry.End(span, errors.New("commit phase panicked"))
-		panic(r)
-	}
-	telemetry.End(span, *errp)
-}
-
-func s3ExportIncomplete(backend, raw string) bool {
-	normalized, err := cow.NormalizeBackend(backend)
-	return err == nil && normalized == cow.BackendS3 && strings.TrimSpace(raw) == ""
 }
 
 func validateCommitSandboxTarget(cb *cubeboxstore.CubeBox) (string, error) {
@@ -964,7 +886,6 @@ func (s *service) CleanupTemplate(ctx context.Context, req *cubebox.CleanupTempl
 var (
 	getLocalSnapshotForFn      = storage.GetLocalSnapshotFor
 	cleanupIsCowBackend        = storage.IsCowBackend
-	cleanupReleaseS3Metadata   = storage.ReleaseS3MetadataVolume
 	cleanupObjectsFor          = storage.CleanupObjectsFor
 	cleanupTemplateLocalDataFn = storage.CleanupTemplateLocalData
 	cleanupJFSConfigured       = storage.JFSConfigured
@@ -972,8 +893,8 @@ var (
 )
 
 // cleanupTemplate removes a catalog package. honorLivePauseKeep is true for
-// the Master RPC: Resume still needs the pause catalog (XFS mmap, S3
-// Snapshot last-restore), so a Cleanup of that snap while a live sandbox
+// the Master RPC: Resume still needs the pause catalog, so a Cleanup of that
+// snap while a live sandbox
 // holds cube.master.pause.snapshot.id is a successful no-op. Cubelet's own
 // next-Pause / Destroy GC passes false.
 func (s *service) cleanupTemplate(ctx context.Context, req *cubebox.CleanupTemplateRequest, honorLivePauseKeep bool) (*cubebox.CleanupTemplateResponse, error) {
@@ -1009,21 +930,6 @@ func (s *service) cleanupTemplate(ctx context.Context, req *cubebox.CleanupTempl
 		return rsp, nil
 	}
 	entry, catErr := getLocalSnapshotForFn(ctx, backend, rsp.TemplateID)
-	if errors.Is(catErr, storage.ErrSnapshotCatalogNotFound) {
-		if other := otherCowBackend(backend); other != backend {
-			if alt, altErr := getLocalSnapshotForFn(ctx, other, rsp.TemplateID); altErr == nil {
-				backend = other
-				entry = alt
-			}
-		}
-	}
-	releaseCleanup, err := storage.BeginS3PackageCleanup(ctx, backend, rsp.TemplateID)
-	if err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
-		rsp.Ret.RetMsg = err.Error()
-		return rsp, nil
-	}
-	defer releaseCleanup()
 	// Master asks every node to drop a shared jfs/cubestor package, and a node
 	// without that backend enabled never held one.
 	if entry == nil && backend == cow.BackendJFS && !cleanupJFSConfigured() {
@@ -1032,10 +938,31 @@ func (s *service) cleanupTemplate(ctx context.Context, req *cubebox.CleanupTempl
 	if entry == nil && backend == cow.BackendCubestor && !cleanupCubestorConfigured() {
 		return rsp, nil
 	}
-	if shouldKeepLivePausePackage(honorLivePauseKeep, s.listCubeboxes(), rsp.TemplateID, catalogKindForKeep(entry)) {
+	boxes := s.listCubeboxes()
+	kind := catalogKindForKeep(entry)
+	if shouldKeepLivePausePackage(honorLivePauseKeep, boxes, rsp.TemplateID, kind) {
 		log.G(ctx).Infof("CleanupTemplate %s: keeping pause package; a live sandbox still restores from it",
 			rsp.TemplateID)
 		return rsp, nil
+	}
+	// Customer snapshot cleanup must be retried, not acknowledged as a
+	// successful pause-package keep. A catalog miss can still reach the
+	// deterministic object cleanup below.
+	if (kind == storage.CatalogKindRuntimeSnapshot || kind == "") && strings.HasPrefix(rsp.TemplateID, "snap-") {
+		pauseGCOnMiss := !honorLivePauseKeep && entry == nil && errors.Is(catErr, storage.ErrSnapshotCatalogNotFound)
+		for _, box := range boxes {
+			if !box.MayUseMemorySnapshot(rsp.TemplateID) || !mayHaveLiveMemory(box) {
+				continue
+			}
+			// Only internal GC may retire this box's stamped pause package.
+			// Another box can still hold a live reference to the same ID.
+			if pauseGCOnMiss && stampedPauseSnapshotID(box) == rsp.TemplateID {
+				continue
+			}
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = fmt.Sprintf("snapshot %s still backs a live sandbox's memory", rsp.TemplateID)
+			return rsp, nil
+		}
 	}
 	if backend == cow.BackendCubestor {
 		if err := storage.WaitCubestorSnapshotPublish(ctx, rsp.TemplateID); err != nil {
@@ -1050,15 +977,12 @@ func (s *service) cleanupTemplate(ctx context.Context, req *cubebox.CleanupTempl
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
 	}
-	// The on-disk package (S3 pause-snapshots/snapshots home) and its catalog
-	// are the only record of which cubecow objects are still out there, so
-	// they outlive a failed object sweep and a retry can pick up where this
-	// one stopped. Objects already gone count as cleaned, so a Resume that
-	// consumed the pause package still drops the dir here.
+	// The on-disk package and its catalog are the only record of which cubecow
+	// objects are still out there, so they outlive a failed object sweep and a
+	// retry can pick up where this one stopped. Objects already gone count as
+	// cleaned, so a Resume that consumed the pause package still drops the dir
+	// here.
 	if cleanupIsCowBackend() {
-		if err := cleanupReleaseS3Metadata(ctx, backend, rsp.TemplateID); err != nil {
-			log.G(ctx).Warnf("CleanupTemplate %s: s3 metadata umount: %v", rsp.TemplateID, err)
-		}
 		if err := cleanupObjectsFor(ctx, backend, refs); err != nil {
 			log.G(ctx).Warnf("CleanupTemplate %s: cubecow object cleanup, keeping package for retry: %v",
 				rsp.TemplateID, err)
@@ -1104,49 +1028,23 @@ func resolveCleanupRefs(ctx context.Context, backend, templateID string, objects
 		if err != nil {
 			return nil, "", err
 		}
-		return finalizeCleanupRefs(backend, templateID, refs), ensureSnapshotCleanupPath(ctx, backend, templateID, callerSnapshotPath), nil
+		return refs, ensureSnapshotCleanupPath(ctx, backend, templateID, callerSnapshotPath), nil
 	}
 	entry, err := storage.GetLocalSnapshotFor(ctx, backend, templateID)
-	if err != nil || entry == nil {
-		if other := otherCowBackend(backend); other != backend {
-			if alt, altErr := storage.GetLocalSnapshotFor(ctx, other, templateID); altErr == nil && alt != nil {
-				entry, err, backend = alt, nil, other
-			}
-		}
-	}
 	if err == nil && entry != nil {
 		refs := cubecowRefsFromCatalogEntry(templateID, entry)
 		snapshotPath := strings.TrimSpace(entry.SnapshotPath)
 		if snapshotPath == "" {
 			snapshotPath = callerSnapshotPath
 		}
-		return finalizeCleanupRefs(backend, templateID, refs), ensureSnapshotCleanupPath(ctx, backend, templateID, snapshotPath), nil
+		return refs, ensureSnapshotCleanupPath(ctx, backend, templateID, snapshotPath), nil
 	}
 	if err != nil && !errors.Is(err, storage.ErrSnapshotCatalogNotFound) {
 		log.G(ctx).Warnf("CleanupTemplate %s: catalog lookup failed (%v); falling back to deterministic refs", templateID, err)
 	} else {
 		log.G(ctx).Warnf("CleanupTemplate %s: catalog miss; falling back to deterministic refs", templateID)
 	}
-	return finalizeCleanupRefs(backend, templateID, storage.DefaultTemplateObjectRefs(templateID)), ensureSnapshotCleanupPath(ctx, backend, templateID, callerSnapshotPath), nil
-}
-
-func finalizeCleanupRefs(backend, templateID string, refs []storage.CowObjectRef) []storage.CowObjectRef {
-	normalized, err := cow.NormalizeBackend(backend)
-	if err != nil || normalized != cow.BackendS3 {
-		return refs
-	}
-	return storage.AppendS3SealedPackageCleanupRefs(templateID, refs)
-}
-
-func otherCowBackend(backend string) string {
-	normalized, err := resolveRequestStorageBackend(backend)
-	if err == nil && normalized == cow.BackendCubestor {
-		return cow.BackendCubestor
-	}
-	if err == nil && normalized == cow.BackendS3 {
-		return cow.BackendXFS
-	}
-	return cow.BackendS3
+	return storage.DefaultTemplateObjectRefs(templateID), ensureSnapshotCleanupPath(ctx, backend, templateID, callerSnapshotPath), nil
 }
 
 func ensureSnapshotCleanupPath(ctx context.Context, backend, templateID, snapshotPath string) string {
@@ -1169,9 +1067,6 @@ func ensureSnapshotCleanupPath(ctx context.Context, backend, templateID, snapsho
 	}
 	root := snapshotRootForBackend(backend)
 	guessed := filepath.Join(root, "cubebox", templateID)
-	if b, berr := resolveRequestStorageBackend(backend); berr == nil && b == cow.BackendS3 {
-		guessed = storage.SnapshotHome(backend, storage.SnapshotKindNormal, templateID)
-	}
 	if _, err := pathutil.ValidatePathUnderBase(root, guessed); err != nil {
 		log.G(ctx).Warnf("CleanupTemplate %s: derived snapshot dir %q rejected: %v", templateID, guessed, err)
 		return snapshotPath
@@ -1193,13 +1088,6 @@ func cubecowRefsFromCatalogEntry(templateID string, entry *storage.SnapshotCatal
 	}
 	if name := strings.TrimSpace(entry.BuildRootfsVol); name != "" {
 		refs = append(refs, storage.CowObjectRef{Name: name, Kind: entry.BuildRootfsKind, Role: "build_rootfs"})
-	}
-	if name := strings.TrimSpace(entry.MetadataVol); name != "" && !storage.IsS3MetadataBaseName(name) {
-		kind := strings.TrimSpace(entry.MetadataKind)
-		if kind == "" {
-			kind = storage.CowKindSnapshot
-		}
-		refs = append(refs, storage.CowObjectRef{Name: name, Kind: kind, Role: "metadata"})
 	}
 	if len(refs) == 0 {
 		return storage.DefaultTemplateObjectRefs(templateID)

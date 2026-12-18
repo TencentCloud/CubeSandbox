@@ -20,9 +20,12 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/admission"
@@ -30,8 +33,59 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gorm.io/gorm"
 )
+
+func TestReconcileResumingPreservesDispatchDuringRollback(t *testing.T) {
+	for _, sameNode := range []bool{true, false} {
+		t.Run(fmt.Sprintf("same-node=%t", sameNode), func(t *testing.T) {
+			db, err := gorm.Open(sqlite.Open(":memory:"))
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+			require.NoError(t, db.AutoMigrate(&dbmodels.PauseSnapshotRecord{}))
+			pausesnap.Init(db)
+			t.Cleanup(func() { pausesnap.Init(nil) })
+			id := "rollback-reconcile"
+			require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+				SandboxID: id, SnapshotID: "snap", Status: pausesnap.StatusReady,
+				NodeID: "origin", NodeIP: "10.0.0.1", Backend: "jfs", RemoteStatus: "ready",
+			}).Error)
+			targetID, targetIP := "origin", "10.0.0.1"
+			if !sameNode {
+				targetID, targetIP = "target", "10.0.0.2"
+			}
+			marker, err := pausesnap.BeginResume(t.Context(), id, "snap", targetID, targetIP, "resume-request")
+			require.NoError(t, err)
+			rec, err := pausesnap.GetBySandbox(t.Context(), id)
+			require.NoError(t, err)
+			st, err := status.New(codes.Unavailable, "cleanup pending").WithDetails(&cubeleterrorcode.Ret{
+				RetCode: cubeleterrorcode.ErrorCode_ResumeRollbackPending, RetMsg: "cleanup pending",
+			})
+			require.NoError(t, err)
+			p := gomonkey.NewPatches()
+			t.Cleanup(p.Reset)
+			p.ApplyFunc(localcache.ResolveNodeIP, func(_, fallback string) string { return fallback })
+			p.ApplyFunc(cubelet.List, func(_ context.Context, addr string, req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+				require.Equal(t, cubelet.GetCubeletAddr(targetIP), addr)
+				require.Equal(t, id, req.GetId())
+				return nil, status.FromProto(st.Proto()).Err()
+			})
+			rsp := &types.Res{Ret: &types.Ret{}}
+			doneRsp, mayRedispatch := reconcileResuming(t.Context(), rsp, &types.UpdateRequest{SandboxID: id}, rec)
+			require.Same(t, rsp, doneRsp, "return the pending response before placement can run")
+			require.False(t, mayRedispatch)
+			require.Equal(t, int(cubeleterrorcode.ErrorCode_ResumeRollbackPending), rsp.Ret.RetCode)
+			stored, err := pausesnap.GetBySandbox(t.Context(), id)
+			require.NoError(t, err)
+			require.Equal(t, pausesnap.StatusResuming, stored.Status)
+			require.Equal(t, marker, stored.LastError, "retain the original target and attempt")
+		})
+	}
+}
 
 func TestPauseStaleRepairSkipsResumeClaim(t *testing.T) {
 	p := gomonkey.NewPatches()
@@ -44,6 +98,19 @@ func TestPauseStaleRepairSkipsResumeClaim(t *testing.T) {
 	clearStalePauseBindingIfRunning(t.Context(), "request", "s", "127.0.0.1")
 }
 
+func TestResumeRollbackPreventsCapacityRedispatch(t *testing.T) {
+	rsp := &cubebox.RunCubeSandboxResponse{
+		Ret:     &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Conflict},
+		ExtInfo: map[string][]byte{cubebox.ExtResumeCapacityRejected: []byte("true")},
+	}
+	require.True(t, resumeCapacityRejected(rsp))
+	rsp.ExtInfo[cubebox.ExtResumeRollbackPending] = []byte("true")
+	require.False(t, resumeCapacityRejected(rsp))
+	delete(rsp.ExtInfo, cubebox.ExtResumeRollbackPending)
+	rsp.Ret.RetCode = cubeleterrorcode.ErrorCode_ResumeRollbackPending
+	require.False(t, resumeCapacityRejected(rsp))
+}
+
 func TestNodeResumeDispatchSurvivesUnknownOutcome(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"))
 	require.NoError(t, err)
@@ -53,7 +120,7 @@ func TestNodeResumeDispatchSurvivesUnknownOutcome(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&dbmodels.PauseSnapshotRecord{}))
 	pausesnap.Init(db)
 	t.Cleanup(func() { pausesnap.Init(nil) })
-	for _, scenario := range []string{"not-dispatched", "rejected-by-cubelet", "lost-reply", "publish-failed"} {
+	for _, scenario := range []string{"not-dispatched", "rejected-by-cubelet", "lost-reply", "publish-failed", "pending-retry", "pending-original"} {
 		t.Run(scenario, func(t *testing.T) {
 			id := scenario
 			snap := "snap-" + id
@@ -80,6 +147,15 @@ func TestNodeResumeDispatchSurvivesUnknownOutcome(t *testing.T) {
 				if scenario == "rejected-by-cubelet" {
 					return &cubebox.RunCubeSandboxResponse{RequestID: req.RequestID, SandboxID: id, Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_InvalidParamFormat, RetMsg: "node full"}}, nil
 				}
+				if scenario == "pending-retry" {
+					return &cubebox.RunCubeSandboxResponse{RequestID: req.RequestID, Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_ResumeRollbackPending}}, nil
+				}
+				if scenario == "pending-original" {
+					return &cubebox.RunCubeSandboxResponse{
+						RequestID: req.RequestID, Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_CreateStorageFailed},
+						ExtInfo: map[string][]byte{cubebox.ExtResumeRollbackPending: []byte("true")},
+					}, nil
+				}
 				if scenario == "lost-reply" {
 					return nil, context.DeadlineExceeded
 				}
@@ -89,6 +165,12 @@ func TestNodeResumeDispatchSurvivesUnknownOutcome(t *testing.T) {
 			for i := 0; i < 2; i++ {
 				rsp := resumeFromPauseSnapshot(t.Context(), req, "127.0.0.1")
 				require.NotEqual(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
+				if i == 0 && scenario == "pending-original" {
+					require.Equal(t, int(cubeleterrorcode.ErrorCode_CreateStorageFailed), rsp.Ret.RetCode)
+				}
+				if i == 0 && scenario == "pending-retry" {
+					require.Equal(t, int(cubeleterrorcode.ErrorCode_ResumeRollbackPending), rsp.Ret.RetCode)
+				}
 				if i == 1 && (scenario == "lost-reply" || scenario == "publish-failed") {
 					require.Equal(t, int(errorcode.ErrorCode_MasterUnavailable), rsp.Ret.RetCode)
 					require.Equal(t, "resume dispatch pending reconciliation", rsp.Ret.RetMsg)
@@ -211,7 +293,7 @@ func TestResumePeerAdoptionFailureRevertsResuming(t *testing.T) {
 	t.Cleanup(func() { pausesnap.Init(nil) })
 
 	const id, snap = "sb-adopt-fail", "snap-adopt-fail"
-	require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{SandboxID: id, SnapshotID: snap, Status: pausesnap.StatusReady, NodeID: "node-a", NodeIP: "10.0.0.1", Backend: "s3", RemoteStatus: "ready"}).Error)
+	require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{SandboxID: id, SnapshotID: snap, Status: pausesnap.StatusReady, NodeID: "node-a", NodeIP: "10.0.0.1", Backend: "jfs", RemoteStatus: "ready"}).Error)
 
 	p := gomonkey.NewPatches()
 	defer p.Reset()
@@ -249,7 +331,7 @@ func TestResumeFromPauseReservesSharedPluginVolume(t *testing.T) {
 	})
 	patches.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool { return true })
 	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
-		return &pausesnap.Record{SnapshotID: "snap-shared", Status: "READY", NodeIP: "127.0.0.1", Backend: "s3", RemoteStatus: "ready"}, nil
+		return &pausesnap.Record{SnapshotID: "snap-shared", Status: "READY", NodeIP: "127.0.0.1", Backend: "jfs", RemoteStatus: "ready"}, nil
 	})
 	patches.ApplyFuncReturn(pausesnap.BeginResume, "reserved", nil)
 	patches.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
@@ -430,7 +512,7 @@ func TestPauseNeedsRemoteStatusWatch(t *testing.T) {
 	require.True(t, pauseNeedsRemoteStatusWatch("jfs"))
 	require.True(t, pauseNeedsRemoteStatusWatch("juicefs"))
 	require.True(t, pauseNeedsRemoteStatusWatch("cubestor"))
-	require.True(t, pauseNeedsRemoteStatusWatch("s3"))
+	require.False(t, pauseNeedsRemoteStatusWatch("s3"), "removed backend is no longer polled")
 	require.False(t, pauseNeedsRemoteStatusWatch("xfs"))
 	require.False(t, pauseNeedsRemoteStatusWatch(""))
 }
@@ -444,7 +526,6 @@ func TestPausePackageNodes(t *testing.T) {
 		{"same node after IP change", "node-1", "10.0.0.1", "node-1", "10.0.0.2", "xfs", "", "10.0.0.2"},
 		{"blank origin", "", " ", "", "10.0.0.1", "jfs", "", "10.0.0.1"},
 		{"cross node xfs", "node-2", " 10.0.0.2 ", "node-1", "10.0.0.1", "xfs", "10.0.0.2", "10.0.0.2"},
-		{"cross node s3", "node-2", "10.0.0.2", "node-1", "10.0.0.1", "s3", "10.0.0.2", "10.0.0.2"},
 		{"cross node jfs", "node-2", "10.0.0.2", "node-1", "10.0.0.1", "jfs", "10.0.0.2", "10.0.0.1"},
 		{"cross node juicefs", "node-2", "10.0.0.2", "node-1", "10.0.0.1", "juicefs", "10.0.0.2", "10.0.0.1"},
 		{"cross node cubestor", "node-2", "10.0.0.2", "node-1", "10.0.0.1", "cubestor", "10.0.0.2", "10.0.0.1"},
@@ -588,11 +669,66 @@ func TestValidatePauseResumeVolumesPresent(t *testing.T) {
 	require.NoError(t, validatePauseResumeVolumes([]string{"vol-ok", "  vol-ok2  "}))
 }
 
+func TestUpdateRejectsBlankDistributionScope(t *testing.T) {
+	t.Parallel()
+	rsp := Update(context.Background(), &types.UpdateRequest{
+		SandboxID:         "sbx-1",
+		InstanceType:      "cubebox",
+		Action:            "resume",
+		DistributionScope: []string{"node-a", "   "},
+	})
+	require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), rsp.Ret.RetCode)
+	require.Contains(t, rsp.Ret.RetMsg, "distribution_scope")
+}
+
+func TestPauseResumePlacementUsesFrozenMachineTypeAfterOriginRemoved(t *testing.T) {
+	restore := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restore)
+	localcache.SetNodeForTest(&node.Node{
+		InsID:      "node-b",
+		IP:         "10.0.0.2",
+		Healthy:    true,
+		NodeLabels: map[string]string{constants.LabelMachineType: "intel-k66"},
+		HostFacts: &nodemeta.HostFacts{
+			CPUIDHash:         "sha256:cpu",
+			HostKernelRelease: "6.6.2",
+		},
+	})
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(scheduler.Select, func(*selctx.SelectorCtx) (*node.Node, error) {
+		return &node.Node{InsID: "node-b", IP: "10.0.0.2", Healthy: true}, nil
+	})
+
+	rec := &pausesnap.Record{
+		SnapshotID:          "snap-1",
+		Backend:             constants.SnapshotBackendCubestor,
+		RemoteStatus:        constants.RemoteStatusReady,
+		NodeID:              "node-a",
+		NodeIP:              "10.0.0.1",
+		OriginHostFactsJSON: `{"cpuid_hash":"sha256:cpu","host_kernel_release":"6.6.1"}`,
+		OriginMachineType:   "intel-k66",
+	}
+	in := pauseResumePlacementInput(rec, "cubebox", nil, nil)
+	require.Equal(t, "intel-k66", in.SourceMachineType)
+	got, err := resumePlacement(context.Background(), in)
+	require.NoError(t, err)
+	require.True(t, got.CrossNode)
+	require.Equal(t, "node-b", got.NodeID)
+	require.Equal(t, "10.0.0.2", got.NodeIP)
+
+	// Without the frozen label the origin is gone and only the strict kernel
+	// match remains, so the newer-kernel peer must be rejected.
+	rec.OriginMachineType = ""
+	_, err = resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", nil, nil))
+	require.ErrorContains(t, err, "cpuid_hash/kernel match")
+}
+
 func TestPauseResumePlacementInputPinsHostMount(t *testing.T) {
 	t.Parallel()
 	rec := &pausesnap.Record{
 		SnapshotID:   "snap-1",
-		Backend:      "s3",
+		Backend:      "jfs",
 		RemoteStatus: "ready",
 		NodeID:       "node-a",
 		NodeIP:       "10.0.0.1",
@@ -601,18 +737,21 @@ func TestPauseResumePlacementInputPinsHostMount(t *testing.T) {
 		Annotations: map[string]string{
 			AnnotationHostDirMount: `[{"hostPath":"/data/shared/a","mountPath":"/mnt"}]`,
 		},
-	})
+	}, []string{"node-b"})
 	if !got.PinToOrigin {
 		t.Fatal("host-mount spec must pin resume to origin")
 	}
-	plain := pauseResumePlacementInput(rec, "cubebox", &types.CreateCubeSandboxReq{})
+	require.Equal(t, []string{"node-b"}, got.RequestedScope)
+	plain := pauseResumePlacementInput(rec, "cubebox", &types.CreateCubeSandboxReq{}, nil)
 	if plain.PinToOrigin {
 		t.Fatal("spec without host-mount must not pin")
 	}
-	missing := pauseResumePlacementInput(rec, "cubebox", nil)
+	require.Nil(t, plain.RequestedScope)
+	missing := pauseResumePlacementInput(rec, "cubebox", nil, []string{})
 	if missing.PinToOrigin {
 		t.Fatal("missing spec must not pin")
 	}
+	require.Nil(t, missing.RequestedScope)
 }
 
 func TestResumePlacementHomesWhenCannotCrossNode(t *testing.T) {
@@ -629,38 +768,111 @@ func TestResumePlacementHomesWhenCannotCrossNode(t *testing.T) {
 		NodeID:     "node-a",
 		NodeIP:     "10.0.0.1",
 	}
-	got, err := resumePlacement(context.Background(), rec, "cubebox", nil)
+	got, err := resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", nil, nil))
 	require.NoError(t, err)
 	require.Equal(t, "node-a", got.NodeID)
 	require.Equal(t, "10.0.0.1", got.NodeIP)
 	require.False(t, got.CrossNode)
 
-	rec.Backend = "s3"
+	// Explicit scope matching origin node ID or IP is permitted without Decide.
+	got, err = resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", nil, []string{"10.0.0.1"}))
+	require.NoError(t, err)
+	require.Equal(t, "node-a", got.NodeID)
+	require.False(t, got.CrossNode)
+
+	// Explicit scope matching live resolved IP/ID in localcache (e.g. after node
+	// IP change or missing identifier in pause record) is permitted.
+	const liveNodeID = "node-live-ip-test"
+	patches := gomonkey.ApplyFunc(localcache.ResolveNodeIdentity, func(id, ip string) (string, string) {
+		if id == liveNodeID || ip == "10.99.0.2" {
+			return liveNodeID, "10.99.0.2"
+		}
+		return id, ip
+	})
+	defer patches.Reset()
+	liveRec := &pausesnap.Record{
+		SnapshotID: "snap-live",
+		Backend:    "xfs",
+		NodeID:     liveNodeID,
+		NodeIP:     "10.99.0.1", // stale IP in pause record
+	}
+	got, err = resumePlacement(context.Background(), pauseResumePlacementInput(liveRec, "cubebox", nil, []string{"10.99.0.2"}))
+	require.NoError(t, err)
+	require.Equal(t, liveNodeID, got.NodeID)
+	require.False(t, got.CrossNode)
+
+	// Stale pre-change IP in the pause record must not falsely match once live IP changed.
+	_, err = resumePlacement(context.Background(), pauseResumePlacementInput(liveRec, "cubebox", nil, []string{"10.99.0.1"}))
+	require.Error(t, err)
+	require.ErrorIs(t, err, restoreplace.ErrScopeUnsatisfiable)
+
+	// Explicit scope matching live resolved NodeID when pause record only had NodeIP is permitted.
+	ipOnlyRec := &pausesnap.Record{
+		SnapshotID: "snap-ip-only",
+		Backend:    "xfs",
+		NodeIP:     "10.99.0.2",
+	}
+	got, err = resumePlacement(context.Background(), pauseResumePlacementInput(ipOnlyRec, "cubebox", nil, []string{liveNodeID}))
+	require.NoError(t, err)
+	require.False(t, got.CrossNode)
+
+	// Explicit scope excluding origin must fail with ErrScopeUnsatisfiable.
+	_, err = resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", nil, []string{"node-b"}))
+	require.Error(t, err)
+	require.ErrorIs(t, err, restoreplace.ErrScopeUnsatisfiable)
+	require.Contains(t, err.Error(), "pinned to origin node")
+
+	// Blank-only scope passed directly without Update validation must fail closed, not fail open.
+	_, err = resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", nil, []string{"   "}))
+	require.Error(t, err)
+	require.ErrorIs(t, err, restoreplace.ErrScopeUnsatisfiable)
+
+	rec.Backend = "jfs"
 	rec.RemoteStatus = "inprogress"
-	got, err = resumePlacement(context.Background(), rec, "cubebox", nil)
+	got, err = resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", nil, nil))
 	require.NoError(t, err)
 	require.Equal(t, "10.0.0.1", got.NodeIP)
 	require.False(t, got.CrossNode)
+
+	_, err = resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", nil, []string{"10.0.0.2"}))
+	require.Error(t, err)
+	require.ErrorIs(t, err, restoreplace.ErrScopeUnsatisfiable)
+	require.Contains(t, err.Error(), "remote_status=inprogress")
+
+	// Host-mount pinned sandbox must also reject scopes excluding origin.
+	rec.RemoteStatus = "ready"
+	hostMountReq := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			AnnotationHostDirMount: `[{"hostPath":"/data/shared/a","mountPath":"/mnt"}]`,
+		},
+	}
+	_, err = resumePlacement(context.Background(), pauseResumePlacementInput(rec, "cubebox", hostMountReq, []string{"node-b"}))
+	require.Error(t, err)
+	require.ErrorIs(t, err, restoreplace.ErrScopeUnsatisfiable)
+	require.Contains(t, err.Error(), "host-mount")
 }
 
 func TestResumePlacementCallsDecideWhenS3Ready(t *testing.T) {
 	orig := decidePauseResumePlacementFn
 	t.Cleanup(func() { decidePauseResumePlacementFn = orig })
 	called := false
+	var gotScope []string
 	decidePauseResumePlacementFn = func(ctx context.Context, in restoreplace.Input) (*restoreplace.Placement, error) {
 		called = true
+		gotScope = append([]string(nil), in.RequestedScope...)
 		return &restoreplace.Placement{NodeID: "node-b", NodeIP: "10.0.0.2", CrossNode: true}, nil
 	}
 
-	got, err := resumePlacement(context.Background(), &pausesnap.Record{
+	got, err := resumePlacement(context.Background(), pauseResumePlacementInput(&pausesnap.Record{
 		SnapshotID:   "snap-1",
-		Backend:      "s3",
+		Backend:      "jfs",
 		RemoteStatus: "ready",
 		NodeID:       "node-a",
 		NodeIP:       "10.0.0.1",
-	}, "cubebox", nil)
+	}, "cubebox", nil, []string{"node-b", "10.0.0.2"}))
 	require.NoError(t, err)
 	require.True(t, called)
+	require.Equal(t, []string{"node-b", "10.0.0.2"}, gotScope)
 	require.Equal(t, "node-b", got.NodeID)
 	require.True(t, got.CrossNode)
 }

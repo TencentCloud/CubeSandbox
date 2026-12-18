@@ -108,15 +108,37 @@ drain_startup_gate_dependents() {
 
   dependents="$(startup_gate_list_dependents)" \
     || fail "failed to list Cube dependent pods on ${NODE_NAME}"
-  while IFS="$(printf '\t')" read -r pod_name component || [ -n "${pod_name:-}" ]; do
-    [ -n "${pod_name:-}" ] || continue
-    [ "$component" = "cube-node-pvm" ] && continue
-    log "deleting startup-gate dependent pod/${pod_name} (component=${component:-unknown})"
-    kubectl -n "$NAMESPACE" delete pod "$pod_name" --wait=false --ignore-not-found >/dev/null \
-      || fail "failed to delete dependent pod/${pod_name}"
-  done <<EOF
+  startup_gate_delete_components() {
+    want="$1"
+    while IFS="$(printf '\t')" read -r pod_name component || [ -n "${pod_name:-}" ]; do
+      [ -n "${pod_name:-}" ] || continue
+      [ "$component" = "cube-node-pvm" ] && continue
+      case " $want " in
+        *" $component "*) ;;
+        *) continue ;;
+      esac
+      log "deleting startup-gate dependent pod/${pod_name} (component=${component:-unknown})"
+      kubectl -n "$NAMESPACE" delete pod "$pod_name" --wait=false --ignore-not-found >/dev/null \
+        || fail "failed to delete dependent pod/${pod_name}"
+    done <<EOF
 ${dependents}
 EOF
+  }
+  startup_gate_delete_components "cube-juicefs cube-cubestor"
+  startup_gate_delete_others() {
+    while IFS="$(printf '\t')" read -r pod_name component || [ -n "${pod_name:-}" ]; do
+      [ -n "${pod_name:-}" ] || continue
+      case "$component" in
+        cube-node-pvm|cube-juicefs|cube-cubestor) continue ;;
+      esac
+      log "deleting startup-gate dependent pod/${pod_name} (component=${component:-unknown})"
+      kubectl -n "$NAMESPACE" delete pod "$pod_name" --wait=false --ignore-not-found >/dev/null \
+        || fail "failed to delete dependent pod/${pod_name}"
+    done <<EOF
+${dependents}
+EOF
+  }
+  startup_gate_delete_others
 
   deadline=$(( $(date +%s) + STARTUP_GATE_DRAIN_TIMEOUT_SECONDS ))
   while true; do

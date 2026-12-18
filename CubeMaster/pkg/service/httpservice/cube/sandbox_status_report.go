@@ -5,6 +5,7 @@
 package cube
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -13,9 +14,12 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 )
 
 const sandboxStatusMaxItems = 1000
+
+var refreshRestartedProxyRouteFn = sandbox.RefreshRestartedProxyRoute
 
 // RegisterInternalSandboxStatusRoutes mounts the internal Cubelet status report
 // and idle-control routes outside HMAC; all rely on the internal network like
@@ -34,19 +38,21 @@ type sandboxStatusReport struct {
 }
 
 type sandboxStatusItem struct {
-	SandboxID               string     `json:"sandbox_id"`
-	HostID                  string     `json:"host_id"`
-	Phase                   string     `json:"phase"`
-	RestartPolicy           string     `json:"restart_policy"`
-	RestartState            string     `json:"restart_state"`
-	RestartCount            int32      `json:"restart_count"`
-	LastExitCode            *int32     `json:"last_exit_code"`
-	LastExitReason          string     `json:"last_exit_reason"`
-	LastRestartAt           *time.Time `json:"last_restart_at"`
-	LastSuccessfulRestartAt *time.Time `json:"last_successful_restart_at"`
-	LastFailedRestartAt     *time.Time `json:"last_failed_restart_at"`
-	NextRestartAt           *time.Time `json:"next_restart_at"`
-	StatusSeq               int64      `json:"status_seq"`
+	SandboxID               string            `json:"sandbox_id"`
+	HostID                  string            `json:"host_id"`
+	Phase                   string            `json:"phase"`
+	RestartPolicy           string            `json:"restart_policy"`
+	RestartState            string            `json:"restart_state"`
+	RestartCount            int32             `json:"restart_count"`
+	LastExitCode            *int32            `json:"last_exit_code"`
+	LastExitReason          string            `json:"last_exit_reason"`
+	LastRestartAt           *time.Time        `json:"last_restart_at"`
+	LastSuccessfulRestartAt *time.Time        `json:"last_successful_restart_at"`
+	LastFailedRestartAt     *time.Time        `json:"last_failed_restart_at"`
+	NextRestartAt           *time.Time        `json:"next_restart_at"`
+	StatusSeq               int64             `json:"status_seq"`
+	SandboxIP               string            `json:"sandbox_ip"`
+	ContainerToHostPorts    map[string]string `json:"container_to_host_ports"`
 }
 
 func handleSandboxStatusBatch(c *gin.Context) {
@@ -91,10 +97,35 @@ func handleSandboxStatusBatch(c *gin.Context) {
 			StatusSeq:               item.StatusSeq,
 			ReportedAt:              time.Now(),
 		}
-		if _, err := sandboxstatus.Upsert(ctx, rec); err != nil {
+		applied, err := sandboxstatus.Upsert(ctx, rec)
+		if err != nil {
 			failed++
 			log.G(ctx).Warnf("sandbox status upsert %s: %v", item.SandboxID, err)
 			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(item.RestartState), "Running") && strings.TrimSpace(item.SandboxIP) != "" {
+			shouldRefresh := applied
+			if !shouldRefresh {
+				cur, getErr := sandboxstatus.Get(ctx, item.SandboxID)
+				if getErr != nil {
+					if !errors.Is(getErr, sandboxstatus.ErrNotFound) {
+						failed++
+						log.G(ctx).Warnf("sandbox status get %s for route refresh: %v", item.SandboxID, getErr)
+						continue
+					}
+				} else if cur != nil && cur.StatusSeq == item.StatusSeq &&
+					((strings.TrimSpace(cur.HostID) != "" && strings.TrimSpace(cur.HostID) == item.HostID) ||
+						(strings.TrimSpace(cur.HostID) == "" && item.HostID != "")) {
+					shouldRefresh = true
+				}
+			}
+			if shouldRefresh {
+				if err := refreshRestartedProxyRouteFn(ctx, item.SandboxID, item.HostID, item.SandboxIP, item.ContainerToHostPorts); err != nil {
+					failed++
+					log.G(ctx).Warnf("sandbox status route refresh %s: %v", item.SandboxID, err)
+					continue
+				}
+			}
 		}
 		accepted++
 	}

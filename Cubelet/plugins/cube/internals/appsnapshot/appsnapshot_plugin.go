@@ -17,7 +17,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
@@ -88,12 +87,6 @@ func (l *appsnapshotCompleter) Create(ctx context.Context, opts *workflow.Create
 	// have, so whatever holds that metadata on this node can stand in for a
 	// template that was never built here.
 	fallbackID := strings.TrimSpace(ann[constants.MasterAnnotationRuntimeSnapshotID])
-	if imp := storage.CrossNodeSandboxImport(ann); imp != nil {
-		// Cross-node there is no package here to stand in: the description
-		// arrived on the sandbox's own metadata disk, mounted under its home
-		// by the Create entry. Recovery reads whichever id owns that home.
-		fallbackID = imp.SandboxID
-	}
 	lrt, err := l.runtemplateManager.EnsureCubeRunTemplate(ctx, templateID, ann[constants.MasterAnnotationStorageBackend])
 	if err != nil && fallbackID != "" && fallbackID != templateID {
 		fallback, fallbackErr := l.runtemplateManager.EnsureCubeRunTemplate(ctx, fallbackID, ann[constants.MasterAnnotationStorageBackend])

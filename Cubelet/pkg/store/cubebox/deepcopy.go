@@ -16,12 +16,17 @@ import (
 )
 
 func (cb *CubeBox) DeepCopy() *CubeBox {
+	return cb.deepCopy(true)
+}
+
+func (cb *CubeBox) deepCopy(includeOriginalRequest bool) *CubeBox {
 	if cb == nil {
 		return nil
 	}
+	cb.hotplugLock.RLock()
+	defer cb.hotplugLock.RUnlock()
 
 	copied := &CubeBox{
-		Metadata:                               cb.Metadata.DeepCopy(),
 		Namespace:                              cb.Namespace,
 		AppID:                                  cb.AppID,
 		IP:                                     cb.IP,
@@ -38,6 +43,7 @@ func (cb *CubeBox) DeepCopy() *CubeBox {
 		// the database.
 		RootfsWritableLayer: cb.RootfsWritableLayer,
 	}
+	cb.Metadata.copyInto(&copied.Metadata, includeOriginalRequest)
 
 	if cb.PortMappings != nil {
 		copied.PortMappings = make([]*cubebox.PortMapping, len(cb.PortMappings))
@@ -143,13 +149,16 @@ func (cb *CubeBox) DeepCopy() *CubeBox {
 	return copied
 }
 
-func (m Metadata) DeepCopy() Metadata {
+func (m *Metadata) DeepCopy() Metadata {
 	var copied Metadata
 	m.copyInto(&copied, true)
 	return copied
 }
 
 func (m *Metadata) copyInto(copied *Metadata, includeOriginalRequest bool) {
+	m.MetaLock.Lock()
+	defer m.MetaLock.Unlock()
+
 	copied.ID = m.ID
 	copied.Name = m.Name
 	copied.SandboxID = m.SandboxID
@@ -229,7 +238,6 @@ func (c *Container) DeepCopy() *Container {
 	}
 
 	copied := &Container{
-		Metadata:        c.Metadata.DeepCopy(),
 		IP:              c.IP,
 		IsDebugStdout:   c.IsDebugStdout,
 		IsPod:           c.IsPod,
@@ -238,6 +246,7 @@ func (c *Container) DeepCopy() *Container {
 		Snapshotter:     c.Snapshotter,
 		SnapshotKey:     c.SnapshotKey,
 	}
+	c.Metadata.copyInto(&copied.Metadata, true)
 
 	if c.Status != nil {
 		copied.Status = c.Status.DeepCopy()

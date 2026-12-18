@@ -15,7 +15,7 @@ Both services share the same MySQL database. Schema migrations are managed
 by the shared [`CubeDB`](../pkgs/cubedb) Go module, which wraps goose with
 content-fingerprint tamper detection and cluster-wide locking.
 
-CubeOps exposes two API groups:
+CubeOps exposes the following API groups:
 
 1. **Admin/Ops API** (`/api/v1/auth`, `/api/v1/cluster`, `/api/v1/agenthub`,
    `/api/v1/store`, `/api/v1/config`, `/api/v1/warehouse`) — used by the WebUI for cluster
@@ -28,6 +28,9 @@ CubeOps exposes two API groups:
    isolation model as CubeMaster `/internal/meta`. Compute nodes download
    pinned component versions here. Do not publish this prefix on the public
    WebUI nginx.
+4. **Internal node and cluster API** (`/internal/v1/*`) — used by Cubelet,
+   OpsAgent, CubeMaster and `cubeopscli`. Keep these unauthenticated routes
+   off public ingress.
 
 > **Multi-replica**: CubeOps node state lives in shared MySQL/Redis, so it can be scaled beyond one replica for availability.
 
@@ -119,6 +122,7 @@ defaults.
 | `CUBE_OPS_LOG_DIR` | `/data/log/CubeOps` | Log file directory. Logs are written to `cubeops-req.log` (business) and `cubeops-stat.log` (trace), rotated by size. |
 | `CUBE_OPS_LOG_FILE_NUM` | `10` | Number of rotated log files to retain. |
 | `CUBE_OPS_LOG_FILE_SIZE` | `100` | Max size in MB per log file before rotation. |
+| `CUBE_OPS_LOG_CONSOLE` | `false` | Write business and trace logs to stdout instead of rolling files. |
 | `JWT_SECRET` | *(optional)* | JWT signing secret. If unset, a secret is auto-generated on first startup and persisted to the `t_system_setting` table in the database. |
 | `JWT_ACCESS_TTL` | `15m` | Access token TTL |
 | `JWT_REFRESH_TTL` | `168h` | Refresh token TTL (7 days) |
@@ -134,13 +138,24 @@ defaults.
 | `CUBE_OPS_S3_ENDPOINT` | empty | Empty (with empty AK/SK) disables warehouse routes (`501 warehouse_disabled`) |
 | `CUBE_OPS_S3_NODE_ENDPOINT` | same as endpoint | Host signed into presigned GET URLs |
 | `CUBE_OPS_S3_ACCESS_KEY_ID` / `SECRET_ACCESS_KEY` | empty | Object-store credentials (never given to nodes) |
-| `CUBE_OPS_S3_BUCKET` | `cube-ops` | CubeOps dedicated bucket, separate from `cube-volumes` / `cube-s3lvol` |
+| `CUBE_OPS_S3_BUCKET` | `cube-ops` | CubeOps dedicated bucket, separate from `cube-volumes` |
 | `CUBE_OPS_S3_ADDRESSING_STYLE` | empty | Optional S3 addressing mode: `auto`, `path`, or `virtual`. A nonempty style overrides the legacy `s3.path_style` / `CUBE_OPS_S3_PATH_STYLE` boolean; leaving the style unset preserves that boolean's behavior (default: path style). `virtual` requires a DNS endpoint; IP literals are rejected. See [S3 bucket addressing](../pkgs/blobstore/README.md#s3-bucket-addressing). |
 | `CUBE_OPS_WAREHOUSE_PRESIGN_TTL` | `5m` | Presigned GET TTL (clamped 1m–15m) |
 | `CUBE_OPS_WAREHOUSE_GITHUB_REPOS` | `TencentCloud/CubeSandbox` | Comma-separated GitHub owner/repo allow-list (`warehouse.github_repos`) |
 | `CUBE_OPS_WAREHOUSE_CNB_REPOS` | `CubeSandbox/CubeSandbox` | Comma-separated CNB owner/repo allow-list (`warehouse.cnb_repos`) |
 | `CUBE_OPS_WAREHOUSE_GITHUB_TOKEN` | *(optional)* | Token for private GitHub release downloads (`warehouse.github_token`) |
 | `CUBE_OPS_WAREHOUSE_CNB_TOKEN` | *(optional)* | Token for private CNB release downloads (`warehouse.cnb_token`) |
+| `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED` | `false` | Initial `deny_enabled` value for global deny enforcement. |
+| `CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` | empty | Empty uses the 14 built-in IPv4 deny CIDRs. Literal `[]` clears them; a CSV replaces them. |
+| `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` | empty | CSV of IPv4 CIDRs and targets, e.g. `10.20.0.0/24,10.96.0.10:53:udp,10.96.0.10:53:tcp`. |
+| `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS` | `false` | Append UDP/TCP port 53 for IPv4 nameservers in CubeOps' `/etc/resolv.conf` once. Verify these match the nodes' DNS; add entries manually if discovery fails. |
+
+CubeOps seeds global egress only when the database has no policy. Basic
+configuration checks, including boolean parsing, still run on restart. For later
+changes, use `cubeopscli cluster global-egress get` and `set`. Each supplied
+list replaces the entire list (up to 512 entries), including any DNS entries.
+Omitted lists are preserved, e.g. `cubeopscli cluster global-egress set --deny-enabled=true`.
+See [Platform global egress policy](../docs/guide/network-policy.md#platform-global-egress-policy).
 
 Warehouse blobs use the CubeOps S3 bucket (`cube-ops`):
 
@@ -240,7 +255,11 @@ RBAC is reserved for future use — currently any valid JWT grants full access.
 ### Cluster
 - `GET /api/v1/cluster/overview` — Cluster capacity overview
 - `GET /api/v1/cluster/versions` — Component version matrix
-- `GET /api/v1/nodes` — Node list
+- `GET /api/v1/cluster/network/global-egress-policy` — Current global egress `spec`, `revision` and update metadata
+- `PUT /api/v1/cluster/network/global-egress-policy` — Replace the policy with top-level `revision`, `deny_enabled`, `deny_out` and `allow_out` (`409` on a stale revision)
+- `GET /internal/v1/cluster/network/global-egress-policy` — Internal policy read for OpsAgent and `cubeopscli`
+- `PUT /internal/v1/cluster/network/global-egress-policy` — Internal policy replacement for `cubeopscli`, same revision check
+- `GET /api/v1/nodes` — Node list, including reported `globalEgress` status
 - `GET /api/v1/nodes/{nodeID}` — Node detail
 
 ### Warehouse

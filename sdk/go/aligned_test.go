@@ -973,3 +973,118 @@ func TestCommandsRunSendsUserAuthHeader(t *testing.T) {
 		t.Fatal("empty user should default to root")
 	}
 }
+
+func TestSnapshotAndPauseRemoteStatus(t *testing.T) {
+	var snapPolls, pausePolls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/"+testSandboxID+"/snapshots":
+			fmt.Fprint(w, `{"snapshotID":"snap-r1","backend":"cubestor","remoteStatus":"pending"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/snapshots":
+			snapPolls++
+			status := "uploading"
+			if snapPolls >= 2 {
+				status = "ready"
+			}
+			fmt.Fprintf(w, `[{"snapshotID":"snap-r1","backend":"cubestor","remoteStatus":%q}]`, status)
+		case r.Method == http.MethodGet && r.URL.Path == "/sandboxes/"+testSandboxID:
+			pausePolls++
+			switch pausePolls {
+			case 1:
+				fmt.Fprint(w, `{"sandboxID":"sb-1","templateID":"tpl-1","state":"pausing"}`)
+			case 2:
+				fmt.Fprint(w, `{"sandboxID":"sb-1","templateID":"tpl-1","state":"paused","backend":"cubestor","pauseSnapshotID":"snap-p1","pauseRemoteStatus":"uploading"}`)
+			default:
+				fmt.Fprint(w, `{"sandboxID":"sb-1","templateID":"tpl-1","state":"paused","backend":"cubestor","pauseSnapshotID":"snap-p1","pauseRemoteStatus":"ready"}`)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL})
+	sb := &Sandbox{client: client, SandboxID: testSandboxID}
+
+	created, err := sb.CreateSnapshot(context.Background(), "")
+	if err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+	if created.Backend != "cubestor" || created.RemoteStatus != "pending" || created.IsRemoteReady() {
+		t.Fatalf("unexpected created=%#v", created)
+	}
+
+	snap, err := client.WaitSnapshotRemoteReady(context.Background(), created.SnapshotID, 5*time.Second, 5*time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitSnapshotRemoteReady: %v", err)
+	}
+	if !snap.IsRemoteReady() || snap.Backend != "cubestor" || snapPolls != 2 {
+		t.Fatalf("unexpected snap=%#v polls=%d", snap, snapPolls)
+	}
+
+	info, err := sb.WaitPauseRemoteReady(context.Background(), 5*time.Second, 5*time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitPauseRemoteReady: %v", err)
+	}
+	if pausePolls != 3 || !info.IsPauseRemoteReady() || info.PauseSnapshotID != "snap-p1" || info.Backend != "cubestor" {
+		t.Fatalf("unexpected info=%#v pausePolls=%d", info, pausePolls)
+	}
+}
+
+func TestRemoteStatusErrorsOnEmptyOrFailed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/snapshots":
+			if r.URL.Query().Get("name") == "snap-local" {
+				fmt.Fprint(w, `[{"snapshotID":"snap-local","backend":"xfs"}]`)
+			} else {
+				fmt.Fprint(w, `[{"snapshotID":"snap-fail","backend":"cubestor","remoteStatus":"failed"}]`)
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/sandboxes/"+testSandboxID:
+			fmt.Fprint(w, `{"sandboxID":"sb-1","templateID":"tpl-1","state":"paused","backend":"xfs"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL})
+	sb := &Sandbox{client: client, SandboxID: testSandboxID}
+
+	if _, err := client.WaitSnapshotRemoteReady(context.Background(), "snap-local", time.Second, 5*time.Millisecond); err == nil {
+		t.Fatal("expected error when snapshot has no remoteStatus")
+	}
+	if _, err := client.WaitSnapshotRemoteReady(context.Background(), "snap-fail", time.Second, 5*time.Millisecond); err == nil {
+		t.Fatal("expected error when snapshot remoteStatus is failed")
+	}
+	if _, err := sb.WaitPauseRemoteReady(context.Background(), time.Second, 5*time.Millisecond); err == nil {
+		t.Fatal("expected error when paused sandbox has no pauseRemoteStatus")
+	}
+
+	// Blank snapshot ID returns (nil, nil) without calling the server.
+	var called bool
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer emptySrv.Close()
+	emptyClient := NewClient(Config{APIURL: emptySrv.URL})
+	got, err := emptyClient.GetSnapshot(context.Background(), "   ")
+	if err != nil || got != nil || called {
+		t.Fatalf("blank GetSnapshot got=%v err=%v called=%v", got, err, called)
+	}
+
+	// Timeout while stuck in pausing reports last status "pausing".
+	pausingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"sandboxID":"sb-1","templateID":"tpl-1","state":"pausing"}`)
+	}))
+	defer pausingSrv.Close()
+	pausingSb := &Sandbox{client: NewClient(Config{APIURL: pausingSrv.URL}), SandboxID: testSandboxID}
+	_, err = pausingSb.WaitPauseRemoteReady(context.Background(), 20*time.Millisecond, 5*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), `last status: "pausing"`) {
+		t.Fatalf("expected pausing timeout error, got %v", err)
+	}
+}

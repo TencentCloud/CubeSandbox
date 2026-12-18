@@ -1,4 +1,4 @@
-IMAGE_TAG              ?= v0.8.0
+IMAGE_TAG              ?= v0.9.0
 IMAGE_LOCAL            := cube-egress
 CUBE_VERSION           ?= $(IMAGE_TAG)
 CUBE_COMMIT            ?= $(shell git rev-parse HEAD | cut -c1-8)
@@ -32,7 +32,8 @@ test-lua:
 	$(Q)LUA_BIN=$$(command -v luajit || command -v lua); \
 		test -n "$$LUA_BIN" || { echo "error: lua or luajit not installed"; exit 1; }; \
 		$$LUA_BIN tests/port_scheme_test.lua && \
-		$$LUA_BIN tests/port_scheme_extra_test.lua
+		$$LUA_BIN tests/port_scheme_extra_test.lua && \
+		$$LUA_BIN tests/metrics_test.lua
 
 .PHONY: test-websocket
 test-websocket: build

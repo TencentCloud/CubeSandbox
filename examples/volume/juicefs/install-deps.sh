@@ -10,7 +10,7 @@
 #   --all          everything above (every CubeMaster and Cubelet node)
 #   --check-only   verify, install nothing
 #
-#   JUICEFS_VERSION=1.4.1   which release to install (default: the pinned one below)
+#   JUICEFS_VERSION=1.4.2   which release to install (default: the pinned one below)
 #
 # Usage:
 #   sudo ./install-deps.sh --all
@@ -62,7 +62,7 @@ pkg_install() {
 # The release this plugin is written and tested against. Pinned rather than
 # "latest" so a node installed months from now gets the same binary; set
 # JUICEFS_VERSION to move deliberately.
-JUICEFS_DEFAULT_VERSION="1.4.1"
+JUICEFS_DEFAULT_VERSION="1.4.2"
 
 install_juicefs() {
     local arch
@@ -125,8 +125,8 @@ if [[ "$WANT_JUICEFS" -eq 1 ]]; then
     want="${JUICEFS_VERSION:-$JUICEFS_DEFAULT_VERSION}"
     if ! check juicefs; then
         if [[ "$CHECK_ONLY" -eq 1 ]]; then missing=1; else install_juicefs; fi
-    # Version token with a boundary, so a request for 1.4.1 is not satisfied by
-    # 1.4.10, while the build suffix (1.4.1+2026-...) still matches.
+    # Version token with a boundary, so a request for 1.4.2 is not satisfied by
+    # 1.4.20, while the build suffix (1.4.2+2026-...) still matches.
     elif ! juicefs version | grep -qE "(^|[^0-9.])${want//./\.}([^0-9]|$)"; then
         # An existing binary of another version is replaced, so asking for a
         # version means something on a node that already has one.

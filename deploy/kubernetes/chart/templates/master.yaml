@@ -67,6 +67,10 @@ spec:
               value: /data/CubeMaster/storage
             - name: CUBE_NODE_IPS
               value: {{ join "," .Values.controlPlane.master.nodeIPs | quote }}
+            {{- if (((.Values.migration).s3lvolRemovalAck) | default false) }}
+            - name: CUBE_CONFIRM_S3LVOL_REMOVAL
+              value: "1"
+            {{- end }}
             # CubeMaster sends this token when it asks CubeProxy to drop a
             # sandbox's cached route after resume. It must come from the same
             # release Secret CubeProxy reads: conf.yaml is rendered separately,
@@ -99,7 +103,7 @@ spec:
             # Deployment-wide env (CUBE_S3_* among them). CubeMaster re-signs
             # S3 artifact download URLs at the point of use
             # (templatecenter.artifactDownloadURL), so it needs the same S3
-            # credentials TC / cubelet / s3lvol read; without them it can only
+            # credentials TC / cubelet read; without them it can only
             # hand out the stored presigned URL, which dies 7 days after the
             # build.
             # cube.artifactS3Env injects the s3Backed CUBE_S3_* set from
@@ -130,6 +134,9 @@ spec:
             # the two build lines are not meant to share a database.
             - name: CUBEMASTER_MIGRATION_SKIP_FINGERPRINT_CHECK
               value: "true"
+            {{- end }}
+            {{- with (include "cube.observability.tracesEnv" (dict "root" . "env" (concat $serviceEnv $globalEnv) "collector" "component")) }}
+            {{- . | nindent 12 }}
             {{- end }}
             {{- with $serviceEnv }}
             {{- toYaml . | nindent 12 }}

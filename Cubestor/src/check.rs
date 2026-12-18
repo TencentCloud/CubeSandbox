@@ -28,9 +28,12 @@ use crate::backend::overlay::format::{
     alloc_clear, alloc_page_count, alloc_page_for_block, alloc_set, alloc_test, bitmap_bytes,
     chunk_alloc_bitmap_begin, chunk_data_begin, chunk_delta_bitmap_begin, chunk_meta_begin,
     cubestor_block, cubestor_is_block, cubestor_is_cached, header_load, header_span_supported,
-    load_u32, local_header_update, local_header_written, new_volume_uuid, patch_u32,
-    set_global_flag, set_name, unix_time, volume_image_len, CubestorInfo, CUBESTOR_ABSENT,
-    CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_LOCAL_OFF_HEADER_SIZE, CUBESTOR_L_F_DELTA,
+    load_cache_preferences, load_u32, load_u64, local_header_update, local_header_written,
+    new_volume_uuid, patch_u32, set_global_flag, set_name, unix_time, validate_local_header_layout,
+    volume_image_len, CubestorInfo, CUBESTOR_ABSENT, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE,
+    CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES, CUBESTOR_LOCAL_OFF_HEADER_SIZE,
+    CUBESTOR_LOCAL_OFF_INCOMPAT, CUBESTOR_LOCAL_OFF_VERSION, CUBESTOR_L_F_DELTA,
+    CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_MIN_VERSION,
     CUBESTOR_OFF_CHUNK_BLOCKS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO,
 };
 use crate::core::{Error, Result};
@@ -43,8 +46,10 @@ const SHOW_ISSUES: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// Self-contained image. It has a local header and no shared peer.
+    /// Self-contained image explicitly identified as the local backend.
     File,
+    /// Single file with a local header, possibly an overlay without its peer.
+    Standalone,
     /// Overlay local file. Shared allocation and cache flags are checked too.
     Local,
     /// Shared baseline. Its local-header page stays empty.
@@ -199,8 +204,22 @@ fn check_once(target: Target<'_>, fix: bool) -> Result<CheckResult> {
 
 fn check_overlay(local: &Path, shared: &Path, fix: bool) -> Result<CheckResult> {
     let mut result = CheckResult::default();
-    let local_meta = fs::metadata(local).map_err(|err| Error::from_io("stat local", err))?;
-    let shared_meta = fs::metadata(shared).map_err(|err| Error::from_io("stat shared", err))?;
+    let local_meta = fs::metadata(local).map_err(|err| {
+        let e = Error::from_io("stat local", err);
+        if e.errno == libc::ENOENT && local.parent().is_some_and(Path::is_dir) {
+            e.with_code(crate::ErrorCode::VolumeNotFound)
+        } else {
+            e
+        }
+    })?;
+    let shared_meta = fs::metadata(shared).map_err(|err| {
+        let e = Error::from_io("stat shared", err);
+        if e.errno == libc::ENOENT && shared.parent().is_some_and(Path::is_dir) {
+            e.with_code(crate::ErrorCode::VolumeNotFound)
+        } else {
+            e
+        }
+    })?;
     if local_meta.dev() == shared_meta.dev() && local_meta.ino() == shared_meta.ino() {
         result.issues.push(Issue {
             path: local.display().to_string(),
@@ -315,11 +334,21 @@ fn check_image(
     } else {
         libc::O_RDONLY | libc::O_CLOEXEC
     };
-    let fd = open_path(path, flags, 0).map_err(|err| Error::from_io("open image", err))?;
+    let fd = open_path(path, flags, 0).map_err(|err| {
+        let e = Error::from_io("open image", err);
+        if e.errno == libc::ENOENT && path.parent().is_some_and(Path::is_dir) {
+            e.with_code(crate::ErrorCode::VolumeNotFound)
+        } else {
+            e
+        }
+    })?;
     if fix {
         match lock_file_try(fd.as_raw_fd()) {
             Ok(true) => {}
-            Ok(false) => return Err(Error::ebusy(format!("{label} is in use"))),
+            Ok(false) => {
+                return Err(Error::ebusy(format!("{label} is in use"))
+                    .with_code(crate::ErrorCode::VolumeBusy));
+            }
             Err(err) => return Err(Error::from_io("flock image", err)),
         }
     }
@@ -496,7 +525,8 @@ impl ImageFix {
         }
         if self.zero_local_header {
             let mut page = [0u8; CUBESTOR_HEADER_SIZE];
-            let _ = pread_full(fd, &mut page, self.info.local_header_begin);
+            pread_full(fd, &mut page, self.info.local_header_begin)
+                .map_err(|err| Error::from_io("read local header", err))?;
             let declared = load_u32(&page[CUBESTOR_LOCAL_OFF_HEADER_SIZE..]);
             let mut span = CUBESTOR_HEADER_SIZE as u64;
             if header_span_supported(declared) {
@@ -679,15 +709,53 @@ fn issue(path: &str, detail: String, fatal: bool, repair: bool) -> Issue {
     }
 }
 
+/// Returns `true` when any chunk's map holds a mapped block (or cannot be read),
+/// meaning an overlay local image cannot safely have a missing or framing-corrupt
+/// local header blindly rebuilt without risking silently dropping
+/// `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`.
+fn local_map_has_mapped_blocks(image: &ImageFix) -> bool {
+    for chunk in 0..chunk_count(&image.info) {
+        let Ok(chunk_u32) = u32::try_from(chunk) else {
+            return true;
+        };
+        let meta = chunk_meta_begin(
+            image.info.chunk_meta_offset,
+            image.info.chunk_meta_bytes,
+            image.info.chunk_blocks,
+            image.info.block_size,
+            chunk_u32,
+        );
+        let Ok(map) = load_map_at(
+            image.fd.as_raw_fd(),
+            image.info.nentries,
+            image.info.block_size,
+            meta,
+        ) else {
+            return true;
+        };
+        if map.iter().any(|&ent| cubestor_is_block(ent)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn repair_local_header(image: &mut ImageFix, result: &mut CheckResult) -> Result<()> {
     let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
-    let readable = pread_full(
+    if let Err(err) = pread_full(
         image.fd.as_raw_fd(),
         &mut raw,
         image.info.local_header_begin,
-    )
-    .is_ok();
-    let written = readable && local_header_written(&raw);
+    ) {
+        result.issues.push(issue(
+            &image.label,
+            format!("read local header: {err}; refusing to rebuild"),
+            true,
+            false,
+        ));
+        return Ok(());
+    }
+    let written = local_header_written(&raw);
     if image.role == Role::Shared {
         if written {
             result.issues.push(issue(
@@ -700,9 +768,55 @@ fn repair_local_header(image: &mut ImageFix, result: &mut CheckResult) -> Result
         }
         return Ok(());
     }
+    // Only a missing or unusable local header needs the template. A valid
+    // local layout below restores both stored fields, including explicit zeros.
+    image
+        .info
+        .cache_template()
+        .initialize_local(&mut image.info);
     if written {
         if let Err(err) = crate::backend::overlay::format::apply_local_header(&mut image.info, &raw)
         {
+            let header_size = load_u32(&raw[CUBESTOR_LOCAL_OFF_HEADER_SIZE..]);
+            let version = load_u32(&raw[CUBESTOR_LOCAL_OFF_VERSION..]);
+            let local_incompat = load_u64(&raw[CUBESTOR_LOCAL_OFF_INCOMPAT..]);
+            let incompat_trustworthy =
+                header_span_supported(header_size) && version >= CUBESTOR_MIN_VERSION;
+            if incompat_trustworthy
+                && (local_incompat & !CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES) != 0
+            {
+                result.issues.push(issue(
+                    &image.label,
+                    format!("local header: {}", err.message),
+                    true,
+                    false,
+                ));
+                return Ok(());
+            }
+            if !incompat_trustworthy
+                && image.role == Role::Local
+                && local_map_has_mapped_blocks(image)
+            {
+                result.issues.push(issue(
+                    &image.label,
+                    format!(
+                        "local header: {}; refusing to rebuild overlay header with mapped blocks",
+                        err.message
+                    ),
+                    true,
+                    false,
+                ));
+                return Ok(());
+            }
+            if incompat_trustworthy {
+                image.info.local_incompat_features =
+                    local_incompat & CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES;
+            }
+            // A bad allocation count does not invalidate the cache fields.
+            // Never salvage them from a header whose declared span is invalid.
+            if validate_local_header_layout(&image.info, &raw).is_ok() {
+                load_cache_preferences(&mut image.info, &raw);
+            }
             result.issues.push(issue(
                 &image.label,
                 format!("local header: {} -> rebuild", err.message),
@@ -715,6 +829,16 @@ fn repair_local_header(image: &mut ImageFix, result: &mut CheckResult) -> Result
             }
         }
     } else {
+        if image.role == Role::Local && local_map_has_mapped_blocks(image) {
+            result.issues.push(issue(
+                &image.label,
+                "local header missing; refusing to rebuild overlay header with mapped blocks"
+                    .to_string(),
+                true,
+                false,
+            ));
+            return Ok(());
+        }
         result.issues.push(issue(
             &image.label,
             "local header missing -> rebuild".to_string(),
@@ -732,7 +856,7 @@ fn repair_local_header(image: &mut ImageFix, result: &mut CheckResult) -> Result
 
 fn synthesize_local_header(image: &mut ImageFix) -> std::result::Result<(), String> {
     image.info.local_flags = 0;
-    if image.role == Role::File {
+    if matches!(image.role, Role::File | Role::Standalone) {
         image.info.global_flags |= CUBESTOR_G_F_FULL;
         image.info.sync_state = CUBESTOR_SYNC_SYNCED;
     } else {
@@ -804,6 +928,22 @@ fn repair_header_fields(image: &mut ImageFix, result: &mut CheckResult) -> Resul
         image.info.alloc_loaded_pages = pages;
         image.local_dirty = true;
     }
+    // A standalone local header cannot prove which backend owns the image.
+    // Only the missing READONLY bit is an error independent of the backend.
+    if (image.info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0
+        && (image.role == Role::File || (image.info.local_flags & CUBESTOR_L_F_READONLY) == 0)
+    {
+        let reason = if image.role == Role::File {
+            "local_flags: RECLAIMABLE is invalid on local-backend image -> clear"
+        } else {
+            "local_flags: RECLAIMABLE without READONLY -> clear"
+        };
+        result
+            .issues
+            .push(issue(&image.label, reason.to_string(), false, true));
+        image.info.local_flags &= !CUBESTOR_L_F_RECLAIMABLE;
+        image.local_dirty = true;
+    }
     Ok(())
 }
 
@@ -813,7 +953,9 @@ fn repair_map(
     shared: Option<&SharedView>,
     fix: bool,
 ) -> Result<()> {
-    for chunk in 0..chunk_count(&image.info) {
+    let chunks = chunk_count(&image.info);
+    let mut used_per_chunk: Vec<Vec<bool>> = Vec::with_capacity(chunks);
+    for chunk in 0..chunks {
         let range = flat_map_range(&image.info, chunk);
         let shared_range = range.clone();
         let mut used = vec![false; image.info.block_count as usize + 1];
@@ -876,6 +1018,7 @@ fn repair_map(
                     ent = blk;
                     image.map[index] = ent;
                     image.map_dirty = true;
+                    set_delta(image, chunk, local_page as u32);
                 }
             }
             used[blk as usize] = true;
@@ -923,7 +1066,44 @@ fn repair_map(
                 image.map_dirty = true;
             }
         }
-        repair_alloc_from_used(image, result, shared, chunk, &used);
+        used_per_chunk.push(used);
+    }
+
+    // For remap images, pre-compute the highest required `alloc_loaded_pages`
+    // across all chunks before repairing any chunk's bitmap. Otherwise, when
+    // chunk 0 has no mapped blocks (only orphan bits) and chunk 1 raises
+    // `alloc_loaded_pages`, chunk 0 would be checked with `loaded == 0` and
+    // leave orphan bits behind until a second `check --fix` pass.
+    if image.role != Role::Shared && image.info.block_remap() {
+        let block_size = image.info.block_size;
+        let pages = alloc_page_count(image.info.nentries, block_size);
+        let mut required_loaded = image.info.alloc_loaded_pages as usize;
+        for (chunk, used) in used_per_chunk.iter().enumerate() {
+            for blk in 1..=image.info.block_count {
+                if used.get(blk as usize).copied().unwrap_or(false) {
+                    let needed = chunk * pages + alloc_page_for_block(blk, block_size) + 1;
+                    required_loaded = required_loaded.max(needed);
+                }
+            }
+        }
+        if required_loaded > image.info.alloc_loaded_pages as usize {
+            result.issues.push(issue(
+                &image.label,
+                format!(
+                    "alloc_loaded_pages {} -> {required_loaded}",
+                    image.info.alloc_loaded_pages
+                ),
+                false,
+                true,
+            ));
+            image.info.alloc_loaded_pages = required_loaded as u32;
+            image.local_dirty = true;
+            image.alloc_dirty = true;
+        }
+    }
+
+    for (chunk, used) in used_per_chunk.iter().enumerate() {
+        repair_alloc_from_used(image, result, shared, chunk, used);
     }
     Ok(())
 }
@@ -953,6 +1133,7 @@ fn repair_alloc_from_used(
 ) {
     let block_size = image.info.block_size;
     let pages = alloc_page_count(image.info.nentries, block_size);
+    let remap = image.role != Role::Shared && image.info.block_remap();
     let mut global_loaded = image.info.alloc_loaded_pages as usize;
     let mut loaded =
         crate::backend::overlay::format::alloc_prefix_pages(global_loaded, chunk, pages);
@@ -965,34 +1146,44 @@ fn repair_alloc_from_used(
         let page = alloc_page_for_block(blk, block_size);
         if image.role != Role::Shared && page >= loaded {
             let shared_alloc = flat_bitmap_range(&image.info, chunk);
-            if image.role == Role::Local
+            if !remap
+                && image.role == Role::Local
                 && shared.is_some_and(|view| alloc_test(&view.alloc[shared_alloc.clone()], blk))
             {
                 continue;
             }
             // The durable prefix is contiguous from chunk zero. A later chunk
-            // cannot extend it until every earlier allocation page is covered.
-            if global_loaded < chunk.saturating_mul(pages) {
+            // cannot extend it until every earlier allocation page is covered
+            // (for remap volumes, earlier unloaded chunks have no shared bits to merge).
+            if !remap && global_loaded < chunk.saturating_mul(pages) {
                 continue;
             }
             let new_loaded = page + 1;
-            if let Some(view) = shared {
-                copy_alloc_prefix(
-                    alloc,
-                    &view.alloc[shared_alloc],
-                    loaded,
-                    new_loaded,
-                    block_size,
-                );
+            if !remap {
+                if let Some(view) = shared {
+                    copy_alloc_prefix(
+                        alloc,
+                        &view.alloc[shared_alloc],
+                        loaded,
+                        new_loaded,
+                        block_size,
+                    );
+                }
             }
+            let prev_global = global_loaded;
+            let next_global = chunk * pages + new_loaded;
             result.issues.push(issue(
                 &image.label,
-                format!("alloc_loaded_pages {loaded} -> {new_loaded}"),
+                if prev_global < chunk.saturating_mul(pages) {
+                    format!("alloc_loaded_pages {prev_global} -> {next_global}")
+                } else {
+                    format!("alloc_loaded_pages {loaded} -> {new_loaded}")
+                },
                 false,
                 true,
             ));
             loaded = new_loaded;
-            global_loaded = chunk * pages + new_loaded;
+            global_loaded = next_global;
             image.info.alloc_loaded_pages = global_loaded as u32;
             image.local_dirty = true;
             image.alloc_dirty = true;
@@ -1019,7 +1210,8 @@ fn repair_alloc_from_used(
             continue;
         }
         let shared_alloc = flat_bitmap_range(&image.info, chunk);
-        if image.role == Role::Local
+        if !remap
+            && image.role == Role::Local
             && shared.is_some_and(|view| alloc_test(&view.alloc[shared_alloc], blk))
         {
             continue;
@@ -1309,6 +1501,697 @@ mod tests {
         assert_eq!(first[0], 0x11);
         assert_eq!(second[0], 0x22);
         assert_eq!(relocated[0], 0x11);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_fix_local_cache_preserves_unknown_fields_and_rejects_short_reads() {
+        use crate::backend::overlay::format::CUBESTOR_LOCAL_OFF_ALLOC_LOADED;
+
+        let dir = scratch("cache-repair");
+        let path = dir.join("vol");
+        local::create(&dir, "vol", 16384, 0, CUBESTOR_BLOCK_SIZE).unwrap();
+        let target = Target::Image {
+            path: &path,
+            role: Role::File,
+        };
+        let fd = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+        let mut info = read_header(fd.as_raw_fd()).unwrap();
+        info.global_cache_policy = 2;
+        info.global_cache_writebehind_threshold = 8192;
+        let mut raw = [0; CUBESTOR_HEADER_SIZE];
+        info.store(&mut raw);
+        pwrite_full(fd.as_raw_fd(), &raw, 0).unwrap();
+        info.local_cache_policy = 0x102;
+        info.local_cache_writebehind_threshold = 4097;
+        info.store_local(&mut raw);
+        patch_u32(&mut raw, CUBESTOR_LOCAL_OFF_ALLOC_LOADED, u32::MAX);
+        pwrite_full(fd.as_raw_fd(), &raw, info.local_header_begin).unwrap();
+
+        let fixed = check(target, true).unwrap();
+        assert_eq!(fixed.status_code(), 0, "{}", fixed.render());
+        let repaired = read_header(fd.as_raw_fd()).unwrap();
+        assert_eq!(repaired.cache_template(), info.cache_template());
+        assert_eq!(repaired.local_cache_policy, 0x102);
+        assert_eq!(repaired.local_cache_writebehind_threshold, 4097);
+
+        raw.fill(0);
+        pwrite_full(fd.as_raw_fd(), &raw, info.local_header_begin).unwrap();
+        let fixed = check(target, true).unwrap();
+        assert_eq!(fixed.status_code(), 0, "{}", fixed.render());
+        let rebuilt = read_header(fd.as_raw_fd()).unwrap();
+        assert_eq!(rebuilt.cache_template(), info.cache_template());
+        assert_eq!(rebuilt.local_cache_policy, 2);
+        assert_eq!(rebuilt.local_cache_writebehind_threshold, 8192);
+
+        // EOF in the local header is not a missing (all-zero) header.
+        ftruncate_fd(fd.as_raw_fd(), info.local_header_begin + 512).unwrap();
+        let before = fs::read(&path).unwrap();
+        let rejected = check(target, true).unwrap();
+        assert_eq!(rejected.status_code(), 2, "{}", rejected.render());
+        assert!(rejected.render().contains("read local header"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_local_incompat_feature_is_fatal_and_not_rebuilt() {
+        let dir = scratch("unknown-incompat");
+        local::create(&dir, "vol", 16384, 0, CUBESTOR_BLOCK_SIZE).unwrap();
+        let path = dir.join("vol");
+        let fd = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+        let info = read_header(fd.as_raw_fd()).unwrap();
+        let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
+        pread_full(fd.as_raw_fd(), &mut local_raw, info.local_header_begin).unwrap();
+        crate::backend::overlay::format::store_u64(
+            &mut local_raw[CUBESTOR_LOCAL_OFF_INCOMPAT..],
+            1u64 << 42,
+        );
+        pwrite_full(fd.as_raw_fd(), &local_raw, info.local_header_begin).unwrap();
+        drop(fd);
+
+        let before = fs::read(&path).unwrap();
+        let res = check(
+            Target::Image {
+                path: &path,
+                role: Role::File,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(res.status_code(), 2, "{}", res.render());
+        assert!(res.issues.iter().any(|i| i.fatal));
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "unknown local_incompat_features must never be overwritten or rebuilt"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_fix_repairs_block_remap_local_alloc_independently_of_shared() {
+        use crate::backend::overlay::format::{
+            header_store, local_header_store, CUBESTOR_FROM_SHARED, CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+        };
+
+        let dir = scratch("remap-overlay-check");
+        let local_path = dir.join("local_vol");
+        let shared_path = dir.join("shared_vol");
+        let block_size = CUBESTOR_BLOCK_SIZE;
+        let virtual_size = 64 * 1024u64;
+
+        // Shared image uses blocks 10 and 15 on pages 5 and 6.
+        let mut sh_info =
+            CubestorInfo::with_journal(virtual_size, "vol", "", block_size, 0).unwrap();
+        sh_info.global_flags |= CUBESTOR_G_F_FULL;
+        let len = image_end(&sh_info);
+        {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&shared_path)
+                .unwrap();
+            let fd = f.as_raw_fd();
+            ftruncate_fd(fd, len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &sh_info);
+            pwrite_full(fd, &raw, 0).unwrap();
+            let mut smap = vec![CUBESTOR_ABSENT; sh_info.nentries as usize];
+            smap[5] = 10;
+            smap[6] = 15;
+            store_map_at(fd, &smap, block_size, sh_info.chunk_meta_offset).unwrap();
+            let mut salloc = vec![0u8; bitmap_bytes(sh_info.nentries) as usize];
+            alloc_set(&mut salloc, 10);
+            alloc_set(&mut salloc, 15);
+            pwrite_full(fd, &salloc, sh_info.alloc_bitmap_begin).unwrap();
+        }
+
+        // Local remap image maps page 5 -> lblk 1 (dirty) and page 6 -> lblk 2 | FROM_SHARED,
+        // with corrupted local.alloc: bit 1 missing, orphan bit 10 set (same as shared), loaded=0.
+        let mut loc_info =
+            CubestorInfo::with_journal(virtual_size, "local_vol", "", block_size, 0).unwrap();
+        loc_info.uuid = new_volume_uuid().unwrap();
+        loc_info.local_incompat_features = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+        loc_info.alloc_loaded_pages = 0;
+        {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&local_path)
+                .unwrap();
+            let fd = f.as_raw_fd();
+            ftruncate_fd(fd, len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &loc_info);
+            pwrite_full(fd, &raw, 0).unwrap();
+            let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
+            local_header_store(&mut local_raw, &loc_info);
+            pwrite_full(fd, &local_raw, loc_info.local_header_begin).unwrap();
+            let mut lmap = vec![CUBESTOR_ABSENT; loc_info.nentries as usize];
+            lmap[5] = 1;
+            lmap[6] = 2 | CUBESTOR_FROM_SHARED;
+            store_map_at(fd, &lmap, block_size, loc_info.chunk_meta_offset).unwrap();
+            let mut lalloc = vec![0u8; bitmap_bytes(loc_info.nentries) as usize];
+            alloc_set(&mut lalloc, 2);
+            alloc_set(&mut lalloc, 10); // orphan in local, even though shared uses 10!
+            pwrite_full(fd, &lalloc, loc_info.alloc_bitmap_begin).unwrap();
+        }
+
+        let fixed = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(fixed.status_code(), 0, "{}", fixed.render());
+
+        let fd = open_path(&local_path, libc::O_RDONLY | libc::O_CLOEXEC, 0).unwrap();
+        let reloaded = read_header(fd.as_raw_fd()).unwrap();
+        assert!(reloaded.block_remap());
+        assert_eq!(reloaded.alloc_loaded_pages, 1);
+        let lalloc = load_alloc_bitmap(
+            fd.as_raw_fd(),
+            reloaded.alloc_bitmap_begin,
+            reloaded.nentries,
+        )
+        .unwrap();
+        assert!(alloc_test(&lalloc, 1));
+        assert!(alloc_test(&lalloc, 2));
+        assert!(
+            !alloc_test(&lalloc, 10),
+            "remap check --fix must clear orphan bit 10 without copying shared.alloc"
+        );
+        assert!(
+            !alloc_test(&lalloc, 15),
+            "remap check --fix must not copy shared.alloc bit 15"
+        );
+        let lmap = load_map_at(
+            fd.as_raw_fd(),
+            reloaded.nentries,
+            reloaded.block_size,
+            reloaded.chunk_meta_offset,
+        )
+        .unwrap();
+        assert_eq!(lmap[5], 1);
+        assert_eq!(lmap[6], 2 | CUBESTOR_FROM_SHARED);
+
+        let clean = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(clean.issues.is_empty(), "{}", clean.render());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_fix_preserves_block_remap_when_rebuilding_corrupt_local_header_fields() {
+        use crate::backend::overlay::format::{
+            header_store, local_header_store, store_u32, CUBESTOR_LOCAL_OFF_ALLOC_LOADED,
+            CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+        };
+
+        let dir = scratch("remap-rebuild-preserve");
+        let local_path = dir.join("local_vol");
+        let shared_path = dir.join("shared_vol");
+        let block_size = CUBESTOR_BLOCK_SIZE;
+        let virtual_size = 64 * 1024u64;
+
+        let mut sh_info =
+            CubestorInfo::with_journal(virtual_size, "vol", "", block_size, 0).unwrap();
+        sh_info.global_flags |= CUBESTOR_G_F_FULL;
+        let len = image_end(&sh_info);
+        {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&shared_path)
+                .unwrap();
+            let fd = f.as_raw_fd();
+            ftruncate_fd(fd, len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &sh_info);
+            pwrite_full(fd, &raw, 0).unwrap();
+            let mut smap = vec![CUBESTOR_ABSENT; sh_info.nentries as usize];
+            smap[5] = 10;
+            store_map_at(fd, &smap, block_size, sh_info.chunk_meta_offset).unwrap();
+            let mut salloc = vec![0u8; bitmap_bytes(sh_info.nentries) as usize];
+            alloc_set(&mut salloc, 10);
+            pwrite_full(fd, &salloc, sh_info.alloc_bitmap_begin).unwrap();
+        }
+
+        // Remap local image with page 5 -> lblk 1, and corrupt alloc_loaded_pages (999)
+        // forcing `apply_local_header` to fail and trigger `synthesize_local_header`.
+        let mut loc_info =
+            CubestorInfo::with_journal(virtual_size, "local_vol", "", block_size, 0).unwrap();
+        loc_info.uuid = new_volume_uuid().unwrap();
+        loc_info.local_incompat_features = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+        loc_info.local_cache_policy = 2;
+        loc_info.local_cache_writebehind_threshold = 256 * 1024;
+        {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&local_path)
+                .unwrap();
+            let fd = f.as_raw_fd();
+            ftruncate_fd(fd, len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &loc_info);
+            pwrite_full(fd, &raw, 0).unwrap();
+            let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
+            local_header_store(&mut local_raw, &loc_info);
+            store_u32(&mut local_raw[CUBESTOR_LOCAL_OFF_ALLOC_LOADED..], 999);
+            pwrite_full(fd, &local_raw, loc_info.local_header_begin).unwrap();
+            let mut lmap = vec![CUBESTOR_ABSENT; loc_info.nentries as usize];
+            lmap[5] = 1;
+            store_map_at(fd, &lmap, block_size, loc_info.chunk_meta_offset).unwrap();
+        }
+
+        let fixed = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(fixed.status_code(), 0, "{}", fixed.render());
+
+        let fd = open_path(&local_path, libc::O_RDONLY | libc::O_CLOEXEC, 0).unwrap();
+        let reloaded = read_header(fd.as_raw_fd()).unwrap();
+        assert!(
+            reloaded.block_remap(),
+            "rebuilt local header must preserve CUBESTOR_L_INCOMPAT_BLOCK_REMAP"
+        );
+        assert_eq!(reloaded.local_cache_policy, loc_info.local_cache_policy);
+        assert_eq!(
+            reloaded.local_cache_writebehind_threshold,
+            loc_info.local_cache_writebehind_threshold
+        );
+        let lalloc = load_alloc_bitmap(
+            fd.as_raw_fd(),
+            reloaded.alloc_bitmap_begin,
+            reloaded.nentries,
+        )
+        .unwrap();
+        assert!(alloc_test(&lalloc, 1));
+        assert!(
+            !alloc_test(&lalloc, 10),
+            "rebuilt remap image must not copy shared.alloc bit 10"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_fix_refuses_to_rebuild_untrusted_or_missing_local_header_with_mapped_blocks() {
+        use crate::backend::overlay::format::{
+            header_store, local_header_store, store_u32, CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+        };
+
+        let dir = scratch("remap-untrusted-hdr");
+        let local_path = dir.join("local_vol");
+        let shared_path = dir.join("shared_vol");
+        let block_size = CUBESTOR_BLOCK_SIZE;
+        let virtual_size = 64 * 1024u64;
+
+        let mut sh_info =
+            CubestorInfo::with_journal(virtual_size, "vol", "", block_size, 0).unwrap();
+        sh_info.global_flags |= CUBESTOR_G_F_FULL;
+        let len = image_end(&sh_info);
+        {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&shared_path)
+                .unwrap();
+            let fd = f.as_raw_fd();
+            ftruncate_fd(fd, len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &sh_info);
+            pwrite_full(fd, &raw, 0).unwrap();
+        }
+
+        // Case 1: mapped local blocks + zeroed local header -> fatal, untouched.
+        let mut loc_info =
+            CubestorInfo::with_journal(virtual_size, "local_vol", "", block_size, 0).unwrap();
+        loc_info.local_incompat_features = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+        {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&local_path)
+                .unwrap();
+            let fd = f.as_raw_fd();
+            ftruncate_fd(fd, len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &loc_info);
+            pwrite_full(fd, &raw, 0).unwrap();
+            let mut lmap = vec![CUBESTOR_ABSENT; loc_info.nentries as usize];
+            lmap[5] = 1;
+            store_map_at(fd, &lmap, block_size, loc_info.chunk_meta_offset).unwrap();
+        }
+        let before_zeroed = fs::read(&local_path).unwrap();
+        let res = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(res.status_code(), 2, "{}", res.render());
+        assert_eq!(fs::read(&local_path).unwrap(), before_zeroed);
+
+        // Case 2: mapped local blocks + corrupt version (0) -> fatal, untouched.
+        {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&local_path)
+                .unwrap();
+            let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
+            local_header_store(&mut local_raw, &loc_info);
+            store_u32(&mut local_raw[CUBESTOR_LOCAL_OFF_VERSION..], 0);
+            pwrite_full(f.as_raw_fd(), &local_raw, loc_info.local_header_begin).unwrap();
+        }
+        let before_badver = fs::read(&local_path).unwrap();
+        let res = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(res.status_code(), 2, "{}", res.render());
+        assert_eq!(fs::read(&local_path).unwrap(), before_badver);
+
+        // Case 3: empty local map (no mapped blocks) + missing local header -> still rebuilds cleanly.
+        {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&local_path)
+                .unwrap();
+            let zeros = [0u8; CUBESTOR_HEADER_SIZE];
+            pwrite_full(f.as_raw_fd(), &zeros, loc_info.local_header_begin).unwrap();
+            let empty_map = vec![CUBESTOR_ABSENT; loc_info.nentries as usize];
+            store_map_at(
+                f.as_raw_fd(),
+                &empty_map,
+                block_size,
+                loc_info.chunk_meta_offset,
+            )
+            .unwrap();
+        }
+        let res = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(res.status_code(), 0, "{}", res.render());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fix_multi_chunk_remap_clears_chunk0_orphan_bits_in_single_pass() {
+        use crate::backend::overlay::format::{
+            chunk_alloc_bitmap_begin, chunk_meta_begin, header_store, local_header_store,
+            volume_image_len, CUBESTOR_L_F_DELTA, CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+        };
+        use crate::io_util::{ftruncate_fd, pwrite_full, store_map_at};
+
+        let dir = scratch("check-remap-multi-chunk-orphan");
+        let shared_path = dir.join("shared");
+        let local_path = dir.join("local");
+        let block_size = 4096u32;
+        let base = CubestorInfo::with_journal(8 * 1024 * 1024, "vol", "", block_size, 0).unwrap();
+        let mut info = base.grown_to(16 * 1024 * 1024).unwrap();
+        assert_eq!(info.chunk_count, 2);
+        let len = volume_image_len(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            info.chunk_count,
+        );
+
+        // Build clean 2-chunk shared image.
+        {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&shared_path)
+                .unwrap();
+            let fd = f.as_raw_fd();
+            ftruncate_fd(fd, len).unwrap();
+            let mut sh = info.clone();
+            sh.global_flags |= CUBESTOR_G_F_FULL;
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &sh);
+            pwrite_full(fd, &raw, 0).unwrap();
+        }
+
+        // Build 2-chunk remap local image where alloc_loaded_pages == 0,
+        // chunk 0 has NO mapped blocks but has an orphan alloc bit (blk 3),
+        // and chunk 1 has mapped block 1 (which forces alloc_loaded_pages to cover chunk 0 + chunk 1).
+        info.local_flags |= CUBESTOR_L_F_DELTA;
+        info.local_incompat_features = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+        info.alloc_loaded_pages = 0;
+        {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&local_path)
+                .unwrap();
+            let fd = f.as_raw_fd();
+            ftruncate_fd(fd, len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &info);
+            pwrite_full(fd, &raw, 0).unwrap();
+            let mut lraw = [0u8; CUBESTOR_HEADER_SIZE];
+            local_header_store(&mut lraw, &info);
+            pwrite_full(fd, &lraw, info.local_header_begin).unwrap();
+
+            // Set orphan bit for blk 3 in chunk 0 alloc bitmap.
+            let c0_meta = chunk_meta_begin(
+                info.chunk_meta_offset,
+                info.chunk_meta_bytes,
+                info.chunk_blocks,
+                info.block_size,
+                0,
+            );
+            let c0_alloc = chunk_alloc_bitmap_begin(c0_meta, info.chunk_blocks, info.block_size);
+            pwrite_full(fd, &[1u8 << 2], c0_alloc).unwrap();
+
+            // Map page 0 of chunk 1 -> blk 1.
+            let c1_meta = chunk_meta_begin(
+                info.chunk_meta_offset,
+                info.chunk_meta_bytes,
+                info.chunk_blocks,
+                info.block_size,
+                1,
+            );
+            let mut c1_map = vec![CUBESTOR_ABSENT; info.nentries as usize];
+            c1_map[0] = 1;
+            store_map_at(fd, &c1_map, block_size, c1_meta).unwrap();
+        }
+
+        // Single `check --fix` pass must raise alloc_loaded_pages, clear chunk 0's
+        // orphan bit, set chunk 1's blk 1 bit, and pass an immediate recheck cleanly.
+        let fixed = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(fixed.status_code(), 0, "{}", fixed.render());
+
+        let recheck = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(recheck.status_code(), 0, "{}", recheck.render());
+        assert!(
+            recheck.issues.is_empty(),
+            "expected clean recheck after single fix pass, got: {}",
+            recheck.render()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_fix_preserves_valid_reclaim_flags_and_clears_inconsistent_reclaim_flag() {
+        use crate::backend::overlay::format::{
+            chunk_alloc_bitmap_begin, chunk_meta_begin, header_store, local_header_store,
+            volume_image_len, CUBESTOR_L_F_DELTA, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+        };
+        use crate::io_util::{ftruncate_fd, pwrite_full};
+
+        let dir = scratch("check-reclaim-flags");
+        let shared_path = dir.join("shared");
+        let local_valid_path = dir.join("local-valid");
+        let local_inconsistent_path = dir.join("local-inconsistent");
+        let block_size = 4096u32;
+
+        let mut shared_info =
+            CubestorInfo::with_block_size(4096 * 4, "vol", "", block_size).unwrap();
+        shared_info.uuid = new_volume_uuid().unwrap();
+        shared_info.global_flags = CUBESTOR_G_F_FULL;
+        let len = volume_image_len(
+            shared_info.chunk_meta_offset,
+            shared_info.chunk_meta_bytes,
+            shared_info.chunk_blocks,
+            shared_info.block_size,
+            shared_info.chunk_count,
+        );
+        {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&shared_path)
+                .unwrap();
+            ftruncate_fd(f.as_raw_fd(), len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &shared_info);
+            pwrite_full(f.as_raw_fd(), &raw, 0).unwrap();
+        }
+
+        let write_local = |path: &Path, sync_state: u32, local_flags: u64, orphan_alloc: bool| {
+            let mut local_info = shared_info.clone();
+            local_info.global_flags &= !CUBESTOR_G_F_FULL;
+            local_info.local_header_present = true;
+            local_info.sync_state = sync_state;
+            local_info.local_flags = local_flags;
+            local_info.alloc_loaded_pages = 1;
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let fd = f.as_raw_fd();
+            ftruncate_fd(fd, len).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, &local_info);
+            pwrite_full(fd, &raw, 0).unwrap();
+            let mut lraw = [0u8; CUBESTOR_HEADER_SIZE];
+            local_header_store(&mut lraw, &local_info);
+            pwrite_full(fd, &lraw, local_info.local_header_begin).unwrap();
+            if orphan_alloc {
+                let c0_meta = chunk_meta_begin(
+                    local_info.chunk_meta_offset,
+                    local_info.chunk_meta_bytes,
+                    local_info.chunk_blocks,
+                    local_info.block_size,
+                    0,
+                );
+                let c0_alloc = chunk_alloc_bitmap_begin(
+                    c0_meta,
+                    local_info.chunk_blocks,
+                    local_info.block_size,
+                );
+                pwrite_full(fd, &[1u8], c0_alloc).unwrap();
+            }
+        };
+
+        // 1. Valid READONLY | RECLAIMABLE cache with an orphan alloc bit:
+        //    check --fix repairs the alloc bit and preserves READONLY | RECLAIMABLE.
+        write_local(
+            &local_valid_path,
+            CUBESTOR_SYNC_SYNCED,
+            CUBESTOR_L_F_DELTA | CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+            true,
+        );
+        let fixed = check(
+            Target::Overlay {
+                local: &local_valid_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(fixed.status_code(), 0, "{}", fixed.render());
+        let repaired_valid = crate::io_util::read_header(
+            open_path(&local_valid_path, libc::O_RDONLY | libc::O_CLOEXEC, 0)
+                .unwrap()
+                .as_raw_fd(),
+        )
+        .unwrap();
+        assert_eq!(repaired_valid.sync_state, CUBESTOR_SYNC_UNSYNCED);
+        assert_eq!(
+            repaired_valid.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+            CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+            "check --fix must preserve valid READONLY | RECLAIMABLE flags so read-only caches remain reclaimable"
+        );
+
+        // 2. Inconsistent writable volume carrying RECLAIMABLE without READONLY:
+        //    check --fix detects the inconsistency and clears RECLAIMABLE.
+        write_local(
+            &local_inconsistent_path,
+            CUBESTOR_SYNC_UNSYNCED,
+            CUBESTOR_L_F_DELTA | CUBESTOR_L_F_RECLAIMABLE,
+            false,
+        );
+        let fixed = check(
+            Target::Overlay {
+                local: &local_inconsistent_path,
+                shared: &shared_path,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(fixed.status_code(), 0, "{}", fixed.render());
+        let repaired_bad = crate::io_util::read_header(
+            open_path(
+                &local_inconsistent_path,
+                libc::O_RDONLY | libc::O_CLOEXEC,
+                0,
+            )
+            .unwrap()
+            .as_raw_fd(),
+        )
+        .unwrap();
+        assert_eq!(
+            repaired_bad.local_flags & CUBESTOR_L_F_RECLAIMABLE,
+            0,
+            "check --fix must clear inconsistent RECLAIMABLE without READONLY"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

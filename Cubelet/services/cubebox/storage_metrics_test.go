@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestInspectSnapshotPathsChecksMetaDirAndSnapshotStateDir(t *testing.T) {
@@ -55,4 +57,24 @@ func TestInspectSnapshotPathsRejectsRelativeMetaDir(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected inspectSnapshotPaths to reject relative path")
 	}
+}
+
+func TestAttachJFSStagingBlocks(t *testing.T) {
+	orig := jfsGlobalStagingBlocksFn
+	t.Cleanup(func() { jfsGlobalStagingBlocksFn = orig })
+
+	jfsGlobalStagingBlocksFn = func() (uint64, bool) { return 5, true }
+	metrics := attachJFSStagingBlocks(map[string]uint64{"free_bytes": 9})
+	require.Equal(t, uint64(9), metrics["free_bytes"])
+	require.Equal(t, uint64(5), metrics["jfs_staging_blocks"])
+
+	defaulted := attachJFSStagingBlocks(nil)
+	require.NotNil(t, defaulted)
+	require.Equal(t, uint64(5), defaulted["jfs_staging_blocks"])
+
+	jfsGlobalStagingBlocksFn = func() (uint64, bool) { return 0, false }
+	unchanged := attachJFSStagingBlocks(map[string]uint64{"free_bytes": 9})
+	_, present := unchanged["jfs_staging_blocks"]
+	require.False(t, present)
+	require.Nil(t, attachJFSStagingBlocks(nil))
 }

@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 )
 
 // SpecResponse mirrors CubeOps' ops-agent pull payload.
@@ -77,4 +79,43 @@ func (c *Client) PullSpec(ctx context.Context, nodeID string) (*SpecResponse, er
 		return nil, fmt.Errorf("decode spec: %w", err)
 	}
 	return &out, nil
+}
+
+// PullGlobalEgressPolicy fetches the cluster-wide global egress policy from
+// CubeOps' internal cluster policy endpoint.
+func (c *Client) PullGlobalEgressPolicy(ctx context.Context) (*globalegress.PolicyFile, error) {
+	url := fmt.Sprintf("%s/internal/v1/cluster/network/global-egress-policy", c.baseURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("cubeops unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("cubeops returned %s", resp.Status)
+	}
+	var payload struct {
+		Revision *int64                  `json:"revision"`
+		Spec     *globalegress.SpecInput `json:"spec"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode global egress policy: %w", err)
+	}
+	if payload.Revision == nil || *payload.Revision <= 0 {
+		return nil, fmt.Errorf("invalid global egress policy response: positive revision is required")
+	}
+	if payload.Spec == nil {
+		return nil, fmt.Errorf("invalid global egress policy response: spec is required")
+	}
+	spec, err := payload.Spec.ValidateAndNormalize()
+	if err != nil {
+		return nil, fmt.Errorf("invalid global egress policy response: %w", err)
+	}
+	return &globalegress.PolicyFile{
+		Revision: *payload.Revision,
+		Spec:     spec,
+	}, nil
 }

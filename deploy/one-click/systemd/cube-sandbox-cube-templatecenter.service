@@ -17,9 +17,9 @@ PartOf=cube-sandbox-control.target
 
 [Service]
 Type=simple
-# root is required, not merely convenient: `umoci unpack` must preserve the
-# original uid/gid of image layers, and mkfs.ext4 + losetup need privileges.
-# This is the same reason cubemaster runs as root.
+# root is still required for fallback paths (`umoci unpack`, rootfs-directory
+# chown/mknod, and loop-mount); layer-stream builds run unprivileged when the
+# image can be flattened losslessly. Same reason cubemaster runs as root.
 User=root
 WorkingDirectory=/usr/local/services/cubetoolbox
 EnvironmentFile=-/usr/local/services/cubetoolbox/.one-click.env

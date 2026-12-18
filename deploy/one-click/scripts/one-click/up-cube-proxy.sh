@@ -55,9 +55,13 @@ CUBE_PROXY_ADMIN_LISTEN="${CUBE_PROXY_ADMIN_LISTEN:-${CUBE_SANDBOX_NODE_IP}}"
 # port must be free on the host; override when 8082 is already taken.
 CUBE_PROXY_ADMIN_PORT="${CUBE_PROXY_ADMIN_PORT:-8082}"
 
-# CubeProxy Prometheus request metrics (opt-in).
-CUBE_PROXY_METRICS_ENABLE="${CUBE_PROXY_METRICS_ENABLE:-0}"
+# CubeProxy Prometheus request metrics (enabled by default).
+CUBE_PROXY_METRICS_ENABLE="${CUBE_PROXY_METRICS_ENABLE:-1}"
 CUBE_PROXY_METRICS_LISTEN="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
+CUBE_PROXY_OTEL_ENDPOINT="${CUBE_PROXY_OTEL_ENDPOINT:-}"
+CUBE_PROXY_OTEL_SERVICE_NAME="${CUBE_PROXY_OTEL_SERVICE_NAME:-cube-proxy}"
+CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS="${CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS:-2000}"
+CUBE_PROXY_OTEL_TIMEOUT_MS="${CUBE_PROXY_OTEL_TIMEOUT_MS:-2000}"
 
 # Master discovers replicas for route-cache invalidation.
 load_idle_role_env cube-proxy
@@ -71,7 +75,7 @@ CUBE_PROXY_REGISTRY_REDIS_HOST="${CUBE_PROXY_REGISTRY_REDIS_HOST:-${CUBE_PROXY_R
 CUBE_PROXY_REGISTRY_REDIS_PORT="${CUBE_PROXY_REGISTRY_REDIS_PORT:-${CUBE_PROXY_REDIS_PORT}}"
 CUBE_PROXY_REGISTRY_REDIS_PASSWORD="${CUBE_PROXY_REGISTRY_REDIS_PASSWORD:-${CUBE_PROXY_REDIS_PASSWORD}}"
 # Prefer CUBE_EXTERNAL_REDIS_DB; keep legacy per-component knobs as fallback
-# for hand-written / Terraform envs that still set them alone.
+# for hand-written envs that still set them alone.
 if [[ -z "${CUBE_EXTERNAL_REDIS_DB:-}" \
    && -n "${CUBE_PROXY_REDIS_DB:-}" \
    && -n "${CUBE_PROXY_REGISTRY_REDIS_DB:-}" ]]; then
@@ -188,6 +192,18 @@ render_template_atomic \
   -e "s/__CUBE_PROXY_SSL_CERT__/$(escape_sed "${CUBE_PROXY_SSL_CERT}")/g" \
   -e "s/__CUBE_PROXY_SSL_KEY__/$(escape_sed "${CUBE_PROXY_SSL_KEY}")/g"
 
+# Escape YAML double-quoted content and Compose interpolation before sed.
+escape_compose_value() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//\$/\$\$}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\n'/\\n}"
+  value="${value//$'\t'/\\t}"
+  escape_sed "${value}" '#'
+}
+
 render_template_atomic \
   "${COMPOSE_TEMPLATE}" \
   "${COMPOSE_FILE}" \
@@ -198,6 +214,10 @@ render_template_atomic \
   -e "s#__CUBE_PROXY_NGINX_CONF__#$(escape_sed "${NGINX_CONF}" '#')#g" \
   -e "s#__CUBE_PROXY_METRICS_ENABLE__#$(escape_sed "${CUBE_PROXY_METRICS_ENABLE}" '#')#g" \
   -e "s#__CUBE_PROXY_METRICS_LISTEN__#$(escape_sed "${CUBE_PROXY_METRICS_LISTEN}" '#')#g" \
+  -e "s#__CUBE_PROXY_OTEL_ENDPOINT__#$(escape_compose_value "${CUBE_PROXY_OTEL_ENDPOINT}")#g" \
+  -e "s#__CUBE_PROXY_OTEL_SERVICE_NAME__#$(escape_compose_value "${CUBE_PROXY_OTEL_SERVICE_NAME}")#g" \
+  -e "s#__CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS__#$(escape_compose_value "${CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS}")#g" \
+  -e "s#__CUBE_PROXY_OTEL_TIMEOUT_MS__#$(escape_compose_value "${CUBE_PROXY_OTEL_TIMEOUT_MS}")#g" \
   -e "s#__CUBE_PROXY_REGISTRY_ENABLE__#$(escape_sed "${CUBE_PROXY_REGISTRY_ENABLE}" '#')#g" \
   -e "s#__CUBE_PROXY_ID__#$(escape_sed "${CUBE_PROXY_ID}" '#')#g" \
   -e "s#__CUBE_PROXY_ADMIN_URL__#$(escape_sed "${CUBE_PROXY_ADMIN_URL}" '#')#g" \
@@ -221,13 +241,24 @@ fi
 compose_run down --remove-orphans >/dev/null 2>&1 || true
 docker_rm_if_exists "${CUBE_PROXY_CONTAINER_NAME}"
 
-# Host networking: HTTP/HTTPS/gRPC/admin must be free. Name the specific
-# override variable so a collision on 80 does not tell the operator to change
-# CUBE_PROXY_ADMIN_PORT.
-for entry in "${CUBE_PROXY_HTTP_PORT}:CUBE_PROXY_HTTP_PORT" \
-             "${CUBE_PROXY_HTTPS_PORT}:CUBE_PROXY_HTTPS_PORT" \
-             "${CUBE_PROXY_GRPC_PORT}:CUBE_PROXY_GRPC_PORT" \
-             "${CUBE_PROXY_ADMIN_PORT}:CUBE_PROXY_ADMIN_PORT"; do
+# Host networking: HTTP/HTTPS/gRPC/admin (and metrics when enabled) must be
+# free. Name the specific override variable so a collision on 80 does not tell
+# the operator to change CUBE_PROXY_ADMIN_PORT.
+proxy_ports=(
+  "${CUBE_PROXY_HTTP_PORT}:CUBE_PROXY_HTTP_PORT"
+  "${CUBE_PROXY_HTTPS_PORT}:CUBE_PROXY_HTTPS_PORT"
+  "${CUBE_PROXY_GRPC_PORT}:CUBE_PROXY_GRPC_PORT"
+  "${CUBE_PROXY_ADMIN_PORT}:CUBE_PROXY_ADMIN_PORT"
+)
+case "${CUBE_PROXY_METRICS_ENABLE,,}" in
+  1|on|true|yes)
+    metrics_port="${CUBE_PROXY_METRICS_LISTEN##*:}"
+    if [[ "${metrics_port}" =~ ^[0-9]+$ ]]; then
+      proxy_ports+=("${metrics_port}:CUBE_PROXY_METRICS_LISTEN")
+    fi
+    ;;
+esac
+for entry in "${proxy_ports[@]}"; do
   port="${entry%%:*}"
   override_var="${entry##*:}"
   if command_output_contains_fixed_string "LISTEN" ss -lnt "( sport = :${port} )"; then

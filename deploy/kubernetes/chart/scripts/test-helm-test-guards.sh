@@ -332,6 +332,7 @@ python_check "$TMP_DIR/control-only.yaml"
 
 render "$TMP_DIR/compute-only.yaml" \
   --set controlPlane.enabled=false \
+  --set cubeCubestor.enabled=false \
   --set externalControlPlane.enabled=true \
   --set-string externalControlPlane.masterEndpoint=http://10.0.0.1:8080 \
   --set-string externalControlPlane.opsEndpoint=http://10.0.0.1:3010 \

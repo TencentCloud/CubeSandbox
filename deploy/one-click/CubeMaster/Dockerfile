@@ -9,7 +9,6 @@
 #
 #   docker build -f CubeMaster/Dockerfile -t cubemaster:TAG CubeMaster/
 #
-# See terraform/tencentcloud/build_images.sh.
 #
 # The prebuilt cubemaster binary is a default `go build` (cgo-enabled) artifact
 # dynamically linked against glibc, so the runtime image must be glibc-based
@@ -75,8 +74,9 @@ RUN chmod +x /tmp/docker-install-volume-deps.sh \
 COPY --chmod=0755 bin/cubemaster \
     /usr/local/services/cubetoolbox/CubeMaster/bin/cubemaster
 
-# COS / S3 volume Controller plugins shipped in the package (credentials stay
-# out of the image; operators mount volume-*.conf at deploy time when needed).
+# COS / S3 / JuiceFS volume controller plugins shipped in the package
+# (credentials stay out of the image; operators mount volume-*.conf at deploy
+# time when needed).
 COPY --chmod=0755 plugin/cube-volume-cos \
     /usr/local/services/cubetoolbox/CubeMaster/plugin/cube-volume-cos
 COPY plugin/volume-cos.conf.example \
@@ -85,6 +85,12 @@ COPY --chmod=0755 plugin/cube-volume-s3 \
     /usr/local/services/cubetoolbox/CubeMaster/plugin/cube-volume-s3
 COPY plugin/volume-s3.conf.example \
     /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-s3.conf.example
+COPY --chmod=0755 plugin/cube-volume-juicefs \
+    /usr/local/services/cubetoolbox/CubeMaster/plugin/cube-volume-juicefs
+COPY plugin/volume-juicefs.conf.example \
+    /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf.example
+COPY plugin/LICENSE.juicefs \
+    /usr/local/services/cubetoolbox/CubeMaster/plugin/LICENSE.juicefs
 
 # Fail the build early if the binary cannot exec in this image (wrong arch, or a
 # missing/incompatible ELF interpreter / shared library) instead of only

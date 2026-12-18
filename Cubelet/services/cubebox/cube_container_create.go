@@ -80,8 +80,7 @@ import (
 const (
 	cubeSharedBindRootPath = "/run/cube-bind-share"
 
-	K8sEmptyDirPath        = "kubernetes.io~empty-dir"
-	envdInitCleanupTimeout = 10 * time.Second
+	K8sEmptyDirPath = "kubernetes.io~empty-dir"
 )
 
 func init() {
@@ -340,9 +339,8 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	if _, ok := flowOpts.GetSnapshotTemplateID(); ok && flowOpts.IsRetoreSnapshot() {
 		// Resume-from-pause stamps pause snapshot id. Master strips this
 		// key from user Create; only the thin Resume request carries it.
-		// Resume still needs that package (XFS mmap; S3 Snapshot
-		// last-restore catalog). CleanupTemplate no-ops while this
-		// label is live. Next Pause or Destroy GCs it.
+		// Resume still needs that package. CleanupTemplate no-ops while
+		// this label is live. Next Pause or Destroy GCs it.
 		if pauseID := strings.TrimSpace(realReq.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID]); pauseID != "" {
 			if sandBox.Labels == nil {
 				sandBox.Labels = map[string]string{}
@@ -395,11 +393,12 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 		ctxTmp = constants.WithImageSpec(ctxTmp, cntrReq.GetImage())
 		ctxTmp = constants.WithFuncType(ctxTmp, ci.InstanceType)
 
-		cntrReq.Envs = append(cntrReq.Envs, containerNameArray...)
+		cntrReq.Envs = upsertRuntimeEnvs(cntrReq.Envs, containerNameArray...)
 
 		start := time.Now()
 
-		if isImageStorageMediaType(cntrReq, cubeimages.ImageStorageMediaType_ext4) {
+		if isImageStorageMediaType(cntrReq, cubeimages.ImageStorageMediaType_ext4) &&
+			sharedImageVolume(cntrReq.GetImage()) == "" {
 
 			ctxTmp = constants.WithAppImageID(ctxTmp, cntrReq.GetImage().GetImage())
 		}
@@ -513,15 +512,10 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	l.resolveSandboxShimCapabilities(ctx, sandBox)
 	l.resolveSandboxGuestCapabilities(ctx, sandBox)
 
-	if err := l.doCreateTimeEnvdInit(ctx, realReq, sandBox); err != nil {
-		cleanupErr := l.cleanupAfterEnvdInitFailure(flowOpts, realReq, sandBox)
-		if cleanupErr == nil {
-			// The sandbox has already been torn down synchronously, so the outer
-			// workflow failover does not need to repeat the same destroy path.
-			flowOpts.Failover = false
-		} else {
-			sanboxlog.Errorf("cleanup sandbox after envd init failure failed: %v", cleanupErr)
-		}
+	if err := l.initEnvdForCreate(ctx, flowOpts, realReq, sandBox); err != nil {
+		// The workflow owns rollback of runtime, network, storage and plugin
+		// volumes, including the PAUSED tombstone / restart retention rules.
+		// A local-only Destroy cannot replace that transaction.
 		return err
 	}
 
@@ -574,36 +568,6 @@ func applyCgroupInfoToCubeBox(sandBox *cubeboxstore.CubeBox, info *cgroupp.Info)
 	sandBox.CGroupPath = info.CgroupID
 	sandBox.RestoreHostMetricsBaseline(info.HostMetricsBaseline)
 	sandBox.HostMetricsBaselineMissingAtAssignment = info.HostMetricsBaselineMissingAtAssignment
-}
-
-func (l *local) cleanupAfterEnvdInitFailure(flowOpts *workflow.CreateContext,
-	realReq *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox) error {
-	// Local teardown after envd init fails.
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), envdInitCleanupTimeout)
-	defer cancel()
-	if sandBox.Namespace != "" {
-		cleanupCtx = namespaces.WithNamespace(cleanupCtx, sandBox.Namespace)
-	}
-	cleanupCtx = constants.WithFailoverOperation(cleanupCtx)
-	if flowOpts.CubeBoxCreated {
-		cleanupCtx = constants.WithCubeboxCreated(cleanupCtx)
-	}
-	return l.destroySandboxAfterEnvdInitFailure(cleanupCtx, &workflow.DestroyContext{
-		BaseWorkflowInfo: workflow.BaseWorkflowInfo{
-			SandboxID: sandBox.ID,
-		},
-		DestroyInfo: &cubebox.DestroyCubeSandboxRequest{
-			RequestID: realReq.RequestID,
-			SandboxID: sandBox.ID,
-		},
-	})
-}
-
-func (l *local) destroySandboxAfterEnvdInitFailure(ctx context.Context, opts *workflow.DestroyContext) error {
-	if l != nil && l.destroyFn != nil {
-		return l.destroyFn(ctx, opts)
-	}
-	return l.Destroy(ctx, opts)
 }
 
 func (l *local) genSandboxOptions(ctx context.Context, realReq *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox, flowOpts *workflow.CreateContext) ([]oci.SpecOpts, error) {
@@ -676,7 +640,7 @@ func (l *local) createCubeboxContainer(ctx context.Context, flowOpts *workflow.C
 		}
 
 		if flowOpts.NetFile != nil {
-			cntrReq.Envs = append(cntrReq.Envs, &cubebox.KeyValue{
+			cntrReq.Envs = upsertRuntimeEnvs(cntrReq.Envs, &cubebox.KeyValue{
 				Key:   "HOSTNAME",
 				Value: flowOpts.NetFile.Hostname,
 			})
@@ -773,8 +737,16 @@ func (l *local) prepareContainerFiles(ctx context.Context, sandBox *cubeboxstore
 	}
 
 	if isImageStorageMediaType(containerReq, cubeimages.ImageStorageMediaType_ext4) {
-
-		mountsConfig.PmemFile = pmem.GetRawImageFilePath(flowOpts.ReqInfo.GetInstanceType(), containerReq.GetImage().GetImage())
+		if volName := sharedImageVolume(containerReq.GetImage()); volName != "" {
+			devPath, sizeBytes, err := storage.AttachCubestorImageVolume(ctx, volName)
+			if err != nil {
+				return ret.Errorf(errorcode.ErrorCode_PullImageFailed, "attach cubestor image volume %s failed: %v", volName, err)
+			}
+			mountsConfig.PmemFile = devPath
+			mountsConfig.PmemSize = int64(sizeBytes)
+		} else {
+			mountsConfig.PmemFile = pmem.GetRawImageFilePath(flowOpts.ReqInfo.GetInstanceType(), containerReq.GetImage().GetImage())
+		}
 		appendExt4NetfileMounts(mountsConfig, flowOpts, containerReq.Name)
 	} else {
 		var ovlShare []virtiofs.ShareDirMapping
@@ -1619,15 +1591,15 @@ func (l *local) runContainer(
 	if newContainer == nil {
 		newContainer = l.client.NewContainer
 	}
-	containerCtx, containerSpan := telemetry.Start(ctx, telemetry.SpanRuntimeContainer)
+	containerCtx, endContainer := telemetry.Stage(ctx, telemetry.SpanRuntimeContainer)
 	c, err := newContainer(containerCtx, ci.ID, cOpts...)
 	if err != nil {
-		telemetry.End(containerSpan, err)
+		endContainer(err)
 		workflow.RecordCreateMetric(ctx, ret.Err(errorcode.ErrorCode_NewContainerMetaDataFailed, err.Error()),
 			constants.CubeNewContainerId, time.Since(start))
 		return ret.Err(errorcode.ErrorCode_NewContainerMetaDataFailed, fmt.Errorf("failed to create container [%s]: %w", ci.ID, err).Error())
 	}
-	telemetry.End(containerSpan, nil)
+	endContainer(nil)
 	workflow.RecordCreateMetric(ctx, err, constants.CubeNewContainerId, time.Since(start))
 
 	ci.Container = c
@@ -1689,7 +1661,7 @@ func (l *local) runContainer(
 	}
 
 	taskStart := time.Now()
-	taskCtx, taskSpan := telemetry.Start(ctx, telemetry.SpanRuntimeTask)
+	taskCtx, endTask := telemetry.Stage(ctx, telemetry.SpanRuntimeTask)
 	task, err := c.NewTask(taskCtx, ioCreater, taskOpts...)
 	if err != nil {
 		// Reap for every container, not only the pod. CubeShim answers
@@ -1709,10 +1681,10 @@ func (l *local) runContainer(
 			withdrawIntent = func() {}
 		}
 		taskErr := transformError(err)
-		telemetry.End(taskSpan, taskErr)
+		endTask(taskErr)
 		return taskErr
 	}
-	telemetry.End(taskSpan, nil)
+	endTask(nil)
 	workflow.RecordCreateMetric(ctx, err,
 		constants.CubeShimCreatetId,
 		time.Since(taskStart))
@@ -1757,12 +1729,12 @@ func (l *local) runContainer(
 	}
 	ci.ExitCh = exitCh
 
-	startCtx, startSpan := telemetry.Start(ctx, telemetry.SpanRuntimeStart)
+	startCtx, endStart := telemetry.Stage(ctx, telemetry.SpanRuntimeStart)
 	if err := task.Start(startCtx); err != nil {
-		telemetry.End(startSpan, err)
+		endStart(err)
 		return ret.Err(errorcode.ErrorCode_StartTaskFailed, err.Error())
 	}
-	telemetry.End(startSpan, nil)
+	endStart(nil)
 
 	ci.Status.Update(func(status cubeboxstore.Status) (cubeboxstore.Status, error) {
 		status.Pid = task.Pid()
@@ -2105,6 +2077,10 @@ func isImageStorageMediaType(containerReq *cubebox.ContainerConfig, mediaType cu
 	}
 
 	return toCheck == mediaType.String()
+}
+
+func sharedImageVolume(spec *cubeimages.ImageSpec) string {
+	return strings.TrimSpace(spec.GetAnnotations()[constants.MasterAnnotationRootfsImageVolume])
 }
 
 func (l *local) storeNumaQueues(ctx context.Context, cubebox *cubeboxstore.CubeBox, opts *workflow.CreateContext) {

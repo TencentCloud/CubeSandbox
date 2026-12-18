@@ -67,6 +67,9 @@ type EffectiveDNSConfig struct {
 	Servers  []string
 	Searches []string
 	Options  []string
+	// ServersFromRequest distinguishes explicit servers from guest defaults,
+	// even when the addresses happen to match.
+	ServersFromRequest bool
 }
 
 // AnnotationLines returns entries for the cube.sandbox.dns annotation.
@@ -254,18 +257,11 @@ func ResolveEffectiveDNSConfig(req *cubebox.RunCubeSandboxRequest) (EffectiveDNS
 	})
 
 	return EffectiveDNSConfig{
-		Servers:  append([]string(nil), servers...),
-		Searches: append([]string(nil), searches...),
-		Options:  append([]string(nil), options...),
+		Servers:            append([]string(nil), servers...),
+		Searches:           append([]string(nil), searches...),
+		Options:            append([]string(nil), options...),
+		ServersFromRequest: len(requestServers) != 0,
 	}, nil
-}
-
-func ResolveEffectiveDNSServers(req *cubebox.RunCubeSandboxRequest) ([]string, error) {
-	cfg, err := ResolveEffectiveDNSConfig(req)
-	if err != nil {
-		return nil, err
-	}
-	return append([]string(nil), cfg.Servers...), nil
 }
 
 func genHostsFileWithHostName(hostname string, hosts []*cubebox.HostAlias) ([]byte, error) {

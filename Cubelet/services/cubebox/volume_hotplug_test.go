@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	bolt "go.etcd.io/bbolt"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/capability"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
@@ -24,6 +25,157 @@ import (
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
+
+func TestHotplugBindingConcurrentOriginalRequestRead(t *testing.T) {
+	sb := newCubeboxWithStatusForTest("sb-hotplug-race", cubeboxstore.Status{StartedAt: 1})
+	initial := resumeReplaceRequest(sb.ID)
+	sb.FirstContainer().Config = initial.Containers[0]
+	require.NoError(t, sb.SetOriginalRequest(initial))
+	stop, done, ready := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		close(ready)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if _, err := sb.CopyOriginalRequest(); err != nil {
+					t.Errorf("read original request during hotplug: %v", err)
+					return
+				}
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	<-ready
+	for i := 0; i < 32; i++ {
+		payload := hotplugVolumePayload{VolumeID: fmt.Sprintf("data-%d", i), ContainerPath: fmt.Sprintf("/data/%d", i), Driver: "cos"}
+		changed, err := mergeHotplugBinding(sb, payload)
+		require.NoError(t, err)
+		require.True(t, changed)
+		require.NoError(t, hotplugBindingConflict(sb, payload))
+		changed, err = mergeHotplugBinding(sb, payload)
+		require.NoError(t, err)
+		require.False(t, changed)
+	}
+	latest, err := sb.CopyOriginalRequest()
+	require.NoError(t, err)
+	require.Len(t, latest.GetVolumes(), 32)
+	require.Len(t, requestMounts(latest), 32)
+}
+
+func TestHotplugBindingConcurrentSnapshots(t *testing.T) {
+	sb := newCubeboxWithStatusForTest("sb-hotplug-snapshot", cubeboxstore.Status{StartedAt: 1})
+	initial := resumeReplaceRequest(sb.ID)
+	ctr := sb.FirstContainer()
+	ctr.Config = initial.Containers[0]
+	config := ctr.Config
+	sb.AddAnnotations(map[string]string{"unrelated": "kept"})
+	require.NoError(t, sb.SetOriginalRequest(initial))
+	db, err := utils.NewCubeStoreExt(t.TempDir(), "hotplug.db", 1, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	store := cubeboxstore.NewStore(db)
+	store.Add(sb)
+	require.NoError(t, store.Sync(sb.ID))
+
+	checkSnapshot := func(snapshot *cubeboxstore.CubeBox) {
+		t.Helper()
+		original, err := snapshot.CopyOriginalRequest()
+		require.NoError(t, err)
+		require.NotNil(t, original)
+		mounts := snapshot.FirstContainer().Config.GetVolumeMounts()
+		require.Len(t, mounts, len(snapshot.Volumes))
+		require.Len(t, original.GetVolumes(), len(snapshot.Volumes))
+		require.Len(t, requestMounts(original), len(mounts))
+		for i, volume := range snapshot.Volumes {
+			require.True(t, proto.Equal(volume, original.Volumes[i]))
+			require.True(t, proto.Equal(mounts[i], requestMounts(original)[i]))
+			require.Equal(t, volume.GetName(), mounts[i].GetName())
+		}
+		for _, key := range []string{cubebox.AnnotationPluginVolumeSources, annotationPluginVolumeMounts} {
+			require.Equal(t, original.GetAnnotations()[key], snapshot.Annotations[key])
+		}
+		sources, err := decodePluginSources(snapshot.Annotations)
+		require.NoError(t, err)
+		require.Len(t, sources, len(snapshot.Volumes))
+		bindings, err := decodePluginMounts(snapshot.Annotations)
+		require.NoError(t, err)
+		require.Len(t, bindings, len(mounts))
+		require.Equal(t, "kept", snapshot.Annotations["unrelated"])
+	}
+
+	var attachErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 32; i++ {
+			payload := hotplugVolumePayload{
+				VolumeID: fmt.Sprintf("data-%d", i), ContainerPath: fmt.Sprintf("/data/%d", i),
+				Driver: "cos", PrivateData: "snapshot-secret", ReadOnly: i%2 == 0,
+			}
+			if _, attachErr = mergeHotplugBinding(sb, payload); attachErr != nil {
+				return
+			}
+			if _, attachErr = mergeHotplugBinding(sb, payload); attachErr != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		<-done
+		require.NoError(t, attachErr)
+	}()
+
+	for i := 0; i < 32; i++ {
+		require.NoError(t, store.Sync(sb.ID))
+		raw, err := db.Get(cubeboxstore.DBBucketSandbox, sb.ID)
+		require.NoError(t, err)
+		var saved cubeboxstore.CubeBox
+		require.NoError(t, json.Unmarshal(raw, &saved))
+		checkSnapshot(&saved)
+		checkSnapshot(sb.DeepCopy())
+		original, err := sb.CopyOriginalRequest()
+		require.NoError(t, err)
+		require.Len(t, requestMounts(original), len(original.GetVolumes()))
+		logged := sb.RedactForLog()
+		raw, err = json.Marshal(logged)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), "snapshot-secret")
+		require.Empty(t, logged.OriginalRequest)
+		require.Equal(t, "1", ctr.Config.GetResources().GetCpu())
+		require.Same(t, config, ctr.Config)
+	}
+}
+
+func TestHotplugBindingRejectsInvalidOriginalRequestBeforePublishing(t *testing.T) {
+	for _, name := range []string{"corrupt", "conflicting"} {
+		t.Run(name, func(t *testing.T) {
+			sb := newCubeboxWithStatusForTest("sb-hotplug-invalid", cubeboxstore.Status{StartedAt: 1})
+			initial := resumeReplaceRequest(sb.ID)
+			sb.FirstContainer().Config = initial.Containers[0]
+			sb.AddAnnotations(map[string]string{"unrelated": "kept"})
+			payload := hotplugVolumePayload{VolumeID: "data", ContainerPath: "/data", Driver: "cos"}
+			if name == "corrupt" {
+				sb.OriginalRequest = []byte{0xff}
+			} else {
+				initial.Volumes = []*cubebox.Volume{{Name: "data"}}
+				initial.Containers[0].VolumeMounts = []*cubebox.VolumeMounts{{Name: "data", ContainerPath: "/elsewhere"}}
+				require.NoError(t, sb.SetOriginalRequest(initial))
+				sb.FirstContainer().Config = resumeReplaceRequest(sb.ID).Containers[0]
+			}
+			before := append([]byte(nil), sb.OriginalRequest...)
+			changed, err := mergeHotplugBinding(sb, payload)
+			require.Error(t, err)
+			require.False(t, changed)
+			require.Equal(t, before, sb.OriginalRequest)
+			require.Empty(t, sb.Volumes)
+			require.Empty(t, sb.FirstContainer().Config.GetVolumeMounts())
+			require.Equal(t, map[string]string{"unrelated": "kept"}, sb.Annotations)
+		})
+	}
+}
 
 func TestApplyVolumeBindingRecordsColdStart(t *testing.T) {
 	var volumes []*cubebox.Volume

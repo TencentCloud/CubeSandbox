@@ -260,15 +260,6 @@ func splitNodeIDsAndKV(args []string) ([]string, map[string]string, error) {
 	return nodeIDs, labels, nil
 }
 
-func initNodeHTTP(c *cli.Context) error {
-	serverList = getServerAddrs(c)
-	if len(serverList) == 0 {
-		return errors.New("no server addr")
-	}
-	port = c.GlobalString("port")
-	return nil
-}
-
 func getNode(c *cli.Context, nodeID string) (*model.SchedulerNode, error) {
 	id := uuid.New().String()
 	host, err := pickHost()

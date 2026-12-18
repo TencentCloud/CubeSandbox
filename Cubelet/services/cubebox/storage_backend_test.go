@@ -6,7 +6,6 @@ package cubebox
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,8 +25,8 @@ func TestResolveRequestStorageBackend(t *testing.T) {
 	}{
 		{"", cow.BackendXFS, false},
 		{"xfs", cow.BackendXFS, false},
-		{"s3", cow.BackendS3, false},
-		{"S3", cow.BackendS3, false},
+		{"s3", "", true},
+		{"S3", "", true},
 		{"cos", "", true},
 	}
 	for _, tc := range cases {
@@ -57,11 +56,11 @@ func TestStorageBackendFromAnnotations(t *testing.T) {
 	if err != nil || got != cow.BackendXFS {
 		t.Fatalf("empty annotations: got=%q err=%v", got, err)
 	}
-	got, err = storageBackendFromAnnotations(map[string]string{
+	_, err = storageBackendFromAnnotations(map[string]string{
 		constants.MasterAnnotationStorageBackend: "s3",
 	})
-	if err != nil || got != cow.BackendS3 {
-		t.Fatalf("s3 annotation: got=%q err=%v", got, err)
+	if err == nil {
+		t.Fatal("expected error for removed s3 backend annotation")
 	}
 	_, err = storageBackendFromAnnotations(map[string]string{
 		constants.MasterAnnotationStorageBackend: "cos",
@@ -74,24 +73,20 @@ func TestStorageBackendFromAnnotations(t *testing.T) {
 func TestSnapshotDirForRequest(t *testing.T) {
 	t.Parallel()
 	xfsRoot := storage.SnapshotKindRoot(cow.BackendXFS, storage.SnapshotKindNormal)
-	s3Root := storage.SnapshotKindRoot(cow.BackendS3, storage.SnapshotKindNormal)
 	if got := snapshotDirForRequest(cow.BackendXFS, ""); got != xfsRoot {
 		t.Fatalf("xfs default dir=%q want %q", got, xfsRoot)
 	}
 	if got := snapshotDirForRequest(cow.BackendXFS, "/custom/xfs"); got != xfsRoot {
 		t.Fatalf("xfs must ignore paths outside work tree, got %q", got)
 	}
-	if got := snapshotDirForRequest(cow.BackendS3, ""); got != s3Root {
-		t.Fatalf("s3 default dir=%q, want %q", got, s3Root)
-	}
-	if got := snapshotDirForRequest(cow.BackendS3, constants.DefaultSnapshotDir); got != s3Root {
-		t.Fatalf("s3 must not use cubetoolbox snapshot dir, got %q", got)
+	if got := snapshotDirForRequest(cow.BackendXFS, constants.DefaultSnapshotDir); got != xfsRoot {
+		t.Fatalf("xfs must not use cubetoolbox snapshot dir, got %q", got)
 	}
 }
 
 func TestSnapshotWorkLayoutIsBackendAgnostic(t *testing.T) {
 	t.Parallel()
-	backends := []string{cow.BackendXFS, cow.BackendJFS, cow.BackendS3}
+	backends := []string{cow.BackendXFS, cow.BackendJFS}
 	kinds := []string{storage.SnapshotKindNormal, storage.SnapshotKindPause}
 	for _, backend := range backends {
 		for _, kind := range kinds {
@@ -143,7 +138,7 @@ func TestSnapshotWorkLayoutPublishMovesStagedPackage(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "snap-pub")
 	layout := snapshotWorkLayout{
-		Backend:  cow.BackendS3,
+		Backend:  cow.BackendXFS,
 		Kind:     storage.SnapshotKindNormal,
 		Home:     home,
 		TmpHome:  home + ".tmp",
@@ -181,7 +176,7 @@ func TestSnapshotWorkLayoutPublishPropagatesRemoveAllError(t *testing.T) {
 	}
 	// os.RemoveAll on a child beneath a regular file fails with ENOTDIR even as root.
 	layout := snapshotWorkLayout{
-		Backend: cow.BackendS3,
+		Backend: cow.BackendXFS,
 		Home:    filepath.Join(blocker, "snap-pub"),
 		TmpHome: filepath.Join(root, "snap-pub.tmp"),
 	}
@@ -194,219 +189,5 @@ func TestSnapshotWorkLayoutPublishPropagatesRemoveAllError(t *testing.T) {
 	}
 	if _, statErr := os.Stat(layout.TmpHome); statErr != nil {
 		t.Fatalf("staged dir should remain intact when RemoveAll fails: %v", statErr)
-	}
-}
-
-func TestSnapshotWorkLayoutPublishUnmountsStaleMetadataFirst(t *testing.T) {
-	orig := unmountPackageMetadataFn
-	t.Cleanup(func() { unmountPackageMetadataFn = orig })
-
-	root := t.TempDir()
-	home := filepath.Join(root, "snap-mounted")
-	layout := snapshotWorkLayout{
-		Backend:    cow.BackendS3,
-		SnapshotID: "snap-mounted",
-		Home:       home,
-		TmpHome:    home + ".tmp",
-		MetaDir:    filepath.Join(home, storage.SnapshotMetadataDir),
-	}
-	if err := os.MkdirAll(layout.TmpHome, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	var gotBackend, gotID, gotMetaDir string
-	unmountPackageMetadataFn = func(backend, snapshotID, metaDir string) error {
-		gotBackend, gotID, gotMetaDir = backend, snapshotID, metaDir
-		return errors.New("umount busy")
-	}
-
-	err := layout.publish()
-	if err == nil || !strings.Contains(err.Error(), "unmount stale package metadata") {
-		t.Fatalf("expected stale metadata unmount error, got %v", err)
-	}
-	if gotBackend != cow.BackendS3 || gotID != "snap-mounted" || gotMetaDir != layout.MetaDir {
-		t.Fatalf("unexpected unmount args backend=%q id=%q metaDir=%q", gotBackend, gotID, gotMetaDir)
-	}
-	// A failed unmount must not touch the home or the staged dir.
-	if _, statErr := os.Stat(home); statErr != nil {
-		t.Fatalf("existing home %q must survive a failed unmount: %v", home, statErr)
-	}
-	if _, statErr := os.Stat(layout.TmpHome); statErr != nil {
-		t.Fatalf("staged dir %q must survive a failed unmount: %v", layout.TmpHome, statErr)
-	}
-}
-
-func TestFinalizePublishedPackageFatalVsDeferredCleanup(t *testing.T) {
-	t.Run("fatal seal error discards package and catalog", func(t *testing.T) {
-		origFinalize, origDiscard := finalizePublishedPackageFn, discardSealedPackageFn
-		t.Cleanup(func() {
-			finalizePublishedPackageFn, discardSealedPackageFn = origFinalize, origDiscard
-		})
-
-		id := "tpl-finalize-fatal"
-		home := filepath.Join(t.TempDir(), id)
-		metaDir := filepath.Join(home, storage.SnapshotMetadataDir)
-		if err := os.MkdirAll(metaDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := storage.WriteSnapshotCatalogFor(cow.BackendS3, &storage.SnapshotCatalogEntry{
-			SnapshotID:   id,
-			SnapshotPath: home,
-			MetaDir:      metaDir,
-			Backend:      cow.BackendS3,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { storage.DeleteSnapshotCatalogFor(cow.BackendS3, id) })
-
-		finalizePublishedPackageFn = func(context.Context, string, string) (storage.PackageFinalizeResult, error) {
-			return storage.PackageFinalizeResult{}, errors.New("mkfs failed")
-		}
-		discarded := false
-		var discardCtxErr error
-		discardSealedPackageFn = func(ctx context.Context, backend, snapshotID string) error {
-			if backend != cow.BackendS3 || snapshotID != id {
-				t.Fatalf("unexpected discard args backend=%q id=%q", backend, snapshotID)
-			}
-			discarded = true
-			discardCtxErr = ctx.Err()
-			return errors.New("discard busy")
-		}
-		fatalCleanupCalled := false
-		var fatalCleanupCtxErr error
-		deferredCalled := false
-
-		requestCtx, requestCancel := context.WithCancel(context.Background())
-		requestCancel()
-
-		err := finalizePublishedPackage(
-			requestCtx, nil, cow.BackendS3, id, home, true,
-			func(c context.Context) { fatalCleanupCalled = true; fatalCleanupCtxErr = c.Err() },
-			func() { deferredCalled = true },
-		)
-		if err == nil || !strings.Contains(err.Error(), "mkfs failed") {
-			t.Fatalf("expected seal error, got %v", err)
-		}
-		if !fatalCleanupCalled || !discarded {
-			t.Fatalf("expected fatal cleanup and sealed package discard, got cleanup=%v discarded=%v", fatalCleanupCalled, discarded)
-		}
-		if fatalCleanupCtxErr != nil || discardCtxErr != nil {
-			t.Fatalf("cleanup must not inherit the canceled request context: fatal=%v discard=%v", fatalCleanupCtxErr, discardCtxErr)
-		}
-		if deferredCalled {
-			t.Fatal("onCleanupDeferred must not run on fatal seal error")
-		}
-		if _, statErr := os.Stat(home); !os.IsNotExist(statErr) {
-			t.Fatalf("snapshot home %q should be removed on fatal seal error, statErr=%v", home, statErr)
-		}
-		if _, catErr := storage.GetLocalSnapshotFor(context.Background(), cow.BackendS3, id); !errors.Is(catErr, storage.ErrSnapshotCatalogNotFound) {
-			t.Fatalf("catalog should be deleted on fatal seal error, got err=%v", catErr)
-		}
-	})
-
-	t.Run("unpersisted catalog leaves the package unsealed", func(t *testing.T) {
-		origFinalize, origDiscard := finalizePublishedPackageFn, discardSealedPackageFn
-		t.Cleanup(func() {
-			finalizePublishedPackageFn, discardSealedPackageFn = origFinalize, origDiscard
-		})
-
-		id := "tpl-finalize-no-catalog"
-		home := filepath.Join(t.TempDir(), id)
-		if err := os.MkdirAll(filepath.Join(home, storage.SnapshotMetadataDir), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		finalizePublishedPackageFn = func(context.Context, string, string) (storage.PackageFinalizeResult, error) {
-			t.Fatal("sealing must not run without a persisted catalog")
-			return storage.PackageFinalizeResult{}, nil
-		}
-		discardSealedPackageFn = func(context.Context, string, string) error {
-			t.Fatal("nothing was sealed, so nothing may be discarded")
-			return nil
-		}
-
-		err := finalizePublishedPackage(
-			context.Background(), nil, cow.BackendS3, id, home, false,
-			func(context.Context) { t.Fatal("fatal cleanup must not run") },
-			func() { t.Fatal("deferred cleanup must not run") },
-		)
-		if err != nil {
-			t.Fatalf("an unpersisted catalog must not fail the request, got %v", err)
-		}
-		if _, statErr := os.Stat(home); statErr != nil {
-			t.Fatalf("package home %q must be kept for cleanup: %v", home, statErr)
-		}
-	})
-
-	t.Run("deferred post-seal cleanup keeps package intact", func(t *testing.T) {
-		origFinalize, origDiscard := finalizePublishedPackageFn, discardSealedPackageFn
-		t.Cleanup(func() {
-			finalizePublishedPackageFn, discardSealedPackageFn = origFinalize, origDiscard
-		})
-
-		id := "tpl-finalize-deferred"
-		home := filepath.Join(t.TempDir(), id)
-		metaDir := filepath.Join(home, storage.SnapshotMetadataDir)
-		if err := os.MkdirAll(metaDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := storage.WriteSnapshotCatalogFor(cow.BackendS3, &storage.SnapshotCatalogEntry{
-			SnapshotID:   id,
-			SnapshotPath: home,
-			MetaDir:      metaDir,
-			Backend:      cow.BackendS3,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { storage.DeleteSnapshotCatalogFor(cow.BackendS3, id) })
-
-		finalizePublishedPackageFn = func(context.Context, string, string) (storage.PackageFinalizeResult, error) {
-			return storage.PackageFinalizeResult{Sealed: true, CleanupErr: errors.New("resetDir EBUSY")}, nil
-		}
-		discardSealedPackageFn = func(context.Context, string, string) error {
-			t.Fatal("deferred cleanup must not discard sealed package")
-			return nil
-		}
-		deferredCalled := false
-
-		err := finalizePublishedPackage(
-			context.Background(), nil, cow.BackendS3, id, home, true,
-			func(context.Context) { t.Fatal("deferred cleanup must not run fatal cleanup") },
-			func() { deferredCalled = true },
-		)
-		if err != nil {
-			t.Fatalf("expected nil error when only post-seal cleanup failed, got %v", err)
-		}
-		if !deferredCalled {
-			t.Fatal("expected onCleanupDeferred callback to run")
-		}
-		if _, statErr := os.Stat(home); statErr != nil {
-			t.Fatalf("snapshot home %q must be preserved on deferred cleanup: %v", home, statErr)
-		}
-		if _, catErr := storage.GetLocalSnapshotFor(context.Background(), cow.BackendS3, id); catErr != nil {
-			t.Fatalf("catalog must be preserved on deferred cleanup: %v", catErr)
-		}
-	})
-}
-
-func TestCommitStagedMetadataValidationHandlesFsOnlyAndFull(t *testing.T) {
-	t.Parallel()
-	metaWork := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(metaWork, "snapshot"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(metaWork, "metadata.json"), []byte(`{"image":"v1"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(metaWork, "snapshot", "config.json"), []byte(`{"cpus":2}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := storage.ValidateStagedPackage(cow.BackendS3, metaWork, false); err != nil {
-		t.Fatalf("fs-only snapshot without state.json must pass validation: %v", err)
-	}
-	if err := storage.ValidateStagedPackage(cow.BackendS3, metaWork, true); err == nil || !strings.Contains(err.Error(), "state.json") {
-		t.Fatalf("full snapshot without state.json must fail validation, got %v", err)
 	}
 }

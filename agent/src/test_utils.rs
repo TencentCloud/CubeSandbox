@@ -62,6 +62,32 @@ pub mod test_utils {
         };
     }
 
+    // Probe whether the kernel has IPv6 usable in the current network
+    // namespace. Two failure modes must be covered:
+    //
+    // 1. IPv6 compiled out (`CONFIG_IPV6=n`) or disabled on the kernel
+    //    command line (`ipv6.disable=1`): `/proc/net/if_inet6` does not
+    //    exist at all.
+    // 2. Disabled at runtime via `net.ipv6.conf.all.disable_ipv6=1`:
+    //    `/proc/net/if_inet6` still exists (possibly empty) while
+    //    `/proc/sys/net/ipv6/conf/all/disable_ipv6` reads `1`.
+    //
+    // The sysctl check matters for the init netns (where IPv6 addresses are
+    // added to `lo`); a plain "if_inet6 is non-empty" check would be wrong
+    // right after `unshare(CLONE_NEWNET)`, where the file can be empty just
+    // because `lo` is down in the fresh namespace.
+    pub fn ipv6_enabled() -> bool {
+        if std::fs::read_to_string("/proc/net/if_inet6").is_err() {
+            return false;
+        }
+        match std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6") {
+            Ok(value) => value.trim() == "0",
+            // Sysctl missing even though /proc/net/if_inet6 exists: fall back
+            // to the proc entry alone.
+            Err(_) => true,
+        }
+    }
+
     // Probe whether the cgroup filesystem is writable, i.e. whether we can
     // actually create a cgroup. Root inside the builder container sees a
     // read-only /sys/fs/cgroup, so LinuxContainer::new fails even though the

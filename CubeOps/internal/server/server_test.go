@@ -6,6 +6,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -183,6 +184,13 @@ func TestRequestLogger_NonProbeEmitsStat(t *testing.T) {
 	}
 	if tc.buf.Len() == 0 {
 		t.Errorf("stat writer captured 0 bytes; non-probe must emit Trace()")
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(tc.buf.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal stat JSON: %v\nraw: %s", err, tc.buf.String())
+	}
+	if payload["LogLevel"] != "INFO" {
+		t.Errorf("stat LogLevel = %#v, want INFO", payload["LogLevel"])
 	}
 }
 
