@@ -20,6 +20,8 @@ use std::io;
 pub struct Error {
     pub errno: i32,
     pub message: String,
+    /// Optional structured error code for CLI/control-plane consumers.
+    pub code: Option<&'static str>,
     /// Non-zero when the caller should retry after this many nanoseconds.
     /// The request has not been applied, and no reply should be sent yet.
     pub throttle_ns: u64,
@@ -31,14 +33,22 @@ impl Error {
         Self {
             errno: if errno > 0 { errno } else { libc::EIO },
             message: message.into(),
+            code: None,
             throttle_ns: 0,
         }
+    }
+
+    #[inline]
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
     }
 
     pub fn throttle(wait: std::time::Duration) -> Self {
         Self {
             errno: libc::EAGAIN,
             message: "rate limit".into(),
+            code: None,
             throttle_ns: wait.as_nanos().max(1) as u64,
         }
     }

@@ -329,13 +329,19 @@ fn shared_same_as_local(local: &str, shared: &SharedEnd) -> bool {
 }
 
 fn store_error(prefix: &str, mut error: Error) -> Error {
-    error.message = if error.errno == libc::EEXIST {
-        format!("{prefix} already exists")
+    if error.errno == libc::EEXIST {
+        error.message = format!("{prefix} already exists");
+        if error.code.is_none() {
+            error.code = Some("VOLUME_ALREADY_EXISTS");
+        }
     } else if error.errno == libc::ENOENT {
-        format!("{prefix}: not found")
+        error.message = format!("{prefix}: not found");
+        if error.code.is_none() {
+            error.code = Some("VOLUME_NOT_FOUND");
+        }
     } else {
-        format!("{prefix}: {}", error.message)
-    };
+        error.message = format!("{prefix}: {}", error.message);
+    }
     error
 }
 
@@ -650,88 +656,16 @@ fn format_error_json(code: &str, errno: i32, command: Option<&str>, message: &st
     out
 }
 
-fn infer_error_code(errno: i32, msg: &str, command: Option<&str>) -> &'static str {
-    let cmd = command.unwrap_or("");
-    let is_volume_cmd = matches!(
-        cmd,
-        "create"
-            | "import"
-            | "clone"
-            | "sync"
-            | "delete"
-            | "prepare"
-            | "info"
-            | "resize"
-            | "check"
-            | "export"
-            | "mark-shared"
-            | "set-local-flags"
-            | "clear-local-flags"
-            | "attach"
-            | "flush"
-    );
+// Fallback mapping from errno alone — never inspect error message text, so
+// attacker- or user-controlled paths/volume names cannot hijack semantic codes.
+// Specific codes (VOLUME_*, SOURCE_NOT_FOUND, DEVICE_NOT_ATTACHED,
+// METADATA_MISMATCH, RECLAIM_BUSY, CONFIG_*, etc.) are tagged at the error source.
+fn infer_error_code(errno: i32) -> &'static str {
     match errno {
-        libc::EALREADY if msg.contains("already synced") || msg.contains("already full") => {
-            "VOLUME_ALREADY_SYNCED"
-        }
-        libc::EBUSY => {
-            if msg.contains("is mapped") {
-                "VOLUME_MAPPED"
-            } else if msg.contains("reclaim is already running") {
-                "RECLAIM_BUSY"
-            } else if msg.contains("is in use") {
-                "VOLUME_BUSY"
-            } else {
-                "BUSY"
-            }
-        }
-        libc::EEXIST => {
-            if is_volume_cmd && msg.contains("already exists") {
-                "VOLUME_ALREADY_EXISTS"
-            } else {
-                "ALREADY_EXISTS"
-            }
-        }
-        libc::ENOENT => {
-            if msg.contains("no attached device for export")
-                || msg.contains("no attached nvme device matched")
-            {
-                "DEVICE_NOT_ATTACHED"
-            } else if msg.starts_with("connect ") {
-                "DAEMON_UNAVAILABLE"
-            } else if is_volume_cmd && cmd != "clone" {
-                "VOLUME_NOT_FOUND"
-            } else {
-                "NOT_FOUND"
-            }
-        }
-        libc::EIO => {
-            if (msg.contains("metadata") && msg.contains("differs"))
-                || msg.contains("layouts differ")
-                || msg.contains("virtual_size differ")
-            {
-                "METADATA_MISMATCH"
-            } else if msg.contains("byte order does not match")
-                || msg.contains("not a cubestor")
-                || msg.contains("short image")
-                || msg.contains("chunk offsets")
-                || msg.contains("chunk layout")
-                || msg.contains("chunk capacity")
-                || msg.contains("chunk metadata")
-                || msg.contains("chunk CRC region is misaligned")
-                || msg.contains("virtual size exceeds chunk capacity")
-                || msg.contains("allocation page count")
-                || msg.contains("global metadata alignment")
-                || msg.contains("extends past the chunk metadata")
-                || msg.contains("journal flag is set without reserved journal space")
-                || msg.contains("unsupported block size")
-            {
-                "VOLUME_CORRUPT"
-            } else {
-                "IO_ERROR"
-            }
-        }
         libc::EINVAL => "INVALID_ARGUMENT",
+        libc::ENOENT => "NOT_FOUND",
+        libc::EEXIST => "ALREADY_EXISTS",
+        libc::EBUSY => "BUSY",
         libc::EACCES | libc::EPERM => "PERMISSION_DENIED",
         libc::EROFS => "READ_ONLY",
         libc::ENOSPC | libc::EDQUOT => "NO_SPACE",
@@ -760,12 +694,13 @@ fn die_coded(code: &str, errno: i32, msg: impl AsRef<str>) -> ! {
 }
 
 fn die_errno(errno: i32, msg: impl AsRef<str>) -> ! {
-    let text = msg.as_ref();
-    let code = infer_error_code(errno, text, CLI_COMMAND.get().map(String::as_str));
-    die_coded(code, errno, text);
+    die_coded(infer_error_code(errno), errno, msg);
 }
 
 fn die_error(error: Error) -> ! {
+    if let Some(code) = error.code {
+        die_coded(code, error.errno, error.message);
+    }
     die_errno(error.errno, error.message)
 }
 
@@ -793,6 +728,14 @@ fn die_io_coded(code: &str, ctx: impl AsRef<str>, err: io::Error) -> ! {
 
 fn die_io(ctx: impl AsRef<str>, err: io::Error) -> ! {
     let (errno, msg) = format_io_error(ctx, &err);
+    die_errno(errno, msg)
+}
+
+fn die_io_volume(dir: &Path, ctx: impl AsRef<str>, err: io::Error) -> ! {
+    let (errno, msg) = format_io_error(ctx, &err);
+    if errno == libc::ENOENT && dir.is_dir() {
+        die_coded("VOLUME_NOT_FOUND", errno, msg);
+    }
     die_errno(errno, msg)
 }
 
@@ -913,13 +856,12 @@ fn path_join_str(dir: &str, name: &str) -> String {
 fn load_info(fd: RawFd, path: &str) -> CubestorHeader {
     match read_header(fd) {
         Ok(h) => h,
-        Err(e) => die_errno(e.errno, format!("{path}: {e}")),
+        Err(e) => die_error(context(e, path)),
     }
 }
 
 fn load_info_sink(shared: &dyn SharedSink, path: &str) -> CubestorHeader {
-    decode_info_sink(shared, path)
-        .unwrap_or_else(|error| die_errno(error.errno, format!("{path}: {error}")))
+    decode_info_sink(shared, path).unwrap_or_else(|error| die_error(context(error, path)))
 }
 
 // Keep malformed metadata distinct from I/O errors for check's fatal status.
@@ -1111,7 +1053,7 @@ fn lock_nb_or_die(fd: RawFd, path: &str) {
     let t = debug_start();
     match lock_file_try(fd) {
         Ok(true) => account(OP_FLOCK, t),
-        Ok(false) => die_errno(libc::EBUSY, format!("{path} is in use")),
+        Ok(false) => die_coded("VOLUME_BUSY", libc::EBUSY, format!("{path} is in use")),
         Err(e) => die_io(format!("flock {path}"), e),
     }
 }
@@ -1252,7 +1194,7 @@ fn local_replace_block(dir: &str, name: &str) -> cubestor::Result<()> {
         Ok(_) => {}
     }
     if export_name_mapped(name, &[dir]) {
-        Err(Error::ebusy(format!("{path} is mapped to a device")))
+        Err(Error::ebusy(format!("{path} is mapped to a device")).with_code("VOLUME_MAPPED"))
     } else {
         Ok(())
     }
@@ -1272,7 +1214,7 @@ fn replace_unmapped_local(dir: &str, name: &str) -> cubestor::Result<()> {
     .map_err(|e| context(e, format!("open {path}")))?;
     match lock_file_try(fd.as_raw_fd()) {
         Ok(true) => {}
-        Ok(false) => return Err(Error::ebusy(format!("{path} is in use"))),
+        Ok(false) => return Err(Error::ebusy(format!("{path} is in use")).with_code("VOLUME_BUSY")),
         Err(e) => return Err(context(e, format!("flock {path}"))),
     }
     fs::remove_file(&path).map_err(|e| context(e, format!("unlink {path}")))?;
@@ -1302,8 +1244,18 @@ fn open_directory_volume(
 }
 
 fn open_directory_volume_or_die(dir: &str, name: &str, flags: i32) -> OwnedFd {
-    open_directory_volume(dir, name, flags, 0)
-        .unwrap_or_else(|error| die_error(context(error, format!("open {dir}/{name}"))))
+    let store = DirectoryShared::open(Path::new(dir))
+        .unwrap_or_else(|error| die_error(context(error, format!("open {dir}/{name}"))));
+    store
+        .open_file(name, flags, 0)
+        .unwrap_or_else(|error| {
+            let mut err = context(error, format!("open {dir}/{name}"));
+            if err.errno == libc::ENOENT && err.code.is_none() {
+                err.code = Some("VOLUME_NOT_FOUND");
+            }
+            die_error(err)
+        })
+        .into_fd()
 }
 
 fn create_sparse_image(
@@ -1321,7 +1273,9 @@ fn create_sparse_image(
     ) {
         Ok(fd) => fd,
         Err(e) if e.errno == libc::EEXIST => {
-            return Err(Error::eexist(format!("{dest} already exists")));
+            return Err(
+                Error::eexist(format!("{dest} already exists")).with_code("VOLUME_ALREADY_EXISTS")
+            );
         }
         Err(e) => return Err(context(e, format!("create {dest}"))),
     };
@@ -1546,7 +1500,7 @@ fn cmd_create(args: &[String]) {
             die_error(e);
         }
     };
-    if journal_size != 0 && !ERROR_FORMAT_JSON.load(Ordering::Relaxed) {
+    if journal_size != 0 {
         eprintln!(
             "warning: journal recording is not implemented; --journal-size {journal_size} reserves space and sets the journal flag"
         );
@@ -1641,15 +1595,23 @@ fn resize_overlay_image(
         mapped_dirs.push(dir.as_str());
     }
     if export_name_mapped(name, &mapped_dirs) {
-        return Err(Error::ebusy(format!("{name} is mapped to a device")));
+        return Err(
+            Error::ebusy(format!("{name} is mapped to a device")).with_code("VOLUME_MAPPED")
+        );
     }
     let local_path = Path::new(local_dir).join(name);
-    let local_fd = open_path(&local_path, libc::O_RDWR | libc::O_CLOEXEC, 0)
-        .map_err(|e| context(e, format!("open local {name}")))?;
+    let local_fd = open_path(&local_path, libc::O_RDWR | libc::O_CLOEXEC, 0).map_err(|e| {
+        let err = context(e, format!("open local {name}"));
+        if err.errno == libc::ENOENT && Path::new(local_dir).is_dir() {
+            err.with_code("VOLUME_NOT_FOUND")
+        } else {
+            err
+        }
+    })?;
     if !lock_file_try(local_fd.as_raw_fd())
         .map_err(|e| context(e, format!("flock local {name}")))?
     {
-        return Err(Error::ebusy(format!("{name} is in use")));
+        return Err(Error::ebusy(format!("{name} is in use")).with_code("VOLUME_BUSY"));
     }
     let local_info = read_header(local_fd.as_raw_fd())?;
     if (local_info.local_flags & CUBESTOR_L_F_READONLY) != 0 {
@@ -1661,13 +1623,23 @@ fn resize_overlay_image(
     let shared_volume: Box<dyn SharedVolume> = match shared {
         SharedEnd::Directory(dir) => {
             let store = DirectoryShared::open(Path::new(dir))?;
-            store
-                .open_volume(name, true)
-                .map_err(|e| context(e, format!("open shared {name}")))?
+            store.open_volume(name, true).map_err(|e| {
+                let err = context(e, format!("open shared {name}"));
+                if err.errno == libc::ENOENT && err.code.is_none() {
+                    err.with_code("VOLUME_NOT_FOUND")
+                } else {
+                    err
+                }
+            })?
         }
-        SharedEnd::Store(store, _) => store
-            .open_volume(name, true)
-            .map_err(|e| context(e, format!("open shared {name}")))?,
+        SharedEnd::Store(store, _) => store.open_volume(name, true).map_err(|e| {
+            let err = context(e, format!("open shared {name}"));
+            if err.errno == libc::ENOENT && err.code.is_none() {
+                err.with_code("VOLUME_NOT_FOUND")
+            } else {
+                err
+            }
+        })?,
     };
     let shared_info = read_volume_header(shared_volume.as_ref())?;
     shared_volume
@@ -1680,9 +1652,10 @@ fn resize_overlay_image(
         || shared_info.chunk_meta_offset != local_info.chunk_meta_offset
         || shared_info.chunk_meta_bytes != local_info.chunk_meta_bytes
     {
-        return Err(Error::eio(format!(
-            "{name}: local and shared layouts differ"
-        )));
+        return Err(
+            Error::eio(format!("{name}: local and shared layouts differ"))
+                .with_code("METADATA_MISMATCH"),
+        );
     }
     let end = volume_image_len(
         next.chunk_meta_offset,
@@ -2506,7 +2479,9 @@ fn write_imported_image(
     ) {
         Ok(fd) => fd,
         Err(e) if e.errno == libc::EEXIST => {
-            return Err(Error::eexist(format!("{dest} already exists")));
+            return Err(
+                Error::eexist(format!("{dest} already exists")).with_code("VOLUME_ALREADY_EXISTS")
+            );
         }
         Err(e) => return Err(context(e, format!("create {dest}"))),
     };
@@ -2810,6 +2785,7 @@ impl CloneSide {
             Err(e) => {
                 let msg = if e.raw_os_error() == Some(libc::EEXIST) {
                     Error::eexist(format!("{dst_path} already exists"))
+                        .with_code("VOLUME_ALREADY_EXISTS")
                 } else {
                     context(e, format!("create {dst_path}"))
                 };
@@ -3003,7 +2979,11 @@ fn clone_through_store(
         let patch = (template != src_info.cache_template()).then_some(template);
         let local_dst = path_join_str(local_dir, dst_name);
         match fs::symlink_metadata(&local_dst) {
-            Ok(_) => die_errno(libc::EEXIST, format!("{local_dst} already exists")),
+            Ok(_) => die_coded(
+                "VOLUME_ALREADY_EXISTS",
+                libc::EEXIST,
+                format!("{local_dst} already exists"),
+            ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => die_io(format!("stat {local_dst}"), error),
         }
@@ -3186,7 +3166,11 @@ fn cmd_clone(args: &[String]) {
         let patch = (template != src_info.cache_template()).then_some(template);
         let local_dst = path_join_str(local_dir, dst_name);
         match fs::symlink_metadata(&local_dst) {
-            Ok(_) => die_errno(libc::EEXIST, format!("{local_dst} already exists")),
+            Ok(_) => die_coded(
+                "VOLUME_ALREADY_EXISTS",
+                libc::EEXIST,
+                format!("{local_dst} already exists"),
+            ),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => die_io(format!("stat {local_dst}"), e),
         }
@@ -3488,7 +3472,8 @@ fn check_sync_file_length(
         .file_len()
         .unwrap_or_else(|e| die_io(format!("fstat {shared_path}"), e));
     if local_stat.st_size as u64 != shared_len {
-        die_errno(
+        die_coded(
+            "METADATA_MISMATCH",
             libc::EIO,
             format!(
                 "{local_path} and {shared_path} lengths differ: local {} shared {shared_len}",
@@ -3906,11 +3891,16 @@ fn sync_remap_data(
             continue;
         }
         if !is_block(ent) {
-            die_errno(libc::EIO, format!("{local_path}: invalid map entry {ent}"));
+            die_coded(
+                "VOLUME_CORRUPT",
+                libc::EIO,
+                format!("{local_path}: invalid map entry {ent}"),
+            );
         }
         let lblk = block_index(ent);
         if lblk == 0 || lblk > local_info.block_count {
-            die_errno(
+            die_coded(
+                "VOLUME_CORRUPT",
                 libc::EIO,
                 format!("{local_path}: block {lblk} is out of range"),
             );
@@ -3922,7 +3912,8 @@ fn sync_remap_data(
         if is_block(sent) {
             let sblk = block_index(sent);
             if sblk == 0 || sblk > shared_info.block_count {
-                die_errno(
+                die_coded(
+                    "VOLUME_CORRUPT",
                     libc::EIO,
                     format!("{shared_path}: block {sblk} is out of range"),
                 );
@@ -4215,7 +4206,7 @@ fn sync_one(local_dir: &str, shared_dir: &str, name: &str, limiter: &DirectionLi
     let shared_path = path_join_str(shared_dir, name);
 
     let local_fd = open_path(Path::new(&local_path), libc::O_RDWR | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io(format!("open {local_path}"), e));
+        .unwrap_or_else(|e| die_io_volume(Path::new(local_dir), format!("open {local_path}"), e));
     let shared_fd = open_directory_volume_or_die(shared_dir, name, libc::O_RDWR | libc::O_CLOEXEC);
     let shared_io = FdSink(shared_fd.as_raw_fd());
     sync_images(
@@ -4240,7 +4231,7 @@ fn sync_one_store(
     let local_path = path_join_str(local_dir, name);
     let shared_path = format!("{label}/{name}");
     let local_fd = open_path(Path::new(&local_path), libc::O_RDWR | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io(format!("open {local_path}"), e));
+        .unwrap_or_else(|e| die_io_volume(Path::new(local_dir), format!("open {local_path}"), e));
     let volume = store
         .open_volume(name, true)
         .unwrap_or_else(|error| die_error(store_error(&format!("open {shared_path}"), error)));
@@ -4280,7 +4271,11 @@ fn sync_images(
     if local_locked {
         match shared_io.try_lock() {
             Ok(true) => {}
-            Ok(false) => die_errno(libc::EBUSY, format!("{shared_path} is in use")),
+            Ok(false) => die_coded(
+                "VOLUME_BUSY",
+                libc::EBUSY,
+                format!("{shared_path} is in use"),
+            ),
             Err(error) => die_io(format!("flock {shared_path}"), error),
         }
     }
@@ -4291,6 +4286,20 @@ fn sync_images(
     check_sync_file_length(local_fd.as_raw_fd(), shared_io, local_path, shared_path);
     if local_info.sync_state != CUBESTOR_SYNC_UNSYNCED {
         if local_info.sync_state == CUBESTOR_SYNC_SYNCED {
+            if (shared_info.global_flags & CUBESTOR_G_F_FULL) == 0 {
+                die_coded(
+                    "METADATA_MISMATCH",
+                    libc::EIO,
+                    format!("{local_path} is marked synced, but {shared_path} is not full"),
+                );
+            }
+            if shared_info.local_header_present {
+                die_coded(
+                    "METADATA_MISMATCH",
+                    libc::EIO,
+                    format!("{local_path} is marked synced, but {shared_path} has a local header"),
+                );
+            }
             die_coded(
                 "VOLUME_ALREADY_SYNCED",
                 libc::EALREADY,
@@ -4380,11 +4389,16 @@ fn sync_images(
                 continue;
             }
             if !is_block(ent) {
-                die_errno(libc::EIO, format!("{local_path}: invalid map entry {ent}"));
+                die_coded(
+                    "VOLUME_CORRUPT",
+                    libc::EIO,
+                    format!("{local_path}: invalid map entry {ent}"),
+                );
             }
             let blk = block_index(ent);
             if blk == 0 || blk > local_info.block_count {
-                die_errno(
+                die_coded(
+                    "VOLUME_CORRUPT",
                     libc::EIO,
                     format!("{local_path}: block {blk} is out of range"),
                 );
@@ -4779,8 +4793,13 @@ fn open_image(path: &str) -> Option<OwnedFd> {
 }
 
 fn print_image_file(path: &str) {
-    let fd = open_image(path)
-        .unwrap_or_else(|| die_errno(libc::ENOENT, format!("open {path}: not found")));
+    let fd = open_image(path).unwrap_or_else(|| {
+        die_coded(
+            "VOLUME_NOT_FOUND",
+            libc::ENOENT,
+            format!("open {path}: not found"),
+        )
+    });
     print_open_image(path, &fd);
 }
 
@@ -4807,8 +4826,13 @@ fn cmd_info_one(args: &[String], family: DirFamily) {
     check_valid_name(name);
     let path = path_join_str(dir, name);
     if parsed.size_only {
-        let fd = open_image(&path)
-            .unwrap_or_else(|| die_errno(libc::ENOENT, format!("open {path}: not found")));
+        let fd = open_image(&path).unwrap_or_else(|| {
+            die_coded(
+                "VOLUME_NOT_FOUND",
+                libc::ENOENT,
+                format!("open {path}: not found"),
+            )
+        });
         println!("{}", image_virtual_size(&path, &fd));
         return;
     }
@@ -4830,12 +4854,20 @@ fn cmd_info_overlay(name: &str, local_dir: &str, shared_dir: &str, size_only: bo
             println!("{}", image_virtual_size(&shared_path, &shared));
             return;
         }
-        die_errno(libc::ENOENT, format!("info: {name} not found"));
+        die_coded(
+            "VOLUME_NOT_FOUND",
+            libc::ENOENT,
+            format!("info: {name} not found"),
+        );
     }
     let local = open_image(&local_path);
     let shared = open_image(&shared_path);
     if local.is_none() && shared.is_none() {
-        die_errno(libc::ENOENT, format!("info: {name} not found"));
+        die_coded(
+            "VOLUME_NOT_FOUND",
+            libc::ENOENT,
+            format!("info: {name} not found"),
+        );
     }
     print_info_layer("local", &local_path, local);
     print_info_layer("shared", &shared_path, shared);
@@ -4892,7 +4924,11 @@ fn cmd_info_store(
         Err(error) => die_error(store_error(&format!("open {shared_path}"), error)),
     };
     if local.is_none() && shared.is_none() {
-        die_errno(libc::ENOENT, format!("info: {name} not found"));
+        die_coded(
+            "VOLUME_NOT_FOUND",
+            libc::ENOENT,
+            format!("info: {name} not found"),
+        );
     }
     if size_only {
         let local_size = local.as_ref().map(|fd| image_virtual_size(&local_path, fd));
@@ -4902,7 +4938,8 @@ fn cmd_info_store(
                 .virtual_size
         });
         let size = match (local_size, shared_size) {
-            (Some(local_size), Some(shared_size)) if local_size != shared_size => die_errno(
+            (Some(local_size), Some(shared_size)) if local_size != shared_size => die_coded(
+                "METADATA_MISMATCH",
                 libc::EIO,
                 format!("info: {name} local and shared virtual_size differ"),
             ),
@@ -5004,11 +5041,20 @@ fn mark_shared_one(path: &str) -> (u32, u32) {
     if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
         let dirs: Vec<&str> = p.parent().and_then(|d| d.to_str()).into_iter().collect();
         if export_name_mapped(name, &dirs) {
-            die_errno(libc::EBUSY, format!("{name} is mapped to a device"));
+            die_coded(
+                "VOLUME_MAPPED",
+                libc::EBUSY,
+                format!("{name} is mapped to a device"),
+            );
         }
     }
-    let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+    let fd = open_path(p, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap_or_else(|e| {
+        die_io_volume(
+            p.parent().unwrap_or(Path::new("")),
+            format!("open {path}"),
+            e,
+        )
+    });
     lock_nb_or_die(fd.as_raw_fd(), path);
 
     let info = load_info(fd.as_raw_fd(), path);
@@ -5128,11 +5174,21 @@ fn set_local_flags_one(path: &str, mask: u64, clear: bool) {
     if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
         let dirs: Vec<&str> = p.parent().and_then(|d| d.to_str()).into_iter().collect();
         if export_name_mapped(name, &dirs) {
-            die_errno(libc::EBUSY, format!("{name} is mapped to a device"));
+            die_coded(
+                "VOLUME_MAPPED",
+                libc::EBUSY,
+                format!("{name} is mapped to a device"),
+            );
         }
     }
-    let fd = open_path(p, libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+    let fd =
+        open_path(p, libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0).unwrap_or_else(|e| {
+            die_io_volume(
+                p.parent().unwrap_or(Path::new("")),
+                format!("open {path}"),
+                e,
+            )
+        });
     let st = fstat_fd(fd.as_raw_fd()).unwrap_or_else(|e| die_io(format!("fstat {path}"), e));
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         die(format!("{path} is not a regular file"));
@@ -5428,7 +5484,7 @@ fn lock_volume_file_for_delete(dir: &str, name: &str) -> cubestor::Result<Option
     .map_err(|e| context(e, format!("open {path}")))?;
     match lock_file_try(fd.as_raw_fd()) {
         Ok(true) => Ok(Some(fd)),
-        Ok(false) => Err(Error::ebusy(format!("{path} is in use"))),
+        Ok(false) => Err(Error::ebusy(format!("{path} is in use")).with_code("VOLUME_BUSY")),
         Err(e) => Err(context(e, format!("flock {path}"))),
     }
 }
@@ -5450,7 +5506,11 @@ fn delete_through_store(
     let mapped_dirs = local_dir.into_iter().collect::<Vec<_>>();
     for &name in names {
         if export_name_mapped(name, &mapped_dirs) {
-            die_errno(libc::EBUSY, format!("{name} is mapped to a device"));
+            die_coded(
+                "VOLUME_MAPPED",
+                libc::EBUSY,
+                format!("{name} is mapped to a device"),
+            );
         }
         let shared_path = format!("{label}/{name}");
         // Match the directory path: lock local first, and do not take a remote
@@ -5466,7 +5526,11 @@ fn delete_through_store(
                 Ok(volume) => {
                     match volume.lock_exclusive(true) {
                         Ok(true) => {}
-                        Ok(false) => die_errno(libc::EBUSY, format!("{shared_path} is in use")),
+                        Ok(false) => die_coded(
+                            "VOLUME_BUSY",
+                            libc::EBUSY,
+                            format!("{shared_path} is in use"),
+                        ),
                         Err(error) => die_io(format!("flock {shared_path}"), error),
                     }
                     Some(volume)
@@ -5499,11 +5563,16 @@ fn delete_through_store(
         }
         if !shared_gone && !local_gone {
             match local_dir {
-                Some(local) => die_errno(
+                Some(local) => die_coded(
+                    "VOLUME_NOT_FOUND",
                     libc::ENOENT,
                     format!("{shared_path} and {local}/{name} do not exist"),
                 ),
-                None => die_errno(libc::ENOENT, format!("{shared_path} does not exist")),
+                None => die_coded(
+                    "VOLUME_NOT_FOUND",
+                    libc::ENOENT,
+                    format!("{shared_path} does not exist"),
+                ),
             }
         }
         if shared_gone {
@@ -5561,7 +5630,11 @@ fn cmd_delete(args: &[String]) {
     }
     for &n in &names {
         if export_name_mapped(n, &mapped_dirs) {
-            die_errno(libc::EBUSY, format!("{n} is mapped to a device"));
+            die_coded(
+                "VOLUME_MAPPED",
+                libc::EBUSY,
+                format!("{n} is mapped to a device"),
+            );
         }
         // Lock the local image before deleting either side in overlay mode so a
         // busy local volume fails before its shared baseline is removed.
@@ -5590,11 +5663,16 @@ fn cmd_delete(args: &[String]) {
         }
         if !shared_gone && !local_gone {
             match local_dir {
-                Some(local) => die_errno(
+                Some(local) => die_coded(
+                    "VOLUME_NOT_FOUND",
                     libc::ENOENT,
                     format!("{dir}/{n} and {local}/{n} do not exist"),
                 ),
-                None => die_errno(libc::ENOENT, format!("{dir}/{n} does not exist")),
+                None => die_coded(
+                    "VOLUME_NOT_FOUND",
+                    libc::ENOENT,
+                    format!("{dir}/{n} does not exist"),
+                ),
             }
         }
         if shared_gone {
@@ -5765,7 +5843,7 @@ fn open_diff_side(path: &str) -> DiffSide {
                 map,
             }
         }
-        Err(e) if peek_cubestor_magic(fd.as_raw_fd()) => die_errno(e.errno, format!("{path}: {e}")),
+        Err(e) if peek_cubestor_magic(fd.as_raw_fd()) => die_error(context(e, path)),
         Err(_) => DiffSide::Raw {
             path: path.to_string(),
             fd,
@@ -5854,7 +5932,7 @@ fn diff_overlay_layer(name: &str, local_dir: &str, shared_dir: &str) {
     let local_path = path_join_str(local_dir, name);
     let shared_path = path_join_str(shared_dir, name);
     let local_fd = open_path(Path::new(&local_path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io(format!("open {local_path}"), e));
+        .unwrap_or_else(|e| die_io_volume(Path::new(local_dir), format!("open {local_path}"), e));
     let shared_fd =
         open_directory_volume_or_die(shared_dir, name, libc::O_RDONLY | libc::O_CLOEXEC);
     let local_info = load_info(local_fd.as_raw_fd(), &local_path);
@@ -5900,7 +5978,11 @@ fn diff_overlay_layer(name: &str, local_dir: &str, shared_dir: &str) {
                 "local-data"
             }
         } else {
-            die_errno(libc::EIO, format!("{local_path}: invalid map entry {ent}"));
+            die_coded(
+                "VOLUME_CORRUPT",
+                libc::EIO,
+                format!("{local_path}: invalid map entry {ent}"),
+            );
         };
         let local_bytes = if ent == CUBESTOR_ZERO {
             local_block[..len].fill(0);
@@ -6005,11 +6087,19 @@ fn reject_bad_map(fd: RawFd, info: &CubestorHeader, path: &str, shared_alloc: Op
                 continue;
             }
             if !is_block(ent) {
-                die_errno(libc::EIO, format!("{path}: invalid map entry {ent}"));
+                die_coded(
+                    "VOLUME_CORRUPT",
+                    libc::EIO,
+                    format!("{path}: invalid map entry {ent}"),
+                );
             }
             let blk = block_index(ent);
             if blk == 0 || blk > info.block_count || seen[blk as usize] {
-                die_errno(libc::EIO, format!("{path}: block {blk} is out of range"));
+                die_coded(
+                    "VOLUME_CORRUPT",
+                    libc::EIO,
+                    format!("{path}: block {blk} is out of range"),
+                );
             }
             let alloc_pages = alloc_page_count(info.nentries, info.block_size);
             let loaded_here = cubestor::backend::overlay::format::alloc_prefix_pages(
@@ -6022,15 +6112,16 @@ fn reject_bad_map(fd: RawFd, info: &CubestorHeader, path: &str, shared_alloc: Op
             if outside {
                 match shared_bits {
                 Some(bits) if alloc_test(bits, blk) => {}
-                Some(_) => die_errno(libc::EIO, format!(
+                Some(_) => die_coded("VOLUME_CORRUPT", libc::EIO, format!(
                     "{path}: block {blk} is outside the loaded allocation prefix and missing from the shared allocation bitmap"
                 )),
-                None => die_errno(libc::EIO, format!(
+                None => die_coded("VOLUME_CORRUPT", libc::EIO, format!(
                     "{path}: block {blk} is outside the loaded allocation prefix"
                 )),
             }
             } else if !alloc_test(&alloc[alloc_start..alloc_start + bitmap_len], blk) {
-                die_errno(
+                die_coded(
+                    "VOLUME_CORRUPT",
                     libc::EIO,
                     format!("{path}: block {blk} is missing from the allocation bitmap"),
                 );
@@ -6042,7 +6133,8 @@ fn reject_bad_map(fd: RawFd, info: &CubestorHeader, path: &str, shared_alloc: Op
 
 fn check_overlay_store(local_dir: &str, store: &dyn SharedStore, name: &str, fix: bool) -> ! {
     if fix && export_name_mapped(name, &[local_dir]) {
-        die_errno(
+        die_coded(
+            "VOLUME_MAPPED",
             libc::EBUSY,
             format!("{name} is mapped; detach it before check --fix"),
         );
@@ -6198,7 +6290,8 @@ fn cmd_check(args: &[String], backend: Option<&str>) {
                     .collect::<Vec<_>>(),
             };
             if export_name_mapped(name, &dirs) {
-                die_errno(
+                die_coded(
+                    "VOLUME_MAPPED",
                     libc::EBUSY,
                     format!("{name} is mapped; detach it before check --fix"),
                 );
@@ -6476,8 +6569,14 @@ struct ExportImage {
 }
 
 fn open_export_image(path: &str) -> ExportImage {
-    let fd = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+    let p = Path::new(path);
+    let fd = open_path(p, libc::O_RDONLY | libc::O_CLOEXEC, 0).unwrap_or_else(|e| {
+        die_io_volume(
+            p.parent().unwrap_or(Path::new("")),
+            format!("open {path}"),
+            e,
+        )
+    });
     let info = load_info(fd.as_raw_fd(), path);
     let map = load_map_or_die(fd.as_raw_fd(), &info, path);
     ExportImage {
@@ -6866,7 +6965,8 @@ fn cmd_export(args: &[String], overlay: bool) {
             || local.info.block_size != shared.info.block_size
             || local.info.nentries != shared.info.nentries
         {
-            die_errno(
+            die_coded(
+                "METADATA_MISMATCH",
                 libc::EIO,
                 format!("{local_path} and {shared_path} metadata differs"),
             );
@@ -7721,8 +7821,9 @@ fn materialize_local(
                 ready_local_info(local_fd.as_raw_fd(), &local_path, name, &local_stat)
             {
                 check_prepared_options(&local_path, &local_info, cache, extra_local_flags);
-                let shared_meta = fs::metadata(&shared_path)
-                    .unwrap_or_else(|e| die_io(format!("open {shared_path}"), e));
+                let shared_meta = fs::metadata(&shared_path).unwrap_or_else(|e| {
+                    die_io_volume(Path::new(shared_dir), format!("open {shared_path}"), e)
+                });
                 if local_stat.st_dev == shared_meta.dev() && local_stat.st_ino == shared_meta.ino()
                 {
                     die(format!("{local_path} and {shared_path} are the same file"));
@@ -7740,7 +7841,7 @@ fn materialize_local(
     };
 
     let shared_fd = open_path(Path::new(&shared_path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io(format!("open {shared_path}"), e));
+        .unwrap_or_else(|e| die_io_volume(Path::new(shared_dir), format!("open {shared_path}"), e));
     let shared_info = load_info(shared_fd.as_raw_fd(), &shared_path);
     cache
         .validate_block_size(shared_info.block_size, shared_info.global_cache_policy)
@@ -7755,11 +7856,19 @@ fn materialize_local(
                 die(format!("{local_path} and {shared_path} are the same file"));
             }
             if export_name_mapped(name, &[local_dir]) {
-                die_errno(libc::EBUSY, format!("{local_path} is mapped to a device"));
+                die_coded(
+                    "VOLUME_MAPPED",
+                    libc::EBUSY,
+                    format!("{local_path} is mapped to a device"),
+                );
             }
             match lock_file_try(local_fd.as_raw_fd()) {
                 Ok(true) => {}
-                Ok(false) => die_errno(libc::EBUSY, format!("{local_path} is in use")),
+                Ok(false) => die_coded(
+                    "VOLUME_BUSY",
+                    libc::EBUSY,
+                    format!("{local_path} is in use"),
+                ),
                 Err(e) => die_io(format!("flock {local_path}"), e),
             }
             drop(local_fd);
@@ -7787,7 +7896,11 @@ fn materialize_local(
                 advise_map_and_alloc(shared_fd.as_raw_fd(), &shared_info);
                 return;
             }
-            die_errno(libc::EEXIST, format!("{local_path} already exists"));
+            die_coded(
+                "VOLUME_ALREADY_EXISTS",
+                libc::EEXIST,
+                format!("{local_path} already exists"),
+            );
         }
         Err(e) => die_io(format!("create {local_path}"), e),
     };
@@ -7990,7 +8103,11 @@ fn prepare_store_export(
         match store.open_volume(name, false) {
             Ok(_) => {}
             Err(error) if error.errno == libc::ENOENT => {
-                die_errno(libc::ENOENT, format!("open {label}/{name}: not found"));
+                die_coded(
+                    "VOLUME_NOT_FOUND",
+                    libc::ENOENT,
+                    format!("open {label}/{name}: not found"),
+                );
             }
             Err(error) => die_error(store_error(&format!("open {label}/{name}"), error)),
         }
@@ -9129,9 +9246,13 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
     // so we never destroy a live or non-cubestor ublk device without flushing.
     let Some(b) = binding else {
         if daemon_live {
-            die_errno(libc::ENOENT, format!(
-                "detach {path}: ublkb{dev_id} is not attached on daemon {endpoint} and no cubestor ublk binding exists"
-            ));
+            die_coded(
+                "DEVICE_NOT_ATTACHED",
+                libc::ENOENT,
+                format!(
+                    "detach {path}: ublkb{dev_id} is not attached on daemon {endpoint} and no cubestor ublk binding exists"
+                ),
+            );
         }
         die_errno(libc::ECONNREFUSED, format!(
             "detach {path}: daemon at {endpoint} is unreachable and no cubestor ublk binding exists for ublkb{dev_id}"
@@ -11088,7 +11209,11 @@ fn cmd_local_resize(args: &[String]) {
     check_valid_name(name);
     let bytes = parse_size(size).unwrap_or_else(|e| die_error(e));
     if export_name_mapped(name, &[dir]) {
-        die_errno(libc::EBUSY, format!("{name} is mapped to a device"));
+        die_coded(
+            "VOLUME_MAPPED",
+            libc::EBUSY,
+            format!("{name} is mapped to a device"),
+        );
     }
     cubestor::backend::local::resize(Path::new(dir), name, bytes).unwrap_or_else(|e| die_error(e));
 }
@@ -11138,12 +11263,7 @@ fn cmd_local_clone(args: &[String]) {
         cache,
         readonly,
     )
-    .unwrap_or_else(|e| {
-        if e.errno == libc::ENOENT && e.message.starts_with(&format!("open {src}:")) {
-            die_coded("SOURCE_NOT_FOUND", e.errno, e.message);
-        }
-        die_error(e)
-    });
+    .unwrap_or_else(|e| die_error(e));
 }
 
 fn cmd_local_sync(args: &[String]) {
@@ -11176,7 +11296,7 @@ fn cmd_local_sync(args: &[String]) {
     check_valid_name(name);
     let path = path_join_str(dir, name);
     let fd = open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+        .unwrap_or_else(|e| die_io_volume(Path::new(dir), format!("open {path}"), e));
     drop(fd);
     say!("synced {name}");
 }
@@ -11202,7 +11322,11 @@ fn cmd_local_delete(args: &[String]) {
     };
     check_valid_name(name);
     if export_name_mapped(name, &[dir]) {
-        die_errno(libc::EBUSY, format!("{name} is mapped to a device"));
+        die_coded(
+            "VOLUME_MAPPED",
+            libc::EBUSY,
+            format!("{name} is mapped to a device"),
+        );
     }
     cubestor::backend::local::delete(Path::new(dir), name).unwrap_or_else(|e| die_error(e));
 }
@@ -11742,30 +11866,26 @@ fn main() {
         }
     }
     // Pre-scan --error-format so errors in earlier global options also honor JSON mode.
+    // Any explicit CLI --error-format overrides CUBESTORCLI_ERROR_FORMAT, even when invalid.
     let mut cli_error_format_set = false;
     {
         let mut i = 0;
         while i < raw_args.len() {
             if raw_args[i] == "--error-format" {
+                cli_error_format_set = true;
                 if let Some(val) = raw_args.get(i + 1) {
                     if let Some(json) = parse_error_format(val) {
                         ERROR_FORMAT_JSON.store(json, Ordering::Relaxed);
-                        cli_error_format_set = true;
                     }
                     i += 1;
                 }
             } else if let Some(val) = raw_args[i].strip_prefix("--error-format=") {
+                cli_error_format_set = true;
                 if let Some(json) = parse_error_format(val) {
                     ERROR_FORMAT_JSON.store(json, Ordering::Relaxed);
-                    cli_error_format_set = true;
                 }
             }
             i += 1;
-        }
-    }
-    if !cli_error_format_set {
-        if let Some(err) = env_error_format_err {
-            die(err);
         }
     }
 
@@ -11838,6 +11958,12 @@ fn main() {
 
     if is_diff_command(&filtered) {
         DIFF_MODE.store(true, Ordering::Relaxed);
+    }
+
+    if !cli_error_format_set && !help_requested(&filtered) && !version_requested(&filtered) {
+        if let Some(err) = env_error_format_err {
+            die(err);
+        }
     }
 
     if let Some(path) = config_path {
@@ -12606,26 +12732,20 @@ end
     }
 
     #[test]
-    fn infer_error_code_does_not_misclassify_io_errors_or_clone_dirs() {
-        assert_eq!(
-            infer_error_code(libc::EIO, "read header: Input/output error", Some("info")),
-            "IO_ERROR"
-        );
-        assert_eq!(
-            infer_error_code(libc::EIO, "not a cubestor image", Some("info")),
-            "VOLUME_CORRUPT"
-        );
-        assert_eq!(
-            infer_error_code(libc::ENOENT, "stat /missing: No such file", Some("clone")),
-            "NOT_FOUND"
-        );
-        assert_eq!(
-            infer_error_code(
-                libc::ENOENT,
-                "no attached nvme device matched",
-                Some("detach")
-            ),
-            "DEVICE_NOT_ATTACHED"
-        );
+    fn infer_error_code_maps_strictly_by_errno() {
+        assert_eq!(infer_error_code(libc::EINVAL), "INVALID_ARGUMENT");
+        assert_eq!(infer_error_code(libc::ENOENT), "NOT_FOUND");
+        assert_eq!(infer_error_code(libc::EEXIST), "ALREADY_EXISTS");
+        assert_eq!(infer_error_code(libc::EBUSY), "BUSY");
+        assert_eq!(infer_error_code(libc::EACCES), "PERMISSION_DENIED");
+        assert_eq!(infer_error_code(libc::EPERM), "PERMISSION_DENIED");
+        assert_eq!(infer_error_code(libc::EROFS), "READ_ONLY");
+        assert_eq!(infer_error_code(libc::ENOSPC), "NO_SPACE");
+        assert_eq!(infer_error_code(libc::EDQUOT), "NO_SPACE");
+        assert_eq!(infer_error_code(libc::ENOTSUP), "UNSUPPORTED");
+        assert_eq!(infer_error_code(libc::ETIMEDOUT), "TIMEOUT");
+        assert_eq!(infer_error_code(libc::ECONNREFUSED), "DAEMON_UNAVAILABLE");
+        assert_eq!(infer_error_code(libc::EIO), "IO_ERROR");
+        assert_eq!(infer_error_code(libc::ESTALE), "IO_ERROR");
     }
 }

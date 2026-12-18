@@ -20,7 +20,9 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Command;
 
-use cubestor::backend::overlay::format::alloc_set;
+use cubestor::backend::overlay::format::{
+    alloc_set, set_global_flag, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE,
+};
 use cubestor::io_util::{
     load_alloc_bitmap, load_map, open_path, pwrite_full, read_header, store_map,
 };
@@ -689,6 +691,272 @@ fn error_format_json_disambiguates_enoent_and_control_plane_errors() {
         override_stderr.starts_with("cubestorcli: ")
             && override_stderr.contains("absent: not found"),
         "{override_stderr}"
+    );
+
+    // Invalid CLI --error-format overrides invalid CUBESTORCLI_ERROR_FORMAT,
+    // and --help / --version ignore invalid CUBESTORCLI_ERROR_FORMAT.
+    let cli_overrides_env = Command::new(env!("CARGO_BIN_EXE_cubestorcli"))
+        .env("CUBESTORCLI_ERROR_FORMAT", "xml")
+        .args([
+            "--error-format=bad",
+            "info",
+            "--dir",
+            local_dir,
+            "--name",
+            "absent",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_overrides_env.status.code(), Some(libc::EINVAL));
+    let cli_override_stderr = String::from_utf8_lossy(&cli_overrides_env.stderr);
+    assert!(
+        cli_override_stderr.contains("--error-format must be text or json, not 'bad'"),
+        "{cli_override_stderr}"
+    );
+    for flag in ["--help", "--version"] {
+        let ok = Command::new(env!("CARGO_BIN_EXE_cubestorcli"))
+            .env("CUBESTORCLI_ERROR_FORMAT", "xml")
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{flag} failed with invalid CUBESTORCLI_ERROR_FORMAT: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
+    // Export destination collision reports ALREADY_EXISTS, not VOLUME_ALREADY_EXISTS.
+    let existing_dest = root.join("existing.raw");
+    fs::write(&existing_dest, b"keep").unwrap();
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "local",
+            "export",
+            "--dir",
+            local_dir,
+            "--name",
+            "disk",
+            "--format",
+            "raw",
+            existing_dest.to_str().unwrap(),
+        ],
+        libc::EEXIST,
+        "ALREADY_EXISTS",
+        "EEXIST",
+        Some("export"),
+        "already exists",
+    );
+
+    // Non-error diff exit 1 does not emit JSON on stderr.
+    let diff_a = root.join("diff-a.raw");
+    let diff_b = root.join("diff-b.raw");
+    fs::write(&diff_a, [0u8; 4096]).unwrap();
+    fs::write(&diff_b, [1u8; 4096]).unwrap();
+    let diff_out = cli(&[
+        "--error-format=json",
+        "diff",
+        diff_a.to_str().unwrap(),
+        diff_b.to_str().unwrap(),
+    ]);
+    assert_eq!(diff_out.status.code(), Some(1));
+    assert!(
+        diff_out.stderr.is_empty(),
+        "diff exit 1 should not write JSON error to stderr: {}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn error_codes_are_not_hijacked_by_directory_or_volume_names() {
+    let root = scratch("error-code-paths");
+    let local = root.join("local");
+    let tricky_mapped = root.join("is mapped");
+    let tricky_layout = root.join("chunk layout");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&tricky_mapped).unwrap();
+    fs::create_dir(&tricky_layout).unwrap();
+    let local_s = local.to_str().unwrap();
+    let mapped_s = tricky_mapped.to_str().unwrap();
+    let layout_s = tricky_layout.to_str().unwrap();
+
+    // Holding flock on a volume inside a directory named "is mapped" must still
+    // classify as VOLUME_BUSY, not VOLUME_MAPPED.
+    expect_ok(&[
+        "create",
+        "--size",
+        "1M",
+        "--dir",
+        mapped_s,
+        "--local-dir",
+        local_s,
+        "--name",
+        "vol",
+    ]);
+    let shared_lock = fs::File::open(tricky_mapped.join("vol")).unwrap();
+    cubestor::io_util::lock_file_ex(shared_lock.as_raw_fd()).unwrap();
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "sync",
+            "--local-dir",
+            local_s,
+            "--shared-dir",
+            mapped_s,
+            "--name",
+            "vol",
+        ],
+        libc::EBUSY,
+        "VOLUME_BUSY",
+        "EBUSY",
+        Some("sync"),
+        "is in use",
+    );
+    drop(shared_lock);
+
+    // An unreadable/0-byte file inside a directory named "chunk layout" triggers
+    // a header read EIO and must classify as IO_ERROR, not VOLUME_CORRUPT.
+    fs::write(tricky_layout.join("empty"), []).unwrap();
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "info",
+            "--dir",
+            layout_s,
+            "--name",
+            "empty",
+        ],
+        libc::EIO,
+        "IO_ERROR",
+        "EIO",
+        Some("info"),
+        "read header",
+    );
+
+    // A full-header malformed image inside the same directory still reports VOLUME_CORRUPT.
+    fs::write(tricky_layout.join("bad"), vec![0u8; 8192]).unwrap();
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "info",
+            "--dir",
+            layout_s,
+            "--name",
+            "bad",
+        ],
+        libc::EIO,
+        "VOLUME_CORRUPT",
+        "EIO",
+        Some("info"),
+        "byte order",
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sync_verifies_shared_full_state_before_reporting_already_synced() {
+    let root = scratch("sync-already-synced");
+    let local = root.join("local");
+    let shared = root.join("shared");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&shared).unwrap();
+    let local_s = local.to_str().unwrap();
+    let shared_s = shared.to_str().unwrap();
+
+    expect_ok(&[
+        "create",
+        "--size",
+        "1M",
+        "--dir",
+        shared_s,
+        "--local-dir",
+        local_s,
+        "--name",
+        "vol",
+    ]);
+    expect_ok(&[
+        "sync",
+        "--local-dir",
+        local_s,
+        "--shared-dir",
+        shared_s,
+        "--name",
+        "vol",
+    ]);
+
+    // Normal repeated sync with a FULL shared layer reports VOLUME_ALREADY_SYNCED.
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "sync",
+            "--local-dir",
+            local_s,
+            "--shared-dir",
+            shared_s,
+            "--name",
+            "vol",
+        ],
+        libc::EALREADY,
+        "VOLUME_ALREADY_SYNCED",
+        "EALREADY",
+        Some("sync"),
+        "is already synced",
+    );
+
+    // If the shared image is replaced with a non-FULL image of the same layout,
+    // sync must report METADATA_MISMATCH rather than VOLUME_ALREADY_SYNCED.
+    let shared_path = shared.join("vol");
+    let mut shared_bytes = fs::read(&shared_path).unwrap();
+    set_global_flag(
+        &mut shared_bytes[..CUBESTOR_HEADER_SIZE],
+        CUBESTOR_G_F_FULL,
+        false,
+    );
+    fs::write(&shared_path, &shared_bytes).unwrap();
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "sync",
+            "--local-dir",
+            local_s,
+            "--shared-dir",
+            shared_s,
+            "--name",
+            "vol",
+        ],
+        libc::EIO,
+        "METADATA_MISMATCH",
+        "EIO",
+        Some("sync"),
+        "is not full",
+    );
+
+    // If the shared image is replaced with a local image (has a local header),
+    // sync must also report METADATA_MISMATCH rather than VOLUME_ALREADY_SYNCED.
+    fs::remove_file(&shared_path).unwrap();
+    expect_ok(&[
+        "local", "create", "--size", "1M", "--dir", shared_s, "--name", "vol",
+    ]);
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "sync",
+            "--local-dir",
+            local_s,
+            "--shared-dir",
+            shared_s,
+            "--name",
+            "vol",
+        ],
+        libc::EIO,
+        "METADATA_MISMATCH",
+        "EIO",
+        Some("sync"),
+        "has a local header",
     );
 
     fs::remove_dir_all(root).unwrap();

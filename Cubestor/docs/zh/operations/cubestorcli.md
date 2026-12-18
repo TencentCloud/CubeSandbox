@@ -34,7 +34,7 @@ cubestorcli --config cubestord.conf local list volume
 同一个 Linux `errno` 可能对应多种不同的业务原因（例如 `ENOENT` 可能是 `--config` 配置文件缺失、目标卷不存在、`import`/`clone` 源文件或源卷不存在、`cubestord` 套接字不可达，或 `detach` 时没有已挂载设备）。面向控制面调用方，`cubestorcli` 提供全局选项 `--error-format=text|json`（也支持环境变量 `CUBESTORCLI_ERROR_FORMAT=text|json`，命令行选项优先级更高）：
 
 - `text`（默认）：继续向标准错误输出 `cubestorcli: <message>`，保持完全向后兼容。
-- `json`：命令失败时向标准错误输出单行 JSON 对象，标准输出和进程退出码保持不变（失败时会跳过 `--debug` 耗时统计输出，确保标准错误是纯净的单行 JSON）：
+- `json`：命令失败时向标准错误输出单行 JSON 对象，标准输出和进程退出码保持不变（失败时会跳过 `--debug` 耗时统计输出，确保标准错误是纯净的单行 JSON）。诸如 `diff` 退出码 `1`（内容不同）和 `check` 退出码 `1`/`2`（检查报告发现问题）属于正常业务结果而非命令错误，不会在标准错误输出 JSON 对象：
 
 ```json
 {"version":1,"code":"VOLUME_NOT_FOUND","errno":2,"errno_name":"ENOENT","command":"info","message":"info: vol1 not found"}
@@ -44,7 +44,7 @@ cubestorcli --config cubestord.conf local list volume
 | --- | --- | --- |
 | `version` | integer | 结构版本号（当前为 `1`）。 |
 | `code` | string | 稳定的语义错误码，供控制面精确分支判断。 |
-| `errno` | integer | 正的 Linux `errno`（无底层 errno 时归一化为 `EIO`）。 |
+| `errno` | integer | 底层正的 Linux `errno`（无底层 errno 时归一化为 `EIO`）。注意当 `errno` 超出 `1..=125`（进程退出码回退为 `EIO` 即 `5`）或 `diff` 模式下 `EPERM`（`1`）映射为 `EACCES`（`13`）时，JSON 中的 `errno` 可能与进程退出码不同。 |
 | `errno_name` | string | POSIX 符号名（如 `ENOENT`、`EBUSY`，非常见值输出 `ERRNO_<N>`）。 |
 | `command` | string（可选） | 触发错误的子命令名（如 `info`、`delete`、`list volume`）；在识别出命令前即报错时省略。 |
 | `message` | string | 人类可读诊断详情（与 `text` 模式内容一致，不含 `cubestorcli: ` 前缀）。 |
@@ -61,23 +61,25 @@ cubestorcli --config cubestord.conf local list volume
 | `VOLUME_ALREADY_EXISTS` | `EEXIST` | 目标卷已存在（`create`、`clone`、`import`、`prepare`）。 |
 | `VOLUME_BUSY` | `EBUSY` | 目标卷正被其他进程持锁占用（`is in use`）。 |
 | `VOLUME_MAPPED` | `EBUSY` | 目标卷仍映射到块设备，需先执行 `detach`。 |
-| `VOLUME_ALREADY_SYNCED` | `EALREADY` | 本地 overlay 卷已完成同步发布。 |
-| `VOLUME_CORRUPT` | `EIO` | 镜像头损坏、截断、未写完或不是有效的 Cubestor 镜像。 |
-| `METADATA_MISMATCH` | `EIO` | overlay 的 local 与 shared 元数据或布局不一致。 |
+| `VOLUME_ALREADY_SYNCED` | `EALREADY` | 本地 overlay 卷已完成同步发布且 shared 层已标记为 `FULL`。 |
+| `VOLUME_CORRUPT` | `EIO` | 磁盘上的镜像头或块映射损坏，或不是有效的 Cubestor 镜像。 |
+| `METADATA_MISMATCH` | `EIO` | overlay 的 local 与 shared 元数据、布局或同步状态不一致（例如 local 标记为已同步而 shared 未标记 `FULL`）。 |
 | `DEVICE_NOT_ATTACHED` | `ENOENT` | `detach` 未找到指定 export 对应的已挂载设备。 |
 | `DAEMON_UNAVAILABLE` | `ENOENT` / `ECONNREFUSED` / `ETIMEDOUT` | 连接 `cubestord` 控制面或前端端点失败。 |
 | `RECLAIM_BUSY` | `EBUSY` | 已有另一个 `reclaim` 进程持有回收锁。 |
 | `NOT_FOUND` | `ENOENT` | 其他路径或目录不存在（例如 `reclaim` 的 `--shared-dir` 缺失）。 |
-| `ALREADY_EXISTS` | `EEXIST` | 其他目标路径已存在。 |
+| `ALREADY_EXISTS` | `EEXIST` | 其他目标路径已存在（例如 `export` 目标文件已存在）。 |
 | `BUSY` | `EBUSY` | 其他资源繁忙错误。 |
 | `PERMISSION_DENIED` | `EACCES` / `EPERM` | 权限不足或被服务端策略拒绝。 |
 | `READ_ONLY` | `EROFS` | 目标文件系统或卷为只读。 |
 | `NO_SPACE` | `ENOSPC` / `EDQUOT` | 磁盘空间不足或超过配额。 |
 | `UNSUPPORTED` | `ENOTSUP` | 不支持的镜像版本、不兼容特性位、同步状态或操作。 |
 | `TIMEOUT` | `ETIMEDOUT` | 操作超时。 |
-| `IO_ERROR` | `EIO`（或其他） | 通用 I/O 或未细分的底层存储错误。 |
+| `IO_ERROR` | `EIO`（或其他） | 通用 I/O 或未细分的底层存储错误（包括因空文件/短读导致无法读取完整镜像头的情形）。 |
 
-**兼容性约定**：后续版本可在不升级 `version` 的前提下新增可选字段或细化新的 `code`。控制面解析时应忽略未知字段，并对不认识的 `code` 按 `errno` 或通用错误路径兜底。
+**兼容性约定**：已定义的特定 `code` 在其对应失败场景下语义冻结，后续版本不会更改。后续版本可在不升级 `version` 的前提下新增可选字段，或将通用兜底码（`IO_ERROR`、`NOT_FOUND`、`ALREADY_EXISTS`、`BUSY`）细化为更具体的 `code`。控制面解析时应忽略未知字段，并对不认识的 `code` 按 `errno` 或通用错误路径兜底。
+
+**并发 `import` 限制说明**：仅凭空文件或读不到完整镜像头，无法可靠区分“另一个进程正在 `import` 写入”与“真实 I/O 错误或文件损坏”。因此 `cubestorcli` 不会根据空读/短读猜测并返回 `VOLUME_INITIALIZING`；依赖并发 `import` 等待的控制面逻辑（如 Cubelet 的共享镜像卷初始化）应保持独立，待存储层实现原子发布或显式写入者归属跟踪后再迁移。
 
 ## 1. 卷命令
 
