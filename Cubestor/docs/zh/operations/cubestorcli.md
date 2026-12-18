@@ -23,11 +23,61 @@ cubestorcli --config cubestord.conf local list volume
 
 卷命令在没有配置、也没有前缀时按 overlay 解析，因此仍然要自己给出目录。
 
-## 退出码
+## 退出码与错误格式
 
 成功返回 `0`。命令执行失败时向标准错误输出诊断信息，并直接返回正的 Linux `errno`（范围 `1..=125`，超出该范围回退到 `EIO` 即 `5`），避开 Shell 保留退出码（`126`、`127` 及 `128 + 信号编号`）。例如：`ENOENT` 为 `2`，`EBUSY` 为 `16`，`EEXIST` 为 `17`，`EINVAL` 为 `22`。
 
 `diff` 与系统 `diff` 保持一致：`0` 表示逻辑内容相同，`1` 表示内容不同，`>1` 表示执行错误（返回对应 Linux `errno`，其中 `EPERM` 映射为 `EACCES`）。`check` 保持原有业务退出码：`0` 表示干净或已修复，`1` 表示存在未修复问题，`2` 表示存在不可修复损坏。由于 `check` 的命令错误仍直接返回原始 Linux `errno`，`EPERM`（`1`）和 `ENOENT`（`2`）会与上述业务退出码重叠；需要严格区分命令失败与检查结果的调用方应同时检查标准输出（检查报告）和标准错误（命令错误诊断），而不能只依赖退出码。
+
+### 结构化 JSON 错误输出（`--error-format`）
+
+同一个 Linux `errno` 可能对应多种不同的业务原因（例如 `ENOENT` 可能是 `--config` 配置文件缺失、目标卷不存在、`import`/`clone` 源文件或源卷不存在、`cubestord` 套接字不可达，或 `detach` 时没有已挂载设备）。面向控制面调用方，`cubestorcli` 提供全局选项 `--error-format=text|json`（也支持环境变量 `CUBESTORCLI_ERROR_FORMAT=text|json`，命令行选项优先级更高）：
+
+- `text`（默认）：继续向标准错误输出 `cubestorcli: <message>`，保持完全向后兼容。
+- `json`：命令失败时向标准错误输出单行 JSON 对象，标准输出和进程退出码保持不变（失败时会跳过 `--debug` 耗时统计输出，确保标准错误是纯净的单行 JSON）：
+
+```json
+{"version":1,"code":"VOLUME_NOT_FOUND","errno":2,"errno_name":"ENOENT","command":"info","message":"info: vol1 not found"}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `version` | integer | 结构版本号（当前为 `1`）。 |
+| `code` | string | 稳定的语义错误码，供控制面精确分支判断。 |
+| `errno` | integer | 正的 Linux `errno`（无底层 errno 时归一化为 `EIO`）。 |
+| `errno_name` | string | POSIX 符号名（如 `ENOENT`、`EBUSY`，非常见值输出 `ERRNO_<N>`）。 |
+| `command` | string（可选） | 触发错误的子命令名（如 `info`、`delete`、`list volume`）；在识别出命令前即报错时省略。 |
+| `message` | string | 人类可读诊断详情（与 `text` 模式内容一致，不含 `cubestorcli: ` 前缀）。 |
+
+#### 语义错误码（`code`）参考表
+
+| `code` | 典型 `errno` | 含义 |
+| --- | --- | --- |
+| `CONFIG_NOT_FOUND` | `ENOENT` | `--config` 指定的配置文件不存在。 |
+| `CONFIG_INVALID` | `EINVAL` / `EISDIR` / `EACCES` | `--config` 无法读取、非合法 UTF-8，或配置语法/参数校验失败。 |
+| `INVALID_ARGUMENT` | `EINVAL` | 命令行参数、选项值或用法非法。 |
+| `VOLUME_NOT_FOUND` | `ENOENT` | 目标卷或 export 不存在。 |
+| `SOURCE_NOT_FOUND` | `ENOENT` | `import` 源文件或 `clone` 源卷不存在。 |
+| `VOLUME_ALREADY_EXISTS` | `EEXIST` | 目标卷已存在（`create`、`clone`、`import`、`prepare`）。 |
+| `VOLUME_BUSY` | `EBUSY` | 目标卷正被其他进程持锁占用（`is in use`）。 |
+| `VOLUME_MAPPED` | `EBUSY` | 目标卷仍映射到块设备，需先执行 `detach`。 |
+| `VOLUME_ALREADY_SYNCED` | `EALREADY` | 本地 overlay 卷已完成同步发布。 |
+| `VOLUME_CORRUPT` | `EIO` | 镜像头损坏、截断、未写完或不是有效的 Cubestor 镜像。 |
+| `METADATA_MISMATCH` | `EIO` | overlay 的 local 与 shared 元数据或布局不一致。 |
+| `DEVICE_NOT_ATTACHED` | `ENOENT` | `detach` 未找到指定 export 对应的已挂载设备。 |
+| `DAEMON_UNAVAILABLE` | `ENOENT` / `ECONNREFUSED` / `ETIMEDOUT` | 连接 `cubestord` 控制面或前端端点失败。 |
+| `RECLAIM_BUSY` | `EBUSY` | 已有另一个 `reclaim` 进程持有回收锁。 |
+| `NOT_FOUND` | `ENOENT` | 其他路径或目录不存在（例如 `reclaim` 的 `--shared-dir` 缺失）。 |
+| `ALREADY_EXISTS` | `EEXIST` | 其他目标路径已存在。 |
+| `BUSY` | `EBUSY` | 其他资源繁忙错误。 |
+| `PERMISSION_DENIED` | `EACCES` / `EPERM` | 权限不足或被服务端策略拒绝。 |
+| `READ_ONLY` | `EROFS` | 目标文件系统或卷为只读。 |
+| `NO_SPACE` | `ENOSPC` / `EDQUOT` | 磁盘空间不足或超过配额。 |
+| `UNSUPPORTED` | `ENOTSUP` | 不支持的镜像版本、不兼容特性位、同步状态或操作。 |
+| `TIMEOUT` | `ETIMEDOUT` | 操作超时。 |
+| `IO_ERROR` | `EIO`（或其他） | 通用 I/O 或未细分的底层存储错误。 |
+
+**兼容性约定**：后续版本可在不升级 `version` 的前提下新增可选字段或细化新的 `code`。控制面解析时应忽略未知字段，并对不认识的 `code` 按 `errno` 或通用错误路径兜底。
 
 ## 1. 卷命令
 

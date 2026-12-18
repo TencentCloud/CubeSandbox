@@ -288,6 +288,304 @@ fn check_error_paths_return_errno_without_report() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn expect_json_error(
+    args: &[&str],
+    errno: i32,
+    code: &str,
+    errno_name: &str,
+    command: Option<&str>,
+    message_needle: &str,
+) {
+    let out = cli(args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(errno), "{args:?}: {stderr}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "{args:?}: expected single-line JSON stderr, got:\n{stderr}"
+    );
+    let line = lines[0];
+    assert!(line.starts_with('{') && line.ends_with('}'), "{line}");
+    assert!(line.contains("\"version\":1"), "{line}");
+    assert!(line.contains(&format!("\"code\":\"{code}\"")), "{line}");
+    assert!(line.contains(&format!("\"errno\":{errno}")), "{line}");
+    assert!(
+        line.contains(&format!("\"errno_name\":\"{errno_name}\"")),
+        "{line}"
+    );
+    if let Some(cmd) = command {
+        assert!(line.contains(&format!("\"command\":\"{cmd}\"")), "{line}");
+    }
+    assert!(
+        line.contains(message_needle),
+        "{args:?}: expected {message_needle:?} in JSON stderr:\n{line}"
+    );
+}
+
+#[test]
+fn error_format_json_disambiguates_enoent_and_control_plane_errors() {
+    let root = scratch("error-json");
+    let local = root.join("local");
+    let shared = root.join("shared");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&shared).unwrap();
+    let local_dir = local.to_str().unwrap();
+    let shared_dir = shared.to_str().unwrap();
+
+    // Distinct ENOENT (2) cases produce distinct semantic codes.
+    let missing_conf = root.join("missing.conf");
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "--config",
+            missing_conf.to_str().unwrap(),
+            "info",
+            "--name",
+            "vol",
+        ],
+        libc::ENOENT,
+        "CONFIG_NOT_FOUND",
+        "ENOENT",
+        Some("info"),
+        "missing.conf",
+    );
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "info",
+            "--dir",
+            local_dir,
+            "--name",
+            "absent",
+        ],
+        libc::ENOENT,
+        "VOLUME_NOT_FOUND",
+        "ENOENT",
+        Some("info"),
+        "absent: not found",
+    );
+    let missing_src = root.join("missing.raw");
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "local",
+            "import",
+            "--dir",
+            local_dir,
+            "--name",
+            "vol",
+            "--file",
+            missing_src.to_str().unwrap(),
+        ],
+        libc::ENOENT,
+        "SOURCE_NOT_FOUND",
+        "ENOENT",
+        Some("import"),
+        "missing.raw",
+    );
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "detach",
+            "--name",
+            "cubestor-no-such-export-json-test",
+        ],
+        libc::ENOENT,
+        "DEVICE_NOT_ATTACHED",
+        "ENOENT",
+        Some("detach"),
+        "no attached device for export 'cubestor-no-such-export-json-test'",
+    );
+    // Default text mode keeps the exact message Cubelet currently matches.
+    let text_detach = cli(&["detach", "--name", "cubestor-no-such-export-json-test"]);
+    assert_eq!(text_detach.status.code(), Some(libc::ENOENT));
+    assert_eq!(
+        String::from_utf8_lossy(&text_detach.stderr).trim(),
+        "cubestorcli: no attached device for export 'cubestor-no-such-export-json-test'"
+    );
+
+    let missing_shared = root.join("missing-shared");
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "reclaim",
+            "--local-dir",
+            local_dir,
+            "--shared-dir",
+            missing_shared.to_str().unwrap(),
+            "--level",
+            "0",
+        ],
+        libc::ENOENT,
+        "NOT_FOUND",
+        "ENOENT",
+        Some("reclaim"),
+        "missing-shared",
+    );
+
+    // Config errors, argument errors, volume states, corruption, and metadata mismatches.
+    let bad_utf8_conf = root.join("bad-utf8.conf");
+    fs::write(&bad_utf8_conf, [0xff, 0xfe, 0x00]).unwrap();
+    expect_json_error(
+        &[
+            "--error-format",
+            "json",
+            "--config",
+            bad_utf8_conf.to_str().unwrap(),
+            "info",
+            "--name",
+            "vol",
+        ],
+        libc::EINVAL,
+        "CONFIG_INVALID",
+        "EINVAL",
+        Some("info"),
+        "UTF-8",
+    );
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "--config",
+            local_dir,
+            "info",
+            "--name",
+            "vol",
+        ],
+        libc::EISDIR,
+        "CONFIG_INVALID",
+        "EISDIR",
+        Some("info"),
+        "read",
+    );
+    expect_json_error(
+        &["--debug", "--error-format=json", "unknown-command"],
+        libc::EINVAL,
+        "INVALID_ARGUMENT",
+        "EINVAL",
+        Some("unknown-command"),
+        "unknown command",
+    );
+
+    expect_ok(&[
+        "local", "create", "--size", "1M", "--dir", local_dir, "--name", "disk",
+    ]);
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "local",
+            "create",
+            "--size",
+            "1M",
+            "--dir",
+            local_dir,
+            "--name",
+            "disk",
+        ],
+        libc::EEXIST,
+        "VOLUME_ALREADY_EXISTS",
+        "EEXIST",
+        Some("create"),
+        "already exists",
+    );
+    let lock_fd = fs::File::open(local.join("disk")).unwrap();
+    cubestor::io_util::lock_file_ex(lock_fd.as_raw_fd()).unwrap();
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "local",
+            "delete",
+            "--dir",
+            local_dir,
+            "--name",
+            "disk",
+        ],
+        libc::EBUSY,
+        "VOLUME_BUSY",
+        "EBUSY",
+        Some("delete"),
+        "is in use",
+    );
+    drop(lock_fd);
+
+    let corrupt = local.join("corrupt");
+    fs::write(&corrupt, vec![0u8; 8192]).unwrap();
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "info",
+            "--dir",
+            local_dir,
+            "--name",
+            "corrupt",
+        ],
+        libc::EIO,
+        "VOLUME_CORRUPT",
+        "EIO",
+        Some("info"),
+        "byte order",
+    );
+
+    expect_ok(&[
+        "local", "create", "--size", "1M", "--dir", local_dir, "--name", "mismatch",
+    ]);
+    expect_ok(&[
+        "local", "create", "--size", "2M", "--dir", shared_dir, "--name", "mismatch",
+    ]);
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "sync",
+            "--shared-dir",
+            shared_dir,
+            "--local-dir",
+            local_dir,
+            "--name",
+            "mismatch",
+        ],
+        libc::EIO,
+        "METADATA_MISMATCH",
+        "EIO",
+        Some("sync"),
+        "virtual_size",
+    );
+
+    // Environment variable CUBESTORCLI_ERROR_FORMAT=json works and CLI flag overrides it.
+    let env_json = Command::new(env!("CARGO_BIN_EXE_cubestorcli"))
+        .env("CUBESTORCLI_ERROR_FORMAT", "json")
+        .args(["info", "--dir", local_dir, "--name", "absent"])
+        .output()
+        .unwrap();
+    assert_eq!(env_json.status.code(), Some(libc::ENOENT));
+    let env_stderr = String::from_utf8_lossy(&env_json.stderr);
+    assert!(
+        env_stderr.contains("\"code\":\"VOLUME_NOT_FOUND\""),
+        "{env_stderr}"
+    );
+
+    let env_override = Command::new(env!("CARGO_BIN_EXE_cubestorcli"))
+        .env("CUBESTORCLI_ERROR_FORMAT", "json")
+        .args([
+            "--error-format=text",
+            "info",
+            "--dir",
+            local_dir,
+            "--name",
+            "absent",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(env_override.status.code(), Some(libc::ENOENT));
+    let override_stderr = String::from_utf8_lossy(&env_override.stderr);
+    assert!(
+        override_stderr.starts_with("cubestorcli: ")
+            && override_stderr.contains("absent: not found"),
+        "{override_stderr}"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn top_level_commands_follow_the_configured_backend() {
     let root = scratch("both");

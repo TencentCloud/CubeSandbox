@@ -23,11 +23,61 @@ cubestorcli --config cubestord.conf local list volume
 
 When neither `--config` nor a backend prefix is given, volume commands default to `overlay` and directories must be supplied explicitly.
 
-## Exit status
+## Exit status and error format
 
-Success is `0`. Command errors print a diagnostic to stderr and exit with the positive Linux `errno` (`1..=125`; values outside that range fall back to `EIO`, `5`), avoiding shell-reserved status codes (`126`, `127`, and `128 + signal`). For example, `ENOENT` is `2`, `EBUSY` is `16`, `EEXIST` is `17`, and `EINVAL` is `22`.
+Success is `0`. Command errors write a diagnostic to stderr and exit with the positive Linux `errno` (`1..=125`; values outside that range fall back to `EIO`, `5`), avoiding shell-reserved status codes (`126`, `127`, and `128 + signal`). For example, `ENOENT` is `2`, `EBUSY` is `16`, `EEXIST` is `17`, and `EINVAL` is `22`.
 
 `diff` follows standard system `diff` semantics: `0` when logical content matches, `1` when content differs, and `>1` (Linux `errno`, with `EPERM` mapped to `EACCES`) on error. `check` keeps its existing result codes: `0` for clean or repaired, `1` for outstanding repairable issues, and `2` for unrecoverable damage. Because `check` command errors still exit with the raw Linux `errno`, `EPERM` (`1`) and `ENOENT` (`2`) overlap those result codes; callers that must distinguish command failures from check findings should inspect stdout (which receives the check report) and stderr (which receives command diagnostics) rather than relying on the exit status alone.
+
+### Structured JSON errors (`--error-format`)
+
+Because a single Linux `errno` can arise from distinct failure causes (for example, `ENOENT` may mean a missing `--config` file, a missing volume, a missing `import`/`clone` source, a missing daemon socket, or an unattached export in `detach`), `cubestorcli` accepts a global `--error-format=text|json` option (or the `CUBESTORCLI_ERROR_FORMAT=text|json` environment variable; the CLI flag overrides the environment variable).
+
+- `text` (default): prints `cubestorcli: <message>` to stderr (unchanged).
+- `json`: prints a single-line JSON object to stderr on command failure while leaving stdout and the process exit code unchanged (debug timing lines are suppressed on error so stderr remains a single valid JSON object):
+
+```json
+{"version":1,"code":"VOLUME_NOT_FOUND","errno":2,"errno_name":"ENOENT","command":"info","message":"info: vol1 not found"}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `version` | integer | Schema version (`1`). |
+| `code` | string | Stable semantic error code for programmatic branching. |
+| `errno` | integer | Positive Linux `errno` (normalized to `EIO` if none). |
+| `errno_name` | string | POSIX symbolic name (e.g., `ENOENT`, `EBUSY`, or `ERRNO_<N>`). |
+| `command` | string (optional) | Subcommand name (e.g., `info`, `delete`, `list volume`); omitted if argument parsing fails before a command is identified. |
+| `message` | string | Human-readable diagnostic (same text as `text` mode without the `cubestorcli: ` prefix). |
+
+#### Semantic error codes (`code`)
+
+| `code` | Typical `errno` | Meaning |
+| --- | --- | --- |
+| `CONFIG_NOT_FOUND` | `ENOENT` | `--config` file does not exist. |
+| `CONFIG_INVALID` | `EINVAL` / `EISDIR` / `EACCES` | `--config` cannot be read, is not valid UTF-8, or fails config parsing/validation. |
+| `INVALID_ARGUMENT` | `EINVAL` | Invalid CLI flag, missing option value, or invalid usage. |
+| `VOLUME_NOT_FOUND` | `ENOENT` | Target volume or export does not exist. |
+| `SOURCE_NOT_FOUND` | `ENOENT` | Source file (`import`) or source volume (`clone`) does not exist. |
+| `VOLUME_ALREADY_EXISTS` | `EEXIST` | Target volume already exists (`create`, `clone`, `import`, `prepare`). |
+| `VOLUME_BUSY` | `EBUSY` | Target volume is locked / in use by another process. |
+| `VOLUME_MAPPED` | `EBUSY` | Target volume is currently mapped to a block device; detach it first. |
+| `VOLUME_ALREADY_SYNCED` | `EALREADY` | Local overlay volume is already synced/published. |
+| `VOLUME_CORRUPT` | `EIO` | Image header is malformed, truncated, incomplete, or not a Cubestor image. |
+| `METADATA_MISMATCH` | `EIO` | Overlay local and shared layers have incompatible metadata or layouts. |
+| `DEVICE_NOT_ATTACHED` | `ENOENT` | `detach` found no attached device for the requested export. |
+| `DAEMON_UNAVAILABLE` | `ENOENT` / `ECONNREFUSED` / `ETIMEDOUT` | Failed to connect to or reach `cubestord` control/frontend endpoint. |
+| `RECLAIM_BUSY` | `EBUSY` | Another `reclaim` run already holds the reclaim lock. |
+| `NOT_FOUND` | `ENOENT` | Other missing path or directory (for example, a missing `--shared-dir` in `reclaim`). |
+| `ALREADY_EXISTS` | `EEXIST` | Other target path already exists. |
+| `BUSY` | `EBUSY` | Other resource busy condition. |
+| `PERMISSION_DENIED` | `EACCES` / `EPERM` | Permission denied or policy rejected access. |
+| `READ_ONLY` | `EROFS` | Target filesystem or volume is read-only. |
+| `NO_SPACE` | `ENOSPC` / `EDQUOT` | No space left or quota exceeded. |
+| `UNSUPPORTED` | `ENOTSUP` | Unsupported image version, incompatible feature bit, sync state, or operation. |
+| `TIMEOUT` | `ETIMEDOUT` | Operation timed out. |
+| `IO_ERROR` | `EIO` (or other) | Generic I/O or unclassified backend failure. |
+
+**Compatibility contract**: New optional fields and more specific `code` values may be added in future releases without bumping `version`. Control-plane consumers should ignore unknown JSON fields and fall back to `errno` (or a generic error path) for unrecognized `code` values.
 
 ## 1. Volume commands
 

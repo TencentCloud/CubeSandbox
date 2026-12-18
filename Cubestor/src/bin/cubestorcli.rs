@@ -91,6 +91,8 @@ const OP_NAMES: [&str; OP_N] = [
 static DEBUG_ON: AtomicBool = AtomicBool::new(false);
 static QUIET_ON: AtomicBool = AtomicBool::new(false);
 static DIFF_MODE: AtomicBool = AtomicBool::new(false);
+static ERROR_FORMAT_JSON: AtomicBool = AtomicBool::new(false);
+static CLI_COMMAND: OnceLock<String> = OnceLock::new();
 
 macro_rules! say {
     ($($arg:tt)*) => {{
@@ -522,10 +524,242 @@ fn errno_status(errno: i32) -> i32 {
     errno_status_for(errno, DIFF_MODE.load(Ordering::Relaxed))
 }
 
-fn die_errno(errno: i32, msg: impl AsRef<str>) -> ! {
-    debug_report();
-    eprintln!("cubestorcli: {}", msg.as_ref());
+fn parse_error_format(raw: &str) -> Option<bool> {
+    match raw {
+        "text" => Some(false),
+        "json" => Some(true),
+        _ => None,
+    }
+}
+
+fn detect_command_name(args: &[String]) -> Option<String> {
+    let first = args.first()?.as_str();
+    if first.starts_with('-') {
+        return None;
+    }
+    match first {
+        "local" | "overlay" => args
+            .get(1)
+            .filter(|s| !s.starts_with('-'))
+            .cloned()
+            .or_else(|| Some(first.to_string())),
+        "list" => match args.get(1).map(String::as_str) {
+            Some(sub) if !sub.starts_with('-') => Some(format!("list {sub}")),
+            _ => Some("list".to_string()),
+        },
+        _ => Some(first.to_string()),
+    }
+}
+
+fn errno_name(errno: i32) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    let name = match errno {
+        libc::EPERM => "EPERM",
+        libc::ENOENT => "ENOENT",
+        libc::ESRCH => "ESRCH",
+        libc::EINTR => "EINTR",
+        libc::EIO => "EIO",
+        libc::ENXIO => "ENXIO",
+        libc::E2BIG => "E2BIG",
+        libc::EAGAIN => "EAGAIN",
+        libc::ENOMEM => "ENOMEM",
+        libc::EACCES => "EACCES",
+        libc::EBUSY => "EBUSY",
+        libc::EEXIST => "EEXIST",
+        libc::EXDEV => "EXDEV",
+        libc::ENODEV => "ENODEV",
+        libc::ENOTDIR => "ENOTDIR",
+        libc::EISDIR => "EISDIR",
+        libc::EINVAL => "EINVAL",
+        libc::ENFILE => "ENFILE",
+        libc::EMFILE => "EMFILE",
+        libc::ETXTBSY => "ETXTBSY",
+        libc::EFBIG => "EFBIG",
+        libc::ENOSPC => "ENOSPC",
+        libc::ESPIPE => "ESPIPE",
+        libc::EROFS => "EROFS",
+        libc::EPIPE => "EPIPE",
+        libc::ERANGE => "ERANGE",
+        libc::EDEADLK => "EDEADLK",
+        libc::ENAMETOOLONG => "ENAMETOOLONG",
+        libc::ENOLCK => "ENOLCK",
+        libc::ENOSYS => "ENOSYS",
+        libc::ENOTEMPTY => "ENOTEMPTY",
+        libc::ELOOP => "ELOOP",
+        libc::EPROTO => "EPROTO",
+        libc::EOVERFLOW => "EOVERFLOW",
+        libc::ENOTSUP => "ENOTSUP",
+        libc::EADDRINUSE => "EADDRINUSE",
+        libc::EADDRNOTAVAIL => "EADDRNOTAVAIL",
+        libc::ENETDOWN => "ENETDOWN",
+        libc::ENETUNREACH => "ENETUNREACH",
+        libc::ECONNABORTED => "ECONNABORTED",
+        libc::ECONNRESET => "ECONNRESET",
+        libc::ENOBUFS => "ENOBUFS",
+        libc::ENOTCONN => "ENOTCONN",
+        libc::ETIMEDOUT => "ETIMEDOUT",
+        libc::ECONNREFUSED => "ECONNREFUSED",
+        libc::EHOSTUNREACH => "EHOSTUNREACH",
+        libc::EALREADY => "EALREADY",
+        libc::EINPROGRESS => "EINPROGRESS",
+        libc::ESTALE => "ESTALE",
+        libc::EDQUOT => "EDQUOT",
+        libc::ECANCELED => "ECANCELED",
+        _ => return Cow::Owned(format!("ERRNO_{errno}")),
+    };
+    Cow::Borrowed(name)
+}
+
+fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_error_json(code: &str, errno: i32, command: Option<&str>, message: &str) -> String {
+    let normalized = if errno > 0 { errno } else { libc::EIO };
+    let ename = errno_name(normalized);
+    let mut out = format!(
+        "{{\"version\":1,\"code\":\"{}\",\"errno\":{},\"errno_name\":\"{}\"",
+        json_escape(code),
+        normalized,
+        json_escape(&ename),
+    );
+    if let Some(cmd) = command.filter(|c| !c.is_empty()) {
+        out.push_str(",\"command\":\"");
+        out.push_str(&json_escape(cmd));
+        out.push('"');
+    }
+    out.push_str(",\"message\":\"");
+    out.push_str(&json_escape(message));
+    out.push_str("\"}");
+    out
+}
+
+fn infer_error_code(errno: i32, msg: &str, command: Option<&str>) -> &'static str {
+    let cmd = command.unwrap_or("");
+    let is_volume_cmd = matches!(
+        cmd,
+        "create"
+            | "import"
+            | "clone"
+            | "sync"
+            | "delete"
+            | "prepare"
+            | "info"
+            | "resize"
+            | "check"
+            | "export"
+            | "mark-shared"
+            | "set-local-flags"
+            | "clear-local-flags"
+            | "attach"
+            | "flush"
+    );
+    match errno {
+        libc::EALREADY if msg.contains("already synced") || msg.contains("already full") => {
+            "VOLUME_ALREADY_SYNCED"
+        }
+        libc::EBUSY => {
+            if msg.contains("is mapped") {
+                "VOLUME_MAPPED"
+            } else if msg.contains("reclaim is already running") {
+                "RECLAIM_BUSY"
+            } else if msg.contains("is in use") {
+                "VOLUME_BUSY"
+            } else {
+                "BUSY"
+            }
+        }
+        libc::EEXIST => {
+            if is_volume_cmd && msg.contains("already exists") {
+                "VOLUME_ALREADY_EXISTS"
+            } else {
+                "ALREADY_EXISTS"
+            }
+        }
+        libc::ENOENT => {
+            if msg.contains("no attached device for export") {
+                "DEVICE_NOT_ATTACHED"
+            } else if msg.starts_with("connect ") {
+                "DAEMON_UNAVAILABLE"
+            } else if cmd == "clone" {
+                "SOURCE_NOT_FOUND"
+            } else if is_volume_cmd {
+                "VOLUME_NOT_FOUND"
+            } else {
+                "NOT_FOUND"
+            }
+        }
+        libc::EIO => {
+            if (msg.contains("metadata") && msg.contains("differs"))
+                || msg.contains("layouts differ")
+                || msg.contains("virtual_size differ")
+            {
+                "METADATA_MISMATCH"
+            } else if msg.contains("byte order does not match")
+                || msg.contains("not a cubestor")
+                || msg.contains("short image")
+                || msg.contains("chunk offsets")
+                || msg.contains("chunk layout")
+                || msg.contains("chunk capacity")
+                || msg.contains("chunk metadata")
+                || msg.contains("allocation page count")
+                || msg.contains("global metadata alignment")
+                || msg.contains("local header")
+                || msg.contains("read header")
+            {
+                "VOLUME_CORRUPT"
+            } else {
+                "IO_ERROR"
+            }
+        }
+        libc::EINVAL => "INVALID_ARGUMENT",
+        libc::EACCES | libc::EPERM => "PERMISSION_DENIED",
+        libc::EROFS => "READ_ONLY",
+        libc::ENOSPC | libc::EDQUOT => "NO_SPACE",
+        libc::ENOTSUP => "UNSUPPORTED",
+        libc::ETIMEDOUT => "TIMEOUT",
+        libc::ECONNREFUSED
+        | libc::ECONNRESET
+        | libc::EHOSTUNREACH
+        | libc::ENETUNREACH
+        | libc::ENOTCONN
+        | libc::EPIPE => "DAEMON_UNAVAILABLE",
+        _ => "IO_ERROR",
+    }
+}
+
+fn die_coded(code: &str, errno: i32, msg: impl AsRef<str>) -> ! {
+    let text = msg.as_ref();
+    if ERROR_FORMAT_JSON.load(Ordering::Relaxed) {
+        let cmd = CLI_COMMAND.get().map(String::as_str);
+        eprintln!("{}", format_error_json(code, errno, cmd, text));
+    } else {
+        debug_report();
+        eprintln!("cubestorcli: {text}");
+    }
     process::exit(errno_status(errno));
+}
+
+fn die_errno(errno: i32, msg: impl AsRef<str>) -> ! {
+    let text = msg.as_ref();
+    let code = infer_error_code(errno, text, CLI_COMMAND.get().map(String::as_str));
+    die_coded(code, errno, text);
 }
 
 fn die_error(error: Error) -> ! {
@@ -534,10 +768,10 @@ fn die_error(error: Error) -> ! {
 
 // Invalid arguments and configuration have no underlying OS error.
 fn die(msg: impl AsRef<str>) -> ! {
-    die_errno(libc::EINVAL, msg)
+    die_coded("INVALID_ARGUMENT", libc::EINVAL, msg)
 }
 
-fn die_io(ctx: impl AsRef<str>, err: io::Error) -> ! {
+fn format_io_error(ctx: impl AsRef<str>, err: &io::Error) -> (i32, String) {
     let raw = err.raw_os_error();
     let msg = if let Some(code) = raw {
         // SAFETY: `cubestorcli` is single-threaded when reporting fatal errors and `strerror` returns a NUL-terminated string.
@@ -546,7 +780,17 @@ fn die_io(ctx: impl AsRef<str>, err: io::Error) -> ! {
     } else {
         format!("{}: {err}", ctx.as_ref())
     };
-    die_errno(raw.unwrap_or(libc::EIO), msg)
+    (raw.unwrap_or(libc::EIO), msg)
+}
+
+fn die_io_coded(code: &str, ctx: impl AsRef<str>, err: io::Error) -> ! {
+    let (errno, msg) = format_io_error(ctx, &err);
+    die_coded(code, errno, msg)
+}
+
+fn die_io(ctx: impl AsRef<str>, err: io::Error) -> ! {
+    let (errno, msg) = format_io_error(ctx, &err);
+    die_errno(errno, msg)
 }
 
 fn need<'a>(args: &'a [String], i: &mut usize) -> &'a str {
@@ -1979,8 +2223,12 @@ fn peek_cubestor_magic(fd: RawFd) -> bool {
 }
 
 fn open_import_source(path: &str) -> ImportSource {
-    let fd = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+    let fd = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0).unwrap_or_else(|e| {
+        if e.raw_os_error() == Some(libc::ENOENT) {
+            die_io_coded("SOURCE_NOT_FOUND", format!("open {path}"), e);
+        }
+        die_io(format!("open {path}"), e)
+    });
     let st = fstat_fd(fd.as_raw_fd()).unwrap_or_else(|e| die_io(format!("fstat {path}"), e));
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         die(format!("{path} is not a regular file"));
@@ -5136,7 +5384,7 @@ fn cmd_reclaim(args: &[String]) {
     }) {
         match error {
             cubestor::backend::overlay::reclaim::ReclaimError::Busy(_) => {
-                die_errno(libc::EBUSY, format!("{local_dir}: {error}"))
+                die_coded("RECLAIM_BUSY", libc::EBUSY, format!("{local_dir}: {error}"))
             }
             other => die_errno(other.errno(), other.to_string()),
         }
@@ -6028,14 +6276,21 @@ impl AsRawFd for IoStream {
 fn connect_endpoint(addr: &str) -> IoStream {
     match cubestor::control::parse_endpoint(addr) {
         Ok(cubestor::control::ListenAddr::Tcp(sa)) => {
-            let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(5))
-                .unwrap_or_else(|e| die_io(format!("connect {addr}"), e));
+            let stream =
+                TcpStream::connect_timeout(&sa, Duration::from_secs(5)).unwrap_or_else(|e| {
+                    die_io_coded("DAEMON_UNAVAILABLE", format!("connect {addr}"), e)
+                });
             let _ = stream.set_nodelay(true);
             IoStream::Tcp(stream)
         }
         Ok(cubestor::control::ListenAddr::Unix(path)) => {
-            let stream = UnixStream::connect(&path)
-                .unwrap_or_else(|e| die_io(format!("connect {}", path.display()), e));
+            let stream = UnixStream::connect(&path).unwrap_or_else(|e| {
+                die_io_coded(
+                    "DAEMON_UNAVAILABLE",
+                    format!("connect {}", path.display()),
+                    e,
+                )
+            });
             IoStream::Unix(stream)
         }
         Err(err) => die(err),
@@ -6141,7 +6396,11 @@ fn nbd_handshake_go(sock: &mut IoStream, export: &str) -> (u64, u16, u32) {
             } else {
                 format!("server rejected export '{export}' ({reply:#x}): {detail}")
             };
-            die_errno(nbd_reply_errno(reply), message);
+            let errno = nbd_reply_errno(reply);
+            if reply == NBD_REP_ERR_UNKNOWN {
+                die_coded("VOLUME_NOT_FOUND", errno, message);
+            }
+            die_errno(errno, message);
         }
         if reply == NBD_REP_INFO && body.len() >= 2 {
             let info = u16::from_be_bytes([body[0], body[1]]);
@@ -10241,7 +10500,8 @@ fn cmd_detach(args: &[String]) {
         false
     };
     if paths.is_empty() && selected.is_empty() && !ublk_detached {
-        die_errno(
+        die_coded(
+            "DEVICE_NOT_ATTACHED",
             libc::ENOENT,
             format!("no attached device for export '{want}'"),
         );
@@ -10261,7 +10521,7 @@ fn overview_text() -> &'static str {
 Usage: cubestorcli [global] COMMAND
        cubestorcli COMMAND --help
 
-Global: --debug  --quiet  --config FILE  --version
+Global: --debug  --quiet  --config FILE  --error-format text|json  --version
 
 Exit: 0 on success, errno (1..=125) on failure (diff: 1 differs, >1 error; check: 1 issues, 2 unrecoverable).
 
@@ -11432,15 +11692,78 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut env_error_format_err: Option<String> = None;
+    if let Ok(raw) = env::var("CUBESTORCLI_ERROR_FORMAT") {
+        if !raw.is_empty() {
+            match parse_error_format(&raw) {
+                Some(json) => ERROR_FORMAT_JSON.store(json, Ordering::Relaxed),
+                None => {
+                    env_error_format_err = Some(format!(
+                        "CUBESTORCLI_ERROR_FORMAT must be text or json, not '{raw}'"
+                    ));
+                }
+            }
+        }
+    }
+    // Pre-scan --error-format so errors in earlier global options also honor JSON mode.
+    let mut cli_error_format_set = false;
+    {
+        let mut i = 0;
+        while i < raw_args.len() {
+            if raw_args[i] == "--error-format" {
+                if let Some(val) = raw_args.get(i + 1) {
+                    if let Some(json) = parse_error_format(val) {
+                        ERROR_FORMAT_JSON.store(json, Ordering::Relaxed);
+                        cli_error_format_set = true;
+                    }
+                    i += 1;
+                }
+            } else if let Some(val) = raw_args[i].strip_prefix("--error-format=") {
+                if let Some(json) = parse_error_format(val) {
+                    ERROR_FORMAT_JSON.store(json, Ordering::Relaxed);
+                    cli_error_format_set = true;
+                }
+            }
+            i += 1;
+        }
+    }
+    if !cli_error_format_set {
+        if let Some(err) = env_error_format_err {
+            die(err);
+        }
+    }
+
     let mut filtered = Vec::new();
     let mut config_path: Option<String> = None;
     let mut frontend_arg: Option<String> = None;
-    let mut args = env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--debug" {
             DEBUG_ON.store(true, Ordering::Relaxed);
         } else if arg == "--quiet" {
             QUIET_ON.store(true, Ordering::Relaxed);
+        } else if arg == "--error-format" {
+            let value = match args.next() {
+                Some(value) if !value.is_empty() => value,
+                _ => die("--error-format requires text or json"),
+            };
+            match parse_error_format(&value) {
+                Some(json) => ERROR_FORMAT_JSON.store(json, Ordering::Relaxed),
+                None => die(format!(
+                    "--error-format must be text or json, not '{value}'"
+                )),
+            }
+        } else if let Some(value) = arg.strip_prefix("--error-format=") {
+            if value.is_empty() {
+                die("--error-format requires text or json");
+            }
+            match parse_error_format(value) {
+                Some(json) => ERROR_FORMAT_JSON.store(json, Ordering::Relaxed),
+                None => die(format!(
+                    "--error-format must be text or json, not '{value}'"
+                )),
+            }
         } else if arg == "--frontend" {
             let value = match args.next() {
                 Some(value) if !value.is_empty() => value,
@@ -11474,6 +11797,10 @@ fn main() {
         }
     }
 
+    if let Some(cmd) = detect_command_name(&filtered) {
+        let _ = CLI_COMMAND.set(cmd);
+    }
+
     if is_diff_command(&filtered) {
         DIFF_MODE.store(true, Ordering::Relaxed);
     }
@@ -11484,7 +11811,14 @@ fn main() {
             "--config".to_string(),
             path.clone(),
         ];
-        let (cfg, _) = cubestor::config::load_with_errno(&argv).unwrap_or_else(|e| die_error(e));
+        let (cfg, _) = cubestor::config::load_with_errno(&argv).unwrap_or_else(|e| {
+            let code = if e.errno == libc::ENOENT {
+                "CONFIG_NOT_FOUND"
+            } else {
+                "CONFIG_INVALID"
+            };
+            die_coded(code, e.errno, e.message)
+        });
         let (socket, frontend) = match cfg.frontend {
             cubestor::config::FrontendConfig::Nbd(nbd) => {
                 (nbd_config_endpoint(&nbd), ConfiguredFrontend::Nbd)
@@ -12172,5 +12506,57 @@ end
         assert_eq!(nbd_reply_errno(NBD_REP_ERR_UNSUP), libc::ENOTSUP);
         assert_eq!(nbd_reply_errno(NBD_REP_ERR_INVALID), libc::EINVAL);
         assert_eq!(nbd_reply_errno(NBD_REP_ERR_PLATFORM), libc::EIO);
+    }
+
+    #[test]
+    fn error_format_json_escapes_and_encodes_fields() {
+        assert_eq!(parse_error_format("text"), Some(false));
+        assert_eq!(parse_error_format("json"), Some(true));
+        assert_eq!(parse_error_format("yaml"), None);
+
+        assert_eq!(json_escape("a\"b\\c\n\t\x01"), "a\\\"b\\\\c\\n\\t\\u0001");
+        assert_eq!(errno_name(libc::ENOENT), "ENOENT");
+        assert_eq!(errno_name(libc::EBUSY), "EBUSY");
+        assert_eq!(errno_name(999), "ERRNO_999");
+
+        let with_cmd = format_error_json(
+            "VOLUME_NOT_FOUND",
+            libc::ENOENT,
+            Some("info"),
+            "info: \"vol\" not found\n",
+        );
+        assert_eq!(
+            with_cmd,
+            "{\"version\":1,\"code\":\"VOLUME_NOT_FOUND\",\"errno\":2,\"errno_name\":\"ENOENT\",\"command\":\"info\",\"message\":\"info: \\\"vol\\\" not found\\n\"}"
+        );
+
+        let without_cmd = format_error_json("INVALID_ARGUMENT", libc::EINVAL, None, "bad flag");
+        assert_eq!(
+            without_cmd,
+            "{\"version\":1,\"code\":\"INVALID_ARGUMENT\",\"errno\":22,\"errno_name\":\"EINVAL\",\"message\":\"bad flag\"}"
+        );
+    }
+
+    #[test]
+    fn detect_command_name_handles_prefixes_and_subcommands() {
+        let s = |parts: &[&str]| parts.iter().map(|p| (*p).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            detect_command_name(&s(&["info", "--name", "v"])).as_deref(),
+            Some("info")
+        );
+        assert_eq!(
+            detect_command_name(&s(&["local", "delete", "--name", "v"])).as_deref(),
+            Some("delete")
+        );
+        assert_eq!(
+            detect_command_name(&s(&["overlay", "sync", "--name", "v"])).as_deref(),
+            Some("sync")
+        );
+        assert_eq!(
+            detect_command_name(&s(&["list", "volume"])).as_deref(),
+            Some("list volume")
+        );
+        assert_eq!(detect_command_name(&s(&["--help"])), None);
+        assert_eq!(detect_command_name(&s(&[])), None);
     }
 }
