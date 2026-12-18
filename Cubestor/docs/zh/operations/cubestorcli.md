@@ -224,7 +224,7 @@ overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 
 
 `cubestorcli diff LEFT RIGHT` 或 `cubestorcli diff --name NAME`
 
-比较逻辑内容。退出码 0 表示相同，1 表示不同。位置参数可以是两个镜像路径或两个卷名；`--name` 比较 overlay 中同名的 local 和 shared，`--layer` 是它的兼容别名。
+比较逻辑内容。退出码 `0` 表示相同，`1` 表示不同，`>1` 表示命令执行失败（返回正的 Linux `errno`，其中 `EPERM` 映射为 `EACCES`）。位置参数可以是两个镜像路径或两个卷名；`--name` 比较 overlay 中同名的 local 和 shared，`--layer` 是它的兼容别名。
 
 | 参数 | 作用 |
 | --- | --- |

@@ -274,8 +274,10 @@ pub fn load_with_errno(args: &[String]) -> Result<(AppConfig, RuntimeFlags)> {
     let mut runtime = RuntimeFlags::default();
     let config_path = find_config_path(args).map_err(Error::einval)?;
     if let Some(path) = config_path {
-        let text = fs::read_to_string(&path)
-            .map_err(|e| Error::from_io(&format!("read {}", path.display()), e))?;
+        let bytes =
+            fs::read(&path).map_err(|e| Error::from_io(&format!("read {}", path.display()), e))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| Error::einval(format!("read {}: invalid UTF-8: {e}", path.display())))?;
         parse_file(&path, &text, &mut sections).map_err(Error::einval)?;
     }
     apply_args(args, &mut sections, &mut runtime).map_err(Error::einval)?;
@@ -2281,5 +2283,20 @@ sync-bandwidth = 100M
                 assert!(err.contains(key), "{err}");
             }
         }
+    }
+
+    #[test]
+    fn load_with_errno_treats_invalid_utf8_config_as_einval() {
+        let path =
+            std::env::temp_dir().join(format!("cubestor-invalid-utf8-{}.conf", std::process::id()));
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        let args = [
+            "cubestorcli".into(),
+            "--config".into(),
+            path.display().to_string(),
+        ];
+        let err = super::load_with_errno(&args).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(err.errno, libc::EINVAL, "{err}");
     }
 }

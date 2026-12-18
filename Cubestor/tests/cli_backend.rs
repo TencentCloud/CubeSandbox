@@ -57,11 +57,20 @@ fn expect_ok(args: &[&str]) {
     );
 }
 
-fn expect_errno(args: &[&str], errno: i32) {
+fn expect_errno(args: &[&str], errno: i32) -> String {
     let out = cli(args);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(out.status.code(), Some(errno), "{args:?}: {stderr}");
     assert!(stderr.contains("cubestorcli:"), "{args:?}: {stderr}");
+    stderr
+}
+
+fn expect_errno_contains(args: &[&str], errno: i32, needle: &str) {
+    let stderr = expect_errno(args, errno);
+    assert!(
+        stderr.contains(needle),
+        "{args:?}: expected {needle:?} in stderr:\n{stderr}"
+    );
 }
 
 #[test]
@@ -74,46 +83,63 @@ fn cli_exits_with_errno_for_local_and_overlay_failures() {
     let local_dir = local.to_str().unwrap();
     let shared_dir = shared.to_str().unwrap();
 
-    expect_errno(&["unknown-command"], libc::EINVAL);
-    expect_errno(
+    expect_errno_contains(&["unknown-command"], libc::EINVAL, "unknown command");
+    expect_errno_contains(
         &["--config", local_dir, "info", "--name", "disk"],
         libc::EISDIR,
+        "read",
     );
-    expect_errno(
+    let bad_utf8_conf = root.join("bad-utf8.conf");
+    fs::write(&bad_utf8_conf, [0xff, 0xfe, 0x00]).unwrap();
+    expect_errno_contains(
+        &[
+            "--config",
+            bad_utf8_conf.to_str().unwrap(),
+            "info",
+            "--name",
+            "disk",
+        ],
+        libc::EINVAL,
+        "UTF-8",
+    );
+    expect_errno_contains(
         &["local", "delete", "--dir", local_dir, "--name", "absent"],
         libc::ENOENT,
+        "absent",
     );
-    let create = [
+    let create_local = [
         "local", "create", "--size", "1M", "--dir", local_dir, "--name", "disk",
     ];
-    expect_ok(&create);
-    expect_errno(&create, libc::EEXIST);
+    expect_ok(&create_local);
+    expect_errno_contains(&create_local, libc::EEXIST, "already exists");
     let disk = fs::File::open(local.join("disk")).unwrap();
     cubestor::io_util::lock_file_ex(disk.as_raw_fd()).unwrap();
-    expect_errno(
+    expect_errno_contains(
         &["local", "delete", "--dir", local_dir, "--name", "disk"],
         libc::EBUSY,
+        "in use",
     );
 
-    let create = [
-        "create",
-        "--size",
-        "1M",
-        "--dir",
-        shared_dir,
-        "--local-dir",
-        local_dir,
-        "--name",
-        "vol",
-    ];
+    let overlay_create = |name: &'static str| {
+        [
+            "create",
+            "--size",
+            "1M",
+            "--dir",
+            shared_dir,
+            "--local-dir",
+            local_dir,
+            "--name",
+            name,
+        ]
+    };
     // If local creation fails after creating the shared file, the cleanup
     // must not replace the original error with the result of unlink/fsync.
-    let mut locked = create;
-    locked[8] = "disk";
-    expect_errno(&locked, libc::EBUSY);
+    expect_errno_contains(&overlay_create("disk"), libc::EBUSY, "in use");
     assert!(!shared.join("disk").exists());
-    expect_ok(&create);
-    expect_errno(&create, libc::EEXIST);
+    let create_vol = overlay_create("vol");
+    expect_ok(&create_vol);
+    expect_errno_contains(&create_vol, libc::EEXIST, "already exists");
     let vol = fs::File::open(local.join("vol")).unwrap();
     cubestor::io_util::lock_file_ex(vol.as_raw_fd()).unwrap();
     let delete = [
@@ -125,14 +151,81 @@ fn cli_exits_with_errno_for_local_and_overlay_failures() {
         "--name",
         "vol",
     ];
-    expect_errno(&delete, libc::EBUSY);
+    expect_errno_contains(&delete, libc::EBUSY, "in use");
     drop(vol);
     expect_ok(&delete);
-    expect_errno(&delete, libc::ENOENT);
-    expect_errno(
+    expect_errno_contains(&delete, libc::ENOENT, "do not exist");
+    expect_errno_contains(
         &["--quiet", "info", "--dir", shared_dir, "--name", "vol"],
         libc::ENOENT,
+        "not found",
     );
+
+    // Corrupt images and metadata mismatches exit with EIO rather than EINVAL.
+    let corrupt = local.join("corrupt");
+    fs::write(&corrupt, vec![0u8; 8192]).unwrap();
+    expect_errno_contains(
+        &["info", "--dir", local_dir, "--name", "corrupt"],
+        libc::EIO,
+        "byte order",
+    );
+    expect_ok(&[
+        "local", "create", "--size", "1M", "--dir", local_dir, "--name", "mismatch",
+    ]);
+    expect_ok(&[
+        "local", "create", "--size", "2M", "--dir", shared_dir, "--name", "mismatch",
+    ]);
+    expect_errno_contains(
+        &[
+            "sync",
+            "--shared-dir",
+            shared_dir,
+            "--local-dir",
+            local_dir,
+            "--name",
+            "mismatch",
+        ],
+        libc::EIO,
+        "virtual_size",
+    );
+    let overlay_conf = root.join("overlay.conf");
+    fs::write(
+        &overlay_conf,
+        format!("[backend]\ntype = overlay\nlocal-dir = {local_dir}\nshared-dir = {shared_dir}\n"),
+    )
+    .unwrap();
+    let export_out = root.join("mismatch.raw");
+    expect_errno_contains(
+        &[
+            "--config",
+            overlay_conf.to_str().unwrap(),
+            "export",
+            "--name",
+            "mismatch",
+            "--format",
+            "raw",
+            export_out.to_str().unwrap(),
+        ],
+        libc::EIO,
+        "metadata differs",
+    );
+
+    // Reclaim preserves underlying OS errnos such as ENOENT on missing shared-dir.
+    let absent_shared = root.join("absent-shared");
+    expect_errno_contains(
+        &[
+            "reclaim",
+            "--local-dir",
+            local_dir,
+            "--shared-dir",
+            absent_shared.to_str().unwrap(),
+            "--level",
+            "0",
+        ],
+        libc::ENOENT,
+        "stat",
+    );
+
     fs::remove_dir_all(root).unwrap();
 }
 

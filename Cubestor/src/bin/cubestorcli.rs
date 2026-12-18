@@ -58,8 +58,8 @@ use cubestor::frontend::nbd::protocol::{
     read_msg_or_eof, write_all_intr, NBD_CMD_DISC, NBD_CMD_FLUSH, NBD_FLAG_C_FIXED_NEWSTYLE,
     NBD_FLAG_C_NO_ZEROES, NBD_FLAG_HAS_FLAGS, NBD_FLAG_READ_ONLY, NBD_FLAG_SEND_FLUSH,
     NBD_INFO_BLOCK_SIZE, NBD_INFO_EXPORT, NBD_MAGIC, NBD_NEW_VERSION, NBD_OPT_GO, NBD_REP_ACK,
-    NBD_REP_ERR_INVALID, NBD_REP_ERR_UNKNOWN, NBD_REP_ERR_UNSUP, NBD_REP_INFO, NBD_REP_MAGIC,
-    NBD_REQUEST_MAGIC, NBD_SIMPLE_REPLY_MAGIC,
+    NBD_REP_ERR_INVALID, NBD_REP_ERR_PLATFORM, NBD_REP_ERR_POLICY, NBD_REP_ERR_UNKNOWN,
+    NBD_REP_ERR_UNSUP, NBD_REP_INFO, NBD_REP_MAGIC, NBD_REQUEST_MAGIC, NBD_SIMPLE_REPLY_MAGIC,
 };
 use cubestor::io_util::{
     fdatasync_fd, fstat_fd, fsync_dir, ftruncate_fd, load_alloc_bitmap, load_delta, load_map_at,
@@ -538,14 +538,15 @@ fn die(msg: impl AsRef<str>) -> ! {
 }
 
 fn die_io(ctx: impl AsRef<str>, err: io::Error) -> ! {
-    let msg = if let Some(raw) = err.raw_os_error() {
+    let raw = err.raw_os_error();
+    let msg = if let Some(code) = raw {
         // SAFETY: `cubestorcli` is single-threaded when reporting fatal errors and `strerror` returns a NUL-terminated string.
-        let cstr = unsafe { CStr::from_ptr(libc::strerror(raw)) };
+        let cstr = unsafe { CStr::from_ptr(libc::strerror(code)) };
         format!("{}: {}", ctx.as_ref(), cstr.to_string_lossy())
     } else {
         format!("{}: {err}", ctx.as_ref())
     };
-    die_errno(err.raw_os_error().unwrap_or(libc::EIO), msg)
+    die_errno(raw.unwrap_or(libc::EIO), msg)
 }
 
 fn need<'a>(args: &'a [String], i: &mut usize) -> &'a str {
@@ -1073,7 +1074,7 @@ fn create_sparse_image(
     ) {
         Ok(fd) => fd,
         Err(e) if e.errno == libc::EEXIST => {
-            return Err(Error::new(libc::EEXIST, format!("{dest} already exists")));
+            return Err(Error::eexist(format!("{dest} already exists")));
         }
         Err(e) => return Err(context(e, format!("create {dest}"))),
     };
@@ -1432,7 +1433,7 @@ fn resize_overlay_image(
         || shared_info.chunk_meta_offset != local_info.chunk_meta_offset
         || shared_info.chunk_meta_bytes != local_info.chunk_meta_bytes
     {
-        return Err(Error::einval(format!(
+        return Err(Error::eio(format!(
             "{name}: local and shared layouts differ"
         )));
     }
@@ -2113,9 +2114,12 @@ fn write_imported_store_image(
             let _ = store.sync_namespace();
             return Err(context(error, format!("fdatasync shared {label}/{name}")));
         }
-        store
-            .sync_namespace()
-            .map_err(|error| context(error, "fsync shared"))?;
+        if let Err(error) = store.sync_namespace() {
+            drop(volume);
+            let _ = store.remove_volume(name);
+            let _ = store.sync_namespace();
+            return Err(context(error, "fsync shared"));
+        }
         Ok((blocks, volume))
     })();
     let _ = fs::remove_dir_all(&staged_dir);
@@ -2251,7 +2255,7 @@ fn write_imported_image(
     ) {
         Ok(fd) => fd,
         Err(e) if e.errno == libc::EEXIST => {
-            return Err(Error::new(libc::EEXIST, format!("{dest} already exists")));
+            return Err(Error::eexist(format!("{dest} already exists")));
         }
         Err(e) => return Err(context(e, format!("create {dest}"))),
     };
@@ -2552,7 +2556,7 @@ impl CloneSide {
             Ok(fd) => fd,
             Err(e) => {
                 let msg = if e.raw_os_error() == Some(libc::EEXIST) {
-                    Error::new(libc::EEXIST, format!("{dst_path} already exists"))
+                    Error::eexist(format!("{dst_path} already exists"))
                 } else {
                     context(e, format!("create {dst_path}"))
                 };
@@ -4020,21 +4024,19 @@ fn sync_images(
     let local_info = load_info(local_fd.as_raw_fd(), local_path);
     let shared_info = load_info_sink(shared_io, shared_path);
 
-    if local_info.virtual_size != shared_info.virtual_size {
-        die(format!(
-            "{local_path} and {shared_path} virtual sizes differ"
-        ));
-    }
     check_sync_metadata(&local_info, &shared_info, local_path, shared_path);
     check_sync_file_length(local_fd.as_raw_fd(), shared_io, local_path, shared_path);
     if local_info.sync_state != CUBESTOR_SYNC_UNSYNCED {
         if local_info.sync_state == CUBESTOR_SYNC_SYNCED {
             die_errno(libc::EALREADY, format!("{local_path} is already synced"));
         }
-        die(format!(
-            "{local_path} sync state {} is not unpublished",
-            local_info.sync_state
-        ));
+        die_errno(
+            libc::ENOTSUP,
+            format!(
+                "{local_path} sync state {} is not unpublished",
+                local_info.sync_state
+            ),
+        );
     }
 
     // Persist local data and metadata before any byte is published to shared.
@@ -4633,9 +4635,10 @@ fn cmd_info_store(
                 .virtual_size
         });
         let size = match (local_size, shared_size) {
-            (Some(local_size), Some(shared_size)) if local_size != shared_size => {
-                die(format!("info: {name} local and shared virtual_size differ"))
-            }
+            (Some(local_size), Some(shared_size)) if local_size != shared_size => die_errno(
+                libc::EIO,
+                format!("info: {name} local and shared virtual_size differ"),
+            ),
             (Some(size), _) | (None, Some(size)) => size,
             (None, None) => unreachable!("missing image already rejected"),
         };
@@ -5135,7 +5138,7 @@ fn cmd_reclaim(args: &[String]) {
             cubestor::backend::overlay::reclaim::ReclaimError::Busy(_) => {
                 die_errno(libc::EBUSY, format!("{local_dir}: {error}"))
             }
-            other => die_errno(libc::EIO, other.to_string()),
+            other => die_errno(other.errno(), other.to_string()),
         }
     }
 }
@@ -6096,6 +6099,17 @@ fn nbd_recv_opt_reply(sock: &mut IoStream, expected_opt: u32) -> (u32, Vec<u8>) 
     (reply, body)
 }
 
+fn nbd_reply_errno(reply: u32) -> i32 {
+    match reply {
+        NBD_REP_ERR_UNKNOWN => libc::ENOENT,
+        NBD_REP_ERR_POLICY => libc::EACCES,
+        NBD_REP_ERR_UNSUP => libc::ENOTSUP,
+        NBD_REP_ERR_INVALID => libc::EINVAL,
+        NBD_REP_ERR_PLATFORM => libc::EIO,
+        _ => libc::EIO,
+    }
+}
+
 fn nbd_handshake_go(sock: &mut IoStream, export: &str) -> (u64, u16, u32) {
     nbd_begin_newstyle(sock);
     let nbytes = export.as_bytes();
@@ -6120,16 +6134,14 @@ fn nbd_handshake_go(sock: &mut IoStream, export: &str) -> (u64, u16, u32) {
             break;
         }
         if (reply & 0x8000_0000) != 0 {
-            let errno = match reply {
-                NBD_REP_ERR_UNKNOWN => libc::ENOENT,
-                NBD_REP_ERR_UNSUP => libc::ENOTSUP,
-                NBD_REP_ERR_INVALID => libc::EINVAL,
-                _ => libc::EIO,
+            let detail = String::from_utf8_lossy(&body);
+            let detail = detail.trim();
+            let message = if detail.is_empty() {
+                format!("server rejected export '{export}' ({reply:#x})")
+            } else {
+                format!("server rejected export '{export}' ({reply:#x}): {detail}")
             };
-            die_errno(
-                errno,
-                format!("server rejected export '{export}' ({reply:#x})"),
-            );
+            die_errno(nbd_reply_errno(reply), message);
         }
         if reply == NBD_REP_INFO && body.len() >= 2 {
             let info = u16::from_be_bytes([body[0], body[1]]);
@@ -6576,7 +6588,10 @@ fn cmd_export(args: &[String], overlay: bool) {
             || local.info.block_size != shared.info.block_size
             || local.info.nentries != shared.info.nentries
         {
-            die(format!("{local_path} and {shared_path} metadata differs"));
+            die_errno(
+                libc::EIO,
+                format!("{local_path} and {shared_path} metadata differs"),
+            );
         }
         let delta = load_delta_or_die(local.fd.as_raw_fd(), &local.info, &local_path);
         let parent = open_follow_parent(local_dir, &local, follow_enabled);
@@ -10248,7 +10263,7 @@ Usage: cubestorcli [global] COMMAND
 
 Global: --debug  --quiet  --config FILE  --version
 
-Exit: 0 on success, 1/2 for diff/check results, errno (1..125) on failure.
+Exit: 0 on success, errno (1..=125) on failure (diff: 1 differs, >1 error; check: 1 issues, 2 unrecoverable).
 
   cubestorcli --config FILE create
   cubestorcli --config FILE resize
@@ -11403,6 +11418,14 @@ fn dispatch(cmd: &str, args: &[String]) {
     }
 }
 
+fn is_diff_command(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("diff") => true,
+        Some("local" | "overlay") => args.get(1).map(String::as_str) == Some("diff"),
+        _ => false,
+    }
+}
+
 fn main() {
     // SAFETY: Ignoring SIGPIPE prevents abrupt process termination on broken pipes/sockets.
     unsafe {
@@ -11449,6 +11472,10 @@ fn main() {
         } else {
             filtered.push(arg);
         }
+    }
+
+    if is_diff_command(&filtered) {
+        DIFF_MODE.store(true, Ordering::Relaxed);
     }
 
     if let Some(path) = config_path {
@@ -12126,5 +12153,24 @@ end
             version_text(),
             format!("cubestorcli {}", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn diff_command_detection_covers_top_level_and_prefixed_forms() {
+        let s = |parts: &[&str]| parts.iter().map(|p| (*p).to_string()).collect::<Vec<_>>();
+        assert!(is_diff_command(&s(&["diff", "a", "b"])));
+        assert!(is_diff_command(&s(&["local", "diff", "a", "b"])));
+        assert!(is_diff_command(&s(&["overlay", "diff", "--name", "v"])));
+        assert!(!is_diff_command(&s(&["info", "--name", "diff"])));
+        assert!(!is_diff_command(&s(&[])));
+    }
+
+    #[test]
+    fn nbd_reply_error_mapping_preserves_distinct_errnos() {
+        assert_eq!(nbd_reply_errno(NBD_REP_ERR_UNKNOWN), libc::ENOENT);
+        assert_eq!(nbd_reply_errno(NBD_REP_ERR_POLICY), libc::EACCES);
+        assert_eq!(nbd_reply_errno(NBD_REP_ERR_UNSUP), libc::ENOTSUP);
+        assert_eq!(nbd_reply_errno(NBD_REP_ERR_INVALID), libc::EINVAL);
+        assert_eq!(nbd_reply_errno(NBD_REP_ERR_PLATFORM), libc::EIO);
     }
 }

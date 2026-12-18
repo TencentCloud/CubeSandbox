@@ -224,7 +224,7 @@ Prints header fields and map counts. On `overlay`, prints both local and shared;
 
 `cubestorcli diff LEFT RIGHT` or `cubestorcli diff --name NAME`
 
-Compares logical contents. Exit code `0` means identical, `1` means different. Positional arguments may be two image paths or two volume names. `--name` compares local vs shared for an overlay volume (`--layer` is a compatibility alias).
+Compares logical contents. Exit code `0` means identical, `1` means different, and `>1` (positive Linux `errno`, with `EPERM` mapped to `EACCES`) indicates a command error. Positional arguments may be two image paths or two volume names. `--name` compares local vs shared for an overlay volume (`--layer` is a compatibility alias).
 
 | Option | Meaning |
 | --- | --- |
