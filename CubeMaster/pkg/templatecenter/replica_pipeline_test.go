@@ -164,6 +164,7 @@ func (f *pipelineFixture) enableEarly(t *testing.T, k int) {
 	t.Setenv(envImageJobReconcileDisabled, "false")
 	f.config.TemplateReadyReplicas = k
 	var held atomic.Bool
+	f.p.ApplyFunc(replicaLockHeld, func(context.Context, string) (bool, error) { return held.Load(), nil })
 	f.p.ApplyFunc(reserveReplicaSession, func() bool { heldReplicaSessions.Add(1); return true })
 	f.p.ApplyFunc(tryReplicaLock, func(_ context.Context, id string) (*pinnedLock, error) {
 		if id != f.job.JobID {
@@ -229,9 +230,8 @@ func TestReplicaPipelineRespectsTerminalFailure(t *testing.T) {
 	won, err := transitionTemplateImageJob(ctx, f.job.JobID, JobStatusFailed, map[string]any{"error_message": "deleted"})
 	require.NoError(t, err)
 	require.True(t, won)
-	opts := replicaRunOptions{JobID: f.job.JobID, ArtifactID: f.artifact.ArtifactID}
 	info := &TemplateInfo{TemplateID: f.req.TemplateID, Status: StatusReady}
-	require.ErrorContains(t, recordReadyJob(ctx, opts, info, "", nil, 2, 1, 0), "already terminal")
+	require.ErrorContains(t, recordReadyJob(ctx, f.job, info, "", nil), "already terminal")
 	require.ErrorIs(t, updateReadyJobCoverage(ctx, f.job.JobID, map[string]any{"ready_node_count": 2}), gorm.ErrRecordNotFound)
 	job, err := getTemplateImageJobRecordByID(ctx, f.job.JobID)
 	require.NoError(t, err)
@@ -288,6 +288,12 @@ func TestReplicaPipelineKeepsRunningAfterPublication(t *testing.T) {
 					fastCalls.Add(1)
 					select {
 					case <-started:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				case nodes[2].IP:
+					select {
+					case <-release:
 					case <-ctx.Done():
 						return nil, ctx.Err()
 					}
@@ -363,8 +369,8 @@ func TestReplicaPipelineKeepsRunningAfterPublication(t *testing.T) {
 			}
 			require.EqualValues(t, 2, job.ReadyNodeCount)
 			require.Nil(t, localcache.GetImageStateByNode(def.TemplateID, nodes[1].ID()))
+			require.EqualValues(t, 1, job.FailedNodeCount)
 			if stage == "late failure" {
-				require.EqualValues(t, 1, job.FailedNodeCount)
 				require.Contains(t, job.ResultJSON, "snapshot failed on disk")
 				require.Len(t, reportForJob(job).Tails, 1)
 			} else {
@@ -430,9 +436,9 @@ func TestReplicaPipelineThresholdCountsDistinctDurableNodes(t *testing.T) {
 	f.p.ApplyFunc(readNodeTail, func(_ context.Context, _, id, ip string) buildTail {
 		return buildTail{NodeID: id, NodeIP: ip, Availability: "unavailable"}
 	})
-	var calls []string
+	calls := make(chan string, 5)
 	f.p.ApplyFunc(cubelet.AppSnapshot, func(ctx context.Context, ip string, _ *cubeboxv1.AppSnapshotRequest) (*cubeboxv1.AppSnapshotResponse, error) {
-		calls = append(calls, ip)
+		calls <- ip
 		if ip == "10.0.0.2" {
 			return nil, errors.New("node offline")
 		}
@@ -440,7 +446,12 @@ func TestReplicaPipelineThresholdCountsDistinctDurableNodes(t *testing.T) {
 	})
 	ctx := context.Background()
 	require.NoError(t, f.run(ctx))
-	require.Equal(t, []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"}, calls)
+	close(calls)
+	var got []string
+	for ip := range calls {
+		got = append(got, ip)
+	}
+	require.ElementsMatch(t, []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"}, got)
 	job, err := getTemplateImageJobRecordByID(ctx, f.job.JobID)
 	require.NoError(t, err)
 	require.Equal(t, JobStatusReady, job.Status)
@@ -564,4 +575,87 @@ func TestReplicaOwnerIsolatesBadRow(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, "good", rows[0].NodeID)
+}
+
+// A failed terminal UPDATE (including a process exit before COMMIT) must
+// leave neither a live alias nor an event. Replay uses only durable rows.
+func TestReplicaPipelineRollbackAndRecovery(t *testing.T) {
+	f := setupPipeline(t, testNode("a", "10.0.0.1"))
+	ctx := context.Background()
+	events := capturePipelineEvents(t)
+	f.generated.Annotations[constants.CubeAnnotationRootfsArtifactID] = f.artifact.ArtifactID
+	f.p.ApplyFunc(cubelet.CreateImage, func(context.Context, string, *imagev1.CreateImageRequest) (*imagev1.CreateImageRequestResponse, error) {
+		return okCreateImage()
+	})
+	f.p.ApplyFunc(cubelet.AppSnapshot, func(context.Context, string, *cubeboxv1.AppSnapshotRequest) (*cubeboxv1.AppSnapshotResponse, error) {
+		return okSnapshot(), nil
+	})
+	require.NoError(t, store.db.Exec(`CREATE TRIGGER interrupt_publish BEFORE UPDATE ON t_cube_template_image_job
+ WHEN NEW.status = 'READY' BEGIN SELECT RAISE(ABORT, 'interrupted'); END`).Error)
+	require.ErrorContains(t, f.run(ctx), "interrupted")
+	d, err := GetDefinition(ctx, f.req.TemplateID)
+	require.NoError(t, err)
+	require.Equal(t, StatusPending, d.Status)
+	require.Empty(t, d.DisplayName)
+	require.Nil(t, localcache.GetImageStateByNode(f.req.TemplateID, "a"))
+	require.Empty(t, events)
+	require.NoError(t, store.db.Exec("DROP TRIGGER interrupt_publish").Error)
+	held := true
+	f.p.ApplyFunc(replicaLockHeld, func(context.Context, string) (bool, error) { return held, nil })
+	require.NoError(t, resumeReplicaPublications(ctx))
+	require.Empty(t, events)
+	held = false
+	require.NoError(t, resumeReplicaPublications(ctx))
+	require.NoError(t, resumeReplicaPublications(ctx))
+	job, err := getTemplateImageJobRecordByID(ctx, f.job.JobID)
+	require.NoError(t, err)
+	require.Equal(t, JobStatusReady, job.Status)
+	def, err := GetTemplateByAlias(ctx, f.req.Alias)
+	require.NoError(t, err)
+	require.Equal(t, f.req.TemplateID, def.TemplateID)
+	require.Equal(t, StatusReady, def.Status)
+	requireBuildCompletion(t, events, 1)
+}
+
+// A download limit of one must still let a second node take a snapshot
+// before the first one finishes. Count the failed snapshot, not just pulls.
+func TestReplicaPipelineLimitedDownloadsAndSnapshotCounts(t *testing.T) {
+	f := setupPipeline(t, testNode("a", "10.0.0.1"), testNode("b", "10.0.0.2"))
+	f.config.DistributionWorkers = 1
+	events := capturePipelineEvents(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var pulls, snaps atomic.Int32
+	both := make(chan struct{})
+	f.p.ApplyFunc(cubelet.CreateImage, func(context.Context, string, *imagev1.CreateImageRequest) (*imagev1.CreateImageRequestResponse, error) {
+		if pulls.Add(1) != 1 {
+			t.Error("download limit exceeded")
+		}
+		defer pulls.Add(-1)
+		return okCreateImage()
+	})
+	f.p.ApplyFunc(readNodeTail, func(_ context.Context, _, id, ip string) buildTail {
+		return buildTail{NodeID: id, NodeIP: ip, Availability: "unavailable"}
+	})
+	f.p.ApplyFunc(cubelet.AppSnapshot, func(ctx context.Context, ip string, _ *cubeboxv1.AppSnapshotRequest) (*cubeboxv1.AppSnapshotResponse, error) {
+		if snaps.Add(1) == 2 {
+			close(both)
+		}
+		select {
+		case <-both:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if ip == "10.0.0.2" {
+			return nil, errors.New("snapshot failed")
+		}
+		return okSnapshot(), nil
+	})
+	require.NoError(t, f.run(ctx))
+	job, err := getTemplateImageJobRecordByID(ctx, f.job.JobID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, job.ReadyNodeCount)
+	require.EqualValues(t, 1, job.FailedNodeCount)
+	require.Equal(t, StatusPartiallyReady, job.TemplateStatus)
+	requireBuildCompletion(t, events, 1)
 }

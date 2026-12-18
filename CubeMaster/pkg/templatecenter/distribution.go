@@ -499,14 +499,30 @@ func distributeRootfsArtifactToNodesCore(owner context.Context, req *types.Creat
 			d.pull = cubelet.CreateImageWithContext
 		}
 	}
-	// Distribution and snapshot share the same worker budget. The mutex
-	// protects counters only: neither RPCs nor database writes hold it.
+	// Preserve the old four snapshot slots even when an operator limits
+	// downloads to one or two nodes. Keep the total worker pool bounded.
+	limit := distributionWorkerCount()
+	var pulls chan struct{}
+	if pipeline != nil && limit < snapshotWorkers {
+		pulls = make(chan struct{}, limit)
+		limit = snapshotWorkers
+	}
 	var lock sync.Mutex
 	var firstErr error
 	var failed int32
 	readyTargets := make([]*node.Node, 0, len(targets))
-	runDistributionWorkers(ctx, targets, templateID, jobID, distributionWorkerCount(), func(target *node.Node) {
+	runDistributionWorkers(ctx, targets, templateID, jobID, limit, func(target *node.Node) {
+		if pulls != nil {
+			select {
+			case pulls <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+		}
 		err := d.distributeNode(ctx, owner, target)
+		if pulls != nil {
+			<-pulls
+		}
 		lock.Lock()
 		if err != nil {
 			failed++

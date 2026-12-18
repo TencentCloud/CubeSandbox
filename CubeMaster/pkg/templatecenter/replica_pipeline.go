@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
@@ -43,7 +44,7 @@ type replicaPipeline struct {
 	owner           replicaOwner
 	published       *TemplateInfo
 	publishedCount  int
-	warning         string
+	job             *models.TemplateImageJob
 	failedDownloads int
 	ready           int
 	mu              sync.Mutex
@@ -62,6 +63,7 @@ func newReplicaPipeline(job *models.TemplateImageJob, req *types.CreateTemplateF
 		}
 	}
 	return &replicaPipeline{
+		job:        job,
 		target:     earlyReplicaTarget(),
 		templateID: req.TemplateID,
 		request:    generated,
@@ -153,19 +155,18 @@ func (p *replicaPipeline) publishEarly(ctx context.Context, replicas []ReplicaSt
 			return
 		}
 	}
-	// The snapshot is immutable. No further worker writes a job phase after
-	// this point. Late failures are repaired without withdrawing this alias.
-	info, warning, err := finalizeTemplateReplicas(ctx, p.templateID, p.opts.JobID, p.request.InstanceType, constants.GetAppSnapshotVersion(p.request.Annotations), servingSet(replicas, p.target))
+	// Once the threshold is durable, a lost worker session must cancel
+	// outstanding RPCs without aborting the pooled publication transaction.
+	// Only the conditional job transition may make the definition visible.
+	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	info, err := p.publish(publishCtx, replicas, p.target, failed, true)
 	if err != nil {
 		log.G(ctx).Warnf("defer early publication for %s: %v", p.templateID, err)
 		return
 	}
-	p.published, p.warning = info, warning
-	if err := recordReadyJob(ctx, p.opts, info, warning, replicas, p.expected, p.target, failed); err != nil {
-		log.G(ctx).Warnf("record early READY for %s, retry after join: %v", p.templateID, err)
-	} else {
-		p.publishedCount = p.target + failed
-	}
+	p.published = info
+	p.publishedCount = p.target + failed
 }
 
 // All workers have returned. Keep template-wide writes out of the per-node loop.
@@ -196,15 +197,10 @@ func (p *replicaPipeline) finishPublished(ctx context.Context, distErr error) er
 	if p.ready < p.expected {
 		log.G(ctx).Warnf("template %s published with %d/%d replicas: distribution=%v persist=%v", p.templateID, p.ready, p.expected, distErr, persistErr)
 	}
-	// MySQL can report zero affected rows for an identical terminal update.
-	// Retry a failed first write, but do not rewrite an unchanged result.
-	completed := p.failedDownloads + len(replicas)
-	if p.publishedCount == 0 {
-		if err := recordReadyJob(ctx, p.opts, p.published, p.warning, replicas, p.expected, p.ready, completed-p.ready); err != nil {
-			return err
-		}
-	} else if completed != p.publishedCount {
-		values, err := replicaCoverage(ctx, p.opts.JobID, p.published, replicas, p.ready, completed-p.ready)
+	// After join, a failed persistence attempt counts as a failed node
+	// even though it must not appear in the serving replica list.
+	if p.expected != p.publishedCount {
+		values, err := replicaCoverage(p.job, p.published, replicas, p.ready, p.expected-p.ready)
 		if err != nil {
 			return err
 		}

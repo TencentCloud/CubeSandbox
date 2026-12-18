@@ -72,10 +72,9 @@ func TestBackfillQueueRestartContinuesLargeEarlyBuild(t *testing.T) {
 		f.nodes = append(f.nodes, testNode(fmt.Sprintf("node-%d", i), fmt.Sprintf("10.0.0.%d", i)))
 	}
 	f.stub(t)
-	// Restart releases the old database session. The next master can acquire
-	// the job's advisory lock before repairing the remaining replicas.
-	patches := gomonkey.ApplyFunc(tryReplicaLock, func(context.Context, string) (*pinnedLock, error) {
-		return &pinnedLock{release: func() error { return nil }}, nil
+	// No owner remains after a restart.
+	patches := gomonkey.ApplyFunc(replicaLockHeld, func(context.Context, string) (bool, error) {
+		return false, nil
 	})
 	t.Cleanup(patches.Reset)
 	def := backfillDefinition{TemplateID: "recover", InstanceType: "cubebox", RootfsArtifactID: f.artifact.ArtifactID}

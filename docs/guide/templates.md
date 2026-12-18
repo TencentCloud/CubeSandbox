@@ -67,7 +67,9 @@ On the first build of an image-based template with node-local XFS storage, each
 worker downloads the artifact, takes the snapshot and records the replica on
 one node before moving to the next. A slow download on one node does not block
 snapshots on other workers. CubeMaster's `common.distribution_workers` limits
-concurrent workers per build (default 4).
+concurrent downloads per build (default 4). A lower download limit preserves
+up to four concurrent snapshots. The worker pool is capped at the
+larger of four and the configured download limit.
 
 By default, publication waits for all workers. To allow earlier use, set
 `common.template_ready_replicas` in CubeMaster's `conf.yaml` on every master.
@@ -75,7 +77,8 @@ For example, with `template_ready_replicas: 2`, CubeMaster can publish `READY`
 after two distinct nodes have durable, schedulable replicas. The same workers
 continue downloading and taking snapshots on the remaining nodes. Only nodes
 with ready replicas can serve the template, so initial capacity may be lower.
-Job counts reflect the first publication and update when the workers finish.
+Job counts track persisted, schedulable replicas. A successful download
+alone does not count. Counts update when the workers finish.
 The `template.lifecycle.build.completed` webhook reports the ready node count
 at first publication. Later replicas do not trigger a second completion event.
 Use the replica list for current coverage after repairs.
@@ -85,9 +88,11 @@ to exclude concurrent repair, deletion and redo. Retry a busy operation after
 the workers finish. Each master reserves at most eight sessions for this
 purpose, capped at a quarter of the configured connection pool. If no slot
 or lock is available, publication waits for the workers.
-If the session disconnects, CubeMaster cancels outstanding requests. Late
-replica results cannot overwrite repairs made by another master. A repair
-may repeat a request that was in flight when the connection dropped.
+CubeMaster commits the alias, template status and job completion together.
+If a master exits during publication, the next reconciliation pass resumes
+from the persisted replicas. Losing the session cancels outstanding requests.
+Late replica results cannot overwrite repairs made by another master. A
+repair may repeat a request that was in flight when the connection dropped.
 
 If replicas are still missing after the workers finish, CubeMaster queues a
 repair. The reconciler handles up to 64 missing nodes per turn and returns

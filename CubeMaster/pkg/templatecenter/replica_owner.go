@@ -40,10 +40,14 @@ func reserveReplicaSession() bool {
 	return true
 }
 
+func replicaLockName(jobID string) string {
+	return normalizeArtifactLockName("replica_build_" + jobID)
+}
+
 func tryReplicaLock(ctx context.Context, jobID string) (*pinnedLock, error) {
 	probe, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	return tryPinnedLock(probe, normalizeArtifactLockName("replica_build_"+jobID))
+	return tryPinnedLock(probe, replicaLockName(jobID))
 }
 
 // The publishing worker acquires the lock before exposing the definition.
@@ -52,14 +56,39 @@ func checkReplicaOwner(ctx context.Context, job *models.TemplateImageJob) error 
 	if job.Operation != JobOperationCreate || job.Status != JobStatusReady || job.ReadyNodeCount >= job.ExpectedNodeCount {
 		return nil
 	}
-	lock, err := tryReplicaLock(ctx, job.JobID)
+	held, err := replicaLockHeld(ctx, job.JobID)
 	if err != nil {
 		return err
 	}
-	if lock == nil {
+	if held {
 		return fmt.Errorf("%w: template %s still preparing replicas", ErrTemplateAttemptInProgress, job.TemplateID)
 	}
-	return lock.release()
+	return nil
+}
+
+// A probe must never become the owner, even briefly: another concurrent
+// delete, redo or sweep would mistake the probe for a live worker.
+func replicaLockHeld(ctx context.Context, jobID string) (bool, error) {
+	probe, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	db := store.db.WithContext(probe)
+	name := replicaLockName(jobID)
+	var held bool
+	var err error
+	switch db.Dialector.Name() {
+	case "mysql":
+		err = db.Raw("SELECT IS_USED_LOCK(?) IS NOT NULL", name).Scan(&held).Error
+	case "postgres":
+		// pg_try_advisory_lock(hashtext(name)) uses the single int8 key
+		// space. Reassemble both unsigned halves, including negative hashes.
+		err = db.Raw(`SELECT EXISTS (SELECT 1 FROM pg_locks
+			WHERE locktype = 'advisory' AND granted AND objsubid = 1
+			AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+			AND ((classid::bigint << 32) | objid::bigint) = hashtext(?)::bigint)`, name).Scan(&held).Error
+	default:
+		return false, fmt.Errorf("unsupported replica lock dialect %q", db.Dialector.Name())
+	}
+	return held, err
 }
 
 // Workers already in flight at publication share this context. Drain pooled

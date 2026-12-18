@@ -318,16 +318,14 @@ func transitionTemplateImageJob(ctx context.Context, jobID, status string, value
 	}
 	update["status"] = status
 	update["updated_at"] = time.Now()
-	var transitioned bool
-	err := withReplicaWriter(ctx, func(db *gorm.DB) error {
-		result := db.Table(constants.TemplateImageJobTableName).
-			Where("job_id = ?", jobID).
-			Where("status NOT IN ?", []string{JobStatusReady, JobStatusFailed}).
-			Updates(update)
-		transitioned = result.RowsAffected > 0
-		return result.Error
-	})
-	return transitioned, err
+	result := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+		Where("job_id = ?", jobID).
+		Where("status NOT IN ?", []string{JobStatusReady, JobStatusFailed}).
+		Updates(update)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected > 0, nil
 }
 
 // Refresh coverage without repeating a terminal transition or touching a

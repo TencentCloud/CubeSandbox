@@ -147,6 +147,9 @@ func runImageJobReconcilePass(ctx context.Context) {
 		if err := reconcileOrphanReplicaCleanups(ctx); err != nil {
 			logger.Errorf("orphan replica cleanup sweep: %v", err)
 		}
+		if err := resumeReplicaPublications(ctx); err != nil {
+			logger.Errorf("resume interrupted template publications: %v", err)
+		}
 		if err := reconcileTemplateReplicaBackfill(ctx); err != nil {
 			logger.Errorf("template replica backfill sweep: %v", err)
 		}

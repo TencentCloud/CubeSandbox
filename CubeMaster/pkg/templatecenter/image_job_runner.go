@@ -118,10 +118,14 @@ func finishTemplateImageJobAfterArtifact(
 		endRegistry(registryErr)
 		return registryErr
 	})
+	jobRecord.ArtifactID = artifact.ArtifactID
 	opts := replicaRunOptions{TrackBuild: true, ArtifactID: artifact.ArtifactID, JobID: jobID}
 	pipeline := newReplicaPipeline(jobRecord, req, generatedReq, opts, register)
+	// Losing the replica lease cancels workers only. Finalization and
+	// cleanup still need the parent context and the normal connection pool.
+	workers := ctx
 	if pipeline != nil && pipeline.target > 0 {
-		ctx = pipeline.owner.bind(ctx)
+		workers = pipeline.owner.bind(ctx)
 		defer func() {
 			if releaseErr := pipeline.owner.close(); releaseErr != nil {
 				logger.Warnf("release replica lock: %v", releaseErr)
@@ -131,14 +135,15 @@ func finishTemplateImageJobAfterArtifact(
 			}
 		}()
 	}
-	readyTargets, expected, ready, failed, distErr := distributeForBuild(ctx, req, generatedReq, artifact, req.TemplateID, jobID, pipeline)
+	readyTargets, expected, ready, failed, distErr := distributeForBuild(workers, req, generatedReq, artifact, req.TemplateID, jobID, pipeline)
 
-	if pipeline != nil && pipeline.target > 0 {
+	if pipeline != nil {
 		if pipeline.published != nil {
-			return pipeline.finishPublished(ctx, distErr)
+			return pipeline.finishPublished(workers, distErr)
 		}
+		// Successful downloads are not necessarily schedulable snapshots.
 		ready = int32(pipeline.ready)
-		failed += int32(len(pipeline.replicas) - pipeline.ready)
+		failed = expected - ready
 	}
 	// Logged at Info even on success: before this, the only way to tell a
 	// distribution that failed on every node from one that never ran was that
@@ -146,17 +151,21 @@ func finishTemplateImageJobAfterArtifact(
 	// pipeline silently not executing at all.
 	logger.Infof("distribute artifact: expected=%d ready=%d failed=%d err=%v",
 		expected, ready, failed, distErr)
-	if updated, err := transitionTemplateImageJob(ctx, jobID, JobStatusRunning, map[string]any{
-		"phase":               JobPhaseCreatingTemplate,
-		"progress":            85,
-		"expected_node_count": expected,
-		"ready_node_count":    ready,
-		"failed_node_count":   failed,
-		"error_message":       errorString(distErr),
-	}); err != nil {
-		logger.Errorf("update distribution status fail: %v", err)
-	} else if !updated {
-		logger.Warnf("template job is already terminal, distribution status update skipped: job_id=%s", jobID)
+	// Successful pipelines persist the counts at REGISTERING below.
+	// Keep the distribution checkpoint for failures and non-pipelined builds.
+	if pipeline == nil || ready == 0 || pipeline.persistErr != nil {
+		if updated, err := transitionTemplateImageJob(ctx, jobID, JobStatusRunning, map[string]any{
+			"phase":               JobPhaseCreatingTemplate,
+			"progress":            85,
+			"expected_node_count": expected,
+			"ready_node_count":    ready,
+			"failed_node_count":   failed,
+			"error_message":       errorString(distErr),
+		}); err != nil {
+			logger.Errorf("update distribution status fail: %v", err)
+		} else if !updated {
+			logger.Warnf("template job is already terminal, distribution status update skipped: job_id=%s", jobID)
+		}
 	}
 	// Zero ready nodes is terminal, whatever the reason.
 	if failErr := distributionFailure(expected, int32(len(readyTargets)), distErr); failErr != nil {
@@ -229,6 +238,11 @@ func finishTemplateImageJobAfterArtifact(
 			telemetry.Str(telemetry.AttrJobID, jobID),
 			telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
 		)
+		if pipeline != nil && ready > 0 {
+			_, err = pipeline.publish(finalizeCtx, replicas, int(ready), int(failed), false)
+			endFinalize(err)
+			return err
+		}
 		info, claimWarning, err = finalizeTemplateReplicas(finalizeCtx, req.TemplateID, jobID, generatedReq.InstanceType, constants.GetAppSnapshotVersion(generatedReq.Annotations), replicas)
 	}
 	if err != nil {
@@ -263,40 +277,49 @@ func finishTemplateImageJobAfterArtifact(
 		return err
 	}
 	// finalizeTemplateReplicas returns an error for StatusFailed above.
-	err = recordReadyJob(finalizeCtx, opts, info, claimWarning, replicas, int(expected), int(ready), int(failed))
+	jobRecord.ExpectedNodeCount, jobRecord.ReadyNodeCount, jobRecord.FailedNodeCount = expected, ready, failed
+	err = recordReadyJob(finalizeCtx, jobRecord, info, claimWarning, replicas)
 	endFinalize(err)
 	return err
 }
 
-// The winner of the conditional READY write owns the completion event. It
-// can run before the other workers finish, including on the remote build path.
-func recordReadyJob(ctx context.Context, opts replicaRunOptions, info *TemplateInfo, warning string, replicas []ReplicaStatus, expected, ready, failed int) error {
-	values, err := replicaCoverage(ctx, opts.JobID, info, replicas, ready, failed)
+// Builds outside the local pipeline retain their existing finalization path.
+// Only the winner of the conditional READY write owns the completion event.
+func recordReadyJob(ctx context.Context, job *models.TemplateImageJob, info *TemplateInfo, warning string, replicas []ReplicaStatus) error {
+	values, err := readyJobValues(job, info, warning, replicas)
 	if err != nil {
 		return err
+	}
+	transitioned, err := completeSnapshotJobTransition(ctx, job.JobID, JobStatusReady, replicas, values)
+	if err != nil {
+		return fmt.Errorf("record template job terminal status: %w", err)
+	}
+	if !transitioned {
+		return fmt.Errorf("template job %s is already terminal", job.JobID)
+	}
+	publishTemplateBuildCompletionForJob(ctx, job.JobID, job.ArtifactID)
+	return nil
+}
+
+func readyJobValues(job *models.TemplateImageJob, info *TemplateInfo, warning string, replicas []ReplicaStatus) (map[string]any, error) {
+	values, err := replicaCoverage(job, info, replicas, int(job.ReadyNodeCount), int(job.FailedNodeCount))
+	if err != nil {
+		return nil, err
 	}
 	message := info.LastError
 	if message == "" {
 		message = warning
 	}
-	values["expected_node_count"] = expected
+	values["expected_node_count"] = job.ExpectedNodeCount
 	values["phase"] = JobPhaseReady
 	values["progress"] = 100
 	values["template_status"] = info.Status
 	values["error_message"] = message
-	transitioned, err := completeSnapshotJobTransition(ctx, opts.JobID, JobStatusReady, replicas, values)
-	if err != nil {
-		return fmt.Errorf("record template job terminal status: %w", err)
-	}
-	if !transitioned {
-		return fmt.Errorf("template job %s is already terminal", opts.JobID)
-	}
-	publishTemplateBuildCompletionForJob(ctx, opts.JobID, opts.ArtifactID)
-	return nil
+	return values, nil
 }
 
 // Only these fields may change after a successful early publication.
-func replicaCoverage(ctx context.Context, jobID string, info *TemplateInfo, replicas []ReplicaStatus, ready, failed int) (map[string]any, error) {
+func replicaCoverage(job *models.TemplateImageJob, info *TemplateInfo, replicas []ReplicaStatus, ready, failed int) (map[string]any, error) {
 	result := *info
 	result.Replicas = replicas
 	payload, err := json.Marshal(result)
@@ -304,7 +327,7 @@ func replicaCoverage(ctx context.Context, jobID string, info *TemplateInfo, repl
 		return nil, err
 	}
 	return map[string]any{
-		"result_json":       string(preserveRemoteBuildReport(ctx, jobID, payload)),
+		"result_json":       string(mergeRemoteBuildReport(job.ResultJSON, payload)),
 		"ready_node_count":  ready,
 		"failed_node_count": failed,
 	}, nil

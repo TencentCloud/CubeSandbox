@@ -402,7 +402,11 @@ func ContinueTemplateImageJobAfterRemoteBuild(ctx context.Context, continuation 
 	if err != nil {
 		// The conditional job transitions own both terminal events. A late
 		// error after early READY must not announce a second outcome.
-		logger.Errorf("resume step 3/3 failed: %v", err)
+		if errors.Is(err, errReplicaOwnershipLost) {
+			logger.Warnf("replica session lost after publication; remaining nodes need reconciliation: %v", err)
+		} else {
+			logger.Errorf("resume step 3/3 failed: %v", err)
+		}
 		return err
 	}
 	logger.Infof("resume step 3/3: template is READY")

@@ -870,6 +870,8 @@ func healthyTemplateNodes(instanceType string) []*node.Node {
 	return out
 }
 
+const snapshotWorkers = 4
+
 func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *sandboxtypes.CreateCubeSandboxReq, targets []*node.Node, opts replicaRunOptions) ([]ReplicaStatus, error) {
 	ctx, endReplicate := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateReplicate,
 		telemetry.Str(telemetry.AttrTemplateID, templateID),
@@ -898,7 +900,7 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 	var persistErr error
 	// Node failures affect span status; only persistence failures abort finalization.
 	var spanErr error
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, snapshotWorkers)
 	var wg sync.WaitGroup
 	defer func() { endReplicate(spanErr) }()
 
@@ -1640,6 +1642,14 @@ func claimTemplateAliasTx(tx *gorm.DB, templateID, alias string) error {
 }
 
 func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, status, lastError string) (displayName, claimWarning string, err error) {
+	return publishTemplateStatus(ctx, templateID, jobID, status, lastError, nil)
+}
+
+// commitPublication runs inside the same transaction as the definition and
+// alias changes, including when an alias claim must fall back to no alias.
+type commitPublication func(tx *gorm.DB, displayName, warning string) error
+
+func publishTemplateStatus(ctx context.Context, templateID, jobID, status, lastError string, commit commitPublication) (displayName, claimWarning string, err error) {
 	if !isReady() {
 		return "", "", ErrTemplateStoreNotInitialized
 	}
@@ -1695,13 +1705,23 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 					displacedHolderDeleting = claimResult.DisplacedHolderDeleting
 					claimWarning = claimResult.Warning
 				}
-				return tx.Table(constants.TemplateDefinitionTableName).
+				if err := tx.Table(constants.TemplateDefinitionTableName).
 					Where("template_id = ?", templateID).
 					Updates(map[string]any{
 						"status":     status,
 						"last_error": lastError,
 						"updated_at": time.Now(),
-					}).Error
+					}).Error; err != nil {
+					return err
+				}
+				if commit != nil {
+					name := ""
+					if claimed {
+						name = alias
+					}
+					return commit(tx, name, claimWarning)
+				}
+				return nil
 			})
 		})
 	}
@@ -1736,17 +1756,17 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 	if claimErr == nil {
 		return "", "", err
 	}
-	if statusErr := publishTemplateStatusWithoutAlias(ctx, templateID, expectedStatus, status, lastError); statusErr != nil {
+	if !isDuplicateAliasError(claimErr) {
+		claimWarning = fmt.Sprintf("template is ready but alias %q could not be claimed: %v", alias, claimErr)
+	}
+	if statusErr := publishTemplateStatusWithoutAlias(ctx, templateID, expectedStatus, status, lastError, claimWarning, commit); statusErr != nil {
 		return "", "", statusErr
 	}
 	invalidateTemplateAliasMutationCaches(templateID, "")
-	if isDuplicateAliasError(claimErr) {
-		return "", "", nil
-	}
-	return "", fmt.Sprintf("template is ready but alias %q could not be claimed: %v", alias, claimErr), nil
+	return "", claimWarning, nil
 }
 
-func publishTemplateStatusWithoutAlias(ctx context.Context, templateID, expectedStatus, status, lastError string) error {
+func publishTemplateStatusWithoutAlias(ctx context.Context, templateID, expectedStatus, status, lastError, warning string, commit commitPublication) error {
 	return retryTransientLockError(ctx, func() error {
 		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			target, err := lockTemplateDefinitionTx(tx, templateID)
@@ -1777,6 +1797,9 @@ func publishTemplateStatusWithoutAlias(ctx context.Context, templateID, expected
 			}
 			if published == 0 {
 				return ErrTemplateNotFound
+			}
+			if commit != nil {
+				return commit(tx, "", warning)
 			}
 			return nil
 		})
