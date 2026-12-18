@@ -22,6 +22,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	"gorm.io/gorm"
@@ -175,12 +176,78 @@ func (f *pipelineFixture) enableEarly(t *testing.T, k int) {
 	})
 }
 
+func capturePipelineEvents(t *testing.T) <-chan *webhook.CapturedEvent {
+	t.Helper()
+	p, err := webhook.NewBufferedPublisher(8)
+	require.NoError(t, err)
+	SetWebhookPublisher(p)
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+	return p.Events()
+}
+
+func requireBuildCompletion(t *testing.T, events <-chan *webhook.CapturedEvent, ready int) {
+	t.Helper()
+	select {
+	case captured := <-events:
+		data, err := webhook.MapToProtocol(captured)
+		require.NoError(t, err)
+		event, err := webhook.Encode(captured, data)
+		require.NoError(t, err)
+		require.Equal(t, webhook.TypeTemplateBuildCompleted, event.Type())
+		require.True(t, data.HasReadyNodeCount)
+		require.EqualValues(t, ready, data.ReadyNodeCount)
+	case <-time.After(time.Second):
+		t.Fatal("missing build completion event")
+	}
+
+	require.Empty(t, events)
+}
+
+// Simulate a database failure at the threshold. The final write after
+// worker join must retry the transition and announce the committed count.
+func TestReplicaPipelineRetriesFirstReadyWrite(t *testing.T) {
+	f := setupPipeline(t, testNode("a", "10.0.0.1"), testNode("b", "10.0.0.2"))
+	f.enableEarly(t, 1)
+	events := capturePipelineEvents(t)
+	require.NoError(t, store.db.Exec(`CREATE TRIGGER fail_early BEFORE UPDATE ON t_cube_template_image_job
+ WHEN NEW.status = 'READY' AND NEW.ready_node_count = 1
+ BEGIN SELECT RAISE(ABORT, 'first READY write failed'); END`).Error)
+	f.p.ApplyFunc(cubelet.CreateImageWithContext, func(context.Context, string, *imagev1.CreateImageRequest) (*imagev1.CreateImageRequestResponse, error) {
+		return okCreateImage()
+	})
+	f.p.ApplyFunc(cubelet.AppSnapshot, func(context.Context, string, *cubeboxv1.AppSnapshotRequest) (*cubeboxv1.AppSnapshotResponse, error) {
+		return okSnapshot(), nil
+	})
+	require.NoError(t, f.run(context.Background()))
+	requireBuildCompletion(t, events, 2)
+}
+
+func TestReplicaPipelineRespectsTerminalFailure(t *testing.T) {
+	f := setupPipeline(t)
+	events := capturePipelineEvents(t)
+	ctx := context.Background()
+	won, err := transitionTemplateImageJob(ctx, f.job.JobID, JobStatusFailed, map[string]any{"error_message": "deleted"})
+	require.NoError(t, err)
+	require.True(t, won)
+	opts := replicaRunOptions{JobID: f.job.JobID, ArtifactID: f.artifact.ArtifactID}
+	info := &TemplateInfo{TemplateID: f.req.TemplateID, Status: StatusReady}
+	require.ErrorContains(t, recordReadyJob(ctx, opts, info, "", nil, 2, 1, 0), "already terminal")
+	require.ErrorIs(t, updateReadyJobCoverage(ctx, f.job.JobID, map[string]any{"ready_node_count": 2}), gorm.ErrRecordNotFound)
+	job, err := getTemplateImageJobRecordByID(ctx, f.job.JobID)
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, job.Status)
+	require.Equal(t, "deleted", job.ErrorMessage)
+	require.Zero(t, job.ReadyNodeCount)
+	require.Empty(t, events)
+}
+
 func TestReplicaPipelineKeepsRunningAfterPublication(t *testing.T) {
 	for _, stage := range []string{"download", "snapshot", "late failure", "lost write"} {
 		t.Run(stage, func(t *testing.T) {
 			nodes := []*node.Node{testNode("fast", "10.0.0.1"), testNode("slow", "10.0.0.2"), testNode("queued", "10.0.0.3")}
 			f := setupPipeline(t, nodes...)
 			f.enableEarly(t, 1)
+			events := capturePipelineEvents(t)
 			from := newBackfillPrepareFixture(t, "xfs")
 			f.artifact.ImageConfigJSON = from.artifact.ImageConfigJSON
 			f.artifact.WritableLayerSize = "4Gi"
@@ -238,7 +305,12 @@ func TestReplicaPipelineKeepsRunningAfterPublication(t *testing.T) {
 			})
 			done := make(chan struct{})
 			var runErr error
-			go func() { defer close(done); runErr = f.run(ctx) }()
+			go func() {
+				defer close(done)
+				runErr = ContinueTemplateImageJobAfterRemoteBuild(ctx, &RemoteBuildContinuation{
+					jobID: f.job.JobID, req: f.req, artifact: f.artifact, generatedReq: f.generated, adopted: true,
+				})
+			}()
 			defer func() { cancel(); <-done }()
 			var job *models.TemplateImageJob
 			require.Eventually(t, func() bool {
@@ -251,6 +323,7 @@ func TestReplicaPipelineKeepsRunningAfterPublication(t *testing.T) {
 			}, 3*time.Second, time.Millisecond)
 			require.EqualValues(t, 1, job.ReadyNodeCount)
 			require.EqualValues(t, 3, job.ExpectedNodeCount)
+			requireBuildCompletion(t, events, 1)
 			require.ErrorIs(t, checkReplicaOwner(ctx, job), ErrTemplateAttemptInProgress)
 			_, err := discoverTemplateCleanupTargets(ctx, f.req.TemplateID, "cubebox")
 			require.ErrorIs(t, err, ErrTemplateAttemptInProgress)
@@ -271,6 +344,7 @@ func TestReplicaPipelineKeepsRunningAfterPublication(t *testing.T) {
 			close(release)
 			<-done
 			require.NoError(t, runErr)
+			require.Empty(t, events, "late replicas must not announce a second outcome")
 			require.NoError(t, ctx.Err())
 			require.EqualValues(t, 3, downloads.Load())
 			require.EqualValues(t, 3, snapshots.Load())
@@ -292,6 +366,7 @@ func TestReplicaPipelineKeepsRunningAfterPublication(t *testing.T) {
 			if stage == "late failure" {
 				require.EqualValues(t, 1, job.FailedNodeCount)
 				require.Contains(t, job.ResultJSON, "snapshot failed on disk")
+				require.Len(t, reportForJob(job).Tails, 1)
 			} else {
 				require.NoError(t, store.db.Exec("DROP TRIGGER fail_late").Error)
 			}

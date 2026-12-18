@@ -562,6 +562,27 @@ CUBE_S3_S3FS_EXTRA_OPTS=-ouse_path_request_style
 
 模板分发也会用到这个地址：模板制品存放在 S3 时，CubeMaster 会把基于控制节点 `CUBE_S3_ENDPOINT` 签名的预签名 URL 下发给 Cubelet，由 Cubelet 直接下载。计算节点需要能访问该地址；使用 HTTPS 时还需信任其证书，Cubelet 环境中的代理设置同样生效。访问不到时，Cubelet 会在短暂超时后改为通过 CubeMaster 下载。若希望始终通过 CubeMaster 下载，在控制节点 `.one-click.env` 中设置 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` 并重启 `cube-sandbox-cubemaster`。
 
+### JuiceFS Volume 插件
+
+一键包已内置并注册 JuiceFS 插件（驱动名 `juicefs`）与客户端。首次使用前，请在 `volume-juicefs.conf` 中配置元数据库（文件系统初始化与配置项说明见 [`examples/volume/juicefs/README.zh.md`](../../examples/volume/juicefs/README.zh.md)）；把 `META_URL` 和 `META_PASSWORD` 写在该文件中，无需修改 `.env`。
+
+单机 all-in-one 部署需要配置下面两处；控制面与计算面分开部署时，在对应节点配置各自路径：
+
+```bash
+# 计算节点
+sudo install -m 600 /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+
+# 控制节点
+sudo install -m 600 /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
+```
+
+- 控制节点和计算节点均需具备宿主机 `/dev/fuse`。
+- 升级时会保留 `volume-juicefs.conf`。若此前按文档手工安装过，将原 `volume-juicefs.conf` 复制到上面对应路径即可（单机部署两处都需要）。
+
 `cube proxy` 和它的 DNS 解析在 one-click 里是必选能力，`.env` 中这两个值必须保持为 `1`：
 
 ```bash

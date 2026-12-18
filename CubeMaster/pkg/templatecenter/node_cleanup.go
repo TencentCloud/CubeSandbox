@@ -390,23 +390,32 @@ func reanchorSharedTemplateReplica(ctx context.Context, templateID string, def *
 				Take(&existing).Error
 			switch {
 			case err == nil:
-				if !existing.DeletedAt.Valid &&
-					existing.Status == ReplicaStatusReady &&
-					!existing.CleanupRequired &&
-					strings.TrimSpace(existing.TemplateVariantID) == strings.TrimSpace(current.TemplateVariantID) {
-					// The anchor node already holds equivalent READY metadata;
-					// keep that row and drop the duplicate from the deleted node.
-					result := tx.Unscoped().Table(constants.TemplateReplicaTableName).
-						Where("id = ?", row.ID).
-						Delete(&models.TemplateReplica{})
-					if result.Error != nil {
-						return result.Error
+				existingVariant := strings.TrimSpace(existing.TemplateVariantID)
+				currentVariant := strings.TrimSpace(current.TemplateVariantID)
+				if !existing.DeletedAt.Valid {
+					if existingVariant != "" && existingVariant != currentVariant &&
+						(existing.Status == ReplicaStatusReady || existing.CleanupRequired) {
+						// Never clobber a distinct READY variant or an uncleaned
+						// physical variant whose cleanup locator only lives here.
+						return nil
 					}
-					moved = result.RowsAffected > 0
-					return nil
+					if existing.Status == ReplicaStatusReady &&
+						!existing.CleanupRequired &&
+						existingVariant == currentVariant {
+						// The anchor node already holds equivalent READY metadata;
+						// keep that row and drop the duplicate from the deleted node.
+						result := tx.Unscoped().Table(constants.TemplateReplicaTableName).
+							Where("id = ?", row.ID).
+							Delete(&models.TemplateReplica{})
+						if result.Error != nil {
+							return result.Error
+						}
+						moved = result.RowsAffected > 0
+						return nil
+					}
 				}
-				// The anchor row is failed/tombstoned/soft-deleted or belongs to
-				// another variant: replace it with the metadata we are moving.
+				// The anchor row is soft-deleted or a failed/tombstoned row
+				// without a distinct physical variant to preserve: replace it.
 				if err := tx.Unscoped().Table(constants.TemplateReplicaTableName).
 					Where("id = ?", existing.ID).
 					Delete(&models.TemplateReplica{}).Error; err != nil {
@@ -449,30 +458,62 @@ func findSharedTemplateAnchor(templateID string, def *models.TemplateDefinition,
 		return nodes[i].ID() < nodes[j].ID()
 	})
 	variantID := strings.TrimSpace(row.TemplateVariantID)
-	var fallback *node.Node
+	frozenBound := variantID != "" && parseFrozenHostFacts(row.OriginHostFactsJSON) != nil && strings.TrimSpace(row.OriginMachineType) != ""
+	var rowKey restoreKey
+	var originKernel string
+	if frozenBound {
+		var ok bool
+		rowKey, originKernel, ok = replicaRestoreKey(templateID, &row)
+		if !ok || rowKey.group == "" {
+			return nil
+		}
+	}
+	var best *node.Node
+	bestRank := 0
 	for _, candidate := range nodes {
 		if candidate == nil || !candidate.Healthy || candidate.ID() == "" || candidate.ID() == deletedNodeID || candidate.IsMarkedDown() {
 			continue
 		}
+		sameKernel := false
 		if variantID != "" {
 			if candidate.HostFacts == nil {
 				continue
 			}
-			id, _, ok := hostcompat.TemplateVariantID(templateID, candidate.HostFacts.CPUIDHash, candidate.HostFacts.HostKernelRelease)
-			if !ok || id != variantID {
-				continue
+			if frozenBound {
+				candGroup, ok := sharedRestoreGroup(candidate)
+				if !ok || candGroup != rowKey.group {
+					continue
+				}
+				sameKernel = strings.TrimSpace(candidate.HostFacts.HostKernelRelease) == originKernel
+			} else {
+				// Unbound and legacy rows rely on the anchor node's live metadata;
+				// require exact CPU/kernel and unbound label so re-anchoring never
+				// widens or drifts the package's compatibility contract.
+				id, _, ok := hostcompat.TemplateVariantID(templateID, candidate.HostFacts.CPUIDHash, candidate.HostFacts.HostKernelRelease)
+				if !ok || id != variantID || machineType(candidate) != "" {
+					continue
+				}
+				sameKernel = true
 			}
 		} else if instanceType != "" && candidate.InstanceType != "" && candidate.InstanceType != instanceType {
 			continue
 		}
+		rank := 1
 		if candidate.SchedulingAllowed() {
+			rank += 2
+		}
+		if sameKernel {
+			rank++
+		}
+		if rank == 4 {
 			return candidate
 		}
-		if fallback == nil {
-			fallback = candidate
+		if rank > bestRank {
+			bestRank = rank
+			best = candidate
 		}
 	}
-	return fallback
+	return best
 }
 
 // failSnapshotsLosingOriginNode marks snapshots that cannot be restored

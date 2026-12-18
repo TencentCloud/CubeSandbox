@@ -76,6 +76,8 @@ after two distinct nodes have durable, schedulable replicas. The same workers
 continue downloading and taking snapshots on the remaining nodes. Only nodes
 with ready replicas can serve the template, so initial capacity may be lower.
 Job counts reflect the first publication and update when the workers finish.
+The `template.lifecycle.build.completed` webhook reports the ready node count
+at first publication. Later replicas do not trigger a second completion event.
 Use the replica list for current coverage after repairs.
 
 During this interval, CubeMaster holds one database session per early build

@@ -1,0 +1,118 @@
+{{- if and .Values.volumeJuicefs.enabled .Values.controlPlane.enabled .Values.controlPlane.master.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "cube.volumeJuicefsControllerFullname" . }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: volume-juicefs-controller
+spec:
+  replicas: {{ .Values.volumeJuicefs.controller.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "cube.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: volume-juicefs-controller
+  template:
+    metadata:
+      labels:
+        {{- include "cube.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: volume-juicefs-controller
+      annotations:
+        checksum/volume-juicefs: {{ include "cube.volumeJuicefsConf" . | sha256sum | quote }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- include "cube.controlPlanePlacement" . | nindent 6 }}
+      automountServiceAccountToken: false
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "cube.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: volume-juicefs-controller
+      containers:
+        - name: controller
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.volumeJuicefsController "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.volumeJuicefsController.pullPolicy }}
+          env:
+            - name: CUBE_JUICEFS_CONFIG
+              value: /etc/cube/volume-juicefs/volume-juicefs.conf
+            - name: META_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.volumeJuicefs.metaPasswordSecretName | quote }}
+                  key: meta-password
+          ports:
+            - name: grpc
+              containerPort: {{ include "cube.volumeJuicefsControllerPort" . }}
+              protocol: TCP
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            # root inside the container has no capabilities; JuiceFS metadata
+            # directories are root-owned in the file system.
+            runAsUser: 0
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 6
+          {{- with .Values.volumeJuicefs.controller.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: volume-juicefs-conf
+              mountPath: /etc/cube/volume-juicefs/volume-juicefs.conf
+              subPath: volume-juicefs.conf
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: volume-juicefs-conf
+          configMap:
+            name: {{ include "cube.volumeJuicefsConfigMapName" . }}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "cube.volumeJuicefsControllerFullname" . }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: volume-juicefs-controller
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "cube.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: volume-juicefs-controller
+  ports:
+    - name: grpc
+      port: {{ include "cube.volumeJuicefsControllerPort" . }}
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: grpc
+{{- end }}

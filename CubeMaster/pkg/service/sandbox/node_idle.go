@@ -136,7 +136,7 @@ func ProcessIdleCandidate(ctx context.Context, c IdleCandidate) (int, *IdlePolic
 				log.G(ctx).Warnf("idle delete acknowledged by node but master cleanup failed: sandbox=%s node=%s request=%s: %v", c.SandboxID, c.NodeID, requestID, err)
 				return err
 			}
-			if lifecyclePublisher.Enabled() {
+			if lifecyclePublisher.EnabledFor(webhook.TypeKilled) {
 				lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, c.SandboxID, "", webhook.LifecycleFields{KillReason: "timeout"})
 			}
 		default:

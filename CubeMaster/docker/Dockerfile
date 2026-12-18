@@ -107,8 +107,10 @@ RUN apt-get update \
 # Volume plugin host tools (cosfs / coscmd / jq) for containerized CubeMaster.
 # Build context is the repository root (see header comment).
 COPY deploy/scripts/docker-install-volume-deps.sh /tmp/docker-install-volume-deps.sh
+# JuiceFS volume control-plane hooks run in the unprivileged controller
+# Deployment, so the CubeMaster image needs no JuiceFS client.
 RUN chmod +x /tmp/docker-install-volume-deps.sh \
-    && /tmp/docker-install-volume-deps.sh \
+    && VOLUME_DEPS_SKIP_JUICEFS=1 /tmp/docker-install-volume-deps.sh \
     && rm -f /tmp/docker-install-volume-deps.sh
 
 # Layout matches one-click install prefix:

@@ -449,7 +449,7 @@ fn run() -> Result<i32, String> {
         return Ok(if args.len() <= 1 { 1 } else { 0 });
     }
     if args.iter().any(|a| a == "-V" || a == "--version") {
-        println!("cubestord {}", env!("CARGO_PKG_VERSION"));
+        println!("cubestord {}", env!("CUBE_VERSION_FULL"));
         return Ok(0);
     }
 

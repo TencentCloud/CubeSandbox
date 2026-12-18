@@ -420,7 +420,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 	if skipped {
 		return nil
 	}
-	if lifecyclePublisher.Enabled() && t.InsType() == cubebox.InstanceType_cubebox.String() {
+	if lifecyclePublisher.EnabledFor(webhook.TypeKilled) && t.InsType() == cubebox.InstanceType_cubebox.String() {
 		lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, req.GetSandboxID(), "", webhook.LifecycleFields{KillReason: killReason})
 	}
 	return nil

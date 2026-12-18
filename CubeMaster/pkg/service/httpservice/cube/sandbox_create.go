@@ -80,7 +80,7 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	resolveResult := &templateResolveResult{}
 	ctx = withTemplateResolveResult(ctx, resolveResult)
 	var metadata webhook.LifecycleFields
-	if sandbox.WebhooksEnabled() {
+	if sandbox.WebhooksEnabledFor(webhook.TypeCreated) || sandbox.WebhooksEnabledFor(webhook.TypeResumed) {
 		metadata = webhook.UserMetadata(req.Labels)
 	}
 
@@ -146,7 +146,7 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			}
 			ret.ExtInfo[constants.CubeAnnotationAppSnapshotTemplateAlias] = v
 		}
-		if sandbox.WebhooksEnabled() {
+		if sandbox.WebhooksEnabledFor(webhook.TypeCreated) || sandbox.WebhooksEnabledFor(webhook.TypeResumed) {
 			sandbox.PublishCreatedSandbox(ctx, req, ret.SandboxID, resolveResult.TemplateID,
 				strings.EqualFold(resolveResult.Kind, templatecenter.TemplateKindSnapshot), metadata)
 		}

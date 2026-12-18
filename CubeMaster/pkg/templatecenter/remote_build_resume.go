@@ -265,8 +265,7 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 		return nil, fmt.Errorf("remote build result is nil")
 	}
 	if err := result.Validate(); err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":        JobStatusFailed,
+		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseBuildingExt4,
 			"progress":      100,
 			"error_message": err.Error(),
@@ -298,8 +297,7 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 	req, err := unmarshalTemplateImageJobRequest(job.RequestJSON)
 	if err != nil {
 		failErr := fmt.Errorf("decode job request snapshot: %w", err)
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":        JobStatusFailed,
+		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseCreatingTemplate,
 			"progress":      100,
 			"error_message": failErr.Error(),
@@ -309,8 +307,7 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 	if decodedID := strings.TrimSpace(req.TemplateID); decodedID != strings.TrimSpace(job.TemplateID) {
 		failErr := fmt.Errorf("decoded request template_id %q does not match job %s template_id %q; refusing to resume to avoid orphaning the template", decodedID, jobID, job.TemplateID)
 		log.G(ctx).Errorf("%v", failErr)
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":        JobStatusFailed,
+		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseCreatingTemplate,
 			"progress":      100,
 			"error_message": failErr.Error(),
@@ -342,8 +339,7 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 		}
 		failErr := fmt.Errorf("register remote artifact: %w", err)
 		logger.Errorf("%v", failErr)
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":          JobStatusFailed,
+		_, _ = failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":           JobPhaseBuildingExt4,
 			"artifact_id":     result.ArtifactID,
 			"artifact_status": ArtifactStatusFailed,
@@ -404,6 +400,8 @@ func ContinueTemplateImageJobAfterRemoteBuild(ctx context.Context, continuation 
 		continuation.artifact.Status, continuation.artifact.Ext4SizeBytes, continuation.adopted)
 	err := finishTemplateImageJobAfterArtifact(ctx, continuation.jobID, continuation.req, continuation.artifact, continuation.generatedReq, !continuation.adopted)
 	if err != nil {
+		// The conditional job transitions own both terminal events. A late
+		// error after early READY must not announce a second outcome.
 		logger.Errorf("resume step 3/3 failed: %v", err)
 		return err
 	}

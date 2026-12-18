@@ -91,7 +91,7 @@ func distinctBuildNodes(nodes []*node.Node) []*node.Node {
 func (p *replicaPipeline) begin(owner context.Context, expected int) {
 	p.expected = expected
 	p.start = sync.OnceValues(func() (context.Context, func(error)) {
-		if err := updateTemplateImageJob(owner, p.opts.JobID, map[string]any{"phase": JobPhaseCreatingTemplate, "progress": 85}); err != nil {
+		if _, err := transitionTemplateImageJob(owner, p.opts.JobID, JobStatusRunning, map[string]any{"phase": JobPhaseCreatingTemplate, "progress": 85}); err != nil {
 			log.G(owner).Warnf("publish snapshot phase for job %s: %v", p.opts.JobID, err)
 		}
 		return telemetry.StageIfTraced(owner, telemetry.SpanTemplateReplicate,
@@ -161,7 +161,7 @@ func (p *replicaPipeline) publishEarly(ctx context.Context, replicas []ReplicaSt
 		return
 	}
 	p.published, p.warning = info, warning
-	if err := recordReadyJob(ctx, p.opts.JobID, info, warning, replicas, p.expected, p.target, failed); err != nil {
+	if err := recordReadyJob(ctx, p.opts, info, warning, replicas, p.expected, p.target, failed); err != nil {
 		log.G(ctx).Warnf("record early READY for %s, retry after join: %v", p.templateID, err)
 	} else {
 		p.publishedCount = p.target + failed
@@ -199,8 +199,17 @@ func (p *replicaPipeline) finishPublished(ctx context.Context, distErr error) er
 	// MySQL can report zero affected rows for an identical terminal update.
 	// Retry a failed first write, but do not rewrite an unchanged result.
 	completed := p.failedDownloads + len(replicas)
-	if completed != p.publishedCount {
-		if err := recordReadyJob(ctx, p.opts.JobID, p.published, p.warning, replicas, p.expected, p.ready, completed-p.ready); err != nil {
+	if p.publishedCount == 0 {
+		if err := recordReadyJob(ctx, p.opts, p.published, p.warning, replicas, p.expected, p.ready, completed-p.ready); err != nil {
+			return err
+		}
+	} else if completed != p.publishedCount {
+		values, err := replicaCoverage(ctx, p.opts.JobID, p.published, replicas, p.ready, completed-p.ready)
+		if err != nil {
+			return err
+		}
+		update := replicaJobValues(ctx, p.opts.JobID, replicas, snapshotJobStep(replicas), JobStatusReady, values)
+		if err := updateReadyJobCoverage(ctx, p.opts.JobID, update); err != nil {
 			return err
 		}
 	}

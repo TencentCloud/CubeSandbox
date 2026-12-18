@@ -71,7 +71,7 @@ webhooks:
 | `subscriptions[].id` | required | Non-blank, unique, ≤ 1024 bytes | Custom subscription identifier sent in the `e2b-webhook-id` header (not a sandbox ID) |
 | `subscriptions[].enabled` | `false` | boolean | Per-subscription switch. **Both global and subscription `enabled` must be `true`** |
 | `subscriptions[].url` | required | ≤ 4096 bytes | Receiver URL. Public HTTPS only by default; credentials and `#fragment` are rejected |
-| `subscriptions[].events` | required | 1–6 distinct event names | Exact full event names; wildcards and duplicates are rejected |
+| `subscriptions[].events` | required | 1–16 distinct event names | Exact full event names; wildcards and duplicates are rejected |
 | `request_timeout` | `5s` | `1ms`–`1m` | Total timeout per HTTP delivery attempt |
 | `max_attempts` | `3` | `1`–`1000` | Maximum attempts per target task (including the initial attempt) |
 | `workers` | `4` | `1`–`32` | Concurrent delivery workers per Master |
@@ -86,7 +86,7 @@ webhooks:
 
 ## 2. Supported Events
 
-CubeSandbox emits **6** lifecycle events. Subscriptions must list exact full event names:
+CubeSandbox emits **16** lifecycle events: the six `sandbox.lifecycle.*` events that E2B also defines, plus ten Cube extensions for template builds, snapshots and volumes. Subscriptions must list exact full event names:
 
 | Event name | Summary | Specific `event_data` fields |
 | --- | --- | --- |
@@ -96,6 +96,18 @@ CubeSandbox emits **6** lifecycle events. Subscriptions must list exact full eve
 | `sandbox.lifecycle.checkpointed` | A sandbox snapshot finished locally and became `READY` | None |
 | `sandbox.lifecycle.updated` | Sandbox timeout or egress network policy was updated | `set_timeout` or `network_egress` |
 | `sandbox.lifecycle.killed` | Sandbox destruction completed | `kill_reason`, `execution` |
+| `template.lifecycle.build.started` | A template build was accepted | `source_image_ref`, `instance_type`, `build_mode` |
+| `template.lifecycle.build.completed` | A build registered its artifact and the template reached `READY` | `source_image_ref`, `instance_type`, `build_mode`, `artifact_id`, `ready_node_count` |
+| `template.lifecycle.build.failed` | A build persisted `FAILED` on any path, after the row was written | `source_image_ref`, `instance_type`, `build_mode`, `error_message` |
+| `template.lifecycle.deleted` | A template and its resources were cleaned up | `instance_type` |
+| `template.lifecycle.migrated` | A redo redistributed the template and the job ended `READY` | `instance_type`, `ready_node_count` |
+| `template.lifecycle.snapshot.created` | A snapshot job persisted `READY` and registered its replica | `backend` |
+| `template.lifecycle.snapshot.deleted` | A snapshot and its files were deleted | None |
+| `template.lifecycle.snapshot.rollback.completed` | A sandbox was rolled back to a snapshot generation | `new_gen` |
+| `volume.lifecycle.created` | A volume was provisioned | `volume_driver` |
+| `volume.lifecycle.deleted` | A volume was destroyed and its row deleted | `volume_driver` |
+
+The ten `template.lifecycle.*` and `volume.lifecycle.*` names are Cube extensions: E2B defines only the sandbox lifecycle, so a stock E2B consumer will not subscribe to them. `template.*` events carry `sandbox_template_id` instead of `sandbox_id`, `volume.*` events carry `volume_id`, and snapshot events carry `snapshot_id` (plus the originating `sandbox_id` when there is one); decoding rejects an event whose identifying id is missing.
 
 ---
 
@@ -157,6 +169,45 @@ CubeSandbox emits **6** lifecycle events. Subscriptions must list exact full eve
   - `event_data.execution`: placeholder object `{"started_at": ""}` (destruction paths currently do not provide CPU/memory values).
 - **Important boundaries**: Follows the underlying destroy handler's tolerant success rules (for example, missing node or not-found responses treated as success still emit `killed`), and business retries may emit again.
 
+### 7. Template, snapshot and volume events
+
+These ten events follow the same rule as the sandbox ones: each fires at a
+persisted state boundary (completion or terminal failure), published after the
+state it announces is persisted, and never retracted.
+
+- **Builds**: `build.started` fires once per job, when it is accepted — forwarded
+  to CubeTemplateCenter, or started in-process for a redo that only redistributes
+  an existing artifact (`build_mode` is `remote:<instance_type>` or
+  `redo:<instance_type>`). `build.completed` and `build.failed` close that pair,
+  and all three read their identity from the job row, so one build always reports
+  one `build_mode`. `build.failed` covers every image build and redo (`CREATE` /
+  `REDO`) path that persists `FAILED`: the builder status callback, a resume
+  after a Master restart, the BUILT reconciler, a redo that fails
+  mid-redistribution, and a force delete of the template. The announcement is
+  recorded on the job row, so a resumed job does not announce the same start
+  twice, and a failure is published only after the FAILED row landed; a failure
+  that had no start (a pre-existing job, or a failure before the start boundary)
+  is still published. Pairing is best-effort at-least-once: a crash between
+  claiming the start and publishing it can leave the pair incomplete.
+- **Template**: `deleted` fires when cleanup succeeded for every target, right
+  before the delete call returns. `migrated` fires only for a redo whose job ended
+  `READY` (alongside `build.completed`, whether the redo redistributed in-process
+  or rebuilt through CubeTemplateCenter); a redo that fails emits `build.failed`
+  instead and does not publish `migrated`, so a subscriber never sees a migration
+  that was reverted.
+- **Snapshots**: one snapshot success is **two** events — `checkpointed`
+  identified by `sandbox_id`, and `snapshot.created` identified by `snapshot_id`
+  — so a consumer that treats a snapshot as a resource can correlate it with
+  `snapshot.deleted`. `snapshot.deleted` fires only after the files and the record
+  are gone, which is why it carries no `error_message`; a delete that fails
+  publishes nothing. `snapshot.rollback.completed` fires when the rollback job
+  commits the new generation.
+- **Volumes**: `created` fires when the plugin created the backend and the row
+  committed, `deleted` when the backend is destroyed and the row is hard-deleted.
+  A volume still attached on any node is refused before either step, so a failed
+  detach does not announce a deletion. Volume events carry `volume_id` only —
+  `sandbox_id` is empty.
+
 ---
 
 ## 4. Request Format and Payload
@@ -177,12 +228,14 @@ Webhooks use an E2B-compatible `v2` JSON envelope (without claiming complete par
 | --- | --- |
 | `id` | Unique event UUID. **Stable across retries and multi-subscription fanout — use this for deduplication** |
 | `version` | Always `"v2"` |
-| `type` | One of the 6 full event names |
+| `type` | One of the 16 full event names (see section 2) |
 | `timestamp` | Capture time in UTC RFC3339Nano (not the HTTP send time) |
-| `sandbox_id` | Sandbox ID |
-| `sandbox_template_id` | Template ID when already known (create, pause, resume, checkpoint); `""` for timeout/network updates and kill |
+| `sandbox_id` | Sandbox ID; `""` for template and volume events, and for `snapshot.deleted` (`snapshot.created` and `snapshot.rollback.completed` carry the sandbox) |
+| `sandbox_template_id` | Template ID on template events; the source template on snapshot events when known; on sandbox events, the template when already known (create, pause, resume, checkpoint) and `""` for timeout/network updates and kill; `""` on volume events |
+| `snapshot_id` | Snapshot ID on snapshot events; omitted on other events |
+| `volume_id` | Volume ID on volume events; omitted on other events |
 | `sandbox_execution_id` | Always `""` (do not enforce strict UUID validation) |
-| `sandbox_build_id` | Always `""` |
+| `sandbox_build_id` | Build (job) ID on `build.*` and `migrated` events; `""` otherwise |
 | `sandbox_team_id` | Always `""` (do not enforce strict validation) |
 | `event_category` | Always `""` (key retained) |
 | `event_label` | Always `""` (key retained) |
@@ -268,6 +321,14 @@ Webhooks use an E2B-compatible `v2` JSON envelope (without claiming complete par
   - Projects only the requested IPv4 CIDRs, domains, and port-scoped allow rules — does not include IPv6, L7 proxy rules, or node-injected DNS entries.
   - Empty lists are serialized as `null` rather than `[]`. When `allow_internet_access=false`, `denied_cidrs` becomes `["0.0.0.0/0"]`.
   - `allowed_ports` is a CubeSandbox extension to `v2` (normalized as `<host>:<port>:tcp|udp` or `<host>:icmp`) and is omitted when the request has no port-scoped entries. Strict decoders that reject unknown JSON keys should be updated before using port-scoped policies.
+- **Template, snapshot and volume `event_data`** (Cube extensions):
+  - `instance_type` and `build_mode` come from the job row, so the `started`, `completed` and `failed` events of one build agree. Both are omitted when empty.
+  - `error_message` appears only on `build.failed`, carrying the error persisted on the job row; it is absent when the row carried none. `snapshot.deleted` never carries one — it only fires on the committed boundary.
+  - `ready_node_count` is `0` only when distribution reached no node; it is not a placeholder for "unknown".
+  - `source_image_ref` is the image the build was requested from, and is absent when the request carried none. `artifact_id` is likewise omitted when empty.
+  - `backend` on `snapshot.created` is the storage backend the commit actually used, not the request default. `new_gen` on `snapshot.rollback.completed` is omitted when zero. `volume_driver` names the plugin and is omitted when empty.
+  - Empty strings and zero values are omitted from `event_data` rather than written as `""` or `0`.
+  - `event_data` is omitted entirely for events that carry no fields, for example `snapshot.deleted`.
 
 ---
 
@@ -341,4 +402,4 @@ Webhooks use an E2B-compatible `v2` JSON envelope (without claiming complete par
    - `http_status/*` and `terminal/failed`: receiver returned non-2xx and retries were exhausted;
    - `task/shutdown_discarded`: pending tasks were discarded during Master shutdown/restart.
 
-> For local end-to-end verification using the repository's built-in test receiver across all six events, see the [webhook test runbook](https://github.com/TencentCloud/CubeSandbox/blob/master/tests/e2e/webhook/README.md).
+> For local end-to-end verification using the repository's built-in test receiver across all lifecycle events, see the [webhook test runbook](https://github.com/TencentCloud/CubeSandbox/blob/master/tests/e2e/webhook/README.md).

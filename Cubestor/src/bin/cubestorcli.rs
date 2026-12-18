@@ -10738,7 +10738,7 @@ fn version_requested(argv: &[String]) -> bool {
 }
 
 fn version_text() -> String {
-    format!("cubestorcli {}", env!("CARGO_PKG_VERSION"))
+    format!("cubestorcli {}", env!("CUBE_VERSION_FULL"))
 }
 
 fn help_text(argv: &[String]) -> &'static str {
@@ -13222,7 +13222,7 @@ end
     }
 
     #[test]
-    fn version_flag_and_subcommand_report_package_version() {
+    fn version_flag_and_subcommand_report_build_version() {
         assert!(version_requested(&["-V".to_string()]));
         assert!(version_requested(&["--version".to_string()]));
         assert!(version_requested(&["version".to_string()]));
@@ -13233,7 +13233,7 @@ end
         assert!(!version_requested(&["info".to_string()]));
         assert_eq!(
             version_text(),
-            format!("cubestorcli {}", env!("CARGO_PKG_VERSION"))
+            format!("cubestorcli {}", env!("CUBE_VERSION_FULL"))
         );
     }
 

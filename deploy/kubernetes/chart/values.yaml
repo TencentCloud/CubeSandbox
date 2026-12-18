@@ -127,6 +127,12 @@ images:
     tag: ce-v1.4.2
     pullPolicy: IfNotPresent
 
+  # JuiceFS volume controller (derived from images.juicefs + gRPC bridge).
+  volumeJuicefsController:
+    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-volume-juicefs-controller
+    tag: v0.9.0
+    pullPolicy: IfNotPresent
+
   webui:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-webui
     tag: v0.9.0
@@ -1638,6 +1644,36 @@ volumeCos:
   secretKey: ""
   bucket: ""
   region: ap-guangzhou
+
+# JuiceFS volume plugin. Controller hooks (Create/Destroy) run in a dedicated
+# unprivileged Deployment reached over gRPC; node hooks (Attach/Detach) keep
+# using the binary plugin in the cubelet image.
+# Non-secret settings are rendered into a ConfigMap; the metadata password is
+# read from an existing Secret so it never appears in Helm values.
+volumeJuicefs:
+  enabled: false
+  # Metadata engine URL of a file system created with `juicefs format`, e.g.
+  # redis://metadata.example.com:6379/0. Do not embed the password in the URL.
+  metaURL: ""
+  # Existing Secret containing the metadata password under key "meta-password".
+  # Required when enabled. Example:
+  #   kubectl -n cube-system create secret generic cube-volume-juicefs-meta \
+  #     --from-literal=meta-password='<password>'
+  metaPasswordSecretName: ""
+  # Local read cache size in MiB for node mounts.
+  cacheSizeMB: 102400
+  # Extra `juicefs mount` flags for every volume, e.g. "--writeback".
+  mountOpts: ""
+  controller:
+    # Stateless replicas; any replica can serve Create/Destroy.
+    replicas: 2
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+    networkPolicy:
+      # Only CubeMaster and CubeOps Pods may initiate connections to the controller port.
+      enabled: true
 
 # S3 volume plugin source of truth (volume-s3.conf). The plugin only reads
 # these fields (or the filled equivalent when MinIO is enabled).
