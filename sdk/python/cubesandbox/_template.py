@@ -42,6 +42,7 @@ class TemplateBuild:
     created_at: str = ""
     finished_at: str = ""
     logs: list[str] = field(default_factory=list)
+    diagnostics: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "TemplateBuild":
@@ -56,6 +57,7 @@ class TemplateBuild:
             created_at=data.get("createdAt") or data.get("created_at", ""),
             finished_at=data.get("finishedAt") or data.get("finished_at", ""),
             logs=data.get("logs") or [],
+            diagnostics=data.get("diagnostics"),
         )
 
     @property
@@ -437,13 +439,20 @@ class Template:
         template_id: str,
         build_id: str,
         *,
+        since: int | None = None,
+        limit: int | None = None,
+        component: str | None = None,
+        level: str | None = None,
+        node: str | None = None,
         config: Config | None = None,
     ) -> dict:
-        """GET /templates/:templateID/builds/:buildID/logs."""
+        """Read one page of build events. Pass nextCursor as since to resume."""
         cfg = config or Config()
+        filters = dict(since=since, limit=limit, component=component, level=level, node=node)
         s = requests.Session()
         resp = s.get(
             f"{cfg.api_url}/templates/{template_id}/builds/{build_id}/logs",
+            params={k: v for k, v in filters.items() if v is not None},
             headers=_auth_headers(cfg),
             timeout=cfg.request_timeout,
         )

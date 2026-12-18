@@ -50,6 +50,8 @@ service CubeboxMgr {
   rpc CleanupOrphanStorageFiles(CleanupOrphanStorageFilesRequest) returns (CleanupOrphanStorageFilesResponse);
   // GetSandboxEvents returns events from the Cubelet owning the sandbox.
   rpc GetSandboxEvents(GetSandboxEventsRequest) returns (GetSandboxEventsResponse);
+  // Read bounded, redacted output for an existing build attempt.
+  rpc GetTemplateBuildLogs(GetTemplateBuildLogsRequest) returns (GetTemplateBuildLogsResponse);
 }
 
 // SELinuxOption are the labels to be applied to the container.
@@ -1348,4 +1350,16 @@ message GetSandboxEventsResponse {
   bool hasMore = 5;
   // Last entry's index within its millisecond; pass back as cursorSeq.
   int64 nextCursorSeq = 6;
+}
+
+// Only the job ID is accepted. The snapshot operation owns the log path.
+message GetTemplateBuildLogsRequest {
+  string jobID = 1;
+}
+
+message GetTemplateBuildLogsResponse {
+  repeated string stdout = 1;
+  repeated string stderr = 2;
+  bool truncated = 3;
+  bool rotated = 4;
 }

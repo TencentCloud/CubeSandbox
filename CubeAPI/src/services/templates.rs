@@ -241,7 +241,13 @@ impl TemplateService {
             .await
             .map_err(map_err)?;
 
+        if (!resp.template_id.is_empty() && resp.template_id != template_id)
+            || (!resp.build_id.is_empty() && resp.build_id != build_id)
+        {
+            return Err(AppError::NotFound("build not found".to_string()));
+        }
         Ok(TemplateBuildStatus {
+            diagnostics: resp.diagnostics,
             build_id: string_or(resp.build_id, build_id),
             template_id: string_or(resp.template_id, template_id),
             status: resp.status,
@@ -250,21 +256,24 @@ impl TemplateService {
         })
     }
 
-    pub async fn get_template_build_logs(&self, build_id: &str) -> AppResult<serde_json::Value> {
-        let resp = self
+    pub async fn get_template_build_logs(
+        &self,
+        template_id: &str,
+        build_id: &str,
+        params: &[(&str, String)],
+    ) -> AppResult<serde_json::Value> {
+        let mut page = self
             .cubemaster
-            .get_template_build_status(build_id)
+            .get_template_build_logs(template_id, build_id, params)
             .await
             .map_err(map_err)?;
-
-        let line = build_log_line(&resp.status, resp.progress, &resp.message);
-
-        Ok(serde_json::json!({
-            "buildID": build_id,
-            "status": resp.status,
-            "progress": resp.progress,
-            "lines": [line],
-        }))
+        if page["templateID"] != template_id || page["buildID"] != build_id {
+            return Err(AppError::NotFound("build not found".to_string()));
+        }
+        if let Some(obj) = page.as_object_mut() {
+            obj.remove("ret");
+        }
+        Ok(page)
     }
 
     pub async fn compat_matrix(&self) -> AppResult<TemplateCompatMatrixView> {
@@ -447,14 +456,6 @@ fn is_valid_alias(alias: &str) -> bool {
             c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'
         }
     })
-}
-
-fn build_log_line(status: &str, progress: i32, message: &str) -> String {
-    if message.is_empty() {
-        format!("[{}] progress={}%", status, progress)
-    } else {
-        format!("[{}] {}", status, message)
-    }
 }
 
 fn to_compat_matrix_view(src: crate::cubemaster::TemplateCompatMatrix) -> TemplateCompatMatrixView {

@@ -286,6 +286,8 @@ func inheritTemplateManagedQosAnnotations(dst, src *sandboxtypes.CreateCubeSandb
 func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP string, createReq, storedReq *sandboxtypes.CreateCubeSandboxReq) {
 	nodeIP = localcache.ResolveNodeIP(nodeID, nodeIP)
 	var jobErr error
+	phase := JobPhaseSnapshotting
+	commitInFlight := false
 	templateID := createReq.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]
 	logger := log.G(ctx).WithFields(map[string]any{
 		"job_id":      jobID,
@@ -301,12 +303,17 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 			stack := string(debug.Stack())
 			logger.Errorf("template commit job panic: %v\n%s", r, stack)
 			jobErr = fmt.Errorf("template commit job panic: %v", r)
-			_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+			failure := map[string]any{
 				"status":        JobStatusFailed,
-				"phase":         JobPhaseSnapshotting,
+				"phase":         phase,
 				"progress":      100,
 				"error_message": jobErr.Error(),
-			})
+			}
+			if commitInFlight {
+				_ = recordCommitFailure(ctx, jobID, nodeID, nodeIP, failure)
+			} else {
+				_ = updateTemplateImageJob(ctx, jobID, failure)
+			}
 		}
 		runTrace.finish(jobErr)
 	}()
@@ -335,20 +342,22 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	}
 	commitCtx, commitCancel := context.WithTimeout(snapshotCtx, commitSandboxRPCTimeout)
 	defer commitCancel()
-	commitRsp, err := cubelet.CommitSandbox(commitCtx, cubelet.GetCubeletAddr(nodeIP), &cubeboxv1.CommitSandboxRequest{
+	commitInFlight = true
+	commitRsp, err := cubelet.CommitSandbox(buildContext(commitCtx, jobID), cubelet.GetCubeletAddr(nodeIP), &cubeboxv1.CommitSandboxRequest{
 		RequestID:   uuid.NewString(),
 		SandboxID:   sandboxID,
 		TemplateID:  templateID,
 		SnapshotDir: createReq.SnapshotDir,
 		Backend:     rawCommitBackend,
 	})
+	commitInFlight = false
 	commitCancel()
 	if err != nil {
 		runTrace.endSnapshotErr(err)
 		errMsg := fmt.Sprintf("cubelet CommitSandbox transport error: %v", err)
 		logger.Errorf("%s", errMsg)
 		jobErr = errors.New(errMsg)
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+		_ = recordCommitFailure(ctx, jobID, nodeID, nodeIP, map[string]any{
 			"status":        JobStatusFailed,
 			"phase":         JobPhaseSnapshotting,
 			"progress":      100,
@@ -366,7 +375,7 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		errMsg := buildCommitFailureMessage(commitRsp)
 		logger.Errorf("cubelet CommitSandbox returned non-success: %s snapshot_path=%q", errMsg, commitRsp.GetSnapshotPath())
 		jobErr = errors.New(errMsg)
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+		_ = recordCommitFailure(ctx, jobID, nodeID, nodeIP, map[string]any{
 			"status":        JobStatusFailed,
 			"phase":         JobPhaseSnapshotting,
 			"progress":      100,
@@ -377,8 +386,9 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 
 	registerCtx := runTrace.startRegister(ctx, jobID, templateID)
 	snapshotPath := commitRsp.GetSnapshotPath()
+	phase = JobPhaseRegistering
 	_ = updateTemplateImageJob(registerCtx, jobID, map[string]any{
-		"phase":         JobPhaseRegistering,
+		"phase":         phase,
 		"progress":      70,
 		"node_id":       nodeID,
 		"node_ip":       nodeIP,

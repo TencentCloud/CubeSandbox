@@ -176,6 +176,9 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		createReq.Annotations[constants.MasterAnnotationAppSnapshotTemplateID] = templateID
 	}
 
+	finishLogs := s.buildLogs.begin(ctx, "/data/log/template", templateID+"_0", createReq.GetContainers())
+	defer func() { finishLogs(ctx.Err() != nil || rsp.GetRet().GetRetCode() != errorcode.ErrorCode_Success) }()
+
 	rt := &CubeLog.RequestTrace{
 		Action:       "AppSnapshot",
 		RequestID:    createReq.RequestID,

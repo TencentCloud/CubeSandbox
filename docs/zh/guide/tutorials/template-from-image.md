@@ -185,6 +185,47 @@ cubemastercli tpl status --job-id <job_id>
 ```
 
 
+### 查看构建日志
+
+用 `tpl watch` 跟踪构建阶段，用 `tpl status` 查看失败原因和排查提示，用 `tpl logs -f` 跟踪实时容器输出。加上 `--node` 可按节点 ID 或 IP 筛选。
+
+使用构建命令返回的任务 ID。筛选值区分大小写。`--component` 可选 `CubeMaster`、`CubeTemplateCenter`、`Cubelet` 或 `container`，`--level` 可选 `info`、`warn` 或 `error`。
+
+```bash
+cubemastercli tpl logs --job-id <job_id> -f
+cubemastercli tpl logs --job-id <job_id> --node <node_id_or_ip> --component container --level error
+```
+
+构建失败或只有部分副本就绪（`PARTIALLY_READY`）时，`tpl watch` 的结束摘要、`tpl status` 和 `tpl build-status --build-id <build_id>` 都会显示已采集的诊断信息，包括失败步骤、节点、超时预算和最近的 stderr 日志。若解释器错误中出现 `^M`，请先检查镜像中启动脚本的换行符，改为 LF 后再尝试构建。
+
+`GET /templates/{templateID}/builds/{buildID}/logs` 返回结构化事件 `events`、文本行 `lines`、游标 `nextCursor`、翻页标志 `hasMore` 和日志可用状态 `availability`。保持筛选条件不变，将上一页的 `nextCursor` 作为下一页的 `since`。默认每页 100 条，最多 500 条。传入 `follow=1` 可通过 SSE 持续读取，每个 `build` 事件包含一页。读完当前可用的页后，服务端每 2 秒轮询一次。连接在 2 分钟后或发送终态的最后一页后关闭。若构建仍在进行，重连时将最新的 `nextCursor` 作为 `since` 传入。
+
+```python
+from cubesandbox import Template
+
+diagnostics = Template.get_build_status(template_id, build_id).diagnostics
+if diagnostics:
+    print(diagnostics)
+
+page = Template.get_build_logs(template_id, build_id, component="container")
+while True:
+    for line in page["lines"]:
+        print(line)
+    for event in page.get("live", []):
+        print(event["message"])
+    if not page["hasMore"]:
+        break
+    page = Template.get_build_logs(
+        template_id, build_id, component="container", since=page["nextCursor"]
+    )
+```
+
+`page["lines"]` 返回已保存的日志，包括构建结束后保留的失败输出。构建期间，可用的实时输出在 `page["live"]` 中。每次轮询时用新结果替换上一次的快照。只有已保存的 `events` 会推进游标。事件时间表示 Master 记录结果的时间，容器原始输出时间可能更早。
+
+Cubelet 只读取本次操作期间新增的输出，每个输出流最多读取末尾 8 KiB，返回 16 行，每行上限为 512 字节。如果变量名表明它可能存放凭据，Cubelet 会遮盖该变量的值，不限长度。对其他环境变量，Cubelet 只遮盖至少 8 字节的值，绝对路径和数字除外。系统还会过滤常见凭据和私钥格式。请避免在日志中打印敏感信息。一次查询最多读取 16 个活跃节点，可使用 `node` 指定节点。
+
+Master 在原有任务结果中保存最多 16 个失败副本的日志，保留期与任务记录一致。成功构建的容器输出不长期保存。查看 `availability` 可区分截断、轮转、无输出和日志不可用等情况。旧版 Cubelet 仍可构建，日志查询会显示 `unsupported`。
+
 ## 第四步 — 使用模板
 
 `template_status: READY` 后，通过 `template_id` 使用 E2B SDK 创建沙箱：
@@ -340,5 +381,6 @@ CubeMaster 设置了 `CUBE_MASTER_IMAGE_JOB_RECONCILE_DISABLED` 时，恢复节�
 | `phase: PULLING` 长时间卡住 | 镜像拉取慢或集群节点无法访问镜像仓库 | 检查网络/防火墙；私有仓库需添加 `--registry-username` / `--registry-password` |
 | 明文 HTTP 仓库拉取失败（`server gave HTTP response to HTTPS client`） | 镜像引用未加 `http://` 前缀 | 写成 `http://harbor.internal:5000/ns/app:tag` |
 | `status: FAILED`（`BUILDING_EXT4` 阶段） | 构建错误（磁盘满、Dockerfile 问题等） | 执行 `tpl status --job-id <id> --json` 查看 `last_error` 字段 |
+| `CREATING_TEMPLATE` 阶段失败或超时 | 启动脚本执行失败或就绪探针超时 | 用 `tpl status --job-id <id>` 查看失败步骤和提示，再用 `tpl logs --job-id <id> --node <node_id_or_ip>` 查看对应节点的日志 |
 | `distribution: 0/N ready`（状态已 READY） | artifact 分发仍在进行（短暂正常） | 等待后重新执行 `tpl info`；若长时间未恢复检查目标节点的 Cubelet 日志 |
 | 沙箱启动后就绪探针一直失败 | 容器内服务未在预期端口/路径监听，或服务尚未完全就绪时 HTTP server 已提前启动 | 确认 HTTP server 在应用完全就绪后再启动；检查 `--probe-path` 是否正确 |

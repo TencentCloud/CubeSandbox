@@ -183,6 +183,7 @@ func finishTemplateImageJobAfterArtifact(
 
 	logger.Infof("template definition written; creating replicas on %d node(s)", len(readyTargets))
 	replicas, persistErr := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
+		TrackBuild: true,
 		ArtifactID: artifact.ArtifactID,
 		JobID:      jobID,
 	})
@@ -205,13 +206,22 @@ func finishTemplateImageJobAfterArtifact(
 				logger.Errorf("cleanup fresh rootfs artifact after create template error fail: %v", cleanupErr)
 			}
 		}
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+		failure := map[string]any{
 			"status":          JobStatusFailed,
 			"phase":           JobPhaseCreatingTemplate,
 			"progress":        100,
 			"template_status": StatusFailed,
 			"error_message":   err.Error(),
-		})
+		}
+		switch {
+		case persistErr != nil:
+			_ = completeReplicaJob(ctx, jobID, replicas, "PersistReplica", failure)
+		case info == nil:
+			_ = completeReplicaJob(ctx, jobID, replicas, "FinalizeTemplate", failure)
+		default:
+			// A non-nil result with an error means all replicas failed.
+			_ = completeSnapshotJob(ctx, jobID, replicas, failure)
+		}
 		return err
 	}
 	resultPayload, _ := json.Marshal(info)
@@ -231,7 +241,7 @@ func finishTemplateImageJobAfterArtifact(
 	if errorMessage == "" && claimWarning != "" {
 		errorMessage = claimWarning
 	}
-	writeErr := updateTemplateImageJob(finalizeCtx, jobID, map[string]any{
+	writeErr := completeSnapshotJob(finalizeCtx, jobID, replicas, map[string]any{
 		"status":          jobStatus,
 		"phase":           jobPhase,
 		"progress":        100,

@@ -263,6 +263,7 @@ func init() {
 }
 
 type service struct {
+	buildLogs    buildLogs
 	config       *ServicesConfig
 	cubeboxMgr   *local
 	cleaner      *deadContainerCleaner

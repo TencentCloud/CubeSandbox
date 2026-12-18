@@ -45,6 +45,7 @@ type commitTemplateResponse struct {
 }
 
 type templateBuildStatusResponse struct {
+	Diagnostics *types.BuildDiagnostics `json:"diagnostics,omitempty"`
 	*types.Res
 	BuildID      string `json:"build_id,omitempty"`
 	TemplateID   string `json:"template_id,omitempty"`
@@ -238,13 +239,7 @@ func handleTemplateBuildStatusAction(c *gin.Context) {
 		})
 		return
 	}
-	status := "building"
-	switch strings.ToUpper(job.Status) {
-	case templatecenter.JobStatusReady:
-		status = "ready"
-	case templatecenter.JobStatusFailed:
-		status = "error"
-	}
+	status := publicBuildStatus(job.Status)
 	message := job.Phase
 	if step := job.BuildStepText(); step != "" && status == "building" {
 		message += ": " + step
@@ -259,8 +254,9 @@ func handleTemplateBuildStatusAction(c *gin.Context) {
 		TemplateID:   job.TemplateID,
 		AttemptNo:    int(job.AttemptNo),
 		RetryOfJobID: job.RetryOfJobID,
-		Status:       strings.ToLower(status),
+		Status:       status,
 		Progress:     int(job.Progress),
 		Message:      message,
+		Diagnostics:  job.Diagnostics,
 	})
 }
