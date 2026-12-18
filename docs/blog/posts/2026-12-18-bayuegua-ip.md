@@ -138,7 +138,7 @@ The decomposition (in the 20-second era, before any warmup) had three blocks:
 |:---|:---|:---|
 | Sandbox.create (control-plane call) | **1~2s** | The Cube control plane is not the bottleneck; rules out the "slow platform creation" guess |
 | In-sandbox Node + pi cold start | **15~20s** | **The absolute bulk**: pi must load all JS modules, initialize the MCP adapter, scan settings/skills, read session.jsonl; Node runs fully cold without V8 compile cache |
-| Fixed per-turn actions (config sync, etc.) | seconds | The target of later per-turn nibbling (§5.4) |
+| Fixed per-turn actions (config sync, etc.) | seconds | The target of later per-turn nibbling (see Level 3 of Section 4) |
 
 One thing needs explaining: the create call itself takes 1–2 seconds while a full cold path (create, mount three volumes, pi cold start) feels like minutes — these are not contradictory; the former shows the optimization target is inside the sandbox, not the platform. The numbers come straight from the timing fields: "1–2 seconds" was measured per turn in production via sandbox_create_ms and cross-checked by stopwatch — connecting into the sandbox with the e2b SDK, running time pi -p 'hi', watching ps aux to confirm the time went to Node module loading and pi initialization, not disk or network IO.
 
@@ -147,7 +147,7 @@ One thing needs explaining: the create call itself takes 1–2 seconds while a f
 | Detour | Cost | Lesson |
 |:---|:---|:---|
 | Pointed pi's home at the /sessions volume, hoping to "persist config too" | Mount-over wiped the template's snapshot state; all warmup wasted | **Snapshot state stays on local disk, data goes on volumes — never mix** |
-| Backend added an extension without rebuilding the template; pi ran npm install live | Production incident (§7 Pitfall 1) | Under a whitelist, all dependencies must go into the template — and ship in pairs |
+| Backend added an extension without rebuilding the template; pi ran npm install live | Production incident (Pitfall 1 in Section 6) | Under a whitelist, all dependencies must go into the template — and ship in pairs |
 | Suspected pause/resume was slow and tried to optimize pause | Wasted direction | pause/resume was never the bottleneck; the real repeated cost was the blindly re-run config sync |
 
 ## 4. Three Progressive Optimizations: From 20s to 7.3s
