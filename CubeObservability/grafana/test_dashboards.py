@@ -220,7 +220,8 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(panes["a"]["queries"][0]["query"], "${__value.raw:percentencode}")
                 self.assertEqual(panes["a"]["range"], {"from": "${__from}", "to": "${__to}"})
         self.assertEqual(tempo_tables, 2)
-        self.assertTrue(any(link["url"].startswith("/explore?schemaVersion=1&panes=") for link in doc["links"]))
+        self.assertTrue(any(link.get("url", "").startswith("/explore?schemaVersion=1&panes=") for link in doc["links"]))
+        self.assertTrue(any(link.get("type") == "dashboards" and "logs" in link.get("tags", []) for link in doc["links"]))
 
     def test_deployment_assets_are_wired(self):
         for filename in ("CubeObservability/Dockerfile", "deploy/one-click/build-release-bundle.sh",

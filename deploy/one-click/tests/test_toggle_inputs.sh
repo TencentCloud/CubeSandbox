@@ -532,6 +532,13 @@ test_trace_switches_map_to_component_env() {
     || fail "a direct generic endpoint must not be shadowed by the Collector address"
   [[ "$(trace_env CUBE_TRACES_ENABLED=0 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${direct}")" == "${direct}|||||" ]] \
     || fail "legacy direct export must keep working with the switch off"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 CUBE_TRACES_PROXY_ENABLED=0)" == "${managed}|||1||" ]] \
+    || fail "CUBE_TRACES_PROXY_ENABLED=0 must opt CubeProxy out while keeping lifecycle tracing enabled"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 CUBE_TRACES_PROXY_ENABLED=0 CUBE_PROXY_OTEL_ENDPOINT="http://10.0.0.9:4318/v1/traces")" == "${managed}|http://10.0.0.9:4318/v1/traces||1||" ]] \
+    || fail "explicit CUBE_PROXY_OTEL_ENDPOINT must still win when CUBE_TRACES_PROXY_ENABLED=0"
+  if trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 CUBE_TRACES_PROXY_ENABLED=yes >/dev/null 2>&1; then
+    fail "non-boolean CUBE_TRACES_PROXY_ENABLED must be rejected"
+  fi
   if trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=yes >/dev/null 2>&1; then
     fail "non-boolean CUBE_TRACES_ENABLED must be rejected"
   fi

@@ -1801,6 +1801,11 @@ observability:
     guest:
       # Also pull cube-agent spans from sandboxes started afterwards.
       enabled: false
+    proxy:
+      # Automatically wire CubeProxy data-plane tracing (:4318/v1/traces) when
+      # observability.traces.enabled=true. Set to false to opt CubeProxy out
+      # independently of control-plane / Cubelet lifecycle tracing.
+      enabled: true
     # Optional root head-sampling ratio in [0, 1] (for example "0.1" for 10%).
     # Empty keeps the SDK default (parentbased_always_on). When set, injects
     # OTEL_TRACES_SAMPLER=parentbased_traceidratio and OTEL_TRACES_SAMPLER_ARG
