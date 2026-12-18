@@ -207,13 +207,13 @@ curl -H "X-API-Key: <api-key>" \
 
 v1.0.0 已移除旧版 `CubeS3lvol` 后端（`backend=s3`）。原有 `s3` 模板、快照与暂停沙箱无法恢复，也不支持原地迁移，请删除后改用 `cubestor` 或 `jfs`（单机场景使用默认 `xfs`）重新创建。
 
-如果升级时因检测到旧版 `s3` 服务、文件或数据库记录而被拦截，请按部署方式显式确认后再继续：
+旧版 CubeS3lvol 数据面（`s3lvol_tgt`）仍然存在时，一键部署会在修改任何内容前停下，并打印停止它的命令。执行后重新运行安装器。
 
-- **一键部署**：在交互终端输入 `yes` 确认，或通过环境变量 `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1` 放行（`ONE_CLICK_ASSUME_YES=1` 不会跳过此确认）。
-- **Helm**：重新执行升级并传入 `--set migration.s3lvolRemovalAck=true`（同时允许 CubeMaster 带着已确认的历史 `s3` 记录启动）。
-- **独立启动 CubeMaster**：设置环境变量 `CUBE_CONFIRM_S3LVOL_REMOVAL=1`。
+- **一键部署**：`yes` / `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1` 只确认旧数据，不能绕过仍在运行的数据面。已停止但仍 enabled 的旧 unit 会被自动移除。
+- **Helm**：重新执行升级并传入 `--set migration.s3lvolRemovalAck=true`，确认旧 `s3` 记录。
+- **独立启动 CubeMaster**：设置 `CUBE_CONFIRM_S3LVOL_REMOVAL=1` 做同样的确认。
 
-确认升级后，旧服务与日志轮转配置会自动清理；本地数据文件和专用对象存储桶会保留，确认不再需要后可手动删除以回收空间：
+数据面停止后，升级会移除旧程序目录、unit 与日志轮转配置；旧数据文件和对象桶保留，供手工清理：
 
 ```bash
 sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img

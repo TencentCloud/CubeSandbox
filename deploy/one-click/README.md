@@ -460,7 +460,19 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 
 `CubeS3lvol` (`ONE_CLICK_ENABLE_S3LVOL=1`, `backend=s3`) was removed in v1.0.0. Existing `s3` templates, snapshots, and paused sandboxes cannot be restored or migrated in place — delete them and recreate on `cubestor` (`ONE_CLICK_ENABLE_CUBESTOR=1`) or `jfs` (`ONE_CLICK_ENABLE_JFS=1`).
 
-If an upgrade stops because old `s3` services, files, or database records are still present, confirm interactively by typing `yes` or re-run with `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`. The installer removes the old service and logrotate rule automatically; remove the leftover data files and bucket manually once you no longer need them:
+The installer never stops or kills a running CubeS3lvol data plane. If it is still present, the installer exits and prints the commands for this host; run them and re-run the installer.
+
+If the unit exists, stop it first. If the old program tree is still installed, the printed `rcow_stop.sh` command is the clean way to shut the target down; after that, disconnect any leftover controllers and stop a surviving process. To confirm no target remains:
+
+```bash
+pgrep -af '(^|/)s3lvol_tgt([[:space:]]|$)'   # must print nothing
+```
+
+Use `-f`: a plain process-name check can miss a running target.
+
+Once only data remains (database records or old local data files), confirm with `yes` or `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`. Confirmation cannot bypass a running data plane. An enabled but stopped old unit is removed without confirmation.
+
+After the data plane is stopped, the installer removes the old program tree, unit, and logrotate rule. Local data files and the bucket are left for manual cleanup; remove them once they are no longer needed:
 
 ```bash
 sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img

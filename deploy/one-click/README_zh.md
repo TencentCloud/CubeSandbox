@@ -315,7 +315,19 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 
 `CubeS3lvol`（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）已在 v1.0.0 移除。原有 `s3` 模板、快照与暂停沙箱无法恢复，也不支持原地迁移，请删除后改用 `cubestor`（`ONE_CLICK_ENABLE_CUBESTOR=1`）或 `jfs`（`ONE_CLICK_ENABLE_JFS=1`）重新创建。
 
-如果升级时因检测到旧版 `s3` 服务、文件或数据库记录而被拦截，可在交互终端输入 `yes` 确认，或设置 `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1` 后重新执行。安装器会自动移除旧服务与日志轮转配置；确认不再需要旧数据后，可手动清理本地文件与专用对象存储桶：
+安装器不会停止或杀死正在运行的旧版 CubeS3lvol 数据面。如果它仍然存在，安装器会退出并打印本机要执行的命令；执行后重新运行安装器。
+
+unit 还存在时先停 unit。旧程序目录还在时，按提示执行 `rcow_stop.sh` 是更干净的停机方式；之后再断开残留控制器、停掉仍存活的进程。确认没有残留进程：
+
+```bash
+pgrep -af '(^|/)s3lvol_tgt([[:space:]]|$)'   # 必须没有输出
+```
+
+使用 `-f`：只按进程名检查可能漏掉正在运行的目标。
+
+确认只剩数据（数据库记录或旧本地数据文件）后，输入 `yes` 或设置 `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`。确认开关不能绕过仍在运行的数据面。已停止但仍 enabled 的旧 unit 会被直接移除，不再要求确认。
+
+数据面停止后，安装器会移除旧程序目录、unit 与日志轮转配置；本地数据文件与对象桶保留，供手工清理。确认不再需要后删除：
 
 ```bash
 sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
