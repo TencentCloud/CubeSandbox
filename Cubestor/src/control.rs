@@ -31,6 +31,8 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::backend::overlay::format::{CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
+use crate::core::Backend;
 use crate::observe;
 use crate::perf;
 
@@ -89,9 +91,16 @@ pub struct ControlServer {
 
 impl ControlServer {
     pub fn start(addr: ListenAddr) -> Result<Self, String> {
+        Self::start_with_backend(addr, None)
+    }
+
+    pub fn start_with_backend(
+        addr: ListenAddr,
+        backend: Option<Arc<dyn Backend>>,
+    ) -> Result<Self, String> {
         match addr {
-            ListenAddr::Unix(path) => start_unix(path),
-            ListenAddr::Tcp(addr) => start_tcp(addr),
+            ListenAddr::Unix(path) => start_unix(path, backend),
+            ListenAddr::Tcp(addr) => start_tcp(addr, backend),
         }
     }
 
@@ -130,7 +139,7 @@ impl ControlServer {
     }
 }
 
-fn start_unix(path: PathBuf) -> Result<ControlServer, String> {
+fn start_unix(path: PathBuf, backend: Option<Arc<dyn Backend>>) -> Result<ControlServer, String> {
     match UnixStream::connect(&path) {
         Ok(_) => {
             return Err(format!(
@@ -169,11 +178,12 @@ fn start_unix(path: PathBuf) -> Result<ControlServer, String> {
         Some(path),
         Arc::clone(&clients),
         clients,
+        backend,
         move || listener.accept().map(|(stream, _)| stream),
     )
 }
 
-fn start_tcp(addr: SocketAddr) -> Result<ControlServer, String> {
+fn start_tcp(addr: SocketAddr, backend: Option<Arc<dyn Backend>>) -> Result<ControlServer, String> {
     let listener =
         TcpListener::bind(addr).map_err(|e| format!("bind control socket {addr}: {e}"))?;
     listener
@@ -191,6 +201,7 @@ fn start_tcp(addr: SocketAddr) -> Result<ControlServer, String> {
         None,
         Arc::clone(&clients),
         clients,
+        backend,
         move || listener.accept().map(|(stream, _)| stream),
     )
 }
@@ -201,6 +212,7 @@ fn spawn_control<S, F>(
     unix_path: Option<PathBuf>,
     clients: Arc<AtomicUsize>,
     clients_thread: Arc<AtomicUsize>,
+    backend: Option<Arc<dyn Backend>>,
     accept: F,
 ) -> Result<ControlServer, String>
 where
@@ -222,7 +234,16 @@ where
     let stop_thread = Arc::clone(&stop);
     let thread = thread::Builder::new()
         .name("cubestord-control".to_string())
-        .spawn(move || accept_loop(listener_fd, wake_read, stop_thread, clients_thread, accept))
+        .spawn(move || {
+            accept_loop(
+                listener_fd,
+                wake_read,
+                stop_thread,
+                clients_thread,
+                backend,
+                accept,
+            )
+        })
         .map_err(|e| format!("spawn control thread: {e}"))?;
     Ok(ControlServer {
         stop,
@@ -245,6 +266,7 @@ fn accept_loop<S, F>(
     wake: OwnedFd,
     stop: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
+    backend: Option<Arc<dyn Backend>>,
     mut accept: F,
 ) where
     S: Read + Write + AsRawFd + Send + 'static,
@@ -282,7 +304,7 @@ fn accept_loop<S, F>(
         }
         loop {
             match accept() {
-                Ok(stream) => spawn_client(stream, Arc::clone(&clients)),
+                Ok(stream) => spawn_client(stream, Arc::clone(&clients), backend.clone()),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
@@ -316,7 +338,7 @@ fn set_io_timeout(fd: RawFd) {
     }
 }
 
-fn spawn_client<S>(stream: S, clients: Arc<AtomicUsize>)
+fn spawn_client<S>(stream: S, clients: Arc<AtomicUsize>, backend: Option<Arc<dyn Backend>>)
 where
     S: Read + Write + AsRawFd + Send + 'static,
 {
@@ -339,7 +361,7 @@ where
     let _ = thread::Builder::new()
         .name("cubestord-control-io".to_string())
         .spawn(move || {
-            serve(stream);
+            serve(stream, backend.as_deref());
             drop(permit);
         });
 }
@@ -352,7 +374,33 @@ impl Drop for ClientPermit {
     }
 }
 
-fn serve<S: Read + Write + AsRawFd>(mut stream: S) {
+fn handle_set_local_flags(rest: &str, backend: Option<&dyn Backend>) -> String {
+    let mut parts = rest.split_whitespace();
+    let Some(export_name) = parts.next() else {
+        return "error SET_LOCAL_FLAGS requires export name and flags\n".to_string();
+    };
+    let mut mask: u64 = 0;
+    for token in parts {
+        match token {
+            "readonly" => mask |= CUBESTOR_L_F_READONLY,
+            "reclaimable" => mask |= CUBESTOR_L_F_RECLAIMABLE,
+            other => return format!("error unknown local flag '{other}'\n"),
+        }
+    }
+    if mask == 0 {
+        return "error SET_LOCAL_FLAGS requires at least one flag (readonly, reclaimable)\n"
+            .to_string();
+    }
+    let Some(backend) = backend else {
+        return "error backend does not support SET_LOCAL_FLAGS\n".to_string();
+    };
+    match backend.set_local_flags(export_name, mask) {
+        Ok(()) => "ok\nupdated 1\nend\n".to_string(),
+        Err(err) => format!("error {}\n", err.message),
+    }
+}
+
+fn serve<S: Read + Write + AsRawFd>(mut stream: S, backend: Option<&dyn Backend>) {
     set_io_timeout(stream.as_raw_fd());
     let mut buf = [0u8; 1024];
     let mut n = 0usize;
@@ -403,6 +451,10 @@ fn serve<S: Read + Write + AsRawFd>(mut stream: S) {
                 None => format!("error invalid perf argument '{other}'\n"),
             },
         }
+    } else if let Some(rest) = line.strip_prefix("SET_LOCAL_FLAGS ") {
+        handle_set_local_flags(rest, backend)
+    } else if line == "SET_LOCAL_FLAGS" {
+        "error SET_LOCAL_FLAGS requires export name and flags\n".to_string()
     } else {
         "error unknown command\n".to_string()
     };
@@ -514,6 +566,75 @@ mod tests {
         assert!(body.starts_with("ok\n"), "{body}");
         drop(extra);
         drop(held);
+        drop(server);
+    }
+
+    #[test]
+    fn set_local_flags_control_command_validates_and_dispatches() {
+        use std::sync::Mutex;
+
+        struct MockBackend {
+            calls: Mutex<Vec<(String, u64)>>,
+        }
+        impl Backend for MockBackend {
+            fn name(&self) -> &'static str {
+                "mock"
+            }
+            fn list_exports(&self) -> crate::core::Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+            fn open(
+                &self,
+                _export_name: &str,
+                _force_readonly: bool,
+            ) -> crate::core::Result<Arc<dyn crate::core::Session>> {
+                Err(crate::core::Error::new(libc::ENOENT, "unused"))
+            }
+            fn set_local_flags(&self, export_name: &str, flags: u64) -> crate::core::Result<()> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((export_name.to_string(), flags));
+                Ok(())
+            }
+            fn shutdown(&self) {}
+        }
+
+        let backend = Arc::new(MockBackend {
+            calls: Mutex::new(Vec::new()),
+        });
+        let server = ControlServer::start_with_backend(
+            parse_endpoint("127.0.0.1:0").unwrap(),
+            Some(Arc::clone(&backend) as Arc<dyn Backend>),
+        )
+        .unwrap();
+        let ListenAddr::Tcp(addr) = *server.bound() else {
+            panic!("bound address is not tcp");
+        };
+        let send = |cmd: &str| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(cmd.as_bytes()).unwrap();
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            body
+        };
+
+        assert_eq!(
+            send("SET_LOCAL_FLAGS vol readonly reclaimable\n"),
+            "ok\nupdated 1\nend\n"
+        );
+        assert!(send("SET_LOCAL_FLAGS\n").starts_with("error "));
+        assert!(send("SET_LOCAL_FLAGS vol\n").starts_with("error "));
+        assert!(send("SET_LOCAL_FLAGS vol bogus\n").starts_with("error "));
+
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(
+            calls.as_slice(),
+            &[(
+                "vol".to_string(),
+                CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE
+            )]
+        );
         drop(server);
     }
 }

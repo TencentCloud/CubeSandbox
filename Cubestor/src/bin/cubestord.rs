@@ -523,13 +523,18 @@ fn run() -> Result<i32, String> {
             .map(|path| ListenAddr::Unix(control_path_beside(&path)))
     });
     let control = match control_addr {
-        Some(addr) => match control::ControlServer::start(addr) {
-            Ok(control) => Some(control),
-            Err(err) => {
-                server.shutdown();
-                return fail_startup(&mut notify, err);
+        Some(addr) => {
+            match control::ControlServer::start_with_backend(
+                addr,
+                Some(std::sync::Arc::clone(&backend)),
+            ) {
+                Ok(control) => Some(control),
+                Err(err) => {
+                    server.shutdown();
+                    return fail_startup(&mut notify, err);
+                }
             }
-        },
+        }
         None => None,
     };
     let control_bound = control

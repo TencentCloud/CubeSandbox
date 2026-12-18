@@ -88,6 +88,12 @@ pub trait Backend: Send + Sync + 'static {
     fn name(&self) -> &'static str;
     fn list_exports(&self) -> Result<Vec<String>>;
     fn open(&self, export_name: &str, force_readonly: bool) -> Result<Arc<dyn Session>>;
+    /// Set policy local header flags (such as `CUBESTOR_L_F_READONLY` and
+    /// `CUBESTOR_L_F_RECLAIMABLE`) on a currently attached export while the
+    /// daemon holds its exclusive file lock.
+    fn set_local_flags(&self, _export_name: &str, _flags: u64) -> Result<()> {
+        Err(unsupported("set-local-flags"))
+    }
     fn shutdown(&self);
 
     /// How often the daemon main thread should call `maintain`. `None` means never.

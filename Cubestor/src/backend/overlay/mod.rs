@@ -482,6 +482,10 @@ impl Backend for OverlayBackend {
         Ok(Arc::new(session))
     }
 
+    fn set_local_flags(&self, export_name: &str, flags: u64) -> Result<()> {
+        self.state.set_local_flags(export_name, flags)
+    }
+
     fn shutdown(&self) {
         if let Some(mut thread) = self
             .reclaim_thread

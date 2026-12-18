@@ -10379,3 +10379,177 @@ fn test_local_block_remap_concurrent_clients_follow_chain_and_resize() {
         srv.shutdown();
     }
 }
+
+#[test]
+fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
+    use cubestor::backend::overlay::format::{CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
+    use cubestor::backend::overlay::reclaim::{run_reclaim, ReclaimRequest, ReclaimRole};
+    use cubestor::control::{parse_endpoint, ControlServer, ListenAddr};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+    use std::sync::atomic::AtomicBool;
+
+    let env = TestEnv::new("attach-reclaimable-ctl");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // 1) Create a FULL shared baseline, then run plain `prepare` WITHOUT --reclaimable.
+    let raw = env.root.join("src.raw");
+    fs::write(&raw, vec![0x42u8; 16 * 4096]).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "import",
+        "--shared-dir",
+        shared,
+        "--name",
+        "img",
+        "--file",
+        raw.to_str().unwrap(),
+    ]);
+    assert_eq!(rc, 0, "import shared: {err}");
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "img",
+    ]);
+    assert_eq!(rc, 0, "prepare plain: {err}");
+
+    let run_l2_reclaim = || {
+        let stop = AtomicBool::new(false);
+        let never_mapped = |_: &str| false;
+        let req = ReclaimRequest {
+            local_dir: &env.local,
+            shared_dir: &env.shared,
+            shared_store: None,
+            level: 2,
+            dry_run: false,
+            low_bytes: u64::MAX - 1,
+            high_bytes: u64::MAX,
+            role: ReclaimRole::Daemon,
+            stop: &stop,
+            mapped: &never_mapped,
+        };
+        let mut logs = Vec::new();
+        let report = run_reclaim(&req, &mut |line| logs.push(line)).unwrap();
+        (report, logs)
+    };
+
+    // Before attach, the prepared volume has no RECLAIMABLE flag so L2 reclaim must NOT touch it.
+    let (report, logs) = run_l2_reclaim();
+    assert_eq!(report.deleted, 0, "unexpected pre-attach reclaim: {logs:?}");
+    assert!(env.local.join("img").exists());
+
+    // 2) Start daemon + control socket, attach via NBD, then set READONLY | RECLAIMABLE over control socket.
+    let backend = Arc::new(
+        OverlayBackend::open(&env.local, &env.shared, false).expect("open overlay backend"),
+    );
+    let ctl = ControlServer::start_with_backend(
+        parse_endpoint("127.0.0.1:0").unwrap(),
+        Some(Arc::clone(&backend) as Arc<dyn cubestor::core::Backend>),
+    )
+    .expect("start control server");
+    let ListenAddr::Tcp(ctl_addr) = *ctl.bound() else {
+        panic!("expected tcp control socket");
+    };
+    let srv = NbdServer::start(
+        NbdConfig {
+            listen: env.listen().parse().unwrap(),
+            readonly: false,
+            threads: Some(2),
+            conn_batch: 8,
+        },
+        backend,
+    )
+    .expect("start nbd server");
+
+    {
+        let mut client = NbdTestClient::connect(&env.listen(), "img", false);
+        assert_eq!(client.pread(0, 4096).unwrap(), vec![0x42u8; 4096]);
+
+        let mut stream = TcpStream::connect(ctl_addr).unwrap();
+        stream
+            .write_all(b"SET_LOCAL_FLAGS img readonly reclaimable\n")
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "ok\nupdated 1\nend\n");
+
+        // On-disk local header immediately carries READONLY | RECLAIMABLE.
+        let hdr = image_header(&env.local.join("img"));
+        assert_eq!(
+            hdr.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+            CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE
+        );
+
+        // While attached (flocked by daemon), L2 reclaim must skip it as in-use.
+        let (report, logs) = run_l2_reclaim();
+        assert_eq!(report.deleted, 0, "reclaimed while attached: {logs:?}");
+        assert!(
+            logs.iter().any(|l| l.contains("reason=in-use")),
+            "expected in-use skip: {logs:?}"
+        );
+        assert!(env.local.join("img").exists());
+
+        // Subsequent guest writes on the live session must be rejected with EROFS.
+        let write_err = client.pwrite(0, &[0x99u8; 4096], 0);
+        assert_ne!(
+            write_err, 0,
+            "write after SET_LOCAL_FLAGS readonly must fail"
+        );
+
+        client.disconnect();
+    }
+
+    // Wait briefly for server disconnect to drop the session and release flock.
+    let mut reclaimed = false;
+    for _ in 0..40 {
+        let (report, _) = run_l2_reclaim();
+        if report.deleted == 1 {
+            reclaimed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        reclaimed,
+        "detached READONLY|RECLAIMABLE volume must be reclaimed"
+    );
+    assert!(!env.local.join("img").exists());
+
+    srv.shutdown();
+    ctl.shutdown();
+
+    // 3) CLI option validation for `attach --reclaimable`.
+    let (rc, _, err) = run_cli(&[
+        "--frontend",
+        "nbd",
+        "attach",
+        "--listen",
+        "127.0.0.1:10809",
+        "--name",
+        "img",
+        "--reclaimable",
+    ]);
+    assert_ne!(rc, 0);
+    assert!(err.contains("--reclaimable requires --readonly"), "{err}");
+
+    let (rc, _, err) = run_cli(&[
+        "--frontend",
+        "nvme",
+        "attach",
+        "--listen",
+        "127.0.0.1:4420",
+        "--name",
+        "img",
+        "--readonly",
+        "--reclaimable",
+    ]);
+    assert_ne!(rc, 0);
+    assert!(
+        err.contains("attach --reclaimable requires a daemon control socket"),
+        "{err}"
+    );
+}
