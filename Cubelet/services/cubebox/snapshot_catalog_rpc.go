@@ -91,6 +91,9 @@ func (s *service) GetLocalSnapshot(ctx context.Context, req *cubebox.GetLocalSna
 	info := localSnapshotEntryToProto(entry)
 	info.Backend = backend
 	rsp.Snapshot = info
+	if req.GetIncludeStorage() {
+		rsp.Storage = storage.CollectSnapshotStorage(ctx, backend, entry)
+	}
 	return rsp, nil
 }
 

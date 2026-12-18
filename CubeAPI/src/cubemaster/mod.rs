@@ -434,6 +434,21 @@ impl CubeMasterClient {
         parse_response(resp).await
     }
 
+    /// GET /cube/template/replicas/storage — live per-node storage inspection.
+    pub async fn get_template_replica_storage(
+        &self,
+        template_id: &str,
+    ) -> Result<crate::models::TemplateReplicaStorage, CubeMasterError> {
+        let resp = self
+            .inner
+            .get(format!("{}/cube/template/replicas/storage", self.base_url))
+            .query(&[("template_id", template_id)])
+            .send()
+            .await
+            .map_err(CubeMasterError::Http)?;
+        parse_response(resp).await
+    }
+
     /// DELETE /cube/template — delete by id.
     pub async fn delete_template(
         &self,

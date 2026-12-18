@@ -73,6 +73,58 @@ An OCI image is one possible input for building a template; it is not itself a d
 
 The same OCI image can therefore produce different templates depending on CPU, memory, network, startup command, and other settings. A template committed from a running sandbox preserves that sandbox's filesystem and memory state at commit time.
 
+## Replica storage usage
+
+Query snapshot storage independently of template detail:
+
+```bash
+curl -H "X-API-Key: $CUBE_API_KEY" \
+  "$CUBE_API_URL/templates/$TEMPLATE_ID/replicas/storage"
+```
+
+The authenticated endpoint accepts a template ID or alias and returns the resolved
+`templateID` plus one entry for every recorded replica. Each entry identifies
+`nodeID`, `nodeIP`, `status` and `backend`. Collection is live (no storage-result
+cache); the existing template detail endpoint does not perform this inspection.
+Master uses at most eight concurrent Cubelet calls, a three-second per-node
+budget and a ten-second overall collection budget. JFS uses the replica's
+host-compatible template variant when looking up its local catalog.
+
+All sizes are bytes. `rootfsLogicalSizeBytes` is provisioned rootfs capacity
+recorded in the local catalog. The allocated fields measure rootfs, memory and
+metadata separately. Unknown values are JSON `null`, including legacy catalogs
+with no logical size. A measured zero remains `0`. `totalAllocatedSizeBytes` is
+only populated when all three allocated components are known; it is never a
+partial subtotal.
+
+| Backend | Allocated-size semantics |
+| --- | --- |
+| XFS / CubeCoW | Regular backing files and metadata directory blocks (`st_blocks × 512`), including shared CoW extents; `allocationSemantics: "referenced"`. |
+| S3, JFS, Cubestor | `null` with warnings and `allocationSemantics: "unsupported"`; logical geometry, remote objects and shared stores do not establish node-local allocation. |
+| Older Cubelet | Logical catalog size when recorded; allocated fields remain `null` with an upgrade warning. |
+
+**Referenced allocation is not exclusive or reclaimable space. Do not sum it
+across templates or replicas to estimate physical cluster usage.** It excludes
+build artifacts, caches and filesystem overhead. Metadata directory traversal
+counts hardlinks once, does not follow symlinks or cross filesystem boundaries,
+and stops after 10,000 entries. Unreadable or unsupported paths produce nulls
+and warnings. Inspection does not activate, mount or export volumes.
+
+A successful collection includes an RFC3339 `collectedAt` timestamp and any
+limitations in `warnings`. Failure on one node leaves HTTP 200 and gives that
+replica `storage: null` plus an `error` with `code` and `message`:
+
+- `REPLICA_NOT_READY`: replica is not READY; no Cubelet query is made.
+- `CUBELET_UNAVAILABLE`: address missing or Cubelet RPC failed.
+- `SNAPSHOT_NOT_FOUND`: the local snapshot catalog is missing.
+- `COLLECTION_TIMEOUT`: deadline exceeded or the request was canceled; queued replicas are not queried.
+- `COLLECTION_FAILED`: invalid response or local inspection failure.
+- `UNSUPPORTED_BACKEND`: the persisted backend is not recognized.
+
+A missing template returns HTTP 404. Backend measurement limitations are
+warnings rather than node failures, so supported components remain visible.
+The optional `refresh` and `nodeID` filters are not implemented.
+
 ## Next Steps
 
 - [Create Templates from OCI Image](./tutorials/template-from-image.md) — complete CLI workflow, including probes, progress monitoring, and troubleshooting.

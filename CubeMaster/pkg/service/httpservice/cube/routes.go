@@ -126,6 +126,7 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	// DELETE /cube/template/:template_id
 	g.DELETE(TemplateAction+"/:template_id", deleteTemplateByIDGinHandler)
 	g.GET(TemplateAction, getTemplateGinHandler)
+	g.GET(TemplateAction+"/replicas/storage", getTemplateReplicaStorageGinHandler)
 	g.PUT(TemplateAction+"/:template_id/alias", setTemplateAliasGinHandler)
 	g.GET(TemplateBuildStatusAction+"/:build_id/status", handleTemplateBuildStatusAction)
 	g.GET(TemplateFromImageAction, getTemplateFromImageGinHandler)

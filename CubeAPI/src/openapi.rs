@@ -63,6 +63,7 @@ impl Modify for SecurityAddon {
         handlers::health::health,
         handlers::templates::list_templates,
         handlers::templates::get_template,
+        handlers::templates::get_template_replica_storage,
         handlers::templates::get_template_by_alias,
         handlers::templates::create_template,
         handlers::templates::rebuild_template,
@@ -112,6 +113,10 @@ impl Modify for SecurityAddon {
         crate::models::VersionMatrixView,
         TemplateSummary,
         TemplateDetail,
+        crate::models::TemplateReplicaStorage,
+        crate::models::ReplicaStorage,
+        crate::models::ReplicaStorageSizes,
+        crate::models::ReplicaStorageError,
         TemplateAliasLookupResponse,
         TemplateBuildJob,
         TemplateBuildStatus,
@@ -195,6 +200,38 @@ pub fn export_to_file(path: impl AsRef<Path>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replica_storage_matches_checked_in_contract() {
+        let generated = serde_json::to_value(build_openapi()).unwrap();
+        let checked: serde_json::Value =
+            serde_norway::from_str(include_str!("../../openapi.yml")).unwrap();
+        let path = "/templates/{templateID}/replicas/storage";
+        assert_eq!(generated["paths"][path], checked["paths"][path]);
+        assert!(generated["paths"][path]["get"].is_object());
+        for name in [
+            "TemplateReplicaStorage",
+            "ReplicaStorage",
+            "ReplicaStorageSizes",
+            "ReplicaStorageError",
+        ] {
+            assert_eq!(
+                generated["components"]["schemas"][name],
+                checked["components"]["schemas"][name]
+            );
+            assert!(generated["components"]["schemas"][name].is_object());
+        }
+        let sizes = &generated["components"]["schemas"]["ReplicaStorageSizes"]["properties"];
+        for name in [
+            "rootfsLogicalSizeBytes",
+            "rootfsAllocatedSizeBytes",
+            "memoryAllocatedSizeBytes",
+            "metadataAllocatedSizeBytes",
+            "totalAllocatedSizeBytes",
+        ] {
+            assert_eq!(sizes[name]["type"], serde_json::json!(["integer", "null"]));
+        }
+    }
 
     #[test]
     fn runtime_ca_option_matches_checked_in_contract() {
