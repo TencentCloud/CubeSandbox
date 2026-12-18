@@ -250,7 +250,7 @@ tempo_url() {
     printf '%s' "${CUBE_GRAFANA_TEMPO_URL}"
     return
   fi
-  if [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]]; then
+  if obs_bundled_tempo; then
     printf 'http://127.0.0.1:3200'
   fi
 }
@@ -359,9 +359,6 @@ require_config() {
   port="${address##*:}"
   [[ "${port}" -ge 1 && "${port}" -le 65535 ]] || die "Grafana listen port must be between 1 and 65535"
   require_http_url "Prometheus datasource URL" "$(prometheus_url)"
-  if [[ -n "$(tempo_url)" ]]; then
-    require_http_url "Tempo datasource URL" "$(tempo_url)"
-  fi
   if [[ -n "${CUBE_METRICS_AUTHORIZATION:-}" && -n "${CUBE_METRICS_REMOTE_WRITE_TOKEN:-}" ]]; then
     die "set only one of CUBE_METRICS_AUTHORIZATION and CUBE_METRICS_REMOTE_WRITE_TOKEN"
   fi
@@ -666,7 +663,7 @@ EOF
         filterByTraceID: false
         filterBySpanID: false
         customQuery: true
-        query: '{cubesandbox_cluster_id=~".+"} |= "$${__trace.id}"'
+        query: '{cubesandbox_cluster_id=~".+"} |= "$${__trace.traceId}"'
 EOF
     fi
     append_http_header_names_yaml "${datasource_file}" "${traces_auth}" "${traces_tenant}"
@@ -910,7 +907,7 @@ EOF
     traces_auth="$(traces_authorization)"
     traces_tenant="${CUBE_TRACES_TENANT_ID:-}"
     if logs_enabled && [[ "$(logs_backend)" == "loki" ]]; then
-      tempo_logs_json=',"tracesToLogsV2":{"datasourceUid":"loki","spanStartTimeShift":"-5m","spanEndTimeShift":"5m","filterByTraceID":false,"filterBySpanID":false,"customQuery":true,"query":"{cubesandbox_cluster_id=~\".+\"} |= \"${__trace.id}\""}'
+      tempo_logs_json=',"tracesToLogsV2":{"datasourceUid":"loki","spanStartTimeShift":"-5m","spanEndTimeShift":"5m","filterByTraceID":false,"filterBySpanID":false,"customQuery":true,"query":"{cubesandbox_cluster_id=~\".+\"} |= \"${__trace.traceId}\""}'
     fi
     cat > "${datasource_payload}" <<EOF
 {"name":"Tempo","type":"tempo","uid":"tempo","access":"proxy",

@@ -55,6 +55,10 @@ obs_traces_enabled() {
   esac
 }
 
+obs_bundled_tempo() {
+  obs_traces_enabled && [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]]
+}
+
 obs_tempo_otlp_listen_address() {
   if [[ -n "${CUBE_TEMPO_OTLP_LISTEN_ADDRESS:-}" ]]; then
     printf '%s' "${CUBE_TEMPO_OTLP_LISTEN_ADDRESS}"
@@ -65,6 +69,12 @@ obs_tempo_otlp_listen_address() {
     return
   fi
   printf '127.0.0.1:4417'
+}
+
+obs_tempo_otlp_port() {
+  local addr
+  addr="$(obs_tempo_otlp_listen_address)"
+  printf '%s' "${addr##*:}"
 }
 
 obs_prometheus_listen_address() {

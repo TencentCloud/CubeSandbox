@@ -191,23 +191,38 @@ local_tempo_otlp_url() {
   printf 'http://%s:%s' "${host}" "${port}"
 }
 
-# Tempo is bundled when traces are on and no external receiver is set (empty or
-# pointing at the documented bundled Tempo address on this host / control IP).
+# Tempo is bundled iff traces are enabled and CUBE_TRACES_OTLP_ENDPOINT is empty.
 bundled_tempo() {
-  traces_enabled || return 1
-  local ep="${CUBE_TRACES_OTLP_ENDPOINT:-}"
-  ep="${ep%/}"
-  if [[ -z "${ep}" ]]; then
+  obs_bundled_tempo
+}
+
+# Return 0 when any configured metrics/logs backend points outside the control
+# plane's bundled Prometheus/Loki/Elasticsearch endpoints.
+has_external_backend_endpoints() {
+  local control_ip="${1:-}" ep=""
+  if [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" ]]; then
     return 0
   fi
-  local local_url control_ip
-  local_url="$(local_tempo_otlp_url)"
-  if [[ "${ep}" == "http://127.0.0.1:4417" || "${ep}" == "${local_url}" ]]; then
-    return 0
+  if [[ -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" ]]; then
+    ep="${CUBE_METRICS_OTLP_HTTP_ENDPOINT%/}"
+    if [[ "${ep}" != "http://127.0.0.1:9092/api/v1/otlp" &&
+          ( -z "${control_ip}" || "${ep}" != "http://${control_ip}:9092/api/v1/otlp" ) ]]; then
+      return 0
+    fi
   fi
-  control_ip="$(resolve_one_click_control_ip)"
-  if [[ -n "${control_ip}" && "${ep}" == "http://${control_ip}:4417" ]]; then
-    return 0
+  if [[ -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" ]]; then
+    ep="${CUBE_LOGS_OTLP_HTTP_ENDPOINT%/}"
+    if [[ "${ep}" != "http://127.0.0.1:3100/otlp" &&
+          ( -z "${control_ip}" || "${ep}" != "http://${control_ip}:3100/otlp" ) ]]; then
+      return 0
+    fi
+  fi
+  if [[ -n "${CUBE_LOGS_ES_ENDPOINT:-}" ]]; then
+    ep="${CUBE_LOGS_ES_ENDPOINT%/}"
+    if [[ "${ep}" != "http://127.0.0.1:9200" &&
+          ( -z "${control_ip}" || "${ep}" != "http://${control_ip}:9200" ) ]]; then
+      return 0
+    fi
   fi
   return 1
 }
@@ -378,8 +393,8 @@ install_all() {
 
 install_cvm() {
   local sub_action="${1:-install}"
-  local no_bundled_tempo="${2:-0}"
-  local control_ip backend
+  local deploy_role="${ONE_CLICK_DEPLOY_ROLE:-control}"
+  local control_ip backend no_bundled_tempo=0
   control_ip="$(resolve_one_click_control_ip)"
 
   if [[ -z "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" && -z "${CUBE_METRICS_REMOTE_WRITE_URL:-}" && -n "${control_ip}" ]]; then
@@ -400,14 +415,15 @@ install_cvm() {
   else
     clear_logs_env
   fi
-  if [[ "${no_bundled_tempo}" == "1" ]] && bundled_tempo; then
-    die "CUBE_TRACES_ENABLED=1 requires an external CUBE_TRACES_OTLP_ENDPOINT when external metrics/logs backends are configured (no bundled Tempo is deployed in this topology)"
+  if [[ "${deploy_role}" != "compute" ]] || has_external_backend_endpoints "${control_ip}"; then
+    no_bundled_tempo=1
   fi
-  if traces_enabled && [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]]; then
-    if [[ -n "${control_ip}" ]]; then
-      export CUBE_TRACES_OTLP_ENDPOINT="http://${control_ip}:4417"
-      log "auto-derived CUBE_TRACES_OTLP_ENDPOINT=${CUBE_TRACES_OTLP_ENDPOINT} from one-click control plane IP"
-    fi
+  if [[ "${no_bundled_tempo}" == "1" ]] && bundled_tempo; then
+    die "CUBE_TRACES_ENABLED=1 requires an explicit CUBE_TRACES_OTLP_ENDPOINT when no bundled Tempo is deployed in this topology"
+  fi
+  if bundled_tempo && [[ -n "${control_ip}" ]]; then
+    export CUBE_TRACES_OTLP_ENDPOINT="http://${control_ip}:$(obs_tempo_otlp_port)"
+    log "auto-derived CUBE_TRACES_OTLP_ENDPOINT=${CUBE_TRACES_OTLP_ENDPOINT} from one-click control plane IP"
   fi
 
   "${SCRIPT_DIR}/otelcol/install.sh" "${sub_action}"
@@ -416,14 +432,8 @@ install_cvm() {
 install_auto() {
   local deploy_role="${ONE_CLICK_DEPLOY_ROLE:-control}"
   local obs_role="${ONE_CLICK_OBSERVABILITY_ROLE:-auto}"
-  local has_external_endpoints=0
-
-  if [[ -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" ||
-        -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" ||
-        -n "${CUBE_LOGS_ES_ENDPOINT:-}" ||
-        -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" ]]; then
-    has_external_endpoints=1
-  fi
+  local control_ip
+  control_ip="$(resolve_one_click_control_ip)"
 
   case "${obs_role}" in
     all)
@@ -436,15 +446,15 @@ install_auto() {
       ;;
     cvm)
       log "one-click observability mode: cvm (role=${deploy_role})"
-      install_cvm install "${has_external_endpoints}"
+      install_cvm install
       ;;
     auto|"")
       if [[ "${deploy_role}" == "compute" ]]; then
         log "one-click auto-detected compute node (ONE_CLICK_DEPLOY_ROLE=compute) -> installing OTel Collector"
         install_cvm install
-      elif [[ "${has_external_endpoints}" == "1" ]]; then
+      elif has_external_backend_endpoints "${control_ip}"; then
         log "one-click auto-detected external observability endpoints on control node -> installing OTel Collector"
-        install_cvm install 1
+        install_cvm install
       else
         if logs_enabled; then
           log "one-click auto-detected control/all-in-one node -> installing Prometheus + $(logs_backend) + Grafana + OTel Collector"

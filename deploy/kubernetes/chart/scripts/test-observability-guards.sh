@@ -605,7 +605,7 @@ render \
 grep -Fq 'datasourceUid: tempo' "$TMP_DIR/traces-logs-corr.yaml"
 grep -Fq 'url: "$${__value.raw}"' "$TMP_DIR/traces-logs-corr.yaml"
 grep -Fq 'tracesToLogsV2:' "$TMP_DIR/traces-logs-corr.yaml"
-grep -Fq 'query: '\''{cubesandbox_cluster_id=~".+"} |= "$${__trace.id}"'\''' "$TMP_DIR/traces-logs-corr.yaml"
+grep -Fq 'query: '\''{cubesandbox_cluster_id=~".+"} |= "$${__trace.traceId}"'\''' "$TMP_DIR/traces-logs-corr.yaml"
 grep -Fq 'tracesToMetrics:' "$TMP_DIR/traces-logs-corr.yaml"
 grep -Fq 'traces_span_metrics_calls_total{$$__tags}' "$TMP_DIR/traces-logs-corr.yaml"
 

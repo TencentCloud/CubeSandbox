@@ -51,10 +51,10 @@ containerd 插桩还会记录 Task、RPC 和传输等 span，并使用调用方�
 | 链路追踪 | `CUBE_TRACES_ENABLED` | `observability.traces.enabled` | 关闭 |
 | Guest span | `CUBE_TRACES_GUEST_ENABLED` | `observability.traces.guest.enabled` | 关闭 |
 | 根采样比例 | `OTEL_TRACES_SAMPLER` + `OTEL_TRACES_SAMPLER_ARG` | `observability.traces.sampleRatio` | 为空：`parentbased_always_on` |
-| 外部接收端 | `CUBE_TRACES_OTLP_ENDPOINT` | `observability.traces.otlpEndpoint` | 为空：内置 Tempo |
+| 外部接收端 | `CUBE_TRACES_OTLP_ENDPOINT` | `observability.traces.otlpEndpoint` | 为空：内置 Tempo（使用外部 metrics/logs 后端时必填） |
 | 外部接收端鉴权 | `CUBE_TRACES_AUTHORIZATION` / `CUBE_TRACES_TOKEN` / `CUBE_TRACES_TENANT_ID` | `observability.traces.auth.*` | 为空：无鉴权 |
 
-安装器会让各组件导出到本机 OTel Collector：one-click 为 `127.0.0.1:4317`；Helm 下控制面组件导出到 `component-otelcol` Service，Cubelet 与 CubeShim 导出到节点 IP 上的 `node-otelcol`。Collector 补充 `cubesandbox.cluster.id`、`host.name` 资源属性，导出到 Tempo 或外部 OTLP/gRPC 接收端，并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。进程只在启动时读取导出地址，因此开关追踪会重启一次 CubeAPI、CubeMaster、CubeTemplateCenter 和 Cubelet。安装步骤见[可观测部署](./observability.md)。
+安装器会让各组件导出到本机 OTel Collector：one-click 下 CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet、CubeShim 走 `127.0.0.1:4317`（OTLP/gRPC），CubeProxy 走 `127.0.0.1:4318/v1/traces`（OTLP/HTTP）；Helm 下控制面组件与 CubeProxy 导出到 `component-otelcol` Service（`:4317` gRPC / `:4318/v1/traces` HTTP），Cubelet 与 CubeShim 导出到节点 IP 上的 `node-otelcol`。Collector 补充 `cubesandbox.cluster.id`、`host.name` 资源属性，导出到 Tempo 或外部 OTLP/gRPC 接收端，并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。进程只在启动时读取导出地址，因此开关追踪会重启一次 CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy 和 Cubelet。安装步骤见[可观测部署](./observability.md)。
 
 ### 不经 Collector 直接导出
 

@@ -568,8 +568,8 @@ assert_tempo_listen "127.0.0.1:4417" CUBE_SANDBOX_NODE_IP=198.51.100.10
 assert_tempo_listen "127.0.0.1:4417"
 assert_tempo_listen "10.0.0.10:4517" CUBE_TEMPO_OTLP_LISTEN_ADDRESS=10.0.0.10:4517
 
-# Control-plane with external metrics/logs backend and no external trace receiver must fail loudly
-# (both when CUBE_TRACES_OTLP_ENDPOINT is empty and when explicitly set to the bundled Tempo address).
+# Topology guards for one-click cvm/auto when CUBE_TRACES_OTLP_ENDPOINT is empty:
+# 1. Control node with external metrics backend must fail loudly.
 if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
   ONE_CLICK_DEPLOY_ROLE=control \
@@ -579,15 +579,41 @@ if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   bash "${OBS_INSTALLER}" auto >/dev/null 2>&1; then
   fail "control node with external metrics backend and no CUBE_TRACES_OTLP_ENDPOINT must fail"
 fi
+# 2. Control node in explicit cvm (collector-only) mode has no local bundled Tempo and must fail.
 if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
   ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
   ONE_CLICK_DEPLOY_ROLE=control \
+  ONE_CLICK_OBSERVABILITY_ROLE=cvm \
+  ONE_CLICK_CONTROL_PLANE_IP=10.0.0.10 \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_OTEL_CONFIG_OUTPUT="${TMP_DIR}/cvm-control-no-tempo.yaml" \
+  bash "${OBS_INSTALLER}" cvm render >/dev/null 2>&1; then
+  fail "control node in cvm mode without CUBE_TRACES_OTLP_ENDPOINT must fail"
+fi
+# 3. Compute node pointing at the control plane's bundled Prometheus still derives control-plane Tempo.
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=compute \
+  ONE_CLICK_OBSERVABILITY_ROLE=cvm \
+  ONE_CLICK_CONTROL_PLANE_IP=10.0.0.10 \
+  CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://10.0.0.10:9092/api/v1/otlp \
+  CUBE_TRACES_ENABLED=1 \
+  CUBE_OTEL_CONFIG_OUTPUT="${TMP_DIR}/cvm-compute-bundled.yaml" \
+  bash "${OBS_INSTALLER}" cvm render >/dev/null || \
+  fail "compute node with control-plane bundled Prometheus must derive control-plane Tempo"
+grep -Fq 'endpoint: "http://10.0.0.10:4417"' "${TMP_DIR}/cvm-compute-bundled.yaml" || \
+  fail "compute node cvm render must derive control-plane Tempo OTLP endpoint"
+# 4. Compute node pointing at a truly external metrics backend has no bundled Tempo and must fail.
+if env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=compute \
+  ONE_CLICK_OBSERVABILITY_ROLE=cvm \
   ONE_CLICK_CONTROL_PLANE_IP=10.0.0.10 \
   CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://10.0.0.20:9092/api/v1/otlp \
   CUBE_TRACES_ENABLED=1 \
-  CUBE_TRACES_OTLP_ENDPOINT=http://10.0.0.10:4417 \
-  bash "${OBS_INSTALLER}" auto >/dev/null 2>&1; then
-  fail "control node with external metrics backend and bundled Tempo address must fail"
+  CUBE_OTEL_CONFIG_OUTPUT="${TMP_DIR}/cvm-compute-ext.yaml" \
+  bash "${OBS_INSTALLER}" cvm render >/dev/null 2>&1; then
+  fail "compute node with external metrics backend and no CUBE_TRACES_OTLP_ENDPOINT must fail"
 fi
 
 # Status on a compute node (no local Tempo unit) must skip Tempo rather than reporting [DOWN].
@@ -643,7 +669,7 @@ grep -Fq 'url: "$${__value.raw}"' "${graf_corr}/provisioning/datasources/cubesan
   fail "Loki derivedFields URL must escape dollar for Grafana provisioning"
 grep -Fq 'tracesToLogsV2:' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
   fail "Tempo datasource must include tracesToLogsV2 when Loki is enabled"
-grep -Fq 'query: '\''{cubesandbox_cluster_id=~".+"} |= "$${__trace.id}"'\''' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+grep -Fq 'query: '\''{cubesandbox_cluster_id=~".+"} |= "$${__trace.traceId}"'\''' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
   fail "Tempo tracesToLogsV2 query must escape dollar for Grafana provisioning"
 grep -Fq 'tracesToMetrics:' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
   fail "Tempo datasource must include tracesToMetrics"

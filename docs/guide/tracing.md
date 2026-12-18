@@ -51,10 +51,10 @@ Tracing is off by default. Turn it on as part of the bundled observability stack
 | Traces | `CUBE_TRACES_ENABLED` | `observability.traces.enabled` | off |
 | Guest spans | `CUBE_TRACES_GUEST_ENABLED` | `observability.traces.guest.enabled` | off |
 | Root sample ratio | `OTEL_TRACES_SAMPLER` + `OTEL_TRACES_SAMPLER_ARG` | `observability.traces.sampleRatio` | empty: `parentbased_always_on` |
-| External receiver | `CUBE_TRACES_OTLP_ENDPOINT` | `observability.traces.otlpEndpoint` | empty: bundled Tempo |
+| External receiver | `CUBE_TRACES_OTLP_ENDPOINT` | `observability.traces.otlpEndpoint` | empty: bundled Tempo (required when using external metrics/logs backends) |
 | External receiver auth | `CUBE_TRACES_AUTHORIZATION` / `CUBE_TRACES_TOKEN` / `CUBE_TRACES_TENANT_ID` | `observability.traces.auth.*` | empty: unauthenticated |
 
-The installer points every component at the local OTel Collector: `127.0.0.1:4317` for one-click, and for Helm the `component-otelcol` Service (control plane) or `node-otelcol` on the node IP (Cubelet and CubeShim). The Collector adds the `cubesandbox.cluster.id` and `host.name` resource attributes, exports to Tempo or the external OTLP/gRPC receiver, and writes span metrics to Prometheus for the `cubesandbox-traces` Grafana dashboard. A process reads the endpoint only at startup, so turning tracing on or off restarts CubeAPI, CubeMaster, CubeTemplateCenter, and Cubelet once. See [Observability](./observability.md) for installation.
+The installer points every component at the local OTel Collector: `127.0.0.1:4317` (OTLP/gRPC) for CubeAPI, CubeMaster, CubeTemplateCenter, Cubelet, and CubeShim — and `127.0.0.1:4318/v1/traces` (OTLP/HTTP) for CubeProxy — in one-click, and for Helm the `component-otelcol` Service (`:4317` gRPC / `:4318/v1/traces` HTTP for control plane & CubeProxy) or `node-otelcol` on the node IP (Cubelet and CubeShim). The Collector adds the `cubesandbox.cluster.id` and `host.name` resource attributes, exports to Tempo or the external OTLP/gRPC receiver, and writes span metrics to Prometheus for the `cubesandbox-traces` Grafana dashboard. A process reads the endpoint only at startup, so turning tracing on or off restarts CubeAPI, CubeMaster, CubeTemplateCenter, CubeProxy, and Cubelet once. See [Observability](./observability.md) for installation.
 
 ### Direct export without the Collector
 
