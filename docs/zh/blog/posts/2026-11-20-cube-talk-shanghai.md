@@ -3,8 +3,7 @@ title: "2026 Cube Talk 上海站回顾：Agent 走向生产，基础设施如何
 date: 2026-11-20
 author: Cube Sandbox 团队
 description: "2026 年 11 月 14 日，CubeSandbox 首场线下技术活动 2026 Cube Talk 上海站举行。来自 CubeSandbox、花椒直播、openFuyao、芒果 TV、弘则弥道等团队的一线技术负责人，围绕 Agent Infra 的技术演进与生产实践展开分享，活动现场还发布了面向全球征集 100 篇真实落地案例的「Cube 100」计划。"
-featured: true
-weight: 2
+featured: false
 ---
 
 # 2026 Cube Talk 上海站回顾：Agent 走向生产，基础设施如何从“能跑”走向“可靠”？
