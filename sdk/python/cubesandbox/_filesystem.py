@@ -4,11 +4,8 @@
 from __future__ import annotations
 
 import json
-import logging
 import struct
 from typing import TYPE_CHECKING, Any, Iterator, Literal, Union, overload
-
-logger = logging.getLogger(__name__)
 
 from ._commands import (
     DEFAULT_ENVD_USER,
@@ -346,42 +343,40 @@ class Watcher:
         return len(self._buf) >= need
 
     def _read_frame(self) -> WatchEvent | None | object:
-        try:
-            if not self._fill(5):
-                return None
-
-            header_error = _connect_header_error(self._buf)
-            if header_error:
-                raise IOError(header_error)
-            flags = self._buf[0]
-            size = struct.unpack(">I", self._buf[1:5])[0]
-
-            if size > MAX_CONNECT_ENVELOPE_SIZE:
-                raise IOError(f"frame too large: {size} bytes")
-
-            if not self._fill(5 + size):
-                return None
-
-            payload = self._buf[5 : 5 + size]
-            self._buf = self._buf[5 + size :]
-
-            if flags & 0x02:
-                data = json.loads(payload)
-                err = data.get("error")
-                if err:
-                    msg = err.get("message", "watch stream error")
-                    raise IOError(msg)
-                return None
-
-            data = json.loads(payload)
-            if "filesystem" in data:
-                return WatchEvent(data["filesystem"])
-            return _SKIP
-        except IOError:
-            raise
-        except Exception:  # noqa: BLE001
-            logger.debug("unexpected error parsing watch frame", exc_info=True)
+        if not self._fill(5):
+            # A bare EOF at a frame boundary is a clean end of the stream.
+            # Bytes left in the buffer mean the last frame was cut off, as
+            # in the command and PTY Connect parsers.
+            if self._buf:
+                raise IOError("Connect stream ended with a partial message")
             return None
 
+        header_error = _connect_header_error(self._buf)
+        if header_error:
+            raise IOError(header_error)
+        flags = self._buf[0]
+        size = struct.unpack(">I", self._buf[1:5])[0]
+
+        if size > MAX_CONNECT_ENVELOPE_SIZE:
+            raise IOError(f"frame too large: {size} bytes")
+
+        if not self._fill(5 + size):
+            raise IOError("Connect stream ended with a partial message")
+
+        payload = self._buf[5 : 5 + size]
+        self._buf = self._buf[5 + size :]
+
+        if flags & 0x02:
+            data = json.loads(payload)
+            err = data.get("error")
+            if err:
+                msg = err.get("message", "watch stream error")
+                raise IOError(msg)
+            return None
+
+        data = json.loads(payload)
+        if "filesystem" in data:
+            return WatchEvent(data["filesystem"])
+        return _SKIP
 
 _SKIP = object()
