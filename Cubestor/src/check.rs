@@ -204,8 +204,22 @@ fn check_once(target: Target<'_>, fix: bool) -> Result<CheckResult> {
 
 fn check_overlay(local: &Path, shared: &Path, fix: bool) -> Result<CheckResult> {
     let mut result = CheckResult::default();
-    let local_meta = fs::metadata(local).map_err(|err| Error::from_io("stat local", err))?;
-    let shared_meta = fs::metadata(shared).map_err(|err| Error::from_io("stat shared", err))?;
+    let local_meta = fs::metadata(local).map_err(|err| {
+        let e = Error::from_io("stat local", err);
+        if e.errno == libc::ENOENT && local.parent().is_some_and(Path::is_dir) {
+            e.with_code(crate::ErrorCode::VolumeNotFound)
+        } else {
+            e
+        }
+    })?;
+    let shared_meta = fs::metadata(shared).map_err(|err| {
+        let e = Error::from_io("stat shared", err);
+        if e.errno == libc::ENOENT && shared.parent().is_some_and(Path::is_dir) {
+            e.with_code(crate::ErrorCode::VolumeNotFound)
+        } else {
+            e
+        }
+    })?;
     if local_meta.dev() == shared_meta.dev() && local_meta.ino() == shared_meta.ino() {
         result.issues.push(Issue {
             path: local.display().to_string(),
@@ -320,11 +334,21 @@ fn check_image(
     } else {
         libc::O_RDONLY | libc::O_CLOEXEC
     };
-    let fd = open_path(path, flags, 0).map_err(|err| Error::from_io("open image", err))?;
+    let fd = open_path(path, flags, 0).map_err(|err| {
+        let e = Error::from_io("open image", err);
+        if e.errno == libc::ENOENT && path.parent().is_some_and(Path::is_dir) {
+            e.with_code(crate::ErrorCode::VolumeNotFound)
+        } else {
+            e
+        }
+    })?;
     if fix {
         match lock_file_try(fd.as_raw_fd()) {
             Ok(true) => {}
-            Ok(false) => return Err(Error::ebusy(format!("{label} is in use"))),
+            Ok(false) => {
+                return Err(Error::ebusy(format!("{label} is in use"))
+                    .with_code(crate::ErrorCode::VolumeBusy));
+            }
             Err(err) => return Err(Error::from_io("flock image", err)),
         }
     }

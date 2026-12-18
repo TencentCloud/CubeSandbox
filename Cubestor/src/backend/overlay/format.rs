@@ -1491,9 +1491,10 @@ fn check_native_endian(raw: &[u8]) -> Result<()> {
     if stamp == CUBESTOR_ENDIAN_MARK.to_ne_bytes() {
         Ok(())
     } else {
-        Err(Error::eio(
-            "cubestor image byte order does not match this host",
-        ))
+        Err(
+            Error::eio("cubestor image byte order does not match this host")
+                .with_code(crate::ErrorCode::VolumeCorrupt),
+        )
     }
 }
 
@@ -1698,12 +1699,16 @@ pub fn local_header_update(raw: &mut [u8; CUBESTOR_HEADER_SIZE], info: &Cubestor
         .copy_from_slice(&info.base_uuid);
 }
 
+fn corrupt_error(msg: impl Into<String>) -> Error {
+    Error::eio(msg).with_code(crate::ErrorCode::VolumeCorrupt)
+}
+
 /// Multi-byte fields use the host byte order. Bytes this version does not
 /// define stay unchanged and are not interpreted.
 pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
     check_native_endian(raw)?;
     if &raw[CUBESTOR_OFF_MAGIC..CUBESTOR_OFF_MAGIC + 8] != CUBESTOR_MAGIC {
-        return Err(Error::eio("not a cubestor image"));
+        return Err(corrupt_error("not a cubestor image"));
     }
     let header_size = load_u32(&raw[CUBESTOR_OFF_HEADER_SIZE..]);
     if !header_span_supported(header_size) {
@@ -1728,11 +1733,11 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
         return Err(Error::enotsup("unsupported cubestor incompatible feature"));
     }
     if !valid_block_size(block_size) {
-        return Err(Error::eio("unsupported block size"));
+        return Err(corrupt_error("unsupported block size"));
     }
     let journal_size = load_u32(&raw[CUBESTOR_OFF_JOURNAL_SIZE..]) as u64;
     if journal_size == 0 && (global_flags & CUBESTOR_G_F_JOURNAL) != 0 {
-        return Err(Error::eio(
+        return Err(corrupt_error(
             "journal flag is set without reserved journal space",
         ));
     }
@@ -1745,7 +1750,7 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
         || global_meta_offset % CUBESTOR_METADATA_ALIGNMENT != 0
         || global_meta_bytes % CUBESTOR_METADATA_ALIGNMENT != 0
     {
-        return Err(Error::eio("invalid global metadata alignment"));
+        return Err(corrupt_error("invalid global metadata alignment"));
     }
     if chunk_blocks == 0
         || chunk_blocks > CUBESTOR_MAX_INDEX
@@ -1754,43 +1759,43 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
         || chunk_meta_offset % data_alignment(block_size) != 0
         || chunk_meta_bytes % data_alignment(block_size) != 0
     {
-        return Err(Error::eio("invalid chunk layout"));
+        return Err(corrupt_error("invalid chunk layout"));
     }
     let virtual_entries = virtual_size / u64::from(block_size);
     let capacity = u64::from(chunk_blocks)
         .checked_mul(u64::from(chunk_count))
-        .ok_or_else(|| Error::eio("chunk capacity overflows"))?;
+        .ok_or_else(|| corrupt_error("chunk capacity overflows"))?;
     if virtual_entries > capacity {
-        return Err(Error::eio("virtual size exceeds chunk capacity"));
+        return Err(corrupt_error("virtual size exceeds chunk capacity"));
     }
     let alignment = data_alignment(block_size);
     let alloc_end = align4096(
         chunk_meta_offset
             .checked_add(map_bytes(chunk_blocks))
-            .ok_or_else(|| Error::eio("chunk metadata overflows"))?,
+            .ok_or_else(|| corrupt_error("chunk metadata overflows"))?,
     );
     let delta_begin = alloc_end
         .checked_add(bitmap_bytes(chunk_blocks))
         .map(align4096)
-        .ok_or_else(|| Error::eio("chunk metadata overflows"))?;
+        .ok_or_else(|| corrupt_error("chunk metadata overflows"))?;
     let delta_end = delta_begin
         .checked_add(bitmap_bytes(chunk_blocks))
         .map(align4096)
-        .ok_or_else(|| Error::eio("chunk metadata overflows"))?;
+        .ok_or_else(|| corrupt_error("chunk metadata overflows"))?;
     let meta_tail = if (global_flags & CUBESTOR_G_F_DATA_VERIFY) != 0 {
         let crc_begin = chunk_crc_begin(chunk_meta_offset, chunk_blocks, block_size);
         if crc_begin != delta_end {
-            return Err(Error::eio("chunk CRC region is misaligned"));
+            return Err(corrupt_error("chunk CRC region is misaligned"));
         }
         crc_begin
             .checked_add(crc_bytes(chunk_blocks))
             .map(align4096)
-            .ok_or_else(|| Error::eio("chunk metadata overflows"))?
+            .ok_or_else(|| corrupt_error("chunk metadata overflows"))?
     } else {
         delta_end
     };
     let min_chunk_meta =
-        round_up_multiple(meta_tail, alignment).map_err(|e| Error::eio(e.message))?;
+        round_up_multiple(meta_tail, alignment).map_err(|e| corrupt_error(e.message))?;
     // This version needs 4096 bytes for the local header it knows how to read.
     // A larger on-disk header still has to leave the chunk meta at or after
     // that prefix. Extra bytes inside `chunk_meta_bytes` are the same kind of
@@ -1799,18 +1804,20 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
         local_header_at
             .checked_add(CUBESTOR_HEADER_SIZE as u64)
             .and_then(|v| v.checked_add(journal_size))
-            .ok_or_else(|| Error::eio("local metadata overflows"))?,
+            .ok_or_else(|| corrupt_error("local metadata overflows"))?,
         alignment,
     )
-    .map_err(|e| Error::eio(e.message))?;
+    .map_err(|e| corrupt_error(e.message))?;
     let required_chunk_meta = min_chunk_meta
         .checked_sub(chunk_meta_offset)
-        .ok_or_else(|| Error::eio("chunk offsets do not match the stored layout"))?;
+        .ok_or_else(|| corrupt_error("chunk offsets do not match the stored layout"))?;
     if chunk_meta_offset < expected_local_info_end
         || chunk_meta_bytes < required_chunk_meta
         || chunk_data_bytes(chunk_blocks, block_size) % alignment != 0
     {
-        return Err(Error::eio("chunk offsets do not match the stored layout"));
+        return Err(corrupt_error(
+            "chunk offsets do not match the stored layout",
+        ));
     }
     let nentries = chunk_blocks;
     let data_begin = chunk_data_begin(
@@ -1873,7 +1880,7 @@ pub(crate) fn validate_local_header_layout(
     raw: &[u8; CUBESTOR_HEADER_SIZE],
 ) -> Result<()> {
     if !local_header_written(raw) {
-        return Err(Error::eio("not a cubestor local header"));
+        return Err(corrupt_error("not a cubestor local header"));
     }
     let header_size = load_u32(&raw[CUBESTOR_LOCAL_OFF_HEADER_SIZE..]);
     if !header_span_supported(header_size) {
@@ -1883,9 +1890,11 @@ pub(crate) fn validate_local_header_layout(
         .local_header_begin
         .checked_add(u64::from(header_size))
         .and_then(|end| end.checked_add(info.journal_size))
-        .ok_or_else(|| Error::eio("local header extends past the chunk metadata"))?;
+        .ok_or_else(|| corrupt_error("local header extends past the chunk metadata"))?;
     if local_end > info.chunk_meta_offset {
-        return Err(Error::eio("local header extends past the chunk metadata"));
+        return Err(corrupt_error(
+            "local header extends past the chunk metadata",
+        ));
     }
     let version = load_u32(&raw[CUBESTOR_LOCAL_OFF_VERSION..]);
     if version < CUBESTOR_MIN_VERSION {
@@ -1916,7 +1925,7 @@ pub fn apply_local_header(info: &mut CubestorInfo, raw: &[u8; CUBESTOR_HEADER_SI
     let alloc_pages = alloc_page_count(info.nentries, info.block_size)
         .saturating_mul(info.chunk_count.max(1) as usize);
     if alloc_loaded_pages as usize > alloc_pages {
-        return Err(Error::eio(
+        return Err(corrupt_error(
             "loaded allocation page count exceeds the bitmap",
         ));
     }
@@ -1959,7 +1968,7 @@ pub fn apply_local_header(info: &mut CubestorInfo, raw: &[u8; CUBESTOR_HEADER_SI
 /// Decode both header pages. Only a complete zero page denotes a shared image.
 pub fn load_image_bytes(file: &[u8]) -> Result<CubestorInfo> {
     if file.len() < CUBESTOR_HEADER_SIZE {
-        return Err(Error::eio(
+        return Err(corrupt_error(
             "cubestor image is shorter than the global header",
         ));
     }
@@ -1970,7 +1979,7 @@ pub fn load_image_bytes(file: &[u8]) -> Result<CubestorInfo> {
         .ok()
         .and_then(|off| file.get(off..))
         .and_then(|tail| tail.first_chunk::<CUBESTOR_HEADER_SIZE>())
-        .ok_or_else(|| Error::eio("read local header: short image"))?;
+        .ok_or_else(|| corrupt_error("read local header: short image"))?;
     if local_header_written(local) {
         apply_local_header(&mut info, local)?;
     }
