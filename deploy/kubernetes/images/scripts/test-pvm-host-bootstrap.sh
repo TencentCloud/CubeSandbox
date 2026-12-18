@@ -129,8 +129,12 @@ write_rpms() {
   printf 'rpm\n' > "$TMP_DIR/artifacts/kernel-pvm-host.rpm"
   printf 'meta\n' > "$TMP_DIR/artifacts/kernel-pvm-host-meta.rpm"
   printf 'modules\n' > "$TMP_DIR/artifacts/kernel-pvm-host-modules.rpm"
-  printf 'devel\n' > "$TMP_DIR/artifacts/kernel-pvm-host-devel.rpm"
-  printf 'headers\n' > "$TMP_DIR/artifacts/kernel-pvm-host-headers.rpm"
+  if [ "${TEST_SKIP_DEV_RPMS:-0}" != "1" ] && [ "${TEST_SKIP_DEVEL_RPM:-0}" != "1" ]; then
+    printf 'devel\n' > "$TMP_DIR/artifacts/kernel-pvm-host-devel.rpm"
+  fi
+  if [ "${TEST_SKIP_DEV_RPMS:-0}" != "1" ] && [ "${TEST_SKIP_HEADERS_RPM:-0}" != "1" ]; then
+    printf 'headers\n' > "$TMP_DIR/artifacts/kernel-pvm-host-headers.rpm"
+  fi
 }
 
 reset_state() {
@@ -165,6 +169,7 @@ run_bootstrap() {
   PVM_KERNEL_MODULES_RPM_PATH="$TMP_DIR/artifacts/kernel-pvm-host-modules.rpm" \
   PVM_KERNEL_DEVEL_RPM_PATH="$TMP_DIR/artifacts/kernel-pvm-host-devel.rpm" \
   PVM_KERNEL_HEADERS_RPM_PATH="$TMP_DIR/artifacts/kernel-pvm-host-headers.rpm" \
+  PVM_KERNEL_DEV_PACKAGES_ENABLED="${PVM_KERNEL_DEV_PACKAGES_ENABLED:-false}" \
   PVM_KERNEL_DEB_PATH="${PVM_KERNEL_DEB_PATH:-$TMP_DIR/artifacts/missing.deb}" \
   DESIRED_KERNEL_PATTERN="${DESIRED_KERNEL_PATTERN:-cubesandbox\\.\\(oc9\\|pvm\\.host\\)}" \
   KERNEL_BOOT_ARGS="${KERNEL_BOOT_ARGS:-}" \
@@ -200,6 +205,7 @@ grep -q 'upgradePolicy=IfAbsent; fast path' "$TMP_DIR/output.log"
 #    and point GRUB at the exact packaged release.
 TEST_UNAME="$STOCK_RELEASE" \
 TEST_INITIAL_TAINT='NoSchedule=true ' \
+PVM_KERNEL_DEV_PACKAGES_ENABLED=true \
 REBOOT_ENABLED=false \
 REBOOT_MAX_COUNT=0 \
   run_bootstrap && {
@@ -429,13 +435,22 @@ unset DESIRED_KERNEL_PATTERN
 # 11. Hosts with dnf install the five-package set through dnf, not rpm -ivh.
 TEST_UNAME="$STOCK_RELEASE" \
 TEST_HAS_DNF=1 \
+PVM_KERNEL_DEV_PACKAGES_ENABLED=true \
 REBOOT_ENABLED=false \
 REBOOT_MAX_COUNT=0 \
   run_bootstrap && {
   echo "dnf install unexpectedly skipped the required reboot" >&2
   exit 1
 }
-grep -F "dnf install -y --nogpgcheck --disablerepo='*' --setopt=installonly_limit=3" "$TMP_DIR/bootstrap.log" >/dev/null
+dnf_line="$(grep "dnf install -y --nogpgcheck --disablerepo='\*' --setopt=installonly_limit=3" "$TMP_DIR/bootstrap.log")"
+case "$dnf_line" in
+  *cube-pvm-host-kernel-devel.rpm*) ;;
+  *) echo "dnf install omitted kernel-devel" >&2; exit 1 ;;
+esac
+case "$dnf_line" in
+  *cube-pvm-host-kernel-headers.rpm*) ;;
+  *) echo "dnf install omitted kernel-headers" >&2; exit 1 ;;
+esac
 if grep -q 'rpm -ivh' "$TMP_DIR/bootstrap.log"; then
   echo "dnf host fell back to rpm -ivh" >&2
   exit 1
@@ -562,5 +577,160 @@ case "$delete_order" in
   *) echo "dependent pods were not deleted storage-first: ${delete_order}" >&2; exit 1 ;;
 esac
 unset KERNEL_BOOT_ARGS TEST_EXTRA_PODS TEST_EXPECT_RELEASE
+
+# 18. Dev packages default off: install only core/meta/modules with rpm.
+TEST_UNAME="$STOCK_RELEASE" \
+TEST_INITIAL_TAINT='NoSchedule=true ' \
+REBOOT_ENABLED=false \
+REBOOT_MAX_COUNT=0 \
+  run_bootstrap && {
+  echo "dev-disabled bootstrap unexpectedly completed without the required reboot" >&2
+  exit 1
+}
+grep -q 'dev packages disabled' "$TMP_DIR/output.log"
+ivh_line="$(grep 'rpm -ivh' "$TMP_DIR/bootstrap.log")"
+case "$ivh_line" in
+  *cube-pvm-host-kernel.rpm*) ;;
+  *) echo "dev-disabled install omitted kernel-core" >&2; exit 1 ;;
+esac
+case "$ivh_line" in
+  *cube-pvm-host-kernel-meta.rpm*) ;;
+  *) echo "dev-disabled install omitted kernel meta" >&2; exit 1 ;;
+esac
+case "$ivh_line" in
+  *cube-pvm-host-kernel-modules.rpm*) ;;
+  *) echo "dev-disabled install omitted kernel-modules" >&2; exit 1 ;;
+esac
+case "$ivh_line" in
+  *devel*|*headers*)
+    echo "dev-disabled install included dev packages" >&2
+    exit 1
+    ;;
+esac
+if grep -q 'rpm -Uvh' "$TMP_DIR/bootstrap.log"; then
+  echo "dev-disabled install upgraded kernel-headers" >&2
+  exit 1
+fi
+if [ -e "$TMP_DIR/host/tmp/cube-pvm-host-kernel-devel.rpm" ] \
+  || [ -e "$TMP_DIR/host/tmp/cube-pvm-host-kernel-headers.rpm" ]; then
+  echo "dev-disabled bootstrap staged dev RPMs on the host" >&2
+  exit 1
+fi
+
+# 19. Dev packages default off with dnf: only core/meta/modules.
+TEST_UNAME="$STOCK_RELEASE" \
+TEST_HAS_DNF=1 \
+REBOOT_ENABLED=false \
+REBOOT_MAX_COUNT=0 \
+  run_bootstrap && {
+  echo "dev-disabled dnf bootstrap unexpectedly completed without the required reboot" >&2
+  exit 1
+}
+dnf_line="$(grep 'dnf install' "$TMP_DIR/bootstrap.log")"
+case "$dnf_line" in
+  *cube-pvm-host-kernel.rpm*) ;;
+  *) echo "dev-disabled dnf install omitted kernel-core" >&2; exit 1 ;;
+esac
+case "$dnf_line" in
+  *cube-pvm-host-kernel-meta.rpm*) ;;
+  *) echo "dev-disabled dnf install omitted kernel meta" >&2; exit 1 ;;
+esac
+case "$dnf_line" in
+  *cube-pvm-host-kernel-modules.rpm*) ;;
+  *) echo "dev-disabled dnf install omitted kernel-modules" >&2; exit 1 ;;
+esac
+case "$dnf_line" in
+  *devel*|*headers*)
+    echo "dev-disabled dnf install included dev packages" >&2
+    exit 1
+    ;;
+esac
+unset TEST_HAS_DNF
+
+# 20. Download mode with dev packages off must not derive or fetch them.
+TEST_UNAME="$STOCK_RELEASE" \
+TEST_INITIAL_TAINT='NoSchedule=true ' \
+PVM_KERNEL_PACKAGE_SOURCE=download \
+PVM_KERNEL_RPM_URL="https://example.invalid/kernel-core-${OC9_RELEASE}.rpm" \
+TEST_SKIP_DEV_RPMS=1 \
+REBOOT_ENABLED=false \
+REBOOT_MAX_COUNT=0 \
+  run_bootstrap && {
+  echo "dev-disabled download unexpectedly completed without the required reboot" >&2
+  exit 1
+}
+grep -q 'dev packages disabled' "$TMP_DIR/output.log"
+if grep -Eq 'kernel-devel|kernel-headers' "$TMP_DIR/curl.log"; then
+  echo "dev-disabled download fetched dev packages" >&2
+  exit 1
+fi
+[ "$(grep -c '^curl ' "$TMP_DIR/curl.log")" = 3 ] || {
+  echo "dev-disabled download did not fetch exactly three packages" >&2
+  exit 1
+}
+
+# 21. Download mode with dev packages on still derives both URLs.
+TEST_UNAME="$STOCK_RELEASE" \
+TEST_INITIAL_TAINT='NoSchedule=true ' \
+PVM_KERNEL_PACKAGE_SOURCE=download \
+PVM_KERNEL_RPM_URL="https://example.invalid/kernel-core-${OC9_RELEASE}.rpm" \
+PVM_KERNEL_DEV_PACKAGES_ENABLED=true \
+REBOOT_ENABLED=false \
+REBOOT_MAX_COUNT=0 \
+  run_bootstrap && {
+  echo "dev-enabled download unexpectedly completed without the required reboot" >&2
+  exit 1
+}
+grep -q 'kernel-devel' "$TMP_DIR/curl.log"
+grep -q 'kernel-headers' "$TMP_DIR/curl.log"
+
+# 22. Dev packages off succeeds even when devel/headers artifacts are absent.
+TEST_UNAME="$STOCK_RELEASE" \
+TEST_INITIAL_TAINT='NoSchedule=true ' \
+TEST_SKIP_DEV_RPMS=1 \
+REBOOT_ENABLED=false \
+REBOOT_MAX_COUNT=0 \
+  run_bootstrap && {
+  echo "dev-disabled bootstrap unexpectedly completed without the required reboot" >&2
+  exit 1
+}
+grep -q 'rpm -ivh' "$TMP_DIR/bootstrap.log"
+if grep -q 'required RPM not found' "$TMP_DIR/output.log"; then
+  echo "dev-disabled bootstrap failed on missing dev RPMs" >&2
+  exit 1
+fi
+
+# 23. Dev packages on still require both devel and headers artifacts.
+TEST_SKIP_DEVEL_RPM=1 \
+TEST_UNAME="$STOCK_RELEASE" \
+TEST_INITIAL_TAINT='NoSchedule=true ' \
+PVM_KERNEL_DEV_PACKAGES_ENABLED=true \
+REBOOT_ENABLED=false \
+REBOOT_MAX_COUNT=0 \
+  run_bootstrap && {
+  echo "missing devel RPM unexpectedly succeeded" >&2
+  exit 1
+}
+grep -q 'required RPM not found' "$TMP_DIR/output.log"
+if grep -Eq 'rpm -ivh|rpm -Uvh|dnf install|grubby' "$TMP_DIR/bootstrap.log"; then
+  echo "missing devel RPM reached install or bootloader" >&2
+  exit 1
+fi
+
+TEST_SKIP_HEADERS_RPM=1 \
+TEST_UNAME="$STOCK_RELEASE" \
+TEST_INITIAL_TAINT='NoSchedule=true ' \
+PVM_KERNEL_DEV_PACKAGES_ENABLED=true \
+REBOOT_ENABLED=false \
+REBOOT_MAX_COUNT=0 \
+  run_bootstrap && {
+  echo "missing headers RPM unexpectedly succeeded" >&2
+  exit 1
+}
+grep -q 'required RPM not found' "$TMP_DIR/output.log"
+if grep -Eq 'rpm -ivh|rpm -Uvh|dnf install|grubby' "$TMP_DIR/bootstrap.log"; then
+  echo "missing headers RPM reached install or bootloader" >&2
+  exit 1
+fi
 
 echo "PVM host bootstrap tests passed"
