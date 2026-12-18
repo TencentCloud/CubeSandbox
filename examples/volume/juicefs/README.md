@@ -72,20 +72,46 @@ juicefs format 'postgres://juicefs@10.0.0.5:5432/juicefs?sslmode=disable' cube-v
 replicated service with backups: if it is unavailable, every volume is. See the
 [JuiceFS docs](https://juicefs.com/docs/community/databases_for_metadata) for engine choice.
 
-## 2. Install dependencies and the plugin
+## 2. Configure and install
 
-On **every CubeMaster and Cubelet node**:
+One-click and Helm deployments already bundle and register the `juicefs` driver — you only need to supply your metadata engine settings.
+
+### Kubernetes (Helm)
+
+Create a Secret with the metadata engine password (`meta-password`), then enable `volumeJuicefs`:
 
 ```bash
-sudo ./install-deps.sh --all          # juicefs (pinned + checksum verified), fuse, jq
-# JUICEFS_VERSION=1.4.2 sudo -E ./install-deps.sh --all   # to move off the pinned release
+kubectl -n cube-system create secret generic cube-volume-juicefs-meta \
+  --from-literal=meta-password='<metadata-engine-password>'
 
-# This installs on the host, which is what the one-click / systemd deployment runs.
-# In the containerized installs (docker, Helm) CubeMaster and Cubelet exec the plugin
-# inside their containers, so `juicefs` and this script have to be in those images —
-# and, unlike the COS and S3 plugins, the CubeMaster container also needs /dev/fuse and
-# mount capability, because create/destroy go through a real mount rather than an
-# object-storage API call.
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system ... \
+  --set volumeJuicefs.enabled=true \
+  --set volumeJuicefs.metaURL='redis://metadata:6379/0' \
+  --set volumeJuicefs.metaPasswordSecretName=cube-volume-juicefs-meta
+```
+
+Do not embed the password in `metaURL`. For cache size, mount options, and other settings, see the [Helm chart README](../../../deploy/kubernetes/chart/README.md#juicefs-volume-plugin).
+
+### One-click
+
+Copy the example config and fill in `META_URL` and `META_PASSWORD` on each compute node (and under `CubeMaster/plugin/` on the control node):
+
+```bash
+sudo install -m 600 /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+```
+
+- Both control and compute hosts require `/dev/fuse`.
+- `volume-juicefs.conf` is preserved across upgrades. If you previously installed the plugin manually under `/usr/local/lib/cube-volume-plugins/juicefs/`, copy your `volume-juicefs.conf` to the path above (and `CubeMaster/plugin/` on the control node).
+
+### Manual install
+
+If you are not using one-click or Helm, install on **every CubeMaster and Cubelet node** (requires `/dev/fuse`):
+
+```bash
+sudo ./install-deps.sh --all          # juicefs, fuse, jq
+# JUICEFS_VERSION=... sudo -E ./install-deps.sh --all   # optional: override version
 
 DIR=/usr/local/lib/cube-volume-plugins/juicefs
 sudo install -d -m 0755 "$DIR"
@@ -94,8 +120,9 @@ sudo install -m 0600 volume-juicefs.conf.example "$DIR/volume-juicefs.conf"
 sudo vi "$DIR/volume-juicefs.conf"    # META_URL, META_PASSWORD, cache
 ```
 
-The directory above is outside `/usr/local/services/cubetoolbox` on purpose: an upgrade can replace that
-tree and drop third-party plugins ([#1569](https://github.com/TencentCloud/CubeSandbox/issues/1569)). Any absolute path works.
+Keeping manual plugins outside `/usr/local/services/cubetoolbox` prevents upgrades from overwriting them ([#1569](https://github.com/TencentCloud/CubeSandbox/issues/1569)). Any absolute path works.
+
+### Config file fields (`volume-juicefs.conf`)
 
 | Field | Description | Required |
 |---|---|---|
@@ -105,7 +132,9 @@ tree and drop third-party plugins ([#1569](https://github.com/TencentCloud/CubeS
 | `CACHE_SIZE` | Cache size in MiB; default `102400` | no |
 | `MOUNT_OPTS` | Extra `juicefs mount` flags for every mount | no |
 
-## 3. Register the driver
+## 3. Register the driver (manual install only)
+
+One-click and Helm already register `juicefs`; skip this section unless you installed manually.
 
 **CubeMaster** — `CubeMaster/conf.yaml`:
 
@@ -130,6 +159,7 @@ Restart CubeMaster and Cubelet.
 ## 4. Verify
 
 ```bash
+# one-click: P=/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-juicefs
 P=/usr/local/lib/cube-volume-plugins/juicefs/cube-volume-juicefs
 sudo $P --op create  --volume-id smoke --name smoke     # {"token":"","private_data":"volumes/smoke/","error":""}
 sudo $P --op attach  --sandbox-id t --namespace default --volume-id smoke --ref-count 0 \

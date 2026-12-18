@@ -665,6 +665,26 @@ CubeMaster after a short timeout. To always download through CubeMaster, set
 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` in the control node's
 `.one-click.env` and restart `cube-sandbox-cubemaster`.
 
+### JuiceFS volume plugin
+
+The JuiceFS plugin (`driver: juicefs`) and its `juicefs` client are bundled and
+pre-registered, but stay inactive until you provide your metadata engine config
+(see [`examples/volume/juicefs/README.md`](../../examples/volume/juicefs/README.md)
+for formatting a file system and config fields):
+
+```bash
+sudo install -m 600 /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+# On the control node, place the same file under CubeMaster/plugin/
+```
+
+- Your `volume-juicefs.conf` is preserved across upgrades.
+- Both control and compute hosts require `/dev/fuse`.
+- Migrating from a manual install: copy your existing `volume-juicefs.conf` to
+  `/usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf` (and
+  `CubeMaster/plugin/volume-juicefs.conf` on the control node).
+
 `cube proxy` and its DNS resolution are mandatory capabilities in one-click. The following two values in `.env` must remain `1`:
 
 ```bash

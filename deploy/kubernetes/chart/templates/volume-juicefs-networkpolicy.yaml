@@ -1,0 +1,29 @@
+{{- if and .Values.volumeJuicefs.enabled .Values.volumeJuicefs.controller.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "cube.volumeJuicefsControllerFullname" . }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: volume-juicefs-controller
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "cube.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: volume-juicefs-controller
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "cube.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: master
+        - podSelector:
+            matchLabels:
+              {{- include "cube.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: ops
+      ports:
+        - protocol: TCP
+          port: {{ include "cube.volumeJuicefsControllerPort" . }}
+{{- end }}

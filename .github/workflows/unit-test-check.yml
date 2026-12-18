@@ -108,6 +108,7 @@ on:
           - volume-s3
           - volume-nfs
           - volume-cos-rpc
+          - volume-juicefs
           - proto
           - cubebench
           - cubeegress
@@ -196,6 +197,7 @@ jobs:
               volume-s3) components=("volume-s3") ;;
               volume-nfs) components=("volume-nfs") ;;
               volume-cos-rpc) components=("volume-cos-rpc") ;;
+              volume-juicefs) components=("volume-juicefs") ;;
               proto) components=("proto") ;;
               cubebench) components=("cubebench") ;;
               cubeegress) components=("cubeegress") ;;

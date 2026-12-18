@@ -337,6 +337,122 @@ test_build_scripts_parse() {
   done
 }
 
+# JuiceFS volume plugin delivery. Kept in one function (and appended after the
+# Terraform assertions above) so the Terraform-removal PR conflicts at most on
+# the call list.
+test_volume_juicefs_packaging() {
+  local jfs_dir="${ROOT_DIR}/examples/volume/juicefs"
+  local client_version
+
+  require_file "${jfs_dir}/cube-volume-juicefs.sh" "JuiceFS plugin script"
+  require_file "${jfs_dir}/install-deps.sh" "JuiceFS install-deps.sh"
+  require_file "${jfs_dir}/volume-juicefs.conf.example" "JuiceFS conf example"
+  require_file "${jfs_dir}/LICENSE.juicefs" "JuiceFS LICENSE"
+
+  # One client binary in the bundle, installed to /usr/local/bin by install.sh.
+  grep -q -F 'fetch_juicefs_bin' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must fetch the JuiceFS client"
+  grep -q -F '${PACKAGE_ROOT}/support/bin/juicefs' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must install the JuiceFS client under support/bin"
+  grep -q -F '${PACKAGE_ROOT}/support/bin/LICENSE.juicefs' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must ship LICENSE.juicefs next to the client"
+  if grep -q -F 'plugin/juicefs' "${BUNDLE_SH}"; then
+    fail "the JuiceFS client must be bundled once (support/bin), not in each plugin dir"
+  fi
+
+  # Plugin payload in both trees; the binary is intentionally absent there.
+  grep -q -F '${PACKAGE_ROOT}/CubeMaster/plugin' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must target CubeMaster/plugin"
+  grep -q -F '${PACKAGE_ROOT}/Cubelet/plugin' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must target Cubelet/plugin"
+  grep -q -F '${plugin_dir}/cube-volume-juicefs' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must install cube-volume-juicefs into both plugin dirs"
+  grep -q -F '${plugin_dir}/volume-juicefs.conf.example' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must ship volume-juicefs.conf.example into both plugin dirs"
+  grep -q -F '${plugin_dir}/install-juicefs-deps.sh' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must ship install-juicefs-deps.sh into both plugin dirs"
+
+  grep -q -F 'install_juicefs_volume_client' "${ROOT_DIR}/deploy/one-click/lib/common.sh" \
+    || fail "lib/common.sh must install the bundled JuiceFS client"
+  grep -q -F 'CUBE_JUICEFS_INSTALL_BIN:-/usr/local/bin/juicefs' "${ROOT_DIR}/deploy/one-click/lib/common.sh" \
+    || fail "JuiceFS client must default to /usr/local/bin/juicefs"
+  grep -q -F '"${dest}" version' "${ROOT_DIR}/deploy/one-click/lib/common.sh" \
+    || fail "JuiceFS client self-check must run the installed absolute path"
+  grep -q -F '"${PKG_ROOT}"' "${ROOT_DIR}/deploy/one-click/install.sh" \
+    || fail "install.sh must pass PKG_ROOT to prepare_volume_plugin_install"
+  grep -q -F 'Cubelet/plugin/volume-juicefs.conf' "${ROOT_DIR}/deploy/one-click/lib/common.sh" \
+    || fail "lib/common.sh must back up and restore volume-juicefs.conf"
+
+  # Version: the plugin client and the JFS mount image must track the same
+  # upstream release (1.4.2).
+  client_version="$(sed -n 's/^JUICEFS_DEFAULT_VERSION="\(.*\)"/\1/p' "${jfs_dir}/install-deps.sh")"
+  [[ "${client_version}" == "1.4.2" ]] \
+    || fail "examples/volume/juicefs/install-deps.sh must default to 1.4.2 (got '${client_version}')"
+  grep -q -F '1.4.2' "${ROOT_DIR}/deploy/scripts/docker-install-volume-deps.sh" \
+    || fail "docker-install-volume-deps.sh must pin the JuiceFS client to 1.4.2"
+  grep -q -F 'VOLUME_JUICEFS_VERSION="1.4.2"' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must pin the JuiceFS client to 1.4.2"
+  local tags
+  tags="$(grep -rhoE --exclude-dir=tests --exclude-dir=.work --exclude-dir=dist 'juicefs:ce-v[0-9.]+' "${ROOT_DIR}/deploy" 2>/dev/null | sort -u)"
+  if [[ -n "${tags}" ]]; then
+    [[ "$(printf '%s\n' "${tags}" | sed 's/^juicefs:ce-v//' | sort -u)" == "1.4.2" ]] \
+      || fail "all juicefs:ce-v* image pins must match the client version 1.4.2 (got: ${tags})"
+  fi
+
+  # Node-side image: the cubelet image runs the binary plugin script (FUSE
+  # mount), so it carries the script + license and installs the JuiceFS client.
+  # The cube-master image no longer needs any JuiceFS payload: its controller
+  # hooks are served by the RPC controller Deployment based on images.juicefs.
+  local node_df="${ROOT_DIR}/Cubelet/Dockerfile"
+  grep -q -F 'cube-volume-juicefs.sh' "${node_df}" \
+    || fail "${node_df} must COPY the JuiceFS plugin script"
+  # The image must install it as `cube-volume-juicefs` (no .sh), matching the
+  # registered binary_path; COPY does not rename by itself.
+  grep -q -F '/plugin/cube-volume-juicefs' "${node_df}" \
+    || fail "${node_df} must install the script as plugin/cube-volume-juicefs"
+  grep -q -F 'LICENSE.juicefs' "${node_df}" \
+    || fail "${node_df} must COPY LICENSE.juicefs"
+  if grep -q -F 'cube-volume-juicefs.sh' "${ROOT_DIR}/CubeMaster/docker/Dockerfile"; then
+    fail "CubeMaster image should not carry the JuiceFS plugin script; controller is an rpc sidecar Deployment"
+  fi
+  grep -q -F 'VOLUME_DEPS_SKIP_JUICEFS=1' "${ROOT_DIR}/CubeMaster/docker/Dockerfile" \
+    || fail "CubeMaster image must skip installing the JuiceFS client"
+  if grep -Eq 'apt-get install[^#]*fuse3' "${ROOT_DIR}/deploy/scripts/docker-install-volume-deps.sh"; then
+    fail "docker-install-volume-deps.sh must not install fuse3 (conflicts with cosfs's fuse)"
+  fi
+  local node_ignore="${ROOT_DIR}/Cubelet/Dockerfile.dockerignore"
+  grep -q -F '!examples/volume/juicefs/cube-volume-juicefs.sh' "${node_ignore}" \
+    || fail "${node_ignore} must allow the JuiceFS plugin script"
+  grep -q -F '!examples/volume/juicefs/LICENSE.juicefs' "${node_ignore}" \
+    || fail "${node_ignore} must allow LICENSE.juicefs"
+
+  # Controller build inputs (rpc sidecar Deployment derived from images.juicefs).
+  require_file "${jfs_dir}/controller/go.mod" "JuiceFS controller Go module"
+  require_file "${jfs_dir}/controller/cmd/cube-volume-juicefs-controller/main.go" "JuiceFS controller main"
+  require_file "${jfs_dir}/controller/Dockerfile" "JuiceFS controller Dockerfile"
+  grep -q -F 'FROM ${JUICEFS_IMAGE}' "${jfs_dir}/controller/Dockerfile" \
+    || fail "controller Dockerfile must be based on the JuiceFS image"
+
+  # Registration in all config sources: one-click keeps the binary plugin;
+  # the chart registers the rpc controller with a network socket_path.
+  grep -q -F 'name: juicefs' "${ROOT_DIR}/configs/single-node/cubemaster.yaml" \
+    || fail "configs/single-node/cubemaster.yaml must register the juicefs driver"
+  grep -q -F 'name        = "juicefs"' "${ROOT_DIR}/Cubelet/config/config.toml" \
+    || fail "Cubelet/config/config.toml must register the juicefs driver"
+  grep -q -F 'name: juicefs' "${ROOT_DIR}/deploy/kubernetes/chart/files/cube-master/conf.yaml" \
+    || fail "chart cube-master conf.yaml must register the juicefs driver"
+  grep -q -F 'type: rpc' "${ROOT_DIR}/deploy/kubernetes/chart/files/cube-master/conf.yaml" \
+    || fail "chart cube-master conf.yaml must register juicefs as an rpc plugin"
+  require_file "${ROOT_DIR}/deploy/kubernetes/chart/templates/volume-juicefs-controller.yaml" "chart controller template"
+  require_file "${ROOT_DIR}/deploy/kubernetes/chart/templates/volume-juicefs-networkpolicy.yaml" "chart networkpolicy template"
+
+  local f
+  for f in "${jfs_dir}/cube-volume-juicefs.sh" "${jfs_dir}/install-deps.sh" \
+    "${ROOT_DIR}/deploy/scripts/docker-install-volume-deps.sh"; do
+    bash -n "${f}" || fail "syntax error in ${f}"
+  done
+}
+
 test_component_build_inputs_exist
 test_webui_nginx_placeholders
 test_cubeproxy_nginx_template_generation
@@ -344,6 +460,7 @@ test_cubeproxy_host_log_wiring
 test_reinstall_cleanup_tracks_packaged_components
 test_env_templates_are_split
 test_build_scripts_parse
+test_volume_juicefs_packaging
 
 if [[ "${failures}" -gt 0 ]]; then
   echo "${failures} package-layout test(s) failed" >&2

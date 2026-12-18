@@ -83,12 +83,12 @@ flowchart TB
 
 ## 二、当前有哪些现成的 Volume 插件
 
-CubeSandbox 仓库内置了 4 套面向不同存储后端的现成 Volume 插件，覆盖对象存储、高性能 POSIX 文件系统与企业级 NFS：
+CubeSandbox 仓库内置了 4 套面向不同存储后端的现成 Volume 插件，覆盖对象存储、高性能 POSIX 文件系统与企业级 NFS。其中 `s3` 与 `juicefs` 已内置在一键安装包和 Helm Chart 中；其余插件按需自行安装：
 
 | 插件（driver 名） | 后端存储 | 插件形态 | 架构支持 | 典型特点 | 适用场景 |
 |---|---|---|---|---|---|
 | **[S3 (`s3`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.zh.md)** | MinIO、AWS S3、腾讯云 COS、Cloudflare R2 等任意 S3 兼容存储 | `binary`（内置 S3 客户端的静态 Go 二进制 + `s3fs`） | `amd64` / `arm64` | **默认内置开箱即用**；支持动态桶与凭证引用（`private_data`）；控制节点无需额外 CLI | 通用持久化存储、模型/数据集、任务产物、多租户动态分桶 |
-| **[JuiceFS (`juicefs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.zh.md)** | 对象存储（S3/COS/OSS/GCS）+ 元数据库（PostgreSQL / Redis / MySQL / TiKV） | `binary`（Shell + `juicefs` FUSE，每卷 `--subdir`） | `amd64` / `arm64` | **完整 POSIX 语义**；小文件、列目录、`git`、`SQLite` 性能远超 `s3fs`；多沙箱写入立即可见 | 代码工作区、`git` 仓库、编译构建、SQLite、高频小文件读写 |
+| **[JuiceFS (`juicefs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.zh.md)** | 对象存储（S3/COS/OSS/GCS）+ 元数据库（PostgreSQL / Redis / MySQL / TiKV） | `binary`（Shell + `juicefs` FUSE，每卷 `--subdir`） | `amd64` / `arm64` | **随一键包 / Helm 内置**；完整 POSIX 语义；小文件、列目录、`git`、`SQLite` 性能远超 `s3fs`；多沙箱写入立即可见 | 代码工作区、`git` 仓库、编译构建、SQLite、高频小文件读写 |
 | **[NFS (`nfs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/nfs/README.zh.md)** | NFSv3 服务器 / 企业 NAS / 云文件存储 | `binary`（静态 Go 二进制 + `mount.nfs`） | `amd64` / `arm64` | 按需挂载预建 `<export>/<id>/data`；注销卷时保留原目录数据；支持与外部应用共享目录 | 复用已有 NFS / NAS 数据目录、多节点共享 POSIX 目录 |
 | **[腾讯云 COS (`cos` / `cos-rpc`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.zh.md)** | 腾讯云对象存储 COS | `binary`（Shell + `coscmd` + `cosfs`）与 `rpc`（Go gRPC + `cosfs`） | `amd64`（`cosfs` 限制；`arm64` 请使用 `s3` 驱动对接 COS） | 腾讯云 COS 原生插件，同时提供 `binary` 和 `rpc` 两套参考实现 | 腾讯云 COS 专用接入、开发自定义 RPC 插件时的参考模板 |
 
@@ -171,7 +171,9 @@ volumeS3:
 
 ### 3.3 部署与注册其他插件（JuiceFS / NFS / COS / 自定义插件）
 
-无论部署仓库内置的其他插件还是自行开发的插件，通用步骤均分为三步：
+> **使用 JuiceFS？** 一键安装包和 Helm Chart 已内置并预注册 JuiceFS 插件，只需配置你的元数据库地址与密码即可，无需走下面的手动安装步骤。具体配置见 [JuiceFS 插件说明](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.zh.md)（Kubernetes 部署见 [Helm Chart 说明](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#juicefs-volume-plugin)）。
+
+部署 NFS、COS 或自行开发的插件分为三步：
 
 #### 第 1 步：安装宿主机依赖与插件程序
 
@@ -188,6 +190,8 @@ volumeS3:
 
 #### 第 2 步：在 CubeMaster 与 Cubelet 中注册驱动
 
+默认配置已注册 `s3`、`cos` 和 `juicefs`；如需接入其他插件，在 CubeMaster 与 Cubelet 中追加对应条目：
+
 **CubeMaster（`conf.yaml`）**：
 
 ```yaml
@@ -198,7 +202,7 @@ volume_plugins:
 
   - name: juicefs
     type: binary
-    binary_path: /usr/local/lib/cube-volume-plugins/juicefs/cube-volume-juicefs
+    binary_path: /usr/local/services/cubetoolbox/CubeMaster/plugin/cube-volume-juicefs
 
   # RPC 类型插件示例
   - name: my-rpc-driver
@@ -221,7 +225,7 @@ volume_plugins:
 [[plugins."io.cubelet.internal.v1.storage".volume_plugins]]
   name        = "juicefs"
   type        = "binary"
-  binary_path = "/usr/local/lib/cube-volume-plugins/juicefs/cube-volume-juicefs"
+  binary_path = "/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-juicefs"
 
 [[plugins."io.cubelet.internal.v1.storage".volume_plugins]]
   name        = "my-rpc-driver"

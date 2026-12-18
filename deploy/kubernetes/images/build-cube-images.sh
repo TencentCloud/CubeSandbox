@@ -43,6 +43,9 @@ CUBE_BUILD_TIME="${CUBE_BUILD_TIME:-$(date -u +'%Y-%m-%dT%H:%M:%SZ')}"
 # Builder image for Cubelet/Dockerfile and CubeShim/Dockerfile
 # (CGO / cubecow / clang+bpf2go / Rust). Override for air-gapped builds.
 CUBE_BUILDER_IMAGE="${CUBE_BUILDER_IMAGE:-ghcr.io/tencentcloud/cubesandbox-builder:ubuntu2004}"
+# Base image for the JuiceFS volume controller (derived from the upstream
+# client image pinned in the chart's images.juicefs).
+JUICEFS_IMAGE="${JUICEFS_IMAGE:-${REGISTRY}/juicefs:ce-v1.4.2}"
 # Adjacent Dockerfile.dockerignore files require BuildKit.
 export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 
@@ -105,6 +108,7 @@ DOWNLOAD_CONNECT_TIMEOUT="${DOWNLOAD_CONNECT_TIMEOUT:-20}"
 
 ALL_IMAGES=(
   cube-master
+  cube-volume-juicefs-controller
   cube-templatecenter
   cube-api
   cube-ops
@@ -134,6 +138,7 @@ PACKAGE_IMAGES=()
 # Images that read source trees under REPO_ROOT (worktree or SOURCE_REF export).
 SOURCE_IMAGES=(
   cube-master
+  cube-volume-juicefs-controller
   cube-templatecenter
   cubemastercli
   cubelet
@@ -517,6 +522,9 @@ ensure_source_tree() {
   if should_build cube-master; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} deploy/scripts examples/volume/cos examples/volume/s3"
   fi
+  if should_build cube-volume-juicefs-controller; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} examples/volume/juicefs/controller"
+  fi
   if should_build cubelet; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet CubeNet ${CUBELOG_SRC} cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3"
   fi
@@ -524,7 +532,8 @@ ensure_source_tree() {
   # pinned ref, not the worktree: older releases predate some of these modules.
   local -a modules=()
   if should_build cube-master || should_build cubemastercli \
-     || should_build cube-templatecenter || should_build cubelet; then
+     || should_build cube-templatecenter || should_build cubelet \
+     || should_build cube-volume-juicefs-controller; then
     modules+=(proto sandboxrestart snapshotmode kernelcmdline telemetry)
   fi
   if should_build cube-master || should_build cubemastercli \
@@ -765,6 +774,19 @@ build_cube_api_image() {
     --build-arg "CUBE_COMMIT=${CUBE_COMMIT}" \
     --build-arg "CUBE_BUILD_TIME=${CUBE_BUILD_TIME}"
   record_built cube-api
+}
+
+# JuiceFS volume controller: context=., file=examples/volume/juicefs/controller/Dockerfile.
+# Derived from JUICEFS_IMAGE; the Go bridge is compiled in the builder stage.
+build_cube_volume_juicefs_controller_image() {
+  local dockerfile="${REPO_ROOT}/examples/volume/juicefs/controller/Dockerfile"
+  [[ -f "${dockerfile}" ]] || fail "missing ${dockerfile}"
+  [[ -f "${REPO_ROOT}/examples/volume/juicefs/controller/go.mod" ]] \
+    || fail "missing JuiceFS controller go.mod in ${REPO_ROOT}"
+  [[ -d "${REPO_ROOT}/pkgs/proto" ]] || fail "missing pkgs/proto module in ${REPO_ROOT}"
+  build_image cube-volume-juicefs-controller "${REPO_ROOT}" "${dockerfile}" \
+    --build-arg "JUICEFS_IMAGE=${JUICEFS_IMAGE}"
+  record_built cube-volume-juicefs-controller
 }
 
 # Same as .github/workflows/release-docker-images.yml for component "cube-master":
@@ -1322,6 +1344,11 @@ run_selected_builds() {
   if should_build cube-webui; then
     ensure_source_tree
     build_cube_webui_image
+  fi
+
+  if should_build cube-volume-juicefs-controller; then
+    ensure_source_tree
+    build_cube_volume_juicefs_controller_image
   fi
 
   if should_build cube-observability; then

@@ -648,6 +648,40 @@ chart-owned StorageClass). This helper only picks which SC name a PVC binds to.
 {{- end -}}
 {{- end -}}
 
+{{- define "cube.volumeJuicefsConfigMapName" -}}
+{{- printf "%s-volume-juicefs-config" (include "cube.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+Node mount cache; derived from hostPaths.dataCubelet so it always stays on a
+host-backed, persistent directory.
+*/}}
+{{- define "cube.volumeJuicefsCacheDir" -}}
+{{- printf "%s/jfs-volume-cache" (trimSuffix "/" .Values.hostPaths.dataCubelet) -}}
+{{- end -}}
+
+{{- define "cube.volumeJuicefsConf" -}}
+{{- $v := .Values.volumeJuicefs -}}
+{{ include "cube.confAssign" (dict "key" "META_URL" "value" $v.metaURL) }}
+{{ include "cube.confAssign" (dict "key" "CACHE_DIR" "value" (include "cube.volumeJuicefsCacheDir" .)) }}
+{{ include "cube.confAssign" (dict "key" "CACHE_SIZE" "value" $v.cacheSizeMB) }}
+{{- if $v.mountOpts }}
+{{ include "cube.confAssign" (dict "key" "MOUNT_OPTS" "value" $v.mountOpts) }}
+{{- end }}
+{{- end -}}
+
+{{- define "cube.volumeJuicefsControllerFullname" -}}
+{{- printf "%s-volume-juicefs-controller" (include "cube.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "cube.volumeJuicefsControllerPort" -}}
+9100
+{{- end -}}
+
+{{- define "cube.volumeJuicefsControllerEndpoint" -}}
+{{- printf "%s.%s.svc.%s:%s" (include "cube.volumeJuicefsControllerFullname" .) .Release.Namespace (include "cube.clusterDomain" .) (include "cube.volumeJuicefsControllerPort" .) -}}
+{{- end -}}
+
 {{/* Chart MinIO is explicit: minio.enabled. Only deploys MinIO. */}}
 {{- define "cube.minioBuiltinEnabled" -}}
 {{- $minio := default dict .Values.minio -}}
@@ -931,10 +965,14 @@ enabled and the operator left volumeS3.endpoint empty, fill from chart MinIO
 {{- end -}}
 {{- end -}}
 
-{{/* KEY='value' with ' escaped as '"'"' so bash source of volume-s3.conf is safe. */}}
-{{- define "cube.volumeS3ConfAssign" -}}
+{{/* KEY='value' with ' escaped as '"'"' so bash source of the plugin .conf is safe. */}}
+{{- define "cube.confAssign" -}}
 {{- $sq := "'\"'\"'" -}}
 {{ .key }}='{{ .value | toString | replace "'" $sq }}'
+{{- end -}}
+
+{{- define "cube.volumeS3ConfAssign" -}}
+{{- include "cube.confAssign" . -}}
 {{- end -}}
 
 {{- define "cube.volumeS3ConfBody" -}}

@@ -30,16 +30,16 @@ components="$(bash "${SELECTOR}" --all)"
 [[ -n "${components}" ]] || fail "selector --all produced no components"
 
 component_count="$(printf '%s\n' "${components}" | wc -l)"
-[[ "${component_count}" -eq 27 ]] || fail "--all has ${component_count} components, want 27"
-echo "ok --all has 27 components"
+[[ "${component_count}" -eq 28 ]] || fail "--all has ${component_count} components, want 28"
+echo "ok --all has 28 components"
 
 if ! matrix="$(printf '%s\n' "${components}" | jq -R -s -c -f "${JQ_FILTER}")"; then
 	fail "matrix filter failed"
 fi
 [[ -n "${matrix}" ]] || fail "matrix is empty"
 
-assert_jq "66 matrix entries" 'length == 66'
-assert_jq "34 builder entries" '[.[] | select(.requires_builder == true)] | length == 34'
+assert_jq "68 matrix entries" 'length == 68'
+assert_jq "36 builder entries" '[.[] | select(.requires_builder == true)] | length == 36'
 assert_jq "32 host entries" '[.[] | select(.requires_builder == false)] | length == 32'
 assert_jq "entry keys" 'all(.[]; (keys | sort) == ["arch", "component", "display_name", "make_target", "requires_builder", "run_mode", "runner"])'
 assert_jq "non-empty fields" 'all(.[]; ((.component | type) == "string") and ((.component | length) > 0) and ((.display_name | type) == "string") and ((.display_name | length) > 0) and ((.make_target | type) == "string") and ((.make_target | length) > 0) and ((.runner | type) == "string") and ((.runner | length) > 0) and ((.requires_builder | type) == "boolean"))'

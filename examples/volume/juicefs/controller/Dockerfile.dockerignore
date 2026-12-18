@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Tencent. All rights reserved.
+#
+# Build-context filter for examples/volume/juicefs/controller/Dockerfile
+# (context = repository root). Only the controller module and the shared proto
+# module are needed.
+**
+!pkgs
+!pkgs/proto
+!pkgs/proto/**
+!examples
+!examples/volume
+!examples/volume/juicefs
+!examples/volume/juicefs/controller
+!examples/volume/juicefs/controller/**

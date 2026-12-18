@@ -66,18 +66,46 @@ juicefs format 'postgres://juicefs@10.0.0.5:5432/juicefs?sslmode=disable' cube-v
 `cube-volumes` 是桶内的对象前缀。元数据库请使用托管或多副本部署并做好备份：它不可用，所有卷都不可用。
 引擎选择见 [JuiceFS 文档](https://juicefs.com/docs/zh/community/databases_for_metadata)。
 
-## 2. 安装依赖和插件
+## 2. 配置与安装
 
-在**每个 CubeMaster 和 Cubelet 节点**上：
+一键安装包与 Helm Chart 已内置并预注册 `juicefs` 驱动，只需填写元数据库配置即可使用。
+
+### Kubernetes（Helm）
+
+创建保存元数据库密码的 Secret（key 为 `meta-password`），然后开启 `volumeJuicefs`：
 
 ```bash
-sudo ./install-deps.sh --all          # juicefs（固定版本 + 校验和）、fuse、jq
-# JUICEFS_VERSION=1.4.2 sudo -E ./install-deps.sh --all   # 需要换版本时显式指定
+kubectl -n cube-system create secret generic cube-volume-juicefs-meta \
+  --from-literal=meta-password='<元数据库密码>'
 
-# 这里装在宿主机上，对应 one-click / systemd 部署。容器化部署（docker、Helm）里，
-# CubeMaster 和 Cubelet 在各自容器内执行插件，所以 juicefs 和本脚本要装进镜像；
-# 而且与 COS、S3 插件不同，CubeMaster 容器还需要 /dev/fuse 和挂载权限，
-# 因为 create/destroy 走的是真实挂载，不是对象存储 API 调用。
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system ... \
+  --set volumeJuicefs.enabled=true \
+  --set volumeJuicefs.metaURL='redis://metadata:6379/0' \
+  --set volumeJuicefs.metaPasswordSecretName=cube-volume-juicefs-meta
+```
+
+不要把密码写在 `metaURL` 中。缓存大小、挂载参数等配置见 [Helm Chart 说明](../../../deploy/kubernetes/chart/README.md#juicefs-volume-plugin)。
+
+### 一键安装包（one-click）
+
+在每台计算节点复制配置样例并填写 `META_URL` 与 `META_PASSWORD`（控制节点还需在 `CubeMaster/plugin/` 下放置同一份配置）：
+
+```bash
+sudo install -m 600 /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+```
+
+- 控制节点和计算节点均需具备宿主机 `/dev/fuse`。
+- 升级时会保留 `volume-juicefs.conf`。若此前按文档手工安装在 `/usr/local/lib/cube-volume-plugins/juicefs/`，将原 `volume-juicefs.conf` 复制到上述路径（控制节点同步到 `CubeMaster/plugin/`）即可。
+
+### 手工安装
+
+未使用一键包或 Helm 时，在**每个 CubeMaster 和 Cubelet 节点**上执行（需宿主机 `/dev/fuse`）：
+
+```bash
+sudo ./install-deps.sh --all          # juicefs、fuse、jq
+# JUICEFS_VERSION=... sudo -E ./install-deps.sh --all   # 可选：指定版本
 
 DIR=/usr/local/lib/cube-volume-plugins/juicefs
 sudo install -d -m 0755 "$DIR"
@@ -86,8 +114,9 @@ sudo install -m 0600 volume-juicefs.conf.example "$DIR/volume-juicefs.conf"
 sudo vi "$DIR/volume-juicefs.conf"    # META_URL、META_PASSWORD、缓存
 ```
 
-特意放在 `/usr/local/services/cubetoolbox` 之外：升级可能替换该目录并丢失第三方插件
-（[#1569](https://github.com/TencentCloud/CubeSandbox/issues/1569)）。任意绝对路径均可。
+手工目录放在 `/usr/local/services/cubetoolbox` 之外，可避免升级时被覆盖（[#1569](https://github.com/TencentCloud/CubeSandbox/issues/1569)）。任意绝对路径均可。
+
+### 配置文件字段（`volume-juicefs.conf`）
 
 | 字段 | 说明 | 必填 |
 |---|---|---|
@@ -97,7 +126,9 @@ sudo vi "$DIR/volume-juicefs.conf"    # META_URL、META_PASSWORD、缓存
 | `CACHE_SIZE` | 缓存大小（MiB），默认 `102400` | 否 |
 | `MOUNT_OPTS` | 每次挂载附加的 `juicefs mount` 参数 | 否 |
 
-## 3. 注册驱动
+## 3. 注册驱动（仅手工安装需要）
+
+一键包与 Helm 已自动注册 `juicefs`，非手工安装可跳过本节。
 
 **CubeMaster** —— `CubeMaster/conf.yaml`：
 
@@ -122,6 +153,7 @@ volume_plugins:
 ## 4. 验证
 
 ```bash
+# one-click：P=/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-juicefs
 P=/usr/local/lib/cube-volume-plugins/juicefs/cube-volume-juicefs
 sudo $P --op create  --volume-id smoke --name smoke     # {"token":"","private_data":"volumes/smoke/","error":""}
 sudo $P --op attach  --sandbox-id t --namespace default --volume-id smoke --ref-count 0 \

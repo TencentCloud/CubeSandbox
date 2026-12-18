@@ -81,7 +81,7 @@ jobs:
         # make target + expected binaries. Architecture coverage catches
         # arch-specific regressions (e.g. cfg(target_arch) code in the shim /
         # hypervisor) that an amd64-only build would miss.
-        component: [CubeAPI, CubeOps, CubeMaster, CubeTemplateCenter, Cubelet, agent, CubeShim, volume-s3, volume-nfs, OpsAgent]
+        component: [CubeAPI, CubeOps, CubeMaster, CubeTemplateCenter, Cubelet, agent, CubeShim, volume-s3, volume-nfs, volume-juicefs, OpsAgent]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -130,6 +130,11 @@ jobs:
             make_target: cube-volume-nfs
             expected_bins: |
               _output/bin/cube-volume-nfs
+          # JuiceFS volume controller (RPC plugin): standalone Go module.
+          - component: volume-juicefs
+            make_target: cube-volume-juicefs-controller
+            expected_bins: |
+              _output/bin/cube-volume-juicefs-controller
           # ops-agent: standalone Go module (own go.mod, replace => ../pkgs/CubeLog).
           - component: OpsAgent
             make_target: ops-agent

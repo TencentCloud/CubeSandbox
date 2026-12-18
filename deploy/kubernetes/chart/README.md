@@ -355,6 +355,38 @@ volumeS3:
 When `minio.rootPassword` is set, it must be at least 8 characters (MinIO
 requirement).
 
+## JuiceFS volume plugin
+
+Disabled by default. Before enabling it, format a JuiceFS file system (see
+[`examples/volume/juicefs/README.md`](../../../examples/volume/juicefs/README.md))
+and create a Secret holding the metadata engine password under key
+`meta-password`:
+
+```bash
+kubectl -n cube-system create secret generic cube-volume-juicefs-meta \
+  --from-literal=meta-password='<metadata-engine-password>'
+```
+
+Then enable it in Helm values (do not embed the password in `metaURL`):
+
+```yaml
+volumeJuicefs:
+  enabled: true
+  metaURL: "redis://metadata.example.com:6379/0"
+  metaPasswordSecretName: cube-volume-juicefs-meta
+  cacheSizeMB: 102400    # optional: local node read cache in MiB
+  mountOpts: ""          # optional: extra `juicefs mount` flags, e.g. "--writeback"
+  controller:
+    replicas: 2
+    networkPolicy:
+      enabled: true      # restrict controller ingress to CubeMaster and CubeOps Pods
+```
+
+Notes:
+- Updating `volumeJuicefs` values rolls the JuiceFS controller and compute-node Pods automatically. If you rotate the password Secret, restart those Pods manually for the new password to take effect.
+- The controller runs unprivileged without FUSE; `cube-master` requires no extra privileges.
+- `controller.networkPolicy` takes effect only on clusters whose CNI enforces `NetworkPolicy`.
+
 ## Private-CA registry trust (trustedCACerts)
 
 If the image registries the TemplateCenter pod pulls from sit behind a

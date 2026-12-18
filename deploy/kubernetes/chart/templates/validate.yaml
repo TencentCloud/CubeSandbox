@@ -558,6 +558,14 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if and (eq (include "cube.minioBuiltinEnabled" .) "true") .Values.minio.rootPassword (lt (len (printf "%s" .Values.minio.rootPassword)) 8) }}
 {{- fail "minio.rootPassword must be at least 8 characters when set (leave empty to generate one)" }}
 {{- end }}
+{{- if .Values.volumeJuicefs.enabled }}
+{{- if not .Values.volumeJuicefs.metaURL }}
+{{- fail "volumeJuicefs.enabled=true requires volumeJuicefs.metaURL" }}
+{{- end }}
+{{- if not .Values.volumeJuicefs.metaPasswordSecretName }}
+{{- fail "volumeJuicefs.enabled=true requires volumeJuicefs.metaPasswordSecretName (a Secret with key meta-password)" }}
+{{- end }}
+{{- end }}
 {{- if eq (include "cube.juicefsEnabled" .) "true" }}
 {{- $jfs := .Values.cubeJuiceFS }}
 {{- $meta := default dict $jfs.metadata }}
