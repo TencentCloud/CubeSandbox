@@ -668,22 +668,28 @@ CubeMaster after a short timeout. To always download through CubeMaster, set
 ### JuiceFS volume plugin
 
 The JuiceFS plugin (`driver: juicefs`) and its `juicefs` client are bundled and
-pre-registered, but stay inactive until you provide your metadata engine config
-(see [`examples/volume/juicefs/README.md`](../../examples/volume/juicefs/README.md)
-for formatting a file system and config fields):
+pre-registered. Before first use, configure your metadata engine in
+`volume-juicefs.conf` (see [`examples/volume/juicefs/README.md`](../../examples/volume/juicefs/README.md)
+for formatting a file system and config fields). Set `META_URL` and
+`META_PASSWORD` in that file; no `.env` change is needed.
+
+On an all-in-one deployment, configure both locations below. On a split
+deployment, configure the matching location on each node:
 
 ```bash
+# Compute node
 sudo install -m 600 /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf.example \
   /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
 sudo vi /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
-# On the control node, place the same file under CubeMaster/plugin/
+
+# Control node
+sudo install -m 600 /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
 ```
 
-- Your `volume-juicefs.conf` is preserved across upgrades.
 - Both control and compute hosts require `/dev/fuse`.
-- Migrating from a manual install: copy your existing `volume-juicefs.conf` to
-  `/usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf` (and
-  `CubeMaster/plugin/volume-juicefs.conf` on the control node).
+- Upgrade preserves `volume-juicefs.conf`. If you installed the plugin manually before, copy its existing `volume-juicefs.conf` to the matching path above (both on an all-in-one host).
 
 `cube proxy` and its DNS resolution are mandatory capabilities in one-click. The following two values in `.env` must remain `1`:
 

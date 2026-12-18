@@ -95,16 +95,22 @@ Do not embed the password in `metaURL`. For cache size, mount options, and other
 
 ### One-click
 
-Copy the example config and fill in `META_URL` and `META_PASSWORD` on each compute node (and under `CubeMaster/plugin/` on the control node):
+Set `META_URL` and `META_PASSWORD` in `volume-juicefs.conf`; no `.env` change is needed. On an all-in-one deployment, configure both locations below. On a split deployment, configure the matching location on each node:
 
 ```bash
+# Compute node
 sudo install -m 600 /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf.example \
   /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
 sudo vi /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+
+# Control node
+sudo install -m 600 /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
 ```
 
 - Both control and compute hosts require `/dev/fuse`.
-- `volume-juicefs.conf` is preserved across upgrades. If you previously installed the plugin manually under `/usr/local/lib/cube-volume-plugins/juicefs/`, copy your `volume-juicefs.conf` to the path above (and `CubeMaster/plugin/` on the control node).
+- Upgrades preserve `volume-juicefs.conf`. If you installed the plugin manually before, copy its existing `volume-juicefs.conf` to the matching path above (both on an all-in-one host).
 
 ### Manual install
 

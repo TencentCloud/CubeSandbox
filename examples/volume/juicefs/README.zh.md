@@ -89,16 +89,22 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system ... \
 
 ### 一键安装包（one-click）
 
-在每台计算节点复制配置样例并填写 `META_URL` 与 `META_PASSWORD`（控制节点还需在 `CubeMaster/plugin/` 下放置同一份配置）：
+把 `META_URL` 和 `META_PASSWORD` 写在 `volume-juicefs.conf` 中，无需修改 `.env`。单机 all-in-one 部署需要配置下面两处；控制面与计算面分开部署时，在对应节点配置各自路径：
 
 ```bash
+# 计算节点
 sudo install -m 600 /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf.example \
   /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
 sudo vi /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+
+# 控制节点
+sudo install -m 600 /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
 ```
 
 - 控制节点和计算节点均需具备宿主机 `/dev/fuse`。
-- 升级时会保留 `volume-juicefs.conf`。若此前按文档手工安装在 `/usr/local/lib/cube-volume-plugins/juicefs/`，将原 `volume-juicefs.conf` 复制到上述路径（控制节点同步到 `CubeMaster/plugin/`）即可。
+- 升级时会保留 `volume-juicefs.conf`。若此前按文档手工安装过，将原 `volume-juicefs.conf` 复制到上面对应路径即可（单机部署两处都需要）。
 
 ### 手工安装
 

@@ -564,18 +564,24 @@ CUBE_S3_S3FS_EXTRA_OPTS=-ouse_path_request_style
 
 ### JuiceFS Volume 插件
 
-一键包已内置并注册 JuiceFS 插件（驱动名 `juicefs`）与客户端，填写元数据库配置后即可使用（文件系统初始化与配置项说明见 [`examples/volume/juicefs/README.zh.md`](../../examples/volume/juicefs/README.zh.md)）：
+一键包已内置并注册 JuiceFS 插件（驱动名 `juicefs`）与客户端。首次使用前，请在 `volume-juicefs.conf` 中配置元数据库（文件系统初始化与配置项说明见 [`examples/volume/juicefs/README.zh.md`](../../examples/volume/juicefs/README.zh.md)）；把 `META_URL` 和 `META_PASSWORD` 写在该文件中，无需修改 `.env`。
+
+单机 all-in-one 部署需要配置下面两处；控制面与计算面分开部署时，在对应节点配置各自路径：
 
 ```bash
+# 计算节点
 sudo install -m 600 /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf.example \
   /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
 sudo vi /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
-# 控制节点还需在 CubeMaster/plugin/ 下放置同一份配置
+
+# 控制节点
+sudo install -m 600 /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
 ```
 
-- 升级时会保留已修改的 `volume-juicefs.conf`。
 - 控制节点和计算节点均需具备宿主机 `/dev/fuse`。
-- 若此前按文档手工安装过，可将原 `volume-juicefs.conf` 复制到上述路径。
+- 升级时会保留 `volume-juicefs.conf`。若此前按文档手工安装过，将原 `volume-juicefs.conf` 复制到上面对应路径即可（单机部署两处都需要）。
 
 `cube proxy` 和它的 DNS 解析在 one-click 里是必选能力，`.env` 中这两个值必须保持为 `1`：
 

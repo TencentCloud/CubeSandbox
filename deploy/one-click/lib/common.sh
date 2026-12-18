@@ -3177,6 +3177,7 @@ prepare_volume_plugin_install() {
 
   local conf
   for conf in "CubeMaster/plugin/volume-juicefs.conf" "Cubelet/plugin/volume-juicefs.conf"; do
+    [[ "${deploy_role}" == "compute" && "${conf}" == CubeMaster/* ]] && continue
     [[ -d "${install_prefix}/$(dirname "${conf}")" ]] || continue
     [[ -f "${install_prefix}/${conf}" ]] && continue
     log "juicefs volume plugin is bundled but not configured: edit ${install_prefix}/${conf} to enable it"
