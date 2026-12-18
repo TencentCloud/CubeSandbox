@@ -201,11 +201,18 @@ test_cubeproxy_nginx_template_generation() {
     -e 's|^\(\s*listen \)127\.0\.0\.1:8082;|\1__CUBE_PROXY_ADMIN_LISTEN__:__CUBE_PROXY_ADMIN_PORT__;|' \
     -e 's|/usr/local/openresty/nginx/certs/cube\.app+3\.pem|/usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_CERT__|' \
     -e 's|/usr/local/openresty/nginx/certs/cube\.app+3-key\.pem|/usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_KEY__|' \
+    -e 's|^include /usr/local/openresty/nginx/conf/includes/log_main\.inc;|error_log /data/log/cube-proxy/error.log notice;|' \
+    -e 's|^\(\s*\)include /usr/local/openresty/nginx/conf/includes/log_http\.inc;|\1access_log /data/log/cube-proxy/access.log access;|' \
     "${src}" >"${tmp}"
 
   for token in __CUBE_PROXY_HTTP_PORT__ __CUBE_PROXY_HTTPS_PORT__ __CUBE_PROXY_GRPC_PORT__ __CUBE_PROXY_ADMIN_LISTEN__ __CUBE_PROXY_ADMIN_PORT__ __CUBE_PROXY_SSL_CERT__ __CUBE_PROXY_SSL_KEY__; do
     grep -q -F "${token}" "${tmp}" || fail "cube-proxy nginx template generation is missing ${token}; CubeProxy/nginx.conf may have changed"
   done
+  grep -q -F 'error_log /data/log/cube-proxy/error.log notice;' "${tmp}" || fail "cube-proxy nginx template generation did not inline error_log"
+  grep -q -F 'access_log /data/log/cube-proxy/access.log access;' "${tmp}" || fail "cube-proxy nginx template generation did not inline access_log"
+  if grep -q -E 'log_(main|http)\.inc' "${tmp}"; then
+    fail "cube-proxy nginx template generation still references log_main.inc/log_http.inc"
+  fi
   rm -f "${tmp}"
 }
 

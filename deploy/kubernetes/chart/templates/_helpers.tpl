@@ -685,6 +685,29 @@ true
 {{- end -}}
 
 {{/*
+Control-plane console log switch. Defaults to true when controlPlane.logs (or
+its console mapping) is omitted or null. Type-strict: controlPlane.logs and
+controlPlane.logs.console must be maps and controlPlane.logs.console.enabled
+must be a real boolean; `default dict` must not swallow false or coerce
+strings, so invalid shapes fail rendering instead of inverting the value.
+*/}}
+{{- define "cube.consoleLogsEnabled" -}}
+{{- $cp := .Values.controlPlane -}}
+{{- if kindIs "invalid" $cp -}}{{- $cp = dict -}}{{- end -}}
+{{- if not (kindIs "map" $cp) -}}{{- fail "controlPlane must be a map" -}}{{- end -}}
+{{- $logs := $cp.logs -}}
+{{- if kindIs "invalid" $logs -}}{{- $logs = dict -}}{{- end -}}
+{{- if not (kindIs "map" $logs) -}}{{- fail "controlPlane.logs must be a map" -}}{{- end -}}
+{{- $console := $logs.console -}}
+{{- if kindIs "invalid" $console -}}{{- $console = dict -}}{{- end -}}
+{{- if not (kindIs "map" $console) -}}{{- fail "controlPlane.logs.console must be a map with an enabled boolean" -}}{{- end -}}
+{{- $enabled := true -}}
+{{- if hasKey $console "enabled" -}}{{- $enabled = $console.enabled -}}{{- end -}}
+{{- if not (kindIs "bool" $enabled) -}}{{- fail "controlPlane.logs.console.enabled must be a boolean" -}}{{- end -}}
+{{- ternary "true" "false" $enabled -}}
+{{- end -}}
+
+{{/*
 cubeOps.s3.endpoint > volumeS3.endpoint > chart MinIO.
 */}}
 {{- define "cube.opsS3Endpoint" -}}

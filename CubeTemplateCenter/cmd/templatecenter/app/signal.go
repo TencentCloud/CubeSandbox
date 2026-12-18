@@ -9,7 +9,7 @@ import (
 	"os"
 	"syscall"
 
-	CubeLog "github.com/tencentcloud/CubeSandbox/cubelog"
+	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
 var handledSignals = []os.Signal{
