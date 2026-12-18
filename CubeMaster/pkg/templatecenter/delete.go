@@ -774,6 +774,12 @@ func isTemplateInUseFailClosed(ctx context.Context, templateID, instanceType str
 // sandbox on targets. An empty targets slice means no nodes are affected and
 // returns (false, nil).
 func isTemplateInUseOnNodes(ctx context.Context, templateID, instanceType string, targets []*node.Node) (bool, error) {
+	return templatePackagesInUseOnNodes(ctx, templateID, instanceType, targets, nil)
+}
+
+// A nil selection checks the entire template. Otherwise check the selected
+// packages and consumers whose physical package ID is unknown.
+func templatePackagesInUseOnNodes(ctx context.Context, templateID, instanceType string, targets []*node.Node, selected map[string]bool) (bool, error) {
 	if templateID == "" || len(targets) == 0 {
 		return false, nil
 	}
@@ -798,6 +804,11 @@ func isTemplateInUseOnNodes(ctx context.Context, templateID, instanceType string
 		return false, nil
 	}
 	matchHost := func(item *sandboxtypes.SandboxBriefData) bool {
+		// Older Masters did not stamp the physical ID. A missing label
+		// cannot prove that the sandbox uses a different package.
+		if id := item.Labels[constants.CubeAnnotationJFSTemplateVariantID]; selected != nil && id != "" && !selected[id] {
+			return false
+		}
 		_, idOK := checkNodeIDs[strings.TrimSpace(item.HostID)]
 		_, ipOK := checkNodeIPs[strings.TrimSpace(item.HostIP)]
 		return idOK || ipOK

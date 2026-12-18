@@ -30,6 +30,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
@@ -89,7 +90,7 @@ var (
 	// repository translates gorm.ErrRecordNotFound into this.
 	ErrTemplateImageJobNotFound  = errors.New("template image job not found")
 	ErrTemplateIDRequired        = errors.New("template id is required")
-	ErrTemplateHasNoReadyReplica = errors.New("template has no ready replica")
+	ErrTemplateHasNoReadyReplica = sandbox.ErrTemplateHasNoReadyReplica
 	ErrNoTemplateNodes           = errors.New("no healthy nodes available for template creation")
 	ErrDuplicateTemplate         = errors.New("template already exists")
 	ErrTemplateAttemptInProgress = errors.New("template attempt is already in progress")
@@ -126,25 +127,27 @@ var (
 // single source of truth, queried by templateID/snapshotID at restore/cleanup
 // time.
 type ReplicaStatus struct {
-	NodeID            string `json:"node_id"`
-	NodeIP            string `json:"node_ip"`
-	TemplateVariantID string `json:"template_variant_id,omitempty"`
-	InstanceType      string `json:"instance_type,omitempty"`
-	Spec              string `json:"spec,omitempty"`
-	Status            string `json:"status"`
-	Phase             string `json:"phase,omitempty"`
-	ArtifactID        string `json:"artifact_id,omitempty"`
-	LastJobID         string `json:"last_job_id,omitempty"`
-	LastErrorPhase    string `json:"last_error_phase,omitempty"`
-	CleanupRequired   bool   `json:"cleanup_required,omitempty"`
-	ErrorMessage      string `json:"error_message,omitempty"`
-	GuestImageVersion string `json:"guest_image_version,omitempty"`
-	AgentVersion      string `json:"agent_version,omitempty"`
-	KernelVersion     string `json:"kernel_version,omitempty"`
-	ShimVersion       string `json:"shim_version,omitempty"`
-	CompatStatus      string `json:"compat_status,omitempty"`
-	CompatPolicy      string `json:"compat_policy,omitempty"`
-	CompatCheckedUnix int64  `json:"compat_checked_unix,omitempty"`
+	NodeID              string `json:"node_id"`
+	NodeIP              string `json:"node_ip"`
+	OriginHostFactsJSON string `json:"-"`
+	OriginMachineType   string `json:"-"`
+	TemplateVariantID   string `json:"template_variant_id,omitempty"`
+	InstanceType        string `json:"instance_type,omitempty"`
+	Spec                string `json:"spec,omitempty"`
+	Status              string `json:"status"`
+	Phase               string `json:"phase,omitempty"`
+	ArtifactID          string `json:"artifact_id,omitempty"`
+	LastJobID           string `json:"last_job_id,omitempty"`
+	LastErrorPhase      string `json:"last_error_phase,omitempty"`
+	CleanupRequired     bool   `json:"cleanup_required,omitempty"`
+	ErrorMessage        string `json:"error_message,omitempty"`
+	GuestImageVersion   string `json:"guest_image_version,omitempty"`
+	AgentVersion        string `json:"agent_version,omitempty"`
+	KernelVersion       string `json:"kernel_version,omitempty"`
+	ShimVersion         string `json:"shim_version,omitempty"`
+	CompatStatus        string `json:"compat_status,omitempty"`
+	CompatPolicy        string `json:"compat_policy,omitempty"`
+	CompatCheckedUnix   int64  `json:"compat_checked_unix,omitempty"`
 }
 
 type TemplateInfo struct {
@@ -198,6 +201,7 @@ func templateInfoFromDefinition(def models.TemplateDefinition) TemplateInfo {
 }
 
 type replicaRunOptions struct {
+	variantID  string
 	ArtifactID string
 	JobID      string
 }
@@ -477,27 +481,6 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 		scheduleInitialCompatScan(ctx)
 	})
 	return initErr
-}
-
-func resolveReadyJFSTemplateVariant(ctx context.Context, templateID, variantID string) (string, error) {
-	var replica models.TemplateReplica
-	q := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
-		Select("template_variant_id").
-		Where("template_id = ? AND status = ? AND cleanup_required = ?",
-			strings.TrimSpace(templateID), ReplicaStatusReady, false)
-	if vid := strings.TrimSpace(variantID); vid != "" {
-		q = q.Where("template_variant_id = ?", vid)
-	} else {
-		q = q.Where("template_variant_id <> ''")
-	}
-	err := q.First(&replica).Error
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", ErrTemplateHasNoReadyReplica
-		}
-		return "", err
-	}
-	return strings.TrimSpace(replica.TemplateVariantID), nil
 }
 
 func resolveReadyTemplateReplicaComponents(
@@ -883,6 +866,17 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 	)
 	backend := storageBackendFromCreate(req)
 	targets = templateBuildTargets(backend, variantBuild, targets)
+	var planned map[*node.Node]string
+	if constants.IsSharedRemoteBackend(backend) && variantBuild {
+		var existing []models.TemplateReplica
+		if isReady() {
+			if err := store.db.WithContext(ctx).Model(&models.TemplateReplica{}).Select("template_variant_id").Where("template_id = ?", templateID).Find(&existing).Error; err != nil {
+				endReplicate(err)
+				return nil, err
+			}
+		}
+		planned = planPhysicalVariants(templateID, targets, existing)
+	}
 	replicas := make([]ReplicaStatus, 0, len(targets))
 	envdVersions := make([]nodeEnvdVersion, 0, len(targets))
 	var lock sync.Mutex
@@ -913,7 +907,9 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 			endSlot(nil)
 			defer func() { <-sem }()
 
-			replica, envdVersion := createReplicaOnNode(ctx, target, templateID, req, opts)
+			nodeOpts := opts
+			nodeOpts.variantID = planned[target]
+			replica, envdVersion := createReplicaOnNode(ctx, target, templateID, req, nodeOpts)
 			lock.Lock()
 			replicas = append(replicas, replica)
 			envdVersions = append(envdVersions, nodeEnvdVersion{
@@ -1108,9 +1104,14 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 			rpcSpan.End(errors.New(replica.ErrorMessage))
 			return replica, ""
 		}
+		if opts.variantID != "" {
+			variantID = opts.variantID
+		}
 		nodeReq.Annotations[constants.CubeAnnotationJFSTemplateVariantID] = variantID
 		nodeReq.Annotations[constants.CubeAnnotationJFSTemplateVariantPolicy] = hostcompat.VariantPolicyV1
 		replica.TemplateVariantID = variantID
+		replica.OriginHostFactsJSON = nodemeta.RestoreMatchFactsJSON(target.HostFacts)
+		replica.OriginMachineType = machineType(target)
 	}
 	ensureRuntimeTemplateRequest(nodeReq)
 	cubeletReq, err := sandbox.ConstructCubeletReq(rpcCtx, nodeReq)
@@ -2418,67 +2419,73 @@ func bindGuestVersionToReplica(replica *ReplicaStatus, guestImageVersion, agentV
 
 func replicaModelToStatus(replica models.TemplateReplica) ReplicaStatus {
 	return ReplicaStatus{
-		NodeID:            replica.NodeID,
-		NodeIP:            replica.NodeIP,
-		TemplateVariantID: replica.TemplateVariantID,
-		InstanceType:      replica.InstanceType,
-		Spec:              replica.Spec,
-		Status:            replica.Status,
-		Phase:             replica.Phase,
-		ArtifactID:        replica.ArtifactID,
-		LastJobID:         replica.LastJobID,
-		LastErrorPhase:    replica.LastErrorPhase,
-		CleanupRequired:   replica.CleanupRequired,
-		ErrorMessage:      replica.ErrorMessage,
-		GuestImageVersion: replica.GuestImageVersion,
-		AgentVersion:      replica.AgentVersion,
-		KernelVersion:     replica.KernelVersion,
-		ShimVersion:       replica.ShimVersion,
-		CompatStatus:      normalizeCompatStatus(replica.CompatStatus),
-		CompatPolicy:      normalizeCompatPolicy(replica.CompatPolicy),
-		CompatCheckedUnix: replica.CompatCheckedUnix,
+		NodeID:              replica.NodeID,
+		NodeIP:              replica.NodeIP,
+		OriginHostFactsJSON: replica.OriginHostFactsJSON,
+		OriginMachineType:   replica.OriginMachineType,
+		TemplateVariantID:   replica.TemplateVariantID,
+		InstanceType:        replica.InstanceType,
+		Spec:                replica.Spec,
+		Status:              replica.Status,
+		Phase:               replica.Phase,
+		ArtifactID:          replica.ArtifactID,
+		LastJobID:           replica.LastJobID,
+		LastErrorPhase:      replica.LastErrorPhase,
+		CleanupRequired:     replica.CleanupRequired,
+		ErrorMessage:        replica.ErrorMessage,
+		GuestImageVersion:   replica.GuestImageVersion,
+		AgentVersion:        replica.AgentVersion,
+		KernelVersion:       replica.KernelVersion,
+		ShimVersion:         replica.ShimVersion,
+		CompatStatus:        normalizeCompatStatus(replica.CompatStatus),
+		CompatPolicy:        normalizeCompatPolicy(replica.CompatPolicy),
+		CompatCheckedUnix:   replica.CompatCheckedUnix,
 	}
 }
 
 func replicaStatusToModel(templateID, instanceType string, replica ReplicaStatus) *models.TemplateReplica {
 	return &models.TemplateReplica{
-		TemplateID:        templateID,
-		NodeID:            replica.NodeID,
-		NodeIP:            replica.NodeIP,
-		TemplateVariantID: replica.TemplateVariantID,
-		InstanceType:      instanceType,
-		Spec:              replica.Spec,
-		Status:            replica.Status,
-		Phase:             replica.Phase,
-		ArtifactID:        replica.ArtifactID,
-		LastJobID:         replica.LastJobID,
-		LastErrorPhase:    replica.LastErrorPhase,
-		CleanupRequired:   replica.CleanupRequired,
-		ErrorMessage:      replica.ErrorMessage,
-		GuestImageVersion: replica.GuestImageVersion,
-		AgentVersion:      replica.AgentVersion,
-		KernelVersion:     replica.KernelVersion,
-		ShimVersion:       replica.ShimVersion,
-		CompatStatus:      normalizeCompatStatus(replica.CompatStatus),
-		CompatPolicy:      normalizeCompatPolicy(replica.CompatPolicy),
-		CompatCheckedUnix: replica.CompatCheckedUnix,
+		TemplateID:          templateID,
+		NodeID:              replica.NodeID,
+		NodeIP:              replica.NodeIP,
+		OriginHostFactsJSON: replica.OriginHostFactsJSON,
+		OriginMachineType:   replica.OriginMachineType,
+		TemplateVariantID:   replica.TemplateVariantID,
+		InstanceType:        instanceType,
+		Spec:                replica.Spec,
+		Status:              replica.Status,
+		Phase:               replica.Phase,
+		ArtifactID:          replica.ArtifactID,
+		LastJobID:           replica.LastJobID,
+		LastErrorPhase:      replica.LastErrorPhase,
+		CleanupRequired:     replica.CleanupRequired,
+		ErrorMessage:        replica.ErrorMessage,
+		GuestImageVersion:   replica.GuestImageVersion,
+		AgentVersion:        replica.AgentVersion,
+		KernelVersion:       replica.KernelVersion,
+		ShimVersion:         replica.ShimVersion,
+		CompatStatus:        normalizeCompatStatus(replica.CompatStatus),
+		CompatPolicy:        normalizeCompatPolicy(replica.CompatPolicy),
+		CompatCheckedUnix:   replica.CompatCheckedUnix,
 	}
 }
 
 func replicaStatusUpdateFields(instanceType string, replica ReplicaStatus) map[string]any {
 	fields := map[string]any{
-		"node_ip":             replica.NodeIP,
-		"template_variant_id": replica.TemplateVariantID,
-		"instance_type":       instanceType,
-		"spec":                replica.Spec,
-		"status":              replica.Status,
-		"phase":               replica.Phase,
-		"artifact_id":         replica.ArtifactID,
-		"last_job_id":         replica.LastJobID,
-		"last_error_phase":    replica.LastErrorPhase,
-		"cleanup_required":    replica.CleanupRequired,
-		"error_message":       replica.ErrorMessage,
-		"updated_at":          time.Now(),
+		"node_ip":                replica.NodeIP,
+		"template_variant_id":    replica.TemplateVariantID,
+		"origin_host_facts_json": replica.OriginHostFactsJSON,
+		"origin_machine_type":    replica.OriginMachineType,
+		"instance_type":          instanceType,
+		"spec":                   replica.Spec,
+		"status":                 replica.Status,
+		"phase":                  replica.Phase,
+		"artifact_id":            replica.ArtifactID,
+		"last_job_id":            replica.LastJobID,
+		"last_error_phase":       replica.LastErrorPhase,
+		"cleanup_required":       replica.CleanupRequired,
+		"error_message":          replica.ErrorMessage,
+		"updated_at":             time.Now(),
 	}
 	if normalizeCompatStatus(replica.CompatStatus) != CompatStatusUnknown ||
 		normalizeComponentVersion(replica.GuestImageVersion) != "" ||

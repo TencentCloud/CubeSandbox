@@ -21,7 +21,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
@@ -177,20 +176,7 @@ func cleanupTemplateReplicasOnNodes(ctx context.Context, templateID string, repl
 	// locator across healthy nodes before rebuilding.
 	if constants.IsSharedRemoteBackend(backend) {
 		locators := jfsRedoCleanupLocators(templateID, replicas, targets)
-		if len(locators) == 0 {
-			return nil
-		}
-		if constants.IsCubestorBackend(backend) {
-			instanceType := cubeboxv1.InstanceType_cubebox.String()
-			for _, replica := range replicas {
-				if it := strings.TrimSpace(replica.InstanceType); it != "" {
-					instanceType = it
-					break
-				}
-			}
-			locators = appendCubestorHealthyCleanupLocators(locators, instanceType)
-		}
-		return cleanupTemplateReplicasWithLocators(ctx, templateID, locators, backend)
+		return cleanupSharedRedoLocators(ctx, templateID, replicas, locators, backend)
 	}
 	allowed := make(map[string]struct{}, len(targets)*2)
 	for _, target := range targets {
@@ -220,39 +206,50 @@ func cleanupTemplateReplicasOnNodes(ctx context.Context, templateID string, repl
 	return cleanupTemplateReplicasWithLocators(ctx, templateID, locators, backend)
 }
 
-func jfsRedoCleanupLocators(templateID string, replicas []models.TemplateReplica, targets []*node.Node) []templateCleanupLocator {
-	existing := make(map[string]struct{}, len(replicas))
-	for _, replica := range replicas {
-		if variantID := strings.TrimSpace(replica.TemplateVariantID); variantID != "" {
-			existing[variantID] = struct{}{}
-		}
+func cleanupSharedRedoLocators(ctx context.Context, templateID string, replicas []models.TemplateReplica, locators []templateCleanupLocator, backend string) error {
+	if len(locators) == 0 {
+		return nil
 	}
-	locators := make([]templateCleanupLocator, 0, len(targets))
-	seen := make(map[string]struct{}, len(targets))
-	for _, target := range targets {
-		if target == nil || target.HostFacts == nil {
+	if constants.IsCubestorBackend(backend) {
+		instanceType := cubeboxv1.InstanceType_cubebox.String()
+		for _, replica := range replicas {
+			if it := strings.TrimSpace(replica.InstanceType); it != "" {
+				instanceType = it
+				break
+			}
+		}
+		locators = appendCubestorHealthyCleanupLocators(locators, instanceType)
+	}
+	return cleanupTemplateReplicasWithLocators(ctx, templateID, locators, backend)
+}
+
+func jfsRedoCleanupLocators(templateID string, replicas []models.TemplateReplica, targets []*node.Node) []templateCleanupLocator {
+	locators, _ := planSharedRedoCleanup(templateID, replicas, targets)
+	return locators
+}
+
+// A legacy exact-ID fallback with an unknown builder can be consumed across
+// label boundaries. In that case a group-only in-use check is insufficient.
+func planSharedRedoCleanup(templateID string, replicas []models.TemplateReplica, targets []*node.Node) (locators []templateCleanupLocator, clusterWide bool) {
+	index := indexRestoreTargets(templateID, targets, hasLegacyVariants(replicas))
+	seen := make(map[string]bool)
+	for i := range replicas {
+		r := &replicas[i]
+		if seen[r.TemplateVariantID] {
 			continue
 		}
-		variantID, _, ok := hostcompat.TemplateVariantID(
-			templateID, target.HostFacts.CPUIDHash, target.HostFacts.HostKernelRelease,
-		)
-		if !ok {
+		key, _, valid := replicaRestoreKey(templateID, r)
+		if !valid || len(index[key]) == 0 {
 			continue
 		}
-		if _, ok := existing[variantID]; !ok {
-			continue
-		}
-		if _, ok := seen[variantID]; ok {
-			continue
-		}
-		seen[variantID] = struct{}{}
+		clusterWide = clusterWide || key.unknownBuilder
+		target := index[key][0]
+		seen[r.TemplateVariantID] = true
 		locators = append(locators, templateCleanupLocator{
-			NodeID:            target.ID(),
-			NodeIP:            target.HostIP(),
-			TemplateVariantID: variantID,
+			NodeID: target.ID(), NodeIP: target.HostIP(), TemplateVariantID: r.TemplateVariantID,
 		})
 	}
-	return locators
+	return locators, clusterWide
 }
 
 func distributeRootfsArtifact(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string) (readyTargets []*node.Node, expected, ready, failed int32, err error) {
