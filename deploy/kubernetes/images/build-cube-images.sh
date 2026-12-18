@@ -986,7 +986,7 @@ EOF
 }
 
 # Same as .github/workflows/release-docker-images.yml for component "cubestord":
-# context=., file=deploy/one-click/cubestord/Dockerfile, CUBE_BUILDER_IMAGE.
+# context=., file=deploy/one-click/cubestord/Dockerfile, CUBE_VERSION / CUBE_COMMIT / CUBE_BUILD_TIME.
 build_cubestord_image() {
   local dockerfile="${REPO_ROOT}/deploy/one-click/cubestord/Dockerfile"
   [[ -f "${dockerfile}" ]] \
@@ -994,7 +994,9 @@ build_cubestord_image() {
   [[ -d "${REPO_ROOT}/Cubestor" ]] || fail "missing Cubestor tree in ${REPO_ROOT}"
   build_image cubestord "${REPO_ROOT}" "${dockerfile}" \
     --build-arg "CUBE_BUILDER_IMAGE=${CUBE_BUILDER_IMAGE}" \
-    --build-arg "CUBE_VERSION=${IMAGE_TAG}"
+    --build-arg "CUBE_VERSION=${IMAGE_TAG}" \
+    --build-arg "CUBE_COMMIT=${CUBE_COMMIT}" \
+    --build-arg "CUBE_BUILD_TIME=${CUBE_BUILD_TIME}"
   record_built cubestord
 }
 
