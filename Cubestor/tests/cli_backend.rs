@@ -57,6 +57,144 @@ fn expect_ok(args: &[&str]) {
     );
 }
 
+fn expect_errno(args: &[&str], errno: i32) {
+    let out = cli(args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(errno), "{args:?}: {stderr}");
+    assert!(stderr.contains("cubestorcli:"), "{args:?}: {stderr}");
+}
+
+#[test]
+fn cli_exits_with_errno_for_local_and_overlay_failures() {
+    let root = scratch("errno");
+    let local = root.join("local");
+    let shared = root.join("shared");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&shared).unwrap();
+    let local_dir = local.to_str().unwrap();
+    let shared_dir = shared.to_str().unwrap();
+
+    expect_errno(&["unknown-command"], libc::EINVAL);
+    expect_errno(
+        &["--config", local_dir, "info", "--name", "disk"],
+        libc::EISDIR,
+    );
+    expect_errno(
+        &["local", "delete", "--dir", local_dir, "--name", "absent"],
+        libc::ENOENT,
+    );
+    let create = [
+        "local", "create", "--size", "1M", "--dir", local_dir, "--name", "disk",
+    ];
+    expect_ok(&create);
+    expect_errno(&create, libc::EEXIST);
+    let disk = fs::File::open(local.join("disk")).unwrap();
+    cubestor::io_util::lock_file_ex(disk.as_raw_fd()).unwrap();
+    expect_errno(
+        &["local", "delete", "--dir", local_dir, "--name", "disk"],
+        libc::EBUSY,
+    );
+
+    let create = [
+        "create",
+        "--size",
+        "1M",
+        "--dir",
+        shared_dir,
+        "--local-dir",
+        local_dir,
+        "--name",
+        "vol",
+    ];
+    // If local creation fails after creating the shared file, the cleanup
+    // must not replace the original error with the result of unlink/fsync.
+    let mut locked = create;
+    locked[8] = "disk";
+    expect_errno(&locked, libc::EBUSY);
+    assert!(!shared.join("disk").exists());
+    expect_ok(&create);
+    expect_errno(&create, libc::EEXIST);
+    let vol = fs::File::open(local.join("vol")).unwrap();
+    cubestor::io_util::lock_file_ex(vol.as_raw_fd()).unwrap();
+    let delete = [
+        "delete",
+        "--dir",
+        shared_dir,
+        "--local-dir",
+        local_dir,
+        "--name",
+        "vol",
+    ];
+    expect_errno(&delete, libc::EBUSY);
+    drop(vol);
+    expect_ok(&delete);
+    expect_errno(&delete, libc::ENOENT);
+    expect_errno(
+        &["--quiet", "info", "--dir", shared_dir, "--name", "vol"],
+        libc::ENOENT,
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn diff_distinguishes_different_content_from_open_failure() {
+    let root = scratch("errno-diff");
+    let a = root.join("a");
+    let b = root.join("b");
+    fs::write(&a, [0; 4096]).unwrap();
+    let args = ["diff", a.to_str().unwrap(), b.to_str().unwrap()];
+    expect_errno(&args, libc::ENOENT);
+    expect_errno(
+        &["diff", args[1], a.join("child").to_str().unwrap()],
+        libc::ENOTDIR,
+    );
+    expect_errno(&["diff", args[1]], libc::EINVAL);
+    fs::write(&b, [1; 4096]).unwrap();
+    assert_eq!(cli(&args).status.code(), Some(1));
+    expect_ok(&["diff", a.to_str().unwrap(), a.to_str().unwrap()]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn check_error_paths_return_errno_without_report() {
+    let root = scratch("errno-check");
+    let dir = root.join("files");
+    fs::create_dir_all(&dir).unwrap();
+    let dir_s = dir.to_str().unwrap();
+    let missing = root.join("missing.img");
+
+    let missing_out = cli(&["check", "--file", missing.to_str().unwrap()]);
+    assert_eq!(missing_out.status.code(), Some(libc::ENOENT));
+    assert!(
+        missing_out.stdout.is_empty(),
+        "missing target should not emit a check report: {}",
+        String::from_utf8_lossy(&missing_out.stdout)
+    );
+    assert!(
+        !missing_out.stderr.is_empty(),
+        "missing target should print a diagnostic to stderr"
+    );
+
+    let invalid_out = cli(&["check"]);
+    assert_eq!(invalid_out.status.code(), Some(libc::EINVAL));
+    assert!(invalid_out.stdout.is_empty());
+    assert!(!invalid_out.stderr.is_empty());
+
+    expect_ok(&[
+        "local", "create", "--size", "1M", "--dir", dir_s, "--name", "disk",
+    ]);
+    let disk = dir.join("disk");
+    let lock_fd = fs::File::open(&disk).unwrap();
+    cubestor::io_util::lock_file_ex(lock_fd.as_raw_fd()).unwrap();
+    let busy_out = cli(&["check", "--fix", "--file", disk.to_str().unwrap()]);
+    assert_eq!(busy_out.status.code(), Some(libc::EBUSY));
+    assert!(busy_out.stdout.is_empty());
+    assert!(!busy_out.stderr.is_empty());
+    drop(lock_fd);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn top_level_commands_follow_the_configured_backend() {
     let root = scratch("both");

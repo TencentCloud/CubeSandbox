@@ -265,14 +265,21 @@ const DEFAULT_NBD_LISTEN: &str = "127.0.0.1:10809";
 const DEFAULT_NVME_LISTEN: &str = "127.0.0.1:4420";
 
 pub fn load(args: &[String]) -> std::result::Result<(AppConfig, RuntimeFlags), String> {
+    load_with_errno(args).map_err(|err| err.message)
+}
+
+/// Preserve file I/O errors for cubestorcli; syntax and option errors are EINVAL.
+pub fn load_with_errno(args: &[String]) -> Result<(AppConfig, RuntimeFlags)> {
     let mut sections = Sections::default();
     let mut runtime = RuntimeFlags::default();
-    let config_path = find_config_path(args)?;
+    let config_path = find_config_path(args).map_err(Error::einval)?;
     if let Some(path) = config_path {
-        parse_file(&path, &mut sections)?;
+        let text = fs::read_to_string(&path)
+            .map_err(|e| Error::from_io(&format!("read {}", path.display()), e))?;
+        parse_file(&path, &text, &mut sections).map_err(Error::einval)?;
     }
-    apply_args(args, &mut sections, &mut runtime)?;
-    assemble(sections, runtime)
+    apply_args(args, &mut sections, &mut runtime).map_err(Error::einval)?;
+    assemble(sections, runtime).map_err(Error::einval)
 }
 
 fn find_config_path(args: &[String]) -> std::result::Result<Option<PathBuf>, String> {
@@ -294,8 +301,7 @@ fn find_config_path(args: &[String]) -> std::result::Result<Option<PathBuf>, Str
     Ok(found)
 }
 
-fn parse_file(path: &Path, sections: &mut Sections) -> std::result::Result<(), String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+fn parse_file(path: &Path, text: &str, sections: &mut Sections) -> std::result::Result<(), String> {
     let mut current = "common";
     for (lineno, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim();
