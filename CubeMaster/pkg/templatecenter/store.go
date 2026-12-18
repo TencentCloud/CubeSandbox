@@ -1139,6 +1139,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 			log.G(ctx).Warnf("cannot publish snapshot progress for job %s: %v", opts.JobID, err)
 		}
 	}
+	rpcCtx = cubelet.WithBuildJobID(rpcCtx, opts.JobID)
 	rsp, err := cubelet.AppSnapshot(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &cubeboxv1.AppSnapshotRequest{
 		CreateRequest: cubeletReq,
 		SnapshotDir:   req.SnapshotDir,

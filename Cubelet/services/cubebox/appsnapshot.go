@@ -191,11 +191,15 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
 
-	stepLog := log.G(ctx).WithFields(CubeLog.Fields{
+	stepLogFields := CubeLog.Fields{
 		"step":              "appSnapshot",
 		"templateID":        logicalTemplateID,
 		"templateVariantID": templateID,
-	})
+	}
+	if jobID := incomingBuildJobID(ctx); jobID != "" {
+		stepLogFields["job_id"] = jobID
+	}
+	stepLog := log.G(ctx).WithFields(stepLogFields)
 
 	stepLog.Infof("AppSnapshotRequest: templateID=%s", templateID)
 
@@ -663,6 +667,21 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	stepLog.Infof("AppSnapshot completed successfully: snapshotPath=%s", snapshotPath)
 	rsp.Ret.RetMsg = "success"
 	return rsp, nil
+}
+
+const buildJobIDMetadataKey = cubebox.BuildJobMetadata
+
+func incomingBuildJobID(ctx context.Context) string {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return ""
+	}
+	for _, v := range md.Get(buildJobIDMetadataKey) {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func inheritIncomingMetadata(dst context.Context, src context.Context) context.Context {
