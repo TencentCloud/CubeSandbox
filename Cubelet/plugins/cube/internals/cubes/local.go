@@ -25,7 +25,8 @@ import (
 )
 
 type local struct {
-	config *cubeboxConfig
+	recovery RecoveryStatus
+	config   *cubeboxConfig
 	// dbMu guards DB/store replacement during InitHost while background
 	// rollback tasks and runtime requests use them.
 	dbMu         sync.RWMutex
@@ -76,6 +77,7 @@ func (l *local) Init(ctx context.Context) error {
 		l.db = nil
 	}
 	l.cubeboxStore = nil
+	l.recovery = RecoveryStatus{}
 	if err := l.initDb(); err != nil {
 		return err
 	}

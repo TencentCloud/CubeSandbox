@@ -89,6 +89,8 @@ type HybridStore struct {
 	verifyCRC   bool
 	run         cubestorCommandRunner
 
+	memory *memoryDevices
+
 	devMu         sync.Mutex
 	devEpoch      uint64
 	ownedDevice   map[string]string
@@ -494,6 +496,9 @@ func (s *HybridStore) cloneWithOptions(ctx context.Context, source, destination,
 			// prepare materializes the local overlay from shared and is a no-op
 			// when it is already consistent.
 			if prepErr := s.prepareLocked(ctx, source); prepErr != nil {
+				if isCubestorObjectMissing(prepErr) {
+					return nil, &CowObjectMissingError{VolumeName: source, Kind: kind, Cause: prepErr}
+				}
 				return nil, fmt.Errorf("materialize cubestor source %s: %w", source, prepErr)
 			}
 		} else {
@@ -537,6 +542,9 @@ func (s *HybridStore) cloneWithOptions(ctx context.Context, source, destination,
 			if cleanupErr := s.cleanupFailedCloneLocked(destination); cleanupErr != nil {
 				return nil, errors.Join(err, cleanupErr)
 			}
+		}
+		if isCubestorObjectMissing(err) {
+			return nil, &CowObjectMissingError{VolumeName: source, Kind: kind, Cause: err}
 		}
 		return nil, err
 	}
@@ -712,7 +720,11 @@ func (s *HybridStore) CommitSnapshotRootfs(ctx context.Context, sourceName, snap
 
 func (s *HybridStore) CreateMemoryVolume(ctx context.Context, templateID string, sizeBytes uint64) (*cowVolume, error) {
 	volumeType := cubestorVolumeTypeFromContext(ctx, CubestorVolumeTypeSnapshot)
-	return s.createWithType(ctx, cowTemplateMemoryName(templateID), sizeBytes, cowKindVolume, volumeType)
+	v, err := s.createWithType(ctx, cowTemplateMemoryName(templateID), sizeBytes, cowKindVolume, volumeType)
+	if err != nil {
+		return nil, err
+	}
+	return s.captureMemory(ctx, v)
 }
 
 // CommitTemplateMemory clones sourceName into the canonical template memory
@@ -734,7 +746,7 @@ func (s *HybridStore) CommitTemplateMemory(ctx context.Context, sourceName, temp
 		return nil, err
 	}
 	if sizeBytes > volume.SizeBytes {
-		resizeErr := fmt.Errorf("cubestor memory resize is not supported: source=%d requested=%d", volume.SizeBytes, sizeBytes)
+		resizeErr := fmt.Errorf("%w: %s size %d is smaller than requested %d", ErrMemorySnapshotTooSmall, volume.VolumeName, volume.SizeBytes, sizeBytes)
 		cleanupErr := s.DeleteByKind(context.Background(), volume.VolumeName, volume.Kind)
 		return nil, errors.Join(resizeErr, cleanupErr)
 	}
@@ -744,7 +756,7 @@ func (s *HybridStore) CommitTemplateMemory(ctx context.Context, sourceName, temp
 		return nil, errors.Join(err, cleanupErr)
 	}
 	volume.FilePath = dev
-	return volume, nil
+	return s.captureMemory(ctx, volume)
 }
 
 // PublishTemplateMemory merges a template's memory image into the shared store.
@@ -756,14 +768,21 @@ func (s *HybridStore) CommitTemplateMemory(ctx context.Context, sourceName, temp
 // the cubestorPublisher doing this in the background, so calling it there would
 // only duplicate work.
 //
-// Callers must detach the export before publishing: sync merges the local
-// overlay into the shared image and mark-shared updates the local map under an
-// exclusive lock.
+// Keep the app-template export offline through sync and mark-shared.
+// Unlike background snapshot publication, this requires the write lock.
 func (s *HybridStore) PublishTemplateMemory(ctx context.Context, name string) error {
 	if err := validateCubestorName(name); err != nil {
 		return err
 	}
-	if err := s.publishVolume(ctx, name); err != nil {
+	// App templates require an offline mark-shared. Managed memory otherwise
+	// ignores best-effort deactivation until its idle timer expires.
+	defer s.nameLocks.lock(name)()
+	if s.memory != nil && s.memory.get(name) != nil {
+		if err := s.deactivateLocked(ctx, name); err != nil {
+			return err
+		}
+	}
+	if err := s.publishVolumeLocked(ctx, name); err != nil {
 		return err
 	}
 	return s.markShared(ctx, name)
@@ -943,8 +962,14 @@ func (s *HybridStore) ResolveDevPath(ctx context.Context, name, kind string) (st
 // makes "look for an existing device, else attach" atomic, so two concurrent
 // resolves of the same export cannot both attach it.
 func (s *HybridStore) attachLocked(ctx context.Context, name string) (string, error) {
+	path, _, err := s.attachWithIdentityLocked(ctx, name)
+	return path, err
+}
+
+// Only a new, verified attachment may be retired if recording its first ref fails.
+func (s *HybridStore) attachWithIdentityLocked(ctx context.Context, name string) (string, *cubestorDeviceIdentity, error) {
 	if device, err := s.findDevice(ctx, name); err != nil || device != "" {
-		return device, err
+		return device, nil, err
 	}
 	// cubestorcli attach already materializes a missing or stale local overlay
 	// from shared before connecting to cubestord (NBD or NVMe/TCP), so running
@@ -955,7 +980,7 @@ func (s *HybridStore) attachLocked(ctx context.Context, name string) (string, er
 	s.devMu.Unlock()
 	out, err := s.command(ctx, "attach", "--name", name)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	device := ""
 	for _, line := range strings.Split(string(out), "\n") {
@@ -967,21 +992,24 @@ func (s *HybridStore) attachLocked(ctx context.Context, name string) (string, er
 	}
 	if device == "" {
 		_, _ = s.findDevice(ctx, name)
-		return "", fmt.Errorf("cubestorcli attach %s returned no device: %s", name, strings.TrimSpace(string(out)))
+		return "", nil, fmt.Errorf("cubestorcli attach %s returned no device: %s", name, strings.TrimSpace(string(out)))
 	}
 	cleanDevice, ok := parseCubestorDevicePath(device)
 	if !ok {
-		return "", fmt.Errorf("cubestorcli attach %s returned invalid device %q", name, device)
+		return "", nil, fmt.Errorf("cubestorcli attach %s returned invalid device %q", name, device)
 	}
 	identity, identityErr := s.deviceIdentity(cleanDevice)
 	if identityErr == nil && (identity.Name != name || !s.identityMatchesStore(identity)) {
-		return "", fmt.Errorf("cubestorcli attach %s returned mismatched device %s (export=%q instance=%q)", name, cleanDevice, identity.Name, identity.Instance)
+		return "", nil, fmt.Errorf("cubestorcli attach %s returned mismatched device %s (export=%q instance=%q)", name, cleanDevice, identity.Name, identity.Instance)
 	}
 	if identityErr != nil && !errors.Is(identityErr, errCubestorBindingNotFound) {
-		return "", fmt.Errorf("cubestorcli attach %s device %s failed identity verification: %w", name, cleanDevice, identityErr)
+		return "", nil, fmt.Errorf("cubestorcli attach %s device %s failed identity verification: %w", name, cleanDevice, identityErr)
 	}
 	s.rememberDeviceWithIdentity(name, cleanDevice, identity, identityErr)
-	return cleanDevice, nil
+	if identityErr != nil {
+		return cleanDevice, nil, nil
+	}
+	return cleanDevice, &identity, nil
 }
 
 // rememberDevice records our ownership of an attachment. devMu only guards the
@@ -1071,6 +1099,11 @@ func (s *HybridStore) DeactivateByKind(ctx context.Context, name, kind string) e
 	// and holding the name lock would block every other operation on this
 	// object for its duration.
 	unlock := s.nameLocks.lock(name)
+	// Managed memory is retired by the last user and the idle sweep.
+	if s.memory != nil && s.memory.get(name) != nil {
+		unlock()
+		return nil
+	}
 	err := s.deactivateLocked(ctx, name)
 	unlock()
 	if err != nil {
@@ -1117,6 +1150,10 @@ func (s *HybridStore) publishVolume(ctx context.Context, name string) error {
 	}
 	unlock := s.nameLocks.rlock(name)
 	defer unlock()
+	return s.publishVolumeLocked(ctx, name)
+}
+
+func (s *HybridStore) publishVolumeLocked(ctx context.Context, name string) error {
 	_, err := s.command(ctx, "sync", "--name", name)
 	if isCubestorAlreadyPublished(err) {
 		return nil
@@ -1201,6 +1238,17 @@ func (s *HybridStore) prepareLocked(ctx context.Context, name string) error {
 }
 
 func (s *HybridStore) deactivateLocked(ctx context.Context, name string) error {
+	if s.memory != nil {
+		if s.memory.uncertain[name] {
+			return fmt.Errorf("cubestor memory %s recovery incomplete", name)
+		}
+		if d := s.memory.get(name); d != nil {
+			if len(d.refs) > 0 {
+				return fmt.Errorf("cubestor memory %s still in use", name)
+			}
+			return s.detachMemory(ctx, name, d)
+		}
+	}
 	// Let Cubestor locate and flush the export even when its binding is stale.
 	// A fresh clone is known to be unattached until the first attach attempt.
 	s.devMu.Lock()
@@ -1209,6 +1257,10 @@ func (s *HybridStore) deactivateLocked(ctx context.Context, name string) error {
 	if unattached {
 		return nil
 	}
+	return s.detachExport(ctx, name)
+}
+
+func (s *HybridStore) detachExport(ctx context.Context, name string) error {
 	out, err := s.command(ctx, "detach", "--name", name)
 	if err != nil && strings.TrimSpace(string(out)) != "cubestorcli: no attached device for export '"+name+"'" {
 		return err
@@ -1445,6 +1497,21 @@ func (s *HybridStore) GetMetrics(ctx context.Context) (map[string]uint64, error)
 		"snapshot_count": 0,
 		"local_objects":  0,
 	}
+	if s.memory != nil {
+		metrics["memory_devices_uncertain"] = uint64(len(s.memory.uncertain))
+		s.memory.mu.Lock()
+		for _, d := range s.memory.entries {
+			metrics["memory_devices"]++
+			metrics["memory_refs"] += uint64(len(d.refs))
+			if !d.idle.IsZero() {
+				metrics["memory_devices_idle"]++
+			}
+			if d.pin != nil {
+				metrics["memory_pins"]++
+			}
+		}
+		s.memory.mu.Unlock()
+	}
 	// Scan only the node-local XFS overlay directory; sharedDir holds objects
 	// across the entire cluster on JuiceFS, where O(N) FUSE stats stall metrics.
 	entries, err := os.ReadDir(s.localDir)
@@ -1476,6 +1543,9 @@ func (s *HybridStore) GetMetrics(ctx context.Context) (map[string]uint64, error)
 func (s *HybridStore) Close(_ context.Context) error {
 	if s == nil {
 		return nil
+	}
+	if s.memory != nil {
+		s.memory.stop()
 	}
 	s.devMu.Lock()
 	clear(s.ownedDevice)

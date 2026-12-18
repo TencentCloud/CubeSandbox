@@ -553,6 +553,11 @@ func ResolveRollbackRefs(ctx context.Context, rootfsVol, memoryVol, memoryKind s
 
 // ResolveRollbackRefsFor is [ResolveRollbackRefs] on the Store selected by backend.
 func ResolveRollbackRefsFor(ctx context.Context, backend, rootfsVol, memoryVol, memoryKind string) (*CowRollbackSnapshotRefs, error) {
+	return ResolveRollbackRefsForSandbox(ctx, backend, "", "", rootfsVol, memoryVol, memoryKind)
+}
+
+// ResolveRollbackRefsForSandbox takes a ref on the target before exposing its path.
+func ResolveRollbackRefsForSandbox(ctx context.Context, backend, sandbox, snapshotID, rootfsVol, memoryVol, memoryKind string) (*CowRollbackSnapshotRefs, error) {
 	store, err := requireCowStoreFor(backend)
 	if err != nil {
 		return nil, err
@@ -564,6 +569,28 @@ func ResolveRollbackRefsFor(ctx context.Context, backend, rootfsVol, memoryVol, 
 	normalizedMemoryKind, err := resolveRollbackMemoryKind(memoryKind)
 	if err != nil {
 		return nil, err
+	}
+	if s, ok := store.(*HybridStore); ok && s.memory != nil && sandbox != "" {
+		path, refID, err := s.acquireMemory(ctx, memoryVol, normalizedMemoryKind, sandbox, snapshotID)
+		if err != nil {
+			return nil, err
+		}
+		size, err := s.GetSizeBytes(ctx, memoryVol)
+		if err != nil {
+			if refID != "" {
+				s.releaseMemory(memoryVol, refID)
+			}
+			return nil, err
+		}
+		return &CowRollbackSnapshotRefs{Rootfs: rootfs, Memory: &CowSnapshotObject{Name: memoryVol, Kind: normalizedMemoryKind, DevPath: path, SizeBytes: size},
+			finishMemory: func(dispatched, restored bool) {
+				if restored {
+					s.releaseSandboxMemory(sandbox, refID)
+				} else if !dispatched && refID != "" {
+					s.releaseMemory(memoryVol, refID)
+				}
+			},
+		}, nil
 	}
 	memory, err := resolveCowObject(ctx, store, memoryVol, normalizedMemoryKind, 0)
 	if err != nil {

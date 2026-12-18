@@ -788,6 +788,9 @@ func (l *local) Init(ctx context.Context, opts *workflow.InitInfo) error {
 			switch {
 			case err == nil:
 				l.cubestorManager = cubestor
+				if err := l.startCubestorMemory(); err != nil {
+					return err
+				}
 			case errors.Is(err, ErrCubestorNotReady):
 				// Same rollout window as startup: the backend is enabled but
 				// cubestor/mount.sh has not produced cubestor.conf yet.
@@ -952,7 +955,8 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 		log.G(ctx).Fatalf("Create panic info:%s, stack:%s", panicError, string(debug.Stack()))
 		retErr = ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "%s", panicError)
 	})
-	var restoreMemoryVolURL, importedMemoryVol string
+	var restoreMemoryVolURL string
+	var releaseMemory func()
 	eg, groupCtx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
 		var err error
@@ -971,19 +975,26 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 		return err
 	})
 	eg.Go(func() error {
-		url, imported, err := l.prefetchRestoreMemoryVolURL(groupCtx, opts)
+		url, release, err := l.prefetchRestoreMemoryVolURL(groupCtx, opts)
 		if err != nil {
 			return err
 		}
 		restoreMemoryVolURL = url
-		importedMemoryVol = imported
+		releaseMemory = release
 		return nil
 	})
-	if err = eg.Wait(); err != nil {
+	err = eg.Wait()
+	if releaseMemory != nil {
+		defer func() {
+			if retErr != nil {
+				releaseMemory()
+			}
+		}()
+	}
+	if err != nil {
 		return ret.WrapWithDefaultError(err, errorcode.ErrorCode_CreateStorageFailed)
 	}
 	result.RestoreMemoryVolURL = restoreMemoryVolURL
-	result.ImportedMemoryVol = importedMemoryVol
 
 	start := time.Now()
 	err = l.writeBackendFileInfo(ctx, opts.SandboxID, result)
@@ -1057,22 +1068,24 @@ func (l *local) cleanupCreateResult(ctx context.Context, result *StorageInfo, cr
 }
 
 // prefetchRestoreMemoryVolURL resolves the memory image the shim restores from.
-func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.CreateContext) (string, string, error) {
+func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.CreateContext) (string, func(), error) {
+	var release func()
 	if opts == nil || opts.ReqInfo == nil || opts.IsCreateSnapshot() {
-		return "", "", nil
+		return "", nil, nil
 	}
 	// A cold boot starts a fresh VM without guest memory: there is no memory
 	// artifact to resolve, and looking one up would either fail on a node that
 	// never had the package or attach the pre-restart image to a new VM.
 	if opts.IsColdBoot() {
-		return "", "", nil
+		return "", nil, nil
 	}
 	// Emptydir / file pools do not use the cubecow snapshot catalog.
 	if !l.useCowStorage() {
-		return "", "", nil
+		return "", nil, nil
 	}
-	if _, ok := opts.GetSnapshotTemplateID(); !ok {
-		return "", "", nil
+	snapshotID, ok := opts.GetSnapshotTemplateID()
+	if !ok {
+		return "", nil, nil
 	}
 	annotations := opts.ReqInfo.GetAnnotations()
 	// Do not trust AnnotationVMSnapshotMemoryVolURL: it may be a stale
@@ -1081,7 +1094,7 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 	backend := createContextStorageBackend(opts)
 	volumeName, volumeKind, err := l.resolveSnapshotMemoryVolFromCatalog(ctx, backend, annotations)
 	if err != nil {
-		return "", "", err
+		return "", nil, err
 	}
 	if volumeName == "" {
 		// Only a runtime snapshot or a pause package must carry memory: both
@@ -1094,32 +1107,38 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 			if reference == "" {
 				reference = opts.GetSandboxID()
 			}
-			return "", "", fmt.Errorf("%s: snapshot %s has no memory volume for memory restore",
+			return "", nil, fmt.Errorf("%s: snapshot %s has no memory volume for memory restore",
 				snapshotmode.ErrSnapshotMemoryMissing, reference)
 		}
-		return "", "", nil
+		return "", nil, nil
 	}
 	normalizedKind, err := normalizeCowKind(volumeKind)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid snapshot memory volume kind %q: %w", volumeKind, err)
+		return "", nil, fmt.Errorf("invalid snapshot memory volume kind %q: %w", volumeKind, err)
 	}
 	store, err := l.storeForBackend(backend)
 	if err != nil {
-		return "", "", err
+		return "", nil, err
 	}
 	var devPath string
 	// A runtime snapshot may still be publishing. Hybrid seals its completed
 	// memory before sharing it, allowing background upload during restore reads.
-	if resolver, ok := store.(snapshotMemoryResolver); ok &&
+	if hybrid, ok := store.(*HybridStore); ok && hybrid.memory != nil {
+		var refID string
+		devPath, refID, err = hybrid.acquireMemory(ctx, volumeName, normalizedKind, opts.GetSandboxID(), snapshotID)
+		if err == nil && refID != "" {
+			release = func() { hybrid.releaseMemory(volumeName, refID) }
+		}
+	} else if resolver, ok := store.(snapshotMemoryResolver); ok &&
 		strings.TrimSpace(annotations[constants.MasterAnnotationRuntimeSnapshotID]) != "" {
 		devPath, err = resolver.ResolveSnapshotMemory(ctx, volumeName, normalizedKind)
 	} else {
 		devPath, err = store.ResolveDevPath(ctx, volumeName, normalizedKind)
 	}
 	if err != nil {
-		return "", "", fmt.Errorf("resolve snapshot memory volume %s: %w", volumeName, err)
+		return "", nil, fmt.Errorf("resolve snapshot memory volume %s: %w", volumeName, err)
 	}
-	return cowFileURLFromPath(devPath), "", nil
+	return cowFileURLFromPath(devPath), release, nil
 }
 
 // snapshotMemoryResolver prepares an immutable runtime snapshot before its
@@ -1745,6 +1764,9 @@ func (l *local) getDevInfo(ctx context.Context, q resource.Quantity) (*devInfo, 
 func (l *local) Destroy(ctx context.Context, opts *workflow.DestroyContext) (err error) {
 	if opts == nil {
 		return ret.Err(errorcode.ErrorCode_InvalidParamFormat, "workflow.DestroyContext nil")
+	}
+	if hybrid, ok := l.cubestorManager.(*HybridStore); ok {
+		hybrid.releaseSandboxMemory(opts.SandboxID, "")
 	}
 	if workflow.RetainFor(opts).Storage {
 		// The guest crashed without unmounting. Repair the retained ext4 and
