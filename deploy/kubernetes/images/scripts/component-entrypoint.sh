@@ -1096,6 +1096,134 @@ patch_common_yaml_list() {
   mv -f "${tmp_file}" "${conf}"
 }
 
+# patch_yaml_scalar_path <conf> <dot-path> <yaml-scalar-text>
+#
+# Text-anchored edit of the dynamicconf YAML, same philosophy as the OpsAgent
+# quota writer: anchor the dot path level by level by indentation, rewrite only
+# the leaf value line (keeping its indent and any trailing comment), and leave
+# every other line byte-for-byte unchanged. Fails when any path segment does
+# not resolve — a typo'd key must not degrade into a silently-skipped override.
+# Idempotent: re-running yields byte-identical output.
+#
+# Anchoring requires each segment to be a DIRECT child: after a match, the
+# depth of the next level is locked to the first key line deeper than the
+# matched one, so a skipped level ("host.mem_limit" for host.quota.mem_limit)
+# fails instead of silently patching a different key.
+#
+# <yaml-scalar-text> comes pre-rendered (and pre-escaped) by the chart. It is
+# passed through the environment, not awk -v, because POSIX awk interprets
+# backslash escapes in -v assignments and would mangle quoted values.
+patch_yaml_scalar_path() {
+  local conf="$1"
+  local key="$2"
+  local value="$3"
+  local tmp
+  tmp="$(mktemp "${conf}.XXXXXX")"
+  if ! KEY="${key}" VALUE="${value}" awk '
+    BEGIN { n = split(ENVIRON["KEY"], seg, "."); idx = 0; cur = -1; child = -1; line_no = 0; line_text = "" }
+    function indent_of(s) { match(s, /[^[:space:]]/); return RSTART - 1 }
+    function is_key(s) { return s ~ /^[[:space:]]*[^#[:space:]][^:]*:/ }
+    # A " #" starts a trailing comment only when it sits outside double
+    # quotes. Backslash-escaped quotes are skipped (not counted in the
+    # parity), so a value like "x \" #y" cannot grow a fake comment on every
+    # replay; quote parity makes the decision identical for the quoted value
+    # written by the previous run, so replay stays byte-identical.
+    function trailing_comment(line,    i, q, c) {
+      q = 0
+      for (i = 2; i <= length(line); i++) {
+        c = substr(line, i, 1)
+        if (c == "\\") { i++ }
+        else if (c == "\"") q = 1 - q
+        else if (c == "#" && substr(line, i - 1, 1) == " " && q == 0) return substr(line, i - 1)
+      }
+      return ""
+    }
+    {
+      # Normalize the line to LF: a stray CR (a hand-edited or template-
+      # generated CRLF file) would survive into the rewritten leaf line and
+      # make yaml.v3 reject the whole file.
+      sub(/\r$/, "")
+      lines[NR] = $0
+      if (idx >= n) next
+      ind = indent_of($0)
+      # The enclosing section ended before the next segment appeared.
+      if (is_key($0) && ind <= cur) exit 3
+      # Intermediate segments must be bare section headers ("quota:"), the
+      # leaf must carry a value ("paused_resource_release_ratio: 0.0") — a
+      # bare header has no scalar to anchor onto and rewriting it would
+      # destroy the section.
+      if (idx < n - 1) {
+        pat = "^[[:space:]]*" seg[idx + 1] "[[:space:]]*:[[:space:]]*$"
+      } else {
+        pat = "^[[:space:]]*" seg[idx + 1] "[[:space:]]*:[[:space:]]*[^[:space:]#]"
+      }
+      if (ind > cur && is_key($0)) {
+        # Lock the next level to the FIRST key line deeper than the matched
+        # segment; a deeper key cannot be the next segment (skipped level).
+        # Comments and list items never lock the level: a deeper-indented
+        # banner comment or a commented-out block must not shadow real keys.
+        if (child == -1) child = ind
+        if (ind == child && $0 ~ pat) {
+          cur = ind
+          child = -1
+          line_no = NR
+          line_text = $0
+          idx++
+        }
+      }
+    }
+    END {
+      if (idx < n) exit 3
+      # Flow-style containers ("default_dns_searches: []") carry a value, so
+      # they match the leaf pattern, but a scalar override would silently
+      # change the type of that key — refuse them like the render side
+      # refuses list/map values.
+      value = substr(line_text, index(line_text, ":") + 1)
+      sub(/^[[:space:]]+/, "", value)
+      if (value ~ /^[\[{]/) exit 3
+      comment = trailing_comment(line_text)
+      indent = substr(line_text, 1, match(line_text, /[^[:space:]]/) - 1)
+      lines[line_no] = indent seg[n] ": " ENVIRON["VALUE"] comment
+      for (i = 1; i <= NR; i++) print lines[i]
+    }
+  ' "${conf}" > "${tmp}"; then
+    rm -f "${tmp}"
+    fail "dynamicconf override '${key}' does not resolve in ${conf}"
+  fi
+  # Write in place, not mv/sed -i: the file must never be rename-replaced, so
+  # a stray bind mount over it cannot turn staging into an EBUSY crashloop.
+  cat "${tmp}" > "${conf}"
+  rm -f "${tmp}"
+  log "patched dynamicconf ${key}"
+}
+
+# apply_dynamicconf_overrides <conf>
+#
+# Replays cubeNode.dynamicconf.overrides into the staged dynamicconf after
+# every staging, so values survive Pod recreation (helm upgrade, drain,
+# eviction). CUBE_DYNAMICCONF_OVERRIDES carries newline-separated
+# "key=value" records rendered by the chart; the value is split at the FIRST
+# "=" and is safe YAML text by construction (strings arrive JSON-quoted).
+#
+# Concurrency note: ops-agent (same Pod) rewrites the quota domain with an
+# unlocked read-merge-rename cycle. If its read lands before and its rename
+# lands after the in-place write below, that rename installs a buffer without
+# these overrides; the loss is bounded to the startup window (this runs once)
+# and, on managed nodes, quota keys re-heal on the next reconcile — but a lost
+# non-quota override stays lost until the next Pod restart. Cross-process
+# locking lives in ops-agent's Go writer and is out of scope here.
+apply_dynamicconf_overrides() {
+  local conf="$1"
+  local record key value
+  [[ -n "${CUBE_DYNAMICCONF_OVERRIDES:-}" ]] || return 0
+  while IFS= read -r record; do
+    [[ -n "${record//[[:space:]]/}" ]] || continue
+    key="${record%%=*}"
+    value="${record#*=}"
+    patch_yaml_scalar_path "${conf}" "${key}" "${value}"
+  done <<< "${CUBE_DYNAMICCONF_OVERRIDES}"
+}
+
 configure_sandbox_dns() {
   if [[ "${CUBE_SANDBOX_DNS_FOLLOW_NODE:-false}" == "true" && -z "${CUBE_SANDBOX_DNS_SERVERS:-}" ]]; then
     CUBE_SANDBOX_DNS_SERVERS="$(
@@ -1262,6 +1390,7 @@ run_cubelet() {
     sed -i -e "/node_status_update_frequency/a\\    cubeops_addr = \"${cubeops_addr_esc}\"" "${cfg}"
   fi
   configure_sandbox_dns
+  apply_dynamicconf_overrides "${dyn}"
 
   if [[ -z "${CUBE_SANDBOX_ETH_NAME:-}" && "${CUBE_SANDBOX_AUTO_DETECT_ETH:-true}" == "true" ]]; then
     CUBE_SANDBOX_ETH_NAME="$(detect_primary_interface || true)"

@@ -274,6 +274,8 @@ cubeopscli -a <cubeops-ip> -p 3010 cluster quota-defaults set 0.5 --operator <�
 cubeopscli -a <cubeops-ip> -p 3010 node quota set <node-id> --paused-ratio 0.5 --operator <名字>
 ```
 
+> Chart 部署形态下手改 `dynamicconf/conf.yaml` 不会持久：每次 Pod 重建都会被 entrypoint staging 重置。请改用 chart values 的 `cubeNode.dynamicconf.overrides`（例如 `host.quota.paused_resource_release_ratio: 0.5`）——entrypoint 会在每次 staging 后重放这些基线。注意受管节点的 ops-agent（与 cubelet 同 Pod）会在 Pod 启动后数秒内重新收敛配额域，因此配额键优先使用 `cluster quota-defaults set` / `node quota set`；chart 覆盖项对其它 dynamicconf 键仍是持久机制。
+
 | 取值 | 行为 | 适用场景 |
 | --- | --- | --- |
 | `0.0` | 保留全部配额，恢复有保障 | 纯本地 XFS、单机部署或可用性优先、不允许恢复被拒的场景 |

@@ -272,6 +272,8 @@ cubeopscli -a <cubeops-ip> -p 3010 cluster quota-defaults set 0.5 --operator <na
 cubeopscli -a <cubeops-ip> -p 3010 node quota set <node-id> --paused-ratio 0.5 --operator <name>
 ```
 
+> In a chart-managed deployment, editing `dynamicconf/conf.yaml` by hand does not survive Pod recreation: the entrypoint staging resets it on every restart. Set `cubeNode.dynamicconf.overrides` in the chart values instead (e.g. `host.quota.paused_resource_release_ratio: 0.5`) — the entrypoint re-applies those baselines after every staging. Note that on managed nodes ops-agent (which runs in the same Pod) re-heals the quota domain within seconds of Pod start, so for quota keys prefer `cluster quota-defaults set` / `node quota set`; the chart override remains the persistent mechanism for all other dynamicconf keys.
+
 | Value | Behavior | Best for |
 | --- | --- | --- |
 | `0.0` | Retains full quota; resume is always guaranteed | Local XFS, single-node, or availability-first workloads |

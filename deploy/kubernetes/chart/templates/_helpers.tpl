@@ -1436,6 +1436,63 @@ Bootstrap: host mutation mounts for pvm / node-init.
 {{- and (eq (toString $dns.followNodeDns) "true") (not $dns.nameservers) -}}
 {{- end -}}
 
+{{/*
+Render CUBE_DYNAMICCONF_OVERRIDES for the cubelet container: one
+"<dot-path>=<yaml-scalar>" record per line, consumed by the cubelet entrypoint
+after staging. Keys must be dot-separated paths of [A-Za-z0-9_-] segments (the
+staged conf.yaml's own key style; this also keeps "=" and whitespace out of
+the record format). Values must be scalars without newlines; strings render as
+JSON double-quoted text (valid YAML, so \ and " are escaped correctly and
+quoted values cannot inject YAML structure). Non-scalars and newlines fail at
+render time — see the values.yaml comment for the rationale and for how these
+baselines interact with runtime OpsAgent quota pushes.
+*/}}
+{{- define "cube.nodeDynamicconfOverridesEnv" -}}
+{{- /* Two-step dereference: `dynamicconf:` present but null would otherwise
+crash with a nil-pointer template error instead of degrading to no overrides. */ -}}
+{{- $dynamicconf := ((.Values.cubeNode).dynamicconf) | default dict -}}
+{{- $overrides := $dynamicconf.overrides | default dict -}}
+{{- $records := list -}}
+{{- range $path, $value := $overrides -}}
+{{- if not (regexMatch "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$" $path) -}}
+{{- fail (printf "cubeNode.dynamicconf.overrides: invalid key %q: must be a dot-separated path of [A-Za-z0-9_-] segments" $path) -}}
+{{- end -}}
+{{- $v := $value -}}
+{{- if kindIs "string" $v -}}
+{{- if or (contains "\n" $v) (contains "\r" $v) -}}
+{{- fail (printf "cubeNode.dynamicconf.overrides: value of %q must not contain line breaks" $path) -}}
+{{- end -}}
+{{- /* helm --set cannot type floats (helm#3523): "0.5" arrives as a string.
+A numeric-looking string is written as a bare YAML scalar so numeric quota
+keys unmarshal into cubelet's float64 fields; every other string stays
+JSON-quoted. conf.yaml has no string key whose value is purely numeric.
+The literal forms cover what helm --set delivers (.5, +0.5, 1e-3); a leading
+zero ("010") is rejected instead of rendered bare, because yaml.v3 resolves
+that as legacy octal 8 — a silently wrong value. */ -}}
+{{- if regexMatch "^[+-]?(([0-9]+(\\.[0-9]+)?)|(\\.[0-9]+))([eE][+-]?[0-9]+)?$" $v -}}
+{{- if regexMatch "^[+-]?0[0-9]" $v -}}
+{{- $sign := regexFind "^[+-]" $v | default "" -}}
+{{- $magnitude := regexReplaceAll "^[+-]?0+" $v "" -}}
+{{- fail (printf "cubeNode.dynamicconf.overrides: value of %q is a numeric literal with a leading zero (%q), which YAML would resolve as octal — write it in canonical form (e.g. %q) or as a non-numeric string" $path $v (printf "%s%s" $sign $magnitude)) -}}
+{{- end -}}
+{{- else -}}
+{{- $v = toJson $v -}}
+{{- end -}}
+{{- else if kindIs "bool" $v -}}
+{{- $v = ternary "true" "false" $v -}}
+{{- else if or (kindIs "int" $v) (kindIs "int64" $v) (kindIs "float64" $v) -}}
+{{- $v = toString $v -}}
+{{- else -}}
+{{- fail (printf "cubeNode.dynamicconf.overrides: value of %q must be a scalar (string/number/bool), got %s" $path (kindOf $value)) -}}
+{{- end -}}
+{{- $records = append $records (printf "%s=%s" $path $v) -}}
+{{- end -}}
+{{- if $records -}}
+- name: CUBE_DYNAMICCONF_OVERRIDES
+  value: {{ join "\n" $records | quote }}
+{{- end -}}
+{{- end -}}
+
 {{- define "cube.nodeComponentCommonEnv" -}}
 {{- include "cube.timezoneEnv" . }}
 - name: TOOLBOX_ROOT
@@ -1478,6 +1535,7 @@ Bootstrap: host mutation mounts for pvm / node-init.
   {{- end }}
 - name: CUBE_SANDBOX_DNS_FOLLOW_NODE
   value: {{ include "cube.followNodeDns" . | quote }}
+{{ include "cube.nodeDynamicconfOverridesEnv" . }}
 {{- end -}}
 
 {{/*
