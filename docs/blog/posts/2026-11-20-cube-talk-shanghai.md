@@ -3,8 +3,7 @@ title: "2026 Cube Talk Shanghai Recap: Agents Move Toward Production — How Doe
 date: 2026-11-20
 author: Cube Sandbox Team
 description: "On November 14, 2026, CubeSandbox held its first in-person tech event, Cube Talk Shanghai. Engineering leads from CubeSandbox, Huajiao, openFuyao, Mango TV and Horizon Insights shared their practices on Agent Infra, and the event also saw the launch of the 'Cube 100' program, which aims to collect 100 real-world sandbox case studies from around the globe."
-featured: true
-weight: 2
+featured: false
 ---
 
 # 2026 Cube Talk Shanghai Recap: Agents Move Toward Production — How Does Infrastructure Go from "Works" to "Reliable"?

@@ -164,7 +164,8 @@ func expireOrphanSnapshotRuntimeRefs(ctx context.Context) error {
 // expireOrphanSnapshotRuntimeRefsOn detaches refs whose sandbox is gone from
 // master AND whose last observation exceeds the TTL. Both are required: a
 // live sandbox always keeps its ref, and the TTL guards against transient
-// cache misses (S3 cleanup deactivates before unlinking, bypassing EBUSY).
+// cache misses (cleanup can deactivate a volume before unlinking it, which
+// bypasses EBUSY).
 func expireOrphanSnapshotRuntimeRefsOn(ctx context.Context, rows []models.SnapshotRecord) error {
 	now := snapshotNow()
 	var expireErr error

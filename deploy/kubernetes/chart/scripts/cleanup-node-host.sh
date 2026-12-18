@@ -95,7 +95,7 @@ run "rm -rf '${DATA_CUBELET}' '${DATA_CUBE_SHIM}' '${DATA_CUBE_SHARED}' '${TMP_C
 
 # Cube paths under the host tmpfs. Keep the /dev/shm mount.
 log "removing Cube runtime state under ${DEV_SHM}"
-run "rm -rf '${DEV_SHM}/cubelet' '${DEV_SHM}/cubevs' '${DEV_SHM}/cube-s3lvol'"
+run "rm -rf '${DEV_SHM}/cubelet' '${DEV_SHM}/cubevs'"
 run "rm -rf ${DEV_SHM}/ivshmem-*"
 run "rm -rf /data/cubelet-xfs.img /data/log/Cubelet /data/log/CubeShim /data/log/CubeVmm /data/snapshot_pack || true"
 

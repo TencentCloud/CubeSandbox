@@ -384,3 +384,75 @@ func TestSandboxStatusBatchRejectsMalformedWithoutFailingBatch(t *testing.T) {
 	_, err = sandboxstatus.Get(context.Background(), "sb-ok")
 	require.NoError(t, err)
 }
+
+func TestSandboxStatusBatchRefreshesRouteAndRetriesSameSeq(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	name := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"
+	client, err := gorm.Open(sqlite.Open(name), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, client.AutoMigrate(&models.SandboxStatus{}))
+	require.NoError(t, sandboxstatus.Init(client))
+
+	origRefresh := refreshRestartedProxyRouteFn
+	t.Cleanup(func() { refreshRestartedProxyRouteFn = origRefresh })
+
+	var calls int
+	var failNext bool
+	var gotID, gotHost, gotIP string
+	var gotPorts map[string]string
+	refreshRestartedProxyRouteFn = func(_ context.Context, id, host, ip string, ports map[string]string) error {
+		calls++
+		gotID, gotHost, gotIP, gotPorts = id, host, ip, ports
+		if failNext {
+			return errors.New("redis blip")
+		}
+		return nil
+	}
+
+	engine := gin.New()
+	RegisterInternalSandboxStatusRoutes(engine.Group(""))
+
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/sandbox-status:batch", bytes.NewReader([]byte(body)))
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Non-Running state never refreshes route.
+	rec := post(`{"host_id":"host-a","items":[{"sandbox_id":"sb-r","restart_state":"BackOff","status_seq":1,"sandbox_ip":"172.16.0.1"}]}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, 0, calls)
+
+	// Running report hits transient Redis error -> batch returns 500 even though status_seq=2 landed.
+	failNext = true
+	runningBody := `{"host_id":"host-a","items":[{"sandbox_id":"sb-r","restart_state":"Running","status_seq":2,"sandbox_ip":"172.16.0.2","container_to_host_ports":{"49983":"20002"}}]}`
+	rec = post(runningBody)
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.Equal(t, 1, calls)
+
+	// Retry of the exact same status_seq=2 (applied=false) still refreshes and returns 200.
+	failNext = false
+	rec = post(runningBody)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, 2, calls)
+	require.Equal(t, "sb-r", gotID)
+	require.Equal(t, "host-a", gotHost)
+	require.Equal(t, "172.16.0.2", gotIP)
+	require.Equal(t, map[string]string{"49983": "20002"}, gotPorts)
+
+	// Stale seq or different host must NOT trigger route refresh.
+	rec = post(`{"host_id":"host-a","items":[{"sandbox_id":"sb-r","restart_state":"Running","status_seq":1,"sandbox_ip":"172.16.0.9"}]}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, 2, calls)
+
+	rec = post(`{"host_id":"host-other","items":[{"sandbox_id":"sb-r","restart_state":"Running","status_seq":3,"sandbox_ip":"172.16.0.9"}]}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, 2, calls)
+
+	// Soft-deleted tombstone must return 200 and skip route refresh.
+	require.NoError(t, sandboxstatus.SoftDelete(context.Background(), "sb-r"))
+	rec = post(`{"host_id":"host-a","items":[{"sandbox_id":"sb-r","restart_state":"Running","status_seq":5,"sandbox_ip":"172.16.0.9"}]}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, 2, calls)
+}

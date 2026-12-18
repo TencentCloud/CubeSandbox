@@ -31,6 +31,18 @@ type upgradeNode struct {
 	SchedulingDisabled bool   `json:"SchedulingDisabled"`
 }
 
+type nodeDeleteCheck struct {
+	Isolated            bool   `json:"isolated"`
+	CanDelete           bool   `json:"can_delete"`
+	LiveSandboxes       int    `json:"live_sandboxes"`
+	SandboxSpecs        int    `json:"sandbox_specs"`
+	PauseSnapshots      int    `json:"pause_snapshots"`
+	SnapshotRuntimeRefs int64  `json:"snapshot_runtime_refs"`
+	UploadingSnapshots  int64  `json:"uploading_snapshots"`
+	JFSStagingBlocks    uint64 `json:"jfs_staging_blocks"`
+	LiveCheckSkipped    bool   `json:"live_check_skipped,omitempty"`
+}
+
 type upgradeSandbox struct {
 	ID           string `json:"sandbox_id"`
 	Status       int    `json:"status"`
@@ -45,9 +57,20 @@ type upgradeAPI struct {
 	master string
 }
 
-type apiStatus int
+type apiStatus struct {
+	code int
+	json bool
+}
 
-func (status apiStatus) Error() string { return fmt.Sprintf("HTTP %d", status) }
+func (status apiStatus) Error() string { return fmt.Sprintf("HTTP %d", status.code) }
+
+// isAPINotFound reports a JSON 404 from CubeOps, distinguishing a missing
+// node from a missing route (for example an older CubeOps during a rolling
+// upgrade).
+func isAPINotFound(err error) bool {
+	var got apiStatus
+	return errors.As(err, &got) && got.code == http.StatusNotFound && got.json
+}
 
 type masterStatus struct {
 	Code    int    `json:"ret_code"`
@@ -81,7 +104,8 @@ func (api upgradeAPI) request(ctx context.Context, method, endpoint string, payl
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return apiStatus(resp.StatusCode)
+		contentType := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+		return apiStatus{code: resp.StatusCode, json: strings.HasPrefix(contentType, "application/json")}
 	}
 	if result == nil {
 		_, err := io.Copy(io.Discard, resp.Body)
@@ -98,16 +122,39 @@ func (api upgradeAPI) node(ctx context.Context, name string) (upgradeNode, error
 	return state, err
 }
 
-func (api upgradeAPI) isolate(ctx context.Context, name string, disabled bool) error {
+const (
+	isolateDetailUpgrade = "cube-node-operator pause-resume upgrade"
+	isolateDetailRetire  = "cube-node-operator node retire"
+)
+
+func (api upgradeAPI) isolate(ctx context.Context, name string, disabled bool, detail string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	method := http.MethodDelete
 	var payload any
 	if disabled {
 		method = http.MethodPut
-		payload = map[string]string{"detail": "cube-node-operator pause-resume upgrade"}
+		payload = map[string]string{"detail": detail}
 	}
 	return api.request(ctx, method, api.ops+"/internal/v1/nodes/"+url.PathEscape(name)+"/isolation", payload, nil)
+}
+
+func (api upgradeAPI) deleteCheck(ctx context.Context, node string) (nodeDeleteCheck, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var result nodeDeleteCheck
+	err := api.request(ctx, http.MethodGet, api.ops+"/internal/v1/nodes/"+url.PathEscape(node)+"/delete-check", nil, &result)
+	return result, err
+}
+
+func (api upgradeAPI) deleteNode(ctx context.Context, node string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	err := api.request(ctx, http.MethodDelete, api.ops+"/internal/v1/nodes/"+url.PathEscape(node), nil, nil)
+	if isAPINotFound(err) {
+		return nil
+	}
+	return err
 }
 
 func (api upgradeAPI) inventory(ctx context.Context, node string) ([]upgradeSandbox, error) {
@@ -140,6 +187,11 @@ func (api upgradeAPI) updateSandbox(ctx context.Context, action, id string) erro
 		return err
 	}
 	return checkMaster(result.Ret)
+}
+
+func isAPIStatus(err error, status int) bool {
+	var got apiStatus
+	return errors.As(err, &got) && got.code == status
 }
 
 func checkMaster(status *masterStatus) error {

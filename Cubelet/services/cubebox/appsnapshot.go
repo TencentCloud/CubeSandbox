@@ -20,6 +20,7 @@ import (
 	"github.com/containerd/typeurl/v2"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/cube/server/images/ext4image"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
@@ -33,9 +34,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	cubeimages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -46,6 +46,36 @@ const (
 	snapshotDefaultWorkTimeout = 5 * time.Minute
 	snapshotResumeTimeout      = 30 * time.Second
 )
+
+// ensureCubestorSharedImageVolumes ensures any ext4 container image tagged for
+// a Cubestor shared image volume is imported into the shared baseline before
+// AppSnapshot boots the temporary VM.
+func ensureCubestorSharedImageVolumes(ctx context.Context, createReq *cubebox.RunCubeSandboxRequest) error {
+	if createReq == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	for _, c := range createReq.GetContainers() {
+		if c.GetImage().GetStorageMedia() != cubeimages.ImageStorageMediaType_ext4.String() {
+			continue
+		}
+		volName := sharedImageVolume(c.GetImage())
+		if volName == "" {
+			continue
+		}
+		if _, ok := seen[volName]; ok {
+			continue
+		}
+		seen[volName] = struct{}{}
+		spec := c.GetImage()
+		if err := storage.EnsureCubestorImageVolume(ctx, volName, func(fetchCtx context.Context, dstPath string) error {
+			return ext4image.DownloadPmemToPath(fetchCtx, dstPath, spec)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // detachedSnapshotWorkContext lets an in-flight frozen snapshot finish after
 // client cancellation, while preserving the upstream deadline. When none is
@@ -77,17 +107,14 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	}
 
 	createReq := req.GetCreateRequest()
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, span := telemetry.Start(ctx, telemetry.SpanImageAppSnapshot,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, createReq.GetRequestID()),
-			attribute.String(telemetry.AttrTemplateID, createReq.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
-		))
+	ctx, span := telemetry.StartGRPC(ctx, telemetry.SpanImageAppSnapshot,
+		telemetry.Str(telemetry.AttrRequestID, createReq.GetRequestID()),
+		telemetry.Str(telemetry.AttrTemplateID, createReq.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
+	)
 	// Defer before recovery so it records the recovered response code.
 	defer func() {
-		span.SetAttributes(attribute.String(telemetry.AttrSandboxID, rsp.GetSandboxID()))
-		telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode()))
+		span.SetAttrs(telemetry.Str(telemetry.AttrSandboxID, rsp.GetSandboxID()))
+		span.EndCode(int(rsp.GetRet().GetRetCode()))
 	}()
 
 	if createReq == nil {
@@ -149,6 +176,9 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		createReq.Annotations[constants.MasterAnnotationAppSnapshotTemplateID] = templateID
 	}
 
+	finishLogs := s.buildLogs.begin(ctx, "/data/log/template", templateID+"_0", createReq.GetContainers())
+	defer func() { finishLogs(ctx.Err() != nil || rsp.GetRet().GetRetCode() != errorcode.ErrorCode_Success) }()
+
 	rt := &CubeLog.RequestTrace{
 		Action:       "AppSnapshot",
 		RequestID:    createReq.RequestID,
@@ -161,11 +191,15 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
 
-	stepLog := log.G(ctx).WithFields(CubeLog.Fields{
+	stepLogFields := CubeLog.Fields{
 		"step":              "appSnapshot",
 		"templateID":        logicalTemplateID,
 		"templateVariantID": templateID,
-	})
+	}
+	if jobID := incomingBuildJobID(ctx); jobID != "" {
+		stepLogFields["job_id"] = jobID
+	}
+	stepLog := log.G(ctx).WithFields(stepLogFields)
 
 	stepLog.Infof("AppSnapshotRequest: templateID=%s", templateID)
 
@@ -175,14 +209,16 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 	})
 
-	stepLog.Info("Step 1: Creating cubebox...")
-	ctx, releaseMetadataWrite, err := storage.BeginS3PackageWrite(ctx, backend, templateID)
-	if err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
-		rsp.Ret.RetMsg = err.Error()
-		return rsp, nil
+	if backend == cow.BackendCubestor {
+		if err := ensureCubestorSharedImageVolumes(ctx, createReq); err != nil {
+			stepLog.Errorf("Failed to ensure cubestor shared image volume: %v", err)
+			rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+			rsp.Ret.RetMsg = fmt.Sprintf("failed to prepare cubestor image volume: %v", err)
+			return rsp, nil
+		}
 	}
-	defer releaseMetadataWrite()
+
+	stepLog.Info("Step 1: Creating cubebox...")
 	createRsp, err := s.Create(ctx, createReq)
 	if err != nil {
 		stepLog.Errorf("Failed to create cubebox: %v", err)
@@ -310,7 +346,6 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	snapshotPath := layout.Home
 	rsp.SnapshotPath = snapshotPath
 	cleanupSnapshotObjectsOn := func(c context.Context) {
-		layout.releaseMetadata(c)
 		cleanupCowSnapshotObjectsOn(c, stepLog, backend, memoryObject, rootfsObject)
 		layout.discardTmpDir()
 	}
@@ -371,6 +406,16 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		cleanupSnapshotObjects()
 		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
 		rsp.Ret.RetMsg = fmt.Sprintf("snapshot readiness precondition failed: %v", err)
+		return rsp, nil
+	}
+
+	// Initialize defaults before freezing guest memory. Legacy templates remain
+	// on the create-time fallback until rebuilt with this evidence.
+	envdHash, initErr := s.cubeboxMgr.initTemplateEnvd(frozenCtx, createReq, cb)
+	if initErr != nil {
+		cleanupSnapshotObjects()
+		rsp.Ret.RetCode = errorcode.ErrorCode_ExecCommandInSandboxFailed
+		rsp.Ret.RetMsg = fmt.Sprintf("initialize template envd: %v", initErr)
 		return rsp, nil
 	}
 
@@ -466,19 +511,11 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		return rsp, nil
 	}
 
-	// Collect the envd version after the snapshot rather than before. The
-	// probe exec carries the shim's internal probe exec-ID, which bypasses
-	// the app-snapshot exec gate, and both capture paths resume the guest
-	// before returning here, so the probe can still run.
-	envdVersion := s.collectEnvdVersion(ctx, sandboxID)
+	// Preserve the established post-capture version collection for every image.
+	// Only successful /init before capture certifies the memory environment.
+	envdVersion := templateEnvdVersion(createReq, s.collectEnvdVersion(ctx, sandboxID), envdHash)
 
 	stepLog.Infof("Step 5: Destroying temporary cubebox (templateID=%s)...", templateID)
-	if err := storage.ValidateStagedPackage(backend, layout.MetaWork, true); err != nil {
-		cleanupSnapshotObjects()
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = fmt.Sprintf("invalid snapshot metadata: %v", err)
-		return rsp, nil
-	}
 	destroyCtx, destroyCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer destroyCancel()
 	destroyCtx = inheritIncomingMetadata(destroyCtx, ctx)
@@ -599,6 +636,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		BuildRootfsKind:   storage.CowKindVolume,
 		RootfsSizeBytes:   rootfsObject.SizeBytes,
 		ComponentVersions: frozenVersions,
+		EnvdInitHash:      envdHash,
 		Kind:              storage.CatalogKindTemplate,
 	})
 	if catalogErr != nil {
@@ -617,15 +655,6 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		// operators notice drift between master and cubelet local view.
 		stepLog.Warnf("failed to persist snapshot catalog for %s: %v", templateID, catalogErr)
 	}
-	if err := finalizePublishedPackage(
-		ctx, stepLog, backend, templateID, snapshotPath, catalogErr == nil,
-		cleanupSnapshotObjectsOn, nil,
-	); err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = err.Error()
-		return rsp, nil
-	}
-
 	// JFS templates become eligible for cross-node use when this call succeeds.
 	// The builder must drain its writeback cache before Master publishes READY.
 	if err := waitJFSTemplateUpload(ctx, backend, templateID); err != nil {
@@ -638,6 +667,21 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	stepLog.Infof("AppSnapshot completed successfully: snapshotPath=%s", snapshotPath)
 	rsp.Ret.RetMsg = "success"
 	return rsp, nil
+}
+
+const buildJobIDMetadataKey = cubebox.BuildJobMetadata
+
+func incomingBuildJobID(ctx context.Context) string {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return ""
+	}
+	for _, v := range md.Get(buildJobIDMetadataKey) {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func inheritIncomingMetadata(dst context.Context, src context.Context) context.Context {
@@ -761,7 +805,8 @@ func prepareAppSnapshotMemoryArtifact(
 	backend, templateID string,
 	memorySizeBytes uint64,
 ) (*storage.CowSnapshotObject, string, error) {
-	created, createErr := createMemoryVolumeFor(ctx, backend, templateID, memorySizeBytes)
+	memCtx := storage.WithCubestorVolumeType(ctx, storage.CubestorVolumeTypeTemplate)
+	created, createErr := createMemoryVolumeFor(memCtx, backend, templateID, memorySizeBytes)
 	if createErr != nil {
 		return nil, "", createErr
 	}
@@ -1049,7 +1094,7 @@ func deactivateCowSnapshotObjects(ctx context.Context, stepLog *log.CubeWrapperL
 func deactivateCowSnapshotObjectsOn(ctx context.Context, stepLog *log.CubeWrapperLogEntry, backend string, memoryObject, rootfsObject *storage.CowSnapshotObject) error {
 	// Reflink objects are ordinary files and have no activation lifecycle.
 	// They were just created successfully, so calling Deactivate would only
-	// revalidate each file. S3 must still flush and release its active lvols.
+	// revalidate each file.
 	if cow.IsReflinkBackend(backend) {
 		return nil
 	}

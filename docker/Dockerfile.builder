@@ -96,22 +96,17 @@ RUN . /etc/buildenv \
         git \
         git-lfs \
         jq \
-        libaio-dev \
         libcap-dev \
         libcap-ng-dev \
-        libcmocka-dev \
-        libcunit1-dev \
         libdevmapper-dev \
         libelf-dev \
         libbpf-dev \
         libfuse3-dev \
         libglib2.0-dev \
-        libiscsi-dev \
         libjson-c-dev \
         libkeyutils-dev \
         libncurses5-dev \
         libncursesw5-dev \
-        libnuma-dev \
         libpixman-1-dev \
         libseccomp-dev \
         libssl-dev \
@@ -124,7 +119,6 @@ RUN . /etc/buildenv \
         musl-tools \
         docker.io \
         e2fsprogs \
-        nasm \
         ninja-build \
         ntfs-3g \
         patchelf \
@@ -138,9 +132,6 @@ RUN . /etc/buildenv \
         python3-pyelftools \
         python3-setuptools \
         python3-venv \
-        python3.9 \
-        python3.9-distutils \
-        python3.9-venv \
         qemu-utils \
         socat \
         sudo \
@@ -164,21 +155,6 @@ RUN . /etc/buildenv \
        apt-get install -y gcc-x86-64-linux-gnu; \
     fi \
     && rm -rf /var/lib/apt/lists/*
-
-# Python build-deps for CubeS3lvol's SPDK/DPDK.
-# The pinned SPDK needs python >= 3.9 (genrpc.py uses
-# argparse.BooleanOptionalAction) and DPDK needs meson >= 0.57.2, neither of
-# which ubuntu 20.04's stock python3.8 / apt meson (0.53.2) provides. Install
-# python3.9 and keep its toolchain in a venv that setup_dep.sh puts on its own
-# PATH, so the shared builder's /usr/bin/python3 and apt meson stay untouched
-# for the Go/Rust/kernel tracks.
-RUN /usr/bin/python3.9 -m venv /opt/s3lvol-tools \
-    && /opt/s3lvol-tools/bin/pip install --no-cache-dir \
-        meson==1.10.0 \
-        ninja==1.11.1 \
-        jinja2==3.1.4 \
-        tabulate==0.9.0 \
-        pyelftools==0.31
 
 # Install clang-14. With LLVM_MIRROR_BASE set, configure apt repo using the mirror base URL;
 # otherwise default to https://apt.llvm.org. The GPG key is vendored in
@@ -255,28 +231,6 @@ RUN . /etc/buildenv \
     && if [ -n "${openssl_dir}" ] && [ -f "${openssl_dir}/opensslconf.h" ] && [ ! -f /usr/include/openssl/opensslconf.h ]; then \
         cp "${openssl_dir}/opensslconf.h" /usr/include/openssl/opensslconf.h; \
     fi
-
-# ISA-L SVE sources on aarch64 need arm_sve.h, which Ubuntu 20.04's gcc-9
-# does not ship. gcc-10 does. Keep this off the earlier apt layer so LLVM
-# and rustup stay cacheable when only this changes.
-RUN . /etc/buildenv \
-    && if [ "$(uname -m)" = aarch64 ]; then \
-        apt-get update -o Acquire::Retries=3 \
-        && apt-get install -y --no-install-recommends gcc-10 g++-10 \
-        && rm -rf /var/lib/apt/lists/*; \
-    fi
-
-# CubeS3lvol prebuilt SPDK + AWS CRT (stamp-driven; trimmed after compile).
-COPY CubeS3lvol/setup_dep.sh /tmp/s3lvol-dep/setup_dep.sh
-COPY CubeS3lvol/patches /tmp/s3lvol-dep/patches
-RUN chmod +x /tmp/s3lvol-dep/setup_dep.sh \
-    && /tmp/s3lvol-dep/setup_dep.sh --jobs "$(nproc)" --emit-builder-prebuilt \
-    && rm -rf /tmp/s3lvol-dep
-
-ARG S3LVOL_SPDK_STAMP=unknown
-ARG S3LVOL_AWS_STAMP=unknown
-LABEL org.cubesandbox.s3lvol.spdk-stamp="${S3LVOL_SPDK_STAMP}" \
-      org.cubesandbox.s3lvol.aws-stamp="${S3LVOL_AWS_STAMP}"
 
 WORKDIR /workspace
 

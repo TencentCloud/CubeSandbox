@@ -6,10 +6,13 @@ package telnet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	jsoniter "github.com/json-iterator/go"
@@ -53,6 +56,43 @@ type ProbeConfig struct {
 
 	HttpGetRequest *http.Request
 	InstanceType   string
+
+	lastErr atomic.Pointer[error]
+}
+
+// Target returns a short human-readable description of the probe target
+// (protocol, host, port, and HTTP path when applicable).
+func (p *ProbeConfig) Target() string {
+	if p == nil {
+		return ""
+	}
+	switch p.Action {
+	case ActionTCPSocket:
+		return fmt.Sprintf("tcp %s:%d", p.Addr, p.Port)
+	case ActionHTTPGet:
+		if p.HttpGetRequest != nil && p.HttpGetRequest.URL != nil {
+			return fmt.Sprintf("http %s", p.HttpGetRequest.URL.String())
+		}
+		return fmt.Sprintf("http %s:%d", p.Addr, p.Port)
+	case ActionPing:
+		if p.PingUDP {
+			return fmt.Sprintf("ping(udp) %s", p.Addr)
+		}
+		return fmt.Sprintf("ping %s", p.Addr)
+	default:
+		return p.Addr
+	}
+}
+
+// LastError returns the most recent failed probe attempt error, if any.
+func (p *ProbeConfig) LastError() error {
+	if p == nil {
+		return nil
+	}
+	if ep := p.lastErr.Load(); ep != nil {
+		return *ep
+	}
+	return nil
 }
 
 const (
@@ -87,7 +127,7 @@ func probe(ctx context.Context, p *ProbeConfig, retCh chan error) {
 	for {
 		select {
 		case <-innerCtx.Done():
-			err = deadlineError(innerCtx.Err(), err)
+			err = deadlineError(p, innerCtx.Err(), err)
 			goto exitDetect
 		case <-ctx.Done():
 			return
@@ -104,10 +144,16 @@ func probe(ctx context.Context, p *ProbeConfig, retCh chan error) {
 				retCh <- ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "unknown probe action: %v", p.Action)
 				return
 			}
+			if err != nil {
+				e := err
+				p.lastErr.Store(&e)
+			} else {
+				p.lastErr.Store(nil)
+			}
 			log.G(ctx).Tracef("probe result %v", err)
 
 			if end {
-				retCh <- wrapError(err, errorcode.ErrorCode_PortBindingFailed)
+				retCh <- wrapProbeError(p, err, errorcode.ErrorCode_PortBindingFailed)
 				return
 			}
 
@@ -125,7 +171,7 @@ func probe(ctx context.Context, p *ProbeConfig, retCh chan error) {
 			}
 
 			if failureCnt >= p.FailureThreshold {
-				retCh <- wrapError(err, errorcode.ErrorCode_PortBindingFailed)
+				retCh <- wrapProbeError(p, err, errorcode.ErrorCode_PortBindingFailed)
 				return
 			}
 		}
@@ -138,33 +184,51 @@ exitDetect:
 	}
 
 	if failureCnt >= p.FailureThreshold || innerCtx.Err() != nil {
-		retCh <- wrapError(err, errorcode.ErrorCode_PortBindingFailed)
+		retCh <- wrapProbeError(p, err, errorcode.ErrorCode_PortBindingFailed)
 		return
 	}
 }
 
-// deadlineError keeps the last attempt's error when the probe runs out of time.
-// With the template defaults (300 attempts, 100ms apart, 30s budget) the
-// deadline usually expires just before the failure threshold, so returning the
-// bare context error hid whether the port refused, timed out or answered badly.
-func deadlineError(ctxErr, last error) error {
+// deadlineError keeps the probe target and last attempt's error when the probe
+// runs out of time. With the template defaults (300 attempts, 100ms apart, 30s
+// budget) the deadline usually expires just before the failure threshold, so
+// returning the bare context error hid which port was probed and whether it
+// refused, timed out or answered badly.
+func deadlineError(p *ProbeConfig, ctxErr, last error) error {
+	code := errorcode.ErrorCode_PortBindingFailed
+	msg := ctxErr.Error()
+	if last != nil {
+		if s, ok := ret.FromError(last); ok {
+			code = s.Code()
+		}
+		msg = fmt.Sprintf("%v, last attempt: %v", ctxErr, last)
+	}
+	if target := p.Target(); target != "" {
+		reason := "timed out"
+		if errors.Is(ctxErr, context.Canceled) {
+			reason = "canceled"
+		}
+		return ret.Errorf(code, "probe %s %s: %s", target, reason, msg)
+	}
 	if last == nil {
 		return ctxErr
 	}
-	code := errorcode.ErrorCode_PortBindingFailed
-	if s, ok := ret.FromError(last); ok {
-		code = s.Code()
-	}
-	return ret.Errorf(code, "%v, last attempt: %v", ctxErr, last)
+	return ret.Errorf(code, "%s", msg)
 }
 
-func wrapError(err error, code errorcode.ErrorCode) error {
+func wrapProbeError(p *ProbeConfig, err error, code errorcode.ErrorCode) error {
 	if err == nil {
 		return nil
 	}
-	_, ok := err.(*ret.Error)
-	if ok {
-		return err
+	target := p.Target()
+	if s, ok := ret.FromError(err); ok {
+		if target == "" || strings.Contains(s.Message(), target) {
+			return err
+		}
+		return ret.Errorf(s.Code(), "probe %s failed: %s", target, s.Message())
+	}
+	if target != "" {
+		return ret.Errorf(code, "probe %s failed: %s", target, err.Error())
 	}
 	return ret.Errorf(code, "%s", err.Error())
 }

@@ -93,7 +93,7 @@ if [[ "${actual}" != "${all_sorted}" ]]; then
 fi
 echo "ok makefile only"
 
-for required in cubevs kernelcmdline sandboxrestart snapshotmode; do
+for required in cubevs globalegress kernelcmdline sandboxrestart snapshotmode; do
 	if ! grep -qx "${required}" <<<"${all_sorted}"; then
 		fail "--all missing ${required}"
 	fi
@@ -130,9 +130,17 @@ files=(pkgs/snapshotmode/mode.go)
 assert_set "snapshotmode consumers" \
 	CubeMaster CubeTemplateCenter cubelet snapshotmode
 
+files=(pkgs/telemetry/telemetry.go)
+assert_set "telemetry consumers" \
+	CubeMaster CubeTemplateCenter cubelet telemetry
+
 files=(pkgs/kernelcmdline/policy.go)
 assert_set "kernelcmdline consumers" \
 	CubeMaster CubeTemplateCenter cubelet kernelcmdline
+
+files=(pkgs/globalegress/policy.go)
+assert_set "globalegress consumers" \
+	CubeOps OpsAgent cubelet cubevs globalegress
 
 files=(Makefile pkgs/kernelcmdline/policy.go)
 assert_set "makefile plus kernelcmdline fanout" \

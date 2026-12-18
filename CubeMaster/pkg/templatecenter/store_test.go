@@ -979,41 +979,87 @@ func TestSetTemplateAlias_ClearAllowedOnFailed(t *testing.T) {
 	assert.True(t, called, "clear on a FAILED template must reach setTemplateAliasLocked")
 }
 
-// TestIsDeadlockError covers MySQL lock-wait/deadlock numbers and PostgreSQL
+// TestIsTransientLockError covers MySQL lock-wait/deadlock numbers and PostgreSQL
 // SQLSTATEs, and confirms unrelated errors (incl. duplicate-key) are not
-// treated as retriable deadlocks.
-func TestIsDeadlockError(t *testing.T) {
-	assert.True(t, isDeadlockError(&mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"}))
-	assert.True(t, isDeadlockError(&mysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock"}))
-	assert.True(t, isDeadlockError(fmt.Errorf("claim fail: %w", &mysql.MySQLError{Number: 1213, Message: "Deadlock found"})))
-	assert.True(t, isDeadlockError(&pgconn.PgError{Code: "40P01", Message: "deadlock detected"}))
-	assert.True(t, isDeadlockError(fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: "55P03", Message: "lock not available"})))
-	assert.False(t, isDeadlockError(&mysql.MySQLError{Number: 1062, Message: "Duplicate entry"}))
-	assert.False(t, isDeadlockError(errors.New("Error 1062 (23000): Duplicate entry for key 'alias_key'")))
-	assert.False(t, isDeadlockError(errors.New("connection reset by peer")))
+// treated as retriable lock failures.
+func TestIsTransientLockError(t *testing.T) {
+	assert.True(t, isTransientLockError(&mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"}))
+	assert.True(t, isTransientLockError(&mysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock"}))
+	assert.True(t, isTransientLockError(fmt.Errorf("claim fail: %w", &mysql.MySQLError{Number: 1213, Message: "Deadlock found"})))
+	assert.True(t, isTransientLockError(&pgconn.PgError{Code: "40P01", Message: "deadlock detected"}))
+	assert.True(t, isTransientLockError(fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: "55P03", Message: "lock not available"})))
+	assert.False(t, isTransientLockError(&mysql.MySQLError{Number: 1062, Message: "Duplicate entry"}))
+	assert.False(t, isTransientLockError(errors.New("Error 1062 (23000): Duplicate entry for key 'alias_key'")))
+	assert.False(t, isTransientLockError(errors.New("connection reset by peer")))
 }
 
-func TestRetryOnceOnDeadlockRetriesThenSucceeds(t *testing.T) {
+func TestRetryTransientLockErrorRetriesThenSucceeds(t *testing.T) {
 	calls := 0
-	err := retryOnceOnDeadlock(func() error {
+	err := retryTransientLockError(context.Background(), func() error {
 		calls++
-		if calls == 1 {
+		if calls < transientLockRetryAttempts {
 			return &mysql.MySQLError{Number: 1213, Message: "Deadlock found"}
 		}
 		return nil
 	})
 	require.NoError(t, err)
-	assert.Equal(t, 2, calls)
+	assert.Equal(t, transientLockRetryAttempts, calls)
 }
 
-func TestRetryOnceOnDeadlockNonDeadlockIsNotRetried(t *testing.T) {
+func TestRetryTransientLockErrorStopsAfterRetryBudget(t *testing.T) {
 	calls := 0
-	sentinel := errors.New("not a deadlock")
-	err := retryOnceOnDeadlock(func() error {
+	deadlock := &mysql.MySQLError{Number: 1213, Message: "Deadlock found"}
+	err := retryTransientLockError(context.Background(), func() error {
+		calls++
+		return deadlock
+	})
+	assert.ErrorIs(t, err, deadlock)
+	assert.Equal(t, transientLockRetryAttempts, calls)
+}
+
+func TestRetryTransientLockErrorLimitsLockWaitTimeoutRetries(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "MySQL", err: &mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"}},
+		{name: "PostgreSQL", err: &pgconn.PgError{Code: "55P03", Message: "lock not available"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			err := retryTransientLockError(context.Background(), func() error {
+				calls++
+				return tt.err
+			})
+			assert.ErrorIs(t, err, tt.err)
+			assert.Equal(t, lockWaitTimeoutRetryAttempts, calls)
+		})
+	}
+}
+
+func TestRetryTransientLockErrorNonDeadlockIsNotRetried(t *testing.T) {
+	calls := 0
+	sentinel := errors.New("not a transient lock error")
+	err := retryTransientLockError(context.Background(), func() error {
 		calls++
 		return sentinel
 	})
 	assert.ErrorIs(t, err, sentinel)
+	assert.Equal(t, 1, calls)
+}
+
+func TestRetryTransientLockErrorStopsWhenContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	deadlock := &mysql.MySQLError{Number: 1213, Message: "Deadlock found"}
+	err := retryTransientLockError(ctx, func() error {
+		calls++
+		cancel()
+		return deadlock
+	})
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, err, deadlock)
 	assert.Equal(t, 1, calls)
 }
 

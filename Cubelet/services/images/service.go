@@ -29,14 +29,14 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/chi"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	cubeimages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 var _ images.ImagesServer = (*service)(nil)
@@ -213,18 +213,30 @@ func (s *service) CreateImage(ctx context.Context, req *images.CreateImageReques
 		CalleeAction: "CreateImage",
 	}
 
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, span := telemetry.Start(ctx, telemetry.SpanImageCreate,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-			attribute.String(telemetry.AttrArtifactID,
-				req.GetSpec().GetAnnotations()[constants.MasterAnnotationRootfsArtifactID]),
-		))
+	ctx, span := telemetry.StartGRPC(ctx, telemetry.SpanImageCreate,
+		telemetry.Str(telemetry.AttrRequestID, req.GetRequestID()),
+		telemetry.Str(telemetry.AttrArtifactID,
+			req.GetSpec().GetAnnotations()[constants.MasterAnnotationRootfsArtifactID]),
+	)
 	// Defer before recovery so it records the recovered response code.
-	defer func() { telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode())) }()
+	defer func() { span.EndCode(int(rsp.GetRet().GetRetCode())) }()
 
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
+	logFields := CubeLog.Fields{}
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		for _, v := range md.Get(cubebox.BuildJobMetadata) {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				logFields["job_id"] = trimmed
+				break
+			}
+		}
+	}
+	if artifactID := strings.TrimSpace(req.GetSpec().GetAnnotations()[constants.MasterAnnotationRootfsArtifactID]); artifactID != "" {
+		logFields["artifact_id"] = artifactID
+	}
+	if len(logFields) > 0 {
+		ctx = log.WithLogger(ctx, log.G(ctx).WithFields(logFields))
+	}
 	log.G(ctx).Errorf("CreateImageRequest:requestID=%s spec=%s", req.GetRequestID(), cubeimages.SafePrintImageSpec(req.GetSpec()))
 
 	start := time.Now()
@@ -359,6 +371,26 @@ func (s *service) destroyExt4Artifact(ctx context.Context, req *images.DestroyIm
 
 	err := ext4image.DestroyPmemArtifact(ctx, instanceType, artifactID, inUse)
 	if err == nil {
+		if volName := strings.TrimSpace(req.GetSpec().GetAnnotations()[constants.MasterAnnotationRootfsImageVolume]); volName != "" {
+			var cubestorErr error
+			if strings.EqualFold(strings.TrimSpace(req.GetSpec().GetAnnotations()[constants.MasterAnnotationRootfsImageDeactivateOnly]), "true") {
+				cubestorErr = storage.DeactivateCubestorImageVolume(ctx, volName)
+			} else {
+				cubestorErr = storage.DeleteCubestorImageVolume(ctx, volName)
+			}
+			if errors.Is(cubestorErr, storage.ErrCubestorNotConfigured) {
+				rsp.Ret.RetMsg = constants.DestroyImageCubestorNotConfiguredMsg
+			} else if cubestorErr != nil {
+				msg := strings.ToLower(cubestorErr.Error())
+				if strings.Contains(msg, "in use") || strings.Contains(msg, "is mapped") || strings.Contains(msg, "busy") {
+					rsp.Ret.RetCode = errorcode.ErrorCode_Conflict
+				} else {
+					rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+				}
+				rsp.Ret.RetMsg = fmt.Sprintf("destroy cubestor image volume %q: %v", volName, cubestorErr)
+				return rsp
+			}
+		}
 		log.G(ctx).Infof("destroyed ext4 artifact %q (instanceType=%s)", artifactID, instanceType)
 		return rsp
 	}

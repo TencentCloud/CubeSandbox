@@ -114,7 +114,7 @@ printf '%s' '{"ok":true}' | jq -r '.ok'   # 应输出 true
 
 ## 2. 安装插件与 COS 凭证
 
-> Kubernetes / Terraform 部署时，插件与 `volume-cos.conf` 等配置由用户自行按集群原生方式完成；下文以 one-click / 裸机路径为例。
+> Kubernetes 部署时，插件与 `volume-cos.conf` 等配置由用户自行按集群原生方式完成；下文以 one-click / 裸机路径为例。
 
 一键部署（one-click）会把 binary 插件分别放到 **`/usr/local/services/cubetoolbox/CubeMaster/plugin/`**（Controller）与 **`/usr/local/services/cubetoolbox/Cubelet/plugin/`**（Node），并在各目录从 `volume-cos.conf.example` 生成 `volume-cos.conf`。安装后只需在对应节点编辑凭证：
 

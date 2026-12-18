@@ -30,6 +30,8 @@ COPY pkgs/proto/ /workspace/pkgs/proto/
 COPY pkgs/sandboxrestart/ /workspace/pkgs/sandboxrestart/
 COPY pkgs/snapshotmode/ /workspace/pkgs/snapshotmode/
 COPY pkgs/kernelcmdline/ /workspace/pkgs/kernelcmdline/
+COPY pkgs/globalegress/ /workspace/pkgs/globalegress/
+COPY pkgs/telemetry/ /workspace/pkgs/telemetry/
 COPY CubeNet/ /workspace/CubeNet/
 COPY Cubelet/ /workspace/Cubelet/
 COPY examples/volume/s3/ /workspace/volume-s3/
@@ -164,5 +166,5 @@ RUN printf '{"schema_version":1,"components":{"cubelet":{"version":"%s"},"cubecl
     && "${IMAGE_ROOT}/Cubelet/bin/cubecli" --help >/dev/null \
     && "${IMAGE_ROOT}/cube-vs/network/bin/cubevsmapdump" --help >/dev/null
 
-EXPOSE 9999 9998 9966
+EXPOSE 9999 9998
 ENTRYPOINT ["/usr/local/bin/cube-mntns-init", "--", "/usr/bin/tini", "--", "/usr/local/bin/component-entrypoint.sh"]

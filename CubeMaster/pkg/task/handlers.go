@@ -141,9 +141,10 @@ func (l *localTask) acquireTask(t *Task) error {
 		return errors.New("task type not found")
 	}
 	if err := handler.Acquire(t.Ctx); err != nil {
-
 		l.backoffRetryDelay(t)
 		AddAsyncTask(t)
+		// Propagate the error so workHandler skips execution and Release() for an unacquired permit.
+		return err
 	}
 	return nil
 }
@@ -306,7 +307,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 			_, nodeOK = localcache.GetNodesByIp(hostIP)
 		}
 		// Recompute inside the lock: the queued task may predate a move.
-		nodeLost := taskNodeMarkedDown(t.NodeID, hostIP)
+		nodeLost := localcache.IsNodeMarkedDown(t.NodeID, hostIP)
 		authNodeID := t.NodeID
 
 		switch {
@@ -331,7 +332,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 				hostIP = authIP
 				callEp = cubeletAddrFn(authIP)
 				authNodeID = authID
-				nodeLost = taskNodeMarkedDown(authNodeID, hostIP)
+				nodeLost = localcache.IsNodeMarkedDown(authNodeID, hostIP)
 				_, nodeOK = localcache.LookupNode(authNodeID, hostIP)
 			}
 		}
@@ -568,20 +569,6 @@ func purgeEvacuationRouteEvictions(ctx context.Context, evictions []localcache.R
 			log.G(ctx).Errorf("evacuation failover: purge CubeProxy cache of displaced sandbox %s: %v", ev.SandboxID, err)
 		}
 	}
-}
-
-// taskNodeMarkedDown reports the node's down disposition.
-func taskNodeMarkedDown(nodeID, hostIP string) bool {
-	if nodeID != "" {
-		if n, ok := localcache.GetNode(nodeID); ok && n != nil {
-			return n.IsMarkedDown()
-		}
-		return false
-	}
-	if n, ok := localcache.GetNodesByIp(hostIP); ok && n != nil {
-		return n.IsMarkedDown()
-	}
-	return false
 }
 
 // taskAuthoritativeHost reads the shared route under the breaker.

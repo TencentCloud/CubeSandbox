@@ -80,21 +80,93 @@ func (svc *NodeService) clusterQuotaDefault(ctx context.Context) (*float64, erro
 	return sentinel.PausedReleaseRatio, nil
 }
 
+// BootstrapClusterPausedRatio seeds the cluster default sentinel row ("*") once
+// on a fresh cluster when ratio is set and > 0. Existing clusters (sentinel
+// already present, or nodes already registered without a sentinel) are left
+// untouched so upgrades never silently change an existing cluster's policy.
+func (svc *NodeService) BootstrapClusterPausedRatio(ctx context.Context, ratio *float64) error {
+	if ratio == nil {
+		return nil
+	}
+	r := *ratio
+	if math.IsNaN(r) || math.IsInf(r, 0) || r < 0 || r > 1 {
+		return fmt.Errorf("%w: paused_release_ratio must be in [0,1], got %v", ErrQuotaValidation, r)
+	}
+	if r == 0 {
+		return nil
+	}
+
+	if _, err := svc.store.GetQuotaSpec(ctx, store.ClusterQuotaSentinelID); err == nil {
+		return nil
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+
+	regs, err := svc.store.ListRegistrations(ctx)
+	if err != nil {
+		return err
+	}
+	if len(regs) > 0 {
+		// Existing cluster upgraded from a release that had no default ratio:
+		// stamp a NULL sentinel so future restarts never re-bootstrap even if
+		// all current nodes are later replaced.
+		preserve := &store.NodeQuotaSpec{
+			NodeID:    store.ClusterQuotaSentinelID,
+			Revision:  1,
+			UpdatedBy: "upgrade-preserve",
+		}
+		if err := svc.store.CreateQuotaSpecIfAbsent(ctx, preserve); err != nil {
+			if errors.Is(err, store.ErrQuotaSpecExists) {
+				return nil // another replica initialized the sentinel first
+			}
+			return err
+		}
+		svc.recordClusterQuotaAudit(ctx, "upgrade-preserve", nil, nil, &model.QuotaPropagation{})
+		logging.G(ctx).Infof("nodemgmt: skipping default paused_release_ratio bootstrap on existing cluster (registered_nodes=%d); preserving unset default (0)", len(regs))
+		return nil
+	}
+
+	val := r
+	sentinel := &store.NodeQuotaSpec{
+		NodeID:             store.ClusterQuotaSentinelID,
+		PausedReleaseRatio: &val,
+		Revision:           1,
+		UpdatedBy:          "bootstrap",
+	}
+	if err := svc.store.CreateQuotaSpecIfAbsent(ctx, sentinel); err != nil {
+		if errors.Is(err, store.ErrQuotaSpecExists) {
+			return nil // another replica bootstrapped first
+		}
+		return err
+	}
+	svc.recordClusterQuotaAudit(ctx, "bootstrap", nil, &val, &model.QuotaPropagation{})
+	logging.G(ctx).Infof("nodemgmt: bootstrapped cluster default paused_release_ratio=%g", val)
+	return nil
+}
+
 // ensureClusterRow registers a cluster-managed spec row for a node when a
 // cluster default exists and the node has no row yet; pull reconcile then
 // covers the node's ratio. Called on registration and cluster default writes.
-func (svc *NodeService) ensureClusterRow(ctx context.Context, nodeID string) {
+// Returns the node's inheriting spec row and cluster default when the node
+// follows the cluster default (newly created or pre-existing with NULL ratio).
+func (svc *NodeService) ensureClusterRow(ctx context.Context, nodeID string) (*store.NodeQuotaSpec, *float64) {
 	defaultRatio, err := svc.clusterQuotaDefault(ctx)
 	if err != nil || defaultRatio == nil {
-		return
+		return nil, nil
 	}
 	row := &store.NodeQuotaSpec{NodeID: nodeID, Revision: 1, UpdatedBy: "cluster"}
 	if err := svc.store.CreateQuotaSpecIfAbsent(ctx, row); err != nil {
 		if errors.Is(err, store.ErrQuotaSpecExists) {
-			return // a row (node- or cluster-managed) already exists
+			existing, getErr := svc.store.GetQuotaSpec(ctx, nodeID)
+			if getErr != nil || existing == nil || existing.PausedReleaseRatio != nil {
+				return nil, nil
+			}
+			return existing, defaultRatio
 		}
 		logging.G(ctx).Warnf("nodemgmt: ensure cluster row failed: node=%s: %v", nodeID, err)
+		return nil, nil
 	}
+	return row, defaultRatio
 }
 
 // GetClusterQuotaDefaults returns the cluster-wide paused-release-ratio

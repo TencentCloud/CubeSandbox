@@ -18,10 +18,12 @@ split("\n")[:-1]
       elif . == "blobstore" then "Blobstore"
       elif . == "redisx" then "Redis Cluster"
       elif . == "kernelcmdline" then "Kernel Cmdline"
+      elif . == "globalegress" then "Global Egress"
       elif . == "cubelet" then "Cubelet"
       elif . == "cubevs" then "CubeVS"
       elif . == "sandboxrestart" then "Sandbox Restart"
       elif . == "snapshotmode" then "Snapshot Mode"
+      elif . == "telemetry" then "Telemetry"
       elif . == "agent" then "Agent"
       elif . == "hypervisor" then "Hypervisor"
       elif . == "volume-s3" then "S3 Volume Plugin"
@@ -47,10 +49,12 @@ split("\n")[:-1]
       elif . == "blobstore" then "blobstore-test"
       elif . == "redisx" then "redisx-test"
       elif . == "kernelcmdline" then "kernelcmdline-test"
+      elif . == "globalegress" then "globalegress-test"
       elif . == "cubelet" then "cubelet-test"
       elif . == "cubevs" then "cubevs-test"
       elif . == "sandboxrestart" then "sandboxrestart-test"
       elif . == "snapshotmode" then "snapshotmode-test"
+      elif . == "telemetry" then "telemetry-test"
       elif . == "agent" then "agent-test"
       elif . == "hypervisor" then "hypervisor-test"
       elif . == "volume-s3" then "cube-volume-s3-test"
@@ -62,7 +66,7 @@ split("\n")[:-1]
       else error("unsupported component: " + .)
       end
     ),
-    requires_builder: (. != "CubeProxy" and . != "cubelog" and . != "cubedb" and . != "blobstore" and . != "redisx" and . != "kernelcmdline" and . != "proto" and . != "cubebench" and . != "cubeegress" and . != "sandboxrestart" and . != "snapshotmode"),
+    requires_builder: (. != "CubeProxy" and . != "cubelog" and . != "cubedb" and . != "blobstore" and . != "redisx" and . != "kernelcmdline" and . != "globalegress" and . != "proto" and . != "cubebench" and . != "cubeegress" and . != "sandboxrestart" and . != "snapshotmode" and . != "telemetry"),
     run_mode: "root_make"
   })
 | [
@@ -85,6 +89,12 @@ split("\n")[:-1]
           ($component + {
             display_name: "CubeTemplateCenter Docker",
             make_target: "test-docker",
+            requires_builder: false,
+            run_mode: "cubetemplatecenter_host"
+          }),
+          ($component + {
+            display_name: "CubeTemplateCenter LayerStream",
+            make_target: "test-layerstream",
             requires_builder: false,
             run_mode: "cubetemplatecenter_host"
           })

@@ -38,7 +38,7 @@ func TestRestartWaitsForReplacement(t *testing.T) {
 				juice.Name, juice.UID = "storage", "juice"
 				juice.Annotations[storageBackendKey] = "jfs"
 				target = juice
-				other := &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "other-storage", Namespace: "test", UID: "other", Annotations: map[string]string{storageBackendKey: "s3"}}}
+				other := &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "other-storage", Namespace: "test", UID: "other", Annotations: map[string]string{storageBackendKey: "cubestor"}}}
 				otherPod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "other-storage-0", Namespace: "test", UID: "other-pod", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(other, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}, Status: core.PodStatus{Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}}}
 				objects = append(objects, juice, other, otherPod)
 			}
@@ -67,7 +67,7 @@ func TestRestartWaitsForReplacement(t *testing.T) {
 				if juice != nil {
 					live[juiceComponent] = juice
 					live["other-storage"] = &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "other-storage", Namespace: "test", UID: "other",
-						Annotations: map[string]string{storageBackendKey: "s3"}}}
+						Annotations: map[string]string{storageBackendKey: "cubestor"}}}
 				}
 				if err := c.reconcileRestart(ctx, options, node, current, live, current.Annotations[restartOperationKey]); err != nil {
 					t.Fatal(err)
@@ -359,7 +359,7 @@ func TestPVMTaintIsObservedOnLaterPrepare(t *testing.T) {
 	zero := int32(0)
 	retired := cubestor.DeepCopy()
 	retired.Name, retired.UID = "retired", "retired"
-	retired.Annotations = map[string]string{storageBackendKey: "s3"}
+	retired.Annotations = map[string]string{storageBackendKey: "cubestor"}
 	retired.Spec.Replicas = &zero
 	pod := func(set *apps.StatefulSet, uid types.UID, deleting bool) *core.Pod {
 		item := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: set.Name + "-0", Namespace: "test", UID: uid, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}, Status: core.PodStatus{Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}}}

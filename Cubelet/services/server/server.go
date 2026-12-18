@@ -315,13 +315,6 @@ func (s *Server) ServeHttp(l net.Listener) error {
 	}
 	log.G(context.Background()).Infof("ServeHttp: Serve metrics")
 
-	handlers, err = appendHttpHandlers(handlers, serveSNHost())
-	if err != nil {
-		return fmt.Errorf("failed to append http handlers for serveSNHost: %s", err.Error())
-	}
-
-	log.G(context.Background()).Infof("ServeHttp: Serve snhost.")
-
 	// Plugin HTTP handlers are appended after built-in endpoints so path conflicts
 	// are detected against the complete Cubelet HTTP surface.
 	handlers, err = appendHttpHandlers(handlers, s.httpHandlers)

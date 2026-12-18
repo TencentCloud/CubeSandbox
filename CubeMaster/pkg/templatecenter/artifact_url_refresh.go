@@ -43,7 +43,7 @@ import (
 //
 // CREDENTIALS
 // -----------
-// The same deployment-wide CUBE_S3_* variables TC / cubelet / s3lvol read
+// The same deployment-wide CUBE_S3_* variables TC / cubelet read
 // (one-click exports them from .one-click.env to every unit; the chart
 // passes them via .Values.global.env). When they are absent here the stored
 // URL is returned unchanged -- correct for local-disk artifacts (empty URL)

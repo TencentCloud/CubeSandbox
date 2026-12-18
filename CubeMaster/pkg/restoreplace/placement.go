@@ -4,9 +4,10 @@
 
 // Package restoreplace implements the CubeMaster §3.1 restore placement tree
 // shared by Pause Resume and from-snapshot Create: origin node first; leave
-// the origin only when staying would fail and the snapshot is S3
+// the origin only when staying would fail and the shared-backend snapshot is
 // remote_ready. Cross-node memory restore requires the origin cpuid_hash; when
-// the origin declares a machine-type label the target must share it and the
+// a source machine type is recorded (live while the origin is in the node view,
+// frozen at capture once it is gone) the target must share it and the
 // host_kernel_release comparison is skipped, otherwise both cpuid_hash and
 // host_kernel_release must match.
 package restoreplace
@@ -14,6 +15,7 @@ package restoreplace
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -54,15 +56,17 @@ type Input struct {
 	InstanceType        string
 	ReqRes              *selctx.RequestResource
 	RequestedScope      []string
-	// PinToOrigin forbids cross-node restore even when the snapshot is S3
-	// remote_ready (e.g. host-mount is bound to the origin host path).
+	// PinToOrigin forbids cross-node restore even when the shared-backend
+	// snapshot is remote_ready (e.g. host-mount is bound to the origin host path).
 	PinToOrigin bool
 	// Kind is MemoryRestore for pause/rollback/from-full-snapshot and
 	// FilesystemColdBoot for a create from a filesystem-only snapshot.
 	Kind Kind
-	// SourceMachineType is the source node's machine-type label value. When
-	// set, candidates must share this label and the source cpuid_hash; the
-	// host_kernel_release comparison is skipped.
+	// SourceMachineType is the recorded machine-type label of the restore source:
+	// the live value while the origin is in the node view and non-empty,
+	// otherwise the value frozen at capture. When set, candidates must share
+	// this label and the source cpuid_hash; the host_kernel_release comparison
+	// is skipped.
 	SourceMachineType string
 	// Nodes already rejected for this restore.
 	ExcludeNodes []string
@@ -81,6 +85,11 @@ type compatibleCandidate struct {
 	NodeIP string
 }
 
+// ErrScopeUnsatisfiable indicates that the caller's requested distribution_scope
+// cannot be satisfied given the snapshot's placement constraints or compatible
+// node set (client-visible conflict rather than an internal scheduler failure).
+var ErrScopeUnsatisfiable = errors.New("requested distribution_scope cannot be satisfied")
+
 var (
 	lookupNodeFn                = defaultLookupNode
 	selectNodeFn                = defaultSelectNode
@@ -91,7 +100,9 @@ var (
 	queryHostFactCandidatesFn   = nodemeta.QueryHostFactCandidates
 )
 
-func crossNodeBlockedReason(in Input) string {
+// CrossNodeBlockedReason returns a human-readable reason why in cannot restore
+// cross-node, or "" when cross-node restore is permitted.
+func CrossNodeBlockedReason(in Input) string {
 	if in.PinToOrigin {
 		return "host-mount"
 	}
@@ -102,8 +113,8 @@ func crossNodeBlockedReason(in Input) string {
 	return ""
 }
 
-// CanCrossNode is §3.1 steps 1–3: only s3 / jfs snapshots whose sync
-// finished (remote_status=ready) may leave the origin.
+// CanCrossNode is §3.1 steps 1–3: only jfs / cubestor snapshots whose
+// sync finished (remote_status=ready) may leave the origin.
 func CanCrossNode(backend, remoteStatus string) bool {
 	if !constants.IsRemoteTrackedBackend(backend) {
 		return false
@@ -141,10 +152,14 @@ func Decide(ctx context.Context, in Input) (*Placement, error) {
 		originDesc = "unknown"
 	}
 
-	if reason := crossNodeBlockedReason(in); reason != "" {
+	if reason := CrossNodeBlockedReason(in); reason != "" {
 		if origin == nil {
 			return nil, fmt.Errorf("origin node unavailable for %s and snapshot cannot restore cross-node (%s)",
 				strings.TrimSpace(in.SnapshotID), reason)
+		}
+		if len(in.RequestedScope) > 0 && !nodeInRequestedScope(origin, in.RequestedScope) {
+			return nil, fmt.Errorf("%w: origin node %s is excluded by distribution_scope and snapshot cannot restore cross-node (%s)",
+				ErrScopeUnsatisfiable, originDesc, reason)
 		}
 		return nil, fmt.Errorf("origin node %s cannot schedule %s and snapshot cannot restore cross-node (%s)",
 			originDesc, strings.TrimSpace(in.SnapshotID), reason)
@@ -221,16 +236,21 @@ func Decide(ctx context.Context, in Input) (*Placement, error) {
 		}
 	}
 	if len(scope) == 0 {
+		var msg string
 		if in.Kind == FilesystemColdBoot {
-			return nil, fmt.Errorf("no healthy node for cross-node cold boot of %s",
+			msg = fmt.Sprintf("no healthy node for cross-node cold boot of %s",
+				strings.TrimSpace(in.SnapshotID))
+		} else if strings.TrimSpace(in.SourceMachineType) != "" {
+			msg = fmt.Sprintf("no compatible node for cross-node restore of %s (machine type %q and cpuid match)",
+				strings.TrimSpace(in.SnapshotID), in.SourceMachineType)
+		} else {
+			msg = fmt.Sprintf("no compatible node for cross-node restore of %s (cpuid_hash/kernel match)",
 				strings.TrimSpace(in.SnapshotID))
 		}
-		if strings.TrimSpace(in.SourceMachineType) != "" {
-			return nil, fmt.Errorf("no compatible node for cross-node restore of %s (machine type %q and cpuid match)",
-				strings.TrimSpace(in.SnapshotID), in.SourceMachineType)
+		if len(in.RequestedScope) > 0 {
+			return nil, fmt.Errorf("%w: %s", ErrScopeUnsatisfiable, msg)
 		}
-		return nil, fmt.Errorf("no compatible node for cross-node restore of %s (cpuid_hash/kernel match)",
-			strings.TrimSpace(in.SnapshotID))
+		return nil, errors.New(msg)
 	}
 
 	selected, err := selectNodeFn(ctx, in.InstanceType, cloneReqResForCrossNode(in.ReqRes, scope), scope)
@@ -428,6 +448,12 @@ func nodeInRequestedScope(n *node.Node, scope []string) bool {
 		return false
 	}
 	return scopeAllows(n.ID(), n.HostIP(), scope)
+}
+
+// ScopeAllows reports whether nodeID or nodeIP matches any non-empty entry in
+// scope. An empty scope permits every node.
+func ScopeAllows(nodeID, nodeIP string, scope []string) bool {
+	return scopeAllows(nodeID, nodeIP, scope)
 }
 
 func scopeAllows(nodeID, nodeIP string, scope []string) bool {

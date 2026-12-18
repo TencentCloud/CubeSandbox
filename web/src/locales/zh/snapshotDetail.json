@@ -24,7 +24,7 @@
     "instanceType": "实例类型",
     "snapshotID": "快照 ID",
     "displayName": "名称",
-    "remoteStatus": "S3 同步状态",
+    "remoteStatus": "远端同步状态",
     "notSynced": "未同步",
     "lastError": "错误信息",
     "node": "节点",

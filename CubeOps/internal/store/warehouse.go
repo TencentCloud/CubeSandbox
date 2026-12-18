@@ -445,8 +445,8 @@ func (s *Store) ListNodePreinstallWork(ctx context.Context, nodeID string, stale
 func (s *Store) AckPreinstallJob(ctx context.Context, id, nodeID, status, errMsg string) error {
 	res := s.db.WithContext(ctx).Exec(
 		`UPDATE t_component_preinstall_job SET status = ?, error = ?, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND node_id = ?`,
-		status, nullIfEmpty(errMsg), id, nodeID,
+		 WHERE id = ? AND node_id = ? AND status <> ?`,
+		status, nullIfEmpty(errMsg), id, nodeID, PreinstallCancelled,
 	)
 	if res.Error != nil {
 		return fmt.Errorf("ack preinstall job: %w", res.Error)

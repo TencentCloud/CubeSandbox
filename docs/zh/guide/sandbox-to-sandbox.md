@@ -149,8 +149,7 @@ B 用按上文声明了服务端口的模板创建。调用方在 Host 头里指
   `get_exposed_port_endpoint` / `GET /sandboxes/{id}/exposed-ports/{port}`
   返回 **403**。安装时开启：
   - one-click：在 `.env` 中设置 `CUBE_API_ALLOW_GET_HOST_PORT=true`；
-  - Helm：设置 `controlPlane.api.allowGetHostPort: true`；
-  - 腾讯云 Terraform：设置 `TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT=true`。
+  - Helm：设置 `controlPlane.api.allowGetHostPort: true`。
 
 > **这不是安全边界。** 该开关只决定 API 是否返回 `nodeIP:hostPort` 地址，
 > 并不会关闭 hostPort：CubeVS 接受任何能访问节点 IP 的来源发往 hostPort
@@ -173,9 +172,9 @@ endpoint = sandbox_b.get_exposed_port_endpoint(8080)
 CubeProxy Host 路由——host-local 流量不经过 from_world/hairpin DNAT 路径。
 Go / Node SDK 同样有 `GetExposedPortEndpoint` / `getExposedPortEndpoint`。
 
-**节点版本要求**：同节点沙箱互访依赖含 hairpin 的 CubeVS（与本 API 同版本
-发布）。旧节点没有同节点访问能力（既无 hostPort 也无 tap 直连），升级节点
-即可获得，调用方无需改代码。
+**节点版本与平台全局策略要求**：同节点沙箱互访依赖含 hairpin 的 CubeVS（与本 API 同版本发布）。旧节点没有同节点访问能力（既无 hostPort 也无 tap 直连），升级节点即可获得，调用方无需改代码。
+
+> **hairpin 与[平台全局出网策略](./network-policy.md#平台全局出网策略)**：若 `deny_enabled=true` 且 `deny_out` 覆盖节点 IP，仅在沙箱侧放行无法恢复访问。全局放行 `<nodeIP>:<hostPort>:tcp` 会允许**所有沙箱**访问该端点，即使全局拒绝关闭，也会覆盖沙箱规则。全局规则均未作判定时才按发起方沙箱策略处理。系统不会自动添加节点地址。
 
 HTTP 兜底（CubeAPI 转发到 CubeMaster）：
 

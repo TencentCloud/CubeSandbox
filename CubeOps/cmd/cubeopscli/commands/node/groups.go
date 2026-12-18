@@ -5,7 +5,6 @@ package node
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -102,11 +101,9 @@ func groupsAction(c *cli.Context) error {
 // fetchSchedulerNodes wires the server list and fetches every node from the
 // CubeOps internal endpoint, sorted by node id.
 func fetchSchedulerNodes(c *cli.Context) ([]*model.SchedulerNode, error) {
-	serverList = getServerAddrs(c)
-	if len(serverList) == 0 {
-		return nil, errors.New("no server addr")
+	if err := initNodeHTTP(c); err != nil {
+		return nil, err
 	}
-	port = c.GlobalString("port")
 	requestID := uuid.New().String()
 	host, err := pickHost()
 	if err != nil {

@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -19,8 +23,19 @@ import (
 
 func TestReconcileRolloutAndRetirement(t *testing.T) {
 	ctx := context.Background()
+	ops := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/delete-check"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"isolated": true, "can_delete": true})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/internal/v1/nodes/"):
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ops.Close()
 	config := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "config", UID: "template"}, Data: map[string]string{
-		"settings.json":     `{"workloads":[{"name":"cube-node","namePrefix":"cube-node","nodeSelector":{"compute":"true"}}],"serviceName":"headless","computeNodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}},"deleteOnUnlabel":true,"ipClaimCleanup":"tke-vpcipclaim"}`,
+		"settings.json":           fmt.Sprintf(`{"workloads":[{"name":"cube-node","namePrefix":"cube-node","nodeSelector":{"compute":"true"}}],"serviceName":"headless","computeNodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":%q,"masterEndpoint":%q,"upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}},"deleteOnUnlabel":true,"ipClaimCleanup":"tke-vpcipclaim"}`, ops.URL, ops.URL),
 		"template-cube-node.yaml": `{"metadata":{"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"old","imagePullPolicy":"Never"}]}}`,
 	}}
 	first := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"compute": "true"}}}

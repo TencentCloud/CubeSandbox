@@ -63,6 +63,22 @@ cubemastercli tpl create-from-image \
 
 The same field on `POST /templates` is `user`. The template build stays privileged so the guest can set up its devices; only the container process user changes.
 
+`--host` adds `/etc/hosts` entries for every sandbox created from the template. Repeat it to add names. Commas share one address, and IPv6 addresses use brackets — quote them so the shell keeps the brackets (unquoted `[...]` is a glob pattern in zsh and fails with `no matches found`). `POST /templates` sends the same list as `hosts`: `[{"ip":"10.0.0.8","hostnames":["registry.internal"]}]`. Cubelet writes the file when the sandbox starts. The names are not stored in the rootfs, and they do not change `template_spec_fingerprint`. Names may not contain spaces, tabs, `:`, `#` or control characters; those would change how `/etc/hosts` is parsed.
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
+  --writable-layer-size 1G \
+  --host      registry.internal:10.0.0.8 \
+  --host      'git.internal:[2001:db8::1]'
+```
+
+::: warning `/etc/hosts` names are not domain `allow_out` entries
+Names from `--host` / `hosts` resolve inside the sandbox and never leave as DNS queries. CubeVS learns domain `allow_out` entries, port-scoped domain entries, and L7 `rules` `host` / `sni` targets only from outbound DNS A answers, so listing one of these names in `allow_out` does not allow traffic to it.
+
+Allow the address itself: an IPv4 address, a CIDR, or a port-scoped IP such as `10.0.0.8:443:tcp`. While `allow_internet_access` stays on, the built-in internal CIDRs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and the others listed under [network policy](../network-policy.md#configuration-syntax)) stay denied until that IP is named in `allow_out`.
+:::
+
 ::: details Advanced: Custom Guest Kernel Parameters (`--kernel-cmdline-append`)
 
 If you need to tune guest memory reclaim behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
@@ -74,7 +90,7 @@ cubemastercli tpl create-from-image \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
 
-For full configuration examples, DAMON monitor region behavior, and caveats with dynamic memory resize, see [Guest Memory Reclaim](../memory-reclaim.md).
+For full configuration examples, DAMON monitor region behavior, and caveats with dynamic memory resize, see [Sandbox Memory Optimization & Reclaim](../memory-reclaim.md).
 
 :::
 
@@ -157,7 +173,7 @@ Key output fields:
 | `distribution` | `N/M ready` — how many cluster nodes have received the artifact. |
 | `artifact_id` | Stable ID of the built rootfs artifact. |
 | `artifact_sha256` | SHA-256 digest of the rootfs artifact for integrity verification. |
-| `template_spec_fingerprint` | Key for reusing a built rootfs (`artifact_id`). Determined by the source image digest, `--user`, CubeEgress CA, and injected `envd`; templates differing only in other settings (`--cpu`/`--memory`, `--cmd`/`--arg`, `--env`, `--probe`, `--expose-port`, `--network-type`, `--dns`, `--writable-layer-size`, lifecycle hooks, etc.) share the same `artifact_id`. |
+| `template_spec_fingerprint` | Key for reusing a built rootfs (`artifact_id`). Determined by the source image digest, `--user`, CubeEgress CA, and injected `envd`; templates differing only in other settings (`--cpu`/`--memory`, `--cmd`/`--arg`, `--env`, `--probe`, `--expose-port`, `--network-type`, `--dns`, `--host`, `--writable-layer-size`, lifecycle hooks, etc.) share the same `artifact_id`. |
 
 > During `BUILDING_EXT4`, building and uploading the rootfs image can take several minutes while overall `progress` remains at `40%`. `tpl watch` displays the active sub-step inline next to `BUILDING_EXT4` (or as `step=...` in non-interactive logs), and `tpl status` prints it as `build_step:` so you can see the build is still making progress.
 
@@ -169,6 +185,47 @@ If you only want a one-shot status check without blocking:
 cubemastercli tpl status --job-id <job_id>
 ```
 
+
+### Inspect build logs
+
+Use `tpl watch` for phase progress, `tpl status` for failure diagnostics and hints, and `tpl logs -f` for live container output. Add `--node` to select a node by ID or IP.
+
+Use the job ID returned by the build command. The filters are case-sensitive. Set `--component` to `CubeMaster`, `CubeTemplateCenter`, `Cubelet` or `container`, and `--level` to `info`, `warn` or `error`.
+
+```bash
+cubemastercli tpl logs --job-id <job_id> -f
+cubemastercli tpl logs --job-id <job_id> --node <node_id_or_ip> --component container --level error
+```
+
+If a build fails or only some replicas are ready (`PARTIALLY_READY`), the final `tpl watch` summary, `tpl status` and `tpl build-status --build-id <build_id>` show available diagnostics. These can include the failing step, node, timeout budget and recent stderr lines. For example, a bad interpreter containing `^M` usually means the entrypoint script needs LF line endings. Check the script in the image before increasing the timeout.
+
+`GET /templates/{templateID}/builds/{buildID}/logs` returns structured `events`, formatted `lines`, `nextCursor`, `hasMore` and `availability`. Pass `nextCursor` as `since` for the next page. Use the same filters across pages. The default page size is 100 and the maximum is 500. Use `follow=1` for server-sent events. Each `build` event carries one page. After draining available pages, the stream polls every two seconds. It closes after two minutes or when the last terminal page arrives. To continue following a running build, reconnect with the last `nextCursor` as `since`.
+
+```python
+from cubesandbox import Template
+
+diagnostics = Template.get_build_status(template_id, build_id).diagnostics
+if diagnostics:
+    print(diagnostics)
+
+page = Template.get_build_logs(template_id, build_id, component="container")
+while True:
+    for line in page["lines"]:
+        print(line)
+    for event in page.get("live", []):
+        print(event["message"])
+    if not page["hasMore"]:
+        break
+    page = Template.get_build_logs(
+        template_id, build_id, component="container", since=page["nextCursor"]
+    )
+```
+
+`page["lines"]` contains persisted log lines, including failure output once the build finishes. During a build, `page["live"]` contains the current snapshot when available. Replace the previous snapshot on each poll. Only persisted `events` advance the cursor. Their timestamps describe when Master recorded the result, not when the container wrote each line.
+
+Cubelet reads only output written during this attempt, up to 8 KiB and 16 lines per stream, with a 512-byte limit per line. It masks values of credential-like environment variables at any length and other environment values of at least 8 bytes, except absolute paths and numbers. It also filters common credential and private key patterns. Avoid printing secrets. A query covers at most 16 active nodes. Use `node` to select a specific node.
+
+Master stores failure tails for up to 16 replicas in the existing job result. They expire with that record. Successful builds keep no permanent container output. Check `availability` for truncated, rotated, empty or unavailable output. Older Cubelets can still build and report `unsupported` for the log query.
 
 ## Step 4 — Use the Template
 
@@ -313,5 +370,6 @@ are.
 | `phase: PULLING` stuck for a long time | Image pull slow or registry unreachable from cluster nodes | Check network/firewall; for private registries add `--registry-username` / `--registry-password` |
 | Plain HTTP registry pull fails (`server gave HTTP response to HTTPS client`) | Image ref is missing the `http://` prefix | Use `http://harbor.internal:5000/ns/app:tag` |
 | `status: FAILED` in `BUILDING_EXT4` | Build error (disk full, Dockerfile issue, etc.) | Re-run `tpl status --job-id <id> --json` and inspect `last_error` |
+| Failure or timeout in `CREATING_TEMPLATE` | The entrypoint failed or the readiness probe timed out | Run `tpl status --job-id <id>` for the failing step and hint, then `tpl logs --job-id <id> --node <node_id_or_ip>` to inspect the affected node |
 | `distribution: 0/N ready` after READY | Artifact distribution still in progress (normal briefly) | Wait and re-run `tpl info`; if stuck check Cubelet logs on target nodes |
 | Sandbox readiness probe keeps failing after startup | The service is not listening on the expected port/path, or the HTTP server started before the service was fully ready | Ensure the HTTP server starts only after the application is fully ready, and verify that `--probe-path` is correct |

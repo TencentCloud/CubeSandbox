@@ -5,10 +5,10 @@ Volume lifecycle and device attach/detach — without going through the daemon.
 Run `cubestorcli --help` for the full command list and `cubestorcli <command> --help` for per-command options. Global options may appear before or after the subcommand.
 
 ```
-Global: --debug  --quiet  --config FILE
+Global: --debug  --quiet  --config FILE  --error-format text|json
 ```
 
-`--config` (alias `-c`) sets the default directories, selects `overlay` vs `local` for volume commands, and selects `nbd` vs `nvme` for `attach`. `--frontend nbd|nvme` is a global override that takes precedence over the config file (it is omitted from the short overview help). Without a config or `--frontend`, `attach` defaults to NVMe. `detach` detects NBD vs NVMe from the device path. The `CUBESTOR_FRONTEND` environment variable also accepts `nbd` or `nvme`.
+`--config` (alias `-c`) sets the default directories, selects `overlay` vs `local` for volume commands, and selects `nbd`, `nvme`, or `ublk` for `attach`. `--frontend nbd|nvme|ublk` is a global override that takes precedence over the config file (it is omitted from the short overview help). Without a config or `--frontend`, `attach` defaults to NVMe. `detach` detects NBD, NVMe, or ublk from the device path. The `CUBESTOR_FRONTEND` environment variable also accepts `nbd`, `nvme`, or `ublk`. `--error-format text|json` (or `CUBESTORCLI_ERROR_FORMAT=text|json`, with the CLI flag taking precedence) switches stderr error diagnostics to single-line JSON for control-plane callers; see [Exit status and error format](#exit-status-and-error-format).
 
 `--debug` prints elapsed timings to stderr when a command finishes. `--quiet` suppresses success messages for `create`, `import`, `clone`, `prepare`, `sync`, `delete`, `mark-shared`, `export`, `flush`, and `detach`, and keeps only the final summary for `reclaim`. `resize` produces no output on success. Errors always go to stderr. `info`, `list`, `devices`, `stats`, `check`, `diff`, and `attach` print their output normally.
 
@@ -23,9 +23,97 @@ cubestorcli --config cubestord.conf local list volume
 
 When neither `--config` nor a backend prefix is given, volume commands default to `overlay` and directories must be supplied explicitly.
 
+## Exit status and error format
+
+Success is `0`. Command errors write a diagnostic to stderr and exit with the positive Linux `errno` (`1..=125`; values outside that range fall back to `EIO`, `5`), avoiding shell-reserved status codes (`126`, `127`, and `128 + signal`). For example, `ENOENT` is `2`, `EBUSY` is `16`, `EEXIST` is `17`, and `EINVAL` is `22`.
+
+`diff` follows standard system `diff` semantics: `0` when logical content matches, `1` when content differs, and `>1` (Linux `errno`, with `EPERM` mapped to `EACCES`) on error. `check` keeps its existing result codes: `0` for clean or repaired, `1` for outstanding repairable issues, and `2` for unrecoverable damage. Because `check` command errors still exit with the raw Linux `errno`, `EPERM` (`1`) and `ENOENT` (`2`) overlap those result codes; callers that must distinguish command failures from check findings should inspect stdout (which receives the check report) and stderr (which receives command diagnostics) rather than relying on the exit status alone.
+
+### Structured JSON errors (`--error-format`)
+
+Because a single Linux `errno` can arise from distinct failure causes (for example, `ENOENT` may mean a missing `--config` file, a missing volume, a missing `import`/`clone` source, a missing daemon socket, or an unattached export in `detach`), `cubestorcli` accepts a global `--error-format=text|json` option (or the `CUBESTORCLI_ERROR_FORMAT=text|json` environment variable; the CLI flag overrides the environment variable).
+
+- `text` (default): prints `cubestorcli: <message>` to stderr (unchanged).
+- `json`: prints a single-line JSON object to stderr on command failure while leaving stdout and the process exit code unchanged (debug timing lines are suppressed on error so stderr remains a single valid JSON object). Non-error result codes such as `diff` exit `1` (content differs) and `check` exit `1`/`2` (check report findings) are not command failures and emit no JSON object on stderr:
+
+```json
+{"version":1,"code":"VOLUME_NOT_FOUND","errno":2,"errno_name":"ENOENT","command":"info","message":"info: vol1 not found"}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `version` | integer | Schema version (`1`). |
+| `code` | string | Stable semantic error code for programmatic branching. |
+| `errno` | integer | Underlying positive Linux `errno` (normalized to `EIO` if none). Note that this can differ from the process exit status when `errno` is outside `1..=125` (exit status falls back to `EIO`, `5`) or in `diff` mode where `EPERM` (`1`) exits with `EACCES` (`13`). |
+| `errno_name` | string | POSIX symbolic name (e.g., `ENOENT`, `EBUSY`, or `ERRNO_<N>`). |
+| `command` | string (optional) | Subcommand name (e.g., `info`, `delete`, `list volume`); omitted if argument parsing fails before a command is identified. |
+| `message` | string | Human-readable diagnostic (same text as `text` mode without the `cubestorcli: ` prefix). |
+
+#### Semantic error codes (`code`)
+
+| `code` | Typical `errno` | Meaning |
+| --- | --- | --- |
+| `CONFIG_NOT_FOUND` | `ENOENT` | `--config` file does not exist. |
+| `CONFIG_INVALID` | `EINVAL` / `EISDIR` / `EACCES` | `--config` cannot be read, is not valid UTF-8, or fails config parsing/validation. |
+| `INVALID_ARGUMENT` | `EINVAL` | Invalid CLI flag, missing option value, or invalid usage. |
+| `VOLUME_NOT_FOUND` | `ENOENT` | Target volume or export does not exist. |
+| `SOURCE_NOT_FOUND` | `ENOENT` | Source file (`import`) or source volume (`clone`) does not exist. |
+| `VOLUME_ALREADY_EXISTS` | `EEXIST` | Target volume already exists (`create`, `clone`, `import`, `prepare`). |
+| `VOLUME_BUSY` | `EBUSY` | Target volume is locked / in use by another process. |
+| `VOLUME_MAPPED` | `EBUSY` | Target volume is currently mapped to a block device; detach it first. |
+| `VOLUME_ALREADY_SYNCED` | `EALREADY` | Local overlay volume is already synced/published and the shared layer is `FULL`. |
+| `VOLUME_CORRUPT` | `EIO` | On-disk image header or block map is malformed or not a valid Cubestor image. |
+| `METADATA_MISMATCH` | `EIO` | Overlay local and shared layers have incompatible metadata, layouts, or sync state (for example, local is marked synced while shared is not `FULL`). |
+| `DEVICE_NOT_ATTACHED` | `ENOENT` | `detach` found no attached device for the requested export. |
+| `DAEMON_UNAVAILABLE` | `ENOENT` / `ECONNREFUSED` / `ETIMEDOUT` | Failed to connect to or reach `cubestord` control/frontend endpoint. |
+| `RECLAIM_BUSY` | `EBUSY` | Another `reclaim` run already holds the reclaim lock. |
+| `NOT_FOUND` | `ENOENT` | Other missing path or directory (for example, a missing `--shared-dir` in `reclaim`). |
+| `ALREADY_EXISTS` | `EEXIST` | Other target path already exists (for example, an existing `export` destination file). |
+| `BUSY` | `EBUSY` | Other resource busy condition. |
+| `PERMISSION_DENIED` | `EACCES` / `EPERM` | Permission denied or policy rejected access. |
+| `READ_ONLY` | `EROFS` | Target filesystem or volume is read-only. |
+| `NO_SPACE` | `ENOSPC` / `EDQUOT` | No space left or quota exceeded. |
+| `UNSUPPORTED` | `ENOTSUP` | Unsupported image version, incompatible feature bit, sync state, or operation. |
+| `TIMEOUT` | `ETIMEDOUT` | Operation timed out. |
+| `IO_ERROR` | `EIO` (or other) | Generic I/O or unclassified backend failure (including short/empty reads when no valid header bytes can be read). |
+
+**Compatibility contract**: Existing specific `code` values are frozen for their documented failure modes. New optional fields may be added, and generic fallback codes (`IO_ERROR`, `NOT_FOUND`, `ALREADY_EXISTS`, `BUSY`) may be refined into more specific `code` values in future releases without bumping `version`. Control-plane consumers may ignore unknown JSON fields, but **must propagate unknown `code` values and unsupported `version` values as generic failures** rather than falling back to `errno` for idempotent success, error suppression, or operation-specific retries (for example, a future `SHARED_DIRECTORY_NOT_FOUND` carrying `ENOENT` must not be treated as a missing volume during `delete`). Only explicitly recognized `code` values for the relevant command should trigger idempotent success, error suppression, or operation-specific retries.
+
+**Concurrent `import` limitation**: An empty file or short/unreadable header cannot reliably distinguish an active `import` writer from genuine I/O failure or corruption. `cubestorcli` therefore does not synthesize a `VOLUME_INITIALIZING` code from empty or truncated reads; control-plane callers that wait on concurrent `import` (for example, Cubelet's shared image volume initialization) should keep that migration separate until atomic publication or explicit writer-ownership tracking is implemented in the storage layer.
+
 ## 1. Volume commands
 
 These commands read and write volume files directly without talking to `cubestord`.
+
+### Per-volume cache settings
+
+The Global Header stores a cache template that travels with the volume. The Local Header stores the raw settings for one local copy. On [first open](configuration.md#local-cache-defaults), the daemon resolves each local field against its own defaults, never against the template. There is no in-place or live update.
+
+`create`, `import`, and `clone` on both backends, plus `overlay prepare`, accept the same two independent options:
+
+- `--local-cache-policy inherit|writeback|writebehind|writearound` selects how the host caches local data writes. `inherit` uses the daemon policy.
+- `--local-cache-writebehind-threshold 0|SIZE` sets the writeback hint threshold per 8 MiB region (`4K`–`8M`, multiples of `4K`). Each distinct 4 KiB unit touched counts once per batch, even for a partial write. `0` uses the daemon threshold. A threshold alone does not enable `writebehind`.
+
+When setting `writearound`, `create`, `import`, `clone`, and `overlay prepare` require a block size of at least 4096 bytes and a multiple of 4 KiB. The daemon checks the block size again on writable open, including when the volume inherits `writearound`.
+
+Omitting an option is different from explicitly requesting `inherit` or `0`:
+
+- `create` and `import` set the template from the options and store zero for omitted fields, even with `--config`. They initialize the local copy from that template. `import` never copies cache settings from the source, even a `FULL` image.
+- `clone` starts with the parent's template and replaces only the specified fields. The resulting child template initializes any local copy.
+- `overlay prepare` initializes a new local copy from the template, replacing only the specified **local** fields. Explicit `inherit` or `0` stores zero for that field, bypassing the template.
+
+For example, with an overlay configuration, publish a base and clone it with just the threshold reset:
+
+```bash
+cfg=/etc/cubestor/cubestord.conf
+cubestorcli -c "$cfg" create --name cache-base --size 1G \
+  --local-cache-policy writebehind --local-cache-writebehind-threshold 1M
+cubestorcli -c "$cfg" sync --name cache-base
+cubestorcli -c "$cfg" clone cache-base cache-child --local-cache-writebehind-threshold 0
+cubestorcli -c "$cfg" info --name cache-child
+```
+
+The child's template and local copy both store `writebehind` and `0`. With daemon defaults, a region becomes eligible for a writeback hint after writes touch 1024 distinct 4 KiB units (`4M`) or 100 ms after the first write, whichever comes first.
 
 ### create
 
@@ -40,35 +128,69 @@ Creates a volume according to the active backend. `overlay` creates both the sha
 | `--dir` / `--shared-dir` | configured shared or local dir | Shared directory (overlay) or volume directory (local) |
 | `--local-dir` | configured local dir | Overlay only |
 | `--priority` | 0 | Stored in the header; higher values are reclaimed later |
-| `--type` | unset | `temporary`, `snapshot`, `checkpoint`, `template` (priority 0–3). Mutually exclusive with `--priority` |
+| `--type` | unset | `temporary`, `snapshot`, `checkpoint`, `template`, `image` (priority 0 / 10 / 20 / 30 / 40). Mutually exclusive with `--priority` |
 | `--block-size` | 4096 | Power of two, 512 B to 1 MiB |
 | `--journal-size` | 0 | Overlay only. Reserves journal space and sets the journal flag (journal itself is not implemented) |
 | `--verify` | false | Reserves per-chunk CRC32C table and sets `DATA_VERIFY` |
+| `--local-cache-policy` | `inherit` | [Local write policy](#per-volume-cache-settings) |
+| `--local-cache-writebehind-threshold` | `0` | Per-region writeback threshold |
 
-Existing files with the same name are never overwritten.
+`local create` rejects an existing file. `overlay create` rejects an existing shared baseline. **If the baseline is missing but a regular file with the same name exists locally, creating the baseline is followed by deleting and recreating that local file**, provided it is unmapped and can be locked exclusively. This discards its data and cache preferences. The new file uses the supplied settings and inherits daemon defaults for omitted fields.
 
 ### import
 
 `cubestorcli import --file FILE --name NAME`
 
-Imports a raw image or a complete (`FULL`) Cubestor volume into a new v1 volume. Cubestor sources are detected by magic and must have `FULL` set. On `overlay`, both shared and local layers are created. Other options match `create`. Virtual size must align to block size (default 4096 for raw sources, or the source block size for Cubestor sources).
+Imports a raw image or a complete (`FULL`) Cubestor volume into a new v1 volume. Cubestor sources are detected by magic and must have `FULL` set. Other options match `create`. Virtual size must align to block size (default 4096 for raw sources, or the source block size for Cubestor sources).
+
+On `overlay`, if `--local-dir` is neither supplied nor configured, `import` writes only the shared baseline, including the cache template. The first `prepare` or `attach` initializes a local copy from that template. With a local directory, `import` creates both layers.
+
+```bash
+cubestorcli import --file disk.raw --dir /mnt/shared --name disk \
+  --local-cache-policy writebehind --local-cache-writebehind-threshold 2M
+cubestorcli prepare --name disk --shared-dir /mnt/shared --local-dir /var/lib/cubestor/local
+```
+
+For example, pin a single-file volume to `writeback` even if the daemon uses `writebehind`:
+
+```bash
+cubestorcli local import --dir /var/lib/cubestor/volumes --file disk.raw \
+  --name disk --local-cache-policy writeback
+```
 
 ### clone
 
 `cubestorcli clone SRC DST`
 
-Copies the image file(s) and patches only `priority` and local-header identity fields (`name`, `uuid`, `base_*`, `--follow`) on the local target. `overlay` copies both local and shared; the shared target is copied verbatim and its header `priority` is updated on subsequent `sync`.
+With a local source, `clone` copies the image file(s) and updates `priority` and local-header identity (`name`, `uuid`, `base_*`, `--follow`) on the local target. On `overlay`, the shared target gets the child's cache template immediately; its `priority` is updated on subsequent `sync`.
+
+All clones, including shared-only clones, inherit the parent's **Global Header template**, never the parent's local overrides or runtime values, regardless of `--follow`. Pass `--local-cache-policy inherit --local-cache-writebehind-threshold 0` to reset both child template fields to zero.
 
 If the source local layer does not exist on this host (the volume exists only in `shared`), `clone` copies only the shared baseline and does not create a local target file; `--follow` does not apply in that case, the destination baseline keeps the source baseline's `priority`, and the local layer is materialized later by `prepare` / `attach`.
+
+For example, on a second host with access to the published `cache-base` above but no local copy, set the child's template threshold to `2M`, then use the daemon threshold on this host only:
+
+```bash
+cfg=/etc/cubestor/cubestord.conf
+cubestorcli -c "$cfg" clone cache-base remote-child --local-cache-writebehind-threshold 2M
+cubestorcli -c "$cfg" prepare --name remote-child --local-cache-writebehind-threshold 0
+cubestorcli -c "$cfg" info --name remote-child
+```
+
+Both policies are `writebehind`. The global threshold is `2097152` bytes and the local threshold is `0`. Cloning `remote-child` without options or rebuilding its local layer after reclaim defaults to `2M`.
 
 | Option | Meaning |
 | --- | --- |
 | `SRC DST` (`--src` / `--dst` on overlay) | Source and destination volume names |
 | `--follow true\|false` | Whether unchanged pages may read from the immutable local parent (default `false`) |
+| `--readonly` | Make the cloned local image read-only. This does not make it reclaimable. |
 | `--priority` / `--type` | Same as `create`; default priority 0 |
+| `--local-cache-policy` / `--local-cache-writebehind-threshold` | Replace the corresponding [child template field](#per-volume-cache-settings) and initialize it in any local copy |
 | `--dir` / `--shared-dir` / `--local-dir` | Override configured directories |
 
 Source and destination names must differ. Existing targets fail. Local and shared directories cannot be the same directory.
+
+`clone` rejects `--reclaimable` because the child may contain unpublished writes copied from its parent. On overlay, a successful `sync` of the child sets `RECLAIMABLE` and `READONLY`.
 
 ### resize
 
@@ -91,7 +213,7 @@ Existing chunk capacities and data offsets stay unchanged. When the new virtual 
 
 `cubestorcli sync --name NAME [--iops N] [--bandwidth RATE]`
 
-On `overlay`, publishes local modifications to the shared baseline. `--name` may be repeated. On `local`, rate-limit options are accepted as no-ops without copying.
+On `overlay`, publishes local modifications to the shared baseline. `sync` never promotes local cache overrides into the template. `--name` may be repeated. On `local`, rate-limit options are accepted as no-ops without copying.
 
 `--iops` and `--bandwidth` override `[cli] sync-iops` and `sync-bandwidth` (`0` = unlimited). One coalesced range counts as one I/O.
 
@@ -109,21 +231,44 @@ On `overlay`, deletes both local and shared files. `--name` may be repeated. Det
 
 Overlay only. Default level is 2. Level 0 lists candidates without deleting. Level 2 also uses `--reclaim-low` / `--reclaim-high`, computed automatically from filesystem size when omitted; see [reclaim-and-fallback.md](../design/reclaim-and-fallback.md).
 
+Reclaim removes local overrides but leaves the shared template intact. The next `prepare` or automatic `attach` uses that template by default. To restore host-specific overrides, pass them to `prepare` before `attach`.
+
 ### mark-shared
 
 `cubestorcli mark-shared {--name NAME | --file FILE}`
 
 Marks already-mapped local data blocks with `FROM_SHARED`. Reads still come from the local file, while the next `sync` skips those blocks. `--name` may be repeated.
 
+### set-local-flags / clear-local-flags
+
+`cubestorcli set-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+`cubestorcli clear-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+
+Sets or clears user-controllable local header policy flags (`--readonly`, `--reclaimable`) on an offline local image. At least one flag must be specified explicitly; internal consistency flags (`follow`, `delta`, `fallback`) cannot be modified manually. Writable volumes cannot carry `RECLAIMABLE`: setting `--reclaimable` requires `READONLY` (overlay only), and clearing `--readonly` while `RECLAIMABLE` is set requires also passing `--reclaimable`. `--name` may be repeated with `--local-dir` (or `--dir`).
+
+To set `--reclaimable`, identify the overlay backend with `--local-dir DIR --name NAME`, an overlay config, or the `overlay` prefix. A bare `--file` or `--dir` cannot identify the backend. For example: `cubestorcli overlay set-local-flags --file /path/to/local/vol --readonly --reclaimable`.
+
+Clearing both flags does **not** undo publication. On a `SYNCED` overlay, device writes still fail with `EROFS`, and level-2 reclaim can still select the image (`reason=synced`) if the other safety checks pass. Offline `resize` checks `READONLY` independently, so clearing it removes that restriction.
+
 ### prepare
 
-`cubestorcli prepare --name NAME`
+`cubestorcli prepare --name NAME [--readonly] [--reclaimable] [--local-block-remap[=BOOL]] [--local-cache-policy POLICY] [--local-cache-writebehind-threshold 0|SIZE]`
 
-On `overlay`, creates a local layer from the shared baseline header without copying data blocks. `--name` may be repeated. On `local`, there is no second file so it succeeds immediately.
+When creating a local layer, `overlay prepare` copies each omitted [cache setting](#per-volume-cache-settings) from the shared template. Explicit options affect only the Local Header: `inherit` or `0` selects the daemon default for that field even if the template is nonzero. `prepare` sets the requested policy flags on new local images. `--reclaimable` requires `--readonly`.
+
+If a valid local layer already exists, `prepare` requires each requested flag to be set and each explicit cache value to match its **stored local** field. Omitted options impose no requirements. For example, `--readonly` accepts a layer with both flags, but `--readonly --reclaimable` fails on a layer with only `READONLY`. An explicit `inherit` or `0` conflicts with a nonzero stored field. Neither success nor failure changes the existing header. Use `set-local-flags` / `clear-local-flags` to change flags offline.
+
+On `local`, `prepare` does nothing. It accepts and ignores `--local-block-remap[=BOOL]` for compatibility but rejects cache options, `--readonly` and `--reclaimable`.
+
+For a published image, a fully read, all-zero page means the local header is absent and the local layer can be recreated. On a read error or truncated local header, `prepare` (including preparation triggered by `attach`) fails and leaves the file in place.
+
+On `overlay`, creates a local layer from the shared baseline header without copying data blocks. `--name` may be repeated. `--local-block-remap` overrides `local-block-remap` from `--config` when creating a new local image (an existing valid local file keeps its stored feature bit). **Compatibility**: enabling `--local-block-remap=true` sets `local_incompat_features = 0x1` on the local file only (the shared baseline format is unchanged); older `cubestord` / `cubestorcli` versions safely refuse to open, `sync`, or `check --fix` that local file.
 
 ### info
 
 `cubestorcli info --name NAME [--size]`
+
+Full `info` shows the template (`global_cache_policy`, `global_cache_writebehind_threshold`) and the local copy's raw settings (`local_cache_policy`, `local_cache_writebehind_threshold`). Policies appear by name and thresholds in decimal bytes (`1M` appears as `1048576`). `info` does not resolve `inherit` or `0` to daemon defaults.
 
 Prints header fields and map counts. On `overlay`, prints both local and shared; `--dir` inspects only that single directory. `--size` prints only a single virtual-size line (preferring local on overlay, falling back to shared). Full `info` scans every chunk map — use `--size` on multi-TiB volumes.
 
@@ -131,7 +276,7 @@ Prints header fields and map counts. On `overlay`, prints both local and shared;
 
 `cubestorcli diff LEFT RIGHT` or `cubestorcli diff --name NAME`
 
-Compares logical contents. Exit code `0` means identical, `1` means different. Positional arguments may be two image paths or two volume names. `--name` compares local vs shared for an overlay volume (`--layer` is a compatibility alias).
+Compares logical contents. Exit code `0` means identical, `1` means different, and `>1` (positive Linux `errno`, with `EPERM` mapped to `EACCES`) indicates a command error. Positional arguments may be two image paths or two volume names. `--name` compares local vs shared for an overlay volume (`--layer` is a compatibility alias).
 
 | Option | Meaning |
 | --- | --- |
@@ -144,7 +289,9 @@ Compares logical contents. Exit code `0` means identical, `1` means different. P
 
 `cubestorcli check [--fix] {--name NAME | --file FILE}`
 
-Verifies volume metadata. Exit codes: `0` = clean (or repaired), `1` = issues reported, `2` = unrepairable. `--fix` repairs only safe header/bitmap inconsistencies, refuses volumes that are currently mapped or locked, and patches individual fields rather than zeroing header pages.
+Verifies volume metadata. Exit codes: `0` = clean (or repaired), `1` = issues reported, `2` = unrepairable (written to stdout). Command failures write diagnostics to stderr with no stdout report and exit with the positive Linux `errno`, so `EPERM` (`1`) and `ENOENT` (`2`) overlap the check result codes — inspect stdout/stderr to distinguish them. `--fix` refuses mapped or locked volumes. It normally patches individual fields. When rebuilding a local header, for example after a corrupt allocation page count, it preserves the raw cache policy and threshold if the header layout is trustworthy. It refuses to rebuild a local header that cannot be read in full.
+
+`check --file FILE` and `check --dir DIR --name NAME` cannot distinguish an overlay local layer from a local-backend image by the header alone. They preserve `READONLY | RECLAIMABLE` unless `local check` or a local backend config identifies the file as local-only. `RECLAIMABLE` without `READONLY` is always invalid; `--fix` clears `RECLAIMABLE`.
 
 ### list volume
 
@@ -191,29 +338,41 @@ NVMe options:
 
 NVMe connects and disconnects directly via `/dev/nvme-fabrics` and `/sys/class/nvme` (requires `nvme_tcp` / `nvme_fabrics` kernel modules; does not depend on external `nvme-cli`). NBD's `--device` is rejected for NVMe.
 
-On `overlay`, if both directories are configured, `attach` runs `prepare` first.
+ublk options:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--listen` | configured ublk address (`127.0.0.1:10810`) | Daemon ublk loopback TCP control address |
+| `--device` | kernel-chosen free `/dev/ublkbN` | Explicit `/dev/ublkbN` device |
+| `--readonly` | writable | Attach read-only |
+| `--io-queues` | configured `io-queues` (default 8) | Number of hardware queues |
+| `--queue-depth` | configured `queue-depth` (default 16) | Queue depth per hardware queue (`1..=1024`) |
+
+`attach` takes no cache options. On `overlay`, if both directories are configured, it runs `prepare` first. An existing layer keeps its stored settings; a new layer copies both fields from the shared template.
 
 ### detach
 
 `cubestorcli detach {--all | --device PATH | --name NAME}`
 
-Exactly one selector must be given. `--device` may be repeated. The device path determines the protocol (`/dev/nbdN` -> NBD, `/dev/nvmeXnY` -> NVMe) and both may be mixed in one command regardless of `--frontend`. `--name` and `--all` handle both protocols; adding `--listen` scopes to that NBD daemon. `--local-dir` is only a hint for finding daemon bindings. When configured for NVMe with no NBD address, `--name` and `--all` skip scanning unrelated NBD devices.
+Exactly one selector must be given. `--device` may be repeated. The device path determines the protocol (`/dev/nbdN` -> NBD, `/dev/nvmeXnY` -> NVMe, `/dev/ublkbN` -> ublk) and all three may be mixed in one command regardless of `--frontend`. `--name` and `--all` handle all active frontends; adding `--listen` scopes to that NBD or ublk daemon. `--local-dir` is only a hint for finding daemon bindings. When configured for NVMe with no NBD address, `--name` and `--all` skip scanning unrelated NBD devices.
 
-For NBD, `detach` calls `fsync` before disconnecting; `--light` flushes dirty pages via `sync_file_range` without sending a cache flush. NVMe disconnect does not `fsync` (`--light` is accepted as a no-op).
+For NBD and ublk, `detach` calls `fsync` before disconnecting; `--light` flushes dirty pages via `sync_file_range` without sending a cache flush. NVMe disconnect does not `fsync` (`--light` is accepted as a no-op).
 
-`--listen` defaults to the configured NBD address and cannot be combined with NVMe devices. `--export` is NBD-only and pairs with one `--device`. NVMe disconnects via sysfs `delete_controller`.
+If a ublk daemon is down, `detach` on a `/dev/ublkbN` device falls back to an offline escape hatch: it verifies the cubestor binding under `/run/cubestor/ublk/` and its `sysfs_ino`, refuses to force-detach a `LIVE` device owned by an alive process, and otherwise force-stops and deletes the `QUIESCED` kernel device via `/dev/ublk-control`.
+
+`--listen` defaults to the configured frontend listen address and cannot be combined with NVMe devices. `--export` is NBD-only and pairs with one `--device`. NVMe disconnects via sysfs `delete_controller`.
 
 ### devices
 
 `cubestorcli devices`
 
-Takes no arguments. Lists `/dev/nbdN` devices bound to this daemon and attached Cubestor NVMe namespaces. When configured for NVMe without an NBD address, only NVMe namespaces are listed.
+Takes no arguments. Lists `/dev/nbdN` devices bound to this daemon, attached Cubestor NVMe namespaces, and `/dev/ublkbN` devices for the configured ublk daemon (or recorded bindings). When configured for NVMe without an NBD address, unrelated NBD devices are skipped.
 
 ### flush
 
 `cubestorcli flush --device PATH [--light]`
 
-Flushes a block device under `/dev` (NBD, ublk, or NVMe). `--light` applies to NBD only and avoids sending a backend flush.
+Flushes a block device under `/dev` (NBD, ublk, or NVMe). With `--device`, `--light` writes dirty pages back with `sync_file_range` instead of `fsync`, avoiding a backend cache flush.
 
 Without `--device`, socket flush (`--listen` + `--name`) is only available with the NBD frontend (`NBD_CMD_FLUSH`).
 
@@ -221,7 +380,7 @@ Without `--device`, socket flush (`--listen` + `--name`) is only available with 
 
 `cubestorcli export NAME DEST`
 
-Reads image files directly and writes `DEST` without connecting to NBD/NVMe or reading `/dev`.
+Reads image files directly and writes `DEST` without connecting to NBD/NVMe/ublk or reading `/dev`.
 
 On `overlay`, reads follow the local map first, then the shared baseline, and the immutable local parent when follow is enabled and the block is unchanged.
 

@@ -36,6 +36,8 @@
           env:
             - name: STATE_DIR
               value: {{ .Values.hostPaths.bootstrapState | quote }}
+            - name: CUBELET_SHARED_MNT_PATHS
+              value: {{ include "cube.sharedMntPaths" . | quote }}
             {{- if $hostNetwork }}
             - name: CUBE_NODE_HOST_NETWORK
               value: "true"
@@ -73,7 +75,7 @@
             - name: CUBELET_DEPLOYED_IN_BIG_POD
               value: "true"
             - name: CUBELET_SHARED_MNT_PATHS
-              value: {{ printf "%s:%s:%s:%s:%s" .Values.hostPaths.dataCubelet .Values.hostPaths.dataCubeShared .Values.hostPaths.dataShared .Values.hostPaths.dataCubeShim .Values.hostPaths.tmpCube | quote }}
+              value: {{ include "cube.sharedMntPaths" . | quote }}
             {{- if eq (include "cube.volumeS3Enabled" .) "true" }}
             - name: CUBE_S3_PASSWD_DIR
               value: {{ printf "%s/state/volume-s3/passwd" .Values.hostPaths.dataCubelet | quote }}
@@ -88,10 +90,6 @@
             {{- end }}
             {{- with .Values.cubeNode.env }}
             {{- toYaml . | nindent 12 }}
-            {{- end }}
-            {{- if .Values.cubeS3lvol.enabled }}
-            - name: CUBE_S3LVOL_SOCKET
-              value: {{ include "cube.s3lvolSocketPath" . | quote }}
             {{- end }}
             {{- if .Values.cubeJuiceFS.enabled }}
             - name: CUBE_JFS_ENABLED
@@ -109,7 +107,7 @@
             - name: CUBE_CUBESTOR_CONFIG_PATH
               value: "/etc/cubestor/cubestor.conf"
             - name: CUBE_CUBESTOR_FRONTEND_ENDPOINT
-              value: {{ printf "%s://127.0.0.1:%s" (((.Values.cubeCubestor.frontend).type) | default "nvme") (include "cube.cubestorFrontendPort" .) | quote }}
+              value: {{ printf "%s://127.0.0.1:%s" ((.Values.cubeCubestor.frontend).type | default "nvme") (include "cube.cubestorFrontendPort" .) | quote }}
             - name: CUBE_CUBESTOR_CONTROL_SOCKET
               value: {{ include "cube.cubestorControlSocket" . | quote }}
             - name: CUBE_CUBESTOR_LOCAL_DIR
@@ -130,8 +128,6 @@
               containerPort: 9999
             - name: cubelet-http
               containerPort: 9998
-            - name: cubelet-debug
-              containerPort: 9966
           {{- if .Values.cubeNode.probes.startup.enabled }}
           startupProbe:
             {{- if .Values.cubeNode.probes.startup.exec }}
@@ -202,10 +198,6 @@
               mountPath: /etc/cube/s3-credentials
               readOnly: true
             {{- end }}
-          {{- end }}
-          {{- if .Values.cubeS3lvol.enabled }}
-            - name: s3lvol-rpc
-              mountPath: /var/run/s3lvol
           {{- end }}
           {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
             - name: cubestor-conf
@@ -339,102 +331,6 @@
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-        {{- if .Values.cubeS3lvol.enabled }}
-        - name: cube-s3lvol
-          image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubeS3lvol "context" $) | quote }}
-          imagePullPolicy: {{ .Values.images.cubeS3lvol.pullPolicy }}
-          command: ["/usr/bin/flock", "--no-fork", {{ printf "%s/.s3lvol.lock" .Values.hostPaths.dataCubelet | quote }}, "/usr/bin/tini", "-s", "--", "/usr/local/bin/cube-s3lvol-entrypoint.sh"]
-          {{- include "cube.shutdownWait" . | nindent 10 }}
-          securityContext:
-            {{- include "cube.nodeDataplaneSecurityContext" . | nindent 12 }}
-          env:
-            {{- include "cube.timezoneEnv" . | nindent 12 }}
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
-            - name: S3LVOL_ROOT
-              value: /opt/s3lvol
-            - name: RCOW_RPC_SOCK
-              value: {{ include "cube.s3lvolSocketPath" . | quote }}
-            - name: RCOW_S3_CFG
-              value: /etc/s3lvol/s3.cfg
-            - name: RCOW_WAL_IMG
-              value: /data/cubelet/rcow/wal_bdev.img
-            - name: RCOW_RUN_DIR
-              value: /var/run/s3lvol
-            - name: RCOW_LOG_DIR
-              value: /data/log/rcow
-            - name: RCOW_LISTEN_ADDR
-              value: {{ .Values.cubeS3lvol.listenAddr | quote }}
-            - name: RCOW_LISTEN_PORT
-              value: {{ .Values.cubeS3lvol.listenPort | quote }}
-            - name: RCOW_TGT_MEM_MB
-              value: {{ .Values.cubeS3lvol.tgtMemMB | quote }}
-            - name: RCOW_CACHE_HOT_BUFS
-              value: {{ .Values.cubeS3lvol.cacheHotBufs | quote }}
-            - name: RCOW_JOURNAL_MB
-              value: {{ .Values.cubeS3lvol.journalMB | quote }}
-            - name: RCOW_WAL_MB
-              value: {{ .Values.cubeS3lvol.walMB | quote }}
-            - name: RCOW_CACHE_MB
-              value: {{ .Values.cubeS3lvol.cacheMB | quote }}
-            {{- if .Values.cubeS3lvol.lvsName }}
-            - name: RCOW_LVS_NAME
-              value: {{ .Values.cubeS3lvol.lvsName | quote }}
-            {{- end }}
-            {{- if .Values.cubeS3lvol.cpuMask }}
-            - name: RCOW_TGT_CPUMASK
-              value: {{ .Values.cubeS3lvol.cpuMask | quote }}
-            {{- end }}
-          {{- if .Values.cubeS3lvol.probes.startup.enabled }}
-          startupProbe:
-            exec:
-              command:
-                - /bin/bash
-                - -ec
-                - {{ include "cube.s3lvolProbeCommand" . | replace "\r" "" | quote }}
-            timeoutSeconds: {{ .Values.cubeS3lvol.probes.startup.timeoutSeconds }}
-            periodSeconds: {{ .Values.cubeS3lvol.probes.startup.periodSeconds }}
-            failureThreshold: {{ .Values.cubeS3lvol.probes.startup.failureThreshold }}
-          {{- end }}
-          {{- if .Values.cubeS3lvol.probes.readiness.enabled }}
-          readinessProbe:
-            exec:
-              command:
-                - /bin/bash
-                - -ec
-                - {{ include "cube.s3lvolProbeCommand" . | replace "\r" "" | quote }}
-            timeoutSeconds: {{ .Values.cubeS3lvol.probes.readiness.timeoutSeconds }}
-            initialDelaySeconds: {{ .Values.cubeS3lvol.probes.readiness.initialDelaySeconds }}
-            periodSeconds: {{ .Values.cubeS3lvol.probes.readiness.periodSeconds }}
-            failureThreshold: {{ .Values.cubeS3lvol.probes.readiness.failureThreshold }}
-          {{- end }}
-          volumeMounts:
-            {{- include "cube.shutdownMarkerMount" . | nindent 12 }}
-            - name: data-cubelet
-              mountPath: {{ .Values.hostPaths.dataCubelet }}
-            - name: data-log
-              mountPath: {{ .Values.hostPaths.dataLog }}
-            - name: dev
-              mountPath: /dev
-            - name: sys
-              mountPath: /sys
-            - name: lib-modules
-              mountPath: /lib/modules
-              readOnly: true
-            - name: s3lvol-rpc
-              mountPath: /var/run/s3lvol
-            - name: s3lvol-shm
-              mountPath: /dev/shm
-            - name: s3lvol-cfg
-              mountPath: /etc/s3lvol
-              readOnly: true
-          {{- with .Values.cubeS3lvol.resources }}
-          resources:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-        {{- end }}
       {{- if eq (include "cube.opsAgentEnabled" .) "true" }}
 {{ include "cube.opsAgentContainer" . }}
       {{- end }}
@@ -535,20 +431,6 @@
           emptyDir:
             medium: Memory
             sizeLimit: 64Mi
-      {{- if .Values.cubeS3lvol.enabled }}
-        - name: s3lvol-rpc
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Mi
-        - name: s3lvol-shm
-          hostPath:
-            path: /dev/shm/cube-s3lvol
-            type: DirectoryOrCreate
-        - name: s3lvol-cfg
-          secret:
-            secretName: {{ include "cube.s3lvolSecretName" . }}
-            defaultMode: 0400
-      {{- end }}
       {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
         - name: cubestor-conf
           configMap:

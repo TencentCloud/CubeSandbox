@@ -22,8 +22,11 @@ type Config struct {
 	CubeOpsURL string `yaml:"cubeops_url"`
 	// DynamicconfPath is the cubelet dynamic config file this agent manages.
 	DynamicconfPath string `yaml:"dynamicconf_path"`
-	// ReconcileInterval is the pull cadence.
+	// ReconcileInterval is the default pull cadence (used by quota).
 	ReconcileInterval time.Duration `yaml:"reconcile_interval"`
+	// GlobalEgressReconcileInterval is the pull cadence for platform global
+	// egress policy (defaults to 10s for fast cluster-wide convergence).
+	GlobalEgressReconcileInterval time.Duration `yaml:"global_egress_reconcile_interval"`
 	// BackupKeep bounds the rotated dynamicconf backups.
 	BackupKeep int `yaml:"backup_keep"`
 
@@ -70,6 +73,11 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("OPS_AGENT_DYNAMICCONF_PATH"); v != "" {
 		cfg.DynamicconfPath = v
 	}
+	if v := os.Getenv("OPS_AGENT_GLOBAL_EGRESS_RECONCILE_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.GlobalEgressReconcileInterval = d
+		}
+	}
 }
 
 func applyDefaults(cfg *Config) {
@@ -84,6 +92,9 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.ReconcileInterval <= 0 {
 		cfg.ReconcileInterval = 300 * time.Second
+	}
+	if cfg.GlobalEgressReconcileInterval <= 0 {
+		cfg.GlobalEgressReconcileInterval = 10 * time.Second
 	}
 	if cfg.BackupKeep <= 0 {
 		cfg.BackupKeep = 5

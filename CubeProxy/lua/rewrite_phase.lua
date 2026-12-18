@@ -2,6 +2,11 @@ local metrics = require "metrics"
 local utils = require "utils"
 local sb = require "sandbox_backend"
 local request_host = require "request_host"
+local trace = require "trace"
+
+if not utils:is_grpc_request() then
+    trace.start("host")
+end
 
 -- Parse Host: <container_port>-<sandbox_id>.<domain> e.g. 49983-7c8fbcd45ffe450fb8f7fb223ad45507.cube.app
 -- Returns container_port, ins_id (sandbox / instance id), or nil, nil on failure.
@@ -49,6 +54,7 @@ if not container_port or not ins_id then
 end
 
 metrics.start_current_request()
+trace.set_sandbox_id(ins_id)
 
 local host_ip, host_port, mask_request_host = sb.resolve_backend(ins_id, container_port)
 ngx.var.backend_ip = host_ip

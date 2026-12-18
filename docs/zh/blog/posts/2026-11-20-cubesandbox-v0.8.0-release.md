@@ -3,8 +3,7 @@ title: "CubeSandbox v0.8.0 发布：跨机流动再进化，调度可定制，�
 date: 2026-11-20
 author: Cube Sandbox 团队
 description: "跨机暂停恢复依赖 S3vol、调度策略无法按业务定制、指标日志散落各节点、沙箱内服务故障只能靠上层平台拉起——v0.8.0 对这些方向逐一作出回应：新增 JuiceFS 存储后端，调度策略支持插件化定制，运行状态支持统一采集，异常恢复交还给沙箱自身，并补齐了沙箱间通信能力。"
-featured: true
-weight: 1
+featured: false
 ---
 
 # CubeSandbox v0.8.0 发布：跨机流动再进化，调度可定制，运行可观测

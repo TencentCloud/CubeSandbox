@@ -21,11 +21,10 @@ This directory is used to build and deliver the single-machine one-click release
 - `build.env.example`: Build-machine environment variable template for assembling the release bundle.
 - `lib/common.sh`: Common shell utility functions.
 - `scripts/one-click/`: Validation and maintenance helpers used by the systemd-managed deployment after installation.
-- `terraform/tencentcloud/`: Terraform deployer for a **clustered** CubeSandbox on Tencent Cloud (TKE control plane + CVM compute nodes). `create.sh` is the entry point; `destroy.sh` tears everything down. These files are shipped both at the release-bundle top level and inside `sandbox-package` (see "Tencent Cloud Cluster Deployment").
 
 ## Lifecycle prerequisites (control and compute hosts)
 
-CubeMaster handles lifecycle transitions, Cubelet observes node traffic, and Proxy sends wake requests directly to Master. There is no mode switch. Before installing or upgrading, select a Proxy image built for the same release using `CUBE_SANDBOX_CUBE_PROXY_IMAGE` (prefer a digest) on control hosts and provision the files below. Both systemd and pidfile starts require them; the installer does not generate shared fallback tokens. For a TKE control plane with CVM compute hosts, follow the separate Secret and per-node provisioning instructions in [`terraform/tencentcloud/env.example`](terraform/tencentcloud/env.example).
+CubeMaster handles lifecycle transitions, Cubelet observes node traffic, and Proxy sends wake requests directly to Master. There is no mode switch. Before installing or upgrading, select a Proxy image built for the same release using `CUBE_SANDBOX_CUBE_PROXY_IMAGE` (prefer a digest) on control hosts and provision the files below. Both systemd and pidfile starts require them; the installer does not generate shared fallback tokens.
 
 Keep Proxy registration and a reachable `CUBE_PROXY_ADMIN_URL`: Master calls `/admin/backend_cache/delete` after resume. Provision **the same `CUBE_PROXY_ADMIN_TOKEN`** in `cubemaster.env` and `cube-proxy.env`. For upgrades, migrate the previous `CUBE_ADMIN_TOKEN` there (or rotate both ends while drained) and remove it from shared environments. Restrict the admin listener to the trusted control plane.
 
@@ -60,9 +59,9 @@ For the full runtime layout (shim + guest image + agent.ext4 + kernel), use `./b
 
 ## Supported Operating Systems
 
-- Build / deployment host: Linux is recommended. macOS is supported for the Tencent Cloud Terraform deployer (`terraform/tencentcloud/create.sh` and `destroy.sh`), including the default macOS Bash 3.2 environment.
+- Build / deployment host: Linux is recommended.
 - Windows: native `cmd.exe` / PowerShell execution is not supported. Use WSL2 (Ubuntu or another Linux distribution) when running the shell scripts from Windows.
-- Target machines: the one-click runtime expects Linux with systemd and Docker/containerd support. The Tencent Cloud Terraform deployer creates Linux CVMs/TKE resources and configures them through SSH.
+- Target machines: the one-click runtime expects Linux with systemd and Docker/containerd support.
 
 ## Build Inputs
 
@@ -168,7 +167,7 @@ The release package contains:
 - `containerd-shim-cube-rs`, `cube-runtime`
 - Locally built `cube-image/cube-guest-image-cpu.img` (with `cube-init` as `/sbin/init`)
 - Independent `cube-agent/cube-agent.ext4` (+ `cube-agent/version`)
-- `cubeproxy/` directory and its build context
+- `cubeproxy/` directory (compose template, global.conf template, nginx template)
 - `support/` directory and its compose templates
 - `webui/` directory, its compose template, nginx configuration, and built `web/dist` assets
 - `cube-kernel-scf.zip` packaged on the fly from the ordinary/PVM guest kernel artifacts
@@ -198,7 +197,7 @@ One-click does not create an extra global `configs/` layer on the target machine
 - `cubeproxy/` → `/usr/local/services/cubetoolbox/cubeproxy/`
 - `webui/` → `/usr/local/services/cubetoolbox/webui/`
 
-`Cubelet` uses the existing `dynamicconf/conf.yaml` from the repository as-is, and its embedded network runtime reads the network plugin configuration from `Cubelet/config/config.toml` directly. `cube-api` and `cubeops` read environment variables from `.one-click.env` on startup. CubeOps warehouse knobs are `CUBE_OPS_WAREHOUSE_*` (timeouts, GitHub/CNB allow-lists and tokens) plus `CUBE_OPS_S3_*`; by default the warehouse reuses the volume MinIO/S3 connection with a dedicated `cube-ops` bucket, so no extra S3 setup is needed. There is no CubeOps YAML file in the one-click layout. `cube-api` listens on `0.0.0.0:3000` by default and forwards to the local `cubemaster`. MySQL/Redis are always deployed to `/usr/local/services/cubetoolbox/support` and run in Docker containers managed by dedicated systemd services on the target machine. `cube proxy` is always deployed to `/usr/local/services/cubetoolbox/cubeproxy`, built locally from the bundled build context, and managed by systemd. WebUI is deployed to `/usr/local/services/cubetoolbox/webui`, listens on `12088` by default, serves the packaged `webui/dist` directory through a standard nginx container, and proxies `/cubeapi` to CubeAPI through Docker `host-gateway` under systemd management.
+`Cubelet` reads `dynamicconf/conf.yaml` with the sandbox DNS settings selected at installation. Its embedded network runtime reads the network plugin configuration from `Cubelet/config/config.toml` directly. `cube-api` and `cubeops` read environment variables from `.one-click.env` on startup. CubeOps warehouse knobs are `CUBE_OPS_WAREHOUSE_*` (timeouts, GitHub/CNB allow-lists and tokens) plus `CUBE_OPS_S3_*`; by default the warehouse reuses the volume MinIO/S3 connection with a dedicated `cube-ops` bucket, so no extra S3 setup is needed. `CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` controls the cluster default `paused_resource_release_ratio` seeded on fresh installs (empty = auto: `1` when `ONE_CLICK_ENABLE_CUBESTOR=1` or `ONE_CLICK_ENABLE_JFS=1`, `0` otherwise; upgrades from older releases preserve `0` unless explicitly overridden in `.env` or process environment). There is no CubeOps YAML file in the one-click layout. `cube-api` listens on `0.0.0.0:3000` by default and forwards to the local `cubemaster`. MySQL/Redis are always deployed to `/usr/local/services/cubetoolbox/support` and run in Docker containers managed by dedicated systemd services on the target machine. `cube proxy` is always deployed to `/usr/local/services/cubetoolbox/cubeproxy`, pulls a pre-published cube-proxy image, and is managed by systemd. WebUI is deployed to `/usr/local/services/cubetoolbox/webui`, listens on `12088` by default, serves the packaged `webui/dist` directory through a standard nginx container, and proxies `/cubeapi` to CubeAPI through Docker `host-gateway` under systemd management.
 
 For COS/OBS endpoints that require virtual-hosted addressing, set
 `CUBE_S3_ADDRESSING_STYLE=virtual` in `.env`. CubeMaster and CubeTemplateCenter use
@@ -215,7 +214,7 @@ clears a previous setting. Omitted keys retain their previous runtime value.
 An empty `CUBE_OPS_S3_ADDRESSING_STYLE` inherits the shared style.
 The existing upgrade merge requires `python3`. The warehouse keeps its separate
 `cube-ops` bucket. The addressing style does not configure the S3 volume
-plugin or S3lvol. Their connection settings still come from `CUBE_S3_*`.
+plugin. Its connection settings still come from `CUBE_S3_*`.
 
 ### OpenTelemetry tracing (optional)
 
@@ -236,7 +235,12 @@ example:
 
 ```bash
 OTEL_EXPORTER_OTLP_ENDPOINT=http://10.0.0.5:4317
+# Optional: sample 10% of root traces while preserving cross-service parent decisions
+# OTEL_TRACES_SAMPLER=parentbased_traceidratio
+# OTEL_TRACES_SAMPLER_ARG=0.1
 ```
+
+The installer persists the sampling settings in `.one-click.env`. On upgrade, omitting the keys preserves the installed values. To reset, explicitly clear both keys in `.env` and re-run `install.sh`. The default `parentbased_always_on` samples all new roots and respects upstream decisions, including unsampled parents.
 
 Spans come from the sandbox lifecycle services — CubeAPI, CubeMaster,
 CubeTemplateCenter, Cubelet, and the CubeShim that Cubelet launches. Each exports
@@ -259,7 +263,7 @@ Because both endpoints are toggle-style keys, to turn tracing back off set
 `.env` with `cp env.example .env`, which resets all optional switches back to
 their defaults.
 
-One-click never installs a collector.
+The optional one-click observability collector does not receive traces by default. Configure a trace receiver separately.
 
 To inspect a trace, look it up in your tracing backend by trace ID, or with
 TraceQL, e.g.
@@ -311,12 +315,20 @@ state switches persisted to `.one-click.env`. Prometheus, Loki, and
 Elasticsearch endpoint variables configure destinations but do not enable
 monitoring on their own. For
 extracted local installs, edit the switch directly in `.env`; for piped online
-installs, pass it through `sudo env` as shown above. The node Collector only
-collects Cubelet sandbox resource metrics, network metrics, and
-`stdout`/`stderr` logs from
-`/data/cubelet/log/<sandbox-id>/{stdout,stderr}`.
+installs, pass it through `sudo env` as shown above. Enabling
+`ONE_CLICK_ENABLE_OBSERVABILITY=1` turns on metrics by default (sandbox resource
+and network metrics, Cubelet `/v1/metrics`, host metrics, component `/metrics`
+for CubeMaster `:8089`, CubeTemplateCenter `:8090`, CubeAPI `:13000`, CubeOps
+`:3010`, CubeProxy `:18082`, CubeEgress `:9091`, and Cubestor `:19092` when
+enabled, Prometheus, and Grafana); Prometheus defaults to
+`<CUBE_SANDBOX_NODE_IP>:9092` when the node IP is private IPv4 (so compute nodes
+can push metrics over the private network without extra config) and falls back
+to `127.0.0.1:9092` otherwise (override with `CUBE_PROMETHEUS_LISTEN_ADDRESS`).
 
-Select the log backend with `CUBE_LOGS_BACKEND=loki|elasticsearch`. Loki is the
+Log collection and the bundled log backend remain opt-in (`CUBE_LOGS_ENABLED=1`
+to enable sandbox `stdout`/`stderr` logs and Loki/ES; add
+`CUBE_LOGS_COMPONENTS_ENABLED=1` for component logs). Select the log backend
+with `CUBE_LOGS_BACKEND=loki|elasticsearch`. Loki is the
 current and forward-looking default; choose Elasticsearch for an existing ES
 platform or richer full-text search. The installer activates one log backend
 at a time and does not duplicate logs by default.
@@ -345,6 +357,86 @@ After a control-node installation, open the dashboard at:
 http://<target-host>:12088
 ```
 
+### Platform global egress policy
+
+CubeOps uses these settings to seed a policy **only when the database has none**.
+It still validates boolean settings on every startup.
+In `.env`, `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false` leaves deny rules
+off. Leave `CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` unset or empty for the 14
+special-use IPv4 CIDRs, set it to `[]` for none, or supply a comma-separated
+replacement list.
+
+For example, add these settings to `.env` before the first install. Replace
+the sample resolver, services and networks with your own. The custom denylist
+**replaces all 14 defaults**. Leave deny rules off until you verify both lists.
+
+```dotenv
+CUBE_SANDBOX_DNS_SERVERS=10.0.0.53
+CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false
+CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16
+CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT=10.0.0.123:123:udp,10.0.0.80:443:tcp
+```
+
+`CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` adds comma-separated grants for
+**all sandboxes**, even with deny rules off. The installer merges and deduplicates
+them with platform DNS grants and migrated operator CIDRs. Leave it unset or
+empty for no extra grants. In this example, NTP (UDP 123), HTTPS (TCP 443)
+and DNS (TCP/UDP 53) on their respective hosts take precedence over the deny
+for `10.0.0.0/8`.
+
+To pass DNS on the command line instead, omit `CUBE_SANDBOX_DNS_SERVERS` from `.env`:
+
+```bash
+CUBE_SANDBOX_DNS_SERVERS=183.60.83.19,183.60.82.98 bash install.sh
+```
+
+Choose resolvers reachable from your sandboxes. The installer checks `.env`
+first, then the process environment, then the installed Cubelet's
+`common.default_dns_servers` on upgrade, then the package defaults. It removes
+duplicates in order and rejects empty entries, non-IP values and explicit
+empty settings before stopping services. It writes the list to the staged
+Cubelet YAML and records it in `.one-click.env`. The YAML remains authoritative
+at runtime. Only IPv4 resolvers receive automatic global grants.
+
+On a single host, use `--mode=upgrade` to preserve the previous configuration.
+Before replacing `Cubelet/dynamicconf/conf.yaml`, the installer saves it under
+`<install-root>/.backup/upgrade-<timestamp>/Cubelet/dynamicconf/conf.yaml`.
+Before stopping services, the installer uses the bundled `cubeopscli` offline
+to validate and copy legacy `common.operator_allow_out` IPv4 CIDRs into
+`CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` and adds only `:53:udp` and `:53:tcp`
+for the selected IPv4 resolvers and any previous ones during migration.
+Unused package defaults are not added. Invalid legacy CIDRs stop the upgrade.
+
+On separate control and compute hosts, no rules are collected from compute
+hosts. Review each host's backup and actual guest DNS, then merge the required
+entries manually on the control host. Each grant now applies to every node,
+not just the original host. For an existing policy, use the CLI
+or CubeOps API: reinstalling or editing `.env` never changes the stored policy.
+`--allow` and `--deny` each replace a whole list; repeat the flag for every
+entry to keep, including DNS.
+
+Check that the denylist covers sandbox hosts and control plane services.
+Global grants override both global denies and sandbox policy. Matching traffic
+bypasses CubeEgress L7 filtering, auditing and credential injection. Review
+migrated ranges and keep only the grants needed for shared services such as
+DNS, NTP and package repositories that every sandbox may access.
+**We strongly recommend setting `deny_enabled=true` after reviewing both lists,
+confirming node convergence and testing essential services.**
+
+```bash
+cubeopscli cluster global-egress get
+cubeopscli cluster global-egress set --deny-enabled=true
+cubeopscli cluster global-egress get
+```
+
+When [changing platform DNS](../../docs/guide/network-policy.md#changing-platform-dns),
+allow TCP/UDP 53 globally for both old and new resolvers before updating
+`common.default_dns_servers`. Rebuild memory snapshot templates that inherited
+the old settings. Keep both sets of grants until the old templates are out of
+use and no existing sandbox needs the old resolvers.
+
+See [global egress policy](../../docs/guide/network-policy.md#platform-global-egress-policy) for a complete `policy.yaml` example, convergence checks and rollback. Before upgrading from `master`, review [custom DNS in existing sandboxes and HostPort reconnection after idle expiry](../../docs/guide/network-policy.md#upgrade-compatibility).
+
 Before installation, you can explicitly set the current node's internal IP in `.env`. If not set, `install.sh` will attempt to auto-detect the IPv4 address of `eth0`:
 
 ```bash
@@ -363,90 +455,33 @@ Upgrades from v0.8 keep Cubestor disabled. To enable it afterward, run on the co
 sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
 
-### CubeS3lvol stop/upgrade semantics
+<details>
+<summary>Upgrading from v0.9.x with the removed CubeS3lvol backend</summary>
 
-> **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**
-> CubeS3lvol (`ONE_CLICK_ENABLE_S3LVOL=1`, `backend=s3`) is deprecated. Use
-> JuiceFS (`ONE_CLICK_ENABLE_JFS=1`, `backend=jfs`) for cross-node snapshots and
-> pause/resume. S3 Volume plugins and S3 artifact storage are unaffected.
+`CubeS3lvol` (`ONE_CLICK_ENABLE_S3LVOL=1`, `backend=s3`) was removed in v1.0.0. Existing `s3` templates, snapshots, and paused sandboxes cannot be restored or migrated in place — delete them and recreate on `cubestor` (`ONE_CLICK_ENABLE_CUBESTOR=1`) or `jfs` (`ONE_CLICK_ENABLE_JFS=1`).
 
-CubeS3lvol (s3lvol) is a `Wants=` member of the `cube-sandbox-*` role target. It
-is deliberately **not** `PartOf=` it (see the unit): stopping a role target does
-not stop s3lvol, because a stop here is a full teardown and an upgrade must not
-inherit one.
+The installer never stops or kills a running CubeS3lvol data plane. If it is still present, the installer exits and prints the commands for this host; run them and re-run the installer.
 
-- **Stopping** (`down.sh`): `down.sh` stops the role target and then stops
-  s3lvol explicitly. That goes through `cube-s3lvol-stop.sh`'s **conditional
-  unload** — when the target process is alive it runs the full `rcow_stop.sh`
-  (disconnect initiators -> flush/unload lvstore -> stop the target); when the
-  target has already crashed it only clears target-side residue and **never
-  disconnects the NVMf initiators**. `down.sh` only stops services, it does
-  **not delete any data** (`/data/cubelet/rcow/wal_bdev.img` and the bstore
-  metadata are kept); the next start recovers via attach/replay.
-- **Upgrading** (`install.sh --mode=upgrade`): nothing to configure and nothing
-  to remember between releases. The component is installed into a **versioned
-  directory** (`CubeS3lvol-<version>/`) with the bare name `CubeS3lvol` as a
-  symlink to it; the version just replaced is kept beside it and older ones are
-  pruned.
-  - **The first upgrade of an install from before this**, or of a target too old
-    to describe its own on-disk formats, or one whose scripts predate the rename
-    to `rcow_upgrade.sh`: the target is **stopped and started** — an
-    interruption, for that one upgrade only. `install.sh` says why.
-  - **Every upgrade after that** is done **in place**: the target is
-    checkpointed online, killed outright, and the replacement rebuilds the same
-    NQN/(subsys, nsid)/UUID grid, so the host reconnects to the same
-    `/dev/nvmeXnY` and a sandbox's I/O only pauses (about 8s). The initiator is
-    never disconnected and the lvstore never unloaded. Anything the checkpoint
-    could not push is in the shared-memory write-back ring, not the disk WAL,
-    and the replacement replays that ring. A node reboot loses records that
-    have not reached S3. The pre-kill flush is skipped by default
-    (`RCOW_HOT_FLUSH_MS=0`). Once the new process is serving, or has attached
-    the lvstore, the script refuses to roll back onto the previous binary.
-    This runs
-    `cube-s3lvol-hot-upgrade.sh` **before** the rest of the install stops
-    anything, because the prepare and the layout snapshot both need the running
-    target and the S3 endpoint.
-  - A swap that does not come back with the layout intact is **rolled back** to
-    the previous version only when the new process never started serving and
-    never attached the lvstore. After either of those, the script leaves the
-    new build running. `install.sh` still finishes the rest and then exits
-    non-zero. When a rollback did run, the node is complete but on the old
-    s3lvol.
-  - `wal_bdev.img` is **never overwritten** (created only on first install; its
-    size fixes the journal/WAL layout), and the `RCOW_*` settings in
-    `.one-click.env` are merged and kept across the upgrade.
-- **If a stop is refused** — a live target the stop script will not touch — the
-  unit ends stopped while the target keeps running and serving. Nothing was
-  disconnected and the lvstore is still loaded, and the marker is kept, so the
-  next upgrade picks the same target up and stops it in place: with no unit
-  running there is none to be asked, and the upgrade drives that stop itself.
-  `rcow_stop.sh` by hand is the **planned** stop instead — it disconnects the
-  initiator and unloads the lvstore — so it is only for when that outage is what
-  is wanted. The one refusal that asks for operator work is a marker naming a
-  target this host cannot confirm: the stop script says so, and that marker has
-  to be resolved before anything will start.
-- **Enable/disable**: preferred `ONE_CLICK_ENABLE_S3LVOL=0|1 ./install.sh`
-  (honored on upgrade as well). Or put only that key in the bundle `.env`
-  and re-run `install.sh`. Do not `cp env.example .env` as a full copy
-  before upgrade — that resets this switch to `0`. Hand-editing
-  `.one-click.env` is no longer required. `systemctl enable/disable
-  cube-sandbox-s3lvol.service` still works as a direct systemd toggle.
-  `CUBE_PVM_ENABLE` follows the same rule: appearing in `.env` or the
-  process environment always counts as an explicit choice (so a full
-  `cp env.example .env` before an upgrade also resets it to `0`).
-- **S3 backend**: when enabled, `install.sh` writes `/data/cubelet/s3.cfg`
-  from `CUBE_S3_*` (bundled MinIO fill, or the operator's external store).
-  s3lvol uses its own bucket (`CUBE_S3LVOL_BUCKET`, default `cube-s3lvol`)
-  so it never shares prefixes with the volume plugin's `cube-volumes`.
-  The supervisor idempotently creates that bucket with a stdlib SigV4
-  tool — no awscli. A hand-written `s3.cfg` without the one-click sentinel
-  is left alone. There is **no fallback** from the old `/data/cubelet/cos.cfg`;
-  rename it and switch to the new field names.
-- **Shared-memory sizing**: `RCOW_WRITEBACK_MB` controls the payload ring
-  reserved in `/dev/shm` for the lvstore (default 4096 MiB, range 64–4096).
-  `S3LVOL_WRITEBACK_TOTAL_MB` is the target-wide cap (default 8192 MiB).
-  The installer persists both values and startup refuses before launching the
-  target when tmpfs cannot reserve the requested ring.
+If the unit exists, stop it first. If the old program tree is still installed, the printed `rcow_stop.sh` command is the clean way to shut the target down; after that, disconnect any leftover controllers and stop a surviving process. To confirm no target remains:
+
+```bash
+pgrep -af '(^|/)s3lvol_tgt([[:space:]]|$)'   # must print nothing
+```
+
+Use `-f`: a plain process-name check can miss a running target.
+
+Once only data remains (database records or old local data files), confirm with `yes` or `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`. Confirmation cannot bypass a running data plane. An enabled but stopped old unit is removed without confirmation.
+
+After the data plane is stopped, the installer removes the old program tree, unit, and logrotate rule. Local data files and the bucket are left for manual cleanup; remove them once they are no longer needed:
+
+```bash
+sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
+sudo rm -rf /data/cubelet/storage/s3
+mc rb --force <ALIAS>/cube-s3lvol     # MinIO client
+aws s3 rb s3://cube-s3lvol --force    # or AWS CLI
+```
+
+</details>
 
 ### Digital Assistant Environment Variables
 
@@ -747,8 +782,6 @@ Conditional commands:
 - If `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` is enabled and `/etc/docker/daemon.json` already exists, `python3` is required.
 - If the packaged `Cubelet/config/config.toml` enables `storage_backend = "cubecow"`, one-click also checks:
   `mkfs.ext4`, `mount`, `umount`, `losetup`
-- If `ONE_CLICK_ENABLE_S3LVOL=1` and the package ships `CubeS3lvol/bin/s3lvol_tgt`, one-click also checks:
-  `nvme` (nvme-cli), `python3`, `truncate`, remaining `s3lvol_tgt` shared libraries (`ldd`; OpenSSL is static), and (x86_64) `avx2` in `/proc/cpuinfo`. Release `s3lvol_tgt` is built for Haswell/AVX2, not the packager's native CPU. `install.sh` installs `nvme-cli` via the system package manager when `nvme` is missing. `python3` must be able to run `CubeS3lvol/scripts/rpc.py --help` (Python 3.8 is enough; the packaged launcher supplies the 3.9 `argparse` bits SPDK's client needs).
 
 Recommended packages to satisfy the cubecow command set:
 
@@ -765,17 +798,6 @@ sudo apt-get install -y e2fsprogs util-linux
 # OpenCloudOS / RHEL / CentOS
 sudo dnf install -y e2fsprogs util-linux || \
 sudo yum install -y e2fsprogs util-linux
-```
-
-Additional packages for `ONE_CLICK_ENABLE_S3LVOL=1` (libraries only; `nvme-cli` is installed by `install.sh`):
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y python3 libaio1 libnuma1 uuid-runtime
-
-# OpenCloudOS / RHEL / CentOS
-sudo dnf install -y python3 libaio libnuma libuuid || \
-sudo yum install -y python3 libaio libnuma libuuid
 ```
 
 ### Control Role (`install.sh`, default)
@@ -803,11 +825,10 @@ One-of-two commands:
 
 Conditional commands:
 
+- Note (no user action required): CubeTemplateCenter automatically uses the unprivileged layer-stream ext4 build when `mke2fs` supports tar input (`e2fsprogs >= 1.47.1` built with libarchive; set `CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` to disable). Older hosts automatically fall back to loop-mount (when enabled) or the rootfs-directory build.
 - If `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` is enabled and `/etc/docker/daemon.json` already exists, `python3` is required.
 - If the packaged `Cubelet/config/config.toml` enables `storage_backend = "cubecow"`, one-click also checks:
   `mkfs.ext4`, `mount`, `umount`, `losetup`
-- If `ONE_CLICK_ENABLE_S3LVOL=1` and the package ships `CubeS3lvol/bin/s3lvol_tgt`, one-click also checks:
-  `nvme` (nvme-cli), `python3`, `truncate`, remaining `s3lvol_tgt` shared libraries (`ldd`; OpenSSL is static), and (x86_64) `avx2` in `/proc/cpuinfo`. Release `s3lvol_tgt` is built for Haswell/AVX2, not the packager's native CPU. `install.sh` installs `nvme-cli` via the system package manager when `nvme` is missing. `python3` must be able to run `CubeS3lvol/scripts/rpc.py --help` (Python 3.8 is enough; the packaged launcher supplies the 3.9 `argparse` bits SPDK's client needs).
 
 Recommended packages to satisfy the cubecow command set:
 
@@ -824,17 +845,6 @@ sudo apt-get install -y e2fsprogs util-linux
 # OpenCloudOS / RHEL / CentOS
 sudo dnf install -y e2fsprogs util-linux || \
 sudo yum install -y e2fsprogs util-linux
-```
-
-Additional packages for `ONE_CLICK_ENABLE_S3LVOL=1` (libraries only; `nvme-cli` is installed by `install.sh`):
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y python3 libaio1 libnuma1 uuid-runtime
-
-# OpenCloudOS / RHEL / CentOS
-sudo dnf install -y python3 libaio libnuma libuuid || \
-sudo yum install -y python3 libaio libnuma libuuid
 ```
 
 ## Prerequisites
@@ -872,285 +882,3 @@ sudo yum install -y python3 libaio libnuma libuuid
 - Verify the host stub resolver path also routes through the new entry point: `cat /etc/resolv.conf` should show `nameserver 169.254.254.53` on both paths.
 - Verify the container view: `docker run --rm alpine cat /etc/resolv.conf` should also show `nameserver 169.254.254.53`. If it shows `nameserver 8.8.8.8` instead, the host's `/etc/resolv.conf` regressed to a loopback nameserver and Docker fell back to its built-in public DNS.
 - On the `systemd-resolved` path, the local CoreDNS address should appear only on the dedicated dummy link, not on the default network interface.
-
-## Tencent Cloud Cluster Deployment (Terraform)
-
-> **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**
-> The Tencent Cloud Terraform deployer (`terraform/tencentcloud/`) is deprecated.
-> For new clusters, use [Hybrid Deployment (Recommended)](../../docs/guide/hybrid-deploy.md)
-> or [Kubernetes (Helm) Deployment](../../docs/guide/kubernetes/index.md). Existing
-> clusters can still be torn down with `./terraform/tencentcloud/destroy.sh`.
-
-> Full guide (architecture, resource list, TKE / PrivateDNS / CFS preflight, E2B and `*.cube.app` DNS, capacity planning, hardening, troubleshooting): [Tencent Cloud Cluster Deployment (Terraform)](../../docs/guide/tencentcloud-terraform-deploy.md).
-
-In addition to the single-machine `install.sh`, the release bundle ships a
-Terraform-based deployer that stands up a **clustered** CubeSandbox on Tencent
-Cloud: a managed TKE control plane running `cubemaster` / `cube-api` /
-`cube-proxy` / `cube-webui`, backed by cloud MySQL + Redis, with one or more CVM
-PVM compute nodes. A jumpserver (SSH on port `443`) is the build host and bastion
-for the otherwise-private VPC.
-
-The default deployment mode (matching `env.example` / `variables.tf`) uses **public pre-built images** (`TENCENTCLOUD_USE_TCR=false`) with no image build on the jumpserver; cubemaster defaults to **single replica** with **no CFS** (`TENCENTCLOUD_USE_CFS=false`, Pod-local storage). Set `TENCENTCLOUD_USE_CFS=true` and raise `TENCENTCLOUD_CUBEMASTER_REPLICAS` to create a CFS share for multi-replica cubemaster at `/data/CubeMaster/storage`.
-
-`cube-proxy` runs a **single replica** by default
-(`TENCENTCLOUD_CUBE_PROXY_REPLICAS=1`) and can be scaled horizontally without
-session affinity — idle detection runs on compute nodes and cold-route wakes
-are coordinated by CubeMaster.
-
-### Pre-deployment setup (summary)
-
-Before the first `create.sh` apply:
-
-1. **TKE service role authorization** (required): log in to the [TKE console](https://console.cloud.tencent.com/tke2) and complete service authorization. Docs: [Service authorization role permissions](https://cloud.tencent.com/document/product/457/43416). Sub-accounts also need [TKE preset policy authorization](https://cloud.tencent.com/document/product/457/46033).
-2. **Private DNS** (as needed): required for `USE_TCR=true` or E2B SDK access to `*.cube.app`. Console: [DNSPod Private DNS](https://console.dnspod.cn/privateDNS). Docs: [Private DNS product overview](https://cloud.tencent.com/document/product/1338/50527).
-3. **CFS** (as needed): only when `TENCENTCLOUD_USE_CFS=true` and cubemaster runs multiple replicas. Console: [CFS](https://console.cloud.tencent.com/cfs). Docs: [CFS quick start](https://cloud.tencent.com/document/product/582/9132).
-
-> **TKE workers and PVM compute nodes are separate:** `TENCENTCLOUD_TKE_NODE_COUNT` controls TKE workers (control-plane Pods); `TENCENTCLOUD_COMPUTE_NODE_COUNT` controls PVM compute nodes (Cubelet / sandboxes). Both default to `2` but serve different roles.
-
-> **E2B SDK:** the cluster deployment does not include single-machine CoreDNS split DNS. Besides `E2B_API_URL`, you must configure `*.cube.app` resolution (Private DNS or equivalent). See the [full guide — E2B and the cube.app domain](../../docs/guide/tencentcloud-terraform-deploy.md#e2b-and-the-cubeapp-domain).
-
-The deployer is surfaced at the **top level** of the extracted bundle, so right
-after extracting the package you can run it directly:
-
-```bash
-tar -xzf cube-sandbox-one-click-<version>.tar.gz
-cd cube-sandbox-one-click-<version>
-
-export TENCENTCLOUD_SECRET_ID="your-secret-id"
-export TENCENTCLOUD_SECRET_KEY="your-secret-key"
-
-./terraform/tencentcloud/create.sh
-```
-
-`create.sh` runs entirely from the extracted bundle:
-
-- It auto-detects the local bundle (the outer `cube-sandbox-one-click-<version>.tar.gz`,
-  or re-packs the extracted directory if the tarball is gone) and uses it as the
-  offline source for component images and compute-node installation. When a local
-  bundle is detected or set via `TENCENTCLOUD_LOCAL_BUNDLE=/path/to.tar.gz`, no
-  public download is required; otherwise the jumpserver falls back to an **online
-  install** (it downloads `online-install.sh` and the package), which needs public
-  network access.
-- It generates an SSH key pair under `terraform/tencentcloud/.ssh/` if none exists.
-- It generates the cube-proxy CLB's TLS certificate (`cube.app` / `*.cube.app`)
-  on the jumpserver using the bundled `mkcert` (shipped inside
-  `assets/package/sandbox-package.tar.gz`, i.e. `sandbox-package/support/bin/mkcert`
-  once that inner package is extracted; the same flow as
-  `scripts/one-click/up-cube-proxy.sh`), keeping a copy under
-  `/root/cubeproxy-certs` on the jumpserver and downloading it to
-  `terraform/tencentcloud/cubeproxy-certs/` for the Secret mount.
-- **Default mode** (`TENCENTCLOUD_USE_TCR=false`): pull public pre-built images and deploy TKE addons and CVM compute nodes.
-- **TCR mode** (`TENCENTCLOUD_USE_TCR=true`): create TCR, build and push the four component images on the jumpserver, then deploy TKE addons and compute nodes. Default creates 2 compute nodes; use `TENCENTCLOUD_COMPUTE_NODE_COUNT` to adjust.
-
-cube-webui's nginx config (`webui-nginx.conf`) is not maintained separately: it
-is derived from the canonical `deploy/one-click/webui/nginx.conf` (placed there
-by the bundle build, or copied by `create.sh` when run from the source tree).
-
-Requirements on the machine running `create.sh`: `ssh`, `scp`, `nc`, and network
-access to the Tencent Cloud APIs. `terraform` and `jq` are auto-installed if
-missing — `terraform` from the HashiCorp release site (needs `curl`/`wget` +
-`unzip`), `jq` from the system package manager or, failing that, a static binary
-from GitHub. `mkcert`/`openssl` are not required locally — certificates are
-produced on the jumpserver.
-
-Common environment overrides (these match the `create.sh` and `variables.tf`
-defaults):
-
-```bash
-export TENCENTCLOUD_REGION=ap-guangzhou
-export TENCENTCLOUD_AVAILABILITY_ZONE=ap-guangzhou-6
-export TENCENTCLOUD_COMPUTE_NODE_COUNT=2          # CVM PVM compute nodes (default 2)
-export TENCENTCLOUD_TKE_NODE_COUNT=2              # TKE worker nodes (default 2)
-export TENCENTCLOUD_COMPUTE_INSTANCE_TYPE=SA9.MEDIUM8
-export TENCENTCLOUD_USE_TCR=false                 # default: public pre-built images
-export TENCENTCLOUD_USE_CFS=false                 # default: no CFS, cubemaster single replica
-export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.9.0-rc1
-```
-
-For non-interactive / CI runs, also set these (without a TTY the interactive
-menus fall back to defaults, so set them explicitly to stay in control). The
-password variables are the exception: a non-interactive run refuses to start
-with the built-in, publicly-known demo passwords and requires them to be set —
-or set `TENCENTCLOUD_ALLOW_INSECURE_DEFAULTS=1` to opt into the insecure
-defaults for a throwaway sandbox.
-
-```bash
-export TENCENTCLOUD_AVAILABILITY_ZONE=ap-guangzhou-6
-export TENCENTCLOUD_COMPUTE_INSTANCE_TYPE=SA9.MEDIUM8
-export TENCENTCLOUD_LOCAL_BUNDLE=/path/to/cube-sandbox-one-click-<version>.tar.gz  # auto-detected when run from inside an extracted bundle
-export TENCENTCLOUD_PVM_KERNEL_VMLINUX=/path/to/vmlinux-pvm  # only needed if the bundle ships no vmlinux-pvm
-export TENCENTCLOUD_MYSQL_PASSWORD=...      # required for non-interactive runs (no insecure fallback)
-export TENCENTCLOUD_REDIS_PASSWORD=...      # required for non-interactive runs
-export TENCENTCLOUD_CUBE_PASSWORD=...       # required for non-interactive runs
-export TENCENTCLOUD_BUILD_IMAGES=0          # TCR mode: reuse already-pushed images
-```
-
-Tear everything down with:
-
-```bash
-./terraform/tencentcloud/destroy.sh
-```
-
-`destroy.sh` also needs `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` and
-reuses the selections saved in `terraform/tencentcloud/.env` from `create.sh`. It
-runs without prompting — running `destroy.sh` itself confirms the teardown.
-
-> **⚠ Avoid unexpected billing:** if `destroy.sh` cannot remove every resource
-> (for example MySQL/Redis stuck in the recycle bin / isolated state, or
-> leftovers Terraform can no longer see), log in to the Tencent Cloud console and
-> delete the remaining resources by hand so you are not billed for orphans:
-> [VPC / network](https://console.cloud.tencent.com/vpc),
-> [MySQL recycle bin](https://console.cloud.tencent.com/cdb/recycle),
-> [Redis recycle bin](https://console.cloud.tencent.com/redis/recycle),
-> [CFS file systems](https://console.cloud.tencent.com/cfs) (if `USE_CFS=true` was enabled).
-> `destroy.sh` also prints these same links when a teardown step fails or a
-> recycle-bin cleanup is not confirmed.
-
-The same files are also embedded inside `assets/package/sandbox-package.tar.gz`
-(consumed by the jumpserver-side `build_images.sh`); the top-level copy simply
-makes the deployer reachable without first extracting the inner package.
-
-### Private-CA registry trust (trusted CA certificates)
-
-If the image registries the TemplateCenter pod pulls from sit behind a private
-CA, pass the certificates as Terraform variables. They are **not** read from or
-written to `.env`, so put them in `terraform/tencentcloud/terraform.tfvars`
-(recommended so they persist across reruns) or export `TF_VAR_` before every
-`create.sh` run:
-
-```hcl
-# deploy/one-click/terraform/tencentcloud/terraform.tfvars
-templatecenter_trusted_ca_certs = [
-  <<-EOT
-  -----BEGIN CERTIFICATE-----
-  <replace with your PEM CA certificate>
-  -----END CERTIFICATE-----
-  EOT
-]
-```
-
-Or for a single run via environment variable:
-
-```bash
-export TF_VAR_templatecenter_trusted_ca_certs='["-----BEGIN CERTIFICATE-----\n<base64 PEM body>\n-----END CERTIFICATE-----"]'
-./terraform/tencentcloud/create.sh
-```
-
-- **Lifecycle on rerun:** the variable must be supplied on every `create.sh`
-  run (using `terraform.tfvars` avoids forgetting it). Rerunning without it
-  removes the mount and `SSL_CERT_DIR` from `cube-templatecenter` **and**
-  destroys the terraform-managed ConfigMap (`cube-templatecenter-trusted-ca`)
-  during the targeted addons apply because the Deployment's `volume` block
-  holds a static dependency edge on it. Supplying the variable again recreates
-  the ConfigMap.
-- **How it works & boundaries:** each entry may hold one or several
-  certificates (a chain); entries are rendered as `ca-N.crt` keys mounted
-  read-only at `/etc/cube/trusted-ca` and exposed through `SSL_CERT_DIR`, which
-  Go reads **in addition to** the system bundle — publicly-trusted registries
-  keep working. Note that `SSL_CERT_DIR` applies to all outbound TLS
-  connections made by the `cube-templatecenter` pod, not only registry pulls.
-- **Validation:** complete, uppercase PEM `CERTIFICATE` blocks with base64
-  bodies only; malformed blocks and non-certificate blocks (such as private
-  keys) fail the first plan, and lines are whitespace-trimmed on write so
-  indented YAML blocks work. Terraform cannot decode DER/X.509 at plan time —
-  corrupted DER inside an otherwise valid PEM block is ignored by Go at
-  runtime.
-- **Operator-managed ConfigMap (alternative):** set
-  `templatecenter_trusted_ca_existing_config_map` (mutually exclusive with
-  `templatecenter_trusted_ca_certs`) to mount a ConfigMap you manage in the
-  `cubesandbox` namespace instead:
-  1. On a first deployment, run `./terraform/tencentcloud/create.sh` with
-     defaults first so the `cubesandbox` namespace is created cleanly.
-  2. SSH to the jumpserver (which holds `/root/.kube/config`) and create the
-     ConfigMap (do not use the reserved name `cube-templatecenter-trusted-ca`,
-     which plan rejects; keys must hold standard column-0 PEM because this path
-     does not trim indentation):
-     ```bash
-     kubectl -n cubesandbox create configmap my-registry-ca --from-file=ca-0.crt=/path/to/ca.crt
-     ```
-  3. Re-run `create.sh` with
-     `TF_VAR_templatecenter_trusted_ca_existing_config_map=my-registry-ca` (or
-     set it in `terraform.tfvars`).
-- **Rollout & verification:** inline certificate changes roll the pod via a
-  checksum annotation; changes to an operator-managed ConfigMap require a
-  manual restart on the jumpserver:
-  `kubectl -n cubesandbox rollout restart deploy/cube-templatecenter`. To
-  verify the mount from the jumpserver, run
-  `kubectl -n cubesandbox exec deploy/cube-templatecenter -- ls -la /etc/cube/trusted-ca`.
-
-### Environment requirements & how Terraform is used
-
-`create.sh` drives Terraform from your local machine; you do not need a
-pre-installed Terraform:
-
-- **Credentials:** export `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`
-  (create an API key pair at <https://console.cloud.tencent.com/cam/capi>). The
-  common `TENCENTCLOUD_*` variables are listed in
-  `terraform/tencentcloud/env.example`; advanced toggles are documented in the
-  `create.sh` header comments.
-- **Local tools:** `ssh`, `scp`, `nc`, plus network access to the Tencent Cloud
-  APIs. `terraform` and `jq` are auto-installed when missing — into
-  `/usr/local/bin` when it is writable (e.g. running as root), otherwise into a
-  local `.bin/`. `terraform` is fetched from the HashiCorp release site (needs
-  `curl`/`wget` + `unzip`); `jq` comes from the system package manager, falling
-  back to a static binary from GitHub.
-  `mkcert` / `openssl` are **not** needed locally — the cube-proxy certificate is
-  produced on the jumpserver.
-- **Terraform state lives locally** under `terraform/tencentcloud/` (`*.tfstate`,
-  gitignored — there is no remote backend). Keep that directory and the generated
-  `.env`, so a later `destroy.sh` or re-run can find and manage the same
-  resources. Do not run `create.sh` from a throwaway copy and then expect a
-  different copy to clean it up.
-- **Phased, fail-fast apply:** resources are created in order — network
-  (VPC / subnet / NAT) → **(when `USE_TCR=true`)** TCR → CVMs (jump-server + compute) →
-  **(TCR mode)** image build/push on the jump-server → MySQL / Redis → **(when `USE_CFS=true`)**
-  CFS shared storage → TKE cluster + Kubernetes addons → health checks → compute-node setup.
-  The Kubernetes provider is only engaged after the TKE API server exists. On teardown,
-  if CFS was created, it is destroyed before its subnet (its NFS mount target is an ENI in that subnet).
-- Resolved selections are saved to `terraform/tencentcloud/.env` and auto-loaded
-  on the next run; explicit environment variables always win.
-
-### Retrying after a partial failure
-
-If a stage fails part-way (for example an instance type or availability zone that
-is sold out in the chosen region/zone, an account quota limit, or a transient API
-error), you do **not** have to destroy everything and start over:
-
-- Fix the cause — most often by **changing configuration**: pick a different
-  `TENCENTCLOUD_AVAILABILITY_ZONE` / `TENCENTCLOUD_COMPUTE_INSTANCE_TYPE` /
-  `TENCENTCLOUD_REGION`, raise the quota, set a password, etc. — then simply
-  **re-run `./terraform/tencentcloud/create.sh`**.
-- On a re-run, `create.sh` reloads the saved selections from `.env`, reconciles
-  state with what already exists in the cloud (refreshing and importing stateful
-  resources rather than recreating them), and **continues from where it left
-  off**. Existing compute nodes are kept (it never scales down).
-- Availability genuinely varies by region **and** availability zone — a type
-  offered in one zone may be unavailable in another. The interactive zone /
-  instance-type menus are queried live for your region, and the final choice is
-  validated at apply time.
-- Only run `destroy.sh` when you actually want to tear the deployment down; it is
-  not required between ordinary retries.
-
-### Advanced: cube-proxy TLS certificates (bring your own)
-
-`cube-proxy` terminates TLS for `cube.app` / `*.cube.app`, and its bundled nginx
-config hard-codes the certificate paths `…/certs/cube.app+3.pem` and
-`…/certs/cube.app+3-key.pem`:
-
-- By default, `create.sh` (`prepare_cubeproxy_certs`) generates a **self-signed**
-  pair on the jumpserver with the bundled `mkcert` (SANs: `cube.app`,
-  `*.cube.app`, `localhost`, `127.0.0.1`), downloads it to
-  `terraform/tencentcloud/cubeproxy-certs/`, and Terraform packs every file in
-  that directory into the `cubeproxy-certs` Secret (a Secret, not a ConfigMap,
-  because it holds the TLS private key), mounted read-only into the cube-proxy
-  pod at `/usr/local/openresty/nginx/certs/`.
-- **Bring your own certificate:** before running `create.sh`, drop your PEM cert +
-  key into `terraform/tencentcloud/cubeproxy-certs/`, named exactly
-  `cube.app+3.pem` and `cube.app+3-key.pem` (the names nginx expects) and covering
-  the `cube.app` and `*.cube.app` SANs. `create.sh` reuses existing files instead
-  of generating new ones, so a CA-signed certificate (for example a real domain
-  mapped onto `cube.app`) is used as-is, with no self-signed warning.
-- **Rotate a certificate:** replace the two files and re-run `create.sh`; the
-  deploy stage refreshes the `cubeproxy-certs` Secret and restarts cube-proxy
-  to pick up the new material. The self-signed default trips browsers/clients with
-  an "untrusted CA" warning, so replace it for any non-throwaway use.

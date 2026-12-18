@@ -20,7 +20,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/retry"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
@@ -36,7 +35,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
-	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -52,11 +50,16 @@ const (
 	maxResumePlacementAttempts = 3
 )
 
-func resumeCapacityRejected(rsp *cubebox.RunCubeSandboxResponse) bool {
-	return string(rsp.GetExtInfo()[cubebox.ExtResumeCapacityRejected]) == "true"
+func resumeRollbackPending(rsp *cubebox.RunCubeSandboxResponse) bool {
+	return rsp.GetRet().GetRetCode() == cubeleterrorcode.ErrorCode_ResumeRollbackPending ||
+		string(rsp.GetExtInfo()[cubebox.ExtResumeRollbackPending]) == "true"
 }
 
-func resumeCreateRequest(req *types.UpdateRequest, rec *pausesnap.Record, instanceType, snapID string, crossNode bool) *cubebox.RunCubeSandboxRequest {
+func resumeCapacityRejected(rsp *cubebox.RunCubeSandboxResponse) bool {
+	return string(rsp.GetExtInfo()[cubebox.ExtResumeCapacityRejected]) == "true" && !resumeRollbackPending(rsp)
+}
+
+func resumeCreateRequest(req *types.UpdateRequest, rec *pausesnap.Record, instanceType, snapID string) *cubebox.RunCubeSandboxRequest {
 	// The dispatch reservation and receipt use an internal ID, never a caller-provided value.
 	cubeletReq := &cubebox.RunCubeSandboxRequest{
 		RequestID:    uuid.NewString(),
@@ -74,14 +77,6 @@ func resumeCreateRequest(req *types.UpdateRequest, rec *pausesnap.Record, instan
 	if b := strings.TrimSpace(rec.Backend); b != "" {
 		cubeletReq.Backend = b
 		cubeletReq.Annotations[constants.CubeAnnotationStorageBackend] = b
-	}
-	if constants.IsS3Backend(rec.Backend) {
-		if raw := strings.TrimSpace(rec.ExportUUIDs); raw != "" {
-			cubeletReq.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs] = raw
-		}
-		if crossNode {
-			cubeletReq.Annotations[constants.CubeAnnotationSnapshotCrossNode] = "true"
-		}
 	}
 	return cubeletReq
 }
@@ -145,23 +140,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 		cubeletReq.Annotations[constants.CubeAnnotationStorageBackend] = b
 	}
 	log.G(ctx).Infof("pause: sandbox=%s snap=%s host=%s", req.SandboxID, snapID, hostIP)
-	pauseAttrs := []attribute.KeyValue{
-		attribute.String(telemetry.AttrSandboxID, req.SandboxID),
-		attribute.String(telemetry.AttrSnapshotID, snapID),
-	}
-	if nodeID != "" {
-		pauseAttrs = append(pauseAttrs, attribute.String(telemetry.AttrNodeID, nodeID))
-	}
-	if hostIP != "" {
-		pauseAttrs = append(pauseAttrs, attribute.String(telemetry.AttrNodeIP, hostIP))
-	}
-	if b := strings.TrimSpace(req.Backend); b != "" {
-		pauseAttrs = append(pauseAttrs, attribute.String(telemetry.AttrBackend, b))
-	}
-	if s := updateStagesFrom(ctx); s != nil {
-		s.annotate(pauseAttrs...)
-		ctx = s.enter(ctx, s.runtime, pauseAttrs...)
-	}
+	ctx = enterPauseRuntimeStage(ctx, req.SandboxID, snapID, nodeID, hostIP, req.Backend)
 	cubeRsp, err := cubelet.UpdateWithTimeout(ctx, calleeEndpoint, cubeletReq, pauseCubeletRPCTimeout)
 	if err != nil || cubeRsp == nil || cubeRsp.GetRet() == nil {
 		msg := "cubelet pause response is nil"
@@ -194,24 +173,12 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	if raw := cubeRsp.GetExtInfo()[cubebox.ExtPausePluginVolumeIDs]; len(raw) == 0 || json.Unmarshal(raw, &volumeIDs) != nil {
 		volumeIDs = volrefcount.ReleasedVolumeIDs(cubeRsp.GetExtInfo())
 	}
-	exportUUIDs := ""
-	if constants.IsRemoteTrackedBackend(req.Backend) {
-		exportUUIDs = strings.TrimSpace(cubeRsp.GetRemoteUuids())
-		if exportUUIDs == "" {
-			exportUUIDs = remoteUUIDsFromExtInfo(cubeRsp.GetExtInfo())
-		}
-		// Empty uuids means export failed or still pending on Cubelet.
-		// Pause itself succeeded — same-node Resume does not need uuids;
-		// Complete records remote_status=failed when uuids are empty.
-	}
 	// Cubelet has released the host ports and sandbox IP, so stop routing to
 	// them now. Waiting for Complete would keep the route alive when the
 	// metadata write fails, and that FAILED sandbox cannot be resumed anyway.
 	releasePausedSandboxRoute(ctx, req.SandboxID, nodeID, hostIP)
-	if s := updateStagesFrom(ctx); s != nil {
-		ctx = s.enter(ctx, s.finalize, pauseAttrs...)
-	}
-	if err := pausesnap.Complete(ctx, req.SandboxID, snapID, nodeID, hostIP, req.InstanceType, volumeIDs, exportUUIDs); err != nil {
+	ctx = enterPauseFinalizeStage(ctx, req.SandboxID, snapID, nodeID, hostIP, req.Backend)
+	if err := pausesnap.Complete(ctx, req.SandboxID, snapID, nodeID, hostIP, req.InstanceType, volumeIDs); err != nil {
 		pausesnap.MarkFailedWithVolumes(ctx, req.SandboxID, snapID, err.Error(), volumeIDs)
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		rsp.Ret.RetMsg = fmt.Sprintf("pause ok on cubelet but master meta failed: %v", err)
@@ -296,7 +263,7 @@ func probeCubeletSandboxItem(ctx context.Context, hostIP, sandboxID string) (*cu
 		Id: &sandboxID,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, unwrapCubeletListError(err)
 	}
 	if listRsp == nil {
 		return nil, nil, errors.New("empty Cubelet response")
@@ -394,7 +361,7 @@ func recoverTimedOutPauseForResume(ctx context.Context, req *types.UpdateRequest
 	log.G(ctx).Warnf("resume: healing timed-out pause binding sandbox=%s snap=%s host=%s (cubelet PAUSED; no ext_info)",
 		req.SandboxID, rec.SnapshotID, probeIP)
 	// No ApplyFromExtInfo: timeout means Master never saw volume events.
-	if err := pausesnap.Complete(ctx, req.SandboxID, rec.SnapshotID, nodeID, probeIP, req.InstanceType, nil, rec.ExportUUIDs); err != nil {
+	if err := pausesnap.Complete(ctx, req.SandboxID, rec.SnapshotID, nodeID, probeIP, req.InstanceType, nil); err != nil {
 		return nil, fmt.Errorf("cannot resume: pause timeout heal complete failed: %w", err)
 	}
 	healed, err := pausesnap.GetBySandbox(ctx, req.SandboxID)
@@ -573,6 +540,9 @@ func existingCrossNodeResumeTarget(
 	for _, candidate := range candidates {
 		running, probeErr := probeCubeletRunning(ctx, candidate.hostIP, rec.SandboxID)
 		if probeErr != nil {
+			if rollbackPendingStatus(probeErr) != nil {
+				return "", "", false, probeErr
+			}
 			if nodeInViewHealthy(candidate.hostID, candidate.hostIP) {
 				return "", "", false, fmt.Errorf(
 					"resume: sandbox %s may run on %s but liveness is unknown: %w",
@@ -677,6 +647,9 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	// An older Master could publish the peer route before recording the move.
 	// Adopt only that published, running peer; never replay a reserved Create.
 	if nodeID, nodeIP, ok, perr := existingCrossNodeResumeTarget(ctx, rec, createReq, hostIP); perr != nil {
+		if setRollbackPending(rsp.Ret, perr) {
+			return rsp
+		}
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
 		rsp.Ret.RetMsg = perr.Error()
 		return rsp
@@ -742,7 +715,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		instanceType = cubebox.InstanceType_cubebox.String()
 	}
 
-	placeIn := pauseResumePlacementInput(rec, instanceType, createReq)
+	placeIn := pauseResumePlacementInput(rec, instanceType, createReq, req.DistributionScope)
 	canMove := !placeIn.PinToOrigin && restoreplace.CanCrossNode(placeIn.Backend, placeIn.RemoteStatus)
 	var (
 		placement      *restoreplace.Placement
@@ -765,9 +738,13 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	for attempt := 0; attempt < maxResumePlacementAttempts; attempt++ {
 		var perr error
 		if attempt == 0 {
-			placement, perr = resumePlacement(ctx, rec, instanceType, createReq)
+			placement, perr = resumePlacement(ctx, placeIn)
 			if perr != nil {
-				rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
+				if errors.Is(perr, restoreplace.ErrScopeUnsatisfiable) {
+					rsp.Ret.RetCode = int(errorcode.ErrorCode_Conflict)
+				} else {
+					rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
+				}
 				rsp.Ret.RetMsg = perr.Error()
 				return rsp
 			}
@@ -799,7 +776,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			return rsp
 		}
 		crossNode = placement != nil && placement.CrossNode
-		cubeletReq = resumeCreateRequest(req, rec, instanceType, snapID, crossNode)
+		cubeletReq = resumeCreateRequest(req, rec, instanceType, snapID)
 		if hasResumeTimeout {
 			cubeletReq.Annotations[idleAnnoPolicyID] = resumePolicyID
 			cubeletReq.Annotations[idleAnnoTimeoutSeconds] = strconv.Itoa(resumeTimeout)
@@ -813,21 +790,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			log.G(ctx).Infof("resume-from-pause: sandbox=%s snap=%s host=%s", req.SandboxID, snapID, targetIP)
 		}
 		if attempt == 0 {
-			resumeAttrs := []attribute.KeyValue{
-				attribute.String(telemetry.AttrSandboxID, req.SandboxID),
-				attribute.String(telemetry.AttrSnapshotID, snapID),
-				attribute.Bool(telemetry.AttrCrossNode, crossNode),
-			}
-			if targetIP != "" {
-				resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrNodeIP, targetIP))
-			}
-			if b := strings.TrimSpace(rec.Backend); b != "" {
-				resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrBackend, b))
-			}
-			if s := updateStagesFrom(ctx); s != nil {
-				s.annotate(resumeAttrs...)
-				ctx = s.enter(ctx, s.runtime, resumeAttrs...)
-			}
+			ctx = enterResumeRuntimeStage(ctx, req.SandboxID, snapID, targetIP, rec.Backend, crossNode)
 		}
 		// Reserve before dispatch so a lost response cannot cause another restore.
 		marker = ""
@@ -888,6 +851,11 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	rsp.Ret.RetCode = int(cubeRsp.GetRet().GetRetCode())
 	rsp.Ret.RetMsg = cubeRsp.GetRet().GetRetMsg()
 	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
+		// Even a failed Create without a sandbox ID can still own resources.
+		// Keep its target until reconciliation confirms cleanup has finished.
+		if resumeRollbackPending(cubeRsp) {
+			return rsp
+		}
 		// Roll RESUMING back to READY only when Create did not leave an
 		// uncleaned instance behind (no createdSandboxID or cleanup confirmed).
 		if marker != "" && (!guarded || result.createdSandboxID == "" || cleanedUp) {
@@ -902,20 +870,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		rsp.Ret.RetMsg = "resume Create receipt does not identify the reserved attempt"
 		return rsp
 	}
-	if s := updateStagesFrom(ctx); s != nil {
-		finalAttrs := []attribute.KeyValue{
-			attribute.String(telemetry.AttrSandboxID, req.SandboxID),
-			attribute.String(telemetry.AttrSnapshotID, snapID),
-			attribute.Bool(telemetry.AttrCrossNode, crossNode),
-		}
-		if targetIP != "" {
-			finalAttrs = append(finalAttrs, attribute.String(telemetry.AttrNodeIP, targetIP))
-		}
-		if b := strings.TrimSpace(rec.Backend); b != "" {
-			finalAttrs = append(finalAttrs, attribute.String(telemetry.AttrBackend, b))
-		}
-		ctx = s.enter(ctx, s.finalize, finalAttrs...)
-	}
+	ctx = enterResumeFinalizeStage(ctx, req.SandboxID, snapID, targetIP, rec.Backend, crossNode)
 	if !guarded {
 		volrefcount.ApplyFromExtInfo(ctx, cubeRsp.GetExtInfo())
 	}
@@ -962,6 +917,9 @@ func reconcileResuming(ctx context.Context, rsp *types.Res, req *types.UpdateReq
 	probeIP := localcache.ResolveNodeIP(dispatch.NodeID, dispatch.NodeIP)
 	item, container, probeErr := probeCubeletSandboxItem(ctx, probeIP, req.SandboxID)
 	if probeErr != nil {
+		if setRollbackPending(rsp.Ret, probeErr) {
+			return rsp, false
+		}
 		return nil, false
 	}
 	sameHost, _ := samePauseHost(rec.NodeID, rec.NodeIP, dispatch.NodeID, probeIP)
@@ -1329,33 +1287,60 @@ func pauseBindingHost(ctx context.Context, sandboxID string) (string, string, bo
 	return "", "", false
 }
 
+// validateDistributionScope rejects blank entries so callers get an explicit
+// parameter error rather than silently failing open to unrestricted placement.
+func validateDistributionScope(scope []string) error {
+	for _, item := range scope {
+		if strings.TrimSpace(item) == "" {
+			return errors.New("distribution_scope entries must not be empty")
+		}
+	}
+	return nil
+}
+
+// originMatchesScope checks whether the origin node satisfies scope using the
+// live identity from localcache (falling back to the persisted pause record
+// identifiers when the node is absent from cache). Checking only the resolved
+// identity avoids falsely matching a stale IP that may have been reassigned.
+func originMatchesScope(nodeID, nodeIP string, scope []string) bool {
+	resolvedID, resolvedIP := localcache.ResolveNodeIdentity(nodeID, nodeIP)
+	return restoreplace.ScopeAllows(resolvedID, resolvedIP, scope)
+}
+
 // resumePlacement returns where Resume should Create. Same-node cases
-// (XFS, S3 not remote-ready, host-mount) use the pause row's node and
-// never consult the in-memory heartbeat cache. Only S3 remote=ready may
-// leave the origin via restoreplace.Decide.
-func resumePlacement(ctx context.Context, rec *pausesnap.Record, instanceType string, createReq *types.CreateCubeSandboxReq) (*restoreplace.Placement, error) {
-	in := pauseResumePlacementInput(rec, instanceType, createReq)
-	if in.PinToOrigin || !restoreplace.CanCrossNode(in.Backend, in.RemoteStatus) {
-		return homeResumePlacement(rec), nil
+// (XFS, remote backend not remote-ready, host-mount) use the pause row's node
+// and never require the in-memory heartbeat cache to be populated, unless
+// in.RequestedScope explicitly excludes the origin node. Only remote-ready
+// shared backends may leave the origin via restoreplace.Decide.
+func resumePlacement(ctx context.Context, in restoreplace.Input) (*restoreplace.Placement, error) {
+	if reason := restoreplace.CrossNodeBlockedReason(in); reason != "" {
+		if len(in.RequestedScope) > 0 && !originMatchesScope(in.OriginNodeID, in.OriginNodeIP, in.RequestedScope) {
+			originDesc := strings.TrimSpace(in.OriginNodeID)
+			if originDesc == "" {
+				originDesc = strings.TrimSpace(in.OriginNodeIP)
+			}
+			if originDesc == "" {
+				originDesc = "unknown"
+			}
+			return nil, fmt.Errorf("%w: sandbox is pinned to origin node %s (%s) and cannot resume in requested distribution_scope %v",
+				restoreplace.ErrScopeUnsatisfiable, originDesc, reason, in.RequestedScope)
+		}
+		return &restoreplace.Placement{
+			NodeID:    strings.TrimSpace(in.OriginNodeID),
+			NodeIP:    strings.TrimSpace(in.OriginNodeIP),
+			CrossNode: false,
+		}, nil
 	}
 	return decidePauseResumePlacementFn(ctx, in)
 }
 
-func homeResumePlacement(rec *pausesnap.Record) *restoreplace.Placement {
-	if rec == nil {
-		return &restoreplace.Placement{}
-	}
-	return &restoreplace.Placement{
-		NodeID:    strings.TrimSpace(rec.NodeID),
-		NodeIP:    strings.TrimSpace(rec.NodeIP),
-		CrossNode: false,
-	}
-}
-
-func pauseResumePlacementInput(rec *pausesnap.Record, instanceType string, createReq *types.CreateCubeSandboxReq) restoreplace.Input {
+func pauseResumePlacementInput(rec *pausesnap.Record, instanceType string, createReq *types.CreateCubeSandboxReq, requestedScope []string) restoreplace.Input {
 	in := restoreplace.Input{
 		InstanceType: instanceType,
 		PinToOrigin:  createRequestHasHostMount(createReq),
+	}
+	if len(requestedScope) > 0 {
+		in.RequestedScope = append([]string(nil), requestedScope...)
 	}
 	if rec != nil {
 		in.SnapshotID = rec.SnapshotID
@@ -1364,7 +1349,7 @@ func pauseResumePlacementInput(rec *pausesnap.Record, instanceType string, creat
 		in.OriginNodeID = rec.NodeID
 		in.OriginNodeIP = rec.NodeIP
 		in.OriginHostFactsJSON = rec.OriginHostFactsJSON
-		in.SourceMachineType = nodemeta.NodeMachineType(rec.NodeID, rec.NodeIP)
+		in.SourceMachineType = nodemeta.ResolveSourceMachineType(rec.NodeID, rec.NodeIP, rec.OriginMachineType)
 	}
 	if createReq != nil && config.GetConfig() != nil {
 		if reqRes, rerr := checkAndGetReqResource(createReq); rerr == nil {
@@ -1372,13 +1357,4 @@ func pauseResumePlacementInput(rec *pausesnap.Record, instanceType string, creat
 		}
 	}
 	return in
-}
-
-const extInfoRemoteUUIDs = "remote_uuids"
-
-func remoteUUIDsFromExtInfo(extInfo map[string][]byte) string {
-	if len(extInfo) == 0 {
-		return ""
-	}
-	return strings.TrimSpace(string(extInfo[extInfoRemoteUUIDs]))
 }

@@ -109,3 +109,26 @@ warehouse:
     - "CubeSandbox/CubeSandbox"
   # github_token / cnb_token: leave empty for public releases.
   # CUBE_OPS_WAREHOUSE_GITHUB_TOKEN / CUBE_OPS_WAREHOUSE_CNB_TOKEN
+
+# --- Cluster default paused_resource_release_ratio (fresh install bootstrap) ---
+# Optional float in [0, 1] (env: CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO).
+# On a fresh cluster with no existing nodes and no saved cluster default,
+# CubeOps seeds the cluster quota sentinel ("*") once at startup so joining
+# nodes automatically inherit this ratio via ops-agent (only_paused_ratio=true).
+# Existing clusters upgraded from older releases keep their current setting (0
+# unless configured via cubeopscli cluster quota-defaults set).
+# default_paused_release_ratio: 1.0
+
+# --- Global egress policy (only when the DB has no policy yet) ---
+# Use cubeopscli cluster global-egress set for later changes.
+global_egress:
+  deny_out_enabled: false          # CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED
+  # CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT: empty uses all 14 default CIDRs;
+  # "[]" clears them; a CSV such as "10.0.0.0/8,192.168.0.0/16" replaces them.
+  initial_deny_out: ""
+  # CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT: CSV of IPv4 CIDRs and targets,
+  # e.g. "10.20.0.0/24,10.96.0.10:53:udp,10.96.0.10:53:tcp".
+  initial_allow_out: ""
+  # CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS: append UDP/TCP port 53
+  # for CubeOps' IPv4 nameservers once. Verify they match the nodes' DNS.
+  initial_allow_follow_dns: false

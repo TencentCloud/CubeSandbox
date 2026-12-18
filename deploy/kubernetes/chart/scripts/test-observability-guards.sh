@@ -15,11 +15,36 @@ render() {
     -s templates/observability.yaml -s templates/node-operator.yaml "$@"
 }
 
+helm template obs-off "$CHART_DIR" -n cube-system \
+  --set-string mysql.password=render-only \
+  --set-string mysql.rootPassword=render-only \
+  --set-string redis.password=render-only > "$TMP_DIR/disabled.yaml"
+if grep -Fq 'app.kubernetes.io/component: prometheus' "$TMP_DIR/disabled.yaml"; then
+  echo "observability must remain disabled by default" >&2
+  exit 1
+fi
+
 render > "$TMP_DIR/default.yaml"
+if grep -Fq -- '--web.enable-lifecycle' "$TMP_DIR/default.yaml"; then
+  echo "Prometheus must not enable --web.enable-lifecycle" >&2
+  exit 1
+fi
+if grep -Eq 'mountPath: /hostfs$' "$TMP_DIR/default.yaml"; then
+  echo "node-otelcol must not mount host root / at /hostfs" >&2
+  exit 1
+fi
+grep -Fq 'mountPath: /hostfs/proc' "$TMP_DIR/default.yaml"
+grep -Fq 'mountPath: /hostfs/sys' "$TMP_DIR/default.yaml"
+grep -Fq 'mountPath: /hostfs/data' "$TMP_DIR/default.yaml"
 grep -Fq 'job_name: cubesandbox-components' "$TMP_DIR/default.yaml"
 grep -Fq 'metrics/components:' "$TMP_DIR/default.yaml"
-if grep -Fq 'filelog/component_' "$TMP_DIR/default.yaml"; then
-  echo "component logs must be disabled by default" >&2
+grep -Fq 'cube-proxy;admin' "$TMP_DIR/default.yaml"
+if grep -Fq 'filelog/' "$TMP_DIR/default.yaml"; then
+  echo "sandbox and component logs must be disabled by default" >&2
+  exit 1
+fi
+if grep -Fq 'app.kubernetes.io/component: loki' "$TMP_DIR/default.yaml"; then
+  echo "Loki must not deploy when observability.logs.enabled=false" >&2
   exit 1
 fi
 grep -Fq 'scrape_configs: []' "$TMP_DIR/default.yaml"
@@ -31,14 +56,33 @@ fi
 grep -Fq 'path: /-/ready' "$TMP_DIR/default.yaml"
 grep -Fq 'path: /-/healthy' "$TMP_DIR/default.yaml"
 grep -Fq 'path: /api/health' "$TMP_DIR/default.yaml"
-grep -Fq 'path: /ready' "$TMP_DIR/default.yaml"
 grep -Fq 'app.kubernetes.io/component: grafana-admin' "$TMP_DIR/default.yaml"
 grep -Fq 'key: "admin-password"' "$TMP_DIR/default.yaml"
 grep -Fq 'checksum/grafana-admin-secret:' "$TMP_DIR/default.yaml"
 grep -Fq 'job_name: cubesandbox-resource' "$TMP_DIR/default.yaml"
 grep -Fq 'job_name: cubesandbox-network' "$TMP_DIR/default.yaml"
+grep -Fq 'job_name: cubesandbox-cubelet' "$TMP_DIR/default.yaml"
+grep -Fq 'job_name: cubesandbox-otelcol' "$TMP_DIR/default.yaml"
+if grep -Fq 'component: "cube-egress"' "$TMP_DIR/default.yaml"; then
+  echo "cube-egress loopback scrape must stay off when cubeNode.hostNetwork=false" >&2
+  exit 1
+fi
+render --set cubeNode.hostNetwork=true > "$TMP_DIR/hostnet.yaml"
+grep -Fq 'component: "cube-egress"' "$TMP_DIR/hostnet.yaml"
+grep -Fq '127.0.0.1:9091' "$TMP_DIR/hostnet.yaml"
+# Set explicitly so the off case does not depend on the chart default.
+render --set cubeCubestor.enabled=false > "$TMP_DIR/cubestor-off.yaml"
+if grep -Fq 'component: "cubestor"' "$TMP_DIR/cubestor-off.yaml"; then
+  echo "cubestor scrape target must stay off when cubeCubestor.enabled=false" >&2
+  exit 1
+fi
+render --set cubeCubestor.enabled=true --set cubeCubestor.lifecycleChangeAck=true > "$TMP_DIR/cubestor-on.yaml"
+grep -Fq 'component: "cubestor"' "$TMP_DIR/cubestor-on.yaml"
+grep -Fq '127.0.0.1:19092' "$TMP_DIR/cubestor-on.yaml"
+grep -Fq 'hostmetrics:' "$TMP_DIR/default.yaml"
 grep -Fq 'metrics_path: /v1/metrics/network' "$TMP_DIR/default.yaml"
-echo "OK default probes, generated Grafana secret, component-log opt-in, and network-metrics scrape"
+grep -Fq 'metrics_path: /v1/metrics' "$TMP_DIR/default.yaml"
+echo "OK default metrics-on, logs-off, CubeProxy scrape, and generated Grafana secret"
 
 job_cadence() {
   awk -v job="$2" '
@@ -57,8 +101,8 @@ render --set-string observability.otelCollector.scrapeInterval=1m > "$TMP_DIR/re
 [ "$(job_cadence "$TMP_DIR/resource-cadence.yaml" cubesandbox-network)" = '"30s" "10s"' ] || {
   echo "scrapeInterval must not alter the network job" >&2; exit 1; }
 render --set-string observability.otelCollector.cubeletMetricsTarget=10.0.0.5:9998 > "$TMP_DIR/static-target.yaml"
-[ "$(grep -Fc 'targets: ["10.0.0.5:9998"]' "$TMP_DIR/static-target.yaml")" -eq 2 ] || {
-  echo "static cubeletMetricsTarget must apply to both resource and network jobs" >&2; exit 1; }
+[ "$(grep -Fc 'targets: ["10.0.0.5:9998"]' "$TMP_DIR/static-target.yaml")" -eq 3 ] || {
+  echo "static cubeletMetricsTarget must apply to resource, network, and cubelet jobs" >&2; exit 1; }
 echo "OK network job keeps a fixed cadence and shares Cubelet targets"
 
 if render --set-string observability.backend.grafana.adminPassword=short \
@@ -78,8 +122,9 @@ if grep -Fq 'app.kubernetes.io/component: grafana-admin' "$TMP_DIR/external-graf
 fi
 echo "OK external Grafana admin Secret supported"
 
-render --set observability.logs.components.enabled=true \
+render --set observability.logs.enabled=true --set observability.logs.components.enabled=true \
   --set cubeNode.hostNetwork=false > "$TMP_DIR/components.yaml"
+grep -Fq 'path: /ready' "$TMP_DIR/components.yaml"
 for container in cube-master cube-api cube-ops cube-templatecenter cubelet cube-proxy; do
   grep -Fq "/var/log/pods/cube-system_*_*/${container}/*.log" "$TMP_DIR/components.yaml"
   grep -Fq "value: \"cubesandbox-${container}\"" "$TMP_DIR/components.yaml"
@@ -92,17 +137,19 @@ grep -Fq 'drop: ["ALL"]' "$TMP_DIR/components.yaml"
 grep -Fq '"/data/log/Cubelet/*.log"' "$TMP_DIR/components.yaml"
 grep -Fq '"/data/log/cube-proxy/*.log"' "$TMP_DIR/components.yaml"
 grep -Fq 'logs/component_files:' "$TMP_DIR/components.yaml"
-grep -Fq 'logs/component_cubelet:' "$TMP_DIR/components.yaml"
+grep -Fq 'logs/component_node:' "$TMP_DIR/components.yaml"
+grep -Fq '/var/log/pods/cube-system_*_*/cube-egress/*.log' "$TMP_DIR/components.yaml"
+grep -Fq '/var/log/pods/cube-system_*_*/cubestord/*.log' "$TMP_DIR/components.yaml"
 echo "OK component log allowlist, read-only mount, security context, and placement"
 
-render --set observability.logs.components.enabled=true \
+render --set observability.logs.enabled=true --set observability.logs.components.enabled=true \
   --set observability.logs.backend=elasticsearch > "$TMP_DIR/elasticsearch.yaml"
 grep -Fq 'elasticsearch/logs:' "$TMP_DIR/elasticsearch.yaml"
 grep -Fq 'transform/es_flat:' "$TMP_DIR/elasticsearch.yaml"
 grep -Fq 'path: /_cluster/health?wait_for_status=yellow&timeout=1s' "$TMP_DIR/elasticsearch.yaml"
 echo "OK Elasticsearch component log export and health probes"
 
-if render --set observability.logs.components.enabled=true \
+if render --set observability.logs.enabled=true --set observability.logs.components.enabled=true \
   --set-string 'observability.logs.components.containers[0]=bad/name' \
   > "$TMP_DIR/invalid.yaml" 2> "$TMP_DIR/invalid.err"; then
   echo "invalid component container names must fail Helm rendering" >&2
@@ -114,11 +161,15 @@ echo "OK invalid component names rejected"
 # Print the rendered document (split on ---) that contains "$2".
 yaml_doc() {
   awk -v needle="$2" '
-    /^---/ { if (doc ~ needle) printf "%s", doc; doc = ""; next }
+    /^---/ { if (doc ~ needle) printf "---\n%s", doc; doc = ""; next }
     { doc = doc $0 "\n" }
-    END { if (doc ~ needle) printf "%s", doc }
+    END { if (doc ~ needle) printf "---\n%s", doc }
   ' "$1"
 }
+
+yaml_doc "$TMP_DIR/components.yaml" 'kind: PersistentVolumeClaim' | yaml_doc /dev/stdin 'app.kubernetes.io/component: loki' | grep -Fq '"helm.sh/resource-policy": keep'
+yaml_doc "$TMP_DIR/elasticsearch.yaml" 'kind: PersistentVolumeClaim' | yaml_doc /dev/stdin 'app.kubernetes.io/component: elasticsearch' | grep -Fq '"helm.sh/resource-policy": keep'
+echo "OK Loki and Elasticsearch PVCs carry helm.sh/resource-policy: keep"
 
 # kubelet probes must reach the address health_check listens on: loopback
 # for the hostNetwork node Collector, the Pod IP for the component Collector.
@@ -132,15 +183,15 @@ for f in node-cm node-ds component-cm component-ds; do
   [ -s "$TMP_DIR/$f.yaml" ] || { echo "could not locate rendered $f document" >&2; exit 1; }
 done
 grep -Fq 'endpoint: 127.0.0.1:13133' "$TMP_DIR/node-cm.yaml"
-[ "$(grep -Fc 'kubernetes_sd_configs:' "$TMP_DIR/node-cm.yaml")" -eq 2 ] || {
-  echo "both resource and network jobs must discover the same-node Cubelet Pod" >&2; exit 1; }
+[ "$(grep -Fc 'kubernetes_sd_configs:' "$TMP_DIR/node-cm.yaml")" -eq 3 ] || {
+  echo "resource, network, and cubelet jobs must discover the same-node Cubelet Pod" >&2; exit 1; }
 grep -Fq 'label: "app.kubernetes.io/instance=obs,app.kubernetes.io/component=cube-node"' "$TMP_DIR/node-cm.yaml"
 grep -Fq 'field: "spec.nodeName=${env:CUBE_NODE_NAME}"' "$TMP_DIR/node-cm.yaml"
 grep -Fq 'regex: "cubelet;cubelet-http;true"' "$TMP_DIR/node-cm.yaml"
 grep -Fq 'name: obs-cube-node-otelcol-pods' "$TMP_DIR/components.yaml"
 helm template obs "$CHART_DIR" -n cube-system \
   --set-string mysql.password=render-only --set-string mysql.rootPassword=render-only --set-string redis.password=render-only \
-  --set cubeNode.enabled=false --set observability.enabled=true --set observability.logs.components.enabled=true \
+  --set cubeNode.enabled=false --set cubeCubestor.enabled=false --set observability.enabled=true --set observability.logs.enabled=true --set observability.logs.components.enabled=true \
   -s templates/observability.yaml > "$TMP_DIR/hybrid.yaml"
 grep -Fq 'app.kubernetes.io/component: component-otelcol' "$TMP_DIR/hybrid.yaml"
 if grep -Fq 'name: obs-cube-node-otelcol-pods' "$TMP_DIR/hybrid.yaml"; then
@@ -165,10 +216,16 @@ if grep -Fq 'cube-node' "$TMP_DIR/component-ds.yaml"; then
   exit 1
 fi
 grep -Fq 'filelog/component_cubelet:' "$TMP_DIR/node-cm.yaml"
-grep -Fq 'filelog/component_file_cubelet:' "$TMP_DIR/node-cm.yaml"
+grep -Fq 'filelog/component_cube_egress:' "$TMP_DIR/node-cm.yaml"
+grep -Fq 'filelog/component_cubestord:' "$TMP_DIR/node-cm.yaml"
+for id in cubelet cube_shim cube_vmm cube_egress cubestor cubecow rcow template; do
+  grep -Fq "filelog/component_file_${id}:" "$TMP_DIR/node-cm.yaml"
+done
 if grep -Fq 'component_cubelet' "$TMP_DIR/component-cm.yaml" ||
-   grep -Fq 'component_file_cubelet' "$TMP_DIR/component-cm.yaml"; then
-  echo "cubelet component logs belong in node-otelcol, not component-otelcol" >&2
+   grep -Fq 'component_file_cubelet' "$TMP_DIR/component-cm.yaml" ||
+   grep -Fq 'component_cube_egress' "$TMP_DIR/component-cm.yaml" ||
+   grep -Fq 'component_cubestord' "$TMP_DIR/component-cm.yaml"; then
+  echo "node-side component logs belong in node-otelcol, not component-otelcol" >&2
   exit 1
 fi
 echo "OK Collector probes, plane separation, and health_check listen addresses"
@@ -182,7 +239,7 @@ if grep -Fq 'otlp_http/metrics:' "$TMP_DIR/remote-write.yaml"; then
 fi
 echo "OK remoteWriteUrl alone renders without the default OTLP endpoint"
 
-if render --set observability.logs.components.enabled=true \
+if render --set observability.logs.enabled=true --set observability.logs.components.enabled=true \
   --set-string observability.logs.components.hostPath=// \
   > "$TMP_DIR/unsafe-path.yaml" 2> "$TMP_DIR/unsafe-path.err"; then
   echo "host root must not be mounted for component logs" >&2
@@ -191,30 +248,28 @@ fi
 grep -Fq 'hostPath must not be the host root' "$TMP_DIR/unsafe-path.err"
 echo "OK unsafe component log host path rejected"
 
-render --set cubeProxy.metrics.enabled=true > "$TMP_DIR/proxy-loopback.yaml"
+render --set-string cubeProxy.metrics.listen=127.0.0.1:18082 > "$TMP_DIR/proxy-loopback.yaml"
 if grep -Fq 'cube-proxy;admin' "$TMP_DIR/proxy-loopback.yaml"; then
   echo "loopback cubeProxy.metrics.listen must not be scraped across Pods" >&2
   exit 1
 fi
-render --set cubeProxy.metrics.enabled=true \
-  --set-string cubeProxy.metrics.listen=0.0.0.0:18082 > "$TMP_DIR/proxy-reachable.yaml"
+render > "$TMP_DIR/proxy-reachable.yaml"
 yaml_doc "$TMP_DIR/proxy-reachable.yaml" '  otelcol[.]yaml: [|]' > "$TMP_DIR/proxy-cm.yaml"
-grep -Fq 'app.kubernetes.io/component in (master,templatecenter,cube-proxy)' "$TMP_DIR/proxy-cm.yaml"
+grep -Fq 'app.kubernetes.io/component in (master,templatecenter,api,ops,cube-proxy)' "$TMP_DIR/proxy-cm.yaml"
 grep -Fq 'cube-proxy;admin' "$TMP_DIR/proxy-cm.yaml"
 grep -Fq 'replacement: "$$1:18082"' "$TMP_DIR/proxy-cm.yaml"
 grep -Fq 'regex: "(?:cube-)?(.+)"' "$TMP_DIR/proxy-cm.yaml"
-render --set cubeProxy.metrics.enabled=true \
-  --set-string cubeProxy.metrics.listen=:18082 > "$TMP_DIR/proxy-bare-port.yaml"
+render --set-string cubeProxy.metrics.listen=:18082 > "$TMP_DIR/proxy-bare-port.yaml"
 yaml_doc "$TMP_DIR/proxy-bare-port.yaml" '  otelcol[.]yaml: [|]' > "$TMP_DIR/proxy-bare-cm.yaml"
-grep -Fq 'app.kubernetes.io/component in (master,templatecenter,cube-proxy)' "$TMP_DIR/proxy-bare-cm.yaml"
+grep -Fq 'app.kubernetes.io/component in (master,templatecenter,api,ops,cube-proxy)' "$TMP_DIR/proxy-bare-cm.yaml"
 grep -Fq 'replacement: "$$1:18082"' "$TMP_DIR/proxy-bare-cm.yaml"
 if command -v otelcol-contrib >/dev/null 2>&1; then
   awk '/^  otelcol\.yaml: \|/{flag=1;next} flag{sub(/^    /,""); print}' "$TMP_DIR/proxy-cm.yaml" > "$TMP_DIR/proxy-otel.yaml"
   POD_IP=127.0.0.1 CUBE_NODE_NAME=node-1 otelcol-contrib validate --config="file:$TMP_DIR/proxy-otel.yaml"
 fi
-echo "OK CubeProxy metrics scraped only when non-loopback listen is enabled"
+echo "OK CubeProxy metrics scraped by default and skipped when loopback"
 
-render \
+render --set cubeProxy.metrics.enabled=false \
   --set 'observability.metrics.components.targets[0].component=master' \
   --set 'observability.metrics.components.targets[0].portName=cubemaster' \
   --set 'observability.metrics.components.targets[1].component=custom-svc' \
@@ -268,3 +323,78 @@ grep -Fq '"title": "Component logs"' \
 grep -Fq '"title": "Component logs"' \
   "$CHART_DIR/files/cube-observability/grafana/dashboards/cubesandbox-logs-elasticsearch.json"
 echo "OK dashboards are valid JSON, in sync, and expose the component-log row"
+
+# Prometheus alerting rules: source/chart sync, default loading, opt-out,
+# Alertmanager wiring, and PrometheusRule CRD rendering.
+ALERTS_SRC="$REPO_ROOT/CubeObservability/prometheus/alerts.yml"
+ALERTS_CHART="$CHART_DIR/files/cube-observability/prometheus/alerts.yml"
+if ! cmp -s "$ALERTS_SRC" "$ALERTS_CHART"; then
+  echo "alert rules drift: $ALERTS_SRC and $ALERTS_CHART differ" >&2
+  exit 1
+fi
+grep -Fq '/etc/prometheus/*-alerts.yml' "$TMP_DIR/default.yaml"
+grep -Fq 'cubesandbox-alerts.yml:' "$TMP_DIR/default.yaml"
+grep -Fq 'CubeComponentDown' "$TMP_DIR/default.yaml"
+grep -Fq 'app.kubernetes.io/component: alertmanager' "$TMP_DIR/default.yaml"
+grep -Fq 'secretName:' "$TMP_DIR/default.yaml"
+grep -Fq 'type: alertmanager' "$TMP_DIR/default.yaml"
+grep -Fq -- '-alertmanager:9093"' "$TMP_DIR/default.yaml"
+if grep -Fq 'kind: PrometheusRule' "$TMP_DIR/default.yaml"; then
+  echo "PrometheusRule CRD must remain opt-in by default" >&2
+  exit 1
+fi
+render --set 'observability.alerts.webhookUrl=https://hooks.example.com/cube' > "$TMP_DIR/alerts-webhook.yaml"
+grep -Fq 'webhook_configs:' "$TMP_DIR/alerts-webhook.yaml"
+grep -Fq '"https://hooks.example.com/cube"' "$TMP_DIR/alerts-webhook.yaml"
+if render --set 'observability.alerts.webhookUrl=ftp://bad/hook' > "$TMP_DIR/alerts-bad-wh.yaml" 2> "$TMP_DIR/alerts-bad-wh.err"; then
+  echo "invalid webhookUrl must fail Helm rendering" >&2
+  exit 1
+fi
+grep -Fq 'observability.alerts.webhookUrl must be an http:// or https:// URL' "$TMP_DIR/alerts-bad-wh.err"
+render --set observability.backend.alertmanager.enabled=false > "$TMP_DIR/am-off.yaml"
+if grep -Fq 'app.kubernetes.io/component: alertmanager' "$TMP_DIR/am-off.yaml"; then
+  echo "bundled Alertmanager must be skipped when backend.alertmanager.enabled=false" >&2
+  exit 1
+fi
+render --set observability.alerts.enabled=false > "$TMP_DIR/alerts-off.yaml"
+if grep -Fq 'cubesandbox-alerts.yml:' "$TMP_DIR/alerts-off.yaml"; then
+  echo "built-in alert rules must not mount when observability.alerts.enabled=false" >&2
+  exit 1
+fi
+render --set 'observability.alerts.alertmanagerUrl=https://am.example.com:9093/alertmanager/' > "$TMP_DIR/alerts-am.yaml"
+grep -Fq 'scheme: https' "$TMP_DIR/alerts-am.yaml"
+grep -Fq 'path_prefix: "/alertmanager"' "$TMP_DIR/alerts-am.yaml"
+grep -Fq '"am.example.com:9093"' "$TMP_DIR/alerts-am.yaml"
+if grep -Fq 'app.kubernetes.io/component: alertmanager' "$TMP_DIR/alerts-am.yaml"; then
+  echo "bundled Alertmanager must be skipped when external alertmanagerUrl is set" >&2
+  exit 1
+fi
+if render --set 'observability.alerts.alertmanagerUrl=ftp://bad:9093' > "$TMP_DIR/alerts-bad-am.yaml" 2> "$TMP_DIR/alerts-bad-am.err"; then
+  echo "invalid alertmanagerUrl must fail Helm rendering" >&2
+  exit 1
+fi
+grep -Fq 'observability.alerts.alertmanagerUrl must be an http:// or https:// URL' "$TMP_DIR/alerts-bad-am.err"
+render \
+  --set observability.backend.enabled=false \
+  --set observability.metrics.otlpEndpoint=http://prom.example:9092/api/v1/otlp \
+  --set observability.alerts.prometheusRule.enabled=true \
+  --set observability.alerts.prometheusRule.labels.release=kube-prometheus-stack \
+  > "$TMP_DIR/prom-rule.yaml"
+grep -Fq 'kind: PrometheusRule' "$TMP_DIR/prom-rule.yaml"
+grep -Fq 'release: kube-prometheus-stack' "$TMP_DIR/prom-rule.yaml"
+grep -Fq 'CubeComponentDown' "$TMP_DIR/prom-rule.yaml"
+prom_hash_default="$(grep 'checksum/prometheus-config:' "$TMP_DIR/default.yaml" | awk '{print $2}')"
+prom_hash_am="$(grep 'checksum/prometheus-config:' "$TMP_DIR/alerts-am.yaml" | awk '{print $2}')"
+if [ -z "$prom_hash_default" ] || [ "$prom_hash_default" = "$prom_hash_am" ]; then
+  echo "Prometheus Deployment checksum/prometheus-config must change when alertmanagerUrl changes" >&2
+  exit 1
+fi
+render \
+  --set observability.alerts.enabled=false \
+  --set observability.alerts.prometheusRule.enabled=true \
+  > "$TMP_DIR/prom-rule-off.yaml"
+if grep -Fq 'kind: PrometheusRule' "$TMP_DIR/prom-rule-off.yaml"; then
+  echo "PrometheusRule must not render empty groups when alerts.enabled=false and extraRules is empty" >&2
+  exit 1
+fi
+echo "OK Prometheus alert rules, Alertmanager URL, checksum reload, and PrometheusRule CRD verified"

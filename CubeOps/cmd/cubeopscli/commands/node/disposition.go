@@ -62,9 +62,8 @@ func dispositionPrepare(c *cli.Context) (string, string, error) {
 	if c.NArg() == 0 {
 		return "", "", errors.New("node id is required")
 	}
-	serverList = getServerAddrs(c)
-	if len(serverList) == 0 {
-		return "", "", errors.New("no server addr")
+	if err := initNodeHTTP(c); err != nil {
+		return "", "", err
 	}
 	host, err := pickHost()
 	if err != nil {

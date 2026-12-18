@@ -241,12 +241,23 @@ spec:
               value: {{ .Values.cubeProxy.resolver.timeout | quote }}
             - name: CUBE_PROXY_RESOLVER_IPV6
               value: {{ ternary "on" "off" .Values.cubeProxy.resolver.ipv6 | quote }}
-            # Prometheus request metrics (opt-in).
+            # Prometheus request metrics (enabled by default in values.yaml).
             - name: CUBE_PROXY_METRICS_ENABLE
               value: {{ ternary "1" "0" .Values.cubeProxy.metrics.enabled | quote }}
             {{- if .Values.cubeProxy.metrics.enabled }}
             - name: CUBE_PROXY_METRICS_LISTEN
               value: {{ .Values.cubeProxy.metrics.listen | quote }}
+            {{- end }}
+            # Sandbox data-plane tracing (opt-in).
+            {{- if (.Values.cubeProxy.tracing.endpoint | default "" | trim) }}
+            - name: CUBE_PROXY_OTEL_ENDPOINT
+              value: {{ .Values.cubeProxy.tracing.endpoint | trim | quote }}
+            - name: CUBE_PROXY_OTEL_SERVICE_NAME
+              value: {{ .Values.cubeProxy.tracing.serviceName | quote }}
+            - name: CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS
+              value: {{ .Values.cubeProxy.tracing.flushIntervalMs | quote }}
+            - name: CUBE_PROXY_OTEL_TIMEOUT_MS
+              value: {{ .Values.cubeProxy.tracing.timeoutMs | quote }}
             {{- end }}
             {{- if .Values.cubeProxy.registry.enabled }}
             - name: CUBE_PROXY_REGISTRY_ENABLE

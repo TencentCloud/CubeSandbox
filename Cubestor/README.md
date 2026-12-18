@@ -7,7 +7,7 @@ Cubestor is a new cross-node storage design built for agent sandboxes, such as C
 It keeps sandbox disk I/O close to local-disk speed in steady state, and still lets a sandbox come back quickly on another machine through snapshot or pause.
 The writable local layer takes the hot path, so shared storage is not on every request. Unchanged data can be filled from a shared baseline and cached on the node after the first miss.
 Cross-node recovery does not ship a whole image again: a copy-on-write clone is ready immediately on the new node, and `sync` publishes only blocks that changed relative to the shared baseline.
-The same volumes export over NBD or NVMe over TCP for VMs and local processes.
+The same volumes export over NBD, NVMe over TCP, or Linux ublk for VMs and local processes.
 
 [Documentation](docs/en/design/architecture.md)
 
@@ -26,7 +26,7 @@ Cubestor splits the two jobs:
 
 ```
 VM / host process
-        ↓  NBD or NVMe over TCP
+        ↓  NBD, NVMe over TCP, or ublk
      cubestord
         ├── local layer     new writes on this node
         └── shared baseline read by many nodes
@@ -46,7 +46,7 @@ The built-in shared store is a directory. C ABI and gRPC plugins are also availa
 
 ## Highlights
 
-- **Pluggable stack**: protocol frontend, volume backend, and shared store each swap independently (NBD / NVMe, overlay / local, directory / C ABI / gRPC)—extend one layer without rewriting the rest.
+- **Pluggable stack**: protocol frontend, volume backend, and shared store each swap independently (NBD / NVMe / ublk, overlay / local, directory / C ABI / gRPC)—extend one layer without rewriting the rest.
 - **Near-local performance**: steady-state I/O stays on the local layer; remote baseline data is pulled on demand (and may be cached locally after the first miss), so shared storage is not on every request.
 - **Block map → dense backend**: guest-visible holes stay in the map; allocated data is packed into dense physical blocks, which is friendlier to shared and object-style backends than hole-heavy sparse files.
 - **Room for advanced features**: the same map and plugin seams leave space for later business-facing add-ons (for example hot-page tracking) without changing the export model.

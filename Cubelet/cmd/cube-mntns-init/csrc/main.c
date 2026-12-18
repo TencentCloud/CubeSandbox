@@ -97,23 +97,6 @@ static bool is_nsfs_file(const char *path) {
     return statfs(path, &sfs) == 0 && (unsigned long)sfs.f_type == NSFS_MAGIC;
 }
 
-static bool is_mountpoint(const char *target) {
-    FILE *fp = fopen("/proc/self/mountinfo", "r");
-    if (!fp) return false;
-    char line[8192];
-    char mp[PATH_MAX];
-    bool found = false;
-    while (fgets(line, sizeof(line), fp)) {
-        if (sscanf(line, "%*d %*d %*u:%*u %*s %4095s", mp) == 1 &&
-            strcmp(mp, target) == 0) {
-            found = true;
-            break;
-        }
-    }
-    fclose(fp);
-    return found;
-}
-
 static int split_paths(const char *raw, char *out[], int max_out) {
     if (!raw || !*raw) return 0;
     char *copy = strdup(raw);
@@ -235,12 +218,15 @@ static void build_anchor_in_host_mntns(const char *host_mntns,
     for (int i = 0; i < npaths; i++) {
         if (mkdir_p(paths[i], 0755) != 0)
             die("mkdir host path %s: %s", paths[i], strerror(errno));
-        if (!is_mountpoint(paths[i])) {
-            if (mount(paths[i], paths[i], NULL, MS_BIND, NULL) != 0)
+        if (mount(NULL, paths[i], NULL, MS_SHARED, NULL) != 0) {
+            if (errno != EINVAL)
+                die("make-shared host path %s: %s", paths[i], strerror(errno));
+            /* Recursive self-bind keeps existing submounts. */
+            if (mount(paths[i], paths[i], NULL, MS_BIND | MS_REC, NULL) != 0)
                 die("self-bind host path %s: %s", paths[i], strerror(errno));
+            if (mount(NULL, paths[i], NULL, MS_SHARED, NULL) != 0)
+                die("make-shared host path %s: %s", paths[i], strerror(errno));
         }
-        if (mount(NULL, paths[i], NULL, MS_SHARED, NULL) != 0)
-            die("make-shared host path %s: %s", paths[i], strerror(errno));
     }
 
     if (is_nsfs_file(pin_file)) {
@@ -250,12 +236,14 @@ static void build_anchor_in_host_mntns(const char *host_mntns,
     }
 
     /* Make pin_dir a private self-bind so pinning anchor never propagates to host peers. */
-    if (!is_mountpoint(pin_dir)) {
+    if (mount(NULL, pin_dir, NULL, MS_PRIVATE, NULL) != 0) {
+        if (errno != EINVAL)
+            die("make-private %s: %s", pin_dir, strerror(errno));
         if (mount(pin_dir, pin_dir, NULL, MS_BIND, NULL) != 0)
             die("bind %s: %s", pin_dir, strerror(errno));
+        if (mount(NULL, pin_dir, NULL, MS_PRIVATE, NULL) != 0)
+            die("make-private %s: %s", pin_dir, strerror(errno));
     }
-    if (mount(NULL, pin_dir, NULL, MS_PRIVATE, NULL) != 0)
-        die("make-private %s: %s", pin_dir, strerror(errno));
 
     int pf = open(pin_file, O_CREAT | O_RDONLY | O_CLOEXEC, 0600);
     if (pf < 0) die("create pin file %s: %s", pin_file, strerror(errno));

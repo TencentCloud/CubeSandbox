@@ -44,6 +44,8 @@ spec:
               value: {{ printf "http://%s" (include "cube.masterEndpoint" .) | quote }}
             - name: CUBE_API_BIND
               value: {{ .Values.controlPlane.api.bind | quote }}
+            - name: CUBE_API_METRICS_BIND
+              value: "0.0.0.0:13000"
             {{- if eq (include "cube.dbDriver" .) "postgres" }}
             # Same as CubeOps: driver comes from DATABASE_URL scheme.
             - name: DATABASE_URL
@@ -76,6 +78,8 @@ spec:
           ports:
             - name: http-api
               containerPort: {{ include "cube.apiBindPort" . | int }}
+            - name: metrics
+              containerPort: 13000
           {{- if .Values.controlPlane.api.probes.readiness.enabled }}
           readinessProbe:
             httpGet:

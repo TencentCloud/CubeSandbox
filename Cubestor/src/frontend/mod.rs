@@ -16,6 +16,7 @@
 mod defer;
 pub mod nbd;
 pub mod nvme;
+pub mod ublk;
 
 /// Worker threads when `threads` is omitted. NBD and NVMe share this pool size:
 /// four times the online CPU count, clamped to 16..=256.

@@ -18,7 +18,7 @@ wait_for_http "http://${minio_bind}:${minio_port}/minio/health/live" 40 2 \
 
 # The bundled MinIO starts without buckets. Create each configured bucket
 # before services begin writing artifacts or volumes.
-bucket_tool="${TOOLBOX_ROOT}/CubeS3lvol/scripts/s3_bucket.py"
+bucket_tool="${CUBE_SANDBOX_S3_BUCKET_TOOL:-${SCRIPT_DIR}/s3_bucket.py}"
 ensure_file "${bucket_tool}"
 ensure_bucket() {
   local bucket="$1"
@@ -34,7 +34,6 @@ ensure_bucket() {
 
 ensure_bucket "${CUBE_SANDBOX_MINIO_BUCKET:-cube-volumes}"
 ensure_bucket "${CUBE_S3_BUCKET:-${CUBE_SANDBOX_MINIO_BUCKET:-cube-volumes}}"
-ensure_bucket "${CUBE_S3LVOL_BUCKET:-cube-s3lvol}"
 ensure_bucket "${CUBE_OPS_S3_BUCKET:-cube-ops}"
 # CUBE_CUBESTOR_BUCKET may be a URL; the bucket is its last path segment.
 if [[ "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" ]]; then

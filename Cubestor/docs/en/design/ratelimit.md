@@ -15,7 +15,7 @@ Read and write are counted separately. On the write side, flush counts as **one 
 
 Device-path limits (`vol-*`, `local-*`, `shared-*`) are enforced by the daemon and can be overridden by same-named command-line flags. `sync-*` applies only to CLI publish (default 0). Cap publish separately so a bulk sync does not crowd out nodes that still read the baseline.
 
-A worker stalled on a rate limit blocks that connection or volume; other volumes keep running on the remaining workers.
+A rate-limited request on NBD/NVMe stalls that connection until a timer wakes it; on ublk, the worker defers the request onto its local timer heap without sleeping. In all cases, other volumes keep running.
 
 Example (overlay):
 

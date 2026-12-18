@@ -14,12 +14,15 @@ import (
 )
 
 const (
-	apiErrorKindAPI              = "api"
-	apiErrorKindAuthentication   = "authentication"
-	apiErrorKindSandboxNotFound  = "sandbox_not_found"
-	apiErrorKindTemplateNotFound = "template_not_found"
-	apiErrorKindVolumeNotFound   = "volume_not_found"
-	apiErrorKindVolumeInUse      = "volume_in_use"
+	apiErrorKindAPI                   = "api"
+	apiErrorKindAuthentication        = "authentication"
+	apiErrorKindSandboxNotFound       = "sandbox_not_found"
+	apiErrorKindTemplateNotFound      = "template_not_found"
+	apiErrorKindVolumeNotFound        = "volume_not_found"
+	apiErrorKindVolumeInUse           = "volume_in_use"
+	apiErrorKindVolume                = "volume"
+	apiErrorKindVolumePathNotFound    = "volume_path_not_found"
+	apiErrorKindContentVolumeNotFound = "content_volume_not_found"
 )
 
 var (
@@ -30,6 +33,12 @@ var (
 	// ErrVolumeInUse matches the HTTP 409 the server returns when deleting a
 	// volume that is still mounted by one or more sandboxes.
 	ErrVolumeInUse = errors.New("cubesandbox: volume is still in use")
+	// ErrVolume matches volume content errors (e2b VolumeException). It does
+	// not match missing-path 404s; check ErrVolumePathNotFound for those.
+	ErrVolume = errors.New("cubesandbox: volume error")
+	// ErrVolumePathNotFound matches a missing path inside a volume, or a
+	// missing volume on a content call (e2b VolumePathNotFoundException).
+	ErrVolumePathNotFound = errors.New("cubesandbox: volume path not found")
 )
 
 // APIError describes an HTTP error returned by the CubeSandbox API.
@@ -63,9 +72,13 @@ func (e *APIError) Is(target error) bool {
 	case ErrTemplateNotFound:
 		return e.Kind == apiErrorKindTemplateNotFound
 	case ErrVolumeNotFound:
-		return e.Kind == apiErrorKindVolumeNotFound
+		return e.Kind == apiErrorKindVolumeNotFound || e.Kind == apiErrorKindContentVolumeNotFound
 	case ErrVolumeInUse:
 		return e.Kind == apiErrorKindVolumeInUse
+	case ErrVolume:
+		return e.Kind == apiErrorKindVolume
+	case ErrVolumePathNotFound:
+		return e.Kind == apiErrorKindVolumePathNotFound || e.Kind == apiErrorKindContentVolumeNotFound
 	default:
 		return false
 	}

@@ -12,6 +12,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../common.sh
+source "${SCRIPT_DIR}/../common.sh"
 if [[ -n "${CUBE_OBSERVABILITY_DASHBOARD_DIR:-}" ]]; then
   DASHBOARD_DIR="${CUBE_OBSERVABILITY_DASHBOARD_DIR}"
 elif [[ -d "${SCRIPT_DIR}/../../CubeObservability/grafana/dashboards" ]]; then
@@ -27,7 +29,7 @@ GRAFANA_VERSION="${CUBE_GRAFANA_VERSION:-10.4.18}"
 GRAFANA_USER="cube-grafana"
 GRAFANA_GROUP="cube-grafana"
 INSTALL_DIR="/usr/local/services/cube-grafana"
-CONFIG_DIR="/etc/cube-sandbox/grafana"
+CONFIG_DIR="${CUBE_GRAFANA_CONFIG_DIR:-/etc/cube-sandbox/grafana}"
 PROVISIONING_DIR="${CONFIG_DIR}/provisioning"
 ADMIN_PASSWORD_FILE="${CONFIG_DIR}/admin_password"
 STATE_DIR="/var/lib/cube-sandbox/grafana"
@@ -161,6 +163,39 @@ prometheus_url() {
   printf '%s' "${CUBE_GRAFANA_PROMETHEUS_URL:-${CUBE_PROMETHEUS_URL:-http://127.0.0.1:9092}}"
 }
 
+logs_enabled() {
+  obs_logs_enabled
+}
+
+generate_admin_password() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 16
+  else
+    head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'
+  fi
+}
+
+ensure_admin_password() {
+  local mode="${1:-generate}"
+  local target_file="${2:-${ADMIN_PASSWORD_FILE}}"
+  if [[ -n "${CUBE_GRAFANA_ADMIN_PASSWORD:-}" ]]; then
+    return 0
+  fi
+  if [[ "${mode}" == "reuse" && -r "${ADMIN_PASSWORD_FILE}" ]]; then
+    local existing
+    existing="$(cat "${ADMIN_PASSWORD_FILE}")"
+    if [[ ${#existing} -ge 16 ]]; then
+      CUBE_GRAFANA_ADMIN_PASSWORD="${existing}"
+      export CUBE_GRAFANA_ADMIN_PASSWORD
+      log "reusing existing Grafana admin password from ${ADMIN_PASSWORD_FILE}"
+      return 0
+    fi
+  fi
+  CUBE_GRAFANA_ADMIN_PASSWORD="$(generate_admin_password)"
+  export CUBE_GRAFANA_ADMIN_PASSWORD
+  log "generated random Grafana admin password (stored in ${target_file})"
+}
+
 logs_backend() {
   local backend="${CUBE_LOGS_BACKEND:-}"
   if [[ -z "${backend}" && -n "${CUBE_GRAFANA_ES_URL:-${CUBE_LOGS_ES_ENDPOINT:-}}" ]]; then
@@ -271,65 +306,72 @@ append_http_header_values_yaml() {
 }
 
 require_config() {
+  local require_admin_password="${1:-1}"
   local address port
   address="$(listen_address)"
   require_single_line "CUBE_GRAFANA_LISTEN_ADDRESS" "${address}"
   require_single_line "CUBE_GRAFANA_ADMIN_USER" "${CUBE_GRAFANA_ADMIN_USER:-admin}"
-  require_single_line "CUBE_GRAFANA_ADMIN_PASSWORD" "${CUBE_GRAFANA_ADMIN_PASSWORD:-}"
   [[ "${CUBE_GRAFANA_ADMIN_USER:-admin}" =~ ^[A-Za-z0-9._@-]+$ ]] || \
     die "CUBE_GRAFANA_ADMIN_USER may contain only letters, digits, '.', '_', '@' and '-'"
-  [[ -n "${CUBE_GRAFANA_ADMIN_PASSWORD:-}" ]] || \
-    die "set CUBE_GRAFANA_ADMIN_PASSWORD to a random value of at least 16 characters before installing Grafana"
-  [[ "${CUBE_GRAFANA_ADMIN_PASSWORD}" != "admin" && ${#CUBE_GRAFANA_ADMIN_PASSWORD} -ge 16 ]] || \
-    die "CUBE_GRAFANA_ADMIN_PASSWORD must be a non-default value of at least 16 characters"
-  # Grafana's $__file{} expander trims surrounding whitespace.
-  [[ "${CUBE_GRAFANA_ADMIN_PASSWORD}" != [[:space:]]* && "${CUBE_GRAFANA_ADMIN_PASSWORD}" != *[[:space:]] ]] || \
-    die "CUBE_GRAFANA_ADMIN_PASSWORD must not start or end with whitespace"
+  if [[ "${require_admin_password}" == "1" ]]; then
+    require_single_line "CUBE_GRAFANA_ADMIN_PASSWORD" "${CUBE_GRAFANA_ADMIN_PASSWORD:-}"
+    [[ -n "${CUBE_GRAFANA_ADMIN_PASSWORD:-}" ]] || \
+      die "set CUBE_GRAFANA_ADMIN_PASSWORD to a random value of at least 16 characters before installing Grafana"
+    [[ "${CUBE_GRAFANA_ADMIN_PASSWORD}" != "admin" && ${#CUBE_GRAFANA_ADMIN_PASSWORD} -ge 16 ]] || \
+      die "CUBE_GRAFANA_ADMIN_PASSWORD must be a non-default value of at least 16 characters"
+    # Grafana's $__file{} expander trims surrounding whitespace.
+    [[ "${CUBE_GRAFANA_ADMIN_PASSWORD}" != [[:space:]]* && "${CUBE_GRAFANA_ADMIN_PASSWORD}" != *[[:space:]] ]] || \
+      die "CUBE_GRAFANA_ADMIN_PASSWORD must not start or end with whitespace"
+  fi
   [[ "${address}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+$ ]] || \
     die "CUBE_GRAFANA_LISTEN_ADDRESS must be an IPv4 address and port (e.g. 0.0.0.0:3001)"
   port="${address##*:}"
   [[ "${port}" -ge 1 && "${port}" -le 65535 ]] || die "Grafana listen port must be between 1 and 65535"
   require_http_url "Prometheus datasource URL" "$(prometheus_url)"
-  if [[ "$(logs_backend)" == "loki" ]]; then
-    require_http_url "Loki datasource URL" "$(loki_url)"
-  else
-    require_http_url "Elasticsearch datasource URL" "$(elasticsearch_url)"
-  fi
   if [[ -n "${CUBE_METRICS_AUTHORIZATION:-}" && -n "${CUBE_METRICS_REMOTE_WRITE_TOKEN:-}" ]]; then
     die "set only one of CUBE_METRICS_AUTHORIZATION and CUBE_METRICS_REMOTE_WRITE_TOKEN"
-  fi
-  if [[ -n "${CUBE_LOGS_AUTHORIZATION:-}" && -n "${CUBE_LOGS_TOKEN:-}" ]]; then
-    die "set only one of CUBE_LOGS_AUTHORIZATION and CUBE_LOGS_TOKEN"
   fi
   require_single_line "CUBE_METRICS_AUTHORIZATION" "${CUBE_METRICS_AUTHORIZATION:-}"
   require_single_line "CUBE_METRICS_REMOTE_WRITE_TOKEN" "${CUBE_METRICS_REMOTE_WRITE_TOKEN:-}"
   require_single_line "CUBE_METRICS_TENANT_ID" "${CUBE_METRICS_TENANT_ID:-}"
-  require_single_line "CUBE_LOGS_AUTHORIZATION" "${CUBE_LOGS_AUTHORIZATION:-}"
-  require_single_line "CUBE_LOGS_TOKEN" "${CUBE_LOGS_TOKEN:-}"
-  require_single_line "CUBE_LOGS_TENANT_ID" "${CUBE_LOGS_TENANT_ID:-}"
-  require_single_line "CUBE_LOGS_ES_USER" "${CUBE_LOGS_ES_USER:-}"
-  require_single_line "CUBE_LOGS_ES_PASSWORD" "${CUBE_LOGS_ES_PASSWORD:-}"
-  require_single_line "CUBE_LOGS_ES_API_KEY" "${CUBE_LOGS_ES_API_KEY:-}"
-  require_bool "CUBE_LOGS_ES_TLS_INSECURE_SKIP_VERIFY" "${CUBE_LOGS_ES_TLS_INSECURE_SKIP_VERIFY:-false}"
-  if [[ -n "${CUBE_LOGS_ES_API_KEY:-}" &&
-        ( -n "${CUBE_LOGS_ES_USER:-}" || -n "${CUBE_LOGS_ES_PASSWORD:-}" ) ]]; then
-    die "set either CUBE_LOGS_ES_API_KEY or CUBE_LOGS_ES_USER/CUBE_LOGS_ES_PASSWORD, not both"
-  fi
-  if [[ -n "${CUBE_LOGS_ES_USER:-}" && -z "${CUBE_LOGS_ES_PASSWORD:-}" ]] ||
-     [[ -z "${CUBE_LOGS_ES_USER:-}" && -n "${CUBE_LOGS_ES_PASSWORD:-}" ]]; then
-    die "CUBE_LOGS_ES_USER and CUBE_LOGS_ES_PASSWORD must be set together"
-  fi
-  if [[ "$(logs_backend)" == "elasticsearch" &&
-        -n "$(logs_authorization)" &&
-        ( -n "${CUBE_LOGS_ES_USER:-}" || -n "${CUBE_LOGS_ES_API_KEY:-}" ) ]]; then
-    die "set either generic logs authorization or Elasticsearch-specific credentials, not both"
+  if logs_enabled; then
+    if [[ "$(logs_backend)" == "loki" ]]; then
+      require_http_url "Loki datasource URL" "$(loki_url)"
+    else
+      require_http_url "Elasticsearch datasource URL" "$(elasticsearch_url)"
+    fi
+    if [[ -n "${CUBE_LOGS_AUTHORIZATION:-}" && -n "${CUBE_LOGS_TOKEN:-}" ]]; then
+      die "set only one of CUBE_LOGS_AUTHORIZATION and CUBE_LOGS_TOKEN"
+    fi
+    require_single_line "CUBE_LOGS_AUTHORIZATION" "${CUBE_LOGS_AUTHORIZATION:-}"
+    require_single_line "CUBE_LOGS_TOKEN" "${CUBE_LOGS_TOKEN:-}"
+    require_single_line "CUBE_LOGS_TENANT_ID" "${CUBE_LOGS_TENANT_ID:-}"
+    require_single_line "CUBE_LOGS_ES_USER" "${CUBE_LOGS_ES_USER:-}"
+    require_single_line "CUBE_LOGS_ES_PASSWORD" "${CUBE_LOGS_ES_PASSWORD:-}"
+    require_single_line "CUBE_LOGS_ES_API_KEY" "${CUBE_LOGS_ES_API_KEY:-}"
+    require_bool "CUBE_LOGS_ES_TLS_INSECURE_SKIP_VERIFY" "${CUBE_LOGS_ES_TLS_INSECURE_SKIP_VERIFY:-false}"
+    if [[ -n "${CUBE_LOGS_ES_API_KEY:-}" &&
+          ( -n "${CUBE_LOGS_ES_USER:-}" || -n "${CUBE_LOGS_ES_PASSWORD:-}" ) ]]; then
+      die "set either CUBE_LOGS_ES_API_KEY or CUBE_LOGS_ES_USER/CUBE_LOGS_ES_PASSWORD, not both"
+    fi
+    if [[ -n "${CUBE_LOGS_ES_USER:-}" && -z "${CUBE_LOGS_ES_PASSWORD:-}" ]] ||
+       [[ -z "${CUBE_LOGS_ES_USER:-}" && -n "${CUBE_LOGS_ES_PASSWORD:-}" ]]; then
+      die "CUBE_LOGS_ES_USER and CUBE_LOGS_ES_PASSWORD must be set together"
+    fi
+    if [[ "$(logs_backend)" == "elasticsearch" &&
+          -n "$(logs_authorization)" &&
+          ( -n "${CUBE_LOGS_ES_USER:-}" || -n "${CUBE_LOGS_ES_API_KEY:-}" ) ]]; then
+      die "set either generic logs authorization or Elasticsearch-specific credentials, not both"
+    fi
   fi
   local dashboard
   for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network; do
     [[ -f "${DASHBOARD_DIR}/${dashboard}.json" ]] || die "missing ${DASHBOARD_DIR}/${dashboard}.json"
   done
-  [[ -f "${DASHBOARD_DIR}/cubesandbox-logs.json" ]] || die "missing ${DASHBOARD_DIR}/cubesandbox-logs.json"
-  [[ -f "${DASHBOARD_DIR}/cubesandbox-logs-elasticsearch.json" ]] || die "missing ${DASHBOARD_DIR}/cubesandbox-logs-elasticsearch.json"
+  if logs_enabled; then
+    [[ -f "${DASHBOARD_DIR}/cubesandbox-logs.json" ]] || die "missing ${DASHBOARD_DIR}/cubesandbox-logs.json"
+    [[ -f "${DASHBOARD_DIR}/cubesandbox-logs-elasticsearch.json" ]] || die "missing ${DASHBOARD_DIR}/cubesandbox-logs-elasticsearch.json"
+  fi
 }
 
 ensure_user() {
@@ -457,7 +499,7 @@ datasources:
     isDefault: true
     editable: true
     jsonData:
-      timeInterval: "5s"
+      timeInterval: "15s"
 EOF
   append_http_header_names_yaml "${datasource_file}" "${metrics_auth}" "${metrics_tenant}"
   if [[ -n "${metrics_auth}" || -n "${metrics_tenant}" ]]; then
@@ -465,6 +507,21 @@ EOF
     append_http_header_values_yaml "${datasource_file}" "${metrics_auth}" "${metrics_tenant}"
   fi
 
+  local am_url="${CUBE_GRAFANA_ALERTMANAGER_URL:-${CUBE_ALERTMANAGER_URL:-}}"
+  if [[ -n "${am_url}" ]]; then
+    cat >> "${datasource_file}" <<EOF
+  - name: Alertmanager
+    type: alertmanager
+    uid: alertmanager
+    access: proxy
+    url: $(yaml_dquote "${am_url}")
+    editable: true
+    jsonData:
+      implementation: prometheus
+EOF
+  fi
+
+  if logs_enabled; then
   if [[ "${backend}" == "loki" ]]; then
     cat >> "${datasource_file}" <<EOF
   - name: Loki
@@ -517,6 +574,8 @@ EOF
       fi
     fi
   fi
+  fi
+  chmod 0600 "${datasource_file}"
 
   cat > "${PROVISIONING_DIR}/dashboards/cubesandbox.yaml" <<EOF
 apiVersion: 1
@@ -539,7 +598,11 @@ EOF
     cp -f "${DASHBOARD_DIR}/${dashboard}.json" "${PROVISIONED_DASHBOARDS_DIR}/${dashboard}.json"
   done
   rm -f "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-host-sandbox.json"
-  cp -f "$(logs_dashboard_file)" "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-logs.json"
+  if logs_enabled; then
+    cp -f "$(logs_dashboard_file)" "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-logs.json"
+  else
+    rm -f "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-logs.json"
+  fi
 }
 
 write_unit() {
@@ -570,6 +633,7 @@ EOF
 
 install_service() {
   require_root
+  ensure_admin_password reuse "${ADMIN_PASSWORD_FILE}"
   require_config
   ensure_user
   install_binaries
@@ -604,7 +668,9 @@ install_service() {
   log "Sandbox metrics: $(health_url)/d/cubesandbox-sandbox"
   log "Component metrics: $(health_url)/d/cubesandbox-components"
   log "Network metrics:   $(health_url)/d/cubesandbox-network"
-  log "Logs dashboard:    $(health_url)/d/cubesandbox-logs/cubesandbox-logs"
+  if logs_enabled; then
+    log "Logs dashboard:    $(health_url)/d/cubesandbox-logs/cubesandbox-logs"
+  fi
 }
 
 upsert_datasource_api() {
@@ -637,13 +703,26 @@ upsert_datasource_api() {
 }
 
 import_dashboards_api() {
-  require_config
+  if [[ -z "${GRAFANA_API_KEY:-}" && -z "${GRAFANA_PASSWORD_AUTH:-}" && -z "${CUBE_GRAFANA_ADMIN_PASSWORD:-}" ]]; then
+    if [[ -r "${ADMIN_PASSWORD_FILE}" ]]; then
+      local existing
+      existing="$(cat "${ADMIN_PASSWORD_FILE}")"
+      if [[ ${#existing} -ge 16 ]]; then
+        CUBE_GRAFANA_ADMIN_PASSWORD="${existing}"
+        export CUBE_GRAFANA_ADMIN_PASSWORD
+        log "reusing existing Grafana admin password from ${ADMIN_PASSWORD_FILE}"
+      fi
+    fi
+    [[ -n "${CUBE_GRAFANA_ADMIN_PASSWORD:-}" ]] || \
+      die "set GRAFANA_API_KEY, GRAFANA_PASSWORD_AUTH, or CUBE_GRAFANA_ADMIN_PASSWORD (or ensure ${ADMIN_PASSWORD_FILE} is readable) before importing dashboards"
+  fi
+  require_config 0
 
   local target_url="${GRAFANA_URL:-$(health_url)}"
   target_url="${target_url%/}"
   require_http_url "Grafana API URL" "${target_url}"
   local auth_user="${GRAFANA_USER_AUTH:-${CUBE_GRAFANA_ADMIN_USER:-admin}}"
-  local auth_pass="${GRAFANA_PASSWORD_AUTH:-${CUBE_GRAFANA_ADMIN_PASSWORD:-admin}}"
+  local auth_pass="${GRAFANA_PASSWORD_AUTH:-${CUBE_GRAFANA_ADMIN_PASSWORD:-}}"
   require_single_line "Grafana API username" "${auth_user}"
   require_single_line "Grafana API password" "${auth_pass}"
   local -a auth_args=()
@@ -674,12 +753,13 @@ import_dashboards_api() {
     cat > "${datasource_payload}" <<EOF
 {"name":"Prometheus","type":"prometheus","uid":"prometheus","access":"proxy",
  "url":"$(json_escape "${prom_url}")","isDefault":true,
- "jsonData":{"timeInterval":"5s"$(json_http_header_names "${metrics_auth}" "${metrics_tenant}")},
+ "jsonData":{"timeInterval":"15s"$(json_http_header_names "${metrics_auth}" "${metrics_tenant}")},
  "secureJsonData":{$(json_http_header_values "${metrics_auth}" "${metrics_tenant}")}}
 EOF
     upsert_datasource_api "${target_url}" "prometheus" "${datasource_payload}" "${auth_args[@]}"
   fi
 
+  if logs_enabled; then
   if [[ "$(logs_backend)" == "loki" ]]; then
     local loki_query_url
     loki_query_url="$(loki_url)"
@@ -713,9 +793,20 @@ EOF
 EOF
     upsert_datasource_api "${target_url}" "elasticsearch" "${datasource_payload}" "${auth_args[@]}"
   fi
+  fi
 
+  local -a dash_files=(
+    "${DASHBOARD_DIR}/cubesandbox-cluster.json"
+    "${DASHBOARD_DIR}/cubesandbox-node.json"
+    "${DASHBOARD_DIR}/cubesandbox-sandbox.json"
+    "${DASHBOARD_DIR}/cubesandbox-components.json"
+    "${DASHBOARD_DIR}/cubesandbox-network.json"
+  )
+  if logs_enabled; then
+    dash_files+=("$(logs_dashboard_file)")
+  fi
   local dash_file payload
-  for dash_file in "${DASHBOARD_DIR}/cubesandbox-cluster.json" "${DASHBOARD_DIR}/cubesandbox-node.json" "${DASHBOARD_DIR}/cubesandbox-sandbox.json" "${DASHBOARD_DIR}/cubesandbox-components.json" "${DASHBOARD_DIR}/cubesandbox-network.json" "$(logs_dashboard_file)"; do
+  for dash_file in "${dash_files[@]}"; do
     payload="$(mktemp)"
     printf '{"dashboard":' > "${payload}"
     cat "${dash_file}" >> "${payload}"
@@ -732,13 +823,16 @@ EOF
   log "Sandbox metrics: ${target_url}/d/cubesandbox-sandbox"
   log "Component metrics: ${target_url}/d/cubesandbox-components"
   log "Network metrics:   ${target_url}/d/cubesandbox-network"
-  log "Logs dashboard:    ${target_url}/d/cubesandbox-logs/cubesandbox-logs"
+  if logs_enabled; then
+    log "Logs dashboard:    ${target_url}/d/cubesandbox-logs/cubesandbox-logs"
+  fi
   rm -f "${datasource_payload}"
 }
 
 render_config() {
-  require_config
   local output_dir="${CUBE_GRAFANA_CONFIG_OUTPUT_DIR:-${PWD}/grafana-provisioning}"
+  ensure_admin_password generate "${output_dir}/admin_password"
+  require_config
   umask 077
   mkdir -p "${output_dir}"
   chmod 0700 "${output_dir}"

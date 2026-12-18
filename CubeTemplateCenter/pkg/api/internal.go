@@ -283,7 +283,7 @@ var sharedTokenWarnOnce sync.Once
 // These endpoints can start builds and delete artifacts, so they must not
 // stay anonymous to anything that can reach the HTTP listener.
 //
-// Fail closed: the chart, one-click installer and Terraform all generate the
+// Fail closed: the chart and one-click installer generate the
 // secret on both sides, so an unset token is a misconfiguration, not a
 // supported mode. Allowing requests through would leave build submit and
 // artifact delete anonymous.
@@ -298,7 +298,7 @@ func internalAPIAuthorized(c *gin.Context) bool {
 
 // internalAuthMiddleware rejects unauthenticated calls to the internal API.
 //
-// Token unset fails CLOSED: the chart, one-click installer and Terraform all
+// Token unset fails CLOSED: the chart and one-click installer
 // generate the shared secret on both sides, so an unset token is a
 // misconfiguration. The only exception is the explicit dev opt-in
 // (constants.TemplateCallbackInsecureNoTokenEnv, single-binary local runs

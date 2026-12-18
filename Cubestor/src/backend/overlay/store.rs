@@ -17,11 +17,12 @@
 //! optimization, delta bitmap tracking, and crash-consistent flush ordering.
 
 use crate::observe;
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::core::{Error, Extent, IoFlags, Result, Session, SessionInfo};
 use crate::ratelimit::{RequestBudget, RwLimit, StorageRateLimit};
@@ -30,35 +31,50 @@ use super::format::{
     alloc_page_count, alloc_page_for_block, bitmap_bytes, chunk_alloc_bitmap_begin,
     chunk_crc_begin, chunk_data_begin, chunk_delta_bitmap_begin, chunk_map_begin, chunk_meta_begin,
     chunk_stride, crc32c, crc32c_zero_page, crc_bytes, cubestor_block, cubestor_is_block,
-    decode_u32s, encode_u32s, header_load, load_crc32c, map_bytes, name_str, page_count,
+    decode_u32s, first_free_bit, header_load, load_crc32c, map_bytes, name_str, page_count,
     shared_fallback_active, store_crc32c, unix_time, valid_export_name, volume_image_len,
-    CubestorInfo, CUBESTOR_ABSENT, CUBESTOR_FROM_SHARED, CUBESTOR_G_F_DATA_VERIFY,
-    CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN,
-    CUBESTOR_LOCAL_FLAG_MASK, CUBESTOR_LOCAL_OFF_ALLOC_LOADED, CUBESTOR_LOCAL_OFF_COPYUP_TIME,
-    CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, CUBESTOR_LOCAL_OFF_FLAGS,
+    CubestorInfo, LocalCachePolicy, CUBESTOR_ABSENT, CUBESTOR_FROM_SHARED,
+    CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE,
+    CUBESTOR_ID_HASH_LEN, CUBESTOR_LOCAL_FLAG_MASK, CUBESTOR_LOCAL_OFF_ALLOC_LOADED,
+    CUBESTOR_LOCAL_OFF_COPYUP_TIME, CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, CUBESTOR_LOCAL_OFF_FLAGS,
     CUBESTOR_LOCAL_OFF_META_WRITE_TIME, CUBESTOR_LOCAL_OFF_SYNC_STATE, CUBESTOR_L_F_DELTA,
-    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED,
-    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_UUID_SIZE, CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
+    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+    CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_UUID_SIZE,
+    CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
 };
 use super::shared::{
     read_volume_header, volume_read, volume_sync, volume_write, SharedStore, SharedVolume,
 };
+use super::writebehind;
 use crate::io_util::{
-    fdatasync_fd, fstat_fd, ftruncate_fd, lock_file_ex, lock_unpoison, openat_fd, pread_block,
-    pread_blocks, pread_full, punch_hole_or_zero, pwrite_block, pwrite_blocks, pwrite_full,
-    read_header, read_unpoison, write_unpoison,
+    fadvise_random, fallocate_keep_size, fallocate_unshare_keep_size, fdatasync_fd, fstat_fd,
+    ftruncate_fd, lock_file_ex, lock_unpoison, openat_fd, pread_block, pread_blocks, pread_full,
+    probe_range_extents, punch_hole_best_effort, pwrite_full, pwrite_full_direct,
+    pwrite_zero_blocks_direct, read_header, read_unpoison, try_punch_hole, write_unpoison,
 };
 
 const PAGE_LOCKS: usize = 1024;
 /// Maximum aligned pages coalesced under one page-lock batch during writes and
 /// shared-to-local cache fills (`256 KiB` at 4 KiB blocks; must stay `< PAGE_LOCKS`).
 const MAX_BATCH_PAGES: usize = 64;
-/// Preload the entire immutable `shared_map` in one sequential read at open time
-/// when it fits within this cap (covers volumes up to 8 GiB at 4 KiB blocks).
-const SHARED_MAP_PRELOAD_MAX_BYTES: usize = 8 * 1024 * 1024;
-/// For larger volumes whose `shared_map` exceeds the preload cap, load misses in
-/// contiguous chunks instead of single 4 KiB pages to avoid repeated remote hops.
+/// Default sliding preallocation window (`fallocate(FALLOC_FL_KEEP_SIZE)`) for
+/// newly allocated sequential blocks in local writable images. `0` disables
+/// preallocation.
+pub const DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+/// Band size for lazy in-place materialization of local metadata (`local_map`,
+/// `alloc_bitmap`, `delta_bitmap`) when local preallocation is enabled.
+/// Each 512 KiB band of `local_map` spans 512 MiB of 4 KiB virtual address space.
+const META_MATERIALIZE_BAND_BYTES: u64 = 512 * 1024;
+/// Default process-wide memory cap for cached shared-layer metadata pages
+/// (`shared_map` and `shared_crc`). Local metadata is read directly through
+/// `MAP_SHARED` mappings and does not count against this budget.
+pub const DEFAULT_SHARED_META_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Load shared metadata misses in contiguous chunks instead of single 4 KiB
+/// pages to avoid repeated remote hops on FUSE or gRPC backends.
 const SHARED_MAP_CHUNK_BYTES: usize = 256 * 1024;
+const SHARED_META_SHARDS: usize = 64;
+const META_KIND_SHARED_MAP: u8 = 0;
+const META_KIND_SHARED_CRC: u8 = 1;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,212 +99,297 @@ impl VerifyPolicy {
     }
 }
 
-pub(crate) struct MapCache {
-    pages: Vec<OnceLock<Box<[AtomicU32]>>>,
-    nentries: u32,
-    block_size: u32,
-    entries_per_page: usize,
-    entries_shift: u32,
-    entries_mask: usize,
-    map_offset: u64,
-    fill_lock: Mutex<()>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SharedMetaKey {
+    vol_id: u64,
+    kind: u8,
+    chunk: u32,
+    page: u32,
 }
 
-fn read_map_page(
-    fd: RawFd,
-    page: usize,
-    block_size: u32,
-    nentries: u32,
-    map_offset: u64,
-) -> io::Result<Vec<u32>> {
-    let entries_per_page = (block_size as usize) / 4;
-    let start = page * entries_per_page;
-    let n = entries_per_page.min((nentries as usize).saturating_sub(start));
-    let mut words = vec![0u32; entries_per_page];
-    if n == 0 {
-        return Ok(words);
+impl SharedMetaKey {
+    #[inline]
+    fn shard_index(&self) -> usize {
+        let mut h = self
+            .vol_id
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(((self.chunk as u64) << 32) | (self.page as u64))
+            .wrapping_add((self.kind as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        (h as usize) & (SHARED_META_SHARDS - 1)
     }
-    let mut raw = vec![0u8; n * 4];
-    let off = map_offset + (start as u64) * 4;
-    pread_full(fd, &mut raw, off)?;
-    decode_u32s(&raw, &mut words[..n]);
-    Ok(words)
 }
 
-impl MapCache {
-    #[cfg(test)]
-    fn new(nentries: u32, block_size: u32) -> Self {
-        Self::new_at(
-            nentries,
-            block_size,
-            super::format::metadata_begin(block_size),
-        )
-    }
+enum MetaPageData {
+    /// Every entry on this page is `0` (`CUBESTOR_ABSENT` for maps, or zero CRC).
+    /// Avoids allocating a 4 KiB heap buffer for sparse holes.
+    AllZero(usize),
+    Dense(Box<[u32]>),
+}
 
-    fn new_at(nentries: u32, block_size: u32, map_offset: u64) -> Self {
-        let entries_per_page = (block_size as usize) / 4;
-        debug_assert!(entries_per_page.is_power_of_two());
-        let entries_shift = entries_per_page.trailing_zeros();
-        let entries_mask = entries_per_page - 1;
-        let pages = ((nentries as usize) + entries_per_page - 1) >> entries_shift;
-        Self {
-            pages: (0..pages).map(|_| OnceLock::new()).collect(),
-            nentries,
-            block_size,
-            entries_per_page,
-            entries_shift,
-            entries_mask,
-            map_offset,
-            fill_lock: Mutex::new(()),
-        }
-    }
+struct CachedMetaPage {
+    key: SharedMetaKey,
+    data: MetaPageData,
+    bytes: usize,
+    accessed: AtomicBool,
+}
 
-    fn populate_range(
-        &self,
-        first_page: usize,
-        page_count: usize,
-        mut read: impl FnMut(&mut [u8], u64) -> io::Result<()>,
-    ) -> io::Result<()> {
-        if page_count == 0 || first_page >= self.pages.len() {
-            return Ok(());
+#[derive(Default)]
+struct MetaShard {
+    index: HashMap<SharedMetaKey, usize>,
+    entries: Vec<CachedMetaPage>,
+    hand: usize,
+}
+
+impl MetaShard {
+    fn evict_one(&mut self) -> usize {
+        if self.entries.is_empty() {
+            return 0;
         }
-        let end_page = first_page.saturating_add(page_count).min(self.pages.len());
-        let start_entry = first_page * self.entries_per_page;
-        let end_entry = (end_page * self.entries_per_page).min(self.nentries as usize);
-        if end_entry <= start_entry {
-            return Ok(());
+        let len = self.entries.len();
+        if self.hand >= len {
+            self.hand = 0;
         }
-        let byte_len = (end_entry - start_entry) * 4;
-        let mut raw = vec![0u8; byte_len];
-        let off = self.map_offset + (start_entry as u64) * 4;
-        read(&mut raw, off)?;
-        for pi in first_page..end_page {
-            if self.pages[pi].get().is_some() {
+        // Clock scan: at most two passes guarantee an unaccessed victim.
+        for _ in 0..(len * 2) {
+            let idx = self.hand;
+            if self.entries[idx].accessed.swap(false, Ordering::Relaxed) {
+                self.hand = if idx + 1 == len { 0 } else { idx + 1 };
                 continue;
             }
-            let page_start = pi * self.entries_per_page;
-            let n = self
-                .entries_per_page
-                .min((self.nentries as usize).saturating_sub(page_start));
-            let mut words = vec![0u32; self.entries_per_page];
-            if n > 0 {
-                let rel_bytes = (page_start - start_entry) * 4;
-                decode_u32s(&raw[rel_bytes..rel_bytes + n * 4], &mut words[..n]);
+            let removed = self.entries.swap_remove(idx);
+            self.index.remove(&removed.key);
+            if idx < self.entries.len() {
+                let moved_key = self.entries[idx].key;
+                self.index.insert(moved_key, idx);
             }
-            let boxed = words
-                .into_iter()
-                .map(AtomicU32::new)
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            let _ = self.pages[pi].set(boxed);
+            if !self.entries.is_empty() && self.hand >= self.entries.len() {
+                self.hand = 0;
+            }
+            return removed.bytes;
         }
-        Ok(())
+        0
+    }
+
+    fn remove_volume(&mut self, vol_id: u64) -> usize {
+        let mut freed = 0usize;
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            if self.entries[i].key.vol_id == vol_id {
+                let removed = self.entries.swap_remove(i);
+                self.index.remove(&removed.key);
+                freed += removed.bytes;
+                if i < self.entries.len() {
+                    let moved_key = self.entries[i].key;
+                    self.index.insert(moved_key, i);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if self.entries.is_empty() || self.hand >= self.entries.len() {
+            self.hand = 0;
+        }
+        freed
+    }
+}
+
+/// Process-wide bounded cache for shared-layer metadata pages (`shared_map`
+/// and `shared_crc`). Read hits take only a shard read lock with no allocation.
+pub struct SharedMetaCache {
+    max_bytes: AtomicUsize,
+    used_bytes: AtomicUsize,
+    evict_cursor: AtomicUsize,
+    next_vol_id: AtomicU64,
+    shards: Vec<RwLock<MetaShard>>,
+}
+
+impl SharedMetaCache {
+    pub fn new(max_bytes: usize) -> Self {
+        let shards = (0..SHARED_META_SHARDS)
+            .map(|_| RwLock::new(MetaShard::default()))
+            .collect();
+        Self {
+            max_bytes: AtomicUsize::new(max_bytes),
+            used_bytes: AtomicUsize::new(0),
+            evict_cursor: AtomicUsize::new(0),
+            next_vol_id: AtomicU64::new(1),
+            shards,
+        }
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.max_bytes.store(max_bytes, Ordering::Release);
+        self.evict_to_budget(max_bytes);
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    fn alloc_vol_id(&self) -> u64 {
+        self.next_vol_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn get_word(&self, key: SharedMetaKey, slot: usize) -> Option<u32> {
+        if self.max_bytes() == 0 {
+            return None;
+        }
+        let shard = read_unpoison(&self.shards[key.shard_index()]);
+        let &pos = shard.index.get(&key)?;
+        let entry = &shard.entries[pos];
+        if !entry.accessed.load(Ordering::Relaxed) {
+            entry.accessed.store(true, Ordering::Relaxed);
+        }
+        match &entry.data {
+            MetaPageData::AllZero(len) => (slot < *len).then_some(0),
+            MetaPageData::Dense(words) => words.get(slot).copied(),
+        }
     }
 
     #[cfg(test)]
-    fn preload_all(&self, fd: RawFd) -> io::Result<()> {
-        self.preload_with(|buf, off| pread_full(fd, buf, off))
+    fn has_page(&self, key: SharedMetaKey) -> bool {
+        let shard = read_unpoison(&self.shards[key.shard_index()]);
+        shard.index.contains_key(&key)
     }
 
-    fn preload_with(&self, read: impl FnMut(&mut [u8], u64) -> io::Result<()>) -> io::Result<()> {
-        self.populate_range(0, self.pages.len(), read)
+    fn insert_data(&self, key: SharedMetaKey, data: MetaPageData) {
+        let max = self.max_bytes();
+        let bytes = match &data {
+            MetaPageData::AllZero(_) => std::mem::size_of::<CachedMetaPage>(),
+            MetaPageData::Dense(words) => words.len() * std::mem::size_of::<u32>(),
+        };
+        if max == 0 || bytes == 0 || bytes > max {
+            return;
+        }
+        {
+            let mut shard = write_unpoison(&self.shards[key.shard_index()]);
+            if let Some(&pos) = shard.index.get(&key) {
+                let old_bytes = shard.entries[pos].bytes;
+                shard.entries[pos].data = data;
+                shard.entries[pos].bytes = bytes;
+                shard.entries[pos].accessed.store(true, Ordering::Relaxed);
+                if bytes > old_bytes {
+                    self.used_bytes
+                        .fetch_add(bytes - old_bytes, Ordering::Relaxed);
+                } else if old_bytes > bytes {
+                    self.used_bytes
+                        .fetch_sub(old_bytes - bytes, Ordering::Relaxed);
+                }
+                return;
+            }
+            let pos = shard.entries.len();
+            shard.entries.push(CachedMetaPage {
+                key,
+                data,
+                bytes,
+                accessed: AtomicBool::new(true),
+            });
+            shard.index.insert(key, pos);
+            self.used_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if self.used_bytes.load(Ordering::Relaxed) > max {
+            self.evict_to_budget(max);
+        }
     }
 
-    fn page(&self, fd: RawFd, index: usize) -> io::Result<&[AtomicU32]> {
-        if let Some(page) = self.pages[index].get() {
-            return Ok(page);
+    fn insert_page(&self, key: SharedMetaKey, words: Box<[u32]>) {
+        if words.iter().all(|&w| w == 0) {
+            self.insert_data(key, MetaPageData::AllZero(words.len()));
+        } else {
+            self.insert_data(key, MetaPageData::Dense(words));
         }
-        let words = read_map_page(fd, index, self.block_size, self.nentries, self.map_offset)?;
-        let boxed = words
-            .into_iter()
-            .map(AtomicU32::new)
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let _ = self.pages[index].set(boxed);
-        Ok(self.pages[index].get().expect("map page is initialized"))
     }
 
-    #[inline]
-    fn get(&self, fd: RawFd, page: u32) -> io::Result<u32> {
-        if page >= self.nentries {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
-        }
-        let pi = (page as usize) >> self.entries_shift;
-        let slot = (page as usize) & self.entries_mask;
-        if let Some(cached) = self.pages[pi].get() {
-            return Ok(cached[slot].load(Ordering::Acquire));
-        }
-        Ok(self.page(fd, pi)?[slot].load(Ordering::Acquire))
+    fn insert_zero_page(&self, key: SharedMetaKey, entries: usize) {
+        self.insert_data(key, MetaPageData::AllZero(entries));
     }
 
-    #[cfg(test)]
-    fn get_chunked(&self, fd: RawFd, page: u32, chunk_bytes: usize) -> io::Result<u32> {
-        self.get_chunked_with(page, chunk_bytes, |buf, off| pread_full(fd, buf, off))
+    fn update_word(&self, key: SharedMetaKey, slot: usize, value: u32) {
+        let max = self.max_bytes();
+        if max == 0 {
+            return;
+        }
+        let mut need_evict = false;
+        {
+            let mut shard = write_unpoison(&self.shards[key.shard_index()]);
+            if let Some(&pos) = shard.index.get(&key) {
+                let entry = &mut shard.entries[pos];
+                entry.accessed.store(true, Ordering::Relaxed);
+                match &mut entry.data {
+                    MetaPageData::AllZero(len) => {
+                        if value == 0 || slot >= *len {
+                            return;
+                        }
+                        let mut words = vec![0u32; *len].into_boxed_slice();
+                        words[slot] = value;
+                        let new_bytes = words.len() * std::mem::size_of::<u32>();
+                        let old_bytes = entry.bytes;
+                        entry.data = MetaPageData::Dense(words);
+                        entry.bytes = new_bytes;
+                        if new_bytes > old_bytes {
+                            self.used_bytes
+                                .fetch_add(new_bytes - old_bytes, Ordering::Relaxed);
+                            need_evict = self.used_bytes.load(Ordering::Relaxed) > max;
+                        }
+                    }
+                    MetaPageData::Dense(words) => {
+                        if let Some(cell) = words.get_mut(slot) {
+                            *cell = value;
+                        }
+                    }
+                }
+            }
+        }
+        if need_evict {
+            self.evict_to_budget(max);
+        }
     }
 
-    #[inline]
-    fn get_chunked_with(
-        &self,
-        page: u32,
-        chunk_bytes: usize,
-        read: impl FnMut(&mut [u8], u64) -> io::Result<()>,
-    ) -> io::Result<u32> {
-        if page >= self.nentries {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    fn evict_to_budget(&self, limit: usize) {
+        let mut empty_streak = 0usize;
+        while self.used_bytes.load(Ordering::Relaxed) > limit {
+            let idx = self.evict_cursor.fetch_add(1, Ordering::Relaxed) & (SHARED_META_SHARDS - 1);
+            let freed = {
+                let mut shard = write_unpoison(&self.shards[idx]);
+                shard.evict_one()
+            };
+            if freed > 0 {
+                let _ = self
+                    .used_bytes
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                        Some(cur.saturating_sub(freed))
+                    });
+                empty_streak = 0;
+            } else {
+                empty_streak += 1;
+                if empty_streak >= SHARED_META_SHARDS {
+                    break;
+                }
+            }
         }
-        let pi = (page as usize) >> self.entries_shift;
-        let slot = (page as usize) & self.entries_mask;
-        if let Some(cached) = self.pages[pi].get() {
-            return Ok(cached[slot].load(Ordering::Acquire));
-        }
-        let _guard = lock_unpoison(&self.fill_lock);
-        if let Some(cached) = self.pages[pi].get() {
-            return Ok(cached[slot].load(Ordering::Acquire));
-        }
-        let pages_per_chunk = (chunk_bytes / (self.block_size as usize)).max(1);
-        let chunk_start = (pi / pages_per_chunk) * pages_per_chunk;
-        self.populate_range(chunk_start, pages_per_chunk, read)?;
-        Ok(self.pages[pi].get().expect("map page is initialized")[slot].load(Ordering::Acquire))
     }
 
-    fn assign(&self, page: u32, ent: u32) -> io::Result<()> {
-        if page >= self.nentries {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    fn remove_volume(&self, vol_id: u64) {
+        let mut total_freed = 0usize;
+        for shard_lock in &self.shards {
+            let mut shard = write_unpoison(shard_lock);
+            total_freed += shard.remove_volume(vol_id);
         }
-        let pi = (page as usize) >> self.entries_shift;
-        let slot = (page as usize) & self.entries_mask;
-        let page = self.pages[pi].get().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "shared map page was not loaded")
-        })?;
-        page[slot].store(ent, Ordering::Release);
-        Ok(())
-    }
-
-    #[inline]
-    fn set(&self, fd: RawFd, page: u32, ent: u32) -> io::Result<()> {
-        if page >= self.nentries {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        if total_freed > 0 {
+            let _ = self
+                .used_bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(total_freed))
+                });
         }
-        let pi = (page as usize) >> self.entries_shift;
-        let slot = (page as usize) & self.entries_mask;
-        self.page(fd, pi)?[slot].store(ent, Ordering::Release);
-        Ok(())
-    }
-
-    fn encode_page(&self, index: usize, n: usize, dst: &mut [u8]) -> io::Result<()> {
-        let page = self
-            .pages
-            .get(index)
-            .and_then(OnceLock::get)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "dirty map page was not loaded")
-            })?;
-        let mut words = vec![0u32; n];
-        for (slot, word) in words.iter_mut().enumerate() {
-            *word = page[slot].load(Ordering::Acquire);
-        }
-        encode_u32s(&mut dst[..n * 4], &words);
-        Ok(())
     }
 }
 
@@ -305,6 +406,7 @@ enum PageReadSource {
 pub struct BaseImage {
     pub fd: OwnedFd,
     pub data_begin: u64,
+    pub block_size: u32,
     pub block_count: u32,
     pub virtual_entries: u64,
     pub chunk_blocks: u32,
@@ -312,8 +414,81 @@ pub struct BaseImage {
     pub chunk_meta_offset: u64,
     pub chunk_meta_bytes: u64,
     pub data_verify: bool,
-    pub crc_table: Vec<u32>,
-    pub(crate) maps: Vec<MapCache>,
+    meta: Option<LocalMeta>,
+    chunk_metas: Vec<OnceLock<Option<LocalMeta>>>,
+}
+
+impl BaseImage {
+    fn chunk_meta_at(&self, chunk: usize) -> u64 {
+        if chunk == 0 {
+            self.chunk_meta_offset
+        } else {
+            chunk_meta_begin(
+                self.chunk_meta_offset,
+                self.chunk_meta_bytes,
+                self.chunk_blocks,
+                self.block_size,
+                chunk as u32,
+            )
+        }
+    }
+
+    fn read_meta_bytes(&self, off: u64, dst: &mut [u8]) -> io::Result<()> {
+        if let Some(meta) = &self.meta {
+            if let Ok(rel) = usize::try_from(off) {
+                if meta.load_bytes(rel, dst) {
+                    return Ok(());
+                }
+            }
+        }
+        if off >= self.chunk_meta_offset && !self.chunk_metas.is_empty() {
+            let stride = chunk_stride(self.chunk_meta_bytes, self.chunk_blocks, self.block_size);
+            if stride > 0 {
+                let rel_total = off - self.chunk_meta_offset;
+                let chunk = (rel_total / stride) as usize;
+                let in_chunk = rel_total % stride;
+                if chunk >= 1 && chunk <= self.chunk_metas.len() && in_chunk < self.chunk_meta_bytes
+                {
+                    let mapped = self.chunk_metas[chunk - 1].get_or_init(|| {
+                        let len = usize::try_from(self.chunk_meta_bytes).ok()?;
+                        LocalMeta::map_at(
+                            self.fd.as_raw_fd(),
+                            self.chunk_meta_at(chunk),
+                            len,
+                            false,
+                        )
+                        .ok()
+                    });
+                    if let Some(meta) = mapped {
+                        if let Ok(rel) = usize::try_from(in_chunk) {
+                            if meta.load_bytes(rel, dst) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pread_full(self.fd.as_raw_fd(), dst, off)
+    }
+
+    fn map_get(&self, chunk: usize, local: u32) -> io::Result<u32> {
+        let off = chunk_map_begin(self.chunk_meta_at(chunk)) + u64::from(local) * 4;
+        let mut raw = [0u8; 4];
+        self.read_meta_bytes(off, &mut raw)?;
+        Ok(u32::from_ne_bytes(raw))
+    }
+
+    fn crc_get(&self, chunk: usize, local: u32) -> io::Result<u32> {
+        let off = chunk_crc_begin(
+            self.chunk_meta_at(chunk),
+            self.chunk_blocks,
+            self.block_size,
+        ) + u64::from(local) * 4;
+        let mut raw = [0u8; 4];
+        self.read_meta_bytes(off, &mut raw)?;
+        Ok(load_crc32c(&raw))
+    }
 }
 
 struct FlushPlan {
@@ -330,10 +505,6 @@ struct FlushPlan {
     delta_dirty: Vec<u8>,
     crc_dirty: Vec<u8>,
     map_dirty: Vec<u8>,
-    pre_map: Vec<(u64, Vec<u8>)>,
-    alloc_header: Option<Vec<u8>>,
-    local_header_off: u64,
-    map_and_header: Vec<(u64, Vec<u8>)>,
 }
 
 fn or_bits(dst: &mut [u8], src: &[u8]) {
@@ -344,27 +515,12 @@ fn or_bits(dst: &mut [u8], src: &[u8]) {
 
 impl FlushPlan {
     fn execute(&self, fd: RawFd) -> Result<()> {
-        let fail =
-            |step: &str, err: io::Error| Error::from_io(&format!("{step} {}", self.name), err);
-        for (offset, bytes) in &self.pre_map {
-            pwrite_full(fd, bytes, *offset).map_err(|e| fail("write metadata", e))?;
-        }
-        if self.sync_data || !self.pre_map.is_empty() {
-            fdatasync_fd(fd).map_err(|e| fail("fdatasync", e))?;
-        }
-        if let Some(header) = &self.alloc_header {
-            pwrite_full(fd, header, self.local_header_off).map_err(|e| fail("write header", e))?;
-            fdatasync_fd(fd).map_err(|e| fail("fdatasync", e))?;
-        }
-        if !self.map_and_header.is_empty() {
-            for (offset, bytes) in &self.map_and_header {
-                pwrite_full(fd, bytes, *offset).map_err(|e| fail("write map", e))?;
-            }
-            fdatasync_fd(fd).map_err(|e| fail("fdatasync", e))?;
-        } else if !self.sync_data && self.pre_map.is_empty() {
-            fdatasync_fd(fd).map_err(|e| fail("fdatasync", e))?;
-        }
-        Ok(())
+        // All writable metadata (`alloc`, `delta`, `crc`, `map`, and header
+        // fields) is mirrored into the `MAP_SHARED` page cache under
+        // `RwLock::write` before this plan is extracted. Rewriting a snapshotted
+        // copy with `pwrite` outside the lock would clobber concurrent updates;
+        // `fdatasync` persists both data blocks and dirty mapped metadata pages.
+        fdatasync_fd(fd).map_err(|e| Error::from_io(&format!("fdatasync {}", self.name), e))
     }
 
     fn restore(self, img: &mut Image) {
@@ -384,11 +540,13 @@ impl FlushPlan {
 }
 
 /// Shared mapping of the local metadata region, including the header.
-/// Stores land in the file page cache immediately and survive process death.
-/// The shared file is never mapped.
+/// Writable mappings push stores into the file page cache immediately and
+/// survive process death; read-only mappings avoid heap copies for local and
+/// follow-parent metadata. The shared file is never mapped.
 struct LocalMeta {
     ptr: *mut u8,
     len: usize,
+    writable: bool,
 }
 
 // SAFETY: `LocalMeta` wraps a `MAP_SHARED` file mapping whose accesses are
@@ -410,11 +568,14 @@ impl Drop for LocalMeta {
 
 impl Drop for Image {
     fn drop(&mut self) {
-        // Unmap MAP_SHARED metadata regions and explicitly release the advisory
-        // flock before closing `local_fd`, so a concurrent fork/exec in another
-        // thread cannot briefly keep the flock alive on the inherited struct file.
+        self.shared_meta_cache.remove_volume(self.vol_id);
+        // Unmap MAP_SHARED metadata regions, close the optional O_DIRECT write
+        // descriptor, and explicitly release the advisory flock before closing
+        // `local_fd`, so a concurrent fork/exec in another thread cannot briefly
+        // keep the flock alive on the inherited struct file.
         self.meta.take();
         self.chunk_metas.clear();
+        self.local_write_fd.take();
         // SAFETY: `self.local_fd` is a valid open file descriptor owned by `self`.
         unsafe {
             let _ = libc::flock(self.local_fd.as_raw_fd(), libc::LOCK_UN);
@@ -423,47 +584,98 @@ impl Drop for Image {
 }
 
 impl LocalMeta {
-    fn map(fd: RawFd, len: usize) -> Result<Self> {
-        Self::map_at(fd, 0, len)
+    fn map(fd: RawFd, len: usize, writable: bool) -> Result<Self> {
+        Self::map_at(fd, 0, len, writable)
     }
 
-    fn map_at(fd: RawFd, offset: u64, len: usize) -> Result<Self> {
+    fn map_at(fd: RawFd, offset: u64, len: usize, writable: bool) -> Result<Self> {
         if len == 0 {
             return Err(Error::einval("metadata map is empty"));
         }
         let off = libc::off_t::try_from(offset)
             .map_err(|_| Error::einval("metadata offset overflows off_t"))?;
+        let prot = if writable {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
         // SAFETY: `fd` is an open backing file whose size covers `offset..offset+len`,
         // `len > 0`, and `MAP_FAILED` is checked immediately below.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                off,
-            )
-        };
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_SHARED, fd, off) };
         if ptr == libc::MAP_FAILED {
             return Err(Error::from_io("mmap metadata", io::Error::last_os_error()));
         }
         Ok(Self {
             ptr: ptr.cast(),
             len,
+            writable,
         })
     }
 
     fn store(&self, off: usize, src: &[u8]) -> bool {
-        if src.is_empty() || off.saturating_add(src.len()) > self.len {
+        if !self.writable || src.is_empty() || off.saturating_add(src.len()) > self.len {
             return false;
         }
         // SAFETY: Bounds check above guarantees `off..off+src.len()` is inside
-        // the `self.len`-byte mapping, and `src` is a distinct Rust slice.
+        // the `self.len`-byte writable mapping, and `src` is a distinct Rust slice.
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(off), src.len());
         }
         true
+    }
+
+    /// Fault and dirty every 4 KiB page covering `[off, off + len)` via a
+    /// lossless read-modify-write so XFS delayed allocation materializes sparse
+    /// holes or reflink-shared metadata ranges into one contiguous written extent
+    /// without altering any existing metadata bytes.
+    fn touch_range_in_place(&self, off: usize, len: usize) -> bool {
+        if !self.writable || len == 0 {
+            return false;
+        }
+        let Some(end) = off.checked_add(len) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        let mut pos = off & !(4096 - 1);
+        while pos < end {
+            // SAFETY: `pos < end <= self.len`, `self.ptr` is a valid writable
+            // `MAP_SHARED` mapping of length `self.len`, and `AtomicU8` has
+            // alignment 1. Passing `black_box(0)` prevents LLVM from folding
+            // `fetch_or(0)` into a read-only load in release builds, guaranteeing
+            // an atomic store that preserves every bit while triggering
+            // `page_mkwrite` on sparse or CoW pages.
+            unsafe {
+                let atom = &*(self.ptr.add(pos) as *const AtomicU8);
+                let _ = atom.fetch_or(std::hint::black_box(0u8), Ordering::Relaxed);
+            }
+            pos = pos.saturating_add(4096);
+        }
+        true
+    }
+
+    fn load_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        if off.saturating_add(dst.len()) > self.len {
+            return false;
+        }
+        // SAFETY: Bounds check above guarantees `off..off+dst.len()` is inside
+        // the `self.len`-byte mapping, and `dst` is a distinct Rust slice.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr.add(off), dst.as_mut_ptr(), dst.len());
+        }
+        true
+    }
+
+    fn load_u8(&self, off: usize) -> Option<u8> {
+        if off >= self.len {
+            return None;
+        }
+        // SAFETY: Bounds check above guarantees `off < self.len`.
+        Some(unsafe { *self.ptr.add(off) })
     }
 
     fn load_u32(&self, off: usize) -> Option<u32> {
@@ -491,13 +703,90 @@ impl LocalMeta {
     }
 }
 
+/// One planned `fallocate(FALLOC_FL_KEEP_SIZE)` range on a chunk's sequential
+/// allocation frontier.
+#[derive(Clone, Copy, Debug)]
+struct PlannedPrealloc {
+    chunk: usize,
+    start_blk: u32,
+    end_blk: u32,
+    off: u64,
+    len: u64,
+}
+
+struct SharedAllocTrack {
+    alloc: Vec<u8>,
+    resident: Vec<u8>,
+    page_full: Vec<u8>,
+    cursor: Vec<u32>,
+}
+
+impl SharedAllocTrack {
+    fn new(chunk_blocks: u32, chunk_count: u32, alloc_pages: usize) -> Self {
+        let chunks = chunk_count.max(1) as usize;
+        let alloc_total = alloc_pages.saturating_mul(chunks);
+        Self {
+            alloc: vec![0u8; bitmap_bytes(chunk_blocks) as usize * chunks],
+            resident: vec![0u8; alloc_total.div_ceil(8)],
+            page_full: vec![0u8; alloc_total.div_ceil(8)],
+            cursor: vec![0u32; chunks],
+        }
+    }
+}
+
+/// Resolved once at open. ImageEntry shares this with Image so the fast
+/// path can issue I/O without reacquiring the image lock under page locks.
+struct LocalDataIo {
+    block_size: u32,
+    policy: LocalCachePolicy,
+    writebehind: writebehind::Tracker,
+}
+
+impl LocalDataIo {
+    #[inline]
+    fn write(&self, fd: RawFd, data_begin: u64, blk: u32, buf: &[u8]) -> io::Result<()> {
+        debug_assert!(blk >= 1);
+        debug_assert!(buf.len().is_multiple_of(self.block_size as usize));
+        let off = data_begin + u64::from(blk - 1) * u64::from(self.block_size);
+        if self.policy == LocalCachePolicy::WriteAround {
+            return pwrite_full_direct(fd, buf, off);
+        }
+        pwrite_full(fd, buf, off)?;
+        self.writebehind.record(data_begin, off, buf.len() as u64);
+        Ok(())
+    }
+
+    fn zero(
+        &self,
+        fd: RawFd,
+        data_begin: u64,
+        blk: u32,
+        count: u32,
+        zeros: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        if self.policy == LocalCachePolicy::WriteAround {
+            return pwrite_zero_blocks_direct(fd, data_begin, blk, count, self.block_size);
+        }
+        let bytes = count as usize * self.block_size as usize;
+        if zeros.len() < bytes {
+            zeros.resize(bytes, 0);
+        }
+        self.write(fd, data_begin, blk, &zeros[..bytes])
+    }
+}
+
 pub struct Image {
     pub name: String,
+    vol_id: u64,
     pub writable: bool,
-    pub local_fd: OwnedFd,
-    /// Writable local metadata prefix (headers, journal, and chunk 0). `None` for read-only opens.
+    pub local_fd: Arc<OwnedFd>,
+    /// Dedicated `O_WRONLY | O_DIRECT` descriptor for local data-region writes
+    /// when `cache_policy == LocalCachePolicy::WriteAround` on writable opens.
+    local_write_fd: Option<OwnedFd>,
+    data_io: Arc<LocalDataIo>,
+    /// Shared mapping of the local metadata prefix (headers, journal, and chunk 0).
     meta: Option<LocalMeta>,
-    /// Lazily mapped metadata regions for chunks `1..chunk_count` on writable opens.
+    /// Lazily mapped metadata regions for chunks `1..chunk_count`.
     chunk_metas: Vec<OnceLock<Option<LocalMeta>>>,
     pub shared: Option<Box<dyn SharedVolume>>,
 
@@ -522,7 +811,6 @@ pub struct Image {
     pub sync_state: u32,
     pub priority: u32,
 
-    pub(crate) local_maps: Vec<MapCache>,
     pub map_dirty: Vec<u8>,
     pub map_pages: usize,
     pub any_map_dirty: bool,
@@ -532,6 +820,26 @@ pub struct Image {
     pub alloc_pages: usize,
     pub any_alloc_dirty: bool,
     pub alloc_cursor: Vec<u32>,
+    /// Per-chunk 1-based inclusive high-water mark already covered by
+    /// `fallocate(FALLOC_FL_KEEP_SIZE)` on the sequential allocation frontier.
+    prealloc_end: Vec<u32>,
+    /// Preallocated `(chunk, start_blk, end_blk)` windows (1-based inclusive)
+    /// whose unused tail blocks are reclaimed via `FALLOC_FL_PUNCH_HOLE` on
+    /// close, drain, or shared-fallback entry.
+    prealloc_windows: Vec<(usize, u32, u32)>,
+    /// Lazy in-place banded materialization for `local_map`, `alloc_bitmap`,
+    /// and `delta_bitmap` (enabled when `local-prealloc-window >= 2 * block_size`
+    /// and `>= 8 KiB`).
+    meta_band_bytes: u64,
+    meta_materializable_len: u64,
+    meta_bands_per_chunk: usize,
+    meta_band_bits: Vec<u64>,
+    /// Shared with `ImageEntry`: set when the underlying filesystem rejects
+    /// `fallocate(FALLOC_FL_KEEP_SIZE)` with `EOPNOTSUPP`/`ENOSYS`/`EINVAL`.
+    prealloc_disabled: Arc<AtomicBool>,
+    /// Shared with `ImageEntry`: incremented whenever `reclaim_unused_prealloc`
+    /// runs so lock-free `fallocate` calls detect concurrent fallback/reclaim.
+    prealloc_epoch: Arc<AtomicU64>,
     /// Allocation-bitmap pages known to contain no free bit. Cleared when any
     /// bit in the page is cleared or the in-memory bitmap is wiped.
     alloc_page_full: Vec<u8>,
@@ -541,18 +849,15 @@ pub struct Image {
     pub alloc_loaded: u32,
     pub alloc_meta_dirty: bool,
 
-    pub delta_bitmap: Vec<u8>,
     pub delta_dirty: Vec<u8>,
     pub delta_pages: usize,
     pub any_delta_dirty: bool,
 
     pub data_verify: bool,
-    pub crc_table: Vec<u32>,
     pub crc_dirty: Vec<u8>,
     pub crc_pages: usize,
     pub any_crc_dirty: bool,
     pub shared_data_verify: bool,
-    pub shared_crc_table: Vec<u32>,
     pub verify_fenced: AtomicBool,
 
     pub data_dirty: bool,
@@ -560,15 +865,22 @@ pub struct Image {
     pub follow: bool,
     /// Local-only marker for a clone from a synced FULL baseline.
     pub delta: bool,
+    /// Local-only marker indicating level-2 local reclaim eligibility.
+    pub reclaimable: bool,
+    /// Local-only read-only policy marker: rejects device writes while keeping
+    /// shared-cache read copy-ups active.
+    pub readonly: bool,
+    /// Local incompatible feature: local physical block numbers and
+    /// `alloc_bitmap` are decoupled from the shared layer.
+    pub block_remap: bool,
     pub flags_dirty: bool,
     /// Device writes currently land on the shared file.
     pub shared_fallback: bool,
+    /// Lazily allocated shared-layer allocation bitmap state used only while
+    /// `shared_fallback` is active, keeping `self.alloc` dedicated to local.
+    shared_alloc: Option<SharedAllocTrack>,
     /// Shared data or shared map bytes still need `fdatasync`.
     shared_data_dirty: bool,
-    /// `0` does not cache shared reads. A positive value is how many shared
-    /// data pages may still be copied into local. A negative value is how many
-    /// such pages to skip before caching the rest. `i64::MIN` means the skip
-    /// count is exhausted and every later shared data page is cached.
     /// Copy shared data pages into the local file on read. `off` leaves them
     /// on shared. `all` copies every shared data page that a read touches.
     cache_shared: bool,
@@ -577,7 +889,8 @@ pub struct Image {
     pub base_alive: AtomicBool,
     pub base_reads: AtomicU32,
 
-    pub(crate) shared_maps: Vec<MapCache>,
+    shared_meta_cache: Arc<SharedMetaCache>,
+    shared_meta_fill_lock: Mutex<()>,
     pub shared_block_count: u32,
     pub shared_data_begin: u64,
     pub shared_name: [u8; CUBESTOR_UUID_SIZE],
@@ -588,6 +901,19 @@ pub struct Image {
 }
 
 impl Image {
+    #[inline]
+    fn data_write_fd(&self) -> RawFd {
+        self.local_write_fd
+            .as_ref()
+            .map_or_else(|| self.local_fd.as_raw_fd(), AsRawFd::as_raw_fd)
+    }
+
+    #[inline]
+    fn write_local_block(&self, data_begin: u64, blk: u32, buf: &[u8]) -> io::Result<()> {
+        self.data_io
+            .write(self.data_write_fd(), data_begin, blk, buf)
+    }
+
     fn has_shared(&self) -> bool {
         self.shared.is_some()
     }
@@ -639,18 +965,252 @@ impl Image {
     }
 
     #[inline]
+    fn chunk_data_begin(&self, chunk: usize) -> u64 {
+        if chunk == 0 {
+            self.data_begin
+        } else {
+            chunk_data_begin(
+                self.chunk_meta_offset,
+                self.chunk_meta_bytes,
+                self.chunk_blocks,
+                self.block_size,
+                chunk as u32,
+            )
+        }
+    }
+
+    #[inline]
     fn data_begin_for_page<P: Into<u64>>(&self, page: P) -> Result<u64> {
         let (chunk, _) = self.split_page(page.into())?;
-        if chunk == 0 {
-            return Ok(self.data_begin);
+        Ok(self.chunk_data_begin(chunk))
+    }
+
+    fn record_prealloc_window(&mut self, chunk: usize, start_blk: u32, end_blk: u32) {
+        if let Some(last) = self.prealloc_windows.last_mut() {
+            if last.0 == chunk
+                && start_blk <= last.2.saturating_add(1)
+                && end_blk.saturating_add(1) >= last.1
+            {
+                last.1 = last.1.min(start_blk);
+                last.2 = last.2.max(end_blk);
+                return;
+            }
         }
-        Ok(chunk_data_begin(
-            self.chunk_meta_offset,
-            self.chunk_meta_bytes,
-            self.chunk_blocks,
-            self.block_size,
-            chunk as u32,
-        ))
+        self.prealloc_windows.push((chunk, start_blk, end_blk));
+    }
+
+    /// Reserve a contiguous `fallocate(FALLOC_FL_KEEP_SIZE)` window starting at
+    /// `blk` (1-based) when sequential allocation advances past this chunk's
+    /// preallocated high-water mark.
+    ///
+    /// Capping the window at the end of `blk`'s allocation-bitmap page (e.g.,
+    /// 128 MiB at 4 KiB blocks) guarantees every block in the window already
+    /// has a resident bitmap page in memory, so `reclaim_unused_prealloc` can
+    /// safely skip allocated blocks without loading extra metadata on close.
+    fn plan_prealloc(
+        &mut self,
+        chunk: usize,
+        blk: u32,
+        window_bytes: u64,
+    ) -> Option<PlannedPrealloc> {
+        if window_bytes == 0
+            || !self.writable
+            || self.shared_fallback
+            || self.verify_fenced.load(Ordering::Acquire)
+            || chunk >= self.prealloc_end.len()
+        {
+            return None;
+        }
+        let bs = u64::from(self.block_size);
+        let window_blks = u32::try_from(window_bytes / bs).unwrap_or(u32::MAX);
+        if window_blks <= 1 || blk == 0 || blk > self.block_count || blk <= self.prealloc_end[chunk]
+        {
+            return None;
+        }
+        let bits_per_page = u64::from(self.block_size).saturating_mul(8);
+        let local_page = alloc_page_for_block(blk, self.block_size) as u64;
+        let page_last_blk = local_page
+            .saturating_add(1)
+            .saturating_mul(bits_per_page)
+            .min(u64::from(self.block_count)) as u32;
+        let max_end_blk = blk
+            .saturating_sub(1)
+            .saturating_add(window_blks)
+            .min(page_last_blk)
+            .min(self.block_count);
+        if max_end_blk <= blk {
+            return None;
+        }
+        // Stop before the first already-allocated bit inside this resident
+        // bitmap page (e.g., shared-reserved blocks on a fragmented non-remap
+        // overlay) so we never speculatively fallocate ranges that
+        // `reclaim_unused_prealloc` would skip.
+        let alloc_base = self.chunk_alloc_offset(chunk);
+        let mut end_blk = max_end_blk;
+        for cand in (blk + 1)..=max_end_blk {
+            let bit = alloc_base * 8 + (cand - 1) as usize;
+            if (self.alloc[bit / 8] & (1u8 << (bit % 8))) != 0 {
+                end_blk = cand - 1;
+                break;
+            }
+        }
+        if end_blk <= blk {
+            return None;
+        }
+        self.prealloc_end[chunk] = end_blk;
+        self.record_prealloc_window(chunk, blk, end_blk);
+        let off = self.chunk_data_begin(chunk) + u64::from(blk - 1) * bs;
+        let len = u64::from(end_blk - blk + 1) * bs;
+        Some(PlannedPrealloc {
+            chunk,
+            start_blk: blk,
+            end_blk,
+            off,
+            len,
+        })
+    }
+
+    /// Roll back planned preallocation windows whose `fallocate` syscall failed
+    /// (for example due to transient `ENOSPC`), so subsequent allocations can
+    /// retry preallocation and close-time reclamation skips unreserved ranges.
+    fn rollback_prealloc_windows(&mut self, failed: &[PlannedPrealloc]) {
+        if failed.is_empty() || self.prealloc_windows.is_empty() {
+            return;
+        }
+        for f in failed {
+            let mut updated = Vec::with_capacity(self.prealloc_windows.len());
+            for &(chunk, start, end) in &self.prealloc_windows {
+                if chunk != f.chunk || end < f.start_blk || start > f.end_blk {
+                    updated.push((chunk, start, end));
+                    continue;
+                }
+                if start < f.start_blk {
+                    updated.push((chunk, start, f.start_blk - 1));
+                }
+                if end > f.end_blk {
+                    updated.push((chunk, f.end_blk + 1, end));
+                }
+            }
+            self.prealloc_windows = updated;
+            if f.chunk < self.prealloc_end.len() {
+                self.prealloc_end[f.chunk] = self
+                    .prealloc_windows
+                    .iter()
+                    .filter(|&&(c, _, _)| c == f.chunk)
+                    .map(|&(_, _, end)| end)
+                    .max()
+                    .unwrap_or(0);
+            }
+        }
+    }
+
+    /// Punch out unallocated trailing extents inside previously preallocated
+    /// windows. Inspects the resident allocation bitmap so blocks claimed by
+    /// concurrent writes or shared copy-ups are never touched.
+    ///
+    /// Runs even after `CUBESTOR_SYNC_SYNCED` (live sync), because only
+    /// unallocated blocks (`alloc` bit == 0) are punched; only `verify_fenced`
+    /// or non-writable images skip reclamation.
+    pub(crate) fn reclaim_unused_prealloc(&mut self) {
+        self.prealloc_epoch.fetch_add(1, Ordering::AcqRel);
+        if !self.writable
+            || self.verify_fenced.load(Ordering::Acquire)
+            || self.prealloc_windows.is_empty()
+        {
+            self.prealloc_windows.clear();
+            self.prealloc_end.fill(0);
+            return;
+        }
+        let windows = std::mem::take(&mut self.prealloc_windows);
+        self.prealloc_end.fill(0);
+        let fd = self.local_fd.as_raw_fd();
+        let bs = u64::from(self.block_size);
+        for (chunk, start_blk, end_blk) in windows {
+            debug_assert!(
+                chunk < self.chunk_count as usize && start_blk > 0 && start_blk <= end_blk
+            );
+            let end_blk = end_blk.min(self.block_count);
+            let data_begin = self.chunk_data_begin(chunk);
+            let alloc_base = self.chunk_alloc_offset(chunk);
+            let mut run_start: Option<u32> = None;
+            for blk in start_blk..=end_blk {
+                let local_page = alloc_page_for_block(blk, self.block_size);
+                debug_assert!(local_page < self.alloc_pages);
+                let global_page = chunk * self.alloc_pages + local_page;
+                let allocated = if !page_bit_test(&self.alloc_resident, global_page) {
+                    // Defensive: never punch a block whose bitmap page is not resident.
+                    true
+                } else {
+                    let bit = alloc_base * 8 + (blk - 1) as usize;
+                    (self.alloc[bit / 8] & (1u8 << (bit % 8))) != 0
+                };
+                if !allocated {
+                    if run_start.is_none() {
+                        run_start = Some(blk);
+                    }
+                } else if let Some(s) = run_start.take() {
+                    let off = data_begin + u64::from(s - 1) * bs;
+                    let len = u64::from(blk - s) * bs;
+                    punch_hole_best_effort(fd, off, len);
+                }
+            }
+            if let Some(s) = run_start {
+                let off = data_begin + u64::from(s - 1) * bs;
+                let len = u64::from(end_blk - s + 1) * bs;
+                punch_hole_best_effort(fd, off, len);
+            }
+        }
+    }
+
+    /// Reclaim unused blocks in `r` using the shared allocation bitmap when a
+    /// non-remap volume entered `shared_fallback` (clearing `self.alloc_resident`)
+    /// while `fallocate` was in flight.
+    fn reclaim_prealloc_range_from_shared(&mut self, r: PlannedPrealloc) {
+        if !self.writable || self.verify_fenced.load(Ordering::Acquire) {
+            return;
+        }
+        debug_assert!(
+            r.chunk < self.chunk_count as usize && r.start_blk > 0 && r.start_blk <= r.end_blk
+        );
+        let end_blk = r.end_blk.min(self.block_count);
+        let start_page = alloc_page_for_block(r.start_blk, self.block_size);
+        let end_page = alloc_page_for_block(end_blk, self.block_size);
+        for local_page in start_page..=end_page {
+            let _ = self.ensure_shared_alloc_page(r.chunk, local_page);
+        }
+        let Some(track) = self.shared_alloc.as_ref() else {
+            return;
+        };
+        let fd = self.local_fd.as_raw_fd();
+        let bs = u64::from(self.block_size);
+        let data_begin = self.chunk_data_begin(r.chunk);
+        let alloc_base = self.chunk_alloc_offset(r.chunk);
+        let mut run_start: Option<u32> = None;
+        for blk in r.start_blk..=end_blk {
+            let local_page = alloc_page_for_block(blk, self.block_size);
+            debug_assert!(local_page < self.alloc_pages);
+            let global_page = r.chunk * self.alloc_pages + local_page;
+            let allocated = if !page_bit_test(&track.resident, global_page) {
+                true
+            } else {
+                let bit = alloc_base * 8 + (blk - 1) as usize;
+                (track.alloc[bit / 8] & (1u8 << (bit % 8))) != 0
+            };
+            if !allocated {
+                if run_start.is_none() {
+                    run_start = Some(blk);
+                }
+            } else if let Some(s) = run_start.take() {
+                let off = data_begin + u64::from(s - 1) * bs;
+                let len = u64::from(blk - s) * bs;
+                punch_hole_best_effort(fd, off, len);
+            }
+        }
+        if let Some(s) = run_start {
+            let off = data_begin + u64::from(s - 1) * bs;
+            let len = u64::from(end_blk - s + 1) * bs;
+            punch_hole_best_effort(fd, off, len);
+        }
     }
 
     #[inline(always)]
@@ -674,11 +1234,23 @@ impl Image {
     }
 
     #[inline]
-    fn delta_test<P: Into<u64>>(&self, page: P) -> bool {
+    fn delta_byte_offset(&self, chunk: usize, local: u32) -> u64 {
+        chunk_delta_bitmap_begin(
+            self.chunk_meta_at(chunk),
+            self.chunk_blocks,
+            self.block_size,
+        ) + u64::from(local / 8)
+    }
+
+    #[inline]
+    fn delta_test<P: Into<u64>>(&self, page: P) -> Result<bool> {
         let page = page.into();
-        let (chunk, local) = self.split_page(page).expect("delta page in range");
-        let p = self.chunk_alloc_offset(chunk) * 8 + local as usize;
-        (self.delta_bitmap[p / 8] & (1u8 << (p % 8))) != 0
+        let (chunk, local) = self.split_page(page)?;
+        let off = self.delta_byte_offset(chunk, local);
+        let byte = self
+            .read_local_meta_u8(off)
+            .map_err(|e| Error::from_io(&format!("read delta {}", self.name), e))?;
+        Ok((byte & (1u8 << (local % 8))) != 0)
     }
 
     #[inline]
@@ -687,50 +1259,44 @@ impl Image {
     }
 
     #[inline]
-    fn delta_set<P: Into<u64>>(&mut self, page: P) {
+    fn delta_set<P: Into<u64>>(&mut self, page: P) -> Result<()> {
         let page = page.into();
-        if self.delta_test(page) {
-            return;
+        let (chunk, local) = self.split_page(page)?;
+        let off = self.delta_byte_offset(chunk, local);
+        let mask = 1u8 << (local % 8);
+        let cur = self
+            .read_local_meta_u8(off)
+            .map_err(|e| Error::from_io(&format!("read delta {}", self.name), e))?;
+        if (cur & mask) != 0 {
+            return Ok(());
         }
-        let (chunk, local) = self.split_page(page).expect("delta page in range");
-        let p = self.chunk_alloc_offset(chunk) * 8 + local as usize;
-        self.delta_bitmap[p / 8] |= 1u8 << (p % 8);
-        let byte = p / 8;
-        let value = self.delta_bitmap[byte];
-        let delta_begin = chunk_delta_bitmap_begin(
-            self.chunk_meta_at(chunk),
-            self.chunk_blocks,
-            self.block_size,
-        );
-        self.mirror_bytes(delta_begin + (local as u64 / 8), &[value]);
+        self.mirror_bytes(off, &[cur | mask])?;
         let bitmap_page = (local as usize / 8) / (self.block_size as usize);
         debug_assert!(bitmap_page < self.delta_pages);
         let global_page = chunk * self.delta_pages + bitmap_page;
         self.delta_dirty[global_page / 8] |= 1u8 << (global_page % 8);
         self.any_delta_dirty = true;
+        Ok(())
     }
 
     #[inline]
-    fn delta_clear<P: Into<u64>>(&mut self, page: P) {
+    fn delta_clear<P: Into<u64>>(&mut self, page: P) -> Result<()> {
         let page = page.into();
-        if !self.delta_test(page) {
-            return;
+        let (chunk, local) = self.split_page(page)?;
+        let off = self.delta_byte_offset(chunk, local);
+        let mask = 1u8 << (local % 8);
+        let cur = self
+            .read_local_meta_u8(off)
+            .map_err(|e| Error::from_io(&format!("read delta {}", self.name), e))?;
+        if (cur & mask) == 0 {
+            return Ok(());
         }
-        let (chunk, local) = self.split_page(page).expect("delta page in range");
-        let p = self.chunk_alloc_offset(chunk) * 8 + local as usize;
-        self.delta_bitmap[p / 8] &= !(1u8 << (p % 8));
-        let byte = p / 8;
-        let value = self.delta_bitmap[byte];
-        let delta_begin = chunk_delta_bitmap_begin(
-            self.chunk_meta_at(chunk),
-            self.chunk_blocks,
-            self.block_size,
-        );
-        self.mirror_bytes(delta_begin + (local as u64 / 8), &[value]);
+        self.mirror_bytes(off, &[cur & !mask])?;
         let bitmap_page = (local as usize / 8) / (self.block_size as usize);
         let global_page = chunk * self.delta_pages + bitmap_page;
         self.delta_dirty[global_page / 8] |= 1u8 << (global_page % 8);
         self.any_delta_dirty = true;
+        Ok(())
     }
 
     #[inline]
@@ -744,22 +1310,11 @@ impl Image {
         self.any_map_dirty = true;
     }
 
-    #[inline]
-    fn crc_index(&self, page: u64) -> Result<(usize, usize, u32)> {
-        let (chunk, local) = self.split_page(page)?;
-        Ok((
-            chunk * self.chunk_blocks as usize + local as usize,
-            chunk,
-            local,
-        ))
-    }
-
     fn crc_set_value(&mut self, page: u64, value: u32) -> Result<()> {
         if !self.data_verify {
             return Ok(());
         }
-        let (index, chunk, local) = self.crc_index(page)?;
-        self.crc_table[index] = value;
+        let (chunk, local) = self.split_page(page)?;
         let mut raw = [0u8; 4];
         store_crc32c(&mut raw, value);
         let off = chunk_crc_begin(
@@ -767,7 +1322,7 @@ impl Image {
             self.chunk_blocks,
             self.block_size,
         ) + u64::from(local) * 4;
-        self.mirror_bytes(off, &raw);
+        self.mirror_bytes(off, &raw)?;
         let crc_page = (local as usize * 4) / self.block_size as usize;
         let global_page = chunk * self.crc_pages + crc_page;
         self.crc_dirty[global_page / 8] |= 1u8 << (global_page % 8);
@@ -790,11 +1345,16 @@ impl Image {
     }
 
     fn crc_expected(&self, page: u64) -> Result<u32> {
-        let (index, _, _) = self.crc_index(page)?;
-        self.crc_table
-            .get(index)
-            .copied()
-            .ok_or_else(|| Error::eio(format!("{}: CRC index is out of range", self.name)))
+        let (chunk, local) = self.split_page(page)?;
+        let off = chunk_crc_begin(
+            self.chunk_meta_at(chunk),
+            self.chunk_blocks,
+            self.block_size,
+        ) + u64::from(local) * 4;
+        let mut raw = [0u8; 4];
+        self.read_local_meta_bytes(off, &mut raw)
+            .map_err(|e| Error::from_io(&format!("read CRC {}", self.name), e))?;
+        Ok(load_crc32c(&raw))
     }
 
     fn verify_crc_value(
@@ -856,10 +1416,7 @@ impl Image {
         if !self.shared_data_verify || policy == VerifyPolicy::Off {
             return Ok(());
         }
-        let (index, _, _) = self.crc_index(page)?;
-        let expected = self.shared_crc_table.get(index).copied().ok_or_else(|| {
-            Error::eio(format!("{}: shared CRC index is out of range", self.name))
-        })?;
+        let expected = self.shared_crc_get(page)?;
         self.verify_crc_value(page, data, expected, policy, "shared")
     }
 
@@ -867,7 +1424,7 @@ impl Image {
         if !self.shared_data_verify {
             return Ok(());
         }
-        let (index, chunk, local) = self.crc_index(page)?;
+        let (chunk, local) = self.split_page(page)?;
         let mut raw = [0u8; 4];
         store_crc32c(&mut raw, value);
         let off = chunk_crc_begin(
@@ -878,7 +1435,16 @@ impl Image {
         let volume = self.shared.as_deref().expect("shared volume");
         volume_write(volume, off, &raw)
             .map_err(|e| Error::from_io(&format!("write shared CRC {}", self.name), e))?;
-        self.shared_crc_table[index] = value;
+        let entries_per_page = (self.block_size as usize) / 4;
+        let pi = (local as usize) / entries_per_page;
+        let slot = (local as usize) % entries_per_page;
+        let key = SharedMetaKey {
+            vol_id: self.vol_id,
+            kind: META_KIND_SHARED_CRC,
+            chunk: chunk as u32,
+            page: pi as u32,
+        };
+        self.shared_meta_cache.update_word(key, slot, value);
         Ok(())
     }
 
@@ -902,138 +1468,9 @@ impl Image {
         self.alloc_page_full = vec![0u8; alloc_total.div_ceil(8)];
     }
 
-    fn flush_dirty_map_pages(&self) -> std::io::Result<()> {
-        let block = self.block_size as usize;
-        let entries_per_page = block / 4;
-        let nentries = self.nentries as usize;
-        let mut buf = vec![0u8; block];
-        for chunk in 0..self.chunk_count as usize {
-            for page in 0..self.map_pages {
-                let dirty = chunk * self.map_pages + page;
-                if (self.map_dirty[dirty / 8] & (1u8 << (dirty % 8))) == 0 {
-                    continue;
-                }
-                buf.fill(0);
-                let base = page * entries_per_page;
-                let n = entries_per_page.min(nentries.saturating_sub(base));
-                self.local_maps[chunk].encode_page(page, n, &mut buf)?;
-                let off = chunk_map_begin(self.chunk_meta_at(chunk)) + (base as u64) * 4;
-                pwrite_full(self.local_fd.as_raw_fd(), &buf[..n * 4], off)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn flush_dirty_delta_pages(&self) -> std::io::Result<()> {
-        let block = self.block_size as usize;
-        let bbytes = bitmap_bytes(self.nentries) as usize;
-        let mut buf = vec![0u8; block];
-        for chunk in 0..self.chunk_count as usize {
-            let bitmap_base = self.chunk_alloc_offset(chunk);
-            for page in 0..self.delta_pages {
-                let dirty = chunk * self.delta_pages + page;
-                if (self.delta_dirty[dirty / 8] & (1u8 << (dirty % 8))) == 0 {
-                    continue;
-                }
-                let src_off = page * block;
-                if src_off >= bbytes {
-                    continue;
-                }
-                let n = (bbytes - src_off).min(block);
-                buf[..n].copy_from_slice(
-                    &self.delta_bitmap[bitmap_base + src_off..bitmap_base + src_off + n],
-                );
-                let off = chunk_delta_bitmap_begin(
-                    self.chunk_meta_at(chunk),
-                    self.chunk_blocks,
-                    self.block_size,
-                ) + (page as u64) * (self.block_size as u64);
-                pwrite_full(self.local_fd.as_raw_fd(), &buf[..n], off)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn flush_dirty_crc_pages(&self) -> std::io::Result<()> {
-        let block = self.block_size as usize;
-        let entries_per_page = block / 4;
-        for chunk in 0..self.chunk_count as usize {
-            let table_base = chunk * self.chunk_blocks as usize;
-            for page in 0..self.crc_pages {
-                let dirty = chunk * self.crc_pages + page;
-                if (self.crc_dirty[dirty / 8] & (1u8 << (dirty % 8))) == 0 {
-                    continue;
-                }
-                let base = page * entries_per_page;
-                let n = entries_per_page.min(self.nentries as usize - base);
-                let mut raw = vec![0u8; n * 4];
-                for i in 0..n {
-                    store_crc32c(
-                        &mut raw[i * 4..i * 4 + 4],
-                        self.crc_table[table_base + base + i],
-                    );
-                }
-                let off = chunk_crc_begin(
-                    self.chunk_meta_at(chunk),
-                    self.chunk_blocks,
-                    self.block_size,
-                ) + base as u64 * 4;
-                pwrite_full(self.local_fd.as_raw_fd(), &raw, off)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn write_dirty_alloc_pages(&self) -> std::io::Result<()> {
-        for chunk in 0..self.chunk_count as usize {
-            let base_bitmap = self.chunk_alloc_offset(chunk);
-            for page in 0..self.alloc_pages {
-                let dirty = chunk * self.alloc_pages + page;
-                if (self.alloc_dirty[dirty / 8] & (1u8 << (dirty % 8))) == 0 {
-                    continue;
-                }
-                let start = base_bitmap + page * (self.block_size as usize);
-                let end = (start + self.block_size as usize)
-                    .min(base_bitmap + bitmap_bytes(self.nentries) as usize);
-                let off = chunk_alloc_bitmap_begin(
-                    self.chunk_meta_at(chunk),
-                    self.chunk_blocks,
-                    self.block_size,
-                ) + (page as u64) * (self.block_size as u64);
-                pwrite_full(self.local_fd.as_raw_fd(), &self.alloc[start..end], off)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Rewrite dirty metadata into the local file. Writable metadata is already
-    /// in the page cache through the shared mapping; this keeps the pwrite
-    /// path aligned with that mapping. Nothing is `fdatasync`'d here.
+    /// Writable metadata is already mirrored into the `MAP_SHARED` file page
+    /// cache under `RwLock::write`. Nothing needs to be rewritten or `fdatasync`'d.
     fn publish_metadata_cache(&self) -> Result<()> {
-        if !self.writable {
-            return Ok(());
-        }
-        let fail =
-            |step: &str, err: std::io::Error| Error::from_io(&format!("{step} {}", self.name), err);
-        if self.any_alloc_dirty {
-            self.write_dirty_alloc_pages()
-                .map_err(|e| fail("write allocation bitmap", e))?;
-        }
-        if self.any_delta_dirty {
-            self.flush_dirty_delta_pages()
-                .map_err(|e| fail("write delta bitmap", e))?;
-        }
-        if self.any_crc_dirty {
-            self.flush_dirty_crc_pages()
-                .map_err(|e| fail("write CRC table", e))?;
-        }
-        if self.any_map_dirty {
-            self.flush_dirty_map_pages()
-                .map_err(|e| fail("write map", e))?;
-        }
-        // `alloc_loaded_pages` and the local header already live in the shared
-        // mapping. Rewriting that page from the open-time snapshot would clear
-        // a `sync_state` stored by `cubestorcli` while this file is mapped.
         Ok(())
     }
 
@@ -1048,110 +1485,14 @@ impl Image {
             || self.shared_data_dirty
     }
 
-    /// Snapshot dirty metadata and clear it. Data writes included here have already
-    /// finished: a writer publishes its map entry only after `pwrite` returns.
+    /// Snapshot dirty tracking flags and clear them. Data writes and `MAP_SHARED`
+    /// metadata updates included here have already finished under `RwLock::write`.
     fn extract_flush_plan(&mut self) -> Result<Option<FlushPlan>> {
         if !self.writable || !self.dirty() {
             return Ok(None);
         }
         let name = self.name.clone();
         let sync_data = self.data_dirty || self.any_map_dirty || self.flags_dirty;
-        let mut pre_map = Vec::new();
-        let block = self.block_size as usize;
-        if self.any_alloc_dirty {
-            for chunk in 0..self.chunk_count as usize {
-                let base = self.chunk_alloc_offset(chunk);
-                for page in 0..self.alloc_pages {
-                    let dirty = chunk * self.alloc_pages + page;
-                    if (self.alloc_dirty[dirty / 8] & (1u8 << (dirty % 8))) == 0 {
-                        continue;
-                    }
-                    let start = base + page * block;
-                    let end = (start + block).min(base + bitmap_bytes(self.nentries) as usize);
-                    let off = chunk_alloc_bitmap_begin(
-                        self.chunk_meta_at(chunk),
-                        self.chunk_blocks,
-                        self.block_size,
-                    ) + page as u64 * self.block_size as u64;
-                    pre_map.push((off, self.alloc[start..end].to_vec()));
-                }
-            }
-        }
-        if self.any_delta_dirty {
-            let bbytes = bitmap_bytes(self.nentries) as usize;
-            for chunk in 0..self.chunk_count as usize {
-                let bitmap_base = self.chunk_alloc_offset(chunk);
-                for page in 0..self.delta_pages {
-                    let dirty = chunk * self.delta_pages + page;
-                    if (self.delta_dirty[dirty / 8] & (1u8 << (dirty % 8))) == 0 {
-                        continue;
-                    }
-                    let src_off = page * block;
-                    if src_off < bbytes {
-                        let n = (bbytes - src_off).min(block);
-                        let off = chunk_delta_bitmap_begin(
-                            self.chunk_meta_at(chunk),
-                            self.chunk_blocks,
-                            self.block_size,
-                        ) + page as u64 * self.block_size as u64;
-                        pre_map.push((
-                            off,
-                            self.delta_bitmap[bitmap_base + src_off..bitmap_base + src_off + n]
-                                .to_vec(),
-                        ));
-                    }
-                }
-            }
-        }
-        if self.any_crc_dirty {
-            let entries_per_page = block / 4;
-            for chunk in 0..self.chunk_count as usize {
-                let table_base = chunk * self.chunk_blocks as usize;
-                for page in 0..self.crc_pages {
-                    let dirty = chunk * self.crc_pages + page;
-                    if (self.crc_dirty[dirty / 8] & (1u8 << (dirty % 8))) == 0 {
-                        continue;
-                    }
-                    let base = page * entries_per_page;
-                    let n = entries_per_page.min(self.nentries as usize - base);
-                    let mut raw = vec![0u8; n * 4];
-                    for i in 0..n {
-                        store_crc32c(
-                            &mut raw[i * 4..i * 4 + 4],
-                            self.crc_table[table_base + base + i],
-                        );
-                    }
-                    let off = chunk_crc_begin(
-                        self.chunk_meta_at(chunk),
-                        self.chunk_blocks,
-                        self.block_size,
-                    ) + base as u64 * 4;
-                    pre_map.push((off, raw));
-                }
-            }
-        }
-        let alloc_header = None;
-        let mut map_and_header = Vec::new();
-        if self.any_map_dirty {
-            let entries_per_page = block / 4;
-            let nentries = self.nentries as usize;
-            for chunk in 0..self.chunk_count as usize {
-                for page in 0..self.map_pages {
-                    let dirty = chunk * self.map_pages + page;
-                    if (self.map_dirty[dirty / 8] & (1u8 << (dirty % 8))) == 0 {
-                        continue;
-                    }
-                    let base = page * entries_per_page;
-                    let n = entries_per_page.min(nentries.saturating_sub(base));
-                    let mut buf = vec![0u8; n * 4];
-                    self.local_maps[chunk]
-                        .encode_page(page, n, &mut buf)
-                        .map_err(|e| Error::from_io(&format!("read map {}", self.name), e))?;
-                    let off = chunk_map_begin(self.chunk_meta_at(chunk)) + base as u64 * 4;
-                    map_and_header.push((off, buf));
-                }
-            }
-        }
         let plan = FlushPlan {
             name,
             sync_data,
@@ -1166,10 +1507,6 @@ impl Image {
             delta_dirty: std::mem::take(&mut self.delta_dirty),
             crc_dirty: std::mem::take(&mut self.crc_dirty),
             map_dirty: std::mem::take(&mut self.map_dirty),
-            pre_map,
-            alloc_header,
-            local_header_off: self.local_header_begin,
-            map_and_header,
         };
         self.alloc_dirty = vec![0u8; plan.alloc_dirty.len()];
         self.delta_dirty = vec![0u8; plan.delta_dirty.len()];
@@ -1190,6 +1527,7 @@ impl Image {
         if !self.writable {
             return Ok(());
         }
+        let generation = self.data_io.writebehind.snapshot_gen();
         let Some(plan) = self.extract_flush_plan()? else {
             return Ok(());
         };
@@ -1200,14 +1538,18 @@ impl Image {
             plan.restore(self);
             return result;
         }
+        self.data_io.writebehind.clear_if_unchanged(generation);
         if sync_shared {
-            self.fdatasync_shared()?;
+            if let Err(err) = self.fdatasync_shared() {
+                self.shared_data_dirty = true;
+                return Err(err);
+            }
         }
         Ok(())
     }
 
-    fn note_alloc_change(&mut self, chunk: usize, blk: u32) {
-        self.touch_alloc(chunk, blk);
+    fn note_alloc_change(&mut self, chunk: usize, blk: u32) -> Result<()> {
+        self.touch_alloc(chunk, blk)
     }
 
     fn read_alloc_pages(
@@ -1280,7 +1622,7 @@ impl Image {
                 self.block_size,
             ) + (byte_start - base) as u64;
             let bytes = self.alloc[byte_start..byte_end].to_vec();
-            self.mirror_bytes(off, &bytes);
+            self.mirror_bytes(off, &bytes)?;
         }
         Ok(())
     }
@@ -1297,7 +1639,9 @@ impl Image {
         let fd = self.local_fd.as_raw_fd();
         if (page as u32) < self.alloc_loaded {
             self.read_alloc_pages(fd, chunk, local_page, local_page + 1)?;
-            self.merge_shared_alloc_pages(chunk, local_page, local_page + 1)?;
+            if !self.block_remap {
+                self.merge_shared_alloc_pages(chunk, local_page, local_page + 1)?;
+            }
             page_bit_set(&mut self.alloc_resident, page);
             return Ok(());
         }
@@ -1310,14 +1654,16 @@ impl Image {
             let earlier_chunk = earlier / self.alloc_pages;
             let earlier_local = earlier % self.alloc_pages;
             self.read_alloc_pages(fd, earlier_chunk, earlier_local, earlier_local + 1)?;
-            self.merge_shared_alloc_pages(earlier_chunk, earlier_local, earlier_local + 1)?;
+            if !self.block_remap {
+                self.merge_shared_alloc_pages(earlier_chunk, earlier_local, earlier_local + 1)?;
+            }
             page_bit_set(&mut self.alloc_resident, earlier);
         }
-        self.advance_alloc_loaded();
+        self.advance_alloc_loaded()?;
         Ok(())
     }
 
-    fn advance_alloc_loaded(&mut self) {
+    fn advance_alloc_loaded(&mut self) -> Result<()> {
         let total = self.alloc_pages.saturating_mul(self.chunk_count as usize);
         let mut next = self.alloc_loaded as usize;
         while next < total && page_bit_test(&self.alloc_resident, next) {
@@ -1329,13 +1675,14 @@ impl Image {
             self.mirror_u32(
                 self.local_header_begin + CUBESTOR_LOCAL_OFF_ALLOC_LOADED as u64,
                 self.alloc_loaded,
-            );
+            )?;
         }
+        Ok(())
     }
 
-    fn touch_alloc(&mut self, chunk: usize, blk: u32) {
+    fn touch_alloc(&mut self, chunk: usize, blk: u32) -> Result<()> {
         if blk == 0 {
-            return;
+            return Ok(());
         }
         let local_page = ((blk as usize - 1) / 8) / (self.block_size as usize);
         let page = chunk * self.alloc_pages + local_page;
@@ -1345,50 +1692,44 @@ impl Image {
             // A locally changed page is resident, but the durable prefix stays a
             // contiguous run from chunk 0. Do not jump over unloaded pages.
             page_bit_set(&mut self.alloc_resident, page);
-            self.advance_alloc_loaded();
+            self.advance_alloc_loaded()?;
         }
-        self.mirror_alloc_blk(chunk, blk);
+        self.mirror_alloc_blk(chunk, blk)
     }
 
     fn local_map_get<P: Into<u64>>(&self, page: P) -> Result<u32> {
         let page = page.into();
         let (chunk, local) = self.split_page(page)?;
-        self.local_maps[chunk]
-            .get(self.local_fd.as_raw_fd(), local)
+        let off = chunk_map_begin(self.chunk_meta_at(chunk)) + u64::from(local) * 4;
+        self.read_local_meta_u32(off)
             .map_err(|e| Error::from_io(&format!("read map {}", self.name), e))
     }
 
-    fn local_map_set<P: Into<u64>>(&self, page: P, ent: u32) -> Result<()> {
+    fn local_map_set<P: Into<u64>>(&mut self, page: P, ent: u32) -> Result<()> {
         let page = page.into();
         let (chunk, local) = self.split_page(page)?;
-        self.local_maps[chunk]
-            .set(self.local_fd.as_raw_fd(), local, ent)
-            .map_err(|e| Error::from_io(&format!("read map {}", self.name), e))?;
-        let off = chunk_map_begin(self.chunk_meta_at(chunk)) + local as u64 * 4;
-        self.mirror_bytes(off, &ent.to_ne_bytes());
-        Ok(())
+        let off = chunk_map_begin(self.chunk_meta_at(chunk)) + u64::from(local) * 4;
+        self.mirror_bytes(off, &ent.to_ne_bytes())
     }
 
     fn attach_local_meta(&mut self) -> Result<()> {
-        if !self.writable {
-            return Ok(());
-        }
         let len = usize::try_from(self.data_begin)
             .map_err(|_| Error::einval(format!("{}: metadata region is too large", self.name)))?;
-        self.meta = Some(LocalMeta::map(self.local_fd.as_raw_fd(), len)?);
+        self.meta = Some(LocalMeta::map(
+            self.local_fd.as_raw_fd(),
+            len,
+            self.writable,
+        )?);
         let extra = self.chunk_count.saturating_sub(1) as usize;
         self.chunk_metas = (0..extra).map(|_| OnceLock::new()).collect();
         Ok(())
     }
 
-    fn mirror_bytes(&self, off: u64, src: &[u8]) {
-        if src.is_empty() {
-            return;
-        }
+    fn chunk_meta_mapping(&self, off: u64) -> Option<(&LocalMeta, usize)> {
         if let Some(meta) = &self.meta {
             if let Ok(rel) = usize::try_from(off) {
-                if meta.store(rel, src) {
-                    return;
+                if rel < meta.len {
+                    return Some((meta, rel));
                 }
             }
         }
@@ -1402,42 +1743,196 @@ impl Image {
                 {
                     let mapped = self.chunk_metas[chunk - 1].get_or_init(|| {
                         let len = usize::try_from(self.chunk_meta_bytes).ok()?;
-                        LocalMeta::map_at(self.local_fd.as_raw_fd(), self.chunk_meta_at(chunk), len)
-                            .ok()
+                        LocalMeta::map_at(
+                            self.local_fd.as_raw_fd(),
+                            self.chunk_meta_at(chunk),
+                            len,
+                            self.writable,
+                        )
+                        .ok()
                     });
                     if let Some(meta) = mapped {
                         if let Ok(rel) = usize::try_from(in_chunk) {
-                            if meta.store(rel, src) {
-                                return;
-                            }
+                            return Some((meta, rel));
                         }
                     }
                 }
             }
         }
-        if self.writable {
-            let _ = pwrite_full(self.local_fd.as_raw_fd(), src, off);
+        None
+    }
+
+    fn read_local_meta_bytes(&self, off: u64, dst: &mut [u8]) -> io::Result<()> {
+        if dst.is_empty() {
+            return Ok(());
         }
+        if let Some((meta, rel)) = self.chunk_meta_mapping(off) {
+            if meta.load_bytes(rel, dst) {
+                return Ok(());
+            }
+        }
+        pread_full(self.local_fd.as_raw_fd(), dst, off)
     }
 
-    fn mirror_u32(&self, off: u64, value: u32) {
-        self.mirror_bytes(off, &value.to_ne_bytes());
+    #[inline]
+    fn read_local_meta_u32(&self, off: u64) -> io::Result<u32> {
+        if let Some((meta, rel)) = self.chunk_meta_mapping(off) {
+            if let Some(val) = meta.load_u32(rel) {
+                return Ok(val);
+            }
+        }
+        let mut raw = [0u8; 4];
+        pread_full(self.local_fd.as_raw_fd(), &mut raw, off)?;
+        Ok(u32::from_ne_bytes(raw))
     }
 
-    fn mirror_u64(&self, off: u64, value: u64) {
-        self.mirror_bytes(off, &value.to_ne_bytes());
+    #[inline]
+    fn read_local_meta_u8(&self, off: u64) -> io::Result<u8> {
+        if let Some((meta, rel)) = self.chunk_meta_mapping(off) {
+            if let Some(val) = meta.load_u8(rel) {
+                return Ok(val);
+            }
+        }
+        let mut raw = [0u8; 1];
+        pread_full(self.local_fd.as_raw_fd(), &mut raw, off)?;
+        Ok(raw[0])
+    }
+
+    /// Returns `true` when it is safe to store into `MAP_SHARED` metadata, or
+    /// `false` when `fallocate` failed with a space/I/O error (e.g., `ENOSPC` /
+    /// `EDQUOT`), telling `mirror_bytes` to fall back to `pwrite_full` instead
+    /// of risking `SIGBUS` on a sparse `MAP_SHARED` fault.
+    fn maybe_materialize_meta_bands(&mut self, off: u64, len: usize) -> bool {
+        if self.meta_band_bytes == 0
+            || !self.writable
+            || len == 0
+            || off < self.chunk_meta_offset
+            || self.prealloc_disabled.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        let stride = chunk_stride(self.chunk_meta_bytes, self.chunk_blocks, self.block_size);
+        let rel_total = off - self.chunk_meta_offset;
+        let chunk = (rel_total / stride) as usize;
+        if chunk >= self.chunk_count as usize {
+            return true;
+        }
+        let in_chunk = rel_total % stride;
+        if in_chunk >= self.meta_materializable_len {
+            return true;
+        }
+        let end_in_chunk = in_chunk
+            .saturating_add(len as u64)
+            .min(self.meta_materializable_len);
+        let first_band = (in_chunk / self.meta_band_bytes) as usize;
+        let last_band = ((end_in_chunk - 1) / self.meta_band_bytes) as usize;
+        let meta_at = self.chunk_meta_at(chunk);
+        let fd = self.local_fd.as_raw_fd();
+        let mut all_ready = true;
+        for band in first_band..=last_band {
+            let bit_idx = chunk * self.meta_bands_per_chunk + band;
+            let word = bit_idx / 64;
+            if word >= self.meta_band_bits.len() {
+                break;
+            }
+            let mask = 1u64 << (bit_idx % 64);
+            if (self.meta_band_bits[word] & mask) != 0 {
+                continue;
+            }
+            let band_rel_start = (band as u64) * self.meta_band_bytes;
+            let band_rel_end =
+                (band_rel_start + self.meta_band_bytes).min(self.meta_materializable_len);
+            let band_len = band_rel_end - band_rel_start;
+            let band_file_off = meta_at + band_rel_start;
+            let Ok(band_len_usize) = usize::try_from(band_len) else {
+                continue;
+            };
+            let Some((meta, rel)) = self.chunk_meta_mapping(band_file_off) else {
+                continue;
+            };
+            let extents = probe_range_extents(fd, band_file_off, band_len);
+            if extents.is_private_written() {
+                self.meta_band_bits[word] |= mask;
+                continue;
+            }
+            // Reflink-shared extents are not unshared by plain FALLOC_FL_KEEP_SIZE;
+            // break sharing up front with FALLOC_FL_UNSHARE_RANGE so MAP_SHARED
+            // faults cannot hit ENOSPC CoW SIGBUS.
+            if extents.has_shared {
+                if let Err(_err) = fallocate_unshare_keep_size(fd, band_file_off, band_len) {
+                    all_ready = false;
+                    continue;
+                }
+                if !extents.has_hole && !extents.has_unwritten {
+                    self.meta_band_bits[word] |= mask;
+                    continue;
+                }
+            }
+            // Reserve backing blocks via fallocate before faulting MAP_SHARED
+            // pages so ENOSPC/EDQUOT falls back to `pwrite_full` instead of
+            // risking SIGBUS, and XFS allocates one contiguous physical extent
+            // before `touch_range_in_place` converts the entire band to written.
+            if let Err(err) = fallocate_keep_size(fd, band_file_off, band_len) {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+                ) {
+                    self.prealloc_disabled.store(true, Ordering::Relaxed);
+                    break;
+                }
+                all_ready = false;
+                continue;
+            }
+            if meta.touch_range_in_place(rel, band_len_usize) {
+                self.meta_band_bits[word] |= mask;
+            } else {
+                all_ready = false;
+            }
+        }
+        all_ready
+    }
+
+    fn mirror_bytes(&mut self, off: u64, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if self.maybe_materialize_meta_bands(off, src.len()) {
+            if let Some((meta, rel)) = self.chunk_meta_mapping(off) {
+                if meta.store(rel, src) {
+                    return Ok(());
+                }
+            }
+        }
+        if self.writable {
+            pwrite_full(self.local_fd.as_raw_fd(), src, off)
+                .map_err(|e| Error::from_io(&format!("write metadata {}", self.name), e))?;
+        }
+        Ok(())
+    }
+
+    fn mirror_u32(&mut self, off: u64, value: u32) -> Result<()> {
+        self.mirror_bytes(off, &value.to_ne_bytes())
+    }
+
+    fn mirror_u64(&mut self, off: u64, value: u64) -> Result<()> {
+        self.mirror_bytes(off, &value.to_ne_bytes())
     }
 
     /// Diagnostic timestamps live in the mapped local header. Updating one does
     /// not count as another metadata change.
-    fn stamp_local_time_at(&self, field: usize, now: u64) {
+    fn stamp_local_time_at(&mut self, field: usize, now: u64) {
         if now == 0 {
             return;
         }
-        self.mirror_u64(self.local_header_begin + field as u64, now);
+        let _ = self.mirror_u64(self.local_header_begin + field as u64, now);
     }
 
-    fn stamp_device_write(&self) {
+    fn stamp_device_write(&mut self) {
+        if self.reclaimable {
+            self.reclaimable = false;
+            self.flags_dirty = true;
+            let _ = self.mirror_local_flags();
+        }
         let now = unix_time();
         if now == 0 {
             return;
@@ -1447,7 +1942,7 @@ impl Image {
         self.stamped_dev_write_sec.store(now, Ordering::Release);
     }
 
-    fn stamp_copyup(&self) {
+    fn stamp_copyup(&mut self) {
         let now = unix_time();
         if now == 0 {
             return;
@@ -1456,7 +1951,7 @@ impl Image {
         self.stamp_local_time_at(CUBESTOR_LOCAL_OFF_META_WRITE_TIME, now);
     }
 
-    fn stamp_meta(&self) {
+    fn stamp_meta(&mut self) {
         self.stamp_local_time_at(CUBESTOR_LOCAL_OFF_META_WRITE_TIME, unix_time());
     }
 
@@ -1475,9 +1970,9 @@ impl Image {
             return Ok(());
         }
         debug_assert!(blks.len() <= MAX_BATCH_PAGES);
-        let fd = self.local_fd.as_raw_fd();
         let meta_at = self.chunk_meta_at(chunk);
         let blk_bytes = self.block_size as usize;
+        let map_off = chunk_map_begin(meta_at) + u64::from(start_local) * 4;
         let mut raw_map = [0u8; MAX_BATCH_PAGES * 4];
         let mut map_changed = false;
         let mut first_map_dirty = usize::MAX;
@@ -1486,13 +1981,10 @@ impl Image {
         for (i, &blk) in blks.iter().enumerate() {
             let local = start_local + i as u32;
             let ent = blk | map_flags;
-            let prev = self.local_maps[chunk]
-                .get(fd, local)
+            let prev = self
+                .read_local_meta_u32(map_off + (i as u64) * 4)
                 .map_err(|e| Error::from_io(&format!("read map {}", self.name), e))?;
             if prev != ent {
-                self.local_maps[chunk]
-                    .set(fd, local, ent)
-                    .map_err(|e| Error::from_io(&format!("read map {}", self.name), e))?;
                 map_changed = true;
                 let mp = ((local as usize) * 4) / blk_bytes;
                 first_map_dirty = first_map_dirty.min(mp);
@@ -1501,8 +1993,7 @@ impl Image {
             raw_map[i * 4..i * 4 + 4].copy_from_slice(&ent.to_ne_bytes());
         }
         if map_changed {
-            let off = chunk_map_begin(meta_at) + u64::from(start_local) * 4;
-            self.mirror_bytes(off, &raw_map[..blks.len() * 4]);
+            self.mirror_bytes(map_off, &raw_map[..blks.len() * 4])?;
             for mp in first_map_dirty..=last_map_dirty {
                 let global_page = chunk * self.map_pages + mp;
                 self.map_dirty[global_page / 8] |= 1u8 << (global_page % 8);
@@ -1510,16 +2001,24 @@ impl Image {
             self.any_map_dirty = true;
         }
 
-        let base_byte = self.chunk_alloc_offset(chunk);
-        let alloc_base_bits = base_byte * 8;
         let first_local = start_local as usize;
         let last_local = first_local + blks.len() - 1;
+        let first_rel_byte = first_local / 8;
+        let last_rel_byte = last_local / 8;
+        let byte_span = last_rel_byte - first_rel_byte + 1;
+        let delta_begin = chunk_delta_bitmap_begin(meta_at, self.chunk_blocks, self.block_size);
+        let mut delta_buf = [0u8; MAX_BATCH_PAGES / 8 + 2];
+        self.read_local_meta_bytes(
+            delta_begin + first_rel_byte as u64,
+            &mut delta_buf[..byte_span],
+        )
+        .map_err(|e| Error::from_io(&format!("read delta {}", self.name), e))?;
         let mut delta_changed = false;
         for local in first_local..=last_local {
-            let p = alloc_base_bits + local;
-            let mask = 1u8 << (p % 8);
-            if (self.delta_bitmap[p / 8] & mask) == 0 {
-                self.delta_bitmap[p / 8] |= mask;
+            let rel = local / 8 - first_rel_byte;
+            let mask = 1u8 << (local % 8);
+            if (delta_buf[rel] & mask) == 0 {
+                delta_buf[rel] |= mask;
                 delta_changed = true;
                 let bp = (local / 8) / blk_bytes;
                 let global_page = chunk * self.delta_pages + bp;
@@ -1527,13 +2026,7 @@ impl Image {
             }
         }
         if delta_changed {
-            let first_rel_byte = first_local / 8;
-            let last_rel_byte = last_local / 8;
-            let delta_begin = chunk_delta_bitmap_begin(meta_at, self.chunk_blocks, self.block_size);
-            self.mirror_bytes(
-                delta_begin + first_rel_byte as u64,
-                &self.delta_bitmap[base_byte + first_rel_byte..=base_byte + last_rel_byte],
-            );
+            self.mirror_bytes(delta_begin + first_rel_byte as u64, &delta_buf[..byte_span])?;
             self.any_delta_dirty = true;
         }
 
@@ -1561,6 +2054,7 @@ impl Image {
     /// backend image has no shared layer to publish.
     fn device_writes_closed(&self) -> bool {
         self.verify_fenced.load(Ordering::Acquire)
+            || self.readonly
             || (self.has_shared() && self.live_sync_state() != CUBESTOR_SYNC_UNSYNCED)
     }
 
@@ -1568,23 +2062,37 @@ impl Image {
         if self.verify_fenced.load(Ordering::Acquire) {
             return Error::eio(format!("{}: volume is verify-fenced", self.name));
         }
-        if self.live_sync_state() == CUBESTOR_SYNC_SYNCED {
-            Error::erofs(format!(
-                "{}: synced volume does not accept device writes",
-                self.name
-            ))
-        } else {
-            Error::erofs(format!(
-                "{}: sync state {} does not accept device writes",
-                self.name,
-                self.live_sync_state()
-            ))
+        if self.has_shared() {
+            let state = self.live_sync_state();
+            if state == CUBESTOR_SYNC_SYNCED {
+                return Error::erofs(format!(
+                    "{}: synced volume does not accept device writes",
+                    self.name
+                ));
+            }
+            if state != CUBESTOR_SYNC_UNSYNCED {
+                return Error::erofs(format!(
+                    "{}: sync state {} does not accept device writes",
+                    self.name, state
+                ));
+            }
         }
+        if self.readonly {
+            return Error::erofs(format!(
+                "{}: readonly volume does not accept device writes",
+                self.name
+            ));
+        }
+        Error::erofs(format!(
+            "{}: sync state {} does not accept device writes",
+            self.name,
+            self.live_sync_state()
+        ))
     }
 
-    fn mirror_alloc_blk(&self, chunk: usize, blk: u32) {
+    fn mirror_alloc_blk(&mut self, chunk: usize, blk: u32) -> Result<()> {
         if blk == 0 {
-            return;
+            return Ok(());
         }
         let bit = self.chunk_alloc_offset(chunk) * 8 + (blk - 1) as usize;
         let index = bit / 8;
@@ -1594,21 +2102,125 @@ impl Image {
                 self.chunk_blocks,
                 self.block_size,
             ) + (index - self.chunk_alloc_offset(chunk)) as u64;
-            self.mirror_bytes(off, &[self.alloc[index]]);
+            self.mirror_bytes(off, &[self.alloc[index]])?;
         }
+        Ok(())
+    }
+
+    fn shared_meta_region_begin(&self, chunk: usize, kind: u8) -> u64 {
+        let meta_at = self.chunk_meta_at(chunk);
+        match kind {
+            META_KIND_SHARED_MAP => chunk_map_begin(meta_at),
+            META_KIND_SHARED_CRC => chunk_crc_begin(meta_at, self.chunk_blocks, self.block_size),
+            _ => unreachable!("unknown shared metadata kind {kind}"),
+        }
+    }
+
+    fn decode_shared_meta_words(kind: u8, raw: &[u8], dst: &mut [u32]) {
+        match kind {
+            META_KIND_SHARED_MAP => decode_u32s(raw, dst),
+            META_KIND_SHARED_CRC => {
+                for (out, word) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+                    *out = load_crc32c(word);
+                }
+            }
+            _ => unreachable!("unknown shared metadata kind {kind}"),
+        }
+    }
+
+    fn shared_meta_get_u32(&self, chunk: usize, local: u32, kind: u8) -> io::Result<u32> {
+        let Some(volume) = self.shared.as_deref() else {
+            return Ok(CUBESTOR_ABSENT);
+        };
+        if local >= self.chunk_blocks {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let block = self.block_size as usize;
+        let entries_per_page = block / 4;
+        let total_pages = (self.chunk_blocks as usize).div_ceil(entries_per_page);
+        let pi = (local as usize) / entries_per_page;
+        let slot = (local as usize) % entries_per_page;
+        let key = SharedMetaKey {
+            vol_id: self.vol_id,
+            kind,
+            chunk: chunk as u32,
+            page: pi as u32,
+        };
+        if let Some(val) = self.shared_meta_cache.get_word(key, slot) {
+            return Ok(val);
+        }
+
+        let region_begin = self.shared_meta_region_begin(chunk, kind);
+        let max_bytes = self.shared_meta_cache.max_bytes();
+        if max_bytes < block {
+            // Cache disabled (or smaller than one page): read just the target word.
+            let mut raw = [0u8; 4];
+            volume_read(volume, region_begin + u64::from(local) * 4, &mut raw)?;
+            let mut word = [0u32; 1];
+            Self::decode_shared_meta_words(kind, &raw, &mut word);
+            return Ok(word[0]);
+        }
+
+        let _guard = lock_unpoison(&self.shared_meta_fill_lock);
+        if let Some(val) = self.shared_meta_cache.get_word(key, slot) {
+            return Ok(val);
+        }
+        let max_chunk_pages = (SHARED_MAP_CHUNK_BYTES / block)
+            .min(max_bytes / block)
+            .max(1);
+        let first_page = (pi / max_chunk_pages) * max_chunk_pages;
+        let end_page = (first_page + max_chunk_pages).min(total_pages);
+        let start_entry = first_page * entries_per_page;
+        let end_entry = (end_page * entries_per_page).min(self.chunk_blocks as usize);
+        let byte_len = (end_entry - start_entry) * 4;
+        let mut raw = vec![0u8; byte_len];
+        volume_read(volume, region_begin + (start_entry as u64) * 4, &mut raw)?;
+
+        let mut target_val = 0u32;
+        for p in first_page..end_page {
+            let page_start = p * entries_per_page;
+            let n = entries_per_page.min((self.chunk_blocks as usize).saturating_sub(page_start));
+            let rel = (page_start - start_entry) * 4;
+            let page_raw = if n > 0 { &raw[rel..rel + n * 4] } else { &[] };
+            let page_key = SharedMetaKey {
+                vol_id: self.vol_id,
+                kind,
+                chunk: chunk as u32,
+                page: p as u32,
+            };
+            if page_raw.iter().all(|&b| b == 0) {
+                if p == pi {
+                    target_val = 0;
+                }
+                self.shared_meta_cache
+                    .insert_zero_page(page_key, entries_per_page);
+            } else {
+                let mut words = vec![0u32; entries_per_page];
+                Self::decode_shared_meta_words(kind, page_raw, &mut words[..n]);
+                if p == pi {
+                    target_val = words[slot];
+                }
+                self.shared_meta_cache
+                    .insert_page(page_key, words.into_boxed_slice());
+            }
+        }
+        Ok(target_val)
     }
 
     fn shared_map_get<P: Into<u64>>(&self, page: P) -> Result<u32> {
         let page = page.into();
         let (chunk, local) = self.split_page(page)?;
-        let Some(volume) = self.shared.as_deref() else {
+        if self.shared.is_none() {
             return Ok(CUBESTOR_ABSENT);
-        };
-        self.shared_maps[chunk]
-            .get_chunked_with(local, SHARED_MAP_CHUNK_BYTES, |buf, off| {
-                volume_read(volume, off, buf)
-            })
+        }
+        self.shared_meta_get_u32(chunk, local, META_KIND_SHARED_MAP)
             .map_err(|e| Error::from_io(&format!("read shared map {}", self.name), e))
+    }
+
+    fn shared_crc_get(&self, page: u64) -> Result<u32> {
+        let (chunk, local) = self.split_page(page)?;
+        self.shared_meta_get_u32(chunk, local, META_KIND_SHARED_CRC)
+            .map_err(|e| Error::from_io(&format!("read shared CRC {}", self.name), e))
     }
 
     fn release_claim<P: Into<u64>>(&mut self, page: P, blk: u32, fresh: bool) {
@@ -1621,7 +2233,7 @@ impl Image {
                 self.alloc[bit / 8] &= !(1u8 << (bit % 8));
             }
             self.clear_alloc_page_full(chunk, blk);
-            self.touch_alloc(chunk, blk);
+            let _ = self.touch_alloc(chunk, blk);
             if self.alloc_cursor[chunk] > 0 {
                 self.alloc_cursor[chunk] = self.alloc_cursor[chunk].min(blk - 1);
             }
@@ -1636,10 +2248,29 @@ impl Image {
         page_bit_clear(&mut self.alloc_page_full, page);
     }
 
-    /// Claim the next free allocation bit. `shared` persists that byte on the
-    /// shared file before the cursor moves; a persist error puts the bit back.
-    fn take_free_block(&mut self, chunk: usize, shared: bool) -> Result<Option<u32>> {
-        let n = self.block_count;
+    fn alloc_track_mut(&mut self, for_shared: bool) -> (&mut [u8], &mut [u8], &mut [u32]) {
+        if for_shared {
+            let track = self.shared_alloc.get_or_insert_with(|| {
+                SharedAllocTrack::new(self.chunk_blocks, self.chunk_count, self.alloc_pages)
+            });
+            (&mut track.alloc, &mut track.page_full, &mut track.cursor)
+        } else {
+            (
+                &mut self.alloc,
+                &mut self.alloc_page_full,
+                &mut self.alloc_cursor,
+            )
+        }
+    }
+
+    /// Claim the next free allocation bit from either the local bitmap or
+    /// (`for_shared == true`) the shared fallback bitmap.
+    fn take_free_block(&mut self, chunk: usize, for_shared: bool) -> Result<Option<u32>> {
+        let n = if for_shared {
+            self.shared_block_count
+        } else {
+            self.block_count
+        };
         if n == 0 {
             return Ok(None);
         }
@@ -1648,9 +2279,15 @@ impl Image {
             return Ok(None);
         }
         let mut checked = 0u64;
-        let mut at_page_start = self.alloc_cursor[chunk] % n % bits_per_page == 0;
+        let mut at_page_start = {
+            let (_, _, cursor) = self.alloc_track_mut(for_shared);
+            cursor[chunk] % n % bits_per_page == 0
+        };
         while checked < u64::from(n) {
-            let bit = self.alloc_cursor[chunk] % n;
+            let bit = {
+                let (_, _, cursor) = self.alloc_track_mut(for_shared);
+                cursor[chunk] % n
+            };
             let local_page = (u64::from(bit) / u64::from(bits_per_page)) as usize;
             let page = chunk * self.alloc_pages + local_page;
             // `page` indexes the cross-chunk resident/full bitmap. The free-bit
@@ -1660,45 +2297,58 @@ impl Image {
             if page_end <= bit {
                 return Ok(None);
             }
-            if page_bit_test(&self.alloc_page_full, page) {
-                let skip = u64::from(page_end - bit);
-                if skip == 0 {
-                    return Ok(None);
+            {
+                let (_, page_full, cursor) = self.alloc_track_mut(for_shared);
+                if page_bit_test(page_full, page) {
+                    let skip = u64::from(page_end - bit);
+                    if skip == 0 {
+                        return Ok(None);
+                    }
+                    checked = checked.saturating_add(skip);
+                    cursor[chunk] = page_end % n;
+                    at_page_start = true;
+                    continue;
                 }
-                checked = checked.saturating_add(skip);
-                self.alloc_cursor[chunk] = page_end % n;
-                at_page_start = true;
-                continue;
             }
-            if shared {
+            if for_shared {
                 self.ensure_shared_alloc_page(chunk, local_page)?;
             } else {
                 self.ensure_alloc_blk(chunk, bit + 1)?;
             }
             let start = if at_page_start { page_first } else { bit };
             let base = self.chunk_alloc_offset(chunk);
-            let alloc = &self.alloc[base..base + bitmap_bytes(self.nentries) as usize];
-            if let Some(found_bit) = first_free_bit(alloc, start, page_end) {
+            let bitmap_len = bitmap_bytes(self.nentries) as usize;
+            let found = {
+                let (alloc, _, _) = self.alloc_track_mut(for_shared);
+                first_free_bit(&alloc[base..base + bitmap_len], start, page_end)
+            };
+            if let Some(found_bit) = found {
                 let blk = found_bit + 1;
                 let bit = base * 8 + found_bit as usize;
-                self.alloc[bit / 8] |= 1u8 << (bit % 8);
-                if shared {
+                {
+                    let (alloc, _, _) = self.alloc_track_mut(for_shared);
+                    alloc[bit / 8] |= 1u8 << (bit % 8);
+                }
+                if for_shared {
                     if let Err(err) = self.persist_shared_alloc_byte(chunk, blk) {
-                        self.alloc[bit / 8] &= !(1u8 << (bit % 8));
-                        self.clear_alloc_page_full(chunk, blk);
+                        let (alloc, page_full, _) = self.alloc_track_mut(true);
+                        alloc[bit / 8] &= !(1u8 << (bit % 8));
+                        page_bit_clear(page_full, page);
                         return Err(err);
                     }
                 } else {
-                    self.note_alloc_change(chunk, blk);
+                    self.note_alloc_change(chunk, blk)?;
                 }
-                self.alloc_cursor[chunk] = blk % n;
+                let (_, _, cursor) = self.alloc_track_mut(for_shared);
+                cursor[chunk] = blk % n;
                 return Ok(Some(blk));
             }
             checked = checked.saturating_add(u64::from(page_end - start));
+            let (_, page_full, cursor) = self.alloc_track_mut(for_shared);
             if start == page_first {
-                page_bit_set(&mut self.alloc_page_full, page);
+                page_bit_set(page_full, page);
             }
-            self.alloc_cursor[chunk] = page_end % n;
+            cursor[chunk] = page_end % n;
             at_page_start = true;
         }
         Ok(None)
@@ -1724,7 +2374,7 @@ impl Image {
         let page = page.into();
         let (chunk, _) = self.split_page(page)?;
         let ent = self.local_map_get(page)?;
-        if !self.full && self.has_shared() {
+        if !self.block_remap && !self.full && self.has_shared() {
             let sent = self.shared_map_get(page)?;
             if cubestor_is_block(sent) {
                 let blk = cubestor_block(sent);
@@ -1739,7 +2389,7 @@ impl Image {
                     let bit = self.chunk_alloc_offset(chunk) * 8 + (blk - 1) as usize;
                     if (self.alloc[bit / 8] & (1u8 << (bit % 8))) == 0 {
                         self.alloc[bit / 8] |= 1u8 << (bit % 8);
-                        self.note_alloc_change(chunk, blk);
+                        self.note_alloc_change(chunk, blk)?;
                     }
                     return Ok((blk, false));
                 }
@@ -1748,14 +2398,14 @@ impl Image {
         Ok((self.alloc_block(chunk)?, true))
     }
 
-    fn mirror_local_flags(&self) {
+    fn mirror_local_flags(&mut self) -> Result<()> {
         let off = self.local_header_begin as usize + CUBESTOR_LOCAL_OFF_FLAGS;
-        let mut flags = self
+        let prev_flags = self
             .meta
             .as_ref()
             .and_then(|meta| meta.load_u64(off))
             .unwrap_or(0);
-        flags &= !CUBESTOR_LOCAL_FLAG_MASK;
+        let mut flags = prev_flags & !CUBESTOR_LOCAL_FLAG_MASK;
         if self.follow {
             flags |= CUBESTOR_L_F_FOLLOW;
         }
@@ -1765,10 +2415,22 @@ impl Image {
         if self.shared_fallback {
             flags |= CUBESTOR_L_F_FALLBACK;
         }
-        self.mirror_u64(off as u64, flags);
+        if self.reclaimable
+            || (self.live_sync_state() == CUBESTOR_SYNC_SYNCED
+                && (prev_flags & CUBESTOR_L_F_RECLAIMABLE) != 0)
+        {
+            flags |= CUBESTOR_L_F_RECLAIMABLE;
+        }
+        if self.readonly
+            || (self.live_sync_state() == CUBESTOR_SYNC_SYNCED
+                && (prev_flags & CUBESTOR_L_F_READONLY) != 0)
+        {
+            flags |= CUBESTOR_L_F_READONLY;
+        }
+        self.mirror_u64(off as u64, flags)
     }
 
-    fn mirror_global_flags(&self) {
+    fn mirror_global_flags(&mut self) -> Result<()> {
         let mut flags = self
             .meta
             .as_ref()
@@ -1779,7 +2441,7 @@ impl Image {
         } else {
             flags &= !CUBESTOR_G_F_FULL;
         }
-        self.mirror_u64(CUBESTOR_OFF_FLAGS as u64, flags);
+        self.mirror_u64(CUBESTOR_OFF_FLAGS as u64, flags)
     }
 
     fn fdatasync_shared(&self) -> Result<()> {
@@ -1851,17 +2513,28 @@ impl Image {
         Ok(())
     }
 
+    fn ensure_shared_alloc_track(&mut self) {
+        if self.shared_alloc.is_none() {
+            self.shared_alloc = Some(SharedAllocTrack::new(
+                self.chunk_blocks,
+                self.chunk_count,
+                self.alloc_pages,
+            ));
+        }
+    }
+
     fn enter_shared_fallback(&mut self) -> Result<()> {
+        self.data_io.writebehind.expedite();
+        self.reclaim_unused_prealloc();
         self.full = false;
-        self.mirror_global_flags();
+        self.mirror_global_flags()?;
+        self.reclaimable = false;
         self.shared_fallback = true;
-        self.mirror_local_flags();
-        let publish = self.alloc_loaded > 0;
-        if publish {
+        self.flags_dirty = true;
+        self.mirror_local_flags()?;
+        if !self.block_remap && self.alloc_loaded > 0 {
             self.publish_alloc_prefix()?;
             self.fdatasync_shared()?;
-        }
-        if publish {
             self.alloc.fill(0);
             self.alloc_resident.fill(0);
             self.alloc_dirty.fill(0);
@@ -1872,8 +2545,13 @@ impl Image {
             self.mirror_u32(
                 self.local_header_begin + CUBESTOR_LOCAL_OFF_ALLOC_LOADED as u64,
                 0,
-            );
+            )?;
         }
+        self.shared_alloc = Some(SharedAllocTrack::new(
+            self.chunk_blocks,
+            self.chunk_count,
+            self.alloc_pages,
+        ));
         Ok(())
     }
 
@@ -1882,13 +2560,17 @@ impl Image {
             return Ok(());
         }
         self.shared_fallback = false;
-        self.mirror_local_flags();
-        self.alloc.fill(0);
-        self.alloc_resident.fill(0);
-        self.alloc_dirty.fill(0);
-        self.alloc_page_full.fill(0);
-        self.any_alloc_dirty = false;
-        self.alloc_cursor.fill(0);
+        self.flags_dirty = true;
+        self.mirror_local_flags()?;
+        self.shared_alloc = None;
+        if !self.block_remap {
+            self.alloc.fill(0);
+            self.alloc_resident.fill(0);
+            self.alloc_dirty.fill(0);
+            self.alloc_page_full.fill(0);
+            self.any_alloc_dirty = false;
+            self.alloc_cursor.fill(0);
+        }
         Ok(())
     }
 
@@ -1903,7 +2585,7 @@ impl Image {
             return Ok(());
         }
         let want = shared_fallback_active(self.shared_fallback, available, low, high);
-        if want && (!self.shared_fallback || self.alloc_loaded > 0) {
+        if want && (!self.shared_fallback || (!self.block_remap && self.alloc_loaded > 0)) {
             self.enter_shared_fallback()?;
         } else if !want && self.shared_fallback {
             self.exit_shared_fallback()?;
@@ -1917,20 +2599,30 @@ impl Image {
         }
         self.full = false;
         if self.writable {
-            self.mirror_global_flags();
+            self.mirror_global_flags()?;
         }
         if !self.writable || self.device_writes_closed() {
             return Ok(());
         }
-        if self.alloc_loaded > 0 {
+        if !self.block_remap && self.alloc_loaded > 0 {
             self.enter_shared_fallback()?;
         }
-        self.reconcile_shared_fallback(low, high, available)
+        self.reconcile_shared_fallback(low, high, available)?;
+        if self.shared_fallback {
+            self.ensure_shared_alloc_track();
+        }
+        Ok(())
     }
 
     fn ensure_shared_alloc_page(&mut self, chunk: usize, local_page: usize) -> Result<()> {
+        self.ensure_shared_alloc_track();
         let page = chunk * self.alloc_pages + local_page;
-        if local_page >= self.alloc_pages || page_bit_test(&self.alloc_resident, page) {
+        if local_page >= self.alloc_pages
+            || page_bit_test(
+                &self.shared_alloc.as_ref().expect("shared alloc").resident,
+                page,
+            )
+        {
             return Ok(());
         }
         if self.shared.is_none() {
@@ -1958,8 +2650,9 @@ impl Image {
                 Error::from_io(&format!("read shared allocation bitmap {}", self.name), e)
             })?;
         }
-        self.alloc[start..end].copy_from_slice(&bytes);
-        page_bit_set(&mut self.alloc_resident, page);
+        let track = self.shared_alloc.as_mut().expect("shared alloc");
+        track.alloc[start..end].copy_from_slice(&bytes);
+        page_bit_set(&mut track.resident, page);
         Ok(())
     }
 
@@ -1970,14 +2663,20 @@ impl Image {
                 self.name
             )));
         }
+        let track = self.shared_alloc.as_ref().ok_or_else(|| {
+            Error::eio(format!(
+                "{}: shared allocation bitmap is not initialized",
+                self.name
+            ))
+        })?;
         let index = self.chunk_alloc_offset(chunk) + (blk as usize - 1) / 8;
-        if index >= self.alloc.len() {
+        if index >= track.alloc.len() {
             return Err(Error::eio(format!(
                 "{}: allocation bit {blk} is out of range",
                 self.name
             )));
         }
-        let byte = self.alloc[index];
+        let byte = track.alloc[index];
         let off = chunk_alloc_bitmap_begin(
             self.chunk_meta_at(chunk),
             self.chunk_blocks,
@@ -1995,13 +2694,17 @@ impl Image {
     }
 
     fn release_shared_claim(&mut self, chunk: usize, blk: u32) -> Result<()> {
-        let bit = self.chunk_alloc_offset(chunk) * 8 + (blk - 1) as usize;
-        self.alloc[bit / 8] &= !(1u8 << (bit % 8));
-        self.clear_alloc_page_full(chunk, blk);
-        self.persist_shared_alloc_byte(chunk, blk)?;
-        if self.alloc_cursor[chunk] > 0 {
-            self.alloc_cursor[chunk] = self.alloc_cursor[chunk].min(blk - 1);
+        let base = self.chunk_alloc_offset(chunk);
+        let bit = base * 8 + (blk - 1) as usize;
+        let page = chunk * self.alloc_pages + alloc_page_for_block(blk, self.block_size);
+        if let Some(track) = self.shared_alloc.as_mut() {
+            track.alloc[bit / 8] &= !(1u8 << (bit % 8));
+            page_bit_clear(&mut track.page_full, page);
+            if track.cursor[chunk] > 0 {
+                track.cursor[chunk] = track.cursor[chunk].min(blk - 1);
+            }
         }
+        self.persist_shared_alloc_byte(chunk, blk)?;
         Ok(())
     }
 
@@ -2015,6 +2718,23 @@ impl Image {
         Ok(blk)
     }
 
+    fn release_local_block_on_fallback(&mut self, chunk: usize, lblk: u32) -> Result<()> {
+        if lblk == 0 || lblk > self.block_count {
+            return Ok(());
+        }
+        self.ensure_alloc_blk(chunk, lblk)?;
+        let bit = self.chunk_alloc_offset(chunk) * 8 + (lblk - 1) as usize;
+        if bit / 8 < self.alloc.len() {
+            self.alloc[bit / 8] &= !(1u8 << (bit % 8));
+        }
+        self.clear_alloc_page_full(chunk, lblk);
+        self.touch_alloc(chunk, lblk)?;
+        if self.alloc_cursor[chunk] > 0 {
+            self.alloc_cursor[chunk] = self.alloc_cursor[chunk].min(lblk - 1);
+        }
+        Ok(())
+    }
+
     fn fallback_target(
         &mut self,
         chunk: usize,
@@ -2024,7 +2744,7 @@ impl Image {
         if cubestor_is_block(shared_ent) {
             return Ok((self.checked_block(cubestor_block(shared_ent))?, false));
         }
-        if cubestor_is_block(local_ent) {
+        if !self.block_remap && cubestor_is_block(local_ent) {
             return Ok((self.checked_block(cubestor_block(local_ent))?, false));
         }
         Ok((self.claim_shared_block(chunk)?, true))
@@ -2095,24 +2815,40 @@ impl Image {
                 return Err(err);
             }
         }
-        if local_ent != CUBESTOR_ABSENT {
-            self.local_map_set(page, CUBESTOR_ABSENT)?;
-            self.mark_map(page);
-        }
-        self.delta_clear(page);
         if shared_ent != blk {
             let (chunk, local) = self.split_page(page)?;
             let off = chunk_map_begin(self.chunk_meta_at(chunk)) + local as u64 * 4;
             let bytes = blk.to_ne_bytes();
             {
                 let volume = self.shared.as_deref().expect("shared volume");
-                volume_write(volume, off, &bytes)
-                    .map_err(|e| Error::from_io(&format!("write shared map {}", self.name), e))?;
+                if let Err(e) = volume_write(volume, off, &bytes) {
+                    if fresh {
+                        let _ = self.release_shared_claim(chunk, blk);
+                    }
+                    return Err(Error::from_io(
+                        &format!("write shared map {}", self.name),
+                        e,
+                    ));
+                }
             }
-            self.shared_maps[chunk]
-                .assign(local, blk)
-                .map_err(|e| Error::from_io(&format!("read shared map {}", self.name), e))?;
+            let entries_per_page = (self.block_size as usize) / 4;
+            let key = SharedMetaKey {
+                vol_id: self.vol_id,
+                kind: META_KIND_SHARED_MAP,
+                chunk: chunk as u32,
+                page: ((local as usize) / entries_per_page) as u32,
+            };
+            self.shared_meta_cache
+                .update_word(key, (local as usize) % entries_per_page, blk);
         }
+        if local_ent != CUBESTOR_ABSENT {
+            self.local_map_set(page, CUBESTOR_ABSENT)?;
+            self.mark_map(page);
+            if self.block_remap && cubestor_is_block(local_ent) {
+                self.release_local_block_on_fallback(chunk, cubestor_block(local_ent))?;
+            }
+        }
+        self.delta_clear(page)?;
         self.shared_data_dirty = true;
         self.stamp_device_write();
         Ok(())
@@ -2140,15 +2876,21 @@ impl Image {
 
     fn zero_fallback_page<P: Into<u64>>(&mut self, page: P, punch: bool) -> Result<()> {
         let page = page.into();
+        let (chunk, _) = self.split_page(page)?;
         let local_ent = self.local_map_get(page)?;
         if local_ent == CUBESTOR_ZERO {
             return Ok(());
         }
         let shared_ent = self.shared_map_get(page)?;
-        if local_ent == CUBESTOR_ABSENT && !cubestor_is_block(shared_ent) {
+        if !cubestor_is_block(shared_ent)
+            && (local_ent == CUBESTOR_ABSENT || (self.block_remap && punch))
+        {
             self.local_map_set(page, CUBESTOR_ZERO)?;
             self.mark_map(page);
-            self.delta_clear(page);
+            if self.block_remap && cubestor_is_block(local_ent) {
+                self.release_local_block_on_fallback(chunk, cubestor_block(local_ent))?;
+            }
+            self.delta_clear(page)?;
             self.crc_set_zero_page(page)?;
             self.stamp_device_write();
             return Ok(());
@@ -2163,32 +2905,21 @@ impl Image {
 
     /// Release the byte range of an allocated block. The map index and
     /// allocation bit stay, so `sync` can still publish that same block.
-    fn discard_block(&self, fd: RawFd, data_begin: u64, blk: u32) -> Result<()> {
-        let off = data_begin + (u64::from(blk) - 1) * u64::from(self.block_size);
-        punch_hole_or_zero(fd, off, u64::from(self.block_size))
-            .map_err(|e| Error::from_io(&format!("discard {}", self.name), e))
-    }
-
     fn zero_owned_block<P: Into<u64>>(&mut self, page: P, blk: u32, punch: bool) -> Result<()> {
         let page = page.into();
         self.charge_local_write(u64::from(self.block_size))?;
+        let data_begin = self.data_begin_for_page(page)?;
         if punch {
-            self.discard_block(
-                self.local_fd.as_raw_fd(),
-                self.data_begin_for_page(page)?,
-                blk,
-            )
-        } else {
-            let zeros = vec![0u8; self.block_size as usize];
-            pwrite_block(
-                self.local_fd.as_raw_fd(),
-                self.data_begin_for_page(page)?,
-                blk,
-                self.block_size,
-                &zeros,
-            )
-            .map_err(|e| Error::from_io(&format!("pwrite zeroes {}", self.name), e))
+            let off = data_begin + (u64::from(blk) - 1) * u64::from(self.block_size);
+            if try_punch_hole(self.local_fd.as_raw_fd(), off, u64::from(self.block_size))
+                .map_err(|e| Error::from_io(&format!("discard {}", self.name), e))?
+            {
+                return Ok(());
+            }
         }
+        self.data_io
+            .zero(self.data_write_fd(), data_begin, blk, 1, &mut Vec::new())
+            .map_err(|e| Error::from_io(&format!("pwrite zeroes {}", self.name), e))
     }
 
     fn read_shared_page<P: Into<u64>>(
@@ -2259,7 +2990,7 @@ impl Image {
         }
         let chunk = (page / u64::from(base.chunk_blocks)) as usize;
         let local = (page % u64::from(base.chunk_blocks)) as u32;
-        let ent = match base.maps[chunk].get(base.fd.as_raw_fd(), local) {
+        let ent = match base.map_get(chunk, local) {
             Ok(ent) => ent,
             Err(_) => return Ok(false),
         };
@@ -2275,9 +3006,7 @@ impl Image {
                     chunk as u32,
                 );
                 let expected_crc = if !self.data_verify && base.data_verify {
-                    base.crc_table
-                        .get(chunk * base.chunk_blocks as usize + local as usize)
-                        .copied()
+                    base.crc_get(chunk, local).ok()
                 } else {
                     None
                 };
@@ -2338,7 +3067,7 @@ impl Image {
             }
             let chunk = (page / u64::from(base.chunk_blocks)) as usize;
             let local = (page % u64::from(base.chunk_blocks)) as u32;
-            let ent = match base.maps[chunk].get(base.fd.as_raw_fd(), local) {
+            let ent = match base.map_get(chunk, local) {
                 Ok(ent) => ent,
                 Err(_) => return Ok(false),
             };
@@ -2374,8 +3103,10 @@ impl Image {
                 for i in 0..count {
                     let page = start_page + u64::from(i);
                     let c = (page / u64::from(base.chunk_blocks)) as usize;
-                    let local = (page % u64::from(base.chunk_blocks)) as usize;
-                    let expected = base.crc_table[c * base.chunk_blocks as usize + local];
+                    let local = (page % u64::from(base.chunk_blocks)) as u32;
+                    let Ok(expected) = base.crc_get(c, local) else {
+                        return Ok(false);
+                    };
                     let start = i as usize * block_size as usize;
                     self.verify_crc_value(
                         page,
@@ -2408,7 +3139,7 @@ impl Image {
             }
             if follow_enabled
                 && self.follow
-                && !self.delta_test(page)
+                && !self.delta_test(page)?
                 && self.base_alive.load(Ordering::Acquire)
             {
                 return Ok(PageReadSource::BaseOrLocal(blk));
@@ -2586,7 +3317,7 @@ impl Image {
             }
             if follow_enabled
                 && self.follow
-                && !self.delta_test(page)
+                && !self.delta_test(page)?
                 && self.try_read_base(page, blk, buf, policy)?
             {
                 self.verify_logical_page_from(page, buf, policy, "parent")?;
@@ -2659,7 +3390,7 @@ impl Image {
             self.verify_shared_page(page, &buf[..self.block_size as usize], policy)?;
             self.local_map_set(page, CUBESTOR_ZERO)?;
             self.mark_map(page);
-            self.delta_set(page);
+            self.delta_set(page)?;
             self.crc_set_zero_page(page)?;
             self.stamp_meta();
             return Ok(());
@@ -2670,19 +3401,14 @@ impl Image {
             self.release_claim(page, blk, fresh);
             return Err(err);
         }
-        if let Err(e) = pwrite_block(
-            self.local_fd.as_raw_fd(),
-            self.data_begin_for_page(page)?,
-            blk,
-            self.block_size,
-            buf,
-        ) {
+        let data_begin = self.data_begin_for_page(page)?;
+        if let Err(e) = self.write_local_block(data_begin, blk, buf) {
             self.release_claim(page, blk, fresh);
             return Err(Error::from_io(&format!("pwrite {}", self.name), e));
         }
         self.local_map_set(page, blk | CUBESTOR_FROM_SHARED)?;
         self.mark_map(page);
-        self.delta_set(page);
+        self.delta_set(page)?;
         self.crc_set_page(page, buf)?;
         self.data_dirty = true;
         self.stamp_copyup();
@@ -2711,19 +3437,14 @@ impl Image {
                 )));
             }
             self.charge_local_write(buf.len() as u64)?;
-            pwrite_block(
-                self.local_fd.as_raw_fd(),
-                self.data_begin_for_page(page)?,
-                blk,
-                self.block_size,
-                buf,
-            )
-            .map_err(|e| Error::from_io(&format!("pwrite {}", self.name), e))?;
+            let data_begin = self.data_begin_for_page(page)?;
+            self.write_local_block(data_begin, blk, buf)
+                .map_err(|e| Error::from_io(&format!("pwrite {}", self.name), e))?;
             if (ent & CUBESTOR_FROM_SHARED) != 0 {
                 self.local_map_set(page, blk)?;
                 self.mark_map(page);
             }
-            self.delta_set(page);
+            self.delta_set(page)?;
             self.crc_set_page(page, buf)?;
             self.data_dirty = true;
             self.stamp_device_write();
@@ -2735,19 +3456,14 @@ impl Image {
             self.release_claim(page, blk, fresh);
             return Err(err);
         }
-        if let Err(e) = pwrite_block(
-            self.local_fd.as_raw_fd(),
-            self.data_begin_for_page(page)?,
-            blk,
-            self.block_size,
-            buf,
-        ) {
+        let data_begin = self.data_begin_for_page(page)?;
+        if let Err(e) = self.write_local_block(data_begin, blk, buf) {
             self.release_claim(page, blk, fresh);
             return Err(Error::from_io(&format!("pwrite {}", self.name), e));
         }
         self.local_map_set(page, blk)?;
         self.mark_map(page);
-        self.delta_set(page);
+        self.delta_set(page)?;
         self.crc_set_page(page, buf)?;
         self.data_dirty = true;
         self.stamp_device_write();
@@ -2783,7 +3499,7 @@ impl Image {
                     self.local_map_set(page, blk)?;
                     self.mark_map(page);
                 }
-                self.delta_set(page);
+                self.delta_set(page)?;
                 self.crc_set_zero_page(page)?;
                 self.data_dirty = true;
                 self.stamp_device_write();
@@ -2791,7 +3507,7 @@ impl Image {
             }
         }
         if ent == CUBESTOR_ABSENT {
-            if !self.full && self.has_shared() {
+            if !self.block_remap && !self.full && self.has_shared() {
                 let sent = self.shared_map_get(page)?;
                 if cubestor_is_block(sent) {
                     let blk = cubestor_block(sent);
@@ -2808,11 +3524,11 @@ impl Image {
                     let bit = self.chunk_alloc_offset(chunk) * 8 + (blk - 1) as usize;
                     if (self.alloc[bit / 8] & (1u8 << (bit % 8))) == 0 {
                         self.alloc[bit / 8] |= 1u8 << (bit % 8);
-                        self.note_alloc_change(chunk, blk);
+                        self.note_alloc_change(chunk, blk)?;
                     }
                     self.local_map_set(page, blk)?;
                     self.mark_map(page);
-                    self.delta_set(page);
+                    self.delta_set(page)?;
                     self.crc_set_zero_page(page)?;
                     self.data_dirty = true;
                     self.stamp_device_write();
@@ -2821,7 +3537,7 @@ impl Image {
             }
             self.local_map_set(page, CUBESTOR_ZERO)?;
             self.mark_map(page);
-            self.delta_set(page);
+            self.delta_set(page)?;
             self.crc_set_zero_page(page)?;
             self.stamp_device_write();
             return Ok(());
@@ -2929,13 +3645,14 @@ impl Image {
             return;
         }
 
-        let base_crc_table = match load_chunk_crc(fd.as_raw_fd(), &base_info, base_name) {
-            Ok(table) => table,
-            Err(_) => return,
-        };
+        let meta = usize::try_from(base_info.data_begin)
+            .ok()
+            .and_then(|len| LocalMeta::map(fd.as_raw_fd(), len, false).ok());
+        let extra = base_info.chunk_count.saturating_sub(1) as usize;
         *write_unpoison(&self.base) = Some(Arc::new(BaseImage {
             fd,
             data_begin: base_info.data_begin,
+            block_size: base_info.block_size,
             block_count: base_info.block_count,
             virtual_entries: base_info.virtual_size / u64::from(base_info.block_size),
             chunk_blocks: base_info.chunk_blocks,
@@ -2943,11 +3660,45 @@ impl Image {
             chunk_meta_offset: base_info.chunk_meta_offset,
             chunk_meta_bytes: base_info.chunk_meta_bytes,
             data_verify: base_info.data_verify(),
-            crc_table: base_crc_table,
-            maps: map_caches(&base_info),
+            meta,
+            chunk_metas: (0..extra).map(|_| OnceLock::new()).collect(),
         }));
         self.base_alive.store(true, Ordering::Release);
     }
+}
+
+/// Compute lazy metadata materialization band layout for a volume's non-CRC
+/// per-chunk metadata (`local_map` + `alloc_bitmap` + `delta_bitmap`).
+///
+/// Requires `window_bytes >= 2 * block_size` and a rounded band `>= 8 KiB`
+/// (matching `plan_prealloc`'s minimum multi-block window), because a single
+/// 4 KiB page cannot coalesce multiple metadata pages.
+fn meta_band_layout(
+    chunk_blocks: u32,
+    block_size: u32,
+    chunk_meta_bytes: u64,
+    chunk_count: u32,
+    writable: bool,
+    window_bytes: u64,
+) -> (u64, u64, usize, Vec<u64>) {
+    let min_window = u64::from(block_size).saturating_mul(2);
+    let band_bytes = if writable && window_bytes >= min_window {
+        window_bytes.min(META_MATERIALIZE_BAND_BYTES) & !(4096 - 1)
+    } else {
+        0
+    };
+    if band_bytes == 0 || chunk_blocks == 0 || chunk_count == 0 {
+        return (0, 0, 0, Vec::new());
+    }
+    let mat_len = chunk_crc_begin(0, chunk_blocks, block_size).min(chunk_meta_bytes);
+    if mat_len == 0 {
+        return (0, 0, 0, Vec::new());
+    }
+    let bands_per_chunk = mat_len.div_ceil(band_bytes) as usize;
+    let total_bands = (chunk_count as usize).saturating_mul(bands_per_chunk);
+    let words = total_bands.div_ceil(64);
+    let bits = vec![0u64; words];
+    (band_bytes, mat_len, bands_per_chunk, bits)
 }
 
 fn ensure_data_len(name: &str, fd: RawFd, info: &CubestorInfo, writable: bool) -> Result<bool> {
@@ -2972,82 +3723,88 @@ fn ensure_data_len(name: &str, fd: RawFd, info: &CubestorInfo, writable: bool) -
 struct FlushGate {
     running: bool,
     epoch: u64,
+    #[cfg(test)]
+    on_wait: Option<std::sync::mpsc::Sender<()>>,
 }
 
 pub struct ImageEntry {
     pub name: String,
     pub writable: AtomicBool,
     pub inner: RwLock<Image>,
+    data_io: Arc<LocalDataIo>,
     storage: Arc<StorageRateLimit>,
     ratelimit: RwLimit,
-    page_locks: Vec<Mutex<()>>,
+    page_locks: Vec<RwLock<()>>,
     flush_gate: Mutex<FlushGate>,
     flush_cv: Condvar,
+    /// Set if the underlying filesystem rejects `fallocate(FALLOC_FL_KEEP_SIZE)`.
+    prealloc_disabled: Arc<AtomicBool>,
+    /// Incremented whenever `reclaim_unused_prealloc` runs on `inner`.
+    prealloc_epoch: Arc<AtomicU64>,
 }
 
 fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Arc<ImageEntry> {
+    let data_io = Arc::clone(&img.data_io);
     let storage = Arc::clone(&img.storage);
+    let prealloc_disabled = Arc::clone(&img.prealloc_disabled);
+    let prealloc_epoch = Arc::clone(&img.prealloc_epoch);
     Arc::new(ImageEntry {
         name,
         writable: AtomicBool::new(writable),
         inner: RwLock::new(img),
+        data_io,
         storage,
         ratelimit,
-        page_locks: (0..PAGE_LOCKS).map(|_| Mutex::new(())).collect(),
+        page_locks: (0..PAGE_LOCKS).map(|_| RwLock::new(())).collect(),
         flush_gate: Mutex::new(FlushGate {
             running: false,
             epoch: 0,
+            #[cfg(test)]
+            on_wait: None,
         }),
         flush_cv: Condvar::new(),
+        prealloc_disabled,
+        prealloc_epoch,
     })
 }
 
 #[allow(dead_code)]
-enum PageGuards<'a> {
+enum PageGuards<G> {
     None,
-    One(MutexGuard<'a, ()>),
-    Many(Vec<MutexGuard<'a, ()>>),
+    One(G),
+    Many(Vec<G>),
 }
 
-fn lock_page(locks: &[Mutex<()>], page: usize) -> MutexGuard<'_, ()> {
-    locks[page % locks.len()]
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
+fn lock_page(locks: &[RwLock<()>], page: usize) -> RwLockWriteGuard<'_, ()> {
+    write_unpoison(&locks[page % locks.len()])
 }
 
-/// Acquire page-stripe locks covering `[start_page, start_page + count)` in
-/// strictly ascending stripe index order without duplicates, avoiding AB-BA
+/// Acquire page-stripe locks covering `[start_page, start_page + count)`
+/// in strictly ascending stripe index order without duplicates, avoiding AB-BA
 /// deadlocks and self-deadlock on wrap-around.
-fn lock_page_range(locks: &[Mutex<()>], start_page: u64, count: usize) -> PageGuards<'_> {
+fn lock_page_range<'a, G>(
+    locks: &'a [RwLock<()>],
+    start_page: u64,
+    count: usize,
+    mut acquire: impl FnMut(&'a RwLock<()>) -> G,
+) -> PageGuards<G> {
     let n = locks.len();
     if count == 0 || n == 0 {
         return PageGuards::None;
     }
+    let first = (start_page % n as u64) as usize;
     if count == 1 {
-        return PageGuards::One(lock_page(locks, (start_page % (n as u64)) as usize));
+        return PageGuards::One(acquire(&locks[first]));
     }
     if count >= n {
-        let mut guards = Vec::with_capacity(n);
-        for slot in locks {
-            guards.push(slot.lock().unwrap_or_else(|err| err.into_inner()));
-        }
-        return PageGuards::Many(guards);
+        return PageGuards::Many(locks.iter().map(acquire).collect());
     }
-    let first = (start_page % (n as u64)) as usize;
+    let end = first + count;
     let mut guards = Vec::with_capacity(count);
-    if first + count <= n {
-        for slot in &locks[first..first + count] {
-            guards.push(slot.lock().unwrap_or_else(|err| err.into_inner()));
-        }
-    } else {
-        let wrap = first + count - n;
-        for slot in &locks[..wrap] {
-            guards.push(slot.lock().unwrap_or_else(|err| err.into_inner()));
-        }
-        for slot in &locks[first..] {
-            guards.push(slot.lock().unwrap_or_else(|err| err.into_inner()));
-        }
+    if end > n {
+        guards.extend(locks[..end - n].iter().map(&mut acquire));
     }
+    guards.extend(locks[first..end.min(n)].iter().map(acquire));
     PageGuards::Many(guards)
 }
 
@@ -3090,6 +3847,13 @@ pub struct CubestorState {
     /// unlimited.
     pub cache_shared_max_io_bytes: u64,
     pub verify_policy: AtomicU8,
+    /// Host page-cache policy for local image data-region writes.
+    pub local_cache_policy: AtomicU8,
+    // Only configuration and writable writebehind opens take this lock.
+    writebehind_pool: Mutex<writebehind::Pool>,
+    /// Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window in bytes for sequential
+    /// local block allocation (`0` disables preallocation).
+    pub local_prealloc_window_bytes: AtomicU64,
     /// Bytes available on `local_dir`, sampled by the daemon main thread.
     /// `u64::MAX` means the sample is not available yet.
     local_available: AtomicU64,
@@ -3097,6 +3861,7 @@ pub struct CubestorState {
     storage: Arc<StorageRateLimit>,
     cache: Mutex<ImageCache>,
     open_cond: Condvar,
+    shared_meta_cache: Arc<SharedMetaCache>,
     /// Dropped after the image cache so plugin volumes close before `dlclose`.
     shared_store: Option<Arc<dyn SharedStore>>,
 }
@@ -3118,162 +3883,6 @@ fn page_bit_clear(bits: &mut [u8], page: usize) {
     if byte < bits.len() {
         bits[byte] &= !(1u8 << (page % 8));
     }
-}
-
-fn map_caches(info: &CubestorInfo) -> Vec<MapCache> {
-    (0..info.chunk_count)
-        .map(|chunk| {
-            MapCache::new_at(
-                info.chunk_blocks,
-                info.block_size,
-                chunk_map_begin(chunk_meta_begin(
-                    info.chunk_meta_offset,
-                    info.chunk_meta_bytes,
-                    info.chunk_blocks,
-                    info.block_size,
-                    chunk,
-                )),
-            )
-        })
-        .collect()
-}
-
-fn load_chunk_delta(fd: RawFd, info: &CubestorInfo, name: &str) -> Result<Vec<u8>> {
-    let bytes = bitmap_bytes(info.chunk_blocks) as usize;
-    let total = bytes
-        .checked_mul(info.chunk_count as usize)
-        .ok_or_else(|| Error::einval(format!("{name}: delta bitmap is too large")))?;
-    let mut delta = vec![0u8; total];
-    for chunk in 0..info.chunk_count as usize {
-        if bytes == 0 {
-            continue;
-        }
-        let off = chunk_delta_bitmap_begin(
-            chunk_meta_begin(
-                info.chunk_meta_offset,
-                info.chunk_meta_bytes,
-                info.chunk_blocks,
-                info.block_size,
-                chunk as u32,
-            ),
-            info.chunk_blocks,
-            info.block_size,
-        );
-        pread_full(fd, &mut delta[chunk * bytes..(chunk + 1) * bytes], off)
-            .map_err(|e| Error::from_io(&format!("read delta bitmap {name}"), e))?;
-    }
-    Ok(delta)
-}
-
-fn load_chunk_crc(fd: RawFd, info: &CubestorInfo, name: &str) -> Result<Vec<u32>> {
-    if !info.data_verify() {
-        return Ok(Vec::new());
-    }
-    let entries = info.chunk_blocks as usize;
-    let total = entries
-        .checked_mul(info.chunk_count as usize)
-        .ok_or_else(|| Error::einval(format!("{name}: CRC table is too large")))?;
-    let bytes = crc_bytes(info.chunk_blocks) as usize;
-    let mut table = vec![0u32; total];
-    let mut raw = vec![0u8; bytes];
-    for chunk in 0..info.chunk_count as usize {
-        let meta = chunk_meta_begin(
-            info.chunk_meta_offset,
-            info.chunk_meta_bytes,
-            info.chunk_blocks,
-            info.block_size,
-            chunk as u32,
-        );
-        pread_full(
-            fd,
-            &mut raw,
-            chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
-        )
-        .map_err(|e| Error::from_io(&format!("read CRC table {name}"), e))?;
-        for (i, word) in raw.chunks_exact(4).enumerate() {
-            table[chunk * entries + i] = load_crc32c(word);
-        }
-    }
-    Ok(table)
-}
-
-fn load_shared_chunk_crc(
-    volume: &dyn SharedVolume,
-    info: &CubestorInfo,
-    name: &str,
-) -> Result<Vec<u32>> {
-    if !info.data_verify() {
-        return Ok(Vec::new());
-    }
-    let entries = info.chunk_blocks as usize;
-    let total = entries
-        .checked_mul(info.chunk_count as usize)
-        .ok_or_else(|| Error::einval(format!("{name}: shared CRC table is too large")))?;
-    let bytes = crc_bytes(info.chunk_blocks) as usize;
-    let mut table = vec![0u32; total];
-    let mut raw = vec![0u8; bytes];
-    for chunk in 0..info.chunk_count as usize {
-        let meta = chunk_meta_begin(
-            info.chunk_meta_offset,
-            info.chunk_meta_bytes,
-            info.chunk_blocks,
-            info.block_size,
-            chunk as u32,
-        );
-        volume_read(
-            volume,
-            chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
-            &mut raw,
-        )
-        .map_err(|e| Error::from_io(&format!("read shared CRC table {name}"), e))?;
-        for (i, word) in raw.chunks_exact(4).enumerate() {
-            table[chunk * entries + i] = load_crc32c(word);
-        }
-    }
-    Ok(table)
-}
-
-/// First clear bit in `[start, end)`, as a 0-based index. Bitmap bit 0 is the
-/// low bit of byte 0 on every endian, so words are decoded little-endian.
-fn first_free_bit(bitmap: &[u8], start: u32, end: u32) -> Option<u32> {
-    let mut bit = start;
-    while bit < end {
-        if bit % 64 == 0 {
-            let next = bit.saturating_add(64);
-            if next <= end {
-                let byte = (bit as usize) / 8;
-                if byte + 8 <= bitmap.len() {
-                    let word = u64::from_le_bytes(bitmap[byte..byte + 8].try_into().unwrap());
-                    if word != u64::MAX {
-                        return Some(bit + (!word).trailing_zeros());
-                    }
-                    bit = next;
-                    continue;
-                }
-            }
-        }
-        if bit % 8 == 0 {
-            let next = bit.saturating_add(8);
-            if next <= end {
-                let byte = (bit as usize) / 8;
-                if byte < bitmap.len() {
-                    let value = bitmap[byte];
-                    if value == 0xff {
-                        bit = next;
-                        continue;
-                    }
-                    return Some(bit + (!value).trailing_zeros());
-                }
-            }
-        }
-        let byte = (bit as usize) / 8;
-        let free = byte >= bitmap.len() || (bitmap[byte] & (1u8 << (bit % 8))) == 0;
-        if free {
-            return Some(bit);
-        }
-        bit += 1;
-    }
-    None
 }
 
 fn directory_available_bytes(path: &str) -> io::Result<u64> {
@@ -3314,6 +3923,9 @@ impl CubestorState {
             cache_shared,
             cache_shared_max_io_bytes,
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
+            local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
+            writebehind_pool: Mutex::new(writebehind::Pool::new(Default::default())),
+            local_prealloc_window_bytes: AtomicU64::new(DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES),
             local_available: AtomicU64::new(u64::MAX),
             volume_limits: RwLimit::unlimited(),
             storage: Arc::new(StorageRateLimit::unlimited()),
@@ -3322,6 +3934,7 @@ impl CubestorState {
                 openings: Vec::new(),
             }),
             open_cond: Condvar::new(),
+            shared_meta_cache: Arc::new(SharedMetaCache::new(DEFAULT_SHARED_META_CACHE_BYTES)),
         };
         state.refresh_local_available();
         Ok(state)
@@ -3359,6 +3972,93 @@ impl CubestorState {
 
     pub fn verify_policy(&self) -> VerifyPolicy {
         VerifyPolicy::from_u8(self.verify_policy.load(Ordering::Acquire))
+    }
+
+    pub fn set_local_cache_policy(&self, policy: LocalCachePolicy) {
+        self.local_cache_policy
+            .store(policy as u8, Ordering::Release);
+    }
+
+    pub fn local_cache_policy(&self) -> LocalCachePolicy {
+        LocalCachePolicy::from_code(self.local_cache_policy.load(Ordering::Acquire).into())
+            .unwrap_or_default()
+    }
+
+    // Resolve only once per image, before opening O_DIRECT or registering a
+    // worker. Never write the resolved defaults back to the local header.
+    fn image_cache_policy(&self, info: &CubestorInfo) -> LocalCachePolicy {
+        LocalCachePolicy::from_code(info.local_cache_policy).unwrap_or_else(|| {
+            if info.local_cache_policy != 0 {
+                crate::observe::warn(format_args!(
+                    "{}: unknown local cache policy {}, using daemon default",
+                    info.name_str(),
+                    info.local_cache_policy
+                ));
+            }
+            self.local_cache_policy()
+        })
+    }
+
+    /// Configure once at startup, before any volume can acquire a worker.
+    pub(crate) fn configure_local_cache(
+        &self,
+        policy: LocalCachePolicy,
+        config: writebehind::WriteBehindConfig,
+    ) -> Result<()> {
+        lock_unpoison(&self.writebehind_pool)
+            .configure(config)
+            .map_err(|e| Error::from_io("configure active writebehind pool", e))?;
+        self.set_local_cache_policy(policy);
+        Ok(())
+    }
+
+    fn local_data_io(
+        &self,
+        info: &CubestorInfo,
+        id: u64,
+        fd: &Arc<OwnedFd>,
+        writable: bool,
+        policy: LocalCachePolicy,
+    ) -> Result<Arc<LocalDataIo>> {
+        let writebehind = if writable && policy == LocalCachePolicy::WriteBehind {
+            lock_unpoison(&self.writebehind_pool)
+                .register(
+                    id,
+                    info.name_str(),
+                    fd,
+                    info.local_cache_writebehind_threshold,
+                )
+                .map_err(|e| Error::from_io("start writebehind worker", e))?
+        } else {
+            writebehind::Tracker::default()
+        };
+        Ok(Arc::new(LocalDataIo {
+            block_size: info.block_size,
+            policy,
+            writebehind,
+        }))
+    }
+
+    pub fn set_local_prealloc_window_bytes(&self, window_bytes: u64) {
+        self.local_prealloc_window_bytes
+            .store(window_bytes, Ordering::Release);
+    }
+
+    pub fn local_prealloc_window_bytes(&self) -> u64 {
+        self.local_prealloc_window_bytes.load(Ordering::Acquire)
+    }
+
+    /// Update the process-wide memory cap for cached shared-layer metadata pages.
+    pub fn set_shared_meta_cache_bytes(&self, max_bytes: usize) {
+        self.shared_meta_cache.set_max_bytes(max_bytes);
+    }
+
+    pub fn shared_meta_cache_max_bytes(&self) -> usize {
+        self.shared_meta_cache.max_bytes()
+    }
+
+    pub fn shared_meta_cache_used_bytes(&self) -> usize {
+        self.shared_meta_cache.used_bytes()
     }
 
     /// One `statvfs` of `local_dir`. The data path only reads `local_available`.
@@ -3405,6 +4105,9 @@ impl CubestorState {
             cache_shared: false,
             cache_shared_max_io_bytes: 0,
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
+            local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
+            writebehind_pool: Mutex::new(writebehind::Pool::new(Default::default())),
+            local_prealloc_window_bytes: AtomicU64::new(DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES),
             local_available: AtomicU64::new(u64::MAX),
             volume_limits: RwLimit::unlimited(),
             storage: Arc::new(StorageRateLimit::unlimited()),
@@ -3413,6 +4116,7 @@ impl CubestorState {
                 openings: Vec::new(),
             }),
             open_cond: Condvar::new(),
+            shared_meta_cache: Arc::new(SharedMetaCache::new(0)),
         })
     }
 
@@ -3562,16 +4266,49 @@ impl CubestorState {
         if !linfo.local_header_present {
             return Err(Error::einval(format!("{name}: local header is missing")));
         }
+        if linfo.block_remap() {
+            return Err(Error::einval(format!(
+                "{name}: local-block-remap requires overlay backend"
+            )));
+        }
         let effective_writable = writable;
-        let delta_bitmap = load_chunk_delta(local_fd.as_raw_fd(), &linfo, name)?;
-        let crc_table = load_chunk_crc(local_fd.as_raw_fd(), &linfo, name)?;
+        let cache_policy = self.image_cache_policy(&linfo);
+        let local_write_fd = open_local_write_fd(
+            ldfd,
+            name,
+            &linfo,
+            &lst,
+            local_fd.as_raw_fd(),
+            effective_writable,
+            cache_policy,
+        )?;
         let track = Self::load_alloc_track(&linfo, name)?;
         let data_dirty = ensure_data_len(name, local_fd.as_raw_fd(), &linfo, effective_writable)?;
+        let vol_id = self.shared_meta_cache.alloc_vol_id();
+        let (meta_band_bytes, meta_materializable_len, meta_bands_per_chunk, meta_band_bits) =
+            meta_band_layout(
+                linfo.chunk_blocks,
+                linfo.block_size,
+                linfo.chunk_meta_bytes,
+                linfo.chunk_count,
+                effective_writable,
+                self.local_prealloc_window_bytes(),
+            );
 
+        let local_fd = Arc::new(local_fd);
         let mut img = Image {
             name: name.to_string(),
+            vol_id,
             writable: effective_writable,
+            data_io: self.local_data_io(
+                &linfo,
+                vol_id,
+                &local_fd,
+                effective_writable,
+                cache_policy,
+            )?,
             local_fd,
+            local_write_fd,
             meta: None,
             chunk_metas: Vec::new(),
             shared: None,
@@ -3595,7 +4332,6 @@ impl CubestorState {
             base_uuid: linfo.base_uuid,
             sync_state: linfo.sync_state,
             priority: linfo.priority,
-            local_maps: map_caches(&linfo),
             map_dirty: Vec::new(),
             map_pages: 0,
             any_map_dirty: false,
@@ -3604,34 +4340,44 @@ impl CubestorState {
             alloc_pages: 0,
             any_alloc_dirty: false,
             alloc_cursor: vec![0; linfo.chunk_count as usize],
+            prealloc_end: vec![0; linfo.chunk_count as usize],
+            prealloc_windows: Vec::new(),
+            meta_band_bytes,
+            meta_materializable_len,
+            meta_bands_per_chunk,
+            meta_band_bits,
+            prealloc_disabled: Arc::new(AtomicBool::new(false)),
+            prealloc_epoch: Arc::new(AtomicU64::new(0)),
             alloc_page_full: Vec::new(),
             alloc_resident: track.resident,
             alloc_loaded: track.loaded,
             alloc_meta_dirty: false,
-            delta_bitmap,
             delta_dirty: Vec::new(),
             delta_pages: 0,
             any_delta_dirty: false,
             data_verify: (linfo.global_flags & CUBESTOR_G_F_DATA_VERIFY) != 0,
-            crc_table,
             crc_dirty: Vec::new(),
             crc_pages: 0,
             any_crc_dirty: false,
             shared_data_verify: false,
-            shared_crc_table: Vec::new(),
             verify_fenced: AtomicBool::new(false),
             data_dirty,
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
             follow: (linfo.local_flags & CUBESTOR_L_F_FOLLOW) != 0,
             delta: (linfo.local_flags & CUBESTOR_L_F_DELTA) != 0,
+            reclaimable: (linfo.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0,
+            readonly: (linfo.local_flags & CUBESTOR_L_F_READONLY) != 0,
+            block_remap: false,
             flags_dirty: false,
             shared_fallback: false,
+            shared_alloc: None,
             shared_data_dirty: false,
             cache_shared: false,
             base: RwLock::new(None),
             base_alive: AtomicBool::new(false),
             base_reads: AtomicU32::new(0),
-            shared_maps: map_caches(&linfo),
+            shared_meta_cache: Arc::clone(&self.shared_meta_cache),
+            shared_meta_fill_lock: Mutex::new(()),
             shared_block_count: 0,
             shared_data_begin: 0,
             shared_name: [0u8; CUBESTOR_UUID_SIZE],
@@ -3748,8 +4494,16 @@ impl CubestorState {
             return Err(Error::einval(format!("{name}: local header is missing")));
         }
         let effective_writable = writable;
-        let delta_bitmap = load_chunk_delta(local_fd.as_raw_fd(), &linfo, name)?;
-        let crc_table = load_chunk_crc(local_fd.as_raw_fd(), &linfo, name)?;
+        let cache_policy = self.image_cache_policy(&linfo);
+        let local_write_fd = open_local_write_fd(
+            ldfd,
+            name,
+            &linfo,
+            &lst,
+            local_fd.as_raw_fd(),
+            effective_writable,
+            cache_policy,
+        )?;
         let track = Self::load_alloc_track(&linfo, name)?;
         let data_dirty = ensure_data_len(name, local_fd.as_raw_fd(), &linfo, effective_writable)?;
         // Shared stays read-only unless this export may write it. When
@@ -3765,22 +4519,30 @@ impl CubestorState {
             shared
         };
 
-        let mut shared_maps = map_caches(&sinfo);
-        let shared_crc_table = load_shared_chunk_crc(shared.as_ref(), &sinfo, name)?;
-        let shared_map_len = map_bytes(sinfo.nentries);
-        if (linfo.global_flags & CUBESTOR_G_F_FULL) == 0
-            && (shared_map_len as usize) <= SHARED_MAP_PRELOAD_MAX_BYTES
-        {
-            for map in &mut shared_maps {
-                map.preload_with(|buf, off| volume_read(shared.as_ref(), off, buf))
-                    .map_err(|e| Error::from_io(&format!("preload shared map {name}"), e))?;
-            }
-        }
-
+        let vol_id = self.shared_meta_cache.alloc_vol_id();
+        let (meta_band_bytes, meta_materializable_len, meta_bands_per_chunk, meta_band_bits) =
+            meta_band_layout(
+                linfo.chunk_blocks,
+                linfo.block_size,
+                linfo.chunk_meta_bytes,
+                linfo.chunk_count,
+                effective_writable,
+                self.local_prealloc_window_bytes(),
+            );
+        let local_fd = Arc::new(local_fd);
         let mut img = Image {
             name: name.to_string(),
+            vol_id,
             writable: effective_writable,
+            data_io: self.local_data_io(
+                &linfo,
+                vol_id,
+                &local_fd,
+                effective_writable,
+                cache_policy,
+            )?,
             local_fd,
+            local_write_fd,
             meta: None,
             chunk_metas: Vec::new(),
             shared: Some(shared),
@@ -3804,7 +4566,6 @@ impl CubestorState {
             base_uuid: linfo.base_uuid,
             sync_state: linfo.sync_state,
             priority: linfo.priority,
-            local_maps: map_caches(&linfo),
             map_dirty: Vec::new(),
             map_pages: 0,
             any_map_dirty: false,
@@ -3813,34 +4574,44 @@ impl CubestorState {
             alloc_pages: 0,
             any_alloc_dirty: false,
             alloc_cursor: vec![0; linfo.chunk_count as usize],
+            prealloc_end: vec![0; linfo.chunk_count as usize],
+            prealloc_windows: Vec::new(),
+            meta_band_bytes,
+            meta_materializable_len,
+            meta_bands_per_chunk,
+            meta_band_bits,
+            prealloc_disabled: Arc::new(AtomicBool::new(false)),
+            prealloc_epoch: Arc::new(AtomicU64::new(0)),
             alloc_page_full: Vec::new(),
             alloc_resident: track.resident,
             alloc_loaded: track.loaded,
             alloc_meta_dirty: false,
-            delta_bitmap,
             delta_dirty: Vec::new(),
             delta_pages: 0,
             any_delta_dirty: false,
             data_verify: (linfo.global_flags & CUBESTOR_G_F_DATA_VERIFY) != 0,
-            crc_table,
             crc_dirty: Vec::new(),
             crc_pages: 0,
             any_crc_dirty: false,
             shared_data_verify: (sinfo.global_flags & CUBESTOR_G_F_DATA_VERIFY) != 0,
-            shared_crc_table,
             verify_fenced: AtomicBool::new(false),
             data_dirty,
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
             follow: (linfo.local_flags & CUBESTOR_L_F_FOLLOW) != 0,
             delta: (linfo.local_flags & CUBESTOR_L_F_DELTA) != 0,
+            reclaimable: (linfo.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0,
+            readonly: (linfo.local_flags & CUBESTOR_L_F_READONLY) != 0,
+            block_remap: linfo.block_remap(),
             flags_dirty: false,
             shared_fallback: (linfo.local_flags & CUBESTOR_L_F_FALLBACK) != 0,
+            shared_alloc: None,
             shared_data_dirty: false,
             cache_shared: self.cache_shared,
             base: RwLock::new(None),
             base_alive: AtomicBool::new(false),
             base_reads: AtomicU32::new(0),
-            shared_maps,
+            shared_meta_cache: Arc::clone(&self.shared_meta_cache),
+            shared_meta_fill_lock: Mutex::new(()),
             shared_block_count: sblocks,
             shared_data_begin: sinfo.data_begin,
             shared_name: sinfo.name,
@@ -3971,6 +4742,7 @@ impl CubestorState {
         }
         let mut img = write_unpoison(&entry.inner);
         if img.writable {
+            img.reclaim_unused_prealloc();
             let _ = img.flush_locked();
         }
     }
@@ -3980,13 +4752,80 @@ impl CubestorState {
             let mut cache = lock_unpoison(&self.cache);
             std::mem::take(&mut cache.images)
         };
-        for c in drained {
-            let mut img = write_unpoison(&c.entry.inner);
-            if img.writable {
-                let _ = img.flush_locked();
+        if drained.len() <= 1 {
+            for c in drained {
+                let mut img = write_unpoison(&c.entry.inner);
+                if img.writable {
+                    img.reclaim_unused_prealloc();
+                    let _ = img.flush_locked();
+                }
             }
+            return;
         }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 32)
+            .min(drained.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(c) = drained.get(idx) else {
+                        break;
+                    };
+                    let mut img = write_unpoison(&c.entry.inner);
+                    if img.writable {
+                        img.reclaim_unused_prealloc();
+                        let _ = img.flush_locked();
+                    }
+                });
+            }
+        });
     }
+}
+
+/// Open a dedicated `O_WRONLY | O_DIRECT` descriptor for `LocalCachePolicy::WriteAround`
+/// on writable opens, validating the block size and inode identity
+/// against the already-flocked `local_fd`.
+fn open_local_write_fd(
+    local_dirfd: RawFd,
+    name: &str,
+    linfo: &CubestorInfo,
+    lst: &libc::stat,
+    local_fd: RawFd,
+    writable: bool,
+    cache_policy: LocalCachePolicy,
+) -> Result<Option<OwnedFd>> {
+    if !writable || cache_policy != LocalCachePolicy::WriteAround {
+        return Ok(None);
+    }
+    // header_load has already validated the chunk layout. The resolved
+    // policy may come from the daemon, so recheck it even for old images.
+    cache_policy
+        .validate_block_size(linfo.block_size)
+        .map_err(|e| Error::einval(format!("{name}: {}", e.message)))?;
+    let flags = libc::O_WRONLY | libc::O_DIRECT | libc::O_CLOEXEC | libc::O_NOCTTY;
+    let wfd = openat_fd(local_dirfd, name, flags, 0).map_err(|e| {
+        Error::from_io(
+            &format!("open local {name} with O_DIRECT for local-cache-policy=writearound"),
+            e,
+        )
+    })?;
+    let wst = fstat_fd(wfd.as_raw_fd())
+        .map_err(|e| Error::from_io(&format!("fstat O_DIRECT local {name}"), e))?;
+    if wst.st_dev != lst.st_dev || wst.st_ino != lst.st_ino {
+        return Err(Error::eio(format!(
+            "{name}: local file changed while opening O_DIRECT write descriptor"
+        )));
+    }
+    // Disable kernel sequential readahead on the buffered read fd so neighbor
+    // pages are not prefetched into page cache concurrently with O_DIRECT writes.
+    fadvise_random(local_fd).map_err(|err| {
+        Error::from_io(&format!("{name}: disable readahead for writearound"), err)
+    })?;
+    Ok(Some(wfd))
 }
 
 fn shared_header_ok(dfd: libc::c_int, name: &str) -> bool {
@@ -4009,6 +4848,23 @@ fn shared_header_ok(dfd: libc::c_int, name: &str) -> bool {
 fn range_is_page_aligned(offset: u64, count: u32, block_size: u32) -> bool {
     let blk = block_size as u64;
     (offset % blk) == 0 && ((count as u64) % blk) == 0
+}
+
+fn push_prealloc_range(ranges: &mut Vec<PlannedPrealloc>, range: PlannedPrealloc) {
+    if range.len == 0 {
+        return;
+    }
+    if let Some(last) = ranges.last_mut() {
+        if last.chunk == range.chunk
+            && last.end_blk.saturating_add(1) == range.start_blk
+            && last.off.saturating_add(last.len) == range.off
+        {
+            last.end_blk = range.end_blk;
+            last.len = last.len.saturating_add(range.len);
+            return;
+        }
+    }
+    ranges.push(range);
 }
 
 /// Concrete open connection session on one `cubestor` volume (zero vtable overhead).
@@ -4042,6 +4898,88 @@ impl ExportSession {
         }
     }
 
+    #[inline]
+    fn prealloc_window_bytes(&self) -> u64 {
+        if self.img.prealloc_disabled.load(Ordering::Relaxed) {
+            0
+        } else {
+            self.state.local_prealloc_window_bytes()
+        }
+    }
+
+    fn apply_prealloc_ranges(
+        &self,
+        fd: RawFd,
+        ranges: &[PlannedPrealloc],
+    ) -> (Vec<PlannedPrealloc>, Vec<PlannedPrealloc>) {
+        if self.img.prealloc_disabled.load(Ordering::Relaxed) {
+            return (Vec::new(), ranges.to_vec());
+        }
+        let mut succeeded = Vec::with_capacity(ranges.len());
+        let mut failed = Vec::new();
+        for (idx, &range) in ranges.iter().enumerate() {
+            match fallocate_keep_size(fd, range.off, range.len) {
+                Ok(()) => succeeded.push(range),
+                Err(err) => {
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+                    ) {
+                        self.img.prealloc_disabled.store(true, Ordering::Relaxed);
+                        failed.extend_from_slice(&ranges[idx..]);
+                        break;
+                    }
+                    failed.push(range);
+                }
+            }
+        }
+        (succeeded, failed)
+    }
+
+    /// Execute planned `fallocate` ranges outside `RwLock::write`, rolling back
+    /// failed windows and reconciling if a concurrent `reclaim_unused_prealloc`
+    /// (e.g., `enter_shared_fallback`) ran while `fallocate` was in flight.
+    fn finish_prealloc_ranges(&self, fd: RawFd, ranges: &[PlannedPrealloc], planned_epoch: u64) {
+        if ranges.is_empty() {
+            return;
+        }
+        let (succeeded, failed) = self.apply_prealloc_ranges(fd, ranges);
+        if failed.is_empty() && self.img.prealloc_epoch.load(Ordering::Acquire) == planned_epoch {
+            return;
+        }
+        let mut img = write_unpoison(&self.img.inner);
+        if img.prealloc_epoch.load(Ordering::Acquire) == planned_epoch {
+            if !failed.is_empty() {
+                img.rollback_prealloc_windows(&failed);
+            }
+            return;
+        }
+        if succeeded.is_empty() {
+            return;
+        }
+        if img.shared_fallback && !img.block_remap {
+            // Non-remap `enter_shared_fallback` cleared `alloc_resident` after
+            // publishing local's allocation prefix to shared. Reclaim unused
+            // blocks using the shared bitmap so the freshly-fallocated tail is
+            // punched immediately instead of leaked.
+            for r in succeeded {
+                img.reclaim_prealloc_range_from_shared(r);
+            }
+            img.reclaim_unused_prealloc();
+            return;
+        }
+        for r in succeeded {
+            img.record_prealloc_window(r.chunk, r.start_blk, r.end_blk);
+        }
+        // Reclaim unconditionally after an epoch mismatch: if the concurrent
+        // reclaim ran before `fallocate` (e.g., `flush_all_and_drain` or
+        // `enter_shared_fallback`), this punches the freshly fallocated tail
+        // immediately; if it ran after `fallocate`, punching the already-holed
+        // range is a no-op and clearing `prealloc_end` avoids suppressing later
+        // sequential preallocation.
+        img.reclaim_unused_prealloc();
+    }
+
     pub fn pread(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         let bytes = buf.len() as u64;
         if self.limit_read {
@@ -4059,6 +4997,22 @@ impl ExportSession {
         result
     }
 
+    fn lock_read_pages(&self, offset: u64, len: usize) -> PageGuards<RwLockReadGuard<'_, ()>> {
+        // A read-only session can share an image with an O_DIRECT writer.
+        // Only an image opened read-only is guaranteed never to gain one.
+        if self.img.data_io.policy != LocalCachePolicy::WriteAround
+            || !self.img.writable.load(Ordering::Relaxed)
+            || len == 0
+        {
+            return PageGuards::None;
+        }
+        let bs = u64::from(self.img.data_io.block_size);
+        let first = offset / bs;
+        let last = offset.saturating_add(len as u64 - 1) / bs;
+        let count = (last - first + 1).min(PAGE_LOCKS as u64) as usize;
+        lock_page_range(&self.img.page_locks, first, count, read_unpoison)
+    }
+
     fn pread_inner(&self, buf: &mut [u8], mut offset: u64) -> Result<()> {
         let count_u32 = u32::try_from(buf.len()).map_err(|_| Error::einval("count overflow"))?;
         let follow_enabled = self.state.follow_enabled;
@@ -4067,6 +5021,12 @@ impl ExportSession {
         let mut shared_pages: Vec<u64> = Vec::new();
         let mut aligned_at: Option<(usize, u64)> = None;
         let (blk, chunk_blocks, cache) = {
+            // Under `writearound`, hold shared page-stripe read locks across
+            // buffered `pread` so a concurrent `O_DIRECT` write to the same
+            // page cannot race with page-cache population and leave stale data.
+            // Lock order is strictly `page_locks` -> `inner`, and the read
+            // guards drop before `cache_shared_pages` acquires write stripes.
+            let _page_read_guards = self.lock_read_pages(offset, buf.len());
             let img = read_unpoison(&self.img.inner);
             img.check_range(offset, count_u32)?;
             let blk = img.block_size as usize;
@@ -4202,19 +5162,22 @@ impl ExportSession {
         slice_start: usize,
         blk: usize,
     ) -> Result<()> {
-        let _guards = lock_page_range(&self.img.page_locks, first_page, count);
+        let _guards = lock_page_range(&self.img.page_locks, first_page, count, write_unpoison);
         let mut claims = [(0u32, false); MAX_BATCH_PAGES];
         let mut present = [false; MAX_BATCH_PAGES];
         let mut any_claimed = false;
-        let (fd, data_begin, block_size, chunk, start_local) = {
+        let (meta_fd, data_fd, data_begin, chunk, start_local, prealloc_ranges, prealloc_epoch) = {
             let mut img = write_unpoison(&self.img.inner);
             if !img.shared_cache_active() {
                 return Ok(());
             }
             let (chunk, start_local) = img.split_page(first_page)?;
-            let fd = img.local_fd.as_raw_fd();
+            let meta_fd = img.local_fd.as_raw_fd();
+            let data_fd = img.data_write_fd();
             let data_begin = img.data_begin_for_page(first_page)?;
-            let block_size = img.block_size;
+            let prealloc_window = self.prealloc_window_bytes();
+            let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
+            let mut prealloc_ranges: Vec<PlannedPrealloc> = Vec::new();
             for i in 0..count {
                 let page = first_page + i as u64;
                 if img.local_map_get(page)? != CUBESTOR_ABSENT {
@@ -4236,11 +5199,30 @@ impl ExportSession {
                     }
                 }
             }
-            (fd, data_begin, block_size, chunk, start_local)
+            if prealloc_window > 0 && any_claimed {
+                for i in 0..count {
+                    if present[i] && claims[i].1 {
+                        if let Some(range) = img.plan_prealloc(chunk, claims[i].0, prealloc_window)
+                        {
+                            push_prealloc_range(&mut prealloc_ranges, range);
+                        }
+                    }
+                }
+            }
+            (
+                meta_fd,
+                data_fd,
+                data_begin,
+                chunk,
+                start_local,
+                prealloc_ranges,
+                prealloc_epoch,
+            )
         };
         if !any_claimed {
             return Ok(());
         }
+        self.finish_prealloc_ranges(meta_fd, &prealloc_ranges, prealloc_epoch);
 
         let mut written = [false; MAX_BATCH_PAGES];
         let mut write_err: Option<Error> = None;
@@ -4272,12 +5254,10 @@ impl ExportSession {
                 }
                 break;
             }
-            if let Err(err) = pwrite_blocks(
-                fd,
+            if let Err(err) = self.img.data_io.write(
+                data_fd,
                 data_begin,
                 start_blk,
-                sub_len as u32,
-                block_size,
                 &buf[sub_off..sub_off + sub_bytes],
             ) {
                 write_err = Some(Error::from_io(&format!("pwrite {}", self.img.name), err));
@@ -4340,7 +5320,7 @@ impl ExportSession {
             }
             img.local_map_set(page, claims[k].0 | CUBESTOR_FROM_SHARED)?;
             img.mark_map(page);
-            img.delta_set(page);
+            img.delta_set(page)?;
             let off = slice_start + k * blk;
             img.crc_set_page(page, &buf[off..off + blk])?;
             any_committed = true;
@@ -4369,6 +5349,109 @@ impl ExportSession {
         result
     }
 
+    fn write_partial_page<F>(&self, page: u64, scratch: &mut [u8], mutate: F) -> Result<()>
+    where
+        F: FnOnce(&mut [u8]),
+    {
+        let _page = lock_page(&self.img.page_locks, page as usize);
+        let (meta_fd, data_fd, data_begin, blk, fresh, was_cached, prealloc, prealloc_epoch) = {
+            let mut img = write_unpoison(&self.img.inner);
+            if img.device_writes_closed() {
+                return Err(img.device_write_error());
+            }
+            self.reconcile_image(&mut img)?;
+            if img.shared_fallback {
+                img.try_read_page_shared(
+                    page,
+                    scratch,
+                    self.state.follow_enabled,
+                    self.io_verify_policy(),
+                )?;
+                mutate(scratch);
+                return img.write_page_on_shared(page, scratch);
+            }
+            img.read_page_mut(
+                page,
+                scratch,
+                self.state.follow_enabled,
+                self.io_verify_policy(),
+            )?;
+            mutate(scratch);
+
+            let ent = img.local_map_get(page)?;
+            let meta_fd = img.local_fd.as_raw_fd();
+            let data_fd = img.data_write_fd();
+            let data_begin = img.data_begin_for_page(page)?;
+            let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
+            if img.can_overwrite_mapped(ent) {
+                let b = cubestor_block(ent);
+                if b == 0 || b > img.block_count {
+                    return Err(Error::eio(format!(
+                        "{}: map entry {b} is out of range",
+                        img.name
+                    )));
+                }
+                (
+                    meta_fd,
+                    data_fd,
+                    data_begin,
+                    b,
+                    false,
+                    (ent & CUBESTOR_FROM_SHARED) != 0,
+                    None,
+                    prealloc_epoch,
+                )
+            } else {
+                let (b, fresh) = img.block_for_unmapped(page)?;
+                let prealloc = if fresh {
+                    let (chunk, _) = img.split_page(page)?;
+                    img.plan_prealloc(chunk, b, self.prealloc_window_bytes())
+                } else {
+                    None
+                };
+                (
+                    meta_fd,
+                    data_fd,
+                    data_begin,
+                    b,
+                    fresh,
+                    false,
+                    prealloc,
+                    prealloc_epoch,
+                )
+            }
+        };
+
+        if let Some(planned) = prealloc {
+            self.finish_prealloc_ranges(meta_fd, &[planned], prealloc_epoch);
+        }
+        if let Err(err) = self
+            .img
+            .storage
+            .local
+            .write
+            .charge_request(1, scratch.len() as u64)
+        {
+            write_unpoison(&self.img.inner).release_claim(page, blk, fresh);
+            return Err(err);
+        }
+        if let Err(err) = self.img.data_io.write(data_fd, data_begin, blk, scratch) {
+            write_unpoison(&self.img.inner).release_claim(page, blk, fresh);
+            return Err(Error::from_io(&format!("pwrite {}", self.img.name), err));
+        }
+
+        let mut img = write_unpoison(&self.img.inner);
+        if fresh || was_cached || img.local_map_get(page)? != blk {
+            img.local_map_set(page, blk)?;
+            img.mark_map(page);
+        }
+        img.delta_set(page)?;
+        img.crc_set_page(page, scratch)?;
+        img.data_dirty = true;
+        img.stamp_device_write();
+        Ok(())
+    }
+
     fn pwrite_inner(&self, buf: &[u8], mut offset: u64) -> Result<()> {
         let (blk, chunk_blocks) = {
             let img = read_unpoison(&self.img.inner);
@@ -4391,29 +5474,10 @@ impl ExportSession {
         if rem > 0 && (head_off != 0 || rem < blk) {
             let n = (blk - head_off).min(rem);
             let page = offset / (blk as u64);
-            let _page = lock_page(&self.img.page_locks, page as usize);
             let scratch = pagebuf.get_or_insert_with(|| vec![0u8; blk]);
-            let mut img = write_unpoison(&self.img.inner);
-            self.reconcile_image(&mut img)?;
-            if img.shared_fallback {
-                img.try_read_page_shared(
-                    page,
-                    scratch,
-                    self.state.follow_enabled,
-                    self.io_verify_policy(),
-                )?;
-                scratch[head_off..head_off + n].copy_from_slice(&buf[pos..pos + n]);
-                img.write_page_on_shared(page, scratch)?;
-            } else {
-                img.read_page_mut(
-                    page,
-                    scratch,
-                    self.state.follow_enabled,
-                    self.io_verify_policy(),
-                )?;
-                scratch[head_off..head_off + n].copy_from_slice(&buf[pos..pos + n]);
-                img.write_full_page(page, scratch)?;
-            }
+            self.write_partial_page(page, scratch, |s| {
+                s[head_off..head_off + n].copy_from_slice(&buf[pos..pos + n]);
+            })?;
             pos += n;
             offset += n as u64;
             rem -= n;
@@ -4431,29 +5495,10 @@ impl ExportSession {
 
         if rem > 0 {
             let page = offset / (blk as u64);
-            let _page = lock_page(&self.img.page_locks, page as usize);
             let scratch = pagebuf.get_or_insert_with(|| vec![0u8; blk]);
-            let mut img = write_unpoison(&self.img.inner);
-            self.reconcile_image(&mut img)?;
-            if img.shared_fallback {
-                img.try_read_page_shared(
-                    page,
-                    scratch,
-                    self.state.follow_enabled,
-                    self.io_verify_policy(),
-                )?;
-                scratch[..rem].copy_from_slice(&buf[pos..pos + rem]);
-                img.write_page_on_shared(page, scratch)?;
-            } else {
-                img.read_page_mut(
-                    page,
-                    scratch,
-                    self.state.follow_enabled,
-                    self.io_verify_policy(),
-                )?;
-                scratch[..rem].copy_from_slice(&buf[pos..pos + rem]);
-                img.write_full_page(page, scratch)?;
-            }
+            self.write_partial_page(page, scratch, |s| {
+                s[..rem].copy_from_slice(&buf[pos..pos + rem]);
+            })?;
         }
         Ok(())
     }
@@ -4471,7 +5516,7 @@ impl ExportSession {
             low,
             self.state.fallback_high_bytes,
         );
-        want != img.shared_fallback || (want && img.alloc_loaded > 0)
+        want != img.shared_fallback || (!img.block_remap && want && img.alloc_loaded > 0)
     }
 
     fn reconcile_image(&self, img: &mut Image) -> Result<()> {
@@ -4512,7 +5557,7 @@ impl ExportSession {
         count: usize,
         blk: usize,
     ) -> Result<()> {
-        let _guards = lock_page_range(&self.img.page_locks, start_page, count);
+        let _guards = lock_page_range(&self.img.page_locks, start_page, count, write_unpoison);
         let mut blks = [0u32; MAX_BATCH_PAGES];
         let mut meta_needed = false;
 
@@ -4543,16 +5588,15 @@ impl ExportSession {
                         )));
                     }
                     *slot = b;
-                    if (ent & CUBESTOR_FROM_SHARED) != 0 || !img.delta_test(page) {
+                    if (ent & CUBESTOR_FROM_SHARED) != 0 || !img.delta_test(page)? {
                         meta_needed = true;
                     }
                 }
                 if all_mapped {
                     let (chunk, start_local) = img.split_page(start_page)?;
                     Some((
-                        img.local_fd.as_raw_fd(),
+                        img.data_write_fd(),
                         img.data_begin_for_page(start_page)?,
-                        img.block_size,
                         chunk,
                         start_local,
                     ))
@@ -4562,8 +5606,8 @@ impl ExportSession {
             }
         };
 
-        if let Some((fd, data_begin, block_size, chunk, start_local)) = fast_mapped {
-            self.write_physical_runs(fd, data_begin, block_size, blk, &blks[..count], buf)?;
+        if let Some((fd, data_begin, chunk, start_local)) = fast_mapped {
+            self.write_physical_runs(fd, data_begin, blk, &blks[..count], buf)?;
             if !meta_needed {
                 let now = unix_time();
                 let img = read_unpoison(&self.img.inner);
@@ -4579,7 +5623,7 @@ impl ExportSession {
                         if !cubestor_is_block(ent)
                             || cubestor_block(ent) != expected_blk
                             || (ent & CUBESTOR_FROM_SHARED) != 0
-                            || !img.delta_test(page)
+                            || !img.delta_test(page)?
                         {
                             unchanged = false;
                             break;
@@ -4614,7 +5658,7 @@ impl ExportSession {
                         img.local_map_set(page, blks[i])?;
                         img.mark_map(page);
                     }
-                    img.delta_set(page);
+                    img.delta_set(page)?;
                     img.crc_set_page(page, slice)?;
                     img.data_dirty = true;
                     img.stamp_device_write();
@@ -4628,7 +5672,7 @@ impl ExportSession {
         // Allocation or fallback path: claim blocks and capture file geometry
         // inside one RwLock::write scope (no redundant follow-up read lock).
         let mut claims = [(0u32, false); MAX_BATCH_PAGES];
-        let (fd, data_begin, block_size, chunk, start_local) = {
+        let (meta_fd, data_fd, data_begin, chunk, start_local, prealloc_ranges, prealloc_epoch) = {
             let mut img = write_unpoison(&self.img.inner);
             if img.device_writes_closed() {
                 return Err(img.device_write_error());
@@ -4643,9 +5687,12 @@ impl ExportSession {
                 return Ok(());
             }
             let (chunk, start_local) = img.split_page(start_page)?;
-            let fd = img.local_fd.as_raw_fd();
+            let meta_fd = img.local_fd.as_raw_fd();
+            let data_fd = img.data_write_fd();
             let data_begin = img.data_begin_for_page(start_page)?;
-            let block_size = img.block_size;
+            let prealloc_window = self.prealloc_window_bytes();
+            let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
+            let mut prealloc_ranges: Vec<PlannedPrealloc> = Vec::new();
             for i in 0..count {
                 let page = start_page + i as u64;
                 let ent = img.local_map_get(page)?;
@@ -4663,7 +5710,9 @@ impl ExportSession {
                     claims[i] = (b, false);
                 } else {
                     match img.block_for_unmapped(page) {
-                        Ok(claimed) => claims[i] = claimed,
+                        Ok(claimed) => {
+                            claims[i] = claimed;
+                        }
                         Err(err) => {
                             for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(i) {
                                 img.release_claim(start_page + k as u64, blk_no, is_new);
@@ -4674,8 +5723,29 @@ impl ExportSession {
                 }
                 blks[i] = claims[i].0;
             }
-            (fd, data_begin, block_size, chunk, start_local)
+            // Plan preallocation windows only after all claims succeed so a
+            // partial-batch error rollback never leaves prealloc state ahead
+            // of on-disk allocations.
+            if prealloc_window > 0 {
+                for &(blk_no, is_new) in &claims[..count] {
+                    if is_new {
+                        if let Some(range) = img.plan_prealloc(chunk, blk_no, prealloc_window) {
+                            push_prealloc_range(&mut prealloc_ranges, range);
+                        }
+                    }
+                }
+            }
+            (
+                meta_fd,
+                data_fd,
+                data_begin,
+                chunk,
+                start_local,
+                prealloc_ranges,
+                prealloc_epoch,
+            )
         };
+        self.finish_prealloc_ranges(meta_fd, &prealloc_ranges, prealloc_epoch);
 
         let mut i = 0usize;
         while i < count {
@@ -4702,12 +5772,10 @@ impl ExportSession {
                 }
                 return Err(err);
             }
-            if let Err(err) = pwrite_blocks(
-                fd,
+            if let Err(err) = self.img.data_io.write(
+                data_fd,
                 data_begin,
                 start_blk,
-                sub_len as u32,
-                block_size,
                 &buf[sub_off..sub_off + sub_bytes],
             ) {
                 let mut img = write_unpoison(&self.img.inner);
@@ -4731,9 +5799,8 @@ impl ExportSession {
 
     fn write_physical_runs(
         &self,
-        fd: RawFd,
+        data_fd: RawFd,
         data_begin: u64,
-        block_size: u32,
         blk: usize,
         blks: &[u32],
         buf: &[u8],
@@ -4752,15 +5819,15 @@ impl ExportSession {
                 .local
                 .write
                 .charge_request(1, sub_bytes as u64)?;
-            pwrite_blocks(
-                fd,
-                data_begin,
-                start_blk,
-                sub_len as u32,
-                block_size,
-                &buf[sub_off..sub_off + sub_bytes],
-            )
-            .map_err(|e| Error::from_io(&format!("pwrite {}", self.img.name), e))?;
+            self.img
+                .data_io
+                .write(
+                    data_fd,
+                    data_begin,
+                    start_blk,
+                    &buf[sub_off..sub_off + sub_bytes],
+                )
+                .map_err(|e| Error::from_io(&format!("pwrite {}", self.img.name), e))?;
             i += sub_len;
         }
         Ok(())
@@ -4843,6 +5910,10 @@ impl ExportSession {
             let mut gate = lock_unpoison(&self.img.flush_gate);
             if gate.running {
                 let epoch = gate.epoch;
+                #[cfg(test)]
+                if let Some(tx) = &gate.on_wait {
+                    tx.send(()).unwrap();
+                }
                 while gate.running && gate.epoch == epoch {
                     gate = self
                         .img
@@ -4850,7 +5921,9 @@ impl ExportSession {
                         .wait(gate)
                         .unwrap_or_else(|err| err.into_inner());
                 }
-                if !read_unpoison(&self.img.inner).dirty() {
+                // A newer round may have taken our dirty flags but not yet
+                // completed fdatasync. Only trust a clean image at an idle gate.
+                if !gate.running && !read_unpoison(&self.img.inner).dirty() {
                     return Ok(());
                 }
                 continue;
@@ -4868,6 +5941,7 @@ impl ExportSession {
 
     fn flush_once(&self) -> Result<()> {
         let fd = read_unpoison(&self.img.inner).local_fd.as_raw_fd();
+        let generation = self.img.data_io.writebehind.snapshot_gen();
         let plan = {
             let mut img = write_unpoison(&self.img.inner);
             img.extract_flush_plan()?
@@ -4875,6 +5949,7 @@ impl ExportSession {
         let Some(plan) = plan else {
             let name = read_unpoison(&self.img.inner).name.clone();
             fdatasync_fd(fd).map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
+            self.img.data_io.writebehind.clear_if_unchanged(generation);
             return Ok(());
         };
         let sync_shared = plan.sync_shared;
@@ -4882,8 +5957,11 @@ impl ExportSession {
             plan.restore(&mut write_unpoison(&self.img.inner));
             return Err(err);
         }
+        self.img.data_io.writebehind.clear_if_unchanged(generation);
         if sync_shared {
-            if let Err(err) = read_unpoison(&self.img.inner).fdatasync_shared() {
+            // Drop the read guard before taking the write lock on error.
+            let result = read_unpoison(&self.img.inner).fdatasync_shared();
+            if let Err(err) = result {
                 write_unpoison(&self.img.inner).shared_data_dirty = true;
                 return Err(err);
             }
@@ -4915,12 +5993,12 @@ impl ExportSession {
 
     fn write_zeroes_inner(
         &self,
-        mut count: u32,
+        count: u32,
         mut offset: u64,
         fast_zero: bool,
         no_hole: bool,
     ) -> Result<()> {
-        let block_size = {
+        let (block_size, chunk_blocks) = {
             let img = read_unpoison(&self.img.inner);
             if !self.writable {
                 return Err(Error::erofs(format!("{}: export is read-only", img.name)));
@@ -4929,7 +6007,7 @@ impl ExportSession {
                 return Err(img.device_write_error());
             }
             img.check_range(offset, count)?;
-            img.block_size
+            (img.block_size, img.chunk_blocks.max(1))
         };
         if fast_zero && !range_is_page_aligned(offset, count, block_size) {
             return Err(Error::enotsup(format!(
@@ -4937,41 +6015,236 @@ impl ExportSession {
             )));
         }
         let blk = block_size as usize;
+        let mut rem = count as usize;
         let mut pagebuf: Option<Vec<u8>> = None;
-        while count > 0 {
-            let page_off = (offset % (block_size as u64)) as usize;
-            let n = (blk - page_off).min(count as usize);
+
+        let head_off = (offset % (block_size as u64)) as usize;
+        if rem > 0 && (head_off != 0 || rem < blk) {
+            let n = (blk - head_off).min(rem);
             let page = offset / (block_size as u64);
-            let _page = lock_page(&self.img.page_locks, page as usize);
-            let mut img = write_unpoison(&self.img.inner);
-            self.reconcile_image(&mut img)?;
-            if page_off == 0 && n == blk {
-                img.zero_page(page, !no_hole)?;
-            } else if img.shared_fallback {
-                let scratch = pagebuf.get_or_insert_with(|| vec![0u8; blk]);
-                img.try_read_page_shared(
-                    page,
-                    scratch,
-                    self.state.follow_enabled,
-                    self.io_verify_policy(),
-                )?;
-                scratch[page_off..page_off + n].fill(0);
-                img.write_page_on_shared(page, scratch)?;
-            } else {
-                let scratch = pagebuf.get_or_insert_with(|| vec![0u8; blk]);
-                img.read_page_mut(
-                    page,
-                    scratch,
-                    self.state.follow_enabled,
-                    self.io_verify_policy(),
-                )?;
-                scratch[page_off..page_off + n].fill(0);
-                img.write_full_page(page, scratch)?;
-            }
+            let scratch = pagebuf.get_or_insert_with(|| vec![0u8; blk]);
+            self.write_partial_page(page, scratch, |s| {
+                s[head_off..head_off + n].fill(0);
+            })?;
             offset += n as u64;
-            count -= n as u32;
+            rem -= n;
+        }
+
+        let full_pages = rem / blk;
+        if full_pages > 0 {
+            let start_page = offset / (block_size as u64);
+            self.write_zeroes_aligned_pages(start_page, full_pages, blk, chunk_blocks, !no_hole)?;
+            let full_bytes = full_pages * blk;
+            offset += full_bytes as u64;
+            rem -= full_bytes;
+        }
+
+        if rem > 0 {
+            let page = offset / (block_size as u64);
+            let scratch = pagebuf.get_or_insert_with(|| vec![0u8; blk]);
+            self.write_partial_page(page, scratch, |s| {
+                s[..rem].fill(0);
+            })?;
         }
         Ok(())
+    }
+
+    fn write_zeroes_aligned_pages(
+        &self,
+        mut start_page: u64,
+        mut remaining_pages: usize,
+        blk: usize,
+        chunk_blocks: u32,
+        punch: bool,
+    ) -> Result<()> {
+        let cblk = u64::from(chunk_blocks.max(1));
+        while remaining_pages > 0 {
+            let in_chunk_rem = (cblk - (start_page % cblk)) as usize;
+            let chunk_take = remaining_pages.min(in_chunk_rem);
+            // Avoid splitting a multi-page contiguous discard on the
+            // MAX_BATCH_PAGES boundary into `64 + 1`, which would otherwise
+            // turn the trailing page right next to a punched hole into a
+            // single-block zero-fill.
+            let count = if chunk_take > MAX_BATCH_PAGES && chunk_take % MAX_BATCH_PAGES == 1 {
+                MAX_BATCH_PAGES - 1
+            } else {
+                chunk_take.min(MAX_BATCH_PAGES)
+            };
+            self.write_zeroes_aligned_batch(start_page, count, blk, punch)?;
+            start_page += count as u64;
+            remaining_pages -= count;
+        }
+        Ok(())
+    }
+
+    fn commit_zeroed_owned_blocks(&self, owned: &[(u64, u32, bool)], punch: bool) -> Result<()> {
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let mut img = write_unpoison(&self.img.inner);
+        if img.shared_fallback {
+            for &(page, _, _) in owned {
+                img.zero_fallback_page(page, punch)?;
+            }
+            return Ok(());
+        }
+        for &(page, blk_no, from_absent_shared) in owned {
+            if from_absent_shared {
+                let (chunk, _) = img.split_page(page)?;
+                img.ensure_alloc_blk(chunk, blk_no)?;
+                let bit = img.chunk_alloc_offset(chunk) * 8 + (blk_no - 1) as usize;
+                if (img.alloc[bit / 8] & (1u8 << (bit % 8))) == 0 {
+                    img.alloc[bit / 8] |= 1u8 << (bit % 8);
+                    img.note_alloc_change(chunk, blk_no)?;
+                }
+                img.local_map_set(page, blk_no)?;
+                img.mark_map(page);
+            } else {
+                let ent = img.local_map_get(page)?;
+                if (ent & CUBESTOR_FROM_SHARED) != 0 {
+                    img.local_map_set(page, blk_no)?;
+                    img.mark_map(page);
+                }
+            }
+            img.delta_set(page)?;
+            img.crc_set_zero_page(page)?;
+            img.data_dirty = true;
+            img.stamp_device_write();
+        }
+        Ok(())
+    }
+
+    fn write_zeroes_aligned_batch(
+        &self,
+        start_page: u64,
+        count: usize,
+        blk: usize,
+        punch: bool,
+    ) -> Result<()> {
+        let _guards = lock_page_range(&self.img.page_locks, start_page, count, write_unpoison);
+        let mut owned: Vec<(u64, u32, bool)> = Vec::new();
+        let (meta_fd, data_fd, data_begin, block_size) = {
+            let mut img = write_unpoison(&self.img.inner);
+            if img.device_writes_closed() {
+                return Err(img.device_write_error());
+            }
+            if self.needs_fallback_reconcile(&img) {
+                self.reconcile_image(&mut img)?;
+            }
+            if img.shared_fallback {
+                for i in 0..count {
+                    img.zero_page(start_page + i as u64, punch)?;
+                }
+                return Ok(());
+            }
+            let _ = img.split_page(start_page)?;
+            let meta_fd = img.local_fd.as_raw_fd();
+            let data_fd = img.data_write_fd();
+            let data_begin = img.data_begin_for_page(start_page)?;
+            let block_size = img.block_size;
+            for i in 0..count {
+                let page = start_page + i as u64;
+                let ent = img.local_map_get(page)?;
+                if cubestor_is_block(ent) {
+                    let b = cubestor_block(ent);
+                    if b == 0 || b > img.block_count {
+                        return Err(Error::eio(format!(
+                            "{}: map entry {b} is out of range",
+                            img.name
+                        )));
+                    }
+                    owned.push((page, b, false));
+                    continue;
+                }
+                if ent == CUBESTOR_ABSENT {
+                    if !img.block_remap && !img.full && img.has_shared() {
+                        let sent = img.shared_map_get(page)?;
+                        if cubestor_is_block(sent) {
+                            let b = cubestor_block(sent);
+                            if b == 0 || b > img.block_count {
+                                return Err(Error::eio(format!(
+                                    "{}: shared map entry {b} is out of range",
+                                    img.name
+                                )));
+                            }
+                            owned.push((page, b, true));
+                            continue;
+                        }
+                    }
+                    img.local_map_set(page, CUBESTOR_ZERO)?;
+                    img.mark_map(page);
+                    img.delta_set(page)?;
+                    img.crc_set_zero_page(page)?;
+                    img.stamp_device_write();
+                    continue;
+                }
+                if ent == CUBESTOR_ZERO {
+                    continue;
+                }
+                return Err(Error::eio(format!("{}: invalid map entry {ent}", img.name)));
+            }
+            (meta_fd, data_fd, data_begin, block_size)
+        };
+
+        if owned.is_empty() {
+            return Ok(());
+        }
+
+        // Sort by physical block index so adjacent blocks coalesce into a single
+        // hole punch or zero write.
+        owned.sort_unstable_by_key(|&(_, b, _)| b);
+        let mut zeros: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while i < owned.len() {
+            let start_blk = owned[i].1;
+            let mut sub_len = 1usize;
+            while i + sub_len < owned.len() && owned[i + sub_len].1 == start_blk + sub_len as u32 {
+                sub_len += 1;
+            }
+            let sub_bytes = sub_len * blk;
+            if let Err(err) = self
+                .img
+                .storage
+                .local
+                .write
+                .charge_request(1, sub_bytes as u64)
+            {
+                let _ = self.commit_zeroed_owned_blocks(&owned[..i], punch);
+                return Err(err);
+            }
+            // Coalesce multi-block discards into a single hole punch. For an
+            // isolated single-block discard, zero-fill in place whenever the
+            // offset is already a private allocated local extent (including
+            // unwritten preallocated extents before writeback, so we don't
+            // punch a 4 KiB hole through a freshly fallocated 8 MiB extent),
+            // while still punching sparse holes and reflink-shared extents.
+            let off = data_begin + u64::from(start_blk - 1) * u64::from(block_size);
+            let zero_in_place_single = punch
+                && sub_len == 1
+                && !owned[i].2
+                && probe_range_extents(meta_fd, off, u64::from(block_size)).is_private_allocated();
+            let punched = if punch && !zero_in_place_single {
+                try_punch_hole(meta_fd, off, sub_bytes as u64)
+            } else {
+                Ok(false)
+            };
+            let io_res = match punched {
+                Ok(true) => Ok(()),
+                Err(e) => Err(Error::from_io(&format!("discard {}", self.img.name), e)),
+                Ok(false) => self
+                    .img
+                    .data_io
+                    .zero(data_fd, data_begin, start_blk, sub_len as u32, &mut zeros)
+                    .map_err(|e| Error::from_io(&format!("pwrite zeroes {}", self.img.name), e)),
+            };
+            if let Err(err) = io_res {
+                let _ = self.commit_zeroed_owned_blocks(&owned[..i], punch);
+                return Err(err);
+            }
+            i += sub_len;
+        }
+
+        self.commit_zeroed_owned_blocks(&owned, punch)
     }
 
     /// Appends `(length, status_flags)` descriptors directly into `out` under `RwLock::read()`.
@@ -5052,11 +6325,12 @@ impl Session for ExportSession {
     }
 
     fn info(&self) -> SessionInfo {
-        let writable = self.writable;
+        let inner = read_unpoison(&self.img.inner);
+        let writable = self.writable && !inner.device_writes_closed();
         SessionInfo {
             virtual_size: self.virtual_size,
             min_block: 512,
-            preferred_block: read_unpoison(&self.img.inner).block_size,
+            preferred_block: inner.block_size,
             max_block: u32::MAX,
             writable,
             can_flush: writable,
@@ -5073,6 +6347,13 @@ impl Session for ExportSession {
         self.measured(observe::BackendOp::Read, offset, n, || {
             ExportSession::pread(self, buf, offset)
         })
+    }
+
+    fn check_write_throttle(&self, bytes: u64) -> Result<()> {
+        if self.limit_write {
+            self.img.ratelimit.write.peek_defer(1, bytes)?;
+        }
+        Ok(())
     }
 
     fn pwrite(&self, buf: &[u8], offset: u64, flags: IoFlags) -> Result<()> {
@@ -5162,10 +6443,10 @@ impl Session for ExportSession {
 mod tests {
     use super::*;
     use crate::backend::overlay::format::{
-        alloc_set, chunk_data_bytes, header_store, local_header_store, set_name,
+        alloc_set, chunk_data_bytes, encode_u32s, header_store, local_header_store, set_name,
     };
     use crate::core::Backend;
-    use crate::io_util::{store_map, store_map_at};
+    use crate::io_util::{pwrite_block, range_is_private_written, store_map_at};
     use std::fs::{self, OpenOptions};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -5293,49 +6574,92 @@ mod tests {
     }
 
     #[test]
-    fn map_cache_preload_all_and_chunked_populate_non_page_multiple_entries() {
-        let tmp = TempDir::new("mapcache");
-        for &(block_size, nentries) in &[(512u32, 310u32), (4096u32, 2500u32)] {
-            let path = tmp.path().join(format!("map-{block_size}"));
-            let entries: Vec<u32> = (0..nentries).map(|i| (i * 7 + 1) & 0x7fff_ffff).collect();
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&path)
-                .expect("create map file");
-            let fd = file.as_raw_fd();
-            store_map(fd, &entries, block_size).expect("store map");
+    fn shared_meta_cache_enforces_budget_evicts_and_cleans_volume() {
+        let cache = SharedMetaCache::new(16 * 1024); // 4 pages of 4 KiB
+        let vol_a = cache.alloc_vol_id();
+        let vol_b = cache.alloc_vol_id();
 
-            // 1. preload_all loads every page in one read.
-            let preloaded = MapCache::new(nentries, block_size);
-            preloaded.preload_all(fd).expect("preload_all");
-            assert!(preloaded.pages.iter().all(|p| p.get().is_some()));
-            for (i, &expected) in entries.iter().enumerate() {
-                assert_eq!(preloaded.get(fd, i as u32).unwrap(), expected);
-            }
-            assert!(preloaded.get(fd, nentries).is_err());
-
-            // 2. get_chunked populates a whole chunk on miss (2 pages per chunk).
-            let chunked = MapCache::new(nentries, block_size);
-            let chunk_bytes = (block_size as usize) * 2;
-            assert_eq!(chunked.get_chunked(fd, 0, chunk_bytes).unwrap(), entries[0]);
-            assert!(chunked.pages[0].get().is_some());
-            assert!(chunked.pages[1].get().is_some());
-            assert!(chunked.pages[2].get().is_none());
-            // Access last page -> loads page 2 without error on partial tail.
-            let last = nentries - 1;
-            assert_eq!(
-                chunked.get_chunked(fd, last, chunk_bytes).unwrap(),
-                entries[last as usize]
+        for page in 0..8u32 {
+            let key = SharedMetaKey {
+                vol_id: vol_a,
+                kind: META_KIND_SHARED_MAP,
+                chunk: 0,
+                page,
+            };
+            let words = vec![page + 10; 1024].into_boxed_slice();
+            cache.insert_page(key, words);
+            assert!(
+                cache.used_bytes() <= 16 * 1024,
+                "used {} exceeded cap",
+                cache.used_bytes()
             );
-            assert!(chunked.pages[2].get().is_some());
         }
+
+        // Insert another volume's pages and verify budget stays bounded.
+        for page in 0..4u32 {
+            let key = SharedMetaKey {
+                vol_id: vol_b,
+                kind: META_KIND_SHARED_CRC,
+                chunk: 0,
+                page,
+            };
+            let words = vec![page + 100; 1024].into_boxed_slice();
+            cache.insert_page(key, words);
+            assert!(cache.used_bytes() <= 16 * 1024);
+        }
+
+        // Updating an existing page works in place.
+        let key_b0 = SharedMetaKey {
+            vol_id: vol_b,
+            kind: META_KIND_SHARED_CRC,
+            chunk: 0,
+            page: 0,
+        };
+        if cache.has_page(key_b0) {
+            cache.update_word(key_b0, 3, 0xDEAD_BEEF);
+            assert_eq!(cache.get_word(key_b0, 3), Some(0xDEAD_BEEF));
+        }
+
+        // Shrinking max_bytes evicts down to the new cap immediately.
+        cache.set_max_bytes(8 * 1024);
+        assert!(cache.used_bytes() <= 8 * 1024);
+
+        // Removing both volumes frees all tracked bytes.
+        cache.remove_volume(vol_a);
+        cache.remove_volume(vol_b);
+        assert_eq!(cache.used_bytes(), 0);
+
+        // All-zero pages do not allocate a 4 KiB buffer until a non-zero write expands them.
+        cache.set_max_bytes(16 * 1024);
+        let vol_z = cache.alloc_vol_id();
+        let zero_key = SharedMetaKey {
+            vol_id: vol_z,
+            kind: META_KIND_SHARED_MAP,
+            chunk: 0,
+            page: 0,
+        };
+        cache.insert_zero_page(zero_key, 1024);
+        let zero_bytes = cache.used_bytes();
+        assert!(
+            zero_bytes > 0 && zero_bytes < 512,
+            "zero page used {zero_bytes}"
+        );
+        assert_eq!(cache.get_word(zero_key, 0), Some(0));
+        assert_eq!(cache.get_word(zero_key, 1023), Some(0));
+        // Updating a zero slot with 0 keeps it compressed.
+        cache.update_word(zero_key, 5, 0);
+        assert_eq!(cache.used_bytes(), zero_bytes);
+        // Writing a non-zero word expands the page to Dense (4 KiB).
+        cache.update_word(zero_key, 5, 42);
+        assert_eq!(cache.used_bytes(), 4096);
+        assert_eq!(cache.get_word(zero_key, 5), Some(42));
+        assert_eq!(cache.get_word(zero_key, 6), Some(0));
+        cache.remove_volume(vol_z);
+        assert_eq!(cache.used_bytes(), 0);
     }
 
     #[test]
-    fn overlay_open_preloads_shared_map_and_coalesces_mixed_reads() {
+    fn overlay_open_loads_shared_map_on_demand_and_coalesces_mixed_reads() {
         let tmp = TempDir::new("coalesce");
         let local_dir = tmp.path().join("local");
         let shared_dir = tmp.path().join("shared");
@@ -5431,10 +6755,17 @@ mod tests {
         );
         let session = state.open_session("vol", false).expect("open session");
 
-        // Verify shared_map was preloaded during open before any pread.
+        // Open must not preload shared_map; cache stays empty until a read misses.
         {
             let img = read_unpoison(&session.img.inner);
-            assert!(img.shared_maps[0].pages.iter().all(|p| p.get().is_some()));
+            let key = SharedMetaKey {
+                vol_id: img.vol_id,
+                kind: META_KIND_SHARED_MAP,
+                chunk: 0,
+                page: 0,
+            };
+            assert!(!img.shared_meta_cache.has_page(key));
+            assert_eq!(state.shared_meta_cache_used_bytes(), 0);
         }
 
         // Build ground truth for all 20 pages.
@@ -5458,10 +6789,20 @@ mod tests {
             expected[p * block_size as usize..(p + 1) * block_size as usize].fill(page_byte(p));
         }
 
-        // 1. Full aligned read spanning all source transitions.
+        // 1. Full aligned read spanning all source transitions populates shared_map on demand.
         let mut got = vec![0xFFu8; expected.len()];
         session.pread(&mut got, 0).expect("full aligned pread");
         assert_eq!(got, expected);
+        {
+            let img = read_unpoison(&session.img.inner);
+            let key = SharedMetaKey {
+                vol_id: img.vol_id,
+                kind: META_KIND_SHARED_MAP,
+                chunk: 0,
+                page: 0,
+            };
+            assert!(img.shared_meta_cache.has_page(key));
+        }
 
         // 2. Unaligned head + aligned middle + unaligned tail across source boundaries.
         for &(off, len) in &[
@@ -5526,7 +6867,236 @@ mod tests {
         let full_session = state.open_session("fullvol", true).expect("open fullvol");
         {
             let img = read_unpoison(&full_session.img.inner);
-            assert!(img.shared_maps[0].pages.iter().all(|p| p.get().is_none()));
+            let key = SharedMetaKey {
+                vol_id: img.vol_id,
+                kind: META_KIND_SHARED_MAP,
+                chunk: 0,
+                page: 0,
+            };
+            assert!(!img.shared_meta_cache.has_page(key));
+        }
+        drop(full_session);
+        drop(session);
+        assert_eq!(state.shared_meta_cache_used_bytes(), 0);
+    }
+
+    #[test]
+    fn shared_meta_cache_budget_and_zero_mode_serve_multi_volume_reads_and_verify() {
+        let tmp = TempDir::new("metacache-budget");
+        let local_dir = tmp.path().join("local");
+        let shared_dir = tmp.path().join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let block_size = 4096u32;
+        let nentries = 32u32;
+        for v in 0..6u32 {
+            let name = format!("v{v}");
+            let mut shared_map = vec![CUBESTOR_ABSENT; nentries as usize];
+            let mut shared_blocks = Vec::new();
+            for p in 0..nentries {
+                let blk = p + 1;
+                shared_map[p as usize] = blk;
+                shared_blocks.push((blk, ((v * 31 + p) & 0xff) as u8));
+            }
+            let local_map = vec![CUBESTOR_ABSENT; nentries as usize];
+            let shared_alloc: Vec<u32> = shared_blocks.iter().map(|(b, _)| *b).collect();
+            write_test_image(
+                &shared_dir.join(&name),
+                &name,
+                block_size,
+                nentries,
+                nentries,
+                &shared_map,
+                &shared_blocks,
+                &[],
+                0,
+                false,
+            );
+            write_test_image(
+                &local_dir.join(&name),
+                &name,
+                block_size,
+                nentries,
+                nentries,
+                &local_map,
+                &[],
+                &shared_alloc,
+                0,
+                true,
+            );
+        }
+
+        let ldfd = crate::io_util::open_path(
+            &local_dir,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared_dir).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local_dir.to_string_lossy().into_owned(),
+                shared_dir.to_string_lossy().into_owned(),
+                false,
+                ldfd,
+                shared_store,
+                true,
+                0,
+                0,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        // Tight global cap: only 2 pages (8 KiB) for all 6 volumes combined.
+        state.set_shared_meta_cache_bytes(8 * 1024);
+
+        let sessions: Vec<_> = (0..6u32)
+            .map(|v| state.open_session(&format!("v{v}"), false).unwrap())
+            .collect();
+        assert!(state.shared_meta_cache_used_bytes() <= 8 * 1024);
+
+        // Read every page across all 6 volumes repeatedly, forcing evictions and reloads.
+        for _round in 0..2 {
+            for (v, session) in sessions.iter().enumerate() {
+                for p in 0..nentries {
+                    let mut buf = vec![0u8; block_size as usize];
+                    session
+                        .pread(&mut buf, u64::from(p) * u64::from(block_size))
+                        .unwrap();
+                    let want = ((v as u32 * 31 + p) & 0xff) as u8;
+                    assert!(buf.iter().all(|&b| b == want), "v{v} page {p} mismatch");
+                }
+                assert!(state.shared_meta_cache_used_bytes() <= 8 * 1024);
+            }
+        }
+
+        // Disable cache completely (0 bytes) and verify reads still succeed with 0 bytes used.
+        state.set_shared_meta_cache_bytes(0);
+        assert_eq!(state.shared_meta_cache_used_bytes(), 0);
+        for (v, session) in sessions.iter().enumerate() {
+            let mut buf = vec![0u8; block_size as usize];
+            session.pread(&mut buf, 4 * u64::from(block_size)).unwrap();
+            let want = ((v as u32 * 31 + 4) & 0xff) as u8;
+            assert!(buf.iter().all(|&b| b == want));
+        }
+        assert_eq!(state.shared_meta_cache_used_bytes(), 0);
+
+        drop(sessions);
+        assert_eq!(state.shared_meta_cache_used_bytes(), 0);
+    }
+
+    #[test]
+    fn shared_fallback_with_verify_updates_shared_meta_cache_and_reopens_cleanly() {
+        let tmp = TempDir::new("fallback-verify-cache");
+        let local_dir = tmp.path().join("local");
+        let shared_dir = tmp.path().join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let block_size = 4096u32;
+        let virtual_size = 16 * u64::from(block_size);
+        // Create a valid verified image via local::create, copy to shared, clear FULL on local.
+        crate::backend::local::create_with_verify(
+            &local_dir,
+            "fb",
+            virtual_size,
+            0,
+            block_size,
+            true,
+        )
+        .unwrap();
+        fs::copy(local_dir.join("fb"), shared_dir.join("fb")).unwrap();
+        {
+            // Clear CUBESTOR_G_F_FULL on both so overlay reads/writes go through shared layer,
+            // and mark local as UNSYNCED so device writes are accepted.
+            for (idx, p) in [local_dir.join("fb"), shared_dir.join("fb")]
+                .iter()
+                .enumerate()
+            {
+                let f = OpenOptions::new().read(true).write(true).open(p).unwrap();
+                let mut info = read_header(f.as_raw_fd()).unwrap();
+                info.global_flags &= !CUBESTOR_G_F_FULL;
+                let mut h = [0u8; CUBESTOR_HEADER_SIZE];
+                header_store(&mut h, &info);
+                pwrite_full(f.as_raw_fd(), &h, 0).unwrap();
+                if idx == 0 {
+                    info.sync_state = CUBESTOR_SYNC_UNSYNCED;
+                    let mut lh = [0u8; CUBESTOR_HEADER_SIZE];
+                    local_header_store(&mut lh, &info);
+                    pwrite_full(f.as_raw_fd(), &lh, info.local_header_begin).unwrap();
+                }
+            }
+        }
+
+        let open_state = || {
+            let ldfd = crate::io_util::open_path(
+                &local_dir,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                0,
+            )
+            .unwrap();
+            let shared_store = Arc::new(
+                crate::backend::overlay::shared::DirectoryShared::open(&shared_dir).unwrap(),
+            );
+            // Force shared fallback by setting fallback_low_bytes = u64::MAX.
+            let state = Arc::new(
+                CubestorState::new(
+                    local_dir.to_string_lossy().into_owned(),
+                    shared_dir.to_string_lossy().into_owned(),
+                    false,
+                    ldfd,
+                    shared_store,
+                    true,
+                    u64::MAX,
+                    u64::MAX,
+                    false,
+                    0,
+                )
+                .unwrap(),
+            );
+            state.set_verify_policy(VerifyPolicy::Error);
+            state
+        };
+
+        let pat_a = vec![0xA3u8; block_size as usize];
+        let pat_b = vec![0x5Cu8; block_size as usize];
+        {
+            let state = open_state();
+            let session = state.open_session("fb", false).unwrap();
+
+            // Cold read populates an AllZero page in SharedMetaCache for page 2.
+            let mut zero = vec![0xFFu8; block_size as usize];
+            session.pread(&mut zero, 2 * u64::from(block_size)).unwrap();
+            assert!(zero.iter().all(|&b| b == 0));
+
+            // Write under forced shared_fallback expands AllZero page -> Dense and updates shared_crc.
+            session.pwrite(&pat_a, 2 * u64::from(block_size)).unwrap();
+            let mut got = vec![0u8; block_size as usize];
+            session.pread(&mut got, 2 * u64::from(block_size)).unwrap();
+            assert_eq!(got, pat_a);
+
+            // Overwrite same page under shared_fallback and re-verify CRC through cache.
+            session.pwrite(&pat_b, 2 * u64::from(block_size)).unwrap();
+            session.pread(&mut got, 2 * u64::from(block_size)).unwrap();
+            assert_eq!(got, pat_b);
+
+            session.flush().unwrap();
+            drop(session);
+            assert_eq!(state.shared_meta_cache_used_bytes(), 0);
+        }
+
+        // Reopen with a cold cache and verify CRC + bytes directly from disk.
+        {
+            let state = open_state();
+            let session = state.open_session("fb", false).unwrap();
+            let mut got = vec![0u8; block_size as usize];
+            session.pread(&mut got, 2 * u64::from(block_size)).unwrap();
+            assert_eq!(got, pat_b);
+            drop(session);
+            assert_eq!(state.shared_meta_cache_used_bytes(), 0);
         }
     }
 
@@ -6132,8 +7702,8 @@ mod tests {
             let img = read_unpoison(&session.img.inner);
             let ent1 = img.local_map_get(1u64).unwrap();
             assert_ne!(ent1 & CUBESTOR_FROM_SHARED, 0);
-            assert!(img.delta_test(1u64));
-            assert!(!img.delta_test(3u64));
+            assert!(img.delta_test(1u64).unwrap());
+            assert!(!img.delta_test(3u64).unwrap());
         }
 
         // Remove parent: page 0 and page 3 fall back to child's own local copies (0x10 and 0x53).
@@ -6313,12 +7883,81 @@ mod tests {
     }
 
     #[test]
+    fn page_stripes_are_ordered_and_unique_for_reads_and_writes() {
+        let locks = [const { RwLock::new(()) }; 4];
+        for (start, count, expected) in [
+            (0, 0, &[][..]),
+            (5, 1, &[1]),
+            (1, 2, &[1, 2]),
+            (3, 3, &[0, 1, 3]),
+            (2, 4, &[0, 1, 2, 3]),
+            (3, 6, &[0, 1, 2, 3]),
+        ] {
+            let mut order = Vec::new();
+            let guards = lock_page_range(&locks, start, count, |lock| {
+                order.push(locks.iter().position(|l| std::ptr::eq(l, lock)).unwrap());
+                read_unpoison(lock)
+            });
+            assert_eq!(order, expected);
+            for (i, lock) in locks.iter().enumerate() {
+                assert_eq!(lock.try_write().is_err(), expected.contains(&i));
+            }
+            drop(guards);
+            let _writers = lock_page_range(&locks, start, count, write_unpoison);
+            for (i, lock) in locks.iter().enumerate() {
+                assert_eq!(lock.try_read().is_err(), expected.contains(&i));
+            }
+        }
+    }
+
+    fn supports_direct_write(path: &std::path::Path) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+        {
+            Ok(_) => true,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => false,
+            Err(e) => panic!("probe O_DIRECT: {e}"),
+        }
+    }
+
+    #[test]
+    fn writearound_read_locks_follow_image_not_session_writability() {
+        let dir = TempDir::new("writearound-read-locks");
+        crate::backend::local::create(dir.path(), "vol", 65536, 0, 4096).unwrap();
+        let dirfd = fs::File::open(dir.path()).unwrap().into();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        state.set_local_cache_policy(LocalCachePolicy::WriteAround);
+        {
+            let ro = state.open_session("vol", true).unwrap();
+            assert!(matches!(ro.lock_read_pages(0, 8192), PageGuards::None));
+            assert!(matches!(state.open_session("vol", false), Err(e) if e.errno == libc::EROFS));
+        }
+        if !supports_direct_write(&dir.path().join("vol")) {
+            return;
+        }
+        let rw = state.open_session("vol", false).unwrap();
+        let ro = state.open_session("vol", true).unwrap();
+        assert!(!ro.writable && Arc::ptr_eq(&ro.img, &rw.img));
+        assert!(matches!(ro.lock_read_pages(0, 0), PageGuards::None));
+        let _guards = ro.lock_read_pages(4095, 2);
+        assert!(rw.img.page_locks[0].try_write().is_err());
+        assert!(rw.img.page_locks[1].try_write().is_err());
+        assert!(rw.img.page_locks[2].try_write().is_ok());
+    }
+
+    #[test]
     fn batched_write_and_shared_cache_mirror_to_mmap_without_flush_and_stripes_do_not_deadlock() {
         // 1. Concurrent wraparound stripe locking (`PAGE_LOCKS`) never deadlocks.
         let locks = std::sync::Arc::new(
             (0..PAGE_LOCKS)
-                .map(|_| Mutex::new(()))
-                .collect::<Vec<Mutex<()>>>(),
+                .map(|_| RwLock::new(()))
+                .collect::<Vec<RwLock<()>>>(),
         );
         let mut threads = Vec::new();
         for t in 0..8usize {
@@ -6326,7 +7965,7 @@ mod tests {
             threads.push(std::thread::spawn(move || {
                 for iter in 0..200u64 {
                     let start = (PAGE_LOCKS as u64 - 8) + ((t as u64 + iter) % 16);
-                    let _g = lock_page_range(&locks, start, 32);
+                    let _g = lock_page_range(&locks, start, 32, write_unpoison);
                 }
             }));
         }
@@ -6441,5 +8080,2196 @@ mod tests {
         let disk_hdr = file_header(&local_path);
         assert!(disk_hdr.alloc_loaded_pages > 0);
         assert!(disk_hdr.last_dev_write_time > 0);
+    }
+
+    #[test]
+    fn local_meta_fallback_propagates_read_and_write_errors() {
+        let dir = TempDir::new("meta-fallback-err");
+        crate::backend::local::create(dir.path(), "vol", 1024 * 1024, 0, 4096).unwrap();
+        let backend = crate::backend::local::LocalBackend::open(dir.path(), false).unwrap();
+        let ldfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        drop(backend);
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), ldfd, false)
+                .unwrap(),
+        );
+        let session = state.open_session("vol", false).unwrap();
+        {
+            let mut img = write_unpoison(&session.img.inner);
+            // Set page 1's delta bit first while mmap is active.
+            img.delta_set(1u64).unwrap();
+            assert!(img.delta_test(1u64).unwrap());
+
+            // Simulate mmap unavailable (as when a lazy chunk mmap fails) and
+            // replace local_fd with an O_PATH descriptor whose pread/pwrite fail with EBADF.
+            img.meta = None;
+            img.chunk_metas.clear();
+            let poisoned = crate::io_util::open_path(
+                &dir.path().join("vol"),
+                libc::O_PATH | libc::O_CLOEXEC,
+                0,
+            )
+            .unwrap();
+            let real_fd = std::mem::replace(&mut img.local_fd, Arc::new(poisoned));
+
+            let bitmap_begin = img.bitmap_begin;
+            assert!(img.mirror_bytes(bitmap_begin, &[0xFF]).is_err());
+            assert!(img.local_map_set(0u64, 1).is_err());
+            assert!(img.delta_test(1u64).is_err());
+            assert!(img.delta_set(2u64).is_err());
+            assert!(img.delta_clear(1u64).is_err());
+
+            // Restore real fd and verify sibling delta bit on page 1 was NOT clobbered.
+            img.local_fd = real_fd;
+            img.attach_local_meta().unwrap();
+            assert!(img.delta_test(1u64).unwrap());
+            assert!(!img.delta_test(2u64).unwrap());
+        }
+    }
+
+    #[test]
+    fn prealloc_window_allocates_and_reclaims_unused_tail_safely() {
+        let dir = TempDir::new("prealloc-window");
+        let local_dir = dir.path().join("local");
+        let shared_dir = dir.path().join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let block_size = 4096u32;
+        let virtual_size = 4 * 1024 * 1024u64; // 1024 pages
+                                               // Shared image has page 300 mapped to physical block 200 (inside the 2 MiB window 1..=512).
+        let shared_path = shared_dir.join("vol");
+        let mut sh_hdr =
+            CubestorInfo::with_journal(virtual_size, "vol", "", block_size, 0).unwrap();
+        sh_hdr.global_flags |= CUBESTOR_G_F_FULL;
+        let mut sh_map = vec![CUBESTOR_ABSENT; sh_hdr.nentries as usize];
+        sh_map[300] = 200;
+        let mut sh_alloc = vec![0u8; bitmap_bytes(sh_hdr.nentries) as usize];
+        sh_alloc[(200 - 1) / 8] |= 1u8 << ((200 - 1) % 8);
+        let sh_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&shared_path)
+            .unwrap();
+        let sh_fd = sh_file.as_raw_fd();
+        let sh_len = volume_image_len(
+            sh_hdr.chunk_meta_offset,
+            sh_hdr.chunk_meta_bytes,
+            sh_hdr.chunk_blocks,
+            sh_hdr.block_size,
+            sh_hdr.chunk_count,
+        );
+        ftruncate_fd(sh_fd, sh_len).unwrap();
+        let mut raw_sh = [0u8; CUBESTOR_HEADER_SIZE];
+        header_store(&mut raw_sh, &sh_hdr);
+        pwrite_full(sh_fd, &raw_sh, 0).unwrap();
+        crate::io_util::store_map_at(sh_fd, &sh_map, block_size, sh_hdr.chunk_meta_offset).unwrap();
+        let sh_alloc_off = chunk_alloc_bitmap_begin(
+            sh_hdr.chunk_meta_offset,
+            sh_hdr.chunk_blocks,
+            sh_hdr.block_size,
+        );
+        pwrite_full(sh_fd, &sh_alloc, sh_alloc_off).unwrap();
+        pwrite_block(
+            sh_fd,
+            sh_hdr.data_begin,
+            200,
+            block_size,
+            &vec![0x55u8; 4096],
+        )
+        .unwrap();
+        drop(sh_file);
+
+        // Local overlay starts empty (all ABSENT).
+        let local_path = local_dir.join("vol");
+        let mut loc_hdr =
+            CubestorInfo::with_journal(virtual_size, "vol", "", block_size, 0).unwrap();
+        loc_hdr.local_flags |= CUBESTOR_L_F_DELTA;
+        let loc_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&local_path)
+            .unwrap();
+        let loc_fd = loc_file.as_raw_fd();
+        ftruncate_fd(loc_fd, sh_len).unwrap();
+        let mut raw_loc = [0u8; CUBESTOR_HEADER_SIZE];
+        header_store(&mut raw_loc, &loc_hdr);
+        pwrite_full(loc_fd, &raw_loc, 0).unwrap();
+        let mut raw_l = [0u8; CUBESTOR_HEADER_SIZE];
+        local_header_store(&mut raw_l, &loc_hdr);
+        pwrite_full(loc_fd, &raw_l, loc_hdr.local_header_begin).unwrap();
+        drop(loc_file);
+
+        let local_dirfd = crate::io_util::open_path(
+            &local_dir,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared_dir).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local_dir.to_string_lossy().into_owned(),
+                shared_dir.to_string_lossy().into_owned(),
+                false,
+                local_dirfd,
+                shared_store,
+                false,
+                0,
+                0,
+                true,
+                0,
+            )
+            .unwrap(),
+        );
+        state.set_local_prealloc_window_bytes(2 * 1024 * 1024);
+
+        let session = state.open_session("vol", false).unwrap();
+        // Write 4 sequential pages (16 KiB) at page 0 -> triggers 2 MiB fallocate window [1..=512].
+        session.pwrite(&vec![0xAAu8; 16 * 1024], 0).unwrap();
+        // Overwrite page 300 -> reuses shared block 200 right inside [1..=512].
+        session
+            .pwrite(&vec![0xEEu8; 4096], 300 * u64::from(block_size))
+            .unwrap();
+        session.flush().unwrap();
+
+        let blocks_during =
+            std::os::unix::fs::MetadataExt::blocks(&fs::metadata(&local_path).unwrap());
+        // Dropping the session runs image_release -> reclaim_unused_prealloc.
+        drop(session);
+
+        let blocks_after =
+            std::os::unix::fs::MetadataExt::blocks(&fs::metadata(&local_path).unwrap());
+        if blocks_during * 512 >= 2 * 1024 * 1024 {
+            assert!(
+                blocks_after < blocks_during,
+                "expected trailing unused prealloc blocks to be reclaimed: during={} after={}",
+                blocks_during,
+                blocks_after
+            );
+        }
+
+        // Reopen and confirm written sequential pages and block 200 inside the window are intact.
+        let session2 = state.open_session("vol", true).unwrap();
+        let mut head = vec![0u8; 16 * 1024];
+        session2.pread(&mut head, 0).unwrap();
+        assert_eq!(head, vec![0xAAu8; 16 * 1024]);
+        let mut mid = vec![0u8; 4096];
+        session2
+            .pread(&mut mid, 300 * u64::from(block_size))
+            .unwrap();
+        assert_eq!(mid, vec![0xEEu8; 4096]);
+        drop(session2);
+
+        // Window size 0 disables preallocation cleanly.
+        state.set_local_prealloc_window_bytes(0);
+        let session3 = state.open_session("vol", false).unwrap();
+        session3
+            .pwrite(&vec![0xBBu8; 4096], 10 * u64::from(block_size))
+            .unwrap();
+        {
+            let img = read_unpoison(&session3.img.inner);
+            assert!(img.prealloc_windows.is_empty());
+        }
+    }
+
+    #[test]
+    fn write_zeroes_coalesces_multi_block_punch_and_keeps_single_block_contiguous() {
+        let dir = TempDir::new("write-zeroes-coalesce");
+        let block = 4096usize;
+        crate::backend::local::create_with_verify(
+            dir.path(),
+            "vol",
+            1024 * 1024,
+            0,
+            block as u32,
+            true,
+        )
+        .unwrap();
+        let path = dir.path().join("vol");
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        state.set_verify_policy(VerifyPolicy::Error);
+        // Disable preallocation so st_blocks reflects only written/punched data blocks.
+        state.set_local_prealloc_window_bytes(0);
+
+        let session = state.open_session("vol", false).unwrap();
+        // Write 32 contiguous pages (128 KiB).
+        session.pwrite(&vec![0xCCu8; 32 * block], 0).unwrap();
+        session.flush().unwrap();
+        let blocks_full = std::os::unix::fs::MetadataExt::blocks(&fs::metadata(&path).unwrap());
+
+        // Single-block write_zeroes (page 4) zeroes in place without punching a 4 KiB hole.
+        session
+            .write_zeroes(block as u32, (4 * block) as u64, false, false)
+            .unwrap();
+        session.flush().unwrap();
+        let blocks_after_single =
+            std::os::unix::fs::MetadataExt::blocks(&fs::metadata(&path).unwrap());
+        assert_eq!(
+            blocks_after_single, blocks_full,
+            "isolated single-block discard should zero in place rather than punch a 4 KiB hole"
+        );
+        let mut p4 = vec![0xFFu8; block];
+        session.pread(&mut p4, (4 * block) as u64).unwrap();
+        assert_eq!(p4, vec![0u8; block]);
+
+        // Multi-block write_zeroes (pages 8..24 = 64 KiB) coalesces and punches one hole.
+        session
+            .write_zeroes((16 * block) as u32, (8 * block) as u64, false, false)
+            .unwrap();
+        session.flush().unwrap();
+        let blocks_after_multi =
+            std::os::unix::fs::MetadataExt::blocks(&fs::metadata(&path).unwrap());
+        assert!(
+            blocks_after_multi < blocks_full,
+            "multi-block discard should reclaim blocks: before={} after={}",
+            blocks_full,
+            blocks_after_multi
+        );
+        let mut mid = vec![0xFFu8; 16 * block];
+        session.pread(&mut mid, (8 * block) as u64).unwrap();
+        assert_eq!(mid, vec![0u8; 16 * block]);
+
+        // Unaligned head + aligned middle + unaligned tail with NO_HOLE preserves neighbors.
+        let unaligned_off = (25 * block + 512) as u64;
+        let unaligned_len = (3 * block) as u32; // crosses pages 25, 26, 27, 28
+        session
+            .write_zeroes(unaligned_len, unaligned_off, false, true)
+            .unwrap();
+        let mut check = vec![0u8; 4 * block];
+        session.pread(&mut check, (25 * block) as u64).unwrap();
+        assert_eq!(&check[..512], &vec![0xCCu8; 512][..]);
+        assert_eq!(&check[512..512 + 3 * block], &vec![0u8; 3 * block][..]);
+        assert_eq!(&check[512 + 3 * block..], &vec![0xCCu8; block - 512][..]);
+    }
+
+    #[test]
+    fn lazy_meta_band_materialization_preserves_entries_and_leaves_untouched_bands_sparse() {
+        let dir = TempDir::new("meta-band-materialize");
+        let block = 4096usize;
+        // 1 GiB virtual volume -> 1 MiB local_map = two 512 KiB bands.
+        let vol_size = 1024 * 1024 * 1024u64;
+        crate::backend::local::create_with_verify(
+            dir.path(),
+            "vol",
+            vol_size,
+            0,
+            block as u32,
+            false,
+        )
+        .unwrap();
+        let path = dir.path().join("vol");
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+
+        // Phase 1: with prealloc disabled, write one page in band 0.
+        // Band 0 remains sparse (not materialized as one 512 KiB written extent).
+        state.set_local_prealloc_window_bytes(0);
+        {
+            let s = state.open_session("vol", false).unwrap();
+            s.pwrite(&vec![0xAAu8; block], 0).unwrap();
+            s.flush().unwrap();
+        }
+        let info = {
+            let f = fs::File::open(&path).unwrap();
+            let info = read_header(f.as_raw_fd()).unwrap();
+            assert!(
+                !range_is_private_written(
+                    f.as_raw_fd(),
+                    info.chunk_meta_offset,
+                    META_MATERIALIZE_BAND_BYTES,
+                ),
+                "disabled prealloc must leave band 0 sparse"
+            );
+            info
+        };
+
+        // Phase 2: enable prealloc and write a scattered page in band 0 (page 60_000).
+        // Band 0 materializes into one written extent while preserving page 0 and
+        // leaving band 1 sparse.
+        state.set_local_prealloc_window_bytes(DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES);
+        {
+            let s = state.open_session("vol", false).unwrap();
+            s.pwrite(&vec![0xBBu8; block], 60_000u64 * block as u64)
+                .unwrap();
+            s.flush().unwrap();
+
+            let mut p0 = vec![0u8; block];
+            s.pread(&mut p0, 0).unwrap();
+            assert_eq!(
+                p0,
+                vec![0xAAu8; block],
+                "existing band 0 entry must survive"
+            );
+
+            let mut p60k = vec![0u8; block];
+            s.pread(&mut p60k, 60_000u64 * block as u64).unwrap();
+            assert_eq!(p60k, vec![0xBBu8; block]);
+        }
+
+        let f = fs::File::open(&path).unwrap();
+        assert!(
+            range_is_private_written(
+                f.as_raw_fd(),
+                info.chunk_meta_offset,
+                META_MATERIALIZE_BAND_BYTES,
+            ),
+            "touched band 0 should materialize as a single private written extent"
+        );
+        assert!(
+            !range_is_private_written(
+                f.as_raw_fd(),
+                info.chunk_meta_offset + META_MATERIALIZE_BAND_BYTES,
+                META_MATERIALIZE_BAND_BYTES,
+            ),
+            "untouched band 1 must remain sparse"
+        );
+    }
+
+    #[test]
+    fn reclaim_unused_prealloc_runs_after_live_sync_marks_synced() {
+        let dir = TempDir::new("prealloc-reclaim-synced");
+        let local_dir = dir.path().join("local");
+        let shared_dir = dir.path().join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let block_size = 4096u32;
+        let virtual_size = 8 * 1024 * 1024u64;
+        let nentries = (virtual_size / u64::from(block_size)) as u32;
+        let shared_map = vec![CUBESTOR_ABSENT; nentries as usize];
+        write_test_image(
+            &shared_dir.join("vol"),
+            "vol",
+            block_size,
+            nentries,
+            nentries,
+            &shared_map,
+            &[],
+            &[],
+            CUBESTOR_G_F_FULL,
+            false,
+        );
+        let local_path = local_dir.join("vol");
+        write_test_image(
+            &local_path,
+            "vol",
+            block_size,
+            nentries,
+            nentries,
+            &vec![CUBESTOR_ABSENT; nentries as usize],
+            &[],
+            &[],
+            0,
+            true,
+        );
+
+        let local_dirfd = crate::io_util::open_path(
+            &local_dir,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared_dir).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local_dir.to_string_lossy().into_owned(),
+                shared_dir.to_string_lossy().into_owned(),
+                false,
+                local_dirfd,
+                shared_store,
+                false,
+                0,
+                0,
+                true,
+                0,
+            )
+            .unwrap(),
+        );
+        state.set_local_prealloc_window_bytes(2 * 1024 * 1024);
+
+        let session = state.open_session("vol", false).unwrap();
+        session.pwrite(&vec![0xABu8; 16 * 1024], 0).unwrap();
+        session.flush().unwrap();
+
+        let blocks_during =
+            std::os::unix::fs::MetadataExt::blocks(&fs::metadata(&local_path).unwrap());
+
+        // Simulate live `cubestorcli sync` marking CUBESTOR_SYNC_SYNCED in the
+        // local header while the daemon session is still open.
+        {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&local_path)
+                .unwrap();
+            let info = read_header(f.as_raw_fd()).unwrap();
+            let off = info.local_header_begin
+                + crate::backend::overlay::format::CUBESTOR_LOCAL_OFF_SYNC_STATE as u64;
+            pwrite_full(f.as_raw_fd(), &CUBESTOR_SYNC_SYNCED.to_le_bytes(), off).unwrap();
+            let img = read_unpoison(&session.img.inner);
+            assert!(
+                img.device_writes_closed(),
+                "live sync should close device writes via MAP_SHARED sync_state"
+            );
+        }
+
+        // Closing the session must still reclaim the unused trailing prealloc
+        // blocks even though the volume is now CUBESTOR_SYNC_SYNCED.
+        drop(session);
+
+        let blocks_after =
+            std::os::unix::fs::MetadataExt::blocks(&fs::metadata(&local_path).unwrap());
+        if blocks_during * 512 >= 2 * 1024 * 1024 {
+            assert!(
+                blocks_after < blocks_during,
+                "live-synced volume must still reclaim trailing unused prealloc: during={} after={}",
+                blocks_during,
+                blocks_after
+            );
+        }
+
+        let session2 = state.open_session("vol", true).unwrap();
+        let mut head = vec![0u8; 16 * 1024];
+        session2.pread(&mut head, 0).unwrap();
+        assert_eq!(head, vec![0xABu8; 16 * 1024]);
+    }
+
+    #[test]
+    fn write_zeroes_handles_absent_shared_holes_and_65_page_batch_boundary() {
+        // Part A: 65-page contiguous write_zeroes must not split 64+1 and leave
+        // the trailing 65th page zero-filled right next to a punched hole.
+        let dir = TempDir::new("write-zeroes-65-pages");
+        let block = 4096usize;
+        crate::backend::local::create_with_verify(
+            dir.path(),
+            "vol",
+            1024 * 1024,
+            0,
+            block as u32,
+            false,
+        )
+        .unwrap();
+        let path = dir.path().join("vol");
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        state.set_local_prealloc_window_bytes(0);
+
+        {
+            let session = state.open_session("vol", false).unwrap();
+            session.pwrite(&vec![0x5Au8; 80 * block], 0).unwrap();
+            session.flush().unwrap();
+
+            session
+                .write_zeroes((65 * block) as u32, 0, false, false)
+                .unwrap();
+            session.flush().unwrap();
+
+            let mut out = vec![0xFFu8; 66 * block];
+            session.pread(&mut out, 0).unwrap();
+            assert_eq!(&out[..65 * block], &vec![0u8; 65 * block][..]);
+            assert_eq!(&out[65 * block..], &vec![0x5Au8; block][..]);
+        }
+        {
+            let f = fs::File::open(&path).unwrap();
+            let info = read_header(f.as_raw_fd()).unwrap();
+            // Page 64 (0-based) was allocated as physical block 65 (1-based).
+            let page64_off = info.data_begin + 64u64 * block as u64;
+            assert!(
+                !range_is_private_written(f.as_raw_fd(), page64_off, block as u64),
+                "trailing 65th page of contiguous write_zeroes should be punched, not zero-filled"
+            );
+        }
+
+        // Part B: single-block write_zeroes on a CUBESTOR_ABSENT shared-backed
+        // page must keep the local offset sparse instead of allocating 4 KiB.
+        let ov_dir = TempDir::new("write-zeroes-absent-shared");
+        let local_dir = ov_dir.path().join("local");
+        let shared_dir = ov_dir.path().join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let virtual_size = 1024 * 1024u64;
+        let nentries = (virtual_size / block as u64) as u32;
+        let mut shared_map = vec![CUBESTOR_ABSENT; nentries as usize];
+        shared_map[50] = 25;
+        write_test_image(
+            &shared_dir.join("ov"),
+            "ov",
+            block as u32,
+            nentries,
+            nentries,
+            &shared_map,
+            &[(25, 0x77u8)],
+            &[25],
+            CUBESTOR_G_F_FULL,
+            false,
+        );
+        let local_path = local_dir.join("ov");
+        write_test_image(
+            &local_path,
+            "ov",
+            block as u32,
+            nentries,
+            nentries,
+            &vec![CUBESTOR_ABSENT; nentries as usize],
+            &[],
+            &[],
+            0,
+            true,
+        );
+
+        let ov_local_dirfd = crate::io_util::open_path(
+            &local_dir,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared_dir).unwrap());
+        let ov_state = Arc::new(
+            CubestorState::new(
+                local_dir.to_string_lossy().into_owned(),
+                shared_dir.to_string_lossy().into_owned(),
+                false,
+                ov_local_dirfd,
+                shared_store,
+                false,
+                0,
+                0,
+                true,
+                0,
+            )
+            .unwrap(),
+        );
+        ov_state.set_local_prealloc_window_bytes(0);
+
+        {
+            let session = ov_state.open_session("ov", false).unwrap();
+            session
+                .write_zeroes(block as u32, (50 * block) as u64, false, false)
+                .unwrap();
+            session.flush().unwrap();
+
+            let mut buf = vec![0xFFu8; block];
+            session.pread(&mut buf, (50 * block) as u64).unwrap();
+            assert_eq!(buf, vec![0u8; block]);
+        }
+        {
+            let f = fs::File::open(&local_path).unwrap();
+            let info = read_header(f.as_raw_fd()).unwrap();
+            let blk25_off = info.data_begin + 24u64 * block as u64;
+            assert!(
+                !range_is_private_written(f.as_raw_fd(), blk25_off, block as u64),
+                "single-block write_zeroes on an absent shared-backed page must not allocate a 4 KiB extent in local"
+            );
+        }
+    }
+
+    #[test]
+    fn prealloc_rollback_and_small_window_and_unaligned_write_consistency() {
+        // 1. Small window consistency: < 2 * block_size disables meta band layout
+        // just like plan_prealloc disables data preallocation.
+        for small in [0u64, 1, 4095, 4096] {
+            let (band, mat, per_chunk, bits) =
+                meta_band_layout(262_144, 4096, 2 * 1024 * 1024, 1, true, small);
+            assert_eq!((band, mat, per_chunk, bits.len()), (0, 0, 0, 0));
+        }
+        let (band8k, _, _, bits8k) =
+            meta_band_layout(262_144, 4096, 2 * 1024 * 1024, 1, true, 8192);
+        assert_eq!(band8k, 8192);
+        assert!(!bits8k.is_empty());
+
+        // 2. Rollback restores prealloc_end and trims prealloc_windows.
+        let dir = TempDir::new("prealloc-rollback-unaligned");
+        let block = 4096usize;
+        crate::backend::local::create_with_verify(
+            dir.path(),
+            "vol",
+            8 * 1024 * 1024,
+            0,
+            block as u32,
+            false,
+        )
+        .unwrap();
+        let path = dir.path().join("vol");
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        state.set_local_prealloc_window_bytes(2 * 1024 * 1024);
+
+        {
+            let session = state.open_session("vol", false).unwrap();
+            {
+                let mut img = write_unpoison(&session.img.inner);
+                let w1 = img.plan_prealloc(0, 1, 2 * 1024 * 1024).unwrap();
+                let w2 = img.plan_prealloc(0, 513, 2 * 1024 * 1024).unwrap();
+                assert_eq!(img.prealloc_end[0], 1024);
+                assert_eq!(img.prealloc_windows, vec![(0, 1, 1024)]);
+
+                // Rolling back w2 trims the merged window back to w1.
+                img.rollback_prealloc_windows(&[w2]);
+                assert_eq!(img.prealloc_end[0], 512);
+                assert_eq!(img.prealloc_windows, vec![(0, 1, 512)]);
+                assert!(img.plan_prealloc(0, 513, 2 * 1024 * 1024).is_some());
+
+                // Rolling back both resets completely.
+                img.rollback_prealloc_windows(&[w1, w2]);
+                assert_eq!(img.prealloc_end[0], 0);
+                assert!(img.prealloc_windows.is_empty());
+            }
+
+            // 3. Unaligned partial pwrite allocates, preallocates outside lock,
+            // persists accurately, and reclaims unused tail on close.
+            session.pwrite(&vec![0x3Cu8; 1024], 512).unwrap();
+            session.flush().unwrap();
+            let mut check = vec![0xFFu8; block];
+            session.pread(&mut check, 0).unwrap();
+            assert_eq!(&check[..512], &vec![0u8; 512][..]);
+            assert_eq!(&check[512..1536], &vec![0x3Cu8; 1024][..]);
+            assert_eq!(&check[1536..], &vec![0u8; block - 1536][..]);
+        }
+
+        // Reopen and verify data survived close-time prealloc reclamation.
+        let session2 = state.open_session("vol", true).unwrap();
+        let mut check2 = vec![0xFFu8; block];
+        session2.pread(&mut check2, 0).unwrap();
+        assert_eq!(&check2[..512], &vec![0u8; 512][..]);
+        assert_eq!(&check2[512..1536], &vec![0x3Cu8; 1024][..]);
+        assert_eq!(&check2[1536..], &vec![0u8; block - 1536][..]);
+        drop(session2);
+        let blocks_after = std::os::unix::fs::MetadataExt::blocks(&fs::metadata(&path).unwrap());
+        assert!(
+            blocks_after * 512 < 2 * 1024 * 1024,
+            "unused 2 MiB prealloc tail after unaligned write should be reclaimed (blocks={blocks_after})"
+        );
+    }
+
+    #[test]
+    fn plan_prealloc_stops_before_allocated_bit_and_epoch_reconciles_concurrent_reclaim() {
+        let dir = TempDir::new("prealloc-stop-epoch");
+        let block = 4096usize;
+        crate::backend::local::create(dir.path(), "vol", 8 * 1024 * 1024, 0, block as u32).unwrap();
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        state.set_local_prealloc_window_bytes(2 * 1024 * 1024);
+        let session = state.open_session("vol", false).unwrap();
+
+        // 1. Mark block 10 allocated (e.g. a shared-reserved block on a fragmented
+        //    non-remap overlay). Planning from block 1 must stop at block 9.
+        let planned = {
+            let mut img = write_unpoison(&session.img.inner);
+            img.ensure_alloc_blk(0, 1).unwrap();
+            let bit1 = 0usize; // blk 1
+            let bit10 = 9usize; // blk 10
+            img.alloc[bit1 / 8] |= 1u8 << (bit1 % 8);
+            img.alloc[bit10 / 8] |= 1u8 << (bit10 % 8);
+            let p = img.plan_prealloc(0, 1, 2 * 1024 * 1024).unwrap();
+            assert_eq!(p.start_blk, 1);
+            assert_eq!(p.end_blk, 9, "must stop before already-allocated blk 10");
+            // Clear blk 10 and test epoch reconciliation: simulate reclaim_unused_prealloc
+            // running between plan_prealloc and finish_prealloc_ranges.
+            img.alloc[bit10 / 8] &= !(1u8 << (bit10 % 8));
+            let epoch = img.prealloc_epoch.load(Ordering::Acquire);
+            img.reclaim_unused_prealloc();
+            assert!(img.prealloc_windows.is_empty());
+            (img.local_fd.as_raw_fd(), p, epoch)
+        };
+
+        // Calling finish_prealloc_ranges with the stale epoch must reclaim the
+        // tail immediately and reset prealloc_end so neither leaked tails nor
+        // stale frontier suppression remain.
+        let epoch_after_reclaim = read_unpoison(&session.img.inner)
+            .prealloc_epoch
+            .load(Ordering::Acquire);
+        session.finish_prealloc_ranges(planned.0, &[planned.1], planned.2);
+        {
+            let img = read_unpoison(&session.img.inner);
+            assert!(img.prealloc_windows.is_empty());
+            assert_eq!(img.prealloc_end[0], 0);
+            assert!(img.prealloc_epoch.load(Ordering::Acquire) > epoch_after_reclaim);
+        }
+    }
+
+    #[test]
+    fn record_prealloc_window_checks_lower_bound_before_merging() {
+        let dir = TempDir::new("prealloc-window-bounds");
+        let block = 4096usize;
+        crate::backend::local::create(dir.path(), "vol", 8 * 1024 * 1024, 0, block as u32).unwrap();
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        let session = state.open_session("vol", false).unwrap();
+        let mut img = write_unpoison(&session.img.inner);
+        img.record_prealloc_window(0, 100, 200);
+        // Disjoint earlier range must NOT merge into (0, 100, 200).
+        img.record_prealloc_window(0, 10, 20);
+        assert_eq!(img.prealloc_windows, vec![(0, 100, 200), (0, 10, 20)]);
+
+        // Adjacent lower range merges and expands lower bound.
+        img.record_prealloc_window(0, 5, 9);
+        assert_eq!(img.prealloc_windows, vec![(0, 100, 200), (0, 5, 20)]);
+
+        // Overlapping range expanding both bounds merges cleanly.
+        img.record_prealloc_window(0, 1, 30);
+        assert_eq!(img.prealloc_windows, vec![(0, 100, 200), (0, 1, 30)]);
+    }
+
+    #[test]
+    fn write_zeroes_single_block_on_preallocated_unwritten_extent_zero_fills_in_place() {
+        let dir = TempDir::new("zero-unwritten-prealloc");
+        let block = 4096usize;
+        crate::backend::local::create(dir.path(), "vol", 8 * 1024 * 1024, 0, block as u32).unwrap();
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        state.set_local_prealloc_window_bytes(2 * 1024 * 1024);
+        let session = state.open_session("vol", false).unwrap();
+
+        // Allocate blocks 1..=8 inside a 2 MiB fallocate unwritten extent and
+        // issue a single-block discard on block 4 BEFORE flush/fdatasync.
+        session.pwrite(&vec![0x5Au8; 8 * block], 0).unwrap();
+        session
+            .write_zeroes(block as u32, 3 * block as u64, true, false)
+            .unwrap();
+
+        let (fd, blk4_off) = {
+            let img = read_unpoison(&session.img.inner);
+            let ent = img.local_map_get(3u64).unwrap();
+            let blk = cubestor_block(ent);
+            assert!(blk > 0);
+            (
+                img.local_fd.as_raw_fd(),
+                img.chunk_data_begin(0) + u64::from(blk - 1) * block as u64,
+            )
+        };
+        session.flush().unwrap();
+        // Single-block discard must have zero-filled in place (not punched a hole).
+        assert!(
+            probe_range_extents(fd, blk4_off, block as u64).is_private_written(),
+            "single-block discard inside preallocated extent should zero-fill in place"
+        );
+        let mut readback = vec![0xFFu8; block];
+        session.pread(&mut readback, 3 * block as u64).unwrap();
+        assert_eq!(readback, vec![0u8; block]);
+    }
+
+    fn make_overlay_pair_for_test(
+        dir: &Path,
+        name: &str,
+        size: u64,
+        block_size: u32,
+    ) -> (PathBuf, PathBuf) {
+        let local_dir = dir.join("local");
+        let shared_dir = dir.join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+        crate::backend::local::create_with_verify(&local_dir, name, size, 0, block_size, false)
+            .unwrap();
+        fs::copy(local_dir.join(name), shared_dir.join(name)).unwrap();
+        for (idx, p) in [local_dir.join(name), shared_dir.join(name)]
+            .iter()
+            .enumerate()
+        {
+            let f = OpenOptions::new().read(true).write(true).open(p).unwrap();
+            let mut info = read_header(f.as_raw_fd()).unwrap();
+            info.global_flags &= !CUBESTOR_G_F_FULL;
+            let mut h = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut h, &info);
+            pwrite_full(f.as_raw_fd(), &h, 0).unwrap();
+            if idx == 0 {
+                info.sync_state = CUBESTOR_SYNC_UNSYNCED;
+                let mut lh = [0u8; CUBESTOR_HEADER_SIZE];
+                local_header_store(&mut lh, &info);
+                pwrite_full(f.as_raw_fd(), &lh, info.local_header_begin).unwrap();
+            }
+        }
+        (local_dir, shared_dir)
+    }
+
+    #[test]
+    fn finish_prealloc_epoch_mismatch_reclaims_tail_after_shared_fallback() {
+        let dir = TempDir::new("prealloc-fallback-reclaim");
+        let block = 4096usize;
+        let size = 8 * 1024 * 1024u64;
+        let (local, shared) = make_overlay_pair_for_test(dir.path(), "vol", size, block as u32);
+
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local.to_string_lossy().into_owned(),
+                shared.to_string_lossy().into_owned(),
+                false,
+                local_fd,
+                shared_store,
+                true,
+                1,
+                2,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        state.set_local_prealloc_window_bytes(2 * 1024 * 1024);
+        let session = state.open_session("vol", false).unwrap();
+
+        // Allocate block 1 and plan a 2 MiB window (blocks 1..=512), then
+        // enter shared fallback before finish_prealloc_ranges runs.
+        session.pwrite(&vec![0x77u8; block], 0).unwrap();
+        let (fd, planned, stale_epoch, tail_off, tail_len) = {
+            let mut img = write_unpoison(&session.img.inner);
+            img.reclaim_unused_prealloc();
+            img.ensure_alloc_blk(0, 1).unwrap();
+            let p = img.plan_prealloc(0, 1, 2 * 1024 * 1024).unwrap();
+            let epoch = img.prealloc_epoch.load(Ordering::Acquire);
+            img.enter_shared_fallback().unwrap();
+            assert!(img.shared_fallback);
+            assert!(img.alloc_resident.iter().all(|&b| b == 0));
+            let tail_off = img.chunk_data_begin(0) + u64::from(p.start_blk) * block as u64;
+            let tail_len = u64::from(p.end_blk - p.start_blk) * block as u64;
+            (img.local_fd.as_raw_fd(), p, epoch, tail_off, tail_len)
+        };
+
+        // finish_prealloc_ranges runs fallocate after enter_shared_fallback and
+        // must load shared's alloc page to punch the unused tail instead of
+        // leaking the 2 MiB fallocated range.
+        session.finish_prealloc_ranges(fd, &[planned], stale_epoch);
+        let tail_extents = probe_range_extents(fd, tail_off, tail_len);
+        assert!(
+            tail_extents.has_hole,
+            "unused prealloc tail must be punched even after enter_shared_fallback"
+        );
+        // Allocated block 1 must remain intact.
+        let mut check = vec![0u8; block];
+        session.pread(&mut check, 0).unwrap();
+        assert_eq!(check, vec![0x77u8; block]);
+    }
+
+    #[test]
+    fn commit_zeroed_owned_blocks_routes_through_fallback_when_entered_concurrently() {
+        let dir = TempDir::new("zero-commit-fallback");
+        let block = 4096usize;
+        let size = 4 * 1024 * 1024u64;
+        let (local, shared) = make_overlay_pair_for_test(dir.path(), "vol", size, block as u32);
+
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local.to_string_lossy().into_owned(),
+                shared.to_string_lossy().into_owned(),
+                false,
+                local_fd,
+                shared_store,
+                true,
+                1,
+                2,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        let session = state.open_session("vol", false).unwrap();
+        session.pwrite(&vec![0xA5u8; block], 0).unwrap();
+        session.flush().unwrap();
+
+        // Simulate shared_fallback activating between the unlocked local discard
+        // I/O and commit_zeroed_owned_blocks().
+        let blk = {
+            let mut img = write_unpoison(&session.img.inner);
+            let b = cubestor_block(img.local_map_get(0u64).unwrap());
+            assert!(b > 0);
+            img.enter_shared_fallback().unwrap();
+            assert!(img.shared_fallback);
+            assert_eq!(img.alloc_loaded, 0);
+            b
+        };
+        session
+            .commit_zeroed_owned_blocks(&[(0u64, blk, true)], true)
+            .unwrap();
+        {
+            let img = read_unpoison(&session.img.inner);
+            assert_eq!(
+                img.alloc_loaded, 0,
+                "commit during shared_fallback must not mutate local alloc_loaded"
+            );
+            assert_eq!(img.local_map_get(0u64).unwrap(), CUBESTOR_ABSENT);
+        }
+        let mut readback = vec![0xFFu8; block];
+        session.pread(&mut readback, 0).unwrap();
+        assert_eq!(readback, vec![0u8; block]);
+    }
+
+    #[test]
+    fn local_block_remap_random_overwrites_and_cache_shared_allocate_sequentially_even_when_shared_full(
+    ) {
+        let dir = TempDir::new("remap-full-shared");
+        let local_dir = dir.path().join("local");
+        let shared_dir = dir.path().join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let block_size = 4096u32;
+        let pages = 256usize;
+        let virtual_size = (pages as u64) * u64::from(block_size);
+
+        // Build a 100%-full shared volume with reversed/scattered physical block numbers.
+        let shared_path = shared_dir.join("vol");
+        let mut sh_hdr =
+            CubestorInfo::with_journal(virtual_size, "vol", "", block_size, 0).unwrap();
+        sh_hdr.global_flags |= CUBESTOR_G_F_FULL;
+        assert_eq!(sh_hdr.block_count as usize, pages);
+        let mut sh_map = vec![CUBESTOR_ABSENT; sh_hdr.nentries as usize];
+        let mut sh_alloc = vec![0u8; bitmap_bytes(sh_hdr.nentries) as usize];
+        let sh_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&shared_path)
+            .unwrap();
+        let sh_fd = sh_file.as_raw_fd();
+        let sh_len = volume_image_len(
+            sh_hdr.chunk_meta_offset,
+            sh_hdr.chunk_meta_bytes,
+            sh_hdr.chunk_blocks,
+            sh_hdr.block_size,
+            sh_hdr.chunk_count,
+        );
+        ftruncate_fd(sh_fd, sh_len).unwrap();
+        for (p, slot) in sh_map.iter_mut().enumerate().take(pages) {
+            let sblk = (pages - p) as u32; // reverse order: page 0 -> sblk 256, page 255 -> sblk 1
+            *slot = sblk;
+            sh_alloc[(sblk - 1) as usize / 8] |= 1u8 << ((sblk - 1) % 8);
+            pwrite_block(
+                sh_fd,
+                sh_hdr.data_begin,
+                sblk,
+                block_size,
+                &vec![(p & 0xff) as u8; block_size as usize],
+            )
+            .unwrap();
+        }
+        let mut raw_sh = [0u8; CUBESTOR_HEADER_SIZE];
+        header_store(&mut raw_sh, &sh_hdr);
+        pwrite_full(sh_fd, &raw_sh, 0).unwrap();
+        crate::io_util::store_map_at(sh_fd, &sh_map, block_size, sh_hdr.chunk_meta_offset).unwrap();
+        let sh_alloc_off = chunk_alloc_bitmap_begin(
+            sh_hdr.chunk_meta_offset,
+            sh_hdr.chunk_blocks,
+            sh_hdr.block_size,
+        );
+        pwrite_full(sh_fd, &sh_alloc, sh_alloc_off).unwrap();
+        drop(sh_file);
+
+        // Create sparse local overlay with CUBESTOR_L_INCOMPAT_BLOCK_REMAP.
+        let local_path = local_dir.join("vol");
+        let mut loc_hdr =
+            CubestorInfo::with_journal(virtual_size, "vol", "", block_size, 0).unwrap();
+        loc_hdr.local_flags |= CUBESTOR_L_F_DELTA;
+        loc_hdr.local_incompat_features = super::super::format::CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+        let loc_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&local_path)
+            .unwrap();
+        let loc_fd = loc_file.as_raw_fd();
+        ftruncate_fd(loc_fd, sh_len).unwrap();
+        let mut raw_loc = [0u8; CUBESTOR_HEADER_SIZE];
+        header_store(&mut raw_loc, &loc_hdr);
+        pwrite_full(loc_fd, &raw_loc, 0).unwrap();
+        let mut raw_l = [0u8; CUBESTOR_HEADER_SIZE];
+        local_header_store(&mut raw_l, &loc_hdr);
+        pwrite_full(loc_fd, &raw_l, loc_hdr.local_header_begin).unwrap();
+        drop(loc_file);
+
+        // Local backend must refuse a block-remap volume.
+        let local_only_dirfd = crate::io_util::open_path(
+            &local_dir,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let local_only_state = Arc::new(
+            CubestorState::open_local(
+                local_dir.to_string_lossy().into_owned(),
+                local_only_dirfd,
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(local_only_state.open_session("vol", false).is_err());
+
+        let local_dirfd = crate::io_util::open_path(
+            &local_dir,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared_dir).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local_dir.to_string_lossy().into_owned(),
+                shared_dir.to_string_lossy().into_owned(),
+                false,
+                local_dirfd,
+                shared_store,
+                false,
+                0,
+                0,
+                true,
+                0,
+            )
+            .unwrap(),
+        );
+        state.set_local_prealloc_window_bytes(256 * 1024);
+
+        let session = state.open_session("vol", false).unwrap();
+
+        // 1. Random reads under cache_shared=all allocate sequential local blocks 1, 2, 3 with FROM_SHARED.
+        for (idx, &page) in [10u64, 200, 77].iter().enumerate() {
+            let mut buf = vec![0u8; block_size as usize];
+            session
+                .pread(&mut buf, page * u64::from(block_size))
+                .unwrap();
+            assert_eq!(buf, vec![(page & 0xff) as u8; block_size as usize]);
+            let img = read_unpoison(&session.img.inner);
+            let ent = img.local_map_get(page).unwrap();
+            assert_eq!(ent, ((idx + 1) as u32) | CUBESTOR_FROM_SHARED);
+        }
+
+        // 2. Overwriting a cached page clears FROM_SHARED and keeps the exact same lblk (no new bit).
+        session
+            .pwrite(
+                &vec![0xA1u8; block_size as usize],
+                200 * u64::from(block_size),
+            )
+            .unwrap();
+        {
+            let img = read_unpoison(&session.img.inner);
+            assert_eq!(img.local_map_get(200u64).unwrap(), 2);
+        }
+
+        // 3. Random overwrites of unmapped shared pages allocate lblks 4, 5, 6 sequentially even
+        //    though shared is 100% full.
+        for (idx, &page) in [5u64, 250, 123].iter().enumerate() {
+            session
+                .pwrite(
+                    &vec![(0xB0 + idx) as u8; block_size as usize],
+                    page * u64::from(block_size),
+                )
+                .unwrap();
+            let img = read_unpoison(&session.img.inner);
+            assert_eq!(img.local_map_get(page).unwrap(), (4 + idx) as u32);
+        }
+
+        // 4. WRITE_ZEROES on an unmapped shared page records CUBESTOR_ZERO without allocating an lblk.
+        session
+            .write_zeroes(block_size, 99 * u64::from(block_size), false, false)
+            .unwrap();
+        {
+            let img = read_unpoison(&session.img.inner);
+            assert_eq!(img.local_map_get(99u64).unwrap(), CUBESTOR_ZERO);
+            // Local alloc must have ONLY bits 1..=6 set (never merged shared's 256 bits).
+            let mut set_bits = Vec::new();
+            for blk in 1..=img.block_count {
+                let bit = (blk - 1) as usize;
+                if (img.alloc[bit / 8] & (1u8 << (bit % 8))) != 0 {
+                    set_bits.push(blk);
+                }
+            }
+            assert_eq!(set_bits, vec![1, 2, 3, 4, 5, 6]);
+        }
+
+        // 5. Overwrite EVERY remaining page (including page 99 which was CUBESTOR_ZERO) to verify
+        //    100% full capacity conservation with zero ENOSPC.
+        for p in 0..pages {
+            if matches!(p, 10 | 77) {
+                continue; // keep two clean cached pages
+            }
+            session
+                .pwrite(
+                    &vec![((p ^ 0x5A) & 0xff) as u8; block_size as usize],
+                    (p as u64) * u64::from(block_size),
+                )
+                .unwrap();
+        }
+        session.flush().unwrap();
+        drop(session);
+
+        // Reopen read-only and verify every single page.
+        let ro = state.open_session("vol", true).unwrap();
+        for p in 0..pages {
+            let mut buf = vec![0u8; block_size as usize];
+            ro.pread(&mut buf, (p as u64) * u64::from(block_size))
+                .unwrap();
+            let expected = if matches!(p, 10 | 77) {
+                (p & 0xff) as u8
+            } else {
+                ((p ^ 0x5A) & 0xff) as u8
+            };
+            assert_eq!(buf, vec![expected; block_size as usize], "page {p}");
+        }
+    }
+
+    #[test]
+    fn local_block_remap_shared_fallback_isolates_bitmaps_and_reclaims_local_slots() {
+        let dir = TempDir::new("remap-fallback");
+        let local_dir = dir.path().join("local");
+        let shared_dir = dir.path().join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let block_size = 4096u32;
+        let pages = 256usize;
+        let virtual_size = (pages as u64) * u64::from(block_size);
+
+        // Shared image has pages 0..32 populated at sblks 1..=32.
+        let shared_path = shared_dir.join("vol");
+        let mut sh_hdr =
+            CubestorInfo::with_journal(virtual_size, "vol", "", block_size, 0).unwrap();
+        sh_hdr.global_flags |= CUBESTOR_G_F_FULL;
+        let mut sh_map = vec![CUBESTOR_ABSENT; sh_hdr.nentries as usize];
+        let mut sh_alloc = vec![0u8; bitmap_bytes(sh_hdr.nentries) as usize];
+        let sh_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&shared_path)
+            .unwrap();
+        let sh_fd = sh_file.as_raw_fd();
+        let sh_len = volume_image_len(
+            sh_hdr.chunk_meta_offset,
+            sh_hdr.chunk_meta_bytes,
+            sh_hdr.chunk_blocks,
+            sh_hdr.block_size,
+            sh_hdr.chunk_count,
+        );
+        ftruncate_fd(sh_fd, sh_len).unwrap();
+        for (p, slot) in sh_map.iter_mut().enumerate().take(32) {
+            let sblk = (p + 1) as u32;
+            *slot = sblk;
+            sh_alloc[(sblk - 1) as usize / 8] |= 1u8 << ((sblk - 1) % 8);
+            pwrite_block(
+                sh_fd,
+                sh_hdr.data_begin,
+                sblk,
+                block_size,
+                &vec![0x11u8; block_size as usize],
+            )
+            .unwrap();
+        }
+        let mut raw_sh = [0u8; CUBESTOR_HEADER_SIZE];
+        header_store(&mut raw_sh, &sh_hdr);
+        pwrite_full(sh_fd, &raw_sh, 0).unwrap();
+        crate::io_util::store_map_at(sh_fd, &sh_map, block_size, sh_hdr.chunk_meta_offset).unwrap();
+        let sh_alloc_off = chunk_alloc_bitmap_begin(
+            sh_hdr.chunk_meta_offset,
+            sh_hdr.chunk_blocks,
+            sh_hdr.block_size,
+        );
+        pwrite_full(sh_fd, &sh_alloc, sh_alloc_off).unwrap();
+        drop(sh_file);
+
+        // Sparse local remap image.
+        let local_path = local_dir.join("vol");
+        let mut loc_hdr =
+            CubestorInfo::with_journal(virtual_size, "vol", "", block_size, 0).unwrap();
+        loc_hdr.local_flags |= CUBESTOR_L_F_DELTA;
+        loc_hdr.local_incompat_features = super::super::format::CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+        let loc_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&local_path)
+            .unwrap();
+        let loc_fd = loc_file.as_raw_fd();
+        ftruncate_fd(loc_fd, sh_len).unwrap();
+        let mut raw_loc = [0u8; CUBESTOR_HEADER_SIZE];
+        header_store(&mut raw_loc, &loc_hdr);
+        pwrite_full(loc_fd, &raw_loc, 0).unwrap();
+        let mut raw_l = [0u8; CUBESTOR_HEADER_SIZE];
+        local_header_store(&mut raw_l, &loc_hdr);
+        pwrite_full(loc_fd, &raw_l, loc_hdr.local_header_begin).unwrap();
+        drop(loc_file);
+
+        let local_dirfd = crate::io_util::open_path(
+            &local_dir,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared_dir).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local_dir.to_string_lossy().into_owned(),
+                shared_dir.to_string_lossy().into_owned(),
+                false,
+                local_dirfd,
+                shared_store,
+                false,
+                100 * 1024 * 1024,
+                200 * 1024 * 1024,
+                true,
+                0,
+            )
+            .unwrap(),
+        );
+        // Start above high watermark so initial writes go local.
+        state
+            .local_available
+            .store(500 * 1024 * 1024, Ordering::Relaxed);
+
+        let session = state.open_session("vol", false).unwrap();
+        // Fill ALL 256 local slots (100% full local.alloc!).
+        for p in 0..pages {
+            session
+                .pwrite(
+                    &vec![0x22u8; block_size as usize],
+                    (p as u64) * u64::from(block_size),
+                )
+                .unwrap();
+        }
+        let orig_lblk_p5 = {
+            let img = read_unpoison(&session.img.inner);
+            assert!(img.alloc_loaded >= 1);
+            img.local_map_get(5u64).unwrap()
+        };
+        let orig_lblk_p100 = {
+            let img = read_unpoison(&session.img.inner);
+            img.local_map_get(100u64).unwrap()
+        };
+        let orig_lblk_p150 = {
+            let img = read_unpoison(&session.img.inner);
+            img.local_map_get(150u64).unwrap()
+        };
+
+        // Enter shared_fallback by dropping available space below low watermark.
+        state
+            .local_available
+            .store(50 * 1024 * 1024, Ordering::Relaxed);
+
+        // Overwrite page 5 (already on shared at sblk 6) and page 100 (local-only, not on shared).
+        session
+            .pwrite(
+                &vec![0x55u8; block_size as usize],
+                5 * u64::from(block_size),
+            )
+            .unwrap();
+        session
+            .pwrite(
+                &vec![0x66u8; block_size as usize],
+                100 * u64::from(block_size),
+            )
+            .unwrap();
+        // WRITE_ZEROES on page 150 (local-only, punch=true -> CUBESTOR_ZERO + release local slot).
+        session
+            .write_zeroes(block_size, 150 * u64::from(block_size), false, false)
+            .unwrap();
+        session.flush().unwrap();
+
+        {
+            let img = read_unpoison(&session.img.inner);
+            assert!(img.shared_fallback);
+            // Local alloc_loaded MUST stay > 0 (never reset to 0 on remap).
+            assert!(img.alloc_loaded >= 1);
+            // Pages 5 and 100 moved to shared and cleared from local_map.
+            assert_eq!(img.local_map_get(5u64).unwrap(), CUBESTOR_ABSENT);
+            assert_eq!(img.local_map_get(100u64).unwrap(), CUBESTOR_ABSENT);
+            assert_eq!(img.local_map_get(150u64).unwrap(), CUBESTOR_ZERO);
+            // Page 5 reused existing sblk 6; page 100 allocated fresh sblk 33 (NOT orig_lblk_p100!).
+            assert_eq!(img.shared_map_get(5u64).unwrap(), 6);
+            assert_eq!(img.shared_map_get(100u64).unwrap(), 33);
+            assert_eq!(img.shared_map_get(150u64).unwrap(), CUBESTOR_ABSENT);
+            // Old local slots for pages 5, 100, 150 must be cleared in local.alloc!
+            for lblk in [orig_lblk_p5, orig_lblk_p100, orig_lblk_p150] {
+                let bit = (lblk - 1) as usize;
+                assert_eq!(
+                    img.alloc[bit / 8] & (1u8 << (bit % 8)),
+                    0,
+                    "expected local slot {lblk} to be released"
+                );
+            }
+        }
+        // Verify shared.alloc on disk was NOT polluted with local's 256 bits (only 1..=33 set).
+        let sh_check_fd = crate::io_util::open_path(&shared_path, libc::O_RDONLY, 0).unwrap();
+        let disk_sh_alloc = crate::io_util::load_alloc_bitmap(
+            sh_check_fd.as_raw_fd(),
+            sh_alloc_off,
+            sh_hdr.nentries,
+        )
+        .unwrap();
+        for blk in 1..=33u32 {
+            assert!(
+                super::super::format::alloc_test(&disk_sh_alloc, blk),
+                "sblk {blk}"
+            );
+        }
+        for blk in 34..=pages as u32 {
+            assert!(
+                !super::super::format::alloc_test(&disk_sh_alloc, blk),
+                "unexpected shared alloc bit {blk}"
+            );
+        }
+
+        // Exit shared_fallback by raising space above high watermark.
+        state
+            .local_available
+            .store(500 * 1024 * 1024, Ordering::Relaxed);
+        // Writing pages 5, 100, 150 locally again must succeed with ZERO ENOSPC!
+        session
+            .pwrite(
+                &vec![0x77u8; block_size as usize],
+                5 * u64::from(block_size),
+            )
+            .unwrap();
+        session
+            .pwrite(
+                &vec![0x88u8; block_size as usize],
+                100 * u64::from(block_size),
+            )
+            .unwrap();
+        session
+            .pwrite(
+                &vec![0x99u8; block_size as usize],
+                150 * u64::from(block_size),
+            )
+            .unwrap();
+        session.flush().unwrap();
+        {
+            let img = read_unpoison(&session.img.inner);
+            assert!(!img.shared_fallback);
+            assert!(img.shared_alloc.is_none());
+            assert!(cubestor_is_block(img.local_map_get(5u64).unwrap()));
+            assert!(cubestor_is_block(img.local_map_get(100u64).unwrap()));
+            assert!(cubestor_is_block(img.local_map_get(150u64).unwrap()));
+        }
+        drop(session);
+
+        // Reopen and verify all 256 pages.
+        let ro = state.open_session("vol", true).unwrap();
+        let mut buf = vec![0u8; block_size as usize];
+        ro.pread(&mut buf, 5 * u64::from(block_size)).unwrap();
+        assert_eq!(buf, vec![0x77u8; block_size as usize]);
+        ro.pread(&mut buf, 100 * u64::from(block_size)).unwrap();
+        assert_eq!(buf, vec![0x88u8; block_size as usize]);
+        ro.pread(&mut buf, 150 * u64::from(block_size)).unwrap();
+        assert_eq!(buf, vec![0x99u8; block_size as usize]);
+        ro.pread(&mut buf, 0).unwrap();
+        assert_eq!(buf, vec![0x22u8; block_size as usize]);
+    }
+
+    fn flush_test_session(dir: &TempDir) -> Arc<ExportSession> {
+        crate::backend::local::create(dir.path(), "vol", 65536, 0, 4096).unwrap();
+        let fd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), fd, false)
+                .unwrap(),
+        );
+        state.set_local_cache_policy(LocalCachePolicy::WriteBehind);
+        Arc::new(state.open_session("vol", false).unwrap())
+    }
+
+    #[test]
+    fn flush_fua_waits_for_the_round_that_took_its_dirty_data() {
+        use crate::core::{IoFlags, Session};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new("flush-handoff");
+        let s = flush_test_session(&dir);
+        let (tx, rx) = mpsc::channel();
+        // A is already past its snapshot when B issues its FUA write.
+        {
+            let mut gate = lock_unpoison(&s.img.flush_gate);
+            gate.running = true;
+            gate.on_wait = Some(tx);
+        }
+        let b = Arc::clone(&s);
+        let writer =
+            std::thread::spawn(move || Session::pwrite(&*b, &[42; 4096], 0, IoFlags(IoFlags::FUA)));
+        let timeout = Duration::from_secs(3);
+        rx.recv_timeout(timeout).expect("B did not wait for A");
+        // Model C winning the gate before B wakes from A. C has taken B's
+        // dirty flags but has not issued fdatasync yet.
+        let (plan, fd) = {
+            let mut gate = lock_unpoison(&s.img.flush_gate);
+            gate.epoch += 1;
+            let mut img = write_unpoison(&s.img.inner);
+            let plan = img.extract_flush_plan().unwrap().unwrap();
+            assert!(!img.dirty());
+            s.img.flush_cv.notify_all();
+            (plan, img.local_fd.as_raw_fd())
+        };
+        rx.recv_timeout(timeout).expect("B must wait again for C");
+        plan.execute(fd).unwrap();
+        {
+            let mut gate = lock_unpoison(&s.img.flush_gate);
+            gate.running = false;
+            gate.epoch += 1;
+            s.img.flush_cv.notify_all();
+        }
+        writer.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn flush_shared_failure_returns_error_and_retries_dirty_data() {
+        struct FailFirstSync(AtomicBool);
+        impl SharedVolume for FailFirstSync {
+            fn read_at(&self, _: u64, _: &mut [u8]) -> io::Result<()> {
+                unreachable!()
+            }
+            fn write_at(&self, _: u64, _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+            fn get_size(&self) -> io::Result<u64> {
+                unreachable!()
+            }
+            fn sync_data(&self) -> io::Result<()> {
+                if self.0.swap(false, Ordering::Relaxed) {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                Ok(())
+            }
+        }
+        let dir = TempDir::new("flush-shared-error");
+        let s = flush_test_session(&dir);
+        {
+            let mut img = write_unpoison(&s.img.inner);
+            img.shared = Some(Box::new(FailFirstSync(AtomicBool::new(true))));
+            img.shared_data_dirty = true;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = Arc::clone(&s);
+        let handle = std::thread::spawn(move || tx.send(worker.flush()).unwrap());
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("shared sync error must not deadlock the image")
+            .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err.errno, libc::EIO);
+        assert!(read_unpoison(&s.img.inner).shared_data_dirty);
+        s.flush().unwrap();
+        let mut img = write_unpoison(&s.img.inner);
+        assert!(!img.dirty());
+
+        // The exclusive close/drain path must retain the same retry state.
+        img.shared = Some(Box::new(FailFirstSync(AtomicBool::new(true))));
+        img.shared_data_dirty = true;
+        assert_eq!(img.flush_locked().unwrap_err().errno, libc::EIO);
+        assert!(img.shared_data_dirty);
+        img.flush_locked().unwrap();
+        assert!(!img.dirty());
+    }
+
+    #[test]
+    fn writebehind_stalled_shard_does_not_block_another_volumes_write_or_flush() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new("writebehind-stalled");
+        for name in ["slow", "other"] {
+            crate::backend::local::create(dir.path(), name, 64 << 20, 0, 4096).unwrap();
+        }
+        let dirfd = fs::File::open(dir.path()).unwrap().into();
+        let mut state =
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap();
+        state.set_local_cache_policy(LocalCachePolicy::WriteBehind);
+        let (started, blocked) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let mut first = true;
+        *state.writebehind_pool.get_mut().unwrap() =
+            writebehind::Pool::with_submit(move |_, _, _| {
+                if first {
+                    first = false;
+                    started.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                Ok(())
+            });
+        let state = Arc::new(state);
+        let slow = state.open_session("slow", false).unwrap();
+        let other = state.open_session("other", false).unwrap();
+        // Fill the single shard's budget without writing 64 MiB to the test disk.
+        slow.img.data_io.writebehind.record(0, 0, 64 << 20);
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, result) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            other.pwrite(&[0x5a; 4096], 0).unwrap();
+            assert_eq!(other.img.data_io.writebehind.snapshot_gen(), 0);
+            other.flush().unwrap();
+            drop(other);
+            done.send(()).unwrap();
+        });
+        let completed = result.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        completed.expect("a full hint queue must not stall foreground I/O");
+        let reopened = state.open_session("other", true).unwrap();
+        let mut buf = [0; 4096];
+        reopened.pread(&mut buf, 0).unwrap();
+        assert_eq!(buf, [0x5a; 4096]);
+    }
+
+    #[test]
+    fn writebehind_subpage_blocks_submit_and_roundtrip() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for block_size in [512, 2048] {
+            let dir = TempDir::new("writebehind-subpage");
+            crate::backend::local::create(dir.path(), "vol", 65536, 0, block_size).unwrap();
+            let dirfd = fs::File::open(dir.path()).unwrap().into();
+            let mut state =
+                CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                    .unwrap();
+            state.set_local_cache_policy(LocalCachePolicy::WriteBehind);
+            let (tx, rx) = mpsc::channel();
+            *state.writebehind_pool.get_mut().unwrap() =
+                writebehind::Pool::with_submit(move |fd, off, len| {
+                    let result = crate::io_util::sync_file_range_write(fd, off, len);
+                    tx.send((len, result.as_ref().err().and_then(io::Error::raw_os_error)))
+                        .unwrap();
+                    result
+                });
+            let state = Arc::new(state);
+            let rw = state.open_session("vol", false).unwrap();
+            let data = vec![0x5a; block_size as usize];
+            rw.pwrite(&data, 0).unwrap();
+            let (len, errno) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(len, u64::from(block_size));
+            assert!(
+                matches!(errno, None | Some(libc::ENOSYS | libc::EOPNOTSUPP)),
+                "{errno:?}"
+            );
+            rw.flush().unwrap();
+            drop(rw);
+            let ro = state.open_session("vol", true).unwrap();
+            let mut buf = vec![0; data.len()];
+            ro.pread(&mut buf, 0).unwrap();
+            assert_eq!(buf, data);
+        }
+    }
+
+    #[test]
+    fn writebehind_close_and_reopen_during_background_writes() {
+        use crate::backend::local;
+        use crate::core::IoFlags;
+        let dir = TempDir::new("writebehind-reopen");
+        let size = 8 << 20;
+        local::create(dir.path(), "vol", size, 0, 4096).unwrap();
+        let backend = local::LocalBackend::open(dir.path(), false).unwrap();
+        backend.set_local_cache_policy(LocalCachePolicy::WriteBehind);
+        for value in 1..=3 {
+            let rw = backend.open("vol", false).unwrap();
+            rw.pwrite(&vec![value; size as usize], 0, IoFlags::default())
+                .unwrap();
+            drop(rw);
+            let ro = backend.open("vol", true).unwrap();
+            let mut buf = [0; 4096];
+            ro.pread(&mut buf, size - 4096, IoFlags::default()).unwrap();
+            assert_eq!(buf, [value; 4096]);
+        }
+    }
+
+    #[test]
+    fn local_cache_template_matrix_only_local_and_daemon_affect_io() {
+        use crate::backend::{local, overlay::LocalCacheOptions};
+        use LocalCachePolicy::{WriteAround, WriteBack, WriteBehind};
+
+        let dir = TempDir::new("cache-template");
+        let path = dir.path().join("vol");
+        local::create(dir.path(), "vol", 65536, 0, 4096).unwrap();
+        let direct = supports_direct_write(&path);
+        let dirfd = fs::File::open(dir.path()).unwrap().into();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        let config = writebehind::WriteBehindConfig::new(1, 65536).unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let mut header = [0; CUBESTOR_HEADER_SIZE];
+        let mut run =
+            |daemon, global, local: Option<u32>, global_threshold, threshold: Option<u32>| {
+                state.configure_local_cache(daemon, config).unwrap();
+                let mut info = file_header(&path);
+                info.global_cache_policy = global;
+                info.global_cache_writebehind_threshold = global_threshold;
+                info.store(&mut header);
+                pwrite_full(file.as_raw_fd(), &header, 0).unwrap();
+                let options = LocalCacheOptions {
+                    policy: local,
+                    writebehind_threshold: threshold,
+                };
+                options.resolve(&info).initialize_local(&mut info);
+                info.store_local(&mut header);
+                pwrite_full(file.as_raw_fd(), &header, info.local_header_begin).unwrap();
+
+                let stored = local.unwrap_or(global);
+                let stored_threshold = threshold.unwrap_or(global_threshold);
+                let policy = match stored {
+                    1 => WriteBack,
+                    2 => WriteBehind,
+                    3 => WriteAround,
+                    _ => daemon,
+                };
+                let ro = policy == WriteAround && !direct;
+                let session = state.open_session("vol", ro).unwrap();
+                assert_eq!(
+                    session.img.data_io.policy, policy,
+                    "{daemon:?} {global} {options:?}"
+                );
+                assert_eq!(
+                    read_unpoison(&session.img.inner).local_write_fd.is_some(),
+                    !ro && policy == WriteAround
+                );
+                let effective = if stored_threshold == 0 {
+                    65536
+                } else {
+                    u64::from(stored_threshold)
+                };
+                assert_eq!(
+                    session.img.data_io.writebehind.threshold(),
+                    (policy == WriteBehind).then_some(effective)
+                );
+                if !ro {
+                    let data = [policy as u8; 4096];
+                    session.pwrite(&data, 0).unwrap();
+                    session.flush().unwrap();
+                    let mut read = [0; 4096];
+                    session.pread(&mut read, 0).unwrap();
+                    assert_eq!(read, data);
+                }
+                drop(session);
+                let loaded = file_header(&path);
+                assert_eq!(loaded.cache_template(), info.cache_template());
+                assert_eq!(loaded.local_cache_policy, stored);
+                assert_eq!(loaded.local_cache_writebehind_threshold, stored_threshold);
+            };
+        for daemon in [WriteBack, WriteBehind, WriteAround] {
+            for global in 0..=3 {
+                for local in [None, Some(0), Some(1), Some(2), Some(3)] {
+                    run(daemon, global, local, 8192, None);
+                }
+            }
+        }
+        // Thresholds are independent. Exercise omission, explicit daemon default
+        // and both bounds while the policy comes from each possible source.
+        for (daemon, global, local) in [
+            (WriteBehind, 1, Some(0)),
+            (WriteBack, 2, None),
+            (WriteBack, 0, Some(2)),
+        ] {
+            for global_threshold in [0, 16384] {
+                for threshold in [None, Some(0), Some(4096), Some(8 << 20)] {
+                    run(daemon, global, local, global_threshold, threshold);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_cache_resolves_each_header_once_per_open_and_never_persists_defaults() {
+        use crate::backend::{local, overlay::LocalCacheOptions};
+        use LocalCachePolicy::{WriteBack, WriteBehind};
+        let dir = TempDir::new("cache-inheritance");
+        let fd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), fd, false)
+                .unwrap(),
+        );
+        state
+            .configure_local_cache(
+                WriteBack,
+                writebehind::WriteBehindConfig::new(1, 65536).unwrap(),
+            )
+            .unwrap();
+        let cases = [
+            ("inherit", 0, 8192),
+            ("force", 2, 0),
+            ("buffered", 1, 4096),
+            ("future", 0x102, 4097),
+        ];
+        for (name, code, threshold) in cases {
+            local::create_with_cache(
+                dir.path(),
+                name,
+                65536,
+                0,
+                4096,
+                false,
+                LocalCacheOptions {
+                    policy: Some(code),
+                    writebehind_threshold: Some(threshold),
+                },
+            )
+            .unwrap();
+        }
+        let check = |name, ro, policy, threshold| {
+            let s = state.open_session(name, ro).unwrap();
+            assert_eq!(s.img.data_io.policy, policy);
+            assert_eq!(s.img.data_io.writebehind.threshold(), threshold);
+            if !ro {
+                s.pwrite(&[42; 4096], 0).unwrap();
+                s.flush().unwrap();
+            }
+        };
+        check("force", true, WriteBehind, None);
+        check("force", false, WriteBehind, Some(65536));
+        check("future", false, WriteBack, None);
+        {
+            let first = state.open_session("inherit", false).unwrap();
+            state.set_local_cache_policy(WriteBehind);
+            let second = state.open_session("inherit", false).unwrap();
+            assert!(Arc::ptr_eq(&first.img, &second.img));
+            assert_eq!(second.img.data_io.policy, WriteBack);
+        }
+        check("inherit", false, WriteBehind, Some(8192));
+        check("future", false, WriteBehind, Some(65536));
+        check("buffered", false, WriteBack, None);
+        for (name, code, threshold) in cases {
+            let info = file_header(&dir.path().join(name));
+            assert_eq!(info.local_cache_policy, code);
+            assert_eq!(info.local_cache_writebehind_threshold, threshold);
+        }
+    }
+
+    #[test]
+    fn local_cache_policy_writearound_rejects_sub_4k_block_size() {
+        let dir = TempDir::new("writearound-sub4k");
+        let local_dir = dir.path().join("local");
+        fs::create_dir_all(&local_dir).unwrap();
+        let block_size = 512u32;
+        let virtual_size = 64 * 1024u64;
+        let hdr = CubestorInfo::with_journal(virtual_size, "vol", "", block_size, 0).unwrap();
+        let path = local_dir.join("vol");
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let len = volume_image_len(
+            hdr.chunk_meta_offset,
+            hdr.chunk_meta_bytes,
+            hdr.chunk_blocks,
+            hdr.block_size,
+            hdr.chunk_count,
+        );
+        ftruncate_fd(f.as_raw_fd(), len).unwrap();
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        header_store(&mut raw, &hdr);
+        pwrite_full(f.as_raw_fd(), &raw, 0).unwrap();
+        let mut raw_l = [0u8; CUBESTOR_HEADER_SIZE];
+        local_header_store(&mut raw_l, &hdr);
+        pwrite_full(f.as_raw_fd(), &raw_l, hdr.local_header_begin).unwrap();
+        drop(f);
+
+        let local_dirfd = crate::io_util::open_path(
+            &local_dir,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(local_dir.to_string_lossy().into_owned(), local_dirfd, false)
+                .unwrap(),
+        );
+        state.set_local_cache_policy(super::LocalCachePolicy::WriteAround);
+
+        // Writable open must fail fast with EINVAL because block_size < 4096.
+        let err = match state.open_session("vol", false) {
+            Ok(_) => panic!("expected EINVAL for sub-4K writearound open"),
+            Err(err) => err,
+        };
+        assert_eq!(err.errno, libc::EINVAL, "{err}");
+
+        // Read-only open does not open O_DIRECT and must still succeed.
+        let ro = state.open_session("vol", true).unwrap();
+        let mut buf = vec![0xffu8; 512];
+        ro.pread(&mut buf, 0).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn local_cache_writearound_rejects_failed_readahead_setup() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = TempDir::new("writearound-fadvise");
+        let dirfd = fs::File::open(dir.path()).unwrap();
+        let info = CubestorInfo::with_journal(64 * 1024, "vol", "", 4096, 0).unwrap();
+        let fd = match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(dir.path().join("vol"))
+        {
+            Ok(file) => file,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => return,
+            Err(e) => panic!("create O_DIRECT probe: {e}"),
+        };
+        let st = fstat_fd(fd.as_raw_fd()).unwrap();
+        // Only the buffered fd is invalid: the direct open and inode check succeed.
+        let err = open_local_write_fd(
+            dirfd.as_raw_fd(),
+            "vol",
+            &info,
+            &st,
+            -1,
+            true,
+            LocalCachePolicy::WriteAround,
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, libc::EBADF);
+        assert!(err.message.contains("disable readahead"));
+    }
+
+    #[test]
+    fn local_cache_policy_writebehind_and_writearound_roundtrip_and_concurrency() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = TempDir::new("cache-policy-e2e");
+        let probe_path = dir.path().join("direct-probe");
+        let supports_direct = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&probe_path)
+            .is_ok();
+        let _ = fs::remove_file(&probe_path);
+
+        let mut policies = vec![super::LocalCachePolicy::WriteBehind];
+        if supports_direct {
+            policies.push(super::LocalCachePolicy::WriteAround);
+        }
+
+        for policy in policies {
+            let sub = dir.path().join(format!("p-{}", policy as u8));
+            let local_dir = sub.join("local");
+            let shared_dir = sub.join("shared");
+            fs::create_dir_all(&local_dir).unwrap();
+            fs::create_dir_all(&shared_dir).unwrap();
+
+            let block_size = 4096u32;
+            let nentries = 128u32;
+            let mut shared_map = vec![CUBESTOR_ABSENT; nentries as usize];
+            let mut shared_blocks = Vec::new();
+            let mut shared_alloc = Vec::new();
+            for p in 0..32u32 {
+                shared_map[p as usize] = p + 1;
+                shared_blocks.push((p + 1, (0x10 + p) as u8));
+                shared_alloc.push(p + 1);
+            }
+            write_test_image(
+                &shared_dir.join("vol"),
+                "vol",
+                block_size,
+                nentries,
+                nentries,
+                &shared_map,
+                &shared_blocks,
+                &shared_alloc,
+                0,
+                false,
+            );
+            write_test_image(
+                &local_dir.join("vol"),
+                "vol",
+                block_size,
+                nentries,
+                nentries,
+                &vec![CUBESTOR_ABSENT; nentries as usize],
+                &[],
+                &[],
+                0,
+                true,
+            );
+
+            let local_dirfd = crate::io_util::open_path(
+                &local_dir,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                0,
+            )
+            .unwrap();
+            let shared_store = Arc::new(
+                crate::backend::overlay::shared::DirectoryShared::open(&shared_dir).unwrap(),
+            );
+            let state = Arc::new(
+                CubestorState::new(
+                    local_dir.to_string_lossy().into_owned(),
+                    shared_dir.to_string_lossy().into_owned(),
+                    false,
+                    local_dirfd,
+                    shared_store,
+                    false,
+                    0,
+                    0,
+                    true, // exercise cache-shared copy-up under both policies
+                    256 * 1024,
+                )
+                .unwrap(),
+            );
+            let path = local_dir.join("vol");
+            let mut info = file_header(&path);
+            info.local_cache_policy = policy as u32;
+            info.local_cache_writebehind_threshold = 16384;
+            let mut header = [0; CUBESTOR_HEADER_SIZE];
+            info.store_local(&mut header);
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            pwrite_full(file.as_raw_fd(), &header, info.local_header_begin).unwrap();
+
+            let session = Arc::new(state.open_session("vol", false).unwrap());
+            assert_eq!(session.img.data_io.policy, policy);
+            assert_eq!(
+                session.img.data_io.writebehind.threshold(),
+                (policy == LocalCachePolicy::WriteBehind).then_some(16384)
+            );
+            if policy == super::LocalCachePolicy::WriteAround {
+                assert!(read_unpoison(&session.img.inner).local_write_fd.is_some());
+            } else {
+                assert!(read_unpoison(&session.img.inner).local_write_fd.is_none());
+            }
+
+            // 1) Read shared pages [0..16) -> triggers cache-shared copy-up into local.
+            let mut rbuf = vec![0u8; 16 * block_size as usize];
+            session.pread(&mut rbuf, 0).unwrap();
+            for p in 0..16usize {
+                assert!(
+                    rbuf[p * 4096..(p + 1) * 4096]
+                        .iter()
+                        .all(|&b| b == (0x10 + p as u8)),
+                    "policy={policy:?} shared read page {p}"
+                );
+            }
+
+            // 2) Aligned write exceeding the volume's writebehind threshold
+            //    using an unaligned slice offset to also exercise O_DIRECT bounce.
+            let write_pages = 72usize;
+            let mut raw_w = vec![0u8; write_pages * 4096 + 13];
+            for p in 0..write_pages {
+                raw_w[13 + p * 4096..13 + (p + 1) * 4096].fill(0x80 + (p % 64) as u8);
+            }
+            let unaligned_w = &raw_w[13..13 + write_pages * 4096];
+            session.pwrite(unaligned_w, 32 * 4096).unwrap();
+
+            // Under WriteAround, freshly written data pages must bypass the
+            // host page cache (0 resident pages via mincore before any read).
+            if policy == super::LocalCachePolicy::WriteAround {
+                let (fd, off) = {
+                    let img = read_unpoison(&session.img.inner);
+                    let ent = img.local_map_get(40u64).unwrap();
+                    let blk = cubestor_block(ent);
+                    let off = img.data_begin_for_page(40u64).unwrap()
+                        + (u64::from(blk) - 1) * u64::from(img.block_size);
+                    (img.local_fd.as_raw_fd(), off)
+                };
+                // SAFETY: `fd` is an open file covering `[off, off + 4096)`.
+                let map = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        4096,
+                        libc::PROT_READ,
+                        libc::MAP_SHARED,
+                        fd,
+                        off as libc::off_t,
+                    )
+                };
+                assert_ne!(map, libc::MAP_FAILED);
+                let mut vec = [0u8; 1];
+                // SAFETY: `map` is a 1-page valid mapping and `vec` has 1 byte.
+                let rc = unsafe { libc::mincore(map, 4096, vec.as_mut_ptr()) };
+                // SAFETY: `map` was returned by `mmap` above.
+                unsafe { libc::munmap(map, 4096) };
+                assert_eq!(rc, 0);
+                assert_eq!(
+                    vec[0] & 1,
+                    0,
+                    "writearound data page should not be resident in host page cache"
+                );
+            }
+
+            // 3) Partial-page RMW on page 2 (previously copied up from shared).
+            session.pwrite(&[0xee; 128], 2 * 4096 + 64).unwrap();
+
+            // 4) In-place write_zeroes (`no_hole = true`) on pages 34..36 and
+            //    punch-hole write_zeroes (`no_hole = false`) on pages 36..38.
+            session
+                .write_zeroes(2 * 4096, 34 * 4096, false, true)
+                .unwrap();
+            session
+                .write_zeroes(2 * 4096, 36 * 4096, false, false)
+                .unwrap();
+
+            // 5) Only writearound serializes reads with overlapping writes.
+            // Buffered reads may see bytes from multiple rounds. Check every
+            // byte against the page's initial value and the writer's patterns,
+            // then verify the exact last generation after flush and reopen.
+            let start = Arc::new(std::sync::Barrier::new(4));
+            let s_w = Arc::clone(&session);
+            let start_w = Arc::clone(&start);
+            let writer = std::thread::spawn(move || {
+                let mut page_buf = crate::io_util::AlignedBuf::new(4096);
+                start_w.wait();
+                for round in 1u8..=40 {
+                    for p in 16u64..24 {
+                        page_buf.fill(round + (p - 16) as u8 * 16);
+                        s_w.pwrite(&page_buf, p * 4096).unwrap();
+                    }
+                }
+            });
+            let mut readers = Vec::new();
+            for _ in 0..3 {
+                let s_r = Arc::clone(&session);
+                let start_r = Arc::clone(&start);
+                readers.push(std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 4096];
+                    start_r.wait();
+                    for _ in 0..40 {
+                        for p in 16u64..24 {
+                            s_r.pread(&mut buf, p * 4096).unwrap();
+                            let initial = 0x10 + p as u8;
+                            let base = (p - 16) as u8 * 16;
+                            assert!(
+                                buf.iter()
+                                    .all(|&b| b == initial || (base + 1..=base + 40).contains(&b)),
+                                "unexpected data under {policy:?} on page {p}"
+                            );
+                            if policy == LocalCachePolicy::WriteAround {
+                                assert!(
+                                    buf.iter().all(|&b| b == buf[0]),
+                                    "torn direct write on page {p}"
+                                );
+                            }
+                        }
+                    }
+                }));
+            }
+            writer.join().unwrap();
+            for r in readers {
+                r.join().unwrap();
+            }
+
+            session.flush().unwrap();
+            drop(session);
+
+            // Reopen read-only and verify durability and exact contents.
+            let ro = state.open_session("vol", true).unwrap();
+            assert!(read_unpoison(&ro.img.inner).local_write_fd.is_none());
+            let mut verify = vec![0u8; 4096];
+            ro.pread(&mut verify, 2 * 4096).unwrap();
+            assert!(verify[..64].iter().all(|&b| b == 0x12));
+            assert!(verify[64..192].iter().all(|&b| b == 0xee));
+            assert!(verify[192..].iter().all(|&b| b == 0x12));
+
+            for p in 32..34 {
+                ro.pread(&mut verify, (p as u64) * 4096).unwrap();
+                let exp = 0x80 + ((p - 32) % 64) as u8;
+                assert!(verify.iter().all(|&b| b == exp));
+            }
+            for p in 34..38 {
+                ro.pread(&mut verify, (p as u64) * 4096).unwrap();
+                assert!(verify.iter().all(|&b| b == 0));
+            }
+            for p in 16u64..24 {
+                ro.pread(&mut verify, p * 4096).unwrap();
+                assert!(verify.iter().all(|&b| b == 40 + (p - 16) as u8 * 16));
+            }
+        }
     }
 }

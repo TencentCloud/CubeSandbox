@@ -91,7 +91,6 @@ CUBE_OPS_CLI_BIN_OVERRIDE="${ONE_CLICK_CUBE_OPS_CLI_BIN:-}"
 OPS_AGENT_BIN_OVERRIDE="${ONE_CLICK_OPS_AGENT_BIN:-}"
 CUBEVSMAPDUMP_BIN_OVERRIDE="${ONE_CLICK_CUBEVSMAPDUMP_BIN:-}"
 VOLUME_S3_BIN_OVERRIDE="${ONE_CLICK_VOLUME_S3_BIN:-}"
-S3LVOL_DIR="${ONE_CLICK_S3LVOL_DIR:-}"
 CUBESTORCLI_BIN_OVERRIDE="${ONE_CLICK_CUBESTORCLI_BIN:-}"
 
 go_version_ldflags() {
@@ -297,17 +296,11 @@ PY
   # Shim + runtime binaries: already copied to RUNTIME_LAYOUT_DIR by build-vm-assets.sh.
   local shim_bin="${RUNTIME_LAYOUT_DIR}/cube-shim/bin/containerd-shim-cube-rs"
   local runtime_bin="${RUNTIME_LAYOUT_DIR}/cube-shim/bin/cube-runtime"
-  local s3lvol_bin=""
-  if [[ -n "${S3LVOL_DIR}" ]]; then
-    s3lvol_bin="${S3LVOL_DIR}/bin/s3lvol_tgt"
-  fi
-
   python3 - "${output}" "${release_version}" "${cube_version}" "${cube_commit}" "${cube_build_time}" \
       "${guest_image_version}" "${guest_agent_version}" "${kernel_version}" "${kernel_pvm_version}" \
       "${CORE_BIN_DIR}" \
       "${agent_artifact}" "${shim_bin}" "${runtime_bin}" \
-      "${guest_image_path}" "${kernel_vmlinux}" "${kernel_pvm_vmlinux}" \
-      "${s3lvol_bin}" <<'PY'
+      "${guest_image_path}" "${kernel_vmlinux}" "${kernel_pvm_vmlinux}" <<'PY'
 import json, os, sys, hashlib
 
 output_path       = sys.argv[1]
@@ -326,7 +319,6 @@ runtime_bin       = sys.argv[13]
 guest_image_path  = sys.argv[14]
 kernel_vmlinux    = sys.argv[15]
 kernel_pvm_vmlinux = sys.argv[16] if len(sys.argv) > 16 else ""
-s3lvol_bin        = sys.argv[17] if len(sys.argv) > 17 else ""
 
 def sha256_hex(path):
     """Return sha256:hexdigest for an existing file."""
@@ -421,16 +413,6 @@ components["cube-egress"] = {
     "commit": cube_commit,
     "build_time": cube_build_time,
 }
-
-# ── CubeS3lvol (s3lvol release directory; present only when the builder
-#    wrapper supplied ONE_CLICK_S3LVOL_DIR) ──
-if s3lvol_bin and os.path.isfile(s3lvol_bin):
-    components["s3lvol"] = {
-        "version": cube_version,
-        "commit": cube_commit,
-        "build_time": cube_build_time,
-        "digest_sha256": required_sha256(s3lvol_bin),
-    }
 
 # ── Guest image ──
 guest_image = {
@@ -780,7 +762,6 @@ mkdir -p \
   "${PACKAGE_ROOT}/systemd" \
   "${PACKAGE_ROOT}/cube-vs/network/bin" \
   "${PACKAGE_ROOT}/cube-snapshot" \
-  "${PACKAGE_ROOT}/CubeS3lvol" \
   "${PACKAGE_ROOT}/cubestor/bin" \
   "${PACKAGE_ROOT}/cubestor/lib" \
   "${PACKAGE_ROOT}/scripts/one-click" \
@@ -789,8 +770,7 @@ mkdir -p \
   "${PACKAGE_ROOT}/scripts/cubestor" \
   "${PACKAGE_ROOT}/scripts/logrotate" \
   "${PACKAGE_ROOT}/scripts/cube-egress" \
-  "${PACKAGE_ROOT}/cube-egress" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud"
+  "${PACKAGE_ROOT}/cube-egress"
 
 copy_file "${CORE_BIN_DIR}/cubevsmapdump" "${PACKAGE_ROOT}/cube-vs/network/bin/cubevsmapdump"
 
@@ -813,8 +793,7 @@ copy_dir_contents "${SCRIPT_DIR}/CubeAPI" "${PACKAGE_ROOT}/CubeAPI"
 copy_file "${CORE_BIN_DIR}/cube-api" "${PACKAGE_ROOT}/CubeAPI/bin/cube-api"
 
 # Lay down the one-click CubeOps package Dockerfile first, then copy the binary
-# on top so terraform/tencentcloud/build_images.sh can build cube-ops from the
-# extracted sandbox-package without the full source tree.
+# on top so the Dockerfile and the binary coexist in the package.
 copy_dir_contents "${SCRIPT_DIR}/CubeOps" "${PACKAGE_ROOT}/CubeOps"
 copy_file "${CORE_BIN_DIR}/cubeops" "${PACKAGE_ROOT}/CubeOps/bin/cubeops"
 copy_file "${CORE_BIN_DIR}/cubeopscli" "${PACKAGE_ROOT}/CubeOps/bin/cubeopscli"
@@ -841,9 +820,7 @@ chmod +x "${PACKAGE_ROOT}/CubeMaster/docker-install-volume-deps.sh"
 # templates in-process (every template-from-image build is forwarded to TC,
 # with no local fallback) -- a disabled TC would fail every build.
 # Same ordering as CubeMaster: the package Dockerfile lands first so the
-# copy_dir_contents wipe cannot remove the binary copied on top, and
-# terraform/tencentcloud/build_images.sh can build cube-templatecenter from
-# the extracted sandbox-package without the full source tree.
+# copy_dir_contents wipe cannot remove the binary copied on top.
 copy_dir_contents "${SCRIPT_DIR}/CubeTemplateCenter" "${PACKAGE_ROOT}/CubeTemplateCenter"
 copy_file "${CORE_BIN_DIR}/templatecenter" "${PACKAGE_ROOT}/CubeTemplateCenter/bin/templatecenter"
 # The repo-root CubeTemplateCenter/conf.yaml is the Helm template (its db/redis/
@@ -913,11 +890,7 @@ copy_dir_contents "${CUBE_COREDNS_TEMPLATE_DIR}" "${PACKAGE_ROOT}/coredns"
 copy_dir_contents "${CUBE_WEBUI_TEMPLATE_DIR}" "${PACKAGE_ROOT}/webui"
 copy_dir_contents "${CUBE_SYSTEMD_TEMPLATE_DIR}" "${PACKAGE_ROOT}/systemd"
 # cube-proxy runtime pulls a pre-published image (CubeProxy/Makefile `make
-# push` → cube-sandbox-{int,cn}.tencentcloudcr.com). build-context is still
-# shipped so terraform/tencentcloud/build_images.sh can rebuild into a private
-# TCR when TENCENTCLOUD_USE_TCR=true.
-copy_dir_contents "${CUBE_PROXY_SOURCE_DIR}" "${PACKAGE_ROOT}/cubeproxy/build-context"
-rm -f "${PACKAGE_ROOT}/cubeproxy/build-context/Makefile"
+# push` → cube-sandbox-{int,cn}.tencentcloudcr.com).
 generate_cube_proxy_nginx_template \
   "${CUBE_PROXY_SOURCE_DIR}/nginx.conf" \
   "${PACKAGE_ROOT}/cubeproxy/nginx.conf.template"
@@ -963,77 +936,17 @@ copy_file "${CUBE_EGRESS_SOURCE_DIR}/scripts/cube-egress-iptables-init.sh" \
 # declared-vs-actual comparison in CubeMaster's version matrix works.
 printf '%s\n' "${DIST_VERSION}" > "${PACKAGE_ROOT}/cube-egress/version"
 
-# CubeS3lvol (s3lvol) ships as a self-contained release directory
-# (bin/s3lvol_tgt statically linked against SPDK/DPDK/AWS CRT, scripts/,
-# VERSION) produced by track_s3lvol into .work/prebuilt/s3lvol. When the
-# prebuilt is absent (e.g. a direct build-release-bundle.sh invocation
-# without the builder wrapper), skip it with a warning instead of failing
-# the whole build -- mirroring how the optional *_BIN overrides behave.
-if [[ -n "${S3LVOL_DIR}" ]]; then
-  copy_dir_contents "${S3LVOL_DIR}" "${PACKAGE_ROOT}/CubeS3lvol"
-  ensure_file "${PACKAGE_ROOT}/CubeS3lvol/bin/s3lvol_tgt"
-  # Single source of truth: make_release's VERSION stanza. A missing stanza
-  # means the prebuilt tree is broken — fail the bundle instead of synthesizing
-  # DIST_VERSION (which can diverge from CUBE_VERSION).
-  s3lvol_version="$(sed -n 's/^version:[[:space:]]*//p' \
-    "${PACKAGE_ROOT}/CubeS3lvol/VERSION" 2>/dev/null | head -1 || true)"
-  s3lvol_version="$(printf '%s' "${s3lvol_version}" | tr -d '[:space:]')"
-  [[ -n "${s3lvol_version}" ]] ||
-    die "CubeS3lvol tree from ${S3LVOL_DIR} has no make_release VERSION stanza; rebuild it with make_release.sh"
-  if [[ -n "${CUBE_VERSION:-}" && "${s3lvol_version}" != "${CUBE_VERSION}" ]]; then
-    die "CubeS3lvol VERSION (${s3lvol_version}) does not match CUBE_VERSION (${CUBE_VERSION})"
-  fi
-  # Host-side version marker, same convention as cube-egress/version above.
-  # Distinct from uppercase VERSION; on case-insensitive filesystems these
-  # paths collide — release builds run on Linux where they stay separate.
-  printf '%s\n' "${DIST_VERSION}" > "${PACKAGE_ROOT}/CubeS3lvol/version"
-else
-  log "WARN: ONE_CLICK_S3LVOL_DIR not set; CubeS3lvol omitted from sandbox-package"
-fi
-
-copy_dir_contents "${SCRIPT_DIR}/terraform/tencentcloud" "${PACKAGE_ROOT}/terraform/tencentcloud"
-# Strip any developer-local terraform state / kubeconfig / SSH keys / TLS
-# material / saved credentials so they never ship inside sandbox-package either.
-rm -rf \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/.terraform" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/.bin" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/.kube" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/.ssh" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/cubeproxy-certs"
-# .env holds the operator's saved selections INCLUDING passwords (mode 600); it
-# must never end up in a published tarball. Match every secret-bearing pattern
-# the deployer's .gitignore anticipates (.env / .env.* / *.pem / *.key /
-# credentials* / *.tfvars[.json] / state).
-find "${PACKAGE_ROOT}/terraform/tencentcloud" -maxdepth 1 -type f \
-  \( -name "*.tfstate" -o -name "*.tfstate.*" -o -name ".terraform.lock.hcl" \
-     -o -name ".env" -o -name ".env.*" -o -name "*.pem" -o -name "*.key" \
-     -o -name "credentials*" -o -name "*.tfvars" -o -name "*.tfvars.json" \) -delete 2>/dev/null || true
-# tke-addons.tf renders cube-webui's nginx config from webui-nginx.conf; it is
-# not maintained separately but derived from the canonical webui/nginx.conf so
-# the two never drift.
-copy_file "${CUBE_WEBUI_TEMPLATE_DIR}/nginx.conf" "${PACKAGE_ROOT}/terraform/tencentcloud/webui-nginx.conf"
-# tke-addons.tf also mounts cube-proxy's nginx.conf; render the Terraform copy
-# with placeholders so the Kubernetes deployment can bind the admin listener on
-# the Pod IP while preserving CubeProxy/nginx.conf as the canonical source.
-generate_cube_proxy_nginx_template \
-  "${CUBE_PROXY_SOURCE_DIR}/nginx.conf" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/cubeproxy-nginx.conf"
-# Verify the terraform deployer actually shipped (mirrors the guarding done for
-# the other components), so a renamed/emptied source dir fails the build loudly
-# instead of producing a bundle with an absent/broken deployer.
-for _tf in create.sh destroy.sh build_images.sh lib-state-sync.sh lib-phases.sh \
-  main.tf variables.tf tke-addons.tf query_outputs.tf webui-nginx.conf cubeproxy-nginx.conf; do
-  ensure_file "${PACKAGE_ROOT}/terraform/tencentcloud/${_tf}"
-done
 
 # Ship the one-click/systemd deployment scripts and the separately owned
 # CubeObservability dashboard assets inside sandbox-package.
 copy_dir_contents "${SCRIPT_DIR}/observability" "${PACKAGE_ROOT}/observability"
 copy_dir_contents "${ROOT_DIR}/CubeObservability" "${PACKAGE_ROOT}/CubeObservability"
 for _mf in \
+  common.sh \
   install.sh \
   otelcol/install.sh \
   prometheus/install.sh \
+  alertmanager/install.sh \
   loki/install.sh \
   elasticsearch/install.sh \
   grafana/install.sh; do
@@ -1047,7 +960,8 @@ for _asset in \
   grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-network.json \
   grafana/dashboards/cubesandbox-logs.json \
-  grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
+  grafana/dashboards/cubesandbox-logs-elasticsearch.json \
+  prometheus/alerts.yml; do
   ensure_file "${PACKAGE_ROOT}/CubeObservability/${_asset}"
 done
 
@@ -1060,7 +974,6 @@ find "${PACKAGE_ROOT}/scripts/logrotate" -type f -name "*.sh" -exec chmod +x {} 
 find "${PACKAGE_ROOT}/scripts/common" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/cube-diag" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/cube-egress" -type f -name "*.sh" -exec chmod +x {} \;
-find "${PACKAGE_ROOT}/terraform" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/observability" -type f -name "*.sh" -exec chmod +x {} \;
 
 mkdir -p "$(dirname "${PACKAGE_TAR}")"
@@ -1082,52 +995,16 @@ copy_dir_contents "${SCRIPT_DIR}/scripts/common" "${DIST_ROOT}/scripts/common"
 copy_file "${PACKAGE_TAR}" "${DIST_ROOT}/assets/package/sandbox-package.tar.gz"
 copy_file "${KERNEL_ARTIFACT_ZIP}" "${DIST_ROOT}/assets/kernel-artifacts/cube-kernel-scf.zip"
 
-# Ship the Tencent Cloud terraform cluster deployer at the bundle top level so
-# that, right after `tar xzf cube-sandbox-one-click-<version>.tar.gz`, the user
-# can run:
-#     cd cube-sandbox-one-click-<version>
-#     ./terraform/tencentcloud/create.sh
-# to spin up a clustered CubeSandbox (TKE control plane + CVM compute nodes).
-# The same files are also embedded inside sandbox-package (consumed by the
-# jumpserver-side build_images.sh), but those stay buried in the inner package
-# until it is extracted; surfacing them here makes the deployer reachable.
-copy_dir_contents "${SCRIPT_DIR}/terraform/tencentcloud" "${DIST_ROOT}/terraform/tencentcloud"
-# Never leak a developer's local terraform state, kubeconfig, SSH keys,
-# TLS material or saved credentials (.env) into the release; create.sh
-# regenerates them.
-rm -rf \
-  "${DIST_ROOT}/terraform/tencentcloud/.terraform" \
-  "${DIST_ROOT}/terraform/tencentcloud/.bin" \
-  "${DIST_ROOT}/terraform/tencentcloud/.kube" \
-  "${DIST_ROOT}/terraform/tencentcloud/.ssh" \
-  "${DIST_ROOT}/terraform/tencentcloud/cubeproxy-certs"
-find "${DIST_ROOT}/terraform/tencentcloud" -maxdepth 1 -type f \
-  \( -name "*.tfstate" -o -name "*.tfstate.*" -o -name ".terraform.lock.hcl" \
-     -o -name ".env" -o -name ".env.*" -o -name "*.pem" -o -name "*.key" \
-     -o -name "credentials*" -o -name "*.tfvars" -o -name "*.tfvars.json" \) -delete 2>/dev/null || true
-# Derive cube-webui's nginx config from the canonical webui/nginx.conf (see the
-# sandbox-package copy above) so create.sh can apply tke-addons.tf straight from
-# the extracted bundle without the source tree present.
-copy_file "${CUBE_WEBUI_TEMPLATE_DIR}/nginx.conf" "${DIST_ROOT}/terraform/tencentcloud/webui-nginx.conf"
-# Ship the placeholder-rendered cube-proxy nginx config for Terraform too.
-generate_cube_proxy_nginx_template \
-  "${CUBE_PROXY_SOURCE_DIR}/nginx.conf" \
-  "${DIST_ROOT}/terraform/tencentcloud/cubeproxy-nginx.conf"
-# Verify the top-level terraform deployer copy shipped intact too.
-for _tf in create.sh destroy.sh build_images.sh lib-state-sync.sh lib-phases.sh \
-  main.tf variables.tf tke-addons.tf query_outputs.tf webui-nginx.conf cubeproxy-nginx.conf; do
-  ensure_file "${DIST_ROOT}/terraform/tencentcloud/${_tf}"
-done
-find "${DIST_ROOT}/terraform" -type f -name "*.sh" -exec chmod +x {} \;
-
 # Surface the deployment scripts and CubeObservability assets at the bundle
-# top level beside ./install.sh and ./terraform/tencentcloud/create.sh.
+# top level beside ./install.sh.
 copy_dir_contents "${SCRIPT_DIR}/observability" "${DIST_ROOT}/observability"
 copy_dir_contents "${ROOT_DIR}/CubeObservability" "${DIST_ROOT}/CubeObservability"
 for _mf in \
+  common.sh \
   install.sh \
   otelcol/install.sh \
   prometheus/install.sh \
+  alertmanager/install.sh \
   loki/install.sh \
   elasticsearch/install.sh \
   grafana/install.sh; do
@@ -1141,7 +1018,8 @@ for _asset in \
   grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-network.json \
   grafana/dashboards/cubesandbox-logs.json \
-  grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
+  grafana/dashboards/cubesandbox-logs-elasticsearch.json \
+  prometheus/alerts.yml; do
   ensure_file "${DIST_ROOT}/CubeObservability/${_asset}"
 done
 find "${DIST_ROOT}/observability" -type f -name "*.sh" -exec chmod +x {} \;

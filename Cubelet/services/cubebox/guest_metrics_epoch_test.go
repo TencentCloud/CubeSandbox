@@ -2,6 +2,7 @@ package cubebox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -11,6 +12,9 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	errorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 type guestMetricsEpochSyncerFake struct {
@@ -83,12 +87,14 @@ func TestPrepareAndPersistRollbackGuestMetricsEpochDoesNotAdvanceBindings(t *tes
 	cb.BindRuntimeBase("previous")
 
 	require.NoError(t, prepareAndPersistRollbackGuestMetricsEpoch(
-		context.Background(), &guestMetricsEpochSyncerFake{}, cb, startedAt,
+		context.Background(), &guestMetricsEpochSyncerFake{}, cb, startedAt, "snap-target",
 	))
 	require.Equal(t, uint64(1), cb.GuestMetricsEpoch.Generation)
 	require.Equal(t, cubeboxstore.GuestMetricsEpochRollback, cb.GuestMetricsEpoch.Reason)
 	require.Equal(t, cubeboxstore.GuestMetricsEpochPrepared, cb.GuestMetricsEpoch.State)
 	require.Equal(t, "previous", cb.RuntimeBaseID())
+	require.Empty(t, cb.RestoreBaseID())
+	require.True(t, cb.MayUseMemorySnapshot("snap-target"))
 }
 
 func TestPrepareAndPersistRollbackGuestMetricsEpochRestoresPreviousEpochOnFailure(t *testing.T) {
@@ -113,10 +119,12 @@ func TestPrepareAndPersistRollbackGuestMetricsEpochRestoresPreviousEpochOnFailur
 		&guestMetricsEpochSyncerFake{err: errors.New("metadata store unavailable")},
 		cb,
 		startedAt,
+		"snap-target",
 	)
 	require.ErrorContains(t, err, "persist guest metrics epoch")
 	require.Equal(t, previousEpoch, cb.GuestMetricsEpoch)
 	require.Equal(t, previousLabels, cb.Labels)
+	require.False(t, cb.MayUseMemorySnapshot("snap-target"))
 }
 
 func TestActivateAndPersistRollbackGuestMetricsEpochAdvancesBindings(t *testing.T) {
@@ -126,28 +134,76 @@ func TestActivateAndPersistRollbackGuestMetricsEpochAdvancesBindings(t *testing.
 	require.NoError(t, cb.PrepareRollbackGuestMetricsEpoch(startedAt))
 	syncer := &guestMetricsEpochSyncerFake{}
 
-	require.NoError(t, activateAndPersistRollbackGuestMetricsEpoch(context.Background(), syncer, cb, "snapshot", startedAt.Add(time.Minute)))
+	require.NoError(t, activateAndPersistRollbackGuestMetricsEpoch(context.Background(), syncer, cb, "snapshot", 42))
 	require.Equal(t, cubeboxstore.GuestMetricsEpochPending, cb.GuestMetricsEpoch.State)
 	require.Equal(t, "snapshot", cb.RuntimeBaseID())
 	require.Equal(t, "snapshot", cb.RestoreBaseID())
+	require.Equal(t, uint32(42), cb.RestoreBase().SandboxGen)
 	require.Equal(t, []string{"sandbox"}, syncer.syncIDs)
 }
 
-func TestActivateRollbackGuestMetricsEpochClearsStaleBindingsOnPersistenceFailure(t *testing.T) {
-	startedAt := time.Date(2026, time.July, 18, 2, 0, 0, 0, time.UTC)
-	cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sandbox"}}
-	cb.BindRuntimeBase("previous")
-	cb.BindRestoreBase("previous-restore")
-	require.NoError(t, cb.PrepareRollbackGuestMetricsEpoch(startedAt))
+func TestActivateRollbackGuestMetricsEpochKeepsBackingOnPersistenceFailure(t *testing.T) {
+	ctx := context.Background()
+	cb := newCubeboxWithStatusForTest("sandbox", cubeboxstore.Status{StartedAt: 1})
+	cb.BindRollbackBase("snap-old", 41)
+	require.NoError(t, prepareAndPersistRollbackGuestMetricsEpoch(
+		ctx, &guestMetricsEpochSyncerFake{}, cb, time.Now(), "snap-target",
+	))
 	previousEpoch := cb.GuestMetricsEpochCopy()
 	syncer := &guestMetricsEpochSyncerFake{err: errors.New("metadata store unavailable")}
 
-	err := activateAndPersistRollbackGuestMetricsEpoch(context.Background(), syncer, cb, "snapshot", startedAt.Add(time.Minute))
+	err := activateAndPersistRollbackGuestMetricsEpoch(ctx, syncer, cb, "snap-target", 42)
 	require.ErrorContains(t, err, "persist activated guest metrics epoch")
 	require.Equal(t, previousEpoch, cb.GuestMetricsEpochCopy())
-	// The VM has already been restored to "snapshot", so the pre-rollback
-	// bases are stale. Keeping them would let the next Commit clone memory
-	// that no longer matches the guest. Clearing forces a full capture.
-	require.Equal(t, "", cb.RuntimeBaseID())
-	require.Equal(t, "", cb.RestoreBaseID())
+	require.Empty(t, cb.RuntimeBaseID())
+	require.False(t, cb.MayUseMemorySnapshot("snap-old"))
+	labels := toGRPCCubeBox(cb, nil).GetLabels()
+	require.Equal(t, "snap-target", labels[constants.MasterAnnotationRuntimeRestoreSnapshotID])
+	require.Equal(t, "42", labels[constants.MasterAnnotationRuntimeRestoreSnapshotGen])
+	assertRollbackCleanupBlocked(t, cb, "snap-target")
+}
+
+func TestPreparedRollbackRecoveryProtectsBothImagesWithoutReportingEither(t *testing.T) {
+	cb := newCubeboxWithStatusForTest("sandbox", cubeboxstore.Status{StartedAt: 1})
+	cb.BindRollbackBase("snap-old", 41)
+	require.NoError(t, prepareAndPersistRollbackGuestMetricsEpoch(
+		context.Background(), &guestMetricsEpochSyncerFake{}, cb, time.Now(), "snap-target",
+	))
+	// The last durable record predates the shim response.
+	data, err := json.Marshal(cb.DeepCopy())
+	require.NoError(t, err)
+	recovered := new(cubeboxstore.CubeBox)
+	require.NoError(t, json.Unmarshal(data, recovered))
+	recovered.ReconcileRecoveredMemoryLineage("")
+	require.Empty(t, recovered.RuntimeBaseID())
+	require.Empty(t, recovered.RestoreBaseID())
+	labels := toGRPCCubeBox(recovered, nil).GetLabels()
+	require.NotContains(t, labels, constants.MasterAnnotationRuntimeRestoreSnapshotID)
+	require.NotContains(t, labels, constants.MasterAnnotationRuntimeRestoreSnapshotGen)
+	assertRollbackCleanupBlocked(t, recovered, "snap-old", "snap-target")
+
+	recovered.BindRollbackBase("snap-next", 43)
+	require.False(t, recovered.MayUseMemorySnapshot("snap-old"))
+	require.False(t, recovered.MayUseMemorySnapshot("snap-target"))
+	require.True(t, recovered.MayUseMemorySnapshot("snap-next"))
+}
+
+func assertRollbackCleanupBlocked(t *testing.T, cb *cubeboxstore.CubeBox, ids ...string) {
+	t.Helper()
+	installCleanupTemplateTestHooks(t)
+	listCubeboxesForTest = func() []*cubeboxstore.CubeBox { return []*cubeboxstore.CubeBox{cb} }
+	getLocalSnapshotForFn = func(context.Context, string, string) (*storage.SnapshotCatalogEntry, error) {
+		return nil, storage.ErrSnapshotCatalogNotFound
+	}
+	cleanupTemplateLocalDataFn = func(context.Context, string, string) error {
+		t.Fatal("unexpected cleanup of rollback backing")
+		return nil
+	}
+	for _, id := range ids {
+		rsp, err := (&service{}).CleanupTemplate(context.Background(), &cubebox.CleanupTemplateRequest{
+			TemplateID: id, Backend: "xfs",
+		})
+		require.NoError(t, err)
+		require.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp.GetRet().GetRetCode(), id)
+	}
 }

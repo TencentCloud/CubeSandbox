@@ -72,11 +72,9 @@ func quotaTargetNode(c *cli.Context) (string, error) {
 		_ = cli.ShowCommandHelp(c, c.Command.Name)
 		return "", errors.New("node id is required")
 	}
-	serverList = getServerAddrs(c)
-	if len(serverList) == 0 {
-		return "", errors.New("no server addr")
+	if err := initNodeHTTP(c); err != nil {
+		return "", err
 	}
-	port = c.GlobalString("port")
 	return c.Args().First(), nil
 }
 

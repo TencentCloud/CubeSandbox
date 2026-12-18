@@ -286,6 +286,22 @@
             {{- include "cube.bootstrapHostVolumeMounts" . | nindent 12 }}
             {{- include "cube.bootstrapDataVolumeMounts" . | nindent 12 }}
         {{- end }}
+        # Make shared dataplane mountpoints before later workloads mount under them.
+        - name: prepare-shared-mounts
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.nodeInit "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.nodeInit.pullPolicy }}
+          command: ["/usr/bin/tini", "-s", "--", "/scripts/prepare-shared-mounts.sh"]
+          securityContext:
+            privileged: {{ .Values.security.privileged }}
+          env:
+            {{- include "cube.timezoneEnv" . | nindent 12 }}
+            - name: STATE_DIR
+              value: {{ .Values.hostPaths.bootstrapState | quote }}
+            - name: CUBELET_SHARED_MNT_PATHS
+              value: {{ include "cube.sharedMntPaths" . | quote }}
+          volumeMounts:
+            - name: bootstrap-state
+              mountPath: {{ .Values.hostPaths.bootstrapState }}
       containers:
         - name: write-node-prep-ready
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.waitNodePrep "context" $) | quote }}
@@ -464,6 +480,10 @@
           env:
             - name: STATE_DIR
               value: {{ .Values.hostPaths.bootstrapState | quote }}
+            - name: CUBE_NODE_HOST_NETWORK
+              value: {{ .Values.cubeNode.hostNetwork | quote }}
+            - name: CUBELET_SHARED_MNT_PATHS
+              value: {{ include "cube.sharedMntPaths" . | quote }}
             {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state
@@ -576,6 +596,7 @@
 {{- $cs := .Values.cubeCubestor }}
 {{- $meta := default dict ($cs.metadata) }}
 {{- $fe := default dict ($cs.frontend) }}
+{{- $feType := ($fe.type) | default "nvme" }}
 {{- $runDir := trimSuffix "/" ($cs.runDir | default "/run/cubestor") }}
 {{- $logDir := trimSuffix "/" ($cs.logDir | default "") }}
 {{- $localDir := include "cube.cubestorLocalDir" . }}
@@ -613,6 +634,10 @@
           env:
             - name: STATE_DIR
               value: {{ .Values.hostPaths.bootstrapState | quote }}
+            - name: CUBE_NODE_HOST_NETWORK
+              value: {{ .Values.cubeNode.hostNetwork | quote }}
+            - name: CUBELET_SHARED_MNT_PATHS
+              value: {{ include "cube.sharedMntPaths" . | quote }}
             {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state
@@ -656,6 +681,26 @@
                 nbd)
                   [ -d /sys/module/nbd ] || modprobe nbd nbds_max="$NBDS_MAX" max_part="$NBD_MAX_PART"
                   ;;
+                {{- if eq $feType "ublk" }}
+                ublk)
+                  if [ ! -d /sys/module/ublk_drv ]; then
+                    if ! modprobe ublk_drv ublks_max="$UBLKS_MAX"; then
+                      echo "failed to load ublk_drv with ublks_max=${UBLKS_MAX}; verify kernel supports ublk_drv and the requested ublksMax cap" >&2
+                      exit 1
+                    fi
+                  fi
+                  if [ ! -d /sys/module/ublk_drv ] || [ ! -c /dev/ublk-control ]; then
+                    echo "Cubestor ublk frontend requires the ublk_drv kernel module and /dev/ublk-control" >&2
+                    exit 1
+                  fi
+                  if [ -r /sys/module/ublk_drv/parameters/ublks_max ]; then
+                    cur_ublks_max="$(cat /sys/module/ublk_drv/parameters/ublks_max 2>/dev/null || true)"
+                    if [ -n "$cur_ublks_max" ] && [ "$cur_ublks_max" -lt "$UBLKS_MAX" ] 2>/dev/null; then
+                      echo "WARNING: ublk_drv loaded with ublks_max=${cur_ublks_max} (< requested ${UBLKS_MAX}); reload ublk_drv before attaching to raise the cap" >&2
+                    fi
+                  fi
+                  ;;
+                {{- end }}
                 *)
                   echo "unsupported Cubestor frontend: $FRONTEND_TYPE" >&2
                   exit 1
@@ -689,6 +734,10 @@
               value: {{ ($fe.nbdsMax) | default 1000 | quote }}
             - name: NBD_MAX_PART
               value: {{ ($fe.nbdMaxPart) | default 15 | quote }}
+            {{- if eq $feType "ublk" }}
+            - name: UBLKS_MAX
+              value: {{ ($fe.ublksMax) | default 10240 | quote }}
+            {{- end }}
             - name: LOCAL_DIR
               value: {{ $localDir | quote }}
             - name: SHARE_DIR
@@ -718,6 +767,10 @@
             {{- if ne $logDir "" }}
             - name: cubestor-log
               mountPath: {{ $logDir }}
+            {{- end }}
+            {{- if eq $feType "ublk" }}
+            - name: host-dev
+              mountPath: /dev
             {{- end }}
           {{- with ($cs.resources).prepare }}
           resources:
@@ -809,10 +862,24 @@
         - name: cubestord
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubestord "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.cubestord.pullPolicy }}
+          {{- if eq $feType "ublk" }}
+          # ublk runs the kernel control plane and io_uring data plane directly
+          # from cubestord (/dev/ublk-control, dynamically created /dev/ublkc<N>,
+          # and /dev/ublkb<N>). Kubernetes has no per-device cgroup rule field,
+          # so ublk mode uses privileged + SYS_ADMIN + Unconfined seccomp + host
+          # /dev mount; nvme/nbd stay at drop ALL.
+          securityContext:
+            privileged: {{ .Values.security.privileged }}
+            capabilities:
+              add: ["SYS_ADMIN"]
+            seccompProfile:
+              type: Unconfined
+          {{- else }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+          {{- end }}
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -878,6 +945,10 @@
             - name: cubestor-conf
               mountPath: /etc/cubestor
               readOnly: true
+            {{- if eq $feType "ublk" }}
+            - name: host-dev
+              mountPath: /dev
+            {{- end }}
           {{- with ($cs.resources).cubestord }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -918,4 +989,10 @@
           configMap:
             name: {{ include "cube.cubestorConfigMapName" . }}
             defaultMode: 0444
+        {{- if eq $feType "ublk" }}
+        - name: host-dev
+          hostPath:
+            path: /dev
+            type: Directory
+        {{- end }}
 {{- end -}}

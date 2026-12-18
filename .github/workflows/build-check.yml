@@ -14,7 +14,11 @@ on:
       - 'pkgs/CubeLog/**'
       - 'pkgs/proto/**'
       - 'pkgs/sandboxrestart/**'
+      - 'pkgs/telemetry/**'
+      - 'deploy/kubernetes/images/build-cube-images.sh'
+      - 'deploy/kubernetes/images/scripts/test-source-modules.sh'
       - 'pkgs/kernelcmdline/**'
+      - 'pkgs/globalegress/**'
       - 'Cubelet/**'
       - 'CubeShim/**'
       - 'agent/**'
@@ -36,7 +40,11 @@ on:
       - 'pkgs/CubeLog/**'
       - 'pkgs/proto/**'
       - 'pkgs/sandboxrestart/**'
+      - 'pkgs/telemetry/**'
+      - 'deploy/kubernetes/images/build-cube-images.sh'
+      - 'deploy/kubernetes/images/scripts/test-source-modules.sh'
       - 'pkgs/kernelcmdline/**'
+      - 'pkgs/globalegress/**'
       - 'Cubelet/**'
       - 'CubeShim/**'
       - 'agent/**'
@@ -253,6 +261,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Verify pinned source modules for standalone image builds
+        if: matrix.arch == 'amd64'
+        run: bash deploy/kubernetes/images/scripts/test-source-modules.sh
 
       # Six images build on one runner and the docker-container driver keeps
       # every layer in /var/lib/docker, which overruns the default disk.

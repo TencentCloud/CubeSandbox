@@ -245,6 +245,41 @@ the built-in control plane, or an external one (compute-only mode).
 {{- if and .Values.controlPlane.enabled (dig "enabled" true $ops) -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 
+{{- define "cube.opsDefaultPausedReleaseRatio" -}}
+{{- $ops := default dict .Values.cubeOps -}}
+{{- $raw := index $ops "defaultPausedReleaseRatio" -}}
+{{- $str := "" -}}
+{{- if not (kindIs "invalid" $raw) -}}
+{{- $str = trim (toString $raw) -}}
+{{- end -}}
+{{- if ne $str "" -}}
+{{- $str -}}
+{{- else -}}
+{{- $liveOps := lookup "apps/v1" "Deployment" .Release.Namespace (include "cube.opsName" .) -}}
+{{- if $liveOps -}}
+{{- $liveRatio := "" -}}
+{{- range (dig "spec" "template" "spec" "containers" (list) $liveOps) -}}
+{{- if eq (.name | default "") "cube-ops" -}}
+{{- range (.env | default list) -}}
+{{- if eq (.name | default "") "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO" -}}
+{{- $liveRatio = trim (toString (.value | default "")) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $liveRatio "" -}}
+{{- $liveRatio -}}
+{{- else -}}
+0
+{{- end -}}
+{{- else if or ((.Values.cubeCubestor).enabled) ((.Values.cubeJuiceFS).enabled) -}}
+1
+{{- else -}}
+0
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "cube.opsFQDN" -}}
 {{- printf "%s.%s.svc.%s" (include "cube.opsName" .) .Release.Namespace (include "cube.clusterDomain" .) -}}
 {{- end -}}
@@ -1215,6 +1250,11 @@ strategy:
 {{- printf "cube-compute-%s-%s" $base (include "cube.releaseIdentityHash" .) -}}
 {{- end -}}
 
+{{/* Shared dataplane paths used by bootstrap and cubelet. */}}
+{{- define "cube.sharedMntPaths" -}}
+{{- printf "%s:%s:%s:%s:%s" .Values.hostPaths.dataCubelet .Values.hostPaths.dataCubeShared .Values.hostPaths.dataShared .Values.hostPaths.dataCubeShim .Values.hostPaths.tmpCube -}}
+{{- end -}}
+
 {{/*
 Big Pod: shared volumeMounts for component install/run containers.
 Toolbox is mounted whole at the fixed path.
@@ -1391,6 +1431,11 @@ Bootstrap: host mutation mounts for pvm / node-init.
     type: DirectoryOrCreate
 {{- end -}}
 
+{{- define "cube.followNodeDns" -}}
+{{- $dns := .Values.cubeNode.dns.sandbox -}}
+{{- and (eq (toString $dns.followNodeDns) "true") (not $dns.nameservers) -}}
+{{- end -}}
+
 {{- define "cube.nodeComponentCommonEnv" -}}
 {{- include "cube.timezoneEnv" . }}
 - name: TOOLBOX_ROOT
@@ -1425,8 +1470,6 @@ Bootstrap: host mutation mounts for pvm / node-init.
   value: {{ if kindIs "invalid" .Values.cubeNode.network.mtu }}"auto"{{ else }}{{ .Values.cubeNode.network.mtu | toString | quote }}{{ end }}
 - name: CUBE_EGRESS_ADMIN_PORT
   value: {{ .Values.cubeEgress.adminPort | quote }}
-- name: CUBE_SANDBOX_OPERATOR_ALLOW_OUT
-  value: {{ join "," .Values.cubeNode.operatorAllowOut | quote }}
 - name: CUBE_SANDBOX_DNS_SERVERS
   {{- if .Values.cubeNode.dns.sandbox.nameservers }}
   value: {{ join "," .Values.cubeNode.dns.sandbox.nameservers | quote }}
@@ -1434,7 +1477,7 @@ Bootstrap: host mutation mounts for pvm / node-init.
   value: ""
   {{- end }}
 - name: CUBE_SANDBOX_DNS_FOLLOW_NODE
-  value: {{ ternary "true" "false" (and .Values.cubeNode.dns.sandbox.followNodeDns (not .Values.cubeNode.dns.sandbox.nameservers)) | quote }}
+  value: {{ include "cube.followNodeDns" . | quote }}
 {{- end -}}
 
 {{/*
@@ -1445,10 +1488,6 @@ Current chart uses per-component /opt/cube-image copy instead.
 set -euo pipefail
 echo "cube.stageToolboxScript is superseded by per-component install containers" >&2
 exit 1
-{{- end -}}
-
-{{- define "cube.s3lvolEnabled" -}}
-{{- if ((.Values.cubeS3lvol).enabled) -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 
 {{- define "cube.juicefsEnabled" -}}
@@ -1691,13 +1730,26 @@ would dial the new frontend while cubestord was still listening on the old one. 
 
 {{- define "cube.cubestorFrontendPort" -}}
 {{- $fe := default dict ((.Values.cubeCubestor).frontend) -}}
-{{- $port := toString ($fe.port | default "") -}}
+{{- $feType := ($fe.type) | default "nvme" -}}
+{{- $port := "" -}}
+{{- if hasKey $fe "port" -}}
+{{- $rawPort := index $fe "port" -}}
+{{- if and (not (kindIs "invalid" $rawPort)) (ne (toString $rawPort) "") -}}
+{{- if kindIs "float64" $rawPort -}}
+{{- $port = ternary (printf "%.0f" $rawPort) (printf "%v" $rawPort) (eq (float64 ($rawPort | int64)) $rawPort) -}}
+{{- else -}}
+{{- $port = toString $rawPort -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if ne $port "" -}}
 {{- $port -}}
-{{- else if eq (($fe.type) | default "nvme") "nbd" -}}
+{{- else if eq $feType "nbd" -}}
 10809
-{{- else -}}
+{{- else if eq $feType "nvme" -}}
 4420
+{{- else if eq $feType "ublk" -}}
+10810
 {{- end -}}
 {{- end -}}
 
@@ -1728,9 +1780,13 @@ verify-policy = {{ $dm.verifyPolicy | default "abort" }}
 
 [frontend]
 type = {{ $feType }}
+{{- if ne $fePort "" }}
 listen = 127.0.0.1:{{ $fePort }}
+{{- end }}
 {{- if eq $feType "nvme" }}
 io-queues = {{ $fe.ioQueues | default 4 }}
+{{- else if and (eq $feType "ublk") (hasKey $fe "ioQueues") (not (kindIs "invalid" $fe.ioQueues)) (ne (toString $fe.ioQueues) "") }}
+io-queues = {{ $fe.ioQueues }}
 {{- end }}
 
 [backend]
@@ -1777,6 +1833,22 @@ sync-bandwidth = {{ $dm.syncBandwidth }}
 {{- define "cube.cubestorConfigHash" -}}
 {{- $meta := default dict ((.Values.cubeCubestor).metadata) -}}
 {{- $storage := default dict ((.Values.cubeCubestor).storage) -}}
+{{- $fe := default dict ((.Values.cubeCubestor).frontend) -}}
+{{- $feType := ($fe.type) | default "nvme" -}}
+{{- $feIoQueues := $fe.ioQueues -}}
+{{- if and (ne $feType "ublk") (or (kindIs "invalid" $feIoQueues) (eq (toString $feIoQueues) "")) -}}
+{{- $feIoQueues = 4 -}}
+{{- end -}}
+{{- $hashFrontend := dict
+  "type" $feType
+  "port" (($fe.port) | default "")
+  "ioQueues" $feIoQueues
+  "nbdsMax" (($fe.nbdsMax) | default 1000)
+  "nbdMaxPart" (($fe.nbdMaxPart) | default 15)
+-}}
+{{- if eq $feType "ublk" -}}
+{{- $_ := set $hashFrontend "ublksMax" (($fe.ublksMax) | default 10240) -}}
+{{- end -}}
 {{- $spec := dict
   "enabled" (eq (include "cube.cubestorEnabled" .) "true")
   "cubestordImage" .Values.images.cubestord
@@ -1791,7 +1863,7 @@ sync-bandwidth = {{ $dm.syncBandwidth }}
   "localQuota" .Values.cubeCubestor.localQuota
   "localQuotaProjectID" .Values.cubeCubestor.localQuotaProjectID
   "mountOptions" .Values.cubeCubestor.mountOptions
-  "frontend" .Values.cubeCubestor.frontend
+  "frontend" $hashFrontend
   "cubestorConf" (include "cube.cubestorConfBody" .)
   "metadataURL" (include "cube.cubestorMetadataURL" .)
   "metadataSecret" (include "cube.cubestorMetadataSecretName" .)
@@ -1812,11 +1884,11 @@ node-init conflict check. Only ports whose holder we can name are listed; see
 deploy/kubernetes/images/scripts/node-prep-lib.sh. */}}
 {{- define "cube.hostPortReserved" -}}
 {{- $ports := list "9998" "9999" "9966" -}}
-{{- if eq (include "cube.s3lvolEnabled" .) "true" -}}
-{{- $ports = append $ports (((.Values.cubeS3lvol).listenPort) | default 4420 | toString) -}}
-{{- end -}}
 {{- if eq (include "cube.cubestorEnabled" .) "true" -}}
-{{- $ports = append $ports (include "cube.cubestorFrontendPort" .) -}}
+{{- $csPort := include "cube.cubestorFrontendPort" . -}}
+{{- if ne $csPort "" -}}
+{{- $ports = append $ports $csPort -}}
+{{- end -}}
 {{- end -}}
 {{- join " " $ports -}}
 {{- end -}}
@@ -1838,106 +1910,9 @@ every compute node, not only when cubeNode.hostNetwork=true. */}}
 {{- end }}
 {{- end -}}
 
-{{- define "cube.s3lvolSocketPath" -}}
-{{- ((.Values.cubeS3lvol).socketPath) | default "/var/run/s3lvol/s3lvol.sock" -}}
-{{- end -}}
-
-{{- define "cube.s3lvolSecretName" -}}
-{{- $s3 := default dict ((.Values.cubeS3lvol).s3) -}}
-{{- if ne (($s3.existingSecret) | default "") "" -}}
-{{- $s3.existingSecret -}}
-{{- else if ne (($s3.secretName) | default "") "" -}}
-{{- $s3.secretName -}}
-{{- else -}}
-{{- printf "%s-s3lvol" (include "cube.fullname" .) -}}
-{{- end -}}
-{{- end -}}
-
-{{/* True when the chart must generate the Secret from chart MinIO root credentials. */}}
-{{- define "cube.s3lvolFillsFromMinio" -}}
-{{- $s3 := default dict ((.Values.cubeS3lvol).s3) -}}
-{{- $userCreds := and (ne (($s3.accessKeyId) | default "") "") (ne (($s3.secretAccessKey) | default "") "") -}}
-{{- if and (eq (include "cube.s3lvolEnabled" .) "true") (eq (($s3.existingSecret) | default "") "") (not $userCreds) (eq (include "cube.minioBuiltinEnabled" .) "true") -}}true{{- else -}}false{{- end -}}
-{{- end -}}
-
-{{- define "cube.s3lvolEffectiveEndpoint" -}}
-{{- $s3 := default dict ((.Values.cubeS3lvol).s3) -}}
-{{- if ne (($s3.endpoint) | default "") "" -}}
-{{- $s3.endpoint -}}
-{{- else if ne (include "cube.volumeS3EffectiveEndpoint" .) "" -}}
-{{- include "cube.volumeS3EffectiveEndpoint" . -}}
-{{- end -}}
-{{- end -}}
-
-{{- define "cube.s3lvolEffectiveBucket" -}}
-{{- $s3 := default dict ((.Values.cubeS3lvol).s3) -}}
-{{- $s3.bucket | default "cube-s3lvol" -}}
-{{- end -}}
-
-{{- define "cube.s3lvolEffectiveRegion" -}}
-{{- $s3 := default dict ((.Values.cubeS3lvol).s3) -}}
-{{- if ne (($s3.region) | default "") "" -}}
-{{- $s3.region -}}
-{{- else if ne (((.Values.volumeS3).region) | default "") "" -}}
-{{- .Values.volumeS3.region -}}
-{{- else -}}
-us-east-1
-{{- end -}}
-{{- end -}}
-
-{{- define "cube.s3lvolPathStyle" -}}
-{{- $s3 := default dict ((.Values.cubeS3lvol).s3) -}}
-{{- if hasKey $s3 "pathStyle" -}}
-{{- if $s3.pathStyle -}}true{{- else -}}false{{- end -}}
-{{- else if eq (include "cube.s3lvolFillsFromMinio" .) "true" -}}
-true
-{{- else -}}
-false
-{{- end -}}
-{{- end -}}
-
-{{/* s3.cfg body. Caller passes dict: accessKeyId, secretAccessKey, endpoint, region, bucket, pathStyle. */}}
-{{- define "cube.s3lvolCfgBody" -}}
-{{- $e := .endpoint | toString -}}
-{{- $host := first (splitList "/" (trimPrefix "https://" (trimPrefix "http://" $e))) -}}
-access_key_id="{{ .accessKeyId }}"
-secret_access_key="{{ .secretAccessKey }}"
-endpoint="{{ $host }}"
-region="{{ .region }}"
-buckets=["{{ .bucket }}"]
-{{- if .pathStyle }}
-path_style="true"
-{{- end }}
-{{- if hasPrefix "http://" $e }}
-no_tls="true"
-{{- end }}
-{{- end -}}
-
-{{- define "cube.s3lvolHasResolvedCreds" -}}
-{{- $s3 := default dict ((.Values.cubeS3lvol).s3) -}}
-{{- if ne (($s3.existingSecret) | default "") "" -}}
-true
-{{- else if and (ne (($s3.accessKeyId) | default "") "") (ne (($s3.secretAccessKey) | default "") "") -}}
-true
-{{- else if and (ne (((.Values.volumeS3).accessKeyId) | default "") "") (ne (((.Values.volumeS3).secretAccessKey) | default "") "") -}}
-true
-{{- else if eq (include "cube.minioBuiltinEnabled" .) "true" -}}
-true
-{{- else -}}
-false
-{{- end -}}
-{{- end -}}
-
-{{- define "cube.s3lvolProbeCommand" -}}
-sock={{ include "cube.s3lvolSocketPath" . }}; test -S "${sock}" && python3 /opt/s3lvol/scripts/s3lvol_rpc.py --sock "${sock}" --timeout 5 rcow_get_lvstores >/dev/null
-{{- end -}}
-
-{{/* Big Pod grace = max(cubeNode, cubeS3lvol) terminationGracePeriodSeconds. */}}
+{{/* Big Pod grace = cubeNode terminationGracePeriodSeconds + shutdown wait. */}}
 {{- define "cube.nodeTerminationGracePeriodSeconds" -}}
 {{- $grace := int (.Values.cubeNode.terminationGracePeriodSeconds | default 30) -}}
-{{- if eq (include "cube.s3lvolEnabled" .) "true" -}}
-{{- $grace = max $grace (int (.Values.cubeS3lvol.terminationGracePeriodSeconds | default 180)) -}}
-{{- end -}}
 {{- add (include "cube.shutdownWaitSeconds" .) $grace -}}
 {{- end -}}
 

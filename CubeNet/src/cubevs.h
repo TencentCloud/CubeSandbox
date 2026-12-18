@@ -33,6 +33,7 @@
 
 #define MAX_ENTRIES			8192
 #define MAX_IP_RULE_ENTRIES		8192
+#define MAX_GLOBAL_POLICY_ENTRIES	4096
 #define MAX_DOMAIN_RULE_ENTRIES		1024
 #define MAX_PORTS			65536
 #define MAX_SESSIONS			1048576
@@ -425,7 +426,8 @@ struct nat_session {
 	__u32 policy_version;	/* mvm_meta.policy_version at create / last re-check */
 	__u32 gen;		/* mvm_meta->version at creation; a sandbox rollback
 				 * bumps it, so a gen != current session is stale */
-	__u8 reserved[24];
+	__u8 global_allowed;	/* recheck sandbox policy when global allow ends */
+	__u8 reserved[23];
 };
 
 struct ingress_session {

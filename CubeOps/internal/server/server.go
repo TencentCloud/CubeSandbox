@@ -14,11 +14,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/auth"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/config"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/cubemaster"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/logging"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/metrics"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement"
 	nmhandler "github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/nodemetric"
@@ -78,8 +80,8 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("init node management service: %w", err)
 	}
-	// Enable sandbox verification on node deletion via CubeMaster.
-	nodeSvc.SetSandboxInventoryChecker(nodemanagement.SandboxInventoryChecker(s.cm))
+	// Enable node deletion check and metadata cleanup via CubeMaster.
+	nodeSvc.SetNodeLifecycleClient(nodemanagement.NodeLifecycleClient(s.cm))
 	nodeSvc.SetMasterDispositionClient(s.cm)
 	// Wire the ops-agent push channel when configured; without a port the
 	// spec is still persisted and served via pull reconcile.
@@ -87,8 +89,13 @@ func (s *Server) Start() error {
 		nodeSvc.SetOpsAgentPusher(opsagent.New(s.cfg.OpsAgent.Port, s.cfg.OpsAgent.PushTimeout))
 		logging.G(nodeCtx).Infof("ops-agent push enabled: port=%d", s.cfg.OpsAgent.Port)
 	}
+	if err := nodeSvc.BootstrapClusterPausedRatio(nodeCtx, s.cfg.DefaultPausedReleaseRatio); err != nil {
+		return fmt.Errorf("bootstrap cluster paused release ratio: %w", err)
+	}
+	if err := nodeSvc.BootstrapClusterGlobalEgressPolicy(nodeCtx, s.cfg.GlobalEgress); err != nil {
+		return fmt.Errorf("bootstrap cluster global egress policy: %w", err)
+	}
 	s.nodeSvc = nodeSvc
-
 	engine := s.buildRouter()
 
 	writeTimeout := s.cfg.Warehouse.UploadTimeout
@@ -98,6 +105,23 @@ func (s *Server) Start() error {
 	impCtx, impCancel := context.WithCancel(context.Background())
 	s.cancel = impCancel
 	go s.importer.Run(impCtx)
+	metrics.StartNodeStatusPoller(impCtx, 30*time.Second, func(ctx context.Context) (healthy, isolated, unhealthy int, ok bool) {
+		nodes, err := nodeSvc.ListNodes(ctx)
+		if err != nil {
+			return 0, 0, 0, false
+		}
+		for _, n := range nodes {
+			switch {
+			case !n.Healthy:
+				unhealthy++
+			case n.SchedulingDisabled:
+				isolated++
+			default:
+				healthy++
+			}
+		}
+		return healthy, isolated, unhealthy, true
+	})
 
 	s.httpSrv = &http.Server{
 		Addr:              s.cfg.Bind,
@@ -150,6 +174,7 @@ func (s *Server) buildRouter() *gin.Engine {
 		}
 		c.String(http.StatusOK, "ok")
 	})
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
 	// Wire up service layer + handlers.
 	authSvc := service.NewAuthService(s.store, s.jm)
@@ -165,6 +190,7 @@ func (s *Server) buildRouter() *gin.Engine {
 	internalH := nmhandler.NewInternalHandler(s.nodeSvc)
 	agentH := nmhandler.NewAgentHandler(s.nodeSvc)
 	quotaH := nmhandler.NewQuotaHandler(s.nodeSvc)
+	globalEgressH := nmhandler.NewGlobalEgressHandler(s.nodeSvc)
 	opsAgentH := nmhandler.NewOpsAgentHandler(s.nodeSvc)
 
 	// Public (no auth) routes — login + refresh.
@@ -182,6 +208,7 @@ func (s *Server) buildRouter() *gin.Engine {
 	storeH.Register(authed)
 	agenthubH.Register(authed)
 	quotaH.Register(authed)
+	globalEgressH.Register(authed)
 
 	warehouseH := handler.NewWarehouseHandler(s.store, s.blobs, s.importer, s.nodeSvc, s.cfg.Warehouse.PresignTTL, s.cfg.Warehouse.UploadMaxBytes)
 	if a, ok := s.blobs.(*warehouse.Adapter); ok && a.Signer() != nil {
@@ -191,7 +218,9 @@ func (s *Server) buildRouter() *gin.Engine {
 
 	// Internal routes — no auth. These endpoints must not be exposed through
 	// nginx or a public Bind address. Callers: CubeMaster, cubeopscli.
-	internalH.Register(r.Group("/internal/v1"))
+	internalGroup := r.Group("/internal/v1")
+	internalH.Register(internalGroup)
+	globalEgressH.Register(internalGroup)
 
 	// Internal routes — no auth. These endpoints must not be exposed through
 	// nginx or a public Bind address. Callers: Cubelet (register + heartbeat).
@@ -226,9 +255,9 @@ func requestLogger() gin.HandlerFunc {
 		start := time.Now()
 		requestID := requestIDFromHeader(c)
 		caller := callerFromHeader(c)
-		// Only /health is a routed liveness endpoint; treating the unrouted
-		// /ready as a probe would silently drop its 404 from the logs.
-		isProbe := c.Request.URL.Path == "/health"
+		// /health and /metrics are routed probe/scrape endpoints; treating the
+		// unrouted /ready as a probe would silently drop its 404 from the logs.
+		isProbe := c.Request.URL.Path == "/health" || c.Request.URL.Path == "/metrics"
 		if isProbe {
 			caller = "probe"
 		}

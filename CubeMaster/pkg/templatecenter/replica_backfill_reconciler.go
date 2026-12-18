@@ -46,6 +46,7 @@ type backfillDefinition struct {
 	TemplateID       string `gorm:"column:template_id"`
 	InstanceType     string `gorm:"column:instance_type"`
 	RootfsArtifactID string `gorm:"column:rootfs_artifact_id"`
+	RequestJSON      string `gorm:"column:request_json"`
 }
 
 // Seams so the orchestration is testable without a database or live nodes.
@@ -54,8 +55,8 @@ var (
 		var defs []backfillDefinition
 		err := store.db.WithContext(ctx).
 			Table(constants.TemplateDefinitionTableName).
-			Select("template_id, instance_type, rootfs_artifact_id").
-			Where("status = ?", StatusReady).
+			Select("template_id, instance_type, rootfs_artifact_id, request_json").
+			Where("status = ? AND (origin_sandbox_id = '' OR origin_sandbox_id IS NULL)", StatusReady).
 			Limit(limit).
 			Find(&defs).Error
 		return defs, err
@@ -98,6 +99,12 @@ func reconcileTemplateReplicaBackfill(ctx context.Context) error {
 // backfillTemplateReplicas distributes one template's artifact to the
 // healthy in-scope nodes that do not already hold a READY replica.
 func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error {
+	// Cubestor templates tagged with a shared image volume store the ext4
+	// image inside Cubestor's shared baseline rather than per-node local
+	// ext4 files, so non-builder nodes need no CreateImage backfill.
+	if requestJSONUsesSharedImageVolume(def.RequestJSON) {
+		return nil
+	}
 	job, err := backfillLatestJob(ctx, def.TemplateID)
 	if err != nil {
 		// No create/redo job: the definition predates job bookkeeping or the

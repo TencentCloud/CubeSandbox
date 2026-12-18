@@ -144,6 +144,8 @@ sandbox.kill()
 - **Irreversible**: Even with `on_timeout="pause"`, `kill()` immediately terminates the sandbox and discards its snapshot.
 - **Deleting a `paused` sandbox does not wake the VM**: The control plane removes the snapshot and metadata directly without emitting a `resumed` event or consuming node resume capacity. It returns `204 No Content` synchronously once cleanup finishes, or `503 Service Unavailable` + `Retry-After: 2` if another lifecycle operation holds the lock (the client must retry).
 
+If a previous resume failed and is still cleaning up, retrying Resume returns HTTP 503 with `Retry-After: 2`. `DELETE` waits for cleanup and continues deleting the sandbox if cleanup finishes within the request budget; otherwise, it returns HTTP 503 with `Retry-After: 2`. Cleanup continues in the background. After a 503 response, wait at least `Retry-After` seconds and retry the request.
+
 ### 4. Timeouts, auto-pause, and auto-resume
 
 Ideal for bursty AI Agent workloads ("run code → wait for LLM/user → run code again"): let the platform automatically destroy or pause/wake idle sandboxes to cut compute costs:
@@ -255,18 +257,26 @@ Restart CubeMaster after changing this value. `create_timeout_insec` in the same
 
 ### Paused resource release ratio (`paused_resource_release_ratio`)
 
-Paused sandboxes free physical CPU and memory, but by default node scheduling quotas still reserve 100% of their capacity so resume never fails for lack of resources. To increase packing density, tune `Cubelet/config/config.toml` per node:
+Paused sandboxes free physical CPU and memory, while `paused_resource_release_ratio` controls what fraction of their scheduling quota is released back to the scheduler (range `[0, 1]`):
 
-```toml
-[host.quota]
-paused_resource_release_ratio = 0.5   # range [0, 1], default 0
+- **Fresh installs with shared storage** (Cubestor or JuiceFS enabled in Helm or One-Click): CubeOps automatically bootstraps the cluster default to **`1.0`** at first startup so paused sandboxes do not block scheduling and full nodes trigger cross-node resume naturally.
+- **Local XFS or upgraded existing clusters**: stays at **`0.0`** by default (`helm upgrade` detects the live `cube-ops` Deployment via `lookup`, One-Click pins legacy upgrades to `0`, and CubeOps also guards on existing node registrations or an existing sentinel row). For offline GitOps upgrades (such as ArgoCD, where `lookup` is disabled) of a zero-node legacy cluster, set `cubeOps.defaultPausedReleaseRatio: "0"` explicitly to keep `0.0`.
+
+To tune the ratio live across the cluster (or override a single node) via `cubeopscli`, no restart is required:
+
+```bash
+# Cluster-wide default (fans out to inheriting nodes via ops-agent)
+cubeopscli -a <cubeops-ip> -p 3010 cluster quota-defaults set 0.5 --operator <name>
+
+# Single-node override (or edit host.quota.paused_resource_release_ratio in Cubelet/dynamicconf/conf.yaml when unmanaged)
+cubeopscli -a <cubeops-ip> -p 3010 node quota set <node-id> --paused-ratio 0.5 --operator <name>
 ```
 
 | Value | Behavior | Best for |
 | --- | --- | --- |
-| `0.0` (default) | Retains full quota; resume is always guaranteed | Availability-first workloads |
-| `1.0` | Releases full quota to the scheduler; resume is best-effort | Maximum density where occasional `409` on resume is acceptable |
-| `0 < r < 1` | Releases fraction `r` and reserves `1-r` headroom, naturally deprioritizing pause-heavy nodes | Balancing density and resume reliability |
+| `0.0` | Retains full quota; resume is always guaranteed | Local XFS, single-node, or availability-first workloads |
+| `1.0` | Releases full quota to the scheduler; resume is best-effort (or falls back cross-node on shared storage) | Shared-storage clusters (fresh-install default) and maximum density |
+| `0 < r < 1` | Releases fraction `r` and reserves `1-r` headroom, naturally deprioritizing pause-heavy nodes | Balancing density and same-node resume headroom |
 
 When `ratio > 0` and a node lacks free quota at resume time, resume returns **`HTTP 409`** (retriable, or falls back to another compatible node on shared storage backends). Disk and `MvmNum` quotas are unaffected.
 

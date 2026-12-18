@@ -19,66 +19,66 @@ global:
 images:
   cubeNodeOperator:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-operator
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
   # PVM host workload init: installs/configures the PVM kernel and may reboot the host.
   pvmHostBootstrap:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-pvm-host-bootstrap
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   # Node bootstrap init: validates KVM/XFS, prepares host directories, checks CubeMaster reachability.
   nodeInit:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-init
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   # Big Pod wait-node-prep initContainer + bootstrap write-ready/hold.
   waitNodePrep:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-wait-node-prep
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   # Big Pod per-component runtime images.
   cubelet:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubelet
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   # Node-local ops-agent: applies CubeOps-desired config to dynamicconf.
   opsAgent:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-ops-agent
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   cubeShim:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-shim
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   cubeKernel:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-kernel
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   cubeGuest:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-guest
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   cubeAgent:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-agent
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   master:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-master
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   api:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-api
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   # Standalone template build service. Built from
@@ -86,44 +86,39 @@ images:
   # because it is the process that pulls images and makes the ext4.
   templateCenter:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-templatecenter
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   ops:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-ops
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   cubemastercli:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubemastercli
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   proxy:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   cubeEgress:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   cubeEgressNet:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress-net
-    tag: v0.9.0-rc1
-    pullPolicy: IfNotPresent
-
-  cubeS3lvol:
-    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-s3lvol
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   # Cubestor data-plane daemon (cubestord) and CLI (cubestorcli) image used by
   # the per-node Cubestor StatefulSet.
   cubestord:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   # JuiceFS client image used by the format Job and per-node mount StatefulSet.
@@ -134,7 +129,7 @@ images:
 
   webui:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-webui
-    tag: v0.9.0-rc1
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   # Used by the post-install Job that merges *.cubeProxy.domain into cluster CoreDNS.
@@ -574,6 +569,12 @@ cubeOps:
   bind: "0.0.0.0:3010"
   # Empty uses cubeProxy.domain for CUBE_API_SANDBOX_DOMAIN.
   sandboxDomain: ""
+  # Default paused_resource_release_ratio seeded on fresh cluster install.
+  # Empty (auto) sets "1" when shared storage (cubeCubestor.enabled or
+  # cubeJuiceFS.enabled) is enabled, and "0" otherwise. Set a number in [0, 1]
+  # (e.g. 0 or 0.8) to override. Existing clusters upgraded from older releases
+  # preserve their current setting (0 unless configured via cubeopscli).
+  defaultPausedReleaseRatio: ""
   service:
     type: ClusterIP
     port: 3010
@@ -817,9 +818,6 @@ nodeRollout:
       limits: {cpu: 200m, memory: 256Mi}
 
 cubeNode:
-  # Operator-owned IPv4 CIDRs, all ports. Empty preserves existing policy.
-  # Restart Cubelet after changes; sandbox callers cannot modify this list.
-  operatorAllowOut: []
   enabled: true
   podAnnotations:
     # kubectl exec/logs without -c should enter the node-local Cubelet runtime.
@@ -875,6 +873,16 @@ cubeNode:
     # integer in 1280..65535 to pin it, or 0 to keep the packaged Cubelet
     # config.toml value.
     mtu: "auto"
+    # CubeOps seeds the policy only when the database has no record.
+    # Manage an existing policy with `cubeopscli cluster global-egress set`.
+    globalEgressPolicy:
+      denyEnabled: false
+      # null: 14 built-in special-use IPv4 CIDRs; []: no initial deny rules.
+      # A non-empty list replaces the built-in CIDRs.
+      initialDenyOut: null
+      # Additional grants for ALL sandboxes, merged with platform DNS and
+      # migrated operator CIDRs. Examples: "10.0.0.123:123:udp", "10.0.0.80:443:tcp".
+      initialAllowOut: []
 
   dns:
     clusterDomain: cluster.local
@@ -1111,12 +1119,20 @@ cubeProxy:
   # Empty: generate once and persist in the release Secret. Separate from the
   # proxy wake token. An explicit change on upgrade rolls Master and Proxy.
   adminToken: ""
-  # Prometheus request metrics (opt-in). Serves GET /metrics when enabled.
+  # Prometheus request metrics (enabled by default). Serves GET /metrics.
   metrics:
-    enabled: false
-    # Listener bind address. Default loopback is Pod-local; set a Prometheus-
-    # reachable address (e.g. "0.0.0.0:18082"). Ignored when enabled is false.
-    listen: "127.0.0.1:18082"
+    enabled: true
+    # Listener bind address. Non-loopback default lets component-otelcol scrape
+    # across Pods on the cluster network. Ignored when enabled is false.
+    listen: "0.0.0.0:18082"
+  # Sandbox data-plane tracing via OTLP/HTTP JSON (opt-in).
+  tracing:
+    # Set a plain HTTP OTLP/JSON URL to enable. Leave empty to disable.
+    # Example: http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces.
+    endpoint: ""
+    serviceName: cube-proxy
+    flushIntervalMs: 2000
+    timeoutMs: 2000
   # Redis registry for Master route-cache invalidations.
   registry:
     enabled: true
@@ -1228,74 +1244,6 @@ cubeEgress:
     limits:
       memory: "128Mi"
 
-# DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):
-# cubeS3lvol (backend=s3) is deprecated. For cross-node snapshots and
-# pause/resume, use the JuiceFS backend (cubeJuiceFS.enabled=true, backend=jfs).
-# S3 Volume plugins (volumeS3) and S3-backed template artifacts
-# (controlPlane.artifactStore.s3Backed) are unaffected.
-#
-# Optional CubeS3lvol NVMe/TCP target sidecar (S3-backed cross-node snapshots)
-# in the cube-node Big Pod. Off by default, same as one-click. Enabling it
-# recreates the Big Pod and adds ~2 CPU
-# + 23 GiB RAM plus a ~512 GiB sparse WAL per compute node; x86_64 needs AVX2.
-# The 23 GiB request is 16 GiB tgtMemMB, the default 1 GiB RAM cache, a 4 GiB
-# process-shared write-back ring, and process overhead.
-cubeS3lvol:
-  enabled: false
-  # Optional cluster-wide pin. Empty: the sidecar hashes the full Kubernetes
-  # node name (spec.nodeName) to rcow-<8hex>. Do not set this on a multi-node
-  # cluster — every node would share one S3 prefix.
-  lvsName: ""
-  socketPath: /var/run/s3lvol/s3lvol.sock
-  # Empty: last two CPUs from Cpus_allowed_list (keeps CPU0 free when the
-  # set is 0..N-1). Set a hex mask when the container is pinned to isolated cores.
-  cpuMask: ""
-  tgtMemMB: 16384
-  # Whole-object RAM cache slots per lvstore. With 1 MiB chunks, 1024 is
-  # 1 GiB of resident memory; set 0 to keep only the disk cache.
-  cacheHotBufs: 1024
-  # The write-back ring defaults to 4 GiB per lvstore. The sidecar verifies
-  # that its host-backed /dev/shm mount is tmpfs and has enough free space.
-  journalMB: 1024
-  walMB: 32768
-  cacheMB: 490496
-  listenAddr: "127.0.0.1"
-  listenPort: 4420
-  # rcow_stop needs disconnect + unload; Big Pod default 30s is too short.
-  terminationGracePeriodSeconds: 180
-  s3:
-    # Existing Secret must contain key s3.cfg (s3lvol format, not volume-s3.conf).
-    existingSecret: ""
-    secretName: ""
-    # Explicit override; otherwise chart MinIO or volumeS3 is reused.
-    endpoint: ""
-    accessKeyId: ""
-    secretAccessKey: ""
-    bucket: cube-s3lvol
-    region: ""
-    # Default: true only when filling from chart MinIO; external path-style
-    # endpoints must set pathStyle: true.
-    # pathStyle: true
-  probes:
-    startup:
-      enabled: true
-      # Probe RPC uses --timeout 5; kubelet default timeoutSeconds is 1.
-      timeoutSeconds: 8
-      periodSeconds: 10
-      failureThreshold: 30
-    readiness:
-      enabled: true
-      timeoutSeconds: 8
-      initialDelaySeconds: 5
-      periodSeconds: 10
-      failureThreshold: 12
-  resources:
-    requests:
-      cpu: "2"
-      memory: "23Gi"
-    limits:
-      memory: "24Gi"
-
 # Optional shared JuiceFS CoW backend for cross-node templates, snapshots, and
 # pause/resume. The chart formats the volume idempotently and mounts the same
 # filesystem on every Cube compute node. Off by default.
@@ -1393,7 +1341,7 @@ cubeCubestor:
   cacheDir: ""
   cacheSizeMB: 102400
   # Host runtime dir mounted at /run/cubestor in cubestord, juicefs, and cubelet
-  # (control socket, pidfile, stats, instance locks, NBD bindings). Must not be
+  # (control socket, pidfile, stats, instance locks, device bindings). Must not be
   # /, /run, or /var/run.
   runDir: /run/cubestor
   # Optional host log directory for cubestord.log. Empty (default) logs to stderr
@@ -1416,15 +1364,21 @@ cubeCubestor:
     - --cache-large-write
   frontend:
     # Local block frontend: "nvme" (default, recommended; supports automatic
-    # nvme-tcp reconnect across cubestord restarts) or "nbd".
+    # nvme-tcp reconnect across cubestord restarts), "nbd", or "ublk" (uses
+    # Linux ublk_drv + io_uring with USER_RECOVERY).
     type: nvme
     # Loopback TCP port bound by cubestord on host netns. Empty defaults to
-    # 4420 (nvme) or 10809 (nbd). Override if 4420 collides with cubeS3lvol.
+    # 4420 (nvme), 10809 (nbd), or 10810 (ublk). Override if it collides with
+    # another host service.
     port: ""
-    ioQueues: 4
+    # I/O queues per device for nvme (defaults to 4 when empty) and ublk
+    # (defaults to daemon default 8 when empty); ignored for nbd.
+    ioQueues: ""
     # Kernel module parameters for NBD mode (applied on first modprobe nbd).
     nbdsMax: 1000
     nbdMaxPart: 15
+    # Kernel module parameter for ublk mode (applied on first modprobe ublk_drv).
+    ublksMax: 10240
   daemon:
     threads: 16
     logLevel: info
@@ -1530,7 +1484,7 @@ bootstrap:
     #   canary/batch rollouts.
     upgradePolicy: IfAbsent
     # Basic regular expression matching both the RPM build
-    # (e.g. 6.6.117-45.16.cubesandbox.oc9.x86_64) and the DEB build
+    # (e.g. 6.6.117-45.20.cubesandbox.oc9.x86_64) and the DEB build
     # (e.g. 6.6.117-opencloudos9.cubesandbox.pvm.host-g<sha>).
     desiredKernelPattern: 'cubesandbox\.\(oc9\|pvm\.host\)'
     # KPTI (Kernel Page-Table Isolation) is disabled here because kvm_pvm on the
@@ -1619,7 +1573,7 @@ security:
 hostPaths:
   root: /
   dev: /dev
-  # Host /dev/shm for cubelet. Not /dev/shm/cube-s3lvol.
+  # Host /dev/shm for cubelet.
   devShm: /dev/shm
   sys: /sys
   libModules: /lib/modules
@@ -1719,10 +1673,8 @@ helmTest:
     tag: "1.36"
     pullPolicy: IfNotPresent
 
-# Observability suite (sandbox metrics/logs Collector on compute nodes, optional
-# component-log Collector, and optional in-cluster Prometheus / Loki or Elasticsearch /
-# Grafana backend with pre-provisioned dashboards). Disabled by default; enable via:
-#   --set observability.enabled=true
+# Observability suite (opt-in: disabled by default).
+# Enable via --set observability.enabled=true (metrics on by default; logs opt-in).
 observability:
   enabled: false
   clusterId: "cubesandbox"
@@ -1769,9 +1721,13 @@ observability:
           portName: cubemaster
         - component: templatecenter
           portName: templatecenter
+        - component: api
+          portName: metrics
+        - component: ops
+          portName: http
   logs:
-    # Collect sandbox stdout/stderr logs from /data/cubelet/log/<sandbox-id>/.
-    enabled: true
+    # Opt-in log collection (disabled by default; no Loki/ES deployed when false).
+    enabled: false
     # Optional component logs: CRI logs of the allowlisted CubeSandbox containers
     # plus the Cubelet and CubeProxy log files already on the node
     # (hostPaths.dataLog/Cubelet, cubeProxy.logs.hostPath). Control-plane
@@ -1787,6 +1743,8 @@ observability:
         - cube-templatecenter
         - cubelet
         - cube-proxy
+        - cube-egress
+        - cubestord
     # Supported values: loki (recommended/default) or elasticsearch.
     backend: loki
     # External Elasticsearch endpoint (e.g. http://10.0.0.10:9200).
@@ -1805,6 +1763,26 @@ observability:
       existingSecret: ""
       authorizationKey: logs-authorization
       tenantIdKey: ""
+  alerts:
+    # Load built-in Prometheus alerting rules into the bundled Prometheus server.
+    enabled: true
+    # Optional HTTP(S) webhook URL for the bundled Alertmanager (zero-YAML
+    # notifications out of the box). Ignored when alertmanagerUrl is set.
+    webhookUrl: ""
+    # Optional full alertmanager.yml YAML override for the bundled Alertmanager
+    # (for WeCom/Slack/Email/custom routing). Ignored when alertmanagerUrl is set.
+    alertmanagerConfig: ""
+    # Optional external Alertmanager URL (e.g. http://alertmanager.monitoring:9093)
+    # used by the bundled Prometheus server. When set, bundled Alertmanager is skipped.
+    alertmanagerUrl: ""
+    # Optional Prometheus Operator PrometheusRule CRD (requires
+    # observability.enabled=true; works even when backend.enabled=false).
+    prometheusRule:
+      enabled: false
+      labels: {}
+    # Optional list of additional Prometheus rule groups appended to the bundled
+    # Prometheus config and PrometheusRule CRD.
+    extraRules: []
   backend:
     # Deploy in-cluster Prometheus (:9092) + selected log backend + Grafana (:3001)
     # on control-plane nodes when observability.enabled=true. Set to false when
@@ -1822,6 +1800,14 @@ observability:
         size: 40Gi
         accessModes:
           - ReadWriteOnce
+    alertmanager:
+      # Automatically skipped when observability.alerts.alertmanagerUrl is set.
+      # Uses emptyDir storage (silences are ephemeral across pod restarts); use
+      # alertmanagerUrl for persistent or HA Alertmanager deployments.
+      enabled: true
+      image: "prom/alertmanager:v0.28.1"
+      pullPolicy: IfNotPresent
+      port: 9093
     loki:
       image: "grafana/loki:3.7.9"
       pullPolicy: IfNotPresent
@@ -1868,3 +1854,11 @@ observability:
         size: 5Gi
         accessModes:
           - ReadWriteOnce
+
+migration:
+  # One-way switch for clusters that still carry the removed CubeS3lvol
+  # backend (backend=s3): acknowledges the upgrade gate that looks for
+  # leftover cube-s3lvol sidecars/Secret and lets CubeMaster accept historical
+  # backend='s3' rows at startup. Leave false unless the upgrade message asks
+  # for it.
+  s3lvolRemovalAck: false

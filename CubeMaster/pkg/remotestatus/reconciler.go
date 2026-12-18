@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Package remotestatus writes the terminal remote_status of S3 / jfs rows
+// Package remotestatus writes the terminal remote_status of jfs / cubestor rows
 // that are still uploading (remote_status=inprogress). Watch settles a row
 // as soon as its Cubelet reports the upload done, by holding a
 // Snapshot.Status call open; the reconcile loop polls every row left over,
@@ -13,8 +13,6 @@ package remotestatus
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,7 +24,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
-	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	"gorm.io/gorm"
 )
 
@@ -49,18 +46,6 @@ type workItem struct {
 	nodeID     string
 	hostIP     string
 	backend    string
-	// mode and exportUUIDs are only set for user snapshots; together they
-	// let the reconciler reject a package that cannot be published under its
-	// recorded mode.
-	mode        snapshotmode.Mode
-	exportUUIDs string
-}
-
-// snapshotExportUUIDs mirrors the fields of Cubelet's remote_uuids JSON that
-// this package checks. Only those fields are declared.
-type snapshotExportUUIDs struct {
-	Memory   string `json:"memory"`
-	Metadata string `json:"metadata"`
 }
 
 const (
@@ -98,7 +83,7 @@ func Start(ctx context.Context, db *gorm.DB) {
 	})
 }
 
-// ReconcileOnce lists inprogress S3 rows on both snapshot tables, queries
+// ReconcileOnce lists inprogress shared-backend rows on both snapshot tables, queries
 // Cubelet Status, and writes ready／failed only while the row is still
 // inprogress.
 func ReconcileOnce(ctx context.Context, db *gorm.DB) {
@@ -126,11 +111,10 @@ func WatchPause(ctx context.Context, snapshotID, nodeID, nodeIP, backend string)
 }
 
 // WatchSnapshot is WatchPause for a snapshot CommitSandbox just left
-// inprogress. mode and exportUUIDs feed the remote-package defect gate.
-func WatchSnapshot(ctx context.Context, snapshotID, nodeID, nodeIP, backend, exportUUIDs string, mode snapshotmode.Mode) {
+// inprogress.
+func WatchSnapshot(ctx context.Context, snapshotID, nodeID, nodeIP, backend string) {
 	watch(ctx, workItem{kind: kindSnapshot, table: constants.SnapshotTableName,
-		snapshotID: snapshotID, nodeID: strings.TrimSpace(nodeID), hostIP: nodeIP, backend: backend,
-		mode: mode, exportUUIDs: exportUUIDs})
+		snapshotID: snapshotID, nodeID: strings.TrimSpace(nodeID), hostIP: nodeIP, backend: backend})
 }
 
 func watch(ctx context.Context, item workItem) {
@@ -165,14 +149,12 @@ func listInProgress(ctx context.Context, db *gorm.DB) ([]workItem, error) {
 	}
 	for _, rec := range snaps {
 		items = append(items, workItem{
-			kind:        kindSnapshot,
-			table:       constants.SnapshotTableName,
-			snapshotID:  rec.SnapshotID,
-			nodeID:      rec.OriginNodeID,
-			hostIP:      rec.OriginNodeIP,
-			backend:     rec.Backend,
-			mode:        snapshotmode.Normalize(rec.Mode),
-			exportUUIDs: rec.ExportUUIDs,
+			kind:       kindSnapshot,
+			table:      constants.SnapshotTableName,
+			snapshotID: rec.SnapshotID,
+			nodeID:     rec.OriginNodeID,
+			hostIP:     rec.OriginNodeIP,
+			backend:    rec.Backend,
 		})
 	}
 	var pauses []models.PauseSnapshotRecord
@@ -223,13 +205,6 @@ func settleItem(ctx context.Context, db *gorm.DB, item workItem, wait time.Durat
 	if !ok {
 		return false
 	}
-	if next == constants.RemoteStatusReady {
-		if defect := remotePackageDefect(item); defect != "" {
-			log.G(ctx).Warnf("remote_status %s %s (mode %s): %s",
-				item.kind, snapshotID, item.mode, defect)
-			next = constants.RemoteStatusFailed
-		}
-	}
 	res := db.WithContext(ctx).Table(item.table).
 		Where("snapshot_id = ? AND remote_status = ?", snapshotID, constants.RemoteStatusInProgress).
 		Updates(map[string]any{
@@ -244,38 +219,6 @@ func settleItem(ctx context.Context, db *gorm.DB, item workItem, wait time.Durat
 		log.G(ctx).Infof("remote_status %s %s -> %s", item.kind, snapshotID, next)
 	}
 	return true
-}
-
-// remotePackageDefect reports why an exported package cannot be published under
-// the mode it is recorded with, or "" when it can: a full package must carry
-// guest memory, a filesystem-only package must not, and every package with a
-// recorded export list must carry the metadata that describes its guest runtime.
-// Rows with no recorded export list (pause packages, legacy snapshot rows) are
-// not audited.
-func remotePackageDefect(item workItem) string {
-	if item.kind != kindSnapshot || item.exportUUIDs == "" {
-		return ""
-	}
-	var uuids snapshotExportUUIDs
-	if err := json.Unmarshal([]byte(item.exportUUIDs), &uuids); err != nil {
-		return fmt.Sprintf("exported uuids are unreadable: %v", err)
-	}
-	// A missing metadata export means the exporter found no metadata object to
-	// ship, so the package cannot be restored on any node. It is a property of
-	// this package, not of the Cubelet version that wrote the list.
-	if strings.TrimSpace(uuids.Metadata) == "" {
-		return "package exported no metadata, so it cannot be cold booted"
-	}
-	if item.mode.IsFsOnly() {
-		if strings.TrimSpace(uuids.Memory) != "" {
-			return "filesystem-only package exported guest memory"
-		}
-		return ""
-	}
-	if strings.TrimSpace(uuids.Memory) == "" {
-		return "full package exported no guest memory"
-	}
-	return ""
 }
 
 func terminalRemoteStatus(state string, remoteReady bool) (string, bool) {

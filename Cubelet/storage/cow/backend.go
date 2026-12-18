@@ -21,32 +21,32 @@ import (
 // published asynchronously by cubestord / cubestorcli.
 const (
 	BackendXFS      = "xfs"
-	BackendS3       = "s3"
 	BackendJFS      = "jfs"
 	BackendCubestor = "cubestor"
 )
 
-// NormalizeBackend maps request/config aliases onto BackendXFS, BackendS3,
-// BackendJFS or BackendCubestor. Empty input defaults to BackendXFS for
-// backward compatibility.
+// NormalizeBackend maps request/config aliases onto BackendXFS, BackendJFS or
+// BackendCubestor. Empty input defaults to BackendXFS for backward
+// compatibility. The removed CubeS3lvol backend ("s3") is rejected explicitly.
 func NormalizeBackend(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", BackendXFS, NameXfsCow, "cow", "cubecow", "reflink":
 		return BackendXFS, nil
-	case BackendS3: // same literal as NameS3 ("s3")
-		return BackendS3, nil
+	case "s3":
+		return "", fmt.Errorf(`backend "s3" (CubeS3lvol) was removed in v1.0.0; use %q or %q for cross-node workloads or %q for single-node`,
+			BackendCubestor, BackendJFS, BackendXFS)
 	case BackendJFS, "juicefs":
 		return BackendJFS, nil
 	case BackendCubestor:
 		return BackendCubestor, nil
 	default:
-		return "", fmt.Errorf("unsupported cow backend %q (want %q, %q, %q or %q)",
-			raw, BackendXFS, BackendS3, BackendJFS, BackendCubestor)
+		return "", fmt.Errorf("unsupported cow backend %q (want %q, %q or %q)",
+			raw, BackendXFS, BackendJFS, BackendCubestor)
 	}
 }
 
 // IsReflinkBackend reports whether backend runs on the file-clone Store
-// (xfs or jfs), as opposed to S3 lvols.
+// (xfs or jfs).
 func IsReflinkBackend(backend string) bool {
 	normalized, err := NormalizeBackend(backend)
 	return err == nil && (normalized == BackendXFS || normalized == BackendJFS)

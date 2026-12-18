@@ -29,7 +29,12 @@ func (l *local) RecoverAllCubebox(ctx context.Context, afterRecover func(ctx con
 		log.G(ctx).Debugf("Recover cubebox cost %v", time.Since(start))
 	}()
 
-	all, err := l.db.ReadAll(cubeboxstore.DBBucketSandbox)
+	db, unlock, lockErr := l.lockDB()
+	if lockErr != nil {
+		return lockErr
+	}
+	all, err := db.ReadAll(cubeboxstore.DBBucketSandbox)
+	unlock()
 	if err != nil {
 		return fmt.Errorf("load from cubebox db: %w", err)
 	}
@@ -65,7 +70,12 @@ func (l *local) RecoverAllCubebox(ctx context.Context, afterRecover func(ctx con
 			}
 		}
 
-		l.cubeboxStore.Add(cb)
+		store, unlock, lockErr := l.lockStore()
+		if lockErr != nil {
+			return lockErr
+		}
+		store.Add(cb)
+		unlock()
 		err = afterRecover(podCtx, cb)
 		if err != nil {
 			log.G(podCtx).Errorf("failed to recover pod, skip this pod: %v", err)

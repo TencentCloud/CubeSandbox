@@ -79,3 +79,49 @@ func TestMasterShimBindingCreateFlow(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimeCAAnnotationsOnlyComeFromTrustedTemplate(t *testing.T) {
+	for _, snapshot := range []bool{false, true} {
+		for _, enabled := range []bool{false, true} {
+			trusted := &types.CreateCubeSandboxReq{Annotations: map[string]string{constants.CubeAnnotationComponentEnvdVersion: "0.5.11"}}
+			if enabled {
+				trusted.Annotations[constants.CubeAnnotationRuntimeCAEnv] = `{"SSL_CERT_FILE":"/trusted"}`
+			}
+			req := &types.CreateCubeSandboxReq{Annotations: map[string]string{
+				constants.CubeAnnotationRuntimeCAEnv:      `{"SSL_CERT_FILE":"/forged"}`,
+				constants.CubeAnnotationCreateTimeEnvVars: `{"FORGED":"1"}`,
+			}, CreateTimeEnvVars: map[string]string{"USER_OVERRIDE": "kept"}}
+			if snapshot {
+				applySnapshotTemplateAnnotationsAndLabels(trusted, req)
+			} else {
+				applyTemplateAnnotationsAndLabels(trusted, req)
+			}
+			require.Equal(t, trusted.Annotations[constants.CubeAnnotationRuntimeCAEnv], req.Annotations[constants.CubeAnnotationRuntimeCAEnv])
+			require.NotContains(t, req.Annotations, constants.CubeAnnotationCreateTimeEnvVars)
+			require.Equal(t, "0.5.11", req.Annotations[constants.CubeAnnotationComponentEnvdVersion])
+			require.Equal(t, "kept", req.CreateTimeEnvVars["USER_OVERRIDE"])
+		}
+	}
+	// Legacy/opt-out configurations may carry no annotations at all.
+	req := &types.CreateCubeSandboxReq{Annotations: map[string]string{constants.CubeAnnotationRuntimeCAEnv: "forged"}}
+	applyTemplateAnnotationsAndLabels(&types.CreateCubeSandboxReq{}, req)
+	require.NotContains(t, req.Annotations, constants.CubeAnnotationRuntimeCAEnv)
+}
+
+func TestSnapshotEnvironmentPreservesInheritedOverrides(t *testing.T) {
+	source := &types.CreateCubeSandboxReq{CreateTimeEnvVars: map[string]string{"SSL_CERT_FILE": "/source", "USER": "kept"}}
+	for _, changed := range []bool{false, true} {
+		req := &types.CreateCubeSandboxReq{}
+		if changed {
+			req.CreateTimeEnvVars = map[string]string{"SSL_CERT_FILE": ""}
+		}
+		applySnapshotTemplateAnnotationsAndLabels(source, req)
+		require.Equal(t, "kept", req.CreateTimeEnvVars["USER"])
+		want := "/source"
+		if changed {
+			want = ""
+		}
+		require.Equal(t, want, req.CreateTimeEnvVars["SSL_CERT_FILE"])
+		require.Equal(t, "/source", source.CreateTimeEnvVars["SSL_CERT_FILE"])
+	}
+}

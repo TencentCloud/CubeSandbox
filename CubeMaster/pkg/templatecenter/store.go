@@ -9,13 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
-
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
@@ -128,6 +126,8 @@ var (
 // single source of truth, queried by templateID/snapshotID at restore/cleanup
 // time.
 type ReplicaStatus struct {
+	buildTail *buildTail // transient until the terminal job update
+
 	NodeID            string `json:"node_id"`
 	NodeIP            string `json:"node_ip"`
 	TemplateVariantID string `json:"template_variant_id,omitempty"`
@@ -202,6 +202,7 @@ func templateInfoFromDefinition(def models.TemplateDefinition) TemplateInfo {
 type replicaRunOptions struct {
 	ArtifactID string
 	JobID      string
+	TrackBuild bool // only the active create/redo owner, never background repair
 }
 
 type definitionCreateOptions struct {
@@ -325,7 +326,9 @@ func listTemplatesFromDB(ctx context.Context) ([]TemplateInfo, error) {
 		}
 		imageInfo := extractImageInfoFromRequestJSON(def.RequestJSON)
 		if latestJob := latestJobByTemplateID[def.TemplateID]; latestJob != nil {
-			imageInfo = composeImageInfo(latestJob.SourceImageRef, latestJob.SourceImageDigest)
+			if jobImageInfo := composeImageInfo(latestJob.SourceImageRef, latestJob.SourceImageDigest); jobImageInfo != "" {
+				imageInfo = jobImageInfo
+			}
 		}
 		info := templateInfoFromDefinition(def)
 		info.CreatedAt = formatUTCRFC3339(def.CreatedAt)
@@ -449,6 +452,10 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			pausesnap.Init(store.db)
 		}
 		configureCompatHooks()
+		localcache.OnNodeRemoved = func(nodeID, nodeIP string) {
+			evictSnapshotStorageState(nodeID, nodeIP)
+			InvalidateCachesForDeletedNode(nodeID)
+		}
 		if warmErr := warmReadyTemplateLocality(ctx); warmErr != nil {
 			log.G(ctx).Warnf("warm ready template locality fail:%v", warmErr)
 		}
@@ -717,6 +724,11 @@ func normalizeStoredTemplateRequest(req *sandboxtypes.CreateCubeSandboxReq, enab
 	} else {
 		delete(cloned.Annotations, constants.CubeAnnotationJFSTemplateVariantPolicy)
 	}
+	for _, c := range cloned.Containers {
+		if c != nil && c.Image != nil && c.Image.Annotations != nil {
+			delete(c.Image.Annotations, constants.CubeAnnotationRootfsArtifactDirectURL)
+		}
+	}
 	return cloned, nil
 }
 
@@ -776,6 +788,84 @@ func CreateTemplate(ctx context.Context, req *sandboxtypes.CreateCubeSandboxReq)
 	return info, finalizeErr
 }
 
+func hasSharedImageVolume(req *sandboxtypes.CreateCubeSandboxReq) bool {
+	if req == nil {
+		return false
+	}
+	for _, c := range req.Containers {
+		if c != nil && c.Image != nil && strings.TrimSpace(c.Image.Annotations[constants.CubeAnnotationRootfsImageVolume]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func sharedImageCleanupInfo(requestJSON string) (bool, string) {
+	if strings.TrimSpace(requestJSON) == "" {
+		return false, ""
+	}
+	var stored sandboxtypes.CreateCubeSandboxReq
+	if err := json.Unmarshal([]byte(requestJSON), &stored); err != nil {
+		return false, ""
+	}
+	tagged := hasSharedImageVolume(&stored) ||
+		strings.TrimSpace(stored.Annotations[constants.CubeAnnotationRootfsImageVolume]) != ""
+	return tagged, strings.TrimSpace(stored.InstanceType)
+}
+
+// markArtifactCubestorSharedImage persists the Cubestor shared image marker on
+// a reused artifact's GeneratedRequestJSON and records the cubestor:shared
+// sentinel placement row so TC's backstop never sweeps the artifact before the
+// shared volume is cleaned up or explicitly deferred.
+func markArtifactCubestorSharedImage(ctx context.Context, artifact *models.RootfsArtifact, instanceType string) error {
+	if artifact == nil || store.db == nil {
+		return nil
+	}
+	volName := cubestorSharedImageVolumeName(artifact.ArtifactID)
+	if volName == "" {
+		return nil
+	}
+	tagged, storedInstType := sharedImageCleanupInfo(artifact.GeneratedRequestJSON)
+	instType := strings.TrimSpace(instanceType)
+	if instType == "" {
+		instType = storedInstType
+	}
+	if !tagged {
+		var stored sandboxtypes.CreateCubeSandboxReq
+		if strings.TrimSpace(artifact.GeneratedRequestJSON) != "" {
+			if err := json.Unmarshal([]byte(artifact.GeneratedRequestJSON), &stored); err != nil {
+				return fmt.Errorf("unmarshal generated_request_json for artifact %s: %w", artifact.ArtifactID, err)
+			}
+		}
+		if stored.Annotations == nil {
+			stored.Annotations = map[string]string{}
+		}
+		stored.Annotations[constants.CubeAnnotationRootfsImageVolume] = volName
+		if strings.TrimSpace(stored.InstanceType) == "" && instType != "" {
+			stored.InstanceType = instType
+		}
+		raw, err := json.Marshal(&stored)
+		if err != nil {
+			return fmt.Errorf("marshal generated_request_json for artifact %s: %w", artifact.ArtifactID, err)
+		}
+		if err := updateRootfsArtifact(ctx, artifact.ArtifactID, map[string]any{
+			"generated_request_json": string(raw),
+		}); err != nil {
+			return fmt.Errorf("mark cubestor shared image on artifact %s: %w", artifact.ArtifactID, err)
+		}
+		artifact.GeneratedRequestJSON = string(raw)
+	}
+	if err := upsertCubestorSharedImagePlacement(ctx, artifact.ArtifactID, instType); err != nil {
+		return fmt.Errorf("record cubestor shared placement for artifact %s: %w", artifact.ArtifactID, err)
+	}
+	return nil
+}
+
+func requestJSONUsesSharedImageVolume(requestJSON string) bool {
+	ok, _ := sharedImageCleanupInfo(requestJSON)
+	return ok
+}
+
 func healthyTemplateNodes(instanceType string) []*node.Node {
 	nodes := localcache.GetHealthyNodesByInstanceType(-1, instanceType)
 	out := make([]*node.Node, 0, nodes.Len())
@@ -786,15 +876,16 @@ func healthyTemplateNodes(instanceType string) []*node.Node {
 }
 
 func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *sandboxtypes.CreateCubeSandboxReq, targets []*node.Node, opts replicaRunOptions) ([]ReplicaStatus, error) {
-	ctx, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateReplicate, trace.WithAttributes(
-		attribute.String(telemetry.AttrTemplateID, templateID),
-		attribute.String(telemetry.AttrJobID, opts.JobID),
-		attribute.String(telemetry.AttrArtifactID, opts.ArtifactID),
-	))
+	ctx, endReplicate := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateReplicate,
+		telemetry.Str(telemetry.AttrTemplateID, templateID),
+		telemetry.Str(telemetry.AttrJobID, opts.JobID),
+		telemetry.Str(telemetry.AttrArtifactID, opts.ArtifactID),
+	)
 	variantBuild := strings.EqualFold(
 		strings.TrimSpace(req.Annotations[constants.CubeAnnotationsAppSnapshotCreate]), "true",
 	)
-	targets = templateBuildTargets(storageBackendFromCreate(req), variantBuild, targets)
+	backend := storageBackendFromCreate(req)
+	targets = templateBuildTargets(backend, variantBuild, targets)
 	replicas := make([]ReplicaStatus, 0, len(targets))
 	envdVersions := make([]nodeEnvdVersion, 0, len(targets))
 	var lock sync.Mutex
@@ -803,8 +894,11 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 	var spanErr error
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
-	defer func() { telemetry.End(span, spanErr) }()
+	defer func() { endReplicate(spanErr) }()
 
+	// On multi-variant Cubestor builds, finish the first node so it imports
+	// img-<artifactID> once and remaining variants reuse the shared baseline.
+	serializeFirst := len(targets) > 1 && constants.IsCubestorBackend(backend) && hasSharedImageVolume(req)
 	for _, target := range targets {
 		target := target
 		if target == nil {
@@ -813,14 +907,13 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, slotSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateNodeSlot,
-				trace.WithAttributes(
-					attribute.String(telemetry.AttrNodeID, target.ID()),
-					attribute.String(telemetry.AttrJobID, opts.JobID),
-					attribute.String(telemetry.AttrTemplateID, templateID),
-				))
+			_, endSlot := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateNodeSlot,
+				telemetry.Str(telemetry.AttrNodeID, target.ID()),
+				telemetry.Str(telemetry.AttrJobID, opts.JobID),
+				telemetry.Str(telemetry.AttrTemplateID, templateID),
+			)
 			sem <- struct{}{}
-			telemetry.End(slotSpan, nil)
+			endSlot(nil)
 			defer func() { <-sem }()
 
 			replica, envdVersion := createReplicaOnNode(ctx, target, templateID, req, opts)
@@ -843,7 +936,7 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 							NodeIP:            target.HostIP(),
 							TemplateVariantID: replica.TemplateVariantID,
 						}},
-						storageBackendFromCreate(req),
+						backend,
 					)
 					cancel()
 					if cleanupErr != nil {
@@ -857,6 +950,10 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 				log.G(ctx).Errorf("upsert template replica fail, template=%s node=%s err=%v", templateID, target.ID(), upsertErr)
 			}
 		}()
+		if serializeFirst {
+			wg.Wait()
+			serializeFirst = false
+		}
 	}
 	wg.Wait()
 	spanErr = persistErr
@@ -982,16 +1079,15 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		LastErrorPhase:  ReplicaPhaseSnapshotting,
 		CleanupRequired: true,
 	}
-	rpcCtx, rpcSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateNodeSnapshot,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrNodeID, target.ID()),
-			attribute.String(telemetry.AttrArtifactID, opts.ArtifactID),
-			attribute.String(telemetry.AttrJobID, opts.JobID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
+	rpcCtx, rpcSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateNodeSnapshot,
+		telemetry.Str(telemetry.AttrNodeID, target.ID()),
+		telemetry.Str(telemetry.AttrArtifactID, opts.ArtifactID),
+		telemetry.Str(telemetry.AttrJobID, opts.JobID),
+		telemetry.Str(telemetry.AttrTemplateID, templateID),
+	)
 	nodeReq, err := cloneCreateRequest(req)
 	if err != nil {
-		telemetry.End(rpcSpan, err)
+		rpcSpan.End(err)
 		replica.Phase = ReplicaPhaseFailed
 		replica.ErrorMessage = err.Error()
 		return replica, ""
@@ -1003,7 +1099,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		if target.HostFacts == nil {
 			replica.Phase = ReplicaPhaseFailed
 			replica.ErrorMessage = fmt.Sprintf("%s template variant requires node host facts", backend)
-			telemetry.End(rpcSpan, errors.New(replica.ErrorMessage))
+			rpcSpan.End(errors.New(replica.ErrorMessage))
 			return replica, ""
 		}
 		variantID, _, ok := hostcompat.TemplateVariantID(
@@ -1012,7 +1108,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		if !ok {
 			replica.Phase = ReplicaPhaseFailed
 			replica.ErrorMessage = fmt.Sprintf("%s template variant requires cpuid_hash and host_kernel_release", backend)
-			telemetry.End(rpcSpan, errors.New(replica.ErrorMessage))
+			rpcSpan.End(errors.New(replica.ErrorMessage))
 			return replica, ""
 		}
 		nodeReq.Annotations[constants.CubeAnnotationJFSTemplateVariantID] = variantID
@@ -1022,23 +1118,45 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 	ensureRuntimeTemplateRequest(nodeReq)
 	cubeletReq, err := sandbox.ConstructCubeletReq(rpcCtx, nodeReq)
 	if err != nil {
-		telemetry.End(rpcSpan, err)
+		rpcSpan.End(err)
 		replica.Phase = ReplicaPhaseFailed
 		replica.ErrorMessage = err.Error()
 		return replica, ""
 	}
+	// This is a trusted template definition, not a public create annotation.
+	if raw := nodeReq.Annotations[constants.CubeAnnotationRuntimeCAEnv]; raw != "" {
+		if cubeletReq.Annotations == nil {
+			cubeletReq.Annotations = make(map[string]string)
+		}
+		cubeletReq.Annotations[constants.CubeAnnotationRuntimeCAEnv] = raw
+	}
+	trackBuild := opts.TrackBuild && opts.JobID != ""
+	if trackBuild {
+		// Redo has already cleaned the old snapshot, but local storage can
+		// still have a READY row. Publish the new owner before the RPC.
+		rpcCtx = buildContext(rpcCtx, opts.JobID)
+		if err := UpsertReplica(rpcCtx, templateID, req.InstanceType, replica); err != nil {
+			log.G(ctx).Warnf("cannot publish snapshot progress for job %s: %v", opts.JobID, err)
+		}
+	}
+	rpcCtx = cubelet.WithBuildJobID(rpcCtx, opts.JobID)
 	rsp, err := cubelet.AppSnapshot(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &cubeboxv1.AppSnapshotRequest{
 		CreateRequest: cubeletReq,
 		SnapshotDir:   req.SnapshotDir,
 		Backend:       storageBackendFromCreate(nodeReq),
 	})
+	if trackBuild && (err != nil || rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success)) {
+		// The diagnostic read has its own short budget after a snapshot timeout.
+		tail := readNodeTail(context.WithoutCancel(ctx), opts.JobID, replica.NodeID, replica.NodeIP)
+		replica.buildTail = &tail
+	}
 	if err != nil {
-		telemetry.End(rpcSpan, err)
+		rpcSpan.End(err)
 		replica.Phase = ReplicaPhaseFailed
 		replica.ErrorMessage = err.Error()
 		return replica, ""
 	}
-	telemetry.EndWithCode(rpcSpan, int(rsp.GetRet().GetRetCode()))
+	rpcSpan.EndCode(int(rsp.GetRet().GetRetCode()))
 	if rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
 		replica.Phase = ReplicaPhaseFailed
 		if rsp.GetRet() != nil {
@@ -1267,9 +1385,12 @@ func getTemplateInfoFromDB(ctx context.Context, templateID string) (*TemplateInf
 	out.ImageInfo = extractImageInfoFromRequestJSON(def.RequestJSON)
 	// Display fields come from the latest CREATE/REDO job only: a MIGRATE job
 	// carries no source image ref, and letting it win the attempt_no ordering
-	// would blank image_info right after `tpl merge`.
+	// would blank image_info right after `tpl merge`. Committed-template REDO
+	// jobs also carry no source_image_ref, so only override when non-empty.
 	if latestJob, jobErr := getLatestCreateRedoImageJobByTemplateIDTx(store.db.WithContext(ctx), templateID); jobErr == nil && latestJob != nil {
-		out.ImageInfo = composeImageInfo(latestJob.SourceImageRef, latestJob.SourceImageDigest)
+		if jobImageInfo := composeImageInfo(latestJob.SourceImageRef, latestJob.SourceImageDigest); jobImageInfo != "" {
+			out.ImageInfo = jobImageInfo
+		}
 		out.JobID = latestJobIDFromJob(latestJob)
 	}
 	out.Replicas = make([]ReplicaStatus, 0, len(replicas))
@@ -1517,7 +1638,7 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 	claimWarning = ""
 	var claimErr error
 	run := func() error {
-		return retryOnceOnDeadlock(func() error {
+		return retryTransientLockError(ctx, func() error {
 			alias = ""
 			claimantJobRowID = 0
 			expectedStatus = ""
@@ -1612,7 +1733,7 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 }
 
 func publishTemplateStatusWithoutAlias(ctx context.Context, templateID, expectedStatus, status, lastError string) error {
-	return retryOnceOnDeadlock(func() error {
+	return retryTransientLockError(ctx, func() error {
 		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			target, err := lockTemplateDefinitionTx(tx, templateID)
 			if err != nil {
@@ -1808,11 +1929,10 @@ func isDuplicateAliasError(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
-// isDeadlockError reports transient lock errors worth one retry in the alias
-// release+claim transaction: InnoDB deadlock (1213) / lock-wait-timeout (1205),
-// and the PostgreSQL equivalents 40P01 (deadlock_detected) / 55P03
-// (lock_not_available).
-func isDeadlockError(err error) bool {
+// isTransientLockError reports transient lock errors worth retrying within the
+// budgets below: InnoDB deadlock (1213) / lock-wait-timeout (1205), and the
+// PostgreSQL equivalents 40P01 (deadlock_detected) / 55P03 (lock_not_available).
+func isTransientLockError(err error) bool {
 	var mysqlErr *mysql.MySQLError
 	if errors.As(err, &mysqlErr) && (mysqlErr.Number == 1205 || mysqlErr.Number == 1213) {
 		return true
@@ -1824,14 +1944,52 @@ func isDeadlockError(err error) bool {
 	return pgErr.Code == "40P01" || pgErr.Code == "55P03"
 }
 
-func retryOnceOnDeadlock(run func() error) error {
-	if err := run(); err != nil {
-		if isDeadlockError(err) {
-			return run()
-		}
-		return err
+const (
+	transientLockRetryAttempts   = 6
+	lockWaitTimeoutRetryAttempts = 2
+	transientLockRetryBaseWait   = 5 * time.Millisecond
+)
+
+func transientLockRetryLimit(err error) int {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1205 {
+		// A lock-wait timeout may already have blocked for innodb_lock_wait_timeout
+		// (50 seconds by default), so preserve the former single retry rather than
+		// applying the larger deadlock budget.
+		return lockWaitTimeoutRetryAttempts
 	}
-	return nil
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+		// PostgreSQL lock_not_available can likewise represent an expired
+		// lock_timeout, so keep it within the smaller lock-wait budget.
+		return lockWaitTimeoutRetryAttempts
+	}
+	return transientLockRetryAttempts
+}
+
+func retryTransientLockError(ctx context.Context, run func() error) error {
+	var err error
+	for attempt := 0; attempt < transientLockRetryAttempts; attempt++ {
+		if err = run(); err == nil || !isTransientLockError(err) {
+			return err
+		}
+		if attempt+1 >= transientLockRetryLimit(err) {
+			return err
+		}
+		// A short randomized delay prevents concurrent victims from immediately
+		// rebuilding the same wait-for graph on their next transaction.
+		base := transientLockRetryBaseWait << attempt
+		timer := time.NewTimer(base + time.Duration(rand.Int64N(int64(base)+1)))
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return errors.Join(ctx.Err(), err)
+		case <-timer.C:
+		}
+	}
+	return err
 }
 
 // IsDuplicateAliasError is the exported wrapper around isDuplicateAliasError
@@ -1899,7 +2057,7 @@ func setTemplateAliasLocked(ctx context.Context, templateID, alias string) error
 		return ErrTemplateStoreNotInitialized
 	}
 	oldHolderToInvalidate := ""
-	err := retryOnceOnDeadlock(func() error {
+	err := retryTransientLockError(ctx, func() error {
 		oldHolderToInvalidate = ""
 		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			def, err := lockTemplateDefinitionTx(tx, templateID)
@@ -2025,29 +2183,13 @@ func syncCreateRedoImageJobAliasTx(tx *gorm.DB, templateID, alias string) error 
 	return nil
 }
 
-func dbReadSpan(ctx context.Context, table string) (context.Context, trace.Span) {
-	return telemetry.StartIfTraced(ctx, telemetry.SpanTemplateDB,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrOperation, "select"),
-			attribute.String(telemetry.AttrTable, table),
-		))
-}
-
-// A missing snapshot is the normal fallback to a template definition.
-func endSnapshotReadSpan(span trace.Span, err error) {
-	if errors.Is(err, ErrSnapshotNotFound) {
-		err = nil
-	}
-	telemetry.End(span, err)
-}
-
 func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.CreateCubeSandboxReq, error) {
 	cacheStart := time.Now()
-	_, cacheSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateCache,
-		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+	_, cacheSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateCache,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	cached, cacheHit, cacheErr := getCachedTemplateRequest(templateID)
-	cacheSpan.SetAttributes(attribute.Bool(telemetry.AttrCacheHit, cacheHit))
-	cacheSpan.End()
+	cacheSpan.SetAttrs(telemetry.Bool(telemetry.AttrCacheHit, cacheHit))
+	cacheSpan.End(nil)
 	if cacheErr != nil {
 		return nil, cacheErr
 	}
@@ -2062,9 +2204,9 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 		var req *sandboxtypes.CreateCubeSandboxReq
 		err := withTemplateReadLock(templateID, func() error {
 			dbStart := time.Now()
-			snapCtx, snapSpan := dbReadSpan(ctx, constants.SnapshotTableName)
+			snapCtx, endSnapRead := traceSnapshotDBRead(ctx, constants.SnapshotTableName)
 			rec, snapErr := getSnapshotRecord(snapCtx, templateID)
-			endSnapshotReadSpan(snapSpan, snapErr)
+			endSnapRead(snapErr)
 			if snapErr == nil && rec != nil {
 				if snapshotRejectsNewUse(rec.Status) {
 					return ErrTemplateNotFound
@@ -2093,9 +2235,12 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 			} else if snapErr != nil && !errors.Is(snapErr, ErrSnapshotNotFound) {
 				return snapErr
 			}
-			defCtx, defSpan := dbReadSpan(ctx, constants.TemplateDefinitionTableName)
+			defCtx, endDefRead := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateDB,
+				telemetry.Str(telemetry.AttrOperation, "select"),
+				telemetry.Str(telemetry.AttrTable, constants.TemplateDefinitionTableName),
+			)
 			def, err := GetDefinition(defCtx, templateID)
-			telemetry.End(defSpan, err)
+			endDefRead(err)
 			reportTemplateMetric(ctx, constants.MySQL, store.dbAddr, constants.ActionTemplateGetDefinition, time.Since(dbStart), 0)
 			if err != nil {
 				return err
@@ -2574,6 +2719,9 @@ func warmReadyTemplateLocality(ctx context.Context) error {
 	}
 	replicasByTemplate := make(map[string][]ReplicaStatus)
 	for _, replica := range replicas {
+		if !nodeInClusterView(replica.NodeID, replica.NodeIP) {
+			continue
+		}
 		replicasByTemplate[replica.TemplateID] = append(replicasByTemplate[replica.TemplateID], replicaModelToStatus(replica))
 	}
 	for templateID, readyReplicas := range replicasByTemplate {

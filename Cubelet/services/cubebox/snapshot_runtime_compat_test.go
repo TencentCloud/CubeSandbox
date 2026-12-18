@@ -4,7 +4,6 @@
 package cubebox
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 )
 
 func TestRunSnapshotWithRootfs(t *testing.T) {
@@ -203,40 +201,4 @@ func TestCorrectLegacySnapshotMetadataVersionsRejectsNullMetadata(t *testing.T) 
 
 	err := correctLegacySnapshotMetadataVersions(cb, snapshotPath)
 	require.ErrorContains(t, err, "expected JSON object")
-}
-
-func TestCommitSnapshotDestinationRejectsExistingPackage(t *testing.T) {
-	for _, name := range []string{"tpl-T-rootfs", "tpl-T-memory", "tpl-T-memory-snap", storage.S3MetadataSnapshotName("T")} {
-		t.Run(name, func(t *testing.T) {
-			err := checkCommitSnapshotDestination(context.Background(), "s3", "T",
-				func(_ context.Context, backend string, refs []storage.CowObjectRef) ([]storage.CowObjectStatus, error) {
-					require.Equal(t, "s3", backend)
-					for _, ref := range refs {
-						if ref.Name == name {
-							return []storage.CowObjectStatus{{Name: name, Kind: ref.Kind, Exists: true}}, nil
-						}
-					}
-					t.Fatalf("existing object %s was not checked", name)
-					return nil, nil
-				})
-			require.ErrorIs(t, err, storage.ErrCowObjectAlreadyExists)
-		})
-	}
-	dbErr := errors.New("inspect unavailable")
-	err := checkCommitSnapshotDestination(context.Background(), "s3", "T",
-		func(context.Context, string, []storage.CowObjectRef) ([]storage.CowObjectStatus, error) {
-			return nil, dbErr
-		})
-	require.ErrorIs(t, err, dbErr)
-	for _, backend := range []string{"", "xfs", "jfs", "juicefs", "cubestor"} {
-		t.Run("skip_"+backend, func(t *testing.T) {
-			inspected := false
-			require.NoError(t, checkCommitSnapshotDestination(context.Background(), backend, "new",
-				func(context.Context, string, []storage.CowObjectRef) ([]storage.CowObjectStatus, error) {
-					inspected = true
-					return nil, nil
-				}))
-			require.False(t, inspected)
-		})
-	}
 }

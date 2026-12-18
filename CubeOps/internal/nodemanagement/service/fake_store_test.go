@@ -33,12 +33,18 @@ type fakeNodeStore struct {
 	// listRegistrationsOverride replays a stale membership scan, so a test can
 	// model a node that moved between the scan and the locked write.
 	listRegistrationsOverride []store.NodeRegistration
+	// deleteRegistrationOnWriteVersions simulates DeleteNode committing right
+	// after a heartbeat's status upsert: the version write itself succeeds but
+	// the registration disappears before the heartbeat writes Redis.
+	deleteRegistrationOnWriteVersions bool
 
 	updateQuotaCalls     int
 	updateHostFactsCalls int
+	getRegistrationCalls int
 	lastQuota            model.QuotaReport
 
 	specs                 map[string]*store.NodeQuotaSpec
+	globalEgressPolicy    *store.ClusterGlobalEgressPolicy
 	failOnGetQuotaSpec    error
 	failOnUpsertQuotaSpec error
 
@@ -84,6 +90,7 @@ func (f *fakeNodeStore) UpsertRegistration(_ context.Context, reg *store.NodeReg
 func (f *fakeNodeStore) GetRegistration(ctx context.Context, nodeID string) (*store.NodeRegistration, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.getRegistrationCalls++
 	if f.failOnGetRegistration != nil {
 		return nil, f.failOnGetRegistration
 	}
@@ -208,6 +215,41 @@ func (f *fakeNodeStore) UpdateQuota(_ context.Context, nodeID string, q model.Qu
 	return nil
 }
 
+func (f *fakeNodeStore) GetClusterGlobalEgressPolicy(_ context.Context) (*store.ClusterGlobalEgressPolicy, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.globalEgressPolicy == nil {
+		return nil, store.ErrNotFound
+	}
+	cp := *f.globalEgressPolicy
+	return &cp, nil
+}
+
+func (f *fakeNodeStore) CreateClusterGlobalEgressPolicyIfAbsent(_ context.Context, policy *store.ClusterGlobalEgressPolicy) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.globalEgressPolicy != nil {
+		return nil
+	}
+	cp := *policy
+	cp.Scope = store.ClusterGlobalEgressPolicyScope
+	f.globalEgressPolicy = &cp
+	return nil
+}
+
+func (f *fakeNodeStore) UpdateClusterGlobalEgressPolicyIfRevision(_ context.Context, policy *store.ClusterGlobalEgressPolicy, expectedRevision int64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.globalEgressPolicy == nil || f.globalEgressPolicy.Revision != expectedRevision {
+		return false, nil
+	}
+	cp := *policy
+	cp.Scope = store.ClusterGlobalEgressPolicyScope
+	cp.Revision = expectedRevision + 1
+	f.globalEgressPolicy = &cp
+	return true, nil
+}
+
 func (f *fakeNodeStore) GetQuotaSpec(_ context.Context, nodeID string) (*store.NodeQuotaSpec, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -306,6 +348,9 @@ func (f *fakeNodeStore) BumpClusterQuotaFollowers(_ context.Context) (int64, err
 func (f *fakeNodeStore) UpsertStatus(_ context.Context, st *store.NodeStatus) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, ok := f.regs[st.NodeID]; !ok {
+		return store.ErrNotFound
+	}
 	f.statuses[st.NodeID] = st
 	return nil
 }
@@ -333,6 +378,13 @@ func (f *fakeNodeStore) ListStatuses(_ context.Context) ([]store.NodeStatus, err
 func (f *fakeNodeStore) WriteComponentVersions(_ context.Context, nodeID string, versions []model.ComponentVersion, inventoryIncomplete bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, ok := f.regs[nodeID]; !ok {
+		return store.ErrNotFound
+	}
+	if f.deleteRegistrationOnWriteVersions {
+		delete(f.regs, nodeID)
+		delete(f.statuses, nodeID)
+	}
 	rows := make([]store.NodeComponentVersion, 0, len(versions))
 	for _, v := range versions {
 		rows = append(rows, store.NodeComponentVersion{

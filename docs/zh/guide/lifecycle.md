@@ -146,6 +146,8 @@ sandbox.kill()
 - **不可逆**：即使配置了 `on_timeout="pause"`，调用 `kill()` 也会立即终止沙箱并删除快照。
 - **删除 `paused` 沙箱不唤醒 VM**：控制面直接清理快照和元数据，不触发 `resumed` 事件，也不占用节点恢复配额。清理完成后同步返回 `204 No Content`；若沙箱正处于 `pausing` 或被其他生命周期操作加锁，返回 `503 Service Unavailable` + `Retry-After: 2`（需客户端自行等待后重试）。
 
+如果上一次恢复失败且仍在清理残留资源，重试恢复会返回 HTTP 503 和 `Retry-After: 2`。`DELETE` 会等待清理；如果清理在请求时限内完成，则继续删除沙箱，否则返回 HTTP 503 和 `Retry-After: 2`。清理会在后台自动继续。收到 503 后，请至少等待 `Retry-After` 指定的秒数再重试原请求。
+
 ### 4. 超时管理、自动暂停与自动恢复
 
 适合“交互一下 → 空闲等待 → 再次交互”的 AI Agent 场景，由平台根据空闲时间自动销毁或自动暂停/唤醒，显著降低算力成本：
@@ -257,18 +259,26 @@ sandbox = Sandbox.create(
 
 ### 暂停资源释放比例（`paused_resource_release_ratio`）
 
-沙箱暂停后物理 CPU/内存已释放，但默认情况下节点调度配额仍为暂停沙箱保留 100% 额度，以保证恢复时不会缺资源。如需提升单机部署密度，可在节点配置 `Cubelet/config/config.toml` 中调整：
+沙箱暂停后物理 CPU/内存已释放，`paused_resource_release_ratio` 控制将多大比例的调度配额释放回调度器（值域 `[0, 1]`）：
 
-```toml
-[host.quota]
-paused_resource_release_ratio = 0.5   # 值域 [0, 1]，默认 0
+- **启用共享存储的全新部署**（Helm 或 One-Click 启用 Cubestor / JuiceFS）：CubeOps 首次启动会自动将集群默认比例初始化为 **`1.0`**，释放暂停沙箱配额并在原节点满载时自然触发跨机恢复。
+- **纯本地 XFS 或存量老集群升级**：默认保持 **`0.0`**（`helm upgrade` 通过 `lookup` 识别存量 `cube-ops` Deployment，One-Click 升级默认钉死为 `0`，CubeOps 同时以数据库已有注册节点或哨兵行兜底）。若在禁用 `lookup` 的离线 GitOps（如 ArgoCD）下升级零节点老集群，可显式设置 `cubeOps.defaultPausedReleaseRatio: "0"` 锁定。
+
+可通过 `cubeopscli` 在集群级或单节点级在线热更新（无需重启）：
+
+```bash
+# 设置集群默认（通过 ops-agent 自动下发到继承节点）
+cubeopscli -a <cubeops-ip> -p 3010 cluster quota-defaults set 0.5 --operator <名字>
+
+# 单节点覆盖（未纳管节点也可直接修改 Cubelet/dynamicconf/conf.yaml 的 host.quota.paused_resource_release_ratio）
+cubeopscli -a <cubeops-ip> -p 3010 node quota set <node-id> --paused-ratio 0.5 --operator <名字>
 ```
 
 | 取值 | 行为 | 适用场景 |
 | --- | --- | --- |
-| `0.0`（默认） | 保留全部配额，恢复有保障 | 可用性优先，不允许恢复因容量被拒 |
-| `1.0` | 全部释放给调度器，恢复时按节点余量尽力而为 | 追求最高密度，可接受高峰期恢复返回 `409` |
-| `0 < r < 1` | 释放 `r` 比例并保留 `1-r` 余量，暂停多的节点会被自然降权 | 平衡密度与恢复成功率 |
+| `0.0` | 保留全部配额，恢复有保障 | 纯本地 XFS、单机部署或可用性优先、不允许恢复被拒的场景 |
+| `1.0` | 全部释放给调度器，恢复按余量尽力而为（共享存储下自动跨机回退） | 共享存储集群（全新安装默认）与追求最高密度的场景 |
+| `0 < r < 1` | 释放 `r` 比例并保留 `1-r` 余量，暂停多的节点会被自然降权 | 平衡密度与原节点恢复成功率 |
 
 当 `ratio > 0` 且节点剩余容量不足以容纳恢复沙箱时，恢复会返回 **`HTTP 409`**（可重试，或在使用共享存储后端时由调度器回退到其他兼容节点）。磁盘配额与 `MvmNum` 不受此参数影响。
 

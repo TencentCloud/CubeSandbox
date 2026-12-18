@@ -75,7 +75,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -94,7 +94,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -110,7 +110,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -131,7 +131,7 @@ impl CubeMasterClient {
             .query(&[("sandbox_id", sandbox_id), ("instance_type", instance_type)])
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -156,7 +156,7 @@ impl CubeMasterClient {
             .header("X-Cube-Caller-Host-IP", "0.0.0.0")
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -175,7 +175,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -194,7 +194,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -210,7 +210,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -226,7 +226,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -242,7 +242,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -259,7 +259,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -280,7 +280,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -319,7 +319,7 @@ impl CubeMasterClient {
         {
             builder = builder.query(&[("next_token", token)]);
         }
-        let resp = builder.send().await.map_err(CubeMasterError::Http)?;
+        let resp = builder.send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -337,7 +337,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -358,7 +358,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -379,7 +379,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -414,7 +414,7 @@ impl CubeMasterClient {
         if include_request {
             req = req.query(&[("include_request", "true")]);
         }
-        let resp = req.send().await.map_err(CubeMasterError::Http)?;
+        let resp = req.send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -430,7 +430,7 @@ impl CubeMasterClient {
             .query(&[("template_id", template_id), ("include_request", "true")])
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -446,7 +446,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -465,7 +465,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -481,7 +481,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -502,7 +502,7 @@ impl CubeMasterClient {
             .json(&body)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -513,9 +513,24 @@ impl CubeMasterClient {
     ) -> Result<TemplateBuildStatusResponse, CubeMasterError> {
         validate_path_segment("build_id", build_id)?;
         let url = format!("{}/cube/template/build/{}/status", self.base_url, build_id);
+        let resp = self.inner.get(&url).send().await.map_err(http_err)?;
+        parse_response(resp).await
+    }
+
+    pub async fn get_template_build_logs(
+        &self,
+        template_id: &str,
+        build_id: &str,
+        params: &[(&str, String)],
+    ) -> Result<serde_json::Value, CubeMasterError> {
+        validate_path_segment("template_id", template_id)?;
+        validate_path_segment("build_id", build_id)?;
+        let url = format!("{}/cube/template/build/{}/logs", self.base_url, build_id);
         let resp = self
             .inner
-            .get(&url)
+            .get(url)
+            .query(&[("template_id", template_id)])
+            .query(params)
             .send()
             .await
             .map_err(CubeMasterError::Http)?;
@@ -525,12 +540,7 @@ impl CubeMasterClient {
     /// GET /cube/template/compat — template compatibility matrix.
     pub async fn get_template_compat(&self) -> Result<TemplateCompatResponse, CubeMasterError> {
         let url = format!("{}/cube/template/compat", self.base_url);
-        let resp = self
-            .inner
-            .get(&url)
-            .send()
-            .await
-            .map_err(CubeMasterError::Http)?;
+        let resp = self.inner.get(&url).send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -546,7 +556,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -564,7 +574,7 @@ impl CubeMasterClient {
             .query(&[("request_id", &req.request_id)])
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -580,7 +590,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -588,12 +598,7 @@ impl CubeMasterClient {
     pub async fn get_volume(&self, volume_id: &str) -> Result<GetVolumeResponse, CubeMasterError> {
         validate_volume_id(volume_id)?;
         let url = format!("{}/cube/volume/{}", self.base_url, volume_id);
-        let resp = self
-            .inner
-            .get(&url)
-            .send()
-            .await
-            .map_err(CubeMasterError::Http)?;
+        let resp = self.inner.get(&url).send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -611,7 +616,7 @@ impl CubeMasterClient {
             .json(body)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -619,12 +624,7 @@ impl CubeMasterClient {
     /// empty means filesystem-only is unsupported.
     pub async fn get_capabilities(&self) -> Result<CapabilitiesResponse, CubeMasterError> {
         let url = format!("{}/cube/capabilities", self.base_url);
-        let resp = self
-            .inner
-            .get(&url)
-            .send()
-            .await
-            .map_err(CubeMasterError::Http)?;
+        let resp = self.inner.get(&url).send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -635,12 +635,7 @@ impl CubeMasterClient {
     ) -> Result<DeleteVolumeResponse, CubeMasterError> {
         validate_volume_id(volume_id)?;
         let url = format!("{}/cube/volume/{}", self.base_url, volume_id);
-        let resp = self
-            .inner
-            .delete(&url)
-            .send()
-            .await
-            .map_err(CubeMasterError::Http)?;
+        let resp = self.inner.delete(&url).send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 }
@@ -866,7 +861,7 @@ pub struct CreateSandboxRequest {
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub auto_resume: bool,
 
-    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted keeps the historical Cubelet default.
+    /// CoW backend (xfs | jfs | cubestor). Omitted keeps the historical Cubelet default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
@@ -1115,6 +1110,13 @@ pub struct EmptyDir {
     pub medium: Option<i32>,
 }
 
+/// One /etc/hosts line: an address and the names that resolve to it.
+#[derive(Debug, Serialize, Clone)]
+pub struct HostAlias {
+    pub ip: String,
+    pub hostnames: Vec<String>,
+}
+
 /// DNS configuration injected into the container's resolv.conf.
 #[derive(Debug, Serialize, Clone)]
 pub struct DnsConfig {
@@ -1349,6 +1351,12 @@ pub struct SandboxInfo {
     #[serde(default)]
     pub template_id: String,
     #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub pause_snapshot_id: String,
+    #[serde(default)]
+    pub remote_status: String,
+    #[serde(default)]
     pub annotations: HashMap<String, String>,
     #[serde(default)]
     pub labels: HashMap<String, String>,
@@ -1392,6 +1400,12 @@ pub struct GetSandboxDataItem {
     pub error_reason: Option<String>,
     #[serde(default)]
     pub template_id: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub pause_snapshot_id: String,
+    #[serde(default)]
+    pub remote_status: String,
     #[serde(default)]
     pub disk_size_mb: i32,
     #[serde(default)]
@@ -1471,6 +1485,9 @@ pub struct SandboxDetail {
     pub instance_type: String,
     pub status: SandboxStatus,
     pub template_id: String,
+    pub backend: Option<String>,
+    pub pause_snapshot_id: Option<String>,
+    pub pause_remote_status: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
     pub end_at: Option<DateTime<Utc>>,
     pub cpu_count: i32,
@@ -1728,6 +1745,14 @@ impl GetSandboxResponse {
         } else {
             disk_size_mb_from_annotations(&item.annotations)
         };
+        let non_empty = |v: String| {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
         Some(SandboxDetail {
             sandbox_id: sid.clone(),
             host_id: item.host_id,
@@ -1735,6 +1760,9 @@ impl GetSandboxResponse {
             instance_type: instance_type.to_string(),
             status,
             template_id,
+            backend: non_empty(item.backend),
+            pause_snapshot_id: non_empty(item.pause_snapshot_id),
+            pause_remote_status: non_empty(item.remote_status),
             started_at: datetime_from_unix_nanos(item.create_at)
                 .or_else(|| primary_container.and_then(|c| datetime_from_unix_nanos(c.create_at))),
             end_at: item.end_at,
@@ -1782,6 +1810,9 @@ pub struct SandboxUpdateRequest {
     /// Connect requests a minimum window; a direct resume may shorten it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub minimum_remaining: bool,
+    /// Optional compute node IDs or host IPs eligible to host the sandbox when resuming.
+    #[serde(rename = "distribution_scope", skip_serializing_if = "Option::is_none")]
+    pub distribution_scope: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2273,11 +2304,16 @@ fn non_empty_str(value: &str) -> Option<&str> {
 
 // ─── Helper: parse HTTP response ───────────────────────────────────────────
 
+fn http_err(err: reqwest::Error) -> CubeMasterError {
+    crate::metrics::inc_upstream_error("http");
+    CubeMasterError::Http(err)
+}
+
 async fn parse_response<T: for<'de> Deserialize<'de>>(
     resp: reqwest::Response,
 ) -> Result<T, CubeMasterError> {
     let status = resp.status();
-    let body = resp.text().await.map_err(CubeMasterError::Http)?;
+    let body = resp.text().await.map_err(http_err)?;
 
     // Try to parse the envelope first — CubeMaster may return HTTP 200 even on
     // logical failures, with ret.ret_code != 0.
@@ -2290,6 +2326,12 @@ async fn parse_response<T: for<'de> Deserialize<'de>>(
 
         if let Some(code) = ret_code {
             if code != 0 && code != 200 {
+                if status.is_server_error()
+                    || (500..600).contains(&code)
+                    || (130500..130600).contains(&code)
+                {
+                    crate::metrics::inc_upstream_error("api");
+                }
                 let msg = parsed
                     .get("ret")
                     .and_then(|r| r.get("ret_msg"))
@@ -2303,6 +2345,9 @@ async fn parse_response<T: for<'de> Deserialize<'de>>(
             }
         } else if !status.is_success() {
             // No ret envelope, but HTTP error
+            if status.is_server_error() {
+                crate::metrics::inc_upstream_error("api");
+            }
             let code = status.as_u16() as i32;
             return Err(CubeMasterError::Api {
                 ret_code: code,
@@ -2310,14 +2355,19 @@ async fn parse_response<T: for<'de> Deserialize<'de>>(
             });
         }
     } else if !status.is_success() {
+        if status.is_server_error() {
+            crate::metrics::inc_upstream_error("api");
+        }
         return Err(CubeMasterError::Api {
             ret_code: status.as_u16() as i32,
             ret_msg: body,
         });
     }
 
-    serde_json::from_str::<T>(&body)
-        .map_err(|e| CubeMasterError::Deserialize(format!("{e}: body={body}")))
+    serde_json::from_str::<T>(&body).map_err(|e| {
+        crate::metrics::inc_upstream_error("deserialize");
+        CubeMasterError::Deserialize(format!("{e}: body={body}"))
+    })
 }
 
 // ─── Templates ─────────────────────────────────────────────────────────────
@@ -2540,7 +2590,7 @@ pub struct CreateTemplateFromImageReq {
     /// Configure application CA environment defaults (server default: true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_cube_ca_env: Option<bool>,
-    /// CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs"); empty means historical xfs path.
+    /// CoW backend ("xfs" | "jfs" | "cubestor"); empty means historical xfs path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2607,6 +2657,8 @@ pub struct CreateTemplateContainerOverrides {
     pub envs: Option<Vec<CreateTemplateEnv>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_config: Option<DnsConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_aliases: Option<Vec<HostAlias>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security_context: Option<TemplateSecurityContext>,
 }
@@ -2732,6 +2784,8 @@ pub struct TemplateBuildStatusResponse {
     pub progress: i32,
     #[serde(default)]
     pub message: String,
+    #[serde(default)]
+    pub diagnostics: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -3304,6 +3358,7 @@ mod tests {
             action: "pause".to_string(),
             timeout: None,
             minimum_remaining: false,
+            distribution_scope: None,
         };
         let call = client.update_sandbox(&update_request);
         let _ = tokio::time::timeout(
@@ -3360,6 +3415,7 @@ mod tests {
             action: "resume".to_string(),
             timeout: None,
             minimum_remaining: false,
+            distribution_scope: None,
         };
         let _ = tokio::time::timeout(
             Duration::from_secs(5),

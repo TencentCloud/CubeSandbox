@@ -11,6 +11,17 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 )
 
+// StripUntrustedRuntimeCAAnnotations must run before merging trusted template
+// annotations. Filtering only the Cubelet output is too late: envdInitEnvVars
+// consumes these fields while constructing that output.
+func StripUntrustedRuntimeCAAnnotations(req *types.CreateCubeSandboxReq) {
+	if req == nil {
+		return
+	}
+	delete(req.Annotations, constants.CubeAnnotationRuntimeCAEnv)
+	delete(req.Annotations, constants.CubeAnnotationCreateTimeEnvVars)
+}
+
 func envdInitEnvVars(req *types.CreateCubeSandboxReq) (map[string]string, error) {
 	if req == nil {
 		return nil, nil
@@ -24,9 +35,9 @@ func envdInitEnvVars(req *types.CreateCubeSandboxReq) (map[string]string, error)
 	if !hasEnvd {
 		return req.CreateTimeEnvVars, nil
 	}
-	// /init runs only after envd is detected, and not while capturing the template.
-	if annotations[constants.CubeAnnotationsAppSnapshotCreate] == "true" ||
-		annotations[constants.CubeAnnotationComponentEnvdVersion] == "" {
+	// /init requires detected or explicitly injected envd. Template capture
+	// initializes defaults on Cubelet immediately before freezing memory.
+	if annotations[constants.CubeAnnotationsAppSnapshotCreate] == "true" {
 		return req.CreateTimeEnvVars, nil
 	}
 	raw := annotations[constants.CubeAnnotationRuntimeCAEnv]

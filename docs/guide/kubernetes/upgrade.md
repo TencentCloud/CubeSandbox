@@ -73,12 +73,12 @@ Update the target image `tag` values in your local `runtime-values.yaml` (the sa
 ```yaml
 images:
   cubelet:
-    tag: v0.9.0-rc1
+    tag: v0.9.0
   # Add control-plane or toolchain tags only if upgrading them together, e.g.:
   # master:
-  #   tag: v0.9.0-rc1
+  #   tag: v0.9.0
   # cubeShim:
-  #   tag: v0.9.0-rc1
+  #   tag: v0.9.0
 ```
 
 Keep batch filters out of `runtime-values.yaml`. Put this release's scope in a separate file, for example `rollout-green.yaml`:
@@ -278,10 +278,12 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yam
 
 ### Retiring a compute node
 
-1. Isolate the node and stop new sandbox placement: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`.
-2. Drain existing sandboxes on the node. If JuiceFS or Cubestor is enabled, confirm there are no pending uploads in the node's local cache.
+1. Isolate the node and stop scheduling: `cubeopscli node isolate <node>` and `kubectl cordon <node>`.
+2. Drain existing sandboxes; run `cubeopscli node rm --dry-run <node>` to confirm no sandboxes or pending uploads remain.
 3. Remove the compute label: `kubectl label nodes <node> cube.tencent.com/cube-node-`.
-4. Confirm the Big Pod disappears (and on TKE, that its `VpcIPClaim` is removed), then run `cubeopscli node rm <node>`.
+4. Wait for the Big Pod to disappear and the node to be removed from `cubeopscli node list` (the Operator handles isolation verification, upload waiting, Pod scale-down, TKE `VpcIPClaim` cleanup, and `node rm` automatically).
+
+> In an emergency, annotate the Kubernetes Node with `cube.tencent.com/force-retire=true` to bypass the healthy-node drain gate.
 
 ::: tip Switching a non-PVM compute node to PVM
 In-place conversion of a running non-PVM compute node is not supported because sandbox templates use different guest kernels. Migrate sandboxes off the node and follow the retirement steps above, reinstall the OS, and rejoin the cluster with both `cube.tencent.com/cube-node=true` and `cube.tencent.com/allow-pvm-bootstrap=true` to run PVM bootstrap.

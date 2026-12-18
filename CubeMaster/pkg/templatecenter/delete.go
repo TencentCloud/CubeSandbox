@@ -747,8 +747,10 @@ func isTemplateInUseClusterWide(ctx context.Context, listFn sandboxListFunc, tem
 		return false, nil
 	}
 	// ListSandbox rejects Size <= 0; redo submission fails earlier with
-	// ErrNoTemplateNodes when zero healthy nodes exist.
-	nodeCount := localcache.GetHealthyNodesByInstanceType(-1, instanceType).Len()
+	// ErrNoTemplateNodes when zero healthy nodes exist. Count through
+	// healthyTemplateNodes so tests can stub one function: GetHealthyNodesByInstanceType
+	// is inlined into this package and a gomonkey patch on it does not run.
+	nodeCount := len(healthyTemplateNodes(instanceType))
 	if nodeCount == 0 {
 		return false, nil
 	}

@@ -15,9 +15,11 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -131,18 +133,9 @@ func pauseSpecDir(entry *storage.SnapshotCatalogEntry) string {
 	return strings.TrimSpace(entry.SnapshotPath)
 }
 
-// pauseSpecDirFor is where this Resume reads sandbox_spec.json from, with the
-// disk holding it mounted.
-//
-// Same-node that is the pause package, found through the catalog and mounted
-// on demand because Finalize seals and unmounts it after Pause. Cross-node
-// there is no package to look up: the Create entry already imported a copy of
-// the very same disk under the sandbox's own name, so the spec is read from
-// there and the catalog is never consulted.
+// pauseSpecDirFor is where this Resume reads sandbox_spec.json from: the pause
+// package, found through the catalog.
 func pauseSpecDirFor(ctx context.Context, req *cubebox.RunCubeSandboxRequest, backend, snapID string) (string, error) {
-	if imp := storage.CrossNodeSandboxImport(req.GetAnnotations()); imp != nil {
-		return imp.EnsureMetadata(ctx)
-	}
 	entry, err := storage.GetLocalSnapshotFor(ctx, backend, snapID)
 	if err != nil {
 		return "", fmt.Errorf("load pause snapshot catalog %s: %w", snapID, err)
@@ -150,11 +143,7 @@ func pauseSpecDirFor(ctx context.Context, req *cubebox.RunCubeSandboxRequest, ba
 	if !strings.EqualFold(strings.TrimSpace(entry.Kind), storage.CatalogKindPauseSnapshot) {
 		return "", fmt.Errorf("snapshot %s kind=%q is not pause_snapshot", snapID, entry.Kind)
 	}
-	specDir := pauseSpecDir(entry)
-	if err := storage.MountS3MetadataAt(ctx, backend, snapID, specDir); err != nil {
-		return "", fmt.Errorf("mount pause metadata for sandbox_spec: %w", err)
-	}
-	return specDir, nil
+	return pauseSpecDir(entry), nil
 }
 
 func writePauseSandboxSpec(snapshotPath string, runReq *cubebox.RunCubeSandboxRequest) error {
@@ -195,10 +184,8 @@ type pauseRestoreBinding struct {
 	requestID          string
 	desiredSandboxID   string
 	attachedAt         string
-	remoteUUIDs        string
 	idlePolicyID       string
 	idleTimeoutSeconds string
-	crossNode          bool
 }
 
 func pauseRestoreBindingFrom(req *cubebox.RunCubeSandboxRequest, snapshotID, backend string) pauseRestoreBinding {
@@ -209,17 +196,12 @@ func pauseRestoreBindingFrom(req *cubebox.RunCubeSandboxRequest, snapshotID, bac
 		requestID:          req.GetRequestID(),
 		desiredSandboxID:   strings.TrimSpace(ann[constants.MasterAnnotationDesiredSandboxID]),
 		attachedAt:         strings.TrimSpace(ann[constants.MasterAnnotationRuntimeSnapshotAttachedAt]),
-		remoteUUIDs:        strings.TrimSpace(ann[constants.MasterAnnotationSnapshotRemoteUUIDs]),
 		idlePolicyID:       strings.TrimSpace(ann[idlePolicyKey]),
 		idleTimeoutSeconds: strings.TrimSpace(ann[idleTimeoutSecondsKey]),
-		crossNode:          isCrossNodeRestore(ann),
 	}
 }
 
 // applyTo stamps the binding back onto the request the packed spec replaced.
-// Losing remoteUUIDs here sends the rootfs path down the clone branch instead
-// of using the volume imported from S3, and on a node that never held the
-// package there is no snapshot to clone from.
 func (b pauseRestoreBinding) applyTo(req *cubebox.RunCubeSandboxRequest) {
 	if req.Annotations == nil {
 		req.Annotations = map[string]string{}
@@ -242,12 +224,6 @@ func (b pauseRestoreBinding) applyTo(req *cubebox.RunCubeSandboxRequest) {
 	req.Annotations[constants.MasterAnnotationAppSnapshotVersion] = constants.AppSnapshotVersionV2
 	if strings.TrimSpace(req.GetBackend()) == "" {
 		req.Backend = b.backend
-	}
-	if b.remoteUUIDs != "" {
-		req.Annotations[constants.MasterAnnotationSnapshotRemoteUUIDs] = b.remoteUUIDs
-	}
-	if b.crossNode {
-		req.Annotations[constants.MasterAnnotationSnapshotCrossNode] = "true"
 	}
 	// Never inherit stale pre-pause idle policy annotations from the packed
 	// Create spec; apply only the values carried by this Resume request.
@@ -311,6 +287,7 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 		return fmt.Errorf("nil create request")
 	}
 	ann := req.GetAnnotations()
+	delete(ann, pauseEnvdInitHashKey)
 	if ann == nil {
 		return nil
 	}
@@ -346,8 +323,16 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 	thinRuntimeHandler := req.GetRuntimeHandler()
 	thinExposedPorts := append([]int64(nil), req.GetExposedPorts()...)
 
+	// The packed environment already lives in the restored envd process.
+	// Keep the original annotation for future cold restarts, but distinguish
+	// an explicit override on the thin request from the inherited values.
+	inheritedHash := envdEnvironmentHash(packed.GetAnnotations()[constants.MasterAnnotationCreateTimeEnvVars])
 	*req = *packed
 	binding.applyTo(req)
+	req.Annotations[pauseEnvdInitHashKey] = inheritedHash
+	if raw, present := ann[constants.MasterAnnotationCreateTimeEnvVars]; present {
+		req.Annotations[constants.MasterAnnotationCreateTimeEnvVars] = raw
+	}
 
 	// Prefer packed values; fall back to thin Create for older pause snaps.
 	if req.GetCubeNetworkConfig() == nil {
@@ -380,4 +365,19 @@ func resumeFromPauseSandboxID(req *cubebox.RunCubeSandboxRequest) string {
 		return ""
 	}
 	return strings.TrimSpace(ann[constants.MasterAnnotationDesiredSandboxID])
+}
+
+// Validate the resume ID before taking its lifecycle lock or writing its journal.
+func resolveResumeSandboxID(req *cubebox.RunCubeSandboxRequest) (string, error) {
+	if strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID]) == "" {
+		return "", nil
+	}
+	id := resumeFromPauseSandboxID(req)
+	if id == "" {
+		return "", ret.Err(errorcode.ErrorCode_PreConditionFailed, "pause-snapshot resume requires a desired sandbox id")
+	}
+	if err := pathutil.ValidateSafeID(id); err != nil {
+		return "", ret.Err(errorcode.ErrorCode_InvalidParamFormat, "invalid desired sandbox id")
+	}
+	return id, nil
 }

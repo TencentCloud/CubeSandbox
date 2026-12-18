@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"net"
 	"time"
 
@@ -186,9 +185,6 @@ var selectTierForHost = pooltier.SelectForHost
 
 func networkRuntimeConfigFromPluginConfig(config *Config, tapInitNum int) networkruntime.Config {
 	cfg := networkruntime.DefaultConfig()
-	if current := cubeletconfig.GetConfig(); current != nil && current.Common != nil {
-		cfg.OperatorAllowOut = append([]string(nil), current.Common.OperatorAllowOut...)
-	}
 	cfg.EthName = config.EthName
 	cfg.ObjectDir = config.ObjectDir
 	cfg.CIDR = config.CIDR
@@ -250,11 +246,7 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (err e
 		formatCubeNetworkAllowInternetAccess(cubeNetworkConfig), lenCubeNetworkList(cubeNetworkConfig, true), lenCubeNetworkList(cubeNetworkConfig, false),
 		resolvedDNSServers, dnsAllowOutCIDRs, formatNetworkRuntimeCubeNetworkConfig(cubeNetworkConfigBeforeDNS), formatNetworkRuntimeCubeNetworkConfig(cubeNetworkConfig))
 
-	// Record the sandbox's resolvers even when they were not merged into the
-	// policy: this create had no domain target, but a later update may add one,
-	// and by then the resolver list is not recoverable from anywhere else.
-	ensureReq := l.buildEnsureNetworkRequestFromIntent(opts.SandboxID, request.GetRequestID(), request.ExposedPorts, req, cubeNetworkConfig,
-		dnsServersToAllowOutCIDRs(ctx, resolvedDNSServers))
+	ensureReq := l.buildEnsureNetworkRequestFromIntent(opts.SandboxID, request.GetRequestID(), request.ExposedPorts, req, cubeNetworkConfig, dnsAllowOutCIDRs)
 	log.G(ctx).Infof("tap create ensure request: sandbox_id=%s interfaces=%d routes=%d arps=%d port_mappings=%d resolved_dns_servers=%v dns_allow_out_cidrs=%v cube_network_config=%s persist_metadata=%s",
 		ensureReq.SandboxID, len(ensureReq.Interfaces), len(ensureReq.Routes), len(ensureReq.ARPNeighbors),
 		len(ensureReq.PortMappings), resolvedDNSServers, dnsAllowOutCIDRs, formatNetworkRuntimeCubeNetworkConfig(ensureReq.CubeNetworkConfig), utils.InterfaceToString(ensureReq.PersistMetadata))
@@ -301,12 +293,16 @@ func decodeNetRequest(raw string) (*NetRequest, error) {
 
 func buildRuntimePolicy(ctx context.Context, request *cubebox.RunCubeSandboxRequest) (*networkruntime.CubeNetworkConfig, *networkruntime.CubeNetworkConfig, []string, []string, error) {
 	beforeDNS := buildNetworkRuntimeCubeNetworkConfig(request)
-	resolvedDNSServers, err := localnetfile.ResolveEffectiveDNSServers(request)
+	dns, err := localnetfile.ResolveEffectiveDNSConfig(request)
 	if err != nil {
 		return nil, nil, nil, nil, ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "resolve effective dns servers failed: %v", err)
 	}
-	policy, dnsAllowOutCIDRs := mergeDNSAllowOutCIDRs(ctx, beforeDNS, resolvedDNSServers)
-	return beforeDNS, policy, resolvedDNSServers, dnsAllowOutCIDRs, nil
+	// Guest defaults belong to platform policy, never to sandbox allow_out.
+	if !dns.ServersFromRequest {
+		return beforeDNS, beforeDNS, dns.Servers, nil, nil
+	}
+	policy, dnsAllowOutCIDRs := mergeDNSAllowOutCIDRs(ctx, beforeDNS, dns.Servers)
+	return beforeDNS, policy, dns.Servers, dnsAllowOutCIDRs, nil
 }
 
 func (l *local) rollbackCreatedNetwork(ctx context.Context, sandboxID string, ensureReq *networkruntime.EnsureNetworkRequest, ensureResp *networkruntime.EnsureNetworkResponse) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -35,6 +36,8 @@ const (
 	hashKey      = "cube.tencent.com/template-hash"
 	lastReadyKey = "cube.tencent.com/last-ready-template-hash"
 	allowDelete  = "cube.tencent.com/allow-sts-delete"
+	// forceRetire skips the healthy-node delete-check gate on the node annotation.
+	forceRetire = "cube.tencent.com/force-retire"
 )
 
 var claimResource = schema.GroupVersionResource{Group: "networking.tke.cloud.tencent.com", Version: "v1", Resource: "vpcipclaims"}
@@ -250,7 +253,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			if set.Annotations[upgradePhaseKey] != "" {
 				err = c.abortUpgrade(ctx, options, set, true)
 			} else {
-				err = c.retire(ctx, set, node, cleanup)
+				err = c.retire(ctx, set, node, cleanup, options)
 			}
 			if err != nil {
 				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("retire %s: %w", set.Name, err))
@@ -645,14 +648,18 @@ func nodeReady(node *core.Node) bool {
 	return false
 }
 
-func (c *controller) retire(ctx context.Context, set *apps.StatefulSet, node *core.Node, cleanup string) error {
+func (c *controller) retire(ctx context.Context, set *apps.StatefulSet, node *core.Node, cleanup string, options settings) error {
 	sets := c.client.AppsV1().StatefulSets(c.namespace)
 	if set.DeletionTimestamp != nil {
 		return nil
 	}
 	if set.Spec.Replicas == nil || *set.Spec.Replicas != 0 {
+		allowed, err := c.retireAllowed(ctx, set, node, options)
+		if err != nil || !allowed {
+			return err
+		}
 		set.Spec.Replicas = ptr.To[int32](0)
-		_, err := sets.Update(ctx, set, metav1.UpdateOptions{})
+		_, err = sets.Update(ctx, set, metav1.UpdateOptions{})
 		return err
 	}
 	pod := set.Name + "-0"
@@ -678,5 +685,64 @@ func (c *controller) retire(ctx context.Context, set *apps.StatefulSet, node *co
 			return err
 		}
 	}
+	if err := c.deleteNodeBeforeSetRemoval(ctx, set, node, options); err != nil {
+		return err
+	}
 	return sets.Delete(ctx, set.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &set.UID}, PropagationPolicy: ptr.To(metav1.DeletePropagationForeground)})
+}
+
+func (c *controller) retireAllowed(ctx context.Context, set *apps.StatefulSet, node *core.Node, options settings) (bool, error) {
+	if options.OpsEndpoint == "" || set.Labels[componentLabel] != cubeNodeComponent ||
+		node == nil || !nodeReady(node) || node.Annotations[forceRetire] == "true" {
+		return true, nil
+	}
+	name := strings.TrimSpace(set.Annotations[targetNode])
+	if name == "" {
+		name = node.Name
+	}
+	api := upgradeAPI{client: upgradeHTTPClient, ops: strings.TrimRight(options.OpsEndpoint, "/")}
+	check, err := api.deleteCheck(ctx, name)
+	if err != nil {
+		if isAPINotFound(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("delete-check retiring node %s: %w", name, err)
+	}
+	if !check.Isolated {
+		if err := api.isolate(ctx, name, true, isolateDetailRetire); err != nil {
+			if isAPINotFound(err) {
+				return true, nil
+			}
+			return false, fmt.Errorf("isolate retiring node %s: %w", name, err)
+		}
+		// Let the next reconcile pass observe the isolation sync before scaling
+		// down, so CubeMaster has time to stop scheduling new sandboxes.
+		return false, nil
+	}
+	if !check.CanDelete {
+		log.Printf("defer retiring node %s: waiting for sandboxes/uploads to drain (live=%d, specs=%d, paused=%d, snapshot_refs=%d, uploading_snapshots=%d, jfs_staging_blocks=%d)",
+			name, check.LiveSandboxes, check.SandboxSpecs, check.PauseSnapshots,
+			check.SnapshotRuntimeRefs, check.UploadingSnapshots, check.JFSStagingBlocks)
+		return false, nil
+	}
+	return true, nil
+}
+
+func (c *controller) deleteNodeBeforeSetRemoval(ctx context.Context, set *apps.StatefulSet, node *core.Node, options settings) error {
+	if options.OpsEndpoint == "" || set.Labels[componentLabel] != cubeNodeComponent || node == nil {
+		return nil
+	}
+	name := strings.TrimSpace(set.Annotations[targetNode])
+	if name == "" {
+		name = node.Name
+	}
+	api := upgradeAPI{client: upgradeHTTPClient, ops: strings.TrimRight(options.OpsEndpoint, "/")}
+	if err := api.deleteNode(ctx, name); err != nil {
+		if isAPIStatus(err, http.StatusConflict) {
+			log.Printf("WARNING: node %s still has control-plane state; deleting its cube-node StatefulSet anyway: %v", name, err)
+			return nil
+		}
+		return fmt.Errorf("delete node %s from CubeOps: %w", name, err)
+	}
+	return nil
 }

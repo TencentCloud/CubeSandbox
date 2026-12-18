@@ -16,6 +16,7 @@ WORKDIR /build/OpsAgent
 # Copy go.mod/go.sum first for better layer caching
 COPY OpsAgent/go.mod OpsAgent/go.sum ./
 COPY pkgs/CubeLog /build/pkgs/CubeLog
+COPY pkgs/globalegress /build/pkgs/globalegress
 RUN go mod download
 
 COPY OpsAgent/ ./

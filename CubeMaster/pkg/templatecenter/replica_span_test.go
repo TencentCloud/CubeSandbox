@@ -255,3 +255,26 @@ func TestReplicaFanOutSpanFlagsPartialBusinessFailure(t *testing.T) {
 		t.Error("aggregate span did not continue the caller trace")
 	}
 }
+
+func TestReplicaPassesTrustedCADefaultsForSnapshotInit(t *testing.T) {
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFunc(sandbox.ConstructCubeletReq, func(context.Context, *sandboxtypes.CreateCubeSandboxReq) (*cubeboxv1.RunCubeSandboxRequest, error) {
+		return &cubeboxv1.RunCubeSandboxRequest{}, nil
+	})
+	p.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	called := false
+	p.ApplyFunc(cubelet.AppSnapshot, func(_ context.Context, _ string, req *cubeboxv1.AppSnapshotRequest) (*cubeboxv1.AppSnapshotResponse, error) {
+		called = true
+		if req.CreateRequest.Annotations[constants.CubeAnnotationRuntimeCAEnv] != `{"SSL_CERT_FILE":"/bundle"}` {
+			t.Fatal("lost trusted CA defaults before snapshot")
+		}
+		return okSnapshot(), nil
+	})
+	req := replicaReq()
+	req.Annotations = map[string]string{constants.CubeAnnotationRuntimeCAEnv: `{"SSL_CERT_FILE":"/bundle"}`}
+	result, _ := createReplicaOnNode(context.Background(), &node.Node{InsID: "n", IP: "127.0.0.1"}, "tpl-envd", req, replicaRunOptions{})
+	if !called || result.Status != ReplicaStatusReady {
+		t.Fatalf("replica=%+v called=%v", result, called)
+	}
+}

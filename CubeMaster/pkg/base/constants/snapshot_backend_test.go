@@ -4,7 +4,10 @@
 
 package constants
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalizeSnapshotBackend(t *testing.T) {
 	t.Parallel()
@@ -17,8 +20,8 @@ func TestNormalizeSnapshotBackend(t *testing.T) {
 		{in: "xfs", want: SnapshotBackendXFS},
 		{in: "XFS", want: SnapshotBackendXFS},
 		{in: "cubecow", want: SnapshotBackendXFS},
-		{in: "s3", want: SnapshotBackendS3},
-		{in: "S3", want: SnapshotBackendS3},
+		{in: "s3", wantErr: true},
+		{in: "S3", wantErr: true},
 		{in: "jfs", want: SnapshotBackendJFS},
 		{in: "JuiceFS", want: SnapshotBackendJFS},
 		{in: "cubestor", want: SnapshotBackendCubestor},
@@ -45,12 +48,12 @@ func TestNormalizeSnapshotBackend(t *testing.T) {
 
 func TestResolveSnapshotBackend(t *testing.T) {
 	t.Parallel()
-	got, err := ResolveSnapshotBackend("", "  ", "s3")
+	got, err := ResolveSnapshotBackend("", "  ", "jfs")
 	if err != nil {
 		t.Fatalf("ResolveSnapshotBackend err=%v", err)
 	}
-	if got != SnapshotBackendS3 {
-		t.Fatalf("ResolveSnapshotBackend=%q, want s3", got)
+	if got != SnapshotBackendJFS {
+		t.Fatalf("ResolveSnapshotBackend=%q, want jfs", got)
 	}
 	got, err = ResolveSnapshotBackend("", "")
 	if err != nil {
@@ -67,17 +70,14 @@ func TestOptionalSnapshotBackend(t *testing.T) {
 	if err != nil || ok || got != "" {
 		t.Fatalf("empty OptionalSnapshotBackend got=(%q,%v,%v)", got, ok, err)
 	}
-	got, ok, err = OptionalSnapshotBackend("", "s3")
-	if err != nil || !ok || got != SnapshotBackendS3 {
-		t.Fatalf("OptionalSnapshotBackend s3 got=(%q,%v,%v)", got, ok, err)
+	got, ok, err = OptionalSnapshotBackend("", "jfs")
+	if err != nil || !ok || got != SnapshotBackendJFS {
+		t.Fatalf("OptionalSnapshotBackend jfs got=(%q,%v,%v)", got, ok, err)
 	}
 }
 
 func TestSnapshotRemoteStatus(t *testing.T) {
 	t.Parallel()
-	if got := SnapshotRemoteStatus(SnapshotBackendS3); got != RemoteStatusPending {
-		t.Fatalf("s3 remote_status=%q, want %q", got, RemoteStatusPending)
-	}
 	if got := SnapshotRemoteStatus(SnapshotBackendJFS); got != RemoteStatusPending {
 		t.Fatalf("jfs remote_status=%q, want %q", got, RemoteStatusPending)
 	}
@@ -93,27 +93,30 @@ func TestSnapshotRemoteStatus(t *testing.T) {
 
 func TestIsRemoteTrackedBackend(t *testing.T) {
 	t.Parallel()
-	for _, b := range []string{"s3", "jfs", "juicefs", "cubestor"} {
+	for _, b := range []string{"jfs", "juicefs", "cubestor"} {
 		if !IsRemoteTrackedBackend(b) {
 			t.Fatalf("%q must be remote tracked", b)
 		}
 	}
-	for _, b := range []string{"", "xfs", "cubecow", "nfs"} {
+	for _, b := range []string{"", "xfs", "cubecow", "s3", "nfs"} {
 		if IsRemoteTrackedBackend(b) {
 			t.Fatalf("%q must not be remote tracked", b)
 		}
 	}
-	if IsS3Backend("jfs") {
-		t.Fatal("jfs must not be IsS3Backend: it has no s3lvol export")
+	if got := RemoteTrackedBackends(); len(got) != 2 || got[0] != SnapshotBackendJFS || got[1] != SnapshotBackendCubestor {
+		t.Fatalf("RemoteTrackedBackends=%v", got)
 	}
 }
 
-func TestIsS3Backend(t *testing.T) {
+func TestNormalizeSnapshotBackendRejectsRemovedS3(t *testing.T) {
 	t.Parallel()
-	if !IsS3Backend("s3") || !IsS3Backend("S3") {
-		t.Fatal("s3 must be IsS3Backend")
+	_, err := NormalizeSnapshotBackend("s3")
+	if err == nil {
+		t.Fatal(`NormalizeSnapshotBackend("s3") err=nil, want removed-backend error`)
 	}
-	if IsS3Backend("") || IsS3Backend("xfs") || IsS3Backend("cubecow") || IsS3Backend("nfs") {
-		t.Fatal("non-s3 must not be IsS3Backend")
+	for _, want := range []string{"removed in v1.0.0", "cubestor", "jfs", "xfs"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q", err, want)
+		}
 	}
 }

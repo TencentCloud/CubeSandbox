@@ -28,6 +28,8 @@ import (
 	digest "github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/cube/util"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	cubeimages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 )
 
 func TestCubeImageService_PullImage(t *testing.T) {
@@ -78,4 +80,19 @@ func TestImageNameTest(t *testing.T) {
 	digest := named.(reference.Digested)
 	assert.Equal(t, "sha256:f4c6858dac7216a8416bdea5708a037dec4b1cf242aa03d4f2155e37c51479e6", digest.Digest().String(), "digest")
 
+}
+
+func TestEnsureImageSkipsLocalPmemForCubestorSharedImageVolume(t *testing.T) {
+	ctx := constants.WithImageSpec(context.Background(), &cubeimages.ImageSpec{
+		Image:        "rfs-shared-skip",
+		StorageMedia: cubeimages.ImageStorageMediaType_ext4.String(),
+		Annotations: map[string]string{
+			constants.MasterAnnotationRootfsImageVolume: "img-rfs-shared-skip",
+		},
+	})
+
+	svc := &CubeImageService{}
+	img, err := svc.EnsureImage(ctx, "rfs-shared-skip", "", "", nil)
+	assert.NoError(t, err)
+	assert.Nil(t, img)
 }

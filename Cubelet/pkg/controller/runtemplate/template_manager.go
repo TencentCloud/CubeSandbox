@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -102,17 +101,12 @@ func (h *localCubeRunTemplateManager) ListLocalTemplates(ctx context.Context) (m
 			"err": err.Error(),
 		}).Warn("failed to recover local templates from jfs snapshot root")
 	}
-	// Hybrid keeps its catalog under <work>/cubestor/snapshots, same layout as
-	// xfs/s3, so the generic metadata-home recovery applies.
+	// Hybrid keeps its catalog under <work>/cubestor/snapshots, the same
+	// layout as xfs, so the generic metadata-home recovery applies.
 	if err := h.recoverBackendMetadataHomes(ctx, cow.BackendCubestor, "cubebox", ""); err != nil {
 		log.G(ctx).WithFields(CubeLog.Fields{
 			"err": err.Error(),
 		}).Warn("failed to recover local templates from cubestor snapshot root")
-	}
-	if err := h.recoverS3LocalTemplates(ctx, ""); err != nil {
-		log.G(ctx).WithFields(CubeLog.Fields{
-			"err": err.Error(),
-		}).Warn("failed to recover local templates from s3 snapshot root")
 	}
 	if err := h.removeMissingLocalTemplates(ctx); err != nil {
 		log.G(ctx).WithFields(CubeLog.Fields{
@@ -129,9 +123,6 @@ func (h *localCubeRunTemplateManager) ListLocalTemplates(ctx context.Context) (m
 	templateMap := make(map[string]*templatetypes.LocalRunTemplate)
 	for _, template := range templates {
 		if template == nil {
-			continue
-		}
-		if storage.S3PackageOperationInProgress(template.TemplateID) {
 			continue
 		}
 		templateMap[template.TemplateID] = template.Clone()
@@ -246,8 +237,6 @@ func (h *localCubeRunTemplateManager) EnsureCubeRunTemplate(ctx context.Context,
 			return cloned, err
 		}
 		reportRecoveryError(h.recoverBackendMetadataHomes(ctx, backend, "cubebox", templateID))
-	case cow.BackendS3:
-		reportRecoveryError(h.recoverS3LocalTemplates(ctx, templateID))
 	case cow.BackendJFS:
 		reportRecoveryError(h.recoverBackendMetadataHomes(ctx, backend, "cubebox", templateID))
 		if cloned, err := h.cloneAndHydrate(templateID); err != nil || cloned != nil {
@@ -278,114 +267,6 @@ func (h *localCubeRunTemplateManager) EnsureCubeRunTemplate(ctx context.Context,
 
 func (h *localCubeRunTemplateManager) SetInstanceType(instanceType string) {
 	h.instanceType = instanceType
-}
-
-func (h *localCubeRunTemplateManager) recoverS3LocalTemplates(ctx context.Context, templateID string) error {
-	// Heartbeat recovery has no template id. S3 config.json lives on a metadata
-	// disk that Finalize unmounts, so a directory scan alone sees empty homes
-	// and drops every local S3 template after Cubelet restarts. Mount each
-	// package home first; a known id still mounts only that package.
-	for _, id := range s3RecoveryIDs(ctx, templateID, s3SnapshotKindRoots()) {
-		mountS3PackageMetadataForRecovery(ctx, id)
-	}
-	return h.recoverBackendMetadataHomes(ctx, cow.BackendS3, "s3", templateID)
-}
-
-func s3SnapshotKindRoots() []string {
-	return []string{
-		storage.SnapshotKindRoot(cow.BackendS3, storage.SnapshotKindNormal),
-		storage.SnapshotKindRoot(cow.BackendS3, storage.SnapshotKindPause),
-	}
-}
-
-// s3RecoveryIDs is the set of S3 packages whose metadata disk must be mounted
-// before the host scan can see snapshot/config.json. A specific id mounts
-// only that package. An empty id lists package homes under the snapshot roots;
-// those directories survive reboot even while the metadata disk is unmounted.
-func s3RecoveryIDs(ctx context.Context, templateID string, roots []string) []string {
-	if id := strings.TrimSpace(templateID); id != "" {
-		return []string{id}
-	}
-	return s3PackageIDsUnder(ctx, roots...)
-}
-
-func s3PackageIDsUnder(ctx context.Context, roots ...string) []string {
-	seen := map[string]struct{}{}
-	var ids []string
-	for _, root := range roots {
-		root = strings.TrimSpace(root)
-		if root == "" {
-			continue
-		}
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			if !os.IsNotExist(err) {
-				log.G(ctx).WithFields(CubeLog.Fields{
-					"path": root,
-					"err":  err.Error(),
-				}).Warn("failed to list s3 snapshot homes for template recovery")
-			}
-			continue
-		}
-		// Sandbox homes share <work>/s3/snapshots/<id> with template packages.
-		// Only tpl- directories there are packages. pause-snapshots holds
-		// pause packages, not sandbox homes.
-		pause := filepath.Base(root) == storage.SnapshotKindPause
-		for _, ent := range entries {
-			if !ent.IsDir() {
-				continue
-			}
-			name := ent.Name()
-			if name == "" || strings.HasSuffix(name, ".tmp") {
-				continue
-			}
-			if !pause && !strings.HasPrefix(name, "tpl-") {
-				continue
-			}
-			if _, ok := seen[name]; ok {
-				continue
-			}
-			seen[name] = struct{}{}
-			ids = append(ids, name)
-		}
-	}
-	sort.Strings(ids)
-	return ids
-}
-
-// mountS3PackageMetadataForRecovery makes an S3 package's run-template
-// metadata readable before the recovery scan looks for it.
-//
-// config.json lives on the package metadata disk, which Finalize seals and
-// unmounts, so a package that is on this node still shows an empty metadata
-// dir on the host. Mounting it here is what lets a package imported from
-// another node stand in for a template that was never built locally.
-func mountS3PackageMetadataForRecovery(ctx context.Context, templateID string) {
-	id := strings.TrimSpace(templateID)
-	if id == "" {
-		return
-	}
-	for _, kind := range []string{storage.SnapshotKindNormal, storage.SnapshotKindPause} {
-		home := storage.SnapshotHome(cow.BackendS3, kind, id)
-		if home == "" {
-			continue
-		}
-		if st, err := os.Stat(home); err != nil || !st.IsDir() {
-			continue
-		}
-		if _, err := os.Stat(metadataHomeConfigPath(home)); err == nil {
-			return
-		}
-		metaDir := filepath.Join(home, storage.SnapshotMetadataDir)
-		if err := storage.MountS3MetadataForRecovery(ctx, cow.BackendS3, id, metaDir); err != nil {
-			log.G(ctx).WithFields(CubeLog.Fields{
-				"template_id": id,
-				"meta_dir":    metaDir,
-				"err":         err.Error(),
-			}).Warn("failed to mount s3 package metadata for template recovery")
-		}
-		return
-	}
 }
 
 // metadataHomeConfigPath is the cube-runtime config a package home must have
@@ -435,10 +316,7 @@ func (h *localCubeRunTemplateManager) recoverMetadataHomes(ctx context.Context, 
 	for _, configPath := range configPaths {
 		metaDir := filepath.Dir(filepath.Dir(configPath))
 		home := filepath.Dir(metaDir)
-		if media == cow.BackendS3 && storage.S3PackageOperationInProgress(filepath.Base(home)) {
-			continue
-		}
-		template := recoveredS3LocalTemplate(home, metaDir)
+		template := recoveredLocalTemplate(home, metaDir)
 		if template == nil {
 			continue
 		}
@@ -461,7 +339,7 @@ func (h *localCubeRunTemplateManager) recoverMetadataHomes(ctx context.Context, 
 	return nil
 }
 
-func recoveredS3LocalTemplate(home, metaDir string) *templatetypes.LocalRunTemplate {
+func recoveredLocalTemplate(home, metaDir string) *templatetypes.LocalRunTemplate {
 	if home == "" || metaDir == "" {
 		return nil
 	}
@@ -488,9 +366,8 @@ func recoveredS3LocalTemplate(home, metaDir string) *templatetypes.LocalRunTempl
 		},
 		Snapshot: templatetypes.LocalSnapshot{
 			Snapshot: templatetypes.Snapshot{
-				ID:    templateID,
-				Media: "s3",
-				Path:  metaDir,
+				ID:   templateID,
+				Path: metaDir,
 			},
 		},
 		Volumes:  map[string]templatetypes.LocalBaseVolume{},

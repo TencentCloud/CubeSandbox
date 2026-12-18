@@ -8,12 +8,12 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 mkdir -p "$TMP_DIR/bin" "$TMP_DIR/host/boot" "$TMP_DIR/host/usr/sbin" \
   "$TMP_DIR/host/tmp" "$TMP_DIR/artifacts" "$TMP_DIR/state"
-: > "$TMP_DIR/host/boot/vmlinuz-6.6.117-45.16.cubesandbox.oc9.x86_64"
+: > "$TMP_DIR/host/boot/vmlinuz-6.6.117-45.20.cubesandbox.oc9.x86_64"
 : > "$TMP_DIR/host/boot/vmlinuz-6.6.117-opencloudos9.cubesandbox.pvm.host-gold"
 : > "$TMP_DIR/host/usr/sbin/grubby"
 chmod +x "$TMP_DIR/host/usr/sbin/grubby"
 
-OC9_RELEASE='6.6.117-45.16.cubesandbox.oc9.x86_64'
+OC9_RELEASE='6.6.117-45.20.cubesandbox.oc9.x86_64'
 LEGACY_RELEASE='6.6.117-opencloudos9.cubesandbox.pvm.host-gold'
 STOCK_RELEASE='6.6.119-49.oc9.x86_64'
 

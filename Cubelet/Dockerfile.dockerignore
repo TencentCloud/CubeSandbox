@@ -10,6 +10,8 @@
 !pkgs
 !pkgs/CubeLog
 !pkgs/CubeLog/**
+!pkgs/telemetry
+!pkgs/telemetry/**
 !pkgs/proto
 !pkgs/proto/**
 !pkgs/sandboxrestart
@@ -18,6 +20,8 @@
 !pkgs/snapshotmode/**
 !pkgs/kernelcmdline
 !pkgs/kernelcmdline/**
+!pkgs/globalegress
+!pkgs/globalegress/**
 !cubecow
 !cubecow/**
 !CubeNet

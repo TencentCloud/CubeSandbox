@@ -197,31 +197,9 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: 'Hybrid Deployment (Recommended)', link: '/guide/hybrid-deploy' },
-                { text: 'Tencent Cloud Cluster (Terraform, Deprecated)', link: '/guide/tencentcloud-terraform-deploy' },
                 { text: 'Offline Deployment', link: '/guide/offline-deploy' },
                 { text: 'Development Environment (QEMU VM)', link: '/guide/dev-environment' },
                 { text: 'Downloads & Releases', link: '/guide/downloads' }
-              ]
-            },
-            {
-              text: 'Core Concepts',
-              items: [
-                { text: 'Sandbox Lifecycle', link: '/guide/lifecycle' },
-                { text: 'Lifecycle Webhooks', link: '/guide/webhooks' },
-                { text: 'Sandbox QoS', link: '/guide/qos' },
-                { text: 'Templates Overview', link: '/guide/templates' },
-                { text: 'Snapshot, Rollback & Clone', link: '/guide/snapshot-rollback-clone' },
-                {
-                  text: 'Cross-Node Migration',
-                  collapsed: true,
-                  items: [
-                    { text: 'Migration Overview', link: '/guide/cross-node-snapshot/requirements' },
-                    { text: 'Cubestor Service', link: '/guide/cross-node-snapshot/cubestor' },
-                    { text: 'Cubestor Shared Backend Plugins', link: '/guide/cross-node-snapshot/cubestor-plugins' },
-                    { text: 'JuiceFS Service', link: '/guide/cross-node-snapshot/juicefs' },
-                    { text: 'CubeS3lvol Service (Deprecated)', link: '/guide/cross-node-snapshot/cubes3lvol' }
-                  ]
-                }
               ]
             },
             {
@@ -240,8 +218,29 @@ export default withMermaid(defineConfig({
               ]
             },
             {
+              text: 'Sandbox',
+              items: [
+                { text: 'Sandbox Lifecycle', link: '/guide/lifecycle' },
+                { text: 'Lifecycle Webhooks', link: '/guide/webhooks' },
+                { text: 'Sandbox QoS', link: '/guide/qos' },
+                { text: 'Sandbox Memory Optimization & Reclaim', link: '/guide/memory-reclaim' },
+                { text: 'Snapshot, Rollback & Clone', link: '/guide/snapshot-rollback-clone' },
+                {
+                  text: 'Cross-Node Migration',
+                  collapsed: true,
+                  items: [
+                    { text: 'Migration Overview', link: '/guide/cross-node-snapshot/requirements' },
+                    { text: 'Cubestor Service', link: '/guide/cross-node-snapshot/cubestor' },
+                    { text: 'Cubestor Shared Backend Plugins', link: '/guide/cross-node-snapshot/cubestor-plugins' },
+                    { text: 'JuiceFS Service', link: '/guide/cross-node-snapshot/juicefs' }
+                  ]
+                }
+              ]
+            },
+            {
               text: 'Templates & Images',
               items: [
+                { text: 'Templates Overview', link: '/guide/templates' },
                 { text: 'Create Templates from OCI Image', link: '/guide/tutorials/template-from-image' },
                 { text: 'Custom Template Images', link: '/guide/tutorials/bring-your-own-image' },
                 { text: 'Commit a Running Sandbox', link: '/guide/tutorials/template-from-sandbox' },
@@ -293,9 +292,15 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: 'Soft-delete Purge', link: '/guide/soft-delete-purge' },
-                { text: 'Guest Memory Reclaim', link: '/guide/memory-reclaim' },
                 { text: 'Component multi-version', link: '/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/guide/redis-cluster' }
+              ]
+            },
+            {
+              text: 'High Availability',
+              items: [
+                { text: 'Control Plane High Availability', link: '/guide/high-availability/control-plane' },
+                { text: 'Data Plane High Availability', link: '/guide/high-availability/data-plane' }
               ]
             },
             {
@@ -360,7 +365,10 @@ export default withMermaid(defineConfig({
                     { text: 'KakuriZai', link: '/guide/usecases/kakurizai' },
                     { text: 'OMA', link: '/guide/usecases/oma' },
                     { text: 'Yuxi', link: '/guide/usecases/yuxi' },
-                    { text: 'AnyDev', link: '/guide/usecases/anydev' }
+                    { text: 'AnyDev', link: '/guide/usecases/anydev' },
+                    { text: 'Huawei', link: '/guide/usecases/huawei-pause-resume' },
+                    { text: 'Bayuegua-IP', link: '/guide/usecases/bayuegua-ip' },
+                    { text: 'Adataclaw', link: '/guide/usecases/adataclaw' }
                   ]
                 }
               ]
@@ -452,31 +460,9 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: '混合部署（推荐）', link: '/zh/guide/hybrid-deploy' },
-                { text: '腾讯云集群（Terraform，即将废弃）', link: '/zh/guide/tencentcloud-terraform-deploy' },
                 { text: '离线部署', link: '/zh/guide/offline-deploy' },
                 { text: '开发环境（QEMU 虚机）', link: '/zh/guide/dev-environment' },
                 { text: '下载与 Release 说明', link: '/zh/guide/downloads' }
-              ]
-            },
-            {
-              text: '核心概念',
-              items: [
-                { text: '沙箱生命周期', link: '/zh/guide/lifecycle' },
-                { text: '生命周期 Webhook', link: '/zh/guide/webhooks' },
-                { text: '沙箱 QoS', link: '/zh/guide/qos' },
-                { text: '模板概览', link: '/zh/guide/templates' },
-                { text: '快照、回滚与克隆', link: '/zh/guide/snapshot-rollback-clone' },
-                {
-                  text: '跨机迁移',
-                  collapsed: true,
-                  items: [
-                    { text: '跨机迁移说明', link: '/zh/guide/cross-node-snapshot/requirements' },
-                    { text: 'Cubestor 服务配置', link: '/zh/guide/cross-node-snapshot/cubestor' },
-                    { text: 'Cubestor 共享后端插件', link: '/zh/guide/cross-node-snapshot/cubestor-plugins' },
-                    { text: 'JuiceFS 服务配置', link: '/zh/guide/cross-node-snapshot/juicefs' },
-                    { text: 'CubeS3lvol 服务配置（即将废弃）', link: '/zh/guide/cross-node-snapshot/cubes3lvol' }
-                  ]
-                }
               ]
             },
             {
@@ -495,8 +481,29 @@ export default withMermaid(defineConfig({
               ]
             },
             {
+              text: '沙箱',
+              items: [
+                { text: '沙箱生命周期', link: '/zh/guide/lifecycle' },
+                { text: '生命周期 Webhook', link: '/zh/guide/webhooks' },
+                { text: '沙箱 QoS', link: '/zh/guide/qos' },
+                { text: '沙箱内存节省与回收', link: '/zh/guide/memory-reclaim' },
+                { text: '快照、回滚与克隆', link: '/zh/guide/snapshot-rollback-clone' },
+                {
+                  text: '跨机迁移',
+                  collapsed: true,
+                  items: [
+                    { text: '跨机迁移说明', link: '/zh/guide/cross-node-snapshot/requirements' },
+                    { text: 'Cubestor 服务配置', link: '/zh/guide/cross-node-snapshot/cubestor' },
+                    { text: 'Cubestor 共享后端插件', link: '/zh/guide/cross-node-snapshot/cubestor-plugins' },
+                    { text: 'JuiceFS 服务配置', link: '/zh/guide/cross-node-snapshot/juicefs' }
+                  ]
+                }
+              ]
+            },
+            {
               text: '模板与镜像',
               items: [
+                { text: '模板概览', link: '/zh/guide/templates' },
                 { text: '从 OCI 镜像制作模板', link: '/zh/guide/tutorials/template-from-image' },
                 { text: '自定义模板镜像', link: '/zh/guide/tutorials/bring-your-own-image' },
                 { text: '将运行中的沙箱提交为模板', link: '/zh/guide/tutorials/template-from-sandbox' },
@@ -548,9 +555,15 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: '软删除数据清理', link: '/zh/guide/soft-delete-purge' },
-                { text: 'Guest 内存回收配置', link: '/zh/guide/memory-reclaim' },
                 { text: '组件多版本', link: '/zh/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/zh/guide/redis-cluster' }
+              ]
+            },
+            {
+              text: '高可用',
+              items: [
+                { text: '控制面高可用', link: '/zh/guide/high-availability/control-plane' },
+                { text: '数据面高可用', link: '/zh/guide/high-availability/data-plane' }
               ]
             },
             {
@@ -615,7 +628,10 @@ export default withMermaid(defineConfig({
                     { text: 'KakuriZai', link: '/zh/guide/usecases/kakurizai' },
                     { text: 'OMA', link: '/zh/guide/usecases/oma' },
                     { text: 'Yuxi', link: '/zh/guide/usecases/yuxi' },
-                    { text: 'AnyDev', link: '/zh/guide/usecases/anydev' }
+                    { text: 'AnyDev', link: '/zh/guide/usecases/anydev' },
+                    { text: 'Huawei', link: '/zh/guide/usecases/huawei-pause-resume' },
+                    { text: 'Bayuegua-IP', link: '/zh/guide/usecases/bayuegua-ip' },
+                    { text: 'Adataclaw', link: '/zh/guide/usecases/adataclaw' }
                   ]
                 }
               ]

@@ -202,6 +202,8 @@ var businessMapDumpOrder = []string{
 	MapNameEgressSessions,
 	MapNameIngressSessions,
 	mapNameSNATIPList,
+	MapNameGlobalAllowOut,
+	MapNameGlobalDenyOut,
 	MapNameAllowOutV3,
 	MapNameDenyOut,
 	MapNameDNSAllowV2,
@@ -218,6 +220,8 @@ var businessMapDumpers = map[string]businessMapDumper{
 	MapNameEgressSessions:       dumpEgressSessions,
 	MapNameIngressSessions:      dumpIngressSessions,
 	mapNameSNATIPList:           dumpSNATIPList,
+	MapNameGlobalAllowOut:       dumpGlobalAllowOut,
+	MapNameGlobalDenyOut:        dumpGlobalDenyOut,
 	MapNameAllowOutV3:           dumpAllowOutV3,
 	MapNameDenyOut:              dumpDenyOut,
 	MapNameDNSAllowV2:           dumpDNSAllow,
@@ -571,6 +575,26 @@ func dumpLPMCIDRV3(key lpmKeyV3) string {
 		return fmt.Sprintf("%s/%d:%d", uint32ToIP(key.IP).String(), key.Prefixlen, ntohsPort(key.Port))
 	}
 	return fmt.Sprintf("%s/%d", uint32ToIP(key.IP).String(), key.Prefixlen)
+}
+
+func dumpGlobalAllowOut(_ DumpOptions, _ uint64) (any, error) {
+	m, err := loadPinnedMap(MapNameGlobalAllowOut)
+	if err != nil {
+		return nil, err
+	}
+	defer m.Close()
+
+	return dumpGlobalAllowMapEntries(m)
+}
+
+func dumpGlobalDenyOut(_ DumpOptions, _ uint64) (any, error) {
+	m, err := loadPinnedMap(MapNameGlobalDenyOut)
+	if err != nil {
+		return nil, err
+	}
+	defer m.Close()
+
+	return dumpGlobalDenyMapEntries(m)
 }
 
 func dumpDenyOut(opts DumpOptions, _ uint64) (any, error) {
