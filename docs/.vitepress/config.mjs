@@ -365,7 +365,10 @@ export default withMermaid(defineConfig({
                     { text: 'KakuriZai', link: '/guide/usecases/kakurizai' },
                     { text: 'OMA', link: '/guide/usecases/oma' },
                     { text: 'Yuxi', link: '/guide/usecases/yuxi' },
-                    { text: 'AnyDev', link: '/guide/usecases/anydev' }
+                    { text: 'AnyDev', link: '/guide/usecases/anydev' },
+                    { text: 'Huawei', link: '/guide/usecases/huawei-pause-resume' },
+                    { text: 'Bayuegua-IP', link: '/guide/usecases/bayuegua-ip' },
+                    { text: 'Adataclaw', link: '/guide/usecases/adataclaw' }
                   ]
                 }
               ]
@@ -625,7 +628,10 @@ export default withMermaid(defineConfig({
                     { text: 'KakuriZai', link: '/zh/guide/usecases/kakurizai' },
                     { text: 'OMA', link: '/zh/guide/usecases/oma' },
                     { text: 'Yuxi', link: '/zh/guide/usecases/yuxi' },
-                    { text: 'AnyDev', link: '/zh/guide/usecases/anydev' }
+                    { text: 'AnyDev', link: '/zh/guide/usecases/anydev' },
+                    { text: 'Huawei', link: '/zh/guide/usecases/huawei-pause-resume' },
+                    { text: 'Bayuegua-IP', link: '/zh/guide/usecases/bayuegua-ip' },
+                    { text: 'Adataclaw', link: '/zh/guide/usecases/adataclaw' }
                   ]
                 }
               ]
