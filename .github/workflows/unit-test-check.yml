@@ -19,7 +19,6 @@ on:
       - 'pkgs/proto/**'
       - 'pkgs/sandboxrestart/**'
       - 'pkgs/kernelcmdline/**'
-      - 'pkgs/globalegress/**'
       - 'pkgs/snapshotmode/**'
       - 'pkgs/telemetry/**'
       - 'Cubelet/**'
@@ -58,7 +57,6 @@ on:
       - 'pkgs/proto/**'
       - 'pkgs/sandboxrestart/**'
       - 'pkgs/kernelcmdline/**'
-      - 'pkgs/globalegress/**'
       - 'pkgs/snapshotmode/**'
       - 'pkgs/telemetry/**'
       - 'Cubelet/**'
@@ -102,7 +100,6 @@ on:
           - blobstore
           - redisx
           - kernelcmdline
-          - globalegress
           - cubelet
           - cubevs
           - agent
@@ -191,7 +188,6 @@ jobs:
               blobstore) components=("blobstore") ;;
               redisx) components=("redisx") ;;
               kernelcmdline) components=("kernelcmdline") ;;
-              globalegress) components=("globalegress") ;;
               cubelet) components=("cubelet") ;;
               cubevs) components=("cubevs") ;;
               agent) components=("agent") ;;

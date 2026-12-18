@@ -179,7 +179,6 @@ help:
 	@printf "  sandboxrestart-test Run pkgs/sandboxrestart unit tests on the host\n"
 	@printf "  snapshotmode-test Run pkgs/snapshotmode unit tests on the host\n"
 	@printf "  kernelcmdline-test Run pkgs/kernelcmdline unit tests on the host\n"
-	@printf "  globalegress-test Run pkgs/globalegress unit tests on the host\n"
 	@printf "  redisx-test   Run Redis Cluster unit tests on the host\n"
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
 	@printf "  cubebench-test Run CubeBench tests\n"
@@ -560,11 +559,6 @@ telemetry-test:
 kernelcmdline-test:
 	cd pkgs/kernelcmdline && go test ./...
 
-# pkgs/globalegress is stdlib-only shared global egress policy.
-.PHONY: globalegress-test
-globalegress-test:
-	cd pkgs/globalegress && go test ./...
-
 .PHONY: redisx-test
 redisx-test:
 	cd pkgs/redisx && go test ./...
@@ -706,8 +700,6 @@ ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
 	@$(MAKE) -C pkgs/sandboxrestart fmt
 	@printf '  %-8s %s\n' "FMT" "kernelcmdline"
 	@$(MAKE) -C pkgs/kernelcmdline fmt
-	@printf '  %-8s %s\n' "FMT" "globalegress"
-	@$(MAKE) -C pkgs/globalegress fmt
 	@printf '  %-8s %s\n' "FMT" "CubeMaster"
 	@$(MAKE) -C CubeMaster fmt
 	@printf '  %-8s %s\n' "FMT" "CubeTemplateCenter"

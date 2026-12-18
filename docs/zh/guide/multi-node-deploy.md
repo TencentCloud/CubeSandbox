@@ -31,7 +31,7 @@
 ```
 
 - **控制节点**运行完整技术栈：编排调度（CubeMaster）、节点管理（CubeOps）、API 网关（cube-api）、代理（CubeProxy + CoreDNS）、数据库（MySQL + Redis）、内置 MinIO S3 存储（供 volume 使用），同时自身也作为计算节点。
-- 每个**计算节点**上的 `Cubelet` 向 `CubeOps` 注册并接收 `CubeMaster` 的调度请求。`OpsAgent` 从 `CubeOps` 拉取[平台全局出网策略](./network-policy.md#平台全局出网策略)，由 `Cubelet` 内置的网络运行时加载执行。`CubeEgress` 处理需要 L7 代理的流量。
+- 每个**计算节点**上的 `Cubelet` 向 `CubeOps` 注册并接收 `CubeMaster` 的调度请求。它从本机 `Cubelet/dynamicconf/conf.yaml` 热加载[全局出网黑名单](./network-policy.md#平台全局出网策略)（`common.global_egress_policy`），仅在启动时读取 `common.operator_allow_out`。`CubeEgress` 处理需要 L7 代理的流量。
 
 ## 前置条件
 
@@ -42,7 +42,7 @@
 - **x86_64** 或 **aarch64**（ARM64）架构，**已启用 KVM**（`ls /dev/kvm`）
 - **Docker** 已安装并运行
 - 所有集群节点（包括控制节点和所有计算节点）均已启用**时间同步**，可使用 `chrony`、`ntpd`、`systemd-timesyncd`、PTP 或其他合适的时间同步方案
-- 到控制节点的**网络连通性**（默认需访问 `CubeOps` 的 `3010` 端口进行节点注册和策略拉取；使用内置 MinIO 时还需访问 `9000` 端口）
+- 到控制节点的**网络连通性**（默认需访问 `CubeOps` 的 `3010` 端口进行节点注册和状态上报；使用内置 MinIO 时还需访问 `9000` 端口）
 
 控制节点的前置条件请参阅[本地构建部署 — 前置条件](./self-build-deploy.md#前置条件)。
 
@@ -114,7 +114,7 @@ ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR=<控制节点IP>:3010
 
 同时设置时，`ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR` 优先级高于 `ONE_CLICK_CONTROL_PLANE_IP`。
 
-**安装前核对沙箱 DNS。** 如需指定本节点的默认解析器，在 `.env` 中设置 `CUBE_SANDBOX_DNS_SERVERS`。计算节点安装脚本不会把本地 DNS 自动加入全局白名单。请在控制节点上用 `cubeopscli cluster global-egress get` 核对所有节点实际使用的平台 IPv4 DNS，确保每个地址都有 `<ip>:53:udp` 和 `<ip>:53:tcp` 两条放行项。缺失时按[更换平台 DNS](./network-policy.md#更换平台-dns)补齐；`set --allow` 会替换整张白名单，务必保留其他放行项。
+**开启全局黑名单前核对沙箱 DNS。** 当沙箱策略包含域名或 L7 域名规则时，Cubelet 会自动将每个生效 IPv4 解析器的 `<ip>:53:udp` 和 `<ip>:53:tcp` 加入沙箱级 `allow_out_v3`。如需自定义本节点的默认解析器，请编辑 `Cubelet/dynamicconf/conf.yaml` 中的 `common.default_dns_servers` 并重启 Cubelet。若开启 `common.global_egress_policy.deny_enabled: true`，请确保 `common.global_egress_policy.deny_out` 不覆盖节点必需访问的 DNS 服务器。
 
 ## 第三步：安装
 
@@ -145,14 +145,13 @@ sudo ./smoke.sh
 
 ### 从控制节点验证
 
-在控制节点上分别检查节点就绪状态和全局策略同步状态：
+在控制节点上检查节点就绪状态：
 
 ```bash
 cubeopscli node list --json
-cubeopscli cluster global-egress get
 ```
 
-确认所有预期节点均已列出，`ReportedReady` 和 `Healthy` 都为 `true`，且在当前策略版本上显示 `synced`。节点可能使用缓存的旧策略进入 Ready；`synced` 也不代表 DNS 配置正确。请在新节点的沙箱内检查 `/etc/resolv.conf`，并实际解析业务域名。
+确认所有预期节点均已列出，`ReportedReady` 和 `Healthy` 都为 `true`。同时在各新计算节点核对本地 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy`，并在新节点的沙箱内检查 `/etc/resolv.conf` 且实际解析业务域名。
 
 ## 配置 CubeMaster 调度评分
 
@@ -342,7 +341,6 @@ sudo rm -rf /usr/local/services/cubetoolbox
 | `ONE_CLICK_CONTROL_PLANE_IP` | 空 | 控制节点 IP，默认拼接为 `<ip>:3010` |
 | `ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR` | 空 | 显式指定 CubeOps 地址，优先级高于 `ONE_CLICK_CONTROL_PLANE_IP` |
 | `CUBE_SANDBOX_NODE_IP` | `10.0.0.10` | **必须修改。** 当前节点主网卡 IP |
-| `CUBE_SANDBOX_DNS_SERVERS` | 新安装用安装包默认值，升级保留原配置 | 沙箱默认 DNS，多个 IP 用逗号分隔。省略时使用默认值，不可留空。需在控制节点核对全局白名单。 |
 | `CUBE_SANDBOX_NETWORK_CIDR` | `192.168.0.0/18`（取自 `config.toml`） | cubevs 本地网络 CIDR。需与控制节点一致。格式为 IPv4 CIDR（如 `10.100.0.0/18`），掩码范围 /16~/24。安装时自动检测宿主机冲突。 |
 | `CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK` | `0` | 设为 `1` 跳过冲突检测（不推荐）。 |
 | `ONE_CLICK_RUN_QUICKCHECK` | `1` | 安装后是否执行健康检查 |

@@ -4,22 +4,21 @@ Cube Sandbox includes a per-host transparent egress proxy — **CubeEgress** —
 that applies L7 rules to outbound HTTP/HTTPS requests routed through it,
 either allowing, denying, or rewriting them on the fly.
 
-::: warning Global egress policy takes precedence
-CubeVS checks `global_allow_out` first. Matching traffic goes directly
-to its destination without CubeEgress filtering, audit logging, or
-credential injection. Otherwise, an enabled `global_deny_out` match
-blocks traffic even if the sandbox allows it.
-
-If a service relies on CubeEgress to inject an `Authorization` header, keep it
-outside the global allowlist, including ranges migrated from `operator_allow_out`.
-Setting `deny_enabled=false` does not disable the allowlist.
+::: warning Global denylist takes precedence
+CubeVS checks `global_deny_out` before sandbox rules (including `operator_allow_out`,
+sandbox `allow_out`, and CubeEgress L7). When `common.global_egress_policy.deny_enabled`
+is `true`, a `global_deny_out` match blocks traffic even if the sandbox or an L7 rule
+allows it. Node-local `common.operator_allow_out` entries are merged into sandbox
+`allow_out_v3` and preserve CubeEgress L7 precedence.
 See [platform global egress policy](./network-policy.md#platform-global-egress-policy).
 :::
 
-The examples below assume neither global rule decides the connection and the
-guest can reach its DNS resolver. One-click and Helm automatically grant TCP/UDP
-53 for platform IPv4 resolvers at first bootstrap. Explicit custom IPv4 resolvers
-get sandbox exceptions on TCP/UDP 53, subject to global policy.
+The examples below assume the destination is not blocked by `global_deny_out` and the
+guest can reach its DNS resolver. When a sandbox policy includes domain or L7 domain
+rules, Cubelet appends the sandbox's effective IPv4 resolvers (platform defaults or
+explicit custom resolvers) to sandbox `allow_out_v3` on TCP/UDP 53; ensure
+`global_deny_out` does not cover the node's required DNS resolvers when
+`common.global_egress_policy.deny_enabled` is `true`.
 
 The proxy gives you three primary controls, all driven by the same
 rule list attached at sandbox-creation time:
@@ -457,8 +456,6 @@ and Java truststores may still require application-specific configuration.
 A few edge cases skip CubeEgress entirely; they're worth knowing
 about:
 
-- **Global allows** — a matching global grant skips the proxy even
-  when a sandbox L7 rule covers the same destination and port.
 - **Internal `cube-dev` traffic** — sandbox-to-sandbox traffic and
   traffic to in-cluster services (Cube API, etc.) doesn't enter the
   TPROXY chain, so rules don't apply.

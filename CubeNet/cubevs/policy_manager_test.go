@@ -652,9 +652,8 @@ func TestRestartRepairsStaticDrift(t *testing.T) {
 
 // TestRestartKeepsDenyAndDomainRows: deny_out and dns_allow_v2 are entirely
 // static, so recovery must reproduce them exactly from the persisted plan. A
-// converge that recomputed them from an empty desired set would delete the
-// always-denied private ranges — opening the host network to the sandbox — and
-// drop every domain rule, silently stopping DNS learning.
+// converge from an empty desired set would drop both the sandbox's explicit
+// deny rules and the domain rules needed for DNS learning.
 func TestRestartKeepsDenyAndDomainRows(t *testing.T) {
 	const ifindex = uint32(719)
 	newPolicyManagerTest(t, ifindex)

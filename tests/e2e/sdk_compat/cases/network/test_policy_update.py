@@ -231,10 +231,12 @@ def test_update_preserves_still_allowed_established_connection(
     network={"allow_out": ["dns.google"]},
 )
 def test_update_keeps_dns_working_for_domain_policy(sdk_sandbox, sdk_e2e_config):
-    """Replacing sandbox domain rules must preserve existing DNS access.
+    """Updating a domain policy must not withdraw resolver access along with it.
 
-    Platform DNS relies on global grants. Explicit custom resolvers retain
-    their sandbox TCP/UDP 53 grants, subject to global policy.
+    The resolver CIDRs are injected by the runtime when domain rules are
+    present, not authored by the caller, so an update carrying only user
+    targets could silently drop them and black-hole every domain rule it just
+    installed.
     """
     sdk_sandbox.update_network(
         network={"allow_out": ["dns.google", "one.one.one.one"], "allow_internet_access": False}
@@ -246,8 +248,8 @@ def test_update_keeps_dns_working_for_domain_policy(sdk_sandbox, sdk_e2e_config)
     )
     assert_command_ok(result)
     assert "RESOLVED" in result.stdout, (
-        "DNS resolution failed after the domain policy update; check the guest "
-        f"resolver and its TCP/UDP 53 grants. stdout={result.stdout!r}"
+        "DNS resolution broke after updating a domain-based policy; the resolver "
+        f"allowance was likely dropped. stdout={result.stdout!r}"
     )
 
 

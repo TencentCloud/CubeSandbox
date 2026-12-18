@@ -62,64 +62,48 @@ def pytest_collection_modifyitems(
 
 @dataclass(frozen=True)
 class GlobalEgressE2EConfig:
-    ops_url: str
     api_url: str
-    username: str
-    password: str
+    dynamicconf_path: Path
     template_id: str
-    converge_timeout: float
+    reload_timeout: float
     probe_timeout: int
 
 
 @pytest.fixture(scope="session")
 def e2e_config() -> GlobalEgressE2EConfig:
     return GlobalEgressE2EConfig(
-        ops_url=os.environ.get("CUBEOPS_URL", "http://127.0.0.1:3010").strip().rstrip("/"),
         api_url=os.environ.get("CUBE_API_URL", "http://127.0.0.1:3000").strip().rstrip("/"),
-        username=os.environ.get("CUBEOPS_USERNAME", "admin"),
-        password=os.environ.get("CUBEOPS_PASSWORD", "admin"),
+        dynamicconf_path=Path(
+            os.environ.get(
+                "CUBELET_DYNAMICCONF_PATH",
+                "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml",
+            ).strip()
+        ),
         template_id=os.environ.get("CUBE_TEMPLATE_ID", "").strip(),
-        converge_timeout=float(os.environ.get("GLOBAL_EGRESS_CONVERGE_TIMEOUT", "45")),
+        reload_timeout=float(os.environ.get("GLOBAL_EGRESS_RELOAD_TIMEOUT", "30")),
         probe_timeout=int(os.environ.get("GLOBAL_EGRESS_PROBE_TIMEOUT", "5")),
     )
 
 
-@pytest.fixture(scope="session")
-def ops(e2e_config: GlobalEgressE2EConfig):
-    from ops_client import GlobalEgressOpsClient
-
-    client = GlobalEgressOpsClient(
-        e2e_config.ops_url,
-        username=e2e_config.username,
-        password=e2e_config.password,
-    )
-    client.login()
-    return client
-
-
 @pytest.fixture
-def wait_converged(ops, e2e_config):
-    baseline = {n["nodeID"] for n in ops.list_nodes() if n["healthy"]}
-    assert baseline, "expected at least one healthy node before the test"
+def local_policy(e2e_config: GlobalEgressE2EConfig):
+    """Snapshot Cubelet's dynamicconf/conf.yaml before a test and restore it on teardown."""
+    from local_config import LocalGlobalEgressConfig
 
-    def wait(revision):
-        return ops.wait_converged(
-            revision, expected_nodes=baseline, timeout=e2e_config.converge_timeout
+    if not e2e_config.dynamicconf_path.is_file():
+        pytest.skip(
+            f"Cubelet dynamicconf not found at {e2e_config.dynamicconf_path}; "
+            "set CUBELET_DYNAMICCONF_PATH on the compute node"
         )
-
-    return wait
-
-
-@pytest.fixture
-def restore_global_egress(ops, e2e_config: GlobalEgressE2EConfig):
-    """Snapshot the singleton cluster policy before a test and restore it on teardown."""
-    before = ops.get_policy()
-    yield before
-    ops.restore_snapshot(
-        before,
-        operator="e2e-teardown",
-        converge_timeout=e2e_config.converge_timeout,
+    mgr = LocalGlobalEgressConfig(
+        e2e_config.dynamicconf_path,
+        reload_timeout=e2e_config.reload_timeout,
     )
+    before = mgr.snapshot()
+    try:
+        yield mgr
+    finally:
+        mgr.restore(before)
 
 
 @dataclass

@@ -74,7 +74,6 @@ Cube Node StatefulSets (one per compute node):
 {{- end }}
 {{- if eq (include "cube.followNodeDns" .) "true" }}
   Sandbox guest DNS: follow node / cluster DNS (nameservers + search + options)
-  Verify CubeOps and guest resolvers match; add missing DNS allow_out entries manually.
 {{- else if .Values.cubeNode.dns.sandbox.nameservers }}
   Sandbox guest DNS: explicit nameservers (follow-node search/options not applied)
 {{- end }}

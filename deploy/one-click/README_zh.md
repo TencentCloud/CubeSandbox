@@ -329,46 +329,15 @@ aws s3 rb s3://cube-s3lvol --force    # 或 AWS CLI
 http://<target-host>:12088
 ```
 
-### 平台全局出网策略
+### 平台全局出网黑名单
 
-CubeOps **仅在数据库中尚无策略记录时**使用这些配置创建初始策略，每次启动仍会校验布尔值格式。`.env` 中的 `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false` 表示默认不开启全局拒绝。`CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` 未设置或留空时预置 14 条特殊用途 IPv4 网段，填 `[]` 表示空列表，也可填写以逗号分隔的 CIDR 列表替换默认值。
+全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。`install.sh` 和 `install-compute.sh` 均不接受黑名单参数。`--mode=install` 会将 `Cubelet/dynamicconf/conf.yaml` 重置为安装包默认值（`deny_enabled: false`，预填 14 条 IPv4 网段）；`--mode=upgrade` 会原样保留已有的 `common.global_egress_policy`、`common.default_dns_servers` 与 `common.operator_allow_out`，仅对缺失字段采用安装包默认值。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。要关闭黑名单但保留列表，只将 `deny_enabled` 改为 `false`。
 
-首次安装前，可在 `.env` 中配置平台 DNS 和自定义黑白名单。请按实际环境替换示例地址和网段。自定义黑名单会**替换全部 14 条默认网段**。示例先关闭黑名单，按下文步骤核对黑白名单后再开启。
+升级请使用 `--mode=upgrade`。安装脚本在停服前使用新包中的 `cubecli` 校验暂存的 `common.global_egress_policy` 与 `common.operator_allow_out`（包括继承的配置），无效配置会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
 
-```dotenv
-CUBE_SANDBOX_DNS_SERVERS=10.0.0.53
-CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false
-CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16
-CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT=10.0.0.123:123:udp,10.0.0.80:443:tcp
-```
+请确认 `deny_out` 覆盖宿主机、云元数据与管控服务，同时排除沙箱必需访问的 DNS 与共享服务 IP。核对并验证必需服务可达后，建议逐台将 `deny_enabled` 设为 `true`。新节点如需从首个业务沙箱起就执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。Cubelet 自动热加载 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy`。修改 `common.operator_allow_out` 后需重启 Cubelet 读取新列表；新建沙箱使用新列表，存量沙箱保留原放行项，直到其网络策略更新或重新安装。
 
-`CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` 指定额外放行项，用逗号分隔，即使黑名单关闭也对**所有沙箱**生效。安装脚本将其与平台 DNS 放行项、迁移的旧运维 CIDR 合并去重。未设置或留空表示不额外放行。上例中，指定主机上的 NTP（UDP 123）、HTTPS（TCP 443）和 DNS（TCP/UDP 53）放行规则优先于 `10.0.0.0/8` 的拒绝规则。
-
-若改用安装命令指定 DNS，请从 `.env` 中省略 `CUBE_SANDBOX_DNS_SERVERS`。多个 IP 用逗号分隔：
-
-```bash
-CUBE_SANDBOX_DNS_SERVERS=183.60.83.19,183.60.82.98 bash install.sh
-```
-
-请使用沙箱可达的 DNS。安装脚本依次选用本次 `.env`、进程环境变量、升级前 Cubelet 的 `common.default_dns_servers`、安装包默认值。地址按原顺序去重；显式空值、空列表项或非法 IP 会在停服前报错。最终列表写入安装工作目录的 Cubelet YAML，同时记录到 `.one-click.env`。运行时以 YAML 为准。仅 IPv4 DNS 会自动加入全局白名单。
-
-单机升级请使用 `--mode=upgrade`。安装脚本在停止服务前调用安装包内的 `cubeopscli` 离线解析旧 `Cubelet/dynamicconf/conf.yaml`，将 `common.operator_allow_out` 的 IPv4 CIDR 原样写入 `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT`。无效 CIDR 会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
-
-首次初始化时，为选定的每个 IPv4 DNS 添加 `:53:udp` 和 `:53:tcp` 两条规则。升级迁移时也保留旧 DNS 的这两条规则，不额外放行未使用的安装包默认 DNS。
-
-控制节点与计算节点分属不同物理机时，安装脚本不自动汇总计算节点的规则。请逐台核对备份和沙箱实际使用的 DNS，在控制节点手动合并。合并后的放行项对所有节点生效，不再限于原主机。数据库中已有策略时，重装或修改 `.env` 不会覆盖该策略，请用 CLI 或 CubeOps API 更新。`--allow` 和 `--deny` 分别替换对应的完整列表，需为每条要保留的规则（包括 DNS）重复指定参数。
-
-请确认黑名单覆盖宿主机和管控服务。白名单优先于黑名单和沙箱策略，命中后直接转发，不经过 CubeEgress 的 L7 过滤、审计或凭证注入。请检查迁移的网段，仅为所有沙箱都需要访问的 DNS、NTP、软件源等通用服务保留必要的放行项。**强烈建议核对两个列表、确认各节点同步并验证必需服务可达后，设置 `deny_enabled=true` 开启黑名单保护。**
-
-```bash
-cubeopscli cluster global-egress get
-cubeopscli cluster global-egress set --deny-enabled=true
-cubeopscli cluster global-egress get
-```
-
-[更换平台 DNS](../../docs/zh/guide/network-policy.md#更换平台-dns) 时，先在全局白名单中同时放行新旧 DNS 的 TCP/UDP 53，再更新 `common.default_dns_servers` 并重建使用旧平台 DNS 的内存快照模板。确认旧模板和存量沙箱不再依赖旧 DNS 后，才能撤销旧地址的放行项。
-
-完整 `policy.yaml` 示例、收敛校验和回滚步骤见[平台全局出网策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。从 `master` 升级前，请核对[存量沙箱的自定义 DNS 和 HostPort 会话超时后的重连要求](../../docs/zh/guide/network-policy.md#升级兼容性)。
+完整配置示例和回滚步骤见[平台全局出网策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。从 `v0.9.0` 及之前版本升级前，请核对[存量沙箱的 DNS 放行和 HostPort 会话超时后的重连要求](../../docs/zh/guide/network-policy.md#升级兼容性)。
 
 安装前可以在 `.env` 里显式设置当前节点内网 IP；如果不设置，`install.sh` 会尝试自动探测 `eth0` 的 IPv4：
 

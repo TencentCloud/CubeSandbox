@@ -72,7 +72,6 @@ COPY pkgs/cubedb/go.mod pkgs/cubedb/go.sum /pkgs/cubedb/
 COPY pkgs/CubeLog/go.mod pkgs/CubeLog/go.sum /pkgs/CubeLog/
 COPY pkgs/blobstore/go.mod pkgs/blobstore/go.sum /pkgs/blobstore/
 COPY pkgs/redisx/go.mod pkgs/redisx/go.sum /pkgs/redisx/
-COPY pkgs/globalegress/go.mod /pkgs/globalegress/
 RUN go mod download
 
 COPY CubeOps/ ./
@@ -80,7 +79,6 @@ COPY pkgs/cubedb/ /pkgs/cubedb/
 COPY pkgs/CubeLog/ /pkgs/CubeLog/
 COPY pkgs/blobstore/ /pkgs/blobstore/
 COPY pkgs/redisx/ /pkgs/redisx/
-COPY pkgs/globalegress/ /pkgs/globalegress/
 
 ENV CGO_ENABLED=0
 RUN set -eux; \

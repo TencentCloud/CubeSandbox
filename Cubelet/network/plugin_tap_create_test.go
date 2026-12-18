@@ -666,9 +666,9 @@ func TestNetworkRuntimeConfigFromPluginConfigAllowsCubeEgressDisable(t *testing.
 	}
 }
 
-func TestTapCreateDNSAllowOutUsesOnlyExplicitServers(t *testing.T) {
+func TestTapCreateDNSAllowOutUsesEffectiveServers(t *testing.T) {
 	block, allow := false, true
-	host, wildcard, sni := "api.example.com", "*.example.org", "*.example.com"
+	host, wildcard, sni, catchAll := "api.example.com", "*.example.org", "*.example.com", "*"
 	domain := &cubebox.CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: []string{"api.example.com:443:tcp"}}
 	deny := &cubebox.CubeNetworkConfig{AllowInternetAccess: &allow, DenyOut: []string{"0.0.0.0/0"}}
 	l7 := &cubebox.CubeNetworkConfig{
@@ -680,42 +680,53 @@ func TestTapCreateDNSAllowOutUsesOnlyExplicitServers(t *testing.T) {
 			{Match: &cubebox.EgressRuleMatch{Sni: &sni}},
 		},
 	}
+	l7CatchAll := &cubebox.CubeNetworkConfig{
+		AllowInternetAccess: &block,
+		Rules: []*cubebox.EgressRule{
+			{Match: &cubebox.EgressRuleMatch{Host: &catchAll}},
+		},
+	}
 	explicit := &cubebox.DNSConfig{Servers: []string{" 119.29.29.29 ", "119.29.29.29", "2001:db8::1"}}
-	wantIPv4 := []string{"119.29.29.29"}
+	wantDefault := []string{"119.29.29.29"}
 	for _, tt := range []struct {
-		name    string
-		cfg     *cubebox.CubeNetworkConfig
-		dns     *cubebox.DNSConfig
-		wantDNS []string
+		name       string
+		cfg        *cubebox.CubeNetworkConfig
+		dns        *cubebox.DNSConfig
+		wantDNS    []string
+		wantAppend bool
 	}{
-		{"no policy or DNS", nil, nil, nil},
-		{"deny with defaults", deny, nil, nil},
-		{"domain with defaults", domain, nil, nil},
-		{"L7 with defaults", l7, nil, nil},
-		{"search only", domain, &cubebox.DNSConfig{Searches: []string{"example.com"}}, nil},
-		{"options and blank server", l7, &cubebox.DNSConfig{Servers: []string{" "}, Options: []string{"ndots:2"}}, nil},
-		{"IPv6 only", domain, &cubebox.DNSConfig{Servers: []string{"2001:db8::1"}}, nil},
-		{"explicit default without policy", nil, explicit, wantIPv4},
-		{"explicit with blocked internet", &cubebox.CubeNetworkConfig{AllowInternetAccess: &block}, explicit, wantIPv4},
-		{"explicit with deny-all", deny, explicit, wantIPv4},
-		{"explicit with IP only", &cubebox.CubeNetworkConfig{AllowOut: []string{"203.0.113.10:993:tcp"}}, explicit, wantIPv4},
-		{"explicit with port-scoped domain", domain, explicit, wantIPv4},
-		{"explicit with L7 and wildcards", l7, explicit, wantIPv4},
+		{"no policy or DNS records platform default without appending", nil, nil, wantDefault, false},
+		{"deny without domain records default without appending", deny, nil, wantDefault, false},
+		{"domain with defaults appends DNS", domain, nil, wantDefault, true},
+		{"L7 with defaults appends DNS", l7, nil, wantDefault, true},
+		{"L7 catch-all with defaults appends DNS", l7CatchAll, nil, wantDefault, true},
+		{"search only falls back to platform default", domain, &cubebox.DNSConfig{Searches: []string{"example.com"}}, wantDefault, true},
+		{"options and blank server falls back to platform default", l7, &cubebox.DNSConfig{Servers: []string{" "}, Options: []string{"ndots:2"}}, wantDefault, true},
+		{"IPv6 only explicit skips IPv4 allow_out", domain, &cubebox.DNSConfig{Servers: []string{"2001:db8::1"}}, nil, true},
+		{"explicit default without policy records without appending", nil, explicit, wantDefault, false},
+		{"explicit with blocked internet records without appending", &cubebox.CubeNetworkConfig{AllowInternetAccess: &block}, explicit, wantDefault, false},
+		{"explicit with deny-all records without appending", deny, explicit, wantDefault, false},
+		{"explicit with IP only records without appending", &cubebox.CubeNetworkConfig{AllowOut: []string{"203.0.113.10:993:tcp"}}, explicit, wantDefault, false},
+		{"explicit with port-scoped domain appends DNS", domain, explicit, wantDefault, true},
+		{"explicit with L7 and wildcards appends DNS", l7, explicit, wantDefault, true},
 		{
-			"multiple resolvers with CIDR and domain",
+			"multiple resolvers with CIDR and domain appends DNS",
 			&cubebox.CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: []string{"172.67.0.0/16", "api.example.com"}},
 			&cubebox.DNSConfig{Servers: []string{"1.1.1.1", "8.8.8.8"}},
 			[]string{"1.1.1.1", "8.8.8.8"},
+			true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			want := mapRunRequestCubeNetworkConfig(tt.cfg)
 			var wantCIDRs []string
 			for _, ip := range tt.wantDNS {
-				if want == nil {
-					want = &networkruntime.CubeNetworkConfig{}
+				if tt.wantAppend {
+					if want == nil {
+						want = &networkruntime.CubeNetworkConfig{}
+					}
+					want.AllowOut = append(want.AllowOut, ip+":53:udp", ip+":53:tcp")
 				}
-				want.AllowOut = append(want.AllowOut, ip+":53:udp", ip+":53:tcp")
 				wantCIDRs = append(wantCIDRs, ip+"/32")
 			}
 			client := &fakeNetworkRuntime{}

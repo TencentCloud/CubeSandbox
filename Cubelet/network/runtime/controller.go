@@ -93,10 +93,9 @@ type NetworkController struct {
 	// CubeEgressAdminURL is empty (dev / test setups). The push and
 	// delete sites tolerate nil; the dump endpoint exposes the current
 	// state regardless of whether an adapter is configured.
-	cubeEgressAdapter CubeEgressAdapter
-	legacyStateDir    string
-	// Only the initial sync and then the single polling loop write this digest.
-	globalEgressAppliedDigest [32]byte
+	cubeEgressAdapter   CubeEgressAdapter
+	legacyStateDir      string
+	globalEgressLastErr string
 }
 
 // mustNewTapPool is used only for default dependency construction. A failure
@@ -173,9 +172,6 @@ func newNetworkControllerFromDeps(cfg Config, deps networkControllerDeps) (*Netw
 // deliberate: host devices and cubevs are prepared first, then durable state and
 // legacy state are reconciled with live TAP/kernel inventory.
 func NewNetworkController(cfg Config) (NetworkRuntime, error) {
-	if cfg.GlobalEgressPolicyPath == "" {
-		cfg.GlobalEgressPolicyPath = cubeletconfig.GetGlobalEgressPolicyPath()
-	}
 	deps, err := newProductionControllerDeps(cfg)
 	if err != nil {
 		return nil, err
@@ -184,15 +180,18 @@ func NewNetworkController(cfg Config) (NetworkRuntime, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Apply a cached policy before recovery when available. A missing/bad file
-	// gates new sandboxes, not recovery, heartbeats or subsequent retries.
-	controller.syncGlobalEgressPolicy()
+	// Apply the node-local global egress policy from dynamicconf/conf.yaml
+	// before recovery, failing closed if an enabled denylist cannot be synced,
+	// then reconcile hot-reloads and transient map errors.
+	if err := controller.syncInitialGlobalEgressPolicy(cubeletconfig.GetGlobalEgressPolicy()); err != nil {
+		return nil, err
+	}
 	if err := controller.startControllerRuntime(); err != nil {
 		return nil, err
 	}
-	if cfg.GlobalEgressPolicyPath != "" {
-		go controller.watchGlobalEgressPolicy(context.Background(), 5*time.Second)
-	}
+	notifyCh := make(chan struct{}, 1)
+	cubeletconfig.AppendConfigWatcher(globalEgressConfigWatcher{notifyCh: notifyCh})
+	go controller.watchGlobalEgressPolicy(context.Background(), cubeletconfig.ReloadInterval, notifyCh)
 	return controller, nil
 }
 
@@ -559,9 +558,6 @@ func (s *NetworkController) EnsureNetwork(ctx context.Context, req *EnsureNetwor
 	}
 	s.mu.Unlock()
 	pre.inmemLookup = time.Since(stageStart)
-	if err := cubeletconfig.GlobalEgressReadiness(s.cfg.GlobalEgressPolicyPath); err != nil {
-		return nil, err
-	}
 	stageStart = time.Now()
 	for _, kind := range []StateFileKind{StateFileCreating, StateFileSuccess, StateFileDeleting} {
 		if s.store.Exists(req.SandboxID, kind) {
@@ -599,8 +595,11 @@ func (s *NetworkController) EnsureNetwork(ctx context.Context, req *EnsureNetwor
 //     stops steering, so leftover traffic meets the proxy's default deny.
 //  2. CubeVS second, which also bumps the policy generation and so is the point
 //     where established flows start being re-evaluated.
-//  3. Persist last. A crash before this replays the previous policy on restart
-//     — the safe direction, since the caller was never told it succeeded.
+//  3. Persist last. A failure before this leaves the durable state file at the
+//     previous committed policy (since the caller was never told the update
+//     succeeded). Ordinary Cubelet restarts preserve the live dataplane maps
+//     rather than replaying persisted policies, so replaying the same request
+//     is what converges after a partial failure.
 //
 // There is no rollback. The CubeVS diff is computed from the live maps, so
 // replaying the same request converges.
@@ -626,7 +625,15 @@ func (s *NetworkController) UpdateNetworkPolicy(ctx context.Context, req *Update
 		req.SandboxID, state.SandboxIP, formatCubeNetworkConfig(req.CubeNetworkConfig),
 	)
 
-	cfg := WithDNSResolverAllowOut(req.CubeNetworkConfig, state.ExplicitDNSCIDRs)
+	// A sandbox created before the runtime recorded its resolvers has them in
+	// its installed AllowOut but nowhere we can identify them, so fall back to
+	// the caller's list rather than silently revoking DNS. Persisting it below
+	// means each sandbox needs the fallback at most once.
+	resolverCIDRs := state.DNSAllowOutCIDRs
+	if len(resolverCIDRs) == 0 {
+		resolverCIDRs = req.DNSAllowOutCIDRs
+	}
+	cfg := withDNSResolverAllowOut(cloneCubeNetworkConfig(req.CubeNetworkConfig), resolverCIDRs)
 	if err := s.syncEgressPolicy(ctx, state, cfg); err != nil {
 		return fmt.Errorf("sync CubeEgress policy for sandbox %s: %w", req.SandboxID, err)
 	}
@@ -636,6 +643,7 @@ func (s *NetworkController) UpdateNetworkPolicy(ctx context.Context, req *Update
 
 	s.mu.Lock()
 	state.CubeNetworkConfig = cfg
+	state.DNSAllowOutCIDRs = resolverCIDRs
 	s.mu.Unlock()
 
 	if err := s.store.RewriteSuccess(&state.persistedState); err != nil {
@@ -701,7 +709,7 @@ func (s *NetworkController) createState(ctx context.Context, req *EnsureNetworkR
 			ARPNeighbors:      slices.Clone(req.ARPNeighbors),
 			PortMappings:      actualMappings,
 			CubeNetworkConfig: cloneCubeNetworkConfig(req.CubeNetworkConfig),
-			ExplicitDNSCIDRs:  slices.Clone(req.DNSAllowOutCIDRs),
+			DNSAllowOutCIDRs:  slices.Clone(req.DNSAllowOutCIDRs),
 			PersistMetadata:   s.persistMetadata(req.PersistMetadata, tap.Name, tap.IP.String()),
 		},
 		tap: tap,

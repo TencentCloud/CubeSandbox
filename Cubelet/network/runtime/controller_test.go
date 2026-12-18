@@ -867,7 +867,7 @@ func registerActiveSandbox(t *testing.T, c *NetworkController, sandboxID string,
 		TapIfIndex:        77,
 		SandboxIP:         "10.30.0.7",
 		CubeNetworkConfig: cfg,
-		ExplicitDNSCIDRs:  dnsCIDRs,
+		DNSAllowOutCIDRs:  dnsCIDRs,
 	}}
 	if err := c.store.WriteTmp(&state.persistedState); err != nil {
 		t.Fatalf("WriteTmp: %v", err)
@@ -918,7 +918,7 @@ func TestUpdateNetworkPolicyAppliesAndPersists(t *testing.T) {
 	}
 }
 
-func TestUpdateNetworkPolicyKeepsExplicitDNSAfterRestart(t *testing.T) {
+func TestUpdateNetworkPolicyKeepsDNSAfterRestart(t *testing.T) {
 	const id = "sb-dns"
 	resolvers := []string{"169.254.0.53/32"}
 	ports := []string{"169.254.0.53:53:udp", "169.254.0.53:53:tcp"}
@@ -939,36 +939,74 @@ func TestUpdateNetworkPolicyKeepsExplicitDNSAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i, cfg := range []*CubeNetworkConfig{
-		{AllowOut: []string{"api.example.com"}},
-		{AllowOut: []string{"203.0.113.10"}},
-		{},
-		nil,
+	for i, tc := range []struct {
+		cfg      *CubeNetworkConfig
+		wantDNS  bool
+		wantList []string
+	}{
+		{&CubeNetworkConfig{AllowOut: []string{"api.example.com"}}, true, append([]string{"api.example.com"}, ports...)},
+		{&CubeNetworkConfig{AllowOut: []string{"203.0.113.10"}}, false, []string{"203.0.113.10"}},
+		{&CubeNetworkConfig{}, false, nil},
+		{nil, false, nil},
 	} {
-		want := ports
-		if cfg != nil {
-			want = append(slices.Clone(cfg.AllowOut), ports...)
-		}
-		if err := c.UpdateNetworkPolicy(context.Background(), &UpdateNetworkPolicyRequest{SandboxID: id, CubeNetworkConfig: cfg}); err != nil {
+		if err := c.UpdateNetworkPolicy(context.Background(), &UpdateNetworkPolicyRequest{SandboxID: id, CubeNetworkConfig: tc.cfg}); err != nil {
 			t.Fatal(err)
 		}
 		allow := c.cubevsAdapter.(*fakeCubeVSAdapter).updatedPolicies[i].opts.AllowOut
-		if allow == nil || !slices.Equal(*allow, want) {
-			t.Fatalf("update %d: CubeVS allow_out=%v, want %v", i, allow, want)
+		var gotAllow []string
+		if allow != nil {
+			gotAllow = *allow
+		}
+		if !slices.Equal(gotAllow, tc.wantList) {
+			t.Fatalf("update %d: CubeVS allow_out=%v, want %v", i, gotAllow, tc.wantList)
 		}
 		saved, err := c.store.Load(id, StateFileSuccess)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(saved.ExplicitDNSCIDRs, resolvers) || saved.CubeNetworkConfig == nil || !slices.Equal(saved.CubeNetworkConfig.AllowOut, want) {
-			t.Fatalf("update %d: saved DNS=%v policy=%+v, want DNS=%v allow_out=%v", i, saved.ExplicitDNSCIDRs, saved.CubeNetworkConfig, resolvers, want)
+		var savedAllow []string
+		if saved.CubeNetworkConfig != nil {
+			savedAllow = saved.CubeNetworkConfig.AllowOut
+		}
+		if !slices.Equal(saved.DNSAllowOutCIDRs, resolvers) || !slices.Equal(savedAllow, tc.wantList) {
+			t.Fatalf("update %d: saved DNS=%v allow_out=%v, want DNS=%v allow_out=%v", i, saved.DNSAllowOutCIDRs, savedAllow, resolvers, tc.wantList)
 		}
 	}
 }
 
-func TestUpdateNetworkPolicyDoesNotPromoteLegacyDNS(t *testing.T) {
-	// The old resolver list did not distinguish default from requested servers.
-	// One resolver was installed, the other only recorded.
+func TestUpdateNetworkPolicyFallsBackToRequestDNSAllowOutCIDRs(t *testing.T) {
+	// Sandboxes created before dnsAllowOutCIDRs was persisted have an empty
+	// stored list; UpdateNetworkPolicy falls back to req.DNSAllowOutCIDRs and
+	// persists it for subsequent updates.
+	c := newCreateTestController(t, nil)
+	registerActiveSandbox(t, c, "sb-no-recorded-dns", &CubeNetworkConfig{AllowOut: []string{"old.example.com"}}, nil)
+
+	fallback := []string{"10.96.0.10/32"}
+	if err := c.UpdateNetworkPolicy(context.Background(), &UpdateNetworkPolicyRequest{
+		SandboxID:         "sb-no-recorded-dns",
+		CubeNetworkConfig: &CubeNetworkConfig{AllowOut: []string{"new.example.com"}},
+		DNSAllowOutCIDRs:  fallback,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantAllow := []string{"new.example.com", "10.96.0.10:53:udp", "10.96.0.10:53:tcp"}
+	allow := c.cubevsAdapter.(*fakeCubeVSAdapter).updatedPolicies[0].opts.AllowOut
+	if allow == nil || !slices.Equal(*allow, wantAllow) {
+		t.Fatalf("fallback allow_out=%v, want %v", allow, wantAllow)
+	}
+	saved, err := c.store.Load("sb-no-recorded-dns", StateFileSuccess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(saved.DNSAllowOutCIDRs, fallback) {
+		t.Fatalf("persisted DNSAllowOutCIDRs=%v, want %v", saved.DNSAllowOutCIDRs, fallback)
+	}
+}
+
+func TestUpdateNetworkPolicyPreservesPersistedDNSAllowOutCIDRs(t *testing.T) {
+	// Pre-upgrade v0.9.0 state files recorded resolvers under dnsAllowOutCIDRs.
+	// Recovery leaves the installed policy intact and subsequent policy updates
+	// preserve resolver UDP/TCP 53 access.
 	const legacy = `{
 		"sandboxID":"sb-legacy","networkHandle":"sb-legacy",
 		"tapName":"10.30.0.7","tapIfIndex":7,"sandboxIP":"10.30.0.7",
@@ -980,6 +1018,10 @@ func TestUpdateNetworkPolicyDoesNotPromoteLegacyDNS(t *testing.T) {
 	if err := state.UnmarshalJSON([]byte(legacy)); err != nil {
 		t.Fatal(err)
 	}
+	wantResolvers := []string{"10.0.0.1/32", "10.0.0.2/32"}
+	if !slices.Equal(state.DNSAllowOutCIDRs, wantResolvers) {
+		t.Fatalf("unmarshaled DNSAllowOutCIDRs=%v, want %v", state.DNSAllowOutCIDRs, wantResolvers)
+	}
 	writeStateAs(t, c.store, &state, StateFileSuccess)
 	c.tapAdapter.(*fakeTapDeviceAdapter).listResult = map[string]*tapDevice{state.TapName: recoverTap(&state)}
 	if err := c.recover(); err != nil {
@@ -987,16 +1029,28 @@ func TestUpdateNetworkPolicyDoesNotPromoteLegacyDNS(t *testing.T) {
 	}
 	got := c.states[state.SandboxID]
 	old := []string{"old.example.com", "10.0.0.1:53:udp", "10.0.0.1:53:tcp"}
-	if got == nil || got.CubeNetworkConfig == nil || !slices.Equal(got.CubeNetworkConfig.AllowOut, old) || len(got.ExplicitDNSCIDRs) != 0 {
-		t.Fatalf("legacy policy changed or resolvers promoted on recovery: %+v", got)
+	if got == nil || got.CubeNetworkConfig == nil || !slices.Equal(got.CubeNetworkConfig.AllowOut, old) || !slices.Equal(got.DNSAllowOutCIDRs, wantResolvers) {
+		t.Fatalf("legacy policy or resolvers unexpected on recovery: %+v", got)
 	}
 	cfg := &CubeNetworkConfig{AllowOut: []string{"new.example.com"}}
 	if err := c.UpdateNetworkPolicy(context.Background(), &UpdateNetworkPolicyRequest{SandboxID: state.SandboxID, CubeNetworkConfig: cfg}); err != nil {
 		t.Fatal(err)
 	}
+	wantAllow := []string{
+		"new.example.com",
+		"10.0.0.1:53:udp", "10.0.0.1:53:tcp",
+		"10.0.0.2:53:udp", "10.0.0.2:53:tcp",
+	}
 	allow := c.cubevsAdapter.(*fakeCubeVSAdapter).updatedPolicies[0].opts.AllowOut
-	if allow == nil || !slices.Equal(*allow, cfg.AllowOut) {
-		t.Fatalf("legacy replacement allow_out=%v, want only %v", allow, cfg.AllowOut)
+	if allow == nil || !slices.Equal(*allow, wantAllow) {
+		t.Fatalf("legacy replacement allow_out=%v, want %v", allow, wantAllow)
+	}
+	saved, err := c.store.Load(state.SandboxID, StateFileSuccess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(saved.DNSAllowOutCIDRs, wantResolvers) {
+		t.Fatalf("persisted DNSAllowOutCIDRs=%v, want %v", saved.DNSAllowOutCIDRs, wantResolvers)
 	}
 }
 
@@ -1059,8 +1113,9 @@ func TestUpdateNetworkPolicyUnknownSandbox(t *testing.T) {
 }
 
 // TestUpdateNetworkPolicyKeepsOldPolicyOnCubeVSFailure pins the no-rollback
-// contract's safe half: a failed update must not advance the durable state, so
-// a restart re-applies the policy the sandbox actually ran with.
+// contract's persistence boundary: a failed update must not advance the durable
+// state file while the caller is told the request failed. Ordinary restarts keep
+// the live maps intact; replaying the update request converges.
 func TestUpdateNetworkPolicyKeepsOldPolicyOnCubeVSFailure(t *testing.T) {
 	c := newCreateTestController(t, nil)
 	registerActiveSandbox(t, c, "sb-fail", &CubeNetworkConfig{AllowOut: []string{"1.1.1.1/32"}}, nil)

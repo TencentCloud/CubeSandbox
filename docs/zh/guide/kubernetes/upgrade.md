@@ -11,6 +11,8 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 | 仅升级 shim / kernel / guest 等工具链产物 | 更新对应 Installer 镜像 tag（可配合 `nodeRollout` 分批灰度） | **无影响**（不重建 Big Pod，仅作用于后续新创建的沙箱） |
 
 ::: tip 升级前确认
+- **保留出网配置**：备份各节点 `Cubelet/dynamicconf/conf.yaml`。升级和 Pod 重建时，复用同一节点的 toolbox hostPath 会完整保留 `common.global_egress_policy`，缺少整个策略块时默认关闭并预填 14 条网段。Helm 不管理黑名单。每次升级仍需通过 `-f runtime-values.yaml` 指定 DNS 和 `cubeNode.operatorAllowOut`，使用 `[]` 清空放行列表。
+- **从 `v0.9.0` 及更早版本升级**：引入由各计算节点本地 `Cubelet/dynamicconf/conf.yaml`（`common.global_egress_policy`，Cubelet 自动热重载；`deny_enabled` 默认 `false`）管理的 `global_deny_out` 全局黑名单。计算节点级 `cubeNode.operatorAllowOut`（`common.operator_allow_out`）在全新安装与升级时均继续支持（并扩展支持 IPv4 CIDR 及 `<ip>[/32]:<port>:tcp|udp`、`<ip>[/32]:icmp`），合入沙箱级 `allow_out_v3` 且保留 L7 优先级。与 `v0.9.0` 一致，仅在沙箱配置域名或 L7 域名规则时为生效 IPv4 解析器（默认或自定义）按需放行 UDP/TCP 53。开启节点黑名单（`deny_enabled: true`）前，请确保 `deny_out` 不覆盖节点必需访问的 DNS 服务器及 `operatorAllowOut` 目标。详见[升级方案](../network-policy.md#upgrade-from-v0-9-0)。
 - **从 `v0.8.0` 及更早版本升级到 `v0.9.0`**：计算节点工作负载已由旧 DaemonSet 改为每节点 StatefulSet，无法保留旧节点存量沙箱，请先阅读[从旧 DaemonSet 迁移（v0.8.0 → v0.9.0）](#从旧-daemonset-迁移)。
 - 若本次跨版本升级涉及数据库表结构变更（尤其是从 `v0.8.0` 及更早版本升级且使用 PostgreSQL），请先阅读文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 建议每次升级只修改 `runtime-values.yaml` 中需要变更的镜像 `tag`，各镜像对应哪条工作负载见[工作负载分工与重建边界](#工作负载分工与重建边界)。
