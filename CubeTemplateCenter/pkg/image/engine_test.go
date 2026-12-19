@@ -332,3 +332,79 @@ func TestPrepareDockerSourceFallsBackToCLIWhenEnginePullFails(t *testing.T) {
 		t.Fatalf("unexpected digest: %s", got.Digest)
 	}
 }
+
+func TestEngineImagePullQuery(t *testing.T) {
+	tests := []struct {
+		name          string
+		imageRef      string
+		wantFromImage string
+		wantTag       string
+	}{
+		{
+			name:          "http prefix with host port and tag",
+			imageRef:      "http://harbor.internal:5000/ns/app:tag",
+			wantFromImage: "harbor.internal:5000/ns/app",
+			wantTag:       "tag",
+		},
+		{
+			name:          "https prefix",
+			imageRef:      "https://registry.example.com/ns/app:v1",
+			wantFromImage: "registry.example.com/ns/app",
+			wantTag:       "v1",
+		},
+		{
+			name:          "docker prefix",
+			imageRef:      "docker://docker.io/library/nginx:latest",
+			wantFromImage: "docker.io/library/nginx",
+			wantTag:       "latest",
+		},
+		{
+			name:          "host port without tag",
+			imageRef:      "harbor.internal:5000/ns/app",
+			wantFromImage: "harbor.internal:5000/ns/app",
+			wantTag:       "latest",
+		},
+		{
+			name:          "plain ref with tag",
+			imageRef:      "docker.io/library/nginx:1.27",
+			wantFromImage: "docker.io/library/nginx",
+			wantTag:       "1.27",
+		},
+		{
+			name:          "plain ref without tag",
+			imageRef:      "nginx",
+			wantFromImage: "nginx",
+			wantTag:       "latest",
+		},
+		{
+			name:          "tag and digest",
+			imageRef:      "registry.example.com/ns/app:tag@sha256:abc123",
+			wantFromImage: "registry.example.com/ns/app",
+			wantTag:       "sha256:abc123",
+		},
+		{
+			name:          "digest without tag",
+			imageRef:      "registry.example.com/ns/app@sha256:abc123",
+			wantFromImage: "registry.example.com/ns/app",
+			wantTag:       "sha256:abc123",
+		},
+		{
+			name:          "http prefix with tag and digest",
+			imageRef:      "http://harbor.internal:5000/ns/app:tag@sha256:abc123",
+			wantFromImage: "harbor.internal:5000/ns/app",
+			wantTag:       "sha256:abc123",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			query := engineImagePullQuery(tt.imageRef)
+			if got := query.Get("fromImage"); got != tt.wantFromImage {
+				t.Fatalf("fromImage=%q want %q (query=%v)", got, tt.wantFromImage, query)
+			}
+			if got := query.Get("tag"); got != tt.wantTag {
+				t.Fatalf("tag=%q want %q (query=%v)", got, tt.wantTag, query)
+			}
+		})
+	}
+}

@@ -185,11 +185,15 @@ func engineHTTPError(action string, resp *http.Response) error {
 }
 
 func engineImagePullQuery(imageRef string) url.Values {
-	ref := strings.TrimPrefix(imageRef, "docker://")
+	ref, _ := stripImageTransport(imageRef)
 	lastSlash := strings.LastIndex(ref, "/")
 	query := url.Values{}
 	if at := strings.LastIndex(ref, "@"); at > lastSlash {
-		query.Set("fromImage", ref[:at])
+		name := ref[:at]
+		if colon := strings.LastIndex(name, ":"); colon > lastSlash {
+			name = name[:colon]
+		}
+		query.Set("fromImage", name)
 		query.Set("tag", ref[at+1:])
 		return query
 	}
